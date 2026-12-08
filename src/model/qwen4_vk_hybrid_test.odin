@@ -1225,11 +1225,31 @@ test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
 
 	qwen4_state_reset(&fx.state)
 	tokens := [2]i32{3, 5}
+	first_logits := make([]f32, fx.cfg.vocab_size)
+	defer delete(first_logits)
 	for token, index in tokens {
-		_, step_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, index)
+		logits, step_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, index)
 		if !testing.expectf(t, step_err == .None, "decode step %d: %s", index, qwen4_vk_hybrid_error_string(step_err)) {
 			return
 		}
+		if index == 0 {
+			copy(first_logits, logits)
+		}
+	}
+	if !testing.expect(t, executor.counters.uploads > 0, "the first decode must upload a promoted expert") {
+		return
+	}
+	qwen4_state_reset(&fx.state)
+	replayed, replay_err := qwen4_vk_hybrid_forward_token(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, tokens[0], 0,
+	)
+	testing.expect(t, replay_err == .None, "promotion replay must succeed")
+	if replay_err == .None {
+		testing.expect(
+			t,
+			mem.compare(mem.slice_to_bytes(first_logits), mem.slice_to_bytes(replayed)) == 0,
+			"promoted expert uploads must preserve byte-identical decode logits",
+		)
 	}
 
 	for slot, index in executor.decode_submits {

@@ -174,6 +174,9 @@ QWEN4_VK_HYBRID_STAMP_COUNT :: 4
 // experts / next-layer submissions of one layer.
 QWEN4_VK_HYBRID_DECODE_SLOTS :: 3
 
+// Promotions selected for one M=1 token fit in this host-visible staging ring.
+QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS :: 8
+
 // Qwen4_Vk_Hybrid_Error is the closed set of executor failures. `None` means
 // success.
 Qwen4_Vk_Hybrid_Error :: enum {
@@ -624,6 +627,8 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	down_offset:       u64,
 	transfer_staging:  vk.Buffer,
 	transfer_capacity: int,
+	pending_upload_slabs: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int,
+	pending_upload_count: int,
 	ff_capacity:       int,
 	buffers:           Qwen4_Vk_Hybrid_Buffers,
 	route_set:         vulkan.DescriptorSet,
@@ -986,12 +991,16 @@ qwen4_vk_hybrid_route_plan :: proc(
 	mixed: []f32,
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
+	defer_promotions := false,
 ) -> (gpu_count: int, cpu_count: int, err: Qwen4_Vk_Hybrid_Error) {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	top_k := cfg.expert_used_count
 	block := &executor.weights.blocks[layer]
 
+	if defer_promotions {
+		executor.pending_upload_count = 0
+	}
 	route_start := qwen4_vk_hybrid_tick(executor)
 	router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
 	if !qwen4_router_cpu_route_batch(
@@ -1072,7 +1081,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 			return 0, 0, .Unsupported_Weights
 		}
 		if executor.accesses[slot] == .Promoted {
-			if upload_err := qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab); upload_err != .None {
+			if upload_err := qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab, defer_promotions); upload_err != .None {
 				return 0, 0, upload_err
 			}
 			executor.counters.uploads += 1
@@ -1710,7 +1719,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		moe_start := qwen4_vk_hybrid_tick(executor)
 		mem.copy(executor.buffers.input.mapped, raw_data(state.scratch.mixed[:width]), width*size_of(f32))
 		gpu_count, cpu_count, plan_err := qwen4_vk_hybrid_route_plan(
-			executor, layer, u64(pos), state.scratch.mixed, scratch, pool,
+			executor, layer, u64(pos), state.scratch.mixed, scratch, pool, true,
 		)
 		if plan_err != .None {
 			return nil, plan_err
@@ -1721,6 +1730,11 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		experts_cmd, experts_err := vk.cmd_begin_reuse(&executor.ctx, experts_slot)
 		if experts_err != .None {
 			return nil, qwen4_vk_hybrid_vk_failure(executor, experts_err)
+		}
+		qwen4_vk_hybrid_host_to_transfer(&experts_cmd)
+		if upload_err := qwen4_vk_hybrid_record_pending_uploads(executor, &experts_cmd); upload_err != .None {
+			vk.cmd_abandon_reuse(&experts_cmd)
+			return nil, upload_err
 		}
 		qwen4_vk_hybrid_host_to_compute(&experts_cmd)
 		if record_err := qwen4_vk_hybrid_record_gpu_experts(executor, &experts_cmd, layer); record_err != .None {
@@ -2693,7 +2707,11 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	}
 	executor.cpu_down = cpu_down
 
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.transfer_staging, u64(executor.transfer_capacity), .Staging, {.TRANSFER_SRC}); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(
+		executor, &executor.transfer_staging,
+		max(u64(executor.transfer_capacity), QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS*executor.slab_stride),
+		.Staging, {.TRANSFER_SRC},
+	); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.input, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
@@ -3889,6 +3907,7 @@ qwen4_vk_hybrid_zero_bytes :: proc(staging: rawptr, padded, used: int) {
 qwen4_vk_hybrid_upload_expert :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	layer, expert, slab: int,
+	defer_copy := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if slab < 0 || slab >= len(executor.slabs) {
 		return .Invalid_Argument
@@ -3900,7 +3919,11 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	if gate == nil || up == nil || down == nil {
 		return .Unsupported_Weights
 	}
-	staging := executor.transfer_staging.mapped
+	if defer_copy && executor.pending_upload_count >= QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS {
+		return .Unsupported_Weights
+	}
+	ring_slot := executor.pending_upload_count
+	staging_base := uintptr(executor.transfer_staging.mapped) + uintptr(ring_slot)*uintptr(executor.slab_stride)
 	regions := [3]struct {
 		offset: u64,
 		used:   int,
@@ -3915,13 +3938,18 @@ qwen4_vk_hybrid_upload_expert :: proc(
 		if region.used == 0 || u64(region.used) > region.cap {
 			return .Unsupported_Weights
 		}
-		base := uintptr(staging)
-		mem.copy(rawptr(base+uintptr(region.offset)), raw_data(region.data), region.used)
-		mem.set(rawptr(base+uintptr(region.offset)+uintptr(region.used)), 0, int(region.cap)-region.used)
+		base := staging_base + uintptr(region.offset)
+		mem.copy(rawptr(base), raw_data(region.data), region.used)
+		mem.set(rawptr(base+uintptr(region.used)), 0, int(region.cap)-region.used)
 	}
 	slab_data := &executor.slabs[slab]
 	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
 		return .Invalid_Argument
+	}
+	if defer_copy {
+		executor.pending_upload_slabs[ring_slot] = slab
+		executor.pending_upload_count += 1
+		return .None
 	}
 	if err := vk.copy_buffer(
 		&executor.ctx,
@@ -3934,9 +3962,37 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	}
 	// No reclamation here: during warmup an expert cycles through slabs and
 	// the CPU tier, and dropping its host pages on every promotion would turn
-	// each re-read into a random-fault NVMe walk. The slab-resident set is
-	// reclaimed in one pass when promotions freeze (steady state), where the
-	// placement is stable and the CPU tier serves only non-resident experts.
+	// each re-read into a random-fault NVMe walk.
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_record_pending_uploads :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+) -> Qwen4_Vk_Hybrid_Error {
+	for index in 0 ..< executor.pending_upload_count {
+		slab := executor.pending_upload_slabs[index]
+		if slab < 0 || slab >= len(executor.slabs) {
+			return .Invalid_Argument
+		}
+		slab_data := &executor.slabs[slab]
+		if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
+			return .Invalid_Argument
+		}
+		qwen4_vk_hybrid_cmd_copy_raw(
+			command,
+			&executor.transfer_staging,
+			u64(index)*executor.slab_stride,
+			&executor.slab_pool[slab_data.chunk],
+			slab_data.offset,
+			executor.slab_stride,
+		)
+	}
+	if executor.pending_upload_count > 0 {
+		qwen4_vk_hybrid_cmd_copy_end(command, false)
+	}
+	executor.pending_upload_count = 0
 	return .None
 }
 
@@ -5052,6 +5108,16 @@ qwen4_vk_hybrid_submit_wait :: proc(
 		return .Vulkan
 	}
 	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_host_to_transfer :: proc(command: ^vk.Command) {
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.HOST_WRITE},
+		dstAccessMask = {.TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.HOST}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
 }
 
 @(private)
