@@ -49,6 +49,8 @@ main :: proc() {
 		command_perplexity(rest)
 	case "bench":
 		command_bench(rest)
+	case "quant-bench":
+		os.exit(cmd_quant_bench(rest))
 	case "help", "--help", "-h":
 		usage(os.stdout)
 	case "version", "--version":
@@ -79,6 +81,9 @@ usage:
       [--threads N] [--device auto] [--profile performance] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--device auto] [--profile performance] [--profile-vk]
+  ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
+      [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
+      [--profile balanced] [--json]
 
 models:
   The GGUF general.architecture picks the engine. LFM3 runs on the CPU or the
@@ -97,6 +102,9 @@ options:
       performance takes the machine for the run; benchmarks use it.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
+  quant-bench needs no model file: it synthesizes every weight format in
+      memory and prints a per-device table plus a quant recipe for this
+      machine. --json emits the same measurements as JSON.
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
@@ -282,6 +290,41 @@ options_profile_defaults_to_balanced :: proc(t: ^testing.T) {
 
 	options.named["profile"] = "balanced"
 	testing.expect_value(t, option_profile(&options), model.Execution_Profile.Balanced)
+}
+
+@(test)
+options_quant_bench_accepts_its_documented_set :: proc(t: ^testing.T) {
+	// The usage line promises these options; parsing them with the exact
+	// QUANT_BENCH_OPTIONS set fails on any drift between the two.
+	options := options_parse(
+		[]string{
+			"--device",
+			"cpu",
+			"--threads",
+			"4",
+			"--iters",
+			"3",
+			"--shape-rows",
+			"512",
+			"--shape-cols",
+			"1024",
+			"--expert-rows",
+			"64",
+			"--profile",
+			"performance",
+		},
+		QUANT_BENCH_OPTIONS,
+	)
+	defer options_destroy(&options)
+
+	testing.expect_value(t, len(options.positional), 0)
+	testing.expect_value(t, option_device(&options), Device.Cpu)
+	testing.expect_value(t, option_profile(&options), model.Execution_Profile.Performance)
+	testing.expect_value(t, option_int(&options, "threads", 0), 4)
+	testing.expect_value(t, option_int(&options, "iters", 20), 3)
+	testing.expect_value(t, option_int(&options, "shape-rows", 4096), 512)
+	testing.expect_value(t, option_int(&options, "shape-cols", 2048), 1024)
+	testing.expect_value(t, option_int(&options, "expert-rows", 512), 64)
 }
 
 @(test)
