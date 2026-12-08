@@ -1,0 +1,829 @@
+package model
+
+import "core:mem"
+import cpu "../cpu"
+import tensor "../tensor"
+
+// Fast host-side Mixture-of-Experts runners for the CPU tier.
+//
+// The hybrid executor runs a missed expert one projection at a time, and every
+// projection is its own pool dispatch. A token that misses N experts therefore
+// pays 3*N dispatch handshakes, N row scans of the same input and N interleaved
+// streams through DRAM, which is why the CPU tier tops out around 14 GB/s.
+//
+// The runners here restructure that work around the streaming cost instead:
+//
+//   - `qwen4_moe_cpu_run_decode` handles one token. The missed experts are one
+//     dispatch: six or more misses assign one expert per worker, fewer misses
+//     tile the fused gate+up rows and then the down rows across every worker so
+//     no core idles. Each worker accumulates into its own cache-line aligned
+//     partial, which the caller's thread folds once after the join.
+//   - `qwen4_moe_cpu_run_buckets` handles a prefill or MTP verification batch.
+//     Each CPU bucket gathers its tokens and streams the expert's weights once
+//     for the whole bucket, then scatters the weighted result per token.
+//
+// Everything both paths touch lives in `Qwen4_Moe_Cpu_Scratch`, allocated once
+// at init, so a step allocates nothing. The activation staging buffers inside
+// every worker are the same `cpu.Scratch` the quantized kernels encode into, so
+// the input row is quantized once per streamed matrix instead of once per row,
+// and the encoded copy stays in L1 for the whole stream. A resident bitset of
+// 40 trunk blocks x 256 experts records which experts were already streamed: a
+// warm expert never asks the kernel for readahead again.
+
+// QWEN4_MOE_CPU_CACHE_LINE is the alignment and padding granule of the
+// per-worker accumulation buffers. Two workers must never write one line.
+QWEN4_MOE_CPU_CACHE_LINE :: 64
+
+// QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN is the missed-expert count at which the
+// decode path gives one whole expert to each worker in a single dispatch.
+// Below it the experts are tiled so every worker still streams rows.
+QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN :: 6
+
+// QWEN4_MOE_CPU_DEFAULT_EXPERTS and QWEN4_MOE_CPU_DEFAULT_LAYERS size the warm
+// bitset to the observed model: 256 routed experts in each of 40 trunk blocks,
+// i.e. 10240 bits or 1.25 KiB of resident state.
+QWEN4_MOE_CPU_DEFAULT_EXPERTS :: QWEN4_BATCH_ROUTES_DEFAULT_EXPERTS
+QWEN4_MOE_CPU_DEFAULT_LAYERS :: QWEN4_TRUNK_BLOCK_COUNT
+
+// Qwen4_Moe_Cpu_Expert_Ref pairs one missed expert with its renormalized router
+// weight. `expert_id` indexes the block's rank 3 routed-expert tensors.
+Qwen4_Moe_Cpu_Expert_Ref :: struct {
+	expert_id: int,
+	weight:    f32,
+}
+
+// Qwen4_Moe_Cpu_Worker is one thread's private streaming workspace.
+//
+// `scratch` owns the activation encodings the quantized kernels consume and is
+// never shared, so two workers cannot interleave their quantize and dot passes.
+// `gate`, `up`, `swiglu` and `down` hold the projections of the expert the
+// worker is streaming, and `partial` is the worker's `dim`-wide accumulation
+// buffer. `partial` starts on a cache line of its own so the join only pays for
+// the lines it actually reads.
+@(private)
+Qwen4_Moe_Cpu_Worker :: struct {
+	scratch: cpu.Scratch,
+	gate:    []f32,
+	up:      []f32,
+	swiglu:  []f32,
+	down:    []f32,
+	partial: []f32,
+}
+
+// Qwen4_Moe_Cpu_Scratch is the pre-allocated workspace of the fast CPU MoE
+// runners: per-worker streams, the tiled per-expert SwiGLU rows, the gathered
+// batch buffers and the warm-expert bitset.
+//
+// One workspace serves one step at a time. `qwen4_moe_cpu_scratch_init` sizes
+// everything for the model geometry; after that neither runner allocates, and
+// both are safe to call with a nil or single-threaded pool, in which case they
+// stream inline on the calling thread.
+//
+// `token_capacity` bounds the batch buffers. A decode-only deployment can pass
+// 1 and skip the prefill memory; `pp512` passes 512. The zero value owns
+// nothing and destroys cleanly.
+Qwen4_Moe_Cpu_Scratch :: struct {
+	allocator:          mem.Allocator,
+	dim:                int,
+	ff:                 int,
+	expert_capacity:    int,
+	token_capacity:     int,
+	threads:            int,
+	// warm_experts is the per-layer expert count the bitset indexes, so bit
+	// index `layer*warm_experts + expert` names one routed expert.
+	warm_experts:       int,
+	workers:            []Qwen4_Moe_Cpu_Worker,
+	worker_arena:       []f32,
+	// expert_gate, expert_up and expert_swiglu hold `expert_capacity * ff`
+	// rows each, written by the tiled gate+up dispatch and consumed by the
+	// tiled down dispatch.
+	expert_arena:       []f32,
+	expert_gate:        []f32,
+	expert_up:          []f32,
+	expert_swiglu:      []f32,
+	batch_arena:        []f32,
+	batch_x:            []f32,
+	batch_gate:         []f32,
+	batch_up:           []f32,
+	batch_swiglu:       []f32,
+	batch_down:         []f32,
+	batch_in_scratch:   cpu.Scratch,
+	batch_down_scratch: cpu.Scratch,
+	warm:               []u64,
+}
+
+// qwen4_moe_cpu_scratch_init allocates the whole fast-path workspace for
+// `dim`-wide activations, `ff`-wide expert hidden rows, at most `max_experts`
+// missed experts and at most `max_tokens` batched tokens, with `threads`
+// private workers. The warm bitset covers `warm_layers * warm_experts` routed
+// experts and defaults to the observed 40 x 256 model.
+//
+// It returns false on invalid geometry or out of memory, leaving the workspace
+// zeroed. Re-initialising an initialized workspace releases the old buffers
+// first. Only this call allocates; the runners do not.
+qwen4_moe_cpu_scratch_init :: proc(
+	ws: ^Qwen4_Moe_Cpu_Scratch,
+	dim, ff, max_experts, max_tokens, threads: int,
+	warm_experts := QWEN4_MOE_CPU_DEFAULT_EXPERTS,
+	warm_layers := QWEN4_MOE_CPU_DEFAULT_LAYERS,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> bool {
+	if ws == nil {
+		return false
+	}
+	qwen4_moe_cpu_scratch_destroy(ws, loc)
+	if dim <= 0 || ff <= 0 || max_experts <= 0 || max_tokens <= 0 || threads <= 0 {
+		return false
+	}
+	if warm_experts <= 0 || warm_layers <= 0 {
+		return false
+	}
+	if warm_experts > max(int)/8 || warm_layers > max(int)/warm_experts {
+		return false
+	}
+	if max_experts > max(int)/3 || ff > max(int)/(3*max_experts) {
+		return false
+	}
+	if max_tokens > max(int)/(2*dim) || ff > max(int)/(3*max_tokens) {
+		return false
+	}
+	if threads > max(int)/(3*ff+2*dim) {
+		return false
+	}
+
+	built: Qwen4_Moe_Cpu_Scratch
+	built.allocator = allocator
+	built.dim = dim
+	built.ff = ff
+	built.expert_capacity = max_experts
+	built.token_capacity = max_tokens
+	built.threads = threads
+	built.warm_experts = warm_experts
+	ok := false
+	defer if !ok {
+		qwen4_moe_cpu_scratch_destroy(&built, loc)
+	}
+
+	workers, workers_err := make([]Qwen4_Moe_Cpu_Worker, threads, allocator, loc)
+	if workers_err != nil {
+		return false
+	}
+	built.workers = workers
+
+	// One cache line of slack per worker lets every partial start aligned
+	// without assuming anything about the arena's own alignment.
+	pad := QWEN4_MOE_CPU_CACHE_LINE/size_of(f32)
+	stride := 3*ff + 2*dim + pad
+	worker_arena, worker_err := make([]f32, threads*stride, allocator, loc)
+	if worker_err != nil {
+		return false
+	}
+	built.worker_arena = worker_arena
+
+	for index in 0..<threads {
+		base := index*stride
+		worker := &built.workers[index]
+		worker.gate = worker_arena[base:][:ff]
+		worker.up = worker_arena[base+ff:][:ff]
+		worker.swiglu = worker_arena[base+2*ff:][:ff]
+		worker.down = worker_arena[base+3*ff:][:dim]
+		partial_raw := worker_arena[base+3*ff+dim:][:dim+pad]
+		worker.partial = qwen4_moe_cpu_aligned(partial_raw, dim)
+		if scratch_err := cpu.scratch_init(&worker.scratch, max(dim, ff), 1, allocator, loc); scratch_err != nil {
+			return false
+		}
+	}
+
+	expert_arena, expert_err := make([]f32, 3*max_experts*ff, allocator, loc)
+	if expert_err != nil {
+		return false
+	}
+	built.expert_arena = expert_arena
+	built.expert_gate = expert_arena[:max_experts*ff]
+	built.expert_up = expert_arena[max_experts*ff:][:max_experts*ff]
+	built.expert_swiglu = expert_arena[2*max_experts*ff:][:max_experts*ff]
+
+	batch_arena, batch_err := make([]f32, max_tokens*(3*ff+2*dim), allocator, loc)
+	if batch_err != nil {
+		return false
+	}
+	built.batch_arena = batch_arena
+	built.batch_gate = batch_arena[:max_tokens*ff]
+	built.batch_up = batch_arena[max_tokens*ff:][:max_tokens*ff]
+	built.batch_swiglu = batch_arena[2*max_tokens*ff:][:max_tokens*ff]
+	built.batch_x = batch_arena[3*max_tokens*ff:][:max_tokens*dim]
+	built.batch_down = batch_arena[3*max_tokens*ff+max_tokens*dim:][:max_tokens*dim]
+
+	if in_err := cpu.scratch_init(&built.batch_in_scratch, dim, max_tokens, allocator, loc); in_err != nil {
+		return false
+	}
+	if down_err := cpu.scratch_init(&built.batch_down_scratch, ff, max_tokens, allocator, loc); down_err != nil {
+		return false
+	}
+
+	bit_count := warm_layers*warm_experts
+	warm, warm_err := make([]u64, (bit_count+63)/64, allocator, loc)
+	if warm_err != nil {
+		return false
+	}
+	built.warm = warm
+
+	ws^ = built
+	ok = true
+	return true
+}
+
+// qwen4_moe_cpu_scratch_destroy releases every buffer the workspace owns,
+// including the per-worker activation staging. A zero workspace and a second
+// call are no-ops.
+qwen4_moe_cpu_scratch_destroy :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, loc := #caller_location) {
+	if ws == nil {
+		return
+	}
+	allocator := ws.allocator
+	for &worker in ws.workers {
+		cpu.scratch_destroy(&worker.scratch)
+	}
+	cpu.scratch_destroy(&ws.batch_in_scratch)
+	cpu.scratch_destroy(&ws.batch_down_scratch)
+	if ws.workers != nil {
+		delete(ws.workers, allocator, loc)
+	}
+	if ws.worker_arena != nil {
+		delete(ws.worker_arena, allocator, loc)
+	}
+	if ws.expert_arena != nil {
+		delete(ws.expert_arena, allocator, loc)
+	}
+	if ws.batch_arena != nil {
+		delete(ws.batch_arena, allocator, loc)
+	}
+	if ws.warm != nil {
+		delete(ws.warm, allocator, loc)
+	}
+	ws^ = {}
+}
+
+// qwen4_moe_cpu_is_warm reports whether expert `expert` of `layer` is already
+// resident, i.e. whether an earlier step streamed its weights. An out-of-range
+// index is reported as cold.
+qwen4_moe_cpu_is_warm :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, layer, expert: int) -> bool {
+	if ws == nil || ws.warm == nil || ws.warm_experts <= 0 {
+		return false
+	}
+	if layer < 0 || expert < 0 || expert >= ws.warm_experts {
+		return false
+	}
+	bit := layer*ws.warm_experts + expert
+	if bit/64 >= len(ws.warm) {
+		return false
+	}
+	return ws.warm[bit/64] & (u64(1) << u64(bit%64)) != 0
+}
+
+// qwen4_moe_cpu_mark_warm records that expert `expert` of `layer` has been
+// streamed, so later steps skip its readahead. An out-of-range index is
+// ignored.
+qwen4_moe_cpu_mark_warm :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, layer, expert: int) {
+	if ws == nil || ws.warm == nil || ws.warm_experts <= 0 {
+		return
+	}
+	if layer < 0 || expert < 0 || expert >= ws.warm_experts {
+		return
+	}
+	bit := layer*ws.warm_experts + expert
+	if bit/64 >= len(ws.warm) {
+		return
+	}
+	ws.warm[bit/64] |= u64(1) << u64(bit%64)
+}
+
+// qwen4_moe_cpu_clear_warm forgets every warm expert, which is what a residency
+// change or a new sequence wants: the next touch asks for readahead again.
+qwen4_moe_cpu_clear_warm :: proc(ws: ^Qwen4_Moe_Cpu_Scratch) {
+	if ws == nil {
+		return
+	}
+	for &word in ws.warm {
+		word = 0
+	}
+}
+
+// qwen4_moe_cpu_run_decode accumulates the weighted routed output of the missed
+// experts of one token into `out`, allocating nothing.
+//
+// `x` is the token's `dim`-wide activation, `refs` the missed experts in router
+// order and `out` a zeroed `dim`-wide buffer the results are added to, so a
+// caller that also has GPU-resident experts can keep their contributions.
+// `layer` indexes the warm bitset.
+//
+// Six misses or more run as a single dispatch with one expert per worker; one
+// to five misses run as two tiled dispatches over all workers. A nil or
+// single-threaded `pool` streams the same work inline. It returns false for an
+// uninitialized workspace, a block whose expert geometry disagrees with the
+// workspace, or buffers that are too short.
+qwen4_moe_cpu_run_decode :: proc(
+	ws: ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	layer: int,
+	x: []f32,
+	refs: []Qwen4_Moe_Cpu_Expert_Ref,
+	out: []f32,
+	pool: ^tensor.Thread_Pool = nil,
+) -> bool {
+	if ws == nil || block == nil || layer < 0 {
+		return false
+	}
+	if len(x) < ws.dim || len(out) < ws.dim {
+		return false
+	}
+	if len(refs) > ws.expert_capacity {
+		return false
+	}
+	if !qwen4_moe_cpu_block_fits(ws, block) {
+		return false
+	}
+	if len(refs) == 0 {
+		return true
+	}
+	expert_count := qwen4_moe_cpu_expert_count(block)
+	for &ref in refs {
+		if ref.expert_id < 0 || ref.expert_id >= expert_count {
+			return false
+		}
+		qwen4_moe_cpu_touch(ws, block, layer, ref.expert_id)
+	}
+
+	workers_used := 0
+	if len(refs) >= QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN {
+		workers_used = qwen4_moe_cpu_run_decode_single(ws, block, x, refs, pool)
+	} else {
+		qwen4_moe_cpu_run_decode_tiled(ws, block, x, refs, pool)
+		workers_used = ws.threads
+	}
+	qwen4_moe_cpu_combine(ws, out, workers_used)
+	return true
+}
+
+// qwen4_moe_cpu_run_buckets accumulates the weighted expert output of every CPU
+// bucket of a batched step into a token-major `out_partials`, allocating
+// nothing.
+//
+// `x` is token-major `[token_count, dim]`; bucket `b` gathers the activations of
+// its entries, streams that expert's gate, up and down weights once for the
+// whole bucket with `cpu.mat_mul`, and adds `weight * output` into the entry's
+// token row. `layer` indexes the warm bitset. It returns false for an
+// uninitialized workspace, a bucket larger than the workspace token capacity,
+// or buffers that are too short. A routes workspace that was never split has no
+// CPU bucket and a build with no assignment has no bucket, so both are no-op
+// successes; entries naming a token outside `token_count` are skipped by the
+// gather and the scatter alike.
+//
+// Entries are visited in bucket order, which is expert-major, so the per-token
+// additions are not in router-slot order. The difference from a slot-major
+// accumulation is in the last bits of the sum only.
+qwen4_moe_cpu_run_buckets :: proc(
+	ws: ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	layer: int,
+	routes: ^Qwen4_Batch_Routes,
+	x: []f32,
+	out_partials: []f32,
+	pool: ^tensor.Thread_Pool = nil,
+) -> bool {
+	if ws == nil || block == nil || routes == nil || layer < 0 {
+		return false
+	}
+	token_count := routes.token_count
+	if token_count <= 0 {
+		return true
+	}
+	if token_count > ws.token_capacity {
+		return false
+	}
+	if len(x) < token_count*ws.dim || len(out_partials) < token_count*ws.dim {
+		return false
+	}
+	if !qwen4_moe_cpu_block_fits(ws, block) {
+		return false
+	}
+
+	dim := ws.dim
+	ff := ws.ff
+	for &bucket in routes.cpu_buckets {
+		count := int(bucket.count)
+		if count <= 0 {
+			continue
+		}
+		if count > ws.token_capacity {
+			return false
+		}
+		offset := int(bucket.offset)
+		if offset < 0 || offset > len(routes.entries) || count > len(routes.entries)-offset {
+			return false
+		}
+		expert := int(bucket.expert_id)
+		if expert < 0 || expert >= qwen4_moe_cpu_expert_count(block) {
+			return false
+		}
+		qwen4_moe_cpu_touch(ws, block, layer, expert)
+
+		for entry_index in 0..<count {
+			entry := routes.entries[offset+entry_index]
+			token := int(entry.token_idx)
+			if token < 0 || token >= token_count {
+				continue
+			}
+			copy(ws.batch_x[entry_index*dim:], x[token*dim:(token+1)*dim])
+		}
+
+		gate := qwen4_moe_cpu_expert_weight(block.ffn_gate_exps, expert, 0, ff)
+		up := qwen4_moe_cpu_expert_weight(block.ffn_up_exps, expert, 0, ff)
+		down := qwen4_moe_cpu_expert_weight(block.ffn_down_exps, expert, 0, dim)
+		if gate.data == nil || up.data == nil || down.data == nil {
+			return false
+		}
+
+		// One weight pass per projection for the whole bucket: the expert's
+		// 1.8 MiB is read once no matter how many tokens landed in it.
+		cpu.mat_mul(ws.batch_gate, gate, ws.batch_x, count, &ws.batch_in_scratch, pool)
+		cpu.mat_mul(ws.batch_up, up, ws.batch_x, count, &ws.batch_in_scratch, pool)
+		for token in 0..<count {
+			cpu.swiglu(
+				ws.batch_swiglu[token*ff:][:ff],
+				ws.batch_gate[token*ff:][:ff],
+				ws.batch_up[token*ff:][:ff],
+			)
+		}
+		cpu.mat_mul(ws.batch_down, down, ws.batch_swiglu, count, &ws.batch_down_scratch, pool)
+
+		for entry_index in 0..<count {
+			entry := routes.entries[offset+entry_index]
+			token := int(entry.token_idx)
+			if token < 0 || token >= token_count {
+				continue
+			}
+			target := out_partials[token*dim:][:dim]
+			source := ws.batch_down[entry_index*dim:][:dim]
+			weight := entry.weight
+			for value, channel in source {
+				target[channel] += weight*value
+			}
+		}
+	}
+	return true
+}
+
+// qwen4_moe_cpu_run_decode_single assigns one missed expert per worker inside a
+// single dispatch and returns the number of worker partials that hold a result.
+@(private)
+qwen4_moe_cpu_run_decode_single :: proc(
+	ws: ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	x: []f32,
+	refs: []Qwen4_Moe_Cpu_Expert_Ref,
+	pool: ^tensor.Thread_Pool,
+) -> int {
+	units := min(len(refs), ws.threads)
+	job := Qwen4_Moe_Cpu_Decode_Job {
+		ws    = ws,
+		block = block,
+		x     = x,
+		refs  = refs,
+		units = units,
+	}
+	tensor.parallel_for(pool, units, rawptr(&job), qwen4_moe_cpu_decode_body)
+	return units
+}
+
+// qwen4_moe_cpu_run_decode_tiled spreads the fused gate+up rows and then the
+// down rows of up to five missed experts across every worker, in two
+// dispatches.
+@(private)
+qwen4_moe_cpu_run_decode_tiled :: proc(
+	ws: ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	x: []f32,
+	refs: []Qwen4_Moe_Cpu_Expert_Ref,
+	pool: ^tensor.Thread_Pool,
+) {
+	// Enough row parts that every worker has one, but never more parts than
+	// the expert has hidden rows.
+	split := 1
+	if len(refs) > 0 {
+		split = (ws.threads+len(refs)-1)/len(refs)
+	}
+	split = clamp(split, 1, ws.ff)
+
+	units := len(refs)*split
+	slots := min(units, ws.threads)
+	gate_job := Qwen4_Moe_Cpu_Gate_Job {
+		ws    = ws,
+		block = block,
+		x     = x,
+		refs  = refs,
+		units = units,
+		slots = slots,
+		split = split,
+	}
+	tensor.parallel_for(pool, slots, rawptr(&gate_job), qwen4_moe_cpu_gate_body)
+
+	down_job := Qwen4_Moe_Cpu_Down_Job {
+		ws    = ws,
+		block = block,
+		refs  = refs,
+		units = ws.threads,
+	}
+	tensor.parallel_for(pool, ws.threads, rawptr(&down_job), qwen4_moe_cpu_down_body)
+}
+
+// Qwen4_Moe_Cpu_Decode_Job is the single-dispatch decode plan: `units` workers
+// each stream the experts whose index matches their slot modulo `units`.
+@(private)
+Qwen4_Moe_Cpu_Decode_Job :: struct {
+	ws:    ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	x:     []f32,
+	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
+	units: int,
+}
+
+// qwen4_moe_cpu_decode_body streams whole experts, one per worker, and folds
+// each expert's router weight into the worker's partial as it goes.
+@(private)
+qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_Moe_Cpu_Decode_Job)(user_data)
+	ws := job.ws
+	dim := ws.dim
+	ff := ws.ff
+	for slot in start..<end {
+		worker := &ws.workers[slot]
+		qwen4_moe_cpu_clear(worker.partial)
+		for index := slot; index < len(job.refs); index += job.units {
+			ref := job.refs[index]
+			gate := qwen4_moe_cpu_expert_weight(job.block.ffn_gate_exps, ref.expert_id, 0, ff)
+			up := qwen4_moe_cpu_expert_weight(job.block.ffn_up_exps, ref.expert_id, 0, ff)
+			down := qwen4_moe_cpu_expert_weight(job.block.ffn_down_exps, ref.expert_id, 0, dim)
+			if gate.data == nil || up.data == nil || down.data == nil {
+				continue
+			}
+			// gate and up share the same encoded input row, and down consumes
+			// the SwiGLU product, so the three streams cover the expert once.
+			cpu.mat_vec(worker.gate, gate, job.x, &worker.scratch)
+			cpu.mat_vec(worker.up, up, job.x, &worker.scratch)
+			cpu.swiglu(worker.swiglu, worker.gate, worker.up)
+			cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch)
+			weight := ref.weight
+			for value, channel in worker.down {
+				worker.partial[channel] += weight*value
+			}
+		}
+	}
+}
+
+// Qwen4_Moe_Cpu_Gate_Job is the first tiled dispatch: each unit owns one
+// `ff/split` row range of one expert's gate and up projections.
+@(private)
+Qwen4_Moe_Cpu_Gate_Job :: struct {
+	ws:    ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	x:     []f32,
+	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
+	units: int,
+	slots: int,
+	split: int,
+}
+
+// qwen4_moe_cpu_gate_body streams the gate and up rows of one expert range and
+// writes their SwiGLU product, so the second dispatch only has to stream down.
+// Slot `slot` of `slots` owns the contiguous unit range that splits `units`.
+@(private)
+qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_Moe_Cpu_Gate_Job)(user_data)
+	ws := job.ws
+	ff := ws.ff
+	for slot in start..<end {
+		unit_start, unit_count := qwen4_moe_cpu_row_split(job.units, slot, job.slots)
+		for unit in unit_start..<unit_start+unit_count {
+			if job.split <= 0 {
+				continue
+			}
+			expert_slot := unit/job.split
+			if expert_slot >= len(job.refs) {
+				continue
+			}
+			part := unit%job.split
+			row_start, row_count := qwen4_moe_cpu_row_split(ff, part, job.split)
+			if row_count <= 0 {
+				continue
+			}
+			ref := job.refs[expert_slot]
+			gate := qwen4_moe_cpu_expert_weight(job.block.ffn_gate_exps, ref.expert_id, row_start, row_count)
+			up := qwen4_moe_cpu_expert_weight(job.block.ffn_up_exps, ref.expert_id, row_start, row_count)
+			if gate.data == nil || up.data == nil {
+				continue
+			}
+			worker := &ws.workers[slot]
+			base := ref.expert_id*ff+row_start
+			gate_dst := ws.expert_gate[base:][:row_count]
+			up_dst := ws.expert_up[base:][:row_count]
+			swiglu_dst := ws.expert_swiglu[base:][:row_count]
+			cpu.mat_vec(gate_dst, gate, job.x, &worker.scratch)
+			cpu.mat_vec(up_dst, up, job.x, &worker.scratch)
+			cpu.swiglu(swiglu_dst, gate_dst, up_dst)
+		}
+	}
+}
+
+// Qwen4_Moe_Cpu_Down_Job is the second tiled dispatch: each unit owns one
+// contiguous `dim/units` range of output rows.
+@(private)
+Qwen4_Moe_Cpu_Down_Job :: struct {
+	ws:    ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
+	units: int,
+}
+
+// qwen4_moe_cpu_down_body streams the down rows of every missed expert against
+// the SwiGLU rows the first dispatch produced, weighted per expert.
+@(private)
+qwen4_moe_cpu_down_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_Moe_Cpu_Down_Job)(user_data)
+	ws := job.ws
+	dim := ws.dim
+	ff := ws.ff
+	for unit in start..<end {
+		worker := &ws.workers[unit]
+		qwen4_moe_cpu_clear(worker.partial)
+		row_start, row_count := qwen4_moe_cpu_row_split(dim, unit, job.units)
+		if row_count <= 0 {
+			continue
+		}
+		buf := worker.down[:row_count]
+		for &ref in job.refs {
+			down := qwen4_moe_cpu_expert_weight(job.block.ffn_down_exps, ref.expert_id, row_start, row_count)
+			if down.data == nil {
+				continue
+			}
+			source := ws.expert_swiglu[ref.expert_id*ff:][:ff]
+			cpu.mat_vec(buf, down, source, &worker.scratch)
+			weight := ref.weight
+			for value, channel in buf {
+				worker.partial[row_start+channel] += weight*value
+			}
+		}
+	}
+}
+
+// qwen4_moe_cpu_combine adds the first `workers_used` worker partials into
+// `out`. Each partial is a separate sequential pass, so the fold reads whole
+// cache lines and the compiler can vectorize it.
+@(private)
+qwen4_moe_cpu_combine :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, out: []f32, workers_used: int) {
+	if ws == nil || workers_used <= 0 {
+		return
+	}
+	count := min(workers_used, len(ws.workers))
+	for worker_index in 0..<count {
+		for value, channel in ws.workers[worker_index].partial {
+			out[channel] += value
+		}
+	}
+}
+
+// qwen4_moe_cpu_touch asks the kernel for readahead of one expert's three
+// projections the first time the expert is streamed, then records it as warm so
+// later steps issue no readahead syscall at all.
+@(private)
+qwen4_moe_cpu_touch :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, block: ^Qwen4_Block_Weights, layer, expert: int) {
+	if qwen4_moe_cpu_is_warm(ws, layer, expert) {
+		return
+	}
+	qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_gate_exps, expert))
+	qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_up_exps, expert))
+	qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_down_exps, expert))
+	qwen4_moe_cpu_mark_warm(ws, layer, expert)
+}
+
+// qwen4_moe_cpu_expert_weight views `row_count` rows of expert `expert`,
+// starting at `row_start`, of a rank 3 routed-expert tensor as a row-major
+// weight matrix. A view that cannot address that range returns a nil payload.
+@(private)
+qwen4_moe_cpu_expert_weight :: proc(
+	view: Tensor_View,
+	expert, row_start, row_count: int,
+) -> cpu.Mat_Weight {
+	data := expert_slice(view, expert)
+	if data == nil || row_count <= 0 || row_start < 0 {
+		return {}
+	}
+	row_bytes := tensor_view_row_bytes(view)
+	if row_bytes <= 0 {
+		return {}
+	}
+	offset := row_start*row_bytes
+	if offset > len(data) || row_count > (len(data)-offset)/row_bytes {
+		return {}
+	}
+	return cpu.Mat_Weight {
+		data = data[offset:offset+row_count*row_bytes],
+		dtype = view.dtype,
+		rows = row_count,
+		cols = view.cols,
+	}
+}
+
+// qwen4_moe_cpu_block_fits reports whether one block's routed-expert tensors
+// have exactly the geometry and dtypes the workspace and the quantized kernels
+// were sized for. It is the guard that keeps a mis-sized model from reading
+// past a payload inside a worker.
+@(private)
+qwen4_moe_cpu_block_fits :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, block: ^Qwen4_Block_Weights) -> bool {
+	gate := block.ffn_gate_exps
+	up := block.ffn_up_exps
+	down := block.ffn_down_exps
+	if gate.cols != ws.dim || up.cols != ws.dim || down.cols != ws.ff {
+		return false
+	}
+	if !qwen4_moe_cpu_supported_dtype(gate.dtype) ||
+	   !qwen4_moe_cpu_supported_dtype(up.dtype) ||
+	   !qwen4_moe_cpu_supported_dtype(down.dtype) {
+		return false
+	}
+	if expert_slice_bytes(gate) != ws.ff*tensor_view_row_bytes(gate) {
+		return false
+	}
+	if expert_slice_bytes(up) != ws.ff*tensor_view_row_bytes(up) {
+		return false
+	}
+	if expert_slice_bytes(down) != ws.dim*tensor_view_row_bytes(down) {
+		return false
+	}
+	return expert_slice_count(gate) > 0 && expert_slice_count(up) > 0 && expert_slice_count(down) > 0
+}
+
+// qwen4_moe_cpu_expert_count is the routed expert count all three expert
+// tensors agree on. A block with mismatched counts addresses nothing.
+@(private)
+qwen4_moe_cpu_expert_count :: proc(block: ^Qwen4_Block_Weights) -> int {
+	gate := expert_slice_count(block.ffn_gate_exps)
+	return min(gate, min(expert_slice_count(block.ffn_up_exps), expert_slice_count(block.ffn_down_exps)))
+}
+
+// qwen4_moe_cpu_supported_dtype reports whether the quantized kernels can
+// stream a weight of this type. The activation-only and index types are not
+// weight formats the MoE tensors may use.
+@(private)
+qwen4_moe_cpu_supported_dtype :: proc(dtype: tensor.DType) -> bool {
+	switch dtype {
+	case .F32, .F16, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ4_NL:
+		return true
+	case .Q8_K, .I32, .U32:
+		return false
+	}
+	return false
+}
+
+// qwen4_moe_cpu_row_split maps part `part` of `parts` onto a contiguous range of
+// `rows`, handing the remainder one row at a time to the leading parts.
+@(private)
+qwen4_moe_cpu_row_split :: proc(rows, part, parts: int) -> (start, count: int) {
+	if rows <= 0 || parts <= 0 || part < 0 || part >= parts {
+		return 0, 0
+	}
+	base := rows/parts
+	remainder := rows%parts
+	start = part*base+min(part, remainder)
+	count = base
+	if part < remainder {
+		count += 1
+	}
+	return
+}
+
+// qwen4_moe_cpu_aligned returns a `count`-element window of `raw` whose first
+// element starts on a cache line. `raw` must hold at least `count` elements
+// plus one cache line of slack.
+@(private)
+qwen4_moe_cpu_aligned :: proc(raw: []f32, count: int) -> []f32 {
+	if count <= 0 || len(raw) < count {
+		return raw
+	}
+	address := uintptr(raw_data(raw))
+	offset := address%uintptr(QWEN4_MOE_CPU_CACHE_LINE)
+	if offset == 0 {
+		return raw[:count]
+	}
+	skip := int((uintptr(QWEN4_MOE_CPU_CACHE_LINE)-offset)/uintptr(size_of(f32)))
+	return raw[skip:][:count]
+}
+
+// qwen4_moe_cpu_clear zeroes a slice in place.
+@(private)
+qwen4_moe_cpu_clear :: proc(values: []f32) {
+	for &value in values {
+		value = 0
+	}
+}
