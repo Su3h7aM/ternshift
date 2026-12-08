@@ -1,0 +1,33 @@
+#version 460
+
+// Elementwise addition for LFM3 fused residual paths:
+//   dst[i] = a[i] + b[i] for i < count
+//
+// `dst` may alias `a` or `b`: every invocation reads its inputs before writing
+// its own disjoint output element.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer InputA {
+	float a[];
+};
+
+layout(binding = 1) readonly buffer InputB {
+	float b[];
+};
+
+layout(binding = 2) buffer OutputDst {
+	float dst[];
+};
+
+layout(push_constant) uniform Params {
+	uint count;
+} params;
+
+void main() {
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= params.count) {
+		return;
+	}
+	dst[index] = a[index] + b[index];
+}

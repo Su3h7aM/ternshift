@@ -1,0 +1,164 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// LFM3 grouped-query attention, one Wave64 workgroup per (token, query head),
+// online-softmax decode: no score buffer, no second pass.
+//
+// Heads map contiguously exactly like the CPU backend:
+//   kv_head = head * n_head_kv / n_head
+// Keys are visible when key_pos <= pos and, if swa_window > 0,
+// pos - key_pos < swa_window. The KV cache is the same
+// `[max_seq][n_head_kv * head_dim]` layout written by lfm3_qk_norm_rope_kv, in
+// F32 or packed binary16 (`kv_cache_f16`).
+//
+// Lane d owns output dimensions d and d + 64, so head_dim <= 128. Every lane
+// recomputes the same scalar softmax state from the group-reduced dot product,
+// which keeps the online update identical across the wave. An optional attention
+// gate multiplies head h by sigmoid(gate[token, h]).
+//
+// Works unchanged for decode (n_tokens = 1) and prefill (n_tokens > 1): the
+// prefill dispatch simply launches one workgroup per (token, head).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Q {
+	float q[];
+};
+
+layout(binding = 1) writeonly buffer Out {
+	float out_value[];
+};
+
+layout(binding = 2) readonly buffer KCache {
+	uint k_cache[];
+};
+
+layout(binding = 3) readonly buffer VCache {
+	uint v_cache[];
+};
+
+layout(binding = 4) readonly buffer Gate {
+	float gate[];
+};
+
+layout(push_constant) uniform Params {
+	uint n_tokens;
+	uint n_head;
+	uint n_head_kv;
+	uint head_dim;
+	uint start_pos;
+	uint swa_window;
+	uint has_gate;
+	uint kv_cache_f16;
+	float scale;
+} params;
+
+shared float group_red[64];
+
+// Whole-workgroup sum; Wave64 uses the native subgroup reduction.
+float group_sum(float value) {
+	if (gl_SubgroupSize == 64u) {
+		return subgroupAdd(value);
+	}
+	float partial_sum = subgroupAdd(value);
+	if (gl_SubgroupInvocationID == 0u) {
+		group_red[gl_SubgroupID] = partial_sum;
+	}
+	barrier();
+	uint groups = 64u / gl_SubgroupSize;
+	float total = 0.0;
+	for (uint i = 0u; i < groups; ++i) {
+		total += group_red[i];
+	}
+	barrier();
+	return total;
+}
+
+float load_k(uint element) {
+	if (params.kv_cache_f16 != 0u) {
+		vec2 packed = unpackHalf2x16(k_cache[element >> 1u]);
+		return (element & 1u) == 0u ? packed.x : packed.y;
+	}
+	return uintBitsToFloat(k_cache[element]);
+}
+
+float load_v(uint element) {
+	if (params.kv_cache_f16 != 0u) {
+		vec2 packed = unpackHalf2x16(v_cache[element >> 1u]);
+		return (element & 1u) == 0u ? packed.x : packed.y;
+	}
+	return uintBitsToFloat(v_cache[element]);
+}
+
+void main() {
+	uint lane = gl_LocalInvocationIndex;
+	uint token = gl_WorkGroupID.x / params.n_head;
+	uint head = gl_WorkGroupID.x % params.n_head;
+	if (token >= params.n_tokens) {
+		return;
+	}
+	uint pos = params.start_pos + token;
+	uint kv_head = head * params.n_head_kv / params.n_head;
+	uint query_base = (token * params.n_head + head) * params.head_dim;
+	uint kv_dim = params.n_head_kv * params.head_dim;
+	uint cache_head = kv_head * params.head_dim;
+
+	uint first_key = 0u;
+	if (params.swa_window > 0u && pos + 1u > params.swa_window) {
+		first_key = pos + 1u - params.swa_window;
+	}
+
+	bool has_dim0 = lane < params.head_dim;
+	bool has_dim1 = lane + 64u < params.head_dim;
+	float q0 = 0.0;
+	float q1 = 0.0;
+	if (has_dim0) {
+		q0 = q[query_base + lane];
+	}
+	if (has_dim1) {
+		q1 = q[query_base + lane + 64u];
+	}
+
+	float running_max = -uintBitsToFloat(0x7f800000u);
+	float running_sum = 0.0;
+	float acc0 = 0.0;
+	float acc1 = 0.0;
+
+	for (uint key = first_key; key <= pos; ++key) {
+		uint k_base = key * kv_dim + cache_head;
+		float partial = 0.0;
+		if (has_dim0) {
+			partial += q0 * load_k(k_base + lane);
+		}
+		if (has_dim1) {
+			partial += q1 * load_k(k_base + lane + 64u);
+		}
+		float score = group_sum(partial) * params.scale;
+
+		float new_max = max(running_max, score);
+		float correction = exp(running_max - new_max);
+		float weight = exp(score - new_max);
+		running_sum = running_sum * correction + weight;
+		if (has_dim0) {
+			acc0 = acc0 * correction + weight * load_v(k_base + lane);
+		}
+		if (has_dim1) {
+			acc1 = acc1 * correction + weight * load_v(k_base + lane + 64u);
+		}
+		running_max = new_max;
+	}
+
+	float inv_sum = 1.0 / running_sum;
+	float gate_scale = 1.0;
+	if (params.has_gate != 0u) {
+		gate_scale = 1.0 / (1.0 + exp(-gate[token * params.n_head + head]));
+	}
+	uint out_base = (token * params.n_head + head) * params.head_dim;
+	if (has_dim0) {
+		out_value[out_base + lane] = acc0 * inv_sum * gate_scale;
+	}
+	if (has_dim1) {
+		out_value[out_base + lane + 64u] = acc1 * inv_sum * gate_scale;
+	}
+}

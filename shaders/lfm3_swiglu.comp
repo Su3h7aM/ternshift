@@ -1,0 +1,33 @@
+#version 460
+
+// LFM3 SwiGLU activation:
+//   out[i] = silu(gate[i]) * up[i],  silu(x) = x / (1 + exp(-x))
+//
+// FP32 throughout: GCN4 (Polaris) has no fast packed FP16 path.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Gate {
+	float gate[];
+};
+
+layout(binding = 1) readonly buffer Up {
+	float up[];
+};
+
+layout(binding = 2) writeonly buffer Out {
+	float out_value[];
+};
+
+layout(push_constant) uniform Params {
+	uint count;
+} params;
+
+void main() {
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= params.count) {
+		return;
+	}
+	float g = gate[index];
+	out_value[index] = (g / (1.0 + exp(-g))) * up[index];
+}
