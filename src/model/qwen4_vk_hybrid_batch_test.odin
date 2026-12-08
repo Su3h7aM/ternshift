@@ -1014,13 +1014,10 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 	testing.expectf(t, accounted < 4750.0, "accounted VRAM %.1f MiB exceeds 4750 MiB", accounted)
 }
 
-// A verify window must be computed by the same code as an M=1 decode step:
-// every position's logits and residual row are byte-identical to feeding the
-// same tokens one at a time, and the state a full-accept commit leaves behind
-// is the sequential state. Rounding differences here accumulate over a decode
-// and eventually flip a near-tie argmax, which is why the batched window
-// kernels are opt-in (`qwen4_vk_hybrid_set_verify_batched`) and the exact
-// per-token path is the default.
+// A verify window runs through the token-parallel trunk by default. Every
+// position's logits and residual row must be byte-identical to feeding the
+// same tokens one at a time, and a full-accept commit must leave sequential
+// state behind.
 @(test)
 test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
@@ -1071,6 +1068,28 @@ test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	verify_counts := [2]int{1, 3}
+	for verify_count in verify_counts {
+		qwen4_state_reset(&fx.state)
+		_, short_err := qwen4_vk_hybrid_verify_batch(
+			&executor, &fx.state, tokens[:verify_count],
+			batch_logits[:verify_count*vocab], batch_res[:verify_count*hidden], &fx.scratch, &fx.pool,
+		)
+		if !testing.expectf(t, short_err == .None, "batched M=%d verify: %s", verify_count, qwen4_vk_hybrid_error_string(short_err)) {
+			return
+		}
+		for index in 0 ..< verify_count {
+			logits_diff := qwen4_vk_hybrid_batch_max_diff(
+				batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab],
+			)
+			res_diff := qwen4_vk_hybrid_batch_max_diff(
+				batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden],
+			)
+			testing.expectf(t, logits_diff == 0, "M=%d position %d logits differ from decode by %g", verify_count, index, logits_diff)
+			testing.expectf(t, res_diff == 0, "M=%d position %d residual differs from decode by %g", verify_count, index, res_diff)
+		}
+	}
+	qwen4_state_reset(&fx.state)
 	_, verify_err := qwen4_vk_hybrid_verify_batch(
 		&executor, &fx.state, tokens[:], batch_logits, batch_res, &fx.scratch, &fx.pool, &snap,
 	)
@@ -1138,7 +1157,7 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 		}
 	}
 	testing.expectf(t, built == 3, "expected the three GEMV-M pipelines, got %d", built)
-	// Six GEMM pipelines and the argmax pipeline come from the shared creator.
+	// Six GEMM pipelines, argmax and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
-	testing.expectf(t, created == 7+built, "batch build created %d cached pipelines, want %d", created, 7+built)
+	testing.expectf(t, created == 8+built, "batch build created %d cached pipelines, want %d", created, 8+built)
 }

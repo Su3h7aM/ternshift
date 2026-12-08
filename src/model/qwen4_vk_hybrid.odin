@@ -664,11 +664,6 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// trunk weights and the (lazily allocated) recurrent/KV state.
 	alignment:         u64,
 	trunk_enabled:     bool,
-	// verify_batched keeps M=2..5 speculative verification on the batched
-	// token-parallel trunk; see `qwen4_vk_hybrid_set_verify_batched`. Off by
-	// default, because a verify window must be computed by the same code as an
-	// M=1 decode step to stay byte-identical to it.
-	verify_batched:    bool,
 	trunk_dense_bytes: u64,
 	state_estimate_bytes: u64,
 	trunk_buffers:     Qwen4_Vk_Hybrid_Trunk_Buffers,
@@ -1449,23 +1444,6 @@ qwen4_vk_hybrid_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk
 		return {}
 	}
 	return executor.profile
-}
-
-// qwen4_vk_hybrid_set_verify_batched selects how
-// `qwen4_vk_hybrid_verify_batch` evaluates a speculative window.
-//
-// Off (the default) each position runs through
-// `qwen4_vk_hybrid_forward_token`, the same code an M=1 decode step runs, so a
-// verified window is byte-identical to the sequential decode of the same
-// tokens and speculative output cannot drift from M=1 greedy at any depth. On,
-// the window runs through the token-parallel trunk in one submission per layer:
-// faster, but the batched and per-token kernels round differently, and over a
-// long decode that difference is enough to flip a near-tie argmax.
-qwen4_vk_hybrid_set_verify_batched :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, batched: bool) {
-	if executor == nil {
-		return
-	}
-	executor.verify_batched = batched
 }
 
 // qwen4_vk_hybrid_set_freeze_promotions turns the promotion policy off or back
