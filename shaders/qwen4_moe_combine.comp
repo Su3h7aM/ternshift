@@ -1,0 +1,57 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Routed_Experts {
+	float values[];
+} routed_experts;
+
+layout(std430, binding = 1) readonly buffer Routed_Weights {
+	float values[];
+} routed_weights;
+
+layout(std430, binding = 2) readonly buffer Shared_Expert {
+	float values[];
+} shared_expert;
+
+layout(std430, binding = 3) readonly buffer Shared_Gate {
+	float value;
+} shared_gate;
+
+layout(std430, binding = 4) readonly buffer Cpu_Partial {
+	float values[];
+} cpu_partial;
+
+layout(std430, binding = 5) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint width;
+	uint gpu_experts;
+	uint has_cpu_partial;
+} params;
+
+float sigmoid(float x) {
+	return 1.0 / (1.0 + exp(-x));
+}
+
+void main() {
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= params.width) {
+		return;
+	}
+
+	float sum = 0.0;
+	for (uint expert = 0u; expert < params.gpu_experts; ++expert) {
+		sum = fma(
+			routed_weights.values[expert],
+			routed_experts.values[expert * params.width + index],
+			sum);
+	}
+	sum = fma(sigmoid(shared_gate.value), shared_expert.values[index], sum);
+	if (params.has_cpu_partial != 0u) {
+		sum += cpu_partial.values[index];
+	}
+	output_data.values[index] = sum;
+}
