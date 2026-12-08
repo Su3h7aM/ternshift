@@ -1,0 +1,101 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+
+// IQ4_XS GEMM for Wave64 GCN. Each workgroup computes an 8-row by 32-token
+// tile and reuses every decoded weight superblock across the token tile.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uint words[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint rows;
+	uint cols;
+	uint tokens;
+} params;
+
+#define TILE_ROWS 8u
+#define TILE_TOKENS 32u
+#define SUPERBLOCK_VALUES 256u
+#define WORDS_PER_SUPERBLOCK 34u
+shared float tile_w[TILE_ROWS * SUPERBLOCK_VALUES];
+shared float tile_x[TILE_TOKENS * SUPERBLOCK_VALUES];
+
+const float KVALUES_IQ4NL[16] = float[16](
+	-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+	1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	const uint row_lane = tid & (TILE_ROWS - 1u);
+	const uint token_lane = tid / TILE_ROWS;
+	const uint row_base = gl_WorkGroupID.x * TILE_ROWS;
+	const uint token_base = gl_WorkGroupID.y * TILE_TOKENS;
+	const uint block_count = params.cols / SUPERBLOCK_VALUES;
+	const uint row = row_base + row_lane;
+	const uint token = token_base + token_lane;
+	const bool row_live = row < params.rows;
+	const bool token_live = token < params.tokens;
+	float accumulator = 0.0;
+
+	for (uint block = 0u; block < block_count; ++block) {
+		for (uint index = tid; index < TILE_ROWS * SUPERBLOCK_VALUES; index += 256u) {
+			const uint tile_row = index / SUPERBLOCK_VALUES;
+			const uint k = index % SUPERBLOCK_VALUES;
+			const uint source_row = row_base + tile_row;
+			float decoded = 0.0;
+			if (source_row < params.rows) {
+				const uint block_word = (source_row * block_count + block) * WORDS_PER_SUPERBLOCK;
+				const uint header = weight_data.words[block_word];
+				const uint scale_low_word = weight_data.words[block_word + 1u];
+				const uint scale_group = k / 32u;
+				const uint scale_shift = (scale_group >> 1u) * 8u + (scale_group & 1u) * 4u;
+				const uint scale_low = (scale_low_word >> scale_shift) & 0x0fu;
+				const uint scale_high = (header >> (16u + scale_group * 2u)) & 0x03u;
+				const float d = unpackHalf2x16(header & 0xffffu).x;
+				const float scale = d * float(int(scale_low | (scale_high << 4u)) - 32);
+				const uint q_index = (k / 32u) * 16u + (k & 15u);
+				const uint q_word = weight_data.words[block_word + 2u + (q_index >> 2u)];
+				const uint q_byte = (q_word >> ((q_index & 3u) * 8u)) & 0xffu;
+				const uint q = (k & 16u) == 0u ? (q_byte & 0x0fu) : (q_byte >> 4u);
+				decoded = scale * KVALUES_IQ4NL[q];
+			}
+			tile_w[index] = decoded;
+		}
+
+		for (uint index = tid; index < TILE_TOKENS * SUPERBLOCK_VALUES; index += 256u) {
+			const uint tile_token = index / SUPERBLOCK_VALUES;
+			const uint k = index % SUPERBLOCK_VALUES;
+			const uint source_token = token_base + tile_token;
+			float value = 0.0;
+			if (source_token < params.tokens) {
+				const uint activation_index = source_token * params.cols + block * SUPERBLOCK_VALUES + k;
+				value = activations.values[activation_index >> 2u][activation_index & 3u];
+			}
+			tile_x[index] = value;
+		}
+		barrier();
+
+		if (row_live && token_live) {
+			const uint weight_offset = row_lane * SUPERBLOCK_VALUES;
+			const uint activation_offset = token_lane * SUPERBLOCK_VALUES;
+			[[unroll]] for (uint k = 0u; k < SUPERBLOCK_VALUES; ++k) {
+				accumulator = fma(tile_w[weight_offset + k], tile_x[activation_offset + k], accumulator);
+			}
+		}
+		barrier();
+	}
+
+	if (row_live && token_live) {
+		output_data.values[token * params.rows + row] = accumulator;
+	}
+}
