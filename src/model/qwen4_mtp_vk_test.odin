@@ -38,6 +38,12 @@ QWEN4_MTP_VK_TEST_ROTATE_TOLERANCE :: 0.0
 @(private)
 QWEN4_MTP_VK_TEST_STEPS :: 3
 
+// QWEN4_MTP_VK_TEST_ARGMAX_TOKEN is the greedy token the fixed test inputs
+// (seed 7 trunk state, token 1 embedding, then the previous draft fed back)
+// produce at every step, in both full-vocabulary and low-id shortlist modes.
+@(private)
+QWEN4_MTP_VK_TEST_ARGMAX_TOKEN :: 828
+
 @(private)
 QWEN4_MTP_VK_TEST_POOL_THREADS :: 8
 
@@ -270,6 +276,13 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 		testing.expectf(t, logit_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: logit cosine %.8f below %.4f", step, logit_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
 		testing.expectf(t, h_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: h_nextn cosine %.8f below %.4f", step, h_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
 		testing.expectf(t, cpu_token == gpu_result.draft_token, "step %d: argmax CPU %d vs GPU %d", step, cpu_token, gpu_result.draft_token)
+		// The GPU argmax (from the mapped partials) must equal the host scan of
+		// the same logits, and must be the deterministic token for these inputs.
+		host_index := qwen4_mtp_vk_argmax(gpu_result.logits)
+		testing.expectf(t, gpu_result.argmax_index == host_index, "step %d: GPU argmax index %d vs host scan %d", step, gpu_result.argmax_index, host_index)
+		testing.expectf(t, gpu_result.argmax_index == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d: GPU argmax index %d, want %d", step, gpu_result.argmax_index, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
+		testing.expectf(t, int(gpu_result.draft_token) == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d: GPU draft token %d, want %d", step, gpu_result.draft_token, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
+		testing.expectf(t, gpu_result.argmax_value == gpu_result.logits[gpu_result.argmax_index], "step %d: GPU argmax value %.8f vs logit %.8f", step, gpu_result.argmax_value, gpu_result.logits[gpu_result.argmax_index])
 
 		copy(h_trunk, cpu_h_copy)
 		token = cpu_token
@@ -692,10 +705,132 @@ qwen4_mtp_vk_shortlist_parity :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect_value(t, int(short.draft_token), target)
+	// The shortlist puts the full-vocab argmax first, so the GPU argmax index
+	// is 0 and the host must map it through shortlist_ids to the token.
+	testing.expect_value(t, short.argmax_index, 0)
+	testing.expect_value(t, short.argmax_value, short.logits[0])
 	testing.expect_value(t, len(short.logits), count)
 	diff := math.abs(f64(short.logits[0]) - f64(full_logits[target]))
 	fmt.printf("[qwen4-mtp-vk] shortlist argmax=%d full_logit=%.8f shortlist_logit=%.8f abs_diff=%.3e\n", target, full_logits[target], short.logits[0], diff)
 	testing.expectf(t, diff <= QWEN4_MTP_VK_TEST_SHORTLIST_TOLERANCE, "shortlist logit differs by %.3e", diff)
+}
+
+// qwen4_mtp_vk_gpu_argmax_matches_host pins the GPU argmax path end to end: for
+// the same fixed inputs at every step, the full-vocabulary head and both
+// shortlist sizes must return the host-scan argmax (828) whether the caller
+// requests the logits copy or takes the fast nil-output path, and the fast
+// path must return no output slices. Each mode is rewound to the step's start
+// so all modes see identical inputs and cache state.
+@(test)
+qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
+	if !qwen4_mtp_vk_test_model_present(t) {
+		return
+	}
+	model: Qwen4_Mtp_Vk_Test_Model
+	if !qwen4_mtp_vk_test_open(t, &model) {
+		return
+	}
+	defer qwen4_mtp_vk_test_close(&model)
+
+	pool: tensor.Thread_Pool
+	if pool_err := tensor.thread_pool_init(&pool, QWEN4_MTP_VK_TEST_POOL_THREADS); pool_err != tensor.Pool_Error.None {
+		testing.expectf(t, false, "thread pool init: %v", pool_err)
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	gpu: Qwen4_Mtp_Vk_State
+	if !qwen4_mtp_vk_test_state_init(t, &model, &gpu, &pool, 8) {
+		return
+	}
+	defer qwen4_mtp_vk_destroy(&gpu)
+
+	width := model.trunk.cfg.embedding_length
+	hidden := model.trunk.cfg.hc_count * width
+	vocab := model.trunk.cfg.vocab_size
+	h_trunk := make([]f32, hidden)
+	embedding := make([]f32, width)
+	logits_out := make([]f32, vocab)
+	h_out := make([]f32, hidden)
+	next_h := make([]f32, hidden)
+	defer delete(h_trunk)
+	defer delete(embedding)
+	defer delete(logits_out)
+	defer delete(h_out)
+	defer delete(next_h)
+
+	shortlist_32k := make([]u32, 32768)
+	shortlist_16k := make([]u32, 16384)
+	defer delete(shortlist_32k)
+	defer delete(shortlist_16k)
+	n32 := qwen4_mtp_vk_build_shortlist(shortlist_32k, nil, vocab)
+	n16 := qwen4_mtp_vk_build_shortlist(shortlist_16k, nil, vocab)
+	// With no recent tokens the builder emits the lowest ids in order, so the
+	// argmax position and the vocabulary token coincide in shortlist modes.
+	testing.expect_value(t, shortlist_32k[QWEN4_MTP_VK_TEST_ARGMAX_TOKEN], u32(QWEN4_MTP_VK_TEST_ARGMAX_TOKEN))
+	testing.expect_value(t, shortlist_16k[QWEN4_MTP_VK_TEST_ARGMAX_TOKEN], u32(QWEN4_MTP_VK_TEST_ARGMAX_TOKEN))
+
+	qwen4_mtp_vk_test_inputs(h_trunk, 7)
+	qwen4_mtp_vk_profile_reset(&gpu)
+	token := i32(1)
+	for step in 0 ..< QWEN4_MTP_VK_TEST_STEPS {
+		qwen4_mtp_vk_test_embedding(&model, token, embedding)
+		start_pos := gpu.pos
+		modes := [3]struct {
+			name:      string,
+			shortlist: []u32,
+			count:     int,
+		}{
+			{"full-248K", nil, vocab},
+			{"shortlist-32K", shortlist_32k[:n32], n32},
+			{"shortlist-16K", shortlist_16k[:n16], n16},
+		}
+		for mode, mode_index in modes {
+			testing.expect(t, qwen4_mtp_vk_rewind(&gpu, start_pos), "rewind to step start must succeed")
+			got, err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, logits_out = logits_out[:mode.count], h_nextn_out = h_out, shortlist_ids = mode.shortlist)
+			if !testing.expectf(t, err == .None, "step %d %s: %s", step, mode.name, qwen4_mtp_vk_error_string(err)) {
+				return
+			}
+			host_index := qwen4_mtp_vk_argmax(logits_out[:mode.count])
+			testing.expectf(t, got.argmax_index == host_index, "step %d %s: GPU argmax index %d vs host scan %d", step, mode.name, got.argmax_index, host_index)
+			testing.expectf(t, got.argmax_index == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d %s: GPU argmax index %d, want %d", step, mode.name, got.argmax_index, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
+			testing.expectf(t, int(got.draft_token) == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d %s: draft token %d, want %d", step, mode.name, got.draft_token, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
+			testing.expectf(t, got.argmax_value == logits_out[got.argmax_index], "step %d %s: GPU argmax value %.8f vs logit %.8f", step, mode.name, got.argmax_value, logits_out[got.argmax_index])
+			testing.expectf(t, len(got.logits) == mode.count && len(got.h_nextn) == hidden, "step %d %s: requested outputs not returned", step, mode.name)
+			fmt.printf("[qwen4-mtp-vk] gpu-argmax step=%d mode=%s gpu_index=%d host_index=%d draft=%d value=%.4f\n", step, mode.name, got.argmax_index, host_index, got.draft_token, got.argmax_value)
+			if mode_index == 0 {
+				copy(next_h, h_out)
+			}
+
+			// The fast path requests no outputs: it must agree exactly and
+			// return nil slices, without the host reading logits or h_nextn.
+			testing.expect(t, qwen4_mtp_vk_rewind(&gpu, start_pos), "rewind before fast path must succeed")
+			fast, fast_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, shortlist_ids = mode.shortlist)
+			if !testing.expectf(t, fast_err == .None, "step %d %s fast: %s", step, mode.name, qwen4_mtp_vk_error_string(fast_err)) {
+				return
+			}
+			testing.expectf(t, fast.argmax_index == got.argmax_index && fast.draft_token == got.draft_token && fast.argmax_value == got.argmax_value, "step %d %s: fast argmax (%d, %d) vs requested (%d, %d)", step, mode.name, fast.argmax_index, fast.draft_token, got.argmax_index, got.draft_token)
+			testing.expectf(t, fast.logits == nil && fast.h_nextn == nil, "step %d %s: fast path returned unrequested outputs", step, mode.name)
+		}
+		copy(h_trunk, next_h)
+		token = QWEN4_MTP_VK_TEST_ARGMAX_TOKEN
+	}
+
+	// Two runs (requested + fast) per mode per step, two fences each.
+	p := gpu.profile
+	testing.expectf(t, p.drafts == 18 && p.fences == 36, "expected 18 drafts and 36 fences, got %d drafts and %d fences", p.drafts, p.fences)
+
+	// Wrong-sized output slices are rejected before any submission runs.
+	bad := make([]f32, 3)
+	defer delete(bad)
+	pos_before := gpu.pos
+	fences_before := gpu.profile.fences
+	_, bad_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, logits_out = bad)
+	testing.expect_value(t, bad_err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
+	_, bad_h_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, h_nextn_out = bad)
+	testing.expect_value(t, bad_h_err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
+	testing.expect_value(t, gpu.pos, pos_before)
+	testing.expect_value(t, gpu.profile.fences, fences_before)
 }
 
 @(test)
@@ -841,22 +976,27 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 	}
 	for mode in modes {
 		qwen4_mtp_vk_reset(&gpu)
+		// The benchmark drives the fast greedy path: nil output slices, so the
+		// draft token comes from the GPU argmax partials and neither the logits
+		// nor h_nextn crosses PCIe. The printed total is therefore the honest
+		// warm ms/draft a greedy caller pays.
 		for _ in 0 ..< BENCH_WARMUP {
-			_, err := qwen4_mtp_vk_forward_step(&gpu, &pool, h_trunk, embedding, mode.shortlist)
-			if err != .None {
-				testing.expectf(t, false, "%s warm-up: %s", mode.name, qwen4_mtp_vk_error_string(err))
+			warm, err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, shortlist_ids = mode.shortlist)
+			if !testing.expectf(t, err == .None, "%s warm-up: %s", mode.name, qwen4_mtp_vk_error_string(err)) {
 				return
 			}
+			testing.expectf(t, warm.logits == nil && warm.h_nextn == nil, "%s warm-up: fast path must not request outputs", mode.name)
 		}
 		qwen4_mtp_vk_reset(&gpu)
 		qwen4_mtp_vk_profile_reset(&gpu)
 		start := time.now()
+		last: Qwen4_Mtp_Vk_Result
 		for _ in 0 ..< BENCH_DRAFTS {
-			_, err := qwen4_mtp_vk_forward_step(&gpu, &pool, h_trunk, embedding, mode.shortlist)
-			if err != .None {
-				testing.expectf(t, false, "%s timed step: %s", mode.name, qwen4_mtp_vk_error_string(err))
+			step, err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, shortlist_ids = mode.shortlist)
+			if !testing.expectf(t, err == .None, "%s timed step: %s", mode.name, qwen4_mtp_vk_error_string(err)) {
 				return
 			}
+			last = step
 		}
 		elapsed_ms := time.duration_milliseconds(time.since(start))
 		p := gpu.profile
@@ -864,11 +1004,13 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 		// workers on the same machine legitimately move them. The fence
 		// count below is structural and is asserted.
 		fmt.printf(
-			"[qwen4-mtp-vk] bench mode=%s ms/draft=%.3f drafts=%d fences=%d | per draft ms: gpu_pre=%.3f cpu_moe=%.3f (route=%.3f routed=%.3f) gpu_post_lmhead=%.3f total=%.3f\n",
+			"[qwen4-mtp-vk] bench mode=%s ms/draft=%.3f drafts=%d fences=%d draft=%d argmax_value=%.4f | per draft ms: gpu_pre=%.3f cpu_moe=%.3f (route=%.3f routed=%.3f) gpu_post_lmhead=%.3f total=%.3f\n",
 			mode.name,
 			elapsed_ms/f64(BENCH_DRAFTS),
 			BENCH_DRAFTS,
 			p.fences,
+			last.draft_token,
+			last.argmax_value,
 			f64(p.pre_ns)/1e6/f64(p.drafts),
 			f64(p.route_ns+p.routed_ns)/1e6/f64(p.drafts),
 			f64(p.route_ns)/1e6/f64(p.drafts),
@@ -877,6 +1019,8 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 			f64(p.total_ns)/1e6/f64(p.drafts),
 		)
 		testing.expectf(t, p.fences == 2*p.drafts, "%s: expected exactly 2 blocking fences per draft, got %d for %d drafts", mode.name, p.fences, p.drafts)
+		testing.expectf(t, last.logits == nil && last.h_nextn == nil, "%s: fast path returned requested outputs", mode.name)
+		testing.expectf(t, last.draft_token >= 0 && int(last.draft_token) < vocab, "%s: draft token %d outside vocabulary", mode.name, last.draft_token)
 		qwen4_mtp_vk_profile_reset(&gpu)
 	}
 

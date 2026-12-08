@@ -35,7 +35,8 @@ import vk "../vk"
 //       -> wait; the FFN input (width f32, 8 KiB) sits in mapped memory
 //       host: router, shared-gate scalar, routed experts on the thread pool
 //   S2  shared expert, MoE combine, FFN HC inject, head HC pre-mix, LM head
-//       (full Q6_K GEMV or the shortlist kernel)                   -> wait
+//       (full Q6_K GEMV or the shortlist kernel), GPU argmax over the logits
+//       into the mapped partials buffer                          -> wait
 //
 // The HC down and up projections are Q5_K, which the existing `qwen4_hc*.comp`
 // shaders cannot read (they take f32 weights), so `qwen4_hc_fused.comp`
@@ -86,6 +87,17 @@ QWEN4_MTP_VK_STAGING_CHUNK_BYTES :: u64(64 << 20)
 @(private)
 QWEN4_MTP_VK_DUMMY_BYTES :: u64(256)
 
+// QWEN4_MTP_VK_ARGMAX_LANES and QWEN4_MTP_VK_ARGMAX_PER_THREAD mirror LANES
+// and PER_THREAD in shaders/lfm3_argmax.comp: one argmax workgroup covers
+// LANES * PER_THREAD logits and writes one 8-byte [ordered key, index]
+// partial, so the host finishes over ceil(count/1024) partials instead of
+// scanning the uncached logits buffer.
+@(private)
+QWEN4_MTP_VK_ARGMAX_LANES :: 256
+
+@(private)
+QWEN4_MTP_VK_ARGMAX_PER_THREAD :: 4
+
 // Qwen4_Mtp_Vk_Error is the closed set of MTP executor failures.
 Qwen4_Mtp_Vk_Error :: enum {
 	None,
@@ -115,13 +127,21 @@ Qwen4_Mtp_Vk_Options :: struct {
 // Qwen4_Mtp_Vk_Result is one draft step. `h_nextn` is the four-stream residual
 // after the block (the next step's trunk input), flattened. `logits` holds the
 // full vocabulary, or one value per shortlist entry in shortlist mode, where
-// `logits[i]` belongs to `shortlist_ids[i]`. `draft_token` is the greedy argmax.
-// All slices alias mapped device memory and are valid until the next forward
-// step on the same state.
+// `logits[i]` belongs to `shortlist_ids[i]`. `draft_token` is the greedy argmax:
+// the vocabulary token id, mapped through `shortlist_ids` in shortlist mode.
+// `argmax_index` indexes the logits vector that was computed (the vocabulary
+// in full mode, the shortlist position otherwise) and `argmax_value` is the
+// logit at that index; both come from the GPU argmax partials, never from a
+// host scan of the logits. In `qwen4_mtp_vk_forward_step` the slices alias
+// mapped device memory and are valid until the next step on the same state;
+// in `qwen4_mtp_vk_step` they alias the caller's output slices, or are nil
+// when the caller did not request them.
 Qwen4_Mtp_Vk_Result :: struct {
-	h_nextn:     []f32,
-	logits:      []f32,
-	draft_token: i32,
+	h_nextn:       []f32,
+	logits:        []f32,
+	draft_token:   i32,
+	argmax_index:  int,
+	argmax_value:  f32,
 }
 
 @(private)
@@ -160,6 +180,7 @@ Qwen4_Mtp_Vk_Pipelines :: struct {
 	swiglu:    vk.Compute_Pipeline,
 	combine:   vk.Compute_Pipeline,
 	shortlist: vk.Compute_Pipeline,
+	argmax:    vk.Compute_Pipeline,
 }
 
 @(private)
@@ -207,9 +228,10 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	// host-visible in steady state.
 	staging:      vk.Buffer,
 	// Host-visible activations: the host writes `x_in`, `gate_scalar`,
-	// `cpu_partial` and `shortlist_ids`, and reads `mixed_ffn`, `res` and
-	// `logits` between the two submissions. Every other activation is
-	// device-local and never crosses to the host.
+	// `cpu_partial` and `shortlist_ids`, and reads `mixed_ffn` between the two
+	// submissions. `res`, `logits` and `argmax_partials` are read after the
+	// second submission only as described on `qwen4_mtp_vk_step`. Every other
+	// activation is device-local and never crosses to the host.
 	x_in:         vk.Buffer,
 	res:          vk.Buffer,
 	ones:         vk.Buffer,
@@ -245,6 +267,11 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	gate_scalar:  vk.Buffer,
 	shortlist_ids: vk.Buffer,
 	logits:       vk.Buffer,
+	// One 8-byte [ordered key, index] partial per argmax workgroup, written
+	// by `lfm3_argmax.comp` at the end of S2. Persistently mapped and
+	// host-coherent, so the greedy finish reads only these partials (at most
+	// the vocabulary's worth: 1944 bytes at 248K) instead of the logits.
+	argmax_partials: vk.Buffer,
 }
 
 // Qwen4_Mtp_Vk_Profile accumulates wall-clock nanoseconds over every draft since
@@ -353,11 +380,21 @@ Qwen4_Mtp_Vk_Shortlist_Params :: struct #packed {
 	cols:          u32,
 }
 
+// Layout of shaders/lfm3_argmax.comp push constants.
+@(private)
+Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
+	count:    u32,
+	groups:   u32,
+	stride:   u32,
+	reserved: u32,
+}
+
 #assert(size_of(Qwen4_Mtp_Vk_Gemv_Params) == 16)
 #assert(size_of(Qwen4_Mtp_Vk_HC_Params) == 20)
 #assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 68)
 #assert(size_of(Qwen4_Mtp_Vk_Combine_Params) == 12)
 #assert(size_of(Qwen4_Mtp_Vk_Shortlist_Params) == 8)
+#assert(size_of(Qwen4_Mtp_Vk_Argmax_Params) == 16)
 
 // Qwen4_Mtp_Vk_Bind is one storage binding by handle, offset and range.
 @(private)
@@ -478,7 +515,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		for &buffer in state.owned {
 			vk.destroy_buffer(&state.ctx, &buffer)
 		}
-		pipelines := [9]^vk.Compute_Pipeline{
+		pipelines := [10]^vk.Compute_Pipeline{
 			&state.pipes.gemv_q5,
 			&state.pipes.gemv_q6,
 			&state.pipes.gemv_bf16,
@@ -488,6 +525,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 			&state.pipes.swiglu,
 			&state.pipes.combine,
 			&state.pipes.shortlist,
+			&state.pipes.argmax,
 		}
 		for pipe in pipelines {
 			vk.destroy_compute_pipeline(&state.ctx, pipe)
@@ -556,12 +594,69 @@ qwen4_mtp_vk_build_shortlist :: proc(dst: []u32, recent: []i32, vocab: int) -> i
 // An empty `shortlist_ids` selects the exact full-vocabulary head. A non-empty
 // shortlist computes only those rows, and `draft_token` is the entry with the
 // largest logit. `h_nextn` is the residual after the block, before the head
-// mixer, which is what the next step consumes.
+// mixer, which is what the next step consumes. The result slices alias mapped
+// device memory: forming them reads no device bytes, and `draft_token` comes
+// from the GPU argmax partials written at the end of the second submission, so
+// no host scan of the logits happens here either. Callers that only need the
+// greedy token should prefer `qwen4_mtp_vk_step` with nil output slices.
 qwen4_mtp_vk_forward_step :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	pool: ^tensor.Thread_Pool,
 	h_trunk, next_embedding: []f32,
 	shortlist_ids: []u32 = nil,
+) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
+	result, err = qwen4_mtp_vk_run_step(state, pool, h_trunk, next_embedding, shortlist_ids, nil, nil)
+	if err != .None {
+		return {}, err
+	}
+	// Slice headers only: the mapped bytes themselves are untouched until the
+	// caller reads them, and remain valid until the next step on this state.
+	result.h_nextn = mtp_host_f32(state.bufs.res, state.dims.hidden)
+	if len(shortlist_ids) == 0 {
+		result.logits = mtp_host_f32(state.bufs.logits, state.dims.vocab)
+	} else {
+		result.logits = mtp_host_f32(state.bufs.logits, len(shortlist_ids))
+	}
+	return result, .None
+}
+
+// qwen4_mtp_vk_step runs one draft like `qwen4_mtp_vk_forward_step`, copying
+// device outputs only into the caller slices that are explicitly requested.
+//
+// The fast greedy path passes `logits_out == nil` and `h_nextn_out == nil`:
+// the step then reads only the 8-byte argmax partials (one per workgroup) the
+// GPU wrote into mapped memory at the end of the second submission, and never
+// touches the uncached logits buffer or the residual buffer from the host, so
+// `h_nextn` stays resident in VRAM for an optional chained draft. In shortlist
+// mode the returned `draft_token` is `shortlist_ids[argmax_index]`.
+//
+// A non-nil `logits_out` must hold exactly one value per computed logit (the
+// vocabulary in full mode, one per shortlist entry otherwise) and receives a
+// copy of the logits, for parity checks and probabilistic rejection sampling.
+// A non-nil `h_nextn_out` must hold the flattened residual (`hidden` floats)
+// and receives a copy of it. The returned slices alias these caller buffers.
+qwen4_mtp_vk_step :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	pool: ^tensor.Thread_Pool,
+	h_trunk, next_embedding: []f32,
+	logits_out: []f32 = nil,
+	h_nextn_out: []f32 = nil,
+	shortlist_ids: []u32 = nil,
+) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
+	return qwen4_mtp_vk_run_step(state, pool, h_trunk, next_embedding, shortlist_ids, logits_out, h_nextn_out)
+}
+
+// qwen4_mtp_vk_run_step is the shared core of both entry points above. The
+// output slices are copied only when non-nil; a nil slice leaves the matching
+// mapped buffer unread by the host after the second submission.
+@(private)
+qwen4_mtp_vk_run_step :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	pool: ^tensor.Thread_Pool,
+	h_trunk, next_embedding: []f32,
+	shortlist_ids: []u32,
+	logits_out: []f32,
+	h_nextn_out: []f32,
 ) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
 	if state == nil || !state.ready {
 		return {}, .Invalid_Argument
@@ -580,6 +675,16 @@ qwen4_mtp_vk_forward_step :: proc(
 		if int(id) >= dims.vocab {
 			return {}, .Shortlist_Invalid
 		}
+	}
+	logit_count := dims.vocab
+	if len(shortlist_ids) > 0 {
+		logit_count = len(shortlist_ids)
+	}
+	if logits_out != nil && len(logits_out) != logit_count {
+		return {}, .Invalid_Argument
+	}
+	if h_nextn_out != nil && len(h_nextn_out) != dims.hidden {
+		return {}, .Invalid_Argument
 	}
 
 	state.err = .None
@@ -781,18 +886,35 @@ qwen4_mtp_vk_forward_step :: proc(
 			1,
 		)
 	}
+	// GPU argmax over the logits just computed, still inside S2 so the draft
+	// keeps exactly two fences: the partials buffer is the only logits-derived
+	// data the host reads back on the fast path.
+	mtp_barrier(&cmd)
+	mtp_argmax_dispatch(state, &cmd, logit_count)
 	if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
 		return {}, submit_err
 	}
 
-	h_nextn := mtp_host_f32(b.res, hidden)
-	if shortlist_len == 0 {
-		logits := mtp_host_f32(b.logits, dims.vocab)
-		result = Qwen4_Mtp_Vk_Result{h_nextn = h_nextn, logits = logits, draft_token = i32(qwen4_mtp_vk_argmax(logits))}
-	} else {
-		logits := mtp_host_f32(b.logits, shortlist_len)
-		best := qwen4_mtp_vk_argmax(logits)
-		result = Qwen4_Mtp_Vk_Result{h_nextn = h_nextn, logits = logits, draft_token = i32(shortlist_ids[best])}
+	// Greedy finish over the GPU argmax partials only: at most 1944 host-mapped
+	// bytes, never a scan of the uncached logits buffer. The logits and the
+	// residual are copied across PCIe only when the caller asked for them.
+	argmax_index, argmax_value := qwen4_mtp_vk_argmax_result(state, logit_count)
+	draft_token := i32(argmax_index)
+	if shortlist_len > 0 {
+		draft_token = i32(shortlist_ids[argmax_index])
+	}
+	result = Qwen4_Mtp_Vk_Result{
+		draft_token  = draft_token,
+		argmax_index = argmax_index,
+		argmax_value = argmax_value,
+	}
+	if logits_out != nil {
+		copy(logits_out, mtp_host_f32(b.logits, logit_count))
+		result.logits = logits_out
+	}
+	if h_nextn_out != nil {
+		copy(h_nextn_out, mtp_host_f32(b.res, hidden))
+		result.h_nextn = h_nextn_out
 	}
 	state.pos += 1
 	state.profile.drafts += 1
@@ -811,6 +933,70 @@ mtp_elapsed :: proc(start: time.Tick) -> u64 {
 	return u64(time.duration_nanoseconds(time.tick_diff(start, time.tick_now())))
 }
 
+// qwen4_mtp_vk_argmax_groups is the workgroup count `lfm3_argmax.comp` needs
+// for `count` logits: one partial per workgroup of LANES * PER_THREAD.
+@(private)
+qwen4_mtp_vk_argmax_groups :: proc(count: int) -> int {
+	if count <= 0 {
+		return 0
+	}
+	per_group := QWEN4_MTP_VK_ARGMAX_LANES * QWEN4_MTP_VK_ARGMAX_PER_THREAD
+	return (count + per_group - 1) / per_group
+}
+
+// mtp_argmax_dispatch records the GPU argmax over the first `count` entries of
+// the logits buffer, writing one 8-byte [ordered key, index] partial per
+// workgroup into the mapped partials buffer.
+@(private)
+mtp_argmax_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, count: int) {
+	if count <= 0 || count > int(max(u32)) {
+		state.err = .Invalid_Argument
+		return
+	}
+	groups := qwen4_mtp_vk_argmax_groups(count)
+	params := Qwen4_Mtp_Vk_Argmax_Params{
+		count  = u32(count),
+		groups = u32(groups),
+		stride = u32(QWEN4_MTP_VK_ARGMAX_LANES * QWEN4_MTP_VK_ARGMAX_PER_THREAD),
+	}
+	binds := [2]Qwen4_Mtp_Vk_Bind{mtp_whole(state.bufs.logits), mtp_whole(state.bufs.argmax_partials)}
+	mtp_dispatch(state, cmd, &state.pipes.argmax, binds[:], &params, size_of(params), u32(groups), 1)
+}
+
+// qwen4_mtp_vk_argmax_result finishes the GPU argmax on the host over the
+// mapped partials for `count` logits. Ordered-bit keys compare as unsigned
+// integers, so the finish is a plain max over one candidate per workgroup and
+// reads nothing beyond those partials. It returns the winning index into the
+// logits vector and the logit value there (the key inverted back to floats).
+@(private)
+qwen4_mtp_vk_argmax_result :: proc(state: ^Qwen4_Mtp_Vk_State, count: int) -> (index: int, value: f32) {
+	groups := qwen4_mtp_vk_argmax_groups(count)
+	partials := mtp_host_u32(state.bufs.argmax_partials, groups*2)
+	best_key := u32(0)
+	best_index := u32(0)
+	for group in 0 ..< groups {
+		key := partials[group*2]
+		if key > best_key {
+			best_key = key
+			best_index = partials[group*2 + 1]
+		}
+	}
+	return int(best_index), qwen4_mtp_vk_ordered_key_to_f32(best_key)
+}
+
+// qwen4_mtp_vk_ordered_key_to_f32 inverts the shader's monotone key:
+// key(f) = bits < 0 ? ~bits : bits | 0x80000000.
+@(private)
+qwen4_mtp_vk_ordered_key_to_f32 :: proc(key: u32) -> f32 {
+	bits := key & 0x7fffffff
+	if key & 0x80000000 == 0 {
+		bits = ~key
+	}
+	return transmute(f32)bits
+}
+
+// qwen4_mtp_vk_argmax is the host reference scan. Production drafts take the
+// GPU argmax above; tests use this to cross-check it against copied logits.
 @(private)
 qwen4_mtp_vk_argmax :: proc(values: []f32) -> int {
 	best := 0
@@ -952,7 +1138,7 @@ qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mt
 
 @(private)
 qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
-	names := [9]string{
+	names := [10]string{
 		"gemv_q5_k.spv",
 		"gemv_q6_k.spv",
 		"gemv_bf16.spv",
@@ -962,9 +1148,10 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"lfm3_swiglu.spv",
 		"qwen4_moe_combine.spv",
 		"qwen4_lmhead_shortlist_q6_k.spv",
+		"lfm3_argmax.spv",
 	}
-	bindings := [9]int{3, 3, 3, 9, 9, 16, 3, 6, 4}
-	push := [9]u32{
+	bindings := [10]int{3, 3, 3, 9, 9, 16, 3, 6, 4, 2}
+	push := [10]u32{
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
@@ -974,8 +1161,9 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		size_of(Qwen4_Mtp_Vk_Swiglu_Params),
 		size_of(Qwen4_Mtp_Vk_Combine_Params),
 		size_of(Qwen4_Mtp_Vk_Shortlist_Params),
+		size_of(Qwen4_Mtp_Vk_Argmax_Params),
 	}
-	pipes := [9]^vk.Compute_Pipeline{
+	pipes := [10]^vk.Compute_Pipeline{
 		&state.pipes.gemv_q5,
 		&state.pipes.gemv_q6,
 		&state.pipes.gemv_bf16,
@@ -985,6 +1173,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		&state.pipes.swiglu,
 		&state.pipes.combine,
 		&state.pipes.shortlist,
+		&state.pipes.argmax,
 	}
 	for name, index in names {
 		shader, load_err := vk.load_shader(name, state.allocator)
@@ -1299,6 +1488,11 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	}
 	mtp_alloc(state, &b.shortlist_ids, u64(state.shortlist_capacity*size_of(u32)), .Staging)
 	mtp_alloc(state, &b.logits, u64(d.vocab*size_of(f32)), .Staging)
+	// One 8-byte partial per argmax workgroup over the widest logit count the
+	// state can compute (full vocabulary or a maximum shortlist). Host-visible
+	// and host-coherent (`vk.Host_Visible`), persistently mapped.
+	argmax_count := max(d.vocab, state.shortlist_capacity)
+	mtp_alloc(state, &b.argmax_partials, u64(qwen4_mtp_vk_argmax_groups(argmax_count)*2*size_of(u32)), .Host_Visible)
 	if state.err != .None {
 		return state.err
 	}
