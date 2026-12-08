@@ -1,0 +1,1469 @@
+package model
+
+// Tests for the adaptive Hybrid CPU+Vulkan MoE executor.
+//
+// Coverage has three layers:
+//
+//   - Placement logic runs without a device: `qwen4_vk_hybrid_plan_routes` is
+//     driven over synthetic residency managers, which is where the eviction and
+//     contention cases live.
+//   - Synthetic models run the whole executor on the GPU. One geometry is F32 so
+//     the GPU result can be compared against `qwen4_forward.odin`'s CPU MoE block
+//     at a 1e-4 tolerance; a second geometry is Q4_K/Q6_K so the quantized
+//     kernels and the weight tail padding are exercised against a dequantizing
+//     reference. The fixtures pin the slab pool to all-VRAM, mixed, all-RAM and
+//     one-slot contention so every split path runs.
+//   - `test_qwen4_vk_hybrid_full` is opt-in (`TERNSHIFT_TEST_QWEN4_VK_FULL=1`):
+//     the observed 35B model runs through the hybrid driver, is compared with
+//     the saved c1/c2 logits, and is benchmarked.
+//
+// Wave64 is required, so every device test skips cleanly when the GPU, its
+// driver or the compiled shaders are missing.
+
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:os"
+import "core:slice"
+import "core:testing"
+import "core:time"
+import gguf "../gguf"
+import cpu "../cpu"
+import quant "../quant"
+import tensor "../tensor"
+
+// --- fixture geometry -----------------------------------------------------
+
+// Qwen4_Vk_Hybrid_Shape is the geometry of one synthetic model. Every head and
+// block dimension the shared state builder validates is derived from it.
+@(private)
+Qwen4_Vk_Hybrid_Shape :: struct {
+	width:          int,
+	streams:        int,
+	low_rank:       int,
+	heads:          int,
+	kv_heads:       int,
+	head_dim:       int,
+	rope_dim:       int,
+	experts:        int,
+	top_k:          int,
+	ff:             int,
+	shared_ff:      int,
+	ssm_state:      int,
+	v_heads:        int,
+	indexer_heads:  int,
+	indexer_key:    int,
+	vocab:          int,
+	seq:            int,
+}
+
+// QWEN4_VK_HYBRID_SMALL is the F32 fixture: width and FF are multiples of four,
+// which is all the F32 GEMV kernel needs, and the expert count is small enough
+// that every placement combination is reachable.
+@(private)
+QWEN4_VK_HYBRID_SMALL :: Qwen4_Vk_Hybrid_Shape {
+	width         = 8,
+	streams       = 4,
+	low_rank      = 1,
+	heads         = 2,
+	kv_heads      = 1,
+	head_dim      = 4,
+	rope_dim      = 4,
+	experts       = 4,
+	top_k         = 2,
+	ff            = 8,
+	shared_ff     = 8,
+	ssm_state     = 2,
+	v_heads       = 4,
+	indexer_heads = 2,
+	indexer_key   = 8,
+	vocab         = 64,
+	seq           = 8,
+}
+
+// QWEN4_VK_HYBRID_QUANTIZED is the Q4_K/Q6_K fixture. Both K-quant kernels
+// address their superblocks through `k >> 8`, so width and FF must be whole
+// 256-element blocks.
+@(private)
+QWEN4_VK_HYBRID_QUANTIZED :: Qwen4_Vk_Hybrid_Shape {
+	width         = 256,
+	streams       = 4,
+	low_rank      = 1,
+	heads         = 2,
+	kv_heads      = 1,
+	head_dim      = 4,
+	rope_dim      = 4,
+	experts       = 4,
+	top_k         = 2,
+	ff            = 256,
+	shared_ff     = 256,
+	ssm_state     = 2,
+	v_heads       = 4,
+	indexer_heads = 2,
+	indexer_key   = 8,
+	vocab         = 64,
+	seq           = 8,
+}
+
+@(private)
+Qwen4_Vk_Hybrid_Fixture :: struct {
+	shape:    Qwen4_Vk_Hybrid_Shape,
+	cfg:      Qwen4_Config,
+	weights:  Qwen4_Weights,
+	state:    Qwen4_State,
+	scratch:  cpu.Scratch,
+	pool:     tensor.Thread_Pool,
+	payloads: [dynamic][]u8,
+	infos:    [dynamic]^gguf.Tensor,
+}
+
+@(private)
+Qwen4_Vk_Hybrid_Rng :: struct {
+	state: u64,
+}
+
+@(private)
+qwen4_vk_hybrid_rand :: proc(rng: ^Qwen4_Vk_Hybrid_Rng, low, high: f32) -> f32 {
+	rng.state += 0x9E3779B97F4A7C15
+	z := rng.state
+	z = (z ~ (z >> 30))*0xBF58476D1CE4E5B9
+	z = (z ~ (z >> 27))*0x94D049BB133111EB
+	z = z ~ (z >> 31)
+	return low+(high-low)*(f32(z >> 40)/f32(u64(1) << 24))
+}
+
+@(private)
+qwen4_vk_hybrid_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
+	switch dtype {
+	case .F32:
+		return .F32
+	case .F16:
+		return .F16
+	case .BF16:
+		return .BF16
+	case .Q8_0:
+		return .Q8_0
+	case .Q4_K:
+		return .Q4_K
+	case .Q5_K:
+		return .Q5_K
+	case .Q6_K:
+		return .Q6_K
+	case .Q8_K:
+		return .Q8_K
+	case .IQ4_XS:
+		return .IQ4_XS
+	case .IQ4_NL:
+		return .IQ4_NL
+	case .I32:
+		return .I32
+	case .U32:
+		return .I32
+	}
+	return .F32
+}
+
+// qwen4_vk_hybrid_encode_row writes one row of `cols` f32 values into `dst` in
+// the encoding of `dtype`. Only the formats the tests use are implemented.
+@(private)
+qwen4_vk_hybrid_encode_row :: proc(dst: []u8, dtype: tensor.DType, values: []f32) {
+	switch dtype {
+	case .F32:
+		copy(slice.reinterpret([]f32, dst), values)
+	case .F16:
+		words := slice.reinterpret([]u16, dst)
+		for value, index in values {
+			words[index] = quant.f32_to_f16(value)
+		}
+	case .Q4_K:
+		blocks := slice.reinterpret([]quant.Block_Q4_K, dst)
+		for &block, block_index in blocks {
+			qwen4_vk_hybrid_encode_q4_k_block(&block, values[block_index*quant.QK_K:])
+		}
+	case .Q6_K:
+		blocks := slice.reinterpret([]quant.Block_Q6_K, dst)
+		for &block, block_index in blocks {
+			qwen4_vk_hybrid_encode_q6_k_block(&block, values[block_index*quant.QK_K:])
+		}
+	case .Q8_0:
+		blocks := slice.reinterpret([]quant.Block_Q8_0, dst)
+		for &block, block_index in blocks {
+			amax: f32
+			for index in 0 ..< quant.QK8_0 {
+				amax = max(amax, math.abs(values[block_index*quant.QK8_0+index]))
+			}
+			d := amax/127.0
+			block.d = quant.f32_to_f16(d)
+			step := quant.f16_to_f32(block.d)
+			for index in 0 ..< quant.QK8_0 {
+				q: i32
+				if step != 0 {
+					q = clamp(i32(math.round_f32(values[block_index*quant.QK8_0+index]/step)), -127, 127)
+				}
+				block.qs[index] = i8(q)
+			}
+		}
+	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+		panic("test fixture does not encode this dtype")
+	}
+}
+
+// qwen4_vk_hybrid_encode_q4_k_block quantizes one 256-element block. It uses the
+// stored f16 scale and the 6-bit sub-scale it packed, so the dequantizer can
+// reconstruct the block without depending on the encoder's rounding.
+@(private)
+qwen4_vk_hybrid_encode_q4_k_block :: proc(block: ^quant.Block_Q4_K, values: []f32) {
+	scale: [8]f32
+	minimum: [8]f32
+	for group in 0 ..< 8 {
+		low := values[group*32]
+		high := values[group*32]
+		for index in 0 ..< 32 {
+			value := values[group*32+index]
+			low = min(low, value)
+			high = max(high, value)
+		}
+		// The format stores an unsigned min and therefore cannot represent a
+		// sub-range that excludes zero; GGML clamps the range the same way.
+		low = min(low, 0)
+		high = max(high, 0)
+		span := high-low
+		if span <= 0 {
+			span = 1.0e-6
+		}
+		scale[group] = span/15.0
+		// `dmin * mn` subtracts the group minimum in value units, so the stored
+		// minimum is `-low` itself, not `-low` divided by the group scale.
+		minimum[group] = -low
+	}
+	max_scale, max_minimum := scale[0], minimum[0]
+	for group in 1 ..< 8 {
+		max_scale = max(max_scale, scale[group])
+		max_minimum = max(max_minimum, minimum[group])
+	}
+	d_raw := max_scale/63.0
+	dmin_raw := max_minimum/63.0
+	if d_raw <= 0 {
+		d_raw = 1.0e-8
+	}
+	if dmin_raw <= 0 {
+		dmin_raw = 1.0e-8
+	}
+	block.d = quant.f32_to_f16(d_raw)
+	block.dmin = quant.f32_to_f16(dmin_raw)
+	d := quant.f16_to_f32(block.d)
+	dmin := quant.f16_to_f32(block.dmin)
+	sub_scale: [8]u8
+	sub_minimum: [8]u8
+	for group in 0 ..< 8 {
+		sub_scale[group] = u8(clamp(int(math.round_f32(scale[group]/d)), 0, 63))
+		sub_minimum[group] = u8(clamp(int(math.round_f32(minimum[group]/dmin)), 0, 63))
+	}
+	for group in 0 ..< 4 {
+		block.scales[group] = (sub_scale[group] & 0x3f) | ((sub_scale[group+4] & 0x30) << 2)
+		block.scales[group+4] = (sub_minimum[group] & 0x3f) | ((sub_minimum[group+4] & 0x30) << 2)
+		block.scales[8+group] = (sub_scale[group+4] & 0x0f) | ((sub_minimum[group+4] & 0x0f) << 4)
+	}
+	for chunk in 0 ..< 4 {
+		group0 := chunk*2
+		group1 := chunk*2+1
+		scale0 := d*f32(sub_scale[group0])
+		scale1 := d*f32(sub_scale[group1])
+		min0 := dmin*f32(sub_minimum[group0])
+		min1 := dmin*f32(sub_minimum[group1])
+		for index in 0 ..< 32 {
+			q0: i32
+			if scale0 != 0 {
+				q0 = clamp(i32(math.round_f32((values[chunk*64+index]+min0)/scale0)), 0, 15)
+			}
+			q1: i32
+			if scale1 != 0 {
+				q1 = clamp(i32(math.round_f32((values[chunk*64+index+32]+min1)/scale1)), 0, 15)
+			}
+			block.qs[chunk*32+index] = u8(q0) | (u8(q1) << 4)
+		}
+	}
+}
+
+// qwen4_vk_hybrid_encode_q6_k_block quantizes one 256-element block into the
+// interleaved Q6_K layout the kernel and `dequantize_q6_k` share.
+@(private)
+qwen4_vk_hybrid_encode_q6_k_block :: proc(block: ^quant.Block_Q6_K, values: []f32) {
+	group_max: [16]f32
+	overall: f32
+	for group in 0 ..< 16 {
+		half := group/8
+		within := group%8
+		is := within%2
+		segment := within/2
+		for index in 0 ..< 16 {
+			element := half*128+segment*32+is*16+index
+			group_max[group] = max(group_max[group], math.abs(values[element]))
+		}
+		overall = max(overall, group_max[group])
+	}
+	if overall <= 0 {
+		overall = 1.0e-6
+	}
+	block.d = quant.f32_to_f16(overall/(127.0*31.0))
+	d := quant.f16_to_f32(block.d)
+	for group in 0 ..< 16 {
+		scale: i32
+		if d > 0 {
+			scale = clamp(i32(math.round_f32(group_max[group]/(d*31.0))), 0, 127)
+		}
+		block.scales[group] = i8(scale)
+		half := group/8
+		within := group%8
+		is := within%2
+		segment := within/2
+		step := d*f32(scale)
+		for index in 0 ..< 16 {
+			element := half*128+segment*32+is*16+index
+			q: i32
+			if step != 0 {
+				q = clamp(i32(math.round_f32(values[element]/step)), -32, 31)
+			}
+			packed := u8(q+32)
+			slot := half*64+is*16+index+(segment%2)*32
+			if segment >= 2 {
+				block.ql[slot] |= (packed & 0x0f) << 4
+			} else {
+				block.ql[slot] |= packed & 0x0f
+			}
+			block.qh[half*32+is*16+index] |= (packed >> 4) << u8(2*segment)
+		}
+	}
+}
+
+// qwen4_vk_hybrid_fixture_tensor creates one deterministic rank 2 tensor.
+@(private)
+qwen4_vk_hybrid_fixture_tensor :: proc(
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	rng: ^Qwen4_Vk_Hybrid_Rng,
+	rows, cols: int,
+	dtype: tensor.DType,
+	low, high: f32,
+) -> Tensor_View {
+	row_bytes := tensor.dtype_byte_size(dtype, cols)
+	payload := make([]u8, rows*row_bytes)
+	values := make([]f32, cols)
+	defer delete(values)
+	for row in 0 ..< rows {
+		for &value in values {
+			value = qwen4_vk_hybrid_rand(rng, low, high)
+		}
+		qwen4_vk_hybrid_encode_row(payload[row*row_bytes:(row+1)*row_bytes], dtype, values)
+	}
+	append(&fx.payloads, payload)
+	info := new(gguf.Tensor)
+	info.dims = [gguf.MAX_TENSOR_DIMS]u64{u64(cols), u64(rows), 0, 0}
+	info.n_dims = 2
+	info.type = qwen4_vk_hybrid_ggml_type(dtype)
+	info.nbytes = u64(len(payload))
+	append(&fx.infos, info)
+	return Tensor_View {
+		info = info,
+		data = payload,
+		dtype = dtype,
+		rows = rows,
+		cols = cols,
+	}
+}
+
+// qwen4_vk_hybrid_fixture_expert creates one rank 3 routed-expert tensor.
+@(private)
+qwen4_vk_hybrid_fixture_expert :: proc(
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	rng: ^Qwen4_Vk_Hybrid_Rng,
+	rows, cols, per_expert_rows, experts: int,
+	dtype: tensor.DType,
+	low, high: f32,
+) -> Tensor_View {
+	view := qwen4_vk_hybrid_fixture_tensor(fx, rng, rows, cols, dtype, low, high)
+	info := view.info
+	info.dims = [gguf.MAX_TENSOR_DIMS]u64{u64(cols), u64(per_expert_rows), u64(experts), 0}
+	info.n_dims = 3
+	return view
+}
+
+@(private)
+qwen4_vk_hybrid_fixture_init :: proc(
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	shape: Qwen4_Vk_Hybrid_Shape,
+	expert_dtype: tensor.DType,
+	shared_dtype: tensor.DType,
+) -> bool {
+	fx.shape = shape
+	inner := shape.v_heads*shape.ssm_state
+	cfg := Qwen4_Config {
+		block_count             = 2,
+		trunk_block_count       = 2,
+		nextn_predict_layers    = 0,
+		context_length          = shape.seq,
+		embedding_length        = shape.width,
+		head_count              = shape.heads,
+		head_count_kv           = shape.kv_heads,
+		key_length              = shape.head_dim,
+		value_length            = shape.head_dim,
+		rope_dim                = shape.rope_dim,
+		rope_sections           = {1, 1, 0, 0},
+		rope_freq_base          = 1.0e4,
+		rms_epsilon             = 1.0e-5,
+		expert_count            = shape.experts,
+		expert_used_count       = shape.top_k,
+		expert_ff_len           = shape.ff,
+		shared_ff_len           = shape.shared_ff,
+		ssm_conv_kernel         = 4,
+		ssm_state_size          = shape.ssm_state,
+		ssm_group_count         = shape.heads,
+		ssm_time_step_rank      = shape.v_heads,
+		ssm_inner_size          = inner,
+		hc_count                = shape.streams,
+		hc_low_rank             = shape.low_rank,
+		indexer_head_count      = shape.indexer_heads,
+		indexer_key_length      = shape.indexer_key,
+		indexer_top_k           = 8,
+		full_attention_interval = 2,
+		vocab_size              = shape.vocab,
+	}
+	recurrent, recurrent_err := make([]bool, cfg.block_count)
+	if recurrent_err != nil {
+		return false
+	}
+	recurrent[0] = true
+	ratios, ratios_err := make([]i32, cfg.block_count)
+	if ratios_err != nil {
+		delete(recurrent)
+		return false
+	}
+	ratios[1] = 4
+	cfg.recurrent_layers = recurrent
+	cfg.compress_ratios = ratios
+	fx.cfg = cfg
+
+	blocks, blocks_err := make([]Qwen4_Block_Weights, cfg.trunk_block_count)
+	if blocks_err != nil {
+		return false
+	}
+	fx.weights.blocks = blocks
+	fx.weights.cfg = cfg
+	fx.weights.token_embd = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 1}, cfg.vocab_size, shape.width, .F32, -0.2, 0.2)
+	fx.weights.output = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 2}, cfg.vocab_size, shape.width, .F32, -0.2, 0.2)
+	fx.weights.output_hc_norm = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 3}, 1, cfg.hc_count*shape.width, .F32, 0.5, 1.5)
+	fx.weights.output_hc_down = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 4}, cfg.hc_low_rank, cfg.hc_count*shape.width, .F32, -0.1, 0.1)
+	fx.weights.output_hc_up = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 5}, cfg.hc_count*shape.width, cfg.hc_low_rank, .F32, -0.1, 0.1)
+
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x5157_4E33}
+	for &block in fx.weights.blocks {
+		block.kind = .Recurrent
+		block.ffn_gate_inp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.experts, shape.width, .F32, -0.1, 0.1)
+		block.ffn_gate_inp_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.width, .F32, -0.1, 0.1)
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_expert(fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, expert_dtype, -0.1, 0.1)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_expert(fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, expert_dtype, -0.1, 0.1)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_expert(fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, expert_dtype, -0.1, 0.1)
+		block.ffn_gate_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.shared_ff, shape.width, shared_dtype, -0.1, 0.1)
+		block.ffn_up_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.shared_ff, shape.width, shared_dtype, -0.1, 0.1)
+		block.ffn_down_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.width, shape.shared_ff, shared_dtype, -0.1, 0.1)
+	}
+
+	state, state_err := qwen4_state_init(&fx.weights, shape.seq)
+	if state_err != .None {
+		fmt.printfln("fixture state init: %s", qwen4_error_string(state_err))
+		return false
+	}
+	fx.state = state
+	if scratch_err := cpu.scratch_init(&fx.scratch, max(shape.width, shape.ff)); scratch_err != nil {
+		return false
+	}
+	if pool_err := tensor.thread_pool_init(&fx.pool, 2); pool_err != tensor.Pool_Error.None {
+		return false
+	}
+	return true
+}
+
+@(private)
+qwen4_vk_hybrid_fixture_destroy :: proc(fx: ^Qwen4_Vk_Hybrid_Fixture) {
+	tensor.thread_pool_destroy(&fx.pool)
+	cpu.scratch_destroy(&fx.scratch)
+	qwen4_state_destroy(&fx.state)
+	for payload in fx.payloads {
+		delete(payload)
+	}
+	delete(fx.payloads)
+	for info in fx.infos {
+		free(info)
+	}
+	delete(fx.infos)
+	delete(fx.weights.blocks)
+	delete(fx.cfg.recurrent_layers)
+	delete(fx.cfg.compress_ratios)
+	fx^ = {}
+}
+
+// --- helpers --------------------------------------------------------------
+
+// qwen4_vk_hybrid_test_init builds an executor and applies the promotion policy
+// the placement tests need. A device or shader failure reports a skip instead of
+// a failure so the suite stays portable.
+@(private)
+qwen4_vk_hybrid_test_init :: proc(
+	t: ^testing.T,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	options: Qwen4_Vk_Hybrid_Options,
+) -> bool {
+	opts := options
+	opts.profile = true
+	err := qwen4_vk_hybrid_init(executor, &fx.weights, opts)
+	switch err {
+	case .None:
+	case .Vulkan, .Unsupported_Device:
+		fmt.printfln("skipping hybrid device test: %s (%v)", qwen4_vk_hybrid_error_string(err), executor.last_vk_error)
+		return false
+	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed:
+		testing.expectf(t, false, "hybrid init: %s", qwen4_vk_hybrid_error_string(err))
+		return false
+	}
+	executor.residency.promote_min_hits = 1
+	executor.residency.promote_cooldown_steps = 0
+	executor.residency.max_promotions_per_step = fx.shape.experts
+	return true
+}
+
+@(private)
+qwen4_vk_hybrid_test_input :: proc(input: []f32, step: u64) {
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x9E37_79B9+step*0x1000_0001}
+	for &value in input {
+		value = qwen4_vk_hybrid_rand(&rng, -0.6, 0.6)
+	}
+}
+
+// qwen4_vk_hybrid_test_route compares the GPU route against the CPU route for
+// the same activation.
+@(private)
+qwen4_vk_hybrid_test_route :: proc(
+	t: ^testing.T,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	input: []f32,
+) -> bool {
+	cfg := &fx.weights.cfg
+	logits := make([]f32, cfg.expert_count)
+	defer delete(logits)
+	probabilities := make([]f32, cfg.expert_count)
+	defer delete(probabilities)
+	ids := make([]int, cfg.expert_used_count)
+	defer delete(ids)
+	weights := make([]f32, cfg.expert_used_count)
+	defer delete(weights)
+	cpu.mat_vec(logits, qwen4_mat_weight(fx.weights.blocks[layer].ffn_gate_inp), input, &fx.scratch, &fx.pool)
+	top := cpu.qwen4_moe_route(ids, weights, logits, probabilities)
+	ok := true
+	for slot in 0 ..< top {
+		if executor.selected_ids_host[slot] != u32(ids[slot]) {
+			testing.expectf(t, false, "route slot %d: GPU id %d, CPU id %d", slot, executor.selected_ids_host[slot], ids[slot])
+			ok = false
+			continue
+		}
+		delta := math.abs(executor.selected_weights_host[slot]-weights[slot])
+		if delta > 1.0e-5 {
+			testing.expectf(t, false, "route slot %d: weight delta %g", slot, delta)
+			ok = false
+		}
+	}
+	return ok
+}
+
+// qwen4_vk_hybrid_dequant_row decodes one stored row into f32.
+@(private)
+qwen4_vk_hybrid_dequant_row :: proc(dst: []f32, dtype: tensor.DType, data: []u8) {
+	switch dtype {
+	case .F32:
+		copy(dst, slice.reinterpret([]f32, data))
+	case .F16:
+		for value, index in slice.reinterpret([]u16, data) {
+			dst[index] = quant.f16_to_f32(value)
+		}
+	case .Q4_K:
+		for block, index in slice.reinterpret([]quant.Block_Q4_K, data) {
+			values := quant.dequantize_q4_k(block)
+			copy(dst[index*quant.QK_K:], values[:])
+		}
+	case .Q6_K:
+		for block, index in slice.reinterpret([]quant.Block_Q6_K, data) {
+			values := quant.dequantize_q6_k(block)
+			copy(dst[index*quant.QK_K:], values[:])
+		}
+	case .Q8_0:
+		for block, index in slice.reinterpret([]quant.Block_Q8_0, data) {
+			values := quant.dequantize_q8_0(block)
+			copy(dst[index*quant.QK8_0:], values[:])
+		}
+	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+		panic("test reference does not decode this dtype")
+	}
+}
+
+// qwen4_vk_hybrid_dequant_matvec is the exact-arithmetic reference the quantized
+// GPU kernels must reproduce: decode the stored weights, then a plain f32 dot.
+@(private)
+qwen4_vk_hybrid_dequant_matvec :: proc(dst, x: []f32, view: Tensor_View, expert, rows: int) {
+	data := view.data
+	if expert >= 0 {
+		data = expert_slice(view, expert)
+	}
+	row_bytes := tensor.dtype_byte_size(view.dtype, view.cols)
+	row := make([]f32, view.cols)
+	defer delete(row)
+	for output in 0 ..< rows {
+		qwen4_vk_hybrid_dequant_row(row, view.dtype, data[output*row_bytes:(output+1)*row_bytes])
+		sum: f32
+		for value, index in row {
+			sum += value*x[index]
+		}
+		dst[output] = sum
+	}
+}
+
+// qwen4_vk_hybrid_dequant_moe repeats one MoE block with decoded weights, using
+// the route the executor selected.
+@(private)
+qwen4_vk_hybrid_dequant_moe :: proc(
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	input, out: []f32,
+) {
+	cfg := &fx.weights.cfg
+	block := &fx.weights.blocks[layer]
+	width := cfg.embedding_length
+	ff := cfg.expert_ff_len
+	gate := make([]f32, ff)
+	defer delete(gate)
+	up := make([]f32, ff)
+	defer delete(up)
+	swiglu := make([]f32, ff)
+	defer delete(swiglu)
+	down := make([]f32, width)
+	defer delete(down)
+	for &value in out[:width] {
+		value = 0
+	}
+	for slot in 0 ..< cfg.expert_used_count {
+		expert := int(executor.selected_ids_host[slot])
+		weight := executor.selected_weights_host[slot]
+		qwen4_vk_hybrid_dequant_matvec(gate, input, block.ffn_gate_exps, expert, ff)
+		qwen4_vk_hybrid_dequant_matvec(up, input, block.ffn_up_exps, expert, ff)
+		cpu.swiglu(swiglu, gate, up)
+		qwen4_vk_hybrid_dequant_matvec(down, swiglu, block.ffn_down_exps, expert, width)
+		for &value, index in out[:width] {
+			value += weight*down[index]
+		}
+	}
+	shared_gate := make([]f32, cfg.shared_ff_len)
+	defer delete(shared_gate)
+	shared_up := make([]f32, cfg.shared_ff_len)
+	defer delete(shared_up)
+	shared_swiglu := make([]f32, cfg.shared_ff_len)
+	defer delete(shared_swiglu)
+	shared_down := make([]f32, width)
+	defer delete(shared_down)
+	qwen4_vk_hybrid_dequant_matvec(shared_gate, input, block.ffn_gate_shexp, -1, cfg.shared_ff_len)
+	qwen4_vk_hybrid_dequant_matvec(shared_up, input, block.ffn_up_shexp, -1, cfg.shared_ff_len)
+	cpu.swiglu(shared_swiglu, shared_gate, shared_up)
+	qwen4_vk_hybrid_dequant_matvec(shared_down, shared_swiglu, block.ffn_down_shexp, -1, width)
+	bias := make([]f32, 1)
+	defer delete(bias)
+	qwen4_vk_hybrid_dequant_matvec(bias, input, block.ffn_gate_inp_shexp, -1, 1)
+	gate_value := cpu.sigmoid(bias[0])
+	for &value, index in out[:width] {
+		value += gate_value*shared_down[index]
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_max_error :: proc(got, want: []f32) -> f32 {
+	worst: f32
+	for value, index in got {
+		worst = max(worst, math.abs(value-want[index]))
+	}
+	return worst
+}
+
+@(private)
+Qwen4_Vk_Hybrid_Block_Check :: struct {
+	want: []f32,
+	got:  []f32,
+}
+
+@(private)
+qwen4_vk_hybrid_block_check_init :: proc(check: ^Qwen4_Vk_Hybrid_Block_Check, width: int) -> bool {
+	check.want = make([]f32, width)
+	check.got = make([]f32, width)
+	return check.want != nil && check.got != nil
+}
+
+@(private)
+qwen4_vk_hybrid_block_check_destroy :: proc(check: ^Qwen4_Vk_Hybrid_Block_Check) {
+	delete(check.want)
+	delete(check.got)
+	check^ = {}
+}
+
+// --- placement logic ------------------------------------------------------
+
+@(private)
+qwen4_vk_hybrid_test_manager :: proc(
+	manager: ^Residency_Manager,
+	slab_count, layer_count, expert_count: int,
+) -> bool {
+	slab_bytes := u64(4096)
+	budget := u64(RESIDENCY_HEADROOM_BYTES)+slab_bytes*u64(slab_count)
+	layout := residency_layout_for({
+		expert_slab_bytes = slab_bytes,
+		total_experts     = layer_count*expert_count,
+		vram_budget_bytes = budget,
+	})
+	if err := residency_manager_init(manager, layout, layer_count, expert_count); err != .None {
+		return false
+	}
+	manager.promote_min_hits = 1
+	manager.promote_cooldown_steps = 0
+	manager.max_promotions_per_step = expert_count
+	return true
+}
+
+@(test)
+test_qwen4_vk_hybrid_plan_keeps_only_live_slabs :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 1, 2, 4), "one-slab manager must build") {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	if !testing.expect_value(t, manager.total_slabs, 1) {
+		return
+	}
+
+	// All four selections miss and the last promotion evicts the first three.
+	// Only the final occupant may be dispatched; the rest must stay on the CPU
+	// even though their access was recorded as a promotion.
+	experts := [4]u32{0, 1, 2, 3}
+	accesses: [4]Residency_Access
+	slabs: [4]int
+	gpu_count, ok := qwen4_vk_hybrid_plan_routes(&manager, 0, experts[:], 1, accesses[:], slabs[:])
+	if !testing.expect(t, ok, "plan must succeed") {
+		return
+	}
+	testing.expect_value(t, gpu_count, 1)
+	live := 0
+	for slab, index in slabs {
+		if slab < 0 {
+			continue
+		}
+		live += 1
+		testing.expect_value(t, slab, 0)
+		testing.expect_value(t, int(manager.slabs[slab].expert), int(experts[index]))
+		testing.expect_value(t, int(manager.slabs[slab].layer), 0)
+	}
+	testing.expect_value(t, live, 1)
+	testing.expect_value(t, slabs[3], 0)
+	testing.expect_value(t, accesses[0], Residency_Access.Promoted)
+	testing.expect_value(t, slabs[0], -1)
+	residency_manager_destroy(&manager)
+
+	// Two slabs must accept two distinct experts whose occupants still match.
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 2, 4), "two-slab manager must build") {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	gpu_count, ok = qwen4_vk_hybrid_plan_routes(&manager, 0, experts[:], 1, accesses[:], slabs[:])
+	if !testing.expect(t, ok, "plan must succeed") {
+		return
+	}
+	testing.expect_value(t, gpu_count, 2)
+	seen: [2]int
+	seen[0] = -1
+	seen[1] = -1
+	for slab, index in slabs {
+		if slab < 0 {
+			continue
+		}
+		testing.expect(t, slab == 0 || slab == 1, "slab index is live")
+		testing.expectf(t, seen[slab] < 0, "slab %d is planned twice", slab)
+		seen[slab] = index
+		testing.expect_value(t, int(manager.slabs[slab].expert), int(experts[index]))
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_plan_drops_expert_evicted_mid_route :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 1, 2, 4), "manager must build") {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+
+	// Expert 0 becomes resident on step 0.
+	first := [1]u32{0}
+	accesses: [2]Residency_Access
+	slabs: [2]int
+	_, _ = qwen4_vk_hybrid_plan_routes(&manager, 0, first[:], 0, accesses[:1], slabs[:1])
+	testing.expect_value(t, slabs[0], 0)
+
+	// On step 1 the route picks expert 0 again and expert 1; promoting expert 1
+	// evicts expert 0, so its slot must fall back to the CPU.
+	second := [2]u32{0, 1}
+	gpu_count, ok := qwen4_vk_hybrid_plan_routes(&manager, 0, second[:], 1, accesses[:], slabs[:])
+	if !testing.expect(t, ok, "plan must succeed") {
+		return
+	}
+	testing.expect_value(t, gpu_count, 1)
+	testing.expect_value(t, accesses[0], Residency_Access.Hit)
+	testing.expect_value(t, accesses[1], Residency_Access.Promoted)
+	testing.expect_value(t, slabs[0], -1)
+	testing.expect_value(t, slabs[1], 0)
+	testing.expect_value(t, int(manager.slabs[0].expert), 1)
+}
+
+@(test)
+test_qwen4_vk_hybrid_gemv_plan_matches_shader_geometry :: proc(t: ^testing.T) {
+	// IQ4_XS gate/up at the observed shape: 2048 columns, 512 rows.
+	params, groups, ok := qwen4_vk_hybrid_gemv_plan(.IQ4_XS, 512, 2048, 0)
+	testing.expect(t, ok, "IQ4_XS 512x2048 must plan")
+	testing.expect_value(t, params.lanes_per_row_log2, u32(6))
+	testing.expect_value(t, groups, u32(128))
+	// Q5_K down at the observed shape: 512 columns, 2048 rows.
+	params, groups, ok = qwen4_vk_hybrid_gemv_plan(.Q5_K, 2048, 512, 0)
+	testing.expect(t, ok, "Q5_K 2048x512 must plan")
+	testing.expect_value(t, params.lanes_per_row_log2, u32(4))
+	testing.expect_value(t, groups, u32(128))
+	// The F32 router covers four rows per workgroup and ignores the lane split.
+	params, groups, ok = qwen4_vk_hybrid_gemv_plan(.F32, 256, 2048, 0)
+	testing.expect(t, ok, "F32 256x2048 must plan")
+	testing.expect_value(t, groups, u32(64))
+	// A K-quant width that is not a whole 256-element block cannot be addressed.
+	_, _, ok = qwen4_vk_hybrid_gemv_plan(.Q4_K, 512, 512+128, 0)
+	testing.expect(t, !ok, "Q4_K must reject a partial superblock")
+	// An output offset must stay inside the shader's 32-bit index space.
+	_, _, ok = qwen4_vk_hybrid_gemv_plan(.F32, 8, 8, int(max(u32))-4)
+	testing.expect(t, !ok, "output offset overflow must be rejected")
+}
+
+// --- synthetic device tests ----------------------------------------------
+
+// qwen4_vk_hybrid_run_case drives one layer through both the CPU reference and
+// the executor and reports the worst absolute difference.
+@(private)
+qwen4_vk_hybrid_run_case :: proc(
+	t: ^testing.T,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	step: u64,
+	tolerance: f32,
+	quantized_reference: bool,
+) -> bool {
+	width := fx.shape.width
+	input := make([]f32, width)
+	defer delete(input)
+	qwen4_vk_hybrid_test_input(input, step)
+
+	check: Qwen4_Vk_Hybrid_Block_Check
+	if !testing.expect(t, qwen4_vk_hybrid_block_check_init(&check, width), "check buffers must allocate") {
+		return false
+	}
+	defer qwen4_vk_hybrid_block_check_destroy(&check)
+
+	copy(fx.state.scratch.mixed[:width], input)
+	qwen4_moe_layer(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &fx.weights.blocks[layer], layer, int(step), nil)
+	copy(check.want, fx.state.scratch.layer_out[:width])
+
+	if err := qwen4_vk_hybrid_moe_forward(executor, layer, step, input, check.got, &fx.scratch, &fx.pool); err != .None {
+		testing.expectf(t, false, "hybrid forward: %s", qwen4_vk_hybrid_error_string(err))
+		return false
+	}
+	if !qwen4_vk_hybrid_test_route(t, fx, executor, layer, input) {
+		return false
+	}
+	if quantized_reference {
+		qwen4_vk_hybrid_dequant_moe(fx, executor, layer, input, check.want)
+	}
+	worst := qwen4_vk_hybrid_max_error(check.got, check.want)
+	return testing.expectf(
+		t,
+		worst < tolerance,
+		"layer %d step %d: max abs error %g exceeds %g (gpu=%d cpu=%d promoted=%v slabs=%v)",
+		layer,
+		step,
+		worst,
+		tolerance,
+		executor.counters.last_gpu_experts,
+		executor.counters.last_cpu_experts,
+		executor.accesses[:fx.shape.top_k],
+		executor.slab_indices[:fx.shape.top_k],
+	)
+}
+
+@(test)
+test_qwen4_vk_hybrid_moe_parity_all_vram :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, executor.residency.total_slabs, all_experts) {
+		return
+	}
+
+	for step in 0 ..< 4 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+				return
+			}
+			testing.expect_value(t, executor.counters.last_cpu_experts, 0)
+			testing.expect_value(t, executor.counters.last_gpu_experts, fx.shape.top_k)
+		}
+	}
+	stats := qwen4_vk_hybrid_stats(&executor)
+	testing.expect(t, stats.expert_hits > 0, "all-VRAM routing must hit the slab pool")
+	testing.expect(t, stats.used_slabs >= fx.shape.experts, "all-VRAM routing must fill most slabs")
+	testing.expect(t, qwen4_vk_hybrid_vram_accounted_bytes(&executor) > 0, "VRAM accounting must be live")
+}
+
+@(test)
+test_qwen4_vk_hybrid_moe_parity_mixed_split :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 2}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, executor.residency.total_slabs, 2) {
+		return
+	}
+
+	saw_mixed := false
+	for step in 0 ..< 4 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+				return
+			}
+			if executor.counters.last_gpu_experts > 0 && executor.counters.last_cpu_experts > 0 {
+				saw_mixed = true
+			}
+		}
+	}
+	testing.expect(t, saw_mixed, "a two-slab pool must produce both GPU and CPU routes")
+	testing.expect(t, executor.counters.evicted_slots > 0, "contention must be counted")
+	testing.expect_value(t, executor.residency.total_slabs, 2)
+}
+
+@(test)
+test_qwen4_vk_hybrid_moe_parity_all_ram :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	// F16 shared weights are the one projection dtype without a GPU GEMV, so this
+	// case also drives the shared expert through the CPU fallback.
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F16), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	// A budget below the headroom reserves no slab at all.
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 20}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, executor.residency.total_slabs, 0) {
+		return
+	}
+	for &layer in executor.layers {
+		testing.expect(t, !layer.shared_gpu, "F16 shared weights must take the CPU path")
+	}
+
+	for step in 0 ..< 3 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+				return
+			}
+			testing.expect_value(t, executor.counters.last_gpu_experts, 0)
+			testing.expect_value(t, executor.counters.last_cpu_experts, fx.shape.top_k)
+		}
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_moe_eviction_contention :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 1}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, executor.residency.total_slabs, 1) {
+		return
+	}
+
+	// Six selections compete for one slab over the two layers. Every call must
+	// dispatch exactly the final occupant and leave the other selection on the
+	// CPU; a stale slab plan would read the wrong expert's weights here.
+	for step in 0 ..< 4 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+				return
+			}
+			testing.expect_value(t, executor.counters.last_gpu_experts, 1)
+			testing.expect_value(t, executor.counters.last_cpu_experts, fx.shape.top_k-1)
+		}
+	}
+	testing.expect(t, executor.counters.evicted_slots >= 4, "every step must record evictions")
+}
+
+@(test)
+test_qwen4_vk_hybrid_moe_quantized_kernels :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_QUANTIZED, .Q4_K, .Q8_0), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	// The down projections use Q6_K so the weight tail padding is exercised.
+	for &block, block_index in fx.weights.blocks {
+		down := qwen4_vk_hybrid_fixture_expert(
+			&fx,
+			&Qwen4_Vk_Hybrid_Rng{state = 0x6B51_4E33+u64(block_index)*0x10},
+			fx.shape.width*fx.shape.experts,
+			fx.shape.ff,
+			fx.shape.width,
+			fx.shape.experts,
+			.Q6_K,
+			-0.1,
+			0.1,
+		)
+		block.ffn_down_exps = down
+	}
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	for step in 0 ..< 3 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 2.0e-4, true) {
+				return
+			}
+			testing.expect_value(t, executor.counters.last_cpu_experts, 0)
+		}
+	}
+	// Every routed and shared matrix was dispatched by a K-quant kernel, so the
+	// pool must show promotions and the kernel paths must have completed.
+	stats := qwen4_vk_hybrid_stats(&executor)
+	testing.expect(t, stats.promotions > 0, "quantized experts must have been promoted")
+}
+
+@(test)
+test_qwen4_vk_hybrid_moe_allocates_nothing :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 4}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	width := fx.shape.width
+	input := make([]f32, width)
+	defer delete(input)
+	qwen4_vk_hybrid_test_input(input, 1)
+	out := make([]f32, width)
+	defer delete(out)
+	if err := qwen4_vk_hybrid_moe_forward(&executor, 0, 1, input, out, &fx.scratch, &fx.pool); err != .None {
+		testing.expectf(t, false, "warmup forward: %s", qwen4_vk_hybrid_error_string(err))
+		return
+	}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	previous := context.allocator
+	context.allocator = mem.tracking_allocator(&tracker)
+	defer {
+		context.allocator = previous
+		mem.tracking_allocator_destroy(&tracker)
+	}
+	for step in 2 ..< 5 {
+		if err := qwen4_vk_hybrid_moe_forward(&executor, 0, u64(step), input, out, &fx.scratch, &fx.pool); err != .None {
+			testing.expectf(t, false, "tracked forward: %s", qwen4_vk_hybrid_error_string(err))
+			return
+		}
+	}
+	testing.expect_value(t, tracker.total_allocation_count, 0)
+}
+
+@(test)
+test_qwen4_vk_hybrid_init_destroy_releases_everything :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	previous := context.allocator
+	width := fx.shape.width
+	input := make([]f32, width)
+	defer delete(input)
+	qwen4_vk_hybrid_test_input(input, 1)
+	out := make([]f32, width)
+	defer delete(out)
+	context.allocator = mem.tracking_allocator(&tracker)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	err := qwen4_vk_hybrid_init(&executor, &fx.weights, {vram_total_bytes = 1 << 30, slab_limit = 4})
+	if err != .None {
+		context.allocator = previous
+		mem.tracking_allocator_destroy(&tracker)
+		if err == .Vulkan || err == .Unsupported_Device {
+			fmt.printfln("skipping hybrid device test: %s", qwen4_vk_hybrid_error_string(err))
+			return
+		}
+		testing.expectf(t, false, "hybrid init: %s", qwen4_vk_hybrid_error_string(err))
+		return
+	}
+	_ = qwen4_vk_hybrid_moe_forward(&executor, 0, 1, input, out, &fx.scratch, &fx.pool)
+	qwen4_vk_hybrid_destroy(&executor)
+	context.allocator = previous
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+	testing.expect_value(t, tracker.current_memory_allocated, i64(0))
+	mem.tracking_allocator_destroy(&tracker)
+}
+
+@(test)
+test_qwen4_vk_hybrid_init_rejects_bad_arguments :: proc(t: ^testing.T) {
+	executor: Qwen4_Vk_Hybrid_Executor
+	err := qwen4_vk_hybrid_init(&executor, nil)
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	// A block table that does not cover the trunk is rejected before any device
+	// object exists.
+	delete(fx.weights.blocks)
+	fx.weights.blocks = nil
+	err = qwen4_vk_hybrid_init(&executor, &fx.weights)
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+}
+
+// --- full 35B hybrid run --------------------------------------------------
+
+// QWEN4_VK_HYBRID_MIN_COSINE is the logit-parity floor of the hybrid run. The
+// saved hybrid artifact was produced by llama.cpp with `-ngl 99 -ncmoe 36`, i.e.
+// the same CPU/Vulkan split this executor implements, so it is the
+// apples-to-apples reference and the run gates on it when it exists; the CPU
+// artifact is printed alongside for context. Mixing tiers changes the arithmetic
+// of the experts that live in VRAM (a Vulkan GEMV multiplies dequantized weights
+// by raw f32 activations while the CPU kernels quantize them first), which is why
+// llama.cpp's own hybrid scores 0.994811 against its CPU backend on c1.
+QWEN4_VK_HYBRID_MIN_COSINE :: QWEN4_PARITY_MIN_COSINE
+
+// The full run reuses the loader fixture path, the reference logits roots and the
+// prompt token ids the CPU parity test already pins.
+
+// qwen4_vk_hybrid_full_enabled accepts the hybrid-specific gate as well as the
+// shared Qwen4 gate, so either variable can opt the full run in.
+@(private)
+qwen4_vk_hybrid_full_enabled :: proc() -> bool {
+	if qwen4_full_enabled() {
+		return true
+	}
+	value, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_VK_FULL", context.allocator)
+	if !found {
+		return false
+	}
+	defer delete(value)
+	return value != "" && value != "0"
+}
+
+@(test)
+test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
+	if !qwen4_vk_hybrid_full_enabled() {
+		return
+	}
+	if !os.exists(QWEN4_FULL_MODEL_PATH) {
+		return
+	}
+
+	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := qwen4_weights_load(file, {mtp = .Skip})
+	if !testing.expectf(t, load_err == .None, "load weights: %s", qwen4_error_string(load_err)) {
+		return
+	}
+	defer qwen4_weights_destroy(&weights)
+
+	STATE_SLOTS :: 256
+	state, state_err := qwen4_state_init(&weights, STATE_SLOTS)
+	if !testing.expectf(t, state_err == .None, "state init: %s", qwen4_error_string(state_err)) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+
+	scratch: cpu.Scratch
+	if scratch_err := cpu.scratch_init(&scratch, state.hidden); scratch_err != nil {
+		testing.expect(t, false, "matmul scratch init failed")
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if pool_err := tensor.thread_pool_init(&pool, 8); pool_err != tensor.Pool_Error.None {
+		testing.expectf(t, false, "thread pool init: %v", pool_err)
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	vram_before := qwen4_vk_hybrid_vram_used_bytes()
+	init_err := qwen4_vk_hybrid_init(&executor, &weights, {profile = true})
+	if init_err == .Vulkan || init_err == .Unsupported_Device {
+		fmt.printfln("skipping hybrid full run: %s (%v)", qwen4_vk_hybrid_error_string(init_err), executor.last_vk_error)
+		return
+	}
+	if !testing.expectf(t, init_err == .None, "hybrid init: %s", qwen4_vk_hybrid_error_string(init_err)) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	vram_after_init := qwen4_vk_hybrid_vram_used_bytes()
+	// Route agreement is cheap to verify and is the first thing a parity run
+	// loses when a near-tie in the top-k flips: check it on the parity prompts,
+	// then turn the check off for the benchmark so its cost is not measured.
+	executor.verify_route = true
+
+	layout := executor.layout
+	fmt.printf(
+		"[qwen4-hybrid] vram_budget=%.1f MiB dense=%.1f MiB slab=%.3f MiB slabs=%d accounted=%.1f MiB\n",
+		f64(layout.vram_budget_bytes)/(1 << 20),
+		f64(layout.dense_vram_bytes)/(1 << 20),
+		f64(layout.expert_slab_bytes)/(1 << 20),
+		layout.total_slabs,
+		f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1 << 20),
+	)
+	if warmup_err := qwen4_vk_hybrid_warmup(&executor); warmup_err != .None {
+		testing.expectf(t, false, "warmup: %s", qwen4_vk_hybrid_error_string(warmup_err))
+		return
+	}
+	qwen4_vk_hybrid_profile_reset(&executor)
+
+	fixtures := [2]Qwen4_Full_Fixture {
+		{"c1", "qwen_hybrid_c1"},
+		{"c2", "qwen_hybrid_c2"},
+	}
+	reference_roots := [2]string{QWEN4_FULL_LOGITS_ROOT, QWEN4_FULL_CPU_REFERENCE_ROOT}
+	reference_labels := [2]string{"baseline", "cpu"}
+	for fixture in fixtures {
+		tokens_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)
+		tokens, tokens_ok := qwen4_read_i32_file(tokens_path)
+		if !testing.expectf(t, tokens_ok, "%s: missing reference tokens at %s", fixture.name, tokens_path) {
+			continue
+		}
+		defer delete(tokens)
+		if !testing.expectf(t, len(tokens)+QWEN4_FULL_GENERATED_TOKENS <= STATE_SLOTS, "%s: prompt does not fit the state", fixture.name) {
+			continue
+		}
+		qwen4_state_reset(&state)
+		prefill_start := time.now()
+		logits, prefill_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, tokens, 0)
+		prefill_seconds := time.duration_seconds(time.since(prefill_start))
+		if !testing.expectf(t, prefill_err == .None, "%s: hybrid forward: %s", fixture.name, qwen4_vk_hybrid_error_string(prefill_err)) {
+			continue
+		}
+		if !testing.expectf(t, len(logits) == weights.cfg.vocab_size, "%s: forward returned %d logits", fixture.name, len(logits)) {
+			continue
+		}
+		gated := false
+		for label, root_index in reference_labels {
+			path := fmt.tprintf("%s/%s/%s.bin", reference_roots[root_index], fixture.directory, QWEN4_FULL_REFERENCE_STEM)
+			if !os.exists(path) {
+				continue
+			}
+			reference, reference_ok := qwen4_read_f32_file(path)
+			if !testing.expectf(t, reference_ok, "%s: reference %s is unreadable at %s", fixture.name, label, path) {
+				continue
+			}
+			if len(reference) != weights.cfg.vocab_size {
+				testing.expectf(t, false, "%s: reference %s has %d logits", fixture.name, label, len(reference))
+				delete(reference)
+				continue
+			}
+			check := qwen4_check_logits(logits, reference)
+			fmt.printf(
+				"[qwen4-hybrid] %s/%s cosine=%.9f argmax=%d ref_argmax=%d max_diff=%.6f top=%v ref_top=%v\n",
+				fixture.name,
+				label,
+				check.cosine,
+				check.argmax,
+				check.want_argmax,
+				check.max_diff,
+				check.top,
+				check.reference_top,
+			)
+			if !gated {
+				gated = true
+				testing.expectf(t, check.cosine > QWEN4_VK_HYBRID_MIN_COSINE, "%s/%s: cosine %.9f is below %.4f", fixture.name, label, check.cosine, QWEN4_VK_HYBRID_MIN_COSINE)
+				testing.expectf(t, check.argmax == 271, "%s/%s: argmax %d is not the reference 271", fixture.name, label, check.argmax)
+			}
+			delete(reference)
+		}
+		if !gated {
+			testing.expectf(t, false, "%s: no reference logits found", fixture.name)
+		}
+		prefill_rate := f64(0)
+		if prefill_seconds > 0 {
+			prefill_rate = f64(len(tokens))/prefill_seconds
+		}
+		fmt.printf("[qwen4-hybrid] %s tokens=%d pp=%.3f tok/s\n", fixture.name, len(tokens), prefill_rate)
+
+		next := i32(qwen4_argmax(logits))
+		generated_start := time.now()
+		first_token_seconds := f64(0)
+		for step in 0 ..< QWEN4_FULL_GENERATED_TOKENS {
+			position := len(tokens)+step
+			step_logits, step_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next, position)
+			if !testing.expectf(t, step_err == .None, "%s: generation step %d failed", fixture.name, step) {
+				break
+			}
+			if step == 0 {
+				first_token_seconds = prefill_seconds+time.duration_seconds(time.since(generated_start))
+			}
+			next = i32(qwen4_argmax(step_logits))
+		}
+		generated_seconds := time.duration_seconds(time.since(generated_start))
+		generation_rate := f64(0)
+		if generated_seconds > 0 {
+			generation_rate = f64(QWEN4_FULL_GENERATED_TOKENS)/generated_seconds
+		}
+		fmt.printf(
+			"[qwen4-hybrid] %s tg=%.3f tok/s ttft=%.1f ms\n",
+			fixture.name,
+			generation_rate,
+			first_token_seconds*1000.0,
+		)
+	}
+
+	executor.verify_route = false
+
+	// The PP128/TG32 benchmark uses the c2 prompt repeated to 128 tokens, which
+	// keeps the reference prompt's distribution while covering the requested
+	// depth. TTFT is the prefill plus the first sampled step.
+	c2_tokens_path := fmt.tprintf(
+		"%s/%s/%s-tokens.bin",
+		QWEN4_FULL_LOGITS_ROOT,
+		fixtures[1].directory,
+		QWEN4_FULL_REFERENCE_STEM,
+	)
+	c2_tokens, c2_ok := qwen4_read_i32_file(c2_tokens_path)
+	if c2_ok && len(c2_tokens) > 0 {
+		defer delete(c2_tokens)
+		prompt := make([]i32, 128)
+		defer delete(prompt)
+		for &token, index in prompt {
+			token = c2_tokens[index%len(c2_tokens)]
+		}
+		qwen4_state_reset(&state)
+		qwen4_vk_hybrid_profile_reset(&executor)
+		prefill_start := time.now()
+		_, prompt_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, prompt, 0)
+		prefill_seconds := time.duration_seconds(time.since(prefill_start))
+		if testing.expectf(t, prompt_err == .None, "pp128 forward: %s", qwen4_vk_hybrid_error_string(prompt_err)) {
+			next := i32(qwen4_argmax(state.scratch.logits))
+			generation_start := time.now()
+			first_token_seconds := f64(0)
+			for step in 0 ..< 32 {
+				_, step_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next, len(prompt)+step)
+				if !testing.expectf(t, step_err == .None, "tg32 step %d failed", step) {
+					break
+				}
+				if step == 0 {
+					first_token_seconds = prefill_seconds+time.duration_seconds(time.since(generation_start))
+				}
+				next = i32(qwen4_argmax(state.scratch.logits))
+			}
+			generation_seconds := time.duration_seconds(time.since(generation_start))
+			pp := f64(len(prompt))/prefill_seconds
+			tg := f64(0)
+			if generation_seconds > 0 {
+				tg = f64(32)/generation_seconds
+			}
+			pes := qwen4_vk_hybrid_stats(&executor)
+			profile := qwen4_vk_hybrid_profile(&executor)
+			fmt.printf(
+				"[qwen4-hybrid] pp128=%.3f tok/s tg32=%.3f tok/s ttft=%.1f ms peak_rss=%.1f MiB vram_delta=%.1f MiB l1_hit=%.4f accounted=%.1f MiB\n",
+				pp,
+				tg,
+				first_token_seconds*1000.0,
+				f64(qwen4_peak_rss_kib())/1024.0,
+				(f64(qwen4_vk_hybrid_vram_used_bytes())-f64(vram_before))/(1 << 20),
+				pes.hits_ratio,
+				f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1 << 20),
+			)
+			counters := qwen4_vk_hybrid_counters(&executor)
+			fmt.printf(
+				"[qwen4-hybrid] vram_after_init_delta=%.1f MiB slabs_used=%d/%d promotions=%d evictions=%d gpu_experts=%d cpu_experts=%d uploads=%d route_mismatches=%d\n",
+				(f64(vram_after_init)-f64(vram_before))/(1 << 20),
+				pes.used_slabs,
+				pes.total_slabs,
+				pes.promotions,
+				pes.evictions,
+				counters.gpu_experts,
+				counters.cpu_experts,
+				counters.uploads,
+				counters.route_mismatches,
+			)
+			forwards := max(profile.forwards, 1)
+			fmt.printf(
+				"[qwen4-hybrid] stage_us/token route=%.1f upload=%.1f gpu=%.1f cpu=%.1f wait=%.1f combine=%.1f | trunk=%.1f moe=%.1f head=%.1f logits=%.1f\n",
+				f64(profile.route_ns)/f64(forwards)/1000.0,
+				f64(profile.upload_ns)/f64(forwards)/1000.0,
+				f64(profile.gpu_experts_ns)/f64(forwards)/1000.0,
+				f64(profile.cpu_experts_ns)/f64(forwards)/1000.0,
+				f64(profile.wait_ns)/f64(forwards)/1000.0,
+				f64(profile.combine_ns)/f64(forwards)/1000.0,
+				f64(profile.trunk_ns)/f64(forwards)/1000.0,
+				f64(profile.moe_ns)/f64(forwards)/1000.0,
+				f64(profile.head_ns)/f64(forwards)/1000.0,
+				f64(profile.logits_ns)/f64(forwards)/1000.0,
+			)
+		}
+	}
+}
