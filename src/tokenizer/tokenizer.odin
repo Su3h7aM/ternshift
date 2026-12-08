@@ -19,12 +19,22 @@ Config :: struct {
 	clean_spaces: bool,
 }
 
+// One special token, as stored in the first-byte index.
+Special_Entry :: struct {
+	token: string,
+	id:    i32,
+	kind:  i32,
+}
+
 Tokenizer :: struct {
 	config: Config,
 	vocab: map[string]i32,
 	merge_ranks: map[Merge_Pair]int,
 	special_ids: map[string]i32,
 	special_types: map[string]i32,
+	// Special tokens grouped by their first byte, longest first inside a group,
+	// so a scan at one position compares only the tokens that can start there.
+	special_by_first: map[u8][dynamic]Special_Entry,
 }
 
 Tokenize_Error :: enum {None, Invalid_Config, Allocation_Failed}
@@ -39,6 +49,7 @@ init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Toke
 	tokenizer.merge_ranks = make(map[Merge_Pair]int, allocator)
 	tokenizer.special_ids = make(map[string]i32, allocator)
 	tokenizer.special_types = make(map[string]i32, allocator)
+	tokenizer.special_by_first = make(map[u8][dynamic]Special_Entry, allocator)
 	for token, id in config.tokens {
 		tokenizer.vocab[token] = i32(id)
 		kind := i32(Token_Type.Normal)
@@ -48,6 +59,19 @@ init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Toke
 		if kind == i32(Token_Type.Unknown) || kind == i32(Token_Type.Control) || kind == i32(Token_Type.User_Defined) {
 			tokenizer.special_ids[token] = i32(id)
 			tokenizer.special_types[token] = kind
+			if len(token) > 0 {
+				group := tokenizer.special_by_first[token[0]]
+				// Insertion sort by length, so every group ends up longest first
+				// and the first hit of a scan is the longest match.
+				at := len(group)
+				append(&group, Special_Entry{token, i32(id), kind})
+				for at > 0 && len(group[at-1].token) < len(token) {
+					group[at] = group[at-1]
+					at -= 1
+				}
+				group[at] = Special_Entry{token, i32(id), kind}
+				tokenizer.special_by_first[token[0]] = group
+			}
 		}
 	}
 	for merge, rank in config.merges {
@@ -67,6 +91,10 @@ destroy :: proc(tokenizer: ^Tokenizer) {
 	delete(tokenizer.merge_ranks)
 	delete(tokenizer.special_ids)
 	delete(tokenizer.special_types)
+	for _, group in tokenizer.special_by_first {
+		delete(group)
+	}
+	delete(tokenizer.special_by_first)
 }
 
 byte_rune :: proc(b: u8) -> rune {
@@ -229,10 +257,14 @@ encode :: proc(t: ^Tokenizer, text: string, parse_special: bool, allocator := co
 	position, plain_start := 0, 0
 	for position < len(text) {
 		match, match_id := "", i32(0)
-		for token, id in t.special_ids {
-			kind := t.special_types[token]
-			if !parse_special && kind != i32(Token_Type.User_Defined) { continue }
-			if len(token) > len(match) && len(token) <= len(text)-position && text[position:position+len(token)] == token { match, match_id = token, id }
+		if group, ok := t.special_by_first[text[position]]; ok {
+			for entry in group {
+				if !parse_special && entry.kind != i32(Token_Type.User_Defined) { continue }
+				if len(entry.token) <= len(text)-position && text[position:position+len(entry.token)] == entry.token {
+					match, match_id = entry.token, entry.id
+					break
+				}
+			}
 		}
 		if match == "" { _, n := rune_at(text, position); position += n; continue }
 		if position > plain_start { encode_segment(t, text[plain_start:position], &ids, allocator) }
@@ -254,6 +286,9 @@ decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> 
 }
 
 // Decodes token IDs to UTF-8 text.
+//
+// The returned string owns its bytes: the caller must `delete` it with the same
+// allocator. On error nothing is returned and nothing needs deleting.
 decode :: proc(t: ^Tokenizer, ids: []i32, allocator := context.allocator) -> (string, Tokenize_Error) {
 	out := make([dynamic]u8, allocator)
 	for id in ids {
