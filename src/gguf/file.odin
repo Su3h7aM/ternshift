@@ -159,6 +159,27 @@ is_mapped :: proc(file: ^File, index: int) -> bool {
 	return len(file.shards[index].mapped) > 0
 }
 
+// shard_for_range returns the index of the mapped shard whose address range
+// fully contains `data`, or -1 when no mapped shard owns it. Cold shards have
+// no mapping and never match; a range straddling two shards matches neither.
+shard_for_range :: proc(file: ^File, data: []u8) -> int {
+	if file == nil || len(data) == 0 {
+		return -1
+	}
+	start := uintptr(raw_data(data))
+	end := start + uintptr(len(data))
+	for shard, index in file.shards {
+		if len(shard.mapped) == 0 {
+			continue
+		}
+		base := uintptr(raw_data(shard.mapped))
+		if start >= base && end <= base + uintptr(len(shard.mapped)) {
+			return index
+		}
+	}
+	return -1
+}
+
 // find_tensor looks a tensor up by name in O(1). The result points into the
 // file's tensor table and stays valid until `close`.
 find_tensor :: proc(file: ^File, name: string) -> (^Tensor, bool) {
