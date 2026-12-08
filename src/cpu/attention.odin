@@ -172,6 +172,10 @@ attention_window_start :: proc(pos, swa_window: int) -> int {
 
 // Attention for one (token, head) pair. `k_cache`/`v_cache` are typed views over
 // the full cache, indexed by absolute position.
+//
+// With the AVX2 target features available the two inner loops (Q·K and P·V) run
+// eight-wide through the kernels in quant_dot_avx2_amd64.odin; the scalar path is
+// the portable fallback and the reference it was checked against.
 @(private)
 attention_head :: proc(
 	out_head, q_head: []f32,
@@ -179,6 +183,38 @@ attention_head :: proc(
 	kv_dim, head_dim, kv_head, first_key, last_key: int,
 	scale: f32,
 ) {
+	when AVX2_KERNELS {
+		when T == f32 {
+			attention_head_f32_avx2(
+				out_head,
+				q_head,
+				k_cache,
+				v_cache,
+				kv_dim,
+				head_dim,
+				kv_head,
+				first_key,
+				last_key,
+				scale,
+			)
+			return
+		} else when T == u16 {
+			attention_head_f16_avx2(
+				out_head,
+				q_head,
+				k_cache,
+				v_cache,
+				kv_dim,
+				head_dim,
+				kv_head,
+				first_key,
+				last_key,
+				scale,
+			)
+			return
+		}
+	}
+
 	k_off := kv_head*head_dim
 
 	// Pass 1: logit maximum keeps exp() in a safe range.

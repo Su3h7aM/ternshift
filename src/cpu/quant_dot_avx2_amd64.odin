@@ -2,11 +2,12 @@
 package cpu
 
 import "base:intrinsics"
+import "core:math"
 import "core:simd/x86"
 import "../quant"
 
-// Zen 3 vector kernels for the fused quantized products and the activation
-// quantizers.
+// Zen 3 vector kernels for the fused quantized products, the attention inner
+// loops and the activation quantizers.
 //
 // Every procedure here declares the target features it needs, so the compiler
 // may emit VEX/FMA encodings without a per-call check; the whole file is also
@@ -16,13 +17,26 @@ import "../quant"
 // instructions on any target while the measured release build gets the full
 // AVX2 path.
 //
+// The matrix kernels are register blocked over tokens: one weight block is
+// unpacked once and multiplied against `NR` quantized activation rows, so the
+// nibble masks, scale broadcasts and (for q5_K) the fifth-bit extraction are
+// amortized over the whole token group. `NR` is chosen per dtype to keep every
+// live accumulator in a YMM register; the four-row tile the callers hand over is
+// swept one row at a time, which also keeps the weight stream contiguous (the
+// rows of a tile are adjacent in the payload).
+//
 // Weight rows are addressed by one base pointer each, so a partial tile can
 // repeat the last real row instead of reading past the payload. All vector
 // loads are unaligned: GGUF blocks are packed and the activation buffers only
 // guarantee element alignment.
 
 @(private = "file")
-VEC_FEATURES :: "sse2,sse3,ssse3,sse4.1,avx,avx2,fma,f16c"
+VEC_FEATURES :: "sse2,ssse3,sse4.1,avx,avx2,fma,f16c"
+
+// The softmax passes start below every real logit. Kept outside the feature gate
+// so `core:math` is referenced on targets that do not emit the kernels.
+@(private = "file")
+NEG_INF_F32 :: -math.INF_F32
 
 when AVX2_KERNELS {
 	// -----------------------------------------------------------------------
@@ -75,6 +89,15 @@ when AVX2_KERNELS {
 		return x86._mm256_cvtph_ps(x86._mm_loadu_si128(cast(^x86.__m128i)p))
 	}
 
+	// Pulls a weight block that the kernel will need a few iterations later into
+	// L1. The rows of a tile are adjacent, so a read past the end of one row only
+	// touches the next row's payload; at the very end of the matrix it is a
+	// harmless hint on an address the process already owns.
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	prefetch_block :: #force_inline proc "c" (p: rawptr) {
+		intrinsics.prefetch_read_data(p, 3)
+	}
+
 	// Expands the 12 packed q4_K/q5_K scale bytes into 8 unsigned scales and 8
 	// unsigned minimums, matching quant.get_scale_min_k4.
 	@(private = "file", enable_target_feature = VEC_FEATURES)
@@ -104,59 +127,111 @@ when AVX2_KERNELS {
 		)
 	}
 
+	// `scales_dup` holds the eight unsigned block scales in both 128-bit lanes,
+	// so one `vpshufb` with a byte pair per lane broadcasts a single scale to all
+	// sixteen i16 lanes. The masks are a small read-only table so the inner loop
+	// spends one load instead of rebuilding the byte pattern from the loop index.
+	@(rodata, private = "file")
+	SCALE_SHUFFLE_MASKS := [8][32]u8 {
+		{0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1},
+		{2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3},
+		{4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5},
+		{6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7},
+		{8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9},
+		{10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11},
+		{12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13},
+		{14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15},
+	}
+
+	// q5_K extends each nibble with one bit of `qh`: bit 2j for the low half and
+	// bit 2j+1 for the high half of the 32-value group. The eight per-byte masks
+	// are constant, so the inner loop loads them instead of shifting a 1 into
+	// place for every group.
+	@(rodata, private = "file")
+	Q5_HIGH_MASKS := [8][32]u8 {
+		{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+		{4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4},
+		{16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16},
+		{64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64},
+		{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
+		{8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8},
+		{32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32},
+		{128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128},
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	scale_pair :: #force_inline proc "c" (
+		scales_dup: x86.__m256i,
+		s: int,
+	) -> (lo: x86.__m256i, hi: x86.__m256i) {
+		lo = x86._mm256_shuffle_epi8(scales_dup, load_u8x32(&SCALE_SHUFFLE_MASKS[s][0]))
+		hi = x86._mm256_shuffle_epi8(scales_dup, load_u8x32(&SCALE_SHUFFLE_MASKS[s+1][0]))
+		return
+	}
+
 	// -----------------------------------------------------------------------
 	// Q4_K . Q8_K
 	// -----------------------------------------------------------------------
 
-	// `scales_dup` holds the eight unsigned block scales in both 128-bit lanes,
-	// so one `vpshufb` with a byte pair per lane broadcasts a single scale to all
-	// sixteen i16 lanes. That keeps the scale out of the stack in the inner loop.
+	// One weight row against `NR` activation rows. `out[t]` receives the result
+	// for token `t`.
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	scale_pair :: #force_inline proc "c" (
-		scales_dup: x86.__m256i,
-		j: int,
-	) -> (lo: x86.__m256i, hi: x86.__m256i) {
-		// Scale 2j occupies bytes 4j and 4j+1 of the i16 lane array, so a shuffle
-		// mask of that byte pair repeated gives the broadcast.
-		first := 4*j
-		lo = x86._mm256_shuffle_epi8(scales_dup, x86._mm256_set1_epi16(i16(first*257 + 256)))
-		hi = x86._mm256_shuffle_epi8(scales_dup, x86._mm256_set1_epi16(i16((first+2)*257 + 256)))
-		return
-	}
-
-	@(private = "file", enable_target_feature = VEC_FEATURES)
-	q4k_row_block :: #force_inline proc "c" (
-		acc: ^x86.__m256,
-		mins: ^f32,
-		w: ^quant.Block_Q4_K,
-		y: ^quant.Block_Q8_K,
-		scales_dup: x86.__m256i,
-		mins16: x86.__m128i,
-		q8s: x86.__m128i,
+	q4k_row_n :: proc "c" (
+		w: [^]quant.Block_Q4_K,
+		nb: int,
+		nj: int,
+		ys: [$NR][^]quant.Block_Q8_K,
+		out: [^]f32,
 	) #no_bounds_check {
-		d := quant.f16_to_f32(w.d)*y.d
-		dmin := -quant.f16_to_f32(w.dmin)*y.d
-		mins^ += dmin*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, q8s)))
-
 		m4 := x86._mm256_set1_epi8(0x0f)
-		sumi := x86._mm256_setzero_si256()
-		for j in 0..<quant.QK_K/64 {
-			q4bits := load_u8x32(&w.qs[32*j])
-			q4l := x86._mm256_and_si256(q4bits, m4)
-			q4h := x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits, 4), m4)
-
-			scale_l, scale_h := scale_pair(scales_dup, j)
-
-			p := x86._mm256_maddubs_epi16(q4l, load_u8x32(&y.qs[64*j]))
-			sumi = x86._mm256_add_epi32(sumi, x86._mm256_madd_epi16(scale_l, p))
-			p = x86._mm256_maddubs_epi16(q4h, load_u8x32(&y.qs[64*j+32]))
-			sumi = x86._mm256_add_epi32(sumi, x86._mm256_madd_epi16(scale_h, p))
+		acc: [NR]x86.__m256
+		mins: [NR]f32
+		for bi in 0..<nb {
+			when NR == 1 {
+				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
+				// memory system busy while the kernel works on the current block.
+				prefetch_block(rawptr(&w[bi+16]))
+			} else {
+				prefetch_block(rawptr(&w[bi+4]))
+			}
+			wb := &w[bi]
+			decoded := decode_k_scales(&wb.scales[0])
+			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
+			mins16 := x86._mm256_extracti128_si256(decoded, 1)
+			d := quant.f16_to_f32(wb.d)
+			dmin := -quant.f16_to_f32(wb.dmin)
+			sumi: [NR]x86.__m256i
+			#unroll for t in 0..<NR {
+				y := &ys[t][bi]
+				q8s := q8_k_sub_sums(y)
+				mins[t] += dmin*y.d*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, q8s)))
+			}
+			for j in 0..<nj {
+				q4bits := load_u8x32(&wb.qs[32*j])
+				q4l := x86._mm256_and_si256(q4bits, m4)
+				q4h := x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits, 4), m4)
+				scale_l, scale_h := scale_pair(scales_dup, 2*j)
+				#unroll for t in 0..<NR {
+					y := &ys[t][bi]
+					p := x86._mm256_maddubs_epi16(q4l, load_u8x32(&y.qs[64*j]))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_l, p))
+					p = x86._mm256_maddubs_epi16(q4h, load_u8x32(&y.qs[64*j+32]))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_h, p))
+				}
+			}
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(d*ys[t][bi].d),
+					x86._mm256_cvtepi32_ps(sumi[t]),
+					acc[t],
+				)
+			}
 		}
-		acc^ = x86._mm256_fmadd_ps(x86._mm256_set1_ps(d), x86._mm256_cvtepi32_ps(sumi), acc^)
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t]) + mins[t]
+		}
 	}
 
-	// Four weight rows against `TL` activation rows. `out[r*TL + t]` receives
-	// the result of row `r` for token `t`.
 	@(enable_target_feature = VEC_FEATURES)
 	dot_q4_k_avx2 :: proc "c" (
 		w: [4][^]quant.Block_Q4_K,
@@ -164,26 +239,29 @@ when AVX2_KERNELS {
 		ys: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
-		mins: [4][TL]f32
-		q8s: [TL]x86.__m128i
-
-		for bi in 0..<nb {
-			for t in 0..<TL {
-				q8s[t] = q8_k_sub_sums(ys[t][bi:])
-			}
+		when TL == 1 {
+			one: [1][^]quant.Block_Q8_K = {ys[0]}
 			for r in 0..<4 {
-				decoded := decode_k_scales(&w[r][bi].scales[0])
-				scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
-				mins16 := x86._mm256_extracti128_si256(decoded, 1)
-				for t in 0..<TL {
-					q4k_row_block(&acc[r][t], &mins[r][t], &w[r][bi], &ys[t][bi], scales_dup, mins16, q8s[t])
-				}
+				q4k_row_n(w[r], nb, quant.QK_K/64, one, &out[r])
 			}
-		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = hsum_f32x8(acc[r][t]) + mins[r][t]
+		} else when TL == 2 {
+			for r in 0..<4 {
+				q4k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_K
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					q4k_row_n(w[r], nb, quant.QK_K/64, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
 			}
 		}
 	}
@@ -193,51 +271,81 @@ when AVX2_KERNELS {
 	// -----------------------------------------------------------------------
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	q5k_row_block :: #force_inline proc "c" (
-		acc: ^x86.__m256,
-		mins: ^f32,
-		w: ^quant.Block_Q5_K,
-		y: ^quant.Block_Q8_K,
-		scales_dup: x86.__m256i,
-		mins16: x86.__m128i,
-		q8s: x86.__m128i,
+	q5k_row_n :: proc "c" (
+		w: [^]quant.Block_Q5_K,
+		nb: int,
+		nj: int,
+		ys: [$NR][^]quant.Block_Q8_K,
+		out: [^]f32,
 	) #no_bounds_check {
-		d := quant.f16_to_f32(w.d)*y.d
-		dmin := -quant.f16_to_f32(w.dmin)*y.d
-		mins^ += dmin*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, q8s)))
-
 		m4 := x86._mm256_set1_epi8(0x0f)
-		hbits := load_u8x32(&w.qh[0])
-		sumi := x86._mm256_setzero_si256()
-		for j in 0..<quant.QK_K/64 {
-			q5bits := load_u8x32(&w.qs[32*j])
+		acc: [NR]x86.__m256
+		mins: [NR]f32
+		for bi in 0..<nb {
+			when NR == 1 {
+				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
+				// memory system busy while the kernel works on the current block.
+				prefetch_block(rawptr(&w[bi+16]))
+			} else {
+				prefetch_block(rawptr(&w[bi+4]))
+			}
+			wb := &w[bi]
+			decoded := decode_k_scales(&wb.scales[0])
+			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
+			mins16 := x86._mm256_extracti128_si256(decoded, 1)
+			d := quant.f16_to_f32(wb.d)
+			dmin := -quant.f16_to_f32(wb.dmin)
+			hbits := load_u8x32(&wb.qh[0])
+			sumi: [NR]x86.__m256i
+			#unroll for t in 0..<NR {
+				y := &ys[t][bi]
+				q8s := q8_k_sub_sums(y)
+				mins[t] += dmin*y.d*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, q8s)))
+			}
+			for j in 0..<nj {
+				q5bits := load_u8x32(&wb.qs[32*j])
 
-			// Bit 2j of `qh` extends the low nibble and bit 2j+1 the high one.
-			lo_bit := i32(2*j)
-			mask_l := x86._mm256_set1_epi8(i8(u8(1) << u8(lo_bit)))
-			mask_h := x86._mm256_set1_epi8(i8(u8(2) << u8(lo_bit)))
-			q5h_l := x86._mm256_slli_epi16(
-				x86._mm256_srl_epi16(x86._mm256_and_si256(hbits, mask_l), x86._mm_cvtsi32_si128(lo_bit)),
-				4,
-			)
-			q5h_h := x86._mm256_slli_epi16(
-				x86._mm256_srl_epi16(x86._mm256_and_si256(hbits, mask_h), x86._mm_cvtsi32_si128(lo_bit+1)),
-				4,
-			)
-			q5l := x86._mm256_add_epi8(x86._mm256_and_si256(q5bits, m4), q5h_l)
-			q5h := x86._mm256_add_epi8(
-				x86._mm256_and_si256(x86._mm256_srli_epi16(q5bits, 4), m4),
-				q5h_h,
-			)
+				// Bit 2j of `qh` extends the low nibble and bit 2j+1 the high one.
+				mask_l := load_u8x32(&Q5_HIGH_MASKS[j][0])
+				mask_h := load_u8x32(&Q5_HIGH_MASKS[4+j][0])
+				shift := x86._mm_cvtsi32_si128(i32(2*j))
+				q5h_l := x86._mm256_slli_epi16(
+					x86._mm256_srl_epi16(x86._mm256_and_si256(hbits, mask_l), shift),
+					4,
+				)
+				q5h_h := x86._mm256_slli_epi16(
+					x86._mm256_srl_epi16(
+						x86._mm256_and_si256(hbits, mask_h),
+						x86._mm_cvtsi32_si128(i32(2*j+1)),
+					),
+					4,
+				)
+				q5l := x86._mm256_add_epi8(x86._mm256_and_si256(q5bits, m4), q5h_l)
+				q5h := x86._mm256_add_epi8(
+					x86._mm256_and_si256(x86._mm256_srli_epi16(q5bits, 4), m4),
+					q5h_h,
+				)
 
-			scale_l, scale_h := scale_pair(scales_dup, j)
-
-			p := x86._mm256_maddubs_epi16(q5l, load_u8x32(&y.qs[64*j]))
-			sumi = x86._mm256_add_epi32(sumi, x86._mm256_madd_epi16(scale_l, p))
-			p = x86._mm256_maddubs_epi16(q5h, load_u8x32(&y.qs[64*j+32]))
-			sumi = x86._mm256_add_epi32(sumi, x86._mm256_madd_epi16(scale_h, p))
+				scale_l, scale_h := scale_pair(scales_dup, 2*j)
+				#unroll for t in 0..<NR {
+					y := &ys[t][bi]
+					p := x86._mm256_maddubs_epi16(q5l, load_u8x32(&y.qs[64*j]))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_l, p))
+					p = x86._mm256_maddubs_epi16(q5h, load_u8x32(&y.qs[64*j+32]))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_h, p))
+				}
+			}
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(d*ys[t][bi].d),
+					x86._mm256_cvtepi32_ps(sumi[t]),
+					acc[t],
+				)
+			}
 		}
-		acc^ = x86._mm256_fmadd_ps(x86._mm256_set1_ps(d), x86._mm256_cvtepi32_ps(sumi), acc^)
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t]) + mins[t]
+		}
 	}
 
 	@(enable_target_feature = VEC_FEATURES)
@@ -247,26 +355,29 @@ when AVX2_KERNELS {
 		ys: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
-		mins: [4][TL]f32
-		q8s: [TL]x86.__m128i
-
-		for bi in 0..<nb {
-			for t in 0..<TL {
-				q8s[t] = q8_k_sub_sums(ys[t][bi:])
-			}
+		when TL == 1 {
+			one: [1][^]quant.Block_Q8_K = {ys[0]}
 			for r in 0..<4 {
-				decoded := decode_k_scales(&w[r][bi].scales[0])
-				scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
-				mins16 := x86._mm256_extracti128_si256(decoded, 1)
-				for t in 0..<TL {
-					q5k_row_block(&acc[r][t], &mins[r][t], &w[r][bi], &ys[t][bi], scales_dup, mins16, q8s[t])
-				}
+				q5k_row_n(w[r], nb, quant.QK_K/64, one, &out[r])
 			}
-		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = hsum_f32x8(acc[r][t]) + mins[r][t]
+		} else when TL == 2 {
+			for r in 0..<4 {
+				q5k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_K
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					q5k_row_n(w[r], nb, quant.QK_K/64, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
 			}
 		}
 	}
@@ -285,57 +396,93 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	q6k_row_block :: #force_inline proc "c" (
-		acc: ^x86.__m256,
-		w: ^quant.Block_Q6_K,
-		y: ^quant.Block_Q8_K,
-		q8sclsub: x86.__m256i,
+	q6k_row_n :: proc "c" (
+		w: [^]quant.Block_Q6_K,
+		nb: int,
+		nh: int,
+		ys: [$NR][^]quant.Block_Q8_K,
+		out: [^]f32,
 	) #no_bounds_check {
 		m3 := x86._mm256_set1_epi8(0x03)
 		m12 := x86._mm256_set1_epi8(0x0c)
 		m48 := x86._mm256_set1_epi8(0x30)
 		mc0 := x86._mm256_set1_epi8(-64)
 		m15 := x86._mm256_set1_epi8(0x0f)
+		acc: [NR]x86.__m256
+		for bi in 0..<nb {
+			when NR == 1 {
+				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
+				// memory system busy while the kernel works on the current block.
+				prefetch_block(rawptr(&w[bi+16]))
+			} else {
+				prefetch_block(rawptr(&w[bi+4]))
+			}
+			wb := &w[bi]
+			scales16 := x86._mm256_cvtepi8_epi16(load_u8x16(&wb.scales[0]))
+			sumi: [NR]x86.__m256i
+			for half in 0..<nh {
+				q4bits1 := load_u8x32(&wb.ql[64*half])
+				q4bits2 := load_u8x32(&wb.ql[64*half+32])
+				q4bits_h := load_u8x32(&wb.qh[32*half])
 
-		sumi := x86._mm256_setzero_si256()
-		for half in 0..<quant.QK_K/128 {
-			q4bits1 := load_u8x32(&w.ql[64*half])
-			q4bits2 := load_u8x32(&w.ql[64*half+32])
-			q4bits_h := load_u8x32(&w.qh[32*half])
+				q4_0 := x86._mm256_or_si256(
+					x86._mm256_and_si256(q4bits1, m15),
+					x86._mm256_slli_epi16(x86._mm256_and_si256(q4bits_h, m3), 4),
+				)
+				q4_1 := x86._mm256_or_si256(
+					x86._mm256_and_si256(q4bits2, m15),
+					x86._mm256_slli_epi16(x86._mm256_and_si256(q4bits_h, m12), 2),
+				)
+				q4_2 := x86._mm256_or_si256(
+					x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits1, 4), m15),
+					x86._mm256_and_si256(q4bits_h, m48),
+				)
+				q4_3 := x86._mm256_or_si256(
+					x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits2, 4), m15),
+					x86._mm256_srli_epi16(x86._mm256_and_si256(q4bits_h, mc0), 2),
+				)
 
-			q4_0 := x86._mm256_or_si256(
-				x86._mm256_and_si256(q4bits1, m15),
-				x86._mm256_slli_epi16(x86._mm256_and_si256(q4bits_h, m3), 4),
-			)
-			q4_1 := x86._mm256_or_si256(
-				x86._mm256_and_si256(q4bits2, m15),
-				x86._mm256_slli_epi16(x86._mm256_and_si256(q4bits_h, m12), 2),
-			)
-			q4_2 := x86._mm256_or_si256(
-				x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits1, 4), m15),
-				x86._mm256_and_si256(q4bits_h, m48),
-			)
-			q4_3 := x86._mm256_or_si256(
-				x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits2, 4), m15),
-				x86._mm256_srli_epi16(x86._mm256_and_si256(q4bits_h, mc0), 2),
-			)
-
-			p0 := x86._mm256_maddubs_epi16(q4_0, load_u8x32(&y.qs[128*half+0]))
-			p1 := x86._mm256_maddubs_epi16(q4_1, load_u8x32(&y.qs[128*half+32]))
-			p2 := x86._mm256_maddubs_epi16(q4_2, load_u8x32(&y.qs[128*half+64]))
-			p3 := x86._mm256_maddubs_epi16(q4_3, load_u8x32(&y.qs[128*half+96]))
-
-			sc := 8*half
-			sumi = x86._mm256_add_epi32(sumi, q6k_scale(p0, i16(w.scales[sc+0]), i16(w.scales[sc+1])))
-			sumi = x86._mm256_add_epi32(sumi, q6k_scale(p1, i16(w.scales[sc+2]), i16(w.scales[sc+3])))
-			sumi = x86._mm256_add_epi32(sumi, q6k_scale(p2, i16(w.scales[sc+4]), i16(w.scales[sc+5])))
-			sumi = x86._mm256_add_epi32(sumi, q6k_scale(p3, i16(w.scales[sc+6]), i16(w.scales[sc+7])))
+				sc := 8*half
+				#unroll for t in 0..<NR {
+					y := &ys[t][bi]
+					p0 := x86._mm256_maddubs_epi16(q4_0, load_u8x32(&y.qs[128*half+0]))
+					p1 := x86._mm256_maddubs_epi16(q4_1, load_u8x32(&y.qs[128*half+32]))
+					p2 := x86._mm256_maddubs_epi16(q4_2, load_u8x32(&y.qs[128*half+64]))
+					p3 := x86._mm256_maddubs_epi16(q4_3, load_u8x32(&y.qs[128*half+96]))
+					sumi[t] = x86._mm256_add_epi32(
+						sumi[t],
+						q6k_scale(p0, i16(wb.scales[sc+0]), i16(wb.scales[sc+1])),
+					)
+					sumi[t] = x86._mm256_add_epi32(
+						sumi[t],
+						q6k_scale(p1, i16(wb.scales[sc+2]), i16(wb.scales[sc+3])),
+					)
+					sumi[t] = x86._mm256_add_epi32(
+						sumi[t],
+						q6k_scale(p2, i16(wb.scales[sc+4]), i16(wb.scales[sc+5])),
+					)
+					sumi[t] = x86._mm256_add_epi32(
+						sumi[t],
+						q6k_scale(p3, i16(wb.scales[sc+6]), i16(wb.scales[sc+7])),
+					)
+				}
+			}
+			d := quant.f16_to_f32(wb.d)
+			#unroll for t in 0..<NR {
+				// The stored quants are biased by 32, so subtract 32 * Σ scale * bsum.
+				q8sums := load_u8x32(&ys[t][bi].bsums[0])
+				sub := x86._mm256_slli_epi32(x86._mm256_madd_epi16(q8sums, scales16), 5)
+				s := x86._mm256_sub_epi32(sumi[t], sub)
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(d*ys[t][bi].d),
+					x86._mm256_cvtepi32_ps(s),
+					acc[t],
+				)
+			}
 		}
-
-		// The stored quants are biased by 32, so subtract 32 * Σ scale * bsum.
-		sumi = x86._mm256_sub_epi32(sumi, q8sclsub)
-		d := quant.f16_to_f32(w.d)*y.d
-		acc^ = x86._mm256_fmadd_ps(x86._mm256_set1_ps(d), x86._mm256_cvtepi32_ps(sumi), acc^)
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t])
+		}
 	}
 
 	@(enable_target_feature = VEC_FEATURES)
@@ -345,24 +492,32 @@ when AVX2_KERNELS {
 		ys: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
-		q8sums: [TL]x86.__m256i
-
-		for bi in 0..<nb {
-			for t in 0..<TL {
-				q8sums[t] = load_u8x32(&ys[t][bi].bsums[0])
-			}
+		when TL == 1 {
+			one: [1][^]quant.Block_Q8_K = {ys[0]}
 			for r in 0..<4 {
-				scales16 := x86._mm256_cvtepi8_epi16(load_u8x16(&w[r][bi].scales[0]))
-				for t in 0..<TL {
-					q8sclsub := x86._mm256_slli_epi32(x86._mm256_madd_epi16(q8sums[t], scales16), 5)
-					q6k_row_block(&acc[r][t], &w[r][bi], &ys[t][bi], q8sclsub)
-				}
+				q6k_row_n(w[r], nb, quant.QK_K/128, one, &out[r])
 			}
-		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = hsum_f32x8(acc[r][t])
+		} else when TL == 2 {
+			for r in 0..<4 {
+				q6k_row_n(w[r], nb, quant.QK_K/128, ys, &out[r*TL])
+			}
+		} else {
+			// The q6_K unpack needs more live temporaries, so two tokens per pass
+			// keeps the accumulators in registers; the weight block is re-read from
+			// L1 for the second pair.
+			group: [2][^]quant.Block_Q8_K
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 2 {
+					n := min(2, TL-t0)
+					for i in 0..<2 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [2]f32
+					q6k_row_n(w[r], nb, quant.QK_K/128, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
 			}
 		}
 	}
@@ -391,26 +546,55 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	iq4_xs_block :: #force_inline proc "c" (
-		acc: ^x86.__m256,
-		w: ^quant.Block_IQ4_XS,
-		y: ^quant.Block_Q8_K,
-		values: x86.__m128i,
+	iq4_xs_row_n :: proc "c" (
+		w: [^]quant.Block_IQ4_XS,
+		nb: int,
+		nib: int,
+		ys: [$NR][^]quant.Block_Q8_K,
+		out: [^]f32,
 	) #no_bounds_check {
-		sh := w.scales_h
-		sumi := x86._mm256_setzero_si256()
-		for ib in 0..<quant.QK_K/64 {
-			p16_1 := mul_add_i8(iq4_nibbles(values, load_u8x16(&w.qs[32*ib])), load_u8x32(&y.qs[64*ib]))
-			p16_2 := mul_add_i8(iq4_nibbles(values, load_u8x16(&w.qs[32*ib+16])), load_u8x32(&y.qs[64*ib+32]))
+		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
+		acc: [NR]x86.__m256
+		for bi in 0..<nb {
+			when NR == 1 {
+				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
+				// memory system busy while the kernel works on the current block.
+				prefetch_block(rawptr(&w[bi+16]))
+			} else {
+				prefetch_block(rawptr(&w[bi+4]))
+			}
+			wb := &w[bi]
+			d := quant.f16_to_f32(wb.d)
+			sumi: [NR]x86.__m256i
+			sh := wb.scales_h
+			for ib in 0..<nib {
+				b0 := iq4_nibbles(values, load_u8x16(&wb.qs[32*ib]))
+				b1 := iq4_nibbles(values, load_u8x16(&wb.qs[32*ib+16]))
 
-			ls1 := i16(((w.scales_l[ib] & 0x0f) | u8((sh << 4) & 0x30))) - 32
-			ls2 := i16(((w.scales_l[ib] >> 4) | u8((sh << 2) & 0x30))) - 32
-			sh >>= 4
-			sumi = x86._mm256_add_epi32(sumi, x86._mm256_madd_epi16(x86._mm256_set1_epi16(ls1), p16_1))
-			sumi = x86._mm256_add_epi32(sumi, x86._mm256_madd_epi16(x86._mm256_set1_epi16(ls2), p16_2))
+				ls1 := i16(((wb.scales_l[ib] & 0x0f) | u8((sh << 4) & 0x30))) - 32
+				ls2 := i16(((wb.scales_l[ib] >> 4) | u8((sh << 2) & 0x30))) - 32
+				sh >>= 4
+				s1 := x86._mm256_set1_epi16(ls1)
+				s2 := x86._mm256_set1_epi16(ls2)
+				#unroll for t in 0..<NR {
+					y := &ys[t][bi]
+					p16_1 := mul_add_i8(b0, load_u8x32(&y.qs[64*ib]))
+					p16_2 := mul_add_i8(b1, load_u8x32(&y.qs[64*ib+32]))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(s1, p16_1))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(s2, p16_2))
+				}
+			}
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(d*ys[t][bi].d),
+					x86._mm256_cvtepi32_ps(sumi[t]),
+					acc[t],
+				)
+			}
 		}
-		d := quant.f16_to_f32(w.d)*y.d
-		acc^ = x86._mm256_fmadd_ps(x86._mm256_set1_ps(d), x86._mm256_cvtepi32_ps(sumi), acc^)
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t])
+		}
 	}
 
 	@(enable_target_feature = VEC_FEATURES)
@@ -420,19 +604,70 @@ when AVX2_KERNELS {
 		ys: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
-		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
-		for bi in 0..<nb {
+		when TL == 1 {
+			one: [1][^]quant.Block_Q8_K = {ys[0]}
 			for r in 0..<4 {
-				for t in 0..<TL {
-					iq4_xs_block(&acc[r][t], &w[r][bi], &ys[t][bi], values)
+				iq4_xs_row_n(w[r], nb, quant.QK_K/64, one, &out[r])
+			}
+		} else when TL == 2 {
+			for r in 0..<4 {
+				iq4_xs_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_K
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					iq4_xs_row_n(w[r], nb, quant.QK_K/64, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
 				}
 			}
 		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = hsum_f32x8(acc[r][t])
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq4_nl_row_n :: #force_inline proc "c" (
+		w: [^]quant.Block_IQ4_NL,
+		nb: int,
+		ys: [$NR][^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
+		ones := x86._mm256_set1_epi16(1)
+		acc: [NR]x86.__m256
+		for bi in 0..<nb {
+			when NR == 1 {
+				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
+				// memory system busy while the kernel works on the current block.
+				prefetch_block(rawptr(&w[bi+16]))
+			} else {
+				prefetch_block(rawptr(&w[bi+4]))
 			}
+			wb := &w[bi]
+			q4b := iq4_nibbles(values, load_u8x16(&wb.qs[0]))
+			d := quant.f16_to_f32(wb.d)
+			sumi: [NR]x86.__m256i
+			#unroll for t in 0..<NR {
+				y := &ys[t][bi]
+				p := mul_add_i8(q4b, load_u8x32(&y.qs[0]))
+				sumi[t] = x86._mm256_madd_epi16(ones, p)
+			}
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(d*quant.f16_to_f32(ys[t][bi].d)),
+					x86._mm256_cvtepi32_ps(sumi[t]),
+					acc[t],
+				)
+			}
+		}
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t])
 		}
 	}
 
@@ -443,27 +678,29 @@ when AVX2_KERNELS {
 		ys: [$TL][^]quant.Block_Q8_0,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
-		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
-		ones := x86._mm256_set1_epi16(1)
-		for bi in 0..<nb {
+		when TL == 1 {
+			one: [1][^]quant.Block_Q8_0 = {ys[0]}
 			for r in 0..<4 {
-				for t in 0..<TL {
-					q4b := iq4_nibbles(values, load_u8x16(&w[r][bi].qs[0]))
-					p := mul_add_i8(q4b, load_u8x32(&ys[t][bi].qs[0]))
-					sumi := x86._mm256_madd_epi16(ones, p)
-					d := quant.f16_to_f32(w[r][bi].d)*quant.f16_to_f32(ys[t][bi].d)
-					acc[r][t] = x86._mm256_fmadd_ps(
-						x86._mm256_set1_ps(d),
-						x86._mm256_cvtepi32_ps(sumi),
-						acc[r][t],
-					)
-				}
+				iq4_nl_row_n(w[r], nb, one, &out[r])
 			}
-		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = hsum_f32x8(acc[r][t])
+		} else when TL == 2 {
+			for r in 0..<4 {
+				iq4_nl_row_n(w[r], nb, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_0
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					iq4_nl_row_n(w[r], nb, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
 			}
 		}
 	}
@@ -472,6 +709,44 @@ when AVX2_KERNELS {
 	// Q8_0 . Q8_0
 	// -----------------------------------------------------------------------
 
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q8_0_row_n :: #force_inline proc "c" (
+		w: [^]quant.Block_Q8_0,
+		nb: int,
+		ys: [$NR][^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		ones := x86._mm256_set1_epi16(1)
+		acc: [NR]x86.__m256
+		for bi in 0..<nb {
+			when NR == 1 {
+				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
+				// memory system busy while the kernel works on the current block.
+				prefetch_block(rawptr(&w[bi+16]))
+			} else {
+				prefetch_block(rawptr(&w[bi+4]))
+			}
+			wb := &w[bi]
+			q := load_u8x32(&wb.qs[0])
+			d := quant.f16_to_f32(wb.d)
+			sumi: [NR]x86.__m256i
+			#unroll for t in 0..<NR {
+				p := mul_add_i8(q, load_u8x32(&ys[t][bi].qs[0]))
+				sumi[t] = x86._mm256_madd_epi16(ones, p)
+			}
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(d*quant.f16_to_f32(ys[t][bi].d)),
+					x86._mm256_cvtepi32_ps(sumi[t]),
+					acc[t],
+				)
+			}
+		}
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t])
+		}
+	}
+
 	@(enable_target_feature = VEC_FEATURES)
 	dot_q8_0_avx2 :: proc "c" (
 		w: [4][^]quant.Block_Q8_0,
@@ -479,25 +754,29 @@ when AVX2_KERNELS {
 		ys: [$TL][^]quant.Block_Q8_0,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
-		ones := x86._mm256_set1_epi16(1)
-		for bi in 0..<nb {
+		when TL == 1 {
+			one: [1][^]quant.Block_Q8_0 = {ys[0]}
 			for r in 0..<4 {
-				for t in 0..<TL {
-					q := mul_add_i8(load_u8x32(&w[r][bi].qs[0]), load_u8x32(&ys[t][bi].qs[0]))
-					sumi := x86._mm256_madd_epi16(ones, q)
-					d := quant.f16_to_f32(w[r][bi].d)*quant.f16_to_f32(ys[t][bi].d)
-					acc[r][t] = x86._mm256_fmadd_ps(
-						x86._mm256_set1_ps(d),
-						x86._mm256_cvtepi32_ps(sumi),
-						acc[r][t],
-					)
-				}
+				q8_0_row_n(w[r], nb, one, &out[r])
 			}
-		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = hsum_f32x8(acc[r][t])
+		} else when TL == 2 {
+			for r in 0..<4 {
+				q8_0_row_n(w[r], nb, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_0
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					q8_0_row_n(w[r], nb, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
 			}
 		}
 	}
@@ -506,6 +785,36 @@ when AVX2_KERNELS {
 	// F32 / F16 / BF16 . F32
 	// -----------------------------------------------------------------------
 
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	f32_row_n :: #force_inline proc "c" (
+		w: [^]f32,
+		n: int,
+		xs: [$NR][^]f32,
+		out: [^]f32,
+	) #no_bounds_check {
+		nv := n - n%8
+		acc: [NR]x86.__m256
+		for i in 0..<nv/8 {
+			idx := i*8
+			wv := load_f32x8(w[idx:])
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(wv, load_f32x8(xs[t][idx:]), acc[t])
+			}
+		}
+		val: [NR]f32
+		#unroll for t in 0..<NR {
+			val[t] = hsum_f32x8(acc[t])
+		}
+		for k in nv..<n {
+			#unroll for t in 0..<NR {
+				val[t] += w[k]*xs[t][k]
+			}
+		}
+		#unroll for t in 0..<NR {
+			out[t] = val[t]
+		}
+	}
+
 	@(enable_target_feature = VEC_FEATURES)
 	dot_f32_avx2 :: proc "c" (
 		w: [4][^]f32,
@@ -513,34 +822,38 @@ when AVX2_KERNELS {
 		xs: [$TL][^]f32,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
+		for r in 0..<4 {
+			f32_row_n(w[r], n, xs, &out[r*TL])
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	f16_row_n :: #force_inline proc "c" (
+		w: [^]u16,
+		n: int,
+		xs: [$NR][^]f32,
+		out: [^]f32,
+	) #no_bounds_check {
 		nv := n - n%8
+		acc: [NR]x86.__m256
 		for i in 0..<nv/8 {
 			idx := i*8
-			for t in 0..<TL {
-				xv := load_f32x8(xs[t][idx:])
-				for r in 0..<4 {
-					acc[r][t] = x86._mm256_fmadd_ps(load_f32x8(w[r][idx:]), xv, acc[r][t])
-				}
+			wv := load_f16x8(w[idx:])
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(wv, load_f32x8(xs[t][idx:]), acc[t])
 			}
 		}
-		val: [4][TL]f32
-		for r in 0..<4 {
-			for t in 0..<TL {
-				val[r][t] = hsum_f32x8(acc[r][t])
-			}
+		val: [NR]f32
+		#unroll for t in 0..<NR {
+			val[t] = hsum_f32x8(acc[t])
 		}
 		for k in nv..<n {
-			for t in 0..<TL {
-				for r in 0..<4 {
-					val[r][t] += w[r][k]*xs[t][k]
-				}
+			#unroll for t in 0..<NR {
+				val[t] += quant.f16_to_f32(w[k])*xs[t][k]
 			}
 		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = val[r][t]
-			}
+		#unroll for t in 0..<NR {
+			out[t] = val[t]
 		}
 	}
 
@@ -551,35 +864,42 @@ when AVX2_KERNELS {
 		xs: [$TL][^]f32,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
+		for r in 0..<4 {
+			f16_row_n(w[r], n, xs, &out[r*TL])
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	bf16_row_n :: #force_inline proc "c" (
+		w: [^]u16,
+		n: int,
+		xs: [$NR][^]f32,
+		out: [^]f32,
+	) #no_bounds_check {
 		nv := n - n%8
+		acc: [NR]x86.__m256
 		for i in 0..<nv/8 {
 			idx := i*8
-			for t in 0..<TL {
-				xv := load_f32x8(xs[t][idx:])
-				for r in 0..<4 {
-					wv := load_f16x8(w[r][idx:])
-					acc[r][t] = x86._mm256_fmadd_ps(wv, xv, acc[r][t])
-				}
+			bits := x86._mm256_slli_epi32(
+				x86._mm256_cvtepu16_epi32(load_u8x16(w[idx:])),
+				16,
+			)
+			wv := x86._mm256_castsi256_ps(bits)
+			#unroll for t in 0..<NR {
+				acc[t] = x86._mm256_fmadd_ps(wv, load_f32x8(xs[t][idx:]), acc[t])
 			}
 		}
-		val: [4][TL]f32
-		for r in 0..<4 {
-			for t in 0..<TL {
-				val[r][t] = hsum_f32x8(acc[r][t])
-			}
+		val: [NR]f32
+		#unroll for t in 0..<NR {
+			val[t] = hsum_f32x8(acc[t])
 		}
 		for k in nv..<n {
-			for t in 0..<TL {
-				for r in 0..<4 {
-					val[r][t] += quant.f16_to_f32(w[r][k])*xs[t][k]
-				}
+			#unroll for t in 0..<NR {
+				val[t] += quant.bf16_to_f32(w[k])*xs[t][k]
 			}
 		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = val[r][t]
-			}
+		#unroll for t in 0..<NR {
+			out[t] = val[t]
 		}
 	}
 
@@ -590,38 +910,180 @@ when AVX2_KERNELS {
 		xs: [$TL][^]f32,
 		out: [^]f32,
 	) #no_bounds_check {
-		acc: [4][TL]x86.__m256
+		for r in 0..<4 {
+			bf16_row_n(w[r], n, xs, &out[r*TL])
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Attention inner loops
+	// -----------------------------------------------------------------------
+
+	// Q·K for one query head: four vector accumulator chains plus a scalar tail,
+	// with the same reduction tree for the F32 and F16 cache variants.
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	head_dot_f32 :: #force_inline proc "c" (
+		q: [^]f32,
+		k: [^]f32,
+		n: int,
+	) -> f32 #no_bounds_check {
 		nv := n - n%8
+		a0 := x86._mm256_setzero_ps()
+		a1 := x86._mm256_setzero_ps()
+		a2 := x86._mm256_setzero_ps()
+		a3 := x86._mm256_setzero_ps()
+		i := 0
+		for ; i+32 <= nv; i += 32 {
+			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f32x8(k[i:]), a0)
+			a1 = x86._mm256_fmadd_ps(load_f32x8(q[i+8:]), load_f32x8(k[i+8:]), a1)
+			a2 = x86._mm256_fmadd_ps(load_f32x8(q[i+16:]), load_f32x8(k[i+16:]), a2)
+			a3 = x86._mm256_fmadd_ps(load_f32x8(q[i+24:]), load_f32x8(k[i+24:]), a3)
+		}
+		for ; i < nv; i += 8 {
+			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f32x8(k[i:]), a0)
+		}
+		sum := hsum_f32x8(x86._mm256_add_ps(x86._mm256_add_ps(a0, a1), x86._mm256_add_ps(a2, a3)))
+		for ; i < n; i += 1 {
+			sum += q[i]*k[i]
+		}
+		return sum
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	head_dot_f16 :: #force_inline proc "c" (
+		q: [^]f32,
+		k: [^]u16,
+		n: int,
+	) -> f32 #no_bounds_check {
+		nv := n - n%8
+		a0 := x86._mm256_setzero_ps()
+		a1 := x86._mm256_setzero_ps()
+		a2 := x86._mm256_setzero_ps()
+		a3 := x86._mm256_setzero_ps()
+		i := 0
+		for ; i+32 <= nv; i += 32 {
+			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f16x8(k[i:]), a0)
+			a1 = x86._mm256_fmadd_ps(load_f32x8(q[i+8:]), load_f16x8(k[i+8:]), a1)
+			a2 = x86._mm256_fmadd_ps(load_f32x8(q[i+16:]), load_f16x8(k[i+16:]), a2)
+			a3 = x86._mm256_fmadd_ps(load_f32x8(q[i+24:]), load_f16x8(k[i+24:]), a3)
+		}
+		for ; i < nv; i += 8 {
+			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f16x8(k[i:]), a0)
+		}
+		sum := hsum_f32x8(x86._mm256_add_ps(x86._mm256_add_ps(a0, a1), x86._mm256_add_ps(a2, a3)))
+		for ; i < n; i += 1 {
+			sum += q[i]*quant.f16_to_f32(k[i])
+		}
+		return sum
+	}
+
+	// Attention for one (token, head) pair against a F32 or F16 KV cache.
+	// `k_cache`/`v_cache` are typed views over the full cache, indexed by absolute
+	// position. The two-pass softmax (max first, then normalize) is kept so no
+	// per-key logit buffer is needed.
+	@(enable_target_feature = VEC_FEATURES)
+	attention_head_f32_avx2 :: proc "c" (
+		out_head, q_head: []f32,
+		k_cache, v_cache: []f32,
+		kv_dim, head_dim, kv_head, first_key, last_key: int,
+		scale: f32,
+	) #no_bounds_check {
+		k_off := kv_head*head_dim
+		nv := head_dim - head_dim%8
+
+		max_score := NEG_INF_F32
+		for key_pos in first_key..=last_key {
+			row := key_pos*kv_dim + k_off
+			score := head_dot_f32(raw_data(q_head), &k_cache[row], head_dim)*scale
+			if score > max_score {
+				max_score = score
+			}
+		}
+
+		zero := x86._mm256_setzero_ps()
 		for i in 0..<nv/8 {
-			idx := i*8
-			for t in 0..<TL {
-				xv := load_f32x8(xs[t][idx:])
-				for r in 0..<4 {
-					bits := x86._mm256_slli_epi32(
-						x86._mm256_cvtepu16_epi32(load_u8x16(w[r][idx:])),
-						16,
-					)
-					acc[r][t] = x86._mm256_fmadd_ps(x86._mm256_castsi256_ps(bits), xv, acc[r][t])
-				}
+			x86._mm256_storeu_ps(&out_head[i*8], zero)
+		}
+		for d in nv..<head_dim {
+			out_head[d] = 0
+		}
+		sum := f32(0)
+		for key_pos in first_key..=last_key {
+			k_row := key_pos*kv_dim + k_off
+			v_row := k_row
+			weight := math.exp_f32(head_dot_f32(raw_data(q_head), &k_cache[k_row], head_dim)*scale - max_score)
+			sum += weight
+			w := x86._mm256_set1_ps(weight)
+			for i in 0..<nv/8 {
+				x86._mm256_storeu_ps(
+					&out_head[i*8],
+					x86._mm256_fmadd_ps(w, load_f32x8(&v_cache[v_row+i*8]), load_f32x8(&out_head[i*8])),
+				)
+			}
+			for d in nv..<head_dim {
+				out_head[d] += weight*v_cache[v_row+d]
 			}
 		}
-		val: [4][TL]f32
-		for r in 0..<4 {
-			for t in 0..<TL {
-				val[r][t] = hsum_f32x8(acc[r][t])
+		inv := 1.0/sum
+		iv := x86._mm256_set1_ps(inv)
+		for i in 0..<nv/8 {
+			x86._mm256_storeu_ps(&out_head[i*8], x86._mm256_mul_ps(load_f32x8(&out_head[i*8]), iv))
+		}
+		for d in nv..<head_dim {
+			out_head[d] *= inv
+		}
+	}
+
+	@(enable_target_feature = VEC_FEATURES)
+	attention_head_f16_avx2 :: proc "c" (
+		out_head, q_head: []f32,
+		k_cache, v_cache: []u16,
+		kv_dim, head_dim, kv_head, first_key, last_key: int,
+		scale: f32,
+	) #no_bounds_check {
+		k_off := kv_head*head_dim
+		nv := head_dim - head_dim%8
+
+		max_score := NEG_INF_F32
+		for key_pos in first_key..=last_key {
+			row := key_pos*kv_dim + k_off
+			score := head_dot_f16(raw_data(q_head), &k_cache[row], head_dim)*scale
+			if score > max_score {
+				max_score = score
 			}
 		}
-		for k in nv..<n {
-			for t in 0..<TL {
-				for r in 0..<4 {
-					val[r][t] += quant.bf16_to_f32(w[r][k])*xs[t][k]
-				}
+
+		zero := x86._mm256_setzero_ps()
+		for i in 0..<nv/8 {
+			x86._mm256_storeu_ps(&out_head[i*8], zero)
+		}
+		for d in nv..<head_dim {
+			out_head[d] = 0
+		}
+		sum := f32(0)
+		for key_pos in first_key..=last_key {
+			k_row := key_pos*kv_dim + k_off
+			v_row := k_row
+			weight := math.exp_f32(head_dot_f16(raw_data(q_head), &k_cache[k_row], head_dim)*scale - max_score)
+			sum += weight
+			w := x86._mm256_set1_ps(weight)
+			for i in 0..<nv/8 {
+				x86._mm256_storeu_ps(
+					&out_head[i*8],
+					x86._mm256_fmadd_ps(w, load_f16x8(&v_cache[v_row+i*8]), load_f32x8(&out_head[i*8])),
+				)
+			}
+			for d in nv..<head_dim {
+				out_head[d] += weight*quant.f16_to_f32(v_cache[v_row+d])
 			}
 		}
-		for r in 0..<4 {
-			for t in 0..<TL {
-				out[r*TL+t] = val[r][t]
-			}
+		inv := 1.0/sum
+		iv := x86._mm256_set1_ps(inv)
+		for i in 0..<nv/8 {
+			x86._mm256_storeu_ps(&out_head[i*8], x86._mm256_mul_ps(load_f32x8(&out_head[i*8]), iv))
+		}
+		for d in nv..<head_dim {
+			out_head[d] *= inv
 		}
 	}
 
