@@ -1,5 +1,6 @@
 package model
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -17,10 +18,14 @@ import tensor "../tensor"
 @(private)
 QWEN4_FULL_MODEL_PATH :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 
-// QWEN4_FULL_LOGITS_ROOT is where `llama-debug --save-logits` wrote the
-// reference rows and prompt token ids.
+// QWEN4_FULL_LOGITS_ROOT is the resolved `llama-debug --save-logits` directory
+// holding the reference rows and prompt token ids. It is filled once at test
+// startup from TERNSHIFT_BASELINES or the XDG cache directory; see
+// quality_fixtures_test.odin. A missing directory makes the parity test print an
+// explicit skip instead of passing silently, and tools/gen_baselines.sh rebuilds
+// it.
 @(private)
-QWEN4_FULL_LOGITS_ROOT :: "$TERNSHIFT_BASELINES/logits"
+QWEN4_FULL_LOGITS_ROOT: string
 
 // QWEN4_FULL_REFERENCE_STEM is the artifact stem inside each fixture directory.
 @(private)
@@ -30,12 +35,19 @@ QWEN4_FULL_REFERENCE_STEM :: "llamacpp-Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002"
 // the same fixtures, produced with:
 //
 //   llama-debug -m <model> -f <prompt> -n 1 -t 8 -ngl 0 -fa off -c 512 \\
-//     --save-logits --logits-output-dir /tmp/ternshift_qwen4_cpu_reference/<fixture>
+//     --save-logits --logits-output-dir <root>/qwen4_cpu_reference/<fixture>
 //
 // The saved baseline was a hybrid Vulkan+CPU run, so a same-backend reference is
 // the apples-to-apples parity target; the test reports both when both exist.
 @(private)
-QWEN4_FULL_CPU_REFERENCE_ROOT :: "/tmp/ternshift_qwen4_cpu_reference"
+QWEN4_FULL_CPU_REFERENCE_ROOT: string
+
+@(init)
+qwen4_full_quality_fixtures_init :: proc "contextless" () {
+	context = runtime.default_context()
+	QWEN4_FULL_LOGITS_ROOT = quality_fixtures_logits_dir()
+	QWEN4_FULL_CPU_REFERENCE_ROOT = quality_fixtures_dir("qwen4_cpu_reference")
+}
 
 // QWEN4_FULL_STATE_SLOTS bounds the parity run: two prompts of at most 25 tokens
 // each plus the measured generation never exceed it.
@@ -643,8 +655,12 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 	}
 	for fixture in fixtures {
 		tokens_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)
+		if !os.exists(tokens_path) {
+			quality_fixtures_skip(t, fmt.tprintf("qwen4 %s prompt tokens", fixture.name), tokens_path)
+			return
+		}
 		tokens, tokens_ok := qwen4_read_i32_file(tokens_path)
-		if !testing.expectf(t, tokens_ok, "%s: missing reference tokens at %s", fixture.name, tokens_path) {
+		if !testing.expectf(t, tokens_ok, "%s: unreadable reference tokens at %s", fixture.name, tokens_path) {
 			continue
 		}
 		defer delete(tokens)
@@ -696,7 +712,7 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 			delete(reference)
 		}
 		if !gated {
-			testing.expectf(t, false, "%s: no reference logits found", fixture.name)
+			quality_fixtures_skip(t, fmt.tprintf("qwen4 %s logits", fixture.name), QWEN4_FULL_LOGITS_ROOT)
 		}
 
 		// Greedy decode for the throughput numbers. The reference rows only cover

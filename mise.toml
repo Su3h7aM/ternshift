@@ -66,3 +66,8 @@ run = "mkdir -p build && odin build src -out:build/ternshift-debug -debug -o:non
 description = "Build an optimized executable"
 run = "mkdir -p build && odin build src -out:build/ternshift -o:speed -microarch:native -no-bounds-check"
 
+[tasks.baselines]
+description = "Regenerate the llama.cpp reference fixtures the quality tests read (args: all|lfm3|qwen)"
+run = '''set -eu
+mode="${1:-all}"
+./tools/gen_baselines.sh "$mode"'''

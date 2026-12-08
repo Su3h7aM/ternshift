@@ -1,0 +1,3 @@
+<|startoftext|><|im_start|>user
+Olá<|im_end|>
+<|endoftext|><|endoftext|>

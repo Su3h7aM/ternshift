@@ -1485,8 +1485,12 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 	reference_labels := [2]string{"baseline", "cpu"}
 	for fixture in fixtures {
 		tokens_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)
+		if !os.exists(tokens_path) {
+			quality_fixtures_skip(t, fmt.tprintf("qwen4 hybrid %s prompt tokens", fixture.name), tokens_path)
+			return
+		}
 		tokens, tokens_ok := qwen4_read_i32_file(tokens_path)
-		if !testing.expectf(t, tokens_ok, "%s: missing reference tokens at %s", fixture.name, tokens_path) {
+		if !testing.expectf(t, tokens_ok, "%s: unreadable reference tokens at %s", fixture.name, tokens_path) {
 			continue
 		}
 		defer delete(tokens)
@@ -1542,7 +1546,7 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 			delete(reference)
 		}
 		if !gated {
-			testing.expectf(t, false, "%s: no reference logits found", fixture.name)
+			quality_fixtures_skip(t, fmt.tprintf("qwen4 hybrid %s logits", fixture.name), QWEN4_FULL_LOGITS_ROOT)
 		}
 		prefill_rate := f64(0)
 		if prefill_seconds > 0 {
