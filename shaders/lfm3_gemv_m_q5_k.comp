@@ -1,0 +1,230 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Multi-vector Q5_K GEMV for Wave64 GCN (Polaris10).
+//
+// Computes Y[0..M-1, 0..rows-1] = W[rows, cols] * X[0..M-1, 0..cols-1] for
+// M in 1..5, which is what lossless speculative verification needs: M candidate
+// tokens are checked at once, so the Q5_K weight matrix is unpacked and
+// streamed ONCE for all of them.
+//
+// Lane layout, weight addressing and the Q5_K unpacking are exactly
+// gemv_q5_k.comp's, so a column of this kernel sees the same lane -> block
+// mapping as the single-vector kernel. Each column keeps its own accumulator
+// and its own final `subgroupAdd`, and the per-column instruction sequence does
+// not depend on M: column j of an M=k dispatch is bitwise identical (0 ULP) to
+// an M=1 dispatch on X column j.
+//
+// M is a push constant rather than a specialization constant because the
+// pipeline builder exposes only push constants; the column loop bound is the
+// compile-time MAX_M so the loop stays fully unrolled and the runtime value
+// only predicates it.
+//
+// The weight slice of a unit is shared by every row and every column: the
+// nibble planes (with their 5th bits folded in from the qh plane) are expanded
+// once per (row, component) into w = scale*q - min, then folded into each
+// column's accumulator with one FMA per element. Columns reuse the same
+// expanded weight, which is what makes M=4 cost little more than M=1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+	// Number of input columns to multiply, 1..MAX_M.
+	uint m;
+	// First activation column, in vec4 units (one column is k / 4 vectors).
+	uint x_offset;
+} params;
+
+#define Q5K_BLOCK_VECTORS 11u
+#define ROWS_PER_LANE 4
+#define MAX_M 5
+
+// Two neighbouring 6-bit fields of the 12 packed scale bytes as one u16.
+uint scale_pair(uvec3 scales, uint index) {
+	uint word = (index < 4u) ? scales.x : ((index < 8u) ? scales.y : scales.z);
+	return (word >> ((index & 3u) * 8u)) & 0xffffu;
+}
+
+// Expands the four low nibbles of `bits`, with their 5th bits taken from the
+// `plane` word at bit `shift`, into a vec4 of floats.
+vec4 q5_nibbles_low(uint bits, uint plane, uint shift) {
+	const uint low = (bits & 0x0f0f0f0fu)
+		| (((plane >> shift) & 0x01010101u) << 4u);
+	return vec4(float(low & 0xffu), float((low >> 8u) & 0xffu),
+		float((low >> 16u) & 0xffu), float(low >> 24u));
+}
+
+// Expands the four high nibbles of `bits`, with their 5th bits taken from the
+// `plane` word at bit `shift`, into a vec4 of floats.
+vec4 q5_nibbles_high(uint bits, uint plane, uint shift) {
+	const uint high = ((bits >> 4u) & 0x0f0f0f0fu)
+		| (((plane >> shift) & 0x01010101u) << 4u);
+	return vec4(float(high & 0xffu), float((high >> 8u) & 0xffu),
+		float((high >> 16u) & 0xffu), float(high >> 24u));
+}
+
+// Folds one column of `weights` into `accumulator`, four elements at a time.
+// The same FMA applies to every column and every M, so the order never changes.
+#define Q5K_FOLD(wt, xv, accumulator)                                        \
+	{                                                                       \
+		(accumulator) = fma((wt), (xv), (accumulator));                     \
+	}
+
+void main() {
+	const uint lane = gl_SubgroupInvocationID;
+	const uint lanes_per_row = 1u << params.lanes_per_row_log2;
+	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	const uint row_base = wave_row + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+
+	const uint m = min(params.m, uint(MAX_M));
+	const uint x_stride = params.k >> 2u;
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+
+	uint row[ROWS_PER_LANE];
+	// One four-lane accumulator per row and column: static indices keep them in
+	// registers, and the independent lanes give the VALU enough ILP.
+	vec4 acc[ROWS_PER_LANE][MAX_M];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		row[r] = min(row_base + uint(r), params.n - 1u) * blocks_per_row;
+		[[unroll]] for (int j = 0; j < MAX_M; ++j) {
+			acc[r][j] = vec4(0.0);
+		}
+	}
+
+	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
+		const uint block = unit >> 3u;
+		const uint vec_in_block = unit & 7u;
+		const uint chunk = vec_in_block >> 1u;
+		const uint group = chunk * 2u;
+		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
+		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+
+		const uint shift_low = group;
+		const uint shift_high = group + 1u;
+
+		// Header, qh plane and qs vectors are shared by every component of
+		// the unit; scales are resolved once per row.
+		uvec4 qs[ROWS_PER_LANE];
+		uvec4 qh[ROWS_PER_LANE];
+		float scale_low[ROWS_PER_LANE];
+		float scale_high[ROWS_PER_LANE];
+		float nbias_low[ROWS_PER_LANE];
+		float nbias_high[ROWS_PER_LANE];
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			const uint base_word = (row[r] + block) * Q5K_BLOCK_VECTORS;
+			const uvec4 header = weight_data.vectors[base_word];
+			qh[r] = weight_data.vectors[base_word + 1u + (vec_in_block & 1u)];
+			qs[r] = weight_data.vectors[base_word + 3u + vec_in_block];
+			const vec2 dm = unpackHalf2x16(header.x);
+
+			const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? group : group + 4u);
+			const uint min_pair = scale_pair(header.yzw, group + 4u);
+			uint sc_low;
+			uint sc_high;
+			uint mn_low;
+			uint mn_high;
+			if (chunk < 2u) {
+				sc_low = low_pair & 0x3fu;
+				sc_high = (low_pair >> 8u) & 0x3fu;
+				mn_low = min_pair & 0x3fu;
+				mn_high = (min_pair >> 8u) & 0x3fu;
+			} else {
+				const uint scale_top = scale_pair(header.yzw, group - 4u);
+				const uint min_top = scale_pair(header.yzw, group);
+				sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+				sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+				mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+				mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+			}
+
+			scale_low[r] = dm.x * float(sc_low);
+			scale_high[r] = dm.x * float(sc_high);
+			nbias_low[r] = -(dm.y * float(mn_low));
+			nbias_high[r] = -(dm.y * float(mn_high));
+		}
+
+		// Two qs components at a time: expand them for every row, then apply
+		// them to every column. The activation vector of a column is read once
+		// per component pair instead of once per row, and the expanded weights
+		// stay live across the whole column loop.
+		[[unroll]] for (int cp = 0; cp < 2; ++cp) {
+			const int c0 = cp * 2;
+			const int c1 = c0 + 1;
+			vec4 w0_low[ROWS_PER_LANE];
+			vec4 w0_high[ROWS_PER_LANE];
+			vec4 w1_low[ROWS_PER_LANE];
+			vec4 w1_high[ROWS_PER_LANE];
+			[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+				const uint bits0 = qs[r][c0];
+				const uint bits1 = qs[r][c1];
+				w0_low[r] = fma(vec4(scale_low[r]), q5_nibbles_low(bits0, qh[r][c0], shift_low), vec4(nbias_low[r]));
+				w0_high[r] = fma(vec4(scale_high[r]), q5_nibbles_high(bits0, qh[r][c0], shift_high), vec4(nbias_high[r]));
+				w1_low[r] = fma(vec4(scale_low[r]), q5_nibbles_low(bits1, qh[r][c1], shift_low), vec4(nbias_low[r]));
+				w1_high[r] = fma(vec4(scale_high[r]), q5_nibbles_high(bits1, qh[r][c1], shift_high), vec4(nbias_high[r]));
+			}
+			[[unroll]] for (int j = 0; j < MAX_M; ++j) {
+				if (uint(j) >= m) {
+					continue;
+				}
+				const uint column = params.x_offset + uint(j) * x_stride + xbase;
+				const vec4 x0_low = activations.values[column + uint(c0)];
+				const vec4 x0_high = activations.values[column + 8u + uint(c0)];
+				const vec4 x1_low = activations.values[column + uint(c1)];
+				const vec4 x1_high = activations.values[column + 8u + uint(c1)];
+				[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+					Q5K_FOLD(w0_low[r], x0_low, acc[r][j])
+					Q5K_FOLD(w0_high[r], x0_high, acc[r][j])
+					Q5K_FOLD(w1_low[r], x1_low, acc[r][j])
+					Q5K_FOLD(w1_high[r], x1_high, acc[r][j])
+				}
+			}
+		}
+	}
+
+	// Same per-column reduction tree as the single-vector kernel: one wave
+	// reduction per output row and column, in column order.
+	float partial[ROWS_PER_LANE][MAX_M];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		[[unroll]] for (int j = 0; j < MAX_M; ++j) {
+			partial[r][j] = (row_base + uint(r) < params.n && uint(j) < m)
+				? acc[r][j].x + acc[r][j].y + acc[r][j].z + acc[r][j].w
+				: 0.0;
+		}
+	}
+
+	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
+		const uint out_row = wave_row + rr;
+		[[unroll]] for (int j = 0; j < MAX_M; ++j) {
+			if (uint(j) >= m) {
+				continue;
+			}
+			float value = 0.0;
+			[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+				value += (row_base + uint(r) == out_row) ? partial[r][j] : 0.0;
+			}
+			const float total = subgroupAdd(value);
+			if (lane == 0u && out_row < params.n) {
+				output_data.values[params.output_offset + uint(j) * params.n + out_row] = total;
+			}
+		}
+	}
+}
