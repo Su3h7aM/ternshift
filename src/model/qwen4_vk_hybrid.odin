@@ -166,6 +166,11 @@ QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS :: 4096
 // the dense block (or head mixer) and at the end (after the LM head GEMV).
 QWEN4_VK_HYBRID_STAMP_COUNT :: 4
 
+// QWEN4_VK_HYBRID_DECODE_SLOTS is the number of reusable submission slots the
+// pipelined M=1 decode keeps: the dense lead submission and the overlapping
+// experts / next-layer submissions of one layer.
+QWEN4_VK_HYBRID_DECODE_SLOTS :: 3
+
 // Qwen4_Vk_Hybrid_Error is the closed set of executor failures. `None` means
 // success.
 Qwen4_Vk_Hybrid_Error :: enum {
@@ -669,6 +674,11 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	expand_set:        vulkan.DescriptorSet,
 	hc_silu_set:       vulkan.DescriptorSet,
 	stamps:            vk.Timestamp_Queries,
+	// decode_submits are the reusable command-buffer/fence slots the pipelined
+	// M=1 decode records into. Three slots cover the dense lead submission and
+	// the overlapping experts and next-layer submissions, and every token reuses
+	// them, so a decode step allocates no Vulkan submission objects.
+	decode_submits:    [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources,
 	// host_reclaimed_bytes accumulates the page-aligned host ranges handed
 	// back with MADV_DONTNEED after their tensors reached DEVICE_LOCAL.
 	host_reclaimed_bytes: u64,
@@ -805,6 +815,14 @@ qwen4_vk_hybrid_init :: proc(
 		if stamps, stamps_err := vk.create_timestamp_queries(&built.ctx, QWEN4_VK_HYBRID_STAMP_COUNT); stamps_err == .None {
 			built.stamps = stamps
 		}
+		// The pipelined decode reuses these for every layer and every token, so
+		// they are allocated here instead of once per submission.
+		for &slot in built.decode_submits {
+			if slot_err := vk.create_command_resources(&built.ctx, &slot); slot_err != .None {
+				built.last_vk_error = slot_err
+				return .Vulkan
+			}
+		}
 	}
 
 	executor^ = built
@@ -851,6 +869,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_buffer(&executor.ctx, &executor.head_down)
 		vk.destroy_buffer(&executor.ctx, &executor.head_up)
 		vk.destroy_timestamp_queries(&executor.ctx, &executor.stamps)
+		for &slot in executor.decode_submits {
+			vk.destroy_command_resources(&executor.ctx, &slot)
+		}
 		vk.destroy_buffer(&executor.ctx, &executor.transfer_staging)
 		for &pipeline in executor.pipelines.gemv {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -1593,7 +1614,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 
 	// ---- layer 0 dense block (expand + dense) -----------------------------
 	trunk_wall := qwen4_vk_hybrid_tick(executor)
-	command, command_err := vk.cmd_begin(&executor.ctx)
+	command, command_err := vk.cmd_begin_reuse(&executor.ctx, &executor.decode_submits[0])
 	if command_err != .None {
 		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
@@ -1603,14 +1624,17 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	qwen4_vk_hybrid_dispatch_hc_fused(executor, &command, executor.expand_set, 2)
 	vk.cmd_barrier_compute(&command)
 	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &command, 0, pos); dense_err != .None {
-		vk.cmd_cancel(&command)
+		vk.cmd_abandon_reuse(&command)
 		return nil, dense_err
 	}
 	qwen4_vk_hybrid_stamp(executor, &command, 2)
 	qwen4_vk_hybrid_stamp(executor, &command, 3)
 	qwen4_vk_hybrid_compute_to_host(&command)
-	if command_err = vk.cmd_end_and_submit(&command); command_err != .None {
+	if command_err = vk.cmd_end_and_submit_reuse(&executor.ctx, &command, &executor.decode_submits[0]); command_err != .None {
 		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
+	}
+	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &executor.decode_submits[0]); wait_err != .None {
+		return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
 	}
 	if executor.stamps.valid {
 		executor.profile.trunk_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 2)
@@ -1632,23 +1656,23 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		}
 
 		gpu_start := qwen4_vk_hybrid_tick(executor)
-		experts_cmd, experts_err := vk.cmd_begin(&executor.ctx)
+		experts_slot := &executor.decode_submits[1]
+		experts_cmd, experts_err := vk.cmd_begin_reuse(&executor.ctx, experts_slot)
 		if experts_err != .None {
 			return nil, qwen4_vk_hybrid_vk_failure(executor, experts_err)
 		}
 		qwen4_vk_hybrid_host_to_compute(&experts_cmd)
 		if record_err := qwen4_vk_hybrid_record_gpu_experts(executor, &experts_cmd, layer); record_err != .None {
-			vk.cmd_cancel(&experts_cmd)
+			vk.cmd_abandon_reuse(&experts_cmd)
 			return nil, record_err
 		}
-		experts_fence, submit_err := qwen4_vk_hybrid_submit_async(executor, &experts_cmd)
-		if submit_err != .None {
-			return nil, submit_err
+		if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &experts_cmd, experts_slot); submit_err != .None {
+			return nil, qwen4_vk_hybrid_vk_failure(executor, submit_err)
 		}
 
 		cpu_start := qwen4_vk_hybrid_tick(executor)
 		if cpu_err := qwen4_vk_hybrid_run_cpu_phase(executor, layer, state.scratch.mixed, cpu_count, scratch, pool); cpu_err != .None {
-			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 			return nil, cpu_err
 		}
 		qwen4_vk_hybrid_elapsed(executor, cpu_start, &executor.profile.cpu_experts_ns)
@@ -1657,7 +1681,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		last := layer+1 == cfg.trunk_block_count
 		if !last && weights.blocks[layer+1].has_ple {
 			if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
-				_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+				_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 				return nil, ple_err
 			}
 		}
@@ -1665,9 +1689,10 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		// Combine + FFN post-inject + next dense block (or head + LM head),
 		// recorded while the GPU experts may still be running.
 		next_wall := qwen4_vk_hybrid_tick(executor)
-		next_cmd, next_err := vk.cmd_begin(&executor.ctx)
+		next_slot := &executor.decode_submits[2]
+		next_cmd, next_err := vk.cmd_begin_reuse(&executor.ctx, next_slot)
 		if next_err != .None {
-			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 			return nil, qwen4_vk_hybrid_vk_failure(executor, next_err)
 		}
 		qwen4_vk_hybrid_stamp_reset(executor, &next_cmd)
@@ -1675,8 +1700,8 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		qwen4_vk_hybrid_host_to_compute(&next_cmd)
 		qwen4_vk_hybrid_barrier_all(&next_cmd)
 		if dispatch_err := qwen4_vk_hybrid_dispatch_combine(executor, &next_cmd, width, gpu_count, cpu_count > 0); dispatch_err != .None {
-			vk.cmd_cancel(&next_cmd)
-			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			vk.cmd_abandon_reuse(&next_cmd)
+			_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 			return nil, dispatch_err
 		}
 		vk.cmd_barrier_compute(&next_cmd)
@@ -1685,8 +1710,8 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		qwen4_vk_hybrid_stamp(executor, &next_cmd, 1)
 		if !last {
 			if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos); dense_err != .None {
-				vk.cmd_cancel(&next_cmd)
-				_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+				vk.cmd_abandon_reuse(&next_cmd)
+				_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 				return nil, dense_err
 			}
 		} else {
@@ -1700,35 +1725,34 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 					executor.head_down_set, executor.head_up_set,
 					executor.head_down_kernel, executor.head_up_kernel, cfg.hc_low_rank,
 				); head_err != .None {
-					vk.cmd_cancel(&next_cmd)
-					_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+					vk.cmd_abandon_reuse(&next_cmd)
+					_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 					return nil, head_err
 				}
 				vk.cmd_barrier_compute(&next_cmd)
 				qwen4_vk_hybrid_stamp(executor, &next_cmd, 2)
 				if gemv_err := qwen4_vk_hybrid_dispatch_gemv(executor, &next_cmd, executor.output_kernel, executor.output_set, cfg.vocab_size, width, 0); gemv_err != .None {
-					vk.cmd_cancel(&next_cmd)
-					_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+					vk.cmd_abandon_reuse(&next_cmd)
+					_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
 					return nil, gemv_err
 				}
 			}
 		}
 		qwen4_vk_hybrid_stamp(executor, &next_cmd, 3)
 		qwen4_vk_hybrid_compute_to_host(&next_cmd)
-		next_fence, next_submit_err := qwen4_vk_hybrid_submit_async(executor, &next_cmd)
-		if next_submit_err != .None {
-			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
-			return nil, next_submit_err
+		if next_submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &next_cmd, next_slot); next_submit_err != .None {
+			_ = vk.cmd_wait_reuse(&executor.ctx, experts_slot)
+			return nil, qwen4_vk_hybrid_vk_failure(executor, next_submit_err)
 		}
 		wait_start := qwen4_vk_hybrid_tick(executor)
-		if wait_err := qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence); wait_err != .None {
-			_ = qwen4_vk_hybrid_submit_wait(executor, &next_cmd, next_fence)
-			return nil, wait_err
+		if wait_err := vk.cmd_wait_reuse(&executor.ctx, experts_slot); wait_err != .None {
+			_ = vk.cmd_wait_reuse(&executor.ctx, next_slot)
+			return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
 		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 		qwen4_vk_hybrid_elapsed(executor, gpu_start, &executor.profile.gpu_experts_ns)
-		if wait_err := qwen4_vk_hybrid_submit_wait(executor, &next_cmd, next_fence); wait_err != .None {
-			return nil, wait_err
+		if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
+			return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
 		if executor.stamps.valid {
 			executor.profile.combine_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 1)

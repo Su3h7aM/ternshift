@@ -158,6 +158,169 @@ cmd_cancel :: proc(command: ^Command) {
 	command.active = false
 }
 
+// Command_Resources is a command buffer and the fence that guards it, owned by
+// a caller that submits many command buffers in the same shape. The decode
+// loops keep one set per submission slot and reset them per use, so a token
+// does not allocate and free a command buffer and a fence for every submit.
+// `reuse_count` counts the recordings, which lets a test prove the same objects
+// were handed back instead of fresh ones.
+Command_Resources :: struct {
+	buffer:      vulkan.CommandBuffer,
+	fence:       vulkan.Fence,
+	in_flight:   bool,
+	reuse_count: u64,
+}
+
+// create_command_resources allocates the reusable buffer and fence once. It is
+// a no-op on a set that already owns them.
+create_command_resources :: proc(
+	ctx: ^Compute_Context,
+	resources: ^Command_Resources,
+) -> Vk_Error {
+	if ctx == nil || resources == nil {
+		return .Command_Buffer_Create_Failed
+	}
+	if resources.buffer == nil {
+		allocate_info := vulkan.CommandBufferAllocateInfo {
+			sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+			commandPool        = ctx.command_pool,
+			level              = .PRIMARY,
+			commandBufferCount = 1,
+		}
+		result := vulkan.AllocateCommandBuffers(ctx.device, &allocate_info, &resources.buffer)
+		ctx.last_result = result
+		if result != .SUCCESS {
+			return .Command_Buffer_Create_Failed
+		}
+	}
+	if resources.fence == 0 {
+		fence_info := vulkan.FenceCreateInfo {
+			sType = .FENCE_CREATE_INFO,
+		}
+		result := vulkan.CreateFence(ctx.device, &fence_info, nil, &resources.fence)
+		ctx.last_result = result
+		if result != .SUCCESS {
+			return .Submit_Failed
+		}
+	}
+	return .None
+}
+
+// destroy_command_resources releases a reusable set. Safe on a zero set.
+destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) {
+	if ctx == nil || resources == nil {
+		return
+	}
+	if resources.buffer != nil {
+		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &resources.buffer)
+	}
+	if resources.fence != 0 {
+		vulkan.DestroyFence(ctx.device, resources.fence, nil)
+	}
+	resources^ = {}
+}
+
+// cmd_begin_reuse resets the reusable buffer and starts recording in it. The
+// previous submission must have been waited (`cmd_wait_reuse`), which the
+// decode loop does before it reuses a slot.
+cmd_begin_reuse :: proc(
+	ctx: ^Compute_Context,
+	resources: ^Command_Resources,
+) -> (command: Command, err: Vk_Error) {
+	if ctx == nil || resources == nil || resources.in_flight {
+		return {}, .Command_Record_Failed
+	}
+	if err = create_command_resources(ctx, resources); err != .None {
+		return {}, err
+	}
+	result := vulkan.ResetCommandBuffer(resources.buffer, {})
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Command_Record_Failed
+	}
+	// No ONE_TIME_SUBMIT: the buffer is re-recorded on every use, so the flag
+	// would only make the driver drop the state it could reuse.
+	begin_info := vulkan.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+	}
+	result = vulkan.BeginCommandBuffer(resources.buffer, &begin_info)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Command_Record_Failed
+	}
+	resources.reuse_count += 1
+	command.ctx = ctx
+	command.buffer = resources.buffer
+	command.active = true
+	return command, .None
+}
+
+// cmd_end_and_submit_reuse ends a recording and queues it on the compute queue
+// behind the set's reused fence, without waiting. The caller observes it with
+// `cmd_wait_reuse`.
+cmd_end_and_submit_reuse :: proc(
+	ctx: ^Compute_Context,
+	command: ^Command,
+	resources: ^Command_Resources,
+) -> Vk_Error {
+	if ctx == nil || command == nil || resources == nil || !command.active || resources.fence == 0 {
+		return .Command_Record_Failed
+	}
+	result := vulkan.EndCommandBuffer(command.buffer)
+	ctx.last_result = result
+	command.active = false
+	if result != .SUCCESS {
+		return .Command_Record_Failed
+	}
+	// The fence was waited before this slot was recorded again, so resetting it
+	// is safe; creating a new one here is what the decode loop used to do 81
+	// times a token.
+	result = vulkan.ResetFences(ctx.device, 1, &resources.fence)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	submitted := command.buffer
+	submit_info := vulkan.SubmitInfo {
+		sType              = .SUBMIT_INFO,
+		commandBufferCount = 1,
+		pCommandBuffers    = &submitted,
+	}
+	result = vulkan.QueueSubmit(ctx.queue, 1, &submit_info, resources.fence)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	resources.in_flight = true
+	return .None
+}
+
+// cmd_wait_reuse blocks until the set's last submission completed. It is safe
+// to call on a slot with nothing in flight.
+cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> Vk_Error {
+	if ctx == nil || resources == nil || !resources.in_flight {
+		return .None
+	}
+	handle := resources.fence
+	result := vulkan.WaitForFences(ctx.device, 1, &handle, true, SUBMIT_TIMEOUT_NS)
+	ctx.last_result = result
+	resources.in_flight = false
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	return .None
+}
+
+// cmd_abandon_reuse ends a recording that will not be submitted so the buffer
+// stays reusable. It never frees the buffer.
+cmd_abandon_reuse :: proc(command: ^Command) {
+	if command == nil || !command.active {
+		return
+	}
+	vulkan.EndCommandBuffer(command.buffer)
+	command.active = false
+}
+
 // GPU timestamp query pool used to time kernels.
 Timestamp_Queries :: struct {
 	pool:  vulkan.QueryPool,

@@ -34,6 +34,7 @@ import gguf "../gguf"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
+import vk "../vk"
 
 // --- fixture geometry -----------------------------------------------------
 
@@ -1128,6 +1129,61 @@ test_qwen4_vk_hybrid_moe_allocates_nothing :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, tracker.total_allocation_count, 0)
+}
+
+// test_qwen4_vk_hybrid_decode_reuses_submissions pins the executor-owned
+// submission slots of the pipelined M=1 decode: the dense lead, experts and
+// next-layer command buffers and their fences are allocated once and reused by
+// every layer and every token. If any of them were recreated per submit the
+// handles would change and the reuse counts would stay at one.
+@(test)
+test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	// Snapshot the objects init allocated; nothing in a decode may replace them.
+	initial: [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources
+	for slot, index in executor.decode_submits {
+		testing.expectf(
+			t,
+			slot.buffer != nil && slot.fence != 0,
+			"decode slot %d must own a command buffer and a fence after init",
+			index,
+		)
+		initial[index] = slot
+	}
+
+	qwen4_state_reset(&fx.state)
+	tokens := [2]i32{3, 5}
+	for token, index in tokens {
+		_, step_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, index)
+		if !testing.expectf(t, step_err == .None, "decode step %d: %s", index, qwen4_vk_hybrid_error_string(step_err)) {
+			return
+		}
+	}
+
+	for slot, index in executor.decode_submits {
+		testing.expectf(t, slot.buffer == initial[index].buffer, "decode slot %d must reuse its command buffer", index)
+		testing.expectf(t, slot.fence == initial[index].fence, "decode slot %d must reuse its fence", index)
+		// Each slot records at least once per token, so two tokens prove reuse.
+		testing.expectf(
+			t,
+			slot.reuse_count >= u64(len(tokens)),
+			"decode slot %d recorded %d times for %d tokens",
+			index,
+			slot.reuse_count,
+			len(tokens),
+		)
+	}
 }
 
 // test_qwen4_vk_hybrid_freeze_promotions pins the decode-mode switch: once the
