@@ -1,0 +1,110 @@
+package quant
+
+QK8_0 :: 32
+QK4_NL :: 32
+QK_K :: 256
+K_SCALE_SIZE :: 12
+
+@(rodata)
+KVALUES_IQ4NL := [16]i8{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+
+Block_Q8_0 :: struct #packed {
+	d:  u16,
+	qs: [QK8_0]i8,
+}
+
+Block_Q4_K :: struct #packed {
+	d:      u16,
+	dmin:   u16,
+	scales: [K_SCALE_SIZE]u8,
+	qs:     [QK_K / 2]u8,
+}
+
+Block_Q5_K :: struct #packed {
+	d:      u16,
+	dmin:   u16,
+	scales: [K_SCALE_SIZE]u8,
+	qh:     [QK_K / 8]u8,
+	qs:     [QK_K / 2]u8,
+}
+
+Block_Q6_K :: struct #packed {
+	ql:     [QK_K / 2]u8,
+	qh:     [QK_K / 4]u8,
+	scales: [QK_K / 16]i8,
+	d:      u16,
+}
+
+Block_Q8_K :: struct #packed {
+	d:     f32,
+	qs:    [QK_K]i8,
+	bsums: [QK_K / 16]i16,
+}
+
+Block_IQ4_NL :: struct #packed {
+	d:  u16,
+	qs: [QK4_NL / 2]u8,
+}
+
+Block_IQ4_XS :: struct #packed {
+	d:        u16,
+	scales_h: u16,
+	scales_l: [QK_K / 64]u8,
+	qs:       [QK_K / 2]u8,
+}
+
+#assert(size_of(Block_Q8_0) == 34)
+#assert(offset_of(Block_Q8_0, d) == 0)
+#assert(offset_of(Block_Q8_0, qs) == 2)
+
+#assert(size_of(Block_Q4_K) == 144)
+#assert(offset_of(Block_Q4_K, d) == 0)
+#assert(offset_of(Block_Q4_K, dmin) == 2)
+#assert(offset_of(Block_Q4_K, scales) == 4)
+#assert(offset_of(Block_Q4_K, qs) == 16)
+
+#assert(size_of(Block_Q5_K) == 176)
+#assert(offset_of(Block_Q5_K, d) == 0)
+#assert(offset_of(Block_Q5_K, dmin) == 2)
+#assert(offset_of(Block_Q5_K, scales) == 4)
+#assert(offset_of(Block_Q5_K, qh) == 16)
+#assert(offset_of(Block_Q5_K, qs) == 48)
+
+#assert(size_of(Block_Q6_K) == 210)
+#assert(offset_of(Block_Q6_K, ql) == 0)
+#assert(offset_of(Block_Q6_K, qh) == 128)
+#assert(offset_of(Block_Q6_K, scales) == 192)
+#assert(offset_of(Block_Q6_K, d) == 208)
+
+#assert(size_of(Block_Q8_K) == 292)
+#assert(offset_of(Block_Q8_K, d) == 0)
+#assert(offset_of(Block_Q8_K, qs) == 4)
+#assert(offset_of(Block_Q8_K, bsums) == 260)
+
+#assert(size_of(Block_IQ4_NL) == 18)
+#assert(offset_of(Block_IQ4_NL, d) == 0)
+#assert(offset_of(Block_IQ4_NL, qs) == 2)
+
+#assert(size_of(Block_IQ4_XS) == 136)
+#assert(offset_of(Block_IQ4_XS, d) == 0)
+#assert(offset_of(Block_IQ4_XS, scales_h) == 2)
+#assert(offset_of(Block_IQ4_XS, scales_l) == 4)
+#assert(offset_of(Block_IQ4_XS, qs) == 8)
+
+// The cast to f16 performs IEEE-754 binary16 rounding, including subnormals.
+f16_to_f32 :: proc "contextless" (value: u16) -> f32 {
+	return f32(transmute(f16)value)
+}
+
+f32_to_f16 :: proc "contextless" (value: f32) -> u16 {
+	return transmute(u16)f16(value)
+}
+
+// BF16 values are the high 16 bits of an IEEE-754 binary32 value.
+bf16_to_f32 :: proc "contextless" (value: u16) -> f32 {
+	return transmute(f32)(u32(value) << 16)
+}
+
+f32_to_bf16 :: proc "contextless" (value: f32) -> u16 {
+	return u16(transmute(u32)value >> 16)
+}

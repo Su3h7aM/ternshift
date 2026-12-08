@@ -1,0 +1,195 @@
+package quant
+
+import "core:math"
+import "core:testing"
+
+expect_dot_close :: proc(t: ^testing.T, got, expected: f32) {
+	error := math.abs(got - expected)
+	scale := math.max(math.abs(got), math.abs(expected))
+	testing.expect(t, error < 1e-5 || (scale > 0 && error/scale < 1e-4))
+}
+
+make_dot_activations :: proc() -> [QK_K]f32 {
+	x: [QK_K]f32
+	for i in 0..<QK_K {
+		x[i] = f32((i*37)%127-63)/127.0
+	}
+	for block in 0..<QK_K/QK8_0 {
+		x[block*QK8_0] = 1.0
+		x[block*QK8_0+1] = -1.0
+	}
+	return x
+}
+
+@(test)
+test_activation_quantizers :: proc(t: ^testing.T) {
+	zeros_32: [QK8_0]f32
+	zero_q8_0: [1]Block_Q8_0
+	quantize_row_q8_0(zeros_32[:], zero_q8_0[:])
+	testing.expect_value(t, zero_q8_0[0].d, 0)
+	for q in zero_q8_0[0].qs {
+		testing.expect_value(t, q, 0)
+	}
+	zeros_256: [QK_K]f32
+	zero_q8_k: [1]Block_Q8_K
+	quantize_row_q8_k(zeros_256[:], zero_q8_k[:])
+	testing.expect_value(t, zero_q8_k[0].d, 0.0)
+	for q in zero_q8_k[0].qs {
+		testing.expect_value(t, q, 0)
+	}
+	for sum in zero_q8_k[0].bsums {
+		testing.expect_value(t, sum, 0)
+	}
+
+	x := make_dot_activations()
+	q8_0: [QK_K/QK8_0]Block_Q8_0
+	quantize_row_q8_0(x[:], q8_0[:])
+	for block in q8_0 {
+		testing.expect_value(t, block.d, f32_to_f16(f32(1.0/127.0)))
+		testing.expect_value(t, block.qs[0], 127)
+		testing.expect_value(t, block.qs[1], -127)
+	}
+
+	q8_k: [1]Block_Q8_K
+	quantize_row_q8_k(x[:], q8_k[:])
+	testing.expect_value(t, q8_k[0].d, f32(-1.0/127.0))
+	testing.expect_value(t, q8_k[0].qs[0], -127)
+	testing.expect_value(t, q8_k[0].qs[1], 127)
+	for group in 0..<QK_K/16 {
+		sum: i16
+		for i in 0..<16 {
+			sum += i16(q8_k[0].qs[group*16+i])
+		}
+		testing.expect_value(t, q8_k[0].bsums[group], sum)
+	}
+
+	negative: [QK_K]f32
+	negative[0] = -1.0
+	negative_q8_k: [1]Block_Q8_K
+	quantize_row_q8_k(negative[:], negative_q8_k[:])
+	testing.expect_value(t, negative_q8_k[0].d, f32(1.0/127.0))
+	testing.expect_value(t, negative_q8_k[0].qs[0], -127)
+}
+
+@(test)
+test_float_vec_dots :: proc(t: ^testing.T) {
+	f32_weights: [67]f32
+	activations: [67]f32
+	f16_weights: [67]u16
+	bf16_weights: [67]u16
+	for i in 0..<67 {
+		activations[i] = f32(i%11-5)/8.0
+		f32_weights[i] = f32(i%7-3)/4.0
+		f16_weights[i] = f32_to_f16(f32_weights[i])
+		bf16_weights[i] = f32_to_bf16(f32_weights[i])
+	}
+	expect_dot_close(t, vec_dot_f32(f32_weights[:], activations[:]), vec_dot_f32_ref(f32_weights[:], activations[:]))
+	expect_dot_close(t, vec_dot_f16_f32(f16_weights[:], activations[:]), vec_dot_f16_f32_ref(f16_weights[:], activations[:]))
+	expect_dot_close(t, vec_dot_bf16_f32(bf16_weights[:], activations[:]), vec_dot_bf16_f32_ref(bf16_weights[:], activations[:]))
+	zeros: [8]f32
+	testing.expect_value(t, vec_dot_f32(zeros[:], zeros[:]), 0.0)
+	testing.expect_value(t, vec_dot_f32_ref(zeros[:], zeros[:]), 0.0)
+}
+
+@(test)
+test_q8_0_dot_and_f32_convenience :: proc(t: ^testing.T) {
+	x := make_dot_activations()
+	weights: [QK_K/QK8_0]Block_Q8_0
+	for b in 0..<len(weights) {
+		weights[b].d = f32_to_f16(0.25)
+		for i in 0..<QK8_0 {
+			weights[b].qs[i] = i8((i*7+b*3)%31-15)
+		}
+	}
+	activations: [QK_K/QK8_0]Block_Q8_0
+	quantize_row_q8_0(x[:], activations[:])
+	got := vec_dot_q8_0_q8_0(weights[:], activations[:])
+	expect_dot_close(t, got, vec_dot_q8_0_q8_0_ref(weights[:], activations[:]))
+	expect_dot_close(t, vec_dot_q8_0_f32(weights[:], x[:]), got)
+	dequantized: [QK_K]f32
+	dequantize_row_q8_0(weights[:], dequantized[:])
+	expect_dot_close(t, got, dot_f32_scalar_raw(dequantized[:], x[:]))
+}
+
+@(test)
+test_k_format_dot_kernels :: proc(t: ^testing.T) {
+	x := make_dot_activations()
+	q8_k: [1]Block_Q8_K
+	quantize_row_q8_k(x[:], q8_k[:])
+	scales: [8]u8
+	mins: [8]u8
+	for i in 0..<8 {
+		scales[i] = u8(i+1)
+		mins[i] = u8(i+9)
+	}
+	packed := pack_test_scales_k4(scales, mins)
+	q4 := [1]Block_Q4_K{Block_Q4_K{d=f32_to_f16(0.75), dmin=f32_to_f16(0.25), scales=packed}}
+	q5 := [1]Block_Q5_K{Block_Q5_K{d=f32_to_f16(0.75), dmin=f32_to_f16(0.25), scales=packed}}
+	q6 := [1]Block_Q6_K{Block_Q6_K{d=f32_to_f16(0.5)}}
+	for i in 0..<len(q4[0].qs) {
+		q4[0].qs[i] = u8((i*29)&0xff)
+		q5[0].qs[i] = u8((i*17)&0xff)
+	}
+	for i in 0..<len(q5[0].qh) {
+		q5[0].qh[i] = u8(i*13)
+	}
+	for i in 0..<len(q6[0].ql) {
+		q6[0].ql[i] = u8(i*23)
+	}
+	for i in 0..<len(q6[0].qh) {
+		q6[0].qh[i] = u8(i*31)
+	}
+	for i in 0..<len(q6[0].scales) {
+		q6[0].scales[i] = i8(i-8)
+	}
+	expect_dot_close(t, vec_dot_q4_k_q8_k(q4[:], q8_k[:]), vec_dot_q4_k_q8_k_ref(q4[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_q5_k_q8_k(q5[:], q8_k[:]), vec_dot_q5_k_q8_k_ref(q5[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_q6_k_q8_k(q6[:], q8_k[:]), vec_dot_q6_k_q8_k_ref(q6[:], q8_k[:]))
+
+	wd := dequantize_q4_k(q4[0])
+	xd := dequantize_q8_k(q8_k[0])
+	expect_dot_close(t, vec_dot_q4_k_q8_k(q4[:], q8_k[:]), dot_f32_scalar_raw(wd[:], xd[:]))
+	expect_dot_close(t, vec_dot_q4_k_q8_k(q4[:], q8_k[:]), dot_f32_scalar_raw(wd[:], x[:]))
+	expect_dot_close(t, vec_dot_q4_k_f32(q4[:], x[:]), vec_dot_q4_k_q8_k(q4[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_q5_k_f32(q5[:], x[:]), vec_dot_q5_k_q8_k(q5[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_q6_k_f32(q6[:], x[:]), vec_dot_q6_k_q8_k(q6[:], q8_k[:]))
+	q5_dequantized := dequantize_q5_k(q5[0])
+	q6_dequantized := dequantize_q6_k(q6[0])
+	expect_dot_close(t, vec_dot_q5_k_q8_k(q5[:], q8_k[:]), dot_f32_scalar_raw(q5_dequantized[:], x[:]))
+	expect_dot_close(t, vec_dot_q6_k_q8_k(q6[:], q8_k[:]), dot_f32_scalar_raw(q6_dequantized[:], x[:]))
+}
+
+@(test)
+test_iq4_dot_kernels :: proc(t: ^testing.T) {
+	x := make_dot_activations()
+	q8_k: [1]Block_Q8_K
+	quantize_row_q8_k(x[:], q8_k[:])
+	ixs := [1]Block_IQ4_XS{Block_IQ4_XS{d=f32_to_f16(0.5)}}
+	for ib in 0..<8 {
+		ls := u8(16+ib)
+		ixs[0].scales_l[ib/2] |= (ls&0x0f) << u8(4*(ib%2))
+		ixs[0].scales_h |= u16((ls>>4)&0x03) << u16(2*ib)
+		for j in 0..<16 {
+			ixs[0].qs[ib*16+j] = u8((ib*5+j*3)&0xff)
+		}
+	}
+	expect_dot_close(t, vec_dot_iq4_xs_q8_k(ixs[:], q8_k[:]), vec_dot_iq4_xs_q8_k_ref(ixs[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq4_xs_f32(ixs[:], x[:]), vec_dot_iq4_xs_q8_k(ixs[:], q8_k[:]))
+	ixs_dequantized := dequantize_iq4_xs(ixs[0])
+	expect_dot_close(t, vec_dot_iq4_xs_q8_k(ixs[:], q8_k[:]), dot_f32_scalar_raw(ixs_dequantized[:], x[:]))
+
+	iq4: [QK_K/QK4_NL]Block_IQ4_NL
+	for b in 0..<len(iq4) {
+		iq4[b].d = f32_to_f16(0.75)
+		for j in 0..<len(iq4[b].qs) {
+			iq4[b].qs[j] = u8((j*7+b*11)&0xff)
+		}
+	}
+	q8_0: [QK_K/QK8_0]Block_Q8_0
+	quantize_row_q8_0(x[:], q8_0[:])
+	expect_dot_close(t, vec_dot_iq4_nl_q8_0(iq4[:], q8_0[:]), vec_dot_iq4_nl_q8_0_ref(iq4[:], q8_0[:]))
+	expect_dot_close(t, vec_dot_iq4_nl_f32(iq4[:], x[:]), vec_dot_iq4_nl_q8_0(iq4[:], q8_0[:]))
+	dequantized: [QK_K]f32
+	dequantize_row_iq4_nl(iq4[:], dequantized[:])
+	expect_dot_close(t, vec_dot_iq4_nl_q8_0(iq4[:], q8_0[:]), dot_f32_scalar_raw(dequantized[:], x[:]))
+}
