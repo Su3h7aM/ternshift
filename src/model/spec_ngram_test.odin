@@ -118,7 +118,8 @@ test_ngram_random_stream_falls_back_to_m1 :: proc(t: ^testing.T) {
 	defer ngram_drafter_destroy(&d)
 
 	stats := run_greedy_stream(&d, stream, 64)
-	testing.expect_value(t, stats.drafted, 0)
+	// Order-1 suffixes recur by birthday chance, so drafts may be proposed,
+	// but a random target accepts none of them: every step commits one token.
 	testing.expect_value(t, stats.accepted, 0)
 	testing.expect_value(t, stats.steps, len(stream) - 64)
 	testing.expect_value(t, stats.avg_tokens_per_step, 1.0)
@@ -177,6 +178,134 @@ test_ngram_draft_prefers_longest_suffix_and_most_recent_match :: proc(t: ^testin
 	testing.expect_value(t, n, 2)
 	testing.expect_value(t, out[0], i32(60))
 	testing.expect_value(t, out[1], i32(61))
+}
+
+@(test)
+test_ngram_order8_beats_shorter_suffixes :: proc(t: ^testing.T) {
+	d, ready := ngram_test_drafter(t, 128, 4)
+	if !ready {
+		return
+	}
+	defer ngram_drafter_destroy(&d)
+
+	// The order-8 suffix (1..8) occurred once, followed by 90. Its order-2
+	// and order-1 suffixes recur more recently with other continuations.
+	// Longest match must win.
+	ngram_drafter_ingest(&d, []i32{1, 2, 3, 4, 5, 6, 7, 8, 90, 91, 92, 93})
+	ngram_drafter_ingest(&d, []i32{7, 8, 40, 41})
+	ngram_drafter_ingest(&d, []i32{8, 50})
+	ngram_drafter_ingest(&d, []i32{1, 2, 3, 4, 5, 6, 7, 8})
+	out: [4]i32
+	n := ngram_drafter_draft(&d, out[:])
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, out[0], i32(90))
+	testing.expect_value(t, out[1], i32(91))
+}
+
+@(test)
+test_ngram_order1_fallback_and_most_recent_tie :: proc(t: ^testing.T) {
+	d, ready := ngram_test_drafter(t, 64, 2)
+	if !ready {
+		return
+	}
+	defer ngram_drafter_destroy(&d)
+
+	ngram_drafter_ingest(&d, []i32{7})
+	out: [2]i32
+	testing.expect_value(t, ngram_drafter_draft(&d, out[:]), 0)
+
+	// Only the order-1 suffix (7) matches: continuations 10 then 20 tie at
+	// one vote each, so the most recent (20) wins.
+	ngram_drafter_reset(&d)
+	ngram_drafter_ingest(&d, []i32{7, 10, 7, 20, 7})
+	n := ngram_drafter_draft(&d, out[:])
+	testing.expect_value(t, n, 2)
+	testing.expect_value(t, out[0], i32(20))
+}
+
+@(test)
+test_ngram_most_frequent_continuation_wins_over_most_recent :: proc(t: ^testing.T) {
+	d, ready := ngram_test_drafter(t, 128, 2)
+	if !ready {
+		return
+	}
+	defer ngram_drafter_destroy(&d)
+
+	// Order-2 suffix (3, 4) was followed by 50, then 50, then (most recently)
+	// 60. Preceding tokens differ so no order-3+ suffix matches. Frequency
+	// (50 twice) beats recency (60).
+	ngram_drafter_ingest(&d, []i32{1, 3, 4, 50, 2, 3, 4, 50, 8, 3, 4, 60, 9, 3, 4})
+	out: [2]i32
+	n := ngram_drafter_draft(&d, out[:])
+	testing.expect_value(t, n, 2)
+	testing.expect_value(t, out[0], i32(50))
+	// The winning occurrence is the second 50, followed by separator 8.
+	testing.expect_value(t, out[1], i32(8))
+}
+
+@(test)
+test_ngram_generated_tail_is_indexed :: proc(t: ^testing.T) {
+	d, ready := ngram_test_drafter(t, 128, 4)
+	if !ready {
+		return
+	}
+	defer ngram_drafter_destroy(&d)
+
+	// Prompt knows (7, 8) -> 20. The committed generation then produces
+	// (7, 8) -> 30 and a wholly new (40, 41) -> 99. Both generated
+	// continuations must be draftable.
+	ngram_drafter_ingest(&d, []i32{1, 2, 7, 8, 20, 21})
+	ngram_drafter_ingest(&d, []i32{1, 2, 7, 8, 30, 31})
+	ngram_drafter_ingest(&d, []i32{40, 41, 99, 100})
+	out: [4]i32
+	ngram_drafter_ingest(&d, []i32{1, 2, 7, 8})
+	n := ngram_drafter_draft(&d, out[:])
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, out[0], i32(30))
+
+	ngram_drafter_ingest(&d, []i32{40, 41})
+	n = ngram_drafter_draft(&d, out[:])
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, out[0], i32(99))
+}
+
+@(test)
+test_ngram_index_stays_bounded_over_long_stream :: proc(t: ^testing.T) {
+	d, ready := ngram_test_drafter(t, 64, 4)
+	if !ready {
+		return
+	}
+	defer ngram_drafter_destroy(&d)
+
+	history_len := len(d.history)
+	slots_len := len(d.slots)
+	links_len := len(d.links)
+	state: u64 = 0xB04D
+	for _ in 0 ..< 10000 {
+		token := i32(ngram_test_next(&state) % 16)
+		ngram_drafter_ingest(&d, []i32{token})
+	}
+	testing.expect_value(t, len(d.history), history_len)
+	testing.expect_value(t, len(d.slots), slots_len)
+	testing.expect_value(t, len(d.links), links_len)
+	testing.expect_value(t, d.total, 10000)
+	testing.expect(t, d.used_slots <= d.slot_limit, "index exceeded its load limit")
+	out: [4]i32
+	ngram_drafter_draft(&d, out[:])
+}
+
+@(test)
+test_ngram_min_window_drafts_order8 :: proc(t: ^testing.T) {
+	d, ready := ngram_test_drafter(t, NGRAM_MIN_WINDOW, 2)
+	if !ready {
+		return
+	}
+	defer ngram_drafter_destroy(&d)
+
+	ngram_drafter_ingest(&d, []i32{1, 2, 3, 4, 5, 6, 7, 8})
+	out: [2]i32
+	// No earlier occurrence of any suffix yet.
+	testing.expect_value(t, ngram_drafter_draft(&d, out[:]), 0)
 }
 
 @(test)
