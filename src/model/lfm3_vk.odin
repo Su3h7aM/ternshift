@@ -287,15 +287,20 @@ lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
 // `max_batch` the deepest prefill (0 selects 512), and `profile` enables the GPU
 // timestamp pass. Larger values cost VRAM, never correctness.
 //
+// `low_priority` asks the driver for a low global queue priority, the Balanced
+// policy on a machine that also runs a compositor. It is ignored when the driver
+// has no global-priority extension.
+//
 // `score_batch` enables the all-rows logits scorer and is the deepest batch one
 // `lfm3_vk_forward_batch_logits` call accepts. It costs `score_batch * vocab_size`
 // floats of VRAM and the same again of mapped host memory, which is why a
 // perplexity run asks for it explicitly and every other caller leaves it at zero.
 LFM3_Vk_Options :: struct {
-	max_seq:     int,
-	max_batch:   int,
-	profile:     bool,
-	score_batch: int,
+	max_seq:      int,
+	max_batch:    int,
+	profile:      bool,
+	low_priority: bool,
+	score_batch:  int,
 }
 
 // Arena_Space names the device buffer a tensor lives in.
@@ -929,7 +934,7 @@ lfm3_vk_init :: proc(
 	ensure(weights != nil, "weights must not be nil")
 	ex.allocator = allocator
 
-	if vk_err := vk.vk_init(&ex.ctx); vk_err != .None {
+	if vk_err := vk.vk_init_with_options(&ex.ctx, {low_priority = options.low_priority}); vk_err != .None {
 		return .Device_Unavailable
 	}
 	// The GEMV kernels are Wave64 kernels: every lane of one workgroup must be in

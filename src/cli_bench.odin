@@ -16,7 +16,7 @@ import tokenizer "./tokenizer"
 // is exactly the reference protocol, which is why the number is comparable to the
 // llama.cpp baseline.
 command_perplexity :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "chunks", "threads", "device", "profile-vk"})
+	options := options_parse(args, []string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -26,8 +26,9 @@ command_perplexity :: proc(args: []string) {
 	}
 	ctx := option_int(&options, "ctx", 512)
 	chunks := option_int(&options, "chunks", 3)
-	threads := option_int(&options, "threads", 8)
+	threads := option_int(&options, "threads", 0)
 	device := option_device(&options)
+	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
 	if ctx < 8 {
 		fail("--ctx must be at least 8")
@@ -44,7 +45,7 @@ command_perplexity :: proc(args: []string) {
 
 	// The scored half of each chunk needs that many all-rows logits on Vulkan;
 	// the CPU path needs no such sizing and ignores `score_batch`.
-	session, opened := open_session(path, ctx, threads, device, profile, score_batch = ctx - ctx / 2)
+	session, opened := open_session(path, ctx, threads, device, exec_profile, profile, score_batch = ctx - ctx / 2)
 	if !opened {
 		os.exit(1)
 	}
@@ -128,22 +129,23 @@ command_perplexity :: proc(args: []string) {
 // timed reps see the GPU's warm clocks. `VRAM Δ` is the device memory the model
 // load adds, read from the amdgpu counter in sysfs when it exists.
 command_bench :: proc(args: []string) {
-	options := options_parse(args, []string{"pp", "tg", "threads", "reps", "device", "profile-vk"})
+	options := options_parse(args, []string{"pp", "tg", "threads", "reps", "device", "profile", "profile-vk"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
 	prompt_tokens := option_int(&options, "pp", 512)
 	gen_tokens := option_int(&options, "tg", 128)
-	threads := option_int(&options, "threads", 8)
+	threads := option_int(&options, "threads", 0)
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
+	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
 	}
 
 	vram_before, vram_known := vram_used_bytes()
-	session, opened := open_session(path, prompt_tokens + gen_tokens, threads, device, profile)
+	session, opened := open_session(path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile)
 	if !opened {
 		os.exit(1)
 	}
@@ -203,10 +205,11 @@ command_bench :: proc(args: []string) {
 	tg_mean, tg_sigma := mean_sigma(tg_rates)
 	ttft_mean, _ := mean_sigma(ttfts)
 	fmt.eprintfln(
-		"bench: %s, device %s, %d threads, %d reps, Peak RSS %.0f MiB",
+		"bench: %s, device %s, profile %s, %d threads, %d reps, Peak RSS %.0f MiB",
 		file_stem(path),
 		session_device_name(session),
-		threads,
+		session_profile_name(session),
+		session.cpu_threads,
 		reps,
 		peak_rss_mib(),
 	)
@@ -235,8 +238,9 @@ bench_pass :: proc(session: ^Session, prompt: []i32, gen_tokens: int) -> (pp_sec
 	pp_started := time.tick_now()
 	position := 0
 	logits: []f32
+	chunk := session_prefill_chunk(session)
 	for position < len(prompt) {
-		taken := min(PREFILL_CHUNK, len(prompt) - position)
+		taken := min(chunk, len(prompt) - position)
 		last := position + taken == len(prompt)
 		logits = session_forward_tokens(session, prompt[position:position + taken], position, last)
 		position += taken

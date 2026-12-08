@@ -1,5 +1,6 @@
 package model
 
+import "base:intrinsics"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -8,42 +9,69 @@ import "core:strings"
 import "core:sys/linux"
 import "core:sys/posix"
 
-// Execution_Profile says whether this process shares the machine or owns it.
-// `.Desktop` is the default: a compositor and a browser are running, so the run
-// leaves headroom for them. `.Server` owns the box and uses it fully.
+// Execution_Profile selects how a run cooperates with the rest of the machine.
+//
+// `.Balanced` is the default: the run uses every physical core and as much of the
+// hardware as it can, but asks the kernel for a lower CPU and I/O priority and
+// keeps Vulkan submissions short enough that the compositor keeps the GPU. The
+// OS arbitrates between the run and interactive applications; the engine does not
+// impose percentage caps.
+//
+// `.Performance` owns the machine: full CPU priority, default I/O priority, no
+// GPU slicing. Benchmarks always run in Performance.
 Execution_Profile :: enum {
-	Desktop,
-	Server,
+	Balanced,
+	Performance,
 }
 
-// DESKTOP_VRAM_CAP_BYTES caps the VRAM a desktop run may claim.
-DESKTOP_VRAM_CAP_BYTES :: u64(4600 << 20)
+// VRAM_BUDGET_CEILING_BYTES caps the model budget in both profiles. On the 8 GiB
+// card measured for this project, total VRAM use above roughly 7.4 GiB pushes the
+// driver and compositor into eviction thrash, so the engine never budgets past
+// 7 GiB regardless of how much the sysfs counters claim is free.
+VRAM_BUDGET_CEILING_BYTES :: u64(7 << 30)
 
-// DESKTOP_VRAM_HEADROOM_BYTES is the free VRAM a desktop run leaves for the
-// compositor and browser. It is the whole reason the desktop cap is not "all of
-// it" on an 8 GiB card.
-DESKTOP_VRAM_HEADROOM_BYTES :: u64(1792 << 20)
+// BALANCED_VRAM_MARGIN_BYTES is free VRAM a balanced run leaves for the
+// compositor, driver bookkeeping and allocator fragmentation.
+BALANCED_VRAM_MARGIN_BYTES :: u64(1024 << 20)
 
-// DESKTOP_RAM_RESERVE_BYTES is the available RAM a desktop run never touches, so
-// the run cannot push the session into swap.
-DESKTOP_RAM_RESERVE_BYTES :: u64(2 << 30)
+// PERFORMANCE_VRAM_MARGIN_BYTES leaves only driver and scanout headroom.
+PERFORMANCE_VRAM_MARGIN_BYTES :: u64(768 << 20)
 
-// SERVER_VRAM_RESERVE_BYTES is the VRAM a dedicated run leaves for the driver and
-// display scanout.
-SERVER_VRAM_RESERVE_BYTES :: u64(768 << 20)
+// BALANCED_RAM_MARGIN_BYTES is MemAvailable a balanced run never touches, so
+// expert and cache traffic cannot push the session into swap.
+BALANCED_RAM_MARGIN_BYTES :: u64(1 << 30)
 
-// SERVER_RAM_RESERVE_BYTES is the available RAM a dedicated run leaves for the OS.
-SERVER_RAM_RESERVE_BYTES :: u64(1 << 30)
+// PERFORMANCE_RAM_MARGIN_BYTES is the smaller OS reserve a dedicated run keeps.
+PERFORMANCE_RAM_MARGIN_BYTES :: u64(512 << 20)
 
-// DESKTOP_NICE_DELTA lowers a desktop run's CPU priority so input and the
-// compositor win contention.
-DESKTOP_NICE_DELTA :: 5
+// BALANCED_NICE_DELTA lowers a balanced run below interactive tasks. The kernel
+// still schedules it whenever nothing else wants the CPU, so an idle machine runs
+// at full speed.
+BALANCED_NICE_DELTA :: 5
 
 // LINUX_NICE_MAX is the lowest CPU priority Linux accepts.
 LINUX_NICE_MAX :: 19
 
 // LINUX_SCHED_BATCH is SCHED_BATCH, which the posix binding does not name.
 LINUX_SCHED_BATCH :: 3
+
+// LINUX_IOPRIO_WHO_PROCESS asks ioprio_set to act on the calling process.
+LINUX_IOPRIO_WHO_PROCESS :: 1
+
+// Linux I/O priority classes. Balanced uses best-effort at the lowest level:
+// disk reads for experts yield to interactive I/O but still get service.
+LINUX_IOPRIO_CLASS_BE :: 2
+LINUX_IOPRIO_CLASS_IDLE :: 3
+
+// BALANCED_IOPRIO_LEVEL is the lowest best-effort level (7 of 0..7).
+BALANCED_IOPRIO_LEVEL :: 7
+
+// BALANCED_GPU_SUBMIT_TOKENS bounds one Vulkan prefill submission. A Polaris
+// compute dispatch cannot be preempted, so a balanced run slices long prompts
+// into small batches; 16 tokens is about 15 ms at the measured ~1k tok/s LFM3
+// prefill, which keeps a frame's worth of GPU free for the compositor. A single
+// decode token is already about one frame and is never split.
+BALANCED_GPU_SUBMIT_TOKENS :: 16
 
 // LINUX_DRM_CARD_SCAN_LIMIT bounds the /sys/class/drm/card<N> probe.
 LINUX_DRM_CARD_SCAN_LIMIT :: 16
@@ -62,16 +90,63 @@ Linux_Resource_Snapshot :: struct {
 	logical_cores:       int,
 }
 
+// Scheduling_Hints is the CPU and I/O priority a profile asks the kernel for.
+// Zero values mean "leave the default".
+Scheduling_Hints :: struct {
+	nice_delta:   int,
+	batch:        bool,
+	ioprio_class: int,
+	ioprio_level: int,
+}
+
+// Gpu_Hints is the device side of a profile. `low_priority` requests a low
+// global queue priority when the driver advertises the extension;
+// `submit_slice_tokens` is zero when a forward batch goes in one submission.
+Gpu_Hints :: struct {
+	low_priority:        bool,
+	submit_slice_tokens: int,
+}
+
 // Resource_Budget is what one run may use: worker threads, VRAM, and RAM for the
-// slab cache, plus whether to ask the kernel for batch scheduling.
+// slab cache, plus the scheduling and GPU hints that make the profile concrete.
 //
 // A zero budget means the host reported nothing usable, not "unlimited".
 Resource_Budget :: struct {
-	profile:                Execution_Profile,
-	threads:                int,
-	vram_budget_bytes:      u64,
-	ram_budget_bytes:       u64,
-	apply_batch_scheduling: bool,
+	profile:           Execution_Profile,
+	threads:           int,
+	vram_budget_bytes: u64,
+	ram_budget_bytes:  u64,
+	schedule:          Scheduling_Hints,
+	gpu:               Gpu_Hints,
+}
+
+// os_profile_scheduling_hints is the pure CPU/I/O decision for one profile. The
+// syscall wrapper is separate so tests can pin the decision without changing the
+// test process's priority.
+os_profile_scheduling_hints :: proc(profile: Execution_Profile) -> Scheduling_Hints {
+	switch profile {
+	case .Balanced:
+		return {
+			nice_delta = BALANCED_NICE_DELTA,
+			batch = true,
+			ioprio_class = LINUX_IOPRIO_CLASS_BE,
+			ioprio_level = BALANCED_IOPRIO_LEVEL,
+		}
+	case .Performance:
+		return {}
+	}
+	return {}
+}
+
+// os_profile_gpu_hints is the pure GPU decision for one profile.
+os_profile_gpu_hints :: proc(profile: Execution_Profile) -> Gpu_Hints {
+	switch profile {
+	case .Balanced:
+		return {low_priority = true, submit_slice_tokens = BALANCED_GPU_SUBMIT_TOKENS}
+	case .Performance:
+		return {}
+	}
+	return {}
 }
 
 // linux_resource_snapshot_probe reads the live host. Missing or unparseable
@@ -90,7 +165,10 @@ linux_resource_snapshot_probe :: proc() -> Linux_Resource_Snapshot {
 
 	for card in 0 ..< LINUX_DRM_CARD_SCAN_LIMIT {
 		device := fmt.tprintf("/sys/class/drm/card%d/device", card)
-		total_data, total_err := os.read_entire_file(fmt.tprintf("%s/mem_info_vram_total", device), context.temp_allocator)
+		total_data, total_err := os.read_entire_file(
+			fmt.tprintf("%s/mem_info_vram_total", device),
+			context.temp_allocator,
+		)
 		if total_err != nil {
 			continue
 		}
@@ -100,7 +178,10 @@ linux_resource_snapshot_probe :: proc() -> Linux_Resource_Snapshot {
 		}
 		snap.vram_total_bytes = total
 		snap.vram_used_bytes = 0
-		if used_data, used_err := os.read_entire_file(fmt.tprintf("%s/mem_info_vram_used", device), context.temp_allocator); used_err == nil {
+		if used_data, used_err := os.read_entire_file(
+			fmt.tprintf("%s/mem_info_vram_used", device),
+			context.temp_allocator,
+		); used_err == nil {
 			used, used_ok := linux_parse_decimal_u64(string(used_data))
 			if used_ok {
 				snap.vram_used_bytes = used
@@ -206,6 +287,12 @@ linux_parse_cpu_topology :: proc(text: string) -> (physical, logical: int) {
 // os_profile_compute_budget turns a snapshot into a budget for one profile.
 // It is pure: it reads nothing, so synthetic snapshots test the same code.
 //
+// VRAM is sized from the free VRAM the sysfs counters report (Vulkan's
+// VK_EXT_memory_budget reports zero on this RADV) minus the profile's margin,
+// never above VRAM_BUDGET_CEILING_BYTES. RAM is sized from MemAvailable minus
+// the profile's margin. Neither profile reserves a fixed percentage of the
+// machine: an idle host runs at full speed in both.
+//
 // Explicit positive overrides replace the computed value for their field.
 os_profile_compute_budget :: proc(
 	profile: Execution_Profile,
@@ -215,20 +302,31 @@ os_profile_compute_budget :: proc(
 	explicit_threads: int = 0,
 ) -> Resource_Budget {
 	budget := Resource_Budget {
-		profile = profile,
+		profile  = profile,
+		threads  = profile_thread_count(snap),
+		schedule = os_profile_scheduling_hints(profile),
+		gpu      = os_profile_gpu_hints(profile),
 	}
+	free_vram := profile_sat_sub(snap.vram_total_bytes, snap.vram_used_bytes)
 	switch profile {
-	case .Desktop:
-		budget.threads = desktop_thread_count(snap)
-		free_vram := profile_sat_sub(snap.vram_total_bytes, snap.vram_used_bytes)
-		budget.vram_budget_bytes = min(profile_sat_sub(free_vram, DESKTOP_VRAM_HEADROOM_BYTES), DESKTOP_VRAM_CAP_BYTES)
-		budget.ram_budget_bytes = profile_sat_sub(snap.mem_available_bytes, DESKTOP_RAM_RESERVE_BYTES)
-		budget.apply_batch_scheduling = true
-	case .Server:
-		budget.threads = server_thread_count(snap)
-		budget.vram_budget_bytes = profile_sat_sub(snap.vram_total_bytes, SERVER_VRAM_RESERVE_BYTES)
-		budget.ram_budget_bytes = profile_sat_sub(snap.mem_available_bytes, SERVER_RAM_RESERVE_BYTES)
-		budget.apply_batch_scheduling = false
+	case .Balanced:
+		budget.vram_budget_bytes = min(
+			profile_sat_sub(free_vram, BALANCED_VRAM_MARGIN_BYTES),
+			VRAM_BUDGET_CEILING_BYTES,
+		)
+		budget.ram_budget_bytes = profile_sat_sub(
+			snap.mem_available_bytes,
+			BALANCED_RAM_MARGIN_BYTES,
+		)
+	case .Performance:
+		budget.vram_budget_bytes = min(
+			profile_sat_sub(free_vram, PERFORMANCE_VRAM_MARGIN_BYTES),
+			VRAM_BUDGET_CEILING_BYTES,
+		)
+		budget.ram_budget_bytes = profile_sat_sub(
+			snap.mem_available_bytes,
+			PERFORMANCE_RAM_MARGIN_BYTES,
+		)
 	}
 	if explicit_vram_bytes > 0 {
 		budget.vram_budget_bytes = explicit_vram_bytes
@@ -242,27 +340,51 @@ os_profile_compute_budget :: proc(
 	return budget
 }
 
-// os_profile_apply_thread_policy lowers a desktop run's CPU priority (nice +5)
-// and asks for SCHED_BATCH, so the compositor and browser win contention. A
-// server run changes nothing.
+// os_profile_apply_scheduling applies a profile's CPU and I/O hints to the
+// calling thread. A balanced run becomes SCHED_BATCH at nice +5 and asks for
+// best-effort I/O at the lowest level; a performance run changes nothing.
 //
-// Both calls act on the calling thread on Linux, so call this before starting
-// the worker pool and the workers inherit the policy. A refused call, such as
-// EPERM, is ignored. The result is true when every requested change was
-// accepted; a server run requests none and returns true.
-os_profile_apply_thread_policy :: proc(profile: Execution_Profile) -> (applied: bool) {
-	switch profile {
-	case .Server:
+// Every call is best effort: a refusal such as EPERM in a container is ignored.
+// The result is true when every requested change was accepted; a performance run
+// requests none and returns true.
+//
+// Both CPU calls act on the calling thread, so call this before starting the
+// worker pool and the workers inherit the policy.
+os_profile_apply_scheduling :: proc(profile: Execution_Profile) -> (applied: bool) {
+	hints := os_profile_scheduling_hints(profile)
+	if !profile_scheduling_requested(hints) {
 		return true
-	case .Desktop:
-		current := int(posix.getpriority(.PROCESS, 0))
-		target := min(current + DESKTOP_NICE_DELTA, LINUX_NICE_MAX)
-		nice_ok := posix.setpriority(.PROCESS, 0, c.int(target)) == .OK
-		param := linux.Sched_Param{}
-		batch_ok := linux.sched_setscheduler(0, LINUX_SCHED_BATCH, &param) == .NONE
-		return nice_ok && batch_ok
 	}
-	return false
+	applied = true
+
+	if hints.nice_delta != 0 {
+		current := int(posix.getpriority(.PROCESS, 0))
+		target := min(current + hints.nice_delta, LINUX_NICE_MAX)
+		if posix.setpriority(.PROCESS, 0, c.int(target)) != .OK {
+			applied = false
+		}
+	}
+	if hints.batch {
+		param := linux.Sched_Param{}
+		if linux.sched_setscheduler(0, LINUX_SCHED_BATCH, &param) != .NONE {
+			applied = false
+		}
+	}
+	if hints.ioprio_class != 0 {
+		priority := uintptr((hints.ioprio_class << 13) | (hints.ioprio_level & 0x1fff))
+		result := int(
+			intrinsics.syscall(
+				linux.SYS_ioprio_set,
+				uintptr(LINUX_IOPRIO_WHO_PROCESS),
+				0,
+				priority,
+			),
+		)
+		if result < 0 {
+			applied = false
+		}
+	}
+	return applied
 }
 
 // linux_add_core_pair records a (package, core) pair once. A block without a
@@ -281,18 +403,11 @@ linux_add_core_pair :: proc(pairs: ^[dynamic][2]i64, package_id, core_id: i64) {
 	append(pairs, pair)
 }
 
-// desktop_thread_count leaves two physical cores for the compositor and browser,
-// never fewer than one, and never more than two fewer than the logical CPUs.
+// profile_thread_count uses every physical core in both profiles. Balanced does
+// not give cores away: it lowers priority and lets the kernel arbitrate, so the
+// CPU MoE phase keeps all workers when the machine is idle.
 @(private = "file")
-desktop_thread_count :: proc(snap: Linux_Resource_Snapshot) -> int {
-	physical, logical := profile_core_counts(snap)
-	upper := max(1, logical - 2)
-	return min(max(physical - 2, 1), upper)
-}
-
-// server_thread_count uses every physical core of a dedicated machine.
-@(private = "file")
-server_thread_count :: proc(snap: Linux_Resource_Snapshot) -> int {
+profile_thread_count :: proc(snap: Linux_Resource_Snapshot) -> int {
 	physical, _ := profile_core_counts(snap)
 	return physical
 }
@@ -312,6 +427,11 @@ profile_core_counts :: proc(snap: Linux_Resource_Snapshot) -> (physical, logical
 	physical = max(physical, 1)
 	logical = max(logical, physical)
 	return physical, logical
+}
+
+@(private = "file")
+profile_scheduling_requested :: proc(hints: Scheduling_Hints) -> bool {
+	return hints.nice_delta != 0 || hints.batch || hints.ioprio_class != 0
 }
 
 @(private = "file")
