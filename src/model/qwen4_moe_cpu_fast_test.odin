@@ -542,6 +542,93 @@ qwen4_moe_cpu_check_buckets :: proc(
 	}
 }
 
+@(test)
+qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
+	dim :: 256
+	ff :: 256
+	experts :: 12
+	top_k :: 4
+	max_tokens :: 64
+
+	fixture: Moe_Cpu_Fixture
+	if !moe_cpu_fixture_init(&fixture, 1, experts, dim, ff, .Q4_K) {
+		testing.expect(t, false, "tiled bucket fixture build failed")
+		return
+	}
+	defer moe_cpu_fixture_destroy(&fixture)
+
+	workspace: Qwen4_Moe_Cpu_Scratch
+	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, experts, max_tokens, 8) {
+		testing.expect(t, false, "tiled bucket workspace init failed")
+		return
+	}
+	defer qwen4_moe_cpu_scratch_destroy(&workspace)
+
+	routes: Qwen4_Batch_Routes
+	if !qwen4_batch_routes_init(&routes, max_tokens, experts, top_k) {
+		testing.expect(t, false, "tiled bucket routes init failed")
+		return
+	}
+	defer qwen4_batch_routes_destroy(&routes)
+
+	pool: tensor.Thread_Pool
+	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&pool)
+
+	reference: Moe_Cpu_Reference
+	if !moe_cpu_reference_init(&reference, dim, ff) {
+		testing.expect(t, false, "tiled bucket reference init failed")
+		return
+	}
+	defer moe_cpu_reference_destroy(&reference)
+
+	x := make([]f32, max_tokens*dim)
+	defer delete(x)
+	moe_cpu_fill_input(x, 0x51CE_0017)
+
+	ids := make([]i32, max_tokens*top_k)
+	defer delete(ids)
+	weights := make([]f32, max_tokens*top_k)
+	defer delete(weights)
+
+	// Assign K distinct experts per token across all 12 experts so every tc >= 17
+	// hits >= 8 active CPU buckets and exercises the parallel 8-token tiled path.
+	for tok in 0..<max_tokens {
+		for slot in 0..<top_k {
+			e := (tok*5+slot)%experts
+			ids[tok*top_k+slot] = i32(e)
+			weights[tok*top_k+slot] = f32((tok*top_k+slot)%9+1)*0.03
+		}
+	}
+	for tc in ([]int{17, 36, 64}) {
+		testing.expect(t, qwen4_batch_routes_build(&routes, tc, ids[:tc*top_k], weights[:tc*top_k]))
+		testing.expect(t, qwen4_batch_routes_split_by_slabs(&routes, nil))
+		testing.expect(t, len(routes.cpu_buckets) >= 8)
+		got := make([]f32, tc*dim)
+		want := make([]f32, tc*dim)
+		defer delete(got)
+		defer delete(want)
+		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, got, &pool))
+		for token in 0..<tc {
+			for slot in 0..<top_k {
+				index := token*top_k+slot
+				moe_cpu_reference_expert(
+					&reference,
+					&fixture.blocks[0],
+					int(ids[index]),
+					weights[index],
+					x[token*dim:(token+1)*dim],
+					want[token*dim:(token+1)*dim],
+					dim,
+					ff,
+				)
+			}
+		}
+		_, rel_err := moe_cpu_error(got, want)
+		testing.expectf(t, rel_err <= 2e-4, "tiled buckets tc=%d rel_err=%v", tc, rel_err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Zero allocation
 // ---------------------------------------------------------------------------

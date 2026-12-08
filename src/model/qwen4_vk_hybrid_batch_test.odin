@@ -356,6 +356,89 @@ test_qwen4_vk_hybrid_batch_rollback_exact :: proc(t: ^testing.T) {
 	}
 }
 
+@test
+test_qwen4_vk_hybrid_batch_snap_after_first_commit :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	prefix := [4]i32{6, 10, 15, 22}
+	verify_tokens := [4]i32{3, 7, 11, 19}
+	next_token: i32 = 27
+	vocab := fx.weights.cfg.vocab_size
+	hidden := fx.state.hidden
+	h_rows := make([]f32, 4*hidden)
+	defer delete(h_rows)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if snap_err := qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state); !testing.expectf(t, snap_err == .None, "snapshot init: %s", qwen4_vk_hybrid_error_string(snap_err)) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	for accepted in 1 ..= 4 {
+		// Clean branch: prefix + accepted prefix, then the next token.
+		qwen4_state_reset(&fx.state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix[:], 0, false); !testing.expectf(t, err == .None, "accepted %d clean prefix: %s", accepted, qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, verify_tokens[:accepted], 4, false); !testing.expectf(t, err == .None, "accepted %d clean replay: %s", accepted, qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, next_token, 4+accepted)
+		if !testing.expectf(t, clean_err == .None, "accepted %d clean next: %s", accepted, qwen4_vk_hybrid_error_string(clean_err)) {
+			return
+		}
+		want := make([]f32, vocab)
+		copy(want, clean_logits)
+		// Snap-after-first branch: no base save at all; the verify records
+		// the post-token-0 image and the verified-token record.
+		qwen4_state_reset(&fx.state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix[:], 0, false); !testing.expectf(t, err == .None, "accepted %d prefix: %s", accepted, qwen4_vk_hybrid_error_string(err)) {
+			delete(want)
+			return
+		}
+		verify_result, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, verify_tokens[:], nil, h_rows, &fx.scratch, &fx.pool, &snap)
+		if !testing.expectf(t, verify_err == .None, "accepted %d verify: %s", accepted, qwen4_vk_hybrid_error_string(verify_err)) {
+			delete(want)
+			return
+		}
+		testing.expect_value(t, verify_result.count, 4)
+		testing.expect_value(t, snap.valid, true)
+		testing.expect_value(t, snap.pos, 5)
+		testing.expect_value(t, snap.verified_count, 4)
+		for index in 0 ..< 4 {
+			testing.expect_value(t, snap.verified_tokens[index], verify_tokens[index])
+		}
+		if accepted == 1 {
+			// A post-token-0 image cannot serve a zero acceptance.
+			testing.expect_value(t, qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, 4, 0, verify_tokens[:], &fx.scratch, &fx.pool), Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+			testing.expect_value(t, fx.state.pos, 8)
+		}
+		commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, 4, accepted, verify_tokens[:], &fx.scratch, &fx.pool)
+		if !testing.expectf(t, commit_err == .None, "accepted %d commit: %s", accepted, qwen4_vk_hybrid_error_string(commit_err)) {
+			delete(want)
+			return
+		}
+		testing.expect_value(t, fx.state.pos, 4+accepted)
+		copy(fx.state.res_hc[:hidden], h_rows[(accepted-1)*hidden:][:hidden])
+		got_logits, next_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, next_token, 4+accepted)
+		if !testing.expectf(t, next_err == .None, "accepted %d next: %s", accepted, qwen4_vk_hybrid_error_string(next_err)) {
+			delete(want)
+			return
+		}
+		worst := qwen4_vk_hybrid_batch_max_diff(got_logits, want)
+		testing.expectf(t, worst <= 1.0e-5, "accepted %d: snap-after-first max diff %g exceeds 1e-5", accepted, worst)
+		testing.expect_value(t, qwen4_argmax(got_logits), qwen4_argmax(want))
+		delete(want)
+	}
+}
+
 @(private)
 qwen4_vk_hybrid_batch_full_enabled :: proc() -> bool {
 	value, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_BATCH_FULL", context.allocator)

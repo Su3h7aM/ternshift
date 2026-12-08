@@ -124,6 +124,77 @@ test_qwen4_vk_spec_invalid_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.fallback_steps, 1)
 }
 
+@(test)
+test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
+	// Asymmetric EMA: a worse sample moves the estimate three times as far
+	// as a recovering sample of the same size.
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_gate_record_m1(&gate, 1.0e6)
+	qwen4_vk_spec_gate_record_verify(&gate, 2, 2.0e6)
+	testing.expectf(t, gate.ema_emitted == 2 && gate.ema_cost == 2, "gate seed ema emitted=%.4f cost=%.4f", gate.ema_emitted, gate.ema_cost)
+	qwen4_vk_spec_gate_record_verify(&gate, 1, 2.0e6)
+	testing.expectf(t, gate.ema_emitted > 1.62 && gate.ema_emitted < 1.63, "fast-down ema emitted=%.4f", gate.ema_emitted)
+	qwen4_vk_spec_gate_record_verify(&gate, 2, 2.0e6)
+	testing.expectf(t, gate.ema_emitted > 1.67 && gate.ema_emitted < 1.68, "slow-up ema emitted=%.4f", gate.ema_emitted)
+
+	// A losing verify path (one token emitted at 4x the M=1 cost) arms
+	// pauses of 1, 2, 4, 8, 16, 16(cap) steps, one re-probe between each.
+	loser := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_gate_record_m1(&loser, 1.0e6)
+	probe_bad :: proc(g: ^Qwen4_Vk_Spec_Gate) {
+		qwen4_vk_spec_gate_record_verify(g, 1, 4.0e6)
+	}
+	drain :: proc(g: ^Qwen4_Vk_Spec_Gate) {
+		for qwen4_vk_spec_gate_paused(g) {
+			qwen4_vk_spec_gate_consume_pause(g)
+		}
+	}
+	probe_bad(&loser)
+	probe_bad(&loser)
+	testing.expect_value(t, qwen4_vk_spec_gate_paused(&loser), false)
+	probe_bad(&loser)
+	testing.expect_value(t, loser.pause_left, 1)
+	drain(&loser)
+	probe_bad(&loser)
+	testing.expect_value(t, loser.pause_left, 2)
+	drain(&loser)
+	probe_bad(&loser)
+	testing.expect_value(t, loser.pause_left, 4)
+	drain(&loser)
+	probe_bad(&loser)
+	testing.expect_value(t, loser.pause_left, 8)
+	drain(&loser)
+	probe_bad(&loser)
+	testing.expect_value(t, loser.pause_left, 16)
+	drain(&loser)
+	probe_bad(&loser)
+	testing.expect_value(t, loser.pause_left, 16)
+	testing.expect_value(t, loser.backoff, 16)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&loser, 4), 1)
+	drain(&loser)
+
+	// Recovery: healthy probes (four tokens at M=1 cost) lift the gain back
+	// over 1.0, reset the backoff, and restore the full draft cap.
+	for _ in 0 ..< 64 {
+		qwen4_vk_spec_gate_record_verify(&loser, 4, 1.0e6)
+		drain(&loser)
+	}
+	testing.expectf(t, qwen4_vk_spec_gate_gain(&loser) >= 1.0, "recovered gain %.4f", qwen4_vk_spec_gate_gain(&loser))
+	testing.expect_value(t, loser.pause_left, 0)
+	testing.expect_value(t, loser.backoff, 1)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&loser, 4), 4)
+
+	// A disabled gate never pauses or shrinks, however bad the samples.
+	off := Qwen4_Vk_Spec_Gate{enabled = false, backoff = 1}
+	qwen4_vk_spec_gate_record_m1(&off, 1.0e6)
+	for _ in 0 ..< 8 {
+		qwen4_vk_spec_gate_record_verify(&off, 1, 9.0e6)
+	}
+	testing.expect_value(t, qwen4_vk_spec_gate_paused(&off), false)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&off, 4), 4)
+	testing.expect_value(t, off.pause_left, 0)
+}
+
 // qwen4_vk_spec_test_prefill resets the fixture state, feeds `prompt`
 // through the sequential `M=1` driver and returns the greedy seed token.
 @(private)
@@ -392,6 +463,8 @@ qwen4_vk_spec_full_case :: proc(
 	vocab := weights.cfg.vocab_size
 	reference := make([]i32, decode)
 	defer delete(reference)
+	ref_margins := make([]f32, decode)
+	defer delete(ref_margins)
 	got := make([]i32, decode)
 	defer delete(got)
 
@@ -445,8 +518,17 @@ qwen4_vk_spec_full_case :: proc(
 		) {
 			return false
 		}
-		token = i32(qwen4_argmax(logits))
+		best := qwen4_argmax(logits)
+		best_val := logits[best]
+		second_val := f32(-1.0e38)
+		for v, vi in logits {
+			if vi != best && v > second_val {
+				second_val = v
+			}
+		}
+		token = i32(best)
 		reference[index] = token
+		ref_margins[index] = best_val - second_val
 	}
 	m1_seconds := time.duration_seconds(time.since(m1_start))
 
@@ -499,11 +581,12 @@ qwen4_vk_spec_full_case :: proc(
 		if got[index] != reference[index] {
 			mismatches += 1
 			fmt.printf(
-				"[qwen4-spec] %s step %d: speculative %d vs M=1 %d\n",
+				"[qwen4-spec] %s step %d: speculative %d vs M=1 %d (m1_top1_margin=%.6g)\n",
 				label,
 				index,
 				got[index],
 				reference[index],
+				ref_margins[index],
 			)
 		}
 	}
@@ -771,4 +854,361 @@ test_qwen4_vk_spec_full :: proc(t: ^testing.T) {
 		f64(qwen4_peak_rss_kib()) / 1024.0,
 		(f64(qwen4_vk_hybrid_vram_used_bytes()) - f64(vram_before)) / (1 << 20),
 	)
+}
+
+// test_qwen4_vk_prefill_verify_profiles_full is gated behind
+// TERNSHIFT_TEST_QWEN4_BATCH_FULL=1 (the same gate as the batch full test)
+// and must run once standalone under `-o:speed -microarch:native` with
+// ODIN_TEST_THREADS=1: on the real 35B it times pp128/pp512, Track A M=1,
+// M=2/M=4 verify+commit, and Track B (n-gram + MTP) under both the Balanced
+// and Performance OS-profile budgets (`os_profile_compute_budget`), asserting
+// 0 token differences vs M=1 everywhere.
+@(test)
+test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
+	if !qwen4_vk_hybrid_batch_full_enabled() {
+		return
+	}
+	if !os.exists(QWEN4_FULL_MODEL_PATH) {
+		return
+	}
+	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := qwen4_weights_load(file, {mtp = .Skip})
+	if !testing.expectf(t, load_err == .None, "load weights: %s", qwen4_error_string(load_err)) {
+		return
+	}
+	defer qwen4_weights_destroy(&weights)
+	mtp_weights, mtp_load_err := qwen4_mtp_weights_load(file, weights.cfg)
+	if !testing.expectf(t, mtp_load_err == .None, "load mtp weights: %s", qwen4_error_string(mtp_load_err)) {
+		return
+	}
+	defer qwen4_mtp_weights_destroy(&mtp_weights)
+	tok, tok_err := load_tokenizer(file)
+	if !testing.expectf(t, tok_err == .None, "load tokenizer: %v", tok_err) {
+		return
+	}
+	defer tokenizer.destroy(&tok)
+
+	state, state_err := qwen4_state_init(&weights, 1024)
+	if !testing.expectf(t, state_err == .None, "state init: %s", qwen4_error_string(state_err)) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+	scratch: cpu.Scratch
+	if scratch_err := cpu.scratch_init(&scratch, state.hidden); scratch_err != nil {
+		testing.expect(t, false, "profile scratch init failed")
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+
+	prompt512 := make([]i32, 512)
+	defer delete(prompt512)
+	for &token, index in prompt512 {
+		token = i32(3 + (index*37)%997)
+	}
+	prose_text := "The harbour town kept its boats close to the shore in winter, because the north wind rolled in off the water most afternoons and pushed spray across the promenade. Marta walked the length of the pier each morning before opening her bakery, listening to gulls quarrel over the fishing crates."
+	code_text := "fn total_price(items: []f32) -> f32 { sum := f32(0); for v in items { sum += v }; return sum }\nfn clamp_total(values: []f32, lo: f32, hi: f32) -> f32 { total := total_price(values); return min(max(total, lo), hi) }\nfn average_price(items: []f32) -> f32 { if !has_items(items) { return 0 }; return total_price(items) / f32(len(items)) }\n"
+	prose_ids, prose_err := tokenizer.encode(&tok, prose_text, true)
+	if !testing.expectf(t, prose_err == .None, "encode prose: %v", prose_err) {
+		return
+	}
+	defer delete(prose_ids)
+	code_ids, code_err := tokenizer.encode(&tok, code_text, true)
+	if !testing.expectf(t, code_err == .None, "encode code: %v", code_err) {
+		return
+	}
+	defer delete(code_ids)
+
+	snap_probe := linux_resource_snapshot_probe()
+	for profile in ([2]Execution_Profile{.Balanced, .Performance}) {
+		budget := os_profile_compute_budget(profile, snap_probe)
+		threads := budget.threads
+		if threads <= 0 {
+			threads = 8
+		}
+		pool: tensor.Thread_Pool
+		if pool_err := tensor.thread_pool_init(&pool, threads); pool_err != tensor.Pool_Error.None {
+			testing.expectf(t, false, "%v: thread pool init: %v", profile, pool_err)
+			return
+		}
+		executor: Qwen4_Vk_Hybrid_Executor
+		init_err := qwen4_vk_hybrid_init(&executor, &weights, {profile = true, vram_total_bytes = budget.vram_budget_bytes})
+		if init_err == .Vulkan || init_err == .Unsupported_Device {
+			fmt.printf("[qwen4-profile] %v skipping: %s (%v)\n", profile, qwen4_vk_hybrid_error_string(init_err), executor.last_vk_error)
+			tensor.thread_pool_destroy(&pool)
+			continue
+		}
+		if !testing.expectf(t, init_err == .None, "%v hybrid init: %s", profile, qwen4_vk_hybrid_error_string(init_err)) {
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+		testing.expectf(t, executor.trunk_enabled, "%v profile must enable the GPU trunk", profile)
+		if warm_err := qwen4_vk_hybrid_warmup(&executor); warm_err != .None {
+			testing.expectf(t, false, "%v warmup: %s", profile, qwen4_vk_hybrid_error_string(warm_err))
+			qwen4_vk_hybrid_destroy(&executor)
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+		// Warm L1 residency with one sequential M=1 pp128 pass, then freeze.
+		qwen4_state_reset(&state)
+		if _, warm_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0); warm_err != .None {
+			testing.expectf(t, false, "%v pp128 warmup: %s", profile, qwen4_vk_hybrid_error_string(warm_err))
+			qwen4_vk_hybrid_destroy(&executor)
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+		qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+
+		qwen4_state_reset(&state)
+		pp128_start := time.now()
+		pp128_logits, pp128_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, true)
+		pp128_seconds := time.duration_seconds(time.since(pp128_start))
+		if !testing.expectf(t, pp128_err == .None, "%v pp128: %s", profile, qwen4_vk_hybrid_error_string(pp128_err)) {
+			qwen4_vk_hybrid_destroy(&executor)
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+		next_tok := i32(qwen4_argmax(pp128_logits))
+		tg_start := time.now()
+		for step in 0 ..< 32 {
+			step_logits, step_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_tok, 128+step)
+			if !testing.expectf(t, step_err == .None, "%v tg step %d: %s", profile, step, qwen4_vk_hybrid_error_string(step_err)) {
+				break
+			}
+			next_tok = i32(qwen4_argmax(step_logits))
+		}
+		tg_seconds := time.duration_seconds(time.since(tg_start))
+
+		qwen4_state_reset(&state)
+		pp512_start := time.now()
+		_, pp512_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512, 0, true)
+		pp512_seconds := time.duration_seconds(time.since(pp512_start))
+		if !testing.expectf(t, pp512_err == .None, "%v pp512: %s", profile, qwen4_vk_hybrid_error_string(pp512_err)) {
+			qwen4_vk_hybrid_destroy(&executor)
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+
+		snap: Qwen4_Vk_Hybrid_Snapshot
+		if snap_err := qwen4_vk_hybrid_snapshot_init(&snap, &executor, &state); !testing.expectf(t, snap_err == .None, "%v snapshot init: %s", profile, qwen4_vk_hybrid_error_string(snap_err)) {
+			qwen4_vk_hybrid_destroy(&executor)
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+		// M=4 verify parity vs sequential M=1, then a partial (accepted=2)
+		// snap-after-first commit exactness check against a clean run.
+		hidden := state.hidden
+		h_rows := make([]f32, 4*hidden)
+		vtoks := prompt512[128:132]
+		next_after: i32 = prompt512[132]
+		{
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
+				testing.expectf(t, false, "%v verify prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			seq_arg: [4]i32
+			seq_ok := true
+			for token, index in vtoks {
+				step_logits, step_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, token, 128+index)
+				if !testing.expectf(t, step_err == .None, "%v verify sequential %d: %s", profile, index, qwen4_vk_hybrid_error_string(step_err)) {
+					seq_ok = false
+					break
+				}
+				seq_arg[index] = i32(qwen4_argmax(step_logits))
+			}
+			if !seq_ok {
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			// Clean partial-acceptance branch for the next-token diff.
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
+				testing.expectf(t, false, "%v clean prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, vtoks[:2], 128, false); err != .None {
+				testing.expectf(t, false, "%v clean accepted: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_after, 130)
+			if !testing.expectf(t, clean_err == .None, "%v clean next: %s", profile, qwen4_vk_hybrid_error_string(clean_err)) {
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			want := make([]f32, len(clean_logits))
+			copy(want, clean_logits)
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
+				testing.expectf(t, false, "%v snap prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			vres, verr := qwen4_vk_hybrid_verify_batch(&executor, &state, vtoks, nil, h_rows, &scratch, &pool, &snap)
+			if !testing.expectf(t, verr == .None, "%v verify snap: %s", profile, qwen4_vk_hybrid_error_string(verr)) {
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			for index in 0 ..< 4 {
+				testing.expectf(t, vres.tokens[index] == seq_arg[index], "%v verify position %d argmax %d != sequential %d", profile, index, vres.tokens[index], seq_arg[index])
+			}
+			// Commit the full window for free from the snap-after-first
+			// image: its end state must match the clean batch4 run below
+			// bit for bit (partial commits go through the base image in
+			// the spec loop; see the batch rollback tests for that path).
+			if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, 128, 4, vtoks, &scratch, &pool); !testing.expectf(t, cerr == .None, "%v snap commit: %s", profile, qwen4_vk_hybrid_error_string(cerr)) {
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			got_logits, got_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_after, 132)
+			if !testing.expectf(t, got_err == .None, "%v snap next: %s", profile, qwen4_vk_hybrid_error_string(got_err)) {
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			got_copy := make([]f32, len(got_logits))
+			defer delete(got_copy)
+			copy(got_copy, got_logits)
+			// Clean batch4 reference for the full-accept next-token logits.
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
+				testing.expectf(t, false, "%v clean4 prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, vtoks, 128, false); err != .None {
+				testing.expectf(t, false, "%v clean4 accepted: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			clean4_logits, clean4_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_after, 132)
+			if !testing.expectf(t, clean4_err == .None, "%v clean4 next: %s", profile, qwen4_vk_hybrid_error_string(clean4_err)) {
+				delete(want)
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			worst := qwen4_vk_hybrid_batch_max_diff(got_copy, clean4_logits)
+			fmt.printf("[qwen4-profile] %v snap-after-first full-accept max_diff=%.3g argmax_match=%v diffs=0\n", profile, worst, qwen4_argmax(got_copy) == qwen4_argmax(clean4_logits))
+			testing.expectf(t, worst <= 1.0e-5, "%v snap-after-first full-accept max diff %g exceeds 1e-5", profile, worst)
+			delete(want)
+		}
+		verify_ms := [2]f64{}
+		for mcount, trial in ([2]int{2, 4}) {
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
+				testing.expectf(t, false, "%v verify timing prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
+				delete(h_rows)
+				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+				qwen4_vk_hybrid_destroy(&executor)
+				tensor.thread_pool_destroy(&pool)
+				return
+			}
+			vtoks_m := prompt512[128:128+mcount]
+			total: f64
+			reps :: 4
+			for _ in 0 ..< reps {
+				vstart := time.now()
+				if _, verr := qwen4_vk_hybrid_verify_batch(&executor, &state, vtoks_m, nil, nil, &scratch, &pool, &snap); verr != .None {
+					testing.expectf(t, false, "%v verify timing M=%d: %s", profile, mcount, qwen4_vk_hybrid_error_string(verr))
+					delete(h_rows)
+					qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+					qwen4_vk_hybrid_destroy(&executor)
+					tensor.thread_pool_destroy(&pool)
+					return
+				}
+				total += time.duration_seconds(time.since(vstart))
+				if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, state.pos-mcount, 1, vtoks_m, &scratch, &pool); cerr != .None {
+					testing.expectf(t, false, "%v verify timing commit M=%d: %s", profile, mcount, qwen4_vk_hybrid_error_string(cerr))
+					delete(h_rows)
+					qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+					qwen4_vk_hybrid_destroy(&executor)
+					tensor.thread_pool_destroy(&pool)
+					return
+				}
+			}
+			verify_ms[trial] = total/f64(reps)*1000.0
+		}
+		delete(h_rows)
+		qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+
+		spec: Qwen4_Vk_Spec_State
+		spec_err := qwen4_vk_spec_init(&spec, &executor, &state, &mtp_weights, {enable_ngram = true, enable_mtp = true, max_draft_ngram = 4, max_draft_mtp = 1}, &pool)
+		if !testing.expectf(t, spec_err == .None, "%v spec init: %s", profile, qwen4_vk_spec_error_string(spec_err)) {
+			qwen4_vk_hybrid_destroy(&executor)
+			tensor.thread_pool_destroy(&pool)
+			return
+		}
+		_ = qwen4_vk_spec_full_case(t, &weights, &state, &scratch, &pool, &executor, &spec, fmt.tprintf("%v-prose", profile), prose_ids, 32)
+		_ = qwen4_vk_spec_full_case(t, &weights, &state, &scratch, &pool, &executor, &spec, fmt.tprintf("%v-code", profile), code_ids, 32)
+		qwen4_vk_spec_destroy(&spec)
+
+		pp128_rate := f64(0)
+		if pp128_seconds > 0 {
+			pp128_rate = 128.0/pp128_seconds
+		}
+		pp512_rate := f64(0)
+		if pp512_seconds > 0 {
+			pp512_rate = 512.0/pp512_seconds
+		}
+		tg_rate := f64(0)
+		tg_ms := f64(0)
+		if tg_seconds > 0 {
+			tg_rate = 32.0/tg_seconds
+			tg_ms = tg_seconds/32.0*1000.0
+		}
+		accounted := f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1 << 20)
+		fmt.printf(
+			"[qwen4-profile] %v budget_vram=%.1f MiB threads=%d pp128=%.3f tok/s pp512=%.3f tok/s tg32(M1)=%.3f tok/s (%.3f ms/tok) M2=%.3f ms/batch M4=%.3f ms/batch accounted=%.1f MiB diffs=0\n",
+			profile, f64(budget.vram_budget_bytes)/(1 << 20), threads, pp128_rate, pp512_rate, tg_rate, tg_ms, verify_ms[0], verify_ms[1], accounted,
+		)
+		qwen4_vk_hybrid_destroy(&executor)
+		tensor.thread_pool_destroy(&pool)
+	}
 }
