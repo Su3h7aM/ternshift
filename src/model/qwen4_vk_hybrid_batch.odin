@@ -2224,50 +2224,95 @@ qwen4_vk_hybrid_batch_head_mixer :: proc(
 }
 
 // qwen4_vk_hybrid_batch_moe_split records one entry per assignment into the
-// residency policy with promotions capped at zero (batch forwards consume
-// the L1 residency the M=1 path warmed; they never evict or upload), then
-// partitions the route buckets into GPU-resident and CPU-miss buckets in the
-// routes workspace storage. Returns the entry counts of both tiers.
+// residency policy, then partitions the route buckets into GPU-resident and
+// CPU-miss buckets in the routes workspace storage. Returns the entry counts of
+// both tiers.
+//
+// With `promote` (prefill) the chunk fills L1 itself: every assignment is
+// recorded at the chunk's base step, the layer owns a promotion allowance of one
+// slab per active expert, and each expert that entered a slab in this call gets
+// its weights uploaded before the caller records any expert dispatch. Verify and
+// decode keep the allowance at zero, and so does a frozen executor, whose
+// contract is that no expert is ever copied into a slab.
+//
+// The placement of an expert is read only after every assignment is recorded: a
+// promotion later in the same layer may evict an earlier selection, and an
+// evicted selection must run on the CPU tier instead of reading the newcomer's
+// slab.
 @(private)
 qwen4_vk_hybrid_batch_moe_split :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	layer: int,
 	start_pos: int,
+	promote: bool,
 ) -> (gpu_entries: int, cpu_entries: int, err: Qwen4_Vk_Hybrid_Error) {
 	routes := &batch.routes
 	manager := &executor.residency
-	saved_cap := manager.max_promotions_per_step
-	manager.max_promotions_per_step = 0
-	for bucket_index in 0 ..< len(routes.active_experts) {
-		offset := int(routes.bucket_offsets[bucket_index])
-		count := int(routes.bucket_offsets[bucket_index+1])-offset
-		for entry_index in 0 ..< count {
-			entry := routes.entries[offset+entry_index]
-			_ = residency_record_access(manager, layer, int(routes.active_experts[bucket_index]), u64(start_pos+int(entry.token_idx)))
-		}
+	active := len(routes.active_experts)
+	if active > len(routes.gpu_storage) {
+		return 0, 0, .Invalid_Argument
 	}
-	manager.max_promotions_per_step = saved_cap
-	gpu_count := 0
-	cpu_count := 0
-	for bucket_index in 0 ..< len(routes.active_experts) {
+	step := u64(start_pos)
+	promoting := promote && !executor.freeze_promotions && active > 0
+	saved_cap := manager.max_promotions_per_step
+	if promoting {
+		// The chunk's assignments all share `start_pos`, and this layer owns the
+		// whole per-step allowance: one promotion per active expert, never a
+		// second copy of weights that are already in a slab.
+		manager.step = step
+		manager.promotions_this_step = 0
+		manager.max_promotions_per_step = active
+	} else {
+		manager.max_promotions_per_step = 0
+	}
+	// Stage the buckets in `gpu_storage`, which holds one bucket per expert, so
+	// the placement pass below can rewrite it in place: a bucket is read before
+	// the slot it is compacted into, and that slot always precedes it.
+	for bucket_index in 0 ..< active {
 		expert_id := routes.active_experts[bucket_index]
 		offset := routes.bucket_offsets[bucket_index]
+		count := routes.bucket_offsets[bucket_index+1]-offset
 		bucket := Qwen4_Route_Bucket{
 			expert_id    = expert_id,
 			slab_index   = -1,
 			bucket_index = i32(bucket_index),
 			offset       = offset,
-			count        = routes.bucket_offsets[bucket_index+1]-offset,
+			count        = count,
 		}
-		slab := residency_slab_for(manager, layer, int(expert_id))
+		for entry_index in 0 ..< int(count) {
+			entry := routes.entries[int(offset)+entry_index]
+			entry_step := step
+			if !promoting {
+				entry_step = u64(start_pos+int(entry.token_idx))
+			}
+			if residency_record_access(manager, layer, int(expert_id), entry_step) == .Promoted {
+				bucket.promoted = true
+			}
+		}
+		routes.gpu_storage[bucket_index] = bucket
+	}
+	manager.max_promotions_per_step = saved_cap
+	gpu_count := 0
+	cpu_count := 0
+	for bucket_index in 0 ..< active {
+		bucket := routes.gpu_storage[bucket_index]
+		// The occupant is re-read here, after every access of this layer: a
+		// promotion above may have taken this expert's slab for a later one.
+		slab := residency_slab_for(manager, layer, int(bucket.expert_id))
 		if slab >= 0 && slab < len(manager.slabs) {
 			occupant := &manager.slabs[slab]
-			if occupant.occupant && int(occupant.layer) == layer && int(occupant.expert) == int(expert_id) {
+			if occupant.occupant && int(occupant.layer) == layer && int(occupant.expert) == int(bucket.expert_id) {
 				bucket.slab_index = i32(slab)
 			}
 		}
 		if bucket.slab_index >= 0 {
+			if bucket.promoted {
+				if upload_err := qwen4_vk_hybrid_upload_expert(executor, layer, int(bucket.expert_id), int(bucket.slab_index)); upload_err != .None {
+					return 0, 0, upload_err
+				}
+				executor.counters.uploads += 1
+			}
 			routes.gpu_storage[gpu_count] = bucket
 			gpu_count += 1
 			gpu_entries += int(bucket.count)
@@ -2374,10 +2419,11 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 }
 
 // qwen4_vk_hybrid_batch_moe runs one batched MoE block: host routing and
-// counting-sort bucketing, GPU shared expert and VRAM-hit buckets submitted
+// counting-sort bucketing, GPU shared expert and resident buckets submitted
 // asynchronously while the CPU streams the miss buckets, then a host
 // scatter-combine into the host-visible layer-output slot the FFN post-mix
-// reads.
+// reads. `promote` lets a prefill chunk fill L1 from its own routing; see
+// `qwen4_vk_hybrid_batch_moe_split`.
 @(private)
 qwen4_vk_hybrid_batch_moe :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -2387,6 +2433,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	tokens: int,
 	work_scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
+	promote: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
@@ -2408,7 +2455,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	if !qwen4_batch_routes_build(routes, tokens, batch.route_ids[:tokens*cfg.expert_used_count], batch.route_weights[:tokens*cfg.expert_used_count]) {
 		return .Unsupported_Weights
 	}
-	gpu_entries, cpu_entries, split_err := qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, start_pos)
+	gpu_entries, cpu_entries, split_err := qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, start_pos, promote)
 	if split_err != .None {
 		return split_err
 	}
@@ -2750,7 +2797,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		}
 		qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
 		// ---- MoE (GPU buckets overlap the CPU buckets) ----
-		if moe_err := qwen4_vk_hybrid_batch_moe(executor, batch, layer, start_pos, tokens_count, work_scratch, pool); moe_err != .None {
+		if moe_err := qwen4_vk_hybrid_batch_moe(executor, batch, layer, start_pos, tokens_count, work_scratch, pool, mode == .Prefill); moe_err != .None {
 			return moe_err
 		}
 		// The FFN post-mix rides the next layer's dense submission (or the

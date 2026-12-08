@@ -29,12 +29,16 @@ Qwen4_Route_Entry :: struct {
 // after a residency split. `offset` and `count` slice the workspace entries,
 // `bucket_index` is the expert's position in `active_experts`, and
 // `slab_index` is the VRAM slab the expert occupies, or -1 for a CPU bucket.
+// `promoted` marks a bucket whose expert entered `slab_index` during this step,
+// so its slab still holds the previous occupant's bytes until the weights are
+// uploaded.
 Qwen4_Route_Bucket :: struct {
-	expert_id:   i32,
-	slab_index:  i32,
+	expert_id:    i32,
+	slab_index:   i32,
 	bucket_index: i32,
-	offset:      i32,
-	count:       i32,
+	offset:       i32,
+	count:        i32,
+	promoted:     bool,
 }
 
 // Qwen4_Batch_Routes is the pre-allocated MoE routing workspace of one batched

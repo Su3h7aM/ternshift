@@ -7,6 +7,7 @@ package model
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:os"
 import "core:testing"
 import "core:time"
@@ -278,6 +279,76 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 	testing.expect_value(t, fx.state.pos, 8)
 }
 
+// test_qwen4_vk_hybrid_batch_prefill_promotes_resident checks that a prefill
+// chunk fills L1 from its own routing: a cold executor must promote its active
+// experts, upload exactly those it promoted, and then run them on the GPU
+// without changing a byte of the output.
+@(test)
+test_qwen4_vk_hybrid_batch_prefill_promotes_resident :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+	vocab := fx.weights.cfg.vocab_size
+	prompt := [12]i32{1, 2, 3, 5, 8, 13, 21, 34, 55, 4, 7, 11}
+
+	// Reference: the M=1 driver promotes and uploads the prompt's experts
+	// through `qwen4_vk_hybrid_plan_routes`, then the batched prefill runs on
+	// that placement, the path batch forwards took before resident prefill.
+	reference: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &reference) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&reference)
+	reference.residency.promote_min_hits = 1
+	qwen4_state_reset(&fx.state)
+	if _, warm_err := qwen4_vk_hybrid_forward_tokens(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &reference, prompt[:], 0); !testing.expectf(t, warm_err == .None, "warmup: %s", qwen4_vk_hybrid_error_string(warm_err)) {
+		return
+	}
+	qwen4_state_reset(&fx.state)
+	reference_logits, reference_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &reference, prompt[:], 0, true)
+	if !testing.expectf(t, reference_err == .None, "reference prefill: %s", qwen4_vk_hybrid_error_string(reference_err)) {
+		return
+	}
+	reference_stats := qwen4_vk_hybrid_stats(&reference)
+	want := make([]f32, vocab)
+	defer delete(want)
+	copy(want, reference_logits)
+
+	// Promoted path: a cold executor has every slab empty, so the chunk has to
+	// promote its own hot experts and upload them before the expert submission
+	// reads the slabs.
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	executor.residency.promote_min_hits = 1
+	qwen4_state_reset(&fx.state)
+	counters_before := qwen4_vk_hybrid_counters(&executor)
+	stats_before := qwen4_vk_hybrid_stats(&executor)
+	output, prefill_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, true)
+	if !testing.expectf(t, prefill_err == .None, "prefill: %s", qwen4_vk_hybrid_error_string(prefill_err)) {
+		return
+	}
+	counters := qwen4_vk_hybrid_counters(&executor)
+	stats := qwen4_vk_hybrid_stats(&executor)
+	gpu_experts := int(counters.gpu_experts-counters_before.gpu_experts)
+	promotions := int(stats.promotions-stats_before.promotions)
+	uploads := int(counters.uploads-counters_before.uploads)
+	testing.expectf(t, gpu_experts > 0, "prefill must run resident experts on the GPU")
+	testing.expectf(t, promotions > 0, "a cold prefill chunk must promote its hot experts")
+	testing.expectf(t, uploads == promotions, "uploads %d do not match %d promotions", uploads, promotions)
+	// With enough slabs for every expert the two runs dispatch the same GPU
+	// work, so the outputs must agree byte for byte; a missing or stale upload
+	// would read the evicted occupant's weights here instead.
+	testing.expect_value(t, stats.used_slabs, all_experts)
+	testing.expect_value(t, reference_stats.used_slabs, all_experts)
+	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(output)), 0)
+}
+
 @test
 test_qwen4_vk_hybrid_batch_rollback_exact :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
@@ -512,8 +583,8 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 		}
 		// One sequential warmup pass first: it promotes the prompt's hot
 		// experts into L1, so the batched parity below starts from the
-		// residency the M=1 driver itself reaches on this prompt (batch
-		// routing never promotes; see qwen4_vk_hybrid_batch_moe_split).
+		// residency the M=1 driver itself reaches on this prompt (a prefill
+		// chunk also promotes, see qwen4_vk_hybrid_batch_moe_split).
 		qwen4_state_reset(&state)
 		if _, warm_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, tokens, 0); !testing.expectf(t, warm_err == .None, "%s warmup: %s", fixture.name, qwen4_vk_hybrid_error_string(warm_err)) {
 			delete(tokens)
