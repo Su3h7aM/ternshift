@@ -557,6 +557,14 @@ test_lfm3_vk_gemv_m_bench :: proc(t: ^testing.T) {
 		if !single_ok {
 			return
 		}
+		two, two_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 2, GEMV_M_BENCH_DISPATCHES)
+		if !two_ok {
+			return
+		}
+		three, three_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 3, GEMV_M_BENCH_DISPATCHES)
+		if !three_ok {
+			return
+		}
 		four, four_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 4, GEMV_M_BENCH_DISPATCHES)
 		if !four_ok {
 			return
@@ -565,6 +573,16 @@ test_lfm3_vk_gemv_m_bench :: proc(t: ^testing.T) {
 		if !five_ok {
 			return
 		}
+		fmt.printfln(
+			"GEMV M %dx%d us: M=1 %.2f | M=2 %.2f | M=3 %.2f | M=4 %.2f | M=5 %.2f",
+			shape.n,
+			shape.k,
+			single * 1e3,
+			two * 1e3,
+			three * 1e3,
+			four * 1e3,
+			five * 1e3,
+		)
 		ratio_four := four / math.max(single, 1e-9)
 		ratio_five := five / math.max(single, 1e-9)
 		fmt.printfln(
