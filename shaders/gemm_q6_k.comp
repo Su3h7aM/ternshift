@@ -1,0 +1,151 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+
+// Tiled Q6_K matrix-matrix product for Wave64 GCN (Polaris10):
+//   Y[t, n] = sum_k X[t, k] * W[n, k]^T
+//
+// Prefill re-reads every weight row once per token if it runs the GEMV path, so
+// this kernel keeps a weight block in flight for a whole tile of tokens: lane
+// `l` owns weight row `64 * WorkGroupID.x + l` and holds TOKENS_PER_TILE
+// accumulators for that row. Each superblock is dequantized once and multiplied
+// against every token in the tile.
+//
+// Every lane reads the same activation vector for a given unit (all lanes walk
+// the same k order), so the activation stream is a wave-uniform load: one
+// transaction per wave instead of one per lane.
+//
+// The tile has no tail path: callers allocate X and Y with TOKENS_PER_TILE - 1
+// rows of slack past the live tokens, so the shader always processes a full
+// tile and rows past `n_tokens` write into padding.
+//
+// Layout and arithmetic mirror gemv_q6_k.comp exactly, one superblock at a time.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uint words[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint n_tokens;
+	uint reserved;
+} params;
+
+#define Q6K_BLOCK_BYTES 210u
+#define TOKENS_PER_TILE 8
+
+// Reads the four bytes at 4 * `word` + `shift` / 8. `shift` is the lane's
+// constant sub-word offset (0 or 16 bits) because block starts are only 2-byte
+// aligned.
+uint funnel_word(uint word, uint shift) {
+	uint low = weight_data.words[word];
+	uint high = weight_data.words[word + 1u];
+	return (low >> shift) | ((shift == 0u) ? 0u : (high << 16u));
+}
+
+// Four 6-bit magnitudes from the low nibble plane and four from the high nibble
+// plane of one ql word, with the matching 2-bit qh plane folded in.
+#define Q6K_DOT(qlword, qhword, xlow, xhigh, accumulator)                     \
+	{                                                                        \
+		const uint bits_low = (qlword);                                      \
+		const uint bits_high = (qhword);                                     \
+		const uint low = (bits_low & 0x0f0f0f0fu)                            \
+			| (((bits_high >> shift_low) & 0x03030303u) << 4u);                \
+		const uint high = (((bits_low >> 4u) & 0x0f0f0f0fu)                   \
+			| (((bits_high >> shift_high) & 0x03030303u) << 4u));              \
+		const vec4 q_low = vec4(float(low & 0xffu),                          \
+			float((low >> 8u) & 0xffu), float((low >> 16u) & 0xffu),         \
+			float(low >> 24u));                                              \
+		const vec4 q_high = vec4(float(high & 0xffu),                         \
+			float((high >> 8u) & 0xffu), float((high >> 16u) & 0xffu),       \
+			float(high >> 24u));                                             \
+		(accumulator) = fma(fma(vec4(scale_low), q_low, vec4(nbias_low)),    \
+			xlow, (accumulator));                                            \
+		(accumulator) = fma(fma(vec4(scale_high), q_high, vec4(nbias_high)), \
+			xhigh, (accumulator));                                           \
+	}
+
+void main() {
+	const uint lane = gl_LocalInvocationID.x;
+	const uint row = gl_WorkGroupID.x * 64u + lane;
+	const uint first_token = gl_WorkGroupID.y * TOKENS_PER_TILE;
+
+	const uint row_index = min(row, params.n - 1u);
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+	const uint token_stride = params.k >> 2u;
+	const uint row_block = row_index * blocks_per_row;
+
+	// One vec4 per token: the four components are four independent partial
+	// sums, exactly like the GEMV accumulator.
+	vec4 acc[TOKENS_PER_TILE];
+	[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
+		acc[t] = vec4(0.0);
+	}
+
+	for (uint unit = 0u; unit < units_per_row; ++unit) {
+		const uint block = unit >> 3u;
+		const uint vec_in_block = unit & 7u;
+		const uint half_index = vec_in_block >> 2u;
+		const uint quarter = vec_in_block & 3u;
+		// elements of this unit start at block * 256 + half * 128 + 16 * quarter
+		const uint xbase = block * 64u + half_index * 32u + quarter * 4u;
+		const uint shift_low = (quarter >> 1u) * 2u;
+		const uint shift_high = shift_low + 4u;
+
+		const uint block_byte = (row_block + block) * Q6K_BLOCK_BYTES;
+		const uint shift = (block_byte & 3u) * 8u;
+		const uint ql_word = (block_byte + vec_in_block * 16u) >> 2u;
+		const uint qh_word = (block_byte + 128u + half_index * 32u + (quarter & 1u) * 16u) >> 2u;
+		const uint scale_word = (block_byte + 192u + half_index * 8u) >> 2u;
+		const uint d_word = (block_byte + 208u) >> 2u;
+
+		const float d = unpackHalf2x16((weight_data.words[d_word] >> shift) & 0xffffu).x;
+		const uint scale_bits_low = (funnel_word(scale_word, shift) >> (quarter * 8u)) & 0xffu;
+		const uint scale_bits_high = (funnel_word(scale_word + 1u, shift) >> (quarter * 8u)) & 0xffu;
+		const float scale_low = d * float(int(scale_bits_low << 24u) >> 24);
+		const float scale_high = d * float(int(scale_bits_high << 24u) >> 24);
+		const float nbias_low = -32.0 * scale_low;
+		const float nbias_high = -32.0 * scale_high;
+
+		const uint ql0 = funnel_word(ql_word + 0u, shift);
+		const uint ql1 = funnel_word(ql_word + 1u, shift);
+		const uint ql2 = funnel_word(ql_word + 2u, shift);
+		const uint ql3 = funnel_word(ql_word + 3u, shift);
+		const uint qh0 = funnel_word(qh_word + 0u, shift);
+		const uint qh1 = funnel_word(qh_word + 1u, shift);
+		const uint qh2 = funnel_word(qh_word + 2u, shift);
+		const uint qh3 = funnel_word(qh_word + 3u, shift);
+
+		[[unroll]] for (int ti = 0; ti < TOKENS_PER_TILE; ++ti) {
+			const uint xrow = (first_token + uint(ti)) * token_stride + xbase;
+			vec4 x_low[4];
+			vec4 x_high[4];
+			[[unroll]] for (int di = 0; di < 4; ++di) {
+				x_low[di] = activations.values[xrow + uint(di)];
+				x_high[di] = activations.values[xrow + 16u + uint(di)];
+			}
+			Q6K_DOT(ql0, qh0, x_low[0], x_high[0], acc[ti])
+			Q6K_DOT(ql1, qh1, x_low[1], x_high[1], acc[ti])
+			Q6K_DOT(ql2, qh2, x_low[2], x_high[2], acc[ti])
+			Q6K_DOT(ql3, qh3, x_low[3], x_high[3], acc[ti])
+		}
+	}
+
+	if (row < params.n) {
+		[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
+			output_data.values[(first_token + uint(t)) * params.n + row] =
+				acc[t].x + acc[t].y + acc[t].z + acc[t].w;
+		}
+	}
+}
