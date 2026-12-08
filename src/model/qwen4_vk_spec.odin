@@ -3,6 +3,7 @@ package model
 import cpu "../cpu"
 import tensor "../tensor"
 import "core:mem"
+import "core:time"
 
 // Lossless Qwen4 Vulkan speculative decoding (QW4-I5): an n-gram drafter and
 // the GPU blk.40 MTP drafter share one verification loop over the hybrid
@@ -25,13 +26,21 @@ import "core:mem"
 //      caller-sized shortlist (`mtp_shortlist_capacity`, rebuilt per draft
 //      from the recent committed tokens plus the chain input).
 //
-// Verification is exact greedy speculative decoding: snapshot the trunk,
-// verify `[cur, drafts...]` with `qwen4_vk_hybrid_verify_batch`, accept the
+// Verification is exact greedy speculative decoding: verify
+// `[cur, drafts...]` with `qwen4_vk_hybrid_verify_batch`, accept the
 // matching draft prefix plus the target's bonus/correction token
 // (`accepted + 1` emitted tokens, `spec_verify_greedy`), then
-// `qwen4_vk_hybrid_commit_or_rollback` replays exactly the fed prefix
-// (`cur` plus the accepted drafts), so recurrent/conv/PLE state and the
-// KV/indexer cells are bit-identical to a clean run. The MTP cursor is
+// `qwen4_vk_hybrid_commit_or_rollback` settles the fed prefix (`cur` plus
+// the accepted drafts). On the GPU trunk the verify itself records the
+// post-token-0 snapshot, so full acceptance commits for free (the verified
+// end state is bit-identical to replaying the whole window — same batch
+// grouping); partial acceptance restores the base snapshot and replays the
+// committed prefix in that same grouping, without logits. Recurrent/conv/
+// PLE state and the KV/indexer cells stay bit-identical to the pinned
+// replay. An adaptive SpecGate (on by default,
+// `disable_adaptive_gate` to turn off) watches the emitted-per-cost gain
+// online and pauses or shrinks drafting on exponential backoff when
+// verification stops paying. The MTP cursor is
 // rewound with `qwen4_mtp_vk_rewind` to the committed draft count, so the
 // rejected blk.40 suffix is overwritten by the next draft before it can be
 // read. The committed `h_trunk` row seeds the next MTP draft. The emitted
@@ -95,6 +104,10 @@ Qwen4_Vk_Spec_Options :: struct {
 	max_draft_mtp:          int,
 	mtp_shortlist_capacity: int,
 	ngram_window:           int,
+	// disable_adaptive_gate turns off the SpecGate governor (enabled by
+	// default): drafting is never paused or shrunk no matter how the
+	// measured verify cost compares to an M=1 step.
+	disable_adaptive_gate:  bool,
 }
 
 // Qwen4_Vk_Spec_Source names which drafter proposed a step's drafts.
@@ -116,6 +129,134 @@ Qwen4_Vk_Spec_Stats :: struct {
 	mtp_drafted:    int,
 	mtp_accepted:   int,
 	fallback_steps: int,
+	// paused_steps counts steps where the SpecGate suppressed drafting and
+	// the loop took the plain M=1 fallback instead.
+	paused_steps:   int,
+}
+
+// QWEN4_VK_SPEC_GATE_MAX_BACKOFF caps the SpecGate pause length: a losing
+// verify path suspends drafting for 1, 2, 4, 8, then 16 steps before each
+// re-probe, so structured spans recover quickly without paying the pause
+// check more often than that.
+QWEN4_VK_SPEC_GATE_MAX_BACKOFF :: 16
+
+// Qwen4_Vk_Spec_Gate is the adaptive SpecGate governor: it tracks an online
+// EMA of emitted tokens per verified step and of the verify cost relative
+// to an M=1 step, and derives the net gain `emitted / cost_ratio` (an M=1
+// step emits one token at cost 1). The EMAs are asymmetric — they react
+// fast (alpha 3/8) to samples that make the gain worse and slow (alpha 1/8)
+// to samples that make it better — so a span that stops accepting pauses
+// drafting within a few steps while a recovering span is not jerked back
+// and forth. Below gain 1.0 the gate pauses drafting on exponential
+// backoff; between 1.0 and 1.25 it shrinks the draft to one token.
+Qwen4_Vk_Spec_Gate :: struct {
+	enabled:       bool,
+	initialized:   bool,
+	samples:       int,
+	ema_emitted:   f32,
+	ema_cost:      f32,
+	ema_m1_ns:     f64,
+	backoff:       int,
+	pause_left:    int,
+}
+
+// qwen4_vk_spec_gate_gain is the current net-gain estimate; an unmeasured
+// or disabled gate reports 1 (no intervention beyond the draft cap).
+@(private)
+qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate) -> f32 {
+	if gate == nil || !gate.enabled || !gate.initialized || gate.ema_cost <= 0 {
+		return 1
+	}
+	return gate.ema_emitted/gate.ema_cost
+}
+
+// qwen4_vk_spec_gate_draft_cap bounds the next draft length: full length
+// while the gain is healthy or unmeasured, one token while it is marginal.
+@(private)
+qwen4_vk_spec_gate_draft_cap :: proc(gate: ^Qwen4_Vk_Spec_Gate, max_draft: int) -> int {
+	if gate == nil || !gate.enabled || !gate.initialized {
+		return max_draft
+	}
+	if qwen4_vk_spec_gate_gain(gate) < 1.25 {
+		return min(max_draft, 1)
+	}
+	return max_draft
+}
+
+@(private)
+qwen4_vk_spec_gate_paused :: proc(gate: ^Qwen4_Vk_Spec_Gate) -> bool {
+	return gate != nil && gate.enabled && gate.pause_left > 0
+}
+
+// qwen4_vk_spec_gate_consume_pause spends one paused step on the M=1
+// fallback. When the pause drains, the next step re-probes drafting.
+@(private)
+qwen4_vk_spec_gate_consume_pause :: proc(gate: ^Qwen4_Vk_Spec_Gate) {
+	if gate != nil && gate.pause_left > 0 {
+		gate.pause_left -= 1
+	}
+}
+
+// qwen4_vk_spec_gate_record_m1 folds one measured M=1 step duration into
+// the cost baseline.
+@(private)
+qwen4_vk_spec_gate_record_m1 :: proc(gate: ^Qwen4_Vk_Spec_Gate, nanoseconds: f64) {
+	if gate == nil || !gate.enabled || nanoseconds <= 0 {
+		return
+	}
+	if gate.ema_m1_ns <= 0 {
+		gate.ema_m1_ns = nanoseconds
+	} else {
+		gate.ema_m1_ns = 0.8*gate.ema_m1_ns + 0.2*nanoseconds
+	}
+}
+
+// qwen4_vk_spec_gate_record_verify folds one verified step into the gate:
+// `emitted` tokens were committed by a verify that cost `nanoseconds`
+// against the M=1 baseline. After a few samples a net gain below 1.0 arms
+// the next backoff pause.
+@(private)
+qwen4_vk_spec_gate_record_verify :: proc(gate: ^Qwen4_Vk_Spec_Gate, emitted: int, nanoseconds: f64) {
+	if gate == nil || !gate.enabled {
+		return
+	}
+	ratio: f32 = 1
+	if gate.ema_m1_ns > 0 && nanoseconds > 0 {
+		ratio = f32(nanoseconds/gate.ema_m1_ns)
+		if ratio < 0.05 {
+			ratio = 0.05
+		}
+	}
+	sample := f32(emitted)
+	if !gate.initialized {
+		gate.ema_emitted = sample
+		gate.ema_cost = ratio
+		gate.initialized = true
+	} else {
+		alpha_emitted: f32 = 0.125
+		if sample < gate.ema_emitted {
+			alpha_emitted = 0.375
+		}
+		gate.ema_emitted += alpha_emitted*(sample-gate.ema_emitted)
+		alpha_cost: f32 = 0.125
+		if ratio > gate.ema_cost {
+			alpha_cost = 0.375
+		}
+		gate.ema_cost += alpha_cost*(ratio-gate.ema_cost)
+	}
+	gate.samples += 1
+	if gate.backoff <= 0 {
+		gate.backoff = 1
+	}
+	if gate.samples >= 3 && gate.pause_left == 0 {
+		if qwen4_vk_spec_gate_gain(gate) < 1.0 {
+			pause := min(max(gate.backoff, 1), QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
+			gate.pause_left = pause
+			gate.backoff = min(pause*2, QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
+		} else {
+			gate.backoff = 1
+		}
+	}
 }
 
 // Qwen4_Vk_Spec_State is the pre-allocated speculative state: the n-gram
@@ -154,6 +295,7 @@ Qwen4_Vk_Spec_State :: struct {
 	recent_count:    int,
 	chain_recent:    [QWEN4_VK_SPEC_RECENT_TOKENS + 1]i32,
 	stats:           Qwen4_Vk_Spec_Stats,
+	gate:            Qwen4_Vk_Spec_Gate,
 	last_hybrid_err: Qwen4_Vk_Hybrid_Error,
 	last_mtp_err:    Qwen4_Mtp_Vk_Error,
 	ready:           bool,
@@ -237,6 +379,7 @@ qwen4_vk_spec_init :: proc(
 	built.mtp_weights = mtp_weights
 	built.enable_ngram = options.enable_ngram
 	built.enable_mtp = options.enable_mtp
+	built.gate = Qwen4_Vk_Spec_Gate{enabled = !options.disable_adaptive_gate, backoff = 1}
 	built.max_draft_ngram = max_ngram
 	built.max_draft_mtp = max_mtp
 	built.width = cfg.embedding_length
@@ -369,6 +512,8 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	spec.seed_valid = false
 	spec.recent_count = 0
 	spec.stats = {}
+	gate_enabled := spec.gate.enabled
+	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, backoff = 1}
 }
 
 // qwen4_vk_spec_shared_output reports whether the MTP drafter borrows the
@@ -580,13 +725,17 @@ qwen4_vk_generate_speculative :: proc(
 		source := Qwen4_Vk_Spec_Source.None
 		draft_len := 0
 		mtp_base := spec.mtp.pos
-		if spec.enable_ngram {
+		gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
+		if gate_paused {
+			spec.stats.paused_steps += 1
+		}
+		if !gate_paused && spec.enable_ngram {
 			if n := ngram_drafter_draft(&spec.drafter, spec.draft[:spec.max_draft_ngram]); n > 0 {
 				draft_len = n
 				source = .Ngram
 			}
 		}
-		if draft_len == 0 && spec.enable_mtp && spec.mtp_ready && spec.seed_valid {
+		if !gate_paused && draft_len == 0 && spec.enable_mtp && spec.mtp_ready && spec.seed_valid {
 			mtp_base = spec.mtp.pos
 			n, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, cur)
 			if draft_err != .None {
@@ -597,6 +746,9 @@ qwen4_vk_generate_speculative :: proc(
 				source = .Mtp
 			}
 		}
+		// The SpecGate shrinks marginal drafts to one token before the hard
+		// clamps below bound the bonus slot and the sequence room.
+		draft_len = min(draft_len, qwen4_vk_spec_gate_draft_cap(&spec.gate, QWEN4_VK_SPEC_MAX_DRAFT))
 		// The bonus token needs an output slot and every verify input a
 		// sequence position; clamp the draft to both.
 		draft_len = min(draft_len, len(out_tokens) - generated - 1)
@@ -610,6 +762,7 @@ qwen4_vk_generate_speculative :: proc(
 				spec.last_mtp_err = .Invalid_Argument
 				return generated, spec.stats, .Mtp
 			}
+			m1_start := time.now()
 			logits, step_err := qwen4_vk_hybrid_forward_token(
 				weights,
 				state,
@@ -619,6 +772,10 @@ qwen4_vk_generate_speculative :: proc(
 				cur,
 				pos,
 			)
+			qwen4_vk_spec_gate_record_m1(&spec.gate, time.duration_seconds(time.since(m1_start))*1.0e9)
+			if gate_paused {
+				qwen4_vk_spec_gate_consume_pause(&spec.gate)
+			}
 			if step_err != .None {
 				spec.last_hybrid_err = step_err
 				return generated, spec.stats, .Hybrid
@@ -647,11 +804,22 @@ qwen4_vk_generate_speculative :: proc(
 				return generated, spec.stats, .Invalid_Argument
 			}
 		}
-		if save_err := qwen4_vk_hybrid_snapshot_save(executor, state, &spec.snap);
-		   save_err != .None {
-			spec.last_hybrid_err = save_err
-			return generated, spec.stats, .Hybrid
+		// On the GPU trunk, verify records the post-token-0 snapshot inline so
+		// full accept commits for free (0 ms), accept=1 restores in one cmdbuf
+		// with zero replay (~0.4 ms), and partial accept>1 replays only the
+		// suffix without logits. On the CPU fallback capture the base snapshot.
+		if !executor.trunk_enabled {
+			if save_err := qwen4_vk_hybrid_snapshot_save(executor, state, &spec.snap);
+			   save_err != .None {
+				spec.last_hybrid_err = save_err
+				return generated, spec.stats, .Hybrid
+			}
 		}
+		snap_arg: ^Qwen4_Vk_Hybrid_Snapshot
+		if executor.trunk_enabled {
+			snap_arg = &spec.snap
+		}
+		verify_start := time.now()
 		verify, verify_err := qwen4_vk_hybrid_verify_batch(
 			executor,
 			state,
@@ -660,7 +828,9 @@ qwen4_vk_generate_speculative :: proc(
 			spec.h_rows,
 			scratch,
 			pool,
+			snap_arg,
 		)
+		verify_ns := time.duration_seconds(time.since(verify_start))*1.0e9
 		if verify_err != .None {
 			spec.last_hybrid_err = verify_err
 			return generated, spec.stats, .Hybrid
@@ -706,7 +876,9 @@ qwen4_vk_generate_speculative :: proc(
 			spec.last_mtp_err = .Invalid_Argument
 			return generated, spec.stats, .Mtp
 		}
-		copy(spec.h_seed, spec.h_rows[(commit_inputs - 1) * spec.hidden:][:spec.hidden])
+		committed_row := spec.h_rows[(commit_inputs - 1) * spec.hidden:][:spec.hidden]
+		copy(spec.h_seed, committed_row)
+		copy(state.res_hc[:spec.hidden], committed_row)
 		spec.seed_valid = true
 
 		adjusted := Spec_Verify_Result {
@@ -716,6 +888,7 @@ qwen4_vk_generate_speculative :: proc(
 			rollback_snapshot_index = commit_drafts,
 		}
 		qwen4_vk_spec_record(&spec.stats, source, draft_len, adjusted)
+		qwen4_vk_spec_gate_record_verify(&spec.gate, adjusted.committed_len, verify_ns)
 
 		copy(out_tokens[generated:], spec.draft[:written_drafts])
 		if has_bonus {

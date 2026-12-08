@@ -46,11 +46,12 @@ import vk "../vk"
 // `QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES`, keeping the default auto budget
 // under 4,750 MiB accounted.
 
-QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 128
+QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
 
-// QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS is the prefill chunk: `pp128` is one
-// chunk, `pp512` is four.
-QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 128
+// QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS is the prefill chunk: `pp128` and
+// `pp512` are each one chunk, so routed experts stream once per prefill
+// instead of once per 128-token slice.
+QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 512
 
 // QWEN4_VK_HYBRID_BATCH_MAX_VERIFY is the largest speculative window.
 QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
@@ -60,8 +61,13 @@ QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
 QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK :: 5
 
 // QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES is layout space held back from the slab
-// pool for batch scratch and one snapshot (~135 MiB measured at the observed
-// geometry: ~63 MiB recurrent snapshot plus ~70 MiB of token-major buffers).
+// pool for batch scratch and one snapshot (~63 MiB recurrent snapshot plus
+// the token-major buffers). The 512-token buffers stay inside this reserve
+// by aliasing phase-disjoint device buffers onto shared allocations (see
+// `qwen4_vk_hybrid_batch_alloc_buffers`): PLE scratch rides the pre-mix
+// scratch, the QSA pack/attention rows ride the recurrent-only GDN buffers
+// (a layer is never both kinds), and the MoE gate/up/swizzle rows ride each
+// other in submission order.
 QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES :: u64(192) << 20
 
 @(private)
@@ -79,6 +85,22 @@ Qwen4_Vk_Hybrid_Batch_Gemm_Params16 :: struct #packed {
 	reserved: u32,
 }
 
+// Qwen4_Vk_Hybrid_Batch_Gemv_M_Params mirrors layout(push_constant) in
+// shaders/lfm3_gemv_m_q{4,5,6}_k.comp: the plain GEMV plan plus the column
+// count `m` (1..5) and the first activation column in vec4 units. The three
+// storage bindings (weights, activations, output) and the first four fields
+// match the tiled GEMM descriptor sets, so a verify dispatch reuses the same
+// sets the GEMM path built.
+@(private)
+Qwen4_Vk_Hybrid_Batch_Gemv_M_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+	m:                  u32,
+	x_offset:           u32,
+}
+
 @(private)
 Qwen4_Vk_Hybrid_Batch_Argmax_Params :: struct #packed {
 	count:    u32,
@@ -89,6 +111,7 @@ Qwen4_Vk_Hybrid_Batch_Argmax_Params :: struct #packed {
 
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12) == 12)
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16) == 16)
+#assert(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params) == 24)
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params) == 16)
 
 // Qwen4_Vk_Hybrid_Verify_Result is one speculative verification batch: the
@@ -109,30 +132,41 @@ Qwen4_Vk_Hybrid_Verify_Result :: struct {
 // indexer key is only read once its pool is complete, which the replay
 // rebuilds. The device copies mirror the bind buffers byte for byte; the
 // host arrays mirror the host state's slices so a rebind re-syncs the exact
-// state too.
+// state too (they stay empty while the GPU trunk owns the state).
+//
+// A snapshot taken by `qwen4_vk_hybrid_snapshot_save` sits at the base
+// position (`verified_count == 0`). `qwen4_vk_hybrid_verify_batch` can also
+// fill one in place after token 0 of the verified window
+// (`snap_after_first`): `pos` is then `base_pos + 1` and
+// `verified_tokens[:verified_count]` are the window's input tokens, which
+// covers every speculative outcome because token 0 of a verify window is
+// never rejected. `qwen4_vk_hybrid_commit_or_rollback` uses that image to
+// commit with no replay at all.
 Qwen4_Vk_Hybrid_Snapshot :: struct {
-	allocator:    mem.Allocator,
-	executor:     ^Qwen4_Vk_Hybrid_Executor,
-	state:        ^Qwen4_State,
-	ready:        bool,
-	valid:        bool,
-	pos:          int,
-	ple_history:  [2]i32,
-	recurrent:    vk.Buffer,
-	conv:         vk.Buffer,
-	ple_conv:     vk.Buffer,
-	recurrent_sz: u64,
-	conv_sz:      u64,
-	ple_conv_sz:  u64,
-	host_rec:     []f32,
-	host_conv:    []f32,
-	host_ple:     []f32,
+	allocator:       mem.Allocator,
+	executor:        ^Qwen4_Vk_Hybrid_Executor,
+	state:           ^Qwen4_State,
+	ready:           bool,
+	valid:           bool,
+	pos:             int,
+	ple_history:     [2]i32,
+	verified_count:  int,
+	verified_tokens: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]i32,
+	recurrent:       vk.Buffer,
+	conv:            vk.Buffer,
+	ple_conv:        vk.Buffer,
+	recurrent_sz:    u64,
+	conv_sz:         u64,
+	ple_conv_sz:     u64,
+	host_rec:        []f32,
+	host_conv:       []f32,
+	host_ple:        []f32,
 }
 
 // Qwen4_Vk_Hybrid_Batch is the lazily built token-parallel workspace of one
 // executor: GEMM/argmax pipelines, a private descriptor pool (the executor
 // pool is sized at init, before any batch exists), token-major buffers for a
-// 128-token chunk, and the host routing/bucket scratch.
+// 512-token chunk, and the host routing/bucket scratch.
 @(private)
 Qwen4_Vk_Hybrid_Batch :: struct {
 	allocator:   mem.Allocator,
@@ -144,7 +178,16 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	ready:       bool,
 	pool:        vulkan.DescriptorPool,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
-	argmax_pipe: vk.Compute_Pipeline,
+	// Multi-vector GEMV pipelines for Q4_K/Q5_K/Q6_K small-token dispatches,
+	// indexed by kernel. They share the descriptor set layout of the matching
+	// GEMM pipeline (destroyed with it, not owned here), so verify-mode
+	// dispatches reuse the GEMM descriptor sets unchanged.
+	gemv_m_pipes: [3]vk.Compute_Pipeline,
+	argmax_pipe:  vk.Compute_Pipeline,
+	// moe_layer_host_b is the persistent host-visible slot the MoE combine
+	// writes its layer output into; the next layer's dense submission copies
+	// it device-side and runs the FFN post-mix in the same command buffer,
+	// replacing one blocking upload fence per layer.
 	// Token-major activation graph.
 	res_b:          vk.Buffer,
 	normed_down_b:  vk.Buffer,
@@ -187,6 +230,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	moe_bucket_b:  vk.Buffer,
 	moe_out_b:     vk.Buffer,
 	moe_layer_b:   vk.Buffer,
+	moe_layer_host_b: vk.Buffer,
 	sh_gate_b:     vk.Buffer,
 	sh_up_b:       vk.Buffer,
 	sh_sw_b:       vk.Buffer,
@@ -219,8 +263,13 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	proj_sh_up:     []vulkan.DescriptorSet,
 	proj_sh_down:   []vulkan.DescriptorSet,
 	gdn_sets:       []vulkan.DescriptorSet,
+	// Offset-by-one-token variants of the GDN trunk and PLE sets, used only
+	// by the snap-after-first verify split: tokens 1..<M run through them as
+	// an independent window whose pre-state is the post-token-0 state.
+	gdn_set_first:  []vulkan.DescriptorSet,
 	qsa_set:        []vulkan.DescriptorSet,
 	ple_set:        []vulkan.DescriptorSet,
+	ple_set_first:  []vulkan.DescriptorSet,
 	slab_gate:      []vulkan.DescriptorSet,
 	slab_up:        []vulkan.DescriptorSet,
 	slab_down:      []vulkan.DescriptorSet,
@@ -339,28 +388,32 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		if batch.pool != 0 {
 			vulkan.DestroyDescriptorPool(executor.ctx.device, batch.pool, nil)
 		}
-		buffers := [35]^vk.Buffer{
+		// Only owning buffers are destroyed here: the phase-aliased buffers
+		// share their owner's handle (see alloc_buffers) and must not be
+		// freed twice.
+		buffers := [27]^vk.Buffer{
 			&batch.res_b, &batch.normed_down_b, &batch.normed_mix_b, &batch.gate_b,
 			&batch.proj_low_b, &batch.inject_b, &batch.attn_mixed_b, &batch.ffn_mixed_b,
-			&batch.layer_out_b, &batch.gdn_conv_in_b, &batch.gdn_beta_b, &batch.gdn_out_b,
-			&batch.q_packed_b, &batch.q_buf_b, &batch.q_gate_b, &batch.k_buf_b,
-			&batch.v_buf_b, &batch.attn_out_b, &batch.idx_q_b, &batch.idx_k_b,
-			&batch.ple_key_b, &batch.ple_val_b, &batch.ple_gated_b, &batch.ple_gates_b,
-			&batch.ple_norm_b, &batch.head_b, &batch.replica_b, &batch.embd_b,
-			&batch.ple_emb_b, &batch.ffn_read_b, &batch.res_read_b, &batch.logits_b,
-			&batch.argmax_part_b, &batch.moe_in_b, &batch.moe_gate_b,
+			&batch.gdn_conv_in_b, &batch.gdn_beta_b, &batch.gdn_out_b, &batch.q_gate_b,
+			&batch.k_buf_b, &batch.v_buf_b, &batch.idx_q_b, &batch.idx_k_b,
+			&batch.ple_gates_b, &batch.ple_emb_b, &batch.ffn_read_b, &batch.logits_b,
+			&batch.argmax_part_b, &batch.moe_out_b, &batch.moe_gate_b, &batch.moe_up_b,
+			&batch.moe_sw_b, &batch.ones_b, &batch.score_b,
 		}
 		for &buffer in buffers {
 			vk.destroy_buffer(&executor.ctx, buffer)
 		}
-		buffers2 := [13]^vk.Buffer{
-			&batch.moe_up_b, &batch.moe_sw_b, &batch.moe_bucket_b, &batch.moe_out_b,
-			&batch.moe_layer_b, &batch.sh_gate_b, &batch.sh_up_b, &batch.sh_sw_b,
-			&batch.sh_down_b, &batch.sh_read_b, &batch.ones_b, &batch.score_b,
-			&batch.mask_b,
-		}
-		for &buffer in buffers2 {
-			vk.destroy_buffer(&executor.ctx, buffer)
+		vk.destroy_buffer(&executor.ctx, &batch.mask_b)
+		// The GEMV-M pipelines share the GEMM pipelines' descriptor set
+		// layouts, so destroy only their pipeline and layout here.
+		for &pipeline in batch.gemv_m_pipes {
+			if pipeline.pipeline != 0 {
+				vulkan.DestroyPipeline(executor.ctx.device, pipeline.pipeline, nil)
+			}
+			if pipeline.layout != 0 {
+				vulkan.DestroyPipelineLayout(executor.ctx.device, pipeline.layout, nil)
+			}
+			pipeline = {}
 		}
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -403,8 +456,10 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.proj_sh_up, allocator, loc)
 	delete(batch.proj_sh_down, allocator, loc)
 	delete(batch.gdn_sets, allocator, loc)
+	delete(batch.gdn_set_first, allocator, loc)
 	delete(batch.qsa_set, allocator, loc)
 	delete(batch.ple_set, allocator, loc)
+	delete(batch.ple_set_first, allocator, loc)
 	delete(batch.slab_gate, allocator, loc)
 	delete(batch.slab_up, allocator, loc)
 	delete(batch.slab_down, allocator, loc)
@@ -437,13 +492,102 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 			return err
 		}
 	}
-	return qwen4_vk_hybrid_create_pipeline(
+	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&batch.argmax_pipe,
 		"lfm3_argmax.spv",
 		2,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params)),
-	)
+	); err != .None {
+		return err
+	}
+	// Best-effort: the multi-vector GEMV pipelines share the GEMM pipelines'
+	// descriptor set layouts, so verify-mode dispatches reuse the GEMM sets.
+	// A missing shader simply leaves the GEMM path in charge.
+	qwen4_vk_hybrid_batch_load_gemv_m_pipelines(executor, batch)
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_load_gemv_m_pipelines builds the Q4_K/Q5_K/Q6_K
+// multi-vector GEMV pipelines (`lfm3_gemv_m_q{4,5,6}_k.spv`) on top of the
+// matching GEMM pipeline's descriptor set layout, widening only the push
+// constant range to the GEMV-M params. Failures leave the slot zeroed and
+// dispatch falls back to the tiled GEMM.
+@(private)
+qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+) {
+	kernels := [3]Qwen4_Vk_Hybrid_Gemv{.Q4_K, .Q5_K, .Q6_K}
+	names := [3]string{"lfm3_gemv_m_q4_k.spv", "lfm3_gemv_m_q5_k.spv", "lfm3_gemv_m_q6_k.spv"}
+	for kernel, index in kernels {
+		gemm_pipe := &batch.gemm_pipes[int(kernel)]
+		if gemm_pipe.pipeline == 0 || gemm_pipe.descriptor_set_layout == 0 {
+			continue
+		}
+		shader, shader_err := vk.load_shader(names[index], executor.allocator)
+		if shader_err != .None {
+			continue
+		}
+		defer vk.destroy_shader(&shader, executor.allocator)
+		module: vulkan.ShaderModule
+		module_info := vulkan.ShaderModuleCreateInfo{
+			sType  = .SHADER_MODULE_CREATE_INFO,
+			codeSize = len(shader.words) * size_of(u32),
+			pCode  = raw_data(shader.words),
+		}
+		result := vulkan.CreateShaderModule(executor.ctx.device, &module_info, nil, &module)
+		executor.ctx.last_result = result
+		if result != .SUCCESS || module == 0 {
+			continue
+		}
+		push_range := vulkan.PushConstantRange{
+			stageFlags = {.COMPUTE},
+			offset     = 0,
+			size       = u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+		}
+		layout_info := vulkan.PipelineLayoutCreateInfo{
+			sType                 = .PIPELINE_LAYOUT_CREATE_INFO,
+			setLayoutCount        = 1,
+			pSetLayouts           = &gemm_pipe.descriptor_set_layout,
+			pushConstantRangeCount = 1,
+			pPushConstantRanges   = &push_range,
+		}
+		layout: vulkan.PipelineLayout
+		result = vulkan.CreatePipelineLayout(executor.ctx.device, &layout_info, nil, &layout)
+		executor.ctx.last_result = result
+		if result != .SUCCESS || layout == 0 {
+			vulkan.DestroyShaderModule(executor.ctx.device, module, nil)
+			continue
+		}
+		stage := vulkan.PipelineShaderStageCreateInfo{
+			sType  = .PIPELINE_SHADER_STAGE_CREATE_INFO,
+			stage  = {.COMPUTE},
+			module = module,
+			pName  = "main",
+		}
+		compute_info := vulkan.ComputePipelineCreateInfo{
+			sType             = .COMPUTE_PIPELINE_CREATE_INFO,
+			stage             = stage,
+			layout            = layout,
+			basePipelineIndex = -1,
+		}
+		pipe: vulkan.Pipeline
+		result = vulkan.CreateComputePipelines(executor.ctx.device, {}, 1, &compute_info, nil, &pipe)
+		executor.ctx.last_result = result
+		vulkan.DestroyShaderModule(executor.ctx.device, module, nil)
+		if result != .SUCCESS || pipe == 0 {
+			vulkan.DestroyPipelineLayout(executor.ctx.device, layout, nil)
+			continue
+		}
+		batch.gemv_m_pipes[index] = vk.Compute_Pipeline{
+			layout                = layout,
+			pipeline              = pipe,
+			descriptor_set_layout = gemm_pipe.descriptor_set_layout,
+			bindings              = 3,
+			push_constant_size    = u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+		}
+	}
 }
 
 @(private)
@@ -460,7 +604,7 @@ qwen4_vk_hybrid_batch_create_pool :: proc(
 	}
 	subchunks := qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
 	set_count := u64((layers*2+1)*QWEN4_VK_HYBRID_BATCH_MAX_TOKENS) +
-		u64(layers*subchunks) + u64(len(executor.slabs))*3 + u64(layers)*48 + 4096
+		u64(layers*subchunks) + u64(len(executor.slabs))*3 + u64(layers)*50 + 4096
 	if set_count == 0 || set_count > u64(max(u32))/16 {
 		return .Invalid_Argument
 	}
@@ -479,6 +623,16 @@ qwen4_vk_hybrid_batch_create_pool :: proc(
 		return .Vulkan
 	}
 	return .None
+}
+
+// qwen4_vk_hybrid_batch_alias_buffer points `dst` at `owner`'s allocation
+// with `dst`'s own logical element count: descriptor ranges and copies use
+// the logical size, the allocation is the owner's, and destroy frees it
+// once through the owner (aliases are never in a destroy list).
+@(private)
+qwen4_vk_hybrid_batch_alias_buffer :: proc(dst, owner: ^vk.Buffer, elems: int) {
+	dst^ = owner^
+	dst.size = u64(elems)*size_of(f32)
 }
 
 @(private)
@@ -504,7 +658,17 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	batch.has_ple = len(cfg.ple.layers) > 0
 	dev := vk.Buffer_Kind.Device_Local
 	host := vk.Buffer_Kind.Host_Visible
-	specs := [50]struct {
+	// Only owning buffers are allocated. Every other token-major buffer is a
+	// phase alias sharing an owner's handle at its own logical size (see the
+	// reserve comment): the phases within one layer submission, and across
+	// the dense/MoE/head submissions, never hold two aliased logical buffers
+	// live at once, and a barrier or a waited submission always separates a
+	// write into an alias from the next phase's reads of the same memory.
+	// Owners are sized for the largest logical buffer they carry.
+	moe_ff := max(cfg.expert_ff_len, cfg.shared_ff_len)
+	moe_out_elems := max(width*cfg.expert_used_count*max_tok,
+		max(hidden*max_tok, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
+	specs := [28]struct {
 		buffer: ^vk.Buffer,
 		kind:   vk.Buffer_Kind,
 		elems:  int,
@@ -517,53 +681,28 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.inject_b, dev, streams*max_tok},
 		{&batch.attn_mixed_b, dev, width*max_tok},
 		{&batch.ffn_mixed_b, dev, width*max_tok},
-		{&batch.layer_out_b, dev, width*max_tok},
-		{&batch.gdn_conv_in_b, dev, conv_channels*max_tok},
+		{&batch.gdn_conv_in_b, dev, max(conv_channels, 2*q_dim)*max_tok},
 		{&batch.gdn_beta_b, dev, 2*cfg.ssm_time_step_rank*max_tok},
-		{&batch.gdn_out_b, dev, v_dim*max_tok},
-		{&batch.q_packed_b, dev, 2*q_dim*max_tok},
-		{&batch.q_buf_b, dev, q_dim*max_tok},
+		{&batch.gdn_out_b, dev, max(v_dim, q_dim)*max_tok},
 		{&batch.q_gate_b, dev, q_dim*max_tok},
 		{&batch.k_buf_b, dev, kv_dim*max_tok},
 		{&batch.v_buf_b, dev, kv_dim*max_tok},
-		{&batch.attn_out_b, dev, q_dim*max_tok},
 		{&batch.idx_q_b, dev, idx_q_dim*max_tok},
 		{&batch.idx_k_b, dev, cfg.indexer_key_length*max_tok},
-		{&batch.ple_key_b, dev, hidden*max_tok},
-		{&batch.ple_val_b, dev, width*max_tok},
-		{&batch.ple_gated_b, dev, hidden*max_tok},
 		{&batch.ple_gates_b, dev, streams*max_tok},
-		{&batch.ple_norm_b, dev, hidden*max_tok},
-		{&batch.head_b, dev, width*max_tok},
-		{&batch.replica_b, dev, hidden*max_tok},
-		{&batch.embd_b, host, width*max_tok},
-		{&batch.ple_emb_b, host, ple_in*max_tok},
-		{&batch.ffn_read_b, host, width*max_tok},
-		{&batch.res_read_b, host, hidden*max_tok},
-		{&batch.logits_b, host, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY},
-		{&batch.argmax_part_b, host, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)*2},
-		{&batch.moe_in_b, dev, width*max_tok},
-		{&batch.moe_gate_b, dev, cfg.expert_ff_len*max_tok},
-		{&batch.moe_up_b, dev, cfg.expert_ff_len*max_tok},
-		{&batch.moe_sw_b, dev, cfg.expert_ff_len*max_tok},
-		{&batch.moe_bucket_b, dev, width*max_tok},
-		{&batch.moe_out_b, host, width*cfg.expert_used_count*max_tok},
-		{&batch.moe_layer_b, dev, width*max_tok},
-		{&batch.sh_gate_b, dev, cfg.shared_ff_len*max_tok},
-		{&batch.sh_up_b, dev, cfg.shared_ff_len*max_tok},
-		{&batch.sh_sw_b, dev, cfg.shared_ff_len*max_tok},
-		{&batch.sh_down_b, dev, width*max_tok},
-		{&batch.sh_read_b, host, width*max_tok},
-		{&batch.ones_b, host, low*max_tok},
+		{&batch.moe_gate_b, dev, moe_ff*max_tok},
+		{&batch.moe_up_b, dev, moe_ff*max_tok},
+		{&batch.moe_sw_b, dev, moe_ff*max_tok},
 		{&batch.score_b, dev, pools*max_tok},
 		{&batch.mask_b, dev, (state.max_seq+pools)*max_tok},
-		{nil, dev, 0},
-		{nil, dev, 0},
+		{&batch.ffn_read_b, host, width*max_tok},
+		{&batch.ple_emb_b, host, ple_in*max_tok},
+		{&batch.moe_out_b, host, moe_out_elems},
+		{&batch.logits_b, host, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY},
+		{&batch.argmax_part_b, host, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)*2},
+		{&batch.ones_b, host, low*max_tok},
 	}
 	for spec in specs {
-		if spec.buffer == nil {
-			continue
-		}
 		if spec.elems <= 0 {
 			return .Invalid_Argument
 		}
@@ -571,10 +710,50 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 			return err
 		}
 	}
+	// Phase aliases: PLE scratch rides the pre-mix scratch (the PLE block
+	// finishes before the attention pre-mix in the same submission), the
+	// replica rides the gate row (dead once the plain norm dispatch reads
+	// it, before the up projection writes the gate), and the width row
+	// cycles through attn_mixed (PLE value, attention mix, core output,
+	// MoE bucket/gather/shared-down, head row, previous layer output) in
+	// submission order. QSA rows ride the recurrent-only GDN buffers, and
+	// the shared-expert rows ride the routed-expert rows.
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_key_b, &batch.normed_down_b, hidden*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_gated_b, &batch.normed_mix_b, hidden*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_norm_b, &batch.gate_b, hidden*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.replica_b, &batch.gate_b, hidden*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_val_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.layer_out_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_bucket_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.head_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_layer_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_in_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_down_b, &batch.attn_mixed_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.q_packed_b, &batch.gdn_conv_in_b, 2*q_dim*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.attn_out_b, &batch.gdn_conv_in_b, q_dim*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.q_buf_b, &batch.gdn_out_b, q_dim*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_gate_b, &batch.moe_gate_b, cfg.shared_ff_len*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_up_b, &batch.moe_up_b, cfg.shared_ff_len*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_sw_b, &batch.moe_sw_b, cfg.shared_ff_len*max_tok)
+	// Host phase aliases: the embedding row is consumed by the layer-0
+	// expand before the first FFN readback overwrites it, the shared-expert
+	// readback lands after routing copied the FFN readback out, and the
+	// persistent layer-output slot is written after the shared readback is
+	// copied to RAM.
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.embd_b, &batch.ffn_read_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_read_b, &batch.ffn_read_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_layer_host_b, &batch.ffn_read_b, width*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.res_read_b, &batch.moe_out_b, hidden*max_tok)
+	// logits_b stays its own allocation: in verify mode the head writes it in
+	// the same submission that holds the residual readback in the MoE slot.
+	// The MoE readback's own logical size is the gathered-entry region; the
+	// allocation may be larger when the residual readback needs more room.
+	batch.moe_out_b.size = u64(width*cfg.expert_used_count*max_tok)*size_of(f32)
 	ones := slice.from_ptr((^f32)(batch.ones_b.mapped), int(batch.ones_b.size)/size_of(f32))
 	for &value in ones {
 		value = 1.0
 	}
+
 	batch.argmax_groups = qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)
 	return .None
 }
@@ -626,8 +805,10 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_up, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_down, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_sets, layers*qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK), allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_set_first, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.qsa_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set, layers, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set_first, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_gate, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_up, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_down, len(executor.slabs), allocator, loc)
@@ -1021,6 +1202,29 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				}
 				batch.gdn_sets[layer*subchunks+sub] = set
 			}
+			// Tokens 1..<M of a verify window run as an independent window
+			// through this offset variant (conv input, gates and output all
+			// start one token in), after token 0 advanced the state.
+			{
+				remaining := max_tok-1
+				ranges := [10]Qwen4_Vk_Hybrid_Buffer_Range{
+					qwen4_vk_hybrid_batch_range(&batch.gdn_conv_in_b, u64(conv_channels)*size_of(f32), u64(remaining*conv_channels)*size_of(f32)),
+					qwen4_vk_hybrid_batch_range(&bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, conv_layer),
+					qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)]),
+					qwen4_vk_hybrid_batch_range(&batch.gdn_beta_b, u64(2*cfg.ssm_time_step_rank)*size_of(f32), u64(remaining*2*cfg.ssm_time_step_rank)*size_of(f32)),
+					qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)]),
+					qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)]),
+					qwen4_vk_hybrid_batch_whole(&bind.recurrent),
+					qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)]),
+					qwen4_vk_hybrid_batch_range(&batch.gdn_out_b, u64(v_dim)*size_of(f32), u64(remaining*v_dim)*size_of(f32)),
+					qwen4_vk_hybrid_batch_range(&bind.recurrent, 0, u64(rec_elems)*size_of(f32)),
+				}
+				set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.gdn, ranges[:])
+				if set_err != .None {
+					return set_err
+				}
+				batch.gdn_set_first[layer] = set
+			}
 		case .Full_Attention, .Mtp:
 			slot := u64(layer_data.attn_slot)
 			ranges := [16]Qwen4_Vk_Hybrid_Buffer_Range{
@@ -1068,6 +1272,25 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return set_err
 			}
 			batch.ple_set[layer] = set
+			// Offset variant for tokens 1..<M after the token-0 split: every
+			// token-major binding starts one token in, while the convolution
+			// state (now the post-token-0 history) and weights stay put. The
+			// lagged reads for the first of these tokens resolve through
+			// that history exactly as a fresh window's would.
+			first_ranges := ranges
+			first_ranges[0] = qwen4_vk_hybrid_batch_range(&batch.res_b, u64(hidden)*size_of(f32), batch.res_b.size-u64(hidden)*size_of(f32))
+			first_ranges[1] = qwen4_vk_hybrid_batch_range(&batch.ple_key_b, u64(hidden)*size_of(f32), batch.ple_key_b.size-u64(hidden)*size_of(f32))
+			first_ranges[2] = qwen4_vk_hybrid_batch_range(&batch.ple_val_b, u64(width)*size_of(f32), batch.ple_val_b.size-u64(width)*size_of(f32))
+			first_ranges[5] = qwen4_vk_hybrid_batch_range(&batch.ple_gated_b, u64(hidden)*size_of(f32), batch.ple_gated_b.size-u64(hidden)*size_of(f32))
+			first_ranges[6] = qwen4_vk_hybrid_batch_range(&batch.ple_gates_b, u64(streams)*size_of(f32), batch.ple_gates_b.size-u64(streams)*size_of(f32))
+			first_ranges[10] = first_ranges[0]
+			first_ranges[11] = qwen4_vk_hybrid_batch_range(&batch.ple_norm_b, u64(hidden)*size_of(f32), batch.ple_norm_b.size-u64(hidden)*size_of(f32))
+			first_ranges[12] = first_ranges[0]
+			first_set, first_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.ple, first_ranges[:])
+			if first_err != .None {
+				return first_err
+			}
+			batch.ple_set_first[layer] = first_set
 		}
 	}
 	// Head mixer sets.
@@ -1283,6 +1506,128 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	return .None
 }
 
+// qwen4_vk_hybrid_batch_gemv_m_capable reports whether a small-token
+// projection can run through the multi-vector GEMV kernels instead of the
+// tiled GEMM: the kernel family has a `lfm3_gemv_m_*` shader (loaded, its
+// pipeline live), the token count fits the kernels' column bound, and the
+// reduction width is a whole number of 256-element superblocks, which both
+// the GEMM and GEMV-M addressings require. Column j of an M dispatch is
+// bitwise identical to an M=1 GEMV, so this also raises small-batch parity
+// with the sequential path to exact.
+@(private)
+qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	cols, tokens: int,
+) -> bool {
+	if batch == nil || tokens < 1 || tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		return false
+	}
+	index := -1
+	switch kernel {
+	case .Q4_K:
+		index = 0
+	case .Q5_K:
+		index = 1
+	case .Q6_K:
+		index = 2
+	case .F32, .BF16, .Q8_0, .IQ4_XS:
+		return false
+	}
+	if index < 0 || batch.gemv_m_pipes[index].pipeline == 0 {
+		return false
+	}
+	return qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
+}
+
+// qwen4_vk_hybrid_batch_dispatch_gemv_m issues one multi-vector GEMV over
+// the first `tokens` token-major activation rows: the weight matrix streams
+// once for every column. The dispatch plan is the plain GEMV plan, matching
+// `qwen4_vk_hybrid_gemv_plan`.
+@(private)
+qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	set: vulkan.DescriptorSet,
+	rows, cols, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	_ = executor
+	if rows <= 0 || cols <= 0 || tokens <= 0 || tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || set == 0 {
+		return .Invalid_Argument
+	}
+	index := 0
+	switch kernel {
+	case .Q4_K:
+		index = 0
+	case .Q5_K:
+		index = 1
+	case .Q6_K:
+		index = 2
+	case .F32, .BF16, .Q8_0, .IQ4_XS:
+		return .Unsupported_Weights
+	}
+	plan, groups, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0)
+	if !plan_ok {
+		return .Unsupported_Weights
+	}
+	pipeline := &batch.gemv_m_pipes[index]
+	if pipeline.pipeline == 0 {
+		return .Unsupported_Weights
+	}
+	params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
+		n                  = plan.n,
+		k                  = plan.k,
+		output_offset      = plan.output_offset,
+		lanes_per_row_log2 = plan.lanes_per_row_log2,
+		m                  = u32(tokens),
+		x_offset           = 0,
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, groups)
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_use_batched_mat chooses between a batched kernel
+// (`lfm3_gemv_m` for M <= 5 on Q4_K/Q5_K/Q6_K, or tiled GEMM for prefill
+// tokens > 5) and the per-token GEMV fallback. Keeping small-M Q8_0/BF16/IQ4_XS
+// on per-token GEMV makes M=2..5 bit-exact with M=1.
+@(private)
+qwen4_vk_hybrid_batch_use_batched_mat :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	cols, tokens: int,
+) -> bool {
+	if !qwen4_vk_hybrid_batch_gemm_capable(kernel, cols) {
+		return false
+	}
+	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		return qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens)
+	}
+	return true
+}
+
+// qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m runs one token-major
+// projection through GEMV-M when the small-token fast path applies and
+// through the tiled GEMM otherwise.
+@(private)
+qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	set: vulkan.DescriptorSet,
+	rows, cols, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) {
+		return qwen4_vk_hybrid_batch_dispatch_gemv_m(executor, batch, command, kernel, set, rows, cols, tokens)
+	}
+	return qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, kernel, set, rows, cols, tokens)
+}
+
 // qwen4_vk_hybrid_batch_project writes `rows x cols` GEMM/GEMV rows for every
 // token from `batch_act` to `batch_out` (both token-major, stride `cols` and
 // `rows`), using the GEMM pipeline when the dtype supports it and otherwise
@@ -1302,8 +1647,8 @@ qwen4_vk_hybrid_batch_project :: proc(
 	batch_out: ^vk.Buffer,
 	rows, cols, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if qwen4_vk_hybrid_batch_gemm_capable(kernel, cols) {
-		return qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
+	if qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) {
+		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
 	}
 	for token in 0 ..< tokens {
 		qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -1424,12 +1769,12 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	vk.cmd_barrier_compute(command)
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
-	if qwen4_vk_hybrid_batch_gemm_capable(mixer.down_kernel, hidden) {
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
+	if qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) {
+		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
 			return err
 		}
 		if mixer.has_inject {
-			if err := qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, mixer.down_kernel, batch.hc_down_inj[mixer.set_index], streams, hidden, tokens); err != .None {
+			if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_inj[mixer.set_index], streams, hidden, tokens); err != .None {
 				return err
 			}
 		}
@@ -1484,6 +1829,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 	command: ^vk.Command,
 	layer: int,
 	tokens: int,
+	snap: ^Qwen4_Vk_Hybrid_Snapshot,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
@@ -1510,6 +1856,52 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 	subchunks := qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
+	if snap != nil && tokens > 1 {
+		// Snap-after-first split: token 0 runs alone, this layer's recurrent
+		// and convolution slices copy into the snapshot inside the same
+		// command buffer, then tokens 1..<M run through the offset set as
+		// an independent window starting from the post-token-0 state.
+		bind := &executor.trunk_bind
+		rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
+		conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
+		for segment in 0 ..< 2 {
+			set := batch.gdn_sets[layer*subchunks]
+			count := 1
+			if segment == 1 {
+				set = batch.gdn_set_first[layer]
+				count = tokens-1
+			}
+			pipeline := &executor.pipelines.gdn
+			params := Qwen4_Vk_Hybrid_Gdn_Params{
+				n_qk_heads       = u32(cfg.head_count),
+				n_v_heads        = u32(cfg.ssm_time_step_rank),
+				head_dim         = u32(cfg.ssm_state_size),
+				kernel_size      = u32(cfg.ssm_conv_kernel),
+				n_tokens         = u32(count),
+				snapshot_enabled = 0,
+				state_offset     = u32(layer_data.rec_slot*rec_elems),
+				eps              = cfg.rms_epsilon,
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, set)
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch(command, u32(cfg.head_count))
+			if segment == 0 {
+				qwen4_vk_hybrid_cmd_copy_begin(command)
+				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.recurrent, u64(layer_data.rec_slot*rec_elems)*size_of(f32), &snap.recurrent, u64(layer_data.rec_slot*rec_elems)*size_of(f32), u64(rec_elems)*size_of(f32))
+				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, &snap.conv, u64(layer_data.rec_slot)*bind.conv_stride, u64(conv_elems)*size_of(f32))
+				qwen4_vk_hybrid_cmd_copy_end(command, false)
+			} else {
+				vk.cmd_barrier_compute(command)
+			}
+		}
+		return qwen4_vk_hybrid_batch_project(
+			executor, batch, command, layer_data.gdn_out_kernel,
+			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
+			&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
+			width, v_dim, tokens,
+		)
+	}
 	for base := 0; base < tokens; base += QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK {
 		sub := min(QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK, tokens-base)
 		pipeline := &executor.pipelines.gdn
@@ -1668,12 +2060,39 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 }
 
 @(private)
+qwen4_vk_hybrid_batch_dispatch_ple_op :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	operation: u32,
+	tokens: int,
+) {
+	cfg := &executor.weights.cfg
+	pipeline := &executor.pipelines.ple
+	params := Qwen4_Vk_Hybrid_Ple_Params{
+		operation        = operation,
+		streams          = u32(cfg.hc_count),
+		width            = u32(cfg.embedding_length),
+		kernel_size      = u32(cfg.ple.conv_kernel),
+		dilation         = u32(cfg.ple.ngram_size),
+		tokens           = u32(tokens),
+		snapshot_enabled = 0,
+		eps              = cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, u32(cfg.hc_count), u32(tokens))
+}
+
+@(private)
 qwen4_vk_hybrid_batch_record_ple :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	command: ^vk.Command,
 	layer: int,
 	tokens: int,
+	snap: ^Qwen4_Vk_Hybrid_Snapshot,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
@@ -1699,24 +2118,34 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	pipeline := &executor.pipelines.ple
-	for operation in 0 ..< 4 {
-		params := Qwen4_Vk_Hybrid_Ple_Params{
-			operation        = u32(operation),
-			streams          = u32(cfg.hc_count),
-			width            = u32(width),
-			kernel_size      = u32(cfg.ple.conv_kernel),
-			dilation         = u32(cfg.ple.ngram_size),
-			tokens           = u32(tokens),
-			snapshot_enabled = 0,
-			eps              = cfg.rms_epsilon,
+	if snap == nil || tokens <= 1 {
+		for operation in 0 ..< 4 {
+			qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], u32(operation), tokens)
+			vk.cmd_barrier_compute(command)
 		}
-		vk.cmd_bind_pipeline(command, pipeline)
-		qwen4_vk_hybrid_bind_set(command, pipeline, batch.ple_set[layer])
-		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, u32(cfg.hc_count), u32(tokens))
+		return .None
+	}
+	// Snap-after-first split: operations 0-1 cover every token, then token 0
+	// runs its convolution and history rewrite alone, the rewritten PLE
+	// convolution history copies into the snapshot in the same command
+	// buffer, and tokens 1..<M run operations 2-3 through the offset set as
+	// an independent window whose lagged reads resolve through the
+	// post-token-0 history.
+	bind := &executor.trunk_bind
+	for operation in 0 ..< 2 {
+		qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], u32(operation), tokens)
 		vk.cmd_barrier_compute(command)
 	}
+	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], 2, 1)
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], 3, 1)
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &bind.ple_conv, 0, &snap.ple_conv, 0, snap.ple_conv_sz)
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set_first[layer], 2, tokens-1)
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set_first[layer], 3, tokens-1)
+	vk.cmd_barrier_compute(command)
 	return .None
 }
 
@@ -1858,6 +2287,7 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 	command: ^vk.Command,
 	layer: int,
 	bucket: Qwen4_Route_Bucket,
+	gpu_offset: int,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
@@ -1885,19 +2315,22 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 		)
 	}
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
-	if qwen4_vk_hybrid_batch_gemm_capable(gate_kernel, width) &&
-	   qwen4_vk_hybrid_batch_gemm_capable(up_kernel, width) &&
-	   qwen4_vk_hybrid_batch_gemm_capable(down_kernel, ff) {
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, gate_kernel, batch.slab_gate[slab], ff, width, count); err != .None {
+	// A one-entry bucket takes the fast single-token GEMV slab path instead
+	// of a 128-wide tiled GEMM dispatch; small buckets (2..5) take GEMV-M
+	// through the same slab sets when the kernels allow it.
+	if count > 1 && qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
+	   qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
+	   qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count) {
+		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, gate_kernel, batch.slab_gate[slab], ff, width, count); err != .None {
 			return err
 		}
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, up_kernel, batch.slab_up[slab], ff, width, count); err != .None {
+		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, up_kernel, batch.slab_up[slab], ff, width, count); err != .None {
 			return err
 		}
 		vk.cmd_barrier_compute(command)
 		qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
 		vk.cmd_barrier_compute(command)
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, down_kernel, batch.slab_down[slab], width, ff, count); err != .None {
+		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, down_kernel, batch.slab_down[slab], width, ff, count); err != .None {
 			return err
 		}
 	} else {
@@ -1926,10 +2359,12 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
 	}
-	// Scatter the bucket rows into entry-major order.
+	// Scatter the bucket rows contiguously at `gpu_offset`: the host reads
+	// back only `gpu_entries * width` floats from the uncached BAR instead
+	// of the sparse entry-major region.
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	for entry_index in 0 ..< count {
-		entry_offset := u64((int(bucket.offset)+entry_index)*width)*size_of(f32)
+		entry_offset := u64((gpu_offset+entry_index)*width)*size_of(f32)
 		qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_bucket_b, u64(entry_index*width)*size_of(f32), &batch.moe_out_b, entry_offset, u64(width)*size_of(f32))
 	}
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
@@ -2054,11 +2489,13 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			qwen4_vk_hybrid_cmd_copy_end(&command, true)
 			vk.cmd_barrier_compute(&command)
 		}
+		gpu_offset := 0
 		for bucket in routes.gpu_buckets {
-			if record_err := qwen4_vk_hybrid_batch_record_gpu_bucket(executor, batch, &command, layer, bucket); record_err != .None {
+			if record_err := qwen4_vk_hybrid_batch_record_gpu_bucket(executor, batch, &command, layer, bucket, gpu_offset); record_err != .None {
 				vk.cmd_cancel(&command)
 				return record_err
 			}
+			gpu_offset += int(bucket.count)
 		}
 		qwen4_vk_hybrid_compute_to_host(&command)
 		async_fence, submit_err := qwen4_vk_hybrid_submit_async(executor, &command)
@@ -2107,7 +2544,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 		mem.copy(raw_data(batch.sh_ram), batch.sh_read_b.mapped, tokens*width*size_of(f32))
 	}
 	if gpu_entries > 0 {
-		mem.copy(raw_data(batch.moe_out_ram), batch.moe_out_b.mapped, len(routes.entries)*width*size_of(f32))
+		mem.copy(raw_data(batch.moe_out_ram), batch.moe_out_b.mapped, gpu_entries*width*size_of(f32))
 	}
 	layer_out := batch.layer_out_ram[:tokens*width]
 	sh_read := batch.sh_ram[:tokens*width]
@@ -2119,24 +2556,27 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			layer_out[base+channel] = batch.cpu_partial[base+channel]+gate*sh_read[base+channel]
 		}
 	}
+	gpu_index := 0
 	for bucket in routes.gpu_buckets {
 		for entry_index in 0 ..< int(bucket.count) {
 			entry := routes.entries[int(bucket.offset)+entry_index]
 			token := int(entry.token_idx)
-			if token < 0 || token >= tokens {
-				continue
-			}
-			source := (int(bucket.offset)+entry_index)*width
-			target := token*width
-			weight := entry.weight
-			for channel in 0 ..< width {
-				layer_out[target+channel] += weight*moe_out[source+channel]
+			if token >= 0 && token < tokens {
+				source := (gpu_index+entry_index)*width
+				target := token*width
+				weight := entry.weight
+				for channel in 0 ..< width {
+					layer_out[target+channel] += weight*moe_out[source+channel]
+				}
 			}
 		}
+		gpu_index += int(bucket.count)
 	}
-	if upload_err := qwen4_vk_hybrid_upload_chunked(executor, &batch.moe_layer_b, 0, slice.to_bytes(layer_out), u64(tokens*width)*size_of(f32)); upload_err != .None {
-		return upload_err
-	}
+	// Park the layer output in the persistent host slot (a plain memcpy on
+	// coherent host-visible memory): the next layer's dense submission
+	// copies it device-side and runs the FFN post-mix there, so this layer
+	// pays no blocking upload fence.
+	mem.copy(batch.moe_layer_host_b.mapped, raw_data(layer_out), tokens*width*size_of(f32))
 	qwen4_vk_hybrid_elapsed(executor, combine_start, &executor.profile.combine_ns)
 	qwen4_vk_hybrid_elapsed(executor, moe_total_start, &executor.profile.moe_ns)
 	executor.counters.gpu_experts += u64(gpu_entries)
@@ -2153,6 +2593,33 @@ qwen4_vk_hybrid_batch_moe :: proc(
 Qwen4_Vk_Hybrid_Batch_Mode :: enum u8 {
 	Prefill,
 	Verify,
+}
+
+// qwen4_vk_hybrid_batch_record_pending_post records the previous layer's
+// FFN post-mix at the head of the current submission: the layer output the
+// MoE combine parked on the host crosses device-side, then `hc_post` injects
+// it into the residual. Recording it here (instead of a blocking upload plus
+// a dedicated post-mix submission per layer) removes one fence per layer.
+@(private)
+qwen4_vk_hybrid_batch_record_pending_post :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer: int,
+	tokens: int,
+) {
+	width := executor.weights.cfg.embedding_length
+	host_barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.HOST_WRITE},
+		dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.HOST}, {.TRANSFER}, {}, 1, &host_barrier, 0, nil, 0, nil)
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_layer_host_b, 0, &batch.moe_layer_b, 0, u64(tokens*width)*size_of(f32))
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, command, batch.hc_post[layer*2+1], 1, tokens)
+	vk.cmd_barrier_compute(command)
 }
 
 // qwen4_vk_hybrid_batch_run_chunk runs one token-parallel chunk (already
@@ -2172,10 +2639,18 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	start_pos: int,
 	compute_logits: bool,
 	mode: Qwen4_Vk_Hybrid_Batch_Mode,
+	snap_after_first: ^Qwen4_Vk_Hybrid_Snapshot = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &weights.cfg
 	tokens_count := len(tokens)
 	batch := executor.batch
+	// The snap-after-first split is only live for a verify window of more
+	// than one token against a ready snapshot with device buffers.
+	snap := snap_after_first
+	if snap != nil && (mode != .Verify || tokens_count <= 1 || !snap.ready || snap.state != state ||
+	   snap.recurrent.handle == 0 || snap.conv.handle == 0) {
+		snap = nil
+	}
 	work_scratch := scratch
 	if work_scratch == nil {
 		work_scratch = &batch.scratch
@@ -2229,9 +2704,11 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		if layer == 0 {
 			qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &command, batch.expand_set, 2, tokens_count)
 			vk.cmd_barrier_compute(&command)
+		} else {
+			qwen4_vk_hybrid_batch_record_pending_post(executor, batch, &command, layer-1, tokens_count)
 		}
 		if block.has_ple {
-			if ple_err := qwen4_vk_hybrid_batch_record_ple(executor, batch, &command, layer, tokens_count); ple_err != .None {
+			if ple_err := qwen4_vk_hybrid_batch_record_ple(executor, batch, &command, layer, tokens_count, snap); ple_err != .None {
 				vk.cmd_cancel(&command)
 				return ple_err
 			}
@@ -2244,7 +2721,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		}
 		switch block.kind {
 		case .Recurrent:
-			if gdn_err := qwen4_vk_hybrid_batch_record_gdn(executor, batch, &command, layer, tokens_count); gdn_err != .None {
+			if gdn_err := qwen4_vk_hybrid_batch_record_gdn(executor, batch, &command, layer, tokens_count, snap); gdn_err != .None {
 				vk.cmd_cancel(&command)
 				return gdn_err
 			}
@@ -2274,18 +2751,9 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		if moe_err := qwen4_vk_hybrid_batch_moe(executor, batch, layer, start_pos, tokens_count, work_scratch, pool); moe_err != .None {
 			return moe_err
 		}
-		// ---- FFN post-mix submission ----
-		post_cmd, post_err := vk.cmd_begin(&executor.ctx)
-		if post_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, post_err)
-		}
-		qwen4_vk_hybrid_host_to_compute(&post_cmd)
-		qwen4_vk_hybrid_barrier_all(&post_cmd)
-		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &post_cmd, batch.hc_post[layer*2+1], 1, tokens_count)
-		qwen4_vk_hybrid_compute_to_host(&post_cmd)
-		if submit_err := vk.cmd_end_and_submit(&post_cmd); submit_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
-		}
+		// The FFN post-mix rides the next layer's dense submission (or the
+		// head submission below for the last layer); see
+		// qwen4_vk_hybrid_batch_record_pending_post.
 	}
 	// ---- head submission ----
 	command, command_err := vk.cmd_begin(&executor.ctx)
@@ -2293,6 +2761,9 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
 	qwen4_vk_hybrid_barrier_all(&command)
+	if cfg.trunk_block_count > 0 {
+		qwen4_vk_hybrid_batch_record_pending_post(executor, batch, &command, cfg.trunk_block_count-1, tokens_count)
+	}
 	qwen4_vk_hybrid_cmd_copy_begin(&command)
 	qwen4_vk_hybrid_cmd_copy_raw(&command, &batch.res_b, 0, &batch.res_read_b, 0, u64(tokens_count*hidden)*size_of(f32))
 	qwen4_vk_hybrid_cmd_copy_end(&command, true)
@@ -2304,7 +2775,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	}
 	vk.cmd_barrier_compute(&command)
 	if mode == .Verify {
-		if executor.output_kernel == .F32 {
+		if !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens_count) {
 			for token in 0 ..< tokens_count {
 				if gemv_err := qwen4_vk_hybrid_dispatch_gemv(executor, &command, executor.output_kernel, batch.output_gemv_b[token], cfg.vocab_size, width, token*cfg.vocab_size); gemv_err != .None {
 					vk.cmd_cancel(&command)
@@ -2312,7 +2783,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 				}
 			}
 		} else {
-			if gemm_err := qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, &command, executor.output_kernel, batch.output_gemm, cfg.vocab_size, width, tokens_count); gemm_err != .None {
+			if gemm_err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, &command, executor.output_kernel, batch.output_gemm, cfg.vocab_size, width, tokens_count); gemm_err != .None {
 				vk.cmd_cancel(&command)
 				return gemm_err
 			}
@@ -2427,6 +2898,13 @@ qwen4_vk_hybrid_forward_batch :: proc(
 // slice is exactly that long — the row a following `qwen4_mtp_vk_step`
 // consumes. The state advances by `M`; callers that reject a suffix must
 // restore a snapshot with `qwen4_vk_hybrid_commit_or_rollback`.
+//
+// `snap_after_first`, when a ready snapshot for `state` and the GPU trunk is
+// enabled and `M > 1`, is filled in place with the exact state after token 0
+// of the window (device copies recorded inside the same submissions, no
+// extra fence) plus the verified-token record, so every rejection outcome
+// (`accepted` in 1..M) commits by restoring that image instead of replaying
+// the window from the base snapshot.
 qwen4_vk_hybrid_verify_batch :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
@@ -2435,6 +2913,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	h_trunk_out: []f32 = nil,
 	scratch: ^cpu.Scratch = nil,
 	pool: ^tensor.Thread_Pool = nil,
+	snap_after_first: ^Qwen4_Vk_Hybrid_Snapshot = nil,
 ) -> (result: Qwen4_Vk_Hybrid_Verify_Result, err: Qwen4_Vk_Hybrid_Error) {
 	if executor == nil || state == nil || executor.weights == nil {
 		return {}, .Invalid_Argument
@@ -2488,6 +2967,15 @@ qwen4_vk_hybrid_verify_batch :: proc(
 				}
 				copy(target, state.res_hc[:hidden])
 			}
+			if index == 0 && count > 1 && snap_after_first != nil && snap_after_first.ready {
+				// Sequential snap-after-first: capture the exact state
+				// after token 0 between the M=1 steps.
+				if snap_err := qwen4_vk_hybrid_snapshot_save(executor, state, snap_after_first); snap_err != .None {
+					return {}, snap_err
+				}
+				snap_after_first.verified_count = count
+				copy(snap_after_first.verified_tokens[:count], tokens)
+			}
 		}
 		if logits_out != nil {
 			result.logits = logits_out[:count*cfg.vocab_size]
@@ -2508,10 +2996,25 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	if work_scratch == nil {
 		work_scratch = &batch.scratch
 	}
+	snap_live := snap_after_first != nil && count > 1 && snap_after_first.ready &&
+		snap_after_first.state == state && snap_after_first.recurrent.handle != 0 &&
+		snap_after_first.conv.handle != 0
+	initial_history := state.ple.history
+	if base_pos == 0 {
+		initial_history = {-1, -1}
+	}
 	if chunk_err := qwen4_vk_hybrid_batch_run_chunk(
 		weights, state, work_scratch, pool, executor, tokens, base_pos, true, .Verify,
+		snap_live ? snap_after_first : nil,
 	); chunk_err != .None {
 		return {}, chunk_err
+	}
+	if snap_live {
+		snap_after_first.pos = base_pos+1
+		snap_after_first.ple_history = {initial_history[1], tokens[0]}
+		snap_after_first.verified_count = count
+		copy(snap_after_first.verified_tokens[:count], tokens)
+		snap_after_first.valid = true
 	}
 	partials := slice.from_ptr((^u32)(batch.argmax_part_b.mapped), count*batch.argmax_groups*2)
 	for token in 0 ..< count {
@@ -2606,26 +3109,31 @@ qwen4_vk_hybrid_snapshot_init :: proc(
 	}
 	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
 	conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
-	host_rec, rec_err := make([]f32, rec_layers*rec_elems, allocator, loc)
-	if rec_err != nil {
-		return .Out_Of_Memory
-	}
-	built.host_rec = host_rec
-	host_conv, conv_err := make([]f32, rec_layers*conv_elems, allocator, loc)
-	if conv_err != nil {
-		return .Out_Of_Memory
-	}
-	built.host_conv = host_conv
-	ple_elems := 0
-	if state.ple.has_table {
-		ple_elems = len(state.ple.conv_hist)
-	}
-	if ple_elems > 0 {
-		host_ple, ple_err := make([]f32, ple_elems, allocator, loc)
-		if ple_err != nil {
+	// Host mirrors exist only for the non-trunk path: with the GPU trunk the
+	// device buffers below are the rollback image, and mirroring tens of
+	// MiB of stale host state per snapshot would be pure waste.
+	if !executor.trunk_enabled {
+		host_rec, rec_err := make([]f32, rec_layers*rec_elems, allocator, loc)
+		if rec_err != nil {
 			return .Out_Of_Memory
 		}
-		built.host_ple = host_ple
+		built.host_rec = host_rec
+		host_conv, conv_err := make([]f32, rec_layers*conv_elems, allocator, loc)
+		if conv_err != nil {
+			return .Out_Of_Memory
+		}
+		built.host_conv = host_conv
+		ple_elems := 0
+		if state.ple.has_table {
+			ple_elems = len(state.ple.conv_hist)
+		}
+		if ple_elems > 0 {
+			host_ple, ple_err := make([]f32, ple_elems, allocator, loc)
+			if ple_err != nil {
+				return .Out_Of_Memory
+			}
+			built.host_ple = host_ple
+		}
 	}
 	if executor.trunk_enabled {
 		if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, false); bind_err != .None {
@@ -2701,10 +3209,49 @@ qwen4_vk_hybrid_snapshot_geometry :: proc(
 	return rec_layers, rec_elems, conv_elems, true
 }
 
+// qwen4_vk_hybrid_snapshot_copy_all copies the recurrent, convolution and
+// PLE buffers in one command buffer submission (one fence, not three).
+// Sizes are clamped to both ends by the caller.
+@(private)
+qwen4_vk_hybrid_snapshot_copy_all :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst_rec, dst_conv, dst_ple: ^vk.Buffer,
+	src_rec, src_conv, src_ple: ^vk.Buffer,
+	rec_sz, conv_sz, ple_sz: u64,
+) -> Qwen4_Vk_Hybrid_Error {
+	if (rec_sz == 0 || src_rec == nil || src_rec.handle == 0) &&
+	   (conv_sz == 0 || src_conv == nil || src_conv.handle == 0) &&
+	   (ple_sz == 0 || src_ple == nil || src_ple.handle == 0) {
+		return .None
+	}
+	command, command_err := vk.cmd_begin(&executor.ctx)
+	if command_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, command_err)
+	}
+	qwen4_vk_hybrid_cmd_copy_begin(&command)
+	if rec_sz > 0 && src_rec.handle != 0 && dst_rec.handle != 0 {
+		qwen4_vk_hybrid_cmd_copy_raw(&command, src_rec, 0, dst_rec, 0, rec_sz)
+	}
+	if conv_sz > 0 && src_conv.handle != 0 && dst_conv.handle != 0 {
+		qwen4_vk_hybrid_cmd_copy_raw(&command, src_conv, 0, dst_conv, 0, conv_sz)
+	}
+	if ple_sz > 0 && src_ple.handle != 0 && dst_ple.handle != 0 {
+		qwen4_vk_hybrid_cmd_copy_raw(&command, src_ple, 0, dst_ple, 0, ple_sz)
+	}
+	qwen4_vk_hybrid_cmd_copy_end(&command, false)
+	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+	}
+	return .None
+}
+
 // qwen4_vk_hybrid_snapshot_save captures the exact sequential state of
 // `state` at its current position: device bind caches copied
-// device-to-device into the snapshot buffers, host slices copied into the
-// mirrors, plus `pos` and the PLE token history.
+// device-to-device into the snapshot buffers in one submission, host slices
+// copied into the mirrors only when the GPU trunk is off (on the trunk path
+// the host slices are stale and never read), plus `pos` and the PLE token
+// history. The saved image is a base image: any verified-token record from
+// an earlier snap-after-first fill is cleared.
 qwen4_vk_hybrid_snapshot_save :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
@@ -2717,24 +3264,27 @@ qwen4_vk_hybrid_snapshot_save :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
-	rec_slot := 0
-	for layer in 0 ..< len(executor.weights.blocks) {
-		if executor.weights.blocks[layer].kind != .Recurrent {
-			continue
+	if !executor.trunk_enabled {
+		rec_slot := 0
+		for layer in 0 ..< len(executor.weights.blocks) {
+			if executor.weights.blocks[layer].kind != .Recurrent {
+				continue
+			}
+			host := &state.recurrent[layer]
+			if len(host.state) < rec_elems || len(host.conv) < conv_elems {
+				return .Unsupported_Weights
+			}
+			copy(snap.host_rec[rec_slot*rec_elems:][:rec_elems], host.state[:rec_elems])
+			copy(snap.host_conv[rec_slot*conv_elems:][:conv_elems], host.conv[:conv_elems])
+			rec_slot += 1
 		}
-		host := &state.recurrent[layer]
-		if len(host.state) < rec_elems || len(host.conv) < conv_elems {
-			return .Unsupported_Weights
+		if state.ple.has_table && len(snap.host_ple) > 0 {
+			copy(snap.host_ple, state.ple.conv_hist[:len(snap.host_ple)])
 		}
-		copy(snap.host_rec[rec_slot*rec_elems:][:rec_elems], host.state[:rec_elems])
-		copy(snap.host_conv[rec_slot*conv_elems:][:conv_elems], host.conv[:conv_elems])
-		rec_slot += 1
-	}
-	if state.ple.has_table && len(snap.host_ple) > 0 {
-		copy(snap.host_ple, state.ple.conv_hist[:len(snap.host_ple)])
 	}
 	snap.pos = state.pos
 	snap.ple_history = state.ple.history
+	snap.verified_count = 0
 	if executor.trunk_enabled {
 		if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, false); bind_err != .None {
 			return bind_err
@@ -2743,20 +3293,15 @@ qwen4_vk_hybrid_snapshot_save :: proc(
 		if bind.state != state || !bind.bound {
 			return .Invalid_Argument
 		}
-		if snap.recurrent_sz > 0 {
-			if err := vk.copy_buffer(&executor.ctx, &snap.recurrent, &bind.recurrent, snap.recurrent_sz); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
-		}
-		if snap.conv_sz > 0 {
-			if err := vk.copy_buffer(&executor.ctx, &snap.conv, &bind.conv, snap.conv_sz); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
-		}
-		if snap.ple_conv_sz > 0 {
-			if err := vk.copy_buffer(&executor.ctx, &snap.ple_conv, &bind.ple_conv, snap.ple_conv_sz); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
+		if copy_err := qwen4_vk_hybrid_snapshot_copy_all(
+			executor,
+			&snap.recurrent, &snap.conv, &snap.ple_conv,
+			&bind.recurrent, &bind.conv, &bind.ple_conv,
+			min(snap.recurrent_sz, bind.recurrent.size),
+			min(snap.conv_sz, bind.conv.size),
+			min(snap.ple_conv_sz, bind.ple_conv.size),
+		); copy_err != .None {
+			return copy_err
 		}
 	}
 	snap.valid = true
@@ -2773,40 +3318,37 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
-	rec_slot := 0
-	for layer in 0 ..< len(executor.weights.blocks) {
-		if executor.weights.blocks[layer].kind != .Recurrent {
-			continue
+	if !executor.trunk_enabled {
+		rec_slot := 0
+		for layer in 0 ..< len(executor.weights.blocks) {
+			if executor.weights.blocks[layer].kind != .Recurrent {
+				continue
+			}
+			host := &state.recurrent[layer]
+			if len(host.state) < rec_elems || len(host.conv) < conv_elems {
+				return .Unsupported_Weights
+			}
+			copy(host.state[:rec_elems], snap.host_rec[rec_slot*rec_elems:][:rec_elems])
+			copy(host.conv[:conv_elems], snap.host_conv[rec_slot*conv_elems:][:conv_elems])
+			rec_slot += 1
 		}
-		host := &state.recurrent[layer]
-		if len(host.state) < rec_elems || len(host.conv) < conv_elems {
-			return .Unsupported_Weights
+		if state.ple.has_table && len(snap.host_ple) > 0 {
+			copy(state.ple.conv_hist[:len(snap.host_ple)], snap.host_ple)
 		}
-		copy(host.state[:rec_elems], snap.host_rec[rec_slot*rec_elems:][:rec_elems])
-		copy(host.conv[:conv_elems], snap.host_conv[rec_slot*conv_elems:][:conv_elems])
-		rec_slot += 1
-	}
-	if state.ple.has_table && len(snap.host_ple) > 0 {
-		copy(state.ple.conv_hist[:len(snap.host_ple)], snap.host_ple)
 	}
 	state.ple.history = snap.ple_history
 	state.pos = snap.pos
 	if executor.trunk_enabled && executor.trunk_bind.bound && executor.trunk_bind.state == state {
 		bind := &executor.trunk_bind
-		if snap.recurrent_sz > 0 && snap.recurrent_sz <= bind.recurrent.size {
-			if err := vk.copy_buffer(&executor.ctx, &bind.recurrent, &snap.recurrent, snap.recurrent_sz); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
-		}
-		if snap.conv_sz > 0 && snap.conv_sz <= bind.conv.size {
-			if err := vk.copy_buffer(&executor.ctx, &bind.conv, &snap.conv, snap.conv_sz); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
-		}
-		if snap.ple_conv_sz > 0 && snap.ple_conv_sz <= bind.ple_conv.size {
-			if err := vk.copy_buffer(&executor.ctx, &bind.ple_conv, &snap.ple_conv, snap.ple_conv_sz); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
+		if copy_err := qwen4_vk_hybrid_snapshot_copy_all(
+			executor,
+			&bind.recurrent, &bind.conv, &bind.ple_conv,
+			&snap.recurrent, &snap.conv, &snap.ple_conv,
+			min(snap.recurrent_sz, bind.recurrent.size),
+			min(snap.conv_sz, bind.conv.size),
+			min(snap.ple_conv_sz, bind.ple_conv.size),
+		); copy_err != .None {
+			return copy_err
 		}
 	}
 	return .None
@@ -2814,14 +3356,21 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 
 // qwen4_vk_hybrid_commit_or_rollback leaves `state` in the exact state of
 // having executed `tokens[0:accepted_count]` at `base_pos`, whether the
-// speculative window was fully accepted or not: the snapshot taken at
-// `base_pos` is restored (recurrent matrices, GDN convolution histories,
-// PLE convolution history and token history; KV/indexer cells past the
-// accepted prefix are overwritten by the replay) and the accepted tokens
-// are replayed through the same batched kernels that verified them, which
-// makes the result bit-identical to a clean batched execution of the
-// prefix. `accepted_count` may be 0 (pure rollback) through the window
-// size; `committed_tokens` must hold at least `accepted_count` tokens.
+// speculative window was fully accepted or not. `accepted_count` may be 0
+// (pure rollback of a base snapshot) through the window size;
+// `committed_tokens` must hold at least `accepted_count` tokens.
+//
+// Fast paths, in order:
+//   - a snap-after-first image whose verified window matches the committed
+//     prefix and was fully accepted (or whose state is already the verified
+//     end state): no restore, no replay.
+//   - a snap-after-first image with `accepted_count == 1`: one restore
+//     submission, zero replay (the caller owns `state.res_hc`, taken from
+//     the verified row of token 0).
+//   - a snap-after-first image with `accepted_count > 1`: restore, then
+//     replay only `committed_tokens[1:accepted_count]` without logits.
+//   - a base snapshot: restore and replay the accepted prefix without
+//     logits (a replay never needs the vocab-wide head).
 qwen4_vk_hybrid_commit_or_rollback :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
@@ -2844,6 +3393,44 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	if base_pos+accepted_count > state.max_seq {
 		return .Invalid_Argument
 	}
+	if snap.pos != base_pos && snap.pos != base_pos+1 {
+		// A stale image from an earlier window must never be restored as if
+		// it were this window's base or post-token-0 state.
+		return .Invalid_Argument
+	}
+	verified_match := snap.verified_count >= accepted_count && accepted_count > 0
+	for index in 0 ..< accepted_count {
+		if !verified_match || committed_tokens[index] != snap.verified_tokens[index] {
+			verified_match = false
+			break
+		}
+	}
+	// Full acceptance of a snap-after-first window: the state already is the
+	// committed prefix state, so commit is free.
+	if verified_match && accepted_count == snap.verified_count &&
+	   snap.pos == base_pos+1 && state.pos == base_pos+accepted_count {
+		return .None
+	}
+	if snap.pos == base_pos+1 {
+		// Token 0 of the window is never rejected, so an accepted count of 0
+		// cannot be served from a post-token-0 image; the committed prefix
+		// must also match the verified window's prefix.
+		if accepted_count == 0 || !verified_match {
+			return .Invalid_Argument
+		}
+		if restore_err := qwen4_vk_hybrid_snapshot_restore(executor, state, snap); restore_err != .None {
+			return restore_err
+		}
+		state.pos = base_pos+1
+		if accepted_count == 1 {
+			return .None
+		}
+		_, replay_err := qwen4_vk_hybrid_forward_batch(
+			executor.weights, state, scratch, pool, executor,
+			committed_tokens[1:accepted_count], base_pos+1, false,
+		)
+		return replay_err
+	}
 	if restore_err := qwen4_vk_hybrid_snapshot_restore(executor, state, snap); restore_err != .None {
 		return restore_err
 	}
@@ -2853,7 +3440,7 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	}
 	_, replay_err := qwen4_vk_hybrid_forward_batch(
 		executor.weights, state, scratch, pool, executor,
-		committed_tokens[:accepted_count], base_pos, true,
+		committed_tokens[:accepted_count], base_pos, false,
 	)
 	return replay_err
 }
