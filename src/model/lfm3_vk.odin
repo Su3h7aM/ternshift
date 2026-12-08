@@ -1,0 +1,2182 @@
+package model
+
+// LFM3 Vulkan compute executor.
+//
+// This file is the device counterpart of the host loader in `lfm3_weights.odin`:
+// `lfm3_vk_init` takes already-loaded weights, uploads all 287 LFM3 tensors into
+// one device-local weight arena, and pre-allocates every activation, KV cache,
+// ShortConv history and descriptor set a forward pass touches. It hands each
+// mapped GGUF page back to the kernel as it goes (`MADV_DONTNEED`), so Peak RSS
+// stays at the staging footprint instead of the whole 1 GiB file, and the caller
+// is free to close the model as soon as init returns. A forward pass then records
+// one command buffer and allocates nothing on the host or the device.
+//
+// Execution shape
+//   - Decode (`T == 1`) runs the Wave64 quantized GEMV kernels, one dispatch per
+//     weight matrix, with independent matrices issued back to back between two
+//     barriers (`q`/`k`/`v`/gate, FFN gate/up).
+//   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, so a
+//     weight block is dequantized once per token tile instead of once per token.
+//   - Everything else (embedding, RMSNorm, RoPE, attention, ShortConv, SwiGLU)
+//     uses the `lfm3_*` kernels unchanged; they are all batch-aware.
+//
+// Tensors live in three arenas (`weights`, `acts`, `state`) and every descriptor
+// binds an explicit byte offset, which keeps the graph free of per-token
+// descriptor writes: the only dynamic binding, the final norm's row offset,
+// changes with the batch size, not per token.
+//
+// Layer graph, matching `llama_model_lfm3::graph` in llama.cpp (the reference
+// these logits are verified against). The post norms act on the mixer output
+// **before** the residual add, not on the residual stream:
+//
+//	h   = rms_norm(x, attn_norm)
+//	m   = mixer(h)                      # ShortConv or gated GQA attention
+//	m   = rms_norm(m, attn_post_norm)   # when the file has post norms
+//	s   = m + x                         # attention residual
+//	h2  = rms_norm(s, ffn_norm)
+//	y   = down(silu(gate(h2)) * up(h2))
+//	y   = rms_norm(y, ffn_post_norm)    # when the file has post norms
+//	x   = y + s                         # FFN residual
+//
+// Because the residual add writes back over the layer input, every layer uses
+// the same two hidden buffers: `x_a` in and out, `x_b` for the running sum.
+//
+// Dependencies: `../vk` for the device objects and `../tensor` for the dtype set.
+// This is the only file in the package that talks to Vulkan.
+
+import "core:math"
+import "core:mem"
+import "core:slice"
+import "core:sys/linux"
+import "vendor:vulkan"
+import tensor "../tensor"
+import vk "../vk"
+
+// LFM3_VK_GEMM_TILE is the number of tokens one GEMM workgroup covers. It must
+// match TOKENS_PER_TILE in shaders/gemm_q{4,5,6}_k.comp.
+LFM3_VK_GEMM_TILE :: 8
+
+// LFM3_VK_GEMV_ROWS_PER_LANE matches ROWS_PER_LANE in the GEMV shaders.
+LFM3_VK_GEMV_ROWS_PER_LANE :: 4
+
+// LFM3_VK_GEMV_UNIT is the number of elements one GEMV lane covers per pass.
+LFM3_VK_GEMV_UNIT :: 32
+
+// LFM3_VK_WEIGHT_TAIL_BYTES is the slack after every weight tensor. The Q6_K
+// kernels fold an odd-width block header into a 32-bit word and read up to one
+// word past the last block.
+LFM3_VK_WEIGHT_TAIL_BYTES :: 16
+
+// LFM3_VK_WEIGHT_ALIGN keeps every weight tensor start aligned to a cache line
+// and to the device's storage-buffer offset alignment.
+LFM3_VK_WEIGHT_ALIGN :: 256
+
+// LFM3_VK_DESCRIPTOR_SETS and LFM3_VK_DESCRIPTOR_STORAGE bound the executor's
+// private descriptor pool: each weight matrix needs a GEMV set and a GEMM set
+// because the two pipelines own different descriptor set layouts.
+LFM3_VK_DESCRIPTOR_SETS :: 1024
+LFM3_VK_DESCRIPTOR_STORAGE :: 2048
+
+// LFM3_VK_MAX_BATCH is the prefill depth the activation arena is sized for when
+// the caller does not ask for one.
+LFM3_VK_MAX_BATCH :: 512
+
+// LFM3_VK_MAX_SEQ caps the default KV cache length: the observed files declare a
+// 262144-token context, and an F32 cache for every attention layer at that size
+// would not fit in VRAM.
+LFM3_VK_MAX_SEQ :: 4096
+
+// LFM3_VK_PROFILE_MAX_OPS bounds the per-forward timestamp count: one op per
+// layer stage (four norms, five projections, mixer, SwiGLU).
+LFM3_VK_PROFILE_MAX_OPS :: 512
+
+// LFM3_VK_STAGING_BYTES is the bounce buffer used for uploads and the device-side
+// zero fill. Keeping it small bounds Peak RSS during load.
+LFM3_VK_STAGING_BYTES :: 16 << 20
+
+// LFM3_Vk_Error is the closed set of executor failures. `None` means success.
+LFM3_Vk_Error :: enum {
+	None,
+	Device_Unavailable,
+	Unsupported_Device,
+	Weights_Load,
+	Shader_Missing,
+	Pipeline_Failed,
+	Descriptor_Failed,
+	Out_Of_Memory,
+	Buffer_Failed,
+	Invalid_Argument,
+	Batch_Too_Large,
+	Sequence_Too_Long,
+	Submit_Failed,
+	Transfer_Failed,
+}
+
+// lfm3_vk_error_string names a failure for diagnostics and test output.
+lfm3_vk_error_string :: proc(err: LFM3_Vk_Error) -> string {
+	switch err {
+	case .None:
+		return "no error"
+	case .Device_Unavailable:
+		return "no usable Vulkan compute device"
+	case .Unsupported_Device:
+		return "device does not support the required Wave64 compute shape"
+	case .Weights_Load:
+		return "could not load LFM3 weights"
+	case .Shader_Missing:
+		return "compiled shader missing; run `mise run shaders`"
+	case .Pipeline_Failed:
+		return "compute pipeline creation failed"
+	case .Descriptor_Failed:
+		return "descriptor allocation failed"
+	case .Out_Of_Memory:
+		return "host allocation failed"
+	case .Buffer_Failed:
+		return "device buffer creation failed"
+	case .Invalid_Argument:
+		return "invalid argument"
+	case .Batch_Too_Large:
+		return "batch larger than the pre-allocated maximum"
+	case .Sequence_Too_Long:
+		return "sequence position beyond the KV cache"
+	case .Submit_Failed:
+		return "command submission failed"
+	case .Transfer_Failed:
+		return "device transfer failed"
+	}
+	return "unknown error"
+}
+
+// LFM3_Vk_Op is one profiled stage. The timestamp profiler accumulates GPU
+// nanoseconds per member across a forward pass.
+LFM3_Vk_Op :: enum u8 {
+	Embed,
+	Norm,
+	Qkv,
+	Qk_Norm_Rope,
+	Attn,
+	Shortconv,
+	Ffn_Gate_Up,
+	Ffn_Down,
+	Lm_Head,
+}
+
+// LFM3_VK_OP_COUNT is the number of profiled stages.
+LFM3_VK_OP_COUNT :: 9
+
+// lfm3_vk_op_name is the label the benchmark prints for each stage.
+lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
+	switch op {
+	case .Embed:
+		return "embed"
+	case .Norm:
+		return "rms_norm"
+	case .Qkv:
+		return "qkv_gemv"
+	case .Qk_Norm_Rope:
+		return "qk_norm_rope"
+	case .Attn:
+		return "attn"
+	case .Shortconv:
+		return "shortconv"
+	case .Ffn_Gate_Up:
+		return "ffn_gate_up"
+	case .Ffn_Down:
+		return "ffn_down"
+	case .Lm_Head:
+		return "lm_head"
+	}
+	return "unknown"
+}
+
+// LFM3_Vk_Options configures a device executor.
+//
+// `max_seq` is the KV cache length (0 selects min(context_length, 4096)),
+// `max_batch` the deepest prefill (0 selects 512), and `profile` enables the GPU
+// timestamp pass. Larger values cost VRAM, never correctness.
+LFM3_Vk_Options :: struct {
+	max_seq:   int,
+	max_batch: int,
+	profile:   bool,
+}
+
+// Arena_Space names the device buffer a tensor lives in.
+@(private)
+Arena_Space :: enum u8 {
+	Weights,
+	Acts,
+	State,
+}
+
+// Gpu_Tensor is one tensor's slice of an arena: a byte range plus the geometry
+// the dispatch planner needs.
+@(private)
+Gpu_Tensor :: struct {
+	offset: u64,
+	bytes:  u64,
+	rows:   int,
+	cols:   int,
+	dtype:  tensor.DType,
+	space:  Arena_Space,
+}
+
+// Gpu_Slice is an explicit (buffer, offset, range) view used to build descriptors
+// without ever binding a whole arena.
+@(private)
+Gpu_Slice :: struct {
+	buffer: ^vk.Buffer,
+	offset: u64,
+	size:   u64,
+}
+
+// LFM3_Vk_Activations is the activation arena layout. Rows are
+// `max_batch + LFM3_VK_GEMM_TILE` so a GEMM tail tile always has valid memory to
+// read and write.
+@(private)
+LFM3_Vk_Activations :: struct {
+	x_a:       Gpu_Tensor,
+	x_b:       Gpu_Tensor,
+	h:         Gpu_Tensor,
+	h2:        Gpu_Tensor,
+	m:         Gpu_Tensor,
+	m2:        Gpu_Tensor,
+	q:         Gpu_Tensor,
+	k:         Gpu_Tensor,
+	v:         Gpu_Tensor,
+	attn_out:  Gpu_Tensor,
+	attn_gate: Gpu_Tensor,
+	bcx:       Gpu_Tensor,
+	gate:      Gpu_Tensor,
+	up:        Gpu_Tensor,
+	buf:       Gpu_Tensor,
+	lm_in:     Gpu_Tensor,
+}
+
+// LFM3_Vk_Layer is one layer's device weights, cache state and the pre-allocated
+// descriptor sets of every dispatch it issues.
+@(private)
+LFM3_Vk_Layer :: struct {
+	kind: LFM3_Layer_Kind,
+
+	attn_norm:           Gpu_Tensor,
+	post_attention_norm: Gpu_Tensor,
+	ffn_norm:            Gpu_Tensor,
+	post_ffw_norm:       Gpu_Tensor,
+	ffn_gate:            Gpu_Tensor,
+	ffn_up:              Gpu_Tensor,
+	ffn_down:            Gpu_Tensor,
+	shortconv_conv:      Gpu_Tensor,
+	shortconv_in_proj:   Gpu_Tensor,
+	shortconv_out_proj:  Gpu_Tensor,
+	attn_q:              Gpu_Tensor,
+	attn_k:              Gpu_Tensor,
+	attn_v:              Gpu_Tensor,
+	attn_q_norm:         Gpu_Tensor,
+	attn_k_norm:         Gpu_Tensor,
+	attn_gate:           Gpu_Tensor,
+	attn_output:         Gpu_Tensor,
+
+	has_post_attention_norm: bool,
+	has_post_ffw_norm:       bool,
+
+	n_head_kv:  int,
+	k_cache:    Gpu_Tensor,
+	v_cache:    Gpu_Tensor,
+	conv_state: Gpu_Tensor,
+
+	// One set per dispatch. GEMV and GEMM need separate sets (`_g` / `_m`)
+	// because each pipeline owns its own descriptor set layout.
+	ds_norm:       vulkan.DescriptorSet,
+	ds_post_attn:  vulkan.DescriptorSet,
+	ds_ffn_norm:   vulkan.DescriptorSet,
+	ds_post_ffw:   vulkan.DescriptorSet,
+	ds_add_attn:   vulkan.DescriptorSet,
+	ds_add_ffn:    vulkan.DescriptorSet,
+	ds_in_proj_g:  vulkan.DescriptorSet,
+	ds_in_proj_m:  vulkan.DescriptorSet,
+	ds_conv:       vulkan.DescriptorSet,
+	ds_out_proj_g: vulkan.DescriptorSet,
+	ds_out_proj_m: vulkan.DescriptorSet,
+	ds_q_g:        vulkan.DescriptorSet,
+	ds_q_m:        vulkan.DescriptorSet,
+	ds_k_g:        vulkan.DescriptorSet,
+	ds_k_m:        vulkan.DescriptorSet,
+	ds_v_g:        vulkan.DescriptorSet,
+	ds_v_m:        vulkan.DescriptorSet,
+	ds_gate_g:     vulkan.DescriptorSet,
+	ds_gate_m:     vulkan.DescriptorSet,
+	ds_qk_norm:    vulkan.DescriptorSet,
+	ds_attn:       vulkan.DescriptorSet,
+	ds_attn_out_g: vulkan.DescriptorSet,
+	ds_attn_out_m: vulkan.DescriptorSet,
+	ds_ffn_gate_g: vulkan.DescriptorSet,
+	ds_ffn_gate_m: vulkan.DescriptorSet,
+	ds_ffn_up_g:   vulkan.DescriptorSet,
+	ds_ffn_up_m:   vulkan.DescriptorSet,
+	ds_swiglu:     vulkan.DescriptorSet,
+	ds_ffn_down_g: vulkan.DescriptorSet,
+	ds_ffn_down_m: vulkan.DescriptorSet,
+}
+
+// LFM3_Vk_Pipelines holds every compute pipeline the executor dispatches.
+@(private)
+LFM3_Vk_Pipelines :: struct {
+	embed:        vk.Compute_Pipeline,
+	rms_norm:     vk.Compute_Pipeline,
+	swiglu:       vk.Compute_Pipeline,
+	vec_add:      vk.Compute_Pipeline,
+	qk_norm_rope: vk.Compute_Pipeline,
+	attn:         vk.Compute_Pipeline,
+	shortconv:    vk.Compute_Pipeline,
+	gemv_q4:      vk.Compute_Pipeline,
+	gemv_q5:      vk.Compute_Pipeline,
+	gemv_q6:      vk.Compute_Pipeline,
+	gemm_q4:      vk.Compute_Pipeline,
+	gemm_q5:      vk.Compute_Pipeline,
+	gemm_q6:      vk.Compute_Pipeline,
+}
+
+// LFM3_Vk_Profile is the optional GPU timestamp pass. `ns` holds the accumulated
+// nanoseconds per stage over every forward recorded since the last reset.
+LFM3_Vk_Profile :: struct {
+	enabled:    bool,
+	queries:    vk.Timestamp_Queries,
+	ns:         [LFM3_VK_OP_COUNT]u64,
+	calls:      [LFM3_VK_OP_COUNT]u64,
+	forwards:   u64,
+	slots_used: u32,
+	open_index: u32,
+	open:       bool,
+	op_slots:   [LFM3_VK_PROFILE_MAX_OPS]LFM3_Vk_Op,
+	scratch:    [LFM3_VK_PROFILE_MAX_OPS * 2]u64,
+}
+
+// LFM3_Vk_Executor is the device-resident LFM3 model plus every buffer a forward
+// pass needs.
+//
+// The struct owns its arenas, host-visible mirrors and descriptor pool;
+// `lfm3_vk_destroy` releases exactly those and a zero value destroys cleanly.
+// It borrows the caller's `LFM3_Weights` during `lfm3_vk_init` only: every tensor
+// payload is copied into VRAM and every per-layer fact is copied into `layers`,
+// so the GGUF mapping can be closed as soon as init returns.
+LFM3_Vk_Executor :: struct {
+	allocator:         mem.Allocator,
+	ctx:               vk.Compute_Context,
+	cfg:               LFM3_Config,
+	max_seq:           int,
+	max_batch:         int,
+	binding_alignment: u64,
+
+	weight_buffer: vk.Buffer,
+	weight_bytes:  u64,
+	act_buffer:    vk.Buffer,
+	act_bytes:     u64,
+	state_buffer:  vk.Buffer,
+	state_bytes:   u64,
+	logits_buffer: vk.Buffer,
+	token_buffer:  vk.Buffer,
+
+	host_logits: []f32,
+
+	pool: vulkan.DescriptorPool,
+
+	token_embd:  Gpu_Tensor,
+	output_norm: Gpu_Tensor,
+	rope_freqs:  Gpu_Tensor,
+	layers:      []LFM3_Vk_Layer,
+	acts:        LFM3_Vk_Activations,
+	final_x:     Gpu_Tensor,
+
+	pipes: LFM3_Vk_Pipelines,
+
+	ds_embed:      vulkan.DescriptorSet,
+	ds_final_norm: vulkan.DescriptorSet,
+	ds_lm_head:    vulkan.DescriptorSet,
+	lm_row_offset: u64,
+
+	kernels_ready: bool,
+	profile:       LFM3_Vk_Profile,
+}
+
+// ---------------------------------------------------------------------------
+// Push-constant mirrors
+// ---------------------------------------------------------------------------
+
+@(private)
+Lfm3_Vk_Rms_Params :: struct #packed {
+	n:              u32,
+	has_residual:   u32,
+	write_residual: u32,
+	eps:            f32,
+}
+
+@(private)
+Lfm3_Vk_Gemv_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+}
+
+@(private)
+Lfm3_Vk_Gemm_Params :: struct #packed {
+	n:        u32,
+	k:        u32,
+	n_tokens: u32,
+	reserved: u32,
+}
+
+@(private)
+Lfm3_Vk_Qk_Params :: struct #packed {
+	n_tokens:     u32,
+	n_head:       u32,
+	n_head_kv:    u32,
+	head_dim:     u32,
+	n_rot:        u32,
+	pos_base:     u32,
+	has_factors:  u32,
+	kv_cache_f16: u32,
+	freq_base:    f32,
+	eps:          f32,
+}
+
+@(private)
+Lfm3_Vk_Attn_Params :: struct #packed {
+	n_tokens:     u32,
+	n_head:       u32,
+	n_head_kv:    u32,
+	head_dim:     u32,
+	start_pos:    u32,
+	swa_window:   u32,
+	has_gate:     u32,
+	kv_cache_f16: u32,
+	scale:        f32,
+}
+
+@(private)
+Lfm3_Vk_Conv_Params :: struct #packed {
+	n_tokens: u32,
+	d_inner:  u32,
+	l_cache:  u32,
+}
+
+@(private)
+Lfm3_Vk_Count_Params :: struct #packed {
+	count: u32,
+}
+
+@(private)
+Lfm3_Vk_Embed_Params :: struct #packed {
+	n_tokens: u32,
+	n_embd:   u32,
+}
+
+#assert(size_of(Lfm3_Vk_Rms_Params) == 16)
+#assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
+#assert(size_of(Lfm3_Vk_Gemm_Params) == 16)
+#assert(size_of(Lfm3_Vk_Qk_Params) == 40)
+#assert(size_of(Lfm3_Vk_Attn_Params) == 36)
+#assert(size_of(Lfm3_Vk_Conv_Params) == 12)
+#assert(size_of(Lfm3_Vk_Count_Params) == 4)
+#assert(size_of(Lfm3_Vk_Embed_Params) == 8)
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_vk_align_up :: proc(value, alignment: u64) -> u64 {
+	if alignment == 0 {
+		return value
+	}
+	return (value + alignment - 1) / alignment * alignment
+}
+
+// lfm3_vk_gemv_plan mirrors the GEMV dispatch planner in src/vk: one Wave64
+// workgroup covers `rows_per_group` rows, and lanes share a row as evenly as
+// possible while keeping idle lanes at or below one eighth.
+@(private)
+lfm3_vk_gemv_plan :: proc(n, k: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+	units_per_row := k / LFM3_VK_GEMV_UNIT
+	ensure(units_per_row > 0, "GEMV unit must divide k")
+	log2_lanes := 6
+	for ; log2_lanes >= 0; log2_lanes -= 1 {
+		lanes_per_row := 1 << uint(log2_lanes)
+		units_per_lane := (units_per_row + lanes_per_row - 1) / lanes_per_row
+		used := units_per_lane * lanes_per_row
+		if (used - units_per_row) * 8 <= used {
+			break
+		}
+	}
+	lanes_per_row := 1 << uint(log2_lanes)
+	rows_per_group := 64 / lanes_per_row * LFM3_VK_GEMV_ROWS_PER_LANE
+	params = Lfm3_Vk_Gemv_Params {
+		n                  = u32(n),
+		k                  = u32(k),
+		output_offset      = 0,
+		lanes_per_row_log2 = u32(log2_lanes),
+	}
+	return params, u32((n + rows_per_group - 1) / rows_per_group)
+}
+
+// lfm3_vk_gemm_groups returns the workgroup counts of one GEMM dispatch: one
+// workgroup per 64 weight rows and per token tile.
+@(private)
+lfm3_vk_gemm_groups :: proc(n, tokens: int) -> (x, y: u32) {
+	return u32((n + 63) / 64), u32((tokens + LFM3_VK_GEMM_TILE - 1) / LFM3_VK_GEMM_TILE)
+}
+
+// Lfm3_Vk_Kernel names the quantized kernel family that consumes a weight dtype.
+@(private)
+Lfm3_Vk_Kernel :: enum u8 {
+	Q4_K,
+	Q5_K,
+	Q6_K,
+}
+
+@(private)
+lfm3_vk_kernel :: proc(dtype: tensor.DType) -> (Lfm3_Vk_Kernel, bool) {
+	switch dtype {
+	case .Q4_K:
+		return .Q4_K, true
+	case .Q5_K:
+		return .Q5_K, true
+	case .Q6_K:
+		return .Q6_K, true
+	case .F32, .F16, .BF16, .Q8_0, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+		return .Q4_K, false
+	}
+	return .Q4_K, false
+}
+
+@(private)
+lfm3_vk_gemv_pipeline :: proc(ex: ^LFM3_Vk_Executor, kernel: Lfm3_Vk_Kernel) -> ^vk.Compute_Pipeline {
+	switch kernel {
+	case .Q4_K:
+		return &ex.pipes.gemv_q4
+	case .Q5_K:
+		return &ex.pipes.gemv_q5
+	case .Q6_K:
+		return &ex.pipes.gemv_q6
+	}
+	return &ex.pipes.gemv_q4
+}
+
+@(private)
+lfm3_vk_gemm_pipeline :: proc(ex: ^LFM3_Vk_Executor, kernel: Lfm3_Vk_Kernel) -> ^vk.Compute_Pipeline {
+	switch kernel {
+	case .Q4_K:
+		return &ex.pipes.gemm_q4
+	case .Q5_K:
+		return &ex.pipes.gemm_q5
+	case .Q6_K:
+		return &ex.pipes.gemm_q6
+	}
+	return &ex.pipes.gemm_q4
+}
+
+// ---------------------------------------------------------------------------
+// Descriptors
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_vk_gpu_slice :: proc(ex: ^LFM3_Vk_Executor, gpu: Gpu_Tensor) -> Gpu_Slice {
+	buffer: ^vk.Buffer
+	switch gpu.space {
+	case .Weights:
+		buffer = &ex.weight_buffer
+	case .Acts:
+		buffer = &ex.act_buffer
+	case .State:
+		buffer = &ex.state_buffer
+	}
+	return Gpu_Slice{buffer = buffer, offset = gpu.offset, size = gpu.bytes}
+}
+
+@(private)
+lfm3_vk_write_set :: proc(
+	ex: ^LFM3_Vk_Executor,
+	set: vulkan.DescriptorSet,
+	parts: []Gpu_Slice,
+) {
+	if len(parts) == 0 {
+		return
+	}
+	ensure(len(parts) <= vk.MAX_PIPELINE_BINDINGS, "descriptor set has more parts than bindings")
+	infos: [vk.MAX_PIPELINE_BINDINGS]vulkan.DescriptorBufferInfo
+	writes: [vk.MAX_PIPELINE_BINDINGS]vulkan.WriteDescriptorSet
+	for part, index in parts {
+		infos[index] = vulkan.DescriptorBufferInfo {
+			buffer = part.buffer.handle,
+			offset = vulkan.DeviceSize(part.offset),
+			range  = vulkan.DeviceSize(part.size),
+		}
+		writes[index] = vulkan.WriteDescriptorSet {
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = set,
+			dstBinding      = u32(index),
+			dstArrayElement = 0,
+			descriptorCount = 1,
+			descriptorType  = .STORAGE_BUFFER,
+			pBufferInfo     = &infos[index],
+		}
+	}
+	vulkan.UpdateDescriptorSets(ex.ctx.device, u32(len(parts)), &writes[0], 0, nil)
+}
+
+// lfm3_vk_make_set allocates one descriptor set from the executor pool and points
+// binding `i` at `parts[i]` with an explicit offset and range.
+@(private)
+lfm3_vk_make_set :: proc(
+	ex: ^LFM3_Vk_Executor,
+	pipeline: ^vk.Compute_Pipeline,
+	parts: []Gpu_Slice,
+) -> (
+	set: vulkan.DescriptorSet,
+	err: LFM3_Vk_Error,
+) {
+	ensure(len(parts) <= pipeline.bindings, "descriptor set has more parts than bindings")
+	allocate_info := vulkan.DescriptorSetAllocateInfo {
+		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
+		descriptorPool     = ex.pool,
+		descriptorSetCount = 1,
+		pSetLayouts        = &pipeline.descriptor_set_layout,
+	}
+	result := vulkan.AllocateDescriptorSets(ex.ctx.device, &allocate_info, &set)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Descriptor_Failed
+	}
+	lfm3_vk_write_set(ex, set, parts)
+	return set, .None
+}
+
+@(private)
+lfm3_vk_bind_set :: proc(command: ^vk.Command, set: vulkan.DescriptorSet) {
+	handle := set
+	vulkan.CmdBindDescriptorSets(command.buffer, .COMPUTE, command.layout, 0, 1, &handle, 0, nil)
+}
+
+// ---------------------------------------------------------------------------
+// Lifetime
+// ---------------------------------------------------------------------------
+
+@(private)
+Tensor_Slot :: struct {
+	offset: u64,
+	bytes:  u64,
+	data:   []u8,
+	// mapped is true when `data` points into the read-only GGUF mapping, which is
+	// the only memory the upload may hand back to the kernel. Host-side scratch
+	// (the transposed ShortConv kernels) must never be released.
+	mapped: bool,
+}
+
+// lfm3_vk_init builds a device-resident copy of the LFM3 model at `path`.
+//
+// Loading is strict: a missing shader, an unsupported weight dtype, or a failed
+// upload fails the whole init and releases everything already acquired, leaving a
+// zeroed executor that `lfm3_vk_destroy` accepts.
+lfm3_vk_init :: proc(
+	ex: ^LFM3_Vk_Executor,
+	weights: ^LFM3_Weights,
+	options: LFM3_Vk_Options = {},
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (
+	err: LFM3_Vk_Error,
+) {
+	ensure(ex != nil, "executor must not be nil")
+	ensure(weights != nil, "weights must not be nil")
+	ex.allocator = allocator
+
+	if vk_err := vk.vk_init(&ex.ctx); vk_err != .None {
+		return .Device_Unavailable
+	}
+	// The GEMV kernels are Wave64 kernels: every lane of one workgroup must be in
+	// the same subgroup, and the dispatch planner assumes 64 invocations.
+	if ex.ctx.caps.subgroup_size != 64 || ex.ctx.caps.max_compute_workgroup_invocations < 64 {
+		vk.vk_destroy(&ex.ctx)
+		ex.ctx = {}
+		return .Unsupported_Device
+	}
+
+	properties: vulkan.PhysicalDeviceProperties
+	vulkan.GetPhysicalDeviceProperties(ex.ctx.physical_device, &properties)
+	ex.binding_alignment = max(u64(properties.limits.minStorageBufferOffsetAlignment), 16)
+
+	ex.max_batch = options.max_batch > 0 ? options.max_batch : LFM3_VK_MAX_BATCH
+	ex.max_batch = max(ex.max_batch, LFM3_VK_GEMM_TILE)
+
+	defer if err != .None {
+		lfm3_vk_destroy(ex)
+	}
+
+	if pool_err := lfm3_vk_create_pool(ex); pool_err != .None {
+		return pool_err
+	}
+	if pipe_err := lfm3_vk_create_pipelines(ex); pipe_err != .None {
+		return pipe_err
+	}
+	ex.kernels_ready = true
+
+	if load_err := lfm3_vk_upload_weights(ex, weights, options, loc); load_err != .None {
+		return load_err
+	}
+	if build_err := lfm3_vk_build_graph(ex); build_err != .None {
+		return build_err
+	}
+	if options.profile {
+		if prof_err := lfm3_vk_profile_init(ex); prof_err != .None {
+			return prof_err
+		}
+	}
+	return .None
+}
+
+// lfm3_vk_destroy releases every object the executor owns. A zeroed executor and
+// a second call are no-ops.
+lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
+	if ex == nil {
+		return
+	}
+	if ex.ctx.device != nil {
+		if ex.profile.queries.pool != 0 {
+			vk.destroy_timestamp_queries(&ex.ctx, &ex.profile.queries)
+		}
+		pipes := &ex.pipes
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.embed)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.rms_norm)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.swiglu)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.vec_add)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.qk_norm_rope)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.shortconv)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q4)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q5)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q6)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q4)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q5)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q6)
+
+		if ex.pool != 0 {
+			vulkan.DestroyDescriptorPool(ex.ctx.device, ex.pool, nil)
+		}
+		vk.destroy_buffer(&ex.ctx, &ex.weight_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.act_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.logits_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.token_buffer)
+		vk.vk_destroy(&ex.ctx)
+	}
+
+	allocator := ex.allocator
+	delete(ex.host_logits, allocator)
+	delete(ex.layers, allocator)
+	// `ex.cfg` holds borrowed slices that the caller's weights own, so it is
+	// dropped without a config destroy.
+	ex^ = {}
+}
+
+@(private)
+lfm3_vk_create_pool :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	sizes := [1]vulkan.DescriptorPoolSize {
+		{type = .STORAGE_BUFFER, descriptorCount = LFM3_VK_DESCRIPTOR_STORAGE},
+	}
+	info := vulkan.DescriptorPoolCreateInfo {
+		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		maxSets       = LFM3_VK_DESCRIPTOR_SETS,
+		poolSizeCount = u32(len(sizes)),
+		pPoolSizes    = &sizes[0],
+	}
+	result := vulkan.CreateDescriptorPool(ex.ctx.device, &info, nil, &ex.pool)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		ex.pool = 0
+		return .Descriptor_Failed
+	}
+	return .None
+}
+
+@(private)
+lfm3_vk_load_pipeline :: proc(
+	ex: ^LFM3_Vk_Executor,
+	name: string,
+	bindings: int,
+	push_size: u32,
+	out: ^vk.Compute_Pipeline,
+) -> LFM3_Vk_Error {
+	shader, shader_err := vk.load_shader(name, ex.allocator)
+	if shader_err != .None {
+		return .Shader_Missing
+	}
+	defer vk.destroy_shader(&shader, ex.allocator)
+	pipeline, pipeline_err := vk.create_compute_pipeline(&ex.ctx, shader.words, bindings, push_size)
+	if pipeline_err != .None {
+		return .Pipeline_Failed
+	}
+	out^ = pipeline
+	return .None
+}
+
+@(private)
+lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	pipes := &ex.pipes
+	lfm3_vk_load_pipeline(ex, "lfm3_embed_q6_k.spv", 3, size_of(Lfm3_Vk_Embed_Params), &pipes.embed) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_rms_norm.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_vec_add.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.vec_add) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_qk_norm_rope_kv.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q6) or_return
+	lfm3_vk_load_pipeline(ex, "gemm_q4_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q4) or_return
+	lfm3_vk_load_pipeline(ex, "gemm_q5_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q5) or_return
+	lfm3_vk_load_pipeline(ex, "gemm_q6_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q6) or_return
+	return .None
+}
+
+// lfm3_vk_release_pages hands the mapped GGUF pages just consumed back to the
+// kernel so the file mapping never accumulates in RSS. `data` must be a slice of
+// the read-only mapping: MADV_DONTNEED on anonymous memory would zero live heap
+// pages instead.
+@(private)
+lfm3_vk_release_pages :: proc(data: []u8) {
+	// MADV_DONTNEED: the pages are clean file-backed page cache, so dropping them
+	// from the mapping costs no I/O and keeps Peak RSS at the staging size instead
+	// of the whole model. glibc's posix_madvise() is only advisory here and the
+	// kernel ignores it, so the syscall goes out directly.
+	when ODIN_OS == .Linux {
+		PAGE :: 4096
+		MADV_DONTNEED :: 4
+		if len(data) == 0 {
+			return
+		}
+		base := uintptr(raw_data(data))
+		start := base & ~uintptr(PAGE - 1)
+		end := (base + uintptr(len(data)) + uintptr(PAGE) - 1) & ~uintptr(PAGE - 1)
+		linux.syscall(linux.SYS_madvise, start, end - start, MADV_DONTNEED)
+	} else {
+		_ = data
+	}
+}
+
+@(private)
+lfm3_vk_create_cached_buffer :: proc(ex: ^LFM3_Vk_Executor, size: u64) -> (buffer: vk.Buffer, err: LFM3_Vk_Error) {
+	buffer_info := vulkan.BufferCreateInfo {
+		sType = .BUFFER_CREATE_INFO,
+		size  = vulkan.DeviceSize(size),
+		usage = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
+	}
+	result := vulkan.CreateBuffer(ex.ctx.device, &buffer_info, nil, &buffer.handle)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Buffer_Failed
+	}
+
+	requirements: vulkan.MemoryRequirements
+	vulkan.GetBufferMemoryRequirements(ex.ctx.device, buffer.handle, &requirements)
+
+	wanted := [2]vulkan.MemoryPropertyFlags {
+		{.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED},
+		{.HOST_VISIBLE, .HOST_COHERENT},
+	}
+	memory_type := ~u32(0)
+	for flags in wanted {
+		for index in 0 ..< u32(ex.ctx.memory_properties.memoryTypeCount) {
+			if requirements.memoryTypeBits & (1 << index) == 0 {
+				continue
+			}
+			if flags <= ex.ctx.memory_properties.memoryTypes[index].propertyFlags {
+				memory_type = index
+				break
+			}
+		}
+		if memory_type != ~u32(0) {
+			break
+		}
+	}
+	if memory_type == ~u32(0) {
+		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
+		return {}, .Device_Unavailable
+	}
+
+	allocate_info := vulkan.MemoryAllocateInfo {
+		sType           = .MEMORY_ALLOCATE_INFO,
+		allocationSize  = requirements.size,
+		memoryTypeIndex = memory_type,
+	}
+	result = vulkan.AllocateMemory(ex.ctx.device, &allocate_info, nil, &buffer.memory)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
+		return {}, .Buffer_Failed
+	}
+	if vulkan.BindBufferMemory(ex.ctx.device, buffer.handle, buffer.memory, 0) != .SUCCESS {
+		vulkan.FreeMemory(ex.ctx.device, buffer.memory, nil)
+		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
+		return {}, .Buffer_Failed
+	}
+	if vulkan.MapMemory(
+		ex.ctx.device,
+		buffer.memory,
+		0,
+		vulkan.DeviceSize(vulkan.WHOLE_SIZE),
+		{},
+		&buffer.mapped,
+	) != .SUCCESS {
+		vulkan.FreeMemory(ex.ctx.device, buffer.memory, nil)
+		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
+		return {}, .Buffer_Failed
+	}
+	buffer.size = size
+	buffer.kind = .Host_Visible
+	return buffer, .None
+}
+
+@(private)
+lfm3_vk_zero_buffer :: proc(ex: ^LFM3_Vk_Executor, target: ^vk.Buffer, staging: ^vk.Buffer) -> LFM3_Vk_Error {
+	if staging.mapped == nil || target.size == 0 {
+		return .None
+	}
+	mem.set(staging.mapped, 0, int(staging.size))
+	offset := u64(0)
+	for offset < target.size {
+		size := min(staging.size, target.size - offset)
+		if vk.copy_buffer(&ex.ctx, target, staging, size, offset, 0) != .None {
+			return .Transfer_Failed
+		}
+		offset += size
+	}
+	return .None
+}
+
+@(private)
+lfm3_vk_upload_slot :: proc(
+	ex: ^LFM3_Vk_Executor,
+	staging: ^vk.Buffer,
+	slot: Tensor_Slot,
+) -> LFM3_Vk_Error {
+	if len(slot.data) == 0 {
+		return .None
+	}
+	if staging.mapped == nil {
+		return .Transfer_Failed
+	}
+	src := slot.data
+	written := u64(0)
+	for len(src) > 0 {
+		size := min(len(src), int(staging.size))
+		mem.copy(staging.mapped, raw_data(src), size)
+		if vk.copy_buffer(&ex.ctx, &ex.weight_buffer, staging, u64(size), slot.offset + written, 0) != .None {
+			return .Transfer_Failed
+		}
+		if slot.mapped {
+			lfm3_vk_release_pages(src[:size])
+		}
+		src = src[size:]
+		written += u64(size)
+	}
+	return .None
+}
+
+// lfm3_vk_assign_slot gives one tensor a 256-byte aligned range of the weight
+// arena, reserving the Q6_K tail slack, and records it for the upload pass.
+@(private)
+lfm3_vk_assign_slot :: proc(
+	slots: ^[dynamic]Tensor_Slot,
+	cursor: ^u64,
+	data: []u8,
+	rows, cols: int,
+	dtype: tensor.DType,
+	out: ^Gpu_Tensor,
+) {
+	cursor^ = lfm3_vk_align_up(cursor^, LFM3_VK_WEIGHT_ALIGN)
+	offset := cursor^
+	padded := lfm3_vk_align_up(u64(len(data)) + LFM3_VK_WEIGHT_TAIL_BYTES, 16)
+	cursor^ += padded
+	append(slots, Tensor_Slot{offset = offset, bytes = padded, data = data, mapped = true})
+	if out != nil {
+		out^ = Gpu_Tensor {
+			offset = offset,
+			bytes  = padded,
+			rows   = rows,
+			cols   = cols,
+			dtype  = dtype,
+			space  = .Weights,
+		}
+	}
+}
+
+// lfm3_vk_assign_view assigns one optional tensor view, ignoring absent tensors
+// (the post norms are the only optional LFM3 weights).
+@(private)
+lfm3_vk_assign_view :: proc(
+	slots: ^[dynamic]Tensor_Slot,
+	cursor: ^u64,
+	view: Tensor_View,
+	out: ^Gpu_Tensor,
+) {
+	if view.info == nil {
+		return
+	}
+	lfm3_vk_assign_slot(slots, cursor, view.data, view.rows, view.cols, view.dtype, out)
+}
+
+// lfm3_vk_load_weights opens the GGUF, assigns every tensor a slice of the weight
+// arena, uploads it and closes the file. The ShortConv kernels are uploaded in
+// the tap-major layout the device kernel wants.
+@(private)
+lfm3_vk_upload_weights :: proc(
+	ex: ^LFM3_Vk_Executor,
+	weights: ^LFM3_Weights,
+	options: LFM3_Vk_Options,
+	loc := #caller_location,
+) -> LFM3_Vk_Error {
+	// Only the scalar geometry is copied: the per-layer slices stay owned by the
+	// caller's `LFM3_Weights`, and every per-layer fact the executor needs (kind
+	// and KV head count) is copied into `ex.layers` below.
+	ex.cfg = weights.cfg
+	ex.cfg.head_count_kv = nil
+	ex.cfg.sliding_window_pattern = nil
+
+	cfg := &ex.cfg
+	ex.max_seq = options.max_seq
+	if ex.max_seq <= 0 {
+		ex.max_seq = min(cfg.context_length, LFM3_VK_MAX_SEQ)
+	}
+	if ex.max_seq <= 0 {
+		return .Invalid_Argument
+	}
+
+	slots := make([dynamic]Tensor_Slot, 0, 320, ex.allocator, loc)
+	defer delete(slots)
+
+	// One host buffer holds every transposed ShortConv kernel; it only has to
+	// live until the upload below.
+	conv_floats := 0
+	for layer in 0 ..< cfg.block_count {
+		if weights.layers[layer].kind == .ShortConv {
+			conv_floats += cfg.embedding_length * cfg.shortconv_l_cache
+		}
+	}
+	conv_host := make([]f32, conv_floats, ex.allocator, loc)
+	if conv_floats > 0 && conv_host == nil {
+		return .Out_Of_Memory
+	}
+	defer delete(conv_host, ex.allocator)
+	conv_cursor := 0
+
+	cursor := u64(0)
+	lfm3_vk_assign_slot(
+		&slots,
+		&cursor,
+		weights.token_embd.data,
+		weights.token_embd.rows,
+		weights.token_embd.cols,
+		weights.token_embd.dtype,
+		&ex.token_embd,
+	)
+	lfm3_vk_assign_slot(
+		&slots,
+		&cursor,
+		weights.output_norm.data,
+		weights.output_norm.rows,
+		weights.output_norm.cols,
+		weights.output_norm.dtype,
+		&ex.output_norm,
+	)
+	if weights.rope_freqs.info != nil {
+		lfm3_vk_assign_slot(
+			&slots,
+			&cursor,
+			weights.rope_freqs.data,
+			weights.rope_freqs.rows,
+			weights.rope_freqs.cols,
+			weights.rope_freqs.dtype,
+			&ex.rope_freqs,
+		)
+	}
+
+	layers := make([]LFM3_Vk_Layer, cfg.block_count, ex.allocator, loc)
+	if layers == nil {
+		return .Out_Of_Memory
+	}
+	ex.layers = layers
+
+	for layer_index in 0 ..< cfg.block_count {
+		source := &weights.layers[layer_index]
+		layer := &ex.layers[layer_index]
+		layer.kind = source.kind
+		layer.n_head_kv = int(weights.cfg.head_count_kv[layer_index])
+		layer.has_post_attention_norm = source.has_post_attention_norm
+		layer.has_post_ffw_norm = source.has_post_ffw_norm
+
+		lfm3_vk_assign_view(&slots, &cursor, source.attn_norm, &layer.attn_norm)
+		lfm3_vk_assign_view(&slots, &cursor, source.post_attention_norm, &layer.post_attention_norm)
+		lfm3_vk_assign_view(&slots, &cursor, source.ffn_norm, &layer.ffn_norm)
+		lfm3_vk_assign_view(&slots, &cursor, source.post_ffw_norm, &layer.post_ffw_norm)
+		lfm3_vk_assign_view(&slots, &cursor, source.ffn_gate, &layer.ffn_gate)
+		lfm3_vk_assign_view(&slots, &cursor, source.ffn_up, &layer.ffn_up)
+		lfm3_vk_assign_view(&slots, &cursor, source.ffn_down, &layer.ffn_down)
+
+		switch source.kind {
+		case .ShortConv:
+			lfm3_vk_assign_view(&slots, &cursor, source.shortconv_in_proj, &layer.shortconv_in_proj)
+			lfm3_vk_assign_view(&slots, &cursor, source.shortconv_out_proj, &layer.shortconv_out_proj)
+
+			// The GGUF kernel is channel-major `[d_inner][l_cache]`; the device
+			// kernel wants tap-major `[l_cache][d_inner]`.
+			kernel_floats := cfg.embedding_length * cfg.shortconv_l_cache
+			destination := conv_host[conv_cursor:conv_cursor + kernel_floats]
+			conv_cursor += kernel_floats
+			source_floats, floats_ok := tensor_view_f32(source.shortconv_conv)
+			if !floats_ok || len(source_floats) != kernel_floats {
+				return .Weights_Load
+			}
+			if ex.ctx.device == nil {
+				return .Weights_Load
+			}
+			for channel in 0 ..< cfg.embedding_length {
+				for tap in 0 ..< cfg.shortconv_l_cache {
+					destination[tap * cfg.embedding_length + channel] =
+						source_floats[channel * cfg.shortconv_l_cache + tap]
+				}
+			}
+			lfm3_vk_assign_slot(
+				&slots,
+				&cursor,
+				slice.to_bytes(destination),
+				cfg.shortconv_l_cache,
+				cfg.embedding_length,
+				.F32,
+				&layer.shortconv_conv,
+			)
+			// The kernel comes from `conv_host`, not from the mapping.
+			slots[len(slots) - 1].mapped = false
+		case .Full_Attn, .SWA_Attn:
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_q, &layer.attn_q)
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_k, &layer.attn_k)
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_v, &layer.attn_v)
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_q_norm, &layer.attn_q_norm)
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_k_norm, &layer.attn_k_norm)
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_gate, &layer.attn_gate)
+			lfm3_vk_assign_view(&slots, &cursor, source.attn_output, &layer.attn_output)
+		}
+	}
+	ex.weight_bytes = cursor
+
+	weight_buffer, buffer_err := vk.create_buffer(&ex.ctx, ex.weight_bytes, .Device_Local)
+	if buffer_err != .None {
+		return .Buffer_Failed
+	}
+	ex.weight_buffer = weight_buffer
+
+	staging, staging_err := vk.create_buffer(&ex.ctx, u64(LFM3_VK_STAGING_BYTES), .Staging)
+	if staging_err != .None {
+		return .Buffer_Failed
+	}
+	defer vk.destroy_buffer(&ex.ctx, &staging)
+
+	for slot in slots {
+		if upload_err := lfm3_vk_upload_slot(ex, &staging, slot); upload_err != .None {
+			return upload_err
+		}
+	}
+	return .None
+}
+
+// lfm3_vk_alloc_act carves one activation out of the arena cursor.
+@(private)
+lfm3_vk_alloc_act :: proc(
+	ex: ^LFM3_Vk_Executor,
+	cursor: ^u64,
+	rows, cols: int,
+) -> Gpu_Tensor {
+	element_bytes := u64(size_of(f32))
+	bytes := u64(rows) * u64(cols) * element_bytes
+	cursor^ = lfm3_vk_align_up(cursor^, ex.binding_alignment)
+	offset := cursor^
+	cursor^ += lfm3_vk_align_up(bytes, 16)
+	return Gpu_Tensor {
+		offset = offset,
+		bytes  = bytes,
+		rows   = rows,
+		cols   = cols,
+		dtype  = .F32,
+		space  = .Acts,
+	}
+}
+
+// lfm3_vk_build_graph lays out the activation and state arenas, creates their
+// buffers and allocates every descriptor set of the graph.
+@(private)
+lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	cfg := &ex.cfg
+	emb := cfg.embedding_length
+	ff := cfg.feed_forward_length
+	rows := ex.max_batch + LFM3_VK_GEMM_TILE
+
+	kv_dim_max := 0
+	for layer in &ex.layers {
+		kv_dim_max = max(kv_dim_max, layer.n_head_kv * cfg.value_length)
+	}
+	q_dim := cfg.head_count * cfg.key_length
+	out_dim := cfg.head_count * cfg.value_length
+
+	acts := &ex.acts
+	cursor := u64(0)
+	acts.x_a = lfm3_vk_alloc_act(ex, &cursor, rows, emb)
+	acts.x_b = lfm3_vk_alloc_act(ex, &cursor, rows, emb)
+	acts.h = lfm3_vk_alloc_act(ex, &cursor, rows, emb)
+	acts.h2 = lfm3_vk_alloc_act(ex, &cursor, rows, emb)
+	acts.m = lfm3_vk_alloc_act(ex, &cursor, rows, emb)
+	acts.m2 = lfm3_vk_alloc_act(ex, &cursor, rows, emb)
+	acts.q = lfm3_vk_alloc_act(ex, &cursor, rows, q_dim)
+	acts.k = lfm3_vk_alloc_act(ex, &cursor, rows, kv_dim_max)
+	acts.v = lfm3_vk_alloc_act(ex, &cursor, rows, kv_dim_max)
+	acts.attn_out = lfm3_vk_alloc_act(ex, &cursor, rows, out_dim)
+	acts.attn_gate = lfm3_vk_alloc_act(ex, &cursor, rows, cfg.head_count)
+	acts.bcx = lfm3_vk_alloc_act(ex, &cursor, rows, 3 * emb)
+	acts.gate = lfm3_vk_alloc_act(ex, &cursor, rows, ff)
+	acts.up = lfm3_vk_alloc_act(ex, &cursor, rows, ff)
+	acts.buf = lfm3_vk_alloc_act(ex, &cursor, rows, ff)
+	acts.lm_in = lfm3_vk_alloc_act(ex, &cursor, 1, emb)
+	ex.act_bytes = lfm3_vk_align_up(cursor, 16)
+
+	act_buffer, act_err := vk.create_buffer(&ex.ctx, ex.act_bytes, .Device_Local)
+	if act_err != .None {
+		return .Buffer_Failed
+	}
+	ex.act_buffer = act_buffer
+
+	// State arena: KV cache and ShortConv history of every layer.
+	state_cursor := u64(0)
+	for layer_index in 0 ..< cfg.block_count {
+		layer := &ex.layers[layer_index]
+		switch layer.kind {
+		case .Full_Attn, .SWA_Attn:
+			dim := layer.n_head_kv * cfg.value_length
+			slots_bytes := u64(ex.max_seq) * u64(dim) * u64(size_of(f32))
+			state_cursor = lfm3_vk_align_up(state_cursor, 256)
+			layer.k_cache = Gpu_Tensor {
+				offset = state_cursor,
+				bytes  = slots_bytes,
+				rows   = ex.max_seq,
+				cols   = dim,
+				dtype  = .F32,
+				space  = .State,
+			}
+			state_cursor += slots_bytes
+			state_cursor = lfm3_vk_align_up(state_cursor, 256)
+			layer.v_cache = Gpu_Tensor {
+				offset = state_cursor,
+				bytes  = slots_bytes,
+				rows   = ex.max_seq,
+				cols   = dim,
+				dtype  = .F32,
+				space  = .State,
+			}
+			state_cursor += slots_bytes
+		case .ShortConv:
+			taps := max(cfg.shortconv_l_cache - 1, 0)
+			state_bytes := u64(taps) * u64(emb) * u64(size_of(f32))
+			state_cursor = lfm3_vk_align_up(state_cursor, 256)
+			layer.conv_state = Gpu_Tensor {
+				offset = state_cursor,
+				bytes  = max(state_bytes, 4),
+				rows   = taps,
+				cols   = emb,
+				dtype  = .F32,
+				space  = .State,
+			}
+			state_cursor += max(state_bytes, u64(16))
+		}
+	}
+	ex.state_bytes = lfm3_vk_align_up(state_cursor, 16)
+	if ex.state_bytes > 0 {
+		state_buffer, state_err := vk.create_buffer(&ex.ctx, ex.state_bytes, .Device_Local)
+		if state_err != .None {
+			return .Buffer_Failed
+		}
+		ex.state_buffer = state_buffer
+	}
+
+	logits_buffer, logits_err := lfm3_vk_create_cached_buffer(
+		ex,
+		u64(cfg.vocab_size) * u64(size_of(f32)),
+	)
+	if logits_err != .None {
+		return logits_err
+	}
+	ex.logits_buffer = logits_buffer
+
+	token_buffer, token_err := lfm3_vk_create_cached_buffer(
+		ex,
+		u64(ex.max_batch) * u64(size_of(u32)),
+	)
+	if token_err != .None {
+		return token_err
+	}
+	ex.token_buffer = token_buffer
+
+	host_logits := make([]f32, cfg.vocab_size, ex.allocator)
+	if host_logits == nil {
+		return .Out_Of_Memory
+	}
+	ex.host_logits = host_logits
+
+	// Clear the arenas: a GEMM tail tile reads past the live rows, and a zero
+	// baseline keeps those reads deterministic.
+	staging, staging_err := vk.create_buffer(&ex.ctx, u64(LFM3_VK_STAGING_BYTES), .Staging)
+	if staging_err != .None {
+		return .Buffer_Failed
+	}
+	defer vk.destroy_buffer(&ex.ctx, &staging)
+	if zero_err := lfm3_vk_zero_buffer(ex, &ex.act_buffer, &staging); zero_err != .None {
+		return zero_err
+	}
+	if ex.state_bytes > 0 {
+		if zero_err := lfm3_vk_zero_buffer(ex, &ex.state_buffer, &staging); zero_err != .None {
+			return zero_err
+		}
+	}
+
+	return lfm3_vk_build_descriptors(ex)
+}
+
+// lfm3_vk_make_set_into allocates a set and stores it in `out`.
+@(private)
+lfm3_vk_make_set_into :: proc(
+	ex: ^LFM3_Vk_Executor,
+	pipeline: ^vk.Compute_Pipeline,
+	out: ^vulkan.DescriptorSet,
+	parts: ..Gpu_Slice,
+) -> LFM3_Vk_Error {
+	set, set_err := lfm3_vk_make_set(ex, pipeline, parts)
+	if set_err != .None {
+		return set_err
+	}
+	out^ = set
+	return .None
+}
+
+// lfm3_vk_host_slice exposes a whole host-visible buffer as a descriptor range.
+@(private)
+lfm3_vk_host_slice :: proc(buffer: ^vk.Buffer) -> Gpu_Slice {
+	return Gpu_Slice{buffer = buffer, offset = 0, size = buffer.size}
+}
+
+// lfm3_vk_build_descriptors allocates every descriptor set the graph uses, once,
+// so a forward pass only issues binds.
+@(private)
+lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	cfg := &ex.cfg
+	acts := &ex.acts
+	pipes := &ex.pipes
+	emb := cfg.embedding_length
+	s := lfm3_vk_gpu_slice
+
+	// Embedding lookup: tied Q6_K table, token ids, x_a.
+	if err := lfm3_vk_make_set_into(
+		ex,
+		&pipes.embed,
+		&ex.ds_embed,
+		s(ex, ex.token_embd),
+		lfm3_vk_host_slice(&ex.token_buffer),
+		s(ex, acts.x_a),
+	); err != .None {
+		return err
+	}
+
+	// Hidden-state ping-pong. The post norms act on the mixer output alone (see
+	// the graph comment at the top of this file), so each layer needs two
+	// explicit residual adds: the Sum of the attention branch feeds the FFN norm,
+	// and the FFN branch is added back onto it.
+	x_in := acts.x_a
+	x_sum := acts.x_b
+
+	for layer_index in 0 ..< cfg.block_count {
+		layer := &ex.layers[layer_index]
+		// h = rms_norm(x, attn_norm)
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.rms_norm,
+			&layer.ds_norm,
+			s(ex, x_in),
+			s(ex, x_sum),
+			s(ex, layer.attn_norm),
+			s(ex, acts.h),
+		); err != .None {
+			return err
+		}
+		// m = rms_norm(m, attn_post_norm), in place on the mixer output.
+		if layer.has_post_attention_norm {
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.rms_norm,
+				&layer.ds_post_attn,
+				s(ex, acts.m),
+				s(ex, x_sum),
+				s(ex, layer.post_attention_norm),
+				s(ex, acts.m),
+			); err != .None {
+				return err
+			}
+		}
+		// x_sum = m + x
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.vec_add,
+			&layer.ds_add_attn,
+			s(ex, acts.m),
+			s(ex, x_in),
+			s(ex, x_sum),
+		); err != .None {
+			return err
+		}
+		// h2 = rms_norm(x_sum, ffn_norm)
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.rms_norm,
+			&layer.ds_ffn_norm,
+			s(ex, x_sum),
+			s(ex, x_sum),
+			s(ex, layer.ffn_norm),
+			s(ex, acts.h2),
+		); err != .None {
+			return err
+		}
+		// y = rms_norm(y, ffn_post_norm), in place on the down projection.
+		if layer.has_post_ffw_norm {
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.rms_norm,
+				&layer.ds_post_ffw,
+				s(ex, acts.m2),
+				s(ex, x_sum),
+				s(ex, layer.post_ffw_norm),
+				s(ex, acts.m2),
+			); err != .None {
+				return err
+			}
+		}
+		// x = y + x_sum
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.vec_add,
+			&layer.ds_add_ffn,
+			s(ex, acts.m2),
+			s(ex, x_sum),
+			s(ex, x_in),
+		); err != .None {
+			return err
+		}
+
+		switch layer.kind {
+		case .ShortConv:
+			// in_proj -> bcx, conv -> q (the attention-only buffer), out_proj -> m.
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.gemv_q4,
+				&layer.ds_in_proj_g,
+				s(ex, layer.shortconv_in_proj),
+				s(ex, acts.h),
+				s(ex, acts.bcx),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.gemm_q4,
+				&layer.ds_in_proj_m,
+				s(ex, layer.shortconv_in_proj),
+				s(ex, acts.h),
+				s(ex, acts.bcx),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.shortconv,
+				&layer.ds_conv,
+				s(ex, acts.bcx),
+				s(ex, layer.conv_state),
+				s(ex, layer.shortconv_conv),
+				s(ex, acts.q),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.gemv_q4,
+				&layer.ds_out_proj_g,
+				s(ex, layer.shortconv_out_proj),
+				s(ex, acts.q),
+				s(ex, acts.m),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.gemm_q4,
+				&layer.ds_out_proj_m,
+				s(ex, layer.shortconv_out_proj),
+				s(ex, acts.q),
+				s(ex, acts.m),
+			); err != .None {
+				return err
+			}
+		case .Full_Attn, .SWA_Attn:
+			q_kernel, q_ok := lfm3_vk_kernel(layer.attn_q.dtype)
+			k_kernel, k_ok := lfm3_vk_kernel(layer.attn_k.dtype)
+			v_kernel, v_ok := lfm3_vk_kernel(layer.attn_v.dtype)
+			g_kernel, g_ok := lfm3_vk_kernel(layer.attn_gate.dtype)
+			o_kernel, o_ok := lfm3_vk_kernel(layer.attn_output.dtype)
+			if !q_ok || !k_ok || !v_ok || !g_ok || !o_ok {
+				return .Weights_Load
+			}
+
+			// q / k / v / gate
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, q_kernel), &layer.ds_q_g,
+				s(ex, layer.attn_q), s(ex, acts.h), s(ex, acts.q)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, q_kernel), &layer.ds_q_m,
+				s(ex, layer.attn_q), s(ex, acts.h), s(ex, acts.q)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, k_kernel), &layer.ds_k_g,
+				s(ex, layer.attn_k), s(ex, acts.h), s(ex, acts.k)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, k_kernel), &layer.ds_k_m,
+				s(ex, layer.attn_k), s(ex, acts.h), s(ex, acts.k)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, v_kernel), &layer.ds_v_g,
+				s(ex, layer.attn_v), s(ex, acts.h), s(ex, acts.v)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, v_kernel), &layer.ds_v_m,
+				s(ex, layer.attn_v), s(ex, acts.h), s(ex, acts.v)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, g_kernel), &layer.ds_gate_g,
+				s(ex, layer.attn_gate), s(ex, acts.h), s(ex, acts.attn_gate)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, g_kernel), &layer.ds_gate_m,
+				s(ex, layer.attn_gate), s(ex, acts.h), s(ex, acts.attn_gate)); err != .None { return err }
+
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.qk_norm_rope,
+				&layer.ds_qk_norm,
+				s(ex, acts.q),
+				s(ex, acts.k),
+				s(ex, acts.v),
+				s(ex, layer.attn_q_norm),
+				s(ex, layer.attn_k_norm),
+				s(ex, ex.rope_freqs),
+				s(ex, layer.k_cache),
+				s(ex, layer.v_cache),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.attn,
+				&layer.ds_attn,
+				s(ex, acts.q),
+				s(ex, acts.attn_out),
+				s(ex, layer.k_cache),
+				s(ex, layer.v_cache),
+				s(ex, acts.attn_gate),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, o_kernel), &layer.ds_attn_out_g,
+				s(ex, layer.attn_output), s(ex, acts.attn_out), s(ex, acts.m)); err != .None { return err }
+			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, o_kernel), &layer.ds_attn_out_m,
+				s(ex, layer.attn_output), s(ex, acts.attn_out), s(ex, acts.m)); err != .None { return err }
+		}
+
+		// FFN: gate and up are independent, SwiGLU then folds them, down closes.
+		gate_kernel, gate_ok := lfm3_vk_kernel(layer.ffn_gate.dtype)
+		up_kernel, up_ok := lfm3_vk_kernel(layer.ffn_up.dtype)
+		down_kernel, down_ok := lfm3_vk_kernel(layer.ffn_down.dtype)
+		if !gate_ok || !up_ok || !down_ok {
+			return .Weights_Load
+		}
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, gate_kernel), &layer.ds_ffn_gate_g,
+			s(ex, layer.ffn_gate), s(ex, acts.h2), s(ex, acts.gate)); err != .None { return err }
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, gate_kernel), &layer.ds_ffn_gate_m,
+			s(ex, layer.ffn_gate), s(ex, acts.h2), s(ex, acts.gate)); err != .None { return err }
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, up_kernel), &layer.ds_ffn_up_g,
+			s(ex, layer.ffn_up), s(ex, acts.h2), s(ex, acts.up)); err != .None { return err }
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, up_kernel), &layer.ds_ffn_up_m,
+			s(ex, layer.ffn_up), s(ex, acts.h2), s(ex, acts.up)); err != .None { return err }
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.swiglu,
+			&layer.ds_swiglu,
+			s(ex, acts.gate),
+			s(ex, acts.up),
+			s(ex, acts.buf),
+		); err != .None {
+			return err
+		}
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, down_kernel), &layer.ds_ffn_down_g,
+			s(ex, layer.ffn_down), s(ex, acts.buf), s(ex, acts.m2)); err != .None { return err }
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, down_kernel), &layer.ds_ffn_down_m,
+			s(ex, layer.ffn_down), s(ex, acts.buf), s(ex, acts.m2)); err != .None { return err }
+
+	}
+	// The last layer leaves the hidden state in `x_a` with no post-FFN add
+	// ordering surprises.
+	ex.final_x = x_in
+
+	// Final norm reads only the last token row: the descriptor offset is rebuilt
+	// whenever the batch size changes.
+	final_parts := []Gpu_Slice {
+		{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = u64(emb) * 4},
+		{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = u64(emb) * 4},
+		s(ex, ex.output_norm),
+		s(ex, acts.lm_in),
+	}
+	if err := lfm3_vk_make_set_into(ex, &pipes.rms_norm, &ex.ds_final_norm, ..final_parts); err != .None {
+		return err
+	}
+	ex.lm_row_offset = 0
+
+	lm_kernel, lm_ok := lfm3_vk_kernel(ex.token_embd.dtype)
+	if !lm_ok {
+		return .Weights_Load
+	}
+	if err := lfm3_vk_make_set_into(
+		ex,
+		lfm3_vk_gemv_pipeline(ex, lm_kernel),
+		&ex.ds_lm_head,
+		s(ex, ex.token_embd),
+		s(ex, acts.lm_in),
+		lfm3_vk_host_slice(&ex.logits_buffer),
+	); err != .None {
+		return err
+	}
+	return .None
+}
+
+// lfm3_vk_bind_final_row points the final norm at the last token row of the
+// current batch. It only touches the descriptor when the row changes, so decode
+// never updates a descriptor.
+@(private)
+lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
+	offset := u64(row) * u64(ex.cfg.embedding_length) * u64(size_of(f32))
+	if offset == ex.lm_row_offset {
+		return
+	}
+	ex.lm_row_offset = offset
+	parts := []Gpu_Slice {
+		{buffer = &ex.act_buffer, offset = ex.final_x.offset + offset, size = u64(ex.cfg.embedding_length) * 4},
+		{buffer = &ex.act_buffer, offset = ex.final_x.offset + offset, size = u64(ex.cfg.embedding_length) * 4},
+		lfm3_vk_gpu_slice(ex, ex.output_norm),
+		lfm3_vk_gpu_slice(ex, ex.acts.lm_in),
+	}
+	lfm3_vk_write_set(ex, ex.ds_final_norm, parts)
+}
+
+// ---------------------------------------------------------------------------
+// Profiling
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_vk_profile_init :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	if !ex.ctx.caps.timestamp_supported {
+		ex.profile.enabled = false
+		return .None
+	}
+	queries, query_err := vk.create_timestamp_queries(&ex.ctx, LFM3_VK_PROFILE_MAX_OPS * 2)
+	if query_err != .None {
+		// Timing is a diagnostic, never a correctness requirement.
+		ex.profile.enabled = false
+		return .None
+	}
+	ex.profile.queries = queries
+	ex.profile.enabled = true
+	return .None
+}
+
+@(private)
+lfm3_vk_profile_begin :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, op: LFM3_Vk_Op) {
+	profile := &ex.profile
+	if !profile.enabled || profile.open || profile.slots_used >= LFM3_VK_PROFILE_MAX_OPS {
+		return
+	}
+	profile.op_slots[profile.slots_used] = op
+	profile.open_index = profile.slots_used * 2
+	profile.slots_used += 1
+	profile.open = true
+	vk.cmd_write_timestamp(command, &profile.queries, profile.open_index)
+}
+
+@(private)
+lfm3_vk_profile_end :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+	profile := &ex.profile
+	if !profile.enabled || !profile.open {
+		return
+	}
+	vk.cmd_write_timestamp(command, &profile.queries, profile.open_index + 1)
+	profile.open = false
+}
+
+@(private)
+lfm3_vk_profile_collect :: proc(ex: ^LFM3_Vk_Executor) {
+	profile := &ex.profile
+	if !profile.enabled || profile.slots_used == 0 {
+		return
+	}
+	count := profile.slots_used * 2
+	result := vulkan.GetQueryPoolResults(
+		ex.ctx.device,
+		profile.queries.pool,
+		0,
+		count,
+		int(count) * size_of(u64),
+		&profile.scratch[0],
+		vulkan.DeviceSize(size_of(u64)),
+		{._64, .WAIT},
+	)
+	if result != .SUCCESS {
+		profile.slots_used = 0
+		profile.open = false
+		return
+	}
+	period := f64(ex.ctx.timestamp_period_ns)
+	for index in 0 ..< profile.slots_used {
+		begin_ticks := profile.scratch[index * 2]
+		end_ticks := profile.scratch[index * 2 + 1]
+		op := profile.op_slots[index]
+		profile.calls[op] += 1
+		if end_ticks > begin_ticks {
+			profile.ns[op] += u64(f64(end_ticks - begin_ticks) * period)
+		}
+	}
+	profile.forwards += 1
+	profile.slots_used = 0
+	profile.open = false
+}
+
+// lfm3_vk_profile_enable turns the timestamp pass on or off. Timing must be off
+// while throughput is measured: each timestamp drains the pipeline.
+lfm3_vk_profile_enable :: proc(ex: ^LFM3_Vk_Executor, enabled: bool) {
+	if ex == nil || ex.profile.queries.pool == 0 {
+		return
+	}
+	ex.profile.enabled = enabled
+	ex.profile.open = false
+	ex.profile.slots_used = 0
+}
+
+// lfm3_vk_profile_reset clears the accumulated timings.
+lfm3_vk_profile_reset :: proc(ex: ^LFM3_Vk_Executor) {
+	if ex == nil {
+		return
+	}
+	profile := &ex.profile
+	profile.ns = {}
+	profile.calls = {}
+	profile.forwards = 0
+	profile.slots_used = 0
+	profile.open = false
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_vk_dispatch_norm :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	rows: int,
+	has_residual, write_residual: u32,
+) {
+	params := Lfm3_Vk_Rms_Params {
+		n              = u32(ex.cfg.embedding_length),
+		has_residual   = has_residual,
+		write_residual = write_residual,
+		eps            = ex.cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.rms_norm)
+	lfm3_vk_bind_set(command, set)
+	vk.cmd_push_constants(command, &ex.pipes.rms_norm, &params, size_of(params))
+	vk.cmd_dispatch(command, u32(rows))
+}
+
+@(private)
+lfm3_vk_dispatch_add :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	count: int,
+) {
+	params := Lfm3_Vk_Count_Params{count = u32(count)}
+	vk.cmd_bind_pipeline(command, &ex.pipes.vec_add)
+	lfm3_vk_bind_set(command, set)
+	vk.cmd_push_constants(command, &ex.pipes.vec_add, &params, size_of(params))
+	vk.cmd_dispatch(command, u32((count + 63) / 64))
+}
+
+@(private)
+lfm3_vk_dispatch_swiglu :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	count: int,
+) {
+	params := Lfm3_Vk_Count_Params{count = u32(count)}
+	vk.cmd_bind_pipeline(command, &ex.pipes.swiglu)
+	lfm3_vk_bind_set(command, set)
+	vk.cmd_push_constants(command, &ex.pipes.swiglu, &params, size_of(params))
+	vk.cmd_dispatch(command, u32((count + 63) / 64))
+}
+
+@(private)
+lfm3_vk_dispatch_conv :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	tokens: int,
+) {
+	params := Lfm3_Vk_Conv_Params {
+		n_tokens = u32(tokens),
+		d_inner  = u32(ex.cfg.embedding_length),
+		l_cache  = u32(ex.cfg.shortconv_l_cache),
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.shortconv)
+	lfm3_vk_bind_set(command, set)
+	vk.cmd_push_constants(command, &ex.pipes.shortconv, &params, size_of(params))
+	vk.cmd_dispatch(command, u32((ex.cfg.embedding_length + 63) / 64))
+}
+
+// lfm3_vk_dispatch_matmul issues one weight-matrix multiply: the GEMV kernel for
+// a single token, the tiled GEMM kernel for a batch.
+@(private)
+lfm3_vk_dispatch_matmul :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	gemv_set, gemm_set: vulkan.DescriptorSet,
+	weight: Gpu_Tensor,
+	tokens: int,
+) {
+	kernel, supported := lfm3_vk_kernel(weight.dtype)
+	ensure(supported, "weight dtype has no LFM3 kernel")
+	if tokens == 1 {
+		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
+		params, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols)
+		vk.cmd_bind_pipeline(command, pipeline)
+		lfm3_vk_bind_set(command, gemv_set)
+		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+		vk.cmd_dispatch(command, groups)
+		return
+	}
+	pipeline := lfm3_vk_gemm_pipeline(ex, kernel)
+	params := Lfm3_Vk_Gemm_Params {
+		n        = u32(weight.rows),
+		k        = u32(weight.cols),
+		n_tokens = u32(tokens),
+	}
+	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
+	vk.cmd_bind_pipeline(command, pipeline)
+	lfm3_vk_bind_set(command, gemm_set)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, groups_x, groups_y)
+}
+
+@(private)
+lfm3_vk_dispatch_qk_norm :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
+	cfg := &ex.cfg
+	params := Lfm3_Vk_Qk_Params {
+		n_tokens     = u32(tokens),
+		n_head       = u32(cfg.head_count),
+		n_head_kv    = u32(layer.n_head_kv),
+		head_dim     = u32(cfg.key_length),
+		n_rot        = u32(cfg.rope_dim),
+		pos_base     = u32(pos),
+		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
+		kv_cache_f16 = 0,
+		freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
+		eps          = cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.qk_norm_rope)
+	lfm3_vk_bind_set(command, layer.ds_qk_norm)
+	vk.cmd_push_constants(command, &ex.pipes.qk_norm_rope, &params, size_of(params))
+	vk.cmd_dispatch(command, u32(tokens * (cfg.head_count + layer.n_head_kv)))
+}
+
+@(private)
+lfm3_vk_dispatch_attn :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
+	cfg := &ex.cfg
+	params := Lfm3_Vk_Attn_Params {
+		n_tokens     = u32(tokens),
+		n_head       = u32(cfg.head_count),
+		n_head_kv    = u32(layer.n_head_kv),
+		head_dim     = u32(cfg.key_length),
+		start_pos    = u32(pos),
+		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
+		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
+		kv_cache_f16 = 0,
+		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.attn)
+	lfm3_vk_bind_set(command, layer.ds_attn)
+	vk.cmd_push_constants(command, &ex.pipes.attn, &params, size_of(params))
+	vk.cmd_dispatch(command, u32(tokens * cfg.head_count))
+}
+
+@(private)
+lfm3_vk_dispatch_embed :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens: int) {
+	params := Lfm3_Vk_Embed_Params {
+		n_tokens = u32(tokens),
+		n_embd   = u32(ex.cfg.embedding_length),
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.embed)
+	lfm3_vk_bind_set(command, ex.ds_embed)
+	vk.cmd_push_constants(command, &ex.pipes.embed, &params, size_of(params))
+	// One workgroup per (token, 256-element embedding block).
+	vk.cmd_dispatch(command, u32(tokens * (ex.cfg.embedding_length / 256)))
+}
+
+// lfm3_vk_record records the whole forward pass of one batch into `command`.
+@(private)
+lfm3_vk_record :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	tokens: int,
+	pos: int,
+	compute_last_logits: bool,
+) {
+	cfg := &ex.cfg
+	emb := cfg.embedding_length
+	ff := cfg.feed_forward_length
+
+	if ex.profile.enabled {
+		ex.profile.slots_used = 0
+		ex.profile.open = false
+		vk.cmd_reset_timestamps(command, &ex.profile.queries)
+	}
+
+	lfm3_vk_profile_begin(ex, command, .Embed)
+	lfm3_vk_dispatch_embed(ex, command, tokens)
+	lfm3_vk_profile_end(ex, command)
+	vk.cmd_barrier_compute(command)
+
+	for layer_index in 0 ..< cfg.block_count {
+		layer := &ex.layers[layer_index]
+
+		// h = rms_norm(x, attn_norm)
+		lfm3_vk_profile_begin(ex, command, .Norm)
+		lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, tokens, 0, 0)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		switch layer.kind {
+		case .ShortConv:
+			lfm3_vk_profile_begin(ex, command, .Qkv)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, tokens)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_profile_begin(ex, command, .Shortconv)
+			lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, tokens)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_profile_begin(ex, command, .Qkv)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, tokens)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+		case .Full_Attn, .SWA_Attn:
+			// q, k, v and the gate are independent: one barrier covers all four.
+			lfm3_vk_profile_begin(ex, command, .Qkv)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, tokens)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, tokens)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, tokens)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, tokens)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
+			lfm3_vk_dispatch_qk_norm(ex, command, layer, tokens, pos)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_profile_begin(ex, command, .Attn)
+			lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_profile_begin(ex, command, .Qkv)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, tokens)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+		}
+
+		// m = rms_norm(m, attn_post_norm), applied to the mixer output.
+		if layer.has_post_attention_norm {
+			lfm3_vk_profile_begin(ex, command, .Norm)
+			lfm3_vk_dispatch_norm(ex, command, layer.ds_post_attn, tokens, 0, 0)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+		}
+
+		// x_sum = m + x
+		lfm3_vk_dispatch_add(ex, command, layer.ds_add_attn, tokens * emb)
+		vk.cmd_barrier_compute(command)
+
+		// h2 = rms_norm(x_sum, ffn_norm)
+		lfm3_vk_profile_begin(ex, command, .Norm)
+		lfm3_vk_dispatch_norm(ex, command, layer.ds_ffn_norm, tokens, 0, 0)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		// gate and up share one barrier, SwiGLU and down follow.
+		lfm3_vk_profile_begin(ex, command, .Ffn_Gate_Up)
+		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
+		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_profile_begin(ex, command, .Ffn_Gate_Up)
+		lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, tokens * ff)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_profile_begin(ex, command, .Ffn_Down)
+		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, tokens)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		// y = rms_norm(y, ffn_post_norm), applied to the FFN output.
+		if layer.has_post_ffw_norm {
+			lfm3_vk_profile_begin(ex, command, .Norm)
+			lfm3_vk_dispatch_norm(ex, command, layer.ds_post_ffw, tokens, 0, 0)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+		}
+
+		// x = y + x_sum
+		lfm3_vk_dispatch_add(ex, command, layer.ds_add_ffn, tokens * emb)
+		vk.cmd_barrier_compute(command)
+	}
+
+	if !compute_last_logits {
+		return
+	}
+
+	// Final RMSNorm of the last token row, then the tied Q6_K LM head.
+	lfm3_vk_profile_begin(ex, command, .Norm)
+	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1, 0, 0)
+	lfm3_vk_profile_end(ex, command)
+	vk.cmd_barrier_compute(command)
+
+	lfm3_vk_profile_begin(ex, command, .Lm_Head)
+	kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
+	ensure(supported, "LM head dtype has no LFM3 kernel")
+	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
+	params, groups := lfm3_vk_gemv_plan(ex.token_embd.rows, ex.token_embd.cols)
+	vk.cmd_bind_pipeline(command, pipeline)
+	lfm3_vk_bind_set(command, ex.ds_lm_head)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, groups)
+	lfm3_vk_profile_end(ex, command)
+}
+
+// ---------------------------------------------------------------------------
+// Forward
+// ---------------------------------------------------------------------------
+
+// lfm3_vk_reset clears every KV cache and ShortConv history so the executor can
+// serve a fresh sequence from position zero.
+lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	if ex == nil || !ex.kernels_ready {
+		return .Invalid_Argument
+	}
+	if ex.state_bytes == 0 {
+		return .None
+	}
+	staging, staging_err := vk.create_buffer(&ex.ctx, u64(LFM3_VK_STAGING_BYTES), .Staging)
+	if staging_err != .None {
+		return .Buffer_Failed
+	}
+	defer vk.destroy_buffer(&ex.ctx, &staging)
+	return lfm3_vk_zero_buffer(ex, &ex.state_buffer, &staging)
+}
+
+// lfm3_vk_forward_batch runs `tokens` through the model starting at absolute
+// position `pos` and returns the last token's logits when asked for.
+//
+// The result borrows the executor's host logits buffer and stays valid until the
+// next forward call. The pass allocates nothing: every buffer and descriptor was
+// created by `lfm3_vk_init`.
+lfm3_vk_forward_batch :: proc(
+	ex: ^LFM3_Vk_Executor,
+	tokens: []u32,
+	pos: int,
+	compute_last_logits: bool,
+) -> (
+	logits: []f32,
+	err: LFM3_Vk_Error,
+) {
+	if ex == nil || !ex.kernels_ready {
+		return nil, .Invalid_Argument
+	}
+	if len(tokens) == 0 {
+		return nil, .Invalid_Argument
+	}
+	if len(tokens) > ex.max_batch {
+		return nil, .Batch_Too_Large
+	}
+	if pos < 0 || pos + len(tokens) > ex.max_seq {
+		return nil, .Sequence_Too_Long
+	}
+
+	// The token id buffer is host visible and permanently mapped, so a decode
+	// step only memcpys the ids: no transfer, no descriptor write.
+	if ex.token_buffer.mapped == nil {
+		return nil, .Transfer_Failed
+	}
+	ids := (cast([^]u32)ex.token_buffer.mapped)[:len(tokens)]
+	copy(ids, tokens)
+
+	if compute_last_logits {
+		lfm3_vk_bind_final_row(ex, len(tokens) - 1)
+	}
+
+	command, command_err := vk.cmd_begin(&ex.ctx)
+	if command_err != .None {
+		return nil, .Submit_Failed
+	}
+	lfm3_vk_record(ex, &command, len(tokens), pos, compute_last_logits)
+	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
+		return nil, .Submit_Failed
+	}
+	if ex.profile.enabled {
+		lfm3_vk_profile_collect(ex)
+	}
+
+	if !compute_last_logits {
+		return nil, .None
+	}
+	// The logits buffer is host visible and coherent, so the fence above already
+	// published the shader writes.
+	bytes := ex.cfg.vocab_size * size_of(f32)
+	if ex.logits_buffer.mapped != nil {
+		mem.copy(raw_data(ex.host_logits), ex.logits_buffer.mapped, bytes)
+	}
+	return ex.host_logits[:ex.cfg.vocab_size], .None
+}
+
+// lfm3_vk_weights_bytes is the exact size of the device weight arena, in bytes.
+lfm3_vk_weights_bytes :: proc(ex: ^LFM3_Vk_Executor) -> u64 {
+	return ex == nil ? 0 : ex.weight_bytes
+}
+
+// lfm3_vk_arena_bytes reports the activation and state arena sizes, which the
+// benchmark uses to account for VRAM.
+lfm3_vk_arena_bytes :: proc(ex: ^LFM3_Vk_Executor) -> (acts, state: u64) {
+	if ex == nil {
+		return 0, 0
+	}
+	return ex.act_bytes, ex.state_bytes
+}

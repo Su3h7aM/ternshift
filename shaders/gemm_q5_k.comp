@@ -1,0 +1,155 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+
+// Tiled Q5_K matrix-matrix product for Wave64 GCN (Polaris10):
+//   Y[t, n] = sum_k X[t, k] * W[n, k]^T
+//
+// Prefill re-reads every weight row once per token if it runs the GEMV path, so
+// this kernel keeps a weight block in flight for a whole tile of tokens: lane
+// `l` owns weight row `64 * WorkGroupID.x + l` and holds TOKENS_PER_TILE
+// accumulators for that row. Each superblock is dequantized once and multiplied
+// against every token in the tile.
+//
+// Every lane reads the same activation vector for a given unit (all lanes walk
+// the same k order), so the activation stream is a wave-uniform load: one
+// transaction per wave instead of one per lane.
+//
+// The tile has no tail path: callers allocate X and Y with TOKENS_PER_TILE - 1
+// rows of slack past the live tokens, so the shader always processes a full
+// tile and rows past `n_tokens` write into padding.
+//
+// Layout and arithmetic mirror gemv_q5_k.comp exactly, one superblock at a time.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint n_tokens;
+	uint reserved;
+} params;
+
+#define Q5K_BLOCK_VECTORS 11u
+#define TOKENS_PER_TILE 8
+
+uint scale_pair(uvec3 scales, uint index) {
+	uint word = (index < 4u) ? scales.x : ((index < 8u) ? scales.y : scales.z);
+	return (word >> ((index & 3u) * 8u)) & 0xffffu;
+}
+
+// `plane` holds the 5th-bit plane for the four low-nibble and four high-nibble
+// elements of `bits`.
+#define Q5K_DOT(bits, plane, xlow, xhigh, accumulator)                      \
+	{                                                                       \
+		const uint packed = (bits);                                         \
+		const uint fifth = (plane);                                         \
+		const uint low = (packed & 0x0f0f0f0fu)                             \
+			| (((fifth >> shift_low) & 0x01010101u) << 4u);                  \
+		const uint high = (((packed >> 4u) & 0x0f0f0f0fu)                    \
+			| (((fifth >> shift_high) & 0x01010101u) << 4u));                 \
+		const vec4 q_low = vec4(float(low & 0xffu),                         \
+			float((low >> 8u) & 0xffu), float((low >> 16u) & 0xffu),        \
+			float(low >> 24u));                                             \
+		const vec4 q_high = vec4(float(high & 0xffu),                       \
+			float((high >> 8u) & 0xffu), float((high >> 16u) & 0xffu),      \
+			float(high >> 24u));                                            \
+		(accumulator) = fma(fma(vec4(scale_low), q_low, vec4(nbias_low)),   \
+			xlow, (accumulator));                                           \
+		(accumulator) = fma(fma(vec4(scale_high), q_high, vec4(nbias_high)), \
+			xhigh, (accumulator));                                          \
+	}
+
+void main() {
+	const uint lane = gl_LocalInvocationID.x;
+	const uint row = gl_WorkGroupID.x * 64u + lane;
+	const uint first_token = gl_WorkGroupID.y * TOKENS_PER_TILE;
+
+	const uint row_index = min(row, params.n - 1u);
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+	const uint token_stride = params.k >> 2u;
+	const uint row_block = row_index * blocks_per_row;
+
+	// One vec4 per token: the four components are four independent partial
+	// sums, exactly like the GEMV accumulator.
+	vec4 acc[TOKENS_PER_TILE];
+	[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
+		acc[t] = vec4(0.0);
+	}
+
+	for (uint unit = 0u; unit < units_per_row; ++unit) {
+		const uint block = unit >> 3u;
+		const uint vec_in_block = unit & 7u;
+		const uint chunk = vec_in_block >> 1u;
+		const uint group = chunk * 2u;
+		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
+		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+
+		const uint shift_low = group;
+		const uint shift_high = group + 1u;
+
+		const uint base_word = (row_block + block) * Q5K_BLOCK_VECTORS;
+		const uvec4 header = weight_data.vectors[base_word];
+		const uvec4 qh = weight_data.vectors[base_word + 1u + (vec_in_block & 1u)];
+		const uvec4 qs = weight_data.vectors[base_word + 3u + vec_in_block];
+		const vec2 dm = unpackHalf2x16(header.x);
+
+		const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? group : group + 4u);
+		const uint min_pair = scale_pair(header.yzw, group + 4u);
+		uint sc_low;
+		uint sc_high;
+		uint mn_low;
+		uint mn_high;
+		if (chunk < 2u) {
+			sc_low = low_pair & 0x3fu;
+			sc_high = (low_pair >> 8u) & 0x3fu;
+			mn_low = min_pair & 0x3fu;
+			mn_high = (min_pair >> 8u) & 0x3fu;
+		} else {
+			const uint scale_top = scale_pair(header.yzw, group - 4u);
+			const uint min_top = scale_pair(header.yzw, group);
+			sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+			sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+			mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+			mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+		}
+
+		const float scale_low = dm.x * float(sc_low);
+		const float scale_high = dm.x * float(sc_high);
+		const float nbias_low = -(dm.y * float(mn_low));
+		const float nbias_high = -(dm.y * float(mn_high));
+
+		[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
+			const uint xrow = (first_token + uint(t)) * token_stride + xbase;
+			vec4 x_low[4];
+			vec4 x_high[4];
+			[[unroll]] for (int d = 0; d < 4; ++d) {
+				x_low[d] = activations.values[xrow + uint(d)];
+				x_high[d] = activations.values[xrow + 8u + uint(d)];
+			}
+			Q5K_DOT(qs.x, qh.x, x_low[0], x_high[0], acc[t])
+			Q5K_DOT(qs.y, qh.y, x_low[1], x_high[1], acc[t])
+			Q5K_DOT(qs.z, qh.z, x_low[2], x_high[2], acc[t])
+			Q5K_DOT(qs.w, qh.w, x_low[3], x_high[3], acc[t])
+		}
+	}
+
+	if (row < params.n) {
+		[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
+			output_data.values[(first_token + uint(t)) * params.n + row] =
+				acc[t].x + acc[t].y + acc[t].z + acc[t].w;
+		}
+	}
+}

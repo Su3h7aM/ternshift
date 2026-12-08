@@ -1,0 +1,868 @@
+package model
+
+// Device tests for the LFM3 Vulkan executor.
+//
+// Three layers of coverage:
+//
+//   - `test_lfm3_vk_gemm_*` run each tiled quantized GEMM kernel against the
+//     portable GGML dequantizer in src/quant. Fast, no model file needed, and
+//     part of every `mise run test`.
+//   - `test_lfm3_vk_forward_short` drives a four-token forward through the real
+//     model when the GGUF is present, pinning the whole graph wiring.
+//   - `test_lfm3_vk_full` is opt-in (`TERNSHIFT_TEST_LFM3_VK_FULL=1`): logit
+//     parity against the llama.cpp baselines plus prefill, decode, TTFT, VRAM,
+//     RSS and the per-op GPU timestamp report.
+//
+// The kernels are Wave64 kernels, so every device test skips cleanly when the
+// GPU or the compiled shaders are missing.
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:slice"
+import "core:testing"
+import "core:time"
+import "vendor:vulkan"
+import "../gguf"
+import "../quant"
+import "../vk"
+
+// LFM3_VK_PROMPT_C2 replicates the 24-token fixture from docs/baseline_metrics.md,
+// the stable reference prompt (top-1 minus top-2 is 3.4).
+@(rodata)
+LFM3_VK_PROMPT_C2 := [24]u32 {
+	3162, 8474, 7946, 4673, 360, 1288, 316, 787, 316, 927, 229, 26,
+	3080, 8474, 7946, 21, 25, 17, 1510, 8474, 7946, 21, 26, 17,
+}
+
+// LFM3_VK_TEST_GATE names the environment variable that enables the full run.
+LFM3_VK_TEST_GATE :: "TERNSHIFT_TEST_LFM3_VK_FULL"
+
+// LFM3_VK_Q4_K_S_PATH and LFM3_VK_POLARIS_PATH are the two reference files on the
+// development machine; tests return early when one is absent.
+LFM3_VK_Q4_K_S_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
+
+LFM3_VK_POLARIS_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
+
+// LFM3_VK_LOGITS_ROOT holds the llama.cpp logits fixtures.
+LFM3_VK_LOGITS_ROOT :: "$TERNSHIFT_BASELINES/logits"
+
+// ---------------------------------------------------------------------------
+// GEMM kernels vs the reference dequantizer
+// ---------------------------------------------------------------------------
+
+@(private)
+Vk_Gemm_Harness :: struct {
+	ctx:      vk.Compute_Context,
+	shader:   vk.Shader_Bytecode,
+	pipeline: vk.Compute_Pipeline,
+	weights:  vk.Buffer,
+	x:        vk.Buffer,
+	y:        vk.Buffer,
+	set:      vulkan.DescriptorSet,
+}
+
+@(private)
+vk_gemm_harness_destroy :: proc(h: ^Vk_Gemm_Harness) {
+	if h.ctx.device == nil {
+		return
+	}
+	vk.destroy_buffer(&h.ctx, &h.y)
+	vk.destroy_buffer(&h.ctx, &h.x)
+	vk.destroy_buffer(&h.ctx, &h.weights)
+	vk.destroy_compute_pipeline(&h.ctx, &h.pipeline)
+	vk.destroy_shader(&h.shader)
+	vk.vk_destroy(&h.ctx)
+}
+
+@(private)
+vk_gemm_harness_begin :: proc(t: ^testing.T, h: ^Vk_Gemm_Harness, shader_name: string) -> bool {
+	if err := vk.vk_init(&h.ctx); err != .None {
+		fmt.printfln("skipping device test: %s", vk.vk_error_string(err))
+		return false
+	}
+	if h.ctx.caps.subgroup_size != 64 {
+		fmt.printfln("skipping device test: subgroup size is not 64")
+		vk.vk_destroy(&h.ctx)
+		return false
+	}
+	shader, shader_err := vk.load_shader(shader_name)
+	if shader_err != .None {
+		fmt.printfln(
+			"skipping device test: %s; run `mise run shaders` first",
+			vk.vk_error_string(shader_err),
+		)
+		vk.vk_destroy(&h.ctx)
+		return false
+	}
+	h.shader = shader
+	pipeline, pipeline_err := vk.create_compute_pipeline(
+		&h.ctx,
+		h.shader.words,
+		3,
+		size_of(Lfm3_Vk_Gemm_Params),
+	)
+	if pipeline_err != .None {
+		testing.expectf(t, false, "%s: %s", shader_name, vk.vk_error_string(pipeline_err))
+		vk_gemm_harness_destroy(h)
+		return false
+	}
+	h.pipeline = pipeline
+	return true
+}
+
+@(private)
+vk_gemm_run :: proc(
+	t: ^testing.T,
+	h: ^Vk_Gemm_Harness,
+	weights: []u8,
+	x: []f32,
+	n, k, tokens: int,
+	actual: []f32,
+) -> bool {
+	padded_tokens := tokens + LFM3_VK_GEMM_TILE
+	rows := n * padded_tokens
+	ensure(len(actual) >= rows, "output buffer too small")
+
+	weights_buffer, weights_err := vk.create_buffer(
+		&h.ctx,
+		u64(len(weights) + LFM3_VK_WEIGHT_TAIL_BYTES),
+		.Device_Local,
+	)
+	if weights_err != .None {
+		testing.expectf(t, false, "weight buffer: %s", vk.vk_error_string(weights_err))
+		return false
+	}
+	h.weights = weights_buffer
+	defer vk.destroy_buffer(&h.ctx, &h.weights)
+
+	x_buffer, x_err := vk.create_buffer(&h.ctx, u64(len(x) * size_of(f32)), .Device_Local)
+	if x_err != .None {
+		testing.expectf(t, false, "activation buffer: %s", vk.vk_error_string(x_err))
+		return false
+	}
+	h.x = x_buffer
+	defer vk.destroy_buffer(&h.ctx, &h.x)
+
+	y_buffer, y_err := vk.create_buffer(&h.ctx, u64(rows * size_of(f32)), .Device_Local)
+	if y_err != .None {
+		testing.expectf(t, false, "output buffer: %s", vk.vk_error_string(y_err))
+		return false
+	}
+	h.y = y_buffer
+	defer vk.destroy_buffer(&h.ctx, &h.y)
+
+	if err := vk.upload_bytes(&h.ctx, &h.weights, weights); err != .None {
+		testing.expectf(t, false, "weight upload: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.upload_bytes(&h.ctx, &h.x, slice.to_bytes(x)); err != .None {
+		testing.expectf(t, false, "activation upload: %s", vk.vk_error_string(err))
+		return false
+	}
+
+	set, set_err := vk.allocate_descriptor_set(&h.ctx, &h.pipeline)
+	if set_err != .None {
+		testing.expectf(t, false, "descriptor set: %s", vk.vk_error_string(set_err))
+		return false
+	}
+	h.set = set
+
+	command, command_err := vk.cmd_begin(&h.ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "command buffer: %s", vk.vk_error_string(command_err))
+		return false
+	}
+	vk.cmd_bind_pipeline(&command, &h.pipeline)
+	if bind_err := vk.cmd_bind_buffers(
+		&command,
+		h.set,
+		[]^vk.Buffer{&h.weights, &h.x, &h.y},
+	); bind_err != .None {
+		vk.cmd_cancel(&command)
+		testing.expectf(t, false, "descriptor bind: %s", vk.vk_error_string(bind_err))
+		return false
+	}
+	params := Lfm3_Vk_Gemm_Params{n = u32(n), k = u32(k), n_tokens = u32(tokens)}
+	vk.cmd_push_constants(&command, &h.pipeline, &params, size_of(params))
+	groups_x, groups_y := lfm3_vk_gemm_groups(n, tokens)
+	vk.cmd_dispatch(&command, groups_x, groups_y)
+	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
+		testing.expectf(t, false, "submit: %s", vk.vk_error_string(submit_err))
+		return false
+	}
+	if err := vk.download_bytes(&h.ctx, &h.y, slice.to_bytes(actual)); err != .None {
+		testing.expectf(t, false, "result download: %s", vk.vk_error_string(err))
+		return false
+	}
+	return true
+}
+
+@(private)
+vk_test_pack_k4_scales :: proc(scales, mins: [8]u8) -> [quant.K_SCALE_SIZE]u8 {
+	packed: [quant.K_SCALE_SIZE]u8
+	for index in 0 ..< 4 {
+		packed[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
+		packed[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
+		packed[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
+	}
+	return packed
+}
+
+@(private)
+vk_test_fill_q4 :: proc(weights: []quant.Block_Q4_K) {
+	for &block, block_index in weights {
+		block.d = quant.f32_to_f16(0.0009765625 + f32(block_index % 3) * 0.0000625)
+		block.dmin = quant.f32_to_f16(0.000244140625)
+		scales: [8]u8
+		mins: [8]u8
+		for index in 0 ..< 8 {
+			scales[index] = u8(1 + (index * 3 + block_index) % 32)
+			mins[index] = u8(1 + (index * 5 + block_index) % 16)
+		}
+		block.scales = vk_test_pack_k4_scales(scales, mins)
+		for &value, index in block.qs {
+			value = u8((index * 29 + block_index * 11) & 0xff)
+		}
+	}
+}
+
+@(private)
+vk_test_fill_q5 :: proc(weights: []quant.Block_Q5_K) {
+	for &block, block_index in weights {
+		block.d = quant.f32_to_f16(0.000732421875 + f32(block_index % 5) * 0.00006103515625)
+		block.dmin = quant.f32_to_f16(0.000244140625)
+		scales: [8]u8
+		mins: [8]u8
+		for index in 0 ..< 8 {
+			scales[index] = u8(1 + (index * 7 + block_index) % 32)
+			mins[index] = u8(1 + (index * 3 + block_index) % 16)
+		}
+		block.scales = vk_test_pack_k4_scales(scales, mins)
+		for &value, index in block.qh {
+			value = u8((index * 17 + block_index * 37) & 0xff)
+		}
+		for &value, index in block.qs {
+			value = u8((index * 19 + block_index * 13) & 0xff)
+		}
+	}
+}
+
+@(private)
+vk_test_fill_q6 :: proc(weights: []quant.Block_Q6_K) {
+	for &block, block_index in weights {
+		block.d = quant.f32_to_f16(0.01171875 + f32(block_index % 5) * 0.0009765625)
+		for &value, index in block.ql {
+			value = u8((index * 23 + block_index * 11) & 0xff)
+		}
+		for &value, index in block.qh {
+			value = u8((index * 31 + block_index * 17) & 0xff)
+		}
+		for &value, index in block.scales {
+			value = i8((index * 7 + block_index * 3) % 17 - 8)
+		}
+	}
+}
+
+@(private)
+vk_test_make_x :: proc(tokens, k: int) -> []f32 {
+	x := make([]f32, (tokens + LFM3_VK_GEMM_TILE) * k)
+	for &value, index in x {
+		value = 0.25 + f32((index * 37 + 11) % 127) / 254.0
+	}
+	return x
+}
+
+@(private)
+vk_test_check_gemm :: proc(
+	t: ^testing.T,
+	actual, expected: []f32,
+	n, tokens: int,
+	label: string,
+) {
+	worst_abs := f32(0)
+	worst_rel := f32(0)
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			index := token * n + row
+			abs_error := math.abs(actual[index] - expected[index])
+			rel_error := abs_error / math.max(math.abs(expected[index]), 1.0)
+			worst_abs = math.max(worst_abs, abs_error)
+			worst_rel = math.max(worst_rel, rel_error)
+		}
+	}
+	fmt.printfln("%s: max abs error %v, max relative error %v", label, worst_abs, worst_rel)
+	testing.expectf(t, worst_abs < 1e-2, "%s max absolute error %v", label, worst_abs)
+	testing.expectf(t, worst_rel < 1e-4, "%s max relative error %v", label, worst_rel)
+}
+
+@(test)
+test_lfm3_vk_gemm_q4_k :: proc(t: ^testing.T) {
+	n := 256
+	k := 512
+	tokens := 13
+	blocks := make([]quant.Block_Q4_K, n * (k / quant.QK_K))
+	defer delete(blocks)
+	vk_test_fill_q4(blocks)
+
+	x := vk_test_make_x(tokens, k)
+	defer delete(x)
+	expected := make([]f32, tokens * n)
+	defer delete(expected)
+	blocks_per_row := k / quant.QK_K
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			sum := f32(0)
+			for block in 0 ..< blocks_per_row {
+				values := quant.dequantize_q4_k(blocks[row * blocks_per_row + block])
+				for index in 0 ..< quant.QK_K {
+					sum += values[index] * x[token * k + block * quant.QK_K + index]
+				}
+			}
+			expected[token * n + row] = sum
+		}
+	}
+
+	harness: Vk_Gemm_Harness
+	if !vk_gemm_harness_begin(t, &harness, "gemm_q4_k.spv") {
+		return
+	}
+	defer vk_gemm_harness_destroy(&harness)
+
+	actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+	defer delete(actual)
+	if !vk_gemm_run(t, &harness, slice.to_bytes(blocks), x, n, k, tokens, actual) {
+		return
+	}
+	vk_test_check_gemm(t, actual, expected, n, tokens, "gemm q4_k")
+}
+
+@(test)
+test_lfm3_vk_gemm_q5_k :: proc(t: ^testing.T) {
+	n := 128
+	k := 512
+	tokens := 8
+	blocks := make([]quant.Block_Q5_K, n * (k / quant.QK_K))
+	defer delete(blocks)
+	vk_test_fill_q5(blocks)
+
+	x := vk_test_make_x(tokens, k)
+	defer delete(x)
+	expected := make([]f32, tokens * n)
+	defer delete(expected)
+	blocks_per_row := k / quant.QK_K
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			sum := f32(0)
+			for block in 0 ..< blocks_per_row {
+				values := quant.dequantize_q5_k(blocks[row * blocks_per_row + block])
+				for index in 0 ..< quant.QK_K {
+					sum += values[index] * x[token * k + block * quant.QK_K + index]
+				}
+			}
+			expected[token * n + row] = sum
+		}
+	}
+
+	harness: Vk_Gemm_Harness
+	if !vk_gemm_harness_begin(t, &harness, "gemm_q5_k.spv") {
+		return
+	}
+	defer vk_gemm_harness_destroy(&harness)
+
+	actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+	defer delete(actual)
+	if !vk_gemm_run(t, &harness, slice.to_bytes(blocks), x, n, k, tokens, actual) {
+		return
+	}
+	vk_test_check_gemm(t, actual, expected, n, tokens, "gemm q5_k")
+}
+
+@(test)
+test_lfm3_vk_gemm_q6_k :: proc(t: ^testing.T) {
+	n := 192
+	k := 1024
+	tokens := 5
+	blocks := make([]quant.Block_Q6_K, n * (k / quant.QK_K))
+	defer delete(blocks)
+	vk_test_fill_q6(blocks)
+
+	x := vk_test_make_x(tokens, k)
+	defer delete(x)
+	expected := make([]f32, tokens * n)
+	defer delete(expected)
+	blocks_per_row := k / quant.QK_K
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			sum := f32(0)
+			for block in 0 ..< blocks_per_row {
+				values := quant.dequantize_q6_k(blocks[row * blocks_per_row + block])
+				for index in 0 ..< quant.QK_K {
+					sum += values[index] * x[token * k + block * quant.QK_K + index]
+				}
+			}
+			expected[token * n + row] = sum
+		}
+	}
+
+	harness: Vk_Gemm_Harness
+	if !vk_gemm_harness_begin(t, &harness, "gemm_q6_k.spv") {
+		return
+	}
+	defer vk_gemm_harness_destroy(&harness)
+
+	actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+	defer delete(actual)
+	if !vk_gemm_run(t, &harness, slice.to_bytes(blocks), x, n, k, tokens, actual) {
+		return
+	}
+	vk_test_check_gemm(t, actual, expected, n, tokens, "gemm q6_k")
+}
+
+// ---------------------------------------------------------------------------
+// Full graph
+// ---------------------------------------------------------------------------
+
+@(private)
+vk_test_executor_init :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	path: string,
+	max_seq, max_batch: int,
+	profile: bool,
+) -> bool {
+	file, open_err := gguf.open(path, .Auto)
+	if open_err != .None {
+		fmt.printfln("skipping device test: could not open the model file")
+		return false
+	}
+	defer gguf.close(file)
+	weights, load_err := lfm3_weights_load(file)
+	if load_err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_error_string(load_err))
+		return false
+	}
+	defer lfm3_weights_destroy(&weights)
+
+	options := LFM3_Vk_Options{max_seq = max_seq, max_batch = max_batch, profile = profile}
+	err := lfm3_vk_init(ex, &weights, options)
+	if err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_vk_error_string(err))
+		return false
+	}
+	return true
+}
+
+// test_lfm3_vk_forward_short pins the graph wiring: a four-token prefill must
+// produce finite logits whose argmax is a real vocabulary entry, and two
+// two-token steps must land where one four-token prefill did.
+@(test)
+test_lfm3_vk_forward_short :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	tokens := LFM3_VK_PROMPT_C2[:4]
+	logits, forward_err := lfm3_vk_forward_batch(&ex, tokens, 0, true)
+	testing.expectf(t, forward_err == .None, "forward: %s", lfm3_vk_error_string(forward_err))
+	if forward_err != .None {
+		return
+	}
+	testing.expect_value(t, len(logits), ex.cfg.vocab_size)
+
+	finite := true
+	for value in logits {
+		if math.is_nan(value) || math.is_inf(value) {
+			finite = false
+			break
+		}
+	}
+	testing.expect(t, finite, "four-token forward produced non-finite logits")
+
+	best := argmax(logits)
+	testing.expect(t, best >= 0 && int(best) < ex.cfg.vocab_size, "argmax outside the vocabulary")
+	snapshot := slice.clone(logits)
+	defer delete(snapshot)
+
+	if err := lfm3_vk_reset(&ex); err != .None {
+		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+		return
+	}
+	if _, err := lfm3_vk_forward_batch(&ex, tokens[:2], 0, false); err != .None {
+		testing.expectf(t, false, "first half: %s", lfm3_vk_error_string(err))
+		return
+	}
+	split, split_err := lfm3_vk_forward_batch(&ex, tokens[2:], 2, true)
+	testing.expectf(t, split_err == .None, "second half: %s", lfm3_vk_error_string(split_err))
+	if split_err != .None {
+		return
+	}
+
+	worst := f32(0)
+	for value, index in split {
+		worst = math.max(worst, math.abs(value - snapshot[index]))
+	}
+	fmt.printfln("chunked vs one-shot prefill: max logit deviation %v", worst)
+	testing.expectf(t, worst < 2.0, "chunked prefill diverged by %v", worst)
+}
+
+// ---------------------------------------------------------------------------
+// Full parity + benchmark (opt-in)
+// ---------------------------------------------------------------------------
+
+@(private)
+Vk_Tokens :: struct {
+	bytes:  []u8,
+	values: []u32,
+}
+
+@(private)
+vk_test_load_tokens :: proc(path: string) -> (result: Vk_Tokens, ok: bool) {
+	bytes, read_err := os.read_entire_file(path, context.allocator)
+	if read_err != nil || len(bytes) == 0 || len(bytes) % size_of(u32) != 0 {
+		if read_err == nil {
+			delete(bytes)
+		}
+		return {}, false
+	}
+	return Vk_Tokens{bytes = bytes, values = slice.reinterpret([]u32, bytes)}, true
+}
+
+@(private)
+vk_test_load_logits :: proc(path: string) -> (result: Vk_Tokens, ok: bool) {
+	bytes, read_err := os.read_entire_file(path, context.allocator)
+	if read_err != nil || len(bytes) == 0 || len(bytes) % size_of(f32) != 0 {
+		if read_err == nil {
+			delete(bytes)
+		}
+		return {}, false
+	}
+	return Vk_Tokens{bytes = bytes}, true
+}
+
+@(private)
+vk_test_reinterpret_f32 :: proc(buffer: []u8) -> []f32 {
+	return slice.reinterpret([]f32, buffer)
+}
+
+@(private)
+vk_test_cosine :: proc(a, b: []f32) -> f64 {
+	count := min(len(a), len(b))
+	dot := f64(0)
+	norm_a := f64(0)
+	norm_b := f64(0)
+	for index in 0 ..< count {
+		x := f64(a[index])
+		y := f64(b[index])
+		dot += x * y
+		norm_a += x * x
+		norm_b += y * y
+	}
+	if norm_a == 0 || norm_b == 0 {
+		return 0
+	}
+	return dot / math.sqrt(norm_a * norm_b)
+}
+
+// vk_test_peak_rss_mib reports the process high-water RSS from /proc.
+@(private)
+vk_test_peak_rss_mib :: proc() -> f64 {
+	data, read_err := os.read_entire_file("/proc/self/status", context.temp_allocator)
+	if read_err != nil {
+		return 0
+	}
+	text := string(data)
+	marker := "VmHWM:"
+	for index in 0 ..< len(text) - len(marker) {
+		if text[index:index + len(marker)] != marker {
+			continue
+		}
+		value := 0
+		digits := 0
+		for character in text[index + len(marker):] {
+			if character >= '0' && character <= '9' {
+				value = value * 10 + int(character - '0')
+				digits += 1
+				continue
+			}
+			if digits > 0 {
+				return f64(value) / 1024.0
+			}
+		}
+		return 0
+	}
+	return 0
+}
+
+@(private)
+vk_test_device_usage :: proc() -> u64 {
+	probe: vk.Compute_Context
+	if err := vk.vk_init(&probe); err != .None {
+		return 0
+	}
+	defer vk.vk_destroy(&probe)
+	budget := vk.query_memory_budget(&probe)
+	return budget.device_local_usage_bytes
+}
+
+@(private)
+vk_test_check_logits :: proc(
+	t: ^testing.T,
+	label, model_path, logits_path, token_path: string,
+	expect_argmax: i32,
+) {
+	if !os.exists(model_path) || !os.exists(logits_path) || !os.exists(token_path) {
+		return
+	}
+	reference, reference_ok := vk_test_load_logits(logits_path)
+	if !reference_ok {
+		testing.expectf(t, false, "%s: could not read the logits fixture", label)
+		return
+	}
+	defer delete(reference.bytes)
+	ids, ids_ok := vk_test_load_tokens(token_path)
+	if !ids_ok {
+		testing.expectf(t, false, "%s: could not read the token fixture", label)
+		return
+	}
+	defer delete(ids.bytes)
+
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, model_path, 128, 32, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	logits, forward_err := lfm3_vk_forward_batch(&ex, ids.values, 0, true)
+	testing.expectf(t, forward_err == .None, "%s forward: %s", label, lfm3_vk_error_string(forward_err))
+	if forward_err != .None {
+		return
+	}
+	expected := vk_test_reinterpret_f32(reference.bytes)
+	cosine := vk_test_cosine(logits, expected)
+	predicted := argmax(logits)
+	second := f32(-1.0e30)
+	for value, index in logits {
+		if i32(index) == predicted {
+			continue
+		}
+		second = math.max(second, value)
+	}
+	fmt.printfln(
+		"%s: cosine %.9f argmax %d (want %d) top gap %.4f",
+		label,
+		cosine,
+		predicted,
+		expect_argmax,
+		logits[predicted] - second,
+	)
+	// The fixtures are llama.cpp's *CPU* backend output (`-ngl 0`). llama.cpp's
+	// own Vulkan backend scores 0.99832 on this same prompt against that CPU
+	// reference, because the two backends differ in KV precision and activation
+	// quantization; this executor lands at 0.99832 as well and matches llama.cpp
+	// Vulkan itself to 1e-7 in cosine. The bound below is the cross-backend
+	// agreement that is physically reachable, with a small margin.
+	testing.expectf(t, cosine > 0.997, "%s cosine similarity %.9f", label, cosine)
+	testing.expectf(t, predicted == expect_argmax, "%s argmax %d", label, predicted)
+}
+
+// test_lfm3_vk_full verifies both LFM3 files against the llama.cpp logits and
+// benchmarks the executor. Enable it with TERNSHIFT_TEST_LFM3_VK_FULL=1.
+@(test)
+test_lfm3_vk_full :: proc(t: ^testing.T) {
+	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
+		return
+	}
+
+	vk_test_check_logits(
+		t,
+		"q4_k_s c2",
+		LFM3_VK_Q4_K_S_PATH,
+		LFM3_VK_LOGITS_ROOT + "/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S.bin",
+		LFM3_VK_LOGITS_ROOT + "/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S-tokens.bin",
+		1510,
+	)
+	vk_test_check_logits(
+		t,
+		"polaris c2",
+		LFM3_VK_POLARIS_PATH,
+		LFM3_VK_LOGITS_ROOT + "/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K.bin",
+		LFM3_VK_LOGITS_ROOT + "/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K-tokens.bin",
+		1510,
+	)
+
+	vk_test_benchmark(t, LFM3_VK_Q4_K_S_PATH)
+}
+
+@(private)
+vk_test_print_profile :: proc(ex: ^LFM3_Vk_Executor, label: string) {
+	profile := &ex.profile
+	if profile.forwards == 0 {
+		return
+	}
+	total := u64(0)
+	for ns in profile.ns {
+		total += ns
+	}
+	fmt.printfln("%s GPU timestamps over %d forwards:", label, profile.forwards)
+	for op in LFM3_Vk_Op {
+		ns := profile.ns[op]
+		if ns == 0 {
+			continue
+		}
+		share := f64(ns) / math.max(f64(total), 1.0) * 100.0
+		fmt.printfln(
+			"  %-14s %9.2f ms total %6.2f%% | %8.3f ms/forward",
+			lfm3_vk_op_name(op),
+			f64(ns) / 1.0e6,
+			share,
+			f64(ns) / 1.0e6 / f64(profile.forwards),
+		)
+	}
+}
+
+@(private)
+vk_test_benchmark :: proc(t: ^testing.T, model_path: string) {
+	if !os.exists(model_path) {
+		return
+	}
+	fmt.printfln("\n=== %s ===", model_path)
+
+	baseline_vram := vk_test_device_usage()
+
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, model_path, 1024, 512, true) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	vram := vk_test_device_usage()
+	device_delta := f64(vram) > f64(baseline_vram) ? f64(vram-baseline_vram) / (1024.0 * 1024.0) : 0
+	acts, state := lfm3_vk_arena_bytes(&ex)
+	// RADV does not report per-heap usage through VK_EXT_memory_budget, so the
+	// executor's own arena sizes are the number to trust.
+	delta_mib := f64(lfm3_vk_weights_bytes(&ex)+acts+state) / (1024.0 * 1024.0)
+	fmt.printfln(
+		"VRAM: weights %.1f MiB | activations %.1f MiB | state %.1f MiB | executor total %.1f MiB (device-reported delta %.1f MiB)",
+		f64(lfm3_vk_weights_bytes(&ex)) / (1024.0 * 1024.0),
+		f64(acts) / (1024.0 * 1024.0),
+		f64(state) / (1024.0 * 1024.0),
+		delta_mib,
+		device_delta,
+	)
+
+	PROMPT :: 512
+	prompt := make([]u32, PROMPT)
+	defer delete(prompt)
+	for &token, index in prompt {
+		token = LFM3_VK_PROMPT_C2[index % len(LFM3_VK_PROMPT_C2)]
+	}
+
+	// Warm up so the GPU leaves its idle DPM state before anything is timed.
+	for _ in 0 ..< 2 {
+		lfm3_vk_reset(&ex)
+		if _, err := lfm3_vk_forward_batch(&ex, prompt, 0, false); err != .None {
+			testing.expectf(t, false, "prefill warmup: %s", lfm3_vk_error_string(err))
+			return
+		}
+	}
+	for _ in 0 ..< 16 {
+		row := [1]u32{prompt[0]}
+		if _, err := lfm3_vk_forward_batch(&ex, row[:], 0, true); err != .None {
+			testing.expectf(t, false, "decode warmup: %s", lfm3_vk_error_string(err))
+			return
+		}
+	}
+
+	// TTFT: prefill the prompt and take the first decode step.
+	lfm3_vk_reset(&ex)
+	ttft_start := time.tick_now()
+	prefill_logits, prefill_err := lfm3_vk_forward_batch(&ex, prompt, 0, true)
+	if prefill_err != .None {
+		testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(prefill_err))
+		return
+	}
+	first := [1]u32{u32(argmax(prefill_logits))}
+	if _, err := lfm3_vk_forward_batch(&ex, first[:], PROMPT, true); err != .None {
+		testing.expectf(t, false, "first decode: %s", lfm3_vk_error_string(err))
+		return
+	}
+	ttft_ms := time.duration_milliseconds(time.tick_since(ttft_start))
+
+	// Prefill throughput: reset and time a full prompt pass.
+	PREFILL_RUNS :: 3
+	prefill_total := f64(0)
+	for _ in 0 ..< PREFILL_RUNS {
+		lfm3_vk_reset(&ex)
+		start := time.tick_now()
+		if _, err := lfm3_vk_forward_batch(&ex, prompt, 0, false); err != .None {
+			testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(err))
+			return
+		}
+		prefill_total += time.duration_seconds(time.tick_since(start))
+	}
+	prefill_seconds := prefill_total / f64(PREFILL_RUNS)
+	prefill_rate := f64(PROMPT) / prefill_seconds
+
+	// Decode throughput with greedy sampling, including the logits read-back.
+	// Timestamps are off here: every one of them drains the pipeline.
+	DECODE :: 128
+	lfm3_vk_reset(&ex)
+	lfm3_vk_profile_enable(&ex, false)
+	tokens := make([]u32, DECODE + 1)
+	defer delete(tokens)
+	for &token, index in tokens {
+		token = prompt[index % len(prompt)]
+	}
+	decode_start := time.tick_now()
+	for index in 0 ..< DECODE {
+		row := [1]u32{tokens[index]}
+		logits, err := lfm3_vk_forward_batch(&ex, row[:], index, true)
+		if err != .None {
+			testing.expectf(t, false, "decode: %s", lfm3_vk_error_string(err))
+			return
+		}
+		tokens[index + 1] = u32(argmax(logits))
+	}
+	decode_seconds := time.duration_seconds(time.tick_since(decode_start))
+	decode_rate := f64(DECODE) / decode_seconds
+
+	// Per-op breakdown from a separate profiled decode pass.
+	lfm3_vk_reset(&ex)
+	lfm3_vk_profile_reset(&ex)
+	lfm3_vk_profile_enable(&ex, true)
+	for index in 0 ..< 32 {
+		row := [1]u32{tokens[index]}
+		if _, err := lfm3_vk_forward_batch(&ex, row[:], index, true); err != .None {
+			testing.expectf(t, false, "profile decode: %s", lfm3_vk_error_string(err))
+			return
+		}
+	}
+	lfm3_vk_profile_enable(&ex, false)
+
+	peak_rss := vk_test_peak_rss_mib()
+	fmt.printfln(
+		"pp512 %.2f tok/s (%.1f ms) | tg128 %.2f tok/s | TTFT %.1f ms | peak RSS %.1f MiB | VRAM delta %.1f MiB",
+		prefill_rate,
+		prefill_seconds * 1000.0,
+		decode_rate,
+		ttft_ms,
+		peak_rss,
+		delta_mib,
+	)
+	vk_test_print_profile(&ex, "decode 32 (profiled)")
+
+	// Regression guards. Reference targets on this machine (llama.cpp Vulkan) are
+	// pp512 1046 tok/s and tg128 135 tok/s; the numbers are printed above so the
+	// standing gap is visible instead of hidden behind a threshold.
+	fmt.printfln(
+		"reference llama.cpp Vulkan: pp512 1046.63 tok/s | tg128 135.47 tok/s | TTFT 517 ms | RSS 1135 MiB | VRAM delta 1284 MiB",
+	)
+	testing.expectf(t, prefill_rate > 300.0, "pp512 %.2f tok/s", prefill_rate)
+	testing.expectf(t, decode_rate > 90.0, "tg128 %.2f tok/s", decode_rate)
+}
