@@ -24,10 +24,12 @@ Mat_Weight :: struct {
 @(private)
 MAT_ROWS_PER_TILE :: 4
 
-// Activation rows a single work tile computes. Prefill tiles run two tokens per
-// weight pass, which halves the weight traffic; decode uses one.
+// Activation rows a single work tile computes. Prefill tiles sweep eight tokens
+// per weight pass, so each weight block is unpacked once and reused across the
+// whole group; decode uses one. This is the widest group that still fits one
+// accumulator per token in the YMM register file.
 @(private)
-MAT_TOKENS_PER_TILE :: 2
+MAT_TOKENS_PER_TILE :: 8
 
 // Waking every helper costs a semaphore post and a wait, a few microseconds of
 // handshake. Below this much streamed weight data that handshake is a
@@ -271,17 +273,18 @@ dot_row_group :: proc(
 	}
 }
 
-// Same as dot_row_group, but for two activation rows at once. The second
-// activation may repeat the first, which is how an odd token count is padded.
+// Same as dot_row_group, but for eight activation rows at once. Rows past the
+// end of the activation batch repeat the last real one, which is how an odd
+// token count is padded; the caller only stores the lanes that exist.
 @(private)
-dot_row_group_x2 :: proc(
+dot_row_group_x8 :: proc(
 	weight: Mat_Weight,
 	row_bytes: int,
 	n0: int,
-	act0, act1: []f32,
-	q8_k0, q8_k1: []quant.Block_Q8_K,
-	q8_0_0, q8_0_1: []quant.Block_Q8_0,
-	out: ^[4][2]f32,
+	acts: [8][]f32,
+	q8_k: [8][]quant.Block_Q8_K,
+	q8_0: [8][]quant.Block_Q8_0,
+	out: ^[4][8]f32,
 ) {
 	rows := weight.rows
 
@@ -293,7 +296,7 @@ dot_row_group_x2 :: proc(
 			dot_f32_avx2(
 				[4][^]f32{cast([^]f32)(base[offs[0]:]), cast([^]f32)(base[offs[1]:]), cast([^]f32)(base[offs[2]:]), cast([^]f32)(base[offs[3]:])},
 				weight.cols,
-				[2][^]f32{raw_data(act0), raw_data(act1)},
+				[8][^]f32{raw_data(acts[0]), raw_data(acts[1]), raw_data(acts[2]), raw_data(acts[3]), raw_data(acts[4]), raw_data(acts[5]), raw_data(acts[6]), raw_data(acts[7])},
 				&out[0][0],
 			)
 			return
@@ -301,7 +304,7 @@ dot_row_group_x2 :: proc(
 			dot_f16_avx2(
 				[4][^]u16{cast([^]u16)(base[offs[0]:]), cast([^]u16)(base[offs[1]:]), cast([^]u16)(base[offs[2]:]), cast([^]u16)(base[offs[3]:])},
 				weight.cols,
-				[2][^]f32{raw_data(act0), raw_data(act1)},
+				[8][^]f32{raw_data(acts[0]), raw_data(acts[1]), raw_data(acts[2]), raw_data(acts[3]), raw_data(acts[4]), raw_data(acts[5]), raw_data(acts[6]), raw_data(acts[7])},
 				&out[0][0],
 			)
 			return
@@ -309,7 +312,7 @@ dot_row_group_x2 :: proc(
 			dot_bf16_avx2(
 				[4][^]u16{cast([^]u16)(base[offs[0]:]), cast([^]u16)(base[offs[1]:]), cast([^]u16)(base[offs[2]:]), cast([^]u16)(base[offs[3]:])},
 				weight.cols,
-				[2][^]f32{raw_data(act0), raw_data(act1)},
+				[8][^]f32{raw_data(acts[0]), raw_data(acts[1]), raw_data(acts[2]), raw_data(acts[3]), raw_data(acts[4]), raw_data(acts[5]), raw_data(acts[6]), raw_data(acts[7])},
 				&out[0][0],
 			)
 			return
@@ -321,8 +324,8 @@ dot_row_group_x2 :: proc(
 					cast([^]quant.Block_Q8_0)(base[offs[2]:]),
 					cast([^]quant.Block_Q8_0)(base[offs[3]:]),
 				},
-				len(q8_0_0),
-				[2][^]quant.Block_Q8_0{raw_data(q8_0_0), raw_data(q8_0_1)},
+				len(q8_0[0]),
+				[8][^]quant.Block_Q8_0{raw_data(q8_0[0]), raw_data(q8_0[1]), raw_data(q8_0[2]), raw_data(q8_0[3]), raw_data(q8_0[4]), raw_data(q8_0[5]), raw_data(q8_0[6]), raw_data(q8_0[7])},
 				&out[0][0],
 			)
 			return
@@ -334,8 +337,8 @@ dot_row_group_x2 :: proc(
 					cast([^]quant.Block_Q4_K)(base[offs[2]:]),
 					cast([^]quant.Block_Q4_K)(base[offs[3]:]),
 				},
-				len(q8_k0),
-				[2][^]quant.Block_Q8_K{raw_data(q8_k0), raw_data(q8_k1)},
+				len(q8_k[0]),
+				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
 				&out[0][0],
 			)
 			return
@@ -347,8 +350,8 @@ dot_row_group_x2 :: proc(
 					cast([^]quant.Block_Q5_K)(base[offs[2]:]),
 					cast([^]quant.Block_Q5_K)(base[offs[3]:]),
 				},
-				len(q8_k0),
-				[2][^]quant.Block_Q8_K{raw_data(q8_k0), raw_data(q8_k1)},
+				len(q8_k[0]),
+				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
 				&out[0][0],
 			)
 			return
@@ -360,8 +363,8 @@ dot_row_group_x2 :: proc(
 					cast([^]quant.Block_Q6_K)(base[offs[2]:]),
 					cast([^]quant.Block_Q6_K)(base[offs[3]:]),
 				},
-				len(q8_k0),
-				[2][^]quant.Block_Q8_K{raw_data(q8_k0), raw_data(q8_k1)},
+				len(q8_k[0]),
+				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
 				&out[0][0],
 			)
 			return
@@ -373,8 +376,8 @@ dot_row_group_x2 :: proc(
 					cast([^]quant.Block_IQ4_XS)(base[offs[2]:]),
 					cast([^]quant.Block_IQ4_XS)(base[offs[3]:]),
 				},
-				len(q8_k0),
-				[2][^]quant.Block_Q8_K{raw_data(q8_k0), raw_data(q8_k1)},
+				len(q8_k[0]),
+				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
 				&out[0][0],
 			)
 			return
@@ -386,8 +389,8 @@ dot_row_group_x2 :: proc(
 					cast([^]quant.Block_IQ4_NL)(base[offs[2]:]),
 					cast([^]quant.Block_IQ4_NL)(base[offs[3]:]),
 				},
-				len(q8_0_0),
-				[2][^]quant.Block_Q8_0{raw_data(q8_0_0), raw_data(q8_0_1)},
+				len(q8_0[0]),
+				[8][^]quant.Block_Q8_0{raw_data(q8_0[0]), raw_data(q8_0[1]), raw_data(q8_0[2]), raw_data(q8_0[3]), raw_data(q8_0[4]), raw_data(q8_0[5]), raw_data(q8_0[6]), raw_data(q8_0[7])},
 				&out[0][0],
 			)
 			return
@@ -396,12 +399,9 @@ dot_row_group_x2 :: proc(
 		}
 	}
 
-	for t in 0..<2 {
-		a := t == 0 ? act0 : act1
-		k := t == 0 ? q8_k0 : q8_k1
-		q := t == 0 ? q8_0_0 : q8_0_1
+	for t in 0..<8 {
 		for r in 0..<4 {
-			out[r][t] = row_dot(weight, row_bytes, min(n0+r, rows-1), a, k, q)
+			out[r][t] = row_dot(weight, row_bytes, min(n0+r, rows-1), acts[t], q8_k[t], q8_0[t])
 		}
 	}
 }
@@ -446,34 +446,24 @@ mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 				job.dst[base+r] = out[r]
 			}
 		} else {
-			m1 := min(m0+1, job.n_tokens-1)
-			act0 := job.x[m0*job.cols:(m0+1)*job.cols]
-			act1 := job.x[m1*job.cols:(m1+1)*job.cols]
-			q8_k0 := job.q8_k[m0*job.blocks_k:(m0+1)*job.blocks_k]
-			q8_k1 := job.q8_k[m1*job.blocks_k:(m1+1)*job.blocks_k]
-			q8_0_0 := job.q8_0[m0*job.blocks_q8_0:(m0+1)*job.blocks_q8_0]
-			q8_0_1 := job.q8_0[m1*job.blocks_q8_0:(m1+1)*job.blocks_q8_0]
-			out: [4][2]f32
-			dot_row_group_x2(
-				job.weight,
-				job.row_bytes,
-				n0,
-				act0,
-				act1,
-				q8_k0,
-				q8_k1,
-				q8_0_0,
-				q8_0_1,
-				&out,
-			)
-			base0 := m0*rows + n0
-			for r in 0..<count {
-				job.dst[base0+r] = out[r][0]
+			acts: [8][]f32
+			q8_k: [8][]quant.Block_Q8_K
+			q8_0: [8][]quant.Block_Q8_0
+			lane_count := min(MAT_TOKENS_PER_TILE, job.n_tokens-m0)
+			for lane in 0..<MAT_TOKENS_PER_TILE {
+				// Past the last token the group repeats it: the arithmetic stays
+				// valid and the duplicate results are simply not stored.
+				m := m0 + min(lane, lane_count-1)
+				acts[lane] = job.x[m*job.cols:(m+1)*job.cols]
+				q8_k[lane] = job.q8_k[m*job.blocks_k:(m+1)*job.blocks_k]
+				q8_0[lane] = job.q8_0[m*job.blocks_q8_0:(m+1)*job.blocks_q8_0]
 			}
-			if m1 != m0 {
-				base1 := m1*rows + n0
+			out: [4][8]f32
+			dot_row_group_x8(job.weight, job.row_bytes, n0, acts, q8_k, q8_0, &out)
+			for lane in 0..<lane_count {
+				base := (m0+lane)*rows + n0
 				for r in 0..<count {
-					job.dst[base1+r] = out[r][1]
+					job.dst[base+r] = out[r][lane]
 				}
 			}
 		}
@@ -545,10 +535,10 @@ pool_can_parallelize :: proc(pool: ^tensor.Thread_Pool, tiles, streamed_bytes: i
 // (`x[t*cols + k]`) and writes `dst[t*rows + n]`.
 //
 // The activation rows are quantized once per call into `scratch`, then the
-// output is computed in tiles of four weight rows, each tile shared across one
-// or two activation rows, and the tiles are spread over the pool. Every output
-// element is an independent accumulation over whole blocks, so the result does
-// not depend on the tile shape or on the thread count.
+// output is computed in tiles of four weight rows, each tile shared across a
+// group of eight activation rows, and the tiles are spread over the pool. Every
+// output element is an independent accumulation over whole blocks, so the
+// result does not depend on the tile shape or on the thread count.
 //
 // `scratch` must be initialized with max_cols >= weight.cols and max_rows >=
 // n_tokens. A nil pool runs everything on the calling thread. Allocates
