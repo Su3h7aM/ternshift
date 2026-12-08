@@ -47,19 +47,25 @@ Activation_Kind :: enum u8 {
 	Q8_K,
 }
 
+// Why a matrix product could not run. Callers get this instead of an abort.
+Matmul_Error :: enum u8 {
+	None,
+	Unsupported_Dtype,
+}
+
 @(private)
-activation_kind :: proc(dtype: tensor.DType) -> Activation_Kind {
+activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
 	switch dtype {
 	case .F32, .F16, .BF16:
-		return .None
+		return .None, .None
 	case .Q8_0, .IQ4_NL:
-		return .Q8_0
+		return .Q8_0, .None
 	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS:
-		return .Q8_K
+		return .Q8_K, .None
 	case .Q8_K, .I32, .U32:
-		panic("cpu: unsupported weight dtype")
+		return .None, .Unsupported_Dtype
 	}
-	return .None
+	return .None, .None
 }
 
 @(private)
@@ -543,6 +549,9 @@ pool_can_parallelize :: proc(pool: ^tensor.Thread_Pool, tiles, streamed_bytes: i
 // `scratch` must be initialized with max_cols >= weight.cols and max_rows >=
 // n_tokens. A nil pool runs everything on the calling thread. Allocates
 // nothing.
+//
+// Returns .Unsupported_Dtype, leaving `dst` untouched, when the kernels have no
+// path for `weight.dtype`.
 mat_mul :: proc(
 	dst: []f32,
 	weight: Mat_Weight,
@@ -550,12 +559,16 @@ mat_mul :: proc(
 	n_tokens: int,
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
-) {
+) -> Matmul_Error {
 	validate_weight(weight)
 	assert(scratch != nil, "scratch must not be nil")
 	assert(n_tokens >= 0, "n_tokens must be non-negative")
 	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
-		return
+		return .None
+	}
+	kind, kind_err := activation_kind(weight.dtype)
+	if kind_err != .None {
+		return kind_err
 	}
 	cols := weight.cols
 	assert(len(dst) >= n_tokens*weight.rows, "dst is too small")
@@ -565,7 +578,6 @@ mat_mul :: proc(
 
 	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
-	kind := activation_kind(weight.dtype)
 
 	if kind != .None {
 		assert(blocks_k*n_tokens <= len(scratch.q8_k), "scratch Q8_K buffer is too small")
@@ -609,22 +621,23 @@ mat_mul :: proc(
 	} else {
 		mat_mul_body(0, tiles, 0, rawptr(&job))
 	}
+	return .None
 }
 
 // Quantized matrix-vector product: `dst[n] = dot(weight_row[n], x)`.
 //
 // Equivalent to mat_mul with one token, with the activation vector quantized
-// exactly once. Allocates nothing.
+// exactly once. Allocates nothing. Returns the same error mat_mul does.
 mat_vec :: proc(
 	dst: []f32,
 	weight: Mat_Weight,
 	x: []f32,
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
-) {
+) -> Matmul_Error {
 	assert(len(dst) >= weight.rows, "dst is too small")
 	assert(len(x) >= weight.cols, "x is too short")
-	mat_mul(dst, weight, x, 1, scratch, pool)
+	return mat_mul(dst, weight, x, 1, scratch, pool)
 }
 
 @(private)
@@ -670,13 +683,16 @@ mat_pair_body :: proc(start, end, _: int, user_data: rawptr) {
 // quantizing it once and running the two row groups back to back halves the
 // quantization work and keeps the activation block hot. Both weights must have
 // the same shape. Allocates nothing.
+//
+// Returns .Unsupported_Dtype, leaving both destinations untouched, when either
+// weight uses a dtype the kernels have no path for.
 mat_vec_pair :: proc(
 	dst_a, dst_b: []f32,
 	weight_a, weight_b: Mat_Weight,
 	x: []f32,
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
-) {
+) -> Matmul_Error {
 	validate_weight(weight_a)
 	validate_weight(weight_b)
 	assert(scratch != nil, "scratch must not be nil")
@@ -685,7 +701,15 @@ mat_vec_pair :: proc(
 		"paired weights must have the same shape",
 	)
 	if weight_a.rows == 0 || weight_a.cols == 0 {
-		return
+		return .None
+	}
+	kind_a, err_a := activation_kind(weight_a.dtype)
+	if err_a != .None {
+		return err_a
+	}
+	kind_b, err_b := activation_kind(weight_b.dtype)
+	if err_b != .None {
+		return err_b
 	}
 	cols := weight_a.cols
 	assert(len(dst_a) >= weight_a.rows, "dst_a is too small")
@@ -694,8 +718,6 @@ mat_vec_pair :: proc(
 	assert(scratch.max_cols >= cols, "scratch was sized for fewer columns")
 	assert(scratch.max_rows >= 1, "scratch must have at least one row")
 
-	kind_a := activation_kind(weight_a.dtype)
-	kind_b := activation_kind(weight_b.dtype)
 	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
 	need_k := kind_a == .Q8_K || kind_b == .Q8_K
@@ -730,6 +752,7 @@ mat_vec_pair :: proc(
 	} else {
 		mat_pair_body(0, row_tiles, 0, rawptr(&job))
 	}
+	return .None
 }
 
 // Dequantizes one row of a weight matrix into `dst[:cols]`, the embedding-table

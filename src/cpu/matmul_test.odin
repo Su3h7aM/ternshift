@@ -206,7 +206,8 @@ make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, [
 @(private)
 activation_reference :: proc(dtype: tensor.DType, x: []f32) -> []f32 {
 	cols := len(x)
-	switch activation_kind(dtype) {
+	kind, _ := activation_kind(dtype)
+	switch kind {
 	case .Q8_K:
 		blocks := make([]quant.Block_Q8_K, cols/quant.QK_K)
 		defer delete(blocks)
@@ -402,4 +403,48 @@ embed_row_dequantizes_every_dtype :: proc(t: ^testing.T) {
 			)
 		}
 	}
+}
+
+// A weight dtype the kernels cannot read must come back as an error, not an
+// abort, and must leave the destination alone.
+@(test)
+unsupported_weight_dtype_returns_an_error :: proc(t: ^testing.T) {
+	rows :: 4
+	cols :: 256
+	x := make([]f32, cols)
+	defer delete(x)
+	fill_random(x, 227)
+
+	scratch: Scratch
+	err := scratch_init(&scratch, cols, 1)
+	testing.expect_value(t, err, nil)
+	defer scratch_destroy(&scratch)
+
+	row_bytes := tensor.dtype_byte_size(.I32, cols)
+	data := make([]u8, rows*row_bytes)
+	defer delete(data)
+
+	dst := make([]f32, rows)
+	defer delete(dst)
+
+	for dtype in ([]tensor.DType{.Q8_K, .I32, .U32}) {
+		weight := Mat_Weight{data = data, dtype = dtype, rows = rows, cols = cols}
+		for i in 0..<rows {
+			dst[i] = 7
+		}
+
+		testing.expect_value(t, mat_vec(dst, weight, x, &scratch), Matmul_Error.Unsupported_Dtype)
+		testing.expect_value(t, mat_mul(dst, weight, x, 1, &scratch), Matmul_Error.Unsupported_Dtype)
+		testing.expect_value(
+			t,
+			mat_vec_pair(dst, dst, weight, weight, x, &scratch),
+			Matmul_Error.Unsupported_Dtype,
+		)
+		for i in 0..<rows {
+			testing.expect_value(t, dst[i], f32(7))
+		}
+	}
+
+	supported := Mat_Weight{data = data, dtype = .F32, rows = rows, cols = cols}
+	testing.expect_value(t, mat_vec(dst, supported, x, &scratch), Matmul_Error.None)
 }
