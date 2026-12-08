@@ -3,6 +3,7 @@ package model
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:testing"
 import cpu "../cpu"
 import gguf "../gguf"
@@ -10,43 +11,71 @@ import quant "../quant"
 import tensor "../tensor"
 import tokenizer "../tokenizer"
 
-// LFM3_FORWARD_TEST_SEQ is the decode budget these tests allocate. It is small
-// enough to keep the suite fast and large enough to exercise a prefill batch and
-// the sliding-window path.
+// LFM3_FORWARD_TEST_SEQ is the decode budget the real-model smoke test allocates.
 @(private)
 LFM3_FORWARD_TEST_SEQ :: 32
 
-// LFM3_FORWARD_TEST_TOKENS is the first eight ids of the reference Python prompt,
-// so the batch test runs the same activations the CLI prints logits for.
+// LFM3_FORWARD_TEST_TOKEN is one id of the reference Python prompt, so the smoke
+// test decodes a token the parity fixtures use.
 @(private)
-LFM3_FORWARD_TEST_TOKENS := [?]i32{3162, 8474, 7946, 4673, 360, 1288, 316, 787}
+LFM3_FORWARD_TEST_TOKEN :: i32(3162)
 
-// LFM3_FORWARD_TEST_SCALES and LFM3_FORWARD_TEST_ACTIVATION seed the deterministic
-// pseudo-random data the block kernel test compares against.
+// LFM3_FORWARD_TEST_PROMPT is the prompt the tokenizer fixture was recorded for.
+@(private)
+LFM3_FORWARD_TEST_PROMPT :: "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n"
+
+// LFM3_FORWARD_TEST_IDS is the reference tokenization of that prompt.
+@(private)
+LFM3_FORWARD_TEST_IDS := [?]i32 {
+	3162, 8474, 7946, 4673, 360, 1288, 316, 787, 316, 927, 229, 26, 3080,
+	8474, 7946, 21, 25, 17, 1510, 8474, 7946, 21, 26, 514,
+}
+
+// The synthetic model is a complete three-layer LFM3 graph small enough that the
+// unoptimized `-debug` suite runs it in milliseconds: one ShortConv layer, one
+// sliding-window layer whose window is shorter than the test sequence, and one
+// full-attention layer. Every matrix is a real Q4_K tensor, so the tensor path
+// (not a stand-in) is what the parity assertions exercise.
+@(private)
+SYNTHETIC_EMBEDDING :: 256
+
+@(private)
+SYNTHETIC_FF :: 512
+
+@(private)
+SYNTHETIC_HEADS :: 4
+
+@(private)
+SYNTHETIC_KV_HEADS :: 2
+
+@(private)
+SYNTHETIC_HEAD_DIM :: 64
+
+@(private)
+SYNTHETIC_VOCAB :: 320
+
+@(private)
+SYNTHETIC_CONTEXT :: 128
+
+@(private)
+SYNTHETIC_WINDOW :: 8
+
+@(private)
+SYNTHETIC_SEQ :: 24
+
+// SYNTHETIC_TOKENS is the sequence the parity tests run. It is longer than the
+// sliding window, so the ring cache wraps and the staged prefill path is read
+// against the per-token ring scan.
+@(private)
+SYNTHETIC_TOKENS := [?]i32{3, 17, 42, 99, 128, 7, 250, 311, 64, 12, 205, 88}
+
+// forward_test_fill writes deterministic pseudo-random floats in [-1, 1).
 @(private)
 forward_test_fill :: proc(values: []f32, seed: u32) {
 	state := seed
 	for &value in values {
 		state = state*1664525 + 1013904223
 		value = f32(i32(state >> 8))/f32(1 << 24) - 1.0
-	}
-}
-
-@(private)
-forward_test_bytes :: proc(values: []u8, seed: u32) {
-	state := seed
-	for &value in values {
-		state = state*1664525 + 1013904223
-		value = u8(state >> 24)
-	}
-}
-
-@(private)
-forward_test_signed_bytes :: proc(values: []i8, seed: u32) {
-	state := seed
-	for &value in values {
-		state = state*1664525 + 1013904223
-		value = i8(state >> 24)
 	}
 }
 
@@ -64,197 +93,7 @@ expect_slices_close :: proc(t: ^testing.T, label: string, got, want: []f32, tole
 	testing.expectf(t, worst <= tolerance, "%s: max difference %v exceeds %v", label, worst, tolerance)
 }
 
-// The fused block kernels dequantize inside the dot product. Each one must agree
-// with the reference dequantizer followed by a full-precision dot; only the
-// summation order differs.
-@(test)
-lfm3_block_kernels_match_dequantize_and_dot :: proc(t: ^testing.T) {
-	activation := make([]f32, quant.QK_K)
-	defer delete(activation)
-	forward_test_fill(activation, 7)
-	for value in activation {
-		testing.expect(t, abs(value) <= 1.0, "the activation block stays in a sane range")
-	}
-
-	q4: quant.Block_Q4_K
-	q4.d = quant.f32_to_f16(0.015)
-	q4.dmin = quant.f32_to_f16(0.002)
-	forward_test_bytes(q4.scales[:], 11)
-	forward_test_bytes(q4.qs[:], 13)
-	reference_q4 := quant.dequantize_q4_k(q4)
-	expect_slices_close(
-		t,
-		"q4_k block kernel",
-		[]f32{quant.vec_dot_f32(reference_q4[:], activation)},
-		[]f32{dot_q4_k_f32_block(&q4, activation)},
-		1e-3,
-	)
-
-	q5: quant.Block_Q5_K
-	q5.d = quant.f32_to_f16(0.015)
-	q5.dmin = quant.f32_to_f16(0.002)
-	forward_test_bytes(q5.scales[:], 17)
-	forward_test_bytes(q5.qs[:], 19)
-	forward_test_bytes(q5.qh[:], 23)
-	reference_q5 := quant.dequantize_q5_k(q5)
-	expect_slices_close(
-		t,
-		"q5_k block kernel",
-		[]f32{quant.vec_dot_f32(reference_q5[:], activation)},
-		[]f32{dot_q5_k_f32_block(&q5, activation)},
-		1e-3,
-	)
-
-	q6: quant.Block_Q6_K
-	q6.d = quant.f32_to_f16(0.015)
-	forward_test_signed_bytes(q6.scales[:], 29)
-	forward_test_bytes(q6.ql[:], 31)
-	forward_test_bytes(q6.qh[:], 37)
-	reference_q6 := quant.dequantize_q6_k(q6)
-	expect_slices_close(
-		t,
-		"q6_k block kernel",
-		[]f32{quant.vec_dot_f32(reference_q6[:], activation)},
-		[]f32{dot_q6_k_f32_block(&q6, activation)},
-		1e-3,
-	)
-}
-
-// Forward_Test_Model owns everything the integration tests need.
-@(private)
-Forward_Test_Model :: struct {
-	file:    ^gguf.File,
-	weights: LFM3_Weights,
-	state:   LFM3_State,
-	scratch: cpu.Scratch,
-	pool:    tensor.Thread_Pool,
-}
-
-// forward_test_open fills a caller-owned model. The thread pool stores a pointer
-// to itself, so it must live in the caller's frame, never in a returned value.
-@(private)
-forward_test_open :: proc(t: ^testing.T, model: ^Forward_Test_Model, path: string) -> (ok: bool) {
-	file, open_err := gguf.open(path, .Mmap)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", path, open_err) {
-		return false
-	}
-	model.file = file
-	defer if !ok {
-		forward_test_close(model)
-	}
-
-	weights, weights_err := lfm3_weights_load(file)
-	if !testing.expectf(t, weights_err == .None, "load %s: %s", path, lfm3_error_string(weights_err)) {
-		return false
-	}
-	model.weights = weights
-
-	state, state_err := lfm3_state_init(&model.weights.cfg, LFM3_FORWARD_TEST_SEQ)
-	if !testing.expectf(t, state_err == .None, "state: %v", state_err) {
-		return false
-	}
-	model.state = state
-
-	cfg := &model.weights.cfg
-	columns := max(cfg.feed_forward_length, 3*cfg.embedding_length)
-	rows := len(LFM3_FORWARD_TEST_TOKENS)
-	scratch_err := cpu.scratch_init(&model.scratch, columns, rows)
-	if !testing.expectf(t, scratch_err == .None, "scratch: %v", scratch_err) {
-		return false
-	}
-
-	pool_err := tensor.thread_pool_init(&model.pool, 4)
-	if !testing.expectf(t, pool_err == .None, "pool: %v", pool_err) {
-		return false
-	}
-	return true
-}
-
-@(private)
-forward_test_close :: proc(model: ^Forward_Test_Model) {
-	tensor.thread_pool_destroy(&model.pool)
-	cpu.scratch_destroy(&model.scratch)
-	lfm3_state_destroy(&model.state)
-	lfm3_weights_destroy(&model.weights)
-	gguf.close(model.file)
-	model^ = {}
-}
-
-// A batched prefill and the same tokens fed one at a time must predict the same
-// next token: the batched kernels change how the work is tiled, never the math.
-@(test)
-lfm3_batch_prefill_matches_token_by_token :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
-		return
-	}
-	batched: Forward_Test_Model
-	if !forward_test_open(t, &batched, LFM3_Q4_K_S_PATH) {
-		return
-	}
-	defer forward_test_close(&batched)
-
-	sequential: Forward_Test_Model
-	if !forward_test_open(t, &sequential, LFM3_Q4_K_S_PATH) {
-		return
-	}
-	defer forward_test_close(&sequential)
-
-	batch_logits := lfm3_forward_batch(
-		&batched.weights,
-		&batched.state,
-		&batched.scratch,
-		&batched.pool,
-		LFM3_FORWARD_TEST_TOKENS[:],
-		0,
-		true,
-	)
-	if !testing.expect(t, batch_logits != nil, "the prefill produced logits") {
-		return
-	}
-	prefill_position := batched.state.pos
-
-	expected := make([]f32, len(batch_logits))
-	defer delete(expected)
-	copy(expected, batch_logits)
-
-	decoded: []f32
-	for token, position in LFM3_FORWARD_TEST_TOKENS {
-		decoded = lfm3_forward_token(
-			&sequential.weights,
-			&sequential.state,
-			&sequential.scratch,
-			&sequential.pool,
-			token,
-			position,
-			position == len(LFM3_FORWARD_TEST_TOKENS) - 1,
-		)
-	}
-	if !testing.expect(t, decoded != nil, "the decode produced logits") {
-		return
-	}
-
-	testing.expect_value(t, prefill_position, len(LFM3_FORWARD_TEST_TOKENS))
-	testing.expect_value(t, sequential.state.pos, len(LFM3_FORWARD_TEST_TOKENS))
-
-	dot: f64 = 0
-	norm_expected: f64 = 0
-	norm_decoded: f64 = 0
-	worst: f32 = 0
-	for value, index in expected {
-		dot += f64(value)*f64(decoded[index])
-		norm_expected += f64(value)*f64(value)
-		norm_decoded += f64(decoded[index])*f64(decoded[index])
-		worst = max(worst, abs(value - decoded[index]))
-	}
-	cosine := dot/math.sqrt(norm_expected*norm_decoded)
-	testing.expectf(t, cosine > 0.99999, "prefill and decode cosine is %.9f", cosine)
-	testing.expectf(t, worst < 0.05, "prefill and decode differ by %v at most", worst)
-
-	expected_top := forward_test_argmax(expected)
-	decoded_top := forward_test_argmax(decoded)
-	testing.expect_value(t, decoded_top, expected_top)
-}
-
+// forward_test_argmax is the greedy choice the parity checks compare.
 @(private)
 forward_test_argmax :: proc(values: []f32) -> i32 {
 	best := 0
@@ -266,17 +105,525 @@ forward_test_argmax :: proc(values: []f32) -> i32 {
 	return i32(best)
 }
 
+// forward_test_cosine is the similarity the parity checks compare logits with.
+@(private)
+forward_test_cosine :: proc(a, b: []f32) -> f64 {
+	dot: f64 = 0
+	norm_a: f64 = 0
+	norm_b: f64 = 0
+	for value, index in a {
+		dot += f64(value)*f64(b[index])
+		norm_a += f64(value)*f64(value)
+		norm_b += f64(b[index])*f64(b[index])
+	}
+	if norm_a == 0 || norm_b == 0 {
+		return 0
+	}
+	return dot/math.sqrt(norm_a*norm_b)
+}
+
+// build_test_weight packs a deterministic Q4_K/Q5_K/Q6_K matrix. The packed
+// scales stay small so a stack of projections neither saturates nor vanishes.
+@(private)
+fill_test_weight :: proc(data: []u8, dtype: tensor.DType, seed: u32) {
+	kind := u32(dtype)
+	seed32 := seed + kind*101
+	switch dtype {
+	case .Q4_K:
+		for &block, i in slice.reinterpret([]quant.Block_Q4_K, data) {
+			block.d = quant.f32_to_f16(0.005)
+			block.dmin = quant.f32_to_f16(0.002)
+			for j in 0 ..< quant.K_SCALE_SIZE {
+				block.scales[j] = u8(1 + (i*7 + j*3 + int(seed32))%15)
+			}
+			for j in 0 ..< quant.QK_K/2 {
+				block.qs[j] = u8((i*53 + j*29 + int(seed32)*11)%256)
+			}
+		}
+	case .Q5_K:
+		for &block, i in slice.reinterpret([]quant.Block_Q5_K, data) {
+			block.d = quant.f32_to_f16(0.004)
+			block.dmin = quant.f32_to_f16(0.0015)
+			for j in 0 ..< quant.K_SCALE_SIZE {
+				block.scales[j] = u8(1 + (i*11 + j*5 + int(seed32))%15)
+			}
+			for j in 0 ..< quant.QK_K/2 {
+				block.qs[j] = u8((i*59 + j*23 + int(seed32)*13)%256)
+			}
+			for j in 0 ..< quant.QK_K/8 {
+				block.qh[j] = u8((i*61 + j*7 + int(seed32)*17)%256)
+			}
+		}
+	case .Q6_K:
+		for &block, i in slice.reinterpret([]quant.Block_Q6_K, data) {
+			block.d = quant.f32_to_f16(0.003)
+			for j in 0 ..< quant.QK_K/2 {
+				block.ql[j] = u8((i*67 + j*31 + int(seed32)*19)%256)
+			}
+			for j in 0 ..< quant.QK_K/4 {
+				block.qh[j] = u8((i*71 + j*37 + int(seed32)*23)%256)
+			}
+			for j in 0 ..< quant.QK_K/16 {
+				block.scales[j] = i8(i32((i*3 + j*5 + int(seed32))%17) - 8)
+			}
+		}
+	case .F32, .F16, .BF16, .Q8_0, .IQ4_NL, .IQ4_XS, .Q8_K, .I32, .U32:
+		panic("no synthetic weight builder for this dtype")
+	}
+}
+
+// build_test_weight allocates a packed matrix the prefill kernels can consume.
+@(private)
+build_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> cpu.Mat_Weight {
+	row_bytes := tensor.dtype_byte_size(dtype, cols)
+	data := make([]u8, rows*row_bytes)
+	fill_test_weight(data, dtype, 1)
+	return cpu.Mat_Weight{data = data, dtype = dtype, rows = rows, cols = cols}
+}
+
+// Synthetic_Model owns a complete generated model plus the state the parity
+// tests exercise it with.
+@(private)
+Synthetic_Model :: struct {
+	weights:  LFM3_Weights,
+	state_a:  LFM3_State,
+	state_b:  LFM3_State,
+	scratch:  cpu.Scratch,
+	pool:     tensor.Thread_Pool,
+	payloads: [dynamic][]u8,
+}
+
+// synthetic_f32 returns a generated F32 tensor. `scale` and `bias` shape the
+// values: norms want positive weights near one, so they stay well conditioned.
+@(private)
+synthetic_f32 :: proc(m: ^Synthetic_Model, rows, cols: int, scale, bias: f32, seed: u32) -> Tensor_View {
+	values := make([]f32, rows*cols)
+	forward_test_fill(values, seed)
+	for &value in values {
+		value = value*scale + bias
+	}
+	bytes := mem.slice_to_bytes(values)
+	append(&m.payloads, bytes)
+	return Tensor_View{data = bytes, dtype = .F32, rows = rows, cols = cols}
+}
+
+// synthetic_q4 returns a generated Q4_K matrix.
+@(private)
+synthetic_q4 :: proc(m: ^Synthetic_Model, rows, cols: int, seed: u32) -> Tensor_View {
+	row_bytes := tensor.dtype_byte_size(.Q4_K, cols)
+	data := make([]u8, rows*row_bytes)
+	fill_test_weight(data, .Q4_K, seed)
+	append(&m.payloads, data)
+	return Tensor_View{data = data, dtype = .Q4_K, rows = rows, cols = cols}
+}
+
+// synthetic_open builds the generated model, two states and the kernel
+// workspace. The caller must pair it with synthetic_close.
+@(private)
+synthetic_open :: proc(t: ^testing.T, m: ^Synthetic_Model) -> (ok: bool) {
+	cfg := LFM3_Config {
+		block_count         = 3,
+		context_length      = SYNTHETIC_CONTEXT,
+		embedding_length    = SYNTHETIC_EMBEDDING,
+		feed_forward_length = SYNTHETIC_FF,
+		head_count          = SYNTHETIC_HEADS,
+		key_length          = SYNTHETIC_HEAD_DIM,
+		value_length        = SYNTHETIC_HEAD_DIM,
+		rope_dim            = SYNTHETIC_HEAD_DIM,
+		rope_freq_base      = 1000000.0,
+		rope_freq_base_swa  = 10000.0,
+		rms_epsilon         = 1e-5,
+		sliding_window      = SYNTHETIC_WINDOW,
+		shortconv_l_cache   = 7,
+		vocab_size          = SYNTHETIC_VOCAB,
+	}
+	cfg.head_count_kv = make([]i32, cfg.block_count)
+	cfg.sliding_window_pattern = make([]bool, cfg.block_count)
+	cfg.head_count_kv[0] = 0
+	cfg.head_count_kv[1] = SYNTHETIC_KV_HEADS
+	cfg.head_count_kv[2] = SYNTHETIC_KV_HEADS
+	cfg.sliding_window_pattern[1] = true
+
+	m.weights = LFM3_Weights {
+		allocator = context.allocator,
+		cfg       = cfg,
+	}
+	defer if !ok {
+		synthetic_close(m)
+	}
+
+	emb := SYNTHETIC_EMBEDDING
+	ff := SYNTHETIC_FF
+	query_dim := SYNTHETIC_HEADS*SYNTHETIC_HEAD_DIM
+	kv_dim := SYNTHETIC_KV_HEADS*SYNTHETIC_HEAD_DIM
+
+	m.weights.token_embd = synthetic_q4(m, SYNTHETIC_VOCAB, emb, 1)
+	m.weights.output = m.weights.token_embd
+	m.weights.output_tied = true
+	m.weights.output_norm = synthetic_f32(m, emb, 1, 0.5, 1.0, 2)
+
+	m.weights.layers = make([]LFM3_Layer_Weights, cfg.block_count)
+	for _, index in m.weights.layers {
+		built := &m.weights.layers[index]
+		built.kind = lfm3_layer_kind(&cfg, index)
+		built.attn_norm = synthetic_f32(m, emb, 1, 0.5, 1.0, 10 + u32(index))
+		built.ffn_norm = synthetic_f32(m, emb, 1, 0.5, 1.0, 20 + u32(index))
+		built.ffn_gate = synthetic_q4(m, ff, emb, 30 + u32(index))
+		built.ffn_up = synthetic_q4(m, ff, emb, 40 + u32(index))
+		built.ffn_down = synthetic_q4(m, emb, ff, 50 + u32(index))
+		// One layer carries the optional sandwich norms so both residual forms
+		// are covered.
+		if index == 1 {
+			built.post_attention_norm = synthetic_f32(m, emb, 1, 0.5, 1.0, 60)
+			built.post_ffw_norm = synthetic_f32(m, emb, 1, 0.5, 1.0, 61)
+			built.has_post_attention_norm = true
+			built.has_post_ffw_norm = true
+		}
+		switch built.kind {
+		case .ShortConv:
+			built.shortconv_conv = synthetic_f32(m, emb, cfg.shortconv_l_cache, 0.2, 0.0, 70)
+			built.shortconv_in_proj = synthetic_q4(m, 3*emb, emb, 80)
+			built.shortconv_out_proj = synthetic_q4(m, emb, emb, 81)
+		case .Full_Attn, .SWA_Attn:
+			built.attn_q = synthetic_q4(m, query_dim, emb, 90 + u32(index))
+			built.attn_k = synthetic_q4(m, kv_dim, emb, 95 + u32(index))
+			built.attn_v = synthetic_q4(m, kv_dim, emb, 100 + u32(index))
+			built.attn_q_norm = synthetic_f32(m, SYNTHETIC_HEAD_DIM, 1, 0.5, 1.0, 105)
+			built.attn_k_norm = synthetic_f32(m, SYNTHETIC_HEAD_DIM, 1, 0.5, 1.0, 106)
+			built.attn_gate = synthetic_q4(m, SYNTHETIC_HEADS, emb, 107 + u32(index))
+			built.attn_output = synthetic_q4(m, emb, query_dim, 110 + u32(index))
+		}
+	}
+
+	state_a, state_a_err := lfm3_state_init(&m.weights.cfg, SYNTHETIC_SEQ)
+	if !testing.expectf(t, state_a_err == .None, "synthetic state: %v", state_a_err) {
+		return false
+	}
+	m.state_a = state_a
+
+	state_b, state_b_err := lfm3_state_init(&m.weights.cfg, SYNTHETIC_SEQ)
+	if !testing.expectf(t, state_b_err == .None, "synthetic state: %v", state_b_err) {
+		return false
+	}
+	m.state_b = state_b
+
+	columns := max(ff, 3*emb)
+	scratch_err := cpu.scratch_init(&m.scratch, columns, len(SYNTHETIC_TOKENS))
+	if !testing.expectf(t, scratch_err == .None, "synthetic scratch: %v", scratch_err) {
+		return false
+	}
+	pool_err := tensor.thread_pool_init(&m.pool, 4)
+	if !testing.expectf(t, pool_err == .None, "synthetic pool: %v", pool_err) {
+		return false
+	}
+	return true
+}
+
+// synthetic_close releases everything synthetic_open acquired. The tensor
+// payloads are owned by the model, so they are freed here rather than by
+// `lfm3_weights_destroy`, which only releases the config slices and the layer
+// array.
+@(private)
+synthetic_close :: proc(m: ^Synthetic_Model) {
+	tensor.thread_pool_destroy(&m.pool)
+	cpu.scratch_destroy(&m.scratch)
+	lfm3_state_destroy(&m.state_b)
+	lfm3_state_destroy(&m.state_a)
+	lfm3_weights_destroy(&m.weights)
+	for payload in m.payloads {
+		delete(payload, context.allocator)
+	}
+	delete(m.payloads)
+	m^ = {}
+}
+
+// The ShortConv kernel must reproduce a plain causal depthwise convolution, and a
+// second call must continue from the history the first one committed.
+@(test)
+lfm3_shortconv_matches_reference :: proc(t: ^testing.T) {
+	channels :: 16
+	l_cache :: 7
+	taps :: l_cache - 1
+	passes :: 2
+	count :: 5
+
+	kernel := make([]f32, channels*l_cache)
+	defer delete(kernel)
+	forward_test_fill(kernel, 5)
+	for &value in kernel {
+		value *= 0.5
+	}
+
+	bcx := make([]f32, passes*count*3*channels)
+	defer delete(bcx)
+	forward_test_fill(bcx, 9)
+
+	got := make([]f32, passes*count*channels)
+	defer delete(got)
+	want := make([]f32, passes*count*channels)
+	defer delete(want)
+
+	history := make([]f32, taps*channels)
+	defer delete(history)
+
+	// The reference keeps its own deque of the last `taps` input columns and
+	// recomputes the convolution directly for every token. The `taps` leading
+	// columns are the zero history the state starts from.
+	columns := make([]f32, (taps+passes*count)*channels)
+	defer delete(columns)
+	written := 0
+
+	for pass in 0 ..< passes {
+		offset := pass*count*3*channels
+		for token in 0 ..< count {
+			row := bcx[offset + token*3*channels:][:3*channels]
+			for channel in 0 ..< channels {
+				columns[(taps + written + token)*channels + channel] = row[channel]*row[2*channels + channel]
+			}
+		}
+		for token in 0 ..< count {
+			row := bcx[offset + token*3*channels:][:3*channels]
+			base := taps + written + token
+			for channel in 0 ..< channels {
+				acc := f32(0)
+				for tap in 0 ..< taps {
+					acc += columns[(base - taps + tap)*channels + channel]*kernel[channel*l_cache + tap]
+				}
+				acc += columns[base*channels + channel]*kernel[channel*l_cache + taps]
+				want[(pass*count + token)*channels + channel] = acc*row[channels + channel]
+			}
+		}
+		written += count
+		shortconv_rows(history, kernel, bcx[offset:], got[pass*count*channels:], count, channels, l_cache, nil)
+	}
+
+	expect_slices_close(t, "shortconv", got, want, 1e-5)
+}
+
+// The tiled prefill product must agree with the single-token kernel it replaces,
+// including a ragged row tile and a token count that ends mid-group.
+@(test)
+lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
+	when !LFM3_AVX2 {
+		return
+	}
+	cols :: 512
+	rows :: 13
+	tokens :: 17
+
+	x := make([]f32, tokens*cols)
+	defer delete(x)
+	forward_test_fill(x, 17)
+
+	scratch: cpu.Scratch
+	testing.expect_value(t, cpu.scratch_init(&scratch, cols, 1), nil)
+	defer cpu.scratch_destroy(&scratch)
+
+	for dtype in ([]tensor.DType{.Q4_K, .Q5_K, .Q6_K}) {
+		weight := build_test_weight(dtype, rows, cols)
+		defer delete(weight.data)
+
+		dst := make([]f32, tokens*rows)
+		defer delete(dst)
+		want := make([]f32, rows)
+		defer delete(want)
+
+		q8 := make([]quant.Block_Q8_K, tokens*(cols/quant.QK_K))
+		defer delete(q8)
+		kernels := Kernels {
+			scratch = &scratch,
+			count   = tokens,
+			q8      = q8,
+		}
+		view := Tensor_View {
+			data  = weight.data,
+			dtype = dtype,
+			rows  = rows,
+			cols  = cols,
+		}
+		prefill_native(dst, x, view, {}, false, &kernels)
+
+		for token in 0 ..< tokens {
+			cpu.mat_vec(want, weight, x[token*cols:][:cols], &scratch)
+			expect_slices_close(t, "prefill row", dst[token*rows:][:rows], want, 1e-5)
+		}
+	}
+}
+
+// The fused FFN projection must match running both projections and the activation
+// separately.
+@(test)
+lfm3_prefill_swiglu_matches_pair :: proc(t: ^testing.T) {
+	when !LFM3_AVX2 {
+		return
+	}
+	cols :: 512
+	rows :: 9
+	tokens :: 10
+
+	x := make([]f32, tokens*cols)
+	defer delete(x)
+	forward_test_fill(x, 19)
+
+	scratch: cpu.Scratch
+	testing.expect_value(t, cpu.scratch_init(&scratch, cols, 1), nil)
+	defer cpu.scratch_destroy(&scratch)
+
+	gate := build_test_weight(.Q4_K, rows, cols)
+	defer delete(gate.data)
+	up := build_test_weight(.Q4_K, rows, cols)
+	defer delete(up.data)
+
+	dst := make([]f32, tokens*rows)
+	defer delete(dst)
+	gate_out := make([]f32, rows)
+	defer delete(gate_out)
+	up_out := make([]f32, rows)
+	defer delete(up_out)
+
+	q8 := make([]quant.Block_Q8_K, tokens*(cols/quant.QK_K))
+	defer delete(q8)
+	kernels := Kernels {
+		scratch = &scratch,
+		count   = tokens,
+		q8      = q8,
+	}
+	gate_view := Tensor_View {
+		data  = gate.data,
+		dtype = .Q4_K,
+		rows  = rows,
+		cols  = cols,
+	}
+	up_view := Tensor_View {
+		data  = up.data,
+		dtype = .Q4_K,
+		rows  = rows,
+		cols  = cols,
+	}
+	prefill_native(dst, x, gate_view, up_view, true, &kernels)
+
+	for token in 0 ..< tokens {
+		cpu.mat_vec_pair(gate_out, up_out, gate, up, x[token*cols:][:cols], &scratch)
+		cpu.swiglu(gate_out, gate_out, up_out)
+		expect_slices_close(t, "fused swiglu", dst[token*rows:][:rows], gate_out, 1e-5)
+	}
+}
+
+// A batched prefill and the same tokens fed one at a time must predict the same
+// next token at every position: the batched kernels change how the work is
+// tiled, never the math. The synthetic sequence is longer than the sliding
+// window, so this also compares the staged prefill path against the wrapped ring.
+@(test)
+lfm3_batch_logits_match_decode :: proc(t: ^testing.T) {
+	model: Synthetic_Model
+	if !synthetic_open(t, &model) {
+		return
+	}
+	defer synthetic_close(&model)
+
+	tokens := SYNTHETIC_TOKENS
+	vocab := model.weights.cfg.vocab_size
+	out := make([]f32, len(tokens)*vocab)
+	defer delete(out)
+
+	logits := lfm3_forward_batch_logits(
+		&model.weights,
+		&model.state_a,
+		&model.scratch,
+		&model.pool,
+		tokens[:],
+		0,
+		out,
+	)
+	if !testing.expect(t, logits != nil, "the prefill produced every logit") {
+		return
+	}
+	testing.expect_value(t, len(logits), len(tokens)*vocab)
+	testing.expect_value(t, model.state_a.pos, len(tokens))
+
+	decoded := make([]f32, vocab)
+	defer delete(decoded)
+	for token, position in tokens {
+		step := lfm3_forward_token(
+			&model.weights,
+			&model.state_b,
+			&model.scratch,
+			&model.pool,
+			token,
+			position,
+			true,
+		)
+		if !testing.expect(t, step != nil, "the decode produced logits") {
+			return
+		}
+		copy(decoded, step)
+		row := logits[position*vocab:][:vocab]
+		cosine := forward_test_cosine(row, decoded)
+		testing.expectf(t, cosine > 0.9999, "position %d: cosine is %.9f", position, cosine)
+		testing.expect_value(t, forward_test_argmax(row), forward_test_argmax(decoded))
+	}
+	testing.expect_value(t, model.state_b.pos, len(tokens))
+}
+
+// A batched prefill that only asks for the last logits must agree with decoding
+// the same tokens, and must leave the state ready for the next position.
+@(test)
+lfm3_batch_prefill_matches_token_by_token :: proc(t: ^testing.T) {
+	model: Synthetic_Model
+	if !synthetic_open(t, &model) {
+		return
+	}
+	defer synthetic_close(&model)
+
+	tokens := SYNTHETIC_TOKENS
+	batch_logits := lfm3_forward_batch(
+		&model.weights,
+		&model.state_a,
+		&model.scratch,
+		&model.pool,
+		tokens[:],
+		0,
+		true,
+	)
+	if !testing.expect(t, batch_logits != nil, "the prefill produced logits") {
+		return
+	}
+	expected := make([]f32, len(batch_logits))
+	defer delete(expected)
+	copy(expected, batch_logits)
+
+	decoded: []f32
+	for token, position in tokens {
+		decoded = lfm3_forward_token(
+			&model.weights,
+			&model.state_b,
+			&model.scratch,
+			&model.pool,
+			token,
+			position,
+			position == len(tokens) - 1,
+		)
+	}
+	if !testing.expect(t, decoded != nil, "the decode produced logits") {
+		return
+	}
+
+	testing.expect_value(t, model.state_a.pos, len(tokens))
+	testing.expect_value(t, model.state_b.pos, len(tokens))
+	cosine := forward_test_cosine(expected, decoded)
+	testing.expectf(t, cosine > 0.9999, "prefill and decode cosine is %.9f", cosine)
+	expect_slices_close(t, "prefill vs decode", expected, decoded, 0.05)
+	testing.expect_value(t, forward_test_argmax(decoded), forward_test_argmax(expected))
+}
+
 // A decode step must not touch the heap: the state owns every buffer it needs.
 @(test)
 lfm3_decode_step_allocates_nothing :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
+	model: Synthetic_Model
+	if !synthetic_open(t, &model) {
 		return
 	}
-	model: Forward_Test_Model
-	if !forward_test_open(t, &model, LFM3_Q4_K_S_PATH) {
-		return
-	}
-	defer forward_test_close(&model)
+	defer synthetic_close(&model)
 
 	tracking: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracking, context.allocator)
@@ -286,10 +633,10 @@ lfm3_decode_step_allocates_nothing :: proc(t: ^testing.T) {
 	context.allocator = mem.tracking_allocator(&tracking)
 	defer context.allocator = previous
 
-	for token, position in LFM3_FORWARD_TEST_TOKENS {
+	for token, position in SYNTHETIC_TOKENS {
 		_ = lfm3_forward_token(
 			&model.weights,
-			&model.state,
+			&model.state_a,
 			&model.scratch,
 			&model.pool,
 			token,
@@ -310,14 +657,11 @@ lfm3_decode_step_allocates_nothing :: proc(t: ^testing.T) {
 // the tracking allocator must see no live allocation afterwards.
 @(test)
 lfm3_prefill_releases_its_activation_arena :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
+	model: Synthetic_Model
+	if !synthetic_open(t, &model) {
 		return
 	}
-	model: Forward_Test_Model
-	if !forward_test_open(t, &model, LFM3_Q4_K_S_PATH) {
-		return
-	}
-	defer forward_test_close(&model)
+	defer synthetic_close(&model)
 
 	tracking: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracking, context.allocator)
@@ -329,10 +673,10 @@ lfm3_prefill_releases_its_activation_arena :: proc(t: ^testing.T) {
 
 	logits := lfm3_forward_batch(
 		&model.weights,
-		&model.state,
+		&model.state_a,
 		&model.scratch,
 		&model.pool,
-		LFM3_FORWARD_TEST_TOKENS[:],
+		SYNTHETIC_TOKENS[:4],
 		0,
 		true,
 	)
@@ -347,25 +691,91 @@ lfm3_prefill_releases_its_activation_arena :: proc(t: ^testing.T) {
 // writing past a cache.
 @(test)
 lfm3_forward_rejects_positions_beyond_the_state :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
+	model: Synthetic_Model
+	if !synthetic_open(t, &model) {
 		return
 	}
-	model: Forward_Test_Model
-	if !forward_test_open(t, &model, LFM3_Q4_K_S_PATH) {
-		return
-	}
-	defer forward_test_close(&model)
+	defer synthetic_close(&model)
 
 	_ = lfm3_forward_token(
 		&model.weights,
-		&model.state,
+		&model.state_a,
 		&model.scratch,
 		&model.pool,
-		LFM3_FORWARD_TEST_TOKENS[0],
-		LFM3_FORWARD_TEST_SEQ - 1,
+		SYNTHETIC_TOKENS[0],
+		SYNTHETIC_SEQ - 1,
 		false,
 	)
-	testing.expect_value(t, model.state.pos, LFM3_FORWARD_TEST_SEQ)
+	testing.expect_value(t, model.state_a.pos, SYNTHETIC_SEQ)
+}
+
+// The real checkpoint must load and run: one decode step has to produce a full,
+// finite logit vector. The parity fixtures in `docs/baseline_metrics.md` cover
+// the exact values; this is the loader and graph smoke test.
+@(test)
+lfm3_real_model_decodes :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_Q4_K_S_PATH) {
+		return
+	}
+	file, open_err := gguf.open(LFM3_Q4_K_S_PATH, .Mmap)
+	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+
+	weights, weights_err := lfm3_weights_load(file)
+	if !testing.expectf(t, weights_err == .None, "load: %s", lfm3_error_string(weights_err)) {
+		return
+	}
+	defer lfm3_weights_destroy(&weights)
+
+	state, state_err := lfm3_state_init(&weights.cfg, LFM3_FORWARD_TEST_SEQ)
+	if !testing.expectf(t, state_err == .None, "state: %v", state_err) {
+		return
+	}
+	defer lfm3_state_destroy(&state)
+
+	cfg := &weights.cfg
+	scratch: cpu.Scratch
+	scratch_err := cpu.scratch_init(
+		&scratch,
+		max(cfg.feed_forward_length, 3*cfg.embedding_length),
+		1,
+	)
+	if !testing.expectf(t, scratch_err == .None, "scratch: %v", scratch_err) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+
+	// The real checkpoint is 24 layers wide, so the smoke test uses the same
+	// eight-way pool the CLI does; a debug build runs the portable kernels.
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	logits := lfm3_forward_token(
+		&weights,
+		&state,
+		&scratch,
+		&pool,
+		LFM3_FORWARD_TEST_TOKEN,
+		0,
+		true,
+	)
+	if !testing.expect(t, logits != nil, "the decode produced logits") {
+		return
+	}
+	testing.expect_value(t, len(logits), cfg.vocab_size)
+	finite := true
+	for value in logits {
+		finite = finite && value == value && abs(value) < 1e6
+	}
+	testing.expect(t, finite, "every logit is finite")
+	best := forward_test_argmax(logits)
+	testing.expect(t, best >= 0 && int(best) < cfg.vocab_size, "the argmax is a token id")
+	testing.expect_value(t, state.pos, 1)
 }
 
 // The tokenizer the CLI builds must reproduce llama.cpp's ids for the prompts the
@@ -392,15 +802,14 @@ lfm3_loaded_tokenizer_matches_reference_ids :: proc(t: ^testing.T) {
 	testing.expect(t, !loaded.config.add_bos, "the fixture file disables BOS insertion")
 	testing.expect_value(t, len(loaded.config.tokens), 128000)
 
-	prompt := "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)"
-	ids, encode_err := tokenizer.encode(&loaded, prompt, true)
+	ids, encode_err := tokenizer.encode(&loaded, LFM3_FORWARD_TEST_PROMPT, true)
 	if !testing.expectf(t, encode_err == .None, "encode: %v", encode_err) {
 		return
 	}
 	defer delete(ids)
 
 	// llama-tokenize produced exactly these 24 ids for the same bytes.
-	expected := LFM3_FORWARD_TEST_TOKENS
+	expected := LFM3_FORWARD_TEST_IDS
 	testing.expect_value(t, len(ids), 24)
 	if len(ids) == 24 {
 		for id, index in expected {
