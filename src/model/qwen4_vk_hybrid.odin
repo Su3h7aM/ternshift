@@ -646,6 +646,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	state_estimate_bytes: u64,
 	trunk_buffers:     Qwen4_Vk_Hybrid_Trunk_Buffers,
 	trunk_bind:        Qwen4_Vk_Hybrid_Bind_State,
+	// batch is the lazily built token-parallel workspace (QW4-I3); nil until
+	// the first batched forward on a trunk-enabled executor.
+	batch:             ^Qwen4_Vk_Hybrid_Batch,
 	output_weight:     vk.Buffer,
 	output_set:        vulkan.DescriptorSet,
 	head_norm:         vk.Buffer,
@@ -835,6 +838,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		qwen4_vk_hybrid_destroy_buffers(executor)
 		qwen4_vk_hybrid_destroy_trunk_buffers(executor)
+		qwen4_vk_hybrid_batch_destroy(executor)
 		qwen4_vk_hybrid_destroy_bind_buffers(executor)
 		vk.destroy_buffer(&executor.ctx, &executor.output_weight)
 		vk.destroy_buffer(&executor.ctx, &executor.head_norm)
@@ -2285,6 +2289,11 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	// recurrent/KV state estimate as KV/SSM space; whatever budget remains
 	// becomes hot L1 slabs.
 	reserved := saturating_add(saturating_add(dense_bytes, executor.trunk_dense_bytes), options.reserved_vram_bytes)
+	if executor.trunk_enabled {
+		// Hold back room for the batched workspace and one exact snapshot
+		// (QW4-I3) so the accounted total stays inside the same budget.
+		reserved = saturating_add(reserved, QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES)
+	}
 	layout := residency_layout_for({
 		dense_vram_bytes  = reserved,
 		kv_ssm_vram_bytes = executor.state_estimate_bytes,

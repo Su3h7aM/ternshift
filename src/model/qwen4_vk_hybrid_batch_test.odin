@@ -1,0 +1,690 @@
+package model
+
+// Tests for the batched hybrid path (QW4-I3): synthetic trunk-enabled parity
+// and rollback run by default; the real 35B parity/benchmark run is gated
+// behind TERNSHIFT_TEST_QWEN4_BATCH_FULL=1 and must run once standalone
+// under `-o:speed -microarch:native` with ODIN_TEST_THREADS=1.
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:testing"
+import "core:time"
+import gguf "../gguf"
+import cpu "../cpu"
+import tensor "../tensor"
+
+@(private)
+QWEN4_VK_HYBRID_BATCH_SHAPE :: Qwen4_Vk_Hybrid_Shape {
+	width         = 256,
+	streams       = 4,
+	low_rank      = 128,
+	heads         = 2,
+	kv_heads      = 1,
+	head_dim      = 256,
+	rope_dim      = 64,
+	experts       = 4,
+	top_k         = 2,
+	ff            = 256,
+	shared_ff     = 256,
+	ssm_state     = 128,
+	v_heads       = 4,
+	indexer_heads = 4,
+	indexer_key   = 128,
+	vocab         = 64,
+	seq           = 32,
+}
+
+@(private)
+qwen4_vk_hybrid_batch_fixture_init :: proc(fx: ^Qwen4_Vk_Hybrid_Fixture) -> bool {
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	fx.shape = shape
+	inner := shape.v_heads*shape.ssm_state
+	cfg := Qwen4_Config {
+		block_count             = 2,
+		trunk_block_count       = 2,
+		nextn_predict_layers    = 0,
+		context_length          = shape.seq,
+		embedding_length        = shape.width,
+		head_count              = shape.heads,
+		head_count_kv           = shape.kv_heads,
+		key_length              = shape.head_dim,
+		value_length            = shape.head_dim,
+		rope_dim                = shape.rope_dim,
+		rope_sections           = {1, 1, 0, 0},
+		rope_freq_base          = 1.0e4,
+		rms_epsilon             = 1.0e-5,
+		expert_count            = shape.experts,
+		expert_used_count       = shape.top_k,
+		expert_ff_len           = shape.ff,
+		shared_ff_len           = shape.shared_ff,
+		ssm_conv_kernel         = 4,
+		ssm_state_size          = shape.ssm_state,
+		ssm_group_count         = shape.heads,
+		ssm_time_step_rank      = shape.v_heads,
+		ssm_inner_size          = inner,
+		hc_count                = shape.streams,
+		hc_low_rank             = shape.low_rank,
+		indexer_head_count      = shape.indexer_heads,
+		indexer_key_length      = shape.indexer_key,
+		indexer_top_k           = 8,
+		full_attention_interval = 2,
+		vocab_size              = shape.vocab,
+	}
+	recurrent, recurrent_err := make([]bool, cfg.block_count)
+	if recurrent_err != nil {
+		return false
+	}
+	recurrent[0] = true
+	ratios, ratios_err := make([]i32, cfg.block_count)
+	if ratios_err != nil {
+		delete(recurrent)
+		return false
+	}
+	ratios[1] = 4
+	cfg.recurrent_layers = recurrent
+	cfg.compress_ratios = ratios
+	fx.cfg = cfg
+
+	blocks, blocks_err := make([]Qwen4_Block_Weights, cfg.trunk_block_count)
+	if blocks_err != nil {
+		return false
+	}
+	fx.weights.blocks = blocks
+	fx.weights.cfg = cfg
+	hidden := shape.streams*shape.width
+	qk_dim := shape.heads*shape.ssm_state
+	v_dim := shape.v_heads*shape.ssm_state
+	q_dim := shape.heads*shape.head_dim
+	kv_dim := shape.kv_heads*shape.head_dim
+	fx.weights.token_embd = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 11}, cfg.vocab_size, shape.width, .F32, -0.2, 0.2)
+	fx.weights.output = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 12}, cfg.vocab_size, shape.width, .Q8_0, -0.2, 0.2)
+	fx.weights.output_hc_norm = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 13}, 1, hidden, .F32, 0.5, 1.5)
+	fx.weights.output_hc_down = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 14}, shape.low_rank, hidden, .Q8_0, -0.1, 0.1)
+	fx.weights.output_hc_up = qwen4_vk_hybrid_fixture_tensor(fx, &Qwen4_Vk_Hybrid_Rng{state = 15}, hidden, shape.low_rank, .Q8_0, -0.1, 0.1)
+
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0xB17C4E33}
+	for &block, layer_index in fx.weights.blocks {
+		if layer_index == 0 {
+			block.kind = .Recurrent
+		} else {
+			block.kind = .Full_Attention
+		}
+		block.hc_attn_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, hidden, .F32, 0.5, 1.5)
+		block.hc_ffn_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, hidden, .F32, 0.5, 1.5)
+		block.hc_attn_down_inject = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.low_rank+shape.streams, hidden, .Q8_0, -0.1, 0.1)
+		block.hc_ffn_down_inject = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.low_rank+shape.streams, hidden, .Q8_0, -0.1, 0.1)
+		block.hc_attn_up = qwen4_vk_hybrid_fixture_tensor(fx, &rng, hidden, shape.low_rank, .Q8_0, -0.1, 0.1)
+		block.hc_ffn_up = qwen4_vk_hybrid_fixture_tensor(fx, &rng, hidden, shape.low_rank, .Q8_0, -0.1, 0.1)
+		block.ffn_gate_inp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.experts, shape.width, .F32, -0.1, 0.1)
+		block.ffn_gate_inp_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.width, .F32, -0.1, 0.1)
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_expert(fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q8_0, -0.1, 0.1)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_expert(fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q8_0, -0.1, 0.1)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_expert(fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q8_0, -0.1, 0.1)
+		block.ffn_gate_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.shared_ff, shape.width, .Q8_0, -0.1, 0.1)
+		block.ffn_up_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.shared_ff, shape.width, .Q8_0, -0.1, 0.1)
+		block.ffn_down_shexp = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.width, shape.shared_ff, .Q8_0, -0.1, 0.1)
+		if block.kind == .Recurrent {
+			block.attn_qkv_gate = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 2*qk_dim+2*v_dim, shape.width, .Q8_0, -0.1, 0.1)
+			block.ssm_beta_alpha = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 2*shape.v_heads, shape.width, .Q8_0, -0.1, 0.1)
+			block.ssm_out = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.width, v_dim, .Q8_0, -0.1, 0.1)
+			block.ssm_conv1d = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 2*inner, cfg.ssm_conv_kernel, .F32, -0.2, 0.2)
+			block.ssm_a = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.v_heads, .F32, -1.0, -0.1)
+			block.ssm_dt_bias = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.v_heads, .F32, -0.05, 0.05)
+			block.ssm_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.ssm_state, .F32, 0.5, 1.5)
+		} else {
+			block.attn_q = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 2*q_dim, shape.width, .Q8_0, -0.1, 0.1)
+			block.attn_k = qwen4_vk_hybrid_fixture_tensor(fx, &rng, kv_dim, shape.width, .Q8_0, -0.1, 0.1)
+			block.attn_v = qwen4_vk_hybrid_fixture_tensor(fx, &rng, kv_dim, shape.width, .Q8_0, -0.1, 0.1)
+			block.attn_output = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.width, q_dim, .Q8_0, -0.1, 0.1)
+			block.attn_q_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.head_dim, .F32, 0.5, 1.5)
+			block.attn_k_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.head_dim, .F32, 0.5, 1.5)
+			block.indexer_q_proj = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.indexer_heads*shape.indexer_key, shape.width, .Q8_0, -0.1, 0.1)
+			block.indexer_k_proj = qwen4_vk_hybrid_fixture_tensor(fx, &rng, shape.indexer_key, shape.width, .Q8_0, -0.1, 0.1)
+			block.indexer_q_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.indexer_key, .F32, 0.5, 1.5)
+			block.indexer_k_norm = qwen4_vk_hybrid_fixture_tensor(fx, &rng, 1, shape.indexer_key, .F32, 0.5, 1.5)
+		}
+	}
+
+	state, state_err := qwen4_state_init(&fx.weights, shape.seq)
+	if state_err != .None {
+		fmt.printfln("batch fixture state init: %s", qwen4_error_string(state_err))
+		return false
+	}
+	fx.state = state
+	if scratch_err := cpu.scratch_init(&fx.scratch, hidden); scratch_err != nil {
+		return false
+	}
+	if pool_err := tensor.thread_pool_init(&fx.pool, 2); pool_err != tensor.Pool_Error.None {
+		return false
+	}
+	return true
+}
+
+@(private)
+qwen4_vk_hybrid_batch_test_executor :: proc(
+	t: ^testing.T,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+) -> bool {
+	all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+	if !qwen4_vk_hybrid_test_init(t, executor, fx, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return false
+	}
+	if !testing.expectf(t, executor.trunk_enabled, "synthetic batch fixture must enable the GPU trunk") {
+		return false
+	}
+	return true
+}
+
+@(private)
+qwen4_vk_hybrid_batch_max_diff :: proc(got, want: []f32) -> f32 {
+	worst: f32
+	for value, index in got {
+		worst = max(worst, math.abs(value-want[index]))
+	}
+	return worst
+}
+
+@test
+test_qwen4_vk_hybrid_batch_invalid_arguments :: proc(t: ^testing.T) {
+	state: Qwen4_State
+	result, err := qwen4_vk_hybrid_verify_batch(nil, &state, []i32{1})
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	testing.expect_value(t, result.count, 0)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	testing.expect_value(t, qwen4_vk_hybrid_snapshot_save(nil, &state, &snap), Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	testing.expect_value(t, qwen4_vk_hybrid_commit_or_rollback(nil, &state, &snap, 0, 0, nil), Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	_, batch_err := qwen4_vk_hybrid_forward_batch(nil, &state, nil, nil, nil, []i32{0}, 0)
+	testing.expect_value(t, batch_err, Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	qwen4_vk_hybrid_snapshot_destroy(&snap)
+	qwen4_vk_hybrid_snapshot_destroy(&snap)
+}
+
+@test
+test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	cfg := &fx.weights.cfg
+	vocab := cfg.vocab_size
+	hidden := fx.state.hidden
+	tokens := [4]i32{3, 5, 9, 17}
+	seq_logits := make([]f32, 4*vocab)
+	defer delete(seq_logits)
+	seq_res := make([]f32, 4*hidden)
+	defer delete(seq_res)
+	seq_argmax: [4]i32
+	qwen4_state_reset(&fx.state)
+	for token, index in tokens {
+		step_logits, step_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, index)
+		if !testing.expectf(t, step_err == .None, "sequential step %d: %s", index, qwen4_vk_hybrid_error_string(step_err)) {
+			return
+		}
+		copy(seq_logits[index*vocab:][:vocab], step_logits)
+		copy(seq_res[index*hidden:][:hidden], fx.state.res_hc[:hidden])
+		seq_argmax[index] = i32(qwen4_argmax(step_logits))
+	}
+	qwen4_state_reset(&fx.state)
+	batch_logits := make([]f32, 4*vocab)
+	defer delete(batch_logits)
+	batch_h := make([]f32, 4*hidden)
+	defer delete(batch_h)
+	result, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], batch_logits, batch_h, &fx.scratch, &fx.pool)
+	if !testing.expectf(t, verify_err == .None, "verify batch: %s", qwen4_vk_hybrid_error_string(verify_err)) {
+		return
+	}
+	testing.expect_value(t, result.count, 4)
+	testing.expect_value(t, fx.state.pos, 4)
+	for index in 0 ..< 4 {
+		testing.expect_value(t, result.tokens[index], seq_argmax[index])
+		check := qwen4_check_logits(batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab])
+		testing.expectf(t, check.cosine >= 0.9999, "position %d logits cosine %.9f", index, check.cosine)
+		h_cos := qwen4_cosine(batch_h[index*hidden:][:hidden], seq_res[index*hidden:][:hidden])
+		testing.expectf(t, h_cos >= 0.9999, "position %d h_trunk cosine %.9f", index, h_cos)
+	}
+	// Chunked prefill through two forward_batch calls vs token-by-token.
+	prompt := [8]i32{1, 2, 3, 5, 8, 13, 21, 34}
+	qwen4_state_reset(&fx.state)
+	seq_last: []f32
+	for token, index in prompt {
+		step_logits, step_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, index)
+		if !testing.expectf(t, step_err == .None, "prefill sequential step %d failed", index) {
+			return
+		}
+		seq_last = step_logits
+	}
+	want_logits := make([]f32, vocab)
+	defer delete(want_logits)
+	copy(want_logits, seq_last)
+	qwen4_state_reset(&fx.state)
+	if _, first_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:4], 0, false); !testing.expectf(t, first_err == .None, "chunk 1: %s", qwen4_vk_hybrid_error_string(first_err)) {
+		return
+	}
+	got_logits, second_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[4:], 4, true)
+	if !testing.expectf(t, second_err == .None, "chunk 2: %s", qwen4_vk_hybrid_error_string(second_err)) {
+		return
+	}
+	check := qwen4_check_logits(got_logits, want_logits)
+	testing.expectf(t, check.cosine >= 0.9999, "chunked prefill cosine %.9f", check.cosine)
+	testing.expect_value(t, check.argmax, check.want_argmax)
+	testing.expect_value(t, fx.state.pos, 8)
+}
+
+@test
+test_qwen4_vk_hybrid_batch_rollback_exact :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	prefix := [4]i32{6, 10, 15, 22}
+	verify_tokens := [4]i32{3, 7, 11, 19}
+	next_token: i32 = 27
+	vocab := fx.weights.cfg.vocab_size
+	for accepted in 0 ..= 3 {
+		// Clean branch: prefix + accepted prefix, then the next token.
+		qwen4_state_reset(&fx.state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix[:], 0, false); !testing.expectf(t, err == .None, "accepted %d clean prefix: %s", accepted, qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		if accepted > 0 {
+			if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, verify_tokens[:accepted], 4, false); !testing.expectf(t, err == .None, "accepted %d clean replay: %s", accepted, qwen4_vk_hybrid_error_string(err)) {
+				return
+			}
+		}
+		clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, next_token, 4+accepted)
+		if !testing.expectf(t, clean_err == .None, "accepted %d clean next: %s", accepted, qwen4_vk_hybrid_error_string(clean_err)) {
+			return
+		}
+		want := make([]f32, vocab)
+		copy(want, clean_logits)
+		// Rollback branch: prefix, snapshot, verify all four, roll back.
+		qwen4_state_reset(&fx.state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix[:], 0, false); !testing.expectf(t, err == .None, "accepted %d prefix: %s", accepted, qwen4_vk_hybrid_error_string(err)) {
+			delete(want)
+			return
+		}
+		snap: Qwen4_Vk_Hybrid_Snapshot
+		if snap_err := qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state); !testing.expectf(t, snap_err == .None, "snapshot init: %s", qwen4_vk_hybrid_error_string(snap_err)) {
+			delete(want)
+			return
+		}
+		test_ok := true
+		if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &fx.state, &snap); !testing.expectf(t, save_err == .None, "snapshot save: %s", qwen4_vk_hybrid_error_string(save_err)) {
+			test_ok = false
+		}
+		if test_ok {
+			if _, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, verify_tokens[:], nil, nil, &fx.scratch, &fx.pool); !testing.expectf(t, verify_err == .None, "verify: %s", qwen4_vk_hybrid_error_string(verify_err)) {
+				test_ok = false
+			}
+		}
+		if test_ok {
+			commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, 4, accepted, verify_tokens[:], &fx.scratch, &fx.pool)
+			if !testing.expectf(t, commit_err == .None, "commit %d: %s", accepted, qwen4_vk_hybrid_error_string(commit_err)) {
+				test_ok = false
+			}
+		}
+		qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+		if !test_ok {
+			delete(want)
+			return
+		}
+		testing.expect_value(t, fx.state.pos, 4+accepted)
+		got_logits, next_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, next_token, 4+accepted)
+		if !testing.expectf(t, next_err == .None, "accepted %d next: %s", accepted, qwen4_vk_hybrid_error_string(next_err)) {
+			delete(want)
+			return
+		}
+		worst := qwen4_vk_hybrid_batch_max_diff(got_logits, want)
+		testing.expectf(t, worst <= 1.0e-5, "accepted %d: rollback max diff %g exceeds 1e-5", accepted, worst)
+		testing.expect_value(t, qwen4_argmax(got_logits), qwen4_argmax(want))
+		delete(want)
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_batch_full_enabled :: proc() -> bool {
+	value, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_BATCH_FULL", context.allocator)
+	if !found {
+		return false
+	}
+	defer delete(value)
+	return value != "" && value != "0"
+}
+
+@test
+test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
+	if !qwen4_vk_hybrid_batch_full_enabled() {
+		return
+	}
+	if !os.exists(QWEN4_FULL_MODEL_PATH) {
+		return
+	}
+	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := qwen4_weights_load(file, {mtp = .Skip})
+	if !testing.expectf(t, load_err == .None, "load weights: %s", qwen4_error_string(load_err)) {
+		return
+	}
+	defer qwen4_weights_destroy(&weights)
+	STATE_SLOTS :: 640
+	state, state_err := qwen4_state_init(&weights, STATE_SLOTS)
+	if !testing.expectf(t, state_err == .None, "state init: %s", qwen4_error_string(state_err)) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+	scratch: cpu.Scratch
+	if scratch_err := cpu.scratch_init(&scratch, state.hidden); scratch_err != nil {
+		testing.expect(t, false, "matmul scratch init failed")
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if pool_err := tensor.thread_pool_init(&pool, 8); pool_err != tensor.Pool_Error.None {
+		testing.expectf(t, false, "thread pool init: %v", pool_err)
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	executor: Qwen4_Vk_Hybrid_Executor
+	vram_before := qwen4_vk_hybrid_vram_used_bytes()
+	init_err := qwen4_vk_hybrid_init(&executor, &weights, {profile = true})
+	if init_err == .Vulkan || init_err == .Unsupported_Device {
+		fmt.printfln("skipping batch full run: %s (%v)", qwen4_vk_hybrid_error_string(init_err), executor.last_vk_error)
+		return
+	}
+	if !testing.expectf(t, init_err == .None, "hybrid init: %s", qwen4_vk_hybrid_error_string(init_err)) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	testing.expectf(t, executor.trunk_enabled, "35B model must enable the GPU trunk")
+	if warmup_err := qwen4_vk_hybrid_warmup(&executor); warmup_err != .None {
+		testing.expectf(t, false, "warmup: %s", qwen4_vk_hybrid_error_string(warmup_err))
+		return
+	}
+	// c1/c2 parity: sequential M=1 reference per prompt (also warms the L1
+	// slabs), then the batched prefill against the llama.cpp artifacts.
+	fixtures := [2]Qwen4_Full_Fixture{{"c1", "qwen_hybrid_c1"}, {"c2", "qwen_hybrid_c2"}}
+	for fixture in fixtures {
+		tokens_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)
+		tokens, tokens_ok := qwen4_read_i32_file(tokens_path)
+		if !testing.expectf(t, tokens_ok, "%s: missing tokens", fixture.name) {
+			continue
+		}
+		// One sequential warmup pass first: it promotes the prompt's hot
+		// experts into L1, so the batched parity below starts from the
+		// residency the M=1 driver itself reaches on this prompt (batch
+		// routing never promotes; see qwen4_vk_hybrid_batch_moe_split).
+		qwen4_state_reset(&state)
+		if _, warm_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, tokens, 0); !testing.expectf(t, warm_err == .None, "%s warmup: %s", fixture.name, qwen4_vk_hybrid_error_string(warm_err)) {
+			delete(tokens)
+			continue
+		}
+		qwen4_state_reset(&state)
+		seq_logits, seq_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, tokens, 0)
+		if !testing.expectf(t, seq_err == .None, "%s sequential: %s", fixture.name, qwen4_vk_hybrid_error_string(seq_err)) {
+			delete(tokens)
+			continue
+		}
+		seq_copy := make([]f32, len(seq_logits))
+		copy(seq_copy, seq_logits)
+		qwen4_state_reset(&state)
+		batch_logits, batch_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, tokens, 0, true)
+		if !testing.expectf(t, batch_err == .None, "%s batch: %s", fixture.name, qwen4_vk_hybrid_error_string(batch_err)) {
+			delete(seq_copy)
+			delete(tokens)
+			continue
+		}
+		batch_copy := make([]f32, len(batch_logits))
+		copy(batch_copy, batch_logits)
+		vs_seq := qwen4_check_logits(batch_copy, seq_copy)
+		fmt.printf("[qwen4-batch] %s batch-vs-M1 cosine=%.9f argmax=%d seq_argmax=%d max_diff=%.6f\n", fixture.name, vs_seq.cosine, vs_seq.argmax, vs_seq.want_argmax, vs_seq.max_diff)
+		reference_path := fmt.tprintf("%s/%s/%s.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)
+		reference, reference_ok := qwen4_read_f32_file(reference_path)
+		if testing.expectf(t, reference_ok, "%s: reference unreadable", fixture.name) {
+			check := qwen4_check_logits(batch_copy, reference)
+			floor := QWEN4_VK_HYBRID_MIN_COSINE_C2
+			if fixture.name == "c1" {
+				floor = QWEN4_VK_HYBRID_MIN_COSINE_C1
+			}
+			fmt.printf("[qwen4-batch] %s baseline cosine=%.9f argmax=%d floor=%.3f\n", fixture.name, check.cosine, check.argmax, floor)
+			testing.expectf(t, check.cosine > floor, "%s baseline cosine %.9f below %.3f", fixture.name, check.cosine, floor)
+			testing.expectf(t, check.argmax == 271, "%s argmax %d is not 271", fixture.name, check.argmax)
+			delete(reference)
+		}
+		testing.expect_value(t, vs_seq.argmax, vs_seq.want_argmax)
+		delete(seq_copy)
+		delete(batch_copy)
+		delete(tokens)
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	c2_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, "qwen_hybrid_c2", QWEN4_FULL_REFERENCE_STEM)
+	c2_tokens, c2_ok := qwen4_read_i32_file(c2_path)
+	if !testing.expectf(t, c2_ok, "c2 tokens for verify/benchmarks") {
+		return
+	}
+	defer delete(c2_tokens)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if snap_err := qwen4_vk_hybrid_snapshot_init(&snap, &executor, &state); !testing.expectf(t, snap_err == .None, "snapshot init: %s", qwen4_vk_hybrid_error_string(snap_err)) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	// M=4 verify parity vs 4x M=1, and per-accepted rollback exactness.
+	verify_tokens := c2_tokens[16:20]
+	{
+		qwen4_state_reset(&state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, c2_tokens[:16], 0, false); !testing.expectf(t, err == .None, "verify prefix batch: %s", qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		seq_arg: [4]i32
+		seq_ok := true
+		for token, index in verify_tokens {
+			step_logits, step_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, token, 16+index)
+			if !testing.expectf(t, step_err == .None, "verify sequential step %d failed", index) {
+				seq_ok = false
+				break
+			}
+			seq_arg[index] = i32(qwen4_argmax(step_logits))
+		}
+		if !seq_ok {
+			return
+		}
+		qwen4_state_reset(&state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, c2_tokens[:16], 0, false); !testing.expectf(t, err == .None, "verify prefix batch 2: %s", qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &snap); !testing.expectf(t, save_err == .None, "snapshot save: %s", qwen4_vk_hybrid_error_string(save_err)) {
+			return
+		}
+		vocab := weights.cfg.vocab_size
+		hidden := state.hidden
+		logits_out := make([]f32, 4*vocab)
+		defer delete(logits_out)
+		h_out := make([]f32, 4*hidden)
+		defer delete(h_out)
+		result, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &state, verify_tokens, logits_out, h_out, &scratch, &pool)
+		if !testing.expectf(t, verify_err == .None, "verify batch: %s", qwen4_vk_hybrid_error_string(verify_err)) {
+			return
+		}
+		for index in 0 ..< 4 {
+			testing.expectf(t, result.tokens[index] == seq_arg[index], "verify position %d argmax %d != sequential %d", index, result.tokens[index], seq_arg[index])
+		}
+		fmt.printf("[qwen4-batch] M=4 verify tokens=%v sequential=%v\n", result.tokens, seq_arg)
+		// Rollback exactness per accepted count (batch vs batch).
+		next_token := c2_tokens[20]
+		for accepted in 0 ..= 3 {
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, c2_tokens[:16], 0, false); err != .None {
+				testing.expectf(t, false, "rollback %d clean prefix failed", accepted)
+				return
+			}
+			if accepted > 0 {
+				if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, verify_tokens[:accepted], 16, false); err != .None {
+					testing.expectf(t, false, "rollback %d clean accepted failed", accepted)
+					return
+				}
+			}
+			clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_token, 16+accepted)
+			if !testing.expectf(t, clean_err == .None, "rollback %d clean next failed", accepted) {
+				return
+			}
+			want := make([]f32, vocab)
+			copy(want, clean_logits)
+			qwen4_state_reset(&state)
+			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, c2_tokens[:16], 0, false); err != .None {
+				testing.expectf(t, false, "rollback %d prefix failed", accepted)
+				delete(want)
+				return
+			}
+			if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &snap); save_err != .None {
+				testing.expectf(t, false, "rollback %d save failed", accepted)
+				delete(want)
+				return
+			}
+			if _, verr := qwen4_vk_hybrid_verify_batch(&executor, &state, verify_tokens, nil, nil, &scratch, &pool); verr != .None {
+				testing.expectf(t, false, "rollback %d verify failed", accepted)
+				delete(want)
+				return
+			}
+			if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, 16, accepted, verify_tokens, &scratch, &pool); cerr != .None {
+				testing.expectf(t, false, "rollback %d commit failed", accepted)
+				delete(want)
+				return
+			}
+			got_logits, next_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_token, 16+accepted)
+			if !testing.expectf(t, next_err == .None, "rollback %d next failed", accepted) {
+				delete(want)
+				return
+			}
+			worst := qwen4_vk_hybrid_batch_max_diff(got_logits, want)
+			fmt.printf("[qwen4-batch] rollback accepted=%d max_diff=%.3g argmax_match=%v\n", accepted, worst, qwen4_argmax(got_logits) == qwen4_argmax(want))
+			testing.expectf(t, worst <= 1.0e-5, "rollback accepted=%d max diff %g exceeds 1e-5", accepted, worst)
+			delete(want)
+		}
+	}
+	// Benchmarks: pp128 + warm tg32, then pp512, then M=2/M=4 verify timing.
+	prompt128 := make([]i32, 128)
+	defer delete(prompt128)
+	prompt512 := make([]i32, 512)
+	defer delete(prompt512)
+	for &token, index in prompt128 {
+		token = c2_tokens[index%len(c2_tokens)]
+	}
+	for &token, index in prompt512 {
+		token = c2_tokens[index%len(c2_tokens)]
+	}
+	// Warm the L1 slabs with one sequential M=1 pp128 pass (the only path
+	// that promotes), then freeze: the batched benchmarks below measure the
+	// steady state tg32 also runs in, with the batch routing consuming the
+	// warmed residency.
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
+	qwen4_state_reset(&state)
+	if _, warm_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, prompt128, 0); !testing.expectf(t, warm_err == .None, "pp128 M1 warmup: %s", qwen4_vk_hybrid_error_string(warm_err)) {
+		return
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	qwen4_vk_hybrid_profile_reset(&executor)
+	counters_before := qwen4_vk_hybrid_counters(&executor)
+	qwen4_state_reset(&state)
+	pp128_start := time.now()
+	pp128_logits, pp128_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt128, 0, true)
+	pp128_seconds := time.duration_seconds(time.since(pp128_start))
+	if !testing.expectf(t, pp128_err == .None, "pp128: %s", qwen4_vk_hybrid_error_string(pp128_err)) {
+		return
+	}
+	next_tok := i32(qwen4_argmax(pp128_logits))
+	tg_start := time.now()
+	first_step_seconds := f64(0)
+	for step in 0 ..< 32 {
+		step_logits, step_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_tok, 128+step)
+		if !testing.expectf(t, step_err == .None, "tg32 step %d failed", step) {
+			break
+		}
+		if step == 0 {
+			first_step_seconds = time.duration_seconds(time.since(tg_start))
+		}
+		next_tok = i32(qwen4_argmax(step_logits))
+	}
+	tg_seconds := time.duration_seconds(time.since(tg_start))
+	qwen4_state_reset(&state)
+	pp512_start := time.now()
+	_, pp512_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512, 0, true)
+	pp512_seconds := time.duration_seconds(time.since(pp512_start))
+	if !testing.expectf(t, pp512_err == .None, "pp512: %s", qwen4_vk_hybrid_error_string(pp512_err)) {
+		return
+	}
+	profile := qwen4_vk_hybrid_profile(&executor)
+	counters := qwen4_vk_hybrid_counters(&executor)
+	fmt.printf(
+		"[qwen4-batch] pp profile trunk=%.1f ms route=%.1f ms gpu=%.1f ms cpu=%.1f ms wait=%.1f ms combine=%.1f ms moe=%.1f ms gpu_exp=%d cpu_exp=%d uploads=%d\n",
+		f64(profile.trunk_ns)/1.0e6, f64(profile.route_ns)/1.0e6, f64(profile.gpu_experts_ns)/1.0e6,
+		f64(profile.cpu_experts_ns)/1.0e6, f64(profile.wait_ns)/1.0e6, f64(profile.combine_ns)/1.0e6,
+		f64(profile.moe_ns)/1.0e6,
+		counters.gpu_experts-counters_before.gpu_experts, counters.cpu_experts-counters_before.cpu_experts,
+		counters.uploads-counters_before.uploads,
+	)
+	verify_ms := [2]f64{}
+	for mcount, trial in ([2]int{2, 4}) {
+		qwen4_state_reset(&state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt128, 0, false); err != .None {
+			testing.expectf(t, false, "verify timing prefix failed")
+			return
+		}
+		if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &snap); save_err != .None {
+			testing.expectf(t, false, "verify timing save failed")
+			return
+		}
+		vtoks := prompt512[128:128+mcount]
+		total: f64
+		reps :: 4
+		for _ in 0 ..< reps {
+			vstart := time.now()
+			if _, verr := qwen4_vk_hybrid_verify_batch(&executor, &state, vtoks, nil, nil, &scratch, &pool); verr != .None {
+				testing.expectf(t, false, "verify timing M=%d failed", mcount)
+				return
+			}
+			total += time.duration_seconds(time.since(vstart))
+			if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, 128, 0, vtoks, &scratch, &pool); cerr != .None {
+				testing.expectf(t, false, "verify timing rollback failed")
+				return
+			}
+		}
+		verify_ms[trial] = total/f64(reps)*1000.0
+	}
+	pp128_rate := f64(0)
+	if pp128_seconds > 0 {
+		pp128_rate = 128.0/pp128_seconds
+	}
+	pp512_rate := f64(0)
+	if pp512_seconds > 0 {
+		pp512_rate = 512.0/pp512_seconds
+	}
+	tg_rate := f64(0)
+	if tg_seconds > 0 {
+		tg_rate = 32.0/tg_seconds
+	}
+	vram_delta := (f64(qwen4_vk_hybrid_vram_used_bytes())-f64(vram_before))/(1 << 20)
+	accounted := f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1 << 20)
+	fmt.printf(
+		"[qwen4-batch] pp128=%.3f tok/s pp512=%.3f tok/s tg32=%.3f tok/s ttft=%.1f ms M2=%.3f ms/batch M4=%.3f ms/batch vram_delta=%.1f MiB accounted=%.1f MiB peak_rss=%.1f MiB\n",
+		pp128_rate, pp512_rate, tg_rate, (pp128_seconds+first_step_seconds)*1000.0,
+		verify_ms[0], verify_ms[1], vram_delta, accounted, f64(qwen4_peak_rss_kib())/1024.0,
+	)
+	testing.expectf(t, accounted < 4750.0, "accounted VRAM %.1f MiB exceeds 4750 MiB", accounted)
+}
