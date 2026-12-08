@@ -1,0 +1,405 @@
+package cpu
+
+import "core:slice"
+import "core:testing"
+import "../quant"
+import "../tensor"
+
+// ---------------------------------------------------------------------------
+// Deterministic weight builders for every supported dtype
+// ---------------------------------------------------------------------------
+
+@(private)
+make_f32_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	values := make([]f32, rows*cols)
+	defer delete(values)
+	fill_random(values, 181)
+	reference := make([]f32, rows*cols)
+	copy(reference, values)
+	return pack_bytes(values), reference
+}
+
+@(private)
+make_f16_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	values := make([]f32, rows*cols)
+	defer delete(values)
+	fill_random(values, 191)
+	units := make([]u16, rows*cols)
+	defer delete(units)
+	for value, i in values {
+		units[i] = quant.f32_to_f16(value)
+	}
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_f16(units, reference)
+	return pack_bytes(units), reference
+}
+
+@(private)
+make_bf16_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	values := make([]f32, rows*cols)
+	defer delete(values)
+	fill_random(values, 193)
+	units := make([]u16, rows*cols)
+	defer delete(units)
+	for value, i in values {
+		units[i] = quant.f32_to_bf16(value)
+	}
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_bf16(units, reference)
+	return pack_bytes(units), reference
+}
+
+@(private)
+make_q8_0_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	blocks_per_row := cols/quant.QK8_0
+	blocks := make([]quant.Block_Q8_0, rows*blocks_per_row)
+	defer delete(blocks)
+	for &block, i in blocks {
+		block.d = quant.f32_to_f16(0.02)
+		for j in 0..<quant.QK8_0 {
+			block.qs[j] = i8(i32((i*31+j*17)%255) - 127)
+		}
+	}
+	bytes := pack_bytes(blocks)
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_q8_0(slice.reinterpret([]quant.Block_Q8_0, bytes), reference)
+	return bytes, reference
+}
+
+@(private)
+make_q4_k_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	blocks_per_row := cols/quant.QK_K
+	blocks := make([]quant.Block_Q4_K, rows*blocks_per_row)
+	defer delete(blocks)
+	for &block, i in blocks {
+		block.d = quant.f32_to_f16(0.05)
+		block.dmin = quant.f32_to_f16(0.01)
+		for j in 0..<quant.K_SCALE_SIZE {
+			block.scales[j] = u8((i*37+j*13)%256)
+		}
+		for j in 0..<quant.QK_K/2 {
+			block.qs[j] = u8((i*53+j*29)%256)
+		}
+	}
+	bytes := pack_bytes(blocks)
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_q4_k(slice.reinterpret([]quant.Block_Q4_K, bytes), reference)
+	return bytes, reference
+}
+
+@(private)
+make_q5_k_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	blocks_per_row := cols/quant.QK_K
+	blocks := make([]quant.Block_Q5_K, rows*blocks_per_row)
+	defer delete(blocks)
+	for &block, i in blocks {
+		block.d = quant.f32_to_f16(0.04)
+		block.dmin = quant.f32_to_f16(0.008)
+		for j in 0..<quant.K_SCALE_SIZE {
+			block.scales[j] = u8((i*41+j*19)%256)
+		}
+		for j in 0..<quant.QK_K/8 {
+			block.qh[j] = u8((i*61+j*7)%256)
+		}
+		for j in 0..<quant.QK_K/2 {
+			block.qs[j] = u8((i*59+j*23)%256)
+		}
+	}
+	bytes := pack_bytes(blocks)
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_q5_k(slice.reinterpret([]quant.Block_Q5_K, bytes), reference)
+	return bytes, reference
+}
+
+@(private)
+make_q6_k_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	blocks_per_row := cols/quant.QK_K
+	blocks := make([]quant.Block_Q6_K, rows*blocks_per_row)
+	defer delete(blocks)
+	for &block, i in blocks {
+		block.d = quant.f32_to_f16(0.03)
+		for j in 0..<quant.QK_K/2 {
+			block.ql[j] = u8((i*67+j*31)%256)
+		}
+		for j in 0..<quant.QK_K/4 {
+			block.qh[j] = u8((i*71+j*37)%256)
+		}
+		for j in 0..<quant.QK_K/16 {
+			block.scales[j] = i8(i32((i*7+j*11)%41) - 20)
+		}
+	}
+	bytes := pack_bytes(blocks)
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_q6_k(slice.reinterpret([]quant.Block_Q6_K, bytes), reference)
+	return bytes, reference
+}
+
+@(private)
+make_iq4_xs_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	blocks_per_row := cols/quant.QK_K
+	blocks := make([]quant.Block_IQ4_XS, rows*blocks_per_row)
+	defer delete(blocks)
+	for &block, i in blocks {
+		block.d = quant.f32_to_f16(0.02)
+		block.scales_h = u16((i*0x1234 + 0x4321) & 0xffff)
+		for j in 0..<quant.QK_K/64 {
+			block.scales_l[j] = u8((i*43+j*17)%256)
+		}
+		for j in 0..<quant.QK_K/2 {
+			block.qs[j] = u8((i*73+j*41)%256)
+		}
+	}
+	bytes := pack_bytes(blocks)
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_iq4_xs(slice.reinterpret([]quant.Block_IQ4_XS, bytes), reference)
+	return bytes, reference
+}
+
+@(private)
+make_iq4_nl_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
+	blocks_per_row := cols/quant.QK4_NL
+	blocks := make([]quant.Block_IQ4_NL, rows*blocks_per_row)
+	defer delete(blocks)
+	for &block, i in blocks {
+		block.d = quant.f32_to_f16(0.03)
+		for j in 0..<quant.QK4_NL/2 {
+			block.qs[j] = u8((i*79+j*47)%256)
+		}
+	}
+	bytes := pack_bytes(blocks)
+	reference := make([]f32, rows*cols)
+	quant.dequantize_row_iq4_nl(slice.reinterpret([]quant.Block_IQ4_NL, bytes), reference)
+	return bytes, reference
+}
+
+@(private)
+make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, []f32) {
+	bytes: []u8
+	reference: []f32
+	switch dtype {
+	case .F32:
+		bytes, reference = make_f32_weight(rows, cols)
+	case .F16:
+		bytes, reference = make_f16_weight(rows, cols)
+	case .BF16:
+		bytes, reference = make_bf16_weight(rows, cols)
+	case .Q8_0:
+		bytes, reference = make_q8_0_weight(rows, cols)
+	case .Q4_K:
+		bytes, reference = make_q4_k_weight(rows, cols)
+	case .Q5_K:
+		bytes, reference = make_q5_k_weight(rows, cols)
+	case .Q6_K:
+		bytes, reference = make_q6_k_weight(rows, cols)
+	case .IQ4_XS:
+		bytes, reference = make_iq4_xs_weight(rows, cols)
+	case .IQ4_NL:
+		bytes, reference = make_iq4_nl_weight(rows, cols)
+	case .Q8_K, .I32, .U32:
+		panic("no test weight builder for this dtype")
+	}
+	return Mat_Weight{data = bytes, dtype = dtype, rows = rows, cols = cols}, reference
+}
+
+// Dequantizes the activation encoding a given weight dtype consumes, so the
+// oracle uses exactly the values the kernel sees.
+@(private)
+activation_reference :: proc(dtype: tensor.DType, x: []f32) -> []f32 {
+	cols := len(x)
+	switch activation_kind(dtype) {
+	case .Q8_K:
+		blocks := make([]quant.Block_Q8_K, cols/quant.QK_K)
+		defer delete(blocks)
+		quant.quantize_row_q8_k(x, blocks)
+		reference := make([]f32, cols)
+		quant.dequantize_row_q8_k(blocks, reference)
+		return reference
+	case .Q8_0:
+		blocks := make([]quant.Block_Q8_0, cols/quant.QK8_0)
+		defer delete(blocks)
+		quant.quantize_row_q8_0(x, blocks)
+		reference := make([]f32, cols)
+		quant.dequantize_row_q8_0(blocks, reference)
+		return reference
+	case .None:
+		reference := make([]f32, cols)
+		copy(reference, x)
+		return reference
+	}
+	return nil
+}
+
+@(private)
+dot_reference :: proc(weights, acts: []f32) -> f32 {
+	sum: f64
+	for k in 0..<len(acts) {
+		sum += f64(weights[k])*f64(acts[k])
+	}
+	return f32(sum)
+}
+
+// ---------------------------------------------------------------------------
+// mat_vec / mat_mul / mat_vec_pair / embed_row
+// ---------------------------------------------------------------------------
+
+@(test)
+mat_vec_matches_dequantized_reference_for_every_dtype :: proc(t: ^testing.T) {
+	rows :: 5
+	cols :: 512
+	x := make([]f32, cols)
+	defer delete(x)
+	fill_random(x, 197)
+
+	scratch: Scratch
+	err := scratch_init(&scratch, cols, 1)
+	testing.expect_value(t, err, nil)
+	defer scratch_destroy(&scratch)
+
+	got := make([]f32, rows)
+	defer delete(got)
+	want := make([]f32, rows)
+	defer delete(want)
+
+	for dtype in TEST_DTYPES {
+		weight, reference := make_test_weight(dtype, rows, cols)
+		acts := activation_reference(dtype, x)
+		for n in 0..<rows {
+			want[n] = dot_reference(reference[n*cols:(n+1)*cols], acts)
+		}
+		mat_vec(got, weight, x, &scratch)
+		expect_close(t, got, want, 2e-3, tensor.dtype_name(dtype))
+		delete(reference)
+		delete(acts)
+		delete(weight.data)
+	}
+}
+
+@(test)
+mat_mul_matches_row_by_row_mat_vec :: proc(t: ^testing.T) {
+	rows :: 6
+	cols :: 512
+	n_tokens :: 5
+	x := make([]f32, n_tokens*cols)
+	defer delete(x)
+	fill_random(x, 199)
+
+	scratch: Scratch
+	err := scratch_init(&scratch, cols, n_tokens)
+	testing.expect_value(t, err, nil)
+	defer scratch_destroy(&scratch)
+
+	want := make([]f32, rows)
+	defer delete(want)
+	for dtype in TEST_DTYPES {
+		weight, reference := make_test_weight(dtype, rows, cols)
+		defer delete(reference)
+		defer delete(weight.data)
+
+		got := make([]f32, n_tokens*rows)
+		defer delete(got)
+		mat_mul(got, weight, x, n_tokens, &scratch)
+		for token in 0..<n_tokens {
+			mat_vec(want, weight, x[token*cols:(token+1)*cols], &scratch)
+			expect_exact(
+				t,
+				got[token*rows:(token+1)*rows],
+				want,
+				"mat_mul vs mat_vec row",
+			)
+		}
+	}
+}
+
+@(test)
+mat_mul_threaded_matches_inline :: proc(t: ^testing.T) {
+	rows :: 7
+	cols :: 512
+	n_tokens :: 9
+	x := make([]f32, n_tokens*cols)
+	defer delete(x)
+	fill_random(x, 211)
+
+	scratch: Scratch
+	err := scratch_init(&scratch, cols, n_tokens)
+	testing.expect_value(t, err, nil)
+	defer scratch_destroy(&scratch)
+
+	pool: tensor.Thread_Pool
+	pool_err := tensor.thread_pool_init(&pool, 8)
+	testing.expect_value(t, pool_err, tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&pool)
+
+	for dtype in TEST_DTYPES {
+		weight, reference := make_test_weight(dtype, rows, cols)
+		defer delete(reference)
+		defer delete(weight.data)
+
+		inline := make([]f32, n_tokens*rows)
+		defer delete(inline)
+		mat_mul(inline, weight, x, n_tokens, &scratch)
+
+		threaded := make([]f32, n_tokens*rows)
+		defer delete(threaded)
+		mat_mul(threaded, weight, x, n_tokens, &scratch, &pool)
+
+		expect_exact(t, threaded, inline, "threaded mat_mul")
+	}
+}
+
+@(test)
+mat_vec_pair_shares_one_quantized_input :: proc(t: ^testing.T) {
+	rows :: 6
+	cols :: 512
+	x := make([]f32, cols)
+	defer delete(x)
+	fill_random(x, 223)
+
+	scratch: Scratch
+	err := scratch_init(&scratch, cols, 1)
+	testing.expect_value(t, err, nil)
+	defer scratch_destroy(&scratch)
+
+	gate, gate_ref := make_test_weight(.Q4_K, rows, cols)
+	defer delete(gate_ref)
+	defer delete(gate.data)
+	up, up_ref := make_test_weight(.Q8_0, rows, cols)
+	defer delete(up_ref)
+	defer delete(up.data)
+
+	gate_out := make([]f32, rows)
+	defer delete(gate_out)
+	up_out := make([]f32, rows)
+	defer delete(up_out)
+	mat_vec_pair(gate_out, up_out, gate, up, x, &scratch)
+
+	want_gate := make([]f32, rows)
+	defer delete(want_gate)
+	want_up := make([]f32, rows)
+	defer delete(want_up)
+	mat_vec(want_gate, gate, x, &scratch)
+	mat_vec(want_up, up, x, &scratch)
+	expect_exact(t, gate_out, want_gate, "mat_vec_pair gate")
+	expect_exact(t, up_out, want_up, "mat_vec_pair up")
+}
+
+@(test)
+embed_row_dequantizes_every_dtype :: proc(t: ^testing.T) {
+	rows :: 4
+	cols :: 512
+	dst := make([]f32, cols)
+	defer delete(dst)
+	for dtype in TEST_DTYPES {
+		weight, reference := make_test_weight(dtype, rows, cols)
+		defer delete(reference)
+		defer delete(weight.data)
+		for row in 0..<rows {
+			embed_row(weight.data, dtype, row, cols, dst)
+			expect_exact(
+				t,
+				dst,
+				reference[row*cols:(row+1)*cols],
+				"embed_row",
+			)
+		}
+	}
+}
