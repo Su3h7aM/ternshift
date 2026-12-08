@@ -88,9 +88,8 @@ usage:
 models:
   The GGUF general.architecture picks the engine. LFM3 runs on the CPU or the
   whole-model Vulkan executor. Qwen4 (35B-A3B) runs through the hybrid CPU+Vulkan
-  MoE executor in run, bench and dump-logits; pass the first shard of a split
+  MoE executor in run, bench, dump-logits and perplexity; pass the first shard of a split
   model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
-  Qwen4 has no all-positions scorer yet, so perplexity rejects it up front.
 
 options:
   --device auto|vk|cpu picks the backend. auto uses Vulkan when it initializes

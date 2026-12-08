@@ -236,13 +236,6 @@ open_session :: proc(
 			}
 		}
 	case .Qwen4:
-		// Perplexity scores every position through an all-rows logits buffer,
-		// and the Qwen4 drivers expose one row at a time, so reject the request
-		// before the 18 GiB model is touched.
-		if score_batch > 0 {
-			fmt.eprintfln("ternshift: perplexity is not supported for Qwen4 models yet")
-			return session, false
-		}
 		weights, weights_err := model.qwen4_weights_load(file, {mtp = .Skip})
 		if weights_err != .None {
 			fmt.eprintfln("ternshift: %s is not a usable Qwen4 file: %s", path, model.qwen4_error_string(weights_err))
@@ -728,11 +721,9 @@ session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i3
 }
 
 // session_forward_all_logits writes one row of logits per token of `tokens` into
-// `out`, which must hold len(tokens) * vocab floats. Perplexity needs every row.
-// The Vulkan executor materializes all rows in one batched scorer call
-// (`lfm3_vk_forward_batch_logits`) when it was opened with a `score_batch`;
-// calls are chunked to that depth so any scored length fits. An executor opened
-// without a scorer falls back to stepping one token at a time.
+// `out`, which must hold len(tokens) * vocab floats. LFM3's Vulkan executor uses
+// its configured scorer depth; Qwen4's hybrid prefill projects every row into
+// its batch logits buffer.
 session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: int, out: []f32) {
 	switch engine in session.engine {
 	case ^Lfm3_Cpu_Engine:
@@ -773,10 +764,31 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 				offset += taken
 			}
 		}
-	case ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine:
-		// The Qwen4 drivers expose only the last token's logits; there is no
-		// all-rows scorer to materialize a scored window from.
-		fail("perplexity is not supported for Qwen4 models yet")
+	case ^Qwen4_Cpu_Engine:
+		vocab := session.qwen4.cfg.vocab_size
+		for token, index in tokens {
+			logits := model.qwen4_forward_token(
+				&session.qwen4,
+				&engine.state,
+				&engine.scratch,
+				&engine.pool,
+				token,
+				start_pos+index,
+			)
+			copy(out[index*vocab:(index+1)*vocab], logits)
+		}
+	case ^Qwen4_Vk_Engine:
+		_, err := model.qwen4_vk_hybrid_forward_batch(
+			&session.qwen4,
+			&engine.state,
+			&engine.scratch,
+			&engine.pool,
+			&engine.exec,
+			tokens,
+			start_pos,
+			all_logits = out,
+		)
+		qwen4_vk_check(err, "perplexity scoring")
 	}
 }
 
