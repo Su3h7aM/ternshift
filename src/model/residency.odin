@@ -1,0 +1,854 @@
+package model
+
+import "core:mem"
+import gguf "../gguf"
+import tensor "../tensor"
+
+// PLE_COLD_CACHE_DEFAULT_BYTES is the default bound of the L3 per-layer
+// embedding row cache: 64 MiB, i.e. 932067 IQ4_NL rows of 72 bytes.
+PLE_COLD_CACHE_DEFAULT_BYTES :: u64(64 << 20)
+
+// RESIDENCY_HEADROOM_BYTES is held back from the VRAM budget on top of the dense
+// weights and the KV/SSM caches, so allocator fragmentation and driver
+// bookkeeping never push a slab allocation over the budget.
+RESIDENCY_HEADROOM_BYTES :: u64(64 << 20)
+
+// RESIDENCY_DEFAULT_PROMOTE_MIN_HITS is how many accesses an expert needs before
+// it may enter a slab. A single hit never pays a PCIe transfer.
+RESIDENCY_DEFAULT_PROMOTE_MIN_HITS :: u32(3)
+
+// RESIDENCY_DEFAULT_PROMOTE_COOLDOWN_STEPS is how long a demoted expert waits
+// before it may come back, so a scan cannot ping-pong one slab.
+RESIDENCY_DEFAULT_PROMOTE_COOLDOWN_STEPS :: u64(256)
+
+// RESIDENCY_DEFAULT_MAX_PROMOTIONS_PER_STEP caps slab churn per decode step: at
+// most eight experts may enter L1 per token.
+RESIDENCY_DEFAULT_MAX_PROMOTIONS_PER_STEP :: 8
+
+// RESIDENCY_DECAY_INTERVAL is the number of steps after which an expert's
+// accumulated hit count halves. Combined with recency it turns the slab victim
+// search into decaying LFU rather than a permanent popularity ranking.
+RESIDENCY_DECAY_INTERVAL :: u64(64)
+
+// PLE_COLD_SLOT_BUCKETS_MIN is the smallest hash bucket count. The table is
+// always a power of two so the bucket index is a mask.
+PLE_COLD_SLOT_BUCKETS_MIN :: 8
+
+// Ple_Cold_Slot is one pre-allocated cache line group: a row number, its LRU and
+// hash links, and the row bytes it owns inside the cache's single storage block.
+//
+// `row` is -1 for a slot that holds nothing.
+Ple_Cold_Slot :: struct {
+	row:       i64,
+	prev:      i32,
+	next:      i32,
+	hash_next: i32,
+	data:      []u8,
+}
+
+// PLE_Cold_Cache is a bounded LRU over the rows of a `Cold_Tensor_Ref`, normally
+// the 18 GiB `per_layer_token_embd.weight` IQ4_NL table.
+//
+// Every slot, every row buffer and the bucket table are allocated once by
+// `ple_cold_cache_init`; a lookup allocates nothing, hits touch only the LRU
+// links, and misses issue one `pread` through `gguf.read_tensor_range`.
+//
+// The zero value is valid and holds no rows. `ple_cold_cache_destroy` releases
+// everything the cache owns and never touches the file.
+PLE_Cold_Cache :: struct {
+	allocator:       mem.Allocator,
+	table:           Cold_Tensor_Ref,
+	max_bytes:       int,
+	row_bytes:       int,
+	slots:           []Ple_Cold_Slot,
+	storage:         []u8,
+	buckets:         []i32,
+	bucket_mask:     u64,
+	free_head:       i32,
+	lru_head:        i32,
+	lru_tail:        i32,
+	used:            int,
+	hits:            u64,
+	misses:          u64,
+	disk_bytes_read: u64,
+	evictions:       u64,
+}
+
+// ple_cold_cache_init sizes the cache to at most `max_bytes` of rows, which is
+// `max_bytes / row_bytes` slots clamped to the table's row count.
+//
+// The table must be a rank 2 view with a positive row size; anything else is
+// `.Invalid_Cold_Tensor`. A bound smaller than one row is `.Invalid_Argument`.
+// On failure the cache is left zeroed and holds nothing.
+ple_cold_cache_init :: proc(
+	cache: ^PLE_Cold_Cache,
+	table: Cold_Tensor_Ref,
+	max_bytes := int(PLE_COLD_CACHE_DEFAULT_BYTES),
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (err: Qwen4_Error) {
+	if cache == nil {
+		return .Invalid_Argument
+	}
+	cache^ = {}
+	if table.file == nil || table.info == nil || table.row_bytes <= 0 || table.n_rows <= 0 {
+		return .Invalid_Cold_Tensor
+	}
+	if max_bytes < table.row_bytes {
+		return .Invalid_Argument
+	}
+	capacity := max_bytes / table.row_bytes
+	if capacity > table.n_rows {
+		capacity = table.n_rows
+	}
+	if capacity <= 0 || capacity > max(int) / table.row_bytes {
+		return .Invalid_Argument
+	}
+
+	built: PLE_Cold_Cache
+	built.allocator = allocator
+	built.table = table
+	built.max_bytes = max_bytes
+	built.row_bytes = table.row_bytes
+	defer if err != .None {
+		ple_cold_cache_destroy(&built)
+	}
+
+	slots, slots_err := make([]Ple_Cold_Slot, capacity, allocator, loc)
+	if slots_err != nil {
+		return .Out_Of_Memory
+	}
+	built.slots = slots
+	storage, storage_err := make([]u8, capacity * table.row_bytes, allocator, loc)
+	if storage_err != nil {
+		return .Out_Of_Memory
+	}
+	built.storage = storage
+
+	bucket_count := PLE_COLD_SLOT_BUCKETS_MIN
+	for bucket_count < capacity * 2 {
+		bucket_count <<= 1
+	}
+	buckets, buckets_err := make([]i32, bucket_count, allocator, loc)
+	if buckets_err != nil {
+		return .Out_Of_Memory
+	}
+	built.buckets = buckets
+	built.bucket_mask = u64(bucket_count - 1)
+
+	for &bucket in built.buckets {
+		bucket = -1
+	}
+	for &slot, index in built.slots {
+		slot.row = -1
+		slot.prev = -1
+		slot.next = i32(index + 1)
+		slot.hash_next = -1
+		slot.data = built.storage[index * table.row_bytes:(index + 1) * table.row_bytes]
+	}
+	built.slots[capacity - 1].next = -1
+	built.free_head = 0
+	built.lru_head = -1
+	built.lru_tail = -1
+
+	cache^ = built
+	return .None
+}
+
+// ple_cold_cache_destroy releases the slot pool, the row storage and the bucket
+// table. A zero cache and a second call are no-ops.
+ple_cold_cache_destroy :: proc(cache: ^PLE_Cold_Cache, loc := #caller_location) {
+	if cache == nil {
+		return
+	}
+	allocator := cache.allocator
+	delete(cache.storage, allocator, loc)
+	delete(cache.slots, allocator, loc)
+	delete(cache.buckets, allocator, loc)
+	cache^ = {}
+}
+
+// ple_cold_cache_row returns the 72 IQ4_NL bytes of `row`, reading them from
+// disk on a miss and evicting the least recently used row when the cache is
+// full.
+//
+// The returned slice borrows the cache's storage and stays valid until the next
+// `ple_cold_cache_row` call on the same cache. A row outside the table or a
+// failed read returns nil.
+ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok: bool) {
+	if cache == nil || row < 0 || row >= cache.table.n_rows || len(cache.slots) == 0 {
+		return nil, false
+	}
+	bucket := u64(row) & cache.bucket_mask
+	index := cache.buckets[bucket]
+	for index >= 0 {
+		slot := &cache.slots[index]
+		if slot.row == i64(row) {
+			cache.hits += 1
+			ple_cold_cache_touch(cache, index)
+			return slot.data, true
+		}
+		index = slot.hash_next
+	}
+
+	cache.misses += 1
+	from_pool := cache.free_head >= 0
+	if from_pool {
+		index = cache.free_head
+		cache.free_head = cache.slots[index].next
+	} else {
+		index = cache.lru_tail
+		if index < 0 {
+			return nil, false
+		}
+		ple_cold_cache_index_remove(cache, index)
+		ple_cold_cache_lru_remove(cache, index)
+		cache.evictions += 1
+	}
+
+	slot := &cache.slots[index]
+	offset := u64(row) * u64(cache.row_bytes)
+	read, read_err := gguf.read_tensor_range(cache.table.file, cache.table.info, offset, slot.data)
+	if read_err != .None || read != cache.row_bytes {
+		slot.row = -1
+		slot.next = cache.free_head
+		cache.free_head = index
+		if !from_pool {
+			cache.used -= 1
+		}
+		return nil, false
+	}
+	cache.disk_bytes_read += u64(read)
+	slot.row = i64(row)
+	slot.hash_next = cache.buckets[bucket]
+	cache.buckets[bucket] = index
+	cache.slots[index].prev = -1
+	cache.slots[index].next = -1
+	ple_cold_cache_lru_push_front(cache, index)
+	if from_pool {
+		cache.used += 1
+	}
+	return slot.data, true
+}
+
+// ple_cold_cache_hit_ratio is `hits / (hits + misses)`, or 0 before any lookup.
+ple_cold_cache_hit_ratio :: proc(cache: ^PLE_Cold_Cache) -> f64 {
+	if cache == nil {
+		return 0
+	}
+	lookups := cache.hits + cache.misses
+	if lookups == 0 {
+		return 0
+	}
+	return f64(cache.hits) / f64(lookups)
+}
+
+// ple_cold_cache_rows is the number of rows the cache can hold.
+ple_cold_cache_rows :: proc(cache: ^PLE_Cold_Cache) -> int {
+	if cache == nil {
+		return 0
+	}
+	return len(cache.slots)
+}
+
+// ple_cold_cache_touch moves a resident slot to the most recently used end.
+@(private)
+ple_cold_cache_touch :: proc(cache: ^PLE_Cold_Cache, index: i32) {
+	if cache.lru_head == index {
+		return
+	}
+	ple_cold_cache_lru_remove(cache, index)
+	ple_cold_cache_lru_push_front(cache, index)
+}
+
+// ple_cold_cache_lru_remove unlinks a slot from the LRU list.
+@(private)
+ple_cold_cache_lru_remove :: proc(cache: ^PLE_Cold_Cache, index: i32) {
+	slot := &cache.slots[index]
+	if slot.prev >= 0 {
+		cache.slots[slot.prev].next = slot.next
+	} else if cache.lru_head == index {
+		cache.lru_head = slot.next
+	}
+	if slot.next >= 0 {
+		cache.slots[slot.next].prev = slot.prev
+	} else if cache.lru_tail == index {
+		cache.lru_tail = slot.prev
+	}
+	slot.prev = -1
+	slot.next = -1
+}
+
+// ple_cold_cache_lru_push_front makes a slot the most recently used one.
+@(private)
+ple_cold_cache_lru_push_front :: proc(cache: ^PLE_Cold_Cache, index: i32) {
+	slot := &cache.slots[index]
+	slot.prev = -1
+	slot.next = cache.lru_head
+	if cache.lru_head >= 0 {
+		cache.slots[cache.lru_head].prev = index
+	}
+	cache.lru_head = index
+	if cache.lru_tail < 0 {
+		cache.lru_tail = index
+	}
+}
+
+// ple_cold_cache_index_remove unlinks a slot from its hash bucket.
+@(private)
+ple_cold_cache_index_remove :: proc(cache: ^PLE_Cold_Cache, index: i32) {
+	if cache.slots[index].row < 0 {
+		return
+	}
+	bucket := u64(cache.slots[index].row) & cache.bucket_mask
+	cursor := cache.buckets[bucket]
+	previous: i32 = -1
+	for cursor >= 0 {
+		if cursor == index {
+			if previous >= 0 {
+				cache.slots[previous].hash_next = cache.slots[cursor].hash_next
+			} else {
+				cache.buckets[bucket] = cache.slots[cursor].hash_next
+			}
+			cache.slots[index].hash_next = -1
+			return
+		}
+		previous = cursor
+		cursor = cache.slots[cursor].hash_next
+	}
+}
+
+// Expert_Slab is one L1 expert slot. The first `used_slabs` entries of
+// `Residency_Manager.slabs` are the occupied ones, in allocation order.
+Expert_Slab :: struct {
+	occupant: bool,
+	layer:    i32,
+	expert:   i32,
+}
+
+// Expert_Access_Stat is the per-expert history the residency decisions use.
+//
+// `hits` is a decaying LFU counter, `last_step` drives the recency half of the
+// victim score, and `demoted` plus `demote_step` implement the promotion
+// cooldown so an evicted expert cannot immediately take its slab back.
+Expert_Access_Stat :: struct {
+	hits:        u32,
+	last_step:   u64,
+	demoted:     bool,
+	demote_step: u64,
+}
+
+// Residency_Access is what one routed expert access did to the L1 slab cache.
+Residency_Access :: enum {
+	// Hit means the expert was already resident.
+	Hit,
+	// Promoted means the expert was copied into a slab, possibly evicting one.
+	Promoted,
+	// Miss means the expert stayed in L2/L3: below the hysteresis threshold,
+	// inside the promotion cooldown, or over the per-step promotion cap.
+	Miss,
+}
+
+// Residency_Request is the input of the pure budget computation.
+//
+// `expert_slab_bytes` is the encoded size of one expert: gate, up and down
+// matrices together. `vram_budget_bytes` is the whole device budget for this
+// model, typically `tensor.Resource_Budget.vram_budget_bytes`.
+Residency_Request :: struct {
+	dense_vram_bytes:  u64,
+	kv_ssm_vram_bytes: u64,
+	expert_slab_bytes: u64,
+	total_experts:     int,
+	vram_budget_bytes: u64,
+}
+
+// Residency_Layout is the exact three-tier plan: what must stay in L1, how many
+// uniform expert slabs still fit beside it, and how much room is left over.
+//
+// `reserved_bytes` is dense + KV/SSM + headroom, and `available_bytes` is the
+// part of the budget the slab cache may claim.
+Residency_Layout :: struct {
+	dense_vram_bytes:  u64,
+	kv_ssm_vram_bytes: u64,
+	expert_slab_bytes: u64,
+	reserved_bytes:    u64,
+	available_bytes:   u64,
+	total_experts:     int,
+	total_slabs:       int,
+	vram_budget_bytes: u64,
+}
+
+// residency_layout_for turns a request into a plan. It is pure integer math, so
+// callers can test a synthetic budget without opening a model.
+//
+// The slab count is clamped to `total_experts` and is zero when the dense
+// weights and caches already consume the budget: a model that does not fit still
+// plans, it simply routes every expert through L2/L3.
+residency_layout_for :: proc(request: Residency_Request) -> Residency_Layout {
+	layout := Residency_Layout {
+		dense_vram_bytes  = request.dense_vram_bytes,
+		kv_ssm_vram_bytes = request.kv_ssm_vram_bytes,
+		expert_slab_bytes = request.expert_slab_bytes,
+		total_experts     = max(request.total_experts, 0),
+		vram_budget_bytes = request.vram_budget_bytes,
+	}
+	reserved := saturating_add(request.dense_vram_bytes, request.kv_ssm_vram_bytes)
+	reserved = saturating_add(reserved, RESIDENCY_HEADROOM_BYTES)
+	layout.reserved_bytes = reserved
+	if request.vram_budget_bytes > reserved {
+		layout.available_bytes = request.vram_budget_bytes - reserved
+	}
+	if request.expert_slab_bytes == 0 {
+		return layout
+	}
+	fitting := layout.available_bytes / request.expert_slab_bytes
+	layout.total_slabs = int(min(u64(layout.total_experts), fitting))
+	return layout
+}
+
+// residency_layout_from_weights plans a real model: the dense bytes come from the
+// loaded views, the KV/SSM bytes from the config and a context length, and the
+// slab size from the largest routed expert.
+//
+// A `context_length` of 0 or less is clamped to the model's trained length.
+residency_layout_from_weights :: proc(
+	weights: ^Qwen4_Weights,
+	context_length: int,
+	budget: tensor.Resource_Budget,
+) -> Residency_Layout {
+	if weights == nil {
+		return {}
+	}
+	length := context_length
+	if length <= 0 {
+		length = weights.cfg.context_length
+	}
+	return residency_layout_for({
+		dense_vram_bytes = qwen4_dense_bytes(weights),
+		kv_ssm_vram_bytes = qwen4_kv_ssm_bytes(&weights.cfg, length),
+		expert_slab_bytes = qwen4_max_expert_bytes(weights),
+		total_experts = qwen4_total_experts(weights),
+		vram_budget_bytes = budget.vram_budget_bytes,
+	})
+}
+
+// QWEN4_KV_BYTES_PER_ELEMENT is the KV cache element width: the decode path
+// keeps keys and values as f16.
+QWEN4_KV_BYTES_PER_ELEMENT :: u64(2)
+
+// QWEN4_STATE_BYTES_PER_ELEMENT is the SSM state and conv history width: those
+// buffers stay f32.
+QWEN4_STATE_BYTES_PER_ELEMENT :: u64(4)
+
+// QWEN4_PLE_HISTORY_COLUMNS is the nine-column PLE history the spec caches per
+// sequence and PLE layer, so chunked prefill keeps its convolution context.
+QWEN4_PLE_HISTORY_COLUMNS :: u64(9)
+
+// qwen4_kv_ssm_bytes is the exact size of the per-sequence caches that must sit
+// in L1 beside the dense weights: for every full-attention block a f16 K and V
+// cache plus the QSA indexer key cache, and for every recurrent block the
+// `[128,128,32]` f32 state, the f32 conv history and the PLE history.
+qwen4_kv_ssm_bytes :: proc(cfg: ^Qwen4_Config, context_length: int) -> u64 {
+	if cfg == nil || context_length <= 0 {
+		return 0
+	}
+	positions := u64(context_length)
+	kv_per_full_block := u64(2) * u64(cfg.head_count_kv) * u64(cfg.key_length) * positions * QWEN4_KV_BYTES_PER_ELEMENT
+	indexer_per_full_block := u64(cfg.indexer_head_count) * u64(cfg.indexer_key_length) * positions * QWEN4_KV_BYTES_PER_ELEMENT
+	ssm_state := u64(cfg.ssm_state_size) * u64(cfg.ssm_state_size) * u64(cfg.ssm_time_step_rank) * QWEN4_STATE_BYTES_PER_ELEMENT
+	conv_history := u64(2) * u64(cfg.ssm_inner_size) * u64(cfg.ssm_conv_kernel - 1) * QWEN4_STATE_BYTES_PER_ELEMENT
+	ple_history := QWEN4_PLE_HISTORY_COLUMNS * u64(cfg.hc_count) * u64(cfg.embedding_length) * QWEN4_STATE_BYTES_PER_ELEMENT
+
+	total: u64
+	for layer in 0 ..< cfg.trunk_block_count {
+		if layer < len(cfg.recurrent_layers) && cfg.recurrent_layers[layer] {
+			total = saturating_add(total, ssm_state)
+			total = saturating_add(total, conv_history)
+			for ple_layer in cfg.ple.layers {
+				if int(ple_layer) == layer {
+					total = saturating_add(total, ple_history)
+				}
+			}
+		} else {
+			total = saturating_add(total, kv_per_full_block)
+			total = saturating_add(total, indexer_per_full_block)
+		}
+	}
+	return total
+}
+
+// Residency_Stats is the observable state of the three tiers.
+//
+// `l1_bytes` is what actually sits in VRAM: the dense weights plus every used
+// slab. `l2_bytes` counts the routed experts that have been touched but are not
+// slabbed, and `l3_bytes` the ones never touched; both are multiplied by the
+// slab size because that is what promoting one would cost.
+Residency_Stats :: struct {
+	l1_bytes:      u64,
+	l2_bytes:      u64,
+	l3_bytes:      u64,
+	total_slabs:   int,
+	used_slabs:    int,
+	expert_hits:   u64,
+	expert_misses: u64,
+	promotions:    u64,
+	evictions:     u64,
+	hits_ratio:    f64,
+}
+
+// Residency_Manager is the three-tier placement state: a global dynamic slab
+// cache over every routed expert of the model, plus the promotion policy that
+// decides which experts deserve L1.
+//
+// `slab_for_expert[layer * expert_count + expert]` is the slab index the expert
+// occupies in L1, or -1 when it lives in L2 RAM or L3 disk. The zero value owns
+// nothing and destroys cleanly.
+Residency_Manager :: struct {
+	allocator:               mem.Allocator,
+	layer_count:             int,
+	expert_count:            int,
+	slab_bytes:              u64,
+	dense_bytes:             u64,
+	kv_ssm_bytes:            u64,
+	vram_budget_bytes:       u64,
+	total_slabs:             int,
+	used_slabs:              int,
+	slab_for_expert:         []i32,
+	access:                  []Expert_Access_Stat,
+	slabs:                   []Expert_Slab,
+	promote_min_hits:        u32,
+	promote_cooldown_steps:  u64,
+	max_promotions_per_step: int,
+	promotions_this_step:    int,
+	step:                    u64,
+	expert_hits:             u64,
+	expert_misses:           u64,
+	promotions:              u64,
+	evictions:               u64,
+}
+
+// residency_manager_init allocates the expert table and the slab table for the
+// budget in `layout`. `layer_count` and `expert_count` describe the routed
+// experts the manager covers, normally 40 trunk blocks of 256 experts; the slab
+// count is recomputed from those counts so a hand-built layout and the manager
+// can never disagree.
+//
+// The promotion policy starts at its defaults and callers may widen or tighten
+// the three policy fields afterwards. On failure the manager is left zeroed.
+residency_manager_init :: proc(
+	manager: ^Residency_Manager,
+	layout: Residency_Layout,
+	layer_count, expert_count: int,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (err: Qwen4_Error) {
+	if manager == nil {
+		return .Invalid_Argument
+	}
+	manager^ = {}
+	if layer_count <= 0 || expert_count <= 0 {
+		return .Invalid_Argument
+	}
+	if layer_count > max(int) / expert_count {
+		return .Invalid_Argument
+	}
+	plan := residency_layout_for({
+		dense_vram_bytes = layout.dense_vram_bytes,
+		kv_ssm_vram_bytes = layout.kv_ssm_vram_bytes,
+		expert_slab_bytes = layout.expert_slab_bytes,
+		total_experts = layer_count * expert_count,
+		vram_budget_bytes = layout.vram_budget_bytes,
+	})
+
+	built: Residency_Manager
+	built.allocator = allocator
+	built.layer_count = layer_count
+	built.expert_count = expert_count
+	built.slab_bytes = plan.expert_slab_bytes
+	built.dense_bytes = plan.dense_vram_bytes
+	built.kv_ssm_bytes = plan.kv_ssm_vram_bytes
+	built.vram_budget_bytes = plan.vram_budget_bytes
+	built.total_slabs = plan.total_slabs
+	built.promote_min_hits = RESIDENCY_DEFAULT_PROMOTE_MIN_HITS
+	built.promote_cooldown_steps = RESIDENCY_DEFAULT_PROMOTE_COOLDOWN_STEPS
+	built.max_promotions_per_step = RESIDENCY_DEFAULT_MAX_PROMOTIONS_PER_STEP
+	defer if err != .None {
+		residency_manager_destroy(&built)
+	}
+
+	experts := layer_count * expert_count
+	placement, placement_err := make([]i32, experts, allocator, loc)
+	if placement_err != nil {
+		return .Out_Of_Memory
+	}
+	built.slab_for_expert = placement
+	access, access_err := make([]Expert_Access_Stat, experts, allocator, loc)
+	if access_err != nil {
+		return .Out_Of_Memory
+	}
+	built.access = access
+	if plan.total_slabs > 0 {
+		slabs, slabs_err := make([]Expert_Slab, plan.total_slabs, allocator, loc)
+		if slabs_err != nil {
+			return .Out_Of_Memory
+		}
+		built.slabs = slabs
+	}
+	for &slot in built.slab_for_expert {
+		slot = -1
+	}
+
+	manager^ = built
+	return .None
+}
+
+// residency_manager_destroy releases the expert and slab tables. A zero manager
+// and a second call are no-ops.
+residency_manager_destroy :: proc(manager: ^Residency_Manager, loc := #caller_location) {
+	if manager == nil {
+		return
+	}
+	allocator := manager.allocator
+	delete(manager.slab_for_expert, allocator, loc)
+	delete(manager.access, allocator, loc)
+	delete(manager.slabs, allocator, loc)
+	manager^ = {}
+}
+
+// residency_record_access feeds one routed expert selection into the placement
+// policy and reports whether it hit, was promoted, or stayed below L1.
+//
+// Promotion requires `promote_min_hits` accesses, respect of
+// `promote_cooldown_steps` since the expert was last evicted, and a free slot in
+// the per-step promotion allowance. When every slab is taken the victim is the
+// resident expert with the lowest decaying-LFU-plus-recency score.
+residency_record_access :: proc(
+	manager: ^Residency_Manager,
+	layer, expert: int,
+	step: u64,
+) -> Residency_Access {
+	if manager == nil || manager.slab_for_expert == nil {
+		return .Miss
+	}
+	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count {
+		return .Miss
+	}
+	if step != manager.step {
+		manager.step = step
+		manager.promotions_this_step = 0
+	}
+	index := layer * manager.expert_count + expert
+	stat := &manager.access[index]
+	if stat.hits < max(u32) {
+		stat.hits += 1
+	}
+	stat.last_step = step
+
+	if manager.slab_for_expert[index] >= 0 {
+		manager.expert_hits += 1
+		return .Hit
+	}
+	manager.expert_misses += 1
+
+	if manager.total_slabs <= 0 || len(manager.slabs) == 0 {
+		return .Miss
+	}
+	if manager.promotions_this_step >= manager.max_promotions_per_step {
+		return .Miss
+	}
+	if stat.hits < manager.promote_min_hits {
+		return .Miss
+	}
+	if stat.demoted && step < stat.demote_step + manager.promote_cooldown_steps {
+		return .Miss
+	}
+
+	slab_index := residency_choose_slab(manager, step)
+	if slab_index < 0 {
+		return .Miss
+	}
+	manager.slab_for_expert[index] = i32(slab_index)
+	manager.slabs[slab_index] = Expert_Slab {
+		occupant = true,
+		layer    = i32(layer),
+		expert   = i32(expert),
+	}
+	manager.promotions += 1
+	manager.promotions_this_step += 1
+	return .Promoted
+}
+
+// residency_slab_for is the slab index an expert occupies, or -1 when it lives
+// outside L1. Out-of-range experts report -1.
+residency_slab_for :: proc(manager: ^Residency_Manager, layer, expert: int) -> int {
+	if manager == nil || manager.slab_for_expert == nil {
+		return -1
+	}
+	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count {
+		return -1
+	}
+	return int(manager.slab_for_expert[layer * manager.expert_count + expert])
+}
+
+// residency_shrink_to_budget lowers the slab count to what `new_vram_budget`
+// allows and frees every slab above the new bound, oldest first from the tail of
+// the slab table. It returns how many slabs were released.
+//
+// A budget that grows the slab count only raises `total_slabs`; the caller
+// promotes experts again through `residency_record_access`. This is the hook a
+// run uses when the compositor or another process raises VRAM pressure.
+residency_shrink_to_budget :: proc(manager: ^Residency_Manager, new_vram_budget: u64) -> (freed: int) {
+	if manager == nil || manager.slab_for_expert == nil {
+		return 0
+	}
+	manager.vram_budget_bytes = new_vram_budget
+	reserved := saturating_add(manager.dense_bytes, manager.kv_ssm_bytes)
+	reserved = saturating_add(reserved, RESIDENCY_HEADROOM_BYTES)
+	available := u64(0)
+	if new_vram_budget > reserved {
+		available = new_vram_budget - reserved
+	}
+	total := 0
+	if manager.slab_bytes > 0 {
+		fitting := available / manager.slab_bytes
+		total = int(min(u64(manager.layer_count * manager.expert_count), fitting))
+	}
+	total = min(total, len(manager.slabs))
+	if total >= manager.total_slabs {
+		manager.total_slabs = total
+		return 0
+	}
+	manager.total_slabs = total
+	for manager.used_slabs > manager.total_slabs {
+		manager.used_slabs -= 1
+		slab := &manager.slabs[manager.used_slabs]
+		if !slab.occupant {
+			continue
+		}
+		index := int(slab.layer) * manager.expert_count + int(slab.expert)
+		if index >= 0 && index < len(manager.slab_for_expert) {
+			manager.slab_for_expert[index] = -1
+			manager.access[index].demoted = true
+			manager.access[index].demote_step = manager.step
+		}
+		slab^ = {}
+		manager.evictions += 1
+		freed += 1
+	}
+	return freed
+}
+
+// residency_stats snapshots the tiers and the hit accounting.
+residency_stats :: proc(manager: ^Residency_Manager) -> Residency_Stats {
+	if manager == nil {
+		return {}
+	}
+	stats := Residency_Stats {
+		total_slabs   = manager.total_slabs,
+		used_slabs    = manager.used_slabs,
+		expert_hits   = manager.expert_hits,
+		expert_misses = manager.expert_misses,
+		promotions    = manager.promotions,
+		evictions     = manager.evictions,
+	}
+	slabbed := u64(manager.used_slabs) * manager.slab_bytes
+	stats.l1_bytes = saturating_add(manager.dense_bytes, slabbed)
+
+	touched := 0
+	for stat in manager.access {
+		if stat.hits > 0 {
+			touched += 1
+		}
+	}
+	resident := manager.used_slabs
+	l2_experts := max(touched - resident, 0)
+	l3_experts := max(len(manager.access) - touched, 0)
+	stats.l2_bytes = u64(l2_experts) * manager.slab_bytes
+	stats.l3_bytes = u64(l3_experts) * manager.slab_bytes
+	lookups := manager.expert_hits + manager.expert_misses
+	if lookups > 0 {
+		stats.hits_ratio = f64(manager.expert_hits) / f64(lookups)
+	}
+	return stats
+}
+
+// residency_choose_slab reserves a slab for a promotion: the first unused slot
+// while the table fills, otherwise the lowest scoring resident expert, which is
+// evicted so the newcomer can take its place.
+@(private)
+residency_choose_slab :: proc(manager: ^Residency_Manager, step: u64) -> int {
+	if manager.used_slabs < manager.total_slabs && manager.used_slabs < len(manager.slabs) {
+		index := manager.used_slabs
+		manager.used_slabs += 1
+		return index
+	}
+	if len(manager.slabs) == 0 {
+		return -1
+	}
+	limit := min(manager.used_slabs, len(manager.slabs))
+	victim := 0
+	victim_score := residency_slab_score(manager, 0, step)
+	for index in 1 ..< limit {
+		score := residency_slab_score(manager, index, step)
+		if score < victim_score {
+			victim = index
+			victim_score = score
+		}
+	}
+	slab := &manager.slabs[victim]
+	if slab.occupant {
+		expert_index := int(slab.layer) * manager.expert_count + int(slab.expert)
+		if expert_index >= 0 && expert_index < len(manager.slab_for_expert) {
+			manager.slab_for_expert[expert_index] = -1
+			manager.access[expert_index].demoted = true
+			manager.access[expert_index].demote_step = step
+		}
+		manager.evictions += 1
+	}
+	return victim
+}
+
+// residency_slab_score ranks a resident expert for the victim search. The high
+// half is the decaying LFU count; the low half rewards recency, so a tie goes to
+// the expert that has not been used for longest.
+@(private)
+residency_slab_score :: proc(manager: ^Residency_Manager, slab_index: int, step: u64) -> u64 {
+	slab := &manager.slabs[slab_index]
+	if !slab.occupant {
+		return 0
+	}
+	index := int(slab.layer) * manager.expert_count + int(slab.expert)
+	if index < 0 || index >= len(manager.access) {
+		return 0
+	}
+	stat := &manager.access[index]
+	age := u64(0)
+	if step > stat.last_step {
+		age = step - stat.last_step
+	}
+	decayed := residency_decayed_hits(stat.hits, age)
+	recency := u64(1 << 20) - min(age, u64((1 << 20) - 1))
+	return decayed << 20 | recency
+}
+
+// residency_decayed_hits halves a hit count every RESIDENCY_DECAY_INTERVAL
+// steps, so an expert that was hot a thousand steps ago no longer outranks one
+// that is hot now.
+@(private)
+residency_decayed_hits :: proc(hits: u32, age_steps: u64) -> u64 {
+	shifts := age_steps / RESIDENCY_DECAY_INTERVAL
+	if shifts >= 32 {
+		return 0
+	}
+	return u64(hits) >> u32(shifts)
+}
+
+// saturating_add adds two u64 values without wrapping.
+@(private)
+saturating_add :: proc(a, b: u64) -> u64 {
+	sum := a + b
+	if sum < a {
+		return max(u64)
+	}
+	return sum
+}
