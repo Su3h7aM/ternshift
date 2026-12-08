@@ -253,11 +253,32 @@ host_visible_buffer_round_trips :: proc(t: ^testing.T) {
 }
 
 @(test)
+shader_directory_resolution_is_ordered :: proc(t: ^testing.T) {
+	testing.expect_value(t, resolve_shader_directory({
+		environment = "/override",
+		executable_shaders = "/exe/shaders",
+		executable_build = "/exe/build/shaders",
+		source_build = "/source/build/shaders",
+	}), "/override")
+	testing.expect_value(t, resolve_shader_directory({
+		executable_shaders = "/exe/shaders",
+		executable_build = "/exe/build/shaders",
+		source_build = "/source/build/shaders",
+	}), "/exe/shaders")
+	testing.expect_value(t, resolve_shader_directory({
+		executable_build = "/exe/build/shaders",
+		source_build = "/source/build/shaders",
+	}), "/exe/build/shaders")
+	testing.expect_value(t, resolve_shader_directory({source_build = "/source/build/shaders"}), "/source/build/shaders")
+}
+
+@(test)
 load_shader_reports_missing_files :: proc(t: ^testing.T) {
 	shader, err := load_shader("definitely_not_a_shader.spv")
 	testing.expect_value(t, err, Vk_Error.Shader_Not_Found)
 	testing.expect(t, shader.bytes == nil)
 	testing.expect(t, shader.words == nil)
+	testing.expect_value(t, shader_path_for("/shader-dir", "missing.spv"), "/shader-dir/missing.spv")
 }
 
 @(test)
