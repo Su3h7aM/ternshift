@@ -1,0 +1,139 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Four-stream Hyper-Connections stages. Dispatch operation 0 (stream RMSNorm),
+// 1 (down/inject projection), 2 (up projection and stream mix), 3 (residual
+// injection), or 4 (expand a width vector into identical stream copies).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Residual {
+	float values[];
+} residual;
+
+layout(std430, binding = 1) readonly buffer Norm_Weight {
+	float values[];
+} norm_weight;
+
+layout(std430, binding = 2) readonly buffer Down_Inject {
+	float values[];
+} down_inject;
+
+layout(std430, binding = 3) readonly buffer Up_Weight {
+	float values[];
+} up_weight;
+
+layout(std430, binding = 4) buffer Normed {
+	float values[];
+} normed;
+
+layout(std430, binding = 5) buffer Projection {
+	float values[];
+} projection;
+
+layout(std430, binding = 6) buffer Mixer {
+	float values[];
+} mixer;
+
+layout(std430, binding = 7) buffer Inject_Logits {
+	float values[];
+} inject_logits;
+
+layout(std430, binding = 8) readonly buffer Expand_Input {
+	float values[];
+} expand_input;
+
+layout(push_constant) uniform Params {
+	uint operation;
+	uint streams;
+	uint width;
+	uint low_rank;
+	float eps;
+} params;
+
+float sigmoid(float x) {
+	return 1.0 / (1.0 + exp(-x));
+}
+
+float silu(float x) {
+	return x * sigmoid(x);
+}
+
+void main() {
+	uint index = gl_GlobalInvocationID.x;
+	uint flat_width = params.streams * params.width;
+
+	if (params.operation == 0u) {
+		uint stream = gl_WorkGroupID.x;
+		if (stream >= params.streams) {
+			return;
+		}
+		uint base = stream * params.width;
+		float square_sum = 0.0;
+		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
+			float value = residual.values[base + channel];
+			square_sum = fma(value, value, square_sum);
+		}
+		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.width) + params.eps);
+		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
+			uint index = base + channel;
+			normed.values[index] = residual.values[index] * inv_rms * norm_weight.values[index];
+		}
+		return;
+	}
+
+	if (params.operation == 1u) {
+		uint rows = params.low_rank + params.streams;
+		if (index >= rows) {
+			return;
+		}
+		float sum = 0.0;
+		uint base = index * flat_width;
+		for (uint column = 0u; column < flat_width; ++column) {
+			sum = fma(down_inject.values[base + column], normed.values[column], sum);
+		}
+		sum /= float(params.streams);
+		projection.values[index] = index < params.low_rank ? silu(sum) : sum;
+		if (index >= params.low_rank) {
+			// Keep the injection logits in a compact stream-major buffer for op 3.
+			// The descriptor can alias another buffer, so this binding is writable.
+			inject_logits.values[index - params.low_rank] = sum;
+		}
+		return;
+	}
+
+	if (params.operation == 2u) {
+		if (index >= params.width) {
+			return;
+		}
+		float sum = 0.0;
+		for (uint stream = 0u; stream < params.streams; ++stream) {
+			uint row = stream * params.width + index;
+			float gate_logit = 0.0;
+			uint base = row * params.low_rank;
+			for (uint rank = 0u; rank < params.low_rank; ++rank) {
+				gate_logit = fma(up_weight.values[base + rank], projection.values[rank], gate_logit);
+			}
+			sum = fma(normed.values[row], sigmoid(gate_logit), sum);
+		}
+		mixer.values[index] = sum / float(params.streams);
+		return;
+	}
+
+	if (params.operation == 3u) {
+		if (index >= flat_width) {
+			return;
+		}
+		uint stream = index / params.width;
+		float inject = 2.0 * sigmoid(inject_logits.values[stream]);
+		residual.values[index] = fma(mixer.values[index % params.width], inject, residual.values[index]);
+		return;
+	}
+
+	if (params.operation == 4u) {
+		if (index >= flat_width) {
+			return;
+		}
+		residual.values[index] = expand_input.values[index % params.width];
+	}
+}
