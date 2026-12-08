@@ -1,9 +1,13 @@
 package model
 
 import "base:intrinsics"
+import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
+import "core:path/filepath"
 import "core:simd"
+import "core:time"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
@@ -330,6 +334,7 @@ lfm3_forward_batch_logits :: proc(
 // kernel dispatches to.
 @(private)
 Kernels :: struct {
+	weights: ^LFM3_Weights,
 	scratch: ^cpu.Scratch,
 	pool:    ^tensor.Thread_Pool,
 	q8:      []quant.Block_Q8_K,
@@ -369,7 +374,7 @@ forward_pass :: proc(
 	ensure(start_pos + count <= state.max_seq, "the pass exceeds the state sequence budget")
 	ensure(len(state.kv) == cfg.block_count, "the state does not match the model")
 
-	kernels := Kernels{scratch = scratch, pool = pool, q8 = q8, count = count}
+	kernels := Kernels{weights = w, scratch = scratch, pool = pool, q8 = q8, count = count}
 
 	// Embedding lookup for every token of the pass.
 	for token, t in tokens {
@@ -1059,6 +1064,9 @@ project :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) {
 		cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
 		return
 	}
+	if prefill_repacked(dst, src, view, k.count, k) {
+		return
+	}
 	when LFM3_AVX2 {
 		if prefill_native_supported(view.dtype) {
 			prefill_native(dst, src, view, {}, false, k)
@@ -1129,6 +1137,9 @@ f32_matmul :: proc(dst, src: []f32, view: Tensor_View, count: int, k: ^Kernels) 
 	ensure(len(src) >= count*view.cols, "the projection source is too short")
 	if count == 1 {
 		cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
+		return
+	}
+	if prefill_repacked(dst, src, view, count, k) {
 		return
 	}
 	when LFM3_AVX2 {
@@ -1272,6 +1283,31 @@ gemm_group :: proc(
 	}
 }
 
+// prefill_repacked multiplies `view` by `count` activation rows through the
+// interleaved Q4_K sidecar and reports true. It reports false, writing nothing,
+// when the view is not a repackable Q4_K matrix, the batch is a single row, or
+// the sidecar cannot be opened; the caller then runs its existing kernel.
+@(private)
+prefill_repacked :: proc(dst, src: []f32, view: Tensor_View, count: int, k: ^Kernels) -> bool {
+	if count < 2 || view.dtype != .Q4_K || view.rows%cpu.REPACK_Q4_K_ROWS != 0 || view.cols%quant.QK_K != 0 {
+		return false
+	}
+	if os.get_env(LFM3_Q4_K_REPACK_ENV, context.temp_allocator) != "1" {
+		return false
+	}
+	repacked, ok := lfm3_q4_k_sidecar_open(k, view)
+	if !ok {
+		return false
+	}
+	defer cpu.repacked_q4_k_destroy(&repacked)
+	nb := view.cols/quant.QK_K
+	ensure(len(k.q8) >= count*nb, "the prefill activation workspace is too small")
+	ensure(len(dst) >= count*view.rows, "the projection destination is too small")
+	cpu.repack_quantize_rows(src, count, view.cols, k.q8[:count*nb], k.pool)
+	cpu.mat_mul_q4_k_repacked(dst[:count*view.rows], repacked, k.q8[:count*nb], count, k.pool)
+	return true
+}
+
 // prefill_native multiplies `view` by `count` activation rows with the quantized
 // tile kernels, writing `count * view.rows` floats into `dst`.
 //
@@ -1343,6 +1379,92 @@ prefill_native :: proc(
 	}
 }
 
+// LFM3_Q4_K_REPACK_ENV set to "1" routes multi-token Q4_K prefill projections
+// through the interleaved sidecar. It is off by default: the AVX2 repacked kernel
+// rounds its float fold differently from the prefill kernel, and the Q8_K
+// requantization between projections turns that into a visible logit drift.
+@(private)
+LFM3_Q4_K_REPACK_ENV :: "TERNSHIFT_Q4_K_REPACK"
+
+// lfm3_q4_k_sidecar_open reads or creates a model-locality-independent cache and
+// maps its records for the duration of one projection. The map never outlives the
+// call, so weight and state teardown cannot retain a mapping.
+@(private)
+lfm3_q4_k_sidecar_open :: proc(k: ^Kernels, view: Tensor_View) -> (weight: cpu.Repacked_Q4_K, ok: bool) {
+	if view.info == nil || k == nil {
+		return {}, false
+	}
+	w := k.weights
+	if w == nil || w.file == nil || int(view.info.shard) >= len(w.file.shards) {
+		return {}, false
+	}
+	shard := &w.file.shards[view.info.shard]
+	mtime, mtime_err := os.modification_time_by_path(shard.path)
+	if mtime_err != nil || shard.size == 0 {
+		return {}, false
+	}
+	mtime_ns := time.time_to_unix_nano(mtime)
+	cache_dir := lfm3_repack_cache_dir()
+	if cache_dir == "" {
+		return {}, false
+	}
+	if os.make_directory_all(cache_dir) != nil && !os.is_dir(cache_dir) {
+		return {}, false
+	}
+	key_hash := lfm3_repack_hash(shard.path, view.info.name, view.info.offset)
+	cache_path := fmt.tprintf("%s/%s-%x-%x-%x.tsrepack", cache_dir, filepath.base(shard.path), shard.size, mtime_ns, key_hash)
+	mapped, open_err := cpu.repack_sidecar_mmap_open(cache_path, shard.size, mtime_ns)
+	if open_err == .None && mapped.rows == view.rows && mapped.cols == view.cols {
+		return mapped, true
+	}
+	cpu.repacked_q4_k_destroy(&mapped)
+
+	built, build_err := cpu.repack_q4_k_from_raw(view.data, view.rows, view.cols)
+	if build_err != .None {
+		return {}, false
+	}
+	defer cpu.repacked_q4_k_destroy(&built)
+	temp_path := fmt.tprintf("%s.tmp.%d.%d", cache_path, os.get_pid(), time.time_to_unix_nano(time.now()))
+	if cpu.repack_sidecar_write(temp_path, built, shard.size, mtime_ns) != .None {
+		os.remove(temp_path)
+		return {}, false
+	}
+	if os.rename(temp_path, cache_path) != nil {
+		os.remove(temp_path)
+	}
+	cpu.repacked_q4_k_destroy(&built)
+	mapped, open_err = cpu.repack_sidecar_mmap_open(cache_path, shard.size, mtime_ns)
+	if open_err != .None || mapped.rows != view.rows || mapped.cols != view.cols {
+		cpu.repacked_q4_k_destroy(&mapped)
+		return {}, false
+	}
+	return mapped, true
+}
+
+@(private)
+lfm3_repack_cache_dir :: proc() -> string {
+	if xdg := os.get_env("XDG_CACHE_HOME", context.temp_allocator); xdg != "" {
+		return fmt.tprintf("%s/ternshift/repack", xdg)
+	}
+	if home := os.get_env("HOME", context.temp_allocator); home != "" {
+		return fmt.tprintf("%s/.cache/ternshift/repack", home)
+	}
+	return "/tmp/ternshift-repack"
+}
+
+@(private)
+lfm3_repack_hash :: proc(path, name: string, offset: u64) -> u64 {
+	hash := u64(14695981039346656037)
+	for byte in path {
+		hash = (hash ~ u64(byte))*1099511628211
+	}
+	hash = hash*1099511628211
+	for byte in name {
+		hash = (hash ~ u64(byte))*1099511628211
+	}
+	return (hash ~ offset)*1099511628211
+}
+
 // prefill_portable is the fallback matrix product: `cpu.mat_mul` over a small
 // token block so its quantized-activation workspace stays about a megabyte.
 //
@@ -1375,7 +1497,9 @@ prefill_portable :: proc(
 	up_staging: []f32
 	if swiglu {
 		up_staging = make([]f32, block*rows, context.allocator) or_else panic("out of memory")
-		defer delete(up_staging, context.allocator)
+	}
+	defer if up_staging != nil {
+		delete(up_staging, context.allocator)
 	}
 
 	weight := mat_weight(view)
