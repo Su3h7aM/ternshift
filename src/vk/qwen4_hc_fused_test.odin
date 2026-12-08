@@ -236,7 +236,7 @@ qwen4_hc_fused_80_transition_gpu_timing :: proc(t: ^testing.T) {
 	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
 	if !ok { return }
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
-	queries, query_err := create_timestamp_queries(&ctx, 2)
+	queries, query_err := create_timestamp_queries(&ctx, 3)
 	if query_err != .None {
 		testing.expectf(t, false, "HC timestamp pool: %s", vk_error_string(query_err))
 		return
@@ -309,6 +309,19 @@ qwen4_hc_fused_80_transition_gpu_timing :: proc(t: ^testing.T) {
 			return
 		}
 		cmd_write_timestamp(&command, &queries, 0)
+		// Warm the clocks out of the idle DPM state before measuring, otherwise
+		// the first transitions run at the lowest memory and shader clocks.
+		for transition in 0..<20 {
+			warm_pre := Qwen4_HC_Fused_Params{mode = 0, streams = streams, width = width, low_rank = low_rank, eps = 1e-5}
+			cmd_push_constants(&command, &pipeline.pipeline, &warm_pre, u32(size_of(warm_pre)))
+			cmd_dispatch(&command, u32(tokens))
+			cmd_barrier_compute(&command)
+			warm_post := Qwen4_HC_Fused_Params{mode = 1, streams = streams, width = width, low_rank = low_rank, eps = 1e-5}
+			cmd_push_constants(&command, &pipeline.pipeline, &warm_post, u32(size_of(warm_post)))
+			cmd_dispatch(&command, u32(tokens))
+			if transition+1 < 20 { cmd_barrier_compute(&command) }
+		}
+		cmd_write_timestamp(&command, &queries, 1)
 		for transition in 0..<40 {
 			pre := Qwen4_HC_Fused_Params{mode = 0, streams = streams, width = width, low_rank = low_rank, eps = 1e-5}
 			cmd_push_constants(&command, &pipeline.pipeline, &pre, u32(size_of(pre)))
@@ -319,19 +332,24 @@ qwen4_hc_fused_80_transition_gpu_timing :: proc(t: ^testing.T) {
 			cmd_dispatch(&command, u32(tokens))
 			if transition+1 < 40 { cmd_barrier_compute(&command) }
 		}
-		cmd_write_timestamp(&command, &queries, 1)
+		cmd_write_timestamp(&command, &queries, 2)
 		if err := cmd_end_and_submit(&command); err != .None {
 			testing.expectf(t, false, "HC timing submit: %s", vk_error_string(err))
 			destroy_buffer(&ctx, &h)
 			return
 		}
-		elapsed, elapsed_err := elapsed_ns(&ctx, queries, 0, 1)
+		elapsed, elapsed_err := elapsed_ns(&ctx, queries, 1, 2)
 		if elapsed_err != .None {
 			testing.expectf(t, false, "HC timing read: %s", vk_error_string(elapsed_err))
 			destroy_buffer(&ctx, &h)
 			return
 		}
-		fmt.printfln("Qwen4 fused HC 80 transitions M=%d: %.3f ms", tokens, f64(elapsed)/1e6)
+		fmt.printfln(
+			"Qwen4 fused HC 80 transitions M=%d: %.3f ms (%.2f us per dispatch)",
+			tokens,
+			f64(elapsed)/1e6,
+			f64(elapsed)/1e3/80.0,
+		)
 		destroy_buffer(&ctx, &h)
 	}
 }
