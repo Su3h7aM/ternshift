@@ -16,7 +16,7 @@ import tokenizer "./tokenizer"
 // is exactly the reference protocol, which is why the number is comparable to the
 // llama.cpp baseline.
 command_perplexity :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "chunks", "threads"})
+	options := options_parse(args, []string{"file", "ctx", "chunks", "threads", "device", "profile-vk"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -27,6 +27,8 @@ command_perplexity :: proc(args: []string) {
 	ctx := option_int(&options, "ctx", 512)
 	chunks := option_int(&options, "chunks", 3)
 	threads := option_int(&options, "threads", 8)
+	device := option_device(&options)
+	profile := option_flag(&options, "profile-vk")
 	if ctx < 8 {
 		fail("--ctx must be at least 8")
 	}
@@ -40,7 +42,9 @@ command_perplexity :: proc(args: []string) {
 	}
 	defer delete(text, context.allocator)
 
-	session, opened := open_session(path, ctx, threads)
+	// The scored half of each chunk needs that many all-rows logits on Vulkan;
+	// the CPU path needs no such sizing and ignores `score_batch`.
+	session, opened := open_session(path, ctx, threads, device, profile, score_batch = ctx - ctx / 2)
 	if !opened {
 		os.exit(1)
 	}
@@ -81,20 +85,12 @@ command_perplexity :: proc(args: []string) {
 	started := time.tick_now()
 	for chunk in 0 ..< wanted {
 		base := chunk*ctx
-		model.lfm3_state_reset(&session.state)
-		forward_batch(session, ids[base:base + context_only], 0, false)
-		logits := model.lfm3_forward_batch_logits(
-			w = &session.weights,
-			state = &session.state,
-			scratch = &session.scratch,
-			pool = &session.pool,
-			token_ids = ids[base + context_only:base + ctx],
-			start_pos = context_only,
-			out = out,
-		)
+		session_reset(session)
+		session_forward_tokens(session, ids[base:base + context_only], 0, false)
+		session_forward_all_logits(session, ids[base + context_only:base + ctx], context_only, out)
 		for index in 0 ..< evaluated {
 			target := ids[base + context_only + index + 1]
-			loss := model.cross_entropy_loss(logits[index*vocab:(index + 1)*vocab], target)
+			loss := model.cross_entropy_loss(out[index*vocab:(index + 1)*vocab], target)
 			model.add(&acc, loss)
 			squared += loss*loss
 		}
@@ -110,20 +106,29 @@ command_perplexity :: proc(args: []string) {
 	}
 	ppl := model.ppl(&acc)
 	fmt.eprintfln(
-		"perplexity: %s, tokens %d, chunks %d, ctx %d",
+		"perplexity: %s [%s], tokens %d, chunks %d, ctx %d",
 		file_stem(path),
+		session_device_name(session),
 		len(ids),
 		wanted,
 		ctx,
 	)
+	if profile {
+		session_print_profile(session)
+	}
 	fmt.printfln("PPL %.4f +/- %.5f (%d tokens, %.2f s, Peak RSS %.0f MiB)", ppl, sigma*ppl, acc.count, wall, peak_rss_mib())
 }
 
 // command_bench measures prompt processing and generation throughput the way
-// llama-bench reports pp/tg: `--reps` runs of a fixed prompt batch followed by
-// `--tg` decode steps, each from a cleared state.
+// llama-bench reports pp/tg: `--reps` timed runs of a fixed prompt batch (pp) and
+// of `--tg` decode steps from an empty context (tg), each from a cleared state.
+//
+// On the Vulkan backend the prompt goes through the batched forward and each
+// decode step through the argmax fast path. One untimed pass runs first so the
+// timed reps see the GPU's warm clocks. `VRAM Δ` is the device memory the model
+// load adds, read from the amdgpu counter in sysfs when it exists.
 command_bench :: proc(args: []string) {
-	options := options_parse(args, []string{"pp", "tg", "threads", "reps"})
+	options := options_parse(args, []string{"pp", "tg", "threads", "reps", "device", "profile-vk"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -131,15 +136,26 @@ command_bench :: proc(args: []string) {
 	gen_tokens := option_int(&options, "tg", 128)
 	threads := option_int(&options, "threads", 8)
 	reps := option_int(&options, "reps", 3)
+	device := option_device(&options)
+	profile := option_flag(&options, "profile-vk")
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
 	}
 
-	session, opened := open_session(path, prompt_tokens + gen_tokens, threads)
+	vram_before, vram_known := vram_used_bytes()
+	session, opened := open_session(path, prompt_tokens + gen_tokens, threads, device, profile)
 	if !opened {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+
+	vram_label := "n/a"
+	if vram_known && session_device_name(session) == "vk" {
+		if vram_after, after_known := vram_used_bytes(); after_known {
+			delta := (f64(vram_after) - f64(vram_before))/(1 << 20)
+			vram_label = fmt.tprintf("%+.0f MiB", delta)
+		}
+	}
 
 	vocab := session.weights.cfg.vocab_size
 	prompt := make([]i32, prompt_tokens)
@@ -155,40 +171,12 @@ command_bench :: proc(args: []string) {
 	ttfts := make([]f64, reps)
 	defer delete(ttfts)
 
+	// Timestamps drain the queue, so the timed reps run with them off. The GPU
+	// profile comes from one extra pass after the reps.
+	session_profile_set(session, false)
+	bench_pass(session, prompt, gen_tokens)
 	for rep in 0 ..< reps {
-		model.lfm3_state_reset(&session.state)
-
-		pp_started := time.tick_now()
-		position := 0
-		logits: []f32
-		for position < prompt_tokens {
-			taken := min(PREFILL_CHUNK, prompt_tokens - position)
-			last := position + taken == prompt_tokens
-			logits = forward_batch(session, prompt[position:position + taken], position, last)
-			position += taken
-		}
-		pp_seconds := seconds_since(pp_started)
-
-		tg_started := time.tick_now()
-		token := argmax_token(logits)
-		position = prompt_tokens
-		for _ in 0 ..< gen_tokens {
-			if position >= session.state.max_seq {
-				break
-			}
-			logits = model.lfm3_forward_token(
-				&session.weights,
-				&session.state,
-				&session.scratch,
-				&session.pool,
-				token,
-				position,
-				true,
-			)
-			position += 1
-			token = argmax_token(logits)
-		}
-		tg_seconds := seconds_since(tg_started)
+		pp_seconds, tg_seconds := bench_pass(session, prompt, gen_tokens)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
@@ -204,19 +192,26 @@ command_bench :: proc(args: []string) {
 			ttfts[rep],
 		)
 	}
+	if profile && session_device_name(session) == "vk" {
+		session_profile_set(session, true)
+		bench_pass(session, prompt, gen_tokens)
+		session_profile_set(session, false)
+		session_print_profile(session)
+	}
 
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
 	tg_mean, tg_sigma := mean_sigma(tg_rates)
 	ttft_mean, _ := mean_sigma(ttfts)
 	fmt.eprintfln(
-		"bench: %s, %d threads, %d reps, Peak RSS %.0f MiB",
+		"bench: %s, device %s, %d threads, %d reps, Peak RSS %.0f MiB",
 		file_stem(path),
+		session_device_name(session),
 		threads,
 		reps,
 		peak_rss_mib(),
 	)
 	fmt.printfln(
-		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | Peak RSS %.0f MiB",
+		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | Peak RSS %.0f MiB | VRAM Δ %s",
 		prompt_tokens,
 		pp_mean,
 		pp_sigma,
@@ -225,23 +220,37 @@ command_bench :: proc(args: []string) {
 		tg_sigma,
 		ttft_mean,
 		peak_rss_mib(),
+		vram_label,
 	)
 }
 
-// argmax_token picks the highest logit, the greedy choice a temperature of zero
-// makes.
+// bench_pass runs one prompt batch and then `gen_tokens` greedy decode steps. Each
+// half starts from a cleared state, and decode starts at position zero, the
+// context llama-bench's tg measures. It returns the prompt and generation
+// durations in seconds.
 @(private)
-argmax_token :: proc(logits: []f32) -> i32 {
-	if len(logits) == 0 {
-		return -1
+bench_pass :: proc(session: ^Session, prompt: []i32, gen_tokens: int) -> (pp_seconds, tg_seconds: f64) {
+	session_reset(session)
+
+	pp_started := time.tick_now()
+	position := 0
+	logits: []f32
+	for position < len(prompt) {
+		taken := min(PREFILL_CHUNK, len(prompt) - position)
+		last := position + taken == len(prompt)
+		logits = session_forward_tokens(session, prompt[position:position + taken], position, last)
+		position += taken
 	}
-	best := 0
-	for logit, index in logits {
-		if logit > logits[best] {
-			best = index
-		}
+	pp_seconds = seconds_since(pp_started)
+	token := argmax_token(logits)
+
+	session_reset(session)
+	tg_started := time.tick_now()
+	for position = 0; position < gen_tokens; position += 1 {
+		token = session_greedy_token(session, token, position)
 	}
-	return i32(best)
+	tg_seconds = seconds_since(tg_started)
+	return pp_seconds, tg_seconds
 }
 
 // mean_sigma reports the arithmetic mean and the sample standard deviation of

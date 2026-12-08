@@ -1,4 +1,5 @@
-// ternshift runs LFM3 on the CPU: a GGUF model in, tokens and logits out.
+// ternshift runs LFM3 on the CPU or on a Vulkan device: a GGUF model in, tokens
+// and logits out.
 //
 // Every subcommand takes the model path first, then keyword options. The
 // reporting subcommands (`run`, `perplexity`, `bench`) write throughput and
@@ -60,21 +61,25 @@ main :: proc() {
 usage :: proc(stream: ^os.File) {
 	fmt.fprintf(
 		stream,
-		`ternshift %s - LFM3 inference on the CPU
+		`ternshift %s - LFM3 inference on the CPU or Vulkan
 
 usage:
   ternshift inspect <model.gguf>
   ternshift tokenize <model.gguf> <text>
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
-      [--threads 8] [--ctx 2048]
+      [--threads 8] [--ctx 2048] [--device auto] [--profile-vk]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
-      [--threads 8]
+      [--threads 8] [--device auto] [--profile-vk]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
-      [--threads 8]
+      [--threads 8] [--device auto] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads 8] [--reps 3]
+      [--device auto] [--profile-vk]
 
 options:
+  --device auto|vk|cpu picks the backend. auto uses Vulkan when it initializes
+      and falls back to the CPU; vk fails instead of falling back.
+  --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
@@ -82,8 +87,12 @@ options:
 	)
 }
 
+// OPTION_FLAGS names the options that take no value: their presence alone
+// means true.
+OPTION_FLAGS :: []string{"profile-vk"}
+
 // Options is a parsed command line: the positional arguments in order and the
-// named `--key value` pairs.
+// named `--key value` pairs. A flag is stored with the value "1".
 Options :: struct {
 	positional: [dynamic]string,
 	named:      map[string]string,
@@ -110,18 +119,23 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 		}
 		name := argument[2:]
 		value := ""
+		has_value := false
 		if separator := strings.index_byte(name, '='); separator >= 0 {
 			value = name[separator + 1:]
 			name = name[:separator]
-		} else {
+			has_value = true
+		}
+		if !slice.contains(allowed, name) {
+			fail(fmt.tprintf("unknown option --%s", name))
+		}
+		if !has_value && slice.contains(OPTION_FLAGS, name) {
+			value = "1"
+		} else if !has_value {
 			if index >= len(args) {
 				fail(fmt.tprintf("option --%s needs a value", name))
 			}
 			value = args[index]
 			index += 1
-		}
-		if !slice.contains(allowed, name) {
-			fail(fmt.tprintf("unknown option --%s", name))
 		}
 		options.named[name] = value
 	}
@@ -142,6 +156,12 @@ option_string :: proc(options: ^Options, name, fallback: string) -> string {
 		return fallback
 	}
 	return value
+}
+
+// option_flag reports whether a no-value flag such as `--profile-vk` was given.
+option_flag :: proc(options: ^Options, name: string) -> bool {
+	_, found := options.named[name]
+	return found
 }
 
 // option_int returns an integer option, or `fallback` when absent.
@@ -212,6 +232,17 @@ options_split_positional_and_named :: proc(t: ^testing.T) {
 	testing.expect_value(t, option_int(&options, "max-tokens", 64), 8)
 	testing.expect_value(t, option_int(&options, "threads", 8), 8)
 	testing.expect(t, option_f32(&options, "temp", 1) == 0.5)
+}
+
+@(test)
+options_flag_takes_no_value :: proc(t: ^testing.T) {
+	allowed := []string{"device", "profile-vk"}
+	options := options_parse([]string{"model.gguf", "--profile-vk", "--device", "vk"}, allowed)
+	defer options_destroy(&options)
+
+	testing.expect_value(t, len(options.positional), 1)
+	testing.expect(t, option_flag(&options, "profile-vk"))
+	testing.expect_value(t, option_string(&options, "device", "auto"), "vk")
 }
 
 @(test)
