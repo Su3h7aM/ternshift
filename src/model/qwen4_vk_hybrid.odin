@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:reflect"
+import "core:slice"
 import "core:time"
 import "core:sys/posix"
 import "vendor:vulkan"
@@ -32,24 +33,34 @@ import vk "../vk"
 //     the PLE stage; no routed expert is ever written to disk.
 //
 // Execution shape of one MoE block
-//   - Submission 1 runs the router GEMV and `qwen4_moe_route`, then blocks once
-//     because host code needs the selected ids to plan residency.
+//   - Routing runs on the host through `qwen4_router_cpu_route_batch`: the
+//     block's F32 router weights stay in the shard mapping, the selection is a
+//     few microseconds of AVX2 arithmetic on the `Thread_Pool`, and the host
+//     already owns the ids, so no submission or fence wait is spent on them.
 //   - Residency is planned from the complete route set: every selection is
 //     recorded first, and only experts that are still the occupant of a live
 //     slab afterwards are dispatched to Vulkan. A selection whose slab was
 //     reused by a later promotion in the same route set runs on the CPU, so no
 //     dispatch can ever read a slab another promotion already overwrote.
-//   - Submission 2 records the shared expert and the resident routed experts,
-//     submits without waiting, and the CPU computes the missed experts on the
-//     `Thread_Pool` while the GPU runs. The two sides share no buffer except
-//     the small mapped partial and weight rows the combine reads.
-//   - Submission 3 (or the tail of submission 2 when no expert missed) folds
-//     the routed outputs, the sigmoid-gated shared expert and the CPU partial
+//   - Submission 1 records the shared expert and the resident routed experts,
+//     submits without waiting, and the CPU streams the missed experts on the
+//     `Thread_Pool` with `qwen4_moe_cpu_run_decode` while the GPU runs. The two
+//     sides share no buffer except the small mapped partial and weight rows the
+//     combine reads.
+//   - Submission 2 (or the tail of submission 1 when no expert missed) folds the
+//     routed outputs, the sigmoid-gated shared expert and the CPU partial
 //     together with `qwen4_moe_combine`.
 //
 // The executor allocates every device buffer, descriptor set and host scratch
-// buffer during init. A forward pass performs no Odin heap allocation, and the
-// only blocking waits are the router readback, the expert fence and the combine.
+// buffer during init, including the fast CPU MoE workspace. A forward pass
+// performs no Odin heap allocation, and the only blocking waits are the expert
+// fence and the combine.
+//
+// A promotion copies one expert's 1.8 MiB into a slab, which on a decode path is
+// a synchronous transfer in the middle of a token. `freeze_promotions` (or
+// `qwen4_vk_hybrid_set_freeze_promotions`) turns the policy off once warmup has
+// filled the slabs, so later tokens route every non-resident expert to the CPU
+// tier instead of stalling on the upload.
 //
 // Both tiers are fed the block's f32 activation row. The CPU kernels quantize it
 // internally, while a Vulkan GEMV multiplies dequantized weights by the f32
@@ -106,6 +117,12 @@ QWEN4_VK_HYBRID_DRM_CARDS :: 8
 // first work, which would otherwise be charged to the first measured token.
 QWEN4_VK_HYBRID_DEFAULT_WARMUP_ITERATIONS :: 64
 
+// QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS is the number of private CPU MoE worker
+// streams allocated with the executor. It is the thread count of the pool the
+// full-model driver runs with; a forward given a smaller pool still computes
+// every row, it just hands each worker more than one stream.
+QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS :: 8
+
 // Qwen4_Vk_Hybrid_Error is the closed set of executor failures. `None` means
 // success.
 Qwen4_Vk_Hybrid_Error :: enum {
@@ -127,12 +144,17 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // full hybrid run can keep the whole plan inside one budget. `slab_limit` caps
 // the pool at a fixed slot count instead of deriving it from the budget, which
 // is what the placement tests use to pin all-VRAM, mixed and all-RAM splits.
-// `profile` enables the wall-clock stage counters.
+// `profile` enables the wall-clock stage counters. `cpu_threads` sizes the fast
+// CPU expert workspace and defaults to `QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS`.
+// `freeze_promotions` starts with the promotion policy off, which is what a
+// caller that warmed the slabs before decoding wants.
 Qwen4_Vk_Hybrid_Options :: struct {
 	vram_total_bytes:    u64,
 	reserved_vram_bytes: u64,
 	slab_limit:          int,
+	cpu_threads:         int,
 	profile:             bool,
+	freeze_promotions:   bool,
 }
 
 // Qwen4_Vk_Hybrid_Gemv names the GEMV kernel family that consumes one weight
@@ -315,6 +337,10 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	swiglu_set:        vulkan.DescriptorSet,
 	selected_ids_host: []u32,
 	selected_weights_host: []f32,
+	// Routing runs on the host: the fast router writes i32 ids, f32 weights and
+	// overwrites its logits scratch with per-token probabilities.
+	router_ids_host:   []i32,
+	router_logits_host: []f32,
 	gpu_weights_host:  []f32,
 	gpu_slots_host:    []int,
 	// Host scratch for `verify_route`, kept separate from the compacted GPU
@@ -328,6 +354,10 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	cpu_up:            []f32,
 	cpu_swiglu:        []f32,
 	cpu_down:          []f32,
+	// The fast CPU MoE tier: one pre-allocated workspace whose workers stream
+	// the missed experts in a single dispatch, and the per-slot refs it consumes.
+	moe_cpu:           Qwen4_Moe_Cpu_Scratch,
+	cpu_refs:          []Qwen4_Moe_Cpu_Expert_Ref,
 	shared_gate_host:  [1]f32,
 	vram_accounted_bytes: u64,
 	counters:          Qwen4_Vk_Hybrid_Counters,
@@ -336,6 +366,10 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// prove the device routing agrees with the CPU before it reports
 	// `route_mismatches` in the benchmark summary.
 	verify_route:      bool,
+	// freeze_promotions keeps the residency policy from promoting an expert, so
+	// a token never blocks on a 1.8 MiB upload once the slabs are warm. Every
+	// non-resident expert then runs on the CPU tier.
+	freeze_promotions: bool,
 	profile_enabled:   bool,
 	profile:           Qwen4_Vk_Hybrid_Profile,
 	last_vk_error:     vk.Vk_Error,
@@ -389,6 +423,7 @@ qwen4_vk_hybrid_init :: proc(
 	built.allocator = allocator
 	built.weights = weights
 	built.profile_enabled = options.profile
+	built.freeze_promotions = options.freeze_promotions
 	defer if err != .None {
 		executor.last_vk_error = built.last_vk_error
 		qwen4_vk_hybrid_destroy(&built, loc)
@@ -422,6 +457,27 @@ qwen4_vk_hybrid_init :: proc(
 	}
 	if descriptor_err := qwen4_vk_hybrid_create_descriptors(&built); descriptor_err != .None {
 		return descriptor_err
+	}
+
+	// The CPU MoE workspace sizes the per-expert SwiGLU arena by the absolute
+	// expert id the tiled path indexes, not by the miss count.
+	threads := options.cpu_threads
+	if threads <= 0 {
+		threads = QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS
+	}
+	if !qwen4_moe_cpu_scratch_init(
+		&built.moe_cpu,
+		weights.cfg.embedding_length,
+		weights.cfg.expert_ff_len,
+		weights.cfg.expert_count,
+		1,
+		threads,
+		weights.cfg.expert_count,
+		weights.cfg.trunk_block_count,
+		allocator,
+		loc,
+	) {
+		return .Out_Of_Memory
 	}
 
 	executor^ = built
@@ -465,6 +521,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.swiglu)
 	}
 	residency_manager_destroy(&executor.residency, loc)
+	qwen4_moe_cpu_scratch_destroy(&executor.moe_cpu, loc)
 	delete(executor.layers, executor.allocator, loc)
 	delete(executor.slabs, executor.allocator, loc)
 	delete(executor.slab_pool, executor.allocator, loc)
@@ -481,6 +538,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.cpu_up, executor.allocator, loc)
 	delete(executor.cpu_swiglu, executor.allocator, loc)
 	delete(executor.cpu_down, executor.allocator, loc)
+	delete(executor.cpu_refs, executor.allocator, loc)
+	delete(executor.router_ids_host, executor.allocator, loc)
+	delete(executor.router_logits_host, executor.allocator, loc)
 	vk.vk_destroy(&executor.ctx)
 	executor^ = {}
 }
@@ -508,7 +568,7 @@ qwen4_vk_hybrid_moe_forward :: proc(
 	top_k := cfg.expert_used_count
 	ff := cfg.expert_ff_len
 	if len(mixed) < width || len(out) < width || scratch.max_cols < max(width, ff) ||
-		scratch.max_rows < 1 || top_k > len(executor.accesses) {
+		scratch.max_rows < 1 || top_k > len(executor.accesses) || top_k > len(executor.cpu_refs) {
 		return .Invalid_Argument
 	}
 	block := &executor.weights.blocks[layer]
@@ -518,35 +578,32 @@ qwen4_vk_hybrid_moe_forward :: proc(
 	mem.copy(executor.buffers.input.mapped, raw_data(mixed[:width]), width*size_of(f32))
 
 	// ---- router and route ------------------------------------------------
+	// The router weights are a 2 MiB F32 matrix that already lives in the shard
+	// mapping, so routing the token on the host is a few microseconds of AVX2
+	// work instead of a submission, a fence wait and a readback per block.
 	route_start := qwen4_vk_hybrid_tick(executor)
-	command, command_err := vk.cmd_begin(&executor.ctx)
-	if command_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, command_err)
-	}
-	qwen4_vk_hybrid_host_to_compute(&command)
-	if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-		executor,
-		&command,
-		Qwen4_Vk_Hybrid_Gemv.F32,
-		layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
-		cfg.expert_count,
+	router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
+	if !qwen4_router_cpu_route_batch(
+		router_weights,
+		mixed[:width],
+		1,
 		width,
-		0,
-	); dispatch_err != .None {
-		vk.cmd_cancel(&command)
-		return dispatch_err
+		cfg.expert_count,
+		top_k,
+		executor.router_ids_host,
+		executor.selected_weights_host,
+		executor.router_logits_host,
+		pool,
+	) {
+		return .Unsupported_Weights
 	}
-	vk.cmd_barrier_compute(&command)
-	if dispatch_err := qwen4_vk_hybrid_dispatch_route(executor, &command, top_k); dispatch_err != .None {
-		vk.cmd_cancel(&command)
-		return dispatch_err
+	for slot in 0 ..< top_k {
+		expert := executor.router_ids_host[slot]
+		if expert < 0 || int(expert) >= cfg.expert_count {
+			return .Unsupported_Weights
+		}
+		executor.selected_ids_host[slot] = u32(expert)
 	}
-	qwen4_vk_hybrid_compute_to_host(&command)
-	if command_err = vk.cmd_end_and_submit(&command); command_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, command_err)
-	}
-	mem.copy(raw_data(executor.selected_ids_host), executor.buffers.selected_ids.mapped, top_k*size_of(u32))
-	mem.copy(raw_data(executor.selected_weights_host), executor.buffers.selected_weights.mapped, top_k*size_of(f32))
 	if executor.verify_route {
 		qwen4_vk_hybrid_verify_route(executor, layer, mixed[:width], scratch, pool)
 	}
@@ -558,6 +615,16 @@ qwen4_vk_hybrid_moe_forward :: proc(
 
 	// ---- residency plan and promotions -----------------------------------
 	upload_start := qwen4_vk_hybrid_tick(executor)
+	// A promotion copies 1.8 MiB over PCIe synchronously, which is the longest
+	// stall a decode token can pay. Zeroing the per-step allowance is the whole
+	// freeze: the manager leaves its placement table untouched, so an expert is
+	// never marked resident without its weights reaching the slab, and every
+	// non-resident selection falls through to the CPU tier below.
+	promotion_cap := -1
+	if executor.freeze_promotions {
+		promotion_cap = executor.residency.max_promotions_per_step
+		executor.residency.max_promotions_per_step = 0
+	}
 	planned_gpu_count, plan_ok := qwen4_vk_hybrid_plan_routes(
 		&executor.residency,
 		layer,
@@ -566,9 +633,13 @@ qwen4_vk_hybrid_moe_forward :: proc(
 		executor.accesses[:top_k],
 		executor.slab_indices[:top_k],
 	)
+	if promotion_cap >= 0 {
+		executor.residency.max_promotions_per_step = promotion_cap
+	}
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
+	cpu_refs := executor.cpu_refs[:top_k]
 	gpu_count := 0
 	cpu_count := 0
 	for slot in 0 ..< top_k {
@@ -579,6 +650,10 @@ qwen4_vk_hybrid_moe_forward :: proc(
 		slab := executor.slab_indices[slot]
 		if slab < 0 {
 			executor.gpu_slots_host[slot] = -1
+			cpu_refs[cpu_count] = Qwen4_Moe_Cpu_Expert_Ref {
+				expert_id = expert,
+				weight    = executor.selected_weights_host[slot],
+			}
 			cpu_count += 1
 			if executor.accesses[slot] != .Miss {
 				executor.counters.evicted_slots += 1
@@ -612,7 +687,7 @@ qwen4_vk_hybrid_moe_forward :: proc(
 
 	// ---- GPU experts and shared expert -----------------------------------
 	gpu_start := qwen4_vk_hybrid_tick(executor)
-	command, command_err = vk.cmd_begin(&executor.ctx)
+	command, command_err := vk.cmd_begin(&executor.ctx)
 	if command_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
@@ -763,22 +838,21 @@ qwen4_vk_hybrid_moe_forward :: proc(
 
 	// ---- CPU misses run beside the GPU ------------------------------------
 	cpu_start := qwen4_vk_hybrid_tick(executor)
-	for slot in 0 ..< top_k {
-		if executor.slab_indices[slot] >= 0 {
-			continue
-		}
-		expert := int(executor.selected_ids_host[slot])
-		if cpu_err := qwen4_vk_hybrid_run_cpu_expert(
-			executor,
+	if cpu_count > 0 {
+		// One dispatch streams every missed expert's gate, up and down matrices
+		// once each, so the CPU tier's only cost is the DRAM traffic while the
+		// GPU owns the slab-resident and shared experts.
+		if !qwen4_moe_cpu_run_decode(
+			&executor.moe_cpu,
 			block,
-			expert,
+			layer,
 			mixed[:width],
-			executor.selected_weights_host[slot],
-			scratch,
+			cpu_refs[:cpu_count],
+			executor.cpu_partial_host,
 			pool,
-		); cpu_err != .None {
+		) {
 			_ = qwen4_vk_hybrid_submit_wait(executor, &command, fence)
-			return cpu_err
+			return .Unsupported_Weights
 		}
 	}
 	if !layer_data.shared_gpu {
@@ -882,6 +956,18 @@ qwen4_vk_hybrid_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk
 		return {}
 	}
 	return executor.profile
+}
+
+// qwen4_vk_hybrid_set_freeze_promotions turns the promotion policy off or back
+// on. A frozen executor never copies an expert into a slab, so a decode step
+// cannot block on a 1.8 MiB upload; the experts that would have been promoted
+// run on the CPU tier instead. The slabs filled before the freeze stay resident
+// and keep serving their experts.
+qwen4_vk_hybrid_set_freeze_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, freeze: bool) {
+	if executor == nil {
+		return
+	}
+	executor.freeze_promotions = freeze
 }
 
 // qwen4_vk_hybrid_profile_reset restarts the stage totals. The counters and the
@@ -1466,6 +1552,21 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		return .Out_Of_Memory
 	}
 	executor.selected_weights_host = selected_weights
+	router_ids, router_ids_err := make([]i32, cfg.expert_used_count, executor.allocator, loc)
+	if router_ids_err != nil {
+		return .Out_Of_Memory
+	}
+	executor.router_ids_host = router_ids
+	router_logits, router_logits_err := make([]f32, cfg.expert_count, executor.allocator, loc)
+	if router_logits_err != nil {
+		return .Out_Of_Memory
+	}
+	executor.router_logits_host = router_logits
+	cpu_refs, refs_err := make([]Qwen4_Moe_Cpu_Expert_Ref, cfg.expert_used_count, executor.allocator, loc)
+	if refs_err != nil {
+		return .Out_Of_Memory
+	}
+	executor.cpu_refs = cpu_refs
 	gpu_weights, gpu_err := make([]f32, cfg.expert_used_count, executor.allocator, loc)
 	if gpu_err != nil {
 		return .Out_Of_Memory
@@ -2053,10 +2154,11 @@ qwen4_vk_hybrid_prefetch_block :: proc(block: ^Qwen4_Block_Weights) {
 	}
 }
 
-// qwen4_vk_hybrid_verify_route compares the GPU top-k selection with the CPU
-// router for the same activation. It exists for parity diagnosis: a near-tie in
-// the top-k makes a Wave64 reduction pick a different expert than the CPU
-// backend, and that shows up here before it shows up in the logits.
+// qwen4_vk_hybrid_verify_route compares the fast host route with the reference
+// route for the same activation: `cpu.mat_vec` over the router weights followed
+// by `cpu.qwen4_moe_route`. It exists for parity diagnosis: a near-tie in the
+// top-k can flip under a different summation order, and that shows up here
+// before it shows up in the logits.
 @(private)
 qwen4_vk_hybrid_verify_route :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -2086,39 +2188,6 @@ qwen4_vk_hybrid_verify_route :: proc(
 			return
 		}
 	}
-}
-
-@(private)
-qwen4_vk_hybrid_run_cpu_expert :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	block: ^Qwen4_Block_Weights,
-	expert: int,
-	input: []f32,
-	weight: f32,
-	scratch: ^cpu.Scratch,
-	pool: ^tensor.Thread_Pool,
-) -> Qwen4_Vk_Hybrid_Error {
-	cfg := &executor.weights.cfg
-	gate_data := expert_slice(block.ffn_gate_exps, expert)
-	up_data := expert_slice(block.ffn_up_exps, expert)
-	down_data := expert_slice(block.ffn_down_exps, expert)
-	if gate_data == nil || up_data == nil || down_data == nil {
-		return .Unsupported_Weights
-	}
-	qwen4_vk_hybrid_prefetch(gate_data)
-	qwen4_vk_hybrid_prefetch(up_data)
-	qwen4_vk_hybrid_prefetch(down_data)
-	gate := cpu.Mat_Weight{data = gate_data, dtype = block.ffn_gate_exps.dtype, rows = cfg.expert_ff_len, cols = cfg.embedding_length}
-	up := cpu.Mat_Weight{data = up_data, dtype = block.ffn_up_exps.dtype, rows = cfg.expert_ff_len, cols = cfg.embedding_length}
-	down := cpu.Mat_Weight{data = down_data, dtype = block.ffn_down_exps.dtype, rows = cfg.embedding_length, cols = cfg.expert_ff_len}
-	cpu.mat_vec(executor.cpu_gate, gate, input, scratch, pool)
-	cpu.mat_vec(executor.cpu_up, up, input, scratch, pool)
-	cpu.swiglu(executor.cpu_swiglu, executor.cpu_gate, executor.cpu_up)
-	cpu.mat_vec(executor.cpu_down, down, executor.cpu_swiglu, scratch, pool)
-	for &value, index in executor.cpu_partial_host {
-		value += weight*executor.cpu_down[index]
-	}
-	return .None
 }
 
 @(private)

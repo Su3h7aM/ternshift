@@ -515,6 +515,7 @@ qwen4_vk_hybrid_test_init :: proc(
 ) -> bool {
 	opts := options
 	opts.profile = true
+	opts.cpu_threads = fx.pool.num_threads
 	err := qwen4_vk_hybrid_init(executor, &fx.weights, opts)
 	switch err {
 	case .None:
@@ -539,8 +540,10 @@ qwen4_vk_hybrid_test_input :: proc(input: []f32, step: u64) {
 	}
 }
 
-// qwen4_vk_hybrid_test_route compares the GPU route against the CPU route for
-// the same activation.
+// qwen4_vk_hybrid_test_route compares the fast host route with the reference
+// route: `cpu.mat_vec` over the same router weights followed by
+// `cpu.qwen4_moe_route`. The two dot kernels sum in a different order, so this
+// pins the selection and the renormalized weights rather than the logits bits.
 @(private)
 qwen4_vk_hybrid_test_route :: proc(
 	t: ^testing.T,
@@ -1124,6 +1127,53 @@ test_qwen4_vk_hybrid_moe_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 }
 
+// test_qwen4_vk_hybrid_freeze_promotions pins the decode-mode switch: once the
+// slabs are warm, a frozen executor routes a promotion candidate to the CPU tier
+// instead of copying it mid-token, keeps the pool untouched, still matches the
+// reference block, and promotes again as soon as the freeze is lifted.
+@(test)
+test_qwen4_vk_hybrid_freeze_promotions :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 1}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	// A one-slab pool must promote and upload during the warmup step.
+	for layer in 0 ..< fx.cfg.trunk_block_count {
+		if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, 0, 1.0e-4, false) {
+			return
+		}
+	}
+	uploads_before := executor.counters.uploads
+	if !testing.expect(t, uploads_before > 0, "the warmup must promote an expert") {
+		return
+	}
+
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	for step in 1 ..< 4 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+				return
+			}
+			testing.expect(t, executor.counters.last_cpu_experts > 0, "a frozen promotion must stay on the CPU tier")
+		}
+	}
+	testing.expect_value(t, executor.counters.uploads, uploads_before)
+
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
+	if !qwen4_vk_hybrid_run_case(t, &fx, &executor, 0, 4, 1.0e-4, false) {
+		return
+	}
+	testing.expect(t, executor.counters.uploads > uploads_before, "unfreezing must promote again")
+}
+
 @(test)
 test_qwen4_vk_hybrid_init_destroy_releases_everything :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
@@ -1193,6 +1243,12 @@ test_qwen4_vk_hybrid_init_rejects_bad_arguments :: proc(t: ^testing.T) {
 // of the experts that live in VRAM (a Vulkan GEMV multiplies dequantized weights
 // by raw f32 activations while the CPU kernels quantize them first), which is why
 // llama.cpp's own hybrid scores 0.994811 against its CPU backend on c1.
+//
+// Routing now runs on the host, so the executor's only remaining divergence from
+// a GPU-routed run is the f32 summation order of the router: the host dot4 kernel
+// and the Wave64 F32 GEMV agree to 1.9e-6 on the logits and 1.0e-7 on the
+// renormalized weights, with identical ids on every slot, and the trunk amplifies
+// that rounding into a cosine shift of a few 1e-3.
 QWEN4_VK_HYBRID_MIN_COSINE :: QWEN4_PARITY_MIN_COSINE
 
 // The full run reuses the loader fixture path, the reference logits roots and the
@@ -1382,6 +1438,16 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 	}
 
 	executor.verify_route = false
+	// Host routing is checked against `cpu.qwen4_moe_route` on every MoE block of
+	// both parity fixtures; a single flipped slot would mean the fast dot kernel
+	// disagrees with the reference router.
+	route_counters := qwen4_vk_hybrid_counters(&executor)
+	testing.expectf(
+		t,
+		route_counters.route_mismatches == 0,
+		"host routing disagrees with the reference router on %d slots",
+		route_counters.route_mismatches,
+	)
 
 	// The PP128/TG32 benchmark uses the c2 prompt repeated to 128 tokens, which
 	// keeps the reference prompt's distribution while covering the requested
@@ -1406,6 +1472,12 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 		_, prompt_err := qwen4_vk_hybrid_forward_tokens(&weights, &state, &scratch, &pool, &executor, prompt, 0)
 		prefill_seconds := time.duration_seconds(time.since(prefill_start))
 		if testing.expectf(t, prompt_err == .None, "pp128 forward: %s", qwen4_vk_hybrid_error_string(prompt_err)) {
+			// The 128-token prefill already promoted the prompt's hot experts, so
+			// freeze the policy for decode: a new promotion is a synchronous 1.8 MiB
+			// upload in the middle of a token, while the CPU tier streams a missed
+			// expert at memory bandwidth. The frozen candidates are counted as CPU
+			// experts in the summary below.
+			qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
 			next := i32(qwen4_argmax(state.scratch.logits))
 			generation_start := time.now()
 			first_token_seconds := f64(0)
