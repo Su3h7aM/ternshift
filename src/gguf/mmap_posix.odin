@@ -2,9 +2,20 @@
 
 package gguf
 
+import "base:intrinsics"
 import "core:c"
 import "core:os"
 import "core:sys/posix"
+
+// fadvise64 syscall numbers from core:sys/linux. That package is not imported
+// because this file also builds for BSD and Darwin, where it does not exist.
+when ODIN_OS == .Linux && ODIN_ARCH == .amd64 {
+	@(private)
+	SYS_FADVISE64 :: uintptr(221)
+} else when ODIN_OS == .Linux && ODIN_ARCH == .arm64 {
+	@(private)
+	SYS_FADVISE64 :: uintptr(223)
+}
 
 // map_read_only maps `size` bytes of `file` read-only and lazily. It never
 // prefaults: there is no MAP_POPULATE, and MADV_RANDOM tells the kernel the
@@ -34,4 +45,17 @@ unmap_read_only :: proc(mapped: []u8) {
 		return
 	}
 	posix.munmap(raw_data(mapped), c.size_t(len(mapped)))
+}
+
+// advise_random_access tells the kernel that reads from `file` are random, so
+// os.read_at does not trigger sequential readahead on every tensor read. Cold
+// shards depend on this because they never map their payload. The advice is
+// only a hint: a failing call is ignored, which covers special files that
+// reject it. Other platforms and architectures keep the kernel default.
+@(private)
+advise_random_access :: proc(file: ^os.File) {
+	when ODIN_OS == .Linux && (ODIN_ARCH == .amd64 || ODIN_ARCH == .arm64) {
+		POSIX_FADV_RANDOM :: 1
+		_ = intrinsics.syscall(SYS_FADVISE64, uintptr(os.fd(file)), 0, 0, POSIX_FADV_RANDOM)
+	}
 }

@@ -158,13 +158,14 @@ create_compute_pipeline :: proc(
 		layout             = pipeline.layout,
 		basePipelineIndex  = -1,
 	}
-	result = vulkan.CreateComputePipelines(ctx.device, {}, 1, &compute_info, nil, &pipeline.pipeline)
+	result = vulkan.CreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &compute_info, nil, &pipeline.pipeline)
 	ctx.last_result = result
 	if result != .SUCCESS {
 		vulkan.DestroyPipelineLayout(ctx.device, pipeline.layout, nil)
 		vulkan.DestroyDescriptorSetLayout(ctx.device, pipeline.descriptor_set_layout, nil)
 		return {}, .Pipeline_Create_Failed
 	}
+	ctx.pipelines_created += 1
 
 	pipeline.bindings = bindings_count
 	pipeline.push_constant_size = push_const_size

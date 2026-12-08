@@ -99,6 +99,32 @@ cmd_barrier_compute :: proc(command: ^Command) {
 	)
 }
 
+// Records a fill of `size` bytes at `offset` with the 32-bit pattern `value`.
+// Offset and size must be multiples of four; a size of zero fills through the
+// end of the buffer. The fill executes at the transfer stage, so callers order
+// it before later reads with a barrier, as zero_buffer does.
+cmd_fill_buffer :: proc(
+	command: ^Command,
+	buffer: ^Buffer,
+	offset: u64 = 0,
+	size: u64 = 0,
+	value: u32 = 0,
+) -> Vk_Error {
+	ensure(offset%4 == 0 && size%4 == 0, "fill range must be 4-byte aligned")
+	if offset > buffer.size || size > buffer.size - offset {
+		return .Buffer_Too_Small
+	}
+	if offset == buffer.size {
+		return .None
+	}
+	fill_size := vulkan.DeviceSize(vulkan.WHOLE_SIZE)
+	if size != 0 {
+		fill_size = vulkan.DeviceSize(size)
+	}
+	vulkan.CmdFillBuffer(command.buffer, buffer.handle, vulkan.DeviceSize(offset), fill_size, value)
+	return .None
+}
+
 // Ends recording, submits to the compute queue and blocks until the GPU is done,
 // then releases the command buffer. Returns a submit error if the fence times out.
 cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
