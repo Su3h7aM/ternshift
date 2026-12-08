@@ -96,7 +96,8 @@ make_bench_weight :: proc(dtype: tensor.DType, rows, cols: int) -> Mat_Weight {
 @(private)
 bench_activation_reference :: proc(dtype: tensor.DType, x: []f32) -> []f32 {
 	cols := len(x)
-	switch activation_kind(dtype) {
+	kind, _ := activation_kind(dtype)
+	switch kind {
 	case .Q8_K:
 		blocks := make([]quant.Block_Q8_K, cols/quant.QK_K)
 		defer delete(blocks)
