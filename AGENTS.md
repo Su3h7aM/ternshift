@@ -45,6 +45,7 @@ CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` 
 - Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
 - After: ask `FREE <task>` with the result in one line.
 - Keep every message to the orchestrator short, caveman style.
+- While iterating, run only the focused tests for the code you changed (`-test-name:` filter). Run the full gates once, right before committing; never run two full gate runs at the same time.
 
 ## Branches and landing (agents)
 
