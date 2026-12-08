@@ -45,3 +45,4 @@ CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` 
 - Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
 - After: ask `FREE <task>` with the result in one line.
 - Keep every message to the orchestrator short, caveman style.
+- Landing on `main`: rebase onto the current `main` right before landing and move `main` only forward (fast-forward). Never point `main` at a commit that does not contain the previous `main`; check with `git merge-base --is-ancestor <old-main> <new>`.
