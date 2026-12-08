@@ -1,0 +1,118 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+
+// Decode each 32-value BF16 weight tile once and reuse it across 64 tokens.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uint words[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	float values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint rows;
+	uint cols;
+	uint tokens;
+} params;
+
+#define TILE_ROWS 128u
+#define TILE_TOKENS 64u
+#define TILE_PAIRS 16u
+
+shared vec2 tile_w[TILE_ROWS * TILE_PAIRS];
+shared vec2 tile_x[TILE_TOKENS * TILE_PAIRS];
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	const uint row_group = tid & 15u;
+	const uint token_group = tid >> 4u;
+	const uint row_base = gl_WorkGroupID.x * TILE_ROWS;
+	const uint token_base = gl_WorkGroupID.y * TILE_TOKENS;
+	const uint k_tiles = (params.cols + 31u) >> 5u;
+	const uint weight_row = row_base + tid;
+	const bool stage_weight = tid < TILE_ROWS && weight_row < params.rows;
+	const uint stage_token = token_base + (tid >> 2u);
+	const uint stage_pair = tid & 3u;
+
+	float acc[8][4];
+	[[unroll]] for (int i = 0; i < 8; ++i) {
+		[[unroll]] for (int j = 0; j < 4; ++j) {
+			acc[i][j] = 0.0;
+		}
+	}
+
+	for (uint tile = 0u; tile < k_tiles; ++tile) {
+		if (stage_weight) {
+			const uint slot = tid * TILE_PAIRS;
+			[[unroll]] for (uint pair = 0u; pair < TILE_PAIRS; ++pair) {
+				const uint k = tile * 32u + pair * 2u;
+				vec2 w = vec2(0.0);
+				if (k < params.cols) {
+					const uint word = weight_data.words[weight_row * (params.cols >> 1u) + (k >> 1u)];
+					w.x = uintBitsToFloat((word & 0xffffu) << 16u);
+					if (k + 1u < params.cols) {
+						w.y = uintBitsToFloat(word & 0xffff0000u);
+					}
+				}
+				tile_w[slot + pair] = w;
+			}
+		} else if (tid < TILE_ROWS) {
+			const uint slot = tid * TILE_PAIRS;
+			[[unroll]] for (uint pair = 0u; pair < TILE_PAIRS; ++pair) {
+				tile_w[slot + pair] = vec2(0.0);
+			}
+		}
+
+		[[unroll]] for (uint pair_part = 0u; pair_part < 4u; ++pair_part) {
+			const uint pair = stage_pair + pair_part * 4u;
+			const uint k = tile * 32u + pair * 2u;
+			vec2 x = vec2(0.0);
+			if (stage_token < params.tokens && k < params.cols) {
+				x.x = activations.values[stage_token * params.cols + k];
+				if (k + 1u < params.cols) {
+					x.y = activations.values[stage_token * params.cols + k + 1u];
+				}
+			}
+			const uint x_slot = (tid >> 2u) * TILE_PAIRS + pair;
+			tile_x[x_slot] = x;
+		}
+		barrier();
+
+		[[unroll]] for (uint pair = 0u; pair < TILE_PAIRS; ++pair) {
+			vec2 w[8];
+			vec2 x_values[4];
+			[[unroll]] for (int i = 0; i < 8; ++i) {
+				w[i] = tile_w[(row_group + uint(i) * 16u) * TILE_PAIRS + pair];
+			}
+			[[unroll]] for (int j = 0; j < 4; ++j) {
+				x_values[j] = tile_x[(token_group + uint(j) * 16u) * TILE_PAIRS + pair];
+			}
+			[[unroll]] for (int i = 0; i < 8; ++i) {
+				[[unroll]] for (int j = 0; j < 4; ++j) {
+					acc[i][j] = fma(w[i].x, x_values[j].x, acc[i][j]);
+					acc[i][j] = fma(w[i].y, x_values[j].y, acc[i][j]);
+				}
+			}
+		}
+		barrier();
+	}
+
+	[[unroll]] for (int i = 0; i < 8; ++i) {
+		const uint out_row = row_base + row_group + uint(i) * 16u;
+		if (out_row < params.rows) {
+			[[unroll]] for (int j = 0; j < 4; ++j) {
+				const uint out_token = token_base + token_group + uint(j) * 16u;
+				if (out_token < params.tokens) {
+					output_data.values[out_token * params.rows + out_row] = acc[i][j];
+				}
+			}
+		}
+	}
+}
