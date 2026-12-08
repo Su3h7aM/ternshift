@@ -1,0 +1,327 @@
+package model
+
+import "core:math"
+import "core:mem"
+import "core:slice"
+
+// DEFAULT_SAMPLER_PARAMS mirrors llama.cpp's usual text generation defaults and
+// is a sane starting point when a model file carries no sampling metadata.
+DEFAULT_SAMPLER_PARAMS :: Sampler_Params{
+	temp           = 0.8,
+	top_k          = 40,
+	top_p          = 0.95,
+	repeat_penalty = 1.0,
+	repeat_last_n  = 64,
+	seed           = 0,
+}
+
+// Sampler_Params configures token selection.
+//
+//   - `temp` at or below zero selects the argmax and disables every other filter.
+//   - `top_k` above zero truncates the candidate set to the k highest logits;
+//     zero or negative disables the filter.
+//   - `top_p` in the open interval (0, 1) keeps the smallest prefix of the
+//     ordered candidates whose probability mass reaches `top_p`; any other value
+//     disables the filter.
+//   - `repeat_penalty` not equal to 1 scales logits of recently emitted tokens:
+//     positive logits are divided and negative logits are multiplied, so the
+//     penalty always pushes a repeated token down.
+//   - `repeat_last_n` picks how many of the most recent tokens are penalised:
+//     positive counts back that many, negative uses every supplied token, and
+//     zero disables the penalty.
+//   - `seed` initialises the splitmix64 stream, so equal params reproduce an
+//     identical sample sequence.
+Sampler_Params :: struct {
+	temp:           f32,
+	top_k:          i32,
+	top_p:          f32,
+	repeat_penalty: f32,
+	repeat_last_n:  i32,
+	seed:           u64,
+}
+
+// Candidate is one scored token while the filters run. `weight` holds the
+// temperature-scaled softmax weight of the current pass.
+Candidate :: struct {
+	logit:  f32,
+	index:  i32,
+	weight: f64,
+}
+
+// Sampler owns the candidate workspace used by `sample` and the splitmix64
+// stream state. Create it with `sampler_init` and release it with
+// `sampler_destroy`; a zero Sampler owns nothing and samples nothing.
+Sampler :: struct {
+	params:     Sampler_Params,
+	rng:        u64,
+	allocator:  mem.Allocator,
+	vocab_size: int,
+	// candidates holds one scratch entry per vocabulary token; it is private to
+	// `sample` and only exposed because Odin has no private fields.
+	candidates: []Candidate,
+}
+
+// sampler_init allocates the candidate workspace once, so every later `sample`
+// call is allocation free. `vocab_size` is the largest logits length `sample`
+// will accept; passing a longer slice is a programming error and trips an
+// `ensure`. The caller must call `sampler_destroy` on the result.
+sampler_init :: proc(
+	params: Sampler_Params,
+	vocab_size: int,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (
+	sampler: Sampler,
+	err: mem.Allocator_Error,
+) #optional_allocator_error {
+	capacity := max(vocab_size, 0)
+	sampler.params = params
+	sampler.allocator = allocator
+	sampler.vocab_size = capacity
+	sampler.rng = params.seed
+	if capacity > 0 {
+		sampler.candidates = make([]Candidate, capacity, allocator, loc) or_return
+	}
+	return
+}
+
+// sampler_reset installs new params and restarts the random stream from
+// `params.seed`, so a seeded run repeats exactly.
+sampler_reset :: proc(sampler: ^Sampler, params: Sampler_Params) {
+	ensure(sampler != nil, "sampler must not be nil")
+	sampler.params = params
+	sampler.rng = params.seed
+}
+
+// sampler_destroy releases the candidate workspace. A zero Sampler, and a
+// second call, are no-ops.
+sampler_destroy :: proc(sampler: ^Sampler) {
+	if sampler == nil {
+		return
+	}
+	allocator := sampler.allocator
+	delete(sampler.candidates, allocator)
+	sampler^ = {}
+}
+
+// sample picks the next token id from `logits`, or returns -1 when `logits` is
+// empty.
+//
+// The repeat penalty is written into `logits` in place, so pass the logits of
+// the current step and do not sample the same buffer twice. `recent_tokens`
+// holds the token history; only its tail is inspected. The workspace acquired
+// by `sampler_init` covers the whole vocabulary, so no call here allocates.
+sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
+	ensure(sampler != nil, "sampler must not be nil")
+	if len(logits) == 0 {
+		return -1
+	}
+	apply_repeat_penalty(sampler.params, logits, recent_tokens)
+	if sampler.params.temp <= 0 {
+		return argmax(logits)
+	}
+
+	ensure(
+		len(logits) <= sampler.vocab_size,
+		"logits are longer than the sampler workspace; pass the vocabulary size to sampler_init",
+	)
+	candidates := sampler.candidates[:len(logits)]
+	for logit, index in logits {
+		candidates[index] = {logit = logit, index = i32(index)}
+	}
+
+	kept := len(candidates)
+	if sampler.params.top_k > 0 && int(sampler.params.top_k) < kept {
+		kept = int(sampler.params.top_k)
+		select_top_k(candidates, kept)
+	}
+	slice.sort_by(candidates[:kept], candidate_descending)
+
+	scaled := 1.0 / f64(sampler.params.temp)
+	peak := f64(candidates[0].logit)
+	total: f64 = 0
+	for &candidate in candidates[:kept] {
+		weight := math.exp((f64(candidate.logit) - peak) * scaled)
+		candidate.weight = weight
+		total += weight
+	}
+
+	cut := kept
+	kept_total := total
+	if sampler.params.top_p > 0 && sampler.params.top_p < 1 {
+		threshold := f64(sampler.params.top_p) * total
+		mass: f64 = 0
+		for candidate, index in candidates[:kept] {
+			mass += candidate.weight
+			if mass >= threshold {
+				cut = index + 1
+				kept_total = mass
+				break
+			}
+		}
+	}
+
+	// `kept_total` is positive because the peak candidate always weighs 1.
+	draw := next_uniform(sampler) * kept_total
+	mass: f64 = 0
+	for candidate in candidates[:cut] {
+		mass += candidate.weight
+		if draw < mass {
+			return candidate.index
+		}
+	}
+	return candidates[cut - 1].index
+}
+
+// cross_entropy_loss returns the negative log probability of `target_id` under
+// the softmax of `logits`, accumulated in f64 after subtracting the maximum so
+// large logits cannot overflow. An empty slice or an out-of-range `target_id`
+// cannot happen and reports positive infinity instead.
+cross_entropy_loss :: proc(logits: []f32, target_id: i32) -> f64 {
+	if len(logits) == 0 || target_id < 0 || int(target_id) >= len(logits) {
+		return math.INF_F64
+	}
+	peak := logits[0]
+	for logit in logits {
+		if logit > peak {
+			peak = logit
+		}
+	}
+	sum: f64 = 0
+	for logit in logits {
+		sum += math.exp(f64(logit) - f64(peak))
+	}
+	return f64(peak) + math.ln(sum) - f64(logits[target_id])
+}
+
+// Perplexity_Acc accumulates per-token cross entropy so a whole evaluation pass
+// reduces to one `ppl` query. The zero value is ready to use.
+Perplexity_Acc :: struct {
+	// Sum of every added loss. Exposed so a caller can report mean loss too.
+	sum_loss: f64,
+	// Number of added losses.
+	count:    int,
+}
+
+// add records one token loss. Non-finite losses are recorded as they arrive and
+// propagate into `ppl`, so a broken step never hides inside an average.
+add :: proc(acc: ^Perplexity_Acc, loss: f64) {
+	ensure(acc != nil, "accumulator must not be nil")
+	acc.sum_loss += loss
+	acc.count += 1
+}
+
+// ppl returns `exp(mean loss)`, the perplexity of every recorded token. It
+// returns 0 before the first `add`, because no prediction has been scored.
+ppl :: proc(acc: ^Perplexity_Acc) -> f64 {
+	ensure(acc != nil, "accumulator must not be nil")
+	if acc.count == 0 {
+		return 0
+	}
+	return math.exp(acc.sum_loss / f64(acc.count))
+}
+
+// apply_repeat_penalty scales the logits of the recent token window in place.
+@(private)
+apply_repeat_penalty :: proc(params: Sampler_Params, logits: []f32, recent: []i32) {
+	penalty := params.repeat_penalty
+	if penalty <= 0 || penalty == 1 || params.repeat_last_n == 0 || len(recent) == 0 {
+		return
+	}
+	window := recent
+	if params.repeat_last_n > 0 && int(params.repeat_last_n) < len(recent) {
+		window = recent[len(recent) - int(params.repeat_last_n):]
+	}
+	for id in window {
+		if id < 0 || int(id) >= len(logits) {
+			continue
+		}
+		if logits[id] > 0 {
+			logits[id] /= penalty
+		} else {
+			logits[id] *= penalty
+		}
+	}
+}
+
+// argmax returns the first index holding the largest logit.
+@(private)
+argmax :: proc(logits: []f32) -> i32 {
+	best := 0
+	for logit, index in logits {
+		if logit > logits[best] {
+			best = index
+		}
+	}
+	return i32(best)
+}
+
+// candidate_descending orders candidates by logit, highest first.
+@(private)
+candidate_descending :: proc(a, b: Candidate) -> bool {
+	return a.logit > b.logit
+}
+
+// select_top_k rearranges `items` so the `k` largest logits occupy `items[:k]`,
+// in no particular order, leaving the rest unordered.
+//
+// It is a three-way quickselect: a band of equal logits collapses in one pass,
+// so a flat distribution (common for a broken or untrained model) still finishes
+// in O(n) instead of degrading to a quadratic partition walk.
+@(private)
+select_top_k :: proc(items: []Candidate, k: int) {
+	ensure(k > 0 && k < len(items), "k must select a strict prefix")
+	lo, hi := 0, len(items) - 1
+	for lo <= hi {
+		pivot := items[lo + (hi - lo) / 2].logit
+		lower, upper := three_way_partition(items, lo, hi, pivot)
+		if k < lower {
+			hi = lower - 1
+		} else if k > upper {
+			lo = upper + 1
+		} else {
+			return
+		}
+	}
+}
+
+// three_way_partition orders `items[lo..hi]` so that `items[lo..<lower]` holds
+// logits above `pivot`, `items[lower..=upper]` holds logits equal to it, and
+// `items[upper+1..=hi]` holds logits below it.
+@(private)
+three_way_partition :: proc(items: []Candidate, lo, hi: int, pivot: f32) -> (lower, upper: int) {
+	scan := lo
+	lower = lo
+	upper = hi
+	for scan <= upper {
+		value := items[scan].logit
+		if value > pivot {
+			items[lower], items[scan] = items[scan], items[lower]
+			lower += 1
+			scan += 1
+		} else if value < pivot {
+			items[scan], items[upper] = items[upper], items[scan]
+			upper -= 1
+		} else {
+			scan += 1
+		}
+	}
+	return
+}
+
+// next_u64 advances the splitmix64 stream and returns one word.
+@(private)
+next_u64 :: proc(sampler: ^Sampler) -> u64 {
+	sampler.rng += 0x9E37_79B9_7F4A_7C15
+	z := sampler.rng
+	z = (z ~ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+	z = (z ~ (z >> 27)) * 0x94D0_49BB_1331_11EB
+	return z ~ (z >> 31)
+}
+
+// next_uniform maps the stream onto [0, 1) with 53 bits of precision, which is
+// every bit an f64 mantissa can carry.
+@(private)
+next_uniform :: proc(sampler: ^Sampler) -> f64 {
+	return f64(next_u64(sampler) >> 11) * (1.0 / 9007199254740992.0)
+}
