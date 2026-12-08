@@ -305,6 +305,32 @@ residency_profile_flush_exports_table_and_skips_idle_runs :: proc(t: ^testing.T)
 }
 
 @(test)
+residency_preload_fills_expected_slabs_from_synthetic_profile :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (2 << 20),
+	}
+	testing.expect(t, residency_manager_init(&manager, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&manager)
+	testing.expect_value(t, manager.total_slabs, 2)
+
+	scores := make([]f32, 8, context.temp_allocator)
+	scores[1] = 3 // layer 0, expert 1
+	scores[6] = 9 // layer 1, expert 2 (hotter, first slab)
+	scores[4] = 100 // layer 1, expert 0 — same layer, waits for round 2
+
+	filled := residency_preload_into_manager(&manager, scores)
+	testing.expect_value(t, filled, 2)
+	testing.expect_value(t, manager.used_slabs, 2)
+	// Per-layer quota: one slab per layer, hottest expert of each layer.
+	testing.expect(t, residency_slab_for(&manager, 1, 0) >= 0, "layer1 expert0 must be preloaded")
+	testing.expect(t, residency_slab_for(&manager, 0, 1) >= 0, "layer0 expert1 must be preloaded")
+	testing.expect_value(t, residency_slab_for(&manager, 1, 2), -1)
+	testing.expect_value(t, manager.access[4].hits, u32(100))
+}
+
+@(test)
 residency_profile_fingerprint_tracks_model_files :: proc(t: ^testing.T) {
 	dir := profile_test_dir(t, "fingerprint")
 	defer os.remove_all(dir)

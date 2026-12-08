@@ -103,6 +103,10 @@ Qwen4_Vk_Engine :: struct {
 	state:   model.Qwen4_State,
 	scratch: cpu.Scratch,
 	pool:    tensor.Thread_Pool,
+	// Heat profile warm-start (zero when disk cache is disabled). Owned
+	// by the engine; `profile_path` is deleted on close.
+	profile:      model.Residency_Profile,
+	profile_path: string,
 }
 
 // Engine is the backend a session runs on. A nil engine means nothing is open.
@@ -252,7 +256,7 @@ open_session :: proc(
 				fmt.eprintfln("ternshift: %s", failure)
 				return session, false
 			}
-		} else if failure := open_qwen4_vk_engine(session, positions, resources.threads, vk_profile); failure != "" {
+		} else if failure := open_qwen4_vk_engine(session, positions, resources.threads, resources.vram_budget_bytes, vk_profile); failure != "" {
 			if device == .Vk {
 				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", failure)
 				return session, false
@@ -394,6 +398,48 @@ open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int) -> (failu
 	return ""
 }
 
+// qwen4_residency_load loads the heat profile for `session`'s GGUF (every
+// shard, in order) into `out` when one exists and disk cache is enabled.
+// Returns the save path ("" when no fingerprint could be computed) and
+// whether a profile was loaded. A missing, stale or corrupt profile is a
+// normal cold start. Caller owns `out` and the returned path string.
+@(private = "file")
+qwen4_residency_load :: proc(session: ^Session, out: ^model.Residency_Profile) -> (path: string, loaded: bool) {
+	if session == nil || session.file == nil || out == nil || model.residency_profile_disk_cache_disabled() {
+		return "", false
+	}
+	paths: [dynamic]string
+	defer delete(paths)
+	for shard in session.file.shards {
+		append(&paths, shard.path)
+	}
+	if len(paths) == 0 {
+		return "", false
+	}
+	fingerprint, fp_err := model.residency_profile_fingerprint(paths[:])
+	if fp_err != .None {
+		return "", false
+	}
+	prof_path, path_err := model.residency_profile_path(fingerprint)
+	if path_err != .None {
+		return "", false
+	}
+	layers := session.qwen4.cfg.trunk_block_count
+	experts := session.qwen4.cfg.expert_count
+	fresh: model.Residency_Profile
+	if fresh_err := model.residency_profile_init(&fresh, fingerprint, layers, experts); fresh_err == .None {
+		loaded = true
+	}
+	profile, load_err := model.residency_profile_load(prof_path, fingerprint, layers, experts)
+	if load_err == .None {
+		model.residency_profile_destroy(&fresh)
+		out^ = profile
+	} else {
+		out^ = fresh
+	}
+	return prof_path, loaded
+}
+
 // open_qwen4_vk_engine uploads the dense trunk and the routed-expert slabs to a
 // Vulkan device and keeps the host side of the hybrid driver (state, kernel
 // workspace and pool) beside it. `profile` turns on the executor's wall-clock
@@ -401,7 +447,7 @@ open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int) -> (failu
 // already acquired is released and the message names the stage, including the
 // Vulkan failure behind a generic executor error.
 @(private)
-open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, profile: bool) -> (failure: string) {
+open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, vram_budget_bytes: u64, profile: bool) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Vk_Engine)
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 Vulkan engine: %v", allocation_err)
@@ -425,12 +471,17 @@ open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, profile: b
 		return fmt.tprintf("cannot start %d threads: %v", threads, pool_err)
 	}
 
+	prof_path, prof_loaded := qwen4_residency_load(session, &engine.profile)
+	engine.profile_path = prof_path
 	exec_err := model.qwen4_vk_hybrid_init(
 		&engine.exec,
 		&session.qwen4,
 		model.Qwen4_Vk_Hybrid_Options {
-			cpu_threads = threads,
-			profile     = profile,
+			vram_total_bytes  = vram_budget_bytes,
+			cpu_threads       = threads,
+			profile           = profile,
+			residency_profile = prof_loaded ? &engine.profile : nil,
+			profile_path      = prof_path,
 		},
 	)
 	if exec_err != .None {
@@ -443,6 +494,8 @@ open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, profile: b
 		tensor.thread_pool_destroy(&engine.pool)
 		cpu.scratch_destroy(&engine.scratch)
 		model.qwen4_state_destroy(&engine.state)
+		model.residency_profile_destroy(&engine.profile)
+		delete(engine.profile_path)
 		free(engine)
 		return
 	}
@@ -483,6 +536,8 @@ close_session :: proc(session: ^Session) {
 		free(engine)
 	case ^Qwen4_Vk_Engine:
 		model.qwen4_vk_hybrid_destroy(&engine.exec)
+		model.residency_profile_destroy(&engine.profile)
+		delete(engine.profile_path)
 		tensor.thread_pool_destroy(&engine.pool)
 		cpu.scratch_destroy(&engine.scratch)
 		model.qwen4_state_destroy(&engine.state)
@@ -1014,6 +1069,42 @@ clamp_positions_keeps_the_budget_inside_the_context :: proc(t: ^testing.T) {
 	testing.expect_value(t, clamp_positions(-4, 2048), 2048)
 	testing.expect_value(t, clamp_positions(512, 2048), 512)
 	testing.expect_value(t, clamp_positions(4096, 2048), 2048)
+}
+
+@(test)
+qwen4_vk_budget_comes_from_os_profile :: proc(t: ^testing.T) {
+	// An idle 8 GiB card under the Balanced profile yields the 6.5 GiB
+	// total-used ceiling as the budget the hybrid init must receive, not
+	// the 4600 MiB device cap it used before plumbing.
+	snap := model.Linux_Resource_Snapshot {
+		mem_total_bytes     = u64(16) << 30,
+		mem_available_bytes = u64(12) << 30,
+		vram_total_bytes    = u64(8) << 30,
+		vram_used_bytes     = 0,
+		physical_cores      = 8,
+		logical_cores       = 16,
+	}
+	budget := model.os_profile_compute_budget(.Balanced, snap)
+	testing.expect_value(t, budget.vram_budget_bytes, model.VRAM_TOTAL_USED_CEILING_BYTES)
+	testing.expect(t, budget.vram_budget_bytes > model.QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES,
+		"OS budget must exceed the old 4600 MiB cap")
+
+	// And the layout derived from that budget sizes more slabs than the cap.
+	before := model.residency_layout_for({
+		dense_vram_bytes  = 2_500 << 20,
+		kv_ssm_vram_bytes = 256 << 20,
+		expert_slab_bytes = 1_900_000,
+		total_experts     = 40 * 256,
+		vram_budget_bytes = model.QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES,
+	})
+	after := model.residency_layout_for({
+		dense_vram_bytes  = 2_500 << 20,
+		kv_ssm_vram_bytes = 256 << 20,
+		expert_slab_bytes = 1_900_000,
+		total_experts     = 40 * 256,
+		vram_budget_bytes = budget.vram_budget_bytes,
+	})
+	testing.expect(t, after.total_slabs > before.total_slabs, "larger budget must fit more slabs")
 }
 
 @(test)

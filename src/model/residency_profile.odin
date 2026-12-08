@@ -414,6 +414,68 @@ residency_profile_top_experts :: proc(
 	return buffer[:filled], .None
 }
 
+// residency_profile_disk_cache_disabled reports whether TERNSHIFT_NO_DISK_CACHE=1
+// (the pipeline-cache switch) also suppresses profile loads and saves.
+residency_profile_disk_cache_disabled :: proc() -> bool {
+	value, found := os.lookup_env("TERNSHIFT_NO_DISK_CACHE", context.temp_allocator)
+	return found && value == "1"
+}
+
+// residency_preload_into_manager fills free slabs with the top-ranked experts
+// of `scores`, at most one per layer per round, until the slab pool is full or
+// no positive score remains. Seeding alone only promotes an expert on its
+// first routed access; preloading places it in a slab before token 1 (the
+// caller uploads each newly placed expert). Returns the slabs filled.
+// Invalid scores or a bad shape fill nothing. Placement is direct, bypassing
+// the per-step promotion cap and hit threshold, which govern online routing.
+residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f32) -> int {
+	if manager == nil || len(manager.slab_for_expert) == 0 || len(manager.slabs) == 0 ||
+		len(scores) != len(manager.access) {
+		return 0
+	}
+	for value in scores {
+		if !profile_score_valid(value) {
+			return 0
+		}
+	}
+	free := min(manager.total_slabs, len(manager.slabs)) - manager.used_slabs
+	if free <= 0 {
+		return 0
+	}
+	filled_layers := make([]bool, manager.layer_count, context.temp_allocator)
+	filled := 0
+	for filled < free {
+		best := -1
+		best_score: f32 = 0
+		for value, index in scores {
+			layer := index / manager.expert_count
+			if filled_layers[layer] || value <= best_score || manager.slab_for_expert[index] >= 0 {
+				continue
+			}
+			best = index
+			best_score = value
+		}
+		if best < 0 {
+			break
+		}
+		layer := best / manager.expert_count
+		expert := best % manager.expert_count
+		slab_index := manager.used_slabs
+		manager.used_slabs += 1
+		manager.slab_for_expert[best] = i32(slab_index)
+		manager.slabs[slab_index] = Expert_Slab {occupant = true, layer = i32(layer), expert = i32(expert)}
+		stat := &manager.access[best]
+		if hits := profile_hits_from_f32(best_score); hits > stat.hits {
+			stat.hits = hits
+		}
+		stat.last_step = manager.step
+		stat.demoted = false
+		filled_layers[layer] = true
+		filled += 1
+	}
+	return filled
+}
+
 // residency_profile_dims_valid rejects empty and oversized tables.
 @(private = "file")
 residency_profile_dims_valid :: proc(layer_count, expert_count: int) -> bool {
