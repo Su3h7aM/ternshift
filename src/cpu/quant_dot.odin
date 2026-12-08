@@ -1,5 +1,6 @@
 package cpu
 
+import "base:intrinsics"
 import "../quant"
 
 // Fused quantized dot products used by the matmul kernels.
@@ -9,6 +10,17 @@ import "../quant"
 // per-block scales. That avoids materializing a dequantized copy of the weight
 // row (a full f32 block is 1 KiB for every 256-element K-block) and keeps the
 // activation block hot across every output row that shares it.
+//
+// These portable kernels are the fallback and the reference the AVX2 tile
+// kernels in quant_dot_avx2_amd64.odin are checked against. The two agree on
+// every intermediate: a block's integer sum is computed exactly and folded into
+// the f32 accumulator once per block, in block order, so a row produces the
+// same bits whether it is computed alone or as part of a four-row tile.
+@(private)
+AVX2_KERNELS :: ODIN_ARCH == .amd64 &&
+	intrinsics.has_target_feature("avx2") &&
+	intrinsics.has_target_feature("fma") &&
+	intrinsics.has_target_feature("f16c")
 
 // Q4_K · Q8_K. Value formula:
 //
@@ -193,4 +205,26 @@ dot_iq4_nl_q8_0 :: proc(weights: []quant.Block_IQ4_NL, acts: []quant.Block_Q8_0)
 		sum += quant.f16_to_f32(wb.d)*quant.f16_to_f32(yb.d)*f32(dot)
 	}
 	return sum
+}
+
+// Activation quantizers. The AVX2 versions compute a bit-identical encoding to
+// the portable ones apart from rounding near an exact .5 boundary, and every
+// consumer here quantizes through the same entry point, so a decode pass and a
+// prefill pass still agree bit for bit.
+@(private)
+quantize_row_q8_k_fast :: proc(src: []f32, dst: []quant.Block_Q8_K) {
+	when AVX2_KERNELS {
+		quantize_row_q8_k_avx2(src, dst)
+	} else {
+		quant.quantize_row_q8_k(src, dst)
+	}
+}
+
+@(private)
+quantize_row_q8_0_fast :: proc(src: []f32, dst: []quant.Block_Q8_0) {
+	when AVX2_KERNELS {
+		quantize_row_q8_0_avx2(src, dst)
+	} else {
+		quant.quantize_row_q8_0(src, dst)
+	}
 }
