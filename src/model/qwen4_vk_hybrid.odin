@@ -198,7 +198,14 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // `profile` enables the wall-clock stage counters. `cpu_threads` sizes the fast
 // CPU expert workspace and defaults to `QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS`.
 // `freeze_promotions` starts with the promotion policy off, which is what a
-// caller that warmed the slabs before decoding wants.
+// caller that warmed the slabs before decoding wants. `residency_profile`
+// and `profile_path` (both optional) warm-start the slabs: when the profile
+// is non-nil its persisted heat is seeded into the manager and a per-layer
+// quota of top experts is placed in slabs during init, before token 1.
+// On clean close the executor records its token count and saves the profile
+// profile is saved through the atomic writer only when it is dirty and disk
+// cache is not disabled (`TERNSHIFT_NO_DISK_CACHE=1`). The executor borrows
+// the profile; the caller destroys it.
 Qwen4_Vk_Hybrid_Options :: struct {
 	vram_total_bytes:    u64,
 	reserved_vram_bytes: u64,
@@ -206,6 +213,8 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	cpu_threads:         int,
 	profile:             bool,
 	freeze_promotions:   bool,
+	residency_profile:   ^Residency_Profile,
+	profile_path:        string,
 }
 
 // Qwen4_Vk_Hybrid_Gemv names the GEMV kernel family that consumes one weight
@@ -699,6 +708,11 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	profile_enabled:   bool,
 	profile:           Qwen4_Vk_Hybrid_Profile,
 	last_vk_error:     vk.Vk_Error,
+	// residency_profile/profile_path borrow the caller's heat profile (see
+	// Qwen4_Vk_Hybrid_Options); saved on clean destroy when tokens were
+	// recorded. Nil profile = off.
+	residency_profile: ^Residency_Profile,
+	profile_path:      string,
 }
 
 // qwen4_vk_hybrid_error_string names an initialization or forward failure.
@@ -750,6 +764,8 @@ qwen4_vk_hybrid_init :: proc(
 	built.weights = weights
 	built.profile_enabled = options.profile
 	built.freeze_promotions = options.freeze_promotions
+	built.residency_profile = options.residency_profile
+	built.profile_path = options.profile_path
 	defer if err != .None {
 		executor.last_vk_error = built.last_vk_error
 		qwen4_vk_hybrid_destroy(&built, loc)
@@ -788,6 +804,10 @@ qwen4_vk_hybrid_init :: proc(
 	}
 	if descriptor_err := qwen4_vk_hybrid_create_descriptors(&built); descriptor_err != .None {
 		return descriptor_err
+	}
+	if built.residency_profile != nil && len(built.residency_profile.scores) == built.residency.layer_count*built.residency.expert_count {
+		_ = residency_profile_seed_table(&built.residency, built.residency_profile.scores, 1)
+		qwen4_vk_hybrid_preload_from_profile(&built)
 	}
 
 	// The CPU MoE workspace sizes the per-expert SwiGLU arena by the absolute
@@ -830,6 +850,43 @@ qwen4_vk_hybrid_init :: proc(
 
 	executor^ = built
 	return .None
+}
+
+// qwen4_vk_hybrid_preload_from_profile places the profile's top experts in
+// free slabs (one per layer per round) and uploads each placed expert, so
+// token 1 already routes hot experts on the GPU. Placement only: routing
+// and arithmetic are unchanged, so outputs match the cold-start run up to
+// the existing CPU-vs-GPU tier rounding.
+@(private)
+qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	profile := executor.residency_profile
+	if profile == nil || len(executor.slabs) == 0 {
+		return
+	}
+	before := executor.residency.used_slabs
+	filled := residency_preload_into_manager(&executor.residency, profile.scores)
+	for index in before ..< executor.residency.used_slabs {
+		slab := &executor.residency.slabs[index]
+		if slab.occupant {
+			if qwen4_vk_hybrid_upload_expert(executor, int(slab.layer), int(slab.expert), index) == .None {
+				executor.counters.uploads += 1
+			}
+		}
+	}
+	_ = filled
+}
+
+// qwen4_vk_hybrid_save_residency_profile persists the live hit table on
+// clean close through the atomic writer. It writes only when tokens were
+// recorded for this run and again respects TERNSHIFT_NO_DISK_CACHE=1.
+@(private)
+qwen4_vk_hybrid_save_residency_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	profile := executor.residency_profile
+	if profile == nil || executor.profile_path == "" || residency_profile_disk_cache_disabled() {
+		return
+	}
+	residency_profile_record_tokens(profile, executor.counters.tokens)
+	_, _ = residency_profile_flush(executor.profile_path, profile, &executor.residency)
 }
 
 // qwen4_vk_hybrid_last_vk_error reports the Vulkan failure behind the last
@@ -888,6 +945,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_fused)
 	}
+	qwen4_vk_hybrid_save_residency_profile(executor)
 	residency_manager_destroy(&executor.residency, loc)
 	qwen4_moe_cpu_scratch_destroy(&executor.moe_cpu, loc)
 	delete(executor.layers, executor.allocator, loc)
