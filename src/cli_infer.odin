@@ -145,7 +145,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads"})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile-vk"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -158,6 +158,8 @@ command_dump_logits :: proc(args: []string) {
 		fail("dump-logits needs --out")
 	}
 	threads := option_int(&options, "threads", 8)
+	device := option_device(&options)
+	profile := option_flag(&options, "profile-vk")
 
 	ids := parse_token_ids(token_text)
 	defer delete(ids)
@@ -165,15 +167,18 @@ command_dump_logits :: proc(args: []string) {
 		fail("--tokens needs at least one id")
 	}
 
-	session, opened := open_session(path, len(ids), threads)
+	session, opened := open_session(path, len(ids), threads, device, profile)
 	if !opened {
 		os.exit(1)
 	}
 	defer destroy_session(session)
 
-	logits := forward_batch(session, ids, 0, true)
+	logits := session_forward_tokens(session, ids, 0, true)
 	if logits == nil {
 		fail("the forward pass produced no logits")
+	}
+	if profile {
+		session_print_profile(session)
 	}
 	payload := slice.reinterpret([]u8, logits)
 	write_err := os.write_entire_file(out_path, payload)
@@ -181,7 +186,8 @@ command_dump_logits :: proc(args: []string) {
 		fail(fmt.tprintf("cannot write %s: %v", out_path, write_err))
 	}
 	fmt.eprintfln(
-		"dump-logits: %d tokens, %d logits -> %s (Peak RSS %.0f MiB)",
+		"dump-logits [%s]: %d tokens, %d logits -> %s (Peak RSS %.0f MiB)",
+		session_device_name(session),
 		len(ids),
 		len(logits),
 		out_path,
@@ -194,7 +200,19 @@ command_dump_logits :: proc(args: []string) {
 command_run :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"prompt", "max-tokens", "temp", "top-k", "top-p", "repeat-penalty", "seed", "threads", "ctx"},
+		[]string{
+			"prompt",
+			"max-tokens",
+			"temp",
+			"top-k",
+			"top-p",
+			"repeat-penalty",
+			"seed",
+			"threads",
+			"ctx",
+			"device",
+			"profile-vk",
+		},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -206,6 +224,8 @@ command_run :: proc(args: []string) {
 	max_tokens := option_int(&options, "max-tokens", 64)
 	threads := option_int(&options, "threads", 8)
 	ctx := option_int(&options, "ctx", DEFAULT_CTX)
+	device := option_device(&options)
+	profile := option_flag(&options, "profile-vk")
 	if max_tokens < 0 {
 		fail("--max-tokens must not be negative")
 	}
@@ -222,7 +242,7 @@ command_run :: proc(args: []string) {
 		seed           = option_u64(&options, "seed", 1),
 	}
 
-	session, opened := open_session(path, ctx, threads)
+	session, opened := open_session(path, ctx, threads, device, profile)
 	if !opened {
 		os.exit(1)
 	}
@@ -281,28 +301,38 @@ command_run :: proc(args: []string) {
 		if position >= ctx || generated >= max_tokens {
 			break
 		}
-		logits = model.lfm3_forward_token(
-			&session.weights,
-			&session.state,
-			&session.scratch,
-			&session.pool,
-			next,
-			position,
-			true,
-		)
+		logits = session_forward_token(session, next, position)
 		position += 1
 	}
 	fmt.println()
 
 	generation_seconds := seconds_since(tg_started)
+	if profile {
+		session_print_profile(session)
+	}
 	report_stats(
-		"run",
+		fmt.tprintf("run [%s]", session_device_name(session)),
 		len(prompt_ids),
 		prefill_seconds,
 		max(generated - 1, 0),
 		generation_seconds,
 		ttft_seconds,
 	)
+}
+
+// prefill_tokens feeds `tokens` through the model in batches of at most
+// PREFILL_CHUNK, so a long prompt never asks for more activation rows than the
+// engine was sized for. Logits are only computed for the final token.
+@(private)
+prefill_tokens :: proc(session: ^Session, tokens: []i32, start_pos: int) -> (logits: []f32) {
+	position := start_pos
+	for position < start_pos + len(tokens) {
+		taken := min(PREFILL_CHUNK, start_pos + len(tokens) - position)
+		last := position + taken == start_pos + len(tokens)
+		logits = session_forward_tokens(session, tokens[position - start_pos:][:taken], position, last)
+		position += taken
+	}
+	return logits
 }
 
 // parse_token_ids splits a comma separated id list.
