@@ -1,10 +1,12 @@
 package model
 
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:testing"
+import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
 import quant "../quant"
@@ -120,6 +122,47 @@ forward_test_cosine :: proc(a, b: []f32) -> f64 {
 		return 0
 	}
 	return dot/math.sqrt(norm_a*norm_b)
+}
+
+@(private)
+forward_test_max_abs_diff :: proc(a, b: []f32) -> f32 {
+	worst := f32(0)
+	for value, index in a {
+		worst = max(worst, abs(value-b[index]))
+	}
+	return worst
+}
+
+@(private)
+forward_test_vmhwm_mib :: proc() -> f64 {
+	data, err := os.read_entire_file("/proc/self/status", context.temp_allocator)
+	if err != nil {
+		return 0
+	}
+	key := "VmHWM:"
+	for start := 0; start < len(data); {
+		end := start
+		for end < len(data) && data[end] != '\n' {
+			end += 1
+		}
+		line := string(data[start:end])
+		if len(line) >= len(key) && line[:len(key)] == key {
+			value := 0
+			for index in len(key) ..< len(line) {
+				byte := line[index]
+				if byte < '0' || byte > '9' {
+					if value > 0 {
+						break
+					}
+					continue
+				}
+				value = value*10 + int(byte-'0')
+			}
+			return f64(value)/1024.0
+		}
+		start = end + 1
+	}
+	return 0
 }
 
 // build_test_weight packs a deterministic Q4_K/Q5_K/Q6_K matrix. The packed
@@ -776,6 +819,280 @@ lfm3_real_model_decodes :: proc(t: ^testing.T) {
 	best := forward_test_argmax(logits)
 	testing.expect(t, best >= 0 && int(best) < cfg.vocab_size, "the argmax is a token id")
 	testing.expect_value(t, state.pos, 1)
+}
+
+// LFM3_REPACK_BENCH_GATE set to "1" runs the full pp512 and tg128 benchmark on a
+// speed build. Without it the benchmark runs a pp32 and tg8 sanity pass, which
+// keeps the default debug and ASAN runs short.
+LFM3_REPACK_BENCH_GATE :: "TERNSHIFT_BENCH_LFM3_REPACK"
+
+// LFM3_REPACK_PARITY_STEPS is the number of decode steps the repacked parity test
+// compares after the prompt.
+LFM3_REPACK_PARITY_STEPS :: 2
+
+@(private)
+forward_test_repack_set :: proc(enabled: bool) {
+	_ = os.set_env(LFM3_Q4_K_REPACK_ENV, enabled ? "1" : "0")
+}
+
+@(private)
+forward_test_repack_restore :: proc(value: string, found: bool) {
+	if found {
+		_ = os.set_env(LFM3_Q4_K_REPACK_ENV, value)
+	} else {
+		_ = os.unset_env(LFM3_Q4_K_REPACK_ENV)
+	}
+}
+
+// forward_test_repack_expect_sidecar checks that a real Q4_K projection really
+// routes through the sidecar. Without this a silent fallback would pass parity.
+@(private)
+forward_test_repack_expect_sidecar :: proc(t: ^testing.T, w: ^LFM3_Weights, view: Tensor_View) {
+	if view.dtype != .Q4_K {
+		return
+	}
+	kernels := Kernels{weights = w, count = 2}
+	repacked, ok := lfm3_q4_k_sidecar_open(&kernels, view)
+	defer cpu.repacked_q4_k_destroy(&repacked)
+	testing.expectf(t, ok, "the %dx%d Q4_K projection did not open its sidecar", view.rows, view.cols)
+	testing.expect_value(t, repacked.rows, view.rows)
+	testing.expect_value(t, repacked.cols, view.cols)
+}
+
+// lfm3_q4_k_repack_real_model_parity compares the repacked prefill with the
+// existing prefill over a short prompt and a decode tail. The portable kernels
+// used by the debug and ASAN builds are bit-exact, so the gates are tight; AVX2
+// builds round the float fold differently and do not meet them.
+@(test)
+lfm3_q4_k_repack_real_model_parity :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_Q4_K_S_PATH) {
+		return
+	}
+	file, open_err := gguf.open(LFM3_Q4_K_S_PATH, .Mmap)
+	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, weights_err := lfm3_weights_load(file)
+	if !testing.expectf(t, weights_err == .None, "load: %s", lfm3_error_string(weights_err)) {
+		return
+	}
+	defer lfm3_weights_destroy(&weights)
+	prompt := LFM3_FORWARD_TEST_IDS[:5]
+	state_raw, state_raw_err := lfm3_state_init(&weights.cfg, len(prompt) + LFM3_REPACK_PARITY_STEPS)
+	if !testing.expectf(t, state_raw_err == .None, "raw state: %v", state_raw_err) {
+		return
+	}
+	defer lfm3_state_destroy(&state_raw)
+	state_repacked, state_repacked_err := lfm3_state_init(&weights.cfg, len(prompt) + LFM3_REPACK_PARITY_STEPS)
+	if !testing.expectf(t, state_repacked_err == .None, "repacked state: %v", state_repacked_err) {
+		return
+	}
+	defer lfm3_state_destroy(&state_repacked)
+	cfg := &weights.cfg
+	scratch: cpu.Scratch
+	if !testing.expect_value(t, cpu.scratch_init(&scratch, max(cfg.feed_forward_length, 3*cfg.embedding_length), 1), nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	old_repack, had_repack := os.lookup_env(LFM3_Q4_K_REPACK_ENV, context.temp_allocator)
+	defer forward_test_repack_restore(old_repack, had_repack)
+
+	forward_test_repack_expect_sidecar(t, &weights, weights.layers[0].ffn_gate)
+	forward_test_repack_expect_sidecar(t, &weights, weights.layers[0].ffn_down)
+	vocab := cfg.vocab_size
+	raw_logits := make([]f32, (len(prompt)+LFM3_REPACK_PARITY_STEPS)*vocab)
+	defer delete(raw_logits)
+	repacked_logits := make([]f32, len(prompt)*vocab)
+	defer delete(repacked_logits)
+	forward_test_repack_set(false)
+	lfm3_forward_batch_logits(&weights, &state_raw, &scratch, &pool, prompt, 0, raw_logits)
+	forward_test_repack_set(true)
+	lfm3_forward_batch_logits(&weights, &state_repacked, &scratch, &pool, prompt, 0, repacked_logits)
+	worst_cosine := f64(1)
+	worst_difference := f32(0)
+	for position in 0 ..< len(prompt) {
+		raw := raw_logits[position*vocab:][:vocab]
+		repacked := repacked_logits[position*vocab:][:vocab]
+		cosine := forward_test_cosine(repacked, raw)
+		difference := forward_test_max_abs_diff(repacked, raw)
+		worst_cosine = min(worst_cosine, cosine)
+		worst_difference = max(worst_difference, difference)
+		testing.expectf(t, cosine >= 0.999999, "prompt position %d cosine %.9f", position, cosine)
+		testing.expectf(t, difference < 1e-4, "prompt position %d max_abs_diff %g", position, difference)
+		testing.expect_value(t, forward_test_argmax(repacked), forward_test_argmax(raw))
+	}
+	for step in 0 ..< LFM3_REPACK_PARITY_STEPS {
+		position := len(prompt) + step
+		next := forward_test_argmax(raw_logits[(position-1)*vocab:][:vocab])
+		raw := lfm3_forward_token(&weights, &state_raw, &scratch, &pool, next, position, true)
+		repacked := lfm3_forward_token(&weights, &state_repacked, &scratch, &pool, next, position, true)
+		cosine := forward_test_cosine(repacked, raw)
+		difference := forward_test_max_abs_diff(repacked, raw)
+		worst_cosine = min(worst_cosine, cosine)
+		worst_difference = max(worst_difference, difference)
+		testing.expectf(t, cosine >= 0.999999, "decode position %d cosine %.9f", position, cosine)
+		testing.expectf(t, difference < 1e-4, "decode position %d max_abs_diff %g", position, difference)
+		testing.expect_value(t, forward_test_argmax(repacked), forward_test_argmax(raw))
+		copy(raw_logits[position*vocab:][:vocab], raw)
+	}
+	fmt.printfln("LFM3 Q4_K repack parity over %d prompt + %d decode positions: min cosine %.9f max_abs_diff %g", len(prompt), LFM3_REPACK_PARITY_STEPS, worst_cosine, worst_difference)
+}
+
+@(private)
+forward_test_repack_m1_probe :: proc(t: ^testing.T, w: ^LFM3_Weights, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool, view: Tensor_View, label: string) {
+	if view.dtype != .Q4_K || view.rows%cpu.REPACK_Q4_K_ROWS != 0 || view.cols%quant.QK_K != 0 {
+		return
+	}
+	kernels := Kernels{weights = w, scratch = scratch, pool = pool, count = 1}
+	repacked, ok := lfm3_q4_k_sidecar_open(&kernels, view)
+	if !testing.expect(t, ok, "the M1 probe could not open the sidecar") {
+		return
+	}
+	defer cpu.repacked_q4_k_destroy(&repacked)
+	x := make([]f32, view.cols)
+	defer delete(x)
+	forward_test_fill(x, 881)
+	xq := make([]quant.Block_Q8_K, view.cols/quant.QK_K)
+	defer delete(xq)
+	raw_out := make([]f32, view.rows)
+	defer delete(raw_out)
+	repacked_out := make([]f32, view.rows)
+	defer delete(repacked_out)
+	cpu.mat_vec(raw_out, mat_weight(view), x, scratch, pool)
+	cpu.repack_quantize_rows(x, 1, view.cols, xq, pool)
+	cpu.mat_mul_q4_k_repacked(repacked_out, repacked, xq, 1, pool)
+	difference := forward_test_max_abs_diff(repacked_out, raw_out)
+	testing.expectf(t, difference < 1e-4, "%s M1 max_abs_diff %g", label, difference)
+	raw_best := time.Duration(max(time.Duration))
+	repacked_best := time.Duration(max(time.Duration))
+	for _ in 0 ..< 7 {
+		start := time.tick_now()
+		cpu.mat_vec(raw_out, mat_weight(view), x, scratch, pool)
+		raw_best = min(raw_best, time.tick_since(start))
+		start = time.tick_now()
+		cpu.repack_quantize_rows(x, 1, view.cols, xq, pool)
+		cpu.mat_mul_q4_k_repacked(repacked_out, repacked, xq, 1, pool)
+		repacked_best = min(repacked_best, time.tick_since(start))
+	}
+	fmt.printfln(
+		"LFM3 Q4_K M1 %s %dx%d mat_vec us %.1f repacked (quantize+kernel) us %.1f",
+		label,
+		view.rows,
+		view.cols,
+		time.duration_seconds(raw_best)*1e6,
+		time.duration_seconds(repacked_best)*1e6,
+	)
+}
+
+@(test)
+lfm3_q4_k_repack_real_model_benchmark :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_Q4_K_S_PATH) {
+		return
+	}
+	full := os.get_env(LFM3_REPACK_BENCH_GATE, context.temp_allocator) == "1"
+	pp_count := 2
+	tg_count := 0
+	if full {
+		pp_count = 512
+		tg_count = 128
+	}
+	file, open_err := gguf.open(LFM3_Q4_K_S_PATH, .Mmap)
+	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, weights_err := lfm3_weights_load(file)
+	if !testing.expectf(t, weights_err == .None, "load: %s", lfm3_error_string(weights_err)) {
+		return
+	}
+	defer lfm3_weights_destroy(&weights)
+	state, state_err := lfm3_state_init(&weights.cfg, pp_count+tg_count)
+	if !testing.expectf(t, state_err == .None, "state: %v", state_err) {
+		return
+	}
+	defer lfm3_state_destroy(&state)
+	cfg := &weights.cfg
+	scratch: cpu.Scratch
+	if !testing.expect_value(t, cpu.scratch_init(&scratch, max(cfg.feed_forward_length, 3*cfg.embedding_length), 1), nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	old_repack, had_repack := os.lookup_env(LFM3_Q4_K_REPACK_ENV, context.temp_allocator)
+	defer forward_test_repack_restore(old_repack, had_repack)
+
+	prompt := make([]i32, pp_count)
+	defer delete(prompt)
+	for index in 0 ..< len(prompt) {
+		prompt[index] = LFM3_FORWARD_TEST_IDS[index%len(LFM3_FORWARD_TEST_IDS)]
+	}
+	vocab := cfg.vocab_size
+	baseline_logits := make([]f32, vocab)
+	defer delete(baseline_logits)
+	decode_reference := make([]f32, tg_count*vocab)
+	defer delete(decode_reference)
+	pp_seconds: [2]f64
+	tg_seconds: [2]f64
+	for mode in 0 ..< 2 {
+		forward_test_repack_set(mode == 1)
+		lfm3_state_reset(&state)
+		start := time.tick_now()
+		logits := lfm3_forward_batch(&weights, &state, &scratch, &pool, prompt, 0, true)
+		pp_seconds[mode] = time.duration_seconds(time.tick_since(start))
+		if !testing.expect(t, logits != nil, "the prefill produced logits") {
+			return
+		}
+		if mode == 0 {
+			copy(baseline_logits, logits)
+		} else {
+			cosine := forward_test_cosine(logits, baseline_logits)
+			difference := forward_test_max_abs_diff(logits, baseline_logits)
+			testing.expectf(t, cosine >= 0.999999, "pp%d cosine %.9f", pp_count, cosine)
+			testing.expectf(t, difference < 1e-4, "pp%d max_abs_diff %g", pp_count, difference)
+		}
+		token := forward_test_argmax(baseline_logits)
+		start = time.tick_now()
+		for step in 0 ..< tg_count {
+			logits = lfm3_forward_token(&weights, &state, &scratch, &pool, token, pp_count+step, true)
+			reference := decode_reference[step*vocab:][:vocab]
+			if mode == 0 {
+				copy(reference, logits)
+			} else {
+				cosine := forward_test_cosine(logits, reference)
+				difference := forward_test_max_abs_diff(logits, reference)
+				testing.expectf(t, cosine >= 0.999999, "tg%d step %d cosine %.9f", tg_count, step, cosine)
+				testing.expectf(t, difference < 1e-4, "tg%d step %d max_abs_diff %g", tg_count, step, difference)
+			}
+			token = forward_test_argmax(reference)
+		}
+		tg_seconds[mode] = time.duration_seconds(time.tick_since(start))
+		fmt.printfln("LFM3 Q4_K VmHWM after %s pass %.1f MiB", mode == 0 ? "raw" : "repacked", forward_test_vmhwm_mib())
+	}
+	if full {
+		forward_test_repack_m1_probe(t, &weights, &scratch, &pool, weights.layers[0].ffn_gate, "ffn_gate")
+		forward_test_repack_m1_probe(t, &weights, &scratch, &pool, weights.layers[0].ffn_down, "ffn_down")
+		fmt.printfln("LFM3 Q4_K pp%d tok/s raw %.2f repacked %.2f", pp_count, f64(pp_count)/pp_seconds[0], f64(pp_count)/pp_seconds[1])
+		if tg_count > 0 {
+			fmt.printfln("LFM3 Q4_K tg%d tok/s raw %.2f repacked %.2f", tg_count, f64(tg_count)/tg_seconds[0], f64(tg_count)/tg_seconds[1])
+		}
+	}
+	peak_mib := forward_test_vmhwm_mib()
+	fmt.printfln("LFM3 Q4_K VmHWM Peak RSS %.1f MiB", peak_mib)
+	// AddressSanitizer keeps shadow memory and quarantined blocks resident, so the
+	// 1250 MiB budget only binds on uninstrumented builds.
+	when !(.Address in ODIN_SANITIZER_FLAGS) {
+		testing.expectf(t, peak_mib > 0 && peak_mib <= 1250, "VmHWM Peak RSS %.1f MiB exceeds 1250 MiB", peak_mib)
+	}
 }
 
 // The tokenizer the CLI builds must reproduce llama.cpp's ids for the prompts the
