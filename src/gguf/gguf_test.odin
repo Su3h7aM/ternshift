@@ -863,7 +863,20 @@ test_choose_mode :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_shard_open_advises_random_access :: proc(t: ^testing.T) {
+test_advice_for :: proc(t: ^testing.T) {
+	testing.expect_value(t, advice_for(.Mmap), Access_Advice.Default)
+	testing.expect_value(t, advice_for(.Cold_Fd), Access_Advice.Random)
+	testing.expect_value(t, advice_for(.Auto), Access_Advice.Default)
+
+	// Auto resolves to the mapped mode for shard 0 and small shards, and to the
+	// cold pread mode for the large PLE shard 2. Only that cold shard gets RANDOM.
+	testing.expect_value(t, advice_for(choose_mode(.Auto, 22 << 30, 0)), Access_Advice.Default)
+	testing.expect_value(t, advice_for(choose_mode(.Auto, AUTO_MMAP_LIMIT, 1)), Access_Advice.Default)
+	testing.expect_value(t, advice_for(choose_mode(.Auto, 22 << 30, 2)), Access_Advice.Random)
+}
+
+@(test)
+test_shard_open_access_modes :: proc(t: ^testing.T) {
 	path, path_ok := new_temp_path(t, "ternshift_gguf_advise.gguf")
 	if !path_ok {
 		return
@@ -875,12 +888,6 @@ test_shard_open_advises_random_access :: proc(t: ^testing.T) {
 	defer delete(w.data)
 	if !testing.expectf(t, os.write_entire_file(path, w.data[:]) == nil, "write advise gguf") {
 		return
-	}
-
-	probe, probe_err := os.open(path, {.Read})
-	if testing.expectf(t, probe_err == nil, "open probe: %v", probe_err) {
-		advise_random_access(probe)
-		os.close(probe)
 	}
 
 	cold, cold_err := shard_open(path, .Cold_Fd, 0, context.allocator)

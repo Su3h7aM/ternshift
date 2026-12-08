@@ -19,10 +19,12 @@ returned by `get_string`, `get_string_array`, `tensor_bytes` and the array
 getters borrow the file and die with it.
 
 Access modes
-`.Mmap` maps a shard read-only and lazily (`MADV_RANDOM`, never populated up
-front). `.Cold_Fd` keeps the descriptor only, with no mapping at all, and reads
-through `pread`. `.Auto` maps shard 0 and shards at or below 8 GiB, and opens
-larger shards cold, so a 20 GiB model can be parsed inside a small RAM budget.
+`.Mmap` maps a shard read-only and lazily (no `MAP_POPULATE`, and the kernel's
+default readahead is kept). `.Cold_Fd` keeps the descriptor only, with no
+mapping at all, reads through `pread` and disables readahead
+(`POSIX_FADV_RANDOM`) because those reads are scattered. `.Auto` maps shard 0
+and shards at or below 8 GiB, and opens larger shards cold, so a 20 GiB model
+can be parsed inside a small RAM budget.
 
 Platforms
 Mapped mode requires a POSIX target (`linux`, `darwin`, the BSDs), which is what

@@ -36,6 +36,28 @@ choose_mode :: proc(mode: Open_Mode, size: u64, split_no: u32) -> Open_Mode {
 	return .Cold_Fd
 }
 
+// Access_Advice is the kernel readahead hint a shard's descriptor gets.
+// `.Default` keeps the kernel's sequential readahead, which is what a mapped
+// shard needs: its faults are the only prefetch signal. `.Random` disables it
+// for a cold shard whose payload is pread at scattered tensor offsets.
+Access_Advice :: enum {
+	Default,
+	Random,
+}
+
+// advice_for decides the advice from the resolved open mode. `.Auto` must be
+// narrowed with choose_mode first; it gets the mapped shard's default.
+@(private)
+advice_for :: proc(mode: Open_Mode) -> Access_Advice {
+	switch mode {
+	case .Cold_Fd:
+		return .Random
+	case .Mmap, .Auto:
+		return .Default
+	}
+	return .Default
+}
+
 // shard_open opens `path` and, when the mode calls for it, creates a lazily
 // faulted read-only mapping. No payload page is ever touched here.
 @(private)
@@ -50,7 +72,6 @@ shard_open :: proc(
 	if open_err != nil {
 		return {}, .Open_Failed
 	}
-	advise_random_access(file)
 	size, size_err := os.file_size(file)
 	if size_err != nil || size < 0 {
 		os.close(file)
@@ -67,7 +88,11 @@ shard_open :: proc(
 		size     = u64(size),
 		split_no = split_no,
 	}
-	if choose_mode(mode, shard.size, split_no) == .Mmap {
+	effective := choose_mode(mode, shard.size, split_no)
+	if advice_for(effective) == .Random {
+		advise_random_access(file)
+	}
+	if effective == .Mmap {
 		mapped, map_err := map_read_only(file, shard.size)
 		if map_err != .None && mode != .Auto {
 			shard_destroy(&shard, allocator)

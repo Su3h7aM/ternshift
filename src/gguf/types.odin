@@ -56,10 +56,11 @@ Error :: enum {
 
 // Open_Mode selects how tensor payloads are reached.
 //
-// `.Mmap` maps the shard read-only and faults pages in on demand; `.Cold_Fd`
-// keeps the file descriptor only, so not one byte of virtual mapping is created
-// and every read goes through `pread`. `.Auto` maps shards at or below
-// `AUTO_MMAP_LIMIT` and shard 0, and opens everything else cold.
+// `.Mmap` maps the shard read-only and faults pages in on demand, keeping the
+// kernel's sequential readahead; `.Cold_Fd` keeps the file descriptor only, so
+// not one byte of virtual mapping is created, every read goes through `pread`,
+// and readahead is disabled. `.Auto` maps shards at or below `AUTO_MMAP_LIMIT`
+// and shard 0, and opens everything else cold.
 Open_Mode :: enum {
 	Auto,
 	Mmap,
