@@ -1,0 +1,505 @@
+package model
+
+import "core:mem"
+
+// NGRAM_MIN_ORDER and NGRAM_MAX_ORDER bound the suffix lengths the drafter
+// matches. Longer suffixes are tried first because they predict better.
+NGRAM_MIN_ORDER :: 2
+NGRAM_MAX_ORDER :: 4
+
+// NGRAM_MIN_WINDOW is the smallest history `ngram_drafter_init` accepts. It
+// must comfortably hold the longest suffix plus a few continuation tokens.
+NGRAM_MIN_WINDOW :: 8
+
+// Ngram_Slot is one open-addressed entry of the n-gram index. `last` is the
+// absolute index right after the most recent occurrence of the gram and `prev`
+// the index right after the occurrence before it. Zero marks an empty slot:
+// every indexed gram ends at index two or later, so no real occurrence is zero.
+Ngram_Slot :: struct {
+	hash: u64,
+	last: int,
+	prev: int,
+}
+
+// Ngram_Drafter is a prompt-lookup drafter. It keeps the last `max_tokens`
+// tokens of the prompt and the committed generation in a ring, and an
+// open-addressed table that maps every order 2..4 suffix to its most recent
+// earlier occurrence. Drafting copies the tokens that followed that occurrence,
+// so the drafter needs no model weights and no per-step heap allocation.
+//
+// Indexing is bounded: slots of evicted tokens are never deleted one by one.
+// When the table reaches half its size the whole index is rebuilt from the
+// live window, which keeps the cost amortised O(1) per ingested token.
+//
+// Drafts are guesses. Lossless decoding comes from the verifiers below, which
+// check every drafted token against the target model.
+Ngram_Drafter :: struct {
+	allocator:  mem.Allocator,
+	history:    []i32,
+	slots:      []Ngram_Slot,
+	max_draft:  int,
+	// total counts every token ever ingested, so absolute indices stay valid
+	// across ring wraps. The live window is the last len(history) of them.
+	total:      int,
+	used_slots: int,
+	slot_limit: int,
+}
+
+// ngram_drafter_init allocates the ring and the index for a window of
+// `max_tokens` tokens and drafts of up to `max_draft` tokens. The table is
+// sized to eight slots per window token, rounded up to a power of two, so
+// memory is about 24 bytes per slot. It returns false for an invalid size or
+// when allocation fails. Call `ngram_drafter_destroy` on success.
+ngram_drafter_init :: proc(
+	d: ^Ngram_Drafter,
+	max_tokens: int,
+	max_draft: int = 4,
+	allocator := context.allocator,
+) -> bool {
+	ensure(d != nil, "drafter must not be nil")
+	if max_tokens < NGRAM_MIN_WINDOW || max_draft < 1 {
+		return false
+	}
+	table_len := 64
+	for table_len < 8 * max_tokens {
+		table_len <<= 1
+	}
+	history, history_err := make([]i32, max_tokens, allocator)
+	if history_err != nil {
+		return false
+	}
+	slots, slots_err := make([]Ngram_Slot, table_len, allocator)
+	if slots_err != nil {
+		delete(history, allocator)
+		return false
+	}
+	d^ = {
+		allocator  = allocator,
+		history    = history,
+		slots      = slots,
+		max_draft  = max_draft,
+		slot_limit = table_len / 2,
+	}
+	return true
+}
+
+// ngram_drafter_destroy releases the ring and the index. A zero drafter, and a
+// second call, are no-ops.
+ngram_drafter_destroy :: proc(d: ^Ngram_Drafter) {
+	if d == nil {
+		return
+	}
+	if len(d.history) > 0 {
+		delete(d.history, d.allocator)
+	}
+	if len(d.slots) > 0 {
+		delete(d.slots, d.allocator)
+	}
+	d^ = {}
+}
+
+// ngram_drafter_reset forgets every token but keeps the allocations, so the
+// drafter can serve a new prompt.
+ngram_drafter_reset :: proc(d: ^Ngram_Drafter) {
+	ensure(d != nil, "drafter must not be nil")
+	d.total = 0
+	d.used_slots = 0
+	mem.zero_slice(d.slots)
+}
+
+// ngram_drafter_ingest appends prompt or committed tokens and indexes every
+// order 2..4 suffix they complete. Each token costs O(1) hashing work, and
+// nothing is allocated. Old tokens fall out of the window as the ring wraps.
+ngram_drafter_ingest :: proc(d: ^Ngram_Drafter, tokens: []i32) {
+	ensure(d != nil, "drafter must not be nil")
+	ensure(len(d.history) > 0, "drafter must be initialised before ingest")
+	grams_per_token := NGRAM_MAX_ORDER - NGRAM_MIN_ORDER + 1
+	for token in tokens {
+		d.history[d.total % len(d.history)] = token
+		d.total += 1
+		if d.used_slots + grams_per_token > d.slot_limit {
+			// The rebuild walks the whole live window, including this token.
+			ngram_drafter_rebuild(d)
+			continue
+		}
+		for order in NGRAM_MIN_ORDER ..= NGRAM_MAX_ORDER {
+			if d.total >= order {
+				ngram_insert(d, order, d.total)
+			}
+		}
+	}
+}
+
+// ngram_drafter_draft proposes up to `min(len(out_draft), max_draft)` tokens
+// that are likely to come next. It tries suffixes of length 4, 3 and 2 and
+// uses the most recent earlier occurrence of the first one that matches. The
+// returned count is 0 when no suffix has an earlier match, and then the caller
+// should decode one token as usual (M=1).
+//
+// The copy may run past the end of the known history. Then it repeats the
+// tokens it has just drafted, which handles periodic text well.
+ngram_drafter_draft :: proc(d: ^Ngram_Drafter, out_draft: []i32) -> int {
+	ensure(d != nil, "drafter must not be nil")
+	if d.total < NGRAM_MIN_ORDER || len(out_draft) == 0 {
+		return 0
+	}
+	want := min(len(out_draft), d.max_draft)
+	for order := NGRAM_MAX_ORDER; order >= NGRAM_MIN_ORDER; order -= 1 {
+		if d.total < order {
+			continue
+		}
+		start := ngram_find_previous(d, order)
+		if start == 0 {
+			continue
+		}
+		return ngram_copy_continuation(d, start, out_draft[:want])
+	}
+	return 0
+}
+
+// ngram_insert records that the gram of `order` ending at `end` occurred there.
+// A gram that is already indexed keeps its slot, and its previous `last`
+// moves to `prev`.
+@(private)
+ngram_insert :: proc(d: ^Ngram_Drafter, order, end: int) {
+	hash := ngram_hash_at(d, end, order)
+	mask := len(d.slots) - 1
+	index := int(hash & u64(mask))
+	for {
+		slot := &d.slots[index]
+		if slot.last == 0 {
+			slot.hash = hash
+			slot.last = end
+			slot.prev = 0
+			d.used_slots += 1
+			return
+		}
+		if slot.hash == hash {
+			slot.prev = slot.last
+			slot.last = end
+			return
+		}
+		index = (index + 1) & mask
+	}
+}
+
+// ngram_drafter_rebuild clears the index and re-indexes the live window. It
+// runs only when the table is half full, which evicted entries cause.
+@(private)
+ngram_drafter_rebuild :: proc(d: ^Ngram_Drafter) {
+	mem.zero_slice(d.slots)
+	d.used_slots = 0
+	window_start := max(0, d.total - len(d.history))
+	for end in window_start + 1 ..= d.total {
+		for order in NGRAM_MIN_ORDER ..= NGRAM_MAX_ORDER {
+			if end - order >= window_start {
+				ngram_insert(d, order, end)
+			}
+		}
+	}
+}
+
+// ngram_find_previous returns the index right after the most recent earlier
+// occurrence of the current suffix of length `order`, or 0 when there is none
+// in the window. The suffix itself is the newest entry, so `prev` is used.
+@(private)
+ngram_find_previous :: proc(d: ^Ngram_Drafter, order: int) -> int {
+	total := d.total
+	window_start := max(0, total - len(d.history))
+	hash := ngram_hash_at(d, total, order)
+	mask := len(d.slots) - 1
+	index := int(hash & u64(mask))
+	for {
+		slot := d.slots[index]
+		if slot.last == 0 {
+			return 0
+		}
+		if slot.hash == hash {
+			previous := slot.last
+			if previous >= total {
+				previous = slot.prev
+			}
+			// A hash match is not proof, and an old entry may point at a
+			// slot the ring has reused. Both cases compare the actual tokens.
+			if previous == 0 || previous - order < window_start {
+				return 0
+			}
+			if !ngram_grams_equal(d, previous, total, order) {
+				return 0
+			}
+			return previous
+		}
+		index = (index + 1) & mask
+	}
+}
+
+// ngram_copy_continuation fills `out` with the tokens that follow `start` and
+// returns len(out). Positions past the known history read the draft itself.
+@(private)
+ngram_copy_continuation :: proc(d: ^Ngram_Drafter, start: int, out: []i32) -> int {
+	total := d.total
+	capacity := len(d.history)
+	for j in 0 ..< len(out) {
+		source := start + j
+		if source < total {
+			out[j] = d.history[source % capacity]
+		} else {
+			// source - total is below j, so that entry is already written.
+			out[j] = out[source - total]
+		}
+	}
+	return len(out)
+}
+
+// ngram_grams_equal reports whether the `order` tokens ending at `left_end` equal
+// those ending at `right_end`. Both ends must lie in the live window.
+@(private)
+ngram_grams_equal :: proc(d: ^Ngram_Drafter, left_end, right_end, order: int) -> bool {
+	capacity := len(d.history)
+	for i in 0 ..< order {
+		left := d.history[(left_end - order + i) % capacity]
+		right := d.history[(right_end - order + i) % capacity]
+		if left != right {
+			return false
+		}
+	}
+	return true
+}
+
+// ngram_hash_at hashes the `order` tokens ending at `end` and finishes with an
+// avalanche step, so the low bits used for slot selection are well mixed.
+@(private)
+ngram_hash_at :: proc(d: ^Ngram_Drafter, end, order: int) -> u64 {
+	capacity := len(d.history)
+	hash := u64(0x9E37_79B9_7F4A_7C15) ~ u64(order)
+	for i in 0 ..< order {
+		token := u64(u32(d.history[(end - order + i) % capacity]))
+		hash = (hash ~ token) * 0x0000_0100_0000_01B3
+	}
+	hash ~= hash >> 32
+	hash *= 0xD6E8_FEB8_6659_FD93
+	hash ~= hash >> 32
+	return hash
+}
+
+// Spec_Verify_Result says what one speculative step commits.
+//
+//   - `accepted_count` drafted tokens matched the target and are kept.
+//   - `bonus_token` is the target's own token after the accepted prefix. It is
+//     always committed, so every step makes progress even with zero drafts.
+//   - `committed_len` is accepted_count + 1, the number of new tokens.
+//   - `rollback_snapshot_index` is accepted_count. The verify pass consumed the
+//     last committed token and then the drafts, and state snapshot k holds the
+//     state after the first k drafts. Committing snapshot k keeps exactly the
+//     accepted tokens. The bonus token is fed in as the next step's input.
+Spec_Verify_Result :: struct {
+	accepted_count:           int,
+	bonus_token:              i32,
+	committed_len:            int,
+	rollback_snapshot_index:  int,
+}
+
+// spec_verify_greedy checks drafts against the target's argmax and is exactly
+// greedy decoding. `target_argmax[i]` is the target's choice after the first i
+// draft tokens, so it has one more entry than `draft_tokens`. The first
+// disagreement ends the accepted prefix, and its target token becomes the bonus.
+spec_verify_greedy :: proc(draft_tokens: []i32, target_argmax: []i32) -> Spec_Verify_Result {
+	ensure(
+		len(target_argmax) == len(draft_tokens) + 1,
+		"target_argmax must hold one prediction per draft token plus the bonus position",
+	)
+	accepted := 0
+	for token, i in draft_tokens {
+		if target_argmax[i] != token {
+			break
+		}
+		accepted += 1
+	}
+	return spec_result(accepted, target_argmax[accepted])
+}
+
+// spec_verify_sampled is Leviathan et al. lossless speculative sampling. For
+// each draft token d_i it accepts with probability min(1, p_i(d_i) / q_i(d_i)).
+// On rejection it draws the bonus from the residual distribution
+// max(0, p_i - q_i) normalised, which keeps the output distribution exact. When
+// every draft is accepted the bonus is drawn from the target row after the
+// last draft.
+//
+//   - `draft_tokens` has m entries.
+//   - `draft_probs` is nil for a deterministic draft, which is one-hot on the
+//     drafted token. Otherwise it holds m rows of the vocabulary size.
+//   - `target_probs` holds m+1 rows of the vocabulary size. Rows must be the
+//     temperature-scaled distributions the target samples from. They need not
+//     sum to one, but each must carry mass.
+//
+// Random draws come from `sampler`'s splitmix64 stream, so a seed reproduces
+// the same accept and reject sequence. Nothing is allocated.
+spec_verify_sampled :: proc(
+	sampler: ^Sampler,
+	draft_tokens: []i32,
+	draft_probs: []f32,
+	target_probs: []f32,
+) -> Spec_Verify_Result {
+	ensure(sampler != nil, "sampler must not be nil")
+	rows := len(draft_tokens) + 1
+	ensure(
+		len(target_probs) > 0 && len(target_probs) % rows == 0,
+		"target_probs must hold one row per draft token plus the bonus row",
+	)
+	vocab := len(target_probs) / rows
+	has_proposal := draft_probs != nil
+	ensure(
+		!has_proposal || len(draft_probs) == len(draft_tokens) * vocab,
+		"draft_probs must hold one vocabulary row per draft token",
+	)
+
+	for token, i in draft_tokens {
+		ensure(token >= 0 && int(token) < vocab, "draft token lies outside the target vocabulary")
+		target := target_probs[i * vocab:(i + 1) * vocab]
+		proposal: []f32
+		if has_proposal {
+			proposal = draft_probs[i * vocab:(i + 1) * vocab]
+		}
+		p := f64(target[token])
+		q := spec_proposal_at(proposal, token, int(token))
+		if spec_next_uniform(sampler) < spec_accept_probability(p, q) {
+			continue
+		}
+		bonus := spec_sample_residual(sampler, target, proposal, token)
+		return spec_result(i, bonus)
+	}
+
+	bonus_row := target_probs[len(draft_tokens) * vocab:]
+	bonus := spec_sample_residual(sampler, bonus_row, nil, -1)
+	return spec_result(len(draft_tokens), bonus)
+}
+
+// Spec_Stats tracks acceptance over a run. Feed it with `spec_stats_record`.
+Spec_Stats :: struct {
+	steps:              int,
+	drafted:            int,
+	accepted:           int,
+	committed:          int,
+	acceptance_rate:    f64,
+	avg_tokens_per_step: f64,
+}
+
+// spec_stats_record adds one verified step, where `draft_len` tokens were
+// proposed, and refreshes the two derived rates.
+spec_stats_record :: proc(stats: ^Spec_Stats, draft_len: int, result: Spec_Verify_Result) {
+	ensure(stats != nil, "stats must not be nil")
+	stats.steps += 1
+	stats.drafted += draft_len
+	stats.accepted += result.accepted_count
+	stats.committed += result.committed_len
+	stats.acceptance_rate = 0
+	if stats.drafted > 0 {
+		stats.acceptance_rate = f64(stats.accepted) / f64(stats.drafted)
+	}
+	stats.avg_tokens_per_step = 0
+	if stats.steps > 0 {
+		stats.avg_tokens_per_step = f64(stats.committed) / f64(stats.steps)
+	}
+}
+
+// spec_result builds the verify result for an accepted prefix and its bonus.
+@(private)
+spec_result :: proc(accepted: int, bonus: i32) -> Spec_Verify_Result {
+	return {
+		accepted_count          = accepted,
+		bonus_token             = bonus,
+		committed_len           = accepted + 1,
+		rollback_snapshot_index = accepted,
+	}
+}
+
+// spec_proposal_at returns the draft probability of token `index`. A nil
+// proposal is a deterministic draft on `token`, so it is one-hot there. A
+// negative `token` with a nil proposal means there is no draft, which has zero
+// mass everywhere.
+@(private)
+spec_proposal_at :: proc(proposal: []f32, token: i32, index: int) -> f64 {
+	if proposal != nil {
+		return f64(proposal[index])
+	}
+	if i32(index) == token {
+		return 1
+	}
+	return 0
+}
+
+// spec_accept_probability is min(1, p / q). A token the draft could not have
+// proposed (q <= 0) is accepted whenever the target gives it mass.
+@(private)
+spec_accept_probability :: proc(p, q: f64) -> f64 {
+	if q <= 0 {
+		if p > 0 {
+			return 1
+		}
+		return 0
+	}
+	return min(1, p / q)
+}
+
+// spec_sample_residual draws one token from the residual max(0, p - q)
+// normalised, or from p itself when the residual is empty. A nil proposal with
+// token -1 is a plain draw from `target`.
+@(private)
+spec_sample_residual :: proc(sampler: ^Sampler, target, proposal: []f32, token: i32) -> i32 {
+	residual := true
+	total := spec_row_mass(target, proposal, token, residual)
+	if total <= 0 {
+		residual = false
+		total = spec_row_mass(target, proposal, token, residual)
+	}
+	ensure(total > 0, "target distribution must carry probability mass")
+
+	draw := spec_next_uniform(sampler) * total
+	mass: f64 = 0
+	last := 0
+	for p, index in target {
+		weight := spec_weight(p, proposal, token, index, residual)
+		if weight <= 0 {
+			continue
+		}
+		last = index
+		mass += weight
+		if draw < mass {
+			return i32(index)
+		}
+	}
+	return i32(last)
+}
+
+// spec_row_mass sums the weights of one row, with or without the residual.
+@(private)
+spec_row_mass :: proc(target, proposal: []f32, token: i32, residual: bool) -> f64 {
+	total: f64 = 0
+	for p, index in target {
+		total += spec_weight(p, proposal, token, index, residual)
+	}
+	return total
+}
+
+// spec_weight is max(0, p - q) for the residual, or max(0, p) otherwise.
+@(private)
+spec_weight :: proc(p: f32, proposal: []f32, token: i32, index: int, residual: bool) -> f64 {
+	mass := max(f64(p), 0)
+	if !residual {
+		return mass
+	}
+	return max(mass - spec_proposal_at(proposal, token, index), 0)
+}
+
+// spec_next_uniform advances the sampler's splitmix64 stream exactly as
+// `sample` does in sampler.odin, so verification and sampling share one
+// seeded sequence. It maps the word onto [0, 1) with 53 bits.
+@(private)
+spec_next_uniform :: proc(sampler: ^Sampler) -> f64 {
+	sampler.rng += 0x9E37_79B9_7F4A_7C15
+	z := sampler.rng
+	z = (z ~ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+	z = (z ~ (z >> 27)) * 0x94D0_49BB_1331_11EB
+	z = z ~ (z >> 31)
+	return f64(z >> 11) * (1.0 / 9007199254740992.0)
+}
