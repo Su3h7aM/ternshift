@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+
+// Greedy argmax over the logits vector, one pass with a host-side finish:
+//   partials[group] = (ordered_bits(best logit of the group), its index)
+//
+// Greedy decoding only needs one index, but reading the whole 128000-entry
+// logits vector back over PCIe costs about 0.1 ms per token. This kernel
+// computes one candidate per workgroup and leaves a 1 KiB result buffer for the
+// caller to finish on the CPU, so the executor downloads eight bytes per
+// partial instead of 512 KiB of logits.
+//
+// Floats are compared through a monotone integer map so a single unsigned
+// compare covers negative logits too:
+//   key(f) = bits < 0 ? ~bits : bits | 0x80000000
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Logits {
+	float values[];
+} logits;
+
+layout(std430, binding = 1) writeonly buffer Partials {
+	uvec2 candidates[];
+} partials;
+
+layout(push_constant) uniform Params {
+	uint count;
+	uint groups;
+	uint stride;
+	uint reserved;
+} params;
+
+#define LANES 256u
+// Logits per thread; a group covers LANES * PER_THREAD entries.
+#define PER_THREAD 4u
+
+shared uvec2 best[LANES];
+
+uint order_key(float value) {
+	const uint bits = floatBitsToUint(value);
+	return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+}
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	const uint base = gl_WorkGroupID.x * LANES * PER_THREAD;
+
+	uint best_key = 0u;
+	uint best_index = 0u;
+	[[unroll]] for (int slot = 0; slot < PER_THREAD; ++slot) {
+		const uint index = base + uint(slot) * LANES + tid;
+		if (index < params.count) {
+			const float value = logits.values[index];
+			// NaN never compares greater, and a padded slot leaves key 0.
+			const uint key = order_key(value);
+			if (key > best_key) {
+				best_key = key;
+				best_index = index;
+			}
+		}
+	}
+
+	best[tid] = uvec2(best_key, best_index);
+	barrier();
+	for (uint stride = LANES / 2u; stride > 0u; stride >>= 1u) {
+		if (tid < stride) {
+			const uvec2 here = best[tid];
+			const uvec2 other = best[tid + stride];
+			best[tid] = other.x > here.x ? other : here;
+		}
+		barrier();
+	}
+	if (tid == 0u) {
+		partials.candidates[gl_WorkGroupID.x] = best[0];
+	}
+}

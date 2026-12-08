@@ -1,26 +1,44 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : enable
 
-// Tiled Q4_K matrix-matrix product for Wave64 GCN (Polaris10):
+// LDS-tiled Q4_K matrix-matrix product for Wave64 GCN (Polaris10):
 //   Y[t, n] = sum_k X[t, k] * W[n, k]^T
 //
-// Prefill re-reads every weight row once per token if it runs the GEMV path, so
-// this kernel keeps a weight block in flight for a whole tile of tokens: lane
-// `l` owns weight row `64 * WorkGroupID.x + l` and holds TOKENS_PER_TILE
-// accumulators for that row. Each superblock is dequantized once and multiplied
-// against every token in the tile.
+// One workgroup owns a TILE_ROWS x TILE_TOKENS output tile (128 weight rows x 64
+// tokens) and walks k in slices of BK = 32 elements. Each slice dequantizes the
+// weight block once into shared memory and every token of the tile multiplies
+// against it, so the weight decode cost is amortized over 64 tokens instead of
+// one.
 //
-// Every lane reads the same activation vector for a given unit (all lanes walk
-// the same k order), so the activation stream is a wave-uniform load: one
-// transaction per wave instead of one per lane.
+// The workgroup is 256 invocations (four waves). That matters on GCN4: the CU
+// has 64 KiB of LDS, so a 64-invocation workgroup holding two full tiles leaves
+// the CU with barely one resident wave and no way to hide shared-memory or
+// global latency. Four waves per workgroup share one pair of tiles and fit two
+// workgroups per CU.
 //
-// The tile has no tail path: callers allocate X and Y with TOKENS_PER_TILE - 1
-// rows of slack past the live tokens, so the shader always processes a full
-// tile and rows past `n_tokens` write into padding.
+// Register tiling: each lane accumulates an 8 x 4 tile (8 weight rows x 4
+// tokens), so 256 lanes cover 128 x 64 outputs and the inner loop is pure `fma`.
+// `tid & 15` selects the weight-row group and `tid >> 4` the token group; with a
+// 34-dword shared stride the sixteen row groups land on sixteen disjoint two-bank
+// windows, so no shared access conflicts, and the lanes that share one row get a
+// broadcast.
 //
-// Layout and arithmetic mirror gemv_q4_k.comp exactly, one superblock at a time.
+// The staging is software-pipelined: slice `s + 1`'s weight header, quantized
+// words and activations are fetched into registers right after slice `s`'s tile
+// is published, so their memory latency is covered by slice `s`'s FMA block.
+//
+// The tile has no tail path: callers allocate X and Y with TILE_TOKENS - 1 rows
+// of slack past the live tokens, so the shader always processes a full tile.
+// Rows and tokens past the live range are clamped (weights) or zeroed
+// (activations), and their stores are skipped.
+//
+// Slice geometry mirrors gemv_q4_k.comp: slice `s` dequantizes superblock
+// `s >> 3`, one 16-element half of it, so the shared tile of one slice holds
+// elements `base .. base+15` in slots 0..7 and `base+32 .. base+47` in slots
+// 8..15 (vec2 units). Both the weight and the activation staging use those same
+// slots.
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Weights {
 	uvec4 vectors[];
@@ -42,7 +60,16 @@ layout(push_constant) uniform Params {
 } params;
 
 #define Q4K_BLOCK_VECTORS 9u
-#define TOKENS_PER_TILE 8
+#define Q4K_BLOCK_ELEMS 256u
+#define TILE_ROWS 128u
+#define TILE_TOKENS 64u
+#define BK 32u
+// 34 dwords per row: two dwords of data per vec2 slot plus one slot of pad, so
+// the sixteen row groups of the workgroup hit sixteen disjoint two-bank windows.
+#define ROW_SLOTS 17u
+
+shared vec2 tile_w[TILE_ROWS * ROW_SLOTS];
+shared vec2 tile_x[TILE_TOKENS * ROW_SLOTS];
 
 // Two neighbouring 6-bit fields of the 12 packed scale bytes as one u16.
 uint scale_pair(uvec3 scales, uint index) {
@@ -50,101 +77,176 @@ uint scale_pair(uvec3 scales, uint index) {
 	return (word >> ((index & 3u) * 8u)) & 0xffffu;
 }
 
-// Folds four elements from each nibble plane of `bits` into `accumulator`.
-#define Q4K_DOT(bits, xlow, xhigh, accumulator)                             \
-	{                                                                       \
-		const uint packed = (bits);                                         \
-		const uint low = packed & 0x0f0f0f0fu;                              \
-		const uint high = (packed >> 4u) & 0x0f0f0f0fu;                     \
-		const vec4 q_low = vec4(float(low & 0xffu),                         \
-			float((low >> 8u) & 0xffu), float((low >> 16u) & 0xffu),        \
-			float(low >> 24u));                                             \
-		const vec4 q_high = vec4(float(high & 0xffu),                       \
-			float((high >> 8u) & 0xffu), float((high >> 16u) & 0xffu),      \
-			float(high >> 24u));                                            \
-		(accumulator) = fma(fma(vec4(scale_low), q_low, vec4(nbias_low)),   \
-			xlow, (accumulator));                                           \
-		(accumulator) = fma(fma(vec4(scale_high), q_high, vec4(nbias_high)), \
-			xhigh, (accumulator));                                          \
-	}
+// Four bytes of `packed` as four floats after masking to the low nibble plane.
+vec4 unpack_nibbles(uint packed) {
+	return vec4(float(packed & 0xffu), float((packed >> 8u) & 0xffu),
+		float((packed >> 16u) & 0xffu), float(packed >> 24u));
+}
+
+// Elements of slice `slice` start at block*256 + chunk*64 + 16*sub.
+uint slice_xbase(uint slice) {
+	const uint vec_in_block = slice & 7u;
+	return (slice >> 3u) * 64u + (vec_in_block >> 1u) * 16u + (vec_in_block & 1u) * 4u;
+}
 
 void main() {
-	const uint lane = gl_LocalInvocationID.x;
-	const uint row = gl_WorkGroupID.x * 64u + lane;
-	const uint first_token = gl_WorkGroupID.y * TOKENS_PER_TILE;
+	const uint tid = gl_LocalInvocationID.x;
+	const uint row_group = tid & 15u;
+	const uint token_group = tid >> 4u;
+	const uint row_base = gl_WorkGroupID.x * TILE_ROWS;
+	const uint token_base = gl_WorkGroupID.y * TILE_TOKENS;
 
-	// A row past the end still runs (the tile is uniform) but only reads and
-	// writes the last real row, and never stores.
-	const uint row_index = min(row, params.n - 1u);
+	const uint blocks_per_row = params.k / Q4K_BLOCK_ELEMS;
 	const uint units_per_row = params.k >> 5u;
-	const uint blocks_per_row = params.k >> 8u;
 	const uint token_stride = params.k >> 2u;
-	const uint row_block = row_index * blocks_per_row;
 
-	// One vec4 per token: the four components are four independent partial
-	// sums, exactly like the GEMV accumulator.
-	vec4 acc[TOKENS_PER_TILE];
-	[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
-		acc[t] = vec4(0.0);
+	// Weight staging: one row per thread, guarded so a partial tile never reads
+	// past the last live row.
+	const bool stages_weight = tid < TILE_ROWS;
+	const uint weight_row = min(row_base + tid, params.n - 1u);
+	const uint row_block = weight_row * blocks_per_row;
+
+	// Activation staging: four threads per token row, two vec4 each. Consecutive
+	// threads cover one token row, so each wave instruction touches 16 cache
+	// lines instead of 64.
+	const uint stage_token = token_base + (tid >> 2u);
+	const uint stage_quarter = tid & 3u;
+	const uint stage_upper = stage_quarter >> 1u;
+	const bool stage_token_live = stage_token < params.n_tokens;
+
+	float acc[8][4];
+	[[unroll]] for (int i = 0; i < 8; ++i) {
+		[[unroll]] for (int j = 0; j < 4; ++j) {
+			acc[i][j] = 0.0;
+		}
 	}
 
-	for (uint unit = 0u; unit < units_per_row; ++unit) {
-		const uint block = unit >> 3u;
-		const uint vec_in_block = unit & 7u;
-		const uint chunk = vec_in_block >> 1u;
-		const uint group = chunk * 2u;
-		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
-		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+	// Prefetch registers for the next slice, filled once per iteration.
+	uvec4 w_header = uvec4(0u);
+	uvec4 w_qs = uvec4(0u);
+	vec4 x_a = vec4(0.0);
+	vec4 x_b = vec4(0.0);
 
-		const uvec4 header = weight_data.vectors[(row_block + block) * Q4K_BLOCK_VECTORS];
-		const uvec4 qs = weight_data.vectors[(row_block + block) * Q4K_BLOCK_VECTORS + 1u + vec_in_block];
-		const vec2 dm = unpackHalf2x16(header.x);
-
-		const uint base = group;
-		const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? base : base + 4u);
-		const uint min_pair = scale_pair(header.yzw, base + 4u);
-		uint sc_low;
-		uint sc_high;
-		uint mn_low;
-		uint mn_high;
-		if (chunk < 2u) {
-			sc_low = low_pair & 0x3fu;
-			sc_high = (low_pair >> 8u) & 0x3fu;
-			mn_low = min_pair & 0x3fu;
-			mn_high = (min_pair >> 8u) & 0x3fu;
-		} else {
-			const uint scale_top = scale_pair(header.yzw, base - 4u);
-			const uint min_top = scale_pair(header.yzw, base);
-			sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
-			sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
-			mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
-			mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+	// Slice 0 prefetch.
+	{
+		const uint base_word = (row_block + 0u) * Q4K_BLOCK_VECTORS;
+		if (stages_weight) {
+			w_header = weight_data.vectors[base_word];
+			w_qs = weight_data.vectors[base_word + 1u];
 		}
+		const uint src = stage_token * token_stride + slice_xbase(0u)
+			+ stage_upper * 8u + (stage_quarter & 1u) * 2u;
+		if (stage_token_live) {
+			x_a = activations.values[src];
+			x_b = activations.values[src + 1u];
+		}
+	}
 
-		const float scale_low = dm.x * float(sc_low);
-		const float scale_high = dm.x * float(sc_high);
-		const float nbias_low = -(dm.y * float(mn_low));
-		const float nbias_high = -(dm.y * float(mn_high));
+	for (uint slice = 0u; slice < units_per_row; ++slice) {
+		barrier();
 
-		[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
-			const uint xrow = (first_token + uint(t)) * token_stride + xbase;
-			vec4 x_low[4];
-			vec4 x_high[4];
-			[[unroll]] for (int d = 0; d < 4; ++d) {
-				x_low[d] = activations.values[xrow + uint(d)];
-				x_high[d] = activations.values[xrow + 8u + uint(d)];
+		// --- publish the prefetched slice ---
+		if (stages_weight) {
+			const uint chunk = (slice & 7u) >> 1u;
+			const uint group = chunk * 2u;
+			const vec2 dm = unpackHalf2x16(w_header.x);
+
+			const uint low_pair = scale_pair(w_header.yzw, (chunk < 2u) ? group : group + 4u);
+			const uint min_pair = scale_pair(w_header.yzw, group + 4u);
+			uint sc_low;
+			uint sc_high;
+			uint mn_low;
+			uint mn_high;
+			if (chunk < 2u) {
+				sc_low = low_pair & 0x3fu;
+				sc_high = (low_pair >> 8u) & 0x3fu;
+				mn_low = min_pair & 0x3fu;
+				mn_high = (min_pair >> 8u) & 0x3fu;
+			} else {
+				const uint scale_top = scale_pair(w_header.yzw, group - 4u);
+				const uint min_top = scale_pair(w_header.yzw, group);
+				sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+				sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+				mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+				mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
 			}
-			Q4K_DOT(qs.x, x_low[0], x_high[0], acc[t])
-			Q4K_DOT(qs.y, x_low[1], x_high[1], acc[t])
-			Q4K_DOT(qs.z, x_low[2], x_high[2], acc[t])
-			Q4K_DOT(qs.w, x_low[3], x_high[3], acc[t])
+
+			const vec4 scale_low4 = vec4(dm.x * float(sc_low));
+			const vec4 scale_high4 = vec4(dm.x * float(sc_high));
+			const vec4 nbias_low4 = vec4(-(dm.y * float(mn_low)));
+			const vec4 nbias_high4 = vec4(-(dm.y * float(mn_high)));
+
+			const uint slot = tid * ROW_SLOTS;
+			const uint packed[4] = uint[4](w_qs.x, w_qs.y, w_qs.z, w_qs.w);
+			[[unroll]] for (int d = 0; d < 4; ++d) {
+				const uint word = packed[d];
+				const vec4 low = fma(scale_low4,
+					unpack_nibbles(word & 0x0f0f0f0fu), nbias_low4);
+				const vec4 high = fma(scale_high4,
+					unpack_nibbles((word >> 4u) & 0x0f0f0f0fu), nbias_high4);
+				tile_w[slot + uint(d) * 2u] = low.xy;
+				tile_w[slot + uint(d) * 2u + 1u] = low.zw;
+				tile_w[slot + 8u + uint(d) * 2u] = high.xy;
+				tile_w[slot + 8u + uint(d) * 2u + 1u] = high.zw;
+			}
+		}
+
+		{
+			const uint slot = stage_token * ROW_SLOTS + stage_quarter * 4u;
+			tile_x[slot] = x_a.xy;
+			tile_x[slot + 1u] = x_a.zw;
+			tile_x[slot + 2u] = x_b.xy;
+			tile_x[slot + 3u] = x_b.zw;
+		}
+
+		// --- issue the next slice's loads; their latency hides under the FMA ---
+		const uint next = slice + 1u;
+		if (next < units_per_row) {
+			if (stages_weight) {
+				const uint base_word = (row_block + (next >> 3u)) * Q4K_BLOCK_VECTORS;
+				w_header = weight_data.vectors[base_word];
+				w_qs = weight_data.vectors[base_word + 1u + (next & 7u)];
+			}
+			const uint src = stage_token * token_stride + slice_xbase(next)
+				+ stage_upper * 8u + (stage_quarter & 1u) * 2u;
+			if (stage_token_live) {
+				x_a = activations.values[src];
+				x_b = activations.values[src + 1u];
+			}
+		}
+
+		barrier();
+
+		// --- 8 rows x 4 tokens register tile over the 32-element slice ---
+		[[unroll]] for (int kstep = 0; kstep < 16; ++kstep) {
+			vec2 w[8];
+			vec2 x[4];
+			[[unroll]] for (int i = 0; i < 8; ++i) {
+				w[i] = tile_w[(row_group + uint(i) * 16u) * ROW_SLOTS + uint(kstep)];
+			}
+			[[unroll]] for (int j = 0; j < 4; ++j) {
+				x[j] = tile_x[(token_group + uint(j) * 16u) * ROW_SLOTS + uint(kstep)];
+			}
+			[[unroll]] for (int i = 0; i < 8; ++i) {
+				[[unroll]] for (int j = 0; j < 4; ++j) {
+					acc[i][j] = fma(w[i].x, x[j].x, acc[i][j]);
+					acc[i][j] = fma(w[i].y, x[j].y, acc[i][j]);
+				}
+			}
 		}
 	}
 
-	if (row < params.n) {
-		[[unroll]] for (int t = 0; t < TOKENS_PER_TILE; ++t) {
-			output_data.values[(first_token + uint(t)) * params.n + row] =
-				acc[t].x + acc[t].y + acc[t].z + acc[t].w;
+	[[unroll]] for (int i = 0; i < 8; ++i) {
+		const uint out_row = row_base + row_group + uint(i) * 16u;
+		if (out_row >= params.n) {
+			continue;
+		}
+		[[unroll]] for (int j = 0; j < 4; ++j) {
+			const uint out_token = token_base + token_group + uint(j) * 16u;
+			if (out_token >= params.n_tokens) {
+				continue;
+			}
+			output_data.values[out_token * params.n + out_row] = acc[i][j];
 		}
 	}
 }

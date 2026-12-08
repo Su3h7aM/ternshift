@@ -19,6 +19,8 @@ package model
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:strconv"
+import "core:strings"
 import "core:slice"
 import "core:testing"
 import "core:time"
@@ -120,75 +122,13 @@ vk_gemm_run :: proc(
 	n, k, tokens: int,
 	actual: []f32,
 ) -> bool {
-	padded_tokens := tokens + LFM3_VK_GEMM_TILE
-	rows := n * padded_tokens
-	ensure(len(actual) >= rows, "output buffer too small")
-
-	weights_buffer, weights_err := vk.create_buffer(
-		&h.ctx,
-		u64(len(weights) + LFM3_VK_WEIGHT_TAIL_BYTES),
-		.Device_Local,
-	)
-	if weights_err != .None {
-		testing.expectf(t, false, "weight buffer: %s", vk.vk_error_string(weights_err))
+	if !vk_gemm_setup(t, h, weights, x, n, k, tokens, actual) {
 		return false
 	}
-	h.weights = weights_buffer
 	defer vk.destroy_buffer(&h.ctx, &h.weights)
-
-	x_buffer, x_err := vk.create_buffer(&h.ctx, u64(len(x) * size_of(f32)), .Device_Local)
-	if x_err != .None {
-		testing.expectf(t, false, "activation buffer: %s", vk.vk_error_string(x_err))
-		return false
-	}
-	h.x = x_buffer
 	defer vk.destroy_buffer(&h.ctx, &h.x)
-
-	y_buffer, y_err := vk.create_buffer(&h.ctx, u64(rows * size_of(f32)), .Device_Local)
-	if y_err != .None {
-		testing.expectf(t, false, "output buffer: %s", vk.vk_error_string(y_err))
-		return false
-	}
-	h.y = y_buffer
 	defer vk.destroy_buffer(&h.ctx, &h.y)
-
-	if err := vk.upload_bytes(&h.ctx, &h.weights, weights); err != .None {
-		testing.expectf(t, false, "weight upload: %s", vk.vk_error_string(err))
-		return false
-	}
-	if err := vk.upload_bytes(&h.ctx, &h.x, slice.to_bytes(x)); err != .None {
-		testing.expectf(t, false, "activation upload: %s", vk.vk_error_string(err))
-		return false
-	}
-
-	set, set_err := vk.allocate_descriptor_set(&h.ctx, &h.pipeline)
-	if set_err != .None {
-		testing.expectf(t, false, "descriptor set: %s", vk.vk_error_string(set_err))
-		return false
-	}
-	h.set = set
-
-	command, command_err := vk.cmd_begin(&h.ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "command buffer: %s", vk.vk_error_string(command_err))
-		return false
-	}
-	vk.cmd_bind_pipeline(&command, &h.pipeline)
-	if bind_err := vk.cmd_bind_buffers(
-		&command,
-		h.set,
-		[]^vk.Buffer{&h.weights, &h.x, &h.y},
-	); bind_err != .None {
-		vk.cmd_cancel(&command)
-		testing.expectf(t, false, "descriptor bind: %s", vk.vk_error_string(bind_err))
-		return false
-	}
-	params := Lfm3_Vk_Gemm_Params{n = u32(n), k = u32(k), n_tokens = u32(tokens)}
-	vk.cmd_push_constants(&command, &h.pipeline, &params, size_of(params))
-	groups_x, groups_y := lfm3_vk_gemm_groups(n, tokens)
-	vk.cmd_dispatch(&command, groups_x, groups_y)
-	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "submit: %s", vk.vk_error_string(submit_err))
+	if !vk_gemm_dispatch(t, h, n, k, tokens) {
 		return false
 	}
 	if err := vk.download_bytes(&h.ctx, &h.y, slice.to_bytes(actual)); err != .None {
@@ -274,6 +214,90 @@ vk_test_make_x :: proc(tokens, k: int) -> []f32 {
 }
 
 @(private)
+vk_gemm_dispatch :: proc(t: ^testing.T, h: ^Vk_Gemm_Harness, n, k, tokens: int) -> bool {
+	command, command_err := vk.cmd_begin(&h.ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "command buffer: %s", vk.vk_error_string(command_err))
+		return false
+	}
+	vk.cmd_bind_pipeline(&command, &h.pipeline)
+	if bind_err := vk.cmd_bind_buffers(
+		&command,
+		h.set,
+		[]^vk.Buffer{&h.weights, &h.x, &h.y},
+	); bind_err != .None {
+		vk.cmd_cancel(&command)
+		testing.expectf(t, false, "descriptor bind: %s", vk.vk_error_string(bind_err))
+		return false
+	}
+	params := Lfm3_Vk_Gemm_Params{n = u32(n), k = u32(k), n_tokens = u32(tokens)}
+	vk.cmd_push_constants(&command, &h.pipeline, &params, size_of(params))
+	groups_x, groups_y := lfm3_vk_gemm_groups(n, tokens)
+	vk.cmd_dispatch(&command, groups_x, groups_y)
+	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
+		testing.expectf(t, false, "submit: %s", vk.vk_error_string(submit_err))
+		return false
+	}
+	return true
+}
+
+@(private)
+vk_gemm_setup :: proc(
+	t: ^testing.T,
+	h: ^Vk_Gemm_Harness,
+	weights: []u8,
+	x: []f32,
+	n, k, tokens: int,
+	actual: []f32,
+) -> bool {
+	padded_tokens := tokens + LFM3_VK_GEMM_TILE
+	rows := n * padded_tokens
+	ensure(len(actual) >= rows, "output buffer too small")
+
+	weights_buffer, weights_err := vk.create_buffer(
+		&h.ctx,
+		u64(len(weights) + LFM3_VK_WEIGHT_TAIL_BYTES),
+		.Device_Local,
+	)
+	if weights_err != .None {
+		testing.expectf(t, false, "weight buffer: %s", vk.vk_error_string(weights_err))
+		return false
+	}
+	h.weights = weights_buffer
+
+	x_buffer, x_err := vk.create_buffer(&h.ctx, u64(len(x) * size_of(f32)), .Device_Local)
+	if x_err != .None {
+		testing.expectf(t, false, "activation buffer: %s", vk.vk_error_string(x_err))
+		return false
+	}
+	h.x = x_buffer
+
+	y_buffer, y_err := vk.create_buffer(&h.ctx, u64(rows * size_of(f32)), .Device_Local)
+	if y_err != .None {
+		testing.expectf(t, false, "output buffer: %s", vk.vk_error_string(y_err))
+		return false
+	}
+	h.y = y_buffer
+
+	if err := vk.upload_bytes(&h.ctx, &h.weights, weights); err != .None {
+		testing.expectf(t, false, "weight upload: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.upload_bytes(&h.ctx, &h.x, slice.to_bytes(x)); err != .None {
+		testing.expectf(t, false, "activation upload: %s", vk.vk_error_string(err))
+		return false
+	}
+
+	set, set_err := vk.allocate_descriptor_set(&h.ctx, &h.pipeline)
+	if set_err != .None {
+		testing.expectf(t, false, "descriptor set: %s", vk.vk_error_string(set_err))
+		return false
+	}
+	h.set = set
+	return true
+}
+
+@(private)
 vk_test_check_gemm :: proc(
 	t: ^testing.T,
 	actual, expected: []f32,
@@ -294,6 +318,72 @@ vk_test_check_gemm :: proc(
 	fmt.printfln("%s: max abs error %v, max relative error %v", label, worst_abs, worst_rel)
 	testing.expectf(t, worst_abs < 1e-2, "%s max absolute error %v", label, worst_abs)
 	testing.expectf(t, worst_rel < 1e-4, "%s max relative error %v", label, worst_rel)
+}
+
+// ---------------------------------------------------------------------------
+// GEMM throughput (opt-in)
+// ---------------------------------------------------------------------------
+
+// test_lfm3_vk_gemm_throughput times the tiled GEMM on one synthetic Q4_K matrix
+// the size of an FFN gate projection, so prefill kernel changes can be compared
+// without loading a model. Enable it with TERNSHIFT_TEST_LFM3_VK_FULL=1.
+@(test)
+test_lfm3_vk_gemm_throughput :: proc(t: ^testing.T) {
+	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
+		return
+	}
+	n := 7680
+	k := 2048
+	tokens := 512
+	blocks := make([]quant.Block_Q4_K, n * (k / quant.QK_K))
+	defer delete(blocks)
+	vk_test_fill_q4(blocks)
+	x := vk_test_make_x(tokens, k)
+	defer delete(x)
+
+	harness: Vk_Gemm_Harness
+	if !vk_gemm_harness_begin(t, &harness, "gemm_q4_k.spv") {
+		return
+	}
+	defer vk_gemm_harness_destroy(&harness)
+
+	actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+	defer delete(actual)
+	if !vk_gemm_setup(t, &harness, slice.to_bytes(blocks), x, n, k, tokens, actual) {
+		return
+	}
+	defer vk.destroy_buffer(&harness.ctx, &harness.weights)
+	defer vk.destroy_buffer(&harness.ctx, &harness.x)
+	defer vk.destroy_buffer(&harness.ctx, &harness.y)
+
+	// Clock drift on a passively cooled Polaris is +-10%, so the fastest run is
+	// the number to compare kernels on.
+	RUNS :: 10
+	vk_gemm_dispatch(t, &harness, n, k, tokens)
+	if err := vk.download_bytes(&harness.ctx, &harness.y, slice.to_bytes(actual)); err != .None {
+		testing.expectf(t, false, "result download: %s", vk.vk_error_string(err))
+		return
+	}
+	best := f64(1.0e9)
+	total := f64(0)
+	for _ in 0 ..< RUNS {
+		start := time.tick_now()
+		vk_gemm_dispatch(t, &harness, n, k, tokens)
+		elapsed := time.duration_seconds(time.tick_since(start))
+		best = math.min(best, elapsed)
+		total += elapsed
+	}
+	flops := f64(2) * f64(n) * f64(k) * f64(tokens)
+	fmt.printfln(
+		"gemm q4_k %dx%d x %d tokens: best %.3f ms / mean %.3f ms | %.1f GFLOP/s | weights %.1f GB/s",
+		n,
+		k,
+		tokens,
+		best * 1000.0,
+		total / f64(RUNS) * 1000.0,
+		flops / best / 1.0e9,
+		f64(len(slice.to_bytes(blocks))) / best / 1.0e9,
+	)
 }
 
 @(test)
@@ -507,8 +597,11 @@ test_lfm3_vk_forward_short :: proc(t: ^testing.T) {
 	for value, index in split {
 		worst = math.max(worst, math.abs(value - snapshot[index]))
 	}
+	// Both runs land in the same tile position of the 64-token GEMM and the fused
+	// norm stages are deterministic, so a causal model must reproduce the one-shot
+	// logits exactly.
 	fmt.printfln("chunked vs one-shot prefill: max logit deviation %v", worst)
-	testing.expectf(t, worst < 2.0, "chunked prefill diverged by %v", worst)
+	testing.expectf(t, worst == 0, "chunked prefill diverged by %v", worst)
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +660,36 @@ vk_test_cosine :: proc(a, b: []f32) -> f64 {
 		return 0
 	}
 	return dot / math.sqrt(norm_a * norm_b)
+}
+
+// vk_test_cpu_seconds reports the process CPU time from /proc/self/stat, which
+// separates host-side submission work from waiting on the GPU.
+@(private)
+vk_test_cpu_seconds :: proc() -> f64 {
+	data, read_err := os.read_entire_file("/proc/self/stat", context.temp_allocator)
+	if read_err != nil {
+		return 0
+	}
+	text := string(data)
+	// Fields after the parenthesised command name start at field 3 (state).
+	close_paren := 0
+	for index in 0 ..< len(text) {
+		if text[index] == ')' {
+			close_paren = index
+		}
+	}
+	fields := strings.fields(text[close_paren + 1:], context.temp_allocator)
+	// utime and stime are fields 14 and 15 of stat, so 12 and 13 after the name.
+	ticks := f64(0)
+	if len(fields) > 13 {
+		utime, utime_ok := strconv.parse_int(fields[11])
+		stime, stime_ok := strconv.parse_int(fields[12])
+		if utime_ok && stime_ok {
+			ticks = f64(utime + stime)
+		}
+	}
+	// USER_HZ is 100 on Linux, so one tick is 10 ms.
+	return ticks / 100.0
 }
 
 // vk_test_peak_rss_mib reports the process high-water RSS from /proc.
@@ -697,6 +820,7 @@ test_lfm3_vk_full :: proc(t: ^testing.T) {
 	)
 
 	vk_test_benchmark(t, LFM3_VK_Q4_K_S_PATH)
+	vk_test_benchmark(t, LFM3_VK_POLARIS_PATH)
 }
 
 @(private)
@@ -709,19 +833,29 @@ vk_test_print_profile :: proc(ex: ^LFM3_Vk_Executor, label: string) {
 	for ns in profile.ns {
 		total += ns
 	}
-	fmt.printfln("%s GPU timestamps over %d forwards:", label, profile.forwards)
+	fmt.printfln(
+		"%s GPU timestamps over %d forwards (last forward: %.3f ms recording, %.3f ms queue, %.3f ms wait):",
+		label,
+		profile.forwards,
+		f64(profile.record_ns) / 1.0e6,
+		f64(profile.queue_ns) / 1.0e6,
+		f64(profile.submit_ns) / 1.0e6 - f64(profile.queue_ns) / 1.0e6,
+	)
 	for op in LFM3_Vk_Op {
 		ns := profile.ns[op]
 		if ns == 0 {
 			continue
 		}
 		share := f64(ns) / math.max(f64(total), 1.0) * 100.0
+		calls := max(profile.calls[op], 1)
 		fmt.printfln(
-			"  %-14s %9.2f ms total %6.2f%% | %8.3f ms/forward",
+			"  %-14s %9.2f ms total %6.2f%% | %8.3f ms/forward | %5d calls | %7.2f us/call",
 			lfm3_vk_op_name(op),
 			f64(ns) / 1.0e6,
 			share,
 			f64(ns) / 1.0e6 / f64(profile.forwards),
+			calls,
+			f64(ns) / 1.0e3 / f64(calls),
 		)
 	}
 }
@@ -819,31 +953,54 @@ vk_test_benchmark :: proc(t: ^testing.T, model_path: string) {
 	for &token, index in tokens {
 		token = prompt[index % len(prompt)]
 	}
+	cpu_start := vk_test_cpu_seconds()
 	decode_start := time.tick_now()
 	for index in 0 ..< DECODE {
-		row := [1]u32{tokens[index]}
-		logits, err := lfm3_vk_forward_batch(&ex, row[:], index, true)
+		next_token, err := lfm3_vk_forward_token_argmax(&ex, tokens[index], index)
 		if err != .None {
 			testing.expectf(t, false, "decode: %s", lfm3_vk_error_string(err))
 			return
 		}
-		tokens[index + 1] = u32(argmax(logits))
+		tokens[index + 1] = next_token
 	}
 	decode_seconds := time.duration_seconds(time.tick_since(decode_start))
+	decode_cpu := vk_test_cpu_seconds() - cpu_start
 	decode_rate := f64(DECODE) / decode_seconds
+	fmt.printfln(
+		"decode loop: %.3f ms/token wall, %.3f ms/token host CPU (%.1f%% host)",
+		decode_seconds * 1000.0 / f64(DECODE),
+		decode_cpu * 1000.0 / f64(DECODE),
+		decode_cpu / decode_seconds * 100.0,
+	)
 
 	// Per-op breakdown from a separate profiled decode pass.
 	lfm3_vk_reset(&ex)
 	lfm3_vk_profile_reset(&ex)
 	lfm3_vk_profile_enable(&ex, true)
 	for index in 0 ..< 32 {
-		row := [1]u32{tokens[index]}
-		if _, err := lfm3_vk_forward_batch(&ex, row[:], index, true); err != .None {
+		if _, err := lfm3_vk_forward_token_argmax(&ex, tokens[index], index); err != .None {
 			testing.expectf(t, false, "profile decode: %s", lfm3_vk_error_string(err))
 			return
 		}
 	}
 	lfm3_vk_profile_enable(&ex, false)
+	vk_test_print_profile(&ex, "decode 32 (profiled)")
+
+	// Per-op breakdown of a prefill pass: confirms whether the attention,
+	// ShortConv or norm stages matter at batch 512 on top of the GEMMs.
+	lfm3_vk_reset(&ex)
+	lfm3_vk_profile_reset(&ex)
+	lfm3_vk_profile_enable(&ex, true)
+	PREFILL_PROFILE_RUNS :: 2
+	for _ in 0 ..< PREFILL_PROFILE_RUNS {
+		lfm3_vk_reset(&ex)
+		if _, err := lfm3_vk_forward_batch(&ex, prompt, 0, false); err != .None {
+			testing.expectf(t, false, "profile prefill: %s", lfm3_vk_error_string(err))
+			return
+		}
+	}
+	lfm3_vk_profile_enable(&ex, false)
+	vk_test_print_profile(&ex, "prefill 512 (profiled)")
 
 	peak_rss := vk_test_peak_rss_mib()
 	fmt.printfln(
@@ -855,7 +1012,6 @@ vk_test_benchmark :: proc(t: ^testing.T, model_path: string) {
 		peak_rss,
 		delta_mib,
 	)
-	vk_test_print_profile(&ex, "decode 32 (profiled)")
 
 	// Regression guards. Reference targets on this machine (llama.cpp Vulkan) are
 	// pp512 1046 tok/s and tg128 135 tok/s; the numbers are printed above so the
