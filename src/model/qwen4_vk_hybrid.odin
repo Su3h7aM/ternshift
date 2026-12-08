@@ -2,6 +2,7 @@ package model
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:reflect"
@@ -10,6 +11,7 @@ import "core:time"
 import "core:sys/posix"
 import "vendor:vulkan"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -77,6 +79,25 @@ import vk "../vk"
 // budget is derived from the device-local heap minus the VRAM other clients hold
 // (measured through `/sys/class/drm`), and every byte this executor allocates is
 // accumulated in `vram_accounted_bytes` instead of trusting driver telemetry.
+//
+// GPU dense trunk (QW4-I2B): when `qwen4_vk_hybrid_trunk_supported` holds for
+// the observed geometry, the whole `M=1` dense trunk also runs on the device
+// in `DEVICE_LOCAL` memory: every block's HC/GDN/QSA/PLE tensors, the shared
+// experts, `output.weight` and the output HC mixer are uploaded once at init
+// through the staging buffer (never read back over PCIe from the host mapping)
+// and the recurrent/KV/PLE histories live in device buffers sized by the bound
+// `Qwen4_State`. Right after a tensor is uploaded, its host pages in shard 0's
+// `mmap` are handed back with `MADV_DONTNEED` (page-aligned, file-backed pages
+// re-fault from disk if a later CPU-tier expert ever needs them again), which
+// reclaims several GiB of duplicate host residency and keeps the remaining
+// ~18 GiB of routed experts from thrashing the NVMe. A token then records each
+// layer's dense block in one submission, reads back only the 8 KiB FFN input,
+// routes on the host, submits the VRAM-hit experts without waiting, runs the
+// CPU misses beside them, and folds combine + HC post-inject + the next
+// layer's dense block into the following single submission (after the last
+// layer: the head mixer, the `output.weight` GEMV and the logits readback).
+// Models whose geometry or dtypes the fused shaders cannot consume keep the
+// CPU trunk; the MoE tier above is shared by both paths.
 
 // QWEN4_VK_HYBRID_GEMV_COUNT is the number of quantized weight formats the
 // executor dispatches.
@@ -122,6 +143,28 @@ QWEN4_VK_HYBRID_DEFAULT_WARMUP_ITERATIONS :: 64
 // full-model driver runs with; a forward given a smaller pool still computes
 // every row, it just hands each worker more than one stream.
 QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS :: 8
+
+// QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES caps the auto-detected device
+// budget when the caller supplies no explicit total: ~1.92 GiB of dense trunk
+// weights, ~0.42 GiB of LM head, ~0.25 GiB of recurrent/KV/PLE state and
+// ~2.0 GiB of hot L1 slabs fit under 4,700 MiB with headroom to spare for the
+// skipped MTP block. The cap sits at 4,600 MiB so the driver-visible delta
+// (per-buffer granularity over the accounted bytes) stays comfortably under
+// the 4,800 MiB envelope the parity run asserts. An explicit
+// `Options.vram_total_bytes` (for example 6.8 GiB) is honoured as given.
+QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES :: u64(4600) << 20
+
+// QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS is the sequence length the layout
+// reserves state space for when planning slabs. The bound state allocates its
+// actual caches lazily; reserving for 4,096 positions (about 0.25 GiB at the
+// observed geometry) keeps the accounted total inside the budget for the
+// state sizes decode runs actually bind.
+QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS :: 4096
+
+// QWEN4_VK_HYBRID_STAMP_COUNT is the GPU timestamp slots written into every
+// trunk command buffer: submission start, after combine + post-inject, after
+// the dense block (or head mixer) and at the end (after the LM head GEMV).
+QWEN4_VK_HYBRID_STAMP_COUNT :: 4
 
 // Qwen4_Vk_Hybrid_Error is the closed set of executor failures. `None` means
 // success.
@@ -182,10 +225,71 @@ Qwen4_Vk_Hybrid_Dense :: enum u8 {
 
 @(private)
 Qwen4_Vk_Hybrid_Pipelines :: struct {
-	gemv:    [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
-	route:   vk.Compute_Pipeline,
-	combine: vk.Compute_Pipeline,
-	swiglu:  vk.Compute_Pipeline,
+	gemv:      [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	route:     vk.Compute_Pipeline,
+	combine:   vk.Compute_Pipeline,
+	swiglu:    vk.Compute_Pipeline,
+	gdn:       vk.Compute_Pipeline,
+	qsa:       vk.Compute_Pipeline,
+	ple:       vk.Compute_Pipeline,
+	hc:        vk.Compute_Pipeline,
+	hc_fused:  vk.Compute_Pipeline,
+}
+
+// Qwen4_Vk_Hybrid_Trunk_Weight indexes one always-resident dense trunk tensor
+// of a block: the HC norm/down/up of both mixers (each norm additionally in a
+// `1/streams`-scaled copy, see the HC pre-mix), the GDN projections and gates,
+// the QSA projections and norms, and the PLE projections of the PLE layer.
+// Routed expert tensors are deliberately absent: they stay in the slab pool
+// (L1) and the shard mapping (L2).
+@(private)
+Qwen4_Vk_Hybrid_Trunk_Weight :: enum u8 {
+	Hc_Attn_Norm,
+	Hc_Attn_Norm_Scaled,
+	Hc_Attn_Down,
+	Hc_Attn_Up,
+	Hc_Ffn_Norm,
+	Hc_Ffn_Norm_Scaled,
+	Hc_Ffn_Down,
+	Hc_Ffn_Up,
+	Gdn_Qkv_Gate,
+	Gdn_Beta_Alpha,
+	Gdn_Ssm_Out,
+	Gdn_Conv_Weight,
+	Gdn_Ssm_A,
+	Gdn_Dt_Bias,
+	Gdn_Ssm_Norm,
+	Qsa_Q,
+	Qsa_K,
+	Qsa_V,
+	Qsa_Output,
+	Qsa_Idx_Q,
+	Qsa_Idx_K,
+	Qsa_Q_Norm,
+	Qsa_K_Norm,
+	Qsa_Iq_Norm,
+	Qsa_Ik_Norm,
+	Ple_Key,
+	Ple_Value,
+	Ple_Norm_Key,
+	Ple_Norm_Query,
+	Ple_Norm_Conv,
+}
+
+@(private)
+QWEN4_VK_HYBRID_TRUNK_WEIGHT_COUNT :: 30
+
+// Qwen4_Vk_Hybrid_Hc_Sets is the descriptor bundle of one HC mixer: the two
+// RMSNorm passes (`qwen4_hc` operation 0, unscaled and `1/streams`-scaled),
+// the sigmoid-gate stream mix (`qwen4_hc` operation 2 with a one-tap up
+// projection, see `qwen4_vk_hybrid_record_hc_premix`) and the fused
+// post-mix injection (`qwen4_hc_fused` mode 1).
+@(private)
+Qwen4_Vk_Hybrid_Hc_Sets :: struct {
+	scaled:   vulkan.DescriptorSet,
+	unscaled: vulkan.DescriptorSet,
+	mix:      vulkan.DescriptorSet,
+	post:     vulkan.DescriptorSet,
 }
 
 @(private)
@@ -217,6 +321,83 @@ Qwen4_Vk_Hybrid_SwiGLU_Params :: struct #packed {
 
 #assert(size_of(Qwen4_Vk_Hybrid_SwiGLU_Params) == 4)
 
+// The push-constant layouts of the fused trunk shaders, mirroring
+// `shaders/qwen4_gdn_trunk.comp`, `shaders/qwen4_qsa_batch.comp`,
+// `shaders/qwen4_ple_batch.comp`, `shaders/qwen4_hc.comp` (operations 0 and 2)
+// and `shaders/qwen4_hc_fused.comp` (modes 1/2 only).
+@(private)
+Qwen4_Vk_Hybrid_Gdn_Params :: struct #packed {
+	n_qk_heads:       u32,
+	n_v_heads:        u32,
+	head_dim:         u32,
+	kernel_size:      u32,
+	n_tokens:         u32,
+	snapshot_enabled: u32,
+	state_offset:     u32,
+	eps:              f32,
+}
+
+#assert(size_of(Qwen4_Vk_Hybrid_Gdn_Params) == 32)
+
+@(private)
+Qwen4_Vk_Hybrid_Qsa_Params :: struct #packed {
+	operation:   u32,
+	seq_len:     u32,
+	pos_offset:  u32,
+	token_count: u32,
+	max_seq:     u32,
+	n_head:      u32,
+	n_head_kv:   u32,
+	head_dim:    u32,
+	idx_heads:   u32,
+	idx_dim:     u32,
+	kpool:       u32,
+	top_k:       u32,
+	pool_top_k:  u32,
+	n_rot:       u32,
+	freq_base:   f32,
+	eps:         f32,
+	scale:       f32,
+}
+
+#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 68)
+
+@(private)
+Qwen4_Vk_Hybrid_Ple_Params :: struct #packed {
+	operation:        u32,
+	streams:          u32,
+	width:            u32,
+	kernel_size:      u32,
+	dilation:         u32,
+	tokens:           u32,
+	snapshot_enabled: u32,
+	eps:              f32,
+}
+
+#assert(size_of(Qwen4_Vk_Hybrid_Ple_Params) == 32)
+
+@(private)
+Qwen4_Vk_Hybrid_Hc_Params :: struct #packed {
+	operation: u32,
+	streams:   u32,
+	width:     u32,
+	low_rank:  u32,
+	eps:       f32,
+}
+
+#assert(size_of(Qwen4_Vk_Hybrid_Hc_Params) == 20)
+
+@(private)
+Qwen4_Vk_Hybrid_Hc_Fused_Params :: struct #packed {
+	mode:     u32,
+	streams:  u32,
+	width:    u32,
+	low_rank: u32,
+	eps:      f32,
+}
+
+#assert(size_of(Qwen4_Vk_Hybrid_Hc_Fused_Params) == 20)
+
 // Qwen4_Vk_Hybrid_Buffers is the host-visible scratch graph. `input` is the
 // block's mixed activation, the expert buffers are the routed and shared SwiGLU
 // workspace, and `cpu_partial` holds the weighted contribution of every expert
@@ -239,16 +420,112 @@ Qwen4_Vk_Hybrid_Buffers :: struct {
 }
 
 // Qwen4_Vk_Hybrid_Layer is one block's device-resident MoE weights and the
-// descriptor sets that bind them to their GEMV pipelines.
+// descriptor sets that bind them to their GEMV pipelines, plus (when the GPU
+// trunk is enabled) its dense trunk weights, their GEMV sets, the HC mixer
+// sets and the bind-time GDN/QSA/PLE sets. Entries a block kind does not use
+// stay zero, which `vk.destroy_buffer` and the descriptor pool both tolerate.
 @(private)
 Qwen4_Vk_Hybrid_Layer :: struct {
-	weights:        [QWEN4_VK_HYBRID_DENSE_COUNT]vk.Buffer,
-	sets:           [QWEN4_VK_HYBRID_DENSE_COUNT]vulkan.DescriptorSet,
-	shared_gpu:     bool,
-	shared_ff_len:  int,
-	gate_kernel:    Qwen4_Vk_Hybrid_Gemv,
-	up_kernel:      Qwen4_Vk_Hybrid_Gemv,
-	down_kernel:    Qwen4_Vk_Hybrid_Gemv,
+	weights:          [QWEN4_VK_HYBRID_DENSE_COUNT]vk.Buffer,
+	sets:             [QWEN4_VK_HYBRID_DENSE_COUNT]vulkan.DescriptorSet,
+	trunk_weights:    [QWEN4_VK_HYBRID_TRUNK_WEIGHT_COUNT]vk.Buffer,
+	trunk_sets:       [QWEN4_VK_HYBRID_TRUNK_WEIGHT_COUNT]vulkan.DescriptorSet,
+	hc_attn:          Qwen4_Vk_Hybrid_Hc_Sets,
+	hc_ffn:           Qwen4_Vk_Hybrid_Hc_Sets,
+	gdn_set:          vulkan.DescriptorSet,
+	qsa_set:          vulkan.DescriptorSet,
+	ple_set:          vulkan.DescriptorSet,
+	shared_gpu:       bool,
+	shared_ff_len:    int,
+	gate_kernel:      Qwen4_Vk_Hybrid_Gemv,
+	up_kernel:        Qwen4_Vk_Hybrid_Gemv,
+	down_kernel:      Qwen4_Vk_Hybrid_Gemv,
+	hc_attn_down_kernel: Qwen4_Vk_Hybrid_Gemv,
+	hc_attn_up_kernel:   Qwen4_Vk_Hybrid_Gemv,
+	hc_ffn_down_kernel:  Qwen4_Vk_Hybrid_Gemv,
+	hc_ffn_up_kernel:    Qwen4_Vk_Hybrid_Gemv,
+	gdn_qkv_kernel:   Qwen4_Vk_Hybrid_Gemv,
+	gdn_beta_kernel:  Qwen4_Vk_Hybrid_Gemv,
+	gdn_out_kernel:   Qwen4_Vk_Hybrid_Gemv,
+	qsa_q_kernel:     Qwen4_Vk_Hybrid_Gemv,
+	qsa_k_kernel:     Qwen4_Vk_Hybrid_Gemv,
+	qsa_v_kernel:     Qwen4_Vk_Hybrid_Gemv,
+	qsa_out_kernel:   Qwen4_Vk_Hybrid_Gemv,
+	qsa_idx_q_kernel: Qwen4_Vk_Hybrid_Gemv,
+	qsa_idx_k_kernel: Qwen4_Vk_Hybrid_Gemv,
+	ple_key_kernel:   Qwen4_Vk_Hybrid_Gemv,
+	ple_val_kernel:   Qwen4_Vk_Hybrid_Gemv,
+	rec_slot:         int,
+	attn_slot:        int,
+}
+
+// Qwen4_Vk_Hybrid_Trunk_Buffers is the device graph of the GPU dense trunk:
+// the four-stream residual and HC mix scratch, the per-mixer activation
+// rows, and the small host-visible slots a token crosses the PCIe boundary
+// through (`embd_buf` in, `ffn_readback`/`res_readback`/`logits_buf` out).
+// Everything except the readback slots is `DEVICE_LOCAL`.
+@(private)
+Qwen4_Vk_Hybrid_Trunk_Buffers :: struct {
+	res_hc:         vk.Buffer,
+	normed_down:    vk.Buffer,
+	normed_mix:     vk.Buffer,
+	proj:           vk.Buffer,
+	gate:           vk.Buffer,
+	attn_mixed:     vk.Buffer,
+	ffn_mixed:      vk.Buffer,
+	layer_out:      vk.Buffer,
+	gdn_conv_input: vk.Buffer,
+	gdn_beta_alpha: vk.Buffer,
+	gdn_out:        vk.Buffer,
+	q_packed:       vk.Buffer,
+	q_buf:          vk.Buffer,
+	q_gate_buf:     vk.Buffer,
+	k_buf:          vk.Buffer,
+	v_buf:          vk.Buffer,
+	attn_out_buf:   vk.Buffer,
+	idx_q_buf:      vk.Buffer,
+	idx_k_buf:      vk.Buffer,
+	ple_key_buf:    vk.Buffer,
+	ple_val_buf:    vk.Buffer,
+	ple_gated:      vk.Buffer,
+	ple_gates:      vk.Buffer,
+	ple_normalized: vk.Buffer,
+	head_buf:       vk.Buffer,
+	ones:           vk.Buffer,
+	embd_buf:       vk.Buffer,
+	ple_emb_buf:    vk.Buffer,
+	ffn_readback:   vk.Buffer,
+	res_readback:   vk.Buffer,
+	logits_buf:     vk.Buffer,
+}
+
+// Qwen4_Vk_Hybrid_Bind_State is the device mirror of one bound `Qwen4_State`:
+// the GDN recurrent matrices and convolution histories, the f32 KV and
+// indexer caches of the full-attention layers, and the PLE convolution
+// history/weight. Layer slices inside the packed buffers are addressed with
+// alignment-padded strides (`*_stride` fields), and `state`/`max_seq` record
+// which host state the contents were synced from.
+@(private)
+Qwen4_Vk_Hybrid_Bind_State :: struct {
+	state:            ^Qwen4_State,
+	max_seq:          int,
+	bound:            bool,
+	recurrent:        vk.Buffer,
+	conv:             vk.Buffer,
+	k_cache:          vk.Buffer,
+	v_cache:          vk.Buffer,
+	idx_raw:          vk.Buffer,
+	idx_pool:         vk.Buffer,
+	pool_scores:      vk.Buffer,
+	token_mask:       vk.Buffer,
+	ple_conv:         vk.Buffer,
+	ple_conv_weight:  vk.Buffer,
+	conv_stride:      u64,
+	k_stride:         u64,
+	idx_raw_stride:   u64,
+	idx_pool_stride:  u64,
+	score_stride:     u64,
+	mask_stride:      u64,
 }
 
 // Qwen4_Vk_Hybrid_Slab is one L1 expert slot: the chunk that owns it, the byte
@@ -359,6 +636,34 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	moe_cpu:           Qwen4_Moe_Cpu_Scratch,
 	cpu_refs:          []Qwen4_Moe_Cpu_Expert_Ref,
 	shared_gate_host:  [1]f32,
+	// GPU dense trunk state. `trunk_enabled` is decided once at init from the
+	// weights and the device alignment; `trunk_dense_bytes` and
+	// `state_estimate_bytes` are what the residency layout reserved for the
+	// trunk weights and the (lazily allocated) recurrent/KV state.
+	alignment:         u64,
+	trunk_enabled:     bool,
+	trunk_dense_bytes: u64,
+	state_estimate_bytes: u64,
+	trunk_buffers:     Qwen4_Vk_Hybrid_Trunk_Buffers,
+	trunk_bind:        Qwen4_Vk_Hybrid_Bind_State,
+	output_weight:     vk.Buffer,
+	output_set:        vulkan.DescriptorSet,
+	head_norm:         vk.Buffer,
+	head_norm_scaled:  vk.Buffer,
+	head_down:         vk.Buffer,
+	head_up:           vk.Buffer,
+	head_down_set:     vulkan.DescriptorSet,
+	head_up_set:       vulkan.DescriptorSet,
+	head_hc:           Qwen4_Vk_Hybrid_Hc_Sets,
+	head_down_kernel:  Qwen4_Vk_Hybrid_Gemv,
+	head_up_kernel:    Qwen4_Vk_Hybrid_Gemv,
+	output_kernel:     Qwen4_Vk_Hybrid_Gemv,
+	expand_set:        vulkan.DescriptorSet,
+	hc_silu_set:       vulkan.DescriptorSet,
+	stamps:            vk.Timestamp_Queries,
+	// host_reclaimed_bytes accumulates the page-aligned host ranges handed
+	// back with MADV_DONTNEED after their tensors reached DEVICE_LOCAL.
+	host_reclaimed_bytes: u64,
 	vram_accounted_bytes: u64,
 	counters:          Qwen4_Vk_Hybrid_Counters,
 	// verify_route re-runs the router on the CPU for every MoE block and counts
@@ -452,6 +757,11 @@ qwen4_vk_hybrid_init :: proc(
 	if upload_err := qwen4_vk_hybrid_upload_dense_weights(&built); upload_err != .None {
 		return upload_err
 	}
+	if built.trunk_enabled {
+		if trunk_err := qwen4_vk_hybrid_upload_trunk_weights(&built); trunk_err != .None {
+			return trunk_err
+		}
+	}
 	if pool_err := qwen4_vk_hybrid_create_descriptor_pool(&built); pool_err != .None {
 		return pool_err
 	}
@@ -478,6 +788,15 @@ qwen4_vk_hybrid_init :: proc(
 		loc,
 	) {
 		return .Out_Of_Memory
+	}
+
+	// Stage timestamps are diagnostic only: a missing or unsupported pool
+	// leaves `stamps.valid == false` and the profile falls back to wall-clock
+	// segment attribution instead of failing init.
+	if built.trunk_enabled {
+		if stamps, stamps_err := vk.create_timestamp_queries(&built.ctx, QWEN4_VK_HYBRID_STAMP_COUNT); stamps_err == .None {
+			built.stamps = stamps
+		}
 	}
 
 	executor^ = built
@@ -507,11 +826,22 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 			for &buffer in layer.weights {
 				vk.destroy_buffer(&executor.ctx, &buffer)
 			}
+			for &buffer in layer.trunk_weights {
+				vk.destroy_buffer(&executor.ctx, &buffer)
+			}
 		}
 		for &buffer in executor.slab_pool {
 			vk.destroy_buffer(&executor.ctx, &buffer)
 		}
 		qwen4_vk_hybrid_destroy_buffers(executor)
+		qwen4_vk_hybrid_destroy_trunk_buffers(executor)
+		qwen4_vk_hybrid_destroy_bind_buffers(executor)
+		vk.destroy_buffer(&executor.ctx, &executor.output_weight)
+		vk.destroy_buffer(&executor.ctx, &executor.head_norm)
+		vk.destroy_buffer(&executor.ctx, &executor.head_norm_scaled)
+		vk.destroy_buffer(&executor.ctx, &executor.head_down)
+		vk.destroy_buffer(&executor.ctx, &executor.head_up)
+		vk.destroy_timestamp_queries(&executor.ctx, &executor.stamps)
 		vk.destroy_buffer(&executor.ctx, &executor.transfer_staging)
 		for &pipeline in executor.pipelines.gemv {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -519,6 +849,11 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.route)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.combine)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.swiglu)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gdn)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.ple)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_fused)
 	}
 	residency_manager_destroy(&executor.residency, loc)
 	qwen4_moe_cpu_scratch_destroy(&executor.moe_cpu, loc)
@@ -543,6 +878,298 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.router_logits_host, executor.allocator, loc)
 	vk.vk_destroy(&executor.ctx)
 	executor^ = {}
+}
+
+// qwen4_vk_hybrid_route_plan routes one block on the host and resolves the
+// L1/L2 split: the selected experts, the compacted GPU weights, the CPU miss
+// refs and any promotions (uploads included) are all settled here, so the GPU
+// experts can be recorded immediately afterwards. It is the shared first half
+// of `qwen4_vk_hybrid_moe_forward` and of the pipelined GPU-trunk loop; the
+// caller owns the `mixed` activation's validity. `scratch`/`pool` feed the
+// optional route verification only.
+@(private)
+qwen4_vk_hybrid_route_plan :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	step: u64,
+	mixed: []f32,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+) -> (gpu_count: int, cpu_count: int, err: Qwen4_Vk_Hybrid_Error) {
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	top_k := cfg.expert_used_count
+	block := &executor.weights.blocks[layer]
+
+	route_start := qwen4_vk_hybrid_tick(executor)
+	router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
+	if !qwen4_router_cpu_route_batch(
+		router_weights,
+		mixed[:width],
+		1,
+		width,
+		cfg.expert_count,
+		top_k,
+		executor.router_ids_host,
+		executor.selected_weights_host,
+		executor.router_logits_host,
+		pool,
+	) {
+		return 0, 0, .Unsupported_Weights
+	}
+	for slot in 0 ..< top_k {
+		expert := executor.router_ids_host[slot]
+		if expert < 0 || int(expert) >= cfg.expert_count {
+			return 0, 0, .Unsupported_Weights
+		}
+		executor.selected_ids_host[slot] = u32(expert)
+	}
+	if executor.verify_route {
+		qwen4_vk_hybrid_verify_route(executor, layer, mixed[:width], scratch, pool)
+	}
+	for &value in executor.cpu_partial_host {
+		value = 0
+	}
+	executor.counters.forwards += 1
+	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
+
+	upload_start := qwen4_vk_hybrid_tick(executor)
+	// A promotion copies 1.8 MiB over PCIe synchronously, which is the longest
+	// stall a decode token can pay. Zeroing the per-step allowance is the whole
+	// freeze: the manager leaves its placement table untouched, so an expert is
+	// never marked resident without its weights reaching the slab, and every
+	// non-resident selection falls through to the CPU tier below.
+	promotion_cap := -1
+	if executor.freeze_promotions {
+		promotion_cap = executor.residency.max_promotions_per_step
+		executor.residency.max_promotions_per_step = 0
+	}
+	planned_gpu_count, plan_ok := qwen4_vk_hybrid_plan_routes(
+		&executor.residency,
+		layer,
+		executor.selected_ids_host[:top_k],
+		step,
+		executor.accesses[:top_k],
+		executor.slab_indices[:top_k],
+	)
+	if promotion_cap >= 0 {
+		executor.residency.max_promotions_per_step = promotion_cap
+	}
+	if !plan_ok {
+		return 0, 0, .Unsupported_Weights
+	}
+	cpu_refs := executor.cpu_refs[:top_k]
+	for slot in 0 ..< top_k {
+		expert := int(executor.selected_ids_host[slot])
+		if expert < 0 || expert >= cfg.expert_count {
+			return 0, 0, .Unsupported_Weights
+		}
+		slab := executor.slab_indices[slot]
+		if slab < 0 {
+			executor.gpu_slots_host[slot] = -1
+			cpu_refs[cpu_count] = Qwen4_Moe_Cpu_Expert_Ref {
+				expert_id = expert,
+				weight    = executor.selected_weights_host[slot],
+			}
+			cpu_count += 1
+			if executor.accesses[slot] != .Miss {
+				executor.counters.evicted_slots += 1
+			}
+			continue
+		}
+		if slab >= len(executor.slabs) {
+			return 0, 0, .Unsupported_Weights
+		}
+		if executor.accesses[slot] == .Promoted {
+			if upload_err := qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab); upload_err != .None {
+				return 0, 0, upload_err
+			}
+			executor.counters.uploads += 1
+		}
+		executor.gpu_slots_host[slot] = gpu_count
+		executor.gpu_weights_host[gpu_count] = executor.selected_weights_host[slot]
+		gpu_count += 1
+	}
+	if gpu_count != planned_gpu_count {
+		return 0, 0, .Unsupported_Weights
+	}
+	executor.counters.last_gpu_experts = gpu_count
+	executor.counters.last_cpu_experts = cpu_count
+	executor.counters.gpu_experts += u64(gpu_count)
+	executor.counters.cpu_experts += u64(cpu_count)
+	// The compacted routed weights and the CPU partial are read by the combine,
+	// so they are published before the expert submission records its barriers.
+	mem.copy(executor.buffers.gpu_weights.mapped, raw_data(executor.gpu_weights_host[:gpu_count]), gpu_count*size_of(f32))
+	qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
+	return gpu_count, cpu_count, .None
+}
+
+// qwen4_vk_hybrid_record_gpu_experts records the slab-resident routed experts
+// and (when supported) the shared expert into an already-begun command
+// buffer. The caller owns the host-to-compute barrier that publishes
+// `buffers.input` and `buffers.gpu_weights` first.
+@(private)
+qwen4_vk_hybrid_record_gpu_experts :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	top_k := cfg.expert_used_count
+	ff := cfg.expert_ff_len
+	block := &executor.weights.blocks[layer]
+	layer_data := &executor.layers[layer]
+	for slot in 0 ..< top_k {
+		slab := executor.slab_indices[slot]
+		if slab < 0 {
+			continue
+		}
+		output_offset := executor.gpu_slots_host[slot]*width
+		gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+		if !gate_ok {
+			return .Unsupported_Weights
+		}
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			gate_kernel,
+			executor.slabs[slab].gate,
+			ff,
+			width,
+			0,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+		up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+		if !up_ok {
+			return .Unsupported_Weights
+		}
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			up_kernel,
+			executor.slabs[slab].up,
+			ff,
+			width,
+			0,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+		// gate and up both read `input` and write different buffers, so one
+		// barrier before the activation is enough.
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_hybrid_dispatch_swiglu(executor, command, ff)
+		vk.cmd_barrier_compute(command)
+		down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+		if !down_ok {
+			return .Unsupported_Weights
+		}
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			down_kernel,
+			executor.slabs[slab].down,
+			width,
+			ff,
+			output_offset,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+		vk.cmd_barrier_compute(command)
+	}
+
+	if layer_data.shared_gpu {
+		shared_ff := layer_data.shared_ff_len
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			layer_data.gate_kernel,
+			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)],
+			shared_ff,
+			width,
+			0,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			layer_data.up_kernel,
+			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)],
+			shared_ff,
+			width,
+			0,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			Qwen4_Vk_Hybrid_Gemv.F32,
+			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)],
+			1,
+			width,
+			0,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_hybrid_dispatch_swiglu(executor, command, shared_ff)
+		vk.cmd_barrier_compute(command)
+		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+			executor,
+			command,
+			layer_data.down_kernel,
+			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Down)],
+			width,
+			shared_ff,
+			0,
+		); dispatch_err != .None {
+			return dispatch_err
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_run_cpu_phase runs the L2-missed routed experts on the host
+// (plus the shared expert when the GPU cannot consume it) into
+// `cpu_partial_host` and the shared scratch buffers the combine reads.
+@(private)
+qwen4_vk_hybrid_run_cpu_phase :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	mixed: []f32,
+	cpu_count: int,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	block := &executor.weights.blocks[layer]
+	layer_data := &executor.layers[layer]
+	if cpu_count > 0 {
+		// One dispatch streams every missed expert's gate, up and down matrices
+		// once each, so the CPU tier's only cost is the DRAM traffic while the
+		// GPU owns the slab-resident and shared experts.
+		if !qwen4_moe_cpu_run_decode(
+			&executor.moe_cpu,
+			block,
+			layer,
+			mixed[:width],
+			executor.cpu_refs[:cpu_count],
+			executor.cpu_partial_host,
+			pool,
+		) {
+			return .Unsupported_Weights
+		}
+	}
+	if !layer_data.shared_gpu {
+		if cpu_err := qwen4_vk_hybrid_run_cpu_shared(executor, block, mixed[:width], scratch, pool); cpu_err != .None {
+			return cpu_err
+		}
+	}
+	return .None
 }
 
 // qwen4_vk_hybrid_moe_forward runs one MoE block: routing, the shared and routed
@@ -571,119 +1198,19 @@ qwen4_vk_hybrid_moe_forward :: proc(
 		scratch.max_rows < 1 || top_k > len(executor.accesses) || top_k > len(executor.cpu_refs) {
 		return .Invalid_Argument
 	}
-	block := &executor.weights.blocks[layer]
 
 	layer_data := &executor.layers[layer]
 	total_start := qwen4_vk_hybrid_tick(executor)
 	mem.copy(executor.buffers.input.mapped, raw_data(mixed[:width]), width*size_of(f32))
 
-	// ---- router and route ------------------------------------------------
+	// ---- router, route plan and promotions -------------------------------
 	// The router weights are a 2 MiB F32 matrix that already lives in the shard
 	// mapping, so routing the token on the host is a few microseconds of AVX2
 	// work instead of a submission, a fence wait and a readback per block.
-	route_start := qwen4_vk_hybrid_tick(executor)
-	router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
-	if !qwen4_router_cpu_route_batch(
-		router_weights,
-		mixed[:width],
-		1,
-		width,
-		cfg.expert_count,
-		top_k,
-		executor.router_ids_host,
-		executor.selected_weights_host,
-		executor.router_logits_host,
-		pool,
-	) {
-		return .Unsupported_Weights
+	gpu_count, cpu_count, plan_err := qwen4_vk_hybrid_route_plan(executor, layer, step, mixed, scratch, pool)
+	if plan_err != .None {
+		return plan_err
 	}
-	for slot in 0 ..< top_k {
-		expert := executor.router_ids_host[slot]
-		if expert < 0 || int(expert) >= cfg.expert_count {
-			return .Unsupported_Weights
-		}
-		executor.selected_ids_host[slot] = u32(expert)
-	}
-	if executor.verify_route {
-		qwen4_vk_hybrid_verify_route(executor, layer, mixed[:width], scratch, pool)
-	}
-	for &value in executor.cpu_partial_host {
-		value = 0
-	}
-	executor.counters.forwards += 1
-	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
-
-	// ---- residency plan and promotions -----------------------------------
-	upload_start := qwen4_vk_hybrid_tick(executor)
-	// A promotion copies 1.8 MiB over PCIe synchronously, which is the longest
-	// stall a decode token can pay. Zeroing the per-step allowance is the whole
-	// freeze: the manager leaves its placement table untouched, so an expert is
-	// never marked resident without its weights reaching the slab, and every
-	// non-resident selection falls through to the CPU tier below.
-	promotion_cap := -1
-	if executor.freeze_promotions {
-		promotion_cap = executor.residency.max_promotions_per_step
-		executor.residency.max_promotions_per_step = 0
-	}
-	planned_gpu_count, plan_ok := qwen4_vk_hybrid_plan_routes(
-		&executor.residency,
-		layer,
-		executor.selected_ids_host[:top_k],
-		step,
-		executor.accesses[:top_k],
-		executor.slab_indices[:top_k],
-	)
-	if promotion_cap >= 0 {
-		executor.residency.max_promotions_per_step = promotion_cap
-	}
-	if !plan_ok {
-		return .Unsupported_Weights
-	}
-	cpu_refs := executor.cpu_refs[:top_k]
-	gpu_count := 0
-	cpu_count := 0
-	for slot in 0 ..< top_k {
-		expert := int(executor.selected_ids_host[slot])
-		if expert < 0 || expert >= cfg.expert_count {
-			return .Unsupported_Weights
-		}
-		slab := executor.slab_indices[slot]
-		if slab < 0 {
-			executor.gpu_slots_host[slot] = -1
-			cpu_refs[cpu_count] = Qwen4_Moe_Cpu_Expert_Ref {
-				expert_id = expert,
-				weight    = executor.selected_weights_host[slot],
-			}
-			cpu_count += 1
-			if executor.accesses[slot] != .Miss {
-				executor.counters.evicted_slots += 1
-			}
-			continue
-		}
-		if slab >= len(executor.slabs) {
-			return .Unsupported_Weights
-		}
-		if executor.accesses[slot] == .Promoted {
-			if upload_err := qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab); upload_err != .None {
-				return upload_err
-			}
-			executor.counters.uploads += 1
-		}
-		executor.gpu_slots_host[slot] = gpu_count
-		executor.gpu_weights_host[gpu_count] = executor.selected_weights_host[slot]
-		gpu_count += 1
-	}
-	if gpu_count != planned_gpu_count {
-		return .Unsupported_Weights
-	}
-	executor.counters.last_gpu_experts = gpu_count
-	executor.counters.last_cpu_experts = cpu_count
-	executor.counters.gpu_experts += u64(gpu_count)
-	executor.counters.cpu_experts += u64(cpu_count)
-	// The compacted routed weights and the CPU partial are read by the combine,
-	// so they are published before the expert submission records its barriers.
-	mem.copy(executor.buffers.gpu_weights.mapped, raw_data(executor.gpu_weights_host[:gpu_count]), gpu_count*size_of(f32))
-	qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
 
 	// ---- GPU experts and shared expert -----------------------------------
 	gpu_start := qwen4_vk_hybrid_tick(executor)
@@ -692,124 +1219,9 @@ qwen4_vk_hybrid_moe_forward :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
 	qwen4_vk_hybrid_host_to_compute(&command)
-	for slot in 0 ..< top_k {
-		slab := executor.slab_indices[slot]
-		if slab < 0 {
-			continue
-		}
-		output_offset := executor.gpu_slots_host[slot]*width
-		gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
-		if !gate_ok {
-			vk.cmd_cancel(&command)
-			return .Unsupported_Weights
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			gate_kernel,
-			executor.slabs[slab].gate,
-			ff,
-			width,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
-		up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
-		if !up_ok {
-			vk.cmd_cancel(&command)
-			return .Unsupported_Weights
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			up_kernel,
-			executor.slabs[slab].up,
-			ff,
-			width,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
-		// gate and up both read `input` and write different buffers, so one
-		// barrier before the activation is enough.
-		vk.cmd_barrier_compute(&command)
-		qwen4_vk_hybrid_dispatch_swiglu(executor, &command, ff)
-		vk.cmd_barrier_compute(&command)
-		down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
-		if !down_ok {
-			vk.cmd_cancel(&command)
-			return .Unsupported_Weights
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			down_kernel,
-			executor.slabs[slab].down,
-			width,
-			ff,
-			output_offset,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
-		vk.cmd_barrier_compute(&command)
-	}
-
-	if layer_data.shared_gpu {
-		shared_ff := layer_data.shared_ff_len
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			layer_data.gate_kernel,
-			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)],
-			shared_ff,
-			width,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			layer_data.up_kernel,
-			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)],
-			shared_ff,
-			width,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			Qwen4_Vk_Hybrid_Gemv.F32,
-			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)],
-			1,
-			width,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
-		vk.cmd_barrier_compute(&command)
-		qwen4_vk_hybrid_dispatch_swiglu(executor, &command, shared_ff)
-		vk.cmd_barrier_compute(&command)
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			layer_data.down_kernel,
-			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Down)],
-			width,
-			shared_ff,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
+	if record_err := qwen4_vk_hybrid_record_gpu_experts(executor, &command, layer); record_err != .None {
+		vk.cmd_cancel(&command)
+		return record_err
 	}
 
 	// With no CPU miss the combine can ride the same submission: the routed
@@ -838,28 +1250,9 @@ qwen4_vk_hybrid_moe_forward :: proc(
 
 	// ---- CPU misses run beside the GPU ------------------------------------
 	cpu_start := qwen4_vk_hybrid_tick(executor)
-	if cpu_count > 0 {
-		// One dispatch streams every missed expert's gate, up and down matrices
-		// once each, so the CPU tier's only cost is the DRAM traffic while the
-		// GPU owns the slab-resident and shared experts.
-		if !qwen4_moe_cpu_run_decode(
-			&executor.moe_cpu,
-			block,
-			layer,
-			mixed[:width],
-			cpu_refs[:cpu_count],
-			executor.cpu_partial_host,
-			pool,
-		) {
-			_ = qwen4_vk_hybrid_submit_wait(executor, &command, fence)
-			return .Unsupported_Weights
-		}
-	}
-	if !layer_data.shared_gpu {
-		if cpu_err := qwen4_vk_hybrid_run_cpu_shared(executor, block, mixed[:width], scratch, pool); cpu_err != .None {
-			_ = qwen4_vk_hybrid_submit_wait(executor, &command, fence)
-			return cpu_err
-		}
+	if cpu_err := qwen4_vk_hybrid_run_cpu_phase(executor, layer, mixed, cpu_count, scratch, pool); cpu_err != .None {
+		_ = qwen4_vk_hybrid_submit_wait(executor, &command, fence)
+		return cpu_err
 	}
 	qwen4_vk_hybrid_elapsed(executor, cpu_start, &executor.profile.cpu_experts_ns)
 
@@ -963,11 +1356,35 @@ qwen4_vk_hybrid_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk
 // cannot block on a 1.8 MiB upload; the experts that would have been promoted
 // run on the CPU tier instead. The slabs filled before the freeze stay resident
 // and keep serving their experts.
+//
+// Freezing also reclaims the host pages of every slab-resident expert (the
+// placement is stable from here on, so the duplicate host copies are dead
+// weight) and forgets the CPU tier's warm set, so an expert the cache evicted
+// during warmup is re-prefetched sequentially on its first frozen touch
+// instead of faulting randomly page by page.
 qwen4_vk_hybrid_set_freeze_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, freeze: bool) {
 	if executor == nil {
 		return
 	}
 	executor.freeze_promotions = freeze
+	if !freeze {
+		return
+	}
+	qwen4_moe_cpu_clear_warm(&executor.moe_cpu)
+	for &slab in executor.residency.slabs {
+		if !slab.occupant {
+			continue
+		}
+		layer := int(slab.layer)
+		expert := int(slab.expert)
+		if layer < 0 || layer >= len(executor.weights.blocks) {
+			continue
+		}
+		block := &executor.weights.blocks[layer]
+		qwen4_vk_hybrid_dontneed(executor, expert_slice(block.ffn_gate_exps, expert))
+		qwen4_vk_hybrid_dontneed(executor, expert_slice(block.ffn_up_exps, expert))
+		qwen4_vk_hybrid_dontneed(executor, expert_slice(block.ffn_down_exps, expert))
+	}
 }
 
 // qwen4_vk_hybrid_profile_reset restarts the stage totals. The counters and the
@@ -1092,11 +1509,266 @@ qwen4_vk_hybrid_warmup :: proc(
 	return .None
 }
 
+// qwen4_vk_hybrid_forward_token_gpu runs one `M=1` trunk token with the dense
+// path on the GPU (see the file header): each layer's dense block is one
+// submission ending in the 8 KiB FFN-input readback, routing runs on the host
+// beside it, the VRAM-hit experts are submitted without waiting while the CPU
+// streams the misses, and combine + FFN post-inject + the next layer's dense
+// block ride the following single submission. After the last layer that
+// submission also carries the head mixer and the `output.weight` GEMV.
+// The device caches become authoritative for the bound state; the host
+// residual and logits are synced back per token so CPU-side readers keep
+// working, and a position-zero restart re-syncs the caches from the host.
+@(private)
+qwen4_vk_hybrid_forward_token_gpu :: proc(
+	weights: ^Qwen4_Weights,
+	state: ^Qwen4_State,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	token_id: i32,
+	pos: int,
+	compute_logits: bool,
+) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
+	if weights == nil || state == nil || scratch == nil || executor == nil ||
+		executor.weights != weights {
+		return nil, .Invalid_Argument
+	}
+	cfg := &weights.cfg
+	if pos < 0 || pos >= state.max_seq || int(token_id) < 0 || int(token_id) >= cfg.vocab_size ||
+		scratch.max_cols < state.hidden {
+		return nil, .Invalid_Argument
+	}
+	if len(weights.blocks) != cfg.trunk_block_count {
+		return nil, .Unsupported_Weights
+	}
+	width := cfg.embedding_length
+	hidden := state.hidden
+	tb := &executor.trunk_buffers
+	if pos == 0 {
+		state.ple.history = {-1, -1}
+	}
+	if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, pos == 0); bind_err != .None {
+		return nil, bind_err
+	}
+	cpu.embed_row(
+		weights.token_embd.data,
+		weights.token_embd.dtype,
+		int(token_id),
+		state.width,
+		state.scratch.embd,
+	)
+	mem.copy(tb.embd_buf.mapped, raw_data(state.scratch.embd[:width]), width*size_of(f32))
+	if weights.blocks[0].has_ple {
+		if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
+			return nil, ple_err
+		}
+	}
+
+	// ---- layer 0 dense block (expand + dense) -----------------------------
+	trunk_wall := qwen4_vk_hybrid_tick(executor)
+	command, command_err := vk.cmd_begin(&executor.ctx)
+	if command_err != .None {
+		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
+	}
+	qwen4_vk_hybrid_stamp_reset(executor, &command)
+	qwen4_vk_hybrid_stamp(executor, &command, 0)
+	qwen4_vk_hybrid_host_to_compute(&command)
+	qwen4_vk_hybrid_dispatch_hc_fused(executor, &command, executor.expand_set, 2)
+	vk.cmd_barrier_compute(&command)
+	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &command, 0, pos); dense_err != .None {
+		vk.cmd_cancel(&command)
+		return nil, dense_err
+	}
+	qwen4_vk_hybrid_stamp(executor, &command, 2)
+	qwen4_vk_hybrid_stamp(executor, &command, 3)
+	qwen4_vk_hybrid_compute_to_host(&command)
+	if command_err = vk.cmd_end_and_submit(&command); command_err != .None {
+		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
+	}
+	if executor.stamps.valid {
+		executor.profile.trunk_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 2)
+	} else {
+		qwen4_vk_hybrid_elapsed(executor, trunk_wall, &executor.profile.trunk_ns)
+	}
+	mem.copy(raw_data(state.scratch.mixed[:width]), tb.ffn_readback.mapped, width*size_of(f32))
+
+	// ---- per-layer MoE, pipelined into the next dense block ---------------
+	for layer in 0 ..< cfg.trunk_block_count {
+		layer_data := &executor.layers[layer]
+		moe_start := qwen4_vk_hybrid_tick(executor)
+		mem.copy(executor.buffers.input.mapped, raw_data(state.scratch.mixed[:width]), width*size_of(f32))
+		gpu_count, cpu_count, plan_err := qwen4_vk_hybrid_route_plan(
+			executor, layer, u64(pos), state.scratch.mixed, scratch, pool,
+		)
+		if plan_err != .None {
+			return nil, plan_err
+		}
+
+		gpu_start := qwen4_vk_hybrid_tick(executor)
+		experts_cmd, experts_err := vk.cmd_begin(&executor.ctx)
+		if experts_err != .None {
+			return nil, qwen4_vk_hybrid_vk_failure(executor, experts_err)
+		}
+		qwen4_vk_hybrid_host_to_compute(&experts_cmd)
+		if record_err := qwen4_vk_hybrid_record_gpu_experts(executor, &experts_cmd, layer); record_err != .None {
+			vk.cmd_cancel(&experts_cmd)
+			return nil, record_err
+		}
+		experts_fence, submit_err := qwen4_vk_hybrid_submit_async(executor, &experts_cmd)
+		if submit_err != .None {
+			return nil, submit_err
+		}
+
+		cpu_start := qwen4_vk_hybrid_tick(executor)
+		if cpu_err := qwen4_vk_hybrid_run_cpu_phase(executor, layer, state.scratch.mixed, cpu_count, scratch, pool); cpu_err != .None {
+			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			return nil, cpu_err
+		}
+		qwen4_vk_hybrid_elapsed(executor, cpu_start, &executor.profile.cpu_experts_ns)
+		mem.copy(executor.buffers.cpu_partial.mapped, raw_data(executor.cpu_partial_host), width*size_of(f32))
+
+		last := layer+1 == cfg.trunk_block_count
+		if !last && weights.blocks[layer+1].has_ple {
+			if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
+				_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+				return nil, ple_err
+			}
+		}
+
+		// Combine + FFN post-inject + next dense block (or head + LM head),
+		// recorded while the GPU experts may still be running.
+		next_wall := qwen4_vk_hybrid_tick(executor)
+		next_cmd, next_err := vk.cmd_begin(&executor.ctx)
+		if next_err != .None {
+			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			return nil, qwen4_vk_hybrid_vk_failure(executor, next_err)
+		}
+		qwen4_vk_hybrid_stamp_reset(executor, &next_cmd)
+		qwen4_vk_hybrid_stamp(executor, &next_cmd, 0)
+		qwen4_vk_hybrid_host_to_compute(&next_cmd)
+		qwen4_vk_hybrid_barrier_all(&next_cmd)
+		if dispatch_err := qwen4_vk_hybrid_dispatch_combine(executor, &next_cmd, width, gpu_count, cpu_count > 0); dispatch_err != .None {
+			vk.cmd_cancel(&next_cmd)
+			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			return nil, dispatch_err
+		}
+		vk.cmd_barrier_compute(&next_cmd)
+		qwen4_vk_hybrid_dispatch_hc_fused(executor, &next_cmd, layer_data.hc_ffn.post, 1)
+		vk.cmd_barrier_compute(&next_cmd)
+		qwen4_vk_hybrid_stamp(executor, &next_cmd, 1)
+		if !last {
+			if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos); dense_err != .None {
+				vk.cmd_cancel(&next_cmd)
+				_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+				return nil, dense_err
+			}
+		} else {
+			qwen4_vk_hybrid_cmd_copy_begin(&next_cmd)
+			qwen4_vk_hybrid_cmd_copy_raw(&next_cmd, &tb.res_hc, 0, &tb.res_readback, 0, u64(hidden)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(&next_cmd, true)
+			vk.cmd_barrier_compute(&next_cmd)
+			if compute_logits {
+				if head_err := qwen4_vk_hybrid_record_hc_premix(
+					executor, &next_cmd, executor.head_hc,
+					executor.head_down_set, executor.head_up_set,
+					executor.head_down_kernel, executor.head_up_kernel, cfg.hc_low_rank,
+				); head_err != .None {
+					vk.cmd_cancel(&next_cmd)
+					_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+					return nil, head_err
+				}
+				vk.cmd_barrier_compute(&next_cmd)
+				qwen4_vk_hybrid_stamp(executor, &next_cmd, 2)
+				if gemv_err := qwen4_vk_hybrid_dispatch_gemv(executor, &next_cmd, executor.output_kernel, executor.output_set, cfg.vocab_size, width, 0); gemv_err != .None {
+					vk.cmd_cancel(&next_cmd)
+					_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+					return nil, gemv_err
+				}
+			}
+		}
+		qwen4_vk_hybrid_stamp(executor, &next_cmd, 3)
+		qwen4_vk_hybrid_compute_to_host(&next_cmd)
+		next_fence, next_submit_err := qwen4_vk_hybrid_submit_async(executor, &next_cmd)
+		if next_submit_err != .None {
+			_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence)
+			return nil, next_submit_err
+		}
+		wait_start := qwen4_vk_hybrid_tick(executor)
+		if wait_err := qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, experts_fence); wait_err != .None {
+			_ = qwen4_vk_hybrid_submit_wait(executor, &next_cmd, next_fence)
+			return nil, wait_err
+		}
+		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
+		qwen4_vk_hybrid_elapsed(executor, gpu_start, &executor.profile.gpu_experts_ns)
+		if wait_err := qwen4_vk_hybrid_submit_wait(executor, &next_cmd, next_fence); wait_err != .None {
+			return nil, wait_err
+		}
+		if executor.stamps.valid {
+			executor.profile.combine_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 1)
+			if !last {
+				executor.profile.trunk_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 1, 3)
+			} else if compute_logits {
+				executor.profile.head_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 1, 2)
+				executor.profile.logits_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 2, 3)
+			}
+		} else {
+			// Wall-clock fallback: the whole following submission is charged
+			// to the trunk (or split across head/logits on the last layer).
+			if !last {
+				qwen4_vk_hybrid_elapsed(executor, next_wall, &executor.profile.trunk_ns)
+			} else if compute_logits {
+				qwen4_vk_hybrid_elapsed(executor, next_wall, &executor.profile.head_ns)
+			}
+		}
+		executor.counters.tokens += 1
+		qwen4_vk_hybrid_elapsed(executor, moe_start, &executor.profile.moe_ns)
+		qwen4_vk_hybrid_elapsed(executor, moe_start, &executor.profile.total_ns)
+		if !last {
+			mem.copy(raw_data(state.scratch.mixed[:width]), tb.ffn_readback.mapped, width*size_of(f32))
+		}
+	}
+
+	if compute_logits {
+		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
+	}
+	mem.copy(raw_data(state.res_hc), tb.res_readback.mapped, hidden*size_of(f32))
+	if state.ple.has_table {
+		state.ple.history[0] = state.ple.history[1]
+		state.ple.history[1] = token_id
+	}
+	state.pos = pos+1
+	executor.profile.forwards += 1
+	if !compute_logits {
+		return nil, .None
+	}
+	return state.scratch.logits, .None
+}
+
 // qwen4_vk_hybrid_forward_token runs one trunk token exactly like
 // `qwen4_forward_token`, except every MoE block goes through the hybrid
-// executor. The attention, GDN, PLE and hyper-connection stages stay on the CPU
-// backend, so this is the full-model driver for the real-model parity run.
+// executor. When the GPU trunk is enabled the dense path runs on the device
+// (`qwen4_vk_hybrid_forward_token_gpu`); otherwise the attention, GDN, PLE
+// and hyper-connection stages stay on the CPU backend
+// (`qwen4_vk_hybrid_forward_token_cpu`).
 qwen4_vk_hybrid_forward_token :: proc(
+	weights: ^Qwen4_Weights,
+	state: ^Qwen4_State,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	token_id: i32,
+	pos: int,
+	compute_logits := true,
+) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
+	if executor != nil && executor.trunk_enabled {
+		return qwen4_vk_hybrid_forward_token_gpu(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
+	}
+	return qwen4_vk_hybrid_forward_token_cpu(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
+}
+
+@(private)
+qwen4_vk_hybrid_forward_token_cpu :: proc(
 	weights: ^Qwen4_Weights,
 	state: ^Qwen4_State,
 	scratch: ^cpu.Scratch,
@@ -1289,6 +1961,238 @@ qwen4_vk_hybrid_shared_supported :: proc(
 	return true
 }
 
+// qwen4_vk_hybrid_gemv_view_ok reports whether one tensor can be dispatched
+// by a multi-CU GEMV kernel at exactly `rows x cols`.
+@(private)
+qwen4_vk_hybrid_gemv_view_ok :: proc(view: Tensor_View, rows, cols: int) -> bool {
+	if len(view.data) == 0 || view.rows != rows || view.cols != cols {
+		return false
+	}
+	kernel, supported := qwen4_vk_hybrid_dtype_kernel(view.dtype)
+	if !supported {
+		return false
+	}
+	_, _, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0)
+	return plan_ok
+}
+
+// qwen4_vk_hybrid_f32_view_ok reports whether one tensor is the expected F32
+// row (norms, gates and convolution weights the fused shaders read directly).
+@(private)
+qwen4_vk_hybrid_f32_view_ok :: proc(view: Tensor_View, rows, cols: int) -> bool {
+	return view.dtype == .F32 && len(view.data) == rows*cols*size_of(f32) &&
+		view.rows == rows && view.cols == cols
+}
+
+// qwen4_vk_hybrid_trunk_supported reports whether the fused GPU trunk can run
+// this model's dense path exactly: the GDN trunk shader is specialised to a
+// 128-wide state with kernel 4, the QSA batch shader to a 256-wide head, the
+// HC fused post-mix to at most four streams, and every projection needs a
+// GEMV kernel. Anything else keeps the CPU trunk (the MoE tier still runs).
+@(private)
+qwen4_vk_hybrid_trunk_supported :: proc(weights: ^Qwen4_Weights, alignment: u64) -> bool {
+	if weights == nil {
+		return false
+	}
+	cfg := &weights.cfg
+	if len(weights.blocks) != cfg.trunk_block_count || cfg.trunk_block_count <= 0 ||
+		cfg.vocab_size <= 0 || cfg.embedding_length <= 0 {
+		return false
+	}
+	width := cfg.embedding_length
+	streams := cfg.hc_count
+	low_rank := cfg.hc_low_rank
+	hidden := streams*width
+	if streams < 2 || streams > 4 || low_rank <= 0 || width <= 0 {
+		return false
+	}
+	if alignment == 0 || (u64(low_rank)*size_of(f32))%alignment != 0 {
+		// The HC injection logits are read through a descriptor offset into
+		// the projection buffer; it must satisfy the device alignment.
+		return false
+	}
+	qk_heads := cfg.head_count
+	v_heads := cfg.ssm_time_step_rank
+	if cfg.ssm_state_size != 128 || cfg.ssm_conv_kernel != 4 || qk_heads <= 0 || v_heads <= 0 ||
+		v_heads%qk_heads != 0 || cfg.ssm_inner_size != v_heads*cfg.ssm_state_size {
+		return false
+	}
+	if cfg.key_length != 256 || cfg.head_count_kv <= 0 || cfg.head_count_kv > cfg.head_count ||
+		cfg.head_count%cfg.head_count_kv != 0 {
+		return false
+	}
+	if cfg.indexer_head_count <= 0 || cfg.indexer_key_length <= 0 || cfg.indexer_key_length > 256 {
+		return false
+	}
+	if cfg.rope_dim <= 0 || cfg.rope_dim > cfg.key_length || cfg.rope_dim%2 != 0 {
+		return false
+	}
+	kv_dim := cfg.head_count_kv*cfg.key_length
+	q_dim := cfg.head_count*cfg.key_length
+	qk_dim := qk_heads*cfg.ssm_state_size
+	v_dim := v_heads*cfg.ssm_state_size
+	idx_dim := cfg.indexer_head_count*cfg.indexer_key_length
+	ple_in := 2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length
+	if len(cfg.ple.layers) > 0 && (cfg.ple.embedding_length <= 0 || cfg.ple.heads_per_ngram <= 0 ||
+		cfg.ple.conv_kernel <= 1 || cfg.ple.ngram_size <= 0) {
+		return false
+	}
+	if !qwen4_vk_hybrid_f32_view_ok(weights.output_hc_norm, 1, hidden) ||
+		!qwen4_vk_hybrid_gemv_view_ok(weights.output_hc_down, low_rank, hidden) ||
+		!qwen4_vk_hybrid_gemv_view_ok(weights.output_hc_up, hidden, low_rank) ||
+		!qwen4_vk_hybrid_gemv_view_ok(weights.output, cfg.vocab_size, width) {
+		return false
+	}
+	for &block in weights.blocks {
+		if !qwen4_vk_hybrid_f32_view_ok(block.hc_attn_norm, 1, hidden) ||
+			!qwen4_vk_hybrid_gemv_view_ok(block.hc_attn_down_inject, low_rank+streams, hidden) ||
+			!qwen4_vk_hybrid_gemv_view_ok(block.hc_attn_up, hidden, low_rank) ||
+			!qwen4_vk_hybrid_f32_view_ok(block.hc_ffn_norm, 1, hidden) ||
+			!qwen4_vk_hybrid_gemv_view_ok(block.hc_ffn_down_inject, low_rank+streams, hidden) ||
+			!qwen4_vk_hybrid_gemv_view_ok(block.hc_ffn_up, hidden, low_rank) {
+			return false
+		}
+		switch block.kind {
+		case .Recurrent:
+			if !qwen4_vk_hybrid_gemv_view_ok(block.attn_qkv_gate, 2*qk_dim+2*v_dim, width) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.ssm_beta_alpha, 2*v_heads, width) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.ssm_out, width, v_dim) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ssm_conv1d, 2*cfg.ssm_inner_size, cfg.ssm_conv_kernel) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ssm_a, 1, v_heads) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ssm_dt_bias, 1, v_heads) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ssm_norm, 1, cfg.ssm_state_size) {
+				return false
+			}
+		case .Full_Attention, .Mtp:
+			if !qwen4_vk_hybrid_gemv_view_ok(block.attn_q, 2*q_dim, width) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.attn_k, kv_dim, width) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.attn_v, kv_dim, width) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.attn_output, width, q_dim) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.attn_q_norm, 1, cfg.key_length) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.attn_k_norm, 1, cfg.key_length) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.indexer_q_proj, idx_dim, width) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.indexer_k_proj, cfg.indexer_key_length, width) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.indexer_q_norm, 1, cfg.indexer_key_length) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.indexer_k_norm, 1, cfg.indexer_key_length) {
+				return false
+			}
+		}
+		if block.has_ple {
+			if !qwen4_vk_hybrid_gemv_view_ok(block.ple_key, hidden, ple_in) ||
+				!qwen4_vk_hybrid_gemv_view_ok(block.ple_value, width, ple_in) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ple_norm_key, 1, hidden) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ple_norm_query, 1, hidden) ||
+				!qwen4_vk_hybrid_f32_view_ok(block.ple_norm_conv, 1, hidden) ||
+				len(block.ple_conv1d.data) == 0 || block.ple_conv1d.rows != hidden ||
+				block.ple_conv1d.cols != cfg.ple.conv_kernel {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// qwen4_vk_hybrid_trunk_dense_bytes is the padded device size of every trunk
+// tensor the GPU path uploads: per-block HC/GDN/QSA/PLE weights (HC norms
+// counted twice, plain and `1/streams`-scaled), the output HC mixer and
+// `output.weight`.
+@(private)
+qwen4_vk_hybrid_trunk_dense_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
+	total := qwen4_vk_hybrid_padded_weight_bytes(weights.output) +
+		qwen4_vk_hybrid_padded_weight_bytes(weights.output_hc_norm)*2 +
+		qwen4_vk_hybrid_padded_weight_bytes(weights.output_hc_down) +
+		qwen4_vk_hybrid_padded_weight_bytes(weights.output_hc_up)
+	for &block in weights.blocks {
+		views := [5]Tensor_View{
+			block.hc_attn_norm, block.hc_attn_down_inject, block.hc_attn_up,
+			block.hc_ffn_norm, block.hc_ffn_down_inject,
+		}
+		for view in views {
+			total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(view))
+		}
+		total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(block.hc_ffn_up))
+		total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(block.hc_attn_norm))
+		total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(block.hc_ffn_norm))
+		switch block.kind {
+		case .Recurrent:
+			gdn_views := [7]Tensor_View{
+				block.attn_qkv_gate, block.ssm_beta_alpha, block.ssm_out,
+				block.ssm_conv1d, block.ssm_a, block.ssm_dt_bias, block.ssm_norm,
+			}
+			for view in gdn_views {
+				total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(view))
+			}
+		case .Full_Attention, .Mtp:
+			qsa_views := [10]Tensor_View{
+				block.attn_q, block.attn_k, block.attn_v, block.attn_output,
+				block.attn_q_norm, block.attn_k_norm, block.indexer_q_proj,
+				block.indexer_k_norm, block.indexer_q_norm, block.indexer_k_proj,
+			}
+			for view in qsa_views {
+				total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(view))
+			}
+		}
+		if block.has_ple {
+			ple_views := [5]Tensor_View{
+				block.ple_key, block.ple_value, block.ple_norm_key,
+				block.ple_norm_query, block.ple_norm_conv,
+			}
+			for view in ple_views {
+				total = saturating_add(total, qwen4_vk_hybrid_padded_weight_bytes(view))
+			}
+		}
+	}
+	return total
+}
+
+// qwen4_vk_hybrid_state_estimate_bytes reserves the recurrent/KV/PLE state
+// space of a `QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS`-position sequence in the
+// residency layout. The GPU caches are f32 (the QSA/GDN/PLE shaders work in
+// f32, unlike the CPU f16 KV cache), so the estimate is correspondingly
+// wider than `qwen4_kv_ssm_bytes`.
+@(private)
+qwen4_vk_hybrid_state_estimate_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
+	cfg := &weights.cfg
+	slots := QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS
+	if cfg.context_length > 0 && cfg.context_length < slots {
+		slots = cfg.context_length
+	}
+	if slots <= 0 {
+		slots = QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS
+	}
+	kv_dim := cfg.head_count_kv*cfg.key_length
+	idx_dim := cfg.indexer_key_length
+	kpool := qwen4_state_compress_ratio(cfg)
+	if kpool <= 0 {
+		kpool = 4
+	}
+	pools := max(slots/kpool, 1)
+	recurrent_layers := 0
+	attention_layers := 0
+	ple_layers := 0
+	for &block in weights.blocks {
+		if block.kind == .Recurrent {
+			recurrent_layers += 1
+		} else {
+			attention_layers += 1
+		}
+		if block.has_ple {
+			ple_layers += 1
+		}
+	}
+	state_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size +
+		(cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
+	total := u64(recurrent_layers)*u64(state_elems)*size_of(f32)
+	attn_elems := 2*slots*kv_dim + slots*idx_dim + pools*idx_dim
+	total = saturating_add(total, u64(attention_layers)*u64(attn_elems)*size_of(f32))
+	if ple_layers > 0 {
+		history := (cfg.ple.conv_kernel-1)*cfg.ple.ngram_size
+		ple_elems := cfg.hc_count*cfg.embedding_length*(history+cfg.ple.conv_kernel)
+		total = saturating_add(total, u64(ple_layers)*u64(ple_elems)*size_of(f32))
+	}
+	return total
+}
+
 // qwen4_vk_hybrid_prepare_layout sizes one expert slab, computes the bytes the
 // always-resident MoE weights occupy, and plans the global pool.
 @(private)
@@ -1303,6 +2207,12 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	alignment := u64(properties.limits.minStorageBufferOffsetAlignment)
 	if alignment < QWEN4_VK_HYBRID_ALIGNMENT_FLOOR {
 		alignment = QWEN4_VK_HYBRID_ALIGNMENT_FLOOR
+	}
+	executor.alignment = alignment
+	executor.trunk_enabled = qwen4_vk_hybrid_trunk_supported(weights, alignment)
+	if executor.trunk_enabled {
+		executor.trunk_dense_bytes = qwen4_vk_hybrid_trunk_dense_bytes(weights)
+		executor.state_estimate_bytes = qwen4_vk_hybrid_state_estimate_bytes(weights)
 	}
 
 	max_gate: u64
@@ -1370,10 +2280,14 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	if plan_budget == 0 {
 		return .Unsupported_Device
 	}
-	reserved := saturating_add(dense_bytes, options.reserved_vram_bytes)
+	// The layout reserves the MoE dense weights, the whole GPU trunk (when
+	// enabled) and the caller's own reservation as dense VRAM, and the
+	// recurrent/KV state estimate as KV/SSM space; whatever budget remains
+	// becomes hot L1 slabs.
+	reserved := saturating_add(saturating_add(dense_bytes, executor.trunk_dense_bytes), options.reserved_vram_bytes)
 	layout := residency_layout_for({
 		dense_vram_bytes  = reserved,
-		kv_ssm_vram_bytes = 0,
+		kv_ssm_vram_bytes = executor.state_estimate_bytes,
 		expert_slab_bytes = executor.slab_stride,
 		total_experts     = qwen4_total_experts(weights),
 		vram_budget_bytes = plan_budget,
@@ -1381,11 +2295,12 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	if options.slab_limit > 0 && options.slab_limit < layout.total_slabs {
 		// `residency_manager_init` re-derives the count from the budget, so the
 		// clamp is expressed as the exact budget that yields it.
-		target := saturating_add(reserved, RESIDENCY_HEADROOM_BYTES)
+		target := saturating_add(reserved, executor.state_estimate_bytes)
+		target = saturating_add(target, RESIDENCY_HEADROOM_BYTES)
 		target = saturating_add(target, u64(options.slab_limit)*executor.slab_stride)
 		layout = residency_layout_for({
 			dense_vram_bytes  = reserved,
-			kv_ssm_vram_bytes = 0,
+			kv_ssm_vram_bytes = executor.state_estimate_bytes,
 			expert_slab_bytes = executor.slab_stride,
 			total_experts     = qwen4_total_experts(weights),
 			vram_budget_bytes = target,
@@ -1439,7 +2354,14 @@ qwen4_vk_hybrid_vram_budget :: proc(
 	if base == 0 {
 		return 0
 	}
-	return base-base/QWEN4_VK_HYBRID_VRAM_RESERVE_DIVISOR
+	budget := base-base/QWEN4_VK_HYBRID_VRAM_RESERVE_DIVISOR
+	// With the GPU trunk resident the default plan stays under the 4,700 MiB
+	// envelope (dense + LM head + state + ~2 GiB of slabs); a caller that
+	// wants more passes an explicit total, which is honoured above.
+	if executor.trunk_enabled && budget > QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES {
+		budget = QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES
+	}
+	return budget
 }
 
 // qwen4_vk_hybrid_padded_weight_bytes is the device size of one dense MoE
@@ -1494,13 +2416,40 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	); err != .None {
 		return err
 	}
-	return qwen4_vk_hybrid_create_pipeline(
+	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&executor.pipelines.swiglu,
 		"lfm3_swiglu.spv",
 		3,
 		u32(size_of(Qwen4_Vk_Hybrid_SwiGLU_Params)),
-	)
+	); err != .None {
+		return err
+	}
+	if !executor.trunk_enabled {
+		return .None
+	}
+	// The fused trunk shaders (replacing the old per-operation kernels):
+	// GDN trunk, batched QSA, batched PLE, HC norm/mix and HC fused
+	// post-mix/expand. HC down/up projections deliberately run through the
+	// multi-CU GEMV family above, never through `qwen4_hc_fused` pre-mix.
+	trunk_pipelines := []struct {
+		pipeline: ^vk.Compute_Pipeline,
+		name:     string,
+		bindings: int,
+		push:     u32,
+	}{
+		{&executor.pipelines.gdn, "qwen4_gdn_trunk.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Params))},
+		{&executor.pipelines.qsa, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
+		{&executor.pipelines.ple, "qwen4_ple_batch.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
+		{&executor.pipelines.hc, "qwen4_hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
+		{&executor.pipelines.hc_fused, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Fused_Params))},
+	}
+	for entry in trunk_pipelines {
+		if err := qwen4_vk_hybrid_create_pipeline(executor, entry.pipeline, entry.name, entry.bindings, entry.push); err != .None {
+			return err
+		}
+	}
+	return .None
 }
 
 @(private)
@@ -1675,7 +2624,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 
 	total_slabs := executor.residency.total_slabs
 	if total_slabs <= 0 {
-		return .None
+		return qwen4_vk_hybrid_allocate_trunk_buffers(executor, loc)
 	}
 	slabs, slabs_err := make([]Qwen4_Vk_Hybrid_Slab, total_slabs, executor.allocator, loc)
 	if slabs_err != nil {
@@ -1705,7 +2654,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		}
 		remaining -= count
 	}
-	return .None
+	return qwen4_vk_hybrid_allocate_trunk_buffers(executor, loc)
 }
 
 @(private)
@@ -1752,21 +2701,348 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			if err := qwen4_vk_hybrid_transfer_dense(executor, &layer_data.weights[weight_index], view.data, padded); err != .None {
 				return err
 			}
+			// The router stays host-resident: the CPU router streams its 2 MiB
+			// per block every token, so reclaiming it would turn routing into
+			// an NVMe page-fault walk. The shared expert is GPU-only here.
+			if weight_index != int(Qwen4_Vk_Hybrid_Dense.Router) {
+				qwen4_vk_hybrid_dontneed(executor, view.data)
+			}
 		}
 	}
+	return .None
+}
+
+// qwen4_vk_hybrid_upload_chunked copies `total` bytes from `src` (zero-filled
+// past `len(src)`) into `dst` at `dst_offset`, through the shared staging
+// buffer in transfer-capacity chunks. It is the one upload path for tensors
+// larger than the staging buffer (the LM head alone is ~418 MiB).
+@(private)
+qwen4_vk_hybrid_upload_chunked :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	src: []u8,
+	total: u64,
+) -> Qwen4_Vk_Hybrid_Error {
+	if executor.transfer_capacity <= 0 || total == 0 || dst_offset+total > dst.size {
+		return .Invalid_Argument
+	}
+	staging := executor.transfer_staging.mapped
+	for offset: u64 = 0; offset < total; {
+		chunk := min(u64(executor.transfer_capacity), total-offset)
+		if offset < u64(len(src)) {
+			count := min(chunk, u64(len(src))-offset)
+			mem.copy(staging, raw_data(src[int(offset):]), int(count))
+			if count < chunk {
+				mem.set(rawptr(uintptr(staging)+uintptr(count)), 0, int(chunk-count))
+			}
+		} else {
+			mem.set(staging, 0, int(chunk))
+		}
+		if err := vk.copy_buffer(&executor.ctx, dst, &executor.transfer_staging, chunk, dst_offset+offset, 0); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		offset += chunk
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_upload_scaled_f32 uploads an F32 view multiplied by `scale`
+// (zero-padded to the same padded size the plain upload uses). It builds the
+// `1/streams`-scaled HC norm copies: scaling the norm row scales every GEMV
+// that reads the normed activation, which is how the HC pre-mix folds its
+// `1/streams` factor into the down projection without an elementwise pass.
+@(private)
+qwen4_vk_hybrid_upload_scaled_f32 :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	view: Tensor_View,
+	scale: f32,
+) -> Qwen4_Vk_Hybrid_Error {
+	values := qwen4_f32_tensor(view)
+	capacity := executor.transfer_capacity/size_of(f32)
+	if capacity <= 0 {
+		return .Invalid_Argument
+	}
+	staging := slice.reinterpret([]f32, slice.from_ptr((^u8)(executor.transfer_staging.mapped), executor.transfer_capacity))
+	for offset := 0; offset < len(values); {
+		count := min(capacity, len(values)-offset)
+		for index in 0 ..< count {
+			staging[index] = values[offset+index]*scale
+		}
+		if err := vk.copy_buffer(&executor.ctx, dst, &executor.transfer_staging, u64(count)*size_of(f32), u64(offset)*size_of(f32), 0); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		offset += count
+	}
+	padded := qwen4_vk_hybrid_padded_weight_bytes(view)
+	if padded > u64(len(values)*size_of(f32)) {
+		if err := qwen4_vk_hybrid_upload_chunked(executor, dst, u64(len(values)*size_of(f32)), nil, padded-u64(len(values)*size_of(f32))); err != .None {
+			return err
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_upload_trunk_tensor uploads one padded trunk weight to its
+// device buffer and hands the host pages back afterwards.
+@(private)
+qwen4_vk_hybrid_upload_trunk_tensor :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	view: Tensor_View,
+) -> Qwen4_Vk_Hybrid_Error {
+	padded := qwen4_vk_hybrid_padded_weight_bytes(view)
+	if padded == 0 {
+		return .Unsupported_Weights
+	}
+	if err := qwen4_vk_hybrid_create_buffer(executor, dst, padded, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+		return err
+	}
+	return qwen4_vk_hybrid_upload_chunked(executor, dst, 0, view.data, padded)
+}
+
+// qwen4_vk_hybrid_dontneed hands a tensor's page-aligned host range in shard
+// 0's `mmap` back to the kernel. The mapping is file-backed `MAP_PRIVATE`, so
+// a later access re-faults the exact file contents; synthetic fixtures (no
+// file) and any range outside shard 0's mapping are left untouched.
+@(private)
+qwen4_vk_hybrid_dontneed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, data: []u8) {
+	when ODIN_OS == .Linux {
+		if executor == nil || executor.weights == nil || len(data) == 0 {
+			return
+		}
+		file := executor.weights.file
+		if file == nil || len(file.shards) == 0 {
+			return
+		}
+		mapped := file.shards[0].mapped
+		if len(mapped) == 0 {
+			return
+		}
+		base := uintptr(raw_data(mapped))
+		start := uintptr(raw_data(data))
+		end := start+uintptr(len(data))
+		if start < base || end > base+uintptr(len(mapped)) {
+			return
+		}
+		page := uintptr(4096)
+		aligned_start := start & ~(page-1)
+		aligned_end := (end+page-1) & ~(page-1)
+		if aligned_end <= aligned_start {
+			return
+		}
+		_ = posix.posix_madvise(rawptr(aligned_start), c.size_t(aligned_end-aligned_start), .DONTNEED)
+		executor.host_reclaimed_bytes += u64(aligned_end-aligned_start)
+	}
+}
+
+// qwen4_vk_hybrid_upload_and_reclaim uploads one padded trunk tensor and
+// immediately hands its host pages back with MADV_DONTNEED.
+@(private)
+qwen4_vk_hybrid_upload_and_reclaim :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	view: Tensor_View,
+) -> Qwen4_Vk_Hybrid_Error {
+	if err := qwen4_vk_hybrid_upload_trunk_tensor(executor, dst, view); err != .None {
+		return err
+	}
+	qwen4_vk_hybrid_dontneed(executor, view.data)
+	return .None
+}
+
+// qwen4_vk_hybrid_upload_trunk_weights uploads every dense trunk tensor, the
+// output HC mixer and `output.weight` into DEVICE_LOCAL buffers, then
+// reclaims the corresponding host pages. Scaled HC norm copies are uploaded
+// from the same source view before its pages are handed back.
+@(private)
+qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	streams := cfg.hc_count
+	for &block, index in executor.weights.blocks {
+		layer_data := &executor.layers[index]
+		weight := &layer_data.trunk_weights
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)], block.hc_attn_down_inject); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)], block.hc_attn_up); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)], block.hc_ffn_down_inject); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)], block.hc_ffn_up); err != .None {
+			return err
+		}
+		norm_pairs: [2]struct {
+			buffer: ^vk.Buffer,
+			scaled: ^vk.Buffer,
+			view:   Tensor_View,
+		} = {
+			{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Norm)], &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Norm_Scaled)], block.hc_attn_norm},
+			{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Norm)], &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Norm_Scaled)], block.hc_ffn_norm},
+		}
+		for pair in norm_pairs {
+			padded := qwen4_vk_hybrid_padded_weight_bytes(pair.view)
+			if err := qwen4_vk_hybrid_create_buffer(executor, pair.buffer, padded, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_upload_chunked(executor, pair.buffer, 0, pair.view.data, padded); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_create_buffer(executor, pair.scaled, padded, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_upload_scaled_f32(executor, pair.scaled, pair.view, 1.0/f32(streams)); err != .None {
+				return err
+			}
+			qwen4_vk_hybrid_dontneed(executor, pair.view.data)
+		}
+		switch block.kind {
+		case .Recurrent:
+			gdn_views: [7]struct {
+				buffer: ^vk.Buffer,
+				view:   Tensor_View,
+			} = {
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)], block.attn_qkv_gate},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)], block.ssm_beta_alpha},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)], block.ssm_out},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)], block.ssm_conv1d},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)], block.ssm_a},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)], block.ssm_dt_bias},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)], block.ssm_norm},
+			}
+			for entry in gdn_views {
+				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
+					return err
+				}
+			}
+		case .Full_Attention, .Mtp:
+			qsa_views: [10]struct {
+				buffer: ^vk.Buffer,
+				view:   Tensor_View,
+			} = {
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], block.attn_q},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], block.attn_k},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], block.attn_v},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)], block.attn_output},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], block.indexer_q_proj},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], block.indexer_k_proj},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)], block.attn_q_norm},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)], block.attn_k_norm},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)], block.indexer_q_norm},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)], block.indexer_k_norm},
+			}
+			for entry in qsa_views {
+				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
+					return err
+				}
+			}
+		}
+		if block.has_ple {
+			ple_views: [5]struct {
+				buffer: ^vk.Buffer,
+				view:   Tensor_View,
+			} = {
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)], block.ple_key},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)], block.ple_value},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Key)], block.ple_norm_key},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Query)], block.ple_norm_query},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Conv)], block.ple_norm_conv},
+			}
+			for entry in ple_views {
+				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
+					return err
+				}
+			}
+		}
+		// Remember each projection's GEMV kernel; the descriptor pass and the
+		// record pass both dispatch through these.
+		kernels: [15]struct {
+			target: ^Qwen4_Vk_Hybrid_Gemv,
+			view:   Tensor_View,
+		} = {
+			{&layer_data.hc_attn_down_kernel, block.hc_attn_down_inject},
+			{&layer_data.hc_attn_up_kernel, block.hc_attn_up},
+			{&layer_data.hc_ffn_down_kernel, block.hc_ffn_down_inject},
+			{&layer_data.hc_ffn_up_kernel, block.hc_ffn_up},
+			{&layer_data.gdn_qkv_kernel, block.attn_qkv_gate},
+			{&layer_data.gdn_beta_kernel, block.ssm_beta_alpha},
+			{&layer_data.gdn_out_kernel, block.ssm_out},
+			{&layer_data.qsa_q_kernel, block.attn_q},
+			{&layer_data.qsa_k_kernel, block.attn_k},
+			{&layer_data.qsa_v_kernel, block.attn_v},
+			{&layer_data.qsa_out_kernel, block.attn_output},
+			{&layer_data.qsa_idx_q_kernel, block.indexer_q_proj},
+			{&layer_data.qsa_idx_k_kernel, block.indexer_k_proj},
+			{&layer_data.ple_key_kernel, block.ple_key},
+			{&layer_data.ple_val_kernel, block.ple_value},
+		}
+		for entry in kernels {
+			if len(entry.view.data) == 0 {
+				continue
+			}
+			kernel, supported := qwen4_vk_hybrid_dtype_kernel(entry.view.dtype)
+			if !supported {
+				return .Unsupported_Weights
+			}
+			entry.target^ = kernel
+		}
+	}
+	if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &executor.output_weight, executor.weights.output); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &executor.head_down, executor.weights.output_hc_down); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &executor.head_up, executor.weights.output_hc_up); err != .None {
+		return err
+	}
+	head_view := executor.weights.output_hc_norm
+	head_padded := qwen4_vk_hybrid_padded_weight_bytes(head_view)
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.head_norm, head_padded, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_upload_chunked(executor, &executor.head_norm, 0, head_view.data, head_padded); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.head_norm_scaled, head_padded, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_upload_scaled_f32(executor, &executor.head_norm_scaled, head_view, 1.0/f32(streams)); err != .None {
+		return err
+	}
+	qwen4_vk_hybrid_dontneed(executor, head_view.data)
+	output_kernel, output_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.output.dtype)
+	head_down_kernel, head_down_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.output_hc_down.dtype)
+	head_up_kernel, head_up_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.output_hc_up.dtype)
+	if !output_ok || !head_down_ok || !head_up_ok {
+		return .Unsupported_Weights
+	}
+	executor.output_kernel = output_kernel
+	executor.head_down_kernel = head_down_kernel
+	executor.head_up_kernel = head_up_kernel
 	return .None
 }
 
 @(private)
 qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	// One set per dense tensor, three per slab, and the three static sets:
-	// route, combine and SwiGLU.
+	// route, combine and SwiGLU. The GPU trunk adds, per layer, up to fifteen
+	// GEMV sets, eight HC sets and the three bind-time fused sets (GDN, QSA,
+	// PLE), plus eight global head/expand/silu/output sets.
 	set_count := u64(len(executor.layers))*QWEN4_VK_HYBRID_DENSE_COUNT +
 		u64(len(executor.slabs))*3 + 3
-	if set_count == 0 || set_count > u64(max(u32)) || set_count*6 > u64(max(u32)) {
+	if executor.trunk_enabled {
+		set_count += u64(len(executor.layers))*26 + 8
+	}
+	// Descriptors are budgeted at the widest set (the 16-binding QSA set);
+	// over-provisioning the pool is cheaper than auditing every set shape.
+	if set_count == 0 || set_count > u64(max(u32)) || set_count*16 > u64(max(u32)) {
 		return .Invalid_Argument
 	}
-	size := vulkan.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = u32(set_count*6)}
+	size := vulkan.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = u32(set_count*16)}
 	pool_info := vulkan.DescriptorPoolCreateInfo{
 		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
 		flags         = {.FREE_DESCRIPTOR_SET},
@@ -1898,6 +3174,290 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 			return down_err
 		}
 		slab.down = down_set
+	}
+	return qwen4_vk_hybrid_create_trunk_descriptors(executor)
+}
+
+// qwen4_vk_hybrid_make_gemv_set binds one GEMV (weights, activations, output)
+// triple into a fresh descriptor set.
+@(private)
+qwen4_vk_hybrid_make_gemv_set :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	weights, activations, output: ^vk.Buffer,
+) -> (set: vulkan.DescriptorSet, err: Qwen4_Vk_Hybrid_Error) {
+	ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = weights, range = weights.size},
+		{buffer = activations, range = activations.size},
+		{buffer = output, range = output.size},
+	}
+	err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.gemv[int(kernel)], &set, ranges[:])
+	return
+}
+
+// qwen4_vk_hybrid_make_hc_sets builds the four descriptor sets of one HC
+// mixer around the shared trunk scratch buffers. `post_input` is the buffer
+// the fused post-mix injects (the attn/FFN layer output); pass `want_post =
+// false` for the head mixer, which has no injection.
+@(private)
+qwen4_vk_hybrid_make_hc_sets :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	norm, norm_scaled, down, up, mixed_out, post_input: ^vk.Buffer,
+	want_post: bool,
+) -> (sets: Qwen4_Vk_Hybrid_Hc_Sets, err: Qwen4_Vk_Hybrid_Error) {
+	cfg := &executor.weights.cfg
+	tb := &executor.trunk_buffers
+	inject_view := Qwen4_Vk_Hybrid_Buffer_Range{
+		buffer = &tb.proj,
+		offset = u64(cfg.hc_low_rank)*size_of(f32),
+		range  = u64(cfg.hc_count)*size_of(f32),
+	}
+	scaled_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = &tb.res_hc, range = tb.res_hc.size},
+		{buffer = norm_scaled, range = norm_scaled.size},
+		{buffer = down, range = down.size},
+		{buffer = up, range = up.size},
+		{buffer = &tb.normed_down, range = tb.normed_down.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = mixed_out, range = mixed_out.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = mixed_out, range = mixed_out.size},
+	}
+	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.scaled, scaled_ranges[:]); err != .None {
+		return
+	}
+	unscaled_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = &tb.res_hc, range = tb.res_hc.size},
+		{buffer = norm, range = norm.size},
+		{buffer = down, range = down.size},
+		{buffer = up, range = up.size},
+		{buffer = &tb.normed_mix, range = tb.normed_mix.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = mixed_out, range = mixed_out.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = mixed_out, range = mixed_out.size},
+	}
+	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.unscaled, unscaled_ranges[:]); err != .None {
+		return
+	}
+	// The mix set reuses operation 2 as a pure sigmoid-gate mix: its up
+	// projection is bound to the GEMV gate row and its projection input to
+	// the ones row, so with `low_rank = 1` pushed at dispatch the gate
+	// logit collapses to exactly `gate[row] * 1.0`.
+	mix_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = &tb.res_hc, range = tb.res_hc.size},
+		{buffer = norm, range = norm.size},
+		{buffer = down, range = down.size},
+		{buffer = &tb.gate, range = tb.gate.size},
+		{buffer = &tb.normed_mix, range = tb.normed_mix.size},
+		{buffer = &tb.ones, range = tb.ones.size},
+		{buffer = mixed_out, range = mixed_out.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = mixed_out, range = mixed_out.size},
+	}
+	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.mix, mix_ranges[:]); err != .None {
+		return
+	}
+	if !want_post {
+		return sets, .None
+	}
+	post_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = &tb.res_hc, range = tb.res_hc.size},
+		{buffer = norm, range = norm.size},
+		{buffer = down, range = down.size},
+		{buffer = up, range = up.size},
+		{buffer = &tb.normed_mix, range = tb.normed_mix.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = mixed_out, range = mixed_out.size},
+		inject_view,
+		{buffer = post_input, range = post_input.size},
+	}
+	err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc_fused, &sets.post, post_ranges[:])
+	return
+}
+
+// qwen4_vk_hybrid_create_trunk_descriptors binds every trunk GEMV and HC set
+// (all but the bind-time GDN/QSA/PLE sets, which need the bound state's
+// caches). It runs once at init; recording never touches descriptor writes.
+@(private)
+qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	if !executor.trunk_enabled {
+		return .None
+	}
+	cfg := &executor.weights.cfg
+	tb := &executor.trunk_buffers
+	// In-place SiLU of the low-rank projection: the SwiGLU kernel computes
+	// `silu(gate) * up`, so with the ones row as `up` it is exactly `silu`.
+	silu_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = &tb.ones, range = tb.ones.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+	}
+	if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.swiglu, &executor.hc_silu_set, silu_ranges[:]); err != .None {
+		return err
+	}
+	inject_view := Qwen4_Vk_Hybrid_Buffer_Range{
+		buffer = &tb.proj,
+		offset = u64(cfg.hc_low_rank)*size_of(f32),
+		range  = u64(cfg.hc_count)*size_of(f32),
+	}
+	expand_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		{buffer = &tb.res_hc, range = tb.res_hc.size},
+		{buffer = &executor.head_norm, range = executor.head_norm.size},
+		{buffer = &executor.head_down, range = executor.head_down.size},
+		{buffer = &executor.head_up, range = executor.head_up.size},
+		{buffer = &tb.normed_mix, range = tb.normed_mix.size},
+		{buffer = &tb.proj, range = tb.proj.size},
+		{buffer = &tb.head_buf, range = tb.head_buf.size},
+		inject_view,
+		{buffer = &tb.embd_buf, range = tb.embd_buf.size},
+	}
+	if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc_fused, &executor.expand_set, expand_ranges[:]); err != .None {
+		return err
+	}
+	output_set, output_err := qwen4_vk_hybrid_make_gemv_set(executor, executor.output_kernel, &executor.output_weight, &tb.head_buf, &tb.logits_buf)
+	if output_err != .None {
+		return output_err
+	}
+	executor.output_set = output_set
+	head_down_set, head_down_err := qwen4_vk_hybrid_make_gemv_set(executor, executor.head_down_kernel, &executor.head_down, &tb.normed_down, &tb.proj)
+	if head_down_err != .None {
+		return head_down_err
+	}
+	executor.head_down_set = head_down_set
+	head_up_set, head_up_err := qwen4_vk_hybrid_make_gemv_set(executor, executor.head_up_kernel, &executor.head_up, &tb.proj, &tb.gate)
+	if head_up_err != .None {
+		return head_up_err
+	}
+	executor.head_up_set = head_up_set
+	head_hc, head_hc_err := qwen4_vk_hybrid_make_hc_sets(
+		executor,
+		&executor.head_norm,
+		&executor.head_norm_scaled,
+		&executor.head_down,
+		&executor.head_up,
+		&tb.head_buf,
+		&tb.head_buf,
+		false,
+	)
+	if head_hc_err != .None {
+		return head_hc_err
+	}
+	executor.head_hc = head_hc
+
+	for &layer_data, layer_index in executor.layers {
+		block := &executor.weights.blocks[layer_index]
+		tw := &layer_data.trunk_weights
+		ts := &layer_data.trunk_sets
+		bindings: [4]struct {
+			set:    ^vulkan.DescriptorSet,
+			kernel: Qwen4_Vk_Hybrid_Gemv,
+			weight: int,
+			act:    ^vk.Buffer,
+			out:    ^vk.Buffer,
+		} = {
+			{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)], layer_data.hc_attn_down_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down), &tb.normed_down, &tb.proj},
+			{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)], layer_data.hc_attn_up_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up), &tb.proj, &tb.gate},
+			{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)], layer_data.hc_ffn_down_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down), &tb.normed_down, &tb.proj},
+			{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)], layer_data.hc_ffn_up_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up), &tb.proj, &tb.gate},
+		}
+		for binding in bindings {
+			set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
+			if set_err != .None {
+				return set_err
+			}
+			binding.set^ = set
+		}
+		attn_hc, attn_err := qwen4_vk_hybrid_make_hc_sets(
+			executor,
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Norm)],
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Norm_Scaled)],
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)],
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)],
+			&tb.attn_mixed,
+			&tb.layer_out,
+			true,
+		)
+		if attn_err != .None {
+			return attn_err
+		}
+		layer_data.hc_attn = attn_hc
+		ffn_hc, ffn_err := qwen4_vk_hybrid_make_hc_sets(
+			executor,
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Norm)],
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Norm_Scaled)],
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)],
+			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)],
+			&tb.ffn_mixed,
+			&executor.buffers.output,
+			true,
+		)
+		if ffn_err != .None {
+			return ffn_err
+		}
+		layer_data.hc_ffn = ffn_hc
+		switch block.kind {
+		case .Recurrent:
+			gdn_bindings: [3]struct {
+				set:    ^vulkan.DescriptorSet,
+				kernel: Qwen4_Vk_Hybrid_Gemv,
+				weight: int,
+				act:    ^vk.Buffer,
+				out:    ^vk.Buffer,
+			} = {
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)], layer_data.gdn_qkv_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate), &tb.attn_mixed, &tb.gdn_conv_input},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)], layer_data.gdn_beta_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha), &tb.attn_mixed, &tb.gdn_beta_alpha},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)], layer_data.gdn_out_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out), &tb.gdn_out, &tb.layer_out},
+			}
+			for binding in gdn_bindings {
+				set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
+				if set_err != .None {
+					return set_err
+				}
+				binding.set^ = set
+			}
+		case .Full_Attention, .Mtp:
+			qsa_bindings: [6]struct {
+				set:    ^vulkan.DescriptorSet,
+				kernel: Qwen4_Vk_Hybrid_Gemv,
+				weight: int,
+				act:    ^vk.Buffer,
+				out:    ^vk.Buffer,
+			} = {
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], layer_data.qsa_q_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q), &tb.attn_mixed, &tb.q_packed},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], layer_data.qsa_k_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K), &tb.attn_mixed, &tb.k_buf},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], layer_data.qsa_v_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V), &tb.attn_mixed, &tb.v_buf},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)], layer_data.qsa_out_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output), &tb.attn_out_buf, &tb.layer_out},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], layer_data.qsa_idx_q_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q), &tb.attn_mixed, &tb.idx_q_buf},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K), &tb.attn_mixed, &tb.idx_k_buf},
+			}
+			for binding in qsa_bindings {
+				set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
+				if set_err != .None {
+					return set_err
+				}
+				binding.set^ = set
+			}
+		}
+		if block.has_ple {
+			ple_bindings: [2]struct {
+				set:    ^vulkan.DescriptorSet,
+				kernel: Qwen4_Vk_Hybrid_Gemv,
+				weight: int,
+				act:    ^vk.Buffer,
+				out:    ^vk.Buffer,
+			} = {
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)], layer_data.ple_key_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key), &tb.ple_emb_buf, &tb.ple_key_buf},
+				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)], layer_data.ple_val_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value), &tb.ple_emb_buf, &tb.ple_val_buf},
+			}
+			for binding in ple_bindings {
+				set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
+				if set_err != .None {
+					return set_err
+				}
+				binding.set^ = set
+			}
+		}
 	}
 	return .None
 }
@@ -2037,6 +3597,151 @@ qwen4_vk_hybrid_destroy_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	}
 }
 
+// qwen4_vk_hybrid_allocate_trunk_buffers allocates the GPU trunk's activation
+// graph and host readback slots. A no-op when the trunk is disabled (synthetic
+// MoE-only executors keep their previous footprint exactly).
+@(private)
+qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	loc := #caller_location,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !executor.trunk_enabled {
+		return .None
+	}
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	streams := cfg.hc_count
+	hidden := streams*width
+	low_rank := cfg.hc_low_rank
+	qk_dim := cfg.head_count*cfg.ssm_state_size
+	v_dim := cfg.ssm_time_step_rank*cfg.ssm_state_size
+	conv_channels := 2*qk_dim+2*v_dim
+	kv_dim := cfg.head_count_kv*cfg.key_length
+	q_dim := cfg.head_count*cfg.key_length
+	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
+	ple_in := max(2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length, 1)
+	dev := vk.Buffer_Kind.Device_Local
+	host := vk.Buffer_Kind.Host_Visible
+	Dev_Spec :: struct {
+		buffer: ^vk.Buffer,
+		kind:   vk.Buffer_Kind,
+		elems:  int,
+	}
+	specs: [31]Dev_Spec = {
+		{&executor.trunk_buffers.res_hc, dev, hidden},
+		{&executor.trunk_buffers.normed_down, dev, hidden},
+		{&executor.trunk_buffers.normed_mix, dev, hidden},
+		{&executor.trunk_buffers.proj, dev, low_rank+streams},
+		{&executor.trunk_buffers.gate, dev, hidden},
+		{&executor.trunk_buffers.attn_mixed, dev, width},
+		{&executor.trunk_buffers.ffn_mixed, dev, width},
+		{&executor.trunk_buffers.layer_out, dev, width},
+		{&executor.trunk_buffers.gdn_conv_input, dev, conv_channels},
+		{&executor.trunk_buffers.gdn_beta_alpha, dev, 2*cfg.ssm_time_step_rank},
+		{&executor.trunk_buffers.gdn_out, dev, v_dim},
+		{&executor.trunk_buffers.q_packed, dev, 2*q_dim},
+		{&executor.trunk_buffers.q_buf, dev, q_dim},
+		{&executor.trunk_buffers.q_gate_buf, dev, q_dim},
+		{&executor.trunk_buffers.k_buf, dev, kv_dim},
+		{&executor.trunk_buffers.v_buf, dev, kv_dim},
+		{&executor.trunk_buffers.attn_out_buf, dev, q_dim},
+		{&executor.trunk_buffers.idx_q_buf, dev, idx_q_dim},
+		{&executor.trunk_buffers.idx_k_buf, dev, cfg.indexer_key_length},
+		{&executor.trunk_buffers.ple_key_buf, dev, hidden},
+		{&executor.trunk_buffers.ple_val_buf, dev, width},
+		{&executor.trunk_buffers.ple_gated, dev, hidden},
+		{&executor.trunk_buffers.ple_gates, dev, streams},
+		{&executor.trunk_buffers.ple_normalized, dev, hidden},
+		{&executor.trunk_buffers.head_buf, dev, width},
+		{&executor.trunk_buffers.ones, dev, low_rank},
+		{&executor.trunk_buffers.embd_buf, host, width},
+		{&executor.trunk_buffers.ple_emb_buf, host, ple_in},
+		{&executor.trunk_buffers.ffn_readback, host, width},
+		{&executor.trunk_buffers.res_readback, host, hidden},
+		{&executor.trunk_buffers.logits_buf, host, cfg.vocab_size},
+	}
+	for spec in specs {
+		if spec.elems <= 0 {
+			return .Invalid_Argument
+		}
+		if err := qwen4_vk_hybrid_create_buffer(executor, spec.buffer, u64(spec.elems)*size_of(f32), spec.kind); err != .None {
+			return err
+		}
+	}
+	// The one-tap HC mix reads a constant 1.0 lane (see the pre-mix helper);
+	// fill the whole ones row once here through the staging buffer.
+	ones, ones_err := make([]f32, low_rank, executor.allocator, loc)
+	if ones_err != nil {
+		return .Out_Of_Memory
+	}
+	defer delete(ones, executor.allocator, loc)
+	for &value in ones {
+		value = 1.0
+	}
+	if err := qwen4_vk_hybrid_upload_chunked(executor, &executor.trunk_buffers.ones, 0, slice.to_bytes(ones), u64(low_rank)*size_of(f32)); err != .None {
+		return err
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_destroy_trunk_buffers releases the trunk activation graph.
+// Zero buffers are safe destroys, so a trunk-less executor is a no-op.
+@(private)
+qwen4_vk_hybrid_destroy_trunk_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	buffers := [31]^vk.Buffer{
+		&executor.trunk_buffers.res_hc,
+		&executor.trunk_buffers.normed_down,
+		&executor.trunk_buffers.normed_mix,
+		&executor.trunk_buffers.proj,
+		&executor.trunk_buffers.gate,
+		&executor.trunk_buffers.attn_mixed,
+		&executor.trunk_buffers.ffn_mixed,
+		&executor.trunk_buffers.layer_out,
+		&executor.trunk_buffers.gdn_conv_input,
+		&executor.trunk_buffers.gdn_beta_alpha,
+		&executor.trunk_buffers.gdn_out,
+		&executor.trunk_buffers.q_packed,
+		&executor.trunk_buffers.q_buf,
+		&executor.trunk_buffers.q_gate_buf,
+		&executor.trunk_buffers.k_buf,
+		&executor.trunk_buffers.v_buf,
+		&executor.trunk_buffers.attn_out_buf,
+		&executor.trunk_buffers.idx_q_buf,
+		&executor.trunk_buffers.idx_k_buf,
+		&executor.trunk_buffers.ple_key_buf,
+		&executor.trunk_buffers.ple_val_buf,
+		&executor.trunk_buffers.ple_gated,
+		&executor.trunk_buffers.ple_gates,
+		&executor.trunk_buffers.ple_normalized,
+		&executor.trunk_buffers.head_buf,
+		&executor.trunk_buffers.ones,
+		&executor.trunk_buffers.embd_buf,
+		&executor.trunk_buffers.ple_emb_buf,
+		&executor.trunk_buffers.ffn_readback,
+		&executor.trunk_buffers.res_readback,
+		&executor.trunk_buffers.logits_buf,
+	}
+	for &buffer in buffers {
+		vk.destroy_buffer(&executor.ctx, buffer)
+	}
+}
+
+// qwen4_vk_hybrid_destroy_bind_buffers releases the bound state's device
+// caches. Descriptor sets pointing at them live in the executor pool and are
+// reclaimed when the pool is destroyed; a rebind simply stops using them.
+@(private)
+qwen4_vk_hybrid_destroy_bind_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	bind := &executor.trunk_bind
+	buffers := [10]^vk.Buffer{
+		&bind.recurrent, &bind.conv, &bind.k_cache, &bind.v_cache, &bind.idx_raw,
+		&bind.idx_pool, &bind.pool_scores, &bind.token_mask, &bind.ple_conv, &bind.ple_conv_weight,
+	}
+	for &buffer in buffers {
+		vk.destroy_buffer(&executor.ctx, buffer)
+	}
+	bind^ = {}
+}
+
 @(private)
 qwen4_vk_hybrid_transfer_dense :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -2112,6 +3817,11 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
+	// No reclamation here: during warmup an expert cycles through slabs and
+	// the CPU tier, and dropping its host pages on every promotion would turn
+	// each re-read into a random-fault NVMe walk. The slab-resident set is
+	// reclaimed in one pass when promotions freeze (steady state), where the
+	// placement is stable and the CPU tier serves only non-resident experts.
 	return .None
 }
 
@@ -2212,6 +3922,812 @@ qwen4_vk_hybrid_run_cpu_shared :: proc(
 @(private)
 qwen4_vk_hybrid_mat_weight :: proc(view: Tensor_View) -> cpu.Mat_Weight {
 	return {data = view.data, dtype = view.dtype, rows = view.rows, cols = view.cols}
+}
+
+// qwen4_vk_hybrid_upload_f16_as_f32 widens an f16 cache into a device f32
+// region in transfer-capacity tiles (the GPU KV/indexer caches are f32).
+@(private)
+qwen4_vk_hybrid_upload_f16_as_f32 :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	src: []u16,
+) -> Qwen4_Vk_Hybrid_Error {
+	capacity := executor.transfer_capacity/size_of(f32)
+	if capacity <= 0 {
+		return .Invalid_Argument
+	}
+	staging := slice.reinterpret([]f32, slice.from_ptr((^u8)(executor.transfer_staging.mapped), executor.transfer_capacity))
+	for offset := 0; offset < len(src); {
+		count := min(capacity, len(src)-offset)
+		for index in 0 ..< count {
+			staging[index] = quant.f16_to_f32(src[offset+index])
+		}
+		if err := vk.copy_buffer(&executor.ctx, dst, &executor.transfer_staging, u64(count)*size_of(f32), dst_offset+u64(offset)*size_of(f32), 0); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		offset += count
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_sync_trunk_state uploads the bound host state's recurrent,
+// KV, indexer and PLE histories into the device caches. It runs at bind time
+// and whenever a sequence restarts at position zero, so a `qwen4_state_reset`
+// on the host is adopted exactly (the device copies become the zeroed host
+// caches again).
+@(private)
+qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	state := executor.trunk_bind.state
+	if state == nil {
+		return .Invalid_Argument
+	}
+	cfg := &executor.weights.cfg
+	bind := &executor.trunk_bind
+	max_seq := bind.max_seq
+	kv_dim := cfg.head_count_kv*cfg.key_length
+	idx_dim := cfg.indexer_key_length
+	kpool := qwen4_state_compress_ratio(cfg)
+	if kpool <= 0 {
+		kpool = 4
+	}
+	pools := max(max_seq/kpool, 1)
+	conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
+	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
+	for layer := 0; layer < len(executor.layers); layer += 1 {
+		block := &executor.weights.blocks[layer]
+		layer_data := &executor.layers[layer]
+		switch block.kind {
+		case .Recurrent:
+			conv := state.recurrent[layer].conv
+			rec := state.recurrent[layer].state
+			if len(conv) < conv_elems || len(rec) < rec_elems {
+				return .Unsupported_Weights
+			}
+			if err := qwen4_vk_hybrid_upload_chunked(
+				executor,
+				&bind.conv,
+				u64(layer_data.rec_slot)*bind.conv_stride,
+				slice.to_bytes(conv[:conv_elems]),
+				u64(conv_elems)*size_of(f32),
+			); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_upload_chunked(
+				executor,
+				&bind.recurrent,
+				u64(layer_data.rec_slot*rec_elems)*size_of(f32),
+				slice.to_bytes(rec[:rec_elems]),
+				u64(rec_elems)*size_of(f32),
+			); err != .None {
+				return err
+			}
+		case .Full_Attention, .Mtp:
+			attn := &state.attention[layer]
+			slot := layer_data.attn_slot
+			if len(attn.k) < max_seq*kv_dim || len(attn.v) < max_seq*kv_dim ||
+				len(attn.idx_raw) < max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
+				return .Unsupported_Weights
+			}
+			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.k_cache, u64(slot)*bind.k_stride, attn.k[:max_seq*kv_dim]); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.v_cache, u64(slot)*bind.k_stride, attn.v[:max_seq*kv_dim]); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim]); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.idx_pool, u64(slot)*bind.idx_pool_stride, attn.idx_pooled[:pools*idx_dim]); err != .None {
+				return err
+			}
+		}
+	}
+	if len(cfg.ple.layers) > 0 {
+		ple := &state.ple
+		if !ple.has_table || len(ple.conv_hist) == 0 || len(ple.conv_weight) == 0 {
+			return .Unsupported_Weights
+		}
+		if err := qwen4_vk_hybrid_upload_chunked(executor, &bind.ple_conv, 0, slice.to_bytes(ple.conv_hist), u64(len(ple.conv_hist))*size_of(f32)); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_upload_chunked(executor, &bind.ple_conv_weight, 0, slice.to_bytes(ple.conv_weight), u64(len(ple.conv_weight))*size_of(f32)); err != .None {
+			return err
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_bind_trunk makes `state`'s caches the device ones,
+// allocating the packed device buffers and their GDN/QSA/PLE descriptor sets
+// on first use (or when the state or its length changes) and uploading the
+// host contents. `force_sync` re-uploads without reallocating, which is the
+// position-zero restart path. Per-layer recurrent/attention slots are stamped
+// into the layer table for the record passes.
+@(private)
+qwen4_vk_hybrid_bind_trunk :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	state: ^Qwen4_State,
+	force_sync: bool,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !executor.trunk_enabled || state == nil {
+		return .Unsupported_Weights
+	}
+	cfg := &executor.weights.cfg
+	hidden := cfg.hc_count*cfg.embedding_length
+	if state.max_seq <= 0 || len(state.recurrent) != cfg.trunk_block_count ||
+		len(state.attention) != cfg.trunk_block_count || len(state.res_hc) < hidden {
+		return .Invalid_Argument
+	}
+	bind := &executor.trunk_bind
+	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {
+		if force_sync {
+			return qwen4_vk_hybrid_sync_trunk_state(executor)
+		}
+		return .None
+	}
+	// Validate the host caches before dropping any currently bound state.
+	kv_dim := cfg.head_count_kv*cfg.key_length
+	idx_dim := cfg.indexer_key_length
+	kpool := qwen4_state_compress_ratio(cfg)
+	if kpool <= 0 {
+		kpool = 4
+	}
+	pools := max(state.max_seq/kpool, 1)
+	conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
+	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
+	has_ple := false
+	for layer in 0 ..< cfg.trunk_block_count {
+		block := &executor.weights.blocks[layer]
+		switch block.kind {
+		case .Recurrent:
+			if len(state.recurrent[layer].conv) < conv_elems || len(state.recurrent[layer].state) < rec_elems {
+				return .Unsupported_Weights
+			}
+		case .Full_Attention, .Mtp:
+			attn := &state.attention[layer]
+			if len(attn.k) < state.max_seq*kv_dim || len(attn.v) < state.max_seq*kv_dim ||
+				len(attn.idx_raw) < state.max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
+				return .Unsupported_Weights
+			}
+		}
+		if block.has_ple {
+			has_ple = true
+			ple := &state.ple
+			if !ple.has_table || len(ple.conv_weight) != hidden*cfg.ple.conv_kernel ||
+				len(ple.conv_hist) != (cfg.ple.conv_kernel-1)*cfg.ple.ngram_size*hidden {
+				return .Unsupported_Weights
+			}
+		}
+	}
+
+	qwen4_vk_hybrid_destroy_bind_buffers(executor)
+	bind = &executor.trunk_bind
+	alignment := executor.alignment
+	if alignment == 0 {
+		alignment = QWEN4_VK_HYBRID_ALIGNMENT_FLOOR
+	}
+	conv_layer := u64(conv_elems)*size_of(f32)
+	bind.conv_stride = qwen4_vk_hybrid_align_up(conv_layer, alignment)
+	k_layer := u64(state.max_seq*kv_dim)*size_of(f32)
+	bind.k_stride = qwen4_vk_hybrid_align_up(k_layer, alignment)
+	idx_raw_layer := u64(state.max_seq*idx_dim)*size_of(f32)
+	bind.idx_raw_stride = qwen4_vk_hybrid_align_up(idx_raw_layer, alignment)
+	idx_pool_layer := u64(pools*idx_dim)*size_of(f32)
+	bind.idx_pool_stride = qwen4_vk_hybrid_align_up(idx_pool_layer, alignment)
+	score_layer := u64(pools)*size_of(f32)
+	bind.score_stride = qwen4_vk_hybrid_align_up(score_layer, alignment)
+	mask_layer := u64(state.max_seq+pools)*size_of(f32)
+	bind.mask_stride = qwen4_vk_hybrid_align_up(mask_layer, alignment)
+
+	rec_count := 0
+	attn_count := 0
+	for layer in 0 ..< cfg.trunk_block_count {
+		layer_data := &executor.layers[layer]
+		if executor.weights.blocks[layer].kind == .Recurrent {
+			layer_data.rec_slot = rec_count
+			rec_count += 1
+		} else {
+			layer_data.attn_slot = attn_count
+			attn_count += 1
+		}
+	}
+	allocations: [8]struct {
+		buffer: ^vk.Buffer,
+		bytes:  u64,
+	} = {
+		{&bind.recurrent, max(u64(rec_count*rec_elems), 1)*size_of(f32)},
+		{&bind.conv, max(u64(rec_count)*bind.conv_stride, 1)},
+		{&bind.k_cache, max(u64(attn_count)*bind.k_stride, 1)},
+		{&bind.v_cache, max(u64(attn_count)*bind.k_stride, 1)},
+		{&bind.idx_raw, max(u64(attn_count)*bind.idx_raw_stride, 1)},
+		{&bind.idx_pool, max(u64(attn_count)*bind.idx_pool_stride, 1)},
+		{&bind.pool_scores, max(u64(attn_count)*bind.score_stride, 1)},
+		{&bind.token_mask, max(u64(attn_count)*bind.mask_stride, 1)},
+	}
+	for allocation in allocations {
+		if err := qwen4_vk_hybrid_create_buffer(executor, allocation.buffer, allocation.bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); err != .None {
+			qwen4_vk_hybrid_destroy_bind_buffers(executor)
+			return err
+		}
+	}
+	if has_ple {
+		ple := &state.ple
+		if err := qwen4_vk_hybrid_create_buffer(executor, &bind.ple_conv, u64(len(ple.conv_hist))*size_of(f32), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+			qwen4_vk_hybrid_destroy_bind_buffers(executor)
+			return err
+		}
+		if err := qwen4_vk_hybrid_create_buffer(executor, &bind.ple_conv_weight, u64(len(ple.conv_weight))*size_of(f32), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+			qwen4_vk_hybrid_destroy_bind_buffers(executor)
+			return err
+		}
+	}
+	bind.state = state
+	bind.max_seq = state.max_seq
+
+	tb := &executor.trunk_buffers
+	for layer in 0 ..< cfg.trunk_block_count {
+		block := &executor.weights.blocks[layer]
+		layer_data := &executor.layers[layer]
+		tw := &layer_data.trunk_weights
+		if block.kind == .Recurrent {
+			ranges := [10]Qwen4_Vk_Hybrid_Buffer_Range{
+				{buffer = &tb.gdn_conv_input, range = tb.gdn_conv_input.size},
+				{buffer = &bind.conv, offset = u64(layer_data.rec_slot)*bind.conv_stride, range = conv_layer},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)].size},
+				{buffer = &tb.gdn_beta_alpha, range = tb.gdn_beta_alpha.size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)].size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)].size},
+				{buffer = &bind.recurrent, range = bind.recurrent.size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)].size},
+				{buffer = &tb.gdn_out, range = tb.gdn_out.size},
+				// Snapshot slot: never written (snapshot_enabled = 0), bound
+				// over one layer's state so the range is valid.
+				{buffer = &bind.recurrent, range = u64(rec_elems)*size_of(f32)},
+			}
+			if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.gdn, &layer_data.gdn_set, ranges[:]); err != .None {
+				qwen4_vk_hybrid_destroy_bind_buffers(executor)
+				return err
+			}
+		} else {
+			slot := u64(layer_data.attn_slot)
+			ranges := [16]Qwen4_Vk_Hybrid_Buffer_Range{
+				{buffer = &tb.q_buf, range = tb.q_buf.size},
+				{buffer = &tb.k_buf, range = tb.k_buf.size},
+				{buffer = &tb.v_buf, range = tb.v_buf.size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)].size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)].size},
+				{buffer = &bind.k_cache, offset = slot*bind.k_stride, range = k_layer},
+				{buffer = &bind.v_cache, offset = slot*bind.k_stride, range = k_layer},
+				{buffer = &tb.idx_q_buf, range = tb.idx_q_buf.size},
+				{buffer = &bind.idx_raw, offset = slot*bind.idx_raw_stride, range = idx_raw_layer},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)].size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)].size},
+				{buffer = &bind.idx_pool, offset = slot*bind.idx_pool_stride, range = idx_pool_layer},
+				{buffer = &bind.pool_scores, offset = slot*bind.score_stride, range = score_layer},
+				{buffer = &bind.token_mask, offset = slot*bind.mask_stride, range = mask_layer},
+				{buffer = &tb.attn_out_buf, range = tb.attn_out_buf.size},
+				{buffer = &tb.q_gate_buf, range = tb.q_gate_buf.size},
+			}
+			if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.qsa, &layer_data.qsa_set, ranges[:]); err != .None {
+				qwen4_vk_hybrid_destroy_bind_buffers(executor)
+				return err
+			}
+		}
+		if block.has_ple {
+			ranges := [13]Qwen4_Vk_Hybrid_Buffer_Range{
+				{buffer = &tb.res_hc, range = tb.res_hc.size},
+				{buffer = &tb.ple_key_buf, range = tb.ple_key_buf.size},
+				{buffer = &tb.ple_val_buf, range = tb.ple_val_buf.size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Key)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Key)].size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Query)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Query)].size},
+				{buffer = &tb.ple_gated, range = tb.ple_gated.size},
+				{buffer = &tb.ple_gates, range = tb.ple_gates.size},
+				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Conv)], range = tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Conv)].size},
+				{buffer = &bind.ple_conv_weight, range = bind.ple_conv_weight.size},
+				{buffer = &bind.ple_conv, range = bind.ple_conv.size},
+				// Operation 2 writes hidden + gated + conv back over the
+				// residual: the output binding aliases `res_hc` itself
+				// (each lane reads its own channel before writing it).
+				{buffer = &tb.res_hc, range = tb.res_hc.size},
+				{buffer = &tb.ple_normalized, range = tb.ple_normalized.size},
+				{buffer = &tb.res_hc, range = tb.res_hc.size},
+			}
+			if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.ple, &layer_data.ple_set, ranges[:]); err != .None {
+				qwen4_vk_hybrid_destroy_bind_buffers(executor)
+				return err
+			}
+		}
+	}
+	bind.bound = true
+	return qwen4_vk_hybrid_sync_trunk_state(executor)
+}
+
+// qwen4_vk_hybrid_cmd_copy_begin orders preceding compute writes before the
+// recorded transfers that follow.
+@(private)
+qwen4_vk_hybrid_cmd_copy_begin :: proc(command: ^vk.Command) {
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_READ, .SHADER_WRITE},
+		dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+}
+
+@(private)
+qwen4_vk_hybrid_cmd_copy_raw :: proc(
+	command: ^vk.Command,
+	src: ^vk.Buffer,
+	src_offset: u64,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	size: u64,
+) {
+	region := vulkan.BufferCopy{
+		srcOffset = vulkan.DeviceSize(src_offset),
+		dstOffset = vulkan.DeviceSize(dst_offset),
+		size      = vulkan.DeviceSize(size),
+	}
+	vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
+}
+
+// qwen4_vk_hybrid_cmd_copy_end publishes recorded transfers to compute
+// shaders, or to the host when the destination is a readback slot.
+@(private)
+qwen4_vk_hybrid_cmd_copy_end :: proc(command: ^vk.Command, to_host: bool) {
+	dst_stage: vulkan.PipelineStageFlags
+	dst_access: vulkan.AccessFlags
+	if to_host {
+		dst_stage = {.HOST}
+		dst_access = {.HOST_READ}
+	} else {
+		dst_stage = {.COMPUTE_SHADER}
+		dst_access = {.SHADER_READ, .SHADER_WRITE}
+	}
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.TRANSFER_WRITE},
+		dstAccessMask = dst_access,
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, dst_stage, {}, 1, &barrier, 0, nil, 0, nil)
+}
+
+// qwen4_vk_hybrid_dispatch_hc records one `qwen4_hc` operation (0 = stream
+// RMSNorm, 2 = sigmoid-gate stream mix) for a single token.
+@(private)
+qwen4_vk_hybrid_dispatch_hc :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	operation: u32,
+	low_rank: u32,
+	groups: u32,
+) {
+	cfg := &executor.weights.cfg
+	pipeline := &executor.pipelines.hc
+	params := Qwen4_Vk_Hybrid_Hc_Params{
+		operation = operation,
+		streams   = u32(cfg.hc_count),
+		width     = u32(cfg.embedding_length),
+		low_rank  = low_rank,
+		eps       = cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, groups)
+}
+
+// qwen4_vk_hybrid_dispatch_hc_fused records one fused HC stage. Only modes
+// 1 (post-mix inject) and 2 (expand) are ever dispatched: the projections
+// in mode 0's pre-mix are far too serial for one workgroup and always run
+// through the multi-CU GEMVs instead.
+@(private)
+qwen4_vk_hybrid_dispatch_hc_fused :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	mode: u32,
+) {
+	cfg := &executor.weights.cfg
+	pipeline := &executor.pipelines.hc_fused
+	params := Qwen4_Vk_Hybrid_Hc_Fused_Params{
+		mode     = mode,
+		streams  = u32(cfg.hc_count),
+		width    = u32(cfg.embedding_length),
+		low_rank = u32(cfg.hc_low_rank),
+		eps      = cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, 1)
+}
+
+// qwen4_vk_hybrid_record_hc_premix records one HC pre-mix into `mixed_out`
+// (bound into the sets): per-stream RMSNorm, the down/inject GEMV, the
+// low-rank SiLU, the up GEMV and the sigmoid-gate stream mix. The norm
+// weights carry a `1/streams` factor in their scaled copy, so the down GEMV
+// output is already the scaled projection the CPU mixer computes; the mix
+// then divides by `streams` itself over the unscaled normed row (operation
+// 2 with a one-tap up projection: gate row times the constant 1.0 lane).
+@(private)
+qwen4_vk_hybrid_record_hc_premix :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	sets: Qwen4_Vk_Hybrid_Hc_Sets,
+	down_set: vulkan.DescriptorSet,
+	up_set: vulkan.DescriptorSet,
+	down_kernel: Qwen4_Vk_Hybrid_Gemv,
+	up_kernel: Qwen4_Vk_Hybrid_Gemv,
+	down_rows: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	streams := cfg.hc_count
+	width := cfg.embedding_length
+	hidden := streams*width
+	low_rank := cfg.hc_low_rank
+	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.scaled, 0, u32(low_rank), u32(streams))
+	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.unscaled, 0, u32(low_rank), u32(streams))
+	vk.cmd_barrier_compute(command)
+	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, down_kernel, down_set, down_rows, hidden, 0); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	{
+		pipeline := &executor.pipelines.swiglu
+		params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(low_rank)}
+		vk.cmd_bind_pipeline(command, pipeline)
+		qwen4_vk_hybrid_bind_set(command, pipeline, executor.hc_silu_set)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, u32((low_rank+63)/64))
+	}
+	vk.cmd_barrier_compute(command)
+	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, up_kernel, up_set, hidden, low_rank, 0); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.mix, 2, 1, u32((width+63)/64))
+	return .None
+}
+
+// qwen4_vk_hybrid_record_gdn records one Gated DeltaNet mixer: the merged
+// QKVZ projection and beta/alpha projection, the fused trunk recurrence,
+// and the output projection into the shared layer-output buffer.
+@(private)
+qwen4_vk_hybrid_record_gdn :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	layer_data := &executor.layers[layer]
+	qk_dim := cfg.head_count*cfg.ssm_state_size
+	v_dim := cfg.ssm_time_step_rank*cfg.ssm_state_size
+	width := cfg.embedding_length
+	if err := qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, layer_data.gdn_qkv_kernel,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)],
+		2*qk_dim+2*v_dim, width, 0,
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, layer_data.gdn_beta_kernel,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
+		2*cfg.ssm_time_step_rank, width, 0,
+	); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	{
+		pipeline := &executor.pipelines.gdn
+		params := Qwen4_Vk_Hybrid_Gdn_Params{
+			n_qk_heads       = u32(cfg.head_count),
+			n_v_heads        = u32(cfg.ssm_time_step_rank),
+			head_dim         = u32(cfg.ssm_state_size),
+			kernel_size      = u32(cfg.ssm_conv_kernel),
+			n_tokens         = 1,
+			snapshot_enabled = 0,
+			state_offset     = u32(layer_data.rec_slot*cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size),
+			eps              = cfg.rms_epsilon,
+		}
+		vk.cmd_bind_pipeline(command, pipeline)
+		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.gdn_set)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, u32(cfg.head_count))
+	}
+	vk.cmd_barrier_compute(command)
+	return qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, layer_data.gdn_out_kernel,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
+		width, v_dim, 0,
+	)
+}
+
+// qwen4_vk_hybrid_record_qsa records one full-attention mixer at `pos`: the
+// Q/K/V and indexer projections, the packed Q|gate split and indexer-key
+// append as in-command-buffer copies, then the five batched QSA operations
+// and the output projection.
+@(private)
+qwen4_vk_hybrid_record_qsa :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+	pos: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	layer_data := &executor.layers[layer]
+	tb := &executor.trunk_buffers
+	bind := &executor.trunk_bind
+	width := cfg.embedding_length
+	key_length := cfg.key_length
+	kv_dim := cfg.head_count_kv*key_length
+	q_dim := cfg.head_count*key_length
+	idx_heads := cfg.indexer_head_count
+	idx_dim := cfg.indexer_key_length
+	kpool := qwen4_state_compress_ratio(cfg)
+	if kpool <= 0 {
+		return .Unsupported_Weights
+	}
+	projections: [5]struct {
+		set:    vulkan.DescriptorSet,
+		kernel: Qwen4_Vk_Hybrid_Gemv,
+		rows:   int,
+	} = {
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], layer_data.qsa_q_kernel, 2*q_dim},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], layer_data.qsa_k_kernel, kv_dim},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], layer_data.qsa_v_kernel, kv_dim},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], layer_data.qsa_idx_q_kernel, idx_heads*idx_dim},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, idx_dim},
+	}
+	for projection in projections {
+		if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, projection.kernel, projection.set, projection.rows, width, 0); err != .None {
+			return err
+		}
+	}
+	vk.cmd_barrier_compute(command)
+	// The packed Q projection interleaves Q and gate per head; the batch
+	// shader wants them as two contiguous buffers. The indexer key appends
+	// to this layer's raw-key cache at `pos` for the pooling operation.
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	row_bytes := u64(key_length)*size_of(f32)
+	for head in 0 ..< cfg.head_count {
+		head_offset := u64(head*2*key_length)*size_of(f32)
+		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.q_packed, head_offset, &tb.q_buf, u64(head)*row_bytes, row_bytes)
+		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.q_packed, head_offset+row_bytes, &tb.q_gate_buf, u64(head)*row_bytes, row_bytes)
+	}
+	idx_offset := u64(layer_data.attn_slot)*bind.idx_raw_stride + u64(pos*idx_dim)*size_of(f32)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.idx_k_buf, 0, &bind.idx_raw, idx_offset, u64(idx_dim)*size_of(f32))
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+
+	pool_total := (pos+1)/kpool
+	new_pools := pool_total-pos/kpool
+	params := Qwen4_Vk_Hybrid_Qsa_Params{
+		operation   = 0,
+		seq_len     = u32(pos+1),
+		pos_offset  = u32(pos),
+		token_count = 1,
+		max_seq     = u32(bind.max_seq),
+		n_head      = u32(cfg.head_count),
+		n_head_kv   = u32(cfg.head_count_kv),
+		head_dim    = u32(key_length),
+		idx_heads   = u32(idx_heads),
+		idx_dim     = u32(idx_dim),
+		kpool       = u32(kpool),
+		top_k       = u32(cpu.QWEN4_QSA_TOP_K),
+		pool_top_k  = u32(cpu.QWEN4_QSA_POOL_TOP_K),
+		n_rot       = u32(cfg.rope_dim),
+		freq_base   = cfg.rope_freq_base,
+		eps         = cfg.rms_epsilon,
+		scale       = 1.0/math.sqrt_f32(f32(key_length)),
+	}
+	groups: [5][2]u32 = {
+		{u32(cfg.head_count+cfg.head_count_kv), 1},
+		{u32(idx_heads+new_pools), 1},
+		{u32(max(pool_total, 1)), 1},
+		{1, 1},
+		{u32(cfg.head_count), 1},
+	}
+	pipeline := &executor.pipelines.qsa
+	for operation in 0 ..< 5 {
+		params.operation = u32(operation)
+		vk.cmd_bind_pipeline(command, pipeline)
+		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, groups[operation][0], groups[operation][1])
+		if operation < 4 {
+			vk.cmd_barrier_compute(command)
+		}
+	}
+	vk.cmd_barrier_compute(command)
+	return qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, layer_data.qsa_out_kernel,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
+		width, q_dim, 0,
+	)
+}
+
+// qwen4_vk_hybrid_record_ple records the layer-1 per-layer embedding mixer:
+// the key/value projections of the gathered embedding rows, then the four
+// batched PLE operations, whose output aliases the residual buffer.
+@(private)
+qwen4_vk_hybrid_record_ple :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	layer_data := &executor.layers[layer]
+	width := cfg.embedding_length
+	hidden := cfg.hc_count*width
+	ple_in := 2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length
+	if err := qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, layer_data.ple_key_kernel,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)],
+		hidden, ple_in, 0,
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, layer_data.ple_val_kernel,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)],
+		width, ple_in, 0,
+	); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	pipeline := &executor.pipelines.ple
+	for operation in 0 ..< 4 {
+		params := Qwen4_Vk_Hybrid_Ple_Params{
+			operation        = u32(operation),
+			streams          = u32(cfg.hc_count),
+			width            = u32(width),
+			kernel_size      = u32(cfg.ple.conv_kernel),
+			dilation         = u32(cfg.ple.ngram_size),
+			tokens           = 1,
+			snapshot_enabled = 0,
+			eps              = cfg.rms_epsilon,
+		}
+		vk.cmd_bind_pipeline(command, pipeline)
+		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.ple_set)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, u32(cfg.hc_count), 1)
+		if operation < 3 {
+			vk.cmd_barrier_compute(command)
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_record_dense_block records one layer's full dense block
+// (PLE, HC attn pre-mix, token mixer, HC attn post-inject, HC FFN pre-mix)
+// and the copy of the FFN input into the host readback slot. The caller
+// barriers around it and owns submission.
+@(private)
+qwen4_vk_hybrid_record_dense_block :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+	pos: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	block := &executor.weights.blocks[layer]
+	layer_data := &executor.layers[layer]
+	tb := &executor.trunk_buffers
+	low_rows := cfg.hc_low_rank+cfg.hc_count
+	if block.has_ple {
+		if err := qwen4_vk_hybrid_record_ple(executor, command, layer); err != .None {
+			return err
+		}
+		vk.cmd_barrier_compute(command)
+	}
+	if err := qwen4_vk_hybrid_record_hc_premix(
+		executor, command, layer_data.hc_attn,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)],
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)],
+		layer_data.hc_attn_down_kernel, layer_data.hc_attn_up_kernel, low_rows,
+	); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	switch block.kind {
+	case .Recurrent:
+		if err := qwen4_vk_hybrid_record_gdn(executor, command, layer); err != .None {
+			return err
+		}
+	case .Full_Attention, .Mtp:
+		if err := qwen4_vk_hybrid_record_qsa(executor, command, layer, pos); err != .None {
+			return err
+		}
+	}
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_dispatch_hc_fused(executor, command, layer_data.hc_attn.post, 1)
+	vk.cmd_barrier_compute(command)
+	if err := qwen4_vk_hybrid_record_hc_premix(
+		executor, command, layer_data.hc_ffn,
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)],
+		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)],
+		layer_data.hc_ffn_down_kernel, layer_data.hc_ffn_up_kernel, low_rows,
+	); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
+	qwen4_vk_hybrid_cmd_copy_end(command, true)
+	return .None
+}
+
+// qwen4_vk_hybrid_compute_ple_emb gathers this token's PLE embedding rows on
+// the host (the cold IQ4_NL table read, exactly as the CPU path does) and
+// publishes them into the host-visible projection input slot.
+@(private)
+qwen4_vk_hybrid_compute_ple_emb :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	state: ^Qwen4_State,
+	token_id: i32,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &state.cfg
+	ple := &state.ple
+	s := &state.scratch
+	if !ple.has_table {
+		return .Unsupported_Weights
+	}
+	heads := 2*cfg.ple.heads_per_ngram
+	dim := cfg.ple.embedding_length
+	history := [2]i64{i64(ple.history[0]), i64(ple.history[1])}
+	cpu.qwen4_ple_hash_token(
+		s.ple_rows,
+		i64(token_id),
+		history[:],
+		cfg.ple.layer_multipliers,
+		ple.head_offsets,
+		ple.head_vocab_sizes,
+		cfg.ple.heads_per_ngram,
+		i64(cfg.ple.eos_token_id),
+		i64(cfg.ple.image_token_id),
+	)
+	dummy := [1]u32{0}
+	for head in 0 ..< heads {
+		row := int(s.ple_rows[head])
+		data, ok := ple_cold_cache_row(&ple.cache, row)
+		if !ok {
+			return .Unsupported_Weights
+		}
+		cpu.qwen4_ple_embed_rows_iq4_nl(s.ple_emb[head*dim:(head+1)*dim], data, dummy[:], 1, dim)
+	}
+	mem.copy(executor.trunk_buffers.ple_emb_buf.mapped, raw_data(s.ple_emb[:heads*dim]), heads*dim*size_of(f32))
+	return .None
+}
+
+// qwen4_vk_hybrid_stamp_reset / _stamp / _stamp_elapsed drive the per-command
+// -buffer GPU timestamps. They are no-ops when the queue cannot timestamp.
+@(private)
+qwen4_vk_hybrid_stamp_reset :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command) {
+	if executor.stamps.valid {
+		vk.cmd_reset_timestamps(command, &executor.stamps)
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_stamp :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, index: u32) {
+	if executor.stamps.valid {
+		vk.cmd_write_timestamp(command, &executor.stamps, index)
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_stamp_elapsed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, begin, end: u32) -> u64 {
+	if !executor.stamps.valid {
+		return 0
+	}
+	nanoseconds, err := vk.elapsed_ns(&executor.ctx, executor.stamps, begin, end)
+	if err != .None {
+		return 0
+	}
+	return nanoseconds
 }
 
 @(private)
