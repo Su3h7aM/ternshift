@@ -8,7 +8,7 @@ import "core:strings"
 import "core:testing"
 import "vendor:vulkan"
 
-// Matches local_size_x in shaders/vec_add.comp.
+// Matches local_size_x in shaders/lfm3_vec_add.comp.
 VEC_ADD_LOCAL_SIZE :: 64
 
 // Runs the vec_add compute shader end to end on the real GPU: upload inputs,
@@ -54,7 +54,7 @@ run_vec_add :: proc(t: ^testing.T, item_count: int) {
 		budget.heap_count,
 	)
 
-	shader, shader_err := load_shader("vec_add.spv")
+	shader, shader_err := load_shader("lfm3_vec_add.spv")
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping GPU test: %s; run `mise run shaders` first",
@@ -401,7 +401,7 @@ make_cache_home :: proc(t: ^testing.T) -> (dir: string, ok: bool) {
 
 @(private)
 load_test_shader :: proc() -> (bytecode: Shader_Bytecode, ok: bool) {
-	loaded, err := load_shader("vec_add.spv")
+	loaded, err := load_shader("lfm3_vec_add.spv")
 	if err != .None {
 		fmt.printfln("skipping pipeline cache test: %s; run `mise run shaders` first", vk_error_string(err))
 		return {}, false
