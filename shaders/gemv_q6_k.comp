@@ -1,0 +1,84 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uint words[];
+} weights;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+} params;
+
+uint load_byte(uint byte_offset) {
+	return (weights.words[byte_offset >> 2u] >> ((byte_offset & 3u) * 8u)) & 0xffu;
+}
+
+uint load_u16(uint byte_offset) {
+	return load_byte(byte_offset) | (load_byte(byte_offset + 1u) << 8u);
+}
+
+uint load_unaligned_word(uint byte_offset) {
+	uint word_index = byte_offset >> 2u;
+	uint shift = (byte_offset & 3u) * 8u;
+	uint low = weights.words[word_index];
+	if (shift == 0u) {
+		return low;
+	}
+	uint high = weights.words[word_index + 1u];
+	return (low >> shift) | (high << (32u - shift));
+}
+
+uvec4 unpack_bytes(uint word) {
+	return uvec4(word & 0xffu, (word >> 8u) & 0xffu, (word >> 16u) & 0xffu, word >> 24u);
+}
+
+void main() {
+	uint subgroups_per_workgroup = gl_WorkGroupSize.x * gl_WorkGroupSize.y / gl_SubgroupSize;
+	uint row = gl_WorkGroupID.x * subgroups_per_workgroup + gl_SubgroupID;
+	if (row >= params.n) {
+		return;
+	}
+
+	uint blocks_per_row = params.k / 256u;
+	uint row_offset = row * blocks_per_row * 210u;
+	float partial = 0.0;
+	for (uint k = gl_SubgroupInvocationID * 4u; k < params.k; k += gl_SubgroupSize * 4u) {
+		uint block_index = k / 256u;
+		uint block_k = k & 255u;
+		uint block_offset = row_offset + block_index * 210u;
+		uint half_index = block_k / 128u;
+		uint group = (block_k & 127u) / 32u;
+		uint lane = block_k & 31u;
+		uint ql_index = half_index * 64u + lane + ((group & 1u) != 0u ? 32u : 0u);
+		uvec4 ql = unpack_bytes(load_unaligned_word(block_offset + ql_index));
+		uvec4 qh = unpack_bytes(load_unaligned_word(block_offset + 128u + half_index * 32u + lane));
+		uint shift = (group >= 2u ? 4u : 0u);
+		uvec4 quant = ((ql >> uvec4(shift)) & uvec4(0x0fu)) |
+			(((qh >> uvec4(group * 2u)) & uvec4(0x03u)) << uvec4(4u));
+		vec4 signed_quant = vec4(ivec4(quant) - ivec4(32));
+
+		uint scale_index = half_index * 8u + group * 2u + lane / 16u;
+		int scale = int(load_byte(block_offset + 192u + scale_index) << 24u) >> 24;
+		float d = unpackHalf2x16(load_u16(block_offset + 208u)).x;
+		vec4 weight = vec4(d * float(scale)) * signed_quant;
+		partial += dot(weight, activations.values[k >> 2u]);
+	}
+
+	float result = subgroupAdd(partial);
+	if (gl_SubgroupInvocationID == 0u) {
+		output_data.values[params.output_offset + row] = result;
+	}
+}
