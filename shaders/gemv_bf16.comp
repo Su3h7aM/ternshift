@@ -1,0 +1,87 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BF16 GEMV for Wave64 GCN. Each lane loads one coalesced uvec4 (eight BF16
+// values), keeps its eight activation registers, and reuses them for four rows.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+} params;
+
+#define ROWS_PER_LANE 4
+
+float bf16_to_f32(uint value) {
+	return uintBitsToFloat(value << 16u);
+}
+
+float dot_bf16_pair(uvec4 packed, vec4 x0, vec4 x1) {
+	float sum = 0.0;
+	sum = fma(bf16_to_f32(packed.x), x0.x, sum);
+	sum = fma(bf16_to_f32(packed.x >> 16u), x0.y, sum);
+	sum = fma(bf16_to_f32(packed.y), x0.z, sum);
+	sum = fma(bf16_to_f32(packed.y >> 16u), x0.w, sum);
+	sum = fma(bf16_to_f32(packed.z), x1.x, sum);
+	sum = fma(bf16_to_f32(packed.z >> 16u), x1.y, sum);
+	sum = fma(bf16_to_f32(packed.w), x1.z, sum);
+	sum = fma(bf16_to_f32(packed.w >> 16u), x1.w, sum);
+	return sum;
+}
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint lanes_per_row_log2 = params.lanes_per_row_log2;
+	uint lanes_per_row = 1u << lanes_per_row_log2;
+	uint rows_per_wave = (64u >> lanes_per_row_log2) * ROWS_PER_LANE;
+	uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	uint row_base = wave_row + (lane >> lanes_per_row_log2) * ROWS_PER_LANE;
+	uint units_per_row = params.k >> 3u;
+	uint lane_unit = lane & (lanes_per_row - 1u);
+
+	uint rows[ROWS_PER_LANE];
+	float accumulators[ROWS_PER_LANE];
+	for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		rows[r] = min(row_base + r, params.n - 1u) * units_per_row;
+		accumulators[r] = 0.0;
+	}
+
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+		vec4 x[2];
+		x[0] = activations.values[unit * 2u];
+		x[1] = activations.values[unit * 2u + 1u];
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			uvec4 packed = weight_data.vectors[rows[r] + unit];
+			accumulators[r] += dot_bf16_pair(packed, x[0], x[1]);
+		}
+	}
+
+	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
+		uint out_row = wave_row + rr;
+		float partial = 0.0;
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			if (row_base + r == out_row) {
+				partial += accumulators[r];
+			}
+		}
+		float total = subgroupAdd(partial);
+		if (lane == 0u && out_row < params.n) {
+			output_data.values[params.output_offset + out_row] = total;
+		}
+	}
+}

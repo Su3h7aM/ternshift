@@ -1,0 +1,104 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Q8_0 GEMV for Wave64 GCN. A lane owns one 32-value block and reuses its
+// activation registers across four output rows. Q8_0's 34-byte stride alternates
+// the block header and payload between 32-bit alignments, so payload words are
+// assembled from aligned uint loads without requiring byte-storage features.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uint words[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+} params;
+
+#define ROWS_PER_LANE 4
+
+uint load_u32_unaligned(uint byte_offset) {
+	uint word_index = byte_offset >> 2u;
+	uint shift = (byte_offset & 3u) * 8u;
+	uint low = weight_data.words[word_index];
+	if (shift == 0u) {
+		return low;
+	}
+	return (low >> shift) | (weight_data.words[word_index + 1u] << (32u - shift));
+}
+
+uint load_u16_aligned2(uint byte_offset) {
+	uint word = weight_data.words[byte_offset >> 2u];
+	return (word >> ((byte_offset & 2u) * 8u)) & 0xffffu;
+}
+
+vec4 unpack_i8x4(uint packed) {
+	return vec4(
+		float(int(packed << 24u) >> 24),
+		float(int(packed << 16u) >> 24),
+		float(int(packed << 8u) >> 24),
+		float(int(packed) >> 24));
+}
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint lanes_per_row_log2 = params.lanes_per_row_log2;
+	uint lanes_per_row = 1u << lanes_per_row_log2;
+	uint rows_per_wave = (64u >> lanes_per_row_log2) * ROWS_PER_LANE;
+	uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	uint row_base = wave_row + (lane >> lanes_per_row_log2) * ROWS_PER_LANE;
+	uint blocks_per_row = params.k >> 5u;
+	uint lane_unit = lane & (lanes_per_row - 1u);
+
+	uint rows[ROWS_PER_LANE];
+	float accumulators[ROWS_PER_LANE];
+	for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		rows[r] = min(row_base + r, params.n - 1u) * blocks_per_row;
+		accumulators[r] = 0.0;
+	}
+
+	for (uint unit = lane_unit; unit < blocks_per_row; unit += lanes_per_row) {
+		vec4 x[8];
+		uint x_base = unit * 8u;
+		for (uint chunk = 0u; chunk < 8u; ++chunk) {
+			x[chunk] = activations.values[x_base + chunk];
+		}
+
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			uint row = rows[r];
+			uint block_byte = (row + unit) * 34u;
+			float d = unpackHalf2x16(load_u16_aligned2(block_byte)).x;
+			uint qs_byte = block_byte + 2u;
+			for (uint chunk = 0u; chunk < 8u; ++chunk) {
+				vec4 q = unpack_i8x4(load_u32_unaligned(qs_byte + chunk * 4u));
+				accumulators[r] = fma(d, dot(q, x[chunk]), accumulators[r]);
+			}
+		}
+	}
+
+	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
+		uint out_row = wave_row + rr;
+		float partial = 0.0;
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			if (row_base + r == out_row) {
+				partial += accumulators[r];
+			}
+		}
+		float total = subgroupAdd(partial);
+		if (lane == 0u && out_row < params.n) {
+			output_data.values[params.output_offset + out_row] = total;
+		}
+	}
+}

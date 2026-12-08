@@ -1,0 +1,70 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Full softmax over the router logits followed by stable top-k selection and
+// denominator-clamped renormalization, matching qwen4_moe_route.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Logits {
+	float values[];
+} logits;
+
+layout(std430, binding = 1) writeonly buffer Top_Ids {
+	uint values[];
+} top_ids;
+
+layout(std430, binding = 2) writeonly buffer Top_Weights {
+	float values[];
+} top_weights;
+
+layout(push_constant) uniform Params {
+	uint experts;
+	uint top_k;
+	float renorm_floor;
+} params;
+
+shared float probabilities[256];
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	float local_max = -3.402823466e+38;
+	for (uint expert = lane; expert < params.experts; expert += 64u) {
+		local_max = max(local_max, logits.values[expert]);
+	}
+	float max_logit = subgroupMax(local_max);
+
+	float local_sum = 0.0;
+	for (uint expert = lane; expert < params.experts; expert += 64u) {
+		float value = exp(logits.values[expert] - max_logit);
+		probabilities[expert] = value;
+		local_sum += value;
+	}
+	float total = subgroupAdd(local_sum);
+	for (uint expert = lane; expert < params.experts; expert += 64u) {
+		probabilities[expert] /= total;
+	}
+	barrier();
+
+	if (lane == 0u) {
+		float selected_sum = 0.0;
+		for (uint slot = 0u; slot < params.top_k; ++slot) {
+			uint best_index = 0u;
+			float best_probability = -1.0;
+			for (uint expert = 0u; expert < params.experts; ++expert) {
+				if (probabilities[expert] > best_probability) {
+					best_probability = probabilities[expert];
+					best_index = expert;
+				}
+			}
+			top_ids.values[slot] = best_index;
+			top_weights.values[slot] = best_probability;
+			selected_sum += best_probability;
+			probabilities[best_index] = -1.0;
+		}
+		float denominator = max(selected_sum, params.renorm_floor);
+		for (uint slot = 0u; slot < params.top_k; ++slot) {
+			top_weights.values[slot] /= denominator;
+		}
+	}
+}

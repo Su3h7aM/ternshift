@@ -1,0 +1,1258 @@
+package vk
+
+import "core:fmt"
+import "core:math"
+import "core:slice"
+import "core:testing"
+import "vendor:vulkan"
+import "../cpu"
+import "../quant"
+
+// Push-constant layouts mirror the Qwen4 shader interfaces.
+Qwen4_HC_Params :: struct #packed {
+	operation: u32,
+	streams:   u32,
+	width:     u32,
+	low_rank:  u32,
+	eps:       f32,
+}
+
+Qwen4_GDN_Params :: struct #packed {
+	n_qk_heads: u32,
+	n_v_heads:  u32,
+	head_dim:   u32,
+	kernel_size: u32,
+	eps:        f32,
+}
+
+Qwen4_PLE_Params :: struct #packed {
+	operation:   u32,
+	streams:     u32,
+	width:       u32,
+	kernel_size: u32,
+	dilation:    u32,
+	eps:         f32,
+}
+
+Qwen4_MoE_Params :: struct #packed {
+	experts:      u32,
+	top_k:        u32,
+	renorm_floor: f32,
+}
+
+#assert(size_of(Qwen4_HC_Params) == 20)
+#assert(size_of(Qwen4_GDN_Params) == 20)
+#assert(size_of(Qwen4_PLE_Params) == 24)
+#assert(size_of(Qwen4_MoE_Params) == 12)
+
+Qwen4_Test_Pipeline :: struct {
+	pipeline: Compute_Pipeline,
+	set:      vulkan.DescriptorSet,
+}
+
+qwen4_pipeline_create :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	shader_name: string,
+	bindings: int,
+	push_size: u32,
+) -> (result: Qwen4_Test_Pipeline, ok: bool) {
+	shader, shader_err := load_shader(shader_name)
+	if shader_err != .None {
+		testing.expectf(t, false, "%s: %s; run `mise run shaders` first", shader_name, vk_error_string(shader_err))
+		return {}, false
+	}
+	defer destroy_shader(&shader)
+
+	pipeline, pipeline_err := create_compute_pipeline(ctx, shader.words, bindings, push_size)
+	if pipeline_err != .None {
+		testing.expectf(t, false, "%s pipeline: %s", shader_name, vk_error_string(pipeline_err))
+		return {}, false
+	}
+	set, set_err := allocate_descriptor_set(ctx, &pipeline)
+	if set_err != .None {
+		testing.expectf(t, false, "%s descriptor set: %s", shader_name, vk_error_string(set_err))
+		destroy_compute_pipeline(ctx, &pipeline)
+		return {}, false
+	}
+	return Qwen4_Test_Pipeline{pipeline = pipeline, set = set}, true
+}
+
+qwen4_pipeline_destroy :: proc(ctx: ^Compute_Context, pipeline: ^Qwen4_Test_Pipeline) {
+	destroy_compute_pipeline(ctx, &pipeline.pipeline)
+	pipeline^ = {}
+}
+
+qwen4_buffer_create :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	size: u64,
+	kind: Buffer_Kind,
+) -> (buffer: Buffer, ok: bool) {
+	created, err := create_buffer(ctx, size, kind)
+	if err != .None {
+		testing.expectf(t, false, "create_buffer (%d bytes): %s", size, vk_error_string(err))
+		return {}, false
+	}
+	return created, true
+}
+
+qwen4_upload_raw :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	bytes: []u8,
+	extra_bytes: int = 0,
+) -> (buffer: Buffer, ok: bool) {
+	buffer, ok = qwen4_buffer_create(t, ctx, u64(len(bytes) + extra_bytes), .Device_Local)
+	if !ok {
+		return {}, false
+	}
+	if err := upload_bytes(ctx, &buffer, bytes); err != .None {
+		testing.expectf(t, false, "upload_bytes: %s", vk_error_string(err))
+		destroy_buffer(ctx, &buffer)
+		return {}, false
+	}
+	return buffer, true
+}
+
+qwen4_upload_f32 :: proc(t: ^testing.T, ctx: ^Compute_Context, values: []f32) -> (buffer: Buffer, ok: bool) {
+	return qwen4_upload_raw(t, ctx, slice.to_bytes(values))
+}
+
+qwen4_download_f32 :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	buffer: ^Buffer,
+	count: int,
+) -> (values: []f32, ok: bool) {
+	values = make([]f32, count)
+	if err := download_bytes(ctx, buffer, slice.to_bytes(values)); err != .None {
+		testing.expectf(t, false, "download_bytes: %s", vk_error_string(err))
+		delete(values)
+		return nil, false
+	}
+	return values, true
+}
+
+qwen4_dispatch_single :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	pipeline: ^Qwen4_Test_Pipeline,
+	buffers: []^Buffer,
+	push: rawptr,
+	push_size: u32,
+	groups_x: u32,
+) -> bool {
+	command, command_err := cmd_begin(ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "cmd_begin: %s", vk_error_string(command_err))
+		return false
+	}
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if bind_err := cmd_bind_buffers(&command, pipeline.set, buffers); bind_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "cmd_bind_buffers: %s", vk_error_string(bind_err))
+		return false
+	}
+	cmd_push_constants(&command, &pipeline.pipeline, push, push_size)
+	cmd_dispatch(&command, groups_x)
+	if err := cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "compute dispatch: %s", vk_error_string(err))
+		return false
+	}
+	return true
+}
+
+qwen4_expect_close :: proc(t: ^testing.T, got, want: []f32, label: string) {
+	if len(got) != len(want) {
+		testing.expectf(t, false, "%s: got %d values, want %d", label, len(got), len(want))
+		return
+	}
+	max_abs_error: f32
+	max_rel_error: f32
+	worst := 0
+	for i in 0..<len(want) {
+		abs_error := math.abs(got[i] - want[i])
+		rel_scale := math.max(math.abs(want[i]), 1e-3)
+		rel_error := abs_error / rel_scale
+		if abs_error > max_abs_error {
+			max_abs_error = abs_error
+			worst = i
+		}
+		max_rel_error = math.max(max_rel_error, rel_error)
+	}
+	fmt.printfln("%s: max_abs_err=%v max_rel_err=%v at %d", label, max_abs_error, max_rel_error, worst)
+	testing.expectf(
+		t,
+		max_abs_error < 1e-4 && max_rel_error < 1e-4,
+		"%s mismatch at %d: got %v want %v; max_abs_err=%v max_rel_err=%v",
+		label,
+		worst,
+		got[worst],
+		want[worst],
+		max_abs_error,
+		max_rel_error,
+	)
+}
+
+qwen4_rand :: proc(state: ^u32) -> f32 {
+	state^ = state^ * u32(1664525) + u32(1013904223)
+	return f32(state^ >> 8) * (2.0 / f32(1 << 24)) - 1.0
+}
+
+qwen4_fill_random :: proc(values: []f32, seed: u32, scale: f32 = 1.0) {
+	state := seed
+	for &value in values {
+		value = qwen4_rand(&state) * scale
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Wave64 GEMV kernels and steady-state bandwidth
+// ---------------------------------------------------------------------------
+
+qwen4_reference_gemv_q8_0 :: proc(weights: []quant.Block_Q8_0, x, expected: []f32, n, k: int) {
+	blocks_per_row := k / quant.QK8_0
+	for row in 0..<n {
+		sum := f32(0)
+		for block in 0..<blocks_per_row {
+			decoded := quant.dequantize_q8_0(weights[row*blocks_per_row+block])
+			for i in 0..<quant.QK8_0 {
+				sum += decoded[i] * x[block*quant.QK8_0+i]
+			}
+		}
+		expected[row] = sum
+	}
+}
+
+qwen4_reference_gemv_iq4_xs :: proc(weights: []quant.Block_IQ4_XS, x, expected: []f32, n, k: int) {
+	blocks_per_row := k / quant.QK_K
+	for row in 0..<n {
+		sum := f32(0)
+		for block in 0..<blocks_per_row {
+			decoded := quant.dequantize_iq4_xs(weights[row*blocks_per_row+block])
+			for i in 0..<quant.QK_K {
+				sum += decoded[i] * x[block*quant.QK_K+i]
+			}
+		}
+		expected[row] = sum
+	}
+}
+
+qwen4_reference_gemv_bf16 :: proc(weights: []u16, x, expected: []f32, n, k: int) {
+	for row in 0..<n {
+		sum := f32(0)
+		for i in 0..<k {
+			sum += quant.bf16_to_f32(weights[row*k+i]) * x[i]
+		}
+		expected[row] = sum
+	}
+}
+
+qwen4_gemv_case :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	pipeline: ^Qwen4_Test_Pipeline,
+	weights: []u8,
+	x: []f32,
+	expected: []f32,
+	n, k, unit: int,
+	label: string,
+) {
+	weight_buffer, weight_ok := qwen4_upload_raw(t, ctx, weights, GEMV_WEIGHT_TAIL_BYTES)
+	if !weight_ok {
+		return
+	}
+	defer destroy_buffer(ctx, &weight_buffer)
+	x_buffer, x_ok := qwen4_upload_f32(t, ctx, x)
+	if !x_ok {
+		return
+	}
+	defer destroy_buffer(ctx, &x_buffer)
+	output_buffer, output_ok := qwen4_buffer_create(t, ctx, u64(n*size_of(f32)), .Device_Local)
+	if !output_ok {
+		return
+	}
+	defer destroy_buffer(ctx, &output_buffer)
+
+	command, command_err := cmd_begin(ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "%s cmd_begin: %s", label, vk_error_string(command_err))
+		return
+	}
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if bind_err := cmd_bind_buffers(
+		&command,
+		pipeline.set,
+		[]^Buffer{&weight_buffer, &x_buffer, &output_buffer},
+	); bind_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "%s bind: %s", label, vk_error_string(bind_err))
+		return
+	}
+	gemv_dispatch(&command, ctx, &pipeline.pipeline, n, k, unit, GEMV_ROWS_PER_LANE, 0)
+	if err := cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "%s submit: %s", label, vk_error_string(err))
+		return
+	}
+	actual, actual_ok := qwen4_download_f32(t, ctx, &output_buffer, n)
+	if !actual_ok {
+		return
+	}
+	defer delete(actual)
+	qwen4_expect_close(t, actual, expected, label)
+}
+
+qwen4_benchmark_gemv :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	pipeline: ^Qwen4_Test_Pipeline,
+	weights: []u8,
+	x: []f32,
+	n, k, unit: int,
+	label: string,
+) -> f64 {
+	weight_buffer, weight_ok := qwen4_upload_raw(t, ctx, weights, GEMV_WEIGHT_TAIL_BYTES)
+	if !weight_ok {
+		return 0
+	}
+	defer destroy_buffer(ctx, &weight_buffer)
+	x_buffer, x_ok := qwen4_upload_f32(t, ctx, x)
+	if !x_ok {
+		return 0
+	}
+	defer destroy_buffer(ctx, &x_buffer)
+	output_count := n * (GEMV_WARMUP_DISPATCHES + GEMV_BENCH_DISPATCHES)
+	output_buffer, output_ok := qwen4_buffer_create(t, ctx, u64(output_count*size_of(f32)), .Device_Local)
+	if !output_ok {
+		return 0
+	}
+	defer destroy_buffer(ctx, &output_buffer)
+	queries, query_err := create_timestamp_queries(ctx, u32(2*GEMV_BENCH_PASSES))
+	if query_err != .None {
+		testing.expectf(t, false, "%s timestamp pool: %s", label, vk_error_string(query_err))
+		return 0
+	}
+	defer destroy_timestamp_queries(ctx, &queries)
+
+	command, command_err := cmd_begin(ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "%s cmd_begin: %s", label, vk_error_string(command_err))
+		return 0
+	}
+	cmd_reset_timestamps(&command, &queries)
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if bind_err := cmd_bind_buffers(
+		&command,
+		pipeline.set,
+		[]^Buffer{&weight_buffer, &x_buffer, &output_buffer},
+	); bind_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "%s bind: %s", label, vk_error_string(bind_err))
+		return 0
+	}
+	for index in 0..<GEMV_WARMUP_DISPATCHES {
+		gemv_dispatch(&command, ctx, &pipeline.pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
+	}
+	for pass in 0..<GEMV_BENCH_PASSES {
+		cmd_write_timestamp(&command, &queries, u32(2*pass))
+		for index in 0..<GEMV_BENCH_DISPATCHES {
+			gemv_dispatch(
+				&command,
+				ctx,
+				&pipeline.pipeline,
+				n,
+				k,
+				unit,
+				GEMV_ROWS_PER_LANE,
+				(GEMV_WARMUP_DISPATCHES+index)*n,
+			)
+		}
+		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
+	}
+	if err := cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "%s submit: %s", label, vk_error_string(err))
+		return 0
+	}
+
+	best_ns := u64(0)
+	for pass in 0..<GEMV_BENCH_PASSES {
+		elapsed, elapsed_err := elapsed_ns(ctx, queries, u32(2*pass), u32(2*pass+1))
+		if elapsed_err != .None {
+			testing.expectf(t, false, "%s timestamp read: %s", label, vk_error_string(elapsed_err))
+			return 0
+		}
+		if elapsed > 0 && (best_ns == 0 || elapsed < best_ns) {
+			best_ns = elapsed
+		}
+	}
+	testing.expectf(t, best_ns > 0, "%s needs positive GPU duration", label)
+	if best_ns == 0 {
+		return 0
+	}
+	gb_per_second := f64(len(weights) * GEMV_BENCH_DISPATCHES) / f64(best_ns)
+	fmt.printfln("%s %dx%d: %v GB/s after %d warmup dispatches", label, n, k, gb_per_second, GEMV_WARMUP_DISPATCHES)
+	return gb_per_second
+}
+
+qwen4_fill_activations :: proc(x: []f32) {
+	for &value, i in x {
+		value = 0.2 + f32(i % 11) * 0.00390625
+	}
+}
+
+qwen4_fill_q8_weights :: proc(weights: []quant.Block_Q8_0) {
+	for &block, block_index in weights {
+		block.d = quant.f32_to_f16(0.00390625 + f32(block_index % 3) * 0.000244140625)
+		for &value, i in block.qs {
+			value = i8(1 + (i*7+block_index*3)%31)
+		}
+	}
+}
+
+qwen4_fill_iq4_xs_weights :: proc(weights: []quant.Block_IQ4_XS) {
+	for &block, block_index in weights {
+		block.d = quant.f32_to_f16(0.0009765625)
+		for sub_block in 0..<8 {
+			scale := u8(33 + (sub_block+block_index)%8)
+			block.scales_l[sub_block/2] |= (scale & 0x0f) << u8((sub_block & 1) * 4)
+			block.scales_h |= u16((scale >> 4) & 0x03) << u16(sub_block * 2)
+		}
+		for &value, i in block.qs {
+			low := u8(8 + (i+block_index)%8)
+			high := u8(8 + (i*3+block_index)%8)
+			value = low | (high << 4)
+		}
+	}
+}
+
+qwen4_fill_bf16_weights :: proc(weights: []u16) {
+	for &value, i in weights {
+		value = quant.f32_to_bf16(0.05 + f32(i % 13) * 0.001953125)
+	}
+}
+
+qwen4_run_gemv_correctness :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	q8_pipeline, iq4_pipeline, bf16_pipeline: ^Qwen4_Test_Pipeline,
+) {
+	n :: 7
+	k :: 2048
+	x := make([]f32, k)
+	defer delete(x)
+	qwen4_fill_activations(x)
+	expected := make([]f32, n)
+	defer delete(expected)
+
+	q8 := make([]quant.Block_Q8_0, n*k/quant.QK8_0)
+	defer delete(q8)
+	qwen4_fill_q8_weights(q8)
+	qwen4_reference_gemv_q8_0(q8, x, expected, n, k)
+	qwen4_gemv_case(t, ctx, q8_pipeline, slice.to_bytes(q8), x, expected, n, k, 32, "Q8_0 GEMV")
+
+	iq4 := make([]quant.Block_IQ4_XS, n*k/quant.QK_K)
+	defer delete(iq4)
+	qwen4_fill_iq4_xs_weights(iq4)
+	qwen4_reference_gemv_iq4_xs(iq4, x, expected, n, k)
+	qwen4_gemv_case(t, ctx, iq4_pipeline, slice.to_bytes(iq4), x, expected, n, k, 32, "IQ4_XS GEMV")
+
+	bf16 := make([]u16, n*k)
+	defer delete(bf16)
+	qwen4_fill_bf16_weights(bf16)
+	qwen4_reference_gemv_bf16(bf16, x, expected, n, k)
+	qwen4_gemv_case(t, ctx, bf16_pipeline, slice.to_bytes(bf16), x, expected, n, k, 8, "BF16 GEMV")
+}
+
+qwen4_benchmark_shapes :: [2]Gemv_Shape {
+	{n = 7680, k = 2048},
+	{n = 2048, k = 8192},
+}
+
+qwen4_benchmark_q8_shape :: proc(t: ^testing.T, ctx: ^Compute_Context, pipeline: ^Qwen4_Test_Pipeline, shape: Gemv_Shape) -> f64 {
+	weights := make([]quant.Block_Q8_0, shape.n*shape.k/quant.QK8_0)
+	defer delete(weights)
+	qwen4_fill_q8_weights(weights)
+	x := make([]f32, shape.k)
+	defer delete(x)
+	qwen4_fill_activations(x)
+	return qwen4_benchmark_gemv(t, ctx, pipeline, slice.to_bytes(weights), x, shape.n, shape.k, 32, "Q8_0 GEMV")
+}
+
+qwen4_benchmark_iq4_shape :: proc(t: ^testing.T, ctx: ^Compute_Context, pipeline: ^Qwen4_Test_Pipeline, shape: Gemv_Shape) -> f64 {
+	weights := make([]quant.Block_IQ4_XS, shape.n*shape.k/quant.QK_K)
+	defer delete(weights)
+	qwen4_fill_iq4_xs_weights(weights)
+	x := make([]f32, shape.k)
+	defer delete(x)
+	qwen4_fill_activations(x)
+	return qwen4_benchmark_gemv(t, ctx, pipeline, slice.to_bytes(weights), x, shape.n, shape.k, 32, "IQ4_XS GEMV")
+}
+
+qwen4_benchmark_bf16_shape :: proc(t: ^testing.T, ctx: ^Compute_Context, pipeline: ^Qwen4_Test_Pipeline, shape: Gemv_Shape) -> f64 {
+	weights := make([]u16, shape.n*shape.k)
+	defer delete(weights)
+	qwen4_fill_bf16_weights(weights)
+	x := make([]f32, shape.k)
+	defer delete(x)
+	qwen4_fill_activations(x)
+	return qwen4_benchmark_gemv(t, ctx, pipeline, slice.to_bytes(weights), x, shape.n, shape.k, 8, "BF16 GEMV")
+}
+
+@(test)
+qwen4_gemv_formats_match_cpu_and_reach_bandwidth_target :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 GEMV GPU tests: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	fmt.printfln("Qwen4 GEMV device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
+	testing.expect_value(t, device_name(&ctx), "AMD Radeon RX 580 Series (RADV POLARIS10)")
+	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
+	if gemv_rows_per_workgroup(&ctx) == 0 {
+		return
+	}
+	q8_pipeline, q8_ok := qwen4_pipeline_create(t, &ctx, "gemv_q8_0.spv", 3, u32(size_of(Gemv_Params)))
+	if !q8_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &q8_pipeline)
+	iq4_pipeline, iq4_ok := qwen4_pipeline_create(t, &ctx, "gemv_iq4_xs.spv", 3, u32(size_of(Gemv_Params)))
+	if !iq4_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &iq4_pipeline)
+	bf16_pipeline, bf16_ok := qwen4_pipeline_create(t, &ctx, "gemv_bf16.spv", 3, u32(size_of(Gemv_Params)))
+	if !bf16_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &bf16_pipeline)
+
+	qwen4_run_gemv_correctness(t, &ctx, &q8_pipeline, &iq4_pipeline, &bf16_pipeline)
+	for shape in qwen4_benchmark_shapes {
+		q8_bandwidth := qwen4_benchmark_q8_shape(t, &ctx, &q8_pipeline, shape)
+		iq4_bandwidth := qwen4_benchmark_iq4_shape(t, &ctx, &iq4_pipeline, shape)
+		bf16_bandwidth := qwen4_benchmark_bf16_shape(t, &ctx, &bf16_pipeline, shape)
+		testing.expectf(t, q8_bandwidth >= 175.0, "Q8_0 %dx%d reached %v GB/s; target is 175 GB/s", shape.n, shape.k, q8_bandwidth)
+		testing.expectf(t, iq4_bandwidth >= 175.0, "IQ4_XS %dx%d reached %v GB/s; target is 175 GB/s", shape.n, shape.k, iq4_bandwidth)
+		testing.expectf(t, bf16_bandwidth >= 175.0, "BF16 %dx%d reached %v GB/s; target is 175 GB/s", shape.n, shape.k, bf16_bandwidth)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Four-stream Hyper-Connections
+// ---------------------------------------------------------------------------
+
+@(test)
+qwen4_hc_stages_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 HC GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
+
+	streams :: 4
+	width :: 32
+	low_rank :: 256
+	flat_width :: streams * width
+	eps :: f32(1e-5)
+	residual := make([]f32, flat_width)
+	defer delete(residual)
+	qwen4_fill_random(residual, 0x8101, 0.4)
+	norm := make([]f32, flat_width)
+	defer delete(norm)
+	for &value, i in norm {
+		value = 0.9 + f32(i%9)*0.025
+	}
+	down_values := make([]f32, (low_rank+streams)*flat_width)
+	defer delete(down_values)
+	qwen4_fill_random(down_values, 0x8102, 0.003)
+	up_values := make([]f32, flat_width*low_rank)
+	defer delete(up_values)
+	qwen4_fill_random(up_values, 0x8103, 0.001)
+	weights := cpu.Qwen4_HC_Weights{
+		norm        = norm,
+		down_inject = cpu.Mat_Weight{data = slice.to_bytes(down_values), dtype = .F32, rows = low_rank+streams, cols = flat_width},
+		up          = cpu.Mat_Weight{data = slice.to_bytes(up_values), dtype = .F32, rows = flat_width, cols = low_rank},
+		width       = width,
+		streams     = streams,
+		low_rank    = low_rank,
+		eps         = eps,
+	}
+	normed_expected := make([]f32, flat_width)
+	defer delete(normed_expected)
+	projection_expected := make([]f32, low_rank+streams)
+	defer delete(projection_expected)
+	gate_scratch := make([]f32, flat_width)
+	defer delete(gate_scratch)
+	mixed_expected := make([]f32, width)
+	defer delete(mixed_expected)
+	inject_expected := make([]f32, streams)
+	defer delete(inject_expected)
+	mat_scratch: cpu.Scratch
+	if err := cpu.scratch_init(&mat_scratch, low_rank); err != nil {
+		testing.expectf(t, false, "HC scratch_init: %v", err)
+		return
+	}
+	defer cpu.scratch_destroy(&mat_scratch)
+	work := cpu.Qwen4_HC_Scratch{normed = normed_expected, projection = projection_expected, gate = gate_scratch}
+	cpu.qwen4_hc_mix(mixed_expected, inject_expected, residual, weights, work, &mat_scratch)
+	residual_after_inject := make([]f32, flat_width)
+	defer delete(residual_after_inject)
+	copy(residual_after_inject, residual)
+	cpu.qwen4_hc_inject(residual_after_inject, mixed_expected, inject_expected, streams, width)
+	expand_input := make([]f32, width)
+	defer delete(expand_input)
+	qwen4_fill_random(expand_input, 0x8104, 0.5)
+	expanded_expected := make([]f32, flat_width)
+	defer delete(expanded_expected)
+	for stream in 0..<streams {
+		copy(expanded_expected[stream*width:], expand_input)
+	}
+
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc.spv", 9, u32(size_of(Qwen4_HC_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	residual_buffer, residual_ok := qwen4_upload_f32(t, &ctx, residual)
+	if !residual_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &residual_buffer)
+	norm_buffer, norm_ok := qwen4_upload_f32(t, &ctx, norm)
+	if !norm_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &norm_buffer)
+	down_buffer, down_ok := qwen4_upload_f32(t, &ctx, down_values)
+	if !down_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &down_buffer)
+	up_buffer, up_ok := qwen4_upload_f32(t, &ctx, up_values)
+	if !up_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &up_buffer)
+	zero_flat := make([]f32, flat_width)
+	defer delete(zero_flat)
+	normed_buffer, normed_ok := qwen4_upload_f32(t, &ctx, zero_flat)
+	if !normed_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &normed_buffer)
+	zero_projection := make([]f32, low_rank+streams)
+	defer delete(zero_projection)
+	projection_buffer, projection_ok := qwen4_upload_f32(t, &ctx, zero_projection)
+	if !projection_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &projection_buffer)
+	zero_mixer := make([]f32, width)
+	defer delete(zero_mixer)
+	mixer_buffer, mixer_ok := qwen4_upload_f32(t, &ctx, zero_mixer)
+	if !mixer_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &mixer_buffer)
+	zero_inject := make([]f32, streams)
+	defer delete(zero_inject)
+	inject_buffer, inject_ok := qwen4_upload_f32(t, &ctx, zero_inject)
+	if !inject_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &inject_buffer)
+	expand_buffer, expand_ok := qwen4_upload_f32(t, &ctx, expand_input)
+	if !expand_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &expand_buffer)
+	buffers := []^Buffer{
+		&residual_buffer,
+		&norm_buffer,
+		&down_buffer,
+		&up_buffer,
+		&normed_buffer,
+		&projection_buffer,
+		&mixer_buffer,
+		&inject_buffer,
+		&expand_buffer,
+	}
+	stages := [4]Qwen4_HC_Params{
+		{operation = 0, streams = streams, width = width, low_rank = low_rank, eps = eps},
+		{operation = 1, streams = streams, width = width, low_rank = low_rank, eps = eps},
+		{operation = 2, streams = streams, width = width, low_rank = low_rank, eps = eps},
+		{operation = 3, streams = streams, width = width, low_rank = low_rank, eps = eps},
+	}
+	groups := [4]u32{streams, u32((low_rank+streams+63)/64), u32((width+63)/64), u32((flat_width+63)/64)}
+	command, command_err := cmd_begin(&ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "HC cmd_begin: %s", vk_error_string(command_err))
+		return
+	}
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if bind_err := cmd_bind_buffers(&command, pipeline.set, buffers); bind_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "HC bind: %s", vk_error_string(bind_err))
+		return
+	}
+	for i in 0..<len(stages) {
+		cmd_push_constants(&command, &pipeline.pipeline, &stages[i], u32(size_of(stages[i])))
+		cmd_dispatch(&command, groups[i])
+		if i+1 < len(stages) {
+			cmd_barrier_compute(&command)
+		}
+	}
+	if err := cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "HC dispatch: %s", vk_error_string(err))
+		return
+	}
+
+	normed_got, normed_got_ok := qwen4_download_f32(t, &ctx, &normed_buffer, flat_width)
+	if !normed_got_ok {
+		return
+	}
+	defer delete(normed_got)
+	qwen4_expect_close(t, normed_got, normed_expected, "HC stream RMSNorm")
+	projection_got, projection_got_ok := qwen4_download_f32(t, &ctx, &projection_buffer, low_rank+streams)
+	if !projection_got_ok {
+		return
+	}
+	defer delete(projection_got)
+	qwen4_expect_close(t, projection_got, projection_expected, "HC down/inject projection")
+	inject_got, inject_got_ok := qwen4_download_f32(t, &ctx, &inject_buffer, streams)
+	if !inject_got_ok {
+		return
+	}
+	defer delete(inject_got)
+	qwen4_expect_close(t, inject_got, inject_expected, "HC injection logits")
+	mixer_got, mixer_got_ok := qwen4_download_f32(t, &ctx, &mixer_buffer, width)
+	if !mixer_got_ok {
+		return
+	}
+	defer delete(mixer_got)
+	qwen4_expect_close(t, mixer_got, mixed_expected, "HC up projection and stream mix")
+	residual_got, residual_got_ok := qwen4_download_f32(t, &ctx, &residual_buffer, flat_width)
+	if !residual_got_ok {
+		return
+	}
+	defer delete(residual_got)
+	qwen4_expect_close(t, residual_got, residual_after_inject, "HC residual injection")
+
+	expand_params := Qwen4_HC_Params{operation = 4, streams = streams, width = width, low_rank = low_rank, eps = eps}
+	if !qwen4_dispatch_single(
+		t,
+		&ctx,
+		&pipeline,
+		buffers,
+		&expand_params,
+		u32(size_of(expand_params)),
+	u32((flat_width+63)/64),
+	) {
+		return
+	}
+	expanded_got, expanded_got_ok := qwen4_download_f32(t, &ctx, &residual_buffer, flat_width)
+	if !expanded_got_ok {
+		return
+	}
+	defer delete(expanded_got)
+	qwen4_expect_close(t, expanded_got, expanded_expected, "HC expand")
+}
+
+// ---------------------------------------------------------------------------
+// Gated DeltaNet recurrent step
+// ---------------------------------------------------------------------------
+
+@(test)
+qwen4_gdn_convolution_recurrence_and_gate_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 GDN GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
+
+	n_qk_heads :: 16
+	n_v_heads :: 32
+	head_dim :: 128
+	kernel_size :: 4
+	channels := 2*n_qk_heads*head_dim + 2*n_v_heads*head_dim
+	eps :: f32(1e-5)
+	conv_input := make([]f32, channels)
+	defer delete(conv_input)
+	qwen4_fill_random(conv_input, 0x8201, 0.15)
+	conv_state_initial := make([]f32, (kernel_size-1)*channels)
+	defer delete(conv_state_initial)
+	qwen4_fill_random(conv_state_initial, 0x8202, 0.05)
+	conv_state_expected := make([]f32, len(conv_state_initial))
+	defer delete(conv_state_expected)
+	copy(conv_state_expected, conv_state_initial)
+	conv_weight := make([]f32, channels*kernel_size)
+	defer delete(conv_weight)
+	qwen4_fill_random(conv_weight, 0x8203, 0.08)
+	conv_output := make([]f32, channels)
+	defer delete(conv_output)
+	cpu.qwen4_gdn_conv_step(conv_output, conv_state_expected, conv_weight, conv_input, channels, kernel_size)
+
+	q := make([]f32, n_qk_heads*head_dim)
+	defer delete(q)
+	k := make([]f32, n_qk_heads*head_dim)
+	defer delete(k)
+	v := make([]f32, n_v_heads*head_dim)
+	defer delete(v)
+	gate := make([]f32, n_v_heads*head_dim)
+	defer delete(gate)
+	cpu.qwen4_gdn_split_qkv_gate(q, k, v, gate, conv_output, n_qk_heads, n_v_heads, head_dim)
+	cpu.qwen4_gdn_l2_norm_heads(q, n_qk_heads, head_dim, eps)
+	cpu.qwen4_gdn_l2_norm_heads(k, n_qk_heads, head_dim, eps)
+	beta_alpha := make([]f32, 2*n_v_heads)
+	defer delete(beta_alpha)
+	qwen4_fill_random(beta_alpha, 0x8204, 0.4)
+	ssm_a := make([]f32, n_v_heads)
+	defer delete(ssm_a)
+	dt_bias := make([]f32, n_v_heads)
+	defer delete(dt_bias)
+	for i in 0..<n_v_heads {
+		ssm_a[i] = -0.3 - f32(i%5)*0.05
+		dt_bias[i] = f32(i%7-3) * 0.02
+	}
+	beta := make([]f32, n_v_heads)
+	defer delete(beta)
+	decay := make([]f32, n_v_heads)
+	defer delete(decay)
+	cpu.qwen4_gdn_compute_gates(beta, decay, beta_alpha, ssm_a, dt_bias)
+	recurrent_state_initial := make([]f32, n_v_heads*head_dim*head_dim)
+	defer delete(recurrent_state_initial)
+	qwen4_fill_random(recurrent_state_initial, 0x8205, 0.012)
+	recurrent_state_expected := make([]f32, len(recurrent_state_initial))
+	defer delete(recurrent_state_expected)
+	copy(recurrent_state_expected, recurrent_state_initial)
+	recurrent_output := make([]f32, n_v_heads*head_dim)
+	defer delete(recurrent_output)
+	cpu.qwen4_gdn_recurrent_step(
+		recurrent_output,
+		recurrent_state_expected,
+		q,
+		k,
+		v,
+		decay,
+		beta,
+		n_qk_heads,
+		n_v_heads,
+		head_dim,
+	)
+	norm_weight := make([]f32, head_dim)
+	defer delete(norm_weight)
+	for &value, i in norm_weight {
+		value = 0.9 + f32(i%11)*0.02
+	}
+	expected := make([]f32, n_v_heads*head_dim)
+	defer delete(expected)
+	cpu.qwen4_gdn_norm_gate(expected, recurrent_output, gate, norm_weight, n_v_heads, head_dim, eps)
+
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_gdn.spv", 9, u32(size_of(Qwen4_GDN_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	conv_input_buffer, input_ok := qwen4_upload_f32(t, &ctx, conv_input)
+	if !input_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &conv_input_buffer)
+	conv_state_buffer, conv_state_ok := qwen4_upload_f32(t, &ctx, conv_state_initial)
+	if !conv_state_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &conv_state_buffer)
+	conv_weight_buffer, conv_weight_ok := qwen4_upload_f32(t, &ctx, conv_weight)
+	if !conv_weight_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &conv_weight_buffer)
+	beta_alpha_buffer, beta_alpha_ok := qwen4_upload_f32(t, &ctx, beta_alpha)
+	if !beta_alpha_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &beta_alpha_buffer)
+	ssm_a_buffer, ssm_a_ok := qwen4_upload_f32(t, &ctx, ssm_a)
+	if !ssm_a_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &ssm_a_buffer)
+	dt_bias_buffer, dt_bias_ok := qwen4_upload_f32(t, &ctx, dt_bias)
+	if !dt_bias_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &dt_bias_buffer)
+	recurrent_state_buffer, recurrent_state_ok := qwen4_upload_f32(t, &ctx, recurrent_state_initial)
+	if !recurrent_state_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &recurrent_state_buffer)
+	norm_weight_buffer, norm_weight_ok := qwen4_upload_f32(t, &ctx, norm_weight)
+	if !norm_weight_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &norm_weight_buffer)
+	zeros := make([]f32, n_v_heads*head_dim)
+	defer delete(zeros)
+	output_buffer, output_ok := qwen4_upload_f32(t, &ctx, zeros)
+	if !output_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &output_buffer)
+	buffers := []^Buffer{
+		&conv_input_buffer,
+		&conv_state_buffer,
+		&conv_weight_buffer,
+		&beta_alpha_buffer,
+		&ssm_a_buffer,
+		&dt_bias_buffer,
+		&recurrent_state_buffer,
+		&norm_weight_buffer,
+		&output_buffer,
+	}
+	params := Qwen4_GDN_Params{
+		n_qk_heads = n_qk_heads,
+		n_v_heads = n_v_heads,
+		head_dim = head_dim,
+		kernel_size = kernel_size,
+		eps = eps,
+	}
+	if !qwen4_dispatch_single(t, &ctx, &pipeline, buffers, &params, u32(size_of(params)), n_qk_heads) {
+		return
+	}
+	got, got_ok := qwen4_download_f32(t, &ctx, &output_buffer, len(expected))
+	if !got_ok {
+		return
+	}
+	defer delete(got)
+	qwen4_expect_close(t, got, expected, "GDN recurrent output, norm and Z gate")
+	conv_state_got, conv_state_got_ok := qwen4_download_f32(t, &ctx, &conv_state_buffer, len(conv_state_expected))
+	if !conv_state_got_ok {
+		return
+	}
+	defer delete(conv_state_got)
+	qwen4_expect_close(t, conv_state_got, conv_state_expected, "GDN convolution history shift")
+	recurrent_state_got, recurrent_state_got_ok := qwen4_download_f32(
+		t,
+		&ctx,
+		&recurrent_state_buffer,
+		len(recurrent_state_expected),
+	)
+	if !recurrent_state_got_ok {
+		return
+	}
+	defer delete(recurrent_state_got)
+	qwen4_expect_close(t, recurrent_state_got, recurrent_state_expected, "GDN recurrent state update")
+}
+
+// ---------------------------------------------------------------------------
+// PLE signed-sqrt gating and dilated convolution
+// ---------------------------------------------------------------------------
+
+@(test)
+qwen4_ple_gate_and_conv_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 PLE GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
+
+	streams :: 4
+	width :: 128
+	flat_width := streams * width
+	kernel_size :: 4
+	dilation :: 3
+	eps :: f32(1e-5)
+	hidden := make([]f32, flat_width)
+	defer delete(hidden)
+	query := make([]f32, flat_width)
+	defer delete(query)
+	value := make([]f32, width)
+	defer delete(value)
+	qwen4_fill_random(hidden, 0x8301, 0.25)
+	qwen4_fill_random(query, 0x8302, 0.25)
+	qwen4_fill_random(value, 0x8303, 0.2)
+	key_norm_weight := make([]f32, flat_width)
+	defer delete(key_norm_weight)
+	query_norm_weight := make([]f32, flat_width)
+	defer delete(query_norm_weight)
+	ple_norm_weight := make([]f32, flat_width)
+	defer delete(ple_norm_weight)
+	for i in 0..<flat_width {
+		key_norm_weight[i] = 0.9 + f32(i%7)*0.025
+		query_norm_weight[i] = 0.95 + f32(i%5)*0.02
+		ple_norm_weight[i] = 0.85 + f32(i%9)*0.03
+	}
+	conv_weight := make([]f32, flat_width*kernel_size)
+	defer delete(conv_weight)
+	qwen4_fill_random(conv_weight, 0x8304, 0.05)
+	conv_state_initial := make([]f32, (kernel_size-1)*dilation*flat_width)
+	defer delete(conv_state_initial)
+	qwen4_fill_random(conv_state_initial, 0x8305, 0.08)
+	key_scratch := make([]f32, flat_width)
+	defer delete(key_scratch)
+	query_scratch := make([]f32, flat_width)
+	defer delete(query_scratch)
+	gated_expected := make([]f32, flat_width)
+	defer delete(gated_expected)
+	gates_expected := make([]f32, streams)
+	defer delete(gates_expected)
+	cpu.qwen4_ple_gate_values(
+		gated_expected,
+		gates_expected,
+		hidden,
+		query,
+		value,
+		key_norm_weight,
+		query_norm_weight,
+		key_scratch,
+		query_scratch,
+		streams,
+		width,
+		eps,
+	)
+	conv_state_expected := make([]f32, len(conv_state_initial))
+	defer delete(conv_state_expected)
+	copy(conv_state_expected, conv_state_initial)
+	finish_norm_scratch := make([]f32, flat_width)
+	defer delete(finish_norm_scratch)
+	conv_scratch := make([]f32, flat_width)
+	defer delete(conv_scratch)
+	expected := make([]f32, flat_width)
+	defer delete(expected)
+	cpu.qwen4_ple_finish(
+		expected,
+		hidden,
+		gated_expected,
+		conv_state_expected,
+		conv_weight,
+		ple_norm_weight,
+		finish_norm_scratch,
+		conv_scratch,
+		streams,
+		width,
+		kernel_size,
+		dilation,
+		eps,
+	)
+
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_ple_conv.spv", 11, u32(size_of(Qwen4_PLE_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	hidden_buffer, hidden_ok := qwen4_upload_f32(t, &ctx, hidden)
+	if !hidden_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &hidden_buffer)
+	query_buffer, query_ok := qwen4_upload_f32(t, &ctx, query)
+	if !query_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &query_buffer)
+	value_buffer, value_ok := qwen4_upload_f32(t, &ctx, value)
+	if !value_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &value_buffer)
+	key_norm_buffer, key_norm_ok := qwen4_upload_f32(t, &ctx, key_norm_weight)
+	if !key_norm_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &key_norm_buffer)
+	query_norm_buffer, query_norm_ok := qwen4_upload_f32(t, &ctx, query_norm_weight)
+	if !query_norm_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &query_norm_buffer)
+	zero_gated := make([]f32, flat_width)
+	defer delete(zero_gated)
+	gated_buffer, gated_ok := qwen4_upload_f32(t, &ctx, zero_gated)
+	if !gated_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &gated_buffer)
+	zero_gates := make([]f32, streams)
+	defer delete(zero_gates)
+	gates_buffer, gates_ok := qwen4_upload_f32(t, &ctx, zero_gates)
+	if !gates_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &gates_buffer)
+	ple_norm_buffer, ple_norm_ok := qwen4_upload_f32(t, &ctx, ple_norm_weight)
+	if !ple_norm_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &ple_norm_buffer)
+	conv_weight_buffer, conv_weight_ok := qwen4_upload_f32(t, &ctx, conv_weight)
+	if !conv_weight_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &conv_weight_buffer)
+	conv_state_buffer, conv_state_ok := qwen4_upload_f32(t, &ctx, conv_state_initial)
+	if !conv_state_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &conv_state_buffer)
+	zero_output := make([]f32, flat_width)
+	defer delete(zero_output)
+	output_buffer, output_ok := qwen4_upload_f32(t, &ctx, zero_output)
+	if !output_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &output_buffer)
+	buffers := []^Buffer{
+		&hidden_buffer,
+		&query_buffer,
+		&value_buffer,
+		&key_norm_buffer,
+		&query_norm_buffer,
+		&gated_buffer,
+		&gates_buffer,
+		&ple_norm_buffer,
+		&conv_weight_buffer,
+		&conv_state_buffer,
+		&output_buffer,
+	}
+	stages := [2]Qwen4_PLE_Params{
+		{operation = 0, streams = streams, width = width, kernel_size = kernel_size, dilation = dilation, eps = eps},
+		{operation = 1, streams = streams, width = width, kernel_size = kernel_size, dilation = dilation, eps = eps},
+	}
+	command, command_err := cmd_begin(&ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "PLE cmd_begin: %s", vk_error_string(command_err))
+		return
+	}
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if bind_err := cmd_bind_buffers(&command, pipeline.set, buffers); bind_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "PLE bind: %s", vk_error_string(bind_err))
+		return
+	}
+	for i in 0..<len(stages) {
+		cmd_push_constants(&command, &pipeline.pipeline, &stages[i], u32(size_of(stages[i])))
+		cmd_dispatch(&command, streams)
+		if i+1 < len(stages) {
+			cmd_barrier_compute(&command)
+		}
+	}
+	if err := cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "PLE dispatch: %s", vk_error_string(err))
+		return
+	}
+	gated_got, gated_got_ok := qwen4_download_f32(t, &ctx, &gated_buffer, flat_width)
+	if !gated_got_ok {
+		return
+	}
+	defer delete(gated_got)
+	qwen4_expect_close(t, gated_got, gated_expected, "PLE signed-sqrt sigmoid gate")
+	gates_got, gates_got_ok := qwen4_download_f32(t, &ctx, &gates_buffer, streams)
+	if !gates_got_ok {
+		return
+	}
+	defer delete(gates_got)
+	qwen4_expect_close(t, gates_got, gates_expected, "PLE stream gates")
+	got, got_ok := qwen4_download_f32(t, &ctx, &output_buffer, flat_width)
+	if !got_ok {
+		return
+	}
+	defer delete(got)
+	qwen4_expect_close(t, got, expected, "PLE norm, dilated convolution and triple residual")
+	conv_state_got, conv_state_got_ok := qwen4_download_f32(t, &ctx, &conv_state_buffer, len(conv_state_expected))
+	if !conv_state_got_ok {
+		return
+	}
+	defer delete(conv_state_got)
+	qwen4_expect_close(t, conv_state_got, conv_state_expected, "PLE nine-column history shift")
+}
+
+// ---------------------------------------------------------------------------
+// Full-softmax top-8 MoE routing
+// ---------------------------------------------------------------------------
+
+@(test)
+qwen4_moe_route_matches_cpu_exact_ids_and_weights :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 MoE GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
+
+	experts :: 256
+	top_k :: 8
+	logits := make([]f32, experts)
+	defer delete(logits)
+	for &value, i in logits {
+		value = f32(i) * 0.01
+	}
+	selected_expected := make([]int, top_k)
+	defer delete(selected_expected)
+	weights_expected := make([]f32, top_k)
+	defer delete(weights_expected)
+	probabilities := make([]f32, experts)
+	defer delete(probabilities)
+	cpu.qwen4_moe_route(selected_expected, weights_expected, logits, probabilities)
+
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_moe_route.spv", 3, u32(size_of(Qwen4_MoE_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	logits_buffer, logits_ok := qwen4_upload_f32(t, &ctx, logits)
+	if !logits_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &logits_buffer)
+	zero_ids := make([]u32, top_k)
+	defer delete(zero_ids)
+	ids_buffer, ids_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(zero_ids))
+	if !ids_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &ids_buffer)
+	zero_weights := make([]f32, top_k)
+	defer delete(zero_weights)
+	weights_buffer, weights_ok := qwen4_upload_f32(t, &ctx, zero_weights)
+	if !weights_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &weights_buffer)
+	buffers := []^Buffer{&logits_buffer, &ids_buffer, &weights_buffer}
+	params := Qwen4_MoE_Params{
+		experts = experts,
+		top_k = top_k,
+		renorm_floor = cpu.QWEN4_MOE_RENORM_FLOOR,
+	}
+	if !qwen4_dispatch_single(t, &ctx, &pipeline, buffers, &params, u32(size_of(params)), 1) {
+		return
+	}
+	ids_got_bytes := make([]u8, top_k*size_of(u32))
+	defer delete(ids_got_bytes)
+	if err := download_bytes(&ctx, &ids_buffer, ids_got_bytes); err != .None {
+		testing.expectf(t, false, "MoE ID download: %s", vk_error_string(err))
+		return
+	}
+	ids_got := slice.reinterpret([]u32, ids_got_bytes)
+	for i in 0..<top_k {
+		testing.expectf(t, int(ids_got[i]) == selected_expected[i], "MoE ID[%d]=%d, want %d", i, ids_got[i], selected_expected[i])
+	}
+	weights_got, weights_got_ok := qwen4_download_f32(t, &ctx, &weights_buffer, top_k)
+	if !weights_got_ok {
+		return
+	}
+	defer delete(weights_got)
+	qwen4_expect_close(t, weights_got, weights_expected, "MoE selected softmax weights")
+}
