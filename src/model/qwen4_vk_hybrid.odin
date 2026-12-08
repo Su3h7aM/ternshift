@@ -2398,8 +2398,11 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	reserved := saturating_add(saturating_add(dense_bytes, executor.trunk_dense_bytes), options.reserved_vram_bytes)
 	if executor.trunk_enabled {
 		// Hold back room for the batched workspace and one exact snapshot
-		// (QW4-I3) so the accounted total stays inside the same budget.
-		reserved = saturating_add(reserved, QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES)
+		// (QW4-I3) so the accounted total stays inside the same budget. The
+		// batch's offload scratch slab is one more slab-stride allocation
+		// inside that reserve.
+		batch_reserve := saturating_add(QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES, executor.slab_stride)
+		reserved = saturating_add(reserved, batch_reserve)
 	}
 	layout := residency_layout_for({
 		dense_vram_bytes  = reserved,

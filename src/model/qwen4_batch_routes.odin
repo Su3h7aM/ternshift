@@ -64,8 +64,9 @@ Qwen4_Route_Bucket :: struct {
 // Grouping this way lets a grouped GEMM stream each active expert's weights
 // once for all tokens in its bucket instead of once per token. The residency
 // split then partitions the active buckets into GPU-resident buckets (with
-// their slab index) and CPU-miss buckets, so both tiers can run concurrently
-// over disjoint entry ranges. The zero value owns nothing and destroys
+// their slab index), offload buckets (large enough to stage onto the GPU for
+// one submission) and CPU-miss buckets, so every tier runs over a disjoint
+// entry range. The zero value owns nothing and destroys
 // cleanly; a second destroy is a no-op.
 Qwen4_Batch_Routes :: struct {
 	allocator: mem.Allocator,
@@ -85,12 +86,14 @@ Qwen4_Batch_Routes :: struct {
 	active_experts: []i32,
 	bucket_offsets: []i32,
 	entries:        []Qwen4_Route_Entry,
-	gpu_buckets:    []Qwen4_Route_Bucket,
-	cpu_buckets:    []Qwen4_Route_Bucket,
+	gpu_buckets:     []Qwen4_Route_Bucket,
+	offload_buckets: []Qwen4_Route_Bucket,
+	cpu_buckets:     []Qwen4_Route_Bucket,
 	active_storage:  []i32,
 	offsets_storage: []i32,
 	entries_storage: []Qwen4_Route_Entry,
 	gpu_storage:     []Qwen4_Route_Bucket,
+	offload_storage: []Qwen4_Route_Bucket,
 	cpu_storage:     []Qwen4_Route_Bucket,
 }
 
@@ -170,11 +173,17 @@ qwen4_batch_routes_init :: proc(
 		return false
 	}
 	built.cpu_storage = cpu
+	offload, offload_err := make([]Qwen4_Route_Bucket, n_experts, allocator, loc)
+	if offload_err != nil {
+		return false
+	}
+	built.offload_storage = offload
 
 	built.active_experts = built.active_storage[:0]
 	built.bucket_offsets = built.offsets_storage[:0]
 	built.entries = built.entries_storage[:0]
 	built.gpu_buckets = built.gpu_storage[:0]
+	built.offload_buckets = built.offload_storage[:0]
 	built.cpu_buckets = built.cpu_storage[:0]
 
 	br^ = built
@@ -206,6 +215,9 @@ qwen4_batch_routes_destroy :: proc(br: ^Qwen4_Batch_Routes, loc := #caller_locat
 	}
 	if br.gpu_storage != nil {
 		delete(br.gpu_storage, allocator, loc)
+	}
+	if br.offload_storage != nil {
+		delete(br.offload_storage, allocator, loc)
 	}
 	if br.cpu_storage != nil {
 		delete(br.cpu_storage, allocator, loc)
@@ -243,6 +255,11 @@ qwen4_batch_routes_clear :: proc(br: ^Qwen4_Batch_Routes) {
 		br.gpu_buckets = br.gpu_storage[:0]
 	} else {
 		br.gpu_buckets = nil
+	}
+	if br.offload_storage != nil {
+		br.offload_buckets = br.offload_storage[:0]
+	} else {
+		br.offload_buckets = nil
 	}
 	if br.cpu_storage != nil {
 		br.cpu_buckets = br.cpu_storage[:0]
@@ -349,6 +366,7 @@ qwen4_batch_routes_split_by_slabs :: proc(
 		return false
 	}
 	br.gpu_buckets = br.gpu_storage[:0]
+	br.offload_buckets = br.offload_storage[:0]
 	br.cpu_buckets = br.cpu_storage[:0]
 	if len(slab_for_expert) != 0 && len(slab_for_expert) < br.n_experts {
 		return false
