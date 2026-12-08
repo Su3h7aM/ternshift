@@ -1105,7 +1105,9 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 			got_copy := make([]f32, len(got_logits))
 			defer delete(got_copy)
 			copy(got_copy, got_logits)
-			// Clean batch4 reference for the full-accept next-token logits.
+			// Clean per-token reference for the full-accept next-token logits:
+			// verification runs the same per-token code, so the confirmed window
+			// must match the sequential decode of those tokens bit for bit.
 			qwen4_state_reset(&state)
 			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
 				testing.expectf(t, false, "%v clean4 prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
@@ -1116,8 +1118,15 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 				tensor.thread_pool_destroy(&pool)
 				return
 			}
-			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, vtoks, 128, false); err != .None {
-				testing.expectf(t, false, "%v clean4 accepted: %s", profile, qwen4_vk_hybrid_error_string(err))
+			clean4_ok := true
+			for token, index in vtoks {
+				if _, err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, token, 128+index, false); err != .None {
+					testing.expectf(t, false, "%v clean4 accepted %d: %s", profile, index, qwen4_vk_hybrid_error_string(err))
+					clean4_ok = false
+					break
+				}
+			}
+			if !clean4_ok {
 				delete(want)
 				delete(h_rows)
 				qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)

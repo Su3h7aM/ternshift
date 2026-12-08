@@ -34,9 +34,12 @@ import vk "../vk"
 //     residency accesses but never promotes: promotion stays with the M=1
 //     path, and the batch path consumes the L1 residency that path warmed.
 //
-// `qwen4_vk_hybrid_verify_batch` runs `M = 1..5` tokens the same way, reads
-// back logits only when asked, and always finishes greedy argmax on the host
-// over the 8-byte `lfm3_argmax.comp` partials. Rollback is exact: a snapshot
+// `qwen4_vk_hybrid_verify_batch` evaluates a speculative window. By default it
+// runs each position through `qwen4_vk_hybrid_forward_token`, the same code an
+// M=1 decode step runs, so a window is byte-identical to decoding those tokens
+// one at a time; `qwen4_vk_hybrid_set_verify_batched` switches it to the
+// token-parallel trunk above, which is faster but rounds differently. Rollback
+// is exact: a snapshot
 // copies the recurrent matrices, GDN convolution histories and the PLE
 // convolution history (device-to-device, plus a host mirror and the PLE
 // token history), and commit restores it and replays exactly the accepted
@@ -2940,8 +2943,10 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	if h_trunk_out != nil && len(h_trunk_out) != hidden && len(h_trunk_out) < count*hidden {
 		return {}, .Invalid_Argument
 	}
-	if !executor.trunk_enabled {
-		// Sequential reference path: identical semantics, M=1 kernels.
+	if !executor.trunk_enabled || !executor.verify_batched {
+		// Exact path: every position runs the same code as an M=1 decode step,
+		// so the window is byte-identical to the sequential decode of the same
+		// tokens (see `qwen4_vk_hybrid_set_verify_batched`).
 		work_scratch := scratch
 		if work_scratch == nil {
 			return {}, .Invalid_Argument
@@ -3354,6 +3359,29 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	return .None
 }
 
+// qwen4_vk_hybrid_replay_tokens replays an accepted prefix with the per-token
+// decode path, the same code `qwen4_vk_hybrid_verify_batch` verifies with by
+// default, so a rollback lands on exactly the state a clean sequential run of
+// that prefix would have produced.
+@(private)
+qwen4_vk_hybrid_replay_tokens :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	state: ^Qwen4_State,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+	tokens: []i32,
+	start_pos: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	for token, index in tokens {
+		if _, err := qwen4_vk_hybrid_forward_token(
+			executor.weights, state, scratch, pool, executor, token, start_pos+index, false,
+		); err != .None {
+			return err
+		}
+	}
+	return .None
+}
+
 // qwen4_vk_hybrid_commit_or_rollback leaves `state` in the exact state of
 // having executed `tokens[0:accepted_count]` at `base_pos`, whether the
 // speculative window was fully accepted or not. `accepted_count` may be 0
@@ -3425,6 +3453,11 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 		if accepted_count == 1 {
 			return .None
 		}
+		if !executor.verify_batched {
+			return qwen4_vk_hybrid_replay_tokens(
+				executor, state, scratch, pool, committed_tokens[1:accepted_count], base_pos+1,
+			)
+		}
 		_, replay_err := qwen4_vk_hybrid_forward_batch(
 			executor.weights, state, scratch, pool, executor,
 			committed_tokens[1:accepted_count], base_pos+1, false,
@@ -3437,6 +3470,11 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	state.pos = base_pos
 	if accepted_count == 0 {
 		return .None
+	}
+	if !executor.trunk_enabled || !executor.verify_batched {
+		return qwen4_vk_hybrid_replay_tokens(
+			executor, state, scratch, pool, committed_tokens[:accepted_count], base_pos,
+		)
 	}
 	_, replay_err := qwen4_vk_hybrid_forward_batch(
 		executor.weights, state, scratch, pool, executor,

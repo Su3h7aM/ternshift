@@ -771,3 +771,93 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 	)
 	testing.expectf(t, accounted < 4750.0, "accounted VRAM %.1f MiB exceeds 4750 MiB", accounted)
 }
+
+// A verify window must be computed by the same code as an M=1 decode step:
+// every position's logits and residual row are byte-identical to feeding the
+// same tokens one at a time, and the state a full-accept commit leaves behind
+// is the sequential state. Rounding differences here accumulate over a decode
+// and eventually flip a near-tie argmax, which is why the batched window
+// kernels are opt-in (`qwen4_vk_hybrid_set_verify_batched`) and the exact
+// per-token path is the default.
+@(test)
+test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	cfg := &fx.weights.cfg
+	vocab := cfg.vocab_size
+	hidden := fx.state.hidden
+	tokens := [5]i32{4, 8, 11, 19, 23}
+	seq_logits := make([]f32, 5*vocab)
+	defer delete(seq_logits)
+	seq_res := make([]f32, 5*hidden)
+	defer delete(seq_res)
+	qwen4_state_reset(&fx.state)
+	for token, index in tokens {
+		step_logits, step_err := qwen4_vk_hybrid_forward_token(
+			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, index,
+		)
+		if !testing.expectf(t, step_err == .None, "sequential step %d: %s", index, qwen4_vk_hybrid_error_string(step_err)) {
+			return
+		}
+		copy(seq_logits[index*vocab:][:vocab], step_logits)
+		copy(seq_res[index*hidden:][:hidden], fx.state.res_hc[:hidden])
+	}
+	next_logits := make([]f32, vocab)
+	defer delete(next_logits)
+	next_reference, next_err := qwen4_vk_hybrid_forward_token(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 29, 5,
+	)
+	if !testing.expectf(t, next_err == .None, "sequential next: %s", qwen4_vk_hybrid_error_string(next_err)) {
+		return
+	}
+	copy(next_logits, next_reference)
+	qwen4_state_reset(&fx.state)
+	batch_logits := make([]f32, 5*vocab)
+	defer delete(batch_logits)
+	batch_res := make([]f32, 5*hidden)
+	defer delete(batch_res)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if snap_err := qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state); !testing.expectf(t, snap_err == .None, "snapshot init: %s", qwen4_vk_hybrid_error_string(snap_err)) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	_, verify_err := qwen4_vk_hybrid_verify_batch(
+		&executor, &fx.state, tokens[:], batch_logits, batch_res, &fx.scratch, &fx.pool, &snap,
+	)
+	if !testing.expectf(t, verify_err == .None, "verify: %s", qwen4_vk_hybrid_error_string(verify_err)) {
+		return
+	}
+	for index in 0 ..< len(tokens) {
+		logits_diff := qwen4_vk_hybrid_batch_max_diff(
+			batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab],
+		)
+		res_diff := qwen4_vk_hybrid_batch_max_diff(
+			batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden],
+		)
+		testing.expectf(t, logits_diff == 0, "position %d logits differ from decode by %g", index, logits_diff)
+		testing.expectf(t, res_diff == 0, "position %d residual differs from decode by %g", index, res_diff)
+	}
+	// A full-accept commit keeps the verified state as-is, so the next token's
+	// logits must match the sequential run exactly.
+	if commit_err := qwen4_vk_hybrid_commit_or_rollback(
+		&executor, &fx.state, &snap, 0, len(tokens), tokens[:], &fx.scratch, &fx.pool,
+	); !testing.expectf(t, commit_err == .None, "commit: %s", qwen4_vk_hybrid_error_string(commit_err)) {
+		return
+	}
+	got_next, got_err := qwen4_vk_hybrid_forward_token(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 29, 5,
+	)
+	if !testing.expectf(t, got_err == .None, "next: %s", qwen4_vk_hybrid_error_string(got_err)) {
+		return
+	}
+	next_diff := qwen4_vk_hybrid_batch_max_diff(got_next, next_logits)
+	testing.expectf(t, next_diff == 0, "post-commit next-token logits differ from decode by %g", next_diff)
+}
