@@ -1,0 +1,77 @@
+# Qwen4-35B-A3B MTP block specification
+
+## Scope and source
+
+Inspected the GGUF v3 header in `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` (911 tensor records, 70 metadata entries) and llama.cpp's Qwen4 graph plus `common/speculative.cpp`. GGUF tensor dimensions below are in header order. Byte sizes use GGML block geometry for the recorded dtype (Q5_K: 256 values / 176 bytes; F32: 4 bytes/value; BF16: 2 bytes/value). The second shard was not needed for these tensors: every `blk.40.*` tensor is recorded in this header.
+
+The header has `qwen4.nextn_predict_layers = 1`. There are no tensors named with a bare `mtp.*` or `nextn.*` prefix; MTP weights use `blk.40.nextn.*`. This shard contains no other MTP/NextN metadata keys.
+
+## Every `blk.40.*` tensor
+
+| Tensor | Shape | Dtype | Bytes |
+|---|---:|---|---:|
+| `blk.40.attn_k.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.attn_k_norm.weight` | `[256]` | F32 | 1,024 |
+| `blk.40.attn_output.weight` | `[4096,2048]` | Q5_K | 5,767,168 |
+| `blk.40.attn_q.weight` | `[2048,8192]` | Q5_K | 11,534,336 |
+| `blk.40.attn_q_norm.weight` | `[256]` | F32 | 1,024 |
+| `blk.40.attn_v.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.ffn_down_exps.weight` | `[512,2048,256]` | Q5_K | 184,549,376 |
+| `blk.40.ffn_down_shexp.weight` | `[512,2048]` | Q5_K | 720,896 |
+| `blk.40.ffn_gate_exps.weight` | `[2048,512,256]` | Q5_K | 184,549,376 |
+| `blk.40.ffn_gate_inp.weight` | `[2048,256]` | F32 | 2,097,152 |
+| `blk.40.ffn_gate_inp_shexp.weight` | `[2048]` | F32 | 8,192 |
+| `blk.40.ffn_gate_shexp.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.ffn_up_exps.weight` | `[2048,512,256]` | Q5_K | 184,549,376 |
+| `blk.40.ffn_up_shexp.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.hc_attn_down_inject.weight` | `[8192,260]` | Q5_K | 1,464,320 |
+| `blk.40.hc_attn_norm.weight` | `[8192]` | F32 | 32,768 |
+| `blk.40.hc_attn_up.weight` | `[256,8192]` | Q5_K | 1,441,792 |
+| `blk.40.hc_ffn_down_inject.weight` | `[8192,260]` | Q5_K | 1,464,320 |
+| `blk.40.hc_ffn_norm.weight` | `[8192]` | F32 | 32,768 |
+| `blk.40.hc_ffn_up.weight` | `[256,8192]` | Q5_K | 1,441,792 |
+| `blk.40.indexer.k_norm.weight` | `[128]` | F32 | 512 |
+| `blk.40.indexer.k_proj.weight` | `[2048,128]` | BF16 | 524,288 |
+| `blk.40.indexer.q_norm.weight` | `[128]` | F32 | 512 |
+| `blk.40.indexer.q_proj.weight` | `[2048,512]` | BF16 | 2,097,152 |
+| `blk.40.nextn.eh_proj.weight` | `[4096,2048]` | Q5_K | 5,767,168 |
+| `blk.40.nextn.enorm.weight` | `[2048]` | F32 | 8,192 |
+| `blk.40.nextn.hc_head_down.weight` | `[8192,256]` | Q5_K | 1,441,792 |
+| `blk.40.nextn.hc_head_norm.weight` | `[8192]` | F32 | 32,768 |
+| `blk.40.nextn.hc_head_up.weight` | `[256,8192]` | Q5_K | 1,441,792 |
+| `blk.40.nextn.hnorm.weight` | `[8192]` | F32 | 32,768 |
+
+There are **30 tensors**, totaling **593,886,208 bytes** (566.4 MiB, 0.5531 GiB) stored for block 40. This is the block's fully resident weight footprint, including all 256 experts. KV/indexer caches, activations, allocator overhead, and any backend-specific copies are excluded.
+
+## MTP graph and recurrence
+
+Let `d=2048` be model width, `c=4` the HC stream count, `h_t ∈ R^(8192)` the trunk's flattened four-stream output at position `t` (after trunk block 39), and `e_(t+1) ∈ R^2048` the embedding of the current next input token. The model graph applies learned RMSNorms, reshapes the hidden state into four streams, repeats the normalized token embedding for each stream, concatenates per stream, then applies the learned projection:
+
+```text
+H = reshape(RMSNorm(h_t; nextn.hnorm), [2048, 4])
+E = repeat(RMSNorm(e_(t+1); nextn.enorm), 4 streams)
+R0 = reshape(eh_proj(concat(E, H; channel axis)), [2048, 4])
+```
+
+The projection has 4096 input channels per stream pair and 2048 output channels; it is a dense learned fusion (`blk.40.nextn.eh_proj.weight`), not a direct sum. No `hc_count=1`/single hidden stream path applies: the GGUF has HC count 4 and width 8192.
+
+Block 40 then performs the Qwen4 HC attention mixer and HC FFN mixer on `R0`:
+
+1. `hc_attn_norm`, `hc_attn_down_inject`, and `hc_attn_up` form the HC attention input. The attention sublayer is full causal attention plus the QSA/indexer path, with this block's own KV and indexer cache. The QSA projections are `indexer.q_proj` / `indexer.k_proj`; full attention projections are `attn_q`, `attn_k`, `attn_v`, and `attn_output`. The Q/K norm tensors are per-head RMSNorm weights.
+2. The attention output is HC-injected into the four-stream residual.
+3. `hc_ffn_norm`, `hc_ffn_down_inject`, and `hc_ffn_up` form the HC FFN input. The FFN is MoE, not dense: 256 routed experts, top 8, plus one shared expert. The gate/up/down expert tensors are the three `ffn_*_exps` tensors; the `ffn_gate_inp` router selects routes, and the `ffn_*_shexp` tensors implement the shared SwiGLU expert and its sigmoid gate. Selected router weights are renormalized; the shared expert is added to the routed result.
+4. The resulting four-stream residual is flattened to 8192 and exported as `h_nextn`; this pre-head-mixer state seeds the next draft step. For logits, `nextn.hc_head_norm/down/up` mix the four streams to width 2048, then the shared model `output.weight` LM head produces vocabulary logits. No block-40-specific LM head or separate output norm tensor is present.
+
+The graph implementation is in llama.cpp `src/models/qwen4.cpp` (`graph_mtp`); tensor loading is in the same file's `load_arch_tensors`. The generic `common/speculative.cpp` MTP driver pairs each token with the previous position's `h_nextn`, samples a draft token, and feeds that token with the resulting `h_nextn` into the next decode. This model has exactly one trained MTP layer (`nextn_predict_layers=1`), so K=1, 2, or 3 drafts are **1, 2, or 3 autoregressive calls to the same block-40 head**, with its draft KV/cache growing across those calls. It is not three separately trained MTP heads. Draft length is bounded by the configured speculative limit and early stopping criteria.
+
+## Verification and losslessness
+
+Given draft distributions `q_i` and tokens `y_i`, the target main model evaluates the proposed sequence in a batched verification pass and supplies target distributions `p_i` at each position. For probabilistic rejection sampling, accept draft token `y_i` with probability `min(1, p_i(y_i)/q_i(y_i))`. At the first rejection, sample from the normalized residual distribution `max(0, p_i - q_i)` and stop using the remaining draft suffix. If all K drafts are accepted, sample the bonus token from the target distribution after the accepted prefix. This correction yields the same output distribution as sampling directly from the target (assuming the stored q/p distributions and sampler transformations correspond).
+
+For greedy decoding, accept a draft token exactly when it equals `argmax(p_i)`; on the first mismatch, emit `argmax(p_i)` and discard later draft tokens. If all K match, emit the target model's next argmax bonus token. Greedy matching is exact relative to the target's greedy sequence.
+
+## Weight traffic estimate
+
+For a one-token decode, count only weights that participate: all non-expert block tensors, shared-expert weights, and the selected 8/256 routed-expert slices. Applying that same rule to blocks 0–39 yields **2,619,511,296 bytes (2,498.16 MiB, 2.44 GiB)** of active trunk block weights per token. Block 40 yields **57,539,584 bytes (54.87 MiB)** per MTP draft token. The ratio is **2.20%** of one trunk token's active block-weight bytes. If measuring all weights resident rather than active expert slices, block 40 is 566.4 MiB versus 19.88 GiB for the 40 trunk blocks (2.78%).
+
+These are weight-byte estimates, not measured bandwidth or latency. A batched target verification of K draft positions reads the same trunk weight matrices over K token rows, so its matrix-weight traffic is approximately one trunk model's active weights while arithmetic scales with K; actual device traffic depends on batching, cache residency, quantized kernels, and routing. The comparison excludes global token embeddings/output weights and all runtime cache/activation memory on both sides.
