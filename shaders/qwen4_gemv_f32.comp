@@ -1,0 +1,54 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Row-major F32 GEMV. A Wave64 computes four output rows at once. Each lane
+// loads one coalesced vec4 from each row, while its activation vec4 is reused
+// across those rows. k must be a positive multiple of four.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activation_data;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint reserved;
+} params;
+
+#define ROWS_PER_LANE 4u
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint units_per_row = params.k >> 2u;
+	uint row_base = gl_WorkGroupID.x * ROWS_PER_LANE;
+	float accum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+	for (uint unit = lane; unit < units_per_row; unit += 64u) {
+		vec4 x = activation_data.values[unit];	// Reused for all four rows.
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			uint row = row_base + r;
+			if (row < params.n) {
+				vec4 w = uintBitsToFloat(weight_data.vectors[row * units_per_row + unit]);
+				accum[r] = dot(w, x) + accum[r];
+			}
+		}
+	}
+
+	for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		float total = subgroupAdd(accum[r]);
+		if (lane == 0u && row_base + r < params.n) {
+			output_data.values[params.output_offset + row_base + r] = total;
+		}
+	}
+}
