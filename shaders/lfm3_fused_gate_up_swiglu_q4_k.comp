@@ -1,0 +1,176 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused Q4_K FFN gate + up projection and SwiGLU for Wave64 GCN (Polaris10):
+//   out[n] = silu(gate[n] . x) * (up[n] . x)
+//
+// The decode path reads the activation vector once for both projections and
+// never materializes the gate or up rows: one dispatch replaces two GEMVs plus
+// the separate SwiGLU kernel, removes two intermediate round trips per layer and
+// drops two barriers.
+//
+// Arithmetic, lane layout and the dispatch plan match gemv_q4_k.comp: a lane
+// keeps one 32-element activation slice in registers and walks ROWS_PER_LANE
+// gate rows and the matching up rows over it, so activation traffic is shared
+// and the weight stream stays contiguous per wave. Both weight matrices are read
+// at the same row, so the two header loads hit adjacent cache lines.
+//
+// Only T == 1 decode uses this kernel; prefill keeps the tiled GEMMs.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Gate {
+	uvec4 vectors[];
+} gate_data;
+
+layout(std430, binding = 1) readonly buffer Up {
+	uvec4 vectors[];
+} up_data;
+
+layout(std430, binding = 2) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 3) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+} params;
+
+#define Q4K_BLOCK_VECTORS 9u
+#define ROWS_PER_LANE 2
+
+// Two neighbouring 6-bit fields of the 12 packed scale bytes as one u16.
+uint scale_pair(uvec3 scales, uint index) {
+	uint word = (index < 4u) ? scales.x : ((index < 8u) ? scales.y : scales.z);
+	return (word >> ((index & 3u) * 8u)) & 0xffffu;
+}
+
+// Four bytes of `packed` as four floats after masking to the low nibble plane.
+vec4 unpack_nibbles(uint packed) {
+	return vec4(float(packed & 0xffu), float((packed >> 8u) & 0xffu),
+		float((packed >> 16u) & 0xffu), float(packed >> 24u));
+}
+
+// Adds one 32-element Q4_K unit of one weight row against the activation slice.
+void q4k_unit(uvec4 header, uvec4 qs, uint chunk, vec4 x_low[4], vec4 x_high[4],
+		inout vec4 acc) {
+	const uint group = chunk * 2u;
+	const vec2 dm = unpackHalf2x16(header.x);
+
+	const uint base = group;
+	const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? base : base + 4u);
+	const uint min_pair = scale_pair(header.yzw, base + 4u);
+	uint sc_low;
+	uint sc_high;
+	uint mn_low;
+	uint mn_high;
+	if (chunk < 2u) {
+		sc_low = low_pair & 0x3fu;
+		sc_high = (low_pair >> 8u) & 0x3fu;
+		mn_low = min_pair & 0x3fu;
+		mn_high = (min_pair >> 8u) & 0x3fu;
+	} else {
+		const uint scale_top = scale_pair(header.yzw, base - 4u);
+		const uint min_top = scale_pair(header.yzw, base);
+		sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+		sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+		mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+		mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+	}
+
+	const vec4 scale_low4 = vec4(dm.x * float(sc_low));
+	const vec4 scale_high4 = vec4(dm.x * float(sc_high));
+	const vec4 nbias_low4 = vec4(-(dm.y * float(mn_low)));
+	const vec4 nbias_high4 = vec4(-(dm.y * float(mn_high)));
+
+	const uint packed[4] = uint[4](qs.x, qs.y, qs.z, qs.w);
+	[[unroll]] for (int d = 0; d < 4; ++d) {
+		const uint word = packed[d];
+		const vec4 low = fma(scale_low4, unpack_nibbles(word & 0x0f0f0f0fu), nbias_low4);
+		const vec4 high = fma(scale_high4, unpack_nibbles((word >> 4u) & 0x0f0f0f0fu),
+			nbias_high4);
+		acc = fma(low, x_low[d], acc);
+		acc = fma(high, x_high[d], acc);
+	}
+}
+
+void main() {
+	const uint lane = gl_SubgroupInvocationID;
+	const uint lanes_per_row = 1u << params.lanes_per_row_log2;
+	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	const uint row_base = wave_row + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+
+	uint row[ROWS_PER_LANE];
+	vec4 gate_acc[ROWS_PER_LANE];
+	vec4 up_acc[ROWS_PER_LANE];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		row[r] = min(row_base + uint(r), params.n - 1u) * blocks_per_row;
+		gate_acc[r] = vec4(0.0);
+		up_acc[r] = vec4(0.0);
+	}
+
+	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
+		const uint block = unit >> 3u;
+		const uint vec_in_block = unit & 7u;
+		const uint chunk = vec_in_block >> 1u;
+		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
+		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+
+		vec4 x_low[4];
+		vec4 x_high[4];
+		[[unroll]] for (int d = 0; d < 4; ++d) {
+			x_low[d] = activations.values[xbase + uint(d)];
+			x_high[d] = activations.values[xbase + 8u + uint(d)];
+		}
+
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			const uint header_word = (row[r] + block) * Q4K_BLOCK_VECTORS;
+			const uint qs_word = header_word + 1u + vec_in_block;
+			q4k_unit(gate_data.vectors[header_word], gate_data.vectors[qs_word],
+				chunk, x_low, x_high, gate_acc[r]);
+			q4k_unit(up_data.vectors[header_word], up_data.vectors[qs_word],
+				chunk, x_low, x_high, up_acc[r]);
+		}
+	}
+
+	float gate_partial[ROWS_PER_LANE];
+	float up_partial[ROWS_PER_LANE];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		const bool live = row_base + uint(r) < params.n;
+		gate_partial[r] = live
+			? gate_acc[r].x + gate_acc[r].y + gate_acc[r].z + gate_acc[r].w
+			: 0.0;
+		up_partial[r] = live
+			? up_acc[r].x + up_acc[r].y + up_acc[r].z + up_acc[r].w
+			: 0.0;
+	}
+
+	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
+		const uint out_row = wave_row + rr;
+		float gate_value = 0.0;
+		float up_value = 0.0;
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			const bool match = row_base + uint(r) == out_row;
+			gate_value += match ? gate_partial[r] : 0.0;
+			up_value += match ? up_partial[r] : 0.0;
+		}
+		const float gate_total = subgroupAdd(gate_value);
+		const float up_total = subgroupAdd(up_value);
+		if (lane == 0u && out_row < params.n) {
+			output_data.values[params.output_offset + out_row] =
+				(gate_total / (1.0 + exp(-gate_total))) * up_total;
+		}
+	}
+}

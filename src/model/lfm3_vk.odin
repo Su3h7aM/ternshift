@@ -14,11 +14,21 @@ package model
 // Execution shape
 //   - Decode (`T == 1`) runs the Wave64 quantized GEMV kernels, one dispatch per
 //     weight matrix, with independent matrices issued back to back between two
-//     barriers (`q`/`k`/`v`/gate, FFN gate/up).
-//   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, so a
-//     weight block is dequantized once per token tile instead of once per token.
+//     barriers (`q`/`k`/`v`/gate). A decode token streams about 1 GiB of weights
+//     and does almost no arithmetic per byte, so this path is a bandwidth test:
+//     what matters is the number of dispatches and how many waves each one keeps
+//     in flight. It therefore fuses the FFN gate/up pair with SwiGLU into one
+//     kernel, fuses each layer's post-norm / residual / next-norm trio into one
+//     kernel, and reduces the logits on the device so a greedy step downloads a
+//     kilobyte instead of half a megabyte.
+//   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, which
+//     dequantize a weight block once per 128x64 output tile instead of once per
+//     token and keep the multiply in an 8x4 register tile.
 //   - Everything else (embedding, RMSNorm, RoPE, attention, ShortConv, SwiGLU)
 //     uses the `lfm3_*` kernels unchanged; they are all batch-aware.
+//
+// One command buffer and one fence are created at init and reused for every
+// forward, so a token does not allocate a Vulkan object.
 //
 // Tensors live in three arenas (`weights`, `acts`, `state`) and every descriptor
 // binds an explicit byte offset, which keeps the graph free of per-token
@@ -48,16 +58,26 @@ import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:sys/linux"
+import "core:time"
 import "vendor:vulkan"
 import tensor "../tensor"
 import vk "../vk"
 
 // LFM3_VK_GEMM_TILE is the number of tokens one GEMM workgroup covers. It must
-// match TOKENS_PER_TILE in shaders/gemm_q{4,5,6}_k.comp.
-LFM3_VK_GEMM_TILE :: 8
+// match TILE_TOKENS in shaders/gemm_q{4,5,6}_k.comp.
+LFM3_VK_GEMM_TILE :: 64
 
-// LFM3_VK_GEMV_ROWS_PER_LANE matches ROWS_PER_LANE in the GEMV shaders.
+// LFM3_VK_GEMM_ROWS is the number of weight rows one GEMM workgroup covers. It
+// must match TILE_ROWS in shaders/gemm_q{4,5,6}_k.comp.
+LFM3_VK_GEMM_ROWS :: 128
+
+// LFM3_VK_GEMV_ROWS_PER_LANE matches ROWS_PER_LANE in shaders/gemv_q{4,5,6}_k.comp.
 LFM3_VK_GEMV_ROWS_PER_LANE :: 4
+
+// LFM3_VK_GEMV_FUSED_ROWS_PER_LANE matches ROWS_PER_LANE in
+// shaders/lfm3_fused_gate_up_swiglu_q4_k.comp, which streams two matrices per
+// row walk and holds up better with two rows per lane.
+LFM3_VK_GEMV_FUSED_ROWS_PER_LANE :: 2
 
 // LFM3_VK_GEMV_UNIT is the number of elements one GEMV lane covers per pass.
 LFM3_VK_GEMV_UNIT :: 32
@@ -74,8 +94,8 @@ LFM3_VK_WEIGHT_ALIGN :: 256
 // LFM3_VK_DESCRIPTOR_SETS and LFM3_VK_DESCRIPTOR_STORAGE bound the executor's
 // private descriptor pool: each weight matrix needs a GEMV set and a GEMM set
 // because the two pipelines own different descriptor set layouts.
-LFM3_VK_DESCRIPTOR_SETS :: 1024
-LFM3_VK_DESCRIPTOR_STORAGE :: 2048
+LFM3_VK_DESCRIPTOR_SETS :: 2048
+LFM3_VK_DESCRIPTOR_STORAGE :: 4096
 
 // LFM3_VK_MAX_BATCH is the prefill depth the activation arena is sized for when
 // the caller does not ask for one.
@@ -93,6 +113,12 @@ LFM3_VK_PROFILE_MAX_OPS :: 512
 // LFM3_VK_STAGING_BYTES is the bounce buffer used for uploads and the device-side
 // zero fill. Keeping it small bounds Peak RSS during load.
 LFM3_VK_STAGING_BYTES :: 16 << 20
+
+// LFM3_VK_ARGMAX_LANES and LFM3_VK_ARGMAX_PER_THREAD mirror LANES and
+// PER_THREAD in shaders/lfm3_argmax.comp: one argmax workgroup covers
+// LANES * PER_THREAD logits and reports one candidate.
+LFM3_VK_ARGMAX_LANES :: 256
+LFM3_VK_ARGMAX_PER_THREAD :: 4
 
 // LFM3_Vk_Error is the closed set of executor failures. `None` means success.
 LFM3_Vk_Error :: enum {
@@ -159,10 +185,11 @@ LFM3_Vk_Op :: enum u8 {
 	Ffn_Gate_Up,
 	Ffn_Down,
 	Lm_Head,
+	Argmax,
 }
 
 // LFM3_VK_OP_COUNT is the number of profiled stages.
-LFM3_VK_OP_COUNT :: 9
+LFM3_VK_OP_COUNT :: 10
 
 // lfm3_vk_op_name is the label the benchmark prints for each stage.
 lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
@@ -185,6 +212,8 @@ lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
 		return "ffn_down"
 	case .Lm_Head:
 		return "lm_head"
+	case .Argmax:
+		return "argmax"
 	}
 	return "unknown"
 }
@@ -278,6 +307,9 @@ LFM3_Vk_Layer :: struct {
 
 	has_post_attention_norm: bool,
 	has_post_ffw_norm:       bool,
+	// has_fused_gate_up is true when both FFN projections are Q4_K, which lets
+	// one Wave64 kernel compute silu(gate . x) * (up . x) in a single dispatch.
+	has_fused_gate_up: bool,
 
 	n_head_kv:  int,
 	k_cache:    Gpu_Tensor,
@@ -286,12 +318,11 @@ LFM3_Vk_Layer :: struct {
 
 	// One set per dispatch. GEMV and GEMM need separate sets (`_g` / `_m`)
 	// because each pipeline owns its own descriptor set layout.
+	// ds_norm is only built for layer 0: every later layer takes its attention
+	// norm input from the previous layer's fused tail stage.
 	ds_norm:       vulkan.DescriptorSet,
-	ds_post_attn:  vulkan.DescriptorSet,
-	ds_ffn_norm:   vulkan.DescriptorSet,
-	ds_post_ffw:   vulkan.DescriptorSet,
-	ds_add_attn:   vulkan.DescriptorSet,
-	ds_add_ffn:    vulkan.DescriptorSet,
+	ds_res_mid:    vulkan.DescriptorSet,
+	ds_res_tail:   vulkan.DescriptorSet,
 	ds_in_proj_g:  vulkan.DescriptorSet,
 	ds_in_proj_m:  vulkan.DescriptorSet,
 	ds_conv:       vulkan.DescriptorSet,
@@ -314,6 +345,7 @@ LFM3_Vk_Layer :: struct {
 	ds_ffn_up_g:   vulkan.DescriptorSet,
 	ds_ffn_up_m:   vulkan.DescriptorSet,
 	ds_swiglu:     vulkan.DescriptorSet,
+	ds_gate_up:    vulkan.DescriptorSet,
 	ds_ffn_down_g: vulkan.DescriptorSet,
 	ds_ffn_down_m: vulkan.DescriptorSet,
 }
@@ -324,10 +356,12 @@ LFM3_Vk_Pipelines :: struct {
 	embed:        vk.Compute_Pipeline,
 	rms_norm:     vk.Compute_Pipeline,
 	swiglu:       vk.Compute_Pipeline,
-	vec_add:      vk.Compute_Pipeline,
+	res_norm:     vk.Compute_Pipeline,
 	qk_norm_rope: vk.Compute_Pipeline,
 	attn:         vk.Compute_Pipeline,
 	shortconv:    vk.Compute_Pipeline,
+	gate_up:      vk.Compute_Pipeline,
+	argmax:       vk.Compute_Pipeline,
 	gemv_q4:      vk.Compute_Pipeline,
 	gemv_q5:      vk.Compute_Pipeline,
 	gemv_q6:      vk.Compute_Pipeline,
@@ -349,6 +383,12 @@ LFM3_Vk_Profile :: struct {
 	open:       bool,
 	op_slots:   [LFM3_VK_PROFILE_MAX_OPS]LFM3_Vk_Op,
 	scratch:    [LFM3_VK_PROFILE_MAX_OPS * 2]u64,
+	// Host-side split of a forward, in nanoseconds: recording the command buffer
+	// and the submit-and-wait round trip. Useful because a decode token is
+	// mostly GPU-bound and the two host phases are what is left over.
+	record_ns:  u64,
+	submit_ns:  u64,
+	queue_ns:   u64,
 }
 
 // LFM3_Vk_Executor is the device-resident LFM3 model plus every buffer a forward
@@ -373,12 +413,22 @@ LFM3_Vk_Executor :: struct {
 	act_bytes:     u64,
 	state_buffer:  vk.Buffer,
 	state_bytes:   u64,
-	logits_buffer: vk.Buffer,
-	token_buffer:  vk.Buffer,
+	logits_buffer:  vk.Buffer,
+	logits_staging: vk.Buffer,
+	argmax_partials: vk.Buffer,
+	token_buffer:   vk.Buffer,
+
+	argmax_groups: int,
 
 	host_logits: []f32,
 
 	pool: vulkan.DescriptorPool,
+
+	// One persistent command buffer and fence: a decode step re-records the same
+	// submission slot instead of building a fresh command buffer and fence per
+	// token, which is most of the host-side cost of a token.
+	command_buffer: vulkan.CommandBuffer,
+	fence:          vulkan.Fence,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -392,6 +442,7 @@ LFM3_Vk_Executor :: struct {
 	ds_embed:      vulkan.DescriptorSet,
 	ds_final_norm: vulkan.DescriptorSet,
 	ds_lm_head:    vulkan.DescriptorSet,
+	ds_argmax:     vulkan.DescriptorSet,
 	lm_row_offset: u64,
 
 	kernels_ready: bool,
@@ -471,6 +522,22 @@ Lfm3_Vk_Embed_Params :: struct #packed {
 	n_embd:   u32,
 }
 
+@(private)
+Lfm3_Vk_Res_Params :: struct #packed {
+	n:        u32,
+	has_post: u32,
+	has_next: u32,
+	eps:      f32,
+}
+
+@(private)
+Lfm3_Vk_Argmax_Params :: struct #packed {
+	count:    u32,
+	groups:   u32,
+	stride:   u32,
+	reserved: u32,
+}
+
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemm_Params) == 16)
@@ -479,6 +546,8 @@ Lfm3_Vk_Embed_Params :: struct #packed {
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
 #assert(size_of(Lfm3_Vk_Embed_Params) == 8)
+#assert(size_of(Lfm3_Vk_Res_Params) == 16)
+#assert(size_of(Lfm3_Vk_Argmax_Params) == 16)
 
 // ---------------------------------------------------------------------------
 // Geometry helpers
@@ -494,9 +563,10 @@ lfm3_vk_align_up :: proc(value, alignment: u64) -> u64 {
 
 // lfm3_vk_gemv_plan mirrors the GEMV dispatch planner in src/vk: one Wave64
 // workgroup covers `rows_per_group` rows, and lanes share a row as evenly as
-// possible while keeping idle lanes at or below one eighth.
+// possible while keeping idle lanes at or below one eighth. `rows_per_lane` must
+// equal ROWS_PER_LANE of the kernel the plan is built for.
 @(private)
-lfm3_vk_gemv_plan :: proc(n, k: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
 	units_per_row := k / LFM3_VK_GEMV_UNIT
 	ensure(units_per_row > 0, "GEMV unit must divide k")
 	log2_lanes := 6
@@ -509,7 +579,7 @@ lfm3_vk_gemv_plan :: proc(n, k: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u3
 		}
 	}
 	lanes_per_row := 1 << uint(log2_lanes)
-	rows_per_group := 64 / lanes_per_row * LFM3_VK_GEMV_ROWS_PER_LANE
+	rows_per_group := 64 / lanes_per_row * rows_per_lane
 	params = Lfm3_Vk_Gemv_Params {
 		n                  = u32(n),
 		k                  = u32(k),
@@ -520,10 +590,10 @@ lfm3_vk_gemv_plan :: proc(n, k: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u3
 }
 
 // lfm3_vk_gemm_groups returns the workgroup counts of one GEMM dispatch: one
-// workgroup per 64 weight rows and per token tile.
+// workgroup per LFM3_VK_GEMM_ROWS weight rows and per LFM3_VK_GEMM_TILE tokens.
 @(private)
 lfm3_vk_gemm_groups :: proc(n, tokens: int) -> (x, y: u32) {
-	return u32((n + 63) / 64), u32((tokens + LFM3_VK_GEMM_TILE - 1) / LFM3_VK_GEMM_TILE)
+	return u32((n + LFM3_VK_GEMM_ROWS - 1) / LFM3_VK_GEMM_ROWS), u32((tokens + LFM3_VK_GEMM_TILE - 1) / LFM3_VK_GEMM_TILE)
 }
 
 // Lfm3_Vk_Kernel names the quantized kernel family that consumes a weight dtype.
@@ -748,10 +818,12 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.embed)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.rms_norm)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.swiglu)
-		vk.destroy_compute_pipeline(&ex.ctx, &pipes.vec_add)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.res_norm)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.qk_norm_rope)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.shortconv)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gate_up)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.argmax)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q4)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q5)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q6)
@@ -766,7 +838,15 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.act_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.logits_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.logits_staging)
+		vk.destroy_buffer(&ex.ctx, &ex.argmax_partials)
 		vk.destroy_buffer(&ex.ctx, &ex.token_buffer)
+		if ex.fence != 0 {
+			vulkan.DestroyFence(ex.ctx.device, ex.fence, nil)
+		}
+		if ex.command_buffer != nil {
+			vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &ex.command_buffer)
+		}
 		vk.vk_destroy(&ex.ctx)
 	}
 
@@ -825,10 +905,12 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_embed_q6_k.spv", 3, size_of(Lfm3_Vk_Embed_Params), &pipes.embed) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_rms_norm.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_vec_add.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.vec_add) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_fused_res_norm.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_qk_norm_rope_kv.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_argmax.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q6) or_return
@@ -1113,6 +1195,7 @@ lfm3_vk_upload_weights :: proc(
 		layer.n_head_kv = int(weights.cfg.head_count_kv[layer_index])
 		layer.has_post_attention_norm = source.has_post_attention_norm
 		layer.has_post_ffw_norm = source.has_post_ffw_norm
+		layer.has_fused_gate_up = source.ffn_gate.dtype == .Q4_K && source.ffn_up.dtype == .Q4_K
 
 		lfm3_vk_assign_view(&slots, &cursor, source.attn_norm, &layer.attn_norm)
 		lfm3_vk_assign_view(&slots, &cursor, source.post_attention_norm, &layer.post_attention_norm)
@@ -1304,14 +1387,39 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		ex.state_buffer = state_buffer
 	}
 
-	logits_buffer, logits_err := lfm3_vk_create_cached_buffer(
+	logits_buffer, logits_err := vk.create_buffer(
+		&ex.ctx,
+		u64(cfg.vocab_size) * u64(size_of(f32)),
+		.Device_Local,
+	)
+	if logits_err != .None {
+		return .Buffer_Failed
+	}
+	ex.logits_buffer = logits_buffer
+
+	// Device-local logits keep the LM head's 500 KiB of shader writes off the PCIe
+	// path and let the argmax kernel read them at VRAM speed; the staging mirror
+	// only receives a copy when the caller asks for the full vector.
+	logits_staging, mirror_err := lfm3_vk_create_cached_buffer(
 		ex,
 		u64(cfg.vocab_size) * u64(size_of(f32)),
 	)
-	if logits_err != .None {
-		return logits_err
+	if mirror_err != .None {
+		return mirror_err
 	}
-	ex.logits_buffer = logits_buffer
+	ex.logits_staging = logits_staging
+
+	// One argmax candidate per workgroup of LANES * PER_THREAD logits.
+	ex.argmax_groups = (cfg.vocab_size + LFM3_VK_ARGMAX_LANES*LFM3_VK_ARGMAX_PER_THREAD - 1) /
+		(LFM3_VK_ARGMAX_LANES * LFM3_VK_ARGMAX_PER_THREAD)
+	argmax_partials, argmax_err := lfm3_vk_create_cached_buffer(
+		ex,
+		u64(ex.argmax_groups) * 2 * u64(size_of(u32)),
+	)
+	if argmax_err != .None {
+		return argmax_err
+	}
+	ex.argmax_partials = argmax_partials
 
 	token_buffer, token_err := lfm3_vk_create_cached_buffer(
 		ex,
@@ -1342,6 +1450,10 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		if zero_err := lfm3_vk_zero_buffer(ex, &ex.state_buffer, &staging); zero_err != .None {
 			return zero_err
 		}
+	}
+
+	if command_err := lfm3_vk_create_command(ex); command_err != .None {
+		return command_err
 	}
 
 	return lfm3_vk_build_descriptors(ex)
@@ -1392,85 +1504,46 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	}
 
 	// Hidden-state ping-pong. The post norms act on the mixer output alone (see
-	// the graph comment at the top of this file), so each layer needs two
-	// explicit residual adds: the Sum of the attention branch feeds the FFN norm,
-	// and the FFN branch is added back onto it.
+	// the graph comment at the top of this file), so each layer closes with two
+	// fused stages: `mid` turns the mixer output into the residual sum plus the
+	// FFN norm input, `tail` turns the down projection into the next residual sum
+	// plus the next layer's attention norm input. Two dispatches replace the
+	// post-norm, add and next-norm trio, and layer 0 keeps one plain norm for the
+	// embedding output.
 	x_in := acts.x_a
 	x_sum := acts.x_b
 
 	for layer_index in 0 ..< cfg.block_count {
 		layer := &ex.layers[layer_index]
-		// h = rms_norm(x, attn_norm)
-		if err := lfm3_vk_make_set_into(
-			ex,
-			&pipes.rms_norm,
-			&layer.ds_norm,
-			s(ex, x_in),
-			s(ex, x_sum),
-			s(ex, layer.attn_norm),
-			s(ex, acts.h),
-		); err != .None {
-			return err
-		}
-		// m = rms_norm(m, attn_post_norm), in place on the mixer output.
-		if layer.has_post_attention_norm {
+		// h = rms_norm(x, attn_norm) for the first layer only; every later layer
+		// gets its `h` from the previous layer's fused tail.
+		if layer_index == 0 {
 			if err := lfm3_vk_make_set_into(
 				ex,
 				&pipes.rms_norm,
-				&layer.ds_post_attn,
-				s(ex, acts.m),
+				&layer.ds_norm,
+				s(ex, x_in),
 				s(ex, x_sum),
-				s(ex, layer.post_attention_norm),
-				s(ex, acts.m),
+				s(ex, layer.attn_norm),
+				s(ex, acts.h),
 			); err != .None {
 				return err
 			}
 		}
-		// x_sum = m + x
+
+		// mid: m = rms_norm(m, post_attn) when present; x_sum = m + x;
+		//      h2 = rms_norm(x_sum, ffn_norm).
+		mid_post := layer.has_post_attention_norm ? layer.post_attention_norm : layer.ffn_norm
 		if err := lfm3_vk_make_set_into(
 			ex,
-			&pipes.vec_add,
-			&layer.ds_add_attn,
+			&pipes.res_norm,
+			&layer.ds_res_mid,
 			s(ex, acts.m),
 			s(ex, x_in),
-			s(ex, x_sum),
-		); err != .None {
-			return err
-		}
-		// h2 = rms_norm(x_sum, ffn_norm)
-		if err := lfm3_vk_make_set_into(
-			ex,
-			&pipes.rms_norm,
-			&layer.ds_ffn_norm,
-			s(ex, x_sum),
-			s(ex, x_sum),
+			s(ex, mid_post),
 			s(ex, layer.ffn_norm),
-			s(ex, acts.h2),
-		); err != .None {
-			return err
-		}
-		// y = rms_norm(y, ffn_post_norm), in place on the down projection.
-		if layer.has_post_ffw_norm {
-			if err := lfm3_vk_make_set_into(
-				ex,
-				&pipes.rms_norm,
-				&layer.ds_post_ffw,
-				s(ex, acts.m2),
-				s(ex, x_sum),
-				s(ex, layer.post_ffw_norm),
-				s(ex, acts.m2),
-			); err != .None {
-				return err
-			}
-		}
-		// x = y + x_sum
-		if err := lfm3_vk_make_set_into(
-			ex,
-			&pipes.vec_add,
-			&layer.ds_add_ffn,
-			s(ex, acts.m2),
 			s(ex, x_sum),
-			s(ex, x_in),
+			s(ex, acts.h2),
 		); err != .None {
 			return err
 		}
@@ -1620,6 +1693,41 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, down_kernel), &layer.ds_ffn_down_m,
 			s(ex, layer.ffn_down), s(ex, acts.buf), s(ex, acts.m2)); err != .None { return err }
 
+		// One dispatch replaces gate and up GEMVs plus SwiGLU when both
+		// projections are Q4_K; the decode path takes it and needs no `gate`/`up`
+		// scratch buffers.
+		if layer.has_fused_gate_up {
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.gate_up,
+				&layer.ds_gate_up,
+				s(ex, layer.ffn_gate),
+				s(ex, layer.ffn_up),
+				s(ex, acts.h2),
+				s(ex, acts.buf),
+			); err != .None {
+				return err
+			}
+		}
+
+		// tail: m2 = rms_norm(m2, post_ffw) when present; x = m2 + x_sum;
+		//       h = rms_norm(x, next layer's attn_norm) when a next layer exists.
+		tail_post := layer.has_post_ffw_norm ? layer.post_ffw_norm : layer.ffn_norm
+		has_next := layer_index + 1 < cfg.block_count
+		next_norm := has_next ? ex.layers[layer_index + 1].attn_norm : layer.attn_norm
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.res_norm,
+			&layer.ds_res_tail,
+			s(ex, acts.m2),
+			s(ex, x_sum),
+			s(ex, tail_post),
+			s(ex, next_norm),
+			s(ex, x_in),
+			s(ex, acts.h),
+		); err != .None {
+			return err
+		}
 	}
 	// The last layer leaves the hidden state in `x_a` with no post-FFN add
 	// ordering surprises.
@@ -1649,6 +1757,17 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		s(ex, ex.token_embd),
 		s(ex, acts.lm_in),
 		lfm3_vk_host_slice(&ex.logits_buffer),
+	); err != .None {
+		return err
+	}
+
+	// Argmax over the logits the LM head just wrote.
+	if err := lfm3_vk_make_set_into(
+		ex,
+		&pipes.argmax,
+		&ex.ds_argmax,
+		lfm3_vk_host_slice(&ex.logits_buffer),
+		lfm3_vk_host_slice(&ex.argmax_partials),
 	); err != .None {
 		return err
 	}
@@ -1780,41 +1899,108 @@ lfm3_vk_profile_reset :: proc(ex: ^LFM3_Vk_Executor) {
 }
 
 // ---------------------------------------------------------------------------
+// Submission
+// ---------------------------------------------------------------------------
+
+// lfm3_vk_create_command allocates the executor's single reusable command buffer
+// and the fence that guards it. Both live for the whole executor lifetime, so a
+// token submission never allocates or destroys a Vulkan object.
+@(private)
+lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	allocate_info := vulkan.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = ex.ctx.command_pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	result := vulkan.AllocateCommandBuffers(ex.ctx.device, &allocate_info, &ex.command_buffer)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	fence_info := vulkan.FenceCreateInfo {
+		sType = .FENCE_CREATE_INFO,
+	}
+	result = vulkan.CreateFence(ex.ctx.device, &fence_info, nil, &ex.fence)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	return .None
+}
+
+// lfm3_vk_cmd_begin starts recording the persistent command buffer.
+@(private)
+lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor) -> (command: vk.Command, err: LFM3_Vk_Error) {
+	begin_info := vulkan.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+		flags = {.ONE_TIME_SUBMIT},
+	}
+	result := vulkan.BeginCommandBuffer(ex.command_buffer, &begin_info)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Submit_Failed
+	}
+	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffer, active = true}, .None
+}
+
+// lfm3_vk_submit ends the persistent command buffer, submits it and waits on the
+// executor's fence.
+@(private)
+lfm3_vk_submit :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	result := vulkan.EndCommandBuffer(ex.command_buffer)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	submitted := ex.command_buffer
+	submit_info := vulkan.SubmitInfo {
+		sType              = .SUBMIT_INFO,
+		commandBufferCount = 1,
+		pCommandBuffers    = &submitted,
+	}
+	submit_start := time.tick_now()
+	result = vulkan.QueueSubmit(ex.ctx.queue, 1, &submit_info, ex.fence)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	ex.profile.queue_ns = u64(time.duration_nanoseconds(time.tick_since(submit_start)))
+	result = vulkan.WaitForFences(ex.ctx.device, 1, &ex.fence, true, vk.SUBMIT_TIMEOUT_NS)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	result = vulkan.ResetFences(ex.ctx.device, 1, &ex.fence)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	return .None
+}
+
+// ---------------------------------------------------------------------------
 // Recording
 // ---------------------------------------------------------------------------
 
+// lfm3_vk_dispatch_norm issues the plain RMSNorm, which only the graph's entry
+// (the embedding output) and its exit (the last token row) still need; every
+// layer boundary runs the fused residual/norm stage instead.
 @(private)
 lfm3_vk_dispatch_norm :: proc(
 	ex: ^LFM3_Vk_Executor,
 	command: ^vk.Command,
 	set: vulkan.DescriptorSet,
 	rows: int,
-	has_residual, write_residual: u32,
 ) {
 	params := Lfm3_Vk_Rms_Params {
-		n              = u32(ex.cfg.embedding_length),
-		has_residual   = has_residual,
-		write_residual = write_residual,
-		eps            = ex.cfg.rms_epsilon,
+		n   = u32(ex.cfg.embedding_length),
+		eps = ex.cfg.rms_epsilon,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.rms_norm)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, &ex.pipes.rms_norm, &params, size_of(params))
 	vk.cmd_dispatch(command, u32(rows))
-}
-
-@(private)
-lfm3_vk_dispatch_add :: proc(
-	ex: ^LFM3_Vk_Executor,
-	command: ^vk.Command,
-	set: vulkan.DescriptorSet,
-	count: int,
-) {
-	params := Lfm3_Vk_Count_Params{count = u32(count)}
-	vk.cmd_bind_pipeline(command, &ex.pipes.vec_add)
-	lfm3_vk_bind_set(command, set)
-	vk.cmd_push_constants(command, &ex.pipes.vec_add, &params, size_of(params))
-	vk.cmd_dispatch(command, u32((count + 63) / 64))
 }
 
 @(private)
@@ -1863,7 +2049,7 @@ lfm3_vk_dispatch_matmul :: proc(
 	ensure(supported, "weight dtype has no LFM3 kernel")
 	if tokens == 1 {
 		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-		params, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols)
+		params, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
 		vk.cmd_bind_pipeline(command, pipeline)
 		lfm3_vk_bind_set(command, gemv_set)
 		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
@@ -1937,7 +2123,67 @@ lfm3_vk_dispatch_embed :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, toke
 	vk.cmd_dispatch(command, u32(tokens * (ex.cfg.embedding_length / 256)))
 }
 
+// lfm3_vk_dispatch_res_norm issues one fused post-norm / residual / norm stage.
+@(private)
+lfm3_vk_dispatch_res_norm :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
+	rows: int,
+	has_post: bool,
+	has_next: bool,
+) {
+	params := Lfm3_Vk_Res_Params {
+		n        = u32(ex.cfg.embedding_length),
+		has_post = has_post ? 1 : 0,
+		has_next = has_next ? 1 : 0,
+		eps      = ex.cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.res_norm)
+	lfm3_vk_bind_set(command, set)
+	vk.cmd_push_constants(command, &ex.pipes.res_norm, &params, size_of(params))
+	vk.cmd_dispatch(command, u32(rows))
+}
+
+// lfm3_vk_dispatch_gate_up issues the fused gate/up projection plus SwiGLU, which
+// only the single-token decode path can use.
+@(private)
+lfm3_vk_dispatch_gate_up :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer: ^LFM3_Vk_Layer,
+) {
+	params, groups := lfm3_vk_gemv_plan(
+		layer.ffn_gate.rows,
+		layer.ffn_gate.cols,
+		LFM3_VK_GEMV_FUSED_ROWS_PER_LANE,
+	)
+	vk.cmd_bind_pipeline(command, &ex.pipes.gate_up)
+	lfm3_vk_bind_set(command, layer.ds_gate_up)
+	vk.cmd_push_constants(command, &ex.pipes.gate_up, &params, size_of(params))
+	vk.cmd_dispatch(command, groups)
+}
+
+// lfm3_vk_dispatch_argmax reduces the logits vector to one candidate per
+// workgroup, leaving a 1 KiB partial buffer for the caller to finish.
+@(private)
+lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+	params := Lfm3_Vk_Argmax_Params {
+		count  = u32(ex.cfg.vocab_size),
+		groups = u32(ex.argmax_groups),
+		stride = u32(LFM3_VK_ARGMAX_LANES * LFM3_VK_ARGMAX_PER_THREAD),
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.argmax)
+	lfm3_vk_bind_set(command, ex.ds_argmax)
+	vk.cmd_push_constants(command, &ex.pipes.argmax, &params, size_of(params))
+	vk.cmd_dispatch(command, u32(ex.argmax_groups))
+}
+
 // lfm3_vk_record records the whole forward pass of one batch into `command`.
+//
+// `compute_last_logits` runs the final norm and the tied LM head for the last
+// token row; `run_argmax` additionally reduces those logits on the device so the
+// caller only downloads the argmax candidates.
 @(private)
 lfm3_vk_record :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -1945,9 +2191,9 @@ lfm3_vk_record :: proc(
 	tokens: int,
 	pos: int,
 	compute_last_logits: bool,
+	run_argmax: bool = false,
 ) {
 	cfg := &ex.cfg
-	emb := cfg.embedding_length
 	ff := cfg.feed_forward_length
 
 	if ex.profile.enabled {
@@ -1964,11 +2210,14 @@ lfm3_vk_record :: proc(
 	for layer_index in 0 ..< cfg.block_count {
 		layer := &ex.layers[layer_index]
 
-		// h = rms_norm(x, attn_norm)
-		lfm3_vk_profile_begin(ex, command, .Norm)
-		lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, tokens, 0, 0)
-		lfm3_vk_profile_end(ex, command)
-		vk.cmd_barrier_compute(command)
+		// h = rms_norm(x, attn_norm) of the first layer; the fused tail of every
+		// layer already produced the following layer's `h`.
+		if layer_index == 0 {
+			lfm3_vk_profile_begin(ex, command, .Norm)
+			lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, tokens)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+		}
 
 		switch layer.kind {
 		case .ShortConv:
@@ -2012,33 +2261,30 @@ lfm3_vk_record :: proc(
 			vk.cmd_barrier_compute(command)
 		}
 
-		// m = rms_norm(m, attn_post_norm), applied to the mixer output.
-		if layer.has_post_attention_norm {
-			lfm3_vk_profile_begin(ex, command, .Norm)
-			lfm3_vk_dispatch_norm(ex, command, layer.ds_post_attn, tokens, 0, 0)
-			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
-		}
-
-		// x_sum = m + x
-		lfm3_vk_dispatch_add(ex, command, layer.ds_add_attn, tokens * emb)
-		vk.cmd_barrier_compute(command)
-
-		// h2 = rms_norm(x_sum, ffn_norm)
+		// Post attention norm, attention residual and FFN norm in one dispatch.
 		lfm3_vk_profile_begin(ex, command, .Norm)
-		lfm3_vk_dispatch_norm(ex, command, layer.ds_ffn_norm, tokens, 0, 0)
+		lfm3_vk_dispatch_res_norm(
+			ex,
+			command,
+			layer.ds_res_mid,
+			tokens,
+			layer.has_post_attention_norm,
+			true,
+		)
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 
-		// gate and up share one barrier, SwiGLU and down follow.
+		// One dispatch for gate, up and SwiGLU on the single-token path; the
+		// tiled GEMMs and the separate SwiGLU kernel otherwise.
 		lfm3_vk_profile_begin(ex, command, .Ffn_Gate_Up)
-		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
-		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
-		lfm3_vk_profile_end(ex, command)
-		vk.cmd_barrier_compute(command)
-
-		lfm3_vk_profile_begin(ex, command, .Ffn_Gate_Up)
-		lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, tokens * ff)
+		if tokens == 1 && layer.has_fused_gate_up {
+			lfm3_vk_dispatch_gate_up(ex, command, layer)
+		} else {
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
+			vk.cmd_barrier_compute(command)
+			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, tokens * ff)
+		}
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 
@@ -2047,16 +2293,17 @@ lfm3_vk_record :: proc(
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 
-		// y = rms_norm(y, ffn_post_norm), applied to the FFN output.
-		if layer.has_post_ffw_norm {
-			lfm3_vk_profile_begin(ex, command, .Norm)
-			lfm3_vk_dispatch_norm(ex, command, layer.ds_post_ffw, tokens, 0, 0)
-			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
-		}
-
-		// x = y + x_sum
-		lfm3_vk_dispatch_add(ex, command, layer.ds_add_ffn, tokens * emb)
+		// Post FFN norm, FFN residual and the next layer's attention norm.
+		lfm3_vk_profile_begin(ex, command, .Norm)
+		lfm3_vk_dispatch_res_norm(
+			ex,
+			command,
+			layer.ds_res_tail,
+			tokens,
+			layer.has_post_ffw_norm,
+			layer_index + 1 < cfg.block_count,
+		)
+		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 	}
 
@@ -2066,7 +2313,7 @@ lfm3_vk_record :: proc(
 
 	// Final RMSNorm of the last token row, then the tied Q6_K LM head.
 	lfm3_vk_profile_begin(ex, command, .Norm)
-	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1, 0, 0)
+	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
 	lfm3_vk_profile_end(ex, command)
 	vk.cmd_barrier_compute(command)
 
@@ -2074,12 +2321,50 @@ lfm3_vk_record :: proc(
 	kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
 	ensure(supported, "LM head dtype has no LFM3 kernel")
 	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-	params, groups := lfm3_vk_gemv_plan(ex.token_embd.rows, ex.token_embd.cols)
+	params, groups := lfm3_vk_gemv_plan(
+		ex.token_embd.rows,
+		ex.token_embd.cols,
+		LFM3_VK_GEMV_ROWS_PER_LANE,
+	)
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, ex.ds_lm_head)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, groups)
 	lfm3_vk_profile_end(ex, command)
+
+	if run_argmax {
+		vk.cmd_barrier_compute(command)
+		lfm3_vk_profile_begin(ex, command, .Argmax)
+		lfm3_vk_dispatch_argmax(ex, command)
+		lfm3_vk_profile_end(ex, command)
+		return
+	}
+
+	// Publish the logits for the host: one transfer inside the same submission,
+	// ordered after the LM head's shader writes.
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE},
+		dstAccessMask = {.TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer,
+		{.COMPUTE_SHADER},
+		{.TRANSFER},
+		{},
+		1,
+		&barrier,
+		0,
+		nil,
+		0,
+		nil,
+	)
+	copy := vulkan.BufferCopy {
+		srcOffset = 0,
+		dstOffset = 0,
+		size      = vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
+	}
+	vulkan.CmdCopyBuffer(command.buffer, ex.logits_buffer.handle, ex.logits_staging.handle, 1, &copy)
 }
 
 // ---------------------------------------------------------------------------
@@ -2103,12 +2388,64 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	return lfm3_vk_zero_buffer(ex, &ex.state_buffer, &staging)
 }
 
+// lfm3_vk_prepare validates a forward request and copies the token ids into the
+// mapped id buffer. Returns the number of tokens to run.
+@(private)
+lfm3_vk_prepare :: proc(ex: ^LFM3_Vk_Executor, tokens: []u32, pos: int) -> LFM3_Vk_Error {
+	if ex == nil || !ex.kernels_ready {
+		return .Invalid_Argument
+	}
+	if len(tokens) == 0 {
+		return .Invalid_Argument
+	}
+	if len(tokens) > ex.max_batch {
+		return .Batch_Too_Large
+	}
+	if pos < 0 || pos + len(tokens) > ex.max_seq {
+		return .Sequence_Too_Long
+	}
+	// The token id buffer is host visible and permanently mapped, so a decode
+	// step only memcpys the ids: no transfer, no descriptor write.
+	if ex.token_buffer.mapped == nil {
+		return .Transfer_Failed
+	}
+	ids := (cast([^]u32)ex.token_buffer.mapped)[:len(tokens)]
+	copy(ids, tokens)
+	return .None
+}
+
+// lfm3_vk_run records and submits one forward pass into the executor's
+// persistent command buffer.
+@(private)
+lfm3_vk_run :: proc(
+	ex: ^LFM3_Vk_Executor,
+	tokens, pos: int,
+	compute_last_logits, run_argmax: bool,
+) -> LFM3_Vk_Error {
+	record_start := time.tick_now()
+	command, command_err := lfm3_vk_cmd_begin(ex)
+	if command_err != .None {
+		return command_err
+	}
+	lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax)
+	record_end := time.tick_now()
+	if submit_err := lfm3_vk_submit(ex); submit_err != .None {
+		return submit_err
+	}
+	ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, record_end)))
+	ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_end)))
+	if ex.profile.enabled {
+		lfm3_vk_profile_collect(ex)
+	}
+	return .None
+}
+
 // lfm3_vk_forward_batch runs `tokens` through the model starting at absolute
 // position `pos` and returns the last token's logits when asked for.
 //
 // The result borrows the executor's host logits buffer and stays valid until the
-// next forward call. The pass allocates nothing: every buffer and descriptor was
-// created by `lfm3_vk_init`.
+// next forward call. The pass allocates nothing: every buffer, descriptor set and
+// the command buffer itself were created by `lfm3_vk_init`.
 lfm3_vk_forward_batch :: proc(
 	ex: ^LFM3_Vk_Executor,
 	tokens: []u32,
@@ -2118,53 +2455,66 @@ lfm3_vk_forward_batch :: proc(
 	logits: []f32,
 	err: LFM3_Vk_Error,
 ) {
-	if ex == nil || !ex.kernels_ready {
-		return nil, .Invalid_Argument
+	if prepare_err := lfm3_vk_prepare(ex, tokens, pos); prepare_err != .None {
+		return nil, prepare_err
 	}
-	if len(tokens) == 0 {
-		return nil, .Invalid_Argument
-	}
-	if len(tokens) > ex.max_batch {
-		return nil, .Batch_Too_Large
-	}
-	if pos < 0 || pos + len(tokens) > ex.max_seq {
-		return nil, .Sequence_Too_Long
-	}
-
-	// The token id buffer is host visible and permanently mapped, so a decode
-	// step only memcpys the ids: no transfer, no descriptor write.
-	if ex.token_buffer.mapped == nil {
-		return nil, .Transfer_Failed
-	}
-	ids := (cast([^]u32)ex.token_buffer.mapped)[:len(tokens)]
-	copy(ids, tokens)
-
 	if compute_last_logits {
 		lfm3_vk_bind_final_row(ex, len(tokens) - 1)
 	}
-
-	command, command_err := vk.cmd_begin(&ex.ctx)
-	if command_err != .None {
-		return nil, .Submit_Failed
+	if run_err := lfm3_vk_run(ex, len(tokens), pos, compute_last_logits, false); run_err != .None {
+		return nil, run_err
 	}
-	lfm3_vk_record(ex, &command, len(tokens), pos, compute_last_logits)
-	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-		return nil, .Submit_Failed
-	}
-	if ex.profile.enabled {
-		lfm3_vk_profile_collect(ex)
-	}
-
 	if !compute_last_logits {
 		return nil, .None
 	}
-	// The logits buffer is host visible and coherent, so the fence above already
-	// published the shader writes.
+	// The command buffer copied the device-local logits into the host-visible
+	// mirror, and the fence above published that copy.
 	bytes := ex.cfg.vocab_size * size_of(f32)
-	if ex.logits_buffer.mapped != nil {
-		mem.copy(raw_data(ex.host_logits), ex.logits_buffer.mapped, bytes)
+	if ex.logits_staging.mapped != nil {
+		mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, bytes)
 	}
 	return ex.host_logits[:ex.cfg.vocab_size], .None
+}
+
+// lfm3_vk_forward_token_argmax runs a single token and returns the greedy
+// argmax index without downloading the logits vector.
+//
+// This is the decode fast path: the LM head still writes all logits on the
+// device, but the argmax kernel reduces them to one candidate per workgroup and
+// the host finishes over that 1 KiB buffer instead of copying 512 KiB per token
+// across PCIe. The executor keeps the full-logits path in
+// `lfm3_vk_forward_batch` for sampling, logit dumps and perplexity.
+lfm3_vk_forward_token_argmax :: proc(
+	ex: ^LFM3_Vk_Executor,
+	token: u32,
+	pos: int,
+) -> (
+	index: u32,
+	err: LFM3_Vk_Error,
+) {
+	if prepare_err := lfm3_vk_prepare(ex, []u32{token}, pos); prepare_err != .None {
+		return 0, prepare_err
+	}
+	lfm3_vk_bind_final_row(ex, 0)
+	if run_err := lfm3_vk_run(ex, 1, pos, true, true); run_err != .None {
+		return 0, run_err
+	}
+	if ex.argmax_partials.mapped == nil {
+		return 0, .Transfer_Failed
+	}
+	// Ordered-bit keys compare as unsigned integers, so the host finish is a
+	// plain max over one candidate per workgroup.
+	partials := (cast([^]u32)ex.argmax_partials.mapped)[:ex.argmax_groups * 2]
+	best_key := u32(0)
+	best_index := u32(0)
+	for group in 0 ..< ex.argmax_groups {
+		key := partials[group * 2 + 0]
+		if key > best_key {
+			best_key = key
+			best_index = partials[group * 2 + 1]
+		}
+	}
+	return best_index, .None
 }
 
 // lfm3_vk_weights_bytes is the exact size of the device weight arena, in bytes.
