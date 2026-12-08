@@ -27,7 +27,7 @@ Shader_Bytecode :: struct {
 	words: []u32,
 }
 
-// Loads `<name>` (for example "vec_add.spv") from the first shader directory
+// Loads `<name>` (for example "lfm3_vec_add.spv") from the first shader directory
 // that has it. Allocates with `context.allocator`; release with destroy_shader.
 load_shader :: proc(name: string, allocator := context.allocator) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	for directory in SHADER_DIRECTORIES {
