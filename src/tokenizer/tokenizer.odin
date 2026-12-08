@@ -4,7 +4,7 @@ import "core:unicode"
 import "core:unicode/utf8"
 
 Pre_Type :: enum {Default, Lfm2, Qwen4}
-Token_Type :: enum i32 {Normal = 1, Unknown = 2, Control = 3, User_Defined = 4}
+Token_Type :: enum i32 {Normal = 1, Unknown = 2, Control = 3, User_Defined = 4, Unused = 5}
 
 Config :: struct {
 	pre_type: Pre_Type,
@@ -249,7 +249,7 @@ decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> 
 	token := t.config.tokens[id]
 	kind := i32(Token_Type.Normal)
 	if int(id) < len(t.config.token_types) { kind = t.config.token_types[id] }
-	if kind == i32(Token_Type.Control) || kind == i32(Token_Type.Unknown) { return "", .None }
+	if kind == i32(Token_Type.Control) || kind == i32(Token_Type.Unknown) || kind == i32(Token_Type.Unused) { return "", .None }
 	return decode_bytes(token, allocator)
 }
 

@@ -66,6 +66,22 @@ greedy_bpe_merge_test :: proc(t: ^testing.T) {
 }
 
 @(test)
+unused_token_type_hidden_in_decode_test :: proc(t: ^testing.T) {
+	tokens := [?]string{"A", "B", "[PAD248077]", "<|x|>"}
+	types := [?]i32{i32(Token_Type.Normal), i32(Token_Type.Normal), i32(Token_Type.Unused), i32(Token_Type.Control)}
+	config := Config{tokens = tokens[:], token_types = types[:]}
+	tokenizer, err := init(config)
+	testing.expect(t, err == .None)
+	ids := [?]i32{0, 2, 1, 3, 2, 0}
+	decoded, decode_err := decode(&tokenizer, ids[:])
+	testing.expect(t, decode_err == .None && decoded == "ABA")
+	delete(decoded, context.allocator)
+	piece, piece_err := decode_token(&tokenizer, 2)
+	testing.expect(t, piece_err == .None && piece == "")
+	destroy(&tokenizer)
+}
+
+@(test)
 ignore_merges_direct_vocab_test :: proc(t: ^testing.T) {
 	tokens := [?]string{"hello"}
 	config := Config{tokens = tokens[:], ignore_merges = true}
