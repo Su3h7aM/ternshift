@@ -1,0 +1,311 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// LFM3 gated grouped-query attention for prefill: tiled Flash-Attention with a
+// streaming online softmax.
+//
+// Bindings and push constants are byte-for-byte the ones in lfm3_gqa_attn.comp
+// (`Lfm3_Vk_Attn_Params`), so the executor can adopt this kernel by swapping the
+// pipeline and its dispatch geometry. The KV cache is the same
+// `[max_seq][n_head_kv * head_dim]` F32 layout written by
+// lfm3_qk_norm_rope_kv; a binary16 cache (`kv_cache_f16 != 0`) is not handled
+// here because the executor always keeps the cache in F32.
+//
+// Geometry
+//   - One workgroup owns `BQ = 32` consecutive query rows of one query head and
+//     walks the visible keys in tiles of `BK = 32`. It is 512 invocations (eight
+//     waves, four query rows per wave); Polaris10 runs four waves per SIMD, so a
+//     workgroup fills every SIMD and the eight waves cover shared-memory and
+//     global latency without a second resident workgroup, which the 53 KiB of
+//     LDS below makes impossible anyway.
+//   - Scores never touch global memory. The Q tile is staged once in LDS, K/V
+//     tiles stream through LDS, and the softmax is the flash recurrence
+//       m_i = max(m_i, m_tile), l_i = l_i * exp(m_i_old - m_i) + l_tile,
+//       O_i = O_i * exp(m_i_old - m_i) + sum_j exp(s_ij - m_i) V_j.
+//   - Keys are visible when `key <= start_pos + row` and, if `swa_window > 0`,
+//     `start_pos + row - key < swa_window`. The key walk starts at the first
+//     tile that can hold a key visible to the *oldest* row of the tile, so fully
+//     masked causal and sliding-window tiles are never touched, and rows past
+//     `n_tokens` are masked out rather than skipped, which keeps arbitrary
+//     sequence tails (17, 65, ...) on the same code path.
+//   - `start_pos` is an absolute position offset, so chunked prefill produces
+//     exactly the same result as one-shot prefill of the same token range.
+//
+// Lane geometry inside a wave (head_dim <= 128):
+//   - scores: the wave owns four query rows and the 32 keys of the tile, so lane
+//     `l` keeps the score of key `l & 31` for two query rows (`l >> 5`). Two
+//     independent accumulators matter: a single dependent FMA chain would idle
+//     the FP pipe for the whole dot product. The row max and row sum reduce with
+//     four-step XOR shuffles inside those 32 lanes, then two broadcasts put all
+//     four rows' state in every lane.
+//   - output: lane `l` owns dimensions `2l` and `2l + 1`, the natural vector-2
+//     layout of the head, so the V stage and the store are coalesced. The
+//     normalized weights go through a per-wave LDS tile as one vec4 per key (one
+//     component per query row) that the PV step reads as a broadcast, so the
+//     inner PV loop is eight FMAs for two loads.
+//
+// LDS footprint (53 KiB): Q 16 KiB, K 16.5 KiB (33-vec4 stride keeps the key
+// rows off each other's banks), V 16 KiB, weights 4 KiB.
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+#define BQ 32u
+#define BK 32u
+#define WAVES 8u
+#define ROWS_PER_WAVE 4u
+// Widest supported head_dim, in vec4 chunks.
+#define MAX_DIM_VEC 32u
+// vec4 padding per K row: 33 keeps consecutive key rows on shifting banks.
+#define K_VEC_STRIDE 33u
+// vec2 slots per V row: 64 vec2 = 128 dimensions.
+#define V_VEC_STRIDE 64u
+#define NEG_INF -3.402823466e38
+#define LOG2E 1.4426950408889634
+
+layout(binding = 0) readonly buffer Q {
+	vec4 q_data[];
+};
+
+layout(binding = 1) writeonly buffer Out {
+	float out_data[];
+};
+
+layout(binding = 2) readonly buffer KCache {
+	vec4 k_data[];
+};
+
+layout(binding = 3) readonly buffer VCache {
+	vec4 v_data[];
+};
+
+layout(binding = 4) readonly buffer Gate {
+	float gate_data[];
+};
+
+layout(push_constant) uniform Params {
+	uint n_tokens;
+	uint n_head;
+	uint n_head_kv;
+	uint head_dim;
+	uint start_pos;
+	uint swa_window;
+	uint has_gate;
+	uint kv_cache_f16;
+	float scale;
+} params;
+
+shared vec4 tile_q[BQ * MAX_DIM_VEC];
+shared vec4 tile_k[BK * K_VEC_STRIDE];
+shared vec2 tile_v[BK * V_VEC_STRIDE];
+shared vec4 tile_w[WAVES * BK];
+
+// Causal and (optional) sliding-window visibility of `key` for `row`.
+bool key_visible(uint row, uint key) {
+	if (row >= params.n_tokens) {
+		return false;
+	}
+	const uint pos = params.start_pos + row;
+	if (key > pos) {
+		return false;
+	}
+	if (params.swa_window > 0u && pos - key >= params.swa_window) {
+		return false;
+	}
+	return true;
+}
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	const uint wave = tid >> 6u;
+	const uint lane = tid & 63u;
+
+	const uint head = gl_WorkGroupID.x % params.n_head;
+	const uint q_tile = gl_WorkGroupID.x / params.n_head;
+	const uint row_base = q_tile * BQ;
+	if (row_base >= params.n_tokens) {
+		return;
+	}
+
+	const uint head_dim = params.head_dim;
+	const uint chunks = head_dim >> 2u;
+	const uint kv_dim = params.n_head_kv * head_dim;
+	const uint kv_head = head * params.n_head_kv / params.n_head;
+	const uint cache_head = kv_head * head_dim;
+	const uint last_key = params.start_pos + params.n_tokens - 1u;
+
+	// --- stage the Q tile as `[row][dim]` vec4 chunks ---
+	const uint q_vectors = BQ * chunks;
+	for (uint index = tid; index < q_vectors; index += 512u) {
+		const uint row = index / chunks;
+		const uint chunk = index - row * chunks;
+		vec4 value = vec4(0.0);
+		if (row_base + row < params.n_tokens) {
+			value = q_data[(row_base + row) * params.n_head * chunks
+				+ head * chunks + chunk];
+		}
+		tile_q[row * MAX_DIM_VEC + chunk] = value;
+	}
+
+	// The lane's key of the tile and the two query rows of its wave it scores.
+	const uint key = lane & 31u;
+	const uint row_group = lane >> 5u;
+	const uint q_row = wave * ROWS_PER_WAVE + row_group * 2u;
+	const uint row0 = row_base + q_row;
+	const uint row1 = row0 + 1u;
+	const uint weight_slot = wave * BK + key;
+
+	// Per-row online-softmax state: all four rows of the wave live in every lane.
+	float running_max[ROWS_PER_WAVE];
+	float running_sum[ROWS_PER_WAVE];
+	float acc_a[ROWS_PER_WAVE];
+	float acc_b[ROWS_PER_WAVE];
+	[[unroll]] for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+		running_max[r] = NEG_INF;
+		running_sum[r] = 0.0;
+		acc_a[r] = 0.0;
+		acc_b[r] = 0.0;
+	}
+
+	// First tile that can hold a key visible to the oldest row of the tile.
+	const uint pos_first = params.start_pos + row_base;
+	uint first_key = 0u;
+	if (params.swa_window > 0u && pos_first + 1u > params.swa_window) {
+		first_key = pos_first + 1u - params.swa_window;
+	}
+
+	for (
+		uint tile_start = first_key & ~(BK - 1u);
+		tile_start <= last_key;
+		tile_start += BK
+	) {
+		barrier();
+
+		// --- stream the K/V tile into LDS, clamped to the newest live key ---
+		for (uint index = tid; index < BK * chunks; index += 512u) {
+			const uint stage_key = index / chunks;
+			const uint chunk = index - stage_key * chunks;
+			const uint key_abs = min(tile_start + stage_key, last_key);
+			const uint src = (key_abs * kv_dim + cache_head) >> 2u;
+			const vec4 k_row = k_data[src + chunk];
+			const vec4 v_row = v_data[src + chunk];
+			tile_k[stage_key * K_VEC_STRIDE + chunk] = k_row;
+			tile_v[stage_key * V_VEC_STRIDE + 2u * chunk] = v_row.xy;
+			tile_v[stage_key * V_VEC_STRIDE + 2u * chunk + 1u] = v_row.zw;
+		}
+		barrier();
+
+		// --- S = Q K^T: one key against two query rows per lane ---
+		float score0 = 0.0;
+		float score1 = 0.0;
+		for (uint chunk = 0u; chunk < chunks; ++chunk) {
+			const vec4 q0 = tile_q[(q_row + 0u) * MAX_DIM_VEC + chunk];
+			const vec4 q1 = tile_q[(q_row + 1u) * MAX_DIM_VEC + chunk];
+			const vec4 k = tile_k[key * K_VEC_STRIDE + chunk];
+			score0 = fma(q0.x, k.x, score0);
+			score0 = fma(q0.y, k.y, score0);
+			score0 = fma(q0.z, k.z, score0);
+			score0 = fma(q0.w, k.w, score0);
+			score1 = fma(q1.x, k.x, score1);
+			score1 = fma(q1.y, k.y, score1);
+			score1 = fma(q1.z, k.z, score1);
+			score1 = fma(q1.w, k.w, score1);
+		}
+		const uint key_abs = tile_start + key;
+		score0 = key_visible(row0, key_abs) ? score0 * params.scale : NEG_INF;
+		score1 = key_visible(row1, key_abs) ? score1 * params.scale : NEG_INF;
+
+		// --- row max over the tile, reduced inside the 32 lanes of one row ---
+		float tile_max0 = score0;
+		float tile_max1 = score1;
+		[[unroll]] for (uint offset = 1u; offset < 32u; offset <<= 1u) {
+			tile_max0 = max(tile_max0, subgroupShuffleXor(tile_max0, offset));
+			tile_max1 = max(tile_max1, subgroupShuffleXor(tile_max1, offset));
+		}
+		float tile_max[ROWS_PER_WAVE];
+		[[unroll]] for (uint g = 0u; g < 2u; ++g) {
+			tile_max[g * 2u + 0u] = subgroupBroadcast(tile_max0, g * 32u);
+			tile_max[g * 2u + 1u] = subgroupBroadcast(tile_max1, g * 32u);
+		}
+		float correction[ROWS_PER_WAVE];
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+			const float merged = max(running_max[r], tile_max[r]);
+			correction[r] = exp2((running_max[r] - merged) * LOG2E);
+			running_max[r] = merged;
+		}
+
+		// The lane's own rows, picked from the identical per-wave state.
+		const float own_max0 = row_group == 0u ? running_max[0] : running_max[2];
+		const float own_max1 = row_group == 0u ? running_max[1] : running_max[3];
+		const float weight0 = exp2((score0 - own_max0) * LOG2E);
+		const float weight1 = exp2((score1 - own_max1) * LOG2E);
+
+		// --- row sum, same reduction, then the online-softmax update ---
+		float tile_sum0 = weight0;
+		float tile_sum1 = weight1;
+		[[unroll]] for (uint offset = 1u; offset < 32u; offset <<= 1u) {
+			tile_sum0 += subgroupShuffleXor(tile_sum0, offset);
+			tile_sum1 += subgroupShuffleXor(tile_sum1, offset);
+		}
+		[[unroll]] for (uint g = 0u; g < 2u; ++g) {
+			const uint base = g * 2u;
+			running_sum[base + 0u] = running_sum[base + 0u] * correction[base + 0u]
+				+ subgroupBroadcast(tile_sum0, g * 32u);
+			running_sum[base + 1u] = running_sum[base + 1u] * correction[base + 1u]
+				+ subgroupBroadcast(tile_sum1, g * 32u);
+		}
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+			acc_a[r] *= correction[r];
+			acc_b[r] *= correction[r];
+		}
+
+		// --- publish the normalized weights, one component per query row ---
+		if (row_group == 0u) {
+			tile_w[weight_slot].x = weight0;
+			tile_w[weight_slot].y = weight1;
+		} else {
+			tile_w[weight_slot].z = weight0;
+			tile_w[weight_slot].w = weight1;
+		}
+		barrier();
+
+		// --- O += P V over the tile, two dimensions per lane ---
+		[[unroll]] for (uint stage_key = 0u; stage_key < BK; ++stage_key) {
+			const vec2 v = tile_v[stage_key * V_VEC_STRIDE + lane];
+			const vec4 w = tile_w[wave * BK + stage_key];
+			acc_a[0] = fma(w.x, v.x, acc_a[0]);
+			acc_b[0] = fma(w.x, v.y, acc_b[0]);
+			acc_a[1] = fma(w.y, v.x, acc_a[1]);
+			acc_b[1] = fma(w.y, v.y, acc_b[1]);
+			acc_a[2] = fma(w.z, v.x, acc_a[2]);
+			acc_b[2] = fma(w.z, v.y, acc_b[2]);
+			acc_a[3] = fma(w.w, v.x, acc_a[3]);
+			acc_b[3] = fma(w.w, v.y, acc_b[3]);
+		}
+	}
+
+	// --- normalize, apply the attention gate, store ---
+	const uint dim_a = lane * 2u;
+	const uint dim_b = dim_a + 1u;
+	[[unroll]] for (uint r = 0u; r < ROWS_PER_WAVE; ++r) {
+		const uint output_row = row_base + wave * ROWS_PER_WAVE + r;
+		if (output_row >= params.n_tokens) {
+			continue;
+		}
+		float gate_scale = 1.0;
+		if (params.has_gate != 0u) {
+			gate_scale = 1.0 / (1.0 + exp(-gate_data[output_row * params.n_head + head]));
+		}
+		const float inv_sum = gate_scale / running_sum[r];
+		const uint out_base = (output_row * params.n_head + head) * head_dim;
+		if (dim_a < head_dim) {
+			out_data[out_base + dim_a] = acc_a[r] * inv_sum;
+		}
+		if (dim_b < head_dim) {
+			out_data[out_base + dim_b] = acc_b[r] * inv_sum;
+		}
+	}
+}
