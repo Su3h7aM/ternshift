@@ -200,13 +200,16 @@ encode_piece :: proc(t: ^Tokenizer, piece: string, output: ^[dynamic]i32, alloca
 	for i := 0; i < symbol_count; i += 1 {
 		symbol := symbols[i]
 		fragment := encoded[symbol.start:symbol.end]
-		if id, ok := t.vocab[fragment]; ok { append(output, id) } else {
-			for i := 0; i < len(fragment); {
-				_, n := utf8.decode_rune_in_string(fragment[i:]); if n <= 0 { break }
-				atom := fragment[i:i+n]
-				if id, found := t.vocab[atom]; found { append(output, id) }
-				i += n
-			}
+		if id, ok := t.vocab[fragment]; ok {
+			append(output, id)
+			continue
+		}
+		// Not a token: fall back to one token per encoded byte, as llama.cpp does.
+		for atom_start := 0; atom_start < len(fragment); {
+			_, n := utf8.decode_rune_in_string(fragment[atom_start:])
+			if n <= 0 { break }
+			if atom_id, found := t.vocab[fragment[atom_start:atom_start+n]]; found { append(output, atom_id) }
+			atom_start += n
 		}
 	}
 	delete(symbols)
