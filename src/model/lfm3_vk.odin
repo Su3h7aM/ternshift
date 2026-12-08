@@ -256,10 +256,16 @@ lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
 // `max_seq` is the KV cache length (0 selects min(context_length, 4096)),
 // `max_batch` the deepest prefill (0 selects 512), and `profile` enables the GPU
 // timestamp pass. Larger values cost VRAM, never correctness.
+//
+// `score_batch` enables the all-rows logits scorer and is the deepest batch one
+// `lfm3_vk_forward_batch_logits` call accepts. It costs `score_batch * vocab_size`
+// floats of VRAM and the same again of mapped host memory, which is why a
+// perplexity run asks for it explicitly and every other caller leaves it at zero.
 LFM3_Vk_Options :: struct {
-	max_seq:   int,
-	max_batch: int,
-	profile:   bool,
+	max_seq:     int,
+	max_batch:   int,
+	profile:     bool,
+	score_batch: int,
 }
 
 // Arena_Space names the device buffer a tensor lives in.
@@ -452,6 +458,15 @@ LFM3_Vk_Executor :: struct {
 	state_bytes:   u64,
 	logits_buffer:  vk.Buffer,
 	logits_staging: vk.Buffer,
+
+	// All-rows scorer: `score_batch` logit rows, their final-norm staging, and the
+	// two descriptor sets. Present only when `options.score_batch > 0`.
+	score_batch:  int,
+	score_rows:   Gpu_Tensor,
+	score_logits: vk.Buffer,
+	score_staging: vk.Buffer,
+	ds_score_norm: vulkan.DescriptorSet,
+	ds_score_head: vulkan.DescriptorSet,
 	argmax_partials: vk.Buffer,
 	token_buffer:   vk.Buffer,
 
@@ -869,6 +884,7 @@ lfm3_vk_init :: proc(
 
 	ex.max_batch = options.max_batch > 0 ? options.max_batch : LFM3_VK_MAX_BATCH
 	ex.max_batch = max(ex.max_batch, LFM3_VK_GEMM_TILE)
+	ex.score_batch = min(max(options.score_batch, 0), ex.max_batch)
 
 	defer if err != .None {
 		lfm3_vk_destroy(ex)
@@ -931,6 +947,8 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.logits_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.logits_staging)
+		vk.destroy_buffer(&ex.ctx, &ex.score_staging)
+		vk.destroy_buffer(&ex.ctx, &ex.score_logits)
 		vk.destroy_buffer(&ex.ctx, &ex.argmax_partials)
 		vk.destroy_buffer(&ex.ctx, &ex.token_buffer)
 		for fence in ex.fences {
@@ -1426,6 +1444,9 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	acts.up = lfm3_vk_alloc_act(ex, &cursor, rows, ff)
 	acts.buf = lfm3_vk_alloc_act(ex, &cursor, rows, ff)
 	acts.lm_in = lfm3_vk_alloc_act(ex, &cursor, 1, emb)
+	if ex.score_batch > 0 {
+		ex.score_rows = lfm3_vk_alloc_act(ex, &cursor, ex.score_batch, emb)
+	}
 	ex.act_bytes = lfm3_vk_align_up(cursor, 16)
 
 	act_buffer, act_err := vk.create_buffer(&ex.ctx, ex.act_bytes, .Device_Local)
@@ -1872,7 +1893,60 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	); err != .None {
 		return err
 	}
-	return .None
+	return lfm3_vk_build_score(ex)
+}
+
+// lfm3_vk_build_score creates the all-rows scorer's buffers and its two
+// descriptor sets: one row-strided final norm over the batch, then the tiled GEMM
+// through the tied LM head, then one staging copy. It is what a perplexity loop
+// needs and the single-row `ds_final_norm` path deliberately skips, so it is only
+// built when `options.score_batch` asked for it.
+@(private)
+lfm3_vk_build_score :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	if ex.score_batch <= 0 {
+		return .None
+	}
+	cfg := &ex.cfg
+	emb := cfg.embedding_length
+	logits_bytes := u64(ex.score_batch) * u64(cfg.vocab_size) * u64(size_of(f32))
+	logits, logits_err := vk.create_buffer(&ex.ctx, logits_bytes, .Device_Local)
+	if logits_err != .None {
+		return .Buffer_Failed
+	}
+	ex.score_logits = logits
+	staging, staging_err := lfm3_vk_create_cached_buffer(ex, logits_bytes)
+	if staging_err != .None {
+		return staging_err
+	}
+	ex.score_staging = staging
+
+	rows_bytes := u64(ex.score_batch) * u64(emb) * u64(size_of(f32))
+	norm_parts := []Gpu_Slice {
+		{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = rows_bytes},
+		{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = rows_bytes},
+		lfm3_vk_gpu_slice(ex, ex.output_norm),
+		{buffer = &ex.act_buffer, offset = ex.score_rows.offset, size = rows_bytes},
+	}
+	if err := lfm3_vk_make_set_into(
+		ex,
+		&ex.pipes.rms_norm,
+		&ex.ds_score_norm,
+		..norm_parts,
+	); err != .None {
+		return err
+	}
+	kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
+	if !supported {
+		return .Weights_Load
+	}
+	return lfm3_vk_make_set_into(
+		ex,
+		lfm3_vk_gemm_pipeline(ex, kernel),
+		&ex.ds_score_head,
+		lfm3_vk_gpu_slice(ex, ex.token_embd),
+		lfm3_vk_gpu_slice(ex, ex.score_rows),
+		lfm3_vk_host_slice(&ex.score_logits),
+	)
 }
 
 // lfm3_vk_bind_final_row points the final norm at the last token row of the
@@ -2333,6 +2407,7 @@ lfm3_vk_record :: proc(
 	pos: int,
 	compute_last_logits: bool,
 	run_argmax: bool = false,
+	score_rows: int = 0,
 ) {
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
@@ -2456,6 +2531,44 @@ lfm3_vk_record :: proc(
 		vk.cmd_barrier_compute(command)
 	}
 
+	if score_rows > 0 {
+		// All-rows scoring: norm the whole batch, then project every row.
+		lfm3_vk_profile_begin(ex, command, .Norm)
+		lfm3_vk_dispatch_norm(ex, command, ex.ds_score_norm, score_rows)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_profile_begin(ex, command, .Lm_Head)
+		lfm3_vk_dispatch_matmul(ex, command, ex.ds_score_head, ex.ds_score_head, ex.token_embd, score_rows)
+		lfm3_vk_profile_end(ex, command)
+
+		barrier := vulkan.MemoryBarrier {
+			sType         = .MEMORY_BARRIER,
+			srcAccessMask = {.SHADER_WRITE},
+			dstAccessMask = {.TRANSFER_READ},
+		}
+		vulkan.CmdPipelineBarrier(
+			command.buffer,
+			{.COMPUTE_SHADER},
+			{.TRANSFER},
+			{},
+			1,
+			&barrier,
+			0,
+			nil,
+			0,
+			nil,
+		)
+		copy := vulkan.BufferCopy {
+			srcOffset = 0,
+			dstOffset = 0,
+			size      = vulkan.DeviceSize(score_rows) * vulkan.DeviceSize(cfg.vocab_size) *
+				vulkan.DeviceSize(size_of(f32)),
+		}
+		vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
+		return
+	}
+
 	if !compute_last_logits {
 		return
 	}
@@ -2576,6 +2689,7 @@ lfm3_vk_run_step :: proc(
 	ex: ^LFM3_Vk_Executor,
 	tokens, pos: int,
 	compute_last_logits, run_argmax: bool,
+	score_rows: int = 0,
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
@@ -2588,7 +2702,7 @@ lfm3_vk_run_step :: proc(
 		if command_err != .None {
 			return command_err
 		}
-		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax)
+		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows)
 	}
 	ex.active_slot = slot
 	record_end := time.tick_now()
@@ -2596,8 +2710,10 @@ lfm3_vk_run_step :: proc(
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
 	}
-	// Timestamps live in one query pool, so the profiled path records inline.
-	if !ex.profile.enabled && tokens == 1 && pos + 1 < ex.max_seq {
+	// Timestamps live in one query pool, so the profiled path records inline. A
+	// scoring step carries a batch-shaped tail, so only a plain decode step is
+	// worth predicting.
+	if !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.max_seq {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
@@ -2649,6 +2765,44 @@ lfm3_vk_forward_batch :: proc(
 		mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, bytes)
 	}
 	return ex.host_logits[:ex.cfg.vocab_size], .None
+}
+
+// lfm3_vk_forward_batch_logits runs `tokens` as one prefill batch starting at
+// `pos` and writes the logits of *every* token in the batch into `out`, which must
+// hold `len(tokens) * vocab_size` floats in token-major order.
+//
+// This is the perplexity entry point, mirroring `lfm3_forward_batch_logits` on the
+// CPU: scoring needs the prediction that precedes each target token, so the whole
+// vocabulary projection has to be materialized. It needs the executor to have been
+// created with `options.score_batch >= len(tokens)`.
+//
+// The copy lands in the mapped staging mirror inside the same submission, and the
+// fence in `lfm3_vk_run_step` publishes it before this returns, so `out` is a
+// plain host copy. The call allocates nothing.
+lfm3_vk_forward_batch_logits :: proc(
+	ex: ^LFM3_Vk_Executor,
+	tokens: []u32,
+	pos: int,
+	out: []f32,
+) -> LFM3_Vk_Error {
+	if ex == nil || len(tokens) == 0 {
+		return .Invalid_Argument
+	}
+	if len(tokens) > ex.score_batch {
+		return .Batch_Too_Large
+	}
+	rows := len(tokens) * ex.cfg.vocab_size
+	if len(out) < rows || ex.score_staging.mapped == nil {
+		return .Invalid_Argument
+	}
+	if prepare_err := lfm3_vk_prepare(ex, tokens, pos); prepare_err != .None {
+		return prepare_err
+	}
+	if run_err := lfm3_vk_run_step(ex, len(tokens), pos, false, false, len(tokens)); run_err != .None {
+		return run_err
+	}
+	mem.copy(raw_data(out), ex.score_staging.mapped, rows * size_of(f32))
+	return .None
 }
 
 // lfm3_vk_forward_token_argmax runs a single token and returns the greedy

@@ -176,7 +176,11 @@ void main() {
 		}
 
 		{
-			const uint slot = stage_token * ROW_SLOTS + stage_quarter * 4u;
+			// The shared tile is indexed by tile-local token (`tid >> 2`), never by
+			// the absolute `stage_token`: for a second token tile the absolute
+			// index starts at TILE_TOKENS and both writes and the FMA reads would
+			// land outside the tile.
+			const uint slot = (tid >> 2u) * ROW_SLOTS + stage_quarter * 4u;
 			tile_x[slot] = x_a.xy;
 			tile_x[slot + 1u] = x_a.zw;
 			tile_x[slot + 2u] = x_b.xy;

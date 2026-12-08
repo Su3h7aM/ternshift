@@ -25,8 +25,11 @@ import "core:slice"
 import "core:testing"
 import "core:time"
 import "vendor:vulkan"
+import cpu "../cpu"
 import "../gguf"
 import "../quant"
+import tensor "../tensor"
+import "../tokenizer"
 import "../vk"
 
 // LFM3_VK_PROMPT_C2 replicates the 24-token fixture from docs/baseline_metrics.md,
@@ -48,6 +51,9 @@ LFM3_VK_POLARIS_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-
 
 // LFM3_VK_LOGITS_ROOT holds the llama.cpp logits fixtures.
 LFM3_VK_LOGITS_ROOT :: "$TERNSHIFT_BASELINES/logits"
+
+// LFM3_VK_PPL_CORPUS is the reference text the perplexity baselines score.
+LFM3_VK_PPL_CORPUS :: "$TERNSHIFT_BASELINES/ppl_corpus.txt"
 
 // ---------------------------------------------------------------------------
 // GEMM kernels vs the reference dequantizer
@@ -320,6 +326,109 @@ vk_test_check_gemm :: proc(
 	testing.expectf(t, worst_rel < 1e-4, "%s max relative error %v", label, worst_rel)
 }
 
+// test_lfm3_vk_gemm_token_tile_boundary drives every tiled GEMM with more tokens
+// than one 64-token tile holds, so `gl_WorkGroupID.y > 0` is exercised.
+//
+// This is the regression pin for the LFM3 Vulkan divergence at prompts longer
+// than ~64 tokens: the three K-quant GEMMs staged their activations into the
+// shared token tile at the *absolute* token index instead of the tile-local one,
+// so a second token tile both wrote past the end of the tile (smashing whatever
+// followed it in LDS) and left its own 64 slots untouched, which the FMA loop
+// then read back as whatever the previous workgroup left there. Every model-free
+// GEMM test above stays inside one tile, which is why the bug survived them.
+@(test)
+test_lfm3_vk_gemm_token_tile_boundary :: proc(t: ^testing.T) {
+	// 130 tokens is two full tiles plus a two-token tail, so the second tile is
+	// fully live and the third is sparse.
+	tokens := 130
+	n := 64
+	k := 512
+	blocks_per_row := k / quant.QK_K
+	x := vk_test_make_x(tokens, k)
+	defer delete(x)
+
+	q4_blocks := make([]quant.Block_Q4_K, n * blocks_per_row)
+	defer delete(q4_blocks)
+	vk_test_fill_q4(q4_blocks)
+	q4_expected := make([]f32, tokens * n)
+	defer delete(q4_expected)
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			sum := f32(0)
+			for block in 0 ..< blocks_per_row {
+				values := quant.dequantize_q4_k(q4_blocks[row * blocks_per_row + block])
+				for index in 0 ..< quant.QK_K {
+					sum += values[index] * x[token * k + block * quant.QK_K + index]
+				}
+			}
+			q4_expected[token * n + row] = sum
+		}
+	}
+	q4_harness: Vk_Gemm_Harness
+	if vk_gemm_harness_begin(t, &q4_harness, "gemm_q4_k.spv") {
+		defer vk_gemm_harness_destroy(&q4_harness)
+		q4_actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+		defer delete(q4_actual)
+		if vk_gemm_run(t, &q4_harness, slice.to_bytes(q4_blocks), x, n, k, tokens, q4_actual) {
+			vk_test_check_gemm(t, q4_actual, q4_expected, n, tokens, "gemm q4_k two token tiles")
+		}
+	}
+
+	q5_blocks := make([]quant.Block_Q5_K, n * blocks_per_row)
+	defer delete(q5_blocks)
+	vk_test_fill_q5(q5_blocks)
+	q5_expected := make([]f32, tokens * n)
+	defer delete(q5_expected)
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			sum := f32(0)
+			for block in 0 ..< blocks_per_row {
+				values := quant.dequantize_q5_k(q5_blocks[row * blocks_per_row + block])
+				for index in 0 ..< quant.QK_K {
+					sum += values[index] * x[token * k + block * quant.QK_K + index]
+				}
+			}
+			q5_expected[token * n + row] = sum
+		}
+	}
+	q5_harness: Vk_Gemm_Harness
+	if vk_gemm_harness_begin(t, &q5_harness, "gemm_q5_k.spv") {
+		defer vk_gemm_harness_destroy(&q5_harness)
+		q5_actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+		defer delete(q5_actual)
+		if vk_gemm_run(t, &q5_harness, slice.to_bytes(q5_blocks), x, n, k, tokens, q5_actual) {
+			vk_test_check_gemm(t, q5_actual, q5_expected, n, tokens, "gemm q5_k two token tiles")
+		}
+	}
+
+	q6_blocks := make([]quant.Block_Q6_K, n * blocks_per_row)
+	defer delete(q6_blocks)
+	vk_test_fill_q6(q6_blocks)
+	q6_expected := make([]f32, tokens * n)
+	defer delete(q6_expected)
+	for token in 0 ..< tokens {
+		for row in 0 ..< n {
+			sum := f32(0)
+			for block in 0 ..< blocks_per_row {
+				values := quant.dequantize_q6_k(q6_blocks[row * blocks_per_row + block])
+				for index in 0 ..< quant.QK_K {
+					sum += values[index] * x[token * k + block * quant.QK_K + index]
+				}
+			}
+			q6_expected[token * n + row] = sum
+		}
+	}
+	q6_harness: Vk_Gemm_Harness
+	if vk_gemm_harness_begin(t, &q6_harness, "gemm_q6_k.spv") {
+		defer vk_gemm_harness_destroy(&q6_harness)
+		q6_actual := make([]f32, n * (tokens + LFM3_VK_GEMM_TILE))
+		defer delete(q6_actual)
+		if vk_gemm_run(t, &q6_harness, slice.to_bytes(q6_blocks), x, n, k, tokens, q6_actual) {
+			vk_test_check_gemm(t, q6_actual, q6_expected, n, tokens, "gemm q6_k two token tiles")
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // GEMM throughput (opt-in)
 // ---------------------------------------------------------------------------
@@ -543,6 +652,41 @@ vk_test_executor_init :: proc(
 	return true
 }
 
+// vk_test_executor_init_scored is vk_test_executor_init with the all-rows logits
+// scorer enabled, which only the perplexity comparison needs.
+@(private)
+vk_test_executor_init_scored :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	path: string,
+	max_seq, score_batch: int,
+) -> bool {
+	file, open_err := gguf.open(path, .Auto)
+	if open_err != .None {
+		fmt.printfln("skipping device test: could not open the model file")
+		return false
+	}
+	defer gguf.close(file)
+	weights, load_err := lfm3_weights_load(file)
+	if load_err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_error_string(load_err))
+		return false
+	}
+	defer lfm3_weights_destroy(&weights)
+
+	options := LFM3_Vk_Options {
+		max_seq     = max_seq,
+		max_batch   = max(score_batch, LFM3_VK_GEMM_TILE),
+		score_batch = score_batch,
+	}
+	err := lfm3_vk_init(ex, &weights, options)
+	if err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_vk_error_string(err))
+		return false
+	}
+	return true
+}
+
 // test_lfm3_vk_forward_short pins the graph wiring: a four-token prefill must
 // produce finite logits whose argmax is a real vocabulary entry, and two
 // two-token steps must land where one four-token prefill did.
@@ -602,6 +746,414 @@ test_lfm3_vk_forward_short :: proc(t: ^testing.T) {
 	// logits exactly.
 	fmt.printfln("chunked vs one-shot prefill: max logit deviation %v", worst)
 	testing.expectf(t, worst == 0, "chunked prefill diverged by %v", worst)
+}
+
+// vk_test_check_pair reports a logit comparison and asserts it stays inside the
+// cross-backend agreement a Vulkan graph reaches against the portable CPU graph.
+@(private)
+vk_test_compare_logits :: proc(
+	t: ^testing.T,
+	label: string,
+	actual, expected: []f32,
+	min_cosine: f64,
+	max_abs: f32,
+) {
+	cosine := vk_test_cosine(actual, expected)
+	worst := f32(0)
+	for value, index in actual {
+		worst = math.max(worst, math.abs(value - expected[index]))
+	}
+	fmt.printfln(
+		"%s: cosine %.9f max abs %.6f argmax %d (want %d)",
+		label,
+		cosine,
+		worst,
+		argmax(actual),
+		argmax(expected),
+	)
+	testing.expectf(t, cosine > min_cosine, "%s cosine similarity %.9f", label, cosine)
+	testing.expectf(t, worst < max_abs, "%s max absolute error %v", label, worst)
+	testing.expectf(t, argmax(actual) == argmax(expected), "%s argmax %d", label, argmax(actual))
+}
+
+// test_lfm3_vk_prefill_across_gemm_tiles pins the whole graph above one 64-token
+// GEMM tile. A 130-token prefill places 66 of its tokens in a second or third
+// tile, so the token-tile staging bug that made `--device vk` report a perplexity
+// of 22.19 instead of 8.88 shows up here as garbage logits.
+//
+// The oracle is the same 130 positions run as a 129-token prefill plus one
+// single-token step: the decode step never leaves tile 0, and it attends over the
+// KV cache the prefill wrote, so a wrong second tile reaches the comparison
+// through both the hidden state and the cache. Only one decode step is compared,
+// which keeps this inside the device's rounding determinism.
+//
+// Known-open, not covered here: replaying the same long single-token decode twice
+// drifts by ~1e-4 in the logits from about step 29, and greedy decoding then
+// amplifies that to whole units over a hundred steps. Prefill is bit-identical
+// across runs and this test's one-step comparison is stable, so that is a separate
+// defect in the decode path and needs its own reproducer.
+@(test)
+test_lfm3_vk_prefill_across_gemm_tiles :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	// Two full tiles plus a two-token tail.
+	TOKENS :: 130
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 512, 256, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	prompt := make([]u32, TOKENS)
+	defer delete(prompt)
+	for &token, index in prompt {
+		token = LFM3_VK_PROMPT_C2[index % len(LFM3_VK_PROMPT_C2)]
+	}
+
+	if err := lfm3_vk_reset(&ex); err != .None {
+		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+		return
+	}
+	prefill, prefill_err := lfm3_vk_forward_batch(&ex, prompt, 0, true)
+	testing.expectf(t, prefill_err == .None, "prefill: %s", lfm3_vk_error_string(prefill_err))
+	if prefill_err != .None {
+		return
+	}
+	expected := slice.clone(prefill)
+	defer delete(expected)
+
+	if err := lfm3_vk_reset(&ex); err != .None {
+		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+		return
+	}
+	if _, err := lfm3_vk_forward_batch(&ex, prompt[:TOKENS - 1], 0, false); err != .None {
+		testing.expectf(t, false, "context prefill: %s", lfm3_vk_error_string(err))
+		return
+	}
+	stepped, stepped_err := lfm3_vk_forward_batch(&ex, prompt[TOKENS - 1:], TOKENS - 1, true)
+	testing.expectf(t, stepped_err == .None, "last step: %s", lfm3_vk_error_string(stepped_err))
+	if stepped_err != .None {
+		return
+	}
+	// Batched and single-token attention order their accumulations differently, so
+	// this is cross-path agreement, not bit equality; the tile staging bug moves
+	// the logits by whole units.
+	vk_test_compare_logits(t, "prefill 130 vs prefill 129 + step", stepped, expected, 0.999, 0.5)
+}
+
+// test_lfm3_vk_cpu_prefill_parity is the same comparison against the portable
+// CPU graph at the token counts that cross the GEMM tile boundary, and at a full
+// 512-token chunk through the executor's own chunked path. It is opt-in
+// (TERNSHIFT_TEST_LFM3_VK_FULL=1) because the CPU side prefills a 1.7B model.
+@(test)
+test_lfm3_vk_cpu_prefill_parity :: proc(t: ^testing.T) {
+	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
+		return
+	}
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	TOKENS :: 512
+	prompt := make([]u32, TOKENS)
+	defer delete(prompt)
+	for &token, index in prompt {
+		token = LFM3_VK_PROMPT_C2[index % len(LFM3_VK_PROMPT_C2)]
+	}
+
+	file, open_err := gguf.open(LFM3_VK_Q4_K_S_PATH, .Mmap)
+	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, weights_err := lfm3_weights_load(file)
+	if !testing.expectf(t, weights_err == .None, "load: %s", lfm3_error_string(weights_err)) {
+		return
+	}
+	defer lfm3_weights_destroy(&weights)
+
+	state, state_err := lfm3_state_init(&weights.cfg, TOKENS)
+	if !testing.expectf(t, state_err == .None, "state: %v", state_err) {
+		return
+	}
+	defer lfm3_state_destroy(&state)
+
+	scratch: cpu.Scratch
+	cfg := &weights.cfg
+	scratch_err := cpu.scratch_init(
+		&scratch,
+		max(cfg.feed_forward_length, 3 * cfg.embedding_length),
+		1,
+	)
+	if !testing.expectf(t, scratch_err == .None, "scratch: %v", scratch_err) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, TOKENS, 256, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	// 66 tokens is one full tile plus the tail; 100 and 130 are the counts the CLI
+	// divergence was reported at.
+	for count in ([]int{100, 130, TOKENS}) {
+		ids := make([]i32, count)
+		defer delete(ids)
+		for &id, index in ids {
+			id = i32(prompt[index])
+		}
+		lfm3_state_reset(&state)
+		reference := lfm3_forward_batch(&weights, &state, &scratch, &pool, ids, 0, true)
+
+		if err := lfm3_vk_reset(&ex); err != .None {
+			testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+			return
+		}
+		actual: []f32
+		if count == TOKENS {
+			// The chunked path a perplexity loop walks: two executor calls over one
+			// KV state instead of one batch.
+			for pos in 0 ..< count / 256 {
+				batch := prompt[pos * 256:pos * 256 + 256]
+				chunk, chunk_err := lfm3_vk_forward_batch(&ex, batch, pos * 256, pos == count / 256 - 1)
+				if chunk_err != .None {
+					testing.expectf(t, false, "chunk %d: %s", pos, lfm3_vk_error_string(chunk_err))
+					return
+				}
+				if chunk != nil {
+					actual = chunk
+				}
+			}
+		} else {
+			batch, batch_err := lfm3_vk_forward_batch(&ex, prompt[:count], 0, true)
+			if batch_err != .None {
+				testing.expectf(t, false, "prefill %d: %s", count, lfm3_vk_error_string(batch_err))
+				return
+			}
+			actual = batch
+		}
+		vk_test_compare_logits(
+			t,
+			fmt.tprintf("cpu vs vk, %d tokens", count),
+			actual,
+			reference,
+			0.99,
+			4.0,
+		)
+	}
+}
+
+// LFM3_VK_PPL_CTX / CHUNKS are the reference perplexity protocol: three chunks of
+// 512 tokens, the first 256 of each as context, the rest scored.
+@(private)
+LFM3_VK_PPL_CTX :: 512
+
+@(private)
+LFM3_VK_PPL_CHUNKS :: 3
+
+// vk_test_score_cpu runs the CLI's perplexity protocol on the portable graph: a
+// 256-token context prefill, then the all-rows logits of the 256-token scoring
+// batch.
+@(private)
+vk_test_score_cpu :: proc(t: ^testing.T, ids: []i32, path: string) -> (acc: Perplexity_Acc, ok: bool) {
+	CTX :: LFM3_VK_PPL_CTX
+	CONTEXT_ONLY :: CTX / 2
+	evaluated := CTX - CONTEXT_ONLY - 1
+
+	file, open_err := gguf.open(path, .Mmap)
+	if !testing.expectf(t, open_err == .None, "cpu open: %v", open_err) {
+		return {}, false
+	}
+	defer gguf.close(file)
+	weights, load_err := lfm3_weights_load(file)
+	if !testing.expectf(t, load_err == .None, "cpu load: %s", lfm3_error_string(load_err)) {
+		return {}, false
+	}
+	defer lfm3_weights_destroy(&weights)
+	cfg := &weights.cfg
+
+	state, state_err := lfm3_state_init(cfg, CTX)
+	if !testing.expectf(t, state_err == .None, "cpu state: %v", state_err) {
+		return {}, false
+	}
+	defer lfm3_state_destroy(&state)
+
+	scratch: cpu.Scratch
+	scratch_err := cpu.scratch_init(
+		&scratch,
+		max(cfg.feed_forward_length, 3 * cfg.embedding_length),
+		1,
+	)
+	if !testing.expectf(t, scratch_err == .None, "cpu scratch: %v", scratch_err) {
+		return {}, false
+	}
+	defer cpu.scratch_destroy(&scratch)
+
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None) {
+		return {}, false
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	out := make([]f32, CONTEXT_ONLY * cfg.vocab_size)
+	defer delete(out)
+	for chunk in 0 ..< LFM3_VK_PPL_CHUNKS {
+		if (chunk + 1) * CTX > len(ids) {
+			break
+		}
+		base := chunk * CTX
+		lfm3_state_reset(&state)
+		lfm3_forward_batch(w = &weights, state = &state, scratch = &scratch, pool = &pool, token_ids = ids[base:base + CONTEXT_ONLY], start_pos = 0, compute_last_logits = false)
+		lfm3_forward_batch_logits(
+			w = &weights,
+			state = &state,
+			scratch = &scratch,
+			pool = &pool,
+			token_ids = ids[base + CONTEXT_ONLY:base + CTX],
+			start_pos = CONTEXT_ONLY,
+			out = out,
+		)
+		for index in 0 ..< evaluated {
+			target := ids[base + CONTEXT_ONLY + index + 1]
+			add(&acc, cross_entropy_loss(out[index * cfg.vocab_size:(index + 1) * cfg.vocab_size], target))
+		}
+		fmt.printfln("cpu perplexity: chunk %d PPL %.4f (%d tokens)", chunk + 1, ppl(&acc), acc.count)
+	}
+	return acc, acc.count > 0
+}
+
+// vk_test_score_device is the same protocol through the executor's all-rows
+// scorer, which is the device counterpart of `lfm3_forward_batch_logits`.
+@(private)
+vk_test_score_device :: proc(t: ^testing.T, ids: []i32, ex: ^LFM3_Vk_Executor) -> (acc: Perplexity_Acc, ok: bool) {
+	CTX :: LFM3_VK_PPL_CTX
+	CONTEXT_ONLY :: CTX / 2
+	evaluated := CTX - CONTEXT_ONLY - 1
+	vocab := ex.cfg.vocab_size
+	if !testing.expect(t, ex.score_batch >= CONTEXT_ONLY, "executor cannot score a full context") {
+		return {}, false
+	}
+
+	out := make([]f32, CONTEXT_ONLY * vocab)
+	defer delete(out)
+	context_ids := make([]u32, CONTEXT_ONLY)
+	defer delete(context_ids)
+	scored := make([]u32, CONTEXT_ONLY)
+	defer delete(scored)
+	for chunk in 0 ..< LFM3_VK_PPL_CHUNKS {
+		if (chunk + 1) * CTX > len(ids) {
+			break
+		}
+		base := chunk * CTX
+		if err := lfm3_vk_reset(ex); err != .None {
+			testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+			return {}, false
+		}
+		for index in 0 ..< CONTEXT_ONLY {
+			context_ids[index] = u32(ids[base + index])
+			scored[index] = u32(ids[base + CONTEXT_ONLY + index])
+		}
+		if _, err := lfm3_vk_forward_batch(ex, context_ids, 0, false); err != .None {
+			testing.expectf(t, false, "context prefill: %s", lfm3_vk_error_string(err))
+			return {}, false
+		}
+		if err := lfm3_vk_forward_batch_logits(ex, scored, CONTEXT_ONLY, out); err != .None {
+			testing.expectf(t, false, "score pass: %s", lfm3_vk_error_string(err))
+			return {}, false
+		}
+		for index in 0 ..< evaluated {
+			target := ids[base + CONTEXT_ONLY + index + 1]
+			add(&acc, cross_entropy_loss(out[index * vocab:(index + 1) * vocab], target))
+		}
+		fmt.printfln("vk perplexity: chunk %d PPL %.4f (%d tokens)", chunk + 1, ppl(&acc), acc.count)
+	}
+	return acc, acc.count > 0
+}
+
+// test_lfm3_vk_perplexity scores the reference corpus on the device and compares
+// it with the portable CPU graph scored through the identical protocol. It is
+// opt-in (TERNSHIFT_TEST_LFM3_VK_FULL=1): it costs three 512-token prefill pairs
+// and 256 MiB of scoring buffers.
+//
+// This is the end-to-end check for the 64-token GEMM tile bug: while the token
+// tile was staged at an absolute index, every logit row of a 256-token scoring
+// batch was garbage and the device reported 22.1965 where llama.cpp reports
+// 8.8788.
+@(test)
+test_lfm3_vk_perplexity :: proc(t: ^testing.T) {
+	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
+		return
+	}
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) || !os.exists(LFM3_VK_PPL_CORPUS) {
+		return
+	}
+	CTX :: LFM3_VK_PPL_CTX
+
+	file, open_err := gguf.open(LFM3_VK_Q4_K_S_PATH, .Cold_Fd)
+	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+	tok, tokenizer_err := load_tokenizer(file)
+	if !testing.expectf(t, tokenizer_err == .None, "tokenizer: %v", tokenizer_err) {
+		return
+	}
+	defer tokenizer.destroy(&tok)
+
+	text, read_err := os.read_entire_file(LFM3_VK_PPL_CORPUS, context.allocator)
+	if !testing.expectf(t, read_err == nil, "corpus: %v", read_err) {
+		return
+	}
+	defer delete(text)
+	ids, encode_err := tokenizer.encode(&tok, string(text), true)
+	if !testing.expectf(t, encode_err == .None, "encode: %v", encode_err) {
+		return
+	}
+	defer delete(ids)
+
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init_scored(t, &ex, LFM3_VK_Q4_K_S_PATH, CTX, CTX / 2) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	started := time.tick_now()
+	device, device_ok := vk_test_score_device(t, ids, &ex)
+	if !device_ok {
+		return
+	}
+	device_ppl := ppl(&device)
+	fmt.printfln(
+		"vk perplexity: PPL %.4f (%d tokens, %.1f s) | llama.cpp Vulkan 8.8788 | this CPU 8.8303",
+		device_ppl,
+		device.count,
+		time.duration_seconds(time.tick_since(started)),
+	)
+	// The reported regression was 22.1965; the reference number is llama.cpp's
+	// 8.8788 and the window is the +-0.05 the baselines were recorded with.
+	testing.expectf(t, math.abs(device_ppl - 8.8788) < 0.05, "device perplexity %.4f", device_ppl)
+
+	cpu, cpu_ok := vk_test_score_cpu(t, ids, LFM3_VK_Q4_K_S_PATH)
+	if !cpu_ok {
+		return
+	}
+	cpu_ppl := ppl(&cpu)
+	fmt.printfln("cpu perplexity: PPL %.4f | device-cpu gap %+.4f", cpu_ppl, device_ppl - cpu_ppl)
+	testing.expectf(
+		t,
+		math.abs(device_ppl - cpu_ppl) < 0.1,
+		"device perplexity %.4f vs CPU %.4f",
+		device_ppl,
+		cpu_ppl,
+	)
 }
 
 // ---------------------------------------------------------------------------
