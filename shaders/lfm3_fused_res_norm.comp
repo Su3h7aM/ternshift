@@ -1,6 +1,9 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Fused LFM3 residual add and bi-norm stage, one workgroup per token row:
+// Fused LFM3 residual add and bi-norm stage, one four-wave workgroup per token
+// row:
 //
 //   sub  = rms_norm(sub, post_w) when has_post != 0     (in place)
 //   sum  = sub + x_in
@@ -12,36 +15,42 @@
 // compute barriers per layer on the decode path, where a dispatch is a fixed
 // ~4 us and the stages themselves are a few kilobytes.
 //
-// `sum` may alias `x_in` (same element, same thread), `sub` is read before it is
+// `sum` may alias `x_in` (same element, same lane), `sub` is read before it is
 // overwritten, and `next` must not alias any input.
 //
-// The reduction uses a shared-memory tree so it is correct for any subgroup
-// size, exactly like lfm3_rms_norm.comp.
+// The decode path dispatches exactly one workgroup, so a row is a latency
+// problem: 256 threads spread it over four SIMDs, each wave reduces with a
+// single `subgroupAdd`, and every reduction publishes into its own shared slot so
+// one `barrier()` per reduction is enough (the previous 256-thread tree needed
+// eight per reduction and moved the row through shared memory). `n` must be a
+// multiple of 4.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+#define MAX_WAVES 8
 
 layout(binding = 0) buffer Sub {
-	float sub[];
+	vec4 sub[];
 };
 
 layout(binding = 1) readonly buffer XIn {
-	float x_in[];
+	vec4 x_in[];
 };
 
 layout(binding = 2) readonly buffer PostWeight {
-	float post_w[];
+	vec4 post_w[];
 };
 
 layout(binding = 3) readonly buffer NextWeight {
-	float next_w[];
+	vec4 next_w[];
 };
 
 layout(binding = 4) writeonly buffer SumOut {
-	float sum_out[];
+	vec4 sum_out[];
 };
 
 layout(binding = 5) writeonly buffer NextOut {
-	float next_out[];
+	vec4 next_out[];
 };
 
 layout(push_constant) uniform Params {
@@ -51,61 +60,60 @@ layout(push_constant) uniform Params {
 	float eps;
 } params;
 
-shared float partial[256];
-// The fused sum stays in shared memory so the closing norm does not re-read the
-// two inputs from global. LFM3 rows are 2048 wide.
-shared float row_sum[2048];
+// One shared slot per wave per reduction: distinct slots mean a reduction never
+// has to wait for the previous reduction's readers.
+shared float wave_sum[4][MAX_WAVES];
 
-// Whole-workgroup sum of `value` over the 256 threads.
-float group_sum(float value) {
-	const uint tid = gl_LocalInvocationIndex;
-	// The tree is reused by the second reduction of this dispatch.
-	barrier();
-	partial[tid] = value;
-	barrier();
-	for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-		if (tid < stride) {
-			partial[tid] += partial[tid + stride];
-		}
-		barrier();
+// Whole-workgroup sum of `value`. `slot` selects the reduction's shared column.
+float group_sum(float value, uint slot) {
+	const float partial = subgroupAdd(value);
+	if (gl_SubgroupInvocationID == 0u) {
+		wave_sum[slot][gl_SubgroupID] = partial;
 	}
-	return partial[0];
+	barrier();
+	float total = 0.0;
+	for (uint wave = 0u; wave < gl_NumSubgroups; ++wave) {
+		total += wave_sum[slot][wave];
+	}
+	return total;
 }
 
 void main() {
-	const uint row = gl_WorkGroupID.x;
-	const uint tid = gl_LocalInvocationIndex;
-	const uint base = row * params.n;
+	const uint lane = gl_SubgroupInvocationID;
+	const uint n = params.n >> 2u;
+	const uint base = gl_WorkGroupID.x * n;
+	const uint stride = gl_WorkGroupSize.x;
 
-	// Pass 1: scale of the post norm, in place on the stage output.
+	// Pass 1: the post norm's scale.
 	float post_scale = 1.0;
 	if (params.has_post != 0u) {
 		float sum_sq = 0.0;
-		for (uint i = tid; i < params.n; i += 256u) {
-			const float v = sub[base + i];
-			sum_sq += v * v;
+		for (uint i = gl_LocalInvocationIndex; i < n; i += stride) {
+			const vec4 v = sub[base + i];
+			sum_sq += dot(v, v);
 		}
-		post_scale = inversesqrt(group_sum(sum_sq) / float(params.n) + params.eps);
-		for (uint i = tid; i < params.n; i += 256u) {
-			sub[base + i] = sub[base + i] * post_scale * post_w[i];
-		}
+		post_scale = inversesqrt(group_sum(sum_sq, 0u) / float(params.n) + params.eps);
 	}
 
-	// Pass 2: residual sum, published to the caller and kept for the next norm.
+	// Pass 2: the scaled stage output in place, the residual sum out, and the
+	// scale of the norm that opens the next stage.
 	float sum_sq = 0.0;
-	for (uint i = tid; i < params.n; i += 256u) {
-		const float v = sub[base + i] + x_in[base + i];
-		sum_out[base + i] = v;
-		row_sum[i] = v;
-		sum_sq += v * v;
+	for (uint i = gl_LocalInvocationIndex; i < n; i += stride) {
+		const vec4 scaled = sub[base + i] * (post_scale * post_w[i]);
+		sub[base + i] = scaled;
+		const vec4 total = scaled + x_in[base + i];
+		sum_out[base + i] = total;
+		sum_sq += dot(total, total);
 	}
 	if (params.has_next == 0u) {
 		return;
 	}
 
-	// Pass 3: norm that opens the next stage, from the shared copy of the sum.
-	const float next_scale = inversesqrt(group_sum(sum_sq) / float(params.n) + params.eps);
-	for (uint i = tid; i < params.n; i += 256u) {
-		next_out[base + i] = row_sum[i] * next_scale * next_w[i];
+	// Pass 3: the closing norm, from the stage output written above.
+	const float next_scale =
+		inversesqrt(group_sum(sum_sq, 1u) / float(params.n) + params.eps);
+	for (uint i = gl_LocalInvocationIndex; i < n; i += stride) {
+		const vec4 total = sub[base + i] + x_in[base + i];
+		next_out[base + i] = total * (next_scale * next_w[i]);
 	}
 }

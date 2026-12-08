@@ -16,19 +16,30 @@ package model
 //     weight matrix, with independent matrices issued back to back between two
 //     barriers (`q`/`k`/`v`/gate). A decode token streams about 1 GiB of weights
 //     and does almost no arithmetic per byte, so this path is a bandwidth test:
-//     what matters is the number of dispatches and how many waves each one keeps
-//     in flight. It therefore fuses the FFN gate/up pair with SwiGLU into one
-//     kernel, fuses each layer's post-norm / residual / next-norm trio into one
-//     kernel, and reduces the logits on the device so a greedy step downloads a
-//     kilobyte instead of half a megabyte.
+//     what matters is how many waves each dispatch keeps in flight and how many
+//     dependent dispatches the layer graph forces, because a compute barrier
+//     between two dispatches drains the machine and costs about ten microseconds
+//     on Polaris10 - a quarter of the token. It therefore fuses the FFN gate/up
+//     pair with SwiGLU into one kernel, fuses each layer's post-norm / residual /
+//     next-norm trio into one kernel, splits the tall `down` projection across
+//     four waves of the reduction dimension so it fills the device, and reduces
+//     the logits on the device so a greedy step downloads a kilobyte instead of
+//     half a megabyte.
 //   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, which
 //     dequantize a weight block once per 128x64 output tile instead of once per
 //     token and keep the multiply in an 8x4 register tile.
 //   - Everything else (embedding, RMSNorm, RoPE, attention, ShortConv, SwiGLU)
-//     uses the `lfm3_*` kernels unchanged; they are all batch-aware.
+//     uses the `lfm3_*` kernels, which are all batch-aware. The two norm kernels
+//     reduce with `subgroupAdd` and spread one row over four waves, and attention
+//     splits the visible key range across the waves of its workgroup and merges
+//     the online-softmax state once, because a decode step gives the norm one
+//     workgroup and attention sixteen.
 //
-// One command buffer and one fence are created at init and reused for every
-// forward, so a token does not allocate a Vulkan object.
+// Two command buffer / fence pairs are created at init and reused for every
+// forward, so a token allocates no Vulkan object. A decode loop hands position p
+// right after p - 1, so while a step runs the host records the next one into the
+// other pair; recording is 0.13 ms of a token and it used to sit between the fence
+// wait and the submit.
 //
 // Tensors live in three arenas (`weights`, `acts`, `state`) and every descriptor
 // binds an explicit byte offset, which keeps the graph free of per-token
@@ -78,6 +89,28 @@ LFM3_VK_GEMV_ROWS_PER_LANE :: 4
 // shaders/lfm3_fused_gate_up_swiglu_q4_k.comp, which streams two matrices per
 // row walk and holds up better with two rows per lane.
 LFM3_VK_GEMV_FUSED_ROWS_PER_LANE :: 2
+
+// LFM3_VK_GEMV_SPLIT_ROWS_PER_LANE matches ROWS_PER_LANE in
+// shaders/lfm3_gemv_split_q{4,5,6}_k.comp: the four-wave K-split variants always
+// run one row block of this many rows per workgroup, with all 64 lanes of a wave
+// on the same rows. Six is the widest block that still fits the register file of
+// the split kernel; eight spills and loses 6%.
+LFM3_VK_GEMV_SPLIT_ROWS_PER_LANE :: 6
+
+// LFM3_VK_GEMV_SPLIT_MIN_K is the narrowest reduction dimension that still fills
+// a wave of the K-split kernel: each of its four waves owns k / (4 * 32) units of
+// 32 elements, and one wave is 64 lanes.
+LFM3_VK_GEMV_SPLIT_MIN_K :: 4096
+
+// LFM3_VK_GEMV_SPLIT_MAX_ROWS is the widest matrix the K-split kernel takes: at
+// six rows per workgroup, 4096 rows already fill 683 workgroups, which is about
+// nineteen waves per CU on a 36 CU part and needs no splitting.
+LFM3_VK_GEMV_SPLIT_MAX_ROWS :: 4096
+
+// LFM3_VK_GEMV_SPLIT_UNDERFILLED_GROUPS is the workgroup count below which the
+// plain plan is considered under-filled: 512 workgroups is about fourteen waves
+// per CU on a 36 CU part, which is where the decode GEMVs lose bandwidth.
+LFM3_VK_GEMV_SPLIT_UNDERFILLED_GROUPS :: 1024
 
 // LFM3_VK_GEMV_UNIT is the number of elements one GEMV lane covers per pass.
 LFM3_VK_GEMV_UNIT :: 32
@@ -348,6 +381,7 @@ LFM3_Vk_Layer :: struct {
 	ds_gate_up:    vulkan.DescriptorSet,
 	ds_ffn_down_g: vulkan.DescriptorSet,
 	ds_ffn_down_m: vulkan.DescriptorSet,
+	ds_ffn_down_s: vulkan.DescriptorSet,
 }
 
 // LFM3_Vk_Pipelines holds every compute pipeline the executor dispatches.
@@ -362,9 +396,12 @@ LFM3_Vk_Pipelines :: struct {
 	shortconv:    vk.Compute_Pipeline,
 	gate_up:      vk.Compute_Pipeline,
 	argmax:       vk.Compute_Pipeline,
-	gemv_q4:      vk.Compute_Pipeline,
-	gemv_q5:      vk.Compute_Pipeline,
-	gemv_q6:      vk.Compute_Pipeline,
+	gemv_q4:       vk.Compute_Pipeline,
+	gemv_q5:       vk.Compute_Pipeline,
+	gemv_q6:       vk.Compute_Pipeline,
+	gemv_split_q4: vk.Compute_Pipeline,
+	gemv_split_q5: vk.Compute_Pipeline,
+	gemv_split_q6: vk.Compute_Pipeline,
 	gemm_q4:      vk.Compute_Pipeline,
 	gemm_q5:      vk.Compute_Pipeline,
 	gemm_q6:      vk.Compute_Pipeline,
@@ -424,11 +461,16 @@ LFM3_Vk_Executor :: struct {
 
 	pool: vulkan.DescriptorPool,
 
-	// One persistent command buffer and fence: a decode step re-records the same
-	// submission slot instead of building a fresh command buffer and fence per
-	// token, which is most of the host-side cost of a token.
-	command_buffer: vulkan.CommandBuffer,
-	fence:          vulkan.Fence,
+	// Two persistent command buffer/fence pairs. A decode step re-records a slot
+	// instead of building fresh Vulkan objects per token, and while token N runs on
+	// the GPU the host records token N + 1 into the other slot, so recording leaves
+	// the critical path entirely. `recorded_slot` names the slot that already holds
+	// the commands for `recorded_pos`, or -1 when nothing is pre-recorded.
+	command_buffers: [2]vulkan.CommandBuffer,
+	fences:          [2]vulkan.Fence,
+	active_slot:     int,
+	recorded_slot:   int,
+	recorded_pos:    int,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -561,12 +603,11 @@ lfm3_vk_align_up :: proc(value, alignment: u64) -> u64 {
 	return (value + alignment - 1) / alignment * alignment
 }
 
-// lfm3_vk_gemv_plan mirrors the GEMV dispatch planner in src/vk: one Wave64
-// workgroup covers `rows_per_group` rows, and lanes share a row as evenly as
-// possible while keeping idle lanes at or below one eighth. `rows_per_lane` must
-// equal ROWS_PER_LANE of the kernel the plan is built for.
+// lfm3_vk_gemv_lanes_log2 picks how many lanes of a Wave64 workgroup share one
+// row: the most lanes that keep the idle-lane fraction at or below one eighth. It
+// depends on the reduction dimension alone.
 @(private)
-lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+lfm3_vk_gemv_lanes_log2 :: proc(k: int) -> uint {
 	units_per_row := k / LFM3_VK_GEMV_UNIT
 	ensure(units_per_row > 0, "GEMV unit must divide k")
 	log2_lanes := 6
@@ -578,7 +619,17 @@ lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Par
 			break
 		}
 	}
-	lanes_per_row := 1 << uint(log2_lanes)
+	return uint(log2_lanes)
+}
+
+// lfm3_vk_gemv_plan mirrors the GEMV dispatch planner in src/vk: one Wave64
+// workgroup covers `rows_per_group` rows, and lanes share a row as evenly as
+// possible while keeping idle lanes at or below one eighth. `rows_per_lane` must
+// equal ROWS_PER_LANE of the kernel the plan is built for.
+@(private)
+lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+	log2_lanes := lfm3_vk_gemv_lanes_log2(k)
+	lanes_per_row := 1 << log2_lanes
 	rows_per_group := 64 / lanes_per_row * rows_per_lane
 	params = Lfm3_Vk_Gemv_Params {
 		n                  = u32(n),
@@ -587,6 +638,31 @@ lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Par
 		lanes_per_row_log2 = u32(log2_lanes),
 	}
 	return params, u32((n + rows_per_group - 1) / rows_per_group)
+}
+
+// lfm3_vk_gemv_split_plan is the dispatch plan of a K-split GEMV: one workgroup
+// per ROWS_PER_LANE rows, with `lanes_per_row_log2` fixed to a whole wave.
+@(private)
+lfm3_vk_gemv_split_plan :: proc(n, k: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+	params = Lfm3_Vk_Gemv_Params {
+		n                  = u32(n),
+		k                  = u32(k),
+		output_offset      = 0,
+		lanes_per_row_log2 = 6,
+	}
+	return params, u32((n + LFM3_VK_GEMV_SPLIT_ROWS_PER_LANE - 1) / LFM3_VK_GEMV_SPLIT_ROWS_PER_LANE)
+}
+
+// lfm3_vk_gemv_wants_split reports whether a decode GEMV should take the K-split
+// kernel: the reduction dimension must be long enough for a quarter of it to fill
+// a wave, and the plain plan must leave the device under-filled.
+@(private)
+lfm3_vk_gemv_wants_split :: proc(n, k: int) -> bool {
+	if k < LFM3_VK_GEMV_SPLIT_MIN_K || n > LFM3_VK_GEMV_SPLIT_MAX_ROWS {
+		return false
+	}
+	plain_groups := (n + LFM3_VK_GEMV_ROWS_PER_LANE - 1) / LFM3_VK_GEMV_ROWS_PER_LANE
+	return plain_groups < LFM3_VK_GEMV_SPLIT_UNDERFILLED_GROUPS
 }
 
 // lfm3_vk_gemm_groups returns the workgroup counts of one GEMM dispatch: one
@@ -630,6 +706,22 @@ lfm3_vk_gemv_pipeline :: proc(ex: ^LFM3_Vk_Executor, kernel: Lfm3_Vk_Kernel) -> 
 		return &ex.pipes.gemv_q6
 	}
 	return &ex.pipes.gemv_q4
+}
+
+// lfm3_vk_gemv_split_pipeline returns the four-wave K-split variant of a kernel
+// family, used when one matrix is too short to fill the device with plain row
+// blocks.
+@(private)
+lfm3_vk_gemv_split_pipeline :: proc(ex: ^LFM3_Vk_Executor, kernel: Lfm3_Vk_Kernel) -> ^vk.Compute_Pipeline {
+	switch kernel {
+	case .Q4_K:
+		return &ex.pipes.gemv_split_q4
+	case .Q5_K:
+		return &ex.pipes.gemv_split_q5
+	case .Q6_K:
+		return &ex.pipes.gemv_split_q6
+	}
+	return &ex.pipes.gemv_split_q4
 }
 
 @(private)
@@ -841,11 +933,15 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.logits_staging)
 		vk.destroy_buffer(&ex.ctx, &ex.argmax_partials)
 		vk.destroy_buffer(&ex.ctx, &ex.token_buffer)
-		if ex.fence != 0 {
-			vulkan.DestroyFence(ex.ctx.device, ex.fence, nil)
+		for fence in ex.fences {
+			if fence != 0 {
+				vulkan.DestroyFence(ex.ctx.device, fence, nil)
+			}
 		}
-		if ex.command_buffer != nil {
-			vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &ex.command_buffer)
+		for &buffer in ex.command_buffers {
+			if buffer != nil {
+				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
+			}
 		}
 		vk.vk_destroy(&ex.ctx)
 	}
@@ -914,6 +1010,9 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q6) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q4) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q5) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q6) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q4_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q5_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q6_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q6) or_return
@@ -1690,6 +1789,8 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		}
 		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, down_kernel), &layer.ds_ffn_down_g,
 			s(ex, layer.ffn_down), s(ex, acts.buf), s(ex, acts.m2)); err != .None { return err }
+		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_split_pipeline(ex, down_kernel), &layer.ds_ffn_down_s,
+			s(ex, layer.ffn_down), s(ex, acts.buf), s(ex, acts.m2)); err != .None { return err }
 		if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, down_kernel), &layer.ds_ffn_down_m,
 			s(ex, layer.ffn_down), s(ex, acts.buf), s(ex, acts.m2)); err != .None { return err }
 
@@ -1913,70 +2014,92 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		level              = .PRIMARY,
 		commandBufferCount = 1,
 	}
-	result := vulkan.AllocateCommandBuffers(ex.ctx.device, &allocate_info, &ex.command_buffer)
-	ex.ctx.last_result = result
-	if result != .SUCCESS {
-		return .Submit_Failed
-	}
-	fence_info := vulkan.FenceCreateInfo {
-		sType = .FENCE_CREATE_INFO,
-	}
-	result = vulkan.CreateFence(ex.ctx.device, &fence_info, nil, &ex.fence)
-	ex.ctx.last_result = result
-	if result != .SUCCESS {
-		return .Submit_Failed
+	ex.recorded_slot = -1
+	ex.recorded_pos = 0
+	for slot in 0 ..< 2 {
+		result := vulkan.AllocateCommandBuffers(
+			ex.ctx.device,
+			&allocate_info,
+			&ex.command_buffers[slot],
+		)
+		ex.ctx.last_result = result
+		if result != .SUCCESS {
+			return .Submit_Failed
+		}
+		fence_info := vulkan.FenceCreateInfo {
+			sType = .FENCE_CREATE_INFO,
+		}
+		result = vulkan.CreateFence(ex.ctx.device, &fence_info, nil, &ex.fences[slot])
+		ex.ctx.last_result = result
+		if result != .SUCCESS {
+			return .Submit_Failed
+		}
 	}
 	return .None
 }
 
-// lfm3_vk_cmd_begin starts recording the persistent command buffer.
+// lfm3_vk_cmd_begin starts recording one submission slot.
 @(private)
-lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor) -> (command: vk.Command, err: LFM3_Vk_Error) {
+lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Command, err: LFM3_Vk_Error) {
+	use_slot := slot >= 0 ? slot : ex.active_slot
+	// No ONE_TIME_SUBMIT: the buffer is re-recorded for every token, so telling
+	// the driver it is a one-shot makes it drop the state it could have reused.
 	begin_info := vulkan.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
-		flags = {.ONE_TIME_SUBMIT},
 	}
-	result := vulkan.BeginCommandBuffer(ex.command_buffer, &begin_info)
+	result := vulkan.BeginCommandBuffer(ex.command_buffers[use_slot], &begin_info)
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return {}, .Submit_Failed
 	}
-	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffer, active = true}, .None
+	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
 }
 
-// lfm3_vk_submit ends the persistent command buffer, submits it and waits on the
-// executor's fence.
+// lfm3_vk_submit_async ends one submission slot and queues it behind its fence.
 @(private)
-lfm3_vk_submit :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
-	result := vulkan.EndCommandBuffer(ex.command_buffer)
+lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
+	result := vulkan.EndCommandBuffer(ex.command_buffers[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
-	submitted := ex.command_buffer
+	submitted := ex.command_buffers[slot]
 	submit_info := vulkan.SubmitInfo {
 		sType              = .SUBMIT_INFO,
 		commandBufferCount = 1,
 		pCommandBuffers    = &submitted,
 	}
 	submit_start := time.tick_now()
-	result = vulkan.QueueSubmit(ex.ctx.queue, 1, &submit_info, ex.fence)
+	result = vulkan.QueueSubmit(ex.ctx.queue, 1, &submit_info, ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
 	ex.profile.queue_ns = u64(time.duration_nanoseconds(time.tick_since(submit_start)))
-	result = vulkan.WaitForFences(ex.ctx.device, 1, &ex.fence, true, vk.SUBMIT_TIMEOUT_NS)
+	return .None
+}
+
+// lfm3_vk_wait blocks until a submission slot's fence signals.
+@(private)
+lfm3_vk_wait :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
+	result := vulkan.WaitForFences(ex.ctx.device, 1, &ex.fences[slot], true, vk.SUBMIT_TIMEOUT_NS)
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
-	result = vulkan.ResetFences(ex.ctx.device, 1, &ex.fence)
+	result = vulkan.ResetFences(ex.ctx.device, 1, &ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
 	return .None
+}
+
+// lfm3_vk_submit ends the active slot, submits it and waits on its fence.
+@(private)
+lfm3_vk_submit :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	lfm3_vk_submit_async(ex, ex.active_slot) or_return
+	return lfm3_vk_wait(ex, ex.active_slot)
 }
 
 // ---------------------------------------------------------------------------
@@ -1993,6 +2116,8 @@ lfm3_vk_dispatch_norm :: proc(
 	set: vulkan.DescriptorSet,
 	rows: int,
 ) {
+	// The norm kernels read a row as 16-byte vectors.
+	ensure(ex.cfg.embedding_length % 4 == 0, "norm row width must be a multiple of four")
 	params := Lfm3_Vk_Rms_Params {
 		n   = u32(ex.cfg.embedding_length),
 		eps = ex.cfg.rms_epsilon,
@@ -2037,6 +2162,10 @@ lfm3_vk_dispatch_conv :: proc(
 
 // lfm3_vk_dispatch_matmul issues one weight-matrix multiply: the GEMV kernel for
 // a single token, the tiled GEMM kernel for a batch.
+//
+// `gemv_split_set` is the optional K-split descriptor set of the same matrix; when
+// it is present and the shape is short enough to leave the device under-filled,
+// the decode path takes the four-wave K-split kernel instead.
 @(private)
 lfm3_vk_dispatch_matmul :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -2044,10 +2173,20 @@ lfm3_vk_dispatch_matmul :: proc(
 	gemv_set, gemm_set: vulkan.DescriptorSet,
 	weight: Gpu_Tensor,
 	tokens: int,
+	gemv_split_set: vulkan.DescriptorSet = 0,
 ) {
 	kernel, supported := lfm3_vk_kernel(weight.dtype)
 	ensure(supported, "weight dtype has no LFM3 kernel")
 	if tokens == 1 {
+		if gemv_split_set != 0 && lfm3_vk_gemv_wants_split(weight.rows, weight.cols) {
+			pipeline := lfm3_vk_gemv_split_pipeline(ex, kernel)
+			params, groups := lfm3_vk_gemv_split_plan(weight.rows, weight.cols)
+			vk.cmd_bind_pipeline(command, pipeline)
+			lfm3_vk_bind_set(command, gemv_split_set)
+			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			vk.cmd_dispatch(command, groups)
+			return
+		}
 		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
 		params, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
 		vk.cmd_bind_pipeline(command, pipeline)
@@ -2133,6 +2272,8 @@ lfm3_vk_dispatch_res_norm :: proc(
 	has_post: bool,
 	has_next: bool,
 ) {
+	// The norm kernels read a row as 16-byte vectors.
+	ensure(ex.cfg.embedding_length % 4 == 0, "norm row width must be a multiple of four")
 	params := Lfm3_Vk_Res_Params {
 		n        = u32(ex.cfg.embedding_length),
 		has_post = has_post ? 1 : 0,
@@ -2289,7 +2430,15 @@ lfm3_vk_record :: proc(
 		vk.cmd_barrier_compute(command)
 
 		lfm3_vk_profile_begin(ex, command, .Ffn_Down)
-		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, tokens)
+		lfm3_vk_dispatch_matmul(
+			ex,
+			command,
+			layer.ds_ffn_down_g,
+			layer.ds_ffn_down_m,
+			layer.ffn_down,
+			tokens,
+			layer.ds_ffn_down_s,
+		)
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 
@@ -2414,25 +2563,51 @@ lfm3_vk_prepare :: proc(ex: ^LFM3_Vk_Executor, tokens: []u32, pos: int) -> LFM3_
 	return .None
 }
 
-// lfm3_vk_run records and submits one forward pass into the executor's
-// persistent command buffer.
+// lfm3_vk_run_step submits one step and, while it runs on the GPU, records the
+// next single-token step into the other submission slot.
+//
+// A decode loop calls position `pos` right after `pos - 1`, so the previous call
+// already recorded this step's commands: recording is about 0.13 ms of the 7.2 ms
+// a token takes and it used to sit between the fence wait and the submit. A step
+// that does not fit the prediction (a prefill, or a jump in position) simply
+// records inline.
 @(private)
-lfm3_vk_run :: proc(
+lfm3_vk_run_step :: proc(
 	ex: ^LFM3_Vk_Executor,
 	tokens, pos: int,
 	compute_last_logits, run_argmax: bool,
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
-	command, command_err := lfm3_vk_cmd_begin(ex)
-	if command_err != .None {
-		return command_err
+	slot := ex.active_slot
+	if tokens == 1 && ex.recorded_slot >= 0 && ex.recorded_pos == pos {
+		slot = ex.recorded_slot
+		ex.recorded_slot = -1
+	} else {
+		ex.recorded_slot = -1
+		command, command_err := lfm3_vk_cmd_begin(ex, slot)
+		if command_err != .None {
+			return command_err
+		}
+		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax)
 	}
-	lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax)
+	ex.active_slot = slot
 	record_end := time.tick_now()
-	if submit_err := lfm3_vk_submit(ex); submit_err != .None {
+	ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, record_end)))
+	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
 	}
-	ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, record_end)))
+	// Timestamps live in one query pool, so the profiled path records inline.
+	if !ex.profile.enabled && tokens == 1 && pos + 1 < ex.max_seq {
+		next_slot := slot ~ 1
+		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
+			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
+			ex.recorded_slot = next_slot
+			ex.recorded_pos = pos + 1
+		}
+	}
+	if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {
+		return wait_err
+	}
 	ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_end)))
 	if ex.profile.enabled {
 		lfm3_vk_profile_collect(ex)
@@ -2461,7 +2636,7 @@ lfm3_vk_forward_batch :: proc(
 	if compute_last_logits {
 		lfm3_vk_bind_final_row(ex, len(tokens) - 1)
 	}
-	if run_err := lfm3_vk_run(ex, len(tokens), pos, compute_last_logits, false); run_err != .None {
+	if run_err := lfm3_vk_run_step(ex, len(tokens), pos, compute_last_logits, false); run_err != .None {
 		return nil, run_err
 	}
 	if !compute_last_logits {
@@ -2496,7 +2671,7 @@ lfm3_vk_forward_token_argmax :: proc(
 		return 0, prepare_err
 	}
 	lfm3_vk_bind_final_row(ex, 0)
-	if run_err := lfm3_vk_run(ex, 1, pos, true, true); run_err != .None {
+	if run_err := lfm3_vk_run_step(ex, 1, pos, true, true); run_err != .None {
 		return 0, run_err
 	}
 	if ex.argmax_partials.mapped == nil {

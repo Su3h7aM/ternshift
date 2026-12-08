@@ -973,6 +973,24 @@ vk_test_benchmark :: proc(t: ^testing.T, model_path: string) {
 		decode_cpu / decode_seconds * 100.0,
 	)
 
+	// Decode on the full-logits path: the LM head's 512 KiB comes back over the
+	// PCIe link every token, which is what a sampler or a perplexity loop needs.
+	LOGITS_DECODE :: 128
+	lfm3_vk_reset(&ex)
+	logits_start := time.tick_now()
+	for index in 0 ..< LOGITS_DECODE {
+		if _, err := lfm3_vk_forward_batch(&ex, tokens[index:index + 1], index, true); err != .None {
+			testing.expectf(t, false, "logits decode: %s", lfm3_vk_error_string(err))
+			return
+		}
+	}
+	logits_seconds := time.duration_seconds(time.tick_since(logits_start))
+	fmt.printfln(
+		"decode loop (full logits): %.3f ms/token, %.2f tok/s",
+		logits_seconds * 1000.0 / f64(LOGITS_DECODE),
+		f64(LOGITS_DECODE) / logits_seconds,
+	)
+
 	// Per-op breakdown from a separate profiled decode pass.
 	lfm3_vk_reset(&ex)
 	lfm3_vk_profile_reset(&ex)
@@ -1021,4 +1039,279 @@ vk_test_benchmark :: proc(t: ^testing.T, model_path: string) {
 	)
 	testing.expectf(t, prefill_rate > 300.0, "pp512 %.2f tok/s", prefill_rate)
 	testing.expectf(t, decode_rate > 90.0, "tg128 %.2f tok/s", decode_rate)
+}
+
+// ---------------------------------------------------------------------------
+// Per-dispatch GEMV probe
+// ---------------------------------------------------------------------------
+
+// Probe_Barrier selects which pipeline barrier the probe emits between two
+// dispatches: the executor's (`Full`), a read-only destination, an
+// execution-only dependency, and none at all.
+Probe_Barrier :: enum {
+	Full,
+	Read_Dst,
+	Exec_Only,
+	None,
+}
+
+@(private)
+vk_test_probe_barrier :: proc(command: ^vk.Command, kind: Probe_Barrier) {
+	if kind == .None {
+		return
+	}
+	src_access := vulkan.AccessFlags{.SHADER_WRITE}
+	dst_access := vulkan.AccessFlags{.SHADER_READ, .SHADER_WRITE}
+	switch kind {
+	case .Full:
+	case .Read_Dst:
+		dst_access = {.SHADER_READ}
+	case .Exec_Only:
+		src_access = {}
+	case .None:
+	}
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = src_access,
+		dstAccessMask = dst_access,
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer,
+		{.COMPUTE_SHADER},
+		{.COMPUTE_SHADER},
+		{},
+		1,
+		&barrier,
+		0,
+		nil,
+		0,
+		nil,
+	)
+}
+
+// vk_test_probe_dispatch records one decode GEMV of `weight` into `command`.
+@(private)
+vk_test_probe_dispatch :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	weight: Gpu_Tensor,
+	plain_set, split_set: vulkan.DescriptorSet,
+	split_kernel: bool,
+) {
+	kernel, _ := lfm3_vk_kernel(weight.dtype)
+	if split_kernel {
+		pipeline := lfm3_vk_gemv_split_pipeline(ex, kernel)
+		params, groups := lfm3_vk_gemv_split_plan(weight.rows, weight.cols)
+		vk.cmd_bind_pipeline(command, pipeline)
+		lfm3_vk_bind_set(command, split_set)
+		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+		vk.cmd_dispatch(command, groups)
+		return
+	}
+	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
+	params, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
+	vk.cmd_bind_pipeline(command, pipeline)
+	lfm3_vk_bind_set(command, plain_set)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, groups)
+}
+
+// vk_test_probe_gemv times `repeats` decode GEMVs of one matrix inside a single
+// submission and reports microseconds per dispatch. `with_barrier` inserts the
+// compute barrier the layer graph needs between stages, which is what a real
+// forward pays; dropping it exposes how much of a dispatch is the barrier and how
+// much is the kernel.
+@(private)
+vk_test_probe_gemv :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	label: string,
+	weight: Gpu_Tensor,
+	plain_set, split_set: vulkan.DescriptorSet,
+	repeats: int,
+	barrier_kind: Probe_Barrier,
+	split_kernel: bool,
+) {
+	PROBE_WARMUP_DISPATCHES :: 400
+	queries := &ex.profile.queries
+	command, command_err := lfm3_vk_cmd_begin(ex)
+	if command_err != .None {
+		testing.expectf(t, false, "%s: %s", label, lfm3_vk_error_string(command_err))
+		return
+	}
+	// Polaris10 idles at 300 MHz core and memory until a few hundred microseconds
+	// of sustained load, exactly like the src/vk GEMV benchmark prepares for, so
+	// the timed region follows its own warm-up.
+	for _ in 0 ..< PROBE_WARMUP_DISPATCHES {
+		vk_test_probe_dispatch(ex, &command, weight, plain_set, split_set, split_kernel)
+		vk_test_probe_barrier(&command, barrier_kind)
+	}
+	vk.cmd_reset_timestamps(&command, queries)
+	vk.cmd_write_timestamp(&command, queries, 0)
+	for _ in 0 ..< repeats {
+		vk_test_probe_dispatch(ex, &command, weight, plain_set, split_set, split_kernel)
+		vk_test_probe_barrier(&command, barrier_kind)
+	}
+	vk.cmd_write_timestamp(&command, queries, 1)
+	if submit_err := lfm3_vk_submit(ex); submit_err != .None {
+		testing.expectf(t, false, "%s: %s", label, lfm3_vk_error_string(submit_err))
+		return
+	}
+
+	ticks: [2]u64
+	result := vulkan.GetQueryPoolResults(
+		ex.ctx.device,
+		queries.pool,
+		0,
+		2,
+		int(size_of(ticks)),
+		&ticks[0],
+		vulkan.DeviceSize(size_of(u64)),
+		{._64, .WAIT},
+	)
+	if result != .SUCCESS {
+		testing.expectf(t, false, "%s: timestamp readback failed", label)
+		return
+	}
+	period := f64(ex.ctx.timestamp_period_ns)
+	per_dispatch_ns := f64(ticks[1]-ticks[0]) * period / f64(repeats)
+	fmt.printfln(
+		"  %-28s %5dx%-5d %7.2f us  %6.1f GiB/s%s%s",
+		label,
+		weight.rows,
+		weight.cols,
+		per_dispatch_ns / 1000.0,
+		f64(weight.bytes) / per_dispatch_ns * 1.0e9 / (1024.0 * 1024.0 * 1024.0),
+		split_kernel ? "  split" : "",
+		barrier_kind == .Full ? "" : fmt.tprintf("  barrier=%v", barrier_kind),
+	)
+}
+
+// test_lfm3_vk_gemv_probe separates the kernel's streaming rate from the barrier
+// and launch cost of a decode step. Opt-in with TERNSHIFT_TEST_LFM3_VK_FULL=1.
+@(test)
+test_lfm3_vk_gemv_probe :: proc(t: ^testing.T) {
+	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
+		return
+	}
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 256, 512, true) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	// Publish finite activations and KV state before timing anything.
+	if err := lfm3_vk_reset(&ex); err != .None {
+		return
+	}
+	row := [1]u32{3162}
+	if _, err := lfm3_vk_forward_batch(&ex, row[:], 0, true); err != .None {
+		return
+	}
+	lfm3_vk_profile_enable(&ex, false)
+
+	PROBE_REPEATS :: 32
+	fmt.printfln("\nGEMV probe (%d dispatches each, Q4_K_S):", PROBE_REPEATS)
+
+	// Layer 0 is a ShortConv layer (ffn_down Q5_K); the attention layers carry
+	// the Q4_K down projection and the q/k/v/gate quartet.
+	for layer_index in 0 ..< ex.cfg.block_count {
+		layer := &ex.layers[layer_index]
+		if layer.kind == .ShortConv {
+			continue
+		}
+		vk_test_probe_gemv(t, &ex, "ffn_down plain +barrier", layer.ffn_down, layer.ds_ffn_down_g, layer.ds_ffn_down_s, PROBE_REPEATS, .Full, false)
+		vk_test_probe_gemv(t, &ex, "ffn_down plain no-barrier", layer.ffn_down, layer.ds_ffn_down_g, layer.ds_ffn_down_s, PROBE_REPEATS, .None, false)
+		vk_test_probe_gemv(t, &ex, "ffn_down split +barrier", layer.ffn_down, layer.ds_ffn_down_g, layer.ds_ffn_down_s, PROBE_REPEATS, .Full, true)
+		vk_test_probe_gemv(t, &ex, "ffn_down split no-barrier", layer.ffn_down, layer.ds_ffn_down_g, layer.ds_ffn_down_s, PROBE_REPEATS, .None, true)
+		vk_test_probe_gemv(t, &ex, "attn_q plain +barrier", layer.attn_q, layer.ds_q_g, 0, PROBE_REPEATS, .Full, false)
+		vk_test_probe_gemv(t, &ex, "attn_q plain no-barrier", layer.attn_q, layer.ds_q_g, 0, PROBE_REPEATS, .None, false)
+		vk_test_probe_gemv(t, &ex, "attn_q read-dst", layer.attn_q, layer.ds_q_g, 0, PROBE_REPEATS, .Read_Dst, false)
+		vk_test_probe_gemv(t, &ex, "attn_q exec-only", layer.attn_q, layer.ds_q_g, 0, PROBE_REPEATS, .Exec_Only, false)
+		vk_test_probe_gemv(t, &ex, "attn_v plain +barrier", layer.attn_v, layer.ds_v_g, 0, PROBE_REPEATS, .Full, false)
+		vk_test_probe_gemv(t, &ex, "attn_gate plain +barrier", layer.attn_gate, layer.ds_gate_g, 0, PROBE_REPEATS, .Full, false)
+		vk_test_probe_gemv(t, &ex, "attn_out plain +barrier", layer.attn_output, layer.ds_attn_out_g, 0, PROBE_REPEATS, .Full, false)
+		break
+	}
+	for layer_index in 0 ..< ex.cfg.block_count {
+		layer := &ex.layers[layer_index]
+		if layer.kind == .ShortConv {
+			continue
+		}
+		vk_test_probe_gemv(t, &ex, "ffn gate (single matrix)", layer.ffn_gate, layer.ds_ffn_gate_g, 0, PROBE_REPEATS, .Full, false)
+		break
+	}
+	for layer_index in 0 ..< ex.cfg.block_count {
+		layer := &ex.layers[layer_index]
+		if layer.kind != .ShortConv {
+			continue
+		}
+		vk_test_probe_gemv(t, &ex, "shortconv in_proj", layer.shortconv_in_proj, layer.ds_in_proj_g, 0, PROBE_REPEATS, .Full, false)
+		vk_test_probe_gemv(t, &ex, "shortconv out_proj", layer.shortconv_out_proj, layer.ds_out_proj_g, 0, PROBE_REPEATS, .Full, false)
+		break
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Double-buffered submission
+// ---------------------------------------------------------------------------
+
+// test_lfm3_vk_decode_pipeline pins the executor's double-buffered submission: a
+// single-token step predicts that the next call asks for the following position
+// and records it into the other command-buffer slot while the GPU runs, and that
+// pre-recorded graph must produce exactly the logits of the inline recording.
+@(test)
+test_lfm3_vk_decode_pipeline :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	first := [1]u32{LFM3_VK_PROMPT_C2[0]}
+	second := [1]u32{LFM3_VK_PROMPT_C2[1]}
+
+	// Sequence A: the position-1 step comes out of the pre-recorded buffer.
+	if err := lfm3_vk_reset(&ex); err != .None {
+		return
+	}
+	if _, err := lfm3_vk_forward_batch(&ex, first[:], 0, true); err != .None {
+		return
+	}
+	pipelined, pipelined_err := lfm3_vk_forward_batch(&ex, second[:], 1, true)
+	if pipelined_err != .None {
+		testing.expectf(t, false, "pipelined step: %s", lfm3_vk_error_string(pipelined_err))
+		return
+	}
+	expected := make([]f32, len(pipelined))
+	defer delete(expected)
+	copy(expected, pipelined)
+
+	// Sequence B: the same prefix, but the prediction is dropped (which is what a
+	// caller with a different shape does), so the step records inline.
+	if err := lfm3_vk_reset(&ex); err != .None {
+		return
+	}
+	if _, err := lfm3_vk_forward_batch(&ex, first[:], 0, true); err != .None {
+		return
+	}
+	ex.recorded_slot = -1
+	fresh, fresh_err := lfm3_vk_forward_batch(&ex, second[:], 1, true)
+	if fresh_err != .None {
+		testing.expectf(t, false, "inline step: %s", lfm3_vk_error_string(fresh_err))
+		return
+	}
+
+	max_deviation := f32(0)
+	for value, index in fresh {
+		max_deviation = max(max_deviation, math.abs(value - expected[index]))
+	}
+	fmt.printfln("pre-recorded vs inline decode step: max logit deviation %v", max_deviation)
+	testing.expectf(t, max_deviation == 0, "pre-recorded step deviated by %v", max_deviation)
 }

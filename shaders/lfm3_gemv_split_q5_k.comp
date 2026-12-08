@@ -1,0 +1,178 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Q5_K GEMV for Wave64 GCN (Polaris10), four-wave K-split variant.
+//
+// Same arithmetic, lane layout and push-constant ABI as gemv_q5_k.comp, but a
+// 256-thread workgroup runs one wave per quarter of the reduction dimension and
+// sums the four partial row values through shared memory at the end.
+//
+// It exists because a decode token streams one under-filled matrix per workgroup:
+// at ROWS_PER_LANE = 4 a 2048-row matrix with k = 7680 only fills n / 4 = 512
+// waves, which is 14 waves per CU and leaves the memory pipeline idle. Splitting
+// K keeps the activation traffic unchanged (each wave reads only its own slice)
+// while quadrupling the waves in flight. The host plan therefore keeps
+// lanes_per_row_log2 = 6, dispatches n / ROWS_PER_LANE workgroups, and only picks
+// this kernel when k >= 4096 so a wave's slice still fills a full run of lanes.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+} params;
+
+#define Q5K_BLOCK_VECTORS 11u
+#define ROWS_PER_LANE 6
+#define MAX_WAVES 8
+
+uint scale_pair(uvec3 scales, uint index) {
+	uint word = (index < 4u) ? scales.x : ((index < 8u) ? scales.y : scales.z);
+	return (word >> ((index & 3u) * 8u)) & 0xffffu;
+}
+
+// `plane` holds the 5th-bit plane for the four low-nibble and four high-nibble
+// elements of `bits`.
+#define Q5K_DOT(bits, plane, xlow, xhigh, accumulator)                      \
+	{                                                                       \
+		const uint packed = (bits);                                         \
+		const uint fifth = (plane);                                         \
+		const uint low = (packed & 0x0f0f0f0fu)                             \
+			| (((fifth >> shift_low) & 0x01010101u) << 4u);                  \
+		const uint high = (((packed >> 4u) & 0x0f0f0f0fu)                    \
+			| (((fifth >> shift_high) & 0x01010101u) << 4u));                 \
+		const vec4 q_low = vec4(float(low & 0xffu),                         \
+			float((low >> 8u) & 0xffu), float((low >> 16u) & 0xffu),        \
+			float(low >> 24u));                                             \
+		const vec4 q_high = vec4(float(high & 0xffu),                       \
+			float((high >> 8u) & 0xffu), float((high >> 16u) & 0xffu),      \
+			float(high >> 24u));                                            \
+		(accumulator) = fma(fma(vec4(scale_low), q_low, vec4(nbias_low)),   \
+			xlow, (accumulator));                                           \
+		(accumulator) = fma(fma(vec4(scale_high), q_high, vec4(nbias_high)), \
+			xhigh, (accumulator));                                          \
+	}
+
+// One shared partial per wave and output row, so the cross-wave sum needs a
+// single barrier.
+shared float wave_partial[MAX_WAVES][ROWS_PER_LANE];
+
+void main() {
+	const uint wave = gl_SubgroupID;
+	const uint lane = gl_SubgroupInvocationID;
+	const uint row_base = gl_WorkGroupID.x * ROWS_PER_LANE;
+
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+
+	// The contiguous slice of the reduction dimension this wave reduces.
+	const uint waves = gl_NumSubgroups;
+	const uint slice_magnitude = (units_per_row + waves - 1u) / waves;
+	const uint unit_begin = min(wave * slice_magnitude, units_per_row);
+	const uint unit_end = min(unit_begin + slice_magnitude, units_per_row);
+
+	uint row[ROWS_PER_LANE];
+	vec4 acc[ROWS_PER_LANE];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		row[r] = min(row_base + uint(r), params.n - 1u) * blocks_per_row;
+		acc[r] = vec4(0.0);
+	}
+
+	for (uint unit = unit_begin + lane; unit < unit_end; unit += 64u) {
+		const uint block = unit >> 3u;
+		const uint vec_in_block = unit & 7u;
+		const uint chunk = vec_in_block >> 1u;
+		const uint group = chunk * 2u;
+		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
+		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+
+		const uint shift_low = group;
+		const uint shift_high = group + 1u;
+
+		vec4 x_low[4];
+		vec4 x_high[4];
+		[[unroll]] for (int d = 0; d < 4; ++d) {
+			x_low[d] = activations.values[xbase + uint(d)];
+			x_high[d] = activations.values[xbase + 8u + uint(d)];
+		}
+
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			const uint base_word = (row[r] + block) * Q5K_BLOCK_VECTORS;
+			const uvec4 header = weight_data.vectors[base_word];
+			const uvec4 qh = weight_data.vectors[base_word + 1u + (vec_in_block & 1u)];
+			const uvec4 qs = weight_data.vectors[base_word + 3u + vec_in_block];
+			const vec2 dm = unpackHalf2x16(header.x);
+
+			const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? group : group + 4u);
+			const uint min_pair = scale_pair(header.yzw, group + 4u);
+			uint sc_low;
+			uint sc_high;
+			uint mn_low;
+			uint mn_high;
+			if (chunk < 2u) {
+				sc_low = low_pair & 0x3fu;
+				sc_high = (low_pair >> 8u) & 0x3fu;
+				mn_low = min_pair & 0x3fu;
+				mn_high = (min_pair >> 8u) & 0x3fu;
+			} else {
+				const uint scale_top = scale_pair(header.yzw, group - 4u);
+				const uint min_top = scale_pair(header.yzw, group);
+				sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+				sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+				mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+				mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+			}
+
+			const float scale_low = dm.x * float(sc_low);
+			const float scale_high = dm.x * float(sc_high);
+			const float nbias_low = -(dm.y * float(mn_low));
+			const float nbias_high = -(dm.y * float(mn_high));
+
+			Q5K_DOT(qs.x, qh.x, x_low[0], x_high[0], acc[r])
+			Q5K_DOT(qs.y, qh.y, x_low[1], x_high[1], acc[r])
+			Q5K_DOT(qs.z, qh.z, x_low[2], x_high[2], acc[r])
+			Q5K_DOT(qs.w, qh.w, x_low[3], x_high[3], acc[r])
+		}
+	}
+
+	float partial[ROWS_PER_LANE];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		partial[r] = acc[r].x + acc[r].y + acc[r].z + acc[r].w;
+	}
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		partial[r] = subgroupAdd(partial[r]);
+	}
+	if (lane == 0u) {
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			wave_partial[wave][r] = partial[r];
+		}
+	}
+	barrier();
+
+	// One lane per clamped output row finishes the cross-wave sum.
+	if (wave == 0u && lane < ROWS_PER_LANE) {
+		float total = 0.0;
+		for (uint other = 0u; other < waves; ++other) {
+			total += wave_partial[other][lane];
+		}
+		const uint out_row = row_base + lane;
+		if (out_row < params.n) {
+			output_data.values[params.output_offset + out_row] = total;
+		}
+	}
+}
