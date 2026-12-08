@@ -1,30 +1,58 @@
 [tasks.check]
-description = "Type check with strict Odin vet and style gates"
-run = "odin check src -vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
+description = "Type check all packages with strict Odin vet and style gates"
+run = '''set -eu
+flags="-vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
+# shellcheck disable=SC2086
+odin check src $flags
+for package in src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model; do
+  # shellcheck disable=SC2086
+  odin check "$package" $flags -no-entry-point
+done'''
 
 [tasks.test]
-description = "Run all Odin tests with memory checks enabled"
-run = "odin test src -debug -all-packages -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+description = "Run root and test-bearing Odin packages with memory checks enabled"
+run = '''set -eu
+flags="-debug -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+# shellcheck disable=SC2086
+odin test src $flags
+for package in src/*; do
+  [ -d "$package" ] || continue
+  set -- "$package"/*_test.odin
+  [ -f "$1" ] || continue
+  # shellcheck disable=SC2086
+  odin test "$package" $flags
+done'''
 
 [tasks.test-asan]
-description = "Run all Odin tests with AddressSanitizer"
-run = "odin test src -debug -all-packages -sanitize:address -define:ODIN_TEST_THREADS=1"
+description = "Run root and test-bearing Odin packages with AddressSanitizer"
+run = '''set -eu
+flags="-debug -sanitize:address -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+# shellcheck disable=SC2086
+odin test src $flags
+for package in src/*; do
+  [ -d "$package" ] || continue
+  set -- "$package"/*_test.odin
+  [ -f "$1" ] || continue
+  # shellcheck disable=SC2086
+  odin test "$package" $flags
+done'''
 
 [tasks.shaders]
-description = "Compile and validate compute shaders when present"
+description = "Compile and validate all compute shaders"
 run = '''set -eu
 found=0
+mkdir -p build/shaders
 for shader in shaders/*.comp; do
   [ -f "$shader" ] || continue
   found=1
-  mkdir -p build/shaders
   output="build/shaders/$(basename "${shader%.comp}").spv"
-  glslc "$shader" -o "$output"
+  glslc --target-env=vulkan1.3 -O "$shader" -o "$output"
   spirv-val "$output"
 done
 if [ "$found" -eq 0 ]; then
   echo "No compute shaders found; skipping."
 fi'''
+
 
 [tasks.build-debug]
 description = "Build a debug executable"
