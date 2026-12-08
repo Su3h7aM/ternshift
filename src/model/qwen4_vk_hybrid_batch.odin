@@ -58,6 +58,11 @@ QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
 // instead of once per 128-token slice.
 QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 512
 
+// QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS bounds the mapped logits buffer below
+// common Vulkan storage-buffer range limits while retaining token-parallel
+// prefill for all-position scoring.
+QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS :: 64
+
 // QWEN4_VK_HYBRID_BATCH_MAX_VERIFY is the largest speculative window.
 QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
 
@@ -765,7 +770,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.ffn_read_b, host, width*max_tok},
 		{&batch.ple_emb_b, host, ple_in*max_tok},
 		{&batch.moe_out_b, host, moe_out_elems},
-		{&batch.logits_b, host, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY},
+		{&batch.logits_b, host, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS},
 		{&batch.argmax_part_b, host, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)*2},
 		{&batch.ones_b, host, low*max_tok},
 		{&batch.combine_routes_b, host, max_tok*cfg.expert_used_count*2},
@@ -3072,6 +3077,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	compute_logits: bool,
 	mode: Qwen4_Vk_Hybrid_Batch_Mode,
 	snap_after_first: ^Qwen4_Vk_Hybrid_Snapshot = nil,
+	all_logits: []f32 = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &weights.cfg
 	tokens_count := len(tokens)
@@ -3206,7 +3212,12 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		return premix_err
 	}
 	vk.cmd_barrier_compute(&command)
-	if mode == .Verify {
+	if mode == .Verify || all_logits != nil {
+		if all_logits != nil && tokens_count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		   !qwen4_vk_hybrid_batch_gemm_capable(executor.output_kernel, width) {
+			vk.cmd_cancel(&command)
+			return .Unsupported_Weights
+		}
 		if !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens_count) {
 			for token in 0 ..< tokens_count {
 				if gemv_err := qwen4_vk_hybrid_dispatch_gemv(executor, &command, executor.output_kernel, batch.output_gemv_b[token], cfg.vocab_size, width, token*cfg.vocab_size); gemv_err != .None {
@@ -3220,18 +3231,20 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 				return gemm_err
 			}
 		}
-		vk.cmd_barrier_compute(&command)
-		for token in 0 ..< tokens_count {
-			pipeline := &batch.argmax_pipe
-			params := Qwen4_Vk_Hybrid_Batch_Argmax_Params{
-				count  = u32(cfg.vocab_size),
-				groups = u32(batch.argmax_groups),
-				stride = 1024,
+		if mode == .Verify {
+			vk.cmd_barrier_compute(&command)
+			for token in 0 ..< tokens_count {
+				pipeline := &batch.argmax_pipe
+				params := Qwen4_Vk_Hybrid_Batch_Argmax_Params{
+					count  = u32(cfg.vocab_size),
+					groups = u32(batch.argmax_groups),
+					stride = 1024,
+				}
+				vk.cmd_bind_pipeline(&command, pipeline)
+				qwen4_vk_hybrid_bind_set(&command, pipeline, batch.argmax_sets[token])
+				vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
+				vk.cmd_dispatch(&command, u32(batch.argmax_groups))
 			}
-			vk.cmd_bind_pipeline(&command, pipeline)
-			qwen4_vk_hybrid_bind_set(&command, pipeline, batch.argmax_sets[token])
-			vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
-			vk.cmd_dispatch(&command, u32(batch.argmax_groups))
 		}
 	} else if compute_logits {
 		if gemv_err := qwen4_vk_hybrid_dispatch_gemv(executor, &command, executor.output_kernel, batch.output_gemv[tokens_count-1], cfg.vocab_size, width, 0); gemv_err != .None {
@@ -3244,6 +3257,10 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	}
 	if mode != .Verify && compute_logits {
 		mem.copy(raw_data(state.scratch.logits), executor.trunk_buffers.logits_buf.mapped, cfg.vocab_size*size_of(f32))
+	}
+	if all_logits != nil {
+		logits := slice.from_ptr((^f32)(batch.logits_b.mapped), tokens_count*cfg.vocab_size)
+		copy(all_logits[:tokens_count*cfg.vocab_size], logits)
 	}
 	res_read := slice.from_ptr((^f32)(batch.res_read_b.mapped), tokens_count*hidden)
 	copy(state.res_hc[:hidden], res_read[(tokens_count-1)*hidden:][:hidden])
@@ -3261,7 +3278,8 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 // when `compute_logits` is set. When the GPU trunk is enabled the chunk runs
 // token-parallel on the device (see the file header); otherwise it falls
 // back to the sequential M=1 driver, which is also the exact reference the
-// batched path is tested against.
+// batched path is tested against. When `all_logits` is non-nil, it must hold
+// one vocabulary row per input token and receives every position's logits.
 qwen4_vk_hybrid_forward_batch :: proc(
 	weights: ^Qwen4_Weights,
 	state: ^Qwen4_State,
@@ -3271,6 +3289,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	tokens: []i32,
 	start_pos: int,
 	compute_logits := true,
+	all_logits: []f32 = nil,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	if weights == nil || state == nil || executor == nil || executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -3286,7 +3305,22 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if len(tokens) == 0 {
 		return nil, .None
 	}
+	if all_logits != nil && len(all_logits) < len(tokens)*weights.cfg.vocab_size {
+		return nil, .Invalid_Argument
+	}
 	if !executor.trunk_enabled {
+		if all_logits != nil {
+			for token, index in tokens {
+				step_logits, step_err := qwen4_vk_hybrid_forward_token(
+					weights, state, scratch, pool, executor, token, start_pos+index, true,
+				)
+				if step_err != .None {
+					return nil, step_err
+				}
+				copy(all_logits[index*weights.cfg.vocab_size:][:weights.cfg.vocab_size], step_logits)
+			}
+			return all_logits[(len(tokens)-1)*weights.cfg.vocab_size:][:weights.cfg.vocab_size], .None
+		}
 		return qwen4_vk_hybrid_forward_tokens(weights, state, scratch, pool, executor, tokens, start_pos, compute_logits)
 	}
 	if start_pos == 0 {
@@ -3302,18 +3336,31 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if work_scratch == nil {
 		work_scratch = &executor.batch.scratch
 	}
-	for offset := 0; offset < len(tokens); offset += QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS {
-		count := min(QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS, len(tokens)-offset)
+	chunk_tokens := QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS
+	if all_logits != nil {
+		chunk_tokens = QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS
+	}
+	for offset := 0; offset < len(tokens); offset += chunk_tokens {
+		count := min(chunk_tokens, len(tokens)-offset)
 		last := offset+count == len(tokens)
+		chunk_logits: []f32
+		if all_logits != nil {
+			vocab := weights.cfg.vocab_size
+			chunk_logits = all_logits[offset*vocab:][:count*vocab]
+		}
 		if chunk_err := qwen4_vk_hybrid_batch_run_chunk(
 			weights, state, work_scratch, pool, executor,
 			tokens[offset:offset+count], start_pos+offset,
-			compute_logits && last, .Prefill,
+			compute_logits && last, .Prefill, all_logits = chunk_logits,
 		); chunk_err != .None {
 			return nil, chunk_err
 		}
 	}
 	if !compute_logits {
+		if all_logits != nil {
+			vocab := weights.cfg.vocab_size
+			return all_logits[(len(tokens)-1)*vocab:][:vocab], .None
+		}
 		return nil, .None
 	}
 	return state.scratch.logits, .None

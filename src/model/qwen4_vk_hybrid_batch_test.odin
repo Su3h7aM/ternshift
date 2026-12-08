@@ -255,6 +255,8 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 	}
 	// Chunked prefill through two forward_batch calls vs token-by-token.
 	prompt := [8]i32{1, 2, 3, 5, 8, 13, 21, 34}
+	seq_all_logits := make([]f32, len(prompt)*vocab)
+	defer delete(seq_all_logits)
 	qwen4_state_reset(&fx.state)
 	seq_last: []f32
 	for token, index in prompt {
@@ -262,18 +264,34 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 		if !testing.expectf(t, step_err == .None, "prefill sequential step %d failed", index) {
 			return
 		}
+		copy(seq_all_logits[index*vocab:][:vocab], step_logits)
 		seq_last = step_logits
 	}
 	want_logits := make([]f32, vocab)
 	defer delete(want_logits)
 	copy(want_logits, seq_last)
+	batch_all_logits := make([]f32, len(prompt)*vocab)
+	defer delete(batch_all_logits)
 	qwen4_state_reset(&fx.state)
-	if _, first_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:4], 0, false); !testing.expectf(t, first_err == .None, "chunk 1: %s", qwen4_vk_hybrid_error_string(first_err)) {
+	if _, first_err := qwen4_vk_hybrid_forward_batch(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:4], 0, false,
+		all_logits = batch_all_logits[:4*vocab],
+	); !testing.expectf(t, first_err == .None, "chunk 1: %s", qwen4_vk_hybrid_error_string(first_err)) {
 		return
 	}
-	got_logits, second_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[4:], 4, true)
+	got_logits, second_err := qwen4_vk_hybrid_forward_batch(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[4:], 4, true,
+		all_logits = batch_all_logits[4*vocab:],
+	)
 	if !testing.expectf(t, second_err == .None, "chunk 2: %s", qwen4_vk_hybrid_error_string(second_err)) {
 		return
+	}
+	for index in 0 ..< len(prompt) {
+		row_check := qwen4_check_logits(
+			batch_all_logits[index*vocab:][:vocab],
+			seq_all_logits[index*vocab:][:vocab],
+		)
+		testing.expectf(t, row_check.cosine >= 0.9999, "all logits position %d cosine %.9f", index, row_check.cosine)
 	}
 	check := qwen4_check_logits(got_logits, want_logits)
 	testing.expectf(t, check.cosine >= 0.9999, "chunked prefill cosine %.9f", check.cosine)

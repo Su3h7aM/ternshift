@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:testing"
 import "core:time"
 import model "./model"
 import tokenizer "./tokenizer"
@@ -57,47 +58,24 @@ command_perplexity :: proc(args: []string) {
 	}
 	defer delete(ids)
 
-	vocab := session_vocab_size(session)
-	context_only := ctx/2
-	evaluated := ctx - context_only - 1
+	evaluated := ctx - ctx/2 - 1
 	if evaluated <= 0 {
 		fail("--ctx is too small to score any token")
 	}
-	usable := len(ids)/ctx
-	if usable == 0 {
+	started := time.tick_now()
+	acc, squared, wanted := perplexity_eval(session, ids, ctx, chunks)
+	wall := seconds_since(started)
+	if wanted == 0 {
 		fail(fmt.tprintf("the corpus tokenizes to %d tokens, fewer than one --ctx chunk", len(ids)))
 	}
-	wanted := min(chunks, usable)
 	if wanted < chunks {
 		fmt.eprintfln(
 			"perplexity: only %d whole chunks fit in %d tokens, evaluating %d",
-			usable,
+			len(ids)/ctx,
 			len(ids),
 			wanted,
 		)
 	}
-
-	// One token row per scored position, reused across chunks.
-	out := make([]f32, (ctx - context_only)*vocab)
-	defer delete(out)
-
-	acc: model.Perplexity_Acc
-	squared: f64 = 0
-	started := time.tick_now()
-	for chunk in 0 ..< wanted {
-		base := chunk*ctx
-		session_reset(session)
-		session_forward_tokens(session, ids[base:base + context_only], 0, false)
-		session_forward_all_logits(session, ids[base + context_only:base + ctx], context_only, out)
-		for index in 0 ..< evaluated {
-			target := ids[base + context_only + index + 1]
-			loss := model.cross_entropy_loss(out[index*vocab:(index + 1)*vocab], target)
-			model.add(&acc, loss)
-			squared += loss*loss
-		}
-		fmt.eprintfln("perplexity: chunk %d PPL %.4f (%d tokens)", chunk + 1, model.ppl(&acc), acc.count)
-	}
-	wall := seconds_since(started)
 
 	mean := acc.sum_loss/f64(acc.count)
 	variance := squared/f64(acc.count) - mean*mean
@@ -118,6 +96,90 @@ command_perplexity :: proc(args: []string) {
 		session_print_profile(session)
 	}
 	fmt.printfln("PPL %.4f +/- %.5f (%d tokens, %.2f s, Peak RSS %.0f MiB)", ppl, sigma*ppl, acc.count, wall, peak_rss_mib())
+}
+
+// perplexity_eval scores the second half of each complete context window and
+// returns token losses for the CLI's uncertainty report and quality gate.
+perplexity_eval :: proc(
+	session: ^Session,
+	ids: []i32,
+	ctx, chunks: int,
+) -> (acc: model.Perplexity_Acc, squared: f64, wanted: int) {
+	usable := len(ids)/ctx
+	if usable == 0 {
+		return {}, 0, 0
+	}
+	wanted = min(chunks, usable)
+
+	// One token row per scored position, reused across chunks.
+	vocab := session_vocab_size(session)
+	context_only := ctx/2
+	evaluated := ctx - context_only - 1
+	out := make([]f32, (ctx - context_only)*vocab)
+	defer delete(out)
+
+	for chunk in 0 ..< wanted {
+		base := chunk*ctx
+		session_reset(session)
+		session_forward_tokens(session, ids[base:base + context_only], 0, false)
+		session_forward_all_logits(session, ids[base + context_only:base + ctx], context_only, out)
+		for index in 0 ..< evaluated {
+			target := ids[base + context_only + index + 1]
+			loss := model.cross_entropy_loss(out[index*vocab:(index + 1)*vocab], target)
+			model.add(&acc, loss)
+			squared += loss*loss
+		}
+		fmt.eprintfln("perplexity: chunk %d PPL %.4f (%d tokens)", chunk + 1, model.ppl(&acc), acc.count)
+	}
+	return acc, squared, wanted
+}
+
+// QWEN4_PPL_TEST_GATE enables the full-model reference comparison.
+QWEN4_PPL_TEST_GATE :: "TERNSHIFT_TEST_QWEN4_PPL"
+
+// QWEN4_PPL_TEST_MODEL is the local two-shard Q4_K_S reference model.
+QWEN4_PPL_TEST_MODEL :: "/home/su3h7am/Models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+
+@(test)
+test_qwen4_perplexity_matches_llama_reference :: proc(t: ^testing.T) {
+	if os.get_env(QWEN4_PPL_TEST_GATE, context.temp_allocator) != "1" {
+		return
+	}
+
+	text, read_err := os.read_entire_file(
+		model.QUALITY_FIXTURES_TESTDATA + "/ppl_corpus.txt",
+		context.allocator,
+	)
+	if !testing.expectf(t, read_err == nil, "read perplexity corpus: %v", read_err) {
+		return
+	}
+	defer delete(text, context.allocator)
+
+	session, opened := open_session(
+		QWEN4_PPL_TEST_MODEL,
+		512,
+		8,
+		.Vk,
+		.Performance,
+		false,
+	)
+	if !testing.expect(t, opened, "Qwen4 Vulkan session must open") {
+		return
+	}
+	defer destroy_session(session)
+
+	ids, encode_err := tokenizer.encode(&session.tokenizer, string(text), true)
+	if !testing.expectf(t, encode_err == .None, "tokenize perplexity corpus: %v", encode_err) {
+		return
+	}
+	defer delete(ids)
+
+	started := time.tick_now()
+	acc, _, chunks := perplexity_eval(session, ids, 512, 3)
+	wall := seconds_since(started)
+	ppl := model.ppl(&acc)
+	fmt.printfln("Qwen4 PPL %.4f vs llama.cpp 3.7869 (%d chunks, %.2f s)", ppl, chunks, wall)
+	testing.expectf(t, math.abs(ppl-3.7869) < 0.02, "Qwen4 PPL %.6f differs from llama.cpp 3.7869 by more than 0.02", ppl)
 }
 
 // command_bench measures prompt processing and generation throughput the way
