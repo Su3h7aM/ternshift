@@ -1,12 +1,26 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
 
+// Q4_K GEMV for Wave64 GCN (Polaris10).
+//
+// The activation vector is 7x the size of one Q4_K row (4 bytes per element vs
+// 0.5625), so re-reading it per row is what limits GEMV, not the weight stream.
+// Each lane therefore keeps one 32-element slice of the activation vector in
+// registers and walks ROWS_PER_LANE rows over it, which cuts activation traffic
+// by that factor. A lane owns exactly one 16-byte qs vector (32 elements) per
+// pass, so adjacent lanes load adjacent vectors and a wave reads a whole
+// contiguous run of the weight row per instruction.
+//
+// A superblock is 144 bytes = 9 vectors: d/dmin, 12 scale bytes, 128 qs bytes.
+// For qs vector `vec_in_block` the low nibbles are group 2*(vec>>1) of the
+// superblock and the high nibbles group 2*(vec>>1)+1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Weights {
-	uint words[];
-} weights;
+	uvec4 vectors[];
+} weight_data;
 
 layout(std430, binding = 1) readonly buffer Activations {
 	vec4 values[];
@@ -20,58 +34,122 @@ layout(push_constant) uniform Params {
 	uint n;
 	uint k;
 	uint output_offset;
+	uint lanes_per_row_log2;
 } params;
 
-uint load_byte(uint byte_offset) {
-	return (weights.words[byte_offset >> 2u] >> ((byte_offset & 3u) * 8u)) & 0xffu;
+#define Q4K_BLOCK_VECTORS 9u
+#define ROWS_PER_LANE 4
+
+// Two neighbouring 6-bit fields of the 12 packed scale bytes as one u16.
+uint scale_pair(uvec3 scales, uint index) {
+	uint word = (index < 4u) ? scales.x : ((index < 8u) ? scales.y : scales.z);
+	return (word >> ((index & 3u) * 8u)) & 0xffffu;
 }
 
-uvec4 unpack_bytes(uint word) {
-	return uvec4(word & 0xffu, (word >> 8u) & 0xffu, (word >> 16u) & 0xffu, word >> 24u);
-}
-
-void load_scale_min(uint block_offset, uint group, out uint scale, out uint minimum) {
-	uint s0 = load_byte(block_offset + 4u + group);
-	uint s1 = load_byte(block_offset + 4u + group + 4u);
-	if (group < 4u) {
-		scale = s0 & 0x3fu;
-		minimum = s1 & 0x3fu;
-	} else {
-		scale = (s1 & 0x0fu) | ((load_byte(block_offset + 4u + group - 4u) >> 6u) << 4u);
-		minimum = (s1 >> 4u) | ((s0 >> 6u) << 4u);
+// Folds four elements from each nibble plane of `bits` into `accumulator`.
+#define Q4K_DOT(bits, xlow, xhigh, accumulator)                             \
+	{                                                                       \
+		const uint packed = (bits);                                         \
+		const uint low = packed & 0x0f0f0f0fu;                              \
+		const uint high = (packed >> 4u) & 0x0f0f0f0fu;                     \
+		const vec4 q_low = vec4(float(low & 0xffu),                         \
+			float((low >> 8u) & 0xffu), float((low >> 16u) & 0xffu),        \
+			float(low >> 24u));                                             \
+		const vec4 q_high = vec4(float(high & 0xffu),                       \
+			float((high >> 8u) & 0xffu), float((high >> 16u) & 0xffu),      \
+			float(high >> 24u));                                            \
+		(accumulator) = fma(fma(vec4(scale_low), q_low, vec4(nbias_low)),   \
+			xlow, (accumulator));                                           \
+		(accumulator) = fma(fma(vec4(scale_high), q_high, vec4(nbias_high)), \
+			xhigh, (accumulator));                                          \
 	}
-}
 
 void main() {
-	uint subgroups_per_workgroup = gl_WorkGroupSize.x * gl_WorkGroupSize.y / gl_SubgroupSize;
-	uint row = gl_WorkGroupID.x * subgroups_per_workgroup + gl_SubgroupID;
-	if (row >= params.n) {
-		return;
+	const uint lane = gl_SubgroupInvocationID;
+	const uint lanes_per_row = 1u << params.lanes_per_row_log2;
+	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	const uint row_base = wave_row + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+
+	uint row[ROWS_PER_LANE];
+	vec4 acc[ROWS_PER_LANE];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		row[r] = min(row_base + uint(r), params.n - 1u) * blocks_per_row;
+		acc[r] = vec4(0.0);
 	}
 
-	uint blocks_per_row = params.k / 256u;
-	uint row_offset = row * blocks_per_row * 144u;
-	float partial = 0.0;
-	for (uint k = gl_SubgroupInvocationID * 4u; k < params.k; k += gl_SubgroupSize * 4u) {
-		uint block_index = k / 256u;
-		uint block_k = k & 255u;
-		uint block_offset = row_offset + block_index * 144u;
-		vec2 dm = unpackHalf2x16(weights.words[block_offset >> 2u]);
+	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
+		const uint block = unit >> 3u;
+		const uint vec_in_block = unit & 7u;
+		const uint chunk = vec_in_block >> 1u;
+		const uint group = chunk * 2u;
+		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
+		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
 
-		uint group = block_k / 32u;
-		uint quant_word_offset = block_offset + 16u + (group / 2u) * 32u + (block_k & 31u);
-		uvec4 quant_bytes = unpack_bytes(weights.words[quant_word_offset >> 2u]);
-		uvec4 quant = (quant_bytes >> uvec4((group & 1u) * 4u)) & uvec4(0x0fu);
-		uint scale;
-		uint minimum;
-		load_scale_min(block_offset, group, scale, minimum);
+		vec4 x_low[4];
+		vec4 x_high[4];
+		[[unroll]] for (int d = 0; d < 4; ++d) {
+			x_low[d] = activations.values[xbase + uint(d)];
+			x_high[d] = activations.values[xbase + 8u + uint(d)];
+		}
 
-		vec4 weight = vec4(dm.x * float(scale)) * vec4(quant) - vec4(dm.y * float(minimum));
-		partial += dot(weight, activations.values[k >> 2u]);
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			const uvec4 header = weight_data.vectors[(row[r] + block) * Q4K_BLOCK_VECTORS];
+			const uvec4 qs = weight_data.vectors[(row[r] + block) * Q4K_BLOCK_VECTORS + 1u + vec_in_block];
+			const vec2 dm = unpackHalf2x16(header.x);
+
+			const uint base = group;
+			const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? base : base + 4u);
+			const uint min_pair = scale_pair(header.yzw, base + 4u);
+			uint sc_low;
+			uint sc_high;
+			uint mn_low;
+			uint mn_high;
+			if (chunk < 2u) {
+				sc_low = low_pair & 0x3fu;
+				sc_high = (low_pair >> 8u) & 0x3fu;
+				mn_low = min_pair & 0x3fu;
+				mn_high = (min_pair >> 8u) & 0x3fu;
+			} else {
+				const uint scale_top = scale_pair(header.yzw, base - 4u);
+				const uint min_top = scale_pair(header.yzw, base);
+				sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+				sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+				mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+				mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+			}
+
+			const float scale_low = dm.x * float(sc_low);
+			const float scale_high = dm.x * float(sc_high);
+			const float nbias_low = -(dm.y * float(mn_low));
+			const float nbias_high = -(dm.y * float(mn_high));
+
+			Q4K_DOT(qs.x, x_low[0], x_high[0], acc[r])
+			Q4K_DOT(qs.y, x_low[1], x_high[1], acc[r])
+			Q4K_DOT(qs.z, x_low[2], x_high[2], acc[r])
+			Q4K_DOT(qs.w, x_low[3], x_high[3], acc[r])
+		}
 	}
 
-	float result = subgroupAdd(partial);
-	if (gl_SubgroupInvocationID == 0u) {
-		output_data.values[params.output_offset + row] = result;
+	float partial[ROWS_PER_LANE];
+	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+		partial[r] = (row_base + uint(r) < params.n)
+			? acc[r].x + acc[r].y + acc[r].z + acc[r].w
+			: 0.0;
+	}
+
+	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
+		const uint out_row = wave_row + rr;
+		float value = 0.0;
+		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
+			value += (row_base + uint(r) == out_row) ? partial[r] : 0.0;
+		}
+		const float total = subgroupAdd(value);
+		if (lane == 0u && out_row < params.n) {
+			output_data.values[params.output_offset + out_row] = total;
+		}
 	}
 }

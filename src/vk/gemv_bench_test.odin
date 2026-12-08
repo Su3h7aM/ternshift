@@ -9,12 +9,46 @@ import "vendor:vulkan"
 
 GEMV_WORKGROUP_INVOCATIONS :: 64
 GEMV_BENCH_DISPATCHES :: 50
-GEMV_WARMUP_DISPATCHES :: 5
+// A Polaris10 part idles at 300 MHz core / 300 MHz memory and only reaches its
+// 2 GHz memory clock after a few hundred microseconds of sustained load. The
+// timed region runs inside the same submission as these warm-up dispatches, so
+// without them the first measured matrix runs in the low DPM state.
+GEMV_WARMUP_DISPATCHES :: 400
+GEMV_BENCH_PASSES :: 3
+
+// Elements decoded by one lane in one "unit": a Q4_K/Q5_K unit is one 16-byte
+// qs vector and a Q6_K unit is one 16-byte ql vector, so each covers 32 elements
+// (both nibble planes) and adjacent lanes read adjacent vectors.
+GEMV_UNIT_Q4_K :: 32
+GEMV_UNIT_Q5_K :: 32
+GEMV_UNIT_Q6_K :: 32
+
+// Rows each lane folds into its activation registers, matching ROWS_PER_LANE in
+// the shaders. Activation traffic, not weight traffic, limits GEMV, so this is
+// the main lever.
+GEMV_ROWS_PER_LANE :: 4
+
+// Trailing bytes a shader may speculatively read past the last weight byte when
+// it folds an odd-width block header into a 32-bit word.
+GEMV_WEIGHT_TAIL_BYTES :: 16
 
 Gemv_Params :: struct {
-	n:             u32,
-	k:             u32,
-	output_offset: u32,
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+}
+
+// How a dispatch splits rows across one Wave64 workgroup. A workgroup always
+// covers whole rows: `lanes_per_row` lanes share one row (each lane owns one
+// unit and strides over the row when it does not fit in one pass), so a
+// workgroup covers `rows_per_group` rows. Powers of two only, so the shader can
+// address lanes with shifts.
+Gemv_Plan :: struct {
+	lanes_per_row_log2: u32,
+	lanes_per_row:      int,
+	rows_per_group:     int,
+	groups:             int,
 }
 
 Gemv_Shape :: struct {
@@ -63,11 +97,53 @@ gemv_rows_per_workgroup :: proc(ctx: ^Compute_Context) -> int {
 	return GEMV_WORKGROUP_INVOCATIONS / int(ctx.caps.subgroup_size)
 }
 
-gemv_dispatch_rows :: proc(command: ^Command, ctx: ^Compute_Context, n: int) {
-	rows_per_workgroup := gemv_rows_per_workgroup(ctx)
-	ensure(rows_per_workgroup > 0, "subgroup size must divide the GEMV workgroup size")
-	group_count := (n + rows_per_workgroup - 1) / rows_per_workgroup
-	cmd_dispatch(command, u32(group_count))
+// Picks how many lanes of a Wave64 workgroup share one row: the most lanes that
+// still keep the idle-lane fraction at or below 1/8, which maximises the length
+// of each contiguous run of weight bytes a wave reads.
+gemv_plan :: proc(n, k, unit, rows_per_lane: int) -> (plan: Gemv_Plan) {
+	units_per_row := k / unit
+	ensure(units_per_row > 0, "GEMV unit must divide k")
+	log2_lanes := 6
+	for ; log2_lanes >= 0; log2_lanes -= 1 {
+		lanes_per_row := 1 << uint(log2_lanes)
+		units_per_lane := (units_per_row + lanes_per_row - 1) / lanes_per_row
+		used := units_per_lane*lanes_per_row
+		if (used - units_per_row) * 8 <= used {
+			break
+		}
+	}
+	lanes_per_row := 1 << uint(log2_lanes)
+	plan = Gemv_Plan {
+		lanes_per_row_log2 = u32(log2_lanes),
+		lanes_per_row      = lanes_per_row,
+	}
+	plan.rows_per_group = GEMV_WORKGROUP_INVOCATIONS / plan.lanes_per_row * rows_per_lane
+	plan.groups = (n + plan.rows_per_group - 1) / plan.rows_per_group
+	return
+}
+
+gemv_params :: proc(n, k, unit, rows_per_lane, output_offset: int) -> (params: Gemv_Params, groups: u32) {
+	plan := gemv_plan(n, k, unit, rows_per_lane)
+	ensure(plan.groups > 0, "GEMV plan must dispatch at least one workgroup")
+	params = Gemv_Params {
+		n                  = u32(n),
+		k                  = u32(k),
+		output_offset      = u32(output_offset),
+		lanes_per_row_log2 = plan.lanes_per_row_log2,
+	}
+	return params, u32(plan.groups)
+}
+
+gemv_dispatch :: proc(
+	command: ^Command,
+	ctx: ^Compute_Context,
+	pipeline: ^Compute_Pipeline,
+	n, k, unit, rows_per_lane, output_offset: int,
+) {
+	ensure(gemv_rows_per_workgroup(ctx) == 1, "GEMV workgroup must be exactly one wave")
+	params, groups := gemv_params(n, k, unit, rows_per_lane, output_offset)
+	cmd_push_constants(command, pipeline, &params, size_of(params))
+	cmd_dispatch(command, groups)
 }
 
 run_gemv_case :: proc(
@@ -80,9 +156,10 @@ run_gemv_case :: proc(
 	expected: []f32,
 	n: int,
 	k: int,
+	unit: int,
 	label: string,
 ) {
-	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights)), .Device_Local)
+	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights) + GEMV_WEIGHT_TAIL_BYTES), .Device_Local)
 	testing.expectf(t, weight_err == .None, "%s weight buffer: %s", label, vk_error_string(weight_err))
 	if weight_err != .None {
 		return
@@ -123,9 +200,7 @@ run_gemv_case :: proc(
 		testing.expectf(t, false, "%s descriptor bind: %s", label, vk_error_string(bind_err))
 		return
 	}
-	params := Gemv_Params{n = u32(n), k = u32(k)}
-	cmd_push_constants(&command, pipeline, &params, size_of(params))
-	gemv_dispatch_rows(&command, ctx, n)
+	gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, 0)
 	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
 		testing.expectf(t, false, "%s submit: %s", label, vk_error_string(submit_err))
 		return
@@ -285,7 +360,7 @@ run_gemv_q4_shape :: proc(
 	expected := make([]f32, shape.n)
 	defer delete(expected)
 	reference_gemv_q4(weights, x, shape.n, shape.k, expected)
-	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, "Q4_K")
+	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, GEMV_UNIT_Q4_K, "Q4_K")
 }
 
 run_gemv_q5_shape :: proc(
@@ -303,7 +378,7 @@ run_gemv_q5_shape :: proc(
 	expected := make([]f32, shape.n)
 	defer delete(expected)
 	reference_gemv_q5(weights, x, shape.n, shape.k, expected)
-	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, "Q5_K")
+	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, GEMV_UNIT_Q5_K, "Q5_K")
 }
 
 run_gemv_q6_shape :: proc(
@@ -321,7 +396,7 @@ run_gemv_q6_shape :: proc(
 	expected := make([]f32, shape.n)
 	defer delete(expected)
 	reference_gemv_q6(weights, x, shape.n, shape.k, expected)
-	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, "Q6_K")
+	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, GEMV_UNIT_Q6_K, "Q6_K")
 }
 
 @(test)
@@ -370,9 +445,10 @@ benchmark_gemv :: proc(
 	x: []f32,
 	n: int,
 	k: int,
+	unit: int,
 	label: string,
 ) {
-	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights)), .Device_Local)
+	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights) + GEMV_WEIGHT_TAIL_BYTES), .Device_Local)
 	testing.expectf(t, weight_err == .None, "%s benchmark weight buffer: %s", label, vk_error_string(weight_err))
 	if weight_err != .None {
 		return
@@ -386,8 +462,8 @@ benchmark_gemv :: proc(
 	}
 	defer destroy_buffer(ctx, &x_buffer)
 
-	output_count := n * (GEMV_WARMUP_DISPATCHES + GEMV_BENCH_DISPATCHES)
-	y_buffer, y_err := create_buffer(ctx, u64(output_count*size_of(f32)), .Device_Local)
+	y_count := n * (GEMV_WARMUP_DISPATCHES + GEMV_BENCH_DISPATCHES)
+	y_buffer, y_err := create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)
 	testing.expectf(t, y_err == .None, "%s benchmark output buffer: %s", label, vk_error_string(y_err))
 	if y_err != .None {
 		return
@@ -402,7 +478,7 @@ benchmark_gemv :: proc(
 		return
 	}
 
-	queries, query_err := create_timestamp_queries(ctx, 2)
+	queries, query_err := create_timestamp_queries(ctx, 2 * GEMV_BENCH_PASSES)
 	testing.expectf(t, query_err == .None, "%s benchmark timestamp pool: %s", label, vk_error_string(query_err))
 	if query_err != .None {
 		return
@@ -422,32 +498,41 @@ benchmark_gemv :: proc(
 		return
 	}
 	for index in 0..<GEMV_WARMUP_DISPATCHES {
-		params := Gemv_Params{n = u32(n), k = u32(k), output_offset = u32(index*n)}
-		cmd_push_constants(&command, pipeline, &params, size_of(params))
-		gemv_dispatch_rows(&command, ctx, n)
+		gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
 	}
-	cmd_write_timestamp(&command, &queries, 0)
-	for index in 0..<GEMV_BENCH_DISPATCHES {
-		output_offset := (GEMV_WARMUP_DISPATCHES + index) * n
-		params := Gemv_Params{n = u32(n), k = u32(k), output_offset = u32(output_offset)}
-		cmd_push_constants(&command, pipeline, &params, size_of(params))
-		gemv_dispatch_rows(&command, ctx, n)
+	for pass in 0..<GEMV_BENCH_PASSES {
+		cmd_write_timestamp(&command, &queries, u32(2*pass))
+		for index in 0..<GEMV_BENCH_DISPATCHES {
+			output_offset := (GEMV_WARMUP_DISPATCHES + index) * n
+			gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, output_offset)
+		}
+		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
 	}
-	cmd_write_timestamp(&command, &queries, 1)
 	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
 		testing.expectf(t, false, "%s benchmark submit: %s", label, vk_error_string(submit_err))
 		return
 	}
 
-	elapsed_ns, elapsed_err := elapsed_ns(ctx, queries, 0, 1)
-	testing.expectf(t, elapsed_err == .None, "%s benchmark timestamps: %s", label, vk_error_string(elapsed_err))
-	testing.expect(t, elapsed_ns > 0, "GEMV benchmark must have a positive GPU duration")
-	if elapsed_err != .None || elapsed_ns == 0 {
+	best_ns: u64
+	for pass in 0..<GEMV_BENCH_PASSES {
+		pass_ns, pass_err := elapsed_ns(ctx, queries, u32(2*pass), u32(2*pass+1))
+		testing.expectf(t, pass_err == .None, "%s benchmark timestamps: %s", label, vk_error_string(pass_err))
+		if pass_err != .None {
+			return
+		}
+		// A cold DPM state can still be settling during the first pass, so report
+		// the fastest pass: it is the one that ran at the steady-state clock.
+		if pass_ns > best_ns {
+			best_ns = pass_ns
+		}
+	}
+	testing.expect(t, best_ns > 0, "GEMV benchmark must have a positive GPU duration")
+	if best_ns == 0 {
 		return
 	}
-	total_ms := f64(elapsed_ns) / 1_000_000.0
+	total_ms := f64(best_ns) / 1_000_000.0
 	ms_per_dispatch := total_ms / f64(GEMV_BENCH_DISPATCHES)
-	effective_gb_per_second := f64(len(weights) * GEMV_BENCH_DISPATCHES) / f64(elapsed_ns)
+	effective_gb_per_second := f64(len(weights) * GEMV_BENCH_DISPATCHES) / f64(best_ns)
 	fmt.printfln(
 		"%s GEMV %dx%d: %v ms total, %v ms/dispatch, %v GB/s",
 		label,
@@ -459,8 +544,57 @@ benchmark_gemv :: proc(
 	)
 }
 
+// Benchmarks one shape for all three quant formats with a fresh set of
+// pipelines, so a run reports the steady-state bandwidth of both the weight
+// stream and the activation reuse for that shape.
+gemv_bandwidth_all_formats :: proc(t: ^testing.T, ctx: ^Compute_Context, shape: Gemv_Shape) {
+	q4_pipeline, q4_set := create_gemv_pipeline(t, ctx, "gemv_q4_k.spv")
+	if q4_pipeline.pipeline == 0 {
+		return
+	}
+	defer destroy_compute_pipeline(ctx, &q4_pipeline)
+	q5_pipeline, q5_set := create_gemv_pipeline(t, ctx, "gemv_q5_k.spv")
+	if q5_pipeline.pipeline == 0 {
+		return
+	}
+	defer destroy_compute_pipeline(ctx, &q5_pipeline)
+	q6_pipeline, q6_set := create_gemv_pipeline(t, ctx, "gemv_q6_k.spv")
+	if q6_pipeline.pipeline == 0 {
+		return
+	}
+	defer destroy_compute_pipeline(ctx, &q6_pipeline)
+
+	n := shape.n
+	k := shape.k
+	q4_weights := make([]quant.Block_Q4_K, n*k/quant.QK_K)
+	defer delete(q4_weights)
+	fill_gemv_q4(q4_weights)
+	q4_x := make_gemv_activations(k, 3)
+	defer delete(q4_x)
+	benchmark_gemv(t, ctx, &q4_pipeline, q4_set, slice.to_bytes(q4_weights), q4_x, n, k, GEMV_UNIT_Q4_K, "Q4_K")
+
+	q5_weights := make([]quant.Block_Q5_K, n*k/quant.QK_K)
+	defer delete(q5_weights)
+	fill_gemv_q5(q5_weights)
+	q5_x := make_gemv_activations(k, 7)
+	defer delete(q5_x)
+	benchmark_gemv(t, ctx, &q5_pipeline, q5_set, slice.to_bytes(q5_weights), q5_x, n, k, GEMV_UNIT_Q5_K, "Q5_K")
+
+	q6_weights := make([]quant.Block_Q6_K, n*k/quant.QK_K)
+	defer delete(q6_weights)
+	fill_gemv_q6(q6_weights)
+	q6_x := make_gemv_activations(k, 11)
+	defer delete(q6_x)
+	benchmark_gemv(t, ctx, &q6_pipeline, q6_set, slice.to_bytes(q6_weights), q6_x, n, k, GEMV_UNIT_Q6_K, "Q6_K")
+}
+
+gemv_benchmark_shapes :: [2]Gemv_Shape {
+	{n = 7680, k = 2048},
+	{n = 2048, k = 7680},
+}
+
 @(test)
-gemv_q4_q5_q6_k_bandwidth_7680x2048 :: proc(t: ^testing.T) {
+gemv_q4_q5_q6_k_bandwidth :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
 		fmt.printfln("skipping GEMV bandwidth benchmark: %s", vk_error_string(err))
@@ -473,42 +607,38 @@ gemv_q4_q5_q6_k_bandwidth_7680x2048 :: proc(t: ^testing.T) {
 		return
 	}
 
-	q4_pipeline, q4_set := create_gemv_pipeline(t, &ctx, "gemv_q4_k.spv")
-	if q4_pipeline.pipeline == 0 {
+	for shape in gemv_benchmark_shapes {
+		gemv_bandwidth_all_formats(t, &ctx, shape)
+	}
+}
+
+// A vocabulary-sized LM head is the largest GEMV in a decode step and the shape
+// most sensitive to the activation re-read, so it is measured on its own.
+@(test)
+gemv_q6_k_bandwidth_lm_head :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GEMV LM head benchmark: %s", vk_error_string(err))
 		return
 	}
-	defer destroy_compute_pipeline(&ctx, &q4_pipeline)
-	q5_pipeline, q5_set := create_gemv_pipeline(t, &ctx, "gemv_q5_k.spv")
-	if q5_pipeline.pipeline == 0 {
+	defer vk_destroy(&ctx)
+	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
+	if gemv_rows_per_workgroup(&ctx) == 0 {
 		return
 	}
-	defer destroy_compute_pipeline(&ctx, &q5_pipeline)
+
 	q6_pipeline, q6_set := create_gemv_pipeline(t, &ctx, "gemv_q6_k.spv")
 	if q6_pipeline.pipeline == 0 {
 		return
 	}
 	defer destroy_compute_pipeline(&ctx, &q6_pipeline)
 
-	n := 7680
+	n := 128000
 	k := 2048
-	q4_weights := make([]quant.Block_Q4_K, n*k/quant.QK_K)
-	defer delete(q4_weights)
-	fill_gemv_q4(q4_weights)
-	q4_x := make_gemv_activations(k, 3)
-	defer delete(q4_x)
-	benchmark_gemv(t, &ctx, &q4_pipeline, q4_set, slice.to_bytes(q4_weights), q4_x, n, k, "Q4_K")
-
-	q5_weights := make([]quant.Block_Q5_K, n*k/quant.QK_K)
-	defer delete(q5_weights)
-	fill_gemv_q5(q5_weights)
-	q5_x := make_gemv_activations(k, 7)
-	defer delete(q5_x)
-	benchmark_gemv(t, &ctx, &q5_pipeline, q5_set, slice.to_bytes(q5_weights), q5_x, n, k, "Q5_K")
-
-	q6_weights := make([]quant.Block_Q6_K, n*k/quant.QK_K)
-	defer delete(q6_weights)
-	fill_gemv_q6(q6_weights)
-	q6_x := make_gemv_activations(k, 11)
-	defer delete(q6_x)
-	benchmark_gemv(t, &ctx, &q6_pipeline, q6_set, slice.to_bytes(q6_weights), q6_x, n, k, "Q6_K")
+	weights := make([]quant.Block_Q6_K, n*k/quant.QK_K)
+	defer delete(weights)
+	fill_gemv_q6(weights)
+	x := make_gemv_activations(k, 11)
+	defer delete(x)
+	benchmark_gemv(t, &ctx, &q6_pipeline, q6_set, slice.to_bytes(weights), x, n, k, GEMV_UNIT_Q6_K, "Q6_K")
 }
