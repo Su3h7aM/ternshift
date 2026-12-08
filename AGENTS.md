@@ -37,3 +37,11 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - `Balanced` is not a set of hard caps. It uses as much of the hardware as it can, but must never saturate the machine or freeze the desktop; coexistence with other apps is left to the OS (low scheduling and I/O priority, short GPU submissions, VRAM/RAM sized from what is free with a small margin).
 - `Performance` takes the whole machine.
 - Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
+
+## Shared hardware lock (agents)
+
+CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` test suites) need the orchestrator's lock. One holder at a time. Unit tests, `mise run check` and builds do not need it.
+
+- Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
+- After: ask `FREE <task>` with the result in one line.
+- Keep every message to the orchestrator short, caveman style.
