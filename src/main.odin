@@ -1,5 +1,5 @@
-// ternshift runs LFM3 on the CPU or on a Vulkan device: a GGUF model in, tokens
-// and logits out.
+// ternshift runs LFM3 and Qwen4 models on the CPU or on a Vulkan device: a GGUF
+// model in, tokens and logits out.
 //
 // Every subcommand takes the model path first, then keyword options. The
 // reporting subcommands (`run`, `perplexity`, `bench`) write throughput and
@@ -64,7 +64,7 @@ main :: proc() {
 usage :: proc(stream: ^os.File) {
 	fmt.fprintf(
 		stream,
-		`ternshift %s - LFM3 inference on the CPU or Vulkan
+		`ternshift %s - LFM3 and Qwen4 inference on the CPU or Vulkan
 
 usage:
   ternshift inspect <model.gguf>
@@ -79,6 +79,13 @@ usage:
       [--threads N] [--device auto] [--profile performance] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--device auto] [--profile performance] [--profile-vk]
+
+models:
+  The GGUF general.architecture picks the engine. LFM3 runs on the CPU or the
+  whole-model Vulkan executor. Qwen4 (35B-A3B) runs through the hybrid CPU+Vulkan
+  MoE executor in run, bench and dump-logits; pass the first shard of a split
+  model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
+  Qwen4 has no all-positions scorer yet, so perplexity rejects it up front.
 
 options:
   --device auto|vk|cpu picks the backend. auto uses Vulkan when it initializes

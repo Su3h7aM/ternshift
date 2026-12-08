@@ -5,12 +5,14 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:testing"
 import "core:time"
 import cpu "./cpu"
 import gguf "./gguf"
 import model "./model"
 import tensor "./tensor"
 import tokenizer "./tokenizer"
+import vk "./vk"
 
 // Device names the backend a command asks for. `Auto` takes Vulkan when the
 // device initializes and falls back to the CPU otherwise; `Vk` and `Cpu` never
@@ -49,6 +51,27 @@ option_profile :: proc(options: ^Options) -> model.Execution_Profile {
 	fail(fmt.tprintf("option --profile needs balanced or performance, got %q", value))
 }
 
+// Model_Arch selects the weight loader and the forward pass a session runs.
+// The GGUF's `general.architecture` string decides it, so one model path may be
+// either family and callers never choose by hand.
+Model_Arch :: enum u8 {
+	Lfm3,
+	Qwen4,
+}
+
+// model_arch_from_architecture maps `general.architecture` to the engine
+// family. The Qwen4 loader accepts the whole qwen family by prefix, so the
+// dispatcher does the same; anything else is rejected before a weight is read.
+model_arch_from_architecture :: proc(architecture: string) -> (arch: Model_Arch, ok: bool) {
+	switch {
+	case architecture == model.LFM3_ARCHITECTURE:
+		return .Lfm3, true
+	case strings.has_prefix(architecture, model.QWEN4_ARCHITECTURE_PREFIX):
+		return .Qwen4, true
+	}
+	return .Lfm3, false
+}
+
 // Lfm3_Cpu_Engine is the host forward pass: KV caches and convolution histories,
 // the quantized activation workspace and the worker pool.
 Lfm3_Cpu_Engine :: struct {
@@ -63,27 +86,48 @@ Lfm3_Vk_Engine :: struct {
 	exec: model.LFM3_Vk_Executor,
 }
 
+// Qwen4_Cpu_Engine is the Qwen4 host forward pass: KV/GDN caches, the per-layer
+// embedding cache, the activation arena and the worker pool.
+Qwen4_Cpu_Engine :: struct {
+	state:   model.Qwen4_State,
+	scratch: cpu.Scratch,
+	pool:    tensor.Thread_Pool,
+}
+
+// Qwen4_Vk_Engine is the Qwen4 hybrid executor: every MoE block is split between
+// device-resident expert slabs and the CPU tier, and with a supported device the
+// dense trunk also lives in VRAM. The host state stays authoritative for its
+// caches and the logits.
+Qwen4_Vk_Engine :: struct {
+	exec:    model.Qwen4_Vk_Hybrid_Executor,
+	state:   model.Qwen4_State,
+	scratch: cpu.Scratch,
+	pool:    tensor.Thread_Pool,
+}
+
 // Engine is the backend a session runs on. A nil engine means nothing is open.
 // Each variant is heap allocated so the thread pool and the executor keep one
-// address for their whole life. A Qwen4 backend joins this union as another
-// pointer variant without touching the call sites below.
+// address for their whole life.
 Engine :: union {
 	^Lfm3_Cpu_Engine,
 	^Lfm3_Vk_Engine,
+	^Qwen4_Cpu_Engine,
+	^Qwen4_Vk_Engine,
 }
 
 // Session is one loaded model plus everything a command needs to run it: the
 // mapped GGUF, the weight views, the tokenizer and the engine that runs the
 // forward pass.
 //
-// The CPU weight views borrow `file`, so the file must stay open until the
-// engine is gone; `close_session` tears the parts down in the reverse order of
-// `open_session`. The Vulkan executor copies its weights to VRAM during init, so
-// it does not need the mapping afterwards, but the weights stay loaded for the
-// config and the tokenizer.
+// `arch` names which weight field is live: `weights` for LFM3, `qwen4` for
+// Qwen4. The CPU weight views borrow `file`, so the file must stay open until
+// the engine is gone; `close_session` tears the parts down in the reverse order
+// of `open_session`.
 Session :: struct {
 	file:              ^gguf.File,
+	arch:              Model_Arch,
 	weights:           model.LFM3_Weights,
+	qwen4:             model.Qwen4_Weights,
 	tokenizer:         tokenizer.Tokenizer,
 	engine:            Engine,
 	exec_profile:      model.Execution_Profile,
@@ -100,6 +144,11 @@ Session :: struct {
 // `score_batch` (0 by default) sizes the Vulkan all-rows logits scorer that
 // `session_forward_all_logits` needs; perplexity passes its scored-token count
 // and every other command leaves it at zero so no scorer memory is allocated.
+//
+// The GGUF's `general.architecture` picks the model family: LFM3 runs on the CPU
+// or the device-resident Vulkan executor, Qwen4 on its hybrid CPU+Vulkan driver
+// (or the pure host forward pass when `device` is `Cpu`). A split model is
+// opened from its first shard path; `gguf.open` maps the sibling shards.
 //
 // The session is heap allocated because `tensor.Thread_Pool` stores a pointer to
 // itself. On failure the partly built session is destroyed here, nothing stays
@@ -146,37 +195,77 @@ open_session :: proc(
 	}
 	session.file = file
 
-	weights, weights_err := model.lfm3_weights_load(file)
-	if weights_err != .None {
-		fmt.eprintfln("ternshift: %s is not a usable LFM3 file: %s", path, model.lfm3_error_string(weights_err))
+	architecture, architecture_found := gguf.get_string(file, "general.architecture")
+	if !architecture_found {
+		fmt.eprintfln("ternshift: %s has no general.architecture metadata", path)
 		return session, false
 	}
-	session.weights = weights
-
-	cfg := &session.weights.cfg
-	positions := max_seq
-	if positions <= 0 || positions > cfg.context_length {
-		positions = cfg.context_length
+	arch, known_arch := model_arch_from_architecture(architecture)
+	if !known_arch {
+		fmt.eprintfln("ternshift: %s uses the unsupported architecture %q", path, architecture)
+		return session, false
 	}
+	session.arch = arch
 
-	if device == .Cpu {
-		if !open_cpu_engine(session, positions, resources.threads) {
+	switch arch {
+	case .Lfm3:
+		weights, weights_err := model.lfm3_weights_load(file)
+		if weights_err != .None {
+			fmt.eprintfln("ternshift: %s is not a usable LFM3 file: %s", path, model.lfm3_error_string(weights_err))
 			return session, false
 		}
-	} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority); vk_err != .None {
-		if device == .Vk {
-			fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", model.lfm3_vk_error_string(vk_err))
+		session.weights = weights
+		positions := clamp_positions(max_seq, session.weights.cfg.context_length)
+
+		if device == .Cpu {
+			if !open_cpu_engine(session, positions, resources.threads) {
+				return session, false
+			}
+		} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority); vk_err != .None {
+			if device == .Vk {
+				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", model.lfm3_vk_error_string(vk_err))
+				return session, false
+			}
+			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU", model.lfm3_vk_error_string(vk_err))
+			if !open_cpu_engine(session, positions, resources.threads) {
+				return session, false
+			}
+		}
+	case .Qwen4:
+		// Perplexity scores every position through an all-rows logits buffer,
+		// and the Qwen4 drivers expose one row at a time, so reject the request
+		// before the 18 GiB model is touched.
+		if score_batch > 0 {
+			fmt.eprintfln("ternshift: perplexity is not supported for Qwen4 models yet")
 			return session, false
 		}
-		fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU", model.lfm3_vk_error_string(vk_err))
-		if !open_cpu_engine(session, positions, resources.threads) {
+		weights, weights_err := model.qwen4_weights_load(file, {mtp = .Skip})
+		if weights_err != .None {
+			fmt.eprintfln("ternshift: %s is not a usable Qwen4 file: %s", path, model.qwen4_error_string(weights_err))
 			return session, false
+		}
+		session.qwen4 = weights
+		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
+
+		if device == .Cpu {
+			if failure := open_qwen4_cpu_engine(session, positions, resources.threads); failure != "" {
+				fmt.eprintfln("ternshift: %s", failure)
+				return session, false
+			}
+		} else if failure := open_qwen4_vk_engine(session, positions, resources.threads, vk_profile); failure != "" {
+			if device == .Vk {
+				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", failure)
+				return session, false
+			}
+			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU for Qwen4", failure)
+			if fallback := open_qwen4_cpu_engine(session, positions, resources.threads); fallback != "" {
+				fmt.eprintfln("ternshift: %s", fallback)
+				return session, false
+			}
 		}
 	}
-	if vk_profile {
-		if _, on_gpu := session.engine.(^Lfm3_Vk_Engine); !on_gpu {
-			fmt.eprintfln("ternshift: --profile-vk needs the Vulkan backend; ignored on the CPU")
-		}
+	if vk_profile && !session_on_gpu(session) {
+		fmt.eprintfln("ternshift: --profile-vk needs the Vulkan backend; ignored on the CPU")
 	}
 
 	loaded, tokenizer_err := model.load_tokenizer(file)
@@ -187,6 +276,17 @@ open_session :: proc(
 	session.tokenizer = loaded
 	return session, true
 }
+
+// clamp_positions turns `max_seq` into a decode budget inside the model context.
+// Zero and negative values mean the whole context.
+@(private)
+clamp_positions :: proc(max_seq, context_length: int) -> int {
+	if max_seq <= 0 || max_seq > context_length {
+		return context_length
+	}
+	return max_seq
+}
+
 
 // open_cpu_engine allocates the host forward pass for a budget of `budget`
 // positions. The engine is attached to the session first, so a failure part way
@@ -263,6 +363,93 @@ open_vk_engine :: proc(
 	return .None
 }
 
+// open_qwen4_cpu_engine allocates the pure host Qwen4 forward pass for a budget
+// of `budget` positions. It returns an empty string on success; on failure every
+// part already allocated is released and the message names the stage.
+@(private)
+open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int) -> (failure: string) {
+	engine, allocation_err := new(Qwen4_Cpu_Engine)
+	if allocation_err != nil {
+		return fmt.tprintf("cannot allocate the Qwen4 CPU engine: %v", allocation_err)
+	}
+	state, state_err := model.qwen4_state_init(&session.qwen4, budget)
+	if state_err != .None {
+		free(engine)
+		return fmt.tprintf("cannot allocate the Qwen4 inference state: %s", model.qwen4_error_string(state_err))
+	}
+	engine.state = state
+
+	if scratch_err := cpu.scratch_init(&engine.scratch, state.hidden); scratch_err != nil {
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
+		return fmt.tprintf("cannot allocate the Qwen4 kernel workspace: %v", scratch_err)
+	}
+	if pool_err := tensor.thread_pool_init(&engine.pool, threads); pool_err != .None {
+		cpu.scratch_destroy(&engine.scratch)
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
+		return fmt.tprintf("cannot start %d threads: %v", threads, pool_err)
+	}
+	session.engine = engine
+	return ""
+}
+
+// open_qwen4_vk_engine uploads the dense trunk and the routed-expert slabs to a
+// Vulkan device and keeps the host side of the hybrid driver (state, kernel
+// workspace and pool) beside it. `profile` turns on the executor's wall-clock
+// stage counters. It returns an empty string on success; on failure every part
+// already acquired is released and the message names the stage, including the
+// Vulkan failure behind a generic executor error.
+@(private)
+open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, profile: bool) -> (failure: string) {
+	engine, allocation_err := new(Qwen4_Vk_Engine)
+	if allocation_err != nil {
+		return fmt.tprintf("cannot allocate the Qwen4 Vulkan engine: %v", allocation_err)
+	}
+	state, state_err := model.qwen4_state_init(&session.qwen4, budget)
+	if state_err != .None {
+		free(engine)
+		return fmt.tprintf("cannot allocate the Qwen4 inference state: %s", model.qwen4_error_string(state_err))
+	}
+	engine.state = state
+
+	if scratch_err := cpu.scratch_init(&engine.scratch, state.hidden); scratch_err != nil {
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
+		return fmt.tprintf("cannot allocate the Qwen4 kernel workspace: %v", scratch_err)
+	}
+	if pool_err := tensor.thread_pool_init(&engine.pool, threads); pool_err != .None {
+		cpu.scratch_destroy(&engine.scratch)
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
+		return fmt.tprintf("cannot start %d threads: %v", threads, pool_err)
+	}
+
+	exec_err := model.qwen4_vk_hybrid_init(
+		&engine.exec,
+		&session.qwen4,
+		model.Qwen4_Vk_Hybrid_Options {
+			cpu_threads = threads,
+			profile     = profile,
+		},
+	)
+	if exec_err != .None {
+		failure = model.qwen4_vk_hybrid_error_string(exec_err)
+		if exec_err == .Vulkan {
+			if vk_err := model.qwen4_vk_hybrid_last_vk_error(&engine.exec); vk_err != .None {
+				failure = fmt.tprintf("%s (%s)", failure, vk.vk_error_string(vk_err))
+			}
+		}
+		tensor.thread_pool_destroy(&engine.pool)
+		cpu.scratch_destroy(&engine.scratch)
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
+		return
+	}
+	session.engine = engine
+	return ""
+}
+
 // destroy_session releases every buffer of a session and frees the session
 // itself.
 destroy_session :: proc(session: ^Session) {
@@ -289,19 +476,43 @@ close_session :: proc(session: ^Session) {
 	case ^Lfm3_Vk_Engine:
 		model.lfm3_vk_destroy(&engine.exec)
 		free(engine)
+	case ^Qwen4_Cpu_Engine:
+		tensor.thread_pool_destroy(&engine.pool)
+		cpu.scratch_destroy(&engine.scratch)
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
+	case ^Qwen4_Vk_Engine:
+		model.qwen4_vk_hybrid_destroy(&engine.exec)
+		tensor.thread_pool_destroy(&engine.pool)
+		cpu.scratch_destroy(&engine.scratch)
+		model.qwen4_state_destroy(&engine.state)
+		free(engine)
 	}
 	session.engine = nil
-	model.lfm3_weights_destroy(&session.weights)
+	switch session.arch {
+	case .Qwen4:
+		model.qwen4_weights_destroy(&session.qwen4)
+	case .Lfm3:
+		model.lfm3_weights_destroy(&session.weights)
+	}
 	gguf.close(session.file)
 	session^ = {}
 }
 
+// session_on_gpu reports whether the session runs any stage on the Vulkan device.
+session_on_gpu :: proc(session: ^Session) -> bool {
+	switch engine in session.engine {
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+		return false
+	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine:
+		return true
+	}
+	return false
+}
+
 // session_device_name is the backend label reports print.
 session_device_name :: proc(session: ^Session) -> string {
-	if _, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
-		return "vk"
-	}
-	return "cpu"
+	return session_on_gpu(session) ? "vk" : "cpu"
 }
 
 // session_profile_name is the execution profile label reports print.
@@ -318,7 +529,9 @@ session_profile_name :: proc(session: ^Session) -> string {
 // session_prefill_chunk is the deepest prompt batch one submission may carry.
 // The CPU runs the full PREFILL_CHUNK; a balanced Vulkan run slices it so a
 // non-preemptible dispatch keeps the GPU free for the compositor. Performance
-// submits the full batch, which is what benchmarks measure.
+// submits the full batch, which is what benchmarks measure. The Qwen4 hybrid
+// driver steps one token per submission whatever the chunk is, and the chunk
+// stays whole so a prompt pays one output projection instead of one per token.
 session_prefill_chunk :: proc(session: ^Session) -> int {
 	if _, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
 		if session.gpu_submit_tokens > 0 {
@@ -336,6 +549,12 @@ session_reset :: proc(session: ^Session) {
 		model.lfm3_state_reset(&engine.state)
 	case ^Lfm3_Vk_Engine:
 		vk_check(model.lfm3_vk_reset(&engine.exec), "state reset")
+	case ^Qwen4_Cpu_Engine:
+		model.qwen4_state_reset(&engine.state)
+	case ^Qwen4_Vk_Engine:
+		// The host state is authoritative: a decode at position zero re-syncs the
+		// device caches from it, so resetting here is enough.
+		model.qwen4_state_reset(&engine.state)
 	}
 }
 
@@ -368,6 +587,29 @@ session_forward_tokens :: proc(
 		logits, err := model.lfm3_vk_forward_batch(&engine.exec, ids, start_pos, compute_last_logits)
 		vk_check(err, "prefill")
 		return logits
+	case ^Qwen4_Cpu_Engine:
+		return model.qwen4_forward_tokens(
+			&session.qwen4,
+			&engine.state,
+			&engine.scratch,
+			&engine.pool,
+			tokens,
+			start_pos,
+			compute_last_logits,
+		)
+	case ^Qwen4_Vk_Engine:
+		logits, err := model.qwen4_vk_hybrid_forward_tokens(
+			&session.qwen4,
+			&engine.state,
+			&engine.scratch,
+			&engine.pool,
+			&engine.exec,
+			tokens,
+			start_pos,
+			compute_last_logits,
+		)
+		qwen4_vk_check(err, "prefill")
+		return logits
 	}
 	return nil
 }
@@ -390,13 +632,37 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 		logits, err := model.lfm3_vk_forward_batch(&engine.exec, ids[:], position, true)
 		vk_check(err, "decode")
 		return logits
+	case ^Qwen4_Cpu_Engine:
+		return model.qwen4_forward_token(
+			&session.qwen4,
+			&engine.state,
+			&engine.scratch,
+			&engine.pool,
+			token,
+			position,
+			true,
+		)
+	case ^Qwen4_Vk_Engine:
+		logits, err := model.qwen4_vk_hybrid_forward_token(
+			&session.qwen4,
+			&engine.state,
+			&engine.scratch,
+			&engine.pool,
+			&engine.exec,
+			token,
+			position,
+			true,
+		)
+		qwen4_vk_check(err, "decode")
+		return logits
 	}
 	return nil
 }
 
 // session_greedy_token runs one token at `position` and returns the greedy choice
-// for the next one. The Vulkan path reduces the logits on the device and
-// downloads only the per-workgroup candidates.
+// for the next one. The LFM3 Vulkan path reduces the logits on the device and
+// downloads only the per-workgroup candidates; every other engine takes the
+// argmax of the returned logits.
 session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i32 {
 	if engine, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
 		index, err := model.lfm3_vk_forward_token_argmax(&engine.exec, u32(token), position)
@@ -452,6 +718,10 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 				offset += taken
 			}
 		}
+	case ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine:
+		// The Qwen4 drivers expose only the last token's logits; there is no
+		// all-rows scorer to materialize a scored window from.
+		fail("perplexity is not supported for Qwen4 models yet")
 	}
 }
 
@@ -459,21 +729,38 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 // them on clears the accumulated timings; turning them off keeps what was recorded
 // so it can still be printed. It does nothing on the CPU.
 session_profile_set :: proc(session: ^Session, enabled: bool) {
-	if engine, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
+	switch engine in session.engine {
+	case ^Lfm3_Vk_Engine:
 		if enabled {
 			model.lfm3_vk_profile_reset(&engine.exec)
 		}
 		model.lfm3_vk_profile_enable(&engine.exec, enabled)
+	case ^Qwen4_Vk_Engine:
+		if enabled {
+			model.qwen4_vk_hybrid_profile_reset(&engine.exec)
+		}
+		engine.exec.profile_enabled = enabled
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+		// The CPU has no device timings to toggle.
 	}
 }
 
 // session_print_profile writes the per-op GPU timing table to stderr. Times are
 // averaged over the forwards recorded since the last reset.
 session_print_profile :: proc(session: ^Session) {
-	engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
-	if !on_gpu {
-		return
+	switch engine in session.engine {
+	case ^Lfm3_Vk_Engine:
+		lfm3_print_profile(engine)
+	case ^Qwen4_Vk_Engine:
+		qwen4_print_profile(engine)
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+		// Timings need the Vulkan backend.
 	}
+}
+
+// lfm3_print_profile writes the LFM3 per-op table.
+@(private)
+lfm3_print_profile :: proc(engine: ^Lfm3_Vk_Engine) {
 	profile := &engine.exec.profile
 	if profile.forwards == 0 {
 		fmt.eprintfln("vk profile: no GPU timestamps were recorded (timestamp queries unavailable?)")
@@ -505,6 +792,79 @@ session_print_profile :: proc(session: ^Session) {
 			f64(profile.ns[op])/forwards/1e3,
 			share,
 		)
+	}
+}
+
+// qwen4_print_profile writes the Qwen4 hybrid stage table. Stages overlap (the
+// CPU expert tier runs beside the GPU submission), so the rows are wall-clock
+// spans, not a partition of the forward.
+@(private)
+qwen4_print_profile :: proc(engine: ^Qwen4_Vk_Engine) {
+	profile := model.qwen4_vk_hybrid_profile(&engine.exec)
+	if profile.forwards == 0 {
+		fmt.eprintfln("vk profile: no Qwen4 forwards were recorded since the last reset")
+		return
+	}
+	forwards := f64(profile.forwards)
+	fmt.eprintfln(
+		"vk profile: %d forwards, %.3f ms per forward",
+		profile.forwards,
+		f64(profile.total_ns)/forwards/1e6,
+	)
+	fmt.eprintfln("  %-14s %12s %14s", "stage", "total ms", "us/forward")
+	stages := [?]struct {
+		name: string,
+		ns:   u64,
+	}{
+		{"route", profile.route_ns},
+		{"upload", profile.upload_ns},
+		{"gpu experts", profile.gpu_experts_ns},
+		{"cpu experts", profile.cpu_experts_ns},
+		{"wait", profile.wait_ns},
+		{"combine", profile.combine_ns},
+		{"trunk", profile.trunk_ns},
+		{"moe", profile.moe_ns},
+		{"head", profile.head_ns},
+		{"logits", profile.logits_ns},
+	}
+	for stage in stages {
+		if stage.ns == 0 {
+			continue
+		}
+		fmt.eprintfln(
+			"  %-14s %12.3f %14.1f",
+			stage.name,
+			f64(stage.ns)/1e6,
+			f64(stage.ns)/forwards/1e3,
+		)
+	}
+	counters := model.qwen4_vk_hybrid_counters(&engine.exec)
+	fmt.eprintfln(
+		"  experts: %d gpu, %d cpu on the last step; %d uploads",
+		counters.last_gpu_experts,
+		counters.last_cpu_experts,
+		counters.uploads,
+	)
+}
+
+// session_vocab_size is the vocabulary width the sampler and the scoring
+// buffers of a command must size themselves to.
+session_vocab_size :: proc(session: ^Session) -> int {
+	switch session.arch {
+	case .Lfm3:
+		return session.weights.cfg.vocab_size
+	case .Qwen4:
+		return session.qwen4.cfg.vocab_size
+	}
+	return 0
+}
+
+// qwen4_vk_check turns a hybrid executor failure into a CLI failure with the
+// stage that hit it.
+@(private)
+qwen4_vk_check :: proc(err: model.Qwen4_Vk_Hybrid_Error, stage: string) {
+	if err != .None {
+		fail(fmt.tprintf("Qwen4 %s failed: %s", stage, model.qwen4_vk_hybrid_error_string(err)))
 	}
 }
 
@@ -627,4 +987,54 @@ file_stem :: proc(path: string) -> string {
 @(private)
 seconds_since :: proc(started: time.Tick) -> f64 {
 	return time.duration_seconds(time.tick_since(started))
+}
+
+@(test)
+model_arch_follows_the_gguf_architecture :: proc(t: ^testing.T) {
+	arch, ok := model_arch_from_architecture(model.LFM3_ARCHITECTURE)
+	testing.expect(t, ok, "lfm3 must be a known architecture")
+	testing.expect_value(t, arch, Model_Arch.Lfm3)
+
+	arch, ok = model_arch_from_architecture("qwen4")
+	testing.expect(t, ok, "qwen4 must be a known architecture")
+	testing.expect_value(t, arch, Model_Arch.Qwen4)
+
+	// The Qwen4 loader accepts the family prefix, so dispatch must too.
+	arch, ok = model_arch_from_architecture("qwen3next")
+	testing.expect(t, ok)
+	testing.expect_value(t, arch, Model_Arch.Qwen4)
+
+	_, ok = model_arch_from_architecture("llama")
+	testing.expect(t, !ok, "an unknown architecture must be rejected")
+}
+
+@(test)
+clamp_positions_keeps_the_budget_inside_the_context :: proc(t: ^testing.T) {
+	testing.expect_value(t, clamp_positions(0, 2048), 2048)
+	testing.expect_value(t, clamp_positions(-4, 2048), 2048)
+	testing.expect_value(t, clamp_positions(512, 2048), 512)
+	testing.expect_value(t, clamp_positions(4096, 2048), 2048)
+}
+
+@(test)
+qwen4_sessions_label_their_backend_and_vocabulary :: proc(t: ^testing.T) {
+	gpu := new(Qwen4_Vk_Engine)
+	defer free(gpu)
+	session := Session {
+		arch   = .Qwen4,
+		qwen4  = {cfg = {vocab_size = 248_320}},
+		engine = gpu,
+	}
+	testing.expect_value(t, session_device_name(&session), "vk")
+	testing.expect(t, session_on_gpu(&session))
+	testing.expect_value(t, session_vocab_size(&session), 248_320)
+	// The hybrid driver steps one token per submission, so prefill is never
+	// sliced below the chunk and a prompt pays one output projection.
+	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
+
+	cpu := new(Qwen4_Cpu_Engine)
+	defer free(cpu)
+	session.engine = cpu
+	testing.expect_value(t, session_device_name(&session), "cpu")
+	testing.expect(t, !session_on_gpu(&session))
 }
