@@ -1,0 +1,381 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched extension of qwen4_qsa_attn.comp (verified M=1) to T = 1..512
+// tokens in parallel: gl_WorkGroupID.y is the local token index t and the
+// absolute position is pos = pos_offset + t. Buffers are token-major:
+//   Query/Key/Value/Gate/Index_Query: [token][...]
+//   Pool_Scores:  [token][pool]            (stride = seq_len / kpool)
+//   Token_Mask:   [token][seq_len + pool]  (token cells, then pool flags)
+//   K/V_Cache:    [absolute position][...] (persistent across batches)
+//   Index_Keys:   [absolute position][idx_dim] raw keys (full sequence)
+//   Pool_Keys:    [pool][idx_dim] persistent mean-pooled indexer cache
+// seq_len is the total length including this batch (pos_offset + token_count
+// for a contiguous append). Token t attends causally to visible = pos + 1
+// tokens and pool_count_t = visible / kpool pools, exactly matching the
+// sequential M=1 shader / cpu.qwen4_qsa_* reference token by token.
+//
+// Operations: 0 full-attention Q/K RMSNorm + partial NEOX RoPE + KV append
+// at pos_offset + t; 1 indexer query preparation per token and mean-pool
+// K-cache construction for pools completed by this batch (workgroups with
+// gl_WorkGroupID.y != 0 and x >= idx_heads return immediately); 2 causal
+// rectified index scores per token; 3 exact top-pool token mask per token;
+// 4 sparse masked causal online-softmax GQA per token.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Query {
+	float values[];
+} query_data;
+layout(std430, binding = 1) readonly buffer Key {
+	float values[];
+} key_data;
+layout(std430, binding = 2) readonly buffer Value {
+	float values[];
+} value_data;
+layout(std430, binding = 3) readonly buffer Query_Norm {
+	float values[];
+} query_norm;
+layout(std430, binding = 4) readonly buffer Key_Norm {
+	float values[];
+} key_norm;
+layout(std430, binding = 5) buffer K_Cache {
+	float values[];
+} k_cache;
+layout(std430, binding = 6) buffer V_Cache {
+	float values[];
+} v_cache;
+layout(std430, binding = 7) buffer Index_Query {
+	float values[];
+} index_query;
+layout(std430, binding = 8) readonly buffer Index_Keys {
+	float values[];
+} index_keys;
+layout(std430, binding = 9) readonly buffer Index_Query_Norm {
+	float values[];
+} index_query_norm;
+layout(std430, binding = 10) readonly buffer Index_Key_Norm {
+	float values[];
+} index_key_norm;
+layout(std430, binding = 11) buffer Pool_Keys {
+	float values[];
+} pool_keys;
+layout(std430, binding = 12) buffer Pool_Scores {
+	float values[];
+} pool_scores;
+layout(std430, binding = 13) buffer Token_Mask {
+	uint values[];
+} token_mask;
+layout(std430, binding = 14) writeonly buffer Attention_Output {
+	float values[];
+} attention_output;
+layout(std430, binding = 15) readonly buffer Attention_Gate {
+	float values[];
+} attention_gate;
+
+layout(push_constant) uniform Params {
+	uint operation;
+	uint seq_len;
+	uint pos_offset;
+	uint token_count;
+	uint max_seq;
+	uint n_head;
+	uint n_head_kv;
+	uint head_dim;
+	uint idx_heads;
+	uint idx_dim;
+	uint kpool;
+	uint top_k;
+	uint pool_top_k;
+	uint n_rot;
+	float freq_base;
+	float eps;
+	float scale;
+} params;
+
+shared float row_values[256];
+const float qwen4_rope_frequency[32] = float[32](
+	1.0,
+	0.604296386,
+	0.365174115,
+	0.220673412,
+	0.133352146,
+	0.0805842206,
+	0.0486967526,
+	0.0294272713,
+	0.0177827943,
+	0.0107460786,
+	0.00649381615,
+	0.0039241896,
+	0.00237137382,
+	0.00143301254,
+	0.000865964335,
+	0.000523299095,
+	0.000316227757,
+	0.0001910953,
+	0.0001154782,
+	0.0000697830619,
+	0.0000421696495,
+	0.0000254829683,
+	0.000015399266,
+	0.0000093057206,
+	0.00000562341347,
+	0.00000339820826,
+	0.00000205352512,
+	0.00000124093776,
+	0.000000749894184,
+	0.00000045315835,
+	0.000000273841977,
+	0.000000165481708);
+
+void rotate_row(uint position, uint dim, uint n_rot) {
+	uint half_rot = n_rot >> 1u;
+	for (uint pair = gl_SubgroupInvocationID; pair < half_rot; pair += 64u) {
+		float frequency = params.freq_base == 10000000.0 && n_rot == 64u
+			? qwen4_rope_frequency[pair]
+			: pow(params.freq_base, -2.0 * float(pair) / float(n_rot));
+		float theta = float(position) * frequency;
+		double theta64 = double(theta);
+		double tau = 6.283185307179586lf;
+		double turns = floor(theta64 / tau + 0.5lf);
+		float reduced_theta = float(theta64 - turns * tau);
+		float c = cos(reduced_theta);
+		float s = sin(reduced_theta);
+		float x0 = row_values[pair];
+		float x1 = row_values[half_rot + pair];
+		row_values[pair] = x0 * c - x1 * s;
+		row_values[half_rot + pair] = x0 * s + x1 * c;
+	}
+	barrier();
+}
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint token = gl_WorkGroupID.y;
+	if (token >= params.token_count) {
+		return;
+	}
+	uint pos = params.pos_offset + token;
+	uint visible = pos + 1u;
+	uint kv_dim = params.n_head_kv * params.head_dim;
+	uint q_count = params.n_head * params.head_dim;
+	uint pool_count_total = params.seq_len / params.kpool;
+	uint pool_count_t = visible / params.kpool;
+
+	if (params.operation == 0u) {
+		uint slot = gl_WorkGroupID.x;
+		bool is_query = slot < params.n_head;
+		uint head = is_query ? slot : slot - params.n_head;
+		if (slot >= params.n_head + params.n_head_kv || pos >= params.max_seq) {
+			return;
+		}
+		uint dim = params.head_dim;
+		uint token_base = token * (is_query ? q_count : kv_dim);
+		uint base = token_base + head * dim;
+		float square_sum = 0.0;
+		for (uint d = lane; d < dim; d += 64u) {
+			float value = is_query ? query_data.values[base + d] : key_data.values[base + d];
+			square_sum = fma(value, value, square_sum);
+		}
+		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(dim) + params.eps);
+		for (uint d = lane; d < dim; d += 64u) {
+			float value = is_query ? query_data.values[base + d] : key_data.values[base + d];
+			float weight = is_query ? query_norm.values[d] : key_norm.values[d];
+			row_values[d] = value * inv_rms * weight;
+		}
+		barrier();
+		rotate_row(pos, dim, params.n_rot);
+		if (is_query) {
+			for (uint d = lane; d < dim; d += 64u) {
+				query_data.values[base + d] = row_values[d];
+			}
+			return;
+		}
+		uint cache_base = pos * kv_dim + head * dim;
+		for (uint d = lane; d < dim; d += 64u) {
+			k_cache.values[cache_base + d] = row_values[d];
+			v_cache.values[cache_base + d] = value_data.values[base + d];
+		}
+		return;
+	}
+
+	if (params.operation == 1u) {
+		uint work = gl_WorkGroupID.x;
+		if (work < params.idx_heads) {
+			uint base = token * params.idx_heads * params.idx_dim + work * params.idx_dim;
+			float square_sum = 0.0;
+			for (uint d = lane; d < params.idx_dim; d += 64u) {
+				float value = index_query.values[base + d];
+				square_sum = fma(value, value, square_sum);
+			}
+			float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.idx_dim) + params.eps);
+			for (uint d = lane; d < params.idx_dim; d += 64u) {
+				row_values[d] = index_query.values[base + d] * inv_rms * index_query_norm.values[d];
+			}
+			barrier();
+			rotate_row(pos, params.idx_dim, params.n_rot);
+			for (uint d = lane; d < params.idx_dim; d += 64u) {
+				index_query.values[base + d] = row_values[d];
+			}
+			return;
+		}
+
+		// Pool construction is token-independent: only the y == 0 row of
+		// workgroups rebuilds pools completed by this batch.
+		if (token != 0u) {
+			return;
+		}
+		uint first_pool = params.pos_offset / params.kpool;
+		uint complete_pools = (params.pos_offset + params.token_count) / params.kpool;
+		uint pool = first_pool + (work - params.idx_heads);
+		if (pool >= complete_pools) {
+			return;
+		}
+		uint raw_base = pool * params.kpool * params.idx_dim;
+		float square_sum = 0.0;
+		for (uint d = lane; d < params.idx_dim; d += 64u) {
+			float mean = 0.0;
+			for (uint member = 0u; member < params.kpool; ++member) {
+				mean += index_keys.values[raw_base + member * params.idx_dim + d];
+			}
+			mean /= float(params.kpool);
+			row_values[d] = mean;
+			square_sum = fma(mean, mean, square_sum);
+		}
+		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.idx_dim) + params.eps);
+		for (uint d = lane; d < params.idx_dim; d += 64u) {
+			row_values[d] *= inv_rms * index_key_norm.values[d];
+		}
+		barrier();
+		rotate_row(pool * params.kpool, params.idx_dim, params.n_rot);
+		uint out_base = pool * params.idx_dim;
+		for (uint d = lane; d < params.idx_dim; d += 64u) {
+			pool_keys.values[out_base + d] = row_values[d];
+		}
+		return;
+	}
+
+	if (params.operation == 2u) {
+		uint pool = gl_WorkGroupID.x;
+		if (pool >= pool_count_total) {
+			return;
+		}
+		uint score_index = token * pool_count_total + pool;
+		if (pool >= pool_count_t) {
+			if (lane == 0u) {
+				pool_scores.values[score_index] = -uintBitsToFloat(0x7f800000u);
+			}
+			return;
+		}
+		float score = 0.0;
+		uint key_base = pool * params.idx_dim;
+		uint query_token_base = token * params.idx_heads * params.idx_dim;
+		for (uint head = 0u; head < params.idx_heads; ++head) {
+			uint query_base = query_token_base + head * params.idx_dim;
+			float partial = 0.0;
+			for (uint d = lane; d < params.idx_dim; d += 64u) {
+				partial = fma(
+					index_query.values[query_base + d],
+					pool_keys.values[key_base + d],
+					partial);
+			}
+			score += max(subgroupAdd(partial) * inversesqrt(float(params.idx_dim)), 0.0);
+		}
+		if (lane == 0u) {
+			pool_scores.values[score_index] = score;
+		}
+		return;
+	}
+
+	if (params.operation == 3u) {
+		if (gl_WorkGroupID.x != 0u || lane != 0u) {
+			return;
+		}
+		uint mask_stride = params.seq_len + pool_count_total;
+		uint mask_base = token * mask_stride;
+		for (uint i = 0u; i < mask_stride; ++i) {
+			token_mask.values[mask_base + i] = 0u;
+		}
+		if (visible <= params.top_k) {
+			for (uint t = 0u; t < visible; ++t) {
+				token_mask.values[mask_base + t] = 1u;
+			}
+			return;
+		}
+		uint select_count = min(min(pool_count_t, params.pool_top_k), params.top_k / params.kpool);
+		for (uint selected = 0u; selected < select_count; ++selected) {
+			uint best_pool = pool_count_t;
+			float best_score = -uintBitsToFloat(0x7f800000u);
+			for (uint pool = 0u; pool < pool_count_t; ++pool) {
+				if (token_mask.values[mask_base + params.seq_len + pool] == 0u
+					&& pool_scores.values[token * pool_count_total + pool] > best_score) {
+					best_score = pool_scores.values[token * pool_count_total + pool];
+					best_pool = pool;
+				}
+			}
+			if (best_pool >= pool_count_t) {
+				break;
+			}
+			token_mask.values[mask_base + params.seq_len + best_pool] = 1u;
+			memoryBarrierBuffer();
+			uint first = best_pool * params.kpool;
+			for (uint member = 0u; member < params.kpool; ++member) {
+				uint t = first + member;
+				if (t < visible) {
+					token_mask.values[mask_base + t] = 1u;
+				}
+			}
+		}
+		for (uint t = pool_count_t * params.kpool; t < visible; ++t) {
+			token_mask.values[mask_base + t] = 1u;
+		}
+		return;
+	}
+
+	if (params.operation == 4u) {
+		uint head = gl_WorkGroupID.x;
+		if (head >= params.n_head || visible == 0u) {
+			return;
+		}
+		uint kv_head = head * params.n_head_kv / params.n_head;
+		uint cache_head_base = kv_head * params.head_dim;
+		uint query_base = token * q_count + head * params.head_dim;
+		uint mask_base = token * (params.seq_len + pool_count_total);
+		float q[4];
+		float accum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+		for (uint part = 0u; part < 4u; ++part) {
+			q[part] = query_data.values[query_base + lane + part * 64u];
+		}
+		float running_max = -uintBitsToFloat(0x7f800000u);
+		float running_sum = 0.0;
+		for (uint t = 0u; t < visible; ++t) {
+			if (token_mask.values[mask_base + t] == 0u) {
+				continue;
+			}
+			uint cache_base = t * kv_dim + cache_head_base;
+			float partial = 0.0;
+			for (uint part = 0u; part < 4u; ++part) {
+				uint d = lane + part * 64u;
+				partial = fma(q[part], k_cache.values[cache_base + d], partial);
+			}
+			float score = subgroupAdd(partial) * params.scale;
+			float next_max = max(running_max, score);
+			float correction = exp(running_max - next_max);
+			float weight = exp(score - next_max);
+			running_sum = running_sum * correction + weight;
+			for (uint part = 0u; part < 4u; ++part) {
+				uint d = lane + part * 64u;
+				accum[part] = accum[part] * correction + weight * v_cache.values[cache_base + d];
+			}
+			running_max = next_max;
+		}
+		float inv_sum = 1.0 / running_sum;
+		for (uint part = 0u; part < 4u; ++part) {
+			uint d = lane + part * 64u;
+			uint out_index = query_base + d;
+			float gate = 1.0 / (1.0 + exp(-attention_gate.values[out_index]));
+			attention_output.values[out_index] = accum[part] * inv_sum * gate;
+		}
+	}
+}
