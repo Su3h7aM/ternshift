@@ -1,0 +1,306 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Qwen4 Gated DeltaNet trunk step for a causal window of `M` tokens
+// (`M = 1..5`, `M = 1` is plain decode). One workgroup owns one Q/K head and its
+// grouped value heads and performs, in a single dispatch:
+//
+//   1. depthwise causal Conv1D (kernel 4) + SiLU + history shift over the
+//      Q, K and V projection channels; Z keeps its raw projection
+//   2. L2 normalization of Q/K and the per-token beta/decay gates
+//   3. the recurrent delta-rule update of `S[head_dim, head_dim]`
+//   4. per-head RMSNorm + sigmoid(Z) gating of the head output
+//
+// The point of the fusion is the state matrix: a lane owns one column of `S`,
+// stages it in shared memory once, walks all `M` tokens over it, and writes it
+// back once. A dispatch therefore costs one VRAM read and one VRAM write of `S`
+// no matter how many tokens it verifies, and the whole per-token schedule needs
+// a single workgroup barrier instead of the ~20 a per-operation pipeline pays on
+// RADV. With `snapshot_enabled` the pre-update state is copied out first so a
+// speculative MTP window can be rolled back.
+//
+// Every shared array is either broadcast across the wave (Q/K, read by index) or
+// owned per lane (V, Z, output columns and the state tile are written and read
+// by the same lane), which is why one barrier is enough. Q/K head `h` pairs with
+// value head `h % n_qk_heads`, matching the Qwen4exp checkpoint.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint WAVE_WIDTH = 64u;
+const uint HEAD_DIM = 128u;
+const uint TOKEN_LIMIT = 5u;
+const uint CONV_HISTORY = 3u;
+
+layout(std430, binding = 0) readonly buffer Conv_Input {
+	float values[];
+} conv_input;
+
+layout(std430, binding = 1) buffer Conv_State {
+	float values[];
+} conv_state;
+
+layout(std430, binding = 2) readonly buffer Conv_Weight {
+	float values[];
+} conv_weight;
+
+layout(std430, binding = 3) readonly buffer Beta_Alpha {
+	float values[];
+} beta_alpha;
+
+layout(std430, binding = 4) readonly buffer SSM_A {
+	float values[];
+} ssm_a;
+
+layout(std430, binding = 5) readonly buffer DT_Bias {
+	float values[];
+} dt_bias;
+
+layout(std430, binding = 6) buffer Recurrent_State {
+	float values[];
+} recurrent_state;
+
+layout(std430, binding = 7) readonly buffer Norm_Weight {
+	float values[];
+} norm_weight;
+
+layout(std430, binding = 8) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(std430, binding = 9) writeonly buffer Snapshot {
+	float values[];
+} snapshot;
+
+layout(push_constant) uniform Params {
+	uint n_qk_heads;
+	uint n_v_heads;
+	uint head_dim;
+	uint kernel_size;
+	uint n_tokens;
+	uint snapshot_enabled;
+	uint state_offset;
+	float eps;
+} params;
+
+// Q/K are broadcast within the wave; V, Z, the head output and the state tile
+// are lane-owned, so they need no barrier between phases.
+shared float q_buf[TOKEN_LIMIT * HEAD_DIM];
+shared float k_buf[TOKEN_LIMIT * HEAD_DIM];
+shared float v_buf[TOKEN_LIMIT * HEAD_DIM];
+shared float z_buf[TOKEN_LIMIT * HEAD_DIM];
+shared float out_buf[TOKEN_LIMIT * HEAD_DIM];
+shared float history[CONV_HISTORY * 2u * HEAD_DIM];
+shared float state_tile[HEAD_DIM * WAVE_WIDTH];
+
+float sigmoid(float x) {
+	return 1.0 / (1.0 + exp(-x));
+}
+
+float silu(float x) {
+	return x * sigmoid(x);
+}
+
+float softplus(float x) {
+	if (x > 20.0) {
+		return x;
+	}
+	if (x < -20.0) {
+		return exp(x);
+	}
+	return log(1.0 + exp(x));
+}
+
+void main() {
+	uint qk_head = gl_WorkGroupID.x;
+	uint lane = gl_SubgroupInvocationID;
+	uint dim = params.head_dim;
+	uint taps = params.kernel_size - 1u;
+	uint tokens = params.n_tokens;
+	if (qk_head >= params.n_qk_heads || dim != HEAD_DIM || params.kernel_size != 4u
+		|| tokens == 0u || tokens > TOKEN_LIMIT) {
+		return;
+	}
+
+	uint qk_width = params.n_qk_heads * dim;
+	uint v_width = params.n_v_heads * dim;
+	uint input_channels = 2u * qk_width + 2u * v_width;
+	// The convolution covers Q, K and V; Z keeps its raw projection.
+	uint conv_channels = 2u * qk_width + v_width;
+	uint group_size = params.n_v_heads / params.n_qk_heads;
+	uint q_base = qk_head * dim;
+	uint k_base = qk_width + q_base;
+	uint v_base = 2u * qk_width;
+	uint z_base = v_base + v_width;
+
+	// Q/K convolution over the whole window, with the L2 norm applied as each
+	// token's pair leaves the kernel.
+	for (uint slot = 0u; slot < 2u; ++slot) {
+		uint d = lane + slot * WAVE_WIDTH;
+		for (uint tap = 0u; tap < taps; ++tap) {
+			history[tap * 2u * HEAD_DIM + d] = conv_state.values[tap * conv_channels + q_base + d];
+			history[tap * 2u * HEAD_DIM + HEAD_DIM + d] =
+				conv_state.values[tap * conv_channels + k_base + d];
+		}
+	}
+	for (uint t = 0u; t < tokens; ++t) {
+		float q_value[2];
+		float k_value[2];
+		for (uint slot = 0u; slot < 2u; ++slot) {
+			uint d = lane + slot * WAVE_WIDTH;
+			uint q_channel = q_base + d;
+			uint k_channel = k_base + d;
+			uint q_history = q_channel - q_base;
+			uint k_history = HEAD_DIM + k_channel - k_base;
+			float q_acc = 0.0;
+			float k_acc = 0.0;
+			for (uint tap = 0u; tap < taps; ++tap) {
+				q_acc = fma(
+					history[tap * 2u * HEAD_DIM + q_history],
+					conv_weight.values[q_channel * params.kernel_size + tap],
+					q_acc);
+				k_acc = fma(
+					history[tap * 2u * HEAD_DIM + k_history],
+					conv_weight.values[k_channel * params.kernel_size + tap],
+					k_acc);
+			}
+			float q_new = conv_input.values[t * input_channels + q_channel];
+			float k_new = conv_input.values[t * input_channels + k_channel];
+			q_acc = fma(q_new, conv_weight.values[q_channel * params.kernel_size + taps], q_acc);
+			k_acc = fma(k_new, conv_weight.values[k_channel * params.kernel_size + taps], k_acc);
+			q_value[slot] = silu(q_acc);
+			k_value[slot] = silu(k_acc);
+			for (uint tap = 0u; tap + 1u < taps; ++tap) {
+				history[tap * 2u * HEAD_DIM + q_history] =
+					history[(tap + 1u) * 2u * HEAD_DIM + q_history];
+				history[tap * 2u * HEAD_DIM + k_history] =
+					history[(tap + 1u) * 2u * HEAD_DIM + k_history];
+			}
+			history[(taps - 1u) * 2u * HEAD_DIM + q_history] = q_new;
+			history[(taps - 1u) * 2u * HEAD_DIM + k_history] = k_new;
+		}
+		float q_square = q_value[0] * q_value[0] + q_value[1] * q_value[1];
+		float k_square = k_value[0] * k_value[0] + k_value[1] * k_value[1];
+		float q_scale = inversesqrt(subgroupAdd(q_square) + params.eps);
+		float k_scale = inversesqrt(subgroupAdd(k_square) + params.eps);
+		for (uint slot = 0u; slot < 2u; ++slot) {
+			uint d = lane + slot * WAVE_WIDTH;
+			q_buf[t * HEAD_DIM + d] = q_value[slot] * q_scale;
+			k_buf[t * HEAD_DIM + d] = k_value[slot] * k_scale;
+		}
+	}
+	for (uint slot = 0u; slot < 2u; ++slot) {
+		uint d = lane + slot * WAVE_WIDTH;
+		for (uint tap = 0u; tap < taps; ++tap) {
+			conv_state.values[tap * conv_channels + q_base + d] =
+				history[tap * 2u * HEAD_DIM + d];
+			conv_state.values[tap * conv_channels + k_base + d] =
+				history[tap * 2u * HEAD_DIM + HEAD_DIM + d];
+		}
+	}
+
+	// The only barrier: the state pass below reads Q/K broadcast from every lane.
+	barrier();
+
+	for (uint group_head = 0u; group_head < group_size; ++group_head) {
+		// Value head `h` pairs with Q/K head `h % n_qk_heads`.
+		uint value_head = qk_head + group_head * params.n_qk_heads;
+		uint v_channel_base = v_base + value_head * dim;
+		uint z_channel_base = z_base + value_head * dim;
+		for (uint slot = 0u; slot < 2u; ++slot) {
+			uint d = lane + slot * WAVE_WIDTH;
+			for (uint tap = 0u; tap < taps; ++tap) {
+				history[tap * 2u * HEAD_DIM + d] =
+					conv_state.values[tap * conv_channels + v_channel_base + d];
+			}
+		}
+		for (uint t = 0u; t < tokens; ++t) {
+			for (uint slot = 0u; slot < 2u; ++slot) {
+				uint d = lane + slot * WAVE_WIDTH;
+				uint v_channel = v_channel_base + d;
+				float acc = 0.0;
+				for (uint tap = 0u; tap < taps; ++tap) {
+					acc = fma(
+						history[tap * 2u * HEAD_DIM + d],
+						conv_weight.values[v_channel * params.kernel_size + tap],
+						acc);
+				}
+				float raw = conv_input.values[t * input_channels + v_channel];
+				acc = fma(raw, conv_weight.values[v_channel * params.kernel_size + taps], acc);
+				v_buf[t * HEAD_DIM + d] = silu(acc);
+				// The output gate is not convolved.
+				z_buf[t * HEAD_DIM + d] =
+					conv_input.values[t * input_channels + z_channel_base + d];
+				for (uint tap = 0u; tap + 1u < taps; ++tap) {
+					history[tap * 2u * HEAD_DIM + d] =
+						history[(tap + 1u) * 2u * HEAD_DIM + d];
+				}
+				history[(taps - 1u) * 2u * HEAD_DIM + d] = raw;
+			}
+		}
+		for (uint slot = 0u; slot < 2u; ++slot) {
+			uint d = lane + slot * WAVE_WIDTH;
+			for (uint tap = 0u; tap < taps; ++tap) {
+				conv_state.values[tap * conv_channels + v_channel_base + d] =
+					history[tap * 2u * HEAD_DIM + d];
+			}
+		}
+
+		// Lane `lane` owns column `half * WAVE_WIDTH + lane`, staged in shared
+		// memory across all `tokens`, so `S` is read and written once.
+		uint head_base = params.state_offset + value_head * dim * dim;
+		for (uint column_half = 0u; column_half < 2u; ++column_half) {
+			uint column = column_half * WAVE_WIDTH + lane;
+			for (uint i = 0u; i < HEAD_DIM; ++i) {
+				uint index = head_base + i * dim + column;
+				float value = recurrent_state.values[index];
+				state_tile[i * WAVE_WIDTH + lane] = value;
+				if (params.snapshot_enabled != 0u) {
+					snapshot.values[index] = value;
+				}
+			}
+			for (uint t = 0u; t < tokens; ++t) {
+				uint gate_index = t * 2u * params.n_v_heads + value_head;
+				float beta = sigmoid(beta_alpha.values[gate_index]);
+				float decay = exp(ssm_a.values[value_head] * softplus(
+					beta_alpha.values[gate_index + params.n_v_heads] + dt_bias.values[value_head]));
+				float prediction = 0.0;
+				for (uint i = 0u; i < HEAD_DIM; ++i) {
+					prediction = fma(
+						state_tile[i * WAVE_WIDTH + lane] * decay,
+						k_buf[t * HEAD_DIM + i],
+						prediction);
+				}
+				float delta = (v_buf[t * HEAD_DIM + column] - prediction) * beta;
+				float value = 0.0;
+				for (uint i = 0u; i < HEAD_DIM; ++i) {
+					float updated = fma(
+						k_buf[t * HEAD_DIM + i],
+						delta,
+						state_tile[i * WAVE_WIDTH + lane] * decay);
+					state_tile[i * WAVE_WIDTH + lane] = updated;
+					value = fma(updated, q_buf[t * HEAD_DIM + i], value);
+				}
+				out_buf[t * HEAD_DIM + column] = value * inversesqrt(float(HEAD_DIM));
+			}
+			for (uint i = 0u; i < HEAD_DIM; ++i) {
+				recurrent_state.values[head_base + i * dim + column] =
+					state_tile[i * WAVE_WIDTH + lane];
+			}
+		}
+
+		for (uint t = 0u; t < tokens; ++t) {
+			float square = 0.0;
+			for (uint slot = 0u; slot < 2u; ++slot) {
+				uint d = lane + slot * WAVE_WIDTH;
+				square = fma(out_buf[t * HEAD_DIM + d], out_buf[t * HEAD_DIM + d], square);
+			}
+			float inv_rms = inversesqrt(subgroupAdd(square) / float(HEAD_DIM) + params.eps);
+			for (uint slot = 0u; slot < 2u; ++slot) {
+				uint d = lane + slot * WAVE_WIDTH;
+				uint out_index = t * params.n_v_heads * dim + value_head * dim + d;
+				output_data.values[out_index] = out_buf[t * HEAD_DIM + d] * inv_rms
+					* norm_weight.values[d] * sigmoid(z_buf[t * HEAD_DIM + d]);
+			}
+		}
+	}
+}
