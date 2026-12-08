@@ -145,7 +145,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile-vk"})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", "profile-vk"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -157,8 +157,9 @@ command_dump_logits :: proc(args: []string) {
 	if out_path == "" {
 		fail("dump-logits needs --out")
 	}
-	threads := option_int(&options, "threads", 8)
+	threads := option_int(&options, "threads", 0)
 	device := option_device(&options)
+	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
 
 	ids := parse_token_ids(token_text)
@@ -167,7 +168,7 @@ command_dump_logits :: proc(args: []string) {
 		fail("--tokens needs at least one id")
 	}
 
-	session, opened := open_session(path, len(ids), threads, device, profile)
+	session, opened := open_session(path, len(ids), threads, device, exec_profile, profile)
 	if !opened {
 		os.exit(1)
 	}
@@ -211,6 +212,7 @@ command_run :: proc(args: []string) {
 			"threads",
 			"ctx",
 			"device",
+			"profile",
 			"profile-vk",
 		},
 	)
@@ -222,9 +224,10 @@ command_run :: proc(args: []string) {
 		fail("run needs --prompt")
 	}
 	max_tokens := option_int(&options, "max-tokens", 64)
-	threads := option_int(&options, "threads", 8)
+	threads := option_int(&options, "threads", 0)
 	ctx := option_int(&options, "ctx", DEFAULT_CTX)
 	device := option_device(&options)
+	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
 	if max_tokens < 0 {
 		fail("--max-tokens must not be negative")
@@ -242,7 +245,7 @@ command_run :: proc(args: []string) {
 		seed           = option_u64(&options, "seed", 1),
 	}
 
-	session, opened := open_session(path, ctx, threads, device, profile)
+	session, opened := open_session(path, ctx, threads, device, exec_profile, profile)
 	if !opened {
 		os.exit(1)
 	}
@@ -320,14 +323,17 @@ command_run :: proc(args: []string) {
 	)
 }
 
-// prefill_tokens feeds `tokens` through the model in batches of at most
-// PREFILL_CHUNK, so a long prompt never asks for more activation rows than the
-// engine was sized for. Logits are only computed for the final token.
+// prefill_tokens feeds `tokens` through the model in batches of at most the
+// session's prefill chunk, so a long prompt never asks for more activation rows
+// than the engine was sized for and a balanced run never holds the GPU for more
+// than a few milliseconds in one submission. Logits are only computed for the
+// final token.
 @(private)
 prefill_tokens :: proc(session: ^Session, tokens: []i32, start_pos: int) -> (logits: []f32) {
 	position := start_pos
+	chunk := session_prefill_chunk(session)
 	for position < start_pos + len(tokens) {
-		taken := min(PREFILL_CHUNK, start_pos + len(tokens) - position)
+		taken := min(chunk, start_pos + len(tokens) - position)
 		last := position + taken == start_pos + len(tokens)
 		logits = session_forward_tokens(session, tokens[position - start_pos:][:taken], position, last)
 		position += taken

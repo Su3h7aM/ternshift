@@ -11,6 +11,21 @@
 //   - `lfm3_state.odin`: `LFM3_State`, the KV caches, ShortConv histories and
 //     activation scratch sized once for a maximum sequence length, plus the
 //     cache and history helpers a forward pass uses.
+//   - `os_profile_linux.odin`: `Execution_Profile`, a Linux host snapshot and
+//     the resource policy below.
+//
+// Execution profiles
+// `Balanced` (the default) and `Performance` both use every physical CPU core.
+// They differ only in how the run cooperates with the rest of the machine.
+// Balanced asks the kernel for SCHED_BATCH at nice +5 and best-effort I/O at the
+// lowest level, requests a low Vulkan queue priority when the driver supports
+// it, and slices long prefill submissions so a non-preemptible Polaris dispatch
+// never holds the compositor off for more than a few milliseconds. Performance
+// leaves CPU and I/O priority at the default and submits a prefill batch whole.
+// VRAM is sized from the free VRAM sysfs reports minus a profile margin and is
+// never budgeted above `VRAM_BUDGET_CEILING_BYTES`; RAM is sized from
+// `MemAvailable` minus a profile margin. Neither profile reserves a fixed
+// fraction of the machine, so an idle host runs at full speed in both.
 //
 // Ownership
 // `lfm3_weights_load` borrows an open `gguf.File` and every `Tensor_View` keeps

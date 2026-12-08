@@ -24,13 +24,14 @@ import "core:strings"
 import "core:time"
 import "vendor:vulkan"
 import cpu "./cpu"
+import model "./model"
 import quant "./quant"
 import tensor "./tensor"
 import vk "./vk"
 
 // Options cmd_quant_bench accepts. `--json` is a bare flag handled separately,
 // so it is not a `--key value` option here.
-QUANT_BENCH_OPTIONS := []string{"device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows"}
+QUANT_BENCH_OPTIONS := []string{"device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows", "profile"}
 
 // GPU dispatch geometry, mirroring the GEMV/GEMM shaders and the planners in
 // src/model/lfm3_vk.odin and src/vk.
@@ -1667,15 +1668,21 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	defer options_destroy(&options)
 
 	device := option_device(&options)
-	threads := option_int(&options, "threads", 8)
+	exec_profile := option_profile(&options)
+	threads := option_int(&options, "threads", 0)
 	iters := option_int(&options, "iters", 20)
 	dense_rows := option_int(&options, "shape-rows", 4096)
 	cols := option_int(&options, "shape-cols", 2048)
 	expert_rows := option_int(&options, "expert-rows", 512)
 
-	if threads < 1 {
-		fail("--threads must be at least 1")
+	if threads < 0 {
+		fail("--threads must not be negative")
 	}
+	if threads == 0 {
+		budget := model.os_profile_compute_budget(exec_profile, model.linux_resource_snapshot_probe())
+		threads = budget.threads
+	}
+	_ = model.os_profile_apply_scheduling(exec_profile)
 	if iters < 1 {
 		fail("--iters must be at least 1")
 	}

@@ -35,6 +35,20 @@ option_device :: proc(options: ^Options) -> Device {
 	fail(fmt.tprintf("option --device needs auto, vk or cpu, got %q", value))
 }
 
+// option_profile reads --profile. `balanced` is the default: the run cooperates
+// with the compositor and other applications. `performance` takes the machine and
+// is what every benchmark uses.
+option_profile :: proc(options: ^Options) -> model.Execution_Profile {
+	value := option_string(options, "profile", "balanced")
+	switch value {
+	case "balanced":
+		return .Balanced
+	case "performance":
+		return .Performance
+	}
+	fail(fmt.tprintf("option --profile needs balanced or performance, got %q", value))
+}
+
 // Lfm3_Cpu_Engine is the host forward pass: KV caches and convolution histories,
 // the quantized activation workspace and the worker pool.
 Lfm3_Cpu_Engine :: struct {
@@ -68,15 +82,21 @@ Engine :: union {
 // it does not need the mapping afterwards, but the weights stay loaded for the
 // config and the tokenizer.
 Session :: struct {
-	file:      ^gguf.File,
-	weights:   model.LFM3_Weights,
-	tokenizer: tokenizer.Tokenizer,
-	engine:    Engine,
+	file:              ^gguf.File,
+	weights:           model.LFM3_Weights,
+	tokenizer:         tokenizer.Tokenizer,
+	engine:            Engine,
+	exec_profile:      model.Execution_Profile,
+	cpu_threads:       int,
+	gpu_submit_tokens: int,
 }
 
 // open_session loads `path` and sizes the decode budget to `max_seq` positions
-// (clamped to the model context) with `threads` CPU worker threads. `device`
-// picks the backend, and `profile` turns on GPU timestamps for the Vulkan one.
+// (clamped to the model context) with `threads` CPU worker threads; zero means
+// the execution profile's thread count (all physical cores). `device` picks the
+// backend and `exec_profile` selects the Balanced/Performance policy, which also
+// decides the Vulkan queue priority and prefill submission slicing. `vk_profile`
+// turns on GPU timestamps for the Vulkan backend.
 // `score_batch` (0 by default) sizes the Vulkan all-rows logits scorer that
 // `session_forward_all_logits` needs; perplexity passes its scored-token count
 // and every other command leaves it at zero so no scorer memory is allocated.
@@ -89,7 +109,8 @@ open_session :: proc(
 	max_seq: int,
 	threads: int,
 	device: Device,
-	profile: bool,
+	exec_profile: model.Execution_Profile,
+	vk_profile: bool,
 	score_batch: int = 0,
 ) -> (
 	session: ^Session,
@@ -106,6 +127,18 @@ open_session :: proc(
 		session = nil
 	}
 
+	resources := model.os_profile_compute_budget(
+		exec_profile,
+		model.linux_resource_snapshot_probe(),
+		explicit_threads = threads,
+	)
+	// The CPU and I/O policy acts on the calling thread, so apply it before any
+	// worker starts and the pool inherits it.
+	_ = model.os_profile_apply_scheduling(exec_profile)
+	session.exec_profile = exec_profile
+	session.cpu_threads = resources.threads
+	session.gpu_submit_tokens = resources.gpu.submit_slice_tokens
+
 	file, open_err := gguf.open(path, .Auto)
 	if open_err != .None {
 		fmt.eprintfln("ternshift: cannot open %s: %v", path, open_err)
@@ -121,26 +154,26 @@ open_session :: proc(
 	session.weights = weights
 
 	cfg := &session.weights.cfg
-	budget := max_seq
-	if budget <= 0 || budget > cfg.context_length {
-		budget = cfg.context_length
+	positions := max_seq
+	if positions <= 0 || positions > cfg.context_length {
+		positions = cfg.context_length
 	}
 
 	if device == .Cpu {
-		if !open_cpu_engine(session, budget, threads) {
+		if !open_cpu_engine(session, positions, resources.threads) {
 			return session, false
 		}
-	} else if vk_err := open_vk_engine(session, budget, profile, score_batch); vk_err != .None {
+	} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority); vk_err != .None {
 		if device == .Vk {
 			fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", model.lfm3_vk_error_string(vk_err))
 			return session, false
 		}
 		fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU", model.lfm3_vk_error_string(vk_err))
-		if !open_cpu_engine(session, budget, threads) {
+		if !open_cpu_engine(session, positions, resources.threads) {
 			return session, false
 		}
 	}
-	if profile {
+	if vk_profile {
 		if _, on_gpu := session.engine.(^Lfm3_Vk_Engine); !on_gpu {
 			fmt.eprintfln("ternshift: --profile-vk needs the Vulkan backend; ignored on the CPU")
 		}
@@ -196,10 +229,17 @@ open_cpu_engine :: proc(session: ^Session, budget, threads: int) -> bool {
 // open_vk_engine uploads the model to a Vulkan device sized for `budget`
 // positions. `score_batch` enables the all-rows scorer used by perplexity; the
 // prefill depth is lifted to at least `score_batch` so a scored batch is never
-// clamped below what the caller asked for. On failure nothing is attached to
-// the session, and the caller decides whether to fall back.
+// clamped below what the caller asked for. `low_priority` asks the driver for a
+// low queue priority. On failure nothing is attached to the session, and the
+// caller decides whether to fall back.
 @(private)
-open_vk_engine :: proc(session: ^Session, budget: int, profile: bool, score_batch: int) -> model.LFM3_Vk_Error {
+open_vk_engine :: proc(
+	session: ^Session,
+	budget: int,
+	profile: bool,
+	score_batch: int,
+	low_priority: bool,
+) -> model.LFM3_Vk_Error {
 	engine, allocation_err := new(Lfm3_Vk_Engine)
 	if allocation_err != nil {
 		return .Out_Of_Memory
@@ -208,10 +248,11 @@ open_vk_engine :: proc(session: ^Session, budget: int, profile: bool, score_batc
 		&engine.exec,
 		&session.weights,
 		model.LFM3_Vk_Options{
-			max_seq     = budget,
-			max_batch   = max(model.LFM3_VK_MAX_BATCH, score_batch),
-			profile     = profile,
-			score_batch = score_batch,
+			max_seq      = budget,
+			max_batch    = max(model.LFM3_VK_MAX_BATCH, score_batch),
+			profile      = profile,
+			low_priority = low_priority,
+			score_batch  = score_batch,
 		},
 	)
 	if err != .None {
@@ -261,6 +302,30 @@ session_device_name :: proc(session: ^Session) -> string {
 		return "vk"
 	}
 	return "cpu"
+}
+
+// session_profile_name is the execution profile label reports print.
+session_profile_name :: proc(session: ^Session) -> string {
+	switch session.exec_profile {
+	case .Balanced:
+		return "balanced"
+	case .Performance:
+		return "performance"
+	}
+	return "balanced"
+}
+
+// session_prefill_chunk is the deepest prompt batch one submission may carry.
+// The CPU runs the full PREFILL_CHUNK; a balanced Vulkan run slices it so a
+// non-preemptible dispatch keeps the GPU free for the compositor. Performance
+// submits the full batch, which is what benchmarks measure.
+session_prefill_chunk :: proc(session: ^Session) -> int {
+	if _, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
+		if session.gpu_submit_tokens > 0 {
+			return min(session.gpu_submit_tokens, PREFILL_CHUNK)
+		}
+	}
+	return PREFILL_CHUNK
 }
 
 // session_reset clears every cache and history so the engine can serve a fresh

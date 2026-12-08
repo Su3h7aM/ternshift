@@ -26,54 +26,129 @@ os_test_rx580_host :: proc() -> Linux_Resource_Snapshot {
 }
 
 @(test)
-os_profile_defaults_to_desktop :: proc(t: ^testing.T) {
-	testing.expect_value(t, Execution_Profile(0), Execution_Profile.Desktop)
-	testing.expect_value(t, Resource_Budget{}.profile, Execution_Profile.Desktop)
+os_profile_defaults_to_balanced :: proc(t: ^testing.T) {
+	testing.expect_value(t, Execution_Profile(0), Execution_Profile.Balanced)
+	testing.expect_value(t, Resource_Budget{}.profile, Execution_Profile.Balanced)
 }
 
 @(test)
-os_profile_desktop_budget_leaves_headroom_on_rx580 :: proc(t: ^testing.T) {
-	budget := os_profile_compute_budget(.Desktop, os_test_rx580_host())
-	testing.expect_value(t, budget.profile, Execution_Profile.Desktop)
-	testing.expect_value(t, budget.threads, 6)
-	testing.expect_value(t, budget.vram_budget_bytes, u64(4600) * OS_TEST_MIB)
-	testing.expect_value(t, budget.ram_budget_bytes, u64(16) * OS_TEST_GIB)
-	testing.expect(t, budget.apply_batch_scheduling, "desktop runs must request batch scheduling")
-}
-
-@(test)
-os_profile_server_budget_uses_the_whole_rx580 :: proc(t: ^testing.T) {
-	budget := os_profile_compute_budget(.Server, os_test_rx580_host())
-	testing.expect_value(t, budget.profile, Execution_Profile.Server)
+os_profile_balanced_budget_cooperates_on_rx580 :: proc(t: ^testing.T) {
+	snap := os_test_rx580_host()
+	snap.vram_used_bytes = u64(2) * OS_TEST_GIB
+	budget := os_profile_compute_budget(.Balanced, snap)
+	testing.expect_value(t, budget.profile, Execution_Profile.Balanced)
 	testing.expect_value(t, budget.threads, 8)
-	testing.expect_value(t, budget.vram_budget_bytes, u64(8192 - 768) * OS_TEST_MIB)
+	testing.expect_value(t, budget.vram_budget_bytes, u64(5) * OS_TEST_GIB)
 	testing.expect_value(t, budget.ram_budget_bytes, u64(17) * OS_TEST_GIB)
-	testing.expect(t, !budget.apply_batch_scheduling, "server runs must not request batch scheduling")
+	testing.expect_value(t, budget.schedule.nice_delta, BALANCED_NICE_DELTA)
+	testing.expect(t, budget.schedule.batch, "balanced runs must request batch scheduling")
+	testing.expect_value(t, budget.schedule.ioprio_class, LINUX_IOPRIO_CLASS_BE)
+	testing.expect_value(t, budget.schedule.ioprio_level, BALANCED_IOPRIO_LEVEL)
+	testing.expect(t, budget.gpu.low_priority, "balanced runs must ask for a low queue priority")
+	testing.expect_value(t, budget.gpu.submit_slice_tokens, BALANCED_GPU_SUBMIT_TOKENS)
 }
 
 @(test)
-os_profile_desktop_vram_shrinks_to_keep_compositor_headroom :: proc(t: ^testing.T) {
+os_profile_performance_budget_uses_the_whole_rx580 :: proc(t: ^testing.T) {
+	budget := os_profile_compute_budget(.Performance, os_test_rx580_host())
+	testing.expect_value(t, budget.profile, Execution_Profile.Performance)
+	testing.expect_value(t, budget.threads, 8)
+	// Free VRAM is 8 GiB; the 768 MiB margin fits, but the 7 GiB ceiling binds.
+	testing.expect_value(t, budget.vram_budget_bytes, u64(7) * OS_TEST_GIB)
+	testing.expect_value(t, budget.ram_budget_bytes, u64(17) * OS_TEST_GIB + OS_TEST_GIB / 2)
+	testing.expect_value(t, budget.schedule, Scheduling_Hints{})
+	testing.expect_value(t, budget.gpu, Gpu_Hints{})
+}
+
+@(test)
+os_profile_performance_keeps_a_tighter_vram_margin :: proc(t: ^testing.T) {
+	snap := os_test_rx580_host()
+	snap.vram_total_bytes = u64(6) * OS_TEST_GIB
+	snap.vram_used_bytes = u64(1) * OS_TEST_GIB
+	balanced := os_profile_compute_budget(.Balanced, snap)
+	performance := os_profile_compute_budget(.Performance, snap)
+	testing.expect_value(t, balanced.vram_budget_bytes, u64(4) * OS_TEST_GIB)
+	testing.expect_value(
+		t,
+		performance.vram_budget_bytes,
+		u64(5) * OS_TEST_GIB - u64(768) * OS_TEST_MIB,
+	)
+	testing.expect(
+		t,
+		performance.vram_budget_bytes > balanced.vram_budget_bytes,
+		"performance must claim more of the same free VRAM",
+	)
+}
+
+@(test)
+os_profile_vram_budget_never_crosses_the_ceiling :: proc(t: ^testing.T) {
+	snap := Linux_Resource_Snapshot {
+		mem_available_bytes = u64(24) * OS_TEST_GIB,
+		vram_total_bytes    = u64(12) * OS_TEST_GIB,
+		physical_cores      = 8,
+		logical_cores       = 16,
+	}
+	for profile in Execution_Profile {
+		budget := os_profile_compute_budget(profile, snap)
+		testing.expect_value(t, budget.vram_budget_bytes, VRAM_BUDGET_CEILING_BYTES)
+	}
+}
+
+@(test)
+os_profile_balanced_vram_shrinks_with_live_use :: proc(t: ^testing.T) {
 	snap := os_test_rx580_host()
 	snap.vram_used_bytes = u64(6) * OS_TEST_GIB
-	budget := os_profile_compute_budget(.Desktop, snap)
-	testing.expect_value(t, budget.vram_budget_bytes, u64(256) * OS_TEST_MIB)
+	budget := os_profile_compute_budget(.Balanced, snap)
+	testing.expect_value(t, budget.vram_budget_bytes, u64(1) * OS_TEST_GIB)
 
 	snap.vram_used_bytes = u64(8) * OS_TEST_GIB
-	budget = os_profile_compute_budget(.Desktop, snap)
+	budget = os_profile_compute_budget(.Balanced, snap)
 	testing.expect_value(t, budget.vram_budget_bytes, u64(0))
 }
 
 @(test)
-os_profile_desktop_thread_count_follows_core_topology :: proc(t: ^testing.T) {
-	smt_4c8t := Linux_Resource_Snapshot{physical_cores = 4, logical_cores = 8}
-	testing.expect_value(t, os_profile_compute_budget(.Desktop, smt_4c8t).threads, 2)
+os_profile_thread_count_is_physical_cores_in_both_profiles :: proc(t: ^testing.T) {
+	smt_4c8t := Linux_Resource_Snapshot {
+		physical_cores = 4,
+		logical_cores  = 8,
+	}
+	testing.expect_value(t, os_profile_compute_budget(.Balanced, smt_4c8t).threads, 4)
+	testing.expect_value(t, os_profile_compute_budget(.Performance, smt_4c8t).threads, 4)
 
-	no_smt_4c := Linux_Resource_Snapshot{physical_cores = 4, logical_cores = 4}
-	testing.expect_value(t, os_profile_compute_budget(.Desktop, no_smt_4c).threads, 2)
+	no_smt_4c := Linux_Resource_Snapshot {
+		physical_cores = 4,
+		logical_cores  = 4,
+	}
+	testing.expect_value(t, os_profile_compute_budget(.Balanced, no_smt_4c).threads, 4)
+	testing.expect_value(t, os_profile_compute_budget(.Performance, no_smt_4c).threads, 4)
 
-	single := Linux_Resource_Snapshot{physical_cores = 1, logical_cores = 1}
-	testing.expect_value(t, os_profile_compute_budget(.Desktop, single).threads, 1)
-	testing.expect_value(t, os_profile_compute_budget(.Server, single).threads, 1)
+	single := Linux_Resource_Snapshot {
+		physical_cores = 1,
+		logical_cores  = 1,
+	}
+	testing.expect_value(t, os_profile_compute_budget(.Balanced, single).threads, 1)
+	testing.expect_value(t, os_profile_compute_budget(.Performance, single).threads, 1)
+}
+
+@(test)
+os_profile_balanced_is_os_cooperative :: proc(t: ^testing.T) {
+	balanced := os_profile_scheduling_hints(.Balanced)
+	testing.expect_value(t, balanced.nice_delta, BALANCED_NICE_DELTA)
+	testing.expect(t, balanced.batch, "balanced must ask for SCHED_BATCH")
+	testing.expect_value(t, balanced.ioprio_class, LINUX_IOPRIO_CLASS_BE)
+	testing.expect_value(t, balanced.ioprio_level, BALANCED_IOPRIO_LEVEL)
+
+	performance := os_profile_scheduling_hints(.Performance)
+	testing.expect_value(t, performance, Scheduling_Hints{})
+
+	gpu_balanced := os_profile_gpu_hints(.Balanced)
+	testing.expect(t, gpu_balanced.low_priority, "balanced must ask for a low GPU queue priority")
+	testing.expect(
+		t,
+		gpu_balanced.submit_slice_tokens > 0,
+		"balanced must slice Vulkan prefill into short submissions",
+	)
+	testing.expect_value(t, os_profile_gpu_hints(.Performance), Gpu_Hints{})
 }
 
 @(test)
@@ -84,16 +159,16 @@ os_profile_small_host_budgets_never_go_negative :: proc(t: ^testing.T) {
 		physical_cores      = 2,
 		logical_cores       = 4,
 	}
-	desktop := os_profile_compute_budget(.Desktop, low_ram)
-	testing.expect_value(t, desktop.ram_budget_bytes, u64(0))
-	testing.expect_value(t, desktop.vram_budget_bytes, u64(0))
-	testing.expect_value(t, desktop.threads, 1)
+	balanced := os_profile_compute_budget(.Balanced, low_ram)
+	testing.expect_value(t, balanced.ram_budget_bytes, u64(0))
+	testing.expect_value(t, balanced.vram_budget_bytes, u64(0))
+	testing.expect_value(t, balanced.threads, 2)
 
-	server := os_profile_compute_budget(.Server, low_ram)
-	testing.expect_value(t, server.ram_budget_bytes, u64(0))
-	testing.expect_value(t, server.threads, 2)
+	performance := os_profile_compute_budget(.Performance, low_ram)
+	testing.expect_value(t, performance.ram_budget_bytes, u64(512) * OS_TEST_MIB)
+	testing.expect_value(t, performance.threads, 2)
 
-	empty := os_profile_compute_budget(.Desktop, Linux_Resource_Snapshot{})
+	empty := os_profile_compute_budget(.Balanced, Linux_Resource_Snapshot{})
 	testing.expect_value(t, empty.threads, 1)
 	testing.expect_value(t, empty.ram_budget_bytes, u64(0))
 }
@@ -102,7 +177,13 @@ os_profile_small_host_budgets_never_go_negative :: proc(t: ^testing.T) {
 os_profile_explicit_overrides_win_over_every_profile :: proc(t: ^testing.T) {
 	snap := os_test_rx580_host()
 	for profile in Execution_Profile {
-		budget := os_profile_compute_budget(profile, snap, u64(2) * OS_TEST_GIB, u64(1) * OS_TEST_GIB, 3)
+		budget := os_profile_compute_budget(
+			profile,
+			snap,
+			u64(2) * OS_TEST_GIB,
+			u64(1) * OS_TEST_GIB,
+			3,
+		)
 		testing.expect_value(t, budget.vram_budget_bytes, u64(2) * OS_TEST_GIB)
 		testing.expect_value(t, budget.ram_budget_bytes, u64(1) * OS_TEST_GIB)
 		testing.expect_value(t, budget.threads, 3)
@@ -150,7 +231,12 @@ linux_parse_decimal_accepts_sysfs_values_only :: proc(t: ^testing.T) {
 linux_parse_cpu_topology_counts_smt_pairs :: proc(t: ^testing.T) {
 	builder := strings.builder_make(context.temp_allocator)
 	for cpu in 0 ..< 16 {
-		fmt.sbprintf(&builder, "processor\t: %d\nphysical id\t: 0\ncore id\t\t: %d\n\n", cpu, cpu / 2)
+		fmt.sbprintf(
+			&builder,
+			"processor\t: %d\nphysical id\t: 0\ncore id\t\t: %d\n\n",
+			cpu,
+			cpu / 2,
+		)
 	}
 	physical, logical := linux_parse_cpu_topology(strings.to_string(builder))
 	testing.expect_value(t, physical, 8)
@@ -172,24 +258,49 @@ linux_resource_snapshot_probe_reads_live_host :: proc(t: ^testing.T) {
 	snap := linux_resource_snapshot_probe()
 	testing.expect(t, snap.mem_total_bytes > 0, "MemTotal must be read from /proc/meminfo")
 	testing.expect(t, snap.mem_available_bytes > 0, "MemAvailable must be read from /proc/meminfo")
-	testing.expect(t, snap.mem_available_bytes <= snap.mem_total_bytes, "available RAM cannot exceed total")
+	testing.expect(
+		t,
+		snap.mem_available_bytes <= snap.mem_total_bytes,
+		"available RAM cannot exceed total",
+	)
 	testing.expect(t, snap.logical_cores > 0, "at least one logical CPU is required")
-	testing.expect(t, snap.physical_cores > 0 && snap.physical_cores <= snap.logical_cores, "physical cores must fit in logical CPUs")
+	testing.expect(
+		t,
+		snap.physical_cores > 0 && snap.physical_cores <= snap.logical_cores,
+		"physical cores must fit in logical CPUs",
+	)
 
-	budget := os_profile_compute_budget(.Desktop, snap)
-	testing.expect(t, budget.threads >= 1 && budget.threads <= snap.logical_cores, "desktop threads must be in range")
-	testing.expect(t, budget.ram_budget_bytes <= snap.mem_available_bytes, "desktop RAM budget cannot exceed available RAM")
+	budget := os_profile_compute_budget(.Balanced, snap)
+	testing.expect(
+		t,
+		budget.threads >= 1 && budget.threads <= snap.logical_cores,
+		"balanced threads must be in range",
+	)
+	testing.expect(
+		t,
+		budget.ram_budget_bytes <= snap.mem_available_bytes,
+		"balanced RAM budget cannot exceed available RAM",
+	)
+	testing.expect(
+		t,
+		budget.vram_budget_bytes <= VRAM_BUDGET_CEILING_BYTES,
+		"VRAM budget cannot cross the ceiling",
+	)
 }
 
 @(test)
-os_profile_apply_thread_policy_is_best_effort :: proc(t: ^testing.T) {
-	testing.expect(t, os_profile_apply_thread_policy(.Server), "server policy requests no change")
+os_profile_apply_scheduling_is_best_effort :: proc(t: ^testing.T) {
+	testing.expect(
+		t,
+		os_profile_apply_scheduling(.Performance),
+		"performance policy requests no change",
+	)
 
 	before := int(posix.getpriority(.PROCESS, 0))
-	applied := os_profile_apply_thread_policy(.Desktop)
+	applied := os_profile_apply_scheduling(.Balanced)
 	after := int(posix.getpriority(.PROCESS, 0))
-	testing.expect(t, after >= before, "desktop policy must never raise CPU priority")
+	testing.expect(t, after >= before, "balanced policy must never raise CPU priority")
 	if applied && before < LINUX_NICE_MAX {
-		testing.expect(t, after > before, "an accepted desktop policy must lower CPU priority")
+		testing.expect(t, after > before, "an accepted balanced policy must lower CPU priority")
 	}
 }

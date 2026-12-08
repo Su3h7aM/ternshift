@@ -37,6 +37,9 @@ Device_Caps :: struct {
 	max_compute_workgroup_size:        [3]u32,
 	max_storage_buffer_range:          u32,
 	timestamp_supported:               bool,
+	// VK_KHR_global_priority / VK_EXT_global_priority lets a caller request a low
+	// queue priority. Device creation still falls back silently when unsupported.
+	global_priority_supported: bool,
 	// VK_KHR_shader_integer_dot_product / Vulkan 1.3 properties. These report
 	// hardware acceleration only; the instructions remain available without it.
 	integer_dot_product_4x8_signed_accelerated:          bool,
@@ -99,10 +102,26 @@ Compute_Context :: struct {
 	disk_cache_disabled:         bool,
 }
 
-// Creates a headless Vulkan compute context on the best discrete GPU available.
-// Every failure releases whatever was already created, so a failed init leaves
-// the context zeroed and destroyable.
+// Init_Options is the optional policy a caller asks the context for. The zero
+// value creates an ordinary context.
+Init_Options :: struct {
+	// low_priority requests a low global queue priority through
+	// VK_KHR_global_priority or VK_EXT_global_priority. When the driver cannot
+	// honor it, device creation retries without the request and stays silent.
+	low_priority: bool,
+}
+
+// Creates a headless Vulkan compute context on the best discrete GPU available
+// with default options. Every failure releases whatever was already created, so a
+// failed init leaves the context zeroed and destroyable.
 vk_init :: proc(ctx: ^Compute_Context) -> Vk_Error {
+	return vk_init_with_options(ctx, {})
+}
+
+// Creates a headless Vulkan compute context with explicit options. Every failure
+// releases whatever was already created, so a failed init leaves the context
+// zeroed and destroyable.
+vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk_Error {
 	ensure(ctx != nil, "context must not be nil")
 	if ctx.instance != nil {
 		return .None
@@ -141,7 +160,7 @@ vk_init :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	ctx.has_dedicated_transfer = choice.has_dedicated_transfer
 	query_caps(ctx, choice)
 
-	if err := create_device(ctx, choice); err != .None {
+	if err := create_device(ctx, choice, options.low_priority); err != .None {
 		vk_destroy(ctx)
 		return err
 	}
@@ -460,6 +479,9 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		ctx.physical_device,
 		vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME,
 	)
+	ctx.caps.global_priority_supported =
+		device_extension_supported(ctx.physical_device, vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
+		device_extension_supported(ctx.physical_device, vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME)
 }
 
 @(private)
@@ -484,7 +506,7 @@ device_extension_supported :: proc(physical_device: vulkan.PhysicalDevice, name:
 }
 
 @(private)
-create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice) -> Vk_Error {
+create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority: bool) -> Vk_Error {
 	priority: f32 = 1.0
 	queue_infos: [2]vulkan.DeviceQueueCreateInfo
 	queue_count := 0
@@ -505,10 +527,32 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice) -> Vk_Error 
 		queue_count += 1
 	}
 
-	extension_names: [1]cstring
+	extension_names: [2]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
+		extension_count += 1
+	}
+
+	// Ask for a low-priority queue only when the driver advertises the extension.
+	// The request stays on the stack for the lifetime of CreateDevice.
+	queue_priority_info: vulkan.DeviceQueueGlobalPriorityCreateInfo
+	priority_extension: cstring
+	if low_priority && ctx.caps.global_priority_supported {
+		switch {
+		case device_extension_supported(ctx.physical_device, vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME):
+			priority_extension = vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+		case:
+			priority_extension = vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME
+		}
+		queue_priority_info = {
+			sType          = .DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
+			globalPriority = .LOW,
+		}
+		for index in 0 ..< queue_count {
+			queue_infos[index].pNext = &queue_priority_info
+		}
+		extension_names[extension_count] = priority_extension
 		extension_count += 1
 	}
 
@@ -521,6 +565,17 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice) -> Vk_Error 
 	}
 	result := vulkan.CreateDevice(ctx.physical_device, &create_info, nil, &ctx.device)
 	ctx.last_result = result
+	if result != .SUCCESS && priority_extension != nil {
+		// The family may not list LOW among its priorities even though the
+		// extension exists. Retry without the request rather than failing a run.
+		for index in 0 ..< queue_count {
+			queue_infos[index].pNext = nil
+		}
+		extension_count -= 1
+		create_info.enabledExtensionCount = u32(extension_count)
+		result = vulkan.CreateDevice(ctx.physical_device, &create_info, nil, &ctx.device)
+		ctx.last_result = result
+	}
 	if result != .SUCCESS {
 		ctx.device = nil
 		return .Device_Create_Failed

@@ -13,13 +13,16 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import model "./model"
 
 // VERSION is the reported CLI version.
 VERSION :: "0.2.0"
 
-// PREFILL_CHUNK bounds one prompt-processing batch. It also caps `cpu.Scratch`
-// rows, which keeps the quantization workspace at a few tens of MiB while still
-// giving the batched matrix products enough rows to amortize a weight sweep.
+// PREFILL_CHUNK bounds one prompt-processing batch on the CPU. It also caps
+// `cpu.Scratch` rows, which keeps the quantization workspace at a few tens of
+// MiB while still giving the batched matrix products enough rows to amortize a
+// weight sweep. A balanced Vulkan run slices prefill below this so one
+// non-preemptible dispatch cannot starve the compositor.
 PREFILL_CHUNK :: 512
 
 // FULL_CTX is the decode budget when a command does not measure a context.
@@ -68,17 +71,24 @@ usage:
   ternshift tokenize <model.gguf> <text>
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
-      [--threads 8] [--ctx 2048] [--device auto] [--profile-vk]
+      [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
+      [--profile-vk]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
-      [--threads 8] [--device auto] [--profile-vk]
+      [--threads N] [--device auto] [--profile balanced] [--profile-vk]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
-      [--threads 8] [--device auto] [--profile-vk]
-  ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads 8] [--reps 3]
-      [--device auto] [--profile-vk]
+      [--threads N] [--device auto] [--profile performance] [--profile-vk]
+  ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
+      [--device auto] [--profile performance] [--profile-vk]
 
 options:
   --device auto|vk|cpu picks the backend. auto uses Vulkan when it initializes
       and falls back to the CPU; vk fails instead of falling back.
+  --profile balanced|performance picks how the run coexists with the machine.
+      balanced (default) uses every physical core but asks for SCHED_BATCH at
+      nice +5, low I/O priority, a low Vulkan queue priority and short prefill
+      submissions, so a browser and the compositor stay responsive.
+      performance takes the machine for the run; benchmarks use it.
+  --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
@@ -252,4 +262,31 @@ options_keep_repeated_positional_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(options.positional), 2)
 	testing.expect_value(t, options.positional[0], "a")
 	testing.expect_value(t, options.positional[1], "b")
+}
+
+@(test)
+options_profile_defaults_to_balanced :: proc(t: ^testing.T) {
+	options := options_parse([]string{"model.gguf"}, []string{"profile"})
+	defer options_destroy(&options)
+	testing.expect_value(t, option_profile(&options), model.Execution_Profile.Balanced)
+
+	options.named["profile"] = "performance"
+	testing.expect_value(t, option_profile(&options), model.Execution_Profile.Performance)
+
+	options.named["profile"] = "balanced"
+	testing.expect_value(t, option_profile(&options), model.Execution_Profile.Balanced)
+}
+
+@(test)
+session_prefill_chunk_slices_only_balanced_vulkan :: proc(t: ^testing.T) {
+	cpu := Session{gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS}
+	testing.expect_value(t, session_prefill_chunk(&cpu), PREFILL_CHUNK)
+
+	engine := new(Lfm3_Vk_Engine)
+	defer free(engine)
+	vk_session := Session{engine = engine, gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS}
+	testing.expect_value(t, session_prefill_chunk(&vk_session), model.BALANCED_GPU_SUBMIT_TOKENS)
+
+	vk_session.gpu_submit_tokens = 0
+	testing.expect_value(t, session_prefill_chunk(&vk_session), PREFILL_CHUNK)
 }
