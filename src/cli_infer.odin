@@ -1,0 +1,329 @@
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+import gguf "./gguf"
+import model "./model"
+import tokenizer "./tokenizer"
+
+// command_inspect prints the geometry, tensor inventory and tokenizer facts of an
+// LFM3 file without allocating an inference state.
+command_inspect :: proc(args: []string) {
+	options := options_parse(args, []string{})
+	defer options_destroy(&options)
+	path := model_path(&options)
+
+	file, open_err := gguf.open(path, .Auto)
+	if open_err != .None {
+		fail(fmt.tprintf("cannot open %s: %v", path, open_err))
+	}
+	defer gguf.close(file)
+
+	cfg, cfg_err := model.lfm3_config_from_file(file)
+	if cfg_err != .None {
+		fail(fmt.tprintf("%s is not an LFM3 file: %s", path, model.lfm3_error_string(cfg_err)))
+	}
+	defer model.lfm3_config_destroy(&cfg)
+
+	name, _ := gguf.get_string(file, "general.name")
+	architecture, _ := gguf.get_string(file, "general.architecture")
+	pre, _ := gguf.get_string(file, "tokenizer.ggml.pre")
+	vocab_model, _ := gguf.get_string(file, "tokenizer.ggml.model")
+
+	shortconv, swa, full := 0, 0, 0
+	kv_heads := 0
+	for layer in 0 ..< cfg.block_count {
+		switch model.lfm3_layer_kind(&cfg, layer) {
+		case .ShortConv:
+			shortconv += 1
+		case .SWA_Attn:
+			swa += 1
+		case .Full_Attn:
+			full += 1
+		}
+		kv_heads = max(kv_heads, int(cfg.head_count_kv[layer]))
+	}
+
+	payload: u64 = 0
+	histogram := make(map[gguf.GGML_Type]int)
+	defer delete(histogram)
+	for tensor in file.tensors {
+		payload += tensor.nbytes
+		histogram[tensor.type] += 1
+	}
+
+	tokens, _ := gguf.get_string_array(file, "tokenizer.ggml.tokens")
+	merges, _ := gguf.get_string_array(file, "tokenizer.ggml.merges")
+	bos_id, _ := gguf.get_i32(file, "tokenizer.ggml.bos_token_id")
+	eos_id, _ := gguf.get_i32(file, "tokenizer.ggml.eos_token_id")
+
+	fmt.printfln("model:        %s", path)
+	fmt.printfln("name:         %s", name)
+	fmt.printfln("architecture: %s", architecture)
+	fmt.printfln(
+		"layers:       %d (%d shortconv, %d sliding-window attention, %d full attention)",
+		cfg.block_count,
+		shortconv,
+		swa,
+		full,
+	)
+	fmt.printfln("embedding:    %d", cfg.embedding_length)
+	fmt.printfln("feed_forward: %d", cfg.feed_forward_length)
+	fmt.printfln("heads:        %d query, up to %d key/value", cfg.head_count, kv_heads)
+	fmt.printfln("head_width:   %d key, %d value", cfg.key_length, cfg.value_length)
+	fmt.printfln("rope:         %d dimensions, base %.0f, swa base %.0f", cfg.rope_dim, cfg.rope_freq_base, cfg.rope_freq_base_swa)
+	fmt.printfln("sliding:      window %d, shortconv l_cache %d", cfg.sliding_window, cfg.shortconv_l_cache)
+	fmt.printfln("context:      %d", cfg.context_length)
+	fmt.printfln("vocabulary:   %d", cfg.vocab_size)
+	fmt.printfln("tensors:      %d, %d MiB payload", len(file.tensors), payload >> 20)
+	fmt.print("dtypes:       ")
+	first := true
+	for kind in gguf.GGML_Type {
+		count := histogram[kind]
+		if count == 0 {
+			continue
+		}
+		if !first {
+			fmt.print(", ")
+		}
+		first = false
+		fmt.print(kind, " x", count)
+	}
+	fmt.println()
+	fmt.printfln(
+		"tokenizer:    %s/%s, %d tokens, %d merges, bos %d, eos %d",
+		vocab_model,
+		pre,
+		len(tokens),
+		len(merges),
+		bos_id,
+		eos_id,
+	)
+}
+
+// command_tokenize prints the token ids of `text`, matching llama-tokenize.
+command_tokenize :: proc(args: []string) {
+	options := options_parse(args, []string{})
+	defer options_destroy(&options)
+	path := model_path(&options)
+	if len(options.positional) < 2 {
+		fail("tokenize needs a text argument")
+	}
+
+	text := options.positional[1]
+	file, open_err := gguf.open(path, .Auto)
+	if open_err != .None {
+		fail(fmt.tprintf("cannot open %s: %v", path, open_err))
+	}
+	defer gguf.close(file)
+
+	tok, tok_err := model.load_tokenizer(file)
+	if tok_err != .None {
+		fail(fmt.tprintf("cannot build the tokenizer: %v", tok_err))
+	}
+	defer tokenizer.destroy(&tok)
+
+	ids, encode_err := tokenizer.encode(&tok, text, true)
+	if encode_err != .None {
+		fail("cannot tokenize the text")
+	}
+	defer delete(ids)
+
+	fmt.print(len(ids))
+	fmt.print(":")
+	for id in ids {
+		fmt.print(" ")
+		fmt.print(id)
+	}
+	fmt.println()
+}
+
+// command_dump_logits writes the float32 logits of the final position to a raw
+// binary file, the format llama-debug produces.
+command_dump_logits :: proc(args: []string) {
+	options := options_parse(args, []string{"tokens", "out", "threads"})
+	defer options_destroy(&options)
+	path := model_path(&options)
+
+	token_text := option_string(&options, "tokens", "")
+	if token_text == "" {
+		fail("dump-logits needs --tokens")
+	}
+	out_path := option_string(&options, "out", "")
+	if out_path == "" {
+		fail("dump-logits needs --out")
+	}
+	threads := option_int(&options, "threads", 8)
+
+	ids := parse_token_ids(token_text)
+	defer delete(ids)
+	if len(ids) == 0 {
+		fail("--tokens needs at least one id")
+	}
+
+	session, opened := open_session(path, len(ids), threads)
+	if !opened {
+		os.exit(1)
+	}
+	defer destroy_session(session)
+
+	logits := forward_batch(session, ids, 0, true)
+	if logits == nil {
+		fail("the forward pass produced no logits")
+	}
+	payload := slice.reinterpret([]u8, logits)
+	write_err := os.write_entire_file(out_path, payload)
+	if write_err != nil {
+		fail(fmt.tprintf("cannot write %s: %v", out_path, write_err))
+	}
+	fmt.eprintfln(
+		"dump-logits: %d tokens, %d logits -> %s (Peak RSS %.0f MiB)",
+		len(ids),
+		len(logits),
+		out_path,
+		peak_rss_mib(),
+	)
+}
+
+// command_run generates text from `--prompt`, streaming UTF-8 to stdout and the
+// throughput block to stderr.
+command_run :: proc(args: []string) {
+	options := options_parse(
+		args,
+		[]string{"prompt", "max-tokens", "temp", "top-k", "top-p", "repeat-penalty", "seed", "threads", "ctx"},
+	)
+	defer options_destroy(&options)
+	path := model_path(&options)
+
+	prompt := option_string(&options, "prompt", "")
+	if prompt == "" {
+		fail("run needs --prompt")
+	}
+	max_tokens := option_int(&options, "max-tokens", 64)
+	threads := option_int(&options, "threads", 8)
+	ctx := option_int(&options, "ctx", DEFAULT_CTX)
+	if max_tokens < 0 {
+		fail("--max-tokens must not be negative")
+	}
+	if ctx <= 0 {
+		fail("--ctx must be positive")
+	}
+
+	params := model.Sampler_Params {
+		temp           = option_f32(&options, "temp", 0),
+		top_k          = i32(option_int(&options, "top-k", 50)),
+		top_p          = option_f32(&options, "top-p", 1.0),
+		repeat_penalty = option_f32(&options, "repeat-penalty", 1.0),
+		repeat_last_n  = 64,
+		seed           = option_u64(&options, "seed", 1),
+	}
+
+	session, opened := open_session(path, ctx, threads)
+	if !opened {
+		os.exit(1)
+	}
+	defer destroy_session(session)
+
+	prompt_ids, encode_err := tokenizer.encode(&session.tokenizer, prompt, true)
+	if encode_err != .None {
+		fail("cannot tokenize the prompt")
+	}
+	defer delete(prompt_ids)
+	if len(prompt_ids) == 0 {
+		fail("the prompt tokenizes to nothing")
+	}
+	if len(prompt_ids) >= ctx {
+		fail(fmt.tprintf("the prompt needs %d positions but --ctx is %d", len(prompt_ids), ctx))
+	}
+
+	sampler, sampler_err := model.sampler_init(params, session.weights.cfg.vocab_size)
+	if sampler_err != .None {
+		fail("cannot allocate the sampler")
+	}
+	defer model.sampler_destroy(&sampler)
+
+	started := time.tick_now()
+	logits := prefill_tokens(session, prompt_ids, 0)
+	prefill_done := time.tick_now()
+	prefill_seconds := time.duration_seconds(time.tick_diff(started, prefill_done))
+	position := len(prompt_ids)
+
+	history: [dynamic]i32
+	defer delete(history)
+	append(&history, ..prompt_ids)
+
+	generated := 0
+	ttft_seconds := 0.0
+	tg_started := time.tick_now()
+	for generated < max_tokens {
+		next := model.sample(&sampler, logits, history[:])
+		if next < 0 {
+			break
+		}
+		if generated == 0 {
+			ttft_seconds = seconds_since(started)
+			tg_started = time.tick_now()
+		}
+		generated += 1
+		append(&history, next)
+		if next == session.tokenizer.config.eos_id {
+			break
+		}
+		piece, piece_err := tokenizer.decode_token(&session.tokenizer, next)
+		if piece_err == .None {
+			fmt.print(piece)
+			delete(piece)
+		}
+		if position >= ctx || generated >= max_tokens {
+			break
+		}
+		logits = model.lfm3_forward_token(
+			&session.weights,
+			&session.state,
+			&session.scratch,
+			&session.pool,
+			next,
+			position,
+			true,
+		)
+		position += 1
+	}
+	fmt.println()
+
+	generation_seconds := seconds_since(tg_started)
+	report_stats(
+		"run",
+		len(prompt_ids),
+		prefill_seconds,
+		max(generated - 1, 0),
+		generation_seconds,
+		ttft_seconds,
+	)
+}
+
+// parse_token_ids splits a comma separated id list.
+@(private)
+parse_token_ids :: proc(text: string) -> []i32 {
+	ids := make([dynamic]i32, context.allocator)
+	start := 0
+	for index in 0 ..= len(text) {
+		if index < len(text) && text[index] != ',' {
+			continue
+		}
+		piece := strings.trim_space(text[start:index])
+		start = index + 1
+		if len(piece) == 0 {
+			continue
+		}
+		value, ok := strconv.parse_int(piece)
+		if !ok {
+			fail(fmt.tprintf("token id %q is not an integer", piece))
+		}
+		append(&ids, i32(value))
+	}
+	return ids[:]
+}

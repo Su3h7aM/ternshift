@@ -1,15 +1,224 @@
+// ternshift runs LFM3 on the CPU: a GGUF model in, tokens and logits out.
+//
+// Every subcommand takes the model path first, then keyword options. The
+// reporting subcommands (`run`, `perplexity`, `bench`) write throughput and
+// memory numbers to stderr and keep stdout for the token stream.
 package main
 
 import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:slice"
+import "core:strconv"
+import "core:strings"
 import "core:testing"
 
+// VERSION is the reported CLI version.
+VERSION :: "0.2.0"
+
+// PREFILL_CHUNK bounds one prompt-processing batch. It also caps `cpu.Scratch`
+// rows, which keeps the quantization workspace at a few tens of MiB while still
+// giving the batched matrix products enough rows to amortize a weight sweep.
+PREFILL_CHUNK :: 512
+
+// FULL_CTX is the decode budget when a command does not measure a context.
+DEFAULT_CTX :: 2048
+
 main :: proc() {
-	fmt.println("ternshift v0.1.0")
-	fmt.println("Usage: ternshift <command>")
-	fmt.println("Commands: help, version, bench")
+	args := os.args
+	if len(args) < 2 {
+		usage(os.stderr)
+		os.exit(1)
+	}
+	command := args[1]
+	rest := args[2:]
+	switch command {
+	case "inspect":
+		command_inspect(rest)
+	case "tokenize":
+		command_tokenize(rest)
+	case "run":
+		command_run(rest)
+	case "dump-logits":
+		command_dump_logits(rest)
+	case "perplexity":
+		command_perplexity(rest)
+	case "bench":
+		command_bench(rest)
+	case "help", "--help", "-h":
+		usage(os.stdout)
+	case "version", "--version":
+		fmt.printfln("ternshift %s", VERSION)
+	case:
+		fmt.eprintfln("ternshift: unknown command %q", command)
+		usage(os.stderr)
+		os.exit(1)
+	}
+}
+
+// usage writes the command summary to `stream`.
+usage :: proc(stream: ^os.File) {
+	fmt.fprintf(
+		stream,
+		`ternshift %s - LFM3 inference on the CPU
+
+usage:
+  ternshift inspect <model.gguf>
+  ternshift tokenize <model.gguf> <text>
+  ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
+      [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
+      [--threads 8] [--ctx 2048]
+  ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
+      [--threads 8]
+  ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
+      [--threads 8]
+  ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads 8] [--reps 3]
+
+options:
+  --temp 0 selects greedy sampling and disables every other filter.
+  --ctx is the decode budget; prompt and generated tokens must fit inside it.
+`,
+		VERSION,
+	)
+}
+
+// Options is a parsed command line: the positional arguments in order and the
+// named `--key value` pairs.
+Options :: struct {
+	positional: [dynamic]string,
+	named:      map[string]string,
+	allocator:  mem.Allocator,
+}
+
+// options_parse splits `args` into positional arguments and `--name value` (or
+// `--name=value`) pairs. Every named option must appear in `allowed`, so a typo
+// fails instead of silently falling back to a default.
+options_parse :: proc(args: []string, allowed: []string) -> Options {
+	options := Options {
+		allocator = context.allocator,
+	}
+	options.positional = make([dynamic]string, context.allocator)
+	options.named = make(map[string]string, context.allocator)
+
+	index := 0
+	for index < len(args) {
+		argument := args[index]
+		index += 1
+		if !strings.has_prefix(argument, "--") {
+			append(&options.positional, argument)
+			continue
+		}
+		name := argument[2:]
+		value := ""
+		if separator := strings.index_byte(name, '='); separator >= 0 {
+			value = name[separator + 1:]
+			name = name[:separator]
+		} else {
+			if index >= len(args) {
+				fail(fmt.tprintf("option --%s needs a value", name))
+			}
+			value = args[index]
+			index += 1
+		}
+		if !slice.contains(allowed, name) {
+			fail(fmt.tprintf("unknown option --%s", name))
+		}
+		options.named[name] = value
+	}
+	return options
+}
+
+// options_destroy releases the parser storage.
+options_destroy :: proc(options: ^Options) {
+	delete(options.positional)
+	delete(options.named)
+	options^ = {}
+}
+
+// option_string returns the value of `name`, or `fallback` when absent.
+option_string :: proc(options: ^Options, name, fallback: string) -> string {
+	value, found := options.named[name]
+	if !found {
+		return fallback
+	}
+	return value
+}
+
+// option_int returns an integer option, or `fallback` when absent.
+option_int :: proc(options: ^Options, name: string, fallback: int) -> int {
+	value, found := options.named[name]
+	if !found {
+		return fallback
+	}
+	parsed, ok := strconv.parse_int(value)
+	if !ok {
+		fail(fmt.tprintf("option --%s needs an integer, got %q", name, value))
+	}
+	return parsed
+}
+
+// option_f32 returns a floating point option, or `fallback` when absent.
+option_f32 :: proc(options: ^Options, name: string, fallback: f32) -> f32 {
+	value, found := options.named[name]
+	if !found {
+		return fallback
+	}
+	parsed, ok := strconv.parse_f32(value)
+	if !ok {
+		fail(fmt.tprintf("option --%s needs a number, got %q", name, value))
+	}
+	return parsed
+}
+
+// option_u64 returns an unsigned option, or `fallback` when absent.
+option_u64 :: proc(options: ^Options, name: string, fallback: u64) -> u64 {
+	value, found := options.named[name]
+	if !found {
+		return fallback
+	}
+	parsed, ok := strconv.parse_u64(value)
+	if !ok {
+		fail(fmt.tprintf("option --%s needs an unsigned integer, got %q", name, value))
+	}
+	return parsed
+}
+
+// model_path takes the first positional argument as the model file.
+model_path :: proc(options: ^Options) -> string {
+	if len(options.positional) == 0 {
+		fail("this command needs a GGUF model path")
+	}
+	return options.positional[0]
+}
+
+// fail reports a usage or runtime error and exits with status 1.
+fail :: proc(message: string) -> ! {
+	fmt.eprintfln("ternshift: %s", message)
+	os.exit(1)
 }
 
 @(test)
-bootstrap_test :: proc(t: ^testing.T) {
-	testing.expect(t, true)
+options_split_positional_and_named :: proc(t: ^testing.T) {
+	allowed := []string{"prompt", "max-tokens", "temp"}
+	options := options_parse(
+		[]string{"model.gguf", "--prompt", "ola mundo", "--max-tokens=8", "--temp", "0.5"},
+		allowed,
+	)
+	defer options_destroy(&options)
+
+	testing.expect_value(t, len(options.positional), 1)
+	testing.expect_value(t, options.positional[0], "model.gguf")
+	testing.expect_value(t, option_string(&options, "prompt", ""), "ola mundo")
+	testing.expect_value(t, option_int(&options, "max-tokens", 64), 8)
+	testing.expect_value(t, option_int(&options, "threads", 8), 8)
+	testing.expect(t, option_f32(&options, "temp", 1) == 0.5)
+}
+
+@(test)
+options_keep_repeated_positional_order :: proc(t: ^testing.T) {
+	options := options_parse([]string{"a", "--temp", "0", "b"}, []string{"temp"})
+	defer options_destroy(&options)
+	testing.expect_value(t, len(options.positional), 2)
+	testing.expect_value(t, options.positional[0], "a")
+	testing.expect_value(t, options.positional[1], "b")
 }
