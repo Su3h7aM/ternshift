@@ -1,0 +1,33 @@
+#version 460
+
+// Elementwise vector addition used as the runtime smoke test:
+//   c[i] = a[i] + b[i] for i < count
+//
+// All three buffers are bound as storage buffers, `count` arrives as a push
+// constant so the host can dispatch any size without rebuilding the pipeline.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer InputA {
+	float a[];
+};
+
+layout(binding = 1) readonly buffer InputB {
+	float b[];
+};
+
+layout(binding = 2) writeonly buffer OutputC {
+	float c[];
+};
+
+layout(push_constant) uniform Params {
+	uint count;
+} params;
+
+void main() {
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= params.count) {
+		return;
+	}
+	c[index] = a[index] + b[index];
+}

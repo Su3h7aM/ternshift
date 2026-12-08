@@ -1,0 +1,136 @@
+package tensor
+
+// Numeric/logical element type of a tensor payload.
+DType :: enum u8 {
+	F32,
+	F16,
+	BF16,
+	Q8_0,
+	Q4_K,
+	Q5_K,
+	Q6_K,
+	Q8_K,
+	IQ4_XS,
+	IQ4_NL,
+	I32,
+	U32,
+}
+
+// Tier a tensor is resident in.
+Tier :: enum u8 {
+	L1_Vram,
+	L2_Ram,
+	L3_Disk,
+}
+
+// Physical layout of one block. Unquantized types store a single element per
+// block, so the block helpers below apply to every DType uniformly.
+DType_Block :: struct {
+	// Elements packed into one block.
+	elements: int,
+	// Bytes one block occupies.
+	bytes: int,
+}
+
+// ggml-compatible block layouts: `elements` is the block size in elements,
+// `bytes` is `sizeof(block_<type>)`.
+@(rodata)
+DTYPE_BLOCKS := [DType]DType_Block {
+	.F32    = {elements = 1, bytes = 4},
+	.F16    = {elements = 1, bytes = 2},
+	.BF16   = {elements = 1, bytes = 2},
+	.Q8_0   = {elements = 32, bytes = 34},
+	.Q4_K   = {elements = 256, bytes = 144},
+	.Q5_K   = {elements = 256, bytes = 176},
+	.Q6_K   = {elements = 256, bytes = 210},
+	.Q8_K   = {elements = 256, bytes = 292},
+	.IQ4_XS = {elements = 256, bytes = 136},
+	.IQ4_NL = {elements = 32, bytes = 18},
+	.I32    = {elements = 1, bytes = 4},
+	.U32    = {elements = 1, bytes = 4},
+}
+
+// Returns the short, stable name used in diagnostics and serialized metadata.
+dtype_name :: proc(dtype: DType) -> string {
+	switch dtype {
+	case .F32:
+		return "F32"
+	case .F16:
+		return "F16"
+	case .BF16:
+		return "BF16"
+	case .Q8_0:
+		return "Q8_0"
+	case .Q4_K:
+		return "Q4_K"
+	case .Q5_K:
+		return "Q5_K"
+	case .Q6_K:
+		return "Q6_K"
+	case .Q8_K:
+		return "Q8_K"
+	case .IQ4_XS:
+		return "IQ4_XS"
+	case .IQ4_NL:
+		return "IQ4_NL"
+	case .I32:
+		return "I32"
+	case .U32:
+		return "U32"
+	}
+	return "unknown"
+}
+
+// Returns the block layout of `dtype`.
+dtype_block :: proc(dtype: DType) -> DType_Block {
+	return DTYPE_BLOCKS[dtype]
+}
+
+// Returns how many elements one block of `dtype` holds.
+dtype_block_elements :: proc(dtype: DType) -> int {
+	return DTYPE_BLOCKS[dtype].elements
+}
+
+// Returns how many bytes one block of `dtype` occupies.
+dtype_block_bytes :: proc(dtype: DType) -> int {
+	return DTYPE_BLOCKS[dtype].bytes
+}
+
+// Reports whether `dtype` packs more than one element per block.
+dtype_is_quantized :: proc(dtype: DType) -> bool {
+	return DTYPE_BLOCKS[dtype].elements > 1
+}
+
+// Returns the size of one element in bytes. The second result is false for
+// quantized types, whose elements have no independent byte size.
+dtype_element_bytes :: proc(dtype: DType) -> (bytes: int, ok: bool) {
+	block := DTYPE_BLOCKS[dtype]
+	if block.elements != 1 {
+		return 0, false
+	}
+	return block.bytes, true
+}
+
+// Returns the number of whole blocks needed for `element_count` elements.
+dtype_block_count :: proc(dtype: DType, element_count: int) -> int {
+	ensure(element_count >= 0, "element_count must be non-negative")
+	return (element_count + dtype_block_elements(dtype) - 1) / dtype_block_elements(dtype)
+}
+
+// Returns the exact byte size of `element_count` elements. Panics when the
+// count is not a whole number of blocks, because such a tensor cannot be
+// stored without silent padding.
+dtype_byte_size :: proc(dtype: DType, element_count: int) -> int {
+	block := DTYPE_BLOCKS[dtype]
+	ensure(element_count >= 0, "element_count must be non-negative")
+	ensure(
+		element_count % block.elements == 0,
+		"element count must be a whole number of blocks for this dtype",
+	)
+	return (element_count / block.elements) * block.bytes
+}
+
+// Returns the byte size of `element_count` elements rounded up to whole blocks.
+dtype_padded_byte_size :: proc(dtype: DType, element_count: int) -> int {
+	return dtype_block_count(dtype, element_count) * dtype_block_bytes(dtype)
+}

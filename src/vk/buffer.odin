@@ -1,0 +1,296 @@
+package vk
+
+import "core:mem"
+import "vendor:vulkan"
+
+// Where a buffer's memory lives.
+Buffer_Kind :: enum u8 {
+	// Device-local VRAM; not host accessible.
+	Device_Local,
+	// Host-visible memory that the device can also use directly (small weights,
+	// read-back results).
+	Host_Visible,
+	// Host-visible bounce buffer used only for transfers.
+	Staging,
+}
+
+// A Vulkan buffer plus its bound memory. `mapped` is non-nil exactly when the
+// memory is persistently mapped, which is true for Host_Visible and Staging.
+Buffer :: struct {
+	handle: vulkan.Buffer,
+	memory: vulkan.DeviceMemory,
+	size:   u64,
+	kind:   Buffer_Kind,
+	mapped: rawptr,
+}
+
+// Direction of a staged host/device transfer.
+@(private)
+Transfer_Direction :: enum u8 {
+	Upload,
+	Download,
+}
+
+// Creates and binds a buffer. `usage` defaults to a storage buffer that can be
+// copied in both directions.
+//
+// Device_Local refuses host access; Host_Visible and Staging are mapped for the
+// lifetime of the buffer so uploads and downloads are plain memcpy.
+create_buffer :: proc(
+	ctx: ^Compute_Context,
+	size: u64,
+	kind: Buffer_Kind,
+	usage: vulkan.BufferUsageFlags = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
+) -> (buffer: Buffer, err: Vk_Error) {
+	if size == 0 {
+		return {}, .Invalid_Buffer_Size
+	}
+
+	queue_families: [2]u32
+	family_count: u32 = 0
+	if ctx.has_dedicated_transfer {
+		queue_families[0] = ctx.compute_family
+		queue_families[1] = ctx.transfer_family
+		family_count = 2
+	}
+
+	buffer_info := vulkan.BufferCreateInfo {
+		sType                 = .BUFFER_CREATE_INFO,
+		size                  = vulkan.DeviceSize(size),
+		usage                 = usage,
+		sharingMode           = family_count > 1 ? .CONCURRENT : .EXCLUSIVE,
+		queueFamilyIndexCount = family_count,
+		pQueueFamilyIndices   = family_count > 0 ? &queue_families[0] : nil,
+	}
+	result := vulkan.CreateBuffer(ctx.device, &buffer_info, nil, &buffer.handle)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Buffer_Create_Failed
+	}
+	buffer.size = size
+	buffer.kind = kind
+
+	requirements: vulkan.MemoryRequirements
+	vulkan.GetBufferMemoryRequirements(ctx.device, buffer.handle, &requirements)
+
+	required_flags: vulkan.MemoryPropertyFlags
+	switch kind {
+	case .Device_Local:
+		required_flags = {.DEVICE_LOCAL}
+	case .Host_Visible, .Staging:
+		required_flags = {.HOST_VISIBLE, .HOST_COHERENT}
+	}
+	memory_type, found := find_memory_type(ctx, requirements.memoryTypeBits, required_flags)
+	if !found {
+		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
+		return {}, .Device_Unsupported
+	}
+
+	allocate_info := vulkan.MemoryAllocateInfo {
+		sType           = .MEMORY_ALLOCATE_INFO,
+		allocationSize  = requirements.size,
+		memoryTypeIndex = memory_type,
+	}
+	result = vulkan.AllocateMemory(ctx.device, &allocate_info, nil, &buffer.memory)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
+		return {}, .Memory_Allocate_Failed
+	}
+
+	result = vulkan.BindBufferMemory(ctx.device, buffer.handle, buffer.memory, 0)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
+		return {}, .Memory_Allocate_Failed
+	}
+
+	if kind != .Device_Local {
+		result = vulkan.MapMemory(ctx.device, buffer.memory, 0, vulkan.DeviceSize(vulkan.WHOLE_SIZE), {}, &buffer.mapped)
+		ctx.last_result = result
+		if result != .SUCCESS {
+			vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+			vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
+			return {}, .Memory_Map_Failed
+		}
+	}
+	return buffer, .None
+}
+
+// Unmaps, frees and destroys a buffer. Consuming a zeroed buffer is a no-op.
+destroy_buffer :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
+	if buffer == nil || buffer.handle == 0 {
+		return
+	}
+	if buffer.mapped != nil {
+		vulkan.UnmapMemory(ctx.device, buffer.memory)
+	}
+	vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
+	vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+	buffer^ = {}
+}
+
+// Copies `src` into the start of `buffer`. Host-visible buffers are written
+// directly; Device_Local buffers go through a staging buffer and a blocking
+// transfer submission.
+upload_bytes :: proc(ctx: ^Compute_Context, buffer: ^Buffer, src: []u8) -> Vk_Error {
+	if len(src) == 0 {
+		return .None
+	}
+	if u64(len(src)) > buffer.size {
+		return .Buffer_Too_Small
+	}
+	if buffer.mapped != nil {
+		mem.copy(buffer.mapped, raw_data(src), len(src))
+		return .None
+	}
+	return staged_transfer(ctx, buffer, src, .Upload)
+}
+
+// Reads the start of `buffer` into `dst`. Mirrors upload_bytes.
+download_bytes :: proc(ctx: ^Compute_Context, buffer: ^Buffer, dst: []u8) -> Vk_Error {
+	if len(dst) == 0 {
+		return .None
+	}
+	if u64(len(dst)) > buffer.size {
+		return .Buffer_Too_Small
+	}
+	if buffer.mapped != nil {
+		mem.copy(raw_data(dst), buffer.mapped, len(dst))
+		return .None
+	}
+	return staged_transfer(ctx, buffer, dst, .Download)
+}
+
+// Records and blocks on a buffer-to-buffer copy between `src_offset` and
+// `dst_offset`. Uses the dedicated transfer queue when the device has one.
+copy_buffer :: proc(
+	ctx: ^Compute_Context,
+	dst: ^Buffer,
+	src: ^Buffer,
+	size: u64,
+	dst_offset: u64 = 0,
+	src_offset: u64 = 0,
+) -> Vk_Error {
+	if size == 0 {
+		return .None
+	}
+	if src_offset + size > src.size || dst_offset + size > dst.size {
+		return .Buffer_Too_Small
+	}
+
+	pool := ctx.command_pool
+	queue := ctx.queue
+	if ctx.has_dedicated_transfer {
+		pool = ctx.transfer_command_pool
+		queue = ctx.transfer_queue
+	}
+
+	allocate_info := vulkan.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	command: vulkan.CommandBuffer
+	result := vulkan.AllocateCommandBuffers(ctx.device, &allocate_info, &command)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Command_Buffer_Create_Failed
+	}
+	defer vulkan.FreeCommandBuffers(ctx.device, pool, 1, &command)
+
+	begin_info := vulkan.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+		flags = {.ONE_TIME_SUBMIT},
+	}
+	result = vulkan.BeginCommandBuffer(command, &begin_info)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Command_Record_Failed
+	}
+
+	// Make any earlier writes (host or shader) visible to the transfer, then
+	// publish the copy to whatever reads the buffer next.
+	before := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.MEMORY_WRITE},
+		dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command, {.ALL_COMMANDS}, {.TRANSFER}, {}, 1, &before, 0, nil, 0, nil)
+
+	region := vulkan.BufferCopy {
+		srcOffset = vulkan.DeviceSize(src_offset),
+		dstOffset = vulkan.DeviceSize(dst_offset),
+		size      = vulkan.DeviceSize(size),
+	}
+	vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
+
+	after := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.TRANSFER_WRITE},
+		dstAccessMask = {.MEMORY_READ, .SHADER_READ, .SHADER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command, {.TRANSFER}, {.ALL_COMMANDS}, {}, 1, &after, 0, nil, 0, nil)
+
+	result = vulkan.EndCommandBuffer(command)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Command_Record_Failed
+	}
+	return submit_and_wait(ctx, command, queue)
+}
+
+// Finds a memory type supporting every flag in `required` out of `type_bits`.
+@(private)
+find_memory_type :: proc(
+	ctx: ^Compute_Context,
+	type_bits: u32,
+	required: vulkan.MemoryPropertyFlags,
+) -> (memory_type: u32, found: bool) {
+	for index in 0 ..< u32(ctx.memory_properties.memoryTypeCount) {
+		if type_bits & (1 << index) == 0 {
+			continue
+		}
+		if required <= ctx.memory_properties.memoryTypes[index].propertyFlags {
+			return index, true
+		}
+	}
+	return 0, false
+}
+
+// Moves `bytes` through a staging buffer for a device-local target.
+@(private)
+staged_transfer :: proc(
+	ctx: ^Compute_Context,
+	target: ^Buffer,
+	bytes: []u8,
+	direction: Transfer_Direction,
+) -> Vk_Error {
+	staging_usage: vulkan.BufferUsageFlags
+	switch direction {
+	case .Upload:
+		staging_usage = {.TRANSFER_SRC}
+	case .Download:
+		staging_usage = {.TRANSFER_DST}
+	}
+	staging, create_err := create_buffer(ctx, u64(len(bytes)), .Staging, staging_usage)
+	if create_err != .None {
+		return create_err
+	}
+	defer destroy_buffer(ctx, &staging)
+
+	switch direction {
+	case .Upload:
+		mem.copy(staging.mapped, raw_data(bytes), len(bytes))
+		return copy_buffer(ctx, target, &staging, u64(len(bytes)))
+	case .Download:
+		if err := copy_buffer(ctx, &staging, target, u64(len(bytes))); err != .None {
+			return err
+		}
+		mem.copy(raw_data(bytes), staging.mapped, len(bytes))
+		return .None
+	}
+	return .None
+}
