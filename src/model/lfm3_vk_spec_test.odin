@@ -13,14 +13,17 @@ package model
 //     default `odin test src/model` (and under ASAN) whenever the reference
 //     model file is present, and skips cleanly when it is not.
 //   - `test_lfm3_vk_spec_bench` is opt-in (`TERNSHIFT_TEST_LFM3_SPEC=1`,
-//     build with `-o:speed`): it times 128-token M=1 and speculative runs on
-//     a repetitive code prompt and on an open prose prompt, verifying 0
-//     token differences and reporting both token rates, the acceptance rate
-//     and E[L] (average tokens per verified step).
+//     build with `-o:speed`): it times 128-token Track A (M=1) and Track B
+//     (speculative, M-row GEMV_M verify) runs on a realistic non-looping
+//     code-refactoring prompt and on an open prose prompt, verifying 0
+//     token differences over all 128 steps and reporting both token rates,
+//     the acceptance rate and E[L] (average tokens per verified step). The
+//     0-diff requirement is also the guard against the GEMV_M verify path
+//     drifting from the M=1 decode path (fused gate/up, K-split down) by
+//     enough to flip a greedy argmax.
 
 import "core:fmt"
 import "core:os"
-import "core:strings"
 import "core:testing"
 import "core:time"
 import "../gguf"
@@ -237,7 +240,7 @@ spec_bench_case :: proc(
 	m1_rate := f64(decode) / m1_seconds
 	spec_rate := f64(decode) / spec_seconds
 	fmt.printfln(
-		"%s: M=1 %.1f tok/s | speculative %.1f tok/s (%.2fx) | acceptance %.3f (%d/%d) | E[L] %.3f over %d steps | tokens identical %d/%d",
+		"%s: Track A (M=1) %.1f tok/s | Track B (speculative) %.1f tok/s (%.2fx) | acceptance %.3f (%d/%d) | E[L] %.3f over %d steps | tokens identical %d/%d",
 		label,
 		m1_rate,
 		spec_rate,
@@ -253,10 +256,11 @@ spec_bench_case :: proc(
 	testing.expectf(t, mismatches == 0, "%s: speculative diverged from M=1 at %d of %d tokens", label, mismatches, decode)
 }
 
-// test_lfm3_vk_spec_bench times tg128 M=1 versus speculative decoding on a
-// repetitive code prompt (expected to draft and accept well) and on an open
-// prose prompt (expected to draft rarely), re-verifying 0 token differences
-// at scale. Opt-in with TERNSHIFT_TEST_LFM3_SPEC=1 on a speed build.
+// test_lfm3_vk_spec_bench times tg128 Track A (M=1) versus Track B
+// (speculative) decoding on a realistic code-refactoring prompt and on an
+// open prose prompt, re-verifying 0 token differences at scale and reporting
+// Track A/B tok/s, acceptance rate and E[L] for both. Opt-in with
+// TERNSHIFT_TEST_LFM3_SPEC=1 on a speed build.
 @(test)
 test_lfm3_vk_spec_bench :: proc(t: ^testing.T) {
 	if os.get_env_alloc(LFM3_VK_SPEC_BENCH_GATE, context.temp_allocator) != "1" {
@@ -281,10 +285,12 @@ test_lfm3_vk_spec_bench :: proc(t: ^testing.T) {
 	}
 	defer tokenizer.destroy(&tok)
 
-	// (a) Repetitive code: the same refactoring-shaped lines over and over,
-	// the text class prompt-lookup drafting is built for.
-	code_line := "fn refactor_step(x: f32) -> f32 { return x * 2.0 + 1.0 } // scale\n"
-	code_text := strings.repeat(code_line, 16, context.temp_allocator)
+	// (a) Realistic code refactoring: a sequence of distinct, non-looping
+	// edits — renames, an extracted helper, a clamped input — of the shape a
+	// developer actually writes, not one line repeated. Repeated `fn`
+	// signatures and comment markers still give prompt-lookup drafting
+	// something to match, while the prose case below drafts rarely.
+	code_text := "fn total_price(items: []f32) -> f32 { sum := f32(0); for v in items { sum += v }; return sum }\n// rename `sum` to `running_total` for clarity in total_price\nfn clamp_total(values: []f32, lo: f32, hi: f32) -> f32 { total := total_price(values); return min(max(total, lo), hi) }\n// extract the empty-input guard into its own helper and call it first\nfn has_items(items: []f32) -> bool { return len(items) > 0 }\nfn average_price(items: []f32) -> f32 { if !has_items(items) { return 0 }; return total_price(items) / f32(len(items)) }\n// TODO: teach average_price to ignore negative line items before totalling\nfn discounted_total(items: []f32, rate: f32) -> f32 { return total_price(items) * (1.0 - rate) }\n"
 	code_ids, code_err := tokenizer.encode(&tok, code_text, true)
 	if !testing.expectf(t, code_err == .None, "encode code: %v", code_err) {
 		return
@@ -314,6 +320,6 @@ test_lfm3_vk_spec_bench :: proc(t: ^testing.T) {
 	}
 
 	DECODE :: 128
-	spec_bench_case(t, &ex, &spec, "code-repetitive", code_u32, code_ids, DECODE)
+	spec_bench_case(t, &ex, &spec, "code-refactoring", code_u32, code_ids, DECODE)
 	spec_bench_case(t, &ex, &spec, "prose-open", prose_u32, prose_ids, DECODE)
 }
