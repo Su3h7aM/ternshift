@@ -1,0 +1,359 @@
+package model
+
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:testing"
+
+// profile_test_dir returns a fresh scratch directory under $TMPDIR (or /tmp).
+@(private = "file")
+profile_test_dir :: proc(t: ^testing.T, name: string) -> string {
+	base := os.get_env("TMPDIR", context.temp_allocator)
+	if base == "" {
+		base = "/tmp"
+	}
+	dir := fmt.tprintf("%s/ternshift-residency-profile-test-%d-%s", base, os.get_pid(), name)
+	os.remove_all(dir)
+	testing.expect(t, residency_profile_ensure_dir(dir) == .None, "scratch dir must be created")
+	return dir
+}
+
+// profile_test_write_bytes writes `bytes` to `path` and reports a failed write.
+@(private = "file")
+profile_test_write_bytes :: proc(t: ^testing.T, path: string, bytes: []u8) {
+	err := os.write_entire_file(path, bytes)
+	testing.expect(t, err == nil, "test fixture write must succeed")
+}
+
+// profile_test_fixture returns a 2 x 4 profile with distinct scores, saved to
+// `path`, and the bytes it wrote.
+@(private = "file")
+profile_test_fixture :: proc(t: ^testing.T, path: string) -> []u8 {
+	profile: Residency_Profile
+	testing.expect(t, residency_profile_init(&profile, 0xabcd, 2, 4) == .None, "init must succeed")
+	defer residency_profile_destroy(&profile)
+	for &score, index in profile.scores {
+		score = f32(index) + 0.5
+	}
+	residency_profile_record_tokens(&profile, 9)
+	_, err := residency_profile_save_atomic(path, &profile)
+	testing.expect(t, err == .None, "fixture save must succeed")
+	data, read_err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, read_err == nil, "fixture must be readable")
+	return data
+}
+
+// profile_test_expect_load_error writes a mutated profile and checks the error
+// that loading it returns.
+@(private = "file")
+profile_test_expect_load_error :: proc(
+	t: ^testing.T,
+	dir, name: string,
+	bytes: []u8,
+	fingerprint: u64,
+	layer_count, expert_count: int,
+	want: Residency_Profile_Error,
+) {
+	path := fmt.tprintf("%s/%s.tsprof", dir, name)
+	profile_test_write_bytes(t, path, bytes)
+	profile, err := residency_profile_load(path, fingerprint, layer_count, expert_count)
+	defer residency_profile_destroy(&profile)
+	testing.expectf(t, err == want, "%s: got %v, want %v", name, err, want)
+	testing.expect(t, profile.scores == nil, "rejected profile must not keep scores")
+}
+
+@(test)
+residency_profile_round_trip_preserves_scores :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "roundtrip")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/profile.tsprof", dir)
+
+	profile: Residency_Profile
+	testing.expect(t, residency_profile_init(&profile, 0xfeedbeef, 3, 4) == .None, "init must succeed")
+	defer residency_profile_destroy(&profile)
+	for &score, index in profile.scores {
+		score = f32(index) * 0.25
+	}
+	residency_profile_record_tokens(&profile, 42)
+
+	wrote, err := residency_profile_save_atomic(path, &profile)
+	testing.expect_value(t, err, Residency_Profile_Error.None)
+	testing.expect(t, wrote, "first save with dirty tokens must write")
+	testing.expect_value(t, profile.dirty_tokens, u64(0))
+
+	loaded, load_err := residency_profile_load(path, 0xfeedbeef, 3, 4)
+	defer residency_profile_destroy(&loaded)
+	testing.expect_value(t, load_err, Residency_Profile_Error.None)
+	testing.expect_value(t, loaded.total_tokens, u64(42))
+	testing.expect_value(t, loaded.fingerprint, u64(0xfeedbeef))
+	testing.expect_value(t, loaded.layer_count, 3)
+	testing.expect_value(t, loaded.expert_count, 4)
+	testing.expect_value(t, len(loaded.scores), 12)
+	for score, index in loaded.scores {
+		testing.expect_value(t, score, profile.scores[index])
+	}
+}
+
+@(test)
+residency_profile_save_skips_zero_dirty_tokens :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "zero-dirty")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/profile.tsprof", dir)
+
+	profile: Residency_Profile
+	testing.expect(t, residency_profile_init(&profile, 7, 2, 4) == .None, "init must succeed")
+	defer residency_profile_destroy(&profile)
+
+	wrote, err := residency_profile_save_atomic(path, &profile)
+	testing.expect_value(t, err, Residency_Profile_Error.None)
+	testing.expect(t, !wrote, "save with no dirty tokens must not write")
+	testing.expect(t, !os.exists(path), "no file may appear without dirty tokens")
+
+	residency_profile_record_tokens(&profile, 7)
+	wrote, err = residency_profile_save_atomic(path, &profile)
+	testing.expect(t, wrote && err == .None, "save with dirty tokens must write")
+
+	sentinel := transmute([]u8)string("sentinel")
+	profile_test_write_bytes(t, path, sentinel)
+	wrote, err = residency_profile_save_atomic(path, &profile)
+	testing.expect_value(t, err, Residency_Profile_Error.None)
+	testing.expect(t, !wrote, "clean save must not write")
+	data, read_err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, read_err == nil, "file must stay readable")
+	testing.expect(t, string(data) == "sentinel", "clean save must leave the file untouched")
+}
+
+@(test)
+residency_profile_load_reports_missing_file_as_not_found :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "missing")
+	defer os.remove_all(dir)
+
+	profile, err := residency_profile_load(fmt.tprintf("%s/none.tsprof", dir), 1, 2, 4)
+	defer residency_profile_destroy(&profile)
+	testing.expect_value(t, err, Residency_Profile_Error.Not_Found)
+}
+
+@(test)
+residency_profile_load_rejects_bad_files :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "corrupt")
+	defer os.remove_all(dir)
+	good := profile_test_fixture(t, fmt.tprintf("%s/good.tsprof", dir))
+	fp := u64(0xabcd)
+
+	profile_test_expect_load_error(t, dir, "wrong-fingerprint", good, fp + 1, 2, 4, .Fingerprint_Mismatch)
+	profile_test_expect_load_error(t, dir, "wrong-dims", good, fp, 4, 2, .Dimension_Mismatch)
+	profile_test_expect_load_error(t, dir, "short-header", good[:10], fp, 2, 4, .Truncated)
+	profile_test_expect_load_error(t, dir, "truncated-body", good[:len(good) - 4], fp, 2, 4, .Truncated)
+
+	trailing := make([]u8, len(good) + 4, context.temp_allocator)
+	copy(trailing, good)
+	profile_test_expect_load_error(t, dir, "trailing-bytes", trailing, fp, 2, 4, .Corrupt)
+
+	bad_magic := slice.clone(good, context.temp_allocator)
+	bad_magic[0] = 'X'
+	profile_test_expect_load_error(t, dir, "bad-magic", bad_magic, fp, 2, 4, .Bad_Magic)
+
+	bad_version := slice.clone(good, context.temp_allocator)
+	bad_version[4] = 2
+	profile_test_expect_load_error(t, dir, "bad-version", bad_version, fp, 2, 4, .Bad_Version)
+
+	nan_score := slice.clone(good, context.temp_allocator)
+	nan_bits := u32(0x7fc00000)
+	nan_score[len(nan_score) - 4] = u8(nan_bits)
+	nan_score[len(nan_score) - 3] = u8(nan_bits >> 8)
+	nan_score[len(nan_score) - 2] = u8(nan_bits >> 16)
+	nan_score[len(nan_score) - 1] = u8(nan_bits >> 24)
+	profile_test_expect_load_error(t, dir, "nan-score", nan_score, fp, 2, 4, .Invalid_Score)
+
+	negative_score := slice.clone(good, context.temp_allocator)
+	negative_bits := u32(0xbf800000)
+	negative_score[32] = u8(negative_bits)
+	negative_score[33] = u8(negative_bits >> 8)
+	negative_score[34] = u8(negative_bits >> 16)
+	negative_score[35] = u8(negative_bits >> 24)
+	profile_test_expect_load_error(t, dir, "negative-score", negative_score, fp, 2, 4, .Invalid_Score)
+}
+
+@(test)
+residency_profile_top_experts_orders_descending_with_stable_ties :: proc(t: ^testing.T) {
+	scores := []f32{0, 3, 3, 1, 5, 0, 2, 4}
+
+	top, err := residency_profile_top_experts(scores, 2, 4, 4)
+	defer delete(top)
+	testing.expect_value(t, err, Residency_Profile_Error.None)
+	testing.expect_value(t, len(top), 4)
+	expected := [4]Expert_Heat{{1, 0, 5}, {1, 3, 4}, {0, 1, 3}, {0, 2, 3}}
+	for want, index in expected {
+		testing.expect_value(t, top[index], want)
+	}
+
+	all, all_err := residency_profile_top_experts(scores, 2, 4, 100)
+	defer delete(all)
+	testing.expect_value(t, all_err, Residency_Profile_Error.None)
+	testing.expect_value(t, len(all), 6)
+	for index in 1 ..< len(all) {
+		testing.expect(t, all[index - 1].score >= all[index].score, "top experts must be sorted descending")
+	}
+
+	none, none_err := residency_profile_top_experts(scores, 2, 4, 0)
+	defer delete(none)
+	testing.expect_value(t, none_err, Residency_Profile_Error.None)
+	testing.expect_value(t, len(none), 0)
+
+	_, bad_err := residency_profile_top_experts(scores, 3, 4, 2)
+	testing.expect_value(t, bad_err, Residency_Profile_Error.Invalid_Argument)
+}
+
+@(test)
+residency_profile_seed_blends_with_live_hits :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (4 << 20),
+	}
+	testing.expect(t, residency_manager_init(&manager, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&manager)
+
+	for _ in 0 ..< 4 {
+		residency_record_access(&manager, 0, 1, 0)
+	}
+
+	scores := make([]f32, 8, context.temp_allocator)
+	scores[1] = 10
+	testing.expect(t, residency_profile_seed_table(&manager, scores, 0.5) == .None, "seed must succeed")
+
+	out := make([]f32, 8, context.temp_allocator)
+	testing.expect(t, residency_profile_export_table(&manager, out) == .None, "export must succeed")
+	testing.expect_value(t, out[1], f32(7))
+	testing.expect_value(t, out[0], f32(0))
+
+	residency_record_access(&manager, 0, 1, 1)
+	testing.expect(t, residency_profile_export_table(&manager, out) == .None, "export must succeed")
+	testing.expect_value(t, out[1], f32(8))
+}
+
+@(test)
+residency_profile_seed_warm_starts_l1_on_first_access :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (4 << 20),
+	}
+	testing.expect(t, residency_manager_init(&manager, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&manager)
+
+	scores := make([]f32, 8, context.temp_allocator)
+	scores[6] = 8
+	testing.expect(t, residency_profile_seed_table(&manager, scores) == .None, "seed must succeed")
+
+	testing.expect_value(t, residency_record_access(&manager, 1, 2, 0), Residency_Access.Promoted)
+	testing.expect_value(t, residency_record_access(&manager, 0, 0, 0), Residency_Access.Miss)
+}
+
+@(test)
+residency_profile_seed_rejects_invalid_input_without_changes :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (4 << 20),
+	}
+	testing.expect(t, residency_manager_init(&manager, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&manager)
+
+	scores := make([]f32, 8, context.temp_allocator)
+	scores[2] = 9
+	scores[3] = -1
+	testing.expect_value(t, residency_profile_seed_table(&manager, scores), Residency_Profile_Error.Invalid_Score)
+	testing.expect_value(t, manager.access[2].hits, u32(0))
+
+	testing.expect_value(t, residency_profile_seed_table(&manager, scores[:4]), Residency_Profile_Error.Invalid_Argument)
+}
+
+@(test)
+residency_profile_flush_exports_table_and_skips_idle_runs :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "flush")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/profile.tsprof", dir)
+
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (4 << 20),
+	}
+	testing.expect(t, residency_manager_init(&manager, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&manager)
+
+	profile: Residency_Profile
+	testing.expect(t, residency_profile_init(&profile, 99, 2, 4) == .None, "init must succeed")
+	defer residency_profile_destroy(&profile)
+
+	wrote, err := residency_profile_flush(path, &profile, &manager)
+	testing.expect(t, !wrote && err == .None, "idle flush must not write")
+	testing.expect(t, !os.exists(path), "idle flush must not create a file")
+
+	residency_record_access(&manager, 1, 3, 0)
+	residency_record_access(&manager, 1, 3, 1)
+	residency_profile_record_tokens(&profile, 2)
+	wrote, err = residency_profile_flush(path, &profile, &manager)
+	testing.expect(t, wrote && err == .None, "flush with dirty tokens must write")
+
+	loaded, load_err := residency_profile_load(path, 99, 2, 4)
+	defer residency_profile_destroy(&loaded)
+	testing.expect_value(t, load_err, Residency_Profile_Error.None)
+	testing.expect_value(t, loaded.scores[7], f32(2))
+	testing.expect_value(t, loaded.total_tokens, u64(2))
+}
+
+@(test)
+residency_profile_fingerprint_tracks_model_files :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "fingerprint")
+	defer os.remove_all(dir)
+	small := fmt.tprintf("%s/model-a.gguf", dir)
+	large := fmt.tprintf("%s/model-b.gguf", dir)
+	profile_test_write_bytes(t, small, transmute([]u8)string("abc"))
+	profile_test_write_bytes(t, large, transmute([]u8)string("abcdef"))
+
+	first, first_err := residency_profile_fingerprint({small})
+	again, again_err := residency_profile_fingerprint({small})
+	testing.expect(t, first_err == .None && again_err == .None, "stat of an existing file must succeed")
+	testing.expect_value(t, first, again)
+
+	other, other_err := residency_profile_fingerprint({large})
+	testing.expect(t, other_err == .None, "stat of a second file must succeed")
+	testing.expect(t, other != first, "a different file must change the fingerprint")
+
+	sharded, sharded_err := residency_profile_fingerprint({small, large})
+	testing.expect(t, sharded_err == .None && sharded != first, "shard list must change the fingerprint")
+
+	_, missing_err := residency_profile_fingerprint({fmt.tprintf("%s/absent.gguf", dir)})
+	testing.expect_value(t, missing_err, Residency_Profile_Error.Stat_Failed)
+	_, empty_err := residency_profile_fingerprint(nil)
+	testing.expect_value(t, empty_err, Residency_Profile_Error.Invalid_Argument)
+}
+
+@(test)
+residency_profile_cache_dir_prefers_xdg_then_home :: proc(t: ^testing.T) {
+	xdg := residency_profile_cache_dir("/xdg", "/home/user", context.temp_allocator)
+	testing.expect_value(t, xdg, "/xdg/ternshift/profiles")
+
+	home := residency_profile_cache_dir("", "/home/user", context.temp_allocator)
+	testing.expect_value(t, home, "/home/user/.cache/ternshift/profiles")
+
+	relative := residency_profile_cache_dir("relative/cache", "/home/user", context.temp_allocator)
+	testing.expect_value(t, relative, "/home/user/.cache/ternshift/profiles")
+
+	fallback := residency_profile_cache_dir("", "", context.temp_allocator)
+	testing.expect_value(t, fallback, "/tmp/ternshift-profiles")
+}
+
+@(test)
+residency_profile_ensure_dir_accepts_existing_directory :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "ensure")
+	defer os.remove_all(dir)
+
+	testing.expect_value(t, residency_profile_ensure_dir(dir), Residency_Profile_Error.None)
+	nested := fmt.tprintf("%s/a/b", dir)
+	testing.expect_value(t, residency_profile_ensure_dir(nested), Residency_Profile_Error.None)
+	testing.expect_value(t, residency_profile_ensure_dir(nested), Residency_Profile_Error.None)
+	testing.expect_value(t, residency_profile_ensure_dir(""), Residency_Profile_Error.Invalid_Argument)
+}
