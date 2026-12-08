@@ -4,28 +4,37 @@ import "core:mem"
 
 // NGRAM_MIN_ORDER and NGRAM_MAX_ORDER bound the suffix lengths the drafter
 // matches. Longer suffixes are tried first because they predict better.
-NGRAM_MIN_ORDER :: 2
-NGRAM_MAX_ORDER :: 4
+NGRAM_MIN_ORDER :: 1
+NGRAM_MAX_ORDER :: 8
+
+// NGRAM_VOTE_CANDIDATES bounds how many earlier occurrences of the chosen
+// suffix vote on the next token. The continuation with the most votes wins;
+// ties go to the most recent occurrence.
+NGRAM_VOTE_CANDIDATES :: 8
 
 // NGRAM_MIN_WINDOW is the smallest history `ngram_drafter_init` accepts. It
 // must comfortably hold the longest suffix plus a few continuation tokens.
 NGRAM_MIN_WINDOW :: 8
 
 // Ngram_Slot is one open-addressed entry of the n-gram index. `last` is the
-// absolute index right after the most recent occurrence of the gram and `prev`
-// the index right after the occurrence before it. Zero marks an empty slot:
-// every indexed gram ends at index two or later, so no real occurrence is zero.
+// absolute index right after the most recent occurrence of the gram. Zero
+// marks an empty slot: every indexed gram ends at index one or later, so no
+// real occurrence is zero. Earlier occurrences are reached through the
+// drafter's link table, keyed by occurrence end and order.
 Ngram_Slot :: struct {
 	hash: u64,
 	last: int,
-	prev: int,
 }
 
 // Ngram_Drafter is a prompt-lookup drafter. It keeps the last `max_tokens`
 // tokens of the prompt and the committed generation in a ring, and an
-// open-addressed table that maps every order 2..4 suffix to its most recent
-// earlier occurrence. Drafting copies the tokens that followed that occurrence,
-// so the drafter needs no model weights and no per-step heap allocation.
+// open-addressed table that maps every order 1..8 suffix to its most recent
+// occurrence. A link table records, per ring position and order, the previous
+// occurrence of the same gram, so drafting can walk recent occurrences and
+// pick the most frequent continuation. Drafting copies the tokens that
+// followed the winning occurrence, so the drafter needs no model weights and
+// no per-step heap allocation. Every token fed to `ngram_drafter_ingest` is
+// indexed, prompt and verified generation alike.
 //
 // Indexing is bounded: slots of evicted tokens are never deleted one by one.
 // When the table reaches half its size the whole index is rebuilt from the
@@ -37,6 +46,7 @@ Ngram_Drafter :: struct {
 	allocator:  mem.Allocator,
 	history:    []i32,
 	slots:      []Ngram_Slot,
+	links:      []int,
 	max_draft:  int,
 	// total counts every token ever ingested, so absolute indices stay valid
 	// across ring wraps. The live window is the last len(history) of them.
@@ -47,9 +57,11 @@ Ngram_Drafter :: struct {
 
 // ngram_drafter_init allocates the ring and the index for a window of
 // `max_tokens` tokens and drafts of up to `max_draft` tokens. The table is
-// sized to eight slots per window token, rounded up to a power of two, so
-// memory is about 24 bytes per slot. It returns false for an invalid size or
-// when allocation fails. Call `ngram_drafter_destroy` on success.
+// sized to sixteen slots per window token, rounded up to a power of two, so
+// the half-full rebuild limit stays above the most grams a window can hold.
+// It also allocates one link per window position and order. Memory is about
+// 16 bytes per slot plus 8 bytes per link. It returns false for an invalid
+// size or when allocation fails. Call `ngram_drafter_destroy` on success.
 ngram_drafter_init :: proc(
 	d: ^Ngram_Drafter,
 	max_tokens: int,
@@ -61,7 +73,7 @@ ngram_drafter_init :: proc(
 		return false
 	}
 	table_len := 64
-	for table_len < 8 * max_tokens {
+	for table_len < 16 * max_tokens {
 		table_len <<= 1
 	}
 	history, history_err := make([]i32, max_tokens, allocator)
@@ -73,10 +85,18 @@ ngram_drafter_init :: proc(
 		delete(history, allocator)
 		return false
 	}
+	link_count := max_tokens * (NGRAM_MAX_ORDER - NGRAM_MIN_ORDER + 1)
+	links, links_err := make([]int, link_count, allocator)
+	if links_err != nil {
+		delete(history, allocator)
+		delete(slots, allocator)
+		return false
+	}
 	d^ = {
 		allocator  = allocator,
 		history    = history,
 		slots      = slots,
+		links      = links,
 		max_draft  = max_draft,
 		slot_limit = table_len / 2,
 	}
@@ -95,6 +115,9 @@ ngram_drafter_destroy :: proc(d: ^Ngram_Drafter) {
 	if len(d.slots) > 0 {
 		delete(d.slots, d.allocator)
 	}
+	if len(d.links) > 0 {
+		delete(d.links, d.allocator)
+	}
 	d^ = {}
 }
 
@@ -105,11 +128,15 @@ ngram_drafter_reset :: proc(d: ^Ngram_Drafter) {
 	d.total = 0
 	d.used_slots = 0
 	mem.zero_slice(d.slots)
+	mem.zero_slice(d.links)
 }
 
 // ngram_drafter_ingest appends prompt or committed tokens and indexes every
-// order 2..4 suffix they complete. Each token costs O(1) hashing work, and
+// order 1..8 suffix they complete. Each token costs O(1) hashing work, and
 // nothing is allocated. Old tokens fall out of the window as the ring wraps.
+// Callers must ingest every committed token (prompt, accepted drafts and the
+// bonus token), which both speculative loops already do, so generated text
+// becomes part of the index just like the prompt.
 ngram_drafter_ingest :: proc(d: ^Ngram_Drafter, tokens: []i32) {
 	ensure(d != nil, "drafter must not be nil")
 	ensure(len(d.history) > 0, "drafter must be initialised before ingest")
@@ -131,10 +158,12 @@ ngram_drafter_ingest :: proc(d: ^Ngram_Drafter, tokens: []i32) {
 }
 
 // ngram_drafter_draft proposes up to `min(len(out_draft), max_draft)` tokens
-// that are likely to come next. It tries suffixes of length 4, 3 and 2 and
-// uses the most recent earlier occurrence of the first one that matches. The
-// returned count is 0 when no suffix has an earlier match, and then the caller
-// should decode one token as usual (M=1).
+// that are likely to come next. It tries suffixes of length 8 down to 1. For
+// the first length with an earlier match it collects up to
+// NGRAM_VOTE_CANDIDATES earlier occurrences, most recent first, votes on the
+// next token, and copies the continuation of the winner (most frequent, ties
+// to the most recent). The returned count is 0 when no suffix has an earlier
+// match, and then the caller should decode one token as usual (M=1).
 //
 // The copy may run past the end of the known history. Then it repeats the
 // tokens it has just drafted, which handles periodic text well.
@@ -148,7 +177,7 @@ ngram_drafter_draft :: proc(d: ^Ngram_Drafter, out_draft: []i32) -> int {
 		if d.total < order {
 			continue
 		}
-		start := ngram_find_previous(d, order)
+		start := ngram_best_continuation(d, order)
 		if start == 0 {
 			continue
 		}
@@ -157,12 +186,101 @@ ngram_drafter_draft :: proc(d: ^Ngram_Drafter, out_draft: []i32) -> int {
 	return 0
 }
 
-// ngram_insert records that the gram of `order` ending at `end` occurred there.
-// A gram that is already indexed keeps its slot, and its previous `last`
-// moves to `prev`.
+// ngram_best_continuation votes over earlier occurrences of the current
+// suffix of length `order`. It walks up to NGRAM_VOTE_CANDIDATES occurrences
+// most-recent-first via the link table, counts continuations, and returns the
+// index right after the most recent occurrence carrying the winning token
+// (most frequent, ties to the most recent). Returns 0 when there is no
+// earlier in-window occurrence. The candidate list is a fixed-size stack array.
+@(private)
+ngram_best_continuation :: proc(d: ^Ngram_Drafter, order: int) -> int {
+	starts: [NGRAM_VOTE_CANDIDATES]int
+	nexts: [NGRAM_VOTE_CANDIDATES]i32
+	count := 0
+	end := ngram_previous_end(d, order)
+	window_start := max(0, d.total - len(d.history))
+	for end != 0 && count < NGRAM_VOTE_CANDIDATES {
+		if end - order < window_start || end >= d.total {
+			break
+		}
+		if end < d.total && !ngram_grams_equal(d, end, d.total, order) {
+			break
+		}
+		starts[count] = end
+		nexts[count] = ngram_token_at(d, end)
+		count += 1
+		end = ngram_link_prev(d, starts[count - 1], order)
+	}
+	if count == 0 {
+		return 0
+	}
+	best := 0
+	best_votes := 0
+	for i in 0 ..< count {
+		votes := 0
+		for j in 0 ..< count {
+			if nexts[j] == nexts[i] {
+				votes += 1
+			}
+		}
+		if votes > best_votes {
+			best_votes = votes
+			best = i
+		}
+	}
+	return starts[best]
+}
+
+@(private)
+ngram_previous_end :: proc(d: ^Ngram_Drafter, order: int) -> int {
+	hash := ngram_hash_at(d, d.total, order)
+	mask := len(d.slots) - 1
+	index := int(hash & u64(mask))
+	for {
+		slot := d.slots[index]
+		if slot.last == 0 {
+			return 0
+		}
+		if slot.hash == hash {
+			previous := slot.last
+			if previous >= d.total {
+				previous = ngram_link_prev(d, d.total, order)
+			}
+			return previous
+		}
+		index = (index + 1) & mask
+	}
+}
+
+// ngram_token_at returns the token at absolute position `pos`, reading the
+// ring. Positions past the known history are the caller's draft, handled in
+// ngram_copy_continuation.
+@(private)
+ngram_token_at :: proc(d: ^Ngram_Drafter, pos: int) -> i32 {
+	return d.history[pos % len(d.history)]
+}
+
+// ngram_link_prev returns the occurrence before `end`, or 0. Links are keyed
+// by ring position and order; a stale link from a wrapped ring reads as 0
+// when its target is outside the live window, which callers check, and the
+// token check in ngram_best_continuation guards the gram itself.
+@(private)
+ngram_link_prev :: proc(d: ^Ngram_Drafter, end, order: int) -> int {
+	orders := NGRAM_MAX_ORDER - NGRAM_MIN_ORDER + 1
+	index := (end % len(d.history)) * orders + (order - NGRAM_MIN_ORDER)
+	return d.links[index]
+}
+
+// ngram_insert records that the gram of `order` ending at `end` occurred
+// there, and links it to the previous occurrence of the same gram. The link
+// overwrites whatever the ring position held from the previous wrap, so a
+// wrapped window never resurrects a stale chain beyond the token check and
+// the window bound in ngram_best_continuation.
 @(private)
 ngram_insert :: proc(d: ^Ngram_Drafter, order, end: int) {
 	hash := ngram_hash_at(d, end, order)
+	orders := NGRAM_MAX_ORDER - NGRAM_MIN_ORDER + 1
+	link_index := (end % len(d.history)) * orders + (order - NGRAM_MIN_ORDER)
 	mask := len(d.slots) - 1
 	index := int(hash & u64(mask))
 	for {
@@ -170,12 +288,12 @@ ngram_insert :: proc(d: ^Ngram_Drafter, order, end: int) {
 		if slot.last == 0 {
 			slot.hash = hash
 			slot.last = end
-			slot.prev = 0
+			d.links[link_index] = 0
 			d.used_slots += 1
 			return
 		}
 		if slot.hash == hash {
-			slot.prev = slot.last
+			d.links[link_index] = slot.last
 			slot.last = end
 			return
 		}
@@ -188,6 +306,7 @@ ngram_insert :: proc(d: ^Ngram_Drafter, order, end: int) {
 @(private)
 ngram_drafter_rebuild :: proc(d: ^Ngram_Drafter) {
 	mem.zero_slice(d.slots)
+	mem.zero_slice(d.links)
 	d.used_slots = 0
 	window_start := max(0, d.total - len(d.history))
 	for end in window_start + 1 ..= d.total {
@@ -196,40 +315,6 @@ ngram_drafter_rebuild :: proc(d: ^Ngram_Drafter) {
 				ngram_insert(d, order, end)
 			}
 		}
-	}
-}
-
-// ngram_find_previous returns the index right after the most recent earlier
-// occurrence of the current suffix of length `order`, or 0 when there is none
-// in the window. The suffix itself is the newest entry, so `prev` is used.
-@(private)
-ngram_find_previous :: proc(d: ^Ngram_Drafter, order: int) -> int {
-	total := d.total
-	window_start := max(0, total - len(d.history))
-	hash := ngram_hash_at(d, total, order)
-	mask := len(d.slots) - 1
-	index := int(hash & u64(mask))
-	for {
-		slot := d.slots[index]
-		if slot.last == 0 {
-			return 0
-		}
-		if slot.hash == hash {
-			previous := slot.last
-			if previous >= total {
-				previous = slot.prev
-			}
-			// A hash match is not proof, and an old entry may point at a
-			// slot the ring has reused. Both cases compare the actual tokens.
-			if previous == 0 || previous - order < window_start {
-				return 0
-			}
-			if !ngram_grams_equal(d, previous, total, order) {
-				return 0
-			}
-			return previous
-		}
-		index = (index + 1) & mask
 	}
 }
 
