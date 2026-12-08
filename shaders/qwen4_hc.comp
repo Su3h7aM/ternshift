@@ -4,7 +4,8 @@
 
 // Four-stream Hyper-Connections stages. Dispatch operation 0 (stream RMSNorm),
 // 1 (down/inject projection), 2 (up projection and stream mix), 3 (residual
-// injection), or 4 (expand a width vector into identical stream copies).
+// injection), 4 (expand a width vector into identical stream copies), or 5
+// (operation 2 over a whole token-major buffer, one token per workgroup row).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer Residual {
@@ -135,5 +136,27 @@ void main() {
 			return;
 		}
 		residual.values[index] = expand_input.values[index % params.width];
+	}
+
+	if (params.operation == 5u) {
+		if (index >= params.width) {
+			return;
+		}
+		uint token = gl_WorkGroupID.y;
+		uint gate_base = token * flat_width;
+		uint normed_base = token * flat_width;
+		uint proj_base = token * params.low_rank;
+		float sum = 0.0;
+		for (uint stream = 0u; stream < params.streams; ++stream) {
+			uint row = stream * params.width + index;
+			float gate_logit = 0.0;
+			uint base = row * params.low_rank;
+			for (uint rank = 0u; rank < params.low_rank; ++rank) {
+				gate_logit = fma(up_weight.values[gate_base + base + rank], projection.values[proj_base + rank], gate_logit);
+			}
+			sum = fma(normed.values[normed_base + row], sigmoid(gate_logit), sum);
+		}
+		mixer.values[token * params.width + index] = sum / float(params.streams);
+		return;
 	}
 }

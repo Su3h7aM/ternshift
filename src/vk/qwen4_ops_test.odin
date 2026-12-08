@@ -3,6 +3,7 @@ package vk
 import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:mem"
 import "core:testing"
 import "vendor:vulkan"
 import "../cpu"
@@ -761,6 +762,90 @@ qwen4_hc_stages_match_cpu :: proc(t: ^testing.T) {
 	}
 	defer delete(expanded_got)
 	qwen4_expect_close(t, expanded_got, expanded_expected, "HC expand")
+
+	// Operation 5 is operation 2 over a whole token-major buffer. Its batch
+	// set binds the ones row as the one-rank projection, so the gate logit is
+	// gate[t, row] * 1.0 and the mix is bit-identical to the per-token
+	// operation-2 loop the batched prefill used before.
+	tokens :: 4
+	normed_batch := make([]f32, tokens*flat_width)
+	defer delete(normed_batch)
+	qwen4_fill_random(normed_batch, 0x8105, 0.25)
+	gate_batch := make([]f32, tokens*flat_width)
+	defer delete(gate_batch)
+	for &value, i in gate_batch {
+		value = 0.5 + f32(i%9)*0.2
+	}
+	ones_batch := make([]f32, tokens)
+	defer delete(ones_batch)
+	for &value in ones_batch {
+		value = 1.0
+	}
+	want_batch := make([]f32, tokens*width)
+	defer delete(want_batch)
+	for token in 0..<tokens {
+		for channel in 0..<width {
+			sum: f32
+			for stream in 0..<streams {
+				row := stream*width + channel
+				logit := gate_batch[token*flat_width+row]
+				sum += normed_batch[token*flat_width+row] * (1.0/(1.0+math.exp(-logit)))
+			}
+			want_batch[token*width+channel] = sum / f32(streams)
+		}
+	}
+	normed_batch_buffer, normed_batch_ok := qwen4_upload_f32(t, &ctx, normed_batch)
+	if !normed_batch_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &normed_batch_buffer)
+	gate_batch_buffer, gate_batch_ok := qwen4_upload_f32(t, &ctx, gate_batch)
+	if !gate_batch_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &gate_batch_buffer)
+	projection_batch_buffer, projection_batch_ok := qwen4_upload_f32(t, &ctx, ones_batch)
+	if !projection_batch_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &projection_batch_buffer)
+	zero_out := make([]f32, tokens*width)
+	defer delete(zero_out)
+	mixer_batch_buffer, mixer_batch_ok := qwen4_upload_f32(t, &ctx, zero_out)
+	if !mixer_batch_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &mixer_batch_buffer)
+	batch_buffers := []^Buffer{
+		&residual_buffer, &norm_buffer, &down_buffer, &gate_batch_buffer,
+		&normed_batch_buffer, &projection_batch_buffer, &mixer_batch_buffer,
+		&inject_buffer, &expand_buffer,
+	}
+	command5, command5_err := cmd_begin(&ctx)
+	if command5_err != .None {
+		testing.expectf(t, false, "HC op5 cmd_begin: %s", vk_error_string(command5_err))
+		return
+	}
+	cmd_bind_pipeline(&command5, &pipeline.pipeline)
+	if bind_err := cmd_bind_buffers(&command5, pipeline.set, batch_buffers); bind_err != .None {
+		cmd_cancel(&command5)
+		testing.expectf(t, false, "HC op5 bind: %s", vk_error_string(bind_err))
+		return
+	}
+	op5_params := Qwen4_HC_Params{operation = 5, streams = streams, width = width, low_rank = 1, eps = eps}
+	cmd_push_constants(&command5, &pipeline.pipeline, &op5_params, u32(size_of(op5_params)))
+	cmd_dispatch(&command5, u32((width+63)/64), tokens)
+	if err := cmd_end_and_submit(&command5); err != .None {
+		testing.expectf(t, false, "HC op5 dispatch: %s", vk_error_string(err))
+		return
+	}
+	got_batch, got_batch_ok := qwen4_download_f32(t, &ctx, &mixer_batch_buffer, tokens*width)
+	if !got_batch_ok {
+		return
+	}
+	defer delete(got_batch)
+	qwen4_expect_close(t, got_batch, want_batch, "HC op5 token mix")
+	_ = mem.compare
 }
 
 // ---------------------------------------------------------------------------
