@@ -13,7 +13,7 @@
 // The measurements reuse the package backends directly: `cpu.mat_vec` /
 // `cpu.mat_mul` on the host and the Wave64 GEMV/GEMM compute shaders through
 // `vk` on the GPU, with the exact push-constant and binding ABIs the model
-// executors use. CLI-UNIFIED wires `cmd_quant_bench` into src/main.odin.
+// executors use. Run it with `ternshift quant-bench`.
 package main
 
 import "core:fmt"
