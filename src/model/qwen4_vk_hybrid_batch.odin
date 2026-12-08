@@ -22,9 +22,9 @@ import vk "../vk"
 //   - the 30 GDN layers use `qwen4_gdn_trunk.comp` in sub-chunks of five
 //     tokens (its token limit), the 10 QSA layers `qwen4_qsa_batch.comp`;
 //   - hyper-connection pre-mixes run norm (per-token descriptor offsets into a
-//     replicated-norm buffer), down/up GEMMs and the `qwen4_hc.comp` stream
-//     mix per token; `qwen4_hc_fused.comp` is used only for post-mix inject
-//     and expand, never for pre-mix;
+//     replicated-norm buffer), down/up GEMMs and one token-axis `qwen4_hc.comp`
+//     operation-5 stream mix dispatch per mixer; `qwen4_hc_fused.comp` is used
+//     only for post-mix inject and expand, never for pre-mix;
 //   - MoE routes on the host (`qwen4_router_cpu_route_batch`), buckets by
 //     counting sort (`qwen4_batch_routes.odin`), runs VRAM-hit buckets as
 //     grouped GEMMs on the GPU (single-token buckets through the same GEMM
@@ -243,7 +243,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	score_b:       vk.Buffer,
 	mask_b:        vk.Buffer,
 	// Descriptor sets. Mixer-indexed arrays are `layer*2+mixer` with the
-	// head mixer at `layers*2`; mix sets add the token index.
+	// head mixer at `layers*2`.
 	hc_norm_scaled: []vulkan.DescriptorSet,
 	hc_norm_plain:  []vulkan.DescriptorSet,
 	hc_mix:         []vulkan.DescriptorSet,
@@ -606,7 +606,7 @@ qwen4_vk_hybrid_batch_create_pool :: proc(
 		}
 	}
 	subchunks := qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
-	set_count := u64((layers*2+1)*QWEN4_VK_HYBRID_BATCH_MAX_TOKENS) +
+	set_count := u64(layers*2+1) +
 		u64(layers*subchunks) + u64(len(executor.slabs))*3 + u64(layers)*50 + 4096
 	if set_count == 0 || set_count > u64(max(u32))/16 {
 		return .Invalid_Argument
@@ -788,7 +788,7 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok := true
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_norm_scaled, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_norm_plain, mixers, allocator, loc)
-	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_mix, mixers*QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_mix, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_down_low, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_down_inj, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_up, mixers, allocator, loc)
@@ -1108,23 +1108,23 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return post_err
 			}
 			batch.hc_post[set_index] = post_set
-			for token in 0 ..< max_tok {
+			{
 				mix_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
-					qwen4_vk_hybrid_batch_range(&batch.res_b, u64(token*hidden)*size_of(f32), u64(hidden)*size_of(f32)),
+					qwen4_vk_hybrid_batch_whole(&batch.res_b),
 					qwen4_vk_hybrid_batch_whole(mixer.norm),
 					qwen4_vk_hybrid_batch_whole(mixer.down_w),
-					qwen4_vk_hybrid_batch_range(&batch.gate_b, u64(token*hidden)*size_of(f32), u64(hidden)*size_of(f32)),
-					qwen4_vk_hybrid_batch_range(&batch.normed_mix_b, u64(token*hidden)*size_of(f32), u64(hidden)*size_of(f32)),
-					qwen4_vk_hybrid_batch_whole(&tb.ones),
-					qwen4_vk_hybrid_batch_range(mixer.mixed, u64(token*width)*size_of(f32), u64(width)*size_of(f32)),
-					qwen4_vk_hybrid_batch_range(&batch.proj_low_b, u64(token*low)*size_of(f32), u64(low)*size_of(f32)),
-					qwen4_vk_hybrid_batch_range(mixer.mixed, u64(token*width)*size_of(f32), u64(width)*size_of(f32)),
+					qwen4_vk_hybrid_batch_whole(&batch.gate_b),
+					qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b),
+					qwen4_vk_hybrid_batch_whole(&batch.ones_b),
+					qwen4_vk_hybrid_batch_whole(mixer.mixed),
+					qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
+					qwen4_vk_hybrid_batch_whole(mixer.mixed),
 				}
 				mix_set, mix_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, mix_ranges[:])
 				if mix_err != .None {
 					return mix_err
 				}
-				batch.hc_mix[set_index*max_tok+token] = mix_set
+				batch.hc_mix[set_index] = mix_set
 			}
 		}
 		// Per-kind projection GEMM sets.
@@ -1334,23 +1334,23 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			return plain_err
 		}
 		batch.hc_norm_plain[set_index] = plain_set
-		for token in 0 ..< max_tok {
+		{
 			mix_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
-				qwen4_vk_hybrid_batch_range(&batch.res_b, u64(token*hidden)*size_of(f32), u64(hidden)*size_of(f32)),
+				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(&executor.head_norm),
 				qwen4_vk_hybrid_batch_whole(&executor.head_down),
-				qwen4_vk_hybrid_batch_range(&batch.gate_b, u64(token*hidden)*size_of(f32), u64(hidden)*size_of(f32)),
-				qwen4_vk_hybrid_batch_range(&batch.normed_mix_b, u64(token*hidden)*size_of(f32), u64(hidden)*size_of(f32)),
-				qwen4_vk_hybrid_batch_whole(&tb.ones),
-				qwen4_vk_hybrid_batch_range(&batch.head_b, u64(token*width)*size_of(f32), u64(width)*size_of(f32)),
-				qwen4_vk_hybrid_batch_range(&batch.proj_low_b, u64(token*low)*size_of(f32), u64(token*low+low)*size_of(f32)-u64(token*low)*size_of(f32)),
-				qwen4_vk_hybrid_batch_range(&batch.head_b, u64(token*width)*size_of(f32), u64(width)*size_of(f32)),
+				qwen4_vk_hybrid_batch_whole(&batch.gate_b),
+				qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b),
+				qwen4_vk_hybrid_batch_whole(&batch.ones_b),
+				qwen4_vk_hybrid_batch_whole(&batch.head_b),
+				qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
+				qwen4_vk_hybrid_batch_whole(&batch.head_b),
 			}
 			mix_set, mix_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, mix_ranges[:])
 			if mix_err != .None {
 				return mix_err
 			}
-			batch.hc_mix[set_index*max_tok+token] = mix_set
+			batch.hc_mix[set_index] = mix_set
 		}
 	}
 	return .None
@@ -1691,6 +1691,7 @@ qwen4_vk_hybrid_batch_dispatch_hc_op :: proc(
 	streams: int,
 	low_rank: int,
 	groups_x: u32,
+	groups_y: u32 = 1,
 ) {
 	cfg := &executor.weights.cfg
 	pipeline := &executor.pipelines.hc
@@ -1704,7 +1705,7 @@ qwen4_vk_hybrid_batch_dispatch_hc_op :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, groups_x)
+	vk.cmd_dispatch(command, groups_x, groups_y)
 }
 
 @(private)
@@ -1811,16 +1812,14 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	// Stream mix, one `qwen4_hc` operation-2 dispatch per token (the shader
-	// has no token axis; the mix sets carry the per-token offsets).
+	// Stream mix over the whole chunk: one `qwen4_hc` operation-5 dispatch
+	// per mixer, token = gl_WorkGroupID.y over the ones-projection rows.
 	mix_groups := u32(qwen4_vk_hybrid_batch_ceil(width, 64))
-	for token in 0 ..< tokens {
-		qwen4_vk_hybrid_batch_dispatch_hc_op(
-			executor, command,
-			batch.hc_mix[mixer.set_index*QWEN4_VK_HYBRID_BATCH_MAX_TOKENS+token],
-			2, streams, 1, mix_groups,
-		)
-	}
+	qwen4_vk_hybrid_batch_dispatch_hc_op(
+		executor, command,
+		batch.hc_mix[mixer.set_index],
+		5, streams, 1, mix_groups, u32(tokens),
+	)
 	vk.cmd_barrier_compute(command)
 	return .None
 }
