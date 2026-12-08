@@ -2,6 +2,7 @@ package vk
 
 import "core:os"
 import "core:path/filepath"
+import "base:runtime"
 import "core:slice"
 import "vendor:vulkan"
 
@@ -10,8 +11,9 @@ import "vendor:vulkan"
 MAX_PIPELINE_BINDINGS :: 16
 
 // Directories searched for compiled shaders, relative to the working directory.
-// `mise run shaders` writes to build/shaders; the extra entries cover running
-// from src/<package> or from a nested test binary directory.
+// `mise run shaders` writes to <repo>/build/shaders. load_shader also walks
+// the working directory's ancestors and the executable's ancestors (see
+// try_shader), so a binary run from any subdirectory works.
 @(rodata)
 SHADER_DIRECTORIES := [4]string {
 	"build/shaders",
@@ -19,6 +21,14 @@ SHADER_DIRECTORIES := [4]string {
 	"../../build/shaders",
 	"../../../build/shaders",
 }
+
+// Directory this package was compiled from (src/vk). `#file` bakes the
+// source path in; load_shader walks its ancestors, so the shader directory
+// travels with the checkout even when the process runs from an unrelated
+// working directory (worktrees, test harnesses). Empty if the source path was
+// relative at build time.
+@(private)
+SHADER_SOURCE_ROOT :: #directory
 
 // Compiled SPIR-V as read from disk. `bytes` owns the allocation; `words` is a
 // view of the same memory, word aligned for vkCreateShaderModule.
@@ -31,7 +41,53 @@ Shader_Bytecode :: struct {
 // that has it. Allocates with `context.allocator`; release with destroy_shader.
 load_shader :: proc(name: string, allocator := context.allocator) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	for directory in SHADER_DIRECTORIES {
-		full_path, join_err := filepath.join({directory, name}, context.temp_allocator)
+		if found, found_err := try_shader(directory, name, allocator); found_err == .None {
+			return found, .None
+		} else if found_err != .Shader_Not_Found {
+			return {}, found_err
+		}
+	}
+	if len(SHADER_SOURCE_ROOT) > 0 {
+		if found, found_err := find_shader_upward(SHADER_SOURCE_ROOT, name, allocator); found_err == .None {
+			return found, .None
+		} else if found_err != .Shader_Not_Found {
+			return {}, found_err
+		}
+	}
+	// Fallbacks that do not depend on cwd depth: walk the working directory and
+	// the executable's directory, checking <dir>/build/shaders at each level.
+	// A fresh worktree run as `odin test src/model` (cwd anywhere) then finds
+	// the .spv that `mise run shaders` wrote under its own build/, instead of
+	// only the first three ancestor levels SHADER_DIRECTORIES covers.
+	if cwd, cwd_err := os.get_working_directory(context.temp_allocator); cwd_err == nil && len(cwd) > 0 {
+		if found, found_err := find_shader_upward(cwd, name, allocator); found_err == .None {
+			return found, .None
+		} else if found_err != .Shader_Not_Found {
+			return {}, found_err
+		}
+	}
+	if exe, exe_err := os.get_executable_path(context.temp_allocator); exe_err == nil && len(exe) > 0 {
+		exe_dir := filepath.dir(exe)
+		if found, found_err := find_shader_upward(exe_dir, name, allocator); found_err == .None {
+			return found, .None
+		} else if found_err != .Shader_Not_Found {
+			return {}, found_err
+		}
+	}
+	return {}, .Shader_Not_Found
+}
+
+// try_shader reads `<directory>/<name>`, or `<directory>/build/shaders/<name>`
+// when `directory` is a repo root. It returns .Shader_Not_Found when neither
+// exists; other errors (empty, misaligned) are terminal.
+@(private)
+try_shader :: proc(directory: string, name: string, allocator: runtime.Allocator) -> (Shader_Bytecode, Vk_Error) {
+	if len(directory) == 0 {
+		return {}, .Shader_Not_Found
+	}
+	suffixes := [2]string{"", "build/shaders"}
+	for suffix in suffixes {
+		full_path, join_err := filepath.join({directory, suffix, name}, context.temp_allocator)
 		if join_err != nil {
 			continue
 		}
@@ -50,6 +106,24 @@ load_shader :: proc(name: string, allocator := context.allocator) -> (shader: Sh
 		return Shader_Bytecode{bytes = bytes, words = slice.reinterpret([]u32, bytes)}, .None
 	}
 	return {}, .Shader_Not_Found
+}
+
+// find_shader_upward checks `start` and each parent for build/shaders/<name>.
+@(private)
+find_shader_upward :: proc(start: string, name: string, allocator: runtime.Allocator) -> (Shader_Bytecode, Vk_Error) {
+	dir := start
+	for {
+		if found, err := try_shader(dir, name, allocator); err == .None {
+			return found, .None
+		} else if err != .Shader_Not_Found {
+			return {}, err
+		}
+		parent := filepath.dir(dir)
+		if parent == dir || len(parent) == 0 {
+			return {}, .Shader_Not_Found
+		}
+		dir = parent
+	}
 }
 
 // Releases shader bytes. The allocator must be the one load_shader used.
