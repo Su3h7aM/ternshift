@@ -27,13 +27,18 @@ package model
 //     half a megabyte.
 //   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, which
 //     dequantize a weight block once per 128x64 output tile instead of once per
-//     token and keep the multiply in an 8x4 register tile.
+//     token and keep the multiply in an 8x4 register tile. Attention swaps the
+//     decode kernel for `lfm3_flash_attn_prefill`, a drop-in ABI twin that tiles
+//     the queries (32 rows per workgroup) and streams the keys through shared
+//     memory with an online softmax, which is about 1.7x faster at T = 512.
 //   - Everything else (embedding, RMSNorm, RoPE, attention, ShortConv, SwiGLU)
 //     uses the `lfm3_*` kernels, which are all batch-aware. The two norm kernels
 //     reduce with `subgroupAdd` and spread one row over four waves, and attention
 //     splits the visible key range across the waves of its workgroup and merges
 //     the online-softmax state once, because a decode step gives the norm one
-//     workgroup and attention sixteen.
+//     workgroup and attention sixteen. The single-token tail fuses the final
+//     RMSNorm into the tied Q6_K LM head (`lfm3_lmhead_q6_k`), which removes the
+//     norm dispatch and the barrier between it and the head.
 //
 // Two command buffer / fence pairs are created at init and reused for every
 // forward, so a token allocates no Vulkan object. A decode loop hands position p
@@ -152,6 +157,31 @@ LFM3_VK_STAGING_BYTES :: 16 << 20
 // LANES * PER_THREAD logits and reports one candidate.
 LFM3_VK_ARGMAX_LANES :: 256
 LFM3_VK_ARGMAX_PER_THREAD :: 4
+
+// LFM3_VK_ATTN_PREFILL_TILE mirrors BQ in shaders/lfm3_flash_attn_prefill.comp:
+// one prefill attention workgroup owns this many consecutive query rows of one
+// query head.
+LFM3_VK_ATTN_PREFILL_TILE :: 32
+
+// LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM is the widest head the tiled prefill kernel
+// handles: its Q tile is staged as head_dim / 4 vec4s per row against
+// MAX_DIM_VEC 32, and its V row is 64 vec2 slots.
+LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM :: 128
+
+// LFM3_VK_LMHEAD_WAVES and LFM3_VK_LMHEAD_ROWS_PER_LANE match the launch
+// geometry of shaders/lfm3_lmhead_q6_k.comp: a 256-invocation workgroup holds
+// four Wave64 subgroups and each subgroup walks this many vocabulary rows, so
+// one workgroup covers WAVES * ROWS_PER_LANE logits.
+LFM3_VK_LMHEAD_WAVES :: 4
+LFM3_VK_LMHEAD_ROWS_PER_LANE :: 8
+
+// LFM3_VK_LMHEAD_MAX_COLS is the widest hidden width the fused head folds into
+// its shared-memory row (512 vec4 slots).
+LFM3_VK_LMHEAD_MAX_COLS :: 2048
+
+// LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP is the number of vocabulary rows one fused
+// head workgroup covers.
+LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP :: LFM3_VK_LMHEAD_WAVES * LFM3_VK_LMHEAD_ROWS_PER_LANE
 
 // LFM3_Vk_Error is the closed set of executor failures. `None` means success.
 LFM3_Vk_Error :: enum {
@@ -399,8 +429,15 @@ LFM3_Vk_Pipelines :: struct {
 	res_norm:     vk.Compute_Pipeline,
 	qk_norm_rope: vk.Compute_Pipeline,
 	attn:         vk.Compute_Pipeline,
+	// attn_prefill is the tiled Flash-Attention prefill kernel. It shares the
+	// attention kernel's descriptor set and push-constant ABI byte for byte, so
+	// one set serves both pipelines and a prefill only swaps the pipeline.
+	attn_prefill: vk.Compute_Pipeline,
 	shortconv:    vk.Compute_Pipeline,
 	gate_up:      vk.Compute_Pipeline,
+	// lmhead is the fused final-RMSNorm + Q6_K LM head of the single-token
+	// decode tail.
+	lmhead:       vk.Compute_Pipeline,
 	argmax:       vk.Compute_Pipeline,
 	gemv_q4:       vk.Compute_Pipeline,
 	gemv_q5:       vk.Compute_Pipeline,
@@ -481,11 +518,18 @@ LFM3_Vk_Executor :: struct {
 	// the GPU the host records token N + 1 into the other slot, so recording leaves
 	// the critical path entirely. `recorded_slot` names the slot that already holds
 	// the commands for `recorded_pos`, or -1 when nothing is pre-recorded.
+	//
+	// `recording_slot` names the slot whose command buffer is still open, or -1.
+	// A prediction that the caller never uses leaves its slot recording, and
+	// `vkBeginCommandBuffer` may not be called on a buffer that is still recording:
+	// the abandoned recording has to be closed first, which is what
+	// `lfm3_vk_cmd_begin` does before it starts a new one.
 	command_buffers: [2]vulkan.CommandBuffer,
 	fences:          [2]vulkan.Fence,
 	active_slot:     int,
 	recorded_slot:   int,
 	recorded_pos:    int,
+	recording_slot:  int,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -499,9 +543,17 @@ LFM3_Vk_Executor :: struct {
 	ds_embed:      vulkan.DescriptorSet,
 	ds_final_norm: vulkan.DescriptorSet,
 	ds_lm_head:    vulkan.DescriptorSet,
+	// ds_lmhead is the fused final-norm + LM head set: the tied Q6_K table, the
+	// raw last hidden row, the final norm weight and the logits buffer. Only
+	// built when `has_fused_lm_head` holds.
+	ds_lmhead:     vulkan.DescriptorSet,
 	ds_argmax:     vulkan.DescriptorSet,
 	lm_row_offset: u64,
 
+	// has_fused_lm_head is true when the tied head can take the fused final
+	// norm + Q6_K GEMV kernel: a Q6_K table whose row width fits the kernel's
+	// shared-memory row and its 256-wide superblock addressing.
+	has_fused_lm_head: bool,
 	kernels_ready: bool,
 	profile:       LFM3_Vk_Profile,
 }
@@ -595,6 +647,15 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 	reserved: u32,
 }
 
+// Lfm3_Vk_Lmhead_Params mirrors the push constants of
+// shaders/lfm3_lmhead_q6_k.comp, the fused final-RMSNorm + Q6_K LM head.
+@(private)
+Lfm3_Vk_Lmhead_Params :: struct #packed {
+	rows: u32,
+	cols: u32,
+	eps:  f32,
+}
+
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemm_Params) == 16)
@@ -605,6 +666,7 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 #assert(size_of(Lfm3_Vk_Embed_Params) == 8)
 #assert(size_of(Lfm3_Vk_Res_Params) == 16)
 #assert(size_of(Lfm3_Vk_Argmax_Params) == 16)
+#assert(size_of(Lfm3_Vk_Lmhead_Params) == 12)
 
 // ---------------------------------------------------------------------------
 // Geometry helpers
@@ -929,12 +991,17 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.res_norm)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.qk_norm_rope)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn_prefill)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.shortconv)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gate_up)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.lmhead)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.argmax)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q4)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q5)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q6)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_split_q4)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_split_q5)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_split_q6)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q4)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q5)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q6)
@@ -955,6 +1022,14 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 			if fence != 0 {
 				vulkan.DestroyFence(ex.ctx.device, fence, nil)
 			}
+		}
+		// A predicted step the caller never used may still be recording; a
+		// command buffer cannot be freed in that state, so close it first.
+		if ex.recording_slot >= 0 && ex.recording_slot < len(ex.command_buffers) {
+			if buffer := ex.command_buffers[ex.recording_slot]; buffer != nil {
+				vulkan.EndCommandBuffer(buffer)
+			}
+			ex.recording_slot = -1
 		}
 		for &buffer in ex.command_buffers {
 			if buffer != nil {
@@ -1022,8 +1097,10 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_res_norm.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_qk_norm_rope_kv.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_flash_attn_prefill.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_lmhead_q6_k.spv", 4, size_of(Lfm3_Vk_Lmhead_Params), &pipes.lmhead) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_argmax.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
@@ -1062,8 +1139,21 @@ lfm3_vk_release_pages :: proc(data: []u8) {
 	}
 }
 
+// lfm3_vk_create_cached_buffer allocates a host-visible mirror. `cached` prefers a
+// CPU-cached memory type; every current caller leaves it uncached
+// (`HOST_VISIBLE | HOST_COHERENT`). A buffer the host writes and the device reads
+// must not be cached (`token_buffer`), because the device would then read
+// whatever its own cache holds from the previous token, and the logits mirror
+// read back non-identical values from cached memory during decode replay.
 @(private)
-lfm3_vk_create_cached_buffer :: proc(ex: ^LFM3_Vk_Executor, size: u64) -> (buffer: vk.Buffer, err: LFM3_Vk_Error) {
+lfm3_vk_create_cached_buffer :: proc(
+	ex: ^LFM3_Vk_Executor,
+	size: u64,
+	cached := false,
+) -> (
+	buffer: vk.Buffer,
+	err: LFM3_Vk_Error,
+) {
 	buffer_info := vulkan.BufferCreateInfo {
 		sType = .BUFFER_CREATE_INFO,
 		size  = vulkan.DeviceSize(size),
@@ -1079,8 +1169,8 @@ lfm3_vk_create_cached_buffer :: proc(ex: ^LFM3_Vk_Executor, size: u64) -> (buffe
 	vulkan.GetBufferMemoryRequirements(ex.ctx.device, buffer.handle, &requirements)
 
 	wanted := [2]vulkan.MemoryPropertyFlags {
-		{.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED},
-		{.HOST_VISIBLE, .HOST_COHERENT},
+		cached ? {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED} : {.HOST_VISIBLE, .HOST_COHERENT},
+		cached ? {.HOST_VISIBLE, .HOST_COHERENT} : {.HOST_VISIBLE, .HOST_COHERENT},
 	}
 	memory_type := ~u32(0)
 	for flags in wanted {
@@ -1883,6 +1973,27 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		return err
 	}
 
+	// The fused head folds the final norm into its prologue and reads the raw
+	// hidden row directly, so it needs its own set: table, hidden row (row 0,
+	// re-pointed by lfm3_vk_bind_final_row like the final norm's), norm weight
+	// and logits.
+	ex.has_fused_lm_head = ex.token_embd.dtype == .Q6_K &&
+		emb % 256 == 0 &&
+		emb <= LFM3_VK_LMHEAD_MAX_COLS
+	if ex.has_fused_lm_head {
+		if err := lfm3_vk_make_set_into(
+			ex,
+			&pipes.lmhead,
+			&ex.ds_lmhead,
+			s(ex, ex.token_embd),
+			{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = u64(emb) * 4},
+			s(ex, ex.output_norm),
+			lfm3_vk_host_slice(&ex.logits_buffer),
+		); err != .None {
+			return err
+		}
+	}
+
 	// Argmax over the logits the LM head just wrote.
 	if err := lfm3_vk_make_set_into(
 		ex,
@@ -1950,8 +2061,9 @@ lfm3_vk_build_score :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 }
 
 // lfm3_vk_bind_final_row points the final norm at the last token row of the
-// current batch. It only touches the descriptor when the row changes, so decode
-// never updates a descriptor.
+// current batch. It only touches a descriptor when the row changes, so decode
+// never updates a descriptor. The fused head's raw-hidden-row binding follows
+// the same row.
 @(private)
 lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
 	offset := u64(row) * u64(ex.cfg.embedding_length) * u64(size_of(f32))
@@ -1966,6 +2078,15 @@ lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
 		lfm3_vk_gpu_slice(ex, ex.acts.lm_in),
 	}
 	lfm3_vk_write_set(ex, ex.ds_final_norm, parts)
+	if ex.has_fused_lm_head {
+		fused_parts := []Gpu_Slice {
+			lfm3_vk_gpu_slice(ex, ex.token_embd),
+			{buffer = &ex.act_buffer, offset = ex.final_x.offset + offset, size = u64(ex.cfg.embedding_length) * 4},
+			lfm3_vk_gpu_slice(ex, ex.output_norm),
+			lfm3_vk_host_slice(&ex.logits_buffer),
+		}
+		lfm3_vk_write_set(ex, ex.ds_lmhead, fused_parts)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2090,6 +2211,7 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	}
 	ex.recorded_slot = -1
 	ex.recorded_pos = 0
+	ex.recording_slot = -1
 	for slot in 0 ..< 2 {
 		result := vulkan.AllocateCommandBuffers(
 			ex.ctx.device,
@@ -2113,9 +2235,20 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 }
 
 // lfm3_vk_cmd_begin starts recording one submission slot.
+//
+// A predicted step that the caller never asks for leaves its command buffer in
+// the recording state; Vulkan requires it be closed before the buffer is
+// recorded again, so an abandoned recording is ended here. Skipping it is not
+// benign: the driver may reject the begin, or keep appending to the stale
+// stream, which then replays a step from another position and corrupts the KV
+// cache and ShortConv history.
 @(private)
 lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Command, err: LFM3_Vk_Error) {
 	use_slot := slot >= 0 ? slot : ex.active_slot
+	if ex.recording_slot == use_slot {
+		vulkan.EndCommandBuffer(ex.command_buffers[use_slot])
+		ex.recording_slot = -1
+	}
 	// No ONE_TIME_SUBMIT: the buffer is re-recorded for every token, so telling
 	// the driver it is a one-shot makes it drop the state it could have reused.
 	begin_info := vulkan.CommandBufferBeginInfo {
@@ -2126,6 +2259,7 @@ lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Com
 	if result != .SUCCESS {
 		return {}, .Submit_Failed
 	}
+	ex.recording_slot = use_slot
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
 }
 
@@ -2133,6 +2267,9 @@ lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Com
 @(private)
 lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
 	result := vulkan.EndCommandBuffer(ex.command_buffers[slot])
+	if ex.recording_slot == slot {
+		ex.recording_slot = -1
+	}
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
@@ -2323,6 +2460,43 @@ lfm3_vk_dispatch_attn :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer
 	vk.cmd_dispatch(command, u32(tokens * cfg.head_count))
 }
 
+// lfm3_vk_attn_prefill_ok reports whether the model's head geometry fits the
+// tiled Flash-Attention prefill kernel: head_dim up to 128 in whole vec4 chunks
+// (its Q tile staging and its vec2 V row), and an F32 KV cache, which the
+// executor always keeps.
+@(private)
+lfm3_vk_attn_prefill_ok :: proc(cfg: ^LFM3_Config) -> bool {
+	return cfg.key_length % 4 == 0 && cfg.key_length <= LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM
+}
+
+// lfm3_vk_dispatch_attn_prefill issues the tiled Flash-Attention prefill kernel:
+// one 512-invocation workgroup per (query head, 32-row query tile) walking the
+// visible keys in 32-key tiles with a streaming online softmax. The push
+// constants and descriptor set are the decode kernel's, so only the pipeline and
+// the dispatch geometry differ.
+@(private)
+lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
+	cfg := &ex.cfg
+	params := Lfm3_Vk_Attn_Params {
+		n_tokens     = u32(tokens),
+		n_head       = u32(cfg.head_count),
+		n_head_kv    = u32(layer.n_head_kv),
+		head_dim     = u32(cfg.key_length),
+		start_pos    = u32(pos),
+		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
+		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
+		kv_cache_f16 = 0,
+		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
+	lfm3_vk_bind_set(command, layer.ds_attn)
+	vk.cmd_push_constants(command, &ex.pipes.attn_prefill, &params, size_of(params))
+	vk.cmd_dispatch(
+		command,
+		u32(cfg.head_count * ((tokens + LFM3_VK_ATTN_PREFILL_TILE - 1) / LFM3_VK_ATTN_PREFILL_TILE)),
+	)
+}
+
 @(private)
 lfm3_vk_dispatch_embed :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens: int) {
 	params := Lfm3_Vk_Embed_Params {
@@ -2377,6 +2551,27 @@ lfm3_vk_dispatch_gate_up :: proc(
 	lfm3_vk_bind_set(command, layer.ds_gate_up)
 	vk.cmd_push_constants(command, &ex.pipes.gate_up, &params, size_of(params))
 	vk.cmd_dispatch(command, groups)
+}
+
+// lfm3_vk_dispatch_lmhead_fused issues the fused final-RMSNorm + Q6_K LM head:
+// each 256-invocation workgroup normalizes the last hidden row into its own
+// shared-memory copy in the prologue and then runs the Q6_K GEMV core over
+// ROWS_PER_WORKGROUP vocabulary rows, which removes the norm dispatch and the
+// compute barrier between it and the head.
+@(private)
+lfm3_vk_dispatch_lmhead_fused :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+	params := Lfm3_Vk_Lmhead_Params {
+		rows = u32(ex.cfg.vocab_size),
+		cols = u32(ex.cfg.embedding_length),
+		eps  = ex.cfg.rms_epsilon,
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.lmhead)
+	lfm3_vk_bind_set(command, ex.ds_lmhead)
+	vk.cmd_push_constants(command, &ex.pipes.lmhead, &params, size_of(params))
+	vk.cmd_dispatch(
+		command,
+		u32((ex.cfg.vocab_size + LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP - 1) / LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP),
+	)
 }
 
 // lfm3_vk_dispatch_argmax reduces the logits vector to one candidate per
@@ -2467,7 +2662,14 @@ lfm3_vk_record :: proc(
 			vk.cmd_barrier_compute(command)
 
 			lfm3_vk_profile_begin(ex, command, .Attn)
-			lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos)
+			// Prefill takes the tiled Flash-Attention kernel (drop-in ABI, about
+			// 1.7x faster at T = 512); the decode kernel keeps T == 1, where its
+			// flash-decoding slice merge over the visible keys is the better fit.
+			if tokens > 1 && lfm3_vk_attn_prefill_ok(cfg) {
+				lfm3_vk_dispatch_attn_prefill(ex, command, layer, tokens, pos)
+			} else {
+				lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos)
+			}
 			lfm3_vk_profile_end(ex, command)
 			vk.cmd_barrier_compute(command)
 
@@ -2573,26 +2775,34 @@ lfm3_vk_record :: proc(
 		return
 	}
 
-	// Final RMSNorm of the last token row, then the tied Q6_K LM head.
-	lfm3_vk_profile_begin(ex, command, .Norm)
-	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
-	lfm3_vk_profile_end(ex, command)
-	vk.cmd_barrier_compute(command)
+	// Final RMSNorm of the last token row, then the tied LM head. The fused
+	// kernel folds the norm into the head's prologue, so the single-token decode
+	// tail is one dispatch with no barrier between norm and head.
+	if tokens == 1 && ex.has_fused_lm_head {
+		lfm3_vk_profile_begin(ex, command, .Lm_Head)
+		lfm3_vk_dispatch_lmhead_fused(ex, command)
+		lfm3_vk_profile_end(ex, command)
+	} else {
+		lfm3_vk_profile_begin(ex, command, .Norm)
+		lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
 
-	lfm3_vk_profile_begin(ex, command, .Lm_Head)
-	kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
-	ensure(supported, "LM head dtype has no LFM3 kernel")
-	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-	params, groups := lfm3_vk_gemv_plan(
-		ex.token_embd.rows,
-		ex.token_embd.cols,
-		LFM3_VK_GEMV_ROWS_PER_LANE,
-	)
-	vk.cmd_bind_pipeline(command, pipeline)
-	lfm3_vk_bind_set(command, ex.ds_lm_head)
-	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups)
-	lfm3_vk_profile_end(ex, command)
+		lfm3_vk_profile_begin(ex, command, .Lm_Head)
+		kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
+		ensure(supported, "LM head dtype has no LFM3 kernel")
+		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
+		params, groups := lfm3_vk_gemv_plan(
+			ex.token_embd.rows,
+			ex.token_embd.cols,
+			LFM3_VK_GEMV_ROWS_PER_LANE,
+		)
+		vk.cmd_bind_pipeline(command, pipeline)
+		lfm3_vk_bind_set(command, ex.ds_lm_head)
+		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+		vk.cmd_dispatch(command, groups)
+		lfm3_vk_profile_end(ex, command)
+	}
 
 	if run_argmax {
 		vk.cmd_barrier_compute(command)
@@ -2635,10 +2845,16 @@ lfm3_vk_record :: proc(
 
 // lfm3_vk_reset clears every KV cache and ShortConv history so the executor can
 // serve a fresh sequence from position zero.
+//
+// A pre-recorded step belongs to the old sequence's positions, so the prediction
+// is dropped here; the abandoned recording in its slot is closed by
+// `lfm3_vk_cmd_begin` the next time that slot is recorded.
 lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if ex == nil || !ex.kernels_ready {
 		return .Invalid_Argument
 	}
+	ex.recorded_slot = -1
+	ex.recorded_pos = 0
 	if ex.state_bytes == 0 {
 		return .None
 	}

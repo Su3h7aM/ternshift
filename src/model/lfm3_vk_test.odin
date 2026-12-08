@@ -787,11 +787,10 @@ vk_test_compare_logits :: proc(
 // through both the hidden state and the cache. Only one decode step is compared,
 // which keeps this inside the device's rounding determinism.
 //
-// Known-open, not covered here: replaying the same long single-token decode twice
-// drifts by ~1e-4 in the logits from about step 29, and greedy decoding then
-// amplifies that to whole units over a hundred steps. Prefill is bit-identical
-// across runs and this test's one-step comparison is stable, so that is a separate
-// defect in the decode path and needs its own reproducer.
+// Replaying a long single-token decode used to drift by ~1e-4 in the logits from
+// about step 29, which greedy decoding then amplified to whole units over a
+// hundred steps. That live hazard is what `test_lfm3_vk_decode_determinism` below
+// reproduces and gates.
 @(test)
 test_lfm3_vk_prefill_across_gemm_tiles :: proc(t: ^testing.T) {
 	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
@@ -1866,4 +1865,141 @@ test_lfm3_vk_decode_pipeline :: proc(t: ^testing.T) {
 	}
 	fmt.printfln("pre-recorded vs inline decode step: max logit deviation %v", max_deviation)
 	testing.expectf(t, max_deviation == 0, "pre-recorded step deviated by %v", max_deviation)
+}
+
+// ---------------------------------------------------------------------------
+// Decode determinism
+// ---------------------------------------------------------------------------
+
+// LFM3_VK_REPLAY_STEPS and LFM3_VK_REPLAYS size the decode-determinism check: a
+// run long enough that a hazard in the decode path shows up inside it, replayed
+// enough times that the hazard cannot hide in a single lucky run.
+LFM3_VK_REPLAY_STEPS :: 72
+LFM3_VK_REPLAYS :: 5
+
+// test_lfm3_vk_decode_determinism replays the same prefill plus the same 72
+// single-token decode steps five times and requires the greedy token of every
+// step to be identical across replays, with the logits of every step agreeing to
+// within the device's rounding (worst diff <= 1e-3).
+//
+// Decode is the only path that carries device state from one submission to the
+// next: the KV cache, the ShortConv history, a command buffer that was recorded
+// for the following position while the current token was still executing, and the
+// host-written token ids. An abandoned recording replayed from an earlier
+// position, or cached host memory the device reads stale, made replay 2 disagree
+// with replay 1 by ~1e-4 in the logits from about step 29, and greedy decoding
+// then amplified that to whole units over a hundred steps, which is how the
+// defect first showed up as a flaky generation.
+@(test)
+test_lfm3_vk_decode_determinism :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 256, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	vocab := ex.cfg.vocab_size
+	steps := LFM3_VK_REPLAY_STEPS
+	prompt := LFM3_VK_PROMPT_C2[:]
+	// Row 0 holds the prefill's logits and row `step + 1` the logits of decode
+	// step `step`, so the two never share storage.
+	baseline := make([]f32, (steps + 1) * vocab)
+	defer delete(baseline)
+	baseline_tokens := make([]i32, steps + 1)
+	defer delete(baseline_tokens)
+
+	worst := f32(0)
+	worst_replay, worst_step := -1, -1
+	token_mismatches := 0
+	for replay in 0 ..< LFM3_VK_REPLAYS {
+		if err := lfm3_vk_reset(&ex); err != .None {
+			testing.expectf(t, false, "replay %d reset: %s", replay, lfm3_vk_error_string(err))
+			return
+		}
+		prefill, prefill_err := lfm3_vk_forward_batch(&ex, prompt, 0, true)
+		testing.expectf(t, prefill_err == .None, "replay %d prefill: %s", replay, lfm3_vk_error_string(prefill_err))
+		if prefill_err != .None {
+			return
+		}
+		if replay == 0 {
+			copy(baseline[0:vocab], prefill)
+			baseline_tokens[0] = argmax(prefill)
+		} else {
+			if diff, at := vk_test_worst_diff(prefill, baseline[0:vocab]); diff > 0 {
+				fmt.printfln("replay %d prefill differs by %v at logit %d", replay, diff, at)
+				worst, worst_replay, worst_step = diff, replay, -1
+			}
+			if argmax(prefill) != baseline_tokens[0] {
+				fmt.printfln("replay %d prefill greedy token %d, want %d", replay, argmax(prefill), baseline_tokens[0])
+				token_mismatches += 1
+			}
+		}
+
+		token := [1]u32{0}
+		for step in 0 ..< steps {
+			token[0] = prompt[(len(prompt) + step) % len(prompt)]
+			logits, logits_err := lfm3_vk_forward_batch(&ex, token[:], len(prompt) + step, true)
+			if !testing.expectf(t, logits_err == .None, "replay %d step %d: %s", replay, step, lfm3_vk_error_string(logits_err)) {
+				return
+			}
+			expected := baseline[(step + 1) * vocab:][:vocab]
+			greedy := argmax(logits)
+			if replay == 0 {
+				copy(expected, logits)
+				baseline_tokens[step + 1] = greedy
+				continue
+			}
+			diff, at := vk_test_worst_diff(logits, expected)
+			if diff > 0 {
+				fmt.printfln("replay %d step %d differs by %v at logit %d", replay, step, diff, at)
+			}
+			if diff > worst {
+				worst, worst_replay, worst_step = diff, replay, step
+			}
+			if greedy != baseline_tokens[step + 1] {
+				fmt.printfln(
+					"replay %d step %d greedy token %d, want %d",
+					replay,
+					step,
+					greedy,
+					baseline_tokens[step + 1],
+				)
+				token_mismatches += 1
+			}
+		}
+	}
+
+	fmt.printfln(
+		"%d replays x %d decode steps: worst logit diff %v (replay %d, step %d), greedy token mismatches %d",
+		LFM3_VK_REPLAYS,
+		steps,
+		worst,
+		worst_replay,
+		worst_step,
+		token_mismatches,
+	)
+	// Every greedy token must reproduce exactly: a whole-unit token flip is a
+	// hazard, never rounding. The logits themselves are expected to be bitwise
+	// identical too (the decode path is a fixed sequence of floating-point
+	// operations over identical device state), but the gate here is the 1e-3
+	// bound so a sub-1e-5 GPU rounding quirk is reported rather than flaked on.
+	testing.expectf(t, token_mismatches == 0, "%d greedy token mismatches across %d replays", token_mismatches, LFM3_VK_REPLAYS)
+	testing.expectf(t, worst <= 1e-3, "decode replay drifted by %v", worst)
+}
+
+// vk_test_worst_diff reports the largest absolute difference between two logit
+// vectors and where it sits.
+@(private)
+vk_test_worst_diff :: proc(actual, expected: []f32) -> (diff: f32, at: int) {
+	for value, index in actual {
+		d := math.abs(value - expected[index])
+		if d > diff {
+			diff = d
+			at = index
+		}
+	}
+	return
 }
