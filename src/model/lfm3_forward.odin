@@ -1,32 +1,45 @@
 package model
 
+import "base:intrinsics"
 import "core:math"
 import "core:mem"
 import "core:simd"
-import "core:slice"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
 
-// MATMUL_ROWS_PER_TILE is how many output rows one batch tile keeps live so the
-// activation block is loaded once for all of them.
-MATMUL_ROWS_PER_TILE :: 4
+// LFM3_AVX2 mirrors the feature test `../cpu` compiles its Zen 3 kernels under.
+// A build without those features only has the portable kernels, so the prefill
+// path falls back to `cpu.mat_mul`.
+@(private)
+LFM3_AVX2 :: ODIN_ARCH == .amd64 &&
+	intrinsics.has_target_feature("avx2") &&
+	intrinsics.has_target_feature("fma") &&
+	intrinsics.has_target_feature("f16c")
 
-// DEQUANT_ROW_CHUNK is the number of elements one dequantization step produces
-// for the dtypes without a fixed block size (F16 and BF16). Every quantized block
-// the model accepts holds at most 256 elements.
-DEQUANT_ROW_CHUNK :: 256
+// PREFILL_ROWS_PER_TILE is how many output rows one tile of the prefill matrix
+// product computes, matching the four-row quantized kernels in `../cpu`.
+@(private)
+PREFILL_ROWS_PER_TILE :: 4
 
-// The matrix products use full-precision F32 activations, matching llama.cpp's
-// CPU reference: its quantized weights are multiplied by the float activation
-// row, so quantizing the activation to Q8_K first (as `cpu.mat_mul` does) shifts
-// every logit by ~0.4% and loses the parity this model is verified against. The
-// kernels below therefore dequantize one weight block at a time into a stack
-// buffer and run a full-precision dot; the block is reused for every token of a
-// batch so a prefill only dequantizes each weight once.
-//
-// The `cpu.Scratch` every entry point takes belongs to the backend contract. This
-// path needs no quantized-activation workspace, so nothing reads it.
+// PREFILL_TOKENS_PER_GROUP is how many activation rows share one weight pass.
+// The quantized kernels keep one accumulator per (row, token) pair in vector
+// registers, so eight is the widest group that still fits them.
+@(private)
+PREFILL_TOKENS_PER_GROUP :: 8
+
+// PREFILL_TOKEN_BLOCK is how many tokens one dispatch sweeps before the row
+// tiles are re-read. Keeping a block of activations in L2 while every weight row
+// is streamed once makes a prefill compute bound; a whole batch of 512 rows
+// spills the quantized activations to L3 and loses about 10%.
+@(private)
+PREFILL_TOKEN_BLOCK :: 128
+
+// PREFILL_PORTABLE_ROWS is the token block the portable `cpu.mat_mul` fallback
+// uses. It only bounds that path's scratch, so it is small enough to keep the
+// workspace at about a megabyte.
+@(private)
+PREFILL_PORTABLE_ROWS :: 16
 
 // LFM3_Logits_Mode selects how much of the vocabulary projection a forward pass
 // produces.
@@ -46,15 +59,19 @@ LFM3_Logits_Mode :: enum {
 //
 // The same struct backs both paths. A decode step points it at the pre-allocated
 // `LFM3_State.scratch` vectors, so it allocates nothing; a prefill points it at a
-// `Batch` arena. `h` is also the mixer output and the FFN down projection output,
-// because each of those is consumed before the next one is written, and it never
-// aliases a projection source: the input to a matrix product is always a
-// different buffer.
+// `Batch` arena. `x` is the residual stream, `h` the mixer output, and
+// `conv_out` the mixer or FFN projection result that is added back next. `x` is
+// dead after that add, so the FFN norm lands in it and the residual moves to `h`
+// for the rest of the block, which is why one buffer serves both roles.
+//
+// `ffn_gate` holds the SwiGLU activation: the prefill projection fuses gate, up
+// and the activation, so a prefill never materializes the up projection.
+// `ffn_up` is only used by the decode path, which runs `mat_vec_pair` and then
+// applies `swiglu` in place; a prefill leaves it nil.
 @(private)
 Rows :: struct {
 	count:     int,
 	x:         []f32,
-	xin:       []f32,
 	h:         []f32,
 	q:         []f32,
 	k:         []f32,
@@ -65,11 +82,11 @@ Rows :: struct {
 	conv_out:  []f32,
 	ffn_gate:  []f32,
 	ffn_up:    []f32,
-	ffn_buf:   []f32,
 }
 
-// Batch is the heap arena a prefill needs: the `Rows` of `count` tokens plus the
-// linear sliding-window staging buffers.
+// Batch is the heap arena a prefill needs: the `Rows` of `count` tokens, the
+// quantized activation encoding every matrix product consumes, and the linear
+// sliding-window staging buffers.
 //
 // The staging buffers hold `sliding_window - 1 + count` rows, which is the prefix
 // a ring cache contributes plus the tokens of this pass. A decode step never
@@ -78,6 +95,7 @@ Rows :: struct {
 Batch :: struct {
 	allocator: mem.Allocator,
 	arena:     []f32,
+	q8:        []quant.Block_Q8_K,
 	swa_k:     []f32,
 	swa_v:     []f32,
 	rows:      Rows,
@@ -111,12 +129,21 @@ batch_make :: proc(
 		batch_destroy(&batch)
 	}
 
-	per_token := 4*embedding + 2*query_dim + 2*kv_dim + cfg.head_count + 3*embedding + 3*feed_forward
+	per_token := 6*embedding + 2*query_dim + 2*kv_dim + cfg.head_count + feed_forward
+
 	arena, arena_err := make([]f32, count*per_token, allocator, loc)
 	if arena_err != nil {
 		return {}, arena_err
 	}
 	batch.arena = arena
+
+	// One quantized activation row per token, wide enough for the widest
+	// projection input the model has (the FFN down projection reads n_ff).
+	blocks := max(
+		tensor.dtype_block_count(.Q8_K, embedding),
+		tensor.dtype_block_count(.Q8_K, feed_forward),
+	)
+	batch.q8 = make([]quant.Block_Q8_K, count*blocks, allocator, loc) or_return
 
 	if count > 1 {
 		staged := cfg.sliding_window - 1 + count
@@ -128,18 +155,15 @@ batch_make :: proc(
 	rows := &batch.rows
 	rows.count = count
 	rows.x = carve(arena, &offset, count*embedding)
-	rows.xin = carve(arena, &offset, count*embedding)
 	rows.h = carve(arena, &offset, count*embedding)
-	rows.conv_out = carve(arena, &offset, count*embedding)
 	rows.q = carve(arena, &offset, count*query_dim)
 	rows.attn_out = carve(arena, &offset, count*query_dim)
 	rows.k = carve(arena, &offset, count*kv_dim)
 	rows.v = carve(arena, &offset, count*kv_dim)
 	rows.attn_gate = carve(arena, &offset, count*cfg.head_count)
 	rows.bcx = carve(arena, &offset, count*3*embedding)
+	rows.conv_out = carve(arena, &offset, count*embedding)
 	rows.ffn_gate = carve(arena, &offset, count*feed_forward)
-	rows.ffn_up = carve(arena, &offset, count*feed_forward)
-	rows.ffn_buf = carve(arena, &offset, count*feed_forward)
 	ensure(offset == len(arena), "the batch arena size must match the carved slices")
 	return batch, nil
 }
@@ -161,6 +185,7 @@ batch_destroy :: proc(batch: ^Batch) {
 	}
 	allocator := batch.allocator
 	delete(batch.arena, allocator)
+	delete(batch.q8, allocator)
 	delete(batch.swa_k, allocator)
 	delete(batch.swa_v, allocator)
 	batch^ = {}
@@ -174,7 +199,6 @@ decode_rows :: proc(state: ^LFM3_State) -> Rows {
 	return Rows {
 		count = 1,
 		x = s.x,
-		xin = s.xin,
 		h = s.h,
 		q = s.q,
 		k = s.k,
@@ -185,7 +209,6 @@ decode_rows :: proc(state: ^LFM3_State) -> Rows {
 		conv_out = s.conv_out,
 		ffn_gate = s.ffn_gate,
 		ffn_up = s.ffn_up,
-		ffn_buf = s.ffn_buf,
 	}
 }
 
@@ -258,6 +281,7 @@ lfm3_forward_batch :: proc(
 		start_pos = start_pos,
 		rows = &batch.rows,
 		mode = mode,
+		q8 = batch.q8,
 		swa_k = batch.swa_k,
 		swa_v = batch.swa_v,
 	)
@@ -295,9 +319,21 @@ lfm3_forward_batch_logits :: proc(
 		rows = &batch.rows,
 		mode = .All,
 		all_logits = out,
+		q8 = batch.q8,
 		swa_k = batch.swa_k,
 		swa_v = batch.swa_v,
 	)
+}
+
+// Kernels is the per-pass kernel workspace: the caller's quantized-activation
+// scratch for decode, the batched Q8_K encoding for prefill, and the pool every
+// kernel dispatches to.
+@(private)
+Kernels :: struct {
+	scratch: ^cpu.Scratch,
+	pool:    ^tensor.Thread_Pool,
+	q8:      []quant.Block_Q8_K,
+	count:   int,
 }
 
 // forward_pass is the whole LFM3 graph for `len(tokens)` tokens: embedding,
@@ -317,22 +353,23 @@ forward_pass :: proc(
 	rows: ^Rows,
 	mode: LFM3_Logits_Mode,
 	all_logits: []f32 = nil,
+	q8: []quant.Block_Q8_K = nil,
 	swa_k: []f32 = nil,
 	swa_v: []f32 = nil,
 ) -> []f32 {
 	cfg := &w.cfg
 	count := len(tokens)
 	embedding := cfg.embedding_length
-	feed_forward := cfg.feed_forward_length
 	head_dim := cfg.key_length
 	heads := cfg.head_count
-	query_dim := heads*head_dim
 	epsilon := cfg.rms_epsilon
 	rope_rot := cfg.rope_dim
 
 	ensure(rows.count == count, "the activation rows must cover every token")
 	ensure(start_pos + count <= state.max_seq, "the pass exceeds the state sequence budget")
 	ensure(len(state.kv) == cfg.block_count, "the state does not match the model")
+
+	kernels := Kernels{scratch = scratch, pool = pool, q8 = q8, count = count}
 
 	// Embedding lookup for every token of the pass.
 	for token, t in tokens {
@@ -352,25 +389,17 @@ forward_pass :: proc(
 		layer := &w.layers[layer_index]
 		ensure(layer.kind == lfm3_layer_kind(cfg, layer_index), "layer kind disagrees with the config")
 
-		// Residual copy, then the mixer norm.
-		copy(rows.xin[:count*embedding], rows.x[:count*embedding])
+		// Mixer norm: `h = rms_norm(x)`.
 		attn_norm, attn_norm_ok := float_vector(layer.attn_norm)
 		ensure(attn_norm_ok, "the mixer norm must be F32")
-		for t in 0 ..< count {
-			cpu.rms_norm(
-				rows.h[t*embedding:(t+1)*embedding],
-				rows.x[t*embedding:(t+1)*embedding],
-				attn_norm,
-				epsilon,
-			)
-		}
+		rows_norm(pool, rows.h, rows.x, attn_norm, epsilon, count, embedding)
 
 		switch layer.kind {
 		case .ShortConv:
-			project(rows.bcx, rows.h, layer.shortconv_in_proj, count, pool)
+			project(&kernels, rows.bcx, rows.h, layer.shortconv_in_proj)
 			kernel, kernel_ok := float_vector(layer.shortconv_conv)
 			ensure(kernel_ok, "the ShortConv kernel must be F32")
-			shortconv_forward(
+			shortconv_rows(
 				state.conv[layer_index].state,
 				kernel,
 				rows.bcx,
@@ -378,22 +407,21 @@ forward_pass :: proc(
 				count,
 				embedding,
 				cfg.shortconv_l_cache,
+				pool,
 			)
-			project(rows.h, rows.conv_out, layer.shortconv_out_proj, count, pool)
+			project(&kernels, rows.h, rows.conv_out, layer.shortconv_out_proj)
 		case .Full_Attn, .SWA_Attn:
 			kv_heads := int(cfg.head_count_kv[layer_index])
 			kv_dim := kv_heads*cfg.value_length
-			project(rows.q, rows.h, layer.attn_q, count, pool)
-			project(rows.k[:count*kv_dim], rows.h, layer.attn_k, count, pool)
-			project(rows.v[:count*kv_dim], rows.h, layer.attn_v, count, pool)
+			project(&kernels, rows.q, rows.h, layer.attn_q)
+			project(&kernels, rows.k[:count*kv_dim], rows.h, layer.attn_k)
+			project(&kernels, rows.v[:count*kv_dim], rows.h, layer.attn_v)
 
 			q_norm, q_norm_ok := float_vector(layer.attn_q_norm)
 			k_norm, k_norm_ok := float_vector(layer.attn_k_norm)
 			ensure(q_norm_ok && k_norm_ok, "the attention head norms must be F32")
-			for t in 0 ..< count {
-				cpu.rms_norm_heads(rows.q[t*query_dim:], q_norm, heads, head_dim, epsilon)
-				cpu.rms_norm_heads(rows.k[t*kv_dim:], k_norm, kv_heads, head_dim, epsilon)
-			}
+			rows_head_norm(pool, rows.q, q_norm, heads, head_dim, epsilon, count)
+			rows_head_norm(pool, rows.k, k_norm, kv_heads, head_dim, epsilon, count)
 
 			// SWA layers rotate with the 1e4 base and no factors; full attention
 			// layers use 1e6 with the partial-RoPE factor table.
@@ -403,27 +431,18 @@ forward_pass :: proc(
 				freq_base = cfg.rope_freq_base_swa
 				factors = nil
 			}
-			for t in 0 ..< count {
-				position := start_pos + t
-				cpu.rope_neox_heads(
-					rows.q[t*query_dim:],
-					position,
-					heads,
-					head_dim,
-					rope_rot,
-					freq_base,
-					factors,
-				)
-				cpu.rope_neox_heads(
-					rows.k[t*kv_dim:],
-					position,
-					kv_heads,
-					head_dim,
-					rope_rot,
-					freq_base,
-					factors,
-				)
-			}
+			rows_rope(pool, rows.q, start_pos, heads, head_dim, rope_rot, freq_base, factors, count)
+			rows_rope(
+				pool,
+				rows.k[:count*kv_dim],
+				start_pos,
+				kv_heads,
+				head_dim,
+				rope_rot,
+				freq_base,
+				factors,
+				count,
+			)
 
 			attention_rows(
 				cache = &state.kv[layer_index],
@@ -442,16 +461,9 @@ forward_pass :: proc(
 				pool = pool,
 			)
 
-			project(rows.attn_gate, rows.h, layer.attn_gate, count, pool)
-			for t in 0 ..< count {
-				cpu.sigmoid_mul_heads(
-					rows.attn_out[t*query_dim:],
-					rows.attn_gate[t*heads:],
-					heads,
-					head_dim,
-				)
-			}
-			project(rows.h, rows.attn_out, layer.attn_output, count, pool)
+			project(&kernels, rows.attn_gate, rows.h, layer.attn_gate)
+			rows_attn_gate(pool, rows.attn_out, rows.attn_gate, heads, head_dim, count)
+			project(&kernels, rows.h, rows.attn_out, layer.attn_output)
 		}
 
 		// Sandwich norms wrap the mixer and the FFN, and both residuals add the
@@ -459,101 +471,46 @@ forward_pass :: proc(
 		if layer.has_post_attention_norm {
 			post_attention, post_attention_ok := float_vector(layer.post_attention_norm)
 			ensure(post_attention_ok, "post attention norm must be F32")
-			for t in 0 ..< count {
-				cpu.rms_norm(
-					rows.h[t*embedding:(t+1)*embedding],
-					rows.h[t*embedding:(t+1)*embedding],
-					post_attention,
-					epsilon,
-				)
-			}
+			rows_norm(pool, rows.h, rows.h, post_attention, epsilon, count, embedding)
 		}
-		for t in 0 ..< count {
-			cpu.vec_add(
-				rows.h[t*embedding:(t+1)*embedding],
-				rows.h[t*embedding:(t+1)*embedding],
-				rows.xin[t*embedding:(t+1)*embedding],
-			)
-		}
+		rows_add(pool, rows.h, rows.h, rows.x, count, embedding)
 
+		// `x` is dead once the residual add consumed it, so the FFN norm lands
+		// there and the residual stream moves to `h` until the FFN result is
+		// added back at the end of the block.
 		ffn_norm, ffn_norm_ok := float_vector(layer.ffn_norm)
 		ensure(ffn_norm_ok, "the FFN norm must be F32")
-		for t in 0 ..< count {
-			cpu.rms_norm(
-				rows.xin[t*embedding:(t+1)*embedding],
-				rows.h[t*embedding:(t+1)*embedding],
-				ffn_norm,
-				epsilon,
-			)
-		}
-		project(rows.ffn_gate, rows.xin, layer.ffn_gate, count, pool)
-		project(rows.ffn_up, rows.xin, layer.ffn_up, count, pool)
-		for t in 0 ..< count {
-			cpu.swiglu(
-				rows.ffn_buf[t*feed_forward:(t+1)*feed_forward],
-				rows.ffn_gate[t*feed_forward:(t+1)*feed_forward],
-				rows.ffn_up[t*feed_forward:(t+1)*feed_forward],
-			)
-		}
-		project(rows.conv_out, rows.ffn_buf, layer.ffn_down, count, pool)
+		rows_norm(pool, rows.x, rows.h, ffn_norm, epsilon, count, embedding)
+		project_pair_swiglu(&kernels, rows, layer.ffn_gate, layer.ffn_up)
+		project(&kernels, rows.conv_out, rows.ffn_gate, layer.ffn_down)
 
 		if layer.has_post_ffw_norm {
 			post_ffw, post_ffw_ok := float_vector(layer.post_ffw_norm)
 			ensure(post_ffw_ok, "post FFN norm must be F32")
-			for t in 0 ..< count {
-				cpu.rms_norm(
-					rows.conv_out[t*embedding:(t+1)*embedding],
-					rows.conv_out[t*embedding:(t+1)*embedding],
-					post_ffw,
-					epsilon,
-				)
-			}
+			rows_norm(pool, rows.conv_out, rows.conv_out, post_ffw, epsilon, count, embedding)
 		}
-		for t in 0 ..< count {
-			cpu.vec_add(
-				rows.x[t*embedding:(t+1)*embedding],
-				rows.conv_out[t*embedding:(t+1)*embedding],
-				rows.h[t*embedding:(t+1)*embedding],
-			)
-		}
+		rows_add(pool, rows.x, rows.conv_out, rows.h, count, embedding)
 	}
 
 	state.pos = start_pos + count
 
 	output_norm, output_norm_ok := float_vector(w.output_norm)
 	ensure(output_norm_ok, "the output norm must be F32")
-	for t in 0 ..< count {
-		cpu.rms_norm(
-			rows.x[t*embedding:(t+1)*embedding],
-			rows.x[t*embedding:(t+1)*embedding],
-			output_norm,
-			epsilon,
-		)
-	}
 
 	logits := state.scratch.logits
 	switch mode {
 	case .None:
 		return nil
 	case .Last:
-		f32_matmul(
-			logits,
-			rows.x[(count - 1)*embedding:],
-			w.output,
-			1,
-			pool,
-		)
+		last := rows.x[(count - 1)*embedding:][:embedding]
+		rows_norm(pool, last, last, output_norm, epsilon, 1, embedding)
+		f32_matmul(logits, last, w.output, 1, &kernels)
 		return logits
 	case .All:
 		vocab := w.output.rows
 		ensure(len(all_logits) >= count*vocab, "the logits buffer must cover every token")
-		f32_matmul(
-			all_logits[:count*vocab],
-			rows.x[:count*embedding],
-			w.output,
-			count,
-			pool,
-		)
+		rows_norm(pool, rows.x, rows.x, output_norm, epsilon, count, embedding)
+		f32_matmul(all_logits[:count*vocab], rows.x, w.output, count, &kernels)
 		return all_logits[:count*vocab]
 	}
 	return nil
@@ -562,12 +519,11 @@ forward_pass :: proc(
 // attention_rows stores the batch key/value rows and computes grouped-query
 // attention into `out`.
 //
-// A full-attention cache is a linear `[position][kv_dim]` table, so the CPU
-// kernel indexes it directly. A sliding-window cache is a ring of exactly
-// `sliding_window` rows: a single token scans the whole ring in slot order, which
-// is the whole visible window once it wraps, and a batch rebuilds the same window
-// linearly in `staging_k`/`staging_v` before handing the last rows back to the
-// ring.
+// A full-attention cache is a linear `[position][kv_dim]` table. A sliding-window
+// cache is a ring of exactly `sliding_window` rows, which a single token scans in
+// slot order: a fully wrapped ring is the whole visible window, and before it
+// wraps the used prefix is in position order. A batch rebuilds the same window
+// linearly in `staging_k`/`staging_v` and hands the newest rows back to the ring.
 @(private)
 attention_rows :: proc(
 	cache: ^LFM3_KV_Cache,
@@ -578,46 +534,54 @@ attention_rows :: proc(
 	pool: ^tensor.Thread_Pool,
 ) {
 	scale := 1.0/math.sqrt_f32(f32(head_dim))
+	kv_dim := cache.dim
+
 	if sliding_window <= 0 {
-		view := cpu.KV_Cache {
-			dtype   = .F32,
-			max_seq = cache.slots,
-			kv_dim  = cache.dim,
-			k_data  = slice.reinterpret([]u8, cache.k),
-			v_data  = slice.reinterpret([]u8, cache.v),
+		for t in 0 ..< count {
+			lfm3_kv_store(cache, start_pos + t, k[t*kv_dim:][:kv_dim], v[t*kv_dim:][:kv_dim])
 		}
-		attention := cpu.attention_config(heads, kv_heads, head_dim)
-		if count == 1 {
-			cpu.gqa_attention_step(out, q, k, v, &view, start_pos, attention, pool)
-		} else {
-			cpu.gqa_attention_prefill(out, q, k, v, &view, start_pos, count, attention, pool)
+		job := Attention_Job {
+			out      = out,
+			q        = q,
+			k        = cache.k,
+			v        = cache.v,
+			kv_dim   = kv_dim,
+			heads    = heads,
+			kv_heads = kv_heads,
+			head_dim = head_dim,
+			scale    = scale,
+			base     = start_pos,
+			window   = 0,
+			rows     = min(start_pos + count, cache.slots),
+			tokens   = count,
 		}
+		tensor.parallel_for(pool, count*heads, rawptr(&job), attention_body)
 		return
 	}
 
-	kv_dim := cache.dim
 	if count == 1 {
 		lfm3_kv_store(cache, start_pos, k[:kv_dim], v[:kv_dim])
-		// The ring holds the last `cache.slots` positions in slot order. A wrapped
-		// ring is the whole visible window, so scanning every slot in slot order is
-		// the same sum as scanning the window in position order.
+		// The ring holds the last `cache.slots` positions in slot order: before it
+		// wraps that prefix is in position order, and after it wraps every slot is
+		// inside the window, so rows 0..visible-1 are exactly the visible window
+		// and need no extra mask.
 		visible := min(start_pos + 1, cache.slots)
-		job := Swa_Job {
-			out       = out,
-			q         = q,
-			k         = cache.k,
-			v         = cache.v,
-			kv_dim    = kv_dim,
-			heads     = heads,
-			kv_heads  = kv_heads,
-			head_dim  = head_dim,
-			scale     = scale,
-			window    = sliding_window,
-			query_row = visible - 1,
-			rows      = visible,
-			tokens    = 1,
+		job := Attention_Job {
+			out      = out,
+			q        = q,
+			k        = cache.k,
+			v        = cache.v,
+			kv_dim   = kv_dim,
+			heads    = heads,
+			kv_heads = kv_heads,
+			head_dim = head_dim,
+			scale    = scale,
+			base     = visible - 1,
+			window   = 0,
+			rows     = visible,
+			tokens   = 1,
 		}
-		tensor.parallel_for(pool, heads, rawptr(&job), swa_attention_body)
+		tensor.parallel_for(pool, heads, rawptr(&job), attention_body)
 		return
 	}
 
@@ -634,22 +598,25 @@ attention_rows :: proc(
 	copy(staging_k[prefix*kv_dim:(prefix+count)*kv_dim], k[:count*kv_dim])
 	copy(staging_v[prefix*kv_dim:(prefix+count)*kv_dim], v[:count*kv_dim])
 
-	job := Swa_Job {
-		out       = out,
-		q         = q,
-		k         = staging_k[:staged*kv_dim],
-		v         = staging_v[:staged*kv_dim],
-		kv_dim    = kv_dim,
-		heads     = heads,
-		kv_heads  = kv_heads,
-		head_dim  = head_dim,
-		scale     = scale,
-		window    = sliding_window,
-		query_row = prefix,
-		rows      = staged,
-		tokens    = count,
+	// The staged rows are consecutive positions starting at `start_pos - prefix`,
+	// so row `prefix + t` is the query's own position and the causal window mask
+	// is the same one the ring scan applies.
+	job := Attention_Job {
+		out      = out,
+		q        = q,
+		k        = staging_k[:staged*kv_dim],
+		v        = staging_v[:staged*kv_dim],
+		kv_dim   = kv_dim,
+		heads    = heads,
+		kv_heads = kv_heads,
+		head_dim = head_dim,
+		scale    = scale,
+		base     = prefix,
+		window   = sliding_window,
+		rows     = staged,
+		tokens   = count,
 	}
-	tensor.parallel_for(pool, count*heads, rawptr(&job), swa_attention_body)
+	tensor.parallel_for(pool, count*heads, rawptr(&job), attention_body)
 
 	// Hand the newest window back to the ring for the next pass.
 	keep := min(staged, cache.slots)
@@ -665,526 +632,105 @@ attention_rows :: proc(
 	}
 }
 
-// Swa_Job is one sliding-window attention dispatch. `k`/`v` hold `rows` rows in
-// increasing position order; `query_row` is the row that holds the position of
-// the first token of this pass. For a ring the row order is the slot order, which
-// a fully wrapped window makes equivalent.
+// Attention_Job is one grouped-query attention dispatch over a linear key/value
+// table. Keys are rows `0 ..< rows`; the query of token `t` sits on row
+// `base + t` and sees `[max(0, row - window + 1), row]`, where `window == 0`
+// means the plain causal mask.
 @(private)
-Swa_Job :: struct {
-	out:       []f32,
-	q:         []f32,
-	k:         []f32,
-	v:         []f32,
-	kv_dim:    int,
-	heads:     int,
-	kv_heads:  int,
-	head_dim:  int,
-	scale:     f32,
-	window:    int,
-	query_row: int,
-	rows:      int,
-	tokens:    int,
+Attention_Job :: struct {
+	out:      []f32,
+	q:        []f32,
+	k:        []f32,
+	v:        []f32,
+	kv_dim:   int,
+	heads:    int,
+	kv_heads: int,
+	head_dim: int,
+	scale:    f32,
+	base:     int,
+	window:   int,
+	rows:     int,
+	tokens:   int,
 }
 
-// swa_attention_body computes every `(token, head)` pair of one sliding-window
-// layer. Masking keeps a key when `0 <= query_pos - key_pos < window`, which
-// bounds the scan to a suffix of the staged rows.
-@(private)
-swa_attention_body :: proc(start, end, _: int, user_data: rawptr) {
-	job := (^Swa_Job)(user_data)
-	head_dim := job.head_dim
-	for item in start ..< end {
-		token := item/job.heads
-		head := item%job.heads
-		first := max(0, job.query_row + token - job.window + 1)
-		last := job.query_row + token
-		ensure(last >= first && last < job.rows, "the sliding window is outside the staged rows")
-
-		kv_head := head*job.kv_heads/job.heads
-		kv_offset := kv_head*head_dim
-		query := job.q[(token*job.heads + head)*head_dim:][:head_dim]
-		result := job.out[(token*job.heads + head)*head_dim:][:head_dim]
-
-		peak := -math.INF_F32
-		for row in first ..= last {
-			base := row*job.kv_dim + kv_offset
-			dot := f32(0)
-			for dim in 0 ..< head_dim {
-				dot += query[dim]*job.k[base + dim]
-			}
-			score := dot*job.scale
-			if score > peak {
-				peak = score
-			}
-		}
-
-		for dim in 0 ..< head_dim {
-			result[dim] = 0
-		}
-		total := f32(0)
-		for row in first ..= last {
-			base := row*job.kv_dim + kv_offset
-			dot := f32(0)
-			for dim in 0 ..< head_dim {
-				dot += query[dim]*job.k[base + dim]
-			}
-			weight := math.exp_f32(dot*job.scale - peak)
-			total += weight
-			for dim in 0 ..< head_dim {
-				result[dim] += weight*job.v[base + dim]
-			}
-		}
-		inverse := 1.0/total
-		for dim in 0 ..< head_dim {
-			result[dim] *= inverse
-		}
-	}
-}
-
-// shortconv_forward runs the causal depthwise convolution of `count` consecutive
-// tokens against the shared history of one ShortConv layer.
-//
-// `kernel` is the on-disk GGUF layout `kernel[channel*l_cache + tap]`, which the
-// tap-major `cpu.shortconv_prefill` kernel would need transposed at load time for
-// the benefit of six taps; reading it here keeps the decode step allocation free.
-// `bcx` holds B, C and x in that order and `out` receives `C * conv1d(B * x)`.
-@(private)
-shortconv_forward :: proc(
-	history: []f32,
-	kernel: []f32,
-	bcx: []f32,
-	out: []f32,
-	count, channels, l_cache: int,
-) {
-	taps := l_cache - 1
-	ensure(l_cache >= 1 && taps >= 0, "the ShortConv kernel needs at least one tap")
-	ensure(len(history) >= taps*channels, "the convolution history is too short")
-	ensure(len(kernel) >= channels*l_cache, "the convolution kernel is too short")
-
-	for token in 0 ..< count {
-		row := bcx[token*3*channels:][:3*channels]
-		result := out[token*channels:][:channels]
-		for channel in 0 ..< channels {
-			current := row[channel]*row[2*channels + channel]
-			accumulator := current*kernel[channel*l_cache + taps]
-			for tap in 0 ..< taps {
-				accumulator += history[tap*channels + channel]*kernel[channel*l_cache + tap]
-			}
-			result[channel] = accumulator*row[channels + channel]
-		}
-		if taps > 0 {
-			for index in 0 ..< (taps - 1)*channels {
-				history[index] = history[index + channels]
-			}
-			for channel in 0 ..< channels {
-				history[(taps - 1)*channels + channel] = row[channel]*row[2*channels + channel]
-			}
-		}
-	}
-}
-
-// Matmul_Job is one dispatch of the F32-activation matrix product: every output
-// row is an independent unit of work, and each dequantized weight block is
-// multiplied by every activation row of the batch before it is dropped.
-@(private)
-Matmul_Job :: struct {
-	dst:    []f32,
-	x:      []f32,
-	weight: Tensor_View,
-	count:  int,
-	cols:   int,
-}
-
-// project multiplies `view` by the `count` activation rows in `src` and writes
-// `count * view.rows` floats into `dst`. Both slices are token-major.
-@(private)
-project :: proc(
-	dst, src: []f32,
-	view: Tensor_View,
-	count: int,
-	pool: ^tensor.Thread_Pool,
-) {
-	f32_matmul(dst, src, view, count, pool)
-}
-
-// f32_matmul multiplies `view` by full-precision activation rows and spreads the
-// output rows over `pool`. `dst` is `[count][view.rows]` and `src` is
-// `[count][view.cols]`, both token-major. Allocates nothing.
-@(private)
-f32_matmul :: proc(
-	dst, src: []f32,
-	view: Tensor_View,
-	count: int,
-	pool: ^tensor.Thread_Pool,
-) {
-	if count == 0 || view.rows == 0 || view.cols == 0 {
-		return
-	}
-	ensure(len(dst) >= count*view.rows, "the projection destination is too small")
-	ensure(len(src) >= count*view.cols, "the projection source is too short")
-	job := Matmul_Job{dst = dst, x = src, weight = view, count = count, cols = view.cols}
-	if count == 1 {
-		tensor.parallel_for(pool, view.rows, rawptr(&job), matmul_body)
-		return
-	}
-	tiles := (view.rows + MATMUL_ROWS_PER_TILE - 1)/MATMUL_ROWS_PER_TILE
-	tensor.parallel_for(pool, tiles, rawptr(&job), matmul_tile_body)
-}
-
-@(private)
-matmul_body :: proc(start, end, _: int, user_data: rawptr) {
-	job := (^Matmul_Job)(user_data)
-	for row in start ..< end {
-		matmul_row(job, row)
-	}
-}
-
-// matmul_tile_body runs the batch path over output-row tiles, so a worker loads
-// one activation block per token and multiplies it by every row of the tile
-// instead of reloading the activations once per row.
-@(private)
-matmul_tile_body :: proc(start, end, _: int, user_data: rawptr) {
-	job := (^Matmul_Job)(user_data)
-	for tile in start ..< end {
-		row0 := tile*MATMUL_ROWS_PER_TILE
-		row1 := min(row0 + MATMUL_ROWS_PER_TILE, job.weight.rows)
-		matmul_batch_tile(job, row0, row1)
-	}
-}
-
-// matmul_batch_tile computes `MATMUL_ROWS_PER_TILE` output rows for every token of
-// the batch. Each quantized weight block is dequantized once per tile row and
-// consumed by all tokens, which is what makes a prefill bandwidth bound instead
-// of re-reading the activations per output row.
-@(private)
-matmul_batch_tile :: proc(job: ^Matmul_Job, row0, row1: int) {
-	rows := job.weight.rows
-	cols := job.cols
-	count := job.count
-	row_bytes := tensor.dtype_byte_size(job.weight.dtype, cols)
-	tile_rows := row1 - row0
-
-	dtype := job.weight.dtype
-	if dtype == .F16 || dtype == .BF16 {
-		for row in row0 ..< row1 {
-			matmul_row(job, row)
-		}
-		return
-	}
-
-	for t in 0 ..< count {
-		for row in row0 ..< row1 {
-			job.dst[t*rows + row] = 0
-		}
-	}
-
-	if dtype == .F32 {
-		for row in row0 ..< row1 {
-			weights := slice.reinterpret([]f32, job.weight.data[row*row_bytes:])[:cols]
-			for t in 0 ..< count {
-				job.dst[t*rows + row] = dot_f32_wide(weights, job.x[t*cols:][:cols])
-			}
-		}
-		return
-	}
-
-	width := tensor.dtype_block_elements(dtype)
-	values: [MATMUL_ROWS_PER_TILE][DEQUANT_ROW_CHUNK]f32
-	for index in 0 ..< cols/width {
-		for r in 0 ..< tile_rows {
-			data := job.weight.data[(row0 + r)*row_bytes:][:row_bytes]
-			block := matmul_dequantize_block(values[r][:], dtype, data, index)
-			ensure(len(block) == width, "a dequantized block must match the dtype block width")
-		}
-		for t in 0 ..< count {
-			act := job.x[t*cols + index*width:][:width]
-			for r in 0 ..< tile_rows {
-				job.dst[t*rows + row0 + r] += dot_f32_wide(values[r][:width], act)
-			}
-		}
-	}
-}
-
-// The three block kernels below trade a scalar per-element loop for eight-lane
-// dequantization: they unpack nibbles, widen and scale in vector registers, and
-// FMA against the activation block, so one pass over the weight bytes both
-// dequantizes and accumulates.
-@(private)
-Vec8u8 :: #simd[8]u8
-
-@(private)
-Vec8i32 :: #simd[8]i32
-
+// Vec8f32 is the eight-lane float vector the attention kernel reduces with.
 @(private)
 Vec8f32 :: #simd[8]f32
 
-// dot_q4_k_f32_block multiplies one Q4_K block by its 256 activation values.
+// attention_body computes every `(token, head)` pair of one dispatch with a
+// single pass over the visible keys: the running maximum rescales the accumulator
+// when a key beats it, so each key costs one dot product and one accumulation
+// instead of the two dots a max-then-normalize pass needs.
 @(private)
-dot_q4_k_f32_block :: proc(block: ^quant.Block_Q4_K, act: []f32) -> f32 {
-	ensure(len(act) >= quant.QK_K, "the activation block is too short")
-	d := quant.f16_to_f32(block.d)
-	dmin := quant.f16_to_f32(block.dmin)
-	acc := Vec8f32(0)
-	for chunk in 0 ..< 4 {
-		scale0, min0 := quant.get_scale_min_k4(chunk*2, block.scales)
-		scale1, min1 := quant.get_scale_min_k4(chunk*2 + 1, block.scales)
-		spread_low := Vec8f32(d*f32(scale0))
-		floor_low := Vec8f32(dmin*f32(min0))
-		spread_high := Vec8f32(d*f32(scale1))
-		floor_high := Vec8f32(dmin*f32(min1))
-		for group in 0 ..< 4 {
-			lane := group*8
-			packed := simd.from_slice(Vec8u8, block.qs[chunk*32 + lane:])
-			low := Vec8f32(Vec8i32(packed & Vec8u8(0x0f)))
-			high := Vec8f32(Vec8i32(simd.shr(packed, 4)))
-			act_low := simd.from_slice(Vec8f32, act[chunk*64 + lane:])
-			act_high := simd.from_slice(Vec8f32, act[chunk*64 + lane + 32:])
-			acc += (low*spread_low - floor_low)*act_low
-			acc += (high*spread_high - floor_high)*act_high
+attention_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Attention_Job)(user_data)
+	head_dim := job.head_dim
+	heads := job.heads
+	for item in start ..< end {
+		token := item/heads
+		head := item%heads
+		kv_head := head*job.kv_heads/heads
+		kv_offset := kv_head*head_dim
+		query := job.q[(token*heads + head)*head_dim:][:head_dim]
+		result := job.out[(token*heads + head)*head_dim:][:head_dim]
+		query_row := job.base + token
+		first := 0
+		if job.window > 0 {
+			first = max(0, query_row - job.window + 1)
 		}
-	}
-	return simd.reduce_add_bisect(acc)
-}
+		last := min(query_row, job.rows - 1)
 
-// dot_q5_k_f32_block multiplies one Q5_K block by its 256 activation values.
-@(private)
-dot_q5_k_f32_block :: proc(block: ^quant.Block_Q5_K, act: []f32) -> f32 {
-	ensure(len(act) >= quant.QK_K, "the activation block is too short")
-	d := quant.f16_to_f32(block.d)
-	dmin := quant.f16_to_f32(block.dmin)
-	acc := Vec8f32(0)
-	for chunk in 0 ..< 4 {
-		scale0, min0 := quant.get_scale_min_k4(chunk*2, block.scales)
-		scale1, min1 := quant.get_scale_min_k4(chunk*2 + 1, block.scales)
-		spread_low := Vec8f32(d*f32(scale0))
-		floor_low := Vec8f32(dmin*f32(min0))
-		spread_high := Vec8f32(d*f32(scale1))
-		floor_high := Vec8f32(dmin*f32(min1))
-		// The fifth bit contributes 16 more nibble steps, so it scales like the
-		// nibble itself instead of going through the minimum.
-		fifth_low := f32(16)*spread_low
-		fifth_high := f32(16)*spread_high
-		for group in 0 ..< 4 {
-			lane := group*8
-			packed := simd.from_slice(Vec8u8, block.qs[chunk*32 + lane:])
-			fifth := simd.from_slice(Vec8u8, block.qh[lane:])
-			low := Vec8f32(Vec8i32(packed & Vec8u8(0x0f)))
-			high := Vec8f32(Vec8i32(simd.shr(packed, 4)))
-			low_bit := Vec8f32(Vec8i32(simd.shr(fifth, Vec8u8(u8(2*chunk))) & Vec8u8(1)))
-			high_bit := Vec8f32(Vec8i32(simd.shr(fifth, Vec8u8(u8(2*chunk + 1))) & Vec8u8(1)))
-			act_low := simd.from_slice(Vec8f32, act[chunk*64 + lane:])
-			act_high := simd.from_slice(Vec8f32, act[chunk*64 + lane + 32:])
-			acc += ((low*spread_low - floor_low) + low_bit*fifth_low)*act_low
-			acc += ((high*spread_high - floor_high) + high_bit*fifth_high)*act_high
+		peak := -math.INF_F32
+		total := f32(0)
+		for d in 0 ..< head_dim {
+			result[d] = 0
 		}
-	}
-	return simd.reduce_add_bisect(acc)
-}
-
-// dot_q6_k_f32_block multiplies one Q6_K block by its 256 activation values.
-@(private)
-dot_q6_k_f32_block :: proc(block: ^quant.Block_Q6_K, act: []f32) -> f32 {
-	ensure(len(act) >= quant.QK_K, "the activation block is too short")
-	d := quant.f16_to_f32(block.d)
-	bias := Vec8f32(32)
-	acc := Vec8f32(0)
-	for half in 0 ..< 2 {
-		qlbase := half*64
-		qhbase := half*32
-		scbase := half*8
-		ybase := half*128
-		for group in 0 ..< 4 {
-			lane := group*8
-			scale_index := group/2
-			low := simd.from_slice(Vec8u8, block.ql[qlbase + lane:])
-			far := simd.from_slice(Vec8u8, block.ql[qlbase + lane + 32:])
-			high := simd.from_slice(Vec8u8, block.qh[qhbase + lane:])
-			first := (low & Vec8u8(0x0f)) | simd.shl(high & Vec8u8(0x03), 4)
-			second := (far & Vec8u8(0x0f)) | simd.shl(simd.shr(high, 2) & Vec8u8(0x03), 4)
-			third := simd.shr(low, 4) | simd.shl(simd.shr(high, 4) & Vec8u8(0x03), 4)
-			fourth := simd.shr(far, 4) | simd.shl(simd.shr(high, 6) & Vec8u8(0x03), 4)
-			spread0 := Vec8f32(d*f32(block.scales[scbase + scale_index]))
-			spread1 := Vec8f32(d*f32(block.scales[scbase + scale_index + 2]))
-			spread2 := Vec8f32(d*f32(block.scales[scbase + scale_index + 4]))
-			spread3 := Vec8f32(d*f32(block.scales[scbase + scale_index + 6]))
-			acc += spread0*(Vec8f32(Vec8i32(first)) - bias)*simd.from_slice(Vec8f32, act[ybase + lane:])
-			acc += spread1*(Vec8f32(Vec8i32(second)) - bias)*simd.from_slice(Vec8f32, act[ybase + lane + 32:])
-			acc += spread2*(Vec8f32(Vec8i32(third)) - bias)*simd.from_slice(Vec8f32, act[ybase + lane + 64:])
-			acc += spread3*(Vec8f32(Vec8i32(fourth)) - bias)*simd.from_slice(Vec8f32, act[ybase + lane + 96:])
-		}
-	}
-	return simd.reduce_add_bisect(acc)
-}
-
-// matmul_row computes one output row from every activation row of the batch.
-//
-// A single token (the decode step) takes the fused block kernels, which
-// dequantize inside the dot product and never materialize a weight block. A
-// batch dequantizes each block once into a stack buffer and then multiplies it by
-// every token's activation block, so a prefill pays the conversion once per weight
-// block instead of once per token.
-@(private)
-matmul_row :: proc(job: ^Matmul_Job, row: int) {
-	rows := job.weight.rows
-	cols := job.cols
-	count := job.count
-	row_bytes := tensor.dtype_byte_size(job.weight.dtype, cols)
-	data := job.weight.data[row*row_bytes:][:row_bytes]
-
-	if count == 1 {
-		matmul_row_single(job, row, data)
-		return
-	}
-
-	switch job.weight.dtype {
-	case .F32:
-		weights := slice.reinterpret([]f32, data)[:cols]
-		for t in 0 ..< count {
-			job.dst[t*rows + row] = dot_f32_wide(weights, job.x[t*cols:][:cols])
-		}
-	case .F16, .BF16:
-		source := slice.reinterpret([]u16, data)
-		chunk: [DEQUANT_ROW_CHUNK]f32
-		for t in 0 ..< count {
-			job.dst[t*rows + row] = 0
-		}
-		for offset in 0 ..< cols/DEQUANT_ROW_CHUNK {
-			part := source[offset*DEQUANT_ROW_CHUNK:][:DEQUANT_ROW_CHUNK]
-			values := chunk[:]
-			if job.weight.dtype == .F16 {
-				quant.dequantize_row_f16(part, values)
-			} else {
-				quant.dequantize_row_bf16(part, values)
+		for row in first ..= last {
+			key := job.k[row*job.kv_dim + kv_offset:][:head_dim]
+			score := dot_f32x8(query, key)*job.scale
+			if score > peak {
+				rescale := math.exp_f32(peak - score)
+				total *= rescale
+				rescale_vec := Vec8f32(rescale)
+				d := 0
+				for ; d + 8 <= head_dim; d += 8 {
+					scaled := simd.from_slice(Vec8f32, result[d:])*rescale_vec
+					(cast(^Vec8f32)&result[d])^ = scaled
+				}
+				for ; d < head_dim; d += 1 {
+					result[d] *= rescale
+				}
+				peak = score
 			}
-			matmul_accumulate(job, row, values, offset*DEQUANT_ROW_CHUNK)
-		}
-	case .Q8_0, .IQ4_NL, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS:
-		chunk: [DEQUANT_ROW_CHUNK]f32
-		width := tensor.dtype_block_elements(job.weight.dtype)
-		for t in 0 ..< count {
-			job.dst[t*rows + row] = 0
-		}
-		for index in 0 ..< cols/width {
-			values := matmul_dequantize_block(chunk[:], job.weight.dtype, data, index)
-			matmul_accumulate(job, row, values, index*width)
-		}
-	case .Q8_K, .I32, .U32:
-		panic("model: unsupported weight dtype in the forward pass")
-	}
-}
-
-// matmul_row_single is the decode specialization: one fused kernel call per block,
-// so the weight bytes are read and converted exactly once.
-@(private)
-matmul_row_single :: proc(job: ^Matmul_Job, row: int, data: []u8) {
-	row_index := row
-	switch job.weight.dtype {
-	case .F32:
-		weights := slice.reinterpret([]f32, data)[:job.cols]
-		job.dst[row_index] = dot_f32_wide(weights, job.x[:job.cols])
-	case .F16, .BF16:
-		source := slice.reinterpret([]u16, data)
-		chunk: [DEQUANT_ROW_CHUNK]f32
-		job.dst[row_index] = 0
-		for offset in 0 ..< job.cols/DEQUANT_ROW_CHUNK {
-			part := source[offset*DEQUANT_ROW_CHUNK:][:DEQUANT_ROW_CHUNK]
-			values := chunk[:]
-			if job.weight.dtype == .F16 {
-				quant.dequantize_row_f16(part, values)
-			} else {
-				quant.dequantize_row_bf16(part, values)
+			weight := math.exp_f32(score - peak)
+			total += weight
+			value := job.v[row*job.kv_dim + kv_offset:][:head_dim]
+			weight_vec := Vec8f32(weight)
+			d := 0
+			for ; d + 8 <= head_dim; d += 8 {
+				updated := simd.from_slice(Vec8f32, result[d:]) + weight_vec*simd.from_slice(Vec8f32, value[d:])
+				(cast(^Vec8f32)&result[d])^ = updated
 			}
-			job.dst[row_index] += dot_f32_wide(values, job.x[offset*DEQUANT_ROW_CHUNK:][:DEQUANT_ROW_CHUNK])
+			for ; d < head_dim; d += 1 {
+				result[d] += weight*value[d]
+			}
 		}
-	case .Q8_0:
-		blocks := slice.reinterpret([]quant.Block_Q8_0, data)
-		job.dst[row_index] = 0
-		for block, index in blocks {
-			values := quant.dequantize_q8_0(block)
-			job.dst[row_index] += dot_f32_wide(values[:], job.x[index*quant.QK8_0:][:quant.QK8_0])
+		inverse := 1.0/total
+		inverse_vec := Vec8f32(inverse)
+		d := 0
+		for ; d + 8 <= head_dim; d += 8 {
+			normalized := simd.from_slice(Vec8f32, result[d:])*inverse_vec
+			(cast(^Vec8f32)&result[d])^ = normalized
 		}
-	case .IQ4_NL:
-		blocks := slice.reinterpret([]quant.Block_IQ4_NL, data)
-		job.dst[row_index] = 0
-		for block, index in blocks {
-			values := quant.dequantize_iq4_nl(block)
-			job.dst[row_index] += dot_f32_wide(values[:], job.x[index*quant.QK4_NL:][:quant.QK4_NL])
+		for ; d < head_dim; d += 1 {
+			result[d] *= inverse
 		}
-	case .IQ4_XS:
-		blocks := slice.reinterpret([]quant.Block_IQ4_XS, data)
-		job.dst[row_index] = 0
-		for block, index in blocks {
-			values := quant.dequantize_iq4_xs(block)
-			job.dst[row_index] += dot_f32_wide(values[:], job.x[index*quant.QK_K:][:quant.QK_K])
-		}
-	case .Q4_K:
-		blocks := slice.reinterpret([]quant.Block_Q4_K, data)
-		job.dst[row_index] = 0
-		for index in 0 ..< len(blocks) {
-			job.dst[row_index] += dot_q4_k_f32_block(&blocks[index], job.x[index*quant.QK_K:])
-		}
-	case .Q5_K:
-		blocks := slice.reinterpret([]quant.Block_Q5_K, data)
-		job.dst[row_index] = 0
-		for index in 0 ..< len(blocks) {
-			job.dst[row_index] += dot_q5_k_f32_block(&blocks[index], job.x[index*quant.QK_K:])
-		}
-	case .Q6_K:
-		blocks := slice.reinterpret([]quant.Block_Q6_K, data)
-		job.dst[row_index] = 0
-		for index in 0 ..< len(blocks) {
-			job.dst[row_index] += dot_q6_k_f32_block(&blocks[index], job.x[index*quant.QK_K:])
-		}
-	case .Q8_K, .I32, .U32:
-		panic("model: unsupported weight dtype in the forward pass")
 	}
 }
 
-// matmul_dequantize_block dequantizes block `index` of one weight row into `out`,
-// which must hold at least DEQUANT_ROW_CHUNK floats. The result borrows `out`.
+// dot_f32x8 is the eight-lane dot product the attention kernel scores with.
 @(private)
-matmul_dequantize_block :: proc(out: []f32, dtype: tensor.DType, data: []u8, index: int) -> []f32 {
-	switch dtype {
-	case .Q8_0:
-		blocks := slice.reinterpret([]quant.Block_Q8_0, data)
-		values := quant.dequantize_q8_0(blocks[index])
-		copy(out[:quant.QK8_0], values[:])
-		return out[:quant.QK8_0]
-	case .IQ4_NL:
-		blocks := slice.reinterpret([]quant.Block_IQ4_NL, data)
-		values := quant.dequantize_iq4_nl(blocks[index])
-		copy(out[:quant.QK4_NL], values[:])
-		return out[:quant.QK4_NL]
-	case .Q4_K:
-		blocks := slice.reinterpret([]quant.Block_Q4_K, data)
-		values := quant.dequantize_q4_k(blocks[index])
-		copy(out[:quant.QK_K], values[:])
-		return out[:quant.QK_K]
-	case .Q5_K:
-		blocks := slice.reinterpret([]quant.Block_Q5_K, data)
-		values := quant.dequantize_q5_k(blocks[index])
-		copy(out[:quant.QK_K], values[:])
-		return out[:quant.QK_K]
-	case .Q6_K:
-		blocks := slice.reinterpret([]quant.Block_Q6_K, data)
-		values := quant.dequantize_q6_k(blocks[index])
-		copy(out[:quant.QK_K], values[:])
-		return out[:quant.QK_K]
-	case .IQ4_XS:
-		blocks := slice.reinterpret([]quant.Block_IQ4_XS, data)
-		values := quant.dequantize_iq4_xs(blocks[index])
-		copy(out[:quant.QK_K], values[:])
-		return out[:quant.QK_K]
-	case .F32, .F16, .BF16, .Q8_K, .I32, .U32:
-		panic("model: block dequantization is only used for quantized weights")
-	}
-	return nil
-}
-
-// dot_f32_wide is the eight-lane dot product the batch path accumulates with.
-@(private)
-dot_f32_wide :: proc(a, b: []f32) -> f32 {
-	ensure(len(a) == len(b), "a dot product needs equally long operands")
+dot_f32x8 :: proc(a, b: []f32) -> f32 {
 	acc := Vec8f32(0)
 	index := 0
 	for ; index + 8 <= len(a); index += 8 {
@@ -1197,15 +743,652 @@ dot_f32_wide :: proc(a, b: []f32) -> f32 {
 	return sum
 }
 
-// matmul_accumulate multiplies one dequantized weight block by every activation
-// block of the batch and adds the results into the output row.
+// shortconv_rows runs the causal depthwise convolution of `count` consecutive
+// tokens against the shared history of one ShortConv layer.
+//
+// `kernel` is the on-disk GGUF layout `kernel[channel*l_cache + tap]`, which the
+// tap-major `cpu.shortconv_prefill` kernel would need transposed at load time for
+// the benefit of six taps; reading it channel-major here keeps the decode step
+// allocation free. `bcx` holds B, C and x in that order and `out` receives
+// `C * conv1d(B * x)`.
+//
+// The convolution reads the previous `taps` input columns of the batch and falls
+// back to the persistent history before the batch starts, so no column moves
+// between tokens. Only the newest `taps` columns are committed to the history
+// afterwards.
 @(private)
-matmul_accumulate :: proc(job: ^Matmul_Job, row: int, values: []f32, offset: int) {
-	rows := job.weight.rows
-	cols := job.cols
-	width := len(values)
-	for t in 0 ..< job.count {
-		job.dst[t*rows + row] += dot_f32_wide(values, job.x[t*cols + offset:][:width])
+shortconv_rows :: proc(
+	history: []f32,
+	kernel: []f32,
+	bcx: []f32,
+	out: []f32,
+	count, channels, l_cache: int,
+	pool: ^tensor.Thread_Pool,
+) {
+	taps := max(l_cache - 1, 0)
+	ensure(l_cache >= 1, "the ShortConv kernel needs at least one tap")
+	ensure(len(history) >= taps*channels, "the convolution history is too short")
+	ensure(len(kernel) >= channels*l_cache, "the convolution kernel is too short")
+	ensure(len(bcx) >= count*3*channels, "the ShortConv input is too short")
+	ensure(len(out) >= count*channels, "the ShortConv output is too short")
+
+	job := ShortConv_Job {
+		history  = history,
+		kernel   = kernel,
+		bcx      = bcx,
+		out      = out,
+		count    = count,
+		channels = channels,
+		taps     = taps,
+		l_cache  = l_cache,
+	}
+	if count <= 1 || pool == nil || pool.num_threads <= 1 {
+		shortconv_body(0, count, 0, rawptr(&job))
+	} else {
+		tensor.parallel_for(pool, count, rawptr(&job), shortconv_body)
+	}
+
+	// Column j of the history holds position `start + count - taps + j` once the
+	// batch has been consumed. A batch at least `taps` long fills every column
+	// from its own inputs; a shorter one keeps the oldest columns and shifts the
+	// rest left by `count`, which reads a higher column than it writes, so the
+	// copy can go in place in increasing order.
+	for j in 0 ..< taps {
+		index := count - taps + j
+		if index >= 0 {
+			row := bcx[index*3*channels:][:3*channels]
+			for channel in 0 ..< channels {
+				history[j*channels + channel] = row[channel]*row[2*channels + channel]
+			}
+		} else if count + j < taps {
+			copy(
+				history[j*channels:(j+1)*channels],
+				history[(j+count)*channels:(j+count+1)*channels],
+			)
+		}
+	}
+}
+
+// ShortConv_Job is one dispatch of the batched ShortConv.
+@(private)
+ShortConv_Job :: struct {
+	history:  []f32,
+	kernel:   []f32,
+	bcx:      []f32,
+	out:      []f32,
+	count:    int,
+	channels: int,
+	taps:     int,
+	l_cache:  int,
+}
+
+// shortconv_body convolves the tokens of its range. Every token reads the same
+// read-only input columns and writes its own output row, so the split is safe.
+@(private)
+shortconv_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^ShortConv_Job)(user_data)
+	channels := job.channels
+	taps := job.taps
+	l_cache := job.l_cache
+	for token in start ..< end {
+		row := job.bcx[token*3*channels:][:3*channels]
+		result := job.out[token*channels:][:channels]
+		for channel in 0 ..< channels {
+			current := row[channel]*row[2*channels + channel]
+			accumulator := current*job.kernel[channel*l_cache + taps]
+			for tap in 0 ..< taps {
+				index := token - taps + tap
+				sample := row[channel]*row[2*channels + channel]
+				if index < 0 {
+					sample = job.history[(taps + index)*channels + channel]
+				} else {
+					earlier := job.bcx[index*3*channels:][:3*channels]
+					sample = earlier[channel]*earlier[2*channels + channel]
+				}
+				accumulator += sample*job.kernel[channel*l_cache + tap]
+			}
+			result[channel] = accumulator*row[channels + channel]
+		}
+	}
+}
+
+// Row_Op is the element-wise operation a `Row_Job` applies per token.
+@(private)
+Row_Op :: enum u8 {
+	Norm,
+	Head_Norm,
+	Add,
+	SwiGLU,
+	Rope,
+	Gate,
+}
+
+// Row_Job applies one element-wise kernel to every token row of a buffer. The
+// same struct backs all of them so a pass needs one body instead of six; the
+// fields a given operation does not read stay zero.
+@(private)
+Row_Job :: struct {
+	op:       Row_Op,
+	count:    int,
+	width:    int,
+	dst:      []f32,
+	src:      []f32,
+	aux:      []f32,
+	weight:   []f32,
+	eps:      f32,
+	heads:    int,
+	head_dim: int,
+	n_rot:    int,
+	freq_base: f32,
+	factors:  []f32,
+	pos0:     int,
+}
+
+@(private)
+row_op_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Row_Job)(user_data)
+	width := job.width
+	for t in start ..< end {
+		row := t*width
+		switch job.op {
+		case .Norm:
+			cpu.rms_norm(job.dst[row:row + width], job.src[row:row + width], job.weight, job.eps)
+		case .Head_Norm:
+			cpu.rms_norm_heads(job.dst[row:], job.weight, job.heads, job.head_dim, job.eps)
+		case .Add:
+			cpu.vec_add(job.dst[row:row + width], job.src[row:row + width], job.aux[row:row + width])
+		case .SwiGLU:
+			cpu.swiglu(job.dst[row:row + width], job.src[row:row + width], job.aux[row:row + width])
+		case .Rope:
+			cpu.rope_neox_heads(
+				job.dst[row:],
+				job.pos0 + t,
+				job.heads,
+				job.head_dim,
+				job.n_rot,
+				job.freq_base,
+				job.factors,
+			)
+		case .Gate:
+			cpu.sigmoid_mul_heads(job.dst[row:], job.aux[t*job.heads:], job.heads, job.head_dim)
+		}
+	}
+}
+
+// apply_rows runs one row operation over `count` tokens, spreading the rows over
+// the pool once there is enough work to pay for the dispatch.
+@(private)
+apply_rows :: proc(pool: ^tensor.Thread_Pool, job: ^Row_Job) {
+	if job.count <= 1 || job.count < 8 || pool == nil || pool.num_threads <= 1 {
+		row_op_body(0, job.count, 0, rawptr(job))
+		return
+	}
+	tensor.parallel_for(pool, job.count, rawptr(job), row_op_body)
+}
+
+@(private)
+rows_norm :: proc(
+	pool: ^tensor.Thread_Pool,
+	dst, src, weight: []f32,
+	eps: f32,
+	count, width: int,
+) {
+	job := Row_Job {
+		op     = .Norm,
+		count  = count,
+		width  = width,
+		dst    = dst,
+		src    = src,
+		weight = weight,
+		eps    = eps,
+	}
+	apply_rows(pool, &job)
+}
+
+@(private)
+rows_head_norm :: proc(
+	pool: ^tensor.Thread_Pool,
+	x, weight: []f32,
+	heads, head_dim: int,
+	eps: f32,
+	count: int,
+) {
+	job := Row_Job {
+		op       = .Head_Norm,
+		count    = count,
+		width    = heads*head_dim,
+		dst      = x,
+		weight   = weight,
+		eps      = eps,
+		heads    = heads,
+		head_dim = head_dim,
+	}
+	apply_rows(pool, &job)
+}
+
+@(private)
+rows_add :: proc(
+	pool: ^tensor.Thread_Pool,
+	dst, a, b: []f32,
+	count, width: int,
+) {
+	job := Row_Job {
+		op    = .Add,
+		count = count,
+		width = width,
+		dst   = dst,
+		src   = a,
+		aux   = b,
+	}
+	apply_rows(pool, &job)
+}
+
+@(private)
+rows_swiglu :: proc(
+	pool: ^tensor.Thread_Pool,
+	dst, gate, up: []f32,
+	count, width: int,
+) {
+	job := Row_Job {
+		op    = .SwiGLU,
+		count = count,
+		width = width,
+		dst   = dst,
+		src   = gate,
+		aux   = up,
+	}
+	apply_rows(pool, &job)
+}
+
+@(private)
+rows_rope :: proc(
+	pool: ^tensor.Thread_Pool,
+	x: []f32,
+	pos0, heads, head_dim, n_rot: int,
+	freq_base: f32,
+	factors: []f32,
+	count: int,
+) {
+	job := Row_Job {
+		op        = .Rope,
+		count     = count,
+		width     = heads*head_dim,
+		dst       = x,
+		heads     = heads,
+		head_dim  = head_dim,
+		n_rot     = n_rot,
+		freq_base = freq_base,
+		factors   = factors,
+		pos0      = pos0,
+	}
+	apply_rows(pool, &job)
+}
+
+@(private)
+rows_attn_gate :: proc(
+	pool: ^tensor.Thread_Pool,
+	x, gate: []f32,
+	heads, head_dim: int,
+	count: int,
+) {
+	job := Row_Job {
+		op       = .Gate,
+		count    = count,
+		width    = heads*head_dim,
+		dst      = x,
+		aux      = gate,
+		heads    = heads,
+		head_dim = head_dim,
+	}
+	apply_rows(pool, &job)
+}
+
+// mat_weight exposes a weight view as the kernel argument the CPU package takes.
+@(private)
+mat_weight :: proc(view: Tensor_View) -> cpu.Mat_Weight {
+	return cpu.Mat_Weight{data = view.data, dtype = view.dtype, rows = view.rows, cols = view.cols}
+}
+
+// project multiplies `view` by the `count` activation rows in `src` and writes
+// `count * view.rows` floats into `dst`. Both slices are token-major.
+@(private)
+project :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) {
+	ensure(len(dst) >= k.count*view.rows, "the projection destination is too small")
+	ensure(len(src) >= k.count*view.cols, "the projection source is too short")
+	if k.count == 1 {
+		cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
+		return
+	}
+	when LFM3_AVX2 {
+		if prefill_native_supported(view.dtype) {
+			prefill_native(dst, src, view, {}, false, k)
+			return
+		}
+	}
+	prefill_portable(dst, src, view, {}, false, k)
+}
+
+// project_f32 is the vocabulary projection: it is the only place a pass
+// multiplies by the tied token embedding, whose dtype differs from the layer
+// matrices.
+@(private)
+project_f32 :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) {
+	project(k, dst, src, view)
+}
+
+// project_pair_swiglu computes the FFN gate and up projections of every token and
+// writes `swiglu(gate, up)` into `rows.ffn_gate`.
+//
+// A decode step runs the paired matrix-vector kernel, which quantizes the shared
+// input once, and then applies the activation in place. A prefill fuses the
+// activation into the tile epilogue, so it writes the up projection straight from
+// registers instead of materializing a second buffer.
+@(private)
+project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) {
+	count := k.count
+	ensure(gate.rows == up.rows && gate.cols == up.cols, "the paired FFN weights must match")
+	ensure(len(rows.ffn_gate) >= count*gate.rows, "the FFN gate buffer is too short")
+	if count == 1 {
+		gate_out := rows.ffn_gate[:gate.rows]
+		up_out := rows.ffn_up[:up.rows]
+		cpu.mat_vec_pair(gate_out, up_out, mat_weight(gate), mat_weight(up), rows.x, k.scratch, k.pool)
+		cpu.swiglu(gate_out, gate_out, up_out)
+		return
+	}
+	when LFM3_AVX2 {
+		if prefill_native_supported(gate.dtype) && prefill_native_supported(up.dtype) {
+			prefill_native(rows.ffn_gate, rows.x, gate, up, true, k)
+			return
+		}
+	}
+	prefill_portable(rows.ffn_gate, rows.x, gate, up, true, k)
+}
+
+// prefill_native_supported reports whether the direct prefill tiling can consume
+// a weight dtype. The others fall back to `cpu.mat_mul`, which handles every
+// dtype the loader accepts.
+@(private)
+prefill_native_supported :: proc(dtype: tensor.DType) -> bool {
+	switch dtype {
+	case .Q4_K, .Q5_K, .Q6_K:
+		return true
+	case .F32, .F16, .BF16, .Q8_0, .IQ4_NL, .IQ4_XS, .Q8_K, .I32, .U32:
+		return false
+	}
+	return false
+}
+
+// f32_matmul is the vocabulary projection helper. It takes the real matmul path
+// so a prefill projects the whole batch when the mode asks for it.
+@(private)
+f32_matmul :: proc(dst, src: []f32, view: Tensor_View, count: int, k: ^Kernels) {
+	if count == 0 || view.rows == 0 || view.cols == 0 {
+		return
+	}
+	ensure(len(dst) >= count*view.rows, "the projection destination is too small")
+	ensure(len(src) >= count*view.cols, "the projection source is too short")
+	if count == 1 {
+		cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
+		return
+	}
+	when LFM3_AVX2 {
+		if prefill_native_supported(view.dtype) {
+			prefill_native(dst, src, view, {}, false, k)
+			return
+		}
+	}
+	prefill_portable(dst, src, view, {}, false, k)
+}
+
+// Quantize_Job is one dispatch of the batched activation quantizer.
+@(private)
+Quantize_Job :: struct {
+	src:  []f32,
+	cols: int,
+	nb:   int,
+	rows: int,
+	q8:   []quant.Block_Q8_K,
+}
+
+@(private)
+quantize_rows_body :: proc(start, end, _: int, user_data: rawptr) {
+	when LFM3_AVX2 {
+		job := (^Quantize_Job)(user_data)
+		for t in start ..< end {
+			cpu.quantize_row_q8_k_avx2(
+				job.src[t*job.cols:(t+1)*job.cols],
+				job.q8[t*job.nb:(t+1)*job.nb],
+			)
+		}
+	}
+}
+
+// Prefill_Job is one row-tile sweep of the quantized prefill matrix product.
+@(private)
+Prefill_Job :: struct {
+	dst:      []f32,
+	q8:       []quant.Block_Q8_K,
+	weight:   cpu.Mat_Weight,
+	up:       cpu.Mat_Weight,
+	rows:     int,
+	cols:     int,
+	nb:       int,
+	row_bytes: int,
+	up_row_bytes: int,
+	t0:       int,
+	tb:       int,
+	count:    int,
+	swiglu:   bool,
+}
+
+@(private)
+prefill_tile_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Prefill_Job)(user_data)
+	rows := job.rows
+	for tile in start ..< end {
+		r0 := tile*PREFILL_ROWS_PER_TILE
+		valid := min(PREFILL_ROWS_PER_TILE, rows - r0)
+
+		pointers: [PREFILL_ROWS_PER_TILE]rawptr
+		up_pointers: [PREFILL_ROWS_PER_TILE]rawptr
+		for r in 0 ..< PREFILL_ROWS_PER_TILE {
+			row := min(r0 + r, rows - 1)
+			pointers[r] = rawptr(raw_data(job.weight.data[row*job.row_bytes:]))
+			if job.swiglu {
+				up_pointers[r] = rawptr(raw_data(job.up.data[row*job.up_row_bytes:]))
+			}
+		}
+
+		production: [PREFILL_ROWS_PER_TILE*PREFILL_TOKENS_PER_GROUP]f32
+		up_output: [PREFILL_ROWS_PER_TILE*PREFILL_TOKENS_PER_GROUP]f32
+
+		group := 0
+		for ; group*PREFILL_TOKENS_PER_GROUP < job.tb; group += 1 {
+			first := group*PREFILL_TOKENS_PER_GROUP
+			ys: [PREFILL_TOKENS_PER_GROUP][^]quant.Block_Q8_K
+			for lane in 0 ..< PREFILL_TOKENS_PER_GROUP {
+				// Past the last token the group repeats it: the arithmetic stays
+				// valid and the duplicate results are simply not stored.
+				token := job.t0 + min(first + lane, job.count - 1)
+				ys[lane] = raw_data(job.q8[token*job.nb:])
+			}
+			gemm_group(job.weight.dtype, pointers, job.nb, ys, production[:])
+			if job.swiglu {
+				gemm_group(job.up.dtype, up_pointers, job.nb, ys, up_output[:])
+			}
+			lane_count := min(PREFILL_TOKENS_PER_GROUP, job.tb - first)
+			for lane in 0 ..< lane_count {
+				token := job.t0 + first + lane
+				for r in 0 ..< valid {
+					index := token*rows + r0 + r
+					if job.swiglu {
+						gate := production[r*PREFILL_TOKENS_PER_GROUP + lane]
+						up := up_output[r*PREFILL_TOKENS_PER_GROUP + lane]
+						job.dst[index] = cpu.silu(gate)*up
+					} else {
+						job.dst[index] = production[r*PREFILL_TOKENS_PER_GROUP + lane]
+					}
+				}
+			}
+		}
+	}
+}
+
+// gemm_group runs one four-row, eight-token tile of the quantized kernels.
+@(private)
+gemm_group :: proc(
+	dtype: tensor.DType,
+	pointers: [PREFILL_ROWS_PER_TILE]rawptr,
+	nb: int,
+	ys: [PREFILL_TOKENS_PER_GROUP][^]quant.Block_Q8_K,
+	out: []f32,
+) {
+	ensure(len(out) >= PREFILL_ROWS_PER_TILE*PREFILL_TOKENS_PER_GROUP, "the tile output is too short")
+	when LFM3_AVX2 {
+		switch dtype {
+		case .Q4_K:
+			rows: [PREFILL_ROWS_PER_TILE][^]quant.Block_Q4_K
+			for r in 0 ..< PREFILL_ROWS_PER_TILE {
+				rows[r] = cast([^]quant.Block_Q4_K)pointers[r]
+			}
+			cpu.dot_q4_k_avx2(rows, nb, ys, raw_data(out))
+		case .Q5_K:
+			rows: [PREFILL_ROWS_PER_TILE][^]quant.Block_Q5_K
+			for r in 0 ..< PREFILL_ROWS_PER_TILE {
+				rows[r] = cast([^]quant.Block_Q5_K)pointers[r]
+			}
+			cpu.dot_q5_k_avx2(rows, nb, ys, raw_data(out))
+		case .Q6_K:
+			rows: [PREFILL_ROWS_PER_TILE][^]quant.Block_Q6_K
+			for r in 0 ..< PREFILL_ROWS_PER_TILE {
+				rows[r] = cast([^]quant.Block_Q6_K)pointers[r]
+			}
+			cpu.dot_q6_k_avx2(rows, nb, ys, raw_data(out))
+		case .F32, .F16, .BF16, .Q8_0, .IQ4_NL, .IQ4_XS, .Q8_K, .I32, .U32:
+			panic("model: unsupported prefill weight dtype")
+		}
+	} else {
+		panic("model: the quantized tile kernels need the AVX2 target features")
+	}
+}
+
+// prefill_native multiplies `view` by `count` activation rows with the quantized
+// tile kernels, writing `count * view.rows` floats into `dst`.
+//
+// The activation rows are quantized to Q8_K once per call, then each four-row
+// weight tile is swept over a `PREFILL_TOKEN_BLOCK`-token block of activations.
+// That ordering keeps the quantized input in L2 while every weight row streams
+// once, which is what the kernels need to stay compute bound. With `swiglu` set,
+// `up` is the paired FFN projection and the tile epilogue writes
+// `silu(gate) * up` instead of the gate value alone.
+@(private)
+prefill_native :: proc(
+	dst, src: []f32,
+	view, up: Tensor_View,
+	swiglu: bool,
+	k: ^Kernels,
+) {
+	count := k.count
+	rows := view.rows
+	cols := view.cols
+	nb := cols/quant.QK_K
+	ensure(cols%quant.QK_K == 0, "a prefill projection must be a whole number of Q8_K blocks")
+	ensure(len(k.q8) >= count*nb, "the prefill activation workspace is too small")
+	ensure(len(dst) >= count*rows, "the projection destination is too small")
+	ensure(len(src) >= count*cols, "the projection source is too short")
+	if swiglu {
+		ensure(up.rows == rows && up.cols == cols, "the paired FFN weights must match")
+	}
+
+	quantize := Quantize_Job {
+		src  = src,
+		cols = cols,
+		nb   = nb,
+		rows = count,
+		q8   = k.q8,
+	}
+	if count > 1 && k.pool != nil && k.pool.num_threads > 1 && count >= 8 {
+		tensor.parallel_for(k.pool, count, rawptr(&quantize), quantize_rows_body)
+	} else {
+		quantize_rows_body(0, count, 0, rawptr(&quantize))
+	}
+
+	job := Prefill_Job {
+		dst          = dst,
+		q8           = k.q8,
+		weight       = mat_weight(view),
+		rows         = rows,
+		cols         = cols,
+		nb           = nb,
+		row_bytes    = tensor_view_row_bytes(view),
+		t0           = 0,
+		count        = count,
+		swiglu       = swiglu,
+	}
+	if swiglu {
+		job.up = mat_weight(up)
+		job.up_row_bytes = tensor_view_row_bytes(up)
+	}
+
+	row_tiles := (rows + PREFILL_ROWS_PER_TILE - 1)/PREFILL_ROWS_PER_TILE
+	block := min(count, PREFILL_TOKEN_BLOCK)
+	for job.t0 < count {
+		job.tb = min(block, count - job.t0)
+		if k.pool != nil && k.pool.num_threads > 1 && row_tiles >= 2 {
+			tensor.parallel_for(k.pool, row_tiles, rawptr(&job), prefill_tile_body)
+		} else {
+			prefill_tile_body(0, row_tiles, 0, rawptr(&job))
+		}
+		job.t0 += job.tb
+	}
+}
+
+// prefill_portable is the fallback matrix product: `cpu.mat_mul` over a small
+// token block so its quantized-activation workspace stays about a megabyte.
+//
+// It is the whole path on a target without the AVX2 kernels, and the path for a
+// weight dtype the tile kernels do not consume. With `swiglu` set, the up
+// projection goes through a block-sized staging buffer before the activation is
+// applied in place.
+@(private)
+prefill_portable :: proc(
+	dst, src: []f32,
+	view, up: Tensor_View,
+	swiglu: bool,
+	k: ^Kernels,
+) {
+	count := k.count
+	rows := view.rows
+	cols := view.cols
+	ensure(len(dst) >= count*rows, "the projection destination is too small")
+	ensure(len(src) >= count*cols, "the projection source is too short")
+	if swiglu {
+		ensure(up.rows == rows && up.cols == cols, "the paired FFN weights must match")
+	}
+
+	block := min(count, PREFILL_PORTABLE_ROWS)
+	scratch: cpu.Scratch
+	scratch_err := cpu.scratch_init(&scratch, cols, block)
+	ensure(scratch_err == nil, "cannot allocate the prefill fallback workspace")
+	defer cpu.scratch_destroy(&scratch)
+
+	up_staging: []f32
+	if swiglu {
+		up_staging = make([]f32, block*rows, context.allocator) or_else panic("out of memory")
+		defer delete(up_staging, context.allocator)
+	}
+
+	weight := mat_weight(view)
+	for t0 := 0; t0 < count; t0 += block {
+		taken := min(block, count - t0)
+		block_dst := dst[t0*rows:][:taken*rows]
+		block_src := src[t0*cols:][:taken*cols]
+		cpu.mat_mul(block_dst, weight, block_src, taken, &scratch, k.pool)
+		if swiglu {
+			block_up := up_staging[:taken*rows]
+			cpu.mat_mul(block_up, mat_weight(up), block_src, taken, &scratch, k.pool)
+			cpu.swiglu(block_dst, block_dst, block_up)
+		}
 	}
 }
 
