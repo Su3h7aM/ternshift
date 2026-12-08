@@ -2752,7 +2752,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	tokens: int,
 	work_scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
-	promote: bool,
+	mode: Qwen4_Vk_Hybrid_Batch_Mode,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
@@ -2774,7 +2774,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	if !qwen4_batch_routes_build(routes, tokens, batch.route_ids[:tokens*cfg.expert_used_count], batch.route_weights[:tokens*cfg.expert_used_count]) {
 		return .Unsupported_Weights
 	}
-	gpu_entries, cpu_entries, split_err := qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, start_pos, promote)
+	gpu_entries, cpu_entries, split_err := qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, start_pos, mode == .Prefill)
 	if split_err != .None {
 		return split_err
 	}
@@ -2900,7 +2900,47 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	cpu_start := qwen4_vk_hybrid_tick(executor)
 	if cpu_entries > 0 {
 		cpu_out := batch.cpu_partial[:tokens*width]
-		if !qwen4_moe_cpu_run_buckets(&batch.moe_cpu, block, layer, routes, ffn_host, cpu_out, pool) {
+		if mode == .Verify {
+			// Match single-token decode's router-slot fold order. Batched
+			// expert-major buckets change F32 addition order and can flip a
+			// near-tied greedy argmax during speculative verification.
+			for token in 0 ..< tokens {
+				cpu_ref_count := 0
+				for route_slot in 0 ..< cfg.expert_used_count {
+					found := false
+					for &bucket in routes.cpu_buckets {
+						for entry_index in 0 ..< int(bucket.count) {
+							entry := routes.entries[int(bucket.offset)+entry_index]
+							if int(entry.token_idx) == token && int(entry.slot) == route_slot {
+								executor.cpu_refs[cpu_ref_count] = {int(bucket.expert_id), entry.weight}
+								cpu_ref_count += 1
+								found = true
+								break
+							}
+						}
+						if found {
+							break
+						}
+					}
+				}
+				row := ffn_host[token*width:][:width]
+				partial := cpu_out[token*width:][:width]
+				if !qwen4_moe_cpu_run_decode(
+					&executor.moe_cpu,
+					block,
+					layer,
+					row,
+					executor.cpu_refs[:cpu_ref_count],
+					partial,
+					pool,
+				) {
+					if submitted {
+						_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, fence)
+					}
+					return .Unsupported_Weights
+				}
+			}
+		} else if !qwen4_moe_cpu_run_buckets(&batch.moe_cpu, block, layer, routes, ffn_host, cpu_out, pool) {
 			if submitted {
 				_ = qwen4_vk_hybrid_submit_wait(executor, &experts_cmd, fence)
 			}
@@ -3140,7 +3180,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		}
 		qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
 		// ---- MoE (GPU buckets overlap the CPU buckets) ----
-		if moe_err := qwen4_vk_hybrid_batch_moe(executor, batch, layer, start_pos, tokens_count, work_scratch, pool, mode == .Prefill); moe_err != .None {
+		if moe_err := qwen4_vk_hybrid_batch_moe(executor, batch, layer, start_pos, tokens_count, work_scratch, pool, mode); moe_err != .None {
 			return moe_err
 		}
 		// The FFN post-mix rides the next layer's dense submission (or the
@@ -3840,16 +3880,9 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 		if accepted_count == 1 {
 			return .None
 		}
-		if !executor.trunk_enabled {
-			return qwen4_vk_hybrid_replay_tokens(
-				executor, state, scratch, pool, committed_tokens[1:accepted_count], base_pos+1,
-			)
-		}
-		_, replay_err := qwen4_vk_hybrid_forward_batch(
-			executor.weights, state, scratch, pool, executor,
-			committed_tokens[1:accepted_count], base_pos+1, false,
+		return qwen4_vk_hybrid_replay_tokens(
+			executor, state, scratch, pool, committed_tokens[1:accepted_count], base_pos+1,
 		)
-		return replay_err
 	}
 	if restore_err := qwen4_vk_hybrid_snapshot_restore(executor, state, snap); restore_err != .None {
 		return restore_err
@@ -3858,14 +3891,7 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	if accepted_count == 0 {
 		return .None
 	}
-	if !executor.trunk_enabled {
-		return qwen4_vk_hybrid_replay_tokens(
-			executor, state, scratch, pool, committed_tokens[:accepted_count], base_pos,
-		)
-	}
-	_, replay_err := qwen4_vk_hybrid_forward_batch(
-		executor.weights, state, scratch, pool, executor,
-		committed_tokens[:accepted_count], base_pos, false,
+	return qwen4_vk_hybrid_replay_tokens(
+		executor, state, scratch, pool, committed_tokens[:accepted_count], base_pos,
 	)
-	return replay_err
 }

@@ -812,6 +812,44 @@ test_qwen4_vk_spec_full :: proc(t: ^testing.T) {
 		)
 	}
 
+	// Compare the higher chained-draft caps with the same n-gram drafter.
+	for max_mtp in 2 ..= 3 {
+		qwen4_vk_spec_destroy(&spec)
+		mtp_spec_err := qwen4_vk_spec_init(
+			&spec,
+			&executor,
+			&state,
+			&mtp_weights,
+			{enable_ngram = true, enable_mtp = true, max_draft_ngram = 4, max_draft_mtp = max_mtp},
+			&pool,
+		)
+		if !testing.expectf(
+			t,
+			mtp_spec_err == .None,
+			"combined MTP K=%d spec init: %s (mtp=%v)",
+			max_mtp,
+			qwen4_vk_spec_error_string(mtp_spec_err),
+			spec.last_mtp_err,
+		) {
+			return
+		}
+		for prompt_case in prompts {
+			label := fmt.tprintf("%s-mtp-k%d", prompt_case.label, max_mtp)
+			_ = qwen4_vk_spec_full_case(
+				t,
+				&weights,
+				&state,
+				&scratch,
+				&pool,
+				&executor,
+				&spec,
+				label,
+				prompt_case.tokens,
+				DECODE,
+			)
+		}
+	}
+
 	// MTP-only configuration: `K=2` chained drafts through a 16K shortlist,
 	// n-gram disabled, so the blk.40 breakdown is exercised directly.
 	qwen4_vk_spec_destroy(&spec)
@@ -845,7 +883,7 @@ test_qwen4_vk_spec_full :: proc(t: ^testing.T) {
 			&spec,
 			label,
 			prompt_case.tokens,
-			16,
+			DECODE,
 		)
 	}
 

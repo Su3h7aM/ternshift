@@ -67,8 +67,8 @@ import "core:time"
 QWEN4_VK_SPEC_MAX_DRAFT_NGRAM :: 4
 
 // QWEN4_VK_SPEC_MAX_DRAFT_MTP caps the chained blk.40 draft. `K=1` is the
-// primary configuration; `K=2` is offered for callers that measured it.
-QWEN4_VK_SPEC_MAX_DRAFT_MTP :: 2
+// primary configuration; `K=2` and `K=3` are available to callers that measure them.
+QWEN4_VK_SPEC_MAX_DRAFT_MTP :: 3
 
 // QWEN4_VK_SPEC_MAX_DRAFT is the largest draft the verify window holds:
 // `M = draft + 1 <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY`.
