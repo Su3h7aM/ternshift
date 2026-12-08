@@ -1,0 +1,319 @@
+package model
+
+// Device tests for lossless n-gram speculative decoding on the Vulkan executor.
+//
+//   - `test_lfm3_vk_spec_greedy_parity` pins the guarantee: 32 speculative
+//     steps must produce the exact token stream of 32 single-token
+//     `lfm3_vk_forward_token_argmax` steps over the same reset-and-prefill
+//     state. The prompt is the 24-token fixture once through: its internal
+//     repetitions make the drafter propose on most steps, and its greedy
+//     continuation diverges from those proposals often enough that the run
+//     exercises accepting drafts, rejecting drafts (the conv rollback) and
+//     the no-draft fallback alike. It runs in the
+//     default `odin test src/model` (and under ASAN) whenever the reference
+//     model file is present, and skips cleanly when it is not.
+//   - `test_lfm3_vk_spec_bench` is opt-in (`TERNSHIFT_TEST_LFM3_SPEC=1`,
+//     build with `-o:speed`): it times 128-token M=1 and speculative runs on
+//     a repetitive code prompt and on an open prose prompt, verifying 0
+//     token differences and reporting both token rates, the acceptance rate
+//     and E[L] (average tokens per verified step).
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import "../gguf"
+import "../tokenizer"
+
+// LFM3_VK_SPEC_BENCH_GATE enables the tg128 speculative benchmark.
+LFM3_VK_SPEC_BENCH_GATE :: "TERNSHIFT_TEST_LFM3_SPEC"
+
+// spec_test_init prepares an executor and a spec state against the Q4_K_S
+// reference file. False means "skipped", never "failed": the executor init
+// prints its own skip reason.
+@(private)
+spec_test_init :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	max_seq: int = 1024,
+) -> bool {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return false
+	}
+	if !vk_test_executor_init(t, ex, LFM3_VK_Q4_K_S_PATH, max_seq, 512, false) {
+		return false
+	}
+	err := lfm3_vk_spec_init(spec, ex, 4096, 4)
+	testing.expectf(t, err == .None, "spec init: %s", lfm3_vk_error_string(err))
+	if err != .None {
+		lfm3_vk_destroy(ex)
+		return false
+	}
+	return true
+}
+
+// spec_test_prefill resets the executor, prefills `prompt` and returns the
+// greedy seed token of the decode phase.
+@(private)
+spec_test_prefill :: proc(t: ^testing.T, ex: ^LFM3_Vk_Executor, prompt: []u32) -> (seed: i32, ok: bool) {
+	if err := lfm3_vk_reset(ex); err != .None {
+		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+		return 0, false
+	}
+	logits, prefill_err := lfm3_vk_forward_batch(ex, prompt, 0, true)
+	if prefill_err != .None {
+		testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(prefill_err))
+		return 0, false
+	}
+	return i32(argmax(logits)), true
+}
+
+// spec_test_m1 runs `count` plain single-token greedy steps starting fed at
+// `start_pos` with `seed`, the reference stream the spec runs must match.
+@(private)
+spec_test_m1 :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	seed: i32,
+	start_pos: int,
+	out: []i32,
+) -> bool {
+	token := seed
+	for index in 0 ..< len(out) {
+		next, step_err := lfm3_vk_forward_token_argmax(ex, u32(token), start_pos + index)
+		if step_err != .None {
+			testing.expectf(t, false, "step %d: %s", index, lfm3_vk_error_string(step_err))
+			return false
+		}
+		out[index] = i32(next)
+		token = i32(next)
+	}
+	return true
+}
+
+// test_lfm3_vk_spec_greedy_parity drives 32 greedy tokens through pure M=1
+// decoding and through the speculative loop over the same prefetched state
+// and demands token-for-token equality, with drafts actually proposed.
+@(test)
+test_lfm3_vk_spec_greedy_parity :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	spec: LFM3_Vk_Spec_State
+	if !spec_test_init(t, &ex, &spec) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	defer lfm3_vk_spec_destroy(&spec)
+
+	STEPS :: 32
+	PROMPT :: 24
+	prompt := make([]u32, PROMPT)
+	defer delete(prompt)
+	prompt_i32 := make([]i32, PROMPT)
+	defer delete(prompt_i32)
+	for &token, index in prompt {
+		token = CHAIN_PROMPT_TOKENS[index % len(CHAIN_PROMPT_TOKENS)]
+		prompt_i32[index] = i32(token)
+	}
+
+	// Reference track: plain M=1 decode.
+	seed, ok := spec_test_prefill(t, &ex, prompt)
+	if !ok {
+		return
+	}
+	expected := make([]i32, STEPS)
+	defer delete(expected)
+	if !spec_test_m1(t, &ex, seed, PROMPT, expected) {
+		return
+	}
+
+	// Speculative track over a fresh, identical prefill.
+	spec_seed, spec_ok := spec_test_prefill(t, &ex, prompt)
+	if !spec_ok {
+		return
+	}
+	testing.expectf(t, spec_seed == seed, "prefill not reproducible: %d vs %d", spec_seed, seed)
+
+	got := make([]i32, STEPS)
+	defer delete(got)
+	generated, stats, gen_err := lfm3_vk_generate_speculative(&ex, &spec, prompt_i32, spec_seed, PROMPT, got)
+	testing.expectf(t, gen_err == .None, "speculative: %s", lfm3_vk_error_string(gen_err))
+	if gen_err != .None {
+		return
+	}
+	testing.expectf(t, generated == STEPS, "speculative generated %d of %d", generated, STEPS)
+	if generated != STEPS {
+		return
+	}
+
+	mismatches := 0
+	for index in 0 ..< STEPS {
+		if got[index] != expected[index] {
+			mismatches += 1
+			fmt.printfln("step %d: speculative %d vs M=1 %d", index, got[index], expected[index])
+		}
+	}
+	fmt.printfln(
+		"speculative vs M=1: %d/%d tokens identical | steps %d drafted %d accepted %d acceptance %.3f E[L] %.3f",
+		STEPS - mismatches,
+		STEPS,
+		stats.steps,
+		stats.drafted,
+		stats.accepted,
+		stats.acceptance_rate,
+		stats.avg_tokens_per_step,
+	)
+	testing.expectf(t, mismatches == 0, "speculative diverged from M=1 at %d of %d tokens", mismatches, STEPS)
+	// A parity pass with no drafts would prove nothing: the fixture prompt
+	// must make the drafter propose, accept and reject over 32 steps.
+	testing.expectf(t, stats.drafted > 0, "drafter never proposed over %d steps", STEPS)
+	testing.expectf(t, stats.accepted > 0, "drafter never accepted over %d steps", STEPS)
+	testing.expectf(t, stats.accepted < stats.drafted, "drafter never rejected over %d steps", STEPS)
+}
+
+// spec_bench_case runs one timed M=1 vs speculative comparison over `prompt`
+// and asserts the two token streams are identical.
+@(private)
+spec_bench_case :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	label: string,
+	prompt_u32: []u32,
+	prompt_i32: []i32,
+	decode: int,
+) {
+	// Warm-up so the GPU leaves its idle DPM state before anything is timed.
+	if _, ok := spec_test_prefill(t, ex, prompt_u32); !ok {
+		return
+	}
+
+	seed, ok := spec_test_prefill(t, ex, prompt_u32)
+	if !ok {
+		return
+	}
+	reference := make([]i32, decode)
+	defer delete(reference)
+	m1_start := time.tick_now()
+	if !spec_test_m1(t, ex, seed, len(prompt_u32), reference) {
+		return
+	}
+	m1_seconds := time.duration_seconds(time.tick_since(m1_start))
+
+	spec_seed, spec_ok := spec_test_prefill(t, ex, prompt_u32)
+	if !spec_ok {
+		return
+	}
+	testing.expectf(t, spec_seed == seed, "%s: prefill not reproducible: %d vs %d", label, spec_seed, seed)
+
+	speculative := make([]i32, decode)
+	defer delete(speculative)
+	spec_start := time.tick_now()
+	generated, stats, gen_err := lfm3_vk_generate_speculative(
+		ex,
+		spec,
+		prompt_i32,
+		spec_seed,
+		len(prompt_u32),
+		speculative,
+	)
+	spec_seconds := time.duration_seconds(time.tick_since(spec_start))
+	testing.expectf(t, gen_err == .None, "%s: speculative: %s", label, lfm3_vk_error_string(gen_err))
+	if gen_err != .None {
+		return
+	}
+	testing.expectf(t, generated == decode, "%s: generated %d of %d", label, generated, decode)
+	if generated != decode {
+		return
+	}
+
+	mismatches := 0
+	for index in 0 ..< decode {
+		if speculative[index] != reference[index] {
+			mismatches += 1
+		}
+	}
+	m1_rate := f64(decode) / m1_seconds
+	spec_rate := f64(decode) / spec_seconds
+	fmt.printfln(
+		"%s: M=1 %.1f tok/s | speculative %.1f tok/s (%.2fx) | acceptance %.3f (%d/%d) | E[L] %.3f over %d steps | tokens identical %d/%d",
+		label,
+		m1_rate,
+		spec_rate,
+		spec_rate / m1_rate,
+		stats.acceptance_rate,
+		stats.accepted,
+		stats.drafted,
+		stats.avg_tokens_per_step,
+		stats.steps,
+		decode - mismatches,
+		decode,
+	)
+	testing.expectf(t, mismatches == 0, "%s: speculative diverged from M=1 at %d of %d tokens", label, mismatches, decode)
+}
+
+// test_lfm3_vk_spec_bench times tg128 M=1 versus speculative decoding on a
+// repetitive code prompt (expected to draft and accept well) and on an open
+// prose prompt (expected to draft rarely), re-verifying 0 token differences
+// at scale. Opt-in with TERNSHIFT_TEST_LFM3_SPEC=1 on a speed build.
+@(test)
+test_lfm3_vk_spec_bench :: proc(t: ^testing.T) {
+	if os.get_env_alloc(LFM3_VK_SPEC_BENCH_GATE, context.temp_allocator) != "1" {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	spec: LFM3_Vk_Spec_State
+	if !spec_test_init(t, &ex, &spec, 4096) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	defer lfm3_vk_spec_destroy(&spec)
+
+	file, open_err := gguf.open(LFM3_VK_Q4_K_S_PATH, .Cold_Fd)
+	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+	tok, tokenizer_err := load_tokenizer(file)
+	if !testing.expectf(t, tokenizer_err == .None, "tokenizer: %v", tokenizer_err) {
+		return
+	}
+	defer tokenizer.destroy(&tok)
+
+	// (a) Repetitive code: the same refactoring-shaped lines over and over,
+	// the text class prompt-lookup drafting is built for.
+	code_line := "fn refactor_step(x: f32) -> f32 { return x * 2.0 + 1.0 } // scale\n"
+	code_text := strings.repeat(code_line, 16, context.temp_allocator)
+	code_ids, code_err := tokenizer.encode(&tok, code_text, true)
+	if !testing.expectf(t, code_err == .None, "encode code: %v", code_err) {
+		return
+	}
+	defer delete(code_ids)
+
+	// (b) Open prose: a prose paragraph with no repeated phrasing.
+	prose_text := "The harbour town kept its boats close to the shore in winter, because the north wind rolled in off the water most afternoons and pushed spray across the promenade. Marta walked the length of the pier each morning before opening her bakery, listening to gulls quarrel over the fishing crates, and she liked the hour when the light came pale through the mist and the whole street smelled of salt and warm bread."
+	prose_ids, prose_err := tokenizer.encode(&tok, prose_text, true)
+	if !testing.expectf(t, prose_err == .None, "encode prose: %v", prose_err) {
+		return
+	}
+	defer delete(prose_ids)
+
+	testing.expectf(t, len(code_ids) > 16, "code prompt too short: %d tokens", len(code_ids))
+	testing.expectf(t, len(prose_ids) > 16, "prose prompt too short: %d tokens", len(prose_ids))
+
+	code_u32 := make([]u32, len(code_ids))
+	defer delete(code_u32)
+	for &token, index in code_u32 {
+		token = u32(code_ids[index])
+	}
+	prose_u32 := make([]u32, len(prose_ids))
+	defer delete(prose_u32)
+	for &token, index in prose_u32 {
+		token = u32(prose_ids[index])
+	}
+
+	DECODE :: 128
+	spec_bench_case(t, &ex, &spec, "code-repetitive", code_u32, code_ids, DECODE)
+	spec_bench_case(t, &ex, &spec, "prose-open", prose_u32, prose_ids, DECODE)
+}
