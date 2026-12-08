@@ -5,4 +5,7 @@
 // Contexts are created with vk_init and torn down with vk_destroy. Everything a
 // context creates (buffers, pipelines, queries) belongs to the thread that
 // created it; the runtime makes no thread-safety promises.
+//
+// Pipelines share one VkPipelineCache, seeded from and written back to the user's
+// cache directory per GPU and driver (see pipeline_cache.odin).
 package vk

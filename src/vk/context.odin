@@ -91,6 +91,12 @@ Compute_Context :: struct {
 	api_version:                 u32,
 	caps:                        Device_Caps,
 	last_result:                 vulkan.Result,
+	pipeline_cache:              vulkan.PipelineCache,
+	pipeline_cache_hash:         u64,
+	pipeline_cache_size:         int,
+	pipeline_cache_path:         string,
+	pipelines_created:           int,
+	disk_cache_disabled:         bool,
 }
 
 // Creates a headless Vulkan compute context on the best discrete GPU available.
@@ -143,11 +149,16 @@ vk_init :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		vk_destroy(ctx)
 		return err
 	}
+	if err := create_pipeline_cache(ctx); err != .None {
+		vk_destroy(ctx)
+		return err
+	}
 	return .None
 }
 
 // Releases every Vulkan object the context owns and unloads the loader. Safe to
-// call on a zeroed or already destroyed context.
+// call on a zeroed or already destroyed context. The pipeline cache is written
+// back to disk first when it changed.
 vk_destroy :: proc(ctx: ^Compute_Context) {
 	if ctx == nil {
 		return
@@ -162,6 +173,10 @@ vk_destroy :: proc(ctx: ^Compute_Context) {
 		if ctx.command_pool != 0 {
 			vulkan.DestroyCommandPool(ctx.device, ctx.command_pool, nil)
 		}
+		save_pipeline_cache(ctx)
+		if ctx.pipeline_cache != 0 {
+			vulkan.DestroyPipelineCache(ctx.device, ctx.pipeline_cache, nil)
+		}
 		vulkan.DestroyDevice(ctx.device, nil)
 	}
 	if ctx.instance != nil {
@@ -169,6 +184,9 @@ vk_destroy :: proc(ctx: ^Compute_Context) {
 	}
 	if ctx.library != nil {
 		dynlib.unload_library(ctx.library)
+	}
+	if len(ctx.pipeline_cache_path) > 0 {
+		delete(ctx.pipeline_cache_path)
 	}
 	ctx^ = {}
 }

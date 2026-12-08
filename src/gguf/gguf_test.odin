@@ -861,3 +861,38 @@ test_choose_mode :: proc(t: ^testing.T) {
 	testing.expect_value(t, choose_mode(.Mmap, 30 << 30, 3), Open_Mode.Mmap)
 	testing.expect_value(t, choose_mode(.Cold_Fd, 1024, 0), Open_Mode.Cold_Fd)
 }
+
+@(test)
+test_shard_open_advises_random_access :: proc(t: ^testing.T) {
+	path, path_ok := new_temp_path(t, "ternshift_gguf_advise.gguf")
+	if !path_ok {
+		return
+	}
+	defer delete(path, context.allocator)
+	defer os.remove(path)
+
+	w, _, _ := build_synthetic_single(3, 64)
+	defer delete(w.data)
+	if !testing.expectf(t, os.write_entire_file(path, w.data[:]) == nil, "write advise gguf") {
+		return
+	}
+
+	probe, probe_err := os.open(path, {.Read})
+	if testing.expectf(t, probe_err == nil, "open probe: %v", probe_err) {
+		advise_random_access(probe)
+		os.close(probe)
+	}
+
+	cold, cold_err := shard_open(path, .Cold_Fd, 0, context.allocator)
+	if testing.expectf(t, cold_err == .None, "open cold shard: %v", cold_err) {
+		testing.expect(t, len(cold.mapped) == 0, "cold shard must not be mapped")
+		testing.expect_value(t, cold.size, u64(len(w.data)))
+		shard_destroy(&cold, context.allocator)
+	}
+
+	mapped, mapped_err := shard_open(path, .Mmap, 0, context.allocator)
+	if testing.expectf(t, mapped_err == .None, "open mapped shard: %v", mapped_err) {
+		testing.expect_value(t, len(mapped.mapped), len(w.data))
+		shard_destroy(&mapped, context.allocator)
+	}
+}

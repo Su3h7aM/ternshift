@@ -1,7 +1,10 @@
 package vk
 
 import "core:fmt"
+import "core:os"
+import "core:path/filepath"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 import "vendor:vulkan"
 
@@ -272,4 +275,292 @@ destroy_is_safe_on_a_zeroed_context :: proc(t: ^testing.T) {
 	vk_destroy(nil)
 	testing.expect(t, ctx.instance == nil)
 	testing.expect(t, ctx.device == nil)
+}
+
+@(test)
+zero_buffer_clears_mapped_and_device_local_ranges :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	for kind in ([2]Buffer_Kind{.Host_Visible, .Device_Local}) {
+		buffer, create_err := create_buffer(&ctx, 64, kind)
+		if !testing.expectf(t, create_err == .None, "create %v buffer: %s", kind, vk_error_string(create_err)) {
+			continue
+		}
+
+		pattern: [16]u32
+		for &value, index in pattern {
+			value = 0x1000_0000 + u32(index)
+		}
+		testing.expect_value(t, upload_bytes(&ctx, &buffer, slice.to_bytes(pattern[:])), Vk_Error.None)
+
+		testing.expect_value(t, zero_buffer(&ctx, &buffer, 16, 32), Vk_Error.None)
+		partial: [16]u32
+		testing.expect_value(t, download_bytes(&ctx, &buffer, slice.to_bytes(partial[:])), Vk_Error.None)
+		want := pattern
+		for index in 4 ..< 12 {
+			want[index] = 0
+		}
+		testing.expect_value(t, partial, want)
+
+		testing.expect_value(t, zero_buffer(&ctx, &buffer), Vk_Error.None)
+		cleared: [16]u32
+		testing.expect_value(t, download_bytes(&ctx, &buffer, slice.to_bytes(cleared[:])), Vk_Error.None)
+		testing.expect_value(t, cleared, [16]u32{})
+
+		testing.expect_value(t, zero_buffer(&ctx, &buffer, 60, 8), Vk_Error.Buffer_Too_Small)
+		destroy_buffer(&ctx, &buffer)
+	}
+}
+
+@(test)
+cmd_fill_buffer_writes_the_requested_words :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	buffer, create_err := create_buffer(&ctx, 32, .Device_Local)
+	if !testing.expectf(t, create_err == .None, "create buffer: %s", vk_error_string(create_err)) {
+		return
+	}
+	defer destroy_buffer(&ctx, &buffer)
+
+	base: [8]u32
+	for &value in base {
+		value = 0x1111_1111
+	}
+	testing.expect_value(t, upload_bytes(&ctx, &buffer, slice.to_bytes(base[:])), Vk_Error.None)
+
+	command, command_err := cmd_begin(&ctx)
+	if !testing.expectf(t, command_err == .None, "begin fill: %s", vk_error_string(command_err)) {
+		return
+	}
+	middle_err := cmd_fill_buffer(&command, &buffer, 8, 16, 0xdead_beef)
+	// A zero size fills through the end of the buffer.
+	tail_err := cmd_fill_buffer(&command, &buffer, 24, 0, 0x0bad_f00d)
+	if middle_err != .None || tail_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "record fills: %s, %s", vk_error_string(middle_err), vk_error_string(tail_err))
+		return
+	}
+	testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None)
+
+	readback: [8]u32
+	testing.expect_value(t, download_bytes(&ctx, &buffer, slice.to_bytes(readback[:])), Vk_Error.None)
+	want := [8]u32{0x1111_1111, 0x1111_1111, 0xdead_beef, 0xdead_beef, 0xdead_beef, 0xdead_beef, 0x0bad_f00d, 0x0bad_f00d}
+	testing.expect_value(t, readback, want)
+}
+
+// Saved_Env remembers an environment variable so a test can put it back.
+@(private)
+Saved_Env :: struct {
+	key:   string,
+	value: string,
+	found: bool,
+}
+
+@(private)
+set_test_env :: proc(key, value: string) -> Saved_Env {
+	previous, found := os.lookup_env(key, context.allocator)
+	os.set_env(key, value)
+	return Saved_Env{key = key, value = previous, found = found}
+}
+
+@(private)
+restore_test_env :: proc(saved: Saved_Env) {
+	if saved.found {
+		os.set_env(saved.key, saved.value)
+		delete(saved.value)
+		return
+	}
+	os.unset_env(saved.key)
+}
+
+// make_cache_home creates an empty directory to use as XDG_CACHE_HOME. The caller
+// removes it with os.remove_all.
+@(private)
+make_cache_home :: proc(t: ^testing.T) -> (dir: string, ok: bool) {
+	temp, temp_err := os.temp_directory(context.allocator)
+	if !testing.expectf(t, temp_err == nil, "temp directory: %v", temp_err) {
+		return "", false
+	}
+	defer delete(temp)
+	made, made_err := os.make_directory_temp(temp, "ternshift-vk-cache-", context.allocator)
+	if !testing.expectf(t, made_err == nil, "cache home: %v", made_err) {
+		return "", false
+	}
+	return made, true
+}
+
+@(private)
+load_test_shader :: proc() -> (bytecode: Shader_Bytecode, ok: bool) {
+	loaded, err := load_shader("vec_add.spv")
+	if err != .None {
+		fmt.printfln("skipping pipeline cache test: %s; run `mise run shaders` first", vk_error_string(err))
+		return {}, false
+	}
+	return loaded, true
+}
+
+// build_pipeline_once creates and destroys the vec_add pipeline, leaving the
+// context with compiled work for the cache to keep.
+@(private)
+build_pipeline_once :: proc(t: ^testing.T, ctx: ^Compute_Context, spirv: []u32) {
+	pipeline, err := create_compute_pipeline(ctx, spirv, 3, size_of(u32))
+	testing.expect_value(t, err, Vk_Error.None)
+	if err == .None {
+		destroy_compute_pipeline(ctx, &pipeline)
+	}
+}
+
+@(test)
+pipeline_cache_persists_and_is_not_rewritten_when_unchanged :: proc(t: ^testing.T) {
+	shader, shader_ok := load_test_shader()
+	if !shader_ok {
+		return
+	}
+	defer destroy_shader(&shader)
+
+	cache_home, home_ok := make_cache_home(t)
+	if !home_ok {
+		return
+	}
+	defer delete(cache_home)
+	defer os.remove_all(cache_home)
+	xdg := set_test_env("XDG_CACHE_HOME", cache_home)
+	defer restore_test_env(xdg)
+	disk := set_test_env("TERNSHIFT_NO_DISK_CACHE", "")
+	defer restore_test_env(disk)
+
+	first: Compute_Context
+	if err := vk_init(&first); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	testing.expect(t, !first.disk_cache_disabled)
+	testing.expect_value(t, first.pipeline_cache_size, 0)
+	cache_path := strings.clone(first.pipeline_cache_path)
+	defer delete(cache_path)
+	build_pipeline_once(t, &first, shader.words)
+	testing.expect_value(t, first.pipelines_created, 1)
+	vk_destroy(&first)
+
+	testing.expect(t, os.exists(cache_path), "the first run must write the cache")
+	written, written_ok := read_pipeline_cache_file(cache_path)
+	if !testing.expect(t, written_ok, "the written cache must be readable") {
+		return
+	}
+	defer delete(written)
+	written_time, time_err := os.last_write_time_by_name(cache_path)
+	testing.expectf(t, time_err == nil, "cache mtime: %v", time_err)
+
+	second: Compute_Context
+	if err := vk_init(&second); err != .None {
+		testing.expectf(t, false, "reload cache: %s", vk_error_string(err))
+		return
+	}
+	testing.expect_value(t, second.pipeline_cache_size, len(written))
+	testing.expect_value(t, second.pipeline_cache_hash, fnv1a_64(written))
+	build_pipeline_once(t, &second, shader.words)
+	vk_destroy(&second)
+
+	reloaded_time, _ := os.last_write_time_by_name(cache_path)
+	testing.expect(t, reloaded_time == written_time, "an unchanged cache must not be rewritten")
+	reread, reread_ok := read_pipeline_cache_file(cache_path)
+	defer if reread_ok {
+		delete(reread)
+	}
+	testing.expect(t, reread_ok && slice.equal(reread, written), "an unchanged cache must keep its bytes")
+}
+
+@(test)
+disabled_disk_cache_writes_nothing :: proc(t: ^testing.T) {
+	shader, shader_ok := load_test_shader()
+	if !shader_ok {
+		return
+	}
+	defer destroy_shader(&shader)
+
+	cache_home, home_ok := make_cache_home(t)
+	if !home_ok {
+		return
+	}
+	defer delete(cache_home)
+	defer os.remove_all(cache_home)
+	xdg := set_test_env("XDG_CACHE_HOME", cache_home)
+	defer restore_test_env(xdg)
+	disk := set_test_env("TERNSHIFT_NO_DISK_CACHE", "1")
+	defer restore_test_env(disk)
+
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	testing.expect(t, ctx.disk_cache_disabled)
+	testing.expect_value(t, len(ctx.pipeline_cache_path), 0)
+	build_pipeline_once(t, &ctx, shader.words)
+	vk_destroy(&ctx)
+
+	ternshift_dir, dir_err := filepath.join({cache_home, "ternshift"}, context.temp_allocator)
+	testing.expect(t, dir_err == nil, "join cache directory")
+	testing.expect(t, !os.exists(ternshift_dir), "a disabled cache must not create files")
+}
+
+@(test)
+corrupt_pipeline_cache_is_replaced_after_a_build :: proc(t: ^testing.T) {
+	shader, shader_ok := load_test_shader()
+	if !shader_ok {
+		return
+	}
+	defer destroy_shader(&shader)
+
+	cache_home, home_ok := make_cache_home(t)
+	if !home_ok {
+		return
+	}
+	defer delete(cache_home)
+	defer os.remove_all(cache_home)
+	xdg := set_test_env("XDG_CACHE_HOME", cache_home)
+	defer restore_test_env(xdg)
+	disk := set_test_env("TERNSHIFT_NO_DISK_CACHE", "")
+	defer restore_test_env(disk)
+
+	probe: Compute_Context
+	if err := vk_init(&probe); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	cache_path := strings.clone(probe.pipeline_cache_path)
+	defer delete(cache_path)
+	vk_destroy(&probe)
+
+	cache_dir := filepath.dir(cache_path)
+	testing.expect(t, os.make_directory_all(cache_dir) == nil, "cache directory must be creatable")
+	garbage: [256]u8
+	for &value in garbage {
+		value = 0x5a
+	}
+	testing.expect(t, os.write_entire_file(cache_path, garbage[:]) == nil, "write corrupt cache")
+
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		testing.expectf(t, false, "init with corrupt cache: %s", vk_error_string(err))
+		return
+	}
+	build_pipeline_once(t, &ctx, shader.words)
+	vk_destroy(&ctx)
+
+	repaired, repaired_ok := read_pipeline_cache_file(cache_path)
+	defer if repaired_ok {
+		delete(repaired)
+	}
+	testing.expect(t, repaired_ok && !slice.equal(repaired, garbage[:]), "a corrupt cache must be replaced by the driver's data")
 }

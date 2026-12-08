@@ -13,7 +13,7 @@ Shard :: struct {
 	path:        string,
 	file:        ^os.File,
 	size:        u64,
-		mapped:      []u8,
+	mapped:      []u8,
 	data_offset: u64,
 	version:     u32,
 	alignment:   u64,
@@ -50,6 +50,7 @@ shard_open :: proc(
 	if open_err != nil {
 		return {}, .Open_Failed
 	}
+	advise_random_access(file)
 	size, size_err := os.file_size(file)
 	if size_err != nil || size < 0 {
 		os.close(file)

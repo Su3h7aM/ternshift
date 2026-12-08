@@ -747,6 +747,215 @@ qwen4_moe_softmax_topk_accumulation_and_shared_gate :: proc(t: ^testing.T) {
 	qwen4_expect_close(t, routed, []f32{3.25+2*shared_gate, -0.25-shared_gate, 1.125+0.5*shared_gate}, 1e-6, "MoE sigmoid shared expert")
 }
 
+// qsa_select_reference is the original O(n*k) selection loop, kept verbatim as
+// the oracle that the scan and radix paths must reproduce exactly.
+@(private)
+qsa_select_reference :: proc(
+	selected: []int,
+	scores, visible: []f32,
+	visible_mask: []bool,
+	n_pool, top_k, kpool: int,
+) -> int {
+	count := min(len(selected), min(n_pool, top_k/kpool))
+	copy(visible[:n_pool], scores[:n_pool])
+	for i in 0..<count {
+		best_index := -1
+		best_score := -math.INF_F32
+		for pool in 0..<n_pool {
+			if visible_mask != nil && !visible_mask[pool] {
+				continue
+			}
+			if visible[pool] > best_score {
+				best_score = visible[pool]
+				best_index = pool
+			}
+		}
+		if best_index < 0 || best_score == -math.INF_F32 {
+			return i
+		}
+		selected[i] = best_index
+		visible[best_index] = -math.INF_F32
+	}
+	return count
+}
+
+@(private)
+qsa_select_next :: proc(state: ^u64) -> u64 {
+	value := state^
+	value ~= value << 13
+	value ~= value >> 7
+	value ~= value << 17
+	state^ = value
+	return value
+}
+
+// Fills scores from one of four families: uniform random values, ties around
+// both zeros and small magnitudes, +-Inf and NaN only, and ties mixed with specials.
+@(private)
+qsa_select_fill_scores :: proc(scores: []f32, state: ^u64, family: int) {
+	palette := [?]f32{
+		0,
+		transmute(f32)u32(0x8000_0000),
+		1,
+		-1,
+		0.5,
+		transmute(f32)u32(0x0000_0001),
+		transmute(f32)u32(0x8000_0001),
+		math.INF_F32,
+		-math.INF_F32,
+		transmute(f32)u32(0x7fc0_0000),
+	}
+	for &score in scores {
+		next := qsa_select_next(state)
+		switch family {
+		case 0:
+			score = f32(next>>40)/f32(1<<24)*2 - 1
+		case 1:
+			score = palette[next%7]
+		case 2:
+			score = palette[7+next%3]
+		case:
+			score = palette[next%u64(len(palette))]
+		}
+	}
+}
+
+// Visible masks: family 1 hides one pool in five, family 2 keeps one in sixteen.
+@(private)
+qsa_select_fill_mask :: proc(mask: []bool, state: ^u64, family: int) {
+	for &visible in mask {
+		next := qsa_select_next(state)
+		if family == 1 {
+			visible = next%5 != 0
+		} else {
+			visible = next%16 == 0
+		}
+	}
+}
+
+@(private)
+qsa_select_check_case :: proc(t: ^testing.T, n_pool, family, mask_family, want_pools: int, seed: u64) {
+	state := seed
+	scores := make([]f32, n_pool)
+	defer delete(scores)
+	qsa_select_fill_scores(scores, &state, family)
+
+	mask_storage := make([]bool, n_pool)
+	defer delete(mask_storage)
+	mask: []bool
+	if mask_family != 0 {
+		qsa_select_fill_mask(mask_storage, &state, mask_family)
+		mask = mask_storage
+	}
+
+	top_k := want_pools*QWEN4_QSA_KPOOL
+	want_selected := make([]int, want_pools)
+	defer delete(want_selected)
+	want_visible := make([]f32, n_pool)
+	defer delete(want_visible)
+	want_count := qsa_select_reference(want_selected, scores, want_visible, mask, n_pool, top_k, QWEN4_QSA_KPOOL)
+
+	got_selected := make([]int, want_pools)
+	defer delete(got_selected)
+	got_visible := make([]f32, n_pool)
+	defer delete(got_visible)
+	got_count := qwen4_qsa_select_pools(got_selected, scores, got_visible, mask, n_pool, top_k, QWEN4_QSA_KPOOL)
+
+	if !testing.expectf(t, got_count == want_count, "n_pool=%d family=%d mask=%d pools=%d: count %d, want %d", n_pool, family, mask_family, want_pools, got_count, want_count) {
+		return
+	}
+	for i in 0 ..< want_count {
+		if got_selected[i] != want_selected[i] {
+			testing.expectf(t, false, "n_pool=%d family=%d mask=%d pools=%d: selected[%d] = %d, want %d", n_pool, family, mask_family, want_pools, i, got_selected[i], want_selected[i])
+			return
+		}
+	}
+	for i in 0 ..< n_pool {
+		if transmute(u32)got_visible[i] != transmute(u32)want_visible[i] {
+			testing.expectf(t, false, "n_pool=%d family=%d mask=%d pools=%d: visible[%d] bits differ", n_pool, family, mask_family, want_pools, i)
+			return
+		}
+	}
+}
+
+@(test)
+qwen4_qsa_select_pools_matches_reference_bit_for_bit :: proc(t: ^testing.T) {
+	pool_counts := [?]int{0, 1, 63, 64, 65, 512, 4096, 8192}
+	selection_pools := [?]int{1, 5, 32, 512}
+	for n_pool, size_index in pool_counts {
+		for family in 0 ..< 4 {
+			for mask_family in 0 ..< 3 {
+				for want_pools, want_index in selection_pools {
+					seed := u64(0x2545_f491_4f6c_dd1d) + u64(size_index)*1009 + u64(family)*101 + u64(mask_family)*11 + u64(want_index)*3
+					qsa_select_check_case(t, n_pool, family, mask_family, want_pools, seed)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+qwen4_qsa_select_pools_radix_order_ties_and_exclusions :: proc(t: ^testing.T) {
+	n_pool :: 70
+	scores := make([]f32, n_pool)
+	defer delete(scores)
+	for &score in scores {
+		score = -math.INF_F32
+	}
+	scores[3] = 5
+	scores[10] = 5
+	scores[20] = transmute(f32)u32(0x8000_0000)
+	scores[21] = 0
+	scores[30] = -math.INF_F32
+	scores[40] = transmute(f32)u32(0x7fc0_0000)
+	scores[50] = 7
+	mask := make([]bool, n_pool)
+	defer delete(mask)
+	for &visible in mask {
+		visible = true
+	}
+	mask[50] = false
+
+	selected := make([]int, 8)
+	defer delete(selected)
+	visible := make([]f32, n_pool)
+	defer delete(visible)
+	count := qwen4_qsa_select_pools(selected, scores, visible, mask, n_pool, 8*QWEN4_QSA_KPOOL, QWEN4_QSA_KPOOL)
+	testing.expect_value(t, count, 4)
+	testing.expect_value(t, selected[0], 3)
+	testing.expect_value(t, selected[1], 10)
+	testing.expect_value(t, selected[2], 20)
+	testing.expect_value(t, selected[3], 21)
+	testing.expect_value(t, visible[50], 7)
+}
+
+@(test)
+qwen4_qsa_descending_key_orders_scores :: proc(t: ^testing.T) {
+	ordered := [?]f32{
+		math.INF_F32,
+		2,
+		1,
+		0.5,
+		transmute(f32)u32(0x0000_0001),
+		0,
+		transmute(f32)u32(0x8000_0000),
+		transmute(f32)u32(0x8000_0001),
+		-1,
+		-2,
+		-math.INF_F32,
+	}
+	keys: [len(ordered)]u32
+	for value, index in ordered {
+		keys[index] = qwen4_qsa_descending_key(value)
+	}
+	for index in 1 ..< len(keys) {
+		testing.expectf(t, keys[index-1] <= keys[index], "key %d must not exceed the key of the smaller score", index)
+	}
+	testing.expect_value(t, keys[5], keys[6])
+	testing.expect(t, keys[4] < keys[5])
+	testing.expect(t, keys[6] < keys[7])
+}
+
 @(test)
 qwen4_ops_allocate_nothing :: proc(t: ^testing.T) {
 	width :: 2

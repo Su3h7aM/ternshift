@@ -509,8 +509,25 @@ qwen4_qsa_scores :: proc(
 	}
 }
 
+// Pools up to this count use the direct scan, whose working set stays in L1.
+QWEN4_QSA_SCAN_MAX_POOLS :: 64
+
+// Pools up to this count keep radix scratch on the stack; larger pools
+// allocate it once per call.
+QWEN4_QSA_STACK_MAX_POOLS :: 4096
+
+// A visible pool queued for the radix sort. `key` ascends with descending score
+// (see qwen4_qsa_descending_key), and `pool` is the index to report.
+@(private)
+Qwen4_QSA_Candidate :: struct {
+	key:  u32,
+	pool: u32,
+}
+
 // Selects the highest-scoring visible QSA pools, in descending score order.
-// `top_k` is a token budget, so its pool count is floor(top_k/kpool).
+// `top_k` is a token budget, so its pool count is floor(top_k/kpool). Equal
+// scores keep the lowest pool index, and -Inf or NaN scores are never selected.
+// `visible` receives a copy of `scores`, with each selected pool set to -Inf.
 qwen4_qsa_select_pools :: proc(
 	selected: []int,
 	scores, visible: []f32,
@@ -522,10 +539,32 @@ qwen4_qsa_select_pools :: proc(
 	assert(visible_mask == nil || len(visible_mask) >= n_pool, "QSA visibility mask is too short")
 	count := min(len(selected), min(n_pool, top_k/kpool))
 	copy(visible[:n_pool], scores[:n_pool])
-	for i in 0..<count {
+	if count == 0 {
+		return 0
+	}
+	if n_pool <= QWEN4_QSA_SCAN_MAX_POOLS {
+		return qwen4_qsa_select_scan(selected[:count], visible[:n_pool], visible_mask)
+	}
+	if n_pool <= QWEN4_QSA_STACK_MAX_POOLS {
+		stack_scratch: [2*QWEN4_QSA_STACK_MAX_POOLS]Qwen4_QSA_Candidate = ---
+		return qwen4_qsa_select_radix(selected[:count], visible[:n_pool], visible_mask, stack_scratch[:2*n_pool])
+	}
+	heap_scratch, alloc_err := make([]Qwen4_QSA_Candidate, 2*n_pool, context.allocator)
+	if alloc_err != nil {
+		return qwen4_qsa_select_scan(selected[:count], visible[:n_pool], visible_mask)
+	}
+	defer delete(heap_scratch, context.allocator)
+	return qwen4_qsa_select_radix(selected[:count], visible[:n_pool], visible_mask, heap_scratch)
+}
+
+// Direct selection: each round takes the first strictly largest visible score,
+// so ties resolve to the lowest index. Stops early when no finite score remains.
+@(private)
+qwen4_qsa_select_scan :: proc(selected: []int, visible: []f32, visible_mask: []bool) -> int {
+	for i in 0 ..< len(selected) {
 		best_index := -1
 		best_score := -math.INF_F32
-		for pool in 0..<n_pool {
+		for pool in 0 ..< len(visible) {
 			if visible_mask != nil && !visible_mask[pool] {
 				continue
 			}
@@ -540,7 +579,78 @@ qwen4_qsa_select_pools :: proc(
 		selected[i] = best_index
 		visible[best_index] = -math.INF_F32
 	}
-	return count
+	return len(selected)
+}
+
+// Stable LSD radix sort of the eligible visible scores. Candidates enter in
+// ascending pool order and each 8-bit pass is stable, so equal scores keep their
+// index order. `scratch` holds two buffers of n_pool candidates each.
+@(private)
+qwen4_qsa_select_radix :: proc(
+	selected: []int,
+	visible: []f32,
+	visible_mask: []bool,
+	scratch: []Qwen4_QSA_Candidate,
+) -> int {
+	n_pool := len(visible)
+	assert(len(scratch) >= 2*n_pool, "QSA radix scratch is too short")
+	assert(u64(n_pool) <= u64(max(u32)), "QSA pool count exceeds u32 indices")
+	source := scratch[:n_pool]
+	target := scratch[n_pool:2*n_pool]
+	n := 0
+	for pool in 0 ..< n_pool {
+		if visible_mask != nil && !visible_mask[pool] {
+			continue
+		}
+		score := visible[pool]
+		if math.is_nan(score) || score == -math.INF_F32 {
+			continue
+		}
+		source[n] = Qwen4_QSA_Candidate{key = qwen4_qsa_descending_key(score), pool = u32(pool)}
+		n += 1
+	}
+	source = source[:n]
+	target = target[:n]
+	for pass in 0 ..< 4 {
+		shift := u32(8*pass)
+		offsets: [256]int
+		for candidate in source {
+			offsets[(candidate.key>>shift)&0xff] += 1
+		}
+		total := 0
+		for &offset in offsets {
+			offset, total = total, total+offset
+		}
+		for candidate in source {
+			digit := (candidate.key>>shift)&0xff
+			target[offsets[digit]] = candidate
+			offsets[digit] += 1
+		}
+		source, target = target, source
+	}
+	found := min(len(selected), n)
+	for i in 0 ..< found {
+		pool := int(source[i].pool)
+		selected[i] = pool
+		visible[pool] = -math.INF_F32
+	}
+	return found
+}
+
+// Maps a non-NaN score to a u32 whose ascending order is descending score order.
+// Negative values keep their bits, which already ascend by magnitude, while
+// non-negative values are flipped so that they sort above the negatives. -0.0
+// shares +0.0's key, because the scan's `>` treats the two as equal.
+@(private)
+qwen4_qsa_descending_key :: proc "contextless" (score: f32) -> u32 {
+	bits := transmute(u32)score
+	if bits&0x7fff_ffff == 0 {
+		bits = 0
+	}
+	if bits&0x8000_0000 != 0 {
+		return bits
+	}
+	return ~bits & 0x7fff_ffff
 }
 
 // Builds the sparse KV mask from selected pool members and the live tail. Cell

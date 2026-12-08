@@ -242,6 +242,49 @@ copy_buffer :: proc(
 	return submit_and_wait(ctx, command, queue)
 }
 
+// Zeroes `size` bytes of `buffer` from `offset`; a size of zero runs to the end
+// of the buffer. Offset and size must be multiples of four. Mapped buffers are
+// cleared with memset. Device_Local buffers are cleared on the GPU in a one-shot
+// submission, so no staging buffer is needed.
+zero_buffer :: proc(
+	ctx: ^Compute_Context,
+	buffer: ^Buffer,
+	offset: u64 = 0,
+	size: u64 = 0,
+) -> Vk_Error {
+	ensure(offset%4 == 0 && size%4 == 0, "zero range must be 4-byte aligned")
+	if offset > buffer.size || size > buffer.size - offset {
+		return .Buffer_Too_Small
+	}
+	if buffer.mapped != nil {
+		length := size == 0 ? buffer.size - offset : size
+		mem.zero(rawptr(uintptr(buffer.mapped) + uintptr(offset)), int(length))
+		return .None
+	}
+
+	command, begin_err := cmd_begin(ctx)
+	if begin_err != .None {
+		return begin_err
+	}
+	before := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.MEMORY_WRITE},
+		dstAccessMask = {.TRANSFER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.ALL_COMMANDS}, {.TRANSFER}, {}, 1, &before, 0, nil, 0, nil)
+	if fill_err := cmd_fill_buffer(&command, buffer, offset, size); fill_err != .None {
+		cmd_cancel(&command)
+		return fill_err
+	}
+	after := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.TRANSFER_WRITE},
+		dstAccessMask = {.MEMORY_READ, .SHADER_READ, .SHADER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.ALL_COMMANDS}, {}, 1, &after, 0, nil, 0, nil)
+	return cmd_end_and_submit(&command)
+}
+
 // Finds a memory type supporting every flag in `required` out of `type_bits`.
 @(private)
 find_memory_type :: proc(
