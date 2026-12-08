@@ -12,10 +12,11 @@
 //
 // Lane layout, weight addressing and the Q5_K unpacking are exactly
 // gemv_q5_k.comp's, so a column of this kernel sees the same lane -> block
-// mapping as the single-vector kernel. Each column keeps its own accumulator
-// and its own final `subgroupAdd`, and the per-column instruction sequence does
-// not depend on M: column j of an M=k dispatch is bitwise identical (0 ULP) to
-// an M=1 dispatch on X column j.
+// mapping as the single-vector kernel. Each column folds with vec4 FMAs into
+// a vec4 accumulator per row -- the exact fold of gemv_q5_k.comp's DOT macro -- then
+// reduces it as ((x+y)+z)+w before the same per-column `subgroupAdd`. So
+// column j of any M dispatch is bitwise identical to a plain single-vector
+// dispatch on X column j.
 //
 // Register discipline (the reason this kernel is structured unlike a plain
 // loop over rows and columns): on RADV a local array indexed by a loop
@@ -23,7 +24,7 @@
 // accumulators for 4 rows x 5 columns alone cost 80 VGPRs, saturating the
 // 255-VGPR allocation and leaving one wave per scheduler to hide latency.
 // So there are no local arrays at all here: the accumulators are 20 named
-// scalars (one per row and column), the raw qs/qh words and scales of the
+// vec4s (one per row and column), the raw qs/qh words and scales of the
 // four rows are held in named variables, and the expanded weights of a
 // single row are live only while that row folds into the current column.
 // A column's activations are loaded once per component pair and reused for
@@ -87,10 +88,7 @@ vec4 q5_nibbles_high(uint bits, uint plane, uint shift) {
 // column j of an M=k dispatch bitwise identical to an M=1 dispatch.
 #define Q5K_FOLD(wt, xv, accumulator)                                        \
 	{                                                                       \
-		(accumulator) = fma((wt).x, (xv).x, (accumulator));                 \
-		(accumulator) = fma((wt).y, (xv).y, (accumulator));                 \
-		(accumulator) = fma((wt).z, (xv).z, (accumulator));                 \
-		(accumulator) = fma((wt).w, (xv).w, (accumulator));                 \
+		(accumulator) = fma((wt), (xv), (accumulator));                 \
 	}
 
 // Loads a row's qs/qh vectors and resolves its scales into named variables.
@@ -139,26 +137,26 @@ void main() {
 	const uint units_per_row = params.k >> 5u;
 	const uint blocks_per_row = params.k >> 8u;
 
-	float a_0_0 = 0.0;
-	float a_0_1 = 0.0;
-	float a_0_2 = 0.0;
-	float a_0_3 = 0.0;
-	float a_0_4 = 0.0;
-	float a_1_0 = 0.0;
-	float a_1_1 = 0.0;
-	float a_1_2 = 0.0;
-	float a_1_3 = 0.0;
-	float a_1_4 = 0.0;
-	float a_2_0 = 0.0;
-	float a_2_1 = 0.0;
-	float a_2_2 = 0.0;
-	float a_2_3 = 0.0;
-	float a_2_4 = 0.0;
-	float a_3_0 = 0.0;
-	float a_3_1 = 0.0;
-	float a_3_2 = 0.0;
-	float a_3_3 = 0.0;
-	float a_3_4 = 0.0;
+	vec4 a_0_0 = vec4(0.0);
+	vec4 a_0_1 = vec4(0.0);
+	vec4 a_0_2 = vec4(0.0);
+	vec4 a_0_3 = vec4(0.0);
+	vec4 a_0_4 = vec4(0.0);
+	vec4 a_1_0 = vec4(0.0);
+	vec4 a_1_1 = vec4(0.0);
+	vec4 a_1_2 = vec4(0.0);
+	vec4 a_1_3 = vec4(0.0);
+	vec4 a_1_4 = vec4(0.0);
+	vec4 a_2_0 = vec4(0.0);
+	vec4 a_2_1 = vec4(0.0);
+	vec4 a_2_2 = vec4(0.0);
+	vec4 a_2_3 = vec4(0.0);
+	vec4 a_2_4 = vec4(0.0);
+	vec4 a_3_0 = vec4(0.0);
+	vec4 a_3_1 = vec4(0.0);
+	vec4 a_3_2 = vec4(0.0);
+	vec4 a_3_3 = vec4(0.0);
+	vec4 a_3_4 = vec4(0.0);
 
 	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
 		const uint block = unit >> 3u;
@@ -530,26 +528,26 @@ void main() {
 		}
 	}
 
-	const float p_0_0 = (row_base < params.n && m >= 1u) ? a_0_0 : 0.0;
-	const float p_0_1 = (row_base < params.n && m >= 2u) ? a_0_1 : 0.0;
-	const float p_0_2 = (row_base < params.n && m >= 3u) ? a_0_2 : 0.0;
-	const float p_0_3 = (row_base < params.n && m >= 4u) ? a_0_3 : 0.0;
-	const float p_0_4 = (row_base < params.n && m >= 5u) ? a_0_4 : 0.0;
-	const float p_1_0 = (row_base + 1u < params.n && m >= 1u) ? a_1_0 : 0.0;
-	const float p_1_1 = (row_base + 1u < params.n && m >= 2u) ? a_1_1 : 0.0;
-	const float p_1_2 = (row_base + 1u < params.n && m >= 3u) ? a_1_2 : 0.0;
-	const float p_1_3 = (row_base + 1u < params.n && m >= 4u) ? a_1_3 : 0.0;
-	const float p_1_4 = (row_base + 1u < params.n && m >= 5u) ? a_1_4 : 0.0;
-	const float p_2_0 = (row_base + 2u < params.n && m >= 1u) ? a_2_0 : 0.0;
-	const float p_2_1 = (row_base + 2u < params.n && m >= 2u) ? a_2_1 : 0.0;
-	const float p_2_2 = (row_base + 2u < params.n && m >= 3u) ? a_2_2 : 0.0;
-	const float p_2_3 = (row_base + 2u < params.n && m >= 4u) ? a_2_3 : 0.0;
-	const float p_2_4 = (row_base + 2u < params.n && m >= 5u) ? a_2_4 : 0.0;
-	const float p_3_0 = (row_base + 3u < params.n && m >= 1u) ? a_3_0 : 0.0;
-	const float p_3_1 = (row_base + 3u < params.n && m >= 2u) ? a_3_1 : 0.0;
-	const float p_3_2 = (row_base + 3u < params.n && m >= 3u) ? a_3_2 : 0.0;
-	const float p_3_3 = (row_base + 3u < params.n && m >= 4u) ? a_3_3 : 0.0;
-	const float p_3_4 = (row_base + 3u < params.n && m >= 5u) ? a_3_4 : 0.0;
+	const float p_0_0 = (row_base < params.n && m >= 1u) ? (a_0_0.x + a_0_0.y + a_0_0.z + a_0_0.w) : 0.0;
+	const float p_0_1 = (row_base < params.n && m >= 2u) ? (a_0_1.x + a_0_1.y + a_0_1.z + a_0_1.w) : 0.0;
+	const float p_0_2 = (row_base < params.n && m >= 3u) ? (a_0_2.x + a_0_2.y + a_0_2.z + a_0_2.w) : 0.0;
+	const float p_0_3 = (row_base < params.n && m >= 4u) ? (a_0_3.x + a_0_3.y + a_0_3.z + a_0_3.w) : 0.0;
+	const float p_0_4 = (row_base < params.n && m >= 5u) ? (a_0_4.x + a_0_4.y + a_0_4.z + a_0_4.w) : 0.0;
+	const float p_1_0 = (row_base + 1u < params.n && m >= 1u) ? (a_1_0.x + a_1_0.y + a_1_0.z + a_1_0.w) : 0.0;
+	const float p_1_1 = (row_base + 1u < params.n && m >= 2u) ? (a_1_1.x + a_1_1.y + a_1_1.z + a_1_1.w) : 0.0;
+	const float p_1_2 = (row_base + 1u < params.n && m >= 3u) ? (a_1_2.x + a_1_2.y + a_1_2.z + a_1_2.w) : 0.0;
+	const float p_1_3 = (row_base + 1u < params.n && m >= 4u) ? (a_1_3.x + a_1_3.y + a_1_3.z + a_1_3.w) : 0.0;
+	const float p_1_4 = (row_base + 1u < params.n && m >= 5u) ? (a_1_4.x + a_1_4.y + a_1_4.z + a_1_4.w) : 0.0;
+	const float p_2_0 = (row_base + 2u < params.n && m >= 1u) ? (a_2_0.x + a_2_0.y + a_2_0.z + a_2_0.w) : 0.0;
+	const float p_2_1 = (row_base + 2u < params.n && m >= 2u) ? (a_2_1.x + a_2_1.y + a_2_1.z + a_2_1.w) : 0.0;
+	const float p_2_2 = (row_base + 2u < params.n && m >= 3u) ? (a_2_2.x + a_2_2.y + a_2_2.z + a_2_2.w) : 0.0;
+	const float p_2_3 = (row_base + 2u < params.n && m >= 4u) ? (a_2_3.x + a_2_3.y + a_2_3.z + a_2_3.w) : 0.0;
+	const float p_2_4 = (row_base + 2u < params.n && m >= 5u) ? (a_2_4.x + a_2_4.y + a_2_4.z + a_2_4.w) : 0.0;
+	const float p_3_0 = (row_base + 3u < params.n && m >= 1u) ? (a_3_0.x + a_3_0.y + a_3_0.z + a_3_0.w) : 0.0;
+	const float p_3_1 = (row_base + 3u < params.n && m >= 2u) ? (a_3_1.x + a_3_1.y + a_3_1.z + a_3_1.w) : 0.0;
+	const float p_3_2 = (row_base + 3u < params.n && m >= 3u) ? (a_3_2.x + a_3_2.y + a_3_2.z + a_3_2.w) : 0.0;
+	const float p_3_3 = (row_base + 3u < params.n && m >= 4u) ? (a_3_3.x + a_3_3.y + a_3_3.z + a_3_3.w) : 0.0;
+	const float p_3_4 = (row_base + 3u < params.n && m >= 5u) ? (a_3_4.x + a_3_4.y + a_3_4.z + a_3_4.w) : 0.0;
 
 	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
 		const uint out_row = wave_row + rr;

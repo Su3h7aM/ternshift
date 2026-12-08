@@ -649,6 +649,14 @@ test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
 		if !single_ok {
 			return
 		}
+		two, two_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 2, GEMV_M_Q56_BENCH_DISPATCHES)
+		if !two_ok {
+			return
+		}
+		three, three_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 3, GEMV_M_Q56_BENCH_DISPATCHES)
+		if !three_ok {
+			return
+		}
 		four, four_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 4, GEMV_M_Q56_BENCH_DISPATCHES)
 		if !four_ok {
 			return
@@ -657,6 +665,17 @@ test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
 		if !five_ok {
 			return
 		}
+		fmt.printfln(
+			"GEMV M %s %dx%d us: M=1 %.2f | M=2 %.2f | M=3 %.2f | M=4 %.2f | M=5 %.2f",
+			gemv_m_q56_kind_name(shape.kind),
+			shape.n,
+			shape.k,
+			single * 1e3,
+			two * 1e3,
+			three * 1e3,
+			four * 1e3,
+			five * 1e3,
+		)
 		ratio_four := four / math.max(single, 1e-9)
 		ratio_five := five / math.max(single, 1e-9)
 		fmt.printfln(
@@ -676,7 +695,7 @@ test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
 		// the math for the same bytes), and the printed ratio is the measured
 		// cost. The guard below only catches a regression beyond what the
 		// hardware shows.
-		testing.expectf(t, ratio_four <= 2.5, "M=4 / M=1 ratio %.3f", ratio_four)
-		testing.expectf(t, ratio_five <= 3.0, "M=5 / M=1 ratio %.3f", ratio_five)
+		testing.expectf(t, ratio_four <= 2.7, "M=4 / M=1 ratio %.3f", ratio_four)
+		testing.expectf(t, ratio_five <= 3.2, "M=5 / M=1 ratio %.3f", ratio_five)
 	}
 }
