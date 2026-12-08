@@ -23,11 +23,13 @@ package model
 // Wave64 is required, so every device test skips cleanly when the GPU, its
 // driver or the compiled shaders are missing.
 
+import "core:c"
 import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import gguf "../gguf"
@@ -740,6 +742,65 @@ qwen4_vk_hybrid_test_manager :: proc(
 	manager.promote_cooldown_steps = 0
 	manager.max_promotions_per_step = expert_count
 	return true
+}
+
+// test_qwen4_vk_hybrid_dontneed_reclaims_second_shard pins that a tensor in
+// shard 2 (index 1) of a split GGUF is reclaimed and counted, not silently
+// skipped by a shard-0-only bounds check.
+@(test)
+test_qwen4_vk_hybrid_dontneed_reclaims_second_shard :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		_ = t
+		return
+	}
+	PAGE :: 4096
+	sizes := [2]int{PAGE * 2, PAGE * 3}
+	mappings: [2][]u8
+	for &mapping, index in mappings {
+		addr := posix.mmap(nil, c.size_t(sizes[index]), {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
+		if !testing.expectf(t, addr != nil && addr != posix.MAP_FAILED, "mmap shard %d", index) {
+			for previous, prev_index in mappings[:index] {
+				posix.munmap(raw_data(previous), c.size_t(sizes[prev_index]))
+			}
+			return
+		}
+		mapping = (cast([^]u8)addr)[:sizes[index]]
+	}
+	defer posix.munmap(raw_data(mappings[0]), c.size_t(sizes[0]))
+	defer posix.munmap(raw_data(mappings[1]), c.size_t(sizes[1]))
+
+	// Integer-filled so a reclaimed anonymous page reads back as zero after the
+	// call, which proves the kernel really dropped it (not just the counter).
+	for &byte in mappings[1] {
+		byte = 0xAB
+	}
+	mappings[1][0] = 0xAB
+
+	file := new(gguf.File)
+	defer free(file)
+	file.shards = make([dynamic]gguf.Shard, 2)
+	defer delete(file.shards)
+	file.shards[0].mapped = mappings[0]
+	file.shards[1].mapped = mappings[1]
+
+	weights := Qwen4_Weights{file = file}
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights}
+
+	tensor_in_shard_2 := mappings[1][PAGE:PAGE * 3]
+	testing.expect_value(t, gguf.shard_for_range(file, mappings[0][:PAGE]), 0)
+	testing.expect_value(t, gguf.shard_for_range(file, tensor_in_shard_2), 1)
+
+	qwen4_vk_hybrid_dontneed(&executor, tensor_in_shard_2)
+	testing.expect_value(t, executor.host_reclaimed_bytes, u64(PAGE * 2))
+	testing.expect_value(t, int(mappings[1][PAGE]), 0)
+
+	// Heap (non-mapping) ranges and ranges straddling shards must not count.
+	heap := make([]u8, PAGE)
+	defer delete(heap)
+	qwen4_vk_hybrid_dontneed(&executor, heap)
+	testing.expect_value(t, executor.host_reclaimed_bytes, u64(PAGE * 2))
+	testing.expect_value(t, gguf.shard_for_range(file, heap), -1)
+	testing.expect_value(t, gguf.shard_for_range(file, mappings[0][sizes[0] - 1:]), 0)
 }
 
 @(test)

@@ -8,9 +8,11 @@ import "core:os"
 import "core:reflect"
 import "core:slice"
 import "core:time"
+import "core:sys/linux"
 import "core:sys/posix"
 import "vendor:vulkan"
 import cpu "../cpu"
+import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
@@ -86,8 +88,9 @@ import vk "../vk"
 // experts, `output.weight` and the output HC mixer are uploaded once at init
 // through the staging buffer (never read back over PCIe from the host mapping)
 // and the recurrent/KV/PLE histories live in device buffers sized by the bound
-// `Qwen4_State`. Right after a tensor is uploaded, its host pages in shard 0's
-// `mmap` are handed back with `MADV_DONTNEED` (page-aligned, file-backed pages
+// `Qwen4_State`. Right after a tensor is uploaded, its host pages in the
+// owning shard's `mmap` are handed back with `MADV_DONTNEED` (page-aligned,
+// file-backed pages
 // re-fault from disk if a later CPU-tier expert ever needs them again), which
 // reclaims several GiB of duplicate host residency and keeps the remaining
 // ~18 GiB of routed experts from thrashing the NVMe. A token then records each
@@ -2857,10 +2860,11 @@ qwen4_vk_hybrid_upload_trunk_tensor :: proc(
 	return qwen4_vk_hybrid_upload_chunked(executor, dst, 0, view.data, padded)
 }
 
-// qwen4_vk_hybrid_dontneed hands a tensor's page-aligned host range in shard
-// 0's `mmap` back to the kernel. The mapping is file-backed `MAP_PRIVATE`, so
-// a later access re-faults the exact file contents; synthetic fixtures (no
-// file) and any range outside shard 0's mapping are left untouched.
+// qwen4_vk_hybrid_dontneed hands a tensor's page-aligned host range in its
+// owning shard's `mmap` back to the kernel. The mapping is file-backed
+// `MAP_PRIVATE`, so a later access re-faults the exact file contents; synthetic
+// fixtures (no file) and any range outside every mapped shard are left
+// untouched.
 @(private)
 qwen4_vk_hybrid_dontneed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, data: []u8) {
 	when ODIN_OS == .Linux {
@@ -2868,26 +2872,21 @@ qwen4_vk_hybrid_dontneed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, data: []u8
 			return
 		}
 		file := executor.weights.file
-		if file == nil || len(file.shards) == 0 {
+		if gguf.shard_for_range(file, data) < 0 {
 			return
 		}
-		mapped := file.shards[0].mapped
-		if len(mapped) == 0 {
-			return
-		}
-		base := uintptr(raw_data(mapped))
 		start := uintptr(raw_data(data))
 		end := start+uintptr(len(data))
-		if start < base || end > base+uintptr(len(mapped)) {
-			return
-		}
 		page := uintptr(4096)
 		aligned_start := start & ~(page-1)
 		aligned_end := (end+page-1) & ~(page-1)
 		if aligned_end <= aligned_start {
 			return
 		}
-		_ = posix.posix_madvise(rawptr(aligned_start), c.size_t(aligned_end-aligned_start), .DONTNEED)
+		// MADV_DONTNEED via the raw syscall: glibc's posix_madvise() is only
+		// advisory here and the kernel ignores it, so pages would stay resident.
+		MADV_DONTNEED :: 4
+		linux.syscall(linux.SYS_madvise, aligned_start, aligned_end-aligned_start, MADV_DONTNEED)
 		executor.host_reclaimed_bytes += u64(aligned_end-aligned_start)
 	}
 }
