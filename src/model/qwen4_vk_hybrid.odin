@@ -1806,15 +1806,15 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 			return nil, qwen4_vk_hybrid_vk_failure(executor, next_submit_err)
 		}
 		wait_start := qwen4_vk_hybrid_tick(executor)
-		if wait_err := vk.cmd_wait_reuse(&executor.ctx, experts_slot); wait_err != .None {
-			_ = vk.cmd_wait_reuse(&executor.ctx, next_slot)
-			return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
-		}
-		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
-		qwen4_vk_hybrid_elapsed(executor, gpu_start, &executor.profile.gpu_experts_ns)
+		// Both submissions target the same queue, so completion of the next
+		// submission also proves the experts submission has completed.
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
 			return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
+		// The later fence proves both same-queue submissions are complete.
+		experts_slot.in_flight = false
+		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
+		qwen4_vk_hybrid_elapsed(executor, gpu_start, &executor.profile.gpu_experts_ns)
 		if executor.stamps.valid {
 			executor.profile.combine_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 1)
 			if !last {
