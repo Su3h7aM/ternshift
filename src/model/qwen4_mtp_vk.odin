@@ -1,0 +1,1625 @@
+package model
+
+import "core:math"
+import "core:mem"
+import "core:sys/linux"
+import "core:time"
+import "vendor:vulkan"
+import cpu "../cpu"
+import tensor "../tensor"
+import vk "../vk"
+
+// Qwen4 MTP drafter on Vulkan: the single trained block 40 runs one draft token
+// per call, with its dense projections on the GPU and its routed experts on the
+// host.
+//
+// Residency. The block's Q5_K and BF16 projections, the shared expert, the nextn
+// fusion, the three HC mixers and f32 copies of the RMS norms live in device
+// buffers (about 36 MiB plus small activation scratch). The routed experts stay
+// in the GGUF mapping and are read by the host, as in the hybrid executor. The
+// shared `output.weight` LM head is borrowed from the caller
+// (`Qwen4_Mtp_Vk_Options.shared_output`, so this drafter pays no VRAM for it) or
+// uploaded and owned here. Weight uploads stream through one 64 MiB host staging
+// buffer that is destroyed as soon as init completes, so steady-state
+// host-visible scratch is only the mapped activations the host crosses between
+// submissions (about 2 MiB). The host-visible staging buffer is also what kept
+// the draft at about 66 MiB before this change. Once a dense blk.40 tensor has
+// been uploaded, the fully-contained pages of its GGUF payload are handed back
+// with MADV_DONTNEED; the pages holding the host-read router, norms and routed
+// experts stay resident.
+//
+// Submissions per draft step: two blocking submissions in total. Every HC
+// stream mix runs on the GPU, so the host crosses only once, between the two:
+//   S1  nextn fusion, attention HC pre-mix, Q/K/V and QSA indexer, IMRoPE,
+//       QSA attention, attn_output, attention HC inject, FFN HC pre-mix
+//       -> wait; the FFN input (width f32, 8 KiB) sits in mapped memory
+//       host: router, shared-gate scalar, routed experts on the thread pool
+//   S2  shared expert, MoE combine, FFN HC inject, head HC pre-mix, LM head
+//       (full Q6_K GEMV or the shortlist kernel)                   -> wait
+//
+// The HC down and up projections are Q5_K, which the existing `qwen4_hc*.comp`
+// shaders cannot read (they take f32 weights), so `qwen4_hc_fused.comp`
+// `pre_mix` is never used here. The down and up projections run on
+// `gemv_q5_k.comp`. The down projection's `1/streams` scale is folded into one
+// f32 copy of each HC norm, so the down output is already divided and
+// `lfm3_swiglu.comp` with a ones vector gives the exact `silu`; a second,
+// unscaled copy of each norm feeds the mix. The injection logits land in the
+// four slots `qwen4_hc_fused.comp` mode 1 reads, so the residual injection
+// stays on the GPU. The stream mix itself is `qwen4_hc.comp` operation 2 with
+// `low_rank = 1`: binding the gate buffer as the up weight and a single 1.0 as
+// the projection makes its gate logit `gate[row] * 1.0`, so it computes
+// `sum_s normed_s * sigmoid(gate_s) / streams` exactly, from the unscaled
+// normed buffer, with no extra shader and no host round trip.
+//
+// Positions and rollback. KV and indexer caches are indexed by absolute
+// position. `qwen4_mtp_vk_rewind` moves only the cursor. Entries at or past it are
+// overwritten by the next draft, and a pool is rebuilt when its last member is
+// written again, so rewinding is exact.
+
+@(private)
+QWEN4_MTP_VK_ROWS_PER_LANE :: 4
+
+// QWEN4_MTP_VK_MAX_SETS bounds the descriptor sets one draft records (about 75);
+// the pool is reset at the start of every step.
+@(private)
+QWEN4_MTP_VK_MAX_SETS :: 1024
+
+@(private)
+QWEN4_MTP_VK_MAX_BINDINGS :: 16
+
+@(private)
+QWEN4_MTP_VK_MAX_TOP_K :: 16
+
+@(private)
+QWEN4_MTP_VK_MAX_EXPERTS :: 256
+
+// Quantized kernels may read one 32-bit word past the last block, so every
+// weight buffer carries this many zeroed bytes after its payload.
+@(private)
+QWEN4_MTP_VK_WEIGHT_TAIL_BYTES :: 16
+
+// Weights are uploaded through one host staging buffer of this size, in
+// chunks, so output.weight (about 398 MiB) does not need one large staging copy.
+@(private)
+QWEN4_MTP_VK_STAGING_CHUNK_BYTES :: u64(64 << 20)
+
+@(private)
+QWEN4_MTP_VK_DUMMY_BYTES :: u64(256)
+
+// Qwen4_Mtp_Vk_Error is the closed set of MTP executor failures.
+Qwen4_Mtp_Vk_Error :: enum {
+	None,
+	Invalid_Argument,
+	Unsupported_Device,
+	Unsupported_Weights,
+	Out_Of_Memory,
+	Position_Overflow,
+	Shortlist_Invalid,
+	Vulkan,
+}
+
+// Qwen4_Mtp_Vk_Options configures a drafter.
+//
+// `ctx` borrows an existing Vulkan context; its handles are copied and the
+// caller keeps ownership. Without it a private context is created and destroyed
+// with the state. `shared_output` borrows an `output.weight` buffer of Q6_K rows
+// (vocab x width) already resident in that context. Without it the head is
+// uploaded and owned here. `shortlist_capacity` bounds the shortlist length
+// (default: the vocabulary size).
+Qwen4_Mtp_Vk_Options :: struct {
+	ctx:                ^vk.Compute_Context,
+	shared_output:      ^vk.Buffer,
+	shortlist_capacity: int,
+}
+
+// Qwen4_Mtp_Vk_Result is one draft step. `h_nextn` is the four-stream residual
+// after the block (the next step's trunk input), flattened. `logits` holds the
+// full vocabulary, or one value per shortlist entry in shortlist mode, where
+// `logits[i]` belongs to `shortlist_ids[i]`. `draft_token` is the greedy argmax.
+// All slices alias mapped device memory and are valid until the next forward
+// step on the same state.
+Qwen4_Mtp_Vk_Result :: struct {
+	h_nextn:     []f32,
+	logits:      []f32,
+	draft_token: i32,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Dims :: struct {
+	width:         int,
+	streams:       int,
+	hidden:        int,
+	low_rank:      int,
+	n_heads:       int,
+	n_kv:          int,
+	head_dim:      int,
+	kv_dim:        int,
+	rope_dim:      int,
+	idx_heads:     int,
+	idx_dim:       int,
+	top_k:         int,
+	kpool:         int,
+	vocab:         int,
+	experts:       int,
+	top_k_experts: int,
+	ff:            int,
+	shared_ff:     int,
+	layer:         int,
+	freq_base:     f32,
+	eps:           f32,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Pipelines :: struct {
+	gemv_q5:   vk.Compute_Pipeline,
+	gemv_q6:   vk.Compute_Pipeline,
+	gemv_bf16: vk.Compute_Pipeline,
+	hc:        vk.Compute_Pipeline,
+	hc_fused:  vk.Compute_Pipeline,
+	qsa:       vk.Compute_Pipeline,
+	swiglu:    vk.Compute_Pipeline,
+	combine:   vk.Compute_Pipeline,
+	shortlist: vk.Compute_Pipeline,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Buffers :: struct {
+	// Dense weights, device-local, tail padded.
+	eh_proj:      vk.Buffer,
+	attn_q:       vk.Buffer,
+	attn_k:       vk.Buffer,
+	attn_v:       vk.Buffer,
+	attn_out:     vk.Buffer,
+	idx_q:        vk.Buffer,
+	idx_k:        vk.Buffer,
+	hc_attn_down: vk.Buffer,
+	hc_attn_up:   vk.Buffer,
+	hc_ffn_down:  vk.Buffer,
+	hc_ffn_up:    vk.Buffer,
+	hc_head_down: vk.Buffer,
+	hc_head_up:   vk.Buffer,
+	sh_gate:      vk.Buffer,
+	sh_up:        vk.Buffer,
+	sh_down:      vk.Buffer,
+	output:       vk.Buffer,
+	// f32 norms, device-local. The `norm_hc_*` copies are pre-scaled by
+	// 1/streams for the down projection; the `norm_hc_*_u` copies are unscaled
+	// for the `qwen4_hc.comp` operation 2 stream mix, which divides itself.
+	norm_hc_attn:   vk.Buffer,
+	norm_hc_ffn:    vk.Buffer,
+	norm_hc_head:   vk.Buffer,
+	norm_hc_attn_u: vk.Buffer,
+	norm_hc_ffn_u:  vk.Buffer,
+	norm_hc_head_u: vk.Buffer,
+	norm_attn_q:  vk.Buffer,
+	norm_attn_k:  vk.Buffer,
+	norm_idx_q:   vk.Buffer,
+	norm_idx_k:   vk.Buffer,
+	// Caches, device-local, indexed by absolute position.
+	k_cache:      vk.Buffer,
+	v_cache:      vk.Buffer,
+	index_keys:   vk.Buffer,
+	pool_keys:    vk.Buffer,
+	pool_scores:  vk.Buffer,
+	token_mask:   vk.Buffer,
+	// The upload staging chunk. It is destroyed at the end of init and is zero
+	// in every ready state; only the host-crossing activations below stay
+	// host-visible in steady state.
+	staging:      vk.Buffer,
+	// Host-visible activations: the host writes `x_in`, `gate_scalar`,
+	// `cpu_partial` and `shortlist_ids`, and reads `mixed_ffn`, `res` and
+	// `logits` between the two submissions. Every other activation is
+	// device-local and never crosses to the host.
+	x_in:         vk.Buffer,
+	res:          vk.Buffer,
+	ones:         vk.Buffer,
+	dummy:        vk.Buffer,
+	normed_attn:  vk.Buffer,
+	normed_ffn:   vk.Buffer,
+	normed_head:  vk.Buffer,
+	raw_attn:     vk.Buffer,
+	raw_ffn:      vk.Buffer,
+	raw_head:     vk.Buffer,
+	proj_attn:    vk.Buffer,
+	proj_ffn:     vk.Buffer,
+	proj_head:    vk.Buffer,
+	gate_attn:    vk.Buffer,
+	gate_ffn:     vk.Buffer,
+	gate_head:    vk.Buffer,
+	mixed_attn:   vk.Buffer,
+	mixed_ffn:    vk.Buffer,
+	head_vec:     vk.Buffer,
+	query:        vk.Buffer,
+	attn_gate:    vk.Buffer,
+	key:          vk.Buffer,
+	value:        vk.Buffer,
+	index_query:  vk.Buffer,
+	attn_context: vk.Buffer,
+	attn_layer:   vk.Buffer,
+	ffn_layer:    vk.Buffer,
+	sh_gate_out:  vk.Buffer,
+	sh_up_out:    vk.Buffer,
+	sh_act:       vk.Buffer,
+	sh_out:       vk.Buffer,
+	cpu_partial:  vk.Buffer,
+	gate_scalar:  vk.Buffer,
+	shortlist_ids: vk.Buffer,
+	logits:       vk.Buffer,
+}
+
+// Qwen4_Mtp_Vk_Profile accumulates wall-clock nanoseconds over every draft since
+// init. `pre_ns` and `post_ns` cover the two blocking submissions, GPU time
+// included, and `fences` counts them (two per draft). `route_ns` is the host
+// router time and `routed_ns` the host routed-expert time; both run between
+// the submissions.
+Qwen4_Mtp_Vk_Profile :: struct {
+	drafts:   u64,
+	fences:   u64,
+	total_ns: u64,
+	pre_ns:   u64,
+	post_ns:  u64,
+	routed_ns: u64,
+	route_ns: u64,
+}
+
+// Qwen4_Mtp_Vk_State is one block-40 drafter: device buffers, KV and indexer
+// caches, the host router and routed-expert scratch, and the position cursor.
+// It borrows the GGUF mapping through its weights, which must outlive it.
+Qwen4_Mtp_Vk_State :: struct {
+	allocator:          mem.Allocator,
+	ctx:                vk.Compute_Context,
+	ctx_owned:          bool,
+	ready:              bool,
+	output_owned:       bool,
+	dims:               Qwen4_Mtp_Vk_Dims,
+	block:              Qwen4_Block_Weights,
+	hnorm_host:         []f32,
+	enorm_host:         []f32,
+	router_gate:        []f32,
+	shared_gate_inp:    []f32,
+	pipes:              Qwen4_Mtp_Vk_Pipelines,
+	bufs:               Qwen4_Mtp_Vk_Buffers,
+	owned:              [dynamic]vk.Buffer,
+	descriptor_pool:    vulkan.DescriptorPool,
+	moe:                Qwen4_Moe_Cpu_Scratch,
+	route_ids:          [QWEN4_MTP_VK_MAX_TOP_K]i32,
+	route_weights:      [QWEN4_MTP_VK_MAX_TOP_K]f32,
+	route_logits:       [QWEN4_MTP_VK_MAX_EXPERTS]f32,
+	route_refs:         [QWEN4_MTP_VK_MAX_TOP_K]Qwen4_Moe_Cpu_Expert_Ref,
+	max_seq:            int,
+	pos:                int,
+	shortlist_capacity: int,
+	profile:            Qwen4_Mtp_Vk_Profile,
+	vram_device_bytes:  u64,
+	vram_host_bytes:    u64,
+	err:                Qwen4_Mtp_Vk_Error,
+	vk_error:           vk.Vk_Error,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Gemv_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+}
+
+// Shared layout of qwen4_hc.comp (operation) and qwen4_hc_fused.comp (mode).
+@(private)
+Qwen4_Mtp_Vk_HC_Params :: struct #packed {
+	op:       u32,
+	streams:  u32,
+	width:    u32,
+	low_rank: u32,
+	eps:      f32,
+}
+
+@(private)
+Qwen4_Mtp_Vk_QSA_Params :: struct #packed {
+	operation:   u32,
+	seq_len:     u32,
+	pos_offset:  u32,
+	token_count: u32,
+	max_seq:     u32,
+	n_head:      u32,
+	n_head_kv:   u32,
+	head_dim:    u32,
+	idx_heads:   u32,
+	idx_dim:     u32,
+	kpool:       u32,
+	top_k:       u32,
+	pool_top_k:  u32,
+	n_rot:       u32,
+	freq_base:   f32,
+	eps:         f32,
+	scale:       f32,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Swiglu_Params :: struct #packed {
+	count: u32,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Combine_Params :: struct #packed {
+	width:           u32,
+	gpu_experts:     u32,
+	has_cpu_partial: u32,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Shortlist_Params :: struct #packed {
+	shortlist_len: u32,
+	cols:          u32,
+}
+
+#assert(size_of(Qwen4_Mtp_Vk_Gemv_Params) == 16)
+#assert(size_of(Qwen4_Mtp_Vk_HC_Params) == 20)
+#assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 68)
+#assert(size_of(Qwen4_Mtp_Vk_Combine_Params) == 12)
+#assert(size_of(Qwen4_Mtp_Vk_Shortlist_Params) == 8)
+
+// Qwen4_Mtp_Vk_Bind is one storage binding by handle, offset and range.
+@(private)
+Qwen4_Mtp_Vk_Bind :: struct {
+	buffer: vulkan.Buffer,
+	offset: u64,
+	range:  u64,
+}
+
+@(private)
+Qwen4_Mtp_Vk_Kernel :: enum u8 {
+	Q5_K,
+	Q6_K,
+	BF16,
+}
+
+// qwen4_mtp_vk_error_string names a failure.
+qwen4_mtp_vk_error_string :: proc(err: Qwen4_Mtp_Vk_Error) -> string {
+	switch err {
+	case .None:
+		return "no error"
+	case .Invalid_Argument:
+		return "invalid MTP Vulkan argument"
+	case .Unsupported_Device:
+		return "Vulkan device must support 64-lane subgroups and 1024-invocation workgroups"
+	case .Unsupported_Weights:
+		return "blk.40 weights are not in the dtypes or shapes the MTP Vulkan path supports"
+	case .Out_Of_Memory:
+		return "host allocation failed"
+	case .Position_Overflow:
+		return "MTP position exceeds the cache capacity"
+	case .Shortlist_Invalid:
+		return "shortlist exceeds its capacity or names a token outside the vocabulary"
+	case .Vulkan:
+		return "Vulkan operation failed"
+	}
+	return "unknown error"
+}
+
+// qwen4_mtp_vk_init loads the block-40 tensors into device buffers, creates the
+// caches and activations for `max_seq` positions, and loads the kernels. `pool`
+// sizes the host routed-expert workers and may be nil (single-threaded).
+//
+// On failure `state` is zeroed and everything acquired is released.
+qwen4_mtp_vk_init :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	weights: ^Qwen4_Mtp_Weights,
+	max_seq: int,
+	pool: ^tensor.Thread_Pool,
+	options := Qwen4_Mtp_Vk_Options{},
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (err: Qwen4_Mtp_Vk_Error) {
+	if state == nil || weights == nil || max_seq <= 0 {
+		return .Invalid_Argument
+	}
+	state^ = {}
+	dims, dims_err := qwen4_mtp_vk_dims(weights)
+	if dims_err != .None {
+		return dims_err
+	}
+
+	built: Qwen4_Mtp_Vk_State
+	built.allocator = allocator
+	built.dims = dims
+	built.block = weights.block
+	built.max_seq = max_seq
+	built.shortlist_capacity = dims.vocab
+	if options.shortlist_capacity > 0 {
+		built.shortlist_capacity = options.shortlist_capacity
+	}
+	defer if err != .None {
+		qwen4_mtp_vk_destroy(&built, loc)
+	}
+
+	if options.ctx != nil {
+		built.ctx = options.ctx^
+	} else {
+		if vk_err := vk.vk_init(&built.ctx); vk_err != .None {
+			built.vk_error = vk_err
+			return .Vulkan
+		}
+		built.ctx_owned = true
+	}
+	if built.ctx.caps.subgroup_size != 64 || built.ctx.caps.max_compute_workgroup_invocations < 1024 {
+		return .Unsupported_Device
+	}
+	if !qwen4_mtp_vk_block_supported(&built.block, dims) || weights.output.dtype != .Q6_K ||
+		weights.output.rows != dims.vocab || weights.output.cols != dims.width {
+		return .Unsupported_Weights
+	}
+	built.owned = make([dynamic]vk.Buffer, 0, 96, allocator, loc)
+
+	if load_err := qwen4_mtp_vk_load_pipelines(&built); load_err != .None {
+		return load_err
+	}
+	if upload_err := qwen4_mtp_vk_upload(&built, weights, options); upload_err != .None {
+		return upload_err
+	}
+	if alloc_err := qwen4_mtp_vk_allocate(&built, pool, loc); alloc_err != .None {
+		return alloc_err
+	}
+	built.ready = true
+	state^ = built
+	return .None
+}
+
+// qwen4_mtp_vk_destroy releases every buffer, pipeline and host scratch the
+// state owns, and the private context if it created one. Safe on a zeroed state.
+qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location) {
+	if state == nil {
+		return
+	}
+	if state.ctx.device != nil {
+		if state.descriptor_pool != 0 {
+			vulkan.DestroyDescriptorPool(state.ctx.device, state.descriptor_pool, nil)
+		}
+		for &buffer in state.owned {
+			vk.destroy_buffer(&state.ctx, &buffer)
+		}
+		pipelines := [9]^vk.Compute_Pipeline{
+			&state.pipes.gemv_q5,
+			&state.pipes.gemv_q6,
+			&state.pipes.gemv_bf16,
+			&state.pipes.hc,
+			&state.pipes.hc_fused,
+			&state.pipes.qsa,
+			&state.pipes.swiglu,
+			&state.pipes.combine,
+			&state.pipes.shortlist,
+		}
+		for pipe in pipelines {
+			vk.destroy_compute_pipeline(&state.ctx, pipe)
+		}
+	}
+	if state.moe.allocator.procedure != nil {
+		qwen4_moe_cpu_scratch_destroy(&state.moe, loc)
+	}
+	delete(state.owned)
+	if state.ctx.device != nil && state.ctx_owned {
+		vk.vk_destroy(&state.ctx)
+	}
+	state^ = {}
+}
+
+// qwen4_mtp_vk_reset clears the cursor. Cache contents are overwritten by the
+// next draft, so nothing is zeroed.
+qwen4_mtp_vk_reset :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	if state != nil {
+		state.pos = 0
+	}
+}
+
+// qwen4_mtp_vk_rewind moves the cursor back to `pos`, which discards the rejected
+// draft suffix after speculative verification. It returns false and changes
+// nothing when `pos` is outside `0..=state.pos`.
+qwen4_mtp_vk_rewind :: proc(state: ^Qwen4_Mtp_Vk_State, pos: int) -> bool {
+	if state == nil || !state.ready || pos < 0 || pos > state.pos {
+		return false
+	}
+	state.pos = pos
+	return true
+}
+
+// qwen4_mtp_vk_build_shortlist fills `dst` with a deterministic shortlist: the
+// distinct recent tokens (newest first), then the lowest vocabulary ids in order,
+// until `dst` is full. It returns how many ids were written; pass `dst[:n]`.
+qwen4_mtp_vk_build_shortlist :: proc(dst: []u32, recent: []i32, vocab: int) -> int {
+	count := 0
+	if vocab <= 0 {
+		return 0
+	}
+	for index := len(recent) - 1; index >= 0 && count < len(dst); index -= 1 {
+		token := recent[index]
+		if token < 0 || int(token) >= vocab || qwen4_mtp_vk_contains(dst[:count], u32(token)) {
+			continue
+		}
+		dst[count] = u32(token)
+		count += 1
+	}
+	for id in 0 ..< vocab {
+		if count >= len(dst) {
+			break
+		}
+		if !qwen4_mtp_vk_contains(dst[:count], u32(id)) {
+			dst[count] = u32(id)
+			count += 1
+		}
+	}
+	return count
+}
+
+// qwen4_mtp_vk_forward_step runs one draft: nextn fusion of the trunk state with
+// the embedding of the current input token, the block, and the head.
+//
+// An empty `shortlist_ids` selects the exact full-vocabulary head. A non-empty
+// shortlist computes only those rows, and `draft_token` is the entry with the
+// largest logit. `h_nextn` is the residual after the block, before the head
+// mixer, which is what the next step consumes.
+qwen4_mtp_vk_forward_step :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	pool: ^tensor.Thread_Pool,
+	h_trunk, next_embedding: []f32,
+	shortlist_ids: []u32 = nil,
+) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
+	if state == nil || !state.ready {
+		return {}, .Invalid_Argument
+	}
+	dims := state.dims
+	if len(h_trunk) != dims.hidden || len(next_embedding) != dims.width {
+		return {}, .Invalid_Argument
+	}
+	if state.pos >= state.max_seq {
+		return {}, .Position_Overflow
+	}
+	if len(shortlist_ids) > state.shortlist_capacity {
+		return {}, .Shortlist_Invalid
+	}
+	for id in shortlist_ids {
+		if int(id) >= dims.vocab {
+			return {}, .Shortlist_Invalid
+		}
+	}
+
+	state.err = .None
+	step_start := time.tick_now()
+	defer state.profile.total_ns += mtp_elapsed(step_start)
+	b := &state.bufs
+	pos := state.pos
+	width := dims.width
+	streams := dims.streams
+	hidden := dims.hidden
+	low_rank := dims.low_rank
+	vulkan.ResetDescriptorPool(state.ctx.device, state.descriptor_pool, {})
+
+	// Nextn fusion on the host: x_s = [E | H_s] with E = RMSNorm(embedding) and
+	// H_s = RMSNorm(trunk stream s), both with the nextn norms.
+	x := mtp_host_f32(b.x_in, streams*2*width)
+	cpu.rms_norm(x[:width], next_embedding, state.enorm_host, dims.eps)
+	for stream in 1 ..< streams {
+		copy(x[stream*2*width:][:width], x[:width])
+	}
+	for stream in 0 ..< streams {
+		cpu.rms_norm(
+			x[stream*2*width+width:][:width],
+			h_trunk[stream*width:][:width],
+			state.hnorm_host[stream*width:][:width],
+			dims.eps,
+		)
+	}
+
+	// S1: R0_s = eh_proj(x_s), the attention HC pre-mix, attention and QSA,
+	// the attention inject, and the FFN HC pre-mix, in one submission. The
+	// mixed FFN input it leaves in mapped memory is the host's routing input.
+	cmd, cmd_err := vk.cmd_begin(&state.ctx)
+	if cmd_err != .None {
+		return {}, qwen4_mtp_vk_fail(state, cmd_err)
+	}
+	for stream in 0 ..< streams {
+		mtp_gemv(
+			state,
+			&cmd,
+			.Q5_K,
+			mtp_whole(b.eh_proj),
+			mtp_part(b.x_in, u64(stream*2*width*size_of(f32)), u64(2*width*size_of(f32))),
+			mtp_whole(b.res),
+			width,
+			2*width,
+			stream*width,
+		)
+	}
+	mtp_barrier(&cmd)
+	mtp_hc_premix(state, &cmd, b.norm_hc_attn, b.norm_hc_attn_u, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
+	mtp_barrier(&cmd)
+
+	head_dim := dims.head_dim
+	row_bytes := u64(width/256) * 176
+	for head in 0 ..< dims.n_heads {
+		q_row := u64(head*2*head_dim)
+		mtp_gemv(
+			state,
+			&cmd,
+			.Q5_K,
+			mtp_part(b.attn_q, q_row*row_bytes, u64(head_dim)*row_bytes),
+			mtp_whole(b.mixed_attn),
+			mtp_whole(b.query),
+			head_dim,
+			width,
+			head*head_dim,
+		)
+		mtp_gemv(
+			state,
+			&cmd,
+			.Q5_K,
+			mtp_part(b.attn_q, (q_row+u64(head_dim))*row_bytes, u64(head_dim)*row_bytes),
+			mtp_whole(b.mixed_attn),
+			mtp_whole(b.attn_gate),
+			head_dim,
+			width,
+			head*head_dim,
+		)
+	}
+	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
+	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
+	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
+	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
+	mtp_barrier(&cmd)
+	qsa := qwen4_mtp_vk_qsa_params(state, pos)
+	mtp_qsa_dispatch(state, &cmd, &qsa, 0, u32(dims.n_heads+dims.n_kv), 1)
+	mtp_barrier(&cmd)
+	mtp_qsa_dispatch(state, &cmd, &qsa, 1, u32(dims.idx_heads+1), 1)
+	mtp_barrier(&cmd)
+	seq_len := pos + 1
+	pool_count := seq_len / dims.kpool
+	if pool_count > 0 {
+		mtp_qsa_dispatch(state, &cmd, &qsa, 2, u32(pool_count), 1)
+		mtp_barrier(&cmd)
+	}
+	mtp_qsa_dispatch(state, &cmd, &qsa, 3, 1, 1)
+	mtp_barrier(&cmd)
+	mtp_qsa_dispatch(state, &cmd, &qsa, 4, u32(dims.n_heads), 1)
+	mtp_barrier(&cmd)
+	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.attn_out), mtp_whole(b.attn_context), mtp_whole(b.attn_layer), width, dims.n_heads*head_dim, 0)
+	mtp_barrier(&cmd)
+	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.attn_layer), mtp_part(b.raw_attn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
+	mtp_barrier(&cmd)
+	mtp_hc_premix(state, &cmd, b.norm_hc_ffn, b.norm_hc_ffn_u, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
+	mtp_barrier(&cmd)
+	if submit_err := mtp_submit(state, &cmd, &state.profile.pre_ns); submit_err != .None {
+		return {}, submit_err
+	}
+
+	// Host MoE routing and the shared-gate scalar. The routed experts stream
+	// on the host pool here; the shared expert is folded into S2 below.
+	mixed_ffn := mtp_host_f32(b.mixed_ffn, width)
+	top := dims.top_k_experts
+	route_start := time.tick_now()
+	route_ok := qwen4_router_cpu_route_batch(
+		state.router_gate,
+		mixed_ffn,
+		1,
+		width,
+		dims.experts,
+		top,
+		state.route_ids[:top],
+		state.route_weights[:top],
+		state.route_logits[:dims.experts],
+		pool,
+	)
+	if !route_ok {
+		return {}, .Invalid_Argument
+	}
+	gate_dot := f32(0)
+	for value, index in state.shared_gate_inp[:width] {
+		gate_dot += value * mixed_ffn[index]
+	}
+	mtp_host_f32(b.gate_scalar, 1)[0] = gate_dot
+	for slot in 0 ..< top {
+		state.route_refs[slot] = Qwen4_Moe_Cpu_Expert_Ref{expert_id = int(state.route_ids[slot]), weight = state.route_weights[slot]}
+	}
+	state.profile.route_ns += mtp_elapsed(route_start)
+
+	cpu_partial := mtp_host_f32(b.cpu_partial, width)
+	for &value in cpu_partial {
+		value = 0
+	}
+	routed_start := time.tick_now()
+	routed_ok := qwen4_moe_cpu_run_decode(&state.moe, &state.block, dims.layer, mixed_ffn, state.route_refs[:top], cpu_partial, pool)
+	state.profile.routed_ns += mtp_elapsed(routed_start)
+	if !routed_ok {
+		return {}, .Invalid_Argument
+	}
+
+	// S2: the shared expert, MoE combine, the FFN HC inject, the head HC
+	// pre-mix, and the LM head, in the second and last submission.
+	cmd, cmd_err = vk.cmd_begin(&state.ctx)
+	if cmd_err != .None {
+		return {}, qwen4_mtp_vk_fail(state, cmd_err)
+	}
+	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.sh_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_gate_out), dims.shared_ff, width, 0)
+	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.sh_up), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_up_out), dims.shared_ff, width, 0)
+	mtp_barrier(&cmd)
+	mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
+	mtp_barrier(&cmd)
+	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
+	mtp_barrier(&cmd)
+	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = 0, has_cpu_partial = 1}
+	combine_binds := [6]Qwen4_Mtp_Vk_Bind{mtp_whole(b.dummy), mtp_whole(b.dummy), mtp_whole(b.sh_out), mtp_whole(b.gate_scalar), mtp_whole(b.cpu_partial), mtp_whole(b.ffn_layer)}
+	mtp_dispatch(
+		state,
+		&cmd,
+		&state.pipes.combine,
+		combine_binds[:],
+		&combine,
+		size_of(combine),
+		u32((width+63)/64),
+		1,
+	)
+	mtp_barrier(&cmd)
+	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.ffn_layer), mtp_part(b.raw_ffn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
+	mtp_barrier(&cmd)
+	mtp_hc_premix(state, &cmd, b.norm_hc_head, b.norm_hc_head_u, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec)
+	mtp_barrier(&cmd)
+
+	// The LM head, exact over the full vocabulary or over the shortlist.
+	shortlist_len := len(shortlist_ids)
+	if shortlist_len == 0 {
+		mtp_gemv(state, &cmd, .Q6_K, mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), dims.vocab, width, 0)
+	} else {
+		copy(mtp_host_u32(b.shortlist_ids, shortlist_len), shortlist_ids)
+		params := Qwen4_Mtp_Vk_Shortlist_Params{shortlist_len = u32(shortlist_len), cols = u32(width)}
+		shortlist_binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.shortlist_ids), mtp_whole(b.logits)}
+		mtp_dispatch(
+			state,
+			&cmd,
+			&state.pipes.shortlist,
+			shortlist_binds[:],
+			&params,
+			size_of(params),
+			u32((shortlist_len+QWEN4_MTP_VK_ROWS_PER_LANE-1)/QWEN4_MTP_VK_ROWS_PER_LANE),
+			1,
+		)
+	}
+	if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
+		return {}, submit_err
+	}
+
+	h_nextn := mtp_host_f32(b.res, hidden)
+	if shortlist_len == 0 {
+		logits := mtp_host_f32(b.logits, dims.vocab)
+		result = Qwen4_Mtp_Vk_Result{h_nextn = h_nextn, logits = logits, draft_token = i32(qwen4_mtp_vk_argmax(logits))}
+	} else {
+		logits := mtp_host_f32(b.logits, shortlist_len)
+		best := qwen4_mtp_vk_argmax(logits)
+		result = Qwen4_Mtp_Vk_Result{h_nextn = h_nextn, logits = logits, draft_token = i32(shortlist_ids[best])}
+	}
+	state.pos += 1
+	state.profile.drafts += 1
+	return result, .None
+}
+
+// qwen4_mtp_vk_profile_reset clears the accumulated profile counters.
+qwen4_mtp_vk_profile_reset :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	if state != nil {
+		state.profile = {}
+	}
+}
+
+@(private)
+mtp_elapsed :: proc(start: time.Tick) -> u64 {
+	return u64(time.duration_nanoseconds(time.tick_diff(start, time.tick_now())))
+}
+
+@(private)
+qwen4_mtp_vk_argmax :: proc(values: []f32) -> int {
+	best := 0
+	for value, index in values[1:] {
+		if value > values[best] {
+			best = index + 1
+		}
+	}
+	return best
+}
+
+@(private)
+qwen4_mtp_vk_contains :: proc(ids: []u32, value: u32) -> bool {
+	for id in ids {
+		if id == value {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+qwen4_mtp_vk_fail :: proc(state: ^Qwen4_Mtp_Vk_State, err: vk.Vk_Error) -> Qwen4_Mtp_Vk_Error {
+	state.vk_error = err
+	state.err = .Vulkan
+	return .Vulkan
+}
+
+@(private)
+qwen4_mtp_vk_qsa_params :: proc(state: ^Qwen4_Mtp_Vk_State, pos: int) -> Qwen4_Mtp_Vk_QSA_Params {
+	d := state.dims
+	return Qwen4_Mtp_Vk_QSA_Params{
+		operation   = 0,
+		seq_len     = u32(pos + 1),
+		pos_offset  = u32(pos),
+		token_count = 1,
+		max_seq     = u32(state.max_seq),
+		n_head      = u32(d.n_heads),
+		n_head_kv   = u32(d.n_kv),
+		head_dim    = u32(d.head_dim),
+		idx_heads   = u32(d.idx_heads),
+		idx_dim     = u32(d.idx_dim),
+		kpool       = u32(d.kpool),
+		top_k       = u32(d.top_k),
+		pool_top_k  = u32(d.top_k / d.kpool),
+		n_rot       = u32(d.rope_dim),
+		freq_base   = d.freq_base,
+		eps         = d.eps,
+		scale       = 1.0 / math.sqrt_f32(f32(d.head_dim)),
+	}
+}
+
+// qwen4_mtp_vk_dims reads the geometry from the block-40 config and checks every
+// tensor shape the GPU path indexes, so a mismatched file fails at init.
+@(private)
+qwen4_mtp_vk_dims :: proc(weights: ^Qwen4_Mtp_Weights) -> (dims: Qwen4_Mtp_Vk_Dims, err: Qwen4_Mtp_Vk_Error) {
+	cfg := weights.cfg
+	dims = Qwen4_Mtp_Vk_Dims{
+		width         = cfg.embedding_length,
+		streams       = cfg.hc_count,
+		low_rank      = cfg.hc_low_rank,
+		n_heads       = cfg.head_count,
+		n_kv          = cfg.head_count_kv,
+		head_dim      = cfg.key_length,
+		rope_dim      = cfg.rope_dim,
+		idx_heads     = cfg.indexer_head_count,
+		idx_dim       = cfg.indexer_key_length,
+		top_k         = cfg.indexer_top_k,
+		vocab         = cfg.vocab_size,
+		experts       = cfg.expert_count,
+		top_k_experts = cfg.expert_used_count,
+		ff            = cfg.expert_ff_len,
+		shared_ff     = cfg.shared_ff_len,
+		layer         = cfg.trunk_block_count,
+		freq_base     = cfg.rope_freq_base,
+		eps           = cfg.rms_epsilon,
+	}
+	for ratio in cfg.compress_ratios {
+		if ratio > 1 {
+			dims.kpool = int(ratio)
+			break
+		}
+	}
+	dims.hidden = dims.width * dims.streams
+	dims.kv_dim = dims.n_kv * dims.head_dim
+	if dims.width <= 0 || dims.width%256 != 0 || dims.streams != 4 || dims.low_rank <= 0 ||
+		dims.n_heads <= 0 || dims.n_kv <= 0 || dims.n_heads%dims.n_kv != 0 ||
+		dims.head_dim != 256 || dims.idx_heads <= 0 || dims.idx_dim <= 0 || dims.idx_dim > 256 ||
+		dims.idx_dim%2 != 0 || dims.rope_dim <= 0 || dims.rope_dim%2 != 0 ||
+		dims.rope_dim > dims.head_dim || dims.rope_dim > dims.idx_dim || dims.kpool < 2 ||
+		dims.top_k < dims.kpool || dims.vocab <= 0 || dims.top_k_experts <= 0 ||
+		dims.top_k_experts > QWEN4_MTP_VK_MAX_TOP_K || dims.experts < dims.top_k_experts ||
+		dims.experts > QWEN4_MTP_VK_MAX_EXPERTS || dims.ff <= 0 || dims.shared_ff <= 0 ||
+		dims.shared_ff%256 != 0 || dims.ff%256 != 0 || dims.kv_dim <= 0 {
+		return {}, .Unsupported_Weights
+	}
+	return dims, .None
+}
+
+@(private)
+qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mtp_Vk_Dims) -> bool {
+	hidden := dims.hidden
+	q5 := tensor.DType.Q5_K
+	shapes_ok :=
+		block.nextn_eh_proj.rows == dims.width && block.nextn_eh_proj.cols == 2*dims.width &&
+		block.attn_q.rows == 2*dims.n_heads*dims.head_dim && block.attn_q.cols == dims.width &&
+		block.attn_k.rows == dims.kv_dim && block.attn_k.cols == dims.width &&
+		block.attn_v.rows == dims.kv_dim && block.attn_v.cols == dims.width &&
+		block.attn_output.rows == dims.width && block.attn_output.cols == dims.n_heads*dims.head_dim &&
+		block.indexer_q_proj.rows == dims.idx_heads*dims.idx_dim && block.indexer_q_proj.cols == dims.width &&
+		block.indexer_k_proj.rows == dims.idx_dim && block.indexer_k_proj.cols == dims.width &&
+		block.hc_attn_down_inject.rows == dims.low_rank+dims.streams && block.hc_attn_down_inject.cols == hidden &&
+		block.hc_attn_up.rows == hidden && block.hc_attn_up.cols == dims.low_rank &&
+		block.hc_ffn_down_inject.rows == dims.low_rank+dims.streams && block.hc_ffn_down_inject.cols == hidden &&
+		block.hc_ffn_up.rows == hidden && block.hc_ffn_up.cols == dims.low_rank &&
+		block.nextn_hc_head_down.rows == dims.low_rank && block.nextn_hc_head_down.cols == hidden &&
+		block.nextn_hc_head_up.rows == hidden && block.nextn_hc_head_up.cols == dims.low_rank &&
+		block.ffn_gate_shexp.rows == dims.shared_ff && block.ffn_gate_shexp.cols == dims.width &&
+		block.ffn_up_shexp.rows == dims.shared_ff && block.ffn_up_shexp.cols == dims.width &&
+		block.ffn_down_shexp.rows == dims.width && block.ffn_down_shexp.cols == dims.shared_ff &&
+		block.ffn_gate_inp.rows == dims.experts && block.ffn_gate_inp.cols == dims.width &&
+		block.ffn_gate_inp_shexp.cols == dims.width
+	if !shapes_ok {
+		return false
+	}
+	dtypes_ok :=
+		block.nextn_eh_proj.dtype == q5 && block.attn_q.dtype == q5 && block.attn_k.dtype == q5 &&
+		block.attn_v.dtype == q5 && block.attn_output.dtype == q5 &&
+		block.indexer_q_proj.dtype == .BF16 && block.indexer_k_proj.dtype == .BF16 &&
+		block.hc_attn_down_inject.dtype == q5 && block.hc_attn_up.dtype == q5 &&
+		block.hc_ffn_down_inject.dtype == q5 && block.hc_ffn_up.dtype == q5 &&
+		block.nextn_hc_head_down.dtype == q5 && block.nextn_hc_head_up.dtype == q5 &&
+		block.ffn_gate_shexp.dtype == q5 && block.ffn_up_shexp.dtype == q5 &&
+		block.ffn_down_shexp.dtype == q5 && block.ffn_gate_exps.dtype == q5 &&
+		block.ffn_up_exps.dtype == q5 && block.ffn_down_exps.dtype == q5 &&
+		block.ffn_gate_inp.dtype == .F32 && block.ffn_gate_inp_shexp.dtype == .F32
+	return dtypes_ok
+}
+
+@(private)
+qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
+	names := [9]string{
+		"gemv_q5_k.spv",
+		"gemv_q6_k.spv",
+		"gemv_bf16.spv",
+		"qwen4_hc.spv",
+		"qwen4_hc_fused.spv",
+		"qwen4_qsa_batch.spv",
+		"lfm3_swiglu.spv",
+		"qwen4_moe_combine.spv",
+		"qwen4_lmhead_shortlist_q6_k.spv",
+	}
+	bindings := [9]int{3, 3, 3, 9, 9, 16, 3, 6, 4}
+	push := [9]u32{
+		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Mtp_Vk_HC_Params),
+		size_of(Qwen4_Mtp_Vk_HC_Params),
+		size_of(Qwen4_Mtp_Vk_QSA_Params),
+		size_of(Qwen4_Mtp_Vk_Swiglu_Params),
+		size_of(Qwen4_Mtp_Vk_Combine_Params),
+		size_of(Qwen4_Mtp_Vk_Shortlist_Params),
+	}
+	pipes := [9]^vk.Compute_Pipeline{
+		&state.pipes.gemv_q5,
+		&state.pipes.gemv_q6,
+		&state.pipes.gemv_bf16,
+		&state.pipes.hc,
+		&state.pipes.hc_fused,
+		&state.pipes.qsa,
+		&state.pipes.swiglu,
+		&state.pipes.combine,
+		&state.pipes.shortlist,
+	}
+	for name, index in names {
+		shader, load_err := vk.load_shader(name, state.allocator)
+		if load_err != .None {
+			state.vk_error = load_err
+			return .Vulkan
+		}
+		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader.words, bindings[index], push[index])
+		vk.destroy_shader(&shader, state.allocator)
+		if pipe_err != .None {
+			state.vk_error = pipe_err
+			return .Vulkan
+		}
+		pipes[index]^ = pipe
+	}
+	return .None
+}
+
+@(private)
+mtp_alloc :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, size: u64, kind: vk.Buffer_Kind) {
+	if state.err != .None {
+		return
+	}
+	buffer, err := vk.create_buffer(&state.ctx, size, kind)
+	if err != .None {
+		state.vk_error = err
+		state.err = .Vulkan
+		return
+	}
+	dst^ = buffer
+	if _, append_err := append(&state.owned, buffer); append_err != nil {
+		state.err = .Out_Of_Memory
+		return
+	}
+	if kind == .Device_Local {
+		state.vram_device_bytes += size
+	} else {
+		state.vram_host_bytes += size
+	}
+}
+
+// mtp_upload uploads `bytes` into a new device-local buffer through the
+// staging chunk, then zeroes the quantized tail word.
+@(private)
+mtp_upload :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, bytes: []u8) {
+	if state.err != .None {
+		return
+	}
+	mtp_alloc(state, dst, u64(len(bytes)) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES, .Device_Local)
+	if state.err != .None {
+		return
+	}
+	staging := &state.bufs.staging
+	offset := 0
+	for offset < len(bytes) {
+		count := min(len(bytes)-offset, int(staging.size))
+		mem.copy(staging.mapped, raw_data(bytes[offset:]), count)
+		if err := vk.copy_buffer(&state.ctx, dst, staging, u64(count), u64(offset)); err != .None {
+			qwen4_mtp_vk_fail(state, err)
+			return
+		}
+		offset += count
+	}
+	mem.zero(staging.mapped, QWEN4_MTP_VK_WEIGHT_TAIL_BYTES)
+	if err := vk.copy_buffer(&state.ctx, dst, staging, QWEN4_MTP_VK_WEIGHT_TAIL_BYTES, u64(len(bytes))); err != .None {
+		qwen4_mtp_vk_fail(state, err)
+	}
+}
+
+// mtp_upload_scaled uploads an F32 norm multiplied by `scale`. The product is
+// exact for 0.25 because it only changes the binary exponent.
+@(private)
+mtp_upload_scaled :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, view: Tensor_View, scale: f32) {
+	values, ok := tensor_view_f32(view)
+	if !ok {
+		state.err = .Unsupported_Weights
+		return
+	}
+	scaled, alloc_err := make([]f32, len(values), state.allocator)
+	if alloc_err != nil {
+		state.err = .Out_Of_Memory
+		return
+	}
+	defer delete(scaled, state.allocator)
+	for value, index in values {
+		scaled[index] = value * scale
+	}
+	mtp_upload(state, dst, mem.slice_data_cast([]u8, scaled))
+}
+
+@(private)
+qwen4_mtp_vk_upload :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	weights: ^Qwen4_Mtp_Weights,
+	options: Qwen4_Mtp_Vk_Options,
+) -> Qwen4_Mtp_Vk_Error {
+	b := &state.bufs
+	block := &state.block
+	mtp_alloc(state, &b.staging, QWEN4_MTP_VK_STAGING_CHUNK_BYTES, .Staging)
+	mtp_upload(state, &b.eh_proj, block.nextn_eh_proj.data)
+	mtp_upload(state, &b.attn_q, block.attn_q.data)
+	mtp_upload(state, &b.attn_k, block.attn_k.data)
+	mtp_upload(state, &b.attn_v, block.attn_v.data)
+	mtp_upload(state, &b.attn_out, block.attn_output.data)
+	mtp_upload(state, &b.idx_q, block.indexer_q_proj.data)
+	mtp_upload(state, &b.idx_k, block.indexer_k_proj.data)
+	mtp_upload(state, &b.hc_attn_down, block.hc_attn_down_inject.data)
+	mtp_upload(state, &b.hc_attn_up, block.hc_attn_up.data)
+	mtp_upload(state, &b.hc_ffn_down, block.hc_ffn_down_inject.data)
+	mtp_upload(state, &b.hc_ffn_up, block.hc_ffn_up.data)
+	mtp_upload(state, &b.hc_head_down, block.nextn_hc_head_down.data)
+	mtp_upload(state, &b.hc_head_up, block.nextn_hc_head_up.data)
+	mtp_upload(state, &b.sh_gate, block.ffn_gate_shexp.data)
+	mtp_upload(state, &b.sh_up, block.ffn_up_shexp.data)
+	mtp_upload(state, &b.sh_down, block.ffn_down_shexp.data)
+	if options.shared_output != nil {
+		expected := u64(weights.output.rows) * u64(tensor.dtype_byte_size(.Q6_K, weights.output.cols))
+		if options.shared_output.size < expected {
+			return .Unsupported_Weights
+		}
+		b.output = options.shared_output^
+	} else {
+		mtp_upload(state, &b.output, weights.output.data)
+		state.output_owned = true
+	}
+
+	mtp_upload_scaled(state, &b.norm_hc_attn, block.hc_attn_norm, 0.25)
+	mtp_upload_scaled(state, &b.norm_hc_ffn, block.hc_ffn_norm, 0.25)
+	mtp_upload_scaled(state, &b.norm_hc_head, block.nextn_hc_head_norm, 0.25)
+	mtp_upload(state, &b.norm_hc_attn_u, block.hc_attn_norm.data)
+	mtp_upload(state, &b.norm_hc_ffn_u, block.hc_ffn_norm.data)
+	mtp_upload(state, &b.norm_hc_head_u, block.nextn_hc_head_norm.data)
+	mtp_upload(state, &b.norm_attn_q, block.attn_q_norm.data)
+	mtp_upload(state, &b.norm_attn_k, block.attn_k_norm.data)
+	mtp_upload(state, &b.norm_idx_q, block.indexer_q_norm.data)
+	mtp_upload(state, &b.norm_idx_k, block.indexer_k_norm.data)
+	if state.err != .None {
+		return state.err
+	}
+
+	hnorm, hnorm_ok := tensor_view_f32(block.nextn_hnorm)
+	enorm, enorm_ok := tensor_view_f32(block.nextn_enorm)
+	router, router_ok := tensor_view_f32(block.ffn_gate_inp)
+	shared_gate, shared_ok := tensor_view_f32(block.ffn_gate_inp_shexp)
+	if !hnorm_ok || !enorm_ok || !router_ok || !shared_ok {
+		return .Unsupported_Weights
+	}
+	state.hnorm_host = hnorm
+	state.enorm_host = enorm
+	state.router_gate = router
+	state.shared_gate_inp = shared_gate
+	if state.err != .None {
+		return state.err
+	}
+
+	// Steady state starts here: the 64 MiB upload staging chunk goes back to
+	// the driver, and the GGUF pages of every dense tensor just uploaded are
+	// dropped from the mapping (the host still reads the nextn norms, the
+	// router gate, the shared-gate vector and the routed experts, so their
+	// pages stay).
+	mtp_release_staging(state)
+	mtp_drop_uploaded_pages(state, weights, options)
+	return .None
+}
+
+// mtp_release_staging destroys the upload staging chunk and unregisters it,
+// so steady-state host-visible memory holds only the crossing activations.
+@(private)
+mtp_release_staging :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	staging := &state.bufs.staging
+	if staging.handle == 0 {
+		return
+	}
+	handle := staging.handle
+	size := staging.size
+	vk.destroy_buffer(&state.ctx, staging)
+	state.vram_host_bytes -= size
+	for &owned in state.owned {
+		if owned.handle == handle {
+			owned = state.owned[len(state.owned)-1]
+			pop(&state.owned)
+			break
+		}
+	}
+}
+
+// mtp_drop_uploaded_pages hands the fully-contained pages of every dense
+// blk.40 tensor that now lives on the device back to the kernel. Boundary
+// pages are kept: they can share a page with a host-read neighbour (the router
+// gate or a routed expert), and dropping them would only buy a refault.
+@(private)
+mtp_drop_uploaded_pages :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Weights, options: Qwen4_Mtp_Vk_Options) {
+	_ = state
+	block := &weights.block
+	dense := [?]Tensor_View{
+		block.nextn_eh_proj,
+		block.attn_q,
+		block.attn_k,
+		block.attn_v,
+		block.attn_output,
+		block.indexer_q_proj,
+		block.indexer_k_proj,
+		block.hc_attn_down_inject,
+		block.hc_attn_up,
+		block.hc_ffn_down_inject,
+		block.hc_ffn_up,
+		block.nextn_hc_head_down,
+		block.nextn_hc_head_up,
+		block.ffn_gate_shexp,
+		block.ffn_up_shexp,
+		block.ffn_down_shexp,
+		block.hc_attn_norm,
+		block.hc_ffn_norm,
+		block.nextn_hc_head_norm,
+		block.attn_q_norm,
+		block.attn_k_norm,
+		block.indexer_q_norm,
+		block.indexer_k_norm,
+	}
+	for view in dense {
+		mtp_drop_tensor_pages(view)
+	}
+	if options.shared_output == nil {
+		mtp_drop_tensor_pages(weights.output)
+	}
+}
+
+// mtp_drop_tensor_pages issues MADV_DONTNEED over the page-aligned interior of
+// one file-backed tensor payload. The pages are clean page cache, so dropping
+// them costs no I/O if a later host pass refaults one.
+@(private)
+mtp_drop_tensor_pages :: proc(view: Tensor_View) {
+	when ODIN_OS == .Linux {
+		PAGE :: 4096
+		MADV_DONTNEED :: 4
+		if len(view.data) == 0 {
+			return
+		}
+		base := uintptr(raw_data(view.data))
+		start := (base + PAGE - 1) & ~uintptr(PAGE - 1)
+		end := (base + uintptr(len(view.data))) & ~uintptr(PAGE - 1)
+		if end > start {
+			linux.syscall(linux.SYS_madvise, start, end - start, MADV_DONTNEED)
+		}
+	} else {
+		_ = view
+	}
+}
+
+@(private)
+qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool, loc := #caller_location) -> Qwen4_Mtp_Vk_Error {
+	d := state.dims
+	b := &state.bufs
+	pool_cap := max(1, state.max_seq/d.kpool)
+	mtp_alloc(state, &b.k_cache, u64(state.max_seq*d.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.v_cache, u64(state.max_seq*d.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.index_keys, u64(state.max_seq*d.idx_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.pool_keys, u64(pool_cap*d.idx_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.pool_scores, u64(pool_cap*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.token_mask, u64((state.max_seq+pool_cap)*size_of(u32)), .Device_Local)
+
+	// Only the activations the host crosses between the two submissions are
+	// host-visible; everything else is device-local scratch.
+	host_f32 := [?]struct {
+		buffer: ^vk.Buffer,
+		count:  int,
+	}{
+		{&b.x_in, d.streams * 2 * d.width},
+		{&b.res, d.hidden},
+		{&b.ones, d.low_rank},
+		{&b.mixed_ffn, d.width},
+		{&b.cpu_partial, d.width},
+		{&b.gate_scalar, 4},
+		{&b.dummy, int(QWEN4_MTP_VK_DUMMY_BYTES)/size_of(f32)},
+	}
+	for entry in host_f32 {
+		mtp_alloc(state, entry.buffer, u64(entry.count*size_of(f32)), .Staging)
+	}
+	device_f32 := [?]struct {
+		buffer: ^vk.Buffer,
+		count:  int,
+	}{
+		{&b.normed_attn, d.hidden},
+		{&b.normed_ffn, d.hidden},
+		{&b.normed_head, d.hidden},
+		{&b.raw_attn, d.low_rank + d.streams},
+		{&b.raw_ffn, d.low_rank + d.streams},
+		{&b.raw_head, d.low_rank},
+		{&b.proj_attn, d.low_rank},
+		{&b.proj_ffn, d.low_rank},
+		{&b.proj_head, d.low_rank},
+		{&b.gate_attn, d.hidden},
+		{&b.gate_ffn, d.hidden},
+		{&b.gate_head, d.hidden},
+		{&b.mixed_attn, d.width},
+		{&b.head_vec, d.width},
+		{&b.query, d.n_heads * d.head_dim},
+		{&b.attn_gate, d.n_heads * d.head_dim},
+		{&b.key, d.kv_dim},
+		{&b.value, d.kv_dim},
+		{&b.index_query, d.idx_heads * d.idx_dim},
+		{&b.attn_context, d.n_heads * d.head_dim},
+		{&b.attn_layer, d.width},
+		{&b.ffn_layer, d.width},
+		{&b.sh_gate_out, d.shared_ff},
+		{&b.sh_up_out, d.shared_ff},
+		{&b.sh_act, d.shared_ff},
+		{&b.sh_out, d.width},
+	}
+	for entry in device_f32 {
+		mtp_alloc(state, entry.buffer, u64(entry.count*size_of(f32)), .Device_Local)
+	}
+	mtp_alloc(state, &b.shortlist_ids, u64(state.shortlist_capacity*size_of(u32)), .Staging)
+	mtp_alloc(state, &b.logits, u64(d.vocab*size_of(f32)), .Staging)
+	if state.err != .None {
+		return state.err
+	}
+
+	ones := mtp_host_f32(b.ones, d.low_rank)
+	for &value in ones {
+		value = 1
+	}
+
+	pool_threads := 1
+	if pool != nil && pool.num_threads > 0 {
+		pool_threads = pool.num_threads
+	}
+	if !qwen4_moe_cpu_scratch_init(
+		&state.moe,
+		d.width,
+		d.ff,
+		d.top_k_experts,
+		1,
+		pool_threads,
+		d.experts,
+		d.layer+1,
+		state.allocator,
+		loc,
+	) {
+		return .Out_Of_Memory
+	}
+
+	pool_sizes := vulkan.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = u32(QWEN4_MTP_VK_MAX_SETS * QWEN4_MTP_VK_MAX_BINDINGS)}
+	pool_info := vulkan.DescriptorPoolCreateInfo{
+		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		maxSets       = QWEN4_MTP_VK_MAX_SETS,
+		poolSizeCount = 1,
+		pPoolSizes    = &pool_sizes,
+	}
+	result := vulkan.CreateDescriptorPool(state.ctx.device, &pool_info, nil, &state.descriptor_pool)
+	state.ctx.last_result = result
+	if result != .SUCCESS {
+		state.vk_error = .Descriptor_Pool_Create_Failed
+		return .Vulkan
+	}
+	return .None
+}
+
+// The dispatch helpers below record into one command buffer. Each records
+// nothing once `state.err` is set, so a failure surfaces from `mtp_submit`.
+
+@(private)
+mtp_host_f32 :: proc(buffer: vk.Buffer, count: int) -> []f32 {
+	return (cast([^]f32)buffer.mapped)[:count]
+}
+
+@(private)
+mtp_host_u32 :: proc(buffer: vk.Buffer, count: int) -> []u32 {
+	return (cast([^]u32)buffer.mapped)[:count]
+}
+
+@(private)
+mtp_whole :: proc(buffer: vk.Buffer) -> Qwen4_Mtp_Vk_Bind {
+	return {buffer = buffer.handle, offset = 0, range = buffer.size}
+}
+
+@(private)
+mtp_part :: proc(buffer: vk.Buffer, offset, range: u64) -> Qwen4_Mtp_Vk_Bind {
+	return {buffer = buffer.handle, offset = offset, range = range}
+}
+
+@(private)
+mtp_barrier :: proc(cmd: ^vk.Command) {
+	vk.cmd_barrier_compute(cmd)
+}
+
+// mtp_submit ends the command buffer, submits it and blocks on its fence,
+// charging the elapsed time to `bucket` and counting the fence.
+@(private)
+mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, bucket: ^u64) -> Qwen4_Mtp_Vk_Error {
+	if state.err != .None {
+		vk.cmd_cancel(cmd)
+		return state.err
+	}
+	start := time.tick_now()
+	err := vk.cmd_end_and_submit(cmd)
+	bucket^ += mtp_elapsed(start)
+	state.profile.fences += 1
+	if err != .None {
+		return qwen4_mtp_vk_fail(state, err)
+	}
+	return .None
+}
+
+@(private)
+mtp_bind_set :: proc(state: ^Qwen4_Mtp_Vk_State, pipe: ^vk.Compute_Pipeline, binds: []Qwen4_Mtp_Vk_Bind) -> vulkan.DescriptorSet {
+	if state.err != .None {
+		return 0
+	}
+	if len(binds) != pipe.bindings || len(binds) > QWEN4_MTP_VK_MAX_BINDINGS {
+		state.err = .Invalid_Argument
+		return 0
+	}
+	layout := pipe.descriptor_set_layout
+	alloc_info := vulkan.DescriptorSetAllocateInfo{
+		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
+		descriptorPool     = state.descriptor_pool,
+		descriptorSetCount = 1,
+		pSetLayouts        = &layout,
+	}
+	set: vulkan.DescriptorSet
+	result := vulkan.AllocateDescriptorSets(state.ctx.device, &alloc_info, &set)
+	state.ctx.last_result = result
+	if result != .SUCCESS {
+		state.vk_error = .Descriptor_Set_Allocate_Failed
+		state.err = .Vulkan
+		return 0
+	}
+	infos: [QWEN4_MTP_VK_MAX_BINDINGS]vulkan.DescriptorBufferInfo
+	writes: [QWEN4_MTP_VK_MAX_BINDINGS]vulkan.WriteDescriptorSet
+	for bind, index in binds {
+		infos[index] = vulkan.DescriptorBufferInfo{
+			buffer = bind.buffer,
+			offset = vulkan.DeviceSize(bind.offset),
+			range  = vulkan.DeviceSize(bind.range),
+		}
+		writes[index] = vulkan.WriteDescriptorSet{
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = set,
+			dstBinding      = u32(index),
+			dstArrayElement = 0,
+			descriptorCount = 1,
+			descriptorType  = .STORAGE_BUFFER,
+			pBufferInfo     = &infos[index],
+		}
+	}
+	vulkan.UpdateDescriptorSets(state.ctx.device, u32(len(binds)), &writes[0], 0, nil)
+	return set
+}
+
+@(private)
+mtp_dispatch :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	pipe: ^vk.Compute_Pipeline,
+	binds: []Qwen4_Mtp_Vk_Bind,
+	push: rawptr,
+	push_size: int,
+	groups_x, groups_y: u32,
+) {
+	if state.err != .None || groups_x == 0 {
+		return
+	}
+	set := mtp_bind_set(state, pipe, binds)
+	if state.err != .None {
+		return
+	}
+	vk.cmd_bind_pipeline(cmd, pipe)
+	descriptor := set
+	vulkan.CmdBindDescriptorSets(cmd.buffer, .COMPUTE, pipe.layout, 0, 1, &descriptor, 0, nil)
+	vk.cmd_push_constants(cmd, pipe, push, u32(push_size))
+	vk.cmd_dispatch(cmd, groups_x, groups_y)
+}
+
+// mtp_gemv_plan mirrors the row/lane mapping of the GEMV kernels: each
+// workgroup covers `(64 >> log2) * ROWS_PER_LANE` rows, and the lane count per
+// row is the largest power of two whose unit padding stays within one eighth.
+@(private)
+mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mtp_Vk_Gemv_Params, groups: u32, ok: bool) {
+	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) || k%unit_width != 0 {
+		return {}, 0, false
+	}
+	units_per_row := k / 32
+	log2_lanes := 6
+	for log2_lanes >= 0 {
+		lanes := 1 << uint(log2_lanes)
+		used := (units_per_row+lanes-1)/lanes*lanes
+		if (used-units_per_row)*8 <= used {
+			break
+		}
+		log2_lanes -= 1
+	}
+	if log2_lanes < 0 {
+		return {}, 0, false
+	}
+	lanes := 1 << uint(log2_lanes)
+	rows_per_group := 64 / lanes * QWEN4_MTP_VK_ROWS_PER_LANE
+	params = Qwen4_Mtp_Vk_Gemv_Params{
+		n                  = u32(n),
+		k                  = u32(k),
+		output_offset      = u32(output_offset),
+		lanes_per_row_log2 = u32(log2_lanes),
+	}
+	return params, u32((n+rows_per_group-1)/rows_per_group), true
+}
+
+@(private)
+mtp_gemv :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	kernel: Qwen4_Mtp_Vk_Kernel,
+	weight, activation, output: Qwen4_Mtp_Vk_Bind,
+	n, k, output_offset: int,
+) {
+	if state.err != .None {
+		return
+	}
+	unit_width := 256
+	pipe: ^vk.Compute_Pipeline
+	switch kernel {
+	case .Q5_K:
+		pipe = &state.pipes.gemv_q5
+	case .Q6_K:
+		pipe = &state.pipes.gemv_q6
+	case .BF16:
+		pipe = &state.pipes.gemv_bf16
+		unit_width = 8
+	}
+	params, groups, ok := mtp_gemv_plan(unit_width, n, k, output_offset)
+	if !ok {
+		state.err = .Invalid_Argument
+		return
+	}
+	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
+	mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups, 1)
+}
+
+@(private)
+mtp_swiglu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, up, out: Qwen4_Mtp_Vk_Bind, count: int) {
+	params := Qwen4_Mtp_Vk_Swiglu_Params{count = u32(count)}
+	binds := [3]Qwen4_Mtp_Vk_Bind{gate, up, out}
+	mtp_dispatch(state, cmd, &state.pipes.swiglu, binds[:], &params, size_of(params), u32((count+63)/64), 1)
+}
+
+// mtp_hc_norm writes normed = RMSNorm_per_stream(residual) * norm, one
+// workgroup per stream. `norm` is the pre-scaled copy.
+@(private)
+mtp_hc_norm :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, residual, norm, normed: vk.Buffer) {
+	d := state.dims
+	params := Qwen4_Mtp_Vk_HC_Params{op = 0, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
+	dummy := mtp_whole(state.bufs.dummy)
+	binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(residual), mtp_whole(norm), dummy, dummy, mtp_whole(normed), dummy, dummy, dummy, dummy}
+	mtp_dispatch(state, cmd, &state.pipes.hc, binds[:], &params, size_of(params), u32(d.streams), 1)
+}
+
+// mtp_hc_post injects the mixer output into every residual stream with
+// 2*sigmoid(hc_state[stream]), as qwen4_hc_fused.comp mode 1 does.
+@(private)
+mtp_hc_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, residual: vk.Buffer, input, hc_state: Qwen4_Mtp_Vk_Bind) {
+	d := state.dims
+	params := Qwen4_Mtp_Vk_HC_Params{op = 1, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
+	dummy := mtp_whole(state.bufs.dummy)
+	binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(residual), dummy, dummy, dummy, dummy, dummy, dummy, hc_state, input}
+	mtp_dispatch(state, cmd, &state.pipes.hc_fused, binds[:], &params, size_of(params), 1, 1)
+}
+
+@(private)
+mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qwen4_Mtp_Vk_QSA_Params, operation: u32, groups_x, groups_y: u32) {
+	if state.err != .None {
+		return
+	}
+	b := &state.bufs
+	params := base^
+	params.operation = operation
+	binds := [16]Qwen4_Mtp_Vk_Bind{
+		mtp_whole(b.query),
+		mtp_whole(b.key),
+		mtp_whole(b.value),
+		mtp_whole(b.norm_attn_q),
+		mtp_whole(b.norm_attn_k),
+		mtp_whole(b.k_cache),
+		mtp_whole(b.v_cache),
+		mtp_whole(b.index_query),
+		mtp_whole(b.index_keys),
+		mtp_whole(b.norm_idx_q),
+		mtp_whole(b.norm_idx_k),
+		mtp_whole(b.pool_keys),
+		mtp_whole(b.pool_scores),
+		mtp_whole(b.token_mask),
+		mtp_whole(b.attn_context),
+		mtp_whole(b.attn_gate),
+	}
+	mtp_dispatch(state, cmd, &state.pipes.qsa, binds[:], &params, size_of(params), groups_x, groups_y)
+}
+
+// mtp_hc_premix runs one HC pre-mix on the GPU: the scaled norm and the Q5_K
+// down projection (its 1/streams scale rides in `norm_scaled`), the SwiGLU,
+// the Q5_K up projection, then the stream mix from the unscaled normed buffer
+// the second normalization leaves behind. `down_rows` is low_rank+streams for
+// the attention and FFN mixers, which also emit the inject logits into the
+// tail of `raw`, and low_rank for the head mixer.
+@(private)
+mtp_hc_premix :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	norm_scaled, norm_unscaled, normed, down_w: vk.Buffer,
+	down_rows: int,
+	up_w, raw, proj, gate, mixed: vk.Buffer,
+) {
+	d := state.dims
+	mtp_hc_norm(state, cmd, state.bufs.res, norm_scaled, normed)
+	mtp_barrier(cmd)
+	mtp_gemv(state, cmd, .Q5_K, mtp_whole(down_w), mtp_whole(normed), mtp_whole(raw), down_rows, d.hidden, 0)
+	mtp_barrier(cmd)
+	mtp_swiglu(state, cmd, mtp_part(raw, 0, u64(d.low_rank*size_of(f32))), mtp_whole(state.bufs.ones), mtp_whole(proj), d.low_rank)
+	mtp_barrier(cmd)
+	mtp_gemv(state, cmd, .Q5_K, mtp_whole(up_w), mtp_whole(proj), mtp_whole(gate), d.hidden, d.low_rank, 0)
+	mtp_barrier(cmd)
+	mtp_hc_norm(state, cmd, state.bufs.res, norm_unscaled, normed)
+	mtp_barrier(cmd)
+	mtp_hc_mix_gpu(state, cmd, gate, normed, mixed)
+	mtp_barrier(cmd)
+}
+
+// mtp_hc_mix_gpu computes mixed[c] = sum_s normed[s,c] * sigmoid(gate[s,c]) /
+// streams with `qwen4_hc.comp` operation 2. That operation's gate logit is a
+// dot product of one up-weight row with the projection; with `low_rank = 1`,
+// the gate buffer bound as the up weight and the ones buffer (whose first
+// element is 1.0) as the projection, the dot is exactly `gate[row]`, so the
+// operation reduces to the stream mix over the unscaled normed buffer.
+@(private)
+mtp_hc_mix_gpu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, normed, mixed: vk.Buffer) {
+	d := state.dims
+	params := Qwen4_Mtp_Vk_HC_Params{op = 2, streams = u32(d.streams), width = u32(d.width), low_rank = 1, eps = d.eps}
+	dummy := mtp_whole(state.bufs.dummy)
+	binds := [9]Qwen4_Mtp_Vk_Bind{dummy, dummy, dummy, mtp_whole(gate), mtp_whole(normed), mtp_whole(state.bufs.ones), mtp_whole(mixed), dummy, dummy}
+	mtp_dispatch(state, cmd, &state.pipes.hc, binds[:], &params, size_of(params), u32((d.width+63)/64), 1)
+}
