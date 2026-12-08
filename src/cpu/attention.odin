@@ -1,5 +1,6 @@
 package cpu
 
+import "base:intrinsics"
 import "core:mem"
 import "core:math"
 import "core:slice"
@@ -170,88 +171,151 @@ attention_window_start :: proc(pos, swa_window: int) -> int {
 	return max(0, pos - swa_window + 1)
 }
 
-// Attention for one (token, head) pair. `k_cache`/`v_cache` are typed views over
-// the full cache, indexed by absolute position.
-//
-// With the AVX2 target features available the two inner loops (Q·K and P·V) run
-// eight-wide through the kernels in quant_dot_avx2_amd64.odin; the scalar path is
-// the portable fallback and the reference it was checked against.
+// Query heads that share one KV head are computed together, so each key and
+// value row is streamed once per group rather than once per head. A group
+// wider than this is split into chunks; chunking only changes how often K and V
+// are read, never the arithmetic of a head.
 @(private)
-attention_head :: proc(
-	out_head, q_head: []f32,
+ATTENTION_GROUP_MAX :: 8
+
+@(private)
+Attn_Lanes :: #simd[8]f32
+
+// Loads eight elements of a F32 row, or eight F16 elements converted to F32.
+@(private)
+attention_load_lanes :: proc(p: []$T) -> Attn_Lanes {
+	when T == f32 {
+		return intrinsics.unaligned_load(cast(^Attn_Lanes)raw_data(p))
+	} else {
+		buf: [8]f32
+		for i in 0..<8 {
+			buf[i] = kv_load(p[i])
+		}
+		return transmute(Attn_Lanes)buf
+	}
+}
+
+// Dot product of the first `n` elements of `q` and `k`. The AVX2 path sums
+// eight lanes at a time; the portable path is the scalar reference order.
+@(private)
+attention_dot :: proc(q: []f32, k: []$T, n: int) -> f32 {
+	when AVX2_KERNELS {
+		acc := Attn_Lanes{}
+		nv := n - n%8
+		for d := 0; d < nv; d += 8 {
+			acc += attention_load_lanes(q[d:]) * attention_load_lanes(k[d:])
+		}
+		sum := intrinsics.simd_reduce_add_bisect(acc)
+		for d in nv..<n {
+			sum += q[d]*kv_load(k[d])
+		}
+		return sum
+	} else {
+		sum := f32(0)
+		for d in 0..<n {
+			sum += q[d]*kv_load(k[d])
+		}
+		return sum
+	}
+}
+
+// out[0:n] += w * v[0:n].
+@(private)
+attention_axpy :: proc(out: []f32, v: []$T, w: f32, n: int) {
+	when AVX2_KERNELS {
+		wv := Attn_Lanes(w)
+		nv := n - n%8
+		for d := 0; d < nv; d += 8 {
+			acc := intrinsics.unaligned_load(cast(^Attn_Lanes)&out[d])
+			intrinsics.unaligned_store(
+				cast(^Attn_Lanes)&out[d],
+				acc + wv*attention_load_lanes(v[d:]),
+			)
+		}
+		for d in nv..<n {
+			out[d] += w*kv_load(v[d])
+		}
+	} else {
+		for d in 0..<n {
+			out[d] += w*kv_load(v[d])
+		}
+	}
+}
+
+// First query head that maps to `kv_head`. Head h reads kv head
+// `h*n_head_kv/n_head`, so the heads of one KV group are the contiguous range
+// [attention_group_begin(kv), attention_group_begin(kv+1)).
+@(private)
+attention_group_begin :: proc(kv_head: int, cfg: Attention_Config) -> int {
+	return (kv_head*cfg.n_head + cfg.n_head_kv - 1)/cfg.n_head_kv
+}
+
+// Attention for query heads `h_begin..<h_end` of one token against keys
+// `first_key...last_key`. `out` and `q` are the full `n_head*head_dim` rows of
+// that token, and heads of the range all read kv head `kv_head`.
+//
+// Each key row is loaded once and dotted with every head of the chunk, and
+// each value row is accumulated into every head of the chunk. The softmax is
+// online: a running maximum and normalizer per head, with the head's output
+// rescaled whenever the maximum grows. Every head's operations depend only on
+// its own q and the shared rows, so a head gives the same bits whatever range
+// it is computed in.
+@(private)
+attention_group_typed :: proc(
+	out, q: []f32,
 	k_cache, v_cache: []$T,
-	kv_dim, head_dim, kv_head, first_key, last_key: int,
+	kv_dim, head_dim, kv_head, h_begin, h_end, first_key, last_key: int,
 	scale: f32,
 ) {
-	when AVX2_KERNELS {
-		when T == f32 {
-			attention_head_f32_avx2(
-				out_head,
-				q_head,
-				k_cache,
-				v_cache,
-				kv_dim,
-				head_dim,
-				kv_head,
-				first_key,
-				last_key,
-				scale,
-			)
-			return
-		} else when T == u16 {
-			attention_head_f16_avx2(
-				out_head,
-				q_head,
-				k_cache,
-				v_cache,
-				kv_dim,
-				head_dim,
-				kv_head,
-				first_key,
-				last_key,
-				scale,
-			)
-			return
-		}
-	}
-
 	k_off := kv_head*head_dim
+	for g0 := h_begin; g0 < h_end; g0 += ATTENTION_GROUP_MAX {
+		g1 := min(g0+ATTENTION_GROUP_MAX, h_end)
+		n := g1 - g0
+		max_score: [ATTENTION_GROUP_MAX]f32
+		sum: [ATTENTION_GROUP_MAX]f32
+		for i in 0..<n {
+			max_score[i] = -math.INF_F32
+			for d in 0..<head_dim {
+				out[(g0+i)*head_dim+d] = 0
+			}
+		}
 
-	// Pass 1: logit maximum keeps exp() in a safe range.
-	max_score := -math.INF_F32
-	for key_pos in first_key..=last_key {
-		row := key_pos*kv_dim + k_off
-		dot := f32(0)
-		for d in 0..<head_dim {
-			dot += q_head[d]*kv_load(k_cache[row+d])
+		for key_pos in first_key..=last_key {
+			row := key_pos*kv_dim + k_off
+			k_row := k_cache[row:row+head_dim]
+			v_row := v_cache[row:row+head_dim]
+			scores: [ATTENTION_GROUP_MAX]f32
+			for i in 0..<n {
+				h := g0 + i
+				scores[i] = attention_dot(q[h*head_dim:(h+1)*head_dim], k_row, head_dim)*scale
+			}
+			for i in 0..<n {
+				h := g0 + i
+				out_head := out[h*head_dim:(h+1)*head_dim]
+				s := scores[i]
+				if s > max_score[i] {
+					if sum[i] > 0 {
+						c := math.exp_f32(max_score[i] - s)
+						sum[i] *= c
+						for d in 0..<head_dim {
+							out_head[d] *= c
+						}
+					}
+					max_score[i] = s
+				}
+				w := math.exp_f32(s - max_score[i])
+				sum[i] += w
+				attention_axpy(out_head, v_row, w, head_dim)
+			}
 		}
-		score := dot*scale
-		if score > max_score {
-			max_score = score
-		}
-	}
 
-	// Pass 2: accumulate exp(score - max) * v and normalize.
-	for d in 0..<head_dim {
-		out_head[d] = 0
-	}
-	sum := f32(0)
-	for key_pos in first_key..=last_key {
-		k_row := key_pos*kv_dim + k_off
-		dot := f32(0)
-		for d in 0..<head_dim {
-			dot += q_head[d]*kv_load(k_cache[k_row+d])
+		for i in 0..<n {
+			h := g0 + i
+			inv := 1.0/sum[i]
+			for d in 0..<head_dim {
+				out[h*head_dim+d] *= inv
+			}
 		}
-		weight := math.exp_f32(dot*scale - max_score)
-		sum += weight
-		v_row := key_pos*kv_dim + k_off
-		for d in 0..<head_dim {
-			out_head[d] += weight*kv_load(v_cache[v_row+d])
-		}
-	}
-	inv_sum := 1.0/sum
-	for d in 0..<head_dim {
-		out_head[d] *= inv_sum
 	}
 }
 
@@ -272,19 +336,18 @@ attention_step_typed :: proc(
 	start, end: int,
 ) {
 	cfg := job.cfg
-	head_dim := cfg.head_dim
 	for h in start..<end {
 		kv_head := h*cfg.n_head_kv/cfg.n_head
-		out_head := job.out[h*head_dim:(h+1)*head_dim]
-		q_head := job.q[h*head_dim:(h+1)*head_dim]
-		attention_head(
-			out_head,
-			q_head,
+		attention_group_typed(
+			job.out,
+			job.q,
 			k_cache,
 			v_cache,
 			job.cache.kv_dim,
-			head_dim,
+			cfg.head_dim,
 			kv_head,
+			h,
+			h+1,
 			job.first_key,
 			job.pos,
 			cfg.scale,
@@ -293,7 +356,7 @@ attention_step_typed :: proc(
 }
 
 @(private)
-attention_body :: proc(start, end, _: int, user_data: rawptr) {
+attention_step_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Attention_Step_Job)(user_data)
 	switch job.cache.dtype {
 	case .F32:
@@ -349,7 +412,7 @@ gqa_attention_step :: proc(
 		first_key = attention_window_start(pos, cfg.swa_window),
 		cfg       = cfg,
 	}
-	tensor.parallel_for(pool, cfg.n_head, rawptr(&job), attention_body)
+	tensor.parallel_for(pool, cfg.n_head, rawptr(&job), attention_step_body)
 }
 
 @(private)
@@ -358,9 +421,13 @@ Attention_Prefill_Job :: struct {
 	q:         []f32,
 	cache:     ^KV_Cache,
 	start_pos: int,
+	n_tokens:  int,
 	cfg:       Attention_Config,
 }
 
+// Work items are `(kv head, token)` pairs; each one covers the whole query
+// group of its kv head for that token. Items are kv-head major, so a thread's
+// contiguous range sweeps the key/value rows of one kv head, which stay in L2.
 @(private)
 attention_prefill_typed :: proc(
 	job: ^Attention_Prefill_Job,
@@ -369,22 +436,21 @@ attention_prefill_typed :: proc(
 ) {
 	cfg := job.cfg
 	head_dim := cfg.head_dim
-	heads := cfg.n_head
+	q_dim := cfg.n_head*head_dim
 	for item in start..<end {
-		t := item/heads
-		h := item%heads
+		kv_head := item/job.n_tokens
+		t := item%job.n_tokens
 		pos := job.start_pos + t
-		kv_head := h*cfg.n_head_kv/heads
-		out_head := job.out[(t*heads+h)*head_dim:(t*heads+h+1)*head_dim]
-		q_head := job.q[(t*heads+h)*head_dim:(t*heads+h+1)*head_dim]
-		attention_head(
-			out_head,
-			q_head,
+		attention_group_typed(
+			job.out[t*q_dim:(t+1)*q_dim],
+			job.q[t*q_dim:(t+1)*q_dim],
 			k_cache,
 			v_cache,
 			job.cache.kv_dim,
 			head_dim,
 			kv_head,
+			attention_group_begin(kv_head, cfg),
+			attention_group_begin(kv_head+1, cfg),
 			attention_window_start(pos, cfg.swa_window),
 			pos,
 			cfg.scale,
@@ -423,7 +489,8 @@ attention_prefill_body :: proc(start, end, _: int, user_data: rawptr) {
 // `[n_tokens][n_head_kv*head_dim]`. Every key/value row is stored before any
 // query runs, so token t attends causally to positions `<= start_pos + t`
 // (optionally limited by the sliding window). Work is spread over
-// `(token, head)` pairs; all writes are disjoint. Allocates nothing.
+// `(token, kv head)` pairs, each computing its whole query group; all writes
+// are disjoint. Allocates nothing.
 gqa_attention_prefill :: proc(
 	out, q, k, v: []f32,
 	cache: ^KV_Cache,
@@ -463,7 +530,8 @@ gqa_attention_prefill :: proc(
 		q         = q,
 		cache     = cache,
 		start_pos = start_pos,
+		n_tokens  = n_tokens,
 		cfg       = cfg,
 	}
-	tensor.parallel_for(pool, n_tokens*cfg.n_head, rawptr(&job), attention_prefill_body)
+	tensor.parallel_for(pool, n_tokens*cfg.n_head_kv, rawptr(&job), attention_prefill_body)
 }
