@@ -1,0 +1,177 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused LFM3 Q/K normalization, NEOX RoPE and KV-cache store.
+//
+// One Wave64 workgroup handles one (token, head) row. Q heads are normalized
+// with q_norm, rotated and written back in place. KV heads are normalized with
+// k_norm, rotated, then written directly into the layer KV cache together with
+// the untouched V row. K and V cache entries are addressed by absolute position
+// `pos_base + token` and laid out as consecutive
+// `[max_seq][n_head_kv * head_dim]` rows, matching the CPU KV_Cache.
+//
+// The optional `rope_factors` table reproduces LFM2/LFM3 partial RoPE: the full
+// 64-entry frequency table has ones for the first half and 1e30 for the second,
+// so only the first 32 NEOX pairs rotate. SWA layers pass has_factors = 0 and
+// their own base.
+//
+// The cache is a uint view so both layouts share one shader:
+//   kv_cache_f16 == 0: one F32 bit pattern per element
+//   kv_cache_f16 != 0: two packed binary16 values per element
+//
+// Requires head_dim <= 256 and an even cache row base (head_dim even).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) buffer Q {
+	float q[];
+};
+
+layout(binding = 1) readonly buffer K {
+	float k[];
+};
+
+layout(binding = 2) readonly buffer V {
+	float v[];
+};
+
+layout(binding = 3) readonly buffer QNorm {
+	float q_norm[];
+};
+
+layout(binding = 4) readonly buffer KNorm {
+	float k_norm[];
+};
+
+layout(binding = 5) readonly buffer RopeFactors {
+	float rope_factors[];
+};
+
+layout(binding = 6) buffer KCache {
+	uint k_cache[];
+};
+
+layout(binding = 7) buffer VCache {
+	uint v_cache[];
+};
+
+layout(push_constant) uniform Params {
+	uint n_tokens;
+	uint n_head;
+	uint n_head_kv;
+	uint head_dim;
+	uint n_rot;
+	uint pos_base;
+	uint has_factors;
+	uint kv_cache_f16;
+	float freq_base;
+	float eps;
+} params;
+
+shared float group_red[64];
+shared float row[256];
+
+// Whole-workgroup sum. Wave64 (GCN4) takes the single-instruction subgroup path;
+// other subgroup widths fall back to a shared-memory cross-subgroup sum.
+float group_sum(float value) {
+	if (gl_SubgroupSize == 64u) {
+		return subgroupAdd(value);
+	}
+	float partial_sum = subgroupAdd(value);
+	if (gl_SubgroupInvocationID == 0u) {
+		group_red[gl_SubgroupID] = partial_sum;
+	}
+	barrier();
+	uint groups = 64u / gl_SubgroupSize;
+	float total = 0.0;
+	for (uint i = 0u; i < groups; ++i) {
+		total += group_red[i];
+	}
+	barrier();
+	return total;
+}
+
+void main() {
+	uint lane = gl_LocalInvocationIndex;
+	uint heads_per_token = params.n_head + params.n_head_kv;
+	uint token = gl_WorkGroupID.x / heads_per_token;
+	uint slot = gl_WorkGroupID.x % heads_per_token;
+	if (token >= params.n_tokens) {
+		return;
+	}
+	uint pos = params.pos_base + token;
+	bool is_q = slot < params.n_head;
+
+	uint row_base;
+	if (is_q) {
+		row_base = (token * params.n_head + slot) * params.head_dim;
+	} else {
+		row_base = (token * params.n_head_kv + (slot - params.n_head)) * params.head_dim;
+	}
+
+	float sum_sq = 0.0;
+	if (is_q) {
+		for (uint i = lane; i < params.head_dim; i += 64u) {
+			float value = q[row_base + i];
+			sum_sq += value * value;
+		}
+	} else {
+		for (uint i = lane; i < params.head_dim; i += 64u) {
+			float value = k[row_base + i];
+			sum_sq += value * value;
+		}
+	}
+	float scale = inversesqrt(group_sum(sum_sq) / float(params.head_dim) + params.eps);
+
+	if (is_q) {
+		for (uint i = lane; i < params.head_dim; i += 64u) {
+			row[i] = q[row_base + i] * scale * q_norm[i];
+		}
+	} else {
+		for (uint i = lane; i < params.head_dim; i += 64u) {
+			row[i] = k[row_base + i] * scale * k_norm[i];
+		}
+	}
+	barrier();
+
+	uint half_rot = params.n_rot / 2u;
+	for (uint j = lane; j < half_rot; j += 64u) {
+		float theta = float(pos) * pow(params.freq_base, -2.0 * float(j) / float(params.n_rot));
+		if (params.has_factors != 0u) {
+			theta /= rope_factors[j];
+		}
+		float c = cos(theta);
+		float s = sin(theta);
+		float x0 = row[j];
+		float x1 = row[j + half_rot];
+		row[j] = x0 * c - x1 * s;
+		row[j + half_rot] = x0 * s + x1 * c;
+	}
+	barrier();
+
+	if (is_q) {
+		for (uint i = lane; i < params.head_dim; i += 64u) {
+			q[row_base + i] = row[i];
+		}
+		return;
+	}
+
+	uint kv_head = slot - params.n_head;
+	uint cache_base = pos * (params.n_head_kv * params.head_dim) + kv_head * params.head_dim;
+	if (params.kv_cache_f16 != 0u) {
+		uint words = params.head_dim / 2u;
+		for (uint word = lane; word < words; word += 64u) {
+			uint i = word * 2u;
+			k_cache[(cache_base + i) / 2u] =
+				packHalf2x16(vec2(row[i], row[i + 1u]));
+			v_cache[(cache_base + i) / 2u] =
+				packHalf2x16(vec2(v[row_base + i], v[row_base + i + 1u]));
+		}
+	} else {
+		for (uint i = lane; i < params.head_dim; i += 64u) {
+			k_cache[cache_base + i] = floatBitsToUint(row[i]);
+			v_cache[cache_base + i] = floatBitsToUint(v[row_base + i]);
+		}
+	}
+}

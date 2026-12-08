@@ -1,0 +1,74 @@
+#version 460
+
+// LFM3 RMSNorm, one workgroup per token row:
+//   y[row, i] = v * scale * weight[i]
+//   v         = x[row, i] + (has_residual != 0 ? residual[row, i] : 0)
+//   scale     = inversesqrt(mean(v^2) + eps)
+//
+// With write_residual != 0 the fused sum v is stored back into x, which is the
+// post-attention / post-FFN residual add. The reduction uses a shared-memory
+// tree so it is correct for any subgroup size (GCN4 is Wave64, local size 256
+// is four waves).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) buffer X {
+	float x[];
+};
+
+layout(binding = 1) readonly buffer Residual {
+	float residual[];
+};
+
+layout(binding = 2) readonly buffer Weight {
+	float weight[];
+};
+
+layout(binding = 3) writeonly buffer Y {
+	float y[];
+};
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint has_residual;
+	uint write_residual;
+	float eps;
+} params;
+
+shared float partial[256];
+
+void main() {
+	uint row = gl_WorkGroupID.x;
+	uint tid = gl_LocalInvocationIndex;
+	uint base = row * params.n;
+
+	float sum = 0.0;
+	for (uint i = tid; i < params.n; i += 256u) {
+		float v = x[base + i];
+		if (params.has_residual != 0u) {
+			v += residual[base + i];
+		}
+		sum += v * v;
+	}
+
+	partial[tid] = sum;
+	barrier();
+	for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+		if (tid < stride) {
+			partial[tid] += partial[tid + stride];
+		}
+		barrier();
+	}
+
+	float scale = inversesqrt(partial[0] / float(params.n) + params.eps);
+	for (uint i = tid; i < params.n; i += 256u) {
+		float v = x[base + i];
+		if (params.has_residual != 0u) {
+			v += residual[base + i];
+		}
+		if (params.write_residual != 0u) {
+			x[base + i] = v;
+		}
+		y[base + i] = v * scale * weight[i];
+	}
+}

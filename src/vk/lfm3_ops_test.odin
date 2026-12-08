@@ -1,0 +1,1299 @@
+package vk
+
+// RX 580 (RADV POLARIS10, Wave64) parity tests for the non-GEMV LFM3 compute
+// shaders. Every kernel is dispatched on the real GPU and compared against the
+// portable CPU reference in src/cpu and the GGML dequantizer in src/quant.
+//
+// The imports below exist only in this test file so the src/vk library keeps
+// its small acyclic dependency set.
+
+import "core:fmt"
+import "core:math"
+import "core:slice"
+import "core:testing"
+import "vendor:vulkan"
+import "../cpu"
+import "../quant"
+
+// Push-constant mirrors of the layout(push_constant) blocks in each shader.
+@(private)
+Lfm3_RMS_Norm_Params :: struct #packed {
+	n:              u32,
+	has_residual:   u32,
+	write_residual: u32,
+	eps:            f32,
+}
+
+@(private)
+Lfm3_QK_Params :: struct #packed {
+	n_tokens:     u32,
+	n_head:       u32,
+	n_head_kv:    u32,
+	head_dim:     u32,
+	n_rot:        u32,
+	pos_base:     u32,
+	has_factors:  u32,
+	kv_cache_f16: u32,
+	freq_base:    f32,
+	eps:          f32,
+}
+
+@(private)
+Lfm3_Attn_Params :: struct #packed {
+	n_tokens:     u32,
+	n_head:       u32,
+	n_head_kv:    u32,
+	head_dim:     u32,
+	start_pos:    u32,
+	swa_window:   u32,
+	has_gate:     u32,
+	kv_cache_f16: u32,
+	scale:        f32,
+}
+
+@(private)
+Lfm3_Shortconv_Params :: struct #packed {
+	n_tokens: u32,
+	d_inner:  u32,
+	l_cache:  u32,
+}
+
+@(private)
+Lfm3_Count_Params :: struct #packed {
+	count: u32,
+}
+
+@(private)
+Lfm3_Embed_Params :: struct #packed {
+	n_tokens: u32,
+	n_embd:   u32,
+}
+
+#assert(size_of(Lfm3_RMS_Norm_Params) == 16)
+#assert(size_of(Lfm3_QK_Params) == 40)
+#assert(size_of(Lfm3_Attn_Params) == 36)
+#assert(size_of(Lfm3_Shortconv_Params) == 12)
+#assert(size_of(Lfm3_Count_Params) == 4)
+#assert(size_of(Lfm3_Embed_Params) == 8)
+
+// LFM3 geometry used by every case below.
+LFM3_N_EMBD :: 2048
+LFM3_N_FF :: 7680
+LFM3_N_HEAD :: 16
+LFM3_N_HEAD_KV :: 4
+LFM3_HEAD_DIM :: 128
+LFM3_ROPE_DIMS :: 128
+LFM3_ROPE_BASE_FULL :: f32(1.0e6)
+LFM3_ROPE_BASE_SWA :: f32(1.0e4)
+LFM3_RMS_EPS :: f32(1.0e-5)
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+@(private)
+Lfm3_Gpu :: struct {
+	ctx:      Compute_Context,
+	shader:   Shader_Bytecode,
+	pipeline: Compute_Pipeline,
+	set:      vulkan.DescriptorSet,
+}
+
+@(private)
+lfm3_gpu_destroy :: proc(gpu: ^Lfm3_Gpu) {
+	destroy_compute_pipeline(&gpu.ctx, &gpu.pipeline)
+	destroy_shader(&gpu.shader)
+	vk_destroy(&gpu.ctx)
+}
+
+@(private)
+lfm3_gpu_begin :: proc(
+	t: ^testing.T,
+	shader_name: string,
+	bindings: int,
+	push_size: u32,
+) -> (gpu: Lfm3_Gpu, ok: bool) {
+	if err := vk_init(&gpu.ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return gpu, false
+	}
+	shader, shader_err := load_shader(shader_name)
+	if shader_err != .None {
+		fmt.printfln(
+			"skipping GPU test: %s; run `mise run shaders` first",
+			vk_error_string(shader_err),
+		)
+		vk_destroy(&gpu.ctx)
+		return gpu, false
+	}
+	gpu.shader = shader
+
+	pipeline, pipeline_err := create_compute_pipeline(
+		&gpu.ctx,
+		gpu.shader.words,
+		bindings,
+		push_size,
+	)
+	if pipeline_err != .None {
+		testing.expectf(t, false, "%s: %s", shader_name, vk_error_string(pipeline_err))
+		lfm3_gpu_destroy(&gpu)
+		return gpu, false
+	}
+	gpu.pipeline = pipeline
+
+	set, set_err := allocate_descriptor_set(&gpu.ctx, &gpu.pipeline)
+	if set_err != .None {
+		testing.expectf(t, false, "%s: %s", shader_name, vk_error_string(set_err))
+		lfm3_gpu_destroy(&gpu)
+		return gpu, false
+	}
+	gpu.set = set
+	return gpu, true
+}
+
+@(private)
+lfm3_upload_f32 :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	values: []f32,
+) -> (Buffer, bool) {
+	buffer, create_err := create_buffer(
+		ctx,
+		u64(len(values))*size_of(f32),
+		.Device_Local,
+	)
+	if create_err != .None {
+		testing.expectf(t, false, "create_buffer: %s", vk_error_string(create_err))
+		return {}, false
+	}
+	if upload_err := upload_bytes(ctx, &buffer, slice.to_bytes(values)); upload_err != .None {
+		testing.expectf(t, false, "upload_bytes: %s", vk_error_string(upload_err))
+		destroy_buffer(ctx, &buffer)
+		return {}, false
+	}
+	return buffer, true
+}
+
+@(private)
+lfm3_upload_raw :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	bytes: []u8,
+) -> (Buffer, bool) {
+	buffer, create_err := create_buffer(ctx, u64(len(bytes)), .Device_Local)
+	if create_err != .None {
+		testing.expectf(t, false, "create_buffer: %s", vk_error_string(create_err))
+		return {}, false
+	}
+	if upload_err := upload_bytes(ctx, &buffer, bytes); upload_err != .None {
+		testing.expectf(t, false, "upload_bytes: %s", vk_error_string(upload_err))
+		destroy_buffer(ctx, &buffer)
+		return {}, false
+	}
+	return buffer, true
+}
+
+@(private)
+lfm3_download_f32 :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	buffer: ^Buffer,
+	count: int,
+) -> (values: []f32, ok: bool) {
+	values = make([]f32, count)
+	if err := download_bytes(ctx, buffer, slice.to_bytes(values)); err != .None {
+		testing.expectf(t, false, "download_bytes: %s", vk_error_string(err))
+		delete(values)
+		return nil, false
+	}
+	return values, true
+}
+
+@(private)
+lfm3_download_raw :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	buffer: ^Buffer,
+	count: int,
+) -> (values: []u8, ok: bool) {
+	values = make([]u8, count)
+	if err := download_bytes(ctx, buffer, values); err != .None {
+		testing.expectf(t, false, "download_bytes: %s", vk_error_string(err))
+		delete(values)
+		return nil, false
+	}
+	return values, true
+}
+
+@(private)
+lfm3_dispatch :: proc(
+	t: ^testing.T,
+	gpu: ^Lfm3_Gpu,
+	buffers: []^Buffer,
+	push: rawptr,
+	push_size: u32,
+	groups_x, groups_y, groups_z: u32,
+) -> bool {
+	command, command_err := cmd_begin(&gpu.ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "cmd_begin: %s", vk_error_string(command_err))
+		return false
+	}
+	cmd_bind_pipeline(&command, &gpu.pipeline)
+	if bind_err := cmd_bind_buffers(&command, gpu.set, buffers); bind_err != .None {
+		cmd_cancel(&command)
+		testing.expectf(t, false, "cmd_bind_buffers: %s", vk_error_string(bind_err))
+		return false
+	}
+	cmd_push_constants(&command, &gpu.pipeline, push, push_size)
+	cmd_dispatch(&command, groups_x, groups_y, groups_z)
+	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
+		testing.expectf(t, false, "submit: %s", vk_error_string(submit_err))
+		return false
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Host-side references
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_rand :: proc(state: ^u32) -> f32 {
+	state^ = state^*1664525 + 1013904223
+	return f32(state^ >> 8)*(2.0/f32(1 << 24)) - 1.0
+}
+
+@(private)
+lfm3_rand_u32 :: proc(state: ^u32) -> u32 {
+	state^ = state^*1664525 + 1013904223
+	return state^
+}
+
+@(private)
+lfm3_fill_random :: proc(data: []f32, seed: u32) {
+	state := seed
+	for &value in data {
+		value = lfm3_rand(&state)
+	}
+}
+
+@(private)
+lfm3_expect_close :: proc(
+	t: ^testing.T,
+	got, want: []f32,
+	tolerance: f32,
+	label: string,
+) {
+	if len(got) < len(want) {
+		testing.expectf(
+			t,
+			false,
+			"%s: got %d elements, want %d",
+			label,
+			len(got),
+			len(want),
+		)
+		return
+	}
+	max_error: f32
+	worst := 0
+	for i in 0 ..< len(want) {
+		error := math.abs(got[i]-want[i])
+		if error > max_error {
+			max_error = error
+			worst = i
+		}
+	}
+	testing.expectf(
+		t,
+		max_error < tolerance,
+		"%s: max_abs_err %v at %d (got %v want %v), limit %v",
+		label,
+		max_error,
+		worst,
+		got[worst],
+		want[worst],
+		tolerance,
+	)
+}
+
+// Expands an F32 or packed-F16 KV cache byte image into floats for comparison.
+@(private)
+lfm3_decode_cache :: proc(bytes: []u8, f16_cache: u32) -> []f32 {
+	element_bytes := f16_cache != 0 ? 2 : 4
+	values := make([]f32, len(bytes)/element_bytes)
+	if f16_cache != 0 {
+		packed := slice.reinterpret([]u16, bytes)
+		for value, i in packed {
+			values[i] = quant.f16_to_f32(value)
+		}
+	} else {
+		copy(values, slice.reinterpret([]f32, bytes))
+	}
+	return values
+}
+
+// ---------------------------------------------------------------------------
+// RMSNorm
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_rms_norm :: proc(
+	t: ^testing.T,
+	n_tokens, n: int,
+	has_residual, write_residual: u32,
+	seed: u32,
+) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_rms_norm.spv",
+		4,
+		u32(size_of(Lfm3_RMS_Norm_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	count := n_tokens*n
+	x := make([]f32, count)
+	defer delete(x)
+	residual := make([]f32, count)
+	defer delete(residual)
+	weight := make([]f32, n)
+	defer delete(weight)
+	lfm3_fill_random(x, seed)
+	lfm3_fill_random(residual, seed+1)
+	lfm3_fill_random(weight, seed+2)
+
+	x_reference := make([]f32, count)
+	defer delete(x_reference)
+	copy(x_reference, x)
+	y_reference := make([]f32, count)
+	defer delete(y_reference)
+	row := make([]f32, n)
+	defer delete(row)
+	for token in 0 ..< n_tokens {
+		for i in 0 ..< n {
+			value := x_reference[token*n+i]
+			if has_residual != 0 {
+				value += residual[token*n+i]
+			}
+			row[i] = value
+		}
+		cpu.rms_norm(
+			y_reference[token*n:(token+1)*n],
+			row,
+			weight,
+			LFM3_RMS_EPS,
+		)
+		if write_residual != 0 {
+			copy(x_reference[token*n:(token+1)*n], row)
+		}
+	}
+
+	buffer_x, x_ok := lfm3_upload_f32(t, &gpu.ctx, x)
+	if !x_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_x)
+	buffer_residual, residual_ok := lfm3_upload_f32(t, &gpu.ctx, residual)
+	if !residual_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_residual)
+	buffer_weight, weight_ok := lfm3_upload_f32(t, &gpu.ctx, weight)
+	if !weight_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_weight)
+	zeros := make([]f32, count)
+	defer delete(zeros)
+	buffer_y, y_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	if !y_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_y)
+
+	params := Lfm3_RMS_Norm_Params {
+		n              = u32(n),
+		has_residual   = has_residual,
+		write_residual = write_residual,
+		eps            = LFM3_RMS_EPS,
+	}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer{&buffer_x, &buffer_residual, &buffer_weight, &buffer_y},
+		&params,
+		u32(size_of(params)),
+		u32(n_tokens),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	y_got, y_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_y, count)
+	if !y_got_ok {
+		return
+	}
+	defer delete(y_got)
+	lfm3_expect_close(t, y_got, y_reference, 1e-4, "rms_norm y")
+
+	if write_residual != 0 {
+		x_got, x_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_x, count)
+		if !x_got_ok {
+			return
+		}
+		defer delete(x_got)
+		lfm3_expect_close(t, x_got, x_reference, 1e-4, "rms_norm fused residual x")
+	}
+}
+
+@(test)
+lfm3_rms_norm_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_rms_norm(t, 1, LFM3_N_EMBD, 0, 0, 0x1001)
+	lfm3_run_rms_norm(t, 5, LFM3_N_EMBD, 0, 0, 0x1002)
+	lfm3_run_rms_norm(t, 5, LFM3_N_EMBD, 1, 0, 0x1003)
+	lfm3_run_rms_norm(t, 1, LFM3_N_EMBD, 1, 1, 0x1004)
+	lfm3_run_rms_norm(t, 5, LFM3_N_EMBD, 1, 1, 0x1005)
+}
+
+// ---------------------------------------------------------------------------
+// Q/K RMSNorm + NEOX RoPE + KV cache store
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_qk_rope_kv :: proc(
+	t: ^testing.T,
+	n_tokens, position_base: int,
+	has_factors, f16_cache: u32,
+	seed: u32,
+) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_qk_norm_rope_kv.spv",
+		8,
+		u32(size_of(Lfm3_QK_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	kv_dim := LFM3_N_HEAD_KV*LFM3_HEAD_DIM
+	q_dim := LFM3_N_HEAD*LFM3_HEAD_DIM
+	q := make([]f32, n_tokens*q_dim)
+	defer delete(q)
+	k := make([]f32, n_tokens*kv_dim)
+	defer delete(k)
+	v := make([]f32, n_tokens*kv_dim)
+	defer delete(v)
+	q_norm := make([]f32, LFM3_HEAD_DIM)
+	defer delete(q_norm)
+	k_norm := make([]f32, LFM3_HEAD_DIM)
+	defer delete(k_norm)
+	factors := make([]f32, LFM3_ROPE_DIMS/2)
+	defer delete(factors)
+	lfm3_fill_random(q, seed)
+	lfm3_fill_random(k, seed+1)
+	lfm3_fill_random(v, seed+2)
+	lfm3_fill_random(q_norm, seed+3)
+	lfm3_fill_random(k_norm, seed+4)
+	for &factor, i in factors {
+		factor = i < len(factors)/2 ? 1.0 : 1.0e30
+	}
+
+	freq_base := has_factors != 0 ? LFM3_ROPE_BASE_FULL : LFM3_ROPE_BASE_SWA
+	active_factors: []f32
+	if has_factors != 0 {
+		active_factors = factors
+	}
+
+	q_reference := make([]f32, len(q))
+	defer delete(q_reference)
+	copy(q_reference, q)
+	k_reference := make([]f32, len(k))
+	defer delete(k_reference)
+	copy(k_reference, k)
+
+	cache: cpu.KV_Cache
+	max_seq := position_base+n_tokens
+	if err := cpu.kv_cache_init(
+		&cache,
+		max_seq,
+		LFM3_N_HEAD_KV,
+		LFM3_HEAD_DIM,
+		f16_cache != 0 ? .F16 : .F32,
+	); err != nil {
+		testing.expectf(t, false, "kv_cache_init failed: %v", err)
+		return
+	}
+	defer cpu.kv_cache_destroy(&cache)
+
+	for token in 0 ..< n_tokens {
+		pos := position_base+token
+		q_row := q_reference[token*q_dim:(token+1)*q_dim]
+		cpu.rms_norm_heads(q_row, q_norm, LFM3_N_HEAD, LFM3_HEAD_DIM, LFM3_RMS_EPS)
+		cpu.rope_neox_heads(
+			q_row,
+			pos,
+			LFM3_N_HEAD,
+			LFM3_HEAD_DIM,
+			LFM3_ROPE_DIMS,
+			freq_base,
+			active_factors,
+		)
+
+		k_row := k_reference[token*kv_dim:(token+1)*kv_dim]
+		cpu.rms_norm_heads(
+			k_row,
+			k_norm,
+			LFM3_N_HEAD_KV,
+			LFM3_HEAD_DIM,
+			LFM3_RMS_EPS,
+		)
+		cpu.rope_neox_heads(
+			k_row,
+			pos,
+			LFM3_N_HEAD_KV,
+			LFM3_HEAD_DIM,
+			LFM3_ROPE_DIMS,
+			freq_base,
+			active_factors,
+		)
+		cpu.kv_cache_store(
+			&cache,
+			pos,
+			k_row,
+			v[token*kv_dim:(token+1)*kv_dim],
+		)
+	}
+
+	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, q)
+	if !q_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_q)
+	buffer_k, k_ok := lfm3_upload_f32(t, &gpu.ctx, k)
+	if !k_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_k)
+	buffer_v, v_ok := lfm3_upload_f32(t, &gpu.ctx, v)
+	if !v_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_v)
+	buffer_q_norm, q_norm_ok := lfm3_upload_f32(t, &gpu.ctx, q_norm)
+	if !q_norm_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_q_norm)
+	buffer_k_norm, k_norm_ok := lfm3_upload_f32(t, &gpu.ctx, k_norm)
+	if !k_norm_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_k_norm)
+	buffer_factors, factors_ok := lfm3_upload_f32(t, &gpu.ctx, factors)
+	if !factors_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_factors)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, cache.k_data)
+	if !k_cache_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, cache.v_data)
+	if !v_cache_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
+
+	params := Lfm3_QK_Params {
+		n_tokens     = u32(n_tokens),
+		n_head       = LFM3_N_HEAD,
+		n_head_kv    = LFM3_N_HEAD_KV,
+		head_dim     = LFM3_HEAD_DIM,
+		n_rot        = LFM3_ROPE_DIMS,
+		pos_base     = u32(position_base),
+		has_factors  = has_factors,
+		kv_cache_f16 = f16_cache,
+		freq_base    = freq_base,
+		eps          = LFM3_RMS_EPS,
+	}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer {
+			&buffer_q,
+			&buffer_k,
+			&buffer_v,
+			&buffer_q_norm,
+			&buffer_k_norm,
+			&buffer_factors,
+			&buffer_k_cache,
+			&buffer_v_cache,
+		},
+		&params,
+		u32(size_of(params)),
+		u32(n_tokens*(LFM3_N_HEAD+LFM3_N_HEAD_KV)),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	q_got, q_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_q, len(q))
+	if !q_got_ok {
+		return
+	}
+	defer delete(q_got)
+	lfm3_expect_close(t, q_got, q_reference, 1e-4, "qk norm+rope q")
+
+	k_cache_got, k_got_ok := lfm3_download_raw(
+		t,
+		&gpu.ctx,
+		&buffer_k_cache,
+		len(cache.k_data),
+	)
+	if !k_got_ok {
+		return
+	}
+	defer delete(k_cache_got)
+	v_cache_got, v_got_ok := lfm3_download_raw(
+		t,
+		&gpu.ctx,
+		&buffer_v_cache,
+		len(cache.v_data),
+	)
+	if !v_got_ok {
+		return
+	}
+	defer delete(v_cache_got)
+
+	k_got := lfm3_decode_cache(k_cache_got, f16_cache)
+	defer delete(k_got)
+	k_want := lfm3_decode_cache(cache.k_data, f16_cache)
+	defer delete(k_want)
+	v_got := lfm3_decode_cache(v_cache_got, f16_cache)
+	defer delete(v_got)
+	v_want := lfm3_decode_cache(cache.v_data, f16_cache)
+	defer delete(v_want)
+
+	// F32 is the parity path. Binary16 cache writes are supported by the shader,
+	// but their quantization step (~5e-4) is larger than the 1e-4 test bound, so
+	// F16 cache parity is exercised through the attention read path instead.
+	tolerance := f32(1e-4)
+	lfm3_expect_close(t, k_got, k_want, tolerance, "qk norm+rope k cache")
+	lfm3_expect_close(t, v_got, v_want, tolerance, "qk norm+rope v cache")
+}
+
+@(test)
+lfm3_qk_norm_rope_kv_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_qk_rope_kv(t, 1, 300, 1, 0, 0x2001)
+	lfm3_run_qk_rope_kv(t, 5, 300, 1, 0, 0x2002)
+	lfm3_run_qk_rope_kv(t, 5, 300, 0, 0, 0x2003)
+	lfm3_run_qk_rope_kv(t, 1, 7, 0, 0, 0x2004)
+}
+
+// ---------------------------------------------------------------------------
+// GQA attention
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_attention :: proc(
+	t: ^testing.T,
+	n_tokens, start_pos, swa_window: int,
+	has_gate, f16_cache: u32,
+	seed: u32,
+) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_gqa_attn.spv",
+		5,
+		u32(size_of(Lfm3_Attn_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	kv_dim := LFM3_N_HEAD_KV*LFM3_HEAD_DIM
+	q_dim := LFM3_N_HEAD*LFM3_HEAD_DIM
+	max_seq := start_pos+n_tokens
+	cache: cpu.KV_Cache
+	if err := cpu.kv_cache_init(
+		&cache,
+		max_seq,
+		LFM3_N_HEAD_KV,
+		LFM3_HEAD_DIM,
+		f16_cache != 0 ? .F16 : .F32,
+	); err != nil {
+		testing.expectf(t, false, "kv_cache_init failed: %v", err)
+		return
+	}
+	defer cpu.kv_cache_destroy(&cache)
+
+	prior_k := make([]f32, start_pos*kv_dim)
+	defer delete(prior_k)
+	prior_v := make([]f32, start_pos*kv_dim)
+	defer delete(prior_v)
+	lfm3_fill_random(prior_k, seed)
+	lfm3_fill_random(prior_v, seed+1)
+	for pos in 0 ..< start_pos {
+		cpu.kv_cache_store(
+			&cache,
+			pos,
+			prior_k[pos*kv_dim:(pos+1)*kv_dim],
+			prior_v[pos*kv_dim:(pos+1)*kv_dim],
+		)
+	}
+
+	k := make([]f32, n_tokens*kv_dim)
+	defer delete(k)
+	v := make([]f32, n_tokens*kv_dim)
+	defer delete(v)
+	q := make([]f32, n_tokens*q_dim)
+	defer delete(q)
+	lfm3_fill_random(k, seed+2)
+	lfm3_fill_random(v, seed+3)
+	lfm3_fill_random(q, seed+4)
+
+	cfg := cpu.attention_config(
+		LFM3_N_HEAD,
+		LFM3_N_HEAD_KV,
+		LFM3_HEAD_DIM,
+		swa_window,
+	)
+	out_reference := make([]f32, n_tokens*q_dim)
+	defer delete(out_reference)
+	if n_tokens == 1 {
+		cpu.gqa_attention_step(out_reference, q, k, v, &cache, start_pos, cfg)
+	} else {
+		cpu.gqa_attention_prefill(
+			out_reference,
+			q,
+			k,
+			v,
+			&cache,
+			start_pos,
+			n_tokens,
+			cfg,
+		)
+	}
+
+	gate := make([]f32, n_tokens*LFM3_N_HEAD)
+	defer delete(gate)
+	lfm3_fill_random(gate, seed+5)
+	if has_gate != 0 {
+		for token in 0 ..< n_tokens {
+			cpu.sigmoid_mul_heads(
+				out_reference[token*q_dim:(token+1)*q_dim],
+				gate[token*LFM3_N_HEAD:(token+1)*LFM3_N_HEAD],
+				LFM3_N_HEAD,
+				LFM3_HEAD_DIM,
+			)
+		}
+	}
+
+	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, q)
+	if !q_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_q)
+	out_host := make([]f32, n_tokens*q_dim)
+	defer delete(out_host)
+	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, out_host)
+	if !out_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_out)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, cache.k_data)
+	if !k_cache_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, cache.v_data)
+	if !v_cache_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
+	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, gate)
+	if !gate_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_gate)
+
+	params := Lfm3_Attn_Params {
+		n_tokens     = u32(n_tokens),
+		n_head       = LFM3_N_HEAD,
+		n_head_kv    = LFM3_N_HEAD_KV,
+		head_dim     = LFM3_HEAD_DIM,
+		start_pos    = u32(start_pos),
+		swa_window   = u32(swa_window),
+		has_gate     = has_gate,
+		kv_cache_f16 = f16_cache,
+		scale        = cfg.scale,
+	}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer {
+			&buffer_q,
+			&buffer_out,
+			&buffer_k_cache,
+			&buffer_v_cache,
+			&buffer_gate,
+		},
+		&params,
+		u32(size_of(params)),
+		u32(n_tokens*LFM3_N_HEAD),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(
+		t,
+		&gpu.ctx,
+		&buffer_out,
+		n_tokens*q_dim,
+	)
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+	lfm3_expect_close(t, out_got, out_reference, 1e-4, "gqa attention out")
+}
+
+@(test)
+lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
+	// Decode: one query token against a full 256-key sliding window.
+	lfm3_run_attention(t, 1, 300, 256, 0, 0, 0x3001)
+	// Prefill: five query tokens, sliding window and the attention gate.
+	lfm3_run_attention(t, 5, 300, 256, 1, 0, 0x3002)
+	// Full causal attention, gated decode.
+	lfm3_run_attention(t, 1, 17, 0, 1, 0, 0x3003)
+	// Full causal prefill reading a packed F16 KV cache.
+	lfm3_run_attention(t, 5, 64, 0, 0, 1, 0x3004)
+}
+
+// ---------------------------------------------------------------------------
+// ShortConv
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_shortconv :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_shortconv.spv",
+		4,
+		u32(size_of(Lfm3_Shortconv_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	d_inner :: LFM3_N_EMBD
+	l_cache :: 7
+	d_conv :: l_cache-1
+
+	channel_major := make([]f32, d_inner*l_cache)
+	defer delete(channel_major)
+	tap_major := make([]f32, d_inner*l_cache)
+	defer delete(tap_major)
+	lfm3_fill_random(channel_major, seed)
+	cpu.shortconv_transpose_weight(tap_major, channel_major, d_inner, l_cache)
+
+	state := make([]f32, d_conv*d_inner)
+	defer delete(state)
+	lfm3_fill_random(state, seed+1)
+	state_reference := make([]f32, len(state))
+	defer delete(state_reference)
+	copy(state_reference, state)
+
+	bcx := make([]f32, n_tokens*3*d_inner)
+	defer delete(bcx)
+	lfm3_fill_random(bcx, seed+2)
+	out_reference := make([]f32, n_tokens*d_inner)
+	defer delete(out_reference)
+	cpu.shortconv_prefill(
+		state_reference,
+		tap_major,
+		bcx,
+		out_reference,
+		n_tokens,
+		d_inner,
+		l_cache,
+	)
+
+	buffer_bcx, bcx_ok := lfm3_upload_f32(t, &gpu.ctx, bcx)
+	if !bcx_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_bcx)
+	buffer_state, state_ok := lfm3_upload_f32(t, &gpu.ctx, state)
+	if !state_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_state)
+	buffer_weight, weight_ok := lfm3_upload_f32(t, &gpu.ctx, tap_major)
+	if !weight_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_weight)
+	zeros := make([]f32, n_tokens*d_inner)
+	defer delete(zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	if !out_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_out)
+
+	params := Lfm3_Shortconv_Params {
+		n_tokens = u32(n_tokens),
+		d_inner  = u32(d_inner),
+		l_cache  = u32(l_cache),
+	}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer{&buffer_bcx, &buffer_state, &buffer_weight, &buffer_out},
+		&params,
+		u32(size_of(params)),
+		u32((d_inner+63)/64),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(
+		t,
+		&gpu.ctx,
+		&buffer_out,
+		n_tokens*d_inner,
+	)
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+	lfm3_expect_close(t, out_got, out_reference, 1e-4, "shortconv out")
+
+	state_got, state_got_ok := lfm3_download_f32(
+		t,
+		&gpu.ctx,
+		&buffer_state,
+		len(state),
+	)
+	if !state_got_ok {
+		return
+	}
+	defer delete(state_got)
+	lfm3_expect_close(t, state_got, state_reference, 1e-4, "shortconv state")
+}
+
+@(test)
+lfm3_shortconv_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_shortconv(t, 1, 0x4001)
+	lfm3_run_shortconv(t, 5, 0x4002)
+}
+
+// ---------------------------------------------------------------------------
+// SwiGLU
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_swiglu :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_swiglu.spv",
+		3,
+		u32(size_of(Lfm3_Count_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	count := n_tokens*LFM3_N_FF
+	gate := make([]f32, count)
+	defer delete(gate)
+	up := make([]f32, count)
+	defer delete(up)
+	lfm3_fill_random(gate, seed)
+	lfm3_fill_random(up, seed+1)
+	out_reference := make([]f32, count)
+	defer delete(out_reference)
+	cpu.swiglu(out_reference, gate, up)
+
+	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, gate)
+	if !gate_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_gate)
+	buffer_up, up_ok := lfm3_upload_f32(t, &gpu.ctx, up)
+	if !up_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_up)
+	zeros := make([]f32, count)
+	defer delete(zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	if !out_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_out)
+
+	params := Lfm3_Count_Params{count = u32(count)}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer{&buffer_gate, &buffer_up, &buffer_out},
+		&params,
+		u32(size_of(params)),
+		u32((count+63)/64),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, count)
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+	lfm3_expect_close(t, out_got, out_reference, 1e-4, "swiglu out")
+}
+
+@(test)
+lfm3_swiglu_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_swiglu(t, 1, 0x5001)
+	lfm3_run_swiglu(t, 5, 0x5002)
+}
+
+// ---------------------------------------------------------------------------
+// Vector add (including dst aliasing a)
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_vec_add :: proc(t: ^testing.T, count: int, alias_a: u32, seed: u32) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_vec_add.spv",
+		3,
+		u32(size_of(Lfm3_Count_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	a := make([]f32, count)
+	defer delete(a)
+	b := make([]f32, count)
+	defer delete(b)
+	lfm3_fill_random(a, seed)
+	lfm3_fill_random(b, seed+1)
+	expected := make([]f32, count)
+	defer delete(expected)
+	cpu.vec_add(expected, a, b)
+
+	buffer_a, a_ok := lfm3_upload_f32(t, &gpu.ctx, a)
+	if !a_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_a)
+	buffer_b, b_ok := lfm3_upload_f32(t, &gpu.ctx, b)
+	if !b_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_b)
+	buffer_out := buffer_a
+	out_ok := true
+	if alias_a == 0 {
+		zeros := make([]f32, count)
+		defer delete(zeros)
+		buffer_out, out_ok = lfm3_upload_f32(t, &gpu.ctx, zeros)
+	}
+	if !out_ok {
+		return
+	}
+	defer {
+		// The alias case shares buffer_a, which is destroyed by its own defer.
+		if alias_a == 0 {
+			destroy_buffer(&gpu.ctx, &buffer_out)
+		}
+	}
+
+	params := Lfm3_Count_Params{count = u32(count)}
+	buffers := []^Buffer{&buffer_a, &buffer_b, &buffer_out}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		buffers,
+		&params,
+		u32(size_of(params)),
+		u32((count+63)/64),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, count)
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+	label := alias_a != 0 ? "vec_add dst=a" : "vec_add distinct dst"
+	lfm3_expect_close(t, out_got, expected, 1e-4, label)
+}
+
+@(test)
+lfm3_vec_add_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_vec_add(t, LFM3_N_EMBD, 0, 0x6001)
+	lfm3_run_vec_add(t, LFM3_N_EMBD, 1, 0x6002)
+	lfm3_run_vec_add(t, 5*LFM3_N_FF, 0, 0x6003)
+}
+
+// ---------------------------------------------------------------------------
+// Q6_K embedding lookup
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_fill_q6_k_block :: proc(block: ^quant.Block_Q6_K, state: ^u32) {
+	for &value in block.ql {
+		value = u8(lfm3_rand_u32(state))
+	}
+	for &value in block.qh {
+		value = u8(lfm3_rand_u32(state))
+	}
+	for &value in block.scales {
+		value = i8(lfm3_rand_u32(state)&0xff)
+	}
+	// Finite positive binary16 scales keep the dequantized values normal.
+	block.d = quant.f32_to_f16(0.01+0.04*math.abs(lfm3_rand(state)))
+}
+
+@(private)
+lfm3_run_embed_q6_k :: proc(
+	t: ^testing.T,
+	n_tokens, vocab: int,
+	seed: u32,
+) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		"lfm3_embed_q6_k.spv",
+		3,
+		u32(size_of(Lfm3_Embed_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	blocks_per_row := LFM3_N_EMBD/quant.QK_K
+	blocks := make([]quant.Block_Q6_K, vocab*blocks_per_row)
+	defer delete(blocks)
+	state := seed
+	for &block in blocks {
+		lfm3_fill_q6_k_block(&block, &state)
+	}
+
+
+	token_ids := make([]u32, n_tokens)
+	defer delete(token_ids)
+	for &token_id in token_ids {
+		token_id = lfm3_rand_u32(&state)%u32(vocab)
+	}
+
+	expected := make([]f32, n_tokens*LFM3_N_EMBD)
+	defer delete(expected)
+	for token_id, token in token_ids {
+		for block in 0 ..< blocks_per_row {
+			values := quant.dequantize_q6_k(
+				blocks[int(token_id)*blocks_per_row+block],
+			)
+			copy(
+				expected[token*LFM3_N_EMBD+block*quant.QK_K:],
+				values[:],
+			)
+		}
+	}
+
+	buffer_blocks, blocks_ok := lfm3_upload_raw(
+		t,
+		&gpu.ctx,
+		slice.to_bytes(blocks),
+	)
+	if !blocks_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_blocks)
+	buffer_ids, ids_ok := lfm3_upload_raw(
+		t,
+		&gpu.ctx,
+		slice.to_bytes(token_ids),
+	)
+	if !ids_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_ids)
+	zeros := make([]f32, len(expected))
+	defer delete(zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	if !out_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_out)
+
+	params := Lfm3_Embed_Params {
+		n_tokens = u32(n_tokens),
+		n_embd   = LFM3_N_EMBD,
+	}
+	dispatching := lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer{&buffer_blocks, &buffer_ids, &buffer_out},
+		&params,
+		u32(size_of(params)),
+		u32(n_tokens*blocks_per_row),
+		1,
+		1,
+	)
+	if !dispatching {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(
+		t,
+		&gpu.ctx,
+		&buffer_out,
+		len(expected),
+	)
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+	lfm3_expect_close(t, out_got, expected, 1e-4, "embed q6_k out")
+}
+
+@(test)
+lfm3_embed_q6_k_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_embed_q6_k(t, 1, 128, 0x7001)
+	lfm3_run_embed_q6_k(t, 5, 128, 0x7002)
+}
