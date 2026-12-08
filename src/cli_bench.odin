@@ -57,7 +57,7 @@ command_perplexity :: proc(args: []string) {
 	}
 	defer delete(ids)
 
-	vocab := session.weights.cfg.vocab_size
+	vocab := session_vocab_size(session)
 	context_only := ctx/2
 	evaluated := ctx - context_only - 1
 	if evaluated <= 0 {
@@ -159,7 +159,7 @@ command_bench :: proc(args: []string) {
 		}
 	}
 
-	vocab := session.weights.cfg.vocab_size
+	vocab := session_vocab_size(session)
 	prompt := make([]i32, prompt_tokens)
 	defer delete(prompt)
 	for index in 0 ..< prompt_tokens {

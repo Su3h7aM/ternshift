@@ -263,7 +263,7 @@ command_run :: proc(args: []string) {
 		fail(fmt.tprintf("the prompt needs %d positions but --ctx is %d", len(prompt_ids), ctx))
 	}
 
-	sampler, sampler_err := model.sampler_init(params, session.weights.cfg.vocab_size)
+	sampler, sampler_err := model.sampler_init(params, session_vocab_size(session))
 	if sampler_err != .None {
 		fail("cannot allocate the sampler")
 	}
