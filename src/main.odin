@@ -74,7 +74,7 @@ usage:
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--profile-vk]
+      [--profile-vk] [--chat [--system <text>]]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--threads N] [--device auto] [--profile balanced] [--profile-vk]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
@@ -105,6 +105,10 @@ options:
   quant-bench needs no model file: it synthesizes every weight format in
       memory and prints a per-device table plus a quant recipe for this
       machine. --json emits the same measurements as JSON.
+  --chat wraps --prompt as one ChatML user turn and opens the assistant turn;
+      --system <text> adds a system turn before it. Generation stops at
+      <|im_end|> or EOS. The template is hardcoded: one turn, no history, no
+      Jinja, and no control over Qwen4 thinking blocks.
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
@@ -114,7 +118,7 @@ options:
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true.
-OPTION_FLAGS :: []string{"profile-vk"}
+OPTION_FLAGS :: []string{"profile-vk", "chat"}
 
 // Options is a parsed command line: the positional arguments in order and the
 // named `--key value` pairs. A flag is stored with the value "1".

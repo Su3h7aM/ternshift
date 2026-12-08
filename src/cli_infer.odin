@@ -214,6 +214,8 @@ command_run :: proc(args: []string) {
 			"device",
 			"profile",
 			"profile-vk",
+			"chat",
+			"system",
 		},
 	)
 	defer options_destroy(&options)
@@ -222,6 +224,11 @@ command_run :: proc(args: []string) {
 	prompt := option_string(&options, "prompt", "")
 	if prompt == "" {
 		fail("run needs --prompt")
+	}
+	chat := option_flag(&options, "chat")
+	system := option_string(&options, "system", "")
+	if system != "" && !chat {
+		fail("--system needs --chat")
 	}
 	max_tokens := option_int(&options, "max-tokens", 64)
 	threads := option_int(&options, "threads", 0)
@@ -251,7 +258,22 @@ command_run :: proc(args: []string) {
 	}
 	defer destroy_session(session)
 
-	prompt_ids, encode_err := tokenizer.encode(&session.tokenizer, prompt, true)
+	prompt_text := strings.clone(prompt)
+	if chat {
+		delete(prompt_text)
+		prompt_text = chat_format_prompt(prompt, system)
+	}
+	defer delete(prompt_text)
+
+	// Under --chat the assistant turn ends at <|im_end|>; EOS stops a run in both
+	// modes. The template is ChatML only, so a vocabulary without the delimiter
+	// cannot be driven this way.
+	im_end, has_im_end := session.tokenizer.special_ids[CHAT_IM_END]
+	if chat && !has_im_end {
+		fail("--chat needs the <|im_end|> token in this model's vocabulary")
+	}
+
+	prompt_ids, encode_err := tokenizer.encode(&session.tokenizer, prompt_text, true)
 	if encode_err != .None {
 		fail("cannot tokenize the prompt")
 	}
@@ -293,7 +315,7 @@ command_run :: proc(args: []string) {
 		}
 		generated += 1
 		append(&history, next)
-		if next == session.tokenizer.config.eos_id {
+		if next == session.tokenizer.config.eos_id || (chat && next == im_end) {
 			break
 		}
 		piece, piece_err := tokenizer.decode_token(&session.tokenizer, next)
