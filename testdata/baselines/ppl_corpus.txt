@@ -1,0 +1,127 @@
+The history of computing is a history of abstractions. Each generation of engineers hides
+complexity behind a cleaner interface, and each new interface makes the next layer of
+complexity possible. Transistors replaced vacuum tubes, integrated circuits replaced discrete
+components, operating systems replaced hand-written routines, and high-level languages replaced
+assembly. None of these transitions removed the lower layers; they simply made them optional
+for most people most of the time. The same pattern appears in machine learning, where a
+practitioner can now call a single function and receive a probability distribution over a
+vocabulary of a hundred thousand tokens, without ever thinking about memory layout, floating
+point rounding, or the order of operations inside a matrix multiplication. That convenience is
+real, but it is also a debt. When a model produces a strange answer, the debt comes due, and
+somebody has to walk down through the layers and find out where the abstraction leaked.
+
+Quantization is one of the places where the debt is most visible. A weight matrix that was
+trained in sixteen-bit floating point can be stored in four bits per value, with a small
+correction factor shared by a block of weights. The savings are dramatic: a model that needed
+thirty gigabytes can fit in eight, and a machine that could barely load it can now run it at a
+useful speed. The cost is subtler. Every quantization scheme makes different trade-offs between
+accuracy, throughput, and memory bandwidth, and the differences show up in ways that are hard to
+predict from the specification alone. A block size that works well for one architecture can
+interact badly with another. A format that is fast on one processor family can fall back to a
+slow path on another. Anyone who has compared two builds of the same inference engine knows that
+the numbers in the banner are not the whole story.
+
+Reproducibility is the second place where the debt appears. Two programs can implement the same
+mathematical formula and still disagree in the last few bits, because floating point addition is
+not associative and because parallel reductions combine partial sums in an order that depends on
+the number of threads. Usually this does not matter. Occasionally it matters a great deal,
+because a language model chooses the single most likely token at each step, and a difference of
+one hundredth of a logit can change which token that is. Once the choice changes, every
+subsequent step is conditioned on a different history, and the two outputs diverge completely.
+This is why a careful benchmark fixes the batch size, the thread count, the attention
+implementation, and the sampling parameters, and why it reports the exact command line next to
+every number.
+
+Em português, a mesma lição aparece com outras palavras. Um sistema que parece idêntico quando
+observado de longe pode se comportar de maneira diferente quando examinado de perto. A
+engenharia de software madura não promete que dois caminhos serão sempre iguais; ela promete que
+as diferenças serão compreendidas, documentadas e testadas. Quando um resultado muda entre duas
+execuções, a pergunta útil não é quem está certo, mas qual é a causa da diferença e se essa
+causa foi controlada. Um teste que falha de forma intermitente ensina mais do que um teste que
+passa por acidente, desde que alguém tenha a paciência de investigar.
+
+Consider a small program that computes Fibonacci numbers. The recursive version is elegant and
+almost useless for large inputs, because it recomputes the same values over and over. The
+iterative version keeps two variables and a loop, and it runs in time proportional to the input.
+A memoized version keeps a table and trades memory for speed. Each of these programs is correct
+in the sense that it returns the right answer, and each of them teaches something different
+about the relationship between a specification and an implementation. The recursive version is a
+direct transcription of the definition. The iterative version is a proof that the definition can
+be evaluated with constant space. The memoized version is a reminder that the cost of a
+computation depends on how many distinct subproblems it contains.
+
+Text generation systems inherit all of these concerns and add a few of their own. A tokenizer
+splits text into pieces according to rules that were learned from data, so the same string can
+produce different token sequences for different models, and a byte that looks like a single
+character can be split across two tokens. Unicode makes this worse: an emoji may be one code
+point or a sequence of code points joined by invisible characters, and whitespace may be a normal
+space, a non-breaking space, or a tab. A tokenizer that handles the common cases and fails on the
+rare ones will produce plausible output most of the time, which is exactly the kind of failure
+that is hardest to notice. The only reliable defense is a fixed set of test strings with known
+token identifiers, checked against a reference implementation.
+
+Memory bandwidth is usually the real limit for local inference. Arithmetic is cheap on a modern
+processor; moving data from memory to the execution units is not. This is why a model with a
+small number of active parameters per token can run much faster than a dense model of the same
+total size, and why a mixture of experts architecture is attractive on hardware with modest
+memory. It is also why the position of the weights matters: a tensor that lives in device memory
+does not compete with the operating system page cache, while a tensor that is memory mapped and
+read on demand depends entirely on whether the file is already resident. On a machine with
+thirty-two gigabytes of memory and a model that needs thirty-four, the difference between a warm
+cache and a cold one is the difference between a conversation and a coffee break.
+
+Finally, there is the question of what a benchmark is for. A number without a command is a
+rumor. A number with a command, a version, a device, and a data set is evidence. The goal is not
+to prove that one implementation is faster in general, but to establish a baseline that a future
+change can be measured against, and to record enough context that the measurement can be
+repeated by someone else on a similar machine. That is a modest goal, and it is surprisingly
+hard to reach. Every measurement carries assumptions, and the honest report states them plainly,
+including the ones that turned out to be wrong.
+
+There is a further complication that deserves its own paragraph. Tools that look like black
+boxes are usually collections of smaller tools, and the boundaries between them are where the
+interesting failures live. A command line program reads a file, parses a configuration, builds a
+graph, allocates buffers, loads weights, evaluates a batch, samples a token, and prints a
+result. Each of those steps has a default, and each default was chosen by somebody for reasons
+that made sense at the time. When the defaults of two programs disagree, the disagreement is
+rarely announced. It has to be discovered, usually by accident, usually after an afternoon of
+confused debugging. The remedy is the same as before: pin every default that matters, write it
+down, and compare the intermediate results rather than the final ones.
+
+Intermediate results are the most valuable thing a reference implementation can give you. A
+final answer tells you whether you were right. An intermediate tensor tells you where you went
+wrong. If the embedding lookup matches and the first attention block matches but the second one
+does not, the search space collapses from thousands of lines to dozens. This is why debug tools
+that dump per-layer activations and per-position logits are worth far more than a leaderboard
+score. They turn a debugging session from archaeology into arithmetic. The cost is storage and
+discipline: a single dump of a small model can be a few megabytes, and a dump of a large model
+can be several gigabytes, so the workflow needs a fixed naming scheme, a fixed set of prompts,
+and a checksum for every file.
+
+On the hardware side, the same lesson appears in the difference between nominal and effective
+throughput. A graphics card may advertise hundreds of gigabytes per second, but the achievable
+bandwidth depends on access patterns, on cache behavior, and on whether the driver decides to
+move data at all. A processor may advertise sixteen threads, but the useful number is often
+eight, because the memory system saturates before the cores do. A model may advertise a certain
+number of parameters, but the number that matters for latency is the number that must be read
+for every token. Measuring these things is not glamorous work. It is, however, the work that
+separates a system that behaves predictably from one that merely behaves.
+
+Uma última observação sobre métodos. Um teste que compara apenas a saída final de um programa é
+frágil, porque muitas implementações diferentes podem produzir a mesma saída por motivos
+diferentes. Um teste que compara valores intermediários é mais forte, porque exige que o caminho
+seja o mesmo, não apenas o destino. O equilíbrio prático está em comparar poucos pontos
+intermediários, escolhidos onde o significado é claro, e em comparar a saída final em muitos
+casos. Assim, uma mudança que quebra a estrutura é detectada cedo, e uma mudança que apenas
+altera o arredondamento não gera ruído desnecessário. Esse equilíbrio não é uma regra fixa; ele
+muda com o projeto, com a equipe e com o custo de cada falha.
+
+In the end, the discipline is simple to state and difficult to keep. Write down what you did.
+Use the same inputs every time. Measure the things that can be measured and label the things
+that cannot. Prefer the smallest reproduction that still shows the effect. Keep the reference
+artifacts, because a number without its artifacts is only a memory. And when two results
+disagree, resist the temptation to declare one of them wrong until you have found the exact
+operation where they part ways. That operation is the real answer, and it is usually more
+interesting than the disagreement itself. Keeping this habit costs a little time on every task
+and saves a great deal of time on the tasks that matter, which is the best trade an engineer can
+make.

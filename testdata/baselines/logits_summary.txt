@@ -1,0 +1,63 @@
+Saved-logits reference summary, one row per fixture directory.
+Recorded with llama-debug --save-logits, -fa off, -n 1, -c 512, prompts without a trailing newline.
+root: /home/su3h7am/.cache/ternshift/baselines/logits
+
+=== lfm3_polaris_c1
+  vocab           = 128000
+  prompt_tokens   = 15
+  last_prompt_id  = 22
+  argmax          = 124900  logit 13.0355
+  top1_minus_top2 = 0.7099
+  top5            = [(124900, 13.0355), (480, 12.3256), (229, 12.2608), (469, 12.1463), (342, 12.1172)]
+  logits          = llamacpp-LFM3-1.7B-BR-Polaris-4K.bin
+  ids             = [38513, 519, 20, 12511, 9, 11448, 1304, 107100, 14915, 13086, 854, 41267, 1760, 1434, 22]
+
+=== lfm3_polaris_c2
+  vocab           = 128000
+  prompt_tokens   = 24
+  last_prompt_id  = 17
+  argmax          = 1510  logit 20.8709
+  top1_minus_top2 = 2.9514
+  top5            = [(1510, 20.8709), (229, 17.9195), (64019, 17.0622), (2178, 16.6726), (124900, 16.2257)]
+  logits          = llamacpp-LFM3-1.7B-BR-Polaris-4K.bin
+  ids             = [3162, 8474, 7946, 4673, 360, 1288, 316, 787, 316, 927, 229, 26, 3080, 8474, 7946, 21, 25, 17, 1510, 8474, 7946, 21, 26, 17]
+
+=== lfm3_q4ks_c1
+  vocab           = 128000
+  prompt_tokens   = 15
+  last_prompt_id  = 22
+  argmax          = 480  logit 12.5261
+  top1_minus_top2 = 0.0110
+  top5            = [(480, 12.5261), (124900, 12.5151), (229, 12.3181), (64019, 12.2913), (342, 12.0999)]
+  logits          = llamacpp-LFM3-1.7B-BR-Q4_K_S.bin
+  ids             = [38513, 519, 20, 12511, 9, 11448, 1304, 107100, 14915, 13086, 854, 41267, 1760, 1434, 22]
+
+=== lfm3_q4ks_c2
+  vocab           = 128000
+  prompt_tokens   = 24
+  last_prompt_id  = 17
+  argmax          = 1510  logit 20.5450
+  top1_minus_top2 = 3.4177
+  top5            = [(1510, 20.5450), (229, 17.1273), (64019, 16.6049), (640, 16.5933), (469, 16.4435)]
+  logits          = llamacpp-LFM3-1.7B-BR-Q4_K_S.bin
+  ids             = [3162, 8474, 7946, 4673, 360, 1288, 316, 787, 316, 927, 229, 26, 3080, 8474, 7946, 21, 25, 17, 1510, 8474, 7946, 21, 26, 17]
+
+=== qwen_hybrid_c1
+  vocab           = 248320
+  prompt_tokens   = 13
+  last_prompt_id  = 13
+  argmax          = 271  logit 17.1682
+  top1_minus_top2 = 2.0795
+  top5            = [(271, 17.1682), (198, 15.0887), (357, 13.2036), (458, 12.6353), (471, 12.0202)]
+  logits          = llamacpp-Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.bin
+  ids             = [41304, 1886, 11, 27429, 0, 17467, 2295, 235635, 19820, 945, 68825, 209510, 13]
+
+=== qwen_hybrid_c2
+  vocab           = 248320
+  prompt_tokens   = 25
+  last_prompt_id  = 8
+  argmax          = 271  logit 21.4630
+  top1_minus_top2 = 1.3975
+  top5            = [(271, 21.4630), (1358, 20.0655), (198, 20.0446), (220, 15.3873), (987, 14.8413)]
+  logits          = llamacpp-Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.bin
+  ids             = [727, 15336, 1393, 1590, 198, 262, 460, 307, 413, 307, 361, 220, 17, 745, 15336, 1393, 12, 16, 8, 478, 15336, 1393, 12, 17, 8]

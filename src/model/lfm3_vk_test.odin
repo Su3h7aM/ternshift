@@ -16,6 +16,7 @@ package model
 // The kernels are Wave64 kernels, so every device test skips cleanly when the
 // GPU or the compiled shaders are missing.
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -49,11 +50,22 @@ LFM3_VK_Q4_K_S_PATH :: "/home/su3h7am/Models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K
 
 LFM3_VK_POLARIS_PATH :: "/home/su3h7am/Models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
 
-// LFM3_VK_LOGITS_ROOT holds the llama.cpp logits fixtures.
-LFM3_VK_LOGITS_ROOT :: "/tmp/ternshift_baselines/logits"
+// LFM3_VK_LOGITS_ROOT holds the llama.cpp logits fixtures. It is resolved once at
+// test startup from TERNSHIFT_BASELINES or the XDG cache directory; when the
+// directory is absent the logits tests print an explicit skip instead of passing
+// silently. tools/gen_baselines.sh rebuilds it.
+LFM3_VK_LOGITS_ROOT: string
 
-// LFM3_VK_PPL_CORPUS is the reference text the perplexity baselines score.
-LFM3_VK_PPL_CORPUS :: "/tmp/ternshift_baselines/ppl_corpus.txt"
+// LFM3_VK_PPL_CORPUS is the committed reference text the perplexity baselines
+// score; it never depends on the cache directory.
+LFM3_VK_PPL_CORPUS: string
+
+@(init)
+lfm3_vk_quality_fixtures_init :: proc "contextless" () {
+	context = runtime.default_context()
+	LFM3_VK_LOGITS_ROOT = quality_fixtures_logits_dir()
+	LFM3_VK_PPL_CORPUS = QUALITY_FIXTURES_TESTDATA + "/ppl_corpus.txt"
+}
 
 // ---------------------------------------------------------------------------
 // GEMM kernels vs the reference dequantizer
@@ -1091,7 +1103,11 @@ test_lfm3_vk_perplexity :: proc(t: ^testing.T) {
 	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
 		return
 	}
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) || !os.exists(LFM3_VK_PPL_CORPUS) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	if !os.exists(LFM3_VK_PPL_CORPUS) {
+		quality_fixtures_skip(t, "lfm3 perplexity corpus", LFM3_VK_PPL_CORPUS)
 		return
 	}
 	CTX :: LFM3_VK_PPL_CTX
@@ -1290,7 +1306,15 @@ vk_test_check_logits :: proc(
 	label, model_path, logits_path, token_path: string,
 	expect_argmax: i32,
 ) {
-	if !os.exists(model_path) || !os.exists(logits_path) || !os.exists(token_path) {
+	if !os.exists(model_path) {
+		return
+	}
+	if !os.exists(logits_path) {
+		quality_fixtures_skip(t, label, logits_path)
+		return
+	}
+	if !os.exists(token_path) {
+		quality_fixtures_skip(t, label, token_path)
 		return
 	}
 	reference, reference_ok := vk_test_load_logits(logits_path)
@@ -1357,16 +1381,16 @@ test_lfm3_vk_full :: proc(t: ^testing.T) {
 		t,
 		"q4_k_s c2",
 		LFM3_VK_Q4_K_S_PATH,
-		LFM3_VK_LOGITS_ROOT + "/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S.bin",
-		LFM3_VK_LOGITS_ROOT + "/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S-tokens.bin",
+		fmt.tprintf("%s/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S.bin", LFM3_VK_LOGITS_ROOT),
+		fmt.tprintf("%s/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S-tokens.bin", LFM3_VK_LOGITS_ROOT),
 		1510,
 	)
 	vk_test_check_logits(
 		t,
 		"polaris c2",
 		LFM3_VK_POLARIS_PATH,
-		LFM3_VK_LOGITS_ROOT + "/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K.bin",
-		LFM3_VK_LOGITS_ROOT + "/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K-tokens.bin",
+		fmt.tprintf("%s/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K.bin", LFM3_VK_LOGITS_ROOT),
+		fmt.tprintf("%s/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K-tokens.bin", LFM3_VK_LOGITS_ROOT),
 		1510,
 	)
 
