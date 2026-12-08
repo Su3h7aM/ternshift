@@ -18,9 +18,10 @@ when ODIN_OS == .Linux && ODIN_ARCH == .amd64 {
 }
 
 // map_read_only maps `size` bytes of `file` read-only and lazily. It never
-// prefaults: there is no MAP_POPULATE, and MADV_RANDOM tells the kernel the
-// access pattern is not a sequential stream, so touching a header does not pull
-// tensor payload pages into memory.
+// prefaults: there is no MAP_POPULATE, so touching a header does not pull
+// tensor payload pages into memory. It also leaves the readahead advice alone:
+// MADV_RANDOM here would disable the kernel's sequential readahead for the
+// fault stream, which is the only prefetching a mapped shard gets.
 @(private)
 map_read_only :: proc(file: ^os.File, size: u64) -> ([]u8, Error) {
 	if size == 0 {
@@ -34,7 +35,6 @@ map_read_only :: proc(file: ^os.File, size: u64) -> ([]u8, Error) {
 	if addr == nil || addr == posix.MAP_FAILED {
 		return nil, .Open_Failed
 	}
-	posix.posix_madvise(addr, length, .RANDOM)
 	return (cast([^]u8)addr)[:int(size)], .None
 }
 
@@ -48,10 +48,13 @@ unmap_read_only :: proc(mapped: []u8) {
 }
 
 // advise_random_access tells the kernel that reads from `file` are random, so
-// os.read_at does not trigger sequential readahead on every tensor read. Cold
-// shards depend on this because they never map their payload. The advice is
-// only a hint: a failing call is ignored, which covers special files that
-// reject it. Other platforms and architectures keep the kernel default.
+// os.read_at does not trigger sequential readahead on every tensor read. Only
+// cold shards get this: they never map their payload and pread it in random
+// tensor order (the PLE shard is the one that matters), while mapped shards
+// keep the default readahead so the kernel prefetches ahead of the fault
+// stream. The advice is only a hint: a failing call is ignored, which covers
+// special files that reject it. Other platforms and architectures keep the
+// kernel default.
 @(private)
 advise_random_access :: proc(file: ^os.File) {
 	when ODIN_OS == .Linux && (ODIN_ARCH == .amd64 || ODIN_ARCH == .arm64) {
