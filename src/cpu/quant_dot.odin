@@ -1,0 +1,196 @@
+package cpu
+
+import "../quant"
+
+// Fused quantized dot products used by the matmul kernels.
+//
+// Each kernel walks whole GGML blocks once: it extracts the quantized weights
+// directly, pairs them with the already-quantized activations, and applies the
+// per-block scales. That avoids materializing a dequantized copy of the weight
+// row (a full f32 block is 1 KiB for every 256-element K-block) and keeps the
+// activation block hot across every output row that shares it.
+
+// Q4_K · Q8_K. Value formula:
+//
+//	sum = d*w.d * Σ_j sc_j * Σ q4*q8  -  dmin*w.d * Σ_j m_j * bsum_j
+//
+// The integer dot runs in i32, which cannot overflow for 256-element blocks
+// (max |q4*q8| = 15*127).
+@(private)
+dot_q4_k_q8_k :: proc(weights: []quant.Block_Q4_K, acts: []quant.Block_Q8_K) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		d := quant.f16_to_f32(wb.d)*yb.d
+		dmin := quant.f16_to_f32(wb.dmin)*yb.d
+		acc := f32(0)
+		sumi: i32
+		for c in 0..<4 {
+			scale0, min0 := quant.get_scale_min_k4(c*2, wb.scales)
+			scale1, min1 := quant.get_scale_min_k4(c*2+1, wb.scales)
+			qbase := c*32
+			ybase := c*64
+			acc0, acc1: i32
+			for l in 0..<32 {
+				q := wb.qs[qbase+l]
+				acc0 += i32(q&0x0f)*i32(yb.qs[ybase+l])
+				acc1 += i32(q>>4)*i32(yb.qs[ybase+32+l])
+			}
+			acc += f32(scale0)*f32(acc0) + f32(scale1)*f32(acc1)
+			// Each 32-element sub-block spans two 16-element bsums groups.
+			min_sum0 := i32(yb.bsums[4*c+0]) + i32(yb.bsums[4*c+1])
+			min_sum1 := i32(yb.bsums[4*c+2]) + i32(yb.bsums[4*c+3])
+			sumi += min0*min_sum0 + min1*min_sum1
+		}
+		sum += d*acc - dmin*f32(sumi)
+	}
+	return sum
+}
+
+// Q5_K · Q8_K: like Q4_K with a fifth bit per value taken from `qh`.
+@(private)
+dot_q5_k_q8_k :: proc(weights: []quant.Block_Q5_K, acts: []quant.Block_Q8_K) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		d := quant.f16_to_f32(wb.d)*yb.d
+		dmin := quant.f16_to_f32(wb.dmin)*yb.d
+		acc := f32(0)
+		sumi: i32
+		for c in 0..<4 {
+			scale0, min0 := quant.get_scale_min_k4(c*2, wb.scales)
+			scale1, min1 := quant.get_scale_min_k4(c*2+1, wb.scales)
+			high0 := u8(1) << u8(2*c)
+			high1 := u8(2) << u8(2*c)
+			qbase := c*32
+			ybase := c*64
+			acc0, acc1: i32
+			for l in 0..<32 {
+				q := wb.qs[qbase+l]
+				high := wb.qh[l]
+				q0 := i32(q&0x0f)
+				q1 := i32(q>>4)
+				if high&high0 != 0 {
+					q0 += 16
+				}
+				if high&high1 != 0 {
+					q1 += 16
+				}
+				acc0 += q0*i32(yb.qs[ybase+l])
+				acc1 += q1*i32(yb.qs[ybase+32+l])
+			}
+			acc += f32(scale0)*f32(acc0) + f32(scale1)*f32(acc1)
+			min_sum0 := i32(yb.bsums[4*c+0]) + i32(yb.bsums[4*c+1])
+			min_sum1 := i32(yb.bsums[4*c+2]) + i32(yb.bsums[4*c+3])
+			sumi += min0*min_sum0 + min1*min_sum1
+		}
+		sum += d*acc - dmin*f32(sumi)
+	}
+	return sum
+}
+
+// Q6_K · Q8_K: 6-bit values biased by 32, one signed scale per 16 elements and
+// no minimum term.
+@(private)
+dot_q6_k_q8_k :: proc(weights: []quant.Block_Q6_K, acts: []quant.Block_Q8_K) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		d := quant.f16_to_f32(wb.d)*yb.d
+		acc := f32(0)
+		for half in 0..<2 {
+			qlbase := half*64
+			qhbase := half*32
+			scbase := half*8
+			ybase := half*128
+			for l in 0..<32 {
+				is := l/16
+				ql0 := wb.ql[qlbase+l]
+				ql1 := wb.ql[qlbase+l+32]
+				qh := wb.qh[qhbase+l]
+				q1 := i32((ql0&0x0f)|((qh&0x03)<<4)) - 32
+				q2 := i32((ql1&0x0f)|(((qh>>2)&0x03)<<4)) - 32
+				q3 := i32((ql0>>4)|(((qh>>4)&0x03)<<4)) - 32
+				q4 := i32((ql1>>4)|(((qh>>6)&0x03)<<4)) - 32
+				acc += f32(wb.scales[scbase+is+0])*f32(q1*i32(yb.qs[ybase+l]))
+				acc += f32(wb.scales[scbase+is+2])*f32(q2*i32(yb.qs[ybase+l+32]))
+				acc += f32(wb.scales[scbase+is+4])*f32(q3*i32(yb.qs[ybase+l+64]))
+				acc += f32(wb.scales[scbase+is+6])*f32(q4*i32(yb.qs[ybase+l+96]))
+			}
+		}
+		sum += d*acc
+	}
+	return sum
+}
+
+// Q8_0 · Q8_0: one f16 scale per 32-element block.
+@(private)
+dot_q8_0_q8_0 :: proc(weights: []quant.Block_Q8_0, acts: []quant.Block_Q8_0) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		acc: i32
+		for i in 0..<quant.QK8_0 {
+			acc += i32(wb.qs[i])*i32(yb.qs[i])
+		}
+		sum += quant.f16_to_f32(wb.d)*quant.f16_to_f32(yb.d)*f32(acc)
+	}
+	return sum
+}
+
+// IQ4_XS · Q8_K: non-linear 4-bit codebook with a per-32-element scale.
+@(private)
+dot_iq4_xs_q8_k :: proc(weights: []quant.Block_IQ4_XS, acts: []quant.Block_Q8_K) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		d := quant.f16_to_f32(wb.d)*yb.d
+		acc := f32(0)
+		for ib in 0..<8 {
+			ls :=
+				((wb.scales_l[ib/2] >> u8(4*(ib%2))) & 0x0f) |
+				u8(((wb.scales_h >> u16(2*ib)) & 0x03) << 4)
+			dl := f32(i32(ls) - 32)
+			qbase := ib*16
+			ybase := ib*32
+			dot: i32
+			for j in 0..<16 {
+				q := wb.qs[qbase+j]
+				dot += i32(quant.KVALUES_IQ4NL[q&0x0f])*i32(yb.qs[ybase+j])
+				dot += i32(quant.KVALUES_IQ4NL[q>>4])*i32(yb.qs[ybase+16+j])
+			}
+			acc += dl*f32(dot)
+		}
+		sum += d*acc
+	}
+	return sum
+}
+
+// IQ4_NL · Q8_0: 32-element blocks, two non-linear 4-bit values per byte.
+@(private)
+dot_iq4_nl_q8_0 :: proc(weights: []quant.Block_IQ4_NL, acts: []quant.Block_Q8_0) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		dot: i32
+		for j in 0..<quant.QK4_NL/2 {
+			q := wb.qs[j]
+			dot += i32(quant.KVALUES_IQ4NL[q&0x0f])*i32(yb.qs[j])
+			dot += i32(quant.KVALUES_IQ4NL[q>>4])*i32(yb.qs[quant.QK4_NL/2+j])
+		}
+		sum += quant.f16_to_f32(wb.d)*quant.f16_to_f32(yb.d)*f32(dot)
+	}
+	return sum
+}
