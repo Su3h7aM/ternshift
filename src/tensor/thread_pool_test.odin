@@ -1,7 +1,9 @@
 package tensor
 
 import "core:mem"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 
 @(private)
 Probe :: struct {
@@ -141,4 +143,226 @@ thread_pool_destroy_of_zero_pool_is_a_no_op :: proc(t: ^testing.T) {
 	thread_pool_destroy(&pool)
 	thread_pool_destroy(nil)
 	testing.expect_value(t, pool.num_threads, 0)
+}
+
+// Fills the indices it is handed, so a dispatch that drops an index, hands one
+// out twice, or returns before a helper finished is visible as a wrong count.
+// Callers give each participant a disjoint slice, so no plain writes race.
+@(private)
+Fill_Probe :: struct {
+	hits: []i32,
+}
+
+@(private)
+fill_body :: proc(start, end, _: int, user_data: rawptr) {
+	probe := (^Fill_Probe)(user_data)
+	for index in start ..< end {
+		probe.hits[index] += 1
+	}
+}
+
+// Dispatches `rounds` times over `item_count` items and checks that every round
+// visited every index exactly once.
+@(private)
+rapid_dispatches :: proc(t: ^testing.T, num_threads, item_count, rounds: int) {
+	pool: Thread_Pool
+	testing.expect_value(t, thread_pool_init(&pool, num_threads), Pool_Error.None)
+	defer thread_pool_destroy(&pool)
+
+	hits := make([]i32, item_count)
+	defer delete(hits)
+	probe := Fill_Probe {
+		hits = hits,
+	}
+
+	for round in 0 ..< rounds {
+		for index in 0 ..< item_count {
+			hits[index] = 0
+		}
+		parallel_for(&pool, item_count, &probe, fill_body)
+		for index in 0 ..< item_count {
+			if hits[index] != 1 {
+				testing.expectf(
+					t,
+					false,
+					"%d threads, %d items: index %d visited %d times in round %d",
+					num_threads,
+					item_count,
+					index,
+					hits[index],
+					round,
+				)
+				return
+			}
+		}
+	}
+}
+
+// Back-to-back tiny dispatches are where a lost job wake-up shows up: the pool
+// is published, woken and waited on faster than the helpers can go back to
+// sleep. A hang here used to need a lucky interleaving; now it either completes
+// or the item counts are wrong.
+@(test)
+thread_pool_rapid_tiny_dispatches :: proc(t: ^testing.T) {
+	rounds :: 20_000
+	rapid_dispatches(t, 4, 8, rounds)
+	rapid_dispatches(t, 8, 8, rounds)
+
+	// Partial and empty helper chunks: fewer items than threads, then exactly
+	// one item, which has no helper chunk at all.
+	for item_count in 1 ..= 9 {
+		rapid_dispatches(t, 8, item_count, 64)
+	}
+}
+
+@(test)
+thread_pool_rapid_create_dispatch_destroy :: proc(t: ^testing.T) {
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracking)
+
+	constant_hits := make([]i32, 64)
+	defer delete(constant_hits)
+	probe := Fill_Probe {
+		hits = constant_hits,
+	}
+
+	cycles :: 200
+	for cycle in 0 ..< cycles {
+		pool: Thread_Pool
+		err := thread_pool_init(&pool, 4, mem.tracking_allocator(&tracking))
+		testing.expect_value(t, err, Pool_Error.None)
+
+		for index in 0 ..< len(constant_hits) {
+			constant_hits[index] = 0
+		}
+		parallel_for(&pool, len(constant_hits), &probe, fill_body)
+		for index in 0 ..< len(constant_hits) {
+			if constant_hits[index] != 1 {
+				testing.expectf(
+					t,
+					false,
+					"cycle %d: index %d visited %d times",
+					cycle,
+					index,
+					constant_hits[index],
+				)
+			}
+		}
+		// Destroy joins the helpers, so a helper that missed the shutdown wake
+		// would hang right here.
+		thread_pool_destroy(&pool)
+		testing.expect_value(t, pool.num_threads, 0)
+	}
+
+	testing.expect_value(t, len(tracking.allocation_map), 0)
+	testing.expect_value(t, tracking.total_memory_allocated, tracking.total_memory_freed)
+	testing.expect_value(t, len(tracking.bad_free_array), 0)
+}
+
+// A body that dispatches on its own pool must not wait for helpers that are
+// running that very body: the nested call runs inline instead.
+@(private)
+Nested_Counter :: struct {
+	visits: i32,
+}
+
+@(private)
+Nested_Job :: struct {
+	pool:     ^Thread_Pool,
+	counters: [16]Nested_Counter,
+}
+
+@(private)
+nested_inner_body :: proc(start, end, _: int, user_data: rawptr) {
+	counter := (^Nested_Counter)(user_data)
+	for _ in start ..< end {
+		counter.visits += 1
+	}
+}
+
+@(private)
+nested_outer_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Nested_Job)(user_data)
+	for item in start ..< end {
+		parallel_for(job.pool, 8, &job.counters[item], nested_inner_body)
+	}
+}
+
+@(test)
+thread_pool_nested_dispatch_runs_inline :: proc(t: ^testing.T) {
+	pool: Thread_Pool
+	testing.expect_value(t, thread_pool_init(&pool, 8), Pool_Error.None)
+	defer thread_pool_destroy(&pool)
+
+	job := Nested_Job {
+		pool = &pool,
+	}
+	parallel_for(&pool, len(job.counters), &job, nested_outer_body)
+	for item in 0 ..< len(job.counters) {
+		testing.expectf(t, job.counters[item].visits == 8, "nested dispatch %d visited %d of 8 indices", item, job.counters[item].visits)
+	}
+}
+
+// Two host threads sharing one pool must each get their whole range exactly
+// once. The pool serializes them by letting one run its range inline while the
+// other owns the helpers, so neither may consume the other's completions.
+@(private)
+Dispatcher :: struct {
+	pool:     ^Thread_Pool,
+	hits:     []i32,
+	failures: ^u32,
+}
+
+@(private)
+dispatcher_main :: proc(handle: ^thread.Thread) {
+	job := (^Dispatcher)(handle.data)
+	probe := Fill_Probe {
+		hits = job.hits,
+	}
+	for _ in 0 ..< 500 {
+		for index in 0 ..< len(job.hits) {
+			job.hits[index] = 0
+		}
+		parallel_for(job.pool, len(job.hits), rawptr(&probe), fill_body)
+		for index in 0 ..< len(job.hits) {
+			if job.hits[index] != 1 {
+				sync.atomic_add(job.failures, 1)
+			}
+		}
+	}
+}
+
+@(test)
+thread_pool_shared_between_dispatchers_stays_exact :: proc(t: ^testing.T) {
+	pool: Thread_Pool
+	testing.expect_value(t, thread_pool_init(&pool, 4), Pool_Error.None)
+	defer thread_pool_destroy(&pool)
+
+	failures: u32
+	count :: 2
+	dispatchers: [count]Dispatcher
+	handles: [count]^thread.Thread
+	hits := make([][16]i32, count)
+	defer delete(hits)
+
+	for index in 0 ..< count {
+		dispatchers[index] = Dispatcher {
+			pool     = &pool,
+			hits     = hits[index][:],
+			failures = &failures,
+		}
+		handle := thread.create(dispatcher_main)
+		handle.data = &dispatchers[index]
+		handles[index] = handle
+	}
+	for handle in handles {
+		thread.start(handle)
+	}
+	for handle in handles {
+		thread.join(handle)
+		thread.destroy(handle)
+	}
+
+	testing.expect_value(t, failures, u32(0))
 }

@@ -16,14 +16,37 @@ Pool_Error :: enum u8 {
 	Thread_Create_Failed,
 }
 
+// Helpers sleep on `Thread_Pool.state`, which packs the dispatch generation
+// below this bit and the shutdown request in it. Keeping both in the single
+// word the helpers wait on means a publish and a shutdown are both a change to
+// the value a sleeper compared against, so neither can slip past a waiter.
+@(private)
+POOL_SHUTDOWN :: u32(1 << 31)
+
+@(private)
+POOL_SEQ_MASK :: u32(0x7fff_ffff)
+
 // Persistent worker pool shared by host-side kernels.
 //
 // Init once, dispatch many times: parallel_for performs no heap allocation and
-// starts no threads, so a dispatch costs one semaphore post per helper and one
-// wait per helper on completion.
+// starts no threads, so a dispatch costs one futex wake for the helpers, one
+// atomic publish, and one futex wait for the caller.
 //
-// Not reentrant: a parallel_for body must not call back into the same pool.
-// The pool owns its helper threads; destroy joins them before returning.
+// A dispatch is published as a new generation in `state`. Each helper owns the
+// chunk numbered by its `index`, so a helper that is asleep when a job arrives
+// either sees the new generation or is woken by the broadcast; it then reads
+// the job under `job_mutex` and runs its own chunk exactly once. Helpers whose
+// chunk number is past the end of the job owe no completion, and every helper
+// that does owe one posts exactly one credit to `pending`. The caller waits
+// until `pending` reaches zero, re-reading it after each futex wait.
+//
+// Safe to call from anywhere: a caller that finds the pool already dispatching
+// (a body calling back in, or a second host thread) runs its range inline
+// instead of waiting, so neither recursion nor sharing a pool can deadlock or
+// hand out a chunk twice.
+//
+// The pool owns its helper threads; destroy joins them before returning. A
+// pool must not be copied after init: the helpers keep a pointer to it.
 Thread_Pool :: struct {
 	// Handles of the helper threads that were started.
 	threads: []^thread.Thread,
@@ -33,9 +56,30 @@ Thread_Pool :: struct {
 	// Total parallelism, including the calling thread.
 	num_threads: int,
 	allocator:   mem.Allocator,
-	done:        sync.Sema,
-	// Doubles as the shutdown flag; only touched through sync atomics.
-	shutdown: u32,
+
+	// Held for the whole of a dispatch, and by destroy. Only ever try-locked by
+	// a dispatcher, which falls back to running inline if it is taken.
+	dispatch: sync.Mutex,
+	// Guards `job`, so the generation a helper reads and the fields it describes
+	// are always a matched pair.
+	job_mutex: sync.Mutex,
+
+	job: Pool_Job,
+	// Completions the current job still owes the calling thread.
+	pending: u32,
+	// Dispatch generation in the low bits, `POOL_SHUTDOWN` in the top bit.
+	state: u32,
+}
+
+// One published dispatch. `seq` is the generation it was published under; a
+// helper only runs a job whose `seq` it has not seen yet.
+@(private)
+Pool_Job :: struct {
+	seq:       u32,
+	total:     int,
+	chunks:    int,
+	body:      Parallel_For_Proc,
+	user_data: rawptr,
 }
 
 @(private)
@@ -43,15 +87,23 @@ Pool_Worker :: struct {
 	pool: ^Thread_Pool,
 	// thread_idx reported to the work body.
 	index: int,
-	// Guards the job fields below; the wake semaphore publishes them.
-	mutex: sync.Mutex,
-	wake:  sync.Sema,
+	// Generation this helper last ran. Each helper writes only its own slot, and
+	// the padding keeps those writes off one another's cache lines.
+	seen: u32,
+	_pad: [44]u8,
+}
 
-	total:     int,
-	chunks:    int,
-	chunk:     int,
-	body:      Parallel_For_Proc,
-	user_data: rawptr,
+// Sleeps on `word` until it differs from `expected` or a wake-up arrives. The
+// futex compares the word itself, so a change that lands between the caller's
+// load and this call makes it return immediately instead of sleeping.
+@(private)
+pool_futex_wait :: proc(word: ^u32, expected: u32) {
+	sync.futex_wait(cast(^sync.Futex)word, expected)
+}
+
+@(private)
+pool_futex_wake_all :: proc(word: ^u32) {
+	sync.futex_broadcast(cast(^sync.Futex)word)
 }
 
 // Starts `num_threads - 1` helper threads; the calling thread always takes part
@@ -76,6 +128,9 @@ thread_pool_init :: proc(
 	helper_count := num_threads - 1
 	pool.allocator = allocator
 	pool.num_threads = num_threads
+	pool.job = {}
+	pool.pending = 0
+	pool.state = 0
 
 	if helper_count > 0 {
 		workers := make([]Pool_Worker, helper_count, allocator, loc)
@@ -91,6 +146,7 @@ thread_pool_init :: proc(
 		for i in 0 ..< helper_count {
 			pool.workers[i].pool = pool
 			pool.workers[i].index = i + 1
+			pool.workers[i].seen = 0
 		}
 
 		// thread.create allocates the handle with the ambient allocator.
@@ -115,13 +171,20 @@ thread_pool_init :: proc(
 
 // Joins every helper thread and releases the pool's memory. Destroying a zeroed
 // or already destroyed pool does nothing.
+//
+// A dispatch that another caller started is waited out first, so no helper is
+// ever in the middle of a body when the exit request is published.
 thread_pool_destroy :: proc(pool: ^Thread_Pool) {
 	if pool == nil || pool.num_threads == 0 {
 		return
 	}
-	sync.atomic_store(&pool.shutdown, 1)
-	for i in 0 ..< pool.spawned {
-		sync.sema_post(&pool.workers[i].wake)
+	sync.lock(&pool.dispatch)
+	state := sync.atomic_load_explicit(&pool.state, .Acquire)
+	if state & POOL_SHUTDOWN == 0 {
+		sync.atomic_store_explicit(&pool.state, state | POOL_SHUTDOWN, .Release)
+		// The new state word is both the wake-up and the reason to exit, so a
+		// helper that was about to sleep either sees it or is woken by it.
+		pool_futex_wake_all(&pool.state)
 	}
 	for handle in pool.threads[:pool.spawned] {
 		thread.join(handle)
@@ -129,15 +192,28 @@ thread_pool_destroy :: proc(pool: ^Thread_Pool) {
 	}
 	delete(pool.threads, pool.allocator)
 	delete(pool.workers, pool.allocator)
-	pool^ = {}
+
+	// Publish the teardown while still holding the lock: a dispatcher that
+	// finds the lock taken falls back to running inline, and one that takes it
+	// afterwards sees a zeroed pool. The lock itself stays a valid unlocked
+	// mutex instead of being wiped under a possible waiter.
+	pool.threads = nil
+	pool.workers = nil
+	pool.spawned = 0
+	pool.num_threads = 0
+	pool.allocator = {}
+	pool.job = {}
+	pool.pending = 0
+	pool.state = 0
+	sync.unlock(&pool.dispatch)
 }
 
 // Runs `body` over `0 ..< total_items` split across the pool. Every index is
 // passed to exactly one invocation, and the call returns only after all chunks
 // finished. Borrows `user_data`; allocates nothing.
 //
-// A zero or nil body is a no-op. With a single-threaded or nil pool the work
-// runs inline on the calling thread.
+// A zero or nil body is a no-op. With a single-threaded or nil pool, or when the
+// pool is already dispatching, the work runs inline on the calling thread.
 parallel_for :: proc(
 	pool: ^Thread_Pool,
 	total_items: int,
@@ -147,29 +223,71 @@ parallel_for :: proc(
 	if body == nil || total_items <= 0 {
 		return
 	}
-	if pool == nil || pool.num_threads <= 1 || len(pool.workers) == 0 {
+	if pool == nil || pool.num_threads <= 1 || pool.spawned == 0 {
 		body(0, total_items, 0, user_data)
 		return
 	}
 
-	chunks := min(pool.num_threads, total_items)
-	for i in 0 ..< len(pool.workers) {
-		worker := &pool.workers[i]
-		sync.lock(&worker.mutex)
-		worker.total = total_items
-		worker.chunks = chunks
-		worker.chunk = i + 1
-		worker.body = body
-		worker.user_data = user_data
-		sync.unlock(&worker.mutex)
-		sync.sema_post(&worker.wake)
+	// A body that dispatches on its own pool, or another host thread using the
+	// same pool, must not wait here: the helpers are already busy with work
+	// that owes completions this call would consume. Running inline keeps both
+	// cases correct without a deadlock.
+	if !sync.mutex_try_lock(&pool.dispatch) {
+		body(0, total_items, 0, user_data)
+		return
 	}
+	defer sync.unlock(&pool.dispatch)
+
+	// Re-checked under the lock: a destroy may have finished in between.
+	if pool.num_threads <= 1 || pool.spawned == 0 {
+		body(0, total_items, 0, user_data)
+		return
+	}
+	state := sync.atomic_load_explicit(&pool.state, .Acquire)
+	if state & POOL_SHUTDOWN != 0 {
+		body(0, total_items, 0, user_data)
+		return
+	}
+
+	chunks := min(total_items, min(pool.num_threads, pool.spawned + 1))
+	if chunks <= 1 {
+		// Nothing to hand out: one chunk is the calling thread's own work.
+		body(0, total_items, 0, user_data)
+		return
+	}
+	seq := ((state & POOL_SEQ_MASK) + 1) & POOL_SEQ_MASK
+	if seq == 0 {
+		seq = 1
+	}
+
+	sync.lock(&pool.job_mutex)
+	pool.job = Pool_Job {
+		seq       = seq,
+		total     = total_items,
+		chunks    = chunks,
+		body      = body,
+		user_data = user_data,
+	}
+	sync.unlock(&pool.job_mutex)
+
+	// Chunks 1 ..< chunks belong to the helpers with those indexes; each owes
+	// exactly one completion. `chunks - 1 <= spawned`, so every owner exists.
+	sync.atomic_store_explicit(&pool.pending, u32(chunks - 1), .Release)
+	// Publish. The store changes the word helpers compare against and the wake
+	// releases those already asleep on it; `chunks - 1 >= 1` guarantees that at
+	// least one helper must run, so this cannot wake an empty job.
+	sync.atomic_store_explicit(&pool.state, seq, .Release)
+	pool_futex_wake_all(&pool.state)
 
 	start, end := chunk_bounds(0, total_items, chunks)
 	body(start, end, 0, user_data)
 
-	for _ in 0 ..< len(pool.workers) {
-		sync.sema_wait(&pool.done)
+	for {
+		remaining := sync.atomic_load_explicit(&pool.pending, .Acquire)
+		if remaining == 0 {
+			break
+		}
+		pool_futex_wait(&pool.pending, remaining)
 	}
 }
 
@@ -195,23 +313,37 @@ pool_worker_main :: proc(handle: ^thread.Thread) {
 	worker := (^Pool_Worker)(handle.data)
 	pool := worker.pool
 	for {
-		sync.sema_wait(&worker.wake)
-		if sync.atomic_load(&pool.shutdown) != 0 {
+		state := sync.atomic_load_explicit(&pool.state, .Acquire)
+		if state & POOL_SHUTDOWN != 0 {
 			return
 		}
 
-		sync.lock(&worker.mutex)
-		total := worker.total
-		chunks := worker.chunks
-		chunk := worker.chunk
-		body := worker.body
-		user_data := worker.user_data
-		sync.unlock(&worker.mutex)
+		sync.lock(&pool.job_mutex)
+		job := pool.job
+		sync.unlock(&pool.job_mutex)
 
-		start, end := chunk_bounds(chunk, total, chunks)
-		if start < end && body != nil {
-			body(start, end, worker.index, user_data)
+		if job.seq == worker.seen {
+			// Nothing new: sleep until `state` changes. The expected value is
+			// the one loaded above, so a publish that lands in between turns
+			// this into a no-op instead of a lost wake-up.
+			pool_futex_wait(&pool.state, state)
+			continue
 		}
-		sync.sema_post(&pool.done)
+		worker.seen = job.seq
+
+		// Jobs with fewer chunks than helpers leave the tail of the helpers
+		// idle; they must not post a completion for a chunk nobody ran.
+		if worker.index >= job.chunks {
+			continue
+		}
+		start, end := chunk_bounds(worker.index, job.total, job.chunks)
+		if start < end && job.body != nil {
+			job.body(start, end, worker.index, job.user_data)
+		}
+		// Last completion wakes the caller, which re-reads the counter after
+		// every wait, so the wake cannot be missed before it sleeps.
+		if sync.atomic_sub_explicit(&pool.pending, 1, .Acq_Rel) == 1 {
+			pool_futex_wake_all(&pool.pending)
+		}
 	}
 }
