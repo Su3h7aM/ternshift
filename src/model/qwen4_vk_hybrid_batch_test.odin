@@ -932,3 +932,42 @@ test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
 	next_diff := qwen4_vk_hybrid_batch_max_diff(got_next, next_logits)
 	testing.expectf(t, next_diff == 0, "post-commit next-token logits differ from decode by %g", next_diff)
 }
+
+// test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache checks that
+// the GEMV-M pipelines are built through the context pipeline cache: every
+// pipeline a batch build creates has to be counted in ctx.pipelines_created, so
+// the cache is written back on shutdown and reused by the next run.
+@(test)
+test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	// One M=1 step binds the trunk buffers the batch workspace is built on.
+	qwen4_state_reset(&fx.state)
+	if _, step_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 3, 0); !testing.expectf(t, step_err == .None, "warmup step: %s", qwen4_vk_hybrid_error_string(step_err)) {
+		return
+	}
+	before := executor.ctx.pipelines_created
+	prompt := [4]i32{3, 5, 9, 17}
+	if _, batch_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, true); !testing.expectf(t, batch_err == .None, "batch build: %s", qwen4_vk_hybrid_error_string(batch_err)) {
+		return
+	}
+	built := 0
+	for pipeline in executor.batch.gemv_m_pipes {
+		if pipeline.pipeline != 0 {
+			built += 1
+		}
+	}
+	testing.expectf(t, built == 3, "expected the three GEMV-M pipelines, got %d", built)
+	// Six GEMM pipelines and the argmax pipeline come from the shared creator.
+	created := executor.ctx.pipelines_created - before
+	testing.expectf(t, created == 7+built, "batch build created %d cached pipelines, want %d", created, 7+built)
+}

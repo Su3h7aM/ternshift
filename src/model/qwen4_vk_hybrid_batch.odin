@@ -576,13 +576,17 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 			basePipelineIndex = -1,
 		}
 		pipe: vulkan.Pipeline
-		result = vulkan.CreateComputePipelines(executor.ctx.device, {}, 1, &compute_info, nil, &pipe)
+		// Build through the context pipeline cache, like every other pipeline,
+		// so these compile once per driver and land in the cache written back
+		// on shutdown.
+		result = vulkan.CreateComputePipelines(executor.ctx.device, executor.ctx.pipeline_cache, 1, &compute_info, nil, &pipe)
 		executor.ctx.last_result = result
 		vulkan.DestroyShaderModule(executor.ctx.device, module, nil)
 		if result != .SUCCESS || pipe == 0 {
 			vulkan.DestroyPipelineLayout(executor.ctx.device, layout, nil)
 			continue
 		}
+		executor.ctx.pipelines_created += 1
 		batch.gemv_m_pipes[index] = vk.Compute_Pipeline{
 			layout                = layout,
 			pipeline              = pipe,
