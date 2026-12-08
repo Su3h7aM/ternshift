@@ -17,16 +17,17 @@
 // not depend on M: column j of an M=k dispatch is bitwise identical (0 ULP) to
 // an M=1 dispatch on X column j.
 //
-// M is a push constant rather than a specialization constant because the
-// pipeline builder exposes only push constants; the column loop bound is the
-// compile-time MAX_M so the loop stays fully unrolled and the runtime value
-// only predicates it.
-//
-// The weight slice of a unit is shared by every row and every column: the
-// nibble planes are expanded once per (row, component) into w = scale*q - min,
-// then folded into each column's accumulator with one FMA per element. Columns
-// reuse the same expanded weight, which is what makes M=4 cost little more
-// than M=1.
+// Register discipline (the reason this kernel is structured unlike a plain
+// loop over rows and columns): on RADV a local array indexed by a loop
+// variable is demoted to scratch-like rematerialization, and vec4
+// accumulators for 4 rows x 5 columns alone cost 80 VGPRs, saturating the
+// 255-VGPR allocation and leaving one wave per scheduler to hide latency.
+// So there are no local arrays at all here: the accumulators are 20 named
+// scalars (one per row and column), and the expanded weights of one strip
+// of rows are the only ones live while its columns fold. A column's
+// activations are loaded once per component pair and reused for every row
+// of the strip, exactly as the single-vector kernel reuses them in
+// registers across its rows.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Weights {
@@ -76,12 +77,49 @@ vec4 nibbles_high(uint packed) {
 		float((high >> 16u) & 0xffu), float(high >> 24u));
 }
 
-// Folds one column of `weights` into `accumulator`, four elements at a time.
-// The same FMA applies to every column and every M, so the order never changes.
+// Folds one vec4 of weights into a scalar accumulator element by element.
+// The sequence is fixed for every column and every M, which is what makes
+// column j of an M=k dispatch bitwise identical to an M=1 dispatch.
 #define Q4K_FOLD(wt, xv, accumulator)                                        \
 	{                                                                       \
-		(accumulator) = fma((wt), (xv), (accumulator));                     \
+		(accumulator) = fma((wt).x, (xv).x, (accumulator));                 \
+		(accumulator) = fma((wt).y, (xv).y, (accumulator));                 \
+		(accumulator) = fma((wt).z, (xv).z, (accumulator));                 \
+		(accumulator) = fma((wt).w, (xv).w, (accumulator));                 \
 	}
+
+// Loads a row's qs vector and resolves its scales into named variables.
+#define Q4K_LOAD_ROW(R, QS, SL, SH, NL, NH)                                  \
+	{                                                                       \
+		const uint base_word = (min(row_base + uint(R), params.n - 1u) * blocks_per_row + block) * Q4K_BLOCK_VECTORS; \
+		const uvec4 header = weight_data.vectors[base_word];                \
+		QS = weight_data.vectors[base_word + 1u + vec_in_block];            \
+		const vec2 dm = unpackHalf2x16(header.x);                           \
+		const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? group : group + 4u); \
+		const uint min_pair = scale_pair(header.yzw, group + 4u);           \
+		uint sc_low;                                                        \
+		uint sc_high;                                                       \
+		uint mn_low;                                                        \
+		uint mn_high;                                                       \
+		if (chunk < 2u) {                                                   \
+			sc_low = low_pair & 0x3fu;                                      \
+			sc_high = (low_pair >> 8u) & 0x3fu;                             \
+			mn_low = min_pair & 0x3fu;                                      \
+			mn_high = (min_pair >> 8u) & 0x3fu;                             \
+		} else {                                                            \
+			const uint scale_top = scale_pair(header.yzw, group - 4u);      \
+			const uint min_top = scale_pair(header.yzw, group);             \
+			sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);      \
+			sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u); \
+			mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u); \
+			mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u); \
+		}                                                                   \
+		SL = dm.x * float(sc_low);                                          \
+		SH = dm.x * float(sc_high);                                         \
+		NL = -(dm.y * float(mn_low));                                       \
+		NH = -(dm.y * float(mn_high));                                      \
+	}
+
 
 void main() {
 	const uint lane = gl_SubgroupInvocationID;
@@ -95,16 +133,28 @@ void main() {
 	const uint units_per_row = params.k >> 5u;
 	const uint blocks_per_row = params.k >> 8u;
 
-	uint row[ROWS_PER_LANE];
-	// One four-lane accumulator per row and column: static indices keep them in
-	// registers, and the independent lanes give the VALU enough ILP.
-	vec4 acc[ROWS_PER_LANE][MAX_M];
-	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-		row[r] = min(row_base + uint(r), params.n - 1u) * blocks_per_row;
-		[[unroll]] for (int j = 0; j < MAX_M; ++j) {
-			acc[r][j] = vec4(0.0);
-		}
-	}
+	// One scalar accumulator per (row, column). Named variables, never an
+	// array: these stay in registers instead of saturating the allocation.
+	float a_0_0 = 0.0;
+	float a_0_1 = 0.0;
+	float a_0_2 = 0.0;
+	float a_0_3 = 0.0;
+	float a_0_4 = 0.0;
+	float a_1_0 = 0.0;
+	float a_1_1 = 0.0;
+	float a_1_2 = 0.0;
+	float a_1_3 = 0.0;
+	float a_1_4 = 0.0;
+	float a_2_0 = 0.0;
+	float a_2_1 = 0.0;
+	float a_2_2 = 0.0;
+	float a_2_3 = 0.0;
+	float a_2_4 = 0.0;
+	float a_3_0 = 0.0;
+	float a_3_1 = 0.0;
+	float a_3_2 = 0.0;
+	float a_3_3 = 0.0;
+	float a_3_4 = 0.0;
 
 	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
 		const uint block = unit >> 3u;
@@ -113,107 +163,372 @@ void main() {
 		const uint group = chunk * 2u;
 		// elements of this unit start at block * 256 + chunk * 64 + 16 * sub
 		const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+		const uint xcol = params.x_offset + xbase;
 
-		// Header and scale words are shared by the four qs vectors of the unit.
-		uvec4 qs[ROWS_PER_LANE];
-		float scale_low[ROWS_PER_LANE];
-		float scale_high[ROWS_PER_LANE];
-		float nbias_low[ROWS_PER_LANE];
-		float nbias_high[ROWS_PER_LANE];
-		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-			const uvec4 header = weight_data.vectors[(row[r] + block) * Q4K_BLOCK_VECTORS];
-			qs[r] = weight_data.vectors[(row[r] + block) * Q4K_BLOCK_VECTORS + 1u + vec_in_block];
-			const vec2 dm = unpackHalf2x16(header.x);
+		uvec4 qs_0;
+		float sl_0;
+		float sh_0;
+		float nl_0;
+		float nh_0;
+		uvec4 qs_1;
+		float sl_1;
+		float sh_1;
+		float nl_1;
+		float nh_1;
+		uvec4 qs_2;
+		float sl_2;
+		float sh_2;
+		float nl_2;
+		float nh_2;
+		uvec4 qs_3;
+		float sl_3;
+		float sh_3;
+		float nl_3;
+		float nh_3;
+		Q4K_LOAD_ROW(0, qs_0, sl_0, sh_0, nl_0, nh_0)
+		Q4K_LOAD_ROW(1, qs_1, sl_1, sh_1, nl_1, nh_1)
+		Q4K_LOAD_ROW(2, qs_2, sl_2, sh_2, nl_2, nh_2)
+		Q4K_LOAD_ROW(3, qs_3, sl_3, sh_3, nl_3, nh_3)
 
-			const uint base = group;
-			const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? base : base + 4u);
-			const uint min_pair = scale_pair(header.yzw, base + 4u);
-			uint sc_low;
-			uint sc_high;
-			uint mn_low;
-			uint mn_high;
-			if (chunk < 2u) {
-				sc_low = low_pair & 0x3fu;
-				sc_high = (low_pair >> 8u) & 0x3fu;
-				mn_low = min_pair & 0x3fu;
-				mn_high = (min_pair >> 8u) & 0x3fu;
-			} else {
-				const uint scale_top = scale_pair(header.yzw, base - 4u);
-				const uint min_top = scale_pair(header.yzw, base);
-				sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
-				sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
-				mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
-				mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+		// Component pair 0/1.
+		{ // rows 0..3
+			const vec4 w0_0_low = fma(vec4(sl_0), nibbles_low(qs_0.x), vec4(nl_0));
+			const vec4 w0_0_high = fma(vec4(sh_0), nibbles_high(qs_0.x), vec4(nh_0));
+			const vec4 w0_1_low = fma(vec4(sl_0), nibbles_low(qs_0.y), vec4(nl_0));
+			const vec4 w0_1_high = fma(vec4(sh_0), nibbles_high(qs_0.y), vec4(nh_0));
+			const vec4 w1_0_low = fma(vec4(sl_1), nibbles_low(qs_1.x), vec4(nl_1));
+			const vec4 w1_0_high = fma(vec4(sh_1), nibbles_high(qs_1.x), vec4(nh_1));
+			const vec4 w1_1_low = fma(vec4(sl_1), nibbles_low(qs_1.y), vec4(nl_1));
+			const vec4 w1_1_high = fma(vec4(sh_1), nibbles_high(qs_1.y), vec4(nh_1));
+			const vec4 w2_0_low = fma(vec4(sl_2), nibbles_low(qs_2.x), vec4(nl_2));
+			const vec4 w2_0_high = fma(vec4(sh_2), nibbles_high(qs_2.x), vec4(nh_2));
+			const vec4 w2_1_low = fma(vec4(sl_2), nibbles_low(qs_2.y), vec4(nl_2));
+			const vec4 w2_1_high = fma(vec4(sh_2), nibbles_high(qs_2.y), vec4(nh_2));
+			const vec4 w3_0_low = fma(vec4(sl_3), nibbles_low(qs_3.x), vec4(nl_3));
+			const vec4 w3_0_high = fma(vec4(sh_3), nibbles_high(qs_3.x), vec4(nh_3));
+			const vec4 w3_1_low = fma(vec4(sl_3), nibbles_low(qs_3.y), vec4(nl_3));
+			const vec4 w3_1_high = fma(vec4(sh_3), nibbles_high(qs_3.y), vec4(nh_3));
+			if (m >= 1u) {
+				const vec4 x0_low = activations.values[(xcol) + 0u];
+				const vec4 x0_high = activations.values[(xcol) + 8u + 0u];
+				const vec4 x1_low = activations.values[(xcol) + 1u];
+				const vec4 x1_high = activations.values[(xcol) + 8u + 1u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_0)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_0)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_0)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_0)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_0)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_0)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_0)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_0)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_0)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_0)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_0)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_0)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_0)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_0)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_0)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_0)
 			}
-
-			scale_low[r] = dm.x * float(sc_low);
-			scale_high[r] = dm.x * float(sc_high);
-			nbias_low[r] = -(dm.y * float(mn_low));
-			nbias_high[r] = -(dm.y * float(mn_high));
+			if (m >= 2u) {
+				const vec4 x0_low = activations.values[(xcol + 1u * x_stride) + 0u];
+				const vec4 x0_high = activations.values[(xcol + 1u * x_stride) + 8u + 0u];
+				const vec4 x1_low = activations.values[(xcol + 1u * x_stride) + 1u];
+				const vec4 x1_high = activations.values[(xcol + 1u * x_stride) + 8u + 1u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_1)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_1)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_1)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_1)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_1)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_1)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_1)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_1)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_1)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_1)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_1)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_1)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_1)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_1)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_1)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_1)
+			}
+			if (m >= 3u) {
+				const vec4 x0_low = activations.values[(xcol + 2u * x_stride) + 0u];
+				const vec4 x0_high = activations.values[(xcol + 2u * x_stride) + 8u + 0u];
+				const vec4 x1_low = activations.values[(xcol + 2u * x_stride) + 1u];
+				const vec4 x1_high = activations.values[(xcol + 2u * x_stride) + 8u + 1u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_2)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_2)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_2)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_2)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_2)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_2)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_2)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_2)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_2)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_2)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_2)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_2)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_2)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_2)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_2)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_2)
+			}
+			if (m >= 4u) {
+				const vec4 x0_low = activations.values[(xcol + 3u * x_stride) + 0u];
+				const vec4 x0_high = activations.values[(xcol + 3u * x_stride) + 8u + 0u];
+				const vec4 x1_low = activations.values[(xcol + 3u * x_stride) + 1u];
+				const vec4 x1_high = activations.values[(xcol + 3u * x_stride) + 8u + 1u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_3)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_3)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_3)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_3)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_3)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_3)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_3)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_3)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_3)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_3)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_3)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_3)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_3)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_3)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_3)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_3)
+			}
+			if (m >= 5u) {
+				const vec4 x0_low = activations.values[(xcol + 4u * x_stride) + 0u];
+				const vec4 x0_high = activations.values[(xcol + 4u * x_stride) + 8u + 0u];
+				const vec4 x1_low = activations.values[(xcol + 4u * x_stride) + 1u];
+				const vec4 x1_high = activations.values[(xcol + 4u * x_stride) + 8u + 1u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_4)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_4)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_4)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_4)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_4)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_4)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_4)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_4)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_4)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_4)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_4)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_4)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_4)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_4)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_4)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_4)
+			}
 		}
 
-		// Two qs components at a time: expand them for every row, then apply
-		// them to every column. The activation vector of a column is read once
-		// per component pair instead of once per row, and the expanded weights
-		// stay live across the whole column loop.
-		[[unroll]] for (int cp = 0; cp < 2; ++cp) {
-			const int c0 = cp * 2;
-			const int c1 = c0 + 1;
-			vec4 w0_low[ROWS_PER_LANE];
-			vec4 w0_high[ROWS_PER_LANE];
-			vec4 w1_low[ROWS_PER_LANE];
-			vec4 w1_high[ROWS_PER_LANE];
-			[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-				const uint packed0 = qs[r][c0];
-				const uint packed1 = qs[r][c1];
-				w0_low[r] = fma(vec4(scale_low[r]), nibbles_low(packed0), vec4(nbias_low[r]));
-				w0_high[r] = fma(vec4(scale_high[r]), nibbles_high(packed0), vec4(nbias_high[r]));
-				w1_low[r] = fma(vec4(scale_low[r]), nibbles_low(packed1), vec4(nbias_low[r]));
-				w1_high[r] = fma(vec4(scale_high[r]), nibbles_high(packed1), vec4(nbias_high[r]));
+		// Component pair 2/3.
+		{ // rows 0..3
+			const vec4 w0_0_low = fma(vec4(sl_0), nibbles_low(qs_0.z), vec4(nl_0));
+			const vec4 w0_0_high = fma(vec4(sh_0), nibbles_high(qs_0.z), vec4(nh_0));
+			const vec4 w0_1_low = fma(vec4(sl_0), nibbles_low(qs_0.w), vec4(nl_0));
+			const vec4 w0_1_high = fma(vec4(sh_0), nibbles_high(qs_0.w), vec4(nh_0));
+			const vec4 w1_0_low = fma(vec4(sl_1), nibbles_low(qs_1.z), vec4(nl_1));
+			const vec4 w1_0_high = fma(vec4(sh_1), nibbles_high(qs_1.z), vec4(nh_1));
+			const vec4 w1_1_low = fma(vec4(sl_1), nibbles_low(qs_1.w), vec4(nl_1));
+			const vec4 w1_1_high = fma(vec4(sh_1), nibbles_high(qs_1.w), vec4(nh_1));
+			const vec4 w2_0_low = fma(vec4(sl_2), nibbles_low(qs_2.z), vec4(nl_2));
+			const vec4 w2_0_high = fma(vec4(sh_2), nibbles_high(qs_2.z), vec4(nh_2));
+			const vec4 w2_1_low = fma(vec4(sl_2), nibbles_low(qs_2.w), vec4(nl_2));
+			const vec4 w2_1_high = fma(vec4(sh_2), nibbles_high(qs_2.w), vec4(nh_2));
+			const vec4 w3_0_low = fma(vec4(sl_3), nibbles_low(qs_3.z), vec4(nl_3));
+			const vec4 w3_0_high = fma(vec4(sh_3), nibbles_high(qs_3.z), vec4(nh_3));
+			const vec4 w3_1_low = fma(vec4(sl_3), nibbles_low(qs_3.w), vec4(nl_3));
+			const vec4 w3_1_high = fma(vec4(sh_3), nibbles_high(qs_3.w), vec4(nh_3));
+			if (m >= 1u) {
+				const vec4 x0_low = activations.values[(xcol) + 2u];
+				const vec4 x0_high = activations.values[(xcol) + 8u + 2u];
+				const vec4 x1_low = activations.values[(xcol) + 3u];
+				const vec4 x1_high = activations.values[(xcol) + 8u + 3u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_0)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_0)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_0)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_0)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_0)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_0)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_0)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_0)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_0)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_0)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_0)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_0)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_0)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_0)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_0)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_0)
 			}
-			[[unroll]] for (int j = 0; j < MAX_M; ++j) {
-				if (uint(j) >= m) {
-					continue;
-				}
-				const uint column = params.x_offset + uint(j) * x_stride + xbase;
-				const vec4 x0_low = activations.values[column + uint(c0)];
-				const vec4 x0_high = activations.values[column + 8u + uint(c0)];
-				const vec4 x1_low = activations.values[column + uint(c1)];
-				const vec4 x1_high = activations.values[column + 8u + uint(c1)];
-				[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-					Q4K_FOLD(w0_low[r], x0_low, acc[r][j])
-					Q4K_FOLD(w0_high[r], x0_high, acc[r][j])
-					Q4K_FOLD(w1_low[r], x1_low, acc[r][j])
-					Q4K_FOLD(w1_high[r], x1_high, acc[r][j])
-				}
+			if (m >= 2u) {
+				const vec4 x0_low = activations.values[(xcol + 1u * x_stride) + 2u];
+				const vec4 x0_high = activations.values[(xcol + 1u * x_stride) + 8u + 2u];
+				const vec4 x1_low = activations.values[(xcol + 1u * x_stride) + 3u];
+				const vec4 x1_high = activations.values[(xcol + 1u * x_stride) + 8u + 3u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_1)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_1)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_1)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_1)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_1)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_1)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_1)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_1)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_1)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_1)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_1)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_1)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_1)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_1)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_1)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_1)
+			}
+			if (m >= 3u) {
+				const vec4 x0_low = activations.values[(xcol + 2u * x_stride) + 2u];
+				const vec4 x0_high = activations.values[(xcol + 2u * x_stride) + 8u + 2u];
+				const vec4 x1_low = activations.values[(xcol + 2u * x_stride) + 3u];
+				const vec4 x1_high = activations.values[(xcol + 2u * x_stride) + 8u + 3u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_2)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_2)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_2)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_2)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_2)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_2)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_2)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_2)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_2)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_2)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_2)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_2)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_2)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_2)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_2)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_2)
+			}
+			if (m >= 4u) {
+				const vec4 x0_low = activations.values[(xcol + 3u * x_stride) + 2u];
+				const vec4 x0_high = activations.values[(xcol + 3u * x_stride) + 8u + 2u];
+				const vec4 x1_low = activations.values[(xcol + 3u * x_stride) + 3u];
+				const vec4 x1_high = activations.values[(xcol + 3u * x_stride) + 8u + 3u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_3)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_3)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_3)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_3)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_3)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_3)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_3)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_3)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_3)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_3)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_3)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_3)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_3)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_3)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_3)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_3)
+			}
+			if (m >= 5u) {
+				const vec4 x0_low = activations.values[(xcol + 4u * x_stride) + 2u];
+				const vec4 x0_high = activations.values[(xcol + 4u * x_stride) + 8u + 2u];
+				const vec4 x1_low = activations.values[(xcol + 4u * x_stride) + 3u];
+				const vec4 x1_high = activations.values[(xcol + 4u * x_stride) + 8u + 3u];
+				Q4K_FOLD(w0_0_low, x0_low, a_0_4)
+				Q4K_FOLD(w1_0_low, x0_low, a_1_4)
+				Q4K_FOLD(w2_0_low, x0_low, a_2_4)
+				Q4K_FOLD(w3_0_low, x0_low, a_3_4)
+				Q4K_FOLD(w0_0_high, x0_high, a_0_4)
+				Q4K_FOLD(w1_0_high, x0_high, a_1_4)
+				Q4K_FOLD(w2_0_high, x0_high, a_2_4)
+				Q4K_FOLD(w3_0_high, x0_high, a_3_4)
+				Q4K_FOLD(w0_1_low, x1_low, a_0_4)
+				Q4K_FOLD(w1_1_low, x1_low, a_1_4)
+				Q4K_FOLD(w2_1_low, x1_low, a_2_4)
+				Q4K_FOLD(w3_1_low, x1_low, a_3_4)
+				Q4K_FOLD(w0_1_high, x1_high, a_0_4)
+				Q4K_FOLD(w1_1_high, x1_high, a_1_4)
+				Q4K_FOLD(w2_1_high, x1_high, a_2_4)
+				Q4K_FOLD(w3_1_high, x1_high, a_3_4)
 			}
 		}
 	}
 
 	// Same per-column reduction tree as the single-vector kernel: one wave
 	// reduction per output row and column, in column order.
-	float partial[ROWS_PER_LANE][MAX_M];
-	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-		[[unroll]] for (int j = 0; j < MAX_M; ++j) {
-			partial[r][j] = (row_base + uint(r) < params.n && uint(j) < m)
-				? acc[r][j].x + acc[r][j].y + acc[r][j].z + acc[r][j].w
-				: 0.0;
-		}
-	}
+	const float p_0_0 = (row_base < params.n && m >= 1u) ? a_0_0 : 0.0;
+	const float p_0_1 = (row_base < params.n && m >= 2u) ? a_0_1 : 0.0;
+	const float p_0_2 = (row_base < params.n && m >= 3u) ? a_0_2 : 0.0;
+	const float p_0_3 = (row_base < params.n && m >= 4u) ? a_0_3 : 0.0;
+	const float p_0_4 = (row_base < params.n && m >= 5u) ? a_0_4 : 0.0;
+	const float p_1_0 = (row_base + 1u < params.n && m >= 1u) ? a_1_0 : 0.0;
+	const float p_1_1 = (row_base + 1u < params.n && m >= 2u) ? a_1_1 : 0.0;
+	const float p_1_2 = (row_base + 1u < params.n && m >= 3u) ? a_1_2 : 0.0;
+	const float p_1_3 = (row_base + 1u < params.n && m >= 4u) ? a_1_3 : 0.0;
+	const float p_1_4 = (row_base + 1u < params.n && m >= 5u) ? a_1_4 : 0.0;
+	const float p_2_0 = (row_base + 2u < params.n && m >= 1u) ? a_2_0 : 0.0;
+	const float p_2_1 = (row_base + 2u < params.n && m >= 2u) ? a_2_1 : 0.0;
+	const float p_2_2 = (row_base + 2u < params.n && m >= 3u) ? a_2_2 : 0.0;
+	const float p_2_3 = (row_base + 2u < params.n && m >= 4u) ? a_2_3 : 0.0;
+	const float p_2_4 = (row_base + 2u < params.n && m >= 5u) ? a_2_4 : 0.0;
+	const float p_3_0 = (row_base + 3u < params.n && m >= 1u) ? a_3_0 : 0.0;
+	const float p_3_1 = (row_base + 3u < params.n && m >= 2u) ? a_3_1 : 0.0;
+	const float p_3_2 = (row_base + 3u < params.n && m >= 3u) ? a_3_2 : 0.0;
+	const float p_3_3 = (row_base + 3u < params.n && m >= 4u) ? a_3_3 : 0.0;
+	const float p_3_4 = (row_base + 3u < params.n && m >= 5u) ? a_3_4 : 0.0;
 
 	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
 		const uint out_row = wave_row + rr;
-		[[unroll]] for (int j = 0; j < MAX_M; ++j) {
-			if (uint(j) >= m) {
-				continue;
-			}
+		if (m >= 1u) {
 			float value = 0.0;
-			[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-				value += (row_base + uint(r) == out_row) ? partial[r][j] : 0.0;
-			}
+			value += (row_base == out_row) ? p_0_0 : 0.0;
+			value += (row_base + 1u == out_row) ? p_1_0 : 0.0;
+			value += (row_base + 2u == out_row) ? p_2_0 : 0.0;
+			value += (row_base + 3u == out_row) ? p_3_0 : 0.0;
 			const float total = subgroupAdd(value);
 			if (lane == 0u && out_row < params.n) {
-				output_data.values[params.output_offset + uint(j) * params.n + out_row] = total;
+				output_data.values[params.output_offset + out_row] = total;
+			}
+		}
+		if (m >= 2u) {
+			float value = 0.0;
+			value += (row_base == out_row) ? p_0_1 : 0.0;
+			value += (row_base + 1u == out_row) ? p_1_1 : 0.0;
+			value += (row_base + 2u == out_row) ? p_2_1 : 0.0;
+			value += (row_base + 3u == out_row) ? p_3_1 : 0.0;
+			const float total = subgroupAdd(value);
+			if (lane == 0u && out_row < params.n) {
+				output_data.values[params.output_offset + 1u * params.n + out_row] = total;
+			}
+		}
+		if (m >= 3u) {
+			float value = 0.0;
+			value += (row_base == out_row) ? p_0_2 : 0.0;
+			value += (row_base + 1u == out_row) ? p_1_2 : 0.0;
+			value += (row_base + 2u == out_row) ? p_2_2 : 0.0;
+			value += (row_base + 3u == out_row) ? p_3_2 : 0.0;
+			const float total = subgroupAdd(value);
+			if (lane == 0u && out_row < params.n) {
+				output_data.values[params.output_offset + 2u * params.n + out_row] = total;
+			}
+		}
+		if (m >= 4u) {
+			float value = 0.0;
+			value += (row_base == out_row) ? p_0_3 : 0.0;
+			value += (row_base + 1u == out_row) ? p_1_3 : 0.0;
+			value += (row_base + 2u == out_row) ? p_2_3 : 0.0;
+			value += (row_base + 3u == out_row) ? p_3_3 : 0.0;
+			const float total = subgroupAdd(value);
+			if (lane == 0u && out_row < params.n) {
+				output_data.values[params.output_offset + 3u * params.n + out_row] = total;
+			}
+		}
+		if (m >= 5u) {
+			float value = 0.0;
+			value += (row_base == out_row) ? p_0_4 : 0.0;
+			value += (row_base + 1u == out_row) ? p_1_4 : 0.0;
+			value += (row_base + 2u == out_row) ? p_2_4 : 0.0;
+			value += (row_base + 3u == out_row) ? p_3_4 : 0.0;
+			const float total = subgroupAdd(value);
+			if (lane == 0u && out_row < params.n) {
+				output_data.values[params.output_offset + 4u * params.n + out_row] = total;
 			}
 		}
 	}
