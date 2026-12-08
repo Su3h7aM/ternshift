@@ -38,7 +38,9 @@ os_profile_balanced_budget_cooperates_on_rx580 :: proc(t: ^testing.T) {
 	budget := os_profile_compute_budget(.Balanced, snap)
 	testing.expect_value(t, budget.profile, Execution_Profile.Balanced)
 	testing.expect_value(t, budget.threads, 8)
-	testing.expect_value(t, budget.vram_budget_bytes, u64(5) * OS_TEST_GIB)
+	// Free VRAM is 6 GiB, so the 1 GiB balanced margin leaves 5 GiB, but the
+	// 6.5 GiB total-use ceiling leaves only 4.5 GiB on top of the 2 GiB in use.
+	testing.expect_value(t, budget.vram_budget_bytes, u64(9) * OS_TEST_GIB / 2)
 	testing.expect_value(t, budget.ram_budget_bytes, u64(17) * OS_TEST_GIB)
 	testing.expect_value(t, budget.schedule.nice_delta, BALANCED_NICE_DELTA)
 	testing.expect(t, budget.schedule.batch, "balanced runs must request batch scheduling")
@@ -53,8 +55,8 @@ os_profile_performance_budget_uses_the_whole_rx580 :: proc(t: ^testing.T) {
 	budget := os_profile_compute_budget(.Performance, os_test_rx580_host())
 	testing.expect_value(t, budget.profile, Execution_Profile.Performance)
 	testing.expect_value(t, budget.threads, 8)
-	// Free VRAM is 8 GiB; the 768 MiB margin fits, but the 7 GiB ceiling binds.
-	testing.expect_value(t, budget.vram_budget_bytes, u64(7) * OS_TEST_GIB)
+	// Free VRAM is 8 GiB; the 768 MiB margin fits, but the 6.5 GiB total-use ceiling binds.
+	testing.expect_value(t, budget.vram_budget_bytes, VRAM_TOTAL_USED_CEILING_BYTES)
 	testing.expect_value(t, budget.ram_budget_bytes, u64(17) * OS_TEST_GIB + OS_TEST_GIB / 2)
 	testing.expect_value(t, budget.schedule, Scheduling_Hints{})
 	testing.expect_value(t, budget.gpu, Gpu_Hints{})
@@ -81,16 +83,26 @@ os_profile_performance_keeps_a_tighter_vram_margin :: proc(t: ^testing.T) {
 }
 
 @(test)
-os_profile_vram_budget_never_crosses_the_ceiling :: proc(t: ^testing.T) {
+os_profile_vram_budget_never_crosses_the_total_used_ceiling :: proc(t: ^testing.T) {
 	snap := Linux_Resource_Snapshot {
 		mem_available_bytes = u64(24) * OS_TEST_GIB,
 		vram_total_bytes    = u64(12) * OS_TEST_GIB,
+		vram_used_bytes     = u64(1) * OS_TEST_GIB,
 		physical_cores      = 8,
 		logical_cores       = 16,
 	}
 	for profile in Execution_Profile {
 		budget := os_profile_compute_budget(profile, snap)
-		testing.expect_value(t, budget.vram_budget_bytes, VRAM_BUDGET_CEILING_BYTES)
+		testing.expect_value(
+			t,
+			budget.vram_budget_bytes,
+			VRAM_TOTAL_USED_CEILING_BYTES - snap.vram_used_bytes,
+		)
+		testing.expect(
+			t,
+			snap.vram_used_bytes + budget.vram_budget_bytes <= VRAM_TOTAL_USED_CEILING_BYTES,
+			"total VRAM use cannot cross the ceiling",
+		)
 	}
 }
 
@@ -99,7 +111,9 @@ os_profile_balanced_vram_shrinks_with_live_use :: proc(t: ^testing.T) {
 	snap := os_test_rx580_host()
 	snap.vram_used_bytes = u64(6) * OS_TEST_GIB
 	budget := os_profile_compute_budget(.Balanced, snap)
-	testing.expect_value(t, budget.vram_budget_bytes, u64(1) * OS_TEST_GIB)
+	// Free VRAM is 2 GiB; the 1 GiB margin would leave 1 GiB, but the 6.5 GiB
+	// total-use ceiling leaves only 0.5 GiB on top of the 6 GiB already in use.
+	testing.expect_value(t, budget.vram_budget_bytes, OS_TEST_GIB / 2)
 
 	snap.vram_used_bytes = u64(8) * OS_TEST_GIB
 	budget = os_profile_compute_budget(.Balanced, snap)
@@ -283,8 +297,8 @@ linux_resource_snapshot_probe_reads_live_host :: proc(t: ^testing.T) {
 	)
 	testing.expect(
 		t,
-		budget.vram_budget_bytes <= VRAM_BUDGET_CEILING_BYTES,
-		"VRAM budget cannot cross the ceiling",
+		budget.vram_budget_bytes <= VRAM_TOTAL_USED_CEILING_BYTES,
+		"VRAM budget cannot cross the total-use ceiling",
 	)
 }
 

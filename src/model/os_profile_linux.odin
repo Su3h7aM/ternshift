@@ -24,11 +24,13 @@ Execution_Profile :: enum {
 	Performance,
 }
 
-// VRAM_BUDGET_CEILING_BYTES caps the model budget in both profiles. On the 8 GiB
-// card measured for this project, total VRAM use above roughly 7.4 GiB pushes the
-// driver and compositor into eviction thrash, so the engine never budgets past
-// 7 GiB regardless of how much the sysfs counters claim is free.
-VRAM_BUDGET_CEILING_BYTES :: u64(7 << 30)
+// VRAM_TOTAL_USED_CEILING_BYTES caps total VRAM use (already-used VRAM plus
+// this run's budget) in both profiles. On the 8 GiB card measured for this
+// project, total VRAM use above roughly 7.4 GiB pushes the driver and
+// compositor into eviction thrash (about a 2x slowdown), and a 7 GiB budget
+// alone let the peak reach ~7.2-7.3 GiB. So a run's budget is also limited
+// to whatever room remains below this ceiling, on top of its free-VRAM margin.
+VRAM_TOTAL_USED_CEILING_BYTES :: u64(13 << 29) // 6.5 GiB
 
 // BALANCED_VRAM_MARGIN_BYTES is free VRAM a balanced run leaves for the
 // compositor, driver bookkeeping and allocator fragmentation.
@@ -289,8 +291,9 @@ linux_parse_cpu_topology :: proc(text: string) -> (physical, logical: int) {
 //
 // VRAM is sized from the free VRAM the sysfs counters report (Vulkan's
 // VK_EXT_memory_budget reports zero on this RADV) minus the profile's margin,
-// never above VRAM_BUDGET_CEILING_BYTES. RAM is sized from MemAvailable minus
-// the profile's margin. Neither profile reserves a fixed percentage of the
+// and never lets total VRAM use (already used plus this budget) cross
+// VRAM_TOTAL_USED_CEILING_BYTES. RAM is sized from MemAvailable minus the
+// profile's margin. Neither profile reserves a fixed percentage of the
 // machine: an idle host runs at full speed in both.
 //
 // Explicit positive overrides replace the computed value for their field.
@@ -308,11 +311,12 @@ os_profile_compute_budget :: proc(
 		gpu      = os_profile_gpu_hints(profile),
 	}
 	free_vram := profile_sat_sub(snap.vram_total_bytes, snap.vram_used_bytes)
+	total_room := profile_sat_sub(VRAM_TOTAL_USED_CEILING_BYTES, snap.vram_used_bytes)
 	switch profile {
 	case .Balanced:
 		budget.vram_budget_bytes = min(
 			profile_sat_sub(free_vram, BALANCED_VRAM_MARGIN_BYTES),
-			VRAM_BUDGET_CEILING_BYTES,
+			total_room,
 		)
 		budget.ram_budget_bytes = profile_sat_sub(
 			snap.mem_available_bytes,
@@ -321,7 +325,7 @@ os_profile_compute_budget :: proc(
 	case .Performance:
 		budget.vram_budget_bytes = min(
 			profile_sat_sub(free_vram, PERFORMANCE_VRAM_MARGIN_BYTES),
-			VRAM_BUDGET_CEILING_BYTES,
+			total_room,
 		)
 		budget.ram_budget_bytes = profile_sat_sub(
 			snap.mem_available_bytes,

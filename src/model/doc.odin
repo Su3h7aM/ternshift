@@ -22,8 +22,8 @@
 // it, and slices long prefill submissions so a non-preemptible Polaris dispatch
 // never holds the compositor off for more than a few milliseconds. Performance
 // leaves CPU and I/O priority at the default and submits a prefill batch whole.
-// VRAM is sized from the free VRAM sysfs reports minus a profile margin and is
-// never budgeted above `VRAM_BUDGET_CEILING_BYTES`; RAM is sized from
+// VRAM is sized from the free VRAM sysfs reports minus a profile margin, and
+// total VRAM use never crosses `VRAM_TOTAL_USED_CEILING_BYTES`; RAM is sized from
 // `MemAvailable` minus a profile margin. Neither profile reserves a fixed
 // fraction of the machine, so an idle host runs at full speed in both.
 //
