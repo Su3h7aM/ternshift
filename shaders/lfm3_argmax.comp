@@ -1,4 +1,7 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : enable
 
 // Greedy argmax over the logits vector, one pass with a host-side finish:
@@ -13,6 +16,14 @@
 // Floats are compared through a monotone integer map so a single unsigned
 // compare covers negative logits too:
 //   key(f) = bits < 0 ? ~bits : bits | 0x80000000
+//
+// A workgroup is 256 invocations = four Wave64 subgroups (the executor refuses
+// to start on anything but 64-lane subgroups). Every invocation folds its
+// PER_THREAD slots into a (key, index) pair in registers, each wave reduces
+// with one `subgroupMax`, and the four wave winners merge across a single
+// barrier. Ties keep the lower invocation, exactly like the shared-memory tree
+// this replaces: within a wave the lowest lane holding the winning key wins,
+// across waves the lowest wave wins.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -34,8 +45,10 @@ layout(push_constant) uniform Params {
 #define LANES 256u
 // Logits per thread; a group covers LANES * PER_THREAD entries.
 #define PER_THREAD 4u
+#define WAVE 64u
 
-shared uvec2 best[LANES];
+// One (key, index) winner per wave; LANES / WAVE slots.
+shared uvec2 wave_best[LANES / WAVE];
 
 uint order_key(float value) {
 	const uint bits = floatBitsToUint(value);
@@ -45,6 +58,8 @@ uint order_key(float value) {
 void main() {
 	const uint tid = gl_LocalInvocationID.x;
 	const uint base = gl_WorkGroupID.x * LANES * PER_THREAD;
+	const uint wave = tid / WAVE;
+	const uint lane = gl_SubgroupInvocationID;
 
 	uint best_key = 0u;
 	uint best_index = 0u;
@@ -61,17 +76,25 @@ void main() {
 		}
 	}
 
-	best[tid] = uvec2(best_key, best_index);
-	barrier();
-	for (uint stride = LANES / 2u; stride > 0u; stride >>= 1u) {
-		if (tid < stride) {
-			const uvec2 here = best[tid];
-			const uvec2 other = best[tid + stride];
-			best[tid] = other.x > here.x ? other : here;
-		}
-		barrier();
+	// Wave reduction. Lanes that miss the wave-max key offer WAVE - 1 to the
+	// min, so `wave_lane` is the lowest lane holding the max key and the
+	// winning index is that lane's own candidate -- the same candidate the
+	// shared-memory tree kept for this wave.
+	const uint wave_key = subgroupMax(best_key);
+	const uint wave_lane = subgroupMin(best_key == wave_key ? lane : WAVE - 1u);
+	const uint wave_index = subgroupBroadcast(best_index, wave_lane);
+
+	if (lane == 0u) {
+		wave_best[wave] = uvec2(wave_key, wave_index);
 	}
+	// The one barrier of the kernel: publish the wave winners.
+	barrier();
 	if (tid == 0u) {
-		partials.candidates[gl_WorkGroupID.x] = best[0];
+		uvec2 winner = wave_best[0];
+		[[unroll]] for (uint w = 1u; w < LANES / WAVE; ++w) {
+			const uvec2 other = wave_best[w];
+			winner = other.x > winner.x ? other : winner;
+		}
+		partials.candidates[gl_WorkGroupID.x] = winner;
 	}
 }
