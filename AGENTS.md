@@ -30,3 +30,10 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - Add focused `@(test)` procedures for observable behavior and regressions.
 - Keep tests deterministic and run them with `ODIN_TEST_THREADS=1`.
 - Use `mise run test-asan` when changing pointer, allocator, container, or foreign-memory code.
+
+## Resource profiles and benchmarks
+
+- The engine has two runtime profiles: `Balanced` (default) and `Performance` (CLI `--profile balanced|performance`).
+- `Balanced` is not a set of hard caps. It uses as much of the hardware as it can, but must never saturate the machine or freeze the desktop; coexistence with other apps is left to the OS (low scheduling and I/O priority, short GPU submissions, VRAM/RAM sized from what is free with a small margin).
+- `Performance` takes the whole machine.
+- Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
