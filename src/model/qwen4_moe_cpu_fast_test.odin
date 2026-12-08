@@ -548,7 +548,9 @@ qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
 	ff :: 256
 	experts :: 12
 	top_k :: 4
-	max_tokens :: 64
+	// Large enough for the tile-boundary parity phase below: seven experts'
+	// worth of buckets of up to 70 entries each.
+	max_tokens :: 560
 
 	fixture: Moe_Cpu_Fixture
 	if !moe_cpu_fixture_init(&fixture, 1, experts, dim, ff, .Q4_K) {
@@ -626,6 +628,100 @@ qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
 		}
 		_, rel_err := moe_cpu_error(got, want)
 		testing.expectf(t, rel_err <= 2e-4, "tiled buckets tc=%d rel_err=%v", tc, rel_err)
+	}
+
+	// Tile-boundary parity. One bucket per expert, each bucket holding exactly
+	// `count` entries, so the tiled parallel body gathers `count` rows per
+	// expert and every count below, at and past the tile must reproduce the
+	// per-token `mat_vec` pass byte for byte: raising the tile may only change
+	// how many entries share one expert entry, never one token's arithmetic.
+	testing.expect_value(t, workspace.worker_tile_cap, QWEN4_MOE_CPU_BUCKET_TILE)
+
+	tile_experts :: 8
+	tile_routes: Qwen4_Batch_Routes
+	if !qwen4_batch_routes_init(&tile_routes, max_tokens, tile_experts, 1) {
+		testing.expect(t, false, "tile-boundary routes init failed")
+		return
+	}
+	defer qwen4_batch_routes_destroy(&tile_routes)
+
+	tile_ids := make([]i32, max_tokens)
+	defer delete(tile_ids)
+	tile_weights := make([]f32, max_tokens)
+	defer delete(tile_weights)
+
+	for count in ([]int{1, 8, 9, 31, 32, 33, 70}) {
+		tokens := count*tile_experts
+		for token in 0..<tokens {
+			tile_ids[token] = i32(token%tile_experts)
+			tile_weights[token] = f32(token%5+1)*0.02
+		}
+		if !testing.expectf(
+			t,
+			qwen4_batch_routes_build(&tile_routes, tokens, tile_ids[:tokens], tile_weights[:tokens]),
+			"count=%d routes build failed",
+			count,
+		) {
+			continue
+		}
+		testing.expect(t, qwen4_batch_routes_split_by_slabs(&tile_routes, nil))
+		if !testing.expectf(
+			t,
+			len(tile_routes.cpu_buckets) == tile_experts,
+			"count=%d active buckets=%d",
+			count,
+			len(tile_routes.cpu_buckets),
+		) {
+			continue
+		}
+		for &bucket in tile_routes.cpu_buckets {
+			testing.expectf(
+				t,
+				int(bucket.count) == count,
+				"count=%d expert %d negcount %d",
+				count,
+				bucket.expert_id,
+				bucket.count,
+			)
+		}
+
+		tile_got := make([]f32, tokens*dim)
+		tile_want := make([]f32, tokens*dim)
+		if testing.expectf(
+			t,
+			qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &tile_routes, x, tile_got, &pool),
+			"count=%d bucket run failed",
+			count,
+		) {
+			for token in 0..<tokens {
+				moe_cpu_reference_expert(
+					&reference,
+					&fixture.blocks[0],
+					int(tile_ids[token]),
+					tile_weights[token],
+					x[token*dim:(token+1)*dim],
+					tile_want[token*dim:(token+1)*dim],
+					dim,
+					ff,
+				)
+			}
+			differing := 0
+			for value, index in tile_got {
+				if value != tile_want[index] {
+					differing += 1
+				}
+			}
+			testing.expectf(
+				t,
+				differing == 0,
+				"count=%d tile: %d of %d values differ from per-token mat_vec",
+				count,
+				differing,
+				len(tile_got),
+			)
+		}
+		delete(tile_got)
+		delete(tile_want)
 	}
 }
 

@@ -40,9 +40,17 @@ QWEN4_MOE_CPU_CACHE_LINE :: 64
 QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN :: 6
 
 // QWEN4_MOE_CPU_BUCKET_TILE caps the per-worker token tile used when
-// streaming a multi-token CPU bucket, matching cpu.MAT_TOKENS_PER_TILE so
-// weights unpack once per up to 8 tokens inside the worker's L1 cache.
-QWEN4_MOE_CPU_BUCKET_TILE :: 8
+// streaming a multi-token CPU bucket. A prefill bucket averages ~16 tokens per
+// expert, so the tile is large enough to hold a whole bucket in one gathered
+// chunk: the bucket loop enters the projection kernels once per expert instead
+// of once per 8 entries, and the caller's weight scan is not restarted inside
+// the bucket. It stays a compile-time bound because the tile is a stack-fixed
+// pair of gather arrays and sizes the worker's activation scratch.
+//
+// The tile bounds the chunk, not the arithmetic: cpu.mat_mul keeps its own
+// 8-lane output tile and each lane's dot order is unchanged, so any tile size
+// gives the per-token mat_vec result byte for byte.
+QWEN4_MOE_CPU_BUCKET_TILE :: 32
 
 // QWEN4_MOE_CPU_DEFAULT_EXPERTS and QWEN4_MOE_CPU_DEFAULT_LAYERS size the warm
 // bitset to the observed model: 256 routed experts in each of 40 trunk blocks,
@@ -617,6 +625,13 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 // the decode runner's per-entry mat-vec sequence (gate and up share the
 // worker's encoded input row, down consumes the SwiGLU product). Buckets were
 // validated and touched warm before dispatch, so this body never fails.
+//
+// Entries are gathered in chunks of `worker_tile_cap`. A bucket no larger than
+// the tile - which covers the whole prefill average - is therefore one gathered
+// chunk, and the expert's projections are entered once for it instead of once
+// per 8 entries. Larger buckets keep the chunking, and every chunk stays
+// byte-identical to the per-token pass because the kernels tile per 8 lanes
+// without changing any single row's dot order.
 @(private)
 qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Qwen4_Moe_Cpu_Buckets_Job)(user_data)
