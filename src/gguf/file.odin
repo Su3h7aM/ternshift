@@ -1,0 +1,669 @@
+package gguf
+
+import "core:mem"
+import "core:os"
+import "core:strings"
+
+// File is a parsed GGUF model: every shard, the metadata table and the tensor
+// table of the whole model, not just of shard 0. All memory it owns is released
+// by `close`, which also frees the `File` itself.
+File :: struct {
+	allocator:        mem.Allocator,
+	path:             string,
+	version:          u32,
+	alignment:        u64,
+	split_count:      u32,
+	declared_tensors: u64,
+	shards:           [dynamic]Shard,
+	kvs:              [dynamic]KV,
+	kv_index:         map[string]int,
+	tensors:          [dynamic]Tensor,
+	tensor_index:     map[string]u32,
+}
+
+// Header is the parsed content of one shard, before it is merged into a `File`.
+@(private)
+Header :: struct {
+	kvs:              [dynamic]KV,
+	tensors:          []Tensor,
+	version:          u32,
+	alignment:        u64,
+	data_offset:      u64,
+	split_no:         u32,
+	split_count:      u32,
+	declared_tensors: u64,
+}
+
+// open opens a GGUF model, single or split. Split models are detected from the
+// `-NNNNN-of-MMMMM.gguf` naming convention and every sibling shard is opened
+// with the same mode.
+//
+// The returned file owns everything; release it with `close`.
+open :: proc(
+	path: string,
+	mode := Open_Mode.Auto,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (file: ^File, err: Error) {
+	paths, is_split := resolve_split_paths(path, allocator, loc)
+	if !is_split {
+		return open_split([]string{path}, mode, allocator, loc)
+	}
+	defer {
+		for shard_path in paths {
+			delete(shard_path, allocator)
+		}
+		delete(paths, allocator)
+	}
+	return open_split(paths, mode, allocator, loc)
+}
+
+// open_split opens a split model from explicit shard paths, in shard order with
+// shard 00001 first. Every shard's `split.no` and `split.count` are checked
+// against its position, so passing the shards out of order fails loudly.
+open_split :: proc(
+	paths: []string,
+	mode := Open_Mode.Auto,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (file: ^File, err: Error) {
+	if len(paths) == 0 {
+		return nil, .Invalid_Argument
+	}
+	created, alloc_err := new(File, allocator, loc)
+	if alloc_err != nil {
+		return nil, .Out_Of_Memory
+	}
+	created.allocator = allocator
+	created.alignment = DEFAULT_ALIGNMENT
+	created.split_count = 1
+	file = created
+	defer if err != .None {
+		close(file)
+		file = nil
+	}
+	first_path, clone_err := strings.clone(paths[0], allocator, loc)
+	if clone_err != nil {
+		err = .Out_Of_Memory
+		return
+	}
+	file.path = first_path
+
+	expected := u32(len(paths))
+	for path, index in paths {
+		if load_err := load_shard(file, path, mode, u32(index), expected, loc); load_err != .None {
+			err = load_err
+			return
+		}
+	}
+	if u32(len(file.shards)) != file.split_count {
+		err = .Missing_Shard
+		return
+	}
+	if file.declared_tensors != 0 && file.declared_tensors != u64(len(file.tensors)) {
+		err = .Shard_Mismatch
+		return
+	}
+	return
+}
+
+// close unmaps every shard, closes every descriptor, frees all metadata and
+// tensor names, and frees `file` itself. A nil file is a no-op.
+close :: proc(file: ^File) {
+	if file == nil {
+		return
+	}
+	allocator := file.allocator
+	destroy_file_contents(file)
+	free(file, allocator)
+}
+
+@(private)
+destroy_file_contents :: proc(file: ^File) {
+	allocator := file.allocator
+	for kv in file.kvs {
+		delete(kv.key, allocator)
+		value_destroy(kv.value, allocator)
+	}
+	delete(file.kvs)
+	delete(file.kv_index)
+	for tensor in file.tensors {
+		delete(tensor.name, allocator)
+	}
+	delete(file.tensors)
+	delete(file.tensor_index)
+	for &shard in file.shards {
+		shard_destroy(&shard, allocator)
+	}
+	delete(file.shards)
+	delete(file.path, allocator)
+	file^ = {}
+}
+
+// shard_count is the number of files this model spans.
+shard_count :: proc(file: ^File) -> int {
+	return len(file.shards)
+}
+
+// tensor_count is the number of tensors across every shard.
+tensor_count :: proc(file: ^File) -> int {
+	return len(file.tensors)
+}
+
+// is_mapped reports whether shard `index` is memory mapped. A cold shard has no
+// mapping at all and every read goes through `pread`.
+is_mapped :: proc(file: ^File, index: int) -> bool {
+	if index < 0 || index >= len(file.shards) {
+		return false
+	}
+	return len(file.shards[index].mapped) > 0
+}
+
+// find_tensor looks a tensor up by name in O(1). The result points into the
+// file's tensor table and stays valid until `close`.
+find_tensor :: proc(file: ^File, name: string) -> (^Tensor, bool) {
+	index, found := file.tensor_index[name]
+	if !found {
+		return nil, false
+	}
+	return &file.tensors[int(index)], true
+}
+
+// tensor_bytes returns the whole encoded tensor as a read-only view. It only
+// succeeds for a memory mapped shard; a cold tensor must be read with
+// `read_tensor_range`. The view borrows the shard mapping.
+tensor_bytes :: proc(file: ^File, tensor: ^Tensor) -> ([]u8, bool) {
+	if tensor == nil || int(tensor.shard) >= len(file.shards) {
+		return nil, false
+	}
+	shard := &file.shards[tensor.shard]
+	if len(shard.mapped) == 0 {
+		return nil, false
+	}
+	start := shard.data_offset + tensor.offset
+	if start > u64(len(shard.mapped)) || tensor.nbytes > u64(len(shard.mapped)) - start {
+		return nil, false
+	}
+	return shard.mapped[int(start):int(start + tensor.nbytes)], true
+}
+
+// read_tensor_range copies `len(dst)` bytes of `tensor` starting at
+// `rel_byte_offset` into `dst` and reports how many bytes were copied.
+//
+// Mapped shards copy straight out of the mapping; cold shards use `pread`, so a
+// 20 GiB shard can be read without ever creating a mapping for it.
+read_tensor_range :: proc(
+	file: ^File,
+	tensor: ^Tensor,
+	rel_byte_offset: u64,
+	dst: []u8,
+) -> (read: int, err: Error) {
+	if tensor == nil || int(tensor.shard) >= len(file.shards) {
+		return 0, .Invalid_Argument
+	}
+	if rel_byte_offset > tensor.nbytes {
+		return 0, .Tensor_Out_Of_Bounds
+	}
+	length := u64(len(dst))
+	if length > tensor.nbytes - rel_byte_offset {
+		return 0, .Tensor_Out_Of_Bounds
+	}
+	if len(dst) == 0 {
+		return 0, .None
+	}
+	shard := &file.shards[tensor.shard]
+	start := shard.data_offset + tensor.offset + rel_byte_offset
+	if len(shard.mapped) > 0 {
+		if start > u64(len(shard.mapped)) || length > u64(len(shard.mapped)) - start {
+			return 0, .Tensor_Out_Of_Bounds
+		}
+		copy(dst, shard.mapped[int(start):int(start + length)])
+		return len(dst), .None
+	}
+	copied, _ := os.read_at(shard.file, dst, i64(start))
+	if copied != len(dst) {
+		return copied, .Read_Failed
+	}
+	return copied, .None
+}
+
+// load_shard opens, parses and merges one shard into `file`.
+@(private)
+load_shard :: proc(
+	file: ^File,
+	path: string,
+	mode: Open_Mode,
+	index: u32,
+	expected: u32,
+	loc := #caller_location,
+) -> (err: Error) {
+	shard := shard_open(path, mode, index, file.allocator, loc) or_return
+	defer if err != .None {
+		shard_destroy(&shard, file.allocator)
+	}
+	header := parse_shard(&shard, file.allocator, loc) or_return
+	defer if err != .None {
+		header_destroy(&header, file.allocator)
+	}
+
+	if header.split_count > expected {
+		return .Missing_Shard
+	}
+	if header.split_count != 0 && header.split_count != expected {
+		return .Shard_Mismatch
+	}
+	if index == 0 {
+		if header.split_no != 0 {
+			return .Shard_Mismatch
+		}
+		file.version = header.version
+		file.alignment = header.alignment
+		if header.split_count > 0 {
+			file.split_count = header.split_count
+		}
+	} else {
+		if header.version != file.version || header.alignment != file.alignment {
+			return .Shard_Mismatch
+		}
+		if header.split_no != index {
+			return .Shard_Mismatch
+		}
+	}
+	if header.declared_tensors != 0 {
+		file.declared_tensors = header.declared_tensors
+	}
+	if len(file.shards) != int(index) {
+		return .Shard_Mismatch
+	}
+
+	shard.version = header.version
+	shard.alignment = header.alignment
+	shard.data_offset = header.data_offset
+	shard.split_no = header.split_no
+	shard.split_count = header.split_count
+	shard.n_tensors = u32(len(header.tensors))
+	append(&file.shards, shard)
+	merge_header(file, &header, index)
+	return .None
+}
+
+// merge_header moves the header's owned strings into the file. The header is
+// left empty, so `header_destroy` becomes a no-op after a successful merge.
+@(private)
+merge_header :: proc(file: ^File, header: ^Header, index: u32) {
+	for kv in header.kvs {
+		if _, exists := file.kv_index[kv.key]; exists {
+			delete(kv.key, file.allocator)
+			value_destroy(kv.value, file.allocator)
+			continue
+		}
+		append(&file.kvs, kv)
+		file.kv_index[kv.key] = len(file.kvs) - 1
+	}
+	delete(header.kvs)
+	header.kvs = nil
+
+	for tensor in header.tensors {
+		if _, exists := file.tensor_index[tensor.name]; exists {
+			delete(tensor.name, file.allocator)
+			continue
+		}
+		moved := tensor
+		moved.shard = index
+		append(&file.tensors, moved)
+		file.tensor_index[moved.name] = u32(len(file.tensors) - 1)
+	}
+	delete(header.tensors, file.allocator)
+	header.tensors = nil
+}
+
+@(private)
+header_destroy :: proc(header: ^Header, allocator: mem.Allocator) {
+	for kv in header.kvs {
+		delete(kv.key, allocator)
+		value_destroy(kv.value, allocator)
+	}
+	delete(header.kvs)
+	for tensor in header.tensors {
+		delete(tensor.name, allocator)
+	}
+	delete(header.tensors, allocator)
+	header^ = {}
+}
+
+@(private)
+header_lookup :: proc(header: ^Header, key: string) -> (^KV, bool) {
+	for index in 0 ..< len(header.kvs) {
+		if header.kvs[index].key == key {
+			return &header.kvs[index], true
+		}
+	}
+	return nil, false
+}
+
+// parse_shard reads a shard header through the buffered pread reader. It stops
+// at the payload offset, so no tensor page is ever touched.
+@(private)
+parse_shard :: proc(
+	shard: ^Shard,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> (header: Header, err: Error) {
+	reader: Reader
+	if err = reader_init(&reader, shard.file, shard.size, allocator); err != .None {
+		return
+	}
+	defer reader_destroy(&reader)
+	defer if err != .None {
+		header_destroy(&header, allocator)
+	}
+	header.alignment = DEFAULT_ALIGNMENT
+
+	magic, magic_err := reader_view(&reader, len(GGUF_MAGIC))
+	if magic_err != .None {
+		return header, magic_err
+	}
+	if string(magic) != GGUF_MAGIC {
+		return header, .Bad_Magic
+	}
+	version, version_err := reader_u32(&reader)
+	if version_err != .None {
+		return header, version_err
+	}
+	if version != 2 && version != 3 {
+		return header, .Unsupported_Version
+	}
+	header.version = version
+
+	declared_tensors, tensor_err := reader_u64(&reader)
+	if tensor_err != .None {
+		return header, tensor_err
+	}
+	declared_kvs, kv_err := reader_u64(&reader)
+	if kv_err != .None {
+		return header, kv_err
+	}
+	if declared_tensors > MAX_METADATA_ENTRIES || declared_kvs > MAX_METADATA_ENTRIES {
+		return header, .Too_Many_Entries
+	}
+
+	kvs, kvs_err := make([dynamic]KV, 0, int(declared_kvs), allocator, loc)
+	if kvs_err != nil {
+		return header, .Out_Of_Memory
+	}
+	header.kvs = kvs
+	for _ in 0 ..< int(declared_kvs) {
+		key, key_err := reader_string(&reader, allocator)
+		if key_err != .None {
+			return header, key_err
+		}
+		raw_type, type_err := reader_u32(&reader)
+		if type_err != .None {
+			delete(key, allocator)
+			return header, type_err
+		}
+		value_type, type_ok := value_type_from_raw(raw_type)
+		if !type_ok {
+			delete(key, allocator)
+			return header, .Invalid_Value_Type
+		}
+		value, value_err := parse_value(&reader, value_type, 0, allocator)
+		if value_err != .None {
+			delete(key, allocator)
+			return header, value_err
+		}
+		append(&header.kvs, KV{key = key, value = value})
+	}
+
+	if kv, found := header_lookup(&header, "general.alignment"); found {
+		alignment, alignment_ok := value_u64(kv.value)
+		if !alignment_ok || alignment == 0 || alignment > u64(1 << 20) || alignment & (alignment - 1) != 0 {
+			return header, .Bad_Alignment
+		}
+		header.alignment = alignment
+	}
+
+	tensors, tensors_err := make([]Tensor, int(declared_tensors), allocator, loc)
+	if tensors_err != nil {
+		return header, .Out_Of_Memory
+	}
+	header.tensors = tensors
+	for index in 0 ..< int(declared_tensors) {
+		tensor := &header.tensors[index]
+		name, name_err := reader_string(&reader, allocator)
+		if name_err != .None {
+			return header, name_err
+		}
+		tensor.name = name
+		dims, dims_err := reader_u32(&reader)
+		if dims_err != .None {
+			return header, dims_err
+		}
+		if dims == 0 || dims > MAX_TENSOR_DIMS {
+			return header, .Too_Many_Dims
+		}
+		tensor.n_dims = dims
+		for dim in 0 ..< int(dims) {
+			extent, extent_err := reader_u64(&reader)
+			if extent_err != .None {
+				return header, extent_err
+			}
+			tensor.dims[dim] = extent
+		}
+		raw_kind, kind_err := reader_u32(&reader)
+		if kind_err != .None {
+			return header, kind_err
+		}
+		kind, kind_ok := ggml_type_from_raw(raw_kind)
+		if !kind_ok {
+			return header, .Invalid_GGML_Type
+		}
+		tensor.type = kind
+		offset, offset_err := reader_u64(&reader)
+		if offset_err != .None {
+			return header, offset_err
+		}
+		tensor.offset = offset
+		nbytes, nbytes_ok := tensor_nbytes(tensor)
+		if !nbytes_ok {
+			return header, .Bad_Tensor_Size
+		}
+		tensor.nbytes = nbytes
+	}
+
+	header.data_offset = align_up(reader_tell(&reader), header.alignment)
+	if header.data_offset > shard.size {
+		return header, .Truncated
+	}
+	payload := shard.size - header.data_offset
+	for tensor in header.tensors {
+		if tensor.offset > payload || tensor.nbytes > payload - tensor.offset {
+			return header, .Tensor_Out_Of_Bounds
+		}
+	}
+
+	if kv, found := header_lookup(&header, "split.no"); found {
+		split_no, ok := value_u64(kv.value)
+		if !ok || split_no > u64(max(u32)) {
+			return header, .Shard_Mismatch
+		}
+		header.split_no = u32(split_no)
+	}
+	if kv, found := header_lookup(&header, "split.count"); found {
+		split_count, ok := value_u64(kv.value)
+		if !ok || split_count == 0 || split_count > u64(max(u32)) {
+			return header, .Shard_Mismatch
+		}
+		header.split_count = u32(split_count)
+	}
+	if kv, found := header_lookup(&header, "split.tensors.count"); found {
+		declared, ok := value_u64(kv.value)
+		if !ok {
+			return header, .Shard_Mismatch
+		}
+		header.declared_tensors = declared
+	}
+	return header, .None
+}
+
+// parse_value decodes one metadata value, recursing for ARRAY.
+@(private)
+parse_value :: proc(
+	reader: ^Reader,
+	value_type: Value_Type,
+	depth: int,
+	allocator: mem.Allocator,
+) -> (Value, Error) {
+	switch value_type {
+	case .U8:
+		value, err := reader_u8(reader)
+		return Value(value), err
+	case .I8:
+		value, err := reader_i8(reader)
+		return Value(value), err
+	case .U16:
+		value, err := reader_u16(reader)
+		return Value(value), err
+	case .I16:
+		value, err := reader_i16(reader)
+		return Value(value), err
+	case .U32:
+		value, err := reader_u32(reader)
+		return Value(value), err
+	case .I32:
+		value, err := reader_i32(reader)
+		return Value(value), err
+	case .F32:
+		value, err := reader_f32(reader)
+		return Value(value), err
+	case .Bool:
+		value, err := reader_bool(reader)
+		return Value(value), err
+	case .String:
+		value, err := reader_string(reader, allocator)
+		return Value(value), err
+	case .U64:
+		value, err := reader_u64(reader)
+		return Value(value), err
+	case .I64:
+		value, err := reader_i64(reader)
+		return Value(value), err
+	case .F64:
+		value, err := reader_f64(reader)
+		return Value(value), err
+	case .Array:
+		array, err := parse_array(reader, depth, allocator)
+		return Value(array), err
+	}
+	unreachable()
+}
+
+// parse_array decodes the element type and length of an ARRAY, then its data.
+@(private)
+parse_array :: proc(reader: ^Reader, depth: int, allocator: mem.Allocator) -> (Array, Error) {
+	if depth >= MAX_NESTING_DEPTH {
+		return {}, .Too_Many_Entries
+	}
+	raw_type, type_err := reader_u32(reader)
+	if type_err != .None {
+		return {}, type_err
+	}
+	element_type, type_ok := value_type_from_raw(raw_type)
+	if !type_ok {
+		return {}, .Invalid_Value_Type
+	}
+	count, count_err := reader_u64(reader)
+	if count_err != .None {
+		return {}, count_err
+	}
+	if count > MAX_ARRAY_LEN {
+		return {}, .Too_Many_Entries
+	}
+	data, data_err := parse_array_data(reader, element_type, int(count), depth + 1, allocator)
+	if data_err != .None {
+		return {}, data_err
+	}
+	return Array{elem = element_type, count = count, data = data}, .None
+}
+
+// parse_array_data allocates one typed slice per array, which keeps later
+// metadata lookups allocation free.
+@(private)
+parse_array_data :: proc(
+	reader: ^Reader,
+	element_type: Value_Type,
+	count: int,
+	depth: int,
+	allocator: mem.Allocator,
+) -> (Array_Data, Error) {
+	switch element_type {
+	case .U8:
+		values, err := read_typed_array(reader, count, allocator, reader_u8)
+		return Array_Data(values), err
+	case .I8:
+		values, err := read_typed_array(reader, count, allocator, reader_i8)
+		return Array_Data(values), err
+	case .U16:
+		values, err := read_typed_array(reader, count, allocator, reader_u16)
+		return Array_Data(values), err
+	case .I16:
+		values, err := read_typed_array(reader, count, allocator, reader_i16)
+		return Array_Data(values), err
+	case .U32:
+		values, err := read_typed_array(reader, count, allocator, reader_u32)
+		return Array_Data(values), err
+	case .I32:
+		values, err := read_typed_array(reader, count, allocator, reader_i32)
+		return Array_Data(values), err
+	case .F32:
+		values, err := read_typed_array(reader, count, allocator, reader_f32)
+		return Array_Data(values), err
+	case .Bool:
+		values, err := read_typed_array(reader, count, allocator, reader_bool)
+		return Array_Data(values), err
+	case .U64:
+		values, err := read_typed_array(reader, count, allocator, reader_u64)
+		return Array_Data(values), err
+	case .I64:
+		values, err := read_typed_array(reader, count, allocator, reader_i64)
+		return Array_Data(values), err
+	case .F64:
+		values, err := read_typed_array(reader, count, allocator, reader_f64)
+		return Array_Data(values), err
+	case .String:
+		values, alloc_err := make([]string, count, allocator)
+		if alloc_err != nil {
+			return {}, .Out_Of_Memory
+		}
+		for index in 0 ..< count {
+			value, err := reader_string(reader, allocator)
+			if err != .None {
+				for previous in values[:index] {
+					delete(previous, allocator)
+				}
+				delete(values, allocator)
+				return {}, err
+			}
+			values[index] = value
+		}
+		return Array_Data(values), .None
+	case .Array:
+		values, alloc_err := make([]Array, count, allocator)
+		if alloc_err != nil {
+			return {}, .Out_Of_Memory
+		}
+		for index in 0 ..< count {
+			value, err := parse_array(reader, depth, allocator)
+			if err != .None {
+				for previous in values[:index] {
+					array_destroy(previous, allocator)
+				}
+				delete(values, allocator)
+				return {}, err
+			}
+			values[index] = value
+		}
+		return Array_Data(values), .None
+	}
+	unreachable()
+}
