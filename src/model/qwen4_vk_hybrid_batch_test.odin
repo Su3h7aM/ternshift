@@ -37,8 +37,10 @@ QWEN4_VK_HYBRID_BATCH_SHAPE :: Qwen4_Vk_Hybrid_Shape {
 }
 
 @(private)
-qwen4_vk_hybrid_batch_fixture_init :: proc(fx: ^Qwen4_Vk_Hybrid_Fixture) -> bool {
-	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+qwen4_vk_hybrid_batch_fixture_init :: proc(
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE,
+) -> bool {
 	fx.shape = shape
 	inner := shape.v_heads*shape.ssm_state
 	cfg := Qwen4_Config {
@@ -347,6 +349,175 @@ test_qwen4_vk_hybrid_batch_prefill_promotes_resident :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.used_slabs, all_experts)
 	testing.expect_value(t, reference_stats.used_slabs, all_experts)
 	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(output)), 0)
+}
+
+// test_qwen4_vk_hybrid_batch_offload_split_accounts checks the third MoE tier of
+// `qwen4_vk_hybrid_batch_moe_split`: a non-resident bucket with at least
+// `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES` entries becomes an offload bucket
+// (counted on the GPU tier), a smaller one keeps the CPU tier, and turning the
+// tier off leaves exactly the offloaded entries back on the CPU.
+@(test)
+test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	// Frozen and cold: no expert owns a slab, so every bucket is a miss and the
+	// split alone decides where it runs.
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	// One short chunk builds the batch workspace and binds the trunk; the
+	// routes below replace its routing, and a frozen cold executor leaves every
+	// slab empty either way.
+	warmup := [4]i32{1, 2, 3, 4}
+	if _, warm_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, warmup[:], 0, true); !testing.expectf(t, warm_err == .None, "warmup: %s", qwen4_vk_hybrid_error_string(warm_err)) {
+		return
+	}
+	qwen4_state_reset(&fx.state)
+	batch := executor.batch
+	if !testing.expectf(t, batch.offload_slots > 0, "a slotted executor must keep offload staging") {
+		return
+	}
+	cfg := &fx.weights.cfg
+	top_k := cfg.expert_used_count
+	tokens := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
+	ids := make([]i32, tokens*top_k)
+	defer delete(ids)
+	weights := make([]f32, tokens*top_k)
+	defer delete(weights)
+	// Two experts, half the assignments each: both buckets land exactly on the
+	// threshold, so both offload.
+	build := proc(batch: ^Qwen4_Vk_Hybrid_Batch, tokens, top_k: int, ids: []i32, weights: []f32) -> bool {
+		for token in 0 ..< tokens {
+			for slot in 0 ..< top_k {
+				ids[token*top_k+slot] = i32(slot%2)
+				weights[token*top_k+slot] = 1.0
+			}
+		}
+		return qwen4_batch_routes_build(&batch.routes, tokens, ids[:tokens*top_k], weights[:tokens*top_k])
+	}
+	if !testing.expect(t, build(batch, tokens, top_k, ids, weights), "routes must build") {
+		return
+	}
+	gpu_on, cpu_on, split_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, 0, true)
+	if !testing.expectf(t, split_err == .None, "split: %s", qwen4_vk_hybrid_error_string(split_err)) {
+		return
+	}
+	testing.expect_value(t, len(batch.routes.offload_buckets), 2)
+	testing.expect_value(t, cpu_on, 0)
+	testing.expect_value(t, gpu_on, tokens*top_k)
+	offloaded := 0
+	for bucket in batch.routes.offload_buckets {
+		testing.expectf(t, int(bucket.count) >= QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES, "offloaded bucket of %d entries is below the threshold", bucket.count)
+		testing.expect_value(t, int(bucket.slab_index), -1)
+		offloaded += int(bucket.count)
+	}
+	// Without the tier the same routes put every entry back on the CPU, so the
+	// CPU count drops by exactly the offloaded entries.
+	slots := batch.offload_slots
+	batch.offload_slots = 0
+	gpu_off, cpu_off, off_split_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, 0, true)
+	batch.offload_slots = slots
+	if !testing.expectf(t, off_split_err == .None, "split with the tier off: %s", qwen4_vk_hybrid_error_string(off_split_err)) {
+		return
+	}
+	testing.expect_value(t, len(batch.routes.offload_buckets), 0)
+	testing.expect_value(t, gpu_off, 0)
+	testing.expect_value(t, cpu_off-cpu_on, offloaded)
+	testing.expect_value(t, gpu_on-gpu_off, offloaded)
+	// One entry short of the threshold changes nothing: the buckets stay on the
+	// CPU tier.
+	tokens = QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES-1
+	if !testing.expect(t, build(batch, tokens, top_k, ids, weights), "small routes must build") {
+		return
+	}
+	small_gpu, small_cpu, small_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, 0, true)
+	if !testing.expectf(t, small_err == .None, "small split: %s", qwen4_vk_hybrid_error_string(small_err)) {
+		return
+	}
+	testing.expect_value(t, len(batch.routes.offload_buckets), 0)
+	testing.expect_value(t, small_gpu, 0)
+	testing.expect_value(t, small_cpu, tokens*top_k)
+}
+
+// test_qwen4_vk_hybrid_batch_offload_matches_resident checks that the offload
+// tier computes what the resident tier computes: the same buckets run from a
+// scratch slab staged out of host memory as from a promoted slab, byte for byte.
+@(test)
+test_qwen4_vk_hybrid_batch_offload_matches_resident :: proc(t: ^testing.T) {
+	// Two experts with top_k 2 sends every token of the chunk to both, so a
+	// 32-token prompt gives each bucket exactly the offload threshold.
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.experts = 2
+	shape.top_k = 2
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	all_experts := fx.cfg.trunk_block_count*shape.experts
+	vocab := fx.weights.cfg.vocab_size
+	prompt: [32]i32
+	for &token, index in prompt {
+		token = i32(index%7+1)
+	}
+
+	// Resident reference: a cold chunk promotes its active experts into slabs
+	// and runs every bucket from there.
+	resident: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &resident) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&resident)
+	resident.residency.promote_min_hits = 1
+	qwen4_state_reset(&fx.state)
+	want_output, resident_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &resident, prompt[:], 0, true)
+	if !testing.expectf(t, resident_err == .None, "resident prefill: %s", qwen4_vk_hybrid_error_string(resident_err)) {
+		return
+	}
+	resident_stats := qwen4_vk_hybrid_stats(&resident)
+	testing.expect_value(t, resident_stats.used_slabs, all_experts)
+	want := make([]f32, vocab)
+	defer delete(want)
+	copy(want, want_output)
+	non_zero := false
+	for value in want {
+		if value != 0 {
+			non_zero = true
+			break
+		}
+	}
+	if !testing.expectf(t, non_zero, "the reference prefill must produce real logits") {
+		return
+	}
+
+	// Offload: a frozen cold executor owns no slab, so the same buckets have to
+	// stage their experts into the scratch slab instead.
+	offload: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &offload) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&offload)
+	qwen4_vk_hybrid_set_freeze_promotions(&offload, true)
+	qwen4_state_reset(&fx.state)
+	counters_before := qwen4_vk_hybrid_counters(&offload)
+	got_output, offload_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &offload, prompt[:], 0, true)
+	if !testing.expectf(t, offload_err == .None, "offload prefill: %s", qwen4_vk_hybrid_error_string(offload_err)) {
+		return
+	}
+	counters := qwen4_vk_hybrid_counters(&offload)
+	offload_stats := qwen4_vk_hybrid_stats(&offload)
+	gpu_experts := int(counters.gpu_experts-counters_before.gpu_experts)
+	cpu_experts := int(counters.cpu_experts-counters_before.cpu_experts)
+	testing.expect_value(t, offload_stats.used_slabs, 0)
+	testing.expect_value(t, cpu_experts, 0)
+	testing.expect_value(t, gpu_experts, len(prompt)*shape.top_k*fx.cfg.trunk_block_count)
+	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_output)), 0)
 }
 
 @test

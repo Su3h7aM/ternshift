@@ -28,9 +28,12 @@ import vk "../vk"
 //   - MoE routes on the host (`qwen4_router_cpu_route_batch`), buckets by
 //     counting sort (`qwen4_batch_routes.odin`), runs VRAM-hit buckets as
 //     grouped GEMMs on the GPU (single-token buckets through the same GEMM
-//     with one token) plus the shared expert as a GEMM, while the CPU runs
-//     `qwen4_moe_cpu_run_buckets` over the miss buckets in parallel, then a
-//     host scatter-combine writes the layer output. Batch routing records
+//     with one token) plus the shared expert as a GEMM. A miss bucket with at
+//     least `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES` entries is staged into
+//     the offload scratch slab and takes the same grouped GEMMs, so only the
+//     small misses are left for `qwen4_moe_cpu_run_buckets` to stream on the
+//     CPU beside the GPU submission. A host scatter-combine then writes the
+//     layer output. Batch routing records
 //     residency accesses but never promotes: promotion stays with the M=1
 //     path, and the batch path consumes the L1 residency that path warmed.
 //
@@ -62,6 +65,25 @@ QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
 // QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK is the token limit of
 // `qwen4_gdn_trunk.comp`.
 QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK :: 5
+
+// QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES is the bucket size from which a
+// non-resident expert is worth streaming onto the GPU for one submission: the
+// staging copy and the scratch slab are paid once, then the three projections
+// run as grouped GEMMs over every token of the bucket. Smaller misses stay on
+// the CPU tier, where per-expert streaming beats a transfer.
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES :: 32
+
+// QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES bounds the host staging the
+// offload tier keeps. A submission reads a staging region when it runs, not
+// when it is recorded, so every bucket in flight inside one submission needs
+// its own slot (see `qwen4_vk_hybrid_batch_moe`); the slot count is this budget
+// divided by the slab stride, capped at `..._MAX_SLOTS`, and buckets past the
+// cap stay on the CPU tier.
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES :: u64(24) << 20
+
+// QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS caps the staging slots of one
+// executor.
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS :: 8
 
 // QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES is layout space held back from the slab
 // pool for batch scratch and one snapshot (~63 MiB recurrent snapshot plus
@@ -276,6 +298,16 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	slab_gate:      []vulkan.DescriptorSet,
 	slab_up:        []vulkan.DescriptorSet,
 	slab_down:      []vulkan.DescriptorSet,
+	// Offload tier (see `qwen4_vk_hybrid_batch_moe_split`): one device-local
+	// scratch slab that a staged expert is copied into, plus `offload_slots`
+	// host staging slots for the buckets of one submission. The three sets
+	// are the scratch slab's gate/up/down bindings, built like `slab_*`.
+	offload_scratch: vk.Buffer,
+	offload_staging: vk.Buffer,
+	offload_slots:   int,
+	offload_gate:    vulkan.DescriptorSet,
+	offload_up:      vulkan.DescriptorSet,
+	offload_down:    vulkan.DescriptorSet,
 	output_gemm:    vulkan.DescriptorSet,
 	output_gemv:    []vulkan.DescriptorSet,
 	output_gemv_b:  []vulkan.DescriptorSet,
@@ -394,14 +426,15 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		// Only owning buffers are destroyed here: the phase-aliased buffers
 		// share their owner's handle (see alloc_buffers) and must not be
 		// freed twice.
-		buffers := [27]^vk.Buffer{
+		buffers := [29]^vk.Buffer{
 			&batch.res_b, &batch.normed_down_b, &batch.normed_mix_b, &batch.gate_b,
 			&batch.proj_low_b, &batch.inject_b, &batch.attn_mixed_b, &batch.ffn_mixed_b,
 			&batch.gdn_conv_in_b, &batch.gdn_beta_b, &batch.gdn_out_b, &batch.q_gate_b,
 			&batch.k_buf_b, &batch.v_buf_b, &batch.idx_q_b, &batch.idx_k_b,
 			&batch.ple_gates_b, &batch.ple_emb_b, &batch.ffn_read_b, &batch.logits_b,
 			&batch.argmax_part_b, &batch.moe_out_b, &batch.moe_gate_b, &batch.moe_up_b,
-			&batch.moe_sw_b, &batch.ones_b, &batch.score_b,
+			&batch.moe_sw_b, &batch.ones_b, &batch.score_b, &batch.offload_scratch,
+			&batch.offload_staging,
 		}
 		for &buffer in buffers {
 			vk.destroy_buffer(&executor.ctx, buffer)
@@ -760,6 +793,20 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	for &value in ones {
 		value = 1.0
 	}
+	// The offload tier needs a real slab to copy an expert into, so it exists
+	// only when the executor has slabs at all; the slot count follows the
+	// staging budget and the executor's slab stride.
+	if len(executor.slabs) > 0 && executor.slab_stride > 0 {
+		slots := int(QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES/executor.slab_stride)
+		slots = clamp(slots, 1, QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS)
+		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_scratch, executor.slab_stride, dev); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_staging, u64(slots)*executor.slab_stride, vk.Buffer_Kind.Staging); err != .None {
+			return err
+		}
+		batch.offload_slots = slots
+	}
 
 	batch.argmax_groups = qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)
 	return .None
@@ -848,6 +895,52 @@ qwen4_vk_hybrid_batch_make_gemm_set :: proc(
 		qwen4_vk_hybrid_batch_whole(out),
 	}
 	return qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(pipe_kernel)], ranges[:])
+}
+
+// Qwen4_Vk_Hybrid_Batch_Expert_Sets is one resident expert's gate/up/down
+// descriptor triple: the three GEMM sets that read an expert's weights from a
+// slab (or from the offload scratch slab) and write the bucket's rows.
+@(private)
+Qwen4_Vk_Hybrid_Batch_Expert_Sets :: struct {
+	gate, up, down: vulkan.DescriptorSet,
+}
+
+// qwen4_vk_hybrid_batch_make_expert_sets binds `buffer` at `offset` with the
+// slab layout `qwen4_vk_hybrid_upload_expert` writes: gate, then up, then down
+// at `executor.{gate,up,down}_capacity`.
+@(private)
+qwen4_vk_hybrid_batch_make_expert_sets :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	buffer: ^vk.Buffer,
+	offset: u64,
+	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
+) -> (sets: Qwen4_Vk_Hybrid_Batch_Expert_Sets, err: Qwen4_Vk_Hybrid_Error) {
+	gate_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		qwen4_vk_hybrid_batch_range(buffer, offset, executor.gate_capacity),
+		qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
+		qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
+	}
+	sets.gate, err = qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(gate_kernel)], gate_ranges[:])
+	if err != .None {
+		return sets, err
+	}
+	up_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		qwen4_vk_hybrid_batch_range(buffer, offset+executor.up_offset, executor.up_capacity),
+		qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
+		qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
+	}
+	sets.up, err = qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(up_kernel)], up_ranges[:])
+	if err != .None {
+		return sets, err
+	}
+	down_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		qwen4_vk_hybrid_batch_range(buffer, offset+executor.down_offset, executor.down_capacity),
+		qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
+		qwen4_vk_hybrid_batch_whole(&batch.moe_bucket_b),
+	}
+	sets.down, err = qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(down_kernel)], down_ranges[:])
+	return sets, err
 }
 
 @(private)
@@ -965,7 +1058,8 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 	}
 	// Slab GEMM sets (one layout pipeline per matrix kind from block 0; every
-	// GEMM pipeline declares the same three bindings).
+	// GEMM pipeline declares the same three bindings). The offload scratch
+	// slab binds them the same way over its own allocation.
 	if len(executor.slabs) > 0 && len(executor.layers) > 0 {
 		block0 := &executor.weights.blocks[0]
 		gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block0.ffn_gate_exps.dtype)
@@ -987,37 +1081,28 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		for slab_index in 0 ..< len(executor.slabs) {
 			chunk := slab_index/slabs_per_chunk
 			offset := u64(slab_index%slabs_per_chunk)*executor.slab_stride
-			buffer := &executor.slab_pool[chunk]
-			gate_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
-				qwen4_vk_hybrid_batch_range(buffer, offset, executor.gate_capacity),
-				qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
-				qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
+			slab_sets, slab_sets_err := qwen4_vk_hybrid_batch_make_expert_sets(
+				executor, batch, &executor.slab_pool[chunk], offset,
+				gate_kernel, up_kernel, down_kernel,
+			)
+			if slab_sets_err != .None {
+				return slab_sets_err
 			}
-			gate_set, gate_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(gate_kernel)], gate_ranges[:])
-			if gate_err != .None {
-				return gate_err
+			batch.slab_gate[slab_index] = slab_sets.gate
+			batch.slab_up[slab_index] = slab_sets.up
+			batch.slab_down[slab_index] = slab_sets.down
+		}
+		if batch.offload_slots > 0 {
+			offload_sets, offload_err := qwen4_vk_hybrid_batch_make_expert_sets(
+				executor, batch, &batch.offload_scratch, 0,
+				gate_kernel, up_kernel, down_kernel,
+			)
+			if offload_err != .None {
+				return offload_err
 			}
-			batch.slab_gate[slab_index] = gate_set
-			up_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
-				qwen4_vk_hybrid_batch_range(buffer, offset+executor.up_offset, executor.up_capacity),
-				qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
-				qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
-			}
-			up_set, up_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(up_kernel)], up_ranges[:])
-			if up_err != .None {
-				return up_err
-			}
-			batch.slab_up[slab_index] = up_set
-			down_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
-				qwen4_vk_hybrid_batch_range(buffer, offset+executor.down_offset, executor.down_capacity),
-				qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
-				qwen4_vk_hybrid_batch_whole(&batch.moe_bucket_b),
-			}
-			down_set, down_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(down_kernel)], down_ranges[:])
-			if down_err != .None {
-				return down_err
-			}
-			batch.slab_down[slab_index] = down_set
+			batch.offload_gate = offload_sets.gate
+			batch.offload_up = offload_sets.up
+			batch.offload_down = offload_sets.down
 		}
 	}
 	qk_dim := cfg.head_count*cfg.ssm_state_size
@@ -2228,9 +2313,9 @@ qwen4_vk_hybrid_batch_head_mixer :: proc(
 }
 
 // qwen4_vk_hybrid_batch_moe_split records one entry per assignment into the
-// residency policy, then partitions the route buckets into GPU-resident and
-// CPU-miss buckets in the routes workspace storage. Returns the entry counts of
-// both tiers.
+// residency policy and partitions route buckets into GPU-resident,
+// GPU-offload and CPU-miss buckets. Non-resident buckets of at least
+// `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES` can use the staging scratch slab.
 //
 // With `promote` (prefill) the chunk fills L1 itself: every assignment is
 // recorded at the chunk's base step, the layer owns a promotion allowance of one
@@ -2297,8 +2382,20 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		routes.gpu_storage[bucket_index] = bucket
 	}
 	manager.max_promotions_per_step = saved_cap
+	block_dtypes := &executor.weights.blocks[layer]
+	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_gate_exps.dtype)
+	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_up_exps.dtype)
+	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_down_exps.dtype)
+	offload_limit := 0
+	if batch.offload_slots > 0 && gate_ok && up_ok && down_ok &&
+	   qwen4_vk_hybrid_batch_gemm_capable(gate_kernel, executor.weights.cfg.embedding_length) &&
+	   qwen4_vk_hybrid_batch_gemm_capable(up_kernel, executor.weights.cfg.embedding_length) &&
+	   qwen4_vk_hybrid_batch_gemm_capable(down_kernel, executor.weights.cfg.expert_ff_len) {
+		offload_limit = batch.offload_slots
+	}
 	gpu_count := 0
 	cpu_count := 0
+	offload_count := 0
 	for bucket_index in 0 ..< active {
 		bucket := routes.gpu_storage[bucket_index]
 		// The occupant is re-read here, after every access of this layer: a
@@ -2320,13 +2417,24 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 			routes.gpu_storage[gpu_count] = bucket
 			gpu_count += 1
 			gpu_entries += int(bucket.count)
-		} else {
-			routes.cpu_storage[cpu_count] = bucket
-			cpu_count += 1
-			cpu_entries += int(bucket.count)
+			continue
 		}
+		// A non-resident bucket large enough to amortize staging its weights
+		// runs on the GPU as an offload bucket instead of the CPU tier. One
+		// layer may offload `offload_limit` buckets per submission, one per
+		// host staging slot; the rest keep the CPU tier's streaming path.
+		if offload_count < offload_limit && int(bucket.count) >= QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES {
+			routes.offload_storage[offload_count] = bucket
+			offload_count += 1
+			gpu_entries += int(bucket.count)
+			continue
+		}
+		routes.cpu_storage[cpu_count] = bucket
+		cpu_count += 1
+		cpu_entries += int(bucket.count)
 	}
 	routes.gpu_buckets = routes.gpu_storage[:gpu_count]
+	routes.offload_buckets = routes.offload_storage[:offload_count]
 	routes.cpu_buckets = routes.cpu_storage[:cpu_count]
 	return gpu_entries, cpu_entries, .None
 }
@@ -2355,35 +2463,23 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 	if !gate_ok || !up_ok || !down_ok {
 		return .Unsupported_Weights
 	}
-	routes := &batch.routes
 	// Gather this bucket's token rows contiguously (entry order).
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	for entry_index in 0 ..< count {
-		entry := routes.entries[int(bucket.offset)+entry_index]
-		qwen4_vk_hybrid_cmd_copy_raw(
-			command, &batch.ffn_mixed_b, u64(int(entry.token_idx)*width)*size_of(f32),
-			&batch.moe_in_b, u64(entry_index*width)*size_of(f32), u64(width)*size_of(f32),
-		)
-	}
-	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
 	// A one-entry bucket takes the fast single-token GEMV slab path instead
 	// of a 128-wide tiled GEMM dispatch; small buckets (2..5) take GEMV-M
 	// through the same slab sets when the kernels allow it.
 	if count > 1 && qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
 	   qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
 	   qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count) {
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, gate_kernel, batch.slab_gate[slab], ff, width, count); err != .None {
-			return err
+		sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
+			gate = batch.slab_gate[slab],
+			up   = batch.slab_up[slab],
+			down = batch.slab_down[slab],
 		}
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, up_kernel, batch.slab_up[slab], ff, width, count); err != .None {
-			return err
-		}
-		vk.cmd_barrier_compute(command)
-		qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
-		vk.cmd_barrier_compute(command)
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, down_kernel, batch.slab_down[slab], width, ff, count); err != .None {
-			return err
-		}
+		return qwen4_vk_hybrid_batch_record_expert_bucket(
+			executor, batch, command, bucket, gpu_offset,
+			gate_kernel, up_kernel, down_kernel, sets,
+		)
 	} else {
 		// Single-token GEMV path through the existing slab sets: each entry
 		// runs sequentially in this submission, so the shared single-token
@@ -2413,13 +2509,222 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 	// Scatter the bucket rows contiguously at `gpu_offset`: the host reads
 	// back only `gpu_entries * width` floats from the uncached BAR instead
 	// of the sparse entry-major region.
+	qwen4_vk_hybrid_batch_scatter_bucket_rows(batch, command, bucket, gpu_offset, width)
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_gather_bucket_rows copies a bucket's token rows into
+// `moe_in_b` contiguously, in entry order: the grouped GEMM reads one
+// token-major block instead of the chunk's scattered routing rows.
+@(private)
+qwen4_vk_hybrid_batch_gather_bucket_rows :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	bucket: Qwen4_Route_Bucket,
+	width: int,
+) {
 	qwen4_vk_hybrid_cmd_copy_begin(command)
-	for entry_index in 0 ..< count {
+	for entry_index in 0 ..< int(bucket.count) {
+		entry := batch.routes.entries[int(bucket.offset)+entry_index]
+		qwen4_vk_hybrid_cmd_copy_raw(
+			command, &batch.ffn_mixed_b, u64(int(entry.token_idx)*width)*size_of(f32),
+			&batch.moe_in_b, u64(entry_index*width)*size_of(f32), u64(width)*size_of(f32),
+		)
+	}
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+}
+
+// qwen4_vk_hybrid_batch_scatter_bucket_rows appends a bucket's computed rows
+// to the contiguous GPU readback region at `gpu_offset` entry slots.
+@(private)
+qwen4_vk_hybrid_batch_scatter_bucket_rows :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	bucket: Qwen4_Route_Bucket,
+	gpu_offset, width: int,
+) {
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	for entry_index in 0 ..< int(bucket.count) {
 		entry_offset := u64((gpu_offset+entry_index)*width)*size_of(f32)
 		qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_bucket_b, u64(entry_index*width)*size_of(f32), &batch.moe_out_b, entry_offset, u64(width)*size_of(f32))
 	}
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
+}
+
+// qwen4_vk_hybrid_batch_record_expert_bucket runs one gathered bucket through
+// the three expert projections bound by `sets` and scatters its rows. `sets`
+// reads the expert's weights from a resident slab or from the offload scratch
+// slab, so both tiers share this recording.
+@(private)
+qwen4_vk_hybrid_batch_record_expert_bucket :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	bucket: Qwen4_Route_Bucket,
+	gpu_offset: int,
+	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
+	sets: Qwen4_Vk_Hybrid_Batch_Expert_Sets,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	ff := cfg.expert_ff_len
+	count := int(bucket.count)
+	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, gate_kernel, sets.gate, ff, width, count); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, up_kernel, sets.up, ff, width, count); err != .None {
+		return err
+	}
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
+	vk.cmd_barrier_compute(command)
+	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, down_kernel, sets.down, width, ff, count); err != .None {
+		return err
+	}
+	qwen4_vk_hybrid_batch_scatter_bucket_rows(batch, command, bucket, gpu_offset, width)
 	return .None
+}
+
+// qwen4_vk_hybrid_batch_stage_expert copies one expert's three matrices into a
+// host staging slot with the slab layout `qwen4_vk_hybrid_upload_expert` writes,
+// zero padding included, so the slot is one contiguous slab image.
+@(private)
+qwen4_vk_hybrid_batch_stage_expert :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer, expert: int,
+	staging: rawptr,
+	base: u64,
+) -> Qwen4_Vk_Hybrid_Error {
+	block := &executor.weights.blocks[layer]
+	gate := expert_slice(block.ffn_gate_exps, expert)
+	up := expert_slice(block.ffn_up_exps, expert)
+	down := expert_slice(block.ffn_down_exps, expert)
+	if gate == nil || up == nil || down == nil {
+		return .Unsupported_Weights
+	}
+	regions := [3]struct {
+		offset: u64,
+		used:   int,
+		cap:    u64,
+		data:   []u8,
+	}{
+		{0, len(gate), executor.gate_capacity, gate},
+		{executor.up_offset, len(up), executor.up_capacity, up},
+		{executor.down_offset, len(down), executor.down_capacity, down},
+	}
+	for region in regions {
+		if region.used == 0 || u64(region.used) > region.cap {
+			return .Unsupported_Weights
+		}
+		start := base+region.offset
+		mem.copy(rawptr(uintptr(staging)+uintptr(start)), raw_data(region.data), region.used)
+		mem.set(rawptr(uintptr(staging)+uintptr(start)+uintptr(region.used)), 0, int(region.cap)-region.used)
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_record_offload_bucket records one non-resident bucket
+// the split promoted to the offload tier: the host stages the expert into this
+// submission's staging slot, the GPU copies the slot into the scratch slab, and
+// the shared expert-bucket recording runs the three projections against it.
+//
+// Buckets run one after another inside the same submission, and every copy is
+// separated from the previous bucket's reads by the copy barrier below, so one
+// scratch slab serves the whole layer. Each bucket needs its own staging slot:
+// a recorded copy reads its source when the submission runs, not when it is
+// recorded, so a shared slot would stream the last bucket's weights into every
+// one of them.
+@(private)
+qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, slot: int,
+	bucket: Qwen4_Route_Bucket,
+	gpu_offset: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	block := &executor.weights.blocks[layer]
+	width := cfg.embedding_length
+	ff := cfg.expert_ff_len
+	count := int(bucket.count)
+	if count < QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES || slot < 0 || slot >= batch.offload_slots ||
+	   executor.slab_stride == 0 {
+		return .Invalid_Argument
+	}
+	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	if !gate_ok || !up_ok || !down_ok {
+		return .Unsupported_Weights
+	}
+	if !qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) ||
+	   !qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) ||
+	   !qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count) {
+		return .Unsupported_Weights
+	}
+	base := u64(slot)*executor.slab_stride
+	if err := qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(bucket.expert_id), batch.offload_staging.mapped, base); err != .None {
+		return err
+	}
+	qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
+	// Host writes and the previous bucket's compute reads both precede this
+	// bucket's transfer; the transfer write then precedes its GEMMs.
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	qwen4_vk_hybrid_batch_host_to_transfer(command)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.offload_staging, base, &batch.offload_scratch, 0, executor.slab_stride)
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
+		gate = batch.offload_gate,
+		up   = batch.offload_up,
+		down = batch.offload_down,
+	}
+	return qwen4_vk_hybrid_batch_record_expert_bucket(
+		executor, batch, command, bucket, gpu_offset,
+		gate_kernel, up_kernel, down_kernel, sets,
+	)
+}
+
+// qwen4_vk_hybrid_batch_host_to_transfer orders host writes before the
+// transfers recorded after it.
+@(private)
+qwen4_vk_hybrid_batch_host_to_transfer :: proc(command: ^vk.Command) {
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.HOST_WRITE},
+		dstAccessMask = {.TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.HOST}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+}
+
+// qwen4_vk_hybrid_batch_combine_gpu_buckets accumulates the readback rows of
+// `buckets` into the layer output, starting at entry slot `gpu_index` of the
+// contiguous GPU readback region (resident buckets first, then offload buckets,
+// in recording order).
+@(private)
+qwen4_vk_hybrid_batch_combine_gpu_buckets :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	buckets: []Qwen4_Route_Bucket,
+	gpu_index: ^int,
+	tokens, width: int,
+	moe_out, layer_out: []f32,
+) {
+	routes := &batch.routes
+	for bucket in buckets {
+		for entry_index in 0 ..< int(bucket.count) {
+			entry := routes.entries[int(bucket.offset)+entry_index]
+			token := int(entry.token_idx)
+			if token >= 0 && token < tokens {
+				source := (gpu_index^+entry_index)*width
+				target := token*width
+				weight := entry.weight
+				for channel in 0 ..< width {
+					layer_out[target+channel] += weight*moe_out[source+channel]
+				}
+			}
+		}
+		gpu_index^ += int(bucket.count)
+	}
 }
 
 // qwen4_vk_hybrid_batch_moe runs one batched MoE block: host routing and
@@ -2550,6 +2855,13 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			}
 			gpu_offset += int(bucket.count)
 		}
+		for bucket, slot in routes.offload_buckets {
+			if record_err := qwen4_vk_hybrid_batch_record_offload_bucket(executor, batch, &command, layer, slot, bucket, gpu_offset); record_err != .None {
+				vk.cmd_cancel(&command)
+				return record_err
+			}
+			gpu_offset += int(bucket.count)
+		}
 		qwen4_vk_hybrid_compute_to_host(&command)
 		async_fence, submit_err := qwen4_vk_hybrid_submit_async(executor, &command)
 		if submit_err != .None {
@@ -2610,21 +2922,8 @@ qwen4_vk_hybrid_batch_moe :: proc(
 		}
 	}
 	gpu_index := 0
-	for bucket in routes.gpu_buckets {
-		for entry_index in 0 ..< int(bucket.count) {
-			entry := routes.entries[int(bucket.offset)+entry_index]
-			token := int(entry.token_idx)
-			if token >= 0 && token < tokens {
-				source := (gpu_index+entry_index)*width
-				target := token*width
-				weight := entry.weight
-				for channel in 0 ..< width {
-					layer_out[target+channel] += weight*moe_out[source+channel]
-				}
-			}
-		}
-		gpu_index += int(bucket.count)
-	}
+	qwen4_vk_hybrid_batch_combine_gpu_buckets(batch, routes.gpu_buckets, &gpu_index, tokens, width, moe_out, layer_out)
+	qwen4_vk_hybrid_batch_combine_gpu_buckets(batch, routes.offload_buckets, &gpu_index, tokens, width, moe_out, layer_out)
 	// Park the layer output in the persistent host slot (a plain memcpy on
 	// coherent host-visible memory): the next layer's dense submission
 	// copies it device-side and runs the FFN post-mix there, so this layer
