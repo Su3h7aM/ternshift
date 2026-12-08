@@ -1,0 +1,566 @@
+package vk
+
+import "core:dynlib"
+import "core:strings"
+import "vendor:vulkan"
+
+// Highest number of physical devices considered at init; a machine with more
+// than this (8) only needs the first GPU anyway.
+MAX_PHYSICAL_DEVICES :: 8
+
+// Queue families per physical device examined at init.
+MAX_QUEUE_FAMILIES :: 64
+
+// Descriptor sets the shared pool can hand out at once.
+DESCRIPTOR_POOL_MAX_SETS :: 256
+
+// Storage-buffer descriptors the shared pool can hold at once.
+DESCRIPTOR_POOL_STORAGE_BUFFERS :: 1024
+
+// Uniform-buffer descriptors the shared pool can hold at once.
+DESCRIPTOR_POOL_UNIFORM_BUFFERS :: 128
+
+// Upper bound on a single queue submission before we declare the GPU hung.
+SUBMIT_TIMEOUT_NS :: u64(10) * 1_000_000_000
+
+// Capabilities the scheduler needs to know about, gathered once at init.
+Device_Caps :: struct {
+	name:                              [vulkan.MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
+	api_version:                       u32,
+	driver_version:                    u32,
+	vendor_id:                         u32,
+	device_id:                         u32,
+	device_type:                       vulkan.PhysicalDeviceType,
+	subgroup_size:                     u32,
+	subgroup_supported_operations:     vulkan.SubgroupFeatureFlags,
+	max_compute_workgroup_invocations: u32,
+	max_compute_workgroup_size:        [3]u32,
+	max_storage_buffer_range:          u32,
+	timestamp_supported:               bool,
+	// VK_KHR_shader_integer_dot_product / Vulkan 1.3 properties. These report
+	// hardware acceleration only; the instructions remain available without it.
+	integer_dot_product_4x8_signed_accelerated:          bool,
+	integer_dot_product_4x8_mixed_signedness_accelerated: bool,
+	integer_dot_product_8bit_signed_accelerated:         bool,
+	integer_dot_product_16bit_signed_accelerated:        bool,
+	memory_budget_supported:                             bool,
+}
+
+// One GPU heap as reported by VK_EXT_memory_budget.
+Heap_Budget :: struct {
+	size_bytes:   u64,
+	budget_bytes: u64,
+	usage_bytes:  u64,
+	device_local: bool,
+}
+
+// VRAM (and other heap) headroom. Populated by query_memory_budget.
+Gpu_Memory_Budget :: struct {
+	heaps: [vulkan.MAX_MEMORY_HEAPS]Heap_Budget,
+	heap_count: int,
+	// All heaps, including host-visible ones.
+	total_size_bytes:   u64,
+	total_budget_bytes: u64,
+	total_usage_bytes:  u64,
+	// Device-local heaps only: dedicated VRAM.
+	device_local_size_bytes:   u64,
+	device_local_budget_bytes: u64,
+	device_local_usage_bytes:  u64,
+}
+
+// Headless Vulkan compute context: one physical device, one compute queue, an
+// optional dedicated transfer queue, a command pool, and a descriptor pool.
+//
+// Not thread-safe: a context and everything created from it belong to the thread
+// that created it.
+Compute_Context :: struct {
+	library:                     dynlib.Library,
+	instance:                    vulkan.Instance,
+	physical_device:             vulkan.PhysicalDevice,
+	device:                      vulkan.Device,
+	compute_family:              u32,
+	transfer_family:             u32,
+	queue:                       vulkan.Queue,
+	transfer_queue:              vulkan.Queue,
+	has_dedicated_transfer:      bool,
+	command_pool:                vulkan.CommandPool,
+	transfer_command_pool:       vulkan.CommandPool,
+	descriptor_pool:             vulkan.DescriptorPool,
+	memory_properties:           vulkan.PhysicalDeviceMemoryProperties,
+	timestamp_period_ns:         f32,
+	api_version:                 u32,
+	caps:                        Device_Caps,
+	last_result:                 vulkan.Result,
+}
+
+// Creates a headless Vulkan compute context on the best discrete GPU available.
+// Every failure releases whatever was already created, so a failed init leaves
+// the context zeroed and destroyable.
+vk_init :: proc(ctx: ^Compute_Context) -> Vk_Error {
+	ensure(ctx != nil, "context must not be nil")
+	if ctx.instance != nil {
+		return .None
+	}
+
+	library, loaded := dynlib.load_library(vulkan_library_name())
+	if !loaded {
+		return .Loader_Unavailable
+	}
+	ctx.library = library
+
+	get_instance_proc_addr, found := dynlib.symbol_address(library, "vkGetInstanceProcAddr")
+	if !found {
+		vk_destroy(ctx)
+		return .Proc_Unavailable
+	}
+	vulkan.load_proc_addresses_global(get_instance_proc_addr)
+	if vulkan.CreateInstance == nil {
+		vk_destroy(ctx)
+		return .Proc_Unavailable
+	}
+
+	if err := create_instance(ctx); err != .None {
+		vk_destroy(ctx)
+		return err
+	}
+
+	choice, choice_err := pick_physical_device(ctx)
+	if choice_err != .None {
+		vk_destroy(ctx)
+		return choice_err
+	}
+	ctx.physical_device = choice.physical_device
+	ctx.compute_family = choice.compute_family
+	ctx.transfer_family = choice.transfer_family
+	ctx.has_dedicated_transfer = choice.has_dedicated_transfer
+	query_caps(ctx, choice)
+
+	if err := create_device(ctx, choice); err != .None {
+		vk_destroy(ctx)
+		return err
+	}
+	if err := create_pools(ctx); err != .None {
+		vk_destroy(ctx)
+		return err
+	}
+	return .None
+}
+
+// Releases every Vulkan object the context owns and unloads the loader. Safe to
+// call on a zeroed or already destroyed context.
+vk_destroy :: proc(ctx: ^Compute_Context) {
+	if ctx == nil {
+		return
+	}
+	if ctx.device != nil {
+		if ctx.descriptor_pool != 0 {
+			vulkan.DestroyDescriptorPool(ctx.device, ctx.descriptor_pool, nil)
+		}
+		if ctx.transfer_command_pool != 0 {
+			vulkan.DestroyCommandPool(ctx.device, ctx.transfer_command_pool, nil)
+		}
+		if ctx.command_pool != 0 {
+			vulkan.DestroyCommandPool(ctx.device, ctx.command_pool, nil)
+		}
+		vulkan.DestroyDevice(ctx.device, nil)
+	}
+	if ctx.instance != nil {
+		vulkan.DestroyInstance(ctx.instance, nil)
+	}
+	if ctx.library != nil {
+		dynlib.unload_library(ctx.library)
+	}
+	ctx^ = {}
+}
+
+// Returns the borrowed device name, e.g. "AMD Radeon RX 580 (RADV POLARIS10)".
+device_name :: proc(ctx: ^Compute_Context) -> string {
+	return fixed_string(ctx.caps.name[:])
+}
+
+// Queries heap sizes and current budget/usage for this device.
+//
+// The optional extension reports per-heap budgets; without it each heap's budget
+// falls back to its total size and usage reads zero.
+query_memory_budget :: proc(ctx: ^Compute_Context) -> Gpu_Memory_Budget {
+	budget := Gpu_Memory_Budget{}
+	if ctx.physical_device == nil {
+		return budget
+	}
+
+	budget_properties := vulkan.PhysicalDeviceMemoryBudgetPropertiesEXT {
+		sType = .PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+	}
+	properties_2 := vulkan.PhysicalDeviceMemoryProperties2 {
+		sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+	}
+	if ctx.caps.memory_budget_supported {
+		properties_2.pNext = &budget_properties
+	}
+	vulkan.GetPhysicalDeviceMemoryProperties2(ctx.physical_device, &properties_2)
+
+	memory_properties := properties_2.memoryProperties
+	heap_count := int(memory_properties.memoryHeapCount)
+	if heap_count > len(budget.heaps) {
+		heap_count = len(budget.heaps)
+	}
+	budget.heap_count = heap_count
+	for index in 0 ..< heap_count {
+		heap := &budget.heaps[index]
+		heap.size_bytes = u64(memory_properties.memoryHeaps[index].size)
+		heap.device_local = .DEVICE_LOCAL in memory_properties.memoryHeaps[index].flags
+		if ctx.caps.memory_budget_supported {
+			heap.budget_bytes = u64(budget_properties.heapBudget[index])
+			heap.usage_bytes = u64(budget_properties.heapUsage[index])
+		} else {
+			heap.budget_bytes = heap.size_bytes
+		}
+
+		budget.total_size_bytes += heap.size_bytes
+		budget.total_budget_bytes += heap.budget_bytes
+		budget.total_usage_bytes += heap.usage_bytes
+		if heap.device_local {
+			budget.device_local_size_bytes += heap.size_bytes
+			budget.device_local_budget_bytes += heap.budget_bytes
+			budget.device_local_usage_bytes += heap.usage_bytes
+		}
+	}
+	return budget
+}
+
+// Loader name for the platform's Vulkan shared library.
+@(private)
+vulkan_library_name :: proc() -> string {
+	when ODIN_OS == .Windows {
+		return "vulkan-1.dll"
+	} else when ODIN_OS == .Darwin {
+		return "libvulkan.1.dylib"
+	} else {
+		return "libvulkan.so.1"
+	}
+}
+
+// Borrows a NUL-terminated byte buffer as a string. The result points into
+// `buffer` and must not outlive it.
+@(private)
+fixed_string :: proc(buffer: []u8) -> string {
+	length := 0
+	for length < len(buffer) && buffer[length] != 0 {
+		length += 1
+	}
+	return strings.string_from_ptr(raw_data(buffer), length)
+}
+
+@(private)
+create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
+	// 1.3 gives us the integer-dot-product properties as core structures.
+	api_version := u32(vulkan.API_VERSION_1_3)
+	loader_version: u32
+	if vulkan.EnumerateInstanceVersion != nil {
+		if vulkan.EnumerateInstanceVersion(&loader_version) == .SUCCESS {
+			if loader_version < api_version {
+				api_version = loader_version
+			}
+		}
+	}
+
+	APPLICATION_NAME :: "ternshift"
+	app_info := vulkan.ApplicationInfo {
+		sType              = .APPLICATION_INFO,
+		pApplicationName   = APPLICATION_NAME,
+		applicationVersion = vulkan.MAKE_VERSION(0, 1, 0),
+		pEngineName        = APPLICATION_NAME,
+		engineVersion      = vulkan.MAKE_VERSION(0, 1, 0),
+		apiVersion         = api_version,
+	}
+	create_info := vulkan.InstanceCreateInfo {
+		sType            = .INSTANCE_CREATE_INFO,
+		pApplicationInfo = &app_info,
+	}
+	result := vulkan.CreateInstance(&create_info, nil, &ctx.instance)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		ctx.instance = nil
+		return .Instance_Create_Failed
+	}
+	ctx.api_version = api_version
+	vulkan.load_proc_addresses_instance(ctx.instance)
+	return .None
+}
+
+@(private)
+Device_Choice :: struct {
+	physical_device:        vulkan.PhysicalDevice,
+	compute_family:         u32,
+	transfer_family:        u32,
+	has_dedicated_transfer: bool,
+	timestamp_supported:    bool,
+}
+
+// Picks the best physical device: a discrete GPU with a timestamp-capable
+// compute queue wins over anything else.
+@(private)
+pick_physical_device :: proc(ctx: ^Compute_Context) -> (Device_Choice, Vk_Error) {
+	count: u32 = MAX_PHYSICAL_DEVICES
+	devices: [MAX_PHYSICAL_DEVICES]vulkan.PhysicalDevice
+	result := vulkan.EnumeratePhysicalDevices(ctx.instance, &count, raw_data(devices[:]))
+	ctx.last_result = result
+	if (result != .SUCCESS && result != .INCOMPLETE) || count == 0 {
+		return {}, .No_Physical_Device
+	}
+
+	best: Device_Choice
+	best_score := -1
+	for index in 0 ..< int(count) {
+		choice, score, ok := device_candidate(devices[index])
+		if ok && score > best_score {
+			best = choice
+			best_score = score
+		}
+	}
+	if best_score < 0 {
+		return {}, .Device_Unsupported
+	}
+	return best, .None
+}
+
+@(private)
+device_candidate :: proc(
+	physical_device: vulkan.PhysicalDevice,
+) -> (choice: Device_Choice, score: int, ok: bool) {
+	properties: vulkan.PhysicalDeviceProperties
+	vulkan.GetPhysicalDeviceProperties(physical_device, &properties)
+
+	family_count: u32 = MAX_QUEUE_FAMILIES
+	families: [MAX_QUEUE_FAMILIES]vulkan.QueueFamilyProperties
+	vulkan.GetPhysicalDeviceQueueFamilyProperties(physical_device, &family_count, raw_data(families[:]))
+	if family_count > MAX_QUEUE_FAMILIES {
+		family_count = MAX_QUEUE_FAMILIES
+	}
+
+	compute_family := ~u32(0)
+	compute_score := -1
+	transfer_family := ~u32(0)
+	has_transfer_only := false
+	for index in 0 ..< family_count {
+		family := families[index]
+		if family.queueCount == 0 {
+			continue
+		}
+		flags := family.queueFlags
+		if .COMPUTE in flags {
+			family_score := 1
+			if family.timestampValidBits > 0 {
+				family_score += 2
+			}
+			if family_score > compute_score {
+				compute_score = family_score
+				compute_family = index
+			}
+		}
+		if .TRANSFER in flags && !has_transfer_only && .GRAPHICS not_in flags && .COMPUTE not_in flags {
+			has_transfer_only = true
+			transfer_family = index
+		}
+	}
+	if compute_score < 0 {
+		return {}, 0, false
+	}
+
+	score = device_type_score(properties.deviceType)
+	if compute_score == 3 {
+		score += 5
+	}
+
+	choice = Device_Choice {
+		physical_device        = physical_device,
+		compute_family         = compute_family,
+		transfer_family        = has_transfer_only ? transfer_family : compute_family,
+		has_dedicated_transfer = has_transfer_only,
+		timestamp_supported    = compute_score == 3,
+	}
+	return choice, score, true
+}
+
+// Higher is better; a discrete GPU always beats an integrated one.
+@(private)
+device_type_score :: proc(device_type: vulkan.PhysicalDeviceType) -> int {
+	switch device_type {
+	case .DISCRETE_GPU:
+		return 100
+	case .INTEGRATED_GPU:
+		return 50
+	case .VIRTUAL_GPU:
+		return 40
+	case .CPU:
+		return 10
+	case .OTHER:
+		return 0
+	}
+	return 0
+}
+
+@(private)
+query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
+	subgroup_properties := vulkan.PhysicalDeviceSubgroupProperties {
+		sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+	}
+	dot_product_properties := vulkan.PhysicalDeviceShaderIntegerDotProductProperties {
+		sType = .PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
+	}
+	subgroup_properties.pNext = &dot_product_properties
+
+	properties_2 := vulkan.PhysicalDeviceProperties2 {
+		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
+		pNext = &subgroup_properties,
+	}
+	vulkan.GetPhysicalDeviceProperties2(ctx.physical_device, &properties_2)
+
+	properties := properties_2.properties
+	ctx.caps.name = properties.deviceName
+	ctx.caps.api_version = properties.apiVersion
+	ctx.caps.driver_version = properties.driverVersion
+	ctx.caps.vendor_id = properties.vendorID
+	ctx.caps.device_id = properties.deviceID
+	ctx.caps.device_type = properties.deviceType
+	ctx.caps.max_compute_workgroup_invocations = properties.limits.maxComputeWorkGroupInvocations
+	ctx.caps.max_compute_workgroup_size = properties.limits.maxComputeWorkGroupSize
+	ctx.caps.max_storage_buffer_range = properties.limits.maxStorageBufferRange
+	ctx.timestamp_period_ns = properties.limits.timestampPeriod
+	ctx.caps.timestamp_supported = choice.timestamp_supported
+	ctx.caps.subgroup_size = subgroup_properties.subgroupSize
+	ctx.caps.subgroup_supported_operations = subgroup_properties.supportedOperations
+	ctx.caps.integer_dot_product_4x8_signed_accelerated =
+		dot_product_properties.integerDotProduct4x8BitPackedSignedAccelerated != false
+	ctx.caps.integer_dot_product_4x8_mixed_signedness_accelerated =
+		dot_product_properties.integerDotProduct4x8BitPackedMixedSignednessAccelerated != false
+	ctx.caps.integer_dot_product_8bit_signed_accelerated =
+		dot_product_properties.integerDotProduct8BitSignedAccelerated != false
+	ctx.caps.integer_dot_product_16bit_signed_accelerated =
+		dot_product_properties.integerDotProduct16BitSignedAccelerated != false
+	ctx.caps.memory_budget_supported = device_extension_supported(
+		ctx.physical_device,
+		vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME,
+	)
+}
+
+@(private)
+device_extension_supported :: proc(physical_device: vulkan.PhysicalDevice, name: string) -> bool {
+	count: u32 = 0
+	if vulkan.EnumerateDeviceExtensionProperties(physical_device, nil, &count, nil) != .SUCCESS {
+		return false
+	}
+	properties: [128]vulkan.ExtensionProperties
+	if count > len(properties) {
+		count = len(properties)
+	}
+	if vulkan.EnumerateDeviceExtensionProperties(physical_device, nil, &count, raw_data(properties[:])) != .SUCCESS {
+		return false
+	}
+	for index in 0 ..< int(count) {
+		if fixed_string(properties[index].extensionName[:]) == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice) -> Vk_Error {
+	priority: f32 = 1.0
+	queue_infos: [2]vulkan.DeviceQueueCreateInfo
+	queue_count := 0
+	queue_infos[queue_count] = vulkan.DeviceQueueCreateInfo {
+		sType            = .DEVICE_QUEUE_CREATE_INFO,
+		queueFamilyIndex = choice.compute_family,
+		queueCount       = 1,
+		pQueuePriorities = &priority,
+	}
+	queue_count += 1
+	if choice.has_dedicated_transfer {
+		queue_infos[queue_count] = vulkan.DeviceQueueCreateInfo {
+			sType            = .DEVICE_QUEUE_CREATE_INFO,
+			queueFamilyIndex = choice.transfer_family,
+			queueCount       = 1,
+			pQueuePriorities = &priority,
+		}
+		queue_count += 1
+	}
+
+	extension_names: [1]cstring
+	extension_count := 0
+	if ctx.caps.memory_budget_supported {
+		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
+		extension_count += 1
+	}
+
+	create_info := vulkan.DeviceCreateInfo {
+		sType                   = .DEVICE_CREATE_INFO,
+		queueCreateInfoCount    = u32(queue_count),
+		pQueueCreateInfos       = &queue_infos[0],
+		enabledExtensionCount   = u32(extension_count),
+		ppEnabledExtensionNames = &extension_names[0],
+	}
+	result := vulkan.CreateDevice(ctx.physical_device, &create_info, nil, &ctx.device)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		ctx.device = nil
+		return .Device_Create_Failed
+	}
+	vulkan.load_proc_addresses_device(ctx.device)
+
+	vulkan.GetDeviceQueue(ctx.device, choice.compute_family, 0, &ctx.queue)
+	if choice.has_dedicated_transfer {
+		vulkan.GetDeviceQueue(ctx.device, choice.transfer_family, 0, &ctx.transfer_queue)
+	} else {
+		ctx.transfer_queue = ctx.queue
+	}
+
+	vulkan.GetPhysicalDeviceMemoryProperties(ctx.physical_device, &ctx.memory_properties)
+	return .None
+}
+
+@(private)
+create_pools :: proc(ctx: ^Compute_Context) -> Vk_Error {
+	command_pool_info := vulkan.CommandPoolCreateInfo {
+		sType            = .COMMAND_POOL_CREATE_INFO,
+		flags            = {.RESET_COMMAND_BUFFER},
+		queueFamilyIndex = ctx.compute_family,
+	}
+	result := vulkan.CreateCommandPool(ctx.device, &command_pool_info, nil, &ctx.command_pool)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Command_Pool_Create_Failed
+	}
+
+	if ctx.has_dedicated_transfer {
+		transfer_pool_info := vulkan.CommandPoolCreateInfo {
+			sType            = .COMMAND_POOL_CREATE_INFO,
+			flags            = {.RESET_COMMAND_BUFFER},
+			queueFamilyIndex = ctx.transfer_family,
+		}
+		result = vulkan.CreateCommandPool(ctx.device, &transfer_pool_info, nil, &ctx.transfer_command_pool)
+		ctx.last_result = result
+		if result != .SUCCESS {
+			return .Command_Pool_Create_Failed
+		}
+	}
+
+	pool_sizes := [2]vulkan.DescriptorPoolSize {
+		{type = .STORAGE_BUFFER, descriptorCount = DESCRIPTOR_POOL_STORAGE_BUFFERS},
+		{type = .UNIFORM_BUFFER, descriptorCount = DESCRIPTOR_POOL_UNIFORM_BUFFERS},
+	}
+	descriptor_pool_info := vulkan.DescriptorPoolCreateInfo {
+		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		flags         = {.FREE_DESCRIPTOR_SET},
+		maxSets       = DESCRIPTOR_POOL_MAX_SETS,
+		poolSizeCount = u32(len(pool_sizes)),
+		pPoolSizes    = &pool_sizes[0],
+	}
+	result = vulkan.CreateDescriptorPool(ctx.device, &descriptor_pool_info, nil, &ctx.descriptor_pool)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Descriptor_Pool_Create_Failed
+	}
+	return .None
+}
