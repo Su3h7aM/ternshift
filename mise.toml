@@ -1,0 +1,39 @@
+[tasks.check]
+description = "Type check with strict Odin vet and style gates"
+run = "odin check src -vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
+
+[tasks.test]
+description = "Run all Odin tests with memory checks enabled"
+run = "odin test src -debug -all-packages -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+
+[tasks.test-asan]
+description = "Run all Odin tests with AddressSanitizer"
+run = "odin test src -debug -all-packages -sanitize:address -define:ODIN_TEST_THREADS=1"
+
+[tasks.shaders]
+description = "Compile and validate compute shaders when present"
+run = '''set -eu
+found=0
+for shader in shaders/*.comp; do
+  [ -f "$shader" ] || continue
+  found=1
+  mkdir -p build/shaders
+  output="build/shaders/$(basename "${shader%.comp}").spv"
+  glslc "$shader" -o "$output"
+  spirv-val "$output"
+done
+if [ "$found" -eq 0 ]; then
+  echo "No compute shaders found; skipping."
+fi'''
+
+[tasks.build-debug]
+description = "Build a debug executable"
+run = "mkdir -p build && odin build src -out:build/ternshift-debug -debug -o:none"
+
+[tasks.build-release]
+description = "Build an optimized executable"
+run = "mkdir -p build && odin build src -out:build/ternshift -o:speed -microarch:native -no-bounds-check"
+
+[tasks.bench]
+description = "Run the benchmark command"
+run = "build/ternshift bench"

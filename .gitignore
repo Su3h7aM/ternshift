@@ -1,0 +1,20 @@
+build/
+*.spv
+*.spv.o
+
+# Odin test and temporary artifacts
+*.test
+*.test.exe
+*.test.*
+*.tmp
+*.out
+
+# Compiled binaries and libraries
+/ternshift
+/ternshift-debug
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.a
