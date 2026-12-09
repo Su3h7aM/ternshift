@@ -19,9 +19,8 @@ import "../quant"
 // unpacked once and multiplied against `NR` quantized activation rows, so the
 // nibble masks, scale broadcasts and (for q5_K) the fifth-bit extraction are
 // amortized over the whole token group. `NR` is chosen per dtype to keep every
-// live accumulator in a YMM register; the four-row tile the callers hand over is
-// swept one row at a time, which also keeps the weight stream contiguous (the
-// rows of a tile are adjacent in the payload).
+// live accumulator in a YMM register. Single-token Q8_K products instead share
+// each activation vector across four weight rows.
 //
 // Weight rows are addressed by one base pointer each, so a partial tile can
 // repeat the last real row instead of reading past the payload. All vector
@@ -162,6 +161,122 @@ when AVX2_KERNELS {
 		return
 	}
 
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q8k_decode_rows :: #force_inline proc "c" (
+		w: [4][^]$W,
+		nb: int,
+		y: [^]quant.Block_Q8_K,
+		out: [^]f32,
+	) #no_bounds_check {
+		acc: [4]x86.__m256
+		when W == quant.Block_Q4_K || W == quant.Block_Q5_K {
+			mins: [4]f32
+		}
+		for bi in 0..<nb {
+			if bi+16 < nb {
+				#unroll for row in 0..<4 {
+					prefetch_block(rawptr(&w[row][bi+16]))
+				}
+			}
+			yb := &y[bi]
+			sums: [4]x86.__m256i
+			when W == quant.Block_Q4_K || W == quant.Block_Q5_K {
+				scales: [4]x86.__m128i
+				y_sums := q8_k_sub_sums(yb)
+				#unroll for row in 0..<4 {
+					wb := &w[row][bi]
+					decoded := decode_k_scales(&wb.scales[0])
+					scales[row] = x86._mm256_castsi256_si128(decoded)
+					mins16 := x86._mm256_extracti128_si256(decoded, 1)
+					mins[row] += -quant.f16_to_f32(wb.dmin)*yb.d*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, y_sums)))
+				}
+				for pair in 0..<quant.QK_K/64 {
+					y_lo := load_u8x32(&yb.qs[64*pair])
+					y_hi := load_u8x32(&yb.qs[64*pair+32])
+					mask := x86._mm256_set1_epi8(0x0f)
+					#unroll for row in 0..<4 {
+						wb := &w[row][bi]
+						bits := load_u8x32(&wb.qs[32*pair])
+						lo := x86._mm256_and_si256(bits, mask)
+						hi := x86._mm256_and_si256(x86._mm256_srli_epi16(bits, 4), mask)
+						when W == quant.Block_Q5_K {
+							high_bits := load_u8x32(&wb.qh[0])
+							high_bits = x86._mm256_srl_epi16(high_bits, x86._mm_cvtsi32_si128(i32(2*pair)))
+							lo = x86._mm256_or_si256(lo, x86._mm256_slli_epi16(
+								x86._mm256_and_si256(high_bits, x86._mm256_set1_epi8(1)), 4,
+							))
+							hi = x86._mm256_or_si256(hi, x86._mm256_slli_epi16(
+								x86._mm256_and_si256(high_bits, x86._mm256_set1_epi8(2)), 3,
+							))
+						}
+						scale_lo, scale_hi := scale_pair(x86._mm256_broadcastsi128_si256(scales[row]), 2*pair)
+						sums[row] = x86._mm256_add_epi32(sums[row], x86._mm256_madd_epi16(
+							scale_lo, x86._mm256_maddubs_epi16(lo, y_lo),
+						))
+						sums[row] = x86._mm256_add_epi32(sums[row], x86._mm256_madd_epi16(
+							scale_hi, x86._mm256_maddubs_epi16(hi, y_hi),
+						))
+					}
+				}
+			} else when W == quant.Block_Q6_K {
+				for group in 0..<quant.QK_K/32 {
+					y_group := load_u8x32(&yb.qs[32*group])
+					ql_offset := 64*(group/4) + 32*(group%2)
+					qh_offset := 32*(group/4)
+					lo_shift := x86._mm_cvtsi32_si128(i32(4*((group/2)%2)))
+					hi_shift := x86._mm_cvtsi32_si128(i32(2*(group%4)))
+					#unroll for row in 0..<4 {
+						wb := &w[row][bi]
+						lo := x86._mm256_srl_epi16(load_u8x32(&wb.ql[ql_offset]), lo_shift)
+						hi := x86._mm256_srl_epi16(load_u8x32(&wb.qh[qh_offset]), hi_shift)
+						bits := x86._mm256_or_si256(
+							x86._mm256_and_si256(lo, x86._mm256_set1_epi8(15)),
+							x86._mm256_slli_epi16(x86._mm256_and_si256(hi, x86._mm256_set1_epi8(3)), 4),
+						)
+						scales := x86._mm256_cvtepi8_epi16(load_u8x16(&wb.scales[0]))
+						sums[row] = x86._mm256_add_epi32(sums[row], q6k_scale(
+							x86._mm256_maddubs_epi16(bits, y_group), scales, group,
+						))
+					}
+				}
+				y_sums := load_u8x32(&yb.bsums[0])
+				#unroll for row in 0..<4 {
+					scales := x86._mm256_cvtepi8_epi16(load_u8x16(&w[row][bi].scales[0]))
+					bias := x86._mm256_slli_epi32(x86._mm256_madd_epi16(y_sums, scales), 5)
+					sums[row] = x86._mm256_sub_epi32(sums[row], bias)
+				}
+			} else when W == quant.Block_IQ4_XS {
+				values := load_u8x16(&quant.KVALUES_IQ4NL[0])
+				for group in 0..<quant.QK_K/32 {
+					y_group := load_u8x32(&yb.qs[32*group])
+					#unroll for row in 0..<4 {
+						wb := &w[row][bi]
+						bits := iq4_nibbles(values, load_u8x16(&wb.qs[16*group]))
+						low := (wb.scales_l[group/2] >> uint(4*(group%2))) & 15
+						high := u8((wb.scales_h >> uint(2*group)) & 3)
+						scale := x86._mm256_set1_epi16(i16(low | (high << 4)) - 32)
+						sums[row] = x86._mm256_add_epi32(sums[row], x86._mm256_madd_epi16(
+							scale, mul_add_i8(bits, y_group),
+						))
+					}
+				}
+			}
+			#unroll for row in 0..<4 {
+				acc[row] = x86._mm256_fmadd_ps(
+					x86._mm256_set1_ps(quant.f16_to_f32(w[row][bi].d)*yb.d),
+					x86._mm256_cvtepi32_ps(sums[row]),
+					acc[row],
+				)
+			}
+		}
+		#unroll for row in 0..<4 {
+			out[row] = hsum_f32x8(acc[row])
+			when W == quant.Block_Q4_K || W == quant.Block_Q5_K {
+				out[row] += mins[row]
+			}
+		}
+	}
+
 	// -----------------------------------------------------------------------
 	// Q4_K . Q8_K
 	// -----------------------------------------------------------------------
@@ -180,13 +295,7 @@ when AVX2_KERNELS {
 		acc: [NR]x86.__m256
 		mins: [NR]f32
 		for bi in 0..<nb {
-			when NR == 1 {
-				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
-				// memory system busy while the kernel works on the current block.
-				prefetch_block(rawptr(&w[bi+16]))
-			} else {
-				prefetch_block(rawptr(&w[bi+4]))
-			}
+			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			decoded := decode_k_scales(&wb.scales[0])
 			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
@@ -233,10 +342,7 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			one: [1][^]quant.Block_Q8_K = {ys[0]}
-			for r in 0..<4 {
-				q4k_row_n(w[r], nb, quant.QK_K/64, one, &out[r])
-			}
+			q8k_decode_rows(w, nb, ys[0], out)
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q4k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
@@ -275,13 +381,7 @@ when AVX2_KERNELS {
 		acc: [NR]x86.__m256
 		mins: [NR]f32
 		for bi in 0..<nb {
-			when NR == 1 {
-				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
-				// memory system busy while the kernel works on the current block.
-				prefetch_block(rawptr(&w[bi+16]))
-			} else {
-				prefetch_block(rawptr(&w[bi+4]))
-			}
+			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			decoded := decode_k_scales(&wb.scales[0])
 			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
@@ -349,10 +449,7 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			one: [1][^]quant.Block_Q8_K = {ys[0]}
-			for r in 0..<4 {
-				q5k_row_n(w[r], nb, quant.QK_K/64, one, &out[r])
-			}
+			q8k_decode_rows(w, nb, ys[0], out)
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q5k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
@@ -382,10 +479,10 @@ when AVX2_KERNELS {
 	// Multiplies the 16 pair sums of one 32-value group by the two 16-value
 	// scales that cover it.
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	q6k_scale :: #force_inline proc "c" (p: x86.__m256i, lo, hi: i16) -> x86.__m256i {
-		lo_vec := x86._mm256_set1_epi16(lo)
-		hi_vec := x86._mm256_set1_epi16(hi)
-		return x86._mm256_madd_epi16(x86._mm256_blend_epi32(lo_vec, hi_vec, 0xf0), p)
+	q6k_scale :: #force_inline proc "c" (p, scales: x86.__m256i, group: int) -> x86.__m256i {
+		pair := x86._mm256_permutevar8x32_epi32(scales, x86._mm256_set1_epi32(i32(group)))
+		shuffle := x86._mm256_set_m128i(x86._mm_set1_epi16(0x0302), x86._mm_set1_epi16(0x0100))
+		return x86._mm256_madd_epi16(x86._mm256_shuffle_epi8(pair, shuffle), p)
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
@@ -403,13 +500,7 @@ when AVX2_KERNELS {
 		m15 := x86._mm256_set1_epi8(0x0f)
 		acc: [NR]x86.__m256
 		for bi in 0..<nb {
-			when NR == 1 {
-				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
-				// memory system busy while the kernel works on the current block.
-				prefetch_block(rawptr(&w[bi+16]))
-			} else {
-				prefetch_block(rawptr(&w[bi+4]))
-			}
+			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			scales16 := x86._mm256_cvtepi8_epi16(load_u8x16(&wb.scales[0]))
 			sumi: [NR]x86.__m256i
@@ -435,7 +526,7 @@ when AVX2_KERNELS {
 					x86._mm256_srli_epi16(x86._mm256_and_si256(q4bits_h, mc0), 2),
 				)
 
-				sc := 8*half
+				group := 4*half
 				#unroll for t in 0..<NR {
 					y := &ys[t][bi]
 					p0 := x86._mm256_maddubs_epi16(q4_0, load_u8x32(&y.qs[128*half+0]))
@@ -444,19 +535,19 @@ when AVX2_KERNELS {
 					p3 := x86._mm256_maddubs_epi16(q4_3, load_u8x32(&y.qs[128*half+96]))
 					sumi[t] = x86._mm256_add_epi32(
 						sumi[t],
-						q6k_scale(p0, i16(wb.scales[sc+0]), i16(wb.scales[sc+1])),
+						q6k_scale(p0, scales16, group),
 					)
 					sumi[t] = x86._mm256_add_epi32(
 						sumi[t],
-						q6k_scale(p1, i16(wb.scales[sc+2]), i16(wb.scales[sc+3])),
+						q6k_scale(p1, scales16, group+1),
 					)
 					sumi[t] = x86._mm256_add_epi32(
 						sumi[t],
-						q6k_scale(p2, i16(wb.scales[sc+4]), i16(wb.scales[sc+5])),
+						q6k_scale(p2, scales16, group+2),
 					)
 					sumi[t] = x86._mm256_add_epi32(
 						sumi[t],
-						q6k_scale(p3, i16(wb.scales[sc+6]), i16(wb.scales[sc+7])),
+						q6k_scale(p3, scales16, group+3),
 					)
 				}
 			}
@@ -486,10 +577,7 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			one: [1][^]quant.Block_Q8_K = {ys[0]}
-			for r in 0..<4 {
-				q6k_row_n(w[r], nb, quant.QK_K/128, one, &out[r])
-			}
+			q8k_decode_rows(w, nb, ys[0], out)
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q6k_row_n(w[r], nb, quant.QK_K/128, ys, &out[r*TL])
@@ -549,13 +637,7 @@ when AVX2_KERNELS {
 		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
 		acc: [NR]x86.__m256
 		for bi in 0..<nb {
-			when NR == 1 {
-				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
-				// memory system busy while the kernel works on the current block.
-				prefetch_block(rawptr(&w[bi+16]))
-			} else {
-				prefetch_block(rawptr(&w[bi+4]))
-			}
+			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			d := quant.f16_to_f32(wb.d)
 			sumi: [NR]x86.__m256i
@@ -598,10 +680,7 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			one: [1][^]quant.Block_Q8_K = {ys[0]}
-			for r in 0..<4 {
-				iq4_xs_row_n(w[r], nb, quant.QK_K/64, one, &out[r])
-			}
+			q8k_decode_rows(w, nb, ys[0], out)
 		} else when TL == 2 {
 			for r in 0..<4 {
 				iq4_xs_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
