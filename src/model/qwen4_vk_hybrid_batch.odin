@@ -61,6 +61,8 @@ QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
 // `pp512` are each one chunk, so routed experts stream once per prefill
 // instead of once per 128-token slice.
 QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 512
+QWEN4_BALANCED_PREFILL_ROWS :: 128
+QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 
 @(private)
 QWEN4_PREFILL_STARTUP_WORK :: u64(1) << 34
@@ -3147,6 +3149,30 @@ qwen4_vk_hybrid_batch_record_pending_post :: proc(
 	vk.cmd_barrier_compute(command)
 }
 
+@(private)
+qwen4_vk_hybrid_batch_split_dense :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	split: bool,
+	trunk_submitted: ^bool,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !split {
+		return .None
+	}
+	submit := &executor.batch.submit
+	trunk_submitted^ = true
+	if err := vk.cmd_end_and_submit_reuse(&executor.ctx, command, submit); err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	next, err := vk.cmd_begin_reuse(&executor.ctx, submit)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	command^ = next
+	qwen4_vk_hybrid_barrier_all(command)
+	return .None
+}
+
 // qwen4_vk_hybrid_batch_run_chunk runs one token-parallel chunk (already
 // chunk-sized by the caller) through expand, every layer's dense block and
 // MoE, the FFN post-mix of the last layer, and the head. In prefill mode it
@@ -3222,6 +3248,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			return .Unsupported_Weights
 		}
 	}
+	split_dense := mode == .Prefill && executor.ctx.low_priority && tokens_count > 1
 	combine: Qwen4_Vk_Hybrid_Batch_Combine_Params
 	for layer in 0 ..< cfg.trunk_block_count {
 		block := &weights.blocks[layer]
@@ -3245,9 +3272,15 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			}
 			vk.cmd_barrier_compute(&command)
 		}
+		if split_err := qwen4_vk_hybrid_batch_split_dense(executor, &command, split_dense, &trunk_submitted); split_err != .None {
+			return split_err
+		}
 		attn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, false)
 		if premix_err := qwen4_vk_hybrid_batch_record_premix(executor, batch, &command, attn_mixer, tokens_count); premix_err != .None {
 			return premix_err
+		}
+		if split_err := qwen4_vk_hybrid_batch_split_dense(executor, &command, split_dense, &trunk_submitted); split_err != .None {
+			return split_err
 		}
 		switch block.kind {
 		case .Recurrent:
@@ -3260,6 +3293,9 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			}
 		}
 		vk.cmd_barrier_compute(&command)
+		if split_err := qwen4_vk_hybrid_batch_split_dense(executor, &command, split_dense, &trunk_submitted); split_err != .None {
+			return split_err
+		}
 		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &command, batch.hc_post[layer*2], 1, tokens_count)
 		vk.cmd_barrier_compute(&command)
 		ffn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, true)
@@ -3403,8 +3439,13 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 	score_rows: bool,
 	performance_budget: u64,
 ) -> int {
+	if ctx.low_priority && !score_rows {
+		rows := min(requested, QWEN4_BALANCED_PREFILL_ROWS)
+		work := qwen4_vk_hybrid_prefill_work(cfg, pos + rows, false, index_cost = 4)
+		return vk.prefill_dispatch_rows(ctx, rows, work, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
+	}
 	row_limit := ctx.low_priority ? min(requested, BALANCED_GPU_SUBMIT_TOKENS) : requested
-	if ctx.low_priority || score_rows || performance_budget == 0 {
+	if score_rows || performance_budget == 0 {
 		work := qwen4_vk_hybrid_prefill_work(cfg, pos + row_limit, score_rows)
 		return vk.prefill_rows(ctx, row_limit, work)
 	}

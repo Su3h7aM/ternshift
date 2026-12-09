@@ -442,39 +442,49 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 	copy(want_next, next_logits)
 	batch_all_logits := make([]f32, len(prompt)*vocab)
 	defer delete(batch_all_logits)
-	qwen4_state_reset(&fx.state)
 	buffer := executor.batch.submit.buffer
 	fence := executor.batch.submit.fence
-	recordings := executor.batch.submit.reuse_count
-	got_logits, prefill_err := qwen4_vk_hybrid_forward_batch(
-		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0,
-		all_logits = batch_all_logits, max_chunk_tokens = 4,
-	)
-	if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
-		return
-	}
-	testing.expect_value(t, executor.batch.submit.buffer, buffer)
-	testing.expect_value(t, executor.batch.submit.fence, fence)
-	testing.expect_value(t, executor.batch.submit.reuse_count-recordings, u64(2*(2*cfg.trunk_block_count+1)))
-	testing.expect_value(t, qwen4_vk_hybrid_batch_max_diff(got_logits, batch_all_logits[(len(prompt)-1)*vocab:]), 0)
-	for index in 0 ..< len(prompt) {
-		row_check := qwen4_check_logits(
-			batch_all_logits[index*vocab:][:vocab],
-			seq_all_logits[index*vocab:][:vocab],
+	grouped_recordings: u64
+	for low_priority in ([2]bool{false, true}) {
+		executor.ctx.low_priority = low_priority
+		qwen4_state_reset(&fx.state)
+		recordings := executor.batch.submit.reuse_count
+		got_logits, prefill_err := qwen4_vk_hybrid_forward_batch(
+			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0,
+			all_logits = batch_all_logits, max_chunk_tokens = 4,
 		)
-		testing.expectf(t, row_check.cosine >= 0.9999, "all logits position %d cosine %.9f", index, row_check.cosine)
-	}
-	check := qwen4_check_logits(got_logits, want_logits)
-	testing.expectf(t, check.cosine >= 0.9999, "chunked prefill cosine %.9f", check.cosine)
-	testing.expect_value(t, check.argmax, check.want_argmax)
-	testing.expect_value(t, fx.state.pos, 8)
-	got_next, decode_err := qwen4_vk_hybrid_forward_token(
-		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 7, len(prompt),
-	)
-	if testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
-		followup := qwen4_check_logits(got_next, want_next)
-		testing.expectf(t, followup.cosine >= 0.9999, "decode after prefill cosine %.9f", followup.cosine)
-		testing.expect_value(t, followup.argmax, followup.want_argmax)
+		if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		testing.expect_value(t, executor.batch.submit.buffer, buffer)
+		testing.expect_value(t, executor.batch.submit.fence, fence)
+		prefill_recordings := executor.batch.submit.reuse_count - recordings
+		if low_priority {
+			testing.expectf(t, prefill_recordings > grouped_recordings, "Balanced prefill must split dense submissions")
+		} else {
+			grouped_recordings = prefill_recordings
+			testing.expect_value(t, grouped_recordings, u64(2*(2*cfg.trunk_block_count+1)))
+		}
+		testing.expect_value(t, qwen4_vk_hybrid_batch_max_diff(got_logits, batch_all_logits[(len(prompt)-1)*vocab:]), 0)
+		for index in 0 ..< len(prompt) {
+			row_check := qwen4_check_logits(
+				batch_all_logits[index*vocab:][:vocab],
+				seq_all_logits[index*vocab:][:vocab],
+			)
+			testing.expectf(t, row_check.cosine >= 0.9999, "all logits position %d cosine %.9f", index, row_check.cosine)
+		}
+		check := qwen4_check_logits(got_logits, want_logits)
+		testing.expectf(t, check.cosine >= 0.9999, "chunked prefill cosine %.9f", check.cosine)
+		testing.expect_value(t, check.argmax, check.want_argmax)
+		testing.expect_value(t, fx.state.pos, 8)
+		got_next, decode_err := qwen4_vk_hybrid_forward_token(
+			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 7, len(prompt),
+		)
+		if testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+			followup := qwen4_check_logits(got_next, want_next)
+			testing.expectf(t, followup.cosine >= 0.9999, "decode after prefill cosine %.9f", followup.cosine)
+			testing.expect_value(t, followup.argmax, followup.want_argmax)
+		}
 	}
 }
 

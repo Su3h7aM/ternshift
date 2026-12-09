@@ -61,7 +61,7 @@ qwen4_vk_exec_options_wire_the_router_accuracy :: proc(t: ^testing.T) {
 }
 
 @(test)
-qwen4_vk_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
+qwen4_vk_prefill_chunk_leaves_row_sizing_to_executor :: proc(t: ^testing.T) {
 	engine := new(Qwen4_Vk_Engine)
 	defer free(engine)
 	session := Session{
@@ -69,7 +69,7 @@ qwen4_vk_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
 		exec_profile = .Balanced,
 		gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS,
 	}
-	testing.expect_value(t, session_prefill_chunk(&session), model.BALANCED_GPU_SUBMIT_TOKENS)
+	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
 
 	session.exec_profile = .Performance
 	session.gpu_submit_tokens = 0

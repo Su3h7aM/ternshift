@@ -4,7 +4,7 @@ import "core:testing"
 import "../vk"
 
 @(test)
-test_qwen4_performance_prefill_budget :: proc(t: ^testing.T) {
+test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	ratios := [?]i32{4}
 	cfg := Qwen4_Config{
 		embedding_length = 2048,
@@ -28,7 +28,12 @@ test_qwen4_performance_prefill_budget :: proc(t: ^testing.T) {
 	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, startup_budget) < 16)
 	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, 0) < 100)
 	ctx.low_priority = true
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 16)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 128)
+	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, startup_budget) < 128)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, startup_budget), 1)
+	ctx.caps.max_compute_workgroup_count[1] = 64
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 64)
+	ctx.caps.max_compute_workgroup_count[1] = 0
 	ctx.low_priority = false
 
 	work := qwen4_vk_hybrid_prefill_work(&cfg, 512, false, index_cost = 4) * 512
