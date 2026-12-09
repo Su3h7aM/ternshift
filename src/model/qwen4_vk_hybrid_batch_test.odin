@@ -601,7 +601,7 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	if !testing.expect(t, build(batch, tokens, top_k, ids, weights), "routes must build") {
 		return
 	}
-	gpu_on, cpu_on, split_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, 0, true)
+	gpu_on, cpu_on, split_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, true)
 	if !testing.expectf(t, split_err == .None, "split: %s", qwen4_vk_hybrid_error_string(split_err)) {
 		return
 	}
@@ -618,7 +618,7 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	// CPU count drops by exactly the offloaded entries.
 	slots := batch.offload_slots
 	batch.offload_slots = 0
-	gpu_off, cpu_off, off_split_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, 0, true)
+	gpu_off, cpu_off, off_split_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, true)
 	batch.offload_slots = slots
 	if !testing.expectf(t, off_split_err == .None, "split with the tier off: %s", qwen4_vk_hybrid_error_string(off_split_err)) {
 		return
@@ -633,7 +633,7 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	if !testing.expect(t, build(batch, tokens, top_k, ids, weights), "small routes must build") {
 		return
 	}
-	small_gpu, small_cpu, small_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, 0, true)
+	small_gpu, small_cpu, small_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, true)
 	if !testing.expectf(t, small_err == .None, "small split: %s", qwen4_vk_hybrid_error_string(small_err)) {
 		return
 	}
@@ -1427,7 +1427,7 @@ test_qwen4_vk_hybrid_batch_stages_promoted_experts :: proc(t: ^testing.T) {
 	if !testing.expect(t, qwen4_batch_routes_build(&batch.routes, 1, []i32{1, 3}, []f32{0.25, 0.75})) {
 		return
 	}
-	gpu_entries, cpu_entries, err := qwen4_vk_hybrid_batch_moe_split(&executor, &batch, 0, 0, true)
+	gpu_entries, cpu_entries, err := qwen4_vk_hybrid_batch_moe_split(&executor, &batch, 0, true)
 	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
 	testing.expect_value(t, gpu_entries, 2)
 	testing.expect_value(t, cpu_entries, 0)
@@ -1453,7 +1453,7 @@ test_qwen4_vk_hybrid_batch_stages_promoted_experts :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_qwen4_vk_hybrid_batch_prefill_hysteresis_protects_hot_slabs :: proc(t: ^testing.T) {
+test_qwen4_vk_hybrid_batch_prefill_preserves_decode_heat :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 2, 8), "manager must build") {
 		return
@@ -1475,13 +1475,11 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_protects_hot_slabs :: proc(t: ^tes
 	testing.expect(t, residency_profile_seed_table(&manager, scores, 1) == .None, "seed must succeed")
 	testing.expect_value(t, residency_preload_into_manager(&manager, scores), 2)
 
-	// Prefill chunk on layer 0 routes cold expert 1 four times (hits -> 4 < 12 + 3 = 15)
-	// and resident expert 5 four times. Hysteresis must block cold eviction.
 	ids := [8]i32{1, 5, 1, 5, 1, 5, 1, 5}
 	weights := [8]f32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}
 	testing.expect(t, qwen4_batch_routes_build(&routes, 4, ids[:], weights[:]), "build must succeed")
 	qwen4_vk_hybrid_batch_plan_buckets(
-		&manager, &routes, 0, 1, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+		&manager, &routes, 0, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
 	)
 	testing.expect_value(t, manager.promotions, u64(0))
 	testing.expect_value(t, manager.evictions, u64(0))
@@ -1491,8 +1489,6 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_protects_hot_slabs :: proc(t: ^tes
 	testing.expect(t, residency_slab_for(&manager, 1, 0) >= 0, "victim layer 1 expert 0 must stay resident")
 	testing.expect_value(t, manager.max_promotions_per_step, 4)
 
-	// Next chunk hits expert 1 twelve more times (hits: 4 -> 16 >= 12 + 3 = 15).
-	// Expert 1 must now beat the 12-hit victim (layer 1 expert 0) and promote.
 	hot_ids := [24]i32{
 		1, 5, 1, 5, 1, 5, 1, 5, 1, 5, 1, 5,
 		1, 5, 1, 5, 1, 5, 1, 5, 1, 5, 1, 5,
@@ -1503,14 +1499,16 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_protects_hot_slabs :: proc(t: ^tes
 	}
 	testing.expect(t, qwen4_batch_routes_build(&routes, 12, hot_ids[:], hot_weights[:]), "build must succeed")
 	qwen4_vk_hybrid_batch_plan_buckets(
-		&manager, &routes, 0, 2, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+		&manager, &routes, 0, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
 	)
-	testing.expect_value(t, manager.promotions, u64(1))
-	testing.expect_value(t, manager.evictions, u64(1))
-	testing.expect(t, routes.gpu_storage[0].promoted, "hot expert 1 must promote")
-	testing.expect(t, residency_slab_for(&manager, 0, 1) >= 0, "expert 1 must now be resident")
-	testing.expect(t, residency_slab_for(&manager, 0, 5) >= 0, "hotter expert 5 must remain resident")
-	testing.expect_value(t, residency_slab_for(&manager, 1, 0), -1)
+	testing.expect_value(t, manager.promotions, u64(0))
+	testing.expect_value(t, manager.evictions, u64(0))
+	testing.expect_value(t, residency_slab_for(&manager, 0, 1), -1)
+	testing.expect(t, residency_slab_for(&manager, 0, 5) >= 0)
+	testing.expect(t, residency_slab_for(&manager, 1, 0) >= 0)
+	testing.expect_value(t, manager.access[1].hits, u32(0))
+	testing.expect_value(t, manager.access[5].hits, u32(20))
+	testing.expect_value(t, manager.access[8].hits, u32(12))
 }
 
 @(test)
@@ -1533,17 +1531,13 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_fills_cold_slabs_and_protects_same
 	cold_weights := [4]f32{0.5, 0.5, 0.5, 0.5}
 	testing.expect(t, qwen4_batch_routes_build(&routes, 2, cold_ids[:], cold_weights[:]), "build must succeed")
 	qwen4_vk_hybrid_batch_plan_buckets(
-		&manager, &routes, 0, 0, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+		&manager, &routes, 0, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
 	)
 	testing.expect_value(t, manager.used_slabs, 2)
 	testing.expect_value(t, manager.promotions, u64(2))
 	testing.expect(t, residency_slab_for(&manager, 0, 2) >= 0, "cold expert 2 must fill slab")
 	testing.expect(t, residency_slab_for(&manager, 0, 6) >= 0, "cold expert 6 must fill slab")
 
-	// Same-layer protection: both resident experts 2 and 6 (higher ids) get 4+
-	// more hits (total >= 6) in the same chunk where non-resident expert 1 (lower
-	// id) gets 7 hits. Pass 1 must refresh resident experts first so expert 1
-	// (7 < 6 + 3 = 9) cannot falsely evict an active slab in the same layer.
 	mix_ids := [16]i32{1, 2, 1, 2, 1, 2, 1, 2, 1, 6, 1, 6, 1, 6, 6, 6}
 	mix_weights: [16]f32
 	for &w in mix_weights {
@@ -1551,7 +1545,7 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_fills_cold_slabs_and_protects_same
 	}
 	testing.expect(t, qwen4_batch_routes_build(&routes, 8, mix_ids[:], mix_weights[:]), "build must succeed")
 	qwen4_vk_hybrid_batch_plan_buckets(
-		&manager, &routes, 0, 1, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+		&manager, &routes, 0, true, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
 	)
 	testing.expect_value(t, manager.evictions, u64(0))
 	testing.expect_value(t, residency_slab_for(&manager, 0, 1), -1)
@@ -1560,10 +1554,68 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_fills_cold_slabs_and_protects_same
 
 	// Non-promoting path (verify/frozen): never promotes even with high hits.
 	qwen4_vk_hybrid_batch_plan_buckets(
-		&manager, &routes, 0, 2, false, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+		&manager, &routes, 0, false, QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
 	)
 	testing.expect_value(t, manager.promotions, u64(2))
 	testing.expect_value(t, manager.evictions, u64(0))
+}
+
+@(test)
+test_qwen4_vk_hybrid_warm_prefill_uses_largest_buckets_within_quota :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 4, 2, 4)) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	scores := [8]f32{10, 0, 0, 0, 10, 0, 0, 0}
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 2)
+	manager.warm_start = true
+
+	routes: Qwen4_Batch_Routes
+	if !testing.expect(t, qwen4_batch_routes_init(&routes, 3, 4, 1)) {
+		return
+	}
+	defer qwen4_batch_routes_destroy(&routes)
+	for layer in 0 ..< 2 {
+		testing.expect(t, qwen4_batch_routes_build(&routes, 3, []i32{1, 2, 2}, []f32{1, 1, 1}))
+		qwen4_vk_hybrid_batch_plan_buckets(&manager, &routes, layer, true, 3)
+		testing.expect(t, residency_slab_for(&manager, layer, 0) >= 0)
+		testing.expect_value(t, residency_slab_for(&manager, layer, 1), -1)
+		testing.expect(t, residency_slab_for(&manager, layer, 2) >= 0)
+		testing.expect_value(t, manager.decode_layers[layer].transient_slabs, 1)
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_warm_prefill_bounds_replacement_uploads :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 4, 1, 8)) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	residency_place_expert(&manager, 0, 0, 0)
+	for expert in 1 ..< 4 {
+		residency_place_expert(&manager, expert, 0, expert, 1)
+	}
+	manager.warm_start = true
+
+	routes: Qwen4_Batch_Routes
+	if !testing.expect(t, qwen4_batch_routes_init(&routes, 15, 8, 1)) {
+		return
+	}
+	defer qwen4_batch_routes_destroy(&routes)
+	ids := [15]i32{4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6}
+	weights: [15]f32
+	for &weight in weights {
+		weight = 1
+	}
+	testing.expect(t, qwen4_batch_routes_build(&routes, len(ids), ids[:], weights[:]))
+	qwen4_vk_hybrid_batch_plan_buckets(&manager, &routes, 0, true, 3)
+	testing.expect_value(t, manager.promotions, u64(QWEN4_VK_HYBRID_WARM_PREFILL_UPLOADS_PER_LAYER))
+	testing.expect_value(t, residency_slab_for(&manager, 0, 0), 0)
+	testing.expect_value(t, residency_slab_for(&manager, 0, 4), -1)
+	testing.expect(t, residency_slab_for(&manager, 0, 5) >= 0)
+	testing.expect(t, residency_slab_for(&manager, 0, 6) >= 0)
 }
 
 @(test)
