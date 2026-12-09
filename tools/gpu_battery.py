@@ -219,16 +219,21 @@ def rss_high_water(pid):
     return int(match[1]) / 1024 if match else 0
 
 
-def cpu_idle():
+def idle_sample(gpu):
     def counts():
         columns = Path("/proc/stat").read_text().splitlines()[0].split()[1:9]
         values = [int(field) for field in columns]
         return sum(values), values[3]
 
     before, idle_before = counts()
-    time.sleep(1)
+    gpu_samples = []
+    for index in range(11):
+        sample = gpu.sample()
+        gpu_samples.append(sample["gpu_busy_percent"])
+        if index < 10:
+            time.sleep(0.1)
     after, idle_after = counts()
-    return 100 * (idle_after - idle_before) / (after - before)
+    return 100 * (idle_after - idle_before) / (after - before), gpu_samples
 
 
 def case_run(case, directory, gpu, args):
@@ -238,13 +243,15 @@ def case_run(case, directory, gpu, args):
                for part in case.command]
     result = {"case": case.name, "kind": case.kind, "command": command}
     result["cache_before"] = cache_state(case.model, evict=case.cache_policy == "cold")
-    result["cpu_idle_before_percent"] = cpu_idle()
+    result["cpu_idle_before_percent"], result["gpu_busy_before_samples"] = idle_sample(gpu)
     result["desktop"] = output("ps", "-eo", "comm,pcpu,rss", "--sort=-pcpu").splitlines()[:24]
     before = gpu.sample()
     result["system_before"] = before
-    if result["cpu_idle_before_percent"] < args.min_idle or (before["gpu_busy_percent"] or 0) > 10:
+    busy = [sample for sample in result["gpu_busy_before_samples"] if sample is not None]
+    result["gpu_busy_before_median"] = statistics.median(busy) if busy else None
+    if result["cpu_idle_before_percent"] < args.min_idle or (result["gpu_busy_before_median"] or 0) > 10:
         result["stop"] = (f"background load before {case.name}: CPU idle "
-                          f"{result['cpu_idle_before_percent']:.1f}%, GPU busy {before['gpu_busy_percent']}%")
+                          f"{result['cpu_idle_before_percent']:.1f}%, median GPU busy {result['gpu_busy_before_median']}%")
         prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
         raise StopBattery(result["stop"])
     print(case.name, flush=True)
