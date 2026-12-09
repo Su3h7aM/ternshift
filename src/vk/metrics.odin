@@ -415,9 +415,18 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 }
 
 queue_submit :: proc(ctx: ^Compute_Context, queue: vulkan.Queue, info: ^vulkan.SubmitInfo, fence: vulkan.Fence) -> vulkan.Result {
-	result := vulkan.QueueSubmit(queue, 1, info, fence)
+	return queue_submit_batch(ctx, queue, slice.from_ptr(info, 1), fence)
+}
+
+queue_submit_batch :: proc(
+	ctx: ^Compute_Context,
+	queue: vulkan.Queue,
+	infos: []vulkan.SubmitInfo,
+	fence: vulkan.Fence,
+) -> vulkan.Result {
+	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
 	if ctx.metrics != nil && ctx.metrics.submissions != nil && result == .SUCCESS {
-		ctx.metrics.step.submits += 1
+		ctx.metrics.step.submits += u64(len(infos))
 	}
 	return result
 }

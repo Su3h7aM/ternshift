@@ -93,6 +93,30 @@ cmd_dispatch :: proc(
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
 }
 
+cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64) {
+	if command.ctx != nil && command.ctx.metrics != nil {
+		if slot := metrics_slot(command.ctx.metrics, command.buffer); slot != nil {
+			metrics_dispatch_start(command, slot, 0)
+			vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
+			metrics_dispatch_end(command, slot)
+			return
+		}
+	}
+	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
+}
+
+cmd_barrier_compute_to_indirect :: proc(command: ^Command) {
+	barrier := vulkan.MemoryBarrier {
+		sType = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
+		dstAccessMask = {.INDIRECT_COMMAND_READ, .SHADER_READ},
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer, {.COMPUTE_SHADER, .TRANSFER}, {.DRAW_INDIRECT, .COMPUTE_SHADER},
+		{}, 1, &barrier, 0, nil, 0, nil,
+	)
+}
+
 // Orders this dispatch's writes before the next dispatch's reads.
 cmd_barrier_compute :: proc(command: ^Command) {
 	barrier := vulkan.MemoryBarrier {
@@ -297,6 +321,13 @@ cmd_end_and_submit_reuse :: proc(
 	command: ^Command,
 	resources: ^Command_Resources,
 ) -> Vk_Error {
+	if err := cmd_end_reuse(ctx, command, resources); err != .None {
+		return err
+	}
+	return cmd_submit_reuse(ctx, resources)
+}
+
+cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Command_Resources) -> Vk_Error {
 	if ctx == nil || command == nil || resources == nil || !command.active ||
 	   resources.fence == 0 || resources.in_flight || command.buffer != resources.buffer {
 		return .Command_Record_Failed
@@ -315,28 +346,95 @@ cmd_end_and_submit_reuse :: proc(
 		metrics_cmd_discard(ctx, command.buffer)
 		return .Command_Record_Failed
 	}
-	// The fence was waited before this slot was recorded again, so resetting it
-	// is safe; creating a new one here is what the decode loop used to do 81
-	// times a token.
-	result = vulkan.ResetFences(ctx.device, 1, &resources.fence)
+	return .None
+}
+
+cmd_submit_reuse :: proc(
+	ctx: ^Compute_Context,
+	resources: ^Command_Resources,
+	lead: ^Command_Resources = nil,
+	ready: vulkan.Semaphore = 0,
+	ready_value: u64 = 0,
+) -> Vk_Error {
+	if ctx == nil || resources == nil || resources.buffer == nil || resources.fence == 0 ||
+	   resources.in_flight || (lead != nil && (lead.in_flight || ready == 0)) {
+		return .Command_Record_Failed
+	}
+	if ctx.device_lost {
+		return .Device_Lost
+	}
+	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, command.buffer)
+		metrics_cmd_discard(ctx, resources.buffer)
 		return submission_error(ctx, result)
 	}
-	submitted := command.buffer
-	submit_info := vulkan.SubmitInfo {
-		sType              = .SUBMIT_INFO,
-		commandBufferCount = 1,
-		pCommandBuffers    = &submitted,
+	submissions := [2]vulkan.SubmitInfo {
+		{sType = .SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &resources.buffer},
+		{},
 	}
-	result = queue_submit(ctx, ctx.queue, &submit_info, resources.fence)
+	count := 1
+	signal_value := ready_value
+	signal_semaphore := ready
+	timeline := vulkan.TimelineSemaphoreSubmitInfo {
+		sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		signalSemaphoreValueCount = 1,
+		pSignalSemaphoreValues = &signal_value,
+	}
+	if lead != nil {
+		submissions[1] = submissions[0]
+		submissions[0].pNext = &timeline
+		submissions[0].pCommandBuffers = &lead.buffer
+		submissions[0].signalSemaphoreCount = 1
+		submissions[0].pSignalSemaphores = &signal_semaphore
+		count = 2
+	}
+	result = queue_submit_batch(ctx, ctx.queue, submissions[:count], resources.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, command.buffer)
+		metrics_cmd_discard(ctx, resources.buffer)
+		if lead != nil {
+			metrics_cmd_discard(ctx, lead.buffer)
+		}
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
 	return .None
+}
+
+create_timeline_semaphore :: proc(ctx: ^Compute_Context) -> (semaphore: vulkan.Semaphore, err: Vk_Error) {
+	info := vulkan.SemaphoreTypeCreateInfo {
+		sType = .SEMAPHORE_TYPE_CREATE_INFO,
+		semaphoreType = .TIMELINE,
+	}
+	create_info := vulkan.SemaphoreCreateInfo {
+		sType = .SEMAPHORE_CREATE_INFO,
+		pNext = &info,
+	}
+	result := vulkan.CreateSemaphore(ctx.device, &create_info, nil, &semaphore)
+	if result != .SUCCESS {
+		return 0, submission_error(ctx, result)
+	}
+	return semaphore, .None
+}
+
+wait_timeline_semaphore :: proc(ctx: ^Compute_Context, semaphore: vulkan.Semaphore, value: u64) -> Vk_Error {
+	wait_semaphore := semaphore
+	wait_value := value
+	info := vulkan.SemaphoreWaitInfo {
+		sType = .SEMAPHORE_WAIT_INFO,
+		semaphoreCount = 1,
+		pSemaphores = &wait_semaphore,
+		pValues = &wait_value,
+	}
+	timeout := ctx.low_priority ? BALANCED_SUBMIT_TIMEOUT_NS : SUBMIT_TIMEOUT_NS
+	result := vulkan.WaitSemaphores(ctx.device, &info, timeout)
+	if result == .SUCCESS {
+		return .None
+	}
+	if result == .TIMEOUT && ctx.on_submit_timeout != nil {
+		ctx.on_submit_timeout(timeout)
+	}
+	return submission_error(ctx, result)
 }
 
 // Waits up to SUBMIT_TIMEOUT_NS for the set's last submission. On timeout or a
