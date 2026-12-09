@@ -55,6 +55,103 @@ qwen4_hc_fused_dispatch :: proc(
 }
 
 @(test)
+qwen4_hc_inject_norm_matches_separate_dispatches_bitwise :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 injection and normalization parity: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	streams :: 4
+	width :: 130
+	hidden :: streams * width
+	eps :: f32(1e-5)
+	inject, inject_ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
+	if !inject_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &inject)
+	norm, norm_ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc.spv", 9, u32(size_of(Qwen4_HC_Params)))
+	if !norm_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &norm)
+
+	residual, scaled_weight, unscaled_weight, zero: [hidden]f32
+	input: [width]f32
+	logits := [streams]f32{-3, -0.25, 0.25, 2}
+	qwen4_fill_random(residual[:], 0x816e, 0.4)
+	qwen4_fill_random(input[:], 0x9307, 0.5)
+	qwen4_fill_random(scaled_weight[:], 0x7441, 0.25)
+	qwen4_fill_random(unscaled_weight[:], 0x43ae, 1.0)
+	initial := [9][]f32{
+		residual[:], scaled_weight[:], unscaled_weight[:],
+		zero[:], zero[:], zero[:], zero[:], logits[:], input[:],
+	}
+	storage: [9]Buffer
+	defer {
+		for &buffer in storage {
+			destroy_buffer(&ctx, &buffer)
+		}
+	}
+	buffers: [9]^Buffer
+	for values, index in initial {
+		buffer, ok := qwen4_upload_f32(t, &ctx, values)
+		if !ok {
+			return
+		}
+		storage[index] = buffer
+		buffers[index] = &storage[index]
+	}
+	reference, begin_err := cmd_begin(&ctx)
+	if !testing.expect_value(t, begin_err, Vk_Error.None) {
+		return
+	}
+	defer cmd_cancel(&reference)
+	inject_params := Qwen4_HC_Fused_Params{mode = 1, streams = streams, width = width}
+	cmd_bind_pipeline(&reference, &inject.pipeline)
+	if !testing.expect_value(t, cmd_bind_buffers(&reference, inject.set, buffers[:]), Vk_Error.None) {
+		return
+	}
+	cmd_push_constants(&reference, &inject.pipeline, &inject_params, u32(size_of(inject_params)))
+	cmd_dispatch(&reference, 1)
+	cmd_barrier_compute(&reference)
+
+	params := Qwen4_HC_Params{operation = 6, streams = streams, width = width, eps = eps}
+	cmd_bind_pipeline(&reference, &norm.pipeline)
+	if !testing.expect_value(t, cmd_bind_buffers(&reference, norm.set, buffers[:]), Vk_Error.None) {
+		return
+	}
+	cmd_push_constants(&reference, &norm.pipeline, &params, u32(size_of(params)))
+	cmd_dispatch(&reference, streams)
+	if !testing.expect_value(t, cmd_end_and_submit(&reference), Vk_Error.None) {
+		return
+	}
+	outputs := [?]int{0, 4, 5}
+	expected: [len(outputs)][hidden]u32
+	for binding, index in outputs {
+		if !testing.expect_value(t, download_bytes(&ctx, buffers[binding], slice.to_bytes(expected[index][:])), Vk_Error.None) {
+			return
+		}
+	}
+	if !testing.expect_value(t, upload_bytes(&ctx, buffers[0], slice.to_bytes(residual[:])), Vk_Error.None) {
+		return
+	}
+	params.operation = 7
+	if !qwen4_dispatch_single(t, &ctx, &norm, buffers[:], &params, u32(size_of(params)), streams) {
+		return
+	}
+	for binding, index in outputs {
+		got: [hidden]u32
+		if !testing.expect_value(t, download_bytes(&ctx, buffers[binding], slice.to_bytes(got[:])), Vk_Error.None) {
+			return
+		}
+		testing.expectf(t, got == expected[index], "HC injection and normalization differ at binding %d", binding)
+	}
+}
+
+@(test)
 qwen4_hc_fused_modes_match_cpu :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {

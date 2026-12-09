@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
+#extension GL_EXT_control_flow_attributes : enable
 
 // Dedicated M=1 Qwen4 Gated DeltaNet decode shader.
 //
@@ -227,7 +228,7 @@ void main() {
 		uint head_base = params.state_offset + value_head * HEAD_DIM * HEAD_DIM;
 		float s_reg[ROWS_PER_LANE];
 		float prediction = 0.0;
-		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			uint row = row_base + r;
 			uint index = head_base + row * HEAD_DIM + col;
 			float val = recurrent_state.values[index];
@@ -249,7 +250,7 @@ void main() {
 		float v_val = conv_input.values[v_base + value_head * HEAD_DIM + col];
 		float delta = (v_val - full_prediction) * beta;
 		float out_val = 0.0;
-		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			uint row = row_base + r;
 			float updated = fma(k_sh[row], delta, s_reg[r]);
 			recurrent_state.values[head_base + row * HEAD_DIM + col] = updated;

@@ -383,11 +383,8 @@ Qwen4_Vk_Hybrid_Trunk_Weight :: enum u8 {
 @(private)
 QWEN4_VK_HYBRID_TRUNK_WEIGHT_COUNT :: 30
 
-// Qwen4_Vk_Hybrid_Hc_Sets is the descriptor bundle of one HC mixer: the
-// fused dual RMSNorm (`qwen4_hc` operation 6, `1/streams`-scaled and unscaled
-// outputs from one shared `inv_rms`), the sigmoid-gate stream mix (`qwen4_hc` operation 2 with a one-tap up
-// projection, see `qwen4_vk_hybrid_record_hc_premix`) and the fused
-// post-mix injection (`qwen4_hc_fused` mode 1).
+// Qwen4_Vk_Hybrid_Hc_Sets binds dual RMSNorm with optional injection, the
+// sigmoid-gate stream mix and standalone post-injection at block boundaries.
 @(private)
 Qwen4_Vk_Hybrid_Hc_Sets :: struct {
 	norm:     vulkan.DescriptorSet,
@@ -2467,7 +2464,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	qwen4_vk_hybrid_host_to_compute(&command)
 	qwen4_vk_hybrid_dispatch_hc_fused(executor, &command, executor.expand_set, 2)
 	vk.cmd_barrier_compute(&command)
-	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &command, 0, pos); dense_err != .None {
+	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &command, 0, pos, false); dense_err != .None {
 		vk.cmd_abandon_reuse(&command)
 		return nil, dense_err
 	}
@@ -2504,7 +2501,8 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		}
 
 		last := layer+1 == cfg.trunk_block_count
-		if !last && weights.blocks[layer+1].has_ple {
+		next_has_ple := !last && weights.blocks[layer+1].has_ple
+		if next_has_ple {
 			if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
 				return nil, ple_err
 			}
@@ -2518,11 +2516,13 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 			return nil, next_err
 		}
 		vk.cmd_barrier_compute(&next_cmd)
-		qwen4_vk_hybrid_dispatch_hc_fused(executor, &next_cmd, layer_data.hc_ffn.post, 1)
-		vk.cmd_barrier_compute(&next_cmd)
+		if last || next_has_ple {
+			qwen4_vk_hybrid_dispatch_hc_fused(executor, &next_cmd, layer_data.hc_ffn.post, 1)
+			vk.cmd_barrier_compute(&next_cmd)
+		}
 		qwen4_vk_hybrid_stamp(executor, &next_cmd, 1)
 		if !last {
-			if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos); dense_err != .None {
+			if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos, !next_has_ple); dense_err != .None {
 				vk.cmd_abandon_reuse(&next_cmd)
 				return nil, dense_err
 			}
@@ -4433,15 +4433,15 @@ qwen4_vk_hybrid_make_gemv_set :: proc(
 	return
 }
 
-// qwen4_vk_hybrid_make_hc_sets builds the four descriptor sets of one HC
-// mixer around the shared trunk scratch buffers. `post_input` is the buffer
-// the fused post-mix injects (the attn/FFN layer output); pass `want_post =
-// false` for the head mixer, which has no injection.
+// qwen4_vk_hybrid_make_hc_sets binds one HC mixer around the shared trunk scratch.
+// `pre_inject` is read when injection runs inside normalization. `post_input`
+// is present where the executor also needs a standalone post-mix injection.
 @(private)
 qwen4_vk_hybrid_make_hc_sets :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
-	norm, norm_scaled, down, up, mixed_out, post_input: ^vk.Buffer,
-	want_post: bool,
+	norm, norm_scaled, down, up, mixed_out: ^vk.Buffer,
+	pre_inject: ^vk.Buffer = nil,
+	post_input: ^vk.Buffer = nil,
 ) -> (sets: Qwen4_Vk_Hybrid_Hc_Sets, err: Qwen4_Vk_Hybrid_Error) {
 	cfg := &executor.weights.cfg
 	tb := &executor.trunk_buffers
@@ -4461,8 +4461,8 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 		{buffer = &tb.normed_down},
 		{buffer = &tb.normed_mix},
 		{buffer = mixed_out},
-		{buffer = &tb.proj},
-		{buffer = mixed_out},
+		inject_view,
+		{buffer = pre_inject if pre_inject != nil else mixed_out},
 	}
 	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.norm, norm_ranges[:]); err != .None {
 		return
@@ -4485,7 +4485,7 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.mix, mix_ranges[:]); err != .None {
 		return
 	}
-	if !want_post {
+	if post_input == nil {
 		return sets, .None
 	}
 	post_ranges := [9]vk.Buffer_Range{
@@ -4578,8 +4578,6 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 		&executor.head_down,
 		&executor.head_up,
 		&tb.head_buf,
-		&tb.head_buf,
-		false,
 	)
 	if head_hc_err != .None {
 		return head_hc_err
@@ -4616,8 +4614,7 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)],
 			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)],
 			&tb.attn_mixed,
-			&tb.layer_out,
-			true,
+			pre_inject = &executor.buffers.output,
 		)
 		if attn_err != .None {
 			return attn_err
@@ -4630,8 +4627,8 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)],
 			&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)],
 			&tb.ffn_mixed,
-			&executor.buffers.output,
-			true,
+			pre_inject = &tb.layer_out,
+			post_input = &executor.buffers.output,
 		)
 		if ffn_err != .None {
 			return ffn_err
@@ -5590,8 +5587,11 @@ qwen4_vk_hybrid_cmd_copy_end :: proc(command: ^vk.Command, to_host: bool) {
 	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &barrier, 0, nil, 0, nil)
 }
 
-// qwen4_vk_hybrid_dispatch_hc records one `qwen4_hc` operation (0 = stream
-// RMSNorm, 2 = sigmoid-gate stream mix) for a single token.
+@(private)
+QWEN4_VK_HC_DUAL_NORM :: u32(6)
+@(private)
+QWEN4_VK_HC_INJECT_NORM :: u32(7)
+
 @(private)
 qwen4_vk_hybrid_dispatch_hc :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -5615,8 +5615,11 @@ qwen4_vk_hybrid_dispatch_hc :: proc(
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	hidden := u64(params.streams)*u64(params.width)
 	read_elements := 2*hidden + u64(low_rank)
-	if operation == 6 {
+	if operation == QWEN4_VK_HC_DUAL_NORM || operation == QWEN4_VK_HC_INJECT_NORM {
 		read_elements = 3*hidden
+	}
+	if operation == QWEN4_VK_HC_INJECT_NORM {
+		read_elements += u64(params.streams)+u64(params.width)
 	}
 	vk.cmd_dispatch(command, groups, read_bytes = read_elements*size_of(f32))
 }
@@ -5669,13 +5672,15 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	down_kernel: Qwen4_Vk_Hybrid_Gemv,
 	up_kernel: Qwen4_Vk_Hybrid_Gemv,
 	down_rows: int,
+	inject := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	streams := cfg.hc_count
 	width := cfg.embedding_length
 	hidden := streams*width
 	low_rank := cfg.hc_low_rank
-	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.norm, 6, u32(low_rank), u32(streams))
+	norm := QWEN4_VK_HC_INJECT_NORM if inject else QWEN4_VK_HC_DUAL_NORM
+	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.norm, norm, u32(low_rank), u32(streams))
 	vk.cmd_barrier_compute(command)
 	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, down_kernel, down_set, down_rows, hidden, 0); err != .None {
 		return err
@@ -5875,7 +5880,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		{splits > 1 ? u32(cfg.head_count) : 0, 1, u32(splits)},
 		{splits > 1 ? u32(cfg.head_count) : 0, 1, 1},
 	}
-	cache_bytes := u64(attention_count)*u64(kv_dim)*2*size_of(f16)
+	cache_bytes := u64(attention_count)*u64(kv_dim)*2*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	list_bytes := sparse ? u64(attention_count+1)*size_of(u32) : 0
 	gate_bytes := u64(q_dim)*size_of(f32)
 	read_bytes: [7]u64 = {
@@ -5974,6 +5979,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	command: ^vk.Command,
 	layer: int,
 	pos: int,
+	inject_attn: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
@@ -5990,7 +5996,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		executor, command, layer_data.hc_attn,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)],
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)],
-		layer_data.hc_attn_down_kernel, layer_data.hc_attn_up_kernel, low_rows,
+		layer_data.hc_attn_down_kernel, layer_data.hc_attn_up_kernel, low_rows, inject = inject_attn,
 	); err != .None {
 		return err
 	}
@@ -6006,18 +6012,18 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		}
 	}
 	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_dispatch_hc_fused(executor, command, layer_data.hc_attn.post, 1)
-	vk.cmd_barrier_compute(command)
 	if err := qwen4_vk_hybrid_record_hc_premix(
 		executor, command, layer_data.hc_ffn,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)],
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)],
-		layer_data.hc_ffn_down_kernel, layer_data.hc_ffn_up_kernel, low_rows,
+		layer_data.hc_ffn_down_kernel, layer_data.hc_ffn_up_kernel, low_rows, inject = true,
 	); err != .None {
 		return err
 	}
-	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
 	if qwen4_router_on_gpu(executor.router_mode) {
+		vk.cmd_barrier_compute(command)
 		if err := qwen4_vk_hybrid_dispatch_gemv(
 			executor, command, qwen4_vk_hybrid_router_kernel(executor.router_mode),
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
@@ -6028,9 +6034,6 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		vk.cmd_barrier_compute(command)
 		qwen4_vk_hybrid_dispatch_route(executor, command, executor.route_set, 1)
 	}
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
-	qwen4_vk_hybrid_cmd_copy_end(command, true)
 	return .None
 }
 
