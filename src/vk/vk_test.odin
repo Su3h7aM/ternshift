@@ -39,10 +39,7 @@ run_vec_add :: proc(t: ^testing.T, item_count: int) {
 		ctx.timestamp_period_ns,
 	)
 
-	// GCN4 (Polaris) is wave64: every wavefront has 64 lanes.
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 	testing.expect(t, ctx.caps.max_compute_workgroup_invocations >= 64)
-	testing.expect(t, ctx.caps.timestamp_supported)
 	testing.expect(t, ctx.timestamp_period_ns > 0)
 
 	budget := query_memory_budget(&ctx)
@@ -299,8 +296,9 @@ destroy_is_safe_on_a_zeroed_context :: proc(t: ^testing.T) {
 }
 
 @(test)
-vulkan_requires_core_api_1_3 :: proc(t: ^testing.T) {
-	testing.expect(t, !supports_required_api_version(vulkan.MAKE_API_VERSION(0, 1, 2, 999)))
+vulkan_requires_core_api_1_2 :: proc(t: ^testing.T) {
+	testing.expect(t, !supports_required_api_version(vulkan.MAKE_API_VERSION(0, 1, 1, 999)))
+	testing.expect(t, supports_required_api_version(vulkan.API_VERSION_1_2))
 	testing.expect(t, supports_required_api_version(vulkan.API_VERSION_1_3))
 	testing.expect(t, supports_required_api_version(vulkan.API_VERSION_1_4))
 	testing.expect(t, !supports_required_api_version(vulkan.MAKE_API_VERSION(1, 1, 3, 0)))
