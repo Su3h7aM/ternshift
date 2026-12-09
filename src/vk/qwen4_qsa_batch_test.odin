@@ -461,6 +461,16 @@ qwen4_qsa_batch_run_case :: proc(
 	index_keys_raw := make([]f32, seq_len*QWEN4_QSA_IDX_DIM)
 	defer delete(index_keys_raw)
 	qwen4_fill_random(index_keys_raw, seed+5, 0.25)
+	if index_f16 {
+		rounding_cases := [?]u32{
+			0x0000_0000, 0x8000_0000, 0x3300_0000, 0xb300_0001,
+			0x3380_0000, 0x387f_e000, 0x3880_0000, 0xb880_0000,
+			0x3e00_1000, 0xbe00_1001, 0x3e00_3000, 0xbe00_3000,
+		}
+		for bits, index in rounding_cases {
+			index_keys_raw[pos_offset*QWEN4_QSA_IDX_DIM+16+index] = transmute(f32)bits
+		}
+	}
 	q_norm, k_norm, iq_norm, ik_norm := qwen4_qsa_batch_norms(QWEN4_QSA_HEAD_DIM, QWEN4_QSA_IDX_DIM)
 	defer delete(q_norm)
 	defer delete(k_norm)
@@ -830,7 +840,9 @@ qwen4_qsa_batch_run_case :: proc(
 			return
 		}
 		for value, index in raw_got {
-			if !testing.expectf(t, value == quant.f32_to_f16(index_keys_raw[index]), "%s: packed index key at %d", label, index) {
+			source := index_keys_raw[index]
+			expected := quant.f32_to_f16(source)
+			if !testing.expectf(t, value == expected, "%s: packed index key %d from %g: got %#06x, want %#06x", label, index, source, value, expected) {
 				return
 			}
 		}
