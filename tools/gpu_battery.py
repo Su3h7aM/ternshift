@@ -2,6 +2,7 @@
 """Run the locked Polaris GPU battery from the integrated ternshift tree.
 
 Build with `mise run build-release && mise run shaders` before `--execute`.
+Run `--prepare-validation` on integrated main to build the A/B captures.
 Without `--execute` the script only prints the planned cases. Set STRATA_COMMAND
 to a JSON argv array containing a prepared Qwen4 launcher and its fixed model
 arguments. The script supplies short prompt IDs and greedy decode arguments.
@@ -13,12 +14,14 @@ The launcher must exec the GPU process, keep it in its process group, or use
 import argparse
 from array import array
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import signal
 import statistics
 import subprocess
@@ -38,6 +41,18 @@ STOP_PATTERN = re.compile(
 )
 WAIT_CHANNEL = re.compile(r"dma_fence|drm_syncobj.*wait|(?:amdgpu|kfd).*fence")
 RATE_PATTERN = re.compile(r"pp(\d+) ([\d.]+).*?tg(\d+) ([\d.]+)")
+AB_BASE = "0ef1237"
+AB_CANDIDATE = "e860000"
+ROOFLINE_COUNTERS = "8058d9b"
+QWEN_PERFORMANCE = ["--device", "vk", "--profile", "performance", "--accuracy", "exact", "--threads", "8"]
+HEAT_PROMPTS = {
+    "train-math": "Explain the monotone chain convex hull algorithm. Work a coordinate example and derive its complexity.",
+    "train-science": "Explain ocean stratification through a northern winter and compare sea ice with lake ice.",
+    "go": ("Implement a Go package that merges sorted event streams from several goroutines. "
+           "Include context cancellation, a heap-based merge, backpressure, and example tests."),
+    "prose": ("Write the opening chapter of a quiet mystery about an archivist sorting water-damaged letters "
+              "in a coastal town. Include dialogue and describe the room through the character’s actions."),
+}
 
 
 class StopBattery(RuntimeError):
@@ -51,7 +66,10 @@ class Case:
     command: list[str]
     kind: str = "bench"
     tokens: int = 0
-    env: dict[str, str] | None = None
+    env: dict[str, str | None] | None = None
+    cwd: Path = ROOT
+    cache_policy: str = "cold"
+    timeout: float | None = None
 
 
 def output(*args):
@@ -219,7 +237,7 @@ def case_run(case, directory, gpu, args):
     command = [part.replace("{pidfile}", str(pidfile)).replace("{out}", str(directory))
                for part in case.command]
     result = {"case": case.name, "kind": case.kind, "command": command}
-    result["cache_before"] = cache_state(case.model, evict=True)
+    result["cache_before"] = cache_state(case.model, evict=case.cache_policy == "cold")
     result["cpu_idle_before_percent"] = cpu_idle()
     result["desktop"] = output("ps", "-eo", "comm,pcpu,rss", "--sort=-pcpu").splitlines()[:24]
     before = gpu.sample()
@@ -236,11 +254,10 @@ def case_run(case, directory, gpu, args):
         prefix.with_suffix(".err").open("rb") as guard_log,
         prefix.with_suffix(".telemetry.jsonl").open("w", buffering=1) as trace,
     ):
-        process = subprocess.Popen(
-            command, stdout=stdout, stderr=stderr, cwd=ROOT, start_new_session=True,
-            env=dict(os.environ, TERNSHIFT_NO_DISK_CACHE="1", TERNSHIFT_SHADER_DIR=str(ROOT / "build/shaders"))
-            | (case.env or {}),
-        )
+        environment = dict(os.environ, TERNSHIFT_NO_DISK_CACHE="1", TERNSHIFT_SHADER_DIR=str(ROOT / "build/shaders"))
+        environment.update(case.env or {})
+        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, cwd=case.cwd, start_new_session=True,
+                                   env={key: value for key, value in environment.items() if value is not None})
         wait_started = {}
         samples = []
         peak_vram = before["vram_bytes"] or 0
@@ -277,8 +294,9 @@ def case_run(case, directory, gpu, args):
                         peak_rss = max(peak_rss, usage.ru_maxrss / 1024)
                     result["returncode"] = process.returncode
                     break
-                if sample["monotonic_s"] - before["monotonic_s"] > args.timeout:
-                    raise StopBattery(f"{case.name} exceeded {args.timeout} seconds")
+                timeout = case.timeout or args.timeout
+                if sample["monotonic_s"] - before["monotonic_s"] > timeout:
+                    raise StopBattery(f"{case.name} exceeded {timeout} seconds")
                 time.sleep(0.1)
         except BaseException as error:
             if not reaped:
@@ -337,6 +355,8 @@ def summary(case, directory, result):
         tokens = re.search(r"^output\s*:\s+(\d+)", text, re.M)
         if tokens:
             result["argmax"] = int(tokens[1])
+    if match := re.search(r"^battery slabs (\d+)$", text, re.M):
+        result["expert_slabs"] = int(match[1])
     result["llama_bench_rows"] = rows
     if result["energy_joules"] is not None and case.tokens:
         actual = result.get("pp_tokens", 0) + result.get("tg_tokens", 0)
@@ -358,6 +378,470 @@ def score_logits(path):
         raise StopBattery(f"invalid logits in {path}")
     first, second = sorted(range(len(logits)), key=logits.__getitem__, reverse=True)[:2]
     return {"argmax": first, "margin": logits[first] - logits[second], "vocab": len(logits)}
+
+
+def replace_once(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise StopBattery(f"expected one instrumentation anchor in {path}: {old!r}")
+    path.write_text(text.replace(old, new))
+
+
+def instrument_source(source):
+    infer = source / "src/cli_infer.odin"
+    replace_once(infer, "\tlogits := prefill_tokens(session, prompt_ids, 0)", """
+\tbattery_logits := os.get_env("TERNSHIFT_BATTERY_LOGITS", context.allocator)
+\tdefer delete(battery_logits)
+\tbattery_ids := os.get_env("TERNSHIFT_BATTERY_IDS", context.allocator)
+\tdefer delete(battery_ids)
+\tbattery_fixed_length := os.get_env("TERNSHIFT_BATTERY_FIXED_LENGTH", context.temp_allocator) == "1"
+\tlogits := prefill_tokens(session, prompt_ids, 0)
+\tif battery_logits != "" {
+\t\tbattery_write(battery_logits, "-prefill.bin", slice.reinterpret([]u8, logits))
+\t}""".lstrip("\n"))
+    replace_once(infer, "\tdevice_greedy := greedy_on_device(session, params)",
+                 '\tdevice_greedy := battery_logits == "" && greedy_on_device(session, params)')
+    replace_once(infer, "\t\tif next == session.tokenizer.config.eos_id || (chat && next == im_end) {",
+                 "\t\tif !battery_fixed_length && (next == session.tokenizer.config.eos_id || (chat && next == im_end)) {")
+    replace_once(infer, "\t\t\tlogits = session_forward_token(session, next, position)", """
+\t\t\tlogits = session_forward_token(session, next, position)
+\t\t\tif generated == 1 && battery_logits != "" {
+\t\t\t\tbattery_write(battery_logits, "-first.bin", slice.reinterpret([]u8, logits))
+\t\t\t}""".lstrip("\n"))
+    replace_once(infer, "\tgeneration_seconds := seconds_since(tg_started)", """
+\tgeneration_seconds := seconds_since(tg_started)
+\tif battery_ids != "" {
+\t\tbattery_write(battery_ids, ".ids", slice.reinterpret([]u8, history[len(prompt_ids):]))
+\t}""".lstrip("\n"))
+    text = infer.read_text()
+    infer.write_text(text + """
+
+battery_write :: proc(prefix, extension: string, data: []u8) {
+\tif err := os.write_entire_file(fmt.tprintf("%s%s", prefix, extension), data); err != nil {
+\t\tfail(fmt.tprintf("battery: cannot write capture: %v", err))
+\t}
+}
+""")
+    session = source / "src/cli_session.odin"
+    replace_once(session, "\toptions.profile_path = prof_path", """
+\toptions.profile_path = prof_path
+\tbattery_slabs := os.get_env("TERNSHIFT_BATTERY_SLABS", context.temp_allocator)
+\tif battery_slabs != "" {
+\t\toptions.slab_limit = 1500
+\t}""".lstrip("\n"))
+    text = session.read_text()
+    text, changed = re.subn(r"(\texec_err := model\.\w+_hybrid_init\(&engine.exec, &session.qwen4, options\)\n)",
+                          r'\1\tif exec_err == .None && battery_slabs != "" {\n'
+                          r'\t\tfmt.eprintfln("battery slabs %d", len(engine.exec.slabs))\n\t}\n', text)
+    if changed != 1:
+        raise StopBattery(f"could not instrument Qwen4 slab count in {session}")
+    session.write_text(text)
+    vk = source / "src/vk/metrics.odin"
+    replace_once(vk, "\tduration_ns: u64,\n\tread_bytes: u64,", "\tduration_ns: u64,\n\tmax_ns: u64,\n\tread_bytes: u64,")
+    metrics_test = source / "src/cli_metrics_test.odin"
+    replace_once(metrics_test, "{4, 8_000_000, 64_000_000, 4}", "{4, 8_000_000, 0, 64_000_000, 4}")
+    replace_once(metrics_test, "{2, 2_000_000, 128, 1}", "{2, 2_000_000, 0, 128, 1}")
+    replace_once(vk, "\t\t\t\ttiming.duration_ns += dispatch_ns",
+                 "\t\t\t\ttiming.duration_ns += dispatch_ns\n\t\t\t\ttiming.max_ns = max(timing.max_ns, dispatch_ns)")
+    metrics = source / "src/cli_metrics.odin"
+    replace_once(metrics, "Shader_Summary :: struct {", "Shader_Summary :: struct {\n\tmax_dispatch_ms: f64,")
+    replace_once(metrics, "\t\trow.ms_per_token = f64(timing.duration_ns)/f64(tokens)/1e6",
+                 "\t\trow.ms_per_token = f64(timing.duration_ns)/f64(tokens)/1e6\n\t\trow.max_dispatch_ms = f64(timing.max_ns)/1e6")
+    command = source / "src/vk/command.odin"
+    replace_once(command, "\tresult := wait_fences(ctx, fence, timeout)",
+                 "\tresult := wait_fences(ctx, fence, min(timeout, SLOW_FENCE_WAIT_NS) if ctx.device != nil else timeout)")
+    for path in (source / "src/model").glob("*.odin"):
+        text = path.read_text()
+        match = re.search(r"(?m)^\w+_hybrid_record_qsa :: proc\(.*?^\}", text, re.S | re.M)
+        if match:
+            qsa = match[0]
+            needle = next((line for line in qsa.splitlines() if "vk.cmd_dispatch(command, grid" in line), None)
+            if needle is None or qsa.count(needle) != 1:
+                raise StopBattery(f"cannot attribute QSA dispatches in {path}")
+            operation = "grid.operation" if "grid.operation" in qsa else "operation"
+            named = f"""
+\t\tsaved_name := command.profile_name
+\t\tswitch {operation} {{
+\t\tcase 3: command.profile_name = "qwen4_qsa_rank"
+\t\tcase 7: command.profile_name = "qwen4_qsa_sort"
+\t\tcase 8: command.profile_name = "qwen4_qsa_cutoff"
+\t\tcase 9: command.profile_name = "qwen4_qsa_emit"
+\t\tcase:
+\t\t}}
+{needle}
+\t\tcommand.profile_name = saved_name""".lstrip("\n")
+            path.write_text(text[:match.start()] + qsa.replace(needle, named) + text[match.end():])
+            break
+    else:
+        raise StopBattery("cannot find QSA instrumentation target")
+
+    for path in (source / "src/model").glob("*hybrid_batch.odin"):
+        text = path.read_text()
+        if "slot := &batch.expert_submits[slot_index]" not in text:
+            continue
+        for slot in ("slot", "&slot"):
+            anchor = f"vk.cmd_wait_reuse(&executor.ctx, {slot})"
+            if text.count(anchor) != 1:
+                raise StopBattery(f"cannot attribute staging fence in {path}: {slot}")
+            text = text.replace(anchor, f"battery_wait_staging(&executor.ctx, {slot})")
+        for library in ("fmt", "time"):
+            declaration = f'import "core:{library}"'
+            if declaration not in text:
+                text = re.sub(r"(?m)^(package \w+)$", rf"\1\n\n{declaration}", text, count=1)
+        path.write_text(text + """
+
+battery_wait_staging :: proc(ctx: ^vk.Compute_Context, slot: ^vk.Command_Resources) -> vk.Vk_Error {
+\tif ctx.metrics == nil || !slot.in_flight {
+\t\treturn vk.cmd_wait_reuse(ctx, slot)
+\t}
+\tstarted := time.tick_now()
+\terr := vk.cmd_wait_reuse(ctx, slot)
+\tfmt.eprintfln("battery staging fence %d ns", u64(time.tick_since(started)))
+\treturn err
+}
+""")
+        break
+
+
+def instrument_mtp_test(source):
+    package = source / "src/model"
+    test = package / "qwen4_spec_bench_test.odin"
+    replace_once(test, "\t\t\t\tspec_rate := f64(count)/time.duration_seconds(time.since(start))",
+                 "\t\t\t\tspec_rate := f64(count)/time.duration_seconds(time.since(start))\n"
+                 '\t\t\t\tfmt.printf("[qwen4-spec] %s %d %s rollback %d calls %.3f ms\\n",'
+                 " prompt_case.name, context_size, config.label, battery_rollback_calls,"
+                 " f64(battery_rollback_ns)/1e6)\n"
+                 "\t\t\t\tbattery_rollback_calls, battery_rollback_ns = 0, 0")
+    for path in package.glob("*.odin"):
+        text = path.read_text()
+        start = re.search(r"(?m)^\w+_hybrid_commit_or_rollback :: proc\(.*?^\}", text, re.S | re.M)
+        if start:
+            function = start[0]
+            anchor = "\tif snap.pos == base_pos+1 {"
+            if function.count(anchor) != 1:
+                raise StopBattery(f"cannot time rollback in {path}")
+            timing = """
+\tbattery_rollback_start := time.tick_now()
+\tdefer {
+\t\tbattery_rollback_calls += 1
+\t\tbattery_rollback_ns += u64(time.tick_since(battery_rollback_start))
+\t}
+""".lstrip("\n")
+            text = (text[:start.start()] + function.replace(anchor, timing + anchor)
+                    + text[start.end():] + "\n\nbattery_rollback_calls, battery_rollback_ns: u64\n")
+            if 'import "core:time"' not in text:
+                text = text.replace('import "core:slice"', 'import "core:slice"\nimport "core:time"', 1)
+            path.write_text(text)
+            return
+    raise StopBattery("cannot find MTP rollback instrumentation target")
+
+
+def prepare_validation(directory, dry_run):
+    for variant, revision in (("reference", AB_BASE), ("integrated", AB_CANDIDATE)):
+        source = directory / variant
+        if dry_run:
+            print(f"{variant}: archive {revision}, add capture-only probes, build release and shaders in {source}")
+            continue
+        source.mkdir(parents=True)
+        archive = subprocess.check_output(["git", "archive", revision], cwd=ROOT)
+        subprocess.run(["tar", "-x", "-C", source], input=archive, check=True)
+        if variant == "reference":
+            patch = subprocess.check_output(["git", "show", "--format=", ROOFLINE_COUNTERS, "--", "src"], cwd=ROOT)
+            result = subprocess.run(["git", "apply", "--reject", "-"], input=patch, cwd=source)
+            rejects = list(source.rglob("*.rej"))
+            if result.returncode != 1 or len(rejects) != 1:
+                raise StopBattery("unexpected baseline roofline instrumentation patch result")
+            reject = rejects[0]
+            replace_once(reject.with_suffix(""), '\t\tvk.cmd_dispatch(command, grid[0], grid[1], grid[2])\n\t\tvk.cmd_barrier_compute(command)\n\t}\n',
+                         '\t\tvk.cmd_dispatch(command, grid[0], grid[1], grid[2], read_bytes[operation])\n\t\tvk.cmd_barrier_compute(command)\n\t}\n')
+            reject.unlink()
+        instrument_source(source)
+        if variant == "integrated":
+            instrument_mtp_test(source)
+        commit = output("git", "-C", ROOT, "rev-parse", revision)
+        flags = ["-o:speed", "-microarch:native", "-no-bounds-check"]
+        (source / "build").mkdir()
+        subprocess.run(["mise", "exec", "--", "odin", "build", "src", "-out:build/ternshift", *flags,
+                        f"-define:TERNSHIFT_BUILD_COMMIT={commit}", "-define:TERNSHIFT_BUILD_GIT_DIRTY=true",
+                        "-define:TERNSHIFT_BUILD_FLAGS=" + " ".join(flags)], cwd=source, check=True)
+        subprocess.run(["mise", "run", "shaders"], cwd=source, check=True)
+        (source / "battery-revision").write_text(commit + "\n")
+
+
+def exact_prompt(binary, model, source, target):
+    text = source * (1 + target // max(1, len(source) // 4))
+    low, high = 1, min(len(text), 125000)
+    while low <= high:
+        middle = (low + high) // 2
+        prompt = text[:middle]
+        count = int(output(binary, "tokenize", model, prompt).partition(":")[0])
+        if count == target:
+            return prompt
+        if count > target:
+            high = middle - 1
+        else:
+            low = middle + 1
+    raise StopBattery(f"could not create an exact {target}-token prompt")
+
+
+def focused_case(args, name, package, suffixes, env=None, timeout=None, flags=()):
+    source = args.validation_build / "integrated"
+    patterns = []
+    if args.execute:
+        for path in sorted((source / package).glob("*_test.odin")):
+            patterns.extend(re.findall(r"^(\w+) :: proc\(t: \^testing\.T\)", path.read_text(), re.M))
+    selected = []
+    for suffix in suffixes:
+        matching = [test for test in patterns if test.endswith(suffix)] if args.execute else [suffix]
+        if len(matching) != 1:
+            raise StopBattery(f"could not resolve focused test {suffix}: {matching}")
+        selected.append(f"{Path(package).name}.{matching[0]}")
+    return Case(name, args.qwen, [
+        "mise", "exec", "--", "odin", "test", package, "-o:speed", "-microarch:native",
+        "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+        "-define:ODIN_TEST_NAMES=" + ",".join(selected), *flags,
+    ], "focused", env={"TERNSHIFT_SHADER_DIR": str(source / "build/shaders"), **(env or {})},
+                cwd=source, timeout=timeout)
+
+
+def ab_case(args, variant, label, command, env=None, cache_policy="cold"):
+    source = args.validation_build / variant
+    environment = {"TERNSHIFT_SHADER_DIR": str(source / "build/shaders"), **(env or {})}
+    return Case(f"{label}-{variant}", args.qwen, [
+        str(source / "build/ternshift"), command[0], str(args.qwen), *command[1:],
+    ], "validation", env=environment, cwd=source, cache_policy=cache_policy)
+
+
+def profile_summary(data):
+    out = {}
+    for phase in ("prefill", "decode"):
+        raw = data[phase]
+        counts = raw["totals"]["vulkan"]
+        out[phase] = {
+            "submission_p99_ms": raw["submission"]["p99_ms"], "submission_max_ms": raw["submission"]["max_ms"],
+            "over_8ms": counts["slow_submissions"], "fence_max_ms": counts["max_fence_wait_ns"] / 1e6,
+            "dispatches": counts["timed_dispatches"], "submissions": counts["submits"], "fences": counts["fence_waits"],
+            "missing_submission_timings": counts["recorded_submissions"] - counts["timed_submissions"],
+            "busy_ms_per_token": raw["gpu_busy_ms_per_token"], "gap_ms_per_token": raw.get("compute_gap_ms_per_token"),
+            "max_gap_ms": raw.get("max_compute_gap_ms"), "expert_wait_ms_per_token": raw["gpu_idle_for_cpu_ms_per_token"],
+        }
+    rows = []
+    for shader in data["decode_shaders"] or []:
+        operand_bytes = shader["read_bytes_per_token"]
+        rows.append({**shader, "above_roofline_ms_per_token": (
+            shader["ms_per_token"] - operand_bytes / 256e6 if operand_bytes is not None else None
+        )})
+    out["decode_shaders"] = sorted(
+        rows, key=lambda row: row["above_roofline_ms_per_token"] or 0, reverse=True,
+    )
+    qsa = [row for row in rows if "qsa" in row["name"].lower()]
+    out["max_qsa_dispatch_ms"] = max((row["max_dispatch_ms"] for row in qsa), default=None)
+    rank = [row for row in qsa if any(tag in row["name"] for tag in ("rank", "sort", "cutoff", "emit"))]
+    out["qsa_rank_ms_per_token"] = sum(row["ms_per_token"] for row in rank) if rank else None
+    return out
+
+
+def metrics_case(args, directory, variant, label, command, env=None, cache_policy="cold"):
+    label_with_variant = f"{label}-{variant}"
+    metrics = directory / f"{label_with_variant}.metrics.json"
+    return ab_case(args, variant, label, [*command, "--metrics-json", str(metrics)], env, cache_policy)
+
+
+def case_metrics(directory, case):
+    return json.loads((directory / f"{case.name}.metrics.json").read_text())
+
+
+def logits_parity(reference, candidate):
+    left, right = array("f"), array("f")
+    left.frombytes(reference.read_bytes())
+    right.frombytes(candidate.read_bytes())
+    if not left or len(left) != len(right) or not all(map(math.isfinite, left)) or not all(map(math.isfinite, right)):
+        raise StopBattery(f"invalid A/B logits: {reference.name}, {candidate.name}")
+    cosine = math.fsum(a * b for a, b in zip(left, right)) / (
+        math.sqrt(math.fsum(a * a for a in left)) * math.sqrt(math.fsum(b * b for b in right))
+    )
+    same_argmax = max(range(len(left)), key=left.__getitem__) == max(range(len(right)), key=right.__getitem__)
+    return {"cosine": cosine, "argmax_matches": same_argmax, "passed": same_argmax and cosine >= 0.9999}
+
+
+def same_ids(left, right, minimum=1):
+    first, second = left.read_bytes(), right.read_bytes()
+    result = {
+        "reference_sha256": hashlib.sha256(first).hexdigest(), "integrated_sha256": hashlib.sha256(second).hexdigest(),
+        "reference_ids": len(first) // 4, "integrated_ids": len(second) // 4,
+        "passed": first == second and len(first) == len(second) and len(first) >= 4 * minimum,
+    }
+    if first != second:
+        first_ids, second_ids = array("i"), array("i")
+        first_ids.frombytes(first)
+        second_ids.frombytes(second)
+        result["first_difference"] = next((index for index, pair in enumerate(zip(first_ids, second_ids))
+                                           if pair[0] != pair[1]), min(len(first_ids), len(second_ids)))
+    return result
+
+
+def validation(args, directory, checks):
+    source = args.validation_build / "integrated"
+    prompt_source = args.long_prompt.read_text() if args.long_prompt else CORPUS.read_text()
+    variants = ("reference", "integrated")
+    fixed = {"TERNSHIFT_BATTERY_SLABS": "1500", "TERNSHIFT_BATTERY_FIXED_LENGTH": "1"}
+
+    def record(label, evidence, correctness=False):
+        if args.execute:
+            checks[label] = evidence
+            (directory / "validation.json").write_text(json.dumps(checks, indent=2) + "\n")
+            if correctness and not evidence["passed"]:
+                raise StopBattery(f"correctness mismatch in {label}")
+
+    synthetic = ("hybrid_batch_matches_sequential", "hybrid_gdn_decode_parity", "hybrid_gpu_router_parity")
+    for kv, f32 in (("f16", "false"), ("fp32", "true")):
+        yield focused_case(args, f"w17p-w18b-qsa-parity-{kv}", "src/model",
+                           (*synthetic, "hybrid_batch_qsa_interleaved_and_idx_copy"),
+                           flags=(f"-define:QWEN4_VK_F32_KV={f32}",))
+    yield focused_case(args, "w18g-w18t-shader-parity", "src/vk", (
+        "qwen4_hc_inject_norm_matches_separate_dispatches_bitwise", "qwen4_qsa_batch_long_pool_rank_matches_cpu",
+    ))
+    yield focused_case(args, "w17p-real-model-prefill-verify", "src/model", ("prefill_verify_profiles_full",),
+                       {"TERNSHIFT_TEST_QWEN4_BATCH_FULL": "1"})
+    for context in (1024, 8192):
+        case = focused_case(args, f"w18m-spec-matrix-{context}", "src/model", ("test_qwen4_spec_decode_matrix",),
+                            {"TERNSHIFT_TEST_QWEN4_SPEC_FULL": "1", "TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT": str(context)})
+        yield case
+        if args.execute:
+            text = case_logs(directory, case)
+            rows = re.findall(r"^\[qwen4-spec\] (?:code|prose|chat) \d+ .+$", text, re.M)
+            record(case.name, {"passed": len(rows) == 33, "rows": rows}, correctness=True)
+    chat_ids = []
+    for mode in ("plain", "mtp"):
+        prefix = directory / f"w18m-chat-{mode}"
+        case = ab_case(args, "integrated", prefix.name, [
+            "run", *QWEN_PERFORMANCE, "--chat", "--temp", "0", "--ctx", "512", "--max-tokens", "33",
+            "--prompt", HEAT_PROMPTS["go"], "--metrics", *(["--mtp"] if mode == "mtp" else []),
+        ], {"TERNSHIFT_BATTERY_IDS": str(prefix), "TERNSHIFT_BATTERY_SLABS": "1500"})
+        yield case
+        chat_ids.append(prefix.with_suffix(".ids"))
+    if args.execute:
+        record("w18m-chatml-greedy", same_ids(*chat_ids), correctness=True)
+
+    prompt512 = (exact_prompt(source / "build/ternshift", args.qwen, prompt_source, 512)
+                 if args.execute else "<512-token prompt>")
+    roofline_ids = []
+    for variant in variants:
+        prefix = directory / f"w18g-greedy-{variant}"
+        case = ab_case(args, variant, "w18g-greedy", [
+            "run", *QWEN_PERFORMANCE, "--ctx", "768", "--temp", "0", "--max-tokens", "129", "--prompt", prompt512,
+        ], {**fixed, "TERNSHIFT_BATTERY_IDS": str(prefix)})
+        yield case
+        roofline_ids.append(prefix.with_suffix(".ids"))
+    if args.execute:
+        record("w18g-greedy", same_ids(*roofline_ids, minimum=129), correctness=True)
+
+    for length in (1920, 10860, 32000):
+        prompt = (exact_prompt(source / "build/ternshift", args.qwen, prompt_source, length)
+                  if args.execute else f"<{length}-token prompt>")
+        prefixes = []
+        captures = {}
+        label = f"w18t-ctx{length}"
+        for variant in variants:
+            prefix = directory / f"{label}-{variant}"
+            prefixes.append(prefix)
+            env = {**fixed, "TERNSHIFT_BATTERY_IDS": str(prefix)}
+            command = ["run", *QWEN_PERFORMANCE, "--ctx", str(length + 105), "--max-tokens", "105",
+                       "--temp", "0", "--prompt", prompt]
+            yield ab_case(args, variant, label, command, env)
+        if args.execute:
+            record(f"{label}-greedy", same_ids(*(prefix.with_suffix(".ids") for prefix in prefixes), minimum=105),
+                   correctness=True)
+        for variant, prefix in zip(variants, prefixes):
+            case = metrics_case(args, directory, variant, f"{label}-profile", [*command, "--profile-vk"],
+                                {**fixed, "TERNSHIFT_BATTERY_LOGITS": str(prefix)})
+            yield case
+            if args.execute:
+                captures[variant] = profile_summary(case_metrics(directory, case))
+        if args.execute:
+            for suffix in ("-prefill.bin", "-first.bin"):
+                stats = logits_parity(*(Path(f"{prefix}{suffix}") for prefix in prefixes))
+                record(f"{label}{suffix}", stats, correctness=True)
+            record(f"{label}-profile", captures)
+
+    for profile in ("balanced", "performance"):
+        for variant in variants:
+            case = metrics_case(args, directory, variant, f"w17p-w18b-{profile}", [
+                "bench", "--device", "vk", "--profile", profile, "--accuracy", "exact", "--threads", "8",
+                "--pp", "512", "--tg", "128", "--reps", "3", "--profile-vk",
+            ], {"TERNSHIFT_BATTERY_SLABS": "1500"})
+            yield case
+            if args.execute:
+                data = case_metrics(directory, case)
+                stats = profile_summary(data)
+                waits = [int(value) / 1e6 for value in re.findall(
+                    r"^battery staging fence (\d+) ns$", case_logs(directory, case), re.M,
+                )]
+                stats["staging_ring_fence"] = {
+                    "count": len(waits), "max_ms": max(waits, default=None),
+                    "p99_ms": sorted(waits)[math.ceil(len(waits) * 0.99) - 1] if waits else None,
+                    "over_8ms": sum(wait > 8 for wait in waits),
+                }
+                stats["warm_pp_tok_s"] = statistics.mean(data["benchmark_repetitions"]["prefill_tok_s"])
+                stats["warm_tg_tok_s"] = statistics.mean(data["benchmark_repetitions"]["decode_tok_s"])
+                if variant == "integrated" and profile == "balanced":
+                    stats["passed"] = stats["warm_pp_tok_s"] >= 130 and all(
+                        stats[phase]["submission_max_ms"] is not None
+                        and stats[phase]["submission_max_ms"] < 8
+                        and stats[phase]["over_8ms"] == 0 and stats[phase]["missing_submission_timings"] == 0
+                        for phase in ("prefill", "decode")
+                    )
+                record(case.name, stats)
+
+    for variant in variants:
+        case = metrics_case(args, directory, variant, "w18g-profile", [
+            "run", *QWEN_PERFORMANCE, "--ctx", "768", "--temp", "0", "--max-tokens", "129",
+            "--prompt", prompt512, "--profile-vk",
+        ], fixed)
+        yield case
+        if args.execute:
+            record(case.name, profile_summary(case_metrics(directory, case)))
+
+    seeds = {variant: directory / f"heat-seed-{variant}" for variant in variants}
+    for variant, seed in seeds.items():
+        env = {**fixed, "XDG_CACHE_HOME": str(seed), "TERNSHIFT_NO_DISK_CACHE": None}
+        for training in ("train-math", "train-science"):
+            yield ab_case(args, variant, f"w17h-{training}", [
+                "run", *QWEN_PERFORMANCE, "--chat", "--ctx", "512", "--temp", "0", "--max-tokens", "129",
+                "--prompt", HEAT_PROMPTS[training],
+            ], env, "warm")
+        if args.execute and not list(seed.rglob("*.tsprof")):
+            raise StopBattery(f"no training residency profile in {seed}")
+    for holdout in ("go", "prose"):
+        for cache in ("cold", "warm"):
+            runs = {}
+            for variant in variants if holdout == "go" else variants[::-1]:
+                label = f"w17h-{holdout}-{cache}"
+                heat = directory / f"{label}-{variant}-cache"
+                if args.execute and cache == "warm":
+                    shutil.copytree(seeds[variant], heat)
+                case = metrics_case(args, directory, variant, label, [
+                    "run", *QWEN_PERFORMANCE, "--chat", "--ctx", "512", "--temp", "0", "--max-tokens", "193",
+                    "--prompt", HEAT_PROMPTS[holdout],
+                ], {**fixed, "XDG_CACHE_HOME": str(heat), "TERNSHIFT_NO_DISK_CACHE": None}, "warm")
+                yield case
+                if args.execute:
+                    runs[variant] = json.loads((directory / f"{case.name}.json").read_text())
+            if args.execute:
+                before, after = runs["reference"], runs["integrated"]
+                matched = before["expert_slabs"] == after["expert_slabs"] == 1500
+                ratios = {key: after[key] / before[key] if before.get(key, 0) > 0 and key in after else None
+                          for key in ("pp_ts", "tg_ts")}
+                evidence = {"matched_1500_slabs": matched, "ratio": ratios, "runs": runs}
+                if cache == "warm":
+                    evidence["passed"] = matched and None not in ratios.values() and (
+                        0.97 <= ratios["pp_ts"] <= 1.03 and ratios["tg_ts"] >= 1
+                    )
+                record(label, evidence)
+
+
+def case_logs(directory, case):
+    return read(directory / f"{case.name}.out") + "\n" + read(directory / f"{case.name}.err")
 
 
 def battery(args, directory):
@@ -424,7 +908,7 @@ def battery(args, directory):
         parity_ids = directory / f"{model_name}-parity.tokens.txt"
         text = prompt_file.read_text().rstrip("\n")
         if args.execute:
-            logits_dir.mkdir()
+            logits_dir.mkdir(exist_ok=True)
             _, _, ids = output(tern, "tokenize", model_path, text).partition(":")
             parity_ids.write_text(ids.strip() + "\n")
         else:
@@ -554,14 +1038,22 @@ def report(directory):
             margin = f"{row['margin']:.6f}" if "margin" in row else "—"
             matched = row.get("matches_llama_argmax", row.get("error", "—"))
             lines.append(f"| {name} | {row.get('argmax', '—')} | {margin} | {matched} |")
+    validation = directory / "validation.json"
+    if validation.exists():
+        gates = json.loads(read(validation))
+        lines += ["", "| Integrated gate | Result |", "|---|---|"]
+        for name, evidence in gates.items():
+            if "passed" in evidence:
+                lines.append(f"| {name} | {'PASS' if evidence['passed'] else 'FAIL'} |")
+        lines += ["", "See `validation.json` for A/B measurements and branch-specific counters."]
     (directory / "summary.md").write_text("\n".join(lines) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--execute", action="store_true", help="requires orchestrator GO and an idle, stock-voltage GPU")
-    parser.add_argument("--ternshift", type=Path, default=ROOT / "build/ternshift")
+    parser.add_argument("--ternshift", type=Path)
     parser.add_argument("--llama", type=Path, default=HOME / "Projects/llama.cpp/build/bin")
     parser.add_argument("--lfm", type=Path, default=HOME / "Models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf")
     parser.add_argument("--qwen", type=Path, default=HOME / (
@@ -572,15 +1064,54 @@ def main():
     parser.add_argument("--timeout", type=float, default=900)
     parser.add_argument("--long-prompt", type=Path, help="optional saved long prompt, ternshift only")
     parser.add_argument("--qwen-spec-test", type=Path, help="optional focused Odin MTP parity test executable")
+    parser.add_argument("--validation-build", type=Path, default=ROOT / "build/gpu-battery-validation")
+    parser.add_argument("--prepare-validation", action="store_true", help="build the two A/B trees using CPU only")
+    parser.add_argument("--core-only", action="store_true", help="run the original three-engine baseline matrix only")
     args = parser.parse_args()
     args.strata = json.loads(os.environ.get("STRATA_COMMAND", "[]"))
     if not isinstance(args.strata, list) or not all(isinstance(item, str) for item in args.strata):
         parser.error("STRATA_COMMAND must be a JSON string array")
-    directory = args.out.resolve()
-    if not args.execute:
-        for case in battery(args, directory):
-            print(case.name, json.dumps(case.command))
+    args.validation_build = args.validation_build.resolve()
+    integrated = args.validation_build / "integrated"
+    if args.ternshift is None:
+        args.ternshift = (ROOT if args.core_only else integrated) / "build/ternshift"
+    if args.prepare_validation:
+        prepare_validation(args.validation_build, dry_run=not args.execute)
         return 0
+    if args.out is None:
+        parser.error("--out is required for the battery")
+    directory = args.out.resolve()
+    checks = {}
+
+    def cases():
+        if not args.core_only:
+            yield from validation(args, directory, checks)
+        external = []
+        for case in battery(args, directory):
+            if case.name.startswith("tern-"):
+                if not args.core_only:
+                    case.cwd = integrated
+                    case.env = {"TERNSHIFT_SHADER_DIR": str(integrated / "build/shaders"), **(case.env or {})}
+                yield case
+            else:
+                external.append(case)
+        yield from external
+        if not args.core_only:
+            for task in ("test", "test-asan"):
+                yield Case(f"full-{task}", args.qwen, ["mise", "run", task], "gate", timeout=3600, cwd=integrated,
+                           env={"VK_ICD_FILENAMES": None, "VK_DRIVER_FILES": None,
+                                "TERNSHIFT_SHADER_DIR": str(integrated / "build/shaders")})
+
+    if not args.execute:
+        for case in cases():
+            print(case.name, json.dumps(case.command), json.dumps(case.env or {}))
+        return 0
+    if not args.core_only:
+        for variant, revision in (("reference", AB_BASE), ("integrated", AB_CANDIDATE)):
+            source = args.validation_build / variant
+            expected = output("git", "-C", ROOT, "rev-parse", revision)
+            if read(source / "battery-revision") != expected or not (source / "build/ternshift").is_file():
+                parser.error(f"prepare the {variant} A/B build for {expected} using --prepare-validation --execute")
     missing = [path for path in (args.ternshift, args.lfm, *shards(args.qwen), *[
         args.llama / name for name in ("llama-bench", "llama-completion", "llama-debug", "llama-perplexity", "llama-tokenize")
     ], *([args.qwen_spec_test] if args.qwen_spec_test else [])) if not path.is_file()]
@@ -592,7 +1123,7 @@ def main():
         parser.error("kernel log is unavailable")
     directory.mkdir(parents=True)
     (directory / "host.json").write_text(json.dumps({
-        "revision": output("git", "-C", ROOT, "rev-parse", "HEAD"),
+        "revision": output("git", "-C", ROOT, "rev-parse", "HEAD" if args.core_only else AB_CANDIDATE),
         "llama_path": str(args.llama),
         "ternshift_profile": "performance", "ternshift_flags": "-o:speed -microarch:native -no-bounds-check",
         "overdrive_table": read(args.gpu / "pp_od_clk_voltage"),
@@ -606,10 +1137,12 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     try:
         gpu.sample()
-        for case in battery(args, directory):
+        for case in cases():
             result = case_run(case, directory, gpu, args)
+            if case.kind == "focused" and re.search(r"skipp(?:ed|ing)|no tests (?:to run|found)", case_logs(directory, case), re.I):
+                raise StopBattery(f"focused GPU test {case.name} skipped")
             summary(case, directory, result)
-    except (StopBattery, OSError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
+    except (StopBattery, OSError, subprocess.CalledProcessError, KeyboardInterrupt, KeyError, ValueError) as error:
         message = str(error) or "interrupted"
         (directory / "STOP").write_text(message + "\n")
         print(f"STOP: {message}", flush=True)
@@ -618,7 +1151,10 @@ def main():
         gpu.close()
         report(directory)
     print(directory / "summary.md")
-    return 0
+    failures = [name for name, evidence in checks.items() if evidence.get("passed") is False]
+    if failures:
+        print("Performance gates failed: " + ", ".join(failures), file=sys.stderr)
+    return bool(failures)
 
 
 if __name__ == "__main__":
