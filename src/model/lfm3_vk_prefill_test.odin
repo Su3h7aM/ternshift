@@ -1,0 +1,58 @@
+package model
+
+import "core:os"
+import "core:slice"
+import "core:testing"
+
+@(test)
+test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	ex.ctx.low_priority = true
+	ex.cfg.embedding_length = 2048
+	ex.cfg.feed_forward_length = 8192
+	ex.cfg.head_count = 16
+	ex.cfg.key_length = 128
+	ex.cfg.value_length = 128
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 64)
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 17, 0, false), 17)
+	ex.ctx.caps.max_compute_workgroup_count[1] = 32
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 32)
+	testing.expect_value(t, lfm3_vk_prefill_slice_end(0, 10), 4)
+	testing.expect_value(t, lfm3_vk_prefill_slice_end(4, 10), 8)
+	testing.expect_value(t, lfm3_vk_prefill_slice_end(8, 10), 10)
+}
+
+@(test)
+test_lfm3_vk_balanced_prefill_parity :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	tokens: [64]u32
+	for &token, index in tokens {
+		token = LFM3_VK_PROMPT_C2[index % len(LFM3_VK_PROMPT_C2)]
+	}
+	reference, err := lfm3_vk_forward_batch(&ex, tokens[:], 0, true)
+	if !testing.expect(t, err == .None) {
+		return
+	}
+	expected := slice.clone(reference)
+	defer delete(expected)
+	if !testing.expect(t, lfm3_vk_reset(&ex) == .None) {
+		return
+	}
+	ex.ctx.low_priority = true
+	actual, balanced_err := lfm3_vk_forward_batch(&ex, tokens[:], 0, true)
+	if !testing.expect(t, balanced_err == .None) {
+		return
+	}
+	for value, index in actual {
+		if !testing.expectf(t, transmute(u32)value == transmute(u32)expected[index], "logit %d differs", index) {
+			break
+		}
+	}
+}
