@@ -17,6 +17,7 @@
 // Operation 6 reads token-major residuals at binding 0, uses single-token
 // scaled weights at binding 1 and unscaled weights at binding 2, and writes
 // token-major scaled and unscaled results to bindings 4 and 5 respectively.
+// Operation 7 injects a decode residual before computing both normalized rows.
 // Each token slice has streams * width floats.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #ifdef TERNSHIFT_PORTABLE
@@ -79,7 +80,8 @@ void main() {
 	uint index = gl_GlobalInvocationID.x;
 	uint flat_width = params.streams * params.width;
 
-	bool dual_rmsnorm = params.operation == 6u;
+	bool inject = params.operation == 7u;
+	bool dual_rmsnorm = params.operation == 6u || inject;
 	if (params.operation == 0u || dual_rmsnorm) {
 		uint stream = gl_WorkGroupID.x;
 		if (stream >= params.streams) {
@@ -88,13 +90,19 @@ void main() {
 		uint token = dual_rmsnorm ? gl_WorkGroupID.y : 0u;
 		uint weight_base = stream * params.width;
 		uint data_base = token * flat_width + weight_base;
+		float injection = inject ? 2.0 * sigmoid(inject_logits.values[stream]) : 0.0;
 		float square_sum = 0.0;
-		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
-			float value = residual.values[data_base + channel];
+		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += gl_SubgroupSize) {
+			uint data_index = data_base + channel;
+			float value = residual.values[data_index];
+			if (inject) {
+				value = fma(expand_input.values[token * params.width + channel], injection, value);
+				residual.values[data_index] = value;
+			}
 			square_sum = fma(value, value, square_sum);
 		}
 		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.width) + params.eps);
-		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
+		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += gl_SubgroupSize) {
 			uint data_index = data_base + channel;
 			uint weight_index = weight_base + channel;
 			float normalized = residual.values[data_index] * inv_rms;

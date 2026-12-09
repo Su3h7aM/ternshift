@@ -37,27 +37,37 @@ layout(push_constant) uniform Params {
 
 #define ROWS_PER_LANE 4u
 
+float accumulate_row(uint row, uint units_per_row, uint unit, vec4 x, float sum) {
+	if (row < params.n) {
+		vec4 w = uintBitsToFloat(weight_data.vectors[row * units_per_row + unit]);
+		return dot(w, x) + sum;
+	}
+	return sum;
+}
+
+void write_row(uint row, uint lane, float sum) {
+	float total = subgroupAdd(sum);
+	if (lane == 0u && row < params.n) {
+		output_data.values[params.output_offset + row] = total;
+	}
+}
+
 void main() {
 	uint lane = gl_SubgroupInvocationID;
 	uint units_per_row = params.k >> 2u;
 	uint row_base = gl_WorkGroupID.x * ROWS_PER_LANE;
-	float accum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+	vec4 accum = vec4(0.0);
 
-	for (uint unit = lane; unit < units_per_row; unit += 64u) {
+	for (uint unit = lane; unit < units_per_row; unit += gl_SubgroupSize) {
 		vec4 x = activation_data.values[unit];	// Reused for all four rows.
-		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
-			uint row = row_base + r;
-			if (row < params.n) {
-				vec4 w = uintBitsToFloat(weight_data.vectors[row * units_per_row + unit]);
-				accum[r] = dot(w, x) + accum[r];
-			}
-		}
+		accum.x = accumulate_row(row_base, units_per_row, unit, x, accum.x);
+		accum.y = accumulate_row(row_base + 1u, units_per_row, unit, x, accum.y);
+		accum.z = accumulate_row(row_base + 2u, units_per_row, unit, x, accum.z);
+		accum.w = accumulate_row(row_base + 3u, units_per_row, unit, x, accum.w);
 	}
 
-	for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
-		float total = subgroupAdd(accum[r]);
-		if (lane == 0u && row_base + r < params.n) {
-			output_data.values[params.output_offset + row_base + r] = total;
-		}
-	}
+	write_row(row_base, lane, accum.x);
+	write_row(row_base + 1u, lane, accum.y);
+	write_row(row_base + 2u, lane, accum.z);
+	write_row(row_base + 3u, lane, accum.w);
 }
