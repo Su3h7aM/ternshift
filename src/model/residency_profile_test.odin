@@ -1,5 +1,6 @@
 package model
 
+import gguf "../gguf"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -175,20 +176,48 @@ residency_profile_load_rejects_bad_files :: proc(t: ^testing.T) {
 }
 
 @(test)
-residency_profile_migrates_mixed_heat_on_decode_save :: proc(t: ^testing.T) {
+residency_profile_regenerates_rejected_mixed_heat :: proc(t: ^testing.T) {
 	dir := profile_test_dir(t, "mixed-heat")
 	defer os.remove_all(dir)
-	path := fmt.tprintf("%s/profile.tsprof", dir)
-	legacy := profile_test_fixture(t, path)
+	old_cache, had_cache := os.lookup_env("XDG_CACHE_HOME", context.temp_allocator)
+	os.set_env("XDG_CACHE_HOME", dir)
+	defer if had_cache {
+		os.set_env("XDG_CACHE_HOME", old_cache)
+	} else {
+		os.unset_env("XDG_CACHE_HOME")
+	}
+	model_path := fmt.tprintf("%s/model.gguf", dir)
+	profile_test_write_bytes(t, model_path, {1})
+	file := gguf.File{}
+	append(&file.shards, gguf.Shard{path = model_path})
+	defer delete(file.shards)
+	fresh, path, missing_err := residency_profile_open_for_model(&file, 2, 4)
+	defer delete(path)
+	defer residency_profile_destroy(&fresh)
+	if !testing.expect_value(t, missing_err, Residency_Profile_Error.Not_Found) {
+		return
+	}
+	fresh.scores[7] = 9
+	residency_profile_record_tokens(&fresh, 9)
+	wrote_legacy, legacy_save_err := residency_profile_save_atomic(path, &fresh)
+	if !testing.expect(t, wrote_legacy && legacy_save_err == .None) {
+		return
+	}
+	legacy, legacy_read_err := os.read_entire_file(path, context.temp_allocator)
+	if !testing.expect(t, legacy_read_err == nil && len(legacy) >= RESIDENCY_PROFILE_HEADER_BYTES) {
+		return
+	}
 	legacy[4] = u8(RESIDENCY_PROFILE_MIXED_HEAT_VERSION)
 	profile_test_write_bytes(t, path, legacy)
 
-	profile, load_err := residency_profile_load(path, 0xabcd, 2, 4)
+	profile, save_path, load_err := residency_profile_open_for_model(&file, 2, 4)
 	defer residency_profile_destroy(&profile)
-	if !testing.expect_value(t, load_err, Residency_Profile_Error.None) {
+	defer delete(save_path)
+	if !testing.expect_value(t, load_err, Residency_Profile_Error.Legacy_Mixed_Heat) {
 		return
 	}
 	testing.expect_value(t, profile.total_tokens, u64(0))
+	testing.expect_value(t, len(profile.scores), 8)
 	for score in profile.scores {
 		testing.expect_value(t, score, f32(0))
 	}
@@ -201,14 +230,15 @@ residency_profile_migrates_mixed_heat_on_decode_save :: proc(t: ^testing.T) {
 	defer residency_manager_destroy(&manager)
 	residency_record_decode(&manager, 1, 3, 0, 0, 3, nil)
 	residency_profile_record_tokens(&profile, 1)
-	wrote, save_err := residency_profile_flush(path, &profile, &manager)
+	wrote, save_err := residency_profile_flush(save_path, &profile, &manager)
 	testing.expect(t, wrote && save_err == .None)
 	saved, read_err := os.read_entire_file(path, context.temp_allocator)
 	if testing.expect(t, read_err == nil && len(saved) >= 8) {
 		testing.expect_value(t, saved[4], u8(RESIDENCY_PROFILE_VERSION))
 	}
-	updated, update_err := residency_profile_load(path, 0xabcd, 2, 4)
+	updated, updated_path, update_err := residency_profile_open_for_model(&file, 2, 4)
 	defer residency_profile_destroy(&updated)
+	defer delete(updated_path)
 	if testing.expect_value(t, update_err, Residency_Profile_Error.None) {
 		testing.expect_value(t, updated.total_tokens, u64(1))
 		testing.expect_value(t, updated.scores[7], f32(1))

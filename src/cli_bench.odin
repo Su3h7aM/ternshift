@@ -162,13 +162,14 @@ perplexity_eval :: proc(
 command_bench :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"pp", "tg", "file", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window"},
+		[]string{"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window"},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
 
 	prompt_tokens := option_int(&options, "pp", 512)
 	gen_tokens := option_int(&options, "tg", 128)
+	slab_limit := option_int(&options, "slab-limit", 0)
 	threads := option_threads(&options)
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
@@ -181,6 +182,9 @@ command_bench :: proc(args: []string) {
 	if gen_tokens > max(int)-prompt_tokens {
 		fail("--pp plus --tg overflows the context size")
 	}
+	if slab_limit < 0 {
+		fail("--slab-limit must be nonnegative")
+	}
 
 	vram_before, vram_known := vram_used_bytes()
 	cache_before, cache_at_capture: Maybe(u64)
@@ -189,11 +193,15 @@ command_bench :: proc(args: []string) {
 	session, opened := open_session(
 		path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
+		qwen4_slab_limit = slab_limit,
 	)
 	if !opened {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
+		fmt.eprintfln("bench: Qwen4 expert slabs %d, preloaded %d", len(engine.exec.slabs), engine.exec.residency.used_slabs)
+	}
 
 	// The benchmark sizes its engine to `--pp` plus `--tg`, clamped to the model
 	// context: a larger request must fail instead of measuring a shorter run.

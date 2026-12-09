@@ -1,5 +1,6 @@
 package model
 
+import gguf "../gguf"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -48,6 +49,7 @@ Residency_Profile_Error :: enum u8 {
 	Stat_Failed,
 	Write_Failed,
 	Rename_Failed,
+	Legacy_Mixed_Heat,
 }
 
 // Residency_Profile is the persisted decode heat: one f32 score per routed
@@ -215,7 +217,10 @@ residency_profile_load :: proc(
 		return {}, .Bad_Magic
 	}
 	version := profile_get_u32(data[4:8])
-	if version != RESIDENCY_PROFILE_VERSION && version != RESIDENCY_PROFILE_MIXED_HEAT_VERSION {
+	if version == RESIDENCY_PROFILE_MIXED_HEAT_VERSION {
+		return {}, .Legacy_Mixed_Heat
+	}
+	if version != RESIDENCY_PROFILE_VERSION {
 		return {}, .Bad_Version
 	}
 	fingerprint := profile_get_u64(data[8:16])
@@ -249,14 +254,40 @@ residency_profile_load :: proc(
 			residency_profile_destroy(&profile, loc)
 			return {}, .Invalid_Score
 		}
-		if version == RESIDENCY_PROFILE_VERSION {
-			profile.scores[index] = value
+		profile.scores[index] = value
+	}
+	profile.total_tokens = total_tokens
+	return profile, .None
+}
+
+// residency_profile_open_for_model resolves the profile for every GGUF shard
+// in order. On a load error it returns a fresh table for subsequent saves and
+// preserves the error for the caller. The caller owns both the table and path.
+residency_profile_open_for_model :: proc(
+	file: ^gguf.File,
+	layer_count, expert_count: int,
+	allocator := context.allocator,
+) -> (profile: Residency_Profile, path: string, err: Residency_Profile_Error) {
+	if file == nil || len(file.shards) == 0 {
+		return {}, "", .Invalid_Argument
+	}
+	paths, alloc_err := make([]string, len(file.shards), context.temp_allocator)
+	if alloc_err != nil {
+		return {}, "", .Out_Of_Memory
+	}
+	defer delete(paths, context.temp_allocator)
+	for shard, index in file.shards {
+		paths[index] = shard.path
+	}
+	fingerprint := residency_profile_fingerprint(paths) or_return
+	path = residency_profile_path(fingerprint, allocator) or_return
+	profile, err = residency_profile_load(path, fingerprint, layer_count, expert_count, allocator)
+	if err != .None {
+		if init_err := residency_profile_init(&profile, fingerprint, layer_count, expert_count, allocator); init_err != .None {
+			err = init_err
 		}
 	}
-	if version == RESIDENCY_PROFILE_VERSION {
-		profile.total_tokens = total_tokens
-	}
-	return profile, .None
+	return
 }
 
 // residency_profile_save_atomic writes the profile to `path` and returns whether
