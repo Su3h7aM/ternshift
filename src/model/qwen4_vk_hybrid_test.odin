@@ -530,7 +530,7 @@ qwen4_vk_hybrid_test_init :: proc(
 	case .Vulkan, .Unsupported_Device:
 		fmt.printfln("skipping hybrid device test: %s (%v)", qwen4_vk_hybrid_error_string(err), executor.last_vk_error)
 		return false
-	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed, .Non_Finite_Logits:
+	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed, .Non_Finite_Logits, .Context_Exceeds_VRAM:
 		testing.expectf(t, false, "hybrid init: %s", qwen4_vk_hybrid_error_string(err))
 		return false
 	}
@@ -1101,7 +1101,7 @@ test_qwen4_vk_hybrid_decode_upload_budget_caps_promotions_per_token :: proc(t: ^
 }
 
 @(test)
-test_qwen4_vk_hybrid_state_estimate_uses_f16_kv :: proc(t: ^testing.T) {
+test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 	// Qwen4-35B-A3B geometry: 30 recurrent GDN + 10 full-attention QSA blocks.
 	blocks := make([]Qwen4_Block_Weights, 40)
 	defer delete(blocks)
@@ -1113,6 +1113,7 @@ test_qwen4_vk_hybrid_state_estimate_uses_f16_kv :: proc(t: ^testing.T) {
 		}
 	}
 	blocks[1].has_ple = true
+	blocks[2].has_ple = true
 	ratios := [1]i32{16}
 	weights := Qwen4_Weights{
 		cfg = Qwen4_Config{
@@ -1137,41 +1138,42 @@ test_qwen4_vk_hybrid_state_estimate_uses_f16_kv :: proc(t: ^testing.T) {
 		blocks = blocks,
 	}
 
-	got := qwen4_vk_hybrid_state_estimate_bytes(&weights)
-	slots := u64(QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS)
-	kv_dim := u64(2 * 256)
-	idx_dim := u64(128)
-	pools := u64(qwen4_state_pool_count(&weights.cfg, int(slots)))
-	rec_elems := u64(32*128*128 + 3*2*4096)
-	ple_elems := u64(4 * 2048 * (3*2 + 4))
-	want_f16 := 30*rec_elems*size_of(f32) +
-		10*(2*slots*kv_dim*size_of(u16) + (slots*idx_dim + pools*idx_dim)*size_of(f32)) +
-		ple_elems*size_of(f32)
-	want_f32 := want_f16 + 10*2*slots*kv_dim*size_of(u16)
-	testing.expect_value(t, got, want_f16)
-	// Halving 10 QSA layers x 4096 slots x (K+V) x 512 from F32 to F16 saves exactly 80 MiB.
-	testing.expect_value(t, want_f32-got, u64(80) << 20)
-
-	// Verify the freed 80 MiB directly expands the expert slab pool by 43-44 slabs
-	// (80 MiB / 1.835 MiB = 43.6; 44 slabs at this budget) at the observed slab stride.
-	slab_bytes := u64(1924096)
-	base_dense := u64(2400) << 20
-	budget := QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES
-	layout_f32 := residency_layout_for({
-		dense_vram_bytes  = base_dense,
-		kv_ssm_vram_bytes = want_f32,
-		expert_slab_bytes = slab_bytes,
-		total_experts     = 40 * 256,
-		vram_budget_bytes = budget,
-	})
-	layout_f16 := residency_layout_for({
-		dense_vram_bytes  = base_dense,
-		kv_ssm_vram_bytes = got,
-		expert_slab_bytes = slab_bytes,
-		total_experts     = 40 * 256,
-		vram_budget_bytes = budget,
-	})
-	testing.expect_value(t, layout_f16.total_slabs-layout_f32.total_slabs, 44)
+	previous_slabs := max(int)
+	for slots in ([3]u64{512, 4096, 64000}) {
+		sizes, planned := qwen4_vk_hybrid_state_sizes(&weights, int(slots), 256)
+		pools := slots/16
+		list_words := u64(1) if slots == 512 else 2048+16
+		expected := [Qwen4_Vk_State_Buffer]u64{
+			.Recurrent   = 30*32*128*128*4,
+			.Conv        = 30*3*2*4096*4,
+			.K           = 10*slots*512*2,
+			.V           = 10*slots*512*2,
+			.Index_Raw   = 10*slots*128*4,
+			.Index_Pool  = 10*pools*128*4,
+			.Pool_Scores = 10*((pools*4+255)/256)*256,
+			.Token_List  = 10*((list_words*4+255)/256)*256,
+			.Ple_Conv    = 4*2048*3*2*4,
+			.Ple_Weight  = 4*2048*4*4,
+		}
+		allocated: u64
+		for bytes, kind in expected {
+			testing.expect_value(t, sizes[kind].bytes, bytes)
+			allocated += bytes
+		}
+		testing.expect_value(t, planned, allocated)
+		batch_scores, batch_list := qwen4_vk_qsa_scratch_words(&weights.cfg, int(slots), 512)
+		testing.expect_value(t, batch_scores, int(pools)*512)
+		testing.expect_value(t, batch_list, int(list_words)*512)
+		layout := residency_layout_for({
+			dense_vram_bytes  = (u64(2400) << 20) + u64(batch_scores+batch_list)*4,
+			kv_ssm_vram_bytes = planned,
+			expert_slab_bytes = 1924096,
+			total_experts     = 40*256,
+			vram_budget_bytes = QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES,
+		})
+		testing.expect(t, layout.total_slabs < previous_slabs)
+		previous_slabs = layout.total_slabs
+	}
 }
 
 @(test)
@@ -1866,7 +1868,7 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 		"[qwen4-hybrid] trunk_device=%v dense_trunk=%.1f MiB state_est=%.1f MiB host_reclaimed=%.1f MiB\n",
 		executor.trunk_enabled,
 		f64(executor.trunk_dense_bytes)/(1 << 20),
-		f64(executor.state_estimate_bytes)/(1 << 20),
+		f64(executor.layout.kv_ssm_vram_bytes)/(1 << 20),
 		f64(executor.host_reclaimed_bytes)/(1 << 20),
 	)
 	layout := executor.layout
