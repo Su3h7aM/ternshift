@@ -381,6 +381,41 @@ mat_vec_pair_shares_one_quantized_input :: proc(t: ^testing.T) {
 }
 
 @(test)
+mat_mul_pair_matches_separate :: proc(t: ^testing.T) {
+	rows :: 7
+	cols :: 512
+	max_tokens :: 9
+	x := make([]f32, max_tokens*cols)
+	defer delete(x)
+	fill_random(x, 224)
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, cols, max_tokens), nil)
+	defer scratch_destroy(&scratch)
+	gate, gate_ref := make_test_weight(.Q4_K, rows, cols)
+	defer delete(gate_ref)
+	defer delete(gate.data)
+	up, up_ref := make_test_weight(.Q8_0, rows, cols)
+	defer delete(up_ref)
+	defer delete(up.data)
+	gate_out := make([]f32, max_tokens*rows)
+	defer delete(gate_out)
+	up_out := make([]f32, max_tokens*rows)
+	defer delete(up_out)
+	want_gate := make([]f32, max_tokens*rows)
+	defer delete(want_gate)
+	want_up := make([]f32, max_tokens*rows)
+	defer delete(want_up)
+	for tokens in 2..=max_tokens {
+		mat_mul(want_gate, gate, x, tokens, &scratch)
+		mat_mul(want_up, up, x, tokens, &scratch)
+		testing.expect_value(t, mat_mul_prepare_rows(x, tokens, cols, gate.dtype, up.dtype, &scratch), Matmul_Error.None)
+		mat_mul_pair_prepared(gate_out, up_out, gate, up, x, tokens, &scratch)
+		expect_exact(t, gate_out[:tokens*rows], want_gate[:tokens*rows], "paired gate")
+		expect_exact(t, up_out[:tokens*rows], want_up[:tokens*rows], "paired up")
+	}
+}
+
+@(test)
 embed_row_dequantizes_every_dtype :: proc(t: ^testing.T) {
 	rows :: 4
 	cols :: 512

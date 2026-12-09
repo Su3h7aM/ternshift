@@ -493,6 +493,12 @@ qwen4_moe_cpu_check_buckets :: proc(
 	pool: tensor.Thread_Pool
 	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
 	defer tensor.thread_pool_destroy(&pool)
+	single_pool: tensor.Thread_Pool
+	testing.expect_value(t, tensor.thread_pool_init(&single_pool, 1), tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&single_pool)
+	single_workspace: Qwen4_Moe_Cpu_Scratch
+	testing.expect(t, qwen4_moe_cpu_scratch_init(&single_workspace, dim, ff, experts, max_tokens, 1))
+	defer qwen4_moe_cpu_scratch_destroy(&single_workspace)
 
 	reference: Moe_Cpu_Reference
 	if !moe_cpu_reference_init(&reference, dim, ff) {
@@ -525,6 +531,13 @@ qwen4_moe_cpu_check_buckets :: proc(
 		got := make([]f32, tokens*dim)
 		want := make([]f32, tokens*dim)
 		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, got, &pool))
+		single := make([]f32, tokens*dim)
+		testing.expect(t, qwen4_moe_cpu_run_buckets(&single_workspace, &fixture.blocks[0], 0, &routes, x, single, &single_pool))
+		for value, index in got {
+			testing.expectf(t, transmute(u32)value == transmute(u32)single[index],
+				"%v tokens=%d index=%d differs across workers", tensor.dtype_name(dtype), tokens, index)
+		}
+		delete(single)
 
 		for token in 0..<tokens {
 			for slot in 0..<top_k {

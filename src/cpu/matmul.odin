@@ -215,8 +215,10 @@ dot_row_group :: proc(
 @(private)
 Mat_Mul_Job :: struct {
 	dst:             []f32,
+	dst_pair:        []f32,
 	x:               []f32,
 	weight:          Mat_Weight,
+	weight_pair:     Mat_Weight,
 	q8_k:            []quant.Block_Q8_K,
 	q8_0:            []quant.Block_Q8_0,
 	cols:            int,
@@ -259,12 +261,55 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 		}
 		out: [MAT_ROWS_PER_TILE][TL]f32
 		dot_row_group(job.weight, job.row_bytes, n0, acts, q8_k, q8_0, &out)
+		out_pair: [MAT_ROWS_PER_TILE][TL]f32
+		if job.dst_pair != nil {
+			dot_row_group(job.weight_pair, weight_row_bytes(job.weight_pair), n0, acts, q8_k, q8_0, &out_pair)
+		}
 		for lane in 0..<lane_count {
 			base := (m0+lane)*rows + n0
 			for row in 0..<count {
 				job.dst[base+row] = out[row][lane]
+				if job.dst_pair != nil {
+					job.dst_pair[base+row] = out_pair[row][lane]
+				}
 			}
 		}
+	}
+}
+
+mat_mul_pair_prepared :: proc(
+	dst_a, dst_b: []f32,
+	weight_a, weight_b: Mat_Weight,
+	x: []f32,
+	n_tokens: int,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	assert(weight_a.rows == weight_b.rows && weight_a.cols == weight_b.cols)
+	if n_tokens == 0 || weight_a.rows == 0 || weight_a.cols == 0 {
+		return
+	}
+	assert(len(dst_a) >= n_tokens*weight_a.rows && len(dst_b) >= n_tokens*weight_a.rows)
+	cols := weight_a.cols
+	tokens_per_tile := 1
+	for tokens_per_tile < n_tokens && tokens_per_tile < MAT_TOKENS_PER_TILE {
+		tokens_per_tile *= 2
+	}
+	row_tiles := (weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE
+	job := Mat_Mul_Job {
+		dst = dst_a, dst_pair = dst_b, x = x, weight = weight_a, weight_pair = weight_b,
+		q8_k = scratch.q8_k, q8_0 = scratch.q8_0, cols = cols,
+		row_bytes = weight_row_bytes(weight_a),
+		blocks_k = tensor.dtype_block_count(.Q8_K, cols),
+		blocks_q8_0 = tensor.dtype_block_count(.Q8_0, cols),
+		n_tokens = n_tokens, tokens_per_tile = tokens_per_tile, row_tiles = row_tiles,
+	}
+	tiles := row_tiles*((n_tokens + tokens_per_tile - 1)/tokens_per_tile)
+	streamed := weight_a.rows*(job.row_bytes + weight_row_bytes(weight_b))*((n_tokens + tokens_per_tile - 1)/tokens_per_tile)
+	if pool_can_parallelize(pool, tiles, streamed) {
+		tensor.parallel_for(pool, tiles, rawptr(&job), mat_mul_body)
+	} else {
+		mat_mul_body(0, tiles, 0, rawptr(&job))
 	}
 }
 

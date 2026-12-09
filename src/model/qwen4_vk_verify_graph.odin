@@ -371,6 +371,8 @@ qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, token
 	entries := tokens*executor.weights.cfg.expert_used_count
 	for layer in 0 ..< len(graph.layers) {
 		result := qwen4_vk_verify_graph_readback(graph, layer)
+		ids := result[2+3*entries:][:entries]
+		qwen4_route_trace(executor.route_trace, layer, tokens, ids)
 		cpu_count := int(result[0])
 		gpu_count := entries-cpu_count
 		executor.counters.forwards += 1

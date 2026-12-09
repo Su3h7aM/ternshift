@@ -934,6 +934,21 @@ qwen4_spec_quality_case :: proc(
 	defer delete(reference)
 	verified := make([]f32, window*vocab)
 	defer delete(verified)
+	layers := len(executor.layers)
+	top_k := weights.cfg.expert_used_count
+	route_ids := make([]u32, layers*ROWS*top_k)
+	defer delete(route_ids)
+	route_flips := make([]int, layers*ROWS)
+	defer delete(route_flips)
+	route_recorded := make([]bool, layers*ROWS)
+	defer delete(route_recorded)
+	route_compared := make([]bool, layers*ROWS)
+	defer delete(route_compared)
+	trace := Qwen4_Route_Trace{
+		ids = route_ids, flips = route_flips, recorded = route_recorded, compared = route_compared,
+		rows = ROWS, layers = layers, top_k = top_k,
+	}
+	defer executor.route_trace = nil
 	plain_ppl, verified_ppl: Perplexity_Acc
 	agreement := 0
 	kld: f64
@@ -946,7 +961,11 @@ qwen4_spec_quality_case :: proc(
 		if !batched {
 			for row in 0 ..< ROWS {
 				pos := start + row
+				trace.row = row
+				trace.record = true
+				executor.route_trace = &trace
 				logits, decode_err := qwen4_vk_hybrid_forward_token(weights, state, scratch, pool, executor, tokens[pos], pos)
+				executor.route_trace = nil
 				if !testing.expectf(t, decode_err == .None, "%s quality decode at %d: %v", label, pos, decode_err) {
 					return false
 				}
@@ -958,7 +977,11 @@ qwen4_spec_quality_case :: proc(
 			pos := start + row
 			count := min(window, ROWS-row)
 			inputs := tokens[pos:][:count]
+			trace.row = row
+			trace.record = false
+			executor.route_trace = &trace
 			result, verify_err := qwen4_vk_hybrid_verify_batch(executor, state, inputs, verified, nil, scratch, pool, &spec.snap)
+			executor.route_trace = nil
 			if !testing.expectf(t, verify_err == .None, "%s quality verify at %d: %v", label, pos, verify_err) {
 				return false
 			}
@@ -989,6 +1012,20 @@ qwen4_spec_quality_case :: proc(
 	mean_kld := kld / f64(ROWS)
 	fmt.printf("[qwen4-spec] %s teacher-forced M=%d: PPL %.4f -> %.4f (%+.2f%%), KL(plain || verify) %.6g nats/token, top-1 %d/%d\n",
 		label, window, plain, batched, 100*(batched/plain-1), mean_kld, agreement, ROWS)
+	total_flips, missing_routes := 0, 0
+	for layer in 0 ..< layers {
+		for row in 0 ..< ROWS {
+			index := layer*ROWS+row
+			if !route_recorded[index] || !route_compared[index] {
+				missing_routes += 1
+				fmt.printf("[qwen4-spec] %s router layer=%d token=%d unavailable\n", label, layer, row)
+			} else if flips := route_flips[index]; flips > 0 {
+				total_flips += flips
+				fmt.printf("[qwen4-spec] %s router layer=%d token=%d flipped=%d/%d\n", label, layer, row, flips, top_k)
+			}
+		}
+	}
+	fmt.printf("[qwen4-spec] %s router flips=%d missing layer-tokens=%d\n", label, total_flips, missing_routes)
 	return testing.expectf(t, plain >= 1 && batched >= 1 && !math.is_inf(plain) && !math.is_inf(batched) &&
 		mean_kld >= -1.0e-12 && !math.is_inf(mean_kld), "%s invalid quality metrics", label)
 }

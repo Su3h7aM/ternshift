@@ -116,19 +116,7 @@ Qwen4_Moe_Cpu_Scratch :: struct {
 	worker_arena:       []f32,
 	// Only the tiled path stages one SwiGLU row per expert.
 	expert_swiglu:      []f32,
-	batch_arena:        []f32,
-	batch_x:            []f32,
-	batch_gate:         []f32,
-	batch_up:           []f32,
-	batch_swiglu:       []f32,
-	batch_down:         []f32,
 	batch_in_scratch:   cpu.Scratch,
-	batch_down_scratch: cpu.Scratch,
-	// bucket_partials holds one token-major accumulation buffer per worker
-	// (`threads * token_capacity * dim`), used when the bucket runner assigns
-	// whole CPU buckets to workers: each worker folds its buckets into its own
-	// partials so same-token contributions from different experts never race,
-	// and the caller folds the partials into `out_partials` once at the end.
 	bucket_partials:    []f32,
 	worker_tile_arena:  []f32,
 	worker_tile_cap:    int,
@@ -151,7 +139,9 @@ qwen4_moe_cpu_scratch_init :: proc(
 	warm_layers := QWEN4_MOE_CPU_DEFAULT_LAYERS,
 	allocator := context.allocator,
 	loc := #caller_location,
+	route_slots := 0,
 ) -> bool {
+	route_slots := route_slots if route_slots > 0 else max_experts
 	if ws == nil {
 		return false
 	}
@@ -159,7 +149,7 @@ qwen4_moe_cpu_scratch_init :: proc(
 	if dim <= 0 || ff <= 0 || max_experts <= 0 || max_tokens <= 0 || threads <= 0 {
 		return false
 	}
-	if warm_experts <= 0 || warm_layers <= 0 {
+	if warm_experts <= 0 || warm_layers <= 0 || route_slots <= 0 {
 		return false
 	}
 	if warm_experts > max(int)/8 || warm_layers > max(int)/warm_experts {
@@ -170,7 +160,7 @@ qwen4_moe_cpu_scratch_init :: proc(
 		return false
 	}
 	if max_tokens > max(int)/(2*dim) || ff > max(int)/(3*max_tokens) ||
-	   threads > max(int)/(max_tokens*dim) {
+	   max(threads, route_slots) > max(int)/(max_tokens*dim) {
 		return false
 	}
 	if threads > max(int)/(3*ff+2*dim) {
@@ -248,25 +238,11 @@ qwen4_moe_cpu_scratch_init :: proc(
 	}
 	built.expert_swiglu = expert_swiglu
 
-	batch_arena, batch_err := make([]f32, max_tokens*(3*ff+2*dim), allocator, loc)
-	if batch_err != nil {
-		return false
-	}
-	built.batch_arena = batch_arena
-	built.batch_gate = batch_arena[:max_tokens*ff]
-	built.batch_up = batch_arena[max_tokens*ff:][:max_tokens*ff]
-	built.batch_swiglu = batch_arena[2*max_tokens*ff:][:max_tokens*ff]
-	built.batch_x = batch_arena[3*max_tokens*ff:][:max_tokens*dim]
-	built.batch_down = batch_arena[3*max_tokens*ff+max_tokens*dim:][:max_tokens*dim]
-
 	if in_err := cpu.scratch_init(&built.batch_in_scratch, dim, max_tokens, allocator, loc); in_err != nil {
 		return false
 	}
-	if down_err := cpu.scratch_init(&built.batch_down_scratch, ff, max_tokens, allocator, loc); down_err != nil {
-		return false
-	}
 
-	bucket_partials, bucket_err := make([]f32, threads*max_tokens*dim, allocator, loc)
+	bucket_partials, bucket_err := make([]f32, max(threads, route_slots)*max_tokens*dim, allocator, loc)
 	if bucket_err != nil {
 		return false
 	}
@@ -296,7 +272,6 @@ qwen4_moe_cpu_scratch_destroy :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, loc := #caller
 		cpu.scratch_destroy(&worker.scratch)
 	}
 	cpu.scratch_destroy(&ws.batch_in_scratch)
-	cpu.scratch_destroy(&ws.batch_down_scratch)
 	if ws.workers != nil {
 		delete(ws.workers, allocator, loc)
 	}
@@ -305,9 +280,6 @@ qwen4_moe_cpu_scratch_destroy :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, loc := #caller
 	}
 	if ws.expert_swiglu != nil {
 		delete(ws.expert_swiglu, allocator, loc)
-	}
-	if ws.batch_arena != nil {
-		delete(ws.batch_arena, allocator, loc)
 	}
 	if ws.bucket_partials != nil {
 		delete(ws.bucket_partials, allocator, loc)
@@ -441,18 +413,8 @@ qwen4_moe_cpu_run_decode :: proc(
 // successes; entries naming a token outside `token_count` are skipped by the
 // gather and the scatter alike.
 //
-// Entries are visited in bucket order, which is expert-major, so the per-token
-// additions are not in router-slot order. The difference from a slot-major
-// accumulation is in the last bits of the sum only.
-//
-// When there are at least as many CPU buckets as workers, the buckets run as
-// one `tensor.parallel_for` dispatch with one worker per bucket slot (the
-// prefill `pp128`/`pp512` and small-verify shapes): each worker streams its
-// buckets with its private scratch into its own token-major partials, and the
-// partials fold into `out_partials` once at the end. That replaces one
-// row-tiled pool dispatch per projection per bucket with a single barrier.
-// With fewer buckets than workers the row-tiled `cpu.mat_mul` path below
-// keeps every core busy instead.
+// Each route writes a private token/slot partial, then the caller adds these in
+// router-slot order regardless of which worker processed each bucket.
 qwen4_moe_cpu_run_buckets :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
 	block: ^Qwen4_Block_Weights,
@@ -481,120 +443,38 @@ qwen4_moe_cpu_run_buckets :: proc(
 	}
 
 	workers := len(ws.workers)
-	if route_partials != nil {
-		slot_count := token_count*routes.top_k
-		if len(route_partials) < slot_count*ws.dim || workers == 0 ||
-		   !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes) {
-			return false
-		}
-		partials := route_partials[:slot_count*ws.dim]
-		mem.zero_slice(partials)
-		job := Qwen4_Moe_Cpu_Buckets_Job {
-			ws = ws, block = block, routes = routes, x = x,
-			token_count = token_count, units = min(len(routes.cpu_buckets), workers),
-			route_partials = partials,
-		}
+	route_partials := route_partials
+	if route_partials == nil && len(ws.bucket_partials) >= token_count*routes.top_k*ws.dim {
+		route_partials = ws.bucket_partials
+	}
+	slot_count := token_count*routes.top_k
+	if len(route_partials) < slot_count*ws.dim || workers == 0 ||
+	   !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes) {
+		return false
+	}
+	partials := route_partials[:slot_count*ws.dim]
+	mem.zero_slice(partials)
+	prepared := cpu.mat_mul_prepare_rows(
+		x, token_count, ws.dim, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch, pool,
+	) == .None
+	job := Qwen4_Moe_Cpu_Buckets_Job {
+		ws = ws, block = block, routes = routes, x = x,
+		token_count = token_count, units = min(len(routes.cpu_buckets), workers),
+		route_partials = partials, prepared = prepared,
+	}
+	if job.units > 0 && pool != nil && len(routes.cpu_buckets) < pool.num_threads {
+		job.units = 1
+		job.pool = pool
+		qwen4_moe_cpu_buckets_body(0, 1, 0, rawptr(&job))
+	} else {
 		tensor.parallel_for(pool, job.units, rawptr(&job), qwen4_moe_cpu_buckets_body)
-		for token in 0 ..< token_count {
-			target := out_partials[token*ws.dim:][:ws.dim]
-			for slot in 0 ..< routes.top_k {
-				source := partials[(token*routes.top_k+slot)*ws.dim:][:ws.dim]
-				for value, channel in source {
-					target[channel] += value
-				}
-			}
-		}
-		return true
 	}
-	if pool != nil && workers > 1 && len(routes.cpu_buckets) >= workers &&
-	   len(ws.bucket_partials) >= workers*token_count*ws.dim {
-		if !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes) {
-			return false
-		}
-		prepared := cpu.mat_mul_prepare_rows(
-			x, token_count, ws.dim, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch, pool,
-		) == .None
-		units := min(len(routes.cpu_buckets), workers)
-		job := Qwen4_Moe_Cpu_Buckets_Job {
-			ws          = ws,
-			block       = block,
-			routes      = routes,
-			x           = x,
-			token_count = token_count,
-			units       = units,
-			prepared    = prepared,
-		}
-		tensor.parallel_for(pool, units, rawptr(&job), qwen4_moe_cpu_buckets_body)
-		stride := token_count*ws.dim
-		for slot in 0 ..< units {
-			partial := ws.bucket_partials[slot*stride:][:stride]
-			for value, index in partial {
-				out_partials[index] += value
-			}
-		}
-		return true
-	}
-
-	dim := ws.dim
-	ff := ws.ff
-	for &bucket in routes.cpu_buckets {
-		count := int(bucket.count)
-		if count <= 0 {
-			continue
-		}
-		if count > ws.token_capacity {
-			return false
-		}
-		offset := int(bucket.offset)
-		if offset < 0 || offset > len(routes.entries) || count > len(routes.entries)-offset {
-			return false
-		}
-		expert := int(bucket.expert_id)
-		if expert < 0 || expert >= qwen4_moe_cpu_expert_count(block) {
-			return false
-		}
-		qwen4_moe_cpu_touch(ws, block, layer, expert)
-
-		for entry_index in 0..<count {
-			entry := routes.entries[offset+entry_index]
-			token := int(entry.token_idx)
-			if token < 0 || token >= token_count {
-				continue
-			}
-			copy(ws.batch_x[entry_index*dim:], x[token*dim:(token+1)*dim])
-		}
-
-		gate := qwen4_moe_cpu_expert_weight(block.ffn_gate_exps, expert, 0, ff)
-		up := qwen4_moe_cpu_expert_weight(block.ffn_up_exps, expert, 0, ff)
-		down := qwen4_moe_cpu_expert_weight(block.ffn_down_exps, expert, 0, dim)
-		if gate.data == nil || up.data == nil || down.data == nil {
-			return false
-		}
-
-		// One weight pass per projection for the whole bucket: the expert's
-		// 1.8 MiB is read once no matter how many tokens landed in it.
-		cpu.mat_mul(ws.batch_gate, gate, ws.batch_x, count, &ws.batch_in_scratch, pool)
-		cpu.mat_mul(ws.batch_up, up, ws.batch_x, count, &ws.batch_in_scratch, pool)
-		for token in 0..<count {
-			cpu.swiglu(
-				ws.batch_swiglu[token*ff:][:ff],
-				ws.batch_gate[token*ff:][:ff],
-				ws.batch_up[token*ff:][:ff],
-			)
-		}
-		cpu.mat_mul(ws.batch_down, down, ws.batch_swiglu, count, &ws.batch_down_scratch, pool)
-
-		for entry_index in 0..<count {
-			entry := routes.entries[offset+entry_index]
-			token := int(entry.token_idx)
-			if token < 0 || token >= token_count {
-				continue
-			}
-			target := out_partials[token*dim:][:dim]
-			source := ws.batch_down[entry_index*dim:][:dim]
-			weight := entry.weight
+	for token in 0 ..< token_count {
+		target := out_partials[token*ws.dim:][:ws.dim]
+		for slot in 0 ..< routes.top_k {
+			source := partials[(token*routes.top_k+slot)*ws.dim:][:ws.dim]
 			for value, channel in source {
-				target[channel] += weight*value
+				target[channel] += value
 			}
 		}
 	}
@@ -643,9 +523,7 @@ qwen4_moe_cpu_buckets_valid :: proc(
 	return true
 }
 
-// Qwen4_Moe_Cpu_Buckets_Job is the one-dispatch bucket plan: `units` worker
-// slots each stream the CPU buckets whose index matches their slot modulo
-// `units`, folding every entry into the slot's private token-major partials.
+// Qwen4_Moe_Cpu_Buckets_Job shares the bucket queue and route-slot outputs.
 @(private)
 Qwen4_Moe_Cpu_Buckets_Job :: struct {
 	ws:             ^Qwen4_Moe_Cpu_Scratch,
@@ -655,25 +533,19 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 	token_count:    int,
 	units:          int,
 	route_partials: []f32,
+	pool:           ^tensor.Thread_Pool,
 	next_bucket:    int,
 	prepared:       bool,
 }
 
 @(private)
-qwen4_moe_cpu_bucket_scatter :: proc(job: ^Qwen4_Moe_Cpu_Buckets_Job, partial, values: []f32, entry: Qwen4_Route_Entry) {
+qwen4_moe_cpu_bucket_scatter :: proc(job: ^Qwen4_Moe_Cpu_Buckets_Job, values: []f32, entry: Qwen4_Route_Entry) {
 	dim := job.ws.dim
 	token := int(entry.token_idx)
-	if job.route_partials != nil {
-		offset := (token*job.routes.top_k+int(entry.slot))*dim
-		target := job.route_partials[offset:][:dim]
-		for value, channel in values {
-			target[channel] = entry.weight*value
-		}
-	} else {
-		target := partial[token*dim:][:dim]
-		for value, channel in values {
-			target[channel] += entry.weight*value
-		}
+	offset := (token*job.routes.top_k+int(entry.slot))*dim
+	target := job.route_partials[offset:][:dim]
+	for value, channel in values {
+		target[channel] = entry.weight*value
 	}
 }
 
@@ -694,16 +566,10 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	ws := job.ws
 	dim := ws.dim
 	ff := ws.ff
-	stride := job.token_count*dim
 	blocks_k := tensor.dtype_block_count(.Q8_K, dim)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, dim)
 	for slot in start ..< end {
 		worker := &ws.workers[slot]
-		partial: []f32
-		if job.route_partials == nil {
-			partial = ws.bucket_partials[slot*stride:][:stride]
-			qwen4_moe_cpu_clear(partial)
-		}
 		for {
 			bucket_index := sync.atomic_add_explicit(&job.next_bucket, 1, .Relaxed)
 			if bucket_index >= len(job.routes.cpu_buckets) {
@@ -734,13 +600,13 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 							q8_k     = ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k] if blocks_k > 0 else nil,
 							q8_0     = ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0] if blocks_q8_0 > 0 else nil,
 						}
-						cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, row, &row_scratch)
+						cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, row, &row_scratch, job.pool)
 					} else {
-						cpu.mat_vec_pair(worker.gate, worker.up, gate, up, row, &worker.scratch)
+						cpu.mat_vec_pair(worker.gate, worker.up, gate, up, row, &worker.scratch, job.pool)
 					}
 					cpu.swiglu(worker.swiglu, worker.gate, worker.up)
-					cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch)
-					qwen4_moe_cpu_bucket_scatter(job, partial, worker.down, entry)
+					cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch, job.pool)
+					qwen4_moe_cpu_bucket_scatter(job, worker.down, entry)
 				}
 				continue
 			}
@@ -770,11 +636,10 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 					continue
 				}
 				if job.prepared {
-					cpu.mat_mul_prepared(worker.tile_gate[:valid*ff], gate, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
-					cpu.mat_mul_prepared(worker.tile_up[:valid*ff], up, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+					cpu.mat_mul_pair_prepared(worker.tile_gate[:valid*ff], worker.tile_up[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
 				} else {
-					cpu.mat_mul(worker.tile_gate[:valid*ff], gate, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
-					cpu.mat_mul(worker.tile_up[:valid*ff], up, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+					cpu.mat_mul_prepare_rows(worker.tile_x[:valid*dim], valid, dim, gate.dtype, up.dtype, &worker.scratch)
+					cpu.mat_mul_pair_prepared(worker.tile_gate[:valid*ff], worker.tile_up[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
 				}
 				for k in 0 ..< valid {
 					cpu.swiglu(
@@ -783,10 +648,10 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						worker.tile_up[k*ff:][:ff],
 					)
 				}
-				cpu.mat_mul(worker.tile_down[:valid*dim], down, worker.tile_swiglu[:valid*ff], valid, &worker.scratch, nil)
+				cpu.mat_mul(worker.tile_down[:valid*dim], down, worker.tile_swiglu[:valid*ff], valid, &worker.scratch, job.pool)
 				for k in 0 ..< valid {
 					src := worker.tile_down[k*dim:][:dim]
-					qwen4_moe_cpu_bucket_scatter(job, partial, src, valid_entries[k])
+					qwen4_moe_cpu_bucket_scatter(job, src, valid_entries[k])
 				}
 			}
 		}
