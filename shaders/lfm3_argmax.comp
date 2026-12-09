@@ -52,6 +52,9 @@ shared uvec2 wave_best[LANES / WAVE];
 
 uint order_key(float value) {
 	const uint bits = floatBitsToUint(value);
+	if ((bits & 0x7f800000u) == 0x7f800000u) {
+		return 0u;
+	}
 	return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
 }
 
@@ -66,8 +69,7 @@ void main() {
 	[[unroll]] for (int slot = 0; slot < PER_THREAD; ++slot) {
 		const uint index = base + uint(slot) * LANES + tid;
 		if (index < params.count) {
-			const float value = logits.values[params.row * params.count + index];
-			const uint key = isnan(value) ? 0u : order_key(value);
+			const uint key = order_key(logits.values[params.row * params.count + index]);
 			if (key > best_key) {
 				best_key = key;
 				best_index = index;
