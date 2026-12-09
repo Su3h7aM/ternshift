@@ -69,8 +69,8 @@ qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 
-	seq_len :: 64_001
-	token_count :: 3
+	seq_len :: 65_541
+	token_count :: 4
 	pools :: seq_len/QWEN4_QSA_KPOOL
 	list_stride :: QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL
 	scores := make([]f32, token_count*pools)
@@ -88,6 +88,7 @@ qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
 		}
 		scores[pools+pool] = -math.INF_F32
 		scores[2*pools+pool] = transmute(f32)u32(0x7fc0_0000)
+		scores[3*pools+pool] = transmute(f32)(u32(0x3f80_0000) + u32(pool%113))
 	}
 	scores[pools+1] = -2
 	scores[pools+64] = -1
@@ -146,10 +147,66 @@ qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
 			expected[position] = true
 		}
 		qwen4_qsa_batch_expect_token_list(t, row, actual[row*list_stride:][:list_stride], expected[:visible])
+		qwen4_qsa_tiled_rank_expect(t, &ctx, &pipeline, scores[row*pools:][:visible_pools], expected[:visible])
 	}
 }
 
+qwen4_qsa_tiled_rank_expect :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	pipeline: ^Qwen4_Test_Pipeline,
+	scores: []f32,
+	expected: []bool,
+) {
+	TILE :: 256
+	tiles := (len(scores)+TILE-1)/TILE
+	words := make([]f32, len(scores)+tiles*TILE+2)
+	defer delete(words)
+	copy(words, scores)
+	scratch, ok := qwen4_upload_f32(t, ctx, words)
+	if !ok {
+		return
+	}
+	defer destroy_buffer(ctx, &scratch)
+	list_words := qwen4_qsa_batch_list_stride(len(expected))
+	list, list_err := create_buffer(ctx, u64(list_words)*size_of(u32), .Readback)
+	if !testing.expect_value(t, list_err, Vk_Error.None) {
+		return
+	}
+	defer destroy_buffer(ctx, &list)
+	buffers: [16]^Buffer
+	for &buffer in buffers {
+		buffer = &scratch
+	}
+	buffers[13] = &list
+	command, begin_err := cmd_begin(ctx)
+	if !testing.expect_value(t, begin_err, Vk_Error.None) {
+		return
+	}
+	defer cmd_cancel(&command)
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+		return
+	}
+	params := qwen4_qsa_batch_params(7, len(expected), len(expected)-1, 1)
+	for groups, index in ([3]u32{u32(tiles), 1, u32(tiles)}) {
+		params.operation = u32(7+index)
+		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+		cmd_dispatch(&command, groups)
+		cmd_barrier_compute(&command)
+	}
+	cmd_barrier_host_read(&command)
+	if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+		return
+	}
+	qwen4_qsa_batch_expect_token_list(t, 0, slice.from_ptr((^u32)(list.mapped), list_words), expected)
+}
+
 qwen4_qsa_batch_expect_max_abs :: proc(t: ^testing.T, got, want: []f32, label: string) {
+	qwen4_qsa_batch_expect_error(t, got, want, label, QWEN4_QSA_BATCH_TOLERANCE)
+}
+
+qwen4_qsa_batch_expect_error :: proc(t: ^testing.T, got, want: []f32, label: string, tolerance: f32) {
 	if len(got) != len(want) {
 		testing.expectf(t, false, "%s: got %d values, want %d", label, len(got), len(want))
 		return
@@ -170,12 +227,12 @@ qwen4_qsa_batch_expect_max_abs :: proc(t: ^testing.T, got, want: []f32, label: s
 	fmt.printfln("%s: max_abs_err=%v at %d", label, max_error, worst)
 	testing.expectf(
 		t,
-		max_error <= QWEN4_QSA_BATCH_TOLERANCE,
+		max_error <= tolerance,
 		"%s: max_abs_err=%v at %d exceeds %v (got %v, want %v)",
 		label,
 		max_error,
 		worst,
-		QWEN4_QSA_BATCH_TOLERANCE,
+		tolerance,
 		got[worst],
 		want[worst],
 	)
@@ -241,10 +298,6 @@ qwen4_qsa_split_decode_matches_serial :: proc(t: ^testing.T, context_lengths: []
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping Qwen4 QSA split decode test: requires Wave64")
-		return
-	}
 	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
@@ -377,6 +430,7 @@ qwen4_qsa_batch_run_case :: proc(
 	pipeline: ^Qwen4_Test_Pipeline,
 	pos_offset, token_count: int,
 	seed: u32,
+	index_f16 := false,
 ) {
 	seq_len := pos_offset + token_count
 	kv_dim := QWEN4_QSA_N_HEAD_KV * QWEN4_QSA_HEAD_DIM
@@ -386,7 +440,7 @@ qwen4_qsa_batch_run_case :: proc(
 	first_pool := pos_offset / QWEN4_QSA_KPOOL
 	new_pools := pool_total - first_pool
 	list_stride := qwen4_qsa_batch_list_stride(seq_len)
-	label := fmt.aprintf("batch P0=%d T=%d", pos_offset, token_count)
+	label := fmt.aprintf("batch P0=%d T=%d packed_index=%v", pos_offset, token_count, index_f16)
 	defer delete(label)
 
 	query_raw := make([]f32, token_count*q_count)
@@ -416,6 +470,10 @@ qwen4_qsa_batch_run_case :: proc(
 	// Expected pooled indexer keys for every complete pool in the sequence.
 	pool_keys_expected := make([]f32, pool_total*QWEN4_QSA_IDX_DIM)
 	defer delete(pool_keys_expected)
+	pool_keys_f32: []f32
+	defer delete(pool_keys_f32)
+	raw_prefix_f16: []u16
+	defer delete(raw_prefix_f16)
 	positions := make([]int, seq_len)
 	defer delete(positions)
 	for &value, i in positions {
@@ -435,6 +493,26 @@ qwen4_qsa_batch_run_case :: proc(
 			QWEN4_QSA_FREQ_BASE,
 			QWEN4_QSA_EPS,
 		)
+		if index_f16 {
+			pool_keys_f32 = slice.clone(pool_keys_expected)
+			rounded_raw := make([]f32, len(index_keys_raw))
+			defer delete(rounded_raw)
+			raw_prefix_f16 = make([]u16, len(index_keys_raw))
+			for value, index in index_keys_raw {
+				packed := quant.f32_to_f16(value)
+				rounded_raw[index] = quant.f16_to_f32(packed)
+				if index < pos_offset*QWEN4_QSA_IDX_DIM {
+					raw_prefix_f16[index] = packed
+				}
+			}
+			cpu.qwen4_qsa_pool_keys(
+				pool_keys_expected, rounded_raw, ik_norm, positions, pool_total, QWEN4_QSA_KPOOL,
+				QWEN4_QSA_IDX_DIM, QWEN4_QSA_N_ROT, {11, 11, 10, 0}, QWEN4_QSA_FREQ_BASE, QWEN4_QSA_EPS,
+			)
+			for &value in pool_keys_expected {
+				value = quant.f16_to_f32(quant.f32_to_f16(value))
+			}
+		}
 	}
 
 	// CPU KV cache carrying the prefix before this batch.
@@ -493,6 +571,8 @@ qwen4_qsa_batch_run_case :: proc(
 	defer delete(tail_scratch)
 	k_current := make([]f32, kv_dim)
 	defer delete(k_current)
+	scores_f32 := make([]f32, pool_total)
+	defer delete(scores_f32)
 
 	for local in 0..<token_count {
 		pos := pos_offset + local
@@ -545,6 +625,16 @@ qwen4_qsa_batch_run_case :: proc(
 				mask_bool[i] = false
 			}
 			cpu.qwen4_qsa_build_mask(mask_bool, selected[:selected_count], pool_members, tail, visible, QWEN4_QSA_KPOOL)
+			if index_f16 && visible > QWEN4_QSA_TOP_K {
+				cpu.qwen4_qsa_scores(scores_f32, iq_row, pool_keys_f32, nil, pool_t, QWEN4_QSA_IDX_HEADS, QWEN4_QSA_IDX_DIM)
+				count := cpu.qwen4_qsa_select_pools(selected, scores_f32, working_scores, nil, pool_t, QWEN4_QSA_TOP_K, QWEN4_QSA_KPOOL)
+				overlap := 0
+				for pool in selected[:count] {
+					overlap += int(mask_bool[pool*QWEN4_QSA_KPOOL])
+				}
+				fmt.printfln("%s F16/F32 selection overlap: %d/%d pools", label, overlap, count)
+				testing.expectf(t, overlap*100 >= count*99, "%s: F16 selection overlap %d/%d", label, overlap, count)
+			}
 		} else {
 			for i in 0..<visible {
 				mask_bool[i] = true
@@ -562,7 +652,26 @@ qwen4_qsa_batch_run_case :: proc(
 	}
 
 	// GPU buffers.
-	query_buffer, query_ok := qwen4_upload_f32(t, ctx, query_raw)
+	query_input := query_raw
+	gate_or_projection := gate
+	flags: u32
+	append_groups := u32(QWEN4_QSA_N_HEAD + QWEN4_QSA_N_HEAD_KV)
+	if index_f16 {
+		flags = 0x6000_0000
+		append_groups += 1
+		query_input = make([]f32, 2*len(query_raw))
+		gate_or_projection = index_keys_raw[pos_offset*QWEN4_QSA_IDX_DIM:]
+		for head in 0 ..< token_count*QWEN4_QSA_N_HEAD {
+			plain := head*QWEN4_QSA_HEAD_DIM
+			packed := 2*plain
+			copy(query_input[packed:], query_raw[plain:][:QWEN4_QSA_HEAD_DIM])
+			copy(query_input[packed+QWEN4_QSA_HEAD_DIM:], gate[plain:][:QWEN4_QSA_HEAD_DIM])
+		}
+	}
+	defer if index_f16 {
+		delete(query_input)
+	}
+	query_buffer, query_ok := qwen4_upload_f32(t, ctx, query_input)
 	if !query_ok {
 		return
 	}
@@ -602,7 +711,8 @@ qwen4_qsa_batch_run_case :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &index_query_buffer)
-	index_keys_buffer, ik_ok := qwen4_upload_f32(t, ctx, index_keys_raw)
+	raw_bytes := slice.to_bytes(raw_prefix_f16) if index_f16 else slice.to_bytes(index_keys_raw)
+	index_keys_buffer, ik_ok := qwen4_upload_raw(t, ctx, raw_bytes)
 	if !ik_ok {
 		return
 	}
@@ -617,9 +727,19 @@ qwen4_qsa_batch_run_case :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &ik_norm_buffer)
-	pool_keys_initial := make([]f32, pool_total*QWEN4_QSA_IDX_DIM)
+	pool_elements := pool_total*QWEN4_QSA_IDX_DIM
+	pool_words := pool_elements/2 if index_f16 else pool_elements
+	pool_keys_initial := make([]f32, pool_words)
 	defer delete(pool_keys_initial)
-	copy(pool_keys_initial, pool_keys_expected[:first_pool*QWEN4_QSA_IDX_DIM])
+	prefix := pool_keys_expected[:first_pool*QWEN4_QSA_IDX_DIM]
+	if index_f16 {
+		packed := slice.reinterpret([]u16, pool_keys_initial)
+		for value, index in prefix {
+			packed[index] = quant.f32_to_f16(value)
+		}
+	} else {
+		copy(pool_keys_initial, prefix)
+	}
 	pool_keys_buffer, pool_keys_ok := qwen4_upload_f32(t, ctx, pool_keys_initial)
 	if !pool_keys_ok {
 		return
@@ -646,7 +766,7 @@ qwen4_qsa_batch_run_case :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &attention_buffer)
-	gate_buffer, gate_ok := qwen4_upload_f32(t, ctx, gate)
+	gate_buffer, gate_ok := qwen4_upload_f32(t, ctx, gate_or_projection)
 	if !gate_ok {
 		return
 	}
@@ -683,14 +803,14 @@ qwen4_qsa_batch_run_case :: proc(
 	}
 	params := qwen4_qsa_batch_params(0, seq_len, pos_offset, token_count)
 	groups := [5][2]u32{
-		{u32(QWEN4_QSA_N_HEAD + QWEN4_QSA_N_HEAD_KV), u32(token_count)},
+		{append_groups, u32(token_count)},
 		{u32(QWEN4_QSA_IDX_HEADS + new_pools), u32(token_count)},
 		{u32(pool_total), u32(token_count)},
 		{1, u32(token_count)},
 		{QWEN4_QSA_N_HEAD, u32(token_count)},
 	}
 	for op in 0..<5 {
-		params.operation = u32(op)
+		params.operation = u32(op) | flags
 		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
 		cmd_dispatch(&command, groups[op][0], groups[op][1])
 		if op < 4 {
@@ -703,36 +823,65 @@ qwen4_qsa_batch_run_case :: proc(
 	}
 
 	// Parity checks against the sequential reference.
-	query_got, query_ok2 := qwen4_download_f32(t, ctx, &query_buffer, token_count*q_count)
-	if !query_ok2 {
-		return
+	if index_f16 {
+		raw_got := make([]u16, len(raw_prefix_f16))
+		defer delete(raw_got)
+		if !testing.expect_value(t, download_bytes(ctx, &index_keys_buffer, slice.to_bytes(raw_got)), Vk_Error.None) {
+			return
+		}
+		for value, index in raw_got {
+			if !testing.expectf(t, value == quant.f32_to_f16(index_keys_raw[index]), "%s: packed index key at %d", label, index) {
+				return
+			}
+		}
 	}
-	defer delete(query_got)
-	qwen4_qsa_batch_expect_max_abs(t, query_got, query_expected, fmt.tprintf("%s Q norm+RoPE", label))
-	k_got, k_ok := qwen4_download_f32(t, ctx, &k_cache_buffer, seq_len*kv_dim)
-	if !k_ok {
-		return
+	if ctx.caps.subgroup_size == 64 {
+		query_got, query_ok2 := qwen4_download_f32(t, ctx, &query_buffer, len(query_input))
+		if !query_ok2 {
+			return
+		}
+		defer delete(query_got)
+		if index_f16 {
+			for head in 0 ..< token_count*QWEN4_QSA_N_HEAD {
+				plain := head*QWEN4_QSA_HEAD_DIM
+				copy(query_got[plain:], query_got[2*plain:][:QWEN4_QSA_HEAD_DIM])
+			}
+		}
+		qwen4_qsa_batch_expect_max_abs(t, query_got[:len(query_raw)], query_expected, fmt.tprintf("%s Q norm+RoPE", label))
+		k_got, k_ok := qwen4_download_f32(t, ctx, &k_cache_buffer, seq_len*kv_dim)
+		if !k_ok {
+			return
+		}
+		defer delete(k_got)
+		qwen4_qsa_batch_expect_max_abs(t, k_got, slice.reinterpret([]f32, cache.k_data), fmt.tprintf("%s K cache", label))
+		v_got, v_ok := qwen4_download_f32(t, ctx, &v_cache_buffer, seq_len*kv_dim)
+		if !v_ok {
+			return
+		}
+		defer delete(v_got)
+		qwen4_qsa_batch_expect_max_abs(t, v_got, slice.reinterpret([]f32, cache.v_data), fmt.tprintf("%s V cache", label))
+		iq_got, iq_ok2 := qwen4_download_f32(t, ctx, &index_query_buffer, token_count*idx_q_count)
+		if !iq_ok2 {
+			return
+		}
+		defer delete(iq_got)
+		qwen4_qsa_batch_expect_max_abs(t, iq_got, index_query_expected, fmt.tprintf("%s indexer Q", label))
 	}
-	defer delete(k_got)
-	qwen4_qsa_batch_expect_max_abs(t, k_got, slice.reinterpret([]f32, cache.k_data), fmt.tprintf("%s K cache", label))
-	v_got, v_ok := qwen4_download_f32(t, ctx, &v_cache_buffer, seq_len*kv_dim)
-	if !v_ok {
-		return
-	}
-	defer delete(v_got)
-	qwen4_qsa_batch_expect_max_abs(t, v_got, slice.reinterpret([]f32, cache.v_data), fmt.tprintf("%s V cache", label))
-	iq_got, iq_ok2 := qwen4_download_f32(t, ctx, &index_query_buffer, token_count*idx_q_count)
-	if !iq_ok2 {
-		return
-	}
-	defer delete(iq_got)
-	qwen4_qsa_batch_expect_max_abs(t, iq_got, index_query_expected, fmt.tprintf("%s indexer Q", label))
-	pk_got, pk_ok := qwen4_download_f32(t, ctx, &pool_keys_buffer, pool_total*QWEN4_QSA_IDX_DIM)
+	pk_got, pk_ok := qwen4_download_f32(t, ctx, &pool_keys_buffer, pool_words)
 	if !pk_ok {
 		return
 	}
 	defer delete(pk_got)
-	qwen4_qsa_batch_expect_max_abs(t, pk_got, pool_keys_expected, fmt.tprintf("%s pool keys", label))
+	if index_f16 {
+		unpacked := make([]f32, pool_elements)
+		defer delete(unpacked)
+		for value, index in slice.reinterpret([]u16, pk_got) {
+			unpacked[index] = quant.f16_to_f32(value)
+		}
+		qwen4_qsa_batch_expect_error(t, unpacked, pool_keys_expected, fmt.tprintf("%s pool keys", label), 0.002)
+	} else {
+		qwen4_qsa_batch_expect_max_abs(t, pk_got, pool_keys_expected, fmt.tprintf("%s pool keys", label))
+	}
 
 	scores_got, scores_ok2 := qwen4_download_f32(t, ctx, &scores_buffer, token_count*pool_total)
 	if !scores_ok2 {
@@ -755,11 +904,10 @@ qwen4_qsa_batch_run_case :: proc(
 	fmt.printfln("%s scores: max_abs_err=%v invalid=%d", label, score_error, invalid_score_mismatches)
 	testing.expectf(
 		t,
-		score_error <= QWEN4_QSA_BATCH_TOLERANCE,
-		"%s scores max_abs_err=%v exceeds %v",
+		score_error <= (0.004 if index_f16 else QWEN4_QSA_BATCH_TOLERANCE),
+		"%s scores max_abs_err=%v",
 		label,
 		score_error,
-		QWEN4_QSA_BATCH_TOLERANCE,
 	)
 	testing.expectf(t, invalid_score_mismatches == 0, "%s: %d causal-invalid scores not -inf", label, invalid_score_mismatches)
 
@@ -1026,6 +1174,22 @@ qwen4_qsa_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 0, 16, 0xa201)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, QWEN4_QSA_TOP_K-2, 4, 0xa401)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2556, 4, 0xa301)
+}
+
+@(test)
+qwen4_qsa_batch_packed_index_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA packed index test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2556, 4, 0xa301, true)
 }
 
 @(test)

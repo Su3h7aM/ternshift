@@ -1588,10 +1588,13 @@ test_qwen4_vk_hybrid_batch_res_read_plan_prefill_and_verify :: proc(t: ^testing.
 @(test)
 test_qwen4_vk_hybrid_batch_qsa_interleaved_and_idx_copy :: proc(t: ^testing.T) {
 	for op in u32(0) ..< 5 {
-		flags := qwen4_vk_hybrid_batch_qsa_operation_flags(op)
-		testing.expect_value(t, flags & 0x3fffffff, op)
+		flags := qwen4_vk_hybrid_batch_qsa_operation_flags(op, 128)
+		testing.expect_value(t, flags & 0x1fffffff, op)
 		testing.expect_value(t, (flags & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG) != 0, !QWEN4_VK_F32_KV)
 		testing.expect(t, (flags & QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG) != 0, "interleaved Q|gate flag must be set")
+		testing.expect(t, (flags & QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG) != 0)
+		odd_flags := qwen4_vk_hybrid_batch_qsa_operation_flags(op, 127)
+		testing.expect(t, (odd_flags & QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG) == 0)
 	}
 	stride := u64(1 << 20)
 	dst_offset, copy_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(3, stride, 64, 512, 128)
