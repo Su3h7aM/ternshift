@@ -172,25 +172,21 @@ void main() {
 
 	// lfm3_shortconv.comp at n_tokens = 1: B = totals.x, C = totals.y, x = totals.z.
 	const uint d_conv = params.l_cache - 1u;
-	float state[8];
-	for (uint tap = 0u; tap < d_conv; ++tap) {
-		state[tap] = conv_state[tap * d + channel];
-	}
-
 	float bx = totals.x * totals.z;
 	float conv = bx * conv_weight[d_conv * d + channel];
-	for (uint tap = 0u; tap < d_conv; ++tap) {
-		conv += state[tap] * conv_weight[tap * d + channel];
+	[[unroll]] for (uint tap = 0u; tap < 8u; ++tap) {
+		if (tap < d_conv) {
+			uint index = tap * d + channel;
+			float state = conv_state[index];
+			conv += state * conv_weight[index];
+			if (tap > 0u) {
+				conv_state[index - d] = state;
+			}
+		}
 	}
 	out_value[channel] = conv * totals.y;
 
-	for (uint tap = 0u; tap + 1u < d_conv; ++tap) {
-		state[tap] = state[tap + 1u];
-	}
 	if (d_conv > 0u) {
-		state[d_conv - 1u] = bx;
-	}
-	for (uint tap = 0u; tap < d_conv; ++tap) {
-		conv_state[tap * d + channel] = state[tap];
+		conv_state[(d_conv - 1u) * d + channel] = bx;
 	}
 }

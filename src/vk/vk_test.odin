@@ -336,7 +336,7 @@ reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.
 	defer vulkan.WaitForFences = wait_for_fences
 	defer vulkan.DeviceWaitIdle = device_wait_idle
 	vulkan.DeviceWaitIdle = proc "system" (_: vulkan.Device) -> vulkan.Result {
-		return .SUCCESS
+		return .ERROR_OUT_OF_HOST_MEMORY
 	}
 	vulkan.WaitForFences = proc "system" (
 		_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
@@ -347,6 +347,12 @@ reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.
 	slot := Command_Resources{fence = 1, in_flight = true}
 	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.Submit_Timed_Out)
 	testing.expect_value(t, ctx.last_result, vulkan.Result.TIMEOUT)
+	testing.expect(t, slot.in_flight)
+	testing.expect_value(t, slot.fence, vulkan.Fence(1))
+	testing.expect_value(t, destroy_command_resources(&ctx, &slot), Vk_Error.Submit_Timed_Out)
+	testing.expect_value(t, ctx.last_result, vulkan.Result.TIMEOUT)
+	testing.expect_value(t, wait_device_idle(&ctx), Vk_Error.Submit_Failed)
+	testing.expect_value(t, ctx.last_result, vulkan.Result.ERROR_OUT_OF_HOST_MEMORY)
 	testing.expect(t, slot.in_flight)
 	testing.expect_value(t, slot.fence, vulkan.Fence(1))
 
@@ -777,25 +783,29 @@ buffer_range_resolution_is_validated :: proc(t: ^testing.T) {
 		handle = 1,
 		size   = 1024,
 	}
-	size, err := resolve_buffer_range({buffer = &buffer}, 0)
+	size, err := resolve_buffer_range({buffer = &buffer}, {})
 	testing.expect_value(t, err, Vk_Error.None)
 	testing.expect_value(t, size, u64(1024))
 
-	size, err = resolve_buffer_range({buffer = &buffer, offset = 256}, 4096)
+	caps := Device_Caps{max_storage_buffer_range = 4096, min_storage_buffer_offset_alignment = 256}
+	size, err = resolve_buffer_range({buffer = &buffer, offset = 256}, caps)
 	testing.expect_value(t, err, Vk_Error.None)
 	testing.expect_value(t, size, u64(768))
 
-	size, err = resolve_buffer_range({buffer = &buffer, offset = 256, size = 128}, 128)
+	caps.max_storage_buffer_range = 128
+	size, err = resolve_buffer_range({buffer = &buffer, offset = 256, size = 128}, caps)
 	testing.expect_value(t, err, Vk_Error.None)
 	testing.expect_value(t, size, u64(128))
 
-	_, err = resolve_buffer_range({buffer = &buffer}, 512)
+	_, err = resolve_buffer_range({buffer = &buffer, offset = 8, size = 128}, caps)
+	testing.expect_value(t, err, Vk_Error.Misaligned_Buffer_Offset)
+	_, err = resolve_buffer_range({buffer = &buffer}, caps)
 	testing.expect_value(t, err, Vk_Error.Buffer_Too_Small)
-	_, err = resolve_buffer_range({buffer = &buffer, offset = 1024}, 0)
+	_, err = resolve_buffer_range({buffer = &buffer, offset = 1024}, {})
 	testing.expect_value(t, err, Vk_Error.Buffer_Too_Small)
-	_, err = resolve_buffer_range({buffer = &buffer, offset = 512, size = 1024}, 0)
+	_, err = resolve_buffer_range({buffer = &buffer, offset = 512, size = 1024}, {})
 	testing.expect_value(t, err, Vk_Error.Buffer_Too_Small)
-	_, err = resolve_buffer_range({buffer = nil}, 0)
+	_, err = resolve_buffer_range({buffer = nil}, {})
 	testing.expect_value(t, err, Vk_Error.Invalid_Buffer_Size)
 }
 

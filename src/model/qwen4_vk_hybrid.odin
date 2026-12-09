@@ -499,6 +499,14 @@ Qwen4_Vk_Hybrid_Gdn_Params :: struct #packed {
 
 #assert(size_of(Qwen4_Vk_Hybrid_Gdn_Params) == 32)
 
+@(private)
+Qwen4_Vk_Hybrid_Gdn_Trunk_Params :: struct #packed {
+	base:         Qwen4_Vk_Hybrid_Gdn_Params,
+	window_start: u32,
+}
+
+#assert(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params) == 36)
+
 // Qwen4_Vk_Hybrid_Gdn_Decode_Params mirrors `shaders/qwen4_gdn_decode.comp`,
 // reusing the 32-byte push-constant slot of `Qwen4_Vk_Hybrid_Gdn_Params` with
 // `operation` (0 = conv+norm, 1 = recurrent state, 2 = RMSNorm+Z-gate) in
@@ -819,8 +827,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// batched_experts routes the slab-resident experts of every block whose
 	// `routed_batch` is set through the two batched shaders (one dispatch per
 	// slab chunk and phase) instead of one GEMV per expert and matrix. It is
-	// decided at init and may be cleared to force the per-expert path
-	// (`TERNSHIFT_QWEN4_BATCHED_MOE=0`, or a parity test).
+	// decided at init and may be cleared by parity tests.
 	batched_experts:   bool,
 	batched_sets:      []Qwen4_Vk_Hybrid_Batched_Sets,
 	batched_entries:   []Qwen4_Vk_Hybrid_Batched_Entry,
@@ -1187,12 +1194,20 @@ qwen4_vk_hybrid_last_vk_error :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> vk
 
 // qwen4_vk_hybrid_destroy releases every Vulkan object and host allocation. It
 // is safe on a zero executor and after a partial initialization failure.
-qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location) {
+qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location) -> Qwen4_Vk_Hybrid_Error {
 	if executor == nil {
-		return
+		return .None
 	}
 	if executor.ctx.device != nil {
-		qwen4_vk_hybrid_wait_idle(executor)
+		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None && executor.last_vk_error != .Device_Lost {
+			return err
+		}
+		if executor.batch != nil {
+			executor.batch.submit.in_flight = false
+		}
+		for &slot in executor.decode_submits {
+			slot.in_flight = false
+		}
 		vk.descriptor_arena_destroy(&executor.ctx, &executor.descriptors)
 		for &layer in executor.layers {
 			for &buffer in layer.weights {
@@ -1268,6 +1283,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.router_logits_host, executor.allocator, loc)
 	vk.vk_destroy(&executor.ctx)
 	executor^ = {}
+	return .None
 }
 
 @(private)
@@ -1867,6 +1883,7 @@ qwen4_vk_hybrid_moe_forward :: proc(
 	}
 
 	total_start := qwen4_vk_hybrid_tick(executor)
+	qwen4_vk_hybrid_wait_pending(executor) or_return
 	defer qwen4_vk_hybrid_moe_drain(executor)
 	moe := qwen4_vk_hybrid_moe_begin(executor, layer, step, mixed, scratch, pool, false) or_return
 	combine_start := qwen4_vk_hybrid_tick(executor)
@@ -1980,7 +1997,7 @@ qwen4_vk_hybrid_moe_combine_end :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
 	wait_start := qwen4_vk_hybrid_tick(executor)
-	if wait_err := qwen4_vk_hybrid_wait_decode_slot(executor, combine_slot); wait_err != .None {
+	if wait_err := vk.cmd_wait_reuse(&executor.ctx, combine_slot); wait_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 	}
 	// `combine_slot` runs on the same queue after `experts_slot` with a full
@@ -1999,10 +2016,44 @@ qwen4_vk_hybrid_moe_combine_end :: proc(
 qwen4_vk_hybrid_moe_drain :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	experts_slot := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
 	if experts_slot.in_flight {
-		qwen4_vk_hybrid_wait_idle(executor)
+		if executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT].in_flight {
+			return
+		}
+		if err := vk.wait_device_idle(&executor.ctx); err != .None && err != .Device_Lost {
+			return
+		}
 		experts_slot.in_flight = false
 	}
 	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
+}
+
+@(private)
+qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	ctx := &executor.ctx
+	combine := &executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT]
+	experts := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
+	if combine.in_flight {
+		if err := vk.cmd_wait_reuse(ctx, combine); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		experts.in_flight = false
+	}
+	if experts.in_flight {
+		if err := vk.wait_device_idle(ctx); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		experts.in_flight = false
+	}
+	if err := vk.cmd_wait_reuse(ctx, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]); err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	if executor.batch != nil {
+		if err := vk.cmd_wait_reuse(ctx, &executor.batch.submit); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	}
+	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
+	return .None
 }
 
 // qwen4_vk_hybrid_victim_decayed_hits returns the decaying-LFU hit count of
@@ -2402,7 +2453,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
 	trunk_submitted = true
-	if wait_err := qwen4_vk_hybrid_wait_decode_slot(executor, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]); wait_err != .None {
+	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]); wait_err != .None {
 		return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
 	}
 	if executor.profile_enabled && executor.stamps.valid {
@@ -3417,7 +3468,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		bindings: int,
 		push:     u32,
 	}{
-		{&executor.pipelines.gdn, "qwen4_gdn_trunk.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Params))},
+		{&executor.pipelines.gdn, "qwen4_gdn_trunk.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params))},
 		{&executor.pipelines.gdn_decode, "qwen4_gdn_decode.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Decode_Params))},
 		{&executor.pipelines.qsa, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.ple, "qwen4_ple_batch.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
@@ -4236,16 +4287,12 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 // qwen4_vk_hybrid_create_batched_descriptors binds every slab chunk to the two
 // batched expert pipelines, picks each block's batched format, and enables
 // the batched path when at least one block can use it. A chunk wider than the
-// device's maxStorageBufferRange, or `TERNSHIFT_QWEN4_BATCHED_MOE=0`, leaves
-// every block on the per-expert path.
+// device's maxStorageBufferRange leaves every block on the per-expert path.
 @(private)
 qwen4_vk_hybrid_create_batched_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	executor.batched_experts = false
 	if len(executor.slab_pool) == 0 || len(executor.batched_sets) != len(executor.slab_pool) ||
 	   executor.slot_stride%4 != 0 {
-		return .None
-	}
-	if value, found := os.lookup_env("TERNSHIFT_QWEN4_BATCHED_MOE", context.temp_allocator); found && value == "0" {
 		return .None
 	}
 	max_range := u64(executor.ctx.caps.max_storage_buffer_range)
@@ -4615,7 +4662,7 @@ qwen4_vk_hybrid_bind_ranges :: proc(
 	case .Invalid_Buffer_Size, .Invalid_Binding_Count:
 		executor.last_vk_error = bind_err
 		return {}, .Invalid_Argument
-	case .Buffer_Too_Small:
+	case .Buffer_Too_Small, .Misaligned_Buffer_Offset:
 		executor.last_vk_error = bind_err
 		return {}, .Unsupported_Device
 	}
@@ -5254,6 +5301,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	if bind.poisoned && !force_sync {
 		return .Invalid_Argument
 	}
+	qwen4_vk_hybrid_wait_pending(executor) or_return
 	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {
 		if force_sync {
 			sync_err := qwen4_vk_hybrid_sync_trunk_state(executor)
@@ -6117,16 +6165,6 @@ qwen4_vk_hybrid_bind_set :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_wait_idle :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
-	result := vulkan.DeviceWaitIdle(executor.ctx.device)
-	if result == .ERROR_DEVICE_LOST {
-		executor.ctx.device_lost = true
-	} else {
-		ensure(result == .SUCCESS, "vkDeviceWaitIdle failed while draining Qwen4 Vulkan work")
-	}
-}
-
-@(private)
 qwen4_vk_hybrid_submit_no_fence :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
@@ -6162,13 +6200,6 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	}
 	slot.in_flight = true
 	return .None
-}
-
-@(private)
-qwen4_vk_hybrid_wait_decode_slot :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slot: ^vk.Command_Resources) -> vk.Vk_Error {
-	err := vk.cmd_wait_reuse(&executor.ctx, slot)
-	slot.in_flight = false
-	return err
 }
 
 @(private)

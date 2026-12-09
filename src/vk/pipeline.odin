@@ -251,15 +251,18 @@ Buffer_Range :: struct {
 	size:   u64,
 }
 
-// Resolves `range` to a concrete byte size and checks it against the buffer and
-// `max_storage_buffer_range`. Returns `Buffer_Too_Small` when the window leaves
-// the buffer or exceeds the device limit.
-resolve_buffer_range :: proc(range: Buffer_Range, max_storage_buffer_range: u32) -> (size: u64, err: Vk_Error) {
+// Resolves `range` to a concrete byte size and checks its bounds and alignment
+// against the device's storage-buffer limits.
+resolve_buffer_range :: proc(range: Buffer_Range, caps: Device_Caps) -> (size: u64, err: Vk_Error) {
 	if range.buffer == nil || range.buffer.handle == 0 {
 		return 0, .Invalid_Buffer_Size
 	}
 	if range.offset >= range.buffer.size {
 		return 0, .Buffer_Too_Small
+	}
+	alignment := caps.min_storage_buffer_offset_alignment
+	if alignment != 0 && range.offset % alignment != 0 {
+		return 0, .Misaligned_Buffer_Offset
 	}
 	size = range.size
 	if size == 0 {
@@ -268,7 +271,7 @@ resolve_buffer_range :: proc(range: Buffer_Range, max_storage_buffer_range: u32)
 	if size > range.buffer.size - range.offset {
 		return 0, .Buffer_Too_Small
 	}
-	if max_storage_buffer_range != 0 && size > u64(max_storage_buffer_range) {
+	if caps.max_storage_buffer_range != 0 && size > u64(caps.max_storage_buffer_range) {
 		return 0, .Buffer_Too_Small
 	}
 	return size, .None
@@ -291,7 +294,7 @@ update_descriptor_ranges :: proc(
 	infos: [MAX_PIPELINE_BINDINGS]vulkan.DescriptorBufferInfo
 	writes: [MAX_PIPELINE_BINDINGS]vulkan.WriteDescriptorSet
 	for range, index in ranges {
-		size, err := resolve_buffer_range(range, ctx.caps.max_storage_buffer_range)
+		size, err := resolve_buffer_range(range, ctx.caps)
 		if err != .None {
 			return err
 		}

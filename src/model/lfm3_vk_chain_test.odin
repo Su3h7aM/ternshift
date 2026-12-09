@@ -6,7 +6,7 @@ package model
 //     steps in one command buffer must produce the exact token stream of 8
 //     individual `lfm3_vk_forward_token_argmax` calls.
 //   - `test_lfm3_vk_chain_eos_truncation` pins the EOS early exit and the
-//     reported `generated` count.
+//     reported `generated` count and continuation logits.
 //   - `test_lfm3_vk_chain_bench` is opt-in
 //     (`TERNSHIFT_TEST_LFM3_VK_CHAIN_BENCH=1`) and times tg128 chained versus
 //     step-by-step, including a 128-token full-scale parity check.
@@ -140,8 +140,8 @@ test_lfm3_vk_chain_greedy_parity :: proc(t: ^testing.T) {
 }
 
 // test_lfm3_vk_chain_eos_truncation asks the chain to stop at a token that is
-// known to be generated first (discovered with a plain argmax step), then
-// re-runs with EOS disabled and demands the full stream.
+// known to be generated first, then compares continuation logits to a
+// single-step reference. EOS disabled must still give the full stream.
 @(test)
 test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
@@ -157,6 +157,7 @@ test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 
 	// Discover the first generated token with the single-step path.
 	if err := lfm3_vk_reset(&ex); err != .None {
+		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
 		return
 	}
 	first, first_err := lfm3_vk_forward_token_argmax(&ex, u32(seed), 0)
@@ -164,6 +165,13 @@ test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 	if first_err != .None {
 		return
 	}
+	ref_logits, ref_err := lfm3_vk_forward_batch(&ex, []u32{first}, 1, true)
+	if !testing.expectf(t, ref_err == .None, "reference continuation: %s", lfm3_vk_error_string(ref_err)) {
+		return
+	}
+	expected := make([]f32, len(ref_logits))
+	defer delete(expected)
+	copy(expected, ref_logits)
 
 	chained := make([]i32, STEPS)
 	defer delete(chained)
@@ -184,6 +192,19 @@ test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 		chained[0],
 		first,
 	)
+	if generated != 1 {
+		return
+	}
+	got, continuation_err := lfm3_vk_forward_batch(&ex, []u32{u32(chained[0])}, generated, true)
+	if !testing.expectf(t, continuation_err == .None, "chain continuation: %s", lfm3_vk_error_string(continuation_err)) {
+		return
+	}
+	for value, index in got {
+		if value != expected[index] {
+			testing.expectf(t, false, "continuation logit %d: got %g, want %g", index, value, expected[index])
+			break
+		}
+	}
 
 	if err := lfm3_vk_reset(&ex); err != .None {
 		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))

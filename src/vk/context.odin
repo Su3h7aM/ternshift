@@ -37,6 +37,7 @@ Device_Caps :: struct {
 	max_compute_workgroup_size:        [3]u32,
 	max_compute_workgroup_count:       [3]u32,
 	max_storage_buffer_range:          u32,
+	min_storage_buffer_offset_alignment: u64,
 	timestamp_supported:               bool,
 	// VK_KHR_global_priority / VK_EXT_global_priority lets a caller request a low
 	// queue priority. Device creation still falls back silently when unsupported.
@@ -179,13 +180,16 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 
 // Releases every Vulkan object the context owns and unloads the loader. Safe to
 // call on a zeroed or already destroyed context. The pipeline cache is written
-// back to disk first when it changed.
-vk_destroy :: proc(ctx: ^Compute_Context) {
+// back to disk first when it changed. A failed drain leaves the context owned
+// by the caller so the resources can be retired later.
+vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	if ctx == nil {
-		return
+		return .None
 	}
 	if ctx.device != nil {
-		wait_device_idle(ctx)
+		if err := wait_device_idle(ctx); err != .None && err != .Device_Lost {
+			return err
+		}
 		if ctx.descriptor_pool != 0 {
 			vulkan.DestroyDescriptorPool(ctx.device, ctx.descriptor_pool, nil)
 		}
@@ -211,6 +215,7 @@ vk_destroy :: proc(ctx: ^Compute_Context) {
 		delete(ctx.pipeline_cache_path)
 	}
 	ctx^ = {}
+	return .None
 }
 
 // Returns the borrowed device name, e.g. "AMD Radeon RX 580 (RADV POLARIS10)".
@@ -477,6 +482,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.max_compute_workgroup_size = properties.limits.maxComputeWorkGroupSize
 	ctx.caps.max_compute_workgroup_count = properties.limits.maxComputeWorkGroupCount
 	ctx.caps.max_storage_buffer_range = properties.limits.maxStorageBufferRange
+	ctx.caps.min_storage_buffer_offset_alignment = u64(properties.limits.minStorageBufferOffsetAlignment)
 	ctx.timestamp_period_ns = properties.limits.timestampPeriod
 	ctx.caps.timestamp_supported = choice.timestamp_supported
 	ctx.caps.subgroup_size = subgroup_properties.subgroupSize

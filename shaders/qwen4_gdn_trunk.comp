@@ -80,6 +80,7 @@ layout(push_constant) uniform Params {
 	uint snapshot_enabled;
 	uint state_offset;
 	float eps;
+	uint window_start;
 } params;
 
 // Q/K are broadcast within the wave; V, Z, the head output and the state tile
@@ -163,8 +164,8 @@ void main() {
 					conv_weight.values[k_channel * params.kernel_size + tap],
 					k_acc);
 			}
-			float q_new = conv_input.values[t * input_channels + q_channel];
-			float k_new = conv_input.values[t * input_channels + k_channel];
+			float q_new = conv_input.values[(params.window_start + t) * input_channels + q_channel];
+			float k_new = conv_input.values[(params.window_start + t) * input_channels + k_channel];
 			q_acc = fma(q_new, conv_weight.values[q_channel * params.kernel_size + taps], q_acc);
 			k_acc = fma(k_new, conv_weight.values[k_channel * params.kernel_size + taps], k_acc);
 			q_value[slot] = silu(q_acc);
@@ -224,12 +225,12 @@ void main() {
 						conv_weight.values[v_channel * params.kernel_size + tap],
 						acc);
 				}
-				float raw = conv_input.values[t * input_channels + v_channel];
+				float raw = conv_input.values[(params.window_start + t) * input_channels + v_channel];
 				acc = fma(raw, conv_weight.values[v_channel * params.kernel_size + taps], acc);
 				v_buf[t * HEAD_DIM + d] = silu(acc);
 				// The output gate is not convolved.
 				z_buf[t * HEAD_DIM + d] =
-					conv_input.values[t * input_channels + z_channel_base + d];
+					conv_input.values[(params.window_start + t) * input_channels + z_channel_base + d];
 				for (uint tap = 0u; tap + 1u < taps; ++tap) {
 					history[tap * 2u * HEAD_DIM + d] =
 						history[(tap + 1u) * 2u * HEAD_DIM + d];
@@ -259,7 +260,7 @@ void main() {
 				}
 			}
 			for (uint t = 0u; t < tokens; ++t) {
-				uint gate_index = t * 2u * params.n_v_heads + value_head;
+				uint gate_index = (params.window_start + t) * 2u * params.n_v_heads + value_head;
 				float beta = sigmoid(beta_alpha.values[gate_index]);
 				float decay = exp(ssm_a.values[value_head] * softplus(
 					beta_alpha.values[gate_index + params.n_v_heads] + dt_bias.values[value_head]));
@@ -297,7 +298,7 @@ void main() {
 			float inv_rms = inversesqrt(subgroupAdd(square) / float(HEAD_DIM) + params.eps);
 			for (uint slot = 0u; slot < 2u; ++slot) {
 				uint d = lane + slot * WAVE_WIDTH;
-				uint out_index = t * params.n_v_heads * dim + value_head * dim + d;
+				uint out_index = (params.window_start + t) * params.n_v_heads * dim + value_head * dim + d;
 				output_data.values[out_index] = out_buf[t * HEAD_DIM + d] * inv_rms
 					* norm_weight.values[d] * sigmoid(z_buf[t * HEAD_DIM + d]);
 			}

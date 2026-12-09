@@ -23,13 +23,13 @@ package model
 // at the same positions. The chain therefore reproduces the step-by-step
 // token stream bit for bit (pinned by `lfm3_vk_chain_test.odin`).
 //
-// State: a chunk writes KV slots and ShortConv history for every position it
-// covers, including positions past an EOS truncation, which are simply never
-// attended (attention is causal). The executor's step-by-step prefetch is
-// invalidated after a chain run, so the two paths can be mixed freely.
+// State: for EOS-aware chunks, the chain saves ShortConv history between steps
+// and restores the checkpoint at the returned position on early EOS. KV slots
+// past that position are overwritten by continuation before they are attended.
+// The executor invalidates its step-by-step prefetch after a chain run.
 //
 // This file only adds objects; the executor itself is untouched. A chain owns
-// a pipeline, one descriptor set and one host-visible sink and must be
+// a pipeline, one descriptor set, a host-visible sink and ShortConv checkpoints and must be
 // initialized with `lfm3_vk_chain_init` before its first forward.
 
 import "core:time"
@@ -83,6 +83,8 @@ LFM3_Vk_Chain :: struct {
 	// Host-visible u32 sink; sink[s] receives the token fed into chunk-local
 	// step s, which the host copies out after the fence wait.
 	out_tokens:        vk.Buffer,
+	conv_checkpoints:  vk.Buffer,
+	conv_state_bytes:  u64,
 	ready:             bool,
 }
 
@@ -136,6 +138,22 @@ lfm3_vk_chain_init :: proc(
 		return .Buffer_Failed
 	}
 	chain.out_tokens = buffer
+	for layer in ex.layers {
+		if layer.kind == .ShortConv && layer.conv_state.rows > 0 {
+			chain.conv_state_bytes += layer.conv_state.bytes
+		}
+	}
+	checkpoints := min(LFM3_VK_CHAIN_MAX_STEPS, ex.max_batch) - 1
+	if checkpoints > 0 && chain.conv_state_bytes > 0 {
+		checkpoint_buffer, checkpoint_err := vk.create_buffer(
+			&ex.ctx, u64(checkpoints) * chain.conv_state_bytes, .Device_Local,
+			{.TRANSFER_SRC, .TRANSFER_DST},
+		)
+		if checkpoint_err != .None {
+			return .Buffer_Failed
+		}
+		chain.conv_checkpoints = checkpoint_buffer
+	}
 
 	slice := lfm3_vk_gpu_slice
 	if set_err := lfm3_vk_make_set_into(
@@ -154,7 +172,7 @@ lfm3_vk_chain_init :: proc(
 	return .None
 }
 
-// lfm3_vk_chain_destroy releases the chain's pipeline and buffer. The
+// lfm3_vk_chain_destroy releases the chain's pipeline and buffers. The
 // descriptor set dies with the executor's pool. A zeroed chain destroys
 // cleanly, and so does a second call.
 lfm3_vk_chain_destroy :: proc(ex: ^LFM3_Vk_Executor, chain: ^LFM3_Vk_Chain) {
@@ -164,8 +182,42 @@ lfm3_vk_chain_destroy :: proc(ex: ^LFM3_Vk_Executor, chain: ^LFM3_Vk_Chain) {
 	if ex != nil && ex.ctx.device != nil {
 		vk.destroy_compute_pipeline(&ex.ctx, &chain.embed_indirect)
 		vk.destroy_buffer(&ex.ctx, &chain.out_tokens)
+		vk.destroy_buffer(&ex.ctx, &chain.conv_checkpoints)
 	}
 	chain^ = {}
+}
+
+@(private)
+lfm3_vk_chain_copy_conv :: proc(
+	ex: ^LFM3_Vk_Executor,
+	chain: ^LFM3_Vk_Chain,
+	command: ^vk.Command,
+	checkpoint: int,
+	restore: bool,
+) {
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
+		dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer, {.COMPUTE_SHADER, .TRANSFER}, {.TRANSFER}, {},
+		1, &barrier, 0, nil, 0, nil,
+	)
+	offset := u64(checkpoint) * chain.conv_state_bytes
+	for layer in ex.layers {
+		if layer.kind != .ShortConv || layer.conv_state.rows == 0 {
+			continue
+		}
+		state := layer.conv_state
+		if restore {
+			lfm3_vk_spec_copy(command, ex.state_buffer.handle, chain.conv_checkpoints.handle, state.bytes, state.offset, offset)
+		} else {
+			lfm3_vk_spec_copy(command, chain.conv_checkpoints.handle, ex.state_buffer.handle, state.bytes, offset, state.offset)
+		}
+		offset += state.bytes
+	}
+	lfm3_vk_spec_barrier_from_transfer(command)
 }
 
 // ---------------------------------------------------------------------------
@@ -255,14 +307,13 @@ lfm3_vk_chain_finish_partials :: proc(ex: ^LFM3_Vk_Executor) -> i32 {
 // `initial_token` seeds the chain and is processed at absolute position
 // `start_pos`; the token produced at step s lands in `out_tokens[s]` and feeds
 // step s + 1 on the device. When `eos_token` is non-negative and appears at
-// index e, the chain stops submitting further chunks and returns e + 1. The
-// caller should treat `start_pos + generated` as the sequence end: KV slots
-// past the truncation point hold phantom steps but are never attended
-// (attention is causal), so no cache cleanup is needed.
+// index e, the chain returns e + 1. The caller can continue at
+// `start_pos + generated` with the last generated token. The chain restores
+// the ShortConv checkpoint if EOS occurred before the end of the chunk.
 //
-// One fence wait per chunk; no host or device allocation. On an error the
-// tokens generated so far stay valid and are counted in `generated`, but the
-// executor's decode state has advanced past them.
+// One fence wait per chunk and one extra wait if a checkpoint is restored.
+// No host or device allocation. On error, the executor state may have advanced
+// past the returned tokens.
 lfm3_vk_forward_greedy_chain :: proc(
 	ex: ^LFM3_Vk_Executor,
 	chain: ^LFM3_Vk_Chain,
@@ -335,8 +386,12 @@ lfm3_vk_forward_greedy_chain :: proc(
 			return generated, command_err
 		}
 
+		checkpoint_conv := eos_token >= 0 && chain.conv_checkpoints.handle != 0
 		lfm3_vk_chain_record_step(ex, chain, &command, start_pos + chunk_start, false, 0)
 		for step in 1 ..< chunk {
+			if checkpoint_conv {
+				lfm3_vk_chain_copy_conv(ex, chain, &command, step - 1, false)
+			}
 			// Publishes the previous step's argmax writes before the next
 			// step's indirect embed reads the candidate buffer.
 			vk.cmd_barrier_compute(&command)
@@ -374,6 +429,21 @@ lfm3_vk_forward_greedy_chain :: proc(
 		if eos_token >= 0 {
 			for index in chunk_start ..< generated {
 				if out_tokens[index] == eos_token {
+					if checkpoint_conv && index + 1 < generated {
+						restore_slot := ex.active_slot
+						restore, restore_err := lfm3_vk_cmd_begin(ex, restore_slot)
+						if restore_err != .None {
+							return index + 1, restore_err
+						}
+						lfm3_vk_chain_copy_conv(ex, chain, &restore, index - chunk_start, true)
+						if submit_err := lfm3_vk_submit_async(ex, restore_slot); submit_err != .None {
+							return index + 1, submit_err
+						}
+						if wait_err := lfm3_vk_wait(ex, restore_slot); wait_err != .None {
+							return index + 1, wait_err
+						}
+						ex.active_slot = restore_slot ~ 1
+					}
 					return index + 1, .None
 				}
 			}

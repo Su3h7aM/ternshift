@@ -35,6 +35,7 @@ Vk_Error :: enum u8 {
 	API_Version_Unsupported,
 	Device_Lost,
 	Submit_Timed_Out,
+	Misaligned_Buffer_Offset,
 }
 
 // Returns a stable, human-readable name for `err`.
@@ -100,6 +101,8 @@ vk_error_string :: proc(err: Vk_Error) -> string {
 		return "Vulkan device lost"
 	case .Submit_Timed_Out:
 		return "queue submission timed out"
+	case .Misaligned_Buffer_Offset:
+		return "storage buffer descriptor offset is misaligned"
 	}
 	return "unknown error"
 }
