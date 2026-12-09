@@ -23,6 +23,33 @@ Device :: enum u8 {
 	Cpu,
 }
 
+// Accuracy selects how a Qwen4 session runs its MoE router. `Exact` keeps the
+// F32 gate projection; `Fast` keeps a Q8_0 copy of every block's gate table and
+// routes with it, which cuts that table's DDR4 traffic about 4x. Quantization
+// can change the selected experts, so `Exact` is the default.
+Accuracy :: enum u8 {
+	Exact,
+	Fast,
+}
+
+// accuracy_parse maps the `--accuracy` value. It is strict so a typo cannot
+// silently select the approximate router.
+accuracy_parse :: proc(value: string) -> (accuracy: Accuracy, ok: bool) {
+	switch value {
+	case "exact":
+		return .Exact, true
+	case "fast":
+		return .Fast, true
+	}
+	return .Exact, false
+}
+
+// cli_accuracy is the selection `options_parse` read for the running command.
+// The CLI handles one command per process, so `open_session` reads it here
+// instead of every subcommand threading another argument through.
+@(private)
+cli_accuracy: Accuracy = .Exact
+
 // option_device reads --device. An unknown name fails before anything loads.
 option_device :: proc(options: ^Options) -> Device {
 	value := option_string(options, "device", "auto")
@@ -472,21 +499,23 @@ qwen4_residency_load :: proc(session: ^Session, out: ^model.Residency_Profile) -
 // qwen4_vk_exec_options maps the runtime resource profile onto the Qwen4
 // Vulkan executor options. `low_priority` comes straight from
 // `model.os_profile_compute_budget`, so a Balanced run keeps the driver's low
-// queue priority instead of silently taking the default. The residency fields
-// are left empty here and filled in by the caller once the heat profile is
-// loaded.
+// queue priority instead of silently taking the default. `accuracy` decides
+// whether the host router keeps its Q8_0 gate tables. The residency fields are
+// left empty here and filled in by the caller once the heat profile is loaded.
 @(private)
 qwen4_vk_exec_options :: proc(
 	vram_budget_bytes: u64,
 	threads: int,
 	profile: bool,
 	low_priority: bool,
+	accuracy: Accuracy = .Exact,
 ) -> model.Qwen4_Vk_Hybrid_Options {
 	return {
 		vram_total_bytes = vram_budget_bytes,
 		cpu_threads = threads,
 		low_priority = low_priority,
 		profile = profile,
+		quantized_router = accuracy == .Fast,
 	}
 }
 
@@ -533,7 +562,7 @@ open_qwen4_vk_engine :: proc(
 
 	prof_path, prof_loaded := qwen4_residency_load(session, &engine.profile)
 	engine.profile_path = prof_path
-	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority)
+	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
 	options.residency_profile = prof_loaded ? &engine.profile : nil
 	options.profile_path = prof_path
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)

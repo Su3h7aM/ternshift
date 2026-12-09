@@ -8,7 +8,7 @@ import "model"
 // dropping it on the way.
 @(test)
 qwen4_vk_exec_options_keep_low_priority :: proc(t: ^testing.T) {
-	balanced := qwen4_vk_exec_options(1 << 30, 6, false, true)
+	balanced := qwen4_vk_exec_options(1 << 30, 6, false, true, .Exact)
 	testing.expect(
 		t,
 		balanced.low_priority,
@@ -17,13 +17,14 @@ qwen4_vk_exec_options_keep_low_priority :: proc(t: ^testing.T) {
 	testing.expect_value(t, balanced.vram_total_bytes, u64(1 << 30))
 	testing.expect_value(t, balanced.cpu_threads, 6)
 	testing.expect(t, !balanced.profile, "profile stays off unless --profile-vk is given")
+	testing.expect(t, !balanced.quantized_router, "exact accuracy keeps the F32 gate router")
 }
 
 // The performance profile takes the whole machine, so it must not ask for the
 // low priority queue.
 @(test)
 qwen4_vk_exec_options_drop_low_priority_for_performance :: proc(t: ^testing.T) {
-	performance := qwen4_vk_exec_options(2 << 30, 12, true, false)
+	performance := qwen4_vk_exec_options(2 << 30, 12, true, false, .Exact)
 	testing.expect(
 		t,
 		!performance.low_priority,
@@ -36,13 +37,29 @@ qwen4_vk_exec_options_drop_low_priority_for_performance :: proc(t: ^testing.T) {
 // empty so a caller that has no saved profile cannot hand over a dangling one.
 @(test)
 qwen4_vk_exec_options_leave_residency_to_the_caller :: proc(t: ^testing.T) {
-	options := qwen4_vk_exec_options(1 << 30, 4, false, true)
+	options := qwen4_vk_exec_options(1 << 30, 4, false, true, .Exact)
 	testing.expect(t, options.residency_profile == nil)
 	testing.expect_value(t, options.profile_path, "")
 	testing.expect(t, !options.freeze_promotions)
 	testing.expect_value(t, options.reserved_vram_bytes, u64(0))
 	testing.expect_value(t, options.slab_limit, 0)
 }
+
+// `--accuracy fast` must reach the executor as its opt-in Q8_0 router; `exact`
+// must leave the executor on the F32 gate projection.
+@(test)
+qwen4_vk_exec_options_wire_the_router_accuracy :: proc(t: ^testing.T) {
+	exact := qwen4_vk_exec_options(1 << 30, 4, false, true, .Exact)
+	testing.expect(t, !exact.quantized_router)
+
+	fast := qwen4_vk_exec_options(1 << 30, 4, false, true, .Fast)
+	testing.expect(t, fast.quantized_router, "fast accuracy must enable the Q8_0 router")
+
+	// Omitting the argument keeps the default exact mode.
+	defaulted := qwen4_vk_exec_options(1 << 30, 4, false, true)
+	testing.expect(t, !defaulted.quantized_router)
+}
+
 @(test)
 qwen4_vk_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
 	engine := new(Qwen4_Vk_Engine)

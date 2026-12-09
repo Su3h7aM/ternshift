@@ -34,6 +34,9 @@ main :: proc() {
 	}
 	command := args[1]
 	rest := args[2:]
+	if accuracy_argument_given(rest) && !command_accepts_accuracy(command) {
+		fail(fmt.tprintf("--accuracy is not valid for %s", command))
+	}
 	switch command {
 	case "inspect":
 		command_inspect(rest)
@@ -72,13 +75,16 @@ usage:
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--profile-vk] [--chat [--system <text>]]
+      [--accuracy exact|fast] [--profile-vk] [--chat [--system <text>]]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
-      [--threads N] [--device auto] [--profile balanced] [--profile-vk]
+      [--threads N] [--device auto] [--profile balanced]
+      [--accuracy exact|fast] [--profile-vk]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
-      [--threads N] [--device auto] [--profile performance] [--profile-vk]
+      [--threads N] [--device auto] [--profile performance]
+      [--accuracy exact|fast] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
-      [--device auto] [--profile performance] [--profile-vk]
+      [--device auto] [--profile performance] [--accuracy exact|fast]
+      [--profile-vk]
   ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
       [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
       [--profile balanced] [--json]
@@ -97,6 +103,11 @@ options:
       nice +5, low I/O priority, a low Vulkan queue priority and short prefill
       submissions, so a browser and the compositor stay responsive.
       performance takes the machine for the run; benchmarks use it.
+  --accuracy exact|fast picks how the Qwen4 hybrid executor routes tokens.
+      exact (default) keeps the F32 gate projection; fast keeps a Q8_0 copy of
+      every block's gate table and routes with it, cutting that table's DDR4
+      traffic about 4x. Quantization can change the selected experts. Other
+      models and the CPU backend ignore it.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   quant-bench needs no model file: it synthesizes every weight format in
@@ -120,6 +131,39 @@ MAX_THREADS :: 1024
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
 OPTION_FLAGS :: []string{"profile-vk", "chat"}
+
+// ACCURACY_OPTION is the process-wide accuracy switch. It selects engine
+// behaviour rather than a command argument, so `options_parse` accepts it for
+// every subcommand and the session opener reads the parsed selection.
+ACCURACY_OPTION :: "accuracy"
+
+// GLOBAL_OPTIONS are accepted by every subcommand and do not have to be
+// repeated in a command's own `allowed` list.
+GLOBAL_OPTIONS :: []string{ACCURACY_OPTION}
+
+// command_accepts_accuracy reports whether a subcommand opens a model session
+// that can honor --accuracy. `chat` is a run mode, not a subcommand of its own.
+@(private)
+command_accepts_accuracy :: proc(command: string) -> bool {
+	switch command {
+	case "run", "dump-logits", "perplexity", "bench":
+		return true
+	}
+	return false
+}
+
+// accuracy_argument_given reports whether `args` contains the accuracy option.
+// It runs before dispatch so an unsupported command rejects the option instead
+// of silently accepting it through the global allow-list.
+@(private)
+accuracy_argument_given :: proc(args: []string) -> bool {
+	for argument in args {
+		if argument == "--" + ACCURACY_OPTION || strings.has_prefix(argument, "--" + ACCURACY_OPTION + "=") {
+			return true
+		}
+	}
+	return false
+}
 
 // Options is a parsed command line: the positional arguments in order and the
 // named `--key value` pairs. A flag is stored with the value "1".
@@ -155,7 +199,7 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 			name = name[:separator]
 			has_value = true
 		}
-		if !slice.contains(allowed, name) {
+		if !slice.contains(allowed, name) && !slice.contains(GLOBAL_OPTIONS, name) {
 			fail(fmt.tprintf("unknown option --%s", name))
 		}
 		if slice.contains(OPTION_FLAGS, name) {
@@ -173,6 +217,18 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 		}
 		options.named[name] = value
 	}
+	// The CLI runs one command per process, so the accuracy selection is applied
+	// here once instead of being threaded through every subcommand and session
+	// opener. An absent option resets it to the exact router.
+	accuracy := Accuracy.Exact
+	if value, found := options.named[ACCURACY_OPTION]; found {
+		parsed, known := accuracy_parse(value)
+		if !known {
+			fail(fmt.tprintf("option --accuracy needs exact or fast, got %q", value))
+		}
+		accuracy = parsed
+	}
+	cli_accuracy = accuracy
 	return options
 }
 
