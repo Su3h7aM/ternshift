@@ -49,7 +49,7 @@ QWEN4_ROUTER_CPU_ROWS_PER_TILE :: 4
 // logits pass only fans out when the gate weight streamed per token is at
 // least this large, mirroring the threshold of the quantized matmul kernels.
 @(private)
-QWEN4_ROUTER_CPU_MIN_PARALLEL_BYTES :: 1 << 18
+QWEN4_ROUTER_CPU_MIN_PARALLEL_ELEMS :: (1 << 18) / size_of(f32)
 
 // The softmax/top-k pass fans out over tokens once the batch holds at least
 // this many expert probabilities; below it the calling thread's serial pass is
@@ -122,7 +122,7 @@ qwen4_router_cpu_route_batch :: proc(
 	}
 
 	logits := logits_scratch[:token_count * n_experts]
-	tiles_per_token := (n_experts + QWEN4_ROUTER_CPU_ROWS_PER_TILE - 1) / QWEN4_ROUTER_CPU_ROWS_PER_TILE
+	tiles_per_token := 1 + (n_experts - 1) / QWEN4_ROUTER_CPU_ROWS_PER_TILE
 	logits_job := Qwen4_Router_Cpu_Logits_Job {
 		gate_w      = gate_w,
 		x_batch     = x_batch,
@@ -132,13 +132,7 @@ qwen4_router_cpu_route_batch :: proc(
 		token_count = token_count,
 	}
 	tiles := token_count * tiles_per_token
-	streamed_bytes := gate_elems * size_of(f32)
-	if token_count > 1 && streamed_bytes <= max(int) / token_count {
-		streamed_bytes *= token_count
-	} else if token_count > 1 {
-		streamed_bytes = max(int)
-	}
-	if qwen4_router_cpu_pool_parallel(pool, tiles) && streamed_bytes >= QWEN4_ROUTER_CPU_MIN_PARALLEL_BYTES {
+	if pool != nil && tiles > 1 && gate_elems > (QWEN4_ROUTER_CPU_MIN_PARALLEL_ELEMS - 1) / token_count {
 		tensor.parallel_for(pool, tiles, rawptr(&logits_job), qwen4_router_cpu_logits_body)
 	} else {
 		qwen4_router_cpu_logits_body(0, tiles, 0, rawptr(&logits_job))
@@ -227,12 +221,23 @@ qwen4_router_cpu_lanes_fma :: #force_inline proc(acc, a, b: Qwen4_Router_Lanes) 
 	}
 }
 
+@(private)
+qwen4_router_cpu_load_lanes :: #force_inline proc(values: [^]f32, offset: int) -> Qwen4_Router_Lanes {
+	return intrinsics.unaligned_load(cast(^Qwen4_Router_Lanes)&values[offset])
+}
+
 // Fused dot products of four gate rows against one activation row. One pass
 // over the activation values serves all four rows: each 16-wide step loads the
 // two activation vectors once and folds them into two accumulators per row, and
 // each row reduces its own pair at the end.
 @(private)
 qwen4_router_cpu_dot4 :: proc(w0, w1, w2, w3, x: []f32) -> [4]f32 {
+	assert(len(w0) == len(x) && len(w1) == len(x) && len(w2) == len(x) && len(w3) == len(x))
+	activation := raw_data(x)
+	row0 := raw_data(w0)
+	row1 := raw_data(w1)
+	row2 := raw_data(w2)
+	row3 := raw_data(w3)
 	r0a := Qwen4_Router_Lanes(0)
 	r0b := Qwen4_Router_Lanes(0)
 	r1a := Qwen4_Router_Lanes(0)
@@ -242,24 +247,24 @@ qwen4_router_cpu_dot4 :: proc(w0, w1, w2, w3, x: []f32) -> [4]f32 {
 	r3a := Qwen4_Router_Lanes(0)
 	r3b := Qwen4_Router_Lanes(0)
 	d := 0
-	for ; d + 16 <= len(x); d += 16 {
-		xv0 := simd.from_slice(Qwen4_Router_Lanes, x[d:])
-		xv1 := simd.from_slice(Qwen4_Router_Lanes, x[d + 8:])
-		r0a = qwen4_router_cpu_lanes_fma(r0a, simd.from_slice(Qwen4_Router_Lanes, w0[d:]), xv0)
-		r1a = qwen4_router_cpu_lanes_fma(r1a, simd.from_slice(Qwen4_Router_Lanes, w1[d:]), xv0)
-		r2a = qwen4_router_cpu_lanes_fma(r2a, simd.from_slice(Qwen4_Router_Lanes, w2[d:]), xv0)
-		r3a = qwen4_router_cpu_lanes_fma(r3a, simd.from_slice(Qwen4_Router_Lanes, w3[d:]), xv0)
-		r0b = qwen4_router_cpu_lanes_fma(r0b, simd.from_slice(Qwen4_Router_Lanes, w0[d + 8:]), xv1)
-		r1b = qwen4_router_cpu_lanes_fma(r1b, simd.from_slice(Qwen4_Router_Lanes, w1[d + 8:]), xv1)
-		r2b = qwen4_router_cpu_lanes_fma(r2b, simd.from_slice(Qwen4_Router_Lanes, w2[d + 8:]), xv1)
-		r3b = qwen4_router_cpu_lanes_fma(r3b, simd.from_slice(Qwen4_Router_Lanes, w3[d + 8:]), xv1)
+	for ; d <= len(x) - 16; d += 16 {
+		xv0 := qwen4_router_cpu_load_lanes(activation, d)
+		xv1 := qwen4_router_cpu_load_lanes(activation, d + 8)
+		r0a = qwen4_router_cpu_lanes_fma(r0a, qwen4_router_cpu_load_lanes(row0, d), xv0)
+		r1a = qwen4_router_cpu_lanes_fma(r1a, qwen4_router_cpu_load_lanes(row1, d), xv0)
+		r2a = qwen4_router_cpu_lanes_fma(r2a, qwen4_router_cpu_load_lanes(row2, d), xv0)
+		r3a = qwen4_router_cpu_lanes_fma(r3a, qwen4_router_cpu_load_lanes(row3, d), xv0)
+		r0b = qwen4_router_cpu_lanes_fma(r0b, qwen4_router_cpu_load_lanes(row0, d + 8), xv1)
+		r1b = qwen4_router_cpu_lanes_fma(r1b, qwen4_router_cpu_load_lanes(row1, d + 8), xv1)
+		r2b = qwen4_router_cpu_lanes_fma(r2b, qwen4_router_cpu_load_lanes(row2, d + 8), xv1)
+		r3b = qwen4_router_cpu_lanes_fma(r3b, qwen4_router_cpu_load_lanes(row3, d + 8), xv1)
 	}
-	if d + 8 <= len(x) {
-		xv := simd.from_slice(Qwen4_Router_Lanes, x[d:])
-		r0a = qwen4_router_cpu_lanes_fma(r0a, simd.from_slice(Qwen4_Router_Lanes, w0[d:]), xv)
-		r1a = qwen4_router_cpu_lanes_fma(r1a, simd.from_slice(Qwen4_Router_Lanes, w1[d:]), xv)
-		r2a = qwen4_router_cpu_lanes_fma(r2a, simd.from_slice(Qwen4_Router_Lanes, w2[d:]), xv)
-		r3a = qwen4_router_cpu_lanes_fma(r3a, simd.from_slice(Qwen4_Router_Lanes, w3[d:]), xv)
+	if d <= len(x) - 8 {
+		xv := qwen4_router_cpu_load_lanes(activation, d)
+		r0a = qwen4_router_cpu_lanes_fma(r0a, qwen4_router_cpu_load_lanes(row0, d), xv)
+		r1a = qwen4_router_cpu_lanes_fma(r1a, qwen4_router_cpu_load_lanes(row1, d), xv)
+		r2a = qwen4_router_cpu_lanes_fma(r2a, qwen4_router_cpu_load_lanes(row2, d), xv)
+		r3a = qwen4_router_cpu_lanes_fma(r3a, qwen4_router_cpu_load_lanes(row3, d), xv)
 		d += 8
 	}
 	s0 := simd.reduce_add_bisect(r0a + r0b)

@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// LFM3 grouped-query attention, one four-wave workgroup per (token, query head),
+// LFM3 grouped-query attention, eight waves per active workgroup,
 // online-softmax decode: no score buffer, no second pass.
 //
 // Heads map contiguously exactly like the CPU backend:
@@ -14,13 +14,9 @@
 //
 // Lane d owns output dimensions d and d + 64, so head_dim <= 128.
 //
-// A decode step launches one workgroup per query head, so the visible key range
-// is the only axis left to parallelise: each wave of the workgroup walks one
-// contiguous slice of it with its own online softmax state, and the slices are
-// merged once at the end (the usual flash-decoding combine). That turns a
-// 256-iteration dependent chain on a single wave into `n_waves` slices of
-// `keys / n_waves` iterations, which is what makes long contexts and prefill
-// affordable without a second kernel or a score buffer.
+// Each wave walks a contiguous slice of the visible keys, and the slices merge
+// once at the end. For long ranges, the first workgroup of each query-head pair
+// processes both heads using a shared KV tile. The second workgroup exits.
 //
 // The merge is exact: with per-slice maxima m_w, the merged state is
 //   m = max(m_w), l = sum(l_w * exp(m_w - m)),
@@ -48,6 +44,22 @@ layout(binding = 3) readonly buffer VCache {
 	uint v_cache[];
 };
 
+layout(binding = 2) readonly buffer KCacheVec4 {
+	uvec4 k_cache_vec4[];
+};
+
+layout(binding = 3) readonly buffer VCacheVec4 {
+	uvec4 v_cache_vec4[];
+};
+
+layout(binding = 2) readonly buffer KCacheVec2 {
+	uvec2 k_cache_vec2[];
+};
+
+layout(binding = 3) readonly buffer VCacheVec2 {
+	uvec2 v_cache_vec2[];
+};
+
 layout(binding = 4) readonly buffer Gate {
 	float gate[];
 };
@@ -64,11 +76,11 @@ layout(push_constant) uniform Params {
 	float scale;
 } params;
 
-// Per-wave online softmax state. Every wave owns one slot, so the merge needs a
-// single barrier.
-shared float wave_max[MAX_WAVES];
-shared float wave_sum[MAX_WAVES];
-shared float wave_acc[MAX_WAVES][128];
+shared float wave_max[2][MAX_WAVES];
+shared float wave_sum[2][MAX_WAVES];
+shared float wave_acc[2][MAX_WAVES][128];
+shared vec4 key_tile[MAX_WAVES][2][32];
+shared vec4 value_tile[MAX_WAVES][2][32];
 
 float load_k(uint element) {
 	if (params.kv_cache_f16 != 0u) {
@@ -84,6 +96,127 @@ float load_v(uint element) {
 		return (element & 1u) == 0u ? packed.x : packed.y;
 	}
 	return uintBitsToFloat(v_cache[element]);
+}
+
+void store_slice(uint slot, vec2 stats, vec2 acc) {
+	const uint wave = gl_SubgroupID;
+	const uint lane = gl_SubgroupInvocationID;
+	if (lane == 0u) {
+		wave_max[slot][wave] = stats.x;
+		wave_sum[slot][wave] = stats.y;
+	}
+	if (lane < params.head_dim) {
+		wave_acc[slot][wave][lane] = acc.x;
+	}
+	if (lane + 64u < params.head_dim) {
+		wave_acc[slot][wave][lane + 64u] = acc.y;
+	}
+}
+
+void finish_head(uint slot, uint token, uint head, uint query_base) {
+	if (gl_SubgroupID != slot) {
+		return;
+	}
+	const uint lane = gl_SubgroupInvocationID;
+	const bool has_dim0 = lane < params.head_dim;
+	const bool has_dim1 = lane + 64u < params.head_dim;
+	float merged_max = wave_max[slot][0];
+	for (uint w = 1u; w < gl_NumSubgroups; ++w) {
+		merged_max = max(merged_max, wave_max[slot][w]);
+	}
+	float merged_sum = 0.0;
+	float merged0 = 0.0;
+	float merged1 = 0.0;
+	for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+		const float factor = exp(wave_max[slot][w] - merged_max);
+		merged_sum += wave_sum[slot][w] * factor;
+		if (has_dim0) {
+			merged0 += wave_acc[slot][w][lane] * factor;
+		}
+		if (has_dim1) {
+			merged1 += wave_acc[slot][w][lane + 64u] * factor;
+		}
+	}
+	float gate_scale = 1.0;
+	if (params.has_gate != 0u) {
+		gate_scale = 1.0 / (1.0 + exp(-gate[token * params.n_head + head]));
+	}
+	const float inv_sum = gate_scale / merged_sum;
+	if (has_dim0) {
+		out_value[query_base + lane] = merged0 * inv_sum;
+	}
+	if (has_dim1) {
+		out_value[query_base + lane + 64u] = merged1 * inv_sum;
+	}
+}
+
+void decode_pair(uint token, uint head, uint query_base, uint kv_dim, uint cache_head,
+                 uint key_begin, uint key_end) {
+	const uint wave = gl_SubgroupID;
+	const uint lane = gl_SubgroupInvocationID;
+	const bool has_dim0 = lane < params.head_dim;
+	const bool has_dim1 = lane + 64u < params.head_dim;
+	const uint next_query = query_base + params.head_dim;
+	vec2 q0 = vec2(0.0);
+	vec2 q1 = vec2(0.0);
+	if (has_dim0) {
+		q0 = vec2(q[query_base + lane], q[next_query + lane]);
+	}
+	if (has_dim1) {
+		q1 = vec2(q[query_base + lane + 64u], q[next_query + lane + 64u]);
+	}
+	vec2 running_max = vec2(-uintBitsToFloat(0x7f800000u));
+	vec2 running_sum = vec2(0.0);
+	vec2 acc0 = vec2(0.0);
+	vec2 acc1 = vec2(0.0);
+
+	for (uint key = key_begin; key < key_end; key += 2u) {
+		const uint tile_key = lane >> 5u;
+		const uint chunk = lane & 31u;
+		if (key + tile_key < key_end && 4u * chunk < params.head_dim) {
+			const uint base = (key + tile_key) * kv_dim + cache_head + 4u * chunk;
+			if (params.kv_cache_f16 != 0u) {
+				const uvec2 k = k_cache_vec2[base >> 2u];
+				const uvec2 v = v_cache_vec2[base >> 2u];
+				key_tile[wave][tile_key][chunk] = vec4(unpackHalf2x16(k.x), unpackHalf2x16(k.y));
+				value_tile[wave][tile_key][chunk] = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+			} else {
+				key_tile[wave][tile_key][chunk] = uintBitsToFloat(k_cache_vec4[base >> 2u]);
+				value_tile[wave][tile_key][chunk] = uintBitsToFloat(v_cache_vec4[base >> 2u]);
+			}
+		}
+		subgroupBarrier();
+
+		const uint tile_size = min(2u, key_end - key);
+		for (uint row = 0u; row < tile_size; ++row) {
+			vec2 partial = vec2(0.0);
+			if (has_dim0) {
+				partial += q0 * key_tile[wave][row][lane >> 2u][lane & 3u];
+			}
+			if (has_dim1) {
+				partial += q1 * key_tile[wave][row][(lane + 64u) >> 2u][lane & 3u];
+			}
+			const vec2 score = vec2(subgroupAdd(partial.x), subgroupAdd(partial.y)) * params.scale;
+			const vec2 new_max = max(running_max, score);
+			const vec2 correction = exp(running_max - new_max);
+			const vec2 weight = exp(score - new_max);
+			running_sum = running_sum * correction + weight;
+			if (has_dim0) {
+				acc0 = acc0 * correction + weight * value_tile[wave][row][lane >> 2u][lane & 3u];
+			}
+			if (has_dim1) {
+				acc1 = acc1 * correction + weight * value_tile[wave][row][(lane + 64u) >> 2u][lane & 3u];
+			}
+			running_max = new_max;
+		}
+		subgroupBarrier();
+	}
+
+	store_slice(0u, vec2(running_max.x, running_sum.x), vec2(acc0.x, acc1.x));
+	store_slice(1u, vec2(running_max.y, running_sum.y), vec2(acc0.y, acc1.y));
+	barrier();
+	finish_head(0u, token, head, query_base);
+	finish_head(1u, token, head + 1u, next_query);
 }
 
 void main() {
@@ -110,6 +243,17 @@ void main() {
 	const uint slice = (key_count + gl_NumSubgroups - 1u) / gl_NumSubgroups;
 	const uint key_begin = first_key + min(wave * slice, key_count);
 	const uint key_end = first_key + min((wave + 1u) * slice, key_count);
+
+	if (key_count >= 256u && params.head_dim <= 128u && params.head_dim % 4u == 0u) {
+		const uint first_head = (kv_head * params.n_head + params.n_head_kv - 1u) / params.n_head_kv;
+		if ((head - first_head) % 2u != 0u) {
+			return;
+		}
+		if (head + 1u < params.n_head && (head + 1u) * params.n_head_kv / params.n_head == kv_head) {
+			decode_pair(token, head, query_base, kv_dim, cache_head, key_begin, key_end);
+			return;
+		}
+	}
 
 	const bool has_dim0 = lane < params.head_dim;
 	const bool has_dim1 = lane + 64u < params.head_dim;
@@ -151,52 +295,7 @@ void main() {
 		running_max = new_max;
 	}
 
-	if (gl_SubgroupInvocationID == 0u) {
-		wave_max[wave] = running_max;
-		wave_sum[wave] = running_sum;
-	}
-	if (has_dim0) {
-		wave_acc[wave][lane] = acc0;
-	}
-	if (has_dim1) {
-		wave_acc[wave][lane + 64u] = acc1;
-	}
+	store_slice(0u, vec2(running_max, running_sum), vec2(acc0, acc1));
 	barrier();
-
-	// One wave finishes the merge and writes the head, so the other waves do not
-	// repeat the exponentials.
-	if (wave != 0u) {
-		return;
-	}
-	const uint waves = gl_NumSubgroups;
-	float merged_max = wave_max[0];
-	for (uint w = 1u; w < waves; ++w) {
-		merged_max = max(merged_max, wave_max[w]);
-	}
-	float merged_sum = 0.0;
-	float merged0 = 0.0;
-	float merged1 = 0.0;
-	for (uint w = 0u; w < waves; ++w) {
-		const float factor = exp(wave_max[w] - merged_max);
-		merged_sum += wave_sum[w] * factor;
-		if (has_dim0) {
-			merged0 += wave_acc[w][lane] * factor;
-		}
-		if (has_dim1) {
-			merged1 += wave_acc[w][lane + 64u] * factor;
-		}
-	}
-
-	float gate_scale = 1.0;
-	if (params.has_gate != 0u) {
-		gate_scale = 1.0 / (1.0 + exp(-gate[token * params.n_head + head]));
-	}
-	const float inv_sum = gate_scale / merged_sum;
-	const uint out_base = query_base;
-	if (has_dim0) {
-		out_value[out_base + lane] = merged0 * inv_sum;
-	}
-	if (has_dim1) {
-		out_value[out_base + lane + 64u] = merged1 * inv_sum;
-	}
+	finish_head(0u, token, head, query_base);
 }
