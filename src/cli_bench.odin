@@ -158,7 +158,10 @@ perplexity_eval :: proc(
 // timed reps see the GPU's warm clocks. `VRAM Δ` is the device memory the model
 // load adds, read from the amdgpu counter in sysfs when it exists.
 command_bench :: proc(args: []string) {
-	options := options_parse(args, []string{"pp", "tg", "threads", "reps", "device", "profile", "profile-vk"})
+	options := options_parse(
+		args,
+		[]string{"pp", "tg", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window"},
+	)
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -169,12 +172,19 @@ command_bench :: proc(args: []string) {
 	device := option_device(&options)
 	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
 	profile := option_flag(&options, "profile-vk")
+	metrics := metrics_options(&options, profile)
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
 	}
 
 	vram_before, vram_known := vram_used_bytes()
-	session, opened := open_session(path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile)
+	cache_before, cache_at_capture: Maybe(u64)
+	capture: Run_Metrics
+	defer metrics_cleanup(&capture)
+	session, opened := open_session(
+		path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile,
+		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
+	)
 	if !opened {
 		os.exit(1)
 	}
@@ -243,12 +253,20 @@ command_bench :: proc(args: []string) {
 			ttfts[rep],
 		)
 	}
-	if profile && session_device_name(session) == "vk" {
-		// The per-op profile comes from the step path, which records timestamps.
-		session_profile_set(session, true)
-		bench_pass(session, prompt, gen_tokens, nil, nil)
-		session_profile_set(session, false)
-		session_print_profile(session)
+	if metrics.enabled {
+		if metrics.json_path != "" {
+			cache_at_capture = metrics_page_cache(session.file)
+		}
+		metrics_attach(&capture, session, metrics)
+		if profile && session_on_gpu(session) {
+			session_profile_set(session, true)
+			bench_pass(session, prompt, gen_tokens, nil, nil)
+			session_print_profile(session)
+		} else {
+			bench_pass(session, prompt, gen_tokens, &chain, chain_out)
+		}
+		metrics_finish(session, "bench", prompt_tokens, cache_before, cache_at_capture,
+			Benchmark_Rates{pp_rates, tg_rates, ttfts})
 	}
 
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
@@ -300,15 +318,7 @@ bench_pass :: proc(
 	session_reset(session)
 
 	started := time.tick_now()
-	position := 0
-	logits: []f32
-	chunk := session_prefill_chunk(session)
-	for position < len(prompt) {
-		taken := min(chunk, len(prompt) - position)
-		last := position + taken == len(prompt)
-		logits = session_forward_tokens(session, prompt[position:position + taken], position, last)
-		position += taken
-	}
+	logits := prefill_tokens(session, prompt, 0)
 	pp_seconds = seconds_since(started)
 	token := argmax_token(logits)
 	// The first output token now exists, so this is the request's TTFT.
@@ -317,10 +327,20 @@ bench_pass :: proc(
 	session_reset(session)
 	tg_started := time.tick_now()
 	if chain != nil && chain.ready && gen_tokens > 0 {
-		greedy_chain_run(chain, session, token, 0, chain_out[:gen_tokens])
+		if session.metrics == nil {
+			greedy_chain_run(chain, session, token, 0, chain_out[:gen_tokens])
+		} else {
+			for position := 0; position < gen_tokens; position += chain.steps {
+				steps := min(chain.steps, gen_tokens-position)
+				greedy_chain_run(chain, session, token, position, chain_out[position:][:steps])
+				token = chain_out[position+steps-1]
+			}
+		}
 	} else {
-		for position = 0; position < gen_tokens; position += 1 {
+		for position := 0; position < gen_tokens; position += 1 {
+			step := metrics_step_begin(session, .Decode)
 			token = session_greedy_token(session, token, position)
+			metrics_step_end(session, .Decode, step, position, 1)
 		}
 	}
 	tg_seconds = seconds_since(tg_started)

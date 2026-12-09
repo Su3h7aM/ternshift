@@ -65,11 +65,25 @@ fi'''
 
 [tasks.build-debug]
 description = "Build a debug executable"
-run = "mkdir -p build && odin build src -out:build/ternshift-debug -debug -o:none"
+run = '''set -eu
+mkdir -p build
+commit=$(git rev-parse HEAD 2>/dev/null || :)
+dirty=false
+if [ -n "$commit" ] && [ -n "$(git status --porcelain)" ]; then dirty=true; fi
+odin build src -out:build/ternshift-debug -debug -o:none \
+  "-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=$dirty" \
+  "-define:TERNSHIFT_BUILD_FLAGS=-debug -o:none"'''
 
 [tasks.build-release]
 description = "Build an optimized executable"
-run = "mkdir -p build && odin build src -out:build/ternshift -o:speed -microarch:native -no-bounds-check"
+run = '''set -eu
+mkdir -p build
+commit=$(git rev-parse HEAD 2>/dev/null || :)
+dirty=false
+if [ -n "$commit" ] && [ -n "$(git status --porcelain)" ]; then dirty=true; fi
+odin build src -out:build/ternshift -o:speed -microarch:native -no-bounds-check \
+  "-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=$dirty" \
+  "-define:TERNSHIFT_BUILD_FLAGS=-o:speed -microarch:native -no-bounds-check"'''
 
 [tasks.baselines]
 description = "Regenerate the llama.cpp reference fixtures the quality tests read (args: all|lfm3|qwen)"

@@ -2308,12 +2308,14 @@ lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Com
 		return {}, .Submit_Failed
 	}
 	ex.recording_slot = use_slot
+	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot])
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
 }
 
 // lfm3_vk_submit_async ends one submission slot and queues it behind its fence.
 @(private)
 lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
+	vk.metrics_cmd_end(&ex.ctx, ex.command_buffers[slot])
 	result := vulkan.EndCommandBuffer(ex.command_buffers[slot])
 	if ex.recording_slot == slot {
 		ex.recording_slot = -1
@@ -2329,7 +2331,7 @@ lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error 
 		pCommandBuffers    = &submitted,
 	}
 	submit_start := time.tick_now()
-	result = vulkan.QueueSubmit(ex.ctx.queue, 1, &submit_info, ex.fences[slot])
+	result = vk.queue_submit(&ex.ctx, ex.ctx.queue, &submit_info, ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
@@ -2345,6 +2347,7 @@ lfm3_vk_wait :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
 		ex.submission_failed = true
 		return .Submit_Failed
 	}
+	vk.metrics_cmd_retire(&ex.ctx, ex.command_buffers[slot])
 	result := vulkan.ResetFences(ex.ctx.device, 1, &ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {

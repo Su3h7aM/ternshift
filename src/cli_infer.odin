@@ -227,6 +227,9 @@ command_run :: proc(args: []string) {
 			"device",
 			"profile",
 			"profile-vk",
+			"metrics",
+			"metrics-json",
+			"metrics-window",
 			"chat",
 			"system",
 		},
@@ -249,6 +252,7 @@ command_run :: proc(args: []string) {
 	device := option_device(&options)
 	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
+	metrics := metrics_options(&options, profile)
 	if max_tokens < 0 {
 		fail("--max-tokens must not be negative")
 	}
@@ -265,7 +269,13 @@ command_run :: proc(args: []string) {
 		seed           = option_u64(&options, "seed", 1),
 	}
 
-	session, opened := open_session(path, ctx, threads, device, exec_profile, profile)
+	cache_before, cache_at_capture: Maybe(u64)
+	capture: Run_Metrics
+	defer metrics_cleanup(&capture)
+	session, opened := open_session(
+		path, ctx, threads, device, exec_profile, profile,
+		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
+	)
 	if !opened {
 		os.exit(1)
 	}
@@ -316,6 +326,10 @@ command_run :: proc(args: []string) {
 	}
 	defer model.sampler_destroy(&sampler)
 
+	if metrics.json_path != "" {
+		cache_at_capture = metrics_page_cache(session.file)
+	}
+	metrics_attach(&capture, session, metrics)
 	started := time.tick_now()
 	logits := prefill_tokens(session, prompt_ids, 0)
 	prefill_done := time.tick_now()
@@ -379,9 +393,13 @@ command_run :: proc(args: []string) {
 			pending = queue[queue_head]
 			queue_head += 1
 		} else if device_greedy {
+			step := metrics_step_begin(session, .Decode)
 			pending = session_greedy_token(session, next, position)
+			metrics_step_end(session, .Decode, step, position, 1)
 		} else {
+			step := metrics_step_begin(session, .Decode)
 			logits = session_forward_token(session, next, position)
+			metrics_step_end(session, .Decode, step, position, 1)
 		}
 		position += 1
 		// A long generation must not accumulate temp allocations from any helper
@@ -394,6 +412,7 @@ command_run :: proc(args: []string) {
 	if profile {
 		session_print_profile(session)
 	}
+	metrics_finish(session, "run", len(prompt_ids), cache_before, cache_at_capture)
 	report_stats(
 		fmt.tprintf("run [%s]", session_device_name(session)),
 		len(prompt_ids),
@@ -475,6 +494,7 @@ greedy_chain_close :: proc(chain: ^Greedy_Chain, session: ^Session) {
 @(private)
 greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, position: int, out: []i32) -> int {
 	engine := session.engine.(^Lfm3_Vk_Engine)
+	step := metrics_step_begin(session, .Decode)
 	generated, err := model.lfm3_vk_forward_greedy_chain(
 		&engine.exec,
 		&chain.chain,
@@ -487,6 +507,7 @@ greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, po
 	if generated != len(out) {
 		fail(fmt.tprintf("chained decode produced %d of %d tokens", generated, len(out)))
 	}
+	metrics_step_end(session, .Decode, step, position, generated)
 	return generated
 }
 
@@ -502,7 +523,9 @@ prefill_tokens :: proc(session: ^Session, tokens: []i32, start_pos: int) -> (log
 	for position < start_pos + len(tokens) {
 		taken := min(chunk, start_pos + len(tokens) - position)
 		last := position + taken == start_pos + len(tokens)
+		step := metrics_step_begin(session, .Prefill)
 		logits = session_forward_tokens(session, tokens[position - start_pos:][:taken], position, last)
+		metrics_step_end(session, .Prefill, step, position, taken)
 		position += taken
 	}
 	return logits

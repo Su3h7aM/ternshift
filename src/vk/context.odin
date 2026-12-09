@@ -93,6 +93,10 @@ Compute_Context :: struct {
 	descriptor_pool:             vulkan.DescriptorPool,
 	memory_properties:           vulkan.PhysicalDeviceMemoryProperties,
 	timestamp_period_ns:         f32,
+	compute_timestamp_bits:      u32,
+	transfer_timestamp_bits:     u32,
+	calibrated_timestamp:        vulkan.ProcGetCalibratedTimestampsKHR,
+	metrics:                     ^Metrics,
 	api_version:                 u32,
 	caps:                        Device_Caps,
 	last_result:                 vulkan.Result,
@@ -203,6 +207,9 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		}
 		if ctx.command_pool != 0 {
 			vulkan.DestroyCommandPool(ctx.device, ctx.command_pool, nil)
+		}
+		if ctx.metrics != nil {
+			metrics_destroy(ctx, ctx.metrics)
 		}
 		save_pipeline_cache(ctx)
 		if ctx.pipeline_cache != 0 {
@@ -351,7 +358,8 @@ Device_Choice :: struct {
 	compute_family:         u32,
 	transfer_family:        u32,
 	has_dedicated_transfer: bool,
-	timestamp_supported:    bool,
+	compute_timestamp_bits: u32,
+	transfer_timestamp_bits: u32,
 }
 
 // Picks the best physical device: a discrete GPU with a timestamp-capable
@@ -402,6 +410,7 @@ device_candidate :: proc(
 	compute_score := -1
 	transfer_family := ~u32(0)
 	has_transfer_only := false
+	compute_timestamp_bits, transfer_timestamp_bits: u32
 	for index in 0 ..< family_count {
 		family := families[index]
 		if family.queueCount == 0 {
@@ -416,11 +425,13 @@ device_candidate :: proc(
 			if family_score > compute_score {
 				compute_score = family_score
 				compute_family = index
+				compute_timestamp_bits = family.timestampValidBits
 			}
 		}
 		if .TRANSFER in flags && !has_transfer_only && .GRAPHICS not_in flags && .COMPUTE not_in flags {
 			has_transfer_only = true
 			transfer_family = index
+			transfer_timestamp_bits = family.timestampValidBits
 		}
 	}
 	if compute_score < 0 {
@@ -437,7 +448,8 @@ device_candidate :: proc(
 		compute_family         = compute_family,
 		transfer_family        = has_transfer_only ? transfer_family : compute_family,
 		has_dedicated_transfer = has_transfer_only,
-		timestamp_supported    = compute_score == 3,
+		compute_timestamp_bits = compute_timestamp_bits,
+		transfer_timestamp_bits = transfer_timestamp_bits,
 	}
 	return choice, score, true
 }
@@ -489,7 +501,9 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.max_storage_buffer_range = properties.limits.maxStorageBufferRange
 	ctx.caps.min_storage_buffer_offset_alignment = u64(properties.limits.minStorageBufferOffsetAlignment)
 	ctx.timestamp_period_ns = properties.limits.timestampPeriod
-	ctx.caps.timestamp_supported = choice.timestamp_supported
+	ctx.compute_timestamp_bits = choice.compute_timestamp_bits
+	ctx.transfer_timestamp_bits = choice.transfer_timestamp_bits
+	ctx.caps.timestamp_supported = choice.compute_timestamp_bits > 0
 	ctx.caps.subgroup_size = subgroup_properties.subgroupSize
 	ctx.caps.subgroup_supported_operations = subgroup_properties.supportedOperations
 	ctx.caps.integer_dot_product_4x8_signed_accelerated =
@@ -559,10 +573,21 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		queue_count += 1
 	}
 
-	extension_names: [2]cstring
+	extension_names: [3]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
+		extension_count += 1
+	}
+	calibrated_extension: cstring
+	switch {
+	case device_extension_supported(ctx.physical_device, vulkan.KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME):
+		calibrated_extension = vulkan.KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME
+	case device_extension_supported(ctx.physical_device, vulkan.EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME):
+		calibrated_extension = vulkan.EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME
+	}
+	if calibrated_extension != nil {
+		extension_names[extension_count] = calibrated_extension
 		extension_count += 1
 	}
 
@@ -613,6 +638,12 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		return .Device_Create_Failed
 	}
 	vulkan.load_proc_addresses_device(ctx.device)
+	switch calibrated_extension {
+	case vulkan.KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME:
+		ctx.calibrated_timestamp = vulkan.GetCalibratedTimestampsKHR
+	case vulkan.EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME:
+		ctx.calibrated_timestamp = vulkan.GetCalibratedTimestampsEXT
+	}
 
 	vulkan.GetDeviceQueue(ctx.device, choice.compute_family, 0, &ctx.queue)
 	if choice.has_dedicated_transfer {

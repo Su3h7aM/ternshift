@@ -76,6 +76,7 @@ usage:
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--chat [--system <text>]]
+      [--metrics] [--metrics-json <path>] [--metrics-window 1000]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--threads N] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk]
@@ -84,7 +85,7 @@ usage:
       [--accuracy exact|fast] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--device auto] [--profile performance] [--accuracy exact|fast]
-      [--profile-vk]
+      [--profile-vk] [--metrics] [--metrics-json <path>] [--metrics-window 1000]
   ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
       [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
       [--profile balanced] [--json]
@@ -112,6 +113,9 @@ options:
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
+  --metrics reports per-phase inference and GPU responsiveness metrics.
+  --metrics-json <path> also writes per-step measurements and a Perfetto timeline.
+  --metrics-window N sets the target tokens per throughput window (default 1000).
   quant-bench needs no model file: it synthesizes every weight format in
       memory and prints a per-device table plus a quant recipe for this
       machine. --json emits the same measurements as JSON.
@@ -132,7 +136,7 @@ MAX_THREADS :: 1024
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat"}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics"}
 
 // ACCURACY_OPTION is the process-wide accuracy switch. It selects engine
 // behaviour rather than a command argument, so `options_parse` accepts it for
