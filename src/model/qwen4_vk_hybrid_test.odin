@@ -2123,3 +2123,263 @@ test_qwen4_vk_hybrid_moe_parity_wide_route :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, most_gpu > QWEN4_VK_HYBRID_BATCH_SLOTS, "the second batch group must have run on the GPU")
 }
+
+// --- batched routed experts -------------------------------------------------
+
+@(test)
+test_qwen4_vk_hybrid_batched_format_selects_supported_dtypes :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .IQ4_XS, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ4_XS)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.Q4_K)
+	// Mixed gate/up, a non-Q5_K down, a Q5_K gate or a partial superblock all
+	// keep the per-expert path.
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q6_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q5_K, .Q5_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.F32, .F32, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 2048, 384), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 0, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batched_plan_groups_by_chunk :: proc(t: ^testing.T) {
+	// Three slabs per chunk; selections 1 and 6 missed to the CPU.
+	slab_indices := []int{7, -1, 1, 4, 2, 8, -1, 0}
+	gpu_slots := []int{0, -1, 1, 2, 3, 4, -1, 5}
+	stride := u64(4096)
+	up := u64(1024)
+	down := u64(2048)
+	entries: [8]Qwen4_Vk_Hybrid_Batched_Entry
+	groups: [8]Qwen4_Vk_Hybrid_Batched_Group
+	entry_count, group_count, ok := qwen4_vk_hybrid_batched_plan(slab_indices, gpu_slots, 3, stride, up, down, entries[:], groups[:])
+	if !testing.expect(t, ok, "plan must succeed") {
+		return
+	}
+	testing.expect_value(t, entry_count, 6)
+	if !testing.expect_value(t, group_count, 3) {
+		return
+	}
+	// One dispatch per chunk, chunks ascending, selection order inside a chunk.
+	testing.expect_value(t, groups[0], Qwen4_Vk_Hybrid_Batched_Group{chunk = 0, first = 0, count = 3})
+	testing.expect_value(t, groups[1], Qwen4_Vk_Hybrid_Batched_Group{chunk = 1, first = 3, count = 1})
+	testing.expect_value(t, groups[2], Qwen4_Vk_Hybrid_Batched_Group{chunk = 2, first = 4, count = 2})
+	want_slabs := [6]int{1, 2, 0, 4, 7, 8}
+	want_slots := [6]u32{1, 3, 5, 2, 0, 4}
+	for index in 0 ..< 6 {
+		base := u64(want_slabs[index]%3)*stride
+		want := Qwen4_Vk_Hybrid_Batched_Entry {
+			gate = u32(base/16),
+			up   = u32((base+up)/16),
+			down = u32((base+down)/16),
+			slot = want_slots[index],
+		}
+		testing.expectf(t, entries[index] == want, "entry %d: got %v want %v", index, entries[index], want)
+	}
+
+	// Every selection missed: nothing to dispatch.
+	misses := []int{-1, -1}
+	entry_count, group_count, ok = qwen4_vk_hybrid_batched_plan(misses, misses, 3, stride, up, down, entries[:], groups[:])
+	testing.expect(t, ok && entry_count == 0 && group_count == 0, "an all-miss block plans no dispatch")
+
+	// All hits in one chunk collapse to a single dispatch per phase.
+	one_chunk := []int{2, 0, 1}
+	one_slots := []int{0, 1, 2}
+	entry_count, group_count, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride, up, down, entries[:], groups[:])
+	testing.expect(t, ok && entry_count == 3 && group_count == 1, "one chunk must be one group")
+
+	// Offsets the shaders address in 16-byte units must be 16-byte aligned.
+	_, _, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride+8, up, down, entries[:], groups[:])
+	testing.expect(t, !ok, "a misaligned slab stride must be rejected")
+	// The table must hold every hit.
+	_, _, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride, up, down, entries[:2], groups[:])
+	testing.expect(t, !ok, "a short table must be rejected")
+}
+
+@(test)
+test_qwen4_vk_hybrid_batched_lane_plan_matches_per_expert :: proc(t: ^testing.T) {
+	// The batched shaders reuse the per-expert lane split and rows per
+	// workgroup, so each row folds in the same order on both paths. At the
+	// observed shape that is 128 workgroups per expert in x for both phases.
+	for kernel in ([]Qwen4_Vk_Hybrid_Gemv{.IQ4_XS, .Q4_K}) {
+		params, plan, ok := qwen4_vk_hybrid_gemv_plan(kernel, 512, 2048, 0)
+		testing.expect(t, ok, "gate/up must plan")
+		testing.expect_value(t, params.lanes_per_row_log2, u32(6))
+		batched, err := vk.gemv_plan_make(512, plan.rows_per_workgroup, 7, QWEN4_VK_HYBRID_GEMV_UNBOUNDED_GRID)
+		testing.expect_value(t, err, vk.Gemv_Plan_Error.None)
+		testing.expect_value(t, batched.groups, [3]u32{128, 7, 1})
+	}
+	params, plan, ok := qwen4_vk_hybrid_gemv_plan(.Q5_K, 2048, 512, 0)
+	testing.expect(t, ok, "down must plan")
+	testing.expect_value(t, params.lanes_per_row_log2, u32(4))
+	batched, err := vk.gemv_plan_make(2048, plan.rows_per_workgroup, 7, QWEN4_VK_HYBRID_GEMV_UNBOUNDED_GRID)
+	testing.expect_value(t, err, vk.Gemv_Plan_Error.None)
+	testing.expect_value(t, batched.groups, [3]u32{128, 7, 1})
+}
+
+// qwen4_vk_hybrid_fixture_random_expert creates a rank 3 routed-expert tensor
+// of random quantized bytes whose superblock scales are patched to small finite
+// f16 values. The batched-vs-per-expert parity test needs valid blocks, not a
+// faithful encoding of known values.
+@(private)
+qwen4_vk_hybrid_fixture_random_expert :: proc(
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	rng: ^Qwen4_Vk_Hybrid_Rng,
+	rows, cols, per_expert_rows, experts: int,
+	dtype: tensor.DType,
+) -> Tensor_View {
+	row_bytes := tensor.dtype_byte_size(dtype, cols)
+	payload := make([]u8, rows*row_bytes)
+	for &value in payload {
+		value = u8(qwen4_vk_hybrid_rand(rng, 0, 256))
+	}
+	block_bytes := 0
+	d := f32(0)
+	dmin := f32(0)
+	#partial switch dtype {
+	case .IQ4_XS:
+		block_bytes = size_of(quant.Block_IQ4_XS)
+		d = 1.0e-4
+	case .Q4_K:
+		block_bytes = size_of(quant.Block_Q4_K)
+		d, dmin = 1.0e-3, 5.0e-4
+	case .Q5_K:
+		block_bytes = size_of(quant.Block_Q5_K)
+		d, dmin = 5.0e-4, 2.5e-4
+	case:
+		panic("random expert fixture supports IQ4_XS, Q4_K and Q5_K only")
+	}
+	words := slice.reinterpret([]u16, payload)
+	for block := 0; block*block_bytes < len(payload); block += 1 {
+		base := block*block_bytes/2
+		jitter := qwen4_vk_hybrid_rand(rng, 0.5, 1.5)
+		words[base] = quant.f32_to_f16(d*jitter)
+		if dmin != 0 {
+			words[base+1] = quant.f32_to_f16(dmin*jitter)
+		}
+	}
+	append(&fx.payloads, payload)
+	info := new(gguf.Tensor)
+	info.dims = [gguf.MAX_TENSOR_DIMS]u64{u64(cols), u64(per_expert_rows), u64(experts), 0}
+	info.n_dims = 3
+	info.type = qwen4_vk_hybrid_ggml_type(dtype)
+	info.nbytes = u64(len(payload))
+	append(&fx.infos, info)
+	return Tensor_View {
+		info = info,
+		data = payload,
+		dtype = dtype,
+		rows = rows,
+		cols = cols,
+	}
+}
+
+// qwen4_vk_hybrid_batched_parity runs every block of a fixture whose routed
+// experts are `gate_dtype` gate/up and Q5_K down through the per-expert GEMV
+// path and then the batched shaders, with every routed expert resident, and
+// requires the two outputs to agree.
+@(private)
+qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) {
+	shape := QWEN4_VK_HYBRID_QUANTIZED
+	shape.experts = 8
+	shape.top_k = 4
+	shape.ff = 512
+	shape.shared_ff = 256
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, shape, .Q4_K, .Q8_0), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	for &block, block_index in fx.weights.blocks {
+		rng := Qwen4_Vk_Hybrid_Rng{state = 0xBA7C_4ED0+u64(block_index)*0x100}
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+	}
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	all_experts := fx.cfg.trunk_block_count*shape.experts
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect(t, executor.batched_experts, "batched experts must be enabled for IQ4_XS/Q4_K + Q5_K") {
+		return
+	}
+	for layer in executor.layers {
+		testing.expect(t, layer.routed_batch != .None, "every block must pick a batched format")
+	}
+
+	width := shape.width
+	input := make([]f32, width)
+	defer delete(input)
+	want := make([]f32, width)
+	defer delete(want)
+	got := make([]f32, width)
+	defer delete(got)
+	for step in 0 ..< 4 {
+		qwen4_vk_hybrid_test_input(input, u64(step))
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			// Warm until every routed expert of this input is resident, so both
+			// runs below see the same placement.
+			executor.batched_experts = false
+			for _ in 0 ..< 4 {
+				if err := qwen4_vk_hybrid_moe_forward(&executor, layer, u64(step), input, want, &fx.scratch, &fx.pool); err != .None {
+					testing.expectf(t, false, "warm forward: %s", qwen4_vk_hybrid_error_string(err))
+					return
+				}
+				if executor.counters.last_cpu_experts == 0 {
+					break
+				}
+			}
+			if !testing.expect_value(t, executor.counters.last_cpu_experts, 0) {
+				return
+			}
+
+			before := executor.counters
+			if err := qwen4_vk_hybrid_moe_forward(&executor, layer, u64(step), input, want, &fx.scratch, &fx.pool); err != .None {
+				testing.expectf(t, false, "per-expert forward: %s", qwen4_vk_hybrid_error_string(err))
+				return
+			}
+			per_expert_dispatches := executor.counters.expert_dispatches-before.expert_dispatches
+
+			executor.batched_experts = true
+			before = executor.counters
+			if err := qwen4_vk_hybrid_moe_forward(&executor, layer, u64(step), input, got, &fx.scratch, &fx.pool); err != .None {
+				testing.expectf(t, false, "batched forward: %s", qwen4_vk_hybrid_error_string(err))
+				return
+			}
+			testing.expect_value(t, executor.counters.last_cpu_experts, 0)
+			testing.expect_value(t, executor.counters.batched_blocks-before.batched_blocks, u64(1))
+			batched_dispatches := executor.counters.expert_dispatches-before.expert_dispatches
+			// Per-expert: 3 per routed expert + 1 SwiGLU + 5 shared. Batched: 2 per
+			// slab chunk + 5 shared, and every test slab shares one chunk.
+			testing.expect_value(t, per_expert_dispatches, u64(3*shape.top_k+1+5))
+			testing.expect_value(t, batched_dispatches, u64(2+5))
+
+			scale: f32 = 1
+			for value in want {
+				scale = max(scale, math.abs(value))
+			}
+			worst := qwen4_vk_hybrid_max_error(got, want)
+			testing.expectf(
+				t,
+				worst <= 1.0e-5*scale,
+				"%v layer %d step %d: batched vs per-expert max abs error %g (scale %g)",
+				gate_dtype,
+				layer,
+				step,
+				worst,
+				scale,
+			)
+		}
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batched_parity_iq4_xs :: proc(t: ^testing.T) {
+	qwen4_vk_hybrid_batched_parity(t, .IQ4_XS)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batched_parity_q4_k :: proc(t: ^testing.T) {
+	qwen4_vk_hybrid_batched_parity(t, .Q4_K)
+}

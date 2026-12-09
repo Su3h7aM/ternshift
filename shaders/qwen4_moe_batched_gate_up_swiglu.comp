@@ -1,0 +1,258 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Batched routed-expert gate + up + SwiGLU for Wave64 GCN (Polaris10).
+//
+// One dispatch covers every slab-resident routed expert of one slab chunk:
+// `gl_WorkGroupID.y` picks an entry of the expert table, whose 16-byte-unit
+// offsets locate that expert's gate and up matrices inside the bound chunk
+// buffer, and whose slot selects where its SwiGLU row lands:
+//
+//   swiglu[slot * out_stride + row] = silu(gate[row] . x) * (up[row] . x)
+//
+// A lane keeps one 32-element slice of `x` in registers and folds it into four
+// gate rows and the same four up rows, so the activation is read once for
+// both projections. Per row the arithmetic (decode, fold order and the
+// subgroup reduction) is the one `gemv_iq4_xs.comp` / `gemv_q4_k.comp` run,
+// and the activation matches `lfm3_swiglu.comp`, so the fused result equals
+// the per-expert gate, up and SwiGLU dispatches.
+//
+// `format` selects the block layout and is uniform for a dispatch:
+//   0: IQ4_XS (136-byte blocks, addressed as uvec2)
+//   1: Q4_K   (144-byte blocks, addressed as uvec4)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights2 {
+	uvec2 vectors[];
+} weights2;
+
+// The same chunk buffer, seen in 16-byte vectors.
+layout(std430, binding = 0) readonly buffer Weights4 {
+	uvec4 vectors[];
+} weights4;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+// x = gate offset, y = up offset, z = down offset (16-byte units inside the
+// chunk), w = output slot.
+layout(std430, binding = 2) readonly buffer Table {
+	uvec4 entries[];
+} table;
+
+layout(std430, binding = 3) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint table_base;
+	uint out_stride;
+	uint lanes_per_row_log2;
+	uint format;
+} params;
+
+#define ROWS_PER_LANE 4
+#define FORMAT_IQ4_XS 0u
+#define FORMAT_Q4_K 1u
+#define Q4K_BLOCK_VECTORS 9u
+
+const float KVALUES_IQ4NL[16] = float[16](
+	-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+	1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+shared float iq4_lookup_table[16];
+
+vec4 lookup_low(uint packed) {
+	return vec4(
+		iq4_lookup_table[packed & 0x0fu],
+		iq4_lookup_table[(packed >> 8u) & 0x0fu],
+		iq4_lookup_table[(packed >> 16u) & 0x0fu],
+		iq4_lookup_table[(packed >> 24u) & 0x0fu]);
+}
+
+vec4 lookup_high(uint packed) {
+	return vec4(
+		iq4_lookup_table[(packed >> 4u) & 0x0fu],
+		iq4_lookup_table[(packed >> 12u) & 0x0fu],
+		iq4_lookup_table[(packed >> 20u) & 0x0fu],
+		iq4_lookup_table[(packed >> 28u) & 0x0fu]);
+}
+
+float dot_iq4_pair(uint packed, vec4 x_low, vec4 x_high) {
+	return dot(lookup_low(packed), x_low) + dot(lookup_high(packed), x_high);
+}
+
+// One IQ4_XS row slice: `block_base` is the row's block index in uvec2 units.
+float iq4_row(uint block_base, uint sub_block, vec4 x[8], float accumulator) {
+	uvec2 header = weights2.vectors[block_base];
+	float d = unpackHalf2x16(header.x & 0xffffu).x;
+	uint scale_l_shift = (sub_block >> 1u) * 8u + (sub_block & 1u) * 4u;
+	uint scale_l = (header.y >> scale_l_shift) & 0x0fu;
+	uint scale_h = (header.x >> (16u + sub_block * 2u)) & 0x03u;
+	float scale = d * float(int(scale_l | (scale_h << 4u)) - 32);
+
+	uvec2 q0 = weights2.vectors[block_base + 1u + sub_block * 2u];
+	uvec2 q1 = weights2.vectors[block_base + 2u + sub_block * 2u];
+	accumulator = fma(scale, dot_iq4_pair(q0.x, x[0], x[4]), accumulator);
+	accumulator = fma(scale, dot_iq4_pair(q0.y, x[1], x[5]), accumulator);
+	accumulator = fma(scale, dot_iq4_pair(q1.x, x[2], x[6]), accumulator);
+	accumulator = fma(scale, dot_iq4_pair(q1.y, x[3], x[7]), accumulator);
+	return accumulator;
+}
+
+uint scale_pair(uvec3 scales, uint index) {
+	uint word = (index < 4u) ? scales.x : ((index < 8u) ? scales.y : scales.z);
+	return (word >> ((index & 3u) * 8u)) & 0xffffu;
+}
+
+// Scalar fold, low plane then high plane, exactly as gemv_q4_k.comp.
+#define Q4K_DOT(bits, xlow, xhigh, accumulator)                             \
+	{                                                                       \
+		const uint packed = (bits);                                         \
+		const uint low = packed & 0x0f0f0f0fu;                              \
+		const uint high = (packed >> 4u) & 0x0f0f0f0fu;                     \
+		const vec4 w_low = fma(vec4(scale_low),                             \
+			vec4(float(low & 0xffu), float((low >> 8u) & 0xffu),            \
+				float((low >> 16u) & 0xffu), float(low >> 24u)),             \
+			vec4(nbias_low));                                               \
+		const vec4 w_high = fma(vec4(scale_high),                           \
+			vec4(float(high & 0xffu), float((high >> 8u) & 0xffu),           \
+				float((high >> 16u) & 0xffu), float(high >> 24u)),            \
+			vec4(nbias_high));                                              \
+		(accumulator) = fma(w_low.x, (xlow).x, (accumulator));               \
+		(accumulator) = fma(w_low.y, (xlow).y, (accumulator));               \
+		(accumulator) = fma(w_low.z, (xlow).z, (accumulator));               \
+		(accumulator) = fma(w_low.w, (xlow).w, (accumulator));               \
+		(accumulator) = fma(w_high.x, (xhigh).x, (accumulator));             \
+		(accumulator) = fma(w_high.y, (xhigh).y, (accumulator));             \
+		(accumulator) = fma(w_high.z, (xhigh).z, (accumulator));             \
+		(accumulator) = fma(w_high.w, (xhigh).w, (accumulator));             \
+	}
+
+// One Q4_K row slice: `block_vector` is the block's first uvec4.
+float q4k_row(uint block_vector, uint vec_in_block, vec4 x_low[4], vec4 x_high[4], float accumulator) {
+	const uint chunk = vec_in_block >> 1u;
+	const uint base = chunk * 2u;
+	const uvec4 header = weights4.vectors[block_vector];
+	const uvec4 qs = weights4.vectors[block_vector + 1u + vec_in_block];
+	const vec2 dm = unpackHalf2x16(header.x);
+
+	const uint low_pair = scale_pair(header.yzw, (chunk < 2u) ? base : base + 4u);
+	const uint min_pair = scale_pair(header.yzw, base + 4u);
+	uint sc_low;
+	uint sc_high;
+	uint mn_low;
+	uint mn_high;
+	if (chunk < 2u) {
+		sc_low = low_pair & 0x3fu;
+		sc_high = (low_pair >> 8u) & 0x3fu;
+		mn_low = min_pair & 0x3fu;
+		mn_high = (min_pair >> 8u) & 0x3fu;
+	} else {
+		const uint scale_top = scale_pair(header.yzw, base - 4u);
+		const uint min_top = scale_pair(header.yzw, base);
+		sc_low = (low_pair & 0x0fu) | ((scale_top & 0xc0u) >> 2u);
+		sc_high = ((low_pair >> 8u) & 0x0fu) | (((scale_top >> 8u) & 0xc0u) >> 2u);
+		mn_low = ((min_pair >> 4u) & 0x0fu) | ((min_top & 0xc0u) >> 2u);
+		mn_high = (((min_pair >> 8u) >> 4u) & 0x0fu) | (((min_top >> 8u) & 0xc0u) >> 2u);
+	}
+
+	const float scale_low = dm.x * float(sc_low);
+	const float scale_high = dm.x * float(sc_high);
+	const float nbias_low = -(dm.y * float(mn_low));
+	const float nbias_high = -(dm.y * float(mn_high));
+
+	Q4K_DOT(qs.x, x_low[0], x_high[0], accumulator)
+	Q4K_DOT(qs.y, x_low[1], x_high[1], accumulator)
+	Q4K_DOT(qs.z, x_low[2], x_high[2], accumulator)
+	Q4K_DOT(qs.w, x_low[3], x_high[3], accumulator)
+	return accumulator;
+}
+
+void main() {
+	const uint lane = gl_SubgroupInvocationID;
+	if (lane < 16u) {
+		iq4_lookup_table[lane] = KVALUES_IQ4NL[lane];
+	}
+	barrier();
+
+	const uvec4 entry = table.entries[params.table_base + gl_WorkGroupID.y];
+	const uint lanes_per_row = 1u << params.lanes_per_row_log2;
+	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	const uint row_base = wave_row + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint lane_unit = lane & (lanes_per_row - 1u);
+	const uint units_per_row = params.k >> 5u;
+	const uint blocks_per_row = params.k >> 8u;
+
+	uint rows[ROWS_PER_LANE];
+	float gate_acc[ROWS_PER_LANE];
+	float up_acc[ROWS_PER_LANE];
+	[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		rows[r] = min(row_base + r, params.n - 1u) * blocks_per_row;
+		gate_acc[r] = 0.0;
+		up_acc[r] = 0.0;
+	}
+
+	if (params.format == FORMAT_IQ4_XS) {
+		// 16-byte units to uvec2 units.
+		const uint gate_base = entry.x * 2u;
+		const uint up_base = entry.y * 2u;
+		for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+			const uint block = unit >> 3u;
+			const uint sub_block = unit & 7u;
+			const uint x_base = unit * 8u;
+			vec4 x[8];
+			[[unroll]] for (uint c = 0u; c < 8u; ++c) {
+				x[c] = activations.values[x_base + c];
+			}
+			[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+				const uint block_index = (rows[r] + block) * 17u;
+				gate_acc[r] = iq4_row(gate_base + block_index, sub_block, x, gate_acc[r]);
+				up_acc[r] = iq4_row(up_base + block_index, sub_block, x, up_acc[r]);
+			}
+		}
+	} else {
+		for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+			const uint block = unit >> 3u;
+			const uint vec_in_block = unit & 7u;
+			const uint chunk = vec_in_block >> 1u;
+			const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+			vec4 x_low[4];
+			vec4 x_high[4];
+			[[unroll]] for (uint d = 0u; d < 4u; ++d) {
+				x_low[d] = activations.values[xbase + d];
+				x_high[d] = activations.values[xbase + 8u + d];
+			}
+			[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+				const uint block_vector = (rows[r] + block) * Q4K_BLOCK_VECTORS;
+				gate_acc[r] = q4k_row(entry.x + block_vector, vec_in_block, x_low, x_high, gate_acc[r]);
+				up_acc[r] = q4k_row(entry.y + block_vector, vec_in_block, x_low, x_high, up_acc[r]);
+			}
+		}
+	}
+
+	vec4 gate_totals = vec4(0.0) + vec4(gate_acc[0], gate_acc[1], gate_acc[2], gate_acc[3]);
+	vec4 up_totals = vec4(0.0) + vec4(up_acc[0], up_acc[1], up_acc[2], up_acc[3]);
+	[[unroll]] for (uint mask = 1u; mask < 64u; mask <<= 1u) {
+		if (mask < lanes_per_row) {
+			gate_totals += subgroupShuffleXor(gate_totals, mask);
+			up_totals += subgroupShuffleXor(up_totals, mask);
+		}
+	}
+
+	if (lane_unit == 0u) {
+		const uint out_base = entry.w * params.out_stride;
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			const uint out_row = row_base + r;
+			if (out_row < params.n) {
+				const float g = gate_totals[r];
+				output_data.values[out_base + out_row] = (g / (1.0 + exp(-g))) * up_totals[r];
+			}
+		}
+	}
+}
