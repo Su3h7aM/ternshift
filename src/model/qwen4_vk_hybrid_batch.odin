@@ -2950,6 +2950,23 @@ qwen4_vk_hybrid_batch_record_shared :: proc(
 	layer, tokens: int,
 	verify_bias: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
+	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, command, layer, tokens, verify_bias) or_return
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, command, layer, tokens) or_return
+	vk.cmd_barrier_compute(command)
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_record_shared_gate_up :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, tokens: int,
+	verify_bias: bool,
+) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	shared_ff := cfg.shared_ff_len
@@ -2973,23 +2990,29 @@ qwen4_vk_hybrid_batch_record_shared :: proc(
 		&executor.buffers.input, &executor.buffers.expert_gate, &batch.ffn_mixed_b, &batch.sh_gate_b,
 		shared_ff, width, tokens,
 	) or_return
-	qwen4_vk_hybrid_batch_project(
+	return qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.up_kernel,
 		batch.proj_sh_up[layer], layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)],
 		&executor.buffers.input, &executor.buffers.expert_up, &batch.ffn_mixed_b, &batch.sh_up_b,
 		shared_ff, width, tokens,
-	) or_return
-	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*shared_ff)
-	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_batch_project(
+	)
+}
+
+@(private)
+qwen4_vk_hybrid_batch_record_shared_down :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	layer_data := &executor.layers[layer]
+	return qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.down_kernel,
 		batch.proj_sh_down[layer], layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Down)],
 		&executor.buffers.expert_swiglu, &executor.buffers.shared_out, &batch.sh_sw_b, &batch.combine_shared_b,
-		width, shared_ff, tokens,
-	) or_return
-	vk.cmd_barrier_compute(command)
-	return .None
+		cfg.embedding_length, cfg.shared_ff_len, tokens,
+	)
 }
 
 @(private)
@@ -3560,7 +3583,6 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 qwen4_vk_hybrid_batch_record_ffn_readback :: proc(command: ^vk.Command, batch: ^Qwen4_Vk_Hybrid_Batch, rows, width: int) {
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.ffn_mixed_b, 0, &batch.ffn_read_b, 0, u64(rows*width)*size_of(f32))
-	qwen4_vk_hybrid_cmd_copy_end(command, true)
 }
 
 @(private)
@@ -3768,6 +3790,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		} else {
 			qwen4_vk_hybrid_batch_record_dense(executor, batch, &command, layer, start_pos, tokens_count, snap, split_dense, &trunk_submitted) or_return
 			qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens_count, cfg.embedding_length)
+			vk.cmd_barrier_host_read(&command)
 		}
 		if mode == .Verify && layer > 0 {
 			if !head {

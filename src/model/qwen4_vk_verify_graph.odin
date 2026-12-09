@@ -232,6 +232,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 	qwen4_vk_hybrid_batch_record_dense(executor, batch, &command, layer, pos, tokens, snap, false, &trunk_submitted) or_return
 	qwen4_vk_verify_graph_record_plan(executor, &command, layer, tokens) or_return
 	qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens, int(combine.width))
+	vk.cmd_barrier_host_read(&command)
 	qwen4_vk_decode_graph_end(executor, &command, &slots.route) or_return
 	slots.route_cached = cacheable
 	return .None
@@ -252,11 +253,15 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	defer vk.cmd_abandon_reuse(&command)
+	command.skip_indirect_timestamps = true
 	vk.cmd_barrier_compute_to_indirect(&command)
-	qwen4_vk_hybrid_batch_record_shared(executor, batch, &command, layer, tokens, true) or_return
+	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, &command, layer, tokens, true) or_return
 	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	vk.cmd_barrier_compute(&command)
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, &command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
 	qwen4_vk_hybrid_record_batched_down(executor, &command, batch.batched_sets, graph.groups, &graph.indirect) or_return
+	vk.cmd_barrier_compute(&command)
+	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, &command, layer, tokens) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
 	slots.experts_cached = cacheable
 	return .None
@@ -423,11 +428,8 @@ qwen4_vk_verify_graph_run :: proc(
 			qwen4_vk_verify_graph_wait(executor)
 		}
 	}
-	for layer in 0 ..< len(graph.layers) {
-		qwen4_vk_verify_graph_record_route(executor, layer, pos, tokens, snap, &combine) or_return
-		qwen4_vk_verify_graph_record_experts(executor, layer, tokens) or_return
-	}
-	qwen4_vk_verify_graph_record_tail(executor, &combine) or_return
+	qwen4_vk_verify_graph_record_route(executor, 0, pos, tokens, snap, &combine) or_return
+	qwen4_vk_verify_graph_record_experts(executor, 0, tokens) or_return
 	for &slots, layer in graph.layers {
 		dense_start := qwen4_vk_hybrid_tick(executor)
 		graph.ready_value += 1
@@ -437,6 +439,13 @@ qwen4_vk_verify_graph_run :: proc(
 		graph.pending = &slots.experts
 		graph.submitted += 1
 		executor.counters.expert_dispatches += u64(2*len(graph.groups))
+		next := layer+1
+		if next < len(graph.layers) {
+			qwen4_vk_verify_graph_record_route(executor, next, pos, tokens, snap, &combine) or_return
+			qwen4_vk_verify_graph_record_experts(executor, next, tokens) or_return
+		} else {
+			qwen4_vk_verify_graph_record_tail(executor, &combine) or_return
+		}
 		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.wait_timeline_semaphore(ctx, graph.ready, graph.ready_value); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)

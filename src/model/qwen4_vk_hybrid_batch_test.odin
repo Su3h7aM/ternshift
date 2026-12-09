@@ -589,6 +589,7 @@ test_qwen4_vk_hybrid_batch_resident_experts_and_fences :: proc(t: ^testing.T) {
 	if executor.ctx.caps.timeline_semaphore {
 		testing.expect_value(t, metrics.step.fence_waits, u64(1))
 		testing.expect_value(t, metrics.step.submits, u64(fx.cfg.trunk_block_count+1))
+		testing.expect(t, metrics.step.untimed_dispatches >= u64(2*len(executor.batch.batched_sets)*fx.cfg.trunk_block_count))
 	} else {
 		testing.expect_value(t, metrics.step.fence_waits, u64(fx.cfg.trunk_block_count+1))
 	}

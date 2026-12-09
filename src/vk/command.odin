@@ -10,6 +10,7 @@ Command :: struct {
 	layout: vulkan.PipelineLayout,
 	active: bool,
 	profile_name: string,
+	skip_indirect_timestamps: bool,
 }
 
 // Allocates a one-shot command buffer and starts recording.
@@ -96,6 +97,11 @@ cmd_dispatch :: proc(
 cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64) {
 	if command.ctx != nil && command.ctx.metrics != nil {
 		if slot := metrics_slot(command.ctx.metrics, command.buffer); slot != nil {
+			if command.skip_indirect_timestamps {
+				slot.unprofiled_indirect_dispatches += 1
+				vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
+				return
+			}
 			metrics_dispatch_start(command, slot, 0)
 			vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
 			metrics_dispatch_end(command, slot)
