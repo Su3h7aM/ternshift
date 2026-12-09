@@ -956,25 +956,31 @@ test_qwen4_vk_hybrid_plan_drops_expert_evicted_mid_route :: proc(t: ^testing.T) 
 @(test)
 test_qwen4_vk_hybrid_gemv_plan_matches_shader_geometry :: proc(t: ^testing.T) {
 	// IQ4_XS gate/up at the observed shape: 2048 columns, 512 rows.
-	params, groups, ok := qwen4_vk_hybrid_gemv_plan(.IQ4_XS, 512, 2048, 0)
+	params, plan, ok := qwen4_vk_hybrid_gemv_plan(.IQ4_XS, 512, 2048, 0)
 	testing.expect(t, ok, "IQ4_XS 512x2048 must plan")
 	testing.expect_value(t, params.lanes_per_row_log2, u32(6))
-	testing.expect_value(t, groups, u32(128))
+	testing.expect_value(t, plan.groups[0], u32(128))
 	// Q5_K down at the observed shape: 512 columns, 2048 rows.
-	params, groups, ok = qwen4_vk_hybrid_gemv_plan(.Q5_K, 2048, 512, 0)
+	params, plan, ok = qwen4_vk_hybrid_gemv_plan(.Q5_K, 2048, 512, 0)
 	testing.expect(t, ok, "Q5_K 2048x512 must plan")
 	testing.expect_value(t, params.lanes_per_row_log2, u32(4))
-	testing.expect_value(t, groups, u32(128))
+	testing.expect_value(t, plan.groups[0], u32(128))
 	// The F32 router covers four rows per workgroup and ignores the lane split.
-	params, groups, ok = qwen4_vk_hybrid_gemv_plan(.F32, 256, 2048, 0)
+	params, plan, ok = qwen4_vk_hybrid_gemv_plan(.F32, 256, 2048, 0)
 	testing.expect(t, ok, "F32 256x2048 must plan")
-	testing.expect_value(t, groups, u32(64))
+	testing.expect_value(t, plan.groups[0], u32(64))
 	// A K-quant width that is not a whole 256-element block cannot be addressed.
 	_, _, ok = qwen4_vk_hybrid_gemv_plan(.Q4_K, 512, 512+128, 0)
 	testing.expect(t, !ok, "Q4_K must reject a partial superblock")
 	// An output offset must stay inside the shader's 32-bit index space.
 	_, _, ok = qwen4_vk_hybrid_gemv_plan(.F32, 8, 8, int(max(u32))-4)
 	testing.expect(t, !ok, "output offset overflow must be rejected")
+	// A grid past the device's maxComputeWorkGroupCount is rejected up front.
+	params, plan, ok = qwen4_vk_hybrid_gemv_plan(.F32, 256, 2048, 0, {63, 1, 1})
+	testing.expect(t, !ok, "a 64-group F32 plan must not fit a 63-group limit")
+	params, plan, ok = qwen4_vk_hybrid_gemv_plan(.F32, 256, 2048, 0, {64, 1, 1})
+	testing.expect(t, ok, "a 64-group F32 plan must fit a 64-group limit")
+	testing.expect_value(t, plan.groups, [3]u32{64, 1, 1})
 }
 
 // --- synthetic device tests ----------------------------------------------
