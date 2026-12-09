@@ -360,6 +360,11 @@ lfm3_vk_forward_greedy_chain :: proc(
 
 	for chunk_start := 0; chunk_start < len(out_tokens); chunk_start += LFM3_VK_CHAIN_MAX_STEPS {
 		chunk := min(LFM3_VK_CHAIN_MAX_STEPS, len(out_tokens) - chunk_start)
+		// Never plan past the context end: a short final chunk still runs.
+		chunk = min(chunk, ex.max_seq - (start_pos + chunk_start))
+		if chunk <= 0 {
+			break
+		}
 
 		// The token feeding the chunk's first step is known on the host: the
 		// seed for the first chunk, the previous chunk's last argmax otherwise.
@@ -395,6 +400,8 @@ lfm3_vk_forward_greedy_chain :: proc(
 			vk.cmd_barrier_compute(&command)
 			lfm3_vk_chain_record_step(ex, chain, &command, start_pos + chunk_start + step, true, step)
 		}
+		// Make the sink and the final argmax partials visible to the host.
+		vk.cmd_barrier_host_read(&command)
 		ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, time.tick_now())))
 
 		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {

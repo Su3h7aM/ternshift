@@ -2027,3 +2027,20 @@ vk_test_worst_diff :: proc(actual, expected: []f32) -> (diff: f32, at: int) {
 	}
 	return
 }
+
+@(test)
+test_lfm3_vk_recorded_step_keys_on_forward_mode :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	ex.recorded_slot = 1
+	ex.recorded_pos = 7
+	ex.recorded_logits = true
+	ex.recorded_argmax = true
+	testing.expect(t, lfm3_vk_recorded_matches(&ex, 1, 7, true, true, 0))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 8, true, true, 0))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, true, false, 0))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, false, true, 0))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, true, true, 4))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 2, 7, true, true, 0))
+	ex.recorded_slot = -1
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, true, true, 0))
+}

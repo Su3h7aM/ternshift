@@ -90,6 +90,9 @@ LFM3_VK_GEMM_ROWS :: 128
 // LFM3_VK_GEMV_ROWS_PER_LANE matches ROWS_PER_LANE in shaders/gemv_q{4,5,6}_k.comp.
 LFM3_VK_GEMV_ROWS_PER_LANE :: 4
 
+// Largest compute workgroup any LFM3 shader declares (local_size_x = 512).
+LFM3_VK_MIN_WORKGROUP_INVOCATIONS :: 512
+
 // LFM3_VK_GEMV_FUSED_ROWS_PER_LANE matches ROWS_PER_LANE in
 // shaders/lfm3_fused_gate_up_swiglu_q4_k.comp, which streams two matrices per
 // row walk and holds up better with two rows per lane.
@@ -534,6 +537,8 @@ LFM3_Vk_Executor :: struct {
 	active_slot:     int,
 	recorded_slot:   int,
 	recorded_pos:    int,
+	recorded_logits: bool,
+	recorded_argmax: bool,
 	recording_slot:  int,
 
 	token_embd:  Gpu_Tensor,
@@ -939,7 +944,7 @@ lfm3_vk_init :: proc(
 	}
 	// The GEMV kernels are Wave64 kernels: every lane of one workgroup must be in
 	// the same subgroup, and the dispatch planner assumes 64 invocations.
-	if ex.ctx.caps.subgroup_size != 64 || ex.ctx.caps.max_compute_workgroup_invocations < 64 {
+	if ex.ctx.caps.subgroup_size != 64 || ex.ctx.caps.max_compute_workgroup_invocations < LFM3_VK_MIN_WORKGROUP_INVOCATIONS {
 		vk.vk_destroy(&ex.ctx)
 		ex.ctx = {}
 		return .Unsupported_Device
@@ -2076,6 +2081,9 @@ lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
 		return
 	}
 	ex.lm_row_offset = offset
+	// A descriptor update invalidates any recorded command buffer that binds the
+	// set, so drop the pre-recorded step; it is re-recorded inline.
+	ex.recorded_slot = -1
 	parts := []Gpu_Slice {
 		{buffer = &ex.act_buffer, offset = ex.final_x.offset + offset, size = u64(ex.cfg.embedding_length) * 4},
 		{buffer = &ex.act_buffer, offset = ex.final_x.offset + offset, size = u64(ex.cfg.embedding_length) * 4},
@@ -2773,6 +2781,7 @@ lfm3_vk_record :: proc(
 				vulkan.DeviceSize(size_of(f32)),
 		}
 		vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
+		vk.cmd_barrier_host_read(command)
 		return
 	}
 
@@ -2814,6 +2823,7 @@ lfm3_vk_record :: proc(
 		lfm3_vk_profile_begin(ex, command, .Argmax)
 		lfm3_vk_dispatch_argmax(ex, command)
 		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_host_read(command)
 		return
 	}
 
@@ -2842,6 +2852,7 @@ lfm3_vk_record :: proc(
 		size      = vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 	}
 	vulkan.CmdCopyBuffer(command.buffer, ex.logits_buffer.handle, ex.logits_staging.handle, 1, &copy)
+	vk.cmd_barrier_host_read(command)
 }
 
 // ---------------------------------------------------------------------------
@@ -2897,6 +2908,25 @@ lfm3_vk_prepare :: proc(ex: ^LFM3_Vk_Executor, tokens: []u32, pos: int) -> LFM3_
 	return .None
 }
 
+// lfm3_vk_recorded_matches reports whether the pre-recorded step was recorded
+// for exactly this (position, forward mode); a different mode must re-record.
+@(private)
+lfm3_vk_recorded_matches :: proc(
+	ex: ^LFM3_Vk_Executor,
+	tokens, pos: int,
+	compute_last_logits, run_argmax: bool,
+	score_rows: int,
+) -> bool {
+	return(
+		tokens == 1 &&
+		score_rows == 0 &&
+		ex.recorded_slot >= 0 &&
+		ex.recorded_pos == pos &&
+		ex.recorded_logits == compute_last_logits &&
+		ex.recorded_argmax == run_argmax
+	)
+}
+
 // lfm3_vk_run_step submits one step and, while it runs on the GPU, records the
 // next single-token step into the other submission slot.
 //
@@ -2914,7 +2944,7 @@ lfm3_vk_run_step :: proc(
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
-	if tokens == 1 && ex.recorded_slot >= 0 && ex.recorded_pos == pos {
+	if lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows) {
 		slot = ex.recorded_slot
 		ex.recorded_slot = -1
 	} else {
@@ -2940,6 +2970,8 @@ lfm3_vk_run_step :: proc(
 			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
 			ex.recorded_slot = next_slot
 			ex.recorded_pos = pos + 1
+			ex.recorded_logits = compute_last_logits
+			ex.recorded_argmax = run_argmax
 		}
 	}
 	if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {

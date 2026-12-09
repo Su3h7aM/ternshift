@@ -323,3 +323,27 @@ test_lfm3_vk_spec_bench :: proc(t: ^testing.T) {
 	spec_bench_case(t, &ex, &spec, "code-refactoring", code_u32, code_ids, DECODE)
 	spec_bench_case(t, &ex, &spec, "prose-open", prose_u32, prose_ids, DECODE)
 }
+
+@(test)
+test_lfm3_vk_spec_eos_inside_accepted_draft_is_kept :: proc(t: ^testing.T) {
+	draft := []i32{5, 9, 7}
+	result := Spec_Verify_Result {
+		accepted_count = 3,
+		committed_len  = 4,
+		bonus_token    = 42,
+	}
+	written, accepted, stop := lfm3_vk_spec_eos_truncate(draft, result, 9)
+	testing.expect_value(t, written, 2)
+	testing.expect_value(t, accepted, 2)
+	testing.expect(t, stop)
+
+	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, 42)
+	testing.expect_value(t, written, 4)
+	testing.expect_value(t, accepted, 3)
+	testing.expect(t, stop)
+
+	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, -1)
+	testing.expect_value(t, written, 4)
+	testing.expect_value(t, accepted, 3)
+	testing.expect(t, !stop)
+}
