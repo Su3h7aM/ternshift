@@ -232,6 +232,8 @@ copy_buffer :: proc(
 	if result != .SUCCESS {
 		return .Command_Record_Failed
 	}
+	metrics_cmd_begin(ctx, command, queue != ctx.queue)
+	defer metrics_cmd_discard(ctx, command)
 
 	before := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
@@ -259,6 +261,7 @@ copy_buffer :: proc(
 		record_host_read_barrier(command, {.TRANSFER}, {.TRANSFER_WRITE})
 	}
 
+	metrics_cmd_end(ctx, command)
 	result = vulkan.EndCommandBuffer(command)
 	ctx.last_result = result
 	if result != .SUCCESS {

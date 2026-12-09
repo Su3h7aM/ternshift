@@ -170,6 +170,7 @@ Session :: struct {
 	cpu_threads:       int,
 	ctx:               int,
 	gpu_submit_tokens: int,
+	metrics:           ^Run_Metrics,
 }
 
 // open_session loads `path` and sizes the decode budget to `max_seq` positions
@@ -199,6 +200,7 @@ open_session :: proc(
 	exec_profile: model.Execution_Profile,
 	vk_profile: bool,
 	score_batch: int = 0,
+	cache_before_load: ^Maybe(u64) = nil,
 ) -> (
 	session: ^Session,
 	ok: bool,
@@ -232,6 +234,9 @@ open_session :: proc(
 		return session, false
 	}
 	session.file = file
+	if cache_before_load != nil {
+		cache_before_load^ = metrics_page_cache(file)
+	}
 
 	architecture, architecture_found := gguf.get_string(file, "general.architecture")
 	if !architecture_found {

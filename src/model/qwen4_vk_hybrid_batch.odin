@@ -3021,7 +3021,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 		}
 	}
 	// CPU tier runs beside the GPU submission.
-	cpu_start := qwen4_vk_hybrid_tick(executor)
+	cpu_start := qwen4_vk_hybrid_cpu_tick(executor)
 	if cpu_entries > 0 {
 		cpu_out := batch.cpu_partial[:tokens*width]
 		for &value in cpu_out {
@@ -3074,7 +3074,6 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			return .Unsupported_Weights
 		}
 	}
-	qwen4_vk_hybrid_elapsed(executor, cpu_start, &executor.profile.cpu_experts_ns)
 	if !layer_data.shared_gpu {
 		shared_out := slice.from_ptr((^f32)(batch.combine_shared_b.mapped), tokens*width)
 		for token in 0 ..< tokens {
@@ -3085,6 +3084,9 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			cpu.mat_vec(executor.cpu_down, qwen4_vk_hybrid_mat_weight(block.ffn_down_shexp), executor.cpu_swiglu, work_scratch, pool)
 			copy(shared_out[token*width:][:width], executor.cpu_down[:width])
 		}
+	}
+	if cpu_entries > 0 || !layer_data.shared_gpu {
+		qwen4_vk_hybrid_cpu_elapsed(executor, cpu_start, has_gpu ? batch.submit.buffer : nil)
 	}
 	combine_start := qwen4_vk_hybrid_tick(executor)
 	if !verify_gpu_bias {

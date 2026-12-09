@@ -8,4 +8,7 @@
 //
 // Pipelines share one VkPipelineCache, seeded from and written back to the user's
 // cache directory per GPU and driver (see pipeline_cache.odin).
+//
+// metrics.odin collects optional submission and dispatch timestamps, host
+// fence waits, and latency histograms through the existing command paths.
 package vk

@@ -1957,9 +1957,11 @@ qwen4_vk_hybrid_moe_begin :: proc(
 		return moe, qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
 
-	cpu_start := qwen4_vk_hybrid_tick(executor)
+	cpu_start := qwen4_vk_hybrid_cpu_tick(executor)
 	qwen4_vk_hybrid_run_cpu_phase(executor, layer, mixed, moe.cpu_count, scratch, pool) or_return
-	qwen4_vk_hybrid_elapsed(executor, cpu_start, &executor.profile.cpu_experts_ns)
+	if moe.cpu_count > 0 || !executor.layers[layer].shared_gpu {
+		qwen4_vk_hybrid_cpu_elapsed(executor, cpu_start, slot.buffer)
+	}
 	mem.copy(executor.buffers.cpu_partial.mapped, raw_data(executor.cpu_partial_host), width*size_of(f32))
 	return moe, .None
 }
@@ -2011,6 +2013,7 @@ qwen4_vk_hybrid_moe_combine_end :: proc(
 	// `combine_slot` runs on the same queue after `experts_slot` with a full
 	// transfer+compute barrier, so its fence completion retires both slots.
 	experts_slot.in_flight = false
+	vk.metrics_cmd_retire(&executor.ctx, experts_slot.buffer)
 	qwen4_vk_hybrid_finish_pending_uploads(executor, true)
 	qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 	qwen4_vk_hybrid_elapsed(executor, moe.gpu_start, &executor.profile.gpu_experts_ns)
@@ -2031,6 +2034,7 @@ qwen4_vk_hybrid_moe_drain :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 			return
 		}
 		experts_slot.in_flight = false
+		vk.metrics_cmd_discard(&executor.ctx, experts_slot.buffer)
 	}
 	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
 }
@@ -2045,12 +2049,14 @@ qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwe
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 		experts.in_flight = false
+		vk.metrics_cmd_retire(ctx, experts.buffer)
 	}
 	if experts.in_flight {
 		if err := vk.wait_device_idle(ctx); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 		experts.in_flight = false
+		vk.metrics_cmd_retire(ctx, experts.buffer)
 	}
 	if err := vk.cmd_wait_reuse(ctx, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -6246,10 +6252,12 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	if ctx.device_lost {
 		return .Device_Lost
 	}
+	vk.metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
 	command.active = false
 	if result != .SUCCESS {
+		vk.metrics_cmd_discard(ctx, command.buffer)
 		return .Command_Record_Failed
 	}
 	submitted := command.buffer
@@ -6258,9 +6266,10 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 		commandBufferCount = 1,
 		pCommandBuffers    = &submitted,
 	}
-	result = vulkan.QueueSubmit(ctx.queue, 1, &submit_info, 0)
+	result = vk.queue_submit(ctx, ctx.queue, &submit_info, 0)
 	ctx.last_result = result
 	if result != .SUCCESS {
+		vk.metrics_cmd_discard(ctx, command.buffer)
 		if result == .ERROR_DEVICE_LOST {
 			ctx.device_lost = true
 			return .Device_Lost
@@ -6269,6 +6278,27 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	}
 	slot.in_flight = true
 	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_cpu_tick :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> time.Tick {
+	if executor.profile_enabled || executor.ctx.metrics != nil {
+		return time.tick_now()
+	}
+	return {}
+}
+
+@(private)
+qwen4_vk_hybrid_cpu_elapsed :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	start: time.Tick,
+	buffer: vulkan.CommandBuffer,
+) {
+	if executor.profile_enabled || executor.ctx.metrics != nil {
+		ns := u64(time.tick_since(start))
+		executor.profile.cpu_experts_ns += ns
+		vk.metrics_cpu_experts_end(&executor.ctx, buffer, ns)
+	}
 }
 
 @(private)
