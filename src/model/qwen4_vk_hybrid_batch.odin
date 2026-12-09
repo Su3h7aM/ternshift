@@ -4581,9 +4581,10 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 		}
 		if accepted_count == snap.verified_count {
 			executor.verify_epoch += 1
-			return .None
+		} else {
+			qwen4_vk_hybrid_verify_commit_prefix(executor, state, snap, accepted_count) or_return
 		}
-		return qwen4_vk_hybrid_verify_commit_prefix(executor, state, snap, accepted_count)
+		return qwen4_vk_verify_graph_commit_residency(executor, snap.verify_epoch, accepted_count)
 	}
 	// Full acceptance of a snap-after-first window: the state already is the
 	// committed prefix state, so commit is free.
