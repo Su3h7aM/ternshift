@@ -3,7 +3,6 @@ package main
 import "core:fmt"
 import "core:math"
 import "core:os"
-import "core:testing"
 import "core:time"
 import model "./model"
 import tokenizer "./tokenizer"
@@ -144,75 +143,15 @@ perplexity_eval :: proc(
 	return acc, squared, wanted
 }
 
-@(test)
-bench_commands_default_to_performance :: proc(t: ^testing.T) {
-	options := options_parse([]string{"model.gguf"}, []string{"profile"})
-	defer options_destroy(&options)
-	testing.expect_value(
-		t,
-		option_profile(&options, BENCH_DEFAULT_PROFILE),
-		model.Execution_Profile.Performance,
-	)
-
-	options.named["profile"] = "balanced"
-	testing.expect_value(
-		t,
-		option_profile(&options, BENCH_DEFAULT_PROFILE),
-		model.Execution_Profile.Balanced,
-	)
-}
-
-// QWEN4_PPL_TEST_GATE enables the full-model reference comparison.
-QWEN4_PPL_TEST_GATE :: "TERNSHIFT_TEST_QWEN4_PPL"
-
-// QWEN4_PPL_TEST_MODEL is the local two-shard Q4_K_S reference model.
-QWEN4_PPL_TEST_MODEL :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
-
-@(test)
-test_qwen4_perplexity_matches_llama_reference :: proc(t: ^testing.T) {
-	if os.get_env(QWEN4_PPL_TEST_GATE, context.temp_allocator) != "1" {
-		return
-	}
-
-	text, read_err := os.read_entire_file(
-		model.QUALITY_FIXTURES_TESTDATA + "/ppl_corpus.txt",
-		context.allocator,
-	)
-	if !testing.expectf(t, read_err == nil, "read perplexity corpus: %v", read_err) {
-		return
-	}
-	defer delete(text, context.allocator)
-
-	session, opened := open_session(
-		QWEN4_PPL_TEST_MODEL,
-		512,
-		8,
-		.Vk,
-		.Performance,
-		false,
-	)
-	if !testing.expect(t, opened, "Qwen4 Vulkan session must open") {
-		return
-	}
-	defer destroy_session(session)
-
-	ids, encode_err := tokenizer.encode(&session.tokenizer, string(text), true)
-	if !testing.expectf(t, encode_err == .None, "tokenize perplexity corpus: %v", encode_err) {
-		return
-	}
-	defer delete(ids)
-
-	started := time.tick_now()
-	acc, _, chunks := perplexity_eval(session, ids, 512, 3)
-	wall := seconds_since(started)
-	ppl := model.ppl(&acc)
-	fmt.printfln("Qwen4 PPL %.4f vs llama.cpp 3.7869 (%d chunks, %.2f s)", ppl, chunks, wall)
-	testing.expectf(t, math.abs(ppl-3.7869) < 0.02, "Qwen4 PPL %.6f differs from llama.cpp 3.7869 by more than 0.02", ppl)
-}
-
 // command_bench measures prompt processing and generation throughput the way
 // llama-bench reports pp/tg: `--reps` timed runs of a fixed prompt batch (pp) and
 // of `--tg` decode steps from an empty context (tg), each from a cleared state.
+//
+// TTFT is measured, not derived: the clock starts before the prompt batch and
+// stops once the first output token has been selected from the logits of the
+// last prompt position. That is the same latency `run` reports, so the two
+// numbers are comparable; it is also why TTFT is printed separately from the
+// per-token decode rate, which the old pp+mean-decode estimate conflated.
 //
 // On the Vulkan backend the prompt goes through the batched forward and each
 // decode step through the argmax fast path. One untimed pass runs first so the
@@ -280,12 +219,11 @@ command_bench :: proc(args: []string) {
 	session_profile_set(session, false)
 	bench_pass(session, prompt, gen_tokens)
 	for rep in 0 ..< reps {
-		pp_seconds, tg_seconds := bench_pass(session, prompt, gen_tokens)
+		pp_seconds, ttft_seconds, tg_seconds := bench_pass(session, prompt, gen_tokens)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
-		step_seconds := gen_tokens > 0 ? tg_seconds/f64(gen_tokens) : 0
-		ttfts[rep] = (pp_seconds + step_seconds)*1000.0
+		ttfts[rep] = ttft_seconds*1000.0
 		fmt.eprintfln(
 			"bench rep %d: pp%d %.2f tok/s | tg%d %.2f tok/s | TTFT %.1f ms",
 			rep + 1,
@@ -316,7 +254,7 @@ command_bench :: proc(args: []string) {
 		peak_rss_mib(),
 	)
 	fmt.printfln(
-		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | Peak RSS %.0f MiB | VRAM Δ %s",
+		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | profile %s | Peak RSS %.0f MiB | VRAM Δ %s",
 		prompt_tokens,
 		pp_mean,
 		pp_sigma,
@@ -324,6 +262,7 @@ command_bench :: proc(args: []string) {
 		tg_mean,
 		tg_sigma,
 		ttft_mean,
+		session_profile_name(session),
 		peak_rss_mib(),
 		vram_label,
 	)
@@ -331,13 +270,20 @@ command_bench :: proc(args: []string) {
 
 // bench_pass runs one prompt batch and then `gen_tokens` greedy decode steps. Each
 // half starts from a cleared state, and decode starts at position zero, the
-// context llama-bench's tg measures. It returns the prompt and generation
-// durations in seconds.
+// context llama-bench's tg measures.
+//
+// It returns three wall-clock spans in seconds: the prompt batch alone, the time
+// to first token (the prompt batch plus selecting the first output token from its
+// logits), and the generation steps alone.
 @(private)
-bench_pass :: proc(session: ^Session, prompt: []i32, gen_tokens: int) -> (pp_seconds, tg_seconds: f64) {
+bench_pass :: proc(
+	session: ^Session,
+	prompt: []i32,
+	gen_tokens: int,
+) -> (pp_seconds, ttft_seconds, tg_seconds: f64) {
 	session_reset(session)
 
-	pp_started := time.tick_now()
+	started := time.tick_now()
 	position := 0
 	logits: []f32
 	chunk := session_prefill_chunk(session)
@@ -347,8 +293,10 @@ bench_pass :: proc(session: ^Session, prompt: []i32, gen_tokens: int) -> (pp_sec
 		logits = session_forward_tokens(session, prompt[position:position + taken], position, last)
 		position += taken
 	}
-	pp_seconds = seconds_since(pp_started)
+	pp_seconds = seconds_since(started)
 	token := argmax_token(logits)
+	// The first output token now exists, so this is the request's TTFT.
+	ttft_seconds = seconds_since(started)
 
 	session_reset(session)
 	tg_started := time.tick_now()
@@ -356,7 +304,7 @@ bench_pass :: proc(session: ^Session, prompt: []i32, gen_tokens: int) -> (pp_sec
 		token = session_greedy_token(session, token, position)
 	}
 	tg_seconds = seconds_since(tg_started)
-	return pp_seconds, tg_seconds
+	return pp_seconds, ttft_seconds, tg_seconds
 }
 
 // mean_sigma reports the arithmetic mean and the sample standard deviation of

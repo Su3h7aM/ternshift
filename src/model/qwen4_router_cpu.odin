@@ -1,9 +1,9 @@
 package model
 
 import "base:intrinsics"
-import "core:math"
 import "core:simd"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 
 // Zero-stall CPU MoE router for Qwen4: gate projection, softmax, top-k and
@@ -15,20 +15,29 @@ import tensor "../tensor"
 // routed-expert selection overlap the GPU shared-expert and trunk work instead
 // of stalling every layer on a synchronous GPU round trip.
 //
-// `qwen4_router_cpu_route_batch` computes those logits with a fused 4-row,
-// 8-wide AVX2+FMA dot kernel spread over `pool`, then applies exactly the
-// softmax, stable top-k selection and denominator-floored renormalization of
-// `cpu.qwen4_moe_route` (and `shaders/qwen4_moe_route.comp`): probabilities
-// are the max-subtracted softmax of all logits, slots are filled by repeated
-// argmax scans where the lowest expert index wins a tie, and the selected
-// probabilities are divided by `max(sum, cpu.QWEN4_MOE_RENORM_FLOOR)`.
+// The selection is `cpu.qwen4_moe_route`, the same reduction as
+// `shaders/qwen4_moe_route.comp`: the max-subtracted softmax of all logits, slots
+// filled by repeated argmax scans where the lowest expert index wins a tie, and
+// the selected probabilities divided by `max(sum, cpu.QWEN4_MOE_RENORM_FLOOR)`.
+// Nothing here restates that arithmetic, so a routed expert can never drift from
+// the reference path.
+//
+// The projection keeps a fused four-row kernel instead of calling
+// `cpu.mat_mul`. `mat_mul` reads its quantized-activation workspace even for F32
+// weights, and this signature carries no caller-owned `cpu.Scratch`, so the only
+// way to hand it one would be an allocation inside a per-layer hot path. The
+// four-row dot instead keeps one activation row in registers for four gate rows,
+// which is the shape of the M=1 decode case that dominates this call.
 //
 // Layouts are token-major throughout: `gate_w[e*dim + d]`, `x_batch[t*dim + d]`,
 // `logits_scratch[t*n_experts + e]`, `out_ids[t*top_k + s]`. The call allocates
 // nothing; every buffer is caller-owned. `logits_scratch` is overwritten in
 // place: on return it holds the per-token probabilities with the selected
 // experts already marked consumed (-1), mirroring the probability scratch of
-// `cpu.qwen4_moe_route`. Each output element is computed by exactly one dot
+// `cpu.qwen4_moe_route`. Each token's logit row is passed to that route as both
+// its logits and its probability scratch, which is safe because it reads each
+// logit before writing the same slot, and the parity test holds it to the
+// separate-buffer reference. Each output element is computed by exactly one dot
 // product whose summation order is fixed by the kernel, never by the thread
 // count, so results do not depend on the pool shape. A nil or single-threaded
 // pool runs the same arithmetic inline on the calling thread.
@@ -48,9 +57,15 @@ QWEN4_ROUTER_CPU_MIN_PARALLEL_BYTES :: 1 << 18
 @(private)
 QWEN4_ROUTER_CPU_MIN_SOFTMAX_WORK :: 1 << 14
 
-// The AVX2+FMA build of the dot kernels, mirroring the feature test in
-// `../cpu`. Builds without those target features fold the same 8-wide
-// accumulators with a separate multiply and add instead of `simd.fma`.
+// QWEN4_ROUTER_CPU_MAX_TOP_K bounds the per-token selected-expert scratch, which
+// stays on the stack so the batch call needs no allocation of its own. The
+// observed model activates 8 of 256 experts; a wider router is rejected instead
+// of silently truncated.
+QWEN4_ROUTER_CPU_MAX_TOP_K :: 64
+
+// The AVX2+FMA build of the dot kernel, mirroring the feature test in `../cpu`.
+// Builds without those target features fold the same 8-wide accumulators with a
+// separate multiply and add instead of `simd.fma`.
 @(private)
 QWEN4_ROUTER_CPU_AVX2 :: ODIN_ARCH == .amd64 &&
 	intrinsics.has_target_feature("avx2") &&
@@ -62,11 +77,11 @@ Qwen4_Router_Lanes :: #simd[8]f32
 // qwen4_router_cpu_route_batch routes `token_count` token rows of `dim` values
 // through the `n_experts` rows of `gate_w` (each `dim` values), writing the
 // selected expert ids and renormalized weights token-major into `out_ids` and
-// `out_weights`. It returns false, writing nothing the caller may rely on,
-// when `top_k` is outside `1..=n_experts`, any dimension is non-positive, a
-// product of dimensions overflows, or a slice is shorter than its layout
-// requires. `token_count` of 0 is a successful no-op once the geometry is
-// valid. Allocates nothing.
+// `out_weights`. It returns false, writing nothing the caller may rely on, when
+// `top_k` is outside `1..=min(n_experts, QWEN4_ROUTER_CPU_MAX_TOP_K)`, any
+// dimension is non-positive, a product of dimensions overflows, or a slice is
+// shorter than its layout requires. `token_count` of 0 is a successful no-op
+// once the geometry is valid. Allocates nothing.
 qwen4_router_cpu_route_batch :: proc(
 	gate_w: []f32,
 	x_batch: []f32,
@@ -80,6 +95,9 @@ qwen4_router_cpu_route_batch :: proc(
 	pool: ^tensor.Thread_Pool,
 ) -> bool {
 	if dim <= 0 || n_experts <= 0 || top_k <= 0 || top_k > n_experts || token_count < 0 {
+		return false
+	}
+	if top_k > QWEN4_ROUTER_CPU_MAX_TOP_K {
 		return false
 	}
 	if n_experts > int(max(i32)) {
@@ -103,14 +121,15 @@ qwen4_router_cpu_route_batch :: proc(
 		return false
 	}
 
+	logits := logits_scratch[:token_count * n_experts]
 	tiles_per_token := (n_experts + QWEN4_ROUTER_CPU_ROWS_PER_TILE - 1) / QWEN4_ROUTER_CPU_ROWS_PER_TILE
-	job := Qwen4_Router_Cpu_Logits_Job {
-		gate_w          = gate_w,
-		x_batch         = x_batch,
-		logits          = logits_scratch,
-		dim             = dim,
-		n_experts       = n_experts,
-		token_count     = token_count,
+	logits_job := Qwen4_Router_Cpu_Logits_Job {
+		gate_w      = gate_w,
+		x_batch     = x_batch,
+		logits      = logits,
+		dim         = dim,
+		n_experts   = n_experts,
+		token_count = token_count,
 	}
 	tiles := token_count * tiles_per_token
 	streamed_bytes := gate_elems * size_of(f32)
@@ -120,13 +139,13 @@ qwen4_router_cpu_route_batch :: proc(
 		streamed_bytes = max(int)
 	}
 	if qwen4_router_cpu_pool_parallel(pool, tiles) && streamed_bytes >= QWEN4_ROUTER_CPU_MIN_PARALLEL_BYTES {
-		tensor.parallel_for(pool, tiles, rawptr(&job), qwen4_router_cpu_logits_body)
+		tensor.parallel_for(pool, tiles, rawptr(&logits_job), qwen4_router_cpu_logits_body)
 	} else {
-		qwen4_router_cpu_logits_body(0, tiles, 0, rawptr(&job))
+		qwen4_router_cpu_logits_body(0, tiles, 0, rawptr(&logits_job))
 	}
 
 	select_job := Qwen4_Router_Cpu_Select_Job {
-		logits      = logits_scratch,
+		logits      = logits,
 		out_ids     = out_ids,
 		out_weights = out_weights,
 		n_experts   = n_experts,
@@ -151,18 +170,18 @@ qwen4_router_cpu_pool_parallel :: proc(pool: ^tensor.Thread_Pool, tiles: int) ->
 
 @(private)
 Qwen4_Router_Cpu_Logits_Job :: struct {
-	gate_w:          []f32,
-	x_batch:         []f32,
-	logits:          []f32,
-	dim:             int,
+	gate_w:      []f32,
+	x_batch:     []f32,
+	logits:      []f32,
+	dim:         int,
 	n_experts:   int,
 	token_count: int,
 }
 
 // Computes logits for a contiguous range of `(row_tile, token)` items. The
-// tile-major ordering keeps a thread's chunk inside a slice of four-row
-// weight tiles while it sweeps the tokens, so the weight rows a chunk reads
-// repeatedly stay in L2 across the sweep.
+// tile-major ordering keeps a thread's chunk inside a slice of four-row weight
+// tiles while it sweeps the tokens, so the gate rows a chunk reads repeatedly
+// stay in L2 across the sweep.
 @(private)
 qwen4_router_cpu_logits_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Qwen4_Router_Cpu_Logits_Job)(user_data)
@@ -187,9 +206,11 @@ qwen4_router_cpu_logits_body :: proc(start, end, _: int, user_data: rawptr) {
 			job.logits[dst + 2] = dots[2]
 			job.logits[dst + 3] = dots[3]
 		} else {
-			for r in 0..<count {
-				expert := expert0 + r
-				job.logits[dst + r] = qwen4_router_cpu_dot(job.gate_w[expert * dim:][:dim], x)
+			// A partial tile takes the shared F32 kernel: it only runs for a
+			// router whose expert count is not a multiple of four.
+			for row in 0..<count {
+				expert := expert0 + row
+				job.logits[dst + row] = quant.vec_dot_f32(job.gate_w[expert * dim:][:dim], x)
 			}
 		}
 	}
@@ -206,34 +227,10 @@ qwen4_router_cpu_lanes_fma :: #force_inline proc(acc, a, b: Qwen4_Router_Lanes) 
 	}
 }
 
-// Dot product of two rows of `dim` values. The kernel accumulates two 8-lane
-// partials per row and reduces them at the end; the elements past the last
-// full eight are folded in scalar ascending order.
-@(private)
-qwen4_router_cpu_dot :: proc(w, x: []f32) -> f32 {
-	acc0 := Qwen4_Router_Lanes(0)
-	acc1 := Qwen4_Router_Lanes(0)
-	d := 0
-	for ; d + 16 <= len(x); d += 16 {
-		acc0 = qwen4_router_cpu_lanes_fma(acc0, simd.from_slice(Qwen4_Router_Lanes, w[d:]), simd.from_slice(Qwen4_Router_Lanes, x[d:]))
-		acc1 = qwen4_router_cpu_lanes_fma(acc1, simd.from_slice(Qwen4_Router_Lanes, w[d + 8:]), simd.from_slice(Qwen4_Router_Lanes, x[d + 8:]))
-	}
-	if d + 8 <= len(x) {
-		acc0 = qwen4_router_cpu_lanes_fma(acc0, simd.from_slice(Qwen4_Router_Lanes, w[d:]), simd.from_slice(Qwen4_Router_Lanes, x[d:]))
-		d += 8
-	}
-	sum := simd.reduce_add_bisect(acc0 + acc1)
-	for ; d < len(x); d += 1 {
-		sum += w[d] * x[d]
-	}
-	return sum
-}
-
 // Fused dot products of four gate rows against one activation row. One pass
-// over the activation values serves all four rows: each 16-wide step loads
-// the two activation vectors once and folds them into two accumulators per
-// row, and each row reduces its own pair at the end, so a row's result is the
-// same whether it is computed here or by `qwen4_router_cpu_dot`.
+// over the activation values serves all four rows: each 16-wide step loads the
+// two activation vectors once and folds them into two accumulators per row, and
+// each row reduces its own pair at the end.
 @(private)
 qwen4_router_cpu_dot4 :: proc(w0, w1, w2, w3, x: []f32) -> [4]f32 {
 	r0a := Qwen4_Router_Lanes(0)
@@ -290,54 +287,14 @@ Qwen4_Router_Cpu_Select_Job :: struct {
 @(private)
 qwen4_router_cpu_select_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Qwen4_Router_Cpu_Select_Job)(user_data)
+	selected: [QWEN4_ROUTER_CPU_MAX_TOP_K]int
 	for token in start..<end {
-		qwen4_router_cpu_select_token(job.logits, job.out_ids, job.out_weights, token, job.n_experts, job.top_k)
-	}
-}
-
-// Softmaxes one token's logits in place, selects its top-k experts by
-// repeated argmax over the probabilities, and renormalizes the selected
-// weights. The arithmetic mirrors `cpu.qwen4_moe_route` step for step: the
-// same maximum, the same sequential `exp_f32` sum and divisions, the same
-// strict-greater scan (lowest index wins a tie, consumed slots become -1),
-// and the same floored renormalization.
-@(private)
-qwen4_router_cpu_select_token :: proc(
-	logits: []f32,
-	out_ids: []i32,
-	out_weights: []f32,
-	token: int,
-	n_experts: int,
-	top_k: int,
-) {
-	probabilities := logits[token * n_experts:][:n_experts]
-	max_logit := -math.INF_F32
-	for value in probabilities {
-		max_logit = max(max_logit, value)
-	}
-	sum := f32(0)
-	for i in 0..<n_experts {
-		p := math.exp_f32(probabilities[i] - max_logit)
-		probabilities[i] = p
-		sum += p
-	}
-	for i in 0..<n_experts {
-		probabilities[i] /= sum
-	}
-	ids := out_ids[token * top_k:][:top_k]
-	weights := out_weights[token * top_k:][:top_k]
-	for slot in 0..<top_k {
-		best_index := 0
-		best_probability := probabilities[0]
-		for expert in 1..<n_experts {
-			if probabilities[expert] > best_probability {
-				best_probability = probabilities[expert]
-				best_index = expert
-			}
+		logits := job.logits[token * job.n_experts:][:job.n_experts]
+		weights := job.out_weights[token * job.top_k:][:job.top_k]
+		ids := job.out_ids[token * job.top_k:][:job.top_k]
+		cpu.qwen4_moe_route(selected[:job.top_k], weights, logits, logits)
+		for slot in 0..<job.top_k {
+			ids[slot] = i32(selected[slot])
 		}
-		ids[slot] = i32(best_index)
-		weights[slot] = best_probability
-		probabilities[best_index] = -1.0
 	}
-	cpu.qwen4_moe_renormalize_selected(weights)
 }
