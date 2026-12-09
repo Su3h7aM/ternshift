@@ -50,6 +50,18 @@ test_qwen4_mtp_greedy_eos_stops_draft_and_bonus :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_mtp_sampled_without_drafts :: proc(t: ^testing.T) {
+	rng: Sampler
+	target := [3]f32{0, 0, 1}
+	result := qwen4_mtp_verify_sampled(nil, nil, target[:], &rng, -1)
+	testing.expect_value(t, result.accepted_count, 0)
+	testing.expect_value(t, result.committed_count, 1)
+	testing.expect_value(t, result.committed_tokens[0], 2)
+	testing.expect_value(t, result.commit_pos_delta, 1)
+	testing.expect(t, !result.rollback_needed)
+}
+
+@(test)
 test_qwen4_mtp_sampled_rejection_residual_and_bonus :: proc(t: ^testing.T) {
 	drafts := []i32{0, 0, 0}
 	q := []f32{

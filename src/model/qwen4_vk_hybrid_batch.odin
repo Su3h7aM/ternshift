@@ -2452,13 +2452,12 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 				bucket.slab_index = i32(slab)
 			}
 		}
+		upload_failed := bucket.slab_index >= 0 && bucket.promoted &&
+		                 !qwen4_vk_hybrid_upload_promotion(executor, int(bucket.slab_index))
+		if upload_failed {
+			bucket.slab_index = -1
+		}
 		if bucket.slab_index >= 0 {
-			if bucket.promoted {
-				if upload_err := qwen4_vk_hybrid_upload_expert(executor, layer, int(bucket.expert_id), int(bucket.slab_index)); upload_err != .None {
-					return 0, 0, upload_err
-				}
-				executor.counters.uploads += 1
-			}
 			routes.gpu_storage[gpu_count] = bucket
 			gpu_count += 1
 			gpu_entries += int(bucket.count)
@@ -2468,7 +2467,7 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		// runs on the GPU as an offload bucket instead of the CPU tier. One
 		// layer may offload `offload_limit` buckets per submission, one per
 		// host staging slot; the rest keep the CPU tier's streaming path.
-		if offload_count < offload_limit && int(bucket.count) >= QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES {
+		if !upload_failed && offload_count < offload_limit && int(bucket.count) >= QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES {
 			routes.offload_storage[offload_count] = bucket
 			offload_count += 1
 			gpu_entries += int(bucket.count)
@@ -2837,7 +2836,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 				vk.cmd_barrier_compute(&command)
 				qwen4_vk_hybrid_cmd_copy_begin(&command)
 				qwen4_vk_hybrid_cmd_copy_raw(&command, &executor.buffers.shared_gate, 0, &batch.logits_b, u64(token)*size_of(f32), size_of(f32))
-				qwen4_vk_hybrid_cmd_copy_end(&command, true)
+				qwen4_vk_hybrid_cmd_copy_end(&command, false)
 			}
 			shared_ff := cfg.shared_ff_len
 			gate_err := qwen4_vk_hybrid_batch_project(
@@ -2875,7 +2874,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			}
 			qwen4_vk_hybrid_cmd_copy_begin(&command)
 			qwen4_vk_hybrid_cmd_copy_raw(&command, &batch.sh_down_b, 0, &batch.combine_shared_b, 0, u64(tokens*width)*size_of(f32))
-			qwen4_vk_hybrid_cmd_copy_end(&command, true)
+			qwen4_vk_hybrid_cmd_copy_end(&command, false)
 			vk.cmd_barrier_compute(&command)
 		}
 		gpu_offset := 0
@@ -2893,7 +2892,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 			}
 			gpu_offset += int(bucket.count)
 		}
-		qwen4_vk_hybrid_compute_to_host(&command)
+		vk.cmd_barrier_host_read(&command)
 		async_fence, submit_err := qwen4_vk_hybrid_submit_async(executor, &command)
 		if submit_err != .None {
 			return submit_err
@@ -3010,7 +3009,7 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	qwen4_vk_hybrid_bind_set(&command, pipeline, batch.combine_set)
 	vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
 	vk.cmd_dispatch(&command, u32(qwen4_vk_hybrid_batch_ceil(width, 64)), u32(tokens))
-	qwen4_vk_hybrid_compute_to_host(&command)
+	vk.cmd_barrier_host_read(&command)
 	if command_err = vk.cmd_end_and_submit(&command); command_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
@@ -3021,7 +3020,6 @@ qwen4_vk_hybrid_batch_moe :: proc(
 	executor.counters.last_gpu_experts = gpu_entries
 	executor.counters.last_cpu_experts = cpu_entries
 	executor.counters.forwards += 1
-	executor.counters.tokens += u64(tokens)
 	_ = ff
 	return .None
 }
@@ -3078,10 +3076,14 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	mode: Qwen4_Vk_Hybrid_Batch_Mode,
 	snap_after_first: ^Qwen4_Vk_Hybrid_Snapshot = nil,
 	all_logits: []f32 = nil,
-) -> Qwen4_Vk_Hybrid_Error {
+) -> (err: Qwen4_Vk_Hybrid_Error) {
 	cfg := &weights.cfg
 	tokens_count := len(tokens)
 	batch := executor.batch
+	trunk_submitted := false
+	defer if err != .None && trunk_submitted {
+		executor.trunk_bind.poisoned = true
+	}
 	// The snap-after-first split is only live for a verify window of more
 	// than one token against a ready snapshot with device buffers.
 	snap := snap_after_first
@@ -3181,6 +3183,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		qwen4_vk_hybrid_cmd_copy_begin(&command)
 		qwen4_vk_hybrid_cmd_copy_raw(&command, &batch.ffn_mixed_b, 0, &batch.ffn_read_b, 0, u64(tokens_count*width)*size_of(f32))
 		qwen4_vk_hybrid_cmd_copy_end(&command, true)
+		trunk_submitted = true
 		if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 		}
@@ -3252,6 +3255,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			return gemv_err
 		}
 	}
+	vk.cmd_barrier_host_read(&command)
 	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
@@ -3268,6 +3272,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		state.ple.history = batch.ple_hist_roll
 	}
 	state.pos = start_pos+tokens_count
+	executor.counters.tokens += u64(tokens_count)
 	executor.profile.forwards += 1
 	return .None
 }

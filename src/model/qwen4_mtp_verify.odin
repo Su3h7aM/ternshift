@@ -165,11 +165,11 @@ qwen4_mtp_verify_sampled :: proc(
 	ensure(rng != nil, "sampler must not be nil")
 	ensure(len(draft_tokens) <= QWEN4_MTP_MAX_DRAFTS, "MTP draft window exceeds supported maximum")
 	ensure(len(draft_tokens) == 0 || len(draft_probs)%len(draft_tokens) == 0, "draft probabilities must contain whole vocabulary rows")
-	vocab := 0
+	vocab := len(target_probs)
 	if len(draft_tokens) > 0 {
 		vocab = len(draft_probs)/len(draft_tokens)
 	}
-	ensure(vocab > 0 || len(draft_tokens) == 0, "draft probability rows must not be empty")
+	ensure(vocab > 0, "probability rows must not be empty")
 	ensure(len(target_probs) == (len(draft_tokens)+1)*vocab, "target probabilities must contain K+1 vocabulary rows")
 	result: Qwen4_Mtp_Verify_Result
 	for draft, i in draft_tokens {

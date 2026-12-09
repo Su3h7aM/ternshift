@@ -189,6 +189,57 @@ qwen4_vk_hybrid_batch_max_diff :: proc(got, want: []f32) -> f32 {
 	return worst
 }
 
+@(test)
+test_qwen4_vk_hybrid_rejects_mid_token_retry :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	route := &fx.weights.blocks[0].ffn_gate_inp
+	route_data := route.data
+	tokens := [2]i32{5, 9}
+	modes := [2]bool{false, true}
+	for batched in modes {
+		qwen4_state_reset(&fx.state)
+		_, start_err := qwen4_vk_hybrid_forward_token(
+			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 3, 0,
+		)
+		if !testing.expect_value(t, start_err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		count := executor.counters.tokens
+		route.data = nil
+		failure: Qwen4_Vk_Hybrid_Error
+		if batched {
+			_, failure = qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], scratch = &fx.scratch, pool = &fx.pool)
+		} else {
+			_, failure = qwen4_vk_hybrid_forward_token(
+				&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, tokens[0], 1,
+			)
+		}
+		route.data = route_data
+		testing.expect_value(t, failure, Qwen4_Vk_Hybrid_Error.Unsupported_Weights)
+		testing.expect_value(t, executor.counters.tokens, count)
+		testing.expect_value(t, fx.state.pos, 1)
+		_, retry_err := qwen4_vk_hybrid_forward_token(
+			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, tokens[0], 1,
+		)
+		testing.expect_value(t, retry_err, Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	}
+	qwen4_state_reset(&fx.state)
+	_, reset_err := qwen4_vk_hybrid_forward_token(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 3, 0,
+	)
+	testing.expect_value(t, reset_err, Qwen4_Vk_Hybrid_Error.None)
+}
+
 @test
 test_qwen4_vk_hybrid_batch_invalid_arguments :: proc(t: ^testing.T) {
 	state: Qwen4_State
@@ -246,6 +297,7 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, result.count, 4)
 	testing.expect_value(t, fx.state.pos, 4)
+	testing.expect_value(t, executor.counters.tokens, u64(2*len(tokens)))
 	for index in 0 ..< 4 {
 		testing.expect_value(t, result.tokens[index], seq_argmax[index])
 		check := qwen4_check_logits(batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab])
