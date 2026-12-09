@@ -32,6 +32,7 @@ import "core:slice"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import "vendor:vulkan"
 import gguf "../gguf"
 import cpu "../cpu"
 import quant "../quant"
@@ -804,6 +805,63 @@ test_qwen4_vk_hybrid_dontneed_reclaims_second_shard :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_hybrid_device_limits :: proc(t: ^testing.T) {
+	limits := vulkan.PhysicalDeviceLimits{
+		maxComputeWorkGroupInvocations      = 1024,
+		maxComputeWorkGroupSize             = {1024, 1, 1},
+		maxPerStageDescriptorStorageBuffers = 16,
+		maxDescriptorSetStorageBuffers      = 16,
+		maxPerStageResources                = 16,
+	}
+	testing.expect(t, qwen4_vk_hybrid_device_limits_supported(limits, true))
+	limits.maxComputeWorkGroupInvocations = 512
+	testing.expect(t, !qwen4_vk_hybrid_device_limits_supported(limits, true))
+	testing.expect(t, qwen4_vk_hybrid_device_limits_supported(limits, false))
+	limits.maxComputeWorkGroupInvocations = 1024
+	limits.maxComputeWorkGroupSize[0] = 512
+	testing.expect(t, !qwen4_vk_hybrid_device_limits_supported(limits, true))
+	limits.maxComputeWorkGroupSize[0] = 1024
+	limits.maxPerStageDescriptorStorageBuffers = 15
+	testing.expect(t, !qwen4_vk_hybrid_device_limits_supported(limits, true))
+	limits.maxPerStageDescriptorStorageBuffers = 16
+	limits.maxDescriptorSetStorageBuffers = 15
+	testing.expect(t, !qwen4_vk_hybrid_device_limits_supported(limits, true))
+}
+
+@(test)
+test_qwen4_vk_hybrid_failed_upload_stays_nonresident :: proc(t: ^testing.T) {
+	executor: Qwen4_Vk_Hybrid_Executor
+	executor.allocator = context.allocator
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 1, 2, 4)) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	slabs: [1]Qwen4_Vk_Hybrid_Slab
+	executor.slabs = slabs[:]
+	blocks: [2]Qwen4_Block_Weights
+	weights := Qwen4_Weights{blocks = blocks[:]}
+	executor.weights = &weights
+	scores := [8]f32{9, 0, 0, 0, 3, 0, 0, 0}
+	profile := Residency_Profile{scores = scores[:]}
+	executor.residency_profile = &profile
+
+	qwen4_vk_hybrid_preload_from_profile(&executor)
+	testing.expect_value(t, executor.residency.used_slabs, 0)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+	testing.expect_value(t, executor.counters.uploads, u64(0))
+
+	testing.expect_value(t, residency_record_access(&executor.residency, 0, 0, 1), Residency_Access.Promoted)
+	slab := residency_slab_for(&executor.residency, 0, 0)
+	if !testing.expect_value(t, slab, 0) {
+		return
+	}
+	testing.expect(t, !qwen4_vk_hybrid_upload_promotion(&executor, slab))
+	testing.expect_value(t, executor.residency.used_slabs, 0)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+	testing.expect(t, !executor.residency.slabs[slab].occupant)
+}
+
+@(test)
 test_qwen4_vk_hybrid_plan_keeps_only_live_slabs :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 1, 2, 4), "one-slab manager must build") {
@@ -1253,6 +1311,7 @@ test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
 	}
 
 	for slot, index in executor.decode_submits {
+		testing.expect(t, !slot.in_flight)
 		testing.expectf(t, slot.buffer == initial[index].buffer, "decode slot %d must reuse its command buffer", index)
 		testing.expectf(t, slot.fence == initial[index].fence, "decode slot %d must reuse its fence", index)
 		// Each slot records at least once per token, so two tokens prove reuse.
@@ -1265,6 +1324,7 @@ test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
 			len(tokens),
 		)
 	}
+	testing.expect_value(t, executor.counters.tokens, u64(len(tokens)+1))
 }
 
 // test_qwen4_vk_hybrid_freeze_promotions pins the decode-mode switch: once the
