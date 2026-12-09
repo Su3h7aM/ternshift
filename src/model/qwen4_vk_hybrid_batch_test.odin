@@ -1505,6 +1505,21 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 }
 
 @(test)
+test_qwen4_batch_quantized_mat_dispatch :: proc(t: ^testing.T) {
+	batch: Qwen4_Vk_Hybrid_Batch
+	kernels := [3]Qwen4_Vk_Hybrid_Gemv{.Q8_0, .BF16, .IQ4_XS}
+	for kernel in kernels {
+		batch.gemv_m_pipes[kernel].pipeline = 1
+		testing.expect_value(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, kernel, 2048, 1), false)
+		for tokens in 2 ..= 8 {
+			testing.expect_value(t, qwen4_vk_hybrid_batch_gemv_m_capable(&batch, kernel, 2048, tokens), true)
+		}
+	}
+	batch.gemv_m_pipes[.Q6_K].pipeline = 1
+	testing.expect_value(t, qwen4_vk_hybrid_batch_gemv_m_capable(&batch, .Q6_K, 2048, 1), true)
+}
+
+@(test)
 test_qwen4_prefill_expert_group_limits :: proc(t: ^testing.T) {
 	buckets: [9]Qwen4_Route_Bucket
 	for &bucket in buckets {

@@ -1639,9 +1639,9 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 	case .F32:
 		return false
 	case .BF16:
-		return cols > 0 && cols%8 == 0
+		return tokens > 1 && cols > 0 && cols%8 == 0
 	case .Q8_0, .IQ4_XS:
-		return qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
+		return tokens > 1 && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .Q4_K, .Q5_K, .Q6_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
 		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
@@ -2697,9 +2697,12 @@ qwen4_vk_hybrid_batch_record_route :: proc(
 	cfg := &executor.weights.cfg
 	experts := cfg.expert_count
 	width := cfg.embedding_length
-	qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(
-		executor, batch, command, .Q8_0, batch.proj_router[layer], experts, width, tokens,
-	) or_return
+	set := batch.proj_router[layer]
+	if tokens == 1 {
+		qwen4_vk_hybrid_dispatch_gemv(executor, command, .Q8_0, set, experts, width, 0) or_return
+	} else {
+		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, .Q8_0, set, experts, width, tokens) or_return
+	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_dispatch_route(executor, command, batch.router_set, tokens)
 	return .None
