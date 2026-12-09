@@ -563,11 +563,15 @@ open_qwen4_vk_engine :: proc(
 	prof_path, prof_loaded := qwen4_residency_load(session, &engine.profile)
 	engine.profile_path = prof_path
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
+	options.max_seq = state.max_seq
 	options.residency_profile = prof_loaded ? &engine.profile : nil
 	options.profile_path = prof_path
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
 	if exec_err != .None {
 		failure = model.qwen4_vk_hybrid_error_string(exec_err)
+		if exec_err == .Context_Exceeds_VRAM {
+			failure = fmt.tprintf("%s (requested context: %d tokens)", failure, budget)
+		}
 		if exec_err == .Vulkan {
 			if vk_err := model.qwen4_vk_hybrid_last_vk_error(&engine.exec); vk_err != .None {
 				failure = fmt.tprintf("%s (%s)", failure, vk.vk_error_string(vk_err))

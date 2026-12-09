@@ -90,8 +90,8 @@ QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES :: u64(24) << 20
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS :: 8
 
 // QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES is layout space held back from the slab
-// pool for batch scratch and one snapshot (~63 MiB recurrent snapshot plus
-// the token-major buffers). The 512-token buffers stay inside this reserve
+// pool for context-independent batch scratch and one snapshot (~63 MiB
+// recurrent snapshot plus token-major buffers). The 512-token buffers stay inside this reserve
 // by aliasing phase-disjoint device buffers onto shared allocations (see
 // `qwen4_vk_hybrid_batch_alloc_buffers`): PLE scratch rides the pre-mix
 // scratch, the QSA pack/attention rows ride the recurrent-only GDN buffers
@@ -742,7 +742,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	q_dim := cfg.head_count*cfg.key_length
 	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
-	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
+	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, state.max_seq, max_tok)
 	ple_in := max(2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length, 1)
 	batch.has_ple = len(cfg.ple.layers) > 0
 	dev := vk.Buffer_Kind.Device_Local
@@ -789,8 +789,8 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.moe_gate_b, dev, moe_ff*max_tok},
 		{&batch.moe_up_b, dev, moe_ff*max_tok},
 		{&batch.moe_sw_b, dev, moe_ff*max_tok},
-		{&batch.score_b, dev, pools*max_tok},
-		{&batch.list_b, dev, qwen4_vk_qsa_list_words(state.max_seq, qwen4_state_compress_ratio(cfg))*max_tok},
+		{&batch.score_b, dev, score_words},
+		{&batch.list_b, dev, list_words},
 		{&batch.ffn_read_b, readback, width*max_tok},
 		{&batch.res_read_b, readback, hidden*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY},
 		{&batch.ple_emb_b, host, ple_in*max_tok},

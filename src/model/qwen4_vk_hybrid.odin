@@ -165,12 +165,7 @@ QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS :: 8
 // `Options.vram_total_bytes` (for example 6.8 GiB) is honoured as given.
 QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES :: u64(4600) << 20
 
-// QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS is the sequence length the layout
-// reserves state space for when planning slabs. The bound state allocates its
-// actual caches lazily; reserving for 4,096 positions (about 0.25 GiB at the
-// observed geometry) keeps the accounted total inside the budget for the
-// state sizes decode runs actually bind.
-QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS :: 4096
+QWEN4_VK_HYBRID_DEFAULT_MAX_SEQ :: 4096
 
 // QWEN4_VK_HYBRID_STAMP_COUNT is the GPU timestamp slots written into every
 // trunk command buffer: submission start, after combine + post-inject, after
@@ -243,6 +238,7 @@ Qwen4_Vk_Hybrid_Error :: enum {
 	Residency_Init_Failed,
 	Vulkan,
 	Non_Finite_Logits,
+	Context_Exceeds_VRAM,
 }
 
 // Qwen4_Vk_Hybrid_Options configures an executor.
@@ -254,6 +250,8 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // full hybrid run can keep the whole plan inside one budget. `slab_limit` caps
 // the pool at a fixed slot count instead of deriving it from the budget, which
 // is what the placement tests use to pin all-VRAM, mixed and all-RAM splits.
+// `max_seq` is the largest state the GPU trunk can bind. Zero selects up to
+// `QWEN4_VK_HYBRID_DEFAULT_MAX_SEQ` positions, limited by the model context.
 // `profile` enables the wall-clock stage counters. `cpu_threads` sizes the fast
 // CPU expert workspace and defaults to `QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS`.
 // `freeze_promotions` starts with the promotion policy off, which is what a
@@ -270,6 +268,7 @@ Qwen4_Vk_Hybrid_Error :: enum {
 Qwen4_Vk_Hybrid_Options :: struct {
 	vram_total_bytes:    u64,
 	reserved_vram_bytes: u64,
+	max_seq:             int,
 	slab_limit:          int,
 	cpu_threads:         int,
 	low_priority:        bool,
@@ -862,15 +861,14 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	cpu_refs:          []Qwen4_Moe_Cpu_Expert_Ref,
 	shared_gate_host:  [1]f32,
 	// GPU dense trunk state. `trunk_enabled` is decided once at init from the
-	// weights and the device alignment; `trunk_dense_bytes` and
-	// `state_estimate_bytes` are what the residency layout reserved for the
-	// trunk weights and the (lazily allocated) recurrent/KV state.
+	// weights and the device alignment. The recurrent/KV state is allocated
+	// lazily up to the planned context length.
 	alignment:         u64,
 	trunk_enabled:     bool,
 	router_mode:       Qwen4_Router_Mode,
 	router_vram_bytes: u64,
 	trunk_dense_bytes: u64,
-	state_estimate_bytes: u64,
+	max_seq:           int,
 	trunk_buffers:     Qwen4_Vk_Hybrid_Trunk_Buffers,
 	trunk_bind:        Qwen4_Vk_Hybrid_Bind_State,
 	// batch is the lazily built token-parallel workspace (QW4-I3); nil until
@@ -946,6 +944,8 @@ qwen4_vk_hybrid_error_string :: proc(err: Qwen4_Vk_Hybrid_Error) -> string {
 		return "Vulkan operation failed"
 	case .Non_Finite_Logits:
 		return "no finite logits"
+	case .Context_Exceeds_VRAM:
+		return "Qwen4 context and fixed Vulkan allocations exceed the VRAM budget"
 	}
 	return "unknown error"
 }
@@ -969,7 +969,8 @@ qwen4_vk_hybrid_init :: proc(
 		weights.cfg.trunk_block_count <= 0 || weights.cfg.expert_count <= 0 ||
 		weights.cfg.expert_used_count <= 0 || weights.cfg.expert_used_count > weights.cfg.expert_count ||
 		weights.cfg.embedding_length <= 0 || weights.cfg.expert_ff_len <= 0 ||
-		weights.cfg.shared_ff_len <= 0 {
+		weights.cfg.shared_ff_len <= 0 || options.max_seq < 0 ||
+		(weights.cfg.context_length > 0 && options.max_seq > weights.cfg.context_length) {
 		return .Invalid_Argument
 	}
 
@@ -3054,48 +3055,71 @@ qwen4_vk_hybrid_trunk_dense_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
 	return total
 }
 
-// qwen4_vk_hybrid_state_estimate_bytes reserves the recurrent/KV/PLE state
-// space of a `QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS`-position sequence in the
-// residency layout. The device KV caches store packed f16 pairs (matching the
-// CPU f16 KV cache), while GDN, indexer and PLE histories stay f32.
 @(private)
-qwen4_vk_hybrid_state_estimate_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
+Qwen4_Vk_State_Buffer :: enum {
+	Recurrent, Conv, K, V, Index_Raw, Index_Pool, Pool_Scores, Token_List, Ple_Conv, Ple_Weight,
+}
+
+@(private)
+Qwen4_Vk_State_Size :: struct {
+	layer_bytes: u64,
+	stride:      u64,
+	bytes:       u64,
+}
+
+@(private)
+qwen4_vk_hybrid_state_sizes :: proc(
+	weights: ^Qwen4_Weights,
+	max_seq: int,
+	alignment: u64,
+) -> (sizes: [Qwen4_Vk_State_Buffer]Qwen4_Vk_State_Size, total: u64) {
 	cfg := &weights.cfg
-	slots := QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS
-	if cfg.context_length > 0 && cfg.context_length < slots {
-		slots = cfg.context_length
-	}
-	if slots <= 0 {
-		slots = QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS
-	}
-	kv_dim := cfg.head_count_kv*cfg.key_length
-	idx_dim := cfg.indexer_key_length
-	pools := max(qwen4_state_pool_count(cfg, slots), 1)
-	recurrent_layers := 0
-	attention_layers := 0
-	ple_layers := 0
+	buffer_alignment := max(alignment, QWEN4_VK_HYBRID_ALIGNMENT_FLOOR)
+	rec_count, attn_count: u64
+	has_ple := false
 	for &block in weights.blocks {
 		if block.kind == .Recurrent {
-			recurrent_layers += 1
+			rec_count += 1
 		} else {
-			attention_layers += 1
+			attn_count += 1
 		}
-		if block.has_ple {
-			ple_layers += 1
+		has_ple = has_ple || block.has_ple
+	}
+	rec_bytes := u64(cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size)*size_of(f32)
+	conv_bytes := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
+	kv_bytes := u64(max_seq)*u64(cfg.head_count_kv*cfg.key_length)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+	idx_bytes := u64(cfg.indexer_key_length)*size_of(f32)
+	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, max_seq, 1)
+	layer_sizes := [Qwen4_Vk_State_Buffer]u64{
+		.Recurrent   = rec_bytes,
+		.Conv        = conv_bytes,
+		.K           = kv_bytes,
+		.V           = kv_bytes,
+		.Index_Raw   = u64(max_seq)*idx_bytes,
+		.Index_Pool  = u64(score_words)*idx_bytes,
+		.Pool_Scores = u64(score_words)*size_of(f32),
+		.Token_List  = u64(list_words)*size_of(u32),
+		.Ple_Conv    = 0,
+		.Ple_Weight  = 0,
+	}
+	for layer_bytes, kind in layer_sizes {
+		if kind == .Recurrent || kind == .Ple_Conv || kind == .Ple_Weight {
+			continue
 		}
+		count := rec_count if kind == .Conv else attn_count
+		stride := qwen4_vk_hybrid_align_up(layer_bytes, buffer_alignment)
+		sizes[kind] = {layer_bytes, stride, max(count*stride, 1)}
 	}
-	state_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size +
-		(cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
-	total := u64(recurrent_layers)*u64(state_elems)*size_of(f32)
-	kv_bytes := u64(2*slots*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
-	idx_bytes := u64(slots*idx_dim + pools*idx_dim)*size_of(f32)
-	total = saturating_add(total, u64(attention_layers)*(kv_bytes + idx_bytes))
-	if ple_layers > 0 {
-		history := (cfg.ple.conv_kernel-1)*cfg.ple.ngram_size
-		ple_elems := cfg.hc_count*cfg.embedding_length*(history+cfg.ple.conv_kernel)
-		total = saturating_add(total, u64(ple_layers)*u64(ple_elems)*size_of(f32))
+	sizes[.Recurrent] = {rec_bytes, rec_bytes, max(rec_count*rec_bytes, size_of(f32))}
+	hidden := u64(cfg.hc_count*cfg.embedding_length)
+	if has_ple {
+		sizes[.Ple_Conv].bytes = hidden*u64((cfg.ple.conv_kernel-1)*cfg.ple.ngram_size)*size_of(f32)
+		sizes[.Ple_Weight].bytes = hidden*u64(cfg.ple.conv_kernel)*size_of(f32)
 	}
-	return total
+	for size in sizes {
+		total = saturating_add(total, size.bytes)
+	}
+	return
 }
 
 // qwen4_vk_hybrid_prepare_layout sizes one expert slab, computes the bytes the
@@ -3120,7 +3144,13 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	}
 	if executor.trunk_enabled {
 		executor.trunk_dense_bytes = qwen4_vk_hybrid_trunk_dense_bytes(weights)
-		executor.state_estimate_bytes = qwen4_vk_hybrid_state_estimate_bytes(weights)
+		executor.max_seq = options.max_seq
+		if executor.max_seq == 0 {
+			executor.max_seq = QWEN4_VK_HYBRID_DEFAULT_MAX_SEQ
+			if weights.cfg.context_length > 0 {
+				executor.max_seq = min(executor.max_seq, weights.cfg.context_length)
+			}
+		}
 	}
 
 	max_gate: u64
@@ -3194,15 +3224,15 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	}
 	// The layout reserves the MoE dense weights, the whole GPU trunk (when
 	// enabled) and the caller's own reservation as dense VRAM, and the
-	// recurrent/KV state estimate as KV/SSM space; whatever budget remains
+	// recurrent/KV state as KV/SSM space; whatever budget remains
 	// becomes hot L1 slabs.
 	reserved := saturating_add(saturating_add(dense_bytes, executor.trunk_dense_bytes), options.reserved_vram_bytes)
+	state_bytes: u64
 	if executor.trunk_enabled {
-		// Hold back room for the batched workspace and one exact snapshot
-		// (QW4-I3) so the accounted total stays inside the same budget. The
-		// batch's offload scratch slab is one more slab-stride allocation
-		// inside that reserve.
+		_, state_bytes = qwen4_vk_hybrid_state_sizes(weights, executor.max_seq, alignment)
+		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, executor.max_seq, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
 		batch_reserve := saturating_add(QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES, executor.slab_stride)
+		batch_reserve = saturating_add(batch_reserve, u64(score_words)*size_of(f32) + u64(list_words)*size_of(u32))
 		reserved = saturating_add(reserved, batch_reserve)
 	}
 	router_env, router_env_found := os.lookup_env("TERNSHIFT_QWEN4_GPU_ROUTER", context.temp_allocator)
@@ -3213,7 +3243,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		weights.cfg.embedding_length,
 		router_total_bytes,
 		reserved,
-		executor.state_estimate_bytes,
+		state_bytes,
 		plan_budget,
 		router_disabled,
 	)
@@ -3224,20 +3254,23 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	}
 	layout := residency_layout_for({
 		dense_vram_bytes  = reserved,
-		kv_ssm_vram_bytes = executor.state_estimate_bytes,
+		kv_ssm_vram_bytes = state_bytes,
 		expert_slab_bytes = executor.slab_stride,
 		total_experts     = qwen4_total_experts(weights),
 		vram_budget_bytes = plan_budget,
 	})
+	if executor.trunk_enabled && layout.reserved_bytes > plan_budget {
+		return .Context_Exceeds_VRAM
+	}
 	if options.slab_limit > 0 && options.slab_limit < layout.total_slabs {
 		// `residency_manager_init` re-derives the count from the budget, so the
 		// clamp is expressed as the exact budget that yields it.
-		target := saturating_add(reserved, executor.state_estimate_bytes)
+		target := saturating_add(reserved, state_bytes)
 		target = saturating_add(target, RESIDENCY_HEADROOM_BYTES)
 		target = saturating_add(target, u64(options.slab_limit)*executor.slab_stride)
 		layout = residency_layout_for({
 			dense_vram_bytes  = reserved,
-			kv_ssm_vram_bytes = executor.state_estimate_bytes,
+			kv_ssm_vram_bytes = state_bytes,
 			expert_slab_bytes = executor.slab_stride,
 			total_experts     = qwen4_total_experts(weights),
 			vram_budget_bytes = target,
@@ -5302,6 +5335,9 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		len(state.attention) != cfg.trunk_block_count || len(state.res_hc) < hidden {
 		return .Invalid_Argument
 	}
+	if state.max_seq > executor.max_seq {
+		return .Context_Exceeds_VRAM
+	}
 	bind := &executor.trunk_bind
 	if bind.poisoned && !force_sync {
 		return .Invalid_Argument
@@ -5321,7 +5357,6 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
 	conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
 	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
-	has_ple := false
 	for layer in 0 ..< cfg.trunk_block_count {
 		block := &executor.weights.blocks[layer]
 		switch block.kind {
@@ -5337,7 +5372,6 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 			}
 		}
 		if block.has_ple {
-			has_ple = true
 			ple := &state.ple
 			if !ple.has_table || len(ple.conv_weight) != hidden*cfg.ple.conv_kernel ||
 				len(ple.conv_hist) != (cfg.ple.conv_kernel-1)*cfg.ple.ngram_size*hidden {
@@ -5348,22 +5382,19 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 
 	qwen4_vk_hybrid_destroy_bind_buffers(executor)
 	bind = &executor.trunk_bind
-	alignment := executor.alignment
-	if alignment == 0 {
-		alignment = QWEN4_VK_HYBRID_ALIGNMENT_FLOOR
-	}
-	conv_layer := u64(conv_elems)*size_of(f32)
-	bind.conv_stride = qwen4_vk_hybrid_align_up(conv_layer, alignment)
-	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
-	bind.k_stride = qwen4_vk_hybrid_align_up(k_layer, alignment)
-	idx_raw_layer := u64(state.max_seq*idx_dim)*size_of(f32)
-	bind.idx_raw_stride = qwen4_vk_hybrid_align_up(idx_raw_layer, alignment)
-	idx_pool_layer := u64(pools*idx_dim)*size_of(f32)
-	bind.idx_pool_stride = qwen4_vk_hybrid_align_up(idx_pool_layer, alignment)
-	score_layer := u64(pools)*size_of(f32)
-	bind.score_stride = qwen4_vk_hybrid_align_up(score_layer, alignment)
-	list_layer := u64(qwen4_vk_qsa_list_words(state.max_seq, qwen4_state_compress_ratio(cfg)))*size_of(u32)
-	bind.list_stride = qwen4_vk_hybrid_align_up(list_layer, alignment)
+	sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, state.max_seq, executor.alignment)
+	conv_layer := sizes[.Conv].layer_bytes
+	k_layer := sizes[.K].layer_bytes
+	idx_raw_layer := sizes[.Index_Raw].layer_bytes
+	idx_pool_layer := sizes[.Index_Pool].layer_bytes
+	score_layer := sizes[.Pool_Scores].layer_bytes
+	list_layer := sizes[.Token_List].layer_bytes
+	bind.conv_stride = sizes[.Conv].stride
+	bind.k_stride = sizes[.K].stride
+	bind.idx_raw_stride = sizes[.Index_Raw].stride
+	bind.idx_pool_stride = sizes[.Index_Pool].stride
+	bind.score_stride = sizes[.Pool_Scores].stride
+	bind.list_stride = sizes[.Token_List].stride
 
 	rec_count := 0
 	attn_count := 0
@@ -5377,32 +5408,27 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 			attn_count += 1
 		}
 	}
-	allocations: [8]struct {
-		buffer: ^vk.Buffer,
-		bytes:  u64,
-	} = {
-		{&bind.recurrent, max(u64(rec_count*rec_elems), 1)*size_of(f32)},
-		{&bind.conv, max(u64(rec_count)*bind.conv_stride, 1)},
-		{&bind.k_cache, max(u64(attn_count)*bind.k_stride, 1)},
-		{&bind.v_cache, max(u64(attn_count)*bind.k_stride, 1)},
-		{&bind.idx_raw, max(u64(attn_count)*bind.idx_raw_stride, 1)},
-		{&bind.idx_pool, max(u64(attn_count)*bind.idx_pool_stride, 1)},
-		{&bind.pool_scores, max(u64(attn_count)*bind.score_stride, 1)},
-		{&bind.token_list, max(u64(attn_count)*bind.list_stride, 1)},
+	buffers := [Qwen4_Vk_State_Buffer]^vk.Buffer{
+		.Recurrent   = &bind.recurrent,
+		.Conv        = &bind.conv,
+		.K           = &bind.k_cache,
+		.V           = &bind.v_cache,
+		.Index_Raw   = &bind.idx_raw,
+		.Index_Pool  = &bind.idx_pool,
+		.Pool_Scores = &bind.pool_scores,
+		.Token_List  = &bind.token_list,
+		.Ple_Conv    = &bind.ple_conv,
+		.Ple_Weight  = &bind.ple_conv_weight,
 	}
-	for allocation in allocations {
-		if err := qwen4_vk_hybrid_create_buffer(executor, allocation.buffer, allocation.bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); err != .None {
-			qwen4_vk_hybrid_destroy_bind_buffers(executor)
-			return err
+	for buffer, kind in buffers {
+		if sizes[kind].bytes == 0 {
+			continue
 		}
-	}
-	if has_ple {
-		ple := &state.ple
-		if err := qwen4_vk_hybrid_create_buffer(executor, &bind.ple_conv, u64(len(ple.conv_hist))*size_of(f32), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
-			qwen4_vk_hybrid_destroy_bind_buffers(executor)
-			return err
+		usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}
+		if kind == .Ple_Conv || kind == .Ple_Weight {
+			usage -= {.TRANSFER_SRC}
 		}
-		if err := qwen4_vk_hybrid_create_buffer(executor, &bind.ple_conv_weight, u64(len(ple.conv_weight))*size_of(f32), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+		if err := qwen4_vk_hybrid_create_buffer(executor, buffer, sizes[kind].bytes, .Device_Local, usage); err != .None {
 			qwen4_vk_hybrid_destroy_bind_buffers(executor)
 			return err
 		}
@@ -5708,6 +5734,12 @@ qwen4_vk_qsa_list_words :: proc(max_seq, kpool: int) -> int {
 		return 1
 	}
 	return cpu.QWEN4_QSA_TOP_K+kpool
+}
+
+@(private)
+qwen4_vk_qsa_scratch_words :: proc(cfg: ^Qwen4_Config, max_seq, rows: int) -> (scores, compact_list: int) {
+	return max(qwen4_state_pool_count(cfg, max_seq), 1)*rows,
+		qwen4_vk_qsa_list_words(max_seq, qwen4_state_compress_ratio(cfg))*rows
 }
 
 // qwen4_vk_hybrid_record_qsa records one full-attention mixer at `pos`: the
