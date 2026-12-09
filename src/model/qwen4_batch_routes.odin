@@ -305,19 +305,7 @@ qwen4_batch_routes_build :: proc(
 		br.expert_scratch.count[expert_id] += 1
 	}
 
-	// Prefix pass: ascending active experts, CSR offsets, fill cursors.
-	active_count := 0
-	running: i32 = 0
-	for count, expert_index in br.expert_scratch.count {
-		if count > 0 {
-			br.active_storage[active_count] = i32(expert_index)
-			br.offsets_storage[active_count] = running
-			br.expert_scratch.cursor[expert_index] = running
-			running += count
-			active_count += 1
-		}
-	}
-	br.offsets_storage[active_count] = running
+	qwen4_batch_routes_prefix(br, token_count, total)
 
 	// Pass 2: stable fill in token-major order.
 	for token in 0 ..< token_count {
@@ -335,11 +323,27 @@ qwen4_batch_routes_build :: proc(
 		}
 	}
 
+	return true
+}
+
+@(private)
+qwen4_batch_routes_prefix :: proc(br: ^Qwen4_Batch_Routes, token_count, total: int) {
+	active_count := 0
+	running: i32 = 0
+	for count, expert_index in br.expert_scratch.count {
+		if count > 0 {
+			br.active_storage[active_count] = i32(expert_index)
+			br.offsets_storage[active_count] = running
+			br.expert_scratch.cursor[expert_index] = running
+			running += count
+			active_count += 1
+		}
+	}
+	br.offsets_storage[active_count] = running
 	br.token_count = token_count
 	br.active_experts = br.active_storage[:active_count]
 	br.bucket_offsets = br.offsets_storage[:active_count + 1]
 	br.entries = br.entries_storage[:total]
-	return true
 }
 
 // qwen4_batch_routes_split_by_slabs partitions the active buckets of the last

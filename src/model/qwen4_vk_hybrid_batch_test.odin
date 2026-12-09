@@ -586,11 +586,128 @@ test_qwen4_vk_hybrid_batch_resident_experts_and_fences :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect(t, executor.counters.batched_blocks > before)
-	testing.expect_value(t, metrics.step.fence_waits, u64(fx.cfg.trunk_block_count+1))
+	if executor.ctx.caps.timeline_semaphore {
+		testing.expect_value(t, metrics.step.fence_waits, u64(1))
+		testing.expect_value(t, metrics.step.submits, u64(fx.cfg.trunk_block_count+1))
+	} else {
+		testing.expect_value(t, metrics.step.fence_waits, u64(fx.cfg.trunk_block_count+1))
+	}
 	for index in 0 ..< len(tokens) {
 		row := index*shape.vocab
 		check := qwen4_check_logits(got[row:][:shape.vocab], want[row:][:shape.vocab])
 		testing.expectf(t, check.cosine >= 0.99999, "row %d cosine %.9f", index, check.cosine)
+	}
+}
+
+@(test)
+test_qwen4_vk_verify_graph_mixed_residency :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	shape := fx.shape
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x1245ab13}
+	for &block in fx.weights.blocks {
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+		mem.zero(raw_data(block.ffn_gate_inp.data), len(block.ffn_gate_inp.data))
+	}
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 3}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !executor.ctx.caps.timeline_semaphore {
+		fmt.println("skipping verify graph test: timeline semaphores unavailable")
+		return
+	}
+	placements := [?][2]int{{0, 0}, {1, 0}, {1, 1}}
+	for placement, slab in placements {
+		layer, expert := placement[0], placement[1]
+		if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		residency_place_expert(&executor.residency, slab, layer, expert)
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	snaps: [2]Qwen4_Vk_Hybrid_Snapshot
+	defer for &snap in snaps {
+		qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	}
+	for &snap in snaps {
+		if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+	}
+	tokens := [?]i32{5, 9, 3, 12, 4, 8, 11, 19, 23, 29, 31, 2, 7, 3}
+	windows := [?]int{4, 4, 3, 3}
+	want := make([]f32, len(tokens)*shape.vocab)
+	defer delete(want)
+	want_res := make([]f32, len(tokens)*fx.state.hidden)
+	defer delete(want_res)
+	executor.ctx.caps.timeline_semaphore = false
+	pos := 0
+	for count in windows {
+		_, err := qwen4_vk_hybrid_verify_batch(
+			&executor, &fx.state, tokens[pos:][:count],
+			want[pos*shape.vocab:][:count*shape.vocab], want_res[pos*fx.state.hidden:][:count*fx.state.hidden],
+			&fx.scratch, &fx.pool, &snaps[0],
+		)
+		if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		pos += count
+	}
+	qwen4_state_reset(&fx.state)
+	executor.ctx.caps.timeline_semaphore = true
+	before := executor.counters
+	want_ppl, got_ppl: Perplexity_Acc
+	total_kld: f64
+	pos = 0
+	for count, round in windows {
+		got: [4*QWEN4_VK_HYBRID_BATCH_SHAPE.vocab]f32
+		got_res: [4*QWEN4_VK_HYBRID_BATCH_SHAPE.width*QWEN4_VK_HYBRID_BATCH_SHAPE.streams]f32
+		snap := &snaps[round == len(windows)-1 ? 1 : 0]
+		result, err := qwen4_vk_hybrid_verify_batch(
+			&executor, &fx.state, tokens[pos:][:count], got[:count*shape.vocab], got_res[:count*fx.state.hidden],
+			&fx.scratch, &fx.pool, snap,
+		)
+		if !testing.expectf(t, err == .None, "graph verify round %d: %v (%v)", round, err, executor.last_vk_error) {
+			return
+		}
+		for token in 0 ..< count {
+			row := got[token*shape.vocab:][:shape.vocab]
+			ref := want[(pos+token)*shape.vocab:][:shape.vocab]
+			testing.expect_value(t, result.tokens[token], i32(qwen4_batch_argmax(ref)))
+			qwen4_verify_expect_logits(t, row, ref, count, token)
+			if pos+token+1 < len(tokens) {
+				want_loss, got_loss, kld := qwen4_spec_quality_row(ref, row, tokens[pos+token+1])
+				add(&want_ppl, want_loss)
+				add(&got_ppl, got_loss)
+				total_kld += kld
+			}
+			qwen4_verify_expect_close(t,
+				got_res[token*fx.state.hidden:][:fx.state.hidden],
+				want_res[(pos+token)*fx.state.hidden:][:fx.state.hidden], count, token, "residual")
+		}
+		pos += count
+	}
+	relative_ppl := ppl(&got_ppl)/ppl(&want_ppl)-1
+	mean_kld := total_kld/f64(len(tokens)-1)
+	testing.expectf(t, math.abs(relative_ppl) <= 1e-3, "relative PPL difference: %g", relative_ppl)
+	testing.expectf(t, math.abs(mean_kld) <= 1e-5, "mean KL divergence: %g", mean_kld)
+	graph := &executor.batch.verify_graph
+	if !testing.expect_value(t, graph.ready_value, u64(len(windows)*fx.cfg.trunk_block_count)) {
+		return
+	}
+	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(len(tokens)*len(placements)))
+	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(len(tokens)))
+	testing.expect_value(t, graph.layers[0].route.reuse_count, u64(3))
+	testing.expect_value(t, graph.layers[1].route.reuse_count, u64(len(windows)))
+	for &layer in graph.layers {
+		testing.expect_value(t, layer.experts.reuse_count, u64(2))
 	}
 }
 

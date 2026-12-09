@@ -13,6 +13,8 @@
 //     cache and history helpers a forward pass uses.
 //   - `os_profile_linux.odin`: `Execution_Profile`, a Linux host snapshot and
 //     the resource policy below.
+//   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
+//     resident-expert planning and timeline readback for CPU misses.
 //
 // Execution profiles
 // `Balanced` (the default) and `Performance` both use every physical CPU core.
