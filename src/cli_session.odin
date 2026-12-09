@@ -258,7 +258,14 @@ open_session :: proc(
 				fmt.eprintfln("ternshift: %s", failure)
 				return session, false
 			}
-		} else if failure := open_qwen4_vk_engine(session, positions, resources.threads, qwen4_vk_vram_budget_for(resources), vk_profile); failure != "" {
+		} else if failure := open_qwen4_vk_engine(
+			session,
+			positions,
+			resources.threads,
+			qwen4_vk_vram_budget_for(resources),
+			vk_profile,
+			resources.gpu.low_priority,
+		); failure != "" {
 			if device == .Vk {
 				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", failure)
 				return session, false
@@ -462,15 +469,45 @@ qwen4_residency_load :: proc(session: ^Session, out: ^model.Residency_Profile) -
 	return prof_path, loaded
 }
 
+// qwen4_vk_exec_options maps the runtime resource profile onto the Qwen4
+// Vulkan executor options. `low_priority` comes straight from
+// `model.os_profile_compute_budget`, so a Balanced run keeps the driver's low
+// queue priority instead of silently taking the default. The residency fields
+// are left empty here and filled in by the caller once the heat profile is
+// loaded.
+@(private)
+qwen4_vk_exec_options :: proc(
+	vram_budget_bytes: u64,
+	threads: int,
+	profile: bool,
+	low_priority: bool,
+) -> model.Qwen4_Vk_Hybrid_Options {
+	return {
+		vram_total_bytes = vram_budget_bytes,
+		cpu_threads = threads,
+		low_priority = low_priority,
+		profile = profile,
+	}
+}
+
 // open_qwen4_vk_engine uploads the dense trunk and the routed-expert slabs to a
 // Vulkan device and keeps the host side of the hybrid driver (state, kernel
 // workspace and pool) beside it. `profile` turns on the executor's wall-clock
 // stage counters. `vram_budget_bytes` is already mapped by
-// `qwen4_vk_vram_budget_for`. It returns an empty string on success; on failure
-// every part already acquired is released and the message names the stage,
-// including the Vulkan failure behind a generic executor error.
+// `qwen4_vk_vram_budget_for`. `low_priority` asks the driver for a low global
+// queue priority, which is what a Balanced run needs to keep the desktop
+// responsive. It returns an empty string on success; on failure every part
+// already acquired is released and the message names the stage, including the
+// Vulkan failure behind a generic executor error.
 @(private)
-open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, vram_budget_bytes: u64, profile: bool) -> (failure: string) {
+open_qwen4_vk_engine :: proc(
+	session: ^Session,
+	budget: int,
+	threads: int,
+	vram_budget_bytes: u64,
+	profile: bool,
+	low_priority: bool,
+) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Vk_Engine)
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 Vulkan engine: %v", allocation_err)
@@ -496,19 +533,10 @@ open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, vram_budge
 
 	prof_path, prof_loaded := qwen4_residency_load(session, &engine.profile)
 	engine.profile_path = prof_path
-	// `Qwen4_Vk_Hybrid_Options` carries no queue-priority switch yet, so a
-	// balanced Qwen4 run keeps the driver's default queue priority.
-	exec_err := model.qwen4_vk_hybrid_init(
-		&engine.exec,
-		&session.qwen4,
-		model.Qwen4_Vk_Hybrid_Options {
-			vram_total_bytes  = vram_budget_bytes,
-			cpu_threads       = threads,
-			profile           = profile,
-			residency_profile = prof_loaded ? &engine.profile : nil,
-			profile_path      = prof_path,
-		},
-	)
+	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority)
+	options.residency_profile = prof_loaded ? &engine.profile : nil
+	options.profile_path = prof_path
+	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
 	if exec_err != .None {
 		failure = model.qwen4_vk_hybrid_error_string(exec_err)
 		if exec_err == .Vulkan {
