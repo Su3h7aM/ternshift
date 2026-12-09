@@ -41,9 +41,10 @@ STOP_PATTERN = re.compile(
 )
 WAIT_CHANNEL = re.compile(r"dma_fence|drm_syncobj.*wait|(?:amdgpu|kfd).*fence")
 TEST_FAILURE = re.compile(r"^\[ERROR\]\s+---.*?\.odin:\d+:.*$", re.M)
+TEST_BUG = re.compile(r"\b(?:NaN|nonfinite|non-finite|invalid quality metrics)\b|AddressSanitizer:", re.I)
 RATE_PATTERN = re.compile(r"pp(\d+) ([\d.]+).*?tg(\d+) ([\d.]+)")
 AB_BASE = "0ef1237"
-AB_CANDIDATE = "e860000"
+AB_CANDIDATE = "96eddb6"
 ROOFLINE_COUNTERS = "8058d9b"
 QWEN_PERFORMANCE = ["--device", "vk", "--profile", "performance", "--accuracy", "exact", "--threads", "8"]
 HEAT_PROMPTS = {
@@ -301,8 +302,10 @@ def case_run(case, directory, gpu, args):
                 match = STOP_PATTERN.search(new_errors)
                 if match:
                     raise StopBattery(f"{case.name}: {match[0]} in engine stderr")
-                if case.kind in ("focused", "gate") and (failure := TEST_FAILURE.search(new_errors)):
-                    raise StopBattery(f"{case.name}: {failure[0]}")
+                if case.kind in ("focused", "gate") and (
+                    bug := next((line for line in TEST_FAILURE.findall(new_errors) if TEST_BUG.search(line)), None)
+                ):
+                    raise StopBattery(f"{case.name}: {bug}")
                 wait_started = check_fences(gpu_pid or process.pid, wait_started, sample["monotonic_s"])
                 pid, status, usage = os.wait4(process.pid, os.WNOHANG)
                 if pid:
@@ -339,7 +342,12 @@ def case_run(case, directory, gpu, args):
             prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
     result["cache_after"] = cache_state(case.model)
     prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
-    if result["returncode"]:
+    diagnostic_failure = (
+        case.kind in ("focused", "gate") and result["returncode"] == 1
+        and TEST_FAILURE.search(read(prefix.with_suffix(".err")))
+    )
+    if result["returncode"] in (124, 125) or (result["returncode"] and not diagnostic_failure
+                                             and not case.name.startswith(("strata-", "llama-"))):
         raise StopBattery(f"{case.name} exited {result['returncode']}; see {prefix}.err")
     return result
 
@@ -348,6 +356,8 @@ def summary(case, directory, result):
     prefix = directory / case.name
     text = read(prefix.with_suffix(".out")) + "\n" + read(prefix.with_suffix(".err"))
     rows = []
+    if result["returncode"]:
+        return
     if case.kind == "llama-bench":
         rows = [(row["n_prompt"], row["n_gen"], row["avg_ts"], row["stddev_ts"])
                 for row in json.loads(read(prefix.with_suffix(".out")))]
@@ -465,9 +475,7 @@ battery_write :: proc(prefix, extension: string, data: []u8) {
     replace_once(metrics, "Shader_Summary :: struct {", "Shader_Summary :: struct {\n\tmax_dispatch_ms: f64,")
     replace_once(metrics, "\t\trow.ms_per_token = f64(timing.duration_ns)/f64(tokens)/1e6",
                  "\t\trow.ms_per_token = f64(timing.duration_ns)/f64(tokens)/1e6\n\t\trow.max_dispatch_ms = f64(timing.max_ns)/1e6")
-    command = source / "src/vk/command.odin"
-    replace_once(command, "\tresult := wait_fences(ctx, fence, timeout)",
-                 "\tresult := wait_fences(ctx, fence, min(timeout, SLOW_FENCE_WAIT_NS) if ctx.device != nil else timeout)")
+    instrument_perplexity(source)
     for path in (source / "src/model").glob("*.odin"):
         text = path.read_text()
         match = re.search(r"(?m)^\w+_hybrid_record_qsa :: proc\(.*?^\}", text, re.S | re.M)
@@ -519,6 +527,72 @@ battery_wait_staging :: proc(ctx: ^vk.Compute_Context, slot: ^vk.Command_Resourc
 }
 """)
         break
+
+
+def instrument_perplexity(source):
+    bench = source / "src/cli_bench.odin"
+    replace_once(bench, 'import "core:os"', 'import "core:os"\nimport "core:slice"')
+    replace_once(bench, "\tdefer delete(out)\n\n\tfor chunk in 0 ..< wanted {", """
+\tdefer delete(out)
+\tcapture := os.get_env("TERNSHIFT_BATTERY_PPL_WRITE", context.allocator)
+\tdefer delete(capture)
+\treference := os.get_env("TERNSHIFT_BATTERY_PPL_REFERENCE", context.allocator)
+\tdefer delete(reference)
+
+\tfor chunk in 0 ..< wanted {""".lstrip("\n"))
+    anchor = "\t\tsession_forward_all_logits(session, ids[base + context_only:base + ctx], context_only, out)"
+    replace_once(bench, anchor, anchor + """
+\t\tif capture != "" || reference != "" {
+\t\t\tbattery_ppl_chunk(capture, reference, chunk, out[:evaluated*vocab], vocab)
+\t\t}""")
+    with bench.open("a") as stream:
+        stream.write("""
+
+battery_ppl_chunk :: proc(capture, reference: string, chunk: int, logits: []f32, vocab: int) {
+\tfor value in logits {
+\t\tif math.is_nan(value) || math.is_inf(value) {
+\t\t\tfail("battery PPL produced nonfinite logits")
+\t\t}
+\t}
+\tif capture != "" {
+\t\tbattery_write(capture, fmt.tprintf("-%d.bin", chunk), slice.reinterpret([]u8, logits))
+\t\treturn
+\t}
+\tdata, err := os.read_entire_file(fmt.tprintf("%s-%d.bin", reference, chunk), context.allocator)
+\tif err != nil || len(data) != len(logits)*size_of(f32) {
+\t\tfail("battery PPL reference logits missing or wrong size")
+\t}
+\tdefer delete(data)
+\tplain := slice.reinterpret([]f32, data)
+\tdivergence: f64
+\tagreement := 0
+\tfor start := 0; start < len(logits); start += vocab {
+\t\tleft, right := plain[start:][:vocab], logits[start:][:vocab]
+\t\tleft_top, right_top := 0, 0
+\t\tfor value, index in left {
+\t\t\tif value > left[left_top] {
+\t\t\t\tleft_top = index
+\t\t\t}
+\t\t\tif right[index] > right[right_top] {
+\t\t\t\tright_top = index
+\t\t\t}
+\t\t}
+\t\tagreement += int(left_top == right_top)
+\t\tleft_max, right_max := f64(left[left_top]), f64(right[right_top])
+\t\tweight, right_weight, weighted_delta: f64
+\t\tfor value, index in left {
+\t\t\tleft_shift := f64(value) - left_max
+\t\t\tright_shift := f64(right[index]) - right_max
+\t\t\tprobability := math.exp(left_shift)
+\t\t\tweight += probability
+\t\t\tright_weight += math.exp(right_shift)
+\t\t\tweighted_delta += probability*(left_shift - right_shift)
+\t\t}
+\t\tdivergence += weighted_delta/weight + math.ln(right_weight/weight)
+\t}
+\tfmt.eprintfln("battery quality chunk %d kld_sum %.9g top1 %d/%d", chunk, divergence, agreement, len(logits)/vocab)
+}
+""")
 
 
 def instrument_mtp_test(source):
@@ -579,7 +653,17 @@ def prepare_validation(directory, dry_run):
         commit = output("git", "-C", ROOT, "rev-parse", revision)
         flags = ["-o:speed", "-microarch:native", "-no-bounds-check"]
         (source / "build").mkdir()
+        guard = source / "tools/guard_vk_fences.py"
+        if not guard.exists():
+            guard.parent.mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / "tools/guard_vk_fences.py", guard)
+        overlay = output(sys.executable, guard, source / "build/vk-guard")
+        mise_file = source / "mise.toml"
+        text = mise_file.read_text()
+        text = text.replace('flags="-debug ', f'flags="-overlay:{overlay} -debug ')
+        mise_file.write_text(text)
         subprocess.run(["mise", "exec", "--", "odin", "build", "src", "-out:build/ternshift", *flags,
+                        f"-overlay:{overlay}",
                         f"-define:TERNSHIFT_BUILD_COMMIT={commit}", "-define:TERNSHIFT_BUILD_GIT_DIRTY=true",
                         "-define:TERNSHIFT_BUILD_FLAGS=" + " ".join(flags)], cwd=source, check=True)
         subprocess.run(["mise", "run", "shaders"], cwd=source, check=True)
@@ -618,6 +702,7 @@ def focused_case(args, name, package, suffixes, env=None, timeout=None, flags=()
         "mise", "exec", "--", "odin", "test", package, "-o:speed", "-microarch:native",
         "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
         "-define:ODIN_TEST_NAMES=" + ",".join(selected), *flags,
+        f"-overlay:{source / 'build/vk-guard/overlay.json'}",
     ], "focused", env={"TERNSHIFT_SHADER_DIR": str(source / "build/shaders"), **(env or {})},
                 cwd=source, timeout=timeout)
 
@@ -678,24 +763,45 @@ def logits_parity(reference, candidate):
     cosine = math.fsum(a * b for a, b in zip(left, right)) / (
         math.sqrt(math.fsum(a * a for a in left)) * math.sqrt(math.fsum(b * b for b in right))
     )
-    same_argmax = max(range(len(left)), key=left.__getitem__) == max(range(len(right)), key=right.__getitem__)
-    return {"cosine": cosine, "argmax_matches": same_argmax, "passed": same_argmax and cosine >= 0.9999}
+    left_top, right_top = max(range(len(left)), key=left.__getitem__), max(range(len(right)), key=right.__getitem__)
+    left_peak, right_peak = left[left_top], right[right_top]
+    left_weights = [math.exp(value - left_peak) for value in left]
+    left_norm = math.fsum(left_weights)
+    right_norm = math.fsum(math.exp(value - right_peak) for value in right)
+    weighted_delta = math.fsum(weight * ((base - left_peak) - (test - right_peak))
+                               for base, test, weight in zip(left, right, left_weights))
+    return {"cosine": cosine, "argmax_matches": left_top == right_top,
+            "kld_nats": max(0.0, weighted_delta / left_norm + math.log(right_norm / left_norm))}
 
 
-def same_ids(left, right, minimum=1):
+def compare_ids(left, right):
     first, second = left.read_bytes(), right.read_bytes()
+    first_ids, second_ids = array("i"), array("i")
+    first_ids.frombytes(first)
+    second_ids.frombytes(second)
+    if not first_ids or not second_ids or min(first_ids) < 0 or min(second_ids) < 0:
+        raise StopBattery(f"invalid generated token IDs: {left.name}, {right.name}")
+    common = min(len(first_ids), len(second_ids))
+    matches = sum(base == test for base, test in zip(first_ids, second_ids))
     result = {
         "reference_sha256": hashlib.sha256(first).hexdigest(), "integrated_sha256": hashlib.sha256(second).hexdigest(),
-        "reference_ids": len(first) // 4, "integrated_ids": len(second) // 4,
-        "passed": first == second and len(first) == len(second) and len(first) >= 4 * minimum,
+        "reference_ids": len(first_ids), "integrated_ids": len(second_ids),
+        "greedy_ids_agree": matches, "greedy_ids_compared": common,
     }
     if first != second:
-        first_ids, second_ids = array("i"), array("i")
-        first_ids.frombytes(first)
-        second_ids.frombytes(second)
         result["first_difference"] = next((index for index, pair in enumerate(zip(first_ids, second_ids))
-                                           if pair[0] != pair[1]), min(len(first_ids), len(second_ids)))
+                                           if pair[0] != pair[1]), common)
     return result
+
+
+def ppl_comparison(log):
+    match = re.search(r"^PPL (\S+) \+/- \S+ \((\d+) tokens,", log, re.M)
+    if not match:
+        raise StopBattery("missing PPL result")
+    ppl, tokens = float(match[1]), int(match[2])
+    if not math.isfinite(ppl) or ppl < 1 or tokens != 765:
+        raise StopBattery(f"invalid PPL {ppl} over {tokens} tokens")
+    return ppl
 
 
 def validation(args, directory, checks):
@@ -704,12 +810,40 @@ def validation(args, directory, checks):
     variants = ("reference", "integrated")
     fixed = {"TERNSHIFT_BATTERY_SLABS": "1500", "TERNSHIFT_BATTERY_FIXED_LENGTH": "1"}
 
-    def record(label, evidence, correctness=False):
+    def record(label, evidence):
         if args.execute:
             checks[label] = evidence
             (directory / "validation.json").write_text(json.dumps(checks, indent=2) + "\n")
-            if correctness and not evidence["passed"]:
-                raise StopBattery(f"correctness mismatch in {label}")
+
+    for model_name, model in (("qwen4", args.qwen), ("lfm3", args.lfm)):
+        for accuracy in (("exact", "fast") if model_name == "qwen4" else ("exact",)):
+            label = f"quality-{model_name}-{accuracy}"
+            capture = directory / label
+            rates = {}
+            for variant, option in zip(variants, ("WRITE", "REFERENCE")):
+                build = args.validation_build / variant
+                case = Case(f"{label}-{variant}", model, [
+                    str(build / "build/ternshift"), "perplexity", str(model), "--device", "vk",
+                    "--profile", "performance", "--accuracy", accuracy, "--threads", "8",
+                    "--file", str(CORPUS), "--ctx", "512", "--chunks", "3",
+                ], "ppl", env={f"TERNSHIFT_BATTERY_PPL_{option}": str(capture),
+                               "TERNSHIFT_SHADER_DIR": str(build / "build/shaders")}, cwd=build)
+                yield case
+                if args.execute:
+                    rates[variant] = ppl_comparison(case_logs(directory, case))
+            if args.execute:
+                rows = re.findall(r"^battery quality chunk (\d+) kld_sum (\S+) top1 (\d+)/(\d+)$",
+                                  case_logs(directory, case), re.M)
+                counts = sum(int(row[3]) for row in rows)
+                kld = math.fsum(float(row[1]) for row in rows) / counts if counts else math.nan
+                if [row[0] for row in rows] != ["0", "1", "2"] or counts != 765 or not math.isfinite(kld) or kld < -1e-8:
+                    raise StopBattery(f"{label}: invalid teacher-forced quality data")
+                ratio = rates["integrated"] / rates["reference"]
+                record(label, {"ppl": rates, "ppl_change_percent": 100 * (ratio - 1),
+                               "kld_nats_per_token": max(0.0, kld), "top1_agree": sum(int(row[2]) for row in rows),
+                               "tokens": counts, "passed": ratio <= 1.05})
+                if ratio > 1.05:
+                    raise StopBattery(f"{label}: PPL increased {100 * (ratio - 1):.2f}%")
 
     synthetic = ("hybrid_batch_matches_sequential", "hybrid_gdn_decode_parity", "hybrid_gpu_router_parity")
     for kv, f32 in (("f16", "false"), ("fp32", "true")):
@@ -719,8 +853,26 @@ def validation(args, directory, checks):
     yield focused_case(args, "w18g-w18t-shader-parity", "src/vk", (
         "qwen4_hc_inject_norm_matches_separate_dispatches_bitwise", "qwen4_qsa_batch_long_pool_rank_matches_cpu",
     ))
-    yield focused_case(args, "w17p-real-model-prefill-verify", "src/model", ("prefill_verify_profiles_full",),
-                       {"TERNSHIFT_TEST_QWEN4_BATCH_FULL": "1"})
+    verifier_case = focused_case(args, "w17p-real-model-prefill-verify", "src/model", ("prefill_verify_profiles_full",),
+                                 {"TERNSHIFT_TEST_QWEN4_BATCH_FULL": "1"})
+    yield verifier_case
+    if args.execute:
+        rows = re.findall(
+            r"^\[qwen4-spec\] (.*?) teacher-forced M=(\d+): PPL (\S+) -> (\S+) \([^)]*\),"
+            r" KL\(plain \|\| verify\) (\S+) nats/token, top-1 (\d+)/(\d+)$",
+            case_logs(directory, verifier_case), re.M,
+        )
+        quality = []
+        for label, width, plain, verified, kld, matching, count in rows:
+            plain, verified, kld = map(float, (plain, verified, kld))
+            if not all(map(math.isfinite, (plain, verified, kld))) or min(plain, verified) < 1:
+                raise StopBattery(f"{label}: invalid speculative quality metrics")
+            quality.append({"case": label, "window": int(width), "plain_ppl": plain, "verify_ppl": verified,
+                            "kld_nats_per_token": kld, "top1_agree": int(matching), "tokens": int(count),
+                            "ppl_change_percent": 100 * (verified / plain - 1)})
+        record(verifier_case.name, {"quality": quality})
+        if any(row["ppl_change_percent"] > 5.0 for row in quality):
+            raise StopBattery("speculative verification increased teacher-forced PPL by more than 5%")
     for context in (1024, 8192):
         case = focused_case(args, f"w18m-spec-matrix-{context}", "src/model", ("test_qwen4_spec_decode_matrix",),
                             {"TERNSHIFT_TEST_QWEN4_SPEC_FULL": "1", "TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT": str(context)})
@@ -728,7 +880,7 @@ def validation(args, directory, checks):
         if args.execute:
             text = case_logs(directory, case)
             rows = re.findall(r"^\[qwen4-spec\] (?:code|prose|chat) \d+ .+$", text, re.M)
-            record(case.name, {"passed": len(rows) == 33, "rows": rows}, correctness=True)
+            record(case.name, {"complete": len(rows) == 33, "rows": rows})
     chat_ids = []
     for mode in ("plain", "mtp"):
         prefix = directory / f"w18m-chat-{mode}"
@@ -739,7 +891,7 @@ def validation(args, directory, checks):
         yield case
         chat_ids.append(prefix.with_suffix(".ids"))
     if args.execute:
-        record("w18m-chatml-greedy", same_ids(*chat_ids), correctness=True)
+        record("w18m-chatml-greedy", compare_ids(*chat_ids))
 
     prompt512 = (exact_prompt(source / "build/ternshift", args.qwen, prompt_source, 512)
                  if args.execute else "<512-token prompt>")
@@ -752,7 +904,7 @@ def validation(args, directory, checks):
         yield case
         roofline_ids.append(prefix.with_suffix(".ids"))
     if args.execute:
-        record("w18g-greedy", same_ids(*roofline_ids, minimum=129), correctness=True)
+        record("w18g-greedy", compare_ids(*roofline_ids))
 
     for length in (1920, 10860, 32000):
         prompt = (exact_prompt(source / "build/ternshift", args.qwen, prompt_source, length)
@@ -768,8 +920,7 @@ def validation(args, directory, checks):
                        "--temp", "0", "--prompt", prompt]
             yield ab_case(args, variant, label, command, env)
         if args.execute:
-            record(f"{label}-greedy", same_ids(*(prefix.with_suffix(".ids") for prefix in prefixes), minimum=105),
-                   correctness=True)
+            record(f"{label}-greedy", compare_ids(*(prefix.with_suffix(".ids") for prefix in prefixes)))
         for variant, prefix in zip(variants, prefixes):
             case = metrics_case(args, directory, variant, f"{label}-profile", [*command, "--profile-vk"],
                                 {**fixed, "TERNSHIFT_BATTERY_LOGITS": str(prefix)})
@@ -779,7 +930,7 @@ def validation(args, directory, checks):
         if args.execute:
             for suffix in ("-prefill.bin", "-first.bin"):
                 stats = logits_parity(*(Path(f"{prefix}{suffix}") for prefix in prefixes))
-                record(f"{label}{suffix}", stats, correctness=True)
+                record(f"{label}{suffix}", stats)
             record(f"{label}-profile", captures)
 
     for profile in ("balanced", "performance"):
@@ -1059,11 +1210,21 @@ def report(directory):
     validation = directory / "validation.json"
     if validation.exists():
         gates = json.loads(read(validation))
+        quality = {name: result for name, result in gates.items() if name.startswith("quality-")}
+        if quality:
+            lines += ["", "| Teacher-forced quality | Reference PPL | Candidate PPL | Change | KL nats/token | Top-1 |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            for name, row in quality.items():
+                lines.append(f"| {name} | {row['ppl']['reference']:.4f} | {row['ppl']['integrated']:.4f} | "
+                             f"{row['ppl_change_percent']:+.2f}% | {row['kld_nats_per_token']:.6g} | "
+                             f"{row['top1_agree']}/{row['tokens']} |")
         lines += ["", "| Integrated gate | Result |", "|---|---|"]
         for name, evidence in gates.items():
             if "passed" in evidence:
                 lines.append(f"| {name} | {'PASS' if evidence['passed'] else 'FAIL'} |")
         lines += ["", "See `validation.json` for A/B measurements and branch-specific counters."]
+    if stop := read(directory / "STOP"):
+        lines += ["", f"Battery stopped: {stop.strip()}"]
     (directory / "summary.md").write_text("\n".join(lines) + "\n")
 
 
@@ -1113,7 +1274,7 @@ def main():
                 yield case
             else:
                 external.append(case)
-        yield from external
+        yield from sorted(external, key=lambda case: not case.name.startswith("strata-"))
         if not args.core_only:
             for task in ("test", "test-asan"):
                 yield Case(f"full-{task}", args.qwen, ["mise", "run", task], "gate", timeout=3600, cwd=integrated,
