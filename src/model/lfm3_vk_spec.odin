@@ -709,6 +709,7 @@ lfm3_vk_spec_record_verify :: proc(
 	for step in 0 ..< m {
 		lfm3_vk_spec_dispatch_argmax_row(ex, command, spec.ds_argmax[step])
 	}
+	vk.cmd_barrier_host_read(command)
 }
 
 // lfm3_vk_spec_finish_slot reduces one verify row's argmax candidates on the
@@ -954,22 +955,7 @@ lfm3_vk_generate_speculative :: proc(
 		// An EOS inside the committed block truncates the output write (and
 		// the stats) at the EOS token; the restored state already matches
 		// the accepted prefix the caller asked to keep.
-		written := result.committed_len
-		written_accepted := accepted
-		stop := false
-		if eos_token >= 0 {
-			for j in 0 ..< accepted {
-				if spec.draft[j] == eos_token {
-					written = j + 1
-					written_accepted = j
-					stop = true
-					break
-				}
-			}
-			if !stop && result.bonus_token == eos_token {
-				stop = true
-			}
-		}
+		written, written_accepted, stop := lfm3_vk_spec_eos_truncate(spec.draft[:draft_len], result, eos_token)
 
 		adjusted := result
 		adjusted.accepted_count = written_accepted
@@ -994,4 +980,33 @@ lfm3_vk_generate_speculative :: proc(
 		}
 	}
 	return generated, stats, .None
+}
+
+// lfm3_vk_spec_eos_truncate returns how many tokens of a verified block to
+// write, how many of those are accepted draft tokens, and whether generation
+// stops. An EOS inside the accepted drafts is kept as the last written token
+// and the bonus token is skipped, so it is never overwritten.
+@(private)
+lfm3_vk_spec_eos_truncate :: proc(
+	draft: []i32,
+	result: Spec_Verify_Result,
+	eos_token: i32,
+) -> (
+	written, written_accepted: int,
+	stop: bool,
+) {
+	written = result.committed_len
+	written_accepted = result.accepted_count
+	if eos_token < 0 {
+		return
+	}
+	for j in 0 ..< result.accepted_count {
+		if draft[j] == eos_token {
+			return j + 1, j + 1, true
+		}
+	}
+	if result.bonus_token == eos_token {
+		stop = true
+	}
+	return
 }
