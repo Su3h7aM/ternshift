@@ -1,0 +1,104 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Q8_0 GEMV over the SoA repack of a Q8_0 matrix (`qwen4_q8_0_soa_fill`):
+//   [0, blocks*32)                 the 32 int8 quants of every block, so block
+//                                  b occupies uvec4 slots 2b and 2b+1;
+//   [blocks*32, blocks*32+blocks*2) the f16 scale of every block, in order.
+// The image is exactly the size of the AoS tensor. Every quant load is a
+// 16-byte aligned uvec4, so no word straddles a block boundary. The lane/row
+// mapping, the accumulation order and the subgroup reduction match
+// `gemv_q8_0.comp`, so the two kernels produce bitwise identical outputs.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 quads[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+} params;
+
+#define ROWS_PER_LANE 4
+
+vec4 unpack_i8x4(uint packed) {
+	return vec4(
+		float(int(packed << 24u) >> 24),
+		float(int(packed << 16u) >> 24),
+		float(int(packed << 8u) >> 24),
+		float(int(packed) >> 24));
+}
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint lanes_per_row_log2 = params.lanes_per_row_log2;
+	uint lanes_per_row = 1u << lanes_per_row_log2;
+	uint rows_per_wave = (64u >> lanes_per_row_log2) * ROWS_PER_LANE;
+	uint wave_row = gl_WorkGroupID.x * rows_per_wave;
+	uint row_base = wave_row + (lane >> lanes_per_row_log2) * ROWS_PER_LANE;
+	uint blocks_per_row = params.k >> 5u;
+	uint lane_unit = lane & (lanes_per_row - 1u);
+	// The scale region starts after blocks*32 bytes, i.e. blocks*2 uvec4s;
+	// one uvec4 holds eight f16 scales.
+	uint scale_quad_base = params.n * blocks_per_row * 2u;
+
+	uint rows[ROWS_PER_LANE];
+	float accumulators[ROWS_PER_LANE];
+	[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		rows[r] = min(row_base + r, params.n - 1u) * blocks_per_row;
+		accumulators[r] = 0.0;
+	}
+
+	for (uint unit = lane_unit; unit < blocks_per_row; unit += lanes_per_row) {
+		vec4 x[8];
+		uint x_base = unit * 8u;
+		[[unroll]] for (uint chunk = 0u; chunk < 8u; ++chunk) {
+			x[chunk] = activations.values[x_base + chunk];
+		}
+
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			uint block = rows[r] + unit;
+			uvec4 lo = weight_data.quads[block * 2u];
+			uvec4 hi = weight_data.quads[block * 2u + 1u];
+			uvec4 scales = weight_data.quads[scale_quad_base + (block >> 3u)];
+			uint scale_word = scales[(block >> 1u) & 3u];
+			float d = unpackHalf2x16(scale_word >> ((block & 1u) * 16u)).x;
+			uint packed[8] = uint[8](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+			float block_dot = 0.0;
+			[[unroll]] for (uint chunk = 0u; chunk < 8u; ++chunk) {
+				block_dot += dot(unpack_i8x4(packed[chunk]), x[chunk]);
+			}
+			accumulators[r] = fma(d, block_dot, accumulators[r]);
+		}
+	}
+
+	vec4 totals = vec4(0.0) + vec4(accumulators[0], accumulators[1], accumulators[2], accumulators[3]);
+	if (lanes_per_row > 1u) totals += subgroupShuffleXor(totals, 1u);
+	if (lanes_per_row > 2u) totals += subgroupShuffleXor(totals, 2u);
+	if (lanes_per_row > 4u) totals += subgroupShuffleXor(totals, 4u);
+	if (lanes_per_row > 8u) totals += subgroupShuffleXor(totals, 8u);
+	if (lanes_per_row > 16u) totals += subgroupShuffleXor(totals, 16u);
+	if (lanes_per_row > 32u) totals += subgroupShuffleXor(totals, 32u);
+
+	if (lane_unit == 0u) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			const uint out_row = row_base + r;
+			if (out_row < params.n) {
+				output_data.values[params.output_offset + out_row] = totals[r];
+			}
+		}
+	}
+}
