@@ -303,6 +303,9 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	ple:       vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
+	// argmax is `lfm3_argmax.comp`, shared with the batch verifier: one
+	// candidate per 1024 logits for the greedy decode fast path.
+	argmax:    vk.Compute_Pipeline,
 }
 
 // Qwen4_Vk_Hybrid_Trunk_Weight indexes one always-resident dense trunk tensor
@@ -809,6 +812,11 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	batch:             ^Qwen4_Vk_Hybrid_Batch,
 	output_weight:     vk.Buffer,
 	output_set:        vulkan.DescriptorSet,
+	// argmax_partials is the host-cached readback of the greedy argmax (one
+	// (key, index) pair per `argmax_groups` workgroup of 1024 logits).
+	argmax_partials:   vk.Buffer,
+	argmax_set:        vulkan.DescriptorSet,
+	argmax_groups:     int,
 	head_norm:         vk.Buffer,
 	head_norm_scaled:  vk.Buffer,
 	head_down:         vk.Buffer,
@@ -1095,6 +1103,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		qwen4_vk_hybrid_batch_destroy(executor)
 		qwen4_vk_hybrid_destroy_bind_buffers(executor)
 		vk.destroy_buffer(&executor.ctx, &executor.output_weight)
+		vk.destroy_buffer(&executor.ctx, &executor.argmax_partials)
 		vk.destroy_buffer(&executor.ctx, &executor.head_norm)
 		vk.destroy_buffer(&executor.ctx, &executor.head_norm_scaled)
 		vk.destroy_buffer(&executor.ctx, &executor.head_down)
@@ -1117,6 +1126,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.ple)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_fused)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.argmax)
 	}
 	qwen4_vk_hybrid_save_residency_profile(executor)
 	residency_manager_destroy(&executor.residency, loc)
@@ -2191,6 +2201,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	token_id: i32,
 	pos: int,
 	compute_logits: bool,
+	argmax_out: ^i32 = nil,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
@@ -2316,6 +2327,10 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 					vk.cmd_abandon_reuse(&next_cmd)
 					return nil, gemv_err
 				}
+				if argmax_out != nil {
+					vk.cmd_barrier_compute(&next_cmd)
+					qwen4_vk_hybrid_dispatch_argmax(executor, &next_cmd)
+				}
 			}
 		}
 		qwen4_vk_hybrid_stamp(executor, &next_cmd, 3)
@@ -2346,7 +2361,9 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		}
 	}
 
-	if compute_logits {
+	if compute_logits && argmax_out != nil {
+		argmax_out^ = qwen4_vk_hybrid_argmax_finish(executor)
+	} else if compute_logits {
 		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
 	}
 	mem.copy(raw_data(state.res_hc), tb.res_readback.mapped, hidden*size_of(f32))
@@ -2357,10 +2374,81 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	state.pos = pos+1
 	executor.counters.tokens += 1
 	executor.profile.forwards += 1
-	if !compute_logits {
+	if !compute_logits || argmax_out != nil {
 		return nil, .None
 	}
 	return state.scratch.logits, .None
+}
+
+// QWEN4_VK_HYBRID_ARGMAX_STRIDE mirrors LANES * PER_THREAD in
+// shaders/lfm3_argmax.comp: logits covered by one argmax workgroup.
+QWEN4_VK_HYBRID_ARGMAX_STRIDE :: 1024
+
+// qwen4_vk_hybrid_dispatch_argmax reduces the logits buffer to one (key, index)
+// candidate per workgroup. The caller publishes the output GEMV's writes first
+// and the combine submission's host-read barrier covers the partials.
+@(private)
+qwen4_vk_hybrid_dispatch_argmax :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command) {
+	params := Qwen4_Vk_Hybrid_Batch_Argmax_Params{
+		count  = u32(executor.weights.cfg.vocab_size),
+		groups = u32(executor.argmax_groups),
+		stride = QWEN4_VK_HYBRID_ARGMAX_STRIDE,
+	}
+	vk.cmd_bind_pipeline(command, &executor.pipelines.argmax)
+	qwen4_vk_hybrid_bind_set(command, &executor.pipelines.argmax, executor.argmax_set)
+	vk.cmd_push_constants(command, &executor.pipelines.argmax, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, u32(executor.argmax_groups))
+}
+
+// qwen4_vk_hybrid_argmax_finish folds the per-workgroup candidates on the host.
+qwen4_vk_hybrid_argmax_finish :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> i32 {
+	partials := (cast([^]u32)executor.argmax_partials.mapped)[:executor.argmax_groups*2]
+	return qwen4_vk_hybrid_argmax_reduce(partials)
+}
+
+// qwen4_vk_hybrid_argmax_reduce picks the winning index from (ordered key,
+// index) pairs; ties keep the lowest workgroup, like a CPU scan.
+qwen4_vk_hybrid_argmax_reduce :: proc(partials: []u32) -> i32 {
+	best_key := u32(0)
+	best_index := u32(0)
+	for group in 0 ..< len(partials)/2 {
+		key := partials[group*2]
+		if key > best_key {
+			best_key = key
+			best_index = partials[group*2+1]
+		}
+	}
+	return i32(best_index)
+}
+
+// qwen4_vk_hybrid_forward_token_argmax runs one token and returns the greedy
+// next token. On the GPU trunk the logits stay in VRAM and only the argmax
+// candidates (~1 KiB) cross PCIe; otherwise it scans the host logits.
+qwen4_vk_hybrid_forward_token_argmax :: proc(
+	weights: ^Qwen4_Weights,
+	state: ^Qwen4_State,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	token_id: i32,
+	pos: int,
+) -> (token: i32, err: Qwen4_Vk_Hybrid_Error) {
+	if executor != nil && executor.trunk_enabled && executor.argmax_partials.mapped != nil {
+		_, err = qwen4_vk_hybrid_forward_token_gpu(weights, state, scratch, pool, executor, token_id, pos, true, &token)
+		return
+	}
+	logits: []f32
+	logits, err = qwen4_vk_hybrid_forward_token(weights, state, scratch, pool, executor, token_id, pos, true)
+	if err != .None {
+		return 0, err
+	}
+	best := 0
+	for value, index in logits {
+		if value > logits[best] {
+			best = index
+		}
+	}
+	return i32(best), .None
 }
 
 // qwen4_vk_hybrid_forward_token runs one trunk token exactly like
@@ -3105,6 +3193,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.ple, "qwen4_ple_batch.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
 		{&executor.pipelines.hc, "qwen4_hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_fused, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Fused_Params))},
+		{&executor.pipelines.argmax, "lfm3_argmax.spv", 2, u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params))},
 	}
 	for entry in trunk_pipelines {
 		if err := qwen4_vk_hybrid_create_pipeline(executor, entry.pipeline, entry.name, entry.bindings, entry.push); err != .None {
@@ -4098,6 +4187,20 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 		return output_err
 	}
 	executor.output_set = output_set
+	executor.argmax_groups = qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, QWEN4_VK_HYBRID_ARGMAX_STRIDE)
+	if err := qwen4_vk_hybrid_create_buffer(
+		executor,
+		&executor.argmax_partials,
+		u64(executor.argmax_groups)*2*size_of(u32),
+		.Readback,
+		{.STORAGE_BUFFER},
+	); err != .None {
+		return err
+	}
+	argmax_ranges := [2]vk.Buffer_Range{{buffer = &tb.logits_buf}, {buffer = &executor.argmax_partials}}
+	if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.argmax, &executor.argmax_set, argmax_ranges[:]); err != .None {
+		return err
+	}
 	head_down_set, head_down_err := qwen4_vk_hybrid_make_gemv_set(executor, executor.head_down_kernel, &executor.head_down, &tb.normed_down, &tb.proj)
 	if head_down_err != .None {
 		return head_down_err
