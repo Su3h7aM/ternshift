@@ -1776,3 +1776,124 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// test_qwen4_vk_hybrid_batched_scratch_and_no_router_upload pins the decode
+// layout: the routed experts share per-slot, 256-byte-aligned gate/up/SwiGLU
+// scratch with a slot-bound down set per slab, and the host-only router never
+// gets a device copy.
+@(test)
+test_qwen4_vk_hybrid_batched_scratch_and_no_router_upload :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 4}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	top_k := fx.shape.top_k
+	testing.expect_value(t, executor.batch_slots, top_k)
+	testing.expect(t, executor.slot_stride%QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS == 0, "slot stride must stay 256-byte aligned")
+	testing.expect(t, executor.slot_stride >= fx.cfg.expert_ff_len, "slots must not overlap")
+	need := u64((executor.slot_stride*(top_k-1) + fx.cfg.expert_ff_len)*size_of(f32))
+	testing.expect(t, executor.buffers.expert_gate.size >= need, "gate scratch must hold every slot")
+	testing.expect(t, executor.buffers.expert_up.size >= need, "up scratch must hold every slot")
+	testing.expect(t, executor.buffers.expert_swiglu.size >= need, "swiglu scratch must hold every slot")
+	for &slab in executor.slabs {
+		for slot in 0 ..< top_k {
+			testing.expect(t, slab.down_slots[slot] != 0, "every slot needs a bound down set")
+		}
+	}
+	for &layer in executor.layers {
+		testing.expect_value(t, layer.weights[int(Qwen4_Vk_Hybrid_Dense.Router)].size, u64(0))
+	}
+}
+
+// test_qwen4_vk_hybrid_reset_zero_fills_device_caches checks that an all-zero
+// host cache clears a dirty device buffer with a GPU fill and that non-zero data
+// still goes through the staged upload.
+@(test)
+test_qwen4_vk_hybrid_reset_zero_fills_device_caches :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 4}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+
+	count :: 64
+	device: vk.Buffer
+	if err := qwen4_vk_hybrid_create_buffer(&executor, &device, count*size_of(f32), .Host_Visible); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&executor.ctx, &device)
+	cells := slice.reinterpret([]f32, slice.from_ptr((^u8)(device.mapped), count*size_of(f32)))
+	for &cell in cells {
+		cell = 7
+	}
+
+	zeros: [count]u16
+	err := qwen4_vk_hybrid_reset_or_upload_f16(&executor, &device, 0, zeros[:])
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+	for cell in cells {
+		if cell != 0 {
+			testing.expect(t, false, "zero host cache must clear the device region")
+			break
+		}
+	}
+
+	ones: [count]u16
+	for &value in ones {
+		value = 0x3C00 // f16 1.0
+	}
+	err = qwen4_vk_hybrid_reset_or_upload_f16(&executor, &device, 0, ones[:])
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+	for cell in cells {
+		if cell != 1 {
+			testing.expect(t, false, "non-zero host cache must still be uploaded")
+			break
+		}
+	}
+}
+
+// test_qwen4_vk_hybrid_moe_parity_wide_route routes more experts than one batch
+// group holds, so a full group and a partial one must both match the CPU block.
+@(test)
+test_qwen4_vk_hybrid_moe_parity_wide_route :: proc(t: ^testing.T) {
+	shape := QWEN4_VK_HYBRID_SMALL
+	shape.experts = 12
+	shape.top_k = 10
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, shape, .F32, .F32), "fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	all_experts := fx.cfg.trunk_block_count*shape.experts
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	testing.expect_value(t, executor.batch_slots, QWEN4_VK_HYBRID_BATCH_SLOTS)
+
+	most_gpu := 0
+	for step in 0 ..< 8 {
+		for layer in 0 ..< fx.cfg.trunk_block_count {
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+				return
+			}
+			most_gpu = max(most_gpu, executor.counters.last_gpu_experts)
+		}
+	}
+	testing.expect(t, most_gpu > QWEN4_VK_HYBRID_BATCH_SLOTS, "the second batch group must have run on the GPU")
+}
