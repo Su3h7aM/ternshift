@@ -5,6 +5,21 @@ import "core:testing"
 import model "./model"
 
 @(test)
+mtp_option_is_opt_in :: proc(t: ^testing.T) {
+	cases := [?]struct{ args: []string, enabled: bool }{
+		{[]string{"model.gguf"}, false},
+		{[]string{"model.gguf", "--mtp"}, true},
+		{[]string{"model.gguf", "--mtp=off"}, false},
+	}
+	for config in cases {
+		options := options_parse(config.args, []string{"mtp"})
+		defer options_destroy(&options)
+		testing.expect_value(t, len(options.positional), 1)
+		testing.expect_value(t, option_flag(&options, "mtp"), config.enabled)
+	}
+}
+
+@(test)
 greedy_decode_params_accepts_plain_argmax :: proc(t: ^testing.T) {
 	params := model.Sampler_Params{temp = 0, top_k = 50, top_p = 1, repeat_penalty = 1, repeat_last_n = 64}
 	testing.expect(t, greedy_decode_params(params))

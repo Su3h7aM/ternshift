@@ -1,0 +1,248 @@
+package model
+
+import cpu "../cpu"
+import gguf "../gguf"
+import tensor "../tensor"
+import tokenizer "../tokenizer"
+import "core:fmt"
+import "core:hash"
+import "core:os"
+import "core:slice"
+import "core:testing"
+import "core:time"
+
+@(test)
+test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
+	if !qwen4_vk_spec_full_enabled() {
+		return
+	}
+
+	DECODE :: 64
+	contexts := [2]int{1024, 8192}
+	context_sizes := contexts[:]
+	if selection, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT", context.allocator); found {
+		defer delete(selection)
+		switch selection {
+		case "", "all":
+		case "1024":
+			context_sizes = contexts[:1]
+		case "8192":
+			context_sizes = contexts[1:]
+		case:
+			testing.expectf(t, false, "unknown speculative benchmark context %q", selection)
+			return
+		}
+	}
+	max_context := context_sizes[len(context_sizes)-1]
+	max_seq := max_context + DECODE
+	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
+	if !testing.expectf(t, open_err == .None, "open model: %v", open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := qwen4_weights_load(file, {mtp = .Skip})
+	if !testing.expectf(t, load_err == .None, "load trunk: %v", load_err) {
+		return
+	}
+	defer qwen4_weights_destroy(&weights)
+	mtp_weights, mtp_err := qwen4_mtp_weights_load(file, weights.cfg)
+	if !testing.expectf(t, mtp_err == .None, "load MTP: %v", mtp_err) {
+		return
+	}
+	defer qwen4_mtp_weights_destroy(&mtp_weights)
+	tok, tokenizer_err := load_tokenizer(file)
+	if !testing.expectf(t, tokenizer_err == .None, "load tokenizer: %v", tokenizer_err) {
+		return
+	}
+	defer tokenizer.destroy(&tok)
+
+	notes, notes_err := os.read_entire_file("docs/qwen4_mtp_spec.md", context.allocator)
+	if !testing.expectf(t, notes_err == nil, "read context fixture: %v", notes_err) {
+		return
+	}
+	defer delete(notes)
+	source, source_err := os.read_entire_file("src/model/qwen4_mtp_vk.odin", context.allocator)
+	if !testing.expectf(t, source_err == nil, "read context fixture: %v", source_err) {
+		return
+	}
+	defer delete(source)
+	background := fmt.aprintf("Reference notes:\n%s\n\nReference implementation:\n%s", string(notes), string(source))
+	defer delete(background)
+	background_ids, background_err := tokenizer.encode(&tok, background, true)
+	if !testing.expectf(t, background_err == .None && len(background_ids) >= max_context, "encode context fixture: %v, got %d tokens, want at least %d", background_err, len(background_ids), max_context) {
+		return
+	}
+	defer delete(background_ids)
+
+	state, state_err := qwen4_state_init(&weights, max_seq)
+	if !testing.expectf(t, state_err == .None, "state init: %v", state_err) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+	scratch: cpu.Scratch
+	if !testing.expect(t, cpu.scratch_init(&scratch, state.hidden) == nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	budget := os_profile_compute_budget(.Balanced, linux_resource_snapshot_probe())
+	pool: tensor.Thread_Pool
+	if !testing.expect(t, tensor.thread_pool_init(&pool, max(1, budget.threads)) == .None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	executor: Qwen4_Vk_Hybrid_Executor
+	timeout :: proc(timeout_ns: u64) -> ! {
+		fmt.eprintfln("[qwen4-spec] aborting after fence timeout (%v ns)", timeout_ns)
+		os.exit(1)
+	}
+	options := Qwen4_Vk_Hybrid_Options {
+		max_seq = max_seq,
+		vram_total_bytes = budget.vram_budget_bytes,
+		reserved_vram_bytes = 256 << 20,
+		cpu_threads = max(1, budget.threads),
+		low_priority = true,
+		on_submit_timeout = timeout,
+	}
+	init_err := qwen4_vk_hybrid_init(&executor, &weights, options)
+	if !testing.expectf(t, init_err == .None, "init executor: %v (%v)", init_err, executor.last_vk_error) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect(t, executor.trunk_enabled, "matrix requires the GPU trunk") {
+		return
+	}
+	if warm_err := qwen4_vk_hybrid_warmup(&executor); !testing.expect_value(t, warm_err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+
+	prefix, prompt_snapshot: Qwen4_Vk_Hybrid_Snapshot
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&prefix, &executor, &state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy(&prefix)
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&prompt_snapshot, &executor, &state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy(&prompt_snapshot)
+	spec: Qwen4_Vk_Spec_State
+	vram_before := qwen4_vk_hybrid_vram_used_bytes(&executor.ctx)
+	spec_err := qwen4_vk_spec_init(
+		&spec, &executor, &state, &mtp_weights, {enable_mtp = true, enable_ngram = true}, &pool,
+	)
+	if !testing.expectf(t, spec_err == .None, "init spec: %v", spec_err) {
+		return
+	}
+	defer qwen4_vk_spec_destroy(&spec)
+	mtp_bytes := spec.mtp.vram_device_bytes + spec.mtp.vram_host_bytes
+	fmt.printf(
+		"[qwen4-spec] Balanced, context capacity %d, warm decode, frozen L1 (%d slabs): spec device %.1f MiB, MTP %.1f MiB (%.1f slabs), driver delta %.1f MiB, shared head %v\n",
+		max_seq, len(executor.slabs), f64(qwen4_vk_spec_vram_delta_bytes(&spec))/(1<<20),
+		f64(mtp_bytes)/(1<<20), f64(mtp_bytes)/f64(executor.slab_stride),
+		(f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))-f64(vram_before))/(1<<20),
+		spec.shared_output,
+	)
+
+	cases := [?]struct{ name, suffix: string } {
+		{"code", "\n\nWrite a Python function that merges overlapping intervals in sorted order. Include a docstring and a usage example.\n```python\n"},
+		{"prose", "\n\nWrite the opening of a short story about a lighthouse keeper who receives a letter written in their own hand, dated forty years earlier.\n"},
+		{"chat", "\n\nUser: I missed the last train home and have a bike with me. What practical options should I check first?\nAssistant:"},
+	}
+	for context_size in context_sizes {
+		qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
+		qwen4_state_reset(&state)
+		prefix_len := context_size - 96
+		prefix_ids := background_ids[:prefix_len]
+		fmt.printf("[qwen4-spec] prefill prefix for %d tokens\n", context_size)
+		if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prefix_ids, 0, false);
+		   !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		if err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+		for prompt_case in cases {
+			suffix, suffix_err := tokenizer.encode(&tok, prompt_case.suffix, false)
+			if !testing.expectf(t, suffix_err == .None && len(suffix) <= 96, "encode %s: %v", prompt_case.name, suffix_err) {
+				return
+			}
+			defer delete(suffix)
+			prompt := make([]i32, context_size)
+			defer delete(prompt)
+			copy(prompt, background_ids[:context_size-len(suffix)])
+			copy(prompt[context_size-len(suffix):], suffix)
+			if err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			logits, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt[prefix_len:], prefix_len)
+			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			seed := argmax(logits)
+			if !testing.expect(t, seed >= 0) {
+				return
+			}
+			if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &prompt_snapshot); !testing.expect_value(t, save_err, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			prompt_hidden := slice.clone(state.res_hc)
+			defer delete(prompt_hidden)
+			reference, got: [DECODE]i32
+			rate: f64
+			for _ in 0 ..< 2 {
+				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
+					return
+				}
+				token := seed
+				start := time.now()
+				for &next, index in reference {
+					decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
+						&weights, &state, &scratch, &pool, &executor, token, context_size + index,
+					)
+					if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+						return
+					}
+					next = decoded
+					token = decoded
+				}
+				rate = f64(DECODE)/time.duration_seconds(time.since(start))
+			}
+			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
+			fmt.printf("[qwen4-spec] %s %d none %.2f tok/s hash %016x\n", prompt_case.name, context_size, rate, reference_hash)
+			for config in ([?]struct{ label: string, mtp_draft: int, gate: bool }{
+				{"ngram-k4", 0, true}, {"mtp-k1", 1, true}, {"mtp-k2", 2, true},
+				{"mtp-k3", 3, true}, {"mtp-k1-ungated", 1, false},
+			}) {
+				spec.enable_ngram = config.mtp_draft == 0
+				spec.enable_mtp = config.mtp_draft > 0
+				spec.max_draft_mtp = max(1, config.mtp_draft)
+				spec.gate.enabled = config.gate
+				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
+					return
+				}
+				copy(state.res_hc, prompt_hidden)
+				start := time.now()
+				count, stats, generation_err := qwen4_vk_generate_speculative(
+					&spec, &state, &scratch, &pool, prompt, seed, context_size, got[:],
+				)
+				spec_rate := f64(count)/time.duration_seconds(time.since(start))
+				if !testing.expectf(t, generation_err == .None && count == DECODE, "decode: %v (hybrid=%v mtp=%v), emitted %d", generation_err, spec.last_hybrid_err, spec.last_mtp_err, count) {
+					return
+				}
+				fmt.printf(
+					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx) hash %016x, accepted %d/%d, paused %d\n",
+					prompt_case.name, context_size, config.label, spec_rate, spec_rate/rate,
+					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.paused_steps,
+				)
+				if got != reference {
+					for next, index in reference {
+						if got[index] != next {
+							testing.expectf(t, false, "%s %d %s first mismatch at token %d: M=1 %d, spec %d", prompt_case.name, context_size, config.label, index, next, got[index])
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+}

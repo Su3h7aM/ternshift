@@ -125,24 +125,40 @@ test_qwen4_vk_spec_invalid_arguments :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_spec_round_stops_at_either_token :: proc(t: ^testing.T) {
+	drafts := [3]i32{7, 12, 19}
+	stop_tokens := [2]i32{19, 12}
+	result := qwen4_vk_spec_truncate(spec_result(3, 5), drafts[:], stop_tokens[:])
+	testing.expect_value(t, result.accepted_count, 2)
+	testing.expect_value(t, result.committed_len, 2)
+	testing.expect_value(t, result.rollback_snapshot_index, 2)
+
+	bonus_stop := spec_result(1, 12)
+	testing.expect_value(t, qwen4_vk_spec_truncate(bonus_stop, drafts[:], stop_tokens[:]), bonus_stop)
+	testing.expect_value(t, qwen4_vk_spec_truncate(spec_result(3, 5), drafts[:], nil), spec_result(3, 5))
+}
+
+@(test)
 test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 	// Asymmetric EMA: a worse sample moves the estimate three times as far
 	// as a recovering sample of the same size.
 	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_gate_record_round(&gate, 2, 2.0e6)
+	testing.expect_value(t, gate.samples, 0)
 	qwen4_vk_spec_gate_record_m1(&gate, 1.0e6)
-	qwen4_vk_spec_gate_record_verify(&gate, 2, 2.0e6)
+	qwen4_vk_spec_gate_record_round(&gate, 2, 2.0e6)
 	testing.expectf(t, gate.ema_emitted == 2 && gate.ema_cost == 2, "gate seed ema emitted=%.4f cost=%.4f", gate.ema_emitted, gate.ema_cost)
-	qwen4_vk_spec_gate_record_verify(&gate, 1, 2.0e6)
+	qwen4_vk_spec_gate_record_round(&gate, 1, 2.0e6)
 	testing.expectf(t, gate.ema_emitted > 1.62 && gate.ema_emitted < 1.63, "fast-down ema emitted=%.4f", gate.ema_emitted)
-	qwen4_vk_spec_gate_record_verify(&gate, 2, 2.0e6)
+	qwen4_vk_spec_gate_record_round(&gate, 2, 2.0e6)
 	testing.expectf(t, gate.ema_emitted > 1.67 && gate.ema_emitted < 1.68, "slow-up ema emitted=%.4f", gate.ema_emitted)
 
-	// A losing verify path (one token emitted at 4x the M=1 cost) arms
+	// A losing round (one token emitted at 4x the M=1 cost) arms
 	// pauses of 1, 2, 4, 8, 16, 16(cap) steps, one re-probe between each.
 	loser := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
 	qwen4_vk_spec_gate_record_m1(&loser, 1.0e6)
 	probe_bad :: proc(g: ^Qwen4_Vk_Spec_Gate) {
-		qwen4_vk_spec_gate_record_verify(g, 1, 4.0e6)
+		qwen4_vk_spec_gate_record_round(g, 1, 4.0e6)
 	}
 	drain :: proc(g: ^Qwen4_Vk_Spec_Gate) {
 		for qwen4_vk_spec_gate_paused(g) {
@@ -176,7 +192,7 @@ test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 	// Recovery: healthy probes (four tokens at M=1 cost) lift the gain back
 	// over 1.0, reset the backoff, and restore the full draft cap.
 	for _ in 0 ..< 64 {
-		qwen4_vk_spec_gate_record_verify(&loser, 4, 1.0e6)
+		qwen4_vk_spec_gate_record_round(&loser, 4, 1.0e6)
 		drain(&loser)
 	}
 	testing.expectf(t, qwen4_vk_spec_gate_gain(&loser) >= 1.0, "recovered gain %.4f", qwen4_vk_spec_gate_gain(&loser))
@@ -188,7 +204,7 @@ test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 	off := Qwen4_Vk_Spec_Gate{enabled = false, backoff = 1}
 	qwen4_vk_spec_gate_record_m1(&off, 1.0e6)
 	for _ in 0 ..< 8 {
-		qwen4_vk_spec_gate_record_verify(&off, 1, 9.0e6)
+		qwen4_vk_spec_gate_record_round(&off, 1, 9.0e6)
 	}
 	testing.expect_value(t, qwen4_vk_spec_gate_paused(&off), false)
 	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&off, 4), 4)

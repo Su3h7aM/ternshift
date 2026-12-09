@@ -227,6 +227,7 @@ command_run :: proc(args: []string) {
 			"device",
 			"profile",
 			"profile-vk",
+			"mtp",
 			"metrics",
 			"metrics-json",
 			"metrics-window",
@@ -268,6 +269,10 @@ command_run :: proc(args: []string) {
 		repeat_last_n  = 64,
 		seed           = option_u64(&options, "seed", 1),
 	}
+	mtp := option_flag(&options, "mtp")
+	if mtp && (!greedy_decode_params(params) || device == .Cpu) {
+		fail("--mtp requires greedy sampling on the Qwen4 Vulkan backend")
+	}
 
 	cache_before, cache_at_capture: Maybe(u64)
 	capture: Run_Metrics
@@ -275,6 +280,7 @@ command_run :: proc(args: []string) {
 	session, opened := open_session(
 		path, ctx, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
+		qwen4_mtp = mtp,
 	)
 	if !opened {
 		os.exit(1)
@@ -330,6 +336,28 @@ command_run :: proc(args: []string) {
 		cache_at_capture = metrics_page_cache(session.file)
 	}
 	metrics_attach(&capture, session, metrics)
+	spec: model.Qwen4_Vk_Spec_State
+	mtp_weights: model.Qwen4_Mtp_Weights
+	defer model.qwen4_mtp_weights_destroy(&mtp_weights)
+	defer model.qwen4_vk_spec_destroy(&spec)
+	spec_engine: ^Qwen4_Vk_Engine
+	if mtp {
+		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
+		if !on_gpu || !engine.exec.trunk_enabled {
+			fail("--mtp requires the Qwen4 Vulkan trunk")
+		}
+		weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg)
+		if load_err != .None {
+			fail(fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err)))
+		}
+		mtp_weights = weights
+		if init_err := model.qwen4_vk_spec_init(
+			&spec, &engine.exec, &engine.state, &mtp_weights, {enable_mtp = true}, &engine.pool,
+		); init_err != .None {
+			fail(fmt.tprintf("cannot initialize Qwen4 MTP: %s", model.qwen4_vk_spec_error_string(init_err)))
+		}
+		spec_engine = engine
+	}
 	started := time.tick_now()
 	logits := prefill_tokens(session, prompt_ids, 0)
 	prefill_done := time.tick_now()
@@ -340,10 +368,8 @@ command_run :: proc(args: []string) {
 	defer delete(history)
 	append(&history, ..prompt_ids)
 
-	// Greedy LFM3 Vulkan decode reduces the logits on the device and skips the
-	// full-vocab readback; `pending` carries the token it already chose. Without
-	// --profile-vk it also chains several steps per submission, which pays the
-	// host fence gap once per chunk; `queue` holds the chunk's unread tokens.
+	// `pending` carries the next device argmax and `queue` holds unread
+	// tokens from a chained LFM3 submission or a verified Qwen4 round.
 	device_greedy := greedy_on_device(session, params)
 	chain: Greedy_Chain
 	if device_greedy && !profile {
@@ -352,6 +378,7 @@ command_run :: proc(args: []string) {
 	defer greedy_chain_close(&chain, session)
 	queue: [model.LFM3_VK_CHAIN_MAX_STEPS]i32
 	queue_len, queue_head := 0, 0
+	stop_tokens := [2]i32{session.tokenizer.config.eos_id, im_end if chat else -1}
 	pending: i32 = -1
 	generated := 0
 	ttft_seconds := 0.0
@@ -382,12 +409,19 @@ command_run :: proc(args: []string) {
 		if position >= session.ctx || generated >= max_tokens {
 			break
 		}
-		if chain.ready {
-			// The queued tokens are the chain's own continuation of `next`, so
-			// a token is only computed when the queue is drained.
+		if spec.ready || chain.ready {
 			if queue_head >= queue_len {
-				steps := min(chain.steps, max_tokens - generated, session.ctx - position)
-				queue_len = greedy_chain_run(&chain, session, next, position, queue[:steps])
+				limit := min(len(queue), max_tokens - generated, session.ctx - position)
+				if spec.ready {
+					if generated == 1 {
+						if begin_err := model.qwen4_vk_spec_begin(&spec, prompt_ids, next); begin_err != .None {
+							fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
+						}
+					}
+					queue_len = greedy_mtp_round(&spec, session, spec_engine, next, position, queue[:limit], stop_tokens[:])
+				} else {
+					queue_len = greedy_chain_run(&chain, session, next, position, queue[:min(chain.steps, limit)])
+				}
 				queue_head = 0
 			}
 			pending = queue[queue_head]
@@ -411,6 +445,13 @@ command_run :: proc(args: []string) {
 	generation_seconds := seconds_since(tg_started)
 	if profile {
 		session_print_profile(session)
+	}
+	if spec.ready {
+		fmt.eprintfln(
+			"MTP: %d/%d drafts accepted, %d paused steps, %.1f MiB of buffers including rollback",
+			spec.stats.mtp_accepted, spec.stats.mtp_drafted, spec.stats.paused_steps,
+			f64(model.qwen4_vk_spec_vram_delta_bytes(&spec))/(1<<20),
+		)
 	}
 	metrics_finish(session, "run", len(prompt_ids), cache_before, cache_at_capture)
 	report_stats(
@@ -509,6 +550,28 @@ greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, po
 	}
 	metrics_step_end(session, .Decode, step, position, generated)
 	return generated
+}
+
+@(private)
+greedy_mtp_round :: proc(
+	spec: ^model.Qwen4_Vk_Spec_State,
+	session: ^Session,
+	engine: ^Qwen4_Vk_Engine,
+	token: i32,
+	position: int,
+	out, stop_tokens: []i32,
+) -> int {
+	step := metrics_step_begin(session, .Decode)
+	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens)
+	if err != .None {
+		qwen4_vk_check(spec.last_hybrid_err, "speculative decode")
+		if spec.last_mtp_err != .None {
+			fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))
+		}
+		fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(err)))
+	}
+	metrics_step_end(session, .Decode, step, position, written)
+	return written
 }
 
 // prefill_tokens feeds `tokens` through the model in batches of at most the
