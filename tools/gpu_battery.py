@@ -40,6 +40,7 @@ STOP_PATTERN = re.compile(
     re.IGNORECASE,
 )
 WAIT_CHANNEL = re.compile(r"dma_fence|drm_syncobj.*wait|(?:amdgpu|kfd).*fence")
+TEST_FAILURE = re.compile(r"^\[ERROR\]\s+---.*?\.odin:\d+:.*$", re.M)
 RATE_PATTERN = re.compile(r"pp(\d+) ([\d.]+).*?tg(\d+) ([\d.]+)")
 AB_BASE = "0ef1237"
 AB_CANDIDATE = "e860000"
@@ -300,6 +301,8 @@ def case_run(case, directory, gpu, args):
                 match = STOP_PATTERN.search(new_errors)
                 if match:
                     raise StopBattery(f"{case.name}: {match[0]} in engine stderr")
+                if case.kind in ("focused", "gate") and (failure := TEST_FAILURE.search(new_errors)):
+                    raise StopBattery(f"{case.name}: {failure[0]}")
                 wait_started = check_fences(gpu_pid or process.pid, wait_started, sample["monotonic_s"])
                 pid, status, usage = os.wait4(process.pid, os.WNOHANG)
                 if pid:
@@ -320,7 +323,7 @@ def case_run(case, directory, gpu, args):
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     result["kill_pending"] = True
-            result["stop"] = str(error)
+            result["stop"] = str(error) or "interrupted"
             raise
         finally:
             elapsed = samples[-1]["monotonic_s"] - samples[0]["monotonic_s"] if samples else 0

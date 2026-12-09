@@ -123,3 +123,21 @@ LFM3's long run started with an identical 9622-token prompt on both engines, ver
 | 6000–6378 | 52.60 | — |
 
 Raw logs, commands, prompt, timing harness, and kernel reset messages are saved locally under `~/.local/state/ternshift/2026-12-09-stock-voltage/`.
+
+### Integrated battery on `e860000`
+
+The RX 580 battery stopped at the first real-model correctness gate. The prepared candidate and reference (`0ef1237`) builds passed CPU compilation and shader validation with `-o:speed -microarch:native -no-bounds-check`. GPU execution reached only the candidate correctness checks.
+
+| Correctness check | Result |
+|---|---|
+| Synthetic split prefill, first decode, and QSA, packed F16 KV | 4 tests passed |
+| Synthetic split prefill, first decode, and QSA, FP32 KV | 4 tests passed |
+| Fused shader and long QSA rank parity | 2 tests passed |
+| Real Qwen4 Balanced rollback after accepting the first token | Failed. Maximum absolute logit difference 0.7961955 against a tolerance of 0.00001. Argmax matched for this probe. |
+| Real Qwen4 Balanced prose, speculative versus sequential | Failed. 18 of 32 token IDs differed, starting at zero-based step 13 (750 versus 15530). |
+
+The real-model test started with zero resident bytes in both Qwen4 shard files, 97.9% CPU idle, and 0% median GPU busy over the preflight window. KWin, T3 Code, btop and other desktop processes were running. Peak system-wide GPU allocation reached 6694 MiB. The monitor recorded no zero clocks, fence stop, or kernel fault. It terminated the test after the assertions above.
+
+The integrated A/B throughput, PPL, context sweeps, staging-fence profiles, three-engine comparison, and full GPU test and ASan suites remain pending. The Strata HIP executable built for gfx803, and the converted Qwen4 model passed CPU geometry validation. The conversion rounds 302 dense tensors to BF16. Strata rejected LFM3 at its architecture guard. No llama.cpp or Strata long prefill ran.
+
+Evidence is in `~/.local/state/ternshift/2026-12-09-stock-voltage/battery-e860000-final/`, including `summary.md` and `w17p-real-model-prefill-verify.{out,err}`.
