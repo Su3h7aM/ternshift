@@ -4,8 +4,12 @@
 
 // Four-stream Hyper-Connections stages. Dispatch operation 0 (stream RMSNorm),
 // 1 (down/inject projection), 2 (up projection and stream mix), 3 (residual
-// injection), 4 (expand a width vector into identical stream copies), or 5
-// (operation 2 over a whole token-major buffer, one token per workgroup row).
+// injection), 4 (expand a width vector into identical stream copies), 5
+// (operation 2 over a whole token-major buffer, one token per workgroup row),
+// or 6 (dual stream RMSNorm with one Wave64 workgroup per stream).
+// Operation 6 reads residuals at binding 0, uses scaled weights at binding 1
+// and unscaled weights at binding 2, and writes scaled and unscaled results
+// to bindings 4 and 5 respectively. Each buffer has streams * width floats.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer Residual {
@@ -64,7 +68,8 @@ void main() {
 	uint index = gl_GlobalInvocationID.x;
 	uint flat_width = params.streams * params.width;
 
-	if (params.operation == 0u) {
+	bool dual_rmsnorm = params.operation == 6u;
+	if (params.operation == 0u || dual_rmsnorm) {
 		uint stream = gl_WorkGroupID.x;
 		if (stream >= params.streams) {
 			return;
@@ -78,7 +83,11 @@ void main() {
 		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.width) + params.eps);
 		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
 			uint index = base + channel;
-			normed.values[index] = residual.values[index] * inv_rms * norm_weight.values[index];
+			float normalized = residual.values[index] * inv_rms;
+			normed.values[index] = normalized * norm_weight.values[index];
+			if (dual_rmsnorm) {
+				projection.values[index] = normalized * down_inject.values[index];
+			}
 		}
 		return;
 	}
