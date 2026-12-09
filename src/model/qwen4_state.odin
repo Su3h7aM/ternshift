@@ -402,7 +402,9 @@ qwen4_scratch_reserve :: proc(scratch: ^Qwen4_Scratch, cfg: ^Qwen4_Config, max_s
 // trunk layer (a GDN convolution history and recurrent matrix, or a full
 // attention KV and indexer cache for `max_seq` positions), the layer-1 per-layer
 // embedding history with its cold-row cache of at most `cache_bytes`, and the
-// activation scratch of a single token.
+// activation scratch of a single token. Pass `allocate_host_kv = false` when
+// the caller owns attention history on the device. The host attention slice
+// stays nil in that mode.
 //
 // `max_seq` bounds the positions the state can hold and may not exceed the
 // model's context length. The state borrows the config copied from `weights` and
@@ -415,6 +417,7 @@ qwen4_state_init :: proc(
 	cache_bytes := int(PLE_COLD_CACHE_DEFAULT_BYTES),
 	allocator := context.allocator,
 	loc := #caller_location,
+	allocate_host_kv := true,
 ) -> (
 	state: Qwen4_State,
 	err: Qwen4_Error,
@@ -442,7 +445,7 @@ qwen4_state_init :: proc(
 		qwen4_state_destroy(&built, loc)
 	}
 
-	if err = qwen4_state_alloc_caches(&built, loc); err != .None {
+	if err = qwen4_state_alloc_caches(&built, allocate_host_kv, loc); err != .None {
 		return {}, err
 	}
 	if err = qwen4_state_alloc_scratch(&built, loc); err != .None {
@@ -455,9 +458,9 @@ qwen4_state_init :: proc(
 }
 
 // qwen4_state_alloc_caches allocates the residual, one recurrent cache per GDN
-// layer and one attention cache per full-attention layer.
+// layer and, when requested, one attention cache per full-attention layer.
 @(private)
-qwen4_state_alloc_caches :: proc(state: ^Qwen4_State, loc := #caller_location) -> (err: Qwen4_Error) {
+qwen4_state_alloc_caches :: proc(state: ^Qwen4_State, allocate_host_kv: bool, loc := #caller_location) -> (err: Qwen4_Error) {
 	cfg := &state.cfg
 	state.res_hc, err = qwen4_alloc_f32(state, state.hidden, loc)
 	if err != .None {
@@ -476,17 +479,20 @@ qwen4_state_alloc_caches :: proc(state: ^Qwen4_State, loc := #caller_location) -
 		if qwen4_block_kind(cfg, layer) != .Recurrent {
 			continue
 		}
-		conv, conv_err := qwen4_alloc_f32(state, history*channels, loc)
-		if conv_err != .None {
-			return conv_err
+		cache := &state.recurrent[layer]
+		cache.conv, err = qwen4_alloc_f32(state, history*channels, loc)
+		if err != .None {
+			return err
 		}
-		recurrent_matrix, matrix_err := qwen4_alloc_f32(state, cfg.ssm_time_step_rank*state_size*state_size, loc)
-		if matrix_err != .None {
-			return matrix_err
+		cache.state, err = qwen4_alloc_f32(state, cfg.ssm_time_step_rank*state_size*state_size, loc)
+		if err != .None {
+			return err
 		}
-		state.recurrent[layer] = {conv = conv, state = recurrent_matrix}
 	}
 
+	if !allocate_host_kv {
+		return .None
+	}
 	attention, attention_err := make([]Qwen4_Attention_State, cfg.trunk_block_count, state.allocator, loc)
 	if attention_err != nil {
 		return .Out_Of_Memory
@@ -499,23 +505,23 @@ qwen4_state_alloc_caches :: proc(state: ^Qwen4_State, loc := #caller_location) -
 		if qwen4_block_kind(cfg, layer) == .Recurrent {
 			continue
 		}
-		keys, key_err := qwen4_alloc_u16s(state, state.max_seq*kv_dim, loc)
-		if key_err != .None {
-			return key_err
+		cache := &state.attention[layer]
+		cache.k, err = qwen4_alloc_u16s(state, state.max_seq*kv_dim, loc)
+		if err != .None {
+			return err
 		}
-		values, value_err := qwen4_alloc_u16s(state, state.max_seq*kv_dim, loc)
-		if value_err != .None {
-			return value_err
+		cache.v, err = qwen4_alloc_u16s(state, state.max_seq*kv_dim, loc)
+		if err != .None {
+			return err
 		}
-		raw, raw_err := qwen4_alloc_u16s(state, state.max_seq*indexer_dim, loc)
-		if raw_err != .None {
-			return raw_err
+		cache.idx_raw, err = qwen4_alloc_u16s(state, state.max_seq*indexer_dim, loc)
+		if err != .None {
+			return err
 		}
-		pooled, pooled_err := qwen4_alloc_u16s(state, pools*indexer_dim, loc)
-		if pooled_err != .None {
-			return pooled_err
+		cache.idx_pooled, err = qwen4_alloc_u16s(state, pools*indexer_dim, loc)
+		if err != .None {
+			return err
 		}
-		state.attention[layer] = {k = keys, v = values, idx_raw = raw, idx_pooled = pooled}
 	}
 	return .None
 }

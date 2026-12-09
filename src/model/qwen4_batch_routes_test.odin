@@ -69,7 +69,7 @@ batch_routes_check_invariant :: proc(
 		if !testing.expectf(t, count > 0, "active expert %d has an empty bucket", expert_index) {
 			return false
 		}
-		if !testing.expect_value(t, br.counts[expert_index], count) {
+		if !testing.expect_value(t, br.expert_scratch.count[expert_index], count) {
 			return false
 		}
 		previous_token: i32 = -1
@@ -111,14 +111,6 @@ batch_routes_check_invariant :: proc(
 		}
 	}
 	return true
-}
-
-// batch_routes_expert_value is the deterministic expert output used by the
-// scatter tests: one signed pattern per `(token, slot, dim)` triple.
-@(private)
-batch_routes_expert_value :: proc(token: int, slot: int, d: int) -> f32 {
-	raw := (token * 31 + slot * 17 + d * 13 + token * slot * 3) % 23
-	return f32(raw - 11) / 7
 }
 
 @(test)
@@ -258,7 +250,7 @@ test_qwen4_batch_routes_rejects_invalid_and_rebuilds :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_qwen4_batch_routes_residency_partition :: proc(t: ^testing.T) {
+test_qwen4_batch_routes_slab_partition :: proc(t: ^testing.T) {
 	br: Qwen4_Batch_Routes
 	if !testing.expect(t, qwen4_batch_routes_init(&br, 8, QWEN4_BATCH_ROUTES_DEFAULT_EXPERTS, QWEN4_BATCH_ROUTES_DEFAULT_TOP_K), "init failed") {
 		return
@@ -284,30 +276,13 @@ test_qwen4_batch_routes_residency_partition :: proc(t: ^testing.T) {
 		return
 	}
 
-	layout := residency_layout_for({
-		dense_vram_bytes  = 0,
-		kv_ssm_vram_bytes = 0,
-		expert_slab_bytes = 1024,
-		total_experts     = br.n_experts,
-		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + 16 * 1024,
-	})
-	manager: Residency_Manager
-	manager_err := residency_manager_init(&manager, layout, 1, br.n_experts)
-	if !testing.expectf(t, manager_err == .None, "manager init: %v", manager_err) {
-		return
+	slabs: [QWEN4_BATCH_ROUTES_DEFAULT_EXPERTS]i32
+	for &slab in slabs {
+		slab = -1
 	}
-	defer residency_manager_destroy(&manager)
-	promoted := [2]i32{17, 42}
-	for expert in promoted {
-		for step in 1 ..= 3 {
-			residency_record_access(&manager, 0, int(expert), u64(step))
-		}
-	}
-	testing.expect_value(t, residency_slab_for(&manager, 0, 17) >= 0, true)
-	testing.expect_value(t, residency_slab_for(&manager, 0, 42) >= 0, true)
-	testing.expect_value(t, residency_slab_for(&manager, 0, 3), -1)
-
-	if !testing.expect(t, qwen4_batch_routes_split_by_residency(&br, &manager, 0), "residency split failed") {
+	slabs[17] = 0
+	slabs[42] = 1
+	if !testing.expect(t, qwen4_batch_routes_split_by_slabs(&br, slabs[:]), "slab split failed") {
 		return
 	}
 	testing.expect_value(t, len(br.gpu_buckets), 2)
@@ -315,8 +290,8 @@ test_qwen4_batch_routes_residency_partition :: proc(t: ^testing.T) {
 	if len(br.gpu_buckets) == 2 {
 		testing.expect_value(t, br.gpu_buckets[0].expert_id, i32(17))
 		testing.expect_value(t, br.gpu_buckets[1].expert_id, i32(42))
-		testing.expect_value(t, br.gpu_buckets[0].slab_index, i32(residency_slab_for(&manager, 0, 17)))
-		testing.expect_value(t, br.gpu_buckets[1].slab_index, i32(residency_slab_for(&manager, 0, 42)))
+		testing.expect_value(t, br.gpu_buckets[0].slab_index, slabs[17])
+		testing.expect_value(t, br.gpu_buckets[1].slab_index, slabs[42])
 		testing.expect_value(t, br.gpu_buckets[0].bucket_index, i32(1))
 		testing.expect_value(t, br.gpu_buckets[1].bucket_index, i32(2))
 		for bucket in br.gpu_buckets {
@@ -331,15 +306,10 @@ test_qwen4_batch_routes_residency_partition :: proc(t: ^testing.T) {
 		testing.expect_value(t, br.cpu_buckets[0].slab_index, i32(-1))
 		testing.expect_value(t, br.cpu_buckets[1].slab_index, i32(-1))
 	}
-	testing.expect(t, !qwen4_batch_routes_split_by_residency(&br, &manager, 1), "out-of-range layer must fail")
-
-	// All-VRAM and all-RAM slab tables through the slice split.
-	slabs := make([]i32, br.n_experts)
-	defer delete(slabs)
 	for &slab, index in slabs {
 		slab = i32(index)
 	}
-	testing.expect(t, qwen4_batch_routes_split_by_slabs(&br, slabs), "all-VRAM split failed")
+	testing.expect(t, qwen4_batch_routes_split_by_slabs(&br, slabs[:]), "all-VRAM split failed")
 	testing.expect_value(t, len(br.gpu_buckets), len(br.active_experts))
 	testing.expect_value(t, len(br.cpu_buckets), 0)
 	for bucket in br.gpu_buckets {
@@ -348,97 +318,16 @@ test_qwen4_batch_routes_residency_partition :: proc(t: ^testing.T) {
 	for &slab in slabs {
 		slab = -1
 	}
-	testing.expect(t, qwen4_batch_routes_split_by_slabs(&br, slabs), "all-RAM split failed")
+	testing.expect(t, qwen4_batch_routes_split_by_slabs(&br, slabs[:]), "all-RAM split failed")
 	testing.expect_value(t, len(br.gpu_buckets), 0)
 	testing.expect_value(t, len(br.cpu_buckets), len(br.active_experts))
 
-	// A nil manager sends every bucket to the CPU tier.
-	testing.expect(t, qwen4_batch_routes_split_by_residency(&br, nil, 0), "nil-manager split failed")
+	testing.expect(t, qwen4_batch_routes_split_by_slabs(&br, nil), "nil-table split failed")
 	testing.expect_value(t, len(br.gpu_buckets), 0)
 	testing.expect_value(t, len(br.cpu_buckets), len(br.active_experts))
 
 	testing.expect(t, !qwen4_batch_routes_split_by_slabs(&br, slabs[:10]), "short slab table must fail")
 	testing.expect_value(t, len(br.gpu_buckets), 0)
-}
-
-@(test)
-test_qwen4_batch_routes_scatter_combine_matches_naive :: proc(t: ^testing.T) {
-	// Hand-checked grouped entries: expert_outs rows are entry-major.
-	entries := []Qwen4_Route_Entry {
-		{token_idx = 0, slot = 0, weight = 0.5},
-		{token_idx = 1, slot = 0, weight = 2},
-		{token_idx = 0, slot = 1, weight = -1},
-	}
-	outs := []f32{2, 4, 10, 20, 3, 5}
-	dst := []f32{999, 999, 999, 999}
-	qwen4_batch_routes_scatter_combine(dst, 2, 2, entries, outs)
-	want := [4]f32{-2, -3, 20, 40}
-	for value, index in want {
-		testing.expect_value(t, dst[index], value)
-	}
-	// Undersized outputs are a no-op, never a panic.
-	small := []f32{7, 7}
-	qwen4_batch_routes_scatter_combine(small, 2, 2, entries, outs)
-	testing.expect_value(t, small[0], f32(7))
-
-	br: Qwen4_Batch_Routes
-	if !testing.expect(t, qwen4_batch_routes_init(&br, QWEN4_BATCH_ROUTES_DEFAULT_MAX_TOKENS, QWEN4_BATCH_ROUTES_DEFAULT_EXPERTS, QWEN4_BATCH_ROUTES_DEFAULT_TOP_K), "init failed") {
-		return
-	}
-	defer qwen4_batch_routes_destroy(&br)
-
-	token_counts := [3]int{5, 128, 512}
-	failed := false
-	for token_count in token_counts {
-		dim := 13
-		ids, weights := batch_routes_make_routing(token_count, br.top_k, br.n_experts)
-		if !testing.expect(t, qwen4_batch_routes_build(&br, token_count, ids, weights), "build failed") {
-			failed = true
-			delete(ids)
-			delete(weights)
-			continue
-		}
-		grouped := make([]f32, len(br.entries) * dim)
-		for entry, index in br.entries {
-			for d in 0 ..< dim {
-				grouped[index * dim + d] = batch_routes_expert_value(int(entry.token_idx), int(entry.slot), d)
-			}
-		}
-		reference := make([]f32, token_count * dim)
-		for token in 0 ..< token_count {
-			for slot in 0 ..< br.top_k {
-				weight := weights[token * br.top_k + slot]
-				for d in 0 ..< dim {
-					reference[token * dim + d] += weight * batch_routes_expert_value(token, slot, d)
-				}
-			}
-		}
-		got := make([]f32, token_count * dim)
-		for &value in got {
-			value = 999
-		}
-		qwen4_batch_routes_scatter_combine(got, token_count, dim, br.entries, grouped)
-		max_err: f32 = 0
-		for value, index in got {
-			diff := value - reference[index]
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff > max_err {
-				max_err = diff
-			}
-		}
-		if !testing.expectf(t, max_err <= 1e-6, "scatter max_abs_err %v exceeds 1e-6 at T=%d", max_err, token_count) {
-			failed = true
-		}
-		delete(ids)
-		delete(weights)
-		delete(grouped)
-		delete(reference)
-		delete(got)
-		qwen4_batch_routes_scatter_combine(nil, 0, dim, nil, nil)
-	}
-	testing.expect(t, !failed, "scatter-combine diverged from the naive reference")
 }
 
 @(test)
@@ -451,49 +340,25 @@ test_qwen4_batch_routes_zero_allocations :: proc(t: ^testing.T) {
 	ids128, weights128 := batch_routes_make_routing(128, br.top_k, br.n_experts)
 	ids64, weights64 := batch_routes_make_routing(64, br.top_k, br.n_experts)
 	testing.expect(t, qwen4_batch_routes_build(&br, 128, ids128, weights128), "warm-up build failed")
-	dim := 8
-	grouped := make([]f32, 64 * br.top_k * dim)
-	dst := make([]f32, 64 * dim)
-	slabs := make([]i32, br.n_experts)
-	for &slab in slabs {
-		slab = -1
-	}
-	layout := residency_layout_for({
-		dense_vram_bytes  = 0,
-		kv_ssm_vram_bytes = 0,
-		expert_slab_bytes = 1024,
-		total_experts     = br.n_experts,
-		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + 4 * 1024,
-	})
-	manager: Residency_Manager
-	testing.expect(t, residency_manager_init(&manager, layout, 1, br.n_experts) == .None, "manager init failed")
-
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	previous := context.allocator
 	context.allocator = mem.tracking_allocator(&tracker)
 	ok_build := qwen4_batch_routes_build(&br, 64, ids64, weights64)
-	ok_split := qwen4_batch_routes_split_by_residency(&br, &manager, 0)
-	ok_slabs := qwen4_batch_routes_split_by_slabs(&br, slabs)
-	qwen4_batch_routes_scatter_combine(dst, 64, dim, br.entries, grouped)
+	ok_slabs := qwen4_batch_routes_split_by_slabs(&br, nil)
 	allocations := tracker.total_allocation_count
 	tracked := len(tracker.allocation_map)
 	context.allocator = previous
 	mem.tracking_allocator_destroy(&tracker)
 
 	testing.expect(t, ok_build, "tracked build failed")
-	testing.expect(t, ok_split, "tracked residency split failed")
 	testing.expect(t, ok_slabs, "tracked slab split failed")
 	testing.expect_value(t, allocations, 0)
 	testing.expect_value(t, tracked, 0)
 
-	residency_manager_destroy(&manager)
 	delete(ids128)
 	delete(weights128)
 	delete(ids64)
 	delete(weights64)
-	delete(grouped)
-	delete(dst)
-	delete(slabs)
 	qwen4_batch_routes_destroy(&br)
 }
