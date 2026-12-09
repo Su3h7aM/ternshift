@@ -389,7 +389,73 @@ mat_mul :: proc(
 		kind        = kind,
 	}
 	quantize_activations(&qjob, pool, n_tokens)
+	mat_mul_prepared(dst, weight, x, n_tokens, scratch, pool)
+	return .None
+}
 
+// Encodes `n_tokens` activation rows into `scratch` for up to two weight
+// dtypes so subsequent `mat_mul_prepared` or per-row `mat_vec_pair_prepared`
+// calls can reuse the quantized activations across experts without re-encoding.
+mat_mul_prepare_rows :: proc(
+	x: []f32,
+	n_tokens, cols: int,
+	dtype_a, dtype_b: tensor.DType,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) -> Matmul_Error {
+	if n_tokens <= 0 || cols <= 0 {
+		return .None
+	}
+	kind_a, err_a := activation_kind(dtype_a)
+	if err_a != .None {
+		return err_a
+	}
+	kind_b, err_b := activation_kind(dtype_b)
+	if err_b != .None {
+		return err_b
+	}
+	assert(scratch != nil, "scratch must not be nil")
+	assert(len(x) >= n_tokens*cols, "x is too short")
+	assert(scratch.max_cols >= cols, "scratch was sized for fewer columns")
+	assert(scratch.max_rows >= n_tokens, "scratch was sized for fewer rows")
+
+	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
+	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
+	if kind_a == .Q8_K || kind_b == .Q8_K {
+		assert(blocks_k*n_tokens <= len(scratch.q8_k), "scratch Q8_K buffer is too small")
+		qjob := Quantize_Job {
+			x = x, q8_k = scratch.q8_k, q8_0 = scratch.q8_0,
+			cols = cols, blocks_k = blocks_k, blocks_q8_0 = blocks_q8_0, kind = .Q8_K,
+		}
+		quantize_activations(&qjob, pool, n_tokens)
+	}
+	if kind_a == .Q8_0 || kind_b == .Q8_0 {
+		assert(blocks_q8_0*n_tokens <= len(scratch.q8_0), "scratch Q8_0 buffer is too small")
+		qjob := Quantize_Job {
+			x = x, q8_k = scratch.q8_k, q8_0 = scratch.q8_0,
+			cols = cols, blocks_k = blocks_k, blocks_q8_0 = blocks_q8_0, kind = .Q8_0,
+		}
+		quantize_activations(&qjob, pool, n_tokens)
+	}
+	return .None
+}
+
+// Multiplies `weight` by `n_tokens` rows whose quantized activations were
+// already populated in `scratch` by `mat_mul_prepare_rows` (or gathered from it).
+mat_mul_prepared :: proc(
+	dst: []f32,
+	weight: Mat_Weight,
+	x: []f32,
+	n_tokens: int,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
+		return
+	}
+	cols := weight.cols
+	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
+	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
 	tokens_per_tile := 1
 	for tokens_per_tile < n_tokens && tokens_per_tile < MAT_TOKENS_PER_TILE {
 		tokens_per_tile *= 2
@@ -416,7 +482,6 @@ mat_mul :: proc(
 	} else {
 		mat_mul_body(0, tiles, 0, rawptr(&job))
 	}
-	return .None
 }
 
 // Quantized matrix-vector product: `dst[n] = dot(weight_row[n], x)`.

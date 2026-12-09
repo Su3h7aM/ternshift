@@ -3548,7 +3548,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&executor.pipelines.route,
-		"qwen4_moe_route_batch.spv" if executor.router_mode == .Q8_0_GPU else "qwen4_moe_route.spv",
+		"qwen4_moe_route_batch.spv" if qwen4_router_on_gpu(executor.router_mode) else "qwen4_moe_route.spv",
 		3,
 		u32(size_of(Qwen4_Vk_Hybrid_Route_Params)),
 	); err != .None {

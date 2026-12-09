@@ -368,7 +368,7 @@ qwen4_vk_spec_init :: proc(
 	}
 	max_ngram := options.max_draft_ngram
 	if max_ngram == 0 {
-		max_ngram = QWEN4_VK_SPEC_DEFAULT_DRAFT
+		max_ngram = QWEN4_VK_SPEC_MAX_DRAFT_NGRAM
 	}
 	max_mtp := options.max_draft_mtp
 	if max_mtp == 0 {

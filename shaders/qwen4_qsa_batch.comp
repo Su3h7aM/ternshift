@@ -174,8 +174,8 @@ const uint QSA_INTERLEAVED_BIT = 0x40000000u;
 const uint QSA_INDEX_F16_BIT = 0x20000000u;
 const uint QSA_DECODE_SPLIT_SIZE = 128u;
 
-uint decode_partial_base(uint head, uint split) {
-	return (split * params.n_head + head) * (params.head_dim + 2u);
+uint decode_partial_base(uint token, uint head, uint split, uint max_splits) {
+	return ((token * max_splits + split) * params.n_head + head) * (params.head_dim + 2u);
 }
 
 float attention_sum(float value) {
@@ -646,9 +646,10 @@ void main() {
 
 	if (op >= 4u && op <= 6u) {
 		uint head = gl_WorkGroupID.x;
-		if (head >= params.n_head || visible == 0u || (op != 4u && (!kv_f16 || params.token_count != 1u))) {
+		if (head >= params.n_head || visible == 0u || (op != 4u && !kv_f16)) {
 			return;
 		}
+		uint max_splits = (min(params.seq_len, params.top_k + params.kpool) + QSA_DECODE_SPLIT_SIZE - 1u) / QSA_DECODE_SPLIT_SIZE;
 		uint kv_head = head * params.n_head_kv / params.n_head;
 		uint cache_head_base = kv_head * params.head_dim;
 		uint query_base = token * q_count + head * params.head_dim;
@@ -669,7 +670,7 @@ void main() {
 			if (op == 6u) {
 				uint splits = (attention_count + QSA_DECODE_SPLIT_SIZE - 1u) / QSA_DECODE_SPLIT_SIZE;
 				for (uint split = 0u; split < splits; ++split) {
-					uint base = decode_partial_base(head, split);
+					uint base = decode_partial_base(token, head, split, max_splits);
 					float split_max = load_scratch_float(base + params.head_dim);
 					float next_max = max(running_max, split_max);
 					float correction = exp(running_max - next_max);
@@ -709,7 +710,7 @@ void main() {
 					running_max = next_max;
 				}
 				if (op == 5u) {
-					uint base = decode_partial_base(head, gl_WorkGroupID.z);
+					uint base = decode_partial_base(token, head, gl_WorkGroupID.z, max_splits);
 					qsa_scratch.words[base + d0] = floatBitsToUint(acc0.x);
 					qsa_scratch.words[base + d0 + 1u] = floatBitsToUint(acc0.y);
 					qsa_scratch.words[base + d1] = floatBitsToUint(acc1.x);
