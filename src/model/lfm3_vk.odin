@@ -1551,14 +1551,14 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		switch layer.kind {
 		case .Full_Attn, .SWA_Attn:
 			dim := layer.n_head_kv * cfg.value_length
-			slots_bytes := u64(ex.max_seq) * u64(dim) * u64(size_of(f32))
+			slots_bytes := lfm3_vk_kv_cache_bytes(ex.max_seq, dim)
 			state_cursor = lfm3_vk_align_up(state_cursor, 256)
 			layer.k_cache = Gpu_Tensor {
 				offset = state_cursor,
 				bytes  = slots_bytes,
 				rows   = ex.max_seq,
 				cols   = dim,
-				dtype  = .F32,
+				dtype  = .F16,
 				space  = .State,
 			}
 			state_cursor += slots_bytes
@@ -1568,7 +1568,7 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 				bytes  = slots_bytes,
 				rows   = ex.max_seq,
 				cols   = dim,
-				dtype  = .F32,
+				dtype  = .F16,
 				space  = .State,
 			}
 			state_cursor += slots_bytes
@@ -2451,6 +2451,18 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_dispatch(command, groups_x, groups_y)
 }
 
+// LFM3_VK_KV_CACHE_F16 selects the packed binary16 device KV cache (two values
+// per uint, packHalf2x16) in every LFM3 kernel that touches it.
+@(private)
+LFM3_VK_KV_CACHE_F16 :: u32(1)
+
+// lfm3_vk_kv_cache_bytes is the size of one K or V cache of a layer: two bytes
+// per element, `max_seq * dim` elements. `dim` is even, so packing is whole words.
+@(private)
+lfm3_vk_kv_cache_bytes :: proc(max_seq, dim: int) -> u64 {
+	return u64(max_seq) * u64(dim) * 2
+}
+
 @(private)
 lfm3_vk_dispatch_qk_norm :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
 	cfg := &ex.cfg
@@ -2462,7 +2474,7 @@ lfm3_vk_dispatch_qk_norm :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, la
 		n_rot        = u32(cfg.rope_dim),
 		pos_base     = u32(pos),
 		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
-		kv_cache_f16 = 0,
+		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
 		freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
 		eps          = cfg.rms_epsilon,
 	}
@@ -2490,7 +2502,7 @@ lfm3_vk_dispatch_attn :: proc(
 			start_pos = u32(pos),
 			swa_window = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
 			has_gate = layer.attn_gate.rows > 0 ? 1 : 0,
-			kv_cache_f16 = 0,
+			kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
 			scale = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 		},
 		n_rot       = u32(cfg.rope_dim),
@@ -2522,8 +2534,7 @@ lfm3_vk_attn_fused_ok :: proc(cfg: ^LFM3_Config, tokens: int) -> bool {
 
 // lfm3_vk_attn_prefill_ok reports whether the model's head geometry fits the
 // tiled Flash-Attention prefill kernel: head_dim up to 128 in whole vec4 chunks
-// (its Q tile staging and its vec2 V row), and an F32 KV cache, which the
-// executor always keeps.
+// (its Q tile staging and its vec2 V row); both KV cache layouts are handled.
 @(private)
 lfm3_vk_attn_prefill_ok :: proc(cfg: ^LFM3_Config) -> bool {
 	return cfg.key_length % 4 == 0 && cfg.key_length <= LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM
@@ -2545,7 +2556,7 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 		start_pos    = u32(pos),
 		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
-		kv_cache_f16 = 0,
+		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
