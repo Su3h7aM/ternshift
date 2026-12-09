@@ -1151,10 +1151,9 @@ lfm3_vk_release_pages :: proc(data: []u8) {
 
 // lfm3_vk_create_cached_buffer allocates a host-visible mirror. `cached` prefers a
 // CPU-cached memory type; every current caller leaves it uncached
-// (`HOST_VISIBLE | HOST_COHERENT`). A buffer the host writes and the device reads
-// must not be cached (`token_buffer`), because the device would then read
-// whatever its own cache holds from the previous token, and the logits mirror
-// read back non-identical values from cached memory during decode replay.
+// (`HOST_VISIBLE | HOST_COHERENT`), which is right for buffers the host writes and
+// the device reads (`token_buffer`). Buffers the host only reads back use
+// `vk.create_buffer` with `.Readback` instead.
 @(private)
 lfm3_vk_create_cached_buffer :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -1233,23 +1232,6 @@ lfm3_vk_create_cached_buffer :: proc(
 	buffer.size = size
 	buffer.kind = .Host_Visible
 	return buffer, .None
-}
-
-@(private)
-lfm3_vk_zero_buffer :: proc(ex: ^LFM3_Vk_Executor, target: ^vk.Buffer, staging: ^vk.Buffer) -> LFM3_Vk_Error {
-	if staging.mapped == nil || target.size == 0 {
-		return .None
-	}
-	mem.set(staging.mapped, 0, int(staging.size))
-	offset := u64(0)
-	for offset < target.size {
-		size := min(staging.size, target.size - offset)
-		if vk.copy_buffer(&ex.ctx, target, staging, size, offset, 0) != .None {
-			return .Transfer_Failed
-		}
-		offset += size
-	}
-	return .None
 }
 
 @(private)
@@ -1620,24 +1602,27 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	// Device-local logits keep the LM head's 500 KiB of shader writes off the PCIe
 	// path and let the argmax kernel read them at VRAM speed; the staging mirror
 	// only receives a copy when the caller asks for the full vector.
-	logits_staging, mirror_err := lfm3_vk_create_cached_buffer(
-		ex,
+	logits_staging, mirror_err := vk.create_buffer(
+		&ex.ctx,
 		u64(cfg.vocab_size) * u64(size_of(f32)),
+		.Readback,
 	)
 	if mirror_err != .None {
-		return mirror_err
+		return .Buffer_Failed
 	}
 	ex.logits_staging = logits_staging
 
 	// One argmax candidate per workgroup of LANES * PER_THREAD logits.
 	ex.argmax_groups = (cfg.vocab_size + LFM3_VK_ARGMAX_LANES*LFM3_VK_ARGMAX_PER_THREAD - 1) /
 		(LFM3_VK_ARGMAX_LANES * LFM3_VK_ARGMAX_PER_THREAD)
-	argmax_partials, argmax_err := lfm3_vk_create_cached_buffer(
-		ex,
+	argmax_partials, argmax_err := vk.create_buffer(
+		&ex.ctx,
 		u64(ex.argmax_groups) * 2 * u64(size_of(u32)),
+		.Readback,
+		{.STORAGE_BUFFER},
 	)
 	if argmax_err != .None {
-		return argmax_err
+		return .Buffer_Failed
 	}
 	ex.argmax_partials = argmax_partials
 
@@ -1658,17 +1643,12 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 
 	// Clear the arenas: a GEMM tail tile reads past the live rows, and a zero
 	// baseline keeps those reads deterministic.
-	staging, staging_err := vk.create_buffer(&ex.ctx, u64(LFM3_VK_STAGING_BYTES), .Staging)
-	if staging_err != .None {
-		return .Buffer_Failed
-	}
-	defer vk.destroy_buffer(&ex.ctx, &staging)
-	if zero_err := lfm3_vk_zero_buffer(ex, &ex.act_buffer, &staging); zero_err != .None {
-		return zero_err
+	if zero_err := vk.zero_buffer(&ex.ctx, &ex.act_buffer); zero_err != .None {
+		return .Transfer_Failed
 	}
 	if ex.state_bytes > 0 {
-		if zero_err := lfm3_vk_zero_buffer(ex, &ex.state_buffer, &staging); zero_err != .None {
-			return zero_err
+		if zero_err := vk.zero_buffer(&ex.ctx, &ex.state_buffer); zero_err != .None {
+			return .Transfer_Failed
 		}
 	}
 
@@ -2035,9 +2015,9 @@ lfm3_vk_build_score :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		return .Buffer_Failed
 	}
 	ex.score_logits = logits
-	staging, staging_err := lfm3_vk_create_cached_buffer(ex, logits_bytes)
+	staging, staging_err := vk.create_buffer(&ex.ctx, logits_bytes, .Readback)
 	if staging_err != .None {
-		return staging_err
+		return .Buffer_Failed
 	}
 	ex.score_staging = staging
 
@@ -2874,12 +2854,11 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if ex.state_bytes == 0 {
 		return .None
 	}
-	staging, staging_err := vk.create_buffer(&ex.ctx, u64(LFM3_VK_STAGING_BYTES), .Staging)
-	if staging_err != .None {
-		return .Buffer_Failed
+	// One fill submission clears the whole state arena; no staging copies.
+	if vk.zero_buffer(&ex.ctx, &ex.state_buffer) != .None {
+		return .Transfer_Failed
 	}
-	defer vk.destroy_buffer(&ex.ctx, &staging)
-	return lfm3_vk_zero_buffer(ex, &ex.state_buffer, &staging)
+	return .None
 }
 
 // lfm3_vk_prepare validates a forward request and copies the token ids into the
