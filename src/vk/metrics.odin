@@ -283,7 +283,7 @@ metrics_cmd_discard :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer)
 	}
 }
 
-metrics_cpu_experts_end :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, cpu_ns: u64) {
+metrics_cpu_experts_end :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, cpu_ns: u64, end: time.Tick = {}) {
 	if ctx.metrics == nil || ctx.metrics.submissions == nil || cpu_ns == 0 {
 		return
 	}
@@ -307,6 +307,10 @@ metrics_cpu_experts_end :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuf
 		slot.cpu_end_valid = ctx.calibrated_timestamp(
 			ctx.device, 1, &info, &slot.cpu_end_ticks, &slot.cpu_deviation_ns,
 		) == .SUCCESS
+		if slot.cpu_end_valid && end != {} && ctx.timestamp_period_ns > 0 {
+			elapsed := max(time.tick_since(end), 0)
+			slot.cpu_end_ticks -= u64(f64(elapsed) / f64(ctx.timestamp_period_ns))
+		}
 	}
 }
 

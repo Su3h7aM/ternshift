@@ -2092,6 +2092,7 @@ qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwe
 		if err := vk.cmd_wait_reuse(ctx, &executor.batch.submit); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
+		qwen4_vk_hybrid_batch_wait_experts(executor, executor.batch) or_return
 	}
 	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
 	return .None
@@ -6332,11 +6333,12 @@ qwen4_vk_hybrid_cpu_elapsed :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	start: time.Tick,
 	buffer: vulkan.CommandBuffer,
+	end: time.Tick = {},
 ) {
 	if executor.profile_enabled || executor.ctx.metrics != nil {
-		ns := u64(time.tick_since(start))
+		ns := u64(end != {} ? time.tick_diff(start, end) : time.tick_since(start))
 		executor.profile.cpu_experts_ns += ns
-		vk.metrics_cpu_experts_end(&executor.ctx, buffer, ns)
+		vk.metrics_cpu_experts_end(&executor.ctx, buffer, ns, end)
 	}
 }
 
