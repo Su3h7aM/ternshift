@@ -427,7 +427,8 @@ qwen4_vk_spec_init :: proc(
 
 	if built.enable_mtp {
 		mtp_options := Qwen4_Mtp_Vk_Options {
-			ctx = &executor.ctx,
+			ctx         = &executor.ctx,
+			router_mode = executor.router_mode,
 		}
 		if options.mtp_shortlist_capacity > 0 {
 			mtp_options.shortlist_capacity = min(options.mtp_shortlist_capacity, built.vocab)

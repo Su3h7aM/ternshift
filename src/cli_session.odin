@@ -500,7 +500,7 @@ qwen4_residency_load :: proc(session: ^Session, out: ^model.Residency_Profile) -
 // Vulkan executor options. `low_priority` comes straight from
 // `model.os_profile_compute_budget`, so a Balanced run keeps the driver's low
 // queue priority instead of silently taking the default. `accuracy` decides
-// whether the host router keeps its Q8_0 gate tables. The residency fields are
+// whether the router uses Q8_0 gate weights. The residency fields are
 // left empty here and filled in by the caller once the heat profile is loaded.
 @(private)
 qwen4_vk_exec_options :: proc(

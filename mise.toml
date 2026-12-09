@@ -52,6 +52,11 @@ for shader in shaders/*.comp; do
   output="build/shaders/$(basename "${shader%.comp}").spv"
   glslc --target-env=vulkan1.3 -O "$shader" -o "$output"
   spirv-val --target-env vulkan1.3 "$output"
+  if [ "$shader" = "shaders/qwen4_moe_route.comp" ]; then
+    batch_router="build/shaders/qwen4_moe_route_batch.spv"
+    glslc --target-env=vulkan1.3 -O -DQWEN4_BATCH_ROUTER "$shader" -o "$batch_router"
+    spirv-val --target-env vulkan1.3 "$batch_router"
+  fi
 done
 if [ "$found" -eq 0 ]; then
   echo "No compute shaders found; skipping."

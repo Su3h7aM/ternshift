@@ -178,6 +178,14 @@ Support for additional architectures and modalities may be introduced as the run
 
 The core architecture should remain independent of any specific model family.
 
+Qwen4's Vulkan hybrid backend defaults to `--accuracy exact`, which uses F32
+router weights. With `--accuracy fast`, it uses Q8_0 router weights for decode,
+prefill, and speculative decoding. The Q8_0 tables use about a quarter of the
+VRAM of F32 tables, leaving more room for expert slabs. When the router can't fit
+in VRAM, `fast` uses Q8_0 on the host. Quantization can change which experts are
+selected. Set `TERNSHIFT_QWEN4_GPU_ROUTER=0` to force host routing with either
+accuracy setting.
+
 ## Intended Use Cases
 
 Ternshift is designed primarily for:

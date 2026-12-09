@@ -191,6 +191,110 @@ qwen4_vk_hybrid_batch_max_diff :: proc(got, want: []f32) -> f32 {
 }
 
 @(test)
+test_qwen4_vk_hybrid_q8_router_parity :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 1, quantized_router = true}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, executor.router_mode, Qwen4_Router_Mode.Q8_0_GPU) {
+		return
+	}
+	testing.expect_value(t, len(executor.router_quantized), 0)
+	if !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &fx.state, true), Qwen4_Vk_Hybrid_Error.None) ||
+	   !testing.expect_value(t, qwen4_vk_hybrid_batch_ensure(&executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+
+	WIDTH :: QWEN4_VK_HYBRID_BATCH_SHAPE.width
+	EXPERTS :: QWEN4_VK_HYBRID_BATCH_SHAPE.experts
+	TOP_K :: QWEN4_VK_HYBRID_BATCH_SHAPE.top_k
+	TOKENS :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+2
+	input: [TOKENS*WIDTH]f32
+	for &value, index in input {
+		code := (index*19+index/WIDTH*41)%251-125
+		if index%32 == 0 {
+			code = 127
+		}
+		value = f32(code)/256
+	}
+	gate, gate_ok := tensor_view_f32(fx.weights.blocks[0].ffn_gate_inp)
+	if !testing.expect(t, gate_ok) {
+		return
+	}
+	host, host_err := qwen4_router_cpu_quantized_init(gate, WIDTH, EXPERTS)
+	if !testing.expect_value(t, host_err, nil) {
+		return
+	}
+	defer qwen4_router_cpu_quantized_destroy(&host)
+	scratch: cpu.Scratch
+	if !testing.expect_value(t, cpu.scratch_init(&scratch, WIDTH, TOKENS), nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	ids: [TOKENS*TOP_K]i32
+	weights: [TOKENS*TOP_K]f32
+	logits: [TOKENS*EXPERTS]f32
+	if !testing.expect(t, qwen4_router_cpu_quantized_route_batch(
+		&host, input[:], TOKENS, TOP_K, ids[:], weights[:], logits[:], &scratch, &fx.pool,
+	)) {
+		return
+	}
+
+	batch := executor.batch
+	token_counts := [3]int{1, 3, TOKENS}
+	for tokens in token_counts {
+		activation := &batch.ffn_mixed_b
+		out_ids := &batch.router_ids_b
+		out_weights := &batch.router_weights_b
+		if tokens == 1 {
+			activation = &executor.trunk_buffers.ffn_mixed
+			out_ids = &executor.buffers.selected_ids
+			out_weights = &executor.buffers.selected_weights
+		}
+		bytes := mem.slice_to_bytes(input[:tokens*WIDTH])
+		if !testing.expect_value(t, qwen4_vk_hybrid_transfer_dense(&executor, activation, bytes, u64(len(bytes))), Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		cmd, cmd_err := vk.cmd_begin(&executor.ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.cmd_cancel(&cmd)
+		record_err: Qwen4_Vk_Hybrid_Error
+		if tokens == 1 {
+			set := executor.layers[0].sets[int(Qwen4_Vk_Hybrid_Dense.Router)]
+			record_err = qwen4_vk_hybrid_dispatch_gemv(&executor, &cmd, qwen4_vk_hybrid_router_kernel(executor.router_mode), set, EXPERTS, WIDTH, 0)
+			vk.cmd_barrier_compute(&cmd)
+			qwen4_vk_hybrid_dispatch_route(&executor, &cmd, executor.route_set, 1)
+		} else {
+			record_err = qwen4_vk_hybrid_batch_record_route(&executor, batch, &cmd, 0, tokens)
+		}
+		if !testing.expect_value(t, record_err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+		gpu_ids: [TOKENS*TOP_K]i32
+		gpu_weights: [TOKENS*TOP_K]f32
+		mem.copy(&gpu_ids[0], out_ids.mapped, tokens*TOP_K*size_of(i32))
+		mem.copy(&gpu_weights[0], out_weights.mapped, tokens*TOP_K*size_of(f32))
+		for slot in 0 ..< tokens*TOP_K {
+			testing.expectf(t, gpu_ids[slot] == ids[slot], "M=%d slot %d GPU expert %d, host %d", tokens, slot, gpu_ids[slot], ids[slot])
+			delta := math.abs(gpu_weights[slot]-weights[slot])
+			testing.expectf(t, delta <= 1.0e-5, "M=%d slot %d GPU route weight delta %g", tokens, slot, delta)
+		}
+	}
+}
+
+@(test)
 test_qwen4_vk_hybrid_rejects_mid_token_retry :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
@@ -206,7 +310,7 @@ test_qwen4_vk_hybrid_rejects_mid_token_retry :: proc(t: ^testing.T) {
 	route := &fx.weights.blocks[0].ffn_gate_inp
 	// The GPU router keeps ffn_gate_inp in VRAM, so force the host-read path
 	// that the nil-ed weight data below makes fail.
-	executor.gpu_router_enabled = false
+	executor.router_mode = .F32_Host
 	route_data := route.data
 	tokens := [2]i32{5, 9}
 	modes := [2]bool{false, true}

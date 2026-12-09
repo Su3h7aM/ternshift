@@ -37,10 +37,8 @@ import vk "../vk"
 //     the PLE stage; no routed expert is ever written to disk.
 //
 // Execution shape of one MoE block
-//   - Routing runs on the host through `qwen4_router_cpu_route_batch`: the
-//     block's F32 router weights stay in the shard mapping, the selection is a
-//     few microseconds of AVX2 arithmetic on the `Thread_Pool`, and the host
-//     already owns the ids, so no submission or fence wait is spent on them.
+//   - Decode routes on the GPU when the dense trunk and router fit in VRAM.
+//     The host fallback computes the same top-k and renormalization.
 //   - Residency is planned from the complete route set: every selection is
 //     recorded first, and only experts that are still the occupant of a live
 //     slab afterwards are dispatched to Vulkan. A selection whose slab was
@@ -94,8 +92,8 @@ import vk "../vk"
 // re-fault from disk if a later CPU-tier expert ever needs them again), which
 // reclaims several GiB of duplicate host residency and keeps the remaining
 // ~18 GiB of routed experts from thrashing the NVMe. A token then records each
-// layer's dense block in one submission, reads back only the 8 KiB FFN input,
-// routes on the host, submits the VRAM-hit experts without waiting, runs the
+// layer's dense block in one submission, reads back the 8 KiB FFN input and
+// any GPU route, submits the VRAM-hit experts without waiting, runs the
 // CPU misses beside them, and folds combine + HC post-inject + the next
 // layer's dense block into the following single submission (after the last
 // layer: the head mixer, the `output.weight` GEMV and the logits readback).
@@ -108,7 +106,7 @@ QWEN4_VK_HYBRID_GEMV_COUNT :: 7
 
 // QWEN4_VK_HYBRID_DENSE_COUNT is the number of always-resident MoE tensors per
 // block: shared gate, shared up, shared down and the shared gate dot, plus the
-// router slot, which stays empty because routing runs on the host.
+// optional device-local router table.
 QWEN4_VK_HYBRID_DENSE_COUNT :: 5
 
 // QWEN4_VK_HYBRID_BATCH_SLOTS is the most routed experts that run as one group:
@@ -258,10 +256,9 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // `profile` enables the wall-clock stage counters. `cpu_threads` sizes the fast
 // CPU expert workspace and defaults to `QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS`.
 // `freeze_promotions` starts with the promotion policy off, which is what a
-// caller that warmed the slabs before decoding wants. `quantized_router` keeps a
-// Q8_0 copy of every block's F32 gate table and routes the host MoE path with it,
-// cutting that table's DDR4 traffic about 4x; quantization can change the
-// selected experts, so it is opt-in. `residency_profile`
+// caller that warmed the slabs before decoding wants. `quantized_router` stores
+// Q8_0 gate tables in VRAM when they fit and on the host otherwise. Quantization
+// can change the selected experts. `residency_profile`
 // and `profile_path` (both optional) warm-start the slabs: when the profile
 // is non-nil its persisted heat is seeded into the manager and a per-layer
 // quota of top experts is placed in slabs during init, before token 1.
@@ -280,6 +277,19 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	quantized_router:    bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
+}
+
+@(private)
+Qwen4_Router_Mode :: enum {
+	F32_Host,
+	F32_GPU,
+	Q8_0_Host,
+	Q8_0_GPU,
+}
+
+@(private)
+qwen4_router_on_gpu :: proc(mode: Qwen4_Router_Mode) -> bool {
+	return mode == .F32_GPU || mode == .Q8_0_GPU
 }
 
 // Qwen4_Vk_Hybrid_Gemv names the GEMV kernel family that consumes one weight
@@ -817,12 +827,10 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	batched_groups:    []Qwen4_Vk_Hybrid_Batched_Group,
 	selected_ids_host: []u32,
 	selected_weights_host: []f32,
-	// Routing runs on the host: the fast router writes i32 ids, f32 weights and
-	// overwrites its logits scratch with per-token probabilities.
+	// The host router writes i32 ids and reuses its logits for probabilities.
 	router_ids_host:   []i32,
 	router_logits_host: []f32,
-	// router_quantized holds one Q8_0 gate table per block when
-	// `Qwen4_Vk_Hybrid_Options.quantized_router` is set; empty otherwise.
+	// router_quantized holds one Q8_0 gate table per block in Q8_0_Host mode.
 	// router_scratch is its activation workspace, owned here so a route call
 	// never borrows the caller's MoE scratch.
 	router_quantized:  []Qwen4_Router_Cpu_Quantized,
@@ -851,7 +859,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// trunk weights and the (lazily allocated) recurrent/KV state.
 	alignment:         u64,
 	trunk_enabled:     bool,
-	gpu_router_enabled: bool,
+	router_mode:       Qwen4_Router_Mode,
 	router_vram_bytes: u64,
 	trunk_dense_bytes: u64,
 	state_estimate_bytes: u64,
@@ -980,14 +988,13 @@ qwen4_vk_hybrid_init :: proc(
 		return .Unsupported_Weights
 	}
 
-	if options.quantized_router {
+	if layout_err := qwen4_vk_hybrid_prepare_layout(&built, options, loc); layout_err != .None {
+		return layout_err
+	}
+	if built.router_mode == .Q8_0_Host {
 		if quantized_err := qwen4_vk_hybrid_init_quantized_router(&built, loc); quantized_err != .None {
 			return quantized_err
 		}
-	}
-
-	if layout_err := qwen4_vk_hybrid_prepare_layout(&built, options, loc); layout_err != .None {
-		return layout_err
 	}
 	if pipeline_err := qwen4_vk_hybrid_load_pipelines(&built); pipeline_err != .None {
 		return pipeline_err
@@ -1263,7 +1270,32 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	executor^ = {}
 }
 
-// qwen4_vk_hybrid_route_plan routes one block on the host and resolves the
+@(private)
+qwen4_vk_hybrid_route_host :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	mixed: []f32,
+	tokens: int,
+	ids: []i32,
+	weights, logits: []f32,
+	router_scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+) -> bool {
+	cfg := &executor.weights.cfg
+	if executor.router_mode == .Q8_0_Host {
+		return qwen4_router_cpu_quantized_route_batch(
+			&executor.router_quantized[layer], mixed, tokens, cfg.expert_used_count,
+			ids, weights, logits, router_scratch, pool,
+		)
+	}
+	gate := slice.reinterpret([]f32, executor.weights.blocks[layer].ffn_gate_inp.data)
+	return qwen4_router_cpu_route_batch(
+		gate, mixed, tokens, cfg.embedding_length, cfg.expert_count, cfg.expert_used_count,
+		ids, weights, logits, pool,
+	)
+}
+
+// qwen4_vk_hybrid_route_plan consumes one block's route and resolves the
 // L1/L2 split: the selected experts, the compacted GPU weights, the CPU miss
 // refs and any promotions (uploads included) are all settled here, so the GPU
 // experts can be recorded immediately afterwards. It is the shared first half
@@ -1284,7 +1316,6 @@ qwen4_vk_hybrid_route_plan :: proc(
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	top_k := cfg.expert_used_count
-	block := &executor.weights.blocks[layer]
 
 	route_start := qwen4_vk_hybrid_tick(executor)
 	if precomputed_route {
@@ -1294,35 +1325,10 @@ qwen4_vk_hybrid_route_plan :: proc(
 			}
 		}
 	} else {
-		route_ok: bool
-		if len(executor.router_quantized) > 0 {
-			route_ok = qwen4_router_cpu_quantized_route_batch(
-				&executor.router_quantized[layer],
-				mixed[:width],
-				1,
-				top_k,
-				executor.router_ids_host,
-				executor.selected_weights_host,
-				executor.router_logits_host,
-				&executor.router_scratch,
-				pool,
-			)
-		} else {
-			router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
-			route_ok = qwen4_router_cpu_route_batch(
-				router_weights,
-				mixed[:width],
-				1,
-				width,
-				cfg.expert_count,
-				top_k,
-				executor.router_ids_host,
-				executor.selected_weights_host,
-				executor.router_logits_host,
-				pool,
-			)
-		}
-		if !route_ok {
+		if !qwen4_vk_hybrid_route_host(
+			executor, layer, mixed[:width], 1, executor.router_ids_host,
+			executor.selected_weights_host, executor.router_logits_host, &executor.router_scratch, pool,
+		) {
 			return 0, 0, .Unsupported_Weights
 		}
 		for slot in 0 ..< top_k {
@@ -2405,7 +2411,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		qwen4_vk_hybrid_elapsed(executor, trunk_wall, &executor.profile.trunk_ns)
 	}
 	mem.copy(raw_data(state.scratch.mixed[:width]), tb.ffn_readback.mapped, width*size_of(f32))
-	if executor.gpu_router_enabled {
+	if qwen4_router_on_gpu(executor.router_mode) {
 		qwen4_vk_hybrid_read_gpu_route(executor)
 	}
 
@@ -2415,7 +2421,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		moe_start := qwen4_vk_hybrid_tick(executor)
 		defer qwen4_vk_hybrid_moe_drain(executor)
 		moe, moe_err := qwen4_vk_hybrid_moe_begin(
-			executor, layer, u64(pos), state.scratch.mixed, scratch, pool, true, executor.gpu_router_enabled,
+			executor, layer, u64(pos), state.scratch.mixed, scratch, pool, true, qwen4_router_on_gpu(executor.router_mode),
 		)
 		if moe_err != .None {
 			return nil, moe_err
@@ -2495,7 +2501,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		qwen4_vk_hybrid_elapsed(executor, moe_start, &executor.profile.total_ns)
 		if !last {
 			mem.copy(raw_data(state.scratch.mixed[:width]), tb.ffn_readback.mapped, width*size_of(f32))
-			if executor.gpu_router_enabled {
+			if qwen4_router_on_gpu(executor.router_mode) {
 				qwen4_vk_hybrid_read_gpu_route(executor)
 			}
 		}
@@ -3084,11 +3090,10 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 			weights.cfg.embedding_length,
 			weights.cfg.shared_ff_len,
 		)
-		// When the GPU trunk is enabled and the VRAM budget holds the ~80 MiB
-		// F32 router tables, routing runs at the tail of `record_dense_block`;
-		// otherwise it falls back to the host router. Size the staging buffer
-		// for `ffn_gate_inp` either way.
 		router_bytes := qwen4_vk_hybrid_padded_weight_bytes(block.ffn_gate_inp)
+		if options.quantized_router {
+			router_bytes = qwen4_vk_hybrid_q8_router_bytes(block.ffn_gate_inp.rows, block.ffn_gate_inp.cols)
+		}
 		if router_bytes == 0 {
 			return .Unsupported_Weights
 		}
@@ -3146,7 +3151,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	}
 	router_env, router_env_found := os.lookup_env("TERNSHIFT_QWEN4_GPU_ROUTER", context.temp_allocator)
 	router_disabled := router_env_found && router_env == "0"
-	if qwen4_vk_hybrid_gpu_router_fits(
+	router_fits := qwen4_vk_hybrid_gpu_router_fits(
 		executor.trunk_enabled,
 		weights.cfg.expert_count,
 		weights.cfg.embedding_length,
@@ -3155,8 +3160,9 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		executor.state_estimate_bytes,
 		plan_budget,
 		router_disabled,
-	) {
-		executor.gpu_router_enabled = true
+	)
+	executor.router_mode = qwen4_vk_hybrid_router_mode(options.quantized_router, router_fits)
+	if qwen4_router_on_gpu(executor.router_mode) {
 		executor.router_vram_bytes = router_total_bytes
 		reserved = saturating_add(reserved, router_total_bytes)
 	}
@@ -3196,9 +3202,15 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	return .None
 }
 
-// qwen4_vk_hybrid_gpu_router_fits decides whether the exact F32 GPU router
-// (`ffn_gate_inp` uploaded to VRAM + `qwen4_gemv_f32` + `qwen4_moe_route` at
-// the tail of `record_dense_block`) can be enabled within `plan_budget`.
+@(private)
+qwen4_vk_hybrid_router_mode :: proc(quantized, fits: bool) -> Qwen4_Router_Mode {
+	if quantized {
+		return .Q8_0_GPU if fits else .Q8_0_Host
+	}
+	return .F32_GPU if fits else .F32_Host
+}
+
+// Checks the route shader geometry and the room left for the selected format.
 @(private)
 qwen4_vk_hybrid_gpu_router_fits :: proc(
 	trunk_enabled: bool,
@@ -3310,6 +3322,20 @@ qwen4_vk_hybrid_padded_weight_bytes :: proc(view: Tensor_View) -> u64 {
 }
 
 @(private)
+qwen4_vk_hybrid_q8_router_bytes :: proc(rows, cols: int) -> u64 {
+	if cols <= 0 || cols % quant.QK8_0 != 0 || rows <= 0 {
+		return 0
+	}
+	bytes := u64(rows) * u64(tensor.dtype_byte_size(.Q8_0, cols))
+	return qwen4_vk_hybrid_align_up(bytes+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES, 4)
+}
+
+@(private)
+qwen4_vk_hybrid_router_kernel :: proc(mode: Qwen4_Router_Mode) -> Qwen4_Vk_Hybrid_Gemv {
+	return .Q8_0 if mode == .Q8_0_GPU else .F32
+}
+
+@(private)
 qwen4_vk_hybrid_load_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 ) -> Qwen4_Vk_Hybrid_Error {
@@ -3336,7 +3362,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&executor.pipelines.route,
-		"qwen4_moe_route.spv",
+		"qwen4_moe_route_batch.spv" if executor.router_mode == .Q8_0_GPU else "qwen4_moe_route.spv",
 		3,
 		u32(size_of(Qwen4_Vk_Hybrid_Route_Params)),
 	); err != .None {
@@ -3684,14 +3710,30 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			block.ffn_gate_inp_shexp,
 		}
 		for view, weight_index in views {
+			data := view.data
+			padded := qwen4_vk_hybrid_padded_weight_bytes(view)
+			router: Qwen4_Router_Cpu_Quantized
+			defer qwen4_router_cpu_quantized_destroy(&router)
 			if weight_index == int(Qwen4_Vk_Hybrid_Dense.Router) {
-				if !executor.gpu_router_enabled {
+				if !qwen4_router_on_gpu(executor.router_mode) {
 					continue
+				}
+				if executor.router_mode == .Q8_0_GPU {
+					gate := slice.reinterpret([]f32, view.data)
+					quantized, quantized_err := qwen4_router_cpu_quantized_init(gate, view.cols, view.rows, executor.allocator)
+					if quantized_err == .Invalid_Argument {
+						return .Unsupported_Weights
+					}
+					if quantized_err != nil {
+						return .Out_Of_Memory
+					}
+					router = quantized
+					data = mem.slice_to_bytes(router.blocks)
+					padded = qwen4_vk_hybrid_q8_router_bytes(view.rows, view.cols)
 				}
 			} else if !layer_data.shared_gpu {
 				continue
 			}
-			padded := qwen4_vk_hybrid_padded_weight_bytes(view)
 			if padded == 0 || padded > u64(executor.transfer_capacity) {
 				return .Unsupported_Weights
 			}
@@ -3704,7 +3746,7 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_transfer_dense(executor, &layer_data.weights[weight_index], view.data, padded); err != .None {
+			if err := qwen4_vk_hybrid_transfer_dense(executor, &layer_data.weights[weight_index], data, padded); err != .None {
 				return err
 			}
 			// Reclaim host pages once resident in VRAM; file-backed shard pages
@@ -4054,7 +4096,7 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	for &layer in executor.layers {
 		kernels := [QWEN4_VK_HYBRID_DENSE_COUNT]Qwen4_Vk_Hybrid_Gemv{
-			Qwen4_Vk_Hybrid_Gemv.F32,
+			qwen4_vk_hybrid_router_kernel(executor.router_mode),
 			layer.gate_kernel,
 			layer.up_kernel,
 			layer.down_kernel,
@@ -4062,7 +4104,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 		}
 		for weight_index in 0 ..< QWEN4_VK_HYBRID_DENSE_COUNT {
 			if weight_index == int(Qwen4_Vk_Hybrid_Dense.Router) {
-				if !executor.gpu_router_enabled {
+				if !qwen4_router_on_gpu(executor.router_mode) {
 					continue
 				}
 			} else if !layer.shared_gpu {
@@ -4977,7 +5019,7 @@ qwen4_vk_hybrid_prefetch_block :: proc(block: ^Qwen4_Block_Weights) {
 	}
 }
 
-// qwen4_vk_hybrid_verify_route compares the fast host route with the reference
+// qwen4_vk_hybrid_verify_route compares the selected route with the F32 reference
 // route for the same activation: `cpu.mat_vec` over the router weights followed
 // by `cpu.qwen4_moe_route`. It exists for parity diagnosis: a near-tie in the
 // top-k can flip under a different summation order, and that shows up here
@@ -5810,18 +5852,16 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	if executor.gpu_router_enabled {
+	if qwen4_router_on_gpu(executor.router_mode) {
 		if err := qwen4_vk_hybrid_dispatch_gemv(
-			executor, command, .F32,
+			executor, command, qwen4_vk_hybrid_router_kernel(executor.router_mode),
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
 			cfg.expert_count, cfg.embedding_length, 0,
 		); err != .None {
 			return err
 		}
 		vk.cmd_barrier_compute(command)
-		if err := qwen4_vk_hybrid_dispatch_route(executor, command, cfg.expert_used_count); err != .None {
-			return err
-		}
+		qwen4_vk_hybrid_dispatch_route(executor, command, executor.route_set, 1)
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
@@ -6017,19 +6057,19 @@ qwen4_vk_hybrid_gemv_finish_plan :: proc(
 qwen4_vk_hybrid_dispatch_route :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
-	top_k: int,
-) -> Qwen4_Vk_Hybrid_Error {
+	set: vulkan.DescriptorSet,
+	tokens: int,
+) {
 	pipeline := &executor.pipelines.route
 	params := Qwen4_Vk_Hybrid_Route_Params{
 		experts = u32(executor.weights.cfg.expert_count),
-		top_k = u32(top_k),
+		top_k = u32(executor.weights.cfg.expert_used_count),
 		renorm_floor = cpu.QWEN4_MOE_RENORM_FLOOR,
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
-	qwen4_vk_hybrid_bind_set(command, pipeline, executor.route_set)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, 1)
-	return .None
+	vk.cmd_dispatch(command, u32(tokens))
 }
 
 @(private)

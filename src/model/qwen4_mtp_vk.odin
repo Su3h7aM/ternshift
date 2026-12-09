@@ -6,6 +6,7 @@ import "core:sys/linux"
 import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -25,15 +26,15 @@ import vk "../vk"
 // submissions (about 2 MiB). The host-visible staging buffer is also what kept
 // the draft at about 66 MiB before this change. Once a dense blk.40 tensor has
 // been uploaded, the fully-contained pages of its GGUF payload are handed back
-// with MADV_DONTNEED; the pages holding the host-read router, norms and routed
-// experts stay resident.
+// with MADV_DONTNEED. The F32 router stays in the mapping for exact mode.
 //
 // Submissions per draft step: two blocking submissions in total. Every HC
 // stream mix runs on the GPU, so the host crosses only once, between the two:
 //   S1  nextn fusion, attention HC pre-mix, Q/K/V and QSA indexer, IMRoPE,
 //       QSA attention, attn_output, attention HC inject, FFN HC pre-mix
 //       -> wait; the FFN input (width f32, 8 KiB) sits in mapped memory
-//       host: router, shared-gate scalar, routed experts on the thread pool
+//       host: shared-gate scalar, routed experts on the thread pool
+//       router: GPU Q8_0 if resident, otherwise host
 //   S2  shared expert, MoE combine, FFN HC inject, head HC pre-mix, LM head
 //       (full Q6_K GEMV or the shortlist kernel), GPU argmax over the logits
 //       into the mapped partials buffer                          -> wait
@@ -119,11 +120,13 @@ Qwen4_Mtp_Vk_Error :: enum {
 // with the state. `shared_output` borrows an `output.weight` buffer of Q6_K rows
 // (vocab x width) already resident in that context. Without it the head is
 // uploaded and owned here. `shortlist_capacity` bounds the shortlist length
-// (default: the vocabulary size).
+// (default: the vocabulary size). `router_mode` enables Q8_0 routing and sets
+// where the gate table lives. Exact MTP uses the F32 host router.
 Qwen4_Mtp_Vk_Options :: struct {
 	ctx:                ^vk.Compute_Context,
 	shared_output:      ^vk.Buffer,
 	shortlist_capacity: int,
+	router_mode:        Qwen4_Router_Mode,
 }
 
 // Qwen4_Mtp_Vk_Result is one draft step. `h_nextn` is the four-stream residual
@@ -176,6 +179,8 @@ Qwen4_Mtp_Vk_Pipelines :: struct {
 	gemv_q5:   vk.Compute_Pipeline,
 	gemv_q6:   vk.Compute_Pipeline,
 	gemv_bf16: vk.Compute_Pipeline,
+	gemv_q8:   vk.Compute_Pipeline,
+	route:     vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
 	qsa:       vk.Compute_Pipeline,
@@ -204,6 +209,10 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	sh_gate:      vk.Buffer,
 	sh_up:        vk.Buffer,
 	sh_down:      vk.Buffer,
+	router:       vk.Buffer,
+	router_logits: vk.Buffer,
+	router_ids:   vk.Buffer,
+	router_weights: vk.Buffer,
 	output:       vk.Buffer,
 	// f32 norms, device-local. The `norm_hc_*` copies are pre-scaled by
 	// 1/streams for the down projection; the `norm_hc_*_u` copies are unscaled
@@ -292,7 +301,7 @@ Qwen4_Mtp_Vk_Profile :: struct {
 }
 
 // Qwen4_Mtp_Vk_State is one block-40 drafter: device buffers, KV and indexer
-// caches, the host router and routed-expert scratch, and the position cursor.
+// caches, router, host routed-expert scratch, and position cursor.
 // It borrows the GGUF mapping through its weights, which must outlive it.
 Qwen4_Mtp_Vk_State :: struct {
 	allocator:          mem.Allocator,
@@ -305,6 +314,9 @@ Qwen4_Mtp_Vk_State :: struct {
 	hnorm_host:         []f32,
 	enorm_host:         []f32,
 	router_gate:        []f32,
+	router_mode:        Qwen4_Router_Mode,
+	router_quantized:   Qwen4_Router_Cpu_Quantized,
+	router_scratch:     cpu.Scratch,
 	shared_gate_inp:    []f32,
 	pipes:              Qwen4_Mtp_Vk_Pipelines,
 	bufs:               Qwen4_Mtp_Vk_Buffers,
@@ -422,6 +434,7 @@ Qwen4_Mtp_Vk_Kernel :: enum u8 {
 	Q5_K,
 	Q6_K,
 	BF16,
+	Q8_0,
 }
 
 // qwen4_mtp_vk_error_string names a failure.
@@ -475,6 +488,9 @@ qwen4_mtp_vk_init :: proc(
 	built.dims = dims
 	built.block = weights.block
 	built.max_seq = max_seq
+	if options.router_mode == .Q8_0_GPU || options.router_mode == .Q8_0_Host {
+		built.router_mode = options.router_mode
+	}
 	built.shortlist_capacity = dims.vocab
 	if options.shortlist_capacity > 0 {
 		built.shortlist_capacity = options.shortlist_capacity
@@ -527,10 +543,12 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		for &buffer in state.owned {
 			vk.destroy_buffer(&state.ctx, &buffer)
 		}
-		pipelines := [10]^vk.Compute_Pipeline{
+		pipelines := [?]^vk.Compute_Pipeline{
 			&state.pipes.gemv_q5,
 			&state.pipes.gemv_q6,
 			&state.pipes.gemv_bf16,
+			&state.pipes.gemv_q8,
+			&state.pipes.route,
 			&state.pipes.hc,
 			&state.pipes.hc_fused,
 			&state.pipes.qsa,
@@ -546,6 +564,8 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 	if state.moe.allocator.procedure != nil {
 		qwen4_moe_cpu_scratch_destroy(&state.moe, loc)
 	}
+	qwen4_router_cpu_quantized_destroy(&state.router_quantized)
+	cpu.scratch_destroy(&state.router_scratch)
 	delete(state.owned)
 	delete(state.sets)
 	if state.ctx.device != nil && state.ctx_owned {
@@ -803,30 +823,45 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_hc_premix(state, &cmd, b.norm_hc_ffn, b.norm_hc_ffn_u, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
 	mtp_barrier(&cmd)
+	if state.router_mode == .Q8_0_GPU {
+		mtp_gemv(state, &cmd, .Q8_0, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts, width, 0)
+		mtp_barrier(&cmd)
+		params := Qwen4_Vk_Hybrid_Route_Params{
+			experts = u32(dims.experts),
+			top_k = u32(dims.top_k_experts),
+			renorm_floor = cpu.QWEN4_MOE_RENORM_FLOOR,
+		}
+		binds := [3]Qwen4_Mtp_Vk_Bind{mtp_whole(b.router_logits), mtp_whole(b.router_ids), mtp_whole(b.router_weights)}
+		mtp_dispatch(state, &cmd, &state.pipes.route, binds[:], &params, size_of(params), 1, 1)
+	}
 	vk.cmd_barrier_host_read(&cmd)
 	if submit_err := mtp_submit(state, &cmd, &state.profile.pre_ns); submit_err != .None {
 		return {}, submit_err
 	}
 
-	// Host MoE routing and the shared-gate scalar. The routed experts stream
+	// Read the route and compute the shared-gate scalar. The routed experts stream
 	// on the host pool here; the shared expert is folded into S2 below.
 	mixed_ffn := mtp_host_f32(b.mixed_ffn, width)
 	top := dims.top_k_experts
 	route_start := time.tick_now()
-	route_ok := qwen4_router_cpu_route_batch(
-		state.router_gate,
-		mixed_ffn,
-		1,
-		width,
-		dims.experts,
-		top,
-		state.route_ids[:top],
-		state.route_weights[:top],
-		state.route_logits[:dims.experts],
-		pool,
-	)
-	if !route_ok {
-		return {}, .Invalid_Argument
+	switch state.router_mode {
+	case .Q8_0_GPU:
+		mem.copy(&state.route_ids[0], b.router_ids.mapped, top*size_of(i32))
+		mem.copy(&state.route_weights[0], b.router_weights.mapped, top*size_of(f32))
+	case .Q8_0_Host:
+		if !qwen4_router_cpu_quantized_route_batch(
+			&state.router_quantized, mixed_ffn, 1, top, state.route_ids[:top],
+			state.route_weights[:top], state.route_logits[:dims.experts], &state.router_scratch, pool,
+		) {
+			return {}, .Invalid_Argument
+		}
+	case .F32_Host, .F32_GPU:
+		if !qwen4_router_cpu_route_batch(
+			state.router_gate, mixed_ffn, 1, width, dims.experts, top,
+			state.route_ids[:top], state.route_weights[:top], state.route_logits[:dims.experts], pool,
+		) {
+			return {}, .Invalid_Argument
+		}
 	}
 	gate_dot := f32(0)
 	for value, index in state.shared_gate_inp[:width] {
@@ -1152,7 +1187,7 @@ qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mt
 
 @(private)
 qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
-	names := [10]string{
+	names := [?]string{
 		"gemv_q5_k.spv",
 		"gemv_q6_k.spv",
 		"gemv_bf16.spv",
@@ -1163,9 +1198,11 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"qwen4_moe_combine.spv",
 		"qwen4_lmhead_shortlist_q6_k.spv",
 		"lfm3_argmax.spv",
+		"gemv_q8_0.spv",
+		"qwen4_moe_route_batch.spv",
 	}
-	bindings := [10]int{3, 3, 3, 9, 9, 16, 3, 6, 4, 2}
-	push := [10]u32{
+	bindings := [len(names)]int{3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3}
+	push := [len(names)]u32{
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
@@ -1176,8 +1213,10 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		size_of(Qwen4_Mtp_Vk_Combine_Params),
 		size_of(Qwen4_Mtp_Vk_Shortlist_Params),
 		size_of(Qwen4_Mtp_Vk_Argmax_Params),
+		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Vk_Hybrid_Route_Params),
 	}
-	pipes := [10]^vk.Compute_Pipeline{
+	pipes := [len(names)]^vk.Compute_Pipeline{
 		&state.pipes.gemv_q5,
 		&state.pipes.gemv_q6,
 		&state.pipes.gemv_bf16,
@@ -1188,8 +1227,13 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		&state.pipes.combine,
 		&state.pipes.shortlist,
 		&state.pipes.argmax,
+		&state.pipes.gemv_q8,
+		&state.pipes.route,
 	}
 	for name, index in names {
+		if state.router_mode != .Q8_0_GPU && (pipes[index] == &state.pipes.gemv_q8 || pipes[index] == &state.pipes.route) {
+			continue
+		}
 		shader, load_err := vk.load_shader(name, state.allocator)
 		if load_err != .None {
 			state.vk_error = load_err
@@ -1337,8 +1381,28 @@ qwen4_mtp_vk_upload :: proc(
 	}
 	state.hnorm_host = hnorm
 	state.enorm_host = enorm
-	state.router_gate = router
 	state.shared_gate_inp = shared_gate
+	if state.router_mode == .Q8_0_GPU || state.router_mode == .Q8_0_Host {
+		table, table_err := qwen4_router_cpu_quantized_init(router, state.dims.width, state.dims.experts, state.allocator)
+		if table_err == .Invalid_Argument {
+			return .Unsupported_Weights
+		}
+		if table_err != nil {
+			return .Out_Of_Memory
+		}
+		if state.router_mode == .Q8_0_GPU {
+			mtp_upload(state, &b.router, mem.slice_to_bytes(table.blocks))
+			qwen4_router_cpu_quantized_destroy(&table)
+			mtp_drop_tensor_pages(block.ffn_gate_inp)
+		} else {
+			state.router_quantized = table
+			if scratch_err := cpu.scratch_init(&state.router_scratch, state.dims.width, 1, state.allocator); scratch_err != nil {
+				return .Out_Of_Memory
+			}
+		}
+	} else {
+		state.router_gate = router
+	}
 	if state.err != .None {
 		return state.err
 	}
@@ -1500,6 +1564,11 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	}
 	for entry in device_f32 {
 		mtp_alloc(state, entry.buffer, u64(entry.count*size_of(f32)), .Device_Local)
+	}
+	if state.router_mode == .Q8_0_GPU {
+		mtp_alloc(state, &b.router_logits, u64(d.experts*size_of(f32)), .Device_Local)
+		mtp_alloc(state, &b.router_ids, u64(d.top_k_experts*size_of(i32)), .Readback)
+		mtp_alloc(state, &b.router_weights, u64(d.top_k_experts*size_of(f32)), .Readback)
 	}
 	mtp_alloc(state, &b.shortlist_ids, u64(state.shortlist_capacity*size_of(u32)), .Staging)
 	mtp_alloc(state, &b.logits, u64(d.vocab*size_of(f32)), .Readback)
@@ -1742,6 +1811,9 @@ mtp_gemv :: proc(
 	case .BF16:
 		pipe = &state.pipes.gemv_bf16
 		unit_width = 8
+	case .Q8_0:
+		pipe = &state.pipes.gemv_q8
+		unit_width = quant.QK8_0
 	}
 	params, rows_per_group, ok := mtp_gemv_plan(unit_width, n, k, output_offset)
 	if !ok {
