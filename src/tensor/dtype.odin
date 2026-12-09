@@ -1,5 +1,7 @@
 package tensor
 
+import "../quant"
+
 // Numeric/logical element type of a tensor payload.
 DType :: enum u8 {
 	F32,
@@ -34,8 +36,8 @@ DType_Block :: struct {
 
 // ggml-compatible block layouts: `elements` is the block size in elements,
 // `bytes` is `sizeof(block_<type>)`.
-@(rodata)
-DTYPE_BLOCKS := [DType]DType_Block {
+@(private)
+DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 	.F32    = {elements = 1, bytes = 4},
 	.F16    = {elements = 1, bytes = 2},
 	.BF16   = {elements = 1, bytes = 2},
@@ -49,6 +51,17 @@ DTYPE_BLOCKS := [DType]DType_Block {
 	.I32    = {elements = 1, bytes = 4},
 	.U32    = {elements = 1, bytes = 4},
 }
+
+#assert(DTYPE_BLOCK_LAYOUTS[.Q8_0].elements == quant.QK8_0 && DTYPE_BLOCK_LAYOUTS[.Q8_0].bytes == size_of(quant.Block_Q8_0))
+#assert(DTYPE_BLOCK_LAYOUTS[.Q4_K].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.Q4_K].bytes == size_of(quant.Block_Q4_K))
+#assert(DTYPE_BLOCK_LAYOUTS[.Q5_K].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.Q5_K].bytes == size_of(quant.Block_Q5_K))
+#assert(DTYPE_BLOCK_LAYOUTS[.Q6_K].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.Q6_K].bytes == size_of(quant.Block_Q6_K))
+#assert(DTYPE_BLOCK_LAYOUTS[.Q8_K].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.Q8_K].bytes == size_of(quant.Block_Q8_K))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ4_XS].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ4_XS].bytes == size_of(quant.Block_IQ4_XS))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ4_NL].elements == quant.QK4_NL && DTYPE_BLOCK_LAYOUTS[.IQ4_NL].bytes == size_of(quant.Block_IQ4_NL))
+
+@(rodata)
+DTYPE_BLOCKS := DTYPE_BLOCK_LAYOUTS
 
 // Returns the short, stable name used in diagnostics and serialized metadata.
 dtype_name :: proc(dtype: DType) -> string {

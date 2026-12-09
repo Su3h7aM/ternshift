@@ -10,7 +10,7 @@ import "../tensor"
 // Grouped-query attention matching LFM3: `n_head` query heads share `n_head_kv`
 // key/value heads (heads map contiguously: head h reads kv head
 // `h*n_head_kv/n_head`), optional causal sliding window, and a softmax computed
-// with a two-pass max-then-normalize so it stays numerically stable without a
+// with an online maximum and normalizer so it stays numerically stable without a
 // per-key logit buffer.
 //
 // The cache is a contiguous `[max_seq][n_head_kv*head_dim]` row per token, in
@@ -525,6 +525,45 @@ gqa_attention_prefill :: proc(
 		)
 	}
 
+	attention_cached(out, q, cache, start_pos, n_tokens, cfg, pool)
+}
+
+// Computes attention over existing contiguous F32 key/value rows without
+// updating them. kv_dim is the row stride in elements and start_row is the
+// cache row of the first query.
+gqa_attention_cached_f32 :: proc(
+	out, q, k, v: []f32,
+	kv_dim, start_row, n_tokens: int,
+	cfg: Attention_Config,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	assert(kv_dim >= cfg.n_head_kv*cfg.head_dim, "cache row is too short")
+	assert(start_row >= 0 && n_tokens >= 0, "invalid query range")
+	assert(len(q) >= n_tokens*cfg.n_head*cfg.head_dim, "q is too short")
+	assert(len(out) >= n_tokens*cfg.n_head*cfg.head_dim, "out is too short")
+	assert(len(k) >= (start_row+n_tokens)*kv_dim, "k is too short")
+	assert(len(v) >= (start_row+n_tokens)*kv_dim, "v is too short")
+	if n_tokens == 0 {
+		return
+	}
+	cache := KV_Cache {
+		dtype   = .F32,
+		max_seq = start_row + n_tokens,
+		kv_dim  = kv_dim,
+		k_data  = slice.reinterpret([]u8, k),
+		v_data  = slice.reinterpret([]u8, v),
+	}
+	attention_cached(out, q, &cache, start_row, n_tokens, cfg, pool)
+}
+
+@(private)
+attention_cached :: proc(
+	out, q: []f32,
+	cache: ^KV_Cache,
+	start_pos, n_tokens: int,
+	cfg: Attention_Config,
+	pool: ^tensor.Thread_Pool,
+) {
 	job := Attention_Prefill_Job {
 		out       = out,
 		q         = q,

@@ -36,23 +36,21 @@ LFM3_Conv_State :: struct {
 //
 // Vector widths follow `lfm3_spec.md`: `attn_gate` has one scalar per query
 // head, `bcx` holds the three ShortConv projections (B, C and x), `conv_out`
-// holds the 2048 convolved channels, and the FFN buffers hold `n_ff` values of
-// the SwiGLU gate, up projection and their product.
+// holds the convolved channels. `conv_weight` holds the tap-major kernel of
+// the current ShortConv layer. The FFN gate buffer also holds its SwiGLU result.
 LFM3_Scratch :: struct {
 	x:            []f32,
-	xin:          []f32,
 	h:            []f32,
 	q:            []f32,
 	k:            []f32,
 	v:            []f32,
 	attn_out:     []f32,
 	attn_gate:    []f32,
-	attn_scores:  []f32,
 	bcx:          []f32,
 	conv_out:     []f32,
+	conv_weight:  []f32,
 	ffn_gate:     []f32,
 	ffn_up:       []f32,
-	ffn_buf:      []f32,
 	logits:       []f32,
 }
 
@@ -151,19 +149,17 @@ lfm3_state_init :: proc(
 
 	scratch := &state.scratch
 	scratch.x = make([]f32, cfg.embedding_length, allocator, loc) or_return
-	scratch.xin = make([]f32, cfg.embedding_length, allocator, loc) or_return
 	scratch.h = make([]f32, cfg.embedding_length, allocator, loc) or_return
 	scratch.q = make([]f32, q_dim, allocator, loc) or_return
 	scratch.k = make([]f32, kv_dim, allocator, loc) or_return
 	scratch.v = make([]f32, kv_dim, allocator, loc) or_return
 	scratch.attn_out = make([]f32, out_dim, allocator, loc) or_return
 	scratch.attn_gate = make([]f32, cfg.head_count, allocator, loc) or_return
-	scratch.attn_scores = make([]f32, max_seq, allocator, loc) or_return
 	scratch.bcx = make([]f32, 3 * cfg.embedding_length, allocator, loc) or_return
 	scratch.conv_out = make([]f32, cfg.embedding_length, allocator, loc) or_return
+	scratch.conv_weight = make([]f32, cfg.shortconv_l_cache * cfg.embedding_length, allocator, loc) or_return
 	scratch.ffn_gate = make([]f32, cfg.feed_forward_length, allocator, loc) or_return
 	scratch.ffn_up = make([]f32, cfg.feed_forward_length, allocator, loc) or_return
-	scratch.ffn_buf = make([]f32, cfg.feed_forward_length, allocator, loc) or_return
 	scratch.logits = make([]f32, cfg.vocab_size, allocator, loc) or_return
 	return
 }
@@ -202,19 +198,17 @@ lfm3_state_destroy :: proc(state: ^LFM3_State) {
 
 	scratch := &state.scratch
 	delete(scratch.x, allocator)
-	delete(scratch.xin, allocator)
 	delete(scratch.h, allocator)
 	delete(scratch.q, allocator)
 	delete(scratch.k, allocator)
 	delete(scratch.v, allocator)
 	delete(scratch.attn_out, allocator)
 	delete(scratch.attn_gate, allocator)
-	delete(scratch.attn_scores, allocator)
 	delete(scratch.bcx, allocator)
 	delete(scratch.conv_out, allocator)
+	delete(scratch.conv_weight, allocator)
 	delete(scratch.ffn_gate, allocator)
 	delete(scratch.ffn_up, allocator)
-	delete(scratch.ffn_buf, allocator)
 	delete(scratch.logits, allocator)
 
 	state^ = {}
