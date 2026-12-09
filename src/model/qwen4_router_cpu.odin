@@ -1,6 +1,7 @@
 package model
 
 import "base:intrinsics"
+import "core:mem"
 import "core:simd"
 import cpu "../cpu"
 import quant "../quant"
@@ -9,9 +10,9 @@ import tensor "../tensor"
 // Zero-stall CPU MoE router for Qwen4: gate projection, softmax, top-k and
 // renormalization on the host, without a Vulkan submission or fence wait.
 //
-// The router weight of one layer is only `n_experts * dim` F32 values
-// (256 x 2048 = 2 MiB for the observed model), so the projection is a small
-// GEMM: `logits[t, e] = dot(gate_w[e], x[t])`. Running it on the CPU lets the
+// The router weight of one layer is `n_experts * dim` values (256 x 2048
+// = 2 MiB in F32 for the observed model). The projection is a small GEMM:
+// `logits[t, e] = dot(gate_w[e], x[t])`. Running it on the CPU lets the
 // routed-expert selection overlap the GPU shared-expert and trunk work instead
 // of stalling every layer on a synchronous GPU round trip.
 //
@@ -19,10 +20,10 @@ import tensor "../tensor"
 // `shaders/qwen4_moe_route.comp`: the max-subtracted softmax of all logits, slots
 // filled by repeated argmax scans where the lowest expert index wins a tie, and
 // the selected probabilities divided by `max(sum, cpu.QWEN4_MOE_RENORM_FLOOR)`.
-// Nothing here restates that arithmetic, so a routed expert can never drift from
-// the reference path.
+// Both weight formats share this selection arithmetic. Quantization can change
+// the logits and therefore the selected experts.
 //
-// The projection keeps a fused four-row kernel instead of calling
+// The F32 projection keeps a fused four-row kernel instead of calling
 // `cpu.mat_mul`. `mat_mul` reads its quantized-activation workspace even for F32
 // weights, and this signature carries no caller-owned `cpu.Scratch`, so the only
 // way to hand it one would be an allocation inside a per-layer hot path. The
@@ -94,16 +95,9 @@ qwen4_router_cpu_route_batch :: proc(
 	logits_scratch: []f32,
 	pool: ^tensor.Thread_Pool,
 ) -> bool {
-	if dim <= 0 || n_experts <= 0 || top_k <= 0 || top_k > n_experts || token_count < 0 {
-		return false
-	}
-	if top_k > QWEN4_ROUTER_CPU_MAX_TOP_K {
-		return false
-	}
-	if n_experts > int(max(i32)) {
-		return false
-	}
-	if dim > max(int) / n_experts {
+	if !qwen4_router_cpu_valid_batch(
+		token_count, dim, n_experts, top_k, len(x_batch), len(out_ids), len(out_weights), len(logits_scratch),
+	) {
 		return false
 	}
 	gate_elems := n_experts * dim
@@ -113,14 +107,6 @@ qwen4_router_cpu_route_batch :: proc(
 	if token_count == 0 {
 		return true
 	}
-	if dim > max(int) / token_count || n_experts > max(int) / token_count || top_k > max(int) / token_count {
-		return false
-	}
-	if len(x_batch) < token_count * dim || len(logits_scratch) < token_count * n_experts ||
-		len(out_ids) < token_count * top_k || len(out_weights) < token_count * top_k {
-		return false
-	}
-
 	logits := logits_scratch[:token_count * n_experts]
 	tiles_per_token := 1 + (n_experts - 1) / QWEN4_ROUTER_CPU_ROWS_PER_TILE
 	logits_job := Qwen4_Router_Cpu_Logits_Job {
@@ -138,6 +124,100 @@ qwen4_router_cpu_route_batch :: proc(
 		qwen4_router_cpu_logits_body(0, tiles, 0, rawptr(&logits_job))
 	}
 
+	qwen4_router_cpu_select_batch(logits, out_ids, out_weights, token_count, n_experts, top_k, pool)
+	return true
+}
+
+// Owns the Q8_0 gate weights for one layer. Activation scratch is supplied
+// separately so a forward pass can reuse it across layers.
+Qwen4_Router_Cpu_Quantized :: struct {
+	blocks:    []quant.Block_Q8_0,
+	dim:       int,
+	n_experts: int,
+	allocator: mem.Allocator,
+}
+
+// Copies the gate weights into a quantized table. Each expert row must contain
+// whole Q8_0 blocks. The table can outlive the source F32 weights.
+qwen4_router_cpu_quantized_init :: proc(
+	gate_w: []f32,
+	dim, n_experts: int,
+	allocator := context.allocator,
+) -> (router: Qwen4_Router_Cpu_Quantized, err: mem.Allocator_Error) {
+	if dim <= 0 || dim % quant.QK8_0 != 0 || n_experts <= 0 || n_experts > int(max(i32)) ||
+		dim > len(gate_w) / n_experts {
+		return {}, .Invalid_Argument
+	}
+	gate_elems := dim * n_experts
+	blocks := make([]quant.Block_Q8_0, gate_elems / quant.QK8_0, allocator) or_return
+	quant.quantize_row_q8_0(gate_w[:gate_elems], blocks)
+	return {blocks, dim, n_experts, allocator}, nil
+}
+
+qwen4_router_cpu_quantized_destroy :: proc(router: ^Qwen4_Router_Cpu_Quantized) {
+	delete(router.blocks, router.allocator)
+	router^ = {}
+}
+
+// Uses the same output layouts as qwen4_router_cpu_route_batch. For a nonempty
+// batch, scratch must be initialized for at least (router.dim, token_count).
+// Concurrent calls can share the table with separate scratch and outputs.
+qwen4_router_cpu_quantized_route_batch :: proc(
+	router: ^Qwen4_Router_Cpu_Quantized,
+	x_batch: []f32,
+	token_count, top_k: int,
+	out_ids: []i32,
+	out_weights, logits_scratch: []f32,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+) -> bool {
+	dim, n_experts := router.dim, router.n_experts
+	if !qwen4_router_cpu_valid_batch(
+		token_count, dim, n_experts, top_k, len(x_batch), len(out_ids), len(out_weights), len(logits_scratch),
+	) {
+		return false
+	}
+	if token_count == 0 {
+		return true
+	}
+	if scratch == nil || scratch.max_cols < dim || scratch.max_rows < token_count {
+		return false
+	}
+
+	logits := logits_scratch[:token_count * n_experts]
+	gate_w := cpu.Mat_Weight {
+		data  = mem.slice_to_bytes(router.blocks),
+		dtype = .Q8_0,
+		rows  = n_experts,
+		cols  = dim,
+	}
+	if cpu.mat_mul(logits, gate_w, x_batch, token_count, scratch, pool) != .None {
+		return false
+	}
+
+	qwen4_router_cpu_select_batch(logits, out_ids, out_weights, token_count, n_experts, top_k, pool)
+	return true
+}
+
+@(private)
+qwen4_router_cpu_valid_batch :: proc(
+	token_count, dim, n_experts, top_k, x_len, ids_len, weights_len, logits_len: int,
+) -> bool {
+	if dim <= 0 || n_experts <= 0 || n_experts > int(max(i32)) || dim > max(int) / n_experts ||
+		top_k <= 0 || top_k > min(n_experts, QWEN4_ROUTER_CPU_MAX_TOP_K) || token_count < 0 {
+		return false
+	}
+	return token_count <= min(x_len / dim, logits_len / n_experts, ids_len / top_k, weights_len / top_k)
+}
+
+@(private)
+qwen4_router_cpu_select_batch :: proc(
+	logits: []f32,
+	out_ids: []i32,
+	out_weights: []f32,
+	token_count, n_experts, top_k: int,
+	pool: ^tensor.Thread_Pool,
+) {
 	select_job := Qwen4_Router_Cpu_Select_Job {
 		logits      = logits,
 		out_ids     = out_ids,
@@ -150,7 +230,6 @@ qwen4_router_cpu_route_batch :: proc(
 	} else {
 		qwen4_router_cpu_select_body(0, token_count, 0, rawptr(&select_job))
 	}
-	return true
 }
 
 // qwen4_router_cpu_pool_parallel reports whether `pool` can take a dispatch of

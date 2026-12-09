@@ -3,6 +3,7 @@ package model
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:slice"
 import "core:testing"
 import "core:time"
 import cpu "../cpu"
@@ -336,6 +337,148 @@ test_qwen4_router_cpu_zero_allocations :: proc(t: ^testing.T) {
 	testing.expect(t, ok_single, "tracked single-token route failed")
 	testing.expect_value(t, allocations, 0)
 	testing.expect_value(t, tracked, 0)
+}
+
+@(test)
+test_qwen4_router_cpu_quantized_parity_and_allocations :: proc(t: ^testing.T) {
+	dim :: 2048
+	n_experts :: 256
+	top_k :: 8
+	token_count :: 128
+
+	gate_w := make([]f32, n_experts * dim)
+	defer delete(gate_w)
+	qwen4_router_cpu_test_fill(gate_w, 1)
+	x_batch := make([]f32, token_count * dim)
+	defer delete(x_batch)
+	qwen4_router_cpu_test_fill(x_batch, 2)
+	logits := make([]f32, token_count * n_experts)
+	defer delete(logits)
+	want_ids, got_ids: [token_count * top_k]i32
+	want_weights, got_weights: [token_count * top_k]f32
+	decode_ids: [top_k]i32
+	decode_weights: [top_k]f32
+
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 4), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	if !testing.expect(t, qwen4_router_cpu_route_batch(
+		gate_w, x_batch, token_count, dim, n_experts, top_k,
+		want_ids[:], want_weights[:], logits, &pool,
+	)) {
+		return
+	}
+
+	router, err := qwen4_router_cpu_quantized_init(gate_w, dim, n_experts)
+	if !testing.expect_value(t, err, mem.Allocator_Error.None) {
+		return
+	}
+	defer qwen4_router_cpu_quantized_destroy(&router)
+	testing.expect_value(t, len(mem.slice_to_bytes(router.blocks)), n_experts * dim / 32 * 34)
+	for &value in gate_w {
+		value = 0
+	}
+	scratch: cpu.Scratch
+	if !testing.expect_value(t, cpu.scratch_init(&scratch, dim, token_count), mem.Allocator_Error.None) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	batch_ok, decode_ok, serial_ok: bool
+	serial_ids: [top_k]i32
+	serial_weights: [top_k]f32
+	{
+		previous := context
+		context.allocator = mem.tracking_allocator(&tracker)
+		context.temp_allocator = context.allocator
+		batch_ok = qwen4_router_cpu_quantized_route_batch(
+			&router, x_batch, token_count, top_k, got_ids[:], got_weights[:], logits, &scratch, &pool,
+		)
+		decode_ok = qwen4_router_cpu_quantized_route_batch(
+			&router, x_batch, 1, top_k, decode_ids[:], decode_weights[:], logits, &scratch, &pool,
+		)
+		serial_ok = qwen4_router_cpu_quantized_route_batch(
+			&router, x_batch, 1, top_k, serial_ids[:], serial_weights[:], logits, &scratch, nil,
+		)
+		context = previous
+	}
+	if !testing.expect(t, batch_ok && decode_ok && serial_ok) {
+		return
+	}
+	testing.expect_value(t, tracker.total_allocation_count, 0)
+	testing.expect_value(t, serial_ids, decode_ids)
+	testing.expect_value(t, serial_weights, decode_weights)
+	testing.expect(t, slice.equal(decode_ids[:], got_ids[:top_k]))
+
+	overlap := 0
+	full_matches := 0
+	max_weight_err: f32
+	for token in 0..<token_count {
+		base := token * top_k
+		matched := 0
+		for id, slot in got_ids[base:][:top_k] {
+			for want_id, want_slot in want_ids[base:][:top_k] {
+				if id == want_id {
+					matched += 1
+					max_weight_err = max(max_weight_err, math.abs(got_weights[base + slot] - want_weights[base + want_slot]))
+					break
+				}
+			}
+		}
+		overlap += matched
+		if matched == top_k {
+			full_matches += 1
+		}
+	}
+	fmt.printfln(
+		"qwen4_router_cpu Q8_0 top-8 overlap=%d/%d full_sets=%d/%d max_abs_weight_err=%g allocations=%d",
+		overlap, token_count * top_k, full_matches, token_count, max_weight_err, tracker.total_allocation_count,
+	)
+	testing.expect(t, overlap * 100 >= 98 * token_count * top_k)
+	testing.expect(t, max_weight_err < 0.0005)
+}
+
+@(test)
+test_qwen4_router_cpu_quantized_validation :: proc(t: ^testing.T) {
+	dim :: 32
+	n_experts :: 9
+	top_k :: 8
+	gate_w: [n_experts * dim]f32
+	_, bad_dim := qwen4_router_cpu_quantized_init(gate_w[:], dim - 1, n_experts)
+	_, short_gate := qwen4_router_cpu_quantized_init(gate_w[:len(gate_w) - 1], dim, n_experts)
+	testing.expect_value(t, bad_dim, mem.Allocator_Error.Invalid_Argument)
+	testing.expect_value(t, short_gate, mem.Allocator_Error.Invalid_Argument)
+	router, err := qwen4_router_cpu_quantized_init(gate_w[:], dim, n_experts)
+	if !testing.expect_value(t, err, mem.Allocator_Error.None) {
+		return
+	}
+	defer qwen4_router_cpu_quantized_destroy(&router)
+
+	testing.expect(t, qwen4_router_cpu_quantized_route_batch(&router, nil, 0, top_k, nil, nil, nil, nil, nil))
+	x: [2 * dim]f32
+	ids: [2 * top_k]i32
+	weights: [2 * top_k]f32
+	logits: [2 * n_experts]f32
+	scratch: cpu.Scratch
+	if !testing.expect_value(t, cpu.scratch_init(&scratch, dim), mem.Allocator_Error.None) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	testing.expect(t, !qwen4_router_cpu_quantized_route_batch(
+		&router, x[:], 2, top_k, ids[:], weights[:], logits[:], &scratch, nil,
+	))
+	testing.expect(t, qwen4_router_cpu_quantized_route_batch(
+		&router, x[:], 1, top_k, ids[:], weights[:], logits[:], &scratch, nil,
+	))
+	testing.expect(t, slice.equal(ids[:top_k], []i32{0, 1, 2, 3, 4, 5, 6, 7}))
+	for weight in weights[:top_k] {
+		testing.expect_value(t, weight, f32(1) / top_k)
+	}
 }
 
 @(test)
