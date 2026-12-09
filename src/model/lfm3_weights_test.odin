@@ -249,6 +249,16 @@ test_dtype_mapping :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lfm3_tensor_view_rejects_unsupported_cpu_dtypes :: proc(t: ^testing.T) {
+	file: gguf.File
+	for kind in ([]gguf.GGML_Type{.Q8_K, .I32}) {
+		info := gguf.Tensor{type = kind, n_dims = 2, dims = {256, 1, 0, 0}}
+		_, err := tensor_view_of(&file, &info)
+		testing.expect_value(t, err, LFM3_Error.Invalid_Tensor_Type)
+	}
+}
+
+@(test)
 test_tensor_view_helpers :: proc(t: ^testing.T) {
 	values := []f32{1, 2, 3, 4, 5, 6}
 	bytes := (cast([^]u8)raw_data(values))[:len(values) * size_of(f32)]

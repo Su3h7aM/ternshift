@@ -694,7 +694,7 @@ tensor_view_of :: proc(file: ^gguf.File, info: ^gguf.Tensor) -> (Tensor_View, LF
 		return {}, .Missing_Tensor
 	}
 	dtype, supported := dtype_from_ggml(info.type)
-	if !supported {
+	if !supported || dtype == .Q8_K || dtype == .I32 || dtype == .U32 {
 		return {}, .Invalid_Tensor_Type
 	}
 	dims := gguf.tensor_dims(info)

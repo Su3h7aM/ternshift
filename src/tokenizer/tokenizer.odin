@@ -44,6 +44,13 @@ Symbol :: struct {start, end: int}
 
 // Initializes lookup tables. The tokenizer borrows all slices in config; keep them alive until destroy.
 init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Tokenizer, err: Tokenize_Error) {
+	vocab_size := len(config.tokens)
+	if config.bos_id < -1 || int(config.bos_id) >= vocab_size || (config.add_bos && config.bos_id == -1) {
+		return {}, .Invalid_Config
+	}
+	if config.eos_id < -1 || int(config.eos_id) >= vocab_size || (config.add_eos && config.eos_id == -1) {
+		return {}, .Invalid_Config
+	}
 	tokenizer.config = config
 	tokenizer.vocab = make(map[string]i32, allocator)
 	tokenizer.merge_ranks = make(map[Merge_Pair]int, allocator)
@@ -60,7 +67,10 @@ init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Toke
 			tokenizer.special_ids[token] = i32(id)
 			tokenizer.special_types[token] = kind
 			if len(token) > 0 {
-				group := tokenizer.special_by_first[token[0]]
+				group, found := tokenizer.special_by_first[token[0]]
+				if !found {
+					group = make([dynamic]Special_Entry, allocator)
+				}
 				// Insertion sort by length, so every group ends up longest first
 				// and the first hit of a scan is the longest match.
 				at := len(group)
@@ -247,7 +257,7 @@ encode_piece :: proc(t: ^Tokenizer, piece: string, output: ^[dynamic]i32, alloca
 encode_segment :: proc(t: ^Tokenizer, text: string, output: ^[dynamic]i32, allocator := context.allocator) {
 	pieces, _ := split_pieces(t, text, allocator)
 	for piece in pieces { encode_piece(t, piece, output, allocator) }
-	delete(pieces)
+	delete(pieces, allocator)
 }
 
 // Encodes text, optionally recognizing literal special-token spellings.

@@ -541,14 +541,15 @@ qwen4_attention_layer :: proc(
 	// the current position completes it.
 	if (pos+1)%kpool == 0 {
 		pool_index := pos/kpool
-		members := [4]int{pool_index*kpool, pool_index*kpool, pool_index*kpool, pool_index*kpool}
-		raw := attention.idx_raw[pool_index*kpool*indexer_dim:(pool_index+1)*kpool*indexer_dim]
+		first_member := pool_index*kpool
+		members := s.idx_members[first_member:][:kpool]
+		raw := attention.idx_raw[first_member*indexer_dim:][:kpool*indexer_dim]
 		qwen4_load_f16(s.idx_raw_f32[:kpool*indexer_dim], raw)
 		cpu.qwen4_qsa_pool_keys(
 			s.idx_pooled_f32[:indexer_dim],
 			s.idx_raw_f32[:kpool*indexer_dim],
 			qwen4_f32_tensor(block.indexer_k_norm),
-			members[:],
+			members,
 			1,
 			kpool,
 			indexer_head_dim,

@@ -349,6 +349,13 @@ qwen4_moe_cpu_decode_matches_reference :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+qwen4_moe_cpu_tiled_decode_uses_active_expert_slots :: proc(t: ^testing.T) {
+	ids := []int{7, 5, 3}
+	weights := []f32{0.2, 0.3, 0.5}
+	qwen4_moe_cpu_check_decode(t, .Q4_K, 256, 256, 8, ids, weights)
+}
+
 @(private)
 qwen4_moe_cpu_check_decode :: proc(
 	t: ^testing.T,
@@ -365,7 +372,7 @@ qwen4_moe_cpu_check_decode :: proc(
 	defer moe_cpu_fixture_destroy(&fixture)
 
 	workspace: Qwen4_Moe_Cpu_Scratch
-	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, experts, 1, 8) {
+	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, len(ids), 1, 8) {
 		testing.expectf(t, false, "%v: workspace init failed", tensor.dtype_name(dtype))
 		return
 	}
@@ -387,6 +394,9 @@ qwen4_moe_cpu_check_decode :: proc(
 	moe_cpu_fill_input(x, 0x51CE_0001)
 
 	for count in ([]int{1, 3, 6, 8}) {
+		if count > len(ids) {
+			break
+		}
 		refs := moe_cpu_make_refs(ids, weights, count)
 		got := make([]f32, dim)
 		threaded := make([]f32, dim)

@@ -1,5 +1,6 @@
 package tokenizer
 
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
@@ -47,6 +48,55 @@ special_token_partition_test :: proc(t: ^testing.T) {
 	delete(decoded, context.allocator)
 	delete(ids)
 	destroy(&tokenizer)
+}
+
+@(test)
+explicit_allocator_owns_special_groups_and_encoding :: proc(t: ^testing.T) {
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	allocator := mem.tracking_allocator(&tracker)
+
+	tokens := []string{"a", "<s>", "<special>"}
+	types := []i32{1, 3, 3}
+	tokenizer, err := init({tokens = tokens, token_types = types}, allocator)
+	if !testing.expect_value(t, err, Tokenize_Error.None) {
+		return
+	}
+	group := tokenizer.special_by_first['<']
+	testing.expect(t, group.allocator == allocator)
+	ids, encode_err := encode(&tokenizer, "a<special>a", true, allocator)
+	testing.expect_value(t, encode_err, Tokenize_Error.None)
+	testing.expect_value(t, len(ids), 3)
+	if len(ids) == 3 {
+		testing.expect_value(t, ids[1], i32(2))
+	}
+	delete(ids, allocator)
+	destroy(&tokenizer)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+}
+
+@(test)
+init_checks_bos_and_eos_ids :: proc(t: ^testing.T) {
+	tokens := []string{"a", "b"}
+	for config in ([]Config{
+		{tokens = tokens, bos_id = 2},
+		{tokens = tokens, eos_id = 2},
+		{tokens = tokens, bos_id = -2},
+		{tokens = tokens, eos_id = -2},
+		{tokens = tokens, bos_id = -1, add_bos = true},
+		{tokens = tokens, eos_id = -1, add_eos = true},
+	}) {
+		tokenizer, err := init(config)
+		if !testing.expect_value(t, err, Tokenize_Error.Invalid_Config) {
+			destroy(&tokenizer)
+		}
+	}
+
+	tokenizer, err := init({tokens = tokens, bos_id = -1, eos_id = -1})
+	if testing.expect_value(t, err, Tokenize_Error.None) {
+		destroy(&tokenizer)
+	}
 }
 
 @(test)

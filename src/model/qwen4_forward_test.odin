@@ -443,6 +443,33 @@ qwen4_read_i32_file :: proc(path: string) -> (values: []i32, ok: bool) {
 // --- fast synthetic tests -------------------------------------------------
 
 @(test)
+test_qwen4_forward_pools_more_than_four_keys :: proc(t: ^testing.T) {
+	model: Tiny_Qwen4
+	if !testing.expect(t, tiny_init(&model)) {
+		return
+	}
+	defer tiny_destroy(&model)
+	model.weights.cfg.compress_ratios[1] = 5
+
+	state, init_err := qwen4_state_init(&model.weights, TINY_SEQ)
+	if !testing.expect_value(t, init_err, Qwen4_Error.None) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+
+	scratch: cpu.Scratch
+	if !testing.expect(t, cpu.scratch_init(&scratch, TINY_HIDDEN) == nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+
+	tokens := []i32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	logits := qwen4_forward_tokens(&model.weights, &state, &scratch, nil, tokens, 0)
+	testing.expect_value(t, len(logits), TINY_VOCAB)
+	testing.expect(t, state.attention[1].idx_pooled[TINY_INDEXER_HEAD_DIM] != 0)
+}
+
+@(test)
 test_qwen4_state_smoke :: proc(t: ^testing.T) {
 	model: Tiny_Qwen4
 	if !testing.expect(t, tiny_init(&model), "the synthetic Qwen4 model must build") {
