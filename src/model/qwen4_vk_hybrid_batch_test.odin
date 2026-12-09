@@ -463,7 +463,7 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 			testing.expectf(t, prefill_recordings > grouped_recordings, "Balanced prefill must split dense submissions")
 		} else {
 			grouped_recordings = prefill_recordings
-			testing.expect_value(t, grouped_recordings, u64(2*(2*cfg.trunk_block_count+1)))
+			testing.expect_value(t, grouped_recordings, u64(2*(cfg.trunk_block_count+1)))
 		}
 		testing.expect_value(t, qwen4_vk_hybrid_batch_max_diff(got_logits, batch_all_logits[(len(prompt)-1)*vocab:]), 0)
 		for index in 0 ..< len(prompt) {
@@ -657,11 +657,11 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 // scratch slab staged out of host memory as from a promoted slab, byte for byte.
 @(test)
 test_qwen4_vk_hybrid_batch_offload_matches_resident :: proc(t: ^testing.T) {
-	// Two experts with top_k 2 sends every token of the chunk to both, so a
-	// 32-token prompt gives each bucket exactly the offload threshold.
+	// Every token visits every expert. Each bucket reaches the offload
+	// threshold and six buckets wrap the two staging regions within one layer.
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
-	shape.experts = 2
-	shape.top_k = 2
+	shape.experts = 6
+	shape.top_k = 6
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape), "batch fixture must build") {
 		return
@@ -724,6 +724,9 @@ test_qwen4_vk_hybrid_batch_offload_matches_resident :: proc(t: ^testing.T) {
 	testing.expect_value(t, offload_stats.used_slabs, 0)
 	testing.expect_value(t, cpu_experts, 0)
 	testing.expect_value(t, gpu_experts, len(prompt)*shape.top_k*fx.cfg.trunk_block_count)
+	testing.expect_value(t, offload.batch.expert_submits[0].reuse_count, u64(2*fx.cfg.trunk_block_count))
+	testing.expect_value(t, offload.batch.expert_submits[1].reuse_count, u64(2*fx.cfg.trunk_block_count))
+	testing.expect(t, !offload.batch.expert_submits[0].in_flight && !offload.batch.expert_submits[1].in_flight)
 	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_output)), 0)
 }
 
@@ -1393,7 +1396,33 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 }
 
 @(test)
-test_qwen4_vk_hybrid_batch_stages_promoted_experts :: proc(t: ^testing.T) {
+test_qwen4_prefill_expert_group_limits :: proc(t: ^testing.T) {
+	buckets: [9]Qwen4_Route_Bucket
+	for &bucket in buckets {
+		bucket.count = 7
+	}
+	group_count :: qwen4_vk_hybrid_batch_prefill_expert_group_count
+	testing.expect_value(t, group_count(nil, 1, offloaded = false, balanced = true), 0)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 8)
+	testing.expect_value(t, group_count(buckets[:], 2, offloaded = false, balanced = false), 9)
+
+	buckets[0].count = 65
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 7)
+	buckets[0].count = 512
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 1)
+	testing.expect_value(t, group_count(buckets[:], 2, offloaded = false, balanced = false), 1)
+
+	buckets[0].count = 32
+	buckets[1].count = 32
+	buckets[0].promoted = true
+	buckets[2].promoted = true
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 2)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = true, balanced = true), 1)
+	testing.expect_value(t, group_count(buckets[:], 2, offloaded = true, balanced = false), 2)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_defers_staging_promoted_experts :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
 		return
@@ -1423,13 +1452,13 @@ test_qwen4_vk_hybrid_batch_stages_promoted_experts :: proc(t: ^testing.T) {
 	executor.down_capacity = capacities[2]
 	executor.up_offset = offsets[1]
 	executor.down_offset = offsets[2]
-	staging := make([]u8, int(executor.slab_stride)*len(executor.pending_upload_slabs))
+	staging := make([]u8, int(executor.slab_stride)*len(slabs))
 	defer delete(staging)
 	for &value in staging {
 		value = 0xff
 	}
-	executor.transfer_staging.mapped = raw_data(staging)
 	batch: Qwen4_Vk_Hybrid_Batch
+	batch.offload_staging.mapped = raw_data(staging)
 	if !testing.expect(t, qwen4_batch_routes_init(&batch.routes, 1, cfg.expert_count, cfg.expert_used_count)) {
 		return
 	}
@@ -1443,22 +1472,24 @@ test_qwen4_vk_hybrid_batch_stages_promoted_experts :: proc(t: ^testing.T) {
 	testing.expect_value(t, cpu_entries, 0)
 	testing.expect_value(t, executor.counters.uploads, u64(0))
 	if !testing.expect_value(t, len(batch.routes.gpu_buckets), 2) ||
-	   !testing.expect_value(t, executor.pending_upload_count, 2) {
+	   !testing.expect_value(t, executor.pending_upload_count, 0) {
 		return
 	}
 	for bucket, slot in batch.routes.gpu_buckets {
 		expert := int(bucket.expert_id)
+		slab_base := slot*int(executor.slab_stride)
 		testing.expect_value(t, residency_slab_for(&executor.residency, 0, expert), -1)
-		testing.expect_value(t, executor.pending_upload_slabs[slot], int(bucket.slab_index))
+		testing.expect(t, bucket.promoted)
+		testing.expect_value(t, staging[slab_base], 0xff)
+		testing.expect_value(t, qwen4_vk_hybrid_batch_stage_expert(&executor, 0, expert, batch.offload_staging.mapped, u64(slab_base)), Qwen4_Vk_Hybrid_Error.None)
 		for weights, index in tensors {
 			want := expert_slice(weights, expert)
-			start := slot*int(executor.slab_stride)+int(offsets[index])
+			start := slab_base+int(offsets[index])
 			testing.expect_value(t, mem.compare(staging[start:][:len(want)], want), 0)
 			testing.expect_value(t, mem.compare(staging[start+len(want):][:4], []u8{0, 0, 0, 0}), 0)
 		}
+		qwen4_vk_hybrid_finish_upload(&executor, int(bucket.slab_index), false)
 	}
-	qwen4_vk_hybrid_finish_pending_uploads(&executor, false)
-	testing.expect_value(t, executor.pending_upload_count, 0)
 	testing.expect_value(t, executor.residency.used_slabs, 0)
 }
 
