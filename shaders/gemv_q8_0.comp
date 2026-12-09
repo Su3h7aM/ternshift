@@ -30,21 +30,6 @@ layout(push_constant) uniform Params {
 
 #define ROWS_PER_LANE 4
 
-uint load_u32_unaligned(uint byte_offset) {
-	uint word_index = byte_offset >> 2u;
-	uint shift = (byte_offset & 3u) * 8u;
-	uint low = weight_data.words[word_index];
-	if (shift == 0u) {
-		return low;
-	}
-	return (low >> shift) | (weight_data.words[word_index + 1u] << (32u - shift));
-}
-
-uint load_u16_aligned2(uint byte_offset) {
-	uint word = weight_data.words[byte_offset >> 2u];
-	return (word >> ((byte_offset & 2u) * 8u)) & 0xffffu;
-}
-
 vec4 unpack_i8x4(uint packed) {
 	return vec4(
 		float(int(packed << 24u) >> 24),
@@ -65,7 +50,7 @@ void main() {
 
 	uint rows[ROWS_PER_LANE];
 	float accumulators[ROWS_PER_LANE];
-	for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+	[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 		rows[r] = min(row_base + r, params.n - 1u) * blocks_per_row;
 		accumulators[r] = 0.0;
 	}
@@ -73,19 +58,27 @@ void main() {
 	for (uint unit = lane_unit; unit < blocks_per_row; unit += lanes_per_row) {
 		vec4 x[8];
 		uint x_base = unit * 8u;
-		for (uint chunk = 0u; chunk < 8u; ++chunk) {
+		[[unroll]] for (uint chunk = 0u; chunk < 8u; ++chunk) {
 			x[chunk] = activations.values[x_base + chunk];
 		}
 
-		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			uint row = rows[r];
 			uint block_byte = (row + unit) * 34u;
-			float d = unpackHalf2x16(load_u16_aligned2(block_byte)).x;
-			uint qs_byte = block_byte + 2u;
-			for (uint chunk = 0u; chunk < 8u; ++chunk) {
-				vec4 q = unpack_i8x4(load_u32_unaligned(qs_byte + chunk * 4u));
-				accumulators[r] = fma(d, dot(q, x[chunk]), accumulators[r]);
+			uint word_base = block_byte >> 2u;
+			uint scale_shift = (block_byte & 2u) * 8u;
+			uint payload_shift = 16u - scale_shift;
+			uint carry_mask = 0xffffu >> scale_shift;
+			uint prev = weight_data.words[word_base];
+			float d = unpackHalf2x16(prev >> scale_shift).x;
+			float block_dot = 0.0;
+			[[unroll]] for (uint chunk = 0u; chunk < 8u; ++chunk) {
+				uint next = weight_data.words[word_base + chunk + 1u];
+				uint packed = ((prev >> 16u) & carry_mask) | (next << payload_shift);
+				block_dot += dot(unpack_i8x4(packed), x[chunk]);
+				prev = next;
 			}
+			accumulators[r] = fma(d, block_dot, accumulators[r]);
 		}
 	}
 
