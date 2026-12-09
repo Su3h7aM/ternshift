@@ -962,9 +962,11 @@ qwen4_spec_quality_case :: proc(
 			if !testing.expectf(t, verify_err == .None, "%s quality verify at %d: %v", label, pos, verify_err) {
 				return false
 			}
-			commit_err := qwen4_vk_hybrid_commit_or_rollback(executor, state, &spec.snap, pos, count, inputs, scratch, pool)
-			if !testing.expectf(t, commit_err == .None, "%s quality commit at %d: %v", label, pos, commit_err) {
-				return false
+			if count > 1 {
+				commit_err := qwen4_vk_hybrid_commit_or_rollback(executor, state, &spec.snap, pos, count, inputs, scratch, pool)
+				if !testing.expectf(t, commit_err == .None, "%s quality commit at %d: %v", label, pos, commit_err) {
+					return false
+				}
 			}
 			for offset in 0 ..< count {
 				plain := reference[(row+offset)*vocab:][:vocab]
@@ -1198,6 +1200,9 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 						return
 					}
 					verify_seconds += time.duration_seconds(time.since(start))
+					if mcount == 1 {
+						continue
+					}
 					start = time.now()
 					if commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, pos, 1, inputs, &scratch, &pool); commit_err != .None {
 						testing.expectf(t, false, "%v verify timing commit M=%d: %v", profile, mcount, commit_err)

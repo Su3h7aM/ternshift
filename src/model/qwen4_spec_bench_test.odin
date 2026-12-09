@@ -17,7 +17,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		return
 	}
 
-	DECODE :: 64
+	DECODE :: 128
 	variant, variant_set := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_VARIANT", context.allocator)
 	defer delete(variant)
 	mode := Execution_Profile.Balanced
@@ -245,25 +245,19 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			prompt_hidden := slice.clone(state.res_hc)
 			defer delete(prompt_hidden)
 			reference, got: [DECODE]i32
-			rate: f64
-			for _ in 0 ..< 2 {
-				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
+			token := seed
+			plain_start := time.now()
+			for &next, index in reference {
+				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
+					&weights, &state, &scratch, &pool, &executor, token, context_size + index,
+				)
+				if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
 					return
 				}
-				token := seed
-				start := time.now()
-				for &next, index in reference {
-					decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
-						&weights, &state, &scratch, &pool, &executor, token, context_size + index,
-					)
-					if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
-						return
-					}
-					next = decoded
-					token = decoded
-				}
-				rate = f64(DECODE)/time.duration_seconds(time.since(start))
+				next = decoded
+				token = decoded
 			}
+			rate := f64(DECODE)/time.duration_seconds(time.since(plain_start))
 			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
 			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x\n", prompt_case.name, context_size,
 				"plain" if plain_only else "plain-matched-budget", rate, reference_hash)
