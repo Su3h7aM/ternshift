@@ -209,8 +209,8 @@ Qwen4_Vk_Hybrid_Snapshot :: struct {
 }
 
 // Qwen4_Vk_Hybrid_Batch is the lazily built token-parallel workspace of one
-// executor: GEMM/argmax pipelines, a private descriptor pool (the executor
-// pool is sized at init, before any batch exists), token-major buffers for a
+// executor: GEMM/argmax pipelines, a private descriptor arena (the executor
+// arena is sized at init, before any batch exists), token-major buffers for a
 // 512-token chunk, and the host routing/bucket scratch.
 @(private)
 Qwen4_Vk_Hybrid_Batch :: struct {
@@ -221,7 +221,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	bind_conv:   vulkan.Buffer,
 	bind_k:      vulkan.Buffer,
 	ready:       bool,
-	pool:        vulkan.DescriptorPool,
+	descriptors: vk.Descriptor_Arena,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	// Multi-vector GEMV pipelines for Q4_K/Q5_K/Q6_K small-token dispatches,
 	// indexed by kernel. They share the descriptor set layout of the matching
@@ -392,39 +392,13 @@ qwen4_vk_hybrid_batch_gemm_capable :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, cols: i
 }
 
 @(private)
-qwen4_vk_hybrid_batch_range :: proc(buffer: ^vk.Buffer, offset: u64, range: u64) -> Qwen4_Vk_Hybrid_Buffer_Range {
-	return Qwen4_Vk_Hybrid_Buffer_Range{buffer = buffer, offset = offset, range = range}
+qwen4_vk_hybrid_batch_range :: proc(buffer: ^vk.Buffer, offset: u64, size: u64) -> vk.Buffer_Range {
+	return vk.Buffer_Range{buffer = buffer, offset = offset, size = size}
 }
 
 @(private)
-qwen4_vk_hybrid_batch_whole :: proc(buffer: ^vk.Buffer) -> Qwen4_Vk_Hybrid_Buffer_Range {
-	return Qwen4_Vk_Hybrid_Buffer_Range{buffer = buffer, offset = 0, range = buffer.size}
-}
-
-@(private)
-qwen4_vk_hybrid_batch_make_set :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	batch: ^Qwen4_Vk_Hybrid_Batch,
-	pipeline: ^vk.Compute_Pipeline,
-	ranges: []Qwen4_Vk_Hybrid_Buffer_Range,
-) -> (vulkan.DescriptorSet, Qwen4_Vk_Hybrid_Error) {
-	allocate_info := vulkan.DescriptorSetAllocateInfo{
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = batch.pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &pipeline.descriptor_set_layout,
-	}
-	set: vulkan.DescriptorSet
-	result := vulkan.AllocateDescriptorSets(executor.ctx.device, &allocate_info, &set)
-	executor.ctx.last_result = result
-	if result != .SUCCESS {
-		executor.last_vk_error = .Descriptor_Set_Allocate_Failed
-		return {}, .Vulkan
-	}
-	if err := qwen4_vk_hybrid_update_descriptor_set(executor, set, ranges); err != .None {
-		return {}, err
-	}
-	return set, .None
+qwen4_vk_hybrid_batch_whole :: proc(buffer: ^vk.Buffer) -> vk.Buffer_Range {
+	return vk.Buffer_Range{buffer = buffer}
 }
 
 // qwen4_vk_hybrid_batch_destroy releases the lazy batch workspace. It is
@@ -437,9 +411,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	allocator := batch.allocator
 	if executor.ctx.device != nil {
 		vk.destroy_command_resources(&executor.ctx, &batch.submit)
-		if batch.pool != 0 {
-			vulkan.DestroyDescriptorPool(executor.ctx.device, batch.pool, nil)
-		}
+		vk.descriptor_arena_destroy(&executor.ctx, &batch.descriptors)
 		// Only owning buffers are destroyed here: the phase-aliased buffers
 		// share their owner's handle (see alloc_buffers) and must not be
 		// freed twice.
@@ -674,20 +646,11 @@ qwen4_vk_hybrid_batch_create_pool :: proc(
 	if set_count == 0 || set_count > u64(max(u32))/16 {
 		return .Invalid_Argument
 	}
-	size := vulkan.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = u32(set_count*16)}
-	pool_info := vulkan.DescriptorPoolCreateInfo{
-		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		flags         = {.FREE_DESCRIPTOR_SET},
-		maxSets       = u32(set_count),
-		poolSizeCount = 1,
-		pPoolSizes    = &size,
+	arena, arena_err := vk.descriptor_arena_create(&executor.ctx, u32(set_count), u32(set_count*16))
+	if arena_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, arena_err)
 	}
-	result := vulkan.CreateDescriptorPool(executor.ctx.device, &pool_info, nil, &batch.pool)
-	executor.ctx.last_result = result
-	if result != .SUCCESS {
-		executor.last_vk_error = .Descriptor_Pool_Create_Failed
-		return .Vulkan
-	}
+	batch.descriptors = arena
 	return .None
 }
 
@@ -719,7 +682,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	q_dim := cfg.head_count*cfg.key_length
 	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
-	pools := max(state.max_seq/max(qwen4_state_compress_ratio(cfg), 1), 1)
+	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
 	ple_in := max(2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length, 1)
 	batch.has_ple = len(cfg.ple.layers) > 0
 	dev := vk.Buffer_Kind.Device_Local
@@ -925,12 +888,12 @@ qwen4_vk_hybrid_batch_make_gemm_set :: proc(
 	if pipe_kernel == .F32 {
 		pipe_kernel = .Q8_0
 	}
-	ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+	ranges := [3]vk.Buffer_Range{
 		qwen4_vk_hybrid_batch_range(weight, weight_offset, weight.size-weight_offset),
 		qwen4_vk_hybrid_batch_whole(act),
 		qwen4_vk_hybrid_batch_whole(out),
 	}
-	return qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(pipe_kernel)], ranges[:])
+	return qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.gemm_pipes[int(pipe_kernel)], ranges[:])
 }
 
 // Qwen4_Vk_Hybrid_Batch_Expert_Sets is one resident expert's gate/up/down
@@ -952,30 +915,30 @@ qwen4_vk_hybrid_batch_make_expert_sets :: proc(
 	offset: u64,
 	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
 ) -> (sets: Qwen4_Vk_Hybrid_Batch_Expert_Sets, err: Qwen4_Vk_Hybrid_Error) {
-	gate_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+	gate_ranges := [3]vk.Buffer_Range{
 		qwen4_vk_hybrid_batch_range(buffer, offset, executor.gate_capacity),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
 	}
-	sets.gate, err = qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(gate_kernel)], gate_ranges[:])
+	sets.gate, err = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.gemm_pipes[int(gate_kernel)], gate_ranges[:])
 	if err != .None {
 		return sets, err
 	}
-	up_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+	up_ranges := [3]vk.Buffer_Range{
 		qwen4_vk_hybrid_batch_range(buffer, offset+executor.up_offset, executor.up_capacity),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
 	}
-	sets.up, err = qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(up_kernel)], up_ranges[:])
+	sets.up, err = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.gemm_pipes[int(up_kernel)], up_ranges[:])
 	if err != .None {
 		return sets, err
 	}
-	down_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+	down_ranges := [3]vk.Buffer_Range{
 		qwen4_vk_hybrid_batch_range(buffer, offset+executor.down_offset, executor.down_capacity),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_bucket_b),
 	}
-	sets.down, err = qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.gemm_pipes[int(down_kernel)], down_ranges[:])
+	sets.down, err = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.gemm_pipes[int(down_kernel)], down_ranges[:])
 	return sets, err
 }
 
@@ -999,43 +962,43 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	}
 	// Global sets.
 	{
-		ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		ranges := [3]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 			qwen4_vk_hybrid_batch_whole(&batch.ones_b),
 			qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 		}
-		set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.swiglu, ranges[:])
+		set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.swiglu, ranges[:])
 		if set_err != .None {
 			return set_err
 		}
 		batch.hc_silu_set = set
 	}
 	{
-		ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		ranges := [3]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
 			qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
 			qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
 		}
-		set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.swiglu, ranges[:])
+		set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.swiglu, ranges[:])
 		if set_err != .None {
 			return set_err
 		}
 		batch.moe_swiglu_set = set
 	}
 	{
-		ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+		ranges := [3]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.sh_gate_b),
 			qwen4_vk_hybrid_batch_whole(&batch.sh_up_b),
 			qwen4_vk_hybrid_batch_whole(&batch.sh_sw_b),
 		}
-		set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.swiglu, ranges[:])
+		set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.swiglu, ranges[:])
 		if set_err != .None {
 			return set_err
 		}
 		batch.sh_swiglu_set = set
 	}
 	{
-		ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		ranges := [9]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.res_b),
 			qwen4_vk_hybrid_batch_whole(&executor.head_norm),
 			qwen4_vk_hybrid_batch_whole(&executor.head_down),
@@ -1046,7 +1009,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			qwen4_vk_hybrid_batch_whole(&batch.inject_b),
 			qwen4_vk_hybrid_batch_whole(&batch.embd_b),
 		}
-		set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc_fused, ranges[:])
+		set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc_fused, ranges[:])
 		if set_err != .None {
 			return set_err
 		}
@@ -1060,33 +1023,33 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 		batch.output_gemm = set
 		for token in 0 ..< max_tok {
-			ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+			ranges := [3]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&executor.output_weight),
 				qwen4_vk_hybrid_batch_range(&batch.head_b, u64(token*width)*size_of(f32), u64(width)*size_of(f32)),
 				qwen4_vk_hybrid_batch_whole(&tb.logits_buf),
 			}
-			gemv_set, gemv_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.gemv[int(executor.output_kernel)], ranges[:])
+			gemv_set, gemv_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.gemv[int(executor.output_kernel)], ranges[:])
 			if gemv_err != .None {
 				return gemv_err
 			}
 			batch.output_gemv[token] = gemv_set
 		}
 		for token in 0 ..< QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-			ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+			ranges := [3]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&executor.output_weight),
 				qwen4_vk_hybrid_batch_range(&batch.head_b, u64(token*width)*size_of(f32), u64(width)*size_of(f32)),
 				qwen4_vk_hybrid_batch_whole(&batch.logits_b),
 			}
-			gemv_set, gemv_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.gemv[int(executor.output_kernel)], ranges[:])
+			gemv_set, gemv_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.gemv[int(executor.output_kernel)], ranges[:])
 			if gemv_err != .None {
 				return gemv_err
 			}
 			batch.output_gemv_b[token] = gemv_set
-			arg_ranges := [2]Qwen4_Vk_Hybrid_Buffer_Range{
+			arg_ranges := [2]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_range(&batch.logits_b, u64(token*cfg.vocab_size)*size_of(f32), u64(cfg.vocab_size)*size_of(f32)),
 				qwen4_vk_hybrid_batch_range(&batch.argmax_part_b, u64(token*batch.argmax_groups*8), batch.argmax_part_b.size-u64(token*batch.argmax_groups*8)),
 			}
-			arg_set, arg_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.argmax_pipe, arg_ranges[:])
+			arg_set, arg_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.argmax_pipe, arg_ranges[:])
 			if arg_err != .None {
 				return arg_err
 			}
@@ -1146,8 +1109,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	conv_channels := 2*qk_dim+2*v_dim
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_dim := cfg.indexer_key_length
-	kpool := qwen4_state_compress_ratio(cfg)
-	pools := max(state.max_seq/max(kpool, 1), 1)
+	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
 	conv_layer := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
 	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
 	k_layer := u64(state.max_seq*kv_dim)*size_of(f32)
@@ -1194,7 +1156,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return up_err
 			}
 			batch.hc_up[set_index] = up_set
-			scaled_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+			scaled_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(&batch.replica_b),
 				qwen4_vk_hybrid_batch_whole(mixer.down_w),
@@ -1205,19 +1167,19 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 				qwen4_vk_hybrid_batch_whole(mixer.mixed),
 			}
-			scaled_set, scaled_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, scaled_ranges[:])
+			scaled_set, scaled_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, scaled_ranges[:])
 			if scaled_err != .None {
 				return scaled_err
 			}
 			batch.hc_norm_scaled[set_index] = scaled_set
 			plain_ranges := scaled_ranges
 			plain_ranges[4] = qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b)
-			plain_set, plain_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, plain_ranges[:])
+			plain_set, plain_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, plain_ranges[:])
 			if plain_err != .None {
 				return plain_err
 			}
 			batch.hc_norm_plain[set_index] = plain_set
-			post_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+			post_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(mixer.norm),
 				qwen4_vk_hybrid_batch_whole(mixer.down_w),
@@ -1228,13 +1190,13 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.inject_b),
 				qwen4_vk_hybrid_batch_whole(mixer.post_in),
 			}
-			post_set, post_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc_fused, post_ranges[:])
+			post_set, post_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc_fused, post_ranges[:])
 			if post_err != .None {
 				return post_err
 			}
 			batch.hc_post[set_index] = post_set
 			{
-				mix_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+				mix_ranges := [9]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_whole(&batch.res_b),
 					qwen4_vk_hybrid_batch_whole(mixer.norm),
 					qwen4_vk_hybrid_batch_whole(mixer.down_w),
@@ -1245,7 +1207,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 					qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 					qwen4_vk_hybrid_batch_whole(mixer.mixed),
 				}
-				mix_set, mix_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, mix_ranges[:])
+				mix_set, mix_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, mix_ranges[:])
 				if mix_err != .None {
 					return mix_err
 				}
@@ -1287,12 +1249,12 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		if layer_data.shared_gpu {
 			for &bias_set, token in batch.shared_bias[layer] {
 				row_bytes := u64(width)*size_of(f32)
-				ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+				ranges := [3]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_whole(&layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)]),
 					qwen4_vk_hybrid_batch_range(&batch.ffn_mixed_b, u64(token)*row_bytes, row_bytes),
 					qwen4_vk_hybrid_batch_whole(&batch.logits_b),
 				}
-				set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.gemv[int(Qwen4_Vk_Hybrid_Gemv.F32)], ranges[:])
+				set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.gemv[int(Qwen4_Vk_Hybrid_Gemv.F32)], ranges[:])
 				if set_err != .None {
 					return set_err
 				}
@@ -1325,7 +1287,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			for sub in 0 ..< subchunks {
 				base := sub*QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK
 				remaining := max_tok-base
-				ranges := [10]Qwen4_Vk_Hybrid_Buffer_Range{
+				ranges := [10]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_range(&batch.gdn_conv_in_b, u64(base*conv_channels)*size_of(f32), u64(remaining*conv_channels)*size_of(f32)),
 					qwen4_vk_hybrid_batch_range(&bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, conv_layer),
 					qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)]),
@@ -1337,7 +1299,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 					qwen4_vk_hybrid_batch_range(&batch.gdn_out_b, u64(base*v_dim)*size_of(f32), u64(remaining*v_dim)*size_of(f32)),
 					qwen4_vk_hybrid_batch_range(&bind.recurrent, 0, u64(rec_elems)*size_of(f32)),
 				}
-				set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.gdn, ranges[:])
+				set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.gdn, ranges[:])
 				if set_err != .None {
 					return set_err
 				}
@@ -1348,7 +1310,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			// start one token in), after token 0 advanced the state.
 			{
 				remaining := max_tok-1
-				ranges := [10]Qwen4_Vk_Hybrid_Buffer_Range{
+				ranges := [10]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_range(&batch.gdn_conv_in_b, u64(conv_channels)*size_of(f32), u64(remaining*conv_channels)*size_of(f32)),
 					qwen4_vk_hybrid_batch_range(&bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, conv_layer),
 					qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)]),
@@ -1360,7 +1322,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 					qwen4_vk_hybrid_batch_range(&batch.gdn_out_b, u64(v_dim)*size_of(f32), u64(remaining*v_dim)*size_of(f32)),
 					qwen4_vk_hybrid_batch_range(&bind.recurrent, 0, u64(rec_elems)*size_of(f32)),
 				}
-				set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.gdn, ranges[:])
+				set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.gdn, ranges[:])
 				if set_err != .None {
 					return set_err
 				}
@@ -1368,7 +1330,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			}
 		case .Full_Attention, .Mtp:
 			slot := u64(layer_data.attn_slot)
-			ranges := [16]Qwen4_Vk_Hybrid_Buffer_Range{
+			ranges := [16]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.q_buf_b),
 				qwen4_vk_hybrid_batch_whole(&batch.k_buf_b),
 				qwen4_vk_hybrid_batch_whole(&batch.v_buf_b),
@@ -1386,14 +1348,14 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.attn_out_b),
 				qwen4_vk_hybrid_batch_whole(&batch.q_gate_b),
 			}
-			set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.qsa, ranges[:])
+			set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.qsa, ranges[:])
 			if set_err != .None {
 				return set_err
 			}
 			batch.qsa_set[layer] = set
 		}
 		if block.has_ple {
-			ranges := [13]Qwen4_Vk_Hybrid_Buffer_Range{
+			ranges := [13]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(&batch.ple_key_b),
 				qwen4_vk_hybrid_batch_whole(&batch.ple_val_b),
@@ -1408,7 +1370,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.ple_norm_b),
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 			}
-			set, set_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.ple, ranges[:])
+			set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.ple, ranges[:])
 			if set_err != .None {
 				return set_err
 			}
@@ -1427,7 +1389,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			first_ranges[10] = first_ranges[0]
 			first_ranges[11] = qwen4_vk_hybrid_batch_range(&batch.ple_norm_b, u64(hidden)*size_of(f32), batch.ple_norm_b.size-u64(hidden)*size_of(f32))
 			first_ranges[12] = first_ranges[0]
-			first_set, first_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.ple, first_ranges[:])
+			first_set, first_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.ple, first_ranges[:])
 			if first_err != .None {
 				return first_err
 			}
@@ -1449,7 +1411,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			return up_err
 		}
 		batch.hc_up[set_index] = up_set
-		scaled_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+		scaled_ranges := [9]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.res_b),
 			qwen4_vk_hybrid_batch_whole(&batch.replica_b),
 			qwen4_vk_hybrid_batch_whole(&executor.head_down),
@@ -1460,20 +1422,20 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 			qwen4_vk_hybrid_batch_whole(&batch.head_b),
 		}
-		scaled_set, scaled_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, scaled_ranges[:])
+		scaled_set, scaled_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, scaled_ranges[:])
 		if scaled_err != .None {
 			return scaled_err
 		}
 		batch.hc_norm_scaled[set_index] = scaled_set
 		plain_ranges := scaled_ranges
 		plain_ranges[4] = qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b)
-		plain_set, plain_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, plain_ranges[:])
+		plain_set, plain_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, plain_ranges[:])
 		if plain_err != .None {
 			return plain_err
 		}
 		batch.hc_norm_plain[set_index] = plain_set
 		{
-			mix_ranges := [9]Qwen4_Vk_Hybrid_Buffer_Range{
+			mix_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(&executor.head_norm),
 				qwen4_vk_hybrid_batch_whole(&executor.head_down),
@@ -1484,7 +1446,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 				qwen4_vk_hybrid_batch_whole(&batch.head_b),
 			}
-			mix_set, mix_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &executor.pipelines.hc, mix_ranges[:])
+			mix_set, mix_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, mix_ranges[:])
 			if mix_err != .None {
 				return mix_err
 			}
@@ -1599,7 +1561,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	if built_err = qwen4_vk_hybrid_batch_create_sets(executor, batch, state); built_err != .None {
 		return built_err
 	}
-	combine_ranges := [6]Qwen4_Vk_Hybrid_Buffer_Range{
+	combine_ranges := [6]vk.Buffer_Range{
 		qwen4_vk_hybrid_batch_whole(&batch.moe_out_b),
 		qwen4_vk_hybrid_batch_whole(&batch.combine_routes_b),
 		qwen4_vk_hybrid_batch_whole(&batch.combine_shared_b),
@@ -1607,7 +1569,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		qwen4_vk_hybrid_batch_whole(&batch.ffn_read_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_layer_b),
 	}
-	combine_set, combine_err := qwen4_vk_hybrid_batch_make_set(executor, batch, &batch.combine_pipe, combine_ranges[:])
+	combine_set, combine_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.combine_pipe, combine_ranges[:])
 	if combine_err != .None {
 		return combine_err
 	}
@@ -1699,7 +1661,6 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
-	_ = executor
 	if rows <= 0 || cols <= 0 || tokens <= 0 || tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || set == 0 {
 		return .Invalid_Argument
 	}
@@ -1714,7 +1675,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	case .F32, .BF16, .Q8_0, .IQ4_XS:
 		return .Unsupported_Weights
 	}
-	plan, groups, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0)
+	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.max_workgroup_count)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
@@ -1733,7 +1694,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, groups)
+	vk.cmd_dispatch_gemv(command, grid)
 	return .None
 }
 
