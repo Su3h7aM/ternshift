@@ -57,10 +57,22 @@ Qwen4_Mtp_Gpu_Route_Params :: struct #packed {
 }
 
 @(private)
+QWEN4_MTP_KV_BATCH_MAX :: 16
+
+@(private)
 Qwen4_Mtp_Gpu_Input_Params :: struct #packed {
 	width:            u32,
+	streams:          u32,
 	eps:              f32,
 	packed_embedding: u32,
+	hidden_offset:    u32,
+	embed_offset:     u32,
+}
+
+@(private)
+Qwen4_Mtp_Gpu_Finish_Params :: struct #packed {
+	groups:      u32,
+	logit_count: u32,
 }
 
 @(private)
@@ -241,7 +253,7 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	dims := state.dims
 	gpu := &state.gpu
 	active := min(dims.top_k_experts, gpu.bank.count)
-	mtp_alloc(state, &gpu.raw_input, u64(dims.hidden+dims.width)*size_of(f32), .Staging)
+	mtp_alloc(state, &gpu.raw_input, u64(QWEN4_MTP_KV_BATCH_MAX*(dims.hidden+dims.width))*size_of(f32), .Staging)
 	mtp_alloc(state, &state.bufs.router_logits, u64(dims.experts+1)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.entries, u64(3*active)*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Device_Local)
 	mtp_alloc(state, &gpu.weights, u64(active)*size_of(f32), .Device_Local)
@@ -250,7 +262,7 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	mtp_alloc(state, &gpu.up, u64(active*dims.ff)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.act, u64(active*dims.ff)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.outputs, u64(active*dims.width)*size_of(f32), .Device_Local)
-	mtp_alloc(state, &gpu.winner, 2*size_of(u32), .Readback)
+	mtp_alloc(state, &gpu.winner, 4*size_of(u32), .Readback)
 	if state.err == .None {
 		mem.zero_slice(mtp_host_u32(gpu.heat_buffer, dims.experts))
 	}
@@ -272,13 +284,20 @@ qwen4_mtp_gpu_record_input :: proc(
 	hidden_bind := mtp_whole(state.bufs.res)
 	if !reuse_hidden {
 		copy(raw[:dims.hidden], hidden)
-		hidden_bind = mtp_part(gpu.raw_input, 0, u64(dims.hidden)*size_of(f32))
+		hidden_bind = mtp_whole(gpu.raw_input)
 	}
-	embedding_bind := mtp_part(gpu.raw_input, u64(dims.hidden)*size_of(f32), u64(dims.width)*size_of(f32))
-	params := Qwen4_Mtp_Gpu_Input_Params{width = u32(dims.width), eps = dims.eps, packed_embedding = u32(packed_embedding != nil)}
+	embedding_bind := mtp_whole(gpu.raw_input)
+	params := Qwen4_Mtp_Gpu_Input_Params{
+		width = u32(dims.width),
+		streams = u32(dims.streams),
+		eps = dims.eps,
+		packed_embedding = u32(packed_embedding != nil),
+		hidden_offset = 0,
+		embed_offset = u32(dims.hidden),
+	}
 	binds := [5]Qwen4_Mtp_Vk_Bind{hidden_bind, embedding_bind, mtp_whole(gpu.hidden_norm), mtp_whole(gpu.embed_norm), mtp_whole(state.bufs.x_in)}
 	mtp_barrier(cmd)
-	mtp_dispatch(state, cmd, &gpu.input_pipe, binds[:], &params, size_of(params), u32(dims.streams), 1)
+	mtp_dispatch(state, cmd, &gpu.input_pipe, binds[:], &params, size_of(params), 1, 1)
 	mtp_barrier(cmd)
 }
 

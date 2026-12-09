@@ -1,35 +1,60 @@
 #version 460
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Partials { uvec2 values[]; } partials;
-layout(std430, binding = 1) writeonly buffer Winner { uvec2 value; } winner;
+layout(std430, binding = 1) writeonly buffer Winner { uvec4 value; } winner;
+layout(std430, binding = 2) readonly buffer Logits { float values[]; } logits;
 
 layout(push_constant) uniform Params {
-	uint count;
+	uint groups;
+	uint logit_count;
 } params;
 
-shared uvec3 candidates[64];
+shared uvec3 candidates[256];
+shared float exp_sums[256];
 
 uvec3 choose(uvec3 left, uvec3 right) {
 	return right.x > left.x || (right.x == left.x && right.z < left.z) ? right : left;
 }
 
+float key_to_f32(uint key) {
+	uint bits = (key & 0x80000000u) == 0u ? ~key : (key & 0x7fffffffu);
+	return uintBitsToFloat(bits);
+}
+
 void main() {
 	uint lane = gl_LocalInvocationID.x;
 	uvec3 best = uvec3(0u, 0u, 0xffffffffu);
-	for (uint group = lane; group < params.count; group += 64u) {
+	for (uint group = lane; group < params.groups; group += 256u) {
 		best = choose(best, uvec3(partials.values[group], group));
 	}
 	candidates[lane] = best;
 	barrier();
-	for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+	for (uint stride = 128u; stride != 0u; stride >>= 1u) {
 		if (lane < stride) {
 			candidates[lane] = choose(candidates[lane], candidates[lane + stride]);
 		}
 		barrier();
 	}
+	float max_val = key_to_f32(candidates[0].x);
+	float local_sum = 0.0;
+	for (uint idx = lane; idx < params.logit_count; idx += 256u) {
+		float v = logits.values[idx];
+		if (!isnan(v) && !isinf(v)) {
+			local_sum += exp(v - max_val);
+		}
+	}
+	exp_sums[lane] = local_sum;
+	barrier();
+	for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+		if (lane < stride) {
+			exp_sums[lane] += exp_sums[lane + stride];
+		}
+		barrier();
+	}
 	if (lane == 0u) {
-		winner.value = candidates[0].xy;
+		float prob = exp_sums[0] > 0.0 ? (1.0 / exp_sums[0]) : 0.0;
+		winner.value = uvec4(candidates[0].x, candidates[0].y, floatBitsToUint(prob), 0u);
 	}
 }

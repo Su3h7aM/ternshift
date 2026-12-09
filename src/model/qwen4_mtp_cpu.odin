@@ -155,8 +155,8 @@ qwen4_mtp_forward_step :: proc(
 	hnorm, hnorm_ok := tensor_view_f32(block.nextn_hnorm)
 	enorm, enorm_ok := tensor_view_f32(block.nextn_enorm)
 	ensure(hnorm_ok && enorm_ok, "MTP nextn norms must be F32")
-	cpu.qwen4_rms_norm_streams(base.res_hc, h_trunk, hnorm, base.streams, w, base.cfg.rms_epsilon)
-	cpu.qwen4_rms_norm_streams(base.scratch.embd, next_embedding, enorm, 1, w, base.cfg.rms_epsilon)
+	cpu.rms_norm(base.res_hc, h_trunk, hnorm, base.cfg.rms_epsilon)
+	cpu.rms_norm(base.scratch.embd, next_embedding, enorm, base.cfg.rms_epsilon)
 	joined := base.scratch.hc_gate[:2*w]
 	for stream in 0 ..< base.streams {
 		copy(joined[:w], base.scratch.embd)

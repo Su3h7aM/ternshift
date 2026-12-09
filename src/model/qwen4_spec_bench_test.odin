@@ -8,6 +8,7 @@ import "core:fmt"
 import "core:hash"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:testing"
 import "core:time"
 
@@ -32,18 +33,20 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			return
 		}
 	}
-	configs := [?]struct {label: string, depth, active, shortlist: int, gate: bool}{
-		{"ngram-k4", 0, 0, 0, true},
-		{"mtp-k1", 1, 2, 8192, false},
-		{"mtp-k2", 2, 2, 8192, false},
-		{"mtp-k3", 3, 2, 8192, false},
-		{"mtp-k4", 4, 2, 8192, false},
-		{"mtp-k4-top1", 4, 1, 8192, false},
-		{"mtp-k4-top4", 4, 4, 8192, false},
-		{"mtp-k4-short2048", 4, 2, 2048, false},
-		{"mtp-k4-short32768", 4, 2, 32768, false},
-		{"mtp-k4-full", 4, 2, 0, false},
-		{"mtp-k3-gated", 3, 2, 8192, true},
+	configs := [?]struct {label: string, depth, active, shortlist: int, min_p: f32, ngram, gate: bool}{
+		{"ngram-k4", 0, 0, 0, 0, true, true},
+		{"mtp-k1", 1, 2, 16384, 0, false, false},
+		{"mtp-k2", 2, 2, 16384, 0, false, false},
+		{"mtp-k3", 3, 2, 16384, 0, false, false},
+		{"mtp-k4", 4, 2, 16384, 0, false, false},
+		{"mtp-k4-top1", 4, 1, 16384, 0, false, false},
+		{"mtp-k4-top4", 4, 4, 16384, 0, false, false},
+		{"mtp-k4-top8", 4, 8, 16384, 0, false, false},
+		{"mtp-k4-short32768", 4, 8, 32768, 0, false, false},
+		{"mtp-k4-full", 4, 8, 0, 0, false, false},
+		{"mtp-k4-minp50", 4, 8, 16384, 0.5, false, false},
+		{"mtp-k4-hybrid", 4, 8, 16384, 0.5, true, false},
+		{"mtp-k3-gated", 3, 8, 16384, 0.5, true, true},
 	}
 	if variant_set && variant != "" && variant != "plain" {
 		known := false
@@ -136,10 +139,17 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		fmt.eprintfln("[qwen4-spec] aborting after fence timeout (%v ns)", timeout_ns)
 		os.exit(1)
 	}
+	resident_experts := QWEN4_MTP_GPU_DEFAULT_RESIDENT
+	if env_res, ok := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_RESIDENT", context.allocator); ok {
+		defer delete(env_res)
+		if parsed, parse_ok := strconv.parse_int(env_res); parse_ok && parsed > 0 {
+			resident_experts = parsed
+		}
+	}
 	reserve: u64
 	if !plain_only {
 		reserve_err: Qwen4_Mtp_Vk_Error
-		reserve, reserve_err = qwen4_mtp_vk_shared_reserve_bytes(&weights.cfg, max_seq+1, QWEN4_MTP_GPU_DEFAULT_RESIDENT)
+		reserve, reserve_err = qwen4_mtp_vk_shared_reserve_bytes(&weights.cfg, max_seq+1, resident_experts)
 		if !testing.expect_value(t, reserve_err, Qwen4_Mtp_Vk_Error.None) {
 			return
 		}
@@ -179,7 +189,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		spec_err := qwen4_vk_spec_init(
 			&spec, &executor, &state, &mtp_weights, {
 				enable_mtp = true, enable_ngram = true, max_draft_mtp = 4, mtp_shortlist_capacity = 32768,
-				mtp_gpu = {resident_experts = QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
+				mtp_gpu = {resident_experts = resident_experts, persist_heat = true},
 			}, &pool,
 		)
 		if !testing.expectf(t, spec_err == .None, "init spec: %v (%v)", spec_err, spec.last_mtp_err) {
@@ -269,13 +279,15 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				   (config.depth > 0 && (config.active > spec.mtp.gpu.bank.count || config.active > spec.mtp.dims.top_k_experts)) {
 					continue
 				}
-				spec.enable_ngram = config.depth == 0
+				spec.enable_ngram = config.ngram
 				spec.enable_mtp = config.depth > 0
 				spec.max_draft_mtp = max(1, config.depth)
+				spec.mtp_min_p = config.min_p
 				if spec.enable_mtp {
 					spec.mtp.gpu.active = config.active
 				}
 				spec.shortlist = shortlist[:min(config.shortlist, len(shortlist))]
+				spec.shortlist_dirty = true
 				spec.gate.enabled = config.gate
 				qwen4_mtp_vk_profile_reset(&spec.mtp)
 				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {

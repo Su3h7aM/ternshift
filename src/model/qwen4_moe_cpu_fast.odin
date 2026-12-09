@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import "core:sync"
 import cpu "../cpu"
 import tensor "../tensor"
 
@@ -643,13 +644,14 @@ qwen4_moe_cpu_buckets_valid :: proc(
 // `units`, folding every entry into the slot's private token-major partials.
 @(private)
 Qwen4_Moe_Cpu_Buckets_Job :: struct {
-	ws:          ^Qwen4_Moe_Cpu_Scratch,
-	block:       ^Qwen4_Block_Weights,
-	routes:      ^Qwen4_Batch_Routes,
-	x:           []f32,
-	token_count: int,
-	units:       int,
+	ws:             ^Qwen4_Moe_Cpu_Scratch,
+	block:          ^Qwen4_Block_Weights,
+	routes:         ^Qwen4_Batch_Routes,
+	x:              []f32,
+	token_count:    int,
+	units:          int,
 	route_partials: []f32,
+	next_bucket:    int,
 }
 
 @(private)
@@ -695,7 +697,11 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 			partial = ws.bucket_partials[slot*stride:][:stride]
 			qwen4_moe_cpu_clear(partial)
 		}
-		for bucket_index := slot; bucket_index < len(job.routes.cpu_buckets); bucket_index += job.units {
+		for {
+			bucket_index := sync.atomic_add_explicit(&job.next_bucket, 1, .Relaxed)
+			if bucket_index >= len(job.routes.cpu_buckets) {
+				break
+			}
 			bucket := job.routes.cpu_buckets[bucket_index]
 			count := int(bucket.count)
 			if count <= 0 {

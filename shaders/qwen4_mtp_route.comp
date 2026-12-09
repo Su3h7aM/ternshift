@@ -1,9 +1,7 @@
 #version 460
 
-layout(local_size_x = 1) in;
+layout(local_size_x = 64) in;
 
-layout(std430, binding = 0) readonly buffer Logits { float values[]; } logits;
-layout(std430, binding = 1) readonly buffer Resident { uint slots[]; } resident;
 struct Expert {
 	uint gate;
 	uint up;
@@ -12,6 +10,8 @@ struct Expert {
 	uint input_row;
 };
 
+layout(std430, binding = 0) readonly buffer Logits { float values[]; } logits;
+layout(std430, binding = 1) readonly buffer Resident { uint slots[]; } resident;
 layout(std430, binding = 2) writeonly buffer Entries { Expert values[]; } entries;
 layout(std430, binding = 3) writeonly buffer Weights { float values[]; } weights;
 layout(std430, binding = 4) writeonly buffer Shared_Gate { float value; } shared_gate;
@@ -27,66 +27,103 @@ layout(push_constant) uniform Params {
 const uint missing = 0xffffffffu;
 const float lowest = -3.402823466e+38;
 
-float score(uint expert) {
+shared float s_scores[256];
+shared uint s_res_avail[256];
+shared uint s_heat_avail[256];
+shared float s_best_val[64];
+shared uint s_best_idx[64];
+shared float s_masses[16];
+shared float s_peak;
+shared float s_total;
+
+float safe_score(uint expert) {
 	float value = logits.values[expert];
 	return (isnan(value) || isinf(value)) ? lowest : value;
 }
 
-void main() {
-	uint selected[16];
-	float masses[16];
-	float total = 0.0;
-	float peak = lowest;
-	for (uint rank = 0u; rank < params.route_count; ++rank) {
-		uint best = missing;
-		float best_score = lowest;
-		for (uint expert = 0u; expert < params.experts; ++expert) {
-			if (resident.slots[expert] == missing) {
-				continue;
-			}
-			bool used = false;
-			for (uint prior = 0u; prior < rank; ++prior) {
-				used = used || selected[prior] == expert;
-			}
-			float value = score(expert);
-			if (!used && (best == missing || value > best_score)) {
-				best = expert;
-				best_score = value;
-			}
+void pick_best_shared(uint lane, bool resident_only, out uint winner_idx, out float winner_val) {
+	float best_val = lowest;
+	uint best_idx = missing;
+	for (uint e = lane; e < params.experts; e += 64u) {
+		uint avail = resident_only ? s_res_avail[e] : s_heat_avail[e];
+		if (avail == 0u) {
+			continue;
 		}
-		selected[rank] = best;
-		if (rank == 0u) {
-			peak = best_score;
-		}
-		masses[rank] = exp(best_score - peak);
-		total += masses[rank];
-		uint base = resident.slots[best] * 3u * params.matrix_stride;
-		for (uint matrix = 0u; matrix < 3u; ++matrix) {
-			entries.values[matrix * params.route_count + rank] =
-				Expert(0u, 0u, base + matrix * params.matrix_stride, rank, 0u);
+		float v = s_scores[e];
+		if (best_idx == missing || v > best_val || (v == best_val && e < best_idx)) {
+			best_val = v;
+			best_idx = e;
 		}
 	}
-	for (uint rank = 0u; rank < params.route_count; ++rank) {
-		weights.values[rank] = masses[rank] / total;
+	s_best_val[lane] = best_val;
+	s_best_idx[lane] = best_idx;
+	barrier();
+	for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+		if (lane < stride) {
+			uint r_idx = s_best_idx[lane + stride];
+			float r_val = s_best_val[lane + stride];
+			uint l_idx = s_best_idx[lane];
+			float l_val = s_best_val[lane];
+			if (r_idx != missing && (l_idx == missing || r_val > l_val || (r_val == l_val && r_idx < l_idx))) {
+				s_best_val[lane] = r_val;
+				s_best_idx[lane] = r_idx;
+			}
+		}
+		barrier();
 	}
-	shared_gate.value = logits.values[params.experts];
+	winner_idx = s_best_idx[0];
+	winner_val = s_best_val[0];
+}
 
-	uint hottest[4];
-	for (uint rank = 0u; rank < params.heat_count; ++rank) {
-		uint best = missing;
-		float best_score = lowest;
-		for (uint expert = 0u; expert < params.experts; ++expert) {
-			bool used = false;
-			for (uint prior = 0u; prior < rank; ++prior) {
-				used = used || hottest[prior] == expert;
+void main() {
+	uint lane = gl_LocalInvocationID.x;
+	for (uint e = lane; e < params.experts; e += 64u) {
+		s_scores[e] = safe_score(e);
+		s_res_avail[e] = resident.slots[e] != missing ? 1u : 0u;
+		s_heat_avail[e] = 1u;
+	}
+	if (lane == 0u) {
+		s_total = 0.0;
+		s_peak = lowest;
+		shared_gate.value = logits.values[params.experts];
+	}
+	barrier();
+
+	for (uint rank = 0u; rank < params.route_count; ++rank) {
+		uint best;
+		float best_score;
+		pick_best_shared(lane, true, best, best_score);
+		if (lane == 0u && best != missing) {
+			s_res_avail[best] = 0u;
+			if (rank == 0u) {
+				s_peak = best_score;
 			}
-			float value = score(expert);
-			if (!used && (best == missing || value > best_score)) {
-				best = expert;
-				best_score = value;
+			float m = exp(best_score - s_peak);
+			s_masses[rank] = m;
+			s_total += m;
+			uint base = resident.slots[best] * 3u * params.matrix_stride;
+			for (uint matrix = 0u; matrix < 3u; ++matrix) {
+				entries.values[matrix * params.route_count + rank] =
+					Expert(0u, 0u, base + matrix * params.matrix_stride, rank, 0u);
 			}
 		}
-		hottest[rank] = best;
-		atomicAdd(heat.counts[best], 1u);
+		barrier();
+	}
+	if (lane == 0u) {
+		float denom = s_total > 0.0 ? s_total : 1.0;
+		for (uint rank = 0u; rank < params.route_count; ++rank) {
+			weights.values[rank] = s_masses[rank] / denom;
+		}
+	}
+
+	for (uint rank = 0u; rank < params.heat_count; ++rank) {
+		uint best;
+		float best_score;
+		pick_best_shared(lane, false, best, best_score);
+		if (lane == 0u && best != missing) {
+			s_heat_avail[best] = 0u;
+			atomicAdd(heat.counts[best], 1u);
+		}
+		barrier();
 	}
 }
