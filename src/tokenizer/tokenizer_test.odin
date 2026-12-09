@@ -161,7 +161,7 @@ encode_scanning_every_special :: proc(t: ^Tokenizer, text: string, parse_special
 	for position < len(text) {
 		match, match_id := "", i32(0)
 		for token, id in t.special_ids {
-			kind := t.special_types[token]
+			kind := t.config.token_types[id]
 			if !parse_special && kind != i32(Token_Type.User_Defined) { continue }
 			if len(token) > len(match) && len(token) <= len(text)-position && text[position:position+len(token)] == token { match, match_id = token, id }
 		}

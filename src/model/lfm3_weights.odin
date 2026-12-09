@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:mem"
 import "core:slice"
 import gguf "../gguf"
-import tensor "../tensor"
 
 // LFM3_ARCHITECTURE is the `general.architecture` value these loaders accept.
 LFM3_ARCHITECTURE :: "lfm3"
@@ -265,78 +264,6 @@ lfm3_kv_dim :: proc(cfg: ^LFM3_Config, layer: int) -> int {
 	ensure(cfg != nil, "config must not be nil")
 	ensure(layer >= 0 && layer < len(cfg.head_count_kv), "layer index out of range")
 	return int(cfg.head_count_kv[layer]) * cfg.value_length
-}
-
-// Tensor_View is one tensor's payload as stored in the GGUF file.
-//
-// `data` borrows the shard mapping, so the view lives exactly as long as the
-// `gguf.File` it came from. `cols` is the fastest-varying (innermost) dimension
-// and `rows` is the product of the remaining dimensions, matching GGUF's
-// dimension order and row-major storage; a vector is a single row. `info`
-// points into the file's tensor table.
-Tensor_View :: struct {
-	info:  ^gguf.Tensor,
-	data:  []u8,
-	dtype: tensor.DType,
-	rows:  int,
-	cols:  int,
-}
-
-// tensor_view_element_count is the number of logical elements the view holds.
-tensor_view_element_count :: proc(view: Tensor_View) -> int {
-	return view.rows * view.cols
-}
-
-// tensor_view_row_bytes is the encoded byte size of one row. Quantized rows are
-// a whole number of blocks, which view construction already validated.
-tensor_view_row_bytes :: proc(view: Tensor_View) -> int {
-	return tensor.dtype_byte_size(view.dtype, view.cols)
-}
-
-// tensor_view_f32 exposes an F32 payload as float words.
-//
-// WARNING: this is unsafe because it reinterprets `data` as f32. GGUF payloads
-// are aligned to `general.alignment` (32 bytes by default) and a tensor starts at
-// a block-aligned offset inside the payload, so an F32 payload is always
-// f32-aligned; only F32 views whose byte length is a whole number of words are
-// accepted, and the result borrows `view.data`.
-tensor_view_f32 :: proc(view: Tensor_View) -> ([]f32, bool) {
-	if view.dtype != .F32 || len(view.data) % size_of(f32) != 0 {
-		return nil, false
-	}
-	count := len(view.data) / size_of(f32)
-	return (cast([^]f32)raw_data(view.data))[:count], true
-}
-
-// dtype_from_ggml maps an on-disk GGUF tensor type onto the shared tensor dtype
-// set. Types the host storage layer cannot represent report false.
-dtype_from_ggml :: proc(kind: gguf.GGML_Type) -> (tensor.DType, bool) {
-	#partial switch kind {
-	case .F32:
-		return .F32, true
-	case .F16:
-		return .F16, true
-	case .BF16:
-		return .BF16, true
-	case .Q8_0:
-		return .Q8_0, true
-	case .Q4_K:
-		return .Q4_K, true
-	case .Q5_K:
-		return .Q5_K, true
-	case .Q6_K:
-		return .Q6_K, true
-	case .Q8_K:
-		return .Q8_K, true
-	case .IQ4_XS:
-		return .IQ4_XS, true
-	case .IQ4_NL:
-		return .IQ4_NL, true
-	case .I32:
-		return .I32, true
-	case:
-		return .F32, false
-	}
 }
 
 // LFM3_Layer_Weights holds every tensor of one layer. Views of the mixer kind
@@ -684,10 +611,9 @@ layer_matrix :: proc(
 	return view, expect_matrix(view, rows, cols)
 }
 
-// tensor_view_of builds a view from a tensor table entry and rejects anything
-// the model cannot use: an unsupported dtype, an unexpected rank, a row that is
-// not a whole number of quantized blocks, an unmapped payload, or a byte size
-// that disagrees with the dtype's block layout.
+// tensor_view_of builds a view from a tensor table entry through the shared
+// checked builder. LFM3 additionally rejects dtypes only the Qwen4 CPU kernels
+// understand (Q8_K, I32, U32).
 @(private)
 tensor_view_of :: proc(file: ^gguf.File, info: ^gguf.Tensor) -> (Tensor_View, LFM3_Error) {
 	if info == nil {
@@ -697,38 +623,18 @@ tensor_view_of :: proc(file: ^gguf.File, info: ^gguf.Tensor) -> (Tensor_View, LF
 	if !supported || dtype == .Q8_K || dtype == .I32 || dtype == .U32 {
 		return {}, .Invalid_Tensor_Type
 	}
-	dims := gguf.tensor_dims(info)
-	if len(dims) == 0 || len(dims) > LFM3_MAX_TENSOR_DIMS {
+	view, view_err := tensor_view_build(file, info, LFM3_MAX_TENSOR_DIMS)
+	switch view_err {
+	case .None:
+		return view, .None
+	case .Invalid_Type:
+		return {}, .Invalid_Tensor_Type
+	case .Invalid_Shape:
 		return {}, .Invalid_Tensor_Shape
-	}
-	if dims[0] == 0 {
-		return {}, .Invalid_Tensor_Shape
-	}
-	cols := int(dims[0])
-	rows := 1
-	for dim in dims[1:] {
-		rows *= int(dim)
-	}
-	if rows <= 0 || rows > max(int) / cols {
-		return {}, .Invalid_Tensor_Shape
-	}
-	if cols % tensor.dtype_block_elements(dtype) != 0 {
-		return {}, .Invalid_Tensor_Shape
-	}
-	data, mapped := gguf.tensor_bytes(file, info)
-	if !mapped {
+	case .Unmapped:
 		return {}, .Unmapped_Tensor
 	}
-	if len(data) != tensor.dtype_byte_size(dtype, rows * cols) {
-		return {}, .Invalid_Tensor_Shape
-	}
-	return Tensor_View {
-		info = info,
-		data = data,
-		dtype = dtype,
-		rows = rows,
-		cols = cols,
-	}, .None
+	return {}, .Invalid_Tensor_Shape
 }
 
 // expect_matrix reports whether the view is a `rows` by `cols` matrix.

@@ -31,7 +31,6 @@ Tokenizer :: struct {
 	vocab: map[string]i32,
 	merge_ranks: map[Merge_Pair]int,
 	special_ids: map[string]i32,
-	special_types: map[string]i32,
 	// Special tokens grouped by their first byte, longest first inside a group,
 	// so a scan at one position compares only the tokens that can start there.
 	special_by_first: map[u8][dynamic]Special_Entry,
@@ -81,7 +80,6 @@ init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Toke
 	tokenizer.vocab = make(map[string]i32, allocator)
 	tokenizer.merge_ranks = make(map[Merge_Pair]int, allocator)
 	tokenizer.special_ids = make(map[string]i32, allocator)
-	tokenizer.special_types = make(map[string]i32, allocator)
 	tokenizer.special_by_first = make(map[u8][dynamic]Special_Entry, allocator)
 	// Both hot lookups are filled exactly once below, so reserve their final size
 	// up front instead of letting a quarter-million entries rehash on the way in.
@@ -98,7 +96,6 @@ init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Toke
 		}
 		if kind == i32(Token_Type.Unknown) || kind == i32(Token_Type.Control) || kind == i32(Token_Type.User_Defined) {
 			tokenizer.special_ids[token] = i32(id)
-			tokenizer.special_types[token] = kind
 			if len(token) > 0 {
 				group, found := tokenizer.special_by_first[token[0]]
 				if !found {
@@ -133,7 +130,6 @@ destroy :: proc(tokenizer: ^Tokenizer) {
 	delete(tokenizer.vocab)
 	delete(tokenizer.merge_ranks)
 	delete(tokenizer.special_ids)
-	delete(tokenizer.special_types)
 	for _, group in tokenizer.special_by_first {
 		delete(group)
 	}

@@ -430,6 +430,23 @@ test_spec_sampled_zero_target_mass_rejects_at_zero :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_spec_sampled_unnormalised_target_matches_normalised :: proc(t: ^testing.T) {
+	first, first_ready := ngram_test_sampler(t, 21)
+	second, second_ready := ngram_test_sampler(t, 21)
+	if !first_ready || !second_ready {
+		return
+	}
+	draft := []i32{0}
+	normalised := []f32{0.5, 0.25, 0.25, 0.25, 0.25, 0.5}
+	scaled := []f32{4, 2, 2, 2, 2, 4}
+	for _ in 0 ..< 256 {
+		a := spec_verify_sampled(&first, draft, nil, normalised)
+		b := spec_verify_sampled(&second, draft, nil, scaled)
+		testing.expect_value(t, b, a)
+	}
+}
+
+@(test)
 test_spec_sampled_one_hot_target_accepts_draft_and_bonus :: proc(t: ^testing.T) {
 	sampler, ready := ngram_test_sampler(t, 13)
 	if !ready {

@@ -445,9 +445,11 @@ spec_verify_sampled :: proc(
 		if has_proposal {
 			proposal = draft_probs[i * vocab:(i + 1) * vocab]
 		}
-		p := f64(target[token])
+		target_mass := spec_row_mass(target, nil, -1, false)
+		ensure(target_mass > 0, "target distribution must carry probability mass")
+		p := f64(target[token]) / target_mass
 		q := spec_proposal_at(proposal, token, int(token))
-		if spec_next_uniform(sampler) < spec_accept_probability(p, q) {
+		if next_uniform(sampler) < spec_accept_probability(p, q) {
 			continue
 		}
 		bonus := spec_sample_residual(sampler, target, proposal, token)
@@ -532,18 +534,20 @@ spec_accept_probability :: proc(p, q: f64) -> f64 {
 @(private)
 spec_sample_residual :: proc(sampler: ^Sampler, target, proposal: []f32, token: i32) -> i32 {
 	residual := true
-	total := spec_row_mass(target, proposal, token, residual)
+	mass_total := spec_row_mass(target, nil, -1, false)
+	ensure(mass_total > 0, "target distribution must carry probability mass")
+	scale := 1.0 / mass_total
+	total := spec_row_mass(target, proposal, token, residual, scale)
 	if total <= 0 {
 		residual = false
-		total = spec_row_mass(target, proposal, token, residual)
+		total = spec_row_mass(target, proposal, token, residual, scale)
 	}
-	ensure(total > 0, "target distribution must carry probability mass")
 
-	draw := spec_next_uniform(sampler) * total
+	draw := next_uniform(sampler) * total
 	mass: f64 = 0
 	last := 0
 	for p, index in target {
-		weight := spec_weight(p, proposal, token, index, residual)
+		weight := spec_weight(p, proposal, token, index, residual, scale)
 		if weight <= 0 {
 			continue
 		}
@@ -558,33 +562,21 @@ spec_sample_residual :: proc(sampler: ^Sampler, target, proposal: []f32, token: 
 
 // spec_row_mass sums the weights of one row, with or without the residual.
 @(private)
-spec_row_mass :: proc(target, proposal: []f32, token: i32, residual: bool) -> f64 {
+spec_row_mass :: proc(target, proposal: []f32, token: i32, residual: bool, scale: f64 = 1) -> f64 {
 	total: f64 = 0
 	for p, index in target {
-		total += spec_weight(p, proposal, token, index, residual)
+		total += spec_weight(p, proposal, token, index, residual, scale)
 	}
 	return total
 }
 
-// spec_weight is max(0, p - q) for the residual, or max(0, p) otherwise.
+// spec_weight is max(0, p - q) for the residual, or max(0, p) otherwise, where
+// `scale` normalises the target row so unnormalised rows are accepted.
 @(private)
-spec_weight :: proc(p: f32, proposal: []f32, token: i32, index: int, residual: bool) -> f64 {
-	mass := max(f64(p), 0)
+spec_weight :: proc(p: f32, proposal: []f32, token: i32, index: int, residual: bool, scale: f64 = 1) -> f64 {
+	mass := max(f64(p), 0) * scale
 	if !residual {
 		return mass
 	}
 	return max(mass - spec_proposal_at(proposal, token, index), 0)
-}
-
-// spec_next_uniform advances the sampler's splitmix64 stream exactly as
-// `sample` does in sampler.odin, so verification and sampling share one
-// seeded sequence. It maps the word onto [0, 1) with 53 bits.
-@(private)
-spec_next_uniform :: proc(sampler: ^Sampler) -> f64 {
-	sampler.rng += 0x9E37_79B9_7F4A_7C15
-	z := sampler.rng
-	z = (z ~ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
-	z = (z ~ (z >> 27)) * 0x94D0_49BB_1331_11EB
-	z = z ~ (z >> 31)
-	return f64(z >> 11) * (1.0 / 9007199254740992.0)
 }

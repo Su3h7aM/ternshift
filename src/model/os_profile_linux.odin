@@ -157,6 +157,38 @@ os_profile_gpu_hints :: proc(profile: Execution_Profile) -> Gpu_Hints {
 	return {}
 }
 
+// os_profile_vram_query is the canonical DRM sysfs VRAM reader: the total and
+// used bytes of the card with the largest `mem_info_vram_total` under
+// `/sys/class/drm/card<N>/device`. A host that exposes no counter yields
+// (0, 0); an unreadable `mem_info_vram_used` yields used = 0.
+os_profile_vram_query :: proc() -> (total_bytes, used_bytes: u64) {
+	for card in 0 ..< LINUX_DRM_CARD_SCAN_LIMIT {
+		device := fmt.tprintf("/sys/class/drm/card%d/device", card)
+		total_data, total_err := os.read_entire_file(
+			fmt.tprintf("%s/mem_info_vram_total", device),
+			context.temp_allocator,
+		)
+		if total_err != nil {
+			continue
+		}
+		total, total_ok := linux_parse_decimal_u64(string(total_data))
+		if !total_ok || total <= total_bytes {
+			continue
+		}
+		total_bytes = total
+		used_bytes = 0
+		if used_data, used_err := os.read_entire_file(
+			fmt.tprintf("%s/mem_info_vram_used", device),
+			context.temp_allocator,
+		); used_err == nil {
+			if used, used_ok := linux_parse_decimal_u64(string(used_data)); used_ok {
+				used_bytes = used
+			}
+		}
+	}
+	return
+}
+
 // linux_resource_snapshot_probe reads the live host. Missing or unparseable
 // sources leave their fields at zero instead of failing the run.
 linux_resource_snapshot_probe :: proc() -> Linux_Resource_Snapshot {
@@ -171,31 +203,7 @@ linux_resource_snapshot_probe :: proc() -> Linux_Resource_Snapshot {
 		}
 	}
 
-	for card in 0 ..< LINUX_DRM_CARD_SCAN_LIMIT {
-		device := fmt.tprintf("/sys/class/drm/card%d/device", card)
-		total_data, total_err := os.read_entire_file(
-			fmt.tprintf("%s/mem_info_vram_total", device),
-			context.temp_allocator,
-		)
-		if total_err != nil {
-			continue
-		}
-		total, total_ok := linux_parse_decimal_u64(string(total_data))
-		if !total_ok || total <= snap.vram_total_bytes {
-			continue
-		}
-		snap.vram_total_bytes = total
-		snap.vram_used_bytes = 0
-		if used_data, used_err := os.read_entire_file(
-			fmt.tprintf("%s/mem_info_vram_used", device),
-			context.temp_allocator,
-		); used_err == nil {
-			used, used_ok := linux_parse_decimal_u64(string(used_data))
-			if used_ok {
-				snap.vram_used_bytes = used
-			}
-		}
-	}
+	snap.vram_total_bytes, snap.vram_used_bytes = os_profile_vram_query()
 
 	if data, err := os.read_entire_file("/proc/cpuinfo", context.temp_allocator); err == nil {
 		snap.physical_cores, snap.logical_cores = linux_parse_cpu_topology(string(data))
