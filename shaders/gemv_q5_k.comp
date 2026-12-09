@@ -1,6 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : enable
 
 // Q5_K GEMV for Wave64 GCN (Polaris10).
@@ -74,6 +74,7 @@ void main() {
 	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
 	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
 	const uint row_base = wave_row + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint lane_unit = lane & (lanes_per_row - 1u);
 
 	const uint units_per_row = params.k >> 5u;
 	const uint blocks_per_row = params.k >> 8u;
@@ -85,7 +86,7 @@ void main() {
 		acc[r] = vec4(0.0);
 	}
 
-	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
 		const uint block = unit >> 3u;
 		const uint vec_in_block = unit & 7u;
 		const uint chunk = vec_in_block >> 1u;
@@ -142,22 +143,23 @@ void main() {
 		}
 	}
 
-	float partial[ROWS_PER_LANE];
+	vec4 totals;
 	[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-		partial[r] = (row_base + uint(r) < params.n)
-			? acc[r].x + acc[r].y + acc[r].z + acc[r].w
-			: 0.0;
+		totals[r] = 0.0 + (acc[r].x + acc[r].y + acc[r].z + acc[r].w);
 	}
+	if (lanes_per_row > 1u) totals += subgroupShuffleXor(totals, 1u);
+	if (lanes_per_row > 2u) totals += subgroupShuffleXor(totals, 2u);
+	if (lanes_per_row > 4u) totals += subgroupShuffleXor(totals, 4u);
+	if (lanes_per_row > 8u) totals += subgroupShuffleXor(totals, 8u);
+	if (lanes_per_row > 16u) totals += subgroupShuffleXor(totals, 16u);
+	if (lanes_per_row > 32u) totals += subgroupShuffleXor(totals, 32u);
 
-	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
-		const uint out_row = wave_row + rr;
-		float value = 0.0;
-		[[unroll]] for (int r = 0; r < ROWS_PER_LANE; ++r) {
-			value += (row_base + uint(r) == out_row) ? partial[r] : 0.0;
-		}
-		const float total = subgroupAdd(value);
-		if (lane == 0u && out_row < params.n) {
-			output_data.values[params.output_offset + out_row] = total;
+	if (lane_unit == 0u) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			const uint out_row = row_base + r;
+			if (out_row < params.n) {
+				output_data.values[params.output_offset + out_row] = totals[r];
+			}
 		}
 	}
 }
