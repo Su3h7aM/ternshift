@@ -242,6 +242,7 @@ Qwen4_Vk_Hybrid_Error :: enum {
 	Out_Of_Memory,
 	Residency_Init_Failed,
 	Vulkan,
+	Non_Finite_Logits,
 }
 
 // Qwen4_Vk_Hybrid_Options configures an executor.
@@ -943,6 +944,8 @@ qwen4_vk_hybrid_error_string :: proc(err: Qwen4_Vk_Hybrid_Error) -> string {
 		return "expert residency manager initialization failed"
 	case .Vulkan:
 		return "Vulkan operation failed"
+	case .Non_Finite_Logits:
+		return "no finite logits"
 	}
 	return "unknown error"
 }
@@ -2560,6 +2563,9 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 
 	if compute_logits && argmax_out != nil {
 		argmax_out^ = qwen4_vk_hybrid_argmax_finish(executor)
+		if argmax_out^ < 0 {
+			return nil, .Non_Finite_Logits
+		}
 	} else if compute_logits {
 		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
 	}
@@ -2604,18 +2610,19 @@ qwen4_vk_hybrid_argmax_finish :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> i3
 }
 
 // qwen4_vk_hybrid_argmax_reduce picks the winning index from (ordered key,
-// index) pairs; ties keep the lowest workgroup, like a CPU scan.
+// index) pairs. Ties keep the lowest workgroup. A zero key marks a group
+// without a finite logit. Returns -1 when no group has a candidate.
 qwen4_vk_hybrid_argmax_reduce :: proc(partials: []u32) -> i32 {
 	best_key := u32(0)
-	best_index := u32(0)
+	best_index := i32(-1)
 	for group in 0 ..< len(partials)/2 {
 		key := partials[group*2]
 		if key > best_key {
 			best_key = key
-			best_index = partials[group*2+1]
+			best_index = i32(partials[group*2+1])
 		}
 	}
-	return i32(best_index)
+	return best_index
 }
 
 // qwen4_vk_hybrid_forward_token_argmax runs one token and returns the greedy
@@ -2639,13 +2646,11 @@ qwen4_vk_hybrid_forward_token_argmax :: proc(
 	if err != .None {
 		return 0, err
 	}
-	best := 0
-	for value, index in logits {
-		if value > logits[best] {
-			best = index
-		}
+	token = argmax(logits)
+	if token < 0 {
+		return token, .Non_Finite_Logits
 	}
-	return i32(best), .None
+	return token, .None
 }
 
 // qwen4_vk_hybrid_forward_token runs one trunk token exactly like

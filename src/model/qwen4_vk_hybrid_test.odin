@@ -530,7 +530,7 @@ qwen4_vk_hybrid_test_init :: proc(
 	case .Vulkan, .Unsupported_Device:
 		fmt.printfln("skipping hybrid device test: %s (%v)", qwen4_vk_hybrid_error_string(err), executor.last_vk_error)
 		return false
-	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed:
+	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed, .Non_Finite_Logits:
 		testing.expectf(t, false, "hybrid init: %s", qwen4_vk_hybrid_error_string(err))
 		return false
 	}
@@ -1710,7 +1710,11 @@ test_qwen4_vk_hybrid_argmax_reduce :: proc(t: ^testing.T) {
 	partials := []u32{5, 10, 9, 2000, 9, 1000, 1, 3}
 	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(partials), 2000)
 	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(partials[:2]), 10)
-	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(nil), 0)
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(nil), -1)
+	invalid := []u32{0, 0, 0, 1024}
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(invalid), -1)
+	token_zero := []u32{qwen4_mtp_vk_f32_to_ordered_key_test(-1), 0, 0, 1024}
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(token_zero), 0)
 	// A negative logit's key is below every positive one but above a lower negative.
 	neg_small := qwen4_mtp_vk_f32_to_ordered_key_test(-0.5)
 	neg_big := qwen4_mtp_vk_f32_to_ordered_key_test(-2.0)

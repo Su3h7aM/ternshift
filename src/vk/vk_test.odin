@@ -384,7 +384,7 @@ copy_buffer_rejects_overflowing_ranges :: proc(t: ^testing.T) {
 }
 
 @(test)
-lfm3_argmax_ignores_nan_logits :: proc(t: ^testing.T) {
+lfm3_argmax_ignores_nonfinite_logits :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
 		fmt.printfln("skipping argmax GPU test: %s", vk_error_string(err))
@@ -396,19 +396,26 @@ lfm3_argmax_ignores_nan_logits :: proc(t: ^testing.T) {
 		return
 	}
 
-	logits := [4]u32{0x7fc0_0000, 0xffc0_0000, 0xc000_0000, 0xbf80_0000}
-	input, input_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(logits[:]))
+	logits := [2][4]u32{
+		{0x7fc0_0000, 0x7f80_0000, 0xff80_0000, 0xbf80_0000},
+		{0x7fc0_0000, 0x7f80_0000, 0xff80_0000, 0xffc0_0000},
+	}
+	input, input_ok := qwen4_buffer_create(t, &ctx, size_of(logits), .Host_Visible)
 	if !input_ok {
 		return
 	}
 	defer destroy_buffer(&ctx, &input)
-	partials: [2]u32
+	partials := [2][2]u32{{1, 1}, {1, 1}}
 	output, output_ok := qwen4_buffer_create(t, &ctx, size_of(partials), .Host_Visible)
 	if !output_ok {
 		return
 	}
 	defer destroy_buffer(&ctx, &output)
-	params := [4]u32{len(logits), 1, 0, 0}
+	if !testing.expect_value(t, upload_bytes(&ctx, &input, slice.to_bytes(logits[:])), Vk_Error.None) ||
+		!testing.expect_value(t, upload_bytes(&ctx, &output, slice.to_bytes(partials[:])), Vk_Error.None) {
+		return
+	}
+	params := [4]u32{len(logits[0]), 1, 0, 0}
 	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "lfm3_argmax.spv", 2, size_of(params))
 	if !pipeline_ok {
 		return
@@ -423,12 +430,15 @@ lfm3_argmax_ignores_nan_logits :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, {&input, &output}), Vk_Error.None) {
 		return
 	}
-	cmd_push_constants(&command, &pipeline.pipeline, &params, size_of(params))
-	cmd_dispatch(&command, 1)
+	for row in 0 ..< len(logits) {
+		params[3] = u32(row)
+		cmd_push_constants(&command, &pipeline.pipeline, &params, size_of(params))
+		cmd_dispatch(&command, 1)
+	}
 	cmd_barrier_host_read(&command)
 	if testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 		testing.expect_value(t, download_bytes(&ctx, &output, slice.to_bytes(partials[:])), Vk_Error.None)
-		testing.expect_value(t, partials, [2]u32{0x407f_ffff, 3})
+		testing.expect_value(t, partials, [2][2]u32{{0x407f_ffff, 3}, {0, 0}})
 	}
 }
 
