@@ -222,6 +222,12 @@ QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT :: size_of(u16)
 // keeping the 68-byte push-constant ABI backward-compatible with F32 callers.
 QWEN4_VK_HYBRID_QSA_KV_F16_FLAG :: u32(1) << 31
 
+// QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG (bit 30 of `params.operation`) makes
+// `shaders/qwen4_qsa_batch.comp` read Q and the attention gate straight from
+// the interleaved `q_packed` projection ([head][q | gate]), so the decode
+// path records no per-head de-interleave copies.
+QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG :: u32(1) << 30
+
 // QWEN4_VK_HYBRID_GDN_DECODE_COLS_PER_WG and COL_TILES mirror the column
 // tiling of `shaders/qwen4_gdn_decode.comp` (HEAD_DIM = 128 -> 4 tiles of 32
 // columns per value head, 128 WGs for 32 value heads).
@@ -659,8 +665,6 @@ Qwen4_Vk_Hybrid_Trunk_Buffers :: struct {
 	gdn_beta_alpha: vk.Buffer,
 	gdn_out:        vk.Buffer,
 	q_packed:       vk.Buffer,
-	q_buf:          vk.Buffer,
-	q_gate_buf:     vk.Buffer,
 	k_buf:          vk.Buffer,
 	v_buf:          vk.Buffer,
 	attn_out_buf:   vk.Buffer,
@@ -4675,7 +4679,7 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 		kind:   vk.Buffer_Kind,
 		elems:  int,
 	}
-	specs: [31]Dev_Spec = {
+	specs: [29]Dev_Spec = {
 		{&executor.trunk_buffers.res_hc, dev, hidden},
 		{&executor.trunk_buffers.normed_down, dev, hidden},
 		{&executor.trunk_buffers.normed_mix, dev, hidden},
@@ -4688,8 +4692,6 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 		{&executor.trunk_buffers.gdn_beta_alpha, dev, 2*cfg.ssm_time_step_rank},
 		{&executor.trunk_buffers.gdn_out, dev, v_dim},
 		{&executor.trunk_buffers.q_packed, dev, 2*q_dim},
-		{&executor.trunk_buffers.q_buf, dev, q_dim},
-		{&executor.trunk_buffers.q_gate_buf, dev, q_dim},
 		{&executor.trunk_buffers.k_buf, dev, kv_dim},
 		{&executor.trunk_buffers.v_buf, dev, kv_dim},
 		{&executor.trunk_buffers.attn_out_buf, dev, q_dim},
@@ -4736,7 +4738,7 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 // Zero buffers are safe destroys, so a trunk-less executor is a no-op.
 @(private)
 qwen4_vk_hybrid_destroy_trunk_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
-	buffers := [31]^vk.Buffer{
+	buffers := [29]^vk.Buffer{
 		&executor.trunk_buffers.res_hc,
 		&executor.trunk_buffers.normed_down,
 		&executor.trunk_buffers.normed_mix,
@@ -4749,8 +4751,6 @@ qwen4_vk_hybrid_destroy_trunk_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executo
 		&executor.trunk_buffers.gdn_beta_alpha,
 		&executor.trunk_buffers.gdn_out,
 		&executor.trunk_buffers.q_packed,
-		&executor.trunk_buffers.q_buf,
-		&executor.trunk_buffers.q_gate_buf,
 		&executor.trunk_buffers.k_buf,
 		&executor.trunk_buffers.v_buf,
 		&executor.trunk_buffers.attn_out_buf,
@@ -5354,7 +5354,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		} else {
 			slot := u64(layer_data.attn_slot)
 			ranges := [16]vk.Buffer_Range{
-				{buffer = &tb.q_buf},
+				{buffer = &tb.q_packed},
 				{buffer = &tb.k_buf},
 				{buffer = &tb.v_buf},
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)]},
@@ -5369,7 +5369,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 				{buffer = &bind.pool_scores, offset = slot*bind.score_stride, size = score_layer},
 				{buffer = &bind.token_mask, offset = slot*bind.mask_stride, size = mask_layer},
 				{buffer = &tb.attn_out_buf},
-				{buffer = &tb.q_gate_buf},
+				{buffer = &tb.q_packed},
 			}
 			if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.qsa, &layer_data.qsa_set, ranges[:]); err != .None {
 				qwen4_vk_hybrid_destroy_bind_buffers(executor)
@@ -5661,16 +5661,11 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		}
 	}
 	vk.cmd_barrier_compute(command)
-	// The packed Q projection interleaves Q and gate per head; the batch
-	// shader wants them as two contiguous buffers. The indexer key appends
-	// to this layer's raw-key cache at `pos` for the pooling operation.
+	// The packed Q projection stays interleaved: the QSA shader reads Q and
+	// the gate from it directly (QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG). The
+	// indexer key appends to this layer's raw-key cache at `pos` for the
+	// pooling operation.
 	qwen4_vk_hybrid_cmd_copy_begin(command)
-	row_bytes := u64(key_length)*size_of(f32)
-	for head in 0 ..< cfg.head_count {
-		head_offset := u64(head*2*key_length)*size_of(f32)
-		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.q_packed, head_offset, &tb.q_buf, u64(head)*row_bytes, row_bytes)
-		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.q_packed, head_offset+row_bytes, &tb.q_gate_buf, u64(head)*row_bytes, row_bytes)
-	}
 	idx_offset := u64(layer_data.attn_slot)*bind.idx_raw_stride + u64(pos*idx_dim)*size_of(f32)
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.idx_k_buf, 0, &bind.idx_raw, idx_offset, u64(idx_dim)*size_of(f32))
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
@@ -5705,7 +5700,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	}
 	pipeline := &executor.pipelines.qsa
 	for operation in 0 ..< 5 {
-		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG
+		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
