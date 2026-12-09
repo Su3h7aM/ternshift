@@ -1,7 +1,9 @@
 package cpu
 
 import "core:math"
+import "core:slice"
 import "../quant"
+import "../tensor"
 
 // Qwen4exp constants from the observed checkpoint configuration.
 QWEN4_HC_STREAMS :: 4
@@ -68,6 +70,7 @@ qwen4_hc_mix :: proc(
 	weights: Qwen4_HC_Weights,
 	work: Qwen4_HC_Scratch,
 	mat_scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
 ) {
 	width := weights.width
 	streams := weights.streams
@@ -87,7 +90,7 @@ qwen4_hc_mix :: proc(
 		rows := weights.down_inject.rows
 		assert(rows == low_rank || rows == low_rank+streams, "merged HC projection must have low_rank or low_rank+streams rows")
 		assert(weights.down_inject.cols == flat_width, "merged HC projection input width mismatch")
-		mat_vec(work.projection[:rows], weights.down_inject, work.normed[:flat_width], mat_scratch)
+		mat_vec(work.projection[:rows], weights.down_inject, work.normed[:flat_width], mat_scratch, pool)
 		for i in 0..<rows {
 			work.projection[i] /= f32(streams)
 		}
@@ -102,7 +105,7 @@ qwen4_hc_mix :: proc(
 		}
 	} else {
 		assert(weights.down.rows == low_rank && weights.down.cols == flat_width, "HC down projection shape mismatch")
-		mat_vec(work.projection[:low_rank], weights.down, work.normed[:flat_width], mat_scratch)
+		mat_vec(work.projection[:low_rank], weights.down, work.normed[:flat_width], mat_scratch, pool)
 		for i in 0..<low_rank {
 			work.projection[i] /= f32(streams)
 			work.projection[i] = silu(work.projection[i])
@@ -110,7 +113,7 @@ qwen4_hc_mix :: proc(
 		if weights.inject.rows > 0 {
 			assert(len(inject_logits) >= streams, "HC inject projection requires injection outputs")
 			assert(weights.inject.rows == streams && weights.inject.cols == flat_width, "HC inject projection shape mismatch")
-			mat_vec(inject_logits[:streams], weights.inject, work.normed[:flat_width], mat_scratch)
+			mat_vec(inject_logits[:streams], weights.inject, work.normed[:flat_width], mat_scratch, pool)
 			for stream in 0..<streams {
 				inject_logits[stream] /= f32(streams)
 			}
@@ -120,7 +123,7 @@ qwen4_hc_mix :: proc(
 	}
 
 	assert(weights.up.rows == flat_width && weights.up.cols == low_rank, "HC up projection shape mismatch")
-	mat_vec(work.gate[:flat_width], weights.up, work.projection[:low_rank], mat_scratch)
+	mat_vec(work.gate[:flat_width], weights.up, work.projection[:low_rank], mat_scratch, pool)
 	for channel in 0..<width {
 		acc := f32(0)
 		for stream in 0..<streams {
@@ -281,48 +284,86 @@ qwen4_gdn_l2_norm_heads :: proc(x: []f32, n_heads, head_dim: int, eps: f32) {
 	}
 }
 
-// Applies one recurrent GDN token. State is row-major [value_head, key_dim,
-// value_dim]; each value head maps evenly onto the Q/K heads. Decay is the
-// exponent input g, so the state is multiplied by exp(g) before delta update.
+Qwen4_GDN_Head_Layout :: enum {
+	Grouped,
+	Interleaved,
+}
+
+// Applies one recurrent GDN token to row-major [value_head, key_dim,
+// value_dim] state. Decay is the exponent input g.
 qwen4_gdn_recurrent_step :: proc(
 	out, state, q, k, v, decay, beta: []f32,
 	n_qk_heads, n_v_heads, state_dim: int,
+	pool: ^tensor.Thread_Pool = nil,
+	layout := Qwen4_GDN_Head_Layout.Grouped,
 ) {
-	assert(n_qk_heads > 0 && n_v_heads >= n_qk_heads && n_v_heads%n_qk_heads == 0, "invalid GDN head grouping")
-	assert(state_dim > 0, "GDN state dimension must be positive")
-	assert(len(q) >= n_qk_heads*state_dim && len(k) >= n_qk_heads*state_dim, "GDN Q/K data is too short")
-	assert(len(v) >= n_v_heads*state_dim && len(out) >= n_v_heads*state_dim, "GDN V/output data is too short")
-	assert(len(state) >= n_v_heads*state_dim*state_dim, "GDN recurrent state is too short")
-	assert(len(decay) >= n_v_heads && len(beta) >= n_v_heads, "GDN gates are too short")
-	inv_sqrt_dim := 1.0/math.sqrt_f32(f32(state_dim))
-	group_size := n_v_heads/n_qk_heads
-	for head in 0..<n_v_heads {
-		qk_head := head/group_size
-		q_base := qk_head*state_dim
-		h_base := head*state_dim*state_dim
-		v_base := head*state_dim
-		decay_scale := math.exp_f32(decay[head])
-		for i in 0..<state_dim {
-			for j in 0..<state_dim {
-				state[h_base+i*state_dim+j] *= decay_scale
+	ensure(n_qk_heads > 0 && n_v_heads >= n_qk_heads, "invalid GDN head layout")
+	ensure(layout == .Interleaved || n_v_heads%n_qk_heads == 0, "invalid GDN head grouping")
+	ensure(state_dim > 0, "GDN state dimension must be positive")
+	ensure(len(q) >= n_qk_heads*state_dim && len(k) >= n_qk_heads*state_dim, "GDN Q/K data is too short")
+	ensure(len(v) >= n_v_heads*state_dim && len(out) >= n_v_heads*state_dim, "GDN V/output data is too short")
+	ensure(len(state) >= n_v_heads*state_dim*state_dim, "GDN recurrent state is too short")
+	ensure(len(decay) >= n_v_heads && len(beta) >= n_v_heads, "GDN gates are too short")
+	job := Qwen4_GDN_Job {
+		out = out, state = state, q = q, k = k, v = v, decay = decay, beta = beta,
+		dim = state_dim, n_qk_heads = n_qk_heads, group_size = n_v_heads/n_qk_heads,
+		layout = layout, scale = 1.0/math.sqrt_f32(f32(state_dim)),
+	}
+	tensor.parallel_for(pool, n_v_heads, rawptr(&job), qwen4_gdn_heads_body)
+}
+
+@(private)
+Qwen4_GDN_Job :: struct {
+	out, state, q, k, v, decay, beta: []f32,
+	dim, n_qk_heads, group_size: int,
+	layout: Qwen4_GDN_Head_Layout,
+	scale: f32,
+}
+
+@(private)
+qwen4_gdn_heads_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_GDN_Job)(user_data)
+	dim := job.dim
+	for head in start..<end {
+		qk_head := job.layout == .Interleaved ? head%job.n_qk_heads : head/job.group_size
+		query := job.q[qk_head*dim:][:dim]
+		key := job.k[qk_head*dim:][:dim]
+		value := job.v[head*dim:][:dim]
+		out := job.out[head*dim:][:dim]
+		state := job.state[head*dim*dim:][:dim*dim]
+		decay_scale := math.exp_f32(job.decay[head])
+		beta := job.beta[head]
+
+		slice.zero(out)
+		for row_index in 0..<dim {
+			row := state[row_index*dim:][:dim]
+			key_scalar := key[row_index]
+			for col in 0..<dim {
+				decayed := row[col]*decay_scale
+				row[col] = decayed
+				out[col] += decayed*key_scalar
 			}
 		}
-		for j in 0..<state_dim {
-			prediction := f32(0)
-			for i in 0..<state_dim {
-				prediction += state[h_base+i*state_dim+j]*k[q_base+i]
-			}
-			delta := (v[v_base+j]-prediction)*beta[head]
-			for i in 0..<state_dim {
-				state[h_base+i*state_dim+j] += k[q_base+i]*delta
+		for col in 0..<dim {
+			out[col] = (value[col]-out[col])*beta
+		}
+		for row_index in 0..<dim {
+			row := state[row_index*dim:][:dim]
+			key_scalar := key[row_index]
+			for col in 0..<dim {
+				row[col] += key_scalar*out[col]
 			}
 		}
-		for j in 0..<state_dim {
-			value := f32(0)
-			for i in 0..<state_dim {
-				value += state[h_base+i*state_dim+j]*q[q_base+i]
+		slice.zero(out)
+		for row_index in 0..<dim {
+			row := state[row_index*dim:][:dim]
+			query_scalar := query[row_index]
+			for col in 0..<dim {
+				out[col] += row[col]*query_scalar
 			}
-			out[v_base+j] = value*inv_sqrt_dim
+		}
+		for &element in out {
+			element *= job.scale
 		}
 	}
 }
@@ -427,17 +468,18 @@ qwen4_qsa_project_query :: proc(
 	sections: [4]int,
 	freq_base, eps: f32,
 	mat_scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
 ) {
 	assert(weight.rows == n_heads*head_dim, "QSA query projection row count mismatch")
-	mat_vec(dst, weight, input, mat_scratch)
+	mat_vec(dst, weight, input, mat_scratch, pool)
 	rms_norm_heads(dst, norm_weight, n_heads, head_dim, eps)
 	qwen4_rope_imrope(dst, position, n_heads, head_dim, n_rot, sections, freq_base)
 }
 
 // Projects one raw QSA key. Pooling, RMSNorm, and RoPE are applied later to the
 // mean of each complete key pool.
-qwen4_qsa_project_key :: proc(dst, input: []f32, weight: Mat_Weight, mat_scratch: ^Scratch) {
-	mat_vec(dst, weight, input, mat_scratch)
+qwen4_qsa_project_key :: proc(dst, input: []f32, weight: Mat_Weight, mat_scratch: ^Scratch, pool: ^tensor.Thread_Pool = nil) {
+	mat_vec(dst, weight, input, mat_scratch, pool)
 }
 
 // Averages complete consecutive QSA key pools, then normalizes and rotates
@@ -684,18 +726,6 @@ qwen4_qsa_build_mask :: proc(
 	}
 }
 
-@(private)
-qwen4_xor_u64 :: proc "contextless" (a, b: u64) -> u64 {
-	result: u64
-	for bit in 0..<64 {
-		mask := u64(1) << u64(bit)
-		if (a&mask == 0) != (b&mask == 0) {
-			result |= mask
-		}
-	}
-	return result
-}
-
 // Rolling n-gram row indices for the PLE table. History is oldest first and
 // uses negative values for missing tokens. EOS and image tokens truncate
 // predecessor history; the current token still participates in its own hash.
@@ -728,7 +758,7 @@ qwen4_ple_hash_token :: proc(
 	for order in 2..=3 {
 		mixed := ctx[0]*layer_multipliers[0]
 		for j in 1..<order {
-			mixed = qwen4_xor_u64(mixed, ctx[j]*layer_multipliers[j])
+			mixed ~= ctx[j]*layer_multipliers[j]
 		}
 		head_base := (order-2)*heads_per_ngram
 		for head_offset in 0..<heads_per_ngram {

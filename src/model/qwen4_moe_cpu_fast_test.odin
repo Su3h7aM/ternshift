@@ -377,6 +377,7 @@ qwen4_moe_cpu_check_decode :: proc(
 		return
 	}
 	defer qwen4_moe_cpu_scratch_destroy(&workspace)
+	testing.expect_value(t, len(workspace.expert_swiglu), min(len(ids), QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN-1)*ff)
 
 	pool: tensor.Thread_Pool
 	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
@@ -393,7 +394,7 @@ qwen4_moe_cpu_check_decode :: proc(
 	defer delete(x)
 	moe_cpu_fill_input(x, 0x51CE_0001)
 
-	for count in ([]int{1, 3, 6, 8}) {
+	for count in ([]int{1, 3, 5, 6, 8}) {
 		if count > len(ids) {
 			break
 		}
@@ -401,6 +402,9 @@ qwen4_moe_cpu_check_decode :: proc(
 		got := make([]f32, dim)
 		threaded := make([]f32, dim)
 		want := make([]f32, dim)
+		moe_cpu_fill_input(want, 0x51CE_0002)
+		copy(got, want)
+		copy(threaded, want)
 		testing.expect(t, qwen4_moe_cpu_run_decode(&workspace, &fixture.blocks[0], 0, x, refs[:count], threaded, &pool))
 		testing.expect(t, qwen4_moe_cpu_run_decode(&workspace, &fixture.blocks[0], 0, x, refs[:count], got, nil))
 

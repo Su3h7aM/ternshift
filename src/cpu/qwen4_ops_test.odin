@@ -4,6 +4,7 @@ import "core:math"
 import "core:mem"
 import "core:testing"
 import "../quant"
+import "../tensor"
 
 @(private)
 qwen4_expect_close :: proc(t: ^testing.T, got, want: []f32, tol: f32, label: string) {
@@ -294,10 +295,12 @@ qwen4_gdn_split_conv_gates_and_l2_norm :: proc(t: ^testing.T) {
 qwen4_gdn_recurrent_ref :: proc(
 	out, state, q, k, v, decay, beta: []f32,
 	n_qk_heads, n_v_heads, dim: int,
+	layout := Qwen4_GDN_Head_Layout.Grouped,
 ) {
 	group_size := n_v_heads/n_qk_heads
 	for head in 0..<n_v_heads {
-		q_base := (head/group_size)*dim
+		qk_head := layout == .Interleaved ? head%n_qk_heads : head/group_size
+		q_base := qk_head*dim
 		state_base := head*dim*dim
 		v_base := head*dim
 		for i in 0..<dim*dim {
@@ -318,6 +321,40 @@ qwen4_gdn_recurrent_ref :: proc(
 				out[v_base+j] += state[state_base+i*dim+j]*q[q_base+i]
 			}
 			out[v_base+j] /= math.sqrt_f32(f32(dim))
+		}
+	}
+}
+
+@(test)
+qwen4_gdn_parallel_head_layouts_match_reference :: proc(t: ^testing.T) {
+	dim :: 17
+	qk_heads :: 2
+	value_heads :: 4
+	query, key: [qk_heads*dim]f32
+	value: [value_heads*dim]f32
+	initial_state: [value_heads*dim*dim]f32
+	fill_random(query[:], 11)
+	fill_random(key[:], 17)
+	fill_random(value[:], 23)
+	fill_random(initial_state[:], 29)
+	decay := []f32{-0.3, -1.2, -0.5, -2}
+	beta := []f32{0.7, 0.2, 0.4, 0.6}
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 3), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	for layout in Qwen4_GDN_Head_Layout {
+		state := initial_state
+		state_ref := initial_state
+		out: [value_heads*dim]f32
+		for _ in 0..<2 {
+			want: [value_heads*dim]f32
+			qwen4_gdn_recurrent_ref(want[:], state_ref[:], query[:], key[:], value[:], decay, beta, qk_heads, value_heads, dim, layout)
+			qwen4_gdn_recurrent_step(out[:], state[:], query[:], key[:], value[:], decay, beta, qk_heads, value_heads, dim, &pool, layout)
+			qwen4_expect_close(t, out[:], want[:], 2e-6, "parallel GDN readout")
+			qwen4_expect_close(t, state[:], state_ref[:], 2e-6, "parallel GDN state")
 		}
 	}
 }
@@ -552,7 +589,7 @@ qwen4_test_hash_rows :: proc(
 	for order in 2..=3 {
 		mixed := ctx[0]*multipliers[0]
 		for j in 1..<order {
-			mixed = qwen4_xor_u64(mixed, ctx[j]*multipliers[j])
+			mixed ~= ctx[j]*multipliers[j]
 		}
 		for g in 0..<heads_per_ngram {
 			h := (order-2)*heads_per_ngram+g

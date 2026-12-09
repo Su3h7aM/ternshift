@@ -17,7 +17,8 @@ import tensor "../tensor"
 //     dispatch: six or more misses assign one expert per worker, fewer misses
 //     tile the fused gate+up rows and then the down rows across every worker so
 //     no core idles. Each worker accumulates into its own cache-line aligned
-//     partial, which the caller's thread folds once after the join.
+//     partial for the whole-expert path. The tiled path writes disjoint output
+//     rows during the down projection.
 //   - `qwen4_moe_cpu_run_buckets` handles a prefill or MTP verification batch.
 //     Each CPU bucket gathers its tokens and streams the expert's weights once
 //     for the whole bucket, then scatters the weighted result per token.
@@ -48,7 +49,7 @@ QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN :: 6
 // pair of gather arrays and sizes the worker's activation scratch.
 //
 // The tile bounds the chunk, not the arithmetic: cpu.mat_mul keeps its own
-// 8-lane output tile and each lane's dot order is unchanged, so any tile size
+// output tiles and each lane's dot order is unchanged, so any tile size
 // gives the per-token mat_vec result byte for byte.
 QWEN4_MOE_CPU_BUCKET_TILE :: 32
 
@@ -112,12 +113,7 @@ Qwen4_Moe_Cpu_Scratch :: struct {
 	warm_experts:       int,
 	workers:            []Qwen4_Moe_Cpu_Worker,
 	worker_arena:       []f32,
-	// expert_gate, expert_up and expert_swiglu hold `expert_capacity * ff`
-	// rows each, written by the tiled gate+up dispatch and consumed by the
-	// tiled down dispatch.
-	expert_arena:       []f32,
-	expert_gate:        []f32,
-	expert_up:          []f32,
+	// Only the tiled path stages one SwiGLU row per expert.
 	expert_swiglu:      []f32,
 	batch_arena:        []f32,
 	batch_x:            []f32,
@@ -168,7 +164,8 @@ qwen4_moe_cpu_scratch_init :: proc(
 	if warm_experts > max(int)/8 || warm_layers > max(int)/warm_experts {
 		return false
 	}
-	if max_experts > max(int)/3 || ff > max(int)/(3*max_experts) {
+	tiled_experts := min(max_experts, QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN-1)
+	if ff > max(int)/tiled_experts {
 		return false
 	}
 	if max_tokens > max(int)/(2*dim) || ff > max(int)/(3*max_tokens) ||
@@ -244,14 +241,11 @@ qwen4_moe_cpu_scratch_init :: proc(
 		}
 	}
 
-	expert_arena, expert_err := make([]f32, 3*max_experts*ff, allocator, loc)
+	expert_swiglu, expert_err := make([]f32, tiled_experts*ff, allocator, loc)
 	if expert_err != nil {
 		return false
 	}
-	built.expert_arena = expert_arena
-	built.expert_gate = expert_arena[:max_experts*ff]
-	built.expert_up = expert_arena[max_experts*ff:][:max_experts*ff]
-	built.expert_swiglu = expert_arena[2*max_experts*ff:][:max_experts*ff]
+	built.expert_swiglu = expert_swiglu
 
 	batch_arena, batch_err := make([]f32, max_tokens*(3*ff+2*dim), allocator, loc)
 	if batch_err != nil {
@@ -308,8 +302,8 @@ qwen4_moe_cpu_scratch_destroy :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, loc := #caller
 	if ws.worker_arena != nil {
 		delete(ws.worker_arena, allocator, loc)
 	}
-	if ws.expert_arena != nil {
-		delete(ws.expert_arena, allocator, loc)
+	if ws.expert_swiglu != nil {
+		delete(ws.expert_swiglu, allocator, loc)
 	}
 	if ws.batch_arena != nil {
 		delete(ws.batch_arena, allocator, loc)
@@ -416,14 +410,19 @@ qwen4_moe_cpu_run_decode :: proc(
 		qwen4_moe_cpu_touch(ws, block, layer, ref.expert_id)
 	}
 
-	workers_used := 0
-	if len(refs) >= QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN {
-		workers_used = qwen4_moe_cpu_run_decode_single(ws, block, x, refs, pool)
-	} else {
-		qwen4_moe_cpu_run_decode_tiled(ws, block, x, refs, pool)
-		workers_used = ws.threads
+	x_row := x[:ws.dim]
+	encode_err := cpu.mat_vec_prepare_pair(
+		x_row, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch,
+	)
+	if encode_err != .None {
+		return false
 	}
-	qwen4_moe_cpu_combine(ws, out, workers_used)
+	if len(refs) >= QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN {
+		workers_used := qwen4_moe_cpu_run_decode_single(ws, block, x_row, refs, pool)
+		qwen4_moe_cpu_combine(ws, out, workers_used)
+	} else {
+		qwen4_moe_cpu_run_decode_tiled(ws, block, x_row, refs, out, pool)
+	}
 	return true
 }
 
@@ -747,6 +746,7 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 	block: ^Qwen4_Block_Weights,
 	x: []f32,
 	refs: []Qwen4_Moe_Cpu_Expert_Ref,
+	out: []f32,
 	pool: ^tensor.Thread_Pool,
 ) {
 	// Enough row parts that every worker has one, but never more parts than
@@ -774,6 +774,7 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 		ws    = ws,
 		block = block,
 		refs  = refs,
+		out   = out,
 		units = ws.threads,
 	}
 	tensor.parallel_for(pool, ws.threads, rawptr(&down_job), qwen4_moe_cpu_down_body)
@@ -809,10 +810,7 @@ qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
 			if gate.data == nil || up.data == nil || down.data == nil {
 				continue
 			}
-			// gate and up share the same encoded input row, and down consumes
-			// the SwiGLU product, so the three streams cover the expert once.
-			cpu.mat_vec(worker.gate, gate, job.x, &worker.scratch)
-			cpu.mat_vec(worker.up, up, job.x, &worker.scratch)
+			cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, job.x, &ws.batch_in_scratch)
 			cpu.swiglu(worker.swiglu, worker.gate, worker.up)
 			cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch)
 			weight := ref.weight
@@ -867,11 +865,10 @@ qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
 			}
 			worker := &ws.workers[slot]
 			base := expert_slot*ff+row_start
-			gate_dst := ws.expert_gate[base:][:row_count]
-			up_dst := ws.expert_up[base:][:row_count]
+			gate_dst := worker.gate[:row_count]
+			up_dst := worker.up[:row_count]
 			swiglu_dst := ws.expert_swiglu[base:][:row_count]
-			cpu.mat_vec(gate_dst, gate, job.x, &worker.scratch)
-			cpu.mat_vec(up_dst, up, job.x, &worker.scratch)
+			cpu.mat_vec_pair_prepared(gate_dst, up_dst, gate, up, job.x, &ws.batch_in_scratch)
 			cpu.swiglu(swiglu_dst, gate_dst, up_dst)
 		}
 	}
@@ -884,6 +881,7 @@ Qwen4_Moe_Cpu_Down_Job :: struct {
 	ws:    ^Qwen4_Moe_Cpu_Scratch,
 	block: ^Qwen4_Block_Weights,
 	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
+	out:   []f32,
 	units: int,
 }
 
@@ -896,13 +894,14 @@ qwen4_moe_cpu_down_body :: proc(start, end, _: int, user_data: rawptr) {
 	dim := ws.dim
 	ff := ws.ff
 	for unit in start..<end {
-		worker := &ws.workers[unit]
-		qwen4_moe_cpu_clear(worker.partial)
 		row_start, row_count := qwen4_moe_cpu_row_split(dim, unit, job.units)
 		if row_count <= 0 {
 			continue
 		}
+		worker := &ws.workers[unit]
 		buf := worker.down[:row_count]
+		partial := worker.partial[:row_count]
+		qwen4_moe_cpu_clear(partial)
 		for &ref, expert_slot in job.refs {
 			down := qwen4_moe_cpu_expert_weight(job.block.ffn_down_exps, ref.expert_id, row_start, row_count)
 			if down.data == nil {
@@ -912,8 +911,12 @@ qwen4_moe_cpu_down_body :: proc(start, end, _: int, user_data: rawptr) {
 			cpu.mat_vec(buf, down, source, &worker.scratch)
 			weight := ref.weight
 			for value, channel in buf {
-				worker.partial[row_start+channel] += weight*value
+				partial[channel] += weight*value
 			}
+		}
+		out := job.out[row_start:][:row_count]
+		for value, channel in partial {
+			out[channel] += value
 		}
 	}
 }

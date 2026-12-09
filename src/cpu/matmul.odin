@@ -147,267 +147,65 @@ row_group_offsets :: proc(rows, row_bytes, n0: int) -> [4]int {
 	}
 }
 
-// Computes weight rows `n0 .. n0+4` against one activation row into `out[0..4]`.
-//
-// With the AVX2 target features available this is a single four-row tile
-// kernel; otherwise it falls back to four portable row dots.
+@(private)
+mat_tile_weight_rows :: proc(base: [^]u8, offsets: [MAT_ROWS_PER_TILE]int, $T: typeid) -> [MAT_ROWS_PER_TILE][^]T {
+	rows: [MAT_ROWS_PER_TILE][^]T
+	#unroll for row in 0..<MAT_ROWS_PER_TILE {
+		rows[row] = cast([^]T)(base[offsets[row]:])
+	}
+	return rows
+}
+
+// Computes four weight rows against TL activation rows. The caller pads
+// incomplete tiles by repeating the last live row or token.
 @(private)
 dot_row_group :: proc(
 	weight: Mat_Weight,
-	row_bytes: int,
-	n0: int,
-	act: []f32,
-	q8_k: []quant.Block_Q8_K,
-	q8_0: []quant.Block_Q8_0,
-	out: ^[4]f32,
+	row_bytes, n0: int,
+	acts: [$TL][]f32,
+	q8_k: [TL][]quant.Block_Q8_K,
+	q8_0: [TL][]quant.Block_Q8_0,
+	out: ^[MAT_ROWS_PER_TILE][TL]f32,
 ) {
-	rows := weight.rows
-
 	when AVX2_KERNELS {
-		offs := row_group_offsets(rows, row_bytes, n0)
+		offsets := row_group_offsets(weight.rows, row_bytes, n0)
 		base := raw_data(weight.data)
+		act_ptrs: [TL][^]f32
+		k_ptrs: [TL][^]quant.Block_Q8_K
+		q8_ptrs: [TL][^]quant.Block_Q8_0
+		#unroll for lane in 0..<TL {
+			act_ptrs[lane] = raw_data(acts[lane])
+			k_ptrs[lane] = raw_data(q8_k[lane])
+			q8_ptrs[lane] = raw_data(q8_0[lane])
+		}
+		dst := &out[0][0]
 		switch weight.dtype {
 		case .F32:
-			dot_f32_avx2(
-				[4][^]f32{cast([^]f32)(base[offs[0]:]), cast([^]f32)(base[offs[1]:]), cast([^]f32)(base[offs[2]:]), cast([^]f32)(base[offs[3]:])},
-				weight.cols,
-				[1][^]f32{raw_data(act)},
-				&out[0],
-			)
-			return
+			dot_f32_avx2(mat_tile_weight_rows(base, offsets, f32), weight.cols, act_ptrs, dst)
 		case .F16:
-			dot_f16_avx2(
-				[4][^]u16{cast([^]u16)(base[offs[0]:]), cast([^]u16)(base[offs[1]:]), cast([^]u16)(base[offs[2]:]), cast([^]u16)(base[offs[3]:])},
-				weight.cols,
-				[1][^]f32{raw_data(act)},
-				&out[0],
-			)
-			return
+			dot_f16_avx2(mat_tile_weight_rows(base, offsets, u16), weight.cols, act_ptrs, dst)
 		case .BF16:
-			dot_bf16_avx2(
-				[4][^]u16{cast([^]u16)(base[offs[0]:]), cast([^]u16)(base[offs[1]:]), cast([^]u16)(base[offs[2]:]), cast([^]u16)(base[offs[3]:])},
-				weight.cols,
-				[1][^]f32{raw_data(act)},
-				&out[0],
-			)
-			return
+			dot_bf16_avx2(mat_tile_weight_rows(base, offsets, u16), weight.cols, act_ptrs, dst)
 		case .Q8_0:
-			dot_q8_0_avx2(
-				[4][^]quant.Block_Q8_0 {
-					cast([^]quant.Block_Q8_0)(base[offs[0]:]),
-					cast([^]quant.Block_Q8_0)(base[offs[1]:]),
-					cast([^]quant.Block_Q8_0)(base[offs[2]:]),
-					cast([^]quant.Block_Q8_0)(base[offs[3]:]),
-				},
-				len(q8_0),
-				[1][^]quant.Block_Q8_0{raw_data(q8_0)},
-				&out[0],
-			)
-			return
+			dot_q8_0_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q8_0), len(q8_0[0]), q8_ptrs, dst)
 		case .Q4_K:
-			dot_q4_k_avx2(
-				[4][^]quant.Block_Q4_K {
-					cast([^]quant.Block_Q4_K)(base[offs[0]:]),
-					cast([^]quant.Block_Q4_K)(base[offs[1]:]),
-					cast([^]quant.Block_Q4_K)(base[offs[2]:]),
-					cast([^]quant.Block_Q4_K)(base[offs[3]:]),
-				},
-				len(q8_k),
-				[1][^]quant.Block_Q8_K{raw_data(q8_k)},
-				&out[0],
-			)
-			return
+			dot_q4_k_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q4_K), len(q8_k[0]), k_ptrs, dst)
 		case .Q5_K:
-			dot_q5_k_avx2(
-				[4][^]quant.Block_Q5_K {
-					cast([^]quant.Block_Q5_K)(base[offs[0]:]),
-					cast([^]quant.Block_Q5_K)(base[offs[1]:]),
-					cast([^]quant.Block_Q5_K)(base[offs[2]:]),
-					cast([^]quant.Block_Q5_K)(base[offs[3]:]),
-				},
-				len(q8_k),
-				[1][^]quant.Block_Q8_K{raw_data(q8_k)},
-				&out[0],
-			)
-			return
+			dot_q5_k_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q5_K), len(q8_k[0]), k_ptrs, dst)
 		case .Q6_K:
-			dot_q6_k_avx2(
-				[4][^]quant.Block_Q6_K {
-					cast([^]quant.Block_Q6_K)(base[offs[0]:]),
-					cast([^]quant.Block_Q6_K)(base[offs[1]:]),
-					cast([^]quant.Block_Q6_K)(base[offs[2]:]),
-					cast([^]quant.Block_Q6_K)(base[offs[3]:]),
-				},
-				len(q8_k),
-				[1][^]quant.Block_Q8_K{raw_data(q8_k)},
-				&out[0],
-			)
-			return
+			dot_q6_k_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q6_K), len(q8_k[0]), k_ptrs, dst)
 		case .IQ4_XS:
-			dot_iq4_xs_avx2(
-				[4][^]quant.Block_IQ4_XS {
-					cast([^]quant.Block_IQ4_XS)(base[offs[0]:]),
-					cast([^]quant.Block_IQ4_XS)(base[offs[1]:]),
-					cast([^]quant.Block_IQ4_XS)(base[offs[2]:]),
-					cast([^]quant.Block_IQ4_XS)(base[offs[3]:]),
-				},
-				len(q8_k),
-				[1][^]quant.Block_Q8_K{raw_data(q8_k)},
-				&out[0],
-			)
-			return
+			dot_iq4_xs_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_XS), len(q8_k[0]), k_ptrs, dst)
 		case .IQ4_NL:
-			dot_iq4_nl_avx2(
-				[4][^]quant.Block_IQ4_NL {
-					cast([^]quant.Block_IQ4_NL)(base[offs[0]:]),
-					cast([^]quant.Block_IQ4_NL)(base[offs[1]:]),
-					cast([^]quant.Block_IQ4_NL)(base[offs[2]:]),
-					cast([^]quant.Block_IQ4_NL)(base[offs[3]:]),
-				},
-				len(q8_0),
-				[1][^]quant.Block_Q8_0{raw_data(q8_0)},
-				&out[0],
-			)
-			return
+			dot_iq4_nl_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_NL), len(q8_0[0]), q8_ptrs, dst)
 		case .Q8_K, .I32, .U32:
 			panic("cpu: unsupported weight dtype")
 		}
-	}
-
-	for r in 0..<4 {
-		out[r] = row_dot(weight, row_bytes, min(n0+r, rows-1), act, q8_k, q8_0)
-	}
-}
-
-// Same as dot_row_group, but for eight activation rows at once. Rows past the
-// end of the activation batch repeat the last real one, which is how an odd
-// token count is padded; the caller only stores the lanes that exist.
-@(private)
-dot_row_group_x8 :: proc(
-	weight: Mat_Weight,
-	row_bytes: int,
-	n0: int,
-	acts: [8][]f32,
-	q8_k: [8][]quant.Block_Q8_K,
-	q8_0: [8][]quant.Block_Q8_0,
-	out: ^[4][8]f32,
-) {
-	rows := weight.rows
-
-	when AVX2_KERNELS {
-		offs := row_group_offsets(rows, row_bytes, n0)
-		base := raw_data(weight.data)
-		switch weight.dtype {
-		case .F32:
-			dot_f32_avx2(
-				[4][^]f32{cast([^]f32)(base[offs[0]:]), cast([^]f32)(base[offs[1]:]), cast([^]f32)(base[offs[2]:]), cast([^]f32)(base[offs[3]:])},
-				weight.cols,
-				[8][^]f32{raw_data(acts[0]), raw_data(acts[1]), raw_data(acts[2]), raw_data(acts[3]), raw_data(acts[4]), raw_data(acts[5]), raw_data(acts[6]), raw_data(acts[7])},
-				&out[0][0],
-			)
-			return
-		case .F16:
-			dot_f16_avx2(
-				[4][^]u16{cast([^]u16)(base[offs[0]:]), cast([^]u16)(base[offs[1]:]), cast([^]u16)(base[offs[2]:]), cast([^]u16)(base[offs[3]:])},
-				weight.cols,
-				[8][^]f32{raw_data(acts[0]), raw_data(acts[1]), raw_data(acts[2]), raw_data(acts[3]), raw_data(acts[4]), raw_data(acts[5]), raw_data(acts[6]), raw_data(acts[7])},
-				&out[0][0],
-			)
-			return
-		case .BF16:
-			dot_bf16_avx2(
-				[4][^]u16{cast([^]u16)(base[offs[0]:]), cast([^]u16)(base[offs[1]:]), cast([^]u16)(base[offs[2]:]), cast([^]u16)(base[offs[3]:])},
-				weight.cols,
-				[8][^]f32{raw_data(acts[0]), raw_data(acts[1]), raw_data(acts[2]), raw_data(acts[3]), raw_data(acts[4]), raw_data(acts[5]), raw_data(acts[6]), raw_data(acts[7])},
-				&out[0][0],
-			)
-			return
-		case .Q8_0:
-			dot_q8_0_avx2(
-				[4][^]quant.Block_Q8_0 {
-					cast([^]quant.Block_Q8_0)(base[offs[0]:]),
-					cast([^]quant.Block_Q8_0)(base[offs[1]:]),
-					cast([^]quant.Block_Q8_0)(base[offs[2]:]),
-					cast([^]quant.Block_Q8_0)(base[offs[3]:]),
-				},
-				len(q8_0[0]),
-				[8][^]quant.Block_Q8_0{raw_data(q8_0[0]), raw_data(q8_0[1]), raw_data(q8_0[2]), raw_data(q8_0[3]), raw_data(q8_0[4]), raw_data(q8_0[5]), raw_data(q8_0[6]), raw_data(q8_0[7])},
-				&out[0][0],
-			)
-			return
-		case .Q4_K:
-			dot_q4_k_avx2(
-				[4][^]quant.Block_Q4_K {
-					cast([^]quant.Block_Q4_K)(base[offs[0]:]),
-					cast([^]quant.Block_Q4_K)(base[offs[1]:]),
-					cast([^]quant.Block_Q4_K)(base[offs[2]:]),
-					cast([^]quant.Block_Q4_K)(base[offs[3]:]),
-				},
-				len(q8_k[0]),
-				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
-				&out[0][0],
-			)
-			return
-		case .Q5_K:
-			dot_q5_k_avx2(
-				[4][^]quant.Block_Q5_K {
-					cast([^]quant.Block_Q5_K)(base[offs[0]:]),
-					cast([^]quant.Block_Q5_K)(base[offs[1]:]),
-					cast([^]quant.Block_Q5_K)(base[offs[2]:]),
-					cast([^]quant.Block_Q5_K)(base[offs[3]:]),
-				},
-				len(q8_k[0]),
-				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
-				&out[0][0],
-			)
-			return
-		case .Q6_K:
-			dot_q6_k_avx2(
-				[4][^]quant.Block_Q6_K {
-					cast([^]quant.Block_Q6_K)(base[offs[0]:]),
-					cast([^]quant.Block_Q6_K)(base[offs[1]:]),
-					cast([^]quant.Block_Q6_K)(base[offs[2]:]),
-					cast([^]quant.Block_Q6_K)(base[offs[3]:]),
-				},
-				len(q8_k[0]),
-				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
-				&out[0][0],
-			)
-			return
-		case .IQ4_XS:
-			dot_iq4_xs_avx2(
-				[4][^]quant.Block_IQ4_XS {
-					cast([^]quant.Block_IQ4_XS)(base[offs[0]:]),
-					cast([^]quant.Block_IQ4_XS)(base[offs[1]:]),
-					cast([^]quant.Block_IQ4_XS)(base[offs[2]:]),
-					cast([^]quant.Block_IQ4_XS)(base[offs[3]:]),
-				},
-				len(q8_k[0]),
-				[8][^]quant.Block_Q8_K{raw_data(q8_k[0]), raw_data(q8_k[1]), raw_data(q8_k[2]), raw_data(q8_k[3]), raw_data(q8_k[4]), raw_data(q8_k[5]), raw_data(q8_k[6]), raw_data(q8_k[7])},
-				&out[0][0],
-			)
-			return
-		case .IQ4_NL:
-			dot_iq4_nl_avx2(
-				[4][^]quant.Block_IQ4_NL {
-					cast([^]quant.Block_IQ4_NL)(base[offs[0]:]),
-					cast([^]quant.Block_IQ4_NL)(base[offs[1]:]),
-					cast([^]quant.Block_IQ4_NL)(base[offs[2]:]),
-					cast([^]quant.Block_IQ4_NL)(base[offs[3]:]),
-				},
-				len(q8_0[0]),
-				[8][^]quant.Block_Q8_0{raw_data(q8_0[0]), raw_data(q8_0[1]), raw_data(q8_0[2]), raw_data(q8_0[3]), raw_data(q8_0[4]), raw_data(q8_0[5]), raw_data(q8_0[6]), raw_data(q8_0[7])},
-				&out[0][0],
-			)
-			return
-		case .Q8_K, .I32, .U32:
-			panic("cpu: unsupported weight dtype")
-		}
-	}
-
-	for t in 0..<8 {
-		for r in 0..<4 {
-			out[r][t] = row_dot(weight, row_bytes, min(n0+r, rows-1), acts[t], q8_k[t], q8_0[t])
+	} else {
+		for lane in 0..<TL {
+			for row in 0..<MAT_ROWS_PER_TILE {
+				out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])
+			}
 		}
 	}
 }
@@ -433,44 +231,38 @@ Mat_Mul_Job :: struct {
 @(private)
 mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Mat_Mul_Job)(user_data)
+	switch job.tokens_per_tile {
+	case 1: mat_mul_tiles(job, start, end, 1)
+	case 2: mat_mul_tiles(job, start, end, 2)
+	case 4: mat_mul_tiles(job, start, end, 4)
+	case 8: mat_mul_tiles(job, start, end, 8)
+	case: unreachable()
+	}
+}
+
+@(private)
+mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 	rows := job.weight.rows
 	for tile in start..<end {
-		row_tile := tile%job.row_tiles
-		token_tile := tile/job.row_tiles
-		n0 := row_tile*MAT_ROWS_PER_TILE
-		m0 := token_tile*job.tokens_per_tile
+		n0 := (tile%job.row_tiles)*MAT_ROWS_PER_TILE
+		m0 := (tile/job.row_tiles)*TL
 		count := min(MAT_ROWS_PER_TILE, rows-n0)
-
-		if job.tokens_per_tile == 1 {
-			act := job.x[m0*job.cols:(m0+1)*job.cols]
-			q8_k := job.q8_k[m0*job.blocks_k:(m0+1)*job.blocks_k]
-			q8_0 := job.q8_0[m0*job.blocks_q8_0:(m0+1)*job.blocks_q8_0]
-			out: [4]f32
-			dot_row_group(job.weight, job.row_bytes, n0, act, q8_k, q8_0, &out)
-			base := m0*rows + n0
-			for r in 0..<count {
-				job.dst[base+r] = out[r]
-			}
-		} else {
-			acts: [8][]f32
-			q8_k: [8][]quant.Block_Q8_K
-			q8_0: [8][]quant.Block_Q8_0
-			lane_count := min(MAT_TOKENS_PER_TILE, job.n_tokens-m0)
-			for lane in 0..<MAT_TOKENS_PER_TILE {
-				// Past the last token the group repeats it: the arithmetic stays
-				// valid and the duplicate results are simply not stored.
-				m := m0 + min(lane, lane_count-1)
-				acts[lane] = job.x[m*job.cols:(m+1)*job.cols]
-				q8_k[lane] = job.q8_k[m*job.blocks_k:(m+1)*job.blocks_k]
-				q8_0[lane] = job.q8_0[m*job.blocks_q8_0:(m+1)*job.blocks_q8_0]
-			}
-			out: [4][8]f32
-			dot_row_group_x8(job.weight, job.row_bytes, n0, acts, q8_k, q8_0, &out)
-			for lane in 0..<lane_count {
-				base := (m0+lane)*rows + n0
-				for r in 0..<count {
-					job.dst[base+r] = out[r][lane]
-				}
+		lane_count := min(TL, job.n_tokens-m0)
+		acts: [TL][]f32
+		q8_k: [TL][]quant.Block_Q8_K
+		q8_0: [TL][]quant.Block_Q8_0
+		#unroll for lane in 0..<TL {
+			token := m0 + min(lane, lane_count-1)
+			acts[lane] = job.x[token*job.cols:][:job.cols]
+			q8_k[lane] = job.q8_k[token*job.blocks_k:][:job.blocks_k]
+			q8_0[lane] = job.q8_0[token*job.blocks_q8_0:][:job.blocks_q8_0]
+		}
+		out: [MAT_ROWS_PER_TILE][TL]f32
+		dot_row_group(job.weight, job.row_bytes, n0, acts, q8_k, q8_0, &out)
+		for lane in 0..<lane_count {
+			base := (m0+lane)*rows + n0
+			for row in 0..<count {
+				job.dst[base+row] = out[row][lane]
 			}
 		}
 	}
@@ -542,7 +334,7 @@ pool_can_parallelize :: proc(pool: ^tensor.Thread_Pool, tiles, streamed_bytes: i
 //
 // The activation rows are quantized once per call into `scratch`, then the
 // output is computed in tiles of four weight rows, each tile shared across a
-// group of eight activation rows, and the tiles are spread over the pool. Every
+// group of up to eight activation rows, and the tiles are spread over the pool. Every
 // output element is an independent accumulation over whole blocks, so the
 // result does not depend on the tile shape or on the thread count.
 //
@@ -598,7 +390,10 @@ mat_mul :: proc(
 	}
 	quantize_activations(&qjob, pool, n_tokens)
 
-	tokens_per_tile := n_tokens > 1 ? MAT_TOKENS_PER_TILE : 1
+	tokens_per_tile := 1
+	for tokens_per_tile < n_tokens && tokens_per_tile < MAT_TOKENS_PER_TILE {
+		tokens_per_tile *= 2
+	}
 	row_tiles := (weight.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE
 	job := Mat_Mul_Job {
 		dst             = dst,
@@ -659,19 +454,21 @@ Mat_Pair_Job :: struct {
 mat_pair_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Mat_Pair_Job)(user_data)
 	rows := job.weight_a.rows
-	act := job.x[:job.cols]
+	acts := [1][]f32{job.x[:job.cols]}
+	q8_k := [1][]quant.Block_Q8_K{job.q8_k}
+	q8_0 := [1][]quant.Block_Q8_0{job.q8_0}
 	for tile in start..<end {
 		n0 := tile*MAT_ROWS_PER_TILE
 		count := min(MAT_ROWS_PER_TILE, rows-n0)
-		out_a: [4]f32
-		out_b: [4]f32
+		out_a: [MAT_ROWS_PER_TILE][1]f32
+		out_b: [MAT_ROWS_PER_TILE][1]f32
 		// Both projections read the same activation blocks, so running them back
 		// to back keeps the quantized input in L1 for the second matrix.
-		dot_row_group(job.weight_a, job.row_bytes_a, n0, act, job.q8_k, job.q8_0, &out_a)
-		dot_row_group(job.weight_b, job.row_bytes_b, n0, act, job.q8_k, job.q8_0, &out_b)
+		dot_row_group(job.weight_a, job.row_bytes_a, n0, acts, q8_k, q8_0, &out_a)
+		dot_row_group(job.weight_b, job.row_bytes_b, n0, acts, q8_k, q8_0, &out_b)
 		for r in 0..<count {
-			job.dst_a[n0+r] = out_a[r]
-			job.dst_b[n0+r] = out_b[r]
+			job.dst_a[n0+r] = out_a[r][0]
+			job.dst_b[n0+r] = out_b[r][0]
 		}
 	}
 }
@@ -703,35 +500,59 @@ mat_vec_pair :: proc(
 	if weight_a.rows == 0 || weight_a.cols == 0 {
 		return .None
 	}
-	kind_a, err_a := activation_kind(weight_a.dtype)
+	cols := weight_a.cols
+	assert(len(x) >= cols, "x is too short")
+	err := mat_vec_prepare_pair(x[:cols], weight_a.dtype, weight_b.dtype, scratch)
+	if err != .None {
+		return err
+	}
+	mat_vec_pair_prepared(dst_a, dst_b, weight_a, weight_b, x, scratch, pool)
+	return .None
+}
+
+// Encodes one activation row for both weight dtypes. The resulting scratch
+// can be shared read-only across projections with the same input and dtypes.
+mat_vec_prepare_pair :: proc(x: []f32, dtype_a, dtype_b: tensor.DType, scratch: ^Scratch) -> Matmul_Error {
+	kind_a, err_a := activation_kind(dtype_a)
 	if err_a != .None {
 		return err_a
 	}
-	kind_b, err_b := activation_kind(weight_b.dtype)
+	kind_b, err_b := activation_kind(dtype_b)
 	if err_b != .None {
 		return err_b
 	}
-	cols := weight_a.cols
-	assert(len(dst_a) >= weight_a.rows, "dst_a is too small")
-	assert(len(dst_b) >= weight_b.rows, "dst_b is too small")
-	assert(len(x) >= cols, "x is too short")
+	cols := len(x)
 	assert(scratch.max_cols >= cols, "scratch was sized for fewer columns")
 	assert(scratch.max_rows >= 1, "scratch must have at least one row")
 
 	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
-	need_k := kind_a == .Q8_K || kind_b == .Q8_K
-	need_q8_0 := kind_a == .Q8_0 || kind_b == .Q8_0
 
-	if need_k {
+	if kind_a == .Q8_K || kind_b == .Q8_K {
 		assert(blocks_k <= len(scratch.q8_k), "scratch Q8_K buffer is too small")
-		quantize_row_q8_k_fast(x[:cols], scratch.q8_k[:blocks_k])
+		quantize_row_q8_k_fast(x, scratch.q8_k[:blocks_k])
 	}
-	if need_q8_0 {
+	if kind_a == .Q8_0 || kind_b == .Q8_0 {
 		assert(blocks_q8_0 <= len(scratch.q8_0), "scratch Q8_0 buffer is too small")
-		quantize_row_q8_0_fast(x[:cols], scratch.q8_0[:blocks_q8_0])
+		quantize_row_q8_0_fast(x, scratch.q8_0[:blocks_q8_0])
 	}
+	return .None
+}
 
+// Multiplies equally shaped matrices using a matching mat_vec_prepare_pair
+// result. The caller owns the weights and can reuse the read-only scratch.
+mat_vec_pair_prepared :: proc(
+	dst_a, dst_b: []f32,
+	weight_a, weight_b: Mat_Weight,
+	x: []f32,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	assert(weight_a.rows == weight_b.rows && weight_a.cols == weight_b.cols, "paired weights must have the same shape")
+	assert(len(dst_a) >= weight_a.rows && len(dst_b) >= weight_b.rows, "paired destinations are too small")
+	cols := weight_a.cols
+	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
+	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
 	row_tiles := (weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE
 	job := Mat_Pair_Job {
 		dst_a        = dst_a,
@@ -752,7 +573,6 @@ mat_vec_pair :: proc(
 	} else {
 		mat_pair_body(0, row_tiles, 0, rawptr(&job))
 	}
-	return .None
 }
 
 // Dequantizes one row of a weight matrix into `dst[:cols]`, the embedding-table
