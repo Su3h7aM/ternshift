@@ -201,10 +201,12 @@ QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN :: 1
 // victim before it may evict that slab. Zero disables victim-score hysteresis.
 QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN :: u32(3)
 
-// QWEN4_VK_HYBRID_PROMOTE_HYSTERESIS_RATIO_SHIFT adds a fractional margin
-// (`victim_hits >> 2`, i.e. +25%) on top of the victim's decayed hit count so
-// high-hit steady-state slabs cannot ping-pong over a small count difference.
-QWEN4_VK_HYBRID_PROMOTE_HYSTERESIS_RATIO_SHIFT :: u32(2)
+@(private)
+Qwen4_Residency_Phase :: enum u8 {
+	Decode,
+	Prefill,
+	Verify,
+}
 
 // QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT is the device KV cache element width:
 // packed binary16 (`packHalf2x16`/`unpackHalf2x16` in `uint` storage buffers).
@@ -921,6 +923,8 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	freeze_promotions:               bool,
 	decode_max_promotions_per_token: int,
 	promote_hysteresis_margin:       u32,
+	residency_phase:                 Qwen4_Residency_Phase,
+	decode_tokens:                   u64,
 	profile_enabled:                 bool,
 	profile:           Qwen4_Vk_Hybrid_Profile,
 	last_vk_error:     vk.Vk_Error,
@@ -1038,7 +1042,7 @@ qwen4_vk_hybrid_init :: proc(
 		return descriptor_err
 	}
 	if built.residency_profile != nil &&
-	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, 1) == .None {
+	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
 		qwen4_vk_hybrid_preload_from_profile(&built)
 	}
 
@@ -1153,7 +1157,10 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		best_score: f32
 		for score, index in profile.scores {
 			layer := index/manager.expert_count
-			if !attempted[layer] && manager.slab_for_expert[index] < 0 && score > best_score {
+			layer_state := &manager.decode_layers[layer]
+			occupied := layer_state.protected_slabs+layer_state.transient_slabs
+			if !attempted[layer] && manager.slab_for_expert[index] < 0 && score > best_score &&
+			   occupied < residency_decode_quota(manager, layer) {
 				best = index
 				best_score = score
 			}
@@ -1173,12 +1180,15 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		attempted[layer] = true
 		slab := manager.used_slabs
 		if qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab) == .None {
-			manager.used_slabs += 1
-			manager.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(expert)}
+			quota := residency_decode_quota(manager, layer)
+			protected_quota := quota-quota/4
+			provisional := manager.decode_layers[layer].protected_slabs >= protected_quota
+			residency_place_expert(manager, slab, layer, expert, u32(provisional))
 			stat := &manager.access[best]
 			stat.last_step = manager.step
 			stat.demoted = false
 			qwen4_vk_hybrid_finish_upload(executor, slab, true)
+			manager.warm_start = true
 			round_filled += 1
 		}
 	}
@@ -1193,7 +1203,7 @@ qwen4_vk_hybrid_save_residency_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 	if profile == nil || executor.profile_path == "" || residency_profile_disk_cache_disabled() {
 		return
 	}
-	residency_profile_record_tokens(profile, executor.counters.tokens)
+	residency_profile_record_tokens(profile, executor.decode_tokens)
 	_, _ = residency_profile_flush(executor.profile_path, profile, &executor.residency)
 }
 
@@ -1379,10 +1389,6 @@ qwen4_vk_hybrid_route_plan :: proc(
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 
 	upload_start := qwen4_vk_hybrid_tick(executor)
-	// A promotion copies 1.8 MiB over PCIe, so decode bounds per-token
-	// promotions to `decode_max_promotions_per_token` (zero when frozen) and
-	// requires victim-score hysteresis when the slab pool is full. Every
-	// non-resident selection falls through to the CPU tier below.
 	decode_cap := executor.decode_max_promotions_per_token
 	if executor.freeze_promotions {
 		decode_cap = 0
@@ -1396,6 +1402,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 		executor.slab_indices[:top_k],
 		decode_cap,
 		executor.promote_hysteresis_margin,
+		executor.residency_phase,
 	)
 	if !plan_ok {
 		return 0, 0, .Unsupported_Weights
@@ -1970,8 +1977,15 @@ qwen4_vk_hybrid_moe_begin :: proc(
 		return moe, qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
 
-	cpu_start := qwen4_vk_hybrid_cpu_tick(executor)
+	measure_cost := executor.residency_phase == .Decode && moe.cpu_count > 0 && executor.residency.total_slabs > 0
+	cpu_start := measure_cost ? time.tick_now() : qwen4_vk_hybrid_cpu_tick(executor)
 	qwen4_vk_hybrid_run_cpu_phase(executor, layer, mixed, moe.cpu_count, scratch, pool) or_return
+	if measure_cost {
+		elapsed := max(time.duration_nanoseconds(time.tick_since(cpu_start)), 0)
+		estimate := &executor.residency.decode_layers[layer].cpu_ns_per_miss
+		sample := f64(elapsed)/f64(moe.cpu_count)
+		estimate^ = estimate^ > 0 ? estimate^+(sample-estimate^)/8 : sample
+	}
 	if moe.cpu_count > 0 || !executor.layers[layer].shared_gpu {
 		qwen4_vk_hybrid_cpu_elapsed(executor, cpu_start, slot.buffer)
 	}
@@ -2083,75 +2097,14 @@ qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwe
 	return .None
 }
 
-// qwen4_vk_hybrid_victim_decayed_hits returns the decaying-LFU hit count of
-// the slab `residency_choose_slab` would evict at `step`. Returns `false` when
-// a free slab is still available (so no eviction is required).
-@(private)
-qwen4_vk_hybrid_victim_decayed_hits :: proc(
-	manager: ^Residency_Manager,
-	step: u64,
-) -> (victim_hits: u64, has_victim: bool) {
-	if manager == nil || manager.total_slabs <= 0 || len(manager.slabs) == 0 {
-		return 0, false
-	}
-	limit := min(manager.used_slabs, len(manager.slabs))
-	if limit < min(manager.total_slabs, len(manager.slabs)) || limit <= 0 {
-		return 0, false
-	}
-	victim := 0
-	victim_score := residency_slab_score(manager, 0, step)
-	for index in 1 ..< limit {
-		score := residency_slab_score(manager, index, step)
-		if score < victim_score {
-			victim = index
-			victim_score = score
-		}
-	}
-	slab := &manager.slabs[victim]
-	if !slab.occupant {
-		return 0, false
-	}
-	expert_index := int(slab.layer)*manager.expert_count+int(slab.expert)
-	if expert_index < 0 || expert_index >= len(manager.access) {
-		return 0, false
-	}
-	stat := &manager.access[expert_index]
-	age := u64(0)
-	if step > stat.last_step {
-		age = step-stat.last_step
-	}
-	return residency_decayed_hits(stat.hits, age), true
-}
-
-// qwen4_vk_hybrid_promotion_beats_victim reports whether a non-resident
-// candidate with `candidate_hits` holds enough advantage over the victim's
-// `victim_hits` to justify an eviction and 1.8 MiB PCIe upload.
-@(private)
-qwen4_vk_hybrid_promotion_beats_victim :: proc(
-	candidate_hits: u64,
-	victim_hits: u64,
-	hysteresis_margin: u32,
-) -> bool {
-	if hysteresis_margin == 0 {
-		return true
-	}
-	ratio_margin := victim_hits >> QWEN4_VK_HYBRID_PROMOTE_HYSTERESIS_RATIO_SHIFT
-	margin := max(u64(hysteresis_margin), ratio_margin)
-	required := saturating_add(victim_hits, margin)
-	return candidate_hits >= required
-}
-
 // qwen4_vk_hybrid_plan_routes applies the residency policy to a preselected route
 // set and resolves the final placement.
 //
-// Every selection is recorded before any placement is read, and a slab is only
-// accepted when it still holds that exact expert. A later promotion in the same
-// route set may evict an earlier selection, and such an evicted selection must
-// run on the CPU: dispatching it would read the newcomer's weights from the slab.
+// A slab is only accepted when it still holds that exact expert after admission.
 // `max_promotions` (when non-negative) tightens the per-step promotion budget
 // for this call, and `hysteresis_margin` (when positive) blocks evictions unless
-// the candidate's hit count beats the victim's decayed score by at least the
-// margin. `slab_indices[i]` is -1 for a CPU route and the live slab index for a
+// the candidate's estimated savings beat the victim's by the required margin.
+// `slab_indices[i]` is -1 for a CPU route and the live slab index for a
 // GPU route. `ok` is false only for a nil manager or a short buffer.
 qwen4_vk_hybrid_plan_routes :: proc(
 	manager: ^Residency_Manager,
@@ -2162,46 +2115,34 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	slab_indices: []int,
 	max_promotions := -1,
 	hysteresis_margin: u32 = 0,
+	phase: Qwen4_Residency_Phase = .Decode,
 ) -> (gpu_count: int, ok: bool) {
 	if manager == nil || len(accesses) < len(experts) || len(slab_indices) < len(experts) {
 		return 0, false
 	}
-	saved_cap := manager.max_promotions_per_step
-	defer manager.max_promotions_per_step = saved_cap
-	effective_cap := saved_cap
-	if max_promotions >= 0 && max_promotions < effective_cap {
-		effective_cap = max_promotions
+	effective_cap := manager.max_promotions_per_step
+	if max_promotions >= 0 {
+		effective_cap = min(effective_cap, max_promotions)
 	}
-	for expert, index in experts {
-		expert_id := int(expert)
-		if residency_slab_for(manager, layer, expert_id) >= 0 {
-			manager.max_promotions_per_step = effective_cap
-			accesses[index] = residency_record_access(manager, layer, expert_id, step)
-			continue
+	if phase == .Decode {
+		for expert, index in experts {
+			accesses[index] = residency_record_decode(
+				manager, layer, int(expert), step, effective_cap, hysteresis_margin, experts,
+			)
 		}
-		promotions_used := manager.promotions_this_step
-		if step != manager.step {
-			promotions_used = 0
+	} else {
+		for expert, index in experts {
+			accesses[index] = residency_prefill_lookup(manager, layer, int(expert), 1)
 		}
-		allow_promote := effective_cap > 0 && promotions_used < effective_cap &&
-			manager.total_slabs > 0 && len(manager.slabs) > 0
-		if allow_promote && hysteresis_margin > 0 &&
-		   layer >= 0 && layer < manager.layer_count &&
-		   expert_id >= 0 && expert_id < manager.expert_count {
-			stat := &manager.access[layer*manager.expert_count+expert_id]
-			next_hits := u64(stat.hits)
-			if stat.hits < max(u32) {
-				next_hits += 1
-			}
-			if next_hits < u64(manager.promote_min_hits) ||
-			   (stat.demoted && step < stat.demote_step+manager.promote_cooldown_steps) {
-				allow_promote = false
-			} else if victim_hits, has_victim := qwen4_vk_hybrid_victim_decayed_hits(manager, step); has_victim {
-				allow_promote = qwen4_vk_hybrid_promotion_beats_victim(next_hits, victim_hits, hysteresis_margin)
+		if phase == .Prefill && layer >= 0 && layer < manager.layer_count {
+			for expert, index in experts {
+				if effective_cap > 0 && int(expert) < manager.expert_count && accesses[index] == .Miss &&
+				   residency_prefill_admit(manager, layer, int(expert), 1, hysteresis_margin) {
+					accesses[index] = .Promoted
+					effective_cap -= 1
+				}
 			}
 		}
-		manager.max_promotions_per_step = allow_promote ? effective_cap : 0
-		accesses[index] = residency_record_access(manager, layer, expert_id, step)
 	}
 	for expert, index in experts {
 		slab := residency_slab_for(manager, layer, int(expert))
@@ -2499,7 +2440,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		moe_start := qwen4_vk_hybrid_tick(executor)
 		defer qwen4_vk_hybrid_moe_drain(executor)
 		moe, moe_err := qwen4_vk_hybrid_moe_begin(
-			executor, layer, u64(pos), state.scratch.mixed, scratch, pool, true, qwen4_router_on_gpu(executor.router_mode),
+			executor, layer, executor.decode_tokens, state.scratch.mixed, scratch, pool, true, qwen4_router_on_gpu(executor.router_mode),
 		)
 		if moe_err != .None {
 			return nil, moe_err
@@ -2603,6 +2544,9 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	}
 	state.pos = pos+1
 	executor.counters.tokens += 1
+	if executor.residency_phase == .Decode {
+		executor.decode_tokens += 1
+	}
 	executor.profile.forwards += 1
 	if !compute_logits || argmax_out != nil {
 		return nil, .None
@@ -2761,7 +2705,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 		if moe_err := qwen4_vk_hybrid_moe_forward(
 			executor,
 			layer,
-			u64(pos),
+			executor.decode_tokens,
 			state.scratch.mixed,
 			state.scratch.layer_out,
 			scratch,
@@ -2782,6 +2726,9 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	}
 	state.pos = pos+1
 	executor.counters.tokens += 1
+	if executor.residency_phase == .Decode {
+		executor.decode_tokens += 1
+	}
 	executor.profile.forwards += 1
 	if !compute_logits {
 		return nil, .None
@@ -2808,6 +2755,12 @@ qwen4_vk_hybrid_forward_tokens :: proc(
 	if len(tokens) == 0 {
 		return nil, .None
 	}
+	if executor == nil {
+		return nil, .Invalid_Argument
+	}
+	previous_phase := executor.residency_phase
+	executor.residency_phase = .Prefill
+	defer executor.residency_phase = previous_phase
 	for token, index in tokens {
 		last := index+1 == len(tokens)
 		result, step_err := qwen4_vk_hybrid_forward_token(
@@ -5058,7 +5011,7 @@ qwen4_vk_hybrid_finish_upload :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab:
 		manager.slab_for_expert[index] = i32(slab)
 		executor.counters.uploads += 1
 	} else {
-		occupant^ = {}
+		residency_clear_slab(manager, slab)
 		for manager.used_slabs > 0 && !manager.slabs[manager.used_slabs-1].occupant {
 			manager.used_slabs -= 1
 		}

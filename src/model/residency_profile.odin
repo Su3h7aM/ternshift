@@ -11,8 +11,9 @@ import "core:time"
 // RESIDENCY_PROFILE_MAGIC opens every profile file.
 RESIDENCY_PROFILE_MAGIC :: "TSRP"
 
-// RESIDENCY_PROFILE_VERSION is the only layout this build reads or writes.
-RESIDENCY_PROFILE_VERSION :: u32(1)
+RESIDENCY_PROFILE_VERSION :: u32(2)
+RESIDENCY_PROFILE_MIXED_HEAT_VERSION :: u32(1)
+RESIDENCY_PROFILE_PRIOR_WEIGHT :: f32(0.5)
 
 // RESIDENCY_PROFILE_HEADER_BYTES is the fixed header: magic, version,
 // fingerprint, layer and expert counts, and the token total. All integers are
@@ -49,7 +50,7 @@ Residency_Profile_Error :: enum u8 {
 	Rename_Failed,
 }
 
-// Residency_Profile is the persisted expert heat: one f32 score per routed
+// Residency_Profile is the persisted decode heat: one f32 score per routed
 // expert, laid out as `scores[layer * expert_count + expert]`.
 //
 // `dirty_tokens` counts tokens recorded since the last successful save. Saves
@@ -213,7 +214,8 @@ residency_profile_load :: proc(
 	if string(data[:4]) != RESIDENCY_PROFILE_MAGIC {
 		return {}, .Bad_Magic
 	}
-	if profile_get_u32(data[4:8]) != RESIDENCY_PROFILE_VERSION {
+	version := profile_get_u32(data[4:8])
+	if version != RESIDENCY_PROFILE_VERSION && version != RESIDENCY_PROFILE_MIXED_HEAT_VERSION {
 		return {}, .Bad_Version
 	}
 	fingerprint := profile_get_u64(data[8:16])
@@ -247,9 +249,13 @@ residency_profile_load :: proc(
 			residency_profile_destroy(&profile, loc)
 			return {}, .Invalid_Score
 		}
-		profile.scores[index] = value
+		if version == RESIDENCY_PROFILE_VERSION {
+			profile.scores[index] = value
+		}
 	}
-	profile.total_tokens = total_tokens
+	if version == RESIDENCY_PROFILE_VERSION {
+		profile.total_tokens = total_tokens
+	}
 	return profile, .None
 }
 
@@ -323,7 +329,7 @@ residency_profile_export_table :: proc(table: ^Residency_Manager, out_scores: []
 		return .Invalid_Argument
 	}
 	for stat, index in table.access {
-		out_scores[index] = f32(stat.hits)
+		out_scores[index] = f32(residency_decode_hits(stat, table.step))
 	}
 	return .None
 }
@@ -367,6 +373,7 @@ residency_profile_seed_table :: proc(table: ^Residency_Manager, scores: []f32, b
 	for &stat, index in table.access {
 		blended := f32(stat.hits) * (1 - weight) + scores[index] * weight
 		stat.hits = profile_hits_from_f32(blended)
+		stat.decay_epoch = table.step / RESIDENCY_DECAY_INTERVAL
 	}
 	return .None
 }
@@ -452,7 +459,8 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 		best_score: f32 = 0
 		for value, index in scores {
 			layer := index / manager.expert_count
-			if filled_layers[layer] || value <= best_score || manager.slab_for_expert[index] >= 0 {
+			if filled_layers[layer] || value <= best_score || manager.slab_for_expert[index] >= 0 ||
+			   manager.decode_layers[layer].protected_slabs >= residency_decode_quota(manager, layer) {
 				continue
 			}
 			best = index
@@ -474,9 +482,7 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 		layer := best / manager.expert_count
 		expert := best % manager.expert_count
 		slab_index := manager.used_slabs
-		manager.used_slabs += 1
-		manager.slab_for_expert[best] = i32(slab_index)
-		manager.slabs[slab_index] = Expert_Slab {occupant = true, layer = i32(layer), expert = i32(expert)}
+		residency_place_expert(manager, slab_index, layer, expert)
 		stat := &manager.access[best]
 		if hits := profile_hits_from_f32(best_score); hits > stat.hits {
 			stat.hits = hits

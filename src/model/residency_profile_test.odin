@@ -154,7 +154,7 @@ residency_profile_load_rejects_bad_files :: proc(t: ^testing.T) {
 	profile_test_expect_load_error(t, dir, "bad-magic", bad_magic, fp, 2, 4, .Bad_Magic)
 
 	bad_version := slice.clone(good, context.temp_allocator)
-	bad_version[4] = 2
+	bad_version[4] = u8(RESIDENCY_PROFILE_VERSION+1)
 	profile_test_expect_load_error(t, dir, "bad-version", bad_version, fp, 2, 4, .Bad_Version)
 
 	nan_score := slice.clone(good, context.temp_allocator)
@@ -172,6 +172,47 @@ residency_profile_load_rejects_bad_files :: proc(t: ^testing.T) {
 	negative_score[34] = u8(negative_bits >> 16)
 	negative_score[35] = u8(negative_bits >> 24)
 	profile_test_expect_load_error(t, dir, "negative-score", negative_score, fp, 2, 4, .Invalid_Score)
+}
+
+@(test)
+residency_profile_migrates_mixed_heat_on_decode_save :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "mixed-heat")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/profile.tsprof", dir)
+	legacy := profile_test_fixture(t, path)
+	legacy[4] = u8(RESIDENCY_PROFILE_MIXED_HEAT_VERSION)
+	profile_test_write_bytes(t, path, legacy)
+
+	profile, load_err := residency_profile_load(path, 0xabcd, 2, 4)
+	defer residency_profile_destroy(&profile)
+	if !testing.expect_value(t, load_err, Residency_Profile_Error.None) {
+		return
+	}
+	testing.expect_value(t, profile.total_tokens, u64(0))
+	for score in profile.scores {
+		testing.expect_value(t, score, f32(0))
+	}
+
+	manager: Residency_Manager
+	layout := Residency_Layout{expert_slab_bytes = 1 << 20, vram_budget_bytes = RESIDENCY_HEADROOM_BYTES}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 2, 4), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	residency_record_decode(&manager, 1, 3, 0, 0, 3, nil)
+	residency_profile_record_tokens(&profile, 1)
+	wrote, save_err := residency_profile_flush(path, &profile, &manager)
+	testing.expect(t, wrote && save_err == .None)
+	saved, read_err := os.read_entire_file(path, context.temp_allocator)
+	if testing.expect(t, read_err == nil && len(saved) >= 8) {
+		testing.expect_value(t, saved[4], u8(RESIDENCY_PROFILE_VERSION))
+	}
+	updated, update_err := residency_profile_load(path, 0xabcd, 2, 4)
+	defer residency_profile_destroy(&updated)
+	if testing.expect_value(t, update_err, Residency_Profile_Error.None) {
+		testing.expect_value(t, updated.total_tokens, u64(1))
+		testing.expect_value(t, updated.scores[7], f32(1))
+	}
 }
 
 @(test)
@@ -346,16 +387,50 @@ residency_preload_warms_every_round_until_the_pool_is_full :: proc(t: ^testing.T
 		scores[index] = f32(index + 1)
 	}
 	filled := residency_preload_into_manager(&manager, scores)
-	// One per-layer quota only fills two slabs; the quota is per round, so the
-	// preload keeps placing experts until the pool is full.
 	testing.expect_value(t, filled, 5)
 	testing.expect_value(t, manager.used_slabs, 5)
 	testing.expect(t, residency_slab_for(&manager, 1, 3) >= 0, "layer1 expert3 takes round 1")
 	testing.expect(t, residency_slab_for(&manager, 0, 3) >= 0, "layer0 expert3 takes round 1")
 	testing.expect(t, residency_slab_for(&manager, 1, 2) >= 0, "layer1 expert2 takes round 2")
 	testing.expect(t, residency_slab_for(&manager, 0, 2) >= 0, "layer0 expert2 takes round 2")
-	testing.expect(t, residency_slab_for(&manager, 1, 1) >= 0, "layer1 expert1 takes round 3")
+	testing.expect(t, residency_slab_for(&manager, 0, 1) >= 0, "layer0 takes the remainder")
+	testing.expect_value(t, residency_slab_for(&manager, 1, 1), -1)
+}
+
+@(test)
+residency_decode_adopts_prefill_slabs_within_layer_quota :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1024,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+2048,
+	}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 2, 3), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 2
+	testing.expect(t, residency_prefill_admit(&manager, 0, 0, 10, 3))
+	testing.expect(t, residency_prefill_admit(&manager, 0, 1, 10, 3))
+	testing.expect_value(t, manager.access[0].hits, u32(0))
+
+	experts := [2]u32{0, 1}
+	for step in u64(0) ..< u64(2) {
+		for expert in experts {
+			access := residency_record_decode(&manager, 0, int(expert), step, 1, 3, experts[:])
+			testing.expect_value(t, access, Residency_Access.Hit)
+		}
+	}
+	testing.expect_value(t, manager.decode_layers[0].protected_slabs, 1)
+	testing.expect_value(t, manager.promotions, u64(2))
+	testing.expect_value(t, manager.evictions, u64(0))
+
+	selected := [1]u32{2}
+	testing.expect_value(t, residency_record_decode(&manager, 1, 2, 2, 1, 3, selected[:]), Residency_Access.Miss)
+	testing.expect_value(t, residency_record_decode(&manager, 1, 2, 3, 1, 3, selected[:]), Residency_Access.Promoted)
+	testing.expect(t, residency_slab_for(&manager, 0, 0) >= 0)
+	testing.expect(t, residency_slab_for(&manager, 1, 2) >= 0)
 	testing.expect_value(t, residency_slab_for(&manager, 0, 1), -1)
+	testing.expect(t, !residency_prefill_admit(&manager, 0, 1, 1000, 3))
 }
 
 @(test)

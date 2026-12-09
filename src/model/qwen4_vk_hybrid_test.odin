@@ -903,7 +903,7 @@ test_qwen4_vk_hybrid_plan_keeps_only_live_slabs :: proc(t: ^testing.T) {
 	residency_manager_destroy(&manager)
 
 	// Two slabs must accept two distinct experts whose occupants still match.
-	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 2, 4), "two-slab manager must build") {
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 1, 4), "two-slab manager must build") {
 		return
 	}
 	defer residency_manager_destroy(&manager)
@@ -957,23 +957,26 @@ test_qwen4_vk_hybrid_plan_drops_expert_evicted_mid_route :: proc(t: ^testing.T) 
 }
 
 @(test)
-test_qwen4_vk_hybrid_promotion_beats_victim_math :: proc(t: ^testing.T) {
-	// Margin 0 disables victim-score hysteresis.
-	testing.expect(t, qwen4_vk_hybrid_promotion_beats_victim(1, 100, 0), "zero margin must allow promotion")
-	// Low victim hits: additive margin (3) dominates 25% ratio.
-	testing.expect(t, !qwen4_vk_hybrid_promotion_beats_victim(6, 4, 3), "6 must not beat victim 4 with margin 3")
-	testing.expect(t, qwen4_vk_hybrid_promotion_beats_victim(7, 4, 3), "7 must beat victim 4 with margin 3")
-	// High victim hits: 25% ratio (40 >> 2 = 10) dominates additive margin (3).
-	testing.expect(t, !qwen4_vk_hybrid_promotion_beats_victim(49, 40, 3), "49 must not beat victim 40 (+25% = 50)")
-	testing.expect(t, qwen4_vk_hybrid_promotion_beats_victim(50, 40, 3), "50 must beat victim 40 (+25% = 50)")
-	// Saturating arithmetic near max(u64) must not wrap.
-	testing.expect(t, !qwen4_vk_hybrid_promotion_beats_victim(10, max(u64)-1, 3), "saturated threshold must reject")
+test_qwen4_vk_hybrid_promotion_uses_cpu_cost_in_shared_pool :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 1, 2, 2)) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	scores := [4]f32{40, 0, 23, 0}
+	testing.expect_value(t, residency_profile_seed_table(&manager, scores[:], 1), Residency_Profile_Error.None)
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 1)
+	manager.decode_layers[0].cpu_ns_per_miss = 20_000
+	manager.decode_layers[1].cpu_ns_per_miss = 40_000
+	expert := [1]u32{0}
+	testing.expect_value(t, residency_record_decode(&manager, 1, 0, 1, 1, 3, expert[:]), Residency_Access.Miss)
+	testing.expect_value(t, residency_record_decode(&manager, 1, 0, 2, 1, 3, expert[:]), Residency_Access.Promoted)
 }
 
 @(test)
 test_qwen4_vk_hybrid_promotion_hysteresis_blocks_cold_eviction :: proc(t: ^testing.T) {
 	manager: Residency_Manager
-	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 2, 8), "manager must build") {
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 3, 8), "manager must build") {
 		return
 	}
 	defer residency_manager_destroy(&manager)
@@ -982,7 +985,7 @@ test_qwen4_vk_hybrid_promotion_hysteresis_blocks_cold_eviction :: proc(t: ^testi
 
 	// Seed a warm profile where layer 0 expert 0 (hits=20) and layer 1 expert 0
 	// (hits=12) fill both slabs, while non-resident expert 1 has hits=4 (>= min_hits).
-	scores := make([]f32, 16, context.temp_allocator)
+	scores := make([]f32, 24, context.temp_allocator)
 	scores[0] = 20
 	scores[8] = 12
 	scores[1] = 4
@@ -1037,6 +1040,7 @@ test_qwen4_vk_hybrid_promotion_hysteresis_decays_stale_victims :: proc(t: ^testi
 	scores := [4]f32{16, 5, 0, 0}
 	testing.expect(t, residency_profile_seed_table(&manager, scores[:], 1) == .None, "seed must succeed")
 	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 1)
+	manager.access[1].hits = 20
 
 	// After 2 decay intervals (step 128), expert 0's decayed hits drop from 16 to 4.
 	// With margin 3, required threshold is 4 + 3 = 7.
