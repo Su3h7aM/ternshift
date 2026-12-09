@@ -322,22 +322,32 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 	want_logits := make([]f32, vocab)
 	defer delete(want_logits)
 	copy(want_logits, seq_last)
+	want_next := make([]f32, vocab)
+	defer delete(want_next)
+	next_logits, next_err := qwen4_vk_hybrid_forward_token(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 7, len(prompt),
+	)
+	if !testing.expect_value(t, next_err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	copy(want_next, next_logits)
 	batch_all_logits := make([]f32, len(prompt)*vocab)
 	defer delete(batch_all_logits)
 	qwen4_state_reset(&fx.state)
-	if _, first_err := qwen4_vk_hybrid_forward_batch(
-		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:4], 0, false,
-		all_logits = batch_all_logits[:4*vocab],
-	); !testing.expectf(t, first_err == .None, "chunk 1: %s", qwen4_vk_hybrid_error_string(first_err)) {
-		return
-	}
-	got_logits, second_err := qwen4_vk_hybrid_forward_batch(
-		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[4:], 4, true,
-		all_logits = batch_all_logits[4*vocab:],
+	buffer := executor.batch.submit.buffer
+	fence := executor.batch.submit.fence
+	recordings := executor.batch.submit.reuse_count
+	got_logits, prefill_err := qwen4_vk_hybrid_forward_batch(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0,
+		all_logits = batch_all_logits, max_chunk_tokens = 4,
 	)
-	if !testing.expectf(t, second_err == .None, "chunk 2: %s", qwen4_vk_hybrid_error_string(second_err)) {
+	if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
 		return
 	}
+	testing.expect_value(t, executor.batch.submit.buffer, buffer)
+	testing.expect_value(t, executor.batch.submit.fence, fence)
+	testing.expect_value(t, executor.batch.submit.reuse_count-recordings, u64(2*(2*cfg.trunk_block_count+1)))
+	testing.expect_value(t, qwen4_vk_hybrid_batch_max_diff(got_logits, batch_all_logits[(len(prompt)-1)*vocab:]), 0)
 	for index in 0 ..< len(prompt) {
 		row_check := qwen4_check_logits(
 			batch_all_logits[index*vocab:][:vocab],
@@ -349,6 +359,14 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 	testing.expectf(t, check.cosine >= 0.9999, "chunked prefill cosine %.9f", check.cosine)
 	testing.expect_value(t, check.argmax, check.want_argmax)
 	testing.expect_value(t, fx.state.pos, 8)
+	got_next, decode_err := qwen4_vk_hybrid_forward_token(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 7, len(prompt),
+	)
+	if testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+		followup := qwen4_check_logits(got_next, want_next)
+		testing.expectf(t, followup.cosine >= 0.9999, "decode after prefill cosine %.9f", followup.cosine)
+		testing.expect_value(t, followup.argmax, followup.want_argmax)
+	}
 }
 
 // test_qwen4_vk_hybrid_batch_prefill_promotes_resident checks that a prefill

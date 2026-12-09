@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import "core:slice"
 import cpu "../cpu"
 import tensor "../tensor"
 
@@ -29,6 +30,7 @@ Qwen4_Ple_Batch_Scratch :: struct {
 	max_tokens:      int,
 	pairs:           []Qwen4_Ple_Batch_Pair,
 	unique_rows:     []i32,
+	group_starts:    []int,
 	unique_resident: []bool,
 	miss_rows:       []i32,
 }
@@ -67,6 +69,11 @@ qwen4_ple_batch_init :: proc(
 		return .Out_Of_Memory
 	}
 	built.unique_rows = unique
+	group_starts, group_err := make([]int, max_tokens, allocator, loc)
+	if group_err != nil {
+		return .Out_Of_Memory
+	}
+	built.group_starts = group_starts
 	resident, resident_err := make([]bool, max_tokens, allocator, loc)
 	if resident_err != nil {
 		return .Out_Of_Memory
@@ -91,6 +98,7 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 	allocator := scratch.allocator
 	delete(scratch.pairs, allocator, loc)
 	delete(scratch.unique_rows, allocator, loc)
+	delete(scratch.group_starts, allocator, loc)
 	delete(scratch.unique_resident, allocator, loc)
 	delete(scratch.miss_rows, allocator, loc)
 	scratch^ = {}
@@ -114,7 +122,7 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 // the cold shard monotonically instead of jumping with token order. Each
 // row's embedding is copied into `out_embeddings` the moment it is resolved,
 // so when the unique rows outnumber the cache slots the already-served rows
-// may be evicted freely: the load proceeds in cache-sized ascending passes
+// may be evicted freely: the load proceeds in ascending order
 // with no re-reads and no thrashing, and every element still gets its exact
 // embedding. On success `unique_rows` is the number of distinct rows in the
 // batch, `cache_hits` the number of those distinct rows already resident when
@@ -136,6 +144,7 @@ qwen4_ple_batch_fetch :: proc(
 	ple_dim := cache.table.cols
 	if len(tokens) > scratch.max_tokens || len(scratch.pairs) < len(tokens) ||
 	   len(scratch.unique_rows) < len(tokens) || len(scratch.unique_resident) < len(tokens) ||
+	   len(scratch.group_starts) < len(tokens) ||
 	   len(scratch.miss_rows) < len(tokens) {
 		return 0, 0, 0, false
 	}
@@ -156,47 +165,26 @@ qwen4_ple_batch_fetch :: proc(
 	}
 
 	count := len(tokens)
+	pairs := scratch.pairs[:count]
 	for token, index in tokens {
-		scratch.pairs[index] = Qwen4_Ple_Batch_Pair{row_id = int(token), token_idx = index}
-		scratch.unique_rows[index] = token
+		pairs[index] = {row_id = int(token), token_idx = index}
 	}
-	qwen4_ple_batch_sort_i32(scratch.unique_rows[:count])
-	unique := 0
-	for index in 0 ..< count {
-		row := scratch.unique_rows[index]
-		if unique == 0 || scratch.unique_rows[unique - 1] != row {
-			scratch.unique_rows[unique] = row
-			unique += 1
+	slice.sort_by(pairs, proc(left, right: Qwen4_Ple_Batch_Pair) -> bool {
+		return left.row_id < right.row_id
+	})
+	for pair, index in pairs {
+		if index == 0 || pairs[index-1].row_id != pair.row_id {
+			scratch.unique_rows[unique_rows] = i32(pair.row_id)
+			scratch.group_starts[unique_rows] = index
+			scratch.unique_resident[unique_rows] = qwen4_ple_batch_cache_resident(cache, pair.row_id)
+			unique_rows += 1
 		}
-	}
-	unique_rows = unique
-	for index in 0 ..< unique {
-		scratch.unique_resident[index] = qwen4_ple_batch_cache_resident(cache, int(scratch.unique_rows[index]))
 	}
 
-	// Serve the resident rows first. Looking a row up through the cache counts
-	// the hit and touches its LRU links exactly like a per-token lookup would.
-	for index in 0 ..< unique {
-		if !scratch.unique_resident[index] {
-			continue
-		}
-		row := int(scratch.unique_rows[index])
-		data, hit_ok := ple_cold_cache_row(cache, row)
-		if !hit_ok {
-			return unique_rows, cache_hits, disk_reads, false
-		}
-		qwen4_ple_batch_write_row(scratch, count, row, data, out_embeddings, ple_dim)
-		cache_hits += 1
-	}
-
-	// Load each unique miss once, in ascending passes of at most one cacheful
-	// of rows. Writes land in `out_embeddings` immediately, so a pass may evict
-	// anything (resident rows included) without losing resolved embeddings.
-	pass_rows := len(cache.slots)
-	for pass_start := 0; pass_start < unique; pass_start += pass_rows {
-		pass_end := min(pass_start + pass_rows, unique)
-		for index in pass_start ..< pass_end {
-			if scratch.unique_resident[index] {
+	residency_order := [2]bool{true, false}
+	for resident in residency_order {
+		for index in 0 ..< unique_rows {
+			if scratch.unique_resident[index] != resident {
 				continue
 			}
 			row := int(scratch.unique_rows[index])
@@ -204,9 +192,17 @@ qwen4_ple_batch_fetch :: proc(
 			if !load_ok {
 				return unique_rows, cache_hits, disk_reads, false
 			}
-			qwen4_ple_batch_write_row(scratch, count, row, data, out_embeddings, ple_dim)
-			scratch.miss_rows[disk_reads] = i32(row)
-			disk_reads += 1
+			group_end := count
+			if index+1 < unique_rows {
+				group_end = scratch.group_starts[index+1]
+			}
+			qwen4_ple_batch_write_row(pairs[scratch.group_starts[index]:group_end], data, out_embeddings, ple_dim)
+			if resident {
+				cache_hits += 1
+			} else {
+				scratch.miss_rows[disk_reads] = i32(row)
+				disk_reads += 1
+			}
 		}
 	}
 	return unique_rows, cache_hits, disk_reads, true
@@ -240,36 +236,17 @@ qwen4_ple_batch_cache_resident :: proc(cache: ^PLE_Cold_Cache, row: int) -> bool
 // so a later eviction cannot change what was copied out.
 @(private)
 qwen4_ple_batch_write_row :: proc(
-	scratch: ^Qwen4_Ple_Batch_Scratch,
-	count: int,
-	row_id: int,
+	pairs: []Qwen4_Ple_Batch_Pair,
 	row_data: []u8,
 	out_embeddings: []f32,
 	ple_dim: int,
 ) {
-	dummy := [1]u32{0}
-	for index in 0 ..< count {
-		pair := &scratch.pairs[index]
-		if pair.row_id != row_id {
-			continue
-		}
+	first := pairs[0].token_idx * ple_dim
+	embedding := out_embeddings[first:first + ple_dim]
+	row := [1]u32{0}
+	cpu.qwen4_ple_embed_rows_iq4_nl(embedding, row_data, row[:], 1, ple_dim)
+	for pair in pairs[1:] {
 		base := pair.token_idx * ple_dim
-		cpu.qwen4_ple_embed_rows_iq4_nl(out_embeddings[base:base + ple_dim], row_data, dummy[:], 1, ple_dim)
-	}
-}
-
-// qwen4_ple_batch_sort_i32 sorts `values` in place by insertion. Batches are
-// at most a few hundred rows, so the quadratic sort costs less than the disk
-// reads it saves and, unlike a generic sort helper, cannot allocate.
-@(private)
-qwen4_ple_batch_sort_i32 :: proc(values: []i32) {
-	for index in 1 ..< len(values) {
-		value := values[index]
-		cursor := index
-		for cursor > 0 && values[cursor - 1] > value {
-			values[cursor] = values[cursor - 1]
-			cursor -= 1
-		}
-		values[cursor] = value
+		copy(out_embeddings[base:base + ple_dim], embedding)
 	}
 }

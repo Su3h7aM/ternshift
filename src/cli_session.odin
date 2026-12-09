@@ -637,14 +637,10 @@ session_profile_name :: proc(session: ^Session) -> string {
 // session_prefill_chunk is the deepest prompt batch one submission may carry.
 // The CPU runs the full PREFILL_CHUNK; a balanced Vulkan run slices it so a
 // non-preemptible dispatch keeps the GPU free for the compositor. Performance
-// submits the full batch, which is what benchmarks measure. The Qwen4 hybrid
-// driver steps one token per submission whatever the chunk is, and the chunk
-// stays whole so a prompt pays one output projection instead of one per token.
+// submits the full batch, which is what benchmarks measure.
 session_prefill_chunk :: proc(session: ^Session) -> int {
-	if _, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
-		if session.gpu_submit_tokens > 0 {
-			return min(session.gpu_submit_tokens, PREFILL_CHUNK)
-		}
+	if session_on_gpu(session) && session.gpu_submit_tokens > 0 {
+		return min(session.gpu_submit_tokens, PREFILL_CHUNK)
 	}
 	return PREFILL_CHUNK
 }
@@ -706,6 +702,21 @@ session_forward_tokens :: proc(
 			compute_last_logits,
 		)
 	case ^Qwen4_Vk_Engine:
+		if len(tokens) > 1 {
+			logits, err := model.qwen4_vk_hybrid_forward_batch(
+				&session.qwen4,
+				&engine.state,
+				&engine.scratch,
+				&engine.pool,
+				&engine.exec,
+				tokens,
+				start_pos,
+				compute_logits = compute_last_logits,
+				max_chunk_tokens = session_prefill_chunk(session),
+			)
+			qwen4_vk_check(err, "prefill")
+			return logits
+		}
 		logits, err := model.qwen4_vk_hybrid_forward_tokens(
 			&session.qwen4,
 			&engine.state,
@@ -1208,8 +1219,6 @@ qwen4_sessions_label_their_backend_and_vocabulary :: proc(t: ^testing.T) {
 	testing.expect_value(t, session_device_name(&session), "vk")
 	testing.expect(t, session_on_gpu(&session))
 	testing.expect_value(t, session_vocab_size(&session), 248_320)
-	// The hybrid driver steps one token per submission, so prefill is never
-	// sliced below the chunk and a prompt pays one output projection.
 	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
 
 	cpu := new(Qwen4_Cpu_Engine)

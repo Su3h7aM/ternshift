@@ -1,6 +1,7 @@
 package main
 
 import "core:testing"
+import "model"
 
 // A Balanced run asks for a low GPU queue priority in the resource profile; the
 // Qwen4 Vulkan path must carry that flag into the executor options instead of
@@ -41,4 +42,19 @@ qwen4_vk_exec_options_leave_residency_to_the_caller :: proc(t: ^testing.T) {
 	testing.expect(t, !options.freeze_promotions)
 	testing.expect_value(t, options.reserved_vram_bytes, u64(0))
 	testing.expect_value(t, options.slab_limit, 0)
+}
+@(test)
+qwen4_vk_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
+	engine := new(Qwen4_Vk_Engine)
+	defer free(engine)
+	session := Session{
+		engine = engine,
+		exec_profile = .Balanced,
+		gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS,
+	}
+	testing.expect_value(t, session_prefill_chunk(&session), model.BALANCED_GPU_SUBMIT_TOKENS)
+
+	session.exec_profile = .Performance
+	session.gpu_submit_tokens = 0
+	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
 }
