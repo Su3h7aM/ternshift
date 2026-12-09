@@ -10,6 +10,16 @@ import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
 
+@(test)
+test_qwen4_mtp_vk_reservation_requires_supported_geometry :: proc(t: ^testing.T) {
+	cfg: Qwen4_Config
+	bytes, err := qwen4_mtp_vk_shared_reserve_bytes(&cfg, 1024)
+	testing.expect_value(t, err, Qwen4_Mtp_Vk_Error.Unsupported_Weights)
+	testing.expect_value(t, bytes, u64(0))
+	_, err = qwen4_mtp_vk_shared_reserve_bytes(&cfg, 0)
+	testing.expect_value(t, err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
+}
+
 // Real-model tests load the observed Qwen4 GGUF. Each one returns without
 // failing when the file is absent, so the suite runs on machines without the
 // model. Parity thresholds follow the MTP Vulkan contract.

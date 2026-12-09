@@ -75,3 +75,22 @@ For greedy decoding, accept a draft token exactly when it equals `argmax(p_i)`; 
 For a one-token decode, count only weights that participate: all non-expert block tensors, shared-expert weights, and the selected 8/256 routed-expert slices. Applying that same rule to blocks 0–39 yields **2,619,511,296 bytes (2,498.16 MiB, 2.44 GiB)** of active trunk block weights per token. Block 40 yields **57,539,584 bytes (54.87 MiB)** per MTP draft token. The ratio is **2.20%** of one trunk token's active block-weight bytes. If measuring all weights resident rather than active expert slices, block 40 is 566.4 MiB versus 19.88 GiB for the 40 trunk blocks (2.78%).
 
 These are weight-byte estimates, not measured bandwidth or latency. A batched target verification of K draft positions reads the same trunk weight matrices over K token rows, so its matrix-weight traffic is approximately one trunk model's active weights while arithmetic scales with K; actual device traffic depends on batching, cache residency, quantized kernels, and routing. The comparison excludes global token embeddings/output weights and all runtime cache/activation memory on both sides.
+
+## Opt-in decode and GPU validation
+
+`ternshift run --mtp` enables the adaptive MTP drafter for greedy Qwen4 on Vulkan. It needs a supported MTP block and a Q6_K head shared with the GPU trunk. The CLI reserves space for the draft block and caches before sizing the expert slabs. `--mtp=off` selects plain greedy decode. The flag defaults to off.
+
+Run the decode matrix on the integrated build under the GPU lock. Record the build flags, execution profile, GPU state and both GGUF shards' page residency (`fincore`) before each run. The test uses the Balanced queue budget and aborts on a two-second fence timeout. Stop on zero active clocks, a ring timeout, an SMU error, or `failed ret is 65535` in the kernel log.
+
+```sh
+mise run shaders
+mise exec -- odin test src/model -o:speed -microarch:native \
+  -keep-executable -out:build/qwen4-spec-matrix \
+  -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
+  -define:ODIN_TEST_RANDOM_SEED=18 \
+  -define:ODIN_TEST_NAMES=model.test_qwen4_spec_decode_matrix
+TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=1024 build/qwen4-spec-matrix
+TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=8192 build/qwen4-spec-matrix
+```
+
+For each code, prose and chat prompt, compare the 64-token wall-clock rate and exact token hash of n-gram K=4, gated MTP K=1–3, and ungated MTP K=1 with plain device greedy. The matrix restores the same prefill state and freezes expert promotions across variants. Record acceptance, paused steps, the actual VRAM delta and the equivalent number of expert slabs. If a candidate diverges, report the first differing token and inspect the verify-versus-decode FP16 top-logit margin. Exact hashes and a net speedup with the candidate's actual expert slab budget are required before changing the default. Smoke-test `run --mtp --metrics` against `run --mtp=off --metrics` on the same prompt, including ChatML turn termination.

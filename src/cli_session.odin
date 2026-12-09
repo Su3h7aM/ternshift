@@ -201,6 +201,7 @@ open_session :: proc(
 	vk_profile: bool,
 	score_batch: int = 0,
 	cache_before_load: ^Maybe(u64) = nil,
+	qwen4_mtp: bool = false,
 ) -> (
 	session: ^Session,
 	ok: bool,
@@ -249,6 +250,10 @@ open_session :: proc(
 		return session, false
 	}
 	session.arch = arch
+	if qwen4_mtp && arch != .Qwen4 {
+		fmt.eprintfln("ternshift: --mtp requires a Qwen4 model")
+		return session, false
+	}
 
 	switch arch {
 	case .Lfm3:
@@ -284,6 +289,19 @@ open_session :: proc(
 		session.qwen4 = weights
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
 		session.ctx = positions
+		mtp_reserve: u64
+		if qwen4_mtp {
+			if weights.output.dtype != .Q6_K {
+				fmt.eprintfln("ternshift: --mtp requires a Q6_K output head shared with the Vulkan trunk")
+				return session, false
+			}
+			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&session.qwen4.cfg, positions)
+			if reserve_err != .None {
+				fmt.eprintfln("ternshift: --mtp cannot size the drafter: %s", model.qwen4_mtp_vk_error_string(reserve_err))
+				return session, false
+			}
+			mtp_reserve = reserve
+		}
 
 		if device == .Cpu {
 			if failure := open_qwen4_cpu_engine(session, positions, resources.threads); failure != "" {
@@ -297,9 +315,10 @@ open_session :: proc(
 			qwen4_vk_vram_budget_for(resources),
 			vk_profile,
 			resources.gpu.low_priority,
+			mtp_reserve,
 		); failure != "" {
-			if device == .Vk {
-				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", failure)
+			if device == .Vk || qwen4_mtp {
+				fmt.eprintfln("ternshift: %s needs a Vulkan compute device: %s", "--mtp" if qwen4_mtp else "--device vk", failure)
 				return session, false
 			}
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU for Qwen4", failure)
@@ -542,6 +561,7 @@ open_qwen4_vk_engine :: proc(
 	vram_budget_bytes: u64,
 	profile: bool,
 	low_priority: bool,
+	mtp_reserve: u64,
 ) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Vk_Engine)
 	if allocation_err != nil {
@@ -570,6 +590,7 @@ open_qwen4_vk_engine :: proc(
 	engine.profile_path = prof_path
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
 	options.max_seq = state.max_seq
+	options.reserved_vram_bytes = mtp_reserve
 	options.on_submit_timeout = fail_gpu_watchdog
 	options.residency_profile = prof_loaded ? &engine.profile : nil
 	options.profile_path = prof_path

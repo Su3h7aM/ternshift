@@ -87,6 +87,24 @@ QWEN4_MTP_VK_WEIGHT_TAIL_BYTES :: 16
 @(private)
 QWEN4_MTP_VK_STAGING_CHUNK_BYTES :: u64(64 << 20)
 
+// qwen4_mtp_vk_shared_reserve_bytes reserves space for the Qwen4-35B
+// drafter alongside an executor that already holds the Q6_K output head.
+// The fixed allowance covers the dense block, scratch, and upload staging.
+qwen4_mtp_vk_shared_reserve_bytes :: proc(
+	cfg: ^Qwen4_Config,
+	max_seq: int,
+) -> (bytes: u64, err: Qwen4_Mtp_Vk_Error) {
+	FIXED_BYTES :: QWEN4_MTP_VK_STAGING_CHUNK_BYTES + u64(64 << 20)
+	if cfg == nil || max_seq <= 0 {
+		return 0, .Invalid_Argument
+	}
+	dims := qwen4_mtp_vk_dims(cfg) or_return
+	cache_words := u64(max_seq)*(2*u64(dims.kv_dim) + u64(dims.idx_dim)) +
+		u64(max(1, max_seq/dims.kpool))*(u64(dims.idx_dim) + 1) +
+		u64(qwen4_vk_qsa_list_words(max_seq, dims.kpool))
+	return FIXED_BYTES + cache_words*size_of(f32), .None
+}
+
 @(private)
 QWEN4_MTP_VK_DUMMY_BYTES :: u64(256)
 
@@ -478,7 +496,7 @@ qwen4_mtp_vk_init :: proc(
 		return .Invalid_Argument
 	}
 	state^ = {}
-	dims, dims_err := qwen4_mtp_vk_dims(weights)
+	dims, dims_err := qwen4_mtp_vk_dims(&weights.cfg)
 	if dims_err != .None {
 		return dims_err
 	}
@@ -1098,11 +1116,9 @@ qwen4_mtp_vk_qsa_params :: proc(state: ^Qwen4_Mtp_Vk_State, pos: int) -> Qwen4_M
 	}
 }
 
-// qwen4_mtp_vk_dims reads the geometry from the block-40 config and checks every
-// tensor shape the GPU path indexes, so a mismatched file fails at init.
+// qwen4_mtp_vk_dims validates the configuration used by the GPU drafter.
 @(private)
-qwen4_mtp_vk_dims :: proc(weights: ^Qwen4_Mtp_Weights) -> (dims: Qwen4_Mtp_Vk_Dims, err: Qwen4_Mtp_Vk_Error) {
-	cfg := weights.cfg
+qwen4_mtp_vk_dims :: proc(cfg: ^Qwen4_Config) -> (dims: Qwen4_Mtp_Vk_Dims, err: Qwen4_Mtp_Vk_Error) {
 	dims = Qwen4_Mtp_Vk_Dims{
 		width         = cfg.embedding_length,
 		streams       = cfg.hc_count,
