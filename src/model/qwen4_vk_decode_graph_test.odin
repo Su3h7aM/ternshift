@@ -6,6 +6,42 @@ import "core:testing"
 import vk "../vk"
 
 @(test)
+test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
+	weights := Qwen4_Weights{cfg = {expert_used_count = 1}}
+	layers: [3]Qwen4_Vk_Decode_Layer
+	readbacks := [3][5]u32{{1, 1, 0, 0, 0}, {1, 1, 0, 0, 0}, {0, 1, 0, 0, 0}}
+	accesses: [1]Residency_Access
+	slabs: [1]int
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights,
+		decode_graph = {layers = layers[:], route_readback = {mapped = &readbacks[0][0]}},
+		decode_tokens = 1,
+		decode_max_promotions_per_token = 1,
+		accesses = accesses[:],
+		slab_indices = slabs[:],
+	}
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 3, 3, 2)) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	executor.residency.promote_min_hits = 1
+	residency_place_expert(&executor.residency, 0, 2, 0)
+
+	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor), 1)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 1, 0), 1)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+	testing.expect_value(t, executor.residency.promotions, u64(1))
+	testing.expect_value(t, executor.counters.gpu_experts, u64(1))
+	testing.expect_value(t, executor.counters.cpu_experts, u64(2))
+	testing.expect_value(t, executor.counters.last_gpu_experts, 1)
+	testing.expect_value(t, executor.counters.last_cpu_experts, 0)
+
+	executor.decode_tokens = 2
+	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor), 2)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), 2)
+}
+
+@(test)
 test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {

@@ -96,6 +96,7 @@ usage:
       [--threads N] [--device auto] [--profile performance]
       [--accuracy exact|fast] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
+      [--file <corpus.txt>]
       [--device auto] [--profile performance] [--accuracy exact|fast]
       [--profile-vk] [--metrics] [--metrics-json <path>] [--metrics-window 1000]
   ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
