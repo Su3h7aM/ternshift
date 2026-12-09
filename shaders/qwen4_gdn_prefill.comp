@@ -1,0 +1,362 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Qwen4 Gated DeltaNet prefill over `n_tokens` (any count >= 1) in three
+// dispatches per layer, replacing the `SUBCHUNK = 5` loop over
+// `qwen4_gdn_trunk.comp` (16 WGs, 47.5 KiB LDS, `S` reloaded per sub-chunk).
+// Same 10-binding descriptor layout as `qwen4_gdn_trunk.comp` and
+// `qwen4_gdn_decode.comp`. Buffers are token-major:
+//   conv_input  [n_tokens][2*qk_width + 2*v_width]  (Q | K | V | Z)
+//   beta_alpha  [n_tokens][2*n_v_heads]            (beta | alpha)
+//   output_data [n_tokens][n_v_heads * HEAD_DIM]
+// Requires Wave64, `head_dim == 128`, `kernel_size == 4`,
+// `n_v_heads % n_qk_heads == 0`. Value head `h` pairs with Q/K head
+// `h % n_qk_heads`, matching the Qwen4exp checkpoint.
+//
+// Push constants: the 32-byte `qwen4_gdn_trunk.comp` block plus `operation`
+// appended at byte 32 (36 bytes total).
+//
+// Dispatch grid (local size 128 = 2 Wave64 waves), barrier between ops:
+//   op 0 (conv + SiLU + Q/K L2 norm): (n_qk_heads + n_v_heads, 1, 1) WGs.
+//     WG `h < n_qk_heads`: wave 0 owns Q head `h`, wave 1 owns K head `h`,
+//     two channels per lane, so the per-token L2 norm is one subgroupAdd.
+//     WG `n_qk_heads + v`: the two waves split V head `v`'s 128 channels.
+//     Each wave walks all tokens with the conv history in registers, writes
+//     the activated values in place into `conv_input` (Z untouched), and
+//     stores `conv_state` once at the end.
+//   op 1 (recurrent state walk): (4, n_v_heads, 1) WGs (128 for 32 V heads).
+//     WG (col_tile, v) owns 32 columns of `S[v]`; each lane keeps 32 rows of
+//     one column in VGPRs (`s_reg[32]`). `S` is read once before token 0 and
+//     written once after the last token. Two barriers per token; the next
+//     token's Q/K/V/gates are prefetched into registers during the current
+//     one. Writes the unnormalized head output into `output_data`.
+//   op 2 (RMSNorm + sigmoid(Z) gate): (n_v_heads, ceil(n_tokens / 2), 1) WGs.
+//     Wave w of WG (v, y) normalizes token `2*y + w`, head `v`, in place.
+//
+// LDS: 2,560 bytes (op 1 only: double-buffered Q/K plus two 64-float
+// reduction slots).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint HEAD_DIM = 128u;
+const uint WAVE_WIDTH = 64u;
+const uint COLS_PER_WG = 32u;
+const uint COL_TILES = HEAD_DIM / COLS_PER_WG;
+const uint ROWS_PER_LANE = 32u;
+const uint CONV_UNROLL = 4u;
+
+layout(std430, binding = 0) buffer Conv_Input {
+	float values[];
+} conv_input;
+
+layout(std430, binding = 1) buffer Conv_State {
+	float values[];
+} conv_state;
+
+layout(std430, binding = 2) readonly buffer Conv_Weight {
+	float values[];
+} conv_weight;
+
+layout(std430, binding = 3) readonly buffer Beta_Alpha {
+	float values[];
+} beta_alpha;
+
+layout(std430, binding = 4) readonly buffer SSM_A {
+	float values[];
+} ssm_a;
+
+layout(std430, binding = 5) readonly buffer DT_Bias {
+	float values[];
+} dt_bias;
+
+layout(std430, binding = 6) buffer Recurrent_State {
+	float values[];
+} recurrent_state;
+
+layout(std430, binding = 7) readonly buffer Norm_Weight {
+	float values[];
+} norm_weight;
+
+layout(std430, binding = 8) buffer Output {
+	float values[];
+} output_data;
+
+layout(std430, binding = 9) writeonly buffer Snapshot {
+	float values[];
+} snapshot;
+
+layout(push_constant) uniform Params {
+	uint n_qk_heads;
+	uint n_v_heads;
+	uint head_dim;
+	uint kernel_size;
+	uint n_tokens;
+	uint snapshot_enabled;
+	uint state_offset;
+	float eps;
+	uint operation;
+} params;
+
+shared float q_sh[2u * HEAD_DIM];
+shared float k_sh[2u * HEAD_DIM];
+shared float pred_sh[2u * COLS_PER_WG];
+shared float out_sh[2u * COLS_PER_WG];
+
+float sigmoid(float x) {
+	return 1.0 / (1.0 + exp(-x));
+}
+
+float silu(float x) {
+	return x * sigmoid(x);
+}
+
+float softplus(float x) {
+	if (x > 20.0) {
+		return x;
+	}
+	if (x < -20.0) {
+		return exp(x);
+	}
+	return log(1.0 + exp(x));
+}
+
+// Causal depthwise Conv1D (k = 4) + SiLU over `channel_count` channels per
+// lane, walking every token in place. History stays in registers; raw inputs
+// are loaded `CONV_UNROLL` tokens at a time so the loads overlap. When
+// `l2_norm` is set the lane's channels together with the rest of the wave
+// form one head, normalized per token with a single subgroupAdd.
+void conv_walk(uint channel0, uint channel_count, uint input_channels, uint conv_channels, bool l2_norm) {
+	uint tokens = params.n_tokens;
+	float h0[2];
+	float h1[2];
+	float h2[2];
+	vec4 w[2];
+	for (uint c = 0u; c < 2u; ++c) {
+		uint channel = channel0 + c * WAVE_WIDTH;
+		h0[c] = 0.0;
+		h1[c] = 0.0;
+		h2[c] = 0.0;
+		w[c] = vec4(0.0);
+		if (c < channel_count) {
+			h0[c] = conv_state.values[0u * conv_channels + channel];
+			h1[c] = conv_state.values[1u * conv_channels + channel];
+			h2[c] = conv_state.values[2u * conv_channels + channel];
+			w[c] = vec4(
+				conv_weight.values[channel * 4u + 0u],
+				conv_weight.values[channel * 4u + 1u],
+				conv_weight.values[channel * 4u + 2u],
+				conv_weight.values[channel * 4u + 3u]);
+		}
+	}
+
+	for (uint base = 0u; base < tokens; base += CONV_UNROLL) {
+		float raw[CONV_UNROLL][2];
+		for (uint u = 0u; u < CONV_UNROLL; ++u) {
+			uint t = base + u;
+			for (uint c = 0u; c < 2u; ++c) {
+				raw[u][c] = 0.0;
+				if (t < tokens && c < channel_count) {
+					raw[u][c] = conv_input.values[t * input_channels + channel0 + c * WAVE_WIDTH];
+				}
+			}
+		}
+		for (uint u = 0u; u < CONV_UNROLL; ++u) {
+			uint t = base + u;
+			if (t >= tokens) {
+				break;
+			}
+			float act[2];
+			for (uint c = 0u; c < 2u; ++c) {
+				float acc = 0.0;
+				acc = fma(h0[c], w[c].x, acc);
+				acc = fma(h1[c], w[c].y, acc);
+				acc = fma(h2[c], w[c].z, acc);
+				acc = fma(raw[u][c], w[c].w, acc);
+				act[c] = silu(acc);
+				h0[c] = h1[c];
+				h1[c] = h2[c];
+				h2[c] = raw[u][c];
+			}
+			float scale = 1.0;
+			if (l2_norm) {
+				float square = 0.0;
+				for (uint c = 0u; c < channel_count; ++c) {
+					square = fma(act[c], act[c], square);
+				}
+				scale = inversesqrt(subgroupAdd(square) + params.eps);
+			}
+			for (uint c = 0u; c < channel_count; ++c) {
+				conv_input.values[t * input_channels + channel0 + c * WAVE_WIDTH] = act[c] * scale;
+			}
+		}
+	}
+
+	for (uint c = 0u; c < channel_count; ++c) {
+		uint channel = channel0 + c * WAVE_WIDTH;
+		conv_state.values[0u * conv_channels + channel] = h0[c];
+		conv_state.values[1u * conv_channels + channel] = h1[c];
+		conv_state.values[2u * conv_channels + channel] = h2[c];
+	}
+}
+
+void main() {
+	if (params.head_dim != HEAD_DIM || params.kernel_size != 4u ||
+		params.n_qk_heads == 0u || params.n_v_heads == 0u || params.n_tokens == 0u ||
+		(params.n_v_heads % params.n_qk_heads) != 0u || gl_SubgroupSize != WAVE_WIDTH) {
+		return;
+	}
+
+	uint tokens = params.n_tokens;
+	uint qk_width = params.n_qk_heads * HEAD_DIM;
+	uint v_width = params.n_v_heads * HEAD_DIM;
+	uint input_channels = 2u * qk_width + 2u * v_width;
+	uint conv_channels = 2u * qk_width + v_width;
+	uint v_base = 2u * qk_width;
+	uint z_base = v_base + v_width;
+
+	uint d = gl_LocalInvocationID.x;
+	uint wave = gl_SubgroupID;
+	uint lane = gl_SubgroupInvocationID;
+
+	if (params.operation == 0u) {
+		uint wg = gl_WorkGroupID.x;
+		if (wg < params.n_qk_heads) {
+			// Wave 0: Q head `wg`; wave 1: K head `wg`.
+			uint channel0 = wave * qk_width + wg * HEAD_DIM + lane;
+			conv_walk(channel0, 2u, input_channels, conv_channels, true);
+		} else if (wg < params.n_qk_heads + params.n_v_heads) {
+			uint value_head = wg - params.n_qk_heads;
+			uint channel0 = v_base + value_head * HEAD_DIM + d;
+			conv_walk(channel0, 1u, input_channels, conv_channels, false);
+		}
+		return;
+	}
+
+	if (params.operation == 1u) {
+		uint col_tile = gl_WorkGroupID.x;
+		uint value_head = gl_WorkGroupID.y;
+		if (col_tile >= COL_TILES || value_head >= params.n_v_heads) {
+			return;
+		}
+		uint qk_head = value_head % params.n_qk_heads;
+		uint q_channel = qk_head * HEAD_DIM + d;
+		uint k_channel = qk_width + q_channel;
+		uint col_in_tile = lane & 31u;
+		uint row_quarter = wave * 2u + (lane >> 5u);
+		uint col = col_tile * COLS_PER_WG + col_in_tile;
+		uint row_base = row_quarter * ROWS_PER_LANE;
+		uint v_channel = v_base + value_head * HEAD_DIM + col;
+		uint gate_stride = 2u * params.n_v_heads;
+		float a_log = ssm_a.values[value_head];
+		float bias = dt_bias.values[value_head];
+		float out_scale = inversesqrt(float(HEAD_DIM));
+
+		q_sh[d] = conv_input.values[q_channel];
+		k_sh[d] = conv_input.values[k_channel];
+		float v_val = conv_input.values[v_channel];
+		float beta_raw = beta_alpha.values[value_head];
+		float alpha_raw = beta_alpha.values[value_head + params.n_v_heads];
+
+		uint head_base = params.state_offset + value_head * HEAD_DIM * HEAD_DIM;
+		float s_reg[ROWS_PER_LANE];
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			uint index = head_base + (row_base + r) * HEAD_DIM + col;
+			float val = recurrent_state.values[index];
+			if (params.snapshot_enabled != 0u) {
+				snapshot.values[index] = val;
+			}
+			s_reg[r] = val;
+		}
+		barrier();
+
+		for (uint t = 0u; t < tokens; ++t) {
+			uint buf = (t & 1u) * HEAD_DIM;
+			uint next_buf = HEAD_DIM - buf;
+
+			// Prefetch token t + 1 while token t computes.
+			bool has_next = t + 1u < tokens;
+			float q_next = 0.0;
+			float k_next = 0.0;
+			float v_next = 0.0;
+			float beta_next = 0.0;
+			float alpha_next = 0.0;
+			if (has_next) {
+				uint row_in = (t + 1u) * input_channels;
+				uint gate_in = (t + 1u) * gate_stride + value_head;
+				q_next = conv_input.values[row_in + q_channel];
+				k_next = conv_input.values[row_in + k_channel];
+				v_next = conv_input.values[row_in + v_channel];
+				beta_next = beta_alpha.values[gate_in];
+				alpha_next = beta_alpha.values[gate_in + params.n_v_heads];
+			}
+
+			float beta = sigmoid(beta_raw);
+			float decay = exp(a_log * softplus(alpha_raw + bias));
+
+			float prediction = 0.0;
+			for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+				float decayed = s_reg[r] * decay;
+				s_reg[r] = decayed;
+				prediction = fma(decayed, k_sh[buf + row_base + r], prediction);
+			}
+			prediction += subgroupShuffleXor(prediction, 32u);
+			if (lane < 32u) {
+				pred_sh[wave * COLS_PER_WG + col_in_tile] = prediction;
+			}
+			barrier();
+
+			float full_prediction = pred_sh[col_in_tile] + pred_sh[COLS_PER_WG + col_in_tile];
+			float delta = (v_val - full_prediction) * beta;
+			float out_val = 0.0;
+			for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+				float updated = fma(k_sh[buf + row_base + r], delta, s_reg[r]);
+				s_reg[r] = updated;
+				out_val = fma(updated, q_sh[buf + row_base + r], out_val);
+			}
+			out_val += subgroupShuffleXor(out_val, 32u);
+			if (lane < 32u) {
+				out_sh[wave * COLS_PER_WG + col_in_tile] = out_val;
+			}
+			// The other buffer was last read during token t - 1, which ended
+			// at that token's second barrier.
+			if (has_next) {
+				q_sh[next_buf + d] = q_next;
+				k_sh[next_buf + d] = k_next;
+			}
+			barrier();
+
+			if (wave == 0u && lane < 32u) {
+				float total = out_sh[col_in_tile] + out_sh[COLS_PER_WG + col_in_tile];
+				output_data.values[t * v_width + value_head * HEAD_DIM + col] = total * out_scale;
+			}
+			v_val = v_next;
+			beta_raw = beta_next;
+			alpha_raw = alpha_next;
+		}
+
+		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			recurrent_state.values[head_base + (row_base + r) * HEAD_DIM + col] = s_reg[r];
+		}
+		return;
+	}
+
+	if (params.operation == 2u) {
+		uint value_head = gl_WorkGroupID.x;
+		uint t = gl_WorkGroupID.y * 2u + wave;
+		if (value_head >= params.n_v_heads || t >= tokens) {
+			return;
+		}
+		uint out_base = t * v_width + value_head * HEAD_DIM;
+		uint z_index = t * input_channels + z_base + value_head * HEAD_DIM;
+		float o0 = output_data.values[out_base + lane];
+		float o1 = output_data.values[out_base + lane + WAVE_WIDTH];
+		float square = fma(o0, o0, o1 * o1);
+		float inv_rms = inversesqrt(subgroupAdd(square) / float(HEAD_DIM) + params.eps);
+		output_data.values[out_base + lane] = o0 * inv_rms * norm_weight.values[lane]
+			* sigmoid(conv_input.values[z_index + lane]);
+		output_data.values[out_base + lane + WAVE_WIDTH] = o1 * inv_rms
+			* norm_weight.values[lane + WAVE_WIDTH]
+			* sigmoid(conv_input.values[z_index + lane + WAVE_WIDTH]);
+	}
+}
