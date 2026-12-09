@@ -1678,8 +1678,8 @@ test_qwen4_vk_hybrid_init_rejects_bad_arguments :: proc(t: ^testing.T) {
 // Routing runs on the host, so the router's own divergence is tiny: the host
 // dot4 kernel and the Wave64 F32 GEMV agree to 1.9e-6 on the logits and
 // max|dweight| = 1e-7 on the renormalized weights, with identical ids on
-// every slot (the run still hard-gates `route_mismatches == 0` and
-// `argmax == 271`). The remaining divergence is the GPU dense trunk itself:
+// every slot (the run requires zero route mismatches and an argmax matching
+// the reference). The remaining divergence is the GPU dense trunk itself:
 // GEMV summation order for every projection and f32 KV/indexer caches where
 // the CPU path narrows to f16, amplified over 40 layers into a cosine shift
 // of a few 1e-3 on the sensitive prompt.
@@ -1948,7 +1948,7 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 					cosine_floor = QWEN4_VK_HYBRID_MIN_COSINE_C1
 				}
 				testing.expectf(t, check.cosine > cosine_floor, "%s/%s: cosine %.9f is below %.4f", fixture.name, label, check.cosine, cosine_floor)
-				testing.expectf(t, check.argmax == 271, "%s/%s: argmax %d is not the reference 271", fixture.name, label, check.argmax)
+				testing.expectf(t, check.argmax == check.want_argmax, "%s/%s: argmax %d does not match the reference %d", fixture.name, label, check.argmax, check.want_argmax)
 			}
 			delete(reference)
 		}

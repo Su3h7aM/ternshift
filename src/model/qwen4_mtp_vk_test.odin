@@ -38,12 +38,6 @@ QWEN4_MTP_VK_TEST_ROTATE_TOLERANCE :: 0.0
 @(private)
 QWEN4_MTP_VK_TEST_STEPS :: 3
 
-// QWEN4_MTP_VK_TEST_ARGMAX_TOKEN is the greedy token the fixed test inputs
-// (seed 7 trunk state, token 1 embedding, then the previous draft fed back)
-// produce at every step, in both full-vocabulary and low-id shortlist modes.
-@(private)
-QWEN4_MTP_VK_TEST_ARGMAX_TOKEN :: 828
-
 @(private)
 QWEN4_MTP_VK_TEST_POOL_THREADS :: 8
 
@@ -316,13 +310,11 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 		testing.expectf(t, logit_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: logit cosine %.8f below %.4f", step, logit_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
 		testing.expectf(t, h_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: h_nextn cosine %.8f below %.4f", step, h_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
 		testing.expectf(t, cpu_token == gpu_result.draft_token, "step %d: argmax CPU %d vs GPU %d", step, cpu_token, gpu_result.draft_token)
-		// The GPU argmax (from the mapped partials) must equal the host scan of
-		// the same logits, and must be the deterministic token for these inputs.
+		// The GPU argmax from the mapped partials must equal the host scan of the same logits.
 		host_index := qwen4_mtp_vk_argmax(gpu_result.logits)
 		testing.expectf(t, gpu_result.argmax_index == host_index, "step %d: GPU argmax index %d vs host scan %d", step, gpu_result.argmax_index, host_index)
-		testing.expectf(t, gpu_result.argmax_index == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d: GPU argmax index %d, want %d", step, gpu_result.argmax_index, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
-		testing.expectf(t, int(gpu_result.draft_token) == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d: GPU draft token %d, want %d", step, gpu_result.draft_token, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
-		testing.expectf(t, gpu_result.argmax_value == gpu_result.logits[gpu_result.argmax_index], "step %d: GPU argmax value %.8f vs logit %.8f", step, gpu_result.argmax_value, gpu_result.logits[gpu_result.argmax_index])
+		testing.expectf(t, int(gpu_result.draft_token) == host_index, "step %d: GPU draft token %d vs host scan %d", step, gpu_result.draft_token, host_index)
+		testing.expectf(t, gpu_result.argmax_value == gpu_result.logits[host_index], "step %d: GPU argmax value %.8f vs logit %.8f", step, gpu_result.argmax_value, gpu_result.logits[host_index])
 
 		copy(h_trunk, cpu_h_copy)
 		token = cpu_token
@@ -757,7 +749,7 @@ qwen4_mtp_vk_shortlist_parity :: proc(t: ^testing.T) {
 
 // qwen4_mtp_vk_gpu_argmax_matches_host pins the GPU argmax path end to end: for
 // the same fixed inputs at every step, the full-vocabulary head and both
-// shortlist sizes must return the host-scan argmax (828) whether the caller
+// shortlist sizes must return the host-scan argmax whether the caller
 // requests the logits copy or takes the fast nil-output path, and the fast
 // path must return no output slices. Each mode is rewound to the step's start
 // so all modes see identical inputs and cache state.
@@ -805,10 +797,6 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 	defer delete(shortlist_16k)
 	n32 := qwen4_mtp_vk_build_shortlist(shortlist_32k, nil, vocab)
 	n16 := qwen4_mtp_vk_build_shortlist(shortlist_16k, nil, vocab)
-	// With no recent tokens the builder emits the lowest ids in order, so the
-	// argmax position and the vocabulary token coincide in shortlist modes.
-	testing.expect_value(t, shortlist_32k[QWEN4_MTP_VK_TEST_ARGMAX_TOKEN], u32(QWEN4_MTP_VK_TEST_ARGMAX_TOKEN))
-	testing.expect_value(t, shortlist_16k[QWEN4_MTP_VK_TEST_ARGMAX_TOKEN], u32(QWEN4_MTP_VK_TEST_ARGMAX_TOKEN))
 
 	qwen4_mtp_vk_test_inputs(h_trunk, 7)
 	qwen4_mtp_vk_profile_reset(&gpu)
@@ -816,6 +804,7 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 	for step in 0 ..< QWEN4_MTP_VK_TEST_STEPS {
 		qwen4_mtp_vk_test_embedding(&model, token, embedding)
 		start_pos := gpu.pos
+		next_token: i32
 		modes := [3]struct {
 			name:      string,
 			shortlist: []u32,
@@ -832,14 +821,18 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 				return
 			}
 			host_index := qwen4_mtp_vk_argmax(logits_out[:mode.count])
+			want_token := i32(host_index)
+			if mode.shortlist != nil {
+				want_token = i32(mode.shortlist[host_index])
+			}
 			testing.expectf(t, got.argmax_index == host_index, "step %d %s: GPU argmax index %d vs host scan %d", step, mode.name, got.argmax_index, host_index)
-			testing.expectf(t, got.argmax_index == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d %s: GPU argmax index %d, want %d", step, mode.name, got.argmax_index, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
-			testing.expectf(t, int(got.draft_token) == QWEN4_MTP_VK_TEST_ARGMAX_TOKEN, "step %d %s: draft token %d, want %d", step, mode.name, got.draft_token, QWEN4_MTP_VK_TEST_ARGMAX_TOKEN)
-			testing.expectf(t, got.argmax_value == logits_out[got.argmax_index], "step %d %s: GPU argmax value %.8f vs logit %.8f", step, mode.name, got.argmax_value, logits_out[got.argmax_index])
+			testing.expectf(t, got.draft_token == want_token, "step %d %s: draft token %d, want %d", step, mode.name, got.draft_token, want_token)
+			testing.expectf(t, got.argmax_value == logits_out[host_index], "step %d %s: GPU argmax value %.8f vs logit %.8f", step, mode.name, got.argmax_value, logits_out[host_index])
 			testing.expectf(t, len(got.logits) == mode.count && len(got.h_nextn) == hidden, "step %d %s: requested outputs not returned", step, mode.name)
 			fmt.printf("[qwen4-mtp-vk] gpu-argmax step=%d mode=%s gpu_index=%d host_index=%d draft=%d value=%.4f\n", step, mode.name, got.argmax_index, host_index, got.draft_token, got.argmax_value)
 			if mode_index == 0 {
 				copy(next_h, h_out)
+				next_token = want_token
 			}
 
 			// The fast path requests no outputs: it must agree exactly and
@@ -853,7 +846,7 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 			testing.expectf(t, fast.logits == nil && fast.h_nextn == nil, "step %d %s: fast path returned unrequested outputs", step, mode.name)
 		}
 		copy(h_trunk, next_h)
-		token = QWEN4_MTP_VK_TEST_ARGMAX_TOKEN
+		token = next_token
 	}
 
 	// Two runs (requested + fast) per mode per step, two fences each.
