@@ -536,6 +536,8 @@ qwen4_vk_hybrid_test_init :: proc(
 	executor.residency.promote_min_hits = 1
 	executor.residency.promote_cooldown_steps = 0
 	executor.residency.max_promotions_per_step = fx.shape.experts
+	executor.decode_max_promotions_per_token = fx.shape.experts
+	executor.promote_hysteresis_margin = 0
 	return true
 }
 
@@ -951,6 +953,150 @@ test_qwen4_vk_hybrid_plan_drops_expert_evicted_mid_route :: proc(t: ^testing.T) 
 	testing.expect_value(t, slabs[0], -1)
 	testing.expect_value(t, slabs[1], 0)
 	testing.expect_value(t, int(manager.slabs[0].expert), 1)
+}
+
+@(test)
+test_qwen4_vk_hybrid_promotion_beats_victim_math :: proc(t: ^testing.T) {
+	// Margin 0 disables victim-score hysteresis.
+	testing.expect(t, qwen4_vk_hybrid_promotion_beats_victim(1, 100, 0), "zero margin must allow promotion")
+	// Low victim hits: additive margin (3) dominates 25% ratio.
+	testing.expect(t, !qwen4_vk_hybrid_promotion_beats_victim(6, 4, 3), "6 must not beat victim 4 with margin 3")
+	testing.expect(t, qwen4_vk_hybrid_promotion_beats_victim(7, 4, 3), "7 must beat victim 4 with margin 3")
+	// High victim hits: 25% ratio (40 >> 2 = 10) dominates additive margin (3).
+	testing.expect(t, !qwen4_vk_hybrid_promotion_beats_victim(49, 40, 3), "49 must not beat victim 40 (+25% = 50)")
+	testing.expect(t, qwen4_vk_hybrid_promotion_beats_victim(50, 40, 3), "50 must beat victim 40 (+25% = 50)")
+	// Saturating arithmetic near max(u64) must not wrap.
+	testing.expect(t, !qwen4_vk_hybrid_promotion_beats_victim(10, max(u64)-1, 3), "saturated threshold must reject")
+}
+
+@(test)
+test_qwen4_vk_hybrid_promotion_hysteresis_blocks_cold_eviction :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 2, 8), "manager must build") {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 3
+	manager.max_promotions_per_step = 8
+
+	// Seed a warm profile where layer 0 expert 0 (hits=20) and layer 1 expert 0
+	// (hits=12) fill both slabs, while non-resident expert 1 has hits=4 (>= min_hits).
+	scores := make([]f32, 16, context.temp_allocator)
+	scores[0] = 20
+	scores[8] = 12
+	scores[1] = 4
+	testing.expect(t, residency_profile_seed_table(&manager, scores, 1) == .None, "seed must succeed")
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores), 2)
+
+	// Victim is layer 1 expert 0 (decayed hits=12; required = 12 + max(3, 3) = 15).
+	// Routing expert 1 from hits=4 up to hits=14 must miss without evicting anything.
+	experts := [1]u32{1}
+	accesses: [1]Residency_Access
+	slabs: [1]int
+	for step in u64(1) ..= u64(10) {
+		gpu_count, ok := qwen4_vk_hybrid_plan_routes(
+			&manager, 0, experts[:], step, accesses[:], slabs[:],
+			QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN,
+			QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+		)
+		testing.expect(t, ok, "plan must succeed")
+		testing.expect_value(t, gpu_count, 0)
+		testing.expect_value(t, accesses[0], Residency_Access.Miss)
+		testing.expect_value(t, slabs[0], -1)
+	}
+	testing.expect_value(t, manager.promotions, u64(0))
+	testing.expect_value(t, manager.evictions, u64(0))
+	testing.expect_value(t, manager.access[1].hits, u32(14))
+
+	// On hit 15, candidate beats victim (12 + 3 = 15) and evicts layer 1 expert 0.
+	gpu_count, ok := qwen4_vk_hybrid_plan_routes(
+		&manager, 0, experts[:], 11, accesses[:], slabs[:],
+		QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN,
+		QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN,
+	)
+	testing.expect(t, ok, "plan must succeed")
+	testing.expect_value(t, gpu_count, 1)
+	testing.expect_value(t, accesses[0], Residency_Access.Promoted)
+	testing.expect(t, slabs[0] >= 0, "promoted expert must receive a live slab")
+	testing.expect_value(t, manager.promotions, u64(1))
+	testing.expect_value(t, manager.evictions, u64(1))
+	testing.expect(t, residency_slab_for(&manager, 0, 0) >= 0, "hotter slab must stay resident")
+	testing.expect_value(t, residency_slab_for(&manager, 1, 0), -1)
+}
+
+@(test)
+test_qwen4_vk_hybrid_promotion_hysteresis_decays_stale_victims :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 1, 1, 4), "manager must build") {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 3
+
+	scores := [4]f32{16, 5, 0, 0}
+	testing.expect(t, residency_profile_seed_table(&manager, scores[:], 1) == .None, "seed must succeed")
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 1)
+
+	// After 2 decay intervals (step 128), expert 0's decayed hits drop from 16 to 4.
+	// With margin 3, required threshold is 4 + 3 = 7.
+	experts := [1]u32{1}
+	accesses: [1]Residency_Access
+	slabs: [1]int
+	// Hit 6 (below 7): must still miss.
+	_, ok := qwen4_vk_hybrid_plan_routes(&manager, 0, experts[:], 2*RESIDENCY_DECAY_INTERVAL, accesses[:], slabs[:], 1, 3)
+	testing.expect(t, ok)
+	testing.expect_value(t, accesses[0], Residency_Access.Miss)
+	testing.expect_value(t, manager.evictions, u64(0))
+
+	// Hit 7 (meets 4 + 3): must promote and evict stale expert 0.
+	gpu_count, ok2 := qwen4_vk_hybrid_plan_routes(&manager, 0, experts[:], 2*RESIDENCY_DECAY_INTERVAL+1, accesses[:], slabs[:], 1, 3)
+	testing.expect(t, ok2)
+	testing.expect_value(t, gpu_count, 1)
+	testing.expect_value(t, accesses[0], Residency_Access.Promoted)
+	testing.expect_value(t, residency_slab_for(&manager, 0, 1), 0)
+	testing.expect_value(t, residency_slab_for(&manager, 0, 0), -1)
+}
+
+@(test)
+test_qwen4_vk_hybrid_decode_upload_budget_caps_promotions_per_token :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 8, 4, 4), "manager must build") {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 1
+	manager.max_promotions_per_step = 8
+
+	// Four layers on the same decode token (step 10) with a budget of 1 promotion/token
+	// must promote at most 1 expert total across all layers, even with free slabs.
+	accesses: [2]Residency_Access
+	slabs: [2]int
+	experts := [2]u32{0, 1}
+	for layer in 0 ..< 4 {
+		_, ok := qwen4_vk_hybrid_plan_routes(&manager, layer, experts[:], 10, accesses[:], slabs[:], 1, 3)
+		testing.expect(t, ok)
+	}
+	testing.expect_value(t, manager.promotions, u64(1))
+	testing.expect_value(t, manager.used_slabs, 1)
+
+	// Next decode token (step 11) gets a fresh budget of 1 promotion.
+	for layer in 0 ..< 4 {
+		_, ok := qwen4_vk_hybrid_plan_routes(&manager, layer, experts[:], 11, accesses[:], slabs[:], 1, 3)
+		testing.expect(t, ok)
+	}
+	testing.expect_value(t, manager.promotions, u64(2))
+	testing.expect_value(t, manager.used_slabs, 2)
+
+	// Budget 0 (frozen) promotes nothing while still counting hits on resident slabs.
+	hits_before := manager.expert_hits
+	for layer in 0 ..< 4 {
+		_, ok := qwen4_vk_hybrid_plan_routes(&manager, layer, experts[:], 12, accesses[:], slabs[:], 0, 3)
+		testing.expect(t, ok)
+	}
+	testing.expect_value(t, manager.promotions, u64(2))
+	testing.expect_value(t, manager.expert_hits, hits_before+2)
+	// Caller's manager cap must be restored after every call.
+	testing.expect_value(t, manager.max_promotions_per_step, 8)
 }
 
 @(test)
