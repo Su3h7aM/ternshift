@@ -14,6 +14,7 @@ import "core:time"
 import gguf "../gguf"
 import cpu "../cpu"
 import tensor "../tensor"
+import vk "../vk"
 
 @(private)
 QWEN4_VK_HYBRID_BATCH_SHAPE :: Qwen4_Vk_Hybrid_Shape {
@@ -1248,6 +1249,76 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 	// Six GEMM pipelines, argmax and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
 	testing.expectf(t, created == 8+built, "batch build created %d cached pipelines, want %d", created, 8+built)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_stages_promoted_experts :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	cfg := &fx.weights.cfg
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &fx.weights}
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 2, cfg.trunk_block_count, cfg.expert_count)) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	slabs: [2]Qwen4_Vk_Hybrid_Slab
+	slab_pool: [1]vk.Buffer
+	executor.slabs = slabs[:]
+	executor.slab_pool = slab_pool[:]
+	block := &fx.weights.blocks[0]
+	tensors := [3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}
+	offsets: [3]u64
+	capacities: [3]u64
+	for weights, index in tensors {
+		offsets[index] = executor.slab_stride
+		capacities[index] = u64(len(expert_slice(weights, 0)))+4
+		executor.slab_stride += capacities[index]
+	}
+	executor.gate_capacity = capacities[0]
+	executor.up_capacity = capacities[1]
+	executor.down_capacity = capacities[2]
+	executor.up_offset = offsets[1]
+	executor.down_offset = offsets[2]
+	staging := make([]u8, int(executor.slab_stride)*len(executor.pending_upload_slabs))
+	defer delete(staging)
+	for &value in staging {
+		value = 0xff
+	}
+	executor.transfer_staging.mapped = raw_data(staging)
+	batch: Qwen4_Vk_Hybrid_Batch
+	if !testing.expect(t, qwen4_batch_routes_init(&batch.routes, 1, cfg.expert_count, cfg.expert_used_count)) {
+		return
+	}
+	defer qwen4_batch_routes_destroy(&batch.routes)
+	if !testing.expect(t, qwen4_batch_routes_build(&batch.routes, 1, []i32{1, 3}, []f32{0.25, 0.75})) {
+		return
+	}
+	gpu_entries, cpu_entries, err := qwen4_vk_hybrid_batch_moe_split(&executor, &batch, 0, 0, true)
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, gpu_entries, 2)
+	testing.expect_value(t, cpu_entries, 0)
+	testing.expect_value(t, executor.counters.uploads, u64(0))
+	if !testing.expect_value(t, len(batch.routes.gpu_buckets), 2) ||
+	   !testing.expect_value(t, executor.pending_upload_count, 2) {
+		return
+	}
+	for bucket, slot in batch.routes.gpu_buckets {
+		expert := int(bucket.expert_id)
+		testing.expect_value(t, residency_slab_for(&executor.residency, 0, expert), -1)
+		testing.expect_value(t, executor.pending_upload_slabs[slot], int(bucket.slab_index))
+		for weights, index in tensors {
+			want := expert_slice(weights, expert)
+			start := slot*int(executor.slab_stride)+int(offsets[index])
+			testing.expect_value(t, mem.compare(staging[start:][:len(want)], want), 0)
+			testing.expect_value(t, mem.compare(staging[start+len(want):][:4], []u8{0, 0, 0, 0}), 0)
+		}
+	}
+	qwen4_vk_hybrid_finish_pending_uploads(&executor, false)
+	testing.expect_value(t, executor.pending_upload_count, 0)
+	testing.expect_value(t, executor.residency.used_slabs, 0)
 }
 
 @(test)
