@@ -141,3 +141,27 @@ The real-model test started with zero resident bytes in both Qwen4 shard files, 
 The integrated A/B throughput, PPL, context sweeps, staging-fence profiles, three-engine comparison, and full GPU test and ASan suites remain pending. The Strata HIP executable built for gfx803, and the converted Qwen4 model passed CPU geometry validation. The conversion rounds 302 dense tensors to BF16. Strata rejected LFM3 at its architecture guard. No llama.cpp or Strata long prefill ran.
 
 Evidence is in `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/battery-e860000-final/`, including `summary.md` and `w17p-real-model-prefill-verify.{out,err}`.
+
+### Rerun on `96eddb6`
+
+RX 580 at stock voltage, Performance profile, eight CPU threads and `-o:speed -microarch:native -no-bounds-check` for Ternshift. The short rows use an identical 512-token prompt, context capacity 768, greedy sampling, and one timed run after a warmup. Both Ternshift Qwen4 runs launched with 20.08 GB of the original shards resident. The LFM3 file was fully resident. Strata used the converted Qwen4 pack, FP16 KV, and 128-token prefill chunks. It counted 511 tokens in prefill and 129 in decode because it processes the last prompt token in its decode window. It accepted zero drafts. Strata's working files differ from Ternshift's GGUF mappings, so their OS page-cache residency is not directly comparable.
+
+| Model and engine | Prefill tok/s | Decode tok/s | Peak VRAM MiB | Peak RSS MiB | Mean GPU W | Whole-run J/token |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 Ternshift `0ef1237` | 160.41 | 23.62 | 7344 | 5767 | 115.07 | 1.72 |
+| Qwen4 Ternshift `96eddb6` | 218.35 | 23.24 | 7343 | 5759 | 120.91 | 1.65 |
+| Qwen4 Strata gfx803 | 124.11 | 24.03 | 8160 | 19444 | 88.45 | 3.11 |
+| LFM3 Ternshift `0ef1237` | 1053.66 | 129.60 | 1798 | 124 | 135.29 | 0.38 |
+| LFM3 Ternshift `96eddb6` | 1055.03 | 129.45 | 1786 | 124 | 135.28 | 0.38 |
+
+At 32,000 prompt tokens and 104 decode forwards with 1,500 matched expert slabs, Qwen4 prefill improved from 111.35 to 185.70 tok/s and decode improved from 15.28 to 17.70 tok/s. System-wide VRAM peaked at 6815 MiB on `0ef1237` and 6699 MiB on `96eddb6`. The separate profiled runs recorded maximum decode fence waits of 4.73 ms and 4.75 ms. Per-shader rows were empty. The 32K final-prefill row differed in top-1 and had KL divergence of 0.5202 nats on this prompt. The first-decode rows followed independently chosen tokens after that divergence, which makes their KL unsuitable for a matched-input comparison.
+
+| Teacher-forced corpus | `0ef1237` PPL | `96eddb6` PPL | Change | KL nats/token | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 exact | 3.7684 | 3.7784 | +0.27% | 0.010578 | 733/765 |
+| Qwen4 fast | 3.8193 | 3.8112 | −0.21% | 0.009315 | 748/765 |
+| LFM3 exact | 8.8767 | 8.8767 | 0.00% | 0 | 765/765 |
+
+The real-model speculative verifier matched all 32 top-1 predictions per code/prose fixture in both profiles. PPL changed by −1.69% for code and +2.02% for prose. The 1K and 8K speed matrices completed. The 33-token ChatML smoke test ran at 17.74 tok/s plain and 15.11 tok/s with MTP. T3 Code, KWin, btop and other desktop processes stayed open. The monitor recorded no hardware stop conditions. The shortened run omitted llama.cpp, the remaining profile benchmarks, and the full GPU test and ASan suites.
+
+The run report is saved at `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/battery-96eddb6/summary.md`, alongside the commands, cache residency, clock samples, and per-case logs.
