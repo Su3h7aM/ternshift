@@ -20,7 +20,9 @@ package model
 //     dependent dispatches the layer graph forces, because a compute barrier
 //     between two dispatches drains the machine and costs about ten microseconds
 //     on Polaris10 - a quarter of the token. It therefore fuses the FFN gate/up
-//     pair with SwiGLU into one kernel, fuses each layer's post-norm / residual /
+//     pair with SwiGLU into one kernel, fuses each ShortConv layer's in_proj
+//     GEMV with its per-channel conv (one lane group owns rows c, d + c and
+//     2d + c of a channel), fuses each layer's post-norm / residual /
 //     next-norm trio into one kernel, splits the tall `down` projection across
 //     four waves of the reduction dimension so it fills the device, and reduces
 //     the logits on the device so a greedy step downloads a kilobyte instead of
@@ -382,7 +384,10 @@ LFM3_Vk_Layer :: struct {
 	has_post_ffw_norm:       bool,
 	// has_fused_gate_up is true when both FFN projections are Q4_K, which lets
 	// one Wave64 kernel compute silu(gate . x) * (up . x) in a single dispatch.
-	has_fused_gate_up: bool,
+	has_fused_gate_up:      bool,
+	// has_fused_in_proj_conv is true on a ShortConv layer whose in_proj is Q4_K,
+	// which lets the decode path run in_proj and the conv as one dispatch.
+	has_fused_in_proj_conv: bool,
 
 	n_head_kv:  int,
 	k_cache:    Gpu_Tensor,
@@ -399,6 +404,7 @@ LFM3_Vk_Layer :: struct {
 	ds_in_proj_g:  vulkan.DescriptorSet,
 	ds_in_proj_m:  vulkan.DescriptorSet,
 	ds_conv:       vulkan.DescriptorSet,
+	ds_in_proj_c:  vulkan.DescriptorSet,
 	ds_out_proj_g: vulkan.DescriptorSet,
 	ds_out_proj_m: vulkan.DescriptorSet,
 	ds_q_g:        vulkan.DescriptorSet,
@@ -439,6 +445,9 @@ LFM3_Vk_Pipelines :: struct {
 	attn_prefill: vk.Compute_Pipeline,
 	shortconv:    vk.Compute_Pipeline,
 	gate_up:      vk.Compute_Pipeline,
+	// in_proj_conv is the fused Q4_K ShortConv in_proj GEMV + conv of the
+	// single-token decode path.
+	in_proj_conv: vk.Compute_Pipeline,
 	// lmhead is the fused final-RMSNorm + Q6_K LM head of the single-token
 	// decode tail.
 	lmhead:       vk.Compute_Pipeline,
@@ -619,6 +628,16 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 	scale:        f32,
 }
 
+// Lfm3_Vk_In_Proj_Conv_Params is the push-constant block of
+// shaders/lfm3_fused_in_proj_conv_q4_k.comp.
+@(private)
+Lfm3_Vk_In_Proj_Conv_Params :: struct #packed {
+	d_inner:            u32,
+	k:                  u32,
+	lanes_per_row_log2: u32,
+	l_cache:            u32,
+}
+
 @(private)
 Lfm3_Vk_Conv_Params :: struct #packed {
 	n_tokens: u32,
@@ -668,6 +687,7 @@ Lfm3_Vk_Lmhead_Params :: struct #packed {
 #assert(size_of(Lfm3_Vk_Qk_Params) == 40)
 #assert(size_of(Lfm3_Vk_Attn_Params) == 36)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
+#assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 16)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
 #assert(size_of(Lfm3_Vk_Embed_Params) == 8)
 #assert(size_of(Lfm3_Vk_Res_Params) == 16)
@@ -979,6 +999,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn_prefill)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.shortconv)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gate_up)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.in_proj_conv)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.lmhead)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.argmax)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q4)
@@ -1073,6 +1094,7 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_flash_attn_prefill.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_fused_in_proj_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_lmhead_q6_k.spv", 4, size_of(Lfm3_Vk_Lmhead_Params), &pipes.lmhead) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_argmax.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
@@ -1358,6 +1380,8 @@ lfm3_vk_upload_weights :: proc(
 		layer.has_post_attention_norm = source.has_post_attention_norm
 		layer.has_post_ffw_norm = source.has_post_ffw_norm
 		layer.has_fused_gate_up = source.ffn_gate.dtype == .Q4_K && source.ffn_up.dtype == .Q4_K
+		layer.has_fused_in_proj_conv =
+			source.kind == .ShortConv && source.shortconv_in_proj.dtype == .Q4_K && lfm3_vk_in_proj_conv_ok(&weights.cfg)
 
 		lfm3_vk_assign_view(&slots, &cursor, source.attn_norm, &layer.attn_norm)
 		lfm3_vk_assign_view(&slots, &cursor, source.post_attention_norm, &layer.post_attention_norm)
@@ -1744,6 +1768,21 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 				s(ex, acts.q),
 			); err != .None {
 				return err
+			}
+			// Decode: in_proj and conv as one dispatch, h -> q, no bcx round trip.
+			if layer.has_fused_in_proj_conv {
+				if err := lfm3_vk_make_set_into(
+					ex,
+					&pipes.in_proj_conv,
+					&layer.ds_in_proj_c,
+					s(ex, layer.shortconv_in_proj),
+					s(ex, acts.h),
+					s(ex, layer.conv_state),
+					s(ex, layer.shortconv_conv),
+					s(ex, acts.q),
+				); err != .None {
+					return err
+				}
 			}
 			if err := lfm3_vk_make_set_into(
 				ex,
@@ -2509,6 +2548,45 @@ lfm3_vk_dispatch_gate_up :: proc(
 	lfm3_vk_dispatch_gemv(ex, command, groups)
 }
 
+// lfm3_vk_in_proj_conv_plan is the dispatch plan of the fused in_proj + conv
+// kernel: the plain GEMV lane plan over k, with one lane group per channel, so a
+// workgroup covers 64 / lanes_per_row channels.
+@(private)
+lfm3_vk_in_proj_conv_plan :: proc(d_inner, k, l_cache: int) -> (params: Lfm3_Vk_In_Proj_Conv_Params, groups: u32) {
+	log2_lanes := lfm3_vk_gemv_lanes_log2(k)
+	channels_per_group := 64 >> log2_lanes
+	params = Lfm3_Vk_In_Proj_Conv_Params {
+		d_inner            = u32(d_inner),
+		k                  = u32(k),
+		lanes_per_row_log2 = u32(log2_lanes),
+		l_cache            = u32(l_cache),
+	}
+	return params, u32((d_inner + channels_per_group - 1) / channels_per_group)
+}
+
+// lfm3_vk_in_proj_conv_ok reports whether the fused in_proj + conv kernel fits a
+// config: it holds at most eight conv taps in registers, like
+// lfm3_shortconv.comp, and walks whole Q4_K superblocks of the hidden row.
+@(private)
+lfm3_vk_in_proj_conv_ok :: proc(cfg: ^LFM3_Config) -> bool {
+	return cfg.shortconv_l_cache >= 1 && cfg.shortconv_l_cache <= 9 && cfg.embedding_length % 256 == 0
+}
+
+// lfm3_vk_dispatch_in_proj_conv issues the fused ShortConv in_proj GEMV + conv of
+// the single-token decode path: h -> q, updating the layer's conv state.
+@(private)
+lfm3_vk_dispatch_in_proj_conv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer) {
+	params, groups := lfm3_vk_in_proj_conv_plan(
+		ex.cfg.embedding_length,
+		layer.shortconv_in_proj.cols,
+		ex.cfg.shortconv_l_cache,
+	)
+	vk.cmd_bind_pipeline(command, &ex.pipes.in_proj_conv)
+	lfm3_vk_bind_set(command, layer.ds_in_proj_c)
+	vk.cmd_push_constants(command, &ex.pipes.in_proj_conv, &params, size_of(params))
+	lfm3_vk_dispatch_gemv(ex, command, groups)
+}
+
 // lfm3_vk_dispatch_lmhead_fused issues the fused final-RMSNorm + Q6_K LM head:
 // each 256-invocation workgroup normalizes the last hidden row into its own
 // shared-memory copy in the prologue and then runs the Q6_K GEMV core over
@@ -2574,15 +2652,23 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 
 		switch layer.kind {
 		case .ShortConv:
-			lfm3_vk_profile_begin(ex, command, .Qkv)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, tokens)
-			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
+			if tokens == 1 && layer.has_fused_in_proj_conv {
+				// in_proj and the per-channel conv in one dispatch.
+				lfm3_vk_profile_begin(ex, command, .Qkv)
+				lfm3_vk_dispatch_in_proj_conv(ex, command, layer)
+				lfm3_vk_profile_end(ex, command)
+				vk.cmd_barrier_compute(command)
+			} else {
+				lfm3_vk_profile_begin(ex, command, .Qkv)
+				lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, tokens)
+				lfm3_vk_profile_end(ex, command)
+				vk.cmd_barrier_compute(command)
 
-			lfm3_vk_profile_begin(ex, command, .Shortconv)
-			lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, tokens)
-			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
+				lfm3_vk_profile_begin(ex, command, .Shortconv)
+				lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, tokens)
+				lfm3_vk_profile_end(ex, command)
+				vk.cmd_barrier_compute(command)
+			}
 
 			lfm3_vk_profile_begin(ex, command, .Qkv)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, tokens)
