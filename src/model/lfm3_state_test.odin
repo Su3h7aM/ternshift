@@ -82,12 +82,11 @@ test_state_shapes_for_each_layer_kind :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(state.scratch.q), 2 * 4)
 	testing.expect_value(t, len(state.scratch.k), 2 * 4)
 	testing.expect_value(t, len(state.scratch.attn_gate), 2)
-	testing.expect_value(t, len(state.scratch.attn_scores), 8)
 	testing.expect_value(t, len(state.scratch.bcx), 3 * 4)
 	testing.expect_value(t, len(state.scratch.conv_out), 4)
+	testing.expect_value(t, len(state.scratch.conv_weight), 3 * 4)
 	testing.expect_value(t, len(state.scratch.ffn_gate), 8)
 	testing.expect_value(t, len(state.scratch.ffn_up), 8)
-	testing.expect_value(t, len(state.scratch.ffn_buf), 8)
 	testing.expect_value(t, len(state.scratch.logits), 16)
 }
 
@@ -316,19 +315,17 @@ check_lfm3_state :: proc(t: ^testing.T, path: string) {
 	// A decode step's scratch covers the whole vocabulary and every activation.
 	scratch := &state.scratch
 	testing.expect_value(t, len(scratch.x), 2048)
-	testing.expect_value(t, len(scratch.xin), 2048)
 	testing.expect_value(t, len(scratch.h), 2048)
 	testing.expect_value(t, len(scratch.q), 16 * 128)
 	testing.expect_value(t, len(scratch.k), 4 * 128)
 	testing.expect_value(t, len(scratch.v), 4 * 128)
 	testing.expect_value(t, len(scratch.attn_out), 16 * 128)
 	testing.expect_value(t, len(scratch.attn_gate), 16)
-	testing.expect_value(t, len(scratch.attn_scores), LFM3_TEST_MAX_SEQ)
 	testing.expect_value(t, len(scratch.bcx), 3 * 2048)
 	testing.expect_value(t, len(scratch.conv_out), 2048)
+	testing.expect_value(t, len(scratch.conv_weight), state.cfg.shortconv_l_cache * 2048)
 	testing.expect_value(t, len(scratch.ffn_gate), 7680)
 	testing.expect_value(t, len(scratch.ffn_up), 7680)
-	testing.expect_value(t, len(scratch.ffn_buf), 7680)
 	testing.expect_value(t, len(scratch.logits), 128000)
 	testing.expect_value(t, is_zero_f32(scratch.logits), true)
 

@@ -406,6 +406,7 @@ lfm3_shortconv_matches_reference :: proc(t: ^testing.T) {
 
 	history := make([]f32, taps*channels)
 	defer delete(history)
+	tap_major: [channels*l_cache]f32
 
 	// The reference keeps its own deque of the last `taps` input columns and
 	// recomputes the convolution directly for every token. The `taps` leading
@@ -435,7 +436,7 @@ lfm3_shortconv_matches_reference :: proc(t: ^testing.T) {
 			}
 		}
 		written += count
-		shortconv_rows(history, kernel, bcx[offset:], got[pass*count*channels:], count, channels, l_cache, nil)
+		shortconv_rows(history, kernel, tap_major[:], bcx[offset:], got[pass*count*channels:], count, channels, l_cache)
 	}
 
 	expect_slices_close(t, "shortconv", got, want, 1e-5)
@@ -445,9 +446,6 @@ lfm3_shortconv_matches_reference :: proc(t: ^testing.T) {
 // including a ragged row tile and a token count that ends mid-group.
 @(test)
 lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
-	when !LFM3_AVX2 {
-		return
-	}
 	cols :: 512
 	rows :: 13
 	tokens :: PREFILL_TOKEN_BLOCK + 1
@@ -457,7 +455,7 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 	forward_test_fill(x, 17)
 
 	scratch: cpu.Scratch
-	testing.expect_value(t, cpu.scratch_init(&scratch, cols, 1), nil)
+	testing.expect_value(t, cpu.scratch_init(&scratch, cols, PREFILL_TOKEN_BLOCK), nil)
 	defer cpu.scratch_destroy(&scratch)
 
 	for dtype in ([]tensor.DType{.Q4_K, .Q5_K, .Q6_K}) {
@@ -469,12 +467,9 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 		want := make([]f32, rows)
 		defer delete(want)
 
-		q8 := make([]quant.Block_Q8_K, tokens*(cols/quant.QK_K))
-		defer delete(q8)
 		kernels := Kernels {
 			scratch = &scratch,
 			count   = tokens,
-			q8      = q8,
 		}
 		view := Tensor_View {
 			data  = weight.data,
@@ -482,7 +477,7 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 			rows  = rows,
 			cols  = cols,
 		}
-		prefill_native(dst, x, view, {}, false, &kernels)
+		testing.expect_value(t, project(&kernels, dst, x, view), cpu.Matmul_Error.None)
 
 		for token in 0 ..< tokens {
 			cpu.mat_vec(want, weight, x[token*cols:][:cols], &scratch)
@@ -493,20 +488,24 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 
 @(test)
 lfm3_attention_accepts_unaligned_output :: proc(t: ^testing.T) {
-	backing: [4]Vec8f32
+	backing: [4]#simd[8]f32
 	values := slice.reinterpret([]f32, backing[:])
 	out := values[1:][:8]
 	query := [8]f32{1, 0, 0, 0, 0, 0, 0, 0}
-	keys := [16]f32{0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0}
-	data := [16]f32{1, 2, 3, 4, 5, 6, 7, 8, 2, 4, 6, 8, 10, 12, 14, 16}
-	job := Attention_Job {
-		out = out, q = query[:], k = keys[:], v = data[:],
-		kv_dim = 8, heads = 1, kv_heads = 1, head_dim = 8,
-		scale = 1, base = 1, rows = 2, tokens = 1,
+	keys: [16]f32
+	data: [16]f32
+	first_key: [8]f32
+	first_value := [8]f32{1, 2, 3, 4, 5, 6, 7, 8}
+	second_value := [8]f32{2, 4, 6, 8, 10, 12, 14, 16}
+	second_key := [8]f32{1, 0, 0, 0, 0, 0, 0, 0}
+	cache := LFM3_KV_Cache {
+		k = keys[:], v = data[:], dim = 8, slots = 2,
 	}
-	attention_body(0, 1, 0, &job)
+	lfm3_kv_store(&cache, 0, first_key[:], first_value[:])
+	attention_rows(&cache, query[:], second_key[:], second_value[:], out, 1, 1, 1, 1, 8, 0, nil, nil, nil)
+	weight := math.exp_f32(-1/math.sqrt_f32(8))
 	for value, index in out {
-		want := (data[index]*math.exp_f32(-1) + data[8+index]) / (1 + math.exp_f32(-1))
+		want := (first_value[index]*weight + second_value[index]) / (1 + weight)
 		testing.expectf(t, math.abs(value - want) < 1e-6, "channel %d: got %v, want %v", index, value, want)
 	}
 }
@@ -529,23 +528,20 @@ lfm3_projection_propagates_unsupported_dtype :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst, [2]f32{3, 4})
 }
 
-// The fused FFN projection must match running both projections and the activation
-// separately.
+// The batched FFN projection must match paired decode across block boundaries.
 @(test)
 lfm3_prefill_swiglu_matches_pair :: proc(t: ^testing.T) {
-	when !LFM3_AVX2 {
-		return
-	}
 	cols :: 512
 	rows :: 9
 	tokens :: 10
+	block :: 8
 
 	x := make([]f32, tokens*cols)
 	defer delete(x)
 	forward_test_fill(x, 19)
 
 	scratch: cpu.Scratch
-	testing.expect_value(t, cpu.scratch_init(&scratch, cols, 1), nil)
+	testing.expect_value(t, cpu.scratch_init(&scratch, cols, block), nil)
 	defer cpu.scratch_destroy(&scratch)
 
 	gate := build_test_weight(.Q4_K, rows, cols)
@@ -560,12 +556,10 @@ lfm3_prefill_swiglu_matches_pair :: proc(t: ^testing.T) {
 	up_out := make([]f32, rows)
 	defer delete(up_out)
 
-	q8 := make([]quant.Block_Q8_K, tokens*(cols/quant.QK_K))
-	defer delete(q8)
+	up_staging: [block*rows]f32
 	kernels := Kernels {
 		scratch = &scratch,
 		count   = tokens,
-		q8      = q8,
 	}
 	gate_view := Tensor_View {
 		data  = gate.data,
@@ -579,12 +573,13 @@ lfm3_prefill_swiglu_matches_pair :: proc(t: ^testing.T) {
 		rows  = rows,
 		cols  = cols,
 	}
-	prefill_native(dst, x, gate_view, up_view, true, &kernels)
+	activations := Rows{x = x, ffn_gate = dst, ffn_up = up_staging[:]}
+	testing.expect_value(t, project_pair_swiglu(&kernels, &activations, gate_view, up_view), cpu.Matmul_Error.None)
 
 	for token in 0 ..< tokens {
 		cpu.mat_vec_pair(gate_out, up_out, gate, up, x[token*cols:][:cols], &scratch)
 		cpu.swiglu(gate_out, gate_out, up_out)
-		expect_slices_close(t, "fused swiglu", dst[token*rows:][:rows], gate_out, 1e-5)
+		expect_slices_close(t, "prefill swiglu", dst[token*rows:][:rows], gate_out, 1e-5)
 	}
 }
 
@@ -605,20 +600,21 @@ lfm3_batch_logits_match_decode :: proc(t: ^testing.T) {
 	out := make([]f32, len(tokens)*vocab)
 	defer delete(out)
 
-	logits := lfm3_forward_batch_logits(
-		&model.weights,
-		&model.state_a,
-		&model.scratch,
-		&model.pool,
-		tokens[:],
-		0,
-		out,
-	)
-	if !testing.expect(t, logits != nil, "the prefill produced every logit") {
-		return
+	start := 0
+	for end in ([3]int{1, SYNTHETIC_WINDOW + 1, len(tokens)}) {
+		logits := lfm3_forward_batch_logits(
+			&model.weights,
+			&model.state_a,
+			&model.scratch,
+			&model.pool,
+			tokens[start:end],
+			start,
+			out[start*vocab:end*vocab],
+		)
+		testing.expect_value(t, len(logits), (end - start)*vocab)
+		testing.expect_value(t, model.state_a.pos, end)
+		start = end
 	}
-	testing.expect_value(t, len(logits), len(tokens)*vocab)
-	testing.expect_value(t, model.state_a.pos, len(tokens))
 
 	decoded := make([]f32, vocab)
 	defer delete(decoded)
@@ -636,7 +632,7 @@ lfm3_batch_logits_match_decode :: proc(t: ^testing.T) {
 			return
 		}
 		copy(decoded, step)
-		row := logits[position*vocab:][:vocab]
+		row := out[position*vocab:][:vocab]
 		cosine := forward_test_cosine(row, decoded)
 		testing.expectf(t, cosine > 0.9999, "position %d: cosine is %.9f", position, cosine)
 		testing.expect_value(t, forward_test_argmax(row), forward_test_argmax(decoded))

@@ -2,12 +2,10 @@
 package cpu
 
 import "base:intrinsics"
-import "core:math"
 import "core:simd/x86"
 import "../quant"
 
-// Zen 3 vector kernels for the fused quantized products, the attention inner
-// loops and the activation quantizers.
+// Zen 3 vector kernels for the fused quantized products and activation quantizers.
 //
 // Every procedure here declares the target features it needs, so the compiler
 // may emit VEX/FMA encodings without a per-call check; the whole file is also
@@ -32,11 +30,6 @@ import "../quant"
 
 @(private = "file")
 VEC_FEATURES :: "sse2,ssse3,sse4.1,avx,avx2,fma,f16c"
-
-// The softmax passes start below every real logit. Kept outside the feature gate
-// so `core:math` is referenced on targets that do not emit the kernels.
-@(private = "file")
-NEG_INF_F32 :: -math.INF_F32
 
 when AVX2_KERNELS {
 	// -----------------------------------------------------------------------
@@ -912,178 +905,6 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		for r in 0..<4 {
 			bf16_row_n(w[r], n, xs, &out[r*TL])
-		}
-	}
-
-	// -----------------------------------------------------------------------
-	// Attention inner loops
-	// -----------------------------------------------------------------------
-
-	// Q·K for one query head: four vector accumulator chains plus a scalar tail,
-	// with the same reduction tree for the F32 and F16 cache variants.
-	@(private = "file", enable_target_feature = VEC_FEATURES)
-	head_dot_f32 :: #force_inline proc "c" (
-		q: [^]f32,
-		k: [^]f32,
-		n: int,
-	) -> f32 #no_bounds_check {
-		nv := n - n%8
-		a0 := x86._mm256_setzero_ps()
-		a1 := x86._mm256_setzero_ps()
-		a2 := x86._mm256_setzero_ps()
-		a3 := x86._mm256_setzero_ps()
-		i := 0
-		for ; i+32 <= nv; i += 32 {
-			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f32x8(k[i:]), a0)
-			a1 = x86._mm256_fmadd_ps(load_f32x8(q[i+8:]), load_f32x8(k[i+8:]), a1)
-			a2 = x86._mm256_fmadd_ps(load_f32x8(q[i+16:]), load_f32x8(k[i+16:]), a2)
-			a3 = x86._mm256_fmadd_ps(load_f32x8(q[i+24:]), load_f32x8(k[i+24:]), a3)
-		}
-		for ; i < nv; i += 8 {
-			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f32x8(k[i:]), a0)
-		}
-		sum := hsum_f32x8(x86._mm256_add_ps(x86._mm256_add_ps(a0, a1), x86._mm256_add_ps(a2, a3)))
-		for ; i < n; i += 1 {
-			sum += q[i]*k[i]
-		}
-		return sum
-	}
-
-	@(private = "file", enable_target_feature = VEC_FEATURES)
-	head_dot_f16 :: #force_inline proc "c" (
-		q: [^]f32,
-		k: [^]u16,
-		n: int,
-	) -> f32 #no_bounds_check {
-		nv := n - n%8
-		a0 := x86._mm256_setzero_ps()
-		a1 := x86._mm256_setzero_ps()
-		a2 := x86._mm256_setzero_ps()
-		a3 := x86._mm256_setzero_ps()
-		i := 0
-		for ; i+32 <= nv; i += 32 {
-			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f16x8(k[i:]), a0)
-			a1 = x86._mm256_fmadd_ps(load_f32x8(q[i+8:]), load_f16x8(k[i+8:]), a1)
-			a2 = x86._mm256_fmadd_ps(load_f32x8(q[i+16:]), load_f16x8(k[i+16:]), a2)
-			a3 = x86._mm256_fmadd_ps(load_f32x8(q[i+24:]), load_f16x8(k[i+24:]), a3)
-		}
-		for ; i < nv; i += 8 {
-			a0 = x86._mm256_fmadd_ps(load_f32x8(q[i:]), load_f16x8(k[i:]), a0)
-		}
-		sum := hsum_f32x8(x86._mm256_add_ps(x86._mm256_add_ps(a0, a1), x86._mm256_add_ps(a2, a3)))
-		for ; i < n; i += 1 {
-			sum += q[i]*quant.f16_to_f32(k[i])
-		}
-		return sum
-	}
-
-	// Attention for one (token, head) pair against a F32 or F16 KV cache.
-	// `k_cache`/`v_cache` are typed views over the full cache, indexed by absolute
-	// position. The two-pass softmax (max first, then normalize) is kept so no
-	// per-key logit buffer is needed.
-	@(enable_target_feature = VEC_FEATURES)
-	attention_head_f32_avx2 :: proc "c" (
-		out_head, q_head: []f32,
-		k_cache, v_cache: []f32,
-		kv_dim, head_dim, kv_head, first_key, last_key: int,
-		scale: f32,
-	) #no_bounds_check {
-		k_off := kv_head*head_dim
-		nv := head_dim - head_dim%8
-
-		max_score := NEG_INF_F32
-		for key_pos in first_key..=last_key {
-			row := key_pos*kv_dim + k_off
-			score := head_dot_f32(raw_data(q_head), &k_cache[row], head_dim)*scale
-			if score > max_score {
-				max_score = score
-			}
-		}
-
-		zero := x86._mm256_setzero_ps()
-		for i in 0..<nv/8 {
-			x86._mm256_storeu_ps(&out_head[i*8], zero)
-		}
-		for d in nv..<head_dim {
-			out_head[d] = 0
-		}
-		sum := f32(0)
-		for key_pos in first_key..=last_key {
-			k_row := key_pos*kv_dim + k_off
-			v_row := k_row
-			weight := math.exp_f32(head_dot_f32(raw_data(q_head), &k_cache[k_row], head_dim)*scale - max_score)
-			sum += weight
-			w := x86._mm256_set1_ps(weight)
-			for i in 0..<nv/8 {
-				x86._mm256_storeu_ps(
-					&out_head[i*8],
-					x86._mm256_fmadd_ps(w, load_f32x8(&v_cache[v_row+i*8]), load_f32x8(&out_head[i*8])),
-				)
-			}
-			for d in nv..<head_dim {
-				out_head[d] += weight*v_cache[v_row+d]
-			}
-		}
-		inv := 1.0/sum
-		iv := x86._mm256_set1_ps(inv)
-		for i in 0..<nv/8 {
-			x86._mm256_storeu_ps(&out_head[i*8], x86._mm256_mul_ps(load_f32x8(&out_head[i*8]), iv))
-		}
-		for d in nv..<head_dim {
-			out_head[d] *= inv
-		}
-	}
-
-	@(enable_target_feature = VEC_FEATURES)
-	attention_head_f16_avx2 :: proc "c" (
-		out_head, q_head: []f32,
-		k_cache, v_cache: []u16,
-		kv_dim, head_dim, kv_head, first_key, last_key: int,
-		scale: f32,
-	) #no_bounds_check {
-		k_off := kv_head*head_dim
-		nv := head_dim - head_dim%8
-
-		max_score := NEG_INF_F32
-		for key_pos in first_key..=last_key {
-			row := key_pos*kv_dim + k_off
-			score := head_dot_f16(raw_data(q_head), &k_cache[row], head_dim)*scale
-			if score > max_score {
-				max_score = score
-			}
-		}
-
-		zero := x86._mm256_setzero_ps()
-		for i in 0..<nv/8 {
-			x86._mm256_storeu_ps(&out_head[i*8], zero)
-		}
-		for d in nv..<head_dim {
-			out_head[d] = 0
-		}
-		sum := f32(0)
-		for key_pos in first_key..=last_key {
-			k_row := key_pos*kv_dim + k_off
-			v_row := k_row
-			weight := math.exp_f32(head_dot_f16(raw_data(q_head), &k_cache[k_row], head_dim)*scale - max_score)
-			sum += weight
-			w := x86._mm256_set1_ps(weight)
-			for i in 0..<nv/8 {
-				x86._mm256_storeu_ps(
-					&out_head[i*8],
-					x86._mm256_fmadd_ps(w, load_f16x8(&v_cache[v_row+i*8]), load_f32x8(&out_head[i*8])),
-				)
-			}
-			for d in nv..<head_dim {
-				out_head[d] += weight*quant.f16_to_f32(v_cache[v_row+d])
-			}
-		}
-		inv := 1.0/sum
-		iv := x86._mm256_set1_ps(inv)
-		for i in 0..<nv/8 {
-			x86._mm256_storeu_ps(&out_head[i*8], x86._mm256_mul_ps(load_f32x8(&out_head[i*8]), iv))
-		}
-		for d in nv..<head_dim {
-			out_head[d] *= inv
 		}
 	}
 
