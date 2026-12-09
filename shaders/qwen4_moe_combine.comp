@@ -42,15 +42,21 @@ void main() {
 		return;
 	}
 
+	uint gpu_experts = params.gpu_experts;
+	bool has_cpu_partial = params.has_cpu_partial != 0u;
+	if (params.has_cpu_partial == 2u) {
+		gpu_experts = uint(routed_weights.values[params.gpu_experts]);
+		has_cpu_partial = routed_weights.values[params.gpu_experts + 1u] != 0.0;
+	}
 	float sum = 0.0;
-	for (uint expert = 0u; expert < params.gpu_experts; ++expert) {
+	for (uint expert = 0u; expert < gpu_experts; ++expert) {
 		sum = fma(
 			routed_weights.values[expert],
 			routed_experts.values[expert * params.width + index],
 			sum);
 	}
 	sum = fma(sigmoid(shared_gate.value), shared_expert.values[index], sum);
-	if (params.has_cpu_partial != 0u) {
+	if (has_cpu_partial) {
 		sum += cpu_partial.values[index];
 	}
 	output_data.values[index] = sum;

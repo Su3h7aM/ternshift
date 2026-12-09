@@ -1,4 +1,4 @@
-"""Generate an Odin overlay that stops tests on real Vulkan fence failures.
+"""Generate an Odin overlay that stops tests on real Vulkan wait failures.
 
 Run `python3 tools/guard_vk_fences.py build/vk-guard` and pass the printed
 path to Odin as `-overlay:<path>`.
@@ -16,23 +16,28 @@ def main():
     command = Path(__file__).resolve().parents[1] / "src/vk/command.odin"
     source = command.read_text()
     imports = 'import "vendor:vulkan"'
-    original = "\tresult := wait_fences(ctx, fence, timeout)"
-    if source.count(imports) != 1 or source.count(original) != 1:
+    waits = (
+        "wait_fences(ctx, fence, timeout)",
+        "vulkan.WaitSemaphores(ctx.device, &info, timeout)",
+    )
+    if source.count(imports) != 1 or any(source.count(wait) != 1 for wait in waits):
         raise SystemExit(f"Vulkan submission code changed in {command}")
 
     source = source.replace(imports, 'import "core:fmt"\nimport "core:os"\nimport "core:time"\n' + imports)
-    source = source.replace(
-        original,
-        """	real_device := ctx.device != nil
+    for wait in waits:
+        guarded_wait = wait.replace(", timeout)", ", guard_timeout)")
+        source = source.replace(
+            f"\tresult := {wait}",
+            f"""	real_device := ctx.device != nil
 	guard_timeout := min(timeout, 2_000_000_000) if real_device else timeout
 	started := time.tick_now()
-	result := wait_fences(ctx, fence, guard_timeout)
+	result := {guarded_wait}
 	elapsed := time.tick_since(started)
-	if real_device && (elapsed >= 2*time.Second || result == .TIMEOUT || result == .ERROR_DEVICE_LOST) {
+	if real_device && (elapsed >= 2*time.Second || result == .TIMEOUT || result == .ERROR_DEVICE_LOST) {{
 		fmt.eprintfln("GPU STOP %v after %.3f ms", result, time.duration_milliseconds(elapsed))
 		os.exit(125 if result == .ERROR_DEVICE_LOST else 124)
-	}""",
-    )
+	}}""",
+        )
     args.output.mkdir(parents=True, exist_ok=True)
     replacement = args.output.resolve() / "guarded_command.txt"
     replacement.write_text(source)

@@ -907,6 +907,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// the overlapping experts and next-layer submissions, and every token reuses
 	// them, so a decode step allocates no Vulkan submission objects.
 	decode_submits:    [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources,
+	decode_graph:      Qwen4_Vk_Decode_Graph,
 	// host_reclaimed_bytes accumulates the page-aligned host ranges handed
 	// back with MADV_DONTNEED after their tensors reached DEVICE_LOCAL.
 	host_reclaimed_bytes: u64,
@@ -1258,6 +1259,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		for &slot in executor.decode_submits {
 			vk.destroy_command_resources(&executor.ctx, &slot)
 		}
+		qwen4_vk_decode_graph_destroy(executor, loc)
 		vk.destroy_buffer(&executor.ctx, &executor.transfer_staging)
 		for &pipeline in executor.pipelines.gemv {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -1551,6 +1553,8 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 	params: rawptr,
 	params_size: u32,
 	lanes_per_row_log2: ^u32,
+	indirect: ^vk.Buffer = nil,
+	indirect_offset: u64 = 0,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if set == 0 || count <= 0 {
 		return .Invalid_Argument
@@ -1568,6 +1572,10 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, params, params_size)
+	if indirect != nil {
+		vk.cmd_dispatch_indirect(command, indirect, indirect_offset)
+		return .None
+	}
 	inputs := count
 	if matrices == 2 {
 		inputs = 1
@@ -1595,6 +1603,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
 	layer: int,
+	indirect := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
@@ -1606,35 +1615,43 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	if !gate_ok {
 		return .Unsupported_Weights
 	}
-	entry_count, group_count, plan_ok := qwen4_vk_hybrid_batched_plan(
-		executor.slab_indices[:top_k],
-		executor.gpu_slots_host[:top_k],
-		qwen4_vk_hybrid_slabs_per_chunk(executor),
-		executor.slab_stride,
-		executor.up_offset,
-		executor.down_offset,
-		executor.batched_entries,
-		executor.batched_groups,
-	)
-	if !plan_ok {
-		return .Invalid_Argument
-	}
-	groups := executor.batched_groups[:group_count]
-	for group in groups {
-		if group.chunk < 0 || group.chunk >= len(executor.batched_sets) {
+	args: ^vk.Buffer
+	groups := executor.decode_graph.groups
+	if indirect {
+		args = &executor.decode_graph.indirect
+	} else {
+		entry_count, group_count, plan_ok := qwen4_vk_hybrid_batched_plan(
+			executor.slab_indices[:top_k],
+			executor.gpu_slots_host[:top_k],
+			qwen4_vk_hybrid_slabs_per_chunk(executor),
+			executor.slab_stride,
+			executor.up_offset,
+			executor.down_offset,
+			executor.batched_entries,
+			executor.batched_groups,
+		)
+		if !plan_ok {
 			return .Invalid_Argument
 		}
-	}
-	if entry_count > 0 {
-		mem.copy(
-			executor.buffers.batched_table.mapped,
-			raw_data(executor.batched_entries[:entry_count]),
-			entry_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry),
-		)
-		executor.counters.batched_blocks += 1
+		groups = executor.batched_groups[:group_count]
+		for group in groups {
+			if group.chunk < 0 || group.chunk >= len(executor.batched_sets) {
+				return .Invalid_Argument
+			}
+		}
+		if entry_count > 0 {
+			mem.copy(
+				executor.buffers.batched_table.mapped,
+				raw_data(executor.batched_entries[:entry_count]),
+				entry_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry),
+			)
+			executor.counters.batched_blocks += 1
+		}
 	}
 	dispatches := 0
-	defer executor.counters.expert_dispatches += u64(dispatches)
+	defer if !indirect {
+		executor.counters.expert_dispatches += u64(dispatches)
+	}
 
 	// Phase 1.
 	for group in groups {
@@ -1648,6 +1665,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 		qwen4_vk_hybrid_dispatch_batched(
 			executor, command, &executor.pipelines.moe_gate_up, executor.batched_sets[group.chunk].gate_up,
 			gate_kernel, ff, width, group.count, 2, &params, u32(size_of(params)), &params.lanes_per_row_log2,
+			args, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE,
 		) or_return
 		dispatches += 1
 	}
@@ -1684,6 +1702,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 		qwen4_vk_hybrid_dispatch_batched(
 			executor, command, &executor.pipelines.moe_down, executor.batched_sets[group.chunk].down,
 			.Q5_K, width, ff, group.count, 1, &params, u32(size_of(params)), &params.lanes_per_row_log2,
+			args, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE + size_of(vulkan.DispatchIndirectCommand),
 		) or_return
 		dispatches += 1
 	}
@@ -2068,6 +2087,7 @@ qwen4_vk_hybrid_moe_drain :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 
 @(private)
 qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	qwen4_vk_decode_graph_wait(executor) or_return
 	ctx := &executor.ctx
 	combine := &executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT]
 	experts := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
@@ -2394,17 +2414,70 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		state.scratch.embd,
 	)
 	mem.copy(tb.embd_buf.mapped, raw_data(state.scratch.embd[:width]), width*size_of(f32))
-	if weights.blocks[0].has_ple {
-		if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
-			return nil, ple_err
+	if qwen4_vk_decode_graph_supported(executor) {
+		for &block in weights.blocks {
+			if block.has_ple {
+				if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
+					return nil, ple_err
+				}
+				break
+			}
 		}
+		if graph_err := qwen4_vk_decode_graph_run(executor, state, scratch, pool, pos, compute_logits, argmax_out != nil); graph_err != .None {
+			return nil, graph_err
+		}
+		trunk_submitted = true
+	} else {
+		if forward_err := qwen4_vk_hybrid_decode_legacy(
+			executor, state, scratch, pool, token_id, pos, compute_logits, argmax_out != nil, &trunk_submitted,
+		); forward_err != .None {
+			return nil, forward_err
+		}
+	}
+
+	if compute_logits && argmax_out != nil {
+		argmax_out^ = qwen4_vk_hybrid_argmax_finish(executor)
+		if argmax_out^ < 0 {
+			return nil, .Non_Finite_Logits
+		}
+	} else if compute_logits {
+		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
+	}
+	mem.copy(raw_data(state.res_hc), tb.res_readback.mapped, hidden*size_of(f32))
+	if state.ple.has_table {
+		state.ple.history[0] = state.ple.history[1]
+		state.ple.history[1] = token_id
+	}
+	state.pos = pos+1
+	executor.counters.tokens += 1
+	if executor.residency_phase == .Decode {
+		executor.decode_tokens += 1
+	}
+	executor.profile.forwards += 1
+	if !compute_logits || argmax_out != nil {
+		return nil, .None
+	}
+	return state.scratch.logits, .None
+}
+
+@(private)
+qwen4_vk_hybrid_decode_legacy :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
+	token_id: i32, pos: int, compute_logits, argmax: bool, trunk_submitted: ^bool,
+) -> (err: Qwen4_Vk_Hybrid_Error) {
+	weights := executor.weights
+	cfg := &weights.cfg
+	width := cfg.embedding_length
+	tb := &executor.trunk_buffers
+	if weights.blocks[0].has_ple {
+		qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id) or_return
 	}
 
 	// ---- layer 0 dense block (expand + dense) -----------------------------
 	trunk_wall := qwen4_vk_hybrid_tick(executor)
 	command, command_err := vk.cmd_begin_reuse(&executor.ctx, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT])
 	if command_err != .None {
-		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
+		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
 	qwen4_vk_hybrid_stamp_reset(executor, &command)
 	qwen4_vk_hybrid_stamp(executor, &command, 0)
@@ -2413,17 +2486,17 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	vk.cmd_barrier_compute(&command)
 	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &command, 0, pos, false); dense_err != .None {
 		vk.cmd_abandon_reuse(&command)
-		return nil, dense_err
+		return dense_err
 	}
 	qwen4_vk_hybrid_stamp(executor, &command, 2)
 	qwen4_vk_hybrid_stamp(executor, &command, 3)
 	vk.cmd_barrier_host_read(&command)
 	if command_err = vk.cmd_end_and_submit_reuse(&executor.ctx, &command, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]); command_err != .None {
-		return nil, qwen4_vk_hybrid_vk_failure(executor, command_err)
+		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
-	trunk_submitted = true
+	trunk_submitted^ = true
 	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]); wait_err != .None {
-		return nil, qwen4_vk_hybrid_vk_failure(executor, wait_err)
+		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 	}
 	if executor.profile_enabled && executor.stamps.valid {
 		executor.profile.trunk_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 2)
@@ -2444,14 +2517,14 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 			executor, layer, executor.decode_tokens, state.scratch.mixed, scratch, pool, true, qwen4_router_on_gpu(executor.router_mode),
 		)
 		if moe_err != .None {
-			return nil, moe_err
+			return moe_err
 		}
 
 		last := layer+1 == cfg.trunk_block_count
 		next_has_ple := !last && weights.blocks[layer+1].has_ple
 		if next_has_ple {
 			if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
-				return nil, ple_err
+				return ple_err
 			}
 		}
 
@@ -2460,7 +2533,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		next_wall := qwen4_vk_hybrid_tick(executor)
 		next_cmd, next_err := qwen4_vk_hybrid_moe_combine_begin(executor, moe)
 		if next_err != .None {
-			return nil, next_err
+			return next_err
 		}
 		vk.cmd_barrier_compute(&next_cmd)
 		if last || next_has_ple {
@@ -2471,37 +2544,15 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		if !last {
 			if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos, !next_has_ple); dense_err != .None {
 				vk.cmd_abandon_reuse(&next_cmd)
-				return nil, dense_err
+				return dense_err
 			}
-		} else {
-			qwen4_vk_hybrid_cmd_copy_begin(&next_cmd)
-			qwen4_vk_hybrid_cmd_copy_raw(&next_cmd, &tb.res_hc, 0, &tb.res_readback, 0, u64(hidden)*size_of(f32))
-			qwen4_vk_hybrid_cmd_copy_end(&next_cmd, true)
-			vk.cmd_barrier_compute(&next_cmd)
-			if compute_logits {
-				if head_err := qwen4_vk_hybrid_record_hc_premix(
-					executor, &next_cmd, executor.head_hc,
-					executor.head_down_set, executor.head_up_set,
-					executor.head_down_kernel, executor.head_up_kernel, cfg.hc_low_rank,
-				); head_err != .None {
-					vk.cmd_abandon_reuse(&next_cmd)
-					return nil, head_err
-				}
-				vk.cmd_barrier_compute(&next_cmd)
-				qwen4_vk_hybrid_stamp(executor, &next_cmd, 2)
-				if gemv_err := qwen4_vk_hybrid_dispatch_gemv(executor, &next_cmd, executor.output_kernel, executor.output_set, cfg.vocab_size, width, 0); gemv_err != .None {
-					vk.cmd_abandon_reuse(&next_cmd)
-					return nil, gemv_err
-				}
-				if argmax_out != nil {
-					vk.cmd_barrier_compute(&next_cmd)
-					qwen4_vk_hybrid_dispatch_argmax(executor, &next_cmd)
-				}
-			}
+		} else if tail_err := qwen4_vk_hybrid_record_decode_tail(executor, &next_cmd, state.hidden, compute_logits, argmax, stamp = true); tail_err != .None {
+			vk.cmd_abandon_reuse(&next_cmd)
+			return tail_err
 		}
 		qwen4_vk_hybrid_stamp(executor, &next_cmd, 3)
 		if end_err := qwen4_vk_hybrid_moe_combine_end(executor, &next_cmd, moe); end_err != .None {
-			return nil, end_err
+			return end_err
 		}
 		if executor.profile_enabled && executor.stamps.valid {
 			executor.profile.combine_ns += qwen4_vk_hybrid_stamp_elapsed(executor, 0, 1)
@@ -2530,29 +2581,37 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		}
 	}
 
-	if compute_logits && argmax_out != nil {
-		argmax_out^ = qwen4_vk_hybrid_argmax_finish(executor)
-		if argmax_out^ < 0 {
-			return nil, .Non_Finite_Logits
-		}
-	} else if compute_logits {
-		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_record_decode_tail :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, hidden: int,
+	compute_logits, argmax: bool, stamp := false,
+) -> (err: Qwen4_Vk_Hybrid_Error) {
+	cfg := &executor.weights.cfg
+	tb := &executor.trunk_buffers
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.res_hc, 0, &tb.res_readback, 0, u64(hidden)*size_of(f32))
+	qwen4_vk_hybrid_cmd_copy_end(command, true)
+	vk.cmd_barrier_compute(command)
+	if !compute_logits {
+		return .None
 	}
-	mem.copy(raw_data(state.res_hc), tb.res_readback.mapped, hidden*size_of(f32))
-	if state.ple.has_table {
-		state.ple.history[0] = state.ple.history[1]
-		state.ple.history[1] = token_id
+	qwen4_vk_hybrid_record_hc_premix(
+		executor, command, executor.head_hc, executor.head_down_set, executor.head_up_set,
+		executor.head_down_kernel, executor.head_up_kernel, cfg.hc_low_rank,
+	) or_return
+	vk.cmd_barrier_compute(command)
+	if stamp {
+		qwen4_vk_hybrid_stamp(executor, command, 2)
 	}
-	state.pos = pos+1
-	executor.counters.tokens += 1
-	if executor.residency_phase == .Decode {
-		executor.decode_tokens += 1
+	qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, executor.output_set, cfg.vocab_size, cfg.embedding_length, 0) or_return
+	if argmax {
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_hybrid_dispatch_argmax(executor, command)
 	}
-	executor.profile.forwards += 1
-	if !compute_logits || argmax_out != nil {
-		return nil, .None
-	}
-	return state.scratch.logits, .None
+	return .None
 }
 
 // QWEN4_VK_HYBRID_ARGMAX_STRIDE mirrors LANES * PER_THREAD in
@@ -3684,7 +3743,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.gpu_weights, u64(cfg.expert_used_count*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.gpu_weights, u64((cfg.expert_used_count+2)*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.shared_out, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
@@ -3709,10 +3768,12 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	); err != .None {
 		return err
 	}
+	slabs_per_chunk := qwen4_vk_hybrid_slabs_per_chunk(executor)
+	chunk_count := max(1, (executor.residency.total_slabs+slabs_per_chunk-1)/slabs_per_chunk)
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
 		&executor.buffers.batched_table,
-		u64(cfg.expert_used_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry)),
+		u64(chunk_count*cfg.expert_used_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry)),
 		.Host_Visible,
 	); err != .None {
 		return err
@@ -3737,11 +3798,6 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		return .Out_Of_Memory
 	}
 	executor.slabs = slabs
-	slabs_per_chunk := int(QWEN4_VK_HYBRID_SLAB_CHUNK_BYTES/executor.slab_stride)
-	if slabs_per_chunk <= 0 {
-		slabs_per_chunk = 1
-	}
-	chunk_count := (total_slabs+slabs_per_chunk-1)/slabs_per_chunk
 	pool, pool_err := make([]vk.Buffer, chunk_count, executor.allocator, loc)
 	if pool_err != nil {
 		return .Out_Of_Memory
@@ -4160,7 +4216,7 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 		u64(len(executor.slabs))*u64(2+executor.batch_slots) + 3 +
 		u64(len(executor.slab_pool))*2
 	if executor.trunk_enabled {
-		set_count += u64(len(executor.layers))*26 + 8
+		set_count += u64(len(executor.layers))*26 + 9
 	}
 	// Descriptors are budgeted at the widest set (the 16-binding QSA set);
 	// over-provisioning the arena is cheaper than auditing every set shape.
@@ -4885,6 +4941,9 @@ qwen4_vk_hybrid_destroy_trunk_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executo
 // reclaimed when the arena is destroyed; a rebind simply stops using them.
 @(private)
 qwen4_vk_hybrid_destroy_bind_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	for &layer in executor.decode_graph.layers {
+		layer.route_cached = false
+	}
 	bind := &executor.trunk_bind
 	buffers := [10]^vk.Buffer{
 		&bind.recurrent, &bind.conv, &bind.k_cache, &bind.v_cache, &bind.idx_raw,
@@ -5965,6 +6024,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	layer: int,
 	pos: int,
 	inject_attn: bool,
+	copy_expert_input := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
@@ -6007,6 +6067,9 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
+	if copy_expert_input {
+		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &executor.buffers.input, 0, u64(cfg.embedding_length)*size_of(f32))
+	}
 	if qwen4_router_on_gpu(executor.router_mode) {
 		vk.cmd_barrier_compute(command)
 		if err := qwen4_vk_hybrid_dispatch_gemv(
@@ -6254,18 +6317,19 @@ qwen4_vk_hybrid_dispatch_combine :: proc(
 	command: ^vk.Command,
 	width, gpu_count: int,
 	has_cpu_partial: bool,
+	device_route := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	pipeline := &executor.pipelines.combine
 	params := Qwen4_Vk_Hybrid_Combine_Params{
 		width           = u32(width),
 		gpu_experts     = u32(gpu_count),
-		has_cpu_partial = has_cpu_partial ? 1 : 0,
+		has_cpu_partial = device_route ? 2 : u32(has_cpu_partial),
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, executor.combine_set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	read_elements := (gpu_count+1+int(has_cpu_partial))*width + gpu_count + 1
-	vk.cmd_dispatch(command, u32((width+63)/64), read_bytes = u64(read_elements)*size_of(f32))
+	vk.cmd_dispatch(command, u32((width+63)/64), read_bytes = device_route ? 0 : u64(read_elements)*size_of(f32))
 	return .None
 }
 

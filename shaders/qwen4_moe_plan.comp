@@ -1,0 +1,90 @@
+#version 460
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Selected_Ids {
+	uint values[];
+} selected_ids;
+
+layout(std430, binding = 1) readonly buffer Selected_Weights {
+	float values[];
+} selected_weights;
+
+layout(std430, binding = 2) readonly buffer Residency {
+	int slabs[];
+} residency;
+
+layout(std430, binding = 3) writeonly buffer Expert_Table {
+	uvec4 entries[];
+} expert_table;
+
+layout(std430, binding = 4) buffer Dispatches {
+	uint words[];
+} dispatches;
+
+layout(std430, binding = 5) writeonly buffer Combine_Weights {
+	float values[];
+} combine_weights;
+
+layout(std430, binding = 6) writeonly buffer Route_Readback {
+	uint values[];
+} route_readback;
+
+layout(push_constant) uniform Params {
+	uint layer;
+	uint experts;
+	uint top_k;
+	uint chunks;
+	uint slabs_per_chunk;
+	uint stride;
+	uint up_offset;
+	uint down_offset;
+	uint gate_groups;
+	uint down_groups;
+} params;
+
+void main() {
+	for (uint chunk = 0u; chunk < params.chunks; ++chunk) {
+		uint base = chunk * 6u;
+		dispatches.words[base] = params.gate_groups;
+		dispatches.words[base + 1u] = 0u;
+		dispatches.words[base + 2u] = 1u;
+		dispatches.words[base + 3u] = params.down_groups;
+		dispatches.words[base + 4u] = 0u;
+		dispatches.words[base + 5u] = 1u;
+	}
+
+	uint gpu_count = 0u;
+	uint cpu_count = 0u;
+	uint valid = 1u;
+	uint readback_base = params.layer * (2u + 3u * params.top_k);
+	uint ids_base = readback_base + 2u + 2u * params.top_k;
+	for (uint rank = 0u; rank < params.top_k; ++rank) {
+		uint expert = selected_ids.values[rank];
+		route_readback.values[ids_base + rank] = expert;
+		if (expert >= params.experts) {
+			valid = 0u;
+			continue;
+		}
+		float weight = selected_weights.values[rank];
+		int slab = residency.slabs[params.layer * params.experts + expert];
+		if (slab < 0) {
+			uint miss = readback_base + 2u + 2u * cpu_count++;
+			route_readback.values[miss] = expert;
+			route_readback.values[miss + 1u] = floatBitsToUint(weight);
+			continue;
+		}
+		uint chunk = uint(slab) / params.slabs_per_chunk;
+		uint offset = (uint(slab) % params.slabs_per_chunk) * params.stride;
+		uint args = chunk * 6u;
+		uint entry = dispatches.words[args + 1u]++;
+		dispatches.words[args + 4u] = entry + 1u;
+		expert_table.entries[chunk * params.top_k + entry] =
+			uvec4(offset, offset + params.up_offset, offset + params.down_offset, gpu_count);
+		combine_weights.values[gpu_count++] = weight;
+	}
+	combine_weights.values[params.top_k] = float(gpu_count);
+	combine_weights.values[params.top_k + 1u] = float(cpu_count);
+	route_readback.values[readback_base] = cpu_count;
+	route_readback.values[readback_base + 1u] = valid;
+}
