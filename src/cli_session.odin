@@ -202,6 +202,7 @@ open_session :: proc(
 	score_batch: int = 0,
 	cache_before_load: ^Maybe(u64) = nil,
 	qwen4_mtp: bool = false,
+	qwen4_slab_limit: int = 0,
 ) -> (
 	session: ^Session,
 	ok: bool,
@@ -250,6 +251,10 @@ open_session :: proc(
 		return session, false
 	}
 	session.arch = arch
+	if qwen4_slab_limit > 0 && (arch != .Qwen4 || device == .Cpu) {
+		fmt.eprintfln("ternshift: --slab-limit requires Qwen4 on Vulkan")
+		return session, false
+	}
 	if qwen4_mtp && arch != .Qwen4 {
 		fmt.eprintfln("ternshift: --mtp requires a Qwen4 model")
 		return session, false
@@ -316,9 +321,11 @@ open_session :: proc(
 			vk_profile,
 			resources.gpu.low_priority,
 			mtp_reserve,
+			qwen4_slab_limit,
 		); failure != "" {
-			if device == .Vk || qwen4_mtp {
-				fmt.eprintfln("ternshift: %s needs a Vulkan compute device: %s", "--mtp" if qwen4_mtp else "--device vk", failure)
+			if device == .Vk || qwen4_mtp || qwen4_slab_limit > 0 {
+				route := "--slab-limit" if qwen4_slab_limit > 0 else "--device vk"
+				fmt.eprintfln("ternshift: %s needs a Vulkan compute device: %s", "--mtp" if qwen4_mtp else route, failure)
 				return session, false
 			}
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU for Qwen4", failure)
@@ -479,48 +486,6 @@ open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int) -> (failu
 	return ""
 }
 
-// qwen4_residency_load loads the heat profile for `session`'s GGUF (every
-// shard, in order) into `out` when one exists and disk cache is enabled.
-// Returns the save path ("" when no fingerprint could be computed) and
-// whether a profile was loaded. A missing, stale or corrupt profile is a
-// normal cold start. Caller owns `out` and the returned path string.
-@(private = "file")
-qwen4_residency_load :: proc(session: ^Session, out: ^model.Residency_Profile) -> (path: string, loaded: bool) {
-	if session == nil || session.file == nil || out == nil || model.residency_profile_disk_cache_disabled() {
-		return "", false
-	}
-	paths: [dynamic]string
-	defer delete(paths)
-	for shard in session.file.shards {
-		append(&paths, shard.path)
-	}
-	if len(paths) == 0 {
-		return "", false
-	}
-	fingerprint, fp_err := model.residency_profile_fingerprint(paths[:])
-	if fp_err != .None {
-		return "", false
-	}
-	prof_path, path_err := model.residency_profile_path(fingerprint)
-	if path_err != .None {
-		return "", false
-	}
-	layers := session.qwen4.cfg.trunk_block_count
-	experts := session.qwen4.cfg.expert_count
-	fresh: model.Residency_Profile
-	if fresh_err := model.residency_profile_init(&fresh, fingerprint, layers, experts); fresh_err == .None {
-		loaded = true
-	}
-	profile, load_err := model.residency_profile_load(prof_path, fingerprint, layers, experts)
-	if load_err == .None {
-		model.residency_profile_destroy(&fresh)
-		out^ = profile
-	} else {
-		out^ = fresh
-	}
-	return prof_path, loaded
-}
-
 // qwen4_vk_exec_options maps the runtime resource profile onto the Qwen4
 // Vulkan executor options. `low_priority` comes straight from
 // `model.os_profile_compute_budget`, so a Balanced run keeps the driver's low
@@ -562,6 +527,7 @@ open_qwen4_vk_engine :: proc(
 	profile: bool,
 	low_priority: bool,
 	mtp_reserve: u64,
+	slab_limit: int,
 ) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Vk_Engine)
 	if allocation_err != nil {
@@ -586,14 +552,23 @@ open_qwen4_vk_engine :: proc(
 		return fmt.tprintf("cannot start %d threads: %v", threads, pool_err)
 	}
 
-	prof_path, prof_loaded := qwen4_residency_load(session, &engine.profile)
-	engine.profile_path = prof_path
+	if !model.residency_profile_disk_cache_disabled() {
+		cfg := &session.qwen4.cfg
+		load_err: model.Residency_Profile_Error
+		engine.profile, engine.profile_path, load_err = model.residency_profile_open_for_model(
+			session.file, cfg.trunk_block_count, cfg.expert_count,
+		)
+		if load_err != .None && load_err != .Not_Found {
+			fmt.eprintfln("ternshift: expert heat profile %q rejected (%v), starting cold", engine.profile_path, load_err)
+		}
+	}
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
 	options.max_seq = state.max_seq
 	options.reserved_vram_bytes = mtp_reserve
+	options.slab_limit = slab_limit
 	options.on_submit_timeout = fail_gpu_watchdog
-	options.residency_profile = prof_loaded ? &engine.profile : nil
-	options.profile_path = prof_path
+	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
+	options.profile_path = engine.profile_path
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
 	if exec_err != .None {
 		failure = model.qwen4_vk_hybrid_error_string(exec_err)

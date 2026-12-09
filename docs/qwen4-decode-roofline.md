@@ -77,7 +77,7 @@ Before the timed Ternshift process opened the model, the first GGUF shard had 11
 
 The AVX2 Q4_K/Q5_K kernel reached 34.32 GB/s versus 29.64 GB/s for seven CPU misses per layer. Total time across 40 layers fell from 17.95 to 15.50 ms. Each value comes from one timed pass after warmup.
 
-The RX 580 run continued a different 512-token slice of the same corpus for 128 decode forwards. All variants used 1,500 slabs, eight CPU threads, the Performance profile, and a native release build. The candidate combines the AVX2 change with rotation of the first layer eligible for each token's single residency promotion. The trained variant seeds the candidate from the first corpus prompt's saved heat.
+The RX 580 run continued a different 512-token slice of the same corpus for 128 decode forwards. All variants used 1,500 slabs, eight CPU threads, the Performance profile, and a native release build. The candidate combines the AVX2 change with rotation of the first layer eligible for each token's single residency promotion. The copied legacy profile had a different fingerprint, so the baseline and candidate started cold. The trained variant seeds the candidate from the first corpus prompt's saved heat.
 
 | Variant | Decode tok/s | Timed resident hits | Profiled CPU expert ms/token | Profiled compute gap ms/token | Peak VRAM MiB |
 |---|---:|---:|---:|---:|---:|
@@ -85,4 +85,16 @@ The RX 580 run continued a different 512-token slice of the same corpus for 128 
 | Candidate | 25.43 | 72.1% | 6.32 | 7.44 | 6,245 |
 | Candidate with trained heat | 26.50 | 71.0% | 6.85 | 9.34 | 6,212 |
 
-Page-cache residency across GGUF shards was 3.78, 18.30, and 20.21 GB before load, and 19.70, 20.16, and 20.06 GB at capture, respectively. The longest decode submit and fence wait were 2.32 and 3.29 ms. Including prefill, the maxima were 31.10 and 31.15 ms. The active clocks at both ends of each capture were 1,366 MHz GPU and 2,000 MHz memory. The throughput and hit rates come from one timed repetition per variant. Profiling runs separately, after that repetition, and residency can evolve between the two. The trained seed reached 71.0% timed hits against 72.1% with the shared starting seed. The fixed-corpus hit rates describe these two slices, with lower rates already observed on chat, prose, and code prompts.
+Page-cache residency across GGUF shards was 3.78, 18.30, and 20.21 GB before load, and 19.70, 20.16, and 20.06 GB at capture, respectively. The longest decode submit and fence wait were 2.32 and 3.29 ms. Including prefill, the maxima were 31.10 and 31.15 ms. The active clocks at both ends of each capture were 1,366 MHz GPU and 2,000 MHz memory. The throughput and hit rates come from one timed repetition per variant. Profiling runs separately, after that repetition, and residency can evolve between the two. The trained seed reached 71.0% timed hits against 72.1% for the cold-start candidate. The fixed-corpus hit rates describe these two slices, with lower rates already observed on chat, prose, and code prompts.
+
+## W19-G4 seeded slab capacity
+
+The capacity check used the same 512-token held-out slice, 128 decode forwards, eight threads and a native release build on the RX 580. The same fingerprint-matched v2 heat profile from the first corpus slice filled every available slab before prefill. Each case had one warmup and one timed repetition. The cap only reduces capacity within the existing execution profile's VRAM budget.
+
+| Profile | Slabs | Decode tok/s | Resident hits | Peak VRAM MiB | Profiled GPU wait for CPU ms/token |
+|---|---:|---:|---:|---:|---:|
+| Performance | 1,500 | 20.78 | 73.23% | 6,270 | 3.96 |
+| Performance | 1,941 | 25.41 | 79.84% | 7,076 | 2.53 |
+| Balanced | 1,688 | 23.18 | 76.86% | 6,577 | 3.99 |
+
+The 441 additional slabs represented about 800 MiB. Balanced left 1,615 MiB free at peak. First-shard page-cache residency before load was 21.75, 18.29 and 20.80 GB respectively. Across all cases the longest decode submit was 2.40 ms and the longest decode fence wait was 3.74 ms. These runs cover plain decode on one corpus continuation.

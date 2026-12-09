@@ -10,6 +10,7 @@ import "core:hash"
 import "core:os"
 import "core:slice"
 import "core:strconv"
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -20,8 +21,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	}
 
 	DECODE :: 128
-	variant, variant_set := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_VARIANT", context.allocator)
-	defer delete(variant)
+	variant := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_VARIANT", context.temp_allocator)
 	mode := Execution_Profile.Balanced
 	if profile, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE", context.allocator); found {
 		defer delete(profile)
@@ -49,26 +49,43 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		{"mtp-k4-hybrid", 4, 8, 16384, 0.5, true, false},
 		{"mtp-k3-gated", 3, 8, 16384, 0.5, true, true},
 	}
-	if variant_set && variant != "" && variant != "plain" {
+	variants := strings.split(variant, ",", context.temp_allocator)
+	plain_only := variant == "plain"
+	for selected in variants {
+		if variant == "" || plain_only {
+			break
+		}
 		known := false
 		for config in configs {
-			known = known || config.label == variant
+			known = known || config.label == selected
 		}
-		if !testing.expectf(t, known, "unknown speculative benchmark variant %q", variant) {
+		if !testing.expectf(t, known, "unknown speculative benchmark variant %q", selected) {
 			return
 		}
 	}
-	plain_only := variant == "plain"
-	contexts := [2]int{1024, 8192}
-	context_sizes := contexts[:]
+	freeze := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_FREEZE_L1", context.temp_allocator) == "1"
+	require_heat := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_SEED_HEAT", context.temp_allocator) == "1"
+	slab_limit: int
+	if limit := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_SLAB_LIMIT", context.temp_allocator); limit != "" {
+		parsed, valid := strconv.parse_int(limit)
+		if !testing.expectf(t, valid && parsed >= 0, "invalid expert slab limit %q", limit) {
+			return
+		}
+		slab_limit = parsed
+	}
+	case_filter := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_CASE", context.temp_allocator)
+	contexts := [3]int{512, 1024, 8192}
+	context_sizes := contexts[1:]
 	if selection, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT", context.allocator); found {
 		defer delete(selection)
 		switch selection {
 		case "", "all":
-		case "1024":
+		case "512":
 			context_sizes = contexts[:1]
+		case "1024":
+			context_sizes = contexts[1:2]
 		case "8192":
-			context_sizes = contexts[1:]
+			context_sizes = contexts[2:]
 		case:
 			testing.expectf(t, false, "unknown speculative benchmark context %q", selection)
 			return
@@ -113,7 +130,17 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	defer delete(source)
 	background := fmt.aprintf("Reference notes:\n%s\n\nReference implementation:\n%s", string(notes), string(source))
 	defer delete(background)
-	background_ids, background_err := tokenizer.encode(&tok, background, true)
+	corpus_file := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROMPT_FILE", context.temp_allocator)
+	corpus_text: []u8
+	defer delete(corpus_text)
+	if corpus_file != "" {
+		corpus_err: os.Error
+		corpus_text, corpus_err = os.read_entire_file(corpus_file, context.allocator)
+		if !testing.expectf(t, corpus_err == nil, "read benchmark prompt %q: %v", corpus_file, corpus_err) {
+			return
+		}
+	}
+	background_ids, background_err := tokenizer.encode(&tok, string(corpus_text) if corpus_file != "" else background, true)
 	if !testing.expectf(t, background_err == .None && len(background_ids) >= max_context, "encode context fixture: %v, got %d tokens, want at least %d", background_err, len(background_ids), max_context) {
 		return
 	}
@@ -157,42 +184,41 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	}
 	profile_verify := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY", context.temp_allocator) == "1"
 	profile_shaders := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_SHADERS", context.temp_allocator) == "1"
-	case_filter := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_CASE", context.temp_allocator)
-	seed_heat := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_SEED_HEAT", context.temp_allocator) == "1"
-	residency_profile: Residency_Profile
-	residency_profile_loaded := false
-	if seed_heat {
-		paths := make([dynamic]string, 0, len(file.shards), context.temp_allocator)
-		for shard in file.shards {
-			append(&paths, shard.path)
-		}
-		if fp, fp_err := residency_profile_fingerprint(paths[:]); fp_err == .None {
-			if prof_path, path_err := residency_profile_path(fp, context.temp_allocator); path_err == .None {
-				if loaded, load_err := residency_profile_load(prof_path, fp, weights.cfg.trunk_block_count, weights.cfg.expert_count); load_err == .None {
-					residency_profile = loaded
-					residency_profile_loaded = true
-				}
-			}
-		}
-	}
-	defer if residency_profile_loaded {
-		residency_profile_destroy(&residency_profile)
-	}
 	options := Qwen4_Vk_Hybrid_Options {
 		max_seq = max_seq,
-		vram_total_bytes = budget.vram_budget_bytes,
-		reserved_vram_bytes = reserve,
+		vram_total_bytes = max(1, budget.vram_budget_bytes) if budget.vram_known else 0,
+		reserved_vram_bytes = max(reserve, 256 << 20),
 		cpu_threads = max(1, budget.threads),
+		slab_limit = slab_limit,
 		low_priority = budget.gpu.low_priority,
 		profile = profile_verify,
-		residency_profile = &residency_profile if residency_profile_loaded else nil,
 		on_submit_timeout = timeout,
+	}
+	heat: Residency_Profile
+	heat_path: string
+	defer residency_profile_destroy(&heat)
+	defer delete(heat_path)
+	heat_err := Residency_Profile_Error.Not_Found
+	if !residency_profile_disk_cache_disabled() {
+		heat, heat_path, heat_err = residency_profile_open_for_model(file, weights.cfg.trunk_block_count, weights.cfg.expert_count)
+		if heat_err == .None {
+			options.residency_profile = &heat
+		} else if heat_err != .Not_Found {
+			fmt.eprintfln("[qwen4-spec] expert heat profile %q rejected (%v), starting cold", heat_path, heat_err)
+		}
+	}
+	if require_heat && !testing.expectf(t, heat_err == .None, "cannot seed expert heat from %q: %v", heat_path, heat_err) {
+		return
 	}
 	init_err := qwen4_vk_hybrid_init(&executor, &weights, options)
 	if !testing.expectf(t, init_err == .None, "init executor: %v (%v)", init_err, executor.last_vk_error) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
+	seeded_slabs := executor.residency.used_slabs
+	if require_heat && !testing.expectf(t, seeded_slabs > 0, "expert heat profile %q populated no slabs", heat_path) {
+		return
+	}
 	if !testing.expect(t, executor.trunk_enabled, "matrix requires the GPU trunk") {
 		return
 	}
@@ -227,18 +253,28 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	defer spec.shortlist = shortlist
 	mtp_bytes := spec.mtp.vram_device_bytes + spec.mtp.vram_host_bytes
 	fmt.printf(
-		"[qwen4-spec] %v, context capacity %d, frozen L1 (%d slabs), reserve %.1f MiB, block-40 %d experts (%.1f MiB), MTP %.1f MiB (%.1f slabs), driver delta %.1f MiB, shared head %v\n",
-		mode, max_seq, len(executor.slabs), f64(reserve)/(1<<20),
+		"[qwen4-spec] %v, context capacity %d, freeze after warmup %v, seeded %d/%d slabs, reserve %.1f MiB, block-40 %d experts (%.1f MiB), MTP %.1f MiB (%.1f slabs), driver delta %.1f MiB, shared head %v\n",
+		mode, max_seq, freeze, seeded_slabs, len(executor.slabs), f64(options.reserved_vram_bytes)/(1<<20),
 		spec.mtp.gpu.bank.count, f64(spec.mtp.gpu.bank.bytes)/(1<<20),
 		f64(mtp_bytes)/(1<<20), f64(mtp_bytes)/f64(executor.slab_stride),
 		(f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))-f64(vram_before))/(1<<20),
 		spec.shared_output,
 	)
 
-	cases := [?]struct{ name, suffix: string } {
+	cases := []struct{ name, suffix: string } {
 		{"code", "\n\nWrite a Python function that merges overlapping intervals in sorted order. Include a docstring and a usage example.\n```python\n"},
 		{"prose", "\n\nWrite the opening of a short story about a lighthouse keeper who receives a letter written in their own hand, dated forty years earlier.\n"},
 		{"chat", "\n\nUser: I missed the last train home and have a bike with me. What practical options should I check first?\nAssistant:"},
+	}
+	if corpus_file != "" {
+		cases = {{name = "corpus"}}
+	}
+	known_case := case_filter == ""
+	for prompt_case in cases {
+		known_case = known_case || case_filter == prompt_case.name
+	}
+	if !testing.expectf(t, known_case, "unknown speculative benchmark case %q", case_filter) {
+		return
 	}
 	for context_size in context_sizes {
 		qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
@@ -253,11 +289,11 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		if err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 			return
 		}
-		qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
 		for prompt_case in cases {
 			if case_filter != "" && case_filter != prompt_case.name {
 				continue
 			}
+			qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
 			suffix, suffix_err := tokenizer.encode(&tok, prompt_case.suffix, false)
 			if !testing.expectf(t, suffix_err == .None && len(suffix) <= 96, "encode %s: %v", prompt_case.name, suffix_err) {
 				return
@@ -284,9 +320,25 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			prompt_hidden := slice.clone(state.res_hc)
 			defer delete(prompt_hidden)
 			reference, got: [DECODE]i32
+			for &next, index in reference {
+				input := seed if index == 0 else reference[index-1]
+				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
+					&weights, &state, &scratch, &pool, &executor, input, context_size + index,
+				)
+				if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+					return
+				}
+				next = decoded
+			}
+			qwen4_vk_hybrid_set_freeze_promotions(&executor, freeze)
+			if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
 			token := seed
 			executor.profile = {}
 			executor.counters = {}
+			hits_before := executor.residency.expert_hits
+			misses_before := executor.residency.expert_misses
 			plain_start := time.now()
 			for &next, index in reference {
 				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
@@ -300,8 +352,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			}
 			rate := f64(DECODE)/time.duration_seconds(time.since(plain_start))
 			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
-			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x\n", prompt_case.name, context_size,
-				"plain" if plain_only else "plain-matched-budget", rate, reference_hash)
+			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x, resident hits %.1f%%\n", prompt_case.name, context_size,
+				"plain" if plain_only else "plain-matched-budget", rate, reference_hash,
+				qwen4_spec_bench_resident_pct(&executor.residency, hits_before, misses_before))
 			if profile_verify {
 				p := executor.profile
 				c := executor.counters
@@ -321,7 +374,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				continue
 			}
 			for config in configs {
-				if (variant != "" && config.label != variant) ||
+				if (variant != "" && !slice.contains(variants, config.label)) ||
 				   (config.depth > 0 && (config.active > spec.mtp.gpu.bank.count || config.active > spec.mtp.dims.top_k_experts)) {
 					continue
 				}
@@ -351,6 +404,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					vk_metrics.profile_shaders = true
 					executor.ctx.metrics = &vk_metrics
 				}
+				hits_before := executor.residency.expert_hits
+				misses_before := executor.residency.expert_misses
 				start := time.now()
 				count, stats, generation_err := qwen4_vk_generate_speculative(
 					&spec, &state, &scratch, &pool, prompt, seed, context_size, got[:],
@@ -375,13 +430,14 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				}
 				rounds := f64(max(1, stats.mtp_steps+stats.ngram_steps))
 				fmt.printf(
-					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step\n",
+					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step, resident hits %.1f%%\n",
 					prompt_case.name, context_size, config.label, spec_rate, spec_rate/rate,
 					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.mtp_accepted_at, stats.mtp_proposed_at, stats.paused_steps,
 					f64(stats.draft_ns)/1e6/f64(max(1, stats.mtp_drafted)), spec.mtp.profile.fences,
 					f64(stats.verify_ns)/1e6/rounds,
 					f64(stats.rollback_ns)/1e6/rounds,
 					f64(count)*1000/spec_rate/f64(max(1, stats.core.steps)),
+					qwen4_spec_bench_resident_pct(&executor.residency, hits_before, misses_before),
 				)
 				if profile_verify {
 					p := executor.profile
@@ -432,4 +488,11 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(private = "file")
+qwen4_spec_bench_resident_pct :: proc(residency: ^Residency_Manager, hits_before, misses_before: u64) -> f64 {
+	hits := residency.expert_hits-hits_before
+	misses := residency.expert_misses-misses_before
+	return 100*f64(hits)/f64(max(1, hits+misses))
 }
