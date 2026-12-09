@@ -1,6 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : enable
 
 // IQ4_XS GEMV for Wave64 GCN. Each lane owns one 32-value scale group and
@@ -106,17 +106,20 @@ void main() {
 		}
 	}
 
-	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
-		uint out_row = wave_row + rr;
-		float partial = 0.0;
+	vec4 totals = vec4(0.0) + vec4(accumulators[0], accumulators[1], accumulators[2], accumulators[3]);
+	if (lanes_per_row > 1u) totals += subgroupShuffleXor(totals, 1u);
+	if (lanes_per_row > 2u) totals += subgroupShuffleXor(totals, 2u);
+	if (lanes_per_row > 4u) totals += subgroupShuffleXor(totals, 4u);
+	if (lanes_per_row > 8u) totals += subgroupShuffleXor(totals, 8u);
+	if (lanes_per_row > 16u) totals += subgroupShuffleXor(totals, 16u);
+	if (lanes_per_row > 32u) totals += subgroupShuffleXor(totals, 32u);
+
+	if (lane_unit == 0u) {
 		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
-			if (row_base + r == out_row) {
-				partial += accumulators[r];
+			const uint out_row = row_base + r;
+			if (out_row < params.n) {
+				output_data.values[params.output_offset + out_row] = totals[r];
 			}
-		}
-		float total = subgroupAdd(partial);
-		if (lane == 0u && out_row < params.n) {
-			output_data.values[params.output_offset + out_row] = total;
 		}
 	}
 }

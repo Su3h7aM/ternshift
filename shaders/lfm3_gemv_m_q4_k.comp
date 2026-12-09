@@ -1,6 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : enable
 
 // Multi-vector Q4_K GEMV for Wave64 GCN (Polaris10).
@@ -13,9 +13,9 @@
 // Lane layout, weight addressing and the Q4_K unpacking are exactly
 // gemv_q4_k.comp's, so a column of this kernel sees the same lane -> block
 // mapping as the single-vector kernel. Each column keeps its own accumulator
-// and its own final `subgroupAdd`, and the per-column instruction sequence does
-// not depend on M: column j of an M=k dispatch is bitwise identical (0 ULP) to
-// an M=1 dispatch on X column j.
+// and uses the single-vector kernel's XOR reduction tree. The per-column
+// instruction sequence does not depend on M: column j of an M=k dispatch is
+// bitwise identical (0 ULP) to an M=1 dispatch on X column j.
 //
 // Register discipline (the reason this kernel is structured unlike a plain
 // loop over rows and columns): on RADV a local array indexed by a loop
@@ -120,6 +120,23 @@ vec4 nibbles_high(uint packed) {
 		NH = -(dm.y * float(mn_high));                                      \
 	}
 
+void store_column(vec4 partials, uint column, uint row_base, uint lanes_per_row, uint lane_unit) {
+	vec4 totals = vec4(0.0) + partials;
+	if (lanes_per_row > 1u) totals += subgroupShuffleXor(totals, 1u);
+	if (lanes_per_row > 2u) totals += subgroupShuffleXor(totals, 2u);
+	if (lanes_per_row > 4u) totals += subgroupShuffleXor(totals, 4u);
+	if (lanes_per_row > 8u) totals += subgroupShuffleXor(totals, 8u);
+	if (lanes_per_row > 16u) totals += subgroupShuffleXor(totals, 16u);
+	if (lanes_per_row > 32u) totals += subgroupShuffleXor(totals, 32u);
+	if (lane_unit == 0u) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			const uint out_row = row_base + r;
+			if (out_row < params.n) {
+				output_data.values[params.output_offset + column * params.n + out_row] = totals[r];
+			}
+		}
+	}
+}
 
 void main() {
 	const uint lane = gl_SubgroupInvocationID;
@@ -127,6 +144,7 @@ void main() {
 	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
 	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
 	const uint row_base = wave_row + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	const uint lane_unit = lane & (lanes_per_row - 1u);
 
 	const uint m = min(params.m, uint(MAX_M));
 	const uint x_stride = params.k >> 2u;
@@ -156,7 +174,7 @@ void main() {
 	float a_3_3 = 0.0;
 	float a_3_4 = 0.0;
 
-	for (uint unit = lane & (lanes_per_row - 1u); unit < units_per_row; unit += lanes_per_row) {
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
 		const uint block = unit >> 3u;
 		const uint vec_in_block = unit & 7u;
 		const uint chunk = vec_in_block >> 1u;
@@ -451,85 +469,19 @@ void main() {
 		}
 	}
 
-	// Same per-column reduction tree as the single-vector kernel: one wave
-	// reduction per output row and column, in column order.
-	const float p_0_0 = (row_base < params.n && m >= 1u) ? a_0_0 : 0.0;
-	const float p_0_1 = (row_base < params.n && m >= 2u) ? a_0_1 : 0.0;
-	const float p_0_2 = (row_base < params.n && m >= 3u) ? a_0_2 : 0.0;
-	const float p_0_3 = (row_base < params.n && m >= 4u) ? a_0_3 : 0.0;
-	const float p_0_4 = (row_base < params.n && m >= 5u) ? a_0_4 : 0.0;
-	const float p_1_0 = (row_base + 1u < params.n && m >= 1u) ? a_1_0 : 0.0;
-	const float p_1_1 = (row_base + 1u < params.n && m >= 2u) ? a_1_1 : 0.0;
-	const float p_1_2 = (row_base + 1u < params.n && m >= 3u) ? a_1_2 : 0.0;
-	const float p_1_3 = (row_base + 1u < params.n && m >= 4u) ? a_1_3 : 0.0;
-	const float p_1_4 = (row_base + 1u < params.n && m >= 5u) ? a_1_4 : 0.0;
-	const float p_2_0 = (row_base + 2u < params.n && m >= 1u) ? a_2_0 : 0.0;
-	const float p_2_1 = (row_base + 2u < params.n && m >= 2u) ? a_2_1 : 0.0;
-	const float p_2_2 = (row_base + 2u < params.n && m >= 3u) ? a_2_2 : 0.0;
-	const float p_2_3 = (row_base + 2u < params.n && m >= 4u) ? a_2_3 : 0.0;
-	const float p_2_4 = (row_base + 2u < params.n && m >= 5u) ? a_2_4 : 0.0;
-	const float p_3_0 = (row_base + 3u < params.n && m >= 1u) ? a_3_0 : 0.0;
-	const float p_3_1 = (row_base + 3u < params.n && m >= 2u) ? a_3_1 : 0.0;
-	const float p_3_2 = (row_base + 3u < params.n && m >= 3u) ? a_3_2 : 0.0;
-	const float p_3_3 = (row_base + 3u < params.n && m >= 4u) ? a_3_3 : 0.0;
-	const float p_3_4 = (row_base + 3u < params.n && m >= 5u) ? a_3_4 : 0.0;
-
-	for (uint rr = 0u; rr < rows_per_wave; ++rr) {
-		const uint out_row = wave_row + rr;
-		if (m >= 1u) {
-			float value = 0.0;
-			value += (row_base == out_row) ? p_0_0 : 0.0;
-			value += (row_base + 1u == out_row) ? p_1_0 : 0.0;
-			value += (row_base + 2u == out_row) ? p_2_0 : 0.0;
-			value += (row_base + 3u == out_row) ? p_3_0 : 0.0;
-			const float total = subgroupAdd(value);
-			if (lane == 0u && out_row < params.n) {
-				output_data.values[params.output_offset + out_row] = total;
-			}
-		}
-		if (m >= 2u) {
-			float value = 0.0;
-			value += (row_base == out_row) ? p_0_1 : 0.0;
-			value += (row_base + 1u == out_row) ? p_1_1 : 0.0;
-			value += (row_base + 2u == out_row) ? p_2_1 : 0.0;
-			value += (row_base + 3u == out_row) ? p_3_1 : 0.0;
-			const float total = subgroupAdd(value);
-			if (lane == 0u && out_row < params.n) {
-				output_data.values[params.output_offset + 1u * params.n + out_row] = total;
-			}
-		}
-		if (m >= 3u) {
-			float value = 0.0;
-			value += (row_base == out_row) ? p_0_2 : 0.0;
-			value += (row_base + 1u == out_row) ? p_1_2 : 0.0;
-			value += (row_base + 2u == out_row) ? p_2_2 : 0.0;
-			value += (row_base + 3u == out_row) ? p_3_2 : 0.0;
-			const float total = subgroupAdd(value);
-			if (lane == 0u && out_row < params.n) {
-				output_data.values[params.output_offset + 2u * params.n + out_row] = total;
-			}
-		}
-		if (m >= 4u) {
-			float value = 0.0;
-			value += (row_base == out_row) ? p_0_3 : 0.0;
-			value += (row_base + 1u == out_row) ? p_1_3 : 0.0;
-			value += (row_base + 2u == out_row) ? p_2_3 : 0.0;
-			value += (row_base + 3u == out_row) ? p_3_3 : 0.0;
-			const float total = subgroupAdd(value);
-			if (lane == 0u && out_row < params.n) {
-				output_data.values[params.output_offset + 3u * params.n + out_row] = total;
-			}
-		}
-		if (m >= 5u) {
-			float value = 0.0;
-			value += (row_base == out_row) ? p_0_4 : 0.0;
-			value += (row_base + 1u == out_row) ? p_1_4 : 0.0;
-			value += (row_base + 2u == out_row) ? p_2_4 : 0.0;
-			value += (row_base + 3u == out_row) ? p_3_4 : 0.0;
-			const float total = subgroupAdd(value);
-			if (lane == 0u && out_row < params.n) {
-				output_data.values[params.output_offset + 4u * params.n + out_row] = total;
-			}
-		}
+	if (m >= 1u) {
+		store_column(vec4(a_0_0, a_1_0, a_2_0, a_3_0), 0u, row_base, lanes_per_row, lane_unit);
+	}
+	if (m >= 2u) {
+		store_column(vec4(a_0_1, a_1_1, a_2_1, a_3_1), 1u, row_base, lanes_per_row, lane_unit);
+	}
+	if (m >= 3u) {
+		store_column(vec4(a_0_2, a_1_2, a_2_2, a_3_2), 2u, row_base, lanes_per_row, lane_unit);
+	}
+	if (m >= 4u) {
+		store_column(vec4(a_0_3, a_1_3, a_2_3, a_3_3), 3u, row_base, lanes_per_row, lane_unit);
+	}
+	if (m >= 5u) {
+		store_column(vec4(a_0_4, a_1_4, a_2_4, a_3_4), 4u, row_base, lanes_per_row, lane_unit);
 	}
 }
