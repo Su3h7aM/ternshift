@@ -40,7 +40,33 @@ Tokenizer :: struct {
 Tokenize_Error :: enum {None, Invalid_Config, Allocation_Failed}
 
 Merge_Pair :: struct {left, right: string}
-Symbol :: struct {start, end: int}
+
+// BPE_Symbol is one symbol of a piece while it is being merged: the byte range it
+// covers in the encoded piece and its neighbours in a doubly linked list of the
+// symbols still standing. A merge unlinks its right symbol, so the list stays
+// valid without shifting the tail the way a compacted array needs to.
+BPE_Symbol :: struct {
+	start: int,
+	end:   int,
+	prev:  i32,
+	next:  i32,
+	// gen counts how often the symbol absorbed its right neighbour, so a queued
+	// pair can tell that the symbol it named no longer covers the same bytes.
+	gen:   i32,
+	live:  bool,
+}
+
+// BPE_Merge is one queued merge: the two neighbouring symbols to join, and the
+// rank that orders it against every other queued pair. Ordering by rank first
+// and leftmost symbol second reproduces a full rescan of the symbol list, which
+// takes the lowest-ranked pair and, on a tie, the first one it meets.
+BPE_Merge :: struct {
+	rank:      int,
+	left:      i32,
+	right:     i32,
+	left_gen:  i32,
+	right_gen: i32,
+}
 
 // Initializes lookup tables. The tokenizer borrows all slices in config; keep them alive until destroy.
 init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Tokenizer, err: Tokenize_Error) {
@@ -57,6 +83,13 @@ init :: proc(config: Config, allocator := context.allocator) -> (tokenizer: Toke
 	tokenizer.special_ids = make(map[string]i32, allocator)
 	tokenizer.special_types = make(map[string]i32, allocator)
 	tokenizer.special_by_first = make(map[u8][dynamic]Special_Entry, allocator)
+	// Both hot lookups are filled exactly once below, so reserve their final size
+	// up front instead of letting a quarter-million entries rehash on the way in.
+	if reserve(&tokenizer.vocab, len(config.tokens)) != nil ||
+	   reserve(&tokenizer.merge_ranks, len(config.merges)) != nil {
+		destroy(&tokenizer)
+		return {}, .Allocation_Failed
+	}
 	for token, id in config.tokens {
 		tokenizer.vocab[token] = i32(id)
 		kind := i32(Token_Type.Normal)
@@ -212,45 +245,162 @@ split_pieces :: proc(t: ^Tokenizer, text: string, allocator := context.allocator
 	return pieces[:], .None
 }
 
+// bpe_merge_before reports whether `a` is the next pair to merge: the lowest
+// rank wins and, among equal ranks, the leftmost pair.
+@(private)
+bpe_merge_before :: proc(a, b: BPE_Merge) -> bool {
+	return a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+}
+
+// bpe_heap_push stores `entry` at `count^` and restores the min-heap invariant.
+@(private)
+bpe_heap_push :: proc(heap: []BPE_Merge, count: ^int, entry: BPE_Merge) {
+	at := count^
+	count^ = at + 1
+	heap[at] = entry
+	for at > 0 {
+		parent := (at - 1) / 2
+		if !bpe_merge_before(heap[at], heap[parent]) {
+			break
+		}
+		heap[at], heap[parent] = heap[parent], heap[at]
+		at = parent
+	}
+}
+
+// bpe_heap_pop removes and returns the next pair to merge.
+@(private)
+bpe_heap_pop :: proc(heap: []BPE_Merge, count: ^int) -> BPE_Merge {
+	top := heap[0]
+	count^ -= 1
+	if count^ == 0 {
+		return top
+	}
+	heap[0] = heap[count^]
+	at := 0
+	for {
+		left := 2*at + 1
+		if left >= count^ {
+			break
+		}
+		best := left
+		if right := left + 1; right < count^ && bpe_merge_before(heap[right], heap[left]) {
+			best = right
+		}
+		if !bpe_merge_before(heap[best], heap[at]) {
+			break
+		}
+		heap[at], heap[best] = heap[best], heap[at]
+		at = best
+	}
+	return top
+}
+
+// bpe_queue_pair queues the merge of the neighbouring `symbols[left]` and
+// `symbols[right]`, unless the merge table does not know that pair.
+@(private)
+bpe_queue_pair :: proc(
+	t: ^Tokenizer,
+	encoded: string,
+	symbols: []BPE_Symbol,
+	heap: []BPE_Merge,
+	count: ^int,
+	left, right: i32,
+) {
+	a, b := symbols[left], symbols[right]
+	if rank, ok := t.merge_ranks[Merge_Pair{encoded[a.start:a.end], encoded[b.start:b.end]}]; ok {
+		entry := BPE_Merge {
+			rank      = rank,
+			left      = left,
+			right     = right,
+			left_gen  = a.gen,
+			right_gen = b.gen,
+		}
+		bpe_heap_push(heap, count, entry)
+	}
+}
+
+// bpe_merge_is_stale reports whether a queued pair no longer names two adjacent,
+// unchanged symbols, which happens when the pair was superseded by a merge.
+@(private)
+bpe_merge_is_stale :: proc(symbols: []BPE_Symbol, merge: BPE_Merge) -> bool {
+	left, right := symbols[merge.left], symbols[merge.right]
+	if !left.live || !right.live || left.next != merge.right {
+		return true
+	}
+	return left.gen != merge.left_gen || right.gen != merge.right_gen
+}
+
 encode_piece :: proc(t: ^Tokenizer, piece: string, output: ^[dynamic]i32, allocator := context.allocator) {
 	encoded, _ := encode_bytes(piece, allocator)
 	if t.config.ignore_merges {
 		if id, ok := t.vocab[encoded]; ok { append(output, id); delete(encoded, allocator); return }
 	}
-	symbols := make([dynamic]Symbol, allocator)
+	symbol_count := 0
 	for i := 0; i < len(encoded); {
 		_, n := utf8.decode_rune_in_string(encoded[i:])
 		if n <= 0 { break }
-		append(&symbols, Symbol{i, i+n}); i += n
+		symbol_count += 1
+		i += n
 	}
-	symbol_count := len(symbols)
-	for {
-		best_rank := 1<<30
-		best_index := -1
-		for i := 0; i+1 < symbol_count; i += 1 {
-			if rank, ok := t.merge_ranks[Merge_Pair{encoded[symbols[i].start:symbols[i].end], encoded[symbols[i+1].start:symbols[i+1].end]}]; ok && rank < best_rank { best_rank = rank; best_index = i }
-		}
-		if best_index < 0 { break }
-		symbols[best_index].end = symbols[best_index+1].end
-		for j := best_index+1; j+1 < symbol_count; j += 1 { symbols[j] = symbols[j+1] }
-		symbol_count -= 1
-	}
-	for i := 0; i < symbol_count; i += 1 {
-		symbol := symbols[i]
-		fragment := encoded[symbol.start:symbol.end]
-		if id, ok := t.vocab[fragment]; ok {
-			append(output, id)
-			continue
-		}
-		// Not a token: fall back to one token per encoded byte, as llama.cpp does.
-		for atom_start := 0; atom_start < len(fragment); {
-			_, n := utf8.decode_rune_in_string(fragment[atom_start:])
+	if symbol_count > 0 {
+		symbols := make([]BPE_Symbol, symbol_count, allocator)
+		defer delete(symbols, allocator)
+		for i, at := 0, 0; i < len(encoded); at += 1 {
+			_, n := utf8.decode_rune_in_string(encoded[i:])
 			if n <= 0 { break }
-			if atom_id, found := t.vocab[fragment[atom_start:atom_start+n]]; found { append(output, atom_id) }
-			atom_start += n
+			symbols[at] = BPE_Symbol{start = i, end = i + n, prev = i32(at - 1), next = i32(at + 1), live = true}
+			i += n
+		}
+		symbols[symbol_count-1].next = -1
+		queued := 0
+		// A single symbol cannot merge, so the queue and the walk below skip it.
+		if symbol_count > 1 {
+			// Each merge queues at most two replacement pairs and there are fewer
+			// than `symbol_count` merges, so three slots per symbol bound the queue.
+			heap := make([]BPE_Merge, 3*symbol_count, allocator)
+			defer delete(heap, allocator)
+			for i in 0 ..< symbol_count - 1 {
+				bpe_queue_pair(t, encoded, symbols, heap, &queued, i32(i), i32(i + 1))
+			}
+			for queued > 0 {
+				merge := bpe_heap_pop(heap, &queued)
+				if bpe_merge_is_stale(symbols, merge) {
+					continue
+				}
+				left, right := merge.left, merge.right
+				symbols[left].end = symbols[right].end
+				symbols[left].next = symbols[right].next
+				symbols[left].gen += 1
+				symbols[right].live = false
+				if symbols[right].next >= 0 {
+					symbols[symbols[right].next].prev = left
+				}
+				if prev := symbols[left].prev; prev >= 0 {
+					bpe_queue_pair(t, encoded, symbols, heap, &queued, prev, left)
+				}
+				if next := symbols[left].next; next >= 0 {
+					bpe_queue_pair(t, encoded, symbols, heap, &queued, left, next)
+				}
+			}
+		}
+		// Symbol 0 has no left neighbour, so it is only ever the left half of a
+		// merge and always stays live: walking the list from there visits the piece.
+		for at := i32(0); at >= 0; at = symbols[at].next {
+			fragment := encoded[symbols[at].start:symbols[at].end]
+			if id, ok := t.vocab[fragment]; ok {
+				append(output, id)
+				continue
+			}
+			// Not a token: fall back to one token per encoded byte, as llama.cpp does.
+			for atom_start := 0; atom_start < len(fragment); {
+				_, n := utf8.decode_rune_in_string(fragment[atom_start:])
+				if n <= 0 { break }
+				if atom_id, found := t.vocab[fragment[atom_start:atom_start+n]]; found { append(output, atom_id) }
+				atom_start += n
+			}
 		}
 	}
-	delete(symbols)
 	delete(encoded, allocator)
 }
 
@@ -285,14 +435,31 @@ encode :: proc(t: ^Tokenizer, text: string, parse_special: bool, allocator := co
 	return ids[:], .None
 }
 
-// Decodes one token into its byte-level contribution.
-decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> (string, Tokenize_Error) {
-	if id < 0 || int(id) >= len(t.config.tokens) { return "", .Invalid_Config }
+// Appends one token's byte-level contribution to `out`.
+@(private)
+decode_token_into :: proc(t: ^Tokenizer, id: i32, out: ^[dynamic]u8) -> Tokenize_Error {
+	if id < 0 || int(id) >= len(t.config.tokens) { return .Invalid_Config }
 	token := t.config.tokens[id]
 	kind := i32(Token_Type.Normal)
 	if int(id) < len(t.config.token_types) { kind = t.config.token_types[id] }
-	if kind == i32(Token_Type.Control) || kind == i32(Token_Type.Unknown) || kind == i32(Token_Type.Unused) { return "", .None }
-	return decode_bytes(token, allocator)
+	if kind == i32(Token_Type.Control) || kind == i32(Token_Type.Unknown) || kind == i32(Token_Type.Unused) { return .None }
+	for i := 0; i < len(token); {
+		r, n := utf8.decode_rune_in_string(token[i:])
+		if n <= 0 { break }
+		if b, ok := byte_from_rune(r); ok { append(out, b) }
+		i += n
+	}
+	return .None
+}
+
+// Decodes one token into its byte-level contribution.
+decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> (string, Tokenize_Error) {
+	out := make([dynamic]u8, allocator)
+	if err := decode_token_into(t, id, &out); err != .None {
+		delete(out)
+		return "", err
+	}
+	return string(out[:]), .None
 }
 
 // Decodes token IDs to UTF-8 text.
@@ -301,11 +468,16 @@ decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> 
 // allocator. On error nothing is returned and nothing needs deleting.
 decode :: proc(t: ^Tokenizer, ids: []i32, allocator := context.allocator) -> (string, Tokenize_Error) {
 	out := make([dynamic]u8, allocator)
+	// One buffer for every token, so a long decode does not allocate per token.
+	scratch := make([dynamic]u8, allocator)
+	defer delete(scratch)
 	for id in ids {
-		part, err := decode_token(t, id, allocator)
-		if err != .None { delete(out); return "", err }
-		for b in transmute([]u8)part { append(&out, b) }
-		if len(part) > 0 { delete(part, allocator) }
+		clear(&scratch)
+		if err := decode_token_into(t, id, &scratch); err != .None {
+			delete(out)
+			return "", err
+		}
+		if len(scratch) > 0 { append(&out, ..scratch[:]) }
 	}
 	return string(out[:]), .None
 }

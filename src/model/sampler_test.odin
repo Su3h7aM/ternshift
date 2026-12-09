@@ -2,6 +2,7 @@ package model
 
 import "core:math"
 import "core:mem"
+import "core:slice"
 import "core:testing"
 
 // expect_close asserts two floats agree within `epsilon`.
@@ -331,4 +332,166 @@ test_sampler_step_allocates_nothing :: proc(t: ^testing.T) {
 		history[step % len(history)] = token
 	}
 	testing.expect_value(t, len(tracking.allocation_map), 0)
+}
+
+// oracle_descending is the reference order for sampled candidates: logit first,
+// then the lower token id. It is written without the sampler's comparator so the
+// heap selection is checked against an independent rule.
+@(private)
+oracle_descending :: proc(a, b: Candidate) -> bool {
+	if a.logit == b.logit {
+		return a.index < b.index
+	}
+	return a.logit > b.logit
+}
+
+// oracle_top_k returns the token ids the top-k filter must keep, in the order a
+// full descending sort of every finite candidate produces.
+@(private)
+oracle_top_k :: proc(logits: []f32, k: int, allocator := context.allocator) -> [dynamic]i32 {
+	pool := make([dynamic]Candidate, 0, len(logits), allocator)
+	defer delete(pool)
+	for logit, index in logits {
+		if math.is_nan(logit) || math.is_inf(logit) {
+			continue
+		}
+		append(&pool, Candidate{logit = logit, index = i32(index)})
+	}
+	slice.sort_by(pool[:], oracle_descending)
+	ids := make([dynamic]i32, 0, min(k, len(pool)), allocator)
+	for candidate in pool[:min(k, len(pool))] {
+		append(&ids, candidate.index)
+	}
+	return ids
+}
+
+@(test)
+test_sampler_collect_top_k_matches_full_sort :: proc(t: ^testing.T) {
+	logits := []f32 {
+		0.5, -3.25, 12.0, 0.5, 7.75, -0.125, 12.0, 3.5,
+		-9.0, 1.25, 4.5, 4.5, 11.875, -0.5, 2.0, 6.0,
+	}
+	for k in ([]int{1, 2, 3, 5, 8, 12, 16, 40}) {
+		heap := make([]Candidate, min(k, len(logits)), context.allocator)
+		defer delete(heap, context.allocator)
+		kept := collect_top_k(logits, heap)
+		slice.sort_by(heap[:kept], candidate_descending)
+
+		want := oracle_top_k(logits, k)
+		defer delete(want)
+		if !testing.expectf(t, kept == len(want), "k=%d: kept %d, want %d", k, kept, len(want)) {
+			continue
+		}
+		for index in 0 ..< kept {
+			testing.expectf(
+				t,
+				heap[index].index == want[index],
+				"k=%d: candidate %d is %d, want %d",
+				k,
+				index,
+				heap[index].index,
+				want[index],
+			)
+		}
+	}
+}
+
+@(test)
+test_sampler_top_k_sampling_stays_inside_the_selection :: proc(t: ^testing.T) {
+	logits := []f32{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2}
+	for k in ([]i32{1, 2, 3, 6, 11, 12, 40}) {
+		params := Sampler_Params {
+			temp  = 1.0,
+			top_k = k,
+			top_p = 0.001,
+			seed  = 0x5A_5A,
+		}
+		sampler, ready := filled_sampler(t, params, len(logits))
+		if !ready {
+			return
+		}
+		want := oracle_top_k(logits, int(k))
+		// A 0.1% nucleus keeps only the best candidate, so the draw reports it.
+		testing.expectf(t, sample(&sampler, logits, nil) == want[0], "k=%d: best candidate differs", k)
+
+		sampler.params.top_p = 1
+		seen: [12]int
+		for _ in 0 ..< 256 {
+			token := sample(&sampler, logits, nil)
+			testing.expectf(t, token >= 0 && int(token) < len(logits), "k=%d: token %d", k, token)
+			seen[int(token)] += 1
+		}
+		reachable := 0
+		for count, index in seen {
+			if count > 0 {
+				reachable += 1
+			}
+			inside := false
+			for id in want {
+				inside = inside || id == i32(index)
+			}
+			testing.expectf(t, (count > 0) == inside, "k=%d: token %d reachable %v", k, index, inside)
+		}
+		testing.expectf(t, reachable == len(want), "k=%d: %d reachable, want %d", k, reachable, len(want))
+		delete(want)
+		sampler_destroy(&sampler)
+	}
+}
+
+@(test)
+test_sampler_top_k_ties_keep_the_lowest_indices :: proc(t: ^testing.T) {
+	params := Sampler_Params {
+		temp  = 1.0,
+		top_k = 3,
+		top_p = 0.001,
+		seed  = 3,
+	}
+	logits := []f32{2.0, 2.0, 2.0, 2.0, 2.0}
+	sampler, ready := filled_sampler(t, params, len(logits))
+	if !ready {
+		return
+	}
+	defer sampler_destroy(&sampler)
+
+	testing.expect_value(t, sample(&sampler, logits, nil), i32(0))
+
+	sampler.params.top_p = 1
+	seen: [5]int
+	for _ in 0 ..< 300 {
+		seen[int(sample(&sampler, logits, nil))] += 1
+	}
+	testing.expect(t, seen[0] > 0 && seen[1] > 0 && seen[2] > 0, "the three lowest ids must be reachable")
+	testing.expect_value(t, seen[3] + seen[4], 0)
+}
+
+@(test)
+test_sampler_top_k_skips_non_finite_logits :: proc(t: ^testing.T) {
+	params := Sampler_Params {
+		temp  = 1.0,
+		top_k = 2,
+		top_p = 0.001,
+		seed  = 4,
+	}
+	logits := []f32{math.QNAN_F32, 1.0, math.INF_F32, 3.0, -math.INF_F32, 2.0}
+	sampler, ready := filled_sampler(t, params, len(logits))
+	if !ready {
+		return
+	}
+	defer sampler_destroy(&sampler)
+
+	testing.expect_value(t, sample(&sampler, logits, nil), i32(3))
+	sampler.params.top_p = 1
+	seen: [6]int
+	for _ in 0 ..< 256 {
+		seen[int(sample(&sampler, logits, nil))] += 1
+	}
+	testing.expect(t, seen[3] > 0 && seen[5] > 0, "both finite candidates must be reachable")
+	testing.expect_value(t, seen[0] + seen[1] + seen[2] + seen[4], 0)
+
+	// Fewer finite logits than k keeps every one of them.
+	sparse := []f32{math.QNAN_F32, -1.0, math.INF_F32}
+	sampler.params.top_k = 8
+	for _ in 0 ..< 32 {
+		testing.expect_value(t, sample(&sampler, sparse, nil), i32(1))
+	}
 }

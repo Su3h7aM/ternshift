@@ -19,7 +19,8 @@ DEFAULT_SAMPLER_PARAMS :: Sampler_Params{
 //
 //   - `temp` at or below zero selects the argmax and disables every other filter.
 //   - `top_k` above zero truncates the candidate set to the k highest logits;
-//     zero or negative disables the filter.
+//     zero or negative disables the filter. The selection runs through a
+//     bounded heap, so only k candidates are ever scored.
 //   - `top_p` in the open interval (0, 1) keeps the smallest prefix of the
 //     ordered candidates whose probability mass reaches `top_p`; any other value
 //     disables the filter.
@@ -56,8 +57,10 @@ Sampler :: struct {
 	rng:        u64,
 	allocator:  mem.Allocator,
 	vocab_size: int,
-	// candidates holds one scratch entry per vocabulary token; it is private to
-	// `sample` and only exposed because Odin has no private fields.
+	// candidates holds one scratch entry per vocabulary token. `sample` only ever
+	// writes the entries it scores, so with `top_k` set the few selected entries
+	// stay in cache instead of the whole vocabulary being copied and sorted. It
+	// is private to `sample` and only exposed because Odin has no private fields.
 	candidates: []Candidate,
 }
 
@@ -111,6 +114,7 @@ sampler_destroy :: proc(sampler: ^Sampler) {
 // the current step and do not sample the same buffer twice. `recent_tokens`
 // holds the token history; only its tail is inspected. The workspace acquired
 // by `sampler_init` covers the whole vocabulary, so no call here allocates.
+// With `top_k` set only the k selected candidates are written to it.
 sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	ensure(sampler != nil, "sampler must not be nil")
 	if len(logits) == 0 {
@@ -127,23 +131,23 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	}
 
 	kept := 0
-	for logit, index in logits {
-		if math.is_nan(logit) || math.is_inf(logit) {
-			continue
+	if sampler.params.top_k > 0 {
+		limit := min(int(sampler.params.top_k), len(logits))
+		kept = collect_top_k(logits, workspace[:limit])
+	} else {
+		for logit, index in logits {
+			if math.is_nan(logit) || math.is_inf(logit) {
+				continue
+			}
+			workspace[kept] = {logit = logit, index = i32(index)}
+			kept += 1
 		}
-		workspace[kept] = {logit = logit, index = i32(index)}
-		kept += 1
 	}
 	if kept == 0 {
 		return -1
 	}
 	candidates := workspace[:kept]
-
-	if sampler.params.top_k > 0 && int(sampler.params.top_k) < kept {
-		kept = int(sampler.params.top_k)
-		select_top_k(candidates, kept)
-	}
-	slice.sort_by(candidates[:kept], candidate_descending)
+	slice.sort_by(candidates, candidate_descending)
 
 	scaled := 1.0 / f64(sampler.params.temp)
 	peak := f64(candidates[0].logit)
@@ -274,57 +278,91 @@ argmax :: proc(logits: []f32) -> i32 {
 	return i32(best)
 }
 
-// candidate_descending orders candidates by logit, highest first.
+// candidate_descending orders candidates best first: a higher logit wins and,
+// when two logits are equal, the lower token index does. The index tie-break is
+// what makes a run with repeated logits reproducible, and it is the order a
+// stable sort of the scan order produced before top-k selection existed.
 @(private)
 candidate_descending :: proc(a, b: Candidate) -> bool {
-	return a.logit > b.logit
+	if a.logit != b.logit {
+		return a.logit > b.logit
+	}
+	return a.index < b.index
 }
 
-// select_top_k rearranges `items` so the `k` largest logits occupy `items[:k]`,
-// in no particular order, leaving the rest unordered.
-//
-// It is a three-way quickselect: a band of equal logits collapses in one pass,
-// so a flat distribution (common for a broken or untrained model) still finishes
-// in O(n) instead of degrading to a quadratic partition walk.
+// candidate_worse reports whether `a` ranks below `b`, so the root of a min-heap
+// ordered by it is the weakest candidate kept so far.
 @(private)
-select_top_k :: proc(items: []Candidate, k: int) {
-	ensure(k > 0 && k < len(items), "k must select a strict prefix")
-	lo, hi := 0, len(items) - 1
-	for lo <= hi {
-		pivot := items[lo + (hi - lo) / 2].logit
-		lower, upper := three_way_partition(items, lo, hi, pivot)
-		if k < lower {
-			hi = lower - 1
-		} else if k > upper {
-			lo = upper + 1
-		} else {
+candidate_worse :: proc(a, b: Candidate) -> bool {
+	return candidate_descending(b, a)
+}
+
+// collect_top_k fills `heap` with the finite logits that rank highest, keeping a
+// min-heap whose root is the weakest of them, and returns how many it kept.
+//
+// This is O(V log K) over a working set of K entries, versus filling a
+// candidate per vocabulary token and sorting all of them. The heap order is the
+// ranking of `candidate_descending`, so the survivors are exactly the K the
+// stable sort of the full scan would have placed first.
+@(private)
+collect_top_k :: proc(logits: []f32, heap: []Candidate) -> int {
+	if len(heap) == 0 {
+		return 0
+	}
+	kept := 0
+	for logit, index in logits {
+		if math.is_nan(logit) || math.is_inf(logit) {
+			continue
+		}
+		candidate := Candidate{logit = logit, index = i32(index)}
+		if kept < len(heap) {
+			heap[kept] = candidate
+			candidate_sift_up(heap, kept)
+			kept += 1
+			continue
+		}
+		if !candidate_worse(heap[0], candidate) {
+			continue
+		}
+		heap[0] = candidate
+		candidate_sift_down(heap, 0, kept)
+	}
+	return kept
+}
+
+// candidate_sift_up restores the min-heap invariant after `heap[slot]` grew stronger.
+@(private)
+candidate_sift_up :: proc(heap: []Candidate, slot: int) {
+	at := slot
+	for at > 0 {
+		parent := (at - 1) / 2
+		if !candidate_worse(heap[at], heap[parent]) {
+			break
+		}
+		heap[at], heap[parent] = heap[parent], heap[at]
+		at = parent
+	}
+}
+
+// candidate_sift_down restores the min-heap invariant after `heap[at]` grew stronger.
+@(private)
+candidate_sift_down :: proc(heap: []Candidate, slot, count: int) {
+	at := slot
+	for {
+		left := 2*at + 1
+		if left >= count {
 			return
 		}
-	}
-}
-
-// three_way_partition orders `items[lo..hi]` so that `items[lo..<lower]` holds
-// logits above `pivot`, `items[lower..=upper]` holds logits equal to it, and
-// `items[upper+1..=hi]` holds logits below it.
-@(private)
-three_way_partition :: proc(items: []Candidate, lo, hi: int, pivot: f32) -> (lower, upper: int) {
-	scan := lo
-	lower = lo
-	upper = hi
-	for scan <= upper {
-		value := items[scan].logit
-		if value > pivot {
-			items[lower], items[scan] = items[scan], items[lower]
-			lower += 1
-			scan += 1
-		} else if value < pivot {
-			items[scan], items[upper] = items[upper], items[scan]
-			upper -= 1
-		} else {
-			scan += 1
+		weakest := left
+		if right := left + 1; right < count && candidate_worse(heap[right], heap[left]) {
+			weakest = right
 		}
+		if !candidate_worse(heap[weakest], heap[at]) {
+			return
+		}
+		heap[at], heap[weakest] = heap[weakest], heap[at]
+		at = weakest
 	}
-	return
 }
 
 // next_u64 advances the splitmix64 stream and returns one word.
