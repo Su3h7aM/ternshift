@@ -321,8 +321,8 @@ void main() {
 		for (uint i = lane; i < mask_stride; i += 64u) {
 			token_mask.values[mask_base + i] = 0u;
 		}
-		barrier();
 		memoryBarrierBuffer();
+		barrier();
 		if (visible <= params.top_k) {
 			for (uint t = lane; t < visible; t += 64u) {
 				token_mask.values[mask_base + t] = 1u;

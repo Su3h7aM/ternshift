@@ -209,13 +209,14 @@ create_command_resources :: proc(
 	return .None
 }
 
-// destroy_command_resources releases a reusable set. Safe on a zero set.
-destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) {
+// Releases a reusable set after its last submission retires. A failed wait
+// leaves the set owned by the caller. Safe on a zero set.
+destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> Vk_Error {
 	if ctx == nil || resources == nil {
-		return
+		return .None
 	}
-	if resources.in_flight {
-		wait_device_idle(ctx)
+	if err := cmd_wait_reuse(ctx, resources); err != .None && err != .Device_Lost {
+		return err
 	}
 	if resources.buffer != nil {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &resources.buffer)
@@ -224,6 +225,7 @@ destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Res
 		vulkan.DestroyFence(ctx.device, resources.fence, nil)
 	}
 	resources^ = {}
+	return .None
 }
 
 // cmd_begin_reuse waits for any outstanding submission before resetting the
@@ -309,8 +311,8 @@ cmd_end_and_submit_reuse :: proc(
 	return .None
 }
 
-// cmd_wait_reuse blocks until the set's last submission completed. It is safe
-// to call on a slot with nothing in flight.
+// Waits up to SUBMIT_TIMEOUT_NS for the set's last submission. On timeout or a
+// failed wait the caller retains the slot and all resources it references.
 cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> Vk_Error {
 	if ctx == nil || resources == nil || !resources.in_flight {
 		return .None
@@ -450,18 +452,19 @@ submission_error :: proc(ctx: ^Compute_Context, result: vulkan.Result) -> Vk_Err
 	return .Submit_Failed
 }
 
-@(private)
-wait_device_idle :: proc(ctx: ^Compute_Context) {
-	result := vulkan.DeviceWaitIdle(ctx.device)
-	if result == .ERROR_DEVICE_LOST {
-		ctx.device_lost = true
-	} else {
-		ensure(result == .SUCCESS, "vkDeviceWaitIdle failed while draining pending Vulkan work")
+// Drains the device for cleanup of outstanding work.
+wait_device_idle :: proc(ctx: ^Compute_Context) -> Vk_Error {
+	if ctx.device_lost {
+		return .Device_Lost
 	}
+	result := vulkan.DeviceWaitIdle(ctx.device)
+	ctx.last_result = result
+	if result == .SUCCESS {
+		return .None
+	}
+	return submission_error(ctx, result)
 }
 
-// Callers may immediately destroy any resources referenced by submitted work
-// after an error. Drain all queues before reporting a failed fence wait.
 @(private)
 wait_for_submission :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence) -> Vk_Error {
 	if ctx.device_lost {
@@ -472,13 +475,22 @@ wait_for_submission :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence) -> Vk_E
 	if result == .SUCCESS {
 		return .None
 	}
-	err := submission_error(ctx, result)
-	if err != .Device_Lost {
-		wait_device_idle(ctx)
-		if ctx.device_lost {
-			return submission_error(ctx, .ERROR_DEVICE_LOST)
-		}
+	return submission_error(ctx, result)
+}
+
+// One-shot callers immediately release their transient resources. Drain the
+// device on an unsuccessful wait before handing control back to those callers.
+@(private)
+wait_for_one_shot :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence) -> Vk_Error {
+	err := wait_for_submission(ctx, fence)
+	if err == .None || err == .Device_Lost {
+		return err
 	}
+	wait_result := ctx.last_result
+	if idle_err := wait_device_idle(ctx); idle_err != .None {
+		return idle_err
+	}
+	ctx.last_result = wait_result
 	return err
 }
 
@@ -517,7 +529,7 @@ submit_and_wait :: proc(
 		return submission_error(ctx, result)
 	}
 
-	return wait_for_submission(ctx, &fence)
+	return wait_for_one_shot(ctx, &fence)
 }
 
 // Semaphore dependencies carry visibility between the compute and transfer
@@ -576,12 +588,11 @@ submit_transfer_and_wait :: proc(
 	}
 	if result != .SUCCESS {
 		if result != .ERROR_DEVICE_LOST {
-			wait_device_idle(ctx)
-			if ctx.device_lost {
-				result = .ERROR_DEVICE_LOST
+			if idle_err := wait_device_idle(ctx); idle_err != .None {
+				return idle_err
 			}
 		}
 		return submission_error(ctx, result)
 	}
-	return wait_for_submission(ctx, fence)
+	return wait_for_one_shot(ctx, fence)
 }

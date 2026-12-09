@@ -1216,7 +1216,7 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 // trunk; FP32 reduction order differs by a few ULP), and a full-accept commit must leave sequential
 // state behind.
 @(test)
-test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
+test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
 		return
@@ -1268,7 +1268,7 @@ test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
 	verify_counts := [2]int{1, 3}
 	for verify_count in verify_counts {
 		qwen4_state_reset(&fx.state)
-		_, short_err := qwen4_vk_hybrid_verify_batch(
+		short_result, short_err := qwen4_vk_hybrid_verify_batch(
 			&executor, &fx.state, tokens[:verify_count],
 			batch_logits[:verify_count*vocab], batch_res[:verify_count*hidden], &fx.scratch, &fx.pool,
 		)
@@ -1276,8 +1276,10 @@ test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
 			return
 		}
 		for index in 0 ..< verify_count {
+			row := batch_logits[index*vocab:][:vocab]
+			testing.expect_value(t, short_result.tokens[index], i32(qwen4_batch_argmax(row)))
 			logits_diff := qwen4_vk_hybrid_batch_max_diff(
-				batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab],
+				row, seq_logits[index*vocab:][:vocab],
 			)
 			res_diff := qwen4_vk_hybrid_batch_max_diff(
 				batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden],
@@ -1304,7 +1306,7 @@ test_qwen4_vk_hybrid_batch_verify_is_decode_exact :: proc(t: ^testing.T) {
 		testing.expectf(t, res_diff <= 1.0e-5, "position %d residual differs from decode by %g", index, res_diff)
 	}
 	// A full-accept commit keeps the verified state as-is, so the next token's
-	// logits must match the sequential run exactly.
+	// logits must stay within the same tolerance as the verified rows.
 	if commit_err := qwen4_vk_hybrid_commit_or_rollback(
 		&executor, &fx.state, &snap, 0, len(tokens), tokens[:], &fx.scratch, &fx.pool,
 	); !testing.expectf(t, commit_err == .None, "commit: %s", qwen4_vk_hybrid_error_string(commit_err)) {
@@ -1618,7 +1620,7 @@ test_qwen4_vk_hybrid_gdn_prefill_parity :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk.destroy_shader(&prefill_shader)
-	trunk_pipe, trunk_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Params)))
+	trunk_pipe, trunk_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params)))
 	if !testing.expect_value(t, trunk_err, vk.Vk_Error.None) {
 		return
 	}
@@ -1736,10 +1738,10 @@ test_qwen4_vk_hybrid_gdn_prefill_parity :: proc(t: ^testing.T) {
 			if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
 				return
 			}
-			params := Qwen4_Vk_Hybrid_Gdn_Params{
+			params := Qwen4_Vk_Hybrid_Gdn_Trunk_Params{base = {
 				n_qk_heads = N_QK, n_v_heads = N_V, head_dim = HEAD_DIM, kernel_size = KERNEL,
 				n_tokens = 1, eps = 1.0e-5,
-			}
+			}}
 			vk.cmd_bind_pipeline(&cmd, &trunk_pipe)
 			qwen4_vk_hybrid_bind_set(&cmd, &trunk_pipe, set)
 			vk.cmd_push_constants(&cmd, &trunk_pipe, &params, u32(size_of(params)))

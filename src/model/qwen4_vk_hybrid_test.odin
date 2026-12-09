@@ -2622,7 +2622,7 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 	}
 	defer vk.destroy_shader(&decode_shader)
 
-	trunk_pipe, trunk_pipe_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Params)))
+	trunk_pipe, trunk_pipe_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params)))
 	if !testing.expect_value(t, trunk_pipe_err, vk.Vk_Error.None) {
 		return
 	}
@@ -2747,14 +2747,14 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
 			return
 		}
-		params := Qwen4_Vk_Hybrid_Gdn_Params{
+		params := Qwen4_Vk_Hybrid_Gdn_Trunk_Params{base = {
 			n_qk_heads  = N_QK,
 			n_v_heads   = N_V,
 			head_dim    = HEAD_DIM,
 			kernel_size = KERNEL,
 			n_tokens    = 1,
 			eps         = 1.0e-5,
-		}
+		}}
 		vk.cmd_bind_pipeline(&cmd, &trunk_pipe)
 		qwen4_vk_hybrid_bind_set(&cmd, &trunk_pipe, set)
 		vk.cmd_push_constants(&cmd, &trunk_pipe, &params, u32(size_of(params)))

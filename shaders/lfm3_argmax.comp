@@ -39,7 +39,7 @@ layout(push_constant) uniform Params {
 	uint count;
 	uint groups;
 	uint stride;
-	uint reserved;
+	uint row;
 } params;
 
 #define LANES 256u
@@ -66,7 +66,7 @@ void main() {
 	[[unroll]] for (int slot = 0; slot < PER_THREAD; ++slot) {
 		const uint index = base + uint(slot) * LANES + tid;
 		if (index < params.count) {
-			const float value = logits.values[index];
+			const float value = logits.values[params.row * params.count + index];
 			const uint key = isnan(value) ? 0u : order_key(value);
 			if (key > best_key) {
 				best_key = key;
@@ -94,6 +94,6 @@ void main() {
 			const uvec2 other = wave_best[w];
 			winner = other.x > winner.x ? other : winner;
 		}
-		partials.candidates[gl_WorkGroupID.x] = winner;
+		partials.candidates[params.row * params.groups + gl_WorkGroupID.x] = winner;
 	}
 }
