@@ -279,13 +279,13 @@ mat_vec_matches_dequantized_reference_for_every_dtype :: proc(t: ^testing.T) {
 mat_mul_matches_row_by_row_mat_vec :: proc(t: ^testing.T) {
 	rows :: 6
 	cols :: 512
-	n_tokens :: 5
-	x := make([]f32, n_tokens*cols)
+	max_tokens :: 9
+	x := make([]f32, max_tokens*cols)
 	defer delete(x)
 	fill_random(x, 199)
 
 	scratch: Scratch
-	err := scratch_init(&scratch, cols, n_tokens)
+	err := scratch_init(&scratch, cols, max_tokens)
 	testing.expect_value(t, err, nil)
 	defer scratch_destroy(&scratch)
 
@@ -296,17 +296,14 @@ mat_mul_matches_row_by_row_mat_vec :: proc(t: ^testing.T) {
 		defer delete(reference)
 		defer delete(weight.data)
 
-		got := make([]f32, n_tokens*rows)
+		got := make([]f32, max_tokens*rows)
 		defer delete(got)
-		mat_mul(got, weight, x, n_tokens, &scratch)
-		for token in 0..<n_tokens {
-			mat_vec(want, weight, x[token*cols:(token+1)*cols], &scratch)
-			expect_exact(
-				t,
-				got[token*rows:(token+1)*rows],
-				want,
-				"mat_mul vs mat_vec row",
-			)
+		for n_tokens in 1..=max_tokens {
+			mat_mul(got, weight, x, n_tokens, &scratch)
+			for token in 0..<n_tokens {
+				mat_vec(want, weight, x[token*cols:(token+1)*cols], &scratch)
+				expect_exact(t, got[token*rows:(token+1)*rows], want, "mat_mul vs mat_vec row")
+			}
 		}
 	}
 }

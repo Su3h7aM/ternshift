@@ -19,14 +19,12 @@ Scratch :: struct {
 	q8_k: []quant.Block_Q8_K,
 	// Q8_0 activations, `max_rows * ceil(max_cols / QK8_0)` blocks.
 	q8_0: []quant.Block_Q8_0,
-	// F32 scratch rows, `max_rows * max_cols` elements.
-	f32:      []f32,
 	max_cols: int,
 	max_rows: int,
 	allocator: mem.Allocator,
 }
 
-// Allocates the quantization and F32 workspaces for `max_rows` rows of
+// Allocates the quantization workspaces for `max_rows` rows of
 // `max_cols` elements. Memory comes from `allocator`, which scratch_destroy
 // reuses. Re-initializing an already initialized Scratch releases the old
 // buffers first.
@@ -62,11 +60,6 @@ scratch_init :: proc(
 		scratch_destroy(scratch)
 		return
 	}
-	scratch.f32, err = make([]f32, max_cols*max_rows, allocator, loc)
-	if err != nil {
-		scratch_destroy(scratch)
-		return
-	}
 	return nil
 }
 
@@ -79,6 +72,5 @@ scratch_destroy :: proc(scratch: ^Scratch) {
 	allocator := scratch.allocator
 	delete(scratch.q8_k, allocator)
 	delete(scratch.q8_0, allocator)
-	delete(scratch.f32, allocator)
 	scratch^ = {}
 }

@@ -30,57 +30,6 @@ qwen4_expert_weight :: proc(view: Tensor_View, expert, rows: int) -> cpu.Mat_Wei
 	return {data = data, dtype = view.dtype, rows = rows, cols = view.cols}
 }
 
-// qwen4_gdn_step applies one recurrent Gated DeltaNet token to a value-head
-// major `[n_v_heads, state_dim, state_dim]` state.
-//
-// Qwen4exp projects Q/K to `n_qk_heads` and V to `n_v_heads`, but does not
-// expand Q/K to the value head count. The reference kernel pairs value head `h`
-// with Q/K head `h % n_qk_heads`, and this stepper reproduces that exactly; the
-// grouped stepper in `qwen4_ops.odin` implements the repeat-interleave pairing
-// used by checkpoints that do expand Q/K.
-@(private)
-qwen4_gdn_step :: proc(
-	out, state, q, k, v, decay, beta: []f32,
-	n_qk_heads, n_v_heads, state_dim: int,
-) {
-	ensure(n_qk_heads > 0 && n_v_heads >= n_qk_heads, "invalid GDN head layout")
-	ensure(state_dim > 0, "GDN state dimension must be positive")
-	ensure(len(q) >= n_qk_heads*state_dim && len(k) >= n_qk_heads*state_dim, "GDN Q/K data is too short")
-	ensure(len(v) >= n_v_heads*state_dim && len(out) >= n_v_heads*state_dim, "GDN V/output data is too short")
-	ensure(len(state) >= n_v_heads*state_dim*state_dim, "GDN recurrent state is too short")
-	ensure(len(decay) >= n_v_heads && len(beta) >= n_v_heads, "GDN gates are too short")
-	inv_sqrt_dim := 1.0/math.sqrt_f32(f32(state_dim))
-	for head in 0 ..< n_v_heads {
-		qk_head := head%n_qk_heads
-		q_base := qk_head*state_dim
-		h_base := head*state_dim*state_dim
-		v_base := head*state_dim
-		decay_scale := math.exp_f32(decay[head])
-		for i in 0 ..< state_dim {
-			for j in 0 ..< state_dim {
-				state[h_base+i*state_dim+j] *= decay_scale
-			}
-		}
-		for j in 0 ..< state_dim {
-			prediction := f32(0)
-			for i in 0 ..< state_dim {
-				prediction += state[h_base+i*state_dim+j]*k[q_base+i]
-			}
-			delta := (v[v_base+j]-prediction)*beta[head]
-			for i in 0 ..< state_dim {
-				state[h_base+i*state_dim+j] += k[q_base+i]*delta
-			}
-		}
-		for j in 0 ..< state_dim {
-			value := f32(0)
-			for i in 0 ..< state_dim {
-				value += state[h_base+i*state_dim+j]*q[q_base+i]
-			}
-			out[v_base+j] = value*inv_sqrt_dim
-		}
-	}
-}
-
 // qwen4_attention_cells runs the softmax attention of every query head over the
 // cells the QSA mask keeps. `keys` and `values` are the f16 cache, widened on
 // read. `scores` stores the logits of the kept cells, then their softmax
@@ -211,7 +160,7 @@ qwen4_forward_token :: proc(
 		if block.has_ple {
 			qwen4_ple_apply(weights, state, scratch, pool, token_id, layer, pos)
 		}
-		qwen4_hc_mix_layer(state, scratch, block, attn = true)
+		qwen4_hc_mix_layer(state, scratch, block, attn = true, pool = pool)
 		switch block.kind {
 		case .Recurrent:
 			qwen4_gdn_layer(weights, state, scratch, pool, block, layer)
@@ -220,12 +169,12 @@ qwen4_forward_token :: proc(
 		}
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 
-		qwen4_hc_mix_layer(state, scratch, block, attn = false)
+		qwen4_hc_mix_layer(state, scratch, block, attn = false, pool = pool)
 		qwen4_moe_layer(weights, state, scratch, pool, block, layer, pos, residency)
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 	}
 
-	qwen4_hc_head(weights, state, scratch)
+	qwen4_hc_head(weights, state, scratch, pool)
 	if state.ple.has_table {
 		state.ple.history[0] = state.ple.history[1]
 		state.ple.history[1] = token_id
@@ -357,6 +306,7 @@ qwen4_hc_mix_layer :: proc(
 	scratch: ^cpu.Scratch,
 	block: ^Qwen4_Block_Weights,
 	attn: bool,
+	pool: ^tensor.Thread_Pool = nil,
 ) {
 	cfg := &state.cfg
 	s := &state.scratch
@@ -382,7 +332,7 @@ qwen4_hc_mix_layer :: proc(
 		projection = s.hc_projection,
 		gate       = s.hc_gate,
 	}
-	cpu.qwen4_hc_mix(s.mixed, s.inject, state.res_hc, mixer, work, scratch)
+	cpu.qwen4_hc_mix(s.mixed, s.inject, state.res_hc, mixer, work, scratch, pool)
 }
 
 // qwen4_hc_head runs the final stream mixer, which carries the output norm and
@@ -392,6 +342,7 @@ qwen4_hc_head :: proc(
 	weights: ^Qwen4_Weights,
 	state: ^Qwen4_State,
 	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool = nil,
 ) {
 	cfg := &state.cfg
 	s := &state.scratch
@@ -409,7 +360,7 @@ qwen4_hc_head :: proc(
 		projection = s.hc_projection,
 		gate       = s.hc_gate,
 	}
-	cpu.qwen4_hc_mix(s.head, s.inject[:0], state.res_hc, mixer, work, scratch)
+	cpu.qwen4_hc_mix(s.head, s.inject[:0], state.res_hc, mixer, work, scratch, pool)
 }
 
 // qwen4_gdn_layer runs one Gated DeltaNet token mixer and leaves its width-wide
@@ -456,7 +407,10 @@ qwen4_gdn_layer :: proc(
 	)
 	cpu.qwen4_gdn_l2_norm_heads(s.gdn_q, qk_heads, head_dim, cfg.rms_epsilon)
 	cpu.qwen4_gdn_l2_norm_heads(s.gdn_k, qk_heads, head_dim, cfg.rms_epsilon)
-	qwen4_gdn_step(s.gdn_rec, recurrent.state, s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_decay, s.gdn_beta, qk_heads, v_heads, head_dim)
+	cpu.qwen4_gdn_recurrent_step(
+		s.gdn_rec, recurrent.state, s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_decay, s.gdn_beta,
+		qk_heads, v_heads, head_dim, pool, .Interleaved,
+	)
 	cpu.qwen4_gdn_norm_gate(
 		s.gdn_gated,
 		s.gdn_rec,
@@ -533,8 +487,9 @@ qwen4_attention_layer :: proc(
 		cfg.rope_freq_base,
 		cfg.rms_epsilon,
 		scratch,
+		pool,
 	)
-	cpu.mat_vec(s.idx_k_raw, qwen4_mat_weight(block.indexer_k_proj), s.mixed, scratch, pool)
+	cpu.qwen4_qsa_project_key(s.idx_k_raw, s.mixed, qwen4_mat_weight(block.indexer_k_proj), scratch, pool)
 	qwen4_store_f16(attention.idx_raw[pos*indexer_dim:pos*indexer_dim+indexer_head_dim], s.idx_k_raw)
 
 	// A pool is only readable once its last member exists, so it is pooled when
