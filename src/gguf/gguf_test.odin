@@ -1,6 +1,7 @@
 package gguf
 
 import "core:bytes"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:testing"
@@ -841,7 +842,9 @@ test_type_traits :: proc(t: ^testing.T) {
 	nbytes, ok := tensor_nbytes(&tensor)
 	testing.expect(t, ok)
 	testing.expect_value(t, nbytes, u64(864))
-	testing.expect_value(t, tensor_element_count(&tensor), u64(1536))
+	elements, elements_ok := tensor_element_count(&tensor)
+	testing.expect(t, elements_ok)
+	testing.expect_value(t, elements, u64(1536))
 
 	misaligned := Tensor {
 		n_dims = 1,
@@ -902,4 +905,125 @@ test_shard_open_access_modes :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(mapped.mapped), len(w.data))
 		shard_destroy(&mapped, context.allocator)
 	}
+}
+
+// open_bytes writes `data` to a temp file and opens it with `allocator`.
+@(private)
+open_bytes :: proc(
+	t: ^testing.T,
+	name: string,
+	data: []u8,
+	allocator: mem.Allocator,
+) -> (file: ^File, err: Error, ok: bool) {
+	path, path_ok := new_temp_path(t, name)
+	if !path_ok {
+		return nil, .None, false
+	}
+	defer delete(path, context.allocator)
+	defer os.remove(path)
+	if !testing.expectf(t, os.write_entire_file(path, data) == nil, "write %s", name) {
+		return nil, .None, false
+	}
+	file, err = open(path, .Cold_Fd, allocator)
+	return file, err, true
+}
+
+@(test)
+test_tensor_dim_overflow :: proc(t: ^testing.T) {
+	huge := Tensor {
+		n_dims = 3,
+		type   = .F32,
+	}
+	huge.dims[0] = 1 << 40
+	huge.dims[1] = 1 << 40
+	huge.dims[2] = 2
+	_, count_ok := tensor_element_count(&huge)
+	testing.expect(t, !count_ok, "element count overflow must be reported")
+	_, nbytes_ok := tensor_nbytes(&huge)
+	testing.expect(t, !nbytes_ok, "overflowing tensor must not get a size")
+
+	// Count fits but the byte size does not.
+	wide := Tensor {
+		n_dims = 1,
+		type   = .F64,
+	}
+	wide.dims[0] = 1 << 62
+	_, wide_ok := tensor_nbytes(&wide)
+	testing.expect(t, !wide_ok, "byte size overflow must be reported")
+
+	// Blocks are validated per row, not on the total element count.
+	rows := Tensor {
+		n_dims = 2,
+		type   = .Q4_K,
+	}
+	rows.dims[0] = 128
+	rows.dims[1] = 2
+	_, rows_ok := tensor_nbytes(&rows)
+	testing.expect(t, !rows_ok, "256 total elements still leave rows of half a block")
+}
+
+@(test)
+test_truncated_metadata_is_bounded :: proc(t: ^testing.T) {
+	// Declares a million kv pairs in a 24 byte file.
+	w: Writer
+	defer delete(w.data)
+	w_magic(&w, GGUF_MAGIC)
+	w_u32(&w, 3)
+	w_u64(&w, 0)
+	w_u64(&w, MAX_METADATA_ENTRIES)
+	file, err, ok := open_bytes(t, "ternshift_gguf_trunc_kv.gguf", w.data[:], context.allocator)
+	if ok {
+		testing.expect_value(t, err, Error.Truncated)
+		testing.expect(t, file == nil)
+	}
+
+	// Declares a 2^28 element array with no data behind it.
+	a: Writer
+	defer delete(a.data)
+	w_magic(&a, GGUF_MAGIC)
+	w_u32(&a, 3)
+	w_u64(&a, 0)
+	w_u64(&a, 1)
+	w_text(&a, "huge")
+	w_array_header(&a, .String, MAX_ARRAY_LEN)
+	arr_file, arr_err, arr_ok := open_bytes(t, "ternshift_gguf_trunc_arr.gguf", a.data[:], context.allocator)
+	if arr_ok {
+		testing.expect_value(t, arr_err, Error.Truncated)
+		testing.expect(t, arr_file == nil)
+	}
+}
+
+@(test)
+test_unaligned_tensor_offset :: proc(t: ^testing.T) {
+	w: Writer
+	defer delete(w.data)
+	w_magic(&w, GGUF_MAGIC)
+	w_u32(&w, 3)
+	w_u64(&w, 1)
+	w_u64(&w, 0)
+	w_tensor_header(&w, "w", []u64{4}, .F32, 16)
+	w_pad_to(&w, align_up(u64(len(w.data)), DEFAULT_ALIGNMENT) + 64)
+	file, err, ok := open_bytes(t, "ternshift_gguf_bad_offset.gguf", w.data[:], context.allocator)
+	if ok {
+		testing.expect_value(t, err, Error.Bad_Alignment)
+		testing.expect(t, file == nil)
+	}
+}
+
+@(test)
+test_custom_allocator_close :: proc(t: ^testing.T) {
+	w, _, _ := build_synthetic_single(3, 64)
+	defer delete(w.data)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	file, err, ok := open_bytes(t, "ternshift_gguf_alloc.gguf", w.data[:], mem.tracking_allocator(&track))
+	if ok && testing.expectf(t, err == .None, "open: %v", err) {
+		// Growth after open must also stay on the file's allocator.
+		close(file)
+	}
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

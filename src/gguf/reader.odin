@@ -62,6 +62,9 @@ reader_fill :: proc(r: ^Reader, need: int) -> Error {
 	if need > len(r.buf) {
 		size := READER_WINDOW
 		for size < need {
+			if size > max(int) / 2 {
+				return .Out_Of_Memory
+			}
 			size <<= 1
 		}
 		buf, err := make([]u8, size, r.alloc)

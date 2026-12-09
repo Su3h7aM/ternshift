@@ -77,34 +77,41 @@ open_split :: proc(
 	created.allocator = allocator
 	created.alignment = DEFAULT_ALIGNMENT
 	created.split_count = 1
-	file = created
-	defer if err != .None {
-		close(file)
-		file = nil
+	created.shards = make([dynamic]Shard, allocator, loc)
+	created.kvs = make([dynamic]KV, allocator, loc)
+	created.tensors = make([dynamic]Tensor, allocator, loc)
+	created.kv_index = make(map[string]int, allocator, loc)
+	created.tensor_index = make(map[string]u32, allocator, loc)
+	if populate_err := populate_file(created, paths, mode, loc); populate_err != .None {
+		close(created)
+		return nil, populate_err
 	}
-	first_path, clone_err := strings.clone(paths[0], allocator, loc)
+	return created, .None
+}
+
+// populate_file loads every shard into the freshly allocated `file`. On error
+// the caller still owns `file` and releases it with `close`.
+@(private)
+populate_file :: proc(file: ^File, paths: []string, mode: Open_Mode, loc := #caller_location) -> Error {
+	first_path, clone_err := strings.clone(paths[0], file.allocator, loc)
 	if clone_err != nil {
-		err = .Out_Of_Memory
-		return
+		return .Out_Of_Memory
 	}
 	file.path = first_path
 
 	expected := u32(len(paths))
 	for path, index in paths {
 		if load_err := load_shard(file, path, mode, u32(index), expected, loc); load_err != .None {
-			err = load_err
-			return
+			return load_err
 		}
 	}
 	if u32(len(file.shards)) != file.split_count {
-		err = .Missing_Shard
-		return
+		return .Missing_Shard
 	}
 	if file.declared_tensors != 0 && file.declared_tensors != u64(len(file.tensors)) {
-		err = .Shard_Mismatch
-		return
+		return .Shard_Mismatch
 	}
-	return
+	return .None
 }
 
 // close unmaps every shard, closes every descriptor, frees all metadata and
@@ -241,8 +248,18 @@ read_tensor_range :: proc(
 		copy(dst, shard.mapped[int(start):int(start + length)])
 		return len(dst), .None
 	}
-	copied, _ := os.read_at(shard.file, dst, i64(start))
-	if copied != len(dst) {
+	if start > u64(max(i64)) || length > u64(max(i64)) - start {
+		return 0, .Tensor_Out_Of_Bounds
+	}
+	copied: int
+	for copied < len(dst) {
+		n, read_err := os.read_at(shard.file, dst[copied:], i64(start) + i64(copied))
+		if n > 0 {
+			copied += n
+			continue
+		}
+		// No progress: EOF or a hard error. EINTR is retried inside read_at.
+		_ = read_err
 		return copied, .Read_Failed
 	}
 	return copied, .None
@@ -295,6 +312,16 @@ load_shard :: proc(
 	}
 	if len(file.shards) != int(index) {
 		return .Shard_Mismatch
+	}
+
+	// Reserve everything the merge appends so it cannot fail half way and leave
+	// the file and the header sharing ownership of the same strings.
+	if reserve(&file.shards, len(file.shards) + 1) != nil ||
+	   reserve(&file.kvs, len(file.kvs) + len(header.kvs)) != nil ||
+	   reserve(&file.tensors, len(file.tensors) + len(header.tensors)) != nil ||
+	   reserve(&file.kv_index, len(file.kvs) + len(header.kvs)) != nil ||
+	   reserve(&file.tensor_index, len(file.tensors) + len(header.tensors)) != nil {
+		return .Out_Of_Memory
 	}
 
 	shard.version = header.version
@@ -407,6 +434,13 @@ parse_shard :: proc(
 	if declared_tensors > MAX_METADATA_ENTRIES || declared_kvs > MAX_METADATA_ENTRIES {
 		return header, .Too_Many_Entries
 	}
+	// Each entry has a minimum on-disk size, so a header that declares more
+	// than the file can hold is rejected before anything is allocated.
+	header_rest := shard.size - min(shard.size, reader_tell(&reader))
+	if declared_kvs > header_rest / MIN_KV_BYTES ||
+	   declared_tensors > (header_rest - declared_kvs * MIN_KV_BYTES) / MIN_TENSOR_BYTES {
+		return header, .Truncated
+	}
 
 	kvs, kvs_err := make([dynamic]KV, 0, int(declared_kvs), allocator, loc)
 	if kvs_err != nil {
@@ -498,6 +532,9 @@ parse_shard :: proc(
 	}
 	payload := shard.size - header.data_offset
 	for tensor in header.tensors {
+		if tensor.offset % header.alignment != 0 {
+			return header, .Bad_Alignment
+		}
 		if tensor.offset > payload || tensor.nbytes > payload - tensor.offset {
 			return header, .Tensor_Out_Of_Bounds
 		}
@@ -579,6 +616,34 @@ parse_value :: proc(
 	unreachable()
 }
 
+// MIN_KV_BYTES is the smallest on-disk metadata pair: key length, empty key,
+// value tag and a one byte value.
+@(private)
+MIN_KV_BYTES :: u64(8 + 4 + 1)
+
+// MIN_TENSOR_BYTES is the smallest on-disk tensor entry: name length, dim
+// count, one dim, type and offset.
+@(private)
+MIN_TENSOR_BYTES :: u64(8 + 4 + 8 + 4 + 8)
+
+// min_element_bytes is the smallest on-disk size of one array element.
+@(private)
+min_element_bytes :: proc(t: Value_Type) -> u64 {
+	switch t {
+	case .U8, .I8, .Bool:
+		return 1
+	case .U16, .I16:
+		return 2
+	case .U32, .I32, .F32:
+		return 4
+	case .U64, .I64, .F64, .String:
+		return 8
+	case .Array:
+		return 12
+	}
+	unreachable()
+}
+
 // parse_array decodes the element type and length of an ARRAY, then its data.
 @(private)
 parse_array :: proc(reader: ^Reader, depth: int, allocator: mem.Allocator) -> (Array, Error) {
@@ -599,6 +664,11 @@ parse_array :: proc(reader: ^Reader, depth: int, allocator: mem.Allocator) -> (A
 	}
 	if count > MAX_ARRAY_LEN {
 		return {}, .Too_Many_Entries
+	}
+	tell := reader_tell(reader)
+	remaining := reader.limit - min(reader.limit, tell)
+	if count > remaining / min_element_bytes(element_type) {
+		return {}, .Truncated
 	}
 	data, data_err := parse_array_data(reader, element_type, int(count), depth + 1, allocator)
 	if data_err != .None {
