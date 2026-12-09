@@ -12,10 +12,14 @@ Buffer_Kind :: enum u8 {
 	Host_Visible,
 	// Host-visible bounce buffer used only for transfers.
 	Staging,
+	// Host-visible buffer the host reads results from. Prefers HOST_CACHED
+	// memory, which makes CPU reads fast, and falls back to uncached coherent
+	// memory. Writers must record `cmd_barrier_host_read` before the host reads.
+	Readback,
 }
 
 // A Vulkan buffer plus its bound memory. `mapped` is non-nil exactly when the
-// memory is persistently mapped, which is true for Host_Visible and Staging.
+// memory is persistently mapped, which is true for every kind except Device_Local.
 Buffer :: struct {
 	handle: vulkan.Buffer,
 	memory: vulkan.DeviceMemory,
@@ -23,6 +27,10 @@ Buffer :: struct {
 	kind:   Buffer_Kind,
 	mapped: rawptr,
 }
+
+// Memory properties a Readback buffer asks for first.
+@(private)
+readback_preferred_flags :: vulkan.MemoryPropertyFlags{.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED}
 
 // Direction of a staged host/device transfer.
 @(private)
@@ -46,9 +54,12 @@ create_buffer :: proc(
 		return {}, .Invalid_Buffer_Size
 	}
 
+	// Only buffers that move through the dedicated transfer queue are shared
+	// between families; compute-only buffers stay EXCLUSIVE.
+	transfer_shared := usage & {.TRANSFER_SRC, .TRANSFER_DST} != {}
 	queue_families: [2]u32
 	family_count: u32 = 0
-	if ctx.has_dedicated_transfer {
+	if ctx.has_dedicated_transfer && transfer_shared {
 		queue_families[0] = ctx.compute_family
 		queue_families[1] = ctx.transfer_family
 		family_count = 2
@@ -77,10 +88,17 @@ create_buffer :: proc(
 	switch kind {
 	case .Device_Local:
 		required_flags = {.DEVICE_LOCAL}
-	case .Host_Visible, .Staging:
+	case .Host_Visible, .Staging, .Readback:
 		required_flags = {.HOST_VISIBLE, .HOST_COHERENT}
 	}
-	memory_type, found := find_memory_type(ctx, requirements.memoryTypeBits, required_flags)
+	memory_type: u32
+	found: bool
+	if kind == .Readback {
+		memory_type, found = find_memory_type(ctx, requirements.memoryTypeBits, readback_preferred_flags)
+	}
+	if !found {
+		memory_type, found = find_memory_type(ctx, requirements.memoryTypeBits, required_flags)
+	}
 	if !found {
 		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
 		return {}, .Device_Unsupported

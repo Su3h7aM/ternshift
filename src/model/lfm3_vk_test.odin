@@ -2044,3 +2044,45 @@ test_lfm3_vk_recorded_step_keys_on_forward_mode :: proc(t: ^testing.T) {
 	ex.recorded_slot = -1
 	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, true, true, 0))
 }
+
+// The device argmax must agree with a host argmax over the full readback, with a
+// reset between the two runs so both start from cleared state. Greedy CLI decode
+// relies on this equivalence.
+@(test)
+test_lfm3_vk_argmax_matches_logits_after_reset :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	STEPS :: 8
+	expected: [STEPS]u32
+	token := u32(1)
+	for step in 0 ..< STEPS {
+		input := [1]u32{token}
+		logits, err := lfm3_vk_forward_batch(&ex, input[:], step, true)
+		if !testing.expectf(t, err == .None, "forward: %s", lfm3_vk_error_string(err)) {
+			return
+		}
+		token = u32(argmax(logits))
+		expected[step] = token
+	}
+
+	reset_err := lfm3_vk_reset(&ex)
+	if !testing.expectf(t, reset_err == .None, "reset: %s", lfm3_vk_error_string(reset_err)) {
+		return
+	}
+	token = 1
+	for step in 0 ..< STEPS {
+		next, err := lfm3_vk_forward_token_argmax(&ex, token, step)
+		if !testing.expectf(t, err == .None, "argmax: %s", lfm3_vk_error_string(err)) {
+			return
+		}
+		testing.expectf(t, next == expected[step], "step %d: device %d, host %d", step, next, expected[step])
+		token = next
+	}
+}

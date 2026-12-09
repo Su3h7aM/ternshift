@@ -713,3 +713,31 @@ corrupt_pipeline_cache_is_replaced_after_a_build :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, repaired_ok && !slice.equal(repaired, garbage[:]), "a corrupt cache must be replaced by the driver's data")
 }
+
+// A Readback buffer is mapped, prefers cached host memory and round-trips bytes.
+@(test)
+readback_buffer_is_mapped_and_round_trips :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if init_err := vk_init(&ctx); init_err != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	buffer, create_err := create_buffer(&ctx, 64, .Readback)
+	testing.expect_value(t, create_err, Vk_Error.None)
+	if create_err != .None {
+		return
+	}
+	defer destroy_buffer(&ctx, &buffer)
+	testing.expect(t, buffer.mapped != nil, "readback buffers must be mapped")
+	testing.expect_value(t, buffer.kind, Buffer_Kind.Readback)
+
+	payload: [16]u32
+	for &value, index in payload {
+		value = u32(index) + 3
+	}
+	testing.expect_value(t, upload_bytes(&ctx, &buffer, slice.to_bytes(payload[:])), Vk_Error.None)
+	out: [16]u32
+	testing.expect_value(t, download_bytes(&ctx, &buffer, slice.to_bytes(out[:])), Vk_Error.None)
+	testing.expect_value(t, out, payload)
+}

@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strconv"
@@ -325,11 +326,19 @@ command_run :: proc(args: []string) {
 	defer delete(history)
 	append(&history, ..prompt_ids)
 
+	// Greedy LFM3 Vulkan decode reduces the logits on the device and skips the
+	// full-vocab readback; `pending` carries the token it already chose.
+	device_greedy := greedy_on_device(session, params)
+	pending: i32 = -1
 	generated := 0
 	ttft_seconds := 0.0
 	tg_started := time.tick_now()
 	for generated < max_tokens {
-		next := model.sample(&sampler, logits, history[:])
+		next := pending
+		if next < 0 {
+			next = model.sample(&sampler, logits, history[:])
+		}
+		pending = -1
 		if next < 0 {
 			break
 		}
@@ -350,7 +359,11 @@ command_run :: proc(args: []string) {
 		if position >= session.ctx || generated >= max_tokens {
 			break
 		}
-		logits = session_forward_token(session, next, position)
+		if device_greedy {
+			pending = session_greedy_token(session, next, position)
+		} else {
+			logits = session_forward_token(session, next, position)
+		}
 		position += 1
 		// A long generation must not accumulate temp allocations from any helper
 		// it calls; nothing in the loop borrows temp memory across iterations.
@@ -370,6 +383,28 @@ command_run :: proc(args: []string) {
 		generation_seconds,
 		ttft_seconds,
 	)
+}
+
+// greedy_decode_params reports whether `params` make the sampler a plain argmax:
+// the temperature disables sampling and no repeat penalty rewrites the logits.
+@(private)
+greedy_decode_params :: proc(params: model.Sampler_Params) -> bool {
+	temp := params.temp
+	if !(temp <= 0 || math.is_nan(temp) || math.is_inf(temp)) {
+		return false
+	}
+	penalty := params.repeat_penalty
+	penalty_off :=
+		penalty <= 0 || penalty == 1 || math.is_nan(penalty) || math.is_inf(penalty) || params.repeat_last_n == 0
+	return penalty_off
+}
+
+// greedy_on_device reports whether decode can take the device argmax path: an
+// LFM3 Vulkan session with greedy sampling settings.
+@(private)
+greedy_on_device :: proc(session: ^Session, params: model.Sampler_Params) -> bool {
+	_, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+	return on_gpu && greedy_decode_params(params)
 }
 
 // prefill_tokens feeds `tokens` through the model in batches of at most the
