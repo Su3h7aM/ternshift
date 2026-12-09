@@ -504,7 +504,7 @@ residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) 
 	best_value: f64
 	best_below_floor := false
 	for score, index in scores {
-		if score <= 0 || manager.slab_for_expert[index] >= 0 {
+		if score <= 0 || manager.slab_for_expert[index] != -1 {
 			continue
 		}
 		layer := index / manager.expert_count

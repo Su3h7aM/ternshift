@@ -17,6 +17,7 @@ test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
 		decode_graph = {layers = layers[:], route_readback = {mapped = &readbacks[0][0]}},
 		decode_tokens = 1,
 		decode_max_promotions_per_token = 1,
+		promotion_ring = {timeline = 1},
 		accesses = accesses[:],
 		slab_indices = slabs[:],
 	}
@@ -27,8 +28,10 @@ test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
 	executor.residency.promote_min_hits = 1
 	residency_place_expert(&executor.residency, 0, 2, 0)
 
-	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor), 1)
-	testing.expect_value(t, residency_slab_for(&executor.residency, 1, 0), 1)
+	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
+	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
+	testing.expect_value(t, promotions[0], 1)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 1, 0), -1)
 	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
 	testing.expect_value(t, executor.residency.promotions, u64(1))
 	testing.expect_value(t, executor.counters.gpu_experts, u64(1))
@@ -37,8 +40,45 @@ test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
 	testing.expect_value(t, executor.counters.last_cpu_experts, 0)
 
 	executor.decode_tokens = 2
-	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor), 2)
-	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), 2)
+	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
+	testing.expect_value(t, promotions[0], 2)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+}
+
+@(test)
+test_qwen4_async_promotion_protects_slab_until_timeline_completion :: proc(t: ^testing.T) {
+	executor: Qwen4_Vk_Hybrid_Executor
+	manager := &executor.residency
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(manager, 1, 1, 3)) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	residency_place_expert(manager, 0, 0, 0)
+	residency_reserve_upload(manager, 0)
+	executor.promotion_ring = {timeline = 1, submitted = 1, tags = {0, 0, 0}}
+	executor.decode_max_promotions_per_token = 9
+	manager.promote_min_hits = 1
+
+	qwen4_vk_hybrid_retire_promotions(&executor, 0)
+	testing.expect_value(t, executor.counters.uploads, u64(0))
+	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
+	testing.expect_value(t, qwen4_vk_hybrid_async_promotion_cap(&executor, 1), 2)
+	executor.promotion_ring.submitted = vk.TRANSFER_RING_SLOTS
+	testing.expect_value(t, qwen4_vk_hybrid_async_promotion_cap(&executor, 1), 0)
+	executor.promotion_ring.submitted = 1
+	testing.expect_value(t, residency_record_decode(manager, 0, 0, 1, 2, 0, nil), Residency_Access.Miss)
+	testing.expect_value(t, residency_record_decode(manager, 0, 1, 1, 2, 0, nil), Residency_Access.Miss)
+	testing.expect_value(t, residency_record_access(manager, 0, 1, 1), Residency_Access.Miss)
+	testing.expect(t, !residency_prefill_admit(manager, 0, 0, 1, 0))
+	testing.expect(t, !residency_prefill_admit(manager, 0, 1, 1, 0))
+	testing.expect_value(t, residency_shrink_to_budget(manager, 0), 0)
+
+	qwen4_vk_hybrid_retire_promotions(&executor, 1)
+	qwen4_vk_hybrid_retire_promotions(&executor, 1)
+	testing.expect_value(t, executor.counters.uploads, u64(1))
+	testing.expect_value(t, residency_slab_for(manager, 0, 0), 0)
+	testing.expect_value(t, residency_record_decode(manager, 0, 0, 2, 2, 0, nil), Residency_Access.Hit)
+	testing.expect_value(t, residency_record_decode(manager, 0, 1, 2, 2, 0, nil), Residency_Access.Promoted)
 }
 
 @(test)

@@ -15,6 +15,9 @@
 //     the resource policy below.
 //   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
 //     resident-expert planning and timeline readback for CPU misses.
+//   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
+//     residency shared with the verify graph. An admitted expert stays on the
+//     CPU until its queued slab upload completes.
 //
 // Execution profiles
 // `Balanced` (the default) and `Performance` both use every physical CPU core.

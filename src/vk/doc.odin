@@ -11,6 +11,9 @@
 //
 // metrics.odin collects optional submission and dispatch timestamps, host
 // fence waits, and latency histograms through the existing command paths.
+// transfer_ring.odin stages slab uploads in reusable coherent GTT slots.
+// The compute queue acquires only values the host has observed as complete.
+// Each context supports one active upload ring.
 //
 // Device capabilities come from Vulkan properties, features, queue families and
 // memory types. Model executors validate their minimum limits before allocating

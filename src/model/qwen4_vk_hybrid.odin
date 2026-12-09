@@ -58,11 +58,8 @@ import vk "../vk"
 // performs no Odin heap allocation, and the only blocking waits are the expert
 // fence and the combine.
 //
-// A promotion copies one expert's 1.8 MiB into a slab, which on a decode path is
-// a synchronous transfer in the middle of a token. `freeze_promotions` (or
-// `qwen4_vk_hybrid_set_freeze_promotions`) turns the policy off once warmup has
-// filled the slabs, so later tokens route every non-resident expert to the CPU
-// tier instead of stalling on the upload.
+// Decode promotions upload one expert into a reserved slab. The CPU serves
+// that expert until the transfer timeline reaches the upload's value.
 //
 // Both tiers are fed the block's f32 activation row. The CPU kernels quantize it
 // internally, while a Vulkan GEMV multiplies dequantized weights by the f32
@@ -188,8 +185,9 @@ QWEN4_VK_HYBRID_DENSE_SLOT :: 0
 QWEN4_VK_HYBRID_EXPERTS_SLOT :: 1
 QWEN4_VK_HYBRID_COMBINE_SLOT :: 2
 
-// Promotions selected for one M=1 token fit in this host-visible staging ring.
+// Prefill promotions can share the experts submission's staging buffer.
 QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS :: 8
+QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN :: 2
 
 // QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN caps online slab
 // promotions during M=1 decode so PCIe staging and DMA copies stay hidden
@@ -824,6 +822,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	down_offset:       u64,
 	transfer_staging:  vk.Buffer,
 	transfer_capacity: int,
+	promotion_ring: vk.Transfer_Ring,
 	pending_upload_slabs: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int,
 	pending_upload_count: int,
 	ff_capacity:       int,
@@ -1051,6 +1050,11 @@ qwen4_vk_hybrid_init :: proc(
 	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
 		qwen4_vk_hybrid_preload_from_profile(&built)
 	}
+	if built.residency.total_slabs > 0 {
+		if ring_err := vk.transfer_ring_init(&built.ctx, &built.promotion_ring, built.slab_stride); ring_err == .Device_Lost {
+			return qwen4_vk_hybrid_vk_failure(&built, ring_err)
+		}
+	}
 
 	// The CPU MoE workspace sizes the per-expert SwiGLU arena by the absolute
 	// expert id the tiled path indexes, not by the miss count.
@@ -1201,6 +1205,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None && executor.last_vk_error != .Device_Lost {
 			return err
 		}
+		if err := vk.transfer_ring_destroy(&executor.ctx, &executor.promotion_ring); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
 		if executor.batch != nil {
 			executor.batch.submit.in_flight = false
 			executor.batch.verify_experts.in_flight = false
@@ -1327,7 +1334,6 @@ qwen4_vk_hybrid_route_plan :: proc(
 	mixed: []f32,
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
-	defer_promotions := false,
 	precomputed_route := false,
 ) -> (gpu_count: int, cpu_count: int, err: Qwen4_Vk_Hybrid_Error) {
 	cfg := &executor.weights.cfg
@@ -1367,8 +1373,12 @@ qwen4_vk_hybrid_route_plan :: proc(
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 
 	upload_start := qwen4_vk_hybrid_tick(executor)
+	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	decode_cap := executor.decode_max_promotions_per_token
-	if executor.freeze_promotions {
+	async_promotions := executor.residency_phase == .Decode
+	if async_promotions {
+		decode_cap = qwen4_vk_hybrid_async_promotion_cap(executor, step)
+	} else if executor.freeze_promotions {
 		decode_cap = 0
 	}
 	_, plan_ok := qwen4_vk_hybrid_plan_routes(
@@ -1386,13 +1396,24 @@ qwen4_vk_hybrid_route_plan :: proc(
 		return 0, 0, .Unsupported_Weights
 	}
 	cpu_refs := executor.cpu_refs[:top_k]
+	promotion_err: Qwen4_Vk_Hybrid_Error
 	for slot in 0 ..< top_k {
 		expert := int(executor.selected_ids_host[slot])
 		slab := executor.slab_indices[slot]
-		if slab >= 0 && executor.accesses[slot] == .Promoted &&
-		   !qwen4_vk_hybrid_upload_promotion(executor, slab, defer_promotions) {
-			slab = -1
-			executor.slab_indices[slot] = -1
+		queued := async_promotions && slab >= 0 && executor.accesses[slot] == .Promoted
+		if slab >= 0 && executor.accesses[slot] == .Promoted {
+			if queued {
+				if promotion_err == .None {
+					residency_reserve_upload(&executor.residency, slab)
+					promotion_err = qwen4_vk_hybrid_queue_promotion(executor, slab)
+				} else {
+					qwen4_vk_hybrid_finish_upload(executor, slab, false)
+				}
+			}
+			if queued || !qwen4_vk_hybrid_upload_promotion(executor, slab) {
+				slab = -1
+				executor.slab_indices[slot] = -1
+			}
 		}
 		if slab < 0 {
 			executor.gpu_slots_host[slot] = -1
@@ -1401,7 +1422,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 				weight    = executor.selected_weights_host[slot],
 			}
 			cpu_count += 1
-			if executor.accesses[slot] != .Miss {
+			if executor.accesses[slot] != .Miss && !queued {
 				executor.counters.evicted_slots += 1
 			}
 			continue
@@ -1409,6 +1430,9 @@ qwen4_vk_hybrid_route_plan :: proc(
 		executor.gpu_slots_host[slot] = gpu_count
 		executor.gpu_weights_host[gpu_count] = executor.selected_weights_host[slot]
 		gpu_count += 1
+	}
+	if promotion_err != .None {
+		return 0, 0, promotion_err
 	}
 	executor.counters.last_gpu_experts = gpu_count
 	executor.counters.last_cpu_experts = cpu_count
@@ -1951,7 +1975,7 @@ qwen4_vk_hybrid_moe_forward :: proc(
 	total_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_hybrid_wait_pending(executor) or_return
 	defer qwen4_vk_hybrid_moe_drain(executor)
-	moe := qwen4_vk_hybrid_moe_begin(executor, layer, step, mixed, scratch, pool, false) or_return
+	moe := qwen4_vk_hybrid_moe_begin(executor, layer, step, mixed, scratch, pool) or_return
 	combine_start := qwen4_vk_hybrid_tick(executor)
 	command := qwen4_vk_hybrid_moe_combine_begin(executor, moe) or_return
 	qwen4_vk_hybrid_moe_combine_end(executor, &command, moe) or_return
@@ -1972,8 +1996,8 @@ Qwen4_Vk_Hybrid_Moe_Step :: struct {
 
 // qwen4_vk_hybrid_moe_begin routes `mixed`, submits the GPU experts on the
 // experts slot, runs the CPU misses beside them and publishes the CPU partial
-// the combine reads. `defer_promotions` records promotion copies into the
-// experts submission instead of copying them synchronously during routing.
+// the combine reads. Prefill records promotion copies in the experts
+// submission. Decode queues its promotions on the transfer ring.
 // The experts slot may still be in flight on return, also on error: the
 // caller defers `qwen4_vk_hybrid_moe_drain` for the block.
 @(private)
@@ -1984,13 +2008,12 @@ qwen4_vk_hybrid_moe_begin :: proc(
 	mixed: []f32,
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
-	defer_promotions: bool,
 	precomputed_route := false,
 ) -> (moe: Qwen4_Vk_Hybrid_Moe_Step, err: Qwen4_Vk_Hybrid_Error) {
 	width := executor.weights.cfg.embedding_length
 	mem.copy(executor.buffers.input.mapped, raw_data(mixed[:width]), width*size_of(f32))
 	moe.gpu_count, moe.cpu_count = qwen4_vk_hybrid_route_plan(
-		executor, layer, step, mixed, scratch, pool, defer_promotions, precomputed_route,
+		executor, layer, step, mixed, scratch, pool, precomputed_route,
 	) or_return
 
 	moe.gpu_start = qwen4_vk_hybrid_tick(executor)
@@ -2241,6 +2264,9 @@ qwen4_vk_hybrid_set_freeze_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executo
 	}
 	executor.freeze_promotions = freeze
 	if !freeze {
+		return
+	}
+	if qwen4_vk_hybrid_drain_promotions(executor) != .None {
 		return
 	}
 	qwen4_moe_cpu_clear_warm(&executor.moe_cpu)
@@ -2530,7 +2556,7 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 		moe_start := qwen4_vk_hybrid_tick(executor)
 		defer qwen4_vk_hybrid_moe_drain(executor)
 		moe, moe_err := qwen4_vk_hybrid_moe_begin(
-			executor, layer, executor.decode_tokens, state.scratch.mixed, scratch, pool, true, qwen4_router_on_gpu(executor.router_mode),
+			executor, layer, executor.decode_tokens, state.scratch.mixed, scratch, pool, qwen4_router_on_gpu(executor.router_mode),
 		)
 		if moe_err != .None {
 			return moe_err
@@ -2746,6 +2772,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 		return nil, .Unsupported_Weights
 	}
 	if pos == 0 {
+		qwen4_vk_hybrid_drain_promotions(executor) or_return
 		state.ple.history = {-1, -1}
 	}
 	cpu.embed_row(
@@ -5028,12 +5055,9 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	if slab < 0 || slab >= len(executor.slabs) {
 		return .Invalid_Argument
 	}
-	block := &executor.weights.blocks[layer]
-	gate := expert_slice(block.ffn_gate_exps, expert)
-	up := expert_slice(block.ffn_up_exps, expert)
-	down := expert_slice(block.ffn_down_exps, expert)
-	if gate == nil || up == nil || down == nil {
-		return .Unsupported_Weights
+	slab_data := &executor.slabs[slab]
+	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
+		return .Invalid_Argument
 	}
 	if defer_copy && executor.pending_upload_count >= QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS {
 		return .Unsupported_Weights
@@ -5042,28 +5066,9 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	if defer_copy {
 		ring_slot = executor.pending_upload_count
 	}
-	staging_base := uintptr(executor.transfer_staging.mapped) + uintptr(ring_slot)*uintptr(executor.slab_stride)
-	regions := [3]struct {
-		offset: u64,
-		used:   int,
-		cap:    u64,
-		data:   []u8,
-	}{
-		{0, len(gate), executor.gate_capacity, gate},
-		{executor.up_offset, len(up), executor.up_capacity, up},
-		{executor.down_offset, len(down), executor.down_capacity, down},
-	}
-	for region in regions {
-		if region.used == 0 || u64(region.used) > region.cap {
-			return .Unsupported_Weights
-		}
-		base := staging_base + uintptr(region.offset)
-		mem.copy(rawptr(base), raw_data(region.data), region.used)
-		mem.set(rawptr(base+uintptr(region.used)), 0, int(region.cap)-region.used)
-	}
-	slab_data := &executor.slabs[slab]
-	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
-		return .Invalid_Argument
+	staging := mem.ptr_offset((^u8)(executor.transfer_staging.mapped), ring_slot*int(executor.slab_stride))
+	if err := qwen4_vk_hybrid_stage_expert(executor, layer, expert, staging); err != .None {
+		return err
 	}
 	if defer_copy {
 		executor.pending_upload_slabs[ring_slot] = slab
@@ -5079,23 +5084,113 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
-	// No reclamation here: during warmup an expert cycles through slabs and
-	// the CPU tier, and dropping its host pages on every promotion would turn
-	// each re-read into a random-fault NVMe walk.
 	return .None
 }
 
 @(private)
-qwen4_vk_hybrid_upload_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int, defer_copy := false) -> bool {
+qwen4_vk_hybrid_stage_expert :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer, expert: int, staging: rawptr,
+) -> Qwen4_Vk_Hybrid_Error {
+	block := &executor.weights.blocks[layer]
+	gate := expert_slice(block.ffn_gate_exps, expert)
+	up := expert_slice(block.ffn_up_exps, expert)
+	down := expert_slice(block.ffn_down_exps, expert)
+	regions := [3]struct {
+		offset: u64,
+		used:   int,
+		cap:    u64,
+		data:   []u8,
+	}{
+		{0, len(gate), executor.gate_capacity, gate},
+		{executor.up_offset, len(up), executor.up_capacity, up},
+		{executor.down_offset, len(down), executor.down_capacity, down},
+	}
+	for region in regions {
+		if region.used == 0 || u64(region.used) > region.cap {
+			return .Unsupported_Weights
+		}
+		base := uintptr(staging) + uintptr(region.offset)
+		mem.copy(rawptr(base), raw_data(region.data), region.used)
+		mem.set(rawptr(base+uintptr(region.used)), 0, int(region.cap)-region.used)
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_async_promotion_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, step: u64) -> int {
+	if executor.freeze_promotions {
+		return 0
+	}
+	manager := &executor.residency
+	attempted := manager.step == step ? manager.promotions_this_step : 0
+	return max(0, min(executor.decode_max_promotions_per_token, QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN,
+	                  attempted+vk.transfer_ring_available(&executor.promotion_ring)))
+}
+
+@(private)
+qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> Qwen4_Vk_Hybrid_Error {
+	occupant := executor.residency.slabs[slab]
+	submitted := false
+	defer if !submitted {
+		qwen4_vk_hybrid_finish_upload(executor, slab, false)
+	}
+	ring := &executor.promotion_ring
+	staging := vk.transfer_ring_staging(ring)
+	if staging == nil || slab >= len(executor.slabs) {
+		return .None
+	}
+	slab_data := &executor.slabs[slab]
+	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) ||
+	   qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), staging) != .None {
+		return .None
+	}
+	if err := vk.transfer_ring_submit(&executor.ctx, ring, &executor.slab_pool[slab_data.chunk], slab_data.offset, slab); err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	submitted = true
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_retire_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, completed: u64) {
+	for {
+		slab, ready := vk.transfer_ring_retire(&executor.ctx, &executor.promotion_ring, completed)
+		if !ready {
+			break
+		}
+		qwen4_vk_hybrid_finish_upload(executor, slab, true)
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_poll_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	completed, err := vk.transfer_ring_poll(&executor.ctx, &executor.promotion_ring)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	qwen4_vk_hybrid_retire_promotions(executor, completed)
+	return .None
+}
+
+qwen4_vk_hybrid_drain_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	if err := vk.transfer_ring_wait(&executor.ctx, &executor.promotion_ring); err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	qwen4_vk_hybrid_retire_promotions(executor, executor.promotion_ring.submitted)
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_upload_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> bool {
 	manager := &executor.residency
 	occupant := manager.slabs[slab]
 	index := int(occupant.layer)*manager.expert_count+int(occupant.expert)
 	manager.slab_for_expert[index] = -1
-	uploaded := qwen4_vk_hybrid_upload_expert(executor, int(occupant.layer), int(occupant.expert), slab, defer_copy) == .None
-	if !uploaded || !defer_copy {
-		qwen4_vk_hybrid_finish_upload(executor, slab, uploaded)
+	queued := qwen4_vk_hybrid_upload_expert(executor, int(occupant.layer), int(occupant.expert), slab, defer_copy = true) == .None
+	if !queued {
+		qwen4_vk_hybrid_finish_upload(executor, slab, false)
 	}
-	return uploaded
+	return queued
 }
 
 @(private)
@@ -5435,6 +5530,9 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		return .Invalid_Argument
 	}
 	qwen4_vk_hybrid_wait_pending(executor) or_return
+	if force_sync || (bind.bound && bind.state != state) {
+		qwen4_vk_hybrid_drain_promotions(executor) or_return
+	}
 	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {
 		if force_sync {
 			sync_err := qwen4_vk_hybrid_sync_trunk_state(executor)

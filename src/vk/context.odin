@@ -112,6 +112,7 @@ Compute_Context :: struct {
 	has_dedicated_transfer:      bool,
 	command_pool:                vulkan.CommandPool,
 	transfer_command_pool:       vulkan.CommandPool,
+	transfer_acquire:            Timeline_Point,
 	descriptor_pool:             vulkan.DescriptorPool,
 	memory_properties:           vulkan.PhysicalDeviceMemoryProperties,
 	timestamp_period_ns:         f32,

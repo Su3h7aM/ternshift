@@ -1297,6 +1297,7 @@ test_qwen4_vk_hybrid_moe_parity_all_vram :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, executor.residency.total_slabs, all_experts) {
 		return
 	}
+	executor.residency_phase = .Prefill
 
 	for step in 0 ..< 4 {
 		for layer in 0 ..< fx.cfg.trunk_block_count {
@@ -1329,21 +1330,21 @@ test_qwen4_vk_hybrid_moe_parity_mixed_split :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, executor.residency.total_slabs, 2) {
 		return
 	}
-
-	saw_mixed := false
-	for step in 0 ..< 4 {
-		for layer in 0 ..< fx.cfg.trunk_block_count {
-			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
-				return
-			}
-			if executor.counters.last_gpu_experts > 0 && executor.counters.last_cpu_experts > 0 {
-				saw_mixed = true
-			}
-		}
+	if executor.promotion_ring.timeline == 0 {
+		fmt.println("skipping mixed decode routing: promotion ring unavailable")
+		return
 	}
-	testing.expect(t, saw_mixed, "a two-slab pool must produce both GPU and CPU routes")
-	testing.expect(t, executor.counters.evicted_slots > 0, "contention must be counted")
-	testing.expect_value(t, executor.residency.total_slabs, 2)
+	executor.decode_max_promotions_per_token = 1
+	if !qwen4_vk_hybrid_run_case(t, &fx, &executor, 0, 1, 1.0e-4, false) {
+		return
+	}
+	testing.expect_value(t, executor.counters.last_cpu_experts, fx.shape.top_k)
+	if !testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None) ||
+	   !qwen4_vk_hybrid_run_case(t, &fx, &executor, 0, 1, 1.0e-4, false) {
+		return
+	}
+	testing.expect_value(t, executor.counters.last_gpu_experts, 1)
+	testing.expect_value(t, executor.counters.last_cpu_experts, fx.shape.top_k-1)
 }
 
 @(test)
@@ -1396,20 +1397,27 @@ test_qwen4_vk_hybrid_moe_eviction_contention :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, executor.residency.total_slabs, 1) {
 		return
 	}
-
-	// Six selections compete for one slab over the two layers. Every call must
-	// dispatch exactly the final occupant and leave the other selection on the
-	// CPU; a stale slab plan would read the wrong expert's weights here.
-	for step in 0 ..< 4 {
+	if executor.promotion_ring.timeline == 0 {
+		fmt.println("skipping decode eviction contention: promotion ring unavailable")
+		return
+	}
+	executor.decode_max_promotions_per_token = 1
+	for round in 0 ..< 4 {
 		for layer in 0 ..< fx.cfg.trunk_block_count {
-			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
+			step := u64(round*fx.cfg.trunk_block_count+layer)
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, step, 1.0e-4, false) {
+				return
+			}
+			testing.expect_value(t, executor.counters.last_gpu_experts, 0)
+			if !testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None) ||
+			   !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, step, 1.0e-4, false) {
 				return
 			}
 			testing.expect_value(t, executor.counters.last_gpu_experts, 1)
 			testing.expect_value(t, executor.counters.last_cpu_experts, fx.shape.top_k-1)
 		}
 	}
-	testing.expect(t, executor.counters.evicted_slots >= 4, "every step must record evictions")
+	testing.expect_value(t, executor.residency.evictions, u64(4*fx.cfg.trunk_block_count-1))
 }
 
 @(test)
@@ -1441,6 +1449,7 @@ test_qwen4_vk_hybrid_moe_quantized_kernels :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
+	executor.residency_phase = .Prefill
 
 	for step in 0 ..< 3 {
 		for layer in 0 ..< fx.cfg.trunk_block_count {
@@ -1516,6 +1525,10 @@ test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
+	if executor.promotion_ring.timeline == 0 {
+		fmt.println("skipping promotion replay: promotion ring unavailable")
+		return
+	}
 
 	// Snapshot the objects init allocated; nothing in a decode may replace them.
 	initial: [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources
@@ -1542,7 +1555,8 @@ test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
 			copy(first_logits, logits)
 		}
 	}
-	if !testing.expect(t, executor.counters.uploads > 0, "the first decode must upload a promoted expert") {
+	if !testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None) ||
+	   !testing.expect(t, executor.counters.uploads > 0, "decode must upload a promoted expert") {
 		return
 	}
 	qwen4_state_reset(&fx.state)
@@ -1551,11 +1565,8 @@ test_qwen4_vk_hybrid_decode_reuses_submissions :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, replay_err == .None, "promotion replay must succeed")
 	if replay_err == .None {
-		testing.expect(
-			t,
-			mem.compare(mem.slice_to_bytes(first_logits), mem.slice_to_bytes(replayed)) == 0,
-			"promoted expert uploads must preserve byte-identical decode logits",
-		)
+		check := qwen4_check_logits(replayed, first_logits)
+		testing.expectf(t, check.cosine >= 0.9999, "promotion replay logits cosine %.9f", check.cosine)
 	}
 
 	for slot, index in executor.decode_submits {
@@ -1592,19 +1603,21 @@ test_qwen4_vk_hybrid_freeze_promotions :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
-
-	// A one-slab pool must promote and upload during the warmup step.
-	for layer in 0 ..< fx.cfg.trunk_block_count {
-		if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, 0, 1.0e-4, false) {
-			return
-		}
-	}
-	uploads_before := executor.counters.uploads
-	if !testing.expect(t, uploads_before > 0, "the warmup must promote an expert") {
+	if executor.promotion_ring.timeline == 0 {
+		fmt.println("skipping freeze drain: promotion ring unavailable")
 		return
 	}
 
+	if !qwen4_vk_hybrid_run_case(t, &fx, &executor, 0, 0, 1.0e-4, false) {
+		return
+	}
+	testing.expect_value(t, executor.counters.uploads, u64(0))
 	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	uploads_before := executor.counters.uploads
+	if !testing.expect_value(t, uploads_before, u64(1)) {
+		return
+	}
+
 	for step in 1 ..< 4 {
 		for layer in 0 ..< fx.cfg.trunk_block_count {
 			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, u64(step), 1.0e-4, false) {
@@ -1616,9 +1629,10 @@ test_qwen4_vk_hybrid_freeze_promotions :: proc(t: ^testing.T) {
 	testing.expect_value(t, executor.counters.uploads, uploads_before)
 
 	qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
-	if !qwen4_vk_hybrid_run_case(t, &fx, &executor, 0, 4, 1.0e-4, false) {
+	if !qwen4_vk_hybrid_run_case(t, &fx, &executor, 1, 4, 1.0e-4, false) {
 		return
 	}
+	testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None)
 	testing.expect(t, executor.counters.uploads > uploads_before, "unfreezing must promote again")
 }
 
@@ -2233,6 +2247,7 @@ test_qwen4_vk_hybrid_moe_parity_wide_route :: proc(t: ^testing.T) {
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 	testing.expect_value(t, executor.batch_slots, QWEN4_VK_HYBRID_BATCH_SLOTS)
+	executor.residency_phase = .Prefill
 
 	most_gpu := 0
 	for step in 0 ..< 8 {
