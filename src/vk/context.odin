@@ -35,6 +35,7 @@ Device_Caps :: struct {
 	subgroup_supported_operations:     vulkan.SubgroupFeatureFlags,
 	max_compute_workgroup_invocations: u32,
 	max_compute_workgroup_size:        [3]u32,
+	max_compute_workgroup_count:       [3]u32,
 	max_storage_buffer_range:          u32,
 	timestamp_supported:               bool,
 	// VK_KHR_global_priority / VK_EXT_global_priority lets a caller request a low
@@ -474,6 +475,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.device_type = properties.deviceType
 	ctx.caps.max_compute_workgroup_invocations = properties.limits.maxComputeWorkGroupInvocations
 	ctx.caps.max_compute_workgroup_size = properties.limits.maxComputeWorkGroupSize
+	ctx.caps.max_compute_workgroup_count = properties.limits.maxComputeWorkGroupCount
 	ctx.caps.max_storage_buffer_range = properties.limits.maxStorageBufferRange
 	ctx.timestamp_period_ns = properties.limits.timestampPeriod
 	ctx.caps.timestamp_supported = choice.timestamp_supported
