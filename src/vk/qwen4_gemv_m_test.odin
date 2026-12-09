@@ -202,7 +202,6 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 		}
 		want := make([]f32, ROWS*MAX_TOKENS)
 		defer delete(want)
-		want_packed: [2][ROWS*MAX_TOKENS]f32
 
 		bytes: []u8
 		shader_name: string
@@ -219,23 +218,6 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			}
 			for token in 0 ..< MAX_TOKENS {
 				qwen4_reference_gemv_q8_0(weights, x[INPUT_OFFSET+token*cols:][:cols], want[token*ROWS:][:ROWS], ROWS, cols)
-			}
-			if shape.format == .Q8_0_LDS {
-				x_packed := make([]f32, cols)
-				defer delete(x_packed)
-				for &packed_ref, mode in want_packed {
-					for token in 0 ..< MAX_TOKENS {
-						for &value, col in x_packed {
-							original := x[INPUT_OFFSET+token*cols+col]
-							bits := quant.f32_to_f16(original)
-							value = quant.f16_to_f32(bits)
-							if mode == 1 && math.abs(value) > math.abs(original) {
-								value = quant.f16_to_f32(bits - 1)
-							}
-						}
-						qwen4_reference_gemv_q8_0(weights, x_packed, packed_ref[token*ROWS:][:ROWS], ROWS, cols)
-					}
-				}
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .BF16:
@@ -330,12 +312,6 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 				return
 			}
 			defer delete(got)
-			max_abs: [MAX_TOKENS]f32
-			if shape.format == .Q8_0_LDS {
-				for expected, index in want {
-					max_abs[index/ROWS] = max(max_abs[index/ROWS], math.abs(expected))
-				}
-			}
 			for value, index in got {
 				if index < OUTPUT_OFFSET || index >= OUTPUT_OFFSET+ROWS*tokens {
 					testing.expect_value(t, value, out[index])
@@ -343,15 +319,6 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 				}
 				out_index := index-OUTPUT_OFFSET
 				expected := want[out_index]
-				if shape.format == .Q8_0_LDS {
-					packing_error := math.abs(value-expected)/max(max_abs[out_index/ROWS], 1)
-					if !testing.expectf(t, packing_error <= 1e-3, "%s K=%d M=%d output %d: fp16 got %v, fp32 want %v",
-						shader_name, cols, tokens, out_index, value, expected) {
-						return
-					}
-					nearest, toward_zero := want_packed[0][out_index], want_packed[1][out_index]
-					expected = nearest if math.abs(value-nearest) <= math.abs(value-toward_zero) else toward_zero
-				}
 				error := math.abs(value-expected)/max(math.abs(expected), 1)
 				if !testing.expectf(t, error <= 1e-4, "%s K=%d M=%d output %d: got %v, want %v",
 					shader_name, cols, tokens, out_index, value, expected) {

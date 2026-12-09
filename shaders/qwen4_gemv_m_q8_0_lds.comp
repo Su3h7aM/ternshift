@@ -11,7 +11,7 @@
 
 #include "qwen4_gemv_m_q8_0_spec.glsl"
 
-shared uvec2 sh_x[5u * 64u];
+shared vec4 sh_x[SPEC_M * 64u];
 
 uint swizzle(uint index) {
 	return index ^ (index >> 3u);
@@ -27,16 +27,6 @@ void sync_activations() {
 #else
 	barrier();
 #endif
-}
-
-void stage_activation(uint address, uint destination) {
-	vec4 x = activations.values[address];
-	sh_x[destination] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
-}
-
-float dot_activation(vec4 weights, uint address) {
-	uvec2 packed = sh_x[address];
-	return dot(weights, vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y)));
 }
 
 float reduce_row(float sum) {
@@ -67,11 +57,11 @@ void main() {
 	for (uint tile = 0u; tile < blocks_per_row; tile += 8u) {
 		uint x_base = params.x_offset + tile * 8u + tid;
 		uint dst = swizzle(tid);
-		stage_activation(x_base, dst);
-		if (SPEC_M >= 2u) stage_activation(x_base + x_stride, dst + 64u);
-		if (SPEC_M >= 3u) stage_activation(x_base + 2u * x_stride, dst + 128u);
-		if (SPEC_M >= 4u) stage_activation(x_base + 3u * x_stride, dst + 192u);
-		if (SPEC_M >= 5u) stage_activation(x_base + 4u * x_stride, dst + 256u);
+		sh_x[dst] = activations.values[x_base];
+		if (SPEC_M >= 2u) sh_x[dst + 64u] = activations.values[x_base + x_stride];
+		if (SPEC_M >= 3u) sh_x[dst + 128u] = activations.values[x_base + 2u * x_stride];
+		if (SPEC_M >= 4u) sh_x[dst + 192u] = activations.values[x_base + 3u * x_stride];
+		if (SPEC_M >= 5u) sh_x[dst + 256u] = activations.values[x_base + 4u * x_stride];
 		sync_activations();
 
 		uint bb = (row_base + tile + (lane >> 1u)) * 34u;
@@ -86,11 +76,11 @@ void main() {
 		[[unroll]] for (uint chunk = 0u; chunk < 4u; ++chunk) {
 			vec4 weights = unpack_weights(payload[chunk], payload[chunk + 1u], shift) * scale;
 			uint xc = swizzle(lane * 4u + chunk);
-			a0 += dot_activation(weights, xc);
-			if (SPEC_M >= 2u) a1 += dot_activation(weights, xc + 64u);
-			if (SPEC_M >= 3u) a2 += dot_activation(weights, xc + 128u);
-			if (SPEC_M >= 4u) a3 += dot_activation(weights, xc + 192u);
-			if (SPEC_M >= 5u) a4 += dot_activation(weights, xc + 256u);
+			a0 += dot(weights, sh_x[xc]);
+			if (SPEC_M >= 2u) a1 += dot(weights, sh_x[xc + 64u]);
+			if (SPEC_M >= 3u) a2 += dot(weights, sh_x[xc + 128u]);
+			if (SPEC_M >= 4u) a3 += dot(weights, sh_x[xc + 192u]);
+			if (SPEC_M >= 5u) a4 += dot(weights, sh_x[xc + 256u]);
 		}
 		sync_activations();
 	}
