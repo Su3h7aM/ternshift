@@ -143,3 +143,56 @@ session_prefill_chunk_slices_only_balanced_vulkan :: proc(t: ^testing.T) {
 	vk_session.gpu_submit_tokens = 0
 	testing.expect_value(t, session_prefill_chunk(&vk_session), PREFILL_CHUNK)
 }
+
+@(test)
+options_accuracy_accepts_exact_and_fast :: proc(t: ^testing.T) {
+	defer {
+		cli_accuracy = .Exact
+	}
+
+	exact := options_parse([]string{"model.gguf", "--accuracy", "exact"}, []string{})
+	defer options_destroy(&exact)
+	testing.expect_value(t, cli_accuracy, Accuracy.Exact)
+	// `accuracy` is a global option, so a command does not have to list it.
+	testing.expect_value(t, option_string(&exact, ACCURACY_OPTION, ""), "exact")
+
+	fast := options_parse([]string{"model.gguf", "--accuracy=fast"}, []string{})
+	defer options_destroy(&fast)
+	testing.expect_value(t, cli_accuracy, Accuracy.Fast)
+
+	// An absent option resets the process-wide selection to exact, so one
+	// command cannot inherit the previous one's router.
+	defaulted := options_parse([]string{"model.gguf"}, []string{})
+	defer options_destroy(&defaulted)
+	testing.expect_value(t, cli_accuracy, Accuracy.Exact)
+}
+
+@(test)
+accuracy_parser_rejects_unknown_values :: proc(t: ^testing.T) {
+	accuracy, ok := accuracy_parse("exact")
+	testing.expect(t, ok)
+	testing.expect_value(t, accuracy, Accuracy.Exact)
+
+	accuracy, ok = accuracy_parse("fast")
+	testing.expect(t, ok)
+	testing.expect_value(t, accuracy, Accuracy.Fast)
+
+	for value in ([]string{"", "FAST", "fastest", "0", "1"}) {
+		_, known := accuracy_parse(value)
+		testing.expectf(t, !known, "%q must not be accepted as an accuracy mode", value)
+	}
+}
+
+@(test)
+accuracy_is_limited_to_session_commands :: proc(t: ^testing.T) {
+	for command in ([]string{"run", "dump-logits", "perplexity", "bench"}) {
+		testing.expectf(t, command_accepts_accuracy(command), "%s opens a model session", command)
+	}
+	testing.expect(t, !command_accepts_accuracy("inspect"))
+	testing.expect(t, !command_accepts_accuracy("quant-bench"))
+	testing.expect(t, !command_accepts_accuracy("chat"), "chat is a run mode, not a subcommand")
+
+	testing.expect(t, accuracy_argument_given([]string{"model.gguf", "--accuracy", "fast"}))
+	testing.expect(t, accuracy_argument_given([]string{"--accuracy=fast"}))
+	testing.expect(t, !accuracy_argument_given([]string{"model.gguf", "--profile", "performance"}))
+}

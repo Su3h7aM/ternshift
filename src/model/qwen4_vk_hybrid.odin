@@ -246,7 +246,10 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // `profile` enables the wall-clock stage counters. `cpu_threads` sizes the fast
 // CPU expert workspace and defaults to `QWEN4_VK_HYBRID_DEFAULT_CPU_THREADS`.
 // `freeze_promotions` starts with the promotion policy off, which is what a
-// caller that warmed the slabs before decoding wants. `residency_profile`
+// caller that warmed the slabs before decoding wants. `quantized_router` keeps a
+// Q8_0 copy of every block's F32 gate table and routes the host MoE path with it,
+// cutting that table's DDR4 traffic about 4x; quantization can change the
+// selected experts, so it is opt-in. `residency_profile`
 // and `profile_path` (both optional) warm-start the slabs: when the profile
 // is non-nil its persisted heat is seeded into the manager and a per-layer
 // quota of top experts is placed in slabs during init, before token 1.
@@ -262,6 +265,7 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	low_priority:        bool,
 	profile:             bool,
 	freeze_promotions:   bool,
+	quantized_router:    bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
 }
@@ -779,6 +783,12 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// overwrites its logits scratch with per-token probabilities.
 	router_ids_host:   []i32,
 	router_logits_host: []f32,
+	// router_quantized holds one Q8_0 gate table per block when
+	// `Qwen4_Vk_Hybrid_Options.quantized_router` is set; empty otherwise.
+	// router_scratch is its activation workspace, owned here so a route call
+	// never borrows the caller's MoE scratch.
+	router_quantized:  []Qwen4_Router_Cpu_Quantized,
+	router_scratch:    cpu.Scratch,
 	gpu_weights_host:  []f32,
 	gpu_slots_host:    []int,
 	// Host scratch for `verify_route`, kept separate from the compacted GPU
@@ -930,6 +940,12 @@ qwen4_vk_hybrid_init :: proc(
 		return .Unsupported_Weights
 	}
 
+	if options.quantized_router {
+		if quantized_err := qwen4_vk_hybrid_init_quantized_router(&built, loc); quantized_err != .None {
+			return quantized_err
+		}
+	}
+
 	if layout_err := qwen4_vk_hybrid_prepare_layout(&built, options, loc); layout_err != .None {
 		return layout_err
 	}
@@ -998,6 +1014,50 @@ qwen4_vk_hybrid_init :: proc(
 	}
 
 	executor^ = built
+	return .None
+}
+
+// qwen4_vk_hybrid_init_quantized_router copies every block's F32 gate table
+// into a Q8_0 table and sizes the workspace the host router needs. A gate table
+// whose row width is not a whole Q8_0 block cannot be quantized, which makes the
+// requested fast mode unsupported for those weights.
+@(private)
+qwen4_vk_hybrid_init_quantized_router :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	loc := #caller_location,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	tables, tables_err := make([]Qwen4_Router_Cpu_Quantized, cfg.trunk_block_count, executor.allocator, loc)
+	if tables_err != nil {
+		return .Out_Of_Memory
+	}
+	executor.router_quantized = tables
+	if scratch_err := cpu.scratch_init(
+		&executor.router_scratch,
+		cfg.embedding_length,
+		1,
+		executor.allocator,
+		loc,
+	); scratch_err != nil {
+		return .Out_Of_Memory
+	}
+	for layer in 0 ..< cfg.trunk_block_count {
+		block := &executor.weights.blocks[layer]
+		gate_w := slice.reinterpret([]f32, block.ffn_gate_inp.data)
+		router, router_err := qwen4_router_cpu_quantized_init(
+			gate_w,
+			cfg.embedding_length,
+			cfg.expert_count,
+			executor.allocator,
+		)
+		if router_err == .Invalid_Argument {
+			return .Unsupported_Weights
+		}
+		if router_err != nil {
+			return .Out_Of_Memory
+		}
+		executor.router_quantized[layer] = router
+	}
 	return .None
 }
 
@@ -1131,6 +1191,11 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	qwen4_vk_hybrid_save_residency_profile(executor)
 	residency_manager_destroy(&executor.residency, loc)
 	qwen4_moe_cpu_scratch_destroy(&executor.moe_cpu, loc)
+	for &router in executor.router_quantized {
+		qwen4_router_cpu_quantized_destroy(&router)
+	}
+	cpu.scratch_destroy(&executor.router_scratch)
+	delete(executor.router_quantized, executor.allocator, loc)
 	delete(executor.layers, executor.allocator, loc)
 	delete(executor.slabs, executor.allocator, loc)
 	delete(executor.slab_pool, executor.allocator, loc)
@@ -1180,19 +1245,35 @@ qwen4_vk_hybrid_route_plan :: proc(
 	block := &executor.weights.blocks[layer]
 
 	route_start := qwen4_vk_hybrid_tick(executor)
-	router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
-	if !qwen4_router_cpu_route_batch(
-		router_weights,
-		mixed[:width],
-		1,
-		width,
-		cfg.expert_count,
-		top_k,
-		executor.router_ids_host,
-		executor.selected_weights_host,
-		executor.router_logits_host,
-		pool,
-	) {
+	route_ok: bool
+	if len(executor.router_quantized) > 0 {
+		route_ok = qwen4_router_cpu_quantized_route_batch(
+			&executor.router_quantized[layer],
+			mixed[:width],
+			1,
+			top_k,
+			executor.router_ids_host,
+			executor.selected_weights_host,
+			executor.router_logits_host,
+			&executor.router_scratch,
+			pool,
+		)
+	} else {
+		router_weights := slice.reinterpret([]f32, block.ffn_gate_inp.data)
+		route_ok = qwen4_router_cpu_route_batch(
+			router_weights,
+			mixed[:width],
+			1,
+			width,
+			cfg.expert_count,
+			top_k,
+			executor.router_ids_host,
+			executor.selected_weights_host,
+			executor.router_logits_host,
+			pool,
+		)
+	}
+	if !route_ok {
 		return 0, 0, .Unsupported_Weights
 	}
 	for slot in 0 ..< top_k {
