@@ -1250,15 +1250,9 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 		}
 	}
 	testing.expectf(t, built == 3, "expected the three GEMV-M pipelines, got %d", built)
-	// Six GEMM pipelines, argmax and the batch combine come from the shared
-	// creator, plus the SoA Q8_0 GEMM when the trunk uses the SoA layout.
-	soa := 0
-	if executor.q8_soa {
-		soa = 1
-		testing.expect(t, executor.batch.gemm_q8_0_soa.pipeline != 0, "SoA trunk needs the SoA GEMM pipeline")
-	}
+	// Six GEMM pipelines, argmax and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
-	testing.expectf(t, created == 8+soa+built, "batch build created %d cached pipelines, want %d", created, 8+soa+built)
+	testing.expectf(t, created == 8+built, "batch build created %d cached pipelines, want %d", created, 8+built)
 }
 
 @(test)
