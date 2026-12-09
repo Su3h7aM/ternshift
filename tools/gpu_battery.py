@@ -385,6 +385,11 @@ def summary(case, directory, result):
             result["argmax"] = int(tokens[1])
     if match := re.search(r"^battery slabs (\d+)$", text, re.M):
         result["expert_slabs"] = int(match[1])
+    if match := re.search(r"^pp\d+ .*?\bDecode resident hits ([\d.]+)%", text, re.M):
+        result["decode_hit_pct"] = float(match[1])
+    elif match := re.search(r"^\s*R4 expert-cache hits\s+(\d+) of (\d+)", text, re.M):
+        if int(match[2]) > 0:
+            result["decode_hit_pct"] = 100 * int(match[1]) / int(match[2])
     result["llama_bench_rows"] = rows
     if result["energy_joules"] is not None and case.tokens:
         actual = result.get("pp_tokens", 0) + result.get("tg_tokens", 0)
@@ -1033,7 +1038,9 @@ def battery(args, directory):
         for prompt_length, generation in ([(512, 128)] if model_name == "lfm3" else [(128, 64), (512, 128)]):
             size = f"pp{prompt_length}-tg{generation}"
             context = str(math.ceil((prompt_length + generation + 1) / 256) * 256)
-            prompt = "x" + " x" * (prompt_length - 1)
+            prompt = (exact_prompt(tern, model, CORPUS.read_text(), prompt_length)
+                      if args.execute else f"<{prompt_length}-token corpus prefix>")
+            prompt_path = directory / f"{model_name}-{size}.prompt.txt"
             ids_path = directory / f"{model_name}-{size}.tokens.txt"
             if args.execute:
                 count, _, ids = output(tern, "tokenize", model_path, prompt).partition(":")
@@ -1043,6 +1050,7 @@ def battery(args, directory):
                                               "--no-bos", "--ids", "--prompt", prompt))
                 if llama_ids != list(map(int, ids.split())):
                     raise StopBattery(f"tokenizers disagree on {model_name} {size}")
+                prompt_path.write_text(prompt)
                 ids_path.write_text(ids.strip() + "\n")
             yield Case(f"llama-{model_name}-{size}-native", model, [
                 str(llama / "llama-bench"), *lcommon, "-p", str(prompt_length), "-n", str(generation),
@@ -1051,7 +1059,7 @@ def battery(args, directory):
             for mode in modes:
                 yield Case(f"tern-{model_name}-{mode}-{size}-native", model, [
                     tern, "bench", model_path, *tcommon, "--accuracy", mode, "--pp", str(prompt_length),
-                    "--tg", str(generation), "--reps", "3",
+                    "--tg", str(generation), "--reps", "3", "--file", str(prompt_path),
                 ], tokens=4 * (prompt_length + generation))
             for rep in range(1, 4):
                 for mode in modes:
@@ -1070,7 +1078,7 @@ def battery(args, directory):
                     yield Case(f"strata-{model_name}-{size}-paired-r{rep}", model, [
                         *args.strata, "--max-context", context, *strata_greedy,
                         "--prefill", str(min(128, prompt_length)), "--tokens-file", str(ids_path),
-                        "--max-new", str(generation + 1),
+                        "--max-new", str(generation + 1), "--stats",
                     ], "strata", prompt_length + generation)
         prompt_file = FIXTURES / "prompts/c2.txt"
         logits_dir = directory / f"llama-{model_name}-logits"
@@ -1161,7 +1169,7 @@ def report(directory):
     for row in rows:
         key = re.sub(r"-r\d+$", "", row["case"])
         groups.setdefault(key, []).append(row)
-    columns = ("Case", "PP tokens", "TG tokens", "PP tok/s", "TG tok/s", "PPL", "Peak VRAM MiB", "Peak RSS MiB",
+    columns = ("Case", "PP tokens", "TG tokens", "PP tok/s", "TG tok/s", "Decode hit %", "PPL", "Peak VRAM MiB", "Peak RSS MiB",
                "System RAM Δ MiB", "Mean GPU W", "Whole-run J/token", "Status")
     lines = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
 
@@ -1185,7 +1193,7 @@ def report(directory):
                 group_row.update({f"{phase}_ts": float(average), f"{phase}_sd": float(spread),
                                   f"{phase}_tokens": int(pp or tg)})
         values = [key, cell(group, "pp_tokens"), cell(group, "tg_tokens"), cell(group, "pp_ts"),
-                  cell(group, "tg_ts"), cell(group, "ppl"),
+                  cell(group, "tg_ts"), cell(group, "decode_hit_pct"), cell(group, "ppl"),
                   cell(group, "peak_vram_mib", max), cell(group, "peak_rss_mib", max),
                   cell(group, "system_ram_increase_mib", max), cell(group, "mean_power_w"),
                   cell(group, "whole_run_joules_per_token"), "; ".join(
@@ -1196,7 +1204,7 @@ def report(directory):
     if unavailable.exists():
         for name, reason in json.loads(read(unavailable)).items():
             lines.append("| " + " | ".join([name] + ["—"] * (len(columns) - 2) + [reason]) + " |")
-    lines += ["", "Native benches reset before decode. Paired runs retain the prompt.",
+    lines += ["", "Ternshift bench and paired runs continue from the corpus prompt. Native llama-bench resets before decode.",
               "Strata includes the last prompt token in its decode timing.",
               "Whole-run energy includes model load, warmup where applicable, and desktop GPU draw.",
               "System RAM change includes model page cache and other processes. RSS is the process high-water mark."]

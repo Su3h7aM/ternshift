@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:testing"
 import "core:time"
 import model "./model"
@@ -32,6 +33,28 @@ bench_commands_default_to_performance :: proc(t: ^testing.T) {
 		option_profile(&options, BENCH_DEFAULT_PROFILE),
 		model.Execution_Profile.Balanced,
 	)
+}
+
+@(test)
+bench_prompt_preserves_text_tokens_without_an_early_eos :: proc(t: ^testing.T) {
+	tok, err := tokenizer.init({
+		tokens = {"A", "b", "<s>", "</s>"},
+		bos_id = 2,
+		eos_id = 3,
+		add_bos = true,
+		add_eos = true,
+	})
+	if !testing.expect_value(t, err, tokenizer.Tokenize_Error.None) {
+		return
+	}
+	defer tokenizer.destroy(&tok)
+
+	prefix := bench_prompt(&tok, "Abb", 3)
+	defer delete(prefix)
+	testing.expect(t, slice.equal(prefix, []i32{2, 0, 1}))
+	repeated := bench_prompt(&tok, "Abb", 6)
+	defer delete(repeated)
+	testing.expect(t, slice.equal(repeated, []i32{2, 0, 1, 1, 0, 1}))
 }
 
 // BENCH_TEST_MODEL_DIR_ENV names the directory that holds the local GGUF trees,

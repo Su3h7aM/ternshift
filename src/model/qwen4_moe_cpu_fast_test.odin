@@ -161,14 +161,15 @@ moe_cpu_fixture_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 	return .F32
 }
 
-// moe_cpu_fixture_init builds `layers` blocks whose routed experts share one
-// dtype and are all distinct.
+// moe_cpu_fixture_init builds `layers` blocks of distinct routed experts.
 @(private)
 moe_cpu_fixture_init :: proc(
 	fx: ^Moe_Cpu_Fixture,
 	layers, experts, dim, ff: int,
 	dtype: tensor.DType,
+	down_dtype: Maybe(tensor.DType) = nil,
 ) -> bool {
+	expert_down_dtype := down_dtype.? or_else dtype
 	fx.dim = dim
 	fx.ff = ff
 	fx.experts = experts
@@ -193,7 +194,7 @@ moe_cpu_fixture_init :: proc(
 			return false
 		}
 		down, down_ok := moe_cpu_fixture_expert(
-			fx, layer*3+2, dim*experts, ff, dim, experts, dtype, salt+2,
+			fx, layer*3+2, dim*experts, ff, dim, experts, expert_down_dtype, salt+2,
 		)
 		if !down_ok {
 			return false
@@ -934,11 +935,13 @@ qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
 	dim :: 2048
 	ff :: 512
 	layers :: 40
-	experts :: 6
-	misses :: 6
+	experts :: 8
+	misses :: #config(TERNSHIFT_MOE_CPU_BENCH_MISSES, 6)
+	iterations :: #config(TERNSHIFT_MOE_CPU_BENCH_ITERATIONS, 15)
+	#assert(misses > 0 && misses <= experts && iterations > 0)
 
 	fixture: Moe_Cpu_Fixture
-	if !moe_cpu_fixture_init(&fixture, layers, experts, dim, ff, .IQ4_XS) {
+	if !moe_cpu_fixture_init(&fixture, layers, experts, dim, ff, .Q4_K, .Q5_K) {
 		testing.expect(t, false, "benchmark fixture build failed")
 		return
 	}
@@ -955,8 +958,8 @@ qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
 	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
 	defer tensor.thread_pool_destroy(&pool)
 
-	ids := [6]int{0, 1, 2, 3, 4, 5}
-	weights := [6]f32{0.24, 0.19, 0.17, 0.15, 0.13, 0.12}
+	ids := [experts]int{0, 1, 2, 3, 4, 5, 6, 7}
+	weights := [experts]f32{0.24, 0.19, 0.17, 0.15, 0.13, 0.12, 0.08, 0.06}
 	refs := moe_cpu_make_refs(ids[:], weights[:], misses)
 	x := make([]f32, dim)
 	defer delete(x)
@@ -964,8 +967,7 @@ qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
 	defer delete(out)
 	moe_cpu_fill_input(x, 0x51CE_0005)
 
-	stream_bytes := f64(layers*misses)*f64(2*ff*tensor.dtype_byte_size(.IQ4_XS, dim)+dim*tensor.dtype_byte_size(.IQ4_XS, ff))
-	iterations :: 15
+	stream_bytes := f64(layers*misses)*f64(2*ff*tensor.dtype_byte_size(.Q4_K, dim)+dim*tensor.dtype_byte_size(.Q5_K, ff))
 
 	// One untimed token warms every layer's experts, which is the steady state
 	// the bitset exists for: the timed passes issue no readahead syscall.
@@ -995,7 +997,7 @@ qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
 
 	seconds := time.duration_seconds(best)
 	fmt.printfln(
-		"--- 8 threads, %d layers x %d missed IQ4_XS experts, %.1f MiB cold-streamed ---",
+		"--- 8 threads, %d layers x %d missed Q4_K/Q5_K experts, %.1f MiB streamed ---",
 		layers,
 		misses,
 		stream_bytes/(1 << 20),
@@ -1011,7 +1013,7 @@ qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
 	)
 	fmt.printfln(
 		"%-10s %6d %8d %9.3f %10.2f %9.1f",
-		"iq4_xs",
+		"q4_k/q5_k",
 		misses,
 		iterations,
 		seconds*1e3,

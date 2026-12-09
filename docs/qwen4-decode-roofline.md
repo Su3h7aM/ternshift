@@ -9,7 +9,7 @@
 ## Integrated GPU battery
 
 1. Use a baseline with the instrumentation commit and a candidate with both W18-G commits, on otherwise identical integration trees. Use the RX 580, exact mode, Performance profile, matched expert residency seeds, and `-o:speed -microarch:native -no-bounds-check`. Record the GPU clocks and each GGUF shard's page-cache residency.
-2. Run the same 512-token prompt with up to 128 decode forwards, first with `--profile-vk --metrics-json` for shader breakdown and again without timing instrumentation for throughput. Run `bench --pp 512 --tg 128 --reps 3 --profile-vk --metrics-json` for the zero-based decode reference. The benchmark starts decode from position zero.
+2. Run the same 512-token prompt with up to 128 decode forwards, first with `--profile-vk --metrics-json` for shader breakdown and again without timing instrumentation for throughput. The historical battery used zero-based decode for its separate `bench` reference. Current `bench` continues from the fixed text prompt.
 3. Compare the greedy token-ID hashes. Run `vk.qwen4_hc_inject_norm_matches_separate_dispatches_bitwise` and the existing GDN decode and F32 router parity tests. The HC fixture compares the residual and both normalized rows bitwise. The existing GDN decode test permits maximum absolute errors of `1e-5` for output and recurrent state, and `1e-6` for convolution state. Check the portable shader variants in the integration battery.
 4. Rank each shader by `ms_per_token - read_bytes_per_token / 256e6` from `decode_shaders`. Report before/after ms/token, read bytes/token, effective GB/s, and uninstrumented tok/s. Compare dispatches/token, GPU busy ms/token, compute queue gap ms/token, maximum gap, and GPU idle for CPU experts. A compute gap can overlap work on another queue. Compare gap timing in matched captures, since dispatch timestamps add execution barriers.
 5. Stop on a fence over two seconds, a zero sysfs core or memory clock, or a kernel ring timeout, SMU failure, or `failed ret is 65535`. The integrated battery owns the GPU tests and full normal and ASan gates.
@@ -61,3 +61,28 @@ Qwen4 decode records a token’s layer commands ahead of execution. On a GPU-rou
 The device uses one residency view for the complete token. The CPU records accesses while the final head runs, then uploads any admitted expert for the following token. With promotions enabled, placement can therefore differ from the previous scheduler. Recurrent-layer and expert commands are reused across tokens when submission metrics are disabled. QSA commands still record token-dependent positions.
 
 For a performance comparison, measure the same warm token window with and without shader profiling. Compare uninstrumented tok/s and profiled queue gaps, GPU idle time waiting for CPU experts, GPU/CPU expert assignments, and maximum wait duration. Fence counts show the final output fence. Timeline waits remain at CPU-miss publication boundaries. Logical operand bytes for device-sized indirect dispatches are currently unavailable, so their shader rows give timing without a bandwidth estimate. The synthetic mixed-residency fixture compares residuals and logits within `1e-6`. Use teacher-forced PPL and KL for the real model with online residency enabled.
+
+## Fixed-corpus comparison
+
+The RX 580 comparison used the first 512 tokens of `ppl_corpus.txt`, Qwen4-35B UD-Q4_K_S, and one timed run after warmup. Ternshift used Performance, exact routing, eight threads, and `-o:speed -microarch:native -no-bounds-check`. Strata used its native pack and greedy generation with no draft tokens accepted. Strata includes first-token selection in its 129-token decode figure and needs a context limit of at least 641 for this invocation. Its context was 768 and Ternshift's was 640. Both engines received the same 512 prompt IDs.
+
+| Engine | Decode tok/s | Timed resident hits | Peak VRAM MiB |
+|---|---:|---:|---:|
+| Ternshift `b5e64f7` with fixed-prompt benchmark | 26.34 | 80.0% | 7,389 |
+| Strata v0.2.29 gfx803 | 20.84 | 76.0% | 8,112 |
+
+Before the timed Ternshift process opened the model, the first GGUF shard had 11.54 GB in the page cache. It had 3.66 GB resident before the timed Strata process, which also reads a separate native expert pack. A Ternshift run seeded from its own earlier completion reached 83.0% hits and 26.13 tok/s. Room for the process grew by about 580 MiB in that run. The seed and VRAM effects are confounded. These are results for one continuation of the corpus prompt.
+
+## W19-G3 CPU experts and held-out prompt
+
+The AVX2 Q4_K/Q5_K kernel reached 34.32 GB/s versus 29.64 GB/s for seven CPU misses per layer. Total time across 40 layers fell from 17.95 to 15.50 ms. Each value comes from one timed pass after warmup.
+
+The RX 580 run continued a different 512-token slice of the same corpus for 128 decode forwards. All variants used 1,500 slabs, eight CPU threads, the Performance profile, and a native release build. The candidate combines the AVX2 change with rotation of the first layer eligible for each token's single residency promotion. The trained variant seeds the candidate from the first corpus prompt's saved heat.
+
+| Variant | Decode tok/s | Timed resident hits | Profiled CPU expert ms/token | Profiled compute gap ms/token | Peak VRAM MiB |
+|---|---:|---:|---:|---:|---:|
+| `b5e64f7` with fixed-prompt benchmark | 25.35 | 70.0% | 10.24 | 12.68 | 6,240 |
+| Candidate | 25.43 | 72.1% | 6.32 | 7.44 | 6,245 |
+| Candidate with trained heat | 26.50 | 71.0% | 6.85 | 9.34 | 6,212 |
+
+Page-cache residency across GGUF shards was 3.78, 18.30, and 20.21 GB before load, and 19.70, 20.16, and 20.06 GB at capture, respectively. The longest decode submit and fence wait were 2.32 and 3.29 ms. Including prefill, the maxima were 31.10 and 31.15 ms. The active clocks at both ends of each capture were 1,366 MHz GPU and 2,000 MHz memory. The throughput and hit rates come from one timed repetition per variant. Profiling runs separately, after that repetition, and residency can evolve between the two. The trained seed reached 71.0% timed hits against 72.1% with the shared starting seed. The fixed-corpus hit rates describe these two slices, with lower rates already observed on chat, prose, and code prompts.

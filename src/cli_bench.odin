@@ -11,6 +11,9 @@ import tokenizer "./tokenizer"
 // the machine, and the usage text says so.
 BENCH_DEFAULT_PROFILE :: "performance"
 
+@(private)
+BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
+
 // command_perplexity scores a text file the way llama-perplexity does: split the
 // token stream into chunks of `--ctx`, decode each chunk from a clean state, and
 // score the second half of the window against the tokens that follow it.
@@ -143,9 +146,8 @@ perplexity_eval :: proc(
 	return acc, squared, wanted
 }
 
-// command_bench measures prompt processing and generation throughput the way
-// llama-bench reports pp/tg: `--reps` timed runs of a fixed prompt batch (pp) and
-// of `--tg` decode steps from an empty context (tg), each from a cleared state.
+// command_bench measures prompt processing and continuation throughput over
+// `--reps` timed runs. The prompt is a token prefix of the bundled text corpus.
 //
 // TTFT is measured, not derived: the clock starts before the prompt batch and
 // stops once the first output token has been selected from the logits of the
@@ -160,7 +162,7 @@ perplexity_eval :: proc(
 command_bench :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"pp", "tg", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window"},
+		[]string{"pp", "tg", "file", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window"},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -175,6 +177,9 @@ command_bench :: proc(args: []string) {
 	metrics := metrics_options(&options, profile)
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
+	}
+	if gen_tokens > max(int)-prompt_tokens {
+		fail("--pp plus --tg overflows the context size")
 	}
 
 	vram_before, vram_known := vram_used_bytes()
@@ -210,12 +215,19 @@ command_bench :: proc(args: []string) {
 		}
 	}
 
-	vocab := session_vocab_size(session)
-	prompt := make([]i32, prompt_tokens)
-	defer delete(prompt)
-	for index in 0 ..< prompt_tokens {
-		prompt[index] = i32(index%vocab)
+	corpus := BENCH_CORPUS
+	corpus_file: []u8
+	defer delete(corpus_file)
+	if corpus_path := option_string(&options, "file", ""); corpus_path != "" {
+		read_err: os.Error
+		corpus_file, read_err = os.read_entire_file(corpus_path, context.allocator)
+		if read_err != nil {
+			fail(fmt.tprintf("cannot read benchmark corpus %q: %v", corpus_path, read_err))
+		}
+		corpus = string(corpus_file)
 	}
+	prompt := bench_prompt(&session.tokenizer, corpus, prompt_tokens)
+	defer delete(prompt)
 
 	pp_rates := make([]f64, reps)
 	defer delete(pp_rates)
@@ -223,6 +235,11 @@ command_bench :: proc(args: []string) {
 	defer delete(tg_rates)
 	ttfts := make([]f64, reps)
 	defer delete(ttfts)
+	hit_rates := make([]Maybe(f64), reps)
+	defer delete(hit_rates)
+	assignment_rates := make([]Maybe(f64), reps)
+	defer delete(assignment_rates)
+	hits, misses, gpu, host: u64
 
 	// The timed decode chains several greedy steps per submission on the LFM3
 	// Vulkan engine, at the depth the execution profile allows; `run` decodes
@@ -238,19 +255,27 @@ command_bench :: proc(args: []string) {
 	session_profile_set(session, false)
 	bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 	for rep in 0 ..< reps {
-		pp_seconds, ttft_seconds, tg_seconds := bench_pass(session, prompt, gen_tokens, &chain, chain_out)
+		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
 		ttfts[rep] = ttft_seconds*1000.0
+		hit_rates[rep] = metrics_expert_rate(experts.resident_hits, experts.resident_misses)
+		assignment_rates[rep] = metrics_expert_rate(experts.gpu_assignments, experts.cpu_assignments)
+		hits += experts.resident_hits
+		misses += experts.resident_misses
+		gpu += experts.gpu_assignments
+		host += experts.cpu_assignments
 		fmt.eprintfln(
-			"bench rep %d: pp%d %.2f tok/s | tg%d %.2f tok/s | TTFT %.1f ms",
+			"bench rep %d: pp%d %.2f tok/s | tg%d %.2f tok/s | TTFT %.1f ms | Decode resident hits %s | GPU assignments %s",
 			rep + 1,
 			prompt_tokens,
 			pp_rates[rep],
 			gen_tokens,
 			tg_rates[rep],
 			ttfts[rep],
+			bench_format_rate(hit_rates[rep]),
+			bench_format_rate(assignment_rates[rep]),
 		)
 	}
 	if metrics.enabled {
@@ -266,7 +291,7 @@ command_bench :: proc(args: []string) {
 			bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 		}
 		metrics_finish(session, "bench", prompt_tokens, cache_before, cache_at_capture,
-			Benchmark_Rates{pp_rates, tg_rates, ttfts})
+			Benchmark_Rates{pp_rates, tg_rates, ttfts, hit_rates, assignment_rates})
 	}
 
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
@@ -283,7 +308,7 @@ command_bench :: proc(args: []string) {
 		peak_rss_mib(),
 	)
 	fmt.printfln(
-		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | profile %s | Peak RSS %.0f MiB | VRAM Δ %s",
+		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | profile %s | Peak RSS %.0f MiB | VRAM Δ %s | Decode resident hits %s | GPU assignments %s",
 		prompt_tokens,
 		pp_mean,
 		pp_sigma,
@@ -294,12 +319,41 @@ command_bench :: proc(args: []string) {
 		session_profile_name(session),
 		peak_rss_mib(),
 		vram_label,
+		bench_format_rate(metrics_expert_rate(hits, misses)),
+		bench_format_rate(metrics_expert_rate(gpu, host)),
 	)
 }
 
-// bench_pass runs one prompt batch and then `gen_tokens` greedy decode steps. Each
-// half starts from a cleared state, and decode starts at position zero, the
-// context llama-bench's tg measures.
+@(private)
+bench_prompt :: proc(tok: ^tokenizer.Tokenizer, corpus: string, prompt_tokens: int) -> []i32 {
+	corpus_ids, encode_err := tokenizer.encode(tok, corpus, true)
+	if encode_err != .None {
+		fail("cannot tokenize the benchmark corpus")
+	}
+	defer delete(corpus_ids)
+	body_start := int(tok.config.add_bos)
+	body_end := len(corpus_ids)-int(tok.config.add_eos)
+	if body_end <= body_start {
+		fail("the benchmark corpus tokenizes to no text")
+	}
+	prompt := make([]i32, prompt_tokens)
+	filled := copy(prompt, corpus_ids[:body_end])
+	for filled < prompt_tokens {
+		filled += copy(prompt[filled:], corpus_ids[body_start:body_end])
+	}
+	return prompt
+}
+
+@(private)
+bench_format_rate :: proc(rate: Maybe(f64)) -> string {
+	if value, known := rate.(f64); known {
+		return fmt.tprintf("%.1f%%", value*100)
+	}
+	return "n/a"
+}
+
+// bench_pass runs one prompt batch and continues from its final logits with
+// `gen_tokens` greedy decode steps.
 //
 // It returns three wall-clock spans in seconds: the prompt batch alone, the time
 // to first token (the prompt batch plus selecting the first output token from its
@@ -314,7 +368,7 @@ bench_pass :: proc(
 	gen_tokens: int,
 	chain: ^Greedy_Chain,
 	chain_out: []i32,
-) -> (pp_seconds, ttft_seconds, tg_seconds: f64) {
+) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Metrics) {
 	session_reset(session)
 
 	started := time.tick_now()
@@ -324,27 +378,29 @@ bench_pass :: proc(
 	// The first output token now exists, so this is the request's TTFT.
 	ttft_seconds = seconds_since(started)
 
-	session_reset(session)
+	decode_start := len(prompt)
+	experts_before := metrics_experts(session)
 	tg_started := time.tick_now()
 	if chain != nil && chain.ready && gen_tokens > 0 {
 		if session.metrics == nil {
-			greedy_chain_run(chain, session, token, 0, chain_out[:gen_tokens])
+			greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
 		} else {
-			for position := 0; position < gen_tokens; position += chain.steps {
-				steps := min(chain.steps, gen_tokens-position)
-				greedy_chain_run(chain, session, token, position, chain_out[position:][:steps])
-				token = chain_out[position+steps-1]
+			for offset := 0; offset < gen_tokens; offset += chain.steps {
+				steps := min(chain.steps, gen_tokens-offset)
+				greedy_chain_run(chain, session, token, decode_start+offset, chain_out[offset:][:steps])
+				token = chain_out[offset+steps-1]
 			}
 		}
 	} else {
-		for position := 0; position < gen_tokens; position += 1 {
+		for position := decode_start; position < decode_start+gen_tokens; position += 1 {
 			step := metrics_step_begin(session, .Decode)
 			token = session_greedy_token(session, token, position)
 			metrics_step_end(session, .Decode, step, position, 1)
 		}
 	}
 	tg_seconds = seconds_since(tg_started)
-	return pp_seconds, ttft_seconds, tg_seconds
+	experts = metrics_expert_delta(metrics_experts(session), experts_before)
+	return
 }
 
 // mean_sigma reports the arithmetic mean and the sample standard deviation of

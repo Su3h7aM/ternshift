@@ -142,9 +142,11 @@ Trace_Event :: struct {
 }
 
 Benchmark_Rates :: struct {
-	prefill_tok_s: []f64,
-	decode_tok_s: []f64,
-	ttft_ms: []f64,
+	prefill_tok_s:              []f64,
+	decode_tok_s:               []f64,
+	ttft_ms:                    []f64,
+	gpu_expert_hit_rate:        []Maybe(f64),
+	gpu_expert_assignment_rate: []Maybe(f64),
 }
 
 Metrics_Report :: struct {
@@ -237,6 +239,24 @@ metrics_experts :: proc(session: ^Session) -> Expert_Metrics {
 	return {}
 }
 
+metrics_expert_delta :: proc(counts, start: Expert_Metrics) -> Expert_Metrics {
+	return {
+		cpu_ns = counts.cpu_ns - start.cpu_ns,
+		promotion_bytes = counts.promotion_bytes - start.promotion_bytes,
+		gpu_assignments = counts.gpu_assignments - start.gpu_assignments,
+		cpu_assignments = counts.cpu_assignments - start.cpu_assignments,
+		resident_hits = counts.resident_hits - start.resident_hits,
+		resident_misses = counts.resident_misses - start.resident_misses,
+	}
+}
+
+metrics_expert_rate :: proc(hits, misses: u64) -> Maybe(f64) {
+	if total := hits + misses; total > 0 {
+		return f64(hits)/f64(total)
+	}
+	return nil
+}
+
 Metrics_Step_Start :: struct {
 	tick: time.Tick,
 	experts: Expert_Metrics,
@@ -263,14 +283,7 @@ metrics_step_end :: proc(session: ^Session, phase: Metrics_Phase, start: Metrics
 	step := Inference_Metrics {
 		tokens = tokens,
 		wall_ns = wall,
-		experts = {
-			cpu_ns = counts.cpu_ns - start.experts.cpu_ns,
-			promotion_bytes = counts.promotion_bytes - start.experts.promotion_bytes,
-			gpu_assignments = counts.gpu_assignments - start.experts.gpu_assignments,
-			cpu_assignments = counts.cpu_assignments - start.experts.cpu_assignments,
-			resident_hits = counts.resident_hits - start.experts.resident_hits,
-			resident_misses = counts.resident_misses - start.experts.resident_misses,
-		},
+		experts = metrics_expert_delta(counts, start.experts),
 	}
 	if capture.ctx != nil {
 		step.vulkan = vk.metrics_stop_step(capture.ctx)
@@ -380,12 +393,8 @@ metrics_phase_summary :: proc(stats: ^Phase_Metrics) -> Phase_Summary {
 	if timing.gpu_idle_cpu_samples > 0 && timing.gpu_idle_cpu_missing == 0 {
 		report.gpu_idle_for_cpu_ms_per_token = f64(timing.gpu_idle_for_cpu_ns)*per_token/1e6
 	}
-	if accesses := experts.resident_hits + experts.resident_misses; accesses > 0 {
-		report.gpu_expert_hit_rate = f64(experts.resident_hits)/f64(accesses)
-	}
-	if assignments := experts.gpu_assignments + experts.cpu_assignments; assignments > 0 {
-		report.gpu_expert_assignment_rate = f64(experts.gpu_assignments)/f64(assignments)
-	}
+	report.gpu_expert_hit_rate = metrics_expert_rate(experts.resident_hits, experts.resident_misses)
+	report.gpu_expert_assignment_rate = metrics_expert_rate(experts.gpu_assignments, experts.cpu_assignments)
 	return report
 }
 

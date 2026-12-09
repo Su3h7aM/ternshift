@@ -190,7 +190,7 @@ when AVX2_KERNELS {
 					mins16 := x86._mm256_extracti128_si256(decoded, 1)
 					mins[row] += -quant.f16_to_f32(wb.dmin)*yb.d*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, y_sums)))
 				}
-				for pair in 0..<quant.QK_K/64 {
+				#unroll for pair in 0..<quant.QK_K/64 {
 					y_lo := load_u8x32(&yb.qs[64*pair])
 					y_hi := load_u8x32(&yb.qs[64*pair+32])
 					mask := x86._mm256_set1_epi8(0x0f)
@@ -201,21 +201,19 @@ when AVX2_KERNELS {
 						hi := x86._mm256_and_si256(x86._mm256_srli_epi16(bits, 4), mask)
 						when W == quant.Block_Q5_K {
 							high_bits := load_u8x32(&wb.qh[0])
-							high_bits = x86._mm256_srl_epi16(high_bits, x86._mm_cvtsi32_si128(i32(2*pair)))
-							lo = x86._mm256_or_si256(lo, x86._mm256_slli_epi16(
-								x86._mm256_and_si256(high_bits, x86._mm256_set1_epi8(1)), 4,
-							))
-							hi = x86._mm256_or_si256(hi, x86._mm256_slli_epi16(
-								x86._mm256_and_si256(high_bits, x86._mm256_set1_epi8(2)), 3,
-							))
+							switch pair {
+							case 0: high_bits = x86._mm256_slli_epi16(high_bits, 4)
+							case 1: high_bits = x86._mm256_slli_epi16(high_bits, 2)
+							case 3: high_bits = x86._mm256_srli_epi16(high_bits, 2)
+							}
+							fifth_bit := x86._mm256_set1_epi8(16)
+							lo = x86._mm256_or_si256(lo, x86._mm256_and_si256(high_bits, fifth_bit))
+							hi = x86._mm256_or_si256(hi, x86._mm256_and_si256(x86._mm256_srli_epi16(high_bits, 1), fifth_bit))
 						}
 						scale_lo, scale_hi := scale_pair(x86._mm256_broadcastsi128_si256(scales[row]), 2*pair)
-						sums[row] = x86._mm256_add_epi32(sums[row], x86._mm256_madd_epi16(
-							scale_lo, x86._mm256_maddubs_epi16(lo, y_lo),
-						))
-						sums[row] = x86._mm256_add_epi32(sums[row], x86._mm256_madd_epi16(
-							scale_hi, x86._mm256_maddubs_epi16(hi, y_hi),
-						))
+						sum_lo := x86._mm256_madd_epi16(scale_lo, x86._mm256_maddubs_epi16(lo, y_lo))
+						sum_hi := x86._mm256_madd_epi16(scale_hi, x86._mm256_maddubs_epi16(hi, y_hi))
+						sums[row] = x86._mm256_add_epi32(sums[row], x86._mm256_add_epi32(sum_lo, sum_hi))
 					}
 				}
 			} else when W == quant.Block_Q6_K {

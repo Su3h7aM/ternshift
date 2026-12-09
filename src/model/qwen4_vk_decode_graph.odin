@@ -351,7 +351,13 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 	promotion = -1
 	top_k := executor.weights.cfg.expert_used_count
 	cap := executor.freeze_promotions ? 0 : executor.decode_max_promotions_per_token
-	for &slots, layer in executor.decode_graph.layers {
+	layers := executor.decode_graph.layers
+	if len(layers) == 0 {
+		return
+	}
+	start_layer := int(executor.decode_tokens % u64(len(layers)))
+	for offset in 0 ..< len(layers) {
+		layer := (start_layer+offset)%len(layers)
 		result := qwen4_vk_decode_graph_readback(executor, layer)
 		cpu_count := int(result[0])
 		gpu_count := top_k-cpu_count
@@ -367,12 +373,14 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		}
 		if cpu_count > 0 {
 			estimate := &executor.residency.decode_layers[layer].cpu_ns_per_miss
-			sample := slots.cpu_miss_ns
+			sample := layers[layer].cpu_miss_ns
 			estimate^ = estimate^ > 0 ? estimate^+(sample-estimate^)/8 : sample
 		}
 		executor.counters.forwards += 1
-		executor.counters.last_gpu_experts = gpu_count
-		executor.counters.last_cpu_experts = cpu_count
+		if layer == len(layers)-1 {
+			executor.counters.last_gpu_experts = gpu_count
+			executor.counters.last_cpu_experts = cpu_count
+		}
 		executor.counters.gpu_experts += u64(gpu_count)
 		executor.counters.cpu_experts += u64(cpu_count)
 		if gpu_count > 0 {
