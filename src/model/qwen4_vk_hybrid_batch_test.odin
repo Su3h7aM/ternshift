@@ -1250,9 +1250,9 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 		}
 	}
 	testing.expectf(t, built == 3, "expected the three GEMV-M pipelines, got %d", built)
-	// Six GEMM pipelines, argmax and the batch combine come from the shared creator.
+	// Six GEMM pipelines, argmax, GDN prefill and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
-	testing.expectf(t, created == 8+built, "batch build created %d cached pipelines, want %d", created, 8+built)
+	testing.expectf(t, created == 9+built, "batch build created %d cached pipelines, want %d", created, 9+built)
 }
 
 @(test)
@@ -1483,4 +1483,218 @@ test_qwen4_vk_hybrid_batch_hc_norm_dispatch_uses_dual_token_axis :: proc(t: ^tes
 	testing.expect_value(t, op1, u32(6))
 	testing.expect_value(t, gx1, u32(4))
 	testing.expect_value(t, gy1, u32(1))
+}
+
+// test_qwen4_vk_hybrid_gdn_prefill_parity verifies `shaders/qwen4_gdn_prefill.comp`
+// (three dispatches over the whole prompt) against `shaders/qwen4_gdn_trunk.comp`
+// run one token at a time, on the output rows, the final `conv_state` and the
+// final recurrent state, for M = 1, 5, 7 and 64 at the full 16/32/128 geometry.
+// Skips cleanly without a Wave64 GPU.
+@(test)
+test_qwen4_vk_hybrid_gdn_prefill_parity :: proc(t: ^testing.T) {
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GDN prefill parity test: %v", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	if ctx.caps.subgroup_size != 64 {
+		fmt.printfln("skipping GDN prefill parity test: requires Wave64")
+		return
+	}
+	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv")
+	if trunk_shader_err != .None {
+		fmt.printfln("skipping GDN prefill parity test: %v", trunk_shader_err)
+		return
+	}
+	defer vk.destroy_shader(&trunk_shader)
+	prefill_shader, prefill_shader_err := vk.load_shader("qwen4_gdn_prefill.spv")
+	if prefill_shader_err != .None {
+		fmt.printfln("skipping GDN prefill parity test: %v", prefill_shader_err)
+		return
+	}
+	defer vk.destroy_shader(&prefill_shader)
+	trunk_pipe, trunk_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Params)))
+	if !testing.expect_value(t, trunk_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &trunk_pipe)
+	prefill_pipe, prefill_err := vk.create_compute_pipeline(&ctx, prefill_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)))
+	if !testing.expect_value(t, prefill_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &prefill_pipe)
+
+	N_QK :: 16
+	N_V :: 32
+	HEAD_DIM :: 128
+	KERNEL :: 4
+	MAX_M :: 64
+	QK_DIM :: N_QK * HEAD_DIM
+	V_DIM :: N_V * HEAD_DIM
+	CONV_IN :: 2*QK_DIM + 2*V_DIM
+	CONV_CH :: 2*QK_DIM + V_DIM
+	CONV_HIST :: (KERNEL - 1) * CONV_CH
+	STATE_ELEMS :: N_V * HEAD_DIM * HEAD_DIM
+
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x51AB_17E9_0C3D}
+	fill_random :: proc(dst: []f32, rng: ^Qwen4_Vk_Hybrid_Rng, low, high: f32) {
+		for &v in dst {
+			v = qwen4_vk_hybrid_rand(rng, low, high)
+		}
+	}
+	conv_in_init := make([]f32, MAX_M*CONV_IN)
+	defer delete(conv_in_init)
+	conv_state_init := make([]f32, CONV_HIST)
+	defer delete(conv_state_init)
+	conv_weight := make([]f32, CONV_CH*KERNEL)
+	defer delete(conv_weight)
+	beta_alpha := make([]f32, MAX_M*2*N_V)
+	defer delete(beta_alpha)
+	ssm_a := make([]f32, N_V)
+	defer delete(ssm_a)
+	dt_bias := make([]f32, N_V)
+	defer delete(dt_bias)
+	rec_init := make([]f32, STATE_ELEMS)
+	defer delete(rec_init)
+	norm_w := make([]f32, HEAD_DIM)
+	defer delete(norm_w)
+	fill_random(conv_in_init, &rng, -0.5, 0.5)
+	fill_random(conv_state_init, &rng, -0.5, 0.5)
+	fill_random(conv_weight, &rng, -0.3, 0.3)
+	fill_random(beta_alpha, &rng, -1.0, 1.0)
+	fill_random(ssm_a, &rng, -0.5, -0.05)
+	fill_random(dt_bias, &rng, -0.5, 0.5)
+	fill_random(rec_init, &rng, -0.2, 0.2)
+	fill_random(norm_w, &rng, 0.5, 1.5)
+
+	make_buf :: proc(t: ^testing.T, ctx: ^vk.Compute_Context, elems: int) -> (buf: vk.Buffer, ok: bool) {
+		b, err := vk.create_buffer(ctx, u64(elems)*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+		if !testing.expect_value(t, err, vk.Vk_Error.None) {
+			return {}, false
+		}
+		return b, true
+	}
+	b_conv_in, ok0 := make_buf(t, &ctx, MAX_M*CONV_IN)
+	b_conv_state, ok1 := make_buf(t, &ctx, CONV_HIST)
+	b_conv_w, ok2 := make_buf(t, &ctx, len(conv_weight))
+	b_beta, ok3 := make_buf(t, &ctx, MAX_M*2*N_V)
+	b_ssm_a, ok4 := make_buf(t, &ctx, N_V)
+	b_dt_bias, ok5 := make_buf(t, &ctx, N_V)
+	b_rec, ok6 := make_buf(t, &ctx, STATE_ELEMS)
+	b_norm, ok7 := make_buf(t, &ctx, HEAD_DIM)
+	b_out, ok8 := make_buf(t, &ctx, MAX_M*V_DIM)
+	b_snap, ok9 := make_buf(t, &ctx, STATE_ELEMS)
+	defer vk.destroy_buffer(&ctx, &b_conv_in)
+	defer vk.destroy_buffer(&ctx, &b_conv_state)
+	defer vk.destroy_buffer(&ctx, &b_conv_w)
+	defer vk.destroy_buffer(&ctx, &b_beta)
+	defer vk.destroy_buffer(&ctx, &b_ssm_a)
+	defer vk.destroy_buffer(&ctx, &b_dt_bias)
+	defer vk.destroy_buffer(&ctx, &b_rec)
+	defer vk.destroy_buffer(&ctx, &b_norm)
+	defer vk.destroy_buffer(&ctx, &b_out)
+	defer vk.destroy_buffer(&ctx, &b_snap)
+	if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) {
+		return
+	}
+	mem.copy(b_conv_w.mapped, raw_data(conv_weight), len(conv_weight)*size_of(f32))
+	mem.copy(b_ssm_a.mapped, raw_data(ssm_a), len(ssm_a)*size_of(f32))
+	mem.copy(b_dt_bias.mapped, raw_data(dt_bias), len(dt_bias)*size_of(f32))
+	mem.copy(b_norm.mapped, raw_data(norm_w), len(norm_w)*size_of(f32))
+
+	arena, arena_err := vk.descriptor_arena_create(&ctx, 2, 20)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.descriptor_arena_destroy(&ctx, &arena)
+	bufs := [10]^vk.Buffer{&b_conv_in, &b_conv_state, &b_conv_w, &b_beta, &b_ssm_a, &b_dt_bias, &b_rec, &b_norm, &b_out, &b_snap}
+	set, set_err := vk.descriptor_arena_bind(&ctx, &arena, &trunk_pipe, bufs[:])
+	if !testing.expect_value(t, set_err, vk.Vk_Error.None) {
+		return
+	}
+
+	counts := [4]int{1, 5, 7, 64}
+	for count in counts {
+		// Reference: trunk, one token per submission (inputs copied into slot 0).
+		want_out := make([]f32, count*V_DIM)
+		defer delete(want_out)
+		want_conv := make([]f32, CONV_HIST)
+		defer delete(want_conv)
+		want_rec := make([]f32, STATE_ELEMS)
+		defer delete(want_rec)
+		mem.copy(b_conv_state.mapped, raw_data(conv_state_init), CONV_HIST*size_of(f32))
+		mem.copy(b_rec.mapped, raw_data(rec_init), STATE_ELEMS*size_of(f32))
+		for token in 0 ..< count {
+			mem.copy(b_conv_in.mapped, raw_data(conv_in_init[token*CONV_IN:]), CONV_IN*size_of(f32))
+			mem.copy(b_beta.mapped, raw_data(beta_alpha[token*2*N_V:]), 2*N_V*size_of(f32))
+			cmd, cmd_err := vk.cmd_begin(&ctx)
+			if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+				return
+			}
+			params := Qwen4_Vk_Hybrid_Gdn_Params{
+				n_qk_heads = N_QK, n_v_heads = N_V, head_dim = HEAD_DIM, kernel_size = KERNEL,
+				n_tokens = 1, eps = 1.0e-5,
+			}
+			vk.cmd_bind_pipeline(&cmd, &trunk_pipe)
+			qwen4_vk_hybrid_bind_set(&cmd, &trunk_pipe, set)
+			vk.cmd_push_constants(&cmd, &trunk_pipe, &params, u32(size_of(params)))
+			vk.cmd_dispatch(&cmd, N_QK)
+			vk.cmd_barrier_host_read(&cmd)
+			if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+				return
+			}
+			mem.copy(raw_data(want_out[token*V_DIM:]), b_out.mapped, V_DIM*size_of(f32))
+		}
+		mem.copy(raw_data(want_conv), b_conv_state.mapped, CONV_HIST*size_of(f32))
+		mem.copy(raw_data(want_rec), b_rec.mapped, STATE_ELEMS*size_of(f32))
+
+		// Candidate: prefill, the whole window in three dispatches.
+		mem.copy(b_conv_in.mapped, raw_data(conv_in_init), count*CONV_IN*size_of(f32))
+		mem.copy(b_beta.mapped, raw_data(beta_alpha), count*2*N_V*size_of(f32))
+		mem.copy(b_conv_state.mapped, raw_data(conv_state_init), CONV_HIST*size_of(f32))
+		mem.copy(b_rec.mapped, raw_data(rec_init), STATE_ELEMS*size_of(f32))
+		{
+			cmd, cmd_err := vk.cmd_begin(&ctx)
+			if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+				return
+			}
+			vk.cmd_bind_pipeline(&cmd, &prefill_pipe)
+			qwen4_vk_hybrid_bind_set(&cmd, &prefill_pipe, set)
+			groups := [3][2]u32{{N_QK+N_V, 1}, {4, N_V}, {N_V, u32(count+1)/2}}
+			for op in 0 ..< 3 {
+				params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+					base = {
+						n_qk_heads = N_QK, n_v_heads = N_V, head_dim = HEAD_DIM, kernel_size = KERNEL,
+						n_tokens = u32(count), eps = 1.0e-5,
+					},
+					operation = u32(op),
+				}
+				vk.cmd_push_constants(&cmd, &prefill_pipe, &params, u32(size_of(params)))
+				vk.cmd_dispatch(&cmd, groups[op][0], groups[op][1])
+				if op < 2 {
+					vk.cmd_barrier_compute(&cmd)
+				}
+			}
+			vk.cmd_barrier_host_read(&cmd)
+			if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+				return
+			}
+		}
+		got_out := make([]f32, count*V_DIM)
+		defer delete(got_out)
+		got_conv := make([]f32, CONV_HIST)
+		defer delete(got_conv)
+		got_rec := make([]f32, STATE_ELEMS)
+		defer delete(got_rec)
+		mem.copy(raw_data(got_out), b_out.mapped, count*V_DIM*size_of(f32))
+		mem.copy(raw_data(got_conv), b_conv_state.mapped, CONV_HIST*size_of(f32))
+		mem.copy(raw_data(got_rec), b_rec.mapped, STATE_ELEMS*size_of(f32))
+		out_err := qwen4_vk_hybrid_max_error(got_out, want_out)
+		conv_err := qwen4_vk_hybrid_max_error(got_conv, want_conv)
+		rec_err := qwen4_vk_hybrid_max_error(got_rec, want_rec)
+		testing.expectf(t, out_err <= 1.0e-5, "M=%d gdn_prefill output max err %g", count, out_err)
+		testing.expectf(t, conv_err <= 1.0e-6, "M=%d gdn_prefill conv_state max err %g", count, conv_err)
+		testing.expectf(t, rec_err <= 1.0e-5, "M=%d gdn_prefill recurrent_state max err %g", count, rec_err)
+	}
 }

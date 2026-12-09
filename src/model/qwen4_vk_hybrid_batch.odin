@@ -19,8 +19,9 @@ import vk "../vk"
 //     copied row by row for an F32 tensor (no batched F32 GEMM shader exists);
 //   - layer 1 PLE uses the offset-sorted deduplicated fetch of
 //     `qwen4_ple_batch.odin` plus `qwen4_ple_batch.comp`;
-//   - the 30 GDN layers use `qwen4_gdn_trunk.comp` in sub-chunks of five
-//     tokens (its token limit), the 10 QSA layers `qwen4_qsa_batch.comp`;
+//   - the 30 GDN layers use `qwen4_gdn_prefill.comp` (three dispatches per
+//     layer over the whole prompt; `qwen4_gdn_trunk.comp` for windows of at
+//     most `MAX_VERIFY` tokens, which must stay decode-exact), the 10 QSA layers `qwen4_qsa_batch.comp`;
 //   - hyper-connection pre-mixes run fused dual per-stream RMSNorm
 //     (`qwen4_hc.comp` operation 6 with `gl_WorkGroupID.y` = token), down/up
 //     GEMMs and one token-axis `qwen4_hc.comp` operation-5 stream mix dispatch
@@ -65,10 +66,6 @@ QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS :: 64
 
 // QWEN4_VK_HYBRID_BATCH_MAX_VERIFY is the largest speculative window.
 QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
-
-// QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK is the token limit of
-// `qwen4_gdn_trunk.comp`.
-QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK :: 5
 
 // QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES is the bucket size from which a
 // non-resident expert is worth streaming onto the GPU for one submission: the
@@ -229,6 +226,9 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// dispatches reuse the GEMM descriptor sets unchanged.
 	gemv_m_pipes: [3]vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
+	// `qwen4_gdn_prefill.comp`: same 10-binding layout as the trunk pipeline,
+	// so the per-layer `gdn_sets` bind to either.
+	gdn_prefill_pipe: vk.Compute_Pipeline,
 	combine_pipe: vk.Compute_Pipeline,
 	combine_set:  vulkan.DescriptorSet,
 	submit:       vk.Command_Resources,
@@ -484,6 +484,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
+		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_prefill_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
 	}
 	qwen4_batch_routes_destroy(&batch.routes, loc)
@@ -532,6 +533,14 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	executor.batch = nil
 }
 
+// Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params mirrors the push constants of
+// `shaders/qwen4_gdn_prefill.comp`: the trunk block plus the op selector.
+Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params :: struct #packed {
+	base:      Qwen4_Vk_Hybrid_Gdn_Params,
+	operation: u32,
+}
+#assert(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params) == 36)
+
 @(private)
 qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -569,6 +578,15 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		"qwen4_moe_combine_batch.spv",
 		6,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Combine_Params)),
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_create_pipeline(
+		executor,
+		&batch.gdn_prefill_pipe,
+		"qwen4_gdn_prefill.spv",
+		10,
+		u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)),
 	); err != .None {
 		return err
 	}
@@ -677,9 +695,8 @@ qwen4_vk_hybrid_batch_create_pool :: proc(
 			rec_layers += 1
 		}
 	}
-	subchunks := qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
 	set_count := u64(layers*2+1) +
-		u64(layers*subchunks) + u64(len(executor.slabs))*3 + u64(layers)*50 + 4096
+		u64(layers) + u64(len(executor.slabs))*3 + u64(layers)*50 + 4096
 	if set_count == 0 || set_count > u64(max(u32))/16 {
 		return .Invalid_Argument
 	}
@@ -885,7 +902,7 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_gate, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_up, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_down, layers, allocator, loc)
-	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_sets, layers*qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK), allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_sets, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_set_first, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.qsa_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set, layers, allocator, loc)
@@ -1143,7 +1160,6 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_raw_layer := u64(state.max_seq*idx_dim)*size_of(f32)
 	idx_pool_layer := u64(pools*idx_dim)*size_of(f32)
-	subchunks := qwen4_vk_hybrid_batch_ceil(max_tok, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
 	for layer in 0 ..< layers {
 		block := &executor.weights.blocks[layer]
 		layer_data := &executor.layers[layer]
@@ -1304,9 +1320,9 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 		switch block.kind {
 		case .Recurrent:
-			for sub in 0 ..< subchunks {
-				base := sub*QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK
-				remaining := max_tok-base
+			{
+				base := 0
+				remaining := max_tok
 				ranges := [10]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_range(&batch.gdn_conv_in_b, u64(base*conv_channels)*size_of(f32), u64(remaining*conv_channels)*size_of(f32)),
 					qwen4_vk_hybrid_batch_range(&bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, conv_layer),
@@ -1323,7 +1339,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				if set_err != .None {
 					return set_err
 				}
-				batch.gdn_sets[layer*subchunks+sub] = set
+				batch.gdn_sets[layer] = set
 			}
 			// Tokens 1..<M of a verify window run as an independent window
 			// through this offset variant (conv input, gates and output all
@@ -1954,7 +1970,6 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	subchunks := qwen4_vk_hybrid_batch_ceil(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
 	if snap != nil && tokens > 1 {
 		// Snap-after-first split: token 0 runs alone, this layer's recurrent
 		// and convolution slices copy into the snapshot inside the same
@@ -1964,7 +1979,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
 		conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
 		for segment in 0 ..< 2 {
-			set := batch.gdn_sets[layer*subchunks]
+			set := batch.gdn_sets[layer]
 			count := 1
 			if segment == 1 {
 				set = batch.gdn_set_first[layer]
@@ -2001,24 +2016,53 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			width, v_dim, tokens,
 		)
 	}
-	for base := 0; base < tokens; base += QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK {
-		sub := min(QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK, tokens-base)
+	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		// Verify-sized windows keep the trunk shader: the decode-exact
+		// contract is pinned to its reduction order (prefill differs by
+		// ~1e-4 in logits after the full layer stack).
 		pipeline := &executor.pipelines.gdn
 		params := Qwen4_Vk_Hybrid_Gdn_Params{
 			n_qk_heads       = u32(cfg.head_count),
 			n_v_heads        = u32(cfg.ssm_time_step_rank),
 			head_dim         = u32(cfg.ssm_state_size),
 			kernel_size      = u32(cfg.ssm_conv_kernel),
-			n_tokens         = u32(sub),
+			n_tokens         = u32(tokens),
 			snapshot_enabled = 0,
 			state_offset     = u32(layer_data.rec_slot*cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size),
 			eps              = cfg.rms_epsilon,
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
-		qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer*subchunks+base/QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK])
+		qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 		vk.cmd_dispatch(command, u32(cfg.head_count))
 		vk.cmd_barrier_compute(command)
+	} else {
+		// Whole prompt, three ops with a barrier between them: conv + SiLU +
+		// Q/K L2 norm, the state walk, then RMSNorm + sigmoid(Z).
+		pipeline := &batch.gdn_prefill_pipe
+		n_qk := u32(cfg.head_count)
+		n_v := u32(cfg.ssm_time_step_rank)
+		groups := [3][2]u32{{n_qk+n_v, 1}, {4, n_v}, {n_v, (u32(tokens)+1)/2}}
+		vk.cmd_bind_pipeline(command, pipeline)
+		qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
+		for op in 0 ..< 3 {
+			params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+				base = {
+					n_qk_heads       = n_qk,
+					n_v_heads        = n_v,
+					head_dim         = u32(cfg.ssm_state_size),
+					kernel_size      = u32(cfg.ssm_conv_kernel),
+					n_tokens         = u32(tokens),
+					snapshot_enabled = 0,
+					state_offset     = u32(layer_data.rec_slot*cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size),
+					eps              = cfg.rms_epsilon,
+				},
+				operation = u32(op),
+			}
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch(command, groups[op][0], groups[op][1])
+			vk.cmd_barrier_compute(command)
+		}
 	}
 	return qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.gdn_out_kernel,
