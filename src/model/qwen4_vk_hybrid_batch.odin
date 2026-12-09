@@ -21,10 +21,11 @@ import vk "../vk"
 //     `qwen4_ple_batch.odin` plus `qwen4_ple_batch.comp`;
 //   - the 30 GDN layers use `qwen4_gdn_trunk.comp` in sub-chunks of five
 //     tokens (its token limit), the 10 QSA layers `qwen4_qsa_batch.comp`;
-//   - hyper-connection pre-mixes run norm (per-token descriptor offsets into a
-//     replicated-norm buffer), down/up GEMMs and one token-axis `qwen4_hc.comp`
-//     operation-5 stream mix dispatch per mixer; `qwen4_hc_fused.comp` is used
-//     only for post-mix inject and expand, never for pre-mix;
+//   - hyper-connection pre-mixes run fused dual per-stream RMSNorm
+//     (`qwen4_hc.comp` operation 6 with `gl_WorkGroupID.y` = token), down/up
+//     GEMMs and one token-axis `qwen4_hc.comp` operation-5 stream mix dispatch
+//     per mixer; `qwen4_hc_fused.comp` is used only for post-mix inject and
+//     expand, never for pre-mix;
 //   - MoE routes on the host (`qwen4_router_cpu_route_batch`), buckets by
 //     counting sort (`qwen4_batch_routes.odin`), runs VRAM-hit buckets as
 //     grouped GEMMs on the GPU (single-token buckets through the same GEMM
@@ -245,8 +246,6 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	gdn_beta_b:     vk.Buffer,
 	gdn_out_b:      vk.Buffer,
 	q_packed_b:     vk.Buffer,
-	q_buf_b:        vk.Buffer,
-	q_gate_b:       vk.Buffer,
 	k_buf_b:        vk.Buffer,
 	v_buf_b:        vk.Buffer,
 	attn_out_b:     vk.Buffer,
@@ -258,7 +257,6 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	ple_gates_b:    vk.Buffer,
 	ple_norm_b:     vk.Buffer,
 	head_b:         vk.Buffer,
-	replica_b:      vk.Buffer,
 	// Host-crossing slots.
 	embd_b:        vk.Buffer,
 	ple_emb_b:     vk.Buffer,
@@ -283,8 +281,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	mask_b:        vk.Buffer,
 	// Descriptor sets. Mixer-indexed arrays are `layer*2+mixer` with the
 	// head mixer at `layers*2`.
-	hc_norm_scaled: []vulkan.DescriptorSet,
-	hc_norm_plain:  []vulkan.DescriptorSet,
+	hc_norm:        []vulkan.DescriptorSet,
 	hc_mix:         []vulkan.DescriptorSet,
 	hc_down_low:    []vulkan.DescriptorSet,
 	hc_down_inj:    []vulkan.DescriptorSet,
@@ -352,8 +349,6 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 
 @(private)
 Qwen4_Vk_Hybrid_Batch_Mixer :: struct {
-	norm_scaled:  ^vk.Buffer,
-	norm:         ^vk.Buffer,
 	down_w:       ^vk.Buffer,
 	up_w:         ^vk.Buffer,
 	down_kernel:  Qwen4_Vk_Hybrid_Gemv,
@@ -399,6 +394,51 @@ qwen4_vk_hybrid_batch_whole :: proc(buffer: ^vk.Buffer) -> vk.Buffer_Range {
 	return vk.Buffer_Range{buffer = buffer}
 }
 
+// qwen4_vk_hybrid_batch_res_read_plan returns the source byte offset, byte
+// count, and row count to copy from `res_b` into the small `.Readback`
+// `res_read_b` buffer: verify needs every window row (up to MAX_VERIFY), while
+// prefill only needs the final token's residual row.
+@(private)
+qwen4_vk_hybrid_batch_res_read_plan :: proc(
+	mode: Qwen4_Vk_Hybrid_Batch_Mode,
+	tokens_count, hidden: int,
+) -> (src_offset_bytes: u64, copy_bytes: u64, rows: int) {
+	if mode == .Verify {
+		return 0, u64(tokens_count*hidden)*size_of(f32), tokens_count
+	}
+	return u64((tokens_count-1)*hidden)*size_of(f32), u64(hidden)*size_of(f32), 1
+}
+
+// qwen4_vk_hybrid_batch_qsa_operation_flags enables f16 KV cache and
+// interleaved Q|gate addressing on `qwen4_qsa_batch.comp` so batch QSA reads
+// `q_packed_b` directly with zero de-interleave copies.
+@(private)
+qwen4_vk_hybrid_batch_qsa_operation_flags :: proc(operation: u32) -> u32 {
+	return operation | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
+}
+
+// qwen4_vk_hybrid_batch_qsa_idx_copy computes the single contiguous copy that
+// appends `tokens` indexer-key rows from `idx_k_b` into `bind.idx_raw`.
+@(private)
+qwen4_vk_hybrid_batch_qsa_idx_copy :: proc(
+	attn_slot: int,
+	idx_raw_stride: u64,
+	pos, tokens, idx_dim: int,
+) -> (dst_offset: u64, copy_bytes: u64) {
+	dst_offset = u64(attn_slot)*idx_raw_stride + u64(pos*idx_dim)*size_of(f32)
+	copy_bytes = u64(tokens*idx_dim)*size_of(f32)
+	return dst_offset, copy_bytes
+}
+
+// qwen4_vk_hybrid_batch_hc_norm_dispatch returns the fused dual-RMSNorm
+// (`qwen4_hc.comp` operation 6) dispatch geometry over `(streams, tokens)`.
+@(private)
+qwen4_vk_hybrid_batch_hc_norm_dispatch :: proc(
+	streams, tokens: int,
+) -> (operation: u32, groups_x: u32, groups_y: u32) {
+	return 6, u32(streams), u32(tokens)
+}
+
 // qwen4_vk_hybrid_batch_destroy releases the lazy batch workspace. It is
 // called from the executor destroy path and is a no-op without one.
 qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location) {
@@ -416,7 +456,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		buffers := [29]^vk.Buffer{
 			&batch.res_b, &batch.normed_down_b, &batch.normed_mix_b, &batch.gate_b,
 			&batch.proj_low_b, &batch.inject_b, &batch.attn_mixed_b, &batch.ffn_mixed_b,
-			&batch.gdn_conv_in_b, &batch.gdn_beta_b, &batch.gdn_out_b, &batch.q_gate_b,
+			&batch.gdn_conv_in_b, &batch.gdn_beta_b, &batch.gdn_out_b, &batch.res_read_b,
 			&batch.k_buf_b, &batch.v_buf_b, &batch.idx_q_b, &batch.idx_k_b,
 			&batch.ple_gates_b, &batch.ple_emb_b, &batch.ffn_read_b, &batch.logits_b,
 			&batch.argmax_part_b, &batch.moe_out_b, &batch.moe_gate_b, &batch.moe_up_b,
@@ -456,8 +496,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.route_logits, allocator, loc)
 	delete(batch.cpu_partial, allocator, loc)
 	delete(batch.ple_rows_flat, allocator, loc)
-	delete(batch.hc_norm_scaled, allocator, loc)
-	delete(batch.hc_norm_plain, allocator, loc)
+	delete(batch.hc_norm, allocator, loc)
 	delete(batch.hc_mix, allocator, loc)
 	delete(batch.hc_down_low, allocator, loc)
 	delete(batch.hc_down_inj, allocator, loc)
@@ -685,6 +724,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	batch.has_ple = len(cfg.ple.layers) > 0
 	dev := vk.Buffer_Kind.Device_Local
 	host := vk.Buffer_Kind.Host_Visible
+	readback := vk.Buffer_Kind.Readback
 	// Only owning buffers are allocated. Every other token-major buffer is a
 	// phase alias sharing an owner's handle at its own logical size (see the
 	// reserve comment): the phases within one layer submission, and across
@@ -693,8 +733,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	// write into an alias from the next phase's reads of the same memory.
 	// Owners are sized for the largest logical buffer they carry.
 	moe_ff := max(cfg.expert_ff_len, cfg.shared_ff_len)
-	moe_out_elems := max(width*cfg.expert_used_count*max_tok,
-		max(hidden*max_tok, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
+	moe_out_elems := width*cfg.expert_used_count*max_tok
 	shared_kind := dev
 	for &layer in executor.layers {
 		if !layer.shared_gpu {
@@ -718,22 +757,22 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.gdn_conv_in_b, dev, max(conv_channels, 2*q_dim)*max_tok},
 		{&batch.gdn_beta_b, dev, 2*cfg.ssm_time_step_rank*max_tok},
 		{&batch.gdn_out_b, dev, max(v_dim, q_dim)*max_tok},
-		{&batch.q_gate_b, dev, q_dim*max_tok},
 		{&batch.k_buf_b, dev, kv_dim*max_tok},
 		{&batch.v_buf_b, dev, kv_dim*max_tok},
 		{&batch.idx_q_b, dev, idx_q_dim*max_tok},
 		{&batch.idx_k_b, dev, cfg.indexer_key_length*max_tok},
 		{&batch.ple_gates_b, dev, streams*max_tok},
+		{&batch.moe_out_b, dev, moe_out_elems},
 		{&batch.moe_gate_b, dev, moe_ff*max_tok},
 		{&batch.moe_up_b, dev, moe_ff*max_tok},
 		{&batch.moe_sw_b, dev, moe_ff*max_tok},
 		{&batch.score_b, dev, pools*max_tok},
 		{&batch.mask_b, dev, (state.max_seq+pools)*max_tok},
-		{&batch.ffn_read_b, host, width*max_tok},
+		{&batch.ffn_read_b, readback, width*max_tok},
+		{&batch.res_read_b, readback, hidden*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY},
 		{&batch.ple_emb_b, host, ple_in*max_tok},
-		{&batch.moe_out_b, host, moe_out_elems},
-		{&batch.logits_b, host, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS},
-		{&batch.argmax_part_b, host, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)*2},
+		{&batch.logits_b, readback, cfg.vocab_size*QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS},
+		{&batch.argmax_part_b, readback, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)*2},
 		{&batch.ones_b, host, low*max_tok},
 		{&batch.combine_routes_b, host, max_tok*cfg.expert_used_count*2},
 		{&batch.combine_shared_b, shared_kind, max_tok*width},
@@ -747,17 +786,17 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		}
 	}
 	// Phase aliases: PLE scratch rides the pre-mix scratch (the PLE block
-	// finishes before the attention pre-mix in the same submission), the
-	// replica rides the gate row (dead once the plain norm dispatch reads
-	// it, before the up projection writes the gate), and the width row
-	// cycles through attn_mixed (PLE value, attention mix, core output,
-	// MoE bucket/gather/shared-down, head row, previous layer output) in
-	// submission order. QSA rows ride the recurrent-only GDN buffers, and
-	// the shared-expert rows ride the routed-expert rows.
+	// finishes before the attention pre-mix in the same submission), and the
+	// width row cycles through attn_mixed (PLE value, attention mix, core
+	// output, MoE bucket/gather/shared-down, head row, previous layer output)
+	// in submission order. QSA rows ride the recurrent-only GDN buffers
+	// (`q_packed_b` on `gdn_conv_in_b` and `attn_out_b` on `gdn_out_b`,
+	// disjoint so interleaved QSA op 4 reads Q|gate from `q_packed_b` while
+	// writing `attn_out_b`), and the shared-expert rows ride the routed-expert
+	// rows.
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_key_b, &batch.normed_down_b, hidden*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_gated_b, &batch.normed_mix_b, hidden*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_norm_b, &batch.gate_b, hidden*max_tok)
-	qwen4_vk_hybrid_batch_alias_buffer(&batch.replica_b, &batch.gate_b, hidden*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.ple_val_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.layer_out_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_bucket_b, &batch.attn_mixed_b, width*max_tok)
@@ -765,8 +804,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_layer_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_in_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.q_packed_b, &batch.gdn_conv_in_b, 2*q_dim*max_tok)
-	qwen4_vk_hybrid_batch_alias_buffer(&batch.attn_out_b, &batch.gdn_conv_in_b, q_dim*max_tok)
-	qwen4_vk_hybrid_batch_alias_buffer(&batch.q_buf_b, &batch.gdn_out_b, q_dim*max_tok)
+	qwen4_vk_hybrid_batch_alias_buffer(&batch.attn_out_b, &batch.gdn_out_b, q_dim*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_gate_b, &batch.moe_gate_b, cfg.shared_ff_len*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_up_b, &batch.moe_up_b, cfg.shared_ff_len*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_sw_b, &batch.moe_sw_b, cfg.shared_ff_len*max_tok)
@@ -774,12 +812,6 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	// storage. Routing then copies the activations out before the CPU partial
 	// occupies the slot until the next combine.
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.embd_b, &batch.ffn_read_b, width*max_tok)
-	qwen4_vk_hybrid_batch_alias_buffer(&batch.res_read_b, &batch.moe_out_b, hidden*max_tok)
-	// logits_b stays its own allocation: in verify mode the head writes it in
-	// the same submission that holds the residual readback in the MoE slot.
-	// The MoE readback's own logical size is the gathered-entry region; the
-	// allocation may be larger when the residual readback needs more room.
-	batch.moe_out_b.size = u64(width*cfg.expert_used_count*max_tok)*size_of(f32)
 	ones := slice.from_ptr((^f32)(batch.ones_b.mapped), int(batch.ones_b.size)/size_of(f32))
 	for &value in ones {
 		value = 1.0
@@ -833,8 +865,7 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	}
 	batch.shared_bias = shared_bias
 	sets_ok := true
-	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_norm_scaled, mixers, allocator, loc)
-	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_norm_plain, mixers, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_norm, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_mix, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_down_low, mixers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.hc_down_inj, mixers, allocator, loc)
@@ -1153,29 +1184,22 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return up_err
 			}
 			batch.hc_up[set_index] = up_set
-			scaled_ranges := [9]vk.Buffer_Range{
+			norm_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
-				qwen4_vk_hybrid_batch_whole(&batch.replica_b),
-				qwen4_vk_hybrid_batch_whole(mixer.down_w),
+				qwen4_vk_hybrid_batch_whole(mixer.norm_s),
+				qwen4_vk_hybrid_batch_whole(mixer.norm),
 				qwen4_vk_hybrid_batch_whole(mixer.up_w),
 				qwen4_vk_hybrid_batch_whole(&batch.normed_down_b),
-				qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
+				qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b),
 				qwen4_vk_hybrid_batch_whole(mixer.mixed),
 				qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 				qwen4_vk_hybrid_batch_whole(mixer.mixed),
 			}
-			scaled_set, scaled_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, scaled_ranges[:])
-			if scaled_err != .None {
-				return scaled_err
+			norm_set, norm_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, norm_ranges[:])
+			if norm_err != .None {
+				return norm_err
 			}
-			batch.hc_norm_scaled[set_index] = scaled_set
-			plain_ranges := scaled_ranges
-			plain_ranges[4] = qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b)
-			plain_set, plain_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, plain_ranges[:])
-			if plain_err != .None {
-				return plain_err
-			}
-			batch.hc_norm_plain[set_index] = plain_set
+			batch.hc_norm[set_index] = norm_set
 			post_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(mixer.norm),
@@ -1327,7 +1351,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		case .Full_Attention, .Mtp:
 			slot := u64(layer_data.attn_slot)
 			ranges := [16]vk.Buffer_Range{
-				qwen4_vk_hybrid_batch_whole(&batch.q_buf_b),
+				qwen4_vk_hybrid_batch_whole(&batch.q_packed_b),
 				qwen4_vk_hybrid_batch_whole(&batch.k_buf_b),
 				qwen4_vk_hybrid_batch_whole(&batch.v_buf_b),
 				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)]),
@@ -1342,7 +1366,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.score_b),
 				qwen4_vk_hybrid_batch_whole(&batch.mask_b),
 				qwen4_vk_hybrid_batch_whole(&batch.attn_out_b),
-				qwen4_vk_hybrid_batch_whole(&batch.q_gate_b),
+				qwen4_vk_hybrid_batch_whole(&batch.q_packed_b),
 			}
 			set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.qsa, ranges[:])
 			if set_err != .None {
@@ -1407,29 +1431,22 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			return up_err
 		}
 		batch.hc_up[set_index] = up_set
-		scaled_ranges := [9]vk.Buffer_Range{
+		norm_ranges := [9]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.res_b),
-			qwen4_vk_hybrid_batch_whole(&batch.replica_b),
-			qwen4_vk_hybrid_batch_whole(&executor.head_down),
+			qwen4_vk_hybrid_batch_whole(&executor.head_norm_scaled),
+			qwen4_vk_hybrid_batch_whole(&executor.head_norm),
 			qwen4_vk_hybrid_batch_whole(&executor.head_up),
 			qwen4_vk_hybrid_batch_whole(&batch.normed_down_b),
-			qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
+			qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b),
 			qwen4_vk_hybrid_batch_whole(&batch.head_b),
 			qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 			qwen4_vk_hybrid_batch_whole(&batch.head_b),
 		}
-		scaled_set, scaled_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, scaled_ranges[:])
-		if scaled_err != .None {
-			return scaled_err
+		norm_set, norm_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, norm_ranges[:])
+		if norm_err != .None {
+			return norm_err
 		}
-		batch.hc_norm_scaled[set_index] = scaled_set
-		plain_ranges := scaled_ranges
-		plain_ranges[4] = qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b)
-		plain_set, plain_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hc, plain_ranges[:])
-		if plain_err != .None {
-			return plain_err
-		}
-		batch.hc_norm_plain[set_index] = plain_set
+		batch.hc_norm[set_index] = norm_set
 		{
 			mix_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
@@ -1768,21 +1785,6 @@ qwen4_vk_hybrid_batch_project :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_batch_fill_replica :: proc(
-	batch: ^Qwen4_Vk_Hybrid_Batch,
-	command: ^vk.Command,
-	src: ^vk.Buffer,
-	tokens, hidden: int,
-) {
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	row := u64(hidden)*size_of(f32)
-	for token in 0 ..< tokens {
-		qwen4_vk_hybrid_cmd_copy_raw(command, src, 0, &batch.replica_b, u64(token)*row, row)
-	}
-	qwen4_vk_hybrid_cmd_copy_end(command, false)
-}
-
-@(private)
 qwen4_vk_hybrid_batch_dispatch_hc_op :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
@@ -1860,16 +1862,11 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	hidden := streams*width
 	low := cfg.hc_low_rank
 	tb := &executor.trunk_buffers
-	// Scaled norm for the down projection, then the plain norm for the mix.
-	// The norm weight is replicated per token so one dispatch covers the
-	// chunk: workgroup `t*streams+s` reads row `t*hidden+s*width` of both
-	// the residual and the replica.
-	qwen4_vk_hybrid_batch_fill_replica(batch, command, mixer.norm_scaled, tokens, hidden)
-	params_streams := tokens*streams
-	qwen4_vk_hybrid_batch_dispatch_hc_op(executor, command, batch.hc_norm_scaled[mixer.set_index], 0, params_streams, low, u32(params_streams))
-	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_batch_fill_replica(batch, command, mixer.norm, tokens, hidden)
-	qwen4_vk_hybrid_batch_dispatch_hc_op(executor, command, batch.hc_norm_plain[mixer.set_index], 0, params_streams, low, u32(params_streams))
+	// Fused dual per-stream RMSNorm over all tokens (`gl_WorkGroupID.x` = stream,
+	// `gl_WorkGroupID.y` = token): reads the single-token scaled and plain norm
+	// weights directly and writes `normed_down_b` and `normed_mix_b` in one pass.
+	norm_op, norm_x, norm_y := qwen4_vk_hybrid_batch_hc_norm_dispatch(streams, tokens)
+	qwen4_vk_hybrid_batch_dispatch_hc_op(executor, command, batch.hc_norm[mixer.set_index], norm_op, streams, low, norm_x, norm_y)
 	vk.cmd_barrier_compute(command)
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
@@ -2096,18 +2093,11 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		}
 	}
 	vk.cmd_barrier_compute(command)
-	// Split the packed Q|gate rows and append indexer keys to the raw cache.
+	// Q|gate stays interleaved in `q_packed_b` (`QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG`);
+	// append the whole batch's contiguous indexer keys to the raw cache in one copy.
 	qwen4_vk_hybrid_cmd_copy_begin(command)
-	row_bytes := u64(key_length)*size_of(f32)
-	for token in 0 ..< tokens {
-		for head in 0 ..< cfg.head_count {
-			head_offset := u64(token*2*q_dim+head*2*key_length)*size_of(f32)
-			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.q_packed_b, head_offset, &batch.q_buf_b, u64(token*q_dim+head*key_length)*size_of(f32), row_bytes)
-			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.q_packed_b, head_offset+row_bytes, &batch.q_gate_b, u64(token*q_dim+head*key_length)*size_of(f32), row_bytes)
-		}
-		idx_offset := u64(layer_data.attn_slot)*bind.idx_raw_stride + u64((pos+token)*idx_dim)*size_of(f32)
-		qwen4_vk_hybrid_cmd_copy_raw(command, &batch.idx_k_b, u64(token*idx_dim)*size_of(f32), &bind.idx_raw, idx_offset, u64(idx_dim)*size_of(f32))
-	}
+	idx_offset, idx_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(layer_data.attn_slot, bind.idx_raw_stride, pos, tokens, idx_dim)
+	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.idx_k_b, 0, &bind.idx_raw, idx_offset, idx_bytes)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 	seq_len := pos+tokens
 	pool_total := seq_len/kpool
@@ -2133,7 +2123,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	}
 	pipeline := &executor.pipelines.qsa
 	for operation in 0 ..< 5 {
-		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation))
 		groups_x: u32
 		switch operation {
 		case 0:
@@ -2265,8 +2255,6 @@ qwen4_vk_hybrid_batch_mixer_for :: proc(
 	ts := &layer_data.trunk_sets
 	if !ffn {
 		return Qwen4_Vk_Hybrid_Batch_Mixer{
-			norm_scaled = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Norm_Scaled)],
-			norm        = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Norm)],
 			down_w      = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)],
 			up_w        = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)],
 			down_kernel = layer_data.hc_attn_down_kernel,
@@ -2282,8 +2270,6 @@ qwen4_vk_hybrid_batch_mixer_for :: proc(
 		}
 	}
 	return Qwen4_Vk_Hybrid_Batch_Mixer{
-		norm_scaled = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Norm_Scaled)],
-		norm        = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Norm)],
 		down_w      = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)],
 		up_w        = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)],
 		down_kernel = layer_data.hc_ffn_down_kernel,
@@ -2306,8 +2292,6 @@ qwen4_vk_hybrid_batch_head_mixer :: proc(
 ) -> Qwen4_Vk_Hybrid_Batch_Mixer {
 	cfg := &executor.weights.cfg
 	return Qwen4_Vk_Hybrid_Batch_Mixer{
-		norm_scaled = &executor.head_norm_scaled,
-		norm        = &executor.head_norm,
 		down_w      = &executor.head_down,
 		up_w        = &executor.head_up,
 		down_kernel = executor.head_down_kernel,
@@ -2622,9 +2606,8 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
 	}
-	// Scatter the bucket rows contiguously at `gpu_offset`: the host reads
-	// back only `gpu_entries * width` floats from the uncached BAR instead
-	// of the sparse entry-major region.
+	// Scatter the bucket rows contiguously at `gpu_offset` in the device-local
+	// MoE output region for the GPU combine shader.
 	qwen4_vk_hybrid_batch_scatter_bucket_rows(batch, command, bucket, gpu_offset, width)
 	return .None
 }
@@ -3248,8 +3231,9 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	if cfg.trunk_block_count > 0 {
 		qwen4_vk_hybrid_batch_record_pending_post(executor, batch, &command, cfg.trunk_block_count-1, &combine)
 	}
+	res_read_src_offset, res_read_bytes, res_read_rows := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens_count, hidden)
 	qwen4_vk_hybrid_cmd_copy_begin(&command)
-	qwen4_vk_hybrid_cmd_copy_raw(&command, &batch.res_b, 0, &batch.res_read_b, 0, u64(tokens_count*hidden)*size_of(f32))
+	qwen4_vk_hybrid_cmd_copy_raw(&command, &batch.res_b, res_read_src_offset, &batch.res_read_b, 0, res_read_bytes)
 	qwen4_vk_hybrid_cmd_copy_end(&command, true)
 	vk.cmd_barrier_compute(&command)
 	head_mixer := qwen4_vk_hybrid_batch_head_mixer(executor, batch)
@@ -3310,8 +3294,8 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			copy(state.scratch.logits, logits[(tokens_count-1)*cfg.vocab_size:])
 		}
 	}
-	res_read := slice.from_ptr((^f32)(batch.res_read_b.mapped), tokens_count*hidden)
-	copy(state.res_hc[:hidden], res_read[(tokens_count-1)*hidden:][:hidden])
+	res_read := slice.from_ptr((^f32)(batch.res_read_b.mapped), res_read_rows*hidden)
+	copy(state.res_hc[:hidden], res_read[(res_read_rows-1)*hidden:][:hidden])
 	if batch.has_ple && state.ple.has_table {
 		state.ple.history = batch.ple_hist_roll
 	}
