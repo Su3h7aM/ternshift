@@ -180,6 +180,7 @@ cmd_cancel :: proc(command: ^Command) {
 // `reuse_count` counts the recordings, which lets a test prove the same objects
 // were handed back instead of fresh ones.
 Command_Resources :: struct {
+	timing: ^Submission_Sample,
 	buffer:      vulkan.CommandBuffer,
 	fence:       vulkan.Fence,
 	in_flight:   bool,
@@ -278,6 +279,10 @@ cmd_begin_reuse :: proc(
 	command.buffer = resources.buffer
 	command.active = true
 	metrics_cmd_begin(ctx, command.buffer)
+	if sample := resources.timing; sample != nil {
+		cmd_reset_timestamps(&command, &sample.queries)
+		vulkan.CmdWriteTimestamp(command.buffer, {.TOP_OF_PIPE}, sample.queries.pool, 0)
+	}
 	return command, .None
 }
 
@@ -295,6 +300,9 @@ cmd_end_and_submit_reuse :: proc(
 	}
 	if ctx.device_lost {
 		return .Device_Lost
+	}
+	if sample := resources.timing; sample != nil {
+		cmd_write_timestamp(command, &sample.queries, 1)
 	}
 	metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
@@ -337,6 +345,9 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	err := wait_for_submission(ctx, &resources.fence)
 	if err == .None {
 		metrics_cmd_retire(ctx, resources.buffer)
+		if sample := resources.timing; sample != nil {
+			collect_submission_sample(ctx, sample)
+		}
 	}
 	if err == .None || err == .Device_Lost {
 		resources.in_flight = false
@@ -362,6 +373,24 @@ Timestamp_Queries :: struct {
 	// False when the compute queue reports no timestamp support; reads then
 	// return zero rather than lying.
 	valid: bool,
+}
+
+// Measures the longest completed submission through a reusable command slot.
+Submission_Sample :: struct {
+	queries: Timestamp_Queries,
+	max_ns: u64,
+}
+
+@(private)
+collect_submission_sample :: proc(ctx: ^Compute_Context, sample: ^Submission_Sample) {
+	ticks: [2]u64
+	result := vulkan.GetQueryPoolResults(
+		ctx.device, sample.queries.pool, 0, 2, size_of(ticks), &ticks[0], size_of(u64), {._64},
+	)
+	if result == .SUCCESS {
+		duration := tick_delta(ticks[0], ticks[1], ctx.compute_timestamp_bits)
+		sample.max_ns = max(sample.max_ns, ticks_to_ns(ctx, u64(max(duration, 0))))
+	}
 }
 
 // Creates a timestamp query pool with `count` slots on the compute queue.
