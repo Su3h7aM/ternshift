@@ -912,6 +912,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// them, so a decode step allocates no Vulkan submission objects.
 	decode_submits:    [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources,
 	decode_graph:      Qwen4_Vk_Decode_Graph,
+	expert_predictor:  Qwen4_Expert_Predictor,
 	// host_reclaimed_bytes accumulates the page-aligned host ranges handed
 	// back with MADV_DONTNEED after their tensors reached DEVICE_LOCAL.
 	host_reclaimed_bytes: u64,
@@ -993,6 +994,10 @@ qwen4_vk_hybrid_init :: proc(
 	built.allocator = allocator
 	built.weights = weights
 	built.profile_enabled = options.profile
+	predict, _ := os.lookup_env("TERNSHIFT_QWEN4_EXPERT_PREDICTION", context.temp_allocator)
+	built.expert_predictor.enabled = predict == "1" &&
+		weights.cfg.trunk_block_count > 1 && weights.cfg.trunk_block_count <= QWEN4_PREDICTION_MAX_LAYERS
+	built.expert_predictor.balanced = options.low_priority
 	built.freeze_promotions = options.freeze_promotions
 	built.decode_max_promotions_per_token = QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
@@ -2263,6 +2268,7 @@ qwen4_vk_hybrid_set_freeze_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executo
 		return
 	}
 	executor.freeze_promotions = freeze
+	qwen4_prediction_interrupt(&executor.expert_predictor)
 	if !freeze {
 		return
 	}
@@ -2456,7 +2462,8 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		state.scratch.embd,
 	)
 	mem.copy(tb.embd_buf.mapped, raw_data(state.scratch.embd[:width]), width*size_of(f32))
-	if qwen4_vk_decode_graph_supported(executor) {
+	use_graph := qwen4_vk_decode_graph_supported(executor)
+	if use_graph {
 		for &block in weights.blocks {
 			if block.has_ple {
 				if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
@@ -2484,6 +2491,11 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		}
 	} else if compute_logits {
 		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
+	}
+	if use_graph && executor.expert_predictor.enabled && !executor.freeze_promotions && executor.promotion_ring.timeline != 0 {
+		if prediction_err := qwen4_prediction_after_decode(executor, state, pos); prediction_err != .None {
+			return nil, prediction_err
+		}
 	}
 	mem.copy(raw_data(state.res_hc), tb.res_readback.mapped, hidden*size_of(f32))
 	if state.ple.has_table {
@@ -5531,6 +5543,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	}
 	qwen4_vk_hybrid_wait_pending(executor) or_return
 	if force_sync || (bind.bound && bind.state != state) {
+		qwen4_prediction_interrupt(&executor.expert_predictor)
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
 	}
 	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {

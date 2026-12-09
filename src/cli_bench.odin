@@ -301,6 +301,19 @@ command_bench :: proc(args: []string) {
 		metrics_finish(session, "bench", prompt_tokens, cache_before, cache_at_capture,
 			Benchmark_Rates{pp_rates, tg_rates, ttfts, hit_rates, assignment_rates})
 	}
+	if prediction_stats, _ := os.lookup_env("TERNSHIFT_QWEN4_EXPERT_PREDICTION_STATS", context.temp_allocator);
+	   prediction_stats == "1" {
+		if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
+			session_profile_set(session, false)
+			model.qwen4_expert_prediction_account(&engine.exec)
+			bench_pass(session, prompt, gen_tokens, &chain, chain_out)
+			stats, pending, enabled := model.qwen4_expert_prediction_stats(&engine.exec)
+			fmt.eprintfln(
+				"bench untimed expert prediction: enabled=%v submitted=%d bytes=%d ready_hits=%d unavailable=%d wrong_route=%d interrupted=%d pending=%v",
+				enabled, stats.submitted, stats.bytes, stats.ready_hits, stats.unavailable, stats.wrong_route, stats.interrupted, pending,
+			)
+		}
+	}
 
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
 	tg_mean, tg_sigma := mean_sigma(tg_rates)

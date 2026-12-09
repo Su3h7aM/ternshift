@@ -3914,6 +3914,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil && len(all_logits) < len(tokens)*weights.cfg.vocab_size {
 		return nil, .Invalid_Argument
 	}
+	qwen4_prediction_interrupt(&executor.expert_predictor)
 	if !executor.trunk_enabled {
 		if all_logits != nil {
 			previous_phase := executor.residency_phase
@@ -4074,6 +4075,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	if h_trunk_out != nil && len(h_trunk_out) != hidden && len(h_trunk_out) < count*hidden {
 		return {}, .Invalid_Argument
 	}
+	qwen4_prediction_interrupt(&executor.expert_predictor)
 	if !executor.trunk_enabled {
 		// Without a supported GPU trunk, verify each position through decode.
 		work_scratch := scratch
@@ -4473,6 +4475,7 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
+	qwen4_prediction_interrupt(&executor.expert_predictor)
 	if !executor.trunk_enabled {
 		rec_slot := 0
 		for layer in 0 ..< len(executor.weights.blocks) {

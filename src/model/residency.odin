@@ -996,6 +996,7 @@ residency_admit_decode :: proc(
 	promotion_cap: int,
 	margin: u32,
 	selected: []u32,
+	max_incoming_hits := max(u32),
 ) -> Residency_Access {
 	if step != manager.step {
 		manager.step = step
@@ -1016,13 +1017,14 @@ residency_admit_decode :: proc(
 		}
 		return .Hit
 	}
+	incoming_hits := min(stat.hits, max_incoming_hits)
 	if slab == int(RESIDENCY_UPLOAD_PENDING) ||
 	   manager.total_slabs == 0 || manager.promotions_this_step >= promotion_cap ||
-	   stat.hits < manager.promote_min_hits ||
+	   incoming_hits < manager.promote_min_hits ||
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
 		return .Miss
 	}
-	slab = residency_decode_victim(manager, layer, step, stat.hits, margin, selected)
+	slab = residency_decode_victim(manager, layer, step, incoming_hits, margin, selected)
 	if slab < 0 {
 		return .Miss
 	}

@@ -18,6 +18,8 @@
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
 //     residency shared with the verify graph. An admitted expert stays on the
 //     CPU until its queued slab upload completes.
+//   - `qwen4_expert_prediction.odin`: bounded predictions for the next decode
+//     token, conditioned on an observed route from the preceding layer.
 //
 // Execution profiles
 // `Balanced` (the default) and `Performance` both use every physical CPU core.
