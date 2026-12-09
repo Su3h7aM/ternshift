@@ -213,6 +213,15 @@ QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN :: u32(3)
 // high-hit steady-state slabs cannot ping-pong over a small count difference.
 QWEN4_VK_HYBRID_PROMOTE_HYSTERESIS_RATIO_SHIFT :: u32(2)
 
+// QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT is the device KV cache element width:
+// packed binary16 (`packHalf2x16`/`unpackHalf2x16` in `uint` storage buffers).
+QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT :: size_of(u16)
+
+// QWEN4_VK_HYBRID_QSA_KV_F16_FLAG selects packed binary16 KV storage inside
+// `shaders/qwen4_qsa_batch.comp` via the high bit of `params.operation`,
+// keeping the 68-byte push-constant ABI backward-compatible with F32 callers.
+QWEN4_VK_HYBRID_QSA_KV_F16_FLAG :: u32(1) << 31
+
 // Qwen4_Vk_Hybrid_Error is the closed set of executor failures. `None` means
 // success.
 Qwen4_Vk_Hybrid_Error :: enum {
@@ -557,8 +566,8 @@ Qwen4_Vk_Hybrid_Trunk_Buffers :: struct {
 }
 
 // Qwen4_Vk_Hybrid_Bind_State is the device mirror of one bound `Qwen4_State`:
-// the GDN recurrent matrices and convolution histories, the f32 KV and
-// indexer caches of the full-attention layers, and the PLE convolution
+// the GDN recurrent matrices and convolution histories, the packed f16 KV and
+// f32 indexer caches of the full-attention layers, and the PLE convolution
 // history/weight. Layer slices inside the packed buffers are addressed with
 // alignment-padded strides (`*_stride` fields), and `state`/`max_seq` record
 // which host state the contents were synced from.
@@ -2399,9 +2408,8 @@ qwen4_vk_hybrid_trunk_dense_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
 
 // qwen4_vk_hybrid_state_estimate_bytes reserves the recurrent/KV/PLE state
 // space of a `QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS`-position sequence in the
-// residency layout. The GPU caches are f32 (the QSA/GDN/PLE shaders work in
-// f32, unlike the CPU f16 KV cache), so the estimate is correspondingly
-// wider than `qwen4_kv_ssm_bytes`.
+// residency layout. The device KV caches store packed f16 pairs (matching the
+// CPU f16 KV cache), while GDN, indexer and PLE histories stay f32.
 @(private)
 qwen4_vk_hybrid_state_estimate_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
 	cfg := &weights.cfg
@@ -2431,8 +2439,9 @@ qwen4_vk_hybrid_state_estimate_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
 	state_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size +
 		(cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
 	total := u64(recurrent_layers)*u64(state_elems)*size_of(f32)
-	attn_elems := 2*slots*kv_dim + slots*idx_dim + pools*idx_dim
-	total = saturating_add(total, u64(attention_layers)*u64(attn_elems)*size_of(f32))
+	kv_bytes := u64(2*slots*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+	idx_bytes := u64(slots*idx_dim + pools*idx_dim)*size_of(f32)
+	total = saturating_add(total, u64(attention_layers)*(kv_bytes + idx_bytes))
 	if ple_layers > 0 {
 		history := (cfg.ple.conv_kernel-1)*cfg.ple.ngram_size
 		ple_elems := cfg.hc_count*cfg.embedding_length*(history+cfg.ple.conv_kernel)
@@ -4365,10 +4374,11 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 				len(attn.idx_raw) < max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
 				return .Unsupported_Weights
 			}
-			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.k_cache, u64(slot)*bind.k_stride, attn.k[:max_seq*kv_dim]); err != .None {
+			k_bytes := u64(max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+			if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.k_cache, u64(slot)*bind.k_stride, slice.to_bytes(attn.k[:max_seq*kv_dim]), k_bytes); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.v_cache, u64(slot)*bind.k_stride, attn.v[:max_seq*kv_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.v_cache, u64(slot)*bind.k_stride, slice.to_bytes(attn.v[:max_seq*kv_dim]), k_bytes); err != .None {
 				return err
 			}
 			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim]); err != .None {
@@ -4466,7 +4476,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	}
 	conv_layer := u64(conv_elems)*size_of(f32)
 	bind.conv_stride = qwen4_vk_hybrid_align_up(conv_layer, alignment)
-	k_layer := u64(state.max_seq*kv_dim)*size_of(f32)
+	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	bind.k_stride = qwen4_vk_hybrid_align_up(k_layer, alignment)
 	idx_raw_layer := u64(state.max_seq*idx_dim)*size_of(f32)
 	bind.idx_raw_stride = qwen4_vk_hybrid_align_up(idx_raw_layer, alignment)
@@ -4886,7 +4896,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	}
 	pipeline := &executor.pipelines.qsa
 	for operation in 0 ..< 5 {
-		params.operation = u32(operation)
+		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
