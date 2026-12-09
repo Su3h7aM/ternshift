@@ -698,7 +698,7 @@ session_profile_name :: proc(session: ^Session) -> string {
 // session_prefill_chunk is the caller's batch size. Vulkan executors may split
 // the batch further according to the model work and device grid limits.
 session_prefill_chunk :: proc(session: ^Session) -> int {
-	if session_on_gpu(session) && session.gpu_submit_tokens > 0 {
+	if _, lfm3_vk := session.engine.(^Lfm3_Vk_Engine); lfm3_vk && session.gpu_submit_tokens > 0 {
 		return min(session.gpu_submit_tokens, PREFILL_CHUNK)
 	}
 	return PREFILL_CHUNK
@@ -771,7 +771,6 @@ session_forward_tokens :: proc(
 				tokens,
 				start_pos,
 				compute_logits = compute_last_logits,
-				max_chunk_tokens = session_prefill_chunk(session),
 			)
 			qwen4_vk_check(err, "prefill")
 			return logits
