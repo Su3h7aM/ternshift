@@ -327,8 +327,17 @@ command_run :: proc(args: []string) {
 	append(&history, ..prompt_ids)
 
 	// Greedy LFM3 Vulkan decode reduces the logits on the device and skips the
-	// full-vocab readback; `pending` carries the token it already chose.
+	// full-vocab readback; `pending` carries the token it already chose. Without
+	// --profile-vk it also chains several steps per submission, which pays the
+	// host fence gap once per chunk; `queue` holds the chunk's unread tokens.
 	device_greedy := greedy_on_device(session, params)
+	chain: Greedy_Chain
+	if device_greedy && !profile {
+		greedy_chain_open(&chain, session)
+	}
+	defer greedy_chain_close(&chain, session)
+	queue: [model.LFM3_VK_CHAIN_MAX_STEPS]i32
+	queue_len, queue_head := 0, 0
 	pending: i32 = -1
 	generated := 0
 	ttft_seconds := 0.0
@@ -359,7 +368,17 @@ command_run :: proc(args: []string) {
 		if position >= session.ctx || generated >= max_tokens {
 			break
 		}
-		if device_greedy {
+		if chain.ready {
+			// The queued tokens are the chain's own continuation of `next`, so
+			// a token is only computed when the queue is drained.
+			if queue_head >= queue_len {
+				steps := min(chain.steps, max_tokens - generated, session.ctx - position)
+				queue_len = greedy_chain_run(&chain, session, next, position, queue[:steps])
+				queue_head = 0
+			}
+			pending = queue[queue_head]
+			queue_head += 1
+		} else if device_greedy {
 			pending = session_greedy_token(session, next, position)
 		} else {
 			logits = session_forward_token(session, next, position)
@@ -405,6 +424,66 @@ greedy_decode_params :: proc(params: model.Sampler_Params) -> bool {
 greedy_on_device :: proc(session: ^Session, params: model.Sampler_Params) -> bool {
 	_, on_gpu := session.engine.(^Lfm3_Vk_Engine)
 	return on_gpu && greedy_decode_params(params)
+}
+
+// Greedy_Chain is the multi-step greedy decode of an LFM3 Vulkan session: the
+// device objects of `model.LFM3_Vk_Chain` plus the chain depth the session's
+// execution profile allows per submission. A chain that failed to open stays
+// not ready and the caller keeps the step-by-step path.
+Greedy_Chain :: struct {
+	chain: model.LFM3_Vk_Chain,
+	steps: int,
+	ready: bool,
+}
+
+// greedy_chain_open builds the chain on an LFM3 Vulkan session. Any other
+// engine, or a chain that cannot be built (a missing shader, say), leaves it
+// not ready, which only costs the step path's host gap.
+@(private)
+greedy_chain_open :: proc(chain: ^Greedy_Chain, session: ^Session) {
+	chain^ = {}
+	engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+	if !on_gpu {
+		return
+	}
+	if err := model.lfm3_vk_chain_init(&engine.exec, &chain.chain); err != .None {
+		fmt.eprintfln("note: greedy chain unavailable (%s); decoding one step per submission", model.lfm3_vk_error_string(err))
+		return
+	}
+	chain.steps = model.lfm3_vk_chain_steps(session.exec_profile)
+	chain.ready = true
+}
+
+// greedy_chain_close releases the chain's device objects; a chain that never
+// opened closes as a no-op.
+@(private)
+greedy_chain_close :: proc(chain: ^Greedy_Chain, session: ^Session) {
+	if engine, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
+		model.lfm3_vk_chain_destroy(&engine.exec, &chain.chain)
+	}
+	chain^ = {}
+}
+
+// greedy_chain_run greedily decodes `len(out)` tokens after `token` at
+// `position`, in submissions of at most `chain.steps` decode steps, and returns
+// how many it produced. The token at out[i] is the argmax after the forward at
+// position + i, the same stream `session_greedy_token` would produce.
+@(private)
+greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, position: int, out: []i32) -> int {
+	engine := session.engine.(^Lfm3_Vk_Engine)
+	generated, err := model.lfm3_vk_forward_greedy_chain(
+		&engine.exec,
+		&chain.chain,
+		token,
+		position,
+		out,
+		max_steps = chain.steps,
+	)
+	vk_check(err, "chained decode")
+	if generated != len(out) {
+		fail(fmt.tprintf("chained decode produced %d of %d tokens", generated, len(out)))
+	}
+	return generated
 }
 
 // prefill_tokens feeds `tokens` through the model in batches of at most the

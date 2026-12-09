@@ -23,3 +23,14 @@ greedy_decode_params_rejects_sampling_and_penalty :: proc(t: ^testing.T) {
 	params.repeat_penalty = 1.1
 	testing.expect(t, !greedy_decode_params(params), "a repeat penalty rewrites logits on the host")
 }
+
+@(test)
+greedy_chain_stays_off_without_lfm3_vk_engine :: proc(t: ^testing.T) {
+	session := Session{exec_profile = .Performance}
+	chain: Greedy_Chain
+	greedy_chain_open(&chain, &session)
+	testing.expect(t, !chain.ready, "a session without the LFM3 Vulkan engine keeps the step path")
+	testing.expect_value(t, chain.steps, 0)
+	greedy_chain_close(&chain, &session)
+	greedy_chain_close(&chain, &session)
+}

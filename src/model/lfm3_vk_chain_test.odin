@@ -298,3 +298,63 @@ test_lfm3_vk_chain_bench :: proc(t: ^testing.T) {
 	testing.expectf(t, mismatches == 0, "128-token chain diverged at %d positions", mismatches)
 	testing.expectf(t, chain_rate > 90.0, "chained tg128 %.2f tok/s", chain_rate)
 }
+
+// test_lfm3_vk_chain_balanced_depth_parity decodes the same 8 tokens with the
+// Balanced chain depth (four chunks of two steps, each handing its last argmax
+// to the next chunk through the host) and with one 8-step chunk, and demands
+// the same stream.
+@(test)
+test_lfm3_vk_chain_balanced_depth_parity :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	chain: LFM3_Vk_Chain
+	if !chain_test_init(t, &ex, &chain) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	defer lfm3_vk_chain_destroy(&ex, &chain)
+
+	STEPS :: 8
+	seed := i32(CHAIN_PROMPT_TOKENS[0])
+	streams: [2][STEPS]i32
+	depths := [2]int{lfm3_vk_chain_steps(.Balanced), LFM3_VK_CHAIN_MAX_STEPS}
+	for depth, run in depths {
+		if err := lfm3_vk_reset(&ex); err != .None {
+			testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+			return
+		}
+		generated, err := lfm3_vk_forward_greedy_chain(&ex, &chain, seed, 0, streams[run][:], max_steps = depth)
+		testing.expectf(t, err == .None, "chain depth %d: %s", depth, lfm3_vk_error_string(err))
+		testing.expectf(t, generated == STEPS, "chain depth %d generated %d of %d", depth, generated, STEPS)
+		if err != .None || generated != STEPS {
+			return
+		}
+	}
+	testing.expectf(t, streams[0] == streams[1], "depth %d %v vs depth %d %v", depths[0], streams[0], depths[1], streams[1])
+}
+
+// test_lfm3_vk_chain_steps_by_profile pins the per-profile chain depth: a
+// Balanced submission stays short, Performance takes the deepest chain, and
+// neither exceeds what the token sink and the recorder plan for.
+@(test)
+test_lfm3_vk_chain_steps_by_profile :: proc(t: ^testing.T) {
+	balanced := lfm3_vk_chain_steps(.Balanced)
+	performance := lfm3_vk_chain_steps(.Performance)
+	testing.expect_value(t, balanced, LFM3_VK_CHAIN_BALANCED_STEPS)
+	testing.expect_value(t, performance, LFM3_VK_CHAIN_MAX_STEPS)
+	testing.expect(t, balanced >= 1 && balanced <= 2, "a balanced chain keeps submissions short")
+	testing.expect(t, balanced < performance)
+}
+
+// test_lfm3_vk_chain_forward_rejects_unready checks the argument guards that
+// run before any device work, so it needs no GPU.
+@(test)
+test_lfm3_vk_chain_forward_rejects_unready :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	chain: LFM3_Vk_Chain
+	out: [4]i32
+	generated, err := lfm3_vk_forward_greedy_chain(&ex, &chain, 0, 0, out[:])
+	testing.expect_value(t, err, LFM3_Vk_Error.Invalid_Argument)
+	testing.expect_value(t, generated, 0)
+	_, nil_err := lfm3_vk_forward_greedy_chain(nil, &chain, 0, 0, out[:])
+	testing.expect_value(t, nil_err, LFM3_Vk_Error.Invalid_Argument)
+}

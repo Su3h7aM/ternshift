@@ -2545,34 +2545,20 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	vk.cmd_dispatch(command, u32(ex.argmax_groups))
 }
 
-// lfm3_vk_record records the whole forward pass of one batch into `command`.
+// lfm3_vk_record_trunk records every layer of one batch, from the first
+// layer's attention norm to the last layer's fused residual tail, with the
+// barrier that publishes the tail's writes. The embedding output must already
+// be published.
 //
-// `compute_last_logits` runs the final norm and the tied LM head for the last
-// token row; `run_argmax` additionally reduces those logits on the device so the
-// caller only downloads the argmax candidates.
+// Each barrier orders a true read-after-write: the decode trunk is one strict
+// chain (h -> mixer -> m -> mid norm -> h2 -> FFN -> m2 -> tail norm -> h), and
+// the independent dispatches (q / k / v / gate, and gate / up on the batched
+// path) already share a single barrier. `lfm3_vk_record` and the greedy chain
+// both record through here, so their dispatch streams cannot drift apart.
 @(private)
-lfm3_vk_record :: proc(
-	ex: ^LFM3_Vk_Executor,
-	command: ^vk.Command,
-	tokens: int,
-	pos: int,
-	compute_last_logits: bool,
-	run_argmax: bool = false,
-	score_rows: int = 0,
-) {
+lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, pos: int) {
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
-
-	if ex.profile.enabled {
-		ex.profile.slots_used = 0
-		ex.profile.open = false
-		vk.cmd_reset_timestamps(command, &ex.profile.queries)
-	}
-
-	lfm3_vk_profile_begin(ex, command, .Embed)
-	lfm3_vk_dispatch_embed(ex, command, tokens)
-	lfm3_vk_profile_end(ex, command)
-	vk.cmd_barrier_compute(command)
 
 	for layer_index in 0 ..< cfg.block_count {
 		layer := &ex.layers[layer_index]
@@ -2689,6 +2675,71 @@ lfm3_vk_record :: proc(
 		vk.cmd_barrier_compute(command)
 	}
 
+}
+
+// lfm3_vk_record_head records the final RMSNorm of the bound hidden row and
+// the tied LM head into the device logits. The fused kernel folds the norm
+// into the head's prologue, so the single-token decode tail is one dispatch
+// with no barrier between norm and head.
+@(private)
+lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens: int) {
+	if tokens == 1 && ex.has_fused_lm_head {
+		lfm3_vk_profile_begin(ex, command, .Lm_Head)
+		lfm3_vk_dispatch_lmhead_fused(ex, command)
+		lfm3_vk_profile_end(ex, command)
+	} else {
+		lfm3_vk_profile_begin(ex, command, .Norm)
+		lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_profile_begin(ex, command, .Lm_Head)
+		kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
+		ensure(supported, "LM head dtype has no LFM3 kernel")
+		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
+		params, groups := lfm3_vk_gemv_plan(
+			ex.token_embd.rows,
+			ex.token_embd.cols,
+			LFM3_VK_GEMV_ROWS_PER_LANE,
+		)
+		vk.cmd_bind_pipeline(command, pipeline)
+		lfm3_vk_bind_set(command, ex.ds_lm_head)
+		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+		lfm3_vk_dispatch_gemv(ex, command, groups)
+		lfm3_vk_profile_end(ex, command)
+	}
+}
+
+// lfm3_vk_record records the whole forward pass of one batch into `command`.
+//
+// `compute_last_logits` runs the final norm and the tied LM head for the last
+// token row; `run_argmax` additionally reduces those logits on the device so the
+// caller only downloads the argmax candidates.
+@(private)
+lfm3_vk_record :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	tokens: int,
+	pos: int,
+	compute_last_logits: bool,
+	run_argmax: bool = false,
+	score_rows: int = 0,
+) {
+	cfg := &ex.cfg
+
+	if ex.profile.enabled {
+		ex.profile.slots_used = 0
+		ex.profile.open = false
+		vk.cmd_reset_timestamps(command, &ex.profile.queries)
+	}
+
+	lfm3_vk_profile_begin(ex, command, .Embed)
+	lfm3_vk_dispatch_embed(ex, command, tokens)
+	lfm3_vk_profile_end(ex, command)
+	vk.cmd_barrier_compute(command)
+
+	lfm3_vk_record_trunk(ex, command, tokens, pos)
+
 	if score_rows > 0 {
 		// All-rows scoring: norm the whole batch, then project every row.
 		lfm3_vk_profile_begin(ex, command, .Norm)
@@ -2732,34 +2783,7 @@ lfm3_vk_record :: proc(
 		return
 	}
 
-	// Final RMSNorm of the last token row, then the tied LM head. The fused
-	// kernel folds the norm into the head's prologue, so the single-token decode
-	// tail is one dispatch with no barrier between norm and head.
-	if tokens == 1 && ex.has_fused_lm_head {
-		lfm3_vk_profile_begin(ex, command, .Lm_Head)
-		lfm3_vk_dispatch_lmhead_fused(ex, command)
-		lfm3_vk_profile_end(ex, command)
-	} else {
-		lfm3_vk_profile_begin(ex, command, .Norm)
-		lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
-		lfm3_vk_profile_end(ex, command)
-		vk.cmd_barrier_compute(command)
-
-		lfm3_vk_profile_begin(ex, command, .Lm_Head)
-		kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
-		ensure(supported, "LM head dtype has no LFM3 kernel")
-		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-		params, groups := lfm3_vk_gemv_plan(
-			ex.token_embd.rows,
-			ex.token_embd.cols,
-			LFM3_VK_GEMV_ROWS_PER_LANE,
-		)
-		vk.cmd_bind_pipeline(command, pipeline)
-		lfm3_vk_bind_set(command, ex.ds_lm_head)
-		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-		lfm3_vk_dispatch_gemv(ex, command, groups)
-		lfm3_vk_profile_end(ex, command)
-	}
+	lfm3_vk_record_head(ex, command, tokens)
 
 	if run_argmax {
 		vk.cmd_barrier_compute(command)

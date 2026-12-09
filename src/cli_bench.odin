@@ -214,12 +214,21 @@ command_bench :: proc(args: []string) {
 	ttfts := make([]f64, reps)
 	defer delete(ttfts)
 
+	// The timed decode chains several greedy steps per submission on the LFM3
+	// Vulkan engine, at the depth the execution profile allows; `run` decodes
+	// the same way, so tg matches what a user sees.
+	chain: Greedy_Chain
+	greedy_chain_open(&chain, session)
+	defer greedy_chain_close(&chain, session)
+	chain_out := make([]i32, gen_tokens)
+	defer delete(chain_out)
+
 	// Timestamps drain the queue, so the timed reps run with them off. The GPU
 	// profile comes from one extra pass after the reps.
 	session_profile_set(session, false)
-	bench_pass(session, prompt, gen_tokens)
+	bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 	for rep in 0 ..< reps {
-		pp_seconds, ttft_seconds, tg_seconds := bench_pass(session, prompt, gen_tokens)
+		pp_seconds, ttft_seconds, tg_seconds := bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
@@ -235,8 +244,9 @@ command_bench :: proc(args: []string) {
 		)
 	}
 	if profile && session_device_name(session) == "vk" {
+		// The per-op profile comes from the step path, which records timestamps.
 		session_profile_set(session, true)
-		bench_pass(session, prompt, gen_tokens)
+		bench_pass(session, prompt, gen_tokens, nil, nil)
 		session_profile_set(session, false)
 		session_print_profile(session)
 	}
@@ -245,10 +255,11 @@ command_bench :: proc(args: []string) {
 	tg_mean, tg_sigma := mean_sigma(tg_rates)
 	ttft_mean, _ := mean_sigma(ttfts)
 	fmt.eprintfln(
-		"bench: %s, device %s, profile %s, %d threads, %d reps, Peak RSS %.0f MiB",
+		"bench: %s, device %s, profile %s, decode chain %d, %d threads, %d reps, Peak RSS %.0f MiB",
 		file_stem(path),
 		session_device_name(session),
 		session_profile_name(session),
+		chain.ready ? chain.steps : 1,
 		session.cpu_threads,
 		reps,
 		peak_rss_mib(),
@@ -275,11 +286,16 @@ command_bench :: proc(args: []string) {
 // It returns three wall-clock spans in seconds: the prompt batch alone, the time
 // to first token (the prompt batch plus selecting the first output token from its
 // logits), and the generation steps alone.
+//
+// A ready `chain` runs the generation as chained submissions into `chain_out`
+// (len gen_tokens); a nil or unready chain takes one submission per step.
 @(private)
 bench_pass :: proc(
 	session: ^Session,
 	prompt: []i32,
 	gen_tokens: int,
+	chain: ^Greedy_Chain,
+	chain_out: []i32,
 ) -> (pp_seconds, ttft_seconds, tg_seconds: f64) {
 	session_reset(session)
 
@@ -300,8 +316,12 @@ bench_pass :: proc(
 
 	session_reset(session)
 	tg_started := time.tick_now()
-	for position = 0; position < gen_tokens; position += 1 {
-		token = session_greedy_token(session, token, position)
+	if chain != nil && chain.ready && gen_tokens > 0 {
+		greedy_chain_run(chain, session, token, 0, chain_out[:gen_tokens])
+	} else {
+		for position = 0; position < gen_tokens; position += 1 {
+			token = session_greedy_token(session, token, position)
+		}
 	}
 	tg_seconds = seconds_since(tg_started)
 	return pp_seconds, ttft_seconds, tg_seconds
