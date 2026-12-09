@@ -36,7 +36,7 @@ HOME = Path.home()
 MIB = 1024**2
 STOP_PATTERN = re.compile(
     r"ring\b.*\btimeout|SMU|failed ret is 65535|fence wait.*exceeded 2 s"
-    r"|VK_ERROR_DEVICE_LOST|GPU reset begin|Fence fallback timer expired",
+    r"|VK_ERROR_DEVICE_LOST|GPU STOP[^\n]*|GPU reset begin|Fence fallback timer expired",
     re.IGNORECASE,
 )
 WAIT_CHANNEL = re.compile(r"dma_fence|drm_syncobj.*wait|(?:amdgpu|kfd).*fence")
@@ -1024,7 +1024,7 @@ def battery(args, directory):
         unavailable["strata-qwen4"] = "set STRATA_COMMAND after preparing the gfx803 Qwen4 pack and launcher"
     if args.execute:
         (directory / "unavailable.json").write_text(json.dumps(unavailable, indent=2) + "\n")
-    strata_greedy = ["--spec", "0", "--suffix-draft", "0", "--temperature", "0", "--top-k", "1", "--top-p", "1"]
+    strata_greedy = ["--spec", "2", "--suffix-draft", "0", "--temperature", "0", "--top-k", "1", "--top-p", "1"]
     for model_name, model in (("lfm3", args.lfm), ("qwen4", args.qwen)):
         model_path = str(model)
         modes = ("exact",) if model_name == "lfm3" else ("exact", "fast")
