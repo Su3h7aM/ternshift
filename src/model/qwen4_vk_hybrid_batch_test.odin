@@ -1438,3 +1438,49 @@ test_qwen4_vk_hybrid_batch_prefill_hysteresis_fills_cold_slabs_and_protects_same
 	testing.expect_value(t, manager.promotions, u64(2))
 	testing.expect_value(t, manager.evictions, u64(0))
 }
+
+@(test)
+test_qwen4_vk_hybrid_batch_res_read_plan_prefill_and_verify :: proc(t: ^testing.T) {
+	hidden := 4 * 2048
+	off_p, bytes_p, rows_p := qwen4_vk_hybrid_batch_res_read_plan(.Prefill, 512, hidden)
+	testing.expect_value(t, off_p, u64(511*hidden)*size_of(f32))
+	testing.expect_value(t, bytes_p, u64(hidden)*size_of(f32))
+	testing.expect_value(t, rows_p, 1)
+
+	off_p1, bytes_p1, rows_p1 := qwen4_vk_hybrid_batch_res_read_plan(.Prefill, 1, hidden)
+	testing.expect_value(t, off_p1, u64(0))
+	testing.expect_value(t, bytes_p1, u64(hidden)*size_of(f32))
+	testing.expect_value(t, rows_p1, 1)
+
+	off_v, bytes_v, rows_v := qwen4_vk_hybrid_batch_res_read_plan(.Verify, 4, hidden)
+	testing.expect_value(t, off_v, u64(0))
+	testing.expect_value(t, bytes_v, u64(4*hidden)*size_of(f32))
+	testing.expect_value(t, rows_v, 4)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_qsa_interleaved_and_idx_copy :: proc(t: ^testing.T) {
+	for op in u32(0) ..< 5 {
+		flags := qwen4_vk_hybrid_batch_qsa_operation_flags(op)
+		testing.expect_value(t, flags & 0x3fffffff, op)
+		testing.expect(t, (flags & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG) != 0, "f16 KV flag must be set")
+		testing.expect(t, (flags & QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG) != 0, "interleaved Q|gate flag must be set")
+	}
+	stride := u64(1 << 20)
+	dst_offset, copy_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(3, stride, 64, 512, 128)
+	testing.expect_value(t, dst_offset, u64(3)*stride + u64(64*128)*size_of(f32))
+	testing.expect_value(t, copy_bytes, u64(512*128)*size_of(f32))
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_hc_norm_dispatch_uses_dual_token_axis :: proc(t: ^testing.T) {
+	op, gx, gy := qwen4_vk_hybrid_batch_hc_norm_dispatch(4, 512)
+	testing.expect_value(t, op, u32(6))
+	testing.expect_value(t, gx, u32(4))
+	testing.expect_value(t, gy, u32(512))
+
+	op1, gx1, gy1 := qwen4_vk_hybrid_batch_hc_norm_dispatch(4, 1)
+	testing.expect_value(t, op1, u32(6))
+	testing.expect_value(t, gx1, u32(4))
+	testing.expect_value(t, gy1, u32(1))
+}

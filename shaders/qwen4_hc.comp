@@ -6,10 +6,12 @@
 // 1 (down/inject projection), 2 (up projection and stream mix), 3 (residual
 // injection), 4 (expand a width vector into identical stream copies), 5
 // (operation 2 over a whole token-major buffer, one token per workgroup row),
-// or 6 (dual stream RMSNorm with one Wave64 workgroup per stream).
-// Operation 6 reads residuals at binding 0, uses scaled weights at binding 1
-// and unscaled weights at binding 2, and writes scaled and unscaled results
-// to bindings 4 and 5 respectively. Each buffer has streams * width floats.
+// or 6 (dual stream RMSNorm with one Wave64 workgroup per stream and token on
+// gl_WorkGroupID.y; gl_WorkGroupID.y == 0 matches single-token decode).
+// Operation 6 reads token-major residuals at binding 0, uses single-token
+// scaled weights at binding 1 and unscaled weights at binding 2, and writes
+// token-major scaled and unscaled results to bindings 4 and 5 respectively.
+// Each token slice has streams * width floats.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer Residual {
@@ -74,19 +76,22 @@ void main() {
 		if (stream >= params.streams) {
 			return;
 		}
-		uint base = stream * params.width;
+		uint token = dual_rmsnorm ? gl_WorkGroupID.y : 0u;
+		uint weight_base = stream * params.width;
+		uint data_base = token * flat_width + weight_base;
 		float square_sum = 0.0;
 		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
-			float value = residual.values[base + channel];
+			float value = residual.values[data_base + channel];
 			square_sum = fma(value, value, square_sum);
 		}
 		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.width) + params.eps);
 		for (uint channel = gl_SubgroupInvocationID; channel < params.width; channel += 64u) {
-			uint index = base + channel;
-			float normalized = residual.values[index] * inv_rms;
-			normed.values[index] = normalized * norm_weight.values[index];
+			uint data_index = data_base + channel;
+			uint weight_index = weight_base + channel;
+			float normalized = residual.values[data_index] * inv_rms;
+			normed.values[data_index] = normalized * norm_weight.values[weight_index];
 			if (dual_rmsnorm) {
-				projection.values[index] = normalized * down_inject.values[index];
+				projection.values[data_index] = normalized * down_inject.values[weight_index];
 			}
 		}
 		return;
