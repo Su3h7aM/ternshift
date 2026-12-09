@@ -941,55 +941,26 @@ qwen4_block_tensor :: proc(
 	return view, .None
 }
 
-// qwen4_require_view maps a tensor by name and rejects anything the model cannot
-// use: an unsupported dtype, a rank outside `1..=3`, a zero extent, a row that
-// is not a whole number of quantized blocks, an unmapped payload, or a byte size
-// that disagrees with the dtype's block layout.
+// qwen4_require_view maps a tensor by name through the shared checked builder
+// (rank `1..=QWEN4_MAX_TENSOR_DIMS`).
 @(private)
 qwen4_require_view :: proc(file: ^gguf.File, name: string) -> (Tensor_View, Qwen4_Error) {
 	info, found := gguf.find_tensor(file, name)
 	if !found {
 		return {}, .Missing_Tensor
 	}
-	dtype, supported := dtype_from_ggml(info.type)
-	if !supported {
+	view, view_err := tensor_view_build(file, info, QWEN4_MAX_TENSOR_DIMS)
+	switch view_err {
+	case .None:
+		return view, .None
+	case .Invalid_Type:
 		return {}, .Invalid_Tensor_Type
-	}
-	dims := gguf.tensor_dims(info)
-	if len(dims) == 0 || len(dims) > QWEN4_MAX_TENSOR_DIMS {
+	case .Invalid_Shape:
 		return {}, .Invalid_Tensor_Shape
-	}
-	if dims[0] == 0 || dims[0] > u64(max(int)) {
-		return {}, .Invalid_Tensor_Shape
-	}
-	cols := int(dims[0])
-	rows := 1
-	for dim in dims[1:] {
-		if dim == 0 || dim > u64(max(int)) || rows > max(int) / int(dim) {
-			return {}, .Invalid_Tensor_Shape
-		}
-		rows *= int(dim)
-	}
-	if cols % tensor.dtype_block_elements(dtype) != 0 {
-		return {}, .Invalid_Tensor_Shape
-	}
-	if rows > max(int) / cols {
-		return {}, .Invalid_Tensor_Shape
-	}
-	data, mapped := gguf.tensor_bytes(file, info)
-	if !mapped {
+	case .Unmapped:
 		return {}, .Unmapped_Tensor
 	}
-	if len(data) != tensor.dtype_byte_size(dtype, rows * cols) {
-		return {}, .Invalid_Tensor_Shape
-	}
-	return Tensor_View {
-		info = info,
-		data = data,
-		dtype = dtype,
-		rows = rows,
-		cols = cols,
-	}, .None
+	return {}, .Invalid_Tensor_Shape
 }
 
 // qwen4_expect_dtype reports whether the view's dtype belongs to the family the
