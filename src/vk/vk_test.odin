@@ -741,3 +741,117 @@ readback_buffer_is_mapped_and_round_trips :: proc(t: ^testing.T) {
 	testing.expect_value(t, download_bytes(&ctx, &buffer, slice.to_bytes(out[:])), Vk_Error.None)
 	testing.expect_value(t, out, payload)
 }
+
+@(test)
+gemv_plan_rounds_up_and_checks_limits :: proc(t: ^testing.T) {
+	limits := [3]u32{65535, 65535, 65535}
+	plan, err := gemv_plan_make(100, 8, 3, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.None)
+	testing.expect_value(t, plan.groups, [3]u32{13, 3, 1})
+
+	plan, err = gemv_plan_make(128, 8, 1, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.None)
+	testing.expect_value(t, plan.groups[0], u32(16))
+
+	_, err = gemv_plan_make(0, 8, 1, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.Invalid_Shape)
+	_, err = gemv_plan_make(8, 0, 1, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.Invalid_Shape)
+	_, err = gemv_plan_make(8, 8, 0, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.Invalid_Shape)
+
+	_, err = gemv_plan_make(65536, 1, 1, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.Grid_Exceeds_Limit)
+	_, err = gemv_plan_make(8, 1, 65536, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.Grid_Exceeds_Limit)
+	_, err = gemv_plan_make(max(u32), 1, 1, limits)
+	testing.expect_value(t, err, Gemv_Plan_Error.Grid_Exceeds_Limit)
+	plan, err = gemv_plan_make(max(u32), 2, 1, {max(u32), 1, 1})
+	testing.expect_value(t, err, Gemv_Plan_Error.None)
+	testing.expect_value(t, plan.groups[0], u32(1 << 31))
+}
+
+@(test)
+buffer_range_resolution_is_validated :: proc(t: ^testing.T) {
+	buffer := Buffer {
+		handle = 1,
+		size   = 1024,
+	}
+	size, err := resolve_buffer_range({buffer = &buffer}, 0)
+	testing.expect_value(t, err, Vk_Error.None)
+	testing.expect_value(t, size, u64(1024))
+
+	size, err = resolve_buffer_range({buffer = &buffer, offset = 256}, 4096)
+	testing.expect_value(t, err, Vk_Error.None)
+	testing.expect_value(t, size, u64(768))
+
+	size, err = resolve_buffer_range({buffer = &buffer, offset = 256, size = 128}, 128)
+	testing.expect_value(t, err, Vk_Error.None)
+	testing.expect_value(t, size, u64(128))
+
+	_, err = resolve_buffer_range({buffer = &buffer}, 512)
+	testing.expect_value(t, err, Vk_Error.Buffer_Too_Small)
+	_, err = resolve_buffer_range({buffer = &buffer, offset = 1024}, 0)
+	testing.expect_value(t, err, Vk_Error.Buffer_Too_Small)
+	_, err = resolve_buffer_range({buffer = &buffer, offset = 512, size = 1024}, 0)
+	testing.expect_value(t, err, Vk_Error.Buffer_Too_Small)
+	_, err = resolve_buffer_range({buffer = nil}, 0)
+	testing.expect_value(t, err, Vk_Error.Invalid_Buffer_Size)
+}
+
+@(test)
+descriptor_arena_binds_and_resets_on_gpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	shader, shader_err := load_shader("lfm3_vec_add.spv")
+	if shader_err != .None {
+		fmt.printfln("skipping GPU test: %s; run `mise run shaders` first", vk_error_string(shader_err))
+		return
+	}
+	defer destroy_shader(&shader)
+	pipeline, pipeline_err := create_compute_pipeline(&ctx, shader.words, 3, 4)
+	if !testing.expect_value(t, pipeline_err, Vk_Error.None) {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &pipeline)
+
+	arena, arena_err := descriptor_arena_create(&ctx, 2, 6)
+	if !testing.expect_value(t, arena_err, Vk_Error.None) {
+		return
+	}
+	defer descriptor_arena_destroy(&ctx, &arena)
+
+	buffers: [3]Buffer
+	pointers: [3]^Buffer
+	for &buffer, index in buffers {
+		err: Vk_Error
+		buffer, err = create_buffer(&ctx, 256, .Device_Local)
+		if !testing.expect_value(t, err, Vk_Error.None) {
+			return
+		}
+		pointers[index] = &buffer
+	}
+	defer for &buffer in buffers {
+		destroy_buffer(&ctx, &buffer)
+	}
+
+	_, bind_err := descriptor_arena_bind(&ctx, &arena, &pipeline, pointers[:2])
+	testing.expect_value(t, bind_err, Vk_Error.Invalid_Binding_Count)
+
+	for _ in 0 ..< 2 {
+		_, bind_err = descriptor_arena_bind(&ctx, &arena, &pipeline, pointers[:])
+		testing.expect_value(t, bind_err, Vk_Error.None)
+	}
+	_, bind_err = descriptor_arena_bind(&ctx, &arena, &pipeline, pointers[:])
+	testing.expect_value(t, bind_err, Vk_Error.Descriptor_Set_Allocate_Failed)
+
+	testing.expect_value(t, descriptor_arena_reset(&ctx, &arena), Vk_Error.None)
+	testing.expect_value(t, arena.sets_used, u32(0))
+	_, bind_err = descriptor_arena_bind(&ctx, &arena, &pipeline, pointers[:])
+	testing.expect_value(t, bind_err, Vk_Error.None)
+}

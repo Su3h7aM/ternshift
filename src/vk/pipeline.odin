@@ -1,6 +1,5 @@
 package vk
 
-import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -75,7 +74,6 @@ load_shader :: proc(name: string, allocator := context.allocator) -> (shader: Sh
 	}
 	bytes, read_err := os.read_entire_file(full_path, allocator)
 	if read_err != nil {
-		fmt.printf("shader not found: %s\n", full_path)
 		return {}, .Shader_Not_Found
 	}
 	if len(bytes) == 0 {
@@ -245,26 +243,62 @@ allocate_descriptor_set :: proc(
 	return set, .None
 }
 
-// Points binding `i` at `buffers[i]` as a whole-buffer storage buffer.
-update_descriptor_buffers :: proc(
+// A byte window of a buffer bound as one storage-buffer descriptor.
+// `size` of zero means "from `offset` to the end of the buffer".
+Buffer_Range :: struct {
+	buffer: ^Buffer,
+	offset: u64,
+	size:   u64,
+}
+
+// Resolves `range` to a concrete byte size and checks it against the buffer and
+// `max_storage_buffer_range`. Returns `Buffer_Too_Small` when the window leaves
+// the buffer or exceeds the device limit.
+resolve_buffer_range :: proc(range: Buffer_Range, max_storage_buffer_range: u32) -> (size: u64, err: Vk_Error) {
+	if range.buffer == nil || range.buffer.handle == 0 {
+		return 0, .Invalid_Buffer_Size
+	}
+	if range.offset >= range.buffer.size {
+		return 0, .Buffer_Too_Small
+	}
+	size = range.size
+	if size == 0 {
+		size = range.buffer.size - range.offset
+	}
+	if size > range.buffer.size - range.offset {
+		return 0, .Buffer_Too_Small
+	}
+	if max_storage_buffer_range != 0 && size > u64(max_storage_buffer_range) {
+		return 0, .Buffer_Too_Small
+	}
+	return size, .None
+}
+
+// Points binding `i` at `ranges[i]` as a storage buffer. Every range is
+// validated before any descriptor is written.
+update_descriptor_ranges :: proc(
 	ctx: ^Compute_Context,
 	set: vulkan.DescriptorSet,
-	buffers: []^Buffer,
+	ranges: []Buffer_Range,
 ) -> Vk_Error {
-	if len(buffers) == 0 {
+	if len(ranges) == 0 {
 		return .None
 	}
-	if len(buffers) > MAX_PIPELINE_BINDINGS {
+	if len(ranges) > MAX_PIPELINE_BINDINGS {
 		return .Invalid_Binding_Count
 	}
 
 	infos: [MAX_PIPELINE_BINDINGS]vulkan.DescriptorBufferInfo
 	writes: [MAX_PIPELINE_BINDINGS]vulkan.WriteDescriptorSet
-	for buffer, index in buffers {
+	for range, index in ranges {
+		size, err := resolve_buffer_range(range, ctx.caps.max_storage_buffer_range)
+		if err != .None {
+			return err
+		}
 		infos[index] = vulkan.DescriptorBufferInfo {
-			buffer = buffer.handle,
-			offset = 0,
-			range  = vulkan.DeviceSize(buffer.size),
+			buffer = range.buffer.handle,
+			offset = vulkan.DeviceSize(range.offset),
+			range  = vulkan.DeviceSize(size),
 		}
 		writes[index] = vulkan.WriteDescriptorSet {
 			sType           = .WRITE_DESCRIPTOR_SET,
@@ -276,6 +310,26 @@ update_descriptor_buffers :: proc(
 			pBufferInfo     = &infos[index],
 		}
 	}
-	vulkan.UpdateDescriptorSets(ctx.device, u32(len(buffers)), &writes[0], 0, nil)
+	vulkan.UpdateDescriptorSets(ctx.device, u32(len(ranges)), &writes[0], 0, nil)
 	return .None
+}
+
+// Points binding `i` at `buffers[i]` as a whole-buffer storage buffer. Fails
+// with `Buffer_Too_Small` when a buffer exceeds maxStorageBufferRange.
+update_descriptor_buffers :: proc(
+	ctx: ^Compute_Context,
+	set: vulkan.DescriptorSet,
+	buffers: []^Buffer,
+) -> Vk_Error {
+	if len(buffers) == 0 {
+		return .None
+	}
+	if len(buffers) > MAX_PIPELINE_BINDINGS {
+		return .Invalid_Binding_Count
+	}
+	ranges: [MAX_PIPELINE_BINDINGS]Buffer_Range
+	for buffer, index in buffers {
+		ranges[index] = Buffer_Range{buffer = buffer}
+	}
+	return update_descriptor_ranges(ctx, set, ranges[:len(buffers)])
 }
