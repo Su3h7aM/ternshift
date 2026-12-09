@@ -119,6 +119,7 @@ Submission_Timing :: struct {
 	buffer: vulkan.CommandBuffer,
 	queries: Timestamp_Queries,
 	dispatches: u32,
+	unprofiled_indirect_dispatches: u64,
 	transfer: bool,
 	cpu_ended: bool,
 	cpu_end_valid: bool,
@@ -346,7 +347,7 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 	defer if slot.cpu_ended && !slot.cpu_end_valid {
 		metrics.step.gpu_idle_cpu_missing += 1
 	}
-	metrics.step.untimed_dispatches += u64(slot.dispatches)
+	metrics.step.untimed_dispatches += u64(slot.dispatches) + slot.unprofiled_indirect_dispatches
 	valid_bits := slot.transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits
 	if slot.queries.pool == 0 || valid_bits == 0 {
 		slot.cpu_end_valid = false

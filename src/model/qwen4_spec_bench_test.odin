@@ -184,6 +184,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	}
 	profile_verify := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY", context.temp_allocator) == "1"
 	profile_shaders := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_SHADERS", context.temp_allocator) == "1"
+	check_quality := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_QUALITY", context.temp_allocator) == "1"
 	options := Qwen4_Vk_Hybrid_Options {
 		max_seq = max_seq,
 		vram_total_bytes = max(1, budget.vram_budget_bytes) if budget.vram_known else 0,
@@ -331,14 +332,27 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				next = decoded
 			}
 			qwen4_vk_hybrid_set_freeze_promotions(&executor, freeze)
+			qwen4_state_reset(&state)
+			prefill_start := time.tick_now()
+			_, prefill_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt, 0, true)
+			prefill_elapsed := time.tick_since(prefill_start)
+			if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			fmt.printf(
+				"[qwen4-spec] %s %d prefill %.2f tok/s, driver VRAM %.2f MiB, accounted %.2f MiB\n",
+				prompt_case.name, context_size, f64(context_size)/time.duration_seconds(prefill_elapsed),
+				f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))/(1<<20),
+				f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1<<20),
+			)
 			if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
 				return
 			}
 			token := seed
 			executor.profile = {}
 			executor.counters = {}
-			hits_before := executor.residency.expert_hits
-			misses_before := executor.residency.expert_misses
+			plain_hits_before := executor.residency.expert_hits
+			plain_misses_before := executor.residency.expert_misses
 			plain_start := time.now()
 			for &next, index in reference {
 				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
@@ -354,7 +368,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
 			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x, resident hits %.1f%%\n", prompt_case.name, context_size,
 				"plain" if plain_only else "plain-matched-budget", rate, reference_hash,
-				qwen4_spec_bench_resident_pct(&executor.residency, hits_before, misses_before))
+				qwen4_spec_bench_resident_pct(&executor.residency, plain_hits_before, plain_misses_before))
 			if profile_verify {
 				p := executor.profile
 				c := executor.counters
@@ -430,7 +444,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				}
 				rounds := f64(max(1, stats.mtp_steps+stats.ngram_steps))
 				fmt.printf(
-					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step, resident hits %.1f%%\n",
+					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step, resident hits %.1f%%, driver VRAM %.2f MiB, accounted %.2f MiB\n",
 					prompt_case.name, context_size, config.label, spec_rate, spec_rate/rate,
 					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.mtp_accepted_at, stats.mtp_proposed_at, stats.paused_steps,
 					f64(stats.draft_ns)/1e6/f64(max(1, stats.mtp_drafted)), spec.mtp.profile.fences,
@@ -438,6 +452,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					f64(stats.rollback_ns)/1e6/rounds,
 					f64(count)*1000/spec_rate/f64(max(1, stats.core.steps)),
 					qwen4_spec_bench_resident_pct(&executor.residency, hits_before, misses_before),
+					f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))/(1<<20),
+					f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1<<20),
 				)
 				if profile_verify {
 					p := executor.profile
@@ -485,6 +501,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 						)
 					}
 				}
+			}
+			if check_quality && !qwen4_spec_quality_case(t, &spec, &scratch, &pool, prompt_case.name, prompt, 4) {
+				return
 			}
 		}
 	}
