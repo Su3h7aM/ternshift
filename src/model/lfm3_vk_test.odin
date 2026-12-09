@@ -2182,3 +2182,81 @@ test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 	fmt.printfln("fused vs separate in_proj + conv over %d decode steps: worst logit diff %v at %d", STEPS, diff, at)
 	testing.expectf(t, diff == 0, "fused in_proj + conv diverged by %v", diff)
 }
+
+@(test)
+test_lfm3_vk_attn_fused_plan :: proc(t: ^testing.T) {
+	cfg := LFM3_Config {
+		key_length = 64,
+		rope_dim   = 64,
+	}
+	testing.expect(t, lfm3_vk_attn_fused_ok(&cfg, 1), "single-token decode must fuse QK norm + RoPE into attention")
+	testing.expect(t, !lfm3_vk_attn_fused_ok(&cfg, 2), "prefill keeps the separate qk_norm_rope dispatch")
+	cfg.key_length = 128
+	testing.expect(t, lfm3_vk_attn_fused_ok(&cfg, 1), "head_dim 128 fits the shared rows")
+	cfg.key_length = 256
+	cfg.rope_dim = 64
+	testing.expect(t, !lfm3_vk_attn_fused_ok(&cfg, 1), "head_dim above 128 must fall back")
+	cfg.key_length = 64
+	cfg.rope_dim = 66
+	testing.expect(t, !lfm3_vk_attn_fused_ok(&cfg, 1), "RoPE wider than the head must fall back")
+	cfg.rope_dim = 63
+	testing.expect(t, !lfm3_vk_attn_fused_ok(&cfg, 1), "odd RoPE width must fall back")
+	cfg.rope_dim = 64
+	cfg.key_length = 62
+	testing.expect(t, !lfm3_vk_attn_fused_ok(&cfg, 1), "head_dim not a multiple of four must fall back")
+}
+
+// test_lfm3_vk_attn_fused_parity pins the fused decode kernel (QK norm, RoPE,
+// KV store and attention in one dispatch) against the separate qk_norm_rope +
+// attention path. The two differ only in the RMS reduction order, so logits
+// must agree to rounding noise and greedy decode must pick the same tokens.
+@(test)
+test_lfm3_vk_attn_fused_parity :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 512, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	STEPS :: 8
+	vocab := ex.cfg.vocab_size
+	prompt := LFM3_VK_PROMPT_C2[:8]
+	runs: [2][]f32
+	for run in 0 ..< 2 {
+		runs[run] = make([]f32, STEPS * vocab)
+	}
+	defer for run in 0 ..< 2 {
+		delete(runs[run])
+	}
+
+	picked: [2][STEPS]u32
+	for run in 0 ..< 2 {
+		// Run 0 decodes through the fused kernel, run 1 through qk_norm_rope.
+		ex.unfused_qk_attn = run == 1
+		ex.recorded_slot = -1
+		if err := lfm3_vk_reset(&ex); !testing.expectf(t, err == .None, "run %d reset: %s", run, lfm3_vk_error_string(err)) {
+			return
+		}
+		if _, err := lfm3_vk_forward_batch(&ex, prompt, 0, false); !testing.expectf(t, err == .None, "run %d prefill: %s", run, lfm3_vk_error_string(err)) {
+			return
+		}
+		token := [1]u32{prompt[len(prompt) - 1]}
+		for step in 0 ..< STEPS {
+			logits, err := lfm3_vk_forward_batch(&ex, token[:], len(prompt) + step, true)
+			if !testing.expectf(t, err == .None, "run %d step %d: %s", run, step, lfm3_vk_error_string(err)) {
+				return
+			}
+			copy(runs[run][step * vocab:][:vocab], logits)
+			token[0] = u32(argmax(logits))
+			picked[run][step] = token[0]
+		}
+	}
+
+	diff, at := vk_test_worst_diff(runs[0], runs[1])
+	fmt.printfln("fused vs separate qk_norm_rope + attention over %d decode steps: worst logit diff %v at %d", STEPS, diff, at)
+	testing.expectf(t, diff < 2e-2, "fused attention diverged by %v", diff)
+	testing.expect(t, picked[0] == picked[1], "fused attention changed the greedy tokens")
+}

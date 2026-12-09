@@ -23,6 +23,17 @@
 //   acc = sum(acc_w * exp(m_w - m)), out = acc / l.
 // An optional attention gate multiplies head h by sigmoid(gate[token, h]) after
 // the merge.
+//
+// Fused decode (`fused != 0`, T == 1, head_dim <= 128): the kernel also does
+// the work of lfm3_qk_norm_rope_kv. `q` holds the raw projection and `k`/`v`
+// the raw K and V rows. Each workgroup normalizes and RoPEs its own query
+// head(s) and the KV head's key into shared memory, so no cross-workgroup
+// ordering is needed: the current key (position `pos`) is never read back from
+// the cache. Wave 0 folds it into its online-softmax state straight from
+// shared memory (rounded through binary16 first when the cache is F16, so the
+// result matches a cache round trip), and the waves slice only keys
+// [first_key, pos). The first query head of each KV group also stores the
+// roped K row and the raw V row at `pos`, for later tokens.
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
@@ -36,11 +47,11 @@ layout(binding = 1) writeonly buffer Out {
 	float out_value[];
 };
 
-layout(binding = 2) readonly buffer KCache {
+layout(binding = 2) buffer KCache {
 	uint k_cache[];
 };
 
-layout(binding = 3) readonly buffer VCache {
+layout(binding = 3) buffer VCache {
 	uint v_cache[];
 };
 
@@ -64,6 +75,26 @@ layout(binding = 4) readonly buffer Gate {
 	float gate[];
 };
 
+layout(binding = 5) readonly buffer K {
+	float k[];
+};
+
+layout(binding = 6) readonly buffer V {
+	float v[];
+};
+
+layout(binding = 7) readonly buffer QNorm {
+	float q_norm[];
+};
+
+layout(binding = 8) readonly buffer KNorm {
+	float k_norm[];
+};
+
+layout(binding = 9) readonly buffer RopeFactors {
+	float rope_factors[];
+};
+
 layout(push_constant) uniform Params {
 	uint n_tokens;
 	uint n_head;
@@ -74,11 +105,19 @@ layout(push_constant) uniform Params {
 	uint has_gate;
 	uint kv_cache_f16;
 	float scale;
+	uint n_rot;
+	uint fused;
+	uint has_factors;
+	float freq_base;
+	float eps;
 } params;
 
 shared float wave_max[2][MAX_WAVES];
 shared float wave_sum[2][MAX_WAVES];
 shared float wave_acc[2][MAX_WAVES][128];
+// Fused prologue rows: 0 = query head, 1 = next query head (pair path),
+// 2 = current key.
+shared float qk_rows[3][128];
 shared vec4 key_tile[MAX_WAVES][2][32];
 shared vec4 value_tile[MAX_WAVES][2][32];
 
@@ -96,6 +135,73 @@ float load_v(uint element) {
 		return (element & 1u) == 0u ? packed.x : packed.y;
 	}
 	return uintBitsToFloat(v_cache[element]);
+}
+
+// round_kv mirrors the cache storage precision for the current key.
+float round_kv(float value) {
+	if (params.kv_cache_f16 != 0u) {
+		return unpackHalf2x16(packHalf2x16(vec2(value, 0.0))).x;
+	}
+	return value;
+}
+
+// prep_rows normalizes and RoPEs one (wave 0: query head, wave 1: next query
+// head when `pair`, wave 2: key) row per wave into qk_rows, then, when
+// `write_kv`, stores the roped key and the raw value row at `pos`. Must be
+// called by the whole workgroup (it ends in barrier()).
+void prep_rows(uint token, uint head, uint kv_head, bool pair, uint pos, bool write_kv) {
+	const uint wave = gl_SubgroupID;
+	const uint lane = gl_SubgroupInvocationID;
+	const uint hd = params.head_dim;
+	if (wave < 3u && (wave != 1u || pair)) {
+		const bool is_k = wave == 2u;
+		const uint src = is_k ? kv_head * hd : (token * params.n_head + head + wave) * hd;
+		float x0 = 0.0;
+		float x1 = 0.0;
+		if (lane < hd) {
+			x0 = is_k ? k[src + lane] : q[src + lane];
+		}
+		if (lane + 64u < hd) {
+			x1 = is_k ? k[src + lane + 64u] : q[src + lane + 64u];
+		}
+		const float scale = inversesqrt(subgroupAdd(x0 * x0 + x1 * x1) / float(hd) + params.eps);
+		if (lane < hd) {
+			qk_rows[wave][lane] = x0 * scale * (is_k ? k_norm[lane] : q_norm[lane]);
+		}
+		if (lane + 64u < hd) {
+			qk_rows[wave][lane + 64u] = x1 * scale * (is_k ? k_norm[lane + 64u] : q_norm[lane + 64u]);
+		}
+		memoryBarrierShared();
+		subgroupBarrier();
+		const uint half_rot = params.n_rot / 2u;
+		for (uint j = lane; j < half_rot; j += 64u) {
+			float theta = float(pos) * pow(params.freq_base, -2.0 * float(j) / float(params.n_rot));
+			if (params.has_factors != 0u) {
+				theta /= rope_factors[j];
+			}
+			const float c = cos(theta);
+			const float s = sin(theta);
+			const float a = qk_rows[wave][j];
+			const float b = qk_rows[wave][j + half_rot];
+			qk_rows[wave][j] = a * c - b * s;
+			qk_rows[wave][j + half_rot] = a * s + b * c;
+		}
+	}
+	barrier();
+	if (write_kv) {
+		const uint i = gl_LocalInvocationIndex;
+		const uint kv_base = kv_head * hd;
+		const uint cache_base = pos * params.n_head_kv * hd + kv_base;
+		if (params.kv_cache_f16 != 0u) {
+			if (i < hd / 2u) {
+				k_cache[(cache_base + 2u * i) >> 1u] = packHalf2x16(vec2(qk_rows[2][2u * i], qk_rows[2][2u * i + 1u]));
+				v_cache[(cache_base + 2u * i) >> 1u] = packHalf2x16(vec2(v[kv_base + 2u * i], v[kv_base + 2u * i + 1u]));
+			}
+		} else if (i < hd) {
+			k_cache[cache_base + i] = floatBitsToUint(qk_rows[2][i]);
+			v_cache[cache_base + i] = floatBitsToUint(v[kv_base + i]);
+		}
+	}
 }
 
 void store_slice(uint slot, vec2 stats, vec2 acc) {
@@ -151,7 +257,7 @@ void finish_head(uint slot, uint token, uint head, uint query_base) {
 }
 
 void decode_pair(uint token, uint head, uint query_base, uint kv_dim, uint cache_head,
-                 uint key_begin, uint key_end) {
+                 uint key_begin, uint key_end, bool fused) {
 	const uint wave = gl_SubgroupID;
 	const uint lane = gl_SubgroupInvocationID;
 	const bool has_dim0 = lane < params.head_dim;
@@ -159,16 +265,47 @@ void decode_pair(uint token, uint head, uint query_base, uint kv_dim, uint cache
 	const uint next_query = query_base + params.head_dim;
 	vec2 q0 = vec2(0.0);
 	vec2 q1 = vec2(0.0);
-	if (has_dim0) {
-		q0 = vec2(q[query_base + lane], q[next_query + lane]);
-	}
-	if (has_dim1) {
-		q1 = vec2(q[query_base + lane + 64u], q[next_query + lane + 64u]);
+	if (fused) {
+		if (has_dim0) {
+			q0 = vec2(qk_rows[0][lane], qk_rows[1][lane]);
+		}
+		if (has_dim1) {
+			q1 = vec2(qk_rows[0][lane + 64u], qk_rows[1][lane + 64u]);
+		}
+	} else {
+		if (has_dim0) {
+			q0 = vec2(q[query_base + lane], q[next_query + lane]);
+		}
+		if (has_dim1) {
+			q1 = vec2(q[query_base + lane + 64u], q[next_query + lane + 64u]);
+		}
 	}
 	vec2 running_max = vec2(-uintBitsToFloat(0x7f800000u));
 	vec2 running_sum = vec2(0.0);
 	vec2 acc0 = vec2(0.0);
 	vec2 acc1 = vec2(0.0);
+
+	if (fused && wave == 0u) {
+		// Current key and value straight from shared memory / the V row.
+		const uint kv_base = cache_head;
+		float k0 = 0.0;
+		float k1 = 0.0;
+		float v0 = 0.0;
+		float v1 = 0.0;
+		if (has_dim0) {
+			k0 = round_kv(qk_rows[2][lane]);
+			v0 = round_kv(v[kv_base + lane]);
+		}
+		if (has_dim1) {
+			k1 = round_kv(qk_rows[2][lane + 64u]);
+			v1 = round_kv(v[kv_base + lane + 64u]);
+		}
+		const vec2 partial = q0 * k0 + q1 * k1;
+		running_max = vec2(subgroupAdd(partial.x), subgroupAdd(partial.y)) * params.scale;
+		running_sum = vec2(1.0);
+		acc0 = vec2(v0);
+		acc1 = vec2(v1);
+	}
 
 	for (uint key = key_begin; key < key_end; key += 2u) {
 		const uint tile_key = lane >> 5u;
@@ -238,38 +375,74 @@ void main() {
 		first_key = pos + 1u - params.swa_window;
 	}
 
-	// One contiguous slice of the visible range per wave.
-	const uint key_count = pos + 1u - first_key;
+	// One contiguous slice of the visible range per wave. The fused kernel
+	// handles the current key itself, so its slices stop before `pos`.
+	const bool fused = params.fused != 0u;
+	const uint visible_count = pos + 1u - first_key;
+	const uint key_count = fused ? pos - first_key : visible_count;
 	const uint slice = (key_count + gl_NumSubgroups - 1u) / gl_NumSubgroups;
 	const uint key_begin = first_key + min(wave * slice, key_count);
 	const uint key_end = first_key + min((wave + 1u) * slice, key_count);
 
-	if (key_count >= 256u && params.head_dim <= 128u && params.head_dim % 4u == 0u) {
-		const uint first_head = (kv_head * params.n_head + params.n_head_kv - 1u) / params.n_head_kv;
+	const uint first_head = (kv_head * params.n_head + params.n_head_kv - 1u) / params.n_head_kv;
+	bool pair = false;
+	if (visible_count >= 256u && params.head_dim <= 128u && params.head_dim % 4u == 0u) {
 		if ((head - first_head) % 2u != 0u) {
 			return;
 		}
-		if (head + 1u < params.n_head && (head + 1u) * params.n_head_kv / params.n_head == kv_head) {
-			decode_pair(token, head, query_base, kv_dim, cache_head, key_begin, key_end);
-			return;
-		}
+		pair = head + 1u < params.n_head && (head + 1u) * params.n_head_kv / params.n_head == kv_head;
+	}
+	if (fused) {
+		prep_rows(token, head, kv_head, pair, pos, head == first_head);
+	}
+	if (pair) {
+		decode_pair(token, head, query_base, kv_dim, cache_head, key_begin, key_end, fused);
+		return;
 	}
 
 	const bool has_dim0 = lane < params.head_dim;
 	const bool has_dim1 = lane + 64u < params.head_dim;
 	float q0 = 0.0;
 	float q1 = 0.0;
-	if (has_dim0) {
-		q0 = q[query_base + lane];
-	}
-	if (has_dim1) {
-		q1 = q[query_base + lane + 64u];
+	if (fused) {
+		if (has_dim0) {
+			q0 = qk_rows[0][lane];
+		}
+		if (has_dim1) {
+			q1 = qk_rows[0][lane + 64u];
+		}
+	} else {
+		if (has_dim0) {
+			q0 = q[query_base + lane];
+		}
+		if (has_dim1) {
+			q1 = q[query_base + lane + 64u];
+		}
 	}
 
 	float running_max = -uintBitsToFloat(0x7f800000u);
 	float running_sum = 0.0;
 	float acc0 = 0.0;
 	float acc1 = 0.0;
+
+	if (fused && wave == 0u) {
+		float k0 = 0.0;
+		float k1 = 0.0;
+		float v0 = 0.0;
+		float v1 = 0.0;
+		if (has_dim0) {
+			k0 = round_kv(qk_rows[2][lane]);
+			v0 = round_kv(v[cache_head + lane]);
+		}
+		if (has_dim1) {
+			k1 = round_kv(qk_rows[2][lane + 64u]);
+			v1 = round_kv(v[cache_head + lane + 64u]);
+		}
+		running_max = subgroupAdd(q0 * k0 + q1 * k1) * params.scale;
+		running_sum = 1.0;
+		acc0 = v0;
+		acc1 = v1;
+	}
 
 	for (uint key = key_begin; key < key_end; ++key) {
 		const uint k_base = key * kv_dim + cache_head;

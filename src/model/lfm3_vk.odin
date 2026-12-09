@@ -138,7 +138,7 @@ LFM3_VK_WEIGHT_ALIGN :: 256
 // private descriptor pool: each weight matrix needs a GEMV set and a GEMM set
 // because the two pipelines own different descriptor set layouts.
 LFM3_VK_DESCRIPTOR_SETS :: 2048
-LFM3_VK_DESCRIPTOR_STORAGE :: 4096
+LFM3_VK_DESCRIPTOR_STORAGE :: 8192
 
 // LFM3_VK_MAX_BATCH is the prefill depth the activation arena is sized for when
 // the caller does not ask for one.
@@ -417,6 +417,10 @@ LFM3_Vk_Layer :: struct {
 	ds_gate_m:     vulkan.DescriptorSet,
 	ds_qk_norm:    vulkan.DescriptorSet,
 	ds_attn:       vulkan.DescriptorSet,
+	// ds_attn_prefill is the five-binding set of the Flash-Attention prefill
+	// kernel; ds_attn also carries the raw K/V rows, norms and RoPE factors the
+	// fused decode kernel consumes.
+	ds_attn_prefill: vulkan.DescriptorSet,
 	ds_attn_out_g: vulkan.DescriptorSet,
 	ds_attn_out_m: vulkan.DescriptorSet,
 	ds_ffn_gate_g: vulkan.DescriptorSet,
@@ -541,6 +545,9 @@ LFM3_Vk_Executor :: struct {
 	fences:          [2]vulkan.Fence,
 	active_slot:     int,
 	recorded_slot:   int,
+	// unfused_qk_attn forces the separate qk_norm_rope dispatch on single-token
+	// decode (parity tests; reset recorded_slot after flipping it).
+	unfused_qk_attn: bool,
 	recorded_pos:    int,
 	recorded_logits: bool,
 	recorded_argmax: bool,
@@ -626,6 +633,19 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 	has_gate:     u32,
 	kv_cache_f16: u32,
 	scale:        f32,
+}
+
+// Lfm3_Vk_Attn_Decode_Params is the push-constant block of
+// shaders/lfm3_gqa_attn.comp: the prefill block plus the QK-norm and RoPE
+// constants the fused single-token path needs.
+@(private)
+Lfm3_Vk_Attn_Decode_Params :: struct #packed {
+	using base:  Lfm3_Vk_Attn_Params,
+	n_rot:       u32,
+	fused:       u32,
+	has_factors: u32,
+	freq_base:   f32,
+	eps:         f32,
 }
 
 // Lfm3_Vk_In_Proj_Conv_Params is the push-constant block of
@@ -1090,7 +1110,7 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_res_norm.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_qk_norm_rope_kv.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 10, size_of(Lfm3_Vk_Attn_Decode_Params), &pipes.attn) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_flash_attn_prefill.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
@@ -1856,6 +1876,23 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 				s(ex, layer.k_cache),
 				s(ex, layer.v_cache),
 				s(ex, acts.attn_gate),
+				s(ex, acts.k),
+				s(ex, acts.v),
+				s(ex, layer.attn_q_norm),
+				s(ex, layer.attn_k_norm),
+				s(ex, ex.rope_freqs),
+			); err != .None {
+				return err
+			}
+			if err := lfm3_vk_make_set_into(
+				ex,
+				&pipes.attn_prefill,
+				&layer.ds_attn_prefill,
+				s(ex, acts.q),
+				s(ex, acts.attn_out),
+				s(ex, layer.k_cache),
+				s(ex, layer.v_cache),
+				s(ex, acts.attn_gate),
 			); err != .None {
 				return err
 			}
@@ -2436,23 +2473,51 @@ lfm3_vk_dispatch_qk_norm :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, la
 }
 
 @(private)
-lfm3_vk_dispatch_attn :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
+lfm3_vk_dispatch_attn :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer: ^LFM3_Vk_Layer,
+	tokens, pos: int,
+	fused := false,
+) {
 	cfg := &ex.cfg
-	params := Lfm3_Vk_Attn_Params {
-		n_tokens     = u32(tokens),
-		n_head       = u32(cfg.head_count),
-		n_head_kv    = u32(layer.n_head_kv),
-		head_dim     = u32(cfg.key_length),
-		start_pos    = u32(pos),
-		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
-		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
-		kv_cache_f16 = 0,
-		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
+	params := Lfm3_Vk_Attn_Decode_Params {
+		base = {
+			n_tokens = u32(tokens),
+			n_head = u32(cfg.head_count),
+			n_head_kv = u32(layer.n_head_kv),
+			head_dim = u32(cfg.key_length),
+			start_pos = u32(pos),
+			swa_window = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
+			has_gate = layer.attn_gate.rows > 0 ? 1 : 0,
+			kv_cache_f16 = 0,
+			scale = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
+		},
+		n_rot       = u32(cfg.rope_dim),
+		fused       = fused ? 1 : 0,
+		has_factors = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
+		freq_base   = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
+		eps         = cfg.rms_epsilon,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn)
 	lfm3_vk_bind_set(command, layer.ds_attn)
 	vk.cmd_push_constants(command, &ex.pipes.attn, &params, size_of(params))
 	vk.cmd_dispatch(command, u32(tokens * cfg.head_count))
+}
+
+// lfm3_vk_attn_fused_ok reports whether a forward of `tokens` rows can run QK
+// norm, RoPE, the KV store and attention in the single decode dispatch: one
+// token, a head that fits the kernel's two-dims-per-lane layout (and its
+// shared rows) in whole vec4 chunks, and an even RoPE width within the head.
+@(private)
+lfm3_vk_attn_fused_ok :: proc(cfg: ^LFM3_Config, tokens: int) -> bool {
+	return(
+		tokens == 1 &&
+		cfg.key_length % 4 == 0 &&
+		cfg.key_length <= LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM &&
+		cfg.rope_dim % 2 == 0 &&
+		cfg.rope_dim <= cfg.key_length \
+	)
 }
 
 // lfm3_vk_attn_prefill_ok reports whether the model's head geometry fits the
@@ -2484,7 +2549,7 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
-	lfm3_vk_bind_set(command, layer.ds_attn)
+	lfm3_vk_bind_set(command, layer.ds_attn_prefill)
 	vk.cmd_push_constants(command, &ex.pipes.attn_prefill, &params, size_of(params))
 	vk.cmd_dispatch(
 		command,
@@ -2684,10 +2749,15 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			lfm3_vk_profile_end(ex, command)
 			vk.cmd_barrier_compute(command)
 
-			lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
-			lfm3_vk_dispatch_qk_norm(ex, command, layer, tokens, pos)
-			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
+			// Single-token decode folds QK norm, RoPE and the KV store into the
+			// attention dispatch: one dispatch and one barrier fewer per layer.
+			fused_attn := !ex.unfused_qk_attn && lfm3_vk_attn_fused_ok(cfg, tokens)
+			if !fused_attn {
+				lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
+				lfm3_vk_dispatch_qk_norm(ex, command, layer, tokens, pos)
+				lfm3_vk_profile_end(ex, command)
+				vk.cmd_barrier_compute(command)
+			}
 
 			lfm3_vk_profile_begin(ex, command, .Attn)
 			// Prefill takes the tiled Flash-Attention kernel (drop-in ABI, about
@@ -2696,7 +2766,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			if tokens > 1 && lfm3_vk_attn_prefill_ok(cfg) {
 				lfm3_vk_dispatch_attn_prefill(ex, command, layer, tokens, pos)
 			} else {
-				lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos)
+				lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos, fused_attn)
 			}
 			lfm3_vk_profile_end(ex, command)
 			vk.cmd_barrier_compute(command)
