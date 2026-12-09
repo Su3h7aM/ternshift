@@ -288,45 +288,56 @@ void main() {
 	}
 
 	if (params.operation == 3u) {
-		if (gl_WorkGroupID.x != 0u || lane != 0u) {
+		if (gl_WorkGroupID.x != 0u) {
 			return;
 		}
 		uint mask_stride = params.seq_len + pool_count_total;
 		uint mask_base = token * mask_stride;
-		for (uint i = 0u; i < mask_stride; ++i) {
+		for (uint i = lane; i < mask_stride; i += 64u) {
 			token_mask.values[mask_base + i] = 0u;
 		}
+		barrier();
+		memoryBarrierBuffer();
 		if (visible <= params.top_k) {
-			for (uint t = 0u; t < visible; ++t) {
+			for (uint t = lane; t < visible; t += 64u) {
 				token_mask.values[mask_base + t] = 1u;
 			}
 			return;
 		}
 		uint select_count = min(min(pool_count_t, params.pool_top_k), params.top_k / params.kpool);
+		uint score_base = token * pool_count_total;
+		// Pool p is owned by lane p % 64: only the owner reads/writes its
+		// selected flag, so no cross-lane barrier is needed per round. Each
+		// lane keeps the lowest-index maximum of its pools (strict >), then a
+		// subgroup max plus min-index among ties reproduces the serial scan.
 		for (uint selected = 0u; selected < select_count; ++selected) {
-			uint best_pool = pool_count_t;
-			float best_score = -uintBitsToFloat(0x7f800000u);
-			for (uint pool = 0u; pool < pool_count_t; ++pool) {
-				if (token_mask.values[mask_base + params.seq_len + pool] == 0u
-					&& pool_scores.values[token * pool_count_total + pool] > best_score) {
-					best_score = pool_scores.values[token * pool_count_total + pool];
-					best_pool = pool;
+			uint lane_pool = pool_count_t;
+			float lane_score = -uintBitsToFloat(0x7f800000u);
+			for (uint pool = lane; pool < pool_count_t; pool += 64u) {
+				float score = pool_scores.values[score_base + pool];
+				if (score > lane_score
+					&& token_mask.values[mask_base + params.seq_len + pool] == 0u) {
+					lane_score = score;
+					lane_pool = pool;
 				}
 			}
+			float best_score = subgroupMax(lane_score);
+			uint best_pool = subgroupMin(lane_score == best_score ? lane_pool : pool_count_t);
 			if (best_pool >= pool_count_t) {
 				break;
 			}
-			token_mask.values[mask_base + params.seq_len + best_pool] = 1u;
-			memoryBarrierBuffer();
+			if (lane == best_pool % 64u) {
+				token_mask.values[mask_base + params.seq_len + best_pool] = 1u;
+			}
 			uint first = best_pool * params.kpool;
-			for (uint member = 0u; member < params.kpool; ++member) {
+			for (uint member = lane; member < params.kpool; member += 64u) {
 				uint t = first + member;
 				if (t < visible) {
 					token_mask.values[mask_base + t] = 1u;
 				}
 			}
 		}
-		for (uint t = pool_count_t * params.kpool; t < visible; ++t) {
+		for (uint t = pool_count_t * params.kpool + lane; t < visible; t += 64u) {
 			token_mask.values[mask_base + t] = 1u;
 		}
 		return;
