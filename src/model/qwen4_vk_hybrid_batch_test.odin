@@ -1498,10 +1498,19 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 			built += 1
 		}
 	}
-	testing.expect_value(t, built, 6)
+	spec_built := 0
+	for pipes in executor.batch.gemv_m_spec {
+		for pipeline in pipes {
+			if pipeline.pipeline != 0 {
+				spec_built += 1
+			}
+		}
+	}
+	testing.expect_value(t, built, 7)
+	testing.expect_value(t, spec_built, 4*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY)
 	// Six GEMM pipelines, argmax, GDN prefill and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
-	testing.expectf(t, created == 9+built, "batch build created %d cached pipelines, want %d", created, 9+built)
+	testing.expectf(t, created == 9+built+spec_built, "batch build created %d cached pipelines, want %d", created, 9+built+spec_built)
 }
 
 @(test)
