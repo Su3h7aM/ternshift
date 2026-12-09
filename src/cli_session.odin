@@ -779,14 +779,27 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 }
 
 // session_greedy_token runs one token at `position` and returns the greedy choice
-// for the next one. The LFM3 Vulkan path reduces the logits on the device and
-// downloads only the per-workgroup candidates; every other engine takes the
+// for the next one. The LFM3 and Qwen4 Vulkan paths reduce the logits on the
+// device and download only the per-workgroup candidates; every other engine takes the
 // argmax of the returned logits.
 session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i32 {
 	if engine, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
 		index, err := model.lfm3_vk_forward_token_argmax(&engine.exec, u32(token), position)
 		vk_check(err, "decode")
 		return i32(index)
+	}
+	if engine, on_gpu := session.engine.(^Qwen4_Vk_Engine); on_gpu {
+		next, err := model.qwen4_vk_hybrid_forward_token_argmax(
+			&session.qwen4,
+			&engine.state,
+			&engine.scratch,
+			&engine.pool,
+			&engine.exec,
+			token,
+			position,
+		)
+		qwen4_vk_check(err, "decode")
+		return next
 	}
 	return argmax_token(session_forward_token(session, token, position))
 }
@@ -982,6 +995,14 @@ qwen4_print_profile :: proc(engine: ^Qwen4_Vk_Engine) {
 		counters.last_gpu_experts,
 		counters.last_cpu_experts,
 		counters.uploads,
+	)
+	fmt.eprintfln(
+		"  totals: %d gpu experts, %d cpu experts, %d expert dispatches, %d batched blocks; %d resident slabs",
+		counters.gpu_experts,
+		counters.cpu_experts,
+		counters.expert_dispatches,
+		counters.batched_blocks,
+		counters.resident_slabs,
 	)
 }
 

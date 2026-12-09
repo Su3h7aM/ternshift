@@ -1704,6 +1704,102 @@ qwen4_vk_hybrid_full_enabled :: proc() -> bool {
 }
 
 @(test)
+test_qwen4_vk_hybrid_argmax_reduce :: proc(t: ^testing.T) {
+	// (ordered key, index) pairs; the larger key wins, ties keep the first group.
+	partials := []u32{5, 10, 9, 2000, 9, 1000, 1, 3}
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(partials), 2000)
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(partials[:2]), 10)
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(nil), 0)
+	// A negative logit's key is below every positive one but above a lower negative.
+	neg_small := qwen4_mtp_vk_f32_to_ordered_key_test(-0.5)
+	neg_big := qwen4_mtp_vk_f32_to_ordered_key_test(-2.0)
+	both := []u32{neg_big, 1, neg_small, 7}
+	testing.expect_value(t, qwen4_vk_hybrid_argmax_reduce(both), 7)
+}
+
+// qwen4_mtp_vk_f32_to_ordered_key_test mirrors the key map of lfm3_argmax.comp.
+@(private)
+qwen4_mtp_vk_f32_to_ordered_key_test :: proc(value: f32) -> u32 {
+	bits := transmute(u32)value
+	return (bits & 0x80000000) != 0 ? ~bits : bits | 0x80000000
+}
+
+// test_qwen4_vk_hybrid_argmax_matches_logits runs the same greedy stream through
+// the logits path and the device argmax path of the real 35B model and requires
+// identical tokens. It skips without the model, the opt-in flag or a GPU.
+@(test)
+test_qwen4_vk_hybrid_argmax_matches_logits :: proc(t: ^testing.T) {
+	if !qwen4_vk_hybrid_full_enabled() || !os.exists(QWEN4_FULL_MODEL_PATH) {
+		return
+	}
+	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := qwen4_weights_load(file, {mtp = .Skip})
+	if !testing.expectf(t, load_err == .None, "load weights: %s", qwen4_error_string(load_err)) {
+		return
+	}
+	defer qwen4_weights_destroy(&weights)
+	state, state_err := qwen4_state_init(&weights, 64)
+	if !testing.expectf(t, state_err == .None, "state init: %s", qwen4_error_string(state_err)) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+	scratch: cpu.Scratch
+	if scratch_err := cpu.scratch_init(&scratch, state.hidden); scratch_err != nil {
+		testing.expect(t, false, "matmul scratch init failed")
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if pool_err := tensor.thread_pool_init(&pool, 8); pool_err != tensor.Pool_Error.None {
+		testing.expectf(t, false, "thread pool init: %v", pool_err)
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	executor: Qwen4_Vk_Hybrid_Executor
+	init_err := qwen4_vk_hybrid_init(&executor, &weights, {})
+	if init_err == .Vulkan || init_err == .Unsupported_Device {
+		fmt.printfln("skipping hybrid argmax parity: %s (%v)", qwen4_vk_hybrid_error_string(init_err), executor.last_vk_error)
+		return
+	}
+	if !testing.expectf(t, init_err == .None, "hybrid init: %s", qwen4_vk_hybrid_error_string(init_err)) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect(t, executor.trunk_enabled, "the GPU trunk is required for the device argmax") {
+		return
+	}
+
+	STEPS :: 6
+	want: [STEPS]i32
+	got: [STEPS]i32
+	token := i32(1)
+	qwen4_state_reset(&state)
+	for step in 0 ..< STEPS {
+		logits, err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, token, step)
+		if !testing.expectf(t, err == .None, "logits step %d: %s", step, qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		token = i32(qwen4_argmax(logits))
+		want[step] = token
+	}
+	token = 1
+	qwen4_state_reset(&state)
+	for step in 0 ..< STEPS {
+		next, err := qwen4_vk_hybrid_forward_token_argmax(&weights, &state, &scratch, &pool, &executor, token, step)
+		if !testing.expectf(t, err == .None, "argmax step %d: %s", step, qwen4_vk_hybrid_error_string(err)) {
+			return
+		}
+		token = next
+		got[step] = token
+	}
+	testing.expectf(t, want == got, "device argmax tokens %v differ from logits argmax %v", got, want)
+}
+
+@(test)
 test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 	if !qwen4_vk_hybrid_full_enabled() {
 		return

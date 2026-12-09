@@ -34,3 +34,19 @@ greedy_chain_stays_off_without_lfm3_vk_engine :: proc(t: ^testing.T) {
 	greedy_chain_close(&chain, &session)
 	greedy_chain_close(&chain, &session)
 }
+
+@(test)
+greedy_on_device_covers_vulkan_engines_only :: proc(t: ^testing.T) {
+	greedy := model.Sampler_Params{temp = 0, top_k = 50, top_p = 1, repeat_penalty = 1, repeat_last_n = 64}
+	session := Session{}
+	session.engine = cast(^Qwen4_Vk_Engine)nil
+	testing.expect(t, greedy_on_device(&session, greedy), "Qwen4 Vulkan greedy decodes on the device")
+	sampling := greedy
+	sampling.temp = 0.7
+	testing.expect(t, !greedy_on_device(&session, sampling), "sampling keeps the logits path")
+	penalised := greedy
+	penalised.repeat_penalty = 1.2
+	testing.expect(t, !greedy_on_device(&session, penalised), "a repeat penalty keeps the logits path")
+	session.engine = cast(^Qwen4_Cpu_Engine)nil
+	testing.expect(t, !greedy_on_device(&session, greedy), "the CPU engine has no device argmax")
+}

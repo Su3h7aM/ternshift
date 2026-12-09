@@ -419,10 +419,14 @@ greedy_decode_params :: proc(params: model.Sampler_Params) -> bool {
 }
 
 // greedy_on_device reports whether decode can take the device argmax path: an
-// LFM3 Vulkan session with greedy sampling settings.
+// LFM3 or Qwen4 Vulkan session with greedy sampling settings.
 @(private)
 greedy_on_device :: proc(session: ^Session, params: model.Sampler_Params) -> bool {
-	_, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+	on_gpu := false
+	#partial switch engine in session.engine {
+	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine:
+		on_gpu = true
+	}
 	return on_gpu && greedy_decode_params(params)
 }
 
