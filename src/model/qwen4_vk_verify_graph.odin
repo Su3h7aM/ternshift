@@ -1,0 +1,459 @@
+package model
+
+import "core:mem"
+import "core:slice"
+import "vendor:vulkan"
+import tensor "../tensor"
+import vk "../vk"
+
+@(private)
+Qwen4_Vk_Verify_Plan_Params :: struct #packed {
+	base:            Qwen4_Vk_Decode_Plan_Params,
+	tokens:          u32,
+	readback_stride: u32,
+}
+
+@(private)
+Qwen4_Vk_Verify_Miss :: struct #packed {
+	index:  u32,
+	expert: u32,
+	weight: f32,
+}
+
+@(private)
+Qwen4_Vk_Verify_Layer :: struct {
+	route:          vk.Command_Resources,
+	experts:        vk.Command_Resources,
+	route_cached:   bool,
+	experts_cached: bool,
+}
+
+@(private)
+Qwen4_Vk_Verify_Graph :: struct {
+	layers:          []Qwen4_Vk_Verify_Layer,
+	groups:          []Qwen4_Vk_Hybrid_Batched_Group,
+	tail:            vk.Command_Resources,
+	pending:         ^vk.Command_Resources,
+	submitted:       int,
+	ready:           vulkan.Semaphore,
+	ready_value:     u64,
+	residency:       vk.Buffer,
+	indirect:        vk.Buffer,
+	readback:        vk.Buffer,
+	readback_stride: int,
+	plan:            vk.Compute_Pipeline,
+	plan_set:        vulkan.DescriptorSet,
+	tokens:          int,
+	snap_rec:        vulkan.Buffer,
+	snap_conv:       vulkan.Buffer,
+}
+
+@(private)
+qwen4_vk_verify_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) -> bool {
+	batch := executor.batch
+	entries := tokens*executor.weights.cfg.expert_used_count
+	if !executor.ctx.caps.timeline_semaphore || !executor.batched_experts || len(batch.batched_sets) == 0 ||
+	   tokens < 1 || tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY ||
+	   u32(entries) > executor.ctx.caps.max_compute_workgroup_count[1] ||
+	   !qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) {
+		return false
+	}
+	for &layer in executor.layers {
+		if layer.routed_batch == .None || !layer.shared_gpu {
+			return false
+		}
+	}
+	return len(executor.layers) > 0
+}
+
+@(private)
+qwen4_vk_verify_graph_init :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location,
+) -> (err: Qwen4_Vk_Hybrid_Error) {
+	batch := executor.batch
+	graph := &batch.verify_graph
+	if graph.ready != 0 {
+		return .None
+	}
+	defer if err != .None {
+		qwen4_vk_verify_graph_destroy(executor, loc)
+	}
+	layers, layers_err := make([]Qwen4_Vk_Verify_Layer, len(executor.layers), batch.allocator, loc)
+	if layers_err != nil {
+		return .Out_Of_Memory
+	}
+	graph.layers = layers
+	groups, groups_err := make([]Qwen4_Vk_Hybrid_Batched_Group, len(batch.batched_sets), batch.allocator, loc)
+	if groups_err != nil {
+		return .Out_Of_Memory
+	}
+	graph.groups = groups
+	entries := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*executor.weights.cfg.expert_used_count
+	graph.readback_stride = 2 + 4*entries
+	qwen4_vk_hybrid_create_buffer(
+		executor, &graph.residency, u64(len(executor.residency.slab_for_expert))*size_of(i32), .Host_Visible,
+	) or_return
+	qwen4_vk_hybrid_create_buffer(
+		executor, &graph.readback, u64(len(layers)*graph.readback_stride)*size_of(u32), .Readback,
+	) or_return
+	qwen4_vk_hybrid_create_buffer(
+		executor, &graph.indirect, u64(len(groups))*QWEN4_VK_DECODE_INDIRECT_STRIDE, .Device_Local,
+		{.STORAGE_BUFFER, .INDIRECT_BUFFER},
+	) or_return
+	qwen4_vk_hybrid_create_pipeline(
+		executor, &graph.plan, "qwen4_moe_plan_batch.spv", 7, u32(size_of(Qwen4_Vk_Verify_Plan_Params)),
+	) or_return
+	ranges := [7]vk.Buffer_Range{
+		{buffer = &batch.router_ids_b},
+		{buffer = &batch.router_weights_b},
+		{buffer = &graph.residency},
+		{buffer = &executor.buffers.batched_table},
+		{buffer = &graph.indirect},
+		{buffer = &batch.combine_routes_b},
+		{buffer = &graph.readback},
+	}
+	semaphore, semaphore_err := vk.create_timeline_semaphore(&executor.ctx)
+	if semaphore_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, semaphore_err)
+	}
+	graph.ready = semaphore
+	graph.plan_set = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &graph.plan, ranges[:]) or_return
+	return .None
+}
+
+@(private)
+qwen4_vk_verify_graph_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location) {
+	graph := &executor.batch.verify_graph
+	ctx := &executor.ctx
+	for &slots in graph.layers {
+		vk.destroy_command_resources(ctx, &slots.route)
+		vk.destroy_command_resources(ctx, &slots.experts)
+	}
+	vk.destroy_command_resources(ctx, &graph.tail)
+	if graph.ready != 0 {
+		vulkan.DestroySemaphore(ctx.device, graph.ready, nil)
+	}
+	vk.destroy_compute_pipeline(ctx, &graph.plan)
+	vk.destroy_buffer(ctx, &graph.residency)
+	vk.destroy_buffer(ctx, &graph.indirect)
+	vk.destroy_buffer(ctx, &graph.readback)
+	delete(graph.layers, executor.batch.allocator, loc)
+	delete(graph.groups, executor.batch.allocator, loc)
+	graph^ = {}
+}
+
+@(private)
+qwen4_vk_verify_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	graph := &executor.batch.verify_graph
+	if graph.pending == nil {
+		return .None
+	}
+	ctx := &executor.ctx
+	err := vk.cmd_wait_reuse(ctx, graph.pending)
+	if err != .None && err != .Device_Lost {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	for &slots in graph.layers[:graph.submitted] {
+		slots.experts.in_flight = false
+		if err == .None {
+			vk.metrics_cmd_retire(ctx, slots.route.buffer)
+			vk.metrics_cmd_retire(ctx, slots.experts.buffer)
+		}
+	}
+	graph.pending = nil
+	graph.submitted = 0
+	return err == .None ? .None : qwen4_vk_hybrid_vk_failure(executor, err)
+}
+
+@(private)
+qwen4_vk_verify_graph_record_plan :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	graph := &executor.batch.verify_graph
+	cfg := &executor.weights.cfg
+	width, ff := cfg.embedding_length, cfg.expert_ff_len
+	gate_kernel, supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_gate_exps.dtype)
+	limits := executor.ctx.caps.max_compute_workgroup_count
+	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits)
+	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(.Q5_K, width, ff, 0, limits)
+	if !supported || !gate_ok || !down_ok {
+		return .Unsupported_Weights
+	}
+	params := Qwen4_Vk_Verify_Plan_Params{
+		base = {
+			layer = u32(layer),
+			experts = u32(cfg.expert_count),
+			top_k = u32(cfg.expert_used_count),
+			chunks = u32(len(graph.groups)),
+			slabs_per_chunk = u32(qwen4_vk_hybrid_slabs_per_chunk(executor)),
+			stride = u32(executor.slab_stride / 16),
+			up_offset = u32(executor.up_offset / 16),
+			down_offset = u32(executor.down_offset / 16),
+			gate_groups = gate.groups[0],
+			down_groups = down.groups[0],
+		},
+		tokens = u32(tokens),
+		readback_stride = u32(graph.readback_stride),
+	}
+	vk.cmd_barrier_compute(command)
+	vk.cmd_bind_pipeline(command, &graph.plan)
+	qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
+	vk.cmd_push_constants(command, &graph.plan, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, 1, read_bytes = 3*u64(tokens*cfg.expert_used_count)*size_of(u32))
+	return .None
+}
+
+@(private)
+qwen4_vk_verify_graph_record_route :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer, pos, tokens: int,
+	snap: ^Qwen4_Vk_Hybrid_Snapshot, combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
+) -> Qwen4_Vk_Hybrid_Error {
+	batch := executor.batch
+	slots := &batch.verify_graph.layers[layer]
+	cacheable := executor.ctx.metrics == nil && executor.weights.blocks[layer].kind == .Recurrent
+	if cacheable && slots.route_cached {
+		return .None
+	}
+	slots.route_cached = false
+	command, err := vk.cmd_begin_reuse(&executor.ctx, &slots.route)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	defer vk.cmd_abandon_reuse(&command)
+	qwen4_vk_hybrid_barrier_all(&command)
+	if layer == 0 {
+		qwen4_vk_hybrid_host_to_compute(&command)
+		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &command, batch.expand_set, 2, tokens)
+		vk.cmd_barrier_compute(&command)
+	} else {
+		qwen4_vk_hybrid_batch_record_pending_post(executor, batch, &command, layer-1, combine)
+	}
+	trunk_submitted := false
+	qwen4_vk_hybrid_batch_record_dense(executor, batch, &command, layer, pos, tokens, snap, false, &trunk_submitted) or_return
+	qwen4_vk_verify_graph_record_plan(executor, &command, layer, tokens) or_return
+	qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens, int(combine.width))
+	qwen4_vk_decode_graph_end(executor, &command, &slots.route) or_return
+	slots.route_cached = cacheable
+	return .None
+}
+
+@(private)
+qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer, tokens: int) -> Qwen4_Vk_Hybrid_Error {
+	batch := executor.batch
+	graph := &batch.verify_graph
+	slots := &graph.layers[layer]
+	cacheable := executor.ctx.metrics == nil
+	if cacheable && slots.experts_cached {
+		return .None
+	}
+	slots.experts_cached = false
+	command, err := vk.cmd_begin_reuse(&executor.ctx, &slots.experts)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	defer vk.cmd_abandon_reuse(&command)
+	vk.cmd_barrier_compute_to_indirect(&command)
+	qwen4_vk_hybrid_batch_record_shared(executor, batch, &command, layer, tokens, true) or_return
+	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, graph.groups, &graph.indirect) or_return
+	vk.cmd_barrier_compute(&command)
+	qwen4_vk_hybrid_record_batched_down(executor, &command, batch.batched_sets, graph.groups, &graph.indirect) or_return
+	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
+	slots.experts_cached = cacheable
+	return .None
+}
+
+@(private)
+qwen4_vk_verify_graph_record_tail :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
+) -> Qwen4_Vk_Hybrid_Error {
+	batch := executor.batch
+	graph := &batch.verify_graph
+	command, err := vk.cmd_begin_reuse(&executor.ctx, &graph.tail)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	defer vk.cmd_abandon_reuse(&command)
+	qwen4_vk_hybrid_barrier_all(&command)
+	qwen4_vk_hybrid_batch_record_pending_post(executor, batch, &command, len(graph.layers)-1, combine)
+	qwen4_vk_hybrid_batch_record_head(executor, batch, &command, int(combine.tokens), .Verify, true, false) or_return
+	return qwen4_vk_decode_graph_end(executor, &command, &graph.tail)
+}
+
+@(private)
+qwen4_vk_verify_graph_readback :: proc(graph: ^Qwen4_Vk_Verify_Graph, layer: int) -> []u32 {
+	words := slice.from_ptr((^u32)(graph.readback.mapped), len(graph.layers)*graph.readback_stride)
+	return words[layer*graph.readback_stride:][:graph.readback_stride]
+}
+
+@(private)
+qwen4_vk_verify_graph_build_misses :: proc(routes: ^Qwen4_Batch_Routes, tokens: int, misses: []Qwen4_Vk_Verify_Miss) -> bool {
+	qwen4_batch_routes_clear(routes)
+	total := tokens*routes.top_k
+	for miss in misses {
+		if int(miss.expert) >= routes.n_experts || int(miss.index) >= total {
+			return false
+		}
+		routes.expert_scratch.count[miss.expert] += 1
+	}
+	qwen4_batch_routes_prefix(routes, tokens, len(misses))
+	for miss in misses {
+		position := routes.expert_scratch.cursor[miss.expert]
+		routes.entries[position] = {
+			token_idx = i32(miss.index / u32(routes.top_k)),
+			slot = i32(miss.index % u32(routes.top_k)),
+			weight = miss.weight,
+		}
+		routes.expert_scratch.cursor[miss.expert] += 1
+	}
+	return qwen4_batch_routes_split_by_slabs(routes, nil)
+}
+
+@(private)
+qwen4_vk_verify_graph_cpu :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer, tokens: int, pool: ^tensor.Thread_Pool,
+) -> Qwen4_Vk_Hybrid_Error {
+	batch := executor.batch
+	graph := &batch.verify_graph
+	cfg := &executor.weights.cfg
+	result := qwen4_vk_verify_graph_readback(graph, layer)
+	count := int(result[0])
+	if result[1] != 1 || count > tokens*cfg.expert_used_count {
+		return .Unsupported_Weights
+	}
+	elements := tokens*cfg.embedding_length
+	bytes := elements*size_of(f32)
+	if count == 0 {
+		mem.zero(batch.ffn_read_b.mapped, bytes)
+		return .None
+	}
+	moe_start := qwen4_vk_hybrid_tick(executor)
+	route_start := qwen4_vk_hybrid_tick(executor)
+	misses := slice.from_ptr((^Qwen4_Vk_Verify_Miss)(&result[2]), count)
+	if !qwen4_vk_verify_graph_build_misses(&batch.routes, tokens, misses) {
+		return .Unsupported_Weights
+	}
+	ffn := batch.ffn_host_ram[:elements]
+	mem.copy(raw_data(ffn), batch.ffn_read_b.mapped, bytes)
+	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
+	job := Qwen4_Vk_Hybrid_Batch_Cpu_Job{executor = executor, batch = batch, layer = layer, x = ffn, pool = pool}
+	qwen4_vk_hybrid_batch_cpu_job(&job)
+	if !job.ok {
+		return .Unsupported_Weights
+	}
+	mem.copy(batch.ffn_read_b.mapped, raw_data(batch.cpu_partial), bytes)
+	qwen4_vk_hybrid_cpu_elapsed(executor, job.start, graph.layers[layer].experts.buffer, job.end)
+	qwen4_vk_hybrid_elapsed(executor, moe_start, &executor.profile.moe_ns)
+	return .None
+}
+
+@(private)
+qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) {
+	batch := executor.batch
+	graph := &batch.verify_graph
+	entries := tokens*executor.weights.cfg.expert_used_count
+	counts := batch.routes.expert_scratch.count
+	for layer in 0 ..< len(graph.layers) {
+		result := qwen4_vk_verify_graph_readback(graph, layer)
+		ids := result[2+3*entries:][:entries]
+		for &count in counts {
+			count = 0
+		}
+		for expert in ids {
+			counts[expert] += 1
+		}
+		for expert in ids {
+			if count := counts[expert]; count > 0 {
+				residency_prefill_lookup(&executor.residency, layer, int(expert), u32(count))
+				counts[expert] = 0
+			}
+		}
+		cpu_count := int(result[0])
+		gpu_count := entries-cpu_count
+		executor.counters.forwards += 1
+		executor.counters.last_gpu_experts = gpu_count
+		executor.counters.last_cpu_experts = cpu_count
+		executor.counters.gpu_experts += u64(gpu_count)
+		executor.counters.cpu_experts += u64(cpu_count)
+		if gpu_count > 0 {
+			executor.counters.batched_blocks += 1
+		}
+	}
+}
+
+@(private)
+qwen4_vk_verify_graph_run :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, pool: ^tensor.Thread_Pool, pos, tokens: int, snap: ^Qwen4_Vk_Hybrid_Snapshot,
+) -> (err: Qwen4_Vk_Hybrid_Error) {
+	qwen4_vk_verify_graph_init(executor) or_return
+	graph := &executor.batch.verify_graph
+	ctx := &executor.ctx
+	cfg := &executor.weights.cfg
+	top_k := cfg.expert_used_count
+	snap_rec := snap != nil ? snap.recurrent.handle : 0
+	snap_conv := snap != nil ? snap.conv.handle : 0
+	if graph.tokens != tokens || graph.snap_rec != snap_rec || graph.snap_conv != snap_conv {
+		for &slots in graph.layers {
+			slots.route_cached = false
+			if graph.tokens != tokens {
+				slots.experts_cached = false
+			}
+		}
+		graph.tokens = tokens
+		graph.snap_rec = snap_rec
+		graph.snap_conv = snap_conv
+	}
+	for &group, chunk in graph.groups {
+		group = {chunk = chunk, first = chunk*tokens*top_k, count = tokens*top_k}
+	}
+	slabs := executor.residency.slab_for_expert
+	mem.copy(graph.residency.mapped, raw_data(slabs), len(slabs)*size_of(i32))
+	combine := Qwen4_Vk_Hybrid_Batch_Combine_Params{
+		width = u32(cfg.embedding_length), tokens = u32(tokens), top_k = u32(top_k), has_cpu_partial = 1,
+	}
+	defer if err != .None {
+		for &slots in graph.layers[graph.submitted:] {
+			vk.metrics_cmd_discard(ctx, slots.route.buffer)
+			vk.metrics_cmd_discard(ctx, slots.experts.buffer)
+		}
+		if graph.pending != &graph.tail {
+			vk.metrics_cmd_discard(ctx, graph.tail.buffer)
+		}
+		if graph.pending != nil {
+			executor.trunk_bind.poisoned = true
+			qwen4_vk_verify_graph_wait(executor)
+		}
+	}
+	for layer in 0 ..< len(graph.layers) {
+		qwen4_vk_verify_graph_record_route(executor, layer, pos, tokens, snap, &combine) or_return
+		qwen4_vk_verify_graph_record_experts(executor, layer, tokens) or_return
+	}
+	qwen4_vk_verify_graph_record_tail(executor, &combine) or_return
+	for &slots, layer in graph.layers {
+		dense_start := qwen4_vk_hybrid_tick(executor)
+		graph.ready_value += 1
+		if submit_err := vk.cmd_submit_reuse(ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+		}
+		graph.pending = &slots.experts
+		graph.submitted += 1
+		executor.counters.expert_dispatches += u64(2*len(graph.groups))
+		wait_start := qwen4_vk_hybrid_tick(executor)
+		if wait_err := vk.wait_timeline_semaphore(ctx, graph.ready, graph.ready_value); wait_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+		}
+		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
+		qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
+		qwen4_vk_verify_graph_cpu(executor, layer, tokens, pool) or_return
+	}
+	if submit_err := vk.cmd_submit_reuse(ctx, &graph.tail); submit_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+	}
+	graph.pending = &graph.tail
+	route_start := qwen4_vk_hybrid_tick(executor)
+	qwen4_vk_verify_graph_account(executor, tokens)
+	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
+	wait_start := qwen4_vk_hybrid_tick(executor)
+	qwen4_vk_verify_graph_wait(executor) or_return
+	qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
+	return .None
+}

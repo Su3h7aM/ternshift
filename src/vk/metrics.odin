@@ -426,7 +426,7 @@ queue_submit_batch :: proc(
 ) -> vulkan.Result {
 	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
 	if ctx.metrics != nil && ctx.metrics.submissions != nil && result == .SUCCESS {
-		ctx.metrics.step.submits += u64(len(infos))
+		ctx.metrics.step.submits += 1
 	}
 	return result
 }
