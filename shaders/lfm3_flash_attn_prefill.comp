@@ -12,8 +12,8 @@
 // (`Lfm3_Vk_Attn_Params`), so the executor can adopt this kernel by swapping the
 // pipeline and its dispatch geometry. The KV cache is the same
 // `[max_seq][n_head_kv * head_dim]` F32 layout written by
-// lfm3_qk_norm_rope_kv; a binary16 cache (`kv_cache_f16 != 0`) is not handled
-// here because the executor always keeps the cache in F32.
+// lfm3_qk_norm_rope_kv, or two packed binary16 values per uint when
+// `kv_cache_f16 != 0` (same packing as lfm3_gqa_attn.comp).
 //
 // Geometry
 //   - One workgroup owns `BQ = 32` consecutive query rows of one query head and
@@ -74,12 +74,22 @@ layout(binding = 1) writeonly buffer Out {
 	float out_data[];
 };
 
+// The cache is aliased as uvec4 (F32, four elements) and uvec2 (packed
+// binary16, four elements) views of the same bindings.
 layout(binding = 2) readonly buffer KCache {
-	vec4 k_data[];
+	uvec4 k_data[];
 };
 
 layout(binding = 3) readonly buffer VCache {
-	vec4 v_data[];
+	uvec4 v_data[];
+};
+
+layout(binding = 2) readonly buffer KCacheHalf {
+	uvec2 k_data_half[];
+};
+
+layout(binding = 3) readonly buffer VCacheHalf {
+	uvec2 v_data_half[];
 };
 
 layout(binding = 4) readonly buffer Gate {
@@ -190,8 +200,17 @@ void main() {
 			const uint chunk = index - stage_key * chunks;
 			const uint key_abs = min(tile_start + stage_key, last_key);
 			const uint src = (key_abs * kv_dim + cache_head) >> 2u;
-			const vec4 k_row = k_data[src + chunk];
-			const vec4 v_row = v_data[src + chunk];
+			vec4 k_row;
+			vec4 v_row;
+			if (params.kv_cache_f16 != 0u) {
+				const uvec2 kh = k_data_half[src + chunk];
+				const uvec2 vh = v_data_half[src + chunk];
+				k_row = vec4(unpackHalf2x16(kh.x), unpackHalf2x16(kh.y));
+				v_row = vec4(unpackHalf2x16(vh.x), unpackHalf2x16(vh.y));
+			} else {
+				k_row = uintBitsToFloat(k_data[src + chunk]);
+				v_row = uintBitsToFloat(v_data[src + chunk]);
+			}
 			tile_k[stage_key * K_VEC_STRIDE + chunk] = k_row;
 			tile_v[stage_key * V_VEC_STRIDE + 2u * chunk] = v_row.xy;
 			tile_v[stage_key * V_VEC_STRIDE + 2u * chunk + 1u] = v_row.zw;

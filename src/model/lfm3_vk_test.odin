@@ -2260,3 +2260,13 @@ test_lfm3_vk_attn_fused_parity :: proc(t: ^testing.T) {
 	testing.expectf(t, diff < 2e-2, "fused attention diverged by %v", diff)
 	testing.expect(t, picked[0] == picked[1], "fused attention changed the greedy tokens")
 }
+
+@(test)
+test_lfm3_vk_kv_cache_bytes_packed_f16 :: proc(t: ^testing.T) {
+	// Two bytes per element: half of the F32 layout.
+	max_seq, dim := 4096, 512
+	f32_bytes := u64(max_seq) * u64(dim) * u64(size_of(f32))
+	testing.expect_value(t, lfm3_vk_kv_cache_bytes(max_seq, dim), f32_bytes / 2)
+	testing.expect_value(t, lfm3_vk_kv_cache_bytes(max_seq, dim) % 4, u64(0))
+	testing.expect_value(t, LFM3_VK_KV_CACHE_F16, u32(1))
+}
