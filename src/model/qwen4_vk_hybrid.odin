@@ -730,9 +730,6 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	profile_enabled:   bool,
 	profile:           Qwen4_Vk_Hybrid_Profile,
 	last_vk_error:     vk.Vk_Error,
-	// max_workgroup_count is the device's maxComputeWorkGroupCount, read once
-	// at init so every GEMV dispatch plan is checked against it.
-	max_workgroup_count: [3]u32,
 	// residency_profile/profile_path borrow the caller's heat profile (see
 	// Qwen4_Vk_Hybrid_Options); saved on clean destroy when tokens were
 	// recorded. Nil profile = off.
@@ -803,7 +800,6 @@ qwen4_vk_hybrid_init :: proc(
 	if built.ctx.caps.subgroup_size != 64 {
 		return .Unsupported_Device
 	}
-	built.max_workgroup_count = vk.query_max_workgroup_count(&built.ctx)
 	if !qwen4_vk_hybrid_weights_supported(&built) {
 		return .Unsupported_Weights
 	}
@@ -4971,7 +4967,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 		return .Invalid_Argument
 	}
 	pipeline := &executor.pipelines.gemv[int(kernel)]
-	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.max_workgroup_count)
+	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}

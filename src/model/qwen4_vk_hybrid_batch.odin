@@ -1675,7 +1675,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	case .F32, .BF16, .Q8_0, .IQ4_XS:
 		return .Unsupported_Weights
 	}
-	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.max_workgroup_count)
+	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.ctx.caps.max_compute_workgroup_count)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
