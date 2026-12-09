@@ -7,6 +7,7 @@
 // absolute position is pos = pos_offset + t. Buffers are token-major:
 //   Query/Key/Value/Gate/Index_Query: [token][...]
 //   Pool_Scores:  [token][pool]            (stride = seq_len / kpool)
+//                 reused by split decode as [split][head][acc..., max, sum]
 //   Token_List:   [token][top_k + kpool]   (count, then sorted positions)
 //   K/V_Cache:    [absolute position][...] (persistent across batches)
 //   Index_Keys:   [absolute position][idx_dim] raw keys (full sequence)
@@ -21,7 +22,8 @@
 // K-cache construction for pools completed by this batch (workgroups with
 // gl_WorkGroupID.y != 0 and x >= idx_heads return immediately); 2 causal
 // rectified index scores per token; 3 exact top-pool token list per token;
-// 4 causal online-softmax GQA over that list or the dense prefix.
+// 4 causal online-softmax GQA over that list or the dense prefix;
+// 5 F16 decode attention partials; 6 merge the decode partials and gate.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer Query {
@@ -157,6 +159,28 @@ const uint QSA_KV_F16_BIT = 0x80000000u;
 // Operation 0 rotates Q in place inside q_packed; operation 4 reads the gate
 // from the same buffer. Output stays token-major [token][head][head_dim].
 const uint QSA_INTERLEAVED_BIT = 0x40000000u;
+const uint QSA_DECODE_SPLIT_SIZE = 128u;
+
+uint decode_partial_base(uint head, uint split) {
+	return (split * params.n_head + head) * (params.head_dim + 2u);
+}
+
+float attention_sum(float value) {
+	float sum = subgroupAdd(value);
+	if (gl_NumSubgroups == 1u) {
+		return sum;
+	}
+	if (subgroupElect()) {
+		row_values[gl_SubgroupID] = sum;
+	}
+	barrier();
+	float total = 0.0;
+	for (uint subgroup_index = 0u; subgroup_index < gl_NumSubgroups; ++subgroup_index) {
+		total += row_values[subgroup_index];
+	}
+	barrier();
+	return total;
+}
 
 uint pool_score_key(float score) {
 	uint bits = floatBitsToUint(score);
@@ -389,9 +413,9 @@ void main() {
 		return;
 	}
 
-	if (op == 4u) {
+	if (op >= 4u && op <= 6u) {
 		uint head = gl_WorkGroupID.x;
-		if (head >= params.n_head || visible == 0u) {
+		if (head >= params.n_head || visible == 0u || (op != 4u && (!kv_f16 || params.token_count != 1u))) {
 			return;
 		}
 		uint kv_head = head * params.n_head_kv / params.n_head;
@@ -403,32 +427,68 @@ void main() {
 		bool sparse = visible > params.top_k;
 		uint attention_count = sparse ? token_list.values[list_base] : visible;
 		if (kv_f16) {
-			uint d0 = lane << 1u;
-			uint d1 = (lane + 64u) << 1u;
-			vec2 q0 = vec2(query_data.values[query_read + d0], query_data.values[query_read + d0 + 1u]);
-			vec2 q1 = vec2(query_data.values[query_read + d1], query_data.values[query_read + d1 + 1u]);
+			uint pair0 = gl_LocalInvocationID.x;
+			uint pair1 = pair0 + gl_WorkGroupSize.x;
+			uint d0 = pair0 << 1u;
+			uint d1 = pair1 << 1u;
 			vec2 acc0 = vec2(0.0);
 			vec2 acc1 = vec2(0.0);
 			float running_max = -uintBitsToFloat(0x7f800000u);
 			float running_sum = 0.0;
-			uint kv_pair_stride = kv_dim >> 1u;
-			uint head_pair_base = cache_head_base >> 1u;
-			for (uint item = 0u; item < attention_count; ++item) {
-				uint t = sparse ? token_list.values[list_base + 1u + item] : item;
-				uint pair_base = t * kv_pair_stride + head_pair_base;
-				vec2 k0 = unpackHalf2x16(k_cache.values[pair_base + lane]);
-				vec2 k1 = unpackHalf2x16(k_cache.values[pair_base + lane + 64u]);
-				float partial = fma(q0.x, k0.x, fma(q0.y, k0.y, fma(q1.x, k1.x, q1.y * k1.y)));
-				float score = subgroupAdd(partial) * params.scale;
-				float next_max = max(running_max, score);
-				float correction = exp(running_max - next_max);
-				float weight = exp(score - next_max);
-				running_sum = running_sum * correction + weight;
-				vec2 v0 = unpackHalf2x16(v_cache.values[pair_base + lane]);
-				vec2 v1 = unpackHalf2x16(v_cache.values[pair_base + lane + 64u]);
-				acc0 = acc0 * correction + weight * v0;
-				acc1 = acc1 * correction + weight * v1;
-				running_max = next_max;
+			if (op == 6u) {
+				uint splits = (attention_count + QSA_DECODE_SPLIT_SIZE - 1u) / QSA_DECODE_SPLIT_SIZE;
+				for (uint split = 0u; split < splits; ++split) {
+					uint base = decode_partial_base(head, split);
+					float split_max = pool_scores.values[base + params.head_dim];
+					float next_max = max(running_max, split_max);
+					float correction = exp(running_max - next_max);
+					float weight = exp(split_max - next_max);
+					running_sum = running_sum * correction + weight * pool_scores.values[base + params.head_dim + 1u];
+					vec2 part0 = vec2(pool_scores.values[base + d0], pool_scores.values[base + d0 + 1u]);
+					vec2 part1 = vec2(pool_scores.values[base + d1], pool_scores.values[base + d1 + 1u]);
+					acc0 = acc0 * correction + weight * part0;
+					acc1 = acc1 * correction + weight * part1;
+					running_max = next_max;
+				}
+			} else {
+				uint first = op == 5u ? gl_WorkGroupID.z * QSA_DECODE_SPLIT_SIZE : 0u;
+				uint end = op == 5u ? min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
+				if (op == 5u && first >= end) {
+					return;
+				}
+				vec2 q0 = vec2(query_data.values[query_read + d0], query_data.values[query_read + d0 + 1u]);
+				vec2 q1 = vec2(query_data.values[query_read + d1], query_data.values[query_read + d1 + 1u]);
+				uint kv_pair_stride = kv_dim >> 1u;
+				uint head_pair_base = cache_head_base >> 1u;
+				for (uint item = first; item < end; ++item) {
+					uint t = sparse ? token_list.values[list_base + 1u + item] : item;
+					uint pair_base = t * kv_pair_stride + head_pair_base;
+					vec2 k0 = unpackHalf2x16(k_cache.values[pair_base + pair0]);
+					vec2 k1 = unpackHalf2x16(k_cache.values[pair_base + pair1]);
+					float partial = fma(q0.x, k0.x, fma(q0.y, k0.y, fma(q1.x, k1.x, q1.y * k1.y)));
+					float score = attention_sum(partial) * params.scale;
+					float next_max = max(running_max, score);
+					float correction = exp(running_max - next_max);
+					float weight = exp(score - next_max);
+					running_sum = running_sum * correction + weight;
+					vec2 v0 = unpackHalf2x16(v_cache.values[pair_base + pair0]);
+					vec2 v1 = unpackHalf2x16(v_cache.values[pair_base + pair1]);
+					acc0 = acc0 * correction + weight * v0;
+					acc1 = acc1 * correction + weight * v1;
+					running_max = next_max;
+				}
+				if (op == 5u) {
+					uint base = decode_partial_base(head, gl_WorkGroupID.z);
+					pool_scores.values[base + d0] = acc0.x;
+					pool_scores.values[base + d0 + 1u] = acc0.y;
+					pool_scores.values[base + d1] = acc1.x;
+					pool_scores.values[base + d1 + 1u] = acc1.y;
+					if (pair0 == 0u) {
+						pool_scores.values[base + params.head_dim] = running_max;
+						pool_scores.values[base + params.head_dim + 1u] = running_sum;
+					}
+					return;
+				}
 			}
 			float inv_sum = 1.0 / running_sum;
 			uint out0 = query_base + d0;

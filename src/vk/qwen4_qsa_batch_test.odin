@@ -10,6 +10,7 @@ import "core:math"
 import "core:slice"
 import "core:testing"
 import "../cpu"
+import "../quant"
 
 Qwen4_QSA_Batch_Params :: struct #packed {
 	operation:   u32,
@@ -221,6 +222,155 @@ qwen4_qsa_batch_params :: proc(
 		freq_base   = QWEN4_QSA_FREQ_BASE,
 		eps         = QWEN4_QSA_EPS,
 		scale       = QWEN4_QSA_SCALE,
+	}
+}
+
+@(test)
+qwen4_qsa_split_decode_short_matches_serial :: proc(t: ^testing.T) {
+	qwen4_qsa_split_decode_matches_serial(t, {37, 257})
+}
+
+@(test)
+qwen4_qsa_split_decode_long_matches_serial :: proc(t: ^testing.T) {
+	qwen4_qsa_split_decode_matches_serial(t, {
+		QWEN4_QSA_TOP_K, QWEN4_QSA_TOP_K+1, QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL, 32_767, 32_768,
+	})
+}
+
+qwen4_qsa_split_decode_matches_serial :: proc(t: ^testing.T, context_lengths: []int) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA split decode test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	if ctx.caps.subgroup_size != 64 {
+		fmt.printfln("skipping Qwen4 QSA split decode test: requires Wave64")
+		return
+	}
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+	SPLIT_SIZE :: 128
+	LIST_WORDS :: QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL
+	MAX_SPLITS :: (LIST_WORDS-1+SPLIT_SIZE-1)/SPLIT_SIZE
+	SCRATCH_WORDS :: MAX_SPLITS*QWEN4_QSA_N_HEAD*(QWEN4_QSA_HEAD_DIM+2)
+	Q_WIDTH :: QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM
+	KV_WIDTH :: QWEN4_QSA_N_HEAD_KV*QWEN4_QSA_HEAD_DIM
+	FLAGS :: u32(0xc000_0000)
+
+	q_packed: [2*Q_WIDTH]f32
+	qwen4_fill_random(q_packed[:], 0xa501, 4)
+	query, query_ok := qwen4_upload_f32(t, &ctx, q_packed[:])
+	if !query_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &query)
+	max_seq := context_lengths[len(context_lengths)-1]
+	cache_data := make([]u16, max_seq*KV_WIDTH)
+	defer delete(cache_data)
+	kv: [2]Buffer
+	defer {
+		for &buffer in kv {
+			destroy_buffer(&ctx, &buffer)
+		}
+	}
+	rng := u32(0xa502)
+	for &buffer in kv {
+		for &component in cache_data {
+			component = quant.f32_to_f16(qwen4_rand(&rng))
+		}
+		ok: bool
+		buffer, ok = qwen4_upload_raw(t, &ctx, slice.to_bytes(cache_data))
+		if !ok {
+			return
+		}
+	}
+	scratch, scratch_ok := qwen4_buffer_create(t, &ctx, SCRATCH_WORDS*size_of(f32), .Device_Local)
+	if !scratch_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &scratch)
+	list, list_ok := qwen4_buffer_create(t, &ctx, LIST_WORDS*size_of(u32), .Device_Local)
+	if !list_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &list)
+	output, output_ok := qwen4_buffer_create(t, &ctx, Q_WIDTH*size_of(f32), .Readback)
+	if !output_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &output)
+	buffers: [16]^Buffer
+	for &buffer in buffers {
+		buffer = &query
+	}
+	buffers[5] = &kv[0]
+	buffers[6] = &kv[1]
+	buffers[12] = &scratch
+	buffers[13] = &list
+	buffers[14] = &output
+
+	scores := make([]f32, max_seq/QWEN4_QSA_KPOOL)
+	defer delete(scores)
+	for visible in context_lengths {
+		sparse := visible > QWEN4_QSA_TOP_K
+		if sparse {
+			visible_scores := scores[:visible/QWEN4_QSA_KPOOL]
+			for &score, pool in visible_scores {
+				score = f32((pool*37)%101)
+				if visible == 32_768 && pool%31 != 0 {
+					score = -math.INF_F32
+				}
+			}
+			if !testing.expect_value(t, upload_bytes(&ctx, &scratch, slice.to_bytes(visible_scores)), Vk_Error.None) {
+				return
+			}
+		}
+		serial: [Q_WIDTH]f32
+		for pass in 0 ..< 2 {
+			split_decode := pass == 1
+			command, command_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, command_err, Vk_Error.None) {
+				return
+			}
+			defer cmd_cancel(&command)
+			cmd_bind_pipeline(&command, &pipeline.pipeline)
+			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+				return
+			}
+			params := qwen4_qsa_batch_params(FLAGS|4, visible, visible-1, 1)
+			if !split_decode && sparse {
+				params.operation = FLAGS|3
+				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+				cmd_dispatch(&command, 1)
+				cmd_barrier_compute(&command)
+			}
+			params.operation = FLAGS|4
+			if split_decode {
+				count_bound := min(visible, QWEN4_QSA_TOP_K+visible%QWEN4_QSA_KPOOL)
+				params.operation = FLAGS|5
+				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+				cmd_dispatch(&command, QWEN4_QSA_N_HEAD, 1, u32((count_bound+SPLIT_SIZE-1)/SPLIT_SIZE))
+				cmd_barrier_compute(&command)
+				params.operation = FLAGS|6
+			}
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&command, QWEN4_QSA_N_HEAD)
+			cmd_barrier_host_read(&command)
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
+			got := slice.from_ptr((^f32)(output.mapped), Q_WIDTH)
+			if split_decode {
+				qwen4_qsa_batch_expect_max_abs(t, got, serial[:], fmt.tprintf("split decode at context %d", visible))
+			} else {
+				copy(serial[:], got)
+			}
+		}
 	}
 }
 
