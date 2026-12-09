@@ -36,6 +36,8 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - The engine has two runtime profiles: `Balanced` (default) and `Performance` (CLI `--profile balanced|performance`).
 - `Balanced` is not a set of hard caps. It uses as much of the hardware as it can, but must never saturate the machine or freeze the desktop; coexistence with other apps is left to the OS (low scheduling and I/O priority, short GPU submissions, VRAM/RAM sized from what is free with a small margin).
 - `Performance` takes the whole machine.
+- Quality and speed are a trade-off, not exact gates: no bitwise parity is required. Judge quality by PPL, KLD and top-1 agreement against the speed gained.
+- Regressions follow the same trade-off. A slowdown in any metric (prefill, decode, MTP, Balanced, VRAM, latency) is acceptable only when it buys a much larger gain elsewhere. Every change reports before/after for the metrics it can affect, measured on matched conditions (same residency, heat, page cache, profile, uninstrumented), and names any regression with its justification.
 - Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
 
 ## Shared hardware lock (agents)
