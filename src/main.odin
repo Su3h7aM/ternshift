@@ -115,8 +115,12 @@ options:
 	)
 }
 
+// MAX_THREADS bounds an explicit --threads. The pool creates one OS thread per
+// worker, so a typo must fail before anything is allocated.
+MAX_THREADS :: 1024
+
 // OPTION_FLAGS names the options that take no value: their presence alone
-// means true.
+// means true, and an explicit `=0`/`=false` turns them off.
 OPTION_FLAGS :: []string{"profile-vk", "chat"}
 
 // Options is a parsed command line: the positional arguments in order and the
@@ -156,8 +160,12 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 		if !slice.contains(allowed, name) {
 			fail(fmt.tprintf("unknown option --%s", name))
 		}
-		if !has_value && slice.contains(OPTION_FLAGS, name) {
-			value = "1"
+		if slice.contains(OPTION_FLAGS, name) {
+			if !has_value {
+				value = "1"
+			} else {
+				value = option_bool_value(name, value)
+			}
 		} else if !has_value {
 			if index >= len(args) {
 				fail(fmt.tprintf("option --%s needs a value", name))
@@ -186,10 +194,26 @@ option_string :: proc(options: ^Options, name, fallback: string) -> string {
 	return value
 }
 
+// option_bool_value normalizes the explicit value of a no-value flag. `--chat`
+// alone is true; `--chat=1`, `=true`, `=yes` and `=on` are true while
+// `--chat=0`, `=false`, `=no` and `=off` are false. Anything else fails, so a
+// typo cannot silently switch a mode on.
+@(private = "file")
+option_bool_value :: proc(name, value: string) -> string {
+	switch {
+	case value == "1", strings.equal_fold(value, "true"), strings.equal_fold(value, "yes"), strings.equal_fold(value, "on"):
+		return "1"
+	case value == "0", strings.equal_fold(value, "false"), strings.equal_fold(value, "no"), strings.equal_fold(value, "off"):
+		return "0"
+	}
+	fail(fmt.tprintf("option --%s needs 1/0, true/false, yes/no or on/off, got %q", name, value))
+}
+
 // option_flag reports whether a no-value flag such as `--profile-vk` was given.
+// An explicit `=0` or `=false` turns it off.
 option_flag :: proc(options: ^Options, name: string) -> bool {
-	_, found := options.named[name]
-	return found
+	value, found := options.named[name]
+	return found && value != "0"
 }
 
 // option_int returns an integer option, or `fallback` when absent.
@@ -229,6 +253,22 @@ option_u64 :: proc(options: ^Options, name: string, fallback: u64) -> u64 {
 		fail(fmt.tprintf("option --%s needs an unsigned integer, got %q", name, value))
 	}
 	return parsed
+}
+
+// threads_in_range reports whether an explicit worker count can be handed to a
+// thread pool.
+threads_in_range :: proc(threads: int) -> bool {
+	return threads >= 0 && threads <= MAX_THREADS
+}
+
+// option_threads reads --threads and rejects a count outside the pool's bounds.
+// Zero means the execution profile's own count (every physical core).
+option_threads :: proc(options: ^Options) -> int {
+	threads := option_int(options, "threads", 0)
+	if !threads_in_range(threads) {
+		fail(fmt.tprintf("option --threads must be between 0 and %d, got %d", MAX_THREADS, threads))
+	}
+	return threads
 }
 
 // model_path takes the first positional argument as the model file.
@@ -271,6 +311,44 @@ options_flag_takes_no_value :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(options.positional), 1)
 	testing.expect(t, option_flag(&options, "profile-vk"))
 	testing.expect_value(t, option_string(&options, "device", "auto"), "vk")
+}
+
+@(test)
+options_flag_explicit_value_is_parsed_as_a_bool :: proc(t: ^testing.T) {
+	allowed := []string{"chat", "profile-vk"}
+	cases := [?]struct {
+		args: []string,
+		chat: bool,
+		vk:   bool,
+	}{
+		{[]string{"--chat"}, true, false},
+		{[]string{"--chat=1"}, true, false},
+		{[]string{"--chat=0", "--profile-vk"}, false, true},
+		{[]string{"--chat=false", "--profile-vk=0"}, false, false},
+		{[]string{"--chat=TRUE", "--profile-vk=on"}, true, true},
+	}
+	for c in cases {
+		options := options_parse(c.args, allowed)
+		defer options_destroy(&options)
+		testing.expect_value(t, option_flag(&options, "chat"), c.chat)
+		testing.expect_value(t, option_flag(&options, "profile-vk"), c.vk)
+	}
+
+	testing.expect_value(t, option_bool_value("chat", "no"), "0")
+	testing.expect_value(t, option_bool_value("chat", "Yes"), "1")
+}
+
+@(test)
+threads_option_rejects_out_of_range_counts :: proc(t: ^testing.T) {
+	testing.expect(t, threads_in_range(0), "zero means the profile's own count")
+	testing.expect(t, threads_in_range(1))
+	testing.expect(t, threads_in_range(MAX_THREADS))
+	testing.expect(t, !threads_in_range(-1), "a negative worker count is invalid")
+	testing.expect(t, !threads_in_range(MAX_THREADS + 1), "a huge worker count is a typo")
+
+	options := options_parse([]string{"model.gguf", "--threads", "6"}, []string{"threads"})
+	defer options_destroy(&options)
+	testing.expect_value(t, option_threads(&options), 6)
 }
 
 @(test)

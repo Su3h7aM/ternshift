@@ -24,17 +24,17 @@ Execution_Profile :: enum {
 	Performance,
 }
 
-// VRAM_TOTAL_USED_CEILING_BYTES caps total VRAM use (already-used VRAM plus
-// this run's budget) in both profiles. On the 8 GiB card measured for this
-// project, total VRAM use above roughly 7.4 GiB pushes the driver and
-// compositor into eviction thrash (about a 2x slowdown), and a 7 GiB budget
-// alone let the peak reach ~7.2-7.3 GiB. So a run's budget is also limited
-// to whatever room remains below this ceiling, on top of its free-VRAM margin.
-VRAM_TOTAL_USED_CEILING_BYTES :: u64(13 << 29) // 6.5 GiB
-
 // BALANCED_VRAM_MARGIN_BYTES is free VRAM a balanced run leaves for the
 // compositor, driver bookkeeping and allocator fragmentation.
 BALANCED_VRAM_MARGIN_BYTES :: u64(1024 << 20)
+
+// BALANCED_VRAM_SLACK_BYTES is the extra room a balanced run keeps between its
+// planned VRAM use and the card's full size, on top of the free-VRAM margin. On
+// the measured 8 GiB card total use above roughly 7.4 GiB thrashes the driver
+// and compositor, and a 7 GiB budget alone reached a ~7.2-7.3 GiB peak, so this
+// slack fixes the balanced ceiling at the known-safe 6.5 GiB there while still
+// following a larger card.
+BALANCED_VRAM_SLACK_BYTES :: u64(512 << 20)
 
 // PERFORMANCE_VRAM_MARGIN_BYTES leaves only driver and scanout headroom.
 PERFORMANCE_VRAM_MARGIN_BYTES :: u64(768 << 20)
@@ -82,7 +82,9 @@ LINUX_DRM_CARD_SCAN_LIMIT :: 16
 // source is missing, so a partial snapshot still yields a safe budget.
 //
 // `vram_*` describe the largest DRM card; `physical_cores` counts unique
-// (package, core) pairs and `logical_cores` counts hardware threads.
+// (package, core) pairs and `logical_cores` counts hardware threads. A zero
+// `vram_total_bytes` means the host reported no VRAM at all, which is not the
+// same as a card with no room left.
 Linux_Resource_Snapshot :: struct {
 	mem_total_bytes:     u64,
 	mem_available_bytes: u64,
@@ -113,10 +115,14 @@ Gpu_Hints :: struct {
 // slab cache, plus the scheduling and GPU hints that make the profile concrete.
 //
 // A zero budget means the host reported nothing usable, not "unlimited".
+// `vram_known` separates "the card has no free VRAM left" (true) from "the host
+// exposed no VRAM counter" (false), which callers that auto-detect a device
+// budget must not conflate.
 Resource_Budget :: struct {
 	profile:           Execution_Profile,
 	threads:           int,
 	vram_budget_bytes: u64,
+	vram_known:        bool,
 	ram_budget_bytes:  u64,
 	schedule:          Scheduling_Hints,
 	gpu:               Gpu_Hints,
@@ -286,15 +292,36 @@ linux_parse_cpu_topology :: proc(text: string) -> (physical, logical: int) {
 	return physical, logical
 }
 
+// os_profile_vram_total_used_ceiling is the total VRAM use (other clients plus
+// this run's budget) a profile tolerates on a card of `vram_total_bytes`.
+// Balanced reserves its margin plus slack below the card's full size so the
+// compositor keeps a frame; Performance claims the whole card and only its
+// free-VRAM margin applies. A missing reading (zero total) yields zero, so
+// nothing is planned.
+os_profile_vram_total_used_ceiling :: proc(profile: Execution_Profile, vram_total_bytes: u64) -> u64 {
+	switch profile {
+	case .Balanced:
+		return profile_sat_sub(
+			vram_total_bytes,
+			BALANCED_VRAM_MARGIN_BYTES + BALANCED_VRAM_SLACK_BYTES,
+		)
+	case .Performance:
+		return vram_total_bytes
+	}
+	return 0
+}
+
 // os_profile_compute_budget turns a snapshot into a budget for one profile.
 // It is pure: it reads nothing, so synthetic snapshots test the same code.
 //
 // VRAM is sized from the free VRAM the sysfs counters report (Vulkan's
 // VK_EXT_memory_budget reports zero on this RADV) minus the profile's margin,
-// and never lets total VRAM use (already used plus this budget) cross
-// VRAM_TOTAL_USED_CEILING_BYTES. RAM is sized from MemAvailable minus the
-// profile's margin. Neither profile reserves a fixed percentage of the
-// machine: an idle host runs at full speed in both.
+// and never lets total VRAM use (already used plus this budget) cross the
+// profile's ceiling for that card size: Balanced keeps its margin plus slack
+// free below the card's full size, Performance may plan up to the whole card.
+// RAM is sized from MemAvailable minus the profile's margin. Neither profile
+// reserves a fixed percentage of the machine: an idle host runs at full speed in
+// both.
 //
 // Explicit positive overrides replace the computed value for their field.
 os_profile_compute_budget :: proc(
@@ -311,7 +338,9 @@ os_profile_compute_budget :: proc(
 		gpu      = os_profile_gpu_hints(profile),
 	}
 	free_vram := profile_sat_sub(snap.vram_total_bytes, snap.vram_used_bytes)
-	total_room := profile_sat_sub(VRAM_TOTAL_USED_CEILING_BYTES, snap.vram_used_bytes)
+	ceiling := os_profile_vram_total_used_ceiling(profile, snap.vram_total_bytes)
+	total_room := profile_sat_sub(ceiling, snap.vram_used_bytes)
+	budget.vram_known = snap.vram_total_bytes > 0 || explicit_vram_bytes > 0
 	switch profile {
 	case .Balanced:
 		budget.vram_budget_bytes = min(

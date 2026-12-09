@@ -39,9 +39,9 @@ option_device :: proc(options: ^Options) -> Device {
 
 // option_profile reads --profile. `balanced` is the default: the run cooperates
 // with the compositor and other applications. `performance` takes the machine and
-// is what every benchmark uses.
-option_profile :: proc(options: ^Options) -> model.Execution_Profile {
-	value := option_string(options, "profile", "balanced")
+// is what every benchmark uses, so a benchmark command passes it as `fallback`.
+option_profile :: proc(options: ^Options, fallback := "balanced") -> model.Execution_Profile {
+	value := option_string(options, "profile", fallback)
 	switch value {
 	case "balanced":
 		return .Balanced
@@ -127,6 +127,11 @@ Engine :: union {
 // Qwen4. The CPU weight views borrow `file`, so the file must stay open until
 // the engine is gone; `close_session` tears the parts down in the reverse order
 // of `open_session`.
+//
+// `ctx` is the effective decode budget: the requested positions clamped to the
+// model context and used for every engine allocation. Commands validate prompt,
+// decode and scoring positions against it, not against their own option, so a
+// request larger than the model can never walk past the allocated caches.
 Session :: struct {
 	file:              ^gguf.File,
 	arch:              Model_Arch,
@@ -136,15 +141,17 @@ Session :: struct {
 	engine:            Engine,
 	exec_profile:      model.Execution_Profile,
 	cpu_threads:       int,
+	ctx:               int,
 	gpu_submit_tokens: int,
 }
 
 // open_session loads `path` and sizes the decode budget to `max_seq` positions
-// (clamped to the model context) with `threads` CPU worker threads; zero means
-// the execution profile's thread count (all physical cores). `device` picks the
-// backend and `exec_profile` selects the Balanced/Performance policy, which also
-// decides the Vulkan queue priority and prefill submission slicing. `vk_profile`
-// turns on GPU timestamps for the Vulkan backend.
+// clamped to the model context and stored as `session.ctx` with `threads` CPU
+// worker threads; zero means the execution profile's thread count (all physical
+// cores). `device` picks the backend and `exec_profile` selects the
+// Balanced/Performance policy, which also decides the Vulkan queue priority and
+// prefill submission slicing. `vk_profile` turns on GPU timestamps for the
+// Vulkan backend.
 // `score_batch` (0 by default) sizes the Vulkan all-rows logits scorer that
 // `session_forward_all_logits` needs; perplexity passes its scored-token count
 // and every other command leaves it at zero so no scorer memory is allocated.
@@ -220,6 +227,7 @@ open_session :: proc(
 		}
 		session.weights = weights
 		positions := clamp_positions(max_seq, session.weights.cfg.context_length)
+		session.ctx = positions
 
 		if device == .Cpu {
 			if !open_cpu_engine(session, positions, resources.threads) {
@@ -243,13 +251,14 @@ open_session :: proc(
 		}
 		session.qwen4 = weights
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
+		session.ctx = positions
 
 		if device == .Cpu {
 			if failure := open_qwen4_cpu_engine(session, positions, resources.threads); failure != "" {
 				fmt.eprintfln("ternshift: %s", failure)
 				return session, false
 			}
-		} else if failure := open_qwen4_vk_engine(session, positions, resources.threads, resources.vram_budget_bytes, vk_profile); failure != "" {
+		} else if failure := open_qwen4_vk_engine(session, positions, resources.threads, qwen4_vk_vram_budget_for(resources), vk_profile); failure != "" {
 			if device == .Vk {
 				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", failure)
 				return session, false
@@ -284,6 +293,26 @@ clamp_positions :: proc(max_seq, context_length: int) -> int {
 	return max_seq
 }
 
+// QWEN4_HYBRID_MIN_EXPLICIT_VRAM_BYTES is the smallest non-zero budget the Qwen4
+// hybrid executor accepts as an explicit plan.
+QWEN4_HYBRID_MIN_EXPLICIT_VRAM_BYTES :: u64(1)
+
+// qwen4_vk_vram_budget_for maps the OS budget to the hybrid executor option.
+// The executor reads a zero `vram_total_bytes` as "no caller budget, detect the
+// device heap", so an unknown reading (no sysfs VRAM counter) passes zero and
+// lets the executor measure the card itself. A measured zero is different: the
+// card has no free VRAM left, and passing zero would make the executor plan
+// again for a budget the OS already refused, so it becomes the smallest
+// explicit plan instead.
+qwen4_vk_vram_budget_for :: proc(resources: model.Resource_Budget) -> u64 {
+	if !resources.vram_known {
+		return 0
+	}
+	if resources.vram_budget_bytes == 0 {
+		return QWEN4_HYBRID_MIN_EXPLICIT_VRAM_BYTES
+	}
+	return resources.vram_budget_bytes
+}
 
 // open_cpu_engine allocates the host forward pass for a budget of `budget`
 // positions. The engine is attached to the session first, so a failure part way
@@ -436,9 +465,10 @@ qwen4_residency_load :: proc(session: ^Session, out: ^model.Residency_Profile) -
 // open_qwen4_vk_engine uploads the dense trunk and the routed-expert slabs to a
 // Vulkan device and keeps the host side of the hybrid driver (state, kernel
 // workspace and pool) beside it. `profile` turns on the executor's wall-clock
-// stage counters. It returns an empty string on success; on failure every part
-// already acquired is released and the message names the stage, including the
-// Vulkan failure behind a generic executor error.
+// stage counters. `vram_budget_bytes` is already mapped by
+// `qwen4_vk_vram_budget_for`. It returns an empty string on success; on failure
+// every part already acquired is released and the message names the stage,
+// including the Vulkan failure behind a generic executor error.
 @(private)
 open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, vram_budget_bytes: u64, profile: bool) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Vk_Engine)
@@ -466,6 +496,8 @@ open_qwen4_vk_engine :: proc(session: ^Session, budget, threads: int, vram_budge
 
 	prof_path, prof_loaded := qwen4_residency_load(session, &engine.profile)
 	engine.profile_path = prof_path
+	// `Qwen4_Vk_Hybrid_Options` carries no queue-priority switch yet, so a
+	// balanced Qwen4 run keeps the driver's default queue priority.
 	exec_err := model.qwen4_vk_hybrid_init(
 		&engine.exec,
 		&session.qwen4,
@@ -1086,8 +1118,8 @@ clamp_positions_keeps_the_budget_inside_the_context :: proc(t: ^testing.T) {
 @(test)
 qwen4_vk_budget_comes_from_os_profile :: proc(t: ^testing.T) {
 	// An idle 8 GiB card under the Balanced profile yields the 6.5 GiB
-	// total-used ceiling as the budget the hybrid init must receive, not
-	// the 4600 MiB device cap it used before plumbing.
+	// total-use ceiling as the budget the hybrid init must receive, which is the
+	// known-safe value, not the 4600 MiB device cap it used before plumbing.
 	snap := model.Linux_Resource_Snapshot {
 		mem_total_bytes     = u64(16) << 30,
 		mem_available_bytes = u64(12) << 30,
@@ -1097,7 +1129,8 @@ qwen4_vk_budget_comes_from_os_profile :: proc(t: ^testing.T) {
 		logical_cores       = 16,
 	}
 	budget := model.os_profile_compute_budget(.Balanced, snap)
-	testing.expect_value(t, budget.vram_budget_bytes, model.VRAM_TOTAL_USED_CEILING_BYTES)
+	ceiling := u64(8) << 30 - model.BALANCED_VRAM_MARGIN_BYTES - model.BALANCED_VRAM_SLACK_BYTES
+	testing.expect_value(t, budget.vram_budget_bytes, ceiling)
 	testing.expect(t, budget.vram_budget_bytes > model.QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES,
 		"OS budget must exceed the old 4600 MiB cap")
 
@@ -1117,6 +1150,22 @@ qwen4_vk_budget_comes_from_os_profile :: proc(t: ^testing.T) {
 		vram_budget_bytes = budget.vram_budget_bytes,
 	})
 	testing.expect(t, after.total_slabs > before.total_slabs, "larger budget must fit more slabs")
+}
+
+@(test)
+qwen4_vk_budget_separates_unknown_vram_from_a_full_card :: proc(t: ^testing.T) {
+	unknown := model.Resource_Budget{vram_budget_bytes = 0, vram_known = false}
+	testing.expect_value(t, qwen4_vk_vram_budget_for(unknown), u64(0))
+
+	full := model.Resource_Budget{vram_budget_bytes = 0, vram_known = true}
+	testing.expect(
+		t,
+		qwen4_vk_vram_budget_for(full) == QWEN4_HYBRID_MIN_EXPLICIT_VRAM_BYTES,
+		"a measured empty card must not fall back to auto-detection",
+	)
+
+	sized := model.Resource_Budget{vram_budget_bytes = u64(7) << 30, vram_known = true}
+	testing.expect_value(t, qwen4_vk_vram_budget_for(sized), u64(7) << 30)
 }
 
 @(test)

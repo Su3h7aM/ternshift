@@ -23,9 +23,11 @@
 // never holds the compositor off for more than a few milliseconds. Performance
 // leaves CPU and I/O priority at the default and submits a prefill batch whole.
 // VRAM is sized from the free VRAM sysfs reports minus a profile margin, and
-// total VRAM use never crosses `VRAM_TOTAL_USED_CEILING_BYTES`; RAM is sized from
-// `MemAvailable` minus a profile margin. Neither profile reserves a fixed
-// fraction of the machine, so an idle host runs at full speed in both.
+// total VRAM use never crosses the profile's ceiling for the card: Balanced
+// keeps its margin plus slack free below the card's full size and Performance
+// plans up to the whole card. RAM is sized from `MemAvailable` minus a profile
+// margin. Neither profile reserves a fixed fraction of the machine, so an idle
+// host runs at full speed in both.
 //
 // Ownership
 // `lfm3_weights_load` borrows an open `gguf.File` and every `Tensor_View` keeps

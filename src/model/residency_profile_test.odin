@@ -331,6 +331,34 @@ residency_preload_fills_expected_slabs_from_synthetic_profile :: proc(t: ^testin
 }
 
 @(test)
+residency_preload_warms_every_round_until_the_pool_is_full :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (5 << 20),
+	}
+	testing.expect(t, residency_manager_init(&manager, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&manager)
+	testing.expect_value(t, manager.total_slabs, 5)
+
+	scores := make([]f32, 8, context.temp_allocator)
+	for index in 0 ..< 8 {
+		scores[index] = f32(index + 1)
+	}
+	filled := residency_preload_into_manager(&manager, scores)
+	// One per-layer quota only fills two slabs; the quota is per round, so the
+	// preload keeps placing experts until the pool is full.
+	testing.expect_value(t, filled, 5)
+	testing.expect_value(t, manager.used_slabs, 5)
+	testing.expect(t, residency_slab_for(&manager, 1, 3) >= 0, "layer1 expert3 takes round 1")
+	testing.expect(t, residency_slab_for(&manager, 0, 3) >= 0, "layer0 expert3 takes round 1")
+	testing.expect(t, residency_slab_for(&manager, 1, 2) >= 0, "layer1 expert2 takes round 2")
+	testing.expect(t, residency_slab_for(&manager, 0, 2) >= 0, "layer0 expert2 takes round 2")
+	testing.expect(t, residency_slab_for(&manager, 1, 1) >= 0, "layer1 expert1 takes round 3")
+	testing.expect_value(t, residency_slab_for(&manager, 0, 1), -1)
+}
+
+@(test)
 residency_profile_fingerprint_tracks_model_files :: proc(t: ^testing.T) {
 	dir := profile_test_dir(t, "fingerprint")
 	defer os.remove_all(dir)

@@ -8,6 +8,10 @@ import "core:time"
 import model "./model"
 import tokenizer "./tokenizer"
 
+// BENCH_DEFAULT_PROFILE is the profile a benchmark runs under: benchmarks take
+// the machine, and the usage text says so.
+BENCH_DEFAULT_PROFILE :: "performance"
+
 // command_perplexity scores a text file the way llama-perplexity does: split the
 // token stream into chunks of `--ctx`, decode each chunk from a clean state, and
 // score the second half of the window against the tokens that follow it.
@@ -27,9 +31,9 @@ command_perplexity :: proc(args: []string) {
 	}
 	ctx := option_int(&options, "ctx", 512)
 	chunks := option_int(&options, "chunks", 3)
-	threads := option_int(&options, "threads", 0)
+	threads := option_threads(&options)
 	device := option_device(&options)
-	exec_profile := option_profile(&options)
+	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
 	profile := option_flag(&options, "profile-vk")
 	if ctx < 8 {
 		fail("--ctx must be at least 8")
@@ -51,6 +55,12 @@ command_perplexity :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+
+	// The window must fit the context the engine was actually sized for, which
+	// is `--ctx` clamped to the model's trained context.
+	if ctx > session.ctx {
+		fail(fmt.tprintf("--ctx %d exceeds the model context of %d positions", ctx, session.ctx))
+	}
 
 	ids, encode_err := tokenizer.encode(&session.tokenizer, string(text), true)
 	if encode_err != .None {
@@ -134,6 +144,24 @@ perplexity_eval :: proc(
 	return acc, squared, wanted
 }
 
+@(test)
+bench_commands_default_to_performance :: proc(t: ^testing.T) {
+	options := options_parse([]string{"model.gguf"}, []string{"profile"})
+	defer options_destroy(&options)
+	testing.expect_value(
+		t,
+		option_profile(&options, BENCH_DEFAULT_PROFILE),
+		model.Execution_Profile.Performance,
+	)
+
+	options.named["profile"] = "balanced"
+	testing.expect_value(
+		t,
+		option_profile(&options, BENCH_DEFAULT_PROFILE),
+		model.Execution_Profile.Balanced,
+	)
+}
+
 // QWEN4_PPL_TEST_GATE enables the full-model reference comparison.
 QWEN4_PPL_TEST_GATE :: "TERNSHIFT_TEST_QWEN4_PPL"
 
@@ -197,10 +225,10 @@ command_bench :: proc(args: []string) {
 
 	prompt_tokens := option_int(&options, "pp", 512)
 	gen_tokens := option_int(&options, "tg", 128)
-	threads := option_int(&options, "threads", 0)
+	threads := option_threads(&options)
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
-	exec_profile := option_profile(&options)
+	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
 	profile := option_flag(&options, "profile-vk")
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
@@ -212,6 +240,18 @@ command_bench :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+
+	// The benchmark sizes its engine to `--pp` plus `--tg`, clamped to the model
+	// context: a larger request must fail instead of measuring a shorter run.
+	if prompt_tokens + gen_tokens > session.ctx {
+		fail(fmt.tprintf(
+			"--pp %d and --tg %d need %d positions but the context holds %d",
+			prompt_tokens,
+			gen_tokens,
+			prompt_tokens + gen_tokens,
+			session.ctx,
+		))
+	}
 
 	vram_label := "n/a"
 	if vram_known && session_device_name(session) == "vk" {
