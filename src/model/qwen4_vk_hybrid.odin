@@ -443,13 +443,14 @@ Qwen4_Vk_Hybrid_Batched_Format :: enum u8 {
 // matrix offsets inside its slab chunk in 16-byte units, and the slot that
 // selects its SwiGLU scratch row and its `expert_outputs` row.
 Qwen4_Vk_Hybrid_Batched_Entry :: struct #packed {
-	gate: u32,
-	up:   u32,
-	down: u32,
-	slot: u32,
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Batched_Entry) == 16)
+#assert(size_of(Qwen4_Vk_Hybrid_Batched_Entry) == 20)
 
 // Qwen4_Vk_Hybrid_Batched_Group is one batched dispatch: the table entries
 // `first ..< first+count`, all living in slab chunk `chunk`.
@@ -1229,6 +1230,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		if executor.batch != nil {
 			executor.batch.submit.in_flight = false
+			executor.batch.verify_experts.in_flight = false
 		}
 		for &slot in executor.decode_submits {
 			slot.in_flight = false
@@ -1478,8 +1480,9 @@ qwen4_vk_hybrid_batched_plan :: proc(
 	slab_stride, up_offset, down_offset: u64,
 	entries: []Qwen4_Vk_Hybrid_Batched_Entry,
 	groups: []Qwen4_Vk_Hybrid_Batched_Group,
+	selections_per_row: int,
 ) -> (entry_count: int, group_count: int, ok: bool) {
-	if slabs_per_chunk <= 0 || len(gpu_slots) < len(slab_indices) ||
+	if slabs_per_chunk <= 0 || selections_per_row <= 0 || len(gpu_slots) < len(slab_indices) ||
 	   slab_stride%16 != 0 || up_offset%16 != 0 || down_offset%16 != 0 {
 		return 0, 0, false
 	}
@@ -1519,10 +1522,11 @@ qwen4_vk_hybrid_batched_plan :: proc(
 				return 0, 0, false
 			}
 			entries[entry_count] = Qwen4_Vk_Hybrid_Batched_Entry {
-				gate = u32(base/16),
-				up   = u32((base+up_offset)/16),
-				down = u32(down_end/16),
-				slot = u32(gpu_slots[selection]),
+				gate      = u32(base/16),
+				up        = u32((base+up_offset)/16),
+				down      = u32(down_end/16),
+				slot      = u32(gpu_slots[selection]),
+				input_row = u32(selection/selections_per_row),
 			}
 			entry_count += 1
 		}
@@ -1549,7 +1553,7 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 	set: vulkan.DescriptorSet,
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	n, k, count: int,
-	matrices: int,
+	matrices, inputs: int,
 	params: rawptr,
 	params_size: u32,
 	lanes_per_row_log2: ^u32,
@@ -1576,13 +1580,111 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 		vk.cmd_dispatch_indirect(command, indirect, indirect_offset)
 		return .None
 	}
-	inputs := count
-	if matrices == 2 {
-		inputs = 1
-	}
 	read_bytes := qwen4_vk_hybrid_gemv_read_bytes(kernel, n, k, count*matrices, inputs)
 	read_bytes += u64(count*size_of(Qwen4_Vk_Hybrid_Batched_Entry))
 	vk.cmd_dispatch_gemv(command, plan, read_bytes)
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_prepare_batched_experts :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	slab_indices, gpu_slots: []int,
+	selections_per_row: int,
+) -> ([]Qwen4_Vk_Hybrid_Batched_Group, Qwen4_Vk_Hybrid_Error) {
+	entry_count, group_count, plan_ok := qwen4_vk_hybrid_batched_plan(
+		slab_indices,
+		gpu_slots,
+		qwen4_vk_hybrid_slabs_per_chunk(executor),
+		executor.slab_stride,
+		executor.up_offset,
+		executor.down_offset,
+		executor.batched_entries,
+		executor.batched_groups,
+		selections_per_row,
+	)
+	if !plan_ok {
+		return nil, .Invalid_Argument
+	}
+	groups := executor.batched_groups[:group_count]
+	for group in groups {
+		if group.chunk >= len(executor.batched_sets) {
+			return nil, .Invalid_Argument
+		}
+	}
+	if entry_count > 0 {
+		mem.copy(
+			executor.buffers.batched_table.mapped,
+			raw_data(executor.batched_entries[:entry_count]),
+			entry_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry),
+		)
+		executor.counters.batched_blocks += 1
+	}
+	return groups, .None
+}
+
+@(private)
+qwen4_vk_hybrid_record_batched_gate_up :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer, input_rows: int,
+	sets: []Qwen4_Vk_Hybrid_Batched_Sets,
+	groups: []Qwen4_Vk_Hybrid_Batched_Group,
+	indirect: ^vk.Buffer = nil,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_gate_exps.dtype)
+	if !gate_ok {
+		return .Unsupported_Weights
+	}
+	for group in groups {
+		params := Qwen4_Vk_Hybrid_Batched_Gate_Up_Params {
+			n          = u32(cfg.expert_ff_len),
+			k          = u32(cfg.embedding_length),
+			table_base = u32(group.first),
+			out_stride = u32(executor.slot_stride),
+			format     = executor.layers[layer].routed_batch == .Q4_K ? 1 : 0,
+		}
+		qwen4_vk_hybrid_dispatch_batched(
+			executor, command, &executor.pipelines.moe_gate_up, sets[group.chunk].gate_up,
+			gate_kernel, cfg.expert_ff_len, cfg.embedding_length, group.count, 2, min(input_rows, group.count),
+			&params, u32(size_of(params)), &params.lanes_per_row_log2,
+			indirect, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE,
+		) or_return
+		if indirect == nil {
+			executor.counters.expert_dispatches += 1
+		}
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_record_batched_down :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	sets: []Qwen4_Vk_Hybrid_Batched_Sets,
+	groups: []Qwen4_Vk_Hybrid_Batched_Group,
+	indirect: ^vk.Buffer = nil,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	for group in groups {
+		params := Qwen4_Vk_Hybrid_Batched_Down_Params {
+			n          = u32(cfg.embedding_length),
+			k          = u32(cfg.expert_ff_len),
+			table_base = u32(group.first),
+			act_stride = u32(executor.slot_stride),
+			out_stride = u32(cfg.embedding_length),
+		}
+		qwen4_vk_hybrid_dispatch_batched(
+			executor, command, &executor.pipelines.moe_down, sets[group.chunk].down,
+			.Q5_K, cfg.embedding_length, cfg.expert_ff_len, group.count, 1, group.count,
+			&params, u32(size_of(params)), &params.lanes_per_row_log2,
+			indirect, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE + size_of(vulkan.DispatchIndirectCommand),
+		) or_return
+		if indirect == nil {
+			executor.counters.expert_dispatches += 1
+		}
+	}
 	return .None
 }
 
@@ -1608,45 +1710,16 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	top_k := cfg.expert_used_count
-	ff := cfg.expert_ff_len
-	block := &executor.weights.blocks[layer]
 	layer_data := &executor.layers[layer]
-	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
-	if !gate_ok {
-		return .Unsupported_Weights
-	}
 	args: ^vk.Buffer
-	groups := executor.decode_graph.groups
+	groups: []Qwen4_Vk_Hybrid_Batched_Group
 	if indirect {
 		args = &executor.decode_graph.indirect
+		groups = executor.decode_graph.groups
 	} else {
-		entry_count, group_count, plan_ok := qwen4_vk_hybrid_batched_plan(
-			executor.slab_indices[:top_k],
-			executor.gpu_slots_host[:top_k],
-			qwen4_vk_hybrid_slabs_per_chunk(executor),
-			executor.slab_stride,
-			executor.up_offset,
-			executor.down_offset,
-			executor.batched_entries,
-			executor.batched_groups,
-		)
-		if !plan_ok {
-			return .Invalid_Argument
-		}
-		groups = executor.batched_groups[:group_count]
-		for group in groups {
-			if group.chunk < 0 || group.chunk >= len(executor.batched_sets) {
-				return .Invalid_Argument
-			}
-		}
-		if entry_count > 0 {
-			mem.copy(
-				executor.buffers.batched_table.mapped,
-				raw_data(executor.batched_entries[:entry_count]),
-				entry_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry),
-			)
-			executor.counters.batched_blocks += 1
-		}
+		groups = qwen4_vk_hybrid_prepare_batched_experts(
+			executor, executor.slab_indices[:top_k], executor.gpu_slots_host[:top_k], top_k,
+		) or_return
 	}
 	dispatches := 0
 	defer if !indirect {
@@ -1654,21 +1727,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	}
 
 	// Phase 1.
-	for group in groups {
-		params := Qwen4_Vk_Hybrid_Batched_Gate_Up_Params {
-			n          = u32(ff),
-			k          = u32(width),
-			table_base = u32(group.first),
-			out_stride = u32(executor.slot_stride),
-			format     = layer_data.routed_batch == .Q4_K ? 1 : 0,
-		}
-		qwen4_vk_hybrid_dispatch_batched(
-			executor, command, &executor.pipelines.moe_gate_up, executor.batched_sets[group.chunk].gate_up,
-			gate_kernel, ff, width, group.count, 2, &params, u32(size_of(params)), &params.lanes_per_row_log2,
-			args, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE,
-		) or_return
-		dispatches += 1
-	}
+	qwen4_vk_hybrid_record_batched_gate_up(executor, command, layer, 1, executor.batched_sets, groups, args) or_return
 	if layer_data.shared_gpu {
 		shared_ff := layer_data.shared_ff_len
 		qwen4_vk_hybrid_dispatch_gemv(
@@ -1685,27 +1744,13 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 		) or_return
 		dispatches += 3
 	}
-	if dispatches == 0 {
+	if dispatches == 0 && len(groups) == 0 {
 		return .None
 	}
 	vk.cmd_barrier_compute(command)
 
 	// Phase 2.
-	for group in groups {
-		params := Qwen4_Vk_Hybrid_Batched_Down_Params {
-			n          = u32(width),
-			k          = u32(ff),
-			table_base = u32(group.first),
-			act_stride = u32(executor.slot_stride),
-			out_stride = u32(width),
-		}
-		qwen4_vk_hybrid_dispatch_batched(
-			executor, command, &executor.pipelines.moe_down, executor.batched_sets[group.chunk].down,
-			.Q5_K, width, ff, group.count, 1, &params, u32(size_of(params)), &params.lanes_per_row_log2,
-			args, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE + size_of(vulkan.DispatchIndirectCommand),
-		) or_return
-		dispatches += 1
-	}
+	qwen4_vk_hybrid_record_batched_down(executor, command, executor.batched_sets, groups, args) or_return
 	if !layer_data.shared_gpu {
 		return .None
 	}
@@ -2109,10 +2154,7 @@ qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwe
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if executor.batch != nil {
-		if err := vk.cmd_wait_reuse(ctx, &executor.batch.submit); err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, err)
-		}
-		qwen4_vk_hybrid_batch_wait_experts(executor, executor.batch) or_return
+		qwen4_vk_hybrid_batch_wait_pending(executor) or_return
 	}
 	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
 	return .None
@@ -3760,10 +3802,11 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	}
 	// The batched routed path: one SwiGLU row per routed slot, the expert
 	// table it addresses them through, and the host plan scratch.
+	batched_slots := cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
 		&executor.buffers.batched_swiglu,
-		u64(cfg.expert_used_count*executor.slot_stride*size_of(f32)),
+		u64(batched_slots*executor.slot_stride*size_of(f32)),
 		.Device_Local,
 	); err != .None {
 		return err
@@ -3773,17 +3816,17 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
 		&executor.buffers.batched_table,
-		u64(chunk_count*cfg.expert_used_count*size_of(Qwen4_Vk_Hybrid_Batched_Entry)),
+		u64(chunk_count*batched_slots*size_of(Qwen4_Vk_Hybrid_Batched_Entry)),
 		.Host_Visible,
 	); err != .None {
 		return err
 	}
-	batched_entries, entries_err := make([]Qwen4_Vk_Hybrid_Batched_Entry, cfg.expert_used_count, executor.allocator, loc)
+	batched_entries, entries_err := make([]Qwen4_Vk_Hybrid_Batched_Entry, batched_slots, executor.allocator, loc)
 	if entries_err != nil {
 		return .Out_Of_Memory
 	}
 	executor.batched_entries = batched_entries
-	batched_groups, groups_err := make([]Qwen4_Vk_Hybrid_Batched_Group, cfg.expert_used_count, executor.allocator, loc)
+	batched_groups, groups_err := make([]Qwen4_Vk_Hybrid_Batched_Group, batched_slots, executor.allocator, loc)
 	if groups_err != nil {
 		return .Out_Of_Memory
 	}
@@ -4407,31 +4450,37 @@ qwen4_vk_hybrid_create_batched_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Ex
 	if !any_layer {
 		return .None
 	}
+	qwen4_vk_hybrid_bind_batched_sets(
+		executor, &executor.descriptors, executor.batched_sets,
+		&executor.buffers.input, &executor.buffers.expert_outputs,
+	) or_return
+	executor.batched_experts = true
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_bind_batched_sets :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	arena: ^vk.Descriptor_Arena,
+	sets: []Qwen4_Vk_Hybrid_Batched_Sets,
+	input, output: ^vk.Buffer,
+) -> Qwen4_Vk_Hybrid_Error {
 	for &buffer, chunk in executor.slab_pool {
 		gate_up_ranges := [4]vk.Buffer_Range{
 			{buffer = &buffer},
-			{buffer = &executor.buffers.input},
+			{buffer = input},
 			{buffer = &executor.buffers.batched_table},
 			{buffer = &executor.buffers.batched_swiglu},
 		}
-		if err := qwen4_vk_hybrid_make_static_set(
-			executor, &executor.pipelines.moe_gate_up, &executor.batched_sets[chunk].gate_up, gate_up_ranges[:],
-		); err != .None {
-			return err
-		}
+		sets[chunk].gate_up = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_gate_up, gate_up_ranges[:]) or_return
 		down_ranges := [4]vk.Buffer_Range{
 			{buffer = &buffer},
 			{buffer = &executor.buffers.batched_swiglu},
 			{buffer = &executor.buffers.batched_table},
-			{buffer = &executor.buffers.expert_outputs},
+			{buffer = output},
 		}
-		if err := qwen4_vk_hybrid_make_static_set(
-			executor, &executor.pipelines.moe_down, &executor.batched_sets[chunk].down, down_ranges[:],
-		); err != .None {
-			return err
-		}
+		sets[chunk].down = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_down, down_ranges[:]) or_return
 	}
-	executor.batched_experts = true
 	return .None
 }
 

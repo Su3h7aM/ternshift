@@ -17,6 +17,46 @@ import cpu "../cpu"
 import tensor "../tensor"
 import vk "../vk"
 
+@(test)
+test_qwen4_vk_hybrid_batch_expert_rows_preserve_router_slots :: proc(t: ^testing.T) {
+	entries := [5]Qwen4_Route_Entry{
+		{0, 1, 0.25},
+		{1, 0, 0.50},
+		{1, 2, 0.75},
+		{0, 0, 0.125},
+		{1, 1, 0.375},
+	}
+	resident := [2]Qwen4_Route_Bucket{
+		{slab_index = 7, offset = 0, count = 2},
+		{slab_index = 1, offset = 2, count = 1},
+	}
+	offload := [1]Qwen4_Route_Bucket{{slab_index = -1, offset = 3, count = 2}}
+	routes := Qwen4_Batch_Routes{
+		entries = entries[:],
+		gpu_buckets = resident[:],
+		offload_buckets = offload[:],
+	}
+	combine: [6]Qwen4_Vk_Hybrid_Batch_Combine_Route
+	slabs, slots: [6]int
+	resident_count := qwen4_vk_hybrid_batch_plan_outputs(&routes, 3, combine[:], slabs[:], slots[:])
+	testing.expect_value(t, resident_count, 3)
+	testing.expect_value(t, combine, [6]Qwen4_Vk_Hybrid_Batch_Combine_Route{
+		{0.125, 3}, {0.25, 0}, {0, max(u32)}, {0.50, 1}, {0.375, 4}, {0.75, 2},
+	})
+	table: [6]Qwen4_Vk_Hybrid_Batched_Entry
+	groups: [6]Qwen4_Vk_Hybrid_Batched_Group
+	entry_count, group_count, ok := qwen4_vk_hybrid_batched_plan(slabs[:], slots[:], 3, 4096, 1024, 2048, table[:], groups[:], 3)
+	testing.expect(t, ok)
+	testing.expect_value(t, entry_count, 3)
+	testing.expect_value(t, group_count, 2)
+	testing.expect_value(t, table[0].slot, u32(2))
+	testing.expect_value(t, table[0].input_row, u32(1))
+	testing.expect_value(t, table[1].slot, u32(0))
+	testing.expect_value(t, table[1].input_row, u32(0))
+	testing.expect_value(t, table[2].slot, u32(1))
+	testing.expect_value(t, table[2].input_row, u32(1))
+}
+
 @(private)
 QWEN4_VK_HYBRID_BATCH_SHAPE :: Qwen4_Vk_Hybrid_Shape {
 	width         = 256,
@@ -485,6 +525,72 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 			testing.expectf(t, followup.cosine >= 0.9999, "decode after prefill cosine %.9f", followup.cosine)
 			testing.expect_value(t, followup.argmax, followup.want_argmax)
 		}
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_resident_experts_and_fences :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	shape := fx.shape
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0xBA7C_4ED0}
+	for &block in fx.weights.blocks {
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ4_XS)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ4_XS)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+	}
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	prompt := [?]i32{1, 2, 3, 5, 8, 13, 21, 34}
+	_, prefill_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, false)
+	if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy(&snap)
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_save(&executor, &fx.state, &snap), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	tokens := [?]i32{4, 8, 11, 19, 23}
+	want := make([]f32, len(tokens)*shape.vocab)
+	defer delete(want)
+	executor.batched_experts = false
+	_, want_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], want, scratch = &fx.scratch, pool = &fx.pool)
+	if !testing.expect_value(t, want_err, Qwen4_Vk_Hybrid_Error.None) ||
+	   !testing.expect_value(t, qwen4_vk_hybrid_snapshot_restore(&executor, &fx.state, &snap), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	executor.batched_experts = true
+	got := make([]f32, len(want))
+	defer delete(got)
+	submissions, dispatches: vk.Latency_Histogram
+	metrics := vk.Metrics{submissions = &submissions, dispatches = &dispatches}
+	executor.ctx.metrics = &metrics
+	defer {
+		executor.ctx.metrics = nil
+		vk.metrics_destroy(&executor.ctx, &metrics)
+	}
+	before := executor.counters.batched_blocks
+	_, got_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], got, scratch = &fx.scratch, pool = &fx.pool)
+	if !testing.expect_value(t, got_err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	testing.expect(t, executor.counters.batched_blocks > before)
+	testing.expect_value(t, metrics.step.fence_waits, u64(fx.cfg.trunk_block_count+1))
+	for index in 0 ..< len(tokens) {
+		row := index*shape.vocab
+		check := qwen4_check_logits(got[row:][:shape.vocab], want[row:][:shape.vocab])
+		testing.expectf(t, check.cosine >= 0.99999, "row %d cosine %.9f", index, check.cosine)
 	}
 }
 

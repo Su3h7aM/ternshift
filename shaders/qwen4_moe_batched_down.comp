@@ -13,9 +13,8 @@
 //
 // One dispatch covers every slab-resident routed expert of one slab chunk:
 // `gl_WorkGroupID.y` picks an entry of the expert table (see
-// qwen4_moe_batched_gate_up_swiglu.comp), whose `z` is the 16-byte-unit offset
-// of the expert's down matrix inside the bound chunk buffer and whose `w` is
-// its slot. The expert reads SwiGLU row `slot` and writes output row `slot`:
+// qwen4_moe_batched_gate_up_swiglu.comp). The expert reads SwiGLU row `slot`
+// and writes output row `slot`:
 //
 //   out[slot * out_stride + row] = down[row] . swiglu[slot * act_stride ..]
 //
@@ -36,8 +35,16 @@ layout(std430, binding = 1) readonly buffer Activations {
 	vec4 values[];
 } activations;
 
+struct Expert {
+	uint gate;
+	uint up;
+	uint down;
+	uint slot;
+	uint input_row;
+};
+
 layout(std430, binding = 2) readonly buffer Table {
-	uvec4 entries[];
+	Expert entries[];
 } table;
 
 layout(std430, binding = 3) writeonly buffer Output {
@@ -82,10 +89,10 @@ uint scale_pair(uvec3 scales, uint index) {
 	}
 
 void main() {
-	const uvec4 entry = table.entries[params.table_base + gl_WorkGroupID.y];
-	const uint weight_base = entry.z;
+	const Expert entry = table.entries[params.table_base + gl_WorkGroupID.y];
+	const uint weight_base = entry.down;
 	// act_stride is a multiple of four floats, so a slot starts on a vec4.
-	const uint act_base = (entry.w * params.act_stride) >> 2u;
+	const uint act_base = (entry.slot * params.act_stride) >> 2u;
 
 	const uint lane = gl_SubgroupInvocationID;
 	const uint lanes_per_row = 1u << params.lanes_per_row_log2;
@@ -172,7 +179,7 @@ void main() {
 	if (lanes_per_row > 32u) totals += subgroupShuffleXor(totals, 32u);
 
 	if (lane_unit == 0u) {
-		const uint out_base = entry.w * params.out_stride;
+		const uint out_base = entry.slot * params.out_stride;
 		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			const uint out_row = row_base + r;
 			if (out_row < params.n) {
