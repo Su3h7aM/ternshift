@@ -7,144 +7,105 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
-#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_control_flow_attributes : require
 
-// LDS-shared multi-vector Q8_0 GEMV for speculative verification (M = 1..5).
-// 128 threads (2 Wave64 waves) compute 16 output rows (8 lanes/row, 1 row/lane),
-// staging each 256-float activation tile (5 KiB LDS) once across all 16 rows.
-// Specializing SPEC_M via constant_id = 1 removes every per-token branch.
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-#ifdef TERNSHIFT_PORTABLE
-#include "workgroup_subgroups.glsl"
+#include "qwen4_gemv_m_q8_0_spec.glsl"
+
+shared uvec2 sh_x[5u * 64u];
+
+uint swizzle(uint index) {
+	return index ^ (index >> 3u);
+}
+
+void sync_activations() {
+#ifndef TERNSHIFT_PORTABLE
+	if (gl_SubgroupSize == 64u) {
+		subgroupBarrier();
+	} else {
+		barrier();
+	}
+#else
+	barrier();
 #endif
-
-layout(constant_id = 1) const uint SPEC_M = 5u;
-
-layout(std430, binding = 0) readonly buffer Weights {
-	uint words[];
-} weight_data;
-
-layout(std430, binding = 1) readonly buffer Activations {
-	vec4 values[];
-} activations;
-
-layout(std430, binding = 2) writeonly buffer Output {
-	float values[];
-} output_data;
-
-layout(push_constant) uniform Params {
-	uint n;
-	uint k;
-	uint output_offset;
-	uint lanes_per_row_log2;
-	uint m;
-	uint x_offset;
-} params;
-
-shared vec4 sh_x[5u * 64u];
-
-vec4 unpack_i8x4(uint packed) {
-	return vec4(
-		float(int(packed << 24u) >> 24),
-		float(int(packed << 16u) >> 24),
-		float(int(packed << 8u) >> 24),
-		float(int(packed) >> 24));
 }
 
-float reduce8(float v) {
-	v += subgroupShuffleXor(v, 1u);
-	v += subgroupShuffleXor(v, 2u);
-	v += subgroupShuffleXor(v, 4u);
-	return v;
+void stage_activation(uint address, uint destination) {
+	vec4 x = activations.values[address];
+	sh_x[destination] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
 }
 
-uint swz(uint idx) {
-	return idx ^ ((idx >> 3u) & 7u);
+float dot_activation(vec4 weights, uint address) {
+	uvec2 packed = sh_x[address];
+	return dot(weights, vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y)));
+}
+
+float reduce_row(float sum) {
+	sum += subgroupShuffleXor(sum, 1u);
+	sum += subgroupShuffleXor(sum, 2u);
+	sum += subgroupShuffleXor(sum, 4u);
+	sum += subgroupShuffleXor(sum, 8u);
+	return sum;
 }
 
 void main() {
+#ifndef TERNSHIFT_PORTABLE
+	uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
 	uint tid = gl_LocalInvocationIndex;
-	uint wave = tid >> 6u;
-	uint lane = tid & 63u;
-	uint group_in_wave = lane >> 3u;
-	uint lane_unit = lane & 7u;
-	uint row = gl_WorkGroupID.x * 16u + wave * 8u + group_in_wave;
+#endif
+	uint lane = tid & 15u;
+	uint row = gl_WorkGroupID.x * 4u + (tid >> 4u);
 	uint blocks_per_row = params.k >> 5u;
 	uint x_stride = params.k >> 2u;
-	uint row_safe = min(row, params.n - 1u) * blocks_per_row;
-	uint active_m = SPEC_M != 0u ? SPEC_M : params.m;
+	uint row_base = min(row, params.n - 1u) * blocks_per_row;
 
 	float a0 = 0.0;
 	float a1 = 0.0;
 	float a2 = 0.0;
 	float a3 = 0.0;
 	float a4 = 0.0;
+	for (uint tile = 0u; tile < blocks_per_row; tile += 8u) {
+		uint x_base = params.x_offset + tile * 8u + tid;
+		uint dst = swizzle(tid);
+		stage_activation(x_base, dst);
+		if (SPEC_M >= 2u) stage_activation(x_base + x_stride, dst + 64u);
+		if (SPEC_M >= 3u) stage_activation(x_base + 2u * x_stride, dst + 128u);
+		if (SPEC_M >= 4u) stage_activation(x_base + 3u * x_stride, dst + 192u);
+		if (SPEC_M >= 5u) stage_activation(x_base + 4u * x_stride, dst + 256u);
+		sync_activations();
 
-	uint tid_tok = tid >> 6u;
-	uint tid_vec = tid & 63u;
-	uint swz_store = swz(tid_vec);
-	uint x_sh_base = lane_unit * 8u;
-
-	for (uint tile_block = 0u; tile_block < blocks_per_row; tile_block += 8u) {
-		uint tile_x_base = params.x_offset + tile_block * 8u + tid_vec;
-		if (active_m == 1u) {
-			if (tid_tok == 0u) {
-				sh_x[swz_store] = activations.values[tile_x_base];
-			}
-		} else {
-			sh_x[tid_tok * 64u + swz_store] = activations.values[tile_x_base + tid_tok * x_stride];
-			if (active_m >= 4u) {
-				sh_x[(tid_tok + 2u) * 64u + swz_store] = activations.values[tile_x_base + (tid_tok + 2u) * x_stride];
-			} else if (active_m == 3u) {
-				if (tid_tok == 0u) {
-					sh_x[2u * 64u + swz_store] = activations.values[tile_x_base + 2u * x_stride];
-				}
-			}
-			if (active_m >= 5u) {
-				if (tid_tok == 0u) {
-					sh_x[4u * 64u + swz_store] = activations.values[tile_x_base + 4u * x_stride];
-				}
-			}
-		}
-		barrier();
-
-		uint bb = (row_safe + tile_block + lane_unit) * 34u;
+		uint bb = (row_base + tile + (lane >> 1u)) * 34u;
 		uint wb = bb >> 2u;
-		uint ss = (bb & 2u) * 8u;
-		uint ps = 16u - ss;
-		uint cm = 0xffffu >> ss;
-
-		uint rw[9];
-		[[unroll]] for (uint i = 0u; i < 9u; ++i) {
-			rw[i] = weight_data.words[wb + i];
+		uint shift = (bb & 2u) * 8u;
+		float scale = unpackHalf2x16(weight_data.words[wb] >> shift).x;
+		uint half_base = (lane & 1u) * 4u;
+		uint payload[5];
+		[[unroll]] for (uint word = 0u; word < 5u; ++word) {
+			payload[word] = weight_data.words[wb + half_base + word];
 		}
-		float s = unpackHalf2x16(rw[0] >> ss).x;
-
-		[[unroll]] for (uint chunk = 0u; chunk < 8u; ++chunk) {
-			uint p = ((rw[chunk] >> 16u) & cm) | (rw[chunk + 1u] << ps);
-			vec4 wv = unpack_i8x4(p) * s;
-			uint xc = x_sh_base + (chunk ^ lane_unit);
-			a0 += dot(wv, sh_x[xc]);
-			if (active_m >= 2u) a1 += dot(wv, sh_x[64u + xc]);
-			if (active_m >= 3u) a2 += dot(wv, sh_x[128u + xc]);
-			if (active_m >= 4u) a3 += dot(wv, sh_x[192u + xc]);
-			if (active_m >= 5u) a4 += dot(wv, sh_x[256u + xc]);
+		[[unroll]] for (uint chunk = 0u; chunk < 4u; ++chunk) {
+			vec4 weights = unpack_weights(payload[chunk], payload[chunk + 1u], shift) * scale;
+			uint xc = swizzle(lane * 4u + chunk);
+			a0 += dot_activation(weights, xc);
+			if (SPEC_M >= 2u) a1 += dot_activation(weights, xc + 64u);
+			if (SPEC_M >= 3u) a2 += dot_activation(weights, xc + 128u);
+			if (SPEC_M >= 4u) a3 += dot_activation(weights, xc + 192u);
+			if (SPEC_M >= 5u) a4 += dot_activation(weights, xc + 256u);
 		}
-		barrier();
+		sync_activations();
 	}
 
-	a0 = reduce8(a0);
-	if (active_m >= 2u) a1 = reduce8(a1);
-	if (active_m >= 3u) a2 = reduce8(a2);
-	if (active_m >= 4u) a3 = reduce8(a3);
-	if (active_m >= 5u) a4 = reduce8(a4);
-
-	if (lane_unit == 0u && row < params.n) {
+	a0 = reduce_row(a0);
+	if (SPEC_M >= 2u) a1 = reduce_row(a1);
+	if (SPEC_M >= 3u) a2 = reduce_row(a2);
+	if (SPEC_M >= 4u) a3 = reduce_row(a3);
+	if (SPEC_M >= 5u) a4 = reduce_row(a4);
+	if (lane == 0u && row < params.n) {
 		uint out_base = params.output_offset + row;
 		output_data.values[out_base] = a0;
-		if (active_m >= 2u) output_data.values[out_base + params.n] = a1;
-		if (active_m >= 3u) output_data.values[out_base + 2u * params.n] = a2;
-		if (active_m >= 4u) output_data.values[out_base + 3u * params.n] = a3;
-		if (active_m >= 5u) output_data.values[out_base + 4u * params.n] = a4;
+		if (SPEC_M >= 2u) output_data.values[out_base + params.n] = a1;
+		if (SPEC_M >= 3u) output_data.values[out_base + 2u * params.n] = a2;
+		if (SPEC_M >= 4u) output_data.values[out_base + 3u * params.n] = a3;
+		if (SPEC_M >= 5u) output_data.values[out_base + 4u * params.n] = a4;
 	}
 }
