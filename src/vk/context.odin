@@ -41,6 +41,7 @@ Device_Caps :: struct {
 	max_compute_workgroup_subgroups:   u32,
 	required_subgroup_size_stages:     vulkan.ShaderStageFlags,
 	subgroup_broadcast_dynamic_id:     bool,
+	timeline_semaphore:                bool,
 	max_compute_workgroup_invocations: u32,
 	max_compute_workgroup_size:        [3]u32,
 	max_compute_workgroup_count:       [3]u32,
@@ -612,6 +613,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		ctx.caps.required_subgroup_size_stages = subgroup_control_properties.requiredSubgroupSizeStages
 	}
 	ctx.caps.subgroup_broadcast_dynamic_id = bool(features_12.subgroupBroadcastDynamicId)
+	ctx.caps.timeline_semaphore = bool(features_12.timelineSemaphore)
 	ctx.caps.shader_float16 = bool(features_12.shaderFloat16)
 	ctx.caps.shader_int8 = bool(features_12.shaderInt8)
 	ctx.caps.storage_buffer_16bit_access = bool(storage_16.storageBuffer16BitAccess)
@@ -727,6 +729,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	features := vulkan.PhysicalDeviceVulkan12Features {
 		sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
 		subgroupBroadcastDynamicId = b32(ctx.caps.subgroup_broadcast_dynamic_id),
+		timelineSemaphore = b32(ctx.caps.timeline_semaphore),
 	}
 	subgroup_control := vulkan.PhysicalDeviceSubgroupSizeControlFeatures {
 		sType = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
