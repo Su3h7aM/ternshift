@@ -2086,3 +2086,99 @@ test_lfm3_vk_argmax_matches_logits_after_reset :: proc(t: ^testing.T) {
 		token = next
 	}
 }
+
+// test_lfm3_vk_in_proj_conv_plan pins the geometry of the fused ShortConv
+// in_proj + conv kernel: one lane group per channel over the plain GEMV lane
+// plan, so LFM3's 2048-wide hidden row gives one channel per Wave64 workgroup
+// and a narrow row packs several channels into one wave.
+@(test)
+test_lfm3_vk_in_proj_conv_plan :: proc(t: ^testing.T) {
+	params, groups := lfm3_vk_in_proj_conv_plan(2048, 2048, 4)
+	testing.expect_value(t, params.d_inner, u32(2048))
+	testing.expect_value(t, params.k, u32(2048))
+	testing.expect_value(t, params.lanes_per_row_log2, u32(6))
+	testing.expect_value(t, params.l_cache, u32(4))
+	testing.expect_value(t, groups, u32(2048))
+
+	// k = 256 is eight units: eight lanes per channel, eight channels per wave.
+	narrow, narrow_groups := lfm3_vk_in_proj_conv_plan(20, 256, 3)
+	testing.expect_value(t, narrow.lanes_per_row_log2, u32(3))
+	testing.expect_value(t, narrow_groups, u32(3))
+
+	cfg := LFM3_Config {
+		embedding_length  = 2048,
+		shortconv_l_cache = 4,
+	}
+	testing.expect(t, lfm3_vk_in_proj_conv_ok(&cfg), "LFM3 shape must take the fused kernel")
+	cfg.shortconv_l_cache = 10
+	testing.expect(t, !lfm3_vk_in_proj_conv_ok(&cfg), "more than eight conv taps must fall back")
+	cfg.shortconv_l_cache = 4
+	cfg.embedding_length = 2000
+	testing.expect(t, !lfm3_vk_in_proj_conv_ok(&cfg), "a partial Q4_K superblock must fall back")
+}
+
+// test_lfm3_vk_in_proj_conv_parity pins the fused ShortConv in_proj + conv
+// decode kernel against the separate in_proj GEMV and conv dispatches it
+// replaces. The fused kernel keeps the plain GEMV's per-row fold and reduction
+// and the conv kernel's expression order, so a prefill followed by decode steps
+// must produce bitwise identical logits on both paths, conv history included.
+@(test)
+test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	fused_layers := 0
+	for &layer in ex.layers {
+		if layer.has_fused_in_proj_conv {
+			fused_layers += 1
+		}
+	}
+	testing.expect(t, fused_layers > 0, "LFM3 Q4_K_S must take the fused in_proj + conv path")
+
+	STEPS :: 8
+	vocab := ex.cfg.vocab_size
+	prompt := LFM3_VK_PROMPT_C2[:8]
+	runs: [2][]f32
+	for run in 0 ..< 2 {
+		runs[run] = make([]f32, STEPS * vocab)
+	}
+	defer for run in 0 ..< 2 {
+		delete(runs[run])
+	}
+
+	for run in 0 ..< 2 {
+		// Run 0 decodes through the fused kernel, run 1 through the separate
+		// in_proj GEMV and conv dispatches.
+		if run == 1 {
+			for &layer in ex.layers {
+				layer.has_fused_in_proj_conv = false
+			}
+		}
+		ex.recorded_slot = -1
+		if err := lfm3_vk_reset(&ex); !testing.expectf(t, err == .None, "run %d reset: %s", run, lfm3_vk_error_string(err)) {
+			return
+		}
+		if _, err := lfm3_vk_forward_batch(&ex, prompt, 0, false); !testing.expectf(t, err == .None, "run %d prefill: %s", run, lfm3_vk_error_string(err)) {
+			return
+		}
+		token := [1]u32{prompt[len(prompt) - 1]}
+		for step in 0 ..< STEPS {
+			logits, err := lfm3_vk_forward_batch(&ex, token[:], len(prompt) + step, true)
+			if !testing.expectf(t, err == .None, "run %d step %d: %s", run, step, lfm3_vk_error_string(err)) {
+				return
+			}
+			copy(runs[run][step * vocab:][:vocab], logits)
+			token[0] = u32(argmax(logits))
+		}
+	}
+
+	diff, at := vk_test_worst_diff(runs[0], runs[1])
+	fmt.printfln("fused vs separate in_proj + conv over %d decode steps: worst logit diff %v at %d", STEPS, diff, at)
+	testing.expectf(t, diff == 0, "fused in_proj + conv diverged by %v", diff)
+}
