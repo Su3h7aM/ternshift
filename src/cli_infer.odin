@@ -354,7 +354,7 @@ command_run :: proc(args: []string) {
 		if init_err := model.qwen4_vk_spec_init(
 			&spec, &engine.exec, &engine.state, &mtp_weights,
 			{
-				enable_mtp = true, max_draft_mtp = 3, mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST,
+				enable_mtp = true, max_draft_mtp = model.QWEN4_VK_SPEC_DEFAULT_DRAFT, mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST,
 				mtp_gpu = {resident_experts = model.QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
 			}, &engine.pool,
 		); init_err != .None {

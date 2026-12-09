@@ -357,11 +357,12 @@ update_descriptor_ranges :: proc(
 	ctx: ^Compute_Context,
 	set: vulkan.DescriptorSet,
 	ranges: []Buffer_Range,
+	first_binding: u32 = 0,
 ) -> Vk_Error {
 	if len(ranges) == 0 {
 		return .None
 	}
-	if len(ranges) > MAX_PIPELINE_BINDINGS {
+	if first_binding > MAX_PIPELINE_BINDINGS || len(ranges) > MAX_PIPELINE_BINDINGS-int(first_binding) {
 		return .Invalid_Binding_Count
 	}
 
@@ -380,7 +381,7 @@ update_descriptor_ranges :: proc(
 		writes[index] = vulkan.WriteDescriptorSet {
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = set,
-			dstBinding      = u32(index),
+			dstBinding      = first_binding + u32(index),
 			dstArrayElement = 0,
 			descriptorCount = 1,
 			descriptorType  = .STORAGE_BUFFER,

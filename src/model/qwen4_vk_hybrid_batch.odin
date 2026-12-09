@@ -49,8 +49,9 @@ import vk "../vk"
 // decode. Rollback restores the captured state byte for byte. A snapshot
 // copies the recurrent matrices, GDN convolution histories and the PLE
 // convolution history (device-to-device, plus a host mirror and the PLE
-// token history). Commit can keep the verified state, restore the token-0
-// snapshot or restore the base snapshot and replay the accepted tokens.
+// token history). GPU commit restores the first recurrent image, advances
+// GDN over saved projections, and selects the accepted PLE and residual rows.
+// With a generic base snapshot the commit replays the accepted tokens.
 // Continuation overwrites KV/indexer cells beyond the accepted prefix.
 // Total added VRAM (batch scratch plus
 // snapshot) is reserved in the residency layout by
@@ -216,6 +217,7 @@ Qwen4_Vk_Hybrid_Snapshot :: struct {
 	pos:             int,
 	ple_history:     [2]i32,
 	verified_count:  int,
+	verify_epoch:    u64,
 	verified_tokens: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]i32,
 	recurrent:       vk.Buffer,
 	conv:            vk.Buffer,
@@ -242,6 +244,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	bind_k:      vulkan.Buffer,
 	ready:       bool,
 	descriptors: vk.Descriptor_Arena,
+	verify_state: Qwen4_Vk_Verify_State,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	gemv_m_pipes: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
@@ -334,7 +337,6 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	gdn_sets:       []vulkan.DescriptorSet,
 	qsa_set:        []vulkan.DescriptorSet,
 	ple_set:        []vulkan.DescriptorSet,
-	ple_set_first:  []vulkan.DescriptorSet,
 	slab_gate:      []vulkan.DescriptorSet,
 	slab_up:        []vulkan.DescriptorSet,
 	slab_down:      []vulkan.DescriptorSet,
@@ -488,6 +490,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 			vk.destroy_timestamp_queries(&executor.ctx, &batch.expert_timing[index].queries)
 		}
 		vk.descriptor_arena_destroy(&executor.ctx, &batch.descriptors)
+		qwen4_vk_hybrid_verify_state_destroy(executor, &batch.verify_state)
 		// Only owning buffers are destroyed here: the phase-aliased buffers
 		// share their owner's handle (see alloc_buffers) and must not be
 		// freed twice.
@@ -557,7 +560,6 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.gdn_sets, allocator, loc)
 	delete(batch.qsa_set, allocator, loc)
 	delete(batch.ple_set, allocator, loc)
-	delete(batch.ple_set_first, allocator, loc)
 	delete(batch.slab_gate, allocator, loc)
 	delete(batch.slab_up, allocator, loc)
 	delete(batch.slab_down, allocator, loc)
@@ -886,7 +888,6 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_sets, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.qsa_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set, layers, allocator, loc)
-	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set_first, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_gate, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_up, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_down, len(executor.slabs), allocator, loc)
@@ -982,8 +983,6 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	tb := &executor.trunk_buffers
 	layers := len(executor.layers)
 	width := cfg.embedding_length
-	streams := cfg.hc_count
-	hidden := streams*width
 	low := cfg.hc_low_rank
 	max_tok := QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 	if bind.recurrent.handle == 0 || bind.conv.handle == 0 {
@@ -1135,8 +1134,6 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_dim := cfg.indexer_key_length
 	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
-	conv_layer := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
-	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
 	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
 	idx_raw_layer := u64(state.max_seq*idx_dim)*idx_bytes
@@ -1321,18 +1318,11 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 		switch block.kind {
 		case .Recurrent:
-			ranges := [10]vk.Buffer_Range{
+			ranges := qwen4_vk_hybrid_gdn_ranges(
+				executor, batch, layer,
 				qwen4_vk_hybrid_batch_whole(&batch.gdn_conv_in_b),
-				qwen4_vk_hybrid_batch_range(&bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, conv_layer),
-				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)]),
 				qwen4_vk_hybrid_batch_whole(&batch.gdn_beta_b),
-				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)]),
-				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)]),
-				qwen4_vk_hybrid_batch_whole(&bind.recurrent),
-				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)]),
-				qwen4_vk_hybrid_batch_whole(&batch.gdn_out_b),
-				qwen4_vk_hybrid_batch_range(&bind.recurrent, 0, u64(rec_elems)*size_of(f32)),
-			}
+			)
 			set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.gdn, ranges[:])
 			if set_err != .None {
 				return set_err
@@ -1385,19 +1375,6 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return set_err
 			}
 			batch.ple_set[layer] = set
-			// For tokens 1..<M, the convolution and history rewrite index
-			// the residual, gated and normalized buffers from token 1.
-			// Lagged reads reach the post-token-0 convolution history.
-			first_ranges := ranges
-			first_ranges[0] = qwen4_vk_hybrid_batch_range(&batch.res_b, u64(hidden)*size_of(f32), batch.res_b.size-u64(hidden)*size_of(f32))
-			first_ranges[5] = qwen4_vk_hybrid_batch_range(&batch.ple_gated_b, u64(hidden)*size_of(f32), batch.ple_gated_b.size-u64(hidden)*size_of(f32))
-			first_ranges[10] = first_ranges[0]
-			first_ranges[11] = qwen4_vk_hybrid_batch_range(&batch.ple_norm_b, u64(hidden)*size_of(f32), batch.ple_norm_b.size-u64(hidden)*size_of(f32))
-			first_set, first_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.ple, first_ranges[:])
-			if first_err != .None {
-				return first_err
-			}
-			batch.ple_set_first[layer] = first_set
 		}
 	}
 	// Head mixer sets.
@@ -1972,6 +1949,13 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				qwen4_vk_hybrid_cmd_copy_begin(command)
 				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.recurrent, u64(layer_data.rec_slot*rec_elems)*size_of(f32), &snap.recurrent, u64(layer_data.rec_slot*rec_elems)*size_of(f32), u64(rec_elems)*size_of(f32))
 				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, &snap.conv, u64(layer_data.rec_slot)*bind.conv_stride, u64(conv_elems)*size_of(f32))
+				if tokens > 2 {
+					history := &batch.verify_state
+					offset := u64(layer_data.rec_slot)*history.layer_stride
+					tail := u64(tokens-2)
+					qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_conv_in_b, history.input_row, &history.gdn_inputs, offset, tail*history.input_row)
+					qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_beta_b, history.beta_row, &history.gdn_inputs, offset+history.beta_offset, tail*history.beta_row)
+				}
 				qwen4_vk_hybrid_cmd_copy_end(command, false)
 			} else {
 				vk.cmd_barrier_compute(command)
@@ -2173,6 +2157,7 @@ qwen4_vk_hybrid_batch_dispatch_ple_op :: proc(
 	set: vulkan.DescriptorSet,
 	operation: u32,
 	tokens: int,
+	snapshot_enabled: u32 = 0,
 ) {
 	cfg := &executor.weights.cfg
 	pipeline := &executor.pipelines.ple
@@ -2183,7 +2168,7 @@ qwen4_vk_hybrid_batch_dispatch_ple_op :: proc(
 		kernel_size      = u32(cfg.ple.conv_kernel),
 		dilation         = u32(cfg.ple.ngram_size),
 		tokens           = u32(tokens),
-		snapshot_enabled = 0,
+		snapshot_enabled = snapshot_enabled,
 		eps              = cfg.rms_epsilon,
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
@@ -2225,34 +2210,11 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	if snap == nil || tokens <= 1 {
-		for operation in 0 ..< 4 {
-			qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], u32(operation), tokens)
-			vk.cmd_barrier_compute(command)
-		}
-		return .None
-	}
-	// Snap-after-first split: operations 0-1 cover every token, then token 0
-	// runs its convolution and history rewrite alone, the rewritten PLE
-	// convolution history copies into the snapshot in the same command
-	// buffer, and tokens 1..<M run operations 2-3 through the offset set as
-	// an independent window whose lagged reads resolve through the
-	// post-token-0 history.
-	bind := &executor.trunk_bind
-	for operation in 0 ..< 2 {
-		qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], u32(operation), tokens)
+	for operation in 0 ..< 4 {
+		save_prefixes := u32(2) if snap != nil && operation == 2 else u32(0)
+		qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], u32(operation), tokens, save_prefixes)
 		vk.cmd_barrier_compute(command)
 	}
-	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], 2, 1)
-	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], 3, 1)
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	qwen4_vk_hybrid_cmd_copy_raw(command, &bind.ple_conv, 0, &snap.ple_conv, 0, snap.ple_conv_sz)
-	qwen4_vk_hybrid_cmd_copy_end(command, false)
-	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set_first[layer], 2, tokens-1)
-	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set_first[layer], 3, tokens-1)
-	vk.cmd_barrier_compute(command)
 	return .None
 }
 
@@ -3760,12 +3722,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 // consumes. The state advances by `M`; callers that reject a suffix must
 // restore a snapshot with `qwen4_vk_hybrid_commit_or_rollback`.
 //
-// `snap_after_first`, when a ready snapshot for `state` and the GPU trunk is
-// enabled and `M > 1`, is filled in place with the exact state after token 0
-// of the window (device copies recorded inside the same submissions, no
-// extra fence) plus the verified-token record, so every rejection outcome
-// (`accepted` in 1..M) commits by restoring that image instead of replaying
-// the window from the base snapshot.
+// With a ready snapshot and M > 1, verify captures the first recurrent state,
+// the GDN inputs for later partial prefixes and each partial PLE history.
+// Commit consumes this record before the next trunk operation.
 qwen4_vk_hybrid_verify_batch :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
@@ -3861,8 +3820,14 @@ qwen4_vk_hybrid_verify_batch :: proc(
 		work_scratch = &batch.scratch
 	}
 	snap_live := snap_after_first != nil && count > 1 && snap_after_first.ready &&
-		snap_after_first.state == state && snap_after_first.recurrent.handle != 0 &&
-		snap_after_first.conv.handle != 0
+		snap_after_first.executor == executor && snap_after_first.state == state &&
+		snap_after_first.recurrent.handle != 0 && snap_after_first.conv.handle != 0
+	if snap_live {
+		snap_after_first.valid = false
+		if history_err := qwen4_vk_hybrid_verify_state_ensure(executor); history_err != .None {
+			return {}, history_err
+		}
+	}
 	initial_history := state.ple.history
 	if base_pos == 0 {
 		initial_history = {-1, -1}
@@ -3877,6 +3842,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 		snap_after_first.pos = base_pos+1
 		snap_after_first.ple_history = {initial_history[1], tokens[0]}
 		snap_after_first.verified_count = count
+		snap_after_first.verify_epoch = executor.verify_epoch
 		copy(snap_after_first.verified_tokens[:count], tokens)
 		snap_after_first.valid = true
 	}
@@ -4156,6 +4122,7 @@ qwen4_vk_hybrid_snapshot_save :: proc(
 	snap.pos = state.pos
 	snap.ple_history = state.ple.history
 	snap.verified_count = 0
+	snap.verify_epoch = 0
 	if executor.trunk_enabled {
 		if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, false); bind_err != .None {
 			return bind_err
@@ -4210,6 +4177,7 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	state.ple.history = snap.ple_history
 	state.pos = snap.pos
 	if executor.trunk_enabled && executor.trunk_bind.bound && executor.trunk_bind.state == state {
+		executor.verify_epoch += 1
 		bind := &executor.trunk_bind
 		if copy_err := qwen4_vk_hybrid_snapshot_copy_all(
 			executor,
@@ -4252,17 +4220,11 @@ qwen4_vk_hybrid_replay_tokens :: proc(
 // may be 0 (pure rollback of a base snapshot) through the window size;
 // `committed_tokens` must hold at least `accepted_count` tokens.
 //
-// Fast paths, in order:
-//   - a snap-after-first image whose verified window matches the committed
-//     prefix and was fully accepted (or whose state is already the verified
-//     end state): no restore, no replay.
-//   - a snap-after-first image with `accepted_count == 1`: one restore
-//     submission, zero replay (the caller owns `state.res_hc`, taken from
-//     the verified row of token 0).
-//   - a snap-after-first image with `accepted_count > 1`: restore, then
-//     replay only `committed_tokens[1:accepted_count]` without logits.
-//   - a base snapshot: restore and replay the accepted prefix without
-//     logits (a replay never needs the vocab-wide head).
+// GPU verify commits a partial prefix in one submission. It restores the
+// selected PLE history and advances GDN from the first snapshot using saved
+// projections. KV and QSA use causal positions, so rewinding the cursor
+// hides rejected rows. Full acceptance keeps the live state.
+// A generic base snapshot still replays the accepted prefix without logits.
 qwen4_vk_hybrid_commit_or_rollback :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
@@ -4273,7 +4235,7 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	scratch: ^cpu.Scratch = nil,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if executor == nil || state == nil || snap == nil || !snap.ready || !snap.valid || snap.state != state {
+	if executor == nil || state == nil || snap == nil || !snap.ready || !snap.valid || snap.state != state || snap.executor != executor {
 		return .Invalid_Argument
 	}
 	if base_pos < 0 || accepted_count < 0 || accepted_count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
@@ -4296,6 +4258,19 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 			verified_match = false
 			break
 		}
+	}
+	if snap.verify_epoch != 0 {
+		if !verified_match || snap.pos != base_pos+1 ||
+			snap.verify_epoch != executor.verify_epoch || state.pos != base_pos+snap.verified_count ||
+			executor.trunk_bind.poisoned || executor.trunk_bind.state != state ||
+			executor.batch == nil || !executor.batch.verify_state.ready {
+			return .Invalid_Argument
+		}
+		if accepted_count == snap.verified_count {
+			executor.verify_epoch += 1
+			return .None
+		}
+		return qwen4_vk_hybrid_verify_commit_prefix(executor, state, snap, accepted_count)
 	}
 	// Full acceptance of a snap-after-first window: the state already is the
 	// committed prefix state, so commit is free.
