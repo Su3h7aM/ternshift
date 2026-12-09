@@ -268,7 +268,9 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // On clean close the executor records its token count and saves the profile
 // profile is saved through the atomic writer only when it is dirty and disk
 // cache is not disabled (`TERNSHIFT_NO_DISK_CACHE=1`). The executor borrows
-// the profile; the caller destroys it.
+// the profile; the caller destroys it. `q8_soa` (or
+// `TERNSHIFT_QWEN4_Q8_SOA=1`) stores the Q8_0 trunk projections in the SoA
+// layout `gemv_q8_0_soa.comp` reads; see `Qwen4_Vk_Hybrid_Executor.q8_soa`.
 Qwen4_Vk_Hybrid_Options :: struct {
 	vram_total_bytes:    u64,
 	reserved_vram_bytes: u64,
@@ -278,6 +280,7 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	profile:             bool,
 	freeze_promotions:   bool,
 	quantized_router:    bool,
+	q8_soa:              bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
 }
@@ -308,6 +311,9 @@ Qwen4_Vk_Hybrid_Dense :: enum u8 {
 @(private)
 Qwen4_Vk_Hybrid_Pipelines :: struct {
 	gemv:      [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	// gemv_q8_0_soa reads the SoA-repacked Q8_0 trunk projections; it is
+	// only loaded when `Qwen4_Vk_Hybrid_Executor.q8_soa` is set.
+	gemv_q8_0_soa: vk.Compute_Pipeline,
 	route:     vk.Compute_Pipeline,
 	combine:   vk.Compute_Pipeline,
 	swiglu:    vk.Compute_Pipeline,
@@ -852,6 +858,15 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// trunk weights and the (lazily allocated) recurrent/KV state.
 	alignment:         u64,
 	trunk_enabled:     bool,
+	// q8_soa stores every Q8_0 per-layer GDN/QSA/PLE trunk projection in the
+	// SoA layout of `qwen4_q8_0_soa_fill` and dispatches them
+	// through `gemv_q8_0_soa`. It is opt-in: the batched prefill/verify GEMM
+	// (`qwen4_gemm_q8_0.comp` in `qwen4_vk_hybrid_batch.odin`) and its
+	// per-token GEMV fallback still read these buffers as 34-byte AoS blocks,
+	// so `qwen4_vk_hybrid_forward_batch` is not valid while it is set. The HC
+	// down/up tensors (also read by `qwen4_hc.comp`), the output head, shared
+	// experts and slabs stay AoS.
+	q8_soa:            bool,
 	gpu_router_enabled: bool,
 	router_vram_bytes: u64,
 	trunk_dense_bytes: u64,
@@ -990,6 +1005,7 @@ qwen4_vk_hybrid_init :: proc(
 	if layout_err := qwen4_vk_hybrid_prepare_layout(&built, options, loc); layout_err != .None {
 		return layout_err
 	}
+	built.q8_soa = built.trunk_enabled && qwen4_vk_hybrid_q8_soa_requested(options)
 	if pipeline_err := qwen4_vk_hybrid_load_pipelines(&built); pipeline_err != .None {
 		return pipeline_err
 	}
@@ -1217,6 +1233,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		for &pipeline in executor.pipelines.gemv {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gemv_q8_0_soa)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.route)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.combine)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.swiglu)
@@ -3334,6 +3351,17 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 			return err
 		}
 	}
+	if executor.q8_soa {
+		if err := qwen4_vk_hybrid_create_pipeline(
+			executor,
+			&executor.pipelines.gemv_q8_0_soa,
+			"gemv_q8_0_soa.spv",
+			3,
+			u32(size_of(Qwen4_Vk_Hybrid_Gemv_Params)),
+		); err != .None {
+			return err
+		}
+	}
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&executor.pipelines.route,
@@ -3795,6 +3823,7 @@ qwen4_vk_hybrid_upload_trunk_tensor :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	dst: ^vk.Buffer,
 	view: Tensor_View,
+	projection := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	padded := qwen4_vk_hybrid_padded_weight_bytes(view)
 	if padded == 0 {
@@ -3803,7 +3832,84 @@ qwen4_vk_hybrid_upload_trunk_tensor :: proc(
 	if err := qwen4_vk_hybrid_create_buffer(executor, dst, padded, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
 		return err
 	}
+	if projection && executor.q8_soa && view.dtype == .Q8_0 {
+		return qwen4_vk_hybrid_upload_q8_0_soa(executor, dst, view.data, padded)
+	}
 	return qwen4_vk_hybrid_upload_chunked(executor, dst, 0, view.data, padded)
+}
+
+// qwen4_vk_hybrid_q8_soa_requested reports whether the caller asked for the
+// SoA Q8_0 trunk layout, through the option or `TERNSHIFT_QWEN4_Q8_SOA=1`.
+// `TERNSHIFT_QWEN4_Q8_SOA=0` forces the AoS layout even when the option is set.
+@(private)
+qwen4_vk_hybrid_q8_soa_requested :: proc(options: Qwen4_Vk_Hybrid_Options) -> bool {
+	value, found := os.lookup_env("TERNSHIFT_QWEN4_Q8_SOA", context.temp_allocator)
+	if found {
+		return value == "1"
+	}
+	return options.q8_soa
+}
+
+// qwen4_q8_0_soa_fill writes bytes `[dst_offset, dst_offset+len(dst))` of the
+// SoA image of the Q8_0 tensor `src` (whole 34-byte blocks) into `dst`. The
+// image holds every block's 32 quants at `block*32`, then every block's f16
+// scale at `blocks*32 + block*2`, then zeros; it is exactly `len(src)` bytes
+// before the zero tail, so the repack needs no extra memory on either side.
+// Writing it window by window lets the upload fill the staging buffer in place.
+qwen4_q8_0_soa_fill :: proc(dst: []u8, src: []u8, dst_offset: int) {
+	blocks := len(src)/QWEN4_Q8_0_BLOCK_BYTES
+	quant_bytes := blocks*32
+	image_bytes := blocks*QWEN4_Q8_0_BLOCK_BYTES
+	i := 0
+	for i < len(dst) {
+		at := dst_offset+i
+		switch {
+		case at < quant_bytes:
+			block := at/32
+			inner := at%32
+			count := min(32-inner, len(dst)-i)
+			copy(dst[i:i+count], src[block*QWEN4_Q8_0_BLOCK_BYTES+2+inner:][:count])
+			i += count
+		case at < image_bytes:
+			rel := at-quant_bytes
+			block := rel/2
+			inner := rel%2
+			count := min(2-inner, len(dst)-i)
+			copy(dst[i:i+count], src[block*QWEN4_Q8_0_BLOCK_BYTES+inner:][:count])
+			i += count
+		case:
+			mem.set(raw_data(dst[i:]), 0, len(dst)-i)
+			i = len(dst)
+		}
+	}
+}
+
+@(private)
+QWEN4_Q8_0_BLOCK_BYTES :: 34
+
+// qwen4_vk_hybrid_upload_q8_0_soa uploads `total` bytes of the SoA image of the
+// Q8_0 tensor `src` into `dst` through the shared staging buffer, repacking
+// each transfer chunk in place.
+@(private)
+qwen4_vk_hybrid_upload_q8_0_soa :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	src: []u8,
+	total: u64,
+) -> Qwen4_Vk_Hybrid_Error {
+	if executor.transfer_capacity <= 0 || total == 0 || total > dst.size || len(src)%QWEN4_Q8_0_BLOCK_BYTES != 0 {
+		return .Invalid_Argument
+	}
+	staging := ([^]u8)(executor.transfer_staging.mapped)
+	for offset: u64 = 0; offset < total; {
+		chunk := min(u64(executor.transfer_capacity), total-offset)
+		qwen4_q8_0_soa_fill(staging[:int(chunk)], src, int(offset))
+		if err := vk.copy_buffer(&executor.ctx, dst, &executor.transfer_staging, chunk, offset, 0); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		offset += chunk
+	}
+	return .None
 }
 
 // qwen4_vk_hybrid_dontneed hands a tensor's page-aligned host range in its
@@ -3844,8 +3950,9 @@ qwen4_vk_hybrid_upload_and_reclaim :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	dst: ^vk.Buffer,
 	view: Tensor_View,
+	projection := false,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if err := qwen4_vk_hybrid_upload_trunk_tensor(executor, dst, view); err != .None {
+	if err := qwen4_vk_hybrid_upload_trunk_tensor(executor, dst, view, projection); err != .None {
 		return err
 	}
 	qwen4_vk_hybrid_dontneed(executor, view.data)
@@ -3902,57 +4009,60 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		switch block.kind {
 		case .Recurrent:
 			gdn_views: [7]struct {
-				buffer: ^vk.Buffer,
-				view:   Tensor_View,
+				buffer:     ^vk.Buffer,
+				view:       Tensor_View,
+				projection: bool,
 			} = {
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)], block.attn_qkv_gate},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)], block.ssm_beta_alpha},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)], block.ssm_out},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)], block.ssm_conv1d},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)], block.ssm_a},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)], block.ssm_dt_bias},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)], block.ssm_norm},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)], block.attn_qkv_gate, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)], block.ssm_beta_alpha, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)], block.ssm_out, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Conv_Weight)], block.ssm_conv1d, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_A)], block.ssm_a, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Dt_Bias)], block.ssm_dt_bias, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)], block.ssm_norm, false},
 			}
 			for entry in gdn_views {
-				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
+				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view, entry.projection); err != .None {
 					return err
 				}
 			}
 		case .Full_Attention, .Mtp:
 			qsa_views: [10]struct {
-				buffer: ^vk.Buffer,
-				view:   Tensor_View,
+				buffer:     ^vk.Buffer,
+				view:       Tensor_View,
+				projection: bool,
 			} = {
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], block.attn_q},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], block.attn_k},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], block.attn_v},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)], block.attn_output},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], block.indexer_q_proj},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], block.indexer_k_proj},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)], block.attn_q_norm},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)], block.attn_k_norm},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)], block.indexer_q_norm},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)], block.indexer_k_norm},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], block.attn_q, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], block.attn_k, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], block.attn_v, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)], block.attn_output, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], block.indexer_q_proj, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], block.indexer_k_proj, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)], block.attn_q_norm, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)], block.attn_k_norm, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)], block.indexer_q_norm, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)], block.indexer_k_norm, false},
 			}
 			for entry in qsa_views {
-				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
+				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view, entry.projection); err != .None {
 					return err
 				}
 			}
 		}
 		if block.has_ple {
 			ple_views: [5]struct {
-				buffer: ^vk.Buffer,
-				view:   Tensor_View,
+				buffer:     ^vk.Buffer,
+				view:       Tensor_View,
+				projection: bool,
 			} = {
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)], block.ple_key},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)], block.ple_value},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Key)], block.ple_norm_key},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Query)], block.ple_norm_query},
-				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Conv)], block.ple_norm_conv},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)], block.ple_key, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)], block.ple_value, true},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Key)], block.ple_norm_key, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Query)], block.ple_norm_query, false},
+				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Conv)], block.ple_norm_conv, false},
 			}
 			for entry in ple_views {
-				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
+				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view, entry.projection); err != .None {
 					return err
 				}
 			}
@@ -5565,14 +5675,14 @@ qwen4_vk_hybrid_record_gdn :: proc(
 	qk_dim := cfg.head_count*cfg.ssm_state_size
 	v_dim := cfg.ssm_time_step_rank*cfg.ssm_state_size
 	width := cfg.embedding_length
-	if err := qwen4_vk_hybrid_dispatch_gemv(
+	if err := qwen4_vk_hybrid_dispatch_trunk_gemv(
 		executor, command, layer_data.gdn_qkv_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)],
 		2*qk_dim+2*v_dim, width, 0,
 	); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_dispatch_gemv(
+	if err := qwen4_vk_hybrid_dispatch_trunk_gemv(
 		executor, command, layer_data.gdn_beta_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
 		2*cfg.ssm_time_step_rank, width, 0,
@@ -5612,7 +5722,7 @@ qwen4_vk_hybrid_record_gdn :: proc(
 		vk.cmd_dispatch(command, grid.norm_groups)
 	}
 	vk.cmd_barrier_compute(command)
-	return qwen4_vk_hybrid_dispatch_gemv(
+	return qwen4_vk_hybrid_dispatch_trunk_gemv(
 		executor, command, layer_data.gdn_out_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 		width, v_dim, 0,
@@ -5656,7 +5766,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, idx_dim},
 	}
 	for projection in projections {
-		if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, projection.kernel, projection.set, projection.rows, width, 0); err != .None {
+		if err := qwen4_vk_hybrid_dispatch_trunk_gemv(executor, command, projection.kernel, projection.set, projection.rows, width, 0); err != .None {
 			return err
 		}
 	}
@@ -5710,7 +5820,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		}
 	}
 	vk.cmd_barrier_compute(command)
-	return qwen4_vk_hybrid_dispatch_gemv(
+	return qwen4_vk_hybrid_dispatch_trunk_gemv(
 		executor, command, layer_data.qsa_out_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
 		width, q_dim, 0,
@@ -5731,14 +5841,14 @@ qwen4_vk_hybrid_record_ple :: proc(
 	width := cfg.embedding_length
 	hidden := cfg.hc_count*width
 	ple_in := 2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length
-	if err := qwen4_vk_hybrid_dispatch_gemv(
+	if err := qwen4_vk_hybrid_dispatch_trunk_gemv(
 		executor, command, layer_data.ple_key_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)],
 		hidden, ple_in, 0,
 	); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_dispatch_gemv(
+	if err := qwen4_vk_hybrid_dispatch_trunk_gemv(
 		executor, command, layer_data.ple_val_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)],
 		width, ple_in, 0,
@@ -5936,6 +6046,43 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 		return .Invalid_Argument
 	}
 	pipeline := &executor.pipelines.gemv[int(kernel)]
+	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count)
+	if !plan_ok {
+		return .Unsupported_Weights
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch_gemv(command, plan)
+	return .None
+}
+
+// qwen4_vk_hybrid_dispatch_trunk_gemv dispatches one per-layer GDN/QSA/PLE
+// projection. With `q8_soa` set, a Q8_0 projection was uploaded in the SoA
+// layout and runs through `gemv_q8_0_soa`, which shares the GEMV plan, push
+// constants and descriptor layout of `gemv_q8_0`. `trunk_layout = false`
+// keeps the AoS kernel for callers whose buffer was not repacked.
+@(private)
+qwen4_vk_hybrid_dispatch_trunk_gemv :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	set: vulkan.DescriptorSet,
+	n, k: int,
+	output_offset: int,
+	trunk_layout := true,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !trunk_layout || kernel != .Q8_0 || !executor.q8_soa {
+		return qwen4_vk_hybrid_dispatch_gemv(executor, command, kernel, set, n, k, output_offset)
+	}
+	if n <= 0 || k <= 0 || output_offset < 0 || n > int(max(u32)) || k > int(max(u32)) ||
+		output_offset > int(max(u32)) || set == 0 {
+		return .Invalid_Argument
+	}
+	pipeline := &executor.pipelines.gemv_q8_0_soa
+	if pipeline.pipeline == 0 {
+		return .Unsupported_Weights
+	}
 	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count)
 	if !plan_ok {
 		return .Unsupported_Weights
