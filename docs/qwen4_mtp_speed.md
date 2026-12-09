@@ -28,16 +28,38 @@ The ceilings assume every draft is accepted and zero rollback cost. The right co
 
 ## RX 580 battery
 
-Compile shaders with `mise run shaders`. Under the shared GPU lock, smoke-test the single-submission GPU draft and recursive hidden-row reuse at 1K:
+Compile shaders with `mise run shaders`. Under the shared GPU lock, run the final context sizes in order, 8K then 1K. Each variant produces 128 output tokens in one timed pass per prompt after prefill:
 
 ```sh
+overlay=$(python3 tools/guard_vk_fences.py build/vk-guard)
 TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 \
-TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=1024 \
-TERNSHIFT_TEST_QWEN4_SPEC_VARIANT=mtp-k4 \
-odin test src/model -o:speed -microarch:native \
+TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=8192 \
+TERNSHIFT_TEST_QWEN4_SPEC_PROFILE=performance \
+odin test src/model -o:speed -microarch:native "-overlay:$overlay" \
   -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=test_qwen4_spec_decode_matrix
 ```
 
-Unset the context and variant selectors for the full sweep. Run once more with `TERNSHIFT_TEST_QWEN4_SPEC_VARIANT=plain` for plain decode with its full slab budget. Use `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE=performance` for the Performance sweep. Keep the page-cache state and the starting heat profile consistent when comparing runs. The matrix prints the frozen target slab count, reserved VRAM, block-40 expert-bank bytes, matched-budget speedup, per-position acceptance and emitted throughput.
+Set the context selector to `1024` for the 1K pass. The `plain` variant runs plain decode with its full slab budget. Keep the page-cache state and the starting heat profile consistent when comparing runs. The matrix prints the frozen target slab count, reserved VRAM, block-40 expert-bank bytes, matched-budget speedup, per-position acceptance and emitted throughput.
 
 Run `test_qwen4_vk_prefill_verify_profiles_full` with `TERNSHIFT_TEST_QWEN4_BATCH_FULL=1` and the same compiler options to collect verifier M=1–5 costs and teacher-forced PPL, KL and top-1 in both profiles. The draft target is below 8 ms, with roughly 2 ms needed for the illustrative speed model. Use the unreserved plain result for the 2× decision.
+
+### December 9, 2026 results
+
+RX 580, Performance, `986eead` plus the benchmark edits, `-o:speed -microarch:native`, one pass per variant on code, prose and chat. The QSA shader rebuild overlapped 8K startup, so the shader version loaded for that pass is unconfirmed. Times below are weighted by draft rounds, excluding plain fallback. The nominal M counts the current token plus the K drafts. Final rounds can use fewer slots. Plain decode with the matched slab budget took 56.6 ms/token at 8K and 55.3 ms/token at 1K. The separate short-prefix verifier probe measured M=1–5 at 59.5 / 100.0 / 122.8 / 145.5 / 176.2 ms in Performance, and 58.7 / 99.7 / 124.4 / 144.1 / 169.3 ms in Balanced.
+
+| Context | K | GPU draft wall ms/token | Draft ms/round | Verify ms/round | Commit ms/round | Accepted/proposed by position |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 8K | 1 | 1.64 | 1.64 | 118.1 | 0.4 | 143/239 |
+| 8K | 2 | 1.53 | 3.05 | 140.4 | 15.6 | 112/217, 54/216 |
+| 8K | 3 | 1.52 | 4.55 | 168.2 | 29.8 | 102/201, 54/200, 25/199 |
+| 8K | 4 | 1.49 | 5.91 | 189.7 | 42.2 | 102/194, 53/194, 25/192, 9/189 |
+| 1K | 1 | 1.58 | 1.58 | 106.3 | 0.5 | 116/268 |
+| 1K | 2 | 1.51 | 3.02 | 131.7 | 15.3 | 115/211, 56/210 |
+| 1K | 3 | 1.49 | 4.44 | 153.2 | 31.3 | 110/180, 60/178, 32/177 |
+| 1K | 4 | 1.49 | 5.93 | 180.0 | 46.9 | 107/188, 55/187, 25/187, 7/185 |
+
+GPU MTP used one fence per proposal and zero CPU expert time. Draft wall time includes host preparation and readback. The logs do not split those costs from GPU execution or count verifier and rollback fences. Best gated throughput was 16.86 / 17.69 tok/s at 8K / 1K, with 17/42 drafts accepted at each size and the gate taking plain decode on most steps.
+
+Verify is the largest excess over the 2× model. At K=4 it took 180–190 ms against the modeled 85 ms. Partial acceptance replay added 42–47 ms against 3 ms modeled. The mean accepted prefix was 0.97–1.03 against the 1.63 assumed under the old 73 ms baseline. Against the supplied 23.24 tok/s plain reference, the observed acceptance allows only 42–44 ms for the entire K=4 round.
+
+Start with the verifier expert dispatch. Reuse the prefill path's chunk-batched resident expert kernels to replace Verify's per-bucket gathers, GEMVs and scatters. Measure per-layer dispatches and unique CPU misses to see how much remains on the critical path. If this brings K=1 verification down to the measured M=1 latency of about 60 ms, the observed acceptance projects to about 26 / 23 tok/s at 8K / 1K, or 1.11× / 0.99× the plain reference. At K=4, a 60 ms verifier plus a 3 ms commit that retains the accepted prefix without replay would project to 29–30 tok/s at current acceptance. The 2× target at that round cost needs about 2.2 accepted drafts per round.
