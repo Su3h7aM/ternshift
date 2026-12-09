@@ -80,6 +80,9 @@ QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS :: 64
 // QWEN4_VK_HYBRID_BATCH_MAX_VERIFY is the largest speculative window.
 QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
 
+@(private)
+QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS :: 8
+
 // QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES is the bucket size from which a
 // non-resident expert is worth streaming onto the GPU for one submission: the
 // staging copy and the scratch slab are paid once, then the three projections
@@ -135,12 +138,8 @@ Qwen4_Vk_Hybrid_Batch_Gemm_Params16 :: struct #packed {
 	reserved: u32,
 }
 
-// Qwen4_Vk_Hybrid_Batch_Gemv_M_Params mirrors layout(push_constant) in
-// shaders/lfm3_gemv_m_q{4,5,6}_k.comp: the plain GEMV plan plus the column
-// count `m` (1..5) and the first activation column in vec4 units. The three
-// storage bindings (weights, activations, output) and the first four fields
-// match the tiled GEMM descriptor sets, so a verify dispatch reuses the same
-// sets the GEMM path built.
+// Qwen4_Vk_Hybrid_Batch_Gemv_M_Params extends the plain GEMV plan with the
+// token count and the first activation row's offset in vec4 units.
 @(private)
 Qwen4_Vk_Hybrid_Batch_Gemv_M_Params :: struct #packed {
 	n:                  u32,
@@ -244,11 +243,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	ready:       bool,
 	descriptors: vk.Descriptor_Arena,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
-	// Multi-vector GEMV pipelines for Q4_K/Q5_K/Q6_K small-token dispatches,
-	// indexed by kernel. They share the descriptor set layout of the matching
-	// GEMM pipeline (destroyed with it, not owned here), so verify-mode
-	// dispatches reuse the GEMM descriptor sets unchanged.
-	gemv_m_pipes: [3]vk.Compute_Pipeline,
+	gemv_m_pipes: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
 	// `qwen4_gdn_prefill.comp`: same 10-binding layout as the trunk pipeline,
 	// so the per-layer `gdn_sets` bind to either.
@@ -330,7 +325,6 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	proj_ple_key:   []vulkan.DescriptorSet,
 	proj_ple_val:   []vulkan.DescriptorSet,
 	proj_router:    []vulkan.DescriptorSet,
-	proj_router_verify: [][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]vulkan.DescriptorSet,
 	router_set:     vulkan.DescriptorSet,
 	proj_sh_gate:   []vulkan.DescriptorSet,
 	proj_sh_up:     []vulkan.DescriptorSet,
@@ -508,16 +502,8 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		vk.destroy_buffer(&executor.ctx, &batch.list_b)
 		vk.destroy_buffer(&executor.ctx, &batch.combine_routes_b)
 		vk.destroy_buffer(&executor.ctx, &batch.combine_shared_b)
-		// The GEMV-M pipelines share the GEMM pipelines' descriptor set
-		// layouts, so destroy only their pipeline and layout here.
 		for &pipeline in batch.gemv_m_pipes {
-			if pipeline.pipeline != 0 {
-				vulkan.DestroyPipeline(executor.ctx.device, pipeline.pipeline, nil)
-			}
-			if pipeline.layout != 0 {
-				vulkan.DestroyPipelineLayout(executor.ctx.device, pipeline.layout, nil)
-			}
-			pipeline = {}
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -554,7 +540,6 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.proj_ple_key, allocator, loc)
 	delete(batch.proj_ple_val, allocator, loc)
 	delete(batch.proj_router, allocator, loc)
-	delete(batch.proj_router_verify, allocator, loc)
 	delete(batch.proj_sh_gate, allocator, loc)
 	delete(batch.proj_sh_up, allocator, loc)
 	delete(batch.proj_sh_down, allocator, loc)
@@ -629,97 +614,32 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	); err != .None {
 		return err
 	}
-	// Best-effort: the multi-vector GEMV pipelines share the GEMM pipelines'
-	// descriptor set layouts, so verify-mode dispatches reuse the GEMM sets.
-	// A missing shader simply leaves the GEMM path in charge.
 	qwen4_vk_hybrid_batch_load_gemv_m_pipelines(executor, batch)
 	return .None
 }
 
-// qwen4_vk_hybrid_batch_load_gemv_m_pipelines builds the Q4_K/Q5_K/Q6_K
-// multi-vector GEMV pipelines (`lfm3_gemv_m_q{4,5,6}_k.spv`) on top of the
-// matching GEMM pipeline's descriptor set layout, widening only the push
-// constant range to the GEMV-M params. Failures leave the slot zeroed and
-// dispatch falls back to the tiled GEMM.
 @(private)
 qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 ) {
-	kernels := [3]Qwen4_Vk_Hybrid_Gemv{.Q4_K, .Q5_K, .Q6_K}
-	names := [3]string{"lfm3_gemv_m_q4_k.spv", "lfm3_gemv_m_q5_k.spv", "lfm3_gemv_m_q6_k.spv"}
-	for kernel, index in kernels {
-		gemm_pipe := &batch.gemm_pipes[int(kernel)]
-		if gemm_pipe.pipeline == 0 || gemm_pipe.descriptor_set_layout == 0 {
-			continue
-		}
-		shader, shader_err := vk.load_shader(names[index], executor.allocator, &executor.ctx)
-		if shader_err != .None {
-			continue
-		}
-		defer vk.destroy_shader(&shader, executor.allocator)
-		module: vulkan.ShaderModule
-		module_info := vulkan.ShaderModuleCreateInfo{
-			sType  = .SHADER_MODULE_CREATE_INFO,
-			codeSize = len(shader.words) * size_of(u32),
-			pCode  = raw_data(shader.words),
-		}
-		result := vulkan.CreateShaderModule(executor.ctx.device, &module_info, nil, &module)
-		executor.ctx.last_result = result
-		if result != .SUCCESS || module == 0 {
-			continue
-		}
-		push_range := vulkan.PushConstantRange{
-			stageFlags = {.COMPUTE},
-			offset     = 0,
-			size       = u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
-		}
-		layout_info := vulkan.PipelineLayoutCreateInfo{
-			sType                 = .PIPELINE_LAYOUT_CREATE_INFO,
-			setLayoutCount        = 1,
-			pSetLayouts           = &gemm_pipe.descriptor_set_layout,
-			pushConstantRangeCount = 1,
-			pPushConstantRanges   = &push_range,
-		}
-		layout: vulkan.PipelineLayout
-		result = vulkan.CreatePipelineLayout(executor.ctx.device, &layout_info, nil, &layout)
-		executor.ctx.last_result = result
-		if result != .SUCCESS || layout == 0 {
-			vulkan.DestroyShaderModule(executor.ctx.device, module, nil)
-			continue
-		}
-		stage := vulkan.PipelineShaderStageCreateInfo{
-			sType  = .PIPELINE_SHADER_STAGE_CREATE_INFO,
-			stage  = {.COMPUTE},
-			module = module,
-			pName  = "main",
-		}
-		compute_info := vulkan.ComputePipelineCreateInfo{
-			sType             = .COMPUTE_PIPELINE_CREATE_INFO,
-			stage             = stage,
-			layout            = layout,
-			basePipelineIndex = -1,
-		}
-		pipe: vulkan.Pipeline
-		// Build through the context pipeline cache, like every other pipeline,
-		// so these compile once per driver and land in the cache written back
-		// on shutdown.
-		result = vulkan.CreateComputePipelines(executor.ctx.device, executor.ctx.pipeline_cache, 1, &compute_info, nil, &pipe)
-		executor.ctx.last_result = result
-		vulkan.DestroyShaderModule(executor.ctx.device, module, nil)
-		if result != .SUCCESS || pipe == 0 {
-			vulkan.DestroyPipelineLayout(executor.ctx.device, layout, nil)
-			continue
-		}
-		executor.ctx.pipelines_created += 1
-		batch.gemv_m_pipes[index] = vk.Compute_Pipeline{
-			layout                = layout,
-			pipeline              = pipe,
-			descriptor_set_layout = gemm_pipe.descriptor_set_layout,
-			bindings              = 3,
-			push_constant_size    = u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+	names := #partial [Qwen4_Vk_Hybrid_Gemv]string{
+		.BF16   = "qwen4_gemv_m_bf16.spv",
+		.Q8_0   = "qwen4_gemv_m_q8_0.spv",
+		.Q4_K   = "lfm3_gemv_m_q4_k.spv",
+		.Q5_K   = "lfm3_gemv_m_q5_k.spv",
+		.Q6_K   = "lfm3_gemv_m_q6_k.spv",
+		.IQ4_XS = "qwen4_gemv_m_iq4_xs.spv",
+	}
+	last_vk_error := executor.last_vk_error
+	for name, kernel in names {
+		if name != "" {
+			_ = qwen4_vk_hybrid_create_pipeline(
+				executor, &batch.gemv_m_pipes[kernel], name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+			)
 		}
 	}
+	executor.last_vk_error = last_vk_error
 }
 
 @(private)
@@ -969,11 +889,6 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 		if !qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_router, layers, allocator, loc) {
 			return .Out_Of_Memory
 		}
-		verify, verify_err := make([][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]vulkan.DescriptorSet, layers, allocator, loc)
-		if verify_err != nil {
-			return .Out_Of_Memory
-		}
-		batch.proj_router_verify = verify
 	}
 	return .None
 }
@@ -1357,21 +1272,6 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return set_err
 			}
 			batch.proj_router[layer] = set
-			row_bytes := u64(width)*size_of(f32)
-			for &verify_set, token in batch.proj_router_verify[layer] {
-				ranges := [3]vk.Buffer_Range{
-					qwen4_vk_hybrid_batch_whole(router),
-					qwen4_vk_hybrid_batch_range(&batch.ffn_mixed_b, u64(token)*row_bytes, row_bytes),
-					qwen4_vk_hybrid_batch_whole(&batch.router_logits_b),
-				}
-				gemv_set, gemv_err := qwen4_vk_hybrid_bind_ranges(
-					executor, &batch.descriptors, &executor.pipelines.gemv[int(Qwen4_Vk_Hybrid_Gemv.Q8_0)], ranges[:],
-				)
-				if gemv_err != .None {
-					return gemv_err
-				}
-				verify_set = gemv_set
-			}
 		}
 		if layer_data.shared_gpu {
 			for &bias_set, token in batch.shared_bias[layer] {
@@ -1716,44 +1616,30 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	return .None
 }
 
-// qwen4_vk_hybrid_batch_gemv_m_capable reports whether a small-token
-// projection can run through the multi-vector GEMV kernels instead of the
-// tiled GEMM: the kernel family has a `lfm3_gemv_m_*` shader (loaded, its
-// pipeline live), the token count fits the kernels' column bound, and the
-// reduction width is a whole number of 256-element superblocks, which both
-// the GEMM and GEMV-M addressings require. Column j of an M dispatch is
-// bitwise identical to an M=1 GEMV, so this also raises small-batch parity
-// with the sequential path to exact.
 @(private)
 qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	cols, tokens: int,
 ) -> bool {
-	if batch == nil || tokens < 1 || tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+	if batch == nil || tokens < 1 || tokens > QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS ||
+	   batch.gemv_m_pipes[kernel].pipeline == 0 {
 		return false
 	}
-	index := -1
 	switch kernel {
-	case .Q4_K:
-		index = 0
-	case .Q5_K:
-		index = 1
-	case .Q6_K:
-		index = 2
-	case .F32, .BF16, .Q8_0, .IQ4_XS:
+	case .F32:
 		return false
+	case .BF16:
+		return cols > 0 && cols%8 == 0
+	case .Q8_0, .IQ4_XS:
+		return qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
+	case .Q4_K, .Q5_K, .Q6_K:
+		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	}
-	if index < 0 || batch.gemv_m_pipes[index].pipeline == 0 {
-		return false
-	}
-	return qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
+	return false
 }
 
-// qwen4_vk_hybrid_batch_dispatch_gemv_m issues one multi-vector GEMV over
-// the first `tokens` token-major activation rows: the weight matrix streams
-// once for every column. The dispatch plan is the plain GEMV plan, matching
-// `qwen4_vk_hybrid_gemv_plan`.
 @(private)
 qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -1763,28 +1649,14 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if rows <= 0 || cols <= 0 || tokens <= 0 || tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || set == 0 {
+	if rows <= 0 || cols <= 0 || tokens <= 0 || set == 0 {
 		return .Invalid_Argument
 	}
-	index := 0
-	switch kernel {
-	case .Q4_K:
-		index = 0
-	case .Q5_K:
-		index = 1
-	case .Q6_K:
-		index = 2
-	case .F32, .BF16, .Q8_0, .IQ4_XS:
-		return .Unsupported_Weights
-	}
 	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.ctx.caps.max_compute_workgroup_count)
-	if !plan_ok {
+	if !plan_ok || !qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) {
 		return .Unsupported_Weights
 	}
-	pipeline := &batch.gemv_m_pipes[index]
-	if pipeline.pipeline == 0 {
-		return .Unsupported_Weights
-	}
+	pipeline := &batch.gemv_m_pipes[kernel]
 	params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
 		n                  = plan.n,
 		k                  = plan.k,
@@ -1796,27 +1668,18 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch_gemv(command, grid)
+	vk.cmd_dispatch_gemv(command, grid, qwen4_vk_hybrid_gemv_read_bytes(kernel, rows, cols, 1, tokens))
 	return .None
 }
 
-// qwen4_vk_hybrid_batch_use_batched_mat chooses between a batched kernel
-// (`lfm3_gemv_m` for M <= 5 on Q4_K/Q5_K/Q6_K, or tiled GEMM for prefill
-// tokens > 5) and the per-token GEMV fallback. Keeping small-M Q8_0/BF16/IQ4_XS
-// on per-token GEMV makes M=2..5 bit-exact with M=1.
 @(private)
 qwen4_vk_hybrid_batch_use_batched_mat :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	cols, tokens: int,
 ) -> bool {
-	if !qwen4_vk_hybrid_batch_gemm_capable(kernel, cols) {
-		return false
-	}
-	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-		return qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens)
-	}
-	return true
+	return qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) ||
+	       (tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols))
 }
 
 // qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m runs one token-major
@@ -2840,21 +2703,9 @@ qwen4_vk_hybrid_batch_record_route :: proc(
 	cfg := &executor.weights.cfg
 	experts := cfg.expert_count
 	width := cfg.embedding_length
-	if tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm(
-			executor, batch, command, .Q8_0, batch.proj_router[layer], experts, width, tokens,
-		); err != .None {
-			return err
-		}
-	} else {
-		for token in 0 ..< tokens {
-			if err := qwen4_vk_hybrid_dispatch_gemv(
-				executor, command, .Q8_0, batch.proj_router_verify[layer][token], experts, width, token*experts,
-			); err != .None {
-				return err
-			}
-		}
-	}
+	qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(
+		executor, batch, command, .Q8_0, batch.proj_router[layer], experts, width, tokens,
+	) or_return
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_dispatch_route(executor, command, batch.router_set, tokens)
 	return .None
