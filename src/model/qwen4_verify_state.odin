@@ -159,30 +159,74 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 	}
 	qwen4_vk_hybrid_cmd_copy_end(&command, false)
 	if accepted > 1 && len(history.gdn_sets) > 0 {
-		pipeline := &executor.pipelines.gdn
-		vk.cmd_bind_pipeline(&command, pipeline)
 		rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
-		for set, layer in history.gdn_sets {
-			if set == 0 {
-				continue
+		if qwen4_vk_hybrid_batch_gdn_prefill_capable(cfg) && batch.gdn_prefill_pipe.pipeline != 0 {
+			pipeline := &batch.gdn_prefill_pipe
+			n_qk := u32(cfg.head_count)
+			n_v := u32(cfg.ssm_time_step_rank)
+			vk.cmd_bind_pipeline(&command, pipeline)
+			for set, layer in history.gdn_sets {
+				if set == 0 {
+					continue
+				}
+				params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+					base = {
+						n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
+						kernel_size = u32(cfg.ssm_conv_kernel), n_tokens = u32(accepted-1),
+						state_offset = u32(executor.layers[layer].rec_slot*rec_elems),
+						eps = cfg.rms_epsilon,
+					},
+					operation = 0, window_start = 0,
+				}
+				qwen4_vk_hybrid_bind_set(&command, pipeline, set)
+				vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
+				vk.cmd_dispatch(&command, n_qk+n_v, 1)
 			}
-			params := Qwen4_Vk_Hybrid_Gdn_Trunk_Params{
-				base = {
-					n_qk_heads   = u32(cfg.head_count),
-					n_v_heads    = u32(cfg.ssm_time_step_rank),
-					head_dim     = u32(cfg.ssm_state_size),
-					kernel_size  = u32(cfg.ssm_conv_kernel),
-					n_tokens     = u32(accepted-1),
-					state_offset = u32(executor.layers[layer].rec_slot*rec_elems),
-					eps          = cfg.rms_epsilon,
-				},
-				state_only = 1,
+			vk.cmd_barrier_compute(&command)
+			for set, layer in history.gdn_sets {
+				if set == 0 {
+					continue
+				}
+				params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+					base = {
+						n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
+						kernel_size = u32(cfg.ssm_conv_kernel), n_tokens = u32(accepted-1),
+						snapshot_enabled = 3,
+						state_offset = u32(executor.layers[layer].rec_slot*rec_elems),
+						eps = cfg.rms_epsilon,
+					},
+					operation = 1, window_start = 0,
+				}
+				qwen4_vk_hybrid_bind_set(&command, pipeline, set)
+				vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
+				vk.cmd_dispatch(&command, 4, n_v)
 			}
-			qwen4_vk_hybrid_bind_set(&command, pipeline, set)
-			vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
-			vk.cmd_dispatch(&command, u32(cfg.head_count))
+			vk.cmd_barrier_compute(&command)
+		} else {
+			pipeline := &executor.pipelines.gdn
+			vk.cmd_bind_pipeline(&command, pipeline)
+			for set, layer in history.gdn_sets {
+				if set == 0 {
+					continue
+				}
+				params := Qwen4_Vk_Hybrid_Gdn_Trunk_Params{
+					base = {
+						n_qk_heads   = u32(cfg.head_count),
+						n_v_heads    = u32(cfg.ssm_time_step_rank),
+						head_dim     = u32(cfg.ssm_state_size),
+						kernel_size  = u32(cfg.ssm_conv_kernel),
+						n_tokens     = u32(accepted-1),
+						state_offset = u32(executor.layers[layer].rec_slot*rec_elems),
+						eps          = cfg.rms_epsilon,
+					},
+					state_only = 1,
+				}
+				qwen4_vk_hybrid_bind_set(&command, pipeline, set)
+				vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
+				vk.cmd_dispatch(&command, u32(cfg.head_count))
+			}
+			vk.cmd_barrier_compute(&command)
 		}
-		vk.cmd_barrier_compute(&command)
 	}
 	if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, &batch.submit); submit_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)

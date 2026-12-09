@@ -1,0 +1,183 @@
+#version 460
+#ifndef TERNSHIFT_PORTABLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+#extension GL_EXT_control_flow_attributes : enable
+
+// Low-VGPR multi-vector Q6_K GEMV for Qwen4 speculative verification (M = 1..8).
+// Reads and unpacks each Q6_K superblock once across up to 5 tokens at a time,
+// two rows per pass, keeping live VGPRs low (~44) for high Wave64 occupancy.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uint words[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+	uint m;
+	uint x_offset;
+} params;
+
+#define Q6K_BLOCK_BYTES 210u
+#define ROWS_PER_LANE 4u
+
+uint funnel_word(uint word, uint shift) {
+	uint low = weight_data.words[word];
+	uint high = weight_data.words[word + 1u];
+	return (low >> shift) | ((shift == 0u) ? 0u : (high << 16u));
+}
+
+vec4 q6_nibbles_low(uint qlword, uint qhword, uint shift) {
+	uint low = (qlword & 0x0f0f0f0fu) | (((qhword >> shift) & 0x03030303u) << 4u);
+	return vec4(
+		float(low & 0xffu), float((low >> 8u) & 0xffu),
+		float((low >> 16u) & 0xffu), float(low >> 24u)) - vec4(32.0);
+}
+
+vec4 q6_nibbles_high(uint qlword, uint qhword, uint shift) {
+	uint high = ((qlword >> 4u) & 0x0f0f0f0fu) | (((qhword >> shift) & 0x03030303u) << 4u);
+	return vec4(
+		float(high & 0xffu), float((high >> 8u) & 0xffu),
+		float((high >> 16u) & 0xffu), float(high >> 24u)) - vec4(32.0);
+}
+
+void store_pair(vec2 total, uint token, uint r0, uint lane_unit, uint lanes_per_row) {
+	if (lanes_per_row > 1u) total += subgroupShuffleXor(total, 1u);
+	if (lanes_per_row > 2u) total += subgroupShuffleXor(total, 2u);
+	if (lanes_per_row > 4u) total += subgroupShuffleXor(total, 4u);
+	if (lanes_per_row > 8u) total += subgroupShuffleXor(total, 8u);
+	if (lanes_per_row > 16u) total += subgroupShuffleXor(total, 16u);
+	if (lanes_per_row > 32u) total += subgroupShuffleXor(total, 32u);
+	if (lane_unit == 0u) {
+		uint base = params.output_offset + token * params.n + r0;
+		if (r0 < params.n) {
+			output_data.values[base] = total.x;
+		}
+		if (r0 + 1u < params.n) {
+			output_data.values[base + 1u] = total.y;
+		}
+	}
+}
+
+#define FOLD_Q6_TOKENS(W0, W1, XBASE, XSTRIDE, TM) \
+	{ \
+		vec4 xv = activations.values[(XBASE)]; \
+		a00 += dot((W0), xv); \
+		a10 += dot((W1), xv); \
+		if ((TM) >= 2u) { \
+			xv = activations.values[(XBASE) + (XSTRIDE)]; \
+			a01 += dot((W0), xv); \
+			a11 += dot((W1), xv); \
+		} \
+		if ((TM) >= 3u) { \
+			xv = activations.values[(XBASE) + 2u * (XSTRIDE)]; \
+			a02 += dot((W0), xv); \
+			a12 += dot((W1), xv); \
+		} \
+		if ((TM) >= 4u) { \
+			xv = activations.values[(XBASE) + 3u * (XSTRIDE)]; \
+			a03 += dot((W0), xv); \
+			a13 += dot((W1), xv); \
+		} \
+		if ((TM) >= 5u) { \
+			xv = activations.values[(XBASE) + 4u * (XSTRIDE)]; \
+			a04 += dot((W0), xv); \
+			a14 += dot((W1), xv); \
+		} \
+	}
+
+void run_pair(uint r0, uint lane_unit, uint lanes_per_row, uint x_stride, uint units_per_row, uint blocks_per_row, uint t_base, uint tm) {
+	uint row0 = min(r0, params.n - 1u) * blocks_per_row;
+	uint row1 = min(r0 + 1u, params.n - 1u) * blocks_per_row;
+	float a00 = 0.0; float a01 = 0.0; float a02 = 0.0; float a03 = 0.0; float a04 = 0.0;
+	float a10 = 0.0; float a11 = 0.0; float a12 = 0.0; float a13 = 0.0; float a14 = 0.0;
+	uint x_tile_base = params.x_offset + t_base * x_stride;
+
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+		uint block = unit >> 3u;
+		uint vec_in_block = unit & 7u;
+		uint half_index = vec_in_block >> 2u;
+		uint t = vec_in_block & 3u;
+		uint xcol = x_tile_base + block * 64u + half_index * 32u + t * 4u;
+		uint shift_low = (t >> 1u) * 2u;
+		uint shift_high = shift_low + 4u;
+
+		uint bb0 = (row0 + block) * Q6K_BLOCK_BYTES;
+		uint sh0 = (bb0 & 3u) * 8u;
+		uint ql_w0 = (bb0 + vec_in_block * 16u) >> 2u;
+		uint qh_w0 = (bb0 + 128u + half_index * 32u + (t & 1u) * 16u) >> 2u;
+		uint sc_w0 = (bb0 + 192u + half_index * 8u) >> 2u;
+		float d0 = unpackHalf2x16((weight_data.words[(bb0 + 208u) >> 2u] >> sh0) & 0xffffu).x;
+		float sl0 = d0 * float(int(((funnel_word(sc_w0, sh0) >> (t * 8u)) & 0xffu) << 24u) >> 24);
+		float s_hi0 = d0 * float(int(((funnel_word(sc_w0 + 1u, sh0) >> (t * 8u)) & 0xffu) << 24u) >> 24);
+
+		uint bb1 = (row1 + block) * Q6K_BLOCK_BYTES;
+		uint sh1 = (bb1 & 3u) * 8u;
+		uint ql_w1 = (bb1 + vec_in_block * 16u) >> 2u;
+		uint qh_w1 = (bb1 + 128u + half_index * 32u + (t & 1u) * 16u) >> 2u;
+		uint sc_w1 = (bb1 + 192u + half_index * 8u) >> 2u;
+		float d1 = unpackHalf2x16((weight_data.words[(bb1 + 208u) >> 2u] >> sh1) & 0xffffu).x;
+		float sl1 = d1 * float(int(((funnel_word(sc_w1, sh1) >> (t * 8u)) & 0xffu) << 24u) >> 24);
+		float s_hi1 = d1 * float(int(((funnel_word(sc_w1 + 1u, sh1) >> (t * 8u)) & 0xffu) << 24u) >> 24);
+
+		for (uint c = 0u; c < 4u; ++c) {
+			uint ql0 = funnel_word(ql_w0 + c, sh0);
+			uint qh0 = funnel_word(qh_w0 + c, sh0);
+			uint ql1 = funnel_word(ql_w1 + c, sh1);
+			uint qh1 = funnel_word(qh_w1 + c, sh1);
+			{
+				vec4 w0 = q6_nibbles_low(ql0, qh0, shift_low) * sl0;
+				vec4 w1 = q6_nibbles_low(ql1, qh1, shift_low) * sl1;
+				FOLD_Q6_TOKENS(w0, w1, xcol + c, x_stride, tm)
+			}
+			{
+				vec4 w0 = q6_nibbles_high(ql0, qh0, shift_high) * s_hi0;
+				vec4 w1 = q6_nibbles_high(ql1, qh1, shift_high) * s_hi1;
+				FOLD_Q6_TOKENS(w0, w1, xcol + 16u + c, x_stride, tm)
+			}
+		}
+	}
+
+	store_pair(vec2(a00, a10), t_base, r0, lane_unit, lanes_per_row);
+	if (tm >= 2u) store_pair(vec2(a01, a11), t_base + 1u, r0, lane_unit, lanes_per_row);
+	if (tm >= 3u) store_pair(vec2(a02, a12), t_base + 2u, r0, lane_unit, lanes_per_row);
+	if (tm >= 4u) store_pair(vec2(a03, a13), t_base + 3u, r0, lane_unit, lanes_per_row);
+	if (tm >= 5u) store_pair(vec2(a04, a14), t_base + 4u, r0, lane_unit, lanes_per_row);
+}
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint lanes_per_row = 1u << params.lanes_per_row_log2;
+	uint rows_per_group = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	uint row_base = gl_WorkGroupID.x * rows_per_group + (lane >> params.lanes_per_row_log2) * ROWS_PER_LANE;
+	uint lane_unit = lane & (lanes_per_row - 1u);
+	uint x_stride = params.k >> 2u;
+	uint units_per_row = params.k >> 5u;
+	uint blocks_per_row = params.k >> 8u;
+
+	for (uint t_base = 0u; t_base < params.m; t_base += 5u) {
+		uint tm = min(params.m - t_base, 5u);
+		run_pair(row_base, lane_unit, lanes_per_row, x_stride, units_per_row, blocks_per_row, t_base, tm);
+		run_pair(row_base + 2u, lane_unit, lanes_per_row, x_stride, units_per_row, blocks_per_row, t_base, tm);
+	}
+}

@@ -19,10 +19,12 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 	MAX_TOKENS :: 8
 	INPUT_OFFSET :: 4
 	OUTPUT_OFFSET :: 3
-	for shape in ([6]struct{format: enum{Q8_0, BF16, IQ4_XS}, cols: int, lanes_log2: u32}{
+	for shape in ([10]struct{format: enum{Q8_0, BF16, IQ4_XS, Q6_K, F32}, cols: int, lanes_log2: u32}{
 		{.Q8_0, 288, 0}, {.Q8_0, 2048, 6},
 		{.BF16, 24, 2}, {.BF16, 2048, 6},
 		{.IQ4_XS, 768, 3}, {.IQ4_XS, 2048, 6},
+		{.Q6_K, 256, 3}, {.Q6_K, 2048, 6},
+		{.F32, 64, 6}, {.F32, 2048, 6},
 	}) {
 		cols := shape.cols
 		x := make([]f32, INPUT_OFFSET+cols*MAX_TOKENS)
@@ -67,6 +69,33 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			qwen4_gemm_iq4_xs_fill_weights(weights)
 			for token in 0 ..< MAX_TOKENS {
 				qwen4_reference_gemv_iq4_xs(weights, x[INPUT_OFFSET+token*cols:][:cols], want[token*ROWS:][:ROWS], ROWS, cols)
+			}
+			bytes = slice.clone(slice.to_bytes(weights))
+		case .Q6_K:
+			shader_name = "qwen4_gemv_m_q6_k.spv"
+			weights := make([]quant.Block_Q6_K, ROWS*cols/quant.QK_K)
+			defer delete(weights)
+			fill_gemv_q6(weights)
+			for token in 0 ..< MAX_TOKENS {
+				reference_gemv_q6(weights, x[INPUT_OFFSET+token*cols:][:cols], ROWS, cols, want[token*ROWS:][:ROWS])
+			}
+			bytes = slice.clone(slice.to_bytes(weights))
+		case .F32:
+			shader_name = "qwen4_gemv_m_f32.spv"
+			weights := make([]f32, ROWS*cols)
+			defer delete(weights)
+			for &value, index in weights {
+				value = f32((index*13+7)%29-14) * 0.0625
+			}
+			for token in 0 ..< MAX_TOKENS {
+				row_x := x[INPUT_OFFSET+token*cols:][:cols]
+				for row in 0 ..< ROWS {
+					sum: f32
+					for col in 0 ..< cols {
+						sum += weights[row*cols+col] * row_x[col]
+					}
+					want[token*ROWS+row] = sum
+				}
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		}

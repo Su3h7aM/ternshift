@@ -4,6 +4,7 @@ import cpu "../cpu"
 import gguf "../gguf"
 import tensor "../tensor"
 import tokenizer "../tokenizer"
+import vk "../vk"
 import "core:fmt"
 import "core:hash"
 import "core:os"
@@ -155,6 +156,28 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		}
 	}
 	profile_verify := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY", context.temp_allocator) == "1"
+	profile_shaders := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_SHADERS", context.temp_allocator) == "1"
+	case_filter := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_CASE", context.temp_allocator)
+	seed_heat := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_SEED_HEAT", context.temp_allocator) == "1"
+	residency_profile: Residency_Profile
+	residency_profile_loaded := false
+	if seed_heat {
+		paths := make([dynamic]string, 0, len(file.shards), context.temp_allocator)
+		for shard in file.shards {
+			append(&paths, shard.path)
+		}
+		if fp, fp_err := residency_profile_fingerprint(paths[:]); fp_err == .None {
+			if prof_path, path_err := residency_profile_path(fp, context.temp_allocator); path_err == .None {
+				if loaded, load_err := residency_profile_load(prof_path, fp, weights.cfg.trunk_block_count, weights.cfg.expert_count); load_err == .None {
+					residency_profile = loaded
+					residency_profile_loaded = true
+				}
+			}
+		}
+	}
+	defer if residency_profile_loaded {
+		residency_profile_destroy(&residency_profile)
+	}
 	options := Qwen4_Vk_Hybrid_Options {
 		max_seq = max_seq,
 		vram_total_bytes = budget.vram_budget_bytes,
@@ -162,6 +185,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		cpu_threads = max(1, budget.threads),
 		low_priority = budget.gpu.low_priority,
 		profile = profile_verify,
+		residency_profile = &residency_profile if residency_profile_loaded else nil,
 		on_submit_timeout = timeout,
 	}
 	init_err := qwen4_vk_hybrid_init(&executor, &weights, options)
@@ -231,6 +255,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		}
 		qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
 		for prompt_case in cases {
+			if case_filter != "" && case_filter != prompt_case.name {
+				continue
+			}
 			suffix, suffix_err := tokenizer.encode(&tok, prompt_case.suffix, false)
 			if !testing.expectf(t, suffix_err == .None && len(suffix) <= 96, "encode %s: %v", prompt_case.name, suffix_err) {
 				return
@@ -315,11 +342,28 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					return
 				}
 				copy(state.res_hc, prompt_hidden)
+				submissions, dispatches: vk.Latency_Histogram
+				vk_metrics: vk.Metrics
+				if profile_shaders {
+					reserve_map(&vk_metrics.shaders, 64)
+					vk_metrics.submissions = &submissions
+					vk_metrics.dispatches = &dispatches
+					vk_metrics.profile_shaders = true
+					executor.ctx.metrics = &vk_metrics
+				}
 				start := time.now()
 				count, stats, generation_err := qwen4_vk_generate_speculative(
 					&spec, &state, &scratch, &pool, prompt, seed, context_size, got[:],
 				)
 				spec_rate := f64(count)/time.duration_seconds(time.since(start))
+				step_metrics: vk.Step_Metrics
+				if profile_shaders {
+					step_metrics = vk.metrics_stop_step(&executor.ctx)
+					executor.ctx.metrics = nil
+				}
+				defer if profile_shaders {
+					vk.metrics_destroy(&executor.ctx, &vk_metrics)
+				}
 				if !testing.expectf(t, generation_err == .None && count == DECODE, "decode: %v (hybrid=%v mtp=%v), emitted %d", generation_err, spec.last_hybrid_err, spec.last_mtp_err, count) {
 					return
 				}
@@ -353,6 +397,37 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 						c.gpu_experts, c.cpu_experts, hit_pct,
 						f64(c.expert_dispatches)/rounds,
 					)
+				}
+				if profile_shaders {
+					fmt.printf(
+						"[qwen4-spec-vk] %s %s rounds=%.0f busy=%.2fms gap=%.2fms (max=%.2fms) idle_cpu=%.2fms submits=%.1f fences=%.1f timed_disp=%.0f untimed=%.0f\n",
+						prompt_case.name, config.label, rounds,
+						f64(step_metrics.gpu_busy_ns)/1e6/rounds,
+						f64(step_metrics.compute_gap_ns)/1e6/rounds,
+						f64(step_metrics.max_compute_gap_ns)/1e6,
+						f64(step_metrics.gpu_idle_for_cpu_ns)/1e6/rounds,
+						f64(step_metrics.submits)/rounds,
+						f64(step_metrics.fence_waits)/rounds,
+						f64(step_metrics.timed_dispatches)/rounds,
+						f64(step_metrics.untimed_dispatches)/rounds,
+					)
+					Shader_Row :: struct {name: string, timing: vk.Shader_Timing}
+					rows := make([dynamic]Shader_Row, 0, len(vk_metrics.shaders), context.temp_allocator)
+					for name, timing in vk_metrics.shaders {
+						append(&rows, Shader_Row{name, timing})
+					}
+					slice.sort_by(rows[:], proc(a, b: Shader_Row) -> bool {
+						return a.timing.duration_ns > b.timing.duration_ns
+					})
+					for row in rows {
+						ms := f64(row.timing.duration_ns)/1e6/rounds
+						mb := f64(row.timing.read_bytes)/1e6/rounds
+						gbs := (mb / ms) if ms > 0 else 0
+						fmt.printf(
+							"[qwen4-spec-shader] %-34s %6.2f ms/rd (%5.1f disp/rd, %7.1f MB/rd, %6.1f GB/s)\n",
+							row.name, ms, f64(row.timing.samples)/rounds, mb, gbs,
+						)
+					}
 				}
 			}
 		}

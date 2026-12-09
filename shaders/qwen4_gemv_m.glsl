@@ -20,7 +20,57 @@ layout(push_constant) uniform Params {
 	uint x_offset;
 } params;
 
+// Four rows per lane match the single-vector GEMV dispatch geometry
+// (`rows_per_group = (64 >> lanes_per_row_log2) * 4`). Each lane processes two
+// rows at a time over tiles of up to five tokens, keeping live accumulators
+// (10 floats) and transient activations (one vec4) well under 64 VGPRs so
+// Wave64 GPUs sustain high occupancy without spilling.
 #define ROWS_PER_LANE 4u
+
+void store_pair(vec2 total, uint token, uint r0, uint lane_unit, uint lanes_per_row) {
+	if (lanes_per_row > 1u) total += subgroupShuffleXor(total, 1u);
+	if (lanes_per_row > 2u) total += subgroupShuffleXor(total, 2u);
+	if (lanes_per_row > 4u) total += subgroupShuffleXor(total, 4u);
+	if (lanes_per_row > 8u) total += subgroupShuffleXor(total, 8u);
+	if (lanes_per_row > 16u) total += subgroupShuffleXor(total, 16u);
+	if (lanes_per_row > 32u) total += subgroupShuffleXor(total, 32u);
+	if (lane_unit == 0u) {
+		uint base = params.output_offset + token * params.n + r0;
+		if (r0 < params.n) {
+			output_data.values[base] = total.x;
+		}
+		if (r0 + 1u < params.n) {
+			output_data.values[base + 1u] = total.y;
+		}
+	}
+}
+
+#define FOLD_PAIR_TOKENS(W0, W1, XBASE, XSTRIDE, TM) \
+	{ \
+		vec4 xv = activations.values[(XBASE)]; \
+		a00 += dot((W0), xv); \
+		a10 += dot((W1), xv); \
+		if ((TM) >= 2u) { \
+			xv = activations.values[(XBASE) + (XSTRIDE)]; \
+			a01 += dot((W0), xv); \
+			a11 += dot((W1), xv); \
+		} \
+		if ((TM) >= 3u) { \
+			xv = activations.values[(XBASE) + 2u * (XSTRIDE)]; \
+			a02 += dot((W0), xv); \
+			a12 += dot((W1), xv); \
+		} \
+		if ((TM) >= 4u) { \
+			xv = activations.values[(XBASE) + 3u * (XSTRIDE)]; \
+			a03 += dot((W0), xv); \
+			a13 += dot((W1), xv); \
+		} \
+		if ((TM) >= 5u) { \
+			xv = activations.values[(XBASE) + 4u * (XSTRIDE)]; \
+			a04 += dot((W0), xv); \
+			a14 += dot((W1), xv); \
+		} \
+	}
 
 #if defined(QWEN4_GEMV_M_Q8_0)
 #define UNIT_VECTORS 8u
@@ -36,55 +86,93 @@ vec4 unpack_i8x4(uint packed) {
 		float(int(packed) >> 24));
 }
 
-float decode_unit(uint row, uint unit, uint units_per_row, out vec4 weights[UNIT_VECTORS]) {
-	uint block_byte = (row * units_per_row + unit) * 34u;
-	uint word_base = block_byte >> 2u;
-	uint scale_shift = (block_byte & 2u) * 8u;
-	uint payload_shift = 16u - scale_shift;
-	uint carry_mask = 0xffffu >> scale_shift;
-	uint prev = weight_data.words[word_base];
-	float scale = unpackHalf2x16(prev >> scale_shift).x;
-	[[unroll]] for (uint chunk = 0u; chunk < UNIT_VECTORS; ++chunk) {
-		uint next = weight_data.words[word_base + chunk + 1u];
-		weights[chunk] = unpack_i8x4(((prev >> 16u) & carry_mask) | (next << payload_shift));
-		prev = next;
+void run_pair(uint r0, uint lane_unit, uint lanes_per_row, uint x_stride, uint units_per_row, uint t_base, uint tm) {
+	uint row0 = min(r0, params.n - 1u) * units_per_row;
+	uint row1 = min(r0 + 1u, params.n - 1u) * units_per_row;
+	float a00 = 0.0; float a01 = 0.0; float a02 = 0.0; float a03 = 0.0; float a04 = 0.0;
+	float a10 = 0.0; float a11 = 0.0; float a12 = 0.0; float a13 = 0.0; float a14 = 0.0;
+	uint x_tile_base = params.x_offset + t_base * x_stride;
+
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+		uint bb0 = (row0 + unit) * 34u;
+		uint wb0 = bb0 >> 2u;
+		uint ss0 = (bb0 & 2u) * 8u;
+		uint ps0 = 16u - ss0;
+		uint cm0 = 0xffffu >> ss0;
+		uint prev0 = weight_data.words[wb0];
+		float s0 = unpackHalf2x16(prev0 >> ss0).x;
+
+		uint bb1 = (row1 + unit) * 34u;
+		uint wb1 = bb1 >> 2u;
+		uint ss1 = (bb1 & 2u) * 8u;
+		uint ps1 = 16u - ss1;
+		uint cm1 = 0xffffu >> ss1;
+		uint prev1 = weight_data.words[wb1];
+		float s1 = unpackHalf2x16(prev1 >> ss1).x;
+
+		uint x_base = x_tile_base + unit * UNIT_VECTORS;
+		for (uint chunk = 0u; chunk < UNIT_VECTORS; ++chunk) {
+			uint next0 = weight_data.words[wb0 + chunk + 1u];
+			uint next1 = weight_data.words[wb1 + chunk + 1u];
+			uint p0 = ((prev0 >> 16u) & cm0) | (next0 << ps0);
+			uint p1 = ((prev1 >> 16u) & cm1) | (next1 << ps1);
+			prev0 = next0;
+			prev1 = next1;
+			vec4 w0 = unpack_i8x4(p0) * s0;
+			vec4 w1 = unpack_i8x4(p1) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + chunk, x_stride, tm)
+		}
 	}
-	return scale;
+
+	store_pair(vec2(a00, a10), t_base, r0, lane_unit, lanes_per_row);
+	if (tm >= 2u) store_pair(vec2(a01, a11), t_base + 1u, r0, lane_unit, lanes_per_row);
+	if (tm >= 3u) store_pair(vec2(a02, a12), t_base + 2u, r0, lane_unit, lanes_per_row);
+	if (tm >= 4u) store_pair(vec2(a03, a13), t_base + 3u, r0, lane_unit, lanes_per_row);
+	if (tm >= 5u) store_pair(vec2(a04, a14), t_base + 4u, r0, lane_unit, lanes_per_row);
 }
 
-float fold_unit(vec4 weights[UNIT_VECTORS], float scale, uint x_base, float acc) {
-	float block_dot = 0.0;
-	[[unroll]] for (uint chunk = 0u; chunk < UNIT_VECTORS; ++chunk) {
-		block_dot += dot(weights[chunk], activations.values[x_base + chunk]);
-	}
-	return fma(scale, block_dot, acc);
-}
 #elif defined(QWEN4_GEMV_M_BF16)
 #define UNIT_VECTORS 2u
 layout(std430, binding = 0) readonly buffer Weights {
 	uvec4 vectors[];
 } weight_data;
 
-float decode_unit(uint row, uint unit, uint units_per_row, out vec4 weights[UNIT_VECTORS]) {
-	uvec4 packed = weight_data.vectors[row * units_per_row + unit];
-	weights[0] = uintBitsToFloat(uvec4(packed.x << 16u, packed.x & 0xffff0000u,
+vec4 unpack_bf16x4(uvec2 packed) {
+	return uintBitsToFloat(uvec4(
+		packed.x << 16u, packed.x & 0xffff0000u,
 		packed.y << 16u, packed.y & 0xffff0000u));
-	weights[1] = uintBitsToFloat(uvec4(packed.z << 16u, packed.z & 0xffff0000u,
-		packed.w << 16u, packed.w & 0xffff0000u));
-	return 1.0;
 }
 
-float fold_unit(vec4 weights[UNIT_VECTORS], float scale, uint x_base, float acc) {
-	float block_dot = 0.0;
-	[[unroll]] for (uint chunk = 0u; chunk < UNIT_VECTORS; ++chunk) {
-		vec4 x = activations.values[x_base + chunk];
-		block_dot = fma(weights[chunk].x, x.x, block_dot);
-		block_dot = fma(weights[chunk].y, x.y, block_dot);
-		block_dot = fma(weights[chunk].z, x.z, block_dot);
-		block_dot = fma(weights[chunk].w, x.w, block_dot);
+void run_pair(uint r0, uint lane_unit, uint lanes_per_row, uint x_stride, uint units_per_row, uint t_base, uint tm) {
+	uint row0 = min(r0, params.n - 1u) * units_per_row;
+	uint row1 = min(r0 + 1u, params.n - 1u) * units_per_row;
+	float a00 = 0.0; float a01 = 0.0; float a02 = 0.0; float a03 = 0.0; float a04 = 0.0;
+	float a10 = 0.0; float a11 = 0.0; float a12 = 0.0; float a13 = 0.0; float a14 = 0.0;
+	uint x_tile_base = params.x_offset + t_base * x_stride;
+
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+		uvec4 p0 = weight_data.vectors[row0 + unit];
+		uvec4 p1 = weight_data.vectors[row1 + unit];
+		uint x_base = x_tile_base + unit * UNIT_VECTORS;
+		{
+			vec4 w0 = unpack_bf16x4(p0.xy);
+			vec4 w1 = unpack_bf16x4(p1.xy);
+			FOLD_PAIR_TOKENS(w0, w1, x_base, x_stride, tm)
+		}
+		{
+			vec4 w0 = unpack_bf16x4(p0.zw);
+			vec4 w1 = unpack_bf16x4(p1.zw);
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 1u, x_stride, tm)
+		}
 	}
-	return acc + block_dot;
+
+	store_pair(vec2(a00, a10), t_base, r0, lane_unit, lanes_per_row);
+	if (tm >= 2u) store_pair(vec2(a01, a11), t_base + 1u, r0, lane_unit, lanes_per_row);
+	if (tm >= 3u) store_pair(vec2(a02, a12), t_base + 2u, r0, lane_unit, lanes_per_row);
+	if (tm >= 4u) store_pair(vec2(a03, a13), t_base + 3u, r0, lane_unit, lanes_per_row);
+	if (tm >= 5u) store_pair(vec2(a04, a14), t_base + 4u, r0, lane_unit, lanes_per_row);
 }
+
 #elif defined(QWEN4_GEMV_M_IQ4_XS)
 #define UNIT_VECTORS 8u
 layout(std430, binding = 0) readonly buffer Weights {
@@ -104,68 +192,66 @@ vec4 lookup_iq4(uint packed) {
 		iq4_lookup_table[(packed >> 24u) & 0xfu]);
 }
 
-float decode_unit(uint row, uint unit, uint units_per_row, out vec4 weights[UNIT_VECTORS]) {
-	uint group = unit & 7u;
-	uint block_base = ((row * units_per_row + unit) >> 3u) * 17u;
-	uvec2 header = weight_data.vectors[block_base];
+float iq4_scale(uvec2 header, uint group) {
 	float d = unpackHalf2x16(header.x).x;
 	uint scale_l = (header.y >> (group * 4u)) & 0xfu;
 	uint scale_h = (header.x >> (16u + group * 2u)) & 3u;
-	uvec2 q0 = weight_data.vectors[block_base + 1u + group * 2u];
-	uvec2 q1 = weight_data.vectors[block_base + 2u + group * 2u];
-	uvec4 packed = uvec4(q0, q1);
-	[[unroll]] for (uint chunk = 0u; chunk < 4u; ++chunk) {
-		weights[chunk] = lookup_iq4(packed[chunk]);
-		weights[chunk + 4u] = lookup_iq4(packed[chunk] >> 4u);
-	}
 	return d * float(int(scale_l | (scale_h << 4u)) - 32);
 }
 
-float fold_unit(vec4 weights[UNIT_VECTORS], float scale, uint x_base, float acc) {
-	[[unroll]] for (uint chunk = 0u; chunk < 4u; ++chunk) {
-		float pair_dot = dot(weights[chunk], activations.values[x_base + chunk])
-			+ dot(weights[chunk + 4u], activations.values[x_base + chunk + 4u]);
-		acc = fma(scale, pair_dot, acc);
-	}
-	return acc;
-}
-#endif
+void run_pair(uint r0, uint lane_unit, uint lanes_per_row, uint x_stride, uint units_per_row, uint t_base, uint tm) {
+	uint blocks_per_row = units_per_row >> 3u;
+	uint row0 = min(r0, params.n - 1u) * blocks_per_row;
+	uint row1 = min(r0 + 1u, params.n - 1u) * blocks_per_row;
+	float a00 = 0.0; float a01 = 0.0; float a02 = 0.0; float a03 = 0.0; float a04 = 0.0;
+	float a10 = 0.0; float a11 = 0.0; float a12 = 0.0; float a13 = 0.0; float a14 = 0.0;
+	uint x_tile_base = params.x_offset + t_base * x_stride;
 
-void store_token(vec4 total, uint token, uint row_base, uint lane_unit, uint lanes_per_row) {
-	total = vec4(0.0) + total;
-	if (lanes_per_row > 1u) total += subgroupShuffleXor(total, 1u);
-	if (lanes_per_row > 2u) total += subgroupShuffleXor(total, 2u);
-	if (lanes_per_row > 4u) total += subgroupShuffleXor(total, 4u);
-	if (lanes_per_row > 8u) total += subgroupShuffleXor(total, 8u);
-	if (lanes_per_row > 16u) total += subgroupShuffleXor(total, 16u);
-	if (lanes_per_row > 32u) total += subgroupShuffleXor(total, 32u);
-	if (lane_unit == 0u) {
-		[[unroll]] for (uint row = 0u; row < ROWS_PER_LANE; ++row) {
-			if (row_base + row < params.n) {
-				output_data.values[params.output_offset + token * params.n + row_base + row] = total[row];
-			}
+	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
+		uint block = unit >> 3u;
+		uint group = unit & 7u;
+		uint b0 = (row0 + block) * 17u;
+		uint b1 = (row1 + block) * 17u;
+		float s0 = iq4_scale(weight_data.vectors[b0], group);
+		float s1 = iq4_scale(weight_data.vectors[b1], group);
+		uvec2 q0a = weight_data.vectors[b0 + 1u + group * 2u];
+		uvec2 q0b = weight_data.vectors[b0 + 2u + group * 2u];
+		uvec2 q1a = weight_data.vectors[b1 + 1u + group * 2u];
+		uvec2 q1b = weight_data.vectors[b1 + 2u + group * 2u];
+		uint x_base = x_tile_base + unit * UNIT_VECTORS;
+		{
+			vec4 w0 = lookup_iq4(q0a.x) * s0; vec4 w1 = lookup_iq4(q1a.x) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 0u, x_stride, tm)
+			w0 = lookup_iq4(q0a.x >> 4u) * s0; w1 = lookup_iq4(q1a.x >> 4u) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 4u, x_stride, tm)
+		}
+		{
+			vec4 w0 = lookup_iq4(q0a.y) * s0; vec4 w1 = lookup_iq4(q1a.y) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 1u, x_stride, tm)
+			w0 = lookup_iq4(q0a.y >> 4u) * s0; w1 = lookup_iq4(q1a.y >> 4u) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 5u, x_stride, tm)
+		}
+		{
+			vec4 w0 = lookup_iq4(q0b.x) * s0; vec4 w1 = lookup_iq4(q1b.x) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 2u, x_stride, tm)
+			w0 = lookup_iq4(q0b.x >> 4u) * s0; w1 = lookup_iq4(q1b.x >> 4u) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 6u, x_stride, tm)
+		}
+		{
+			vec4 w0 = lookup_iq4(q0b.y) * s0; vec4 w1 = lookup_iq4(q1b.y) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 3u, x_stride, tm)
+			w0 = lookup_iq4(q0b.y >> 4u) * s0; w1 = lookup_iq4(q1b.y >> 4u) * s1;
+			FOLD_PAIR_TOKENS(w0, w1, x_base + 7u, x_stride, tm)
 		}
 	}
-}
 
-#define FOR_EACH_TOKEN(OP, ROW) \
-	OP(0, ROW) OP(1, ROW) OP(2, ROW) OP(3, ROW) \
-	OP(4, ROW) OP(5, ROW) OP(6, ROW) OP(7, ROW)
-#define INIT_TOKEN(TOKEN, ROW) vec4 acc##TOKEN = vec4(0.0);
-#define FOLD_TOKEN(TOKEN, ROW) \
-	if (uint(TOKEN) < params.m) { \
-		acc##TOKEN[ROW] = fold_unit(weights, scale, x_base + uint(TOKEN) * x_stride, acc##TOKEN[ROW]); \
-	}
-#define FOLD_ROW(ROW) \
-	if (row_base + uint(ROW) < params.n) { \
-		vec4 weights[UNIT_VECTORS]; \
-		float scale = decode_unit(row_base + uint(ROW), unit, units_per_row, weights); \
-		FOR_EACH_TOKEN(FOLD_TOKEN, ROW) \
-	}
-#define STORE_TOKEN(TOKEN, ROW) \
-	if (uint(TOKEN) < params.m) { \
-		store_token(acc##TOKEN, uint(TOKEN), row_base, lane_unit, lanes_per_row); \
-	}
+	store_pair(vec2(a00, a10), t_base, r0, lane_unit, lanes_per_row);
+	if (tm >= 2u) store_pair(vec2(a01, a11), t_base + 1u, r0, lane_unit, lanes_per_row);
+	if (tm >= 3u) store_pair(vec2(a02, a12), t_base + 2u, r0, lane_unit, lanes_per_row);
+	if (tm >= 4u) store_pair(vec2(a03, a13), t_base + 3u, r0, lane_unit, lanes_per_row);
+	if (tm >= 5u) store_pair(vec2(a04, a14), t_base + 4u, r0, lane_unit, lanes_per_row);
+}
+#endif
 
 void main() {
 	uint lane = gl_SubgroupInvocationID;
@@ -182,13 +268,9 @@ void main() {
 	uint x_stride = params.k >> 2u;
 	uint units_per_row = x_stride / UNIT_VECTORS;
 
-	FOR_EACH_TOKEN(INIT_TOKEN, 0)
-	for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
-		uint x_base = params.x_offset + unit * UNIT_VECTORS;
-		FOLD_ROW(0)
-		FOLD_ROW(1)
-		FOLD_ROW(2)
-		FOLD_ROW(3)
+	for (uint t_base = 0u; t_base < params.m; t_base += 5u) {
+		uint tm = min(params.m - t_base, 5u);
+		run_pair(row_base, lane_unit, lanes_per_row, x_stride, units_per_row, t_base, tm);
+		run_pair(row_base + 2u, lane_unit, lanes_per_row, x_stride, units_per_row, t_base, tm);
 	}
-	FOR_EACH_TOKEN(STORE_TOKEN, 0)
 }

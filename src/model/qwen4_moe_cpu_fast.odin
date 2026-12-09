@@ -511,14 +511,18 @@ qwen4_moe_cpu_run_buckets :: proc(
 		if !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes) {
 			return false
 		}
+		prepared := cpu.mat_mul_prepare_rows(
+			x, token_count, ws.dim, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch, pool,
+		) == .None
 		units := min(len(routes.cpu_buckets), workers)
 		job := Qwen4_Moe_Cpu_Buckets_Job {
-			ws         = ws,
-			block      = block,
-			routes     = routes,
-			x          = x,
+			ws          = ws,
+			block       = block,
+			routes      = routes,
+			x           = x,
 			token_count = token_count,
-			units      = units,
+			units       = units,
+			prepared    = prepared,
 		}
 		tensor.parallel_for(pool, units, rawptr(&job), qwen4_moe_cpu_buckets_body)
 		stride := token_count*ws.dim
@@ -652,6 +656,7 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 	units:          int,
 	route_partials: []f32,
 	next_bucket:    int,
+	prepared:       bool,
 }
 
 @(private)
@@ -690,6 +695,8 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	dim := ws.dim
 	ff := ws.ff
 	stride := job.token_count*dim
+	blocks_k := tensor.dtype_block_count(.Q8_K, dim)
+	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, dim)
 	for slot in start ..< end {
 		worker := &ws.workers[slot]
 		partial: []f32
@@ -720,8 +727,17 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						continue
 					}
 					row := job.x[token*dim:][:dim]
-					cpu.mat_vec(worker.gate, gate, row, &worker.scratch)
-					cpu.mat_vec(worker.up, up, row, &worker.scratch)
+					if job.prepared {
+						row_scratch := cpu.Scratch {
+							max_cols = dim,
+							max_rows = 1,
+							q8_k     = ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k] if blocks_k > 0 else nil,
+							q8_0     = ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0] if blocks_q8_0 > 0 else nil,
+						}
+						cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, row, &row_scratch)
+					} else {
+						cpu.mat_vec_pair(worker.gate, worker.up, gate, up, row, &worker.scratch)
+					}
 					cpu.swiglu(worker.swiglu, worker.gate, worker.up)
 					cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch)
 					qwen4_moe_cpu_bucket_scatter(job, partial, worker.down, entry)
@@ -739,14 +755,27 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						continue
 					}
 					copy(worker.tile_x[valid*dim:][:dim], job.x[token*dim:][:dim])
+					if job.prepared {
+						if blocks_k > 0 {
+							copy(worker.scratch.q8_k[valid*blocks_k:][:blocks_k], ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k])
+						}
+						if blocks_q8_0 > 0 {
+							copy(worker.scratch.q8_0[valid*blocks_q8_0:][:blocks_q8_0], ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0])
+						}
+					}
 					valid_entries[valid] = entry
 					valid += 1
 				}
 				if valid == 0 {
 					continue
 				}
-				cpu.mat_mul(worker.tile_gate[:valid*ff], gate, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
-				cpu.mat_mul(worker.tile_up[:valid*ff], up, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+				if job.prepared {
+					cpu.mat_mul_prepared(worker.tile_gate[:valid*ff], gate, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+					cpu.mat_mul_prepared(worker.tile_up[:valid*ff], up, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+				} else {
+					cpu.mat_mul(worker.tile_gate[:valid*ff], gate, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+					cpu.mat_mul(worker.tile_up[:valid*ff], up, worker.tile_x[:valid*dim], valid, &worker.scratch, nil)
+				}
 				for k in 0 ..< valid {
 					cpu.swiglu(
 						worker.tile_swiglu[k*ff:][:ff],

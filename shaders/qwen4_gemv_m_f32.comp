@@ -1,0 +1,104 @@
+#version 460
+#ifndef TERNSHIFT_PORTABLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+// Row-major multi-vector F32 GEMV (M = 1..8) matching qwen4_gemv_f32.comp's
+// dispatch geometry (4 output rows per Wave64 workgroup, k % 4 == 0).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+	uint m;
+	uint x_offset;
+} params;
+
+#define ROWS_PER_GROUP 4u
+
+void write_token(vec4 accum, uint token, uint row_base, uint lane) {
+	vec4 total = subgroupAdd(accum);
+	if (lane == 0u) {
+		uint base = params.output_offset + token * params.n + row_base;
+		if (row_base + 0u < params.n) output_data.values[base + 0u] = total.x;
+		if (row_base + 1u < params.n) output_data.values[base + 1u] = total.y;
+		if (row_base + 2u < params.n) output_data.values[base + 2u] = total.z;
+		if (row_base + 3u < params.n) output_data.values[base + 3u] = total.w;
+	}
+}
+
+void main() {
+	uint lane = gl_SubgroupInvocationID;
+	uint units_per_row = params.k >> 2u;
+	uint row_base = gl_WorkGroupID.x * ROWS_PER_GROUP;
+	uint r0 = min(row_base + 0u, params.n - 1u) * units_per_row;
+	uint r1 = min(row_base + 1u, params.n - 1u) * units_per_row;
+	uint r2 = min(row_base + 2u, params.n - 1u) * units_per_row;
+	uint r3 = min(row_base + 3u, params.n - 1u) * units_per_row;
+
+	for (uint t_base = 0u; t_base < params.m; t_base += 5u) {
+		uint tm = min(params.m - t_base, 5u);
+		vec4 a0 = vec4(0.0);
+		vec4 a1 = vec4(0.0);
+		vec4 a2 = vec4(0.0);
+		vec4 a3 = vec4(0.0);
+		vec4 a4 = vec4(0.0);
+		uint x_tile_base = params.x_offset + t_base * units_per_row;
+
+		for (uint unit = lane; unit < units_per_row; unit += gl_SubgroupSize) {
+			vec4 w0 = uintBitsToFloat(weight_data.vectors[r0 + unit]);
+			vec4 w1 = uintBitsToFloat(weight_data.vectors[r1 + unit]);
+			vec4 w2 = uintBitsToFloat(weight_data.vectors[r2 + unit]);
+			vec4 w3 = uintBitsToFloat(weight_data.vectors[r3 + unit]);
+			uint x_base = x_tile_base + unit;
+			{
+				vec4 xv = activations.values[x_base];
+				a0 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
+			}
+			if (tm >= 2u) {
+				vec4 xv = activations.values[x_base + units_per_row];
+				a1 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
+			}
+			if (tm >= 3u) {
+				vec4 xv = activations.values[x_base + 2u * units_per_row];
+				a2 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
+			}
+			if (tm >= 4u) {
+				vec4 xv = activations.values[x_base + 3u * units_per_row];
+				a3 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
+			}
+			if (tm >= 5u) {
+				vec4 xv = activations.values[x_base + 4u * units_per_row];
+				a4 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
+			}
+		}
+
+		write_token(a0, t_base + 0u, row_base, lane);
+		if (tm >= 2u) write_token(a1, t_base + 1u, row_base, lane);
+		if (tm >= 3u) write_token(a2, t_base + 2u, row_base, lane);
+		if (tm >= 4u) write_token(a3, t_base + 3u, row_base, lane);
+		if (tm >= 5u) write_token(a4, t_base + 4u, row_base, lane);
+	}
+}

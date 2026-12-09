@@ -242,6 +242,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	bind_rec:    vulkan.Buffer,
 	bind_conv:   vulkan.Buffer,
 	bind_k:      vulkan.Buffer,
+	snap_rec_handle: vulkan.Buffer,
 	ready:       bool,
 	descriptors: vk.Descriptor_Arena,
 	verify_state: Qwen4_Vk_Verify_State,
@@ -333,7 +334,8 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	proj_sh_gate:   []vulkan.DescriptorSet,
 	proj_sh_up:     []vulkan.DescriptorSet,
 	proj_sh_down:   []vulkan.DescriptorSet,
-	shared_bias:    [][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]vulkan.DescriptorSet,
+	shared_bias:       [][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]vulkan.DescriptorSet,
+	shared_bias_batch: []vulkan.DescriptorSet,
 	gdn_sets:       []vulkan.DescriptorSet,
 	qsa_set:        []vulkan.DescriptorSet,
 	ple_set:        []vulkan.DescriptorSet,
@@ -557,6 +559,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.proj_sh_up, allocator, loc)
 	delete(batch.proj_sh_down, allocator, loc)
 	delete(batch.shared_bias, allocator, loc)
+	delete(batch.shared_bias_batch, allocator, loc)
 	delete(batch.gdn_sets, allocator, loc)
 	delete(batch.qsa_set, allocator, loc)
 	delete(batch.ple_set, allocator, loc)
@@ -570,12 +573,13 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 }
 
 // Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params mirrors the push constants of
-// `shaders/qwen4_gdn_prefill.comp`: the trunk block plus the op selector.
+// `shaders/qwen4_gdn_prefill.comp`: the trunk block plus op and window_start.
 Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params :: struct #packed {
-	base:      Qwen4_Vk_Hybrid_Gdn_Params,
-	operation: u32,
+	base:         Qwen4_Vk_Hybrid_Gdn_Params,
+	operation:    u32,
+	window_start: u32,
 }
-#assert(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params) == 36)
+#assert(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params) == 40)
 
 @(private)
 qwen4_vk_hybrid_batch_load_pipelines :: proc(
@@ -636,11 +640,12 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 ) {
 	names := #partial [Qwen4_Vk_Hybrid_Gemv]string{
+		.F32    = "qwen4_gemv_m_f32.spv",
 		.BF16   = "qwen4_gemv_m_bf16.spv",
 		.Q8_0   = "qwen4_gemv_m_q8_0.spv",
 		.Q4_K   = "lfm3_gemv_m_q4_k.spv",
 		.Q5_K   = "lfm3_gemv_m_q5_k.spv",
-		.Q6_K   = "lfm3_gemv_m_q6_k.spv",
+		.Q6_K   = "qwen4_gemv_m_q6_k.spv",
 		.IQ4_XS = "qwen4_gemv_m_iq4_xs.spv",
 	}
 	last_vk_error := executor.last_vk_error
@@ -708,6 +713,9 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	q_dim := cfg.head_count*cfg.key_length
 	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
 	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, state.max_seq, max_tok)
+	verify_max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(state.max_seq, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
+	verify_split_words := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * verify_max_splits * cfg.head_count * (cfg.key_length + 2)
+	score_words = max(score_words, verify_split_words)
 	ple_in := max(2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length, 1)
 	batch.has_ple = len(cfg.ple.layers) > 0
 	dev := vk.Buffer_Kind.Device_Local
@@ -773,7 +781,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 			return err
 		}
 	}
-	if executor.router_mode == .Q8_0_GPU {
+	if qwen4_router_on_gpu(executor.router_mode) {
 		route_elems := max_tok*cfg.expert_used_count
 		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.router_logits_b, u64(max_tok*cfg.expert_count)*size_of(f32), dev); err != .None {
 			return err
@@ -893,10 +901,11 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_down, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.output_gemv, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.output_gemv_b, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.shared_bias_batch, layers, allocator, loc)
 	if !sets_ok {
 		return .Out_Of_Memory
 	}
-	if executor.router_mode == .Q8_0_GPU {
+	if qwen4_router_on_gpu(executor.router_mode) {
 		if !qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_router, layers, allocator, loc) {
 			return .Out_Of_Memory
 		}
@@ -1138,7 +1147,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	idx_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
 	idx_raw_layer := u64(state.max_seq*idx_dim)*idx_bytes
 	idx_pool_layer := u64(pools*idx_dim)*idx_bytes
-	if executor.router_mode == .Q8_0_GPU {
+	if qwen4_router_on_gpu(executor.router_mode) {
 		ranges := [3]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.router_logits_b),
 			qwen4_vk_hybrid_batch_whole(&batch.router_ids_b),
@@ -1272,9 +1281,10 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			}
 			spec.stores[layer] = set
 		}
-		if executor.router_mode == .Q8_0_GPU {
+		if qwen4_router_on_gpu(executor.router_mode) {
 			router := &layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Router)]
-			set, set_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, .Q8_0, router, 0, &batch.ffn_mixed_b, &batch.router_logits_b)
+			router_kernel := qwen4_vk_hybrid_router_kernel(executor.router_mode)
+			set, set_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, router_kernel, router, 0, &batch.ffn_mixed_b, &batch.router_logits_b)
 			if set_err != .None {
 				return set_err
 			}
@@ -1294,6 +1304,14 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				}
 				bias_set = set
 			}
+			bias_batch_set, bias_batch_err := qwen4_vk_hybrid_batch_make_gemm_set(
+				executor, batch, .F32, &layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)], 0,
+				&batch.ffn_mixed_b, &batch.logits_b,
+			)
+			if bias_batch_err != .None {
+				return bias_batch_err
+			}
+			batch.shared_bias_batch[layer] = bias_batch_set
 			sh_specs: [2]struct {
 				stores: []vulkan.DescriptorSet,
 				kernel: Qwen4_Vk_Hybrid_Gemv,
@@ -1637,16 +1655,62 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 	}
 	switch kernel {
 	case .F32:
-		return false
+		return tokens > 1 && cols > 0 && cols%4 == 0
 	case .BF16:
 		return tokens > 1 && cols > 0 && cols%8 == 0
 	case .Q8_0, .IQ4_XS:
 		return tokens > 1 && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
-	case .Q4_K, .Q5_K, .Q6_K:
+	case .Q4_K, .Q5_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
 		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
+	case .Q6_K:
+		return tokens <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	}
 	return false
+}
+
+@(private)
+qwen4_vk_hybrid_batch_router_on_gpu :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	tokens: int,
+) -> bool {
+	if executor.router_mode == .Q8_0_GPU {
+		return true
+	}
+	if executor.router_mode == .F32_GPU {
+		return tokens == 1 || qwen4_vk_hybrid_batch_gemv_m_capable(batch, .F32, executor.weights.cfg.embedding_length, tokens)
+	}
+	return false
+}
+
+@(private)
+qwen4_vk_hybrid_batch_gdn_prefill_capable :: proc(cfg: ^Qwen4_Config) -> bool {
+	return cfg.ssm_state_size == 128 && cfg.ssm_conv_kernel == 4 &&
+		cfg.head_count > 0 && cfg.ssm_time_step_rank > 0 &&
+		cfg.ssm_time_step_rank % cfg.head_count == 0
+}
+
+@(private)
+qwen4_vk_hybrid_batch_bind_gdn_snapshot :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	target: ^vk.Buffer,
+) -> Qwen4_Vk_Hybrid_Error {
+	if batch == nil || target == nil || target.handle == 0 || batch.snap_rec_handle == target.handle {
+		return .None
+	}
+	range := [1]vk.Buffer_Range{qwen4_vk_hybrid_batch_whole(target)}
+	for set in batch.gdn_sets {
+		if set == 0 {
+			continue
+		}
+		if err := vk.update_descriptor_ranges(&executor.ctx, set, range[:], 9); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	}
+	batch.snap_rec_handle = target.handle
+	return .None
 }
 
 @(private)
@@ -1915,6 +1979,89 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
+	if qwen4_vk_hybrid_batch_gdn_prefill_capable(cfg) && batch.gdn_prefill_pipe.pipeline != 0 {
+		pipeline := &batch.gdn_prefill_pipe
+		n_qk := u32(cfg.head_count)
+		n_v := u32(cfg.ssm_time_step_rank)
+		rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
+		state_offset := u32(layer_data.rec_slot*rec_elems)
+		if snap != nil && tokens > 1 {
+			bind := &executor.trunk_bind
+			conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
+			if tokens > 2 {
+				history := &batch.verify_state
+				offset := u64(layer_data.rec_slot)*history.layer_stride
+				tail := u64(tokens-2)
+				qwen4_vk_hybrid_cmd_copy_begin(command)
+				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_conv_in_b, history.input_row, &history.gdn_inputs, offset, tail*history.input_row)
+				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_beta_b, history.beta_row, &history.gdn_inputs, offset+history.beta_offset, tail*history.beta_row)
+				qwen4_vk_hybrid_cmd_copy_end(command, false)
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
+			conv0 := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+				base = {
+					n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
+					kernel_size = u32(cfg.ssm_conv_kernel), n_tokens = 1,
+					state_offset = state_offset, eps = cfg.rms_epsilon,
+				},
+				operation = 0, window_start = 0,
+			}
+			vk.cmd_push_constants(command, pipeline, &conv0, u32(size_of(conv0)))
+			vk.cmd_dispatch(command, n_qk+n_v, 1)
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, &bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, &snap.conv, u64(layer_data.rec_slot)*bind.conv_stride, u64(conv_elems)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
+			conv1 := conv0
+			conv1.base.n_tokens = u32(tokens-1)
+			conv1.window_start = 1
+			vk.cmd_push_constants(command, pipeline, &conv1, u32(size_of(conv1)))
+			vk.cmd_dispatch(command, n_qk+n_v, 1)
+			vk.cmd_barrier_compute(command)
+			state_params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+				base = {
+					n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
+					kernel_size = u32(cfg.ssm_conv_kernel), n_tokens = u32(tokens),
+					snapshot_enabled = 2, state_offset = state_offset, eps = cfg.rms_epsilon,
+				},
+				operation = 1, window_start = 0,
+			}
+			vk.cmd_push_constants(command, pipeline, &state_params, u32(size_of(state_params)))
+			vk.cmd_dispatch(command, 4, n_v)
+			vk.cmd_barrier_compute(command)
+			norm_params := state_params
+			norm_params.base.snapshot_enabled = 0
+			norm_params.operation = 2
+			vk.cmd_push_constants(command, pipeline, &norm_params, u32(size_of(norm_params)))
+			vk.cmd_dispatch(command, n_v, (u32(tokens)+1)/2)
+			vk.cmd_barrier_compute(command)
+		} else {
+			groups := [3][2]u32{{n_qk+n_v, 1}, {4, n_v}, {n_v, (u32(tokens)+1)/2}}
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
+			for op in 0 ..< 3 {
+				params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+					base = {
+						n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
+						kernel_size = u32(cfg.ssm_conv_kernel), n_tokens = u32(tokens),
+						snapshot_enabled = 0, state_offset = state_offset, eps = cfg.rms_epsilon,
+					},
+					operation = u32(op), window_start = 0,
+				}
+				vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+				vk.cmd_dispatch(command, groups[op][0], groups[op][1])
+				vk.cmd_barrier_compute(command)
+			}
+		}
+		return qwen4_vk_hybrid_batch_project(
+			executor, batch, command, layer_data.gdn_out_kernel,
+			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
+			&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
+			width, v_dim, tokens,
+		)
+	}
 	if snap != nil && tokens > 1 {
 		// Snap-after-first split: token 0 runs alone, this layer's recurrent
 		// and convolution slices copy into the snapshot inside the same
@@ -2033,11 +2180,12 @@ qwen4_vk_hybrid_batch_dispatch_qsa_op :: proc(
 	params: ^Qwen4_Vk_Hybrid_Qsa_Params,
 	groups_x: u32,
 	groups_y: u32,
+	groups_z: u32 = 1,
 ) {
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, params, u32(size_of(params^)))
-	vk.cmd_dispatch(command, groups_x, groups_y)
+	vk.cmd_dispatch(command, groups_x, groups_y, groups_z)
 }
 
 @(private)
@@ -2121,7 +2269,10 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		scale       = 1.0/math.sqrt_f32(f32(key_length)),
 	}
 	pipeline := &executor.pipelines.qsa
-	for operation in 0 ..< 5 {
+	sparse_needed := seq_len > cpu.QWEN4_QSA_TOP_K
+	max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool))
+	use_split_attn := tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && !QWEN4_VK_F32_KV && key_length == 256 && max_splits > 1
+	for operation in 0 ..< 4 {
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation), idx_dim)
 		groups_x: u32
 		switch operation {
@@ -2130,16 +2281,29 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		case 1:
 			groups_x = u32(idx_heads+new_pools)
 		case 2:
-			if pool_total == 0 {
+			if !sparse_needed || pool_total == 0 {
 				continue
 			}
 			groups_x = u32(pool_total)
 		case 3:
+			if !sparse_needed {
+				continue
+			}
 			groups_x = 1
-		case 4:
-			groups_x = u32(cfg.head_count)
 		}
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, u32(tokens))
+		vk.cmd_barrier_compute(command)
+	}
+	if use_split_attn {
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(5, idx_dim)
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens), u32(max_splits))
+		vk.cmd_barrier_compute(command)
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(6, idx_dim)
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens))
+		vk.cmd_barrier_compute(command)
+	} else {
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(4, idx_dim)
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens))
 		vk.cmd_barrier_compute(command)
 	}
 	return qwen4_vk_hybrid_batch_project(
@@ -2698,10 +2862,11 @@ qwen4_vk_hybrid_batch_record_route :: proc(
 	experts := cfg.expert_count
 	width := cfg.embedding_length
 	set := batch.proj_router[layer]
+	router_kernel := qwen4_vk_hybrid_router_kernel(executor.router_mode)
 	if tokens == 1 {
-		qwen4_vk_hybrid_dispatch_gemv(executor, command, .Q8_0, set, experts, width, 0) or_return
+		qwen4_vk_hybrid_dispatch_gemv(executor, command, router_kernel, set, experts, width, 0) or_return
 	} else {
-		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, .Q8_0, set, experts, width, tokens) or_return
+		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, router_kernel, set, experts, width, tokens) or_return
 	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_dispatch_route(executor, command, batch.router_set, tokens)
@@ -2721,10 +2886,16 @@ qwen4_vk_hybrid_batch_record_shared :: proc(
 	shared_ff := cfg.shared_ff_len
 	layer_data := &executor.layers[layer]
 	if verify_bias {
-		for token in 0 ..< tokens {
-			qwen4_vk_hybrid_dispatch_gemv(
-				executor, command, .F32, batch.shared_bias[layer][token], 1, width, token,
+		if qwen4_vk_hybrid_batch_gemv_m_capable(batch, .F32, width, tokens) {
+			qwen4_vk_hybrid_batch_dispatch_gemv_m(
+				executor, batch, command, .F32, batch.shared_bias_batch[layer], 1, width, tokens,
 			) or_return
+		} else {
+			for token in 0 ..< tokens {
+				qwen4_vk_hybrid_dispatch_gemv(
+					executor, command, .F32, batch.shared_bias[layer][token], 1, width, token,
+				) or_return
+			}
 		}
 	}
 	qwen4_vk_hybrid_batch_project(
@@ -3017,7 +3188,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	route_start := qwen4_vk_hybrid_tick(executor)
 	mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens*width*size_of(f32))
 	ffn_host := batch.ffn_host_ram[:tokens*width]
-	if executor.router_mode == .Q8_0_GPU {
+	if qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) {
 		route_elems := tokens*cfg.expert_used_count
 		mem.copy(raw_data(batch.route_ids), batch.router_ids_b.mapped, route_elems*size_of(i32))
 		mem.copy(raw_data(batch.route_weights), batch.router_weights_b.mapped, route_elems*size_of(f32))
@@ -3310,7 +3481,7 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	ffn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, true)
 	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, ffn_mixer, tokens) or_return
 	vk.cmd_barrier_compute(command)
-	if executor.router_mode == .Q8_0_GPU {
+	if qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) {
 		qwen4_vk_hybrid_batch_record_route(executor, batch, command, layer, tokens) or_return
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -3406,6 +3577,9 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	if snap != nil && (mode != .Verify || tokens_count <= 1 || !snap.ready || snap.state != state ||
 	   snap.recurrent.handle == 0 || snap.conv.handle == 0) {
 		snap = nil
+	}
+	if snap != nil {
+		qwen4_vk_hybrid_batch_bind_gdn_snapshot(executor, batch, &snap.recurrent) or_return
 	}
 	work_scratch := scratch
 	if work_scratch == nil {
@@ -4015,6 +4189,9 @@ qwen4_vk_hybrid_snapshot_destroy :: proc(snap: ^Qwen4_Vk_Hybrid_Snapshot, loc :=
 		if executor.batch != nil {
 			if err := qwen4_vk_hybrid_batch_wait_pending(executor); err != .None && executor.last_vk_error != .Device_Lost {
 				return err
+			}
+			if snap.recurrent.handle != 0 && executor.batch.snap_rec_handle == snap.recurrent.handle {
+				_ = qwen4_vk_hybrid_batch_bind_gdn_snapshot(executor, executor.batch, &executor.trunk_bind.recurrent)
 			}
 		}
 		vk.destroy_buffer(&executor.ctx, &snap.recurrent)

@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
+#extension GL_EXT_control_flow_attributes : enable
 
 // Qwen4 Gated DeltaNet prefill over `n_tokens` (any count >= 1) in three
 // dispatches per layer, replacing the `SUBCHUNK = 5` loop over
@@ -105,6 +106,7 @@ layout(push_constant) uniform Params {
 	uint state_offset;
 	float eps;
 	uint operation;
+	uint window_start;
 } params;
 
 shared float q_sh[2u * HEAD_DIM];
@@ -166,7 +168,7 @@ void conv_walk(uint channel0, uint channel_count, uint input_channels, uint conv
 			for (uint c = 0u; c < 2u; ++c) {
 				raw[u][c] = 0.0;
 				if (t < tokens && c < channel_count) {
-					raw[u][c] = conv_input.values[t * input_channels + channel0 + c * WAVE_WIDTH];
+					raw[u][c] = conv_input.values[(params.window_start + t) * input_channels + channel0 + c * WAVE_WIDTH];
 				}
 			}
 		}
@@ -196,7 +198,7 @@ void conv_walk(uint channel0, uint channel_count, uint input_channels, uint conv
 				scale = inversesqrt(subgroupAdd(square) + params.eps);
 			}
 			for (uint c = 0u; c < channel_count; ++c) {
-				conv_input.values[t * input_channels + channel0 + c * WAVE_WIDTH] = act[c] * scale;
+				conv_input.values[(params.window_start + t) * input_channels + channel0 + c * WAVE_WIDTH] = act[c] * scale;
 			}
 		}
 	}
@@ -269,10 +271,10 @@ void main() {
 
 		uint head_base = params.state_offset + value_head * HEAD_DIM * HEAD_DIM;
 		float s_reg[ROWS_PER_LANE];
-		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			uint index = head_base + (row_base + r) * HEAD_DIM + col;
 			float val = recurrent_state.values[index];
-			if (params.snapshot_enabled != 0u) {
+			if (params.snapshot_enabled == 1u) {
 				snapshot.values[index] = val;
 			}
 			s_reg[r] = val;
@@ -304,7 +306,7 @@ void main() {
 			float decay = exp(a_log * softplus(alpha_raw + bias));
 
 			float prediction = 0.0;
-			for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 				float decayed = s_reg[r] * decay;
 				s_reg[r] = decayed;
 				prediction = fma(decayed, k_sh[buf + row_base + r], prediction);
@@ -318,10 +320,15 @@ void main() {
 			float full_prediction = pred_sh[col_in_tile] + pred_sh[COLS_PER_WG + col_in_tile];
 			float delta = (v_val - full_prediction) * beta;
 			float out_val = 0.0;
-			for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+			[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 				float updated = fma(k_sh[buf + row_base + r], delta, s_reg[r]);
 				s_reg[r] = updated;
 				out_val = fma(updated, q_sh[buf + row_base + r], out_val);
+			}
+			if (t == 0u && params.snapshot_enabled == 2u) {
+				[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+					snapshot.values[head_base + (row_base + r) * HEAD_DIM + col] = s_reg[r];
+				}
 			}
 			out_val += subgroupShuffleXor(out_val, 32u);
 			if (lane < 32u) {
@@ -335,7 +342,7 @@ void main() {
 			}
 			barrier();
 
-			if (wave == 0u && lane < 32u) {
+			if (params.snapshot_enabled != 3u && wave == 0u && lane < 32u) {
 				float total = out_sh[col_in_tile] + out_sh[COLS_PER_WG + col_in_tile];
 				output_data.values[t * v_width + value_head * HEAD_DIM + col] = total * out_scale;
 			}
@@ -344,7 +351,7 @@ void main() {
 			alpha_raw = alpha_next;
 		}
 
-		for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			recurrent_state.values[head_base + (row_base + r) * HEAD_DIM + col] = s_reg[r];
 		}
 		return;
