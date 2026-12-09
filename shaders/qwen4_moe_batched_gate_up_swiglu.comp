@@ -46,10 +46,16 @@ layout(std430, binding = 1) readonly buffer Activations {
 	vec4 values[];
 } activations;
 
-// x = gate offset, y = up offset, z = down offset (16-byte units inside the
-// chunk), w = output slot.
+struct Expert {
+	uint gate;
+	uint up;
+	uint down;
+	uint slot;
+	uint input_row;
+};
+
 layout(std430, binding = 2) readonly buffer Table {
-	uvec4 entries[];
+	Expert entries[];
 } table;
 
 layout(std430, binding = 3) writeonly buffer Output {
@@ -189,7 +195,8 @@ void main() {
 	}
 	barrier();
 
-	const uvec4 entry = table.entries[params.table_base + gl_WorkGroupID.y];
+	const Expert entry = table.entries[params.table_base + gl_WorkGroupID.y];
+	const uint input_base = entry.input_row * (params.k >> 2u);
 	const uint lanes_per_row = 1u << params.lanes_per_row_log2;
 	const uint rows_per_wave = (64u >> params.lanes_per_row_log2) * ROWS_PER_LANE;
 	const uint wave_row = gl_WorkGroupID.x * rows_per_wave;
@@ -209,12 +216,12 @@ void main() {
 
 	if (params.format == FORMAT_IQ4_XS) {
 		// 16-byte units to uvec2 units.
-		const uint gate_base = entry.x * 2u;
-		const uint up_base = entry.y * 2u;
+		const uint gate_base = entry.gate * 2u;
+		const uint up_base = entry.up * 2u;
 		for (uint unit = lane_unit; unit < units_per_row; unit += lanes_per_row) {
 			const uint block = unit >> 3u;
 			const uint sub_block = unit & 7u;
-			const uint x_base = unit * 8u;
+			const uint x_base = input_base + unit * 8u;
 			vec4 x[8];
 			[[unroll]] for (uint c = 0u; c < 8u; ++c) {
 				x[c] = activations.values[x_base + c];
@@ -230,7 +237,7 @@ void main() {
 			const uint block = unit >> 3u;
 			const uint vec_in_block = unit & 7u;
 			const uint chunk = vec_in_block >> 1u;
-			const uint xbase = block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
+			const uint xbase = input_base + block * 64u + chunk * 16u + (vec_in_block & 1u) * 4u;
 			vec4 x_low[4];
 			vec4 x_high[4];
 			[[unroll]] for (uint d = 0u; d < 4u; ++d) {
@@ -239,8 +246,8 @@ void main() {
 			}
 			[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 				const uint block_vector = (rows[r] + block) * Q4K_BLOCK_VECTORS;
-				gate_acc[r] = q4k_row(entry.x + block_vector, vec_in_block, x_low, x_high, gate_acc[r]);
-				up_acc[r] = q4k_row(entry.y + block_vector, vec_in_block, x_low, x_high, up_acc[r]);
+				gate_acc[r] = q4k_row(entry.gate + block_vector, vec_in_block, x_low, x_high, gate_acc[r]);
+				up_acc[r] = q4k_row(entry.up + block_vector, vec_in_block, x_low, x_high, up_acc[r]);
 			}
 		}
 	}
@@ -255,7 +262,7 @@ void main() {
 	}
 
 	if (lane_unit == 0u) {
-		const uint out_base = entry.w * params.out_stride;
+		const uint out_base = entry.slot * params.out_stride;
 		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			const uint out_row = row_base + r;
 			if (out_row < params.n) {

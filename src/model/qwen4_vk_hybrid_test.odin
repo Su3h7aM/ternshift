@@ -2272,7 +2272,7 @@ test_qwen4_vk_hybrid_batched_plan_groups_by_chunk :: proc(t: ^testing.T) {
 	down := u64(2048)
 	entries: [8]Qwen4_Vk_Hybrid_Batched_Entry
 	groups: [8]Qwen4_Vk_Hybrid_Batched_Group
-	entry_count, group_count, ok := qwen4_vk_hybrid_batched_plan(slab_indices, gpu_slots, 3, stride, up, down, entries[:], groups[:])
+	entry_count, group_count, ok := qwen4_vk_hybrid_batched_plan(slab_indices, gpu_slots, 3, stride, up, down, entries[:], groups[:], len(slab_indices))
 	if !testing.expect(t, ok, "plan must succeed") {
 		return
 	}
@@ -2299,20 +2299,20 @@ test_qwen4_vk_hybrid_batched_plan_groups_by_chunk :: proc(t: ^testing.T) {
 
 	// Every selection missed: nothing to dispatch.
 	misses := []int{-1, -1}
-	entry_count, group_count, ok = qwen4_vk_hybrid_batched_plan(misses, misses, 3, stride, up, down, entries[:], groups[:])
+	entry_count, group_count, ok = qwen4_vk_hybrid_batched_plan(misses, misses, 3, stride, up, down, entries[:], groups[:], len(misses))
 	testing.expect(t, ok && entry_count == 0 && group_count == 0, "an all-miss block plans no dispatch")
 
 	// All hits in one chunk collapse to a single dispatch per phase.
 	one_chunk := []int{2, 0, 1}
 	one_slots := []int{0, 1, 2}
-	entry_count, group_count, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride, up, down, entries[:], groups[:])
+	entry_count, group_count, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride, up, down, entries[:], groups[:], len(one_chunk))
 	testing.expect(t, ok && entry_count == 3 && group_count == 1, "one chunk must be one group")
 
 	// Offsets the shaders address in 16-byte units must be 16-byte aligned.
-	_, _, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride+8, up, down, entries[:], groups[:])
+	_, _, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride+8, up, down, entries[:], groups[:], len(one_chunk))
 	testing.expect(t, !ok, "a misaligned slab stride must be rejected")
 	// The table must hold every hit.
-	_, _, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride, up, down, entries[:2], groups[:])
+	_, _, ok = qwen4_vk_hybrid_batched_plan(one_chunk, one_slots, 3, stride, up, down, entries[:2], groups[:], len(one_chunk))
 	testing.expect(t, !ok, "a short table must be rejected")
 }
 
