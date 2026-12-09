@@ -28,10 +28,6 @@ Buffer :: struct {
 	mapped: rawptr,
 }
 
-// Memory properties a Readback buffer asks for first.
-@(private)
-readback_preferred_flags :: vulkan.MemoryPropertyFlags{.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED}
-
 // Direction of a staged host/device transfer.
 @(private)
 Transfer_Direction :: enum u8 {
@@ -84,33 +80,26 @@ create_buffer :: proc(
 	requirements: vulkan.MemoryRequirements
 	vulkan.GetBufferMemoryRequirements(ctx.device, buffer.handle, &requirements)
 
-	required_flags: vulkan.MemoryPropertyFlags
-	switch kind {
-	case .Device_Local:
-		required_flags = {.DEVICE_LOCAL}
-	case .Host_Visible, .Staging, .Readback:
-		required_flags = {.HOST_VISIBLE, .HOST_COHERENT}
-	}
-	memory_type: u32
-	found: bool
-	if kind == .Readback {
-		memory_type, found = find_memory_type(ctx, requirements.memoryTypeBits, readback_preferred_flags)
-	}
-	if !found {
-		memory_type, found = find_memory_type(ctx, requirements.memoryTypeBits, required_flags)
-	}
-	if !found {
-		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
-		return {}, .Device_Unsupported
-	}
-
 	allocate_info := vulkan.MemoryAllocateInfo {
 		sType           = .MEMORY_ALLOCATE_INFO,
 		allocationSize  = requirements.size,
-		memoryTypeIndex = memory_type,
 	}
-	result = vulkan.AllocateMemory(ctx.device, &allocate_info, nil, &buffer.memory)
-	ctx.last_result = result
+	type_bits := requirements.memoryTypeBits
+	result = .SUCCESS
+	for {
+		memory_type, found := select_memory_type(&ctx.memory_properties, type_bits, u64(requirements.size), kind)
+		if !found {
+			vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
+			return {}, result == .SUCCESS ? .Device_Unsupported : .Memory_Allocate_Failed
+		}
+		allocate_info.memoryTypeIndex = memory_type
+		result = vulkan.AllocateMemory(ctx.device, &allocate_info, nil, &buffer.memory)
+		ctx.last_result = result
+		if result != .ERROR_OUT_OF_DEVICE_MEMORY {
+			break
+		}
+		type_bits &= ~(u32(1) << memory_type)
+	}
 	if result != .SUCCESS {
 		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
 		return {}, .Memory_Allocate_Failed
@@ -332,22 +321,45 @@ zero_buffer :: proc(
 	return cmd_end_and_submit(&command)
 }
 
-// Finds a memory type supporting every flag in `required` out of `type_bits`.
 @(private)
-find_memory_type :: proc(
-	ctx: ^Compute_Context,
+select_memory_type :: proc(
+	memory: ^vulkan.PhysicalDeviceMemoryProperties,
 	type_bits: u32,
-	required: vulkan.MemoryPropertyFlags,
+	size: u64,
+	kind: Buffer_Kind,
 ) -> (memory_type: u32, found: bool) {
-	for index in 0 ..< u32(ctx.memory_properties.memoryTypeCount) {
-		if type_bits & (1 << index) == 0 {
+	required: vulkan.MemoryPropertyFlags = {.HOST_VISIBLE, .HOST_COHERENT}
+	if kind == .Device_Local {
+		required = {.DEVICE_LOCAL}
+	}
+	best_score := -1
+	best_heap_size: u64
+	for index in 0 ..< memory.memoryTypeCount {
+		if type_bits & (u32(1) << index) == 0 {
 			continue
 		}
-		if required <= ctx.memory_properties.memoryTypes[index].propertyFlags {
-			return index, true
+		candidate := memory.memoryTypes[index]
+		flags := candidate.propertyFlags
+		heap_size := u64(memory.memoryHeaps[candidate.heapIndex].size)
+		if !(required <= flags) || size > heap_size {
+			continue
+		}
+		score := 0
+		switch kind {
+		case .Device_Local:
+			score = int(.HOST_VISIBLE not_in flags)
+		case .Host_Visible, .Staging:
+			score = int(.DEVICE_LOCAL not_in flags)
+		case .Readback:
+			score = 2 * int(.HOST_CACHED in flags) + int(.DEVICE_LOCAL not_in flags)
+		}
+		if score > best_score || (score == best_score && heap_size > best_heap_size) {
+			memory_type = index
+			best_score = score
+			best_heap_size = heap_size
 		}
 	}
-	return 0, false
+	return memory_type, best_score >= 0
 }
 
 // Moves `bytes` through a staging buffer for a device-local target.

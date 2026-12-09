@@ -401,6 +401,10 @@ create_timestamp_queries :: proc(
 	if count == 0 {
 		return {}, .Invalid_Query_Count
 	}
+	queries.count = count
+	if !ctx.caps.timestamp_supported {
+		return queries, .None
+	}
 	pool_info := vulkan.QueryPoolCreateInfo {
 		sType      = .QUERY_POOL_CREATE_INFO,
 		queryType  = .TIMESTAMP,
@@ -411,8 +415,7 @@ create_timestamp_queries :: proc(
 	if result != .SUCCESS {
 		return {}, .Query_Pool_Create_Failed
 	}
-	queries.count = count
-	queries.valid = ctx.caps.timestamp_supported
+	queries.valid = true
 	return queries, .None
 }
 
@@ -429,14 +432,18 @@ destroy_timestamp_queries :: proc(ctx: ^Compute_Context, queries: ^Timestamp_Que
 
 // Resets every slot so the pool can be recorded into again.
 cmd_reset_timestamps :: proc(command: ^Command, queries: ^Timestamp_Queries) {
-	vulkan.CmdResetQueryPool(command.buffer, queries.pool, 0, queries.count)
+	if queries.valid {
+		vulkan.CmdResetQueryPool(command.buffer, queries.pool, 0, queries.count)
+	}
 }
 
 // Writes timestamp `index`, measuring when everything recorded so far has
 // completed. Call once before and once after a dispatch for a kernel timing.
 cmd_write_timestamp :: proc(command: ^Command, queries: ^Timestamp_Queries, index: u32) {
 	ensure(index < queries.count, "timestamp index out of range")
-	vulkan.CmdWriteTimestamp(command.buffer, {.BOTTOM_OF_PIPE}, queries.pool, index)
+	if queries.valid {
+		vulkan.CmdWriteTimestamp(command.buffer, {.BOTTOM_OF_PIPE}, queries.pool, index)
+	}
 }
 
 // Reads one timestamp in GPU ticks. Returns zero when the queue cannot timestamp.
@@ -482,11 +489,19 @@ elapsed_ns :: proc(
 	if end_err != .None {
 		return 0, end_err
 	}
-	if end_ticks <= begin_ticks {
+	if !queries.valid {
 		return 0, .None
 	}
-	ticks := end_ticks - begin_ticks
+	ticks := timestamp_delta(begin_ticks, end_ticks, ctx.caps.timestamp_valid_bits)
 	return u64(f64(ticks) * f64(ctx.timestamp_period_ns)), .None
+}
+
+@(private)
+timestamp_delta :: proc(begin_ticks, end_ticks: u64, valid_bits: u32) -> u64 {
+	if valid_bits == 0 {
+		return 0
+	}
+	return (end_ticks - begin_ticks) & (~u64(0) >> (64 - valid_bits))
 }
 
 @(private)

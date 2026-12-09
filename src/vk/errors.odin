@@ -96,7 +96,7 @@ vk_error_string :: proc(err: Vk_Error) -> string {
 	case .Shader_Not_Word_Aligned:
 		return "shader file is not a whole number of SPIR-V words"
 	case .API_Version_Unsupported:
-		return "Vulkan 1.3 or newer is required"
+		return "Vulkan 1.2 or newer is required"
 	case .Device_Lost:
 		return "Vulkan device lost"
 	case .Submit_Timed_Out:

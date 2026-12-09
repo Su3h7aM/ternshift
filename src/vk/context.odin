@@ -32,13 +32,34 @@ Device_Caps :: struct {
 	device_id:                         u32,
 	device_type:                       vulkan.PhysicalDeviceType,
 	subgroup_size:                     u32,
+	subgroup_supported_stages:         vulkan.ShaderStageFlags,
 	subgroup_supported_operations:     vulkan.SubgroupFeatureFlags,
+	subgroup_size_control:             bool,
+	compute_full_subgroups:            bool,
+	min_subgroup_size:                 u32,
+	max_subgroup_size:                 u32,
+	max_compute_workgroup_subgroups:   u32,
+	required_subgroup_size_stages:     vulkan.ShaderStageFlags,
+	subgroup_broadcast_dynamic_id:     bool,
 	max_compute_workgroup_invocations: u32,
 	max_compute_workgroup_size:        [3]u32,
 	max_compute_workgroup_count:       [3]u32,
+	max_compute_shared_memory_size:    u32,
+	max_per_stage_storage_buffers:     u32,
+	max_descriptor_set_storage_buffers: u32,
 	max_storage_buffer_range:          u32,
 	min_storage_buffer_offset_alignment: u64,
 	timestamp_supported:               bool,
+	timestamp_valid_bits:              u32,
+	timestamp_period_ns:               f32,
+	shader_float16:                    bool,
+	shader_int8:                       bool,
+	storage_buffer_16bit_access:       bool,
+	cooperative_matrix_compute:        bool,
+	cooperative_matrix_shape_count:    u32,
+	shader_integer_dot_product:        bool,
+	memory_properties:                 vulkan.PhysicalDeviceMemoryProperties,
+	device_local_host_visible_bytes:   u64,
 	// VK_KHR_global_priority / VK_EXT_global_priority lets a caller request a low
 	// queue priority. Device creation still falls back silently when unsupported.
 	global_priority_supported: bool,
@@ -310,7 +331,6 @@ fixed_string :: proc(buffer: []u8) -> string {
 
 @(private)
 create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
-	// 1.3 gives us the integer-dot-product properties as core structures.
 	if vulkan.EnumerateInstanceVersion == nil {
 		return .API_Version_Unsupported
 	}
@@ -330,7 +350,7 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		applicationVersion = vulkan.MAKE_VERSION(0, 1, 0),
 		pEngineName        = APPLICATION_NAME,
 		engineVersion      = vulkan.MAKE_VERSION(0, 1, 0),
-		apiVersion         = vulkan.API_VERSION_1_3,
+		apiVersion         = min(loader_version, vulkan.API_VERSION_1_3),
 	}
 	create_info := vulkan.InstanceCreateInfo {
 		sType            = .INSTANCE_CREATE_INFO,
@@ -349,7 +369,7 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 
 @(private)
 supports_required_api_version :: proc(version: u32) -> bool {
-	return vulkan.API_VERSION_VARIANT(version) == 0 && version >= vulkan.API_VERSION_1_3
+	return vulkan.API_VERSION_VARIANT(version) == 0 && version >= vulkan.API_VERSION_1_2
 }
 
 @(private)
@@ -474,19 +494,88 @@ device_type_score :: proc(device_type: vulkan.PhysicalDeviceType) -> int {
 
 @(private)
 query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
+	physical := ctx.physical_device
+	core_properties: vulkan.PhysicalDeviceProperties
+	vulkan.GetPhysicalDeviceProperties(physical, &core_properties)
+	core_13 := min(ctx.api_version, core_properties.apiVersion) >= vulkan.API_VERSION_1_3
+	has_subgroup_control := core_13 ||
+		device_extension_supported(physical, vulkan.EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)
+	has_dot_product := core_13 ||
+		device_extension_supported(physical, vulkan.KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)
+	has_cooperative_matrix := device_extension_supported(physical, vulkan.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
+
 	subgroup_properties := vulkan.PhysicalDeviceSubgroupProperties {
 		sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+	}
+	subgroup_control_properties := vulkan.PhysicalDeviceSubgroupSizeControlProperties {
+		sType = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
 	}
 	dot_product_properties := vulkan.PhysicalDeviceShaderIntegerDotProductProperties {
 		sType = .PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
 	}
-	subgroup_properties.pNext = &dot_product_properties
+	cooperative_matrix_properties := vulkan.PhysicalDeviceCooperativeMatrixPropertiesKHR {
+		sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+	}
+	if has_subgroup_control {
+		subgroup_control_properties.pNext = subgroup_properties.pNext
+		subgroup_properties.pNext = &subgroup_control_properties
+	}
+	if has_dot_product {
+		dot_product_properties.pNext = subgroup_properties.pNext
+		subgroup_properties.pNext = &dot_product_properties
+	}
+	if has_cooperative_matrix {
+		cooperative_matrix_properties.pNext = subgroup_properties.pNext
+		subgroup_properties.pNext = &cooperative_matrix_properties
+	}
 
 	properties_2 := vulkan.PhysicalDeviceProperties2 {
 		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
 		pNext = &subgroup_properties,
 	}
-	vulkan.GetPhysicalDeviceProperties2(ctx.physical_device, &properties_2)
+	vulkan.GetPhysicalDeviceProperties2(physical, &properties_2)
+
+	storage_16 := vulkan.PhysicalDevice16BitStorageFeatures {
+		sType = .PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+	}
+	features_12 := vulkan.PhysicalDeviceVulkan12Features {
+		sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		pNext = &storage_16,
+	}
+	features_2 := vulkan.PhysicalDeviceFeatures2 {
+		sType = .PHYSICAL_DEVICE_FEATURES_2,
+		pNext = &features_12,
+	}
+	subgroup_control_features := vulkan.PhysicalDeviceSubgroupSizeControlFeatures {
+		sType = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+	}
+	dot_product_features := vulkan.PhysicalDeviceShaderIntegerDotProductFeatures {
+		sType = .PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+	}
+	cooperative_matrix_features := vulkan.PhysicalDeviceCooperativeMatrixFeaturesKHR {
+		sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+	}
+	if has_subgroup_control {
+		subgroup_control_features.pNext = features_2.pNext
+		features_2.pNext = &subgroup_control_features
+	}
+	if has_dot_product {
+		dot_product_features.pNext = features_2.pNext
+		features_2.pNext = &dot_product_features
+	}
+	if has_cooperative_matrix {
+		cooperative_matrix_features.pNext = features_2.pNext
+		features_2.pNext = &cooperative_matrix_features
+	}
+	vulkan.GetPhysicalDeviceFeatures2(physical, &features_2)
+
+	memory := vulkan.PhysicalDeviceMemoryProperties2 {
+		sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+	}
+	vulkan.GetPhysicalDeviceMemoryProperties2(physical, &memory)
+	ctx.memory_properties = memory.memoryProperties
+	ctx.caps.memory_properties = memory.memoryProperties
+	ctx.caps.device_local_host_visible_bytes = device_local_host_visible_bytes(&memory.memoryProperties)
 
 	properties := properties_2.properties
 	ctx.caps.name = properties.deviceName
@@ -498,14 +587,44 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.max_compute_workgroup_invocations = properties.limits.maxComputeWorkGroupInvocations
 	ctx.caps.max_compute_workgroup_size = properties.limits.maxComputeWorkGroupSize
 	ctx.caps.max_compute_workgroup_count = properties.limits.maxComputeWorkGroupCount
+	ctx.caps.max_compute_shared_memory_size = properties.limits.maxComputeSharedMemorySize
+	ctx.caps.max_per_stage_storage_buffers = properties.limits.maxPerStageDescriptorStorageBuffers
+	ctx.caps.max_descriptor_set_storage_buffers = properties.limits.maxDescriptorSetStorageBuffers
 	ctx.caps.max_storage_buffer_range = properties.limits.maxStorageBufferRange
 	ctx.caps.min_storage_buffer_offset_alignment = u64(properties.limits.minStorageBufferOffsetAlignment)
 	ctx.timestamp_period_ns = properties.limits.timestampPeriod
 	ctx.compute_timestamp_bits = choice.compute_timestamp_bits
 	ctx.transfer_timestamp_bits = choice.transfer_timestamp_bits
 	ctx.caps.timestamp_supported = choice.compute_timestamp_bits > 0
+	ctx.caps.timestamp_period_ns = properties.limits.timestampPeriod
+	ctx.caps.timestamp_valid_bits = choice.compute_timestamp_bits
 	ctx.caps.subgroup_size = subgroup_properties.subgroupSize
+	ctx.caps.subgroup_supported_stages = subgroup_properties.supportedStages
 	ctx.caps.subgroup_supported_operations = subgroup_properties.supportedOperations
+	ctx.caps.subgroup_size_control = bool(subgroup_control_features.subgroupSizeControl)
+	ctx.caps.compute_full_subgroups = bool(subgroup_control_features.computeFullSubgroups)
+	ctx.caps.min_subgroup_size = subgroup_properties.subgroupSize
+	ctx.caps.max_subgroup_size = subgroup_properties.subgroupSize
+	if ctx.caps.subgroup_size_control {
+		ctx.caps.min_subgroup_size = subgroup_control_properties.minSubgroupSize
+		ctx.caps.max_subgroup_size = subgroup_control_properties.maxSubgroupSize
+		ctx.caps.max_compute_workgroup_subgroups = subgroup_control_properties.maxComputeWorkgroupSubgroups
+		ctx.caps.required_subgroup_size_stages = subgroup_control_properties.requiredSubgroupSizeStages
+	}
+	ctx.caps.subgroup_broadcast_dynamic_id = bool(features_12.subgroupBroadcastDynamicId)
+	ctx.caps.shader_float16 = bool(features_12.shaderFloat16)
+	ctx.caps.shader_int8 = bool(features_12.shaderInt8)
+	ctx.caps.storage_buffer_16bit_access = bool(storage_16.storageBuffer16BitAccess)
+	ctx.caps.cooperative_matrix_compute =
+		bool(cooperative_matrix_features.cooperativeMatrix) &&
+		.COMPUTE in cooperative_matrix_properties.cooperativeMatrixSupportedStages
+	if ctx.caps.cooperative_matrix_compute && vulkan.GetPhysicalDeviceCooperativeMatrixPropertiesKHR != nil {
+		count: u32
+		if vulkan.GetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, &count, nil) == .SUCCESS {
+			ctx.caps.cooperative_matrix_shape_count = count
+		}
+	}
+	ctx.caps.shader_integer_dot_product = bool(dot_product_features.shaderIntegerDotProduct)
 	ctx.caps.integer_dot_product_4x8_signed_accelerated =
 		dot_product_properties.integerDotProduct4x8BitPackedSignedAccelerated != false
 	ctx.caps.integer_dot_product_4x8_mixed_signedness_accelerated =
@@ -521,6 +640,21 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.global_priority_supported =
 		device_extension_supported(ctx.physical_device, vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
 		device_extension_supported(ctx.physical_device, vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME)
+}
+
+@(private)
+device_local_host_visible_bytes :: proc(memory: ^vulkan.PhysicalDeviceMemoryProperties) -> u64 {
+	heaps: bit_set[0 ..< vulkan.MAX_MEMORY_HEAPS; u32]
+	for memory_type in memory.memoryTypes[:memory.memoryTypeCount] {
+		if (vulkan.MemoryPropertyFlags{.DEVICE_LOCAL, .HOST_VISIBLE}) <= memory_type.propertyFlags {
+			heaps += {int(memory_type.heapIndex)}
+		}
+	}
+	total: u64
+	for heap in heaps {
+		total += u64(memory.memoryHeaps[heap].size)
+	}
+	return total
 }
 
 @(private)
@@ -573,7 +707,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		queue_count += 1
 	}
 
-	extension_names: [3]cstring
+	extension_names: [4]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
@@ -589,6 +723,22 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	if calibrated_extension != nil {
 		extension_names[extension_count] = calibrated_extension
 		extension_count += 1
+	}
+	features := vulkan.PhysicalDeviceVulkan12Features {
+		sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		subgroupBroadcastDynamicId = b32(ctx.caps.subgroup_broadcast_dynamic_id),
+	}
+	subgroup_control := vulkan.PhysicalDeviceSubgroupSizeControlFeatures {
+		sType = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+		subgroupSizeControl = b32(ctx.caps.subgroup_size_control),
+		computeFullSubgroups = b32(ctx.caps.compute_full_subgroups),
+	}
+	if ctx.caps.subgroup_size_control || ctx.caps.compute_full_subgroups {
+		features.pNext = &subgroup_control
+		if min(ctx.api_version, ctx.caps.api_version) < vulkan.API_VERSION_1_3 {
+			extension_names[extension_count] = vulkan.EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+			extension_count += 1
+		}
 	}
 
 	// Ask for a low-priority queue only when the driver advertises the extension.
@@ -615,6 +765,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 
 	create_info := vulkan.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
+		pNext                   = &features,
 		queueCreateInfoCount    = u32(queue_count),
 		pQueueCreateInfos       = &queue_infos[0],
 		enabledExtensionCount   = u32(extension_count),
@@ -652,7 +803,6 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		ctx.transfer_queue = ctx.queue
 	}
 
-	vulkan.GetPhysicalDeviceMemoryProperties(ctx.physical_device, &ctx.memory_properties)
 	return .None
 }
 
