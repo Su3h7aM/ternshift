@@ -18,6 +18,43 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	}
 
 	DECODE :: 64
+	variant, variant_set := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_VARIANT", context.allocator)
+	defer delete(variant)
+	mode := Execution_Profile.Balanced
+	if profile, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE", context.allocator); found {
+		defer delete(profile)
+		switch profile {
+		case "", "balanced":
+		case "performance":
+			mode = .Performance
+		case:
+			testing.expectf(t, false, "unknown speculative benchmark profile %q", profile)
+			return
+		}
+	}
+	configs := [?]struct {label: string, depth, active, shortlist: int, gate: bool}{
+		{"ngram-k4", 0, 0, 0, true},
+		{"mtp-k1", 1, 2, 8192, false},
+		{"mtp-k2", 2, 2, 8192, false},
+		{"mtp-k3", 3, 2, 8192, false},
+		{"mtp-k4", 4, 2, 8192, false},
+		{"mtp-k4-top1", 4, 1, 8192, false},
+		{"mtp-k4-top4", 4, 4, 8192, false},
+		{"mtp-k4-short2048", 4, 2, 2048, false},
+		{"mtp-k4-short32768", 4, 2, 32768, false},
+		{"mtp-k4-full", 4, 2, 0, false},
+		{"mtp-k3-gated", 3, 2, 8192, true},
+	}
+	if variant_set && variant != "" && variant != "plain" {
+		known := false
+		for config in configs {
+			known = known || config.label == variant
+		}
+		if !testing.expectf(t, known, "unknown speculative benchmark variant %q", variant) {
+			return
+		}
+	}
+	plain_only := variant == "plain"
 	contexts := [2]int{1024, 8192}
 	context_sizes := contexts[:]
 	if selection, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT", context.allocator); found {
@@ -45,9 +82,13 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_weights_destroy(&weights)
-	mtp_weights, mtp_err := qwen4_mtp_weights_load(file, weights.cfg)
-	if !testing.expectf(t, mtp_err == .None, "load MTP: %v", mtp_err) {
-		return
+	mtp_weights: Qwen4_Mtp_Weights
+	if !plain_only {
+		mtp_err: Qwen4_Error
+		mtp_weights, mtp_err = qwen4_mtp_weights_load(file, weights.cfg)
+		if !testing.expectf(t, mtp_err == .None, "load MTP: %v", mtp_err) {
+			return
+		}
 	}
 	defer qwen4_mtp_weights_destroy(&mtp_weights)
 	tok, tokenizer_err := load_tokenizer(file)
@@ -84,7 +125,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		return
 	}
 	defer cpu.scratch_destroy(&scratch)
-	budget := os_profile_compute_budget(.Balanced, linux_resource_snapshot_probe())
+	budget := os_profile_compute_budget(mode, linux_resource_snapshot_probe())
 	pool: tensor.Thread_Pool
 	if !testing.expect(t, tensor.thread_pool_init(&pool, max(1, budget.threads)) == .None) {
 		return
@@ -95,12 +136,20 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		fmt.eprintfln("[qwen4-spec] aborting after fence timeout (%v ns)", timeout_ns)
 		os.exit(1)
 	}
+	reserve: u64
+	if !plain_only {
+		reserve_err: Qwen4_Mtp_Vk_Error
+		reserve, reserve_err = qwen4_mtp_vk_shared_reserve_bytes(&weights.cfg, max_seq+1, QWEN4_MTP_GPU_DEFAULT_RESIDENT)
+		if !testing.expect_value(t, reserve_err, Qwen4_Mtp_Vk_Error.None) {
+			return
+		}
+	}
 	options := Qwen4_Vk_Hybrid_Options {
 		max_seq = max_seq,
 		vram_total_bytes = budget.vram_budget_bytes,
-		reserved_vram_bytes = 256 << 20,
+		reserved_vram_bytes = reserve,
 		cpu_threads = max(1, budget.threads),
-		low_priority = true,
+		low_priority = budget.gpu.low_priority,
 		on_submit_timeout = timeout,
 	}
 	init_err := qwen4_vk_hybrid_init(&executor, &weights, options)
@@ -126,17 +175,25 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	defer qwen4_vk_hybrid_snapshot_destroy(&prompt_snapshot)
 	spec: Qwen4_Vk_Spec_State
 	vram_before := qwen4_vk_hybrid_vram_used_bytes(&executor.ctx)
-	spec_err := qwen4_vk_spec_init(
-		&spec, &executor, &state, &mtp_weights, {enable_mtp = true, enable_ngram = true}, &pool,
-	)
-	if !testing.expectf(t, spec_err == .None, "init spec: %v", spec_err) {
-		return
+	if !plain_only {
+		spec_err := qwen4_vk_spec_init(
+			&spec, &executor, &state, &mtp_weights, {
+				enable_mtp = true, enable_ngram = true, max_draft_mtp = 4, mtp_shortlist_capacity = 32768,
+				mtp_gpu = {resident_experts = QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
+			}, &pool,
+		)
+		if !testing.expectf(t, spec_err == .None, "init spec: %v (%v)", spec_err, spec.last_mtp_err) {
+			return
+		}
 	}
 	defer qwen4_vk_spec_destroy(&spec)
+	shortlist := spec.shortlist
+	defer spec.shortlist = shortlist
 	mtp_bytes := spec.mtp.vram_device_bytes + spec.mtp.vram_host_bytes
 	fmt.printf(
-		"[qwen4-spec] Balanced, context capacity %d, warm decode, frozen L1 (%d slabs): spec device %.1f MiB, MTP %.1f MiB (%.1f slabs), driver delta %.1f MiB, shared head %v\n",
-		max_seq, len(executor.slabs), f64(qwen4_vk_spec_vram_delta_bytes(&spec))/(1<<20),
+		"[qwen4-spec] %v, context capacity %d, frozen L1 (%d slabs), reserve %.1f MiB, block-40 %d experts (%.1f MiB), MTP %.1f MiB (%.1f slabs), driver delta %.1f MiB, shared head %v\n",
+		mode, max_seq, len(executor.slabs), f64(reserve)/(1<<20),
+		spec.mtp.gpu.bank.count, f64(spec.mtp.gpu.bank.bytes)/(1<<20),
 		f64(mtp_bytes)/(1<<20), f64(mtp_bytes)/f64(executor.slab_stride),
 		(f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))-f64(vram_before))/(1<<20),
 		spec.shared_output,
@@ -208,15 +265,25 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				rate = f64(DECODE)/time.duration_seconds(time.since(start))
 			}
 			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
-			fmt.printf("[qwen4-spec] %s %d none %.2f tok/s hash %016x\n", prompt_case.name, context_size, rate, reference_hash)
-			for config in ([?]struct{ label: string, mtp_draft: int, gate: bool }{
-				{"ngram-k4", 0, true}, {"mtp-k1", 1, true}, {"mtp-k2", 2, true},
-				{"mtp-k3", 3, true}, {"mtp-k1-ungated", 1, false},
-			}) {
-				spec.enable_ngram = config.mtp_draft == 0
-				spec.enable_mtp = config.mtp_draft > 0
-				spec.max_draft_mtp = max(1, config.mtp_draft)
+			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x\n", prompt_case.name, context_size,
+				"plain" if plain_only else "plain-matched-budget", rate, reference_hash)
+			if plain_only {
+				continue
+			}
+			for config in configs {
+				if (variant != "" && config.label != variant) ||
+				   (config.depth > 0 && (config.active > spec.mtp.gpu.bank.count || config.active > spec.mtp.dims.top_k_experts)) {
+					continue
+				}
+				spec.enable_ngram = config.depth == 0
+				spec.enable_mtp = config.depth > 0
+				spec.max_draft_mtp = max(1, config.depth)
+				if spec.enable_mtp {
+					spec.mtp.gpu.active = config.active
+				}
+				spec.shortlist = shortlist[:min(config.shortlist, len(shortlist))]
 				spec.gate.enabled = config.gate
+				qwen4_mtp_vk_profile_reset(&spec.mtp)
 				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
 					return
 				}
@@ -229,10 +296,20 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				if !testing.expectf(t, generation_err == .None && count == DECODE, "decode: %v (hybrid=%v mtp=%v), emitted %d", generation_err, spec.last_hybrid_err, spec.last_mtp_err, count) {
 					return
 				}
+				if !testing.expectf(t, (!spec.enable_mtp || stats.mtp_drafted > 0) &&
+					spec.mtp.profile.fences == u64(stats.mtp_drafted) && spec.mtp.profile.routed_ns == 0,
+					"%s ran %d fences and %d ns of CPU experts for %d MTP drafts",
+					config.label, spec.mtp.profile.fences, spec.mtp.profile.routed_ns, stats.mtp_drafted) {
+					return
+				}
 				fmt.printf(
-					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx) hash %016x, accepted %d/%d, paused %d\n",
+					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step\n",
 					prompt_case.name, context_size, config.label, spec_rate, spec_rate/rate,
-					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.paused_steps,
+					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.mtp_accepted_at, stats.mtp_proposed_at, stats.paused_steps,
+					f64(stats.draft_ns)/1e6/f64(max(1, stats.mtp_drafted)), spec.mtp.profile.fences,
+					f64(stats.verify_ns)/1e6/f64(max(1, stats.mtp_steps+stats.ngram_steps)),
+					f64(stats.rollback_ns)/1e6/f64(max(1, stats.mtp_steps+stats.ngram_steps)),
+					f64(count)*1000/spec_rate/f64(max(1, stats.core.steps)),
 				)
 			}
 		}

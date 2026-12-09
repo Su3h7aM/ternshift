@@ -1,0 +1,84 @@
+#version 460
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Logits { float values[]; } logits;
+layout(std430, binding = 1) readonly buffer Resident { uint slots[]; } resident;
+layout(std430, binding = 2) writeonly buffer Entries { uvec4 values[]; } entries;
+layout(std430, binding = 3) writeonly buffer Weights { float values[]; } weights;
+layout(std430, binding = 4) writeonly buffer Shared_Gate { float value; } shared_gate;
+layout(std430, binding = 5) buffer Heat { uint counts[]; } heat;
+
+layout(push_constant) uniform Params {
+	uint experts;
+	uint route_count;
+	uint matrix_stride;
+	uint heat_count;
+} params;
+
+const uint missing = 0xffffffffu;
+const float lowest = -3.402823466e+38;
+
+float score(uint expert) {
+	float value = logits.values[expert];
+	return (isnan(value) || isinf(value)) ? lowest : value;
+}
+
+void main() {
+	uint selected[16];
+	float masses[16];
+	float total = 0.0;
+	float peak = lowest;
+	for (uint rank = 0u; rank < params.route_count; ++rank) {
+		uint best = missing;
+		float best_score = lowest;
+		for (uint expert = 0u; expert < params.experts; ++expert) {
+			if (resident.slots[expert] == missing) {
+				continue;
+			}
+			bool used = false;
+			for (uint prior = 0u; prior < rank; ++prior) {
+				used = used || selected[prior] == expert;
+			}
+			float value = score(expert);
+			if (!used && (best == missing || value > best_score)) {
+				best = expert;
+				best_score = value;
+			}
+		}
+		selected[rank] = best;
+		if (rank == 0u) {
+			peak = best_score;
+		}
+		masses[rank] = exp(best_score - peak);
+		total += masses[rank];
+		uint base = resident.slots[best] * 3u * params.matrix_stride;
+		for (uint matrix = 0u; matrix < 3u; ++matrix) {
+			entries.values[matrix * params.route_count + rank] =
+				uvec4(0u, 0u, base + matrix * params.matrix_stride, rank);
+		}
+	}
+	for (uint rank = 0u; rank < params.route_count; ++rank) {
+		weights.values[rank] = masses[rank] / total;
+	}
+	shared_gate.value = logits.values[params.experts];
+
+	uint hottest[4];
+	for (uint rank = 0u; rank < params.heat_count; ++rank) {
+		uint best = missing;
+		float best_score = lowest;
+		for (uint expert = 0u; expert < params.experts; ++expert) {
+			bool used = false;
+			for (uint prior = 0u; prior < rank; ++prior) {
+				used = used || hottest[prior] == expert;
+			}
+			float value = score(expert);
+			if (!used && (best == missing || value > best_score)) {
+				best = expert;
+				best_score = value;
+			}
+		}
+		hottest[rank] = best;
+		atomicAdd(heat.counts[best], 1u);
+	}
+}

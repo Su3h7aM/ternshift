@@ -1,0 +1,61 @@
+#version 460
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Hidden { float values[]; } hidden;
+layout(std430, binding = 1) readonly buffer Embedding { uint words[]; } embedding;
+layout(std430, binding = 2) readonly buffer Hidden_Norm { float values[]; } hidden_norm;
+layout(std430, binding = 3) readonly buffer Embed_Norm { float values[]; } embed_norm;
+layout(std430, binding = 4) writeonly buffer Fusion_Input { float values[]; } fusion_input;
+
+layout(push_constant) uniform Params {
+	uint width;
+	float eps;
+	uint packed_embedding;
+} params;
+
+shared vec2 squares[64];
+const int iq4_values[16] = int[16](
+	-127, -104, -83, -65, -49, -35, -22, -10,
+	1, 13, 25, 38, 53, 69, 89, 113);
+
+uint load_u8(uint index) {
+	return (embedding.words[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu;
+}
+
+float embed_at(uint index) {
+	if (params.packed_embedding == 0u) {
+		return uintBitsToFloat(embedding.words[index]);
+	}
+	uint block = (index >> 5u) * 18u;
+	uint lane = index & 31u;
+	float scale = unpackHalf2x16(load_u8(block) | (load_u8(block+1u) << 8u)).x;
+	uint packed = load_u8(block + 2u + (lane & 15u));
+	uint value = (packed >> ((lane >> 4u) * 4u)) & 15u;
+	return scale * float(iq4_values[value]);
+}
+
+void main() {
+	uint lane = gl_LocalInvocationID.x;
+	uint hidden_base = gl_WorkGroupID.x * params.width;
+	vec2 sum = vec2(0.0);
+	for (uint index = lane; index < params.width; index += 64u) {
+		vec2 value = vec2(embed_at(index), hidden.values[hidden_base + index]);
+		sum = fma(value, value, sum);
+	}
+	squares[lane] = sum;
+	barrier();
+	for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+		if (lane < stride) {
+			squares[lane] += squares[lane + stride];
+		}
+		barrier();
+	}
+	vec2 scale = inversesqrt(squares[0] / float(params.width) + params.eps);
+	for (uint index = lane; index < params.width; index += 64u) {
+		fusion_input.values[2u * hidden_base + index] =
+			embed_at(index) * scale.x * embed_norm.values[index];
+		fusion_input.values[2u * hidden_base + params.width + index] =
+			hidden.values[hidden_base + index] * scale.y * hidden_norm.values[hidden_base + index];
+	}
+}

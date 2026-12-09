@@ -352,9 +352,14 @@ command_run :: proc(args: []string) {
 		}
 		mtp_weights = weights
 		if init_err := model.qwen4_vk_spec_init(
-			&spec, &engine.exec, &engine.state, &mtp_weights, {enable_mtp = true}, &engine.pool,
+			&spec, &engine.exec, &engine.state, &mtp_weights,
+			{
+				enable_mtp = true, max_draft_mtp = 3, mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST,
+				mtp_gpu = {resident_experts = model.QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
+			}, &engine.pool,
 		); init_err != .None {
-			fail(fmt.tprintf("cannot initialize Qwen4 MTP: %s", model.qwen4_vk_spec_error_string(init_err)))
+			fail(fmt.tprintf("cannot initialize Qwen4 MTP: %s (%s)",
+				model.qwen4_vk_spec_error_string(init_err), model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))
 		}
 		spec_engine = engine
 	}

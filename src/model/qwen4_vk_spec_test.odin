@@ -124,6 +124,17 @@ test_qwen4_vk_spec_invalid_arguments :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_mtp_chain_acceptance :: proc(t: ^testing.T) {
+	stats: Qwen4_Vk_Spec_Stats
+	for accepted in ([3]int{4, 2, 0}) {
+		qwen4_vk_spec_record(&stats, .Mtp, 4, spec_result(accepted, 7))
+	}
+	testing.expect_value(t, stats.mtp_proposed_at, [4]int{3, 3, 3, 3})
+	testing.expect_value(t, stats.mtp_accepted_at, [4]int{2, 2, 1, 1})
+	testing.expect_value(t, stats.core.committed, 9)
+}
+
+@(test)
 test_qwen4_vk_spec_round_stops_at_either_token :: proc(t: ^testing.T) {
 	drafts := [3]i32{7, 12, 19}
 	stop_tokens := [2]i32{19, 12}
@@ -908,9 +919,9 @@ qwen4_spec_quality_case :: proc(
 	pool: ^tensor.Thread_Pool,
 	label: string,
 	tokens: []i32,
+	window: int,
 ) -> bool {
 	ROWS :: 32
-	WINDOW :: 2
 	executor := spec.executor
 	weights := executor.weights
 	state := spec.state
@@ -921,7 +932,7 @@ qwen4_spec_quality_case :: proc(
 	}
 	reference := make([]f32, ROWS*vocab)
 	defer delete(reference)
-	verified := make([]f32, WINDOW*vocab)
+	verified := make([]f32, window*vocab)
 	defer delete(verified)
 	plain_ppl, verified_ppl: Perplexity_Acc
 	agreement := 0
@@ -943,18 +954,19 @@ qwen4_spec_quality_case :: proc(
 			}
 			continue
 		}
-		for row := 0; row < ROWS; row += WINDOW {
+		for row := 0; row < ROWS; row += window {
 			pos := start + row
-			inputs := tokens[pos:][:WINDOW]
+			count := min(window, ROWS-row)
+			inputs := tokens[pos:][:count]
 			result, verify_err := qwen4_vk_hybrid_verify_batch(executor, state, inputs, verified, nil, scratch, pool, &spec.snap)
 			if !testing.expectf(t, verify_err == .None, "%s quality verify at %d: %v", label, pos, verify_err) {
 				return false
 			}
-			commit_err := qwen4_vk_hybrid_commit_or_rollback(executor, state, &spec.snap, pos, WINDOW, inputs, scratch, pool)
+			commit_err := qwen4_vk_hybrid_commit_or_rollback(executor, state, &spec.snap, pos, count, inputs, scratch, pool)
 			if !testing.expectf(t, commit_err == .None, "%s quality commit at %d: %v", label, pos, commit_err) {
 				return false
 			}
-			for offset in 0 ..< WINDOW {
+			for offset in 0 ..< count {
 				plain := reference[(row+offset)*vocab:][:vocab]
 				batched_logits := verified[offset*vocab:][:vocab]
 				plain_top := argmax(plain)
@@ -974,7 +986,7 @@ qwen4_spec_quality_case :: proc(
 	plain, batched := ppl(&plain_ppl), ppl(&verified_ppl)
 	mean_kld := kld / f64(ROWS)
 	fmt.printf("[qwen4-spec] %s teacher-forced M=%d: PPL %.4f -> %.4f (%+.2f%%), KL(plain || verify) %.6g nats/token, top-1 %d/%d\n",
-		label, WINDOW, plain, batched, 100*(batched/plain-1), mean_kld, agreement, ROWS)
+		label, window, plain, batched, 100*(batched/plain-1), mean_kld, agreement, ROWS)
 	return testing.expectf(t, plain >= 1 && batched >= 1 && !math.is_inf(plain) && !math.is_inf(batched) &&
 		mean_kld >= -1.0e-12 && !math.is_inf(mean_kld), "%s invalid quality metrics", label)
 }
@@ -1105,7 +1117,7 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 			return
 		}
 
-		verify_ms: [2]f64
+		verify_ms, rollback_ms: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]f64
 		{
 			snap: Qwen4_Vk_Hybrid_Snapshot
 			if snap_err := qwen4_vk_hybrid_snapshot_init(&snap, &executor, &state); !testing.expectf(t, snap_err == .None, "%v snapshot init: %s", profile, qwen4_vk_hybrid_error_string(snap_err)) {
@@ -1169,14 +1181,14 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 					}
 				}
 			}
-			for mcount, trial in ([2]int{2, 4}) {
+			for mcount in 1 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
 				qwen4_state_reset(&state)
 				if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt512[:128], 0, false); err != .None {
 					testing.expectf(t, false, "%v verify timing prefix: %s", profile, qwen4_vk_hybrid_error_string(err))
 					return
 				}
-				total: f64
 				REPS :: 4
+				verify_seconds, rollback_seconds: f64
 				for _ in 0 ..< REPS {
 					pos := state.pos
 					inputs := prompt512[pos:][:mcount]
@@ -1185,13 +1197,16 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 						testing.expectf(t, false, "%v verify timing M=%d: %v", profile, mcount, verify_err)
 						return
 					}
+					verify_seconds += time.duration_seconds(time.since(start))
+					start = time.now()
 					if commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, pos, 1, inputs, &scratch, &pool); commit_err != .None {
 						testing.expectf(t, false, "%v verify timing commit M=%d: %v", profile, mcount, commit_err)
 						return
 					}
-					total += time.duration_seconds(time.since(start))
+					rollback_seconds += time.duration_seconds(time.since(start))
 				}
-				verify_ms[trial] = total/f64(REPS)*1000.0
+				verify_ms[mcount-1] = verify_seconds/f64(REPS)*1000.0
+				rollback_ms[mcount-1] = rollback_seconds/f64(REPS)*1000.0
 			}
 		}
 
@@ -1203,9 +1218,13 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 		defer qwen4_vk_spec_destroy(&spec)
 		for fixture in ([2]struct {label: string, ids: []i32}{{"prose", prose_ids}, {"code", code_ids}}) {
 			label := fmt.tprintf("%v-%s", profile, fixture.label)
-			if !qwen4_vk_spec_full_case(t, &weights, &state, &scratch, &pool, &executor, &spec, label, fixture.ids, 32) ||
-			   !qwen4_spec_quality_case(t, &spec, &scratch, &pool, label, fixture.ids) {
+			if !qwen4_vk_spec_full_case(t, &weights, &state, &scratch, &pool, &executor, &spec, label, fixture.ids, 32) {
 				return
+			}
+			for window in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+				if !qwen4_spec_quality_case(t, &spec, &scratch, &pool, label, fixture.ids, window) {
+					return
+				}
 			}
 		}
 
@@ -1225,8 +1244,8 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 		}
 		accounted := f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1 << 20)
 		fmt.printf(
-			"[qwen4-profile] %v budget_vram=%.1f MiB threads=%d pp128=%.3f tok/s pp512=%.3f tok/s tg32(M1)=%.3f tok/s (%.3f ms/tok) verify+rollback M2=%.3f ms/batch M4=%.3f ms/batch accounted=%.1f MiB\n",
-			profile, f64(budget.vram_budget_bytes)/(1 << 20), threads, pp128_rate, pp512_rate, tg_rate, tg_ms, verify_ms[0], verify_ms[1], accounted,
+			"[qwen4-profile] %v budget_vram=%.1f MiB threads=%d pp128=%.3f tok/s pp512=%.3f tok/s tg32(M1)=%.3f tok/s (%.3f ms/tok) M1-M5 verify=%v ms rollback=%v ms accounted=%.1f MiB\n",
+			profile, f64(budget.vram_budget_bytes)/(1 << 20), threads, pp128_rate, pp512_rate, tg_rate, tg_ms, verify_ms, rollback_ms, accounted,
 		)
 	}
 }
