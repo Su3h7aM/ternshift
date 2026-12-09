@@ -423,11 +423,13 @@ residency_profile_disk_cache_disabled :: proc() -> bool {
 
 // residency_preload_into_manager fills free slabs with the top-ranked experts
 // of `scores`, at most one per layer per round, until the slab pool is full or
-// no positive score remains. Seeding alone only promotes an expert on its
-// first routed access; preloading places it in a slab before token 1 (the
-// caller uploads each newly placed expert). Returns the slabs filled.
-// Invalid scores or a bad shape fill nothing. Placement is direct, bypassing
-// the per-step promotion cap and hit threshold, which govern online routing.
+// no positive score remains. Each round resets the per-layer quota, so rounds
+// continue past the first `layer_count` slabs and the whole pool is warmed.
+// Seeding alone only promotes an expert on its first routed access; preloading
+// places it in a slab before token 1 (the caller uploads each newly placed
+// expert). Returns the slabs filled. Invalid scores or a bad shape fill nothing.
+// Placement is direct, bypassing the per-step promotion cap and hit threshold,
+// which govern online routing.
 residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f32) -> int {
 	if manager == nil || len(manager.slab_for_expert) == 0 || len(manager.slabs) == 0 ||
 		len(scores) != len(manager.access) {
@@ -444,6 +446,7 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 	}
 	filled_layers := make([]bool, manager.layer_count, context.temp_allocator)
 	filled := 0
+	round_filled := 0
 	for filled < free {
 		best := -1
 		best_score: f32 = 0
@@ -456,7 +459,17 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 			best_score = value
 		}
 		if best < 0 {
-			break
+			// The round placed every layer it could: start the next one so the
+			// next-hottest expert of every layer can fill the remaining slabs.
+			// A round that placed nothing means no positive score is left.
+			if round_filled == 0 {
+				break
+			}
+			for &layer_filled in filled_layers {
+				layer_filled = false
+			}
+			round_filled = 0
+			continue
 		}
 		layer := best / manager.expert_count
 		expert := best % manager.expert_count
@@ -471,6 +484,7 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 		stat.last_step = manager.step
 		stat.demoted = false
 		filled_layers[layer] = true
+		round_filled += 1
 		filled += 1
 	}
 	return filled

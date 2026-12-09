@@ -157,7 +157,7 @@ command_dump_logits :: proc(args: []string) {
 	if out_path == "" {
 		fail("dump-logits needs --out")
 	}
-	threads := option_int(&options, "threads", 0)
+	threads := option_threads(&options)
 	device := option_device(&options)
 	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
@@ -173,6 +173,18 @@ command_dump_logits :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+
+	// The ids address the model's own vocabulary and must fit the context the
+	// engine was sized for, not the requested token count.
+	vocab := session_vocab_size(session)
+	for id in ids {
+		if id < 0 || int(id) >= vocab {
+			fail(fmt.tprintf("token id %d is outside the vocabulary of %d", id, vocab))
+		}
+	}
+	if len(ids) > session.ctx {
+		fail(fmt.tprintf("--tokens needs %d positions but the context holds %d", len(ids), session.ctx))
+	}
 
 	logits := session_forward_tokens(session, ids, 0, true)
 	if logits == nil {
@@ -231,7 +243,7 @@ command_run :: proc(args: []string) {
 		fail("--system needs --chat")
 	}
 	max_tokens := option_int(&options, "max-tokens", 64)
-	threads := option_int(&options, "threads", 0)
+	threads := option_threads(&options)
 	ctx := option_int(&options, "ctx", DEFAULT_CTX)
 	device := option_device(&options)
 	exec_profile := option_profile(&options)
@@ -281,8 +293,20 @@ command_run :: proc(args: []string) {
 	if len(prompt_ids) == 0 {
 		fail("the prompt tokenizes to nothing")
 	}
-	if len(prompt_ids) >= ctx {
-		fail(fmt.tprintf("the prompt needs %d positions but --ctx is %d", len(prompt_ids), ctx))
+	// Validate against the context the engine was sized for: `--ctx` above the
+	// model's trained context is clamped on open, so trusting the option would
+	// let a long prompt walk past the allocated caches.
+	if len(prompt_ids) > session.ctx {
+		fail(fmt.tprintf("the prompt needs %d positions but the context holds %d", len(prompt_ids), session.ctx))
+	}
+	if len(prompt_ids) + max_tokens > session.ctx {
+		fail(fmt.tprintf(
+			"the prompt (%d positions) plus --max-tokens %d needs %d positions but the context holds %d; lower --max-tokens or raise --ctx",
+			len(prompt_ids),
+			max_tokens,
+			len(prompt_ids) + max_tokens,
+			session.ctx,
+		))
 	}
 
 	sampler, sampler_err := model.sampler_init(params, session_vocab_size(session))
@@ -323,11 +347,14 @@ command_run :: proc(args: []string) {
 			fmt.print(piece)
 			delete(piece)
 		}
-		if position >= ctx || generated >= max_tokens {
+		if position >= session.ctx || generated >= max_tokens {
 			break
 		}
 		logits = session_forward_token(session, next, position)
 		position += 1
+		// A long generation must not accumulate temp allocations from any helper
+		// it calls; nothing in the loop borrows temp memory across iterations.
+		free_all(context.temp_allocator)
 	}
 	fmt.println()
 
