@@ -366,3 +366,41 @@ thread_pool_shared_between_dispatchers_stays_exact :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, failures, u32(0))
 }
+
+@(test)
+thread_pool_rapid_dispatch_and_custom_allocator_destroy :: proc(t: ^testing.T) {
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+
+	pool: Thread_Pool
+	err := thread_pool_init(&pool, 4, mem.tracking_allocator(&tracker))
+	testing.expect_value(t, err, Pool_Error.None)
+
+	ITEM_COUNT :: 257
+	hits := make([]i32, ITEM_COUNT)
+	defer delete(hits)
+	probe := Probe {
+		hits = hits,
+	}
+	ROUNDS :: 2_000
+	for _ in 0 ..< ROUNDS {
+		parallel_for(&pool, ITEM_COUNT, &probe, probe_body)
+	}
+	for index in 0 ..< ITEM_COUNT {
+		if hits[index] != ROUNDS {
+			testing.expectf(t, false, "index %d visited %d times, want %d", index, hits[index], ROUNDS)
+			break
+		}
+	}
+	testing.expect_value(t, sync.atomic_load(&pool.pending), 0)
+
+	// Destroy under a different ambient allocator: frees must go back to the
+	// pool's own allocator.
+	{
+		context.allocator = mem.panic_allocator()
+		thread_pool_destroy(&pool)
+	}
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+	testing.expect_value(t, len(tracker.bad_free_array), 0)
+}
