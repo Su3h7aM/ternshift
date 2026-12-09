@@ -2479,3 +2479,487 @@ test_qwen4_vk_hybrid_batched_parity_iq4_xs :: proc(t: ^testing.T) {
 test_qwen4_vk_hybrid_batched_parity_q4_k :: proc(t: ^testing.T) {
 	qwen4_vk_hybrid_batched_parity(t, .Q4_K)
 }
+
+// test_qwen4_vk_hybrid_gdn_decode_grid pins the M=1 GDN decode dispatch grid
+// (`48` conv+norm WGs, `4 x n_v_heads = 128` recurrent state WGs, `32` norm
+// WGs for the 16/32/128 Qwen4 geometry) and rejects unsupported shapes.
+@(test)
+test_qwen4_vk_hybrid_gdn_decode_grid :: proc(t: ^testing.T) {
+	grid, ok := qwen4_vk_hybrid_gdn_decode_grid(16, 32, 128)
+	testing.expect(t, ok, "16/32/128 Qwen4 geometry must plan")
+	testing.expect_value(t, grid.conv_groups, u32(48))
+	testing.expect_value(t, grid.state_x, u32(4))
+	testing.expect_value(t, grid.state_y, u32(32))
+	testing.expect_value(t, grid.state_x*grid.state_y, u32(128))
+	testing.expect_value(t, grid.norm_groups, u32(32))
+
+	small, small_ok := qwen4_vk_hybrid_gdn_decode_grid(4, 4, 128)
+	testing.expect(t, small_ok, "1:1 head ratio must plan")
+	testing.expect_value(t, small.conv_groups, u32(8))
+	testing.expect_value(t, small.state_x, u32(4))
+	testing.expect_value(t, small.state_y, u32(4))
+	testing.expect_value(t, small.norm_groups, u32(4))
+
+	// Unsupported head dims, non-positive heads, and non-divisible ratios fail.
+	_, bad_dim := qwen4_vk_hybrid_gdn_decode_grid(16, 32, 64)
+	testing.expect(t, !bad_dim, "head_dim != 128 must reject")
+	_, bad_ratio := qwen4_vk_hybrid_gdn_decode_grid(16, 24, 128)
+	testing.expect(t, !bad_ratio, "non-multiple v_heads must reject")
+	_, bad_zero := qwen4_vk_hybrid_gdn_decode_grid(0, 32, 128)
+	testing.expect(t, !bad_zero, "zero qk heads must reject")
+	_, bad_v := qwen4_vk_hybrid_gdn_decode_grid(16, 0, 128)
+	testing.expect(t, !bad_v, "zero v heads must reject")
+}
+
+// test_qwen4_vk_hybrid_gpu_router_budget_and_fallback pins the VRAM budget
+// gate and CPU fallback rules for the exact F32 GPU router (~80 MiB across 40
+// Qwen4 layers).
+@(test)
+test_qwen4_vk_hybrid_gpu_router_budget_and_fallback :: proc(t: ^testing.T) {
+	// 40 layers * (256 * 2048 * 4 + 16B tail) = 83,886,720 bytes (~80.0 MiB).
+	router_bytes := u64(40)*(u64(256*2048)*size_of(f32)+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES)
+	reserved := u64(2500) << 20
+	state_est := u64(256) << 20
+	budget := QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES
+
+	testing.expect(
+		t,
+		qwen4_vk_hybrid_gpu_router_fits(true, 256, 2048, router_bytes, reserved, state_est, budget),
+		"80 MiB F32 router must fit in default 4600 MiB budget",
+	)
+
+	// Exact boundary fits; one byte short falls back to CPU router.
+	exact := reserved+router_bytes+state_est+RESIDENCY_HEADROOM_BYTES
+	testing.expect(
+		t,
+		qwen4_vk_hybrid_gpu_router_fits(true, 256, 2048, router_bytes, reserved, state_est, exact),
+		"exact budget boundary must fit",
+	)
+	testing.expect(
+		t,
+		!qwen4_vk_hybrid_gpu_router_fits(true, 256, 2048, router_bytes, reserved, state_est, exact-1),
+		"tight VRAM must fall back to CPU router",
+	)
+
+	// CPU trunk, env override, >256 experts, non-multiple-of-4 width, or zero
+	// router bytes must all disable the GPU router cleanly.
+	testing.expect(
+		t,
+		!qwen4_vk_hybrid_gpu_router_fits(false, 256, 2048, router_bytes, reserved, state_est, budget),
+		"CPU trunk must not enable GPU router",
+	)
+	testing.expect(
+		t,
+		!qwen4_vk_hybrid_gpu_router_fits(true, 256, 2048, router_bytes, reserved, state_est, budget, true),
+		"env override must disable GPU router",
+	)
+	testing.expect(
+		t,
+		!qwen4_vk_hybrid_gpu_router_fits(true, 257, 2048, router_bytes, reserved, state_est, budget),
+		"experts > 256 must disable GPU router",
+	)
+	testing.expect(
+		t,
+		!qwen4_vk_hybrid_gpu_router_fits(true, 256, 2050, router_bytes, reserved, state_est, budget),
+		"width not divisible by 4 must disable GPU router",
+	)
+	testing.expect(
+		t,
+		!qwen4_vk_hybrid_gpu_router_fits(true, 256, 2048, 0, reserved, state_est, budget),
+		"zero router bytes must disable GPU router",
+	)
+}
+
+// test_qwen4_vk_hybrid_gdn_decode_parity verifies `shaders/qwen4_gdn_decode.comp`
+// (3-pass, 128 WGs, 1.25 KiB LDS) matches `shaders/qwen4_gdn_trunk.comp`
+// (`n_tokens = 1`) on output, updated `conv_state`, and updated `recurrent_state`
+// for the full 16/32/128 Qwen4 geometry. Skips cleanly without a Wave64 GPU.
+@(test)
+test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GDN decode parity test: %v", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	props: vulkan.PhysicalDeviceProperties
+	vulkan.GetPhysicalDeviceProperties(ctx.physical_device, &props)
+	if ctx.caps.subgroup_size != 64 || props.limits.maxComputeWorkGroupInvocations < 128 {
+		fmt.printfln("skipping GDN decode parity test: requires Wave64 and >=128 invocations")
+		return
+	}
+
+	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv")
+	if trunk_shader_err != .None {
+		fmt.printfln("skipping GDN decode parity test: %v", trunk_shader_err)
+		return
+	}
+	defer vk.destroy_shader(&trunk_shader)
+	decode_shader, decode_shader_err := vk.load_shader("qwen4_gdn_decode.spv")
+	if decode_shader_err != .None {
+		fmt.printfln("skipping GDN decode parity test: %v", decode_shader_err)
+		return
+	}
+	defer vk.destroy_shader(&decode_shader)
+
+	trunk_pipe, trunk_pipe_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Params)))
+	if !testing.expect_value(t, trunk_pipe_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &trunk_pipe)
+	decode_pipe, decode_pipe_err := vk.create_compute_pipeline(&ctx, decode_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Decode_Params)))
+	if !testing.expect_value(t, decode_pipe_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &decode_pipe)
+
+	N_QK :: 16
+	N_V :: 32
+	HEAD_DIM :: 128
+	KERNEL :: 4
+	QK_DIM :: N_QK * HEAD_DIM
+	V_DIM :: N_V * HEAD_DIM
+	CONV_IN :: 2*QK_DIM + 2*V_DIM
+	CONV_CH :: 2*QK_DIM + V_DIM
+	CONV_HIST :: (KERNEL - 1) * CONV_CH
+	STATE_ELEMS :: N_V * HEAD_DIM * HEAD_DIM
+
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x6D4D_EC0D_E12B}
+	fill_random :: proc(dst: []f32, rng: ^Qwen4_Vk_Hybrid_Rng, low, high: f32) {
+		for &v in dst {
+			v = qwen4_vk_hybrid_rand(rng, low, high)
+		}
+	}
+
+	conv_in_init := make([]f32, CONV_IN)
+	defer delete(conv_in_init)
+	conv_state_init := make([]f32, CONV_HIST)
+	defer delete(conv_state_init)
+	conv_weight := make([]f32, CONV_CH*KERNEL)
+	defer delete(conv_weight)
+	beta_alpha := make([]f32, 2*N_V)
+	defer delete(beta_alpha)
+	ssm_a := make([]f32, N_V)
+	defer delete(ssm_a)
+	dt_bias := make([]f32, N_V)
+	defer delete(dt_bias)
+	rec_init := make([]f32, STATE_ELEMS)
+	defer delete(rec_init)
+	norm_w := make([]f32, HEAD_DIM)
+	defer delete(norm_w)
+
+	fill_random(conv_in_init, &rng, -0.5, 0.5)
+	fill_random(conv_state_init, &rng, -0.5, 0.5)
+	fill_random(conv_weight, &rng, -0.3, 0.3)
+	fill_random(beta_alpha, &rng, -1.0, 1.0)
+	fill_random(ssm_a, &rng, -0.5, -0.05)
+	fill_random(dt_bias, &rng, -0.5, 0.5)
+	fill_random(rec_init, &rng, -0.2, 0.2)
+	fill_random(norm_w, &rng, 0.5, 1.5)
+
+	make_buf :: proc(t: ^testing.T, ctx: ^vk.Compute_Context, elems: int) -> (buf: vk.Buffer, ok: bool) {
+		b, err := vk.create_buffer(ctx, u64(elems)*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+		if !testing.expect_value(t, err, vk.Vk_Error.None) {
+			return {}, false
+		}
+		return b, true
+	}
+
+	b_conv_in, ok0 := make_buf(t, &ctx, CONV_IN)
+	b_conv_state, ok1 := make_buf(t, &ctx, CONV_HIST)
+	b_conv_w, ok2 := make_buf(t, &ctx, len(conv_weight))
+	b_beta, ok3 := make_buf(t, &ctx, len(beta_alpha))
+	b_ssm_a, ok4 := make_buf(t, &ctx, len(ssm_a))
+	b_dt_bias, ok5 := make_buf(t, &ctx, len(dt_bias))
+	b_rec, ok6 := make_buf(t, &ctx, STATE_ELEMS)
+	b_norm, ok7 := make_buf(t, &ctx, HEAD_DIM)
+	b_out, ok8 := make_buf(t, &ctx, V_DIM)
+	b_snap, ok9 := make_buf(t, &ctx, STATE_ELEMS)
+	defer vk.destroy_buffer(&ctx, &b_conv_in)
+	defer vk.destroy_buffer(&ctx, &b_conv_state)
+	defer vk.destroy_buffer(&ctx, &b_conv_w)
+	defer vk.destroy_buffer(&ctx, &b_beta)
+	defer vk.destroy_buffer(&ctx, &b_ssm_a)
+	defer vk.destroy_buffer(&ctx, &b_dt_bias)
+	defer vk.destroy_buffer(&ctx, &b_rec)
+	defer vk.destroy_buffer(&ctx, &b_norm)
+	defer vk.destroy_buffer(&ctx, &b_out)
+	defer vk.destroy_buffer(&ctx, &b_snap)
+	if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) {
+		return
+	}
+
+	mem.copy(b_conv_w.mapped, raw_data(conv_weight), len(conv_weight)*size_of(f32))
+	mem.copy(b_beta.mapped, raw_data(beta_alpha), len(beta_alpha)*size_of(f32))
+	mem.copy(b_ssm_a.mapped, raw_data(ssm_a), len(ssm_a)*size_of(f32))
+	mem.copy(b_dt_bias.mapped, raw_data(dt_bias), len(dt_bias)*size_of(f32))
+	mem.copy(b_norm.mapped, raw_data(norm_w), len(norm_w)*size_of(f32))
+
+	arena, arena_err := vk.descriptor_arena_create(&ctx, 1, 10)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.descriptor_arena_destroy(&ctx, &arena)
+
+	bufs := [10]^vk.Buffer{
+		&b_conv_in,
+		&b_conv_state,
+		&b_conv_w,
+		&b_beta,
+		&b_ssm_a,
+		&b_dt_bias,
+		&b_rec,
+		&b_norm,
+		&b_out,
+		&b_snap,
+	}
+	set, set_err := vk.descriptor_arena_bind(&ctx, &arena, &trunk_pipe, bufs[:])
+	if !testing.expect_value(t, set_err, vk.Vk_Error.None) {
+		return
+	}
+
+	// Run reference: qwen4_gdn_trunk (n_tokens = 1).
+	mem.copy(b_conv_in.mapped, raw_data(conv_in_init), CONV_IN*size_of(f32))
+	mem.copy(b_conv_state.mapped, raw_data(conv_state_init), CONV_HIST*size_of(f32))
+	mem.copy(b_rec.mapped, raw_data(rec_init), STATE_ELEMS*size_of(f32))
+	{
+		cmd, cmd_err := vk.cmd_begin(&ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		params := Qwen4_Vk_Hybrid_Gdn_Params{
+			n_qk_heads  = N_QK,
+			n_v_heads   = N_V,
+			head_dim    = HEAD_DIM,
+			kernel_size = KERNEL,
+			n_tokens    = 1,
+			eps         = 1.0e-5,
+		}
+		vk.cmd_bind_pipeline(&cmd, &trunk_pipe)
+		qwen4_vk_hybrid_bind_set(&cmd, &trunk_pipe, set)
+		vk.cmd_push_constants(&cmd, &trunk_pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, N_QK)
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+	}
+	want_out := make([]f32, V_DIM)
+	defer delete(want_out)
+	want_conv := make([]f32, CONV_HIST)
+	defer delete(want_conv)
+	want_rec := make([]f32, STATE_ELEMS)
+	defer delete(want_rec)
+	mem.copy(raw_data(want_out), b_out.mapped, V_DIM*size_of(f32))
+	mem.copy(raw_data(want_conv), b_conv_state.mapped, CONV_HIST*size_of(f32))
+	mem.copy(raw_data(want_rec), b_rec.mapped, STATE_ELEMS*size_of(f32))
+
+	// Run candidate: qwen4_gdn_decode (3 passes).
+	mem.copy(b_conv_in.mapped, raw_data(conv_in_init), CONV_IN*size_of(f32))
+	mem.copy(b_conv_state.mapped, raw_data(conv_state_init), CONV_HIST*size_of(f32))
+	mem.copy(b_rec.mapped, raw_data(rec_init), STATE_ELEMS*size_of(f32))
+	{
+		grid, grid_ok := qwen4_vk_hybrid_gdn_decode_grid(N_QK, N_V, HEAD_DIM)
+		if !testing.expect(t, grid_ok, "decode grid must plan") {
+			return
+		}
+		cmd, cmd_err := vk.cmd_begin(&ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		params := Qwen4_Vk_Hybrid_Gdn_Decode_Params{
+			n_qk_heads  = N_QK,
+			n_v_heads   = N_V,
+			head_dim    = HEAD_DIM,
+			kernel_size = KERNEL,
+			operation   = 0,
+			eps         = 1.0e-5,
+		}
+		vk.cmd_bind_pipeline(&cmd, &decode_pipe)
+		qwen4_vk_hybrid_bind_set(&cmd, &decode_pipe, set)
+		vk.cmd_push_constants(&cmd, &decode_pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, grid.conv_groups)
+		vk.cmd_barrier_compute(&cmd)
+
+		params.operation = 1
+		vk.cmd_push_constants(&cmd, &decode_pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, grid.state_x, grid.state_y)
+		vk.cmd_barrier_compute(&cmd)
+
+		params.operation = 2
+		vk.cmd_push_constants(&cmd, &decode_pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, grid.norm_groups)
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+	}
+	got_out := make([]f32, V_DIM)
+	defer delete(got_out)
+	got_conv := make([]f32, CONV_HIST)
+	defer delete(got_conv)
+	got_rec := make([]f32, STATE_ELEMS)
+	defer delete(got_rec)
+	mem.copy(raw_data(got_out), b_out.mapped, V_DIM*size_of(f32))
+	mem.copy(raw_data(got_conv), b_conv_state.mapped, CONV_HIST*size_of(f32))
+	mem.copy(raw_data(got_rec), b_rec.mapped, STATE_ELEMS*size_of(f32))
+
+	out_err := qwen4_vk_hybrid_max_error(got_out, want_out)
+	conv_err := qwen4_vk_hybrid_max_error(got_conv, want_conv)
+	rec_err := qwen4_vk_hybrid_max_error(got_rec, want_rec)
+	testing.expectf(t, out_err <= 1.0e-5, "gdn_decode output max err %g", out_err)
+	testing.expectf(t, conv_err <= 1.0e-6, "gdn_decode conv_state max err %g", conv_err)
+	testing.expectf(t, rec_err <= 1.0e-5, "gdn_decode recurrent_state max err %g", rec_err)
+}
+
+// test_qwen4_vk_hybrid_gpu_router_parity verifies the exact F32 GPU router
+// (`qwen4_gemv_f32.spv` + `qwen4_moe_route.spv`) matches the CPU F32 router
+// (`qwen4_router_cpu_route_batch`) on top-8 ids and renormalized weights at
+// Qwen4 dimensions (256 experts, width 2048). Skips cleanly without a Wave64 GPU.
+@(test)
+test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU router parity test: %v", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	if ctx.caps.subgroup_size != 64 {
+		fmt.printfln("skipping GPU router parity test: requires Wave64")
+		return
+	}
+
+	gemv_shader, gemv_shader_err := vk.load_shader("qwen4_gemv_f32.spv")
+	if gemv_shader_err != .None {
+		fmt.printfln("skipping GPU router parity test: %v", gemv_shader_err)
+		return
+	}
+	defer vk.destroy_shader(&gemv_shader)
+	route_shader, route_shader_err := vk.load_shader("qwen4_moe_route.spv")
+	if route_shader_err != .None {
+		fmt.printfln("skipping GPU router parity test: %v", route_shader_err)
+		return
+	}
+	defer vk.destroy_shader(&route_shader)
+
+	gemv_pipe, gemv_pipe_err := vk.create_compute_pipeline(&ctx, gemv_shader.words, 3, u32(size_of(Qwen4_Vk_Hybrid_Gemv_Params)))
+	if !testing.expect_value(t, gemv_pipe_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &gemv_pipe)
+	route_pipe, route_pipe_err := vk.create_compute_pipeline(&ctx, route_shader.words, 3, u32(size_of(Qwen4_Vk_Hybrid_Route_Params)))
+	if !testing.expect_value(t, route_pipe_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &route_pipe)
+
+	EXPERTS :: 256
+	WIDTH :: 2048
+	TOP_K :: 8
+
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x5200_7E12_B12B}
+	weights := make([]f32, EXPERTS*WIDTH)
+	defer delete(weights)
+	input := make([]f32, WIDTH)
+	defer delete(input)
+	for &v in weights {
+		v = qwen4_vk_hybrid_rand(&rng, -0.25, 0.25)
+	}
+	for &v in input {
+		v = qwen4_vk_hybrid_rand(&rng, -0.5, 0.5)
+	}
+
+	cpu_ids := make([]i32, TOP_K)
+	defer delete(cpu_ids)
+	cpu_weights := make([]f32, TOP_K)
+	defer delete(cpu_weights)
+	cpu_logits := make([]f32, EXPERTS)
+	defer delete(cpu_logits)
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 2), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	if !testing.expect(
+		t,
+		qwen4_router_cpu_route_batch(weights, input, 1, WIDTH, EXPERTS, TOP_K, cpu_ids, cpu_weights, cpu_logits, &pool),
+		"CPU router must succeed",
+	) {
+		return
+	}
+
+	b_w, e0 := vk.create_buffer(&ctx, u64(len(weights))*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+	b_x, e1 := vk.create_buffer(&ctx, u64(len(input))*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+	b_logits, e2 := vk.create_buffer(&ctx, u64(EXPERTS)*size_of(f32), .Device_Local, {.STORAGE_BUFFER})
+	b_ids, e3 := vk.create_buffer(&ctx, u64(TOP_K)*size_of(u32), .Host_Visible, {.STORAGE_BUFFER})
+	b_wts, e4 := vk.create_buffer(&ctx, u64(TOP_K)*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+	defer vk.destroy_buffer(&ctx, &b_w)
+	defer vk.destroy_buffer(&ctx, &b_x)
+	defer vk.destroy_buffer(&ctx, &b_logits)
+	defer vk.destroy_buffer(&ctx, &b_ids)
+	defer vk.destroy_buffer(&ctx, &b_wts)
+	if !(testing.expect_value(t, e0, vk.Vk_Error.None) &&
+		testing.expect_value(t, e1, vk.Vk_Error.None) &&
+		testing.expect_value(t, e2, vk.Vk_Error.None) &&
+		testing.expect_value(t, e3, vk.Vk_Error.None) &&
+		testing.expect_value(t, e4, vk.Vk_Error.None)) {
+		return
+	}
+	mem.copy(b_w.mapped, raw_data(weights), len(weights)*size_of(f32))
+	mem.copy(b_x.mapped, raw_data(input), len(input)*size_of(f32))
+
+	arena, arena_err := vk.descriptor_arena_create(&ctx, 2, 6)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.descriptor_arena_destroy(&ctx, &arena)
+
+	gemv_bufs := [3]^vk.Buffer{&b_w, &b_x, &b_logits}
+	gemv_set, gemv_set_err := vk.descriptor_arena_bind(&ctx, &arena, &gemv_pipe, gemv_bufs[:])
+	if !testing.expect_value(t, gemv_set_err, vk.Vk_Error.None) {
+		return
+	}
+	route_bufs := [3]^vk.Buffer{&b_logits, &b_ids, &b_wts}
+	route_set, route_set_err := vk.descriptor_arena_bind(&ctx, &arena, &route_pipe, route_bufs[:])
+	if !testing.expect_value(t, route_set_err, vk.Vk_Error.None) {
+		return
+	}
+
+	gemv_params, gemv_plan, gemv_ok := qwen4_vk_hybrid_gemv_plan(.F32, EXPERTS, WIDTH, 0, ctx.caps.max_compute_workgroup_count)
+	if !testing.expect(t, gemv_ok, "F32 router GEMV must plan") {
+		return
+	}
+	route_params := Qwen4_Vk_Hybrid_Route_Params{
+		experts      = EXPERTS,
+		top_k        = TOP_K,
+		renorm_floor = cpu.QWEN4_MOE_RENORM_FLOOR,
+	}
+
+	cmd, cmd_err := vk.cmd_begin(&ctx)
+	if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+		return
+	}
+	vk.cmd_bind_pipeline(&cmd, &gemv_pipe)
+	qwen4_vk_hybrid_bind_set(&cmd, &gemv_pipe, gemv_set)
+	vk.cmd_push_constants(&cmd, &gemv_pipe, &gemv_params, u32(size_of(gemv_params)))
+	vk.cmd_dispatch_gemv(&cmd, gemv_plan)
+	vk.cmd_barrier_compute(&cmd)
+	vk.cmd_bind_pipeline(&cmd, &route_pipe)
+	qwen4_vk_hybrid_bind_set(&cmd, &route_pipe, route_set)
+	vk.cmd_push_constants(&cmd, &route_pipe, &route_params, u32(size_of(route_params)))
+	vk.cmd_dispatch(&cmd, 1)
+	vk.cmd_barrier_host_read(&cmd)
+	if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+		return
+	}
+
+	gpu_ids: [TOP_K]u32
+	gpu_weights: [TOP_K]f32
+	mem.copy(&gpu_ids[0], b_ids.mapped, TOP_K*size_of(u32))
+	mem.copy(&gpu_weights[0], b_wts.mapped, TOP_K*size_of(f32))
+	for slot in 0 ..< TOP_K {
+		testing.expect_value(t, gpu_ids[slot], u32(cpu_ids[slot]))
+		delta := math.abs(gpu_weights[slot]-cpu_weights[slot])
+		testing.expectf(t, delta <= 1.0e-5, "GPU router slot %d weight delta %g", slot, delta)
+	}
+}
