@@ -32,21 +32,20 @@ layout(push_constant) uniform Params {
 shared vec2 tile_w[TILE_ROWS * ROW_SLOTS];
 shared vec2 tile_x[TILE_TOKENS * ROW_SLOTS];
 
-// Q8_0 blocks are 34 bytes, so every other block begins at byte offset 2 mod
-// 4. Combine adjacent aligned loads to assemble a little-endian unaligned word.
-uint load_u32_unaligned(uint byte_offset) {
-	uint word_index = byte_offset >> 2u;
-	uint shift = (byte_offset & 3u) * 8u;
-	uint low = weight_data.words[word_index];
-	if (shift == 0u) {
-		return low;
+uint[9] load_block_words(uint block_index) {
+	const uint word_base = (block_index * 34u) >> 2u;
+	uint words[9];
+	[[unroll]] for (uint word = 0u; word < 9u; ++word) {
+		words[word] = weight_data.words[word_base + word];
 	}
-	return (low >> shift) | (weight_data.words[word_index + 1u] << (32u - shift));
+	return words;
 }
 
-uint load_u16_aligned2(uint byte_offset) {
-	uint word = weight_data.words[byte_offset >> 2u];
-	return (word >> ((byte_offset & 2u) * 8u)) & 0xffffu;
+vec4 load_activation(uint token, uint index, uint stride) {
+	if (token < params.tokens) {
+		return activations.values[token * stride + index];
+	}
+	return vec4(0.0);
 }
 
 vec4 unpack_i8x4(uint packed) {
@@ -67,10 +66,13 @@ void main() {
 	const uint vec4_stride = params.cols >> 2u;
 
 	const bool stage_weight = tid < TILE_ROWS && row_base + tid < params.rows;
-	const uint weight_row = row_base + tid;
-	const uint stage_token = token_base + (tid >> 2u);
-	const uint stage_quarter = tid & 3u;
-	const bool token_live = stage_token < params.tokens;
+	const uint row_block = (row_base + tid) * block_count;
+	const uint stage_row = tid >> 3u;
+	const uint stage_vector = tid & 7u;
+	const uint token_a = token_base + stage_row;
+	const uint token_b = token_a + TILE_TOKENS / 2u;
+	const uint slot_a = stage_row * ROW_SLOTS + stage_vector * 2u;
+	const uint slot_b = slot_a + (TILE_TOKENS / 2u) * ROW_SLOTS;
 
 	float acc[8][4];
 	[[unroll]] for (int i = 0; i < 8; ++i) {
@@ -79,14 +81,28 @@ void main() {
 		}
 	}
 
+	uint w_words[9];
+	vec4 x_a;
+	vec4 x_b;
+	if (block_count != 0u) {
+		if (stage_weight) {
+			w_words = load_block_words(row_block);
+		}
+		x_a = load_activation(token_a, stage_vector, vec4_stride);
+		x_b = load_activation(token_b, stage_vector, vec4_stride);
+	}
+
 	for (uint block = 0u; block < block_count; ++block) {
 		if (stage_weight) {
-			const uint block_byte = (weight_row * block_count + block) * 34u;
-			const float d = unpackHalf2x16(load_u16_aligned2(block_byte)).x;
-			const uint qs_byte = block_byte + 2u;
+			const uint scale_shift = ((row_block + block) & 1u) * 16u;
+			const uint payload_shift = 16u - scale_shift;
+			const uint carry_mask = 0xffffu >> scale_shift;
+			const float d = unpackHalf2x16(w_words[0] >> scale_shift).x;
 			const uint slot = tid * ROW_SLOTS;
 			[[unroll]] for (uint word = 0u; word < 8u; ++word) {
-				const vec4 q = d * unpack_i8x4(load_u32_unaligned(qs_byte + word * 4u));
+				const uint packed = ((w_words[word] >> 16u) & carry_mask)
+					| (w_words[word + 1u] << payload_shift);
+				const vec4 q = d * unpack_i8x4(packed);
 				tile_w[slot + word * 2u] = q.xy;
 				tile_w[slot + word * 2u + 1u] = q.zw;
 			}
@@ -97,19 +113,21 @@ void main() {
 			}
 		}
 
-		const uint x_base = stage_token * vec4_stride + block * 8u + stage_quarter * 2u;
-		vec4 x_a = vec4(0.0);
-		vec4 x_b = vec4(0.0);
-		if (token_live) {
-			x_a = activations.values[x_base];
-			x_b = activations.values[x_base + 1u];
-		}
-		const uint x_slot = (tid >> 2u) * ROW_SLOTS + stage_quarter * 4u;
-		tile_x[x_slot] = x_a.xy;
-		tile_x[x_slot + 1u] = x_a.zw;
-		tile_x[x_slot + 2u] = x_b.xy;
-		tile_x[x_slot + 3u] = x_b.zw;
+		tile_x[slot_a] = x_a.xy;
+		tile_x[slot_a + 1u] = x_a.zw;
+		tile_x[slot_b] = x_b.xy;
+		tile_x[slot_b + 1u] = x_b.zw;
 		barrier();
+
+		const uint next = block + 1u;
+		if (next < block_count) {
+			if (stage_weight) {
+				w_words = load_block_words(row_block + next);
+			}
+			const uint index = next * 8u + stage_vector;
+			x_a = load_activation(token_a, index, vec4_stride);
+			x_b = load_activation(token_b, index, vec4_stride);
+		}
 
 		[[unroll]] for (uint kstep = 0u; kstep < 16u; ++kstep) {
 			vec2 w[8];
