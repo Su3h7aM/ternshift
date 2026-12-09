@@ -3084,6 +3084,18 @@ test_qwen4_q8_0_soa_fill_decodes_like_aos :: proc(t: ^testing.T) {
 	}
 }
 
+// The SoA Q8_0 trunk layout is on by default; the `q8_aos` option opts out.
+// `TERNSHIFT_QWEN4_Q8_SOA` overrides both, so the test skips when it is set.
+@(test)
+test_qwen4_vk_hybrid_q8_soa_default_on :: proc(t: ^testing.T) {
+	if _, found := os.lookup_env("TERNSHIFT_QWEN4_Q8_SOA", context.temp_allocator); found {
+		fmt.println("skipping Q8_0 SoA default test: TERNSHIFT_QWEN4_Q8_SOA is set")
+		return
+	}
+	testing.expect(t, qwen4_vk_hybrid_q8_soa_requested({}), "SoA must be the default")
+	testing.expect(t, !qwen4_vk_hybrid_q8_soa_requested({q8_aos = true}), "q8_aos must keep AoS")
+}
+
 // `gemv_q8_0_soa` over the SoA image is bitwise identical to `gemv_q8_0` over
 // the AoS blocks for every lanes-per-row split the planner picks. It needs the
 // GPU, so it is opt-in (`TERNSHIFT_TEST_QWEN4_Q8_SOA_GPU=1`) and skips cleanly
@@ -3200,5 +3212,115 @@ test_qwen4_vk_hybrid_q8_0_soa_gemv_parity :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, mismatches == 0, "%dx%d: %d rows differ between AoS and SoA", n, k, mismatches)
+	}
+}
+
+// `qwen4_gemm_q8_0_soa` over the SoA image is bitwise identical to
+// `qwen4_gemm_q8_0` over the AoS blocks, for partial row and token tiles.
+// Opt-in like the GEMV parity test (`TERNSHIFT_TEST_QWEN4_Q8_SOA_GPU=1`).
+@(test)
+test_qwen4_vk_hybrid_q8_0_soa_gemm_parity :: proc(t: ^testing.T) {
+	if value, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_Q8_SOA_GPU", context.temp_allocator); !found || value != "1" {
+		fmt.println("skipping Q8_0 SoA GEMM parity: set TERNSHIFT_TEST_QWEN4_Q8_SOA_GPU=1")
+		return
+	}
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Q8_0 SoA GEMM parity: %v", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	shader_names := [2]string{"qwen4_gemm_q8_0.spv", "qwen4_gemm_q8_0_soa.spv"}
+	pipes: [2]vk.Compute_Pipeline
+	sets: [2]vulkan.DescriptorSet
+	defer for &pipe in pipes {
+		vk.destroy_compute_pipeline(&ctx, &pipe)
+	}
+	for name, index in shader_names {
+		shader, shader_err := vk.load_shader(name)
+		if shader_err != .None {
+			fmt.printfln("skipping Q8_0 SoA GEMM parity: %s %v", name, shader_err)
+			return
+		}
+		pipe, pipe_err := vk.create_compute_pipeline(&ctx, shader.words, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
+		vk.destroy_shader(&shader)
+		if !testing.expect_value(t, pipe_err, vk.Vk_Error.None) {
+			return
+		}
+		pipes[index] = pipe
+		set, set_err := vk.allocate_descriptor_set(&ctx, &pipes[index])
+		if !testing.expect_value(t, set_err, vk.Vk_Error.None) {
+			return
+		}
+		sets[index] = set
+	}
+
+	// {rows, cols, tokens}: partial row tiles (37, 300), a full 128-row tile,
+	// a single token, and token counts across the 64-token tile edge.
+	shapes := [4][3]int{{37, 64, 3}, {300, 1056, 17}, {128, 2048, 1}, {130, 4096, 70}}
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0xC0DE_6E3}
+	for shape in shapes {
+		n, k, tokens := shape[0], shape[1], shape[2]
+		blocks := n*k/32
+		aos := make([]u8, blocks*QWEN4_Q8_0_BLOCK_BYTES)
+		defer delete(aos)
+		for &block in slice.reinterpret([]quant.Block_Q8_0, aos) {
+			block.d = quant.f32_to_f16(qwen4_vk_hybrid_rand(&rng, 0.001, 0.05))
+			for &q in block.qs {
+				q = i8(qwen4_vk_hybrid_rand(&rng, -127, 127))
+			}
+		}
+		padded := len(aos)+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES
+		weights: [2][]u8
+		weights[0] = make([]u8, padded)
+		defer delete(weights[0])
+		copy(weights[0], aos)
+		weights[1] = make([]u8, padded)
+		defer delete(weights[1])
+		qwen4_q8_0_soa_fill(weights[1], aos, 0)
+		x := make([]f32, tokens*k)
+		defer delete(x)
+		for &v in x {
+			v = qwen4_vk_hybrid_rand(&rng, -1, 1)
+		}
+		outputs := [2][]f32{make([]f32, tokens*n), make([]f32, tokens*n)}
+		defer delete(outputs[0])
+		defer delete(outputs[1])
+		for index in 0 ..< 2 {
+			w_buf, w_err := vk.create_buffer(&ctx, u64(padded), .Host_Visible, {.STORAGE_BUFFER})
+			x_buf, x_err := vk.create_buffer(&ctx, u64(tokens*k*size_of(f32)), .Host_Visible, {.STORAGE_BUFFER})
+			o_buf, o_err := vk.create_buffer(&ctx, u64(tokens*n*size_of(f32)), .Host_Visible, {.STORAGE_BUFFER})
+			defer vk.destroy_buffer(&ctx, &w_buf)
+			defer vk.destroy_buffer(&ctx, &x_buf)
+			defer vk.destroy_buffer(&ctx, &o_buf)
+			if w_err != .None || x_err != .None || o_err != .None {
+				testing.expectf(t, false, "buffers: %v %v %v", w_err, x_err, o_err)
+				return
+			}
+			testing.expect_value(t, vk.upload_bytes(&ctx, &w_buf, weights[index]), vk.Vk_Error.None)
+			testing.expect_value(t, vk.upload_bytes(&ctx, &x_buf, slice.to_bytes(x)), vk.Vk_Error.None)
+			command, command_err := vk.cmd_begin(&ctx)
+			if !testing.expect_value(t, command_err, vk.Vk_Error.None) {
+				return
+			}
+			vk.cmd_bind_pipeline(&command, &pipes[index])
+			if bind_err := vk.cmd_bind_buffers(&command, sets[index], []^vk.Buffer{&w_buf, &x_buf, &o_buf}); bind_err != .None {
+				vk.cmd_cancel(&command)
+				testing.expectf(t, false, "bind: %v", bind_err)
+				return
+			}
+			push := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(n), cols = u32(k), tokens = u32(tokens)}
+			vk.cmd_push_constants(&command, &pipes[index], &push, u32(size_of(push)))
+			vk.cmd_dispatch(&command, u32((n+127)/128), u32((tokens+63)/64))
+			testing.expect_value(t, vk.cmd_end_and_submit(&command), vk.Vk_Error.None)
+			testing.expect_value(t, vk.download_bytes(&ctx, &o_buf, slice.to_bytes(outputs[index])), vk.Vk_Error.None)
+		}
+		mismatches := 0
+		for i in 0 ..< tokens*n {
+			if transmute(u32)outputs[0][i] != transmute(u32)outputs[1][i] {
+				mismatches += 1
+			}
+		}
+		testing.expectf(t, mismatches == 0, "%dx%dx%d: %d outputs differ between AoS and SoA", n, k, tokens, mismatches)
 	}
 }

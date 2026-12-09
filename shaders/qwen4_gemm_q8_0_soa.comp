@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+
+// LDS-tiled Q8_0 matrix product for Wave64 GCN:
+//   Y[t, m] = sum_k X[t, k] * W[m, k]
+// One workgroup stages 128 rows by 32 weights and 64 activation rows in LDS;
+// each decoded weight block is shared by all live tokens in the tile.
+//
+// SoA variant: reads the `qwen4_q8_0_soa_fill` repack of the Q8_0 matrix:
+//   [0, blocks*32)                  the 32 int8 quants of every block, so
+//                                   block b occupies uvec4 slots 2b and 2b+1;
+//   [blocks*32, blocks*32+blocks*2) the f16 scale of every block, in order.
+// Tiling, staging and accumulation order match `qwen4_gemm_q8_0.comp`, so the
+// two kernels produce bitwise identical outputs.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 quads[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint rows;
+	uint cols;
+	uint tokens;
+} params;
+
+#define TILE_ROWS 128u
+#define TILE_TOKENS 64u
+#define ROW_SLOTS 17u
+
+shared vec2 tile_w[TILE_ROWS * ROW_SLOTS];
+shared vec2 tile_x[TILE_TOKENS * ROW_SLOTS];
+
+vec4 unpack_i8x4(uint packed) {
+	return vec4(
+		float(int(packed << 24u) >> 24),
+		float(int(packed << 16u) >> 24),
+		float(int(packed << 8u) >> 24),
+		float(int(packed) >> 24));
+}
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	const uint row_group = tid & 15u;
+	const uint token_group = tid >> 4u;
+	const uint row_base = gl_WorkGroupID.x * TILE_ROWS;
+	const uint token_base = gl_WorkGroupID.y * TILE_TOKENS;
+	const uint block_count = params.cols >> 5u;
+	const uint vec4_stride = params.cols >> 2u;
+	// The scale region starts after blocks*32 bytes, i.e. blocks*2 uvec4s;
+	// one uvec4 holds eight f16 scales.
+	const uint scale_quad_base = params.rows * block_count * 2u;
+
+	const bool stage_weight = tid < TILE_ROWS && row_base + tid < params.rows;
+	const uint weight_row = row_base + tid;
+	const uint stage_token = token_base + (tid >> 2u);
+	const uint stage_quarter = tid & 3u;
+	const bool token_live = stage_token < params.tokens;
+
+	float acc[8][4];
+	[[unroll]] for (int i = 0; i < 8; ++i) {
+		[[unroll]] for (int j = 0; j < 4; ++j) {
+			acc[i][j] = 0.0;
+		}
+	}
+
+	for (uint block = 0u; block < block_count; ++block) {
+		if (stage_weight) {
+			const uint block_index = weight_row * block_count + block;
+			const uvec4 lo = weight_data.quads[block_index * 2u];
+			const uvec4 hi = weight_data.quads[block_index * 2u + 1u];
+			const uvec4 scales = weight_data.quads[scale_quad_base + (block_index >> 3u)];
+			const uint scale_word = scales[(block_index >> 1u) & 3u];
+			const float d = unpackHalf2x16(scale_word >> ((block_index & 1u) * 16u)).x;
+			const uint packed[8] = uint[8](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+			const uint slot = tid * ROW_SLOTS;
+			[[unroll]] for (uint word = 0u; word < 8u; ++word) {
+				const vec4 q = d * unpack_i8x4(packed[word]);
+				tile_w[slot + word * 2u] = q.xy;
+				tile_w[slot + word * 2u + 1u] = q.zw;
+			}
+		} else if (tid < TILE_ROWS) {
+			const uint slot = tid * ROW_SLOTS;
+			[[unroll]] for (uint kstep = 0u; kstep < 16u; ++kstep) {
+				tile_w[slot + kstep] = vec2(0.0);
+			}
+		}
+
+		const uint x_base = stage_token * vec4_stride + block * 8u + stage_quarter * 2u;
+		vec4 x_a = vec4(0.0);
+		vec4 x_b = vec4(0.0);
+		if (token_live) {
+			x_a = activations.values[x_base];
+			x_b = activations.values[x_base + 1u];
+		}
+		const uint x_slot = (tid >> 2u) * ROW_SLOTS + stage_quarter * 4u;
+		tile_x[x_slot] = x_a.xy;
+		tile_x[x_slot + 1u] = x_a.zw;
+		tile_x[x_slot + 2u] = x_b.xy;
+		tile_x[x_slot + 3u] = x_b.zw;
+		barrier();
+
+		[[unroll]] for (uint kstep = 0u; kstep < 16u; ++kstep) {
+			vec2 w[8];
+			vec2 x[4];
+			[[unroll]] for (int i = 0; i < 8; ++i) {
+				w[i] = tile_w[(row_group + uint(i) * 16u) * ROW_SLOTS + kstep];
+			}
+			[[unroll]] for (int j = 0; j < 4; ++j) {
+				x[j] = tile_x[(token_group + uint(j) * 16u) * ROW_SLOTS + kstep];
+			}
+			[[unroll]] for (int i = 0; i < 8; ++i) {
+				[[unroll]] for (int j = 0; j < 4; ++j) {
+					acc[i][j] = fma(w[i].x, x[j].x, acc[i][j]);
+					acc[i][j] = fma(w[i].y, x[j].y, acc[i][j]);
+				}
+			}
+		}
+		barrier();
+	}
+
+	[[unroll]] for (int i = 0; i < 8; ++i) {
+		const uint out_row = row_base + row_group + uint(i) * 16u;
+		if (out_row >= params.rows) {
+			continue;
+		}
+		[[unroll]] for (int j = 0; j < 4; ++j) {
+			const uint out_token = token_base + token_group + uint(j) * 16u;
+			if (out_token < params.tokens) {
+				output_data.values[out_token * params.rows + out_row] = acc[i][j];
+			}
+		}
+	}
+}

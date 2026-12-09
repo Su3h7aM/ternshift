@@ -17,6 +17,8 @@ import vk "../vk"
 //     `qwen4_gemm_bf16`, `qwen4_gemm_iq4_xs`, `gemm_q4_k`, `gemm_q5_k`,
 //     `gemm_q6_k`) over token-major activations, or the single-token GEMV
 //     copied row by row for an F32 tensor (no batched F32 GEMM shader exists);
+//     with `executor.q8_soa` the Q8_0 GDN/QSA/PLE trunk projections read the
+//     SoA repack through `qwen4_gemm_q8_0_soa` and `gemv_q8_0_soa`;
 //   - layer 1 PLE uses the offset-sorted deduplicated fetch of
 //     `qwen4_ple_batch.odin` plus `qwen4_ple_batch.comp`;
 //   - the 30 GDN layers use `qwen4_gdn_trunk.comp` in sub-chunks of five
@@ -227,6 +229,10 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// GEMM pipeline (destroyed with it, not owned here), so verify-mode
 	// dispatches reuse the GEMM descriptor sets unchanged.
 	gemv_m_pipes: [3]vk.Compute_Pipeline,
+	// gemm_q8_0_soa is the tiled Q8_0 GEMM over the SoA trunk repack; it is
+	// only loaded when `executor.q8_soa` is set. Its descriptor set layout is
+	// identical to `gemm_pipes[.Q8_0]`, so trunk GEMM sets bind to either.
+	gemm_q8_0_soa: vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
 	combine_pipe: vk.Compute_Pipeline,
 	combine_set:  vulkan.DescriptorSet,
@@ -443,6 +449,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		vk.destroy_compute_pipeline(&executor.ctx, &batch.gemm_q8_0_soa)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
 	}
@@ -512,6 +519,17 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	}
 	for entry in entries {
 		if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, entry.push); err != .None {
+			return err
+		}
+	}
+	if executor.q8_soa {
+		if err := qwen4_vk_hybrid_create_pipeline(
+			executor,
+			&batch.gemm_q8_0_soa,
+			"qwen4_gemm_q8_0_soa.spv",
+			3,
+			u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)),
+		); err != .None {
 			return err
 		}
 	}
@@ -1585,11 +1603,18 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
+	trunk_layout := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if rows <= 0 || cols <= 0 || tokens <= 0 || set == 0 {
 		return .Invalid_Argument
 	}
 	pipeline := &batch.gemm_pipes[int(kernel)]
+	if trunk_layout && kernel == .Q8_0 && executor.q8_soa {
+		pipeline = &batch.gemm_q8_0_soa
+		if pipeline.pipeline == 0 {
+			return .Unsupported_Weights
+		}
+	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	switch kernel {
@@ -1724,18 +1749,22 @@ qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m :: proc(
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
+	trunk_layout := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) {
 		return qwen4_vk_hybrid_batch_dispatch_gemv_m(executor, batch, command, kernel, set, rows, cols, tokens)
 	}
-	return qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, kernel, set, rows, cols, tokens)
+	return qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, kernel, set, rows, cols, tokens, trunk_layout)
 }
 
 // qwen4_vk_hybrid_batch_project writes `rows x cols` GEMM/GEMV rows for every
 // token from `batch_act` to `batch_out` (both token-major, stride `cols` and
 // `rows`), using the GEMM pipeline when the dtype supports it and otherwise
 // the existing single-token GEMV set with per-token row copies through the
-// single-token scratch buffers.
+// single-token scratch buffers. `trunk_layout` marks a per-layer GDN/QSA/PLE
+// trunk projection, whose Q8_0 weights are SoA-repacked when
+// `executor.q8_soa` is set; both the GEMM and the GEMV fallback then read the
+// SoA kernels.
 @(private)
 qwen4_vk_hybrid_batch_project :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -1749,15 +1778,16 @@ qwen4_vk_hybrid_batch_project :: proc(
 	batch_act: ^vk.Buffer,
 	batch_out: ^vk.Buffer,
 	rows, cols, tokens: int,
+	trunk_layout := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) {
-		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
+		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens, trunk_layout)
 	}
 	for token in 0 ..< tokens {
 		qwen4_vk_hybrid_cmd_copy_begin(command)
 		qwen4_vk_hybrid_cmd_copy_raw(command, batch_act, u64(token*cols)*size_of(f32), single_act, 0, u64(cols)*size_of(f32))
 		qwen4_vk_hybrid_cmd_copy_end(command, false)
-		if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, kernel, single_set, rows, cols, 0); err != .None {
+		if err := qwen4_vk_hybrid_dispatch_trunk_gemv(executor, command, kernel, single_set, rows, cols, 0, trunk_layout); err != .None {
 			return err
 		}
 		qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -1944,7 +1974,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		executor, batch, command, layer_data.gdn_qkv_kernel,
 		batch.proj_qkv[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)],
 		&tb.attn_mixed, &tb.gdn_conv_input, &batch.attn_mixed_b, &batch.gdn_conv_in_b,
-		2*qk_dim+2*v_dim, width, tokens,
+		2*qk_dim+2*v_dim, width, tokens, true,
 	); err != .None {
 		return err
 	}
@@ -1952,7 +1982,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		executor, batch, command, layer_data.gdn_beta_kernel,
 		batch.proj_beta[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
 		&tb.attn_mixed, &tb.gdn_beta_alpha, &batch.attn_mixed_b, &batch.gdn_beta_b,
-		2*cfg.ssm_time_step_rank, width, tokens,
+		2*cfg.ssm_time_step_rank, width, tokens, true,
 	); err != .None {
 		return err
 	}
@@ -2001,7 +2031,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			executor, batch, command, layer_data.gdn_out_kernel,
 			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 			&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
-			width, v_dim, tokens,
+			width, v_dim, tokens, true,
 		)
 	}
 	for base := 0; base < tokens; base += QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK {
@@ -2027,7 +2057,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		executor, batch, command, layer_data.gdn_out_kernel,
 		batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 		&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
-		width, v_dim, tokens,
+		width, v_dim, tokens, true,
 	)
 }
 
@@ -2090,7 +2120,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		if err := qwen4_vk_hybrid_batch_project(
 			executor, batch, command, projection.kernel, projection.gemm,
 			projection.single, projection.s_act, projection.s_out,
-			&batch.attn_mixed_b, projection.b_out, projection.rows, width, tokens,
+			&batch.attn_mixed_b, projection.b_out, projection.rows, width, tokens, true,
 		); err != .None {
 			return err
 		}
@@ -2157,7 +2187,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		executor, batch, command, layer_data.qsa_out_kernel,
 		batch.proj_qsa_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
 		&tb.attn_out_buf, &tb.layer_out, &batch.attn_out_b, &batch.layer_out_b,
-		width, q_dim, tokens,
+		width, q_dim, tokens, true,
 	)
 }
 
@@ -2207,7 +2237,7 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		executor, batch, command, layer_data.ple_key_kernel,
 		batch.proj_ple_key[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)],
 		&tb.ple_emb_buf, &tb.ple_key_buf, &batch.ple_emb_b, &batch.ple_key_b,
-		hidden, ple_in, tokens,
+		hidden, ple_in, tokens, true,
 	); err != .None {
 		return err
 	}
@@ -2215,7 +2245,7 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		executor, batch, command, layer_data.ple_val_kernel,
 		batch.proj_ple_val[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)],
 		&tb.ple_emb_buf, &tb.ple_val_buf, &batch.ple_emb_b, &batch.ple_val_b,
-		width, ple_in, tokens,
+		width, ple_in, tokens, true,
 	); err != .None {
 		return err
 	}

@@ -268,9 +268,10 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // On clean close the executor records its token count and saves the profile
 // profile is saved through the atomic writer only when it is dirty and disk
 // cache is not disabled (`TERNSHIFT_NO_DISK_CACHE=1`). The executor borrows
-// the profile; the caller destroys it. `q8_soa` (or
-// `TERNSHIFT_QWEN4_Q8_SOA=1`) stores the Q8_0 trunk projections in the SoA
-// layout `gemv_q8_0_soa.comp` reads; see `Qwen4_Vk_Hybrid_Executor.q8_soa`.
+// the profile; the caller destroys it. The Q8_0 trunk projections are stored
+// in the SoA layout `gemv_q8_0_soa.comp` reads by default; `q8_aos` (or
+// `TERNSHIFT_QWEN4_Q8_SOA=0`) keeps them AoS for parity testing, see
+// `Qwen4_Vk_Hybrid_Executor.q8_soa`.
 Qwen4_Vk_Hybrid_Options :: struct {
 	vram_total_bytes:    u64,
 	reserved_vram_bytes: u64,
@@ -280,7 +281,7 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	profile:             bool,
 	freeze_promotions:   bool,
 	quantized_router:    bool,
-	q8_soa:              bool,
+	q8_aos:              bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
 }
@@ -312,7 +313,8 @@ Qwen4_Vk_Hybrid_Dense :: enum u8 {
 Qwen4_Vk_Hybrid_Pipelines :: struct {
 	gemv:      [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	// gemv_q8_0_soa reads the SoA-repacked Q8_0 trunk projections; it is
-	// only loaded when `Qwen4_Vk_Hybrid_Executor.q8_soa` is set.
+	// only loaded when `Qwen4_Vk_Hybrid_Executor.q8_soa` is set. The batched
+	// counterpart `qwen4_gemm_q8_0_soa` lives in `Qwen4_Vk_Hybrid_Batch`.
 	gemv_q8_0_soa: vk.Compute_Pipeline,
 	route:     vk.Compute_Pipeline,
 	combine:   vk.Compute_Pipeline,
@@ -374,15 +376,14 @@ Qwen4_Vk_Hybrid_Trunk_Weight :: enum u8 {
 @(private)
 QWEN4_VK_HYBRID_TRUNK_WEIGHT_COUNT :: 30
 
-// Qwen4_Vk_Hybrid_Hc_Sets is the descriptor bundle of one HC mixer: the two
-// RMSNorm passes (`qwen4_hc` operation 0, unscaled and `1/streams`-scaled),
-// the sigmoid-gate stream mix (`qwen4_hc` operation 2 with a one-tap up
+// Qwen4_Vk_Hybrid_Hc_Sets is the descriptor bundle of one HC mixer: the
+// fused dual RMSNorm (`qwen4_hc` operation 6, `1/streams`-scaled and unscaled
+// outputs from one shared `inv_rms`), the sigmoid-gate stream mix (`qwen4_hc` operation 2 with a one-tap up
 // projection, see `qwen4_vk_hybrid_record_hc_premix`) and the fused
 // post-mix injection (`qwen4_hc_fused` mode 1).
 @(private)
 Qwen4_Vk_Hybrid_Hc_Sets :: struct {
-	scaled:   vulkan.DescriptorSet,
-	unscaled: vulkan.DescriptorSet,
+	norm:     vulkan.DescriptorSet,
 	mix:      vulkan.DescriptorSet,
 	post:     vulkan.DescriptorSet,
 }
@@ -859,13 +860,12 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	alignment:         u64,
 	trunk_enabled:     bool,
 	// q8_soa stores every Q8_0 per-layer GDN/QSA/PLE trunk projection in the
-	// SoA layout of `qwen4_q8_0_soa_fill` and dispatches them
-	// through `gemv_q8_0_soa`. It is opt-in: the batched prefill/verify GEMM
-	// (`qwen4_gemm_q8_0.comp` in `qwen4_vk_hybrid_batch.odin`) and its
-	// per-token GEMV fallback still read these buffers as 34-byte AoS blocks,
-	// so `qwen4_vk_hybrid_forward_batch` is not valid while it is set. The HC
-	// down/up tensors (also read by `qwen4_hc.comp`), the output head, shared
-	// experts and slabs stay AoS.
+	// SoA layout of `qwen4_q8_0_soa_fill`. Decode dispatches them through
+	// `gemv_q8_0_soa`; batched prefill/verify through `qwen4_gemm_q8_0_soa`
+	// and the same SoA GEMV for its per-token fallback. Both SoA kernels are
+	// bitwise identical to their AoS counterparts. It is on by default
+	// whenever the trunk is on GPU. The HC down/up tensors (also read by
+	// `qwen4_hc.comp`), the output head, shared experts and slabs stay AoS.
 	q8_soa:            bool,
 	gpu_router_enabled: bool,
 	router_vram_bytes: u64,
@@ -3838,16 +3838,17 @@ qwen4_vk_hybrid_upload_trunk_tensor :: proc(
 	return qwen4_vk_hybrid_upload_chunked(executor, dst, 0, view.data, padded)
 }
 
-// qwen4_vk_hybrid_q8_soa_requested reports whether the caller asked for the
-// SoA Q8_0 trunk layout, through the option or `TERNSHIFT_QWEN4_Q8_SOA=1`.
-// `TERNSHIFT_QWEN4_Q8_SOA=0` forces the AoS layout even when the option is set.
+// qwen4_vk_hybrid_q8_soa_requested reports whether the Q8_0 trunk uses the
+// SoA layout. It is on by default; `TERNSHIFT_QWEN4_Q8_SOA=0` or the
+// `q8_aos` option keep the AoS layout, and `TERNSHIFT_QWEN4_Q8_SOA=1`
+// forces SoA even when the option is set.
 @(private)
 qwen4_vk_hybrid_q8_soa_requested :: proc(options: Qwen4_Vk_Hybrid_Options) -> bool {
 	value, found := os.lookup_env("TERNSHIFT_QWEN4_Q8_SOA", context.temp_allocator)
 	if found {
-		return value == "1"
+		return value != "0"
 	}
-	return options.q8_soa
+	return !options.q8_aos
 }
 
 // qwen4_q8_0_soa_fill writes bytes `[dst_offset, dst_offset+len(dst))` of the
@@ -4140,7 +4141,7 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	// One set per dense tensor, three per slab, and the three static sets:
 	// route, combine and SwiGLU. The GPU trunk adds, per layer, up to fifteen
-	// GEMV sets, eight HC sets and the three bind-time fused sets (GDN, QSA,
+	// GEMV sets, six HC sets (budgeted as eight) and the three bind-time fused sets (GDN, QSA,
 	// PLE), plus eight global head/expand/silu/output sets.
 	set_count := u64(len(executor.layers))*QWEN4_VK_HYBRID_DENSE_COUNT +
 		u64(len(executor.slabs))*u64(2+executor.batch_slots) + 3 +
@@ -4403,32 +4404,21 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 		offset = u64(cfg.hc_low_rank)*size_of(f32),
 		size   = u64(cfg.hc_count)*size_of(f32),
 	}
-	scaled_ranges := [9]vk.Buffer_Range{
+	// Operation 6 normalizes `res_hc` once and writes the scaled-weight row
+	// (binding 1 -> 4, the down GEMV input) and the unscaled-weight row
+	// (binding 2 -> 5, the stream mix input).
+	norm_ranges := [9]vk.Buffer_Range{
 		{buffer = &tb.res_hc},
 		{buffer = norm_scaled},
-		{buffer = down},
+		{buffer = norm},
 		{buffer = up},
 		{buffer = &tb.normed_down},
-		{buffer = &tb.proj},
-		{buffer = mixed_out},
-		{buffer = &tb.proj},
-		{buffer = mixed_out},
-	}
-	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.scaled, scaled_ranges[:]); err != .None {
-		return
-	}
-	unscaled_ranges := [9]vk.Buffer_Range{
-		{buffer = &tb.res_hc},
-		{buffer = norm},
-		{buffer = down},
-		{buffer = up},
 		{buffer = &tb.normed_mix},
-		{buffer = &tb.proj},
 		{buffer = mixed_out},
 		{buffer = &tb.proj},
 		{buffer = mixed_out},
 	}
-	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.unscaled, unscaled_ranges[:]); err != .None {
+	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.norm, norm_ranges[:]); err != .None {
 		return
 	}
 	// The mix set reuses operation 2 as a pure sigmoid-gate mix: its up
@@ -5615,7 +5605,8 @@ qwen4_vk_hybrid_dispatch_hc_fused :: proc(
 }
 
 // qwen4_vk_hybrid_record_hc_premix records one HC pre-mix into `mixed_out`
-// (bound into the sets): per-stream RMSNorm, the down/inject GEMV, the
+// (bound into the sets): the fused dual per-stream RMSNorm (operation 6),
+// the down/inject GEMV, the
 // low-rank SiLU, the up GEMV and the sigmoid-gate stream mix. The norm
 // weights carry a `1/streams` factor in their scaled copy, so the down GEMV
 // output is already the scaled projection the CPU mixer computes; the mix
@@ -5637,8 +5628,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	width := cfg.embedding_length
 	hidden := streams*width
 	low_rank := cfg.hc_low_rank
-	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.scaled, 0, u32(low_rank), u32(streams))
-	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.unscaled, 0, u32(low_rank), u32(streams))
+	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.norm, 6, u32(low_rank), u32(streams))
 	vk.cmd_barrier_compute(command)
 	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, down_kernel, down_set, down_rows, hidden, 0); err != .None {
 		return err
