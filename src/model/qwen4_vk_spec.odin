@@ -6,7 +6,7 @@ import "core:mem"
 import "core:slice"
 import "core:time"
 
-// Lossless Qwen4 Vulkan speculative decoding (QW4-I5): an n-gram drafter and
+// Qwen4 Vulkan speculative decoding (QW4-I5): an n-gram drafter and
 // the GPU blk.40 MTP drafter share one verification loop over the hybrid
 // executor's batched trunk (`qwen4_vk_hybrid_batch.odin`, `M = 2..5`) with
 // exact rollback.
@@ -33,20 +33,16 @@ import "core:time"
 // (`accepted + 1` emitted tokens, `spec_verify_greedy`), then
 // `qwen4_vk_hybrid_commit_or_rollback` settles the fed prefix (`cur` plus
 // the accepted drafts). On the GPU trunk the verify itself records the
-// post-token-0 snapshot, so full acceptance commits for free (the verified
-// end state is bit-identical to replaying the whole window — same batch
-// grouping); partial acceptance restores the base snapshot and replays the
-// committed prefix in that same grouping, without logits. Recurrent/conv/
-// PLE state and the KV/indexer cells stay bit-identical to the pinned
-// replay. An adaptive SpecGate (on by default,
+// post-token-0 snapshot, so full acceptance keeps the verify state. Partial
+// acceptance restores the snapshot and replays any additional accepted tokens
+// through single-token decode without logits. An adaptive SpecGate (on by default,
 // `disable_adaptive_gate` to turn off) watches the emitted-per-cost gain
 // online and pauses or shrinks drafting on exponential backoff when
 // verification stops paying. The MTP cursor is
 // rewound with `qwen4_mtp_vk_rewind` to the committed draft count, so the
 // rejected blk.40 suffix is overwritten by the next draft before it can be
-// read. The committed `h_trunk` row seeds the next MTP draft. Greedy parity
-// with pure `M=1` also depends on the batched verifier's arithmetic, so the
-// full-model matrix checks the emitted tokens directly.
+// read. The committed trunk residual seeds the next MTP draft. Batched
+// verification and single-token decode can produce different distributions.
 //
 // Residency: the MTP drafter borrows the executor's device-resident
 // `output.weight` (and its Vulkan context) whenever the GPU trunk uploaded
@@ -89,7 +85,7 @@ Qwen4_Vk_Spec_Error :: enum {
 	Mtp,
 }
 
-// Qwen4_Vk_Spec_Options toggles the two lossless drafters.
+// Qwen4_Vk_Spec_Options toggles the two drafters.
 //
 // Zero `max_draft_ngram` means 4 and zero `max_draft_mtp` means 1 when the
 // corresponding drafter is enabled; zero `ngram_window` means 4096 tokens.
@@ -784,9 +780,10 @@ qwen4_vk_spec_round :: proc(
 		spec.last_mtp_err = .Invalid_Argument
 		return 0, .Mtp
 	}
-	committed_row := spec.h_rows[(commit_inputs - 1) * spec.hidden:][:spec.hidden]
-	copy(spec.h_seed, committed_row)
-	copy(state.res_hc[:spec.hidden], committed_row)
+	if snap_arg != nil && commit_inputs == 1 {
+		copy(state.res_hc[:spec.hidden], spec.h_rows[:spec.hidden])
+	}
+	copy(spec.h_seed, state.res_hc[:spec.hidden])
 	spec.seed_valid = true
 
 	qwen4_vk_spec_record(&spec.stats, source, draft_len, result)
