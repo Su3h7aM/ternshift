@@ -220,6 +220,7 @@ QWEN4_VK_HYBRID_QSA_KV_F16_FLAG :: u32(1) << 31
 // the interleaved `q_packed` projection ([head][q | gate]), so the decode
 // path records no per-head de-interleave copies.
 QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG :: u32(1) << 30
+QWEN4_VK_HYBRID_QSA_SPLIT_SIZE :: 128
 
 // QWEN4_VK_HYBRID_GDN_DECODE_COLS_PER_WG and COL_TILES mirror the column
 // tiling of `shaders/qwen4_gdn_decode.comp` (HEAD_DIM = 128 -> 4 tiles of 32
@@ -720,7 +721,7 @@ Qwen4_Vk_Hybrid_Bind_State :: struct {
 	v_cache:          vk.Buffer,
 	idx_raw:          vk.Buffer,
 	idx_pool:         vk.Buffer,
-	pool_scores:      vk.Buffer,
+	qsa_scratch:      vk.Buffer,
 	token_list:       vk.Buffer,
 	ple_conv:         vk.Buffer,
 	ple_conv_weight:  vk.Buffer,
@@ -728,7 +729,6 @@ Qwen4_Vk_Hybrid_Bind_State :: struct {
 	k_stride:         u64,
 	idx_raw_stride:   u64,
 	idx_pool_stride:  u64,
-	score_stride:     u64,
 	list_stride:      u64,
 }
 
@@ -3061,7 +3061,7 @@ qwen4_vk_hybrid_trunk_dense_bytes :: proc(weights: ^Qwen4_Weights) -> u64 {
 
 @(private)
 Qwen4_Vk_State_Buffer :: enum {
-	Recurrent, Conv, K, V, Index_Raw, Index_Pool, Pool_Scores, Token_List, Ple_Conv, Ple_Weight,
+	Recurrent, Conv, K, V, Index_Raw, Index_Pool, Qsa_Scratch, Token_List, Ple_Conv, Ple_Weight,
 }
 
 @(private)
@@ -3094,6 +3094,12 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	kv_bytes := u64(max_seq)*u64(cfg.head_count_kv*cfg.key_length)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_bytes := u64(cfg.indexer_key_length)*size_of(f32)
 	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, max_seq, 1)
+	max_attention_count := min(max_seq, cpu.QWEN4_QSA_TOP_K+qwen4_state_compress_ratio(cfg)-1)
+	qsa_splits := qwen4_vk_hybrid_qsa_decode_splits(max_attention_count)
+	qsa_scratch_words := score_words
+	if qsa_splits > 1 {
+		qsa_scratch_words = max(score_words, qsa_splits*cfg.head_count*(cfg.key_length+2))
+	}
 	layer_sizes := [Qwen4_Vk_State_Buffer]u64{
 		.Recurrent   = rec_bytes,
 		.Conv        = conv_bytes,
@@ -3101,7 +3107,7 @@ qwen4_vk_hybrid_state_sizes :: proc(
 		.V           = kv_bytes,
 		.Index_Raw   = u64(max_seq)*idx_bytes,
 		.Index_Pool  = u64(score_words)*idx_bytes,
-		.Pool_Scores = u64(score_words)*size_of(f32),
+		.Qsa_Scratch = u64(qsa_scratch_words)*size_of(f32),
 		.Token_List  = u64(list_words)*size_of(u32),
 		.Ple_Conv    = 0,
 		.Ple_Weight  = 0,
@@ -3111,6 +3117,9 @@ qwen4_vk_hybrid_state_sizes :: proc(
 			continue
 		}
 		count := rec_count if kind == .Conv else attn_count
+		if kind == .Qsa_Scratch {
+			count = min(attn_count, 1)
+		}
 		stride := qwen4_vk_hybrid_align_up(layer_bytes, buffer_alignment)
 		sizes[kind] = {layer_bytes, stride, max(count*stride, 1)}
 	}
@@ -4901,7 +4910,7 @@ qwen4_vk_hybrid_destroy_bind_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	bind := &executor.trunk_bind
 	buffers := [10]^vk.Buffer{
 		&bind.recurrent, &bind.conv, &bind.k_cache, &bind.v_cache, &bind.idx_raw,
-		&bind.idx_pool, &bind.pool_scores, &bind.token_list, &bind.ple_conv, &bind.ple_conv_weight,
+		&bind.idx_pool, &bind.qsa_scratch, &bind.token_list, &bind.ple_conv, &bind.ple_conv_weight,
 	}
 	for &buffer in buffers {
 		vk.destroy_buffer(&executor.ctx, buffer)
@@ -5391,13 +5400,11 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	k_layer := sizes[.K].layer_bytes
 	idx_raw_layer := sizes[.Index_Raw].layer_bytes
 	idx_pool_layer := sizes[.Index_Pool].layer_bytes
-	score_layer := sizes[.Pool_Scores].layer_bytes
 	list_layer := sizes[.Token_List].layer_bytes
 	bind.conv_stride = sizes[.Conv].stride
 	bind.k_stride = sizes[.K].stride
 	bind.idx_raw_stride = sizes[.Index_Raw].stride
 	bind.idx_pool_stride = sizes[.Index_Pool].stride
-	bind.score_stride = sizes[.Pool_Scores].stride
 	bind.list_stride = sizes[.Token_List].stride
 
 	rec_count := 0
@@ -5419,7 +5426,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		.V           = &bind.v_cache,
 		.Index_Raw   = &bind.idx_raw,
 		.Index_Pool  = &bind.idx_pool,
-		.Pool_Scores = &bind.pool_scores,
+		.Qsa_Scratch = &bind.qsa_scratch,
 		.Token_List  = &bind.token_list,
 		.Ple_Conv    = &bind.ple_conv,
 		.Ple_Weight  = &bind.ple_conv_weight,
@@ -5479,7 +5486,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)]},
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)]},
 				{buffer = &bind.idx_pool, offset = slot*bind.idx_pool_stride, size = idx_pool_layer},
-				{buffer = &bind.pool_scores, offset = slot*bind.score_stride, size = score_layer},
+				{buffer = &bind.qsa_scratch},
 				{buffer = &bind.token_list, offset = slot*bind.list_stride, size = list_layer},
 				{buffer = &tb.attn_out_buf},
 				{buffer = &tb.q_packed},
@@ -5746,10 +5753,14 @@ qwen4_vk_qsa_scratch_words :: proc(cfg: ^Qwen4_Config, max_seq, rows: int) -> (s
 		qwen4_vk_qsa_list_words(max_seq, qwen4_state_compress_ratio(cfg))*rows
 }
 
+@(private)
+qwen4_vk_hybrid_qsa_decode_splits :: proc(attention_count: int) -> int {
+	return (attention_count+QWEN4_VK_HYBRID_QSA_SPLIT_SIZE-1)/QWEN4_VK_HYBRID_QSA_SPLIT_SIZE
+}
+
 // qwen4_vk_hybrid_record_qsa records one full-attention mixer at `pos`: the
-// Q/K/V and indexer projections, the packed Q|gate split and indexer-key
-// append as in-command-buffer copies, then the five batched QSA operations
-// and the output projection.
+// Q/K/V and indexer projections, the indexer-key append, QSA cache preparation,
+// sparse selection when needed, and attention followed by the output projection.
 @(private)
 qwen4_vk_hybrid_record_qsa :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -5818,25 +5829,34 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		eps         = cfg.rms_epsilon,
 		scale       = 1.0/math.sqrt_f32(f32(key_length)),
 	}
-	groups: [5][2]u32 = {
-		{u32(cfg.head_count+cfg.head_count_kv), 1},
-		{u32(idx_heads+new_pools), 1},
-		{u32(max(pool_total, 1)), 1},
-		{1, 1},
-		{u32(cfg.head_count), 1},
+	sparse := pos+1 > cpu.QWEN4_QSA_TOP_K
+	attention_count := pos+1
+	if sparse {
+		selected_pools := min(pool_total, cpu.QWEN4_QSA_POOL_TOP_K, cpu.QWEN4_QSA_TOP_K/kpool)
+		attention_count = selected_pools*kpool + (pos+1)%kpool
+	}
+	splits := qwen4_vk_hybrid_qsa_decode_splits(attention_count)
+	groups: [7][3]u32 = {
+		{u32(cfg.head_count+cfg.head_count_kv), 1, 1},
+		{u32(idx_heads+new_pools), 1, 1},
+		{sparse ? u32(pool_total) : 0, 1, 1},
+		{sparse ? 1 : 0, 1, 1},
+		{splits <= 1 ? u32(cfg.head_count) : 0, 1, 1},
+		{splits > 1 ? u32(cfg.head_count) : 0, 1, u32(splits)},
+		{splits > 1 ? u32(cfg.head_count) : 0, 1, 1},
 	}
 	pipeline := &executor.pipelines.qsa
-	for operation in 0 ..< 5 {
-		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
-		vk.cmd_bind_pipeline(command, pipeline)
-		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
-		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, groups[operation][0], groups[operation][1])
-		if operation < 4 {
-			vk.cmd_barrier_compute(command)
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
+	for grid, operation in groups {
+		if grid[0] == 0 {
+			continue
 		}
+		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, grid[0], grid[1], grid[2])
+		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_barrier_compute(command)
 	return qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.qsa_out_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
