@@ -4,7 +4,15 @@ layout(local_size_x = 1) in;
 
 layout(std430, binding = 0) readonly buffer Logits { float values[]; } logits;
 layout(std430, binding = 1) readonly buffer Resident { uint slots[]; } resident;
-layout(std430, binding = 2) writeonly buffer Entries { uvec4 values[]; } entries;
+struct Expert {
+	uint gate;
+	uint up;
+	uint down;
+	uint slot;
+	uint input_row;
+};
+
+layout(std430, binding = 2) writeonly buffer Entries { Expert values[]; } entries;
 layout(std430, binding = 3) writeonly buffer Weights { float values[]; } weights;
 layout(std430, binding = 4) writeonly buffer Shared_Gate { float value; } shared_gate;
 layout(std430, binding = 5) buffer Heat { uint counts[]; } heat;
@@ -55,7 +63,7 @@ void main() {
 		uint base = resident.slots[best] * 3u * params.matrix_stride;
 		for (uint matrix = 0u; matrix < 3u; ++matrix) {
 			entries.values[matrix * params.route_count + rank] =
-				uvec4(0u, 0u, base + matrix * params.matrix_stride, rank);
+				Expert(0u, 0u, base + matrix * params.matrix_stride, rank, 0u);
 		}
 	}
 	for (uint rank = 0u; rank < params.route_count; ++rank) {
