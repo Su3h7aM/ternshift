@@ -203,10 +203,6 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping Wave64 Q8_0 GEMM on subgroup size %d", ctx.caps.subgroup_size)
-		return
-	}
 	pipeline, ok := qwen4_pipeline_create(
 		t,
 		&ctx,
@@ -279,10 +275,6 @@ qwen4_gemm_q8_0_timestamp_benchmark :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping Wave64 Q8_0 GEMM benchmark on subgroup size %d", ctx.caps.subgroup_size)
-		return
-	}
 	fmt.printfln("Q8_0 GEMM benchmark device: %s", device_name(&ctx))
 	pipeline, ok := qwen4_pipeline_create(
 		t,

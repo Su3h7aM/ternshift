@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 
 // Multi-vector Q6_K GEMV for Wave64 GCN (Polaris10).
@@ -35,6 +41,9 @@
 // stream is read as 32-bit words and the 2-byte block misalignment is removed
 // with a per-lane funnel shift, exactly as in gemv_q6_k.comp.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer Weights {
 	uint words[];

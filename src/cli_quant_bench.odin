@@ -929,11 +929,12 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 	}
 	defer vk.vk_destroy(&ctx)
 
-	if ctx.caps.subgroup_size != QUANT_BENCH_GEMV_WORKGROUP {
-		fmt.eprintfln(
-			"quant-bench: the quant kernels need a Wave64 device, subgroup size is %d",
-			ctx.caps.subgroup_size,
-		)
+	if issue := vk.inference_device_issue(&ctx.caps); issue != "" {
+		fmt.eprintfln("quant-bench: %s: %s", vk.device_name(&ctx), issue)
+		return false
+	}
+	if !ctx.caps.timestamp_supported {
+		fmt.eprintfln("quant-bench: the compute queue does not support timestamps")
 		return false
 	}
 
@@ -991,13 +992,13 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 		dtype := quant_bench_format_dtype(format)
 
 		gemv_name := quant_bench_format_gemv_shader(format)
-		gemv_shader, gemv_load_err := vk.load_shader(gemv_name)
+		gemv_shader, gemv_load_err := vk.load_shader(gemv_name, ctx = &ctx)
 		if gemv_load_err != .None {
 			fmt.eprintfln("quant-bench: cannot load %s (run `mise run shaders` first)", gemv_name)
 			return false
 		}
 		defer vk.destroy_shader(&gemv_shader)
-		gemv_pipeline, gemv_pipeline_err := vk.create_compute_pipeline(&ctx, gemv_shader.words, 3, size_of(QB_Gemv_Params))
+		gemv_pipeline, gemv_pipeline_err := vk.create_compute_pipeline(&ctx, gemv_shader, 3, size_of(QB_Gemv_Params))
 		if gemv_pipeline_err != .None {
 			fmt.eprintfln(
 				"quant-bench: cannot build the %s GEMV pipeline: %s",
@@ -1024,13 +1025,13 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 		gemm_ready := false
 		if gemm_supported {
 			load_err: vk.Vk_Error
-			gemm_shader, load_err = vk.load_shader(gemm_name)
+			gemm_shader, load_err = vk.load_shader(gemm_name, ctx = &ctx)
 			if load_err != .None {
 				fmt.eprintfln("quant-bench: cannot load %s (run `mise run shaders` first)", gemm_name)
 				return false
 			}
 			pipeline_err: vk.Vk_Error
-			gemm_pipeline, pipeline_err = vk.create_compute_pipeline(&ctx, gemm_shader.words, 3, gemm_push_bytes)
+			gemm_pipeline, pipeline_err = vk.create_compute_pipeline(&ctx, gemm_shader, 3, gemm_push_bytes)
 			if pipeline_err != .None {
 				fmt.eprintfln(
 					"quant-bench: cannot build the %s GEMM pipeline: %s",

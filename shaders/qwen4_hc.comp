@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // Four-stream Hyper-Connections stages. Dispatch operation 0 (stream RMSNorm),
 // 1 (down/inject projection), 2 (up projection and stream mix), 3 (residual
@@ -13,6 +19,9 @@
 // token-major scaled and unscaled results to bindings 4 and 5 respectively.
 // Each token slice has streams * width floats.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) buffer Residual {
 	float values[];

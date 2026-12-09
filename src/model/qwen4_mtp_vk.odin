@@ -508,7 +508,7 @@ qwen4_mtp_vk_init :: proc(
 		}
 		built.ctx_owned = true
 	}
-	if built.ctx.caps.subgroup_size != 64 || built.ctx.caps.max_compute_workgroup_invocations < 1024 {
+	if vk.inference_device_issue(&built.ctx.caps) != "" {
 		return .Unsupported_Device
 	}
 	if !qwen4_mtp_vk_block_supported(&built.block, dims) || weights.output.dtype != .Q6_K ||
@@ -1234,12 +1234,12 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		if state.router_mode != .Q8_0_GPU && (pipes[index] == &state.pipes.gemv_q8 || pipes[index] == &state.pipes.route) {
 			continue
 		}
-		shader, load_err := vk.load_shader(name, state.allocator)
+		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
 		if load_err != .None {
 			state.vk_error = load_err
 			return .Vulkan
 		}
-		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader.words, bindings[index], push[index])
+		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, bindings[index], push[index])
 		vk.destroy_shader(&shader, state.allocator)
 		if pipe_err != .None {
 			state.vk_error = pipe_err

@@ -62,10 +62,6 @@ qwen4_hc_fused_modes_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		testing.expectf(t, false, "fused HC requires Wave64, got subgroup size %d", ctx.caps.subgroup_size)
-		return
-	}
 	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
 	if !ok {
 		return

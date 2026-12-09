@@ -208,10 +208,6 @@ qwen4_gemm_iq4_xs_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping Wave64 IQ4_XS GEMM on subgroup size %d", ctx.caps.subgroup_size)
-		return
-	}
 	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_gemm_iq4_xs.spv", 3, u32(size_of(Qwen4_GEMM_IQ4_XS_Params)))
 	if !ok {
 		return
@@ -264,10 +260,6 @@ qwen4_gemm_iq4_xs_timestamp_benchmark :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping Wave64 IQ4_XS GEMM benchmark on subgroup size %d", ctx.caps.subgroup_size)
-		return
-	}
 	fmt.printfln("IQ4_XS GEMM benchmark device: %s", device_name(&ctx))
 	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_gemm_iq4_xs.spv", 3, u32(size_of(Qwen4_GEMM_IQ4_XS_Params)))
 	if !ok {

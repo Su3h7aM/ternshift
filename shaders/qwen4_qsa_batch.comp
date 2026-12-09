@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // Batched extension of qwen4_qsa_attn.comp (verified M=1) to T = 1..512
 // tokens in parallel: gl_WorkGroupID.y is the local token index t and the
@@ -25,6 +31,9 @@
 // 4 causal online-softmax GQA over that list or the dense prefix;
 // 5 F16 decode attention partials; 6 merge the decode partials and gate.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) buffer Query {
 	float values[];
@@ -167,6 +176,7 @@ uint decode_partial_base(uint head, uint split) {
 
 float attention_sum(float value) {
 	float sum = subgroupAdd(value);
+#ifndef TERNSHIFT_PORTABLE
 	if (gl_NumSubgroups == 1u) {
 		return sum;
 	}
@@ -180,6 +190,9 @@ float attention_sum(float value) {
 	}
 	barrier();
 	return total;
+#else
+	return sum;
+#endif
 }
 
 uint pool_score_key(float score) {

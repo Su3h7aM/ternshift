@@ -2612,30 +2612,30 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 	defer vk.vk_destroy(&ctx)
 	props: vulkan.PhysicalDeviceProperties
 	vulkan.GetPhysicalDeviceProperties(ctx.physical_device, &props)
-	if ctx.caps.subgroup_size != 64 || props.limits.maxComputeWorkGroupInvocations < 128 {
-		fmt.printfln("skipping GDN decode parity test: requires Wave64 and >=128 invocations")
+	if props.limits.maxComputeWorkGroupInvocations < 128 {
+		fmt.printfln("skipping GDN decode parity test: requires >=128 invocations")
 		return
 	}
 
-	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv")
+	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv", ctx = &ctx)
 	if trunk_shader_err != .None {
 		fmt.printfln("skipping GDN decode parity test: %v", trunk_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&trunk_shader)
-	decode_shader, decode_shader_err := vk.load_shader("qwen4_gdn_decode.spv")
+	decode_shader, decode_shader_err := vk.load_shader("qwen4_gdn_decode.spv", ctx = &ctx)
 	if decode_shader_err != .None {
 		fmt.printfln("skipping GDN decode parity test: %v", decode_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&decode_shader)
 
-	trunk_pipe, trunk_pipe_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params)))
+	trunk_pipe, trunk_pipe_err := vk.create_compute_pipeline(&ctx, trunk_shader, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params)))
 	if !testing.expect_value(t, trunk_pipe_err, vk.Vk_Error.None) {
 		return
 	}
 	defer vk.destroy_compute_pipeline(&ctx, &trunk_pipe)
-	decode_pipe, decode_pipe_err := vk.create_compute_pipeline(&ctx, decode_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Decode_Params)))
+	decode_pipe, decode_pipe_err := vk.create_compute_pipeline(&ctx, decode_shader, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Decode_Params)))
 	if !testing.expect_value(t, decode_pipe_err, vk.Vk_Error.None) {
 		return
 	}
@@ -2852,30 +2852,26 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk.vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping GPU router parity test: requires Wave64")
-		return
-	}
 
-	gemv_shader, gemv_shader_err := vk.load_shader("qwen4_gemv_f32.spv")
+	gemv_shader, gemv_shader_err := vk.load_shader("qwen4_gemv_f32.spv", ctx = &ctx)
 	if gemv_shader_err != .None {
 		fmt.printfln("skipping GPU router parity test: %v", gemv_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&gemv_shader)
-	route_shader, route_shader_err := vk.load_shader("qwen4_moe_route.spv")
+	route_shader, route_shader_err := vk.load_shader("qwen4_moe_route.spv", ctx = &ctx)
 	if route_shader_err != .None {
 		fmt.printfln("skipping GPU router parity test: %v", route_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&route_shader)
 
-	gemv_pipe, gemv_pipe_err := vk.create_compute_pipeline(&ctx, gemv_shader.words, 3, u32(size_of(Qwen4_Vk_Hybrid_Gemv_Params)))
+	gemv_pipe, gemv_pipe_err := vk.create_compute_pipeline(&ctx, gemv_shader, 3, u32(size_of(Qwen4_Vk_Hybrid_Gemv_Params)))
 	if !testing.expect_value(t, gemv_pipe_err, vk.Vk_Error.None) {
 		return
 	}
 	defer vk.destroy_compute_pipeline(&ctx, &gemv_pipe)
-	route_pipe, route_pipe_err := vk.create_compute_pipeline(&ctx, route_shader.words, 3, u32(size_of(Qwen4_Vk_Hybrid_Route_Params)))
+	route_pipe, route_pipe_err := vk.create_compute_pipeline(&ctx, route_shader, 3, u32(size_of(Qwen4_Vk_Hybrid_Route_Params)))
 	if !testing.expect_value(t, route_pipe_err, vk.Vk_Error.None) {
 		return
 	}

@@ -42,20 +42,28 @@ description = "Compile and validate all compute shaders"
 run = '''set -eu
 found=0
 mkdir -p build/shaders
-# The subgroup arithmetic extension (GL_KHR_shader_subgroup_arithmetic, used by
-# the Wave64 GEMV kernels) needs a SPIR-V target that advertises subgroup
-# support, so compile for Vulkan 1.3 and validate against that same environment
-# instead of universal SPIR-V.
+compile_shader() {
+  shader="$1"
+  output="$2"
+  shift 2
+  glslc --target-env=vulkan1.2 -O "$@" "$shader" -o "$output"
+  spirv-val --target-env vulkan1.2 "$output"
+  if grep -q '^#ifndef TERNSHIFT_PORTABLE' "$shader"; then
+    for mode in portable subgroup; do
+      variant="${output%.spv}_$mode.spv"
+      feature=""
+      if [ "$mode" = subgroup ]; then feature="-DTERNSHIFT_NATIVE_SUBGROUP"; fi
+      glslc --target-env=vulkan1.2 -O -DTERNSHIFT_PORTABLE $feature "$@" "$shader" -o "$variant"
+      spirv-val --target-env vulkan1.2 "$variant"
+    done
+  fi
+}
 for shader in shaders/*.comp; do
   [ -f "$shader" ] || continue
   found=1
-  output="build/shaders/$(basename "${shader%.comp}").spv"
-  glslc --target-env=vulkan1.3 -O "$shader" -o "$output"
-  spirv-val --target-env vulkan1.3 "$output"
+  compile_shader "$shader" "build/shaders/$(basename "${shader%.comp}").spv"
   if [ "$shader" = "shaders/qwen4_moe_route.comp" ]; then
-    batch_router="build/shaders/qwen4_moe_route_batch.spv"
-    glslc --target-env=vulkan1.3 -O -DQWEN4_BATCH_ROUTER "$shader" -o "$batch_router"
-    spirv-val --target-env vulkan1.3 "$batch_router"
+    compile_shader "$shader" build/shaders/qwen4_moe_route_batch.spv -DQWEN4_BATCH_ROUTER
   fi
 done
 if [ "$found" -eq 0 ]; then

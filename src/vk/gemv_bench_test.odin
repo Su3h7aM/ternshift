@@ -68,14 +68,14 @@ create_gemv_pipeline :: proc(
 	ctx: ^Compute_Context,
 	shader_name: string,
 ) -> (pipeline: Compute_Pipeline, descriptor_set: vulkan.DescriptorSet) {
-	shader, shader_err := load_shader(shader_name)
+	shader, shader_err := load_shader(shader_name, ctx = ctx)
 	testing.expectf(t, shader_err == .None, "%s: %s", shader_name, vk_error_string(shader_err))
 	if shader_err != .None {
 		return {}, {}
 	}
 	defer destroy_shader(&shader)
 
-	created_pipeline, pipeline_err := create_compute_pipeline(ctx, shader.words, 3, size_of(Gemv_Params))
+	created_pipeline, pipeline_err := create_compute_pipeline(ctx, shader, 3, size_of(Gemv_Params))
 	testing.expectf(t, pipeline_err == .None, "%s pipeline: %s", shader_name, vk_error_string(pipeline_err))
 	if pipeline_err != .None {
 		return {}, {}
@@ -88,13 +88,6 @@ create_gemv_pipeline :: proc(
 		return {}, {}
 	}
 	return created_pipeline, set
-}
-
-gemv_rows_per_workgroup :: proc(ctx: ^Compute_Context) -> int {
-	if ctx.caps.subgroup_size == 0 || u32(GEMV_WORKGROUP_INVOCATIONS) % ctx.caps.subgroup_size != 0 {
-		return 0
-	}
-	return GEMV_WORKGROUP_INVOCATIONS / int(ctx.caps.subgroup_size)
 }
 
 // Picks how many lanes of a Wave64 workgroup share one row: the most lanes that
@@ -140,7 +133,6 @@ gemv_dispatch :: proc(
 	pipeline: ^Compute_Pipeline,
 	n, k, unit, rows_per_lane, output_offset: int,
 ) {
-	ensure(gemv_rows_per_workgroup(ctx) == 1, "GEMV workgroup must be exactly one wave")
 	params, groups := gemv_params(n, k, unit, rows_per_lane, output_offset)
 	cmd_push_constants(command, pipeline, &params, size_of(params))
 	cmd_dispatch(command, groups)
@@ -408,10 +400,6 @@ gemv_q4_q5_q6_k_match_cpu_references :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("GEMV correctness device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
-	if gemv_rows_per_workgroup(&ctx) == 0 {
-		return
-	}
 
 	q4_pipeline, q4_set := create_gemv_pipeline(t, &ctx, "gemv_q4_k.spv")
 	if q4_pipeline.pipeline == 0 {
@@ -602,10 +590,6 @@ gemv_q4_q5_q6_k_bandwidth :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("GEMV benchmark device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
-	if gemv_rows_per_workgroup(&ctx) == 0 {
-		return
-	}
 
 	for shape in gemv_benchmark_shapes {
 		gemv_bandwidth_all_formats(t, &ctx, shape)
@@ -622,10 +606,6 @@ gemv_q6_k_bandwidth_lm_head :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
-	if gemv_rows_per_workgroup(&ctx) == 0 {
-		return
-	}
 
 	q6_pipeline, q6_set := create_gemv_pipeline(t, &ctx, "gemv_q6_k.spv")
 	if q6_pipeline.pipeline == 0 {

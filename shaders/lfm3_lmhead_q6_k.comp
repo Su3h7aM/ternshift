@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 
 // Fused final RMSNorm + Q6_K LM head GEMV for Wave64 GCN (Polaris10).
@@ -30,6 +36,9 @@
 // output logits. Push constants: `rows`, `cols`, `eps`. `cols` must be a
 // multiple of 4 and at most 2048 (the LDS row width); the LFM3 head is 2048.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer Weights {
 	uint words[];

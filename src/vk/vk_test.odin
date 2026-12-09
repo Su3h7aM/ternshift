@@ -389,10 +389,6 @@ lfm3_argmax_ignores_nonfinite_logits :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping Wave64 argmax on subgroup size %d", ctx.caps.subgroup_size)
-		return
-	}
 
 	logits := [2][4]u32{
 		{0x7fc0_0000, 0x7f80_0000, 0xff80_0000, 0xbf80_0000},

@@ -28,14 +28,14 @@ create_shortlist_pipeline :: proc(
 	t: ^testing.T,
 	ctx: ^Compute_Context,
 ) -> (pipeline: Compute_Pipeline, descriptor_set: vulkan.DescriptorSet) {
-	shader, shader_err := load_shader(SHORTLIST_Q6_SHADER)
+	shader, shader_err := load_shader(SHORTLIST_Q6_SHADER, ctx = ctx)
 	testing.expectf(t, shader_err == .None, "%s: %s", SHORTLIST_Q6_SHADER, vk_error_string(shader_err))
 	if shader_err != .None {
 		return {}, {}
 	}
 	defer destroy_shader(&shader)
 
-	created_pipeline, pipeline_err := create_compute_pipeline(ctx, shader.words, 4, size_of(Shortlist_Params))
+	created_pipeline, pipeline_err := create_compute_pipeline(ctx, shader, 4, size_of(Shortlist_Params))
 	testing.expectf(t, pipeline_err == .None, "%s pipeline: %s", SHORTLIST_Q6_SHADER, vk_error_string(pipeline_err))
 	if pipeline_err != .None {
 		return {}, {}
@@ -166,10 +166,6 @@ qwen4_lmhead_shortlist_q6_k_matches_full_gemv :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("shortlist LM head device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
-	if gemv_rows_per_workgroup(&ctx) == 0 {
-		return
-	}
 
 	full_pipeline, full_set := create_gemv_pipeline(t, &ctx, "gemv_q6_k.spv")
 	if full_pipeline.pipeline == 0 {
@@ -376,10 +372,6 @@ qwen4_lmhead_shortlist_q6_k_bandwidth :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
-	if gemv_rows_per_workgroup(&ctx) == 0 {
-		return
-	}
 
 	full_pipeline, full_set := create_gemv_pipeline(t, &ctx, "gemv_q6_k.spv")
 	if full_pipeline.pipeline == 0 {

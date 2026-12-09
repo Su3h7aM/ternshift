@@ -11,4 +11,8 @@
 //
 // metrics.odin collects optional submission and dispatch timestamps, host
 // fence waits, and latency histograms through the existing command paths.
+//
+// Device capabilities come from Vulkan properties, features, queue families and
+// memory types. Model executors validate their minimum limits before allocating
+// buffers. Shader variants preserve the dispatch geometry selected by the caller.
 package vk

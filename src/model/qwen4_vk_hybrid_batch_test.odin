@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:testing"
 import "core:time"
 import gguf "../gguf"
@@ -1210,11 +1211,42 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 	testing.expectf(t, accounted < 4750.0, "accounted VRAM %.1f MiB exceeds 4750 MiB", accounted)
 }
 
-// A verify window runs through the token-parallel trunk by default. Every
-// position's logits and residual row must match feeding the
-// same tokens one at a time within 1e-5 (M=1 decode uses qwen4_gdn_decode.comp, M>1 the
-// trunk; FP32 reduction order differs by a few ULP), and a full-accept commit must leave sequential
-// state behind.
+@(private)
+qwen4_verify_expect_close :: proc(t: ^testing.T, got, reference: []f32, tokens, position: int, label: string) {
+	tolerance: f32 = 1.0e-5
+	if tokens > 1 && !QWEN4_VK_F32_KV {
+		scale: f32
+		for value in reference {
+			scale = max(scale, math.abs(value))
+		}
+		tolerance = max(tolerance, math.F16_EPSILON * scale)
+	}
+	difference := qwen4_vk_hybrid_batch_max_diff(got, reference)
+	testing.expectf(t, difference <= tolerance, "M=%d position %d %s differ from decode by %g (limit %g)",
+		tokens, position, label, difference, tolerance)
+}
+
+@(private)
+qwen4_verify_expect_logits :: proc(t: ^testing.T, got, reference: []f32, tokens, position: int) {
+	qwen4_verify_expect_close(t, got, reference, tokens, position, "logits")
+	testing.expect_value(t, qwen4_argmax(got), qwen4_argmax(reference))
+	got_values := [5]f32{-math.INF_F32, -math.INF_F32, -math.INF_F32, -math.INF_F32, -math.INF_F32}
+	reference_values := got_values
+	got_top, reference_top: [5]int
+	for value, index in got {
+		qwen4_insert_top(got_values[:], got_top[:], value, index)
+		qwen4_insert_top(reference_values[:], reference_top[:], reference[index], index)
+	}
+	slice.sort(got_top[:])
+	slice.sort(reference_top[:])
+	testing.expect_value(t, got_top, reference_top)
+}
+
+// Decode and batched GDN reduce in different FP32 orders. Small input changes
+// can round to adjacent values in the packed FP16 KV cache, so multi-token
+// comparisons allow one binary16 epsilon at the reference row's scale and
+// require the same argmax and top-five set. QWEN4_VK_F32_KV restores the 1e-5
+// tolerance for every row without the cache rounding step.
 @(test)
 test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
@@ -1278,14 +1310,9 @@ test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^te
 		for index in 0 ..< verify_count {
 			row := batch_logits[index*vocab:][:vocab]
 			testing.expect_value(t, short_result.tokens[index], i32(qwen4_batch_argmax(row)))
-			logits_diff := qwen4_vk_hybrid_batch_max_diff(
-				row, seq_logits[index*vocab:][:vocab],
-			)
-			res_diff := qwen4_vk_hybrid_batch_max_diff(
-				batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden],
-			)
-			testing.expectf(t, logits_diff <= 1.0e-5, "M=%d position %d logits differ from decode by %g", verify_count, index, logits_diff)
-			testing.expectf(t, res_diff <= 1.0e-5, "M=%d position %d residual differs from decode by %g", verify_count, index, res_diff)
+			qwen4_verify_expect_logits(t, row, seq_logits[index*vocab:][:vocab], verify_count, index)
+			qwen4_verify_expect_close(t,
+				batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden], verify_count, index, "residual")
 		}
 	}
 	qwen4_state_reset(&fx.state)
@@ -1296,14 +1323,9 @@ test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^te
 		return
 	}
 	for index in 0 ..< len(tokens) {
-		logits_diff := qwen4_vk_hybrid_batch_max_diff(
-			batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab],
-		)
-		res_diff := qwen4_vk_hybrid_batch_max_diff(
-			batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden],
-		)
-		testing.expectf(t, logits_diff <= 1.0e-5, "position %d logits differ from decode by %g", index, logits_diff)
-		testing.expectf(t, res_diff <= 1.0e-5, "position %d residual differs from decode by %g", index, res_diff)
+		qwen4_verify_expect_logits(t, batch_logits[index*vocab:][:vocab], seq_logits[index*vocab:][:vocab], len(tokens), index)
+		qwen4_verify_expect_close(t,
+			batch_res[index*hidden:][:hidden], seq_res[index*hidden:][:hidden], len(tokens), index, "residual")
 	}
 	// A full-accept commit keeps the verified state as-is, so the next token's
 	// logits must stay within the same tolerance as the verified rows.
@@ -1318,8 +1340,7 @@ test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^te
 	if !testing.expectf(t, got_err == .None, "next: %s", qwen4_vk_hybrid_error_string(got_err)) {
 		return
 	}
-	next_diff := qwen4_vk_hybrid_batch_max_diff(got_next, next_logits)
-	testing.expectf(t, next_diff <= 1.0e-5, "post-commit next-token logits differ from decode by %g", next_diff)
+	qwen4_verify_expect_logits(t, got_next, next_logits, len(tokens), len(tokens))
 }
 
 // test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache checks that
@@ -1569,7 +1590,7 @@ test_qwen4_vk_hybrid_batch_qsa_interleaved_and_idx_copy :: proc(t: ^testing.T) {
 	for op in u32(0) ..< 5 {
 		flags := qwen4_vk_hybrid_batch_qsa_operation_flags(op)
 		testing.expect_value(t, flags & 0x3fffffff, op)
-		testing.expect(t, (flags & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG) != 0, "f16 KV flag must be set")
+		testing.expect_value(t, (flags & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG) != 0, !QWEN4_VK_F32_KV)
 		testing.expect(t, (flags & QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG) != 0, "interleaved Q|gate flag must be set")
 	}
 	stride := u64(1 << 20)
@@ -1604,28 +1625,24 @@ test_qwen4_vk_hybrid_gdn_prefill_parity :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk.vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping GDN prefill parity test: requires Wave64")
-		return
-	}
-	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv")
+	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv", ctx = &ctx)
 	if trunk_shader_err != .None {
 		fmt.printfln("skipping GDN prefill parity test: %v", trunk_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&trunk_shader)
-	prefill_shader, prefill_shader_err := vk.load_shader("qwen4_gdn_prefill.spv")
+	prefill_shader, prefill_shader_err := vk.load_shader("qwen4_gdn_prefill.spv", ctx = &ctx)
 	if prefill_shader_err != .None {
 		fmt.printfln("skipping GDN prefill parity test: %v", prefill_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&prefill_shader)
-	trunk_pipe, trunk_err := vk.create_compute_pipeline(&ctx, trunk_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params)))
+	trunk_pipe, trunk_err := vk.create_compute_pipeline(&ctx, trunk_shader, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params)))
 	if !testing.expect_value(t, trunk_err, vk.Vk_Error.None) {
 		return
 	}
 	defer vk.destroy_compute_pipeline(&ctx, &trunk_pipe)
-	prefill_pipe, prefill_err := vk.create_compute_pipeline(&ctx, prefill_shader.words, 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)))
+	prefill_pipe, prefill_err := vk.create_compute_pipeline(&ctx, prefill_shader, 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)))
 	if !testing.expect_value(t, prefill_err, vk.Vk_Error.None) {
 		return
 	}

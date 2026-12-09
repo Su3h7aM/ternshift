@@ -1,7 +1,13 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // Dedicated M=1 Qwen4 Gated DeltaNet decode shader.
 //
@@ -25,6 +31,9 @@
 //     Applies per-head RMSNorm, `norm_weight`, and `sigmoid(Z)` in place on
 //     `output_data`.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 const uint HEAD_DIM = 128u;
 const uint COLS_PER_WG = 32u;

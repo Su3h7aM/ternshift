@@ -72,6 +72,7 @@ package model
 // Dependencies: `../vk` for the device objects and `../tensor` for the dtype set.
 // This is the only file in the package that talks to Vulkan.
 
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:slice"
@@ -91,9 +92,6 @@ LFM3_VK_GEMM_ROWS :: 128
 
 // LFM3_VK_GEMV_ROWS_PER_LANE matches ROWS_PER_LANE in shaders/gemv_q{4,5,6}_k.comp.
 LFM3_VK_GEMV_ROWS_PER_LANE :: 4
-
-// Largest compute workgroup any LFM3 shader declares (local_size_x = 512).
-LFM3_VK_MIN_WORKGROUP_INVOCATIONS :: 512
 
 // LFM3_VK_GEMV_FUSED_ROWS_PER_LANE matches ROWS_PER_LANE in
 // shaders/lfm3_fused_gate_up_swiglu_q4_k.comp, which streams two matrices per
@@ -217,7 +215,7 @@ lfm3_vk_error_string :: proc(err: LFM3_Vk_Error) -> string {
 	case .Device_Unavailable:
 		return "no usable Vulkan compute device"
 	case .Unsupported_Device:
-		return "device does not support the required Wave64 compute shape"
+		return "device does not meet the Vulkan inference limits"
 	case .Weights_Load:
 		return "could not load LFM3 weights"
 	case .Shader_Missing:
@@ -965,17 +963,14 @@ lfm3_vk_init :: proc(
 	}); vk_err != .None {
 		return .Device_Unavailable
 	}
-	// The GEMV kernels are Wave64 kernels: every lane of one workgroup must be in
-	// the same subgroup, and the dispatch planner assumes 64 invocations.
-	if ex.ctx.caps.subgroup_size != 64 || ex.ctx.caps.max_compute_workgroup_invocations < LFM3_VK_MIN_WORKGROUP_INVOCATIONS {
+	if issue := vk.inference_device_issue(&ex.ctx.caps); issue != "" {
+		fmt.eprintfln("ternshift: %s: %s", vk.device_name(&ex.ctx), issue)
 		vk.vk_destroy(&ex.ctx)
 		ex.ctx = {}
 		return .Unsupported_Device
 	}
 
-	properties: vulkan.PhysicalDeviceProperties
-	vulkan.GetPhysicalDeviceProperties(ex.ctx.physical_device, &properties)
-	ex.binding_alignment = max(u64(properties.limits.minStorageBufferOffsetAlignment), 16)
+	ex.binding_alignment = max(ex.ctx.caps.min_storage_buffer_offset_alignment, 16)
 
 	ex.max_batch = options.max_batch > 0 ? options.max_batch : LFM3_VK_MAX_BATCH
 	ex.max_batch = max(ex.max_batch, LFM3_VK_GEMM_TILE)
@@ -1102,12 +1097,12 @@ lfm3_vk_load_pipeline :: proc(
 	push_size: u32,
 	out: ^vk.Compute_Pipeline,
 ) -> LFM3_Vk_Error {
-	shader, shader_err := vk.load_shader(name, ex.allocator)
+	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx)
 	if shader_err != .None {
 		return .Shader_Missing
 	}
 	defer vk.destroy_shader(&shader, ex.allocator)
-	pipeline, pipeline_err := vk.create_compute_pipeline(&ex.ctx, shader.words, bindings, push_size)
+	pipeline, pipeline_err := vk.create_compute_pipeline(&ex.ctx, shader, bindings, push_size)
 	if pipeline_err != .None {
 		return .Pipeline_Failed
 	}
@@ -1469,6 +1464,14 @@ lfm3_vk_upload_weights :: proc(
 		}
 	}
 	ex.weight_bytes = cursor
+	max_tensor_bytes: u64
+	for slot in slots {
+		max_tensor_bytes = max(max_tensor_bytes, u64(len(slot.data)))
+	}
+	if issue := vk.inference_device_issue(&ex.ctx.caps, max_tensor_bytes); issue != "" {
+		fmt.eprintfln("ternshift: %s: %s", vk.device_name(&ex.ctx), issue)
+		return .Unsupported_Device
+	}
 
 	weight_buffer, buffer_err := vk.create_buffer(&ex.ctx, ex.weight_bytes, .Device_Local)
 	if buffer_err != .None {

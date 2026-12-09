@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // LFM3 grouped-query attention, eight waves per active workgroup,
 // online-softmax decode: no score buffer, no second pass.
@@ -35,9 +41,14 @@
 // [first_key, pos). The first query head of each KV group also stores the
 // roped K row and the raw V row at `pos`, for later tokens.
 
+#ifdef TERNSHIFT_PORTABLE
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include "workgroup_subgroups.glsl"
+#define MAX_WAVES 1
+#else
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
-
 #define MAX_WAVES 8
+#endif
 
 layout(binding = 0) readonly buffer Q {
 	float q[];
@@ -150,10 +161,17 @@ float round_kv(float value) {
 // `write_kv`, stores the roped key and the raw value row at `pos`. Must be
 // called by the whole workgroup (it ends in barrier()).
 void prep_rows(uint token, uint head, uint kv_head, bool pair, uint pos, bool write_kv) {
-	const uint wave = gl_SubgroupID;
 	const uint lane = gl_SubgroupInvocationID;
 	const uint hd = params.head_dim;
+#ifdef TERNSHIFT_PORTABLE
+	for (uint wave = 0u; wave < 3u; ++wave) {
+		if (wave == 1u && !pair) {
+			continue;
+		}
+#else
+	const uint wave = gl_SubgroupID;
 	if (wave < 3u && (wave != 1u || pair)) {
+#endif
 		const bool is_k = wave == 2u;
 		const uint src = is_k ? kv_head * hd : (token * params.n_head + head + wave) * hd;
 		float x0 = 0.0;
@@ -220,9 +238,11 @@ void store_slice(uint slot, vec2 stats, vec2 acc) {
 }
 
 void finish_head(uint slot, uint token, uint head, uint query_base) {
+#ifndef TERNSHIFT_PORTABLE
 	if (gl_SubgroupID != slot) {
 		return;
 	}
+#endif
 	const uint lane = gl_SubgroupInvocationID;
 	const bool has_dim0 = lane < params.head_dim;
 	const bool has_dim1 = lane + 64u < params.head_dim;
