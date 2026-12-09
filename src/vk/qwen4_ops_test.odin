@@ -1277,6 +1277,10 @@ qwen4_moe_route_matches_cpu_exact_ids_and_weights :: proc(t: ^testing.T) {
 	for &value, i in logits {
 		value = f32(i) * 0.01
 	}
+	tied_experts := [?]int{1, 63, 64, 255}
+	for expert in tied_experts {
+		logits[expert] = 3
+	}
 	selected_expected := make([]int, top_k)
 	defer delete(selected_expected)
 	weights_expected := make([]f32, top_k)

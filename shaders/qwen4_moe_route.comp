@@ -47,39 +47,46 @@ void main() {
 #define TOP_INDEX(slot) (slot)
 #endif
 	float local_max = -3.402823466e+38;
-	for (uint expert = lane; expert < params.experts; expert += 64u) {
+	for (uint expert = lane; expert < params.experts; expert += gl_SubgroupSize) {
 		local_max = max(local_max, logits.values[LOGIT_INDEX(expert)]);
 	}
 	float max_logit = subgroupMax(local_max);
 
 	float local_sum = 0.0;
-	for (uint expert = lane; expert < params.experts; expert += 64u) {
+	for (uint expert = lane; expert < params.experts; expert += gl_SubgroupSize) {
 		float value = exp(logits.values[LOGIT_INDEX(expert)] - max_logit);
 		probabilities[expert] = value;
 		local_sum += value;
 	}
 	float total = subgroupAdd(local_sum);
-	for (uint expert = lane; expert < params.experts; expert += 64u) {
+	for (uint expert = lane; expert < params.experts; expert += gl_SubgroupSize) {
 		probabilities[expert] /= total;
 	}
-	barrier();
 
-	if (lane == 0u) {
-		float selected_sum = 0.0;
-		for (uint slot = 0u; slot < params.top_k; ++slot) {
-			uint best_index = 0u;
-			float best_probability = -1.0;
-			for (uint expert = 0u; expert < params.experts; ++expert) {
-				if (probabilities[expert] > best_probability) {
-					best_probability = probabilities[expert];
-					best_index = expert;
-				}
+	const uint no_expert = 0xffffffffu;
+	float selected_sum = 0.0;
+	for (uint slot = 0u; slot < params.top_k; ++slot) {
+		uint local_index = no_expert;
+		float local_best = -1.0;
+		for (uint expert = lane; expert < params.experts; expert += gl_SubgroupSize) {
+			if (probabilities[expert] > local_best) {
+				local_best = probabilities[expert];
+				local_index = expert;
 			}
+		}
+		float best_probability = subgroupMax(local_best);
+		uint winner = subgroupMin(local_best == best_probability ? local_index : no_expert);
+		uint best_index = winner == no_expert ? 0u : winner;
+		if (best_index % gl_SubgroupSize == lane) {
+			probabilities[best_index] = -1.0;
+		}
+		if (lane == 0u) {
 			top_ids.values[TOP_INDEX(slot)] = best_index;
 			top_weights.values[TOP_INDEX(slot)] = best_probability;
 			selected_sum += best_probability;
-			probabilities[best_index] = -1.0;
 		}
+	}
+	if (lane == 0u) {
 		float denominator = max(selected_sum, params.renorm_floor);
 		for (uint slot = 0u; slot < params.top_k; ++slot) {
 			top_weights.values[TOP_INDEX(slot)] /= denominator;

@@ -6,6 +6,21 @@ import "core:testing"
 import vk "./vk"
 
 @(test)
+test_metrics_shader_capture_starts_with_empty_map :: proc(t: ^testing.T) {
+	engine: Qwen4_Vk_Engine
+	session := Session{engine = &engine}
+	capture: Run_Metrics
+	metrics_attach(&capture, &session, {enabled = true, profile_shaders = true})
+	defer vk.metrics_destroy(capture.ctx, &capture.vulkan)
+
+	testing.expect_value(t, len(capture.vulkan.shaders), 0)
+	_ = metrics_step_begin(&session, .Prefill)
+	testing.expect(t, !capture.vulkan.profile_shaders)
+	_ = metrics_step_begin(&session, .Decode)
+	testing.expect(t, capture.vulkan.profile_shaders)
+}
+
+@(test)
 test_metrics_shader_summary_uses_decode_tokens_and_read_coverage :: proc(t: ^testing.T) {
 	shaders := make(map[string]vk.Shader_Timing)
 	defer delete(shaders)
