@@ -159,6 +159,7 @@ test_qwen4_router_cpu_odd_shapes_and_invalid :: proc(t: ^testing.T) {
 		{5, 7, 1, 1},
 		{4, 9, 7, 2},
 		{2, 2048, 256, 8},
+		{1, 2601, 27, 8},
 	}
 
 	pool: tensor.Thread_Pool
@@ -166,8 +167,10 @@ test_qwen4_router_cpu_odd_shapes_and_invalid :: proc(t: ^testing.T) {
 	defer tensor.thread_pool_destroy(&pool)
 
 	for c in cases {
-		gate_w := make([]f32, c.experts * c.dim)
-		x_batch := make([]f32, c.tokens * c.dim)
+		gate_storage := make([]f32, 1 + c.experts * c.dim)
+		x_storage := make([]f32, 1 + c.tokens * c.dim)
+		gate_w := gate_storage[1:]
+		x_batch := x_storage[1:]
 		qwen4_router_cpu_test_fill(gate_w, 3)
 		qwen4_router_cpu_test_fill(x_batch, 4)
 		want_ids, want_weights := qwen4_router_cpu_test_reference(gate_w, x_batch, c.tokens, c.dim, c.experts, c.top_k)
@@ -208,8 +211,8 @@ test_qwen4_router_cpu_odd_shapes_and_invalid :: proc(t: ^testing.T) {
 		delete(logits)
 		delete(want_ids)
 		delete(want_weights)
-		delete(gate_w)
-		delete(x_batch)
+		delete(gate_storage)
+		delete(x_storage)
 	}
 
 	// Invalid geometry and short buffers are rejected, never written through.
