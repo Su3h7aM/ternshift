@@ -20,8 +20,8 @@ DESCRIPTOR_POOL_STORAGE_BUFFERS :: 1024
 // Uniform-buffer descriptors the shared pool can hold at once.
 DESCRIPTOR_POOL_UNIFORM_BUFFERS :: 128
 
-// Upper bound on a single queue submission before we declare the GPU hung.
-SUBMIT_TIMEOUT_NS :: u64(10) * 1_000_000_000
+SUBMIT_TIMEOUT_NS :: u64(4) * 1_000_000_000
+BALANCED_SUBMIT_TIMEOUT_NS :: SUBMIT_TIMEOUT_NS / 2
 
 // Capabilities the scheduler needs to know about, gathered once at init.
 Device_Caps :: struct {
@@ -97,6 +97,8 @@ Compute_Context :: struct {
 	caps:                        Device_Caps,
 	last_result:                 vulkan.Result,
 	device_lost:                 bool,
+	low_priority:                bool,
+	on_submit_timeout:           proc(timeout_ns: u64) -> !,
 	pipeline_cache:              vulkan.PipelineCache,
 	pipeline_cache_hash:         u64,
 	pipeline_cache_size:         int,
@@ -112,6 +114,7 @@ Init_Options :: struct {
 	// VK_KHR_global_priority or VK_EXT_global_priority. When the driver cannot
 	// honor it, device creation retries without the request and stays silent.
 	low_priority: bool,
+	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
 // Creates a headless Vulkan compute context on the best discrete GPU available
@@ -129,6 +132,8 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	if ctx.instance != nil {
 		return .None
 	}
+	ctx.low_priority = options.low_priority
+	ctx.on_submit_timeout = options.on_submit_timeout
 
 	library, loaded := dynlib.load_library(vulkan_library_name())
 	if !loaded {

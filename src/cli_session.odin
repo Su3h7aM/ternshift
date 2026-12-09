@@ -413,6 +413,7 @@ open_vk_engine :: proc(
 			profile      = profile,
 			low_priority = low_priority,
 			score_batch  = score_batch,
+			on_submit_timeout = fail_gpu_watchdog,
 		},
 	)
 	if err != .None {
@@ -564,6 +565,7 @@ open_qwen4_vk_engine :: proc(
 	engine.profile_path = prof_path
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
 	options.max_seq = state.max_seq
+	options.on_submit_timeout = fail_gpu_watchdog
 	options.residency_profile = prof_loaded ? &engine.profile : nil
 	options.profile_path = prof_path
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
@@ -667,10 +669,8 @@ session_profile_name :: proc(session: ^Session) -> string {
 	return "balanced"
 }
 
-// session_prefill_chunk is the deepest prompt batch one submission may carry.
-// The CPU runs the full PREFILL_CHUNK; a balanced Vulkan run slices it so a
-// non-preemptible dispatch keeps the GPU free for the compositor. Performance
-// submits the full batch, which is what benchmarks measure.
+// session_prefill_chunk is the caller's batch size. Vulkan executors may split
+// the batch further according to the model work and device grid limits.
 session_prefill_chunk :: proc(session: ^Session) -> int {
 	if session_on_gpu(session) && session.gpu_submit_tokens > 0 {
 		return min(session.gpu_submit_tokens, PREFILL_CHUNK)
@@ -1058,6 +1058,11 @@ qwen4_vk_check :: proc(err: model.Qwen4_Vk_Hybrid_Error, stage: string) {
 	if err != .None {
 		fail(fmt.tprintf("Qwen4 %s failed: %s", stage, model.qwen4_vk_hybrid_error_string(err)))
 	}
+}
+
+@(private)
+fail_gpu_watchdog :: proc(timeout_ns: u64) -> ! {
+	fail(fmt.tprintf("Vulkan submission did not signal its fence within %.1f seconds. Exiting with GPU work pending.", f64(timeout_ns) / 1e9))
 }
 
 // vk_check turns a Vulkan executor failure into a CLI failure with the stage that

@@ -3412,6 +3412,30 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	return .None
 }
 
+@(private)
+qwen4_vk_hybrid_prefill_rows :: proc(
+	ctx: ^vk.Compute_Context,
+	cfg: ^Qwen4_Config,
+	requested, pos: int,
+	score_rows: bool,
+) -> int {
+	row_limit := ctx.low_priority ? min(requested, BALANCED_GPU_SUBMIT_TOKENS) : requested
+	visible := pos + row_limit
+	pools := u64(qwen4_state_pool_count(cfg, visible))
+	width := u64(cfg.embedding_length)
+	qkv_width := 2 * u64(cfg.head_count * cfg.ssm_state_size + cfg.ssm_inner_size)
+	gdn := u64(cfg.ssm_time_step_rank) * u64(cfg.ssm_state_size) * u64(cfg.ssm_state_size) * 3
+	index := pools * (u64(cfg.indexer_head_count * cfg.indexer_key_length) + 32)
+	attention := u64(min(visible, cpu.QWEN4_QSA_TOP_K + max(0, qwen4_state_compress_ratio(cfg)-1))) *
+		u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length)
+	experts := width * u64(cfg.expert_used_count) * u64(cfg.expert_ff_len) * 3
+	work := max(width * qkv_width, gdn, index + attention, experts)
+	if score_rows {
+		work = max(work, width * u64(cfg.vocab_size))
+	}
+	return vk.prefill_rows(ctx, row_limit, work)
+}
+
 // qwen4_vk_hybrid_forward_batch feeds `tokens` through the hybrid executor
 // starting at `start_pos`, in prefill chunks of
 // `QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS`, and returns the last token's logits
@@ -3481,8 +3505,11 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}
-	for offset := 0; offset < len(tokens); offset += chunk_tokens {
-		count := min(chunk_tokens, len(tokens)-offset)
+	for offset := 0; offset < len(tokens); {
+		count := qwen4_vk_hybrid_prefill_rows(
+			&executor.ctx, &weights.cfg, min(chunk_tokens, len(tokens)-offset), start_pos+offset,
+			all_logits != nil,
+		)
 		last := offset+count == len(tokens)
 		chunk_logits: []f32
 		if all_logits != nil {
@@ -3496,6 +3523,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		); chunk_err != .None {
 			return nil, chunk_err
 		}
+		offset += count
 	}
 	if !compute_logits {
 		if all_logits != nil {

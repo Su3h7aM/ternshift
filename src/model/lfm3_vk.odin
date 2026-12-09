@@ -168,6 +168,9 @@ LFM3_VK_ARGMAX_PER_THREAD :: 4
 // query head.
 LFM3_VK_ATTN_PREFILL_TILE :: 32
 
+@(private)
+LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: 128
+
 // LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM is the widest head the tiled prefill kernel
 // handles: its Q tile is staged as head_dim / 4 vec4s per row against
 // MAX_DIM_VEC 32, and its V row is 64 vec2 slots.
@@ -306,6 +309,7 @@ LFM3_Vk_Options :: struct {
 	profile:      bool,
 	low_priority: bool,
 	score_batch:  int,
+	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
 // Arena_Space names the device buffer a tensor lives in.
@@ -552,6 +556,7 @@ LFM3_Vk_Executor :: struct {
 	recorded_logits: bool,
 	recorded_argmax: bool,
 	recording_slot:  int,
+	submission_failed: bool,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -954,7 +959,10 @@ lfm3_vk_init :: proc(
 	ensure(weights != nil, "weights must not be nil")
 	ex.allocator = allocator
 
-	if vk_err := vk.vk_init_with_options(&ex.ctx, {low_priority = options.low_priority}); vk_err != .None {
+	if vk_err := vk.vk_init_with_options(&ex.ctx, {
+		low_priority = options.low_priority,
+		on_submit_timeout = options.on_submit_timeout,
+	}); vk_err != .None {
 		return .Device_Unavailable
 	}
 	// The GEMV kernels are Wave64 kernels: every lane of one workgroup must be in
@@ -1006,6 +1014,11 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		return
 	}
 	if ex.ctx.device != nil {
+		if ex.submission_failed {
+			if err := vk.wait_device_idle(&ex.ctx); err != .None && err != .Device_Lost {
+				return
+			}
+		}
 		if ex.profile.queries.pool != 0 {
 			vk.destroy_timestamp_queries(&ex.ctx, &ex.profile.queries)
 		}
@@ -2276,6 +2289,9 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 // cache and ShortConv history.
 @(private)
 lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Command, err: LFM3_Vk_Error) {
+	if ex.submission_failed {
+		return {}, .Submit_Failed
+	}
 	use_slot := slot >= 0 ? slot : ex.active_slot
 	if ex.recording_slot == use_slot {
 		vulkan.EndCommandBuffer(ex.command_buffers[use_slot])
@@ -2325,12 +2341,11 @@ lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error 
 // lfm3_vk_wait blocks until a submission slot's fence signals.
 @(private)
 lfm3_vk_wait :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
-	result := vulkan.WaitForFences(ex.ctx.device, 1, &ex.fences[slot], true, vk.SUBMIT_TIMEOUT_NS)
-	ex.ctx.last_result = result
-	if result != .SUCCESS {
+	if err := vk.wait_for_submission(&ex.ctx, &ex.fences[slot]); err != .None {
+		ex.submission_failed = true
 		return .Submit_Failed
 	}
-	result = vulkan.ResetFences(ex.ctx.device, 1, &ex.fences[slot])
+	result := vulkan.ResetFences(ex.ctx.device, 1, &ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
@@ -3003,6 +3018,9 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if ex == nil || !ex.kernels_ready {
 		return .Invalid_Argument
 	}
+	if ex.submission_failed {
+		return .Submit_Failed
+	}
 	ex.recorded_slot = -1
 	ex.recorded_pos = 0
 	if ex.state_bytes == 0 {
@@ -3015,22 +3033,41 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	return .None
 }
 
-// lfm3_vk_prepare validates a forward request and copies the token ids into the
-// mapped id buffer. Returns the number of tokens to run.
 @(private)
-lfm3_vk_prepare :: proc(ex: ^LFM3_Vk_Executor, tokens: []u32, pos: int) -> LFM3_Vk_Error {
-	if ex == nil || !ex.kernels_ready {
+lfm3_vk_validate_forward :: proc(ex: ^LFM3_Vk_Executor, token_count, pos: int) -> LFM3_Vk_Error {
+	if ex == nil || !ex.kernels_ready || token_count <= 0 {
 		return .Invalid_Argument
 	}
-	if len(tokens) == 0 {
-		return .Invalid_Argument
+	if ex.submission_failed {
+		return .Submit_Failed
 	}
-	if len(tokens) > ex.max_batch {
+	if token_count > ex.max_batch {
 		return .Batch_Too_Large
 	}
-	if pos < 0 || pos + len(tokens) > ex.max_seq {
+	if pos < 0 || pos > ex.max_seq - token_count {
 		return .Sequence_Too_Long
 	}
+	return .None
+}
+
+@(private)
+lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
+	cfg := &ex.cfg
+	request := min(requested, ex.ctx.low_priority ? BALANCED_GPU_SUBMIT_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
+	visible := u64(pos + request)
+	width := u64(cfg.embedding_length)
+	projection := width * max(u64(cfg.feed_forward_length), 3 * width)
+	attention := u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length) * visible
+	work := max(projection, attention)
+	if score_rows {
+		work = max(work, width * u64(cfg.vocab_size))
+	}
+	return vk.prefill_rows(&ex.ctx, request, work)
+}
+
+@(private)
+lfm3_vk_prepare :: proc(ex: ^LFM3_Vk_Executor, tokens: []u32, pos: int) -> LFM3_Vk_Error {
+	lfm3_vk_validate_forward(ex, len(tokens), pos) or_return
 	// The token id buffer is host visible and permanently mapped, so a decode
 	// step only memcpys the ids: no transfer, no descriptor write.
 	if ex.token_buffer.mapped == nil {
@@ -3132,14 +3169,22 @@ lfm3_vk_forward_batch :: proc(
 	logits: []f32,
 	err: LFM3_Vk_Error,
 ) {
-	if prepare_err := lfm3_vk_prepare(ex, tokens, pos); prepare_err != .None {
-		return nil, prepare_err
+	if err = lfm3_vk_validate_forward(ex, len(tokens), pos); err != .None {
+		return nil, err
 	}
-	if compute_last_logits {
-		lfm3_vk_bind_final_row(ex, len(tokens) - 1)
-	}
-	if run_err := lfm3_vk_run_step(ex, len(tokens), pos, compute_last_logits, false); run_err != .None {
-		return nil, run_err
+	for offset := 0; offset < len(tokens); {
+		count := lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, false)
+		if err = lfm3_vk_prepare(ex, tokens[offset:offset + count], pos + offset); err != .None {
+			return nil, err
+		}
+		offset += count
+		last_logits := compute_last_logits && offset == len(tokens)
+		if last_logits {
+			lfm3_vk_bind_final_row(ex, count - 1)
+		}
+		if err = lfm3_vk_run_step(ex, count, pos + offset - count, last_logits, false); err != .None {
+			return nil, err
+		}
 	}
 	if !compute_last_logits {
 		return nil, .None
@@ -3181,13 +3226,15 @@ lfm3_vk_forward_batch_logits :: proc(
 	if len(out) < rows || ex.score_staging.mapped == nil {
 		return .Invalid_Argument
 	}
-	if prepare_err := lfm3_vk_prepare(ex, tokens, pos); prepare_err != .None {
-		return prepare_err
+	lfm3_vk_validate_forward(ex, len(tokens), pos) or_return
+	vocab := ex.cfg.vocab_size
+	for offset := 0; offset < len(tokens); {
+		count := lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, true)
+		lfm3_vk_prepare(ex, tokens[offset:offset + count], pos + offset) or_return
+		lfm3_vk_run_step(ex, count, pos + offset, false, false, count) or_return
+		mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))
+		offset += count
 	}
-	if run_err := lfm3_vk_run_step(ex, len(tokens), pos, false, false, len(tokens)); run_err != .None {
-		return run_err
-	}
-	mem.copy(raw_data(out), ex.score_staging.mapped, rows * size_of(f32))
 	return .None
 }
 
