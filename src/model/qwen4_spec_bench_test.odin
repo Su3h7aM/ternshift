@@ -321,17 +321,40 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			prompt_hidden := slice.clone(state.res_hc)
 			defer delete(prompt_hidden)
 			reference, got: [DECODE]i32
-			for &next, index in reference {
-				input := seed if index == 0 else reference[index-1]
-				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
-					&weights, &state, &scratch, &pool, &executor, input, context_size + index,
-				)
-				if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+			rate, plain_hit_pct: f64
+			for rep in 0 ..< 2 {
+				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
 					return
 				}
-				next = decoded
+				copy(state.res_hc, prompt_hidden)
+				token := seed
+				executor.profile = {}
+				executor.counters = {}
+				plain_hits_before := executor.residency.expert_hits
+				plain_misses_before := executor.residency.expert_misses
+				plain_start := time.tick_now()
+				for &next, index in reference {
+					decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
+						&weights, &state, &scratch, &pool, &executor, token, context_size + index,
+					)
+					if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+						return
+					}
+					next = decoded
+					token = decoded
+				}
+				rate = f64(DECODE)/time.duration_seconds(time.tick_since(plain_start))
+				plain_hit_pct = qwen4_spec_bench_resident_pct(&executor.residency, plain_hits_before, plain_misses_before)
+				if rep == 0 {
+					qwen4_vk_hybrid_set_freeze_promotions(&executor, freeze)
+					fmt.printf("[qwen4-spec] %s %d warmed placement %016x\n", prompt_case.name, context_size,
+						hash.fnv64a(slice.to_bytes(executor.residency.slab_for_expert)))
+				}
 			}
-			qwen4_vk_hybrid_set_freeze_promotions(&executor, freeze)
+			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
+			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x, resident hits %.1f%%\n", prompt_case.name, context_size,
+				"plain" if plain_only else "plain-matched-budget", rate, reference_hash, plain_hit_pct)
+			plain_profile, plain_counters := executor.profile, executor.counters
 			qwen4_state_reset(&state)
 			prefill_start := time.tick_now()
 			_, prefill_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt, 0, true)
@@ -345,33 +368,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))/(1<<20),
 				f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1<<20),
 			)
-			if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
-				return
-			}
-			token := seed
-			executor.profile = {}
-			executor.counters = {}
-			plain_hits_before := executor.residency.expert_hits
-			plain_misses_before := executor.residency.expert_misses
-			plain_start := time.now()
-			for &next, index in reference {
-				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
-					&weights, &state, &scratch, &pool, &executor, token, context_size + index,
-				)
-				if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
-					return
-				}
-				next = decoded
-				token = decoded
-			}
-			rate := f64(DECODE)/time.duration_seconds(time.since(plain_start))
-			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
-			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x, resident hits %.1f%%\n", prompt_case.name, context_size,
-				"plain" if plain_only else "plain-matched-budget", rate, reference_hash,
-				qwen4_spec_bench_resident_pct(&executor.residency, plain_hits_before, plain_misses_before))
 			if profile_verify {
-				p := executor.profile
-				c := executor.counters
+				p := plain_profile
+				c := plain_counters
 				total_exp := c.gpu_experts + c.cpu_experts
 				hit_pct := 100.0 * f64(c.gpu_experts) / f64(max(u64(1), total_exp))
 				toks := f64(DECODE)
