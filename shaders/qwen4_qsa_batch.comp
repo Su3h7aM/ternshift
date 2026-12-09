@@ -149,8 +149,14 @@ void rotate_row(uint position, uint dim, uint n_rot) {
 	barrier();
 }
 
-const uint QSA_OP_MASK = 0x7fffffffu;
+const uint QSA_OP_MASK = 0x3fffffffu;
 const uint QSA_KV_F16_BIT = 0x80000000u;
+// Bit 30: Query and Attention_Gate are both bound to the interleaved
+// q_packed projection ([token][head][q(head_dim) | gate(head_dim)]) instead
+// of two contiguous buffers, so the decode path needs no de-interleave copy.
+// Operation 0 rotates Q in place inside q_packed; operation 4 reads the gate
+// from the same buffer. Output stays token-major [token][head][head_dim].
+const uint QSA_INTERLEAVED_BIT = 0x40000000u;
 
 void main() {
 	uint lane = gl_SubgroupInvocationID;
@@ -160,6 +166,7 @@ void main() {
 	}
 	uint op = params.operation & QSA_OP_MASK;
 	bool kv_f16 = (params.operation & QSA_KV_F16_BIT) != 0u;
+	bool interleaved = (params.operation & QSA_INTERLEAVED_BIT) != 0u;
 	uint pos = params.pos_offset + token;
 	uint visible = pos + 1u;
 	uint kv_dim = params.n_head_kv * params.head_dim;
@@ -177,14 +184,17 @@ void main() {
 		uint dim = params.head_dim;
 		uint token_base = token * (is_query ? q_count : kv_dim);
 		uint base = token_base + head * dim;
+		// Query rows live at the head's even slot when interleaved; K/V
+		// (and their f16 cache indexing below) keep the plain layout.
+		uint query_row = interleaved ? token * 2u * q_count + head * 2u * dim : base;
 		float square_sum = 0.0;
 		for (uint d = lane; d < dim; d += 64u) {
-			float value = is_query ? query_data.values[base + d] : key_data.values[base + d];
+			float value = is_query ? query_data.values[query_row + d] : key_data.values[base + d];
 			square_sum = fma(value, value, square_sum);
 		}
 		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(dim) + params.eps);
 		for (uint d = lane; d < dim; d += 64u) {
-			float value = is_query ? query_data.values[base + d] : key_data.values[base + d];
+			float value = is_query ? query_data.values[query_row + d] : key_data.values[base + d];
 			float weight = is_query ? query_norm.values[d] : key_norm.values[d];
 			row_values[d] = value * inv_rms * weight;
 		}
@@ -192,7 +202,7 @@ void main() {
 		rotate_row(pos, dim, params.n_rot);
 		if (is_query) {
 			for (uint d = lane; d < dim; d += 64u) {
-				query_data.values[base + d] = row_values[d];
+				query_data.values[query_row + d] = row_values[d];
 			}
 			return;
 		}
@@ -366,12 +376,14 @@ void main() {
 		uint kv_head = head * params.n_head_kv / params.n_head;
 		uint cache_head_base = kv_head * params.head_dim;
 		uint query_base = token * q_count + head * params.head_dim;
+		uint query_read = interleaved ? token * 2u * q_count + head * 2u * params.head_dim : query_base;
+		uint gate_base = interleaved ? query_read + params.head_dim : query_base;
 		uint mask_base = token * (params.seq_len + pool_count_total);
 		if (kv_f16) {
 			uint d0 = lane << 1u;
 			uint d1 = (lane + 64u) << 1u;
-			vec2 q0 = vec2(query_data.values[query_base + d0], query_data.values[query_base + d0 + 1u]);
-			vec2 q1 = vec2(query_data.values[query_base + d1], query_data.values[query_base + d1 + 1u]);
+			vec2 q0 = vec2(query_data.values[query_read + d0], query_data.values[query_read + d0 + 1u]);
+			vec2 q1 = vec2(query_data.values[query_read + d1], query_data.values[query_read + d1 + 1u]);
 			vec2 acc0 = vec2(0.0);
 			vec2 acc1 = vec2(0.0);
 			float running_max = -uintBitsToFloat(0x7f800000u);
@@ -400,16 +412,18 @@ void main() {
 			float inv_sum = 1.0 / running_sum;
 			uint out0 = query_base + d0;
 			uint out1 = query_base + d1;
-			attention_output.values[out0] = acc0.x * inv_sum / (1.0 + exp(-attention_gate.values[out0]));
-			attention_output.values[out0 + 1u] = acc0.y * inv_sum / (1.0 + exp(-attention_gate.values[out0 + 1u]));
-			attention_output.values[out1] = acc1.x * inv_sum / (1.0 + exp(-attention_gate.values[out1]));
-			attention_output.values[out1 + 1u] = acc1.y * inv_sum / (1.0 + exp(-attention_gate.values[out1 + 1u]));
+			uint gate0 = gate_base + d0;
+			uint gate1 = gate_base + d1;
+			attention_output.values[out0] = acc0.x * inv_sum / (1.0 + exp(-attention_gate.values[gate0]));
+			attention_output.values[out0 + 1u] = acc0.y * inv_sum / (1.0 + exp(-attention_gate.values[gate0 + 1u]));
+			attention_output.values[out1] = acc1.x * inv_sum / (1.0 + exp(-attention_gate.values[gate1]));
+			attention_output.values[out1 + 1u] = acc1.y * inv_sum / (1.0 + exp(-attention_gate.values[gate1 + 1u]));
 			return;
 		}
 		float q[4];
 		float accum[4] = float[4](0.0, 0.0, 0.0, 0.0);
 		for (uint part = 0u; part < 4u; ++part) {
-			q[part] = query_data.values[query_base + lane + part * 64u];
+			q[part] = query_data.values[query_read + lane + part * 64u];
 		}
 		float running_max = -uintBitsToFloat(0x7f800000u);
 		float running_sum = 0.0;
@@ -438,7 +452,7 @@ void main() {
 		for (uint part = 0u; part < 4u; ++part) {
 			uint d = lane + part * 64u;
 			uint out_index = query_base + d;
-			float gate = 1.0 / (1.0 + exp(-attention_gate.values[out_index]));
+			float gate = 1.0 / (1.0 + exp(-attention_gate.values[gate_base + d]));
 			attention_output.values[out_index] = accum[part] * inv_sum * gate;
 		}
 	}
