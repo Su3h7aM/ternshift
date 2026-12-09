@@ -138,7 +138,7 @@ session_prefill_chunk_slices_only_balanced_vulkan :: proc(t: ^testing.T) {
 	engine := new(Lfm3_Vk_Engine)
 	defer free(engine)
 	vk_session := Session{engine = engine, gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS}
-	testing.expect_value(t, session_prefill_chunk(&vk_session), model.BALANCED_GPU_SUBMIT_TOKENS)
+	testing.expect_value(t, session_prefill_chunk(&vk_session), PREFILL_CHUNK)
 
 	vk_session.gpu_submit_tokens = 0
 	testing.expect_value(t, session_prefill_chunk(&vk_session), PREFILL_CHUNK)

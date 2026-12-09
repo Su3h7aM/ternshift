@@ -168,6 +168,9 @@ LFM3_VK_ATTN_PREFILL_TILE :: 32
 
 @(private)
 LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: 128
+LFM3_VK_BALANCED_PREFILL_TOKENS :: 64
+LFM3_VK_BALANCED_PREFILL_LAYERS :: 4
+LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
 
 // LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM is the widest head the tiled prefill kernel
 // handles: its Q tile is staged as head_dim / 4 vec4s per row against
@@ -2731,11 +2734,12 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 // path) already share a single barrier. `lfm3_vk_record` and the greedy chain
 // both record through here, so their dispatch streams cannot drift apart.
 @(private)
-lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, pos: int) {
+lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, pos: int, first_layer := 0, end_layer := -1) {
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
 
-	for layer_index in 0 ..< cfg.block_count {
+	last_layer := end_layer < 0 ? cfg.block_count : end_layer
+	for layer_index in first_layer ..< last_layer {
 		layer := &ex.layers[layer_index]
 
 		// h = rms_norm(x, attn_norm) of the first layer; the fused tail of every
@@ -2912,21 +2916,29 @@ lfm3_vk_record :: proc(
 	compute_last_logits: bool,
 	run_argmax: bool = false,
 	score_rows: int = 0,
+	first_layer: int = 0,
+	end_layer: int = -1,
 ) {
 	cfg := &ex.cfg
+	last_layer := end_layer < 0 ? cfg.block_count : end_layer
 
-	if ex.profile.enabled {
+	if ex.profile.enabled && first_layer == 0 {
 		ex.profile.slots_used = 0
 		ex.profile.open = false
 		vk.cmd_reset_timestamps(command, &ex.profile.queries)
 	}
 
-	lfm3_vk_profile_begin(ex, command, .Embed)
-	lfm3_vk_dispatch_embed(ex, command, tokens)
-	lfm3_vk_profile_end(ex, command)
-	vk.cmd_barrier_compute(command)
+	if first_layer == 0 {
+		lfm3_vk_profile_begin(ex, command, .Embed)
+		lfm3_vk_dispatch_embed(ex, command, tokens)
+		lfm3_vk_profile_end(ex, command)
+		vk.cmd_barrier_compute(command)
+	}
 
-	lfm3_vk_record_trunk(ex, command, tokens, pos)
+	lfm3_vk_record_trunk(ex, command, tokens, pos, first_layer, last_layer)
+	if last_layer < cfg.block_count {
+		return
+	}
 
 	if score_rows > 0 {
 		// All-rows scoring: norm the whole batch, then project every row.
@@ -3059,7 +3071,7 @@ lfm3_vk_validate_forward :: proc(ex: ^LFM3_Vk_Executor, token_count, pos: int) -
 @(private)
 lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
 	cfg := &ex.cfg
-	request := min(requested, ex.ctx.low_priority ? BALANCED_GPU_SUBMIT_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
+	request := min(requested, ex.ctx.low_priority ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
 	visible := u64(pos + request)
 	width := u64(cfg.embedding_length)
 	projection := width * max(u64(cfg.feed_forward_length), 3 * width)
@@ -3067,6 +3079,9 @@ lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_r
 	work := max(projection, attention)
 	if score_rows {
 		work = max(work, width * u64(cfg.vocab_size))
+	}
+	if ex.ctx.low_priority {
+		return vk.prefill_dispatch_rows(&ex.ctx, request, work, LFM3_VK_PREFILL_DISPATCH_WORK)
 	}
 	return vk.prefill_rows(&ex.ctx, request, work)
 }
@@ -3103,6 +3118,11 @@ lfm3_vk_recorded_matches :: proc(
 	)
 }
 
+@(private)
+lfm3_vk_prefill_slice_end :: proc(first_layer, block_count: int) -> int {
+	return min(first_layer + LFM3_VK_BALANCED_PREFILL_LAYERS, block_count)
+}
+
 // lfm3_vk_run_step submits one step and, while it runs on the GPU, records the
 // next single-token step into the other submission slot.
 //
@@ -3120,6 +3140,23 @@ lfm3_vk_run_step :: proc(
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
+	if ex.ctx.low_priority && tokens > 1 {
+		ex.recorded_slot = -1
+		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += LFM3_VK_BALANCED_PREFILL_LAYERS {
+			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count)
+			command, command_err := lfm3_vk_cmd_begin(ex, slot)
+			if command_err != .None {
+				return command_err
+			}
+			lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, first_layer, end_layer)
+			lfm3_vk_submit(ex) or_return
+		}
+		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
+		if ex.profile.enabled {
+			lfm3_vk_profile_collect(ex)
+		}
+		return .None
+	}
 	if lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows) {
 		slot = ex.recorded_slot
 		ex.recorded_slot = -1
