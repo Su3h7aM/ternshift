@@ -199,7 +199,7 @@ metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metric
 	case ^Qwen4_Vk_Engine:
 		capture.ctx = &engine.exec.ctx
 		if options.profile_shaders {
-			capture.vulkan.shaders = make(map[string]vk.Shader_Timing)
+			capture.vulkan.shaders = make(map[string]vk.Shader_Timing, 32)
 		}
 	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
 	}
