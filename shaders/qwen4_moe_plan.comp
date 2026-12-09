@@ -14,8 +14,16 @@ layout(std430, binding = 2) readonly buffer Residency {
 	int slabs[];
 } residency;
 
+struct Expert {
+	uint gate;
+	uint up;
+	uint down;
+	uint slot;
+	uint input_row;
+};
+
 layout(std430, binding = 3) writeonly buffer Expert_Table {
-	uvec4 entries[];
+	Expert entries[];
 } expert_table;
 
 layout(std430, binding = 4) buffer Dispatches {
@@ -80,7 +88,7 @@ void main() {
 		uint entry = dispatches.words[args + 1u]++;
 		dispatches.words[args + 4u] = entry + 1u;
 		expert_table.entries[chunk * params.top_k + entry] =
-			uvec4(offset, offset + params.up_offset, offset + params.down_offset, gpu_count);
+			Expert(offset, offset + params.up_offset, offset + params.down_offset, gpu_count, 0u);
 		combine_weights.values[gpu_count++] = weight;
 	}
 	combine_weights.values[params.top_k] = float(gpu_count);
