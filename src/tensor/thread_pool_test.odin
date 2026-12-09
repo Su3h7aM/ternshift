@@ -79,14 +79,17 @@ thread_pool_handles_fewer_items_than_threads :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Pool_Error.None)
 	defer thread_pool_destroy(&pool)
 
-	hits := make([]i32, 3)
-	defer delete(hits)
-	probe := Probe {
-		hits = hits,
-	}
-	parallel_for(&pool, 3, &probe, probe_body)
-	for index in 0 ..< 3 {
-		testing.expect_value(t, hits[index], i32(1))
+	for _ in 0..<64 {
+		for item_count in ([5]int{8, 2, 1, 3, 7}) {
+			hits: [8]i32
+			probe := Probe{hits = hits[:]}
+			parallel_for(&pool, item_count, &probe, probe_body)
+			for index in 0..<len(hits) {
+				want := i32(1 if index < item_count else 0)
+				testing.expect_value(t, hits[index], want)
+				testing.expect_value(t, probe.seen[index], want)
+			}
+		}
 	}
 }
 
