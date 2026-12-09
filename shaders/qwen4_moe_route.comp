@@ -28,15 +28,24 @@ shared float probabilities[256];
 
 void main() {
 	uint lane = gl_SubgroupInvocationID;
+#ifdef QWEN4_BATCH_ROUTER
+	uint logits_base = gl_WorkGroupID.x * params.experts;
+	uint top_base = gl_WorkGroupID.x * params.top_k;
+#define LOGIT_INDEX(expert) (logits_base + (expert))
+#define TOP_INDEX(slot) (top_base + (slot))
+#else
+#define LOGIT_INDEX(expert) (expert)
+#define TOP_INDEX(slot) (slot)
+#endif
 	float local_max = -3.402823466e+38;
 	for (uint expert = lane; expert < params.experts; expert += 64u) {
-		local_max = max(local_max, logits.values[expert]);
+		local_max = max(local_max, logits.values[LOGIT_INDEX(expert)]);
 	}
 	float max_logit = subgroupMax(local_max);
 
 	float local_sum = 0.0;
 	for (uint expert = lane; expert < params.experts; expert += 64u) {
-		float value = exp(logits.values[expert] - max_logit);
+		float value = exp(logits.values[LOGIT_INDEX(expert)] - max_logit);
 		probabilities[expert] = value;
 		local_sum += value;
 	}
@@ -57,14 +66,14 @@ void main() {
 					best_index = expert;
 				}
 			}
-			top_ids.values[slot] = best_index;
-			top_weights.values[slot] = best_probability;
+			top_ids.values[TOP_INDEX(slot)] = best_index;
+			top_weights.values[TOP_INDEX(slot)] = best_probability;
 			selected_sum += best_probability;
 			probabilities[best_index] = -1.0;
 		}
 		float denominator = max(selected_sum, params.renorm_floor);
 		for (uint slot = 0u; slot < params.top_k; ++slot) {
-			top_weights.values[slot] /= denominator;
+			top_weights.values[TOP_INDEX(slot)] /= denominator;
 		}
 	}
 }

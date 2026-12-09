@@ -2571,6 +2571,25 @@ test_qwen4_vk_hybrid_gpu_router_budget_and_fallback :: proc(t: ^testing.T) {
 	)
 }
 
+@(test)
+test_qwen4_vk_hybrid_router_mode_selection :: proc(t: ^testing.T) {
+	EXPERTS :: 256
+	WIDTH :: 2048
+	LAYERS :: 40
+	q8_bytes := u64(LAYERS)*qwen4_vk_hybrid_q8_router_bytes(EXPERTS, WIDTH)
+	f32_bytes := u64(LAYERS)*(u64(EXPERTS*WIDTH)*size_of(f32)+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES)
+	testing.expect_value(t, q8_bytes, u64(LAYERS)*(u64(EXPERTS*WIDTH/quant.QK8_0)*size_of(quant.Block_Q8_0)+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES))
+	testing.expect(t, q8_bytes < f32_bytes)
+	budget := q8_bytes+RESIDENCY_HEADROOM_BYTES
+	fast_fits := qwen4_vk_hybrid_gpu_router_fits(true, EXPERTS, WIDTH, q8_bytes, 0, 0, budget)
+	exact_fits := qwen4_vk_hybrid_gpu_router_fits(true, EXPERTS, WIDTH, f32_bytes, 0, 0, budget)
+	fast_over_budget := qwen4_vk_hybrid_gpu_router_fits(true, EXPERTS, WIDTH, q8_bytes, 0, 0, budget-1)
+	testing.expect_value(t, qwen4_vk_hybrid_router_mode(true, fast_fits), Qwen4_Router_Mode.Q8_0_GPU)
+	testing.expect_value(t, qwen4_vk_hybrid_router_mode(true, fast_over_budget), Qwen4_Router_Mode.Q8_0_Host)
+	testing.expect_value(t, qwen4_vk_hybrid_router_mode(false, exact_fits), Qwen4_Router_Mode.F32_Host)
+	testing.expect_value(t, qwen4_vk_hybrid_router_mode(false, true), Qwen4_Router_Mode.F32_GPU)
+}
+
 // test_qwen4_vk_hybrid_gdn_decode_parity verifies `shaders/qwen4_gdn_decode.comp`
 // (3-pass, 128 WGs, 1.25 KiB LDS) matches `shaders/qwen4_gdn_trunk.comp`
 // (`n_tokens = 1`) on output, updated `conv_state`, and updated `recurrent_state`

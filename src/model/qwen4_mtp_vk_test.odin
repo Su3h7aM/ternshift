@@ -201,6 +201,46 @@ qwen4_mtp_vk_test_state_init :: proc(
 }
 
 @(test)
+qwen4_mtp_vk_q8_gpu_router :: proc(t: ^testing.T) {
+	if !qwen4_mtp_vk_test_model_present(t) {
+		return
+	}
+	model: Qwen4_Mtp_Vk_Test_Model
+	if !qwen4_mtp_vk_test_open(t, &model) {
+		return
+	}
+	defer qwen4_mtp_vk_test_close(&model)
+
+	gpu: Qwen4_Mtp_Vk_State
+	if !qwen4_mtp_vk_test_state_init(t, &model, &gpu, nil, 4, {router_mode = .Q8_0_GPU}) {
+		return
+	}
+	defer qwen4_mtp_vk_destroy(&gpu)
+	testing.expect_value(t, len(gpu.router_quantized.blocks), 0)
+	testing.expect_value(t, len(gpu.router_gate), 0)
+
+	h_trunk := make([]f32, gpu.dims.hidden)
+	defer delete(h_trunk)
+	embedding := make([]f32, gpu.dims.width)
+	defer delete(embedding)
+	qwen4_mtp_vk_test_inputs(h_trunk, 7)
+	qwen4_mtp_vk_test_embedding(&model, 1, embedding)
+	_, step_err := qwen4_mtp_vk_forward_step(&gpu, nil, h_trunk, embedding)
+	if !testing.expect_value(t, step_err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	sum: f32
+	for expert, slot in gpu.route_ids[:gpu.dims.top_k_experts] {
+		testing.expect(t, 0 <= expert && int(expert) < gpu.dims.experts)
+		for previous in gpu.route_ids[:slot] {
+			testing.expect(t, previous != expert)
+		}
+		sum += gpu.route_weights[slot]
+	}
+	testing.expect(t, math.abs(sum - 1) <= 1.0e-5)
+}
+
+@(test)
 qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 	if !qwen4_mtp_vk_test_model_present(t) {
 		return

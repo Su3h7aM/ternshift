@@ -104,10 +104,12 @@ options:
       submissions, so a browser and the compositor stay responsive.
       performance takes the machine for the run; benchmarks use it.
   --accuracy exact|fast picks how the Qwen4 hybrid executor routes tokens.
-      exact (default) keeps the F32 gate projection; fast keeps a Q8_0 copy of
-      every block's gate table and routes with it, cutting that table's DDR4
-      traffic about 4x. Quantization can change the selected experts. Other
-      models and the CPU backend ignore it.
+      exact (default) uses F32 gate weights. fast uses Q8_0 gate weights in
+      Vulkan decode, prefill and speculative decoding when the tables fit in
+      VRAM, and Q8_0 host routing otherwise. Q8_0 tables are about one quarter
+      the size of F32 tables and may change the selected experts. Other models
+      and the CPU backend ignore this option.
+      TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   quant-bench needs no model file: it synthesizes every weight format in
