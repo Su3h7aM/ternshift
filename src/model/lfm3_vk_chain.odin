@@ -41,6 +41,23 @@ import vk "../vk"
 // keeping the recorded command buffer (8 * ~200 dispatches) cheap to re-record.
 LFM3_VK_CHAIN_MAX_STEPS :: 8
 
+// LFM3_VK_CHAIN_BALANCED_STEPS is the chain depth of a Balanced run: two decode
+// steps keep each submission near 14 ms, short enough for the compositor to
+// interleave, while still halving the per-token host gap.
+LFM3_VK_CHAIN_BALANCED_STEPS :: 2
+
+// lfm3_vk_chain_steps is the chain depth an execution profile allows per
+// submission. Performance owns the machine and takes the deepest chain.
+lfm3_vk_chain_steps :: proc(profile: Execution_Profile) -> int {
+	switch profile {
+	case .Balanced:
+		return LFM3_VK_CHAIN_BALANCED_STEPS
+	case .Performance:
+		return LFM3_VK_CHAIN_MAX_STEPS
+	}
+	return LFM3_VK_CHAIN_BALANCED_STEPS
+}
+
 // Push constants of shaders/lfm3_embed_indirect_q6_k.comp. The indirect embed
 // of chunk-local step s publishes the token that feeds it (the argmax result
 // of step s - 1) into sink[s].
@@ -162,14 +179,15 @@ lfm3_vk_chain_destroy :: proc(ex: ^LFM3_Vk_Executor, chain: ^LFM3_Vk_Chain) {
 // `indirect` selects the embedding source. Step 0 of a chunk (and of the whole
 // chain) reads the token id the host wrote into `token_buffer`; every later
 // step takes the previous step's argmax straight from the partial buffer and
-// publishes it into `sink[slot]`. The dispatch sequence otherwise mirrors
-// `lfm3_vk_record` at `tokens == 1` exactly, which is what makes the chain
-// bit-identical to the step-by-step path.
+// publishes it into `sink[slot]`. The layers and the head are recorded by
+// `lfm3_vk_record_trunk` and `lfm3_vk_record_head`, which `lfm3_vk_record`
+// uses at `tokens == 1` too, which is what makes the chain bit-identical to the
+// step-by-step path.
 //
 // The caller inserts the barrier between steps (argmax writes must be
 // published before the next step's indirect embed reads the partials) and
-// after the embedding. The GPU timestamp pass is not recorded here: a chain
-// is a throughput path and each timestamp drains the pipeline.
+// after the embedding. The forward disables GPU timestamps while it records: a
+// chain is a throughput path and each timestamp drains the pipeline.
 @(private)
 lfm3_vk_chain_record_step :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -180,7 +198,6 @@ lfm3_vk_chain_record_step :: proc(
 	slot: int,
 ) {
 	cfg := &ex.cfg
-	ff := cfg.feed_forward_length
 
 	if indirect {
 		params := Lfm3_Vk_Chain_Params {
@@ -198,95 +215,11 @@ lfm3_vk_chain_record_step :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 
-	for layer_index in 0 ..< cfg.block_count {
-		layer := &ex.layers[layer_index]
-
-		// The first layer's attention norm; later layers take their norm input
-		// from the previous layer's fused tail.
-		if layer_index == 0 {
-			lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, 1)
-			vk.cmd_barrier_compute(command)
-		}
-
-		switch layer.kind {
-		case .ShortConv:
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, 1)
-			vk.cmd_barrier_compute(command)
-			lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, 1)
-			vk.cmd_barrier_compute(command)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, 1)
-			vk.cmd_barrier_compute(command)
-		case .Full_Attn, .SWA_Attn:
-			// q, k, v and the gate are independent: one barrier covers all four.
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, 1)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, 1)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, 1)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, 1)
-			vk.cmd_barrier_compute(command)
-
-			lfm3_vk_dispatch_qk_norm(ex, command, layer, 1, pos)
-			vk.cmd_barrier_compute(command)
-			lfm3_vk_dispatch_attn(ex, command, layer, 1, pos)
-			vk.cmd_barrier_compute(command)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, 1)
-			vk.cmd_barrier_compute(command)
-		}
-
-		// Post attention norm, attention residual and FFN norm in one dispatch.
-		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, 1, layer.has_post_attention_norm, true)
-		vk.cmd_barrier_compute(command)
-
-		if layer.has_fused_gate_up {
-			lfm3_vk_dispatch_gate_up(ex, command, layer)
-		} else {
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, 1)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, 1)
-			vk.cmd_barrier_compute(command)
-			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, ff)
-		}
-		vk.cmd_barrier_compute(command)
-
-		lfm3_vk_dispatch_matmul(
-			ex,
-			command,
-			layer.ds_ffn_down_g,
-			layer.ds_ffn_down_m,
-			layer.ffn_down,
-			1,
-			layer.ds_ffn_down_s,
-		)
-		vk.cmd_barrier_compute(command)
-
-		// Post FFN norm, FFN residual and the next layer's attention norm.
-		lfm3_vk_dispatch_res_norm(
-			ex,
-			command,
-			layer.ds_res_tail,
-			1,
-			layer.has_post_ffw_norm,
-			layer_index + 1 < cfg.block_count,
-		)
-		vk.cmd_barrier_compute(command)
-	}
-
-	// Final RMSNorm of row 0, then the tied LM head and the argmax. The
-	// final-norm descriptor may still point at a prefill's last row, so the
-	// caller re-binds row 0 before recording.
-	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
-	vk.cmd_barrier_compute(command)
-
-	kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
-	ensure(supported, "LM head dtype has no LFM3 kernel")
-	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-	params, groups := lfm3_vk_gemv_plan(
-		ex.token_embd.rows,
-		ex.token_embd.cols,
-		LFM3_VK_GEMV_ROWS_PER_LANE,
-	)
-	vk.cmd_bind_pipeline(command, pipeline)
-	lfm3_vk_bind_set(command, ex.ds_lm_head)
-	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups)
+	// The layers and the logits head are recorded by the same procedures as
+	// `lfm3_vk_record`, fused LM head included, so the two paths issue an
+	// identical dispatch stream.
+	lfm3_vk_record_trunk(ex, command, 1, pos)
+	lfm3_vk_record_head(ex, command, 1)
 	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_argmax(ex, command)
 }
@@ -315,8 +248,8 @@ lfm3_vk_chain_finish_partials :: proc(ex: ^LFM3_Vk_Executor) -> i32 {
 // ---------------------------------------------------------------------------
 
 // lfm3_vk_forward_greedy_chain greedily decodes `len(out_tokens)` tokens in
-// one Vulkan command buffer per chunk of up to `LFM3_VK_CHAIN_MAX_STEPS`
-// steps, writing the generated tokens into `out_tokens` and returning how
+// one Vulkan command buffer per chunk of up to `max_steps` steps (clamped to
+// 1 ..= `LFM3_VK_CHAIN_MAX_STEPS`), writing the generated tokens into `out_tokens` and returning how
 // many were generated.
 //
 // `initial_token` seeds the chain and is processed at absolute position
@@ -337,6 +270,7 @@ lfm3_vk_forward_greedy_chain :: proc(
 	start_pos: int,
 	out_tokens: []i32,
 	eos_token: i32 = -1,
+	max_steps: int = LFM3_VK_CHAIN_MAX_STEPS,
 ) -> (
 	generated: int,
 	err: LFM3_Vk_Error,
@@ -358,8 +292,16 @@ lfm3_vk_forward_greedy_chain :: proc(
 		return 0, .Invalid_Argument
 	}
 
-	for chunk_start := 0; chunk_start < len(out_tokens); chunk_start += LFM3_VK_CHAIN_MAX_STEPS {
-		chunk := min(LFM3_VK_CHAIN_MAX_STEPS, len(out_tokens) - chunk_start)
+	// The token sink holds one slot per step, sized by the executor's batch.
+	steps := clamp(max_steps, 1, min(LFM3_VK_CHAIN_MAX_STEPS, ex.max_batch))
+	// Timestamps would write into the step path's query pool without its reset
+	// and drain the pipeline at every op; the chain records without them.
+	profile_enabled := ex.profile.enabled
+	ex.profile.enabled = false
+	defer ex.profile.enabled = profile_enabled
+
+	for chunk_start := 0; chunk_start < len(out_tokens); chunk_start += steps {
+		chunk := min(steps, len(out_tokens) - chunk_start)
 		// Never plan past the context end: a short final chunk still runs.
 		chunk = min(chunk, ex.max_seq - (start_pos + chunk_start))
 		if chunk <= 0 {
