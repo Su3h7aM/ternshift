@@ -288,7 +288,6 @@ qwen4_gdn_trunk_fused_window_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 
 	qk_heads := QWEN4_GDN_TRUNK_QK_HEADS
 	v_heads := QWEN4_GDN_TRUNK_V_HEADS

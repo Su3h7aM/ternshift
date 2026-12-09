@@ -427,7 +427,7 @@ qwen4_vk_hybrid_batch_res_read_plan :: proc(
 // `q_packed_b` directly with zero de-interleave copies.
 @(private)
 qwen4_vk_hybrid_batch_qsa_operation_flags :: proc(operation: u32) -> u32 {
-	return operation | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
+	return operation | QWEN4_VK_HYBRID_QSA_FLAGS
 }
 
 // qwen4_vk_hybrid_batch_qsa_idx_copy computes the single contiguous copy that
@@ -629,7 +629,7 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		if gemm_pipe.pipeline == 0 || gemm_pipe.descriptor_set_layout == 0 {
 			continue
 		}
-		shader, shader_err := vk.load_shader(names[index], executor.allocator)
+		shader, shader_err := vk.load_shader(names[index], executor.allocator, &executor.ctx)
 		if shader_err != .None {
 			continue
 		}

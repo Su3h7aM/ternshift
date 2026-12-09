@@ -101,12 +101,7 @@ vk_gemm_harness_begin :: proc(t: ^testing.T, h: ^Vk_Gemm_Harness, shader_name: s
 		fmt.printfln("skipping device test: %s", vk.vk_error_string(err))
 		return false
 	}
-	if h.ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping device test: subgroup size is not 64")
-		vk.vk_destroy(&h.ctx)
-		return false
-	}
-	shader, shader_err := vk.load_shader(shader_name)
+	shader, shader_err := vk.load_shader(shader_name, ctx = &h.ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping device test: %s; run `mise run shaders` first",
@@ -118,7 +113,7 @@ vk_gemm_harness_begin :: proc(t: ^testing.T, h: ^Vk_Gemm_Harness, shader_name: s
 	h.shader = shader
 	pipeline, pipeline_err := vk.create_compute_pipeline(
 		&h.ctx,
-		h.shader.words,
+		h.shader,
 		3,
 		size_of(Lfm3_Vk_Gemm_Params),
 	)
@@ -2119,9 +2114,10 @@ test_lfm3_vk_in_proj_conv_plan :: proc(t: ^testing.T) {
 
 // test_lfm3_vk_in_proj_conv_parity pins the fused ShortConv in_proj + conv
 // decode kernel against the separate in_proj GEMV and conv dispatches it
-// replaces. The fused kernel keeps the plain GEMV's per-row fold and reduction
-// and the conv kernel's expression order, so a prefill followed by decode steps
-// must produce bitwise identical logits on both paths, conv history included.
+// replaces. Keep the RX 580 bitwise regression check. Across drivers the
+// fused and separate shaders can contract multiply-adds differently. Check
+// every greedy token and allow two FP32 rounding steps per layer and decode
+// step at the reference logits' scale.
 @(test)
 test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
@@ -2180,7 +2176,18 @@ test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 
 	diff, at := vk_test_worst_diff(runs[0], runs[1])
 	fmt.printfln("fused vs separate in_proj + conv over %d decode steps: worst logit diff %v at %d", STEPS, diff, at)
-	testing.expectf(t, diff == 0, "fused in_proj + conv diverged by %v", diff)
+	for step in 0 ..< STEPS {
+		testing.expect_value(t, argmax(runs[0][step*vocab:][:vocab]), argmax(runs[1][step*vocab:][:vocab]))
+	}
+	tolerance: f32
+	if vk.device_name(&ex.ctx) != "AMD Radeon RX 580 Series (RADV POLARIS10)" {
+		scale: f32
+		for logit in runs[1] {
+			scale = max(scale, math.abs(logit))
+		}
+		tolerance = 2 * f32(STEPS*ex.cfg.block_count) * math.F32_EPSILON * scale
+	}
+	testing.expectf(t, diff <= tolerance, "fused in_proj + conv diverged by %v (limit %v)", diff, tolerance)
 }
 
 @(test)

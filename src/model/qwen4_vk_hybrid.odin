@@ -208,7 +208,8 @@ QWEN4_VK_HYBRID_PROMOTE_HYSTERESIS_RATIO_SHIFT :: u32(2)
 
 // QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT is the device KV cache element width:
 // packed binary16 (`packHalf2x16`/`unpackHalf2x16` in `uint` storage buffers).
-QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT :: size_of(u16)
+QWEN4_VK_F32_KV :: #config(QWEN4_VK_F32_KV, false)
+QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT :: size_of(u32) when QWEN4_VK_F32_KV else size_of(u16)
 
 // QWEN4_VK_HYBRID_QSA_KV_F16_FLAG selects packed binary16 KV storage inside
 // `shaders/qwen4_qsa_batch.comp` via the high bit of `params.operation`,
@@ -221,6 +222,8 @@ QWEN4_VK_HYBRID_QSA_KV_F16_FLAG :: u32(1) << 31
 // path records no per-head de-interleave copies.
 QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG :: u32(1) << 30
 QWEN4_VK_HYBRID_QSA_SPLIT_SIZE :: 128
+QWEN4_VK_HYBRID_QSA_FLAGS :: QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG |
+	(u32(0) when QWEN4_VK_F32_KV else QWEN4_VK_HYBRID_QSA_KV_F16_FLAG)
 
 // QWEN4_VK_HYBRID_GDN_DECODE_COLS_PER_WG and COL_TILES mirror the column
 // tiling of `shaders/qwen4_gdn_decode.comp` (HEAD_DIM = 128 -> 4 tiles of 32
@@ -996,7 +999,8 @@ qwen4_vk_hybrid_init :: proc(
 		built.last_vk_error = vk_err
 		return .Vulkan
 	}
-	if built.ctx.caps.subgroup_size != 64 {
+	if issue := vk.inference_device_issue(&built.ctx.caps); issue != "" {
+		fmt.eprintfln("ternshift: %s: %s", vk.device_name(&built.ctx), issue)
 		return .Unsupported_Device
 	}
 	if !qwen4_vk_hybrid_weights_supported(&built) {
@@ -3549,13 +3553,13 @@ qwen4_vk_hybrid_create_pipeline :: proc(
 	bindings: int,
 	push_size: u32,
 ) -> Qwen4_Vk_Hybrid_Error {
-	shader, shader_err := vk.load_shader(shader_name, executor.allocator)
+	shader, shader_err := vk.load_shader(shader_name, executor.allocator, &executor.ctx)
 	if shader_err != .None {
 		executor.last_vk_error = shader_err
 		return .Vulkan
 	}
 	defer vk.destroy_shader(&shader, executor.allocator)
-	pipeline, pipeline_err := vk.create_compute_pipeline(&executor.ctx, shader.words, bindings, push_size)
+	pipeline, pipeline_err := vk.create_compute_pipeline(&executor.ctx, shader, bindings, push_size)
 	if pipeline_err != .None {
 		executor.last_vk_error = pipeline_err
 		return .Vulkan
@@ -5841,7 +5845,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		selected_pools := min(pool_total, cpu.QWEN4_QSA_POOL_TOP_K, cpu.QWEN4_QSA_TOP_K/kpool)
 		attention_count = selected_pools*kpool + (pos+1)%kpool
 	}
-	splits := qwen4_vk_hybrid_qsa_decode_splits(attention_count)
+	splits := 1 when QWEN4_VK_F32_KV else qwen4_vk_hybrid_qsa_decode_splits(attention_count)
 	groups: [7][3]u32 = {
 		{u32(cfg.head_count+cfg.head_count_kv), 1, 1},
 		{u32(idx_heads+new_pools), 1, 1},
@@ -5858,7 +5862,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		if grid[0] == 0 {
 			continue
 		}
-		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
+		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_FLAGS
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 		vk.cmd_dispatch(command, grid[0], grid[1], grid[2])
 		vk.cmd_barrier_compute(command)

@@ -1,12 +1,21 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 
 // IQ4_XS GEMV for Wave64 GCN. Each lane owns one 32-value scale group and
 // reuses the activation values for four rows. IQ4_XS blocks are 136 bytes, so
 // every 256-value block begins on an 8-byte boundary and is addressed as uvec2.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer Weights {
 	uvec2 vectors[];

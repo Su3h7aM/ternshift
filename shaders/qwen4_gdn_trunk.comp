@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // Fused Qwen4 Gated DeltaNet trunk step for a causal window of `M` tokens
 // (`M = 1..5`, `M = 1` is plain decode). One workgroup owns one Q/K head and its
@@ -25,6 +31,9 @@
 // by the same lane), which is why one barrier is enough. Q/K head `h` pairs with
 // value head `h % n_qk_heads`, matching the Qwen4exp checkpoint.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 const uint WAVE_WIDTH = 64u;
 const uint HEAD_DIM = 128u;
@@ -91,7 +100,12 @@ shared float v_buf[TOKEN_LIMIT * HEAD_DIM];
 shared float z_buf[TOKEN_LIMIT * HEAD_DIM];
 shared float out_buf[TOKEN_LIMIT * HEAD_DIM];
 shared float history[CONV_HISTORY * 2u * HEAD_DIM];
+#ifdef TERNSHIFT_PORTABLE
+#define STATE_CELL(ROW) state_column[ROW]
+#else
 shared float state_tile[HEAD_DIM * WAVE_WIDTH];
+#define STATE_CELL(ROW) state_tile[(ROW) * WAVE_WIDTH + lane]
+#endif
 
 float sigmoid(float x) {
 	return 1.0 / (1.0 + exp(-x));
@@ -251,10 +265,13 @@ void main() {
 		uint head_base = params.state_offset + value_head * dim * dim;
 		for (uint column_half = 0u; column_half < 2u; ++column_half) {
 			uint column = column_half * WAVE_WIDTH + lane;
+#ifdef TERNSHIFT_PORTABLE
+			float state_column[HEAD_DIM];
+#endif
 			for (uint i = 0u; i < HEAD_DIM; ++i) {
 				uint index = head_base + i * dim + column;
 				float value = recurrent_state.values[index];
-				state_tile[i * WAVE_WIDTH + lane] = value;
+				STATE_CELL(i) = value;
 				if (params.snapshot_enabled != 0u) {
 					snapshot.values[index] = value;
 				}
@@ -267,7 +284,7 @@ void main() {
 				float prediction = 0.0;
 				for (uint i = 0u; i < HEAD_DIM; ++i) {
 					prediction = fma(
-						state_tile[i * WAVE_WIDTH + lane] * decay,
+						STATE_CELL(i) * decay,
 						k_buf[t * HEAD_DIM + i],
 						prediction);
 				}
@@ -277,15 +294,15 @@ void main() {
 					float updated = fma(
 						k_buf[t * HEAD_DIM + i],
 						delta,
-						state_tile[i * WAVE_WIDTH + lane] * decay);
-					state_tile[i * WAVE_WIDTH + lane] = updated;
+						STATE_CELL(i) * decay);
+					STATE_CELL(i) = updated;
 					value = fma(updated, q_buf[t * HEAD_DIM + i], value);
 				}
 				out_buf[t * HEAD_DIM + column] = value * inversesqrt(float(HEAD_DIM));
 			}
 			for (uint i = 0u; i < HEAD_DIM; ++i) {
 				recurrent_state.values[head_base + i * dim + column] =
-					state_tile[i * WAVE_WIDTH + lane];
+					STATE_CELL(i);
 			}
 		}
 

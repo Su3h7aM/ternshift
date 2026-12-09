@@ -112,6 +112,27 @@ Ternshift is designed around two execution backends.
 - Asynchronous execution and data transfers where supported.
 - Compute and transfer overlap where supported by the hardware.
 
+Vulkan inference requires Vulkan 1.2 or newer, at least 256 compute invocations per
+workgroup and along its X axis, 32 KiB of compute shared memory, and 16 storage
+buffer descriptors per compute stage and per descriptor set. The storage buffer
+range must cover the largest descriptor range used for the chosen model and
+context. `ternshift devices` prints the selected GPU's limits and available shader
+features. With `--device auto`, inference can fall back to the CPU when Vulkan
+cannot run the model.
+
+Memory selection uses Vulkan memory properties. Device-local allocations stay
+on device-local heaps, and readback prefers host-cached coherent memory.
+The device report includes the total host-visible device-local heap size, which
+shows how much device memory the driver exposes to the host through the BAR or
+unified memory.
+
+`mise run shaders` builds native 64-lane kernels, variants that combine narrower
+hardware subgroups, and shared-memory variants for devices without the subgroup
+operations. The dispatch and tensor layouts are shared across these variants.
+
+Build the Qwen4 Vulkan parity tests with `-define:QWEN4_VK_F32_KV=true` to use
+FP32 KV storage and check decode/verify parity without binary16 cache rounding.
+
 CPU and GPU execution should be complementary rather than mutually exclusive.
 
 The runtime scheduler aims to select the most appropriate execution device based on data residency, computational cost, transfer overhead, synchronization requirements, and resource availability.

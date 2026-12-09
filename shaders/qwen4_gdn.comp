@@ -1,11 +1,20 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // One workgroup processes one Q/K head and its grouped value heads. It performs
 // the kernel-4 causal convolution and state shift, normalizes Q/K, applies the
 // gated delta recurrence, then RMSNorm and the sigmoid Z gate.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer Conv_Input {
 	float values[];

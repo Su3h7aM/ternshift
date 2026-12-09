@@ -1,6 +1,12 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 
 // Batched routed-expert gate + up + SwiGLU for Wave64 GCN (Polaris10).
@@ -23,6 +29,9 @@
 //   0: IQ4_XS (136-byte blocks, addressed as uvec2)
 //   1: Q4_K   (144-byte blocks, addressed as uvec4)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer Weights2 {
 	uvec2 vectors[];

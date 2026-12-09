@@ -58,14 +58,14 @@ qwen4_pipeline_create :: proc(
 	bindings: int,
 	push_size: u32,
 ) -> (result: Qwen4_Test_Pipeline, ok: bool) {
-	shader, shader_err := load_shader(shader_name)
+	shader, shader_err := load_shader(shader_name, ctx = ctx)
 	if shader_err != .None {
 		testing.expectf(t, false, "%s: %s; run `mise run shaders` first", shader_name, vk_error_string(shader_err))
 		return {}, false
 	}
 	defer destroy_shader(&shader)
 
-	pipeline, pipeline_err := create_compute_pipeline(ctx, shader.words, bindings, push_size)
+	pipeline, pipeline_err := create_compute_pipeline(ctx, shader, bindings, push_size)
 	if pipeline_err != .None {
 		testing.expectf(t, false, "%s pipeline: %s", shader_name, vk_error_string(pipeline_err))
 		return {}, false
@@ -509,11 +509,6 @@ qwen4_gemv_formats_match_cpu_and_reach_bandwidth_target :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("Qwen4 GEMV device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	testing.expect_value(t, device_name(&ctx), "AMD Radeon RX 580 Series (RADV POLARIS10)")
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
-	if gemv_rows_per_workgroup(&ctx) == 0 {
-		return
-	}
 	q8_pipeline, q8_ok := qwen4_pipeline_create(t, &ctx, "gemv_q8_0.spv", 3, u32(size_of(Gemv_Params)))
 	if !q8_ok {
 		return
@@ -531,6 +526,9 @@ qwen4_gemv_formats_match_cpu_and_reach_bandwidth_target :: proc(t: ^testing.T) {
 	defer qwen4_pipeline_destroy(&ctx, &bf16_pipeline)
 
 	qwen4_run_gemv_correctness(t, &ctx, &q8_pipeline, &iq4_pipeline, &bf16_pipeline)
+	if device_name(&ctx) != "AMD Radeon RX 580 Series (RADV POLARIS10)" {
+		return
+	}
 	for shape in qwen4_benchmark_shapes {
 		q8_bandwidth := qwen4_benchmark_q8_shape(t, &ctx, &q8_pipeline, shape)
 		iq4_bandwidth := qwen4_benchmark_iq4_shape(t, &ctx, &iq4_pipeline, shape)
@@ -553,7 +551,6 @@ qwen4_hc_stages_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 
 	streams :: 4
 	width :: 32
@@ -860,7 +857,6 @@ qwen4_gdn_convolution_recurrence_and_gate_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 
 	n_qk_heads :: 16
 	n_v_heads :: 32
@@ -1050,7 +1046,6 @@ qwen4_ple_gate_and_conv_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 
 	streams :: 4
 	width :: 128
@@ -1274,7 +1269,6 @@ qwen4_moe_route_matches_cpu_exact_ids_and_weights :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 
 	experts :: 256
 	top_k :: 8

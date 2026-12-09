@@ -12,6 +12,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "vk"
 
 // VERSION is the reported CLI version.
 VERSION :: "0.2.0"
@@ -38,6 +39,16 @@ main :: proc() {
 		fail(fmt.tprintf("--accuracy is not valid for %s", command))
 	}
 	switch command {
+	case "devices":
+		if len(rest) != 0 {
+			fail("usage: ternshift devices")
+		}
+		ctx: vk.Compute_Context
+		if err := vk.vk_init(&ctx); err != .None {
+			fail(vk.vk_error_string(err))
+		}
+		defer vk.vk_destroy(&ctx)
+		vk.print_device_caps(&ctx, os.stdout)
 	case "inspect":
 		command_inspect(rest)
 	case "tokenize":
@@ -70,6 +81,7 @@ usage :: proc(stream: ^os.File) {
 		`ternshift %s - LFM3 and Qwen4 inference on the CPU or Vulkan
 
 usage:
+  ternshift devices
   ternshift inspect <model.gguf>
   ternshift tokenize <model.gguf> <text>
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]

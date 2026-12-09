@@ -79,12 +79,7 @@ vk_attn_harness_begin :: proc(t: ^testing.T, h: ^Vk_Attn_Harness) -> bool {
 		fmt.printfln("skipping device test: %s", vk.vk_error_string(err))
 		return false
 	}
-	if h.ctx.caps.subgroup_size != 64 {
-		fmt.printfln("skipping device test: subgroup size is not 64")
-		vk.vk_destroy(&h.ctx)
-		return false
-	}
-	shader, shader_err := vk.load_shader("lfm3_flash_attn_prefill.spv")
+	shader, shader_err := vk.load_shader("lfm3_flash_attn_prefill.spv", ctx = &h.ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping device test: %s; run `mise run shaders` first",
@@ -96,7 +91,7 @@ vk_attn_harness_begin :: proc(t: ^testing.T, h: ^Vk_Attn_Harness) -> bool {
 	h.shader = shader
 	pipeline, pipeline_err := vk.create_compute_pipeline(
 		&h.ctx,
-		h.shader.words,
+		h.shader,
 		5,
 		size_of(Lfm3_Vk_Attn_Params),
 	)

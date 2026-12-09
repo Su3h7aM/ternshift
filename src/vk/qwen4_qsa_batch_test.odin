@@ -63,9 +63,6 @@ qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	if ctx.caps.subgroup_size != 64 {
-		return
-	}
 	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !ok {
 		return
@@ -1020,8 +1017,6 @@ qwen4_qsa_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("Qwen4 QSA batch device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	testing.expect_value(t, device_name(&ctx), "AMD Radeon RX 580 Series (RADV POLARIS10)")
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
@@ -1041,8 +1036,6 @@ qwen4_qsa_batch_10_layers_benchmark_on_rx580 :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	testing.expect_value(t, device_name(&ctx), "AMD Radeon RX 580 Series (RADV POLARIS10)")
-	testing.expect_value(t, ctx.caps.subgroup_size, u32(64))
 	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return

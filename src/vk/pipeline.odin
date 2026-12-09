@@ -1,8 +1,11 @@
 package vk
 
+import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
+import "core:strings"
 import "vendor:vulkan"
 
 // Storage-buffer bindings one pipeline can declare, matching
@@ -41,9 +44,16 @@ shader_path_for :: proc(directory, name: string) -> string {
 Shader_Bytecode :: struct {
 	bytes: []u8,
 	words: []u32,
+	full_subgroups: bool,
+	required_subgroup: u32,
+	specialized_x: u32,
 }
 
-load_shader :: proc(name: string, allocator := context.allocator) -> (shader: Shader_Bytecode, err: Vk_Error) {
+load_shader :: proc(
+	name: string,
+	allocator := context.allocator,
+	ctx: ^Compute_Context = nil,
+) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	override := os.get_env("TERNSHIFT_SHADER_DIR", context.temp_allocator)
 	executable, executable_err := os.get_executable_path(context.temp_allocator)
 	executable_dir := ""
@@ -72,6 +82,25 @@ load_shader :: proc(name: string, allocator := context.allocator) -> (shader: Sh
 	if full_path == "" {
 		return {}, .Shader_Not_Found
 	}
+	shader = read_shader_file(full_path, allocator) or_return
+	if ctx == nil {
+		return shader, .None
+	}
+	variant := choose_shader_variant(&ctx.caps, name, shader_properties(shader.words))
+	if variant.portable {
+		destroy_shader(&shader, allocator)
+		suffix := variant.native_reductions ? "subgroup" : "portable"
+		portable_name := fmt.tprintf("%s_%s.spv", strings.trim_suffix(name, ".spv"), suffix)
+		shader = read_shader_file(shader_path_for(directory, portable_name), allocator) or_return
+	}
+	shader.full_subgroups = variant.full_subgroups
+	shader.required_subgroup = variant.required_subgroup
+	shader.specialized_x = variant.specialized_x
+	return shader, .None
+}
+
+@(private)
+read_shader_file :: proc(full_path: string, allocator: mem.Allocator) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	bytes, read_err := os.read_entire_file(full_path, allocator)
 	if read_err != nil {
 		return {}, .Shader_Not_Found
@@ -108,17 +137,37 @@ Compute_Pipeline :: struct {
 // Builds a compute pipeline from SPIR-V. Bindings 0 ..< `bindings_count` are
 // declared as single storage buffers; `push_const_size` bytes of push constants
 // are available to the shader when non-zero.
-create_compute_pipeline :: proc(
+create_compute_pipeline :: proc {
+	create_loaded_compute_pipeline,
+	create_spirv_compute_pipeline,
+}
+
+@(private)
+create_spirv_compute_pipeline :: proc(
 	ctx: ^Compute_Context,
 	spirv: []u32,
 	bindings_count: int,
 	push_const_size: u32 = 0,
 ) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	return create_loaded_compute_pipeline(ctx, Shader_Bytecode{words = spirv}, bindings_count, push_const_size)
+}
+
+@(private)
+create_loaded_compute_pipeline :: proc(
+	ctx: ^Compute_Context,
+	shader: Shader_Bytecode,
+	bindings_count: int,
+	push_const_size: u32 = 0,
+) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	spirv := shader.words
 	if len(spirv) == 0 {
 		return {}, .Shader_Empty
 	}
 	if bindings_count < 0 || bindings_count > MAX_PIPELINE_BINDINGS {
 		return {}, .Invalid_Binding_Count
+	}
+	if u32(bindings_count) > min(ctx.caps.max_per_stage_storage_buffers, ctx.caps.max_descriptor_set_storage_buffers) {
+		return {}, .Device_Unsupported
 	}
 
 	shader_module: vulkan.ShaderModule
@@ -186,6 +235,30 @@ create_compute_pipeline :: proc(
 		stage  = {.COMPUTE},
 		module = shader_module,
 		pName  = "main",
+	}
+	required_size: vulkan.PipelineShaderStageRequiredSubgroupSizeCreateInfo
+	if shader.required_subgroup != 0 {
+		required_size = {
+			sType = .PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+			requiredSubgroupSize = shader.required_subgroup,
+		}
+		stage.pNext = &required_size
+	}
+	if shader.full_subgroups {
+		stage.flags += {.REQUIRE_FULL_SUBGROUPS}
+	}
+	group_size_entry: vulkan.SpecializationMapEntry
+	group_size_spec: vulkan.SpecializationInfo
+	local_size_x := shader.specialized_x
+	if local_size_x != 0 {
+		group_size_entry = {constantID = 0, size = size_of(u32)}
+		group_size_spec = {
+			mapEntryCount = 1,
+			pMapEntries   = &group_size_entry,
+			dataSize      = size_of(local_size_x),
+			pData         = &local_size_x,
+		}
+		stage.pSpecializationInfo = &group_size_spec
 	}
 	compute_info := vulkan.ComputePipelineCreateInfo {
 		sType              = .COMPUTE_PIPELINE_CREATE_INFO,

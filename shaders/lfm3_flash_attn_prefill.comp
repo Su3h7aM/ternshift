@@ -1,8 +1,14 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 
 // LFM3 gated grouped-query attention for prefill: tiled Flash-Attention with a
@@ -51,11 +57,17 @@
 // LDS footprint (53 KiB): Q 16 KiB, K 16.5 KiB (33-vec4 stride keeps the key
 // rows off each other's banks), V 16 KiB, weights 4 KiB.
 
+#ifdef TERNSHIFT_PORTABLE
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#include "workgroup_subgroups.glsl"
+#define WAVES 2u
+#else
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+#define WAVES 8u
+#endif
 
 #define BQ 32u
 #define BK 32u
-#define WAVES 8u
 #define ROWS_PER_WAVE 4u
 // Widest supported head_dim, in vec4 chunks.
 #define MAX_DIM_VEC 32u
@@ -108,9 +120,11 @@ layout(push_constant) uniform Params {
 	float scale;
 } params;
 
-shared vec4 tile_q[BQ * MAX_DIM_VEC];
+shared vec4 tile_q[WAVES * ROWS_PER_WAVE * MAX_DIM_VEC];
 shared vec4 tile_k[BK * K_VEC_STRIDE];
+#ifndef TERNSHIFT_PORTABLE
 shared vec2 tile_v[BK * V_VEC_STRIDE];
+#endif
 shared vec4 tile_w[WAVES * BK];
 
 // Causal and (optional) sliding-window visibility of `key` for `row`.
@@ -128,14 +142,12 @@ bool key_visible(uint row, uint key) {
 	return true;
 }
 
-void main() {
+void attention_tile(uint row_base) {
 	const uint tid = gl_LocalInvocationID.x;
-	const uint wave = tid >> 6u;
-	const uint lane = tid & 63u;
+	const uint wave = gl_SubgroupID;
+	const uint lane = gl_SubgroupInvocationID;
 
 	const uint head = gl_WorkGroupID.x % params.n_head;
-	const uint q_tile = gl_WorkGroupID.x / params.n_head;
-	const uint row_base = q_tile * BQ;
 	if (row_base >= params.n_tokens) {
 		return;
 	}
@@ -148,8 +160,8 @@ void main() {
 	const uint last_key = params.start_pos + params.n_tokens - 1u;
 
 	// --- stage the Q tile as `[row][dim]` vec4 chunks ---
-	const uint q_vectors = BQ * chunks;
-	for (uint index = tid; index < q_vectors; index += 512u) {
+	const uint q_vectors = WAVES * ROWS_PER_WAVE * chunks;
+	for (uint index = tid; index < q_vectors; index += gl_WorkGroupSize.x) {
 		const uint row = index / chunks;
 		const uint chunk = index - row * chunks;
 		vec4 value = vec4(0.0);
@@ -195,25 +207,33 @@ void main() {
 		barrier();
 
 		// --- stream the K/V tile into LDS, clamped to the newest live key ---
-		for (uint index = tid; index < BK * chunks; index += 512u) {
+		for (uint index = tid; index < BK * chunks; index += gl_WorkGroupSize.x) {
 			const uint stage_key = index / chunks;
 			const uint chunk = index - stage_key * chunks;
 			const uint key_abs = min(tile_start + stage_key, last_key);
 			const uint src = (key_abs * kv_dim + cache_head) >> 2u;
 			vec4 k_row;
+#ifndef TERNSHIFT_PORTABLE
 			vec4 v_row;
+#endif
 			if (params.kv_cache_f16 != 0u) {
 				const uvec2 kh = k_data_half[src + chunk];
-				const uvec2 vh = v_data_half[src + chunk];
 				k_row = vec4(unpackHalf2x16(kh.x), unpackHalf2x16(kh.y));
+#ifndef TERNSHIFT_PORTABLE
+				const uvec2 vh = v_data_half[src + chunk];
 				v_row = vec4(unpackHalf2x16(vh.x), unpackHalf2x16(vh.y));
+#endif
 			} else {
 				k_row = uintBitsToFloat(k_data[src + chunk]);
+#ifndef TERNSHIFT_PORTABLE
 				v_row = uintBitsToFloat(v_data[src + chunk]);
+#endif
 			}
 			tile_k[stage_key * K_VEC_STRIDE + chunk] = k_row;
+#ifndef TERNSHIFT_PORTABLE
 			tile_v[stage_key * V_VEC_STRIDE + 2u * chunk] = v_row.xy;
 			tile_v[stage_key * V_VEC_STRIDE + 2u * chunk + 1u] = v_row.zw;
+#endif
 		}
 		barrier();
 
@@ -291,9 +311,35 @@ void main() {
 		}
 		barrier();
 
+#ifdef TERNSHIFT_PORTABLE
+		for (uint index = tid; index < BK * chunks; index += gl_WorkGroupSize.x) {
+			const uint stage_key = index / chunks;
+			const uint chunk = index - stage_key * chunks;
+			const uint key_abs = min(tile_start + stage_key, last_key);
+			const uint src = (key_abs * kv_dim + cache_head) >> 2u;
+			vec4 v_row;
+			if (params.kv_cache_f16 != 0u) {
+				const uvec2 vh = v_data_half[src + chunk];
+				v_row = vec4(unpackHalf2x16(vh.x), unpackHalf2x16(vh.y));
+			} else {
+				v_row = uintBitsToFloat(v_data[src + chunk]);
+			}
+			tile_k[stage_key * K_VEC_STRIDE + chunk] = v_row;
+		}
+		barrier();
+#endif
+
 		// --- O += P V over the tile, two dimensions per lane ---
 		[[unroll]] for (uint stage_key = 0u; stage_key < BK; ++stage_key) {
+#ifdef TERNSHIFT_PORTABLE
+			vec2 v = vec2(0.0);
+			if ((lane >> 1u) < chunks) {
+				const vec4 packed = tile_k[stage_key * K_VEC_STRIDE + (lane >> 1u)];
+				v = (lane & 1u) == 0u ? packed.xy : packed.zw;
+			}
+#else
 			const vec2 v = tile_v[stage_key * V_VEC_STRIDE + lane];
+#endif
 			const vec4 w = tile_w[wave * BK + stage_key];
 			acc_a[0] = fma(w.x, v.x, acc_a[0]);
 			acc_b[0] = fma(w.x, v.y, acc_b[0]);
@@ -327,4 +373,16 @@ void main() {
 			out_data[out_base + dim_b] = acc_b[r] * inv_sum;
 		}
 	}
+}
+
+void main() {
+	const uint row_base = gl_WorkGroupID.x / params.n_head * BQ;
+#ifdef TERNSHIFT_PORTABLE
+	for (uint row = 0u; row < BQ; row += WAVES * ROWS_PER_WAVE) {
+		attention_tile(row_base + row);
+		barrier();
+	}
+#else
+	attention_tile(row_base);
+#endif
 }

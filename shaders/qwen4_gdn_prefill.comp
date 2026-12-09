@@ -1,7 +1,13 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // Qwen4 Gated DeltaNet prefill over `n_tokens` (any count >= 1) in three
 // dispatches per layer, replacing the `SUBCHUNK = 5` loop over
@@ -38,6 +44,9 @@
 // LDS: 2,560 bytes (op 1 only: double-buffered Q/K plus two 64-float
 // reduction slots).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 const uint HEAD_DIM = 128u;
 const uint WAVE_WIDTH = 64u;
@@ -344,15 +353,26 @@ void main() {
 	if (params.operation == 2u) {
 		uint value_head = gl_WorkGroupID.x;
 		uint t = gl_WorkGroupID.y * 2u + wave;
-		if (value_head >= params.n_v_heads || t >= tokens) {
+		if (value_head >= params.n_v_heads) {
 			return;
 		}
-		uint out_base = t * v_width + value_head * HEAD_DIM;
-		uint z_index = t * input_channels + z_base + value_head * HEAD_DIM;
+#ifdef TERNSHIFT_PORTABLE
+		uint safe_t = min(t, tokens - 1u);
+#else
+		if (t >= tokens) {
+			return;
+		}
+		uint safe_t = t;
+#endif
+		uint out_base = safe_t * v_width + value_head * HEAD_DIM;
+		uint z_index = safe_t * input_channels + z_base + value_head * HEAD_DIM;
 		float o0 = output_data.values[out_base + lane];
 		float o1 = output_data.values[out_base + lane + WAVE_WIDTH];
 		float square = fma(o0, o0, o1 * o1);
 		float inv_rms = inversesqrt(subgroupAdd(square) / float(HEAD_DIM) + params.eps);
+		if (t >= tokens) {
+			return;
+		}
 		output_data.values[out_base + lane] = o0 * inv_rms * norm_weight.values[lane]
 			* sigmoid(conv_input.values[z_index + lane]);
 		output_data.values[out_base + lane + WAVE_WIDTH] = o1 * inv_rms

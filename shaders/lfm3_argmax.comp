@@ -1,7 +1,13 @@
 #version 460
+#ifndef TERNSHIFT_PORTABLE
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 
 // Greedy argmax over the logits vector, one pass with a host-side finish:
@@ -17,8 +23,7 @@
 // compare covers negative logits too:
 //   key(f) = bits < 0 ? ~bits : bits | 0x80000000
 //
-// A workgroup is 256 invocations = four Wave64 subgroups (the executor refuses
-// to start on anything but 64-lane subgroups). Every invocation folds its
+// A workgroup is 256 invocations = four logical subgroups. Every invocation folds its
 // PER_THREAD slots into a (key, index) pair in registers, each wave reduces
 // with one `subgroupMax`, and the four wave winners merge across a single
 // barrier. Ties keep the lower invocation, exactly like the shared-memory tree
@@ -26,6 +31,9 @@
 // across waves the lowest wave wins.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer Logits {
 	float values[];

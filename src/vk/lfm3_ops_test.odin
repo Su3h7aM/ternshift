@@ -117,7 +117,7 @@ lfm3_gpu_begin :: proc(
 		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
 		return gpu, false
 	}
-	shader, shader_err := load_shader(shader_name)
+	shader, shader_err := load_shader(shader_name, ctx = &gpu.ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping GPU test: %s; run `mise run shaders` first",
@@ -130,7 +130,7 @@ lfm3_gpu_begin :: proc(
 
 	pipeline, pipeline_err := create_compute_pipeline(
 		&gpu.ctx,
-		gpu.shader.words,
+		gpu.shader,
 		bindings,
 		push_size,
 	)

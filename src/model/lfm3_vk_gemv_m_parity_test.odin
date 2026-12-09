@@ -222,26 +222,26 @@ gemv_parity_harness_begin :: proc(
 ) -> bool {
 	h.ctx = ctx
 
-	plain_spv, plain_err := vk.load_shader(gemv_parity_plain_shader(kind))
+	plain_spv, plain_err := vk.load_shader(gemv_parity_plain_shader(kind), ctx = ctx)
 	if plain_err != .None {
 		fmt.printfln("skipping gemv parity test: %s; run `mise run shaders` first", vk.vk_error_string(plain_err))
 		return false
 	}
 	h.plain_spv = plain_spv
-	multi_spv, multi_err := vk.load_shader(gemv_parity_multi_shader(kind))
+	multi_spv, multi_err := vk.load_shader(gemv_parity_multi_shader(kind), ctx = ctx)
 	if multi_err != .None {
 		fmt.printfln("skipping gemv parity test: %s; run `mise run shaders` first", vk.vk_error_string(multi_err))
 		return false
 	}
 	h.multi_spv = multi_spv
 
-	plain_pipe, plain_pipe_err := vk.create_compute_pipeline(ctx, h.plain_spv.words, 3, u32(size_of(Gemv_Parity_Params)))
+	plain_pipe, plain_pipe_err := vk.create_compute_pipeline(ctx, h.plain_spv, 3, u32(size_of(Gemv_Parity_Params)))
 	if plain_pipe_err != .None {
 		testing.expectf(t, false, "gemv parity plain pipeline: %s", vk.vk_error_string(plain_pipe_err))
 		return false
 	}
 	h.plain = plain_pipe
-	multi_pipe, multi_pipe_err := vk.create_compute_pipeline(ctx, h.multi_spv.words, 3, u32(size_of(Gemv_Parity_M_Params)))
+	multi_pipe, multi_pipe_err := vk.create_compute_pipeline(ctx, h.multi_spv, 3, u32(size_of(Gemv_Parity_M_Params)))
 	if multi_pipe_err != .None {
 		testing.expectf(t, false, "gemv parity multi pipeline: %s", vk.vk_error_string(multi_pipe_err))
 		return false
