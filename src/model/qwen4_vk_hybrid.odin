@@ -24,8 +24,8 @@ import vk "../vk"
 // set is 18 GiB and cannot be resident. This executor splits every routed
 // selection between three tiers:
 //
-//   - L1 VRAM: the block's always-resident MoE weights (the F32 router, the
-//     shared expert and its sigmoid gate) plus a global dynamic expert slab
+//   - L1 VRAM: the block's always-resident MoE weights (the shared expert
+//     and its sigmoid gate) plus a global dynamic expert slab
 //     pool sized by `Residency_Manager`. A slab holds one expert's gate, up and
 //     down matrices back to back, and the pool holds them for every trunk block,
 //     so a hot expert survives across layers and tokens.
@@ -107,8 +107,18 @@ import vk "../vk"
 QWEN4_VK_HYBRID_GEMV_COUNT :: 7
 
 // QWEN4_VK_HYBRID_DENSE_COUNT is the number of always-resident MoE tensors per
-// block: router, shared gate, shared up, shared down and the shared gate dot.
+// block: shared gate, shared up, shared down and the shared gate dot, plus the
+// router slot, which stays empty because routing runs on the host.
 QWEN4_VK_HYBRID_DENSE_COUNT :: 5
+
+// QWEN4_VK_HYBRID_BATCH_SLOTS is the most routed experts that run as one group:
+// each keeps its own gate, up and SwiGLU scratch, so the group runs gate+up,
+// then SwiGLU, then down as three barrier-separated phases.
+QWEN4_VK_HYBRID_BATCH_SLOTS :: 8
+
+// QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS keeps each slot's activation scratch 256-byte
+// aligned, the widest storage-buffer offset alignment Vulkan permits.
+QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS :: 64
 
 // QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES is the slack every device weight range keeps
 // after its last byte. The Q6_K and Q5_K kernels assemble an odd-width block
@@ -560,6 +570,9 @@ Qwen4_Vk_Hybrid_Slab :: struct {
 	gate:   vulkan.DescriptorSet,
 	up:     vulkan.DescriptorSet,
 	down:   vulkan.DescriptorSet,
+	// down_slots[j] reads its SwiGLU activation from batch slot j of the scratch
+	// buffer. Slot zero is `down`; the entries are unset when batching is off.
+	down_slots: [QWEN4_VK_HYBRID_BATCH_SLOTS]vulkan.DescriptorSet,
 }
 
 // Qwen4_Vk_Hybrid_Buffer_Range is an explicit (buffer, offset, range) view used
@@ -632,6 +645,11 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	pending_upload_slabs: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int,
 	pending_upload_count: int,
 	ff_capacity:       int,
+	// batch_slots is how many routed experts share the gate/up/SwiGLU scratch
+	// (at most QWEN4_VK_HYBRID_BATCH_SLOTS per group); slot_stride is the f32 distance
+	// between two slots.
+	batch_slots:       int,
+	slot_stride:       int,
 	buffers:           Qwen4_Vk_Hybrid_Buffers,
 	route_set:         vulkan.DescriptorSet,
 	combine_set:       vulkan.DescriptorSet,
@@ -738,7 +756,7 @@ qwen4_vk_hybrid_error_string :: proc(err: Qwen4_Vk_Hybrid_Error) -> string {
 	return "unknown error"
 }
 
-// qwen4_vk_hybrid_init loads each block's router and shared expert into
+// qwen4_vk_hybrid_init loads each block's shared expert into
 // device-local buffers, sizes the global expert slab pool from the supplied
 // resource budget, and allocates every forward scratch buffer up front.
 //
@@ -1123,61 +1141,63 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 	ff := cfg.expert_ff_len
 	block := &executor.weights.blocks[layer]
 	layer_data := &executor.layers[layer]
-	for slot in 0 ..< top_k {
-		slab := executor.slab_indices[slot]
-		if slab < 0 {
+	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	// Resident experts run in groups of up to `batch_slots`. Inside a group each
+	// expert owns one scratch slot, so no dispatch overwrites another's output
+	// and one barrier separates each phase. A top_k wider than the slot table
+	// simply takes more than one group.
+	stride := executor.slot_stride
+	for first := 0; first < top_k; {
+		members: [QWEN4_VK_HYBRID_BATCH_SLOTS]int
+		count := 0
+		next := first
+		for ; next < top_k && count < executor.batch_slots; next += 1 {
+			if executor.slab_indices[next] >= 0 {
+				members[count] = next
+				count += 1
+			}
+		}
+		first = next
+		if count == 0 {
 			continue
 		}
-		output_offset := executor.gpu_slots_host[slot]*width
-		gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
-		if !gate_ok {
+		if !gate_ok || !up_ok || !down_ok {
 			return .Unsupported_Weights
 		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			command,
-			gate_kernel,
-			executor.slabs[slab].gate,
-			ff,
-			width,
-			0,
-		); dispatch_err != .None {
-			return dispatch_err
+		// Phase 1: every member's gate and up.
+		for slot, batch_slot in members[:count] {
+			slab := executor.slab_indices[slot]
+			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+				executor, command, gate_kernel, executor.slabs[slab].gate, ff, width, batch_slot*stride,
+			); dispatch_err != .None {
+				return dispatch_err
+			}
+			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+				executor, command, up_kernel, executor.slabs[slab].up, ff, width, batch_slot*stride,
+			); dispatch_err != .None {
+				return dispatch_err
+			}
 		}
-		up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
-		if !up_ok {
-			return .Unsupported_Weights
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			command,
-			up_kernel,
-			executor.slabs[slab].up,
-			ff,
-			width,
-			0,
-		); dispatch_err != .None {
-			return dispatch_err
-		}
-		// gate and up both read `input` and write different buffers, so one
-		// barrier before the activation is enough.
 		vk.cmd_barrier_compute(command)
-		qwen4_vk_hybrid_dispatch_swiglu(executor, command, ff)
+		// Phase 2: one SwiGLU over the slots (padding between them is dead data).
+		qwen4_vk_hybrid_dispatch_swiglu(executor, command, (count-1)*stride + ff)
 		vk.cmd_barrier_compute(command)
-		down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
-		if !down_ok {
-			return .Unsupported_Weights
-		}
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			command,
-			down_kernel,
-			executor.slabs[slab].down,
-			width,
-			ff,
-			output_offset,
-		); dispatch_err != .None {
-			return dispatch_err
+		// Phase 3: every down projection reads its slot and writes its own row.
+		for slot, batch_slot in members[:count] {
+			slab := executor.slab_indices[slot]
+			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
+				executor,
+				command,
+				down_kernel,
+				executor.slabs[slab].down_slots[batch_slot],
+				width,
+				ff,
+				executor.gpu_slots_host[slot]*width,
+			); dispatch_err != .None {
+				return dispatch_err
+			}
 		}
 		vk.cmd_barrier_compute(command)
 	}
@@ -1529,7 +1549,7 @@ qwen4_vk_hybrid_vram_used_bytes :: proc(ctx: ^vk.Compute_Context = nil) -> u64 {
 	return total
 }
 
-// qwen4_vk_hybrid_warmup runs the router and shared expert of block zero a few
+// qwen4_vk_hybrid_warmup runs the shared expert of block zero a few
 // times so the RX 580 reaches its boost DPM state before timing starts. It writes
 // only forward scratch buffers, so a warmup before a run changes no result.
 qwen4_vk_hybrid_warmup :: proc(
@@ -1550,18 +1570,6 @@ qwen4_vk_hybrid_warmup :: proc(
 			return qwen4_vk_hybrid_vk_failure(executor, command_err)
 		}
 		qwen4_vk_hybrid_host_to_compute(&command)
-		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
-			executor,
-			&command,
-			Qwen4_Vk_Hybrid_Gemv.F32,
-			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
-			cfg.expert_count,
-			cfg.embedding_length,
-			0,
-		); dispatch_err != .None {
-			vk.cmd_cancel(&command)
-			return dispatch_err
-		}
 		if layer_data.shared_gpu {
 			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
 				executor,
@@ -2351,11 +2359,14 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 			weights.cfg.embedding_length,
 			weights.cfg.shared_ff_len,
 		)
+		// The router runs on the host (the F32 matrix streams from the shard
+		// mapping), so no production path reads a device copy: it is neither
+		// uploaded nor counted against the VRAM reserve. It still sizes the
+		// staging buffer so the capacity stays what every caller assumed.
 		router_bytes := qwen4_vk_hybrid_padded_weight_bytes(block.ffn_gate_inp)
 		if router_bytes == 0 {
 			return .Unsupported_Weights
 		}
-		dense_bytes = saturating_add(dense_bytes, router_bytes)
 		max_dense = max(max_dense, router_bytes)
 		if !shared_gpu {
 			continue
@@ -2690,6 +2701,16 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	executor.slab_indices = slab_indices
 
 	executor.ff_capacity = max(cfg.expert_ff_len, cfg.shared_ff_len)
+	executor.batch_slots = 1
+	executor.slot_stride = executor.ff_capacity
+	if cfg.expert_used_count > 1 {
+		executor.batch_slots = min(cfg.expert_used_count, QWEN4_VK_HYBRID_BATCH_SLOTS)
+		executor.slot_stride = int(qwen4_vk_hybrid_align_up(
+			u64(cfg.expert_ff_len),
+			QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS,
+		))
+	}
+	activation_floats := max(executor.ff_capacity, executor.slot_stride*(executor.batch_slots-1)+cfg.expert_ff_len)
 	cpu_gate, gate_err := make([]f32, executor.ff_capacity, executor.allocator, loc)
 	if gate_err != nil {
 		return .Out_Of_Memory
@@ -2730,13 +2751,13 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.selected_weights, u64(cfg.expert_used_count*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_gate, u64(executor.ff_capacity*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_gate, u64(activation_floats*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_up, u64(executor.ff_capacity*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_up, u64(activation_floats*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_swiglu, u64(executor.ff_capacity*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_swiglu, u64(activation_floats*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(
@@ -2823,7 +2844,7 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			block.ffn_gate_inp_shexp,
 		}
 		for view, weight_index in views {
-			if weight_index != int(Qwen4_Vk_Hybrid_Dense.Router) && !layer_data.shared_gpu {
+			if weight_index == int(Qwen4_Vk_Hybrid_Dense.Router) || !layer_data.shared_gpu {
 				continue
 			}
 			padded := qwen4_vk_hybrid_padded_weight_bytes(view)
@@ -2842,12 +2863,9 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			if err := qwen4_vk_hybrid_transfer_dense(executor, &layer_data.weights[weight_index], view.data, padded); err != .None {
 				return err
 			}
-			// The router stays host-resident: the CPU router streams its 2 MiB
-			// per block every token, so reclaiming it would turn routing into
-			// an NVMe page-fault walk. The shared expert is GPU-only here.
-			if weight_index != int(Qwen4_Vk_Hybrid_Dense.Router) {
-				qwen4_vk_hybrid_dontneed(executor, view.data)
-			}
+			// The shared expert is GPU-only here, so its host pages are dead.
+			// The router stays host-resident and is never uploaded.
+			qwen4_vk_hybrid_dontneed(executor, view.data)
 		}
 	}
 	return .None
@@ -3170,7 +3188,7 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 	// GEMV sets, eight HC sets and the three bind-time fused sets (GDN, QSA,
 	// PLE), plus eight global head/expand/silu/output sets.
 	set_count := u64(len(executor.layers))*QWEN4_VK_HYBRID_DENSE_COUNT +
-		u64(len(executor.slabs))*3 + 3
+		u64(len(executor.slabs))*u64(2+executor.batch_slots) + 3
 	if executor.trunk_enabled {
 		set_count += u64(len(executor.layers))*26 + 8
 	}
@@ -3207,7 +3225,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 			Qwen4_Vk_Hybrid_Gemv.F32,
 		}
 		for weight_index in 0 ..< QWEN4_VK_HYBRID_DENSE_COUNT {
-			if weight_index != int(Qwen4_Vk_Hybrid_Dense.Router) && !layer.shared_gpu {
+			if weight_index == int(Qwen4_Vk_Hybrid_Dense.Router) || !layer.shared_gpu {
 				continue
 			}
 			pipeline := &executor.pipelines.gemv[int(kernels[weight_index])]
@@ -3311,6 +3329,23 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 			return down_err
 		}
 		slab.down = down_set
+		slab.down_slots[0] = down_set
+		for batch_slot in 1 ..< executor.batch_slots {
+			slot_ranges := [3]Qwen4_Vk_Hybrid_Buffer_Range{
+				{buffer = buffer, offset = offset+executor.down_offset, range = executor.down_capacity},
+				{
+					buffer = &executor.buffers.expert_swiglu,
+					offset = u64(batch_slot*executor.slot_stride)*size_of(f32),
+					range  = u64(executor.weights.cfg.expert_ff_len)*size_of(f32),
+				},
+				{buffer = &executor.buffers.expert_outputs, range = executor.buffers.expert_outputs.size},
+			}
+			slot_set, slot_err := qwen4_vk_hybrid_make_expert_set(executor, layout_pipeline, slot_ranges[:])
+			if slot_err != .None {
+				return slot_err
+			}
+			slab.down_slots[batch_slot] = slot_set
+		}
 	}
 	return qwen4_vk_hybrid_create_trunk_descriptors(executor)
 }
@@ -4168,6 +4203,45 @@ qwen4_vk_hybrid_upload_f16_as_f32 :: proc(
 	return .None
 }
 
+// qwen4_vk_hybrid_reset_or_upload_bytes fills `dst` with zeroes on the device
+// (vkCmdFillBuffer) when the host source is all zero bytes, which is what a
+// `qwen4_state_reset` leaves behind. Anything else takes the staged upload.
+// Scanning the host bytes costs far less than moving them over PCIe.
+@(private)
+qwen4_vk_hybrid_reset_or_upload_bytes :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	src: []byte,
+	size: u64,
+) -> Qwen4_Vk_Hybrid_Error {
+	if size%4 == 0 && dst_offset%4 == 0 && mem.check_zero(src) {
+		if err := vk.zero_buffer(&executor.ctx, dst, dst_offset, size); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		return .None
+	}
+	return qwen4_vk_hybrid_upload_chunked(executor, dst, dst_offset, src, size)
+}
+
+// qwen4_vk_hybrid_reset_or_upload_f16 is the f16-history variant: an all-zero
+// host cache clears the f32 device region instead of widening and uploading it.
+@(private)
+qwen4_vk_hybrid_reset_or_upload_f16 :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	src: []u16,
+) -> Qwen4_Vk_Hybrid_Error {
+	if len(src) > 0 && dst_offset%4 == 0 && mem.check_zero(slice.to_bytes(src)) {
+		if err := vk.zero_buffer(&executor.ctx, dst, dst_offset, u64(len(src))*size_of(f32)); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		return .None
+	}
+	return qwen4_vk_hybrid_upload_f16_as_f32(executor, dst, dst_offset, src)
+}
+
 // qwen4_vk_hybrid_sync_trunk_state uploads the bound host state's recurrent,
 // KV, indexer and PLE histories into the device caches. It runs at bind time
 // and whenever a sequence restarts at position zero, so a `qwen4_state_reset`
@@ -4201,7 +4275,7 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 			if len(conv) < conv_elems || len(rec) < rec_elems {
 				return .Unsupported_Weights
 			}
-			if err := qwen4_vk_hybrid_upload_chunked(
+			if err := qwen4_vk_hybrid_reset_or_upload_bytes(
 				executor,
 				&bind.conv,
 				u64(layer_data.rec_slot)*bind.conv_stride,
@@ -4210,7 +4284,7 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 			); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_upload_chunked(
+			if err := qwen4_vk_hybrid_reset_or_upload_bytes(
 				executor,
 				&bind.recurrent,
 				u64(layer_data.rec_slot*rec_elems)*size_of(f32),
@@ -4226,16 +4300,16 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 				len(attn.idx_raw) < max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
 				return .Unsupported_Weights
 			}
-			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.k_cache, u64(slot)*bind.k_stride, attn.k[:max_seq*kv_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.k_cache, u64(slot)*bind.k_stride, attn.k[:max_seq*kv_dim]); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.v_cache, u64(slot)*bind.k_stride, attn.v[:max_seq*kv_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.v_cache, u64(slot)*bind.k_stride, attn.v[:max_seq*kv_dim]); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim]); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_upload_f16_as_f32(executor, &bind.idx_pool, u64(slot)*bind.idx_pool_stride, attn.idx_pooled[:pools*idx_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_pool, u64(slot)*bind.idx_pool_stride, attn.idx_pooled[:pools*idx_dim]); err != .None {
 				return err
 			}
 		}
@@ -4245,10 +4319,10 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 		if !ple.has_table || len(ple.conv_hist) == 0 || len(ple.conv_weight) == 0 {
 			return .Unsupported_Weights
 		}
-		if err := qwen4_vk_hybrid_upload_chunked(executor, &bind.ple_conv, 0, slice.to_bytes(ple.conv_hist), u64(len(ple.conv_hist))*size_of(f32)); err != .None {
+		if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.ple_conv, 0, slice.to_bytes(ple.conv_hist), u64(len(ple.conv_hist))*size_of(f32)); err != .None {
 			return err
 		}
-		if err := qwen4_vk_hybrid_upload_chunked(executor, &bind.ple_conv_weight, 0, slice.to_bytes(ple.conv_weight), u64(len(ple.conv_weight))*size_of(f32)); err != .None {
+		if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.ple_conv_weight, 0, slice.to_bytes(ple.conv_weight), u64(len(ple.conv_weight))*size_of(f32)); err != .None {
 			return err
 		}
 	}
