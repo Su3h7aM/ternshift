@@ -7,7 +7,7 @@
 // absolute position is pos = pos_offset + t. Buffers are token-major:
 //   Query/Key/Value/Gate/Index_Query: [token][...]
 //   Pool_Scores:  [token][pool]            (stride = seq_len / kpool)
-//   Token_Mask:   [token][seq_len + pool]  (token cells, then pool flags)
+//   Token_List:   [token][top_k + kpool]   (count, then sorted positions)
 //   K/V_Cache:    [absolute position][...] (persistent across batches)
 //   Index_Keys:   [absolute position][idx_dim] raw keys (full sequence)
 //   Pool_Keys:    [pool][idx_dim] persistent mean-pooled indexer cache
@@ -20,8 +20,8 @@
 // at pos_offset + t; 1 indexer query preparation per token and mean-pool
 // K-cache construction for pools completed by this batch (workgroups with
 // gl_WorkGroupID.y != 0 and x >= idx_heads return immediately); 2 causal
-// rectified index scores per token; 3 exact top-pool token mask per token;
-// 4 sparse masked causal online-softmax GQA per token.
+// rectified index scores per token; 3 exact top-pool token list per token;
+// 4 causal online-softmax GQA over that list or the dense prefix.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer Query {
@@ -63,9 +63,9 @@ layout(std430, binding = 11) buffer Pool_Keys {
 layout(std430, binding = 12) buffer Pool_Scores {
 	float values[];
 } pool_scores;
-layout(std430, binding = 13) buffer Token_Mask {
+layout(std430, binding = 13) buffer Token_List {
 	uint values[];
-} token_mask;
+} token_list;
 layout(std430, binding = 14) writeonly buffer Attention_Output {
 	float values[];
 } attention_output;
@@ -157,6 +157,38 @@ const uint QSA_KV_F16_BIT = 0x80000000u;
 // Operation 0 rotates Q in place inside q_packed; operation 4 reads the gate
 // from the same buffer. Output stays token-major [token][head][head_dim].
 const uint QSA_INTERLEAVED_BIT = 0x40000000u;
+
+uint pool_score_key(float score) {
+	uint bits = floatBitsToUint(score);
+	uint magnitude = bits & 0x7fffffffu;
+	if (magnitude > 0x7f800000u || bits == 0xff800000u) {
+		return 0u;
+	}
+	if (magnitude == 0u) {
+		return 0x80000000u;
+	}
+	return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+
+uint pool_score_cutoff(uint score_base, uint pool_count, uint select_count) {
+	if (select_count == 0u) {
+		return 0xffffffffu;
+	}
+	uint lane = gl_SubgroupInvocationID;
+	uint cutoff = 0u;
+	for (uint bit = 0x80000000u; bit != 0u; bit >>= 1u) {
+		uint candidate = cutoff | bit;
+		uint count = 0u;
+		for (uint pool = lane; pool < pool_count; pool += 64u) {
+			uint key = pool_score_key(pool_scores.values[score_base + pool]);
+			count += uint(key >= candidate);
+		}
+		if (subgroupAdd(count) >= select_count) {
+			cutoff = candidate;
+		}
+	}
+	return cutoff;
+}
 
 void main() {
 	uint lane = gl_SubgroupInvocationID;
@@ -316,54 +348,43 @@ void main() {
 		if (gl_WorkGroupID.x != 0u) {
 			return;
 		}
-		uint mask_stride = params.seq_len + pool_count_total;
-		uint mask_base = token * mask_stride;
-		for (uint i = lane; i < mask_stride; i += 64u) {
-			token_mask.values[mask_base + i] = 0u;
-		}
-		memoryBarrierBuffer();
-		barrier();
 		if (visible <= params.top_k) {
-			for (uint t = lane; t < visible; t += 64u) {
-				token_mask.values[mask_base + t] = 1u;
-			}
 			return;
 		}
+		uint list_base = token * (params.top_k + params.kpool);
 		uint select_count = min(min(pool_count_t, params.pool_top_k), params.top_k / params.kpool);
 		uint score_base = token * pool_count_total;
-		// Pool p is owned by lane p % 64: only the owner reads/writes its
-		// selected flag, so no cross-lane barrier is needed per round. Each
-		// lane keeps the lowest-index maximum of its pools (strict >), then a
-		// subgroup max plus min-index among ties reproduces the serial scan.
-		for (uint selected = 0u; selected < select_count; ++selected) {
-			uint lane_pool = pool_count_t;
-			float lane_score = -uintBitsToFloat(0x7f800000u);
-			for (uint pool = lane; pool < pool_count_t; pool += 64u) {
-				float score = pool_scores.values[score_base + pool];
-				if (score > lane_score
-					&& token_mask.values[mask_base + params.seq_len + pool] == 0u) {
-					lane_score = score;
-					lane_pool = pool;
-				}
-			}
-			float best_score = subgroupMax(lane_score);
-			uint best_pool = subgroupMin(lane_score == best_score ? lane_pool : pool_count_t);
-			if (best_pool >= pool_count_t) {
-				break;
-			}
-			if (lane == best_pool % 64u) {
-				token_mask.values[mask_base + params.seq_len + best_pool] = 1u;
-			}
-			uint first = best_pool * params.kpool;
-			for (uint member = lane; member < params.kpool; member += 64u) {
-				uint t = first + member;
-				if (t < visible) {
-					token_mask.values[mask_base + t] = 1u;
-				}
-			}
+		uint cutoff = pool_score_cutoff(score_base, pool_count_t, select_count);
+		uint above_cutoff = 0u;
+		for (uint pool = lane; pool < pool_count_t; pool += 64u) {
+			uint key = pool_score_key(pool_scores.values[score_base + pool]);
+			above_cutoff += uint(key > cutoff);
 		}
-		for (uint t = pool_count_t * params.kpool + lane; t < visible; t += 64u) {
-			token_mask.values[mask_base + t] = 1u;
+		uint ties_left = select_count - subgroupAdd(above_cutoff);
+		uint selected_tokens = 0u;
+		for (uint pool_base = 0u; pool_base < pool_count_t; pool_base += 64u) {
+			uint pool = pool_base + lane;
+			uint key = pool < pool_count_t ? pool_score_key(pool_scores.values[score_base + pool]) : 0u;
+			bool tied = key != 0u && key == cutoff;
+			uint tie_offset = subgroupExclusiveAdd(uint(tied));
+			bool selected = key > cutoff || (tied && tie_offset < ties_left);
+			ties_left -= min(ties_left, subgroupAdd(uint(tied)));
+			uint ordinal = subgroupExclusiveAdd(uint(selected));
+			if (selected) {
+				uint first = pool * params.kpool;
+				uint output_base = list_base + 1u + selected_tokens + ordinal * params.kpool;
+				for (uint member = 0u; member < params.kpool; ++member) {
+					token_list.values[output_base + member] = first + member;
+				}
+			}
+			selected_tokens += subgroupAdd(uint(selected)) * params.kpool;
+		}
+		uint tail = pool_count_t * params.kpool;
+		for (uint member = lane; member < visible - tail; member += 64u) {
+			token_list.values[list_base + 1u + selected_tokens + member] = tail + member;
+		}
+		if (lane == 0u) {
+			token_list.values[list_base] = selected_tokens + visible - tail;
 		}
 		return;
 	}
@@ -378,7 +399,9 @@ void main() {
 		uint query_base = token * q_count + head * params.head_dim;
 		uint query_read = interleaved ? token * 2u * q_count + head * 2u * params.head_dim : query_base;
 		uint gate_base = interleaved ? query_read + params.head_dim : query_base;
-		uint mask_base = token * (params.seq_len + pool_count_total);
+		uint list_base = token * (params.top_k + params.kpool);
+		bool sparse = visible > params.top_k;
+		uint attention_count = sparse ? token_list.values[list_base] : visible;
 		if (kv_f16) {
 			uint d0 = lane << 1u;
 			uint d1 = (lane + 64u) << 1u;
@@ -390,10 +413,8 @@ void main() {
 			float running_sum = 0.0;
 			uint kv_pair_stride = kv_dim >> 1u;
 			uint head_pair_base = cache_head_base >> 1u;
-			for (uint t = 0u; t < visible; ++t) {
-				if (token_mask.values[mask_base + t] == 0u) {
-					continue;
-				}
+			for (uint item = 0u; item < attention_count; ++item) {
+				uint t = sparse ? token_list.values[list_base + 1u + item] : item;
 				uint pair_base = t * kv_pair_stride + head_pair_base;
 				vec2 k0 = unpackHalf2x16(k_cache.values[pair_base + lane]);
 				vec2 k1 = unpackHalf2x16(k_cache.values[pair_base + lane + 64u]);
@@ -427,10 +448,8 @@ void main() {
 		}
 		float running_max = -uintBitsToFloat(0x7f800000u);
 		float running_sum = 0.0;
-		for (uint t = 0u; t < visible; ++t) {
-			if (token_mask.values[mask_base + t] == 0u) {
-				continue;
-			}
+		for (uint item = 0u; item < attention_count; ++item) {
+			uint t = sparse ? token_list.values[list_base + 1u + item] : item;
 			uint cache_base = t * kv_dim + cache_head_base;
 			float partial = 0.0;
 			for (uint part = 0u; part < 4u; ++part) {

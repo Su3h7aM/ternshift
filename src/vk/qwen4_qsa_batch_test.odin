@@ -37,6 +37,120 @@ QWEN4_QSA_BATCH_TOLERANCE :: f32(1.0e-5)
 QWEN4_QSA_BATCH_LAYERS :: 10
 QWEN4_QSA_BATCH_BENCH_PASSES :: 3
 
+qwen4_qsa_batch_list_stride :: proc(seq_len: int) -> int {
+	return seq_len <= QWEN4_QSA_TOP_K ? 1 : QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL
+}
+
+qwen4_qsa_batch_expect_token_list :: proc(t: ^testing.T, row: int, got: []u32, expected: []bool) {
+	count := 0
+	for selected, position in expected {
+		if selected {
+			if !testing.expectf(t, got[count+1] == u32(position), "row %d position %d: got %d, want %d", row, count, got[count+1], position) {
+				return
+			}
+			count += 1
+		}
+	}
+	testing.expect_value(t, got[0], u32(count))
+}
+
+@(test)
+qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA pool rank test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	if ctx.caps.subgroup_size != 64 {
+		return
+	}
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+	seq_len :: 64_001
+	token_count :: 3
+	pools :: seq_len/QWEN4_QSA_KPOOL
+	list_stride :: QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL
+	scores := make([]f32, token_count*pools)
+	defer delete(scores)
+	for pool in 0 ..< pools {
+		switch {
+		case pool%317 == 0:
+			scores[pool] = math.INF_F32
+		case pool%313 == 0:
+			scores[pool] = transmute(f32)u32(0x7fc0_0000)
+		case pool%311 == 0:
+			scores[pool] = -math.INF_F32
+		case:
+			scores[pool] = f32(pool%13-6)
+		}
+		scores[pools+pool] = -math.INF_F32
+		scores[2*pools+pool] = transmute(f32)u32(0x7fc0_0000)
+	}
+	scores[pools+1] = -2
+	scores[pools+64] = -1
+	scores_buffer, scores_ok := qwen4_upload_f32(t, &ctx, scores)
+	if !scores_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &scores_buffer)
+	list, list_err := create_buffer(&ctx, token_count*list_stride*size_of(u32), .Readback)
+	if !testing.expect_value(t, list_err, Vk_Error.None) {
+		return
+	}
+	defer destroy_buffer(&ctx, &list)
+	buffers: [16]^Buffer
+	for &buffer in buffers {
+		buffer = &scores_buffer
+	}
+	buffers[13] = &list
+	command, command_err := cmd_begin(&ctx)
+	if !testing.expect_value(t, command_err, Vk_Error.None) {
+		return
+	}
+	defer cmd_cancel(&command)
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+		return
+	}
+	params := qwen4_qsa_batch_params(3, seq_len, seq_len-token_count, token_count)
+	cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+	cmd_dispatch(&command, 1, token_count)
+	cmd_barrier_host_read(&command)
+	if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+		return
+	}
+
+	working_scores := make([]f32, pools)
+	defer delete(working_scores)
+	expected := make([]bool, seq_len)
+	defer delete(expected)
+	actual := slice.from_ptr((^u32)(list.mapped), token_count*list_stride)
+	for row in 0 ..< token_count {
+		visible := seq_len-token_count+row+1
+		visible_pools := visible/QWEN4_QSA_KPOOL
+		selected: [QWEN4_QSA_POOL_TOP_K]int
+		count := cpu.qwen4_qsa_select_pools(
+			selected[:], scores[row*pools:][:pools], working_scores, nil,
+			visible_pools, QWEN4_QSA_TOP_K, QWEN4_QSA_KPOOL,
+		)
+		slice.zero(expected)
+		for pool in selected[:count] {
+			for position in pool*QWEN4_QSA_KPOOL ..< (pool+1)*QWEN4_QSA_KPOOL {
+				expected[position] = true
+			}
+		}
+		for position in visible_pools*QWEN4_QSA_KPOOL ..< visible {
+			expected[position] = true
+		}
+		qwen4_qsa_batch_expect_token_list(t, row, actual[row*list_stride:][:list_stride], expected[:visible])
+	}
+}
+
 qwen4_qsa_batch_expect_max_abs :: proc(t: ^testing.T, got, want: []f32, label: string) {
 	if len(got) != len(want) {
 		testing.expectf(t, false, "%s: got %d values, want %d", label, len(got), len(want))
@@ -46,6 +160,10 @@ qwen4_qsa_batch_expect_max_abs :: proc(t: ^testing.T, got, want: []f32, label: s
 	worst := 0
 	for i in 0..<len(want) {
 		error := math.abs(got[i] - want[i])
+		if math.is_nan(error) {
+			testing.expectf(t, false, "%s: non-finite comparison at %d (got %v, want %v)", label, i, got[i], want[i])
+			return
+		}
 		if error > max_error {
 			max_error = error
 			worst = i
@@ -120,7 +238,7 @@ qwen4_qsa_batch_run_case :: proc(
 	pool_total := seq_len / QWEN4_QSA_KPOOL
 	first_pool := pos_offset / QWEN4_QSA_KPOOL
 	new_pools := pool_total - first_pool
-	mask_stride := seq_len + pool_total
+	list_stride := qwen4_qsa_batch_list_stride(seq_len)
 	label := fmt.aprintf("batch P0=%d T=%d", pos_offset, token_count)
 	defer delete(label)
 
@@ -209,7 +327,7 @@ qwen4_qsa_batch_run_case :: proc(
 	for &value in scores_expected {
 		value = -math.INF_F32
 	}
-	mask_expected := make([]u32, token_count*mask_stride)
+	mask_expected := make([]bool, token_count*seq_len)
 	defer delete(mask_expected)
 	pool_members := make([]int, pool_total*QWEN4_QSA_KPOOL)
 	defer delete(pool_members)
@@ -280,26 +398,12 @@ qwen4_qsa_batch_run_case :: proc(
 				mask_bool[i] = false
 			}
 			cpu.qwen4_qsa_build_mask(mask_bool, selected[:selected_count], pool_members, tail, visible, QWEN4_QSA_KPOOL)
-			mask_row := mask_expected[local*mask_stride:(local+1)*mask_stride]
-			for i in 0..<visible {
-				if mask_bool[i] {
-					mask_row[i] = 1
-				}
-			}
-			if visible > QWEN4_QSA_TOP_K {
-				for i in 0..<selected_count {
-					mask_row[seq_len+selected[i]] = 1
-				}
-			}
 		} else {
 			for i in 0..<visible {
 				mask_bool[i] = true
 			}
-			mask_row := mask_expected[local*mask_stride:(local+1)*mask_stride]
-			for i in 0..<visible {
-				mask_row[i] = 1
-			}
 		}
+		copy(mask_expected[local*seq_len:][:visible], mask_bool[:visible])
 		qwen4_qsa_reference_attention(
 			attention_expected[local*q_count:(local+1)*q_count],
 			q_row,
@@ -381,13 +485,13 @@ qwen4_qsa_batch_run_case :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &scores_buffer)
-	mask_zero := make([]u32, token_count*mask_stride)
-	defer delete(mask_zero)
-	mask_buffer, mask_ok := qwen4_upload_raw(t, ctx, slice.to_bytes(mask_zero))
-	if !mask_ok {
+	list_zero := make([]u32, token_count*list_stride)
+	defer delete(list_zero)
+	list_buffer, list_ok := qwen4_upload_raw(t, ctx, slice.to_bytes(list_zero))
+	if !list_ok {
 		return
 	}
-	defer destroy_buffer(ctx, &mask_buffer)
+	defer destroy_buffer(ctx, &list_buffer)
 	attention_zero := make([]f32, token_count*q_count)
 	defer delete(attention_zero)
 	attention_buffer, attention_ok := qwen4_upload_f32(t, ctx, attention_zero)
@@ -415,7 +519,7 @@ qwen4_qsa_batch_run_case :: proc(
 		&ik_norm_buffer,
 		&pool_keys_buffer,
 		&scores_buffer,
-		&mask_buffer,
+		&list_buffer,
 		&attention_buffer,
 		&gate_buffer,
 	}
@@ -512,31 +616,19 @@ qwen4_qsa_batch_run_case :: proc(
 	)
 	testing.expectf(t, invalid_score_mismatches == 0, "%s: %d causal-invalid scores not -inf", label, invalid_score_mismatches)
 
-	mask_bytes := make([]u8, token_count*mask_stride*size_of(u32))
-	defer delete(mask_bytes)
-	if err := download_bytes(ctx, &mask_buffer, mask_bytes); err != .None {
-		testing.expectf(t, false, "%s: mask download: %s", label, vk_error_string(err))
+	list_bytes := make([]u8, token_count*list_stride*size_of(u32))
+	defer delete(list_bytes)
+	if err := download_bytes(ctx, &list_buffer, list_bytes); err != .None {
+		testing.expectf(t, false, "%s: token list download: %s", label, vk_error_string(err))
 		return
 	}
-	mask_got := slice.reinterpret([]u32, mask_bytes)
-	mask_mismatches := 0
-	pool_flag_mismatches := 0
-	for i in 0..<len(mask_expected) {
-		if mask_got[i] != mask_expected[i] {
-			mask_mismatches += 1
-			if i%mask_stride >= seq_len {
-				pool_flag_mismatches += 1
-			}
+	token_lists := slice.reinterpret([]u32, list_bytes)
+	for row in 0 ..< token_count {
+		visible := pos_offset+row+1
+		if visible > QWEN4_QSA_TOP_K {
+			qwen4_qsa_batch_expect_token_list(t, row, token_lists[row*list_stride:][:list_stride], mask_expected[row*seq_len:][:visible])
 		}
 	}
-	fmt.printfln(
-		"%s mask: mismatches=%d selected_pool_mismatches=%d",
-		label,
-		mask_mismatches,
-		pool_flag_mismatches,
-	)
-	testing.expectf(t, pool_flag_mismatches == 0, "%s: selected pool mismatches: %d", label, pool_flag_mismatches)
-	testing.expectf(t, mask_mismatches == 0, "%s: token mask mismatches: %d", label, mask_mismatches)
 
 	attention_got, attention_ok2 := qwen4_download_f32(t, ctx, &attention_buffer, token_count*q_count)
 	if !attention_ok2 {
@@ -559,7 +651,7 @@ qwen4_qsa_batch_benchmark :: proc(
 	idx_q_count := QWEN4_QSA_IDX_HEADS * QWEN4_QSA_IDX_DIM
 	pool_total := seq_len / QWEN4_QSA_KPOOL
 	new_pools := pool_total - pos_offset / QWEN4_QSA_KPOOL
-	mask_stride := seq_len + pool_total
+	list_stride := qwen4_qsa_batch_list_stride(seq_len)
 
 	query := make([]f32, token_count*q_count)
 	defer delete(query)
@@ -592,8 +684,8 @@ qwen4_qsa_batch_benchmark :: proc(
 	defer delete(pool_keys)
 	scores := make([]f32, token_count*pool_total)
 	defer delete(scores)
-	mask := make([]u32, token_count*mask_stride)
-	defer delete(mask)
+	token_list := make([]u32, token_count*list_stride)
+	defer delete(token_list)
 	attention := make([]f32, token_count*q_count)
 	defer delete(attention)
 
@@ -662,11 +754,11 @@ qwen4_qsa_batch_benchmark :: proc(
 		return 0
 	}
 	defer destroy_buffer(ctx, &scores_buffer)
-	mask_buffer, mask_ok := qwen4_upload_raw(t, ctx, slice.to_bytes(mask))
-	if !mask_ok {
+	list_buffer, list_ok := qwen4_upload_raw(t, ctx, slice.to_bytes(token_list))
+	if !list_ok {
 		return 0
 	}
-	defer destroy_buffer(ctx, &mask_buffer)
+	defer destroy_buffer(ctx, &list_buffer)
 	attention_buffer, ok14 := qwen4_upload_f32(t, ctx, attention)
 	if !ok14 {
 		return 0
@@ -692,7 +784,7 @@ qwen4_qsa_batch_benchmark :: proc(
 		&ik_norm_buffer,
 		&pool_keys_buffer,
 		&scores_buffer,
-		&mask_buffer,
+		&list_buffer,
 		&attention_buffer,
 		&gate_buffer,
 	}
@@ -787,6 +879,7 @@ qwen4_qsa_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 12, 4, 0xa101)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 0, 16, 0xa201)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, QWEN4_QSA_TOP_K-2, 4, 0xa401)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2556, 4, 0xa301)
 }
 

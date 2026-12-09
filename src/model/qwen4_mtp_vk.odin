@@ -233,7 +233,7 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	index_keys:   vk.Buffer,
 	pool_keys:    vk.Buffer,
 	pool_scores:  vk.Buffer,
-	token_mask:   vk.Buffer,
+	token_list:   vk.Buffer,
 	// The upload staging chunk. It is destroyed at the end of init and is zero
 	// in every ready state; only the host-crossing activations below stay
 	// host-visible in steady state.
@@ -1511,7 +1511,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	mtp_alloc(state, &b.index_keys, u64(state.max_seq*d.idx_dim*size_of(f32)), .Device_Local)
 	mtp_alloc(state, &b.pool_keys, u64(pool_cap*d.idx_dim*size_of(f32)), .Device_Local)
 	mtp_alloc(state, &b.pool_scores, u64(pool_cap*size_of(f32)), .Device_Local)
-	mtp_alloc(state, &b.token_mask, u64((state.max_seq+pool_cap)*size_of(u32)), .Device_Local)
+	mtp_alloc(state, &b.token_list, u64(qwen4_vk_qsa_list_words(state.max_seq, d.kpool)*size_of(u32)), .Device_Local)
 
 	// Only the activations the host crosses between the two submissions are
 	// host-visible; everything else is device-local scratch.
@@ -1882,7 +1882,7 @@ mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qw
 		mtp_whole(b.norm_idx_k),
 		mtp_whole(b.pool_keys),
 		mtp_whole(b.pool_scores),
-		mtp_whole(b.token_mask),
+		mtp_whole(b.token_list),
 		mtp_whole(b.attn_context),
 		mtp_whole(b.attn_gate),
 	}

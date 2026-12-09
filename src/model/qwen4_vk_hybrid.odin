@@ -721,7 +721,7 @@ Qwen4_Vk_Hybrid_Bind_State :: struct {
 	idx_raw:          vk.Buffer,
 	idx_pool:         vk.Buffer,
 	pool_scores:      vk.Buffer,
-	token_mask:       vk.Buffer,
+	token_list:       vk.Buffer,
 	ple_conv:         vk.Buffer,
 	ple_conv_weight:  vk.Buffer,
 	conv_stride:      u64,
@@ -729,7 +729,7 @@ Qwen4_Vk_Hybrid_Bind_State :: struct {
 	idx_raw_stride:   u64,
 	idx_pool_stride:  u64,
 	score_stride:     u64,
-	mask_stride:      u64,
+	list_stride:      u64,
 }
 
 // Qwen4_Vk_Hybrid_Slab is one L1 expert slot: the chunk that owns it, the byte
@@ -4864,7 +4864,7 @@ qwen4_vk_hybrid_destroy_bind_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	bind := &executor.trunk_bind
 	buffers := [10]^vk.Buffer{
 		&bind.recurrent, &bind.conv, &bind.k_cache, &bind.v_cache, &bind.idx_raw,
-		&bind.idx_pool, &bind.pool_scores, &bind.token_mask, &bind.ple_conv, &bind.ple_conv_weight,
+		&bind.idx_pool, &bind.pool_scores, &bind.token_list, &bind.ple_conv, &bind.ple_conv_weight,
 	}
 	for &buffer in buffers {
 		vk.destroy_buffer(&executor.ctx, buffer)
@@ -5362,8 +5362,8 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	bind.idx_pool_stride = qwen4_vk_hybrid_align_up(idx_pool_layer, alignment)
 	score_layer := u64(pools)*size_of(f32)
 	bind.score_stride = qwen4_vk_hybrid_align_up(score_layer, alignment)
-	mask_layer := u64(state.max_seq+pools)*size_of(f32)
-	bind.mask_stride = qwen4_vk_hybrid_align_up(mask_layer, alignment)
+	list_layer := u64(qwen4_vk_qsa_list_words(state.max_seq, qwen4_state_compress_ratio(cfg)))*size_of(u32)
+	bind.list_stride = qwen4_vk_hybrid_align_up(list_layer, alignment)
 
 	rec_count := 0
 	attn_count := 0
@@ -5388,7 +5388,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		{&bind.idx_raw, max(u64(attn_count)*bind.idx_raw_stride, 1)},
 		{&bind.idx_pool, max(u64(attn_count)*bind.idx_pool_stride, 1)},
 		{&bind.pool_scores, max(u64(attn_count)*bind.score_stride, 1)},
-		{&bind.token_mask, max(u64(attn_count)*bind.mask_stride, 1)},
+		{&bind.token_list, max(u64(attn_count)*bind.list_stride, 1)},
 	}
 	for allocation in allocations {
 		if err := qwen4_vk_hybrid_create_buffer(executor, allocation.buffer, allocation.bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); err != .None {
@@ -5450,7 +5450,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)]},
 				{buffer = &bind.idx_pool, offset = slot*bind.idx_pool_stride, size = idx_pool_layer},
 				{buffer = &bind.pool_scores, offset = slot*bind.score_stride, size = score_layer},
-				{buffer = &bind.token_mask, offset = slot*bind.mask_stride, size = mask_layer},
+				{buffer = &bind.token_list, offset = slot*bind.list_stride, size = list_layer},
 				{buffer = &tb.attn_out_buf},
 				{buffer = &tb.q_packed},
 			}
@@ -5700,6 +5700,14 @@ qwen4_vk_hybrid_record_gdn :: proc(
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 		width, v_dim, 0,
 	)
+}
+
+@(private)
+qwen4_vk_qsa_list_words :: proc(max_seq, kpool: int) -> int {
+	if max_seq <= cpu.QWEN4_QSA_TOP_K {
+		return 1
+	}
+	return cpu.QWEN4_QSA_TOP_K+kpool
 }
 
 // qwen4_vk_hybrid_record_qsa records one full-attention mixer at `pos`: the
