@@ -38,6 +38,7 @@ GEMV_M_Q56_WEIGHT_TAIL_BYTES :: 16
 // timed dispatch writes its own output block so dispatches cannot alias.
 GEMV_M_Q56_WARMUP_DISPATCHES :: 400
 GEMV_M_Q56_BENCH_DISPATCHES :: 25
+GEMV_M_Q56_DISPATCHES_PER_SUBMIT :: 8
 
 // Gemv_M_Q56_Kind selects which quant the generic harness below drives.
 Gemv_M_Q56_Kind :: enum {
@@ -555,8 +556,8 @@ test_lfm3_vk_gemv_m_q56_parity :: proc(t: ^testing.T) {
 	}
 }
 
-// gemv_m_q56_bench times `repeats` dispatches of M=m inside one submission and
-// returns milliseconds per dispatch from GPU timestamps.
+// gemv_m_q56_bench returns milliseconds per dispatch from GPU timestamps.
+// Bound submissions for the vocabulary projection, including warmup.
 gemv_m_q56_bench :: proc(
 	t: ^testing.T,
 	h: ^Gemv_M_Q56_Harness,
@@ -569,39 +570,52 @@ gemv_m_q56_bench :: proc(
 	}
 	defer vk.destroy_timestamp_queries(h.ctx, &queries)
 
-	command, command_err := vk.cmd_begin(h.ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "gemv m q56 bench command buffer: %s", vk.vk_error_string(command_err))
-		return 0, false
-	}
-	vk.cmd_reset_timestamps(&command, &queries)
-	vk.cmd_bind_pipeline(&command, &h.pipeline)
-	if bind_err := vk.cmd_bind_buffers(
-		&command,
-		h.set,
-		[]^vk.Buffer{&h.weights, &h.x, &h.y},
-	); bind_err != .None {
-		vk.cmd_cancel(&command)
-		testing.expectf(t, false, "gemv m q56 bench descriptor bind: %s", vk.vk_error_string(bind_err))
-		return 0, false
-	}
-	for index in 0 ..< GEMV_M_Q56_WARMUP_DISPATCHES {
-		gemv_m_q56_record(&command, h, n, k, m, 0, (index & 1) * n * m)
-	}
-	vk.cmd_write_timestamp(&command, &queries, 0)
-	for index in 0 ..< repeats {
-		gemv_m_q56_record(&command, h, n, k, m, 0, index * n * m)
-	}
-	vk.cmd_write_timestamp(&command, &queries, 1)
-	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "gemv m q56 bench submit: %s", vk.vk_error_string(submit_err))
-		return 0, false
-	}
+	nanoseconds: u64
+	timing_phases := [?]bool{false, true}
+	for timed in timing_phases {
+		dispatches := timed ? repeats : GEMV_M_Q56_WARMUP_DISPATCHES
+		for start := 0; start < dispatches; start += GEMV_M_Q56_DISPATCHES_PER_SUBMIT {
+			command, command_err := vk.cmd_begin(h.ctx)
+			if command_err != .None {
+				testing.expectf(t, false, "gemv m q56 bench command buffer: %s", vk.vk_error_string(command_err))
+				return 0, false
+			}
+			vk.cmd_bind_pipeline(&command, &h.pipeline)
+			if bind_err := vk.cmd_bind_buffers(
+				&command,
+				h.set,
+				[]^vk.Buffer{&h.weights, &h.x, &h.y},
+			); bind_err != .None {
+				vk.cmd_cancel(&command)
+				testing.expectf(t, false, "gemv m q56 bench descriptor bind: %s", vk.vk_error_string(bind_err))
+				return 0, false
+			}
+			if timed {
+				vk.cmd_reset_timestamps(&command, &queries)
+				vk.cmd_write_timestamp(&command, &queries, 0)
+			}
+			count := min(GEMV_M_Q56_DISPATCHES_PER_SUBMIT, dispatches - start)
+			for index in 0 ..< count {
+				gemv_m_q56_record(&command, h, n, k, m, 0, index * n * m)
+			}
+			if timed {
+				vk.cmd_write_timestamp(&command, &queries, 1)
+			}
+			if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
+				testing.expectf(t, false, "gemv m q56 bench submit: %s", vk.vk_error_string(submit_err))
+				return 0, false
+			}
+			if !timed {
+				continue
+			}
 
-	nanoseconds, elapsed_err := vk.elapsed_ns(h.ctx, queries, 0, 1)
-	if elapsed_err != .None {
-		testing.expectf(t, false, "gemv m q56 bench timestamps: %s", vk.vk_error_string(elapsed_err))
-		return 0, false
+			batch_ns, elapsed_err := vk.elapsed_ns(h.ctx, queries, 0, 1)
+			if elapsed_err != .None {
+				testing.expectf(t, false, "gemv m q56 bench timestamps: %s", vk.vk_error_string(elapsed_err))
+				return 0, false
+			}
+			nanoseconds += batch_ns
+		}
 	}
 	if nanoseconds == 0 {
 		testing.expectf(t, false, "gemv m q56 bench must have a positive GPU duration")
@@ -634,7 +648,7 @@ test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
 		defer delete(x)
 
 		harness: Gemv_M_Q56_Harness
-		y_floats := shape.n * GEMV_M_Q56_MAX * (GEMV_M_Q56_BENCH_DISPATCHES + 1)
+		y_floats := shape.n * GEMV_M_Q56_MAX * GEMV_M_Q56_DISPATCHES_PER_SUBMIT
 		if !gemv_m_q56_harness_begin(t, &ctx, &harness, gemv_m_q56_kind_shader(shape.kind), weights, x, y_floats) {
 			return
 		}
