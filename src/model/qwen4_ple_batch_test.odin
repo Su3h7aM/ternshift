@@ -235,6 +235,16 @@ test_qwen4_ple_batch_parity_dedup_overflow :: proc(t: ^testing.T) {
 		testing.expect_value(t, scratch.miss_rows[index], want_warm[index])
 	}
 	testing.expect(t, ple_batch_expect_bits(t, got, want), "warm batch embeddings must stay bit-exact")
+
+	duplicates := []i32{55, 55, 55, 55, 55, 55, 55, 55, 55, 55}
+	unique, hits, reads, fetch_ok = qwen4_ple_batch_fetch(&cache, &scratch, duplicates, got)
+	testing.expect(t, fetch_ok)
+	testing.expect_value(t, unique, 1)
+	testing.expect_value(t, hits, 0)
+	testing.expect_value(t, reads, 1)
+	if ple_batch_reference(t, table, duplicates, want) {
+		testing.expect(t, ple_batch_expect_bits(t, got, want))
+	}
 }
 
 @(test)
