@@ -62,3 +62,11 @@ The CLI inference watchdog exits with status 1 when a Vulkan fence wait returns 
 ## Validation
 
 On base `33de153`, `mise run check`, `mise run test` and `mise run test-asan` passed. The normal and ASan gates each completed 465 cases on the RX 580 with one test thread and a two-second physical fence stop. No stop triggered. The LFM3 split prefill comparison gave the same top token, logit cosine 1.000000000 and maximum absolute error 0.000138 for 130 rows versus 129 rows followed by one decode step. The long llama.cpp workload was left out of physical validation.
+
+## Qwen4 Performance follow-up
+
+The fixed `2^31` budget reduced warm Qwen4 pp512 from 226.04 to 102.44 tok/s in the regression bisect. Seven smaller chunks repeated the layer and expert setup work. The revised budget permits a 512-row short prefill on timestamp-capable devices. A timestamp pair around each reusable batch submission measures device execution time, including expert batches that overlap CPU work. After a chunk with a submission above 125 ms, scale the work budget down for later chunks. At long context the geometry estimate weights the pooled index scan more heavily. Balanced, vocabulary scoring and devices without usable timestamp queries retain the smaller geometry limits. The fence watchdog still applies to each wait. The first chunk uses a geometry estimate, so the 125 ms feedback threshold is a target for subsequent chunks.
+
+On the RX 580, the matched three-repetition A/B measured 228.70 ± 1.93 tok/s at `33de153b` and 233.79 ± 3.21 tok/s with the revised budget on `0e8596d` (+2.23%). Both builds used `-o:speed -microarch:native -no-bounds-check`, eight threads, Vulkan Performance, pp512, no generation and the Qwen4-35B-A3B UD-Q4_K_S checkpoint. The benchmark warmed the engine before the timed repetitions. At process start the baseline and candidate respectively had 15.11 and 15.12 GiB of the first shard resident, with 0.04 GiB of the second shard resident in both cases.
+
+The candidate's separate diagnostic pass measured a 77.187 ms maximum GPU submission (182 of 183 recorded submissions timed), a 6.376 ms maximum dispatch and a 58.209 ms maximum fence wait. No two-second fence, clock or kernel-log stop triggered in the A/B run.

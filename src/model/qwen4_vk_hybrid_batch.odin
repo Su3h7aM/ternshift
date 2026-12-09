@@ -62,6 +62,12 @@ QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
 // instead of once per 128-token slice.
 QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 512
 
+@(private)
+QWEN4_PREFILL_STARTUP_WORK :: u64(1) << 34
+
+@(private)
+QWEN4_PREFILL_TARGET_NS :: u64(125_000_000)
+
 // QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS bounds the mapped logits buffer below
 // common Vulkan storage-buffer range limits while retaining token-parallel
 // prefill for all-position scoring.
@@ -235,6 +241,8 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	combine_pipe: vk.Compute_Pipeline,
 	combine_set:  vulkan.DescriptorSet,
 	submit:       vk.Command_Resources,
+	prefill_timing: vk.Submission_Sample,
+	prefill_work_budget: u64,
 	// Token-major activation graph.
 	res_b:          vk.Buffer,
 	normed_down_b:  vk.Buffer,
@@ -454,6 +462,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	allocator := batch.allocator
 	if executor.ctx.device != nil {
 		vk.destroy_command_resources(&executor.ctx, &batch.submit)
+		vk.destroy_timestamp_queries(&executor.ctx, &batch.prefill_timing.queries)
 		vk.descriptor_arena_destroy(&executor.ctx, &batch.descriptors)
 		// Only owning buffers are destroyed here: the phase-aliased buffers
 		// share their owner's handle (see alloc_buffers) and must not be
@@ -1631,6 +1640,14 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		return combine_err
 	}
 	batch.combine_set = combine_set
+	if !executor.ctx.low_priority && executor.ctx.compute_timestamp_bits > 0 {
+		last_result := executor.ctx.last_result
+		batch.prefill_timing.queries, _ = vk.create_timestamp_queries(&executor.ctx, 2)
+		executor.ctx.last_result = last_result
+		if batch.prefill_timing.queries.pool != 0 {
+			batch.prefill_work_budget = QWEN4_PREFILL_STARTUP_WORK
+		}
+	}
 	batch.bind_rec = bind.recurrent.handle
 	batch.bind_conv = bind.conv.handle
 	batch.bind_k = bind.k_cache.handle
@@ -3415,14 +3432,12 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_prefill_rows :: proc(
-	ctx: ^vk.Compute_Context,
+qwen4_vk_hybrid_prefill_work :: proc(
 	cfg: ^Qwen4_Config,
-	requested, pos: int,
+	visible: int,
 	score_rows: bool,
-) -> int {
-	row_limit := ctx.low_priority ? min(requested, BALANCED_GPU_SUBMIT_TOKENS) : requested
-	visible := pos + row_limit
+	index_cost: u64 = 1,
+) -> u64 {
 	pools := u64(qwen4_state_pool_count(cfg, visible))
 	width := u64(cfg.embedding_length)
 	qkv_width := 2 * u64(cfg.head_count * cfg.ssm_state_size + cfg.ssm_inner_size)
@@ -3431,11 +3446,38 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 	attention := u64(min(visible, cpu.QWEN4_QSA_TOP_K + max(0, qwen4_state_compress_ratio(cfg)-1))) *
 		u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length)
 	experts := width * u64(cfg.expert_used_count) * u64(cfg.expert_ff_len) * 3
-	work := max(width * qkv_width, gdn, index + attention, experts)
+	work := max(width * qkv_width, gdn, index * index_cost + attention, experts)
 	if score_rows {
 		work = max(work, width * u64(cfg.vocab_size))
 	}
-	return vk.prefill_rows(ctx, row_limit, work)
+	return work
+}
+
+@(private)
+qwen4_vk_hybrid_prefill_rows :: proc(
+	ctx: ^vk.Compute_Context,
+	cfg: ^Qwen4_Config,
+	requested, pos: int,
+	score_rows: bool,
+	performance_budget: u64,
+) -> int {
+	row_limit := ctx.low_priority ? min(requested, BALANCED_GPU_SUBMIT_TOKENS) : requested
+	if ctx.low_priority || score_rows || performance_budget == 0 {
+		work := qwen4_vk_hybrid_prefill_work(cfg, pos + row_limit, score_rows)
+		return vk.prefill_rows(ctx, row_limit, work)
+	}
+	work := qwen4_vk_hybrid_prefill_work(cfg, pos + row_limit, false, index_cost = 4)
+	return vk.prefill_rows(ctx, row_limit, work, performance_budget)
+}
+
+@(private)
+qwen4_vk_hybrid_prefill_budget_after_sample :: proc(
+	budget, work, duration_ns: u64,
+) -> u64 {
+	if duration_ns <= QWEN4_PREFILL_TARGET_NS {
+		return budget
+	}
+	return min(budget, max(1, work * QWEN4_PREFILL_TARGET_NS / duration_ns))
 }
 
 // qwen4_vk_hybrid_forward_batch feeds `tokens` through the hybrid executor
@@ -3508,9 +3550,10 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}
 	for offset := 0; offset < len(tokens); {
+		batch := executor.batch
 		count := qwen4_vk_hybrid_prefill_rows(
 			&executor.ctx, &weights.cfg, min(chunk_tokens, len(tokens)-offset), start_pos+offset,
-			all_logits != nil,
+			all_logits != nil, batch.prefill_work_budget,
 		)
 		last := offset+count == len(tokens)
 		chunk_logits: []f32
@@ -3518,6 +3561,11 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			vocab := weights.cfg.vocab_size
 			chunk_logits = all_logits[offset*vocab:][:count*vocab]
 		}
+		if batch.prefill_work_budget > 0 && all_logits == nil {
+			batch.prefill_timing.max_ns = 0
+			batch.submit.timing = &batch.prefill_timing
+		}
+		defer batch.submit.timing = nil
 		if chunk_err := qwen4_vk_hybrid_batch_run_chunk(
 			weights, state, work_scratch, pool, executor,
 			tokens[offset:offset+count], start_pos+offset,
@@ -3526,6 +3574,14 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			return nil, chunk_err
 		}
 		offset += count
+		if batch.submit.timing != nil {
+			work_per_row := qwen4_vk_hybrid_prefill_work(
+				&weights.cfg, start_pos + offset, false, index_cost = 4,
+			)
+			batch.prefill_work_budget = qwen4_vk_hybrid_prefill_budget_after_sample(
+				batch.prefill_work_budget, work_per_row * u64(count), batch.prefill_timing.max_ns,
+			)
+		}
 	}
 	if !compute_logits {
 		if all_logits != nil {
