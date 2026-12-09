@@ -29,8 +29,10 @@
 // gl_WorkGroupID.y != 0 and x >= idx_heads return immediately); 2 causal
 // rectified index scores per token; 3 exact top-pool token list per token;
 // 4 causal online-softmax GQA over that list or the dense prefix;
-// 5 F16 decode attention partials; 6 merge the decode partials and gate.
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// 5 F16 decode attention partials; 6 merge the decode partials and gate;
+// 7/8/9 tiled decode ranking (sort, cutoff, emit).
+#define QSA_WORKGROUP_SIZE 64
+layout(local_size_x = QSA_WORKGROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
 #ifdef TERNSHIFT_PORTABLE
 #include "workgroup_subgroups.glsl"
 #endif
@@ -59,8 +61,8 @@ layout(std430, binding = 6) buffer V_Cache {
 layout(std430, binding = 7) buffer Index_Query {
 	float values[];
 } index_query;
-layout(std430, binding = 8) readonly buffer Index_Keys {
-	float values[];
+layout(std430, binding = 8) buffer Index_Keys {
+	uint values[];
 } index_keys;
 layout(std430, binding = 9) readonly buffer Index_Query_Norm {
 	float values[];
@@ -69,20 +71,20 @@ layout(std430, binding = 10) readonly buffer Index_Key_Norm {
 	float values[];
 } index_key_norm;
 layout(std430, binding = 11) buffer Pool_Keys {
-	float values[];
+	uint values[];
 } pool_keys;
-layout(std430, binding = 12) buffer Pool_Scores {
-	float values[];
-} pool_scores;
+layout(std430, binding = 12) buffer Qsa_Scratch {
+	uint words[];
+} qsa_scratch;
 layout(std430, binding = 13) buffer Token_List {
 	uint values[];
 } token_list;
 layout(std430, binding = 14) writeonly buffer Attention_Output {
 	float values[];
 } attention_output;
-layout(std430, binding = 15) readonly buffer Attention_Gate {
+layout(std430, binding = 15) readonly buffer Gate_Or_Index_Projection {
 	float values[];
-} attention_gate;
+} gate_or_index_projection;
 
 layout(push_constant) uniform Params {
 	uint operation;
@@ -105,6 +107,10 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float row_values[256];
+shared float group_float_sums[QSA_WORKGROUP_SIZE];
+shared uvec2 group_counts[QSA_WORKGROUP_SIZE];
+const uint QSA_RANK_TILE = 256u;
+shared uint rank_tile[QSA_RANK_TILE];
 const float qwen4_rope_frequency[32] = float[32](
 	1.0,
 	0.604296386,
@@ -141,7 +147,7 @@ const float qwen4_rope_frequency[32] = float[32](
 
 void rotate_row(uint position, uint dim, uint n_rot) {
 	uint half_rot = n_rot >> 1u;
-	for (uint pair = gl_SubgroupInvocationID; pair < half_rot; pair += 64u) {
+	for (uint pair = gl_LocalInvocationID.x; pair < half_rot; pair += gl_WorkGroupSize.x) {
 		float frequency = params.freq_base == 10000000.0 && n_rot == 64u
 			? qwen4_rope_frequency[pair]
 			: pow(params.freq_base, -2.0 * float(pair) / float(n_rot));
@@ -160,14 +166,12 @@ void rotate_row(uint position, uint dim, uint n_rot) {
 	barrier();
 }
 
-const uint QSA_OP_MASK = 0x3fffffffu;
+const uint QSA_OP_MASK = 0x1fffffffu;
 const uint QSA_KV_F16_BIT = 0x80000000u;
-// Bit 30: Query and Attention_Gate are both bound to the interleaved
-// q_packed projection ([token][head][q(head_dim) | gate(head_dim)]) instead
-// of two contiguous buffers, so the decode path needs no de-interleave copy.
-// Operation 0 rotates Q in place inside q_packed; operation 4 reads the gate
-// from the same buffer. Output stays token-major [token][head][head_dim].
+// Bit 30: binding 0 stores both query and gate as [token][head][query | gate].
 const uint QSA_INTERLEAVED_BIT = 0x40000000u;
+// Packed index keys use binding 15 for the append projection and binding 0 for the gate.
+const uint QSA_INDEX_F16_BIT = 0x20000000u;
 const uint QSA_DECODE_SPLIT_SIZE = 128u;
 
 uint decode_partial_base(uint head, uint split) {
@@ -181,12 +185,12 @@ float attention_sum(float value) {
 		return sum;
 	}
 	if (subgroupElect()) {
-		row_values[gl_SubgroupID] = sum;
+		group_float_sums[gl_SubgroupID] = sum;
 	}
 	barrier();
 	float total = 0.0;
 	for (uint subgroup_index = 0u; subgroup_index < gl_NumSubgroups; ++subgroup_index) {
-		total += row_values[subgroup_index];
+		total += group_float_sums[subgroup_index];
 	}
 	barrier();
 	return total;
@@ -195,8 +199,7 @@ float attention_sum(float value) {
 #endif
 }
 
-uint pool_score_key(float score) {
-	uint bits = floatBitsToUint(score);
+uint pool_score_key(uint bits) {
 	uint magnitude = bits & 0x7fffffffu;
 	if (magnitude > 0x7f800000u || bits == 0xff800000u) {
 		return 0u;
@@ -207,28 +210,172 @@ uint pool_score_key(float score) {
 	return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
 
+bool rank_uses_subgroup_scan() {
+#ifdef TERNSHIFT_PORTABLE
+	return false;
+#else
+	return gl_NumSubgroups == 1u && gl_SubgroupSize == gl_WorkGroupSize.x;
+#endif
+}
+
+uvec2 pool_count_scan(uvec2 counts, out uvec2 total) {
+#ifndef TERNSHIFT_PORTABLE
+	if (rank_uses_subgroup_scan()) {
+		total = subgroupAdd(counts);
+		return subgroupExclusiveAdd(counts);
+	}
+#endif
+	uint lane = gl_LocalInvocationID.x;
+	group_counts[lane] = counts;
+	barrier();
+	uvec2 prior = uvec2(0u);
+	total = uvec2(0u);
+	for (uint index = 0u; index < gl_WorkGroupSize.x; ++index) {
+		uvec2 count = group_counts[index];
+		prior += index < lane ? count : uvec2(0u);
+		total += count;
+	}
+	barrier();
+	return prior;
+}
+
 uint pool_score_cutoff(uint score_base, uint pool_count, uint select_count) {
 	if (select_count == 0u) {
 		return 0xffffffffu;
 	}
-	uint lane = gl_SubgroupInvocationID;
+	uint lane = gl_LocalInvocationID.x;
 	uint cutoff = 0u;
 	for (uint bit = 0x80000000u; bit != 0u; bit >>= 1u) {
 		uint candidate = cutoff | bit;
 		uint count = 0u;
-		for (uint pool = lane; pool < pool_count; pool += 64u) {
-			uint key = pool_score_key(pool_scores.values[score_base + pool]);
+		for (uint pool = lane; pool < pool_count; pool += gl_WorkGroupSize.x) {
+			uint key = pool_score_key(qsa_scratch.words[score_base + pool]);
 			count += uint(key >= candidate);
 		}
-		if (subgroupAdd(count) >= select_count) {
+		uvec2 total;
+		pool_count_scan(uvec2(count, 0u), total);
+		if (total.x >= select_count) {
 			cutoff = candidate;
 		}
 	}
 	return cutoff;
 }
 
+void sort_pool_tile(uint first, uint pool_count, uint sorted_base) {
+	uint lane = gl_LocalInvocationID.x;
+	for (uint index = lane; index < QSA_RANK_TILE; index += gl_WorkGroupSize.x) {
+		uint pool = first + index;
+		rank_tile[index] = pool < pool_count ? pool_score_key(qsa_scratch.words[pool]) : 0u;
+	}
+	barrier();
+	for (uint width = 2u; width <= QSA_RANK_TILE; width <<= 1u) {
+		for (uint stride = width >> 1u; stride > 0u; stride >>= 1u) {
+			for (uint pair = lane; pair < QSA_RANK_TILE / 2u; pair += gl_WorkGroupSize.x) {
+				uint low = (pair / stride) * 2u * stride + pair % stride;
+				uint high = low + stride;
+				uint left = rank_tile[low];
+				uint right = rank_tile[high];
+				bool descending = (low & width) == 0u;
+				rank_tile[low] = descending ? max(left, right) : min(left, right);
+				rank_tile[high] = descending ? min(left, right) : max(left, right);
+			}
+			barrier();
+		}
+	}
+	for (uint index = lane; index < QSA_RANK_TILE; index += gl_WorkGroupSize.x) {
+		qsa_scratch.words[sorted_base + first + index] = rank_tile[index];
+	}
+}
+
+uint count_sorted_pool_keys(uint sorted_base, uint threshold, bool inclusive, uint low, uint high) {
+	while (low < high) {
+		uint mid = (low + high) >> 1u;
+		uint key = qsa_scratch.words[sorted_base + mid];
+		if (key > threshold || (inclusive && key == threshold)) {
+			low = mid + 1u;
+		} else {
+			high = mid;
+		}
+	}
+	return low;
+}
+
+uint tiled_pool_cutoff(uint sorted_base, uint tiles, uint select_count) {
+	if (select_count == 0u) {
+		return 0xffffffffu;
+	}
+	uint lane = gl_LocalInvocationID.x;
+	uint cutoff = 0u;
+	uint low = 0u;
+	uint high = QSA_RANK_TILE;
+	for (uint bit = 0x80000000u; bit != 0u; bit >>= 1u) {
+		uint candidate = cutoff | bit;
+		uint count = 0u;
+		for (uint tile = lane; tile < tiles; tile += gl_WorkGroupSize.x) {
+			count += count_sorted_pool_keys(sorted_base + tile * QSA_RANK_TILE, candidate, true, low, high);
+		}
+		uvec2 total;
+		pool_count_scan(uvec2(count, 0u), total);
+		bool take_bit = total.x >= select_count;
+		if (take_bit) {
+			cutoff = candidate;
+		}
+		if (tiles <= gl_WorkGroupSize.x) {
+			if (take_bit) {
+				high = count;
+			} else {
+				low = count;
+			}
+		}
+	}
+	return cutoff;
+}
+
+void emit_pool_tokens(uint cutoff, uint ties_left, uint selected_tokens, uint first_pool,
+		uint end_pool, uint pool_count, uint visible, uint score_base, uint list_base) {
+	uint lane = rank_uses_subgroup_scan() ? gl_SubgroupInvocationID : gl_LocalInvocationID.x;
+	for (uint base = first_pool; base < end_pool; base += gl_WorkGroupSize.x) {
+		uint pool = base + lane;
+		uint key = pool < end_pool ? pool_score_key(qsa_scratch.words[score_base + pool]) : 0u;
+		bool tied = key != 0u && key == cutoff;
+		uvec2 counts;
+		uvec2 prefix = pool_count_scan(uvec2(uint(key > cutoff), uint(tied)), counts);
+		bool selected = key > cutoff || (tied && prefix.y < ties_left);
+		if (selected) {
+			uint output_base = list_base + 1u + selected_tokens + (prefix.x + min(prefix.y, ties_left)) * params.kpool;
+			uint first = pool * params.kpool;
+			for (uint member = 0u; member < params.kpool; ++member) {
+				token_list.values[output_base + member] = first + member;
+			}
+		}
+		selected_tokens += (counts.x + min(counts.y, ties_left)) * params.kpool;
+		ties_left -= min(ties_left, counts.y);
+	}
+	if (end_pool == pool_count) {
+		uint tail = pool_count * params.kpool;
+		for (uint member = lane; member < visible - tail; member += gl_WorkGroupSize.x) {
+			token_list.values[list_base + 1u + selected_tokens + member] = tail + member;
+		}
+		if (lane == 0u) {
+			token_list.values[list_base] = selected_tokens + visible - tail;
+		}
+	}
+}
+
+float load_index_key(uint word, uint element, bool index_f16) {
+	return index_f16 ? unpackHalf2x16(word)[element & 1u] : uintBitsToFloat(word);
+}
+
+float load_attention_gate(uint element, bool interleaved) {
+	return interleaved ? query_data.values[element] : gate_or_index_projection.values[element];
+}
+
+float load_scratch_float(uint word) {
+	return uintBitsToFloat(qsa_scratch.words[word]);
+}
+
 void main() {
-	uint lane = gl_SubgroupInvocationID;
+	uint lane = gl_LocalInvocationID.x;
 	uint token = gl_WorkGroupID.y;
 	if (token >= params.token_count) {
 		return;
@@ -236,6 +383,7 @@ void main() {
 	uint op = params.operation & QSA_OP_MASK;
 	bool kv_f16 = (params.operation & QSA_KV_F16_BIT) != 0u;
 	bool interleaved = (params.operation & QSA_INTERLEAVED_BIT) != 0u;
+	bool index_f16 = (params.operation & QSA_INDEX_F16_BIT) != 0u;
 	uint pos = params.pos_offset + token;
 	uint visible = pos + 1u;
 	uint kv_dim = params.n_head_kv * params.head_dim;
@@ -247,6 +395,15 @@ void main() {
 		uint slot = gl_WorkGroupID.x;
 		bool is_query = slot < params.n_head;
 		uint head = is_query ? slot : slot - params.n_head;
+		if (index_f16 && slot == params.n_head + params.n_head_kv && pos < params.max_seq) {
+			uint pairs = params.idx_dim >> 1u;
+			for (uint pair = lane; pair < pairs; pair += gl_WorkGroupSize.x) {
+				uint source = token * params.idx_dim + 2u * pair;
+				index_keys.values[pos * pairs + pair] = packHalf2x16(vec2(
+					gate_or_index_projection.values[source], gate_or_index_projection.values[source + 1u]));
+			}
+			return;
+		}
 		if (slot >= params.n_head + params.n_head_kv || pos >= params.max_seq) {
 			return;
 		}
@@ -257,12 +414,12 @@ void main() {
 		// (and their f16 cache indexing below) keep the plain layout.
 		uint query_row = interleaved ? token * 2u * q_count + head * 2u * dim : base;
 		float square_sum = 0.0;
-		for (uint d = lane; d < dim; d += 64u) {
+		for (uint d = lane; d < dim; d += gl_WorkGroupSize.x) {
 			float value = is_query ? query_data.values[query_row + d] : key_data.values[base + d];
 			square_sum = fma(value, value, square_sum);
 		}
-		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(dim) + params.eps);
-		for (uint d = lane; d < dim; d += 64u) {
+		float inv_rms = inversesqrt(attention_sum(square_sum) / float(dim) + params.eps);
+		for (uint d = lane; d < dim; d += gl_WorkGroupSize.x) {
 			float value = is_query ? query_data.values[query_row + d] : key_data.values[base + d];
 			float weight = is_query ? query_norm.values[d] : key_norm.values[d];
 			row_values[d] = value * inv_rms * weight;
@@ -270,7 +427,7 @@ void main() {
 		barrier();
 		rotate_row(pos, dim, params.n_rot);
 		if (is_query) {
-			for (uint d = lane; d < dim; d += 64u) {
+			for (uint d = lane; d < dim; d += gl_WorkGroupSize.x) {
 				query_data.values[query_row + d] = row_values[d];
 			}
 			return;
@@ -279,13 +436,13 @@ void main() {
 		if (kv_f16) {
 			uint pair_base = cache_base >> 1u;
 			uint pair_count = dim >> 1u;
-			for (uint p = lane; p < pair_count; p += 64u) {
+			for (uint p = lane; p < pair_count; p += gl_WorkGroupSize.x) {
 				uint d = p << 1u;
 				k_cache.values[pair_base + p] = packHalf2x16(vec2(row_values[d], row_values[d + 1u]));
 				v_cache.values[pair_base + p] = packHalf2x16(vec2(value_data.values[base + d], value_data.values[base + d + 1u]));
 			}
 		} else {
-			for (uint d = lane; d < dim; d += 64u) {
+			for (uint d = lane; d < dim; d += gl_WorkGroupSize.x) {
 				k_cache.values[cache_base + d] = floatBitsToUint(row_values[d]);
 				v_cache.values[cache_base + d] = floatBitsToUint(value_data.values[base + d]);
 			}
@@ -298,17 +455,17 @@ void main() {
 		if (work < params.idx_heads) {
 			uint base = token * params.idx_heads * params.idx_dim + work * params.idx_dim;
 			float square_sum = 0.0;
-			for (uint d = lane; d < params.idx_dim; d += 64u) {
+			for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
 				float value = index_query.values[base + d];
 				square_sum = fma(value, value, square_sum);
 			}
-			float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.idx_dim) + params.eps);
-			for (uint d = lane; d < params.idx_dim; d += 64u) {
+			float inv_rms = inversesqrt(attention_sum(square_sum) / float(params.idx_dim) + params.eps);
+			for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
 				row_values[d] = index_query.values[base + d] * inv_rms * index_query_norm.values[d];
 			}
 			barrier();
 			rotate_row(pos, params.idx_dim, params.n_rot);
-			for (uint d = lane; d < params.idx_dim; d += 64u) {
+			for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
 				index_query.values[base + d] = row_values[d];
 			}
 			return;
@@ -327,24 +484,32 @@ void main() {
 		}
 		uint raw_base = pool * params.kpool * params.idx_dim;
 		float square_sum = 0.0;
-		for (uint d = lane; d < params.idx_dim; d += 64u) {
+		for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
 			float mean = 0.0;
 			for (uint member = 0u; member < params.kpool; ++member) {
-				mean += index_keys.values[raw_base + member * params.idx_dim + d];
+				uint element = raw_base + member * params.idx_dim + d;
+				mean += load_index_key(index_keys.values[index_f16 ? element >> 1u : element], element, index_f16);
 			}
 			mean /= float(params.kpool);
 			row_values[d] = mean;
 			square_sum = fma(mean, mean, square_sum);
 		}
-		float inv_rms = inversesqrt(subgroupAdd(square_sum) / float(params.idx_dim) + params.eps);
-		for (uint d = lane; d < params.idx_dim; d += 64u) {
+		float inv_rms = inversesqrt(attention_sum(square_sum) / float(params.idx_dim) + params.eps);
+		for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
 			row_values[d] *= inv_rms * index_key_norm.values[d];
 		}
 		barrier();
 		rotate_row(pool * params.kpool, params.idx_dim, params.n_rot);
 		uint out_base = pool * params.idx_dim;
-		for (uint d = lane; d < params.idx_dim; d += 64u) {
-			pool_keys.values[out_base + d] = row_values[d];
+		if (index_f16) {
+			for (uint pair = lane; pair < params.idx_dim / 2u; pair += gl_WorkGroupSize.x) {
+				uint d = 2u * pair;
+				pool_keys.values[out_base / 2u + pair] = packHalf2x16(vec2(row_values[d], row_values[d + 1u]));
+			}
+		} else {
+			for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
+				pool_keys.values[out_base + d] = floatBitsToUint(row_values[d]);
+			}
 		}
 		return;
 	}
@@ -357,7 +522,7 @@ void main() {
 		uint score_index = token * pool_count_total + pool;
 		if (pool >= pool_count_t) {
 			if (lane == 0u) {
-				pool_scores.values[score_index] = -uintBitsToFloat(0x7f800000u);
+				qsa_scratch.words[score_index] = 0xff800000u;
 			}
 			return;
 		}
@@ -367,16 +532,17 @@ void main() {
 		for (uint head = 0u; head < params.idx_heads; ++head) {
 			uint query_base = query_token_base + head * params.idx_dim;
 			float partial = 0.0;
-			for (uint d = lane; d < params.idx_dim; d += 64u) {
+			for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
+				uint element = key_base + d;
 				partial = fma(
 					index_query.values[query_base + d],
-					pool_keys.values[key_base + d],
+					load_index_key(pool_keys.values[index_f16 ? element >> 1u : element], element, index_f16),
 					partial);
 			}
-			score += max(subgroupAdd(partial) * inversesqrt(float(params.idx_dim)), 0.0);
+			score += max(attention_sum(partial) * inversesqrt(float(params.idx_dim)), 0.0);
 		}
 		if (lane == 0u) {
-			pool_scores.values[score_index] = score;
+			qsa_scratch.words[score_index] = floatBitsToUint(score);
 		}
 		return;
 	}
@@ -393,36 +559,62 @@ void main() {
 		uint score_base = token * pool_count_total;
 		uint cutoff = pool_score_cutoff(score_base, pool_count_t, select_count);
 		uint above_cutoff = 0u;
-		for (uint pool = lane; pool < pool_count_t; pool += 64u) {
-			uint key = pool_score_key(pool_scores.values[score_base + pool]);
+		for (uint pool = lane; pool < pool_count_t; pool += gl_WorkGroupSize.x) {
+			uint key = pool_score_key(qsa_scratch.words[score_base + pool]);
 			above_cutoff += uint(key > cutoff);
 		}
-		uint ties_left = select_count - subgroupAdd(above_cutoff);
-		uint selected_tokens = 0u;
-		for (uint pool_base = 0u; pool_base < pool_count_t; pool_base += 64u) {
-			uint pool = pool_base + lane;
-			uint key = pool < pool_count_t ? pool_score_key(pool_scores.values[score_base + pool]) : 0u;
-			bool tied = key != 0u && key == cutoff;
-			uint tie_offset = subgroupExclusiveAdd(uint(tied));
-			bool selected = key > cutoff || (tied && tie_offset < ties_left);
-			ties_left -= min(ties_left, subgroupAdd(uint(tied)));
-			uint ordinal = subgroupExclusiveAdd(uint(selected));
-			if (selected) {
-				uint first = pool * params.kpool;
-				uint output_base = list_base + 1u + selected_tokens + ordinal * params.kpool;
-				for (uint member = 0u; member < params.kpool; ++member) {
-					token_list.values[output_base + member] = first + member;
+		uvec2 total;
+		pool_count_scan(uvec2(above_cutoff, 0u), total);
+		emit_pool_tokens(cutoff, select_count - total.x, 0u, 0u, pool_count_t, pool_count_t, visible, score_base, list_base);
+		return;
+	}
+
+	if (op >= 7u && op <= 9u) {
+		if (visible <= params.top_k || token != 0u) {
+			return;
+		}
+		uint tiles = (pool_count_t + QSA_RANK_TILE - 1u) / QSA_RANK_TILE;
+		uint sorted_base = pool_count_total;
+		uint state_base = sorted_base + tiles * QSA_RANK_TILE;
+		uint tile = gl_WorkGroupID.x;
+		uint select_count = min(min(pool_count_t, params.pool_top_k), params.top_k / params.kpool);
+		if (op == 7u) {
+			sort_pool_tile(tile * QSA_RANK_TILE, pool_count_t, sorted_base);
+			return;
+		}
+		if (op == 8u) {
+			uint cutoff = tiled_pool_cutoff(sorted_base, tiles, select_count);
+			uint above_cutoff = 0u;
+			if (cutoff != 0u) {
+				for (uint part = lane; part < tiles; part += gl_WorkGroupSize.x) {
+					above_cutoff += count_sorted_pool_keys(sorted_base + part * QSA_RANK_TILE, cutoff, false, 0u, QSA_RANK_TILE);
 				}
 			}
-			selected_tokens += subgroupAdd(uint(selected)) * params.kpool;
+			uvec2 totals;
+			pool_count_scan(uvec2(above_cutoff, 0u), totals);
+			if (lane == 0u) {
+				qsa_scratch.words[state_base] = cutoff;
+				qsa_scratch.words[state_base + 1u] = cutoff == 0u ? 0u : select_count - totals.x;
+			}
+			return;
 		}
-		uint tail = pool_count_t * params.kpool;
-		for (uint member = lane; member < visible - tail; member += 64u) {
-			token_list.values[list_base + 1u + selected_tokens + member] = tail + member;
+		uint cutoff = qsa_scratch.words[state_base];
+		uint ties = qsa_scratch.words[state_base + 1u];
+		uvec2 preceding = uvec2(0u);
+		for (uint part = lane; part < tile; part += gl_WorkGroupSize.x) {
+			uint part_base = sorted_base + part * QSA_RANK_TILE;
+			uint above = count_sorted_pool_keys(part_base, cutoff, false, 0u, QSA_RANK_TILE);
+			preceding.x += above;
+			if (ties != 0u) {
+				preceding.y += count_sorted_pool_keys(part_base, cutoff, true, above, QSA_RANK_TILE) - above;
+			}
 		}
-		if (lane == 0u) {
-			token_list.values[list_base] = selected_tokens + visible - tail;
-		}
+		uvec2 totals;
+		pool_count_scan(preceding, totals);
+		uint taken_ties = min(totals.y, ties);
+		uint first = tile * QSA_RANK_TILE;
+		emit_pool_tokens(cutoff, ties - taken_ties, (totals.x + taken_ties) * params.kpool,
+			first, min(first + QSA_RANK_TILE, pool_count_t), pool_count_t, visible, 0u, 0u);
 		return;
 	}
 
@@ -452,13 +644,13 @@ void main() {
 				uint splits = (attention_count + QSA_DECODE_SPLIT_SIZE - 1u) / QSA_DECODE_SPLIT_SIZE;
 				for (uint split = 0u; split < splits; ++split) {
 					uint base = decode_partial_base(head, split);
-					float split_max = pool_scores.values[base + params.head_dim];
+					float split_max = load_scratch_float(base + params.head_dim);
 					float next_max = max(running_max, split_max);
 					float correction = exp(running_max - next_max);
 					float weight = exp(split_max - next_max);
-					running_sum = running_sum * correction + weight * pool_scores.values[base + params.head_dim + 1u];
-					vec2 part0 = vec2(pool_scores.values[base + d0], pool_scores.values[base + d0 + 1u]);
-					vec2 part1 = vec2(pool_scores.values[base + d1], pool_scores.values[base + d1 + 1u]);
+					running_sum = running_sum * correction + weight * load_scratch_float(base + params.head_dim + 1u);
+					vec2 part0 = vec2(load_scratch_float(base + d0), load_scratch_float(base + d0 + 1u));
+					vec2 part1 = vec2(load_scratch_float(base + d1), load_scratch_float(base + d1 + 1u));
 					acc0 = acc0 * correction + weight * part0;
 					acc1 = acc1 * correction + weight * part1;
 					running_max = next_max;
@@ -492,13 +684,13 @@ void main() {
 				}
 				if (op == 5u) {
 					uint base = decode_partial_base(head, gl_WorkGroupID.z);
-					pool_scores.values[base + d0] = acc0.x;
-					pool_scores.values[base + d0 + 1u] = acc0.y;
-					pool_scores.values[base + d1] = acc1.x;
-					pool_scores.values[base + d1 + 1u] = acc1.y;
+					qsa_scratch.words[base + d0] = floatBitsToUint(acc0.x);
+					qsa_scratch.words[base + d0 + 1u] = floatBitsToUint(acc0.y);
+					qsa_scratch.words[base + d1] = floatBitsToUint(acc1.x);
+					qsa_scratch.words[base + d1 + 1u] = floatBitsToUint(acc1.y);
 					if (pair0 == 0u) {
-						pool_scores.values[base + params.head_dim] = running_max;
-						pool_scores.values[base + params.head_dim + 1u] = running_sum;
+						qsa_scratch.words[base + params.head_dim] = floatBitsToUint(running_max);
+						qsa_scratch.words[base + params.head_dim + 1u] = floatBitsToUint(running_sum);
 					}
 					return;
 				}
@@ -508,16 +700,16 @@ void main() {
 			uint out1 = query_base + d1;
 			uint gate0 = gate_base + d0;
 			uint gate1 = gate_base + d1;
-			attention_output.values[out0] = acc0.x * inv_sum / (1.0 + exp(-attention_gate.values[gate0]));
-			attention_output.values[out0 + 1u] = acc0.y * inv_sum / (1.0 + exp(-attention_gate.values[gate0 + 1u]));
-			attention_output.values[out1] = acc1.x * inv_sum / (1.0 + exp(-attention_gate.values[gate1]));
-			attention_output.values[out1 + 1u] = acc1.y * inv_sum / (1.0 + exp(-attention_gate.values[gate1 + 1u]));
+			attention_output.values[out0] = acc0.x * inv_sum / (1.0 + exp(-load_attention_gate(gate0, interleaved)));
+			attention_output.values[out0 + 1u] = acc0.y * inv_sum / (1.0 + exp(-load_attention_gate(gate0 + 1u, interleaved)));
+			attention_output.values[out1] = acc1.x * inv_sum / (1.0 + exp(-load_attention_gate(gate1, interleaved)));
+			attention_output.values[out1 + 1u] = acc1.y * inv_sum / (1.0 + exp(-load_attention_gate(gate1 + 1u, interleaved)));
 			return;
 		}
 		float q[4];
 		float accum[4] = float[4](0.0, 0.0, 0.0, 0.0);
 		for (uint part = 0u; part < 4u; ++part) {
-			q[part] = query_data.values[query_read + lane + part * 64u];
+			q[part] = query_data.values[query_read + lane + part * gl_WorkGroupSize.x];
 		}
 		float running_max = -uintBitsToFloat(0x7f800000u);
 		float running_sum = 0.0;
@@ -526,25 +718,25 @@ void main() {
 			uint cache_base = t * kv_dim + cache_head_base;
 			float partial = 0.0;
 			for (uint part = 0u; part < 4u; ++part) {
-				uint d = lane + part * 64u;
+				uint d = lane + part * gl_WorkGroupSize.x;
 				partial = fma(q[part], uintBitsToFloat(k_cache.values[cache_base + d]), partial);
 			}
-			float score = subgroupAdd(partial) * params.scale;
+			float score = attention_sum(partial) * params.scale;
 			float next_max = max(running_max, score);
 			float correction = exp(running_max - next_max);
 			float weight = exp(score - next_max);
 			running_sum = running_sum * correction + weight;
 			for (uint part = 0u; part < 4u; ++part) {
-				uint d = lane + part * 64u;
+				uint d = lane + part * gl_WorkGroupSize.x;
 				accum[part] = accum[part] * correction + weight * uintBitsToFloat(v_cache.values[cache_base + d]);
 			}
 			running_max = next_max;
 		}
 		float inv_sum = 1.0 / running_sum;
 		for (uint part = 0u; part < 4u; ++part) {
-			uint d = lane + part * 64u;
+			uint d = lane + part * gl_WorkGroupSize.x;
 			uint out_index = query_base + d;
-			float gate = 1.0 / (1.0 + exp(-attention_gate.values[gate_base + d]));
+			float gate = 1.0 / (1.0 + exp(-load_attention_gate(gate_base + d, interleaved)));
 			attention_output.values[out_index] = accum[part] * inv_sum * gate;
 		}
 	}

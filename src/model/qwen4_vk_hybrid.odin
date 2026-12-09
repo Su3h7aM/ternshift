@@ -221,9 +221,14 @@ QWEN4_VK_HYBRID_QSA_KV_F16_FLAG :: u32(1) << 31
 // the interleaved `q_packed` projection ([head][q | gate]), so the decode
 // path records no per-head de-interleave copies.
 QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG :: u32(1) << 30
+QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG :: u32(1) << 29
 QWEN4_VK_HYBRID_QSA_SPLIT_SIZE :: 128
 QWEN4_VK_HYBRID_QSA_FLAGS :: QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG |
 	(u32(0) when QWEN4_VK_F32_KV else QWEN4_VK_HYBRID_QSA_KV_F16_FLAG)
+QWEN4_VK_HYBRID_QSA_RANK_TILE :: 256
+QWEN4_VK_HYBRID_QSA_RANK_SORT :: 7
+QWEN4_VK_HYBRID_QSA_RANK_CUTOFF :: 8
+QWEN4_VK_HYBRID_QSA_RANK_EMIT :: 9
 
 // QWEN4_VK_HYBRID_GDN_DECODE_COLS_PER_WG and COL_TILES mirror the column
 // tiling of `shaders/qwen4_gdn_decode.comp` (HEAD_DIM = 128 -> 4 tiles of 32
@@ -3109,13 +3114,17 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	rec_bytes := u64(cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size)*size_of(f32)
 	conv_bytes := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
 	kv_bytes := u64(max_seq)*u64(cfg.head_count_kv*cfg.key_length)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
-	idx_bytes := u64(cfg.indexer_key_length)*size_of(f32)
+	idx_bytes := u64(cfg.indexer_key_length)*qwen4_vk_hybrid_qsa_index_bytes(cfg.indexer_key_length)
 	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, max_seq, 1)
 	max_attention_count := min(max_seq, cpu.QWEN4_QSA_TOP_K+qwen4_state_compress_ratio(cfg)-1)
 	qsa_splits := qwen4_vk_hybrid_qsa_decode_splits(max_attention_count)
 	qsa_scratch_words := score_words
+	if max_seq > cpu.QWEN4_QSA_TOP_K {
+		rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(score_words)
+		qsa_scratch_words += rank_tiles*QWEN4_VK_HYBRID_QSA_RANK_TILE + 2
+	}
 	if qsa_splits > 1 {
-		qsa_scratch_words = max(score_words, qsa_splits*cfg.head_count*(cfg.key_length+2))
+		qsa_scratch_words = max(qsa_scratch_words, qsa_splits*cfg.head_count*(cfg.key_length+2))
 	}
 	layer_sizes := [Qwen4_Vk_State_Buffer]u64{
 		.Recurrent   = rec_bytes,
@@ -5248,7 +5257,11 @@ qwen4_vk_hybrid_reset_or_upload_f16 :: proc(
 	dst: ^vk.Buffer,
 	dst_offset: u64,
 	src: []u16,
+	element_bytes: u64,
 ) -> Qwen4_Vk_Hybrid_Error {
+	if element_bytes == size_of(u16) {
+		return qwen4_vk_hybrid_reset_or_upload_bytes(executor, dst, dst_offset, slice.to_bytes(src), u64(len(src))*size_of(u16))
+	}
 	if len(src) > 0 && dst_offset%4 == 0 && mem.check_zero(slice.to_bytes(src)) {
 		if err := vk.zero_buffer(&executor.ctx, dst, dst_offset, u64(len(src))*size_of(f32)); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -5274,6 +5287,7 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 	max_seq := bind.max_seq
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_dim := cfg.indexer_key_length
+	idx_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
 	pools := max(qwen4_state_pool_count(cfg, max_seq), 1)
 	conv_elems := (cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size
 	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
@@ -5319,10 +5333,10 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 			if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.v_cache, u64(slot)*bind.k_stride, slice.to_bytes(attn.v[:max_seq*kv_dim]), k_bytes); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim], idx_bytes); err != .None {
 				return err
 			}
-			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_pool, u64(slot)*bind.idx_pool_stride, attn.idx_pooled[:pools*idx_dim]); err != .None {
+			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_pool, u64(slot)*bind.idx_pool_stride, attn.idx_pooled[:pools*idx_dim], idx_bytes); err != .None {
 				return err
 			}
 		}
@@ -5504,7 +5518,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 				{buffer = &bind.qsa_scratch},
 				{buffer = &bind.token_list, offset = slot*bind.list_stride, size = list_layer},
 				{buffer = &tb.attn_out_buf},
-				{buffer = &tb.q_packed},
+				{buffer = &tb.idx_k_buf},
 			}
 			if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.qsa, &layer_data.qsa_set, ranges[:]); err != .None {
 				qwen4_vk_hybrid_destroy_bind_buffers(executor)
@@ -5793,6 +5807,16 @@ qwen4_vk_hybrid_qsa_decode_splits :: proc(attention_count: int) -> int {
 	return (attention_count+QWEN4_VK_HYBRID_QSA_SPLIT_SIZE-1)/QWEN4_VK_HYBRID_QSA_SPLIT_SIZE
 }
 
+@(private)
+qwen4_vk_hybrid_qsa_rank_tiles :: proc(pool_count: int) -> int {
+	return (pool_count+QWEN4_VK_HYBRID_QSA_RANK_TILE-1)/QWEN4_VK_HYBRID_QSA_RANK_TILE
+}
+
+@(private)
+qwen4_vk_hybrid_qsa_index_bytes :: proc(idx_dim: int) -> u64 {
+	return size_of(u16) if idx_dim%2 == 0 else size_of(f32)
+}
+
 // qwen4_vk_hybrid_record_qsa records one full-attention mixer at `pos`: the
 // Q/K/V and indexer projections, the indexer-key append, QSA cache preparation,
 // sparse selection when needed, and attention followed by the output projection.
@@ -5834,14 +5858,17 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		}
 	}
 	vk.cmd_barrier_compute(command)
-	// The packed Q projection stays interleaved: the QSA shader reads Q and
-	// the gate from it directly (QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG). The
-	// indexer key appends to this layer's raw-key cache at `pos` for the
-	// pooling operation.
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	idx_offset := u64(layer_data.attn_slot)*bind.idx_raw_stride + u64(pos*idx_dim)*size_of(f32)
-	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.idx_k_buf, 0, &bind.idx_raw, idx_offset, u64(idx_dim)*size_of(f32))
-	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	flags := qwen4_vk_hybrid_batch_qsa_operation_flags(0, idx_dim)
+	index_element_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
+	append_groups := cfg.head_count+cfg.head_count_kv
+	if index_element_bytes == size_of(u16) {
+		append_groups += 1
+	} else {
+		qwen4_vk_hybrid_cmd_copy_begin(command)
+		idx_offset, idx_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(layer_data.attn_slot, bind.idx_raw_stride, pos, 1, idx_dim)
+		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.idx_k_buf, 0, &bind.idx_raw, idx_offset, idx_bytes)
+		qwen4_vk_hybrid_cmd_copy_end(command, false)
+	}
 
 	pool_total := (pos+1)/kpool
 	new_pools := pool_total-pos/kpool
@@ -5871,37 +5898,41 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		attention_count = selected_pools*kpool + (pos+1)%kpool
 	}
 	splits := 1 when QWEN4_VK_F32_KV else qwen4_vk_hybrid_qsa_decode_splits(attention_count)
-	groups: [7][3]u32 = {
-		{u32(cfg.head_count+cfg.head_count_kv), 1, 1},
-		{u32(idx_heads+new_pools), 1, 1},
-		{sparse ? u32(pool_total) : 0, 1, 1},
-		{sparse ? 1 : 0, 1, 1},
-		{splits <= 1 ? u32(cfg.head_count) : 0, 1, 1},
-		{splits > 1 ? u32(cfg.head_count) : 0, 1, u32(splits)},
-		{splits > 1 ? u32(cfg.head_count) : 0, 1, 1},
-	}
+	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
 	cache_bytes := u64(attention_count)*u64(kv_dim)*2*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	list_bytes := sparse ? u64(attention_count+1)*size_of(u32) : 0
 	gate_bytes := u64(q_dim)*size_of(f32)
-	read_bytes: [7]u64 = {
-		u64(q_dim+2*kv_dim+2*key_length)*size_of(f32),
-		u64((idx_heads+1+new_pools*(kpool+1))*idx_dim)*size_of(f32),
-		u64((pool_total+idx_heads)*idx_dim)*size_of(f32),
-		u64(pool_total)*size_of(f32),
-		cache_bytes+list_bytes+2*gate_bytes,
-		cache_bytes+list_bytes+gate_bytes,
-		u64(splits*cfg.head_count*(key_length+2))*size_of(f32)+gate_bytes+u64(sparse)*size_of(u32),
+	pool_score_bytes := u64(pool_total)*size_of(u32)
+	sorted_tile_bytes := u64(QWEN4_VK_HYBRID_QSA_RANK_TILE)*size_of(u32)
+	index_projection_values := index_element_bytes == size_of(u16) ? idx_dim : 0
+	index_prepare_bytes := u64((idx_heads+1+int(new_pools > 0))*idx_dim)*size_of(f32) +
+		u64(new_pools*kpool*idx_dim)*index_element_bytes
+	index_score_bytes := u64(pool_total*idx_dim)*index_element_bytes + u64(idx_heads*idx_dim)*size_of(f32)
+	groups := [?]struct {
+		operation:  u32,
+		x, z:       u32,
+		read_bytes: u64,
+	}{
+		{0, u32(append_groups), 1, u64(q_dim+2*kv_dim+2*key_length+index_projection_values)*size_of(f32)},
+		{1, u32(idx_heads+new_pools), 1, index_prepare_bytes},
+		{2, sparse ? u32(pool_total) : 0, 1, index_score_bytes},
+		{QWEN4_VK_HYBRID_QSA_RANK_SORT, sparse ? u32(rank_tiles) : 0, 1, pool_score_bytes},
+		{QWEN4_VK_HYBRID_QSA_RANK_CUTOFF, sparse ? 1 : 0, 1, u64(rank_tiles)*sorted_tile_bytes},
+		{QWEN4_VK_HYBRID_QSA_RANK_EMIT, sparse ? u32(rank_tiles) : 0, 1, pool_score_bytes+u64(max(0, rank_tiles-1))*sorted_tile_bytes+2*size_of(u32)},
+		{4, splits <= 1 ? u32(cfg.head_count) : 0, 1, cache_bytes+list_bytes+2*gate_bytes},
+		{5, splits > 1 ? u32(cfg.head_count) : 0, u32(splits), cache_bytes+list_bytes+gate_bytes},
+		{6, splits > 1 ? u32(cfg.head_count) : 0, 1, u64(splits*cfg.head_count*(key_length+2))*size_of(f32)+gate_bytes+u64(sparse)*size_of(u32)},
 	}
 	pipeline := &executor.pipelines.qsa
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
-	for grid, operation in groups {
-		if grid[0] == 0 {
+	for grid in groups {
+		if grid.x == 0 {
 			continue
 		}
-		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_FLAGS
+		params.operation = grid.operation | flags
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, grid[0], grid[1], grid[2], read_bytes[operation])
+		vk.cmd_dispatch(command, grid.x, 1, grid.z, grid.read_bytes)
 		vk.cmd_barrier_compute(command)
 	}
 	return qwen4_vk_hybrid_dispatch_gemv(

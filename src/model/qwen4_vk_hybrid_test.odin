@@ -1139,6 +1139,7 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 	}
 
 	previous_slabs := max(int)
+	KV_ELEMENT_BYTES :: size_of(f32) when QWEN4_VK_F32_KV else size_of(f16)
 	for slots in ([3]u64{512, 4096, 64000}) {
 		sizes, planned := qwen4_vk_hybrid_state_sizes(&weights, int(slots), 256)
 		pools := slots/16
@@ -1148,10 +1149,10 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 		expected := [Qwen4_Vk_State_Buffer]u64{
 			.Recurrent   = 30*32*128*128*4,
 			.Conv        = 30*3*2*4096*4,
-			.K           = 10*slots*512*2,
-			.V           = 10*slots*512*2,
-			.Index_Raw   = 10*slots*128*4,
-			.Index_Pool  = 10*pools*128*4,
+			.K           = 10*slots*512*KV_ELEMENT_BYTES,
+			.V           = 10*slots*512*KV_ELEMENT_BYTES,
+			.Index_Raw   = 10*slots*128*size_of(u16),
+			.Index_Pool  = 10*pools*128*size_of(u16),
 			.Qsa_Scratch = ((scratch_bytes+255)/256)*256,
 			.Token_List  = 10*((list_words*4+255)/256)*256,
 			.Ple_Conv    = 4*2048*3*2*4,
@@ -1175,6 +1176,18 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 		})
 		testing.expect(t, layout.total_slabs < previous_slabs)
 		previous_slabs = layout.total_slabs
+	}
+
+	weights.cfg.head_count = 1
+	weights.cfg.head_count_kv = 1
+	weights.cfg.indexer_key_length = 127
+	for slots in ([2]int{65_536, 65_552}) {
+		pools := slots/16
+		tiles := 16 if slots == 65_536 else 17
+		sizes, _ := qwen4_vk_hybrid_state_sizes(&weights, slots, 256)
+		testing.expect_value(t, sizes[.Index_Raw].layer_bytes, u64(slots*127)*size_of(f32))
+		testing.expect_value(t, sizes[.Index_Pool].layer_bytes, u64(pools*127)*size_of(f32))
+		testing.expect_value(t, sizes[.Qsa_Scratch].layer_bytes, u64(pools+tiles*256+2)*size_of(u32))
 	}
 }
 
@@ -2163,17 +2176,17 @@ test_qwen4_vk_hybrid_reset_zero_fills_device_caches :: proc(t: ^testing.T) {
 
 	count :: 64
 	device: vk.Buffer
-	if err := qwen4_vk_hybrid_create_buffer(&executor, &device, count*size_of(f32), .Host_Visible); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+	if err := qwen4_vk_hybrid_create_buffer(&executor, &device, count*size_of(u16), .Host_Visible); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 		return
 	}
 	defer vk.destroy_buffer(&executor.ctx, &device)
-	cells := slice.reinterpret([]f32, slice.from_ptr((^u8)(device.mapped), count*size_of(f32)))
+	cells := slice.from_ptr((^u16)(device.mapped), count)
 	for &cell in cells {
 		cell = 7
 	}
 
 	zeros: [count]u16
-	err := qwen4_vk_hybrid_reset_or_upload_f16(&executor, &device, 0, zeros[:])
+	err := qwen4_vk_hybrid_reset_or_upload_f16(&executor, &device, 0, zeros[:], size_of(u16))
 	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
 	for cell in cells {
 		if cell != 0 {
@@ -2186,10 +2199,10 @@ test_qwen4_vk_hybrid_reset_zero_fills_device_caches :: proc(t: ^testing.T) {
 	for &value in ones {
 		value = 0x3C00 // f16 1.0
 	}
-	err = qwen4_vk_hybrid_reset_or_upload_f16(&executor, &device, 0, ones[:])
+	err = qwen4_vk_hybrid_reset_or_upload_f16(&executor, &device, 0, ones[:], size_of(u16))
 	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
 	for cell in cells {
-		if cell != 1 {
+		if cell != 0x3c00 {
 			testing.expect(t, false, "non-zero host cache must still be uploaded")
 			break
 		}
@@ -3000,5 +3013,8 @@ test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) 
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & 0xff, u32(0))
 	testing.expect(t, strings.contains(shader, "QSA_INTERLEAVED_BIT = 0x40000000u"))
 	testing.expect(t, strings.contains(shader, "QSA_KV_F16_BIT = 0x80000000u"))
-	testing.expect(t, strings.contains(shader, "QSA_OP_MASK = 0x3fffffffu"))
+	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG, u32(0x20000000))
+	testing.expect(t, strings.contains(shader, "QSA_INDEX_F16_BIT = 0x20000000u"))
+	testing.expect(t, strings.contains(shader, "QSA_OP_MASK = 0x1fffffffu"))
+	testing.expect(t, strings.contains(shader, "QSA_RANK_TILE = 256u"))
 }

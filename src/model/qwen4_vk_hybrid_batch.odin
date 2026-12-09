@@ -422,12 +422,15 @@ qwen4_vk_hybrid_batch_res_read_plan :: proc(
 	return u64((tokens_count-1)*hidden)*size_of(f32), u64(hidden)*size_of(f32), 1
 }
 
-// qwen4_vk_hybrid_batch_qsa_operation_flags enables f16 KV cache and
-// interleaved Q|gate addressing on `qwen4_qsa_batch.comp` so batch QSA reads
-// `q_packed_b` directly with zero de-interleave copies.
+// qwen4_vk_hybrid_batch_qsa_operation_flags selects the cache and interleaved
+// Q|gate layouts used by `qwen4_qsa_batch.comp`.
 @(private)
-qwen4_vk_hybrid_batch_qsa_operation_flags :: proc(operation: u32) -> u32 {
-	return operation | QWEN4_VK_HYBRID_QSA_FLAGS
+qwen4_vk_hybrid_batch_qsa_operation_flags :: proc(operation: u32, idx_dim: int) -> u32 {
+	flags := operation | QWEN4_VK_HYBRID_QSA_FLAGS
+	if qwen4_vk_hybrid_qsa_index_bytes(idx_dim) == size_of(u16) {
+		flags |= QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG
+	}
+	return flags
 }
 
 // qwen4_vk_hybrid_batch_qsa_idx_copy computes the single contiguous copy that
@@ -1189,8 +1192,9 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	conv_layer := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
 	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
 	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
-	idx_raw_layer := u64(state.max_seq*idx_dim)*size_of(f32)
-	idx_pool_layer := u64(pools*idx_dim)*size_of(f32)
+	idx_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
+	idx_raw_layer := u64(state.max_seq*idx_dim)*idx_bytes
+	idx_pool_layer := u64(pools*idx_dim)*idx_bytes
 	if executor.router_mode == .Q8_0_GPU {
 		ranges := [3]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.router_logits_b),
@@ -1421,7 +1425,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.score_b),
 				qwen4_vk_hybrid_batch_whole(&batch.list_b),
 				qwen4_vk_hybrid_batch_whole(&batch.attn_out_b),
-				qwen4_vk_hybrid_batch_whole(&batch.q_packed_b),
+				qwen4_vk_hybrid_batch_whole(&batch.idx_k_b),
 			}
 			set, set_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.qsa, ranges[:])
 			if set_err != .None {
@@ -2182,12 +2186,15 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		}
 	}
 	vk.cmd_barrier_compute(command)
-	// Q|gate stays interleaved in `q_packed_b` (`QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG`);
-	// append the whole batch's contiguous indexer keys to the raw cache in one copy.
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	idx_offset, idx_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(layer_data.attn_slot, bind.idx_raw_stride, pos, tokens, idx_dim)
-	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.idx_k_b, 0, &bind.idx_raw, idx_offset, idx_bytes)
-	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	append_groups := cfg.head_count+cfg.head_count_kv
+	if qwen4_vk_hybrid_qsa_index_bytes(idx_dim) == size_of(u16) {
+		append_groups += 1
+	} else {
+		qwen4_vk_hybrid_cmd_copy_begin(command)
+		idx_offset, idx_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(layer_data.attn_slot, bind.idx_raw_stride, pos, tokens, idx_dim)
+		qwen4_vk_hybrid_cmd_copy_raw(command, &batch.idx_k_b, 0, &bind.idx_raw, idx_offset, idx_bytes)
+		qwen4_vk_hybrid_cmd_copy_end(command, false)
+	}
 	seq_len := pos+tokens
 	pool_total := seq_len/kpool
 	new_pools := pool_total-pos/kpool
@@ -2212,11 +2219,11 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	}
 	pipeline := &executor.pipelines.qsa
 	for operation in 0 ..< 5 {
-		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation))
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation), idx_dim)
 		groups_x: u32
 		switch operation {
 		case 0:
-			groups_x = u32(cfg.head_count+cfg.head_count_kv)
+			groups_x = u32(append_groups)
 		case 1:
 			groups_x = u32(idx_heads+new_pools)
 		case 2:
