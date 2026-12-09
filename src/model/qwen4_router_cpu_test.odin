@@ -231,6 +231,54 @@ test_qwen4_router_cpu_odd_shapes_and_invalid :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_router_cpu_route_batch(gate_w, x_batch, 3, 13, 5, 3, ids, weights[:len(weights) - 1], logits, &pool), false)
 	testing.expect_value(t, qwen4_router_cpu_route_batch(gate_w, x_batch, 3, 13, 5, 3, ids, weights, logits[:len(logits) - 1], &pool), false)
 	testing.expect_value(t, qwen4_router_cpu_route_batch(gate_w, x_batch, 0, 13, 5, 3, ids, weights, logits, &pool), true)
+
+	// The selected-expert scratch of the routing pass is a stack buffer, so a
+	// top-k past it is rejected instead of silently truncated, while the widest
+	// supported top-k still routes. An expert count that is not a multiple of the
+	// four-row tile also drives the shared F32 kernel on the last tile.
+	wide_experts := QWEN4_ROUTER_CPU_MAX_TOP_K + 1
+	wide_gate := make([]f32, wide_experts * 13)
+	defer delete(wide_gate)
+	wide_x := make([]f32, 13)
+	defer delete(wide_x)
+	wide_logits := make([]f32, wide_experts)
+	defer delete(wide_logits)
+	wide_ids := make([]i32, wide_experts)
+	defer delete(wide_ids)
+	wide_weights := make([]f32, wide_experts)
+	defer delete(wide_weights)
+	testing.expect_value(
+		t,
+		qwen4_router_cpu_route_batch(
+			wide_gate,
+			wide_x,
+			1,
+			13,
+			wide_experts,
+			wide_experts,
+			wide_ids,
+			wide_weights,
+			wide_logits,
+			&pool,
+		),
+		false,
+	)
+	testing.expect_value(
+		t,
+		qwen4_router_cpu_route_batch(
+			wide_gate,
+			wide_x,
+			1,
+			13,
+			wide_experts,
+			QWEN4_ROUTER_CPU_MAX_TOP_K,
+			wide_ids[:QWEN4_ROUTER_CPU_MAX_TOP_K],
+			wide_weights[:QWEN4_ROUTER_CPU_MAX_TOP_K],
+			wide_logits,
+			&pool,
+		),
+		true,
+	)
 }
 
 @(test)
