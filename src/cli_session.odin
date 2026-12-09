@@ -688,8 +688,7 @@ session_reset :: proc(session: ^Session) {
 	case ^Qwen4_Cpu_Engine:
 		model.qwen4_state_reset(&engine.state)
 	case ^Qwen4_Vk_Engine:
-		// The host state is authoritative: a decode at position zero re-syncs the
-		// device caches from it, so resetting here is enough.
+		qwen4_vk_check(model.qwen4_vk_hybrid_drain_promotions(&engine.exec), "state reset")
 		model.qwen4_state_reset(&engine.state)
 	}
 }

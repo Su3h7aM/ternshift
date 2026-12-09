@@ -106,6 +106,8 @@ memory_type_ranking_prefers_properties_and_fits_allocation :: proc(t: ^testing.T
 	testing.expect_value(t, select_memory_type(&memory, 0b00001, 64, .Host_Visible) or_else 99, u32(0))
 	testing.expect_value(t, select_memory_type(&memory, 0b11111, 512, .Host_Visible) or_else 99, u32(1))
 	testing.expect_value(t, select_memory_type(&memory, 0b11111, 64, .Staging) or_else 99, u32(1))
+	testing.expect_value(t, select_memory_type(&memory, 0b11111, 64, .Staging_GTT) or_else 99, u32(1))
+	testing.expect_value(t, select_memory_type(&memory, 0b00001, 64, .Staging_GTT) or_else 99, u32(99))
 	testing.expect_value(t, select_memory_type(&memory, 0b11111, 64, .Readback) or_else 99, u32(3))
 	testing.expect_value(t, select_memory_type(&memory, 0b10111, 64, .Readback) or_else 99, u32(1))
 	testing.expect_value(t, device_local_host_visible_bytes(&memory), u64(256))

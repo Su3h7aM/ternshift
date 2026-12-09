@@ -419,7 +419,41 @@ queue_submit :: proc(ctx: ^Compute_Context, queue: vulkan.Queue, info: ^vulkan.S
 	return queue_submit_batch(ctx, queue, slice.from_ptr(info, 1), fence)
 }
 
+@(private)
 queue_submit_batch :: proc(
+	ctx: ^Compute_Context,
+	queue: vulkan.Queue,
+	infos: []vulkan.SubmitInfo,
+	fence: vulkan.Fence,
+) -> vulkan.Result {
+	acquire := &ctx.transfer_acquire
+	if queue == ctx.queue && acquire.semaphore != 0 {
+		stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER}
+		timeline := vulkan.TimelineSemaphoreSubmitInfo {
+			sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+			waitSemaphoreValueCount = 1,
+			pWaitSemaphoreValues = &acquire.value,
+		}
+		submissions: [3]vulkan.SubmitInfo
+		submissions[0] = {
+			sType = .SUBMIT_INFO,
+			pNext = &timeline,
+			waitSemaphoreCount = 1,
+			pWaitSemaphores = &acquire.semaphore,
+			pWaitDstStageMask = &stage,
+		}
+		copy(submissions[1:1+len(infos)], infos)
+		result := queue_submit_raw(ctx, queue, submissions[:1+len(infos)], fence)
+		if result == .SUCCESS {
+			acquire^ = {}
+		}
+		return result
+	}
+	return queue_submit_raw(ctx, queue, infos, fence)
+}
+
+@(private)
+queue_submit_raw :: proc(
 	ctx: ^Compute_Context,
 	queue: vulkan.Queue,
 	infos: []vulkan.SubmitInfo,

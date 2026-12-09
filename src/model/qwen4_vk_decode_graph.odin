@@ -53,8 +53,7 @@ Qwen4_Vk_Decode_Graph :: struct {
 @(private)
 qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
 	if !executor.ctx.caps.timeline_semaphore || !qwen4_router_on_gpu(executor.router_mode) ||
-	   !executor.batched_experts || executor.residency_phase != .Decode ||
-	   (!executor.freeze_promotions && executor.decode_max_promotions_per_token > 1) {
+	   !executor.batched_experts || executor.residency_phase != .Decode {
 		return false
 	}
 	for &layer in executor.layers {
@@ -347,10 +346,9 @@ qwen4_vk_decode_graph_cpu :: proc(
 }
 
 @(private)
-qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> (promotion: int) {
-	promotion = -1
+qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, promotions: []int) -> (count: int) {
 	top_k := executor.weights.cfg.expert_used_count
-	cap := executor.freeze_promotions ? 0 : executor.decode_max_promotions_per_token
+	cap := qwen4_vk_hybrid_async_promotion_cap(executor, executor.decode_tokens)
 	layers := executor.decode_graph.layers
 	if len(layers) == 0 {
 		return
@@ -368,8 +366,10 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 			executor.accesses[:top_k], executor.slab_indices[:top_k], cap, executor.promote_hysteresis_margin,
 		)
 		for access, rank in executor.accesses[:top_k] {
-			if access == .Promoted {
-				promotion = executor.slab_indices[rank]
+			if slab := executor.slab_indices[rank]; access == .Promoted && slab >= 0 {
+				residency_reserve_upload(&executor.residency, slab)
+				promotions[count] = slab
+				count += 1
 			}
 		}
 		if cpu_count > 0 {
@@ -388,7 +388,7 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 			executor.counters.batched_blocks += 1
 		}
 	}
-	return promotion
+	return count
 }
 
 @(private)
@@ -398,13 +398,17 @@ qwen4_vk_decode_graph_run :: proc(
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	qwen4_vk_decode_graph_wait(executor) or_return
 	qwen4_vk_decode_graph_init(executor) or_return
+	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	total_start := qwen4_vk_hybrid_tick(executor)
 	graph := &executor.decode_graph
 	slabs := executor.residency.slab_for_expert
 	mem.copy(graph.residency.mapped, raw_data(slabs), len(slabs)*size_of(i32))
-	promotion := -1
-	defer if err != .None && promotion >= 0 {
-		qwen4_vk_hybrid_finish_upload(executor, promotion, false)
+	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
+	queued, count := 0, 0
+	defer if err != .None {
+		for slab in promotions[queued:count] {
+			qwen4_vk_hybrid_finish_upload(executor, slab, false)
+		}
 	}
 	defer if err != .None && graph.pending != nil {
 		executor.trunk_bind.poisoned = true
@@ -435,12 +439,15 @@ qwen4_vk_decode_graph_run :: proc(
 	}
 	graph.pending = &graph.tail
 	route_start := qwen4_vk_hybrid_tick(executor)
-	promotion = qwen4_vk_decode_graph_account_residency(executor)
+	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:])
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	qwen4_vk_decode_graph_wait(executor) or_return
-	if promotion >= 0 {
+	if count > 0 {
 		upload_start := qwen4_vk_hybrid_tick(executor)
-		qwen4_vk_hybrid_upload_promotion(executor, promotion)
+		for slab in promotions[:count] {
+			queued += 1
+			qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
+		}
 		qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
 	}
 	qwen4_vk_hybrid_elapsed(executor, total_start, &executor.profile.total_ns)

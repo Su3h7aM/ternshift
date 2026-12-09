@@ -16,6 +16,7 @@ Buffer_Kind :: enum u8 {
 	// memory, which makes CPU reads fast, and falls back to uncached coherent
 	// memory. Writers must record `cmd_barrier_host_read` before the host reads.
 	Readback,
+	Staging_GTT,
 }
 
 // A Vulkan buffer plus its bound memory. `mapped` is non-nil exactly when the
@@ -341,14 +342,15 @@ select_memory_type :: proc(
 		candidate := memory.memoryTypes[index]
 		flags := candidate.propertyFlags
 		heap_size := u64(memory.memoryHeaps[candidate.heapIndex].size)
-		if !(required <= flags) || size > heap_size {
+		if !(required <= flags) || size > heap_size ||
+		   (kind == .Staging_GTT && .DEVICE_LOCAL in flags) {
 			continue
 		}
 		score := 0
 		switch kind {
 		case .Device_Local:
 			score = int(.HOST_VISIBLE not_in flags)
-		case .Host_Visible, .Staging:
+		case .Host_Visible, .Staging, .Staging_GTT:
 			score = int(.DEVICE_LOCAL not_in flags)
 		case .Readback:
 			score = 2 * int(.HOST_CACHED in flags) + int(.DEVICE_LOCAL not_in flags)

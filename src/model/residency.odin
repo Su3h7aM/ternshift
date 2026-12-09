@@ -331,6 +331,21 @@ Expert_Slab :: struct {
 	prefill_hits: u32,
 }
 
+@(private)
+RESIDENCY_UPLOAD_PENDING :: i32(-2)
+
+@(private)
+residency_slab_upload_pending :: proc(manager: ^Residency_Manager, slab: Expert_Slab) -> bool {
+	return slab.occupant &&
+	       manager.slab_for_expert[int(slab.layer)*manager.expert_count+int(slab.expert)] == RESIDENCY_UPLOAD_PENDING
+}
+
+@(private)
+residency_reserve_upload :: proc(manager: ^Residency_Manager, slab: int) {
+	occupant := manager.slabs[slab]
+	manager.slab_for_expert[int(occupant.layer)*manager.expert_count+int(occupant.expert)] = RESIDENCY_UPLOAD_PENDING
+}
+
 // Expert_Access_Stat is the per-expert history the residency decisions use.
 //
 // `hits` is a decaying LFU counter, `last_step` drives the recency half of the
@@ -514,9 +529,9 @@ Residency_Stats :: struct {
 // cache over every routed expert of the model, plus the promotion policy that
 // decides which experts deserve L1.
 //
-// `slab_for_expert[layer * expert_count + expert]` is the slab index the expert
-// occupies in L1, or -1 when it lives in L2 RAM or L3 disk. The zero value owns
-// nothing and destroys cleanly.
+// `slab_for_expert[layer * expert_count + expert]` is the published L1 index.
+// Negative entries route to L2 RAM or L3 disk. `RESIDENCY_UPLOAD_PENDING`
+// reserves a slab while a transfer is in flight. The zero value owns nothing.
 Residency_Manager :: struct {
 	allocator:               mem.Allocator,
 	layer_count:             int,
@@ -673,7 +688,8 @@ residency_record_access :: proc(
 	}
 	manager.expert_misses += 1
 
-	if manager.total_slabs <= 0 || len(manager.slabs) == 0 {
+	if manager.slab_for_expert[index] == RESIDENCY_UPLOAD_PENDING ||
+	   manager.total_slabs <= 0 || len(manager.slabs) == 0 {
 		return .Miss
 	}
 	if manager.promotions_this_step >= manager.max_promotions_per_step {
@@ -705,7 +721,7 @@ residency_slab_for :: proc(manager: ^Residency_Manager, layer, expert: int) -> i
 	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count {
 		return -1
 	}
-	return int(manager.slab_for_expert[layer * manager.expert_count + expert])
+	return max(-1, int(manager.slab_for_expert[layer * manager.expert_count + expert]))
 }
 
 // residency_shrink_to_budget lowers the slab count to what `new_vram_budget`
@@ -732,6 +748,11 @@ residency_shrink_to_budget :: proc(manager: ^Residency_Manager, new_vram_budget:
 		total = int(min(u64(manager.layer_count * manager.expert_count), fitting))
 	}
 	total = min(total, len(manager.slabs))
+	for slab, index in manager.slabs[:manager.used_slabs] {
+		if index >= total && residency_slab_upload_pending(manager, slab) {
+			total = index+1
+		}
+	}
 	if total >= manager.total_slabs {
 		manager.total_slabs = total
 		return 0
@@ -799,14 +820,20 @@ residency_choose_slab :: proc(manager: ^Residency_Manager, step: u64) -> int {
 		return -1
 	}
 	limit := min(manager.used_slabs, len(manager.slabs))
-	victim := 0
-	victim_score := residency_slab_score(manager, 0, step)
-	for index in 1 ..< limit {
+	victim := -1
+	victim_score := max(u64)
+	for index in 0 ..< limit {
+		if residency_slab_upload_pending(manager, manager.slabs[index]) {
+			continue
+		}
 		score := residency_slab_score(manager, index, step)
 		if score < victim_score {
 			victim = index
 			victim_score = score
 		}
+	}
+	if victim < 0 {
+		return -1
 	}
 	residency_evict_slab(manager, victim, step)
 	return victim
@@ -989,7 +1016,8 @@ residency_admit_decode :: proc(
 		}
 		return .Hit
 	}
-	if manager.total_slabs == 0 || manager.promotions_this_step >= promotion_cap ||
+	if slab == int(RESIDENCY_UPLOAD_PENDING) ||
+	   manager.total_slabs == 0 || manager.promotions_this_step >= promotion_cap ||
 	   stat.hits < manager.promote_min_hits ||
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
 		return .Miss
@@ -1055,6 +1083,9 @@ residency_prefill_admit :: proc(
 	if count == 0 || count < manager.promote_min_hits || manager.total_slabs == 0 {
 		return false
 	}
+	if manager.slab_for_expert[layer*manager.expert_count+expert] == RESIDENCY_UPLOAD_PENDING {
+		return false
+	}
 	floor := manager.warm_start ? residency_decode_floor(manager) : 0
 	layer_state := &manager.decode_layers[layer]
 	can_grow := floor == 0 || layer_state.protected_slabs+layer_state.transient_slabs < floor ||
@@ -1072,7 +1103,8 @@ residency_prefill_admit :: proc(
 				victim_hits = 0
 				break
 			}
-			if int(slab.layer) == layer && slice.contains(selected, slab.expert) {
+			if residency_slab_upload_pending(manager, slab) ||
+			   (int(slab.layer) == layer && slice.contains(selected, slab.expert)) {
 				continue
 			}
 			victim_layer := &manager.decode_layers[slab.layer]

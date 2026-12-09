@@ -401,8 +401,7 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 	top_k := executor.weights.cfg.expert_used_count
 	ids_start := 2+3*graph.tokens*top_k
 	old_slabs := slice.from_ptr((^i32)(graph.residency.mapped), len(manager.slab_for_expert))
-	promotion_cap := min(manager.max_promotions_per_step, executor.decode_max_promotions_per_token)
-	queued_experts: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int
+	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	for slots, layer in graph.layers {
 		if sample := slots.cpu_ns_per_miss; !executor.freeze_promotions && sample > 0 {
 			estimate := &manager.decode_layers[layer].cpu_ns_per_miss
@@ -426,39 +425,17 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 					continue
 				}
 				residency_touch_decode(manager, layer, int(expert), step)
-				pending := executor.pending_upload_count
-				if pending == len(queued_experts) || slice.contains(queued_experts[:pending], index) {
-					continue
-				}
+				promotion_cap := min(manager.max_promotions_per_step, qwen4_vk_hybrid_async_promotion_cap(executor, step))
 				access := residency_admit_decode(manager, layer, int(expert), step, promotion_cap,
 					executor.promote_hysteresis_margin, experts)
 				if access == .Promoted {
 					slab := residency_slab_for(manager, layer, int(expert))
-					if qwen4_vk_hybrid_upload_promotion(executor, slab, true) {
-						queued_experts[pending] = index
-					}
+					residency_reserve_upload(manager, slab)
+					qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
 				}
 			}
 		}
 	}
-	if executor.pending_upload_count == 0 {
-		return .None
-	}
-	command, begin_err := vk.cmd_begin_reuse(&executor.ctx, &batch.submit)
-	uploaded := false
-	defer qwen4_vk_hybrid_finish_pending_uploads(executor, uploaded)
-	if begin_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, begin_err)
-	}
-	defer vk.cmd_abandon_reuse(&command)
-	qwen4_vk_hybrid_record_pending_uploads(executor, &command) or_return
-	if upload_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, &batch.submit); upload_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, upload_err)
-	}
-	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &batch.submit); wait_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
-	}
-	uploaded = true
 	return .None
 }
 
@@ -467,6 +444,7 @@ qwen4_vk_verify_graph_run :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, pool: ^tensor.Thread_Pool, pos, tokens: int, snap: ^Qwen4_Vk_Hybrid_Snapshot,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	qwen4_vk_verify_graph_init(executor) or_return
+	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	graph := &executor.batch.verify_graph
 	ctx := &executor.ctx
 	cfg := &executor.weights.cfg
