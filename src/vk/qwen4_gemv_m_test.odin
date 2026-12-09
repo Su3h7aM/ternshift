@@ -84,19 +84,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			shader_name = "qwen4_gemv_m_f32.spv"
 			weights := make([]f32, ROWS*cols)
 			defer delete(weights)
-			for &value, index in weights {
-				value = f32((index*13+7)%29-14) * 0.0625
-			}
-			for token in 0 ..< MAX_TOKENS {
-				row_x := x[INPUT_OFFSET+token*cols:][:cols]
-				for row in 0 ..< ROWS {
-					sum: f32
-					for col in 0 ..< cols {
-						sum += weights[row*cols+col] * row_x[col]
-					}
-					want[token*ROWS+row] = sum
-				}
-			}
+			qwen4_gemv_m_f32_fixture(weights, x[INPUT_OFFSET:], want, ROWS, cols)
 			bytes = slice.clone(slice.to_bytes(weights))
 		}
 		defer delete(bytes)
@@ -167,6 +155,21 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 	}
 }
 
+@(private)
+qwen4_gemv_m_f32_fixture :: proc(weights, x, want: []f32, rows, cols: int) {
+	for &value, index in weights {
+		value = f32((index*13+7)%29-14) * 0.0625
+	}
+	for &expected, index in want {
+		token, row := index/rows, index%rows
+		sum: f32
+		for col in 0 ..< cols {
+			sum += weights[row*cols+col] * x[token*cols+col]
+		}
+		expected = sum
+	}
+}
+
 @(test)
 qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 	ctx: Compute_Context
@@ -183,10 +186,12 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 	Params :: struct #packed {
 		n, k, output_offset, lanes_per_row_log2, m, x_offset: u32,
 	}
-	for shape in ([6]struct{format: enum{Q8_0, BF16, Q6_K}, cols: int}{
-		{.Q8_0, 256}, {.Q8_0, 2048},
-		{.BF16, 256}, {.BF16, 2048},
-		{.Q6_K, 256}, {.Q6_K, 2048},
+	for shape in ([9]struct{format: enum{Q8_0_LDS, Q8_0_Small, BF16, Q6_K, F32}, cols, rows_per_group: int}{
+		{.Q8_0_LDS, 256, 4}, {.Q8_0_LDS, 2048, 4},
+		{.Q8_0_Small, 288, 1}, {.Q8_0_Small, 2080, 1},
+		{.BF16, 256, 16}, {.BF16, 2048, 16},
+		{.Q6_K, 256, 16}, {.Q6_K, 2048, 16},
+		{.F32, 2048, 1},
 	}) {
 		cols := shape.cols
 		x := make([]f32, INPUT_OFFSET+cols*MAX_TOKENS)
@@ -197,12 +202,13 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 		}
 		want := make([]f32, ROWS*MAX_TOKENS)
 		defer delete(want)
+		want_packed: [2][ROWS*MAX_TOKENS]f32
 
 		bytes: []u8
 		shader_name: string
 		switch shape.format {
-		case .Q8_0:
-			shader_name = "qwen4_gemv_m_q8_0_lds.spv"
+		case .Q8_0_LDS, .Q8_0_Small:
+			shader_name = shape.format == .Q8_0_LDS ? "qwen4_gemv_m_q8_0_lds.spv" : "qwen4_gemv_m_q8_0_small.spv"
 			weights := make([]quant.Block_Q8_0, ROWS*cols/quant.QK8_0)
 			defer delete(weights)
 			for &block, index in weights {
@@ -213,6 +219,23 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			}
 			for token in 0 ..< MAX_TOKENS {
 				qwen4_reference_gemv_q8_0(weights, x[INPUT_OFFSET+token*cols:][:cols], want[token*ROWS:][:ROWS], ROWS, cols)
+			}
+			if shape.format == .Q8_0_LDS {
+				x_packed := make([]f32, cols)
+				defer delete(x_packed)
+				for &packed_ref, mode in want_packed {
+					for token in 0 ..< MAX_TOKENS {
+						for &value, col in x_packed {
+							original := x[INPUT_OFFSET+token*cols+col]
+							bits := quant.f32_to_f16(original)
+							value = quant.f16_to_f32(bits)
+							if mode == 1 && math.abs(value) > math.abs(original) {
+								value = quant.f16_to_f32(bits - 1)
+							}
+						}
+						qwen4_reference_gemv_q8_0(weights, x_packed, packed_ref[token*ROWS:][:ROWS], ROWS, cols)
+					}
+				}
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .BF16:
@@ -232,6 +255,12 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			for token in 0 ..< MAX_TOKENS {
 				reference_gemv_q6(weights, x[INPUT_OFFSET+token*cols:][:cols], ROWS, cols, want[token*ROWS:][:ROWS])
 			}
+			bytes = slice.clone(slice.to_bytes(weights))
+		case .F32:
+			shader_name = "qwen4_gemv_m_f32.spv"
+			weights := make([]f32, ROWS*cols)
+			defer delete(weights)
+			qwen4_gemv_m_f32_fixture(weights, x[INPUT_OFFSET:], want, ROWS, cols)
 			bytes = slice.clone(slice.to_bytes(weights))
 		}
 		defer delete(bytes)
@@ -292,7 +321,7 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			}
 			params := Params{ROWS, u32(cols), OUTPUT_OFFSET, 3, u32(tokens), INPUT_OFFSET/4}
 			cmd_push_constants(&command, &pipeline, &params, size_of(params))
-			cmd_dispatch(&command, u32((ROWS+15)/16))
+			cmd_dispatch(&command, u32((ROWS+shape.rows_per_group-1)/shape.rows_per_group))
 			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 				return
 			}
@@ -301,15 +330,31 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 				return
 			}
 			defer delete(got)
+			max_abs: [MAX_TOKENS]f32
+			if shape.format == .Q8_0_LDS {
+				for expected, index in want {
+					max_abs[index/ROWS] = max(max_abs[index/ROWS], math.abs(expected))
+				}
+			}
 			for value, index in got {
 				if index < OUTPUT_OFFSET || index >= OUTPUT_OFFSET+ROWS*tokens {
 					testing.expect_value(t, value, out[index])
 					continue
 				}
-				expected := want[index-OUTPUT_OFFSET]
+				out_index := index-OUTPUT_OFFSET
+				expected := want[out_index]
+				if shape.format == .Q8_0_LDS {
+					packing_error := math.abs(value-expected)/max(max_abs[out_index/ROWS], 1)
+					if !testing.expectf(t, packing_error <= 1e-3, "%s K=%d M=%d output %d: fp16 got %v, fp32 want %v",
+						shader_name, cols, tokens, out_index, value, expected) {
+						return
+					}
+					nearest, toward_zero := want_packed[0][out_index], want_packed[1][out_index]
+					expected = nearest if math.abs(value-nearest) <= math.abs(value-toward_zero) else toward_zero
+				}
 				error := math.abs(value-expected)/max(math.abs(expected), 1)
 				if !testing.expectf(t, error <= 1e-4, "%s K=%d M=%d output %d: got %v, want %v",
-					shader_name, cols, tokens, index-OUTPUT_OFFSET, value, expected) {
+					shader_name, cols, tokens, out_index, value, expected) {
 					return
 				}
 			}

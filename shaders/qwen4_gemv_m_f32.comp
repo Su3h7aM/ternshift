@@ -8,8 +8,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 
-// Branchless row-major multi-vector F32 GEMV (M = 1..8) matching
-// qwen4_gemv_f32.comp's dispatch geometry (4 rows per Wave64, k % 4 == 0).
+// Specialized pipelines use one row per workgroup. The generic pipeline
+// uses four to match qwen4_gemv_f32.comp's dispatch geometry.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #ifdef TERNSHIFT_PORTABLE
 #include "workgroup_subgroups.glsl"
@@ -121,35 +121,50 @@ DEFINE_RUN_F32(3)
 DEFINE_RUN_F32(4)
 DEFINE_RUN_F32(5)
 
+void store_row(float sum, uint token, uint row, uint lane) {
+	sum = subgroupAdd(sum);
+	if (lane == 0u) {
+		output_data.values[params.output_offset + token * params.n + row] = sum;
+	}
+}
+
+void run_spec_row(uint row, uint units_per_row, uint lane) {
+	uint weight_base = row * units_per_row;
+	float a0 = 0.0;
+	float a1 = 0.0;
+	float a2 = 0.0;
+	float a3 = 0.0;
+	float a4 = 0.0;
+	for (uint unit = lane; unit < units_per_row; unit += gl_SubgroupSize) {
+		vec4 weights = uintBitsToFloat(weight_data.vectors[weight_base + unit]);
+		uint x = params.x_offset + unit;
+		a0 += dot(weights, activations.values[x]);
+		if (SPEC_M >= 2u) a1 += dot(weights, activations.values[x + units_per_row]);
+		if (SPEC_M >= 3u) a2 += dot(weights, activations.values[x + 2u * units_per_row]);
+		if (SPEC_M >= 4u) a3 += dot(weights, activations.values[x + 3u * units_per_row]);
+		if (SPEC_M >= 5u) a4 += dot(weights, activations.values[x + 4u * units_per_row]);
+	}
+	store_row(a0, 0u, row, lane);
+	if (SPEC_M >= 2u) store_row(a1, 1u, row, lane);
+	if (SPEC_M >= 3u) store_row(a2, 2u, row, lane);
+	if (SPEC_M >= 4u) store_row(a3, 3u, row, lane);
+	if (SPEC_M >= 5u) store_row(a4, 4u, row, lane);
+}
+
 void main() {
 	uint lane = gl_SubgroupInvocationID;
 	uint units_per_row = params.k >> 2u;
+	if (SPEC_M != 0u) {
+		run_spec_row(gl_WorkGroupID.x, units_per_row, lane);
+		return;
+	}
+
 	uint row_base = gl_WorkGroupID.x * ROWS_PER_GROUP;
 	uint r0 = min(row_base + 0u, params.n - 1u) * units_per_row;
 	uint r1 = min(row_base + 1u, params.n - 1u) * units_per_row;
 	uint r2 = min(row_base + 2u, params.n - 1u) * units_per_row;
 	uint r3 = min(row_base + 3u, params.n - 1u) * units_per_row;
 
-	if (SPEC_M == 5u) {
-		run_f32_5(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
-		return;
-	}
-	if (SPEC_M == 4u) {
-		run_f32_4(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
-		return;
-	}
-	if (SPEC_M == 3u) {
-		run_f32_3(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
-		return;
-	}
-	if (SPEC_M == 2u) {
-		run_f32_2(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
-		return;
-	}
-	if (SPEC_M == 1u) {
-		run_f32_1(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
-		return;
-	}
 	for (uint t_base = 0u; t_base < params.m; t_base += 5u) {
 		uint tm = min(params.m - t_base, 5u);
 		if (tm == 5u) {
