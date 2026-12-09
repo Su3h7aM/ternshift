@@ -299,6 +299,134 @@ destroy_is_safe_on_a_zeroed_context :: proc(t: ^testing.T) {
 }
 
 @(test)
+vulkan_requires_core_api_1_3 :: proc(t: ^testing.T) {
+	testing.expect(t, !supports_required_api_version(vulkan.MAKE_API_VERSION(0, 1, 2, 999)))
+	testing.expect(t, supports_required_api_version(vulkan.API_VERSION_1_3))
+	testing.expect(t, supports_required_api_version(vulkan.API_VERSION_1_4))
+	testing.expect(t, !supports_required_api_version(vulkan.MAKE_API_VERSION(1, 1, 3, 0)))
+}
+
+@(test)
+device_extension_lookup_reads_past_128_entries :: proc(t: ^testing.T) {
+	enumerate := vulkan.EnumerateDeviceExtensionProperties
+	defer vulkan.EnumerateDeviceExtensionProperties = enumerate
+	vulkan.EnumerateDeviceExtensionProperties = proc "system" (
+		_: vulkan.PhysicalDevice, _: cstring, count: ^u32, properties: [^]vulkan.ExtensionProperties,
+	) -> vulkan.Result {
+		if properties == nil {
+			count^ = 129
+			return .SUCCESS
+		}
+		if count^ < 129 {
+			return .INCOMPLETE
+		}
+		for value, index in "VK_EXT_memory_budget" {
+			properties[128].extensionName[index] = u8(value)
+		}
+		return .SUCCESS
+	}
+	testing.expect(t, device_extension_supported(nil, "VK_EXT_memory_budget"))
+	testing.expect(t, !device_extension_supported(nil, "VK_KHR_global_priority"))
+}
+
+@(test)
+reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.T) {
+	wait_for_fences := vulkan.WaitForFences
+	device_wait_idle := vulkan.DeviceWaitIdle
+	defer vulkan.WaitForFences = wait_for_fences
+	defer vulkan.DeviceWaitIdle = device_wait_idle
+	vulkan.DeviceWaitIdle = proc "system" (_: vulkan.Device) -> vulkan.Result {
+		return .SUCCESS
+	}
+	vulkan.WaitForFences = proc "system" (
+		_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
+	) -> vulkan.Result {
+		return .TIMEOUT
+	}
+	ctx: Compute_Context
+	slot := Command_Resources{fence = 1, in_flight = true}
+	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.Submit_Timed_Out)
+	testing.expect_value(t, ctx.last_result, vulkan.Result.TIMEOUT)
+	testing.expect(t, slot.in_flight)
+	testing.expect_value(t, slot.fence, vulkan.Fence(1))
+
+	vulkan.WaitForFences = proc "system" (
+		_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
+	) -> vulkan.Result {
+		return .SUCCESS
+	}
+	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.None)
+	testing.expect(t, !slot.in_flight)
+
+	slot.in_flight = true
+	vulkan.WaitForFences = proc "system" (
+		_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
+	) -> vulkan.Result {
+		return .ERROR_DEVICE_LOST
+	}
+	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.Device_Lost)
+	testing.expect(t, ctx.device_lost)
+	testing.expect(t, !slot.in_flight)
+}
+
+@(test)
+copy_buffer_rejects_overflowing_ranges :: proc(t: ^testing.T) {
+	buffer := Buffer{size = 16}
+	testing.expect_value(t, copy_buffer(nil, &buffer, &buffer, 8, max(u64) - 3), Vk_Error.Buffer_Too_Small)
+	testing.expect_value(t, copy_buffer(nil, &buffer, &buffer, 8, 0, max(u64) - 3), Vk_Error.Buffer_Too_Small)
+	testing.expect_value(t, copy_buffer(nil, &buffer, &buffer, max(u64), 4, 4), Vk_Error.Buffer_Too_Small)
+}
+
+@(test)
+lfm3_argmax_ignores_nan_logits :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping argmax GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	if ctx.caps.subgroup_size != 64 {
+		fmt.printfln("skipping Wave64 argmax on subgroup size %d", ctx.caps.subgroup_size)
+		return
+	}
+
+	logits := [4]u32{0x7fc0_0000, 0xffc0_0000, 0xc000_0000, 0xbf80_0000}
+	input, input_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(logits[:]))
+	if !input_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &input)
+	partials: [2]u32
+	output, output_ok := qwen4_buffer_create(t, &ctx, size_of(partials), .Host_Visible)
+	if !output_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &output)
+	params := [4]u32{len(logits), 1, 0, 0}
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "lfm3_argmax.spv", 2, size_of(params))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	command, begin_err := cmd_begin(&ctx)
+	if !testing.expect_value(t, begin_err, Vk_Error.None) {
+		return
+	}
+	defer cmd_cancel(&command)
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, {&input, &output}), Vk_Error.None) {
+		return
+	}
+	cmd_push_constants(&command, &pipeline.pipeline, &params, size_of(params))
+	cmd_dispatch(&command, 1)
+	cmd_barrier_host_read(&command)
+	if testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+		testing.expect_value(t, download_bytes(&ctx, &output, slice.to_bytes(partials[:])), Vk_Error.None)
+		testing.expect_value(t, partials, [2]u32{0x407f_ffff, 3})
+	}
+}
+
+@(test)
 zero_buffer_clears_mapped_and_device_local_ranges :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {

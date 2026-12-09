@@ -176,8 +176,12 @@ copy_buffer :: proc(
 	if size == 0 {
 		return .None
 	}
-	if src_offset + size > src.size || dst_offset + size > dst.size {
+	if src_offset > src.size || size > src.size - src_offset ||
+	   dst_offset > dst.size || size > dst.size - dst_offset {
 		return .Buffer_Too_Small
+	}
+	if ctx.device_lost {
+		return .Device_Lost
 	}
 
 	pool := ctx.command_pool
@@ -211,8 +215,6 @@ copy_buffer :: proc(
 		return .Command_Record_Failed
 	}
 
-	// Make any earlier writes (host or shader) visible to the transfer, then
-	// publish the copy to whatever reads the buffer next.
 	before := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
 		srcAccessMask = {.MEMORY_WRITE},
@@ -227,12 +229,17 @@ copy_buffer :: proc(
 	}
 	vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
 
-	after := vulkan.MemoryBarrier {
-		sType         = .MEMORY_BARRIER,
-		srcAccessMask = {.TRANSFER_WRITE},
-		dstAccessMask = {.MEMORY_READ, .SHADER_READ, .SHADER_WRITE},
+	if !ctx.has_dedicated_transfer {
+		after := vulkan.MemoryBarrier {
+			sType         = .MEMORY_BARRIER,
+			srcAccessMask = {.TRANSFER_WRITE},
+			dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
+		}
+		vulkan.CmdPipelineBarrier(command, {.TRANSFER}, {.ALL_COMMANDS}, {}, 1, &after, 0, nil, 0, nil)
 	}
-	vulkan.CmdPipelineBarrier(command, {.TRANSFER}, {.ALL_COMMANDS}, {}, 1, &after, 0, nil, 0, nil)
+	if dst.mapped != nil {
+		record_host_read_barrier(command, {.TRANSFER}, {.TRANSFER_WRITE})
+	}
 
 	result = vulkan.EndCommandBuffer(command)
 	ctx.last_result = result
@@ -240,6 +247,25 @@ copy_buffer :: proc(
 		return .Command_Record_Failed
 	}
 	return submit_and_wait(ctx, command, queue)
+}
+
+// Makes compute and transfer writes visible to host reads after submission completes.
+cmd_barrier_host_read :: proc(command: ^Command) {
+	record_host_read_barrier(command.buffer, {.COMPUTE_SHADER, .TRANSFER}, {.SHADER_WRITE, .TRANSFER_WRITE})
+}
+
+@(private)
+record_host_read_barrier :: proc(
+	command: vulkan.CommandBuffer,
+	stages: vulkan.PipelineStageFlags,
+	writes: vulkan.AccessFlags,
+) {
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = writes,
+		dstAccessMask = {.HOST_READ},
+	}
+	vulkan.CmdPipelineBarrier(command, stages, {.HOST}, {}, 1, &barrier, 0, nil, 0, nil)
 }
 
 // Zeroes `size` bytes of `buffer` from `offset`; a size of zero runs to the end

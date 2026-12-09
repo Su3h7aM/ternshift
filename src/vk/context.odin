@@ -94,6 +94,7 @@ Compute_Context :: struct {
 	api_version:                 u32,
 	caps:                        Device_Caps,
 	last_result:                 vulkan.Result,
+	device_lost:                 bool,
 	pipeline_cache:              vulkan.PipelineCache,
 	pipeline_cache_hash:         u64,
 	pipeline_cache_size:         int,
@@ -183,6 +184,7 @@ vk_destroy :: proc(ctx: ^Compute_Context) {
 		return
 	}
 	if ctx.device != nil {
+		wait_device_idle(ctx)
 		if ctx.descriptor_pool != 0 {
 			vulkan.DestroyDescriptorPool(ctx.device, ctx.descriptor_pool, nil)
 		}
@@ -291,14 +293,16 @@ fixed_string :: proc(buffer: []u8) -> string {
 @(private)
 create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	// 1.3 gives us the integer-dot-product properties as core structures.
-	api_version := u32(vulkan.API_VERSION_1_3)
+	if vulkan.EnumerateInstanceVersion == nil {
+		return .API_Version_Unsupported
+	}
 	loader_version: u32
-	if vulkan.EnumerateInstanceVersion != nil {
-		if vulkan.EnumerateInstanceVersion(&loader_version) == .SUCCESS {
-			if loader_version < api_version {
-				api_version = loader_version
-			}
-		}
+	ctx.last_result = vulkan.EnumerateInstanceVersion(&loader_version)
+	if ctx.last_result != .SUCCESS {
+		return .Instance_Create_Failed
+	}
+	if !supports_required_api_version(loader_version) {
+		return .API_Version_Unsupported
 	}
 
 	APPLICATION_NAME :: "ternshift"
@@ -308,7 +312,7 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		applicationVersion = vulkan.MAKE_VERSION(0, 1, 0),
 		pEngineName        = APPLICATION_NAME,
 		engineVersion      = vulkan.MAKE_VERSION(0, 1, 0),
-		apiVersion         = api_version,
+		apiVersion         = vulkan.API_VERSION_1_3,
 	}
 	create_info := vulkan.InstanceCreateInfo {
 		sType            = .INSTANCE_CREATE_INFO,
@@ -320,9 +324,14 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		ctx.instance = nil
 		return .Instance_Create_Failed
 	}
-	ctx.api_version = api_version
+	ctx.api_version = app_info.apiVersion
 	vulkan.load_proc_addresses_instance(ctx.instance)
 	return .None
+}
+
+@(private)
+supports_required_api_version :: proc(version: u32) -> bool {
+	return vulkan.API_VERSION_VARIANT(version) == 0 && version >= vulkan.API_VERSION_1_3
 }
 
 @(private)
@@ -367,6 +376,9 @@ device_candidate :: proc(
 ) -> (choice: Device_Choice, score: int, ok: bool) {
 	properties: vulkan.PhysicalDeviceProperties
 	vulkan.GetPhysicalDeviceProperties(physical_device, &properties)
+	if !supports_required_api_version(properties.apiVersion) {
+		return {}, 0, false
+	}
 
 	family_count: u32 = MAX_QUEUE_FAMILIES
 	families: [MAX_QUEUE_FAMILIES]vulkan.QueueFamilyProperties
@@ -486,23 +498,30 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 
 @(private)
 device_extension_supported :: proc(physical_device: vulkan.PhysicalDevice, name: string) -> bool {
-	count: u32 = 0
-	if vulkan.EnumerateDeviceExtensionProperties(physical_device, nil, &count, nil) != .SUCCESS {
-		return false
-	}
-	properties: [128]vulkan.ExtensionProperties
-	if count > len(properties) {
-		count = len(properties)
-	}
-	if vulkan.EnumerateDeviceExtensionProperties(physical_device, nil, &count, raw_data(properties[:])) != .SUCCESS {
-		return false
-	}
-	for index in 0 ..< int(count) {
-		if fixed_string(properties[index].extensionName[:]) == name {
-			return true
+	for {
+		count: u32
+		if vulkan.EnumerateDeviceExtensionProperties(physical_device, nil, &count, nil) != .SUCCESS || count == 0 {
+			return false
 		}
+		properties, alloc_err := make([]vulkan.ExtensionProperties, int(count), context.allocator)
+		if alloc_err != nil {
+			return false
+		}
+		defer delete(properties, context.allocator)
+
+		result := vulkan.EnumerateDeviceExtensionProperties(physical_device, nil, &count, raw_data(properties))
+		if result == .INCOMPLETE {
+			continue
+		}
+		if result == .SUCCESS {
+			for &property in properties[:count] {
+				if fixed_string(property.extensionName[:]) == name {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	return false
 }
 
 @(private)

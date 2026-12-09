@@ -13,6 +13,9 @@ Command :: struct {
 
 // Allocates a one-shot command buffer and starts recording.
 cmd_begin :: proc(ctx: ^Compute_Context) -> (command: Command, err: Vk_Error) {
+	if ctx.device_lost {
+		return {}, .Device_Lost
+	}
 	allocate_info := vulkan.CommandBufferAllocateInfo {
 		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
 		commandPool        = ctx.command_pool,
@@ -125,8 +128,8 @@ cmd_fill_buffer :: proc(
 	return .None
 }
 
-// Ends recording, submits to the compute queue and blocks until the GPU is done,
-// then releases the command buffer. Returns a submit error if the fence times out.
+// Ends recording, submits to the compute queue and releases the command buffer
+// after the submission is safe to retire, including when the fence times out.
 cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 	if !command.active {
 		return .Command_Record_Failed
@@ -211,6 +214,9 @@ destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Res
 	if ctx == nil || resources == nil {
 		return
 	}
+	if resources.in_flight {
+		wait_device_idle(ctx)
+	}
 	if resources.buffer != nil {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &resources.buffer)
 	}
@@ -220,15 +226,20 @@ destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Res
 	resources^ = {}
 }
 
-// cmd_begin_reuse resets the reusable buffer and starts recording in it. The
-// previous submission must have been waited (`cmd_wait_reuse`), which the
-// decode loop does before it reuses a slot.
+// cmd_begin_reuse waits for any outstanding submission before resetting the
+// reusable buffer and starting a new recording.
 cmd_begin_reuse :: proc(
 	ctx: ^Compute_Context,
 	resources: ^Command_Resources,
 ) -> (command: Command, err: Vk_Error) {
-	if ctx == nil || resources == nil || resources.in_flight {
+	if ctx == nil || resources == nil {
 		return {}, .Command_Record_Failed
+	}
+	if ctx.device_lost {
+		return {}, .Device_Lost
+	}
+	if err = cmd_wait_reuse(ctx, resources); err != .None {
+		return {}, err
 	}
 	if err = create_command_resources(ctx, resources); err != .None {
 		return {}, err
@@ -263,8 +274,12 @@ cmd_end_and_submit_reuse :: proc(
 	command: ^Command,
 	resources: ^Command_Resources,
 ) -> Vk_Error {
-	if ctx == nil || command == nil || resources == nil || !command.active || resources.fence == 0 {
+	if ctx == nil || command == nil || resources == nil || !command.active ||
+	   resources.fence == 0 || resources.in_flight || command.buffer != resources.buffer {
 		return .Command_Record_Failed
+	}
+	if ctx.device_lost {
+		return .Device_Lost
 	}
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
@@ -276,9 +291,8 @@ cmd_end_and_submit_reuse :: proc(
 	// is safe; creating a new one here is what the decode loop used to do 81
 	// times a token.
 	result = vulkan.ResetFences(ctx.device, 1, &resources.fence)
-	ctx.last_result = result
 	if result != .SUCCESS {
-		return .Submit_Failed
+		return submission_error(ctx, result)
 	}
 	submitted := command.buffer
 	submit_info := vulkan.SubmitInfo {
@@ -289,7 +303,7 @@ cmd_end_and_submit_reuse :: proc(
 	result = vulkan.QueueSubmit(ctx.queue, 1, &submit_info, resources.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		return .Submit_Failed
+		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
 	return .None
@@ -301,14 +315,11 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	if ctx == nil || resources == nil || !resources.in_flight {
 		return .None
 	}
-	handle := resources.fence
-	result := vulkan.WaitForFences(ctx.device, 1, &handle, true, SUBMIT_TIMEOUT_NS)
-	ctx.last_result = result
-	resources.in_flight = false
-	if result != .SUCCESS {
-		return .Submit_Failed
+	err := wait_for_submission(ctx, &resources.fence)
+	if err == .None || err == .Device_Lost {
+		resources.in_flight = false
 	}
-	return .None
+	return err
 }
 
 // cmd_abandon_reuse ends a recording that will not be submitted so the buffer
@@ -426,24 +437,74 @@ elapsed_ns :: proc(
 	return u64(f64(ticks) * f64(ctx.timestamp_period_ns)), .None
 }
 
-// Submits one command buffer to `queue` and waits for the result. Blocking, with
-// SUBMIT_TIMEOUT_NS as the upper bound.
+@(private)
+submission_error :: proc(ctx: ^Compute_Context, result: vulkan.Result) -> Vk_Error {
+	ctx.last_result = result
+	if result == .ERROR_DEVICE_LOST {
+		ctx.device_lost = true
+		return .Device_Lost
+	}
+	if result == .TIMEOUT {
+		return .Submit_Timed_Out
+	}
+	return .Submit_Failed
+}
+
+@(private)
+wait_device_idle :: proc(ctx: ^Compute_Context) {
+	result := vulkan.DeviceWaitIdle(ctx.device)
+	if result == .ERROR_DEVICE_LOST {
+		ctx.device_lost = true
+	} else {
+		ensure(result == .SUCCESS, "vkDeviceWaitIdle failed while draining pending Vulkan work")
+	}
+}
+
+// Callers may immediately destroy any resources referenced by submitted work
+// after an error. Drain all queues before reporting a failed fence wait.
+@(private)
+wait_for_submission :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence) -> Vk_Error {
+	if ctx.device_lost {
+		return .Device_Lost
+	}
+	result := vulkan.WaitForFences(ctx.device, 1, fence, true, SUBMIT_TIMEOUT_NS)
+	ctx.last_result = result
+	if result == .SUCCESS {
+		return .None
+	}
+	err := submission_error(ctx, result)
+	if err != .Device_Lost {
+		wait_device_idle(ctx)
+		if ctx.device_lost {
+			return submission_error(ctx, .ERROR_DEVICE_LOST)
+		}
+	}
+	return err
+}
+
+// Submits one command buffer and retires it before returning.
 @(private)
 submit_and_wait :: proc(
 	ctx: ^Compute_Context,
 	command_buffer: vulkan.CommandBuffer,
 	queue: vulkan.Queue,
 ) -> Vk_Error {
+	if ctx.device_lost {
+		return .Device_Lost
+	}
 	fence_info := vulkan.FenceCreateInfo {
 		sType = .FENCE_CREATE_INFO,
 	}
 	fence: vulkan.Fence
 	result := vulkan.CreateFence(ctx.device, &fence_info, nil, &fence)
-	ctx.last_result = result
 	if result != .SUCCESS {
-		return .Submit_Failed
+		return submission_error(ctx, result)
 	}
 	defer vulkan.DestroyFence(ctx.device, fence, nil)
+
+	if queue != ctx.queue {
+		return submit_transfer_and_wait(ctx, command_buffer, &fence)
+	}
 
 	submitted := command_buffer
 	submit_info := vulkan.SubmitInfo {
@@ -452,15 +513,75 @@ submit_and_wait :: proc(
 		pCommandBuffers    = &submitted,
 	}
 	result = vulkan.QueueSubmit(queue, 1, &submit_info, fence)
-	ctx.last_result = result
 	if result != .SUCCESS {
-		return .Submit_Failed
+		return submission_error(ctx, result)
 	}
 
-	result = vulkan.WaitForFences(ctx.device, 1, &fence, true, SUBMIT_TIMEOUT_NS)
-	ctx.last_result = result
+	return wait_for_submission(ctx, &fence)
+}
+
+// Semaphore dependencies carry visibility between the compute and transfer
+// queues. The fence retires the final wait so neither semaphore is still in use.
+@(private)
+submit_transfer_and_wait :: proc(
+	ctx: ^Compute_Context,
+	command_buffer: vulkan.CommandBuffer,
+	fence: ^vulkan.Fence,
+) -> Vk_Error {
+	semaphore_info := vulkan.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO}
+	compute_done, transfer_done: vulkan.Semaphore
+	result := vulkan.CreateSemaphore(ctx.device, &semaphore_info, nil, &compute_done)
 	if result != .SUCCESS {
-		return .Submit_Failed
+		return submission_error(ctx, result)
 	}
-	return .None
+	defer vulkan.DestroySemaphore(ctx.device, compute_done, nil)
+	result = vulkan.CreateSemaphore(ctx.device, &semaphore_info, nil, &transfer_done)
+	if result != .SUCCESS {
+		return submission_error(ctx, result)
+	}
+	defer vulkan.DestroySemaphore(ctx.device, transfer_done, nil)
+
+	submitted := command_buffer
+	wait_stage: vulkan.PipelineStageFlags = {.ALL_COMMANDS}
+	submissions := [3]vulkan.SubmitInfo {
+		{
+			sType                = .SUBMIT_INFO,
+			signalSemaphoreCount = 1,
+			pSignalSemaphores    = &compute_done,
+		},
+		{
+			sType                = .SUBMIT_INFO,
+			waitSemaphoreCount   = 1,
+			pWaitSemaphores      = &compute_done,
+			pWaitDstStageMask    = &wait_stage,
+			commandBufferCount   = 1,
+			pCommandBuffers      = &submitted,
+			signalSemaphoreCount = 1,
+			pSignalSemaphores    = &transfer_done,
+		},
+		{
+			sType              = .SUBMIT_INFO,
+			waitSemaphoreCount = 1,
+			pWaitSemaphores    = &transfer_done,
+			pWaitDstStageMask  = &wait_stage,
+		},
+	}
+	result = vulkan.QueueSubmit(ctx.queue, 1, &submissions[0], 0)
+	if result != .SUCCESS {
+		return submission_error(ctx, result)
+	}
+	result = vulkan.QueueSubmit(ctx.transfer_queue, 1, &submissions[1], 0)
+	if result == .SUCCESS {
+		result = vulkan.QueueSubmit(ctx.queue, 1, &submissions[2], fence^)
+	}
+	if result != .SUCCESS {
+		if result != .ERROR_DEVICE_LOST {
+			wait_device_idle(ctx)
+			if ctx.device_lost {
+				result = .ERROR_DEVICE_LOST
+			}
+		}
+		return submission_error(ctx, result)
+	}
+	return wait_for_submission(ctx, fence)
 }

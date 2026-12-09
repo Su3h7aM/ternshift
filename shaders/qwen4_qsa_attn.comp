@@ -1,5 +1,4 @@
 #version 460
-#extension GL_ARB_gpu_shader_fp64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -120,10 +119,10 @@ void rotate_row(uint position, uint dim, uint n_rot) {
 			? qwen4_rope_frequency[pair]
 			: pow(params.freq_base, -2.0 * float(pair) / float(n_rot));
 		float theta = float(position) * frequency;
-		double theta64 = double(theta);
-		double tau = 6.283185307179586lf;
-		double turns = floor(theta64 / tau + 0.5lf);
-		float reduced_theta = float(theta64 - turns * tau);
+		float turns = roundEven(theta * 0.15915494309189535);
+		precise float remainder_hi = fma(-turns, 6.25, theta);
+		precise float remainder_mid = fma(-turns, 0.033203125, remainder_hi);
+		precise float reduced_theta = fma(turns, 0.000017817820413523, remainder_mid);
 		float c = cos(reduced_theta);
 		float s = sin(reduced_theta);
 		float x0 = row_values[pair];

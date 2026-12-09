@@ -67,8 +67,7 @@ void main() {
 		const uint index = base + uint(slot) * LANES + tid;
 		if (index < params.count) {
 			const float value = logits.values[index];
-			// NaN never compares greater, and a padded slot leaves key 0.
-			const uint key = order_key(value);
+			const uint key = isnan(value) ? 0u : order_key(value);
 			if (key > best_key) {
 				best_key = key;
 				best_index = index;
