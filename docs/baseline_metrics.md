@@ -79,3 +79,47 @@ A relative `TERNSHIFT_BASELINES` is ignored, like `XDG_CACHE_HOME`. With neither
 `tools/gen_baselines.sh [all|lfm3|qwen]` rewrites the cache directory and the derived text fixtures with the exact command lines above (`-fa off`, `-t 8`, `-c 512`, `-n 1` for one saved row, prompts without a trailing newline). The `qwen` half runs the 31.82 GiB model as the measured hybrid (`-ngl 99 -ncmoe 36`), so it needs the GPU and about 22 GiB of RAM and belongs on an idle machine; `lfm3` is CPU-only and takes about a minute. Overrides: `TERNSHIFT_LLAMA_BIN`, `TERNSHIFT_LFM3_MODELS`, `TERNSHIFT_QWEN4_MODEL`, `TERNSHIFT_BASELINE_THREADS`.
 
 Tests that cannot find a fixture print one line, `SKIPPED: <fixture>: fixture missing at <path>; run tools/gen_baselines.sh`, instead of returning silently. Set `TERNSHIFT_REQUIRE_FIXTURES=1` to turn those skips into failures in a gate that must run the quality tests for real. The LFM3 and Qwen4 parity tests keep their own opt-in gates (`TERNSHIFT_TEST_LFM3_VK_FULL=1`, `TERNSHIFT_TEST_QWEN4_FULL=1`) and still need the model files under `$TERNSHIFT_MODEL_DIR`.
+
+## 2026-12-09 stock voltage, Qwen4 new revision
+
+Partial baseline. At 09:56:52 BRT the RX 580 stopped responding during llama.cpp's LFM3 long-context prefill. The kernel logged compute and graphics ring timeouts and repeated `GPU reset end with ret = -19`. Sysfs stopped reporting an active clock state. The run produced zero timed decode windows. The Qwen4 comparative runs had yet to start.
+
+Ternshift `2c2c4943` ran on the RX 580 with `--device vk --profile performance --threads 8`, Odin `-o:speed -microarch:native -no-bounds-check`, and `TERNSHIFT_NO_DISK_CACHE=1`. llama.cpp build 13024 (`808675694`) used a Release Vulkan build (`-O3`, `GGML_NATIVE=ON`), eight threads, mmap, flash attention off, and all LFM3 layers offloaded. The short comparator harness used llama.cpp's library with the same sequential token IDs, one warmup and three timed repetitions, a cleared context before decode, and greedy argmax. Both requested context 640 for LFM3 short and 16384 for long. llama.cpp rounded 640 to 768 internally.
+
+The Qwen4 input was `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` (22,655,508,576 bytes, modified December 9 at 08:08 BRT) with shard 2 (11,520,258,240 bytes). LFM3 used `LFM3-1.7B-BR-Q4_K_S.gguf` (1,056,038,144 bytes). The Ryzen 7 5700X desktop had KWin Wayland, Waterfox, Zen, T3 Code, and btop running. The launch snapshots showed 89–98% CPU idle and 0–2% GPU busy, except the Qwen4 exact pp512/tg128 run, which started at 58% CPU idle while Colab and Odin processes were active.
+
+Peak RSS is process high-water RSS. Peak VRAM is system-wide AMDGPU VRAM sampled every 200 ms, with the increase from each run's prelaunch reading in parentheses. Sysfs showed automatic power management and a top core state of 1366 MHz at 1150 mV. The most common active core/memory states were 1366/2000 MHz for Qwen4 throughput and ternshift LFM3 long decode, 1366/1000 MHz for Qwen4 PPL, and 1300/2000 MHz for LFM3 short runs.
+
+| Model and engine | Prompt, tok/s | Decode, tok/s | Peak RSS, MiB | Peak VRAM, MiB | Model cache at launch |
+|---|---:|---:|---:|---:|---|
+| Qwen4 ternshift exact | pp128 123.72 ± 18.24 | tg64 21.36 ± 1.41 | 7329 | 7253 (+6052) | 0.07% / 0.00% |
+| Qwen4 ternshift exact | pp512 236.33 ± 23.83 | tg128 18.35 ± 1.18 | 12821 | 7256 (+6019) | 72.64% / 0.01% |
+| Qwen4 ternshift fast | pp128 128.24 ± 11.55 | tg64 21.46 ± 1.72 | 10363 | 7243 (+6016) | 93.38% / 0.00% |
+| Qwen4 ternshift fast | pp512 258.94 ± 10.32 | tg128 19.50 ± 2.18 | 14696 | 7289 (+6060) | 95.39% / 0.14% |
+| LFM3 ternshift cold | pp512 1096.79 ± 31.43 | tg128 134.81 ± 0.51 | 112 | 2314 (+1132) | 0% |
+| LFM3 ternshift warm | pp512 1111.06 ± 5.03 | tg128 136.33 ± 0.27 | 112 | 2328 (+1136) | 100% |
+| LFM3 llama.cpp warm | pp512 940.02 ± 13.35 | tg128 124.83 ± 0.53 | 1139 | 2514 (+1322) | 100% |
+| LFM3 ternshift long | pp9622 924.37 | tg6378 59.60 | 113 | 2708 (+1505) | 100% |
+
+Short-run rates are means ± sample standard deviations. Qwen4 cache percentages are `fincore` residency by shard. These initial Qwen4 rows have different cache residency and should be rerun from the same starting cache state before comparing accuracy modes or engines.
+
+| Qwen4 engine and mode | PPL | Evaluation time, s | Peak RSS, MiB | Peak VRAM, MiB | Model cache at launch |
+|---|---:|---:|---:|---:|---|
+| ternshift exact | 3.7565 ± 0.27564 | 22.37 | 15274 | 7265 (+6029) | 77.73% / 0.00% |
+| ternshift fast | 3.7880 ± 0.27974 | 20.32 | 15421 | 7278 (+6078) | 79.84% / 0.04% |
+
+PPL used `testdata/baselines/ppl_corpus.txt`, context 512, three chunks, and 765 scored tokens out of 2142 corpus tokens.
+
+LFM3's long run started with an identical 9622-token prompt on both engines, verified by comparing every prompt ID. The planned 6378 measured decode steps bring the context to 16000 tokens. The temporary ternshift timing build continued through EOS without changing argmax and logged each decode window. llama.cpp was configured to do the same. Neither harness applied repetition or presence penalties. The earlier 49.4 versus 81.4 tok/s result was over a longer decode interval and remains unconfirmed by this matched run.
+
+| LFM3 decode steps | ternshift, tok/s | llama.cpp, tok/s |
+|---|---:|---:|
+| 0–1000 | 68.00 | — |
+| 1000–2000 | 64.32 | — |
+| 2000–3000 | 61.44 | — |
+| 3000–4000 | 58.78 | — |
+| 4000–5000 | 56.28 | — |
+| 5000–6000 | 53.99 | — |
+| 6000–6378 | 52.60 | — |
+
+Raw logs, commands, prompt, timing harness, and kernel reset messages are saved locally under `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/`.
