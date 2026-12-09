@@ -308,28 +308,34 @@ tensor_dims :: proc(t: ^Tensor) -> []u64 {
 	return t.dims[:int(t.n_dims)]
 }
 
-// tensor_element_count is the product of the tensor dimensions.
-tensor_element_count :: proc(t: ^Tensor) -> u64 {
-	count: u64 = 1
+// tensor_element_count is the product of the tensor dimensions. It reports
+// false when the product overflows u64, never a wrapped or zero count.
+tensor_element_count :: proc(t: ^Tensor) -> (count: u64, ok: bool) {
+	count = 1
 	for d in tensor_dims(t) {
 		next, overflowed := intrinsics.overflow_mul(count, d)
 		if overflowed {
-			return 0
+			return 0, false
 		}
 		count = next
 	}
-	return count
+	return count, true
 }
 
 // tensor_nbytes is the encoded size of the tensor in bytes. It reports false
-// when the element count is not a whole number of quantized blocks.
+// when the size overflows u64 or when a row (dims[0]) is not a whole number of
+// quantized blocks.
 tensor_nbytes :: proc(t: ^Tensor) -> (nbytes: u64, ok: bool) {
-	count := tensor_element_count(t)
 	block := type_block_size(t.type)
-	if block == 0 || count % block != 0 {
+	if block == 0 || t.n_dims == 0 || t.dims[0] % block != 0 {
 		return 0, false
 	}
-	return count / block * type_byte_size(t.type), true
+	count := tensor_element_count(t) or_return
+	bytes, overflowed := intrinsics.overflow_mul(count / block, type_byte_size(t.type))
+	if overflowed {
+		return 0, false
+	}
+	return bytes, true
 }
 
 // value_destroy releases the memory owned by `v` through `allocator`.
