@@ -60,10 +60,12 @@ import vk "../vk"
 @(private)
 QWEN4_MTP_VK_ROWS_PER_LANE :: 4
 
-// QWEN4_MTP_VK_MAX_SETS bounds the descriptor sets one draft records (about 75);
-// the pool is reset at the start of every step.
+// QWEN4_MTP_VK_MAX_SETS bounds the distinct descriptor sets the state binds
+// (about 75). Every binding is a fixed buffer, so each set is allocated and
+// written once, the first time a dispatch uses it, and reused by every later
+// step; the arena is never reset.
 @(private)
-QWEN4_MTP_VK_MAX_SETS :: 1024
+QWEN4_MTP_VK_MAX_SETS :: 128
 
 @(private)
 QWEN4_MTP_VK_MAX_BINDINGS :: 16
@@ -307,7 +309,9 @@ Qwen4_Mtp_Vk_State :: struct {
 	pipes:              Qwen4_Mtp_Vk_Pipelines,
 	bufs:               Qwen4_Mtp_Vk_Buffers,
 	owned:              [dynamic]vk.Buffer,
-	descriptor_pool:    vulkan.DescriptorPool,
+	arena:              vk.Descriptor_Arena,
+	sets:               [dynamic]Qwen4_Mtp_Vk_Set,
+	max_groups:         [3]u32,
 	moe:                Qwen4_Moe_Cpu_Scratch,
 	route_ids:          [QWEN4_MTP_VK_MAX_TOP_K]i32,
 	route_weights:      [QWEN4_MTP_VK_MAX_TOP_K]f32,
@@ -397,6 +401,16 @@ Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
 #assert(size_of(Qwen4_Mtp_Vk_Argmax_Params) == 16)
 
 // Qwen4_Mtp_Vk_Bind is one storage binding by handle, offset and range.
+// Qwen4_Mtp_Vk_Set is one cached descriptor set, found by its pipeline and the
+// exact buffer windows it binds.
+@(private)
+Qwen4_Mtp_Vk_Set :: struct {
+	pipe:  ^vk.Compute_Pipeline,
+	count: int,
+	binds: [QWEN4_MTP_VK_MAX_BINDINGS]Qwen4_Mtp_Vk_Bind,
+	set:   vulkan.DescriptorSet,
+}
+
 @(private)
 Qwen4_Mtp_Vk_Bind :: struct {
 	buffer: vulkan.Buffer,
@@ -487,6 +501,8 @@ qwen4_mtp_vk_init :: proc(
 		return .Unsupported_Weights
 	}
 	built.owned = make([dynamic]vk.Buffer, 0, 96, allocator, loc)
+	built.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, QWEN4_MTP_VK_MAX_SETS, allocator, loc)
+	built.max_groups = vk.query_max_workgroup_count(&built.ctx)
 
 	if load_err := qwen4_mtp_vk_load_pipelines(&built); load_err != .None {
 		return load_err
@@ -509,9 +525,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		return
 	}
 	if state.ctx.device != nil {
-		if state.descriptor_pool != 0 {
-			vulkan.DestroyDescriptorPool(state.ctx.device, state.descriptor_pool, nil)
-		}
+		vk.descriptor_arena_destroy(&state.ctx, &state.arena)
 		for &buffer in state.owned {
 			vk.destroy_buffer(&state.ctx, &buffer)
 		}
@@ -535,6 +549,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		qwen4_moe_cpu_scratch_destroy(&state.moe, loc)
 	}
 	delete(state.owned)
+	delete(state.sets)
 	if state.ctx.device != nil && state.ctx_owned {
 		vk.vk_destroy(&state.ctx)
 	}
@@ -696,7 +711,6 @@ qwen4_mtp_vk_run_step :: proc(
 	streams := dims.streams
 	hidden := dims.hidden
 	low_rank := dims.low_rank
-	vulkan.ResetDescriptorPool(state.ctx.device, state.descriptor_pool, {})
 
 	// Nextn fusion on the host: x_s = [E | H_s] with E = RMSNorm(embedding) and
 	// H_s = RMSNorm(trunk stream s), both with the nextn norms.
@@ -791,6 +805,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_hc_premix(state, &cmd, b.norm_hc_ffn, b.norm_hc_ffn_u, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
 	mtp_barrier(&cmd)
+	vk.cmd_barrier_host_read(&cmd)
 	if submit_err := mtp_submit(state, &cmd, &state.profile.pre_ns); submit_err != .None {
 		return {}, submit_err
 	}
@@ -891,6 +906,7 @@ qwen4_mtp_vk_run_step :: proc(
 	// data the host reads back on the fast path.
 	mtp_barrier(&cmd)
 	mtp_argmax_dispatch(state, &cmd, logit_count)
+	vk.cmd_barrier_host_read(&cmd)
 	if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
 		return {}, submit_err
 	}
@@ -1440,17 +1456,18 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	host_f32 := [?]struct {
 		buffer: ^vk.Buffer,
 		count:  int,
+		kind:   vk.Buffer_Kind,
 	}{
-		{&b.x_in, d.streams * 2 * d.width},
-		{&b.res, d.hidden},
-		{&b.ones, d.low_rank},
-		{&b.mixed_ffn, d.width},
-		{&b.cpu_partial, d.width},
-		{&b.gate_scalar, 4},
-		{&b.dummy, int(QWEN4_MTP_VK_DUMMY_BYTES)/size_of(f32)},
+		{&b.x_in, d.streams * 2 * d.width, .Staging},
+		{&b.res, d.hidden, .Readback},
+		{&b.ones, d.low_rank, .Staging},
+		{&b.mixed_ffn, d.width, .Readback},
+		{&b.cpu_partial, d.width, .Staging},
+		{&b.gate_scalar, 4, .Staging},
+		{&b.dummy, int(QWEN4_MTP_VK_DUMMY_BYTES)/size_of(f32), .Staging},
 	}
 	for entry in host_f32 {
-		mtp_alloc(state, entry.buffer, u64(entry.count*size_of(f32)), .Staging)
+		mtp_alloc(state, entry.buffer, u64(entry.count*size_of(f32)), entry.kind)
 	}
 	device_f32 := [?]struct {
 		buffer: ^vk.Buffer,
@@ -1487,12 +1504,12 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		mtp_alloc(state, entry.buffer, u64(entry.count*size_of(f32)), .Device_Local)
 	}
 	mtp_alloc(state, &b.shortlist_ids, u64(state.shortlist_capacity*size_of(u32)), .Staging)
-	mtp_alloc(state, &b.logits, u64(d.vocab*size_of(f32)), .Staging)
+	mtp_alloc(state, &b.logits, u64(d.vocab*size_of(f32)), .Readback)
 	// One 8-byte partial per argmax workgroup over the widest logit count the
 	// state can compute (full vocabulary or a maximum shortlist). Host-visible
-	// and host-coherent (`vk.Host_Visible`), persistently mapped.
+	// (`vk.Readback`, HOST_CACHED when available), persistently mapped.
 	argmax_count := max(d.vocab, state.shortlist_capacity)
-	mtp_alloc(state, &b.argmax_partials, u64(qwen4_mtp_vk_argmax_groups(argmax_count)*2*size_of(u32)), .Host_Visible)
+	mtp_alloc(state, &b.argmax_partials, u64(qwen4_mtp_vk_argmax_groups(argmax_count)*2*size_of(u32)), .Readback)
 	if state.err != .None {
 		return state.err
 	}
@@ -1521,19 +1538,16 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		return .Out_Of_Memory
 	}
 
-	pool_sizes := vulkan.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = u32(QWEN4_MTP_VK_MAX_SETS * QWEN4_MTP_VK_MAX_BINDINGS)}
-	pool_info := vulkan.DescriptorPoolCreateInfo{
-		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		maxSets       = QWEN4_MTP_VK_MAX_SETS,
-		poolSizeCount = 1,
-		pPoolSizes    = &pool_sizes,
-	}
-	result := vulkan.CreateDescriptorPool(state.ctx.device, &pool_info, nil, &state.descriptor_pool)
-	state.ctx.last_result = result
-	if result != .SUCCESS {
-		state.vk_error = .Descriptor_Pool_Create_Failed
+	arena, arena_err := vk.descriptor_arena_create(
+		&state.ctx,
+		QWEN4_MTP_VK_MAX_SETS,
+		QWEN4_MTP_VK_MAX_SETS*QWEN4_MTP_VK_MAX_BINDINGS,
+	)
+	if arena_err != .None {
+		state.vk_error = arena_err
 		return .Vulkan
 	}
+	state.arena = arena
 	return .None
 }
 
@@ -1583,6 +1597,9 @@ mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, bucket: ^u64) -
 	return .None
 }
 
+// mtp_bind_set returns the descriptor set for `pipe` over exactly `binds`.
+// Every binding is a fixed buffer window, so a set is allocated and written the
+// first time it is asked for and served from `state.sets` ever after.
 @(private)
 mtp_bind_set :: proc(state: ^Qwen4_Mtp_Vk_State, pipe: ^vk.Compute_Pipeline, binds: []Qwen4_Mtp_Vk_Bind) -> vulkan.DescriptorSet {
 	if state.err != .None {
@@ -1592,18 +1609,14 @@ mtp_bind_set :: proc(state: ^Qwen4_Mtp_Vk_State, pipe: ^vk.Compute_Pipeline, bin
 		state.err = .Invalid_Argument
 		return 0
 	}
-	layout := pipe.descriptor_set_layout
-	alloc_info := vulkan.DescriptorSetAllocateInfo{
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = state.descriptor_pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &layout,
+	for &entry in state.sets {
+		if entry.pipe == pipe && entry.count == len(binds) && mem.compare_ptrs(&entry.binds[0], &binds[0], len(binds)*size_of(Qwen4_Mtp_Vk_Bind)) == 0 {
+			return entry.set
+		}
 	}
-	set: vulkan.DescriptorSet
-	result := vulkan.AllocateDescriptorSets(state.ctx.device, &alloc_info, &set)
-	state.ctx.last_result = result
-	if result != .SUCCESS {
-		state.vk_error = .Descriptor_Set_Allocate_Failed
+	set, alloc_err := vk.descriptor_arena_allocate(&state.ctx, &state.arena, pipe)
+	if alloc_err != .None {
+		state.vk_error = alloc_err
 		state.err = .Vulkan
 		return 0
 	}
@@ -1626,7 +1639,38 @@ mtp_bind_set :: proc(state: ^Qwen4_Mtp_Vk_State, pipe: ^vk.Compute_Pipeline, bin
 		}
 	}
 	vulkan.UpdateDescriptorSets(state.ctx.device, u32(len(binds)), &writes[0], 0, nil)
+	entry := Qwen4_Mtp_Vk_Set{pipe = pipe, count = len(binds), set = set}
+	copy(entry.binds[:], binds)
+	if _, append_err := append(&state.sets, entry); append_err != nil {
+		state.err = .Out_Of_Memory
+		return 0
+	}
 	return set
+}
+
+// mtp_bind_pipeline binds the pipeline, its cached set and the push constants.
+// It returns false, recording nothing, once `state.err` is set.
+@(private)
+mtp_bind_pipeline :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	pipe: ^vk.Compute_Pipeline,
+	binds: []Qwen4_Mtp_Vk_Bind,
+	push: rawptr,
+	push_size: int,
+) -> bool {
+	if state.err != .None {
+		return false
+	}
+	set := mtp_bind_set(state, pipe, binds)
+	if state.err != .None {
+		return false
+	}
+	vk.cmd_bind_pipeline(cmd, pipe)
+	descriptor := set
+	vulkan.CmdBindDescriptorSets(cmd.buffer, .COMPUTE, pipe.layout, 0, 1, &descriptor, 0, nil)
+	vk.cmd_push_constants(cmd, pipe, push, u32(push_size))
+	return true
 }
 
 @(private)
@@ -1639,25 +1683,19 @@ mtp_dispatch :: proc(
 	push_size: int,
 	groups_x, groups_y: u32,
 ) {
-	if state.err != .None || groups_x == 0 {
+	if groups_x == 0 {
 		return
 	}
-	set := mtp_bind_set(state, pipe, binds)
-	if state.err != .None {
-		return
+	if mtp_bind_pipeline(state, cmd, pipe, binds, push, push_size) {
+		vk.cmd_dispatch(cmd, groups_x, groups_y)
 	}
-	vk.cmd_bind_pipeline(cmd, pipe)
-	descriptor := set
-	vulkan.CmdBindDescriptorSets(cmd.buffer, .COMPUTE, pipe.layout, 0, 1, &descriptor, 0, nil)
-	vk.cmd_push_constants(cmd, pipe, push, u32(push_size))
-	vk.cmd_dispatch(cmd, groups_x, groups_y)
 }
 
 // mtp_gemv_plan mirrors the row/lane mapping of the GEMV kernels: each
 // workgroup covers `(64 >> log2) * ROWS_PER_LANE` rows, and the lane count per
 // row is the largest power of two whose unit padding stays within one eighth.
 @(private)
-mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mtp_Vk_Gemv_Params, groups: u32, ok: bool) {
+mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mtp_Vk_Gemv_Params, rows_per_group: u32, ok: bool) {
 	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) || k%unit_width != 0 {
 		return {}, 0, false
 	}
@@ -1675,14 +1713,14 @@ mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mt
 		return {}, 0, false
 	}
 	lanes := 1 << uint(log2_lanes)
-	rows_per_group := 64 / lanes * QWEN4_MTP_VK_ROWS_PER_LANE
+	rows_per_group = u32(64 / lanes * QWEN4_MTP_VK_ROWS_PER_LANE)
 	params = Qwen4_Mtp_Vk_Gemv_Params{
 		n                  = u32(n),
 		k                  = u32(k),
 		output_offset      = u32(output_offset),
 		lanes_per_row_log2 = u32(log2_lanes),
 	}
-	return params, u32((n+rows_per_group-1)/rows_per_group), true
+	return params, rows_per_group, true
 }
 
 @(private)
@@ -1707,13 +1745,20 @@ mtp_gemv :: proc(
 		pipe = &state.pipes.gemv_bf16
 		unit_width = 8
 	}
-	params, groups, ok := mtp_gemv_plan(unit_width, n, k, output_offset)
+	params, rows_per_group, ok := mtp_gemv_plan(unit_width, n, k, output_offset)
 	if !ok {
 		state.err = .Invalid_Argument
 		return
 	}
+	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.max_groups)
+	if plan_err != .None {
+		state.err = .Invalid_Argument
+		return
+	}
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
-	mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups, 1)
+	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &params, size_of(params)) {
+		vk.cmd_dispatch_gemv(cmd, plan)
+	}
 }
 
 @(private)
