@@ -40,10 +40,10 @@ layout(std430, binding = 4) readonly buffer Key_Norm {
 	float values[];
 } key_norm;
 layout(std430, binding = 5) buffer K_Cache {
-	float values[];
+	uint values[];
 } k_cache;
 layout(std430, binding = 6) buffer V_Cache {
-	float values[];
+	uint values[];
 } v_cache;
 layout(std430, binding = 7) buffer Index_Query {
 	float values[];
@@ -149,12 +149,17 @@ void rotate_row(uint position, uint dim, uint n_rot) {
 	barrier();
 }
 
+const uint QSA_OP_MASK = 0x7fffffffu;
+const uint QSA_KV_F16_BIT = 0x80000000u;
+
 void main() {
 	uint lane = gl_SubgroupInvocationID;
 	uint token = gl_WorkGroupID.y;
 	if (token >= params.token_count) {
 		return;
 	}
+	uint op = params.operation & QSA_OP_MASK;
+	bool kv_f16 = (params.operation & QSA_KV_F16_BIT) != 0u;
 	uint pos = params.pos_offset + token;
 	uint visible = pos + 1u;
 	uint kv_dim = params.n_head_kv * params.head_dim;
@@ -162,7 +167,7 @@ void main() {
 	uint pool_count_total = params.seq_len / params.kpool;
 	uint pool_count_t = visible / params.kpool;
 
-	if (params.operation == 0u) {
+	if (op == 0u) {
 		uint slot = gl_WorkGroupID.x;
 		bool is_query = slot < params.n_head;
 		uint head = is_query ? slot : slot - params.n_head;
@@ -192,14 +197,24 @@ void main() {
 			return;
 		}
 		uint cache_base = pos * kv_dim + head * dim;
-		for (uint d = lane; d < dim; d += 64u) {
-			k_cache.values[cache_base + d] = row_values[d];
-			v_cache.values[cache_base + d] = value_data.values[base + d];
+		if (kv_f16) {
+			uint pair_base = cache_base >> 1u;
+			uint pair_count = dim >> 1u;
+			for (uint p = lane; p < pair_count; p += 64u) {
+				uint d = p << 1u;
+				k_cache.values[pair_base + p] = packHalf2x16(vec2(row_values[d], row_values[d + 1u]));
+				v_cache.values[pair_base + p] = packHalf2x16(vec2(value_data.values[base + d], value_data.values[base + d + 1u]));
+			}
+		} else {
+			for (uint d = lane; d < dim; d += 64u) {
+				k_cache.values[cache_base + d] = floatBitsToUint(row_values[d]);
+				v_cache.values[cache_base + d] = floatBitsToUint(value_data.values[base + d]);
+			}
 		}
 		return;
 	}
 
-	if (params.operation == 1u) {
+	if (op == 1u) {
 		uint work = gl_WorkGroupID.x;
 		if (work < params.idx_heads) {
 			uint base = token * params.idx_heads * params.idx_dim + work * params.idx_dim;
@@ -255,7 +270,7 @@ void main() {
 		return;
 	}
 
-	if (params.operation == 2u) {
+	if (op == 2u) {
 		uint pool = gl_WorkGroupID.x;
 		if (pool >= pool_count_total) {
 			return;
@@ -287,7 +302,7 @@ void main() {
 		return;
 	}
 
-	if (params.operation == 3u) {
+	if (op == 3u) {
 		if (gl_WorkGroupID.x != 0u) {
 			return;
 		}
@@ -343,7 +358,7 @@ void main() {
 		return;
 	}
 
-	if (params.operation == 4u) {
+	if (op == 4u) {
 		uint head = gl_WorkGroupID.x;
 		if (head >= params.n_head || visible == 0u) {
 			return;
@@ -352,6 +367,45 @@ void main() {
 		uint cache_head_base = kv_head * params.head_dim;
 		uint query_base = token * q_count + head * params.head_dim;
 		uint mask_base = token * (params.seq_len + pool_count_total);
+		if (kv_f16) {
+			uint d0 = lane << 1u;
+			uint d1 = (lane + 64u) << 1u;
+			vec2 q0 = vec2(query_data.values[query_base + d0], query_data.values[query_base + d0 + 1u]);
+			vec2 q1 = vec2(query_data.values[query_base + d1], query_data.values[query_base + d1 + 1u]);
+			vec2 acc0 = vec2(0.0);
+			vec2 acc1 = vec2(0.0);
+			float running_max = -uintBitsToFloat(0x7f800000u);
+			float running_sum = 0.0;
+			uint kv_pair_stride = kv_dim >> 1u;
+			uint head_pair_base = cache_head_base >> 1u;
+			for (uint t = 0u; t < visible; ++t) {
+				if (token_mask.values[mask_base + t] == 0u) {
+					continue;
+				}
+				uint pair_base = t * kv_pair_stride + head_pair_base;
+				vec2 k0 = unpackHalf2x16(k_cache.values[pair_base + lane]);
+				vec2 k1 = unpackHalf2x16(k_cache.values[pair_base + lane + 64u]);
+				float partial = fma(q0.x, k0.x, fma(q0.y, k0.y, fma(q1.x, k1.x, q1.y * k1.y)));
+				float score = subgroupAdd(partial) * params.scale;
+				float next_max = max(running_max, score);
+				float correction = exp(running_max - next_max);
+				float weight = exp(score - next_max);
+				running_sum = running_sum * correction + weight;
+				vec2 v0 = unpackHalf2x16(v_cache.values[pair_base + lane]);
+				vec2 v1 = unpackHalf2x16(v_cache.values[pair_base + lane + 64u]);
+				acc0 = acc0 * correction + weight * v0;
+				acc1 = acc1 * correction + weight * v1;
+				running_max = next_max;
+			}
+			float inv_sum = 1.0 / running_sum;
+			uint out0 = query_base + d0;
+			uint out1 = query_base + d1;
+			attention_output.values[out0] = acc0.x * inv_sum / (1.0 + exp(-attention_gate.values[out0]));
+			attention_output.values[out0 + 1u] = acc0.y * inv_sum / (1.0 + exp(-attention_gate.values[out0 + 1u]));
+			attention_output.values[out1] = acc1.x * inv_sum / (1.0 + exp(-attention_gate.values[out1]));
+			attention_output.values[out1 + 1u] = acc1.y * inv_sum / (1.0 + exp(-attention_gate.values[out1 + 1u]));
+			return;
+		}
 		float q[4];
 		float accum[4] = float[4](0.0, 0.0, 0.0, 0.0);
 		for (uint part = 0u; part < 4u; ++part) {
@@ -367,7 +421,7 @@ void main() {
 			float partial = 0.0;
 			for (uint part = 0u; part < 4u; ++part) {
 				uint d = lane + part * 64u;
-				partial = fma(q[part], k_cache.values[cache_base + d], partial);
+				partial = fma(q[part], uintBitsToFloat(k_cache.values[cache_base + d]), partial);
 			}
 			float score = subgroupAdd(partial) * params.scale;
 			float next_max = max(running_max, score);
@@ -376,7 +430,7 @@ void main() {
 			running_sum = running_sum * correction + weight;
 			for (uint part = 0u; part < 4u; ++part) {
 				uint d = lane + part * 64u;
-				accum[part] = accum[part] * correction + weight * v_cache.values[cache_base + d];
+				accum[part] = accum[part] * correction + weight * uintBitsToFloat(v_cache.values[cache_base + d]);
 			}
 			running_max = next_max;
 		}

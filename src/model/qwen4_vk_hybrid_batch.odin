@@ -1112,7 +1112,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
 	conv_layer := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
 	rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
-	k_layer := u64(state.max_seq*kv_dim)*size_of(f32)
+	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_raw_layer := u64(state.max_seq*idx_dim)*size_of(f32)
 	idx_pool_layer := u64(pools*idx_dim)*size_of(f32)
 	subchunks := qwen4_vk_hybrid_batch_ceil(max_tok, QWEN4_VK_HYBRID_BATCH_GDN_SUBCHUNK)
@@ -2137,7 +2137,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	}
 	pipeline := &executor.pipelines.qsa
 	for operation in 0 ..< 5 {
-		params.operation = u32(operation)
+		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_KV_F16_FLAG
 		groups_x: u32
 		switch operation {
 		case 0:
@@ -2343,6 +2343,106 @@ qwen4_vk_hybrid_batch_head_mixer :: proc(
 // promotion later in the same layer may evict an earlier selection, and an
 // evicted selection must run on the CPU tier instead of reading the newcomer's
 // slab.
+// qwen4_vk_hybrid_batch_plan_buckets records one layer's bucketed route
+// accesses into `manager` and initializes `routes.gpu_storage[:active]`.
+//
+// When `promoting` is true, already-resident buckets update their hit counts
+// first so active slabs are protected before any non-resident candidate is
+// evaluated. Non-resident candidates then apply W6-B victim-score hysteresis
+// (`qwen4_vk_hybrid_victim_decayed_hits` / `qwen4_vk_hybrid_promotion_beats_victim`)
+// when the slab pool is full, preventing cold prefill experts from thrashing
+// hot resident slabs while still filling free slabs on cold start.
+@(private)
+qwen4_vk_hybrid_batch_plan_buckets :: proc(
+	manager: ^Residency_Manager,
+	routes: ^Qwen4_Batch_Routes,
+	layer: int,
+	start_pos: int,
+	promoting: bool,
+	hysteresis_margin: u32,
+) {
+	active := len(routes.active_experts)
+	step := u64(start_pos)
+	saved_cap := manager.max_promotions_per_step
+	defer manager.max_promotions_per_step = saved_cap
+	for bucket_index in 0 ..< active {
+		expert_id := routes.active_experts[bucket_index]
+		offset := routes.bucket_offsets[bucket_index]
+		count := routes.bucket_offsets[bucket_index+1]-offset
+		routes.gpu_storage[bucket_index] = Qwen4_Route_Bucket{
+			expert_id    = expert_id,
+			slab_index   = -1,
+			bucket_index = i32(bucket_index),
+			offset       = offset,
+			count        = count,
+		}
+	}
+	if !promoting {
+		manager.max_promotions_per_step = 0
+		for bucket_index in 0 ..< active {
+			bucket := routes.gpu_storage[bucket_index]
+			for entry_index in 0 ..< int(bucket.count) {
+				entry := routes.entries[int(bucket.offset)+entry_index]
+				_ = residency_record_access(manager, layer, int(bucket.expert_id), u64(start_pos+int(entry.token_idx)))
+			}
+		}
+		return
+	}
+	// The chunk's assignments all share `start_pos`, and this layer owns the
+	// per-step allowance: at most one promotion per active expert, gated by
+	// victim-score hysteresis once every slab is occupied.
+	manager.step = step
+	manager.promotions_this_step = 0
+	// Pass 1: refresh hits for already-resident experts in this layer first so
+	// they cannot be misidentified as stale victims by an earlier bucket.
+	manager.max_promotions_per_step = 0
+	for bucket_index in 0 ..< active {
+		bucket := routes.gpu_storage[bucket_index]
+		expert_id := int(bucket.expert_id)
+		if residency_slab_for(manager, layer, expert_id) < 0 {
+			continue
+		}
+		for _ in 0 ..< int(bucket.count) {
+			_ = residency_record_access(manager, layer, expert_id, step)
+		}
+	}
+	// Pass 2: record non-resident buckets and promote only when free slabs
+	// exist or the bucket's post-chunk hits beat the lowest-scoring victim.
+	for bucket_index in 0 ..< active {
+		bucket := &routes.gpu_storage[bucket_index]
+		expert_id := int(bucket.expert_id)
+		count := int(bucket.count)
+		if count <= 0 || residency_slab_for(manager, layer, expert_id) >= 0 {
+			continue
+		}
+		allow_promote := manager.promotions_this_step < active &&
+			manager.total_slabs > 0 && len(manager.slabs) > 0
+		if allow_promote && hysteresis_margin > 0 &&
+		   layer >= 0 && layer < manager.layer_count &&
+		   expert_id >= 0 && expert_id < manager.expert_count {
+			stat := &manager.access[layer*manager.expert_count+expert_id]
+			final_hits := u64(stat.hits) + u64(count)
+			if final_hits > u64(max(u32)) {
+				final_hits = u64(max(u32))
+			}
+			if final_hits < u64(manager.promote_min_hits) ||
+			   (stat.demoted && step < stat.demote_step+manager.promote_cooldown_steps) {
+				allow_promote = false
+			} else if victim_hits, has_victim := qwen4_vk_hybrid_victim_decayed_hits(manager, step); has_victim {
+				allow_promote = qwen4_vk_hybrid_promotion_beats_victim(final_hits, victim_hits, hysteresis_margin)
+			}
+		}
+		manager.max_promotions_per_step = 0
+		for _ in 0 ..< count-1 {
+			_ = residency_record_access(manager, layer, expert_id, step)
+		}
+		manager.max_promotions_per_step = allow_promote ? active : 0
+		if residency_record_access(manager, layer, expert_id, step) == .Promoted {
+			bucket.promoted = true
+		}
+	}
+}
+
 @(private)
 qwen4_vk_hybrid_batch_moe_split :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -2357,46 +2457,15 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	if active > len(routes.gpu_storage) {
 		return 0, 0, .Invalid_Argument
 	}
-	step := u64(start_pos)
 	promoting := promote && !executor.freeze_promotions && active > 0
-	saved_cap := manager.max_promotions_per_step
-	if promoting {
-		// The chunk's assignments all share `start_pos`, and this layer owns the
-		// whole per-step allowance: one promotion per active expert, never a
-		// second copy of weights that are already in a slab.
-		manager.step = step
-		manager.promotions_this_step = 0
-		manager.max_promotions_per_step = active
-	} else {
-		manager.max_promotions_per_step = 0
-	}
-	// Stage the buckets in `gpu_storage`, which holds one bucket per expert, so
-	// the placement pass below can rewrite it in place: a bucket is read before
-	// the slot it is compacted into, and that slot always precedes it.
-	for bucket_index in 0 ..< active {
-		expert_id := routes.active_experts[bucket_index]
-		offset := routes.bucket_offsets[bucket_index]
-		count := routes.bucket_offsets[bucket_index+1]-offset
-		bucket := Qwen4_Route_Bucket{
-			expert_id    = expert_id,
-			slab_index   = -1,
-			bucket_index = i32(bucket_index),
-			offset       = offset,
-			count        = count,
-		}
-		for entry_index in 0 ..< int(count) {
-			entry := routes.entries[int(offset)+entry_index]
-			entry_step := step
-			if !promoting {
-				entry_step = u64(start_pos+int(entry.token_idx))
-			}
-			if residency_record_access(manager, layer, int(expert_id), entry_step) == .Promoted {
-				bucket.promoted = true
-			}
-		}
-		routes.gpu_storage[bucket_index] = bucket
-	}
-	manager.max_promotions_per_step = saved_cap
+	qwen4_vk_hybrid_batch_plan_buckets(
+		manager,
+		routes,
+		layer,
+		start_pos,
+		promoting,
+		executor.promote_hysteresis_margin,
+	)
 	block_dtypes := &executor.weights.blocks[layer]
 	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_gate_exps.dtype)
 	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_up_exps.dtype)

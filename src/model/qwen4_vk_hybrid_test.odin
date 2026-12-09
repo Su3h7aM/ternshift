@@ -1100,6 +1100,80 @@ test_qwen4_vk_hybrid_decode_upload_budget_caps_promotions_per_token :: proc(t: ^
 }
 
 @(test)
+test_qwen4_vk_hybrid_state_estimate_uses_f16_kv :: proc(t: ^testing.T) {
+	// Qwen4-35B-A3B geometry: 30 recurrent GDN + 10 full-attention QSA blocks.
+	blocks := make([]Qwen4_Block_Weights, 40)
+	defer delete(blocks)
+	for i in 0 ..< 40 {
+		if (i+1)%4 == 0 {
+			blocks[i].kind = .Full_Attention
+		} else {
+			blocks[i].kind = .Recurrent
+		}
+	}
+	blocks[1].has_ple = true
+	ratios := [1]i32{16}
+	weights := Qwen4_Weights{
+		cfg = Qwen4_Config{
+			trunk_block_count  = 40,
+			context_length     = 262144,
+			embedding_length   = 2048,
+			hc_count           = 4,
+			head_count         = 16,
+			head_count_kv      = 2,
+			key_length         = 256,
+			indexer_key_length = 128,
+			compress_ratios    = ratios[:],
+			ssm_state_size     = 128,
+			ssm_time_step_rank = 32,
+			ssm_conv_kernel    = 4,
+			ssm_inner_size     = 4096,
+			ple = Qwen4_Ple_Config{
+				conv_kernel = 4,
+				ngram_size  = 2,
+			},
+		},
+		blocks = blocks,
+	}
+
+	got := qwen4_vk_hybrid_state_estimate_bytes(&weights)
+	slots := u64(QWEN4_VK_HYBRID_STATE_ESTIMATE_SLOTS)
+	kv_dim := u64(2 * 256)
+	idx_dim := u64(128)
+	pools := u64(qwen4_state_pool_count(&weights.cfg, int(slots)))
+	rec_elems := u64(32*128*128 + 3*2*4096)
+	ple_elems := u64(4 * 2048 * (3*2 + 4))
+	want_f16 := 30*rec_elems*size_of(f32) +
+		10*(2*slots*kv_dim*size_of(u16) + (slots*idx_dim + pools*idx_dim)*size_of(f32)) +
+		ple_elems*size_of(f32)
+	want_f32 := want_f16 + 10*2*slots*kv_dim*size_of(u16)
+	testing.expect_value(t, got, want_f16)
+	// Halving 10 QSA layers x 4096 slots x (K+V) x 512 from F32 to F16 saves exactly 80 MiB.
+	testing.expect_value(t, want_f32-got, u64(80) << 20)
+
+	// Verify the freed 80 MiB directly expands the expert slab pool by 43-44 slabs
+	// (80 MiB / 1.835 MiB = 43.6; 44 slabs at this budget) at the observed slab stride.
+	slab_bytes := u64(1924096)
+	base_dense := u64(2400) << 20
+	budget := QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES
+	layout_f32 := residency_layout_for({
+		dense_vram_bytes  = base_dense,
+		kv_ssm_vram_bytes = want_f32,
+		expert_slab_bytes = slab_bytes,
+		total_experts     = 40 * 256,
+		vram_budget_bytes = budget,
+	})
+	layout_f16 := residency_layout_for({
+		dense_vram_bytes  = base_dense,
+		kv_ssm_vram_bytes = got,
+		expert_slab_bytes = slab_bytes,
+		total_experts     = 40 * 256,
+		vram_budget_bytes = budget,
+	})
+	testing.expect_value(t, layout_f16.total_slabs-layout_f32.total_slabs, 44)
+}
+
+@(test)
 test_qwen4_vk_hybrid_gemv_plan_matches_shader_geometry :: proc(t: ^testing.T) {
 	// IQ4_XS gate/up at the observed shape: 2048 columns, 512 rows.
 	params, plan, ok := qwen4_vk_hybrid_gemv_plan(.IQ4_XS, 512, 2048, 0)
