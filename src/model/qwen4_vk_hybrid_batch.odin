@@ -284,7 +284,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	sh_sw_b:       vk.Buffer,
 	ones_b:        vk.Buffer,
 	score_b:       vk.Buffer,
-	mask_b:        vk.Buffer,
+	list_b:        vk.Buffer,
 	// Descriptor sets. Mixer-indexed arrays are `layer*2+mixer` with the
 	// head mixer at `layers*2`.
 	hc_norm:        []vulkan.DescriptorSet,
@@ -472,7 +472,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &buffer in buffers {
 			vk.destroy_buffer(&executor.ctx, buffer)
 		}
-		vk.destroy_buffer(&executor.ctx, &batch.mask_b)
+		vk.destroy_buffer(&executor.ctx, &batch.list_b)
 		vk.destroy_buffer(&executor.ctx, &batch.combine_routes_b)
 		vk.destroy_buffer(&executor.ctx, &batch.combine_shared_b)
 		// The GEMV-M pipelines share the GEMM pipelines' descriptor set
@@ -790,7 +790,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.moe_up_b, dev, moe_ff*max_tok},
 		{&batch.moe_sw_b, dev, moe_ff*max_tok},
 		{&batch.score_b, dev, pools*max_tok},
-		{&batch.mask_b, dev, (state.max_seq+pools)*max_tok},
+		{&batch.list_b, dev, qwen4_vk_qsa_list_words(state.max_seq, qwen4_state_compress_ratio(cfg))*max_tok},
 		{&batch.ffn_read_b, readback, width*max_tok},
 		{&batch.res_read_b, readback, hidden*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY},
 		{&batch.ple_emb_b, host, ple_in*max_tok},
@@ -1410,7 +1410,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)]),
 				qwen4_vk_hybrid_batch_range(&bind.idx_pool, slot*bind.idx_pool_stride, idx_pool_layer),
 				qwen4_vk_hybrid_batch_whole(&batch.score_b),
-				qwen4_vk_hybrid_batch_whole(&batch.mask_b),
+				qwen4_vk_hybrid_batch_whole(&batch.list_b),
 				qwen4_vk_hybrid_batch_whole(&batch.attn_out_b),
 				qwen4_vk_hybrid_batch_whole(&batch.q_packed_b),
 			}

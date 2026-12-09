@@ -140,7 +140,7 @@ qwen4_mtp_vk_max_abs_diff :: proc(a, b: []f32) -> f64 {
 @(private)
 qwen4_mtp_vk_cache_bytes :: proc(state: ^Qwen4_Mtp_Vk_State) -> u64 {
 	b := &state.bufs
-	return b.k_cache.size + b.v_cache.size + b.index_keys.size + b.pool_keys.size + b.pool_scores.size + b.token_mask.size
+	return b.k_cache.size + b.v_cache.size + b.index_keys.size + b.pool_keys.size + b.pool_scores.size + b.token_list.size
 }
 
 @(private)
