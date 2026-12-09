@@ -465,13 +465,16 @@ wait_device_idle :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	return submission_error(ctx, result)
 }
 
-@(private)
 wait_for_submission :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence) -> Vk_Error {
 	if ctx.device_lost {
 		return .Device_Lost
 	}
-	result := vulkan.WaitForFences(ctx.device, 1, fence, true, SUBMIT_TIMEOUT_NS)
+	timeout := ctx.low_priority ? BALANCED_SUBMIT_TIMEOUT_NS : SUBMIT_TIMEOUT_NS
+	result := vulkan.WaitForFences(ctx.device, 1, fence, true, timeout)
 	ctx.last_result = result
+	if result == .TIMEOUT && ctx.on_submit_timeout != nil {
+		ctx.on_submit_timeout(timeout)
+	}
 	if result == .SUCCESS {
 		return .None
 	}

@@ -272,6 +272,7 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	slab_limit:          int,
 	cpu_threads:         int,
 	low_priority:        bool,
+	on_submit_timeout:   proc(timeout_ns: u64) -> !,
 	profile:             bool,
 	freeze_promotions:   bool,
 	quantized_router:    bool,
@@ -988,7 +989,10 @@ qwen4_vk_hybrid_init :: proc(
 		qwen4_vk_hybrid_destroy(&built, loc)
 	}
 
-	if vk_err := vk.vk_init_with_options(&built.ctx, {low_priority = options.low_priority}); vk_err != .None {
+	if vk_err := vk.vk_init_with_options(&built.ctx, {
+		low_priority = options.low_priority,
+		on_submit_timeout = options.on_submit_timeout,
+	}); vk_err != .None {
 		built.last_vk_error = vk_err
 		return .Vulkan
 	}
