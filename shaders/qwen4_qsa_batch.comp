@@ -362,6 +362,32 @@ void emit_pool_tokens(uint cutoff, uint ties_left, uint selected_tokens, uint fi
 	}
 }
 
+uint index_key_f16_bits(float value) {
+	uint bits = floatBitsToUint(value);
+	uint sign_bit = (bits >> 16u) & 0x8000u;
+	uint magnitude = bits & 0x7fffffffu;
+	if (magnitude >= 0x38800000u && magnitude < 0x47800000u) {
+		uint rebased = magnitude - 0x38000000u;
+		return sign_bit | ((rebased + 0xfffu + ((rebased >> 13u) & 1u)) >> 13u);
+	}
+	if (magnitude >= 0x47800000u) {
+		uint nan_payload = magnitude > 0x7f800000u ? 0x200u | ((magnitude >> 13u) & 0x3ffu) : 0u;
+		return sign_bit | 0x7c00u | nan_payload;
+	}
+	if (magnitude < 0x33000000u) {
+		return sign_bit;
+	}
+	uint shift = 126u - (magnitude >> 23u);
+	uint significand = 0x800000u | (magnitude & 0x7fffffu);
+	uint midpoint = 1u << (shift - 1u);
+	uint odd = (significand >> shift) & 1u;
+	return sign_bit | ((significand + midpoint - 1u + odd) >> shift);
+}
+
+uint pack_index_keys(float low, float high) {
+	return index_key_f16_bits(low) | (index_key_f16_bits(high) << 16u);
+}
+
 float load_index_key(uint word, uint element, bool index_f16) {
 	return index_f16 ? unpackHalf2x16(word)[element & 1u] : uintBitsToFloat(word);
 }
@@ -399,8 +425,8 @@ void main() {
 			uint pairs = params.idx_dim >> 1u;
 			for (uint pair = lane; pair < pairs; pair += gl_WorkGroupSize.x) {
 				uint source = token * params.idx_dim + 2u * pair;
-				index_keys.values[pos * pairs + pair] = packHalf2x16(vec2(
-					gate_or_index_projection.values[source], gate_or_index_projection.values[source + 1u]));
+				index_keys.values[pos * pairs + pair] = pack_index_keys(
+					gate_or_index_projection.values[source], gate_or_index_projection.values[source + 1u]);
 			}
 			return;
 		}
@@ -504,7 +530,7 @@ void main() {
 		if (index_f16) {
 			for (uint pair = lane; pair < params.idx_dim / 2u; pair += gl_WorkGroupSize.x) {
 				uint d = 2u * pair;
-				pool_keys.values[out_base / 2u + pair] = packHalf2x16(vec2(row_values[d], row_values[d + 1u]));
+				pool_keys.values[out_base / 2u + pair] = pack_index_keys(row_values[d], row_values[d + 1u]);
 			}
 		} else {
 			for (uint d = lane; d < params.idx_dim; d += gl_WorkGroupSize.x) {
