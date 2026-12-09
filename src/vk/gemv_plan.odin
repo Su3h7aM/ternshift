@@ -1,7 +1,5 @@
 package vk
 
-import "vendor:vulkan"
-
 Gemv_Plan_Error :: enum u8 {
 	None,
 	Invalid_Shape,
@@ -15,13 +13,6 @@ Gemv_Dispatch_Plan :: struct {
 	rows_per_workgroup: u32,
 	batch:              u32,
 	groups:             [3]u32,
-}
-
-// Reads maxComputeWorkGroupCount from the physical device.
-query_max_workgroup_count :: proc(ctx: ^Compute_Context) -> [3]u32 {
-	properties: vulkan.PhysicalDeviceProperties
-	vulkan.GetPhysicalDeviceProperties(ctx.physical_device, &properties)
-	return properties.limits.maxComputeWorkGroupCount
 }
 
 // Computes the grid and checks every axis against `max_group_count`.
@@ -58,7 +49,7 @@ gemv_plan_for_device :: proc(
 	rows_per_workgroup: u32,
 	batch: u32 = 1,
 ) -> (Gemv_Dispatch_Plan, Gemv_Plan_Error) {
-	return gemv_plan_make(rows, rows_per_workgroup, batch, query_max_workgroup_count(ctx))
+	return gemv_plan_make(rows, rows_per_workgroup, batch, ctx.caps.max_compute_workgroup_count)
 }
 
 cmd_dispatch_gemv :: proc(command: ^Command, plan: Gemv_Dispatch_Plan) {

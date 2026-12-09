@@ -329,11 +329,7 @@ Gpu_Tensor :: struct {
 // Gpu_Slice is an explicit (buffer, offset, range) view used to build descriptors
 // without ever binding a whole arena.
 @(private)
-Gpu_Slice :: struct {
-	buffer: ^vk.Buffer,
-	offset: u64,
-	size:   u64,
-}
+Gpu_Slice :: vk.Buffer_Range
 
 // LFM3_Vk_Activations is the activation arena layout. Rows are
 // `max_batch + LFM3_VK_GEMM_TILE` so a GEMM tail tile always has valid memory to
@@ -519,7 +515,7 @@ LFM3_Vk_Executor :: struct {
 
 	host_logits: []f32,
 
-	pool: vulkan.DescriptorPool,
+	descriptors: vk.Descriptor_Arena,
 
 	// Two persistent command buffer/fence pairs. A decode step re-records a slot
 	// instead of building fresh Vulkan objects per token, and while token N runs on
@@ -843,37 +839,12 @@ lfm3_vk_gpu_slice :: proc(ex: ^LFM3_Vk_Executor, gpu: Gpu_Tensor) -> Gpu_Slice {
 }
 
 @(private)
-lfm3_vk_write_set :: proc(
-	ex: ^LFM3_Vk_Executor,
-	set: vulkan.DescriptorSet,
-	parts: []Gpu_Slice,
-) {
-	if len(parts) == 0 {
-		return
-	}
-	ensure(len(parts) <= vk.MAX_PIPELINE_BINDINGS, "descriptor set has more parts than bindings")
-	infos: [vk.MAX_PIPELINE_BINDINGS]vulkan.DescriptorBufferInfo
-	writes: [vk.MAX_PIPELINE_BINDINGS]vulkan.WriteDescriptorSet
-	for part, index in parts {
-		infos[index] = vulkan.DescriptorBufferInfo {
-			buffer = part.buffer.handle,
-			offset = vulkan.DeviceSize(part.offset),
-			range  = vulkan.DeviceSize(part.size),
-		}
-		writes[index] = vulkan.WriteDescriptorSet {
-			sType           = .WRITE_DESCRIPTOR_SET,
-			dstSet          = set,
-			dstBinding      = u32(index),
-			dstArrayElement = 0,
-			descriptorCount = 1,
-			descriptorType  = .STORAGE_BUFFER,
-			pBufferInfo     = &infos[index],
-		}
-	}
-	vulkan.UpdateDescriptorSets(ex.ctx.device, u32(len(parts)), &writes[0], 0, nil)
+lfm3_vk_write_set :: proc(ex: ^LFM3_Vk_Executor, set: vulkan.DescriptorSet, parts: []Gpu_Slice) {
+	err := vk.update_descriptor_ranges(&ex.ctx, set, parts)
+	ensure(err == .None, "descriptor update failed")
 }
 
-// lfm3_vk_make_set allocates one descriptor set from the executor pool and points
+// lfm3_vk_make_set allocates one descriptor set from the executor arena and points
 // binding `i` at `parts[i]` with an explicit offset and range.
 @(private)
 lfm3_vk_make_set :: proc(
@@ -885,19 +856,23 @@ lfm3_vk_make_set :: proc(
 	err: LFM3_Vk_Error,
 ) {
 	ensure(len(parts) <= pipeline.bindings, "descriptor set has more parts than bindings")
-	allocate_info := vulkan.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = ex.pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &pipeline.descriptor_set_layout,
-	}
-	result := vulkan.AllocateDescriptorSets(ex.ctx.device, &allocate_info, &set)
-	ex.ctx.last_result = result
-	if result != .SUCCESS {
+	vk_err: vk.Vk_Error
+	set, vk_err = vk.descriptor_arena_allocate(&ex.ctx, &ex.descriptors, pipeline)
+	if vk_err != .None {
 		return {}, .Descriptor_Failed
 	}
-	lfm3_vk_write_set(ex, set, parts)
+	if vk_err = vk.update_descriptor_ranges(&ex.ctx, set, parts); vk_err != .None {
+		return {}, .Descriptor_Failed
+	}
 	return set, .None
+}
+
+// lfm3_vk_dispatch_gemv launches a one-vector GEMV grid of `groups` workgroups,
+// checked against the device limit cached in the vk caps.
+@(private)
+lfm3_vk_dispatch_gemv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, groups: u32) {
+	ensure(groups <= ex.ctx.caps.max_compute_workgroup_count[0], "GEMV grid exceeds device limit")
+	vk.cmd_dispatch_gemv(command, vk.Gemv_Dispatch_Plan{batch = 1, groups = {groups, 1, 1}})
 }
 
 @(private)
@@ -1016,9 +991,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q5)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_q6)
 
-		if ex.pool != 0 {
-			vulkan.DestroyDescriptorPool(ex.ctx.device, ex.pool, nil)
-		}
+		vk.descriptor_arena_destroy(&ex.ctx, &ex.descriptors)
 		vk.destroy_buffer(&ex.ctx, &ex.weight_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.act_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
@@ -1059,21 +1032,11 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 
 @(private)
 lfm3_vk_create_pool :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
-	sizes := [1]vulkan.DescriptorPoolSize {
-		{type = .STORAGE_BUFFER, descriptorCount = LFM3_VK_DESCRIPTOR_STORAGE},
-	}
-	info := vulkan.DescriptorPoolCreateInfo {
-		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		maxSets       = LFM3_VK_DESCRIPTOR_SETS,
-		poolSizeCount = u32(len(sizes)),
-		pPoolSizes    = &sizes[0],
-	}
-	result := vulkan.CreateDescriptorPool(ex.ctx.device, &info, nil, &ex.pool)
-	ex.ctx.last_result = result
-	if result != .SUCCESS {
-		ex.pool = 0
+	arena, err := vk.descriptor_arena_create(&ex.ctx, LFM3_VK_DESCRIPTOR_SETS, LFM3_VK_DESCRIPTOR_STORAGE)
+	if err != .None {
 		return .Descriptor_Failed
 	}
+	ex.descriptors = arena
 	return .None
 }
 
@@ -2388,7 +2351,7 @@ lfm3_vk_dispatch_matmul :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, gemv_split_set)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-			vk.cmd_dispatch(command, groups)
+			lfm3_vk_dispatch_gemv(ex, command, groups)
 			return
 		}
 		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
@@ -2396,7 +2359,7 @@ lfm3_vk_dispatch_matmul :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		lfm3_vk_bind_set(command, gemv_set)
 		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-		vk.cmd_dispatch(command, groups)
+		lfm3_vk_dispatch_gemv(ex, command, groups)
 		return
 	}
 	pipeline := lfm3_vk_gemm_pipeline(ex, kernel)
@@ -2543,7 +2506,7 @@ lfm3_vk_dispatch_gate_up :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.gate_up)
 	lfm3_vk_bind_set(command, layer.ds_gate_up)
 	vk.cmd_push_constants(command, &ex.pipes.gate_up, &params, size_of(params))
-	vk.cmd_dispatch(command, groups)
+	lfm3_vk_dispatch_gemv(ex, command, groups)
 }
 
 // lfm3_vk_dispatch_lmhead_fused issues the fused final-RMSNorm + Q6_K LM head:
@@ -2794,7 +2757,7 @@ lfm3_vk_record :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		lfm3_vk_bind_set(command, ex.ds_lm_head)
 		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-		vk.cmd_dispatch(command, groups)
+		lfm3_vk_dispatch_gemv(ex, command, groups)
 		lfm3_vk_profile_end(ex, command)
 	}
 
