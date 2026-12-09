@@ -248,6 +248,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	verify_state: Qwen4_Vk_Verify_State,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	gemv_m_pipes: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	gemv_m_spec:  [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
 	// `qwen4_gdn_prefill.comp`: same 10-binding layout as the trunk pipeline,
 	// so the per-layer `gdn_sets` bind to either.
@@ -516,6 +517,11 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemv_m_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		for &pipes in batch.gemv_m_spec {
+			for &pipeline in pipes {
+				vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+			}
+		}
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -653,6 +659,27 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		if name != "" {
 			_ = qwen4_vk_hybrid_create_pipeline(
 				executor, &batch.gemv_m_pipes[kernel], name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+			)
+		}
+	}
+	spec_names := #partial [Qwen4_Vk_Hybrid_Gemv]string{
+		.F32  = "qwen4_gemv_m_f32.spv",
+		.BF16 = "qwen4_gemv_m_bf16_lds.spv",
+		.Q8_0 = "qwen4_gemv_m_q8_0_lds.spv",
+		.Q6_K = "qwen4_gemv_m_q6_k_lds.spv",
+	}
+	for name, kernel in spec_names {
+		if name == "" {
+			continue
+		}
+		for m in 1 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+			_ = qwen4_vk_hybrid_create_pipeline_spec_m(
+				executor,
+				&batch.gemv_m_spec[kernel][m],
+				name,
+				3,
+				u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+				u32(m),
 			)
 		}
 	}
@@ -1728,6 +1755,43 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.ctx.caps.max_compute_workgroup_count)
 	if !plan_ok || !qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) {
 		return .Unsupported_Weights
+	}
+	if tokens >= 1 && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_spec[kernel][tokens].pipeline != 0 {
+		use_lds := (kernel == .Q8_0 || kernel == .Q6_K || kernel == .BF16) && cols%256 == 0
+		if use_lds {
+			groups_x := u32((rows + 15) / 16)
+			if groups_x <= executor.ctx.caps.max_compute_workgroup_count[0] {
+				pipeline := &batch.gemv_m_spec[kernel][tokens]
+				params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
+					n                  = u32(rows),
+					k                  = u32(cols),
+					output_offset      = 0,
+					lanes_per_row_log2 = 3,
+					m                  = u32(tokens),
+					x_offset           = 0,
+				}
+				vk.cmd_bind_pipeline(command, pipeline)
+				qwen4_vk_hybrid_bind_set(command, pipeline, set)
+				vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+				vk.cmd_dispatch(command, groups_x, 1, 1, qwen4_vk_hybrid_gemv_read_bytes(kernel, rows, cols, 1, tokens))
+				return .None
+			}
+		} else if kernel == .F32 {
+			pipeline := &batch.gemv_m_spec[kernel][tokens]
+			params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
+				n                  = plan.n,
+				k                  = plan.k,
+				output_offset      = plan.output_offset,
+				lanes_per_row_log2 = plan.lanes_per_row_log2,
+				m                  = u32(tokens),
+				x_offset           = 0,
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, set)
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch_gemv(command, grid, qwen4_vk_hybrid_gemv_read_bytes(kernel, rows, cols, 1, tokens))
+			return .None
+		}
 	}
 	pipeline := &batch.gemv_m_pipes[kernel]
 	params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{

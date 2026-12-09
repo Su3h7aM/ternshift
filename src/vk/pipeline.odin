@@ -47,6 +47,7 @@ Shader_Bytecode :: struct {
 	full_subgroups: bool,
 	required_subgroup: u32,
 	specialized_x: u32,
+	specialized_m: u32,
 }
 
 load_shader :: proc(
@@ -248,18 +249,28 @@ create_loaded_compute_pipeline :: proc(
 	if shader.full_subgroups {
 		stage.flags += {.REQUIRE_FULL_SUBGROUPS}
 	}
-	group_size_entry: vulkan.SpecializationMapEntry
-	group_size_spec: vulkan.SpecializationInfo
-	local_size_x := shader.specialized_x
-	if local_size_x != 0 {
-		group_size_entry = {constantID = 0, size = size_of(u32)}
-		group_size_spec = {
-			mapEntryCount = 1,
-			pMapEntries   = &group_size_entry,
-			dataSize      = size_of(local_size_x),
-			pData         = &local_size_x,
+	spec_entries: [2]vulkan.SpecializationMapEntry
+	spec_values: [2]u32
+	spec_count: u32
+	spec_info: vulkan.SpecializationInfo
+	if shader.specialized_x != 0 {
+		spec_entries[spec_count] = {constantID = 0, offset = spec_count * size_of(u32), size = size_of(u32)}
+		spec_values[spec_count] = shader.specialized_x
+		spec_count += 1
+	}
+	if shader.specialized_m != 0 {
+		spec_entries[spec_count] = {constantID = 1, offset = spec_count * size_of(u32), size = size_of(u32)}
+		spec_values[spec_count] = shader.specialized_m
+		spec_count += 1
+	}
+	if spec_count > 0 {
+		spec_info = {
+			mapEntryCount = spec_count,
+			pMapEntries   = &spec_entries[0],
+			dataSize      = int(spec_count) * size_of(u32),
+			pData         = &spec_values[0],
 		}
-		stage.pSpecializationInfo = &group_size_spec
+		stage.pSpecializationInfo = &spec_info
 	}
 	compute_info := vulkan.ComputePipelineCreateInfo {
 		sType              = .COMPUTE_PIPELINE_CREATE_INFO,

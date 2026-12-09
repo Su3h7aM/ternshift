@@ -166,3 +166,153 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 GEMV-M LDS correctness: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	ROWS :: 19
+	MAX_TOKENS :: 5
+	INPUT_OFFSET :: 4
+	OUTPUT_OFFSET :: 3
+	Params :: struct #packed {
+		n, k, output_offset, lanes_per_row_log2, m, x_offset: u32,
+	}
+	for shape in ([6]struct{format: enum{Q8_0, BF16, Q6_K}, cols: int}{
+		{.Q8_0, 256}, {.Q8_0, 2048},
+		{.BF16, 256}, {.BF16, 2048},
+		{.Q6_K, 256}, {.Q6_K, 2048},
+	}) {
+		cols := shape.cols
+		x := make([]f32, INPUT_OFFSET+cols*MAX_TOKENS)
+		defer delete(x)
+		qwen4_fill_activations(x)
+		for value, index in x[INPUT_OFFSET:] {
+			x[INPUT_OFFSET+index] = value * f32(index/cols+1)
+		}
+		want := make([]f32, ROWS*MAX_TOKENS)
+		defer delete(want)
+
+		bytes: []u8
+		shader_name: string
+		switch shape.format {
+		case .Q8_0:
+			shader_name = "qwen4_gemv_m_q8_0_lds.spv"
+			weights := make([]quant.Block_Q8_0, ROWS*cols/quant.QK8_0)
+			defer delete(weights)
+			for &block, index in weights {
+				block.d = transmute(u16)f16(f32(index%7+1)/128)
+				for &value, element in block.qs {
+					value = i8((index*7+element*23)%256-128)
+				}
+			}
+			for token in 0 ..< MAX_TOKENS {
+				qwen4_reference_gemv_q8_0(weights, x[INPUT_OFFSET+token*cols:][:cols], want[token*ROWS:][:ROWS], ROWS, cols)
+			}
+			bytes = slice.clone(slice.to_bytes(weights))
+		case .BF16:
+			shader_name = "qwen4_gemv_m_bf16_lds.spv"
+			weights := make([]u16, ROWS*cols)
+			defer delete(weights)
+			qwen4_fill_bf16_weights(weights)
+			for token in 0 ..< MAX_TOKENS {
+				qwen4_reference_gemv_bf16(weights, x[INPUT_OFFSET+token*cols:][:cols], want[token*ROWS:][:ROWS], ROWS, cols)
+			}
+			bytes = slice.clone(slice.to_bytes(weights))
+		case .Q6_K:
+			shader_name = "qwen4_gemv_m_q6_k_lds.spv"
+			weights := make([]quant.Block_Q6_K, ROWS*cols/quant.QK_K)
+			defer delete(weights)
+			fill_gemv_q6(weights)
+			for token in 0 ..< MAX_TOKENS {
+				reference_gemv_q6(weights, x[INPUT_OFFSET+token*cols:][:cols], ROWS, cols, want[token*ROWS:][:ROWS])
+			}
+			bytes = slice.clone(slice.to_bytes(weights))
+		}
+		defer delete(bytes)
+
+		weight_buffer, weight_ok := qwen4_upload_raw(t, &ctx, bytes, GEMV_WEIGHT_TAIL_BYTES)
+		if !weight_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &weight_buffer)
+		x_buffer, x_ok := qwen4_upload_f32(t, &ctx, x)
+		if !x_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &x_buffer)
+
+		shader, shader_err := load_shader(shader_name, context.allocator, &ctx)
+		if !testing.expect_value(t, shader_err, Vk_Error.None) {
+			return
+		}
+		defer destroy_shader(&shader)
+
+		for tokens in 1 ..= MAX_TOKENS {
+			spec_shader := shader
+			spec_shader.specialized_m = u32(tokens)
+			pipeline, pipe_err := create_compute_pipeline(&ctx, spec_shader, 3, size_of(Params))
+			if !testing.expect_value(t, pipe_err, Vk_Error.None) {
+				return
+			}
+			defer destroy_compute_pipeline(&ctx, &pipeline)
+			arena, arena_err := descriptor_arena_create(&ctx, 1, 3)
+			if !testing.expect_value(t, arena_err, Vk_Error.None) {
+				return
+			}
+			defer descriptor_arena_destroy(&ctx, &arena)
+			set, set_err := descriptor_arena_allocate(&ctx, &arena, &pipeline)
+			if !testing.expect_value(t, set_err, Vk_Error.None) {
+				return
+			}
+
+			out: [OUTPUT_OFFSET+ROWS*MAX_TOKENS+1]f32
+			for &value in out {
+				value = 12345
+			}
+			y_buffer, y_ok := qwen4_upload_f32(t, &ctx, out[:])
+			if !y_ok {
+				return
+			}
+			defer destroy_buffer(&ctx, &y_buffer)
+			command, begin_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, begin_err, Vk_Error.None) {
+				return
+			}
+			cmd_bind_pipeline(&command, &pipeline)
+			bind_err := cmd_bind_buffers(&command, set, {&weight_buffer, &x_buffer, &y_buffer})
+			if !testing.expect_value(t, bind_err, Vk_Error.None) {
+				cmd_cancel(&command)
+				return
+			}
+			params := Params{ROWS, u32(cols), OUTPUT_OFFSET, 3, u32(tokens), INPUT_OFFSET/4}
+			cmd_push_constants(&command, &pipeline, &params, size_of(params))
+			cmd_dispatch(&command, u32((ROWS+15)/16))
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
+			got, got_ok := qwen4_download_f32(t, &ctx, &y_buffer, len(out))
+			if !got_ok {
+				return
+			}
+			defer delete(got)
+			for value, index in got {
+				if index < OUTPUT_OFFSET || index >= OUTPUT_OFFSET+ROWS*tokens {
+					testing.expect_value(t, value, out[index])
+					continue
+				}
+				expected := want[index-OUTPUT_OFFSET]
+				error := math.abs(value-expected)/max(math.abs(expected), 1)
+				if !testing.expectf(t, error <= 1e-4, "%s K=%d M=%d output %d: got %v, want %v",
+					shader_name, cols, tokens, index-OUTPUT_OFFSET, value, expected) {
+					return
+				}
+			}
+		}
+	}
+}

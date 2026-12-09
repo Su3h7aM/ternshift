@@ -3627,12 +3627,25 @@ qwen4_vk_hybrid_create_pipeline :: proc(
 	bindings: int,
 	push_size: u32,
 ) -> Qwen4_Vk_Hybrid_Error {
+	return qwen4_vk_hybrid_create_pipeline_spec_m(executor, dst, shader_name, bindings, push_size, 0)
+}
+
+@(private)
+qwen4_vk_hybrid_create_pipeline_spec_m :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Compute_Pipeline,
+	shader_name: string,
+	bindings: int,
+	push_size: u32,
+	specialized_m: u32,
+) -> Qwen4_Vk_Hybrid_Error {
 	shader, shader_err := vk.load_shader(shader_name, executor.allocator, &executor.ctx)
 	if shader_err != .None {
 		executor.last_vk_error = shader_err
 		return .Vulkan
 	}
 	defer vk.destroy_shader(&shader, executor.allocator)
+	shader.specialized_m = specialized_m
 	pipeline, pipeline_err := vk.create_compute_pipeline(&executor.ctx, shader, bindings, push_size)
 	if pipeline_err != .None {
 		executor.last_vk_error = pipeline_err

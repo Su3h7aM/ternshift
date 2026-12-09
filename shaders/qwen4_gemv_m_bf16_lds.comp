@@ -1,0 +1,148 @@
+#version 460
+#ifndef TERNSHIFT_PORTABLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+#extension GL_EXT_control_flow_attributes : enable
+
+// LDS-shared multi-vector BF16 GEMV for speculative verification (M = 1..5).
+// 128 threads compute 16 output rows (8 lanes/row, 1 row/lane), staging each
+// 256-float activation tile (5 KiB LDS) once across all 16 rows.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifdef TERNSHIFT_PORTABLE
+#include "workgroup_subgroups.glsl"
+#endif
+
+layout(constant_id = 1) const uint SPEC_M = 5u;
+
+layout(std430, binding = 0) readonly buffer Weights {
+	uvec4 vectors[];
+} weight_data;
+
+layout(std430, binding = 1) readonly buffer Activations {
+	vec4 values[];
+} activations;
+
+layout(std430, binding = 2) writeonly buffer Output {
+	float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+	uint n;
+	uint k;
+	uint output_offset;
+	uint lanes_per_row_log2;
+	uint m;
+	uint x_offset;
+} params;
+
+shared vec4 sh_x[5u * 64u];
+
+vec4 unpack_bf16x4(uvec2 packed) {
+	return uintBitsToFloat(uvec4(
+		packed.x << 16u, packed.x & 0xffff0000u,
+		packed.y << 16u, packed.y & 0xffff0000u));
+}
+
+float reduce8(float v) {
+	v += subgroupShuffleXor(v, 1u);
+	v += subgroupShuffleXor(v, 2u);
+	v += subgroupShuffleXor(v, 4u);
+	return v;
+}
+
+uint swz(uint idx) {
+	return idx ^ ((idx >> 3u) & 7u);
+}
+
+void main() {
+	uint tid = gl_LocalInvocationIndex;
+	uint wave = tid >> 6u;
+	uint lane = tid & 63u;
+	uint group_in_wave = lane >> 3u;
+	uint lane_unit = lane & 7u;
+	uint row = gl_WorkGroupID.x * 16u + wave * 8u + group_in_wave;
+	uint units_per_row = params.k >> 3u;
+	uint x_stride = params.k >> 2u;
+	uint row_safe = min(row, params.n - 1u) * units_per_row;
+	uint active_m = SPEC_M != 0u ? SPEC_M : params.m;
+
+	float a0 = 0.0;
+	float a1 = 0.0;
+	float a2 = 0.0;
+	float a3 = 0.0;
+	float a4 = 0.0;
+
+	uint tid_tok = tid >> 6u;
+	uint tid_vec = tid & 63u;
+	uint swz_store = swz(tid_vec);
+	uint x_sh_base = lane_unit * 8u;
+
+	for (uint tile_unit = 0u; tile_unit < units_per_row; tile_unit += 32u) {
+		uint tile_x_base = params.x_offset + tile_unit * 2u + tid_vec;
+		if (active_m == 1u) {
+			if (tid_tok == 0u) {
+				sh_x[swz_store] = activations.values[tile_x_base];
+			}
+		} else {
+			sh_x[tid_tok * 64u + swz_store] = activations.values[tile_x_base + tid_tok * x_stride];
+			if (active_m >= 4u) {
+				sh_x[(tid_tok + 2u) * 64u + swz_store] = activations.values[tile_x_base + (tid_tok + 2u) * x_stride];
+			} else if (active_m == 3u) {
+				if (tid_tok == 0u) {
+					sh_x[2u * 64u + swz_store] = activations.values[tile_x_base + 2u * x_stride];
+				}
+			}
+			if (active_m >= 5u) {
+				if (tid_tok == 0u) {
+					sh_x[4u * 64u + swz_store] = activations.values[tile_x_base + 4u * x_stride];
+				}
+			}
+		}
+		barrier();
+
+		uint w_base = row_safe + tile_unit + lane_unit * 4u;
+		uvec4 p[4];
+		[[unroll]] for (uint i = 0u; i < 4u; ++i) {
+			p[i] = weight_data.vectors[w_base + i];
+		}
+
+		[[unroll]] for (uint i = 0u; i < 4u; ++i) {
+			vec4 w0 = unpack_bf16x4(p[i].xy);
+			uint x0 = x_sh_base + ((i * 2u) ^ lane_unit);
+			a0 += dot(w0, sh_x[x0]);
+			if (active_m >= 2u) a1 += dot(w0, sh_x[64u + x0]);
+			if (active_m >= 3u) a2 += dot(w0, sh_x[128u + x0]);
+			if (active_m >= 4u) a3 += dot(w0, sh_x[192u + x0]);
+			if (active_m >= 5u) a4 += dot(w0, sh_x[256u + x0]);
+
+			vec4 w1 = unpack_bf16x4(p[i].zw);
+			uint x1 = x_sh_base + ((i * 2u + 1u) ^ lane_unit);
+			a0 += dot(w1, sh_x[x1]);
+			if (active_m >= 2u) a1 += dot(w1, sh_x[64u + x1]);
+			if (active_m >= 3u) a2 += dot(w1, sh_x[128u + x1]);
+			if (active_m >= 4u) a3 += dot(w1, sh_x[192u + x1]);
+			if (active_m >= 5u) a4 += dot(w1, sh_x[256u + x1]);
+		}
+		barrier();
+	}
+
+	a0 = reduce8(a0);
+	if (active_m >= 2u) a1 = reduce8(a1);
+	if (active_m >= 3u) a2 = reduce8(a2);
+	if (active_m >= 4u) a3 = reduce8(a3);
+	if (active_m >= 5u) a4 = reduce8(a4);
+
+	if (lane_unit == 0u && row < params.n) {
+		uint out_base = params.output_offset + row;
+		output_data.values[out_base] = a0;
+		if (active_m >= 2u) output_data.values[out_base + params.n] = a1;
+		if (active_m >= 3u) output_data.values[out_base + 2u * params.n] = a2;
+		if (active_m >= 4u) output_data.values[out_base + 3u * params.n] = a3;
+		if (active_m >= 5u) output_data.values[out_base + 4u * params.n] = a4;
+	}
+}

@@ -8,8 +8,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 
-// Row-major multi-vector F32 GEMV (M = 1..8) matching qwen4_gemv_f32.comp's
-// dispatch geometry (4 output rows per Wave64 workgroup, k % 4 == 0).
+// Branchless row-major multi-vector F32 GEMV (M = 1..8) matching
+// qwen4_gemv_f32.comp's dispatch geometry (4 rows per Wave64, k % 4 == 0).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #ifdef TERNSHIFT_PORTABLE
 #include "workgroup_subgroups.glsl"
@@ -38,6 +38,8 @@ layout(push_constant) uniform Params {
 
 #define ROWS_PER_GROUP 4u
 
+layout(constant_id = 1) const uint SPEC_M = 0u;
+
 void write_token(vec4 accum, uint token, uint row_base, uint lane) {
 	vec4 total = subgroupAdd(accum);
 	if (lane == 0u) {
@@ -49,6 +51,76 @@ void write_token(vec4 accum, uint token, uint row_base, uint lane) {
 	}
 }
 
+#define DECL_A_1 vec4 a0 = vec4(0.0);
+#define DECL_A_2 DECL_A_1 vec4 a1 = vec4(0.0);
+#define DECL_A_3 DECL_A_2 vec4 a2 = vec4(0.0);
+#define DECL_A_4 DECL_A_3 vec4 a3 = vec4(0.0);
+#define DECL_A_5 DECL_A_4 vec4 a4 = vec4(0.0);
+
+#define FOLD_F32_1(XB, US) { vec4 x0 = activations.values[(XB)]; a0 += vec4(dot(w0, x0), dot(w1, x0), dot(w2, x0), dot(w3, x0)); }
+#define FOLD_F32_2(XB, US) { \
+	vec4 x0 = activations.values[(XB)]; \
+	vec4 x1 = activations.values[(XB) + (US)]; \
+	a0 += vec4(dot(w0, x0), dot(w1, x0), dot(w2, x0), dot(w3, x0)); \
+	a1 += vec4(dot(w0, x1), dot(w1, x1), dot(w2, x1), dot(w3, x1)); \
+}
+#define FOLD_F32_3(XB, US) { \
+	vec4 x0 = activations.values[(XB)]; \
+	vec4 x1 = activations.values[(XB) + (US)]; \
+	vec4 x2 = activations.values[(XB) + 2u * (US)]; \
+	a0 += vec4(dot(w0, x0), dot(w1, x0), dot(w2, x0), dot(w3, x0)); \
+	a1 += vec4(dot(w0, x1), dot(w1, x1), dot(w2, x1), dot(w3, x1)); \
+	a2 += vec4(dot(w0, x2), dot(w1, x2), dot(w2, x2), dot(w3, x2)); \
+}
+#define FOLD_F32_4(XB, US) { \
+	vec4 x0 = activations.values[(XB)]; \
+	vec4 x1 = activations.values[(XB) + (US)]; \
+	vec4 x2 = activations.values[(XB) + 2u * (US)]; \
+	vec4 x3 = activations.values[(XB) + 3u * (US)]; \
+	a0 += vec4(dot(w0, x0), dot(w1, x0), dot(w2, x0), dot(w3, x0)); \
+	a1 += vec4(dot(w0, x1), dot(w1, x1), dot(w2, x1), dot(w3, x1)); \
+	a2 += vec4(dot(w0, x2), dot(w1, x2), dot(w2, x2), dot(w3, x2)); \
+	a3 += vec4(dot(w0, x3), dot(w1, x3), dot(w2, x3), dot(w3, x3)); \
+}
+#define FOLD_F32_5(XB, US) { \
+	vec4 x0 = activations.values[(XB)]; \
+	vec4 x1 = activations.values[(XB) + (US)]; \
+	vec4 x2 = activations.values[(XB) + 2u * (US)]; \
+	vec4 x3 = activations.values[(XB) + 3u * (US)]; \
+	vec4 x4 = activations.values[(XB) + 4u * (US)]; \
+	a0 += vec4(dot(w0, x0), dot(w1, x0), dot(w2, x0), dot(w3, x0)); \
+	a1 += vec4(dot(w0, x1), dot(w1, x1), dot(w2, x1), dot(w3, x1)); \
+	a2 += vec4(dot(w0, x2), dot(w1, x2), dot(w2, x2), dot(w3, x2)); \
+	a3 += vec4(dot(w0, x3), dot(w1, x3), dot(w2, x3), dot(w3, x3)); \
+	a4 += vec4(dot(w0, x4), dot(w1, x4), dot(w2, x4), dot(w3, x4)); \
+}
+
+#define WRITE_A_1(TB, RB, L) write_token(a0, (TB), (RB), (L));
+#define WRITE_A_2(TB, RB, L) WRITE_A_1(TB, RB, L) write_token(a1, (TB) + 1u, (RB), (L));
+#define WRITE_A_3(TB, RB, L) WRITE_A_2(TB, RB, L) write_token(a2, (TB) + 2u, (RB), (L));
+#define WRITE_A_4(TB, RB, L) WRITE_A_3(TB, RB, L) write_token(a3, (TB) + 3u, (RB), (L));
+#define WRITE_A_5(TB, RB, L) WRITE_A_4(TB, RB, L) write_token(a4, (TB) + 4u, (RB), (L));
+
+#define DEFINE_RUN_F32(M) \
+void run_f32_##M(uint row_base, uint r0, uint r1, uint r2, uint r3, uint units_per_row, uint lane, uint t_base) { \
+	DECL_A_##M \
+	uint x_tile_base = params.x_offset + t_base * units_per_row; \
+	for (uint unit = lane; unit < units_per_row; unit += gl_SubgroupSize) { \
+		vec4 w0 = uintBitsToFloat(weight_data.vectors[r0 + unit]); \
+		vec4 w1 = uintBitsToFloat(weight_data.vectors[r1 + unit]); \
+		vec4 w2 = uintBitsToFloat(weight_data.vectors[r2 + unit]); \
+		vec4 w3 = uintBitsToFloat(weight_data.vectors[r3 + unit]); \
+		FOLD_F32_##M(x_tile_base + unit, units_per_row) \
+	} \
+	WRITE_A_##M(t_base, row_base, lane) \
+}
+
+DEFINE_RUN_F32(1)
+DEFINE_RUN_F32(2)
+DEFINE_RUN_F32(3)
+DEFINE_RUN_F32(4)
+DEFINE_RUN_F32(5)
+
 void main() {
 	uint lane = gl_SubgroupInvocationID;
 	uint units_per_row = params.k >> 2u;
@@ -58,47 +130,38 @@ void main() {
 	uint r2 = min(row_base + 2u, params.n - 1u) * units_per_row;
 	uint r3 = min(row_base + 3u, params.n - 1u) * units_per_row;
 
+	if (SPEC_M == 5u) {
+		run_f32_5(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
+		return;
+	}
+	if (SPEC_M == 4u) {
+		run_f32_4(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
+		return;
+	}
+	if (SPEC_M == 3u) {
+		run_f32_3(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
+		return;
+	}
+	if (SPEC_M == 2u) {
+		run_f32_2(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
+		return;
+	}
+	if (SPEC_M == 1u) {
+		run_f32_1(row_base, r0, r1, r2, r3, units_per_row, lane, 0u);
+		return;
+	}
 	for (uint t_base = 0u; t_base < params.m; t_base += 5u) {
 		uint tm = min(params.m - t_base, 5u);
-		vec4 a0 = vec4(0.0);
-		vec4 a1 = vec4(0.0);
-		vec4 a2 = vec4(0.0);
-		vec4 a3 = vec4(0.0);
-		vec4 a4 = vec4(0.0);
-		uint x_tile_base = params.x_offset + t_base * units_per_row;
-
-		for (uint unit = lane; unit < units_per_row; unit += gl_SubgroupSize) {
-			vec4 w0 = uintBitsToFloat(weight_data.vectors[r0 + unit]);
-			vec4 w1 = uintBitsToFloat(weight_data.vectors[r1 + unit]);
-			vec4 w2 = uintBitsToFloat(weight_data.vectors[r2 + unit]);
-			vec4 w3 = uintBitsToFloat(weight_data.vectors[r3 + unit]);
-			uint x_base = x_tile_base + unit;
-			{
-				vec4 xv = activations.values[x_base];
-				a0 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
-			}
-			if (tm >= 2u) {
-				vec4 xv = activations.values[x_base + units_per_row];
-				a1 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
-			}
-			if (tm >= 3u) {
-				vec4 xv = activations.values[x_base + 2u * units_per_row];
-				a2 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
-			}
-			if (tm >= 4u) {
-				vec4 xv = activations.values[x_base + 3u * units_per_row];
-				a3 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
-			}
-			if (tm >= 5u) {
-				vec4 xv = activations.values[x_base + 4u * units_per_row];
-				a4 += vec4(dot(w0, xv), dot(w1, xv), dot(w2, xv), dot(w3, xv));
-			}
+		if (tm == 5u) {
+			run_f32_5(row_base, r0, r1, r2, r3, units_per_row, lane, t_base);
+		} else if (tm == 3u) {
+			run_f32_3(row_base, r0, r1, r2, r3, units_per_row, lane, t_base);
+		} else if (tm == 4u) {
+			run_f32_4(row_base, r0, r1, r2, r3, units_per_row, lane, t_base);
+		} else if (tm == 2u) {
+			run_f32_2(row_base, r0, r1, r2, r3, units_per_row, lane, t_base);
+		} else {
+			run_f32_1(row_base, r0, r1, r2, r3, units_per_row, lane, t_base);
 		}
-
-		write_token(a0, t_base + 0u, row_base, lane);
-		if (tm >= 2u) write_token(a1, t_base + 1u, row_base, lane);
-		if (tm >= 3u) write_token(a2, t_base + 2u, row_base, lane);
-		if (tm >= 4u) write_token(a3, t_base + 3u, row_base, lane);
-		if (tm >= 5u) write_token(a4, t_base + 4u, row_base, lane);
 	}
 }
