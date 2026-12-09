@@ -9,6 +9,7 @@ Command :: struct {
 	buffer: vulkan.CommandBuffer,
 	layout: vulkan.PipelineLayout,
 	active: bool,
+	profile_name: string,
 }
 
 // Allocates a one-shot command buffer and starts recording.
@@ -49,6 +50,7 @@ cmd_begin :: proc(ctx: ^Compute_Context) -> (command: Command, err: Vk_Error) {
 cmd_bind_pipeline :: proc(command: ^Command, pipeline: ^Compute_Pipeline) {
 	vulkan.CmdBindPipeline(command.buffer, .COMPUTE, pipeline.pipeline)
 	command.layout = pipeline.layout
+	command.profile_name = pipeline.profile_name
 }
 
 // Points the pipeline's storage-buffer bindings at `buffers` (binding i gets
@@ -78,10 +80,11 @@ cmd_dispatch :: proc(
 	group_count_x: u32,
 	group_count_y: u32 = 1,
 	group_count_z: u32 = 1,
+	read_bytes: u64 = 0,
 ) {
 	if command.ctx != nil && command.ctx.metrics != nil {
 		if slot := metrics_slot(command.ctx.metrics, command.buffer); slot != nil {
-			metrics_dispatch_start(command, slot)
+			metrics_dispatch_start(command, slot, read_bytes)
 			vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
 			metrics_dispatch_end(command, slot)
 			return

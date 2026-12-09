@@ -52,6 +52,6 @@ gemv_plan_for_device :: proc(
 	return gemv_plan_make(rows, rows_per_workgroup, batch, ctx.caps.max_compute_workgroup_count)
 }
 
-cmd_dispatch_gemv :: proc(command: ^Command, plan: Gemv_Dispatch_Plan) {
-	cmd_dispatch(command, plan.groups[0], plan.groups[1], plan.groups[2])
+cmd_dispatch_gemv :: proc(command: ^Command, plan: Gemv_Dispatch_Plan, read_bytes: u64 = 0) {
+	cmd_dispatch(command, plan.groups[0], plan.groups[1], plan.groups[2], read_bytes)
 }

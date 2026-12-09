@@ -3,6 +3,7 @@ package main
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -18,6 +19,7 @@ Metrics_Options :: struct {
 	enabled: bool,
 	json_path: string,
 	window: int,
+	profile_shaders: bool,
 }
 
 Metrics_Phase :: enum {
@@ -99,6 +101,8 @@ Phase_Summary :: struct {
 	wall_ms_per_token: f64,
 	tokens_per_second: f64,
 	gpu_busy_ms_per_token: f64,
+	compute_gap_ms_per_token: Maybe(f64),
+	max_compute_gap_ms: Maybe(f64),
 	fence_wait_ms_per_token: f64,
 	submits_per_token: f64,
 	fence_waits_per_token: f64,
@@ -108,6 +112,14 @@ Phase_Summary :: struct {
 	gpu_expert_assignment_rate: Maybe(f64),
 	submission: Metrics_Latency,
 	dispatch: Metrics_Latency,
+}
+
+Shader_Summary :: struct {
+	name: string,
+	samples: u64,
+	ms_per_token: f64,
+	read_bytes_per_token: Maybe(f64),
+	read_gb_per_second: Maybe(f64),
 }
 
 Gpu_Clocks :: struct {
@@ -158,6 +170,7 @@ Metrics_Report :: struct {
 	benchmark_repetitions: Maybe(Benchmark_Rates),
 	prefill: Phase_Summary,
 	decode: Phase_Summary,
+	decode_shaders: []Shader_Summary,
 	windows: []Metrics_Window,
 	steps: []Metrics_Step,
 	trace_events: []Trace_Event `json:"traceEvents"`,
@@ -172,7 +185,7 @@ metrics_options :: proc(options: ^Options, profile: bool) -> Metrics_Options {
 	if window <= 0 {
 		fail("--metrics-window must be positive")
 	}
-	return {profile || has_path || option_flag(options, "metrics"), path, window}
+	return {profile || has_path || option_flag(options, "metrics"), path, window, profile}
 }
 
 metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metrics_Options) {
@@ -185,6 +198,9 @@ metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metric
 		capture.ctx = &engine.exec.ctx
 	case ^Qwen4_Vk_Engine:
 		capture.ctx = &engine.exec.ctx
+		if options.profile_shaders {
+			capture.vulkan.shaders = make(map[string]vk.Shader_Timing)
+		}
 	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
 	}
 	if capture.ctx != nil {
@@ -233,6 +249,7 @@ metrics_step_begin :: #force_inline proc(session: ^Session, phase: Metrics_Phase
 	}
 	capture.vulkan.submissions = &capture.phase[phase].submissions
 	capture.vulkan.dispatches = &capture.phase[phase].dispatches
+	capture.vulkan.profile_shaders = capture.vulkan.shaders != nil && phase == .Decode
 	return {time.tick_now(), metrics_experts(session)}
 }
 
@@ -279,6 +296,10 @@ metrics_add_step :: proc(capture: ^Run_Metrics, phase: Metrics_Phase, position: 
 	totals.vulkan.max_submission_ns = max(totals.vulkan.max_submission_ns, step.vulkan.max_submission_ns)
 	totals.vulkan.max_dispatch_ns = max(totals.vulkan.max_dispatch_ns, step.vulkan.max_dispatch_ns)
 	totals.vulkan.slow_submissions += step.vulkan.slow_submissions
+	totals.vulkan.compute_gap_ns += step.vulkan.compute_gap_ns
+	totals.vulkan.max_compute_gap_ns = max(totals.vulkan.max_compute_gap_ns, step.vulkan.max_compute_gap_ns)
+	totals.vulkan.compute_gap_samples += step.vulkan.compute_gap_samples
+	totals.vulkan.compute_timeline_missing += step.vulkan.compute_timeline_missing
 	totals.vulkan.gpu_idle_for_cpu_ns += step.vulkan.gpu_idle_for_cpu_ns
 	totals.vulkan.gpu_idle_cpu_samples += step.vulkan.gpu_idle_cpu_samples
 	totals.vulkan.gpu_idle_cpu_missing += step.vulkan.gpu_idle_cpu_missing
@@ -352,6 +373,10 @@ metrics_phase_summary :: proc(stats: ^Phase_Metrics) -> Phase_Summary {
 		submission = metrics_latency(&stats.submissions),
 		dispatch = metrics_latency(&stats.dispatches),
 	}
+	if timing.compute_gap_samples > 0 && timing.compute_timeline_missing == 0 {
+		report.compute_gap_ms_per_token = f64(timing.compute_gap_ns)*per_token/1e6
+		report.max_compute_gap_ms = f64(timing.max_compute_gap_ns)/1e6
+	}
 	if timing.gpu_idle_cpu_samples > 0 && timing.gpu_idle_cpu_missing == 0 {
 		report.gpu_idle_for_cpu_ms_per_token = f64(timing.gpu_idle_for_cpu_ns)*per_token/1e6
 	}
@@ -409,6 +434,10 @@ metrics_print_phase :: proc(name: string, report: Phase_Summary) {
 		fmt.eprintfln("  missing timestamps for %d submissions and %d dispatches",
 			counts.recorded_submissions-counts.timed_submissions, counts.untimed_dispatches)
 	}
+	if gap, ok := report.compute_gap_ms_per_token.(f64); ok {
+		fmt.eprintfln("  compute queue gaps %.3f ms/token   max %.3f ms   %d intervals",
+			gap, report.max_compute_gap_ms.(f64), counts.compute_gap_samples)
+	}
 	if hit, ok := report.gpu_expert_hit_rate.(f64); ok {
 		placement, _ := report.gpu_expert_assignment_rate.(f64)
 		idle := "n/a"
@@ -418,6 +447,34 @@ metrics_print_phase :: proc(name: string, report: Phase_Summary) {
 		fmt.eprintfln("  experts %.1f%% resident hits   %.1f%% GPU assignments   %d promotion bytes   CPU %.3f ms/token   GPU idle for CPU %s",
 			hit*100, placement*100, report.totals.experts.promotion_bytes, report.cpu_expert_ms_per_token, idle)
 	}
+}
+
+metrics_shader_summary :: proc(shaders: map[string]vk.Shader_Timing, tokens: int) -> []Shader_Summary {
+	if len(shaders) == 0 || tokens == 0 {
+		return nil
+	}
+	rows := make([]Shader_Summary, len(shaders))
+	index := 0
+	for name, timing in shaders {
+		row := &rows[index]
+		row.name = name
+		row.samples = timing.samples
+		row.ms_per_token = f64(timing.duration_ns)/f64(tokens)/1e6
+		if timing.read_samples == timing.samples {
+			row.read_bytes_per_token = f64(timing.read_bytes)/f64(tokens)
+			if timing.duration_ns > 0 {
+				row.read_gb_per_second = f64(timing.read_bytes)/f64(timing.duration_ns)
+			}
+		}
+		index += 1
+	}
+	slice.sort_by(rows, proc(left, right: Shader_Summary) -> bool {
+		if left.ms_per_token == right.ms_per_token {
+			return left.name < right.name
+		}
+		return left.ms_per_token > right.ms_per_token
+	})
+	return rows
 }
 
 metrics_finish :: proc(
@@ -440,6 +497,8 @@ metrics_finish :: proc(
 	}
 	prefill := metrics_phase_summary(&capture.phase[.Prefill])
 	decode := metrics_phase_summary(&capture.phase[.Decode])
+	shaders := metrics_shader_summary(capture.vulkan.shaders, decode.totals.tokens)
+	defer delete(shaders)
 	responsiveness := metrics_responsiveness(&capture.phase[.Prefill], &capture.phase[.Decode])
 	if capture.ctx != nil {
 		fmt.eprintfln("metrics GPU responsiveness")
@@ -454,6 +513,18 @@ metrics_finish :: proc(
 	}
 	metrics_print_phase("prefill", prefill)
 	metrics_print_phase("decode", decode)
+	if len(shaders) > 0 {
+		fmt.eprintfln("  %-42s %12s %12s %12s", "decode shader", "ms/token", "read MB/token", "read GB/s")
+		for row in shaders {
+			bytes, has_bytes := row.read_bytes_per_token.(f64)
+			gb_per_s, has_rate := row.read_gb_per_second.(f64)
+			if has_bytes && has_rate {
+				fmt.eprintfln("  %-42s %12.3f %13.3f %12.2f", row.name, row.ms_per_token, bytes/1e6, gb_per_s)
+			} else {
+				fmt.eprintfln("  %-42s %12.3f", row.name, row.ms_per_token)
+			}
+		}
+	}
 	for window in capture.windows {
 		fmt.eprintfln("  %s ctx [%d,%d)   %.2f tok/s", window.phase, window.ctx_start, window.ctx_end, window.tokens_per_second)
 	}
@@ -501,6 +572,7 @@ metrics_finish :: proc(
 		benchmark_repetitions = repetitions,
 		prefill = prefill,
 		decode = decode,
+		decode_shaders = shaders,
 		windows = capture.windows[:],
 		steps = capture.steps[:],
 		trace_events = trace,

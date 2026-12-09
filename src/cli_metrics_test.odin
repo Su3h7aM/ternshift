@@ -3,6 +3,27 @@ package main
 import "core:encoding/json"
 import "core:strings"
 import "core:testing"
+import vk "./vk"
+
+@(test)
+test_metrics_shader_summary_uses_decode_tokens_and_read_coverage :: proc(t: ^testing.T) {
+	shaders := make(map[string]vk.Shader_Timing)
+	defer delete(shaders)
+	shaders["projection"] = {4, 8_000_000, 64_000_000, 4}
+	shaders["elementwise"] = {2, 2_000_000, 128, 1}
+	rows := metrics_shader_summary(shaders, 2)
+	defer delete(rows)
+	if testing.expect_value(t, len(rows), 2) {
+		testing.expect_value(t, rows[0].name, "projection")
+		testing.expect_value(t, rows[0].samples, 4)
+		testing.expect_value(t, rows[0].ms_per_token, 4)
+		testing.expect_value(t, rows[0].read_bytes_per_token, Maybe(f64)(32_000_000))
+		testing.expect_value(t, rows[0].read_gb_per_second, Maybe(f64)(8))
+		testing.expect_value(t, rows[1].name, "elementwise")
+		testing.expect_value(t, rows[1].read_bytes_per_token, nil)
+		testing.expect_value(t, rows[1].read_gb_per_second, nil)
+	}
+}
 
 @(test)
 test_metrics_aggregates_by_phase_and_preserves_context_windows :: proc(t: ^testing.T) {
@@ -34,6 +55,9 @@ test_metrics_aggregates_by_phase_and_preserves_context_windows :: proc(t: ^testi
 			max_submission_ns = 15_000_000,
 			slow_submissions = 1,
 			max_dispatch_ns = 11_000_000,
+			compute_gap_ns = 4_000_000,
+			max_compute_gap_ns = 3_000_000,
+			compute_gap_samples = 2,
 		},
 	})
 	metrics_flush_window(&capture, .Decode)
@@ -48,6 +72,9 @@ test_metrics_aggregates_by_phase_and_preserves_context_windows :: proc(t: ^testi
 	testing.expect_value(t, decode.wall_ms_per_token, 20)
 	testing.expect_value(t, decode.gpu_expert_hit_rate, Maybe(f64)(0.9))
 	testing.expect_value(t, decode.totals.vulkan.max_dispatch_ns, 11_000_000)
+	testing.expect_value(t, decode.compute_gap_ms_per_token, Maybe(f64)(4))
+	testing.expect_value(t, decode.max_compute_gap_ms, Maybe(f64)(3))
+	testing.expect_value(t, prefill.compute_gap_ms_per_token, nil)
 
 	responsiveness := metrics_responsiveness(&capture.phase[.Prefill], &capture.phase[.Decode])
 	testing.expect_value(t, responsiveness.max_fence_wait_ms, Maybe(f64)(3000))
