@@ -71,6 +71,11 @@ if [ "$found" -eq 0 ]; then
 fi'''
 
 
+[tasks.shader-isa]
+description = "Report per-shader gfx803 ISA stats (RGA offline) vs baseline; --update rewrites baseline (args: --update)"
+run = '''set -eu
+python3 tools/shader_isa.py "$@"'''
+
 [tasks.build-debug]
 description = "Build a debug executable"
 run = '''set -eu
