@@ -805,6 +805,7 @@ Qwen4_Vk_Hybrid_Profile :: struct {
 // in place, never copied.
 Qwen4_Vk_Hybrid_Executor :: struct {
 	allocator:         mem.Allocator,
+	route_trace:       ^Qwen4_Route_Trace,
 	verify_epoch:      u64,
 	ctx:               vk.Compute_Context,
 	weights:           ^Qwen4_Weights,
@@ -1355,6 +1356,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 			executor.selected_ids_host[slot] = u32(expert)
 		}
 	}
+	qwen4_route_trace(executor.route_trace, layer, 1, executor.selected_ids_host[:top_k])
 	if executor.verify_route {
 		qwen4_vk_hybrid_verify_route(executor, layer, mixed[:width], scratch, pool)
 	}

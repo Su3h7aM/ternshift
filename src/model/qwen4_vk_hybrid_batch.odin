@@ -1555,6 +1555,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		cfg.trunk_block_count,
 		executor.allocator,
 		loc,
+		cfg.expert_used_count,
 	) {
 		return .Out_Of_Memory
 	}
@@ -3289,6 +3290,9 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		executor, layer, ffn_host, tokens, batch.route_ids, batch.route_weights, batch.route_logits, &batch.scratch, pool,
 	) {
 		return .Unsupported_Weights
+	}
+	if executor.route_trace != nil {
+		qwen4_route_trace(executor.route_trace, layer, tokens, slice.reinterpret([]u32, batch.route_ids[:tokens*cfg.expert_used_count]))
 	}
 	if !qwen4_batch_routes_build(routes, tokens, batch.route_ids[:tokens*cfg.expert_used_count], batch.route_weights[:tokens*cfg.expert_used_count]) {
 		return .Unsupported_Weights

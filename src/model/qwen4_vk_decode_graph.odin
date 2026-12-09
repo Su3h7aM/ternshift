@@ -362,6 +362,7 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		cpu_count := int(result[0])
 		gpu_count := top_k-cpu_count
 		ids := result[2+2*top_k:]
+		qwen4_route_trace(executor.route_trace, layer, 1, ids)
 		qwen4_vk_hybrid_plan_routes(
 			&executor.residency, layer, ids, executor.decode_tokens,
 			executor.accesses[:top_k], executor.slab_indices[:top_k], cap, executor.promote_hysteresis_margin,
