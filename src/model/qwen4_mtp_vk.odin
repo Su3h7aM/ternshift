@@ -311,7 +311,6 @@ Qwen4_Mtp_Vk_State :: struct {
 	owned:              [dynamic]vk.Buffer,
 	arena:              vk.Descriptor_Arena,
 	sets:               [dynamic]Qwen4_Mtp_Vk_Set,
-	max_groups:         [3]u32,
 	moe:                Qwen4_Moe_Cpu_Scratch,
 	route_ids:          [QWEN4_MTP_VK_MAX_TOP_K]i32,
 	route_weights:      [QWEN4_MTP_VK_MAX_TOP_K]f32,
@@ -502,7 +501,6 @@ qwen4_mtp_vk_init :: proc(
 	}
 	built.owned = make([dynamic]vk.Buffer, 0, 96, allocator, loc)
 	built.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, QWEN4_MTP_VK_MAX_SETS, allocator, loc)
-	built.max_groups = vk.query_max_workgroup_count(&built.ctx)
 
 	if load_err := qwen4_mtp_vk_load_pipelines(&built); load_err != .None {
 		return load_err
@@ -1750,7 +1748,7 @@ mtp_gemv :: proc(
 		state.err = .Invalid_Argument
 		return
 	}
-	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.max_groups)
+	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.ctx.caps.max_compute_workgroup_count)
 	if plan_err != .None {
 		state.err = .Invalid_Argument
 		return
