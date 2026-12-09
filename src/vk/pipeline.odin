@@ -132,6 +132,7 @@ Compute_Pipeline :: struct {
 	descriptor_set_layout: vulkan.DescriptorSetLayout,
 	bindings:              int,
 	push_constant_size:    u32,
+	profile_name:          string,
 }
 
 // Builds a compute pipeline from SPIR-V. Bindings 0 ..< `bindings_count` are

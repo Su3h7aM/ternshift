@@ -1538,6 +1538,7 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 	set: vulkan.DescriptorSet,
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	n, k, count: int,
+	matrices: int,
 	params: rawptr,
 	params_size: u32,
 	lanes_per_row_log2: ^u32,
@@ -1558,7 +1559,13 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, params, params_size)
-	vk.cmd_dispatch_gemv(command, plan)
+	inputs := count
+	if matrices == 2 {
+		inputs = 1
+	}
+	read_bytes := qwen4_vk_hybrid_gemv_read_bytes(kernel, n, k, count*matrices, inputs)
+	read_bytes += u64(count*size_of(Qwen4_Vk_Hybrid_Batched_Entry))
+	vk.cmd_dispatch_gemv(command, plan, read_bytes)
 	return .None
 }
 
@@ -1631,7 +1638,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 		}
 		qwen4_vk_hybrid_dispatch_batched(
 			executor, command, &executor.pipelines.moe_gate_up, executor.batched_sets[group.chunk].gate_up,
-			gate_kernel, ff, width, group.count, &params, u32(size_of(params)), &params.lanes_per_row_log2,
+			gate_kernel, ff, width, group.count, 2, &params, u32(size_of(params)), &params.lanes_per_row_log2,
 		) or_return
 		dispatches += 1
 	}
@@ -1667,7 +1674,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 		}
 		qwen4_vk_hybrid_dispatch_batched(
 			executor, command, &executor.pipelines.moe_down, executor.batched_sets[group.chunk].down,
-			.Q5_K, width, ff, group.count, &params, u32(size_of(params)), &params.lanes_per_row_log2,
+			.Q5_K, width, ff, group.count, 1, &params, u32(size_of(params)), &params.lanes_per_row_log2,
 		) or_return
 		dispatches += 1
 	}
@@ -2615,7 +2622,7 @@ qwen4_vk_hybrid_dispatch_argmax :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, com
 	vk.cmd_bind_pipeline(command, &executor.pipelines.argmax)
 	qwen4_vk_hybrid_bind_set(command, &executor.pipelines.argmax, executor.argmax_set)
 	vk.cmd_push_constants(command, &executor.pipelines.argmax, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, u32(executor.argmax_groups))
+	vk.cmd_dispatch(command, u32(executor.argmax_groups), read_bytes = u64(params.count)*size_of(f32))
 }
 
 // qwen4_vk_hybrid_argmax_finish folds the per-workgroup candidates on the host.
@@ -3564,6 +3571,7 @@ qwen4_vk_hybrid_create_pipeline :: proc(
 		executor.last_vk_error = pipeline_err
 		return .Vulkan
 	}
+	pipeline.profile_name = shader_name
 	dst^ = pipeline
 	return .None
 }
@@ -5605,7 +5613,12 @@ qwen4_vk_hybrid_dispatch_hc :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, groups)
+	hidden := u64(params.streams)*u64(params.width)
+	read_elements := 2*hidden + u64(low_rank)
+	if operation == 6 {
+		read_elements = 3*hidden
+	}
+	vk.cmd_dispatch(command, groups, read_bytes = read_elements*size_of(f32))
 }
 
 // qwen4_vk_hybrid_dispatch_hc_fused records one fused HC stage. Only modes
@@ -5631,7 +5644,11 @@ qwen4_vk_hybrid_dispatch_hc_fused :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, 1)
+	read_elements := u64(params.width)
+	if mode == 1 {
+		read_elements += u64(params.streams)*(u64(params.width)+1)
+	}
+	vk.cmd_dispatch(command, 1, read_bytes = read_elements*size_of(f32))
 }
 
 // qwen4_vk_hybrid_record_hc_premix records one HC pre-mix into `mixed_out`
@@ -5670,7 +5687,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, executor.hc_silu_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, u32((low_rank+63)/64))
+		vk.cmd_dispatch(command, u32((low_rank+63)/64), read_bytes = u64(2*low_rank)*size_of(f32))
 	}
 	vk.cmd_barrier_compute(command)
 	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, up_kernel, up_set, hidden, low_rank, 0); err != .None {
@@ -5729,17 +5746,20 @@ qwen4_vk_hybrid_record_gdn :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.gdn_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, grid.conv_groups)
+		conv_elements := u64(2*qk_dim+v_dim)*u64(cfg.ssm_conv_kernel)*2
+		vk.cmd_dispatch(command, grid.conv_groups, read_bytes = conv_elements*size_of(f32))
 		vk.cmd_barrier_compute(command)
 
 		params.operation = 1
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, grid.state_x, grid.state_y)
+		state_elements := u64(v_dim)*u64(cfg.ssm_state_size) + u64(2*qk_dim+v_dim+4*cfg.ssm_time_step_rank)
+		vk.cmd_dispatch(command, grid.state_x, grid.state_y, read_bytes = state_elements*size_of(f32))
 		vk.cmd_barrier_compute(command)
 
 		params.operation = 2
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, grid.norm_groups)
+		norm_elements := u64(2*v_dim+cfg.ssm_state_size)
+		vk.cmd_dispatch(command, grid.norm_groups, read_bytes = norm_elements*size_of(f32))
 	}
 	vk.cmd_barrier_compute(command)
 	return qwen4_vk_hybrid_dispatch_gemv(
@@ -5855,6 +5875,18 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		{splits > 1 ? u32(cfg.head_count) : 0, 1, u32(splits)},
 		{splits > 1 ? u32(cfg.head_count) : 0, 1, 1},
 	}
+	cache_bytes := u64(attention_count)*u64(kv_dim)*2*size_of(f16)
+	list_bytes := sparse ? u64(attention_count+1)*size_of(u32) : 0
+	gate_bytes := u64(q_dim)*size_of(f32)
+	read_bytes: [7]u64 = {
+		u64(q_dim+2*kv_dim+2*key_length)*size_of(f32),
+		u64((idx_heads+1+new_pools*(kpool+1))*idx_dim)*size_of(f32),
+		u64((pool_total+idx_heads)*idx_dim)*size_of(f32),
+		u64(pool_total)*size_of(f32),
+		cache_bytes+list_bytes+2*gate_bytes,
+		cache_bytes+list_bytes+gate_bytes,
+		u64(splits*cfg.head_count*(key_length+2))*size_of(f32)+gate_bytes+u64(sparse)*size_of(u32),
+	}
 	pipeline := &executor.pipelines.qsa
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
@@ -5864,7 +5896,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		}
 		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_FLAGS
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, grid[0], grid[1], grid[2])
+		vk.cmd_dispatch(command, grid[0], grid[1], grid[2], read_bytes[operation])
 		vk.cmd_barrier_compute(command)
 	}
 	return qwen4_vk_hybrid_dispatch_gemv(
@@ -5904,6 +5936,12 @@ qwen4_vk_hybrid_record_ple :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 	pipeline := &executor.pipelines.ple
+	read_elements: [4]int = {
+		4*hidden+width,
+		2*hidden,
+		(2*cfg.ple.conv_kernel+2)*hidden,
+		(cfg.ple.conv_kernel-1)*cfg.ple.ngram_size*hidden,
+	}
 	for operation in 0 ..< 4 {
 		params := Qwen4_Vk_Hybrid_Ple_Params{
 			operation        = u32(operation),
@@ -5918,7 +5956,7 @@ qwen4_vk_hybrid_record_ple :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.ple_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, u32(cfg.hc_count), 1)
+		vk.cmd_dispatch(command, u32(cfg.hc_count), read_bytes = u64(read_elements[operation])*size_of(f32))
 		if operation < 3 {
 			vk.cmd_barrier_compute(command)
 		}
@@ -6098,8 +6136,17 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch_gemv(command, plan)
+	vk.cmd_dispatch_gemv(command, plan, qwen4_vk_hybrid_gemv_read_bytes(kernel, n, k, 1, 1))
 	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_gemv_read_bytes :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, rows, cols, matrices, inputs: int) -> u64 {
+	dtypes := [Qwen4_Vk_Hybrid_Gemv]tensor.DType {
+		.F32 = .F32, .BF16 = .BF16, .Q8_0 = .Q8_0, .Q4_K = .Q4_K, .Q5_K = .Q5_K, .Q6_K = .Q6_K, .IQ4_XS = .IQ4_XS,
+	}
+	return u64(tensor.dtype_byte_size(dtypes[kernel], cols))*u64(rows)*u64(matrices) +
+		u64(cols)*u64(inputs)*size_of(f32)
 }
 
 // qwen4_vk_hybrid_gemv_plan mirrors the Wave64 GEMV dispatch planner: one
@@ -6196,7 +6243,7 @@ qwen4_vk_hybrid_dispatch_route :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, u32(tokens))
+	vk.cmd_dispatch(command, u32(tokens), read_bytes = u64(tokens)*u64(params.experts)*size_of(f32))
 }
 
 @(private)
@@ -6210,7 +6257,7 @@ qwen4_vk_hybrid_dispatch_swiglu :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, executor.swiglu_set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, u32((count+63)/64))
+	vk.cmd_dispatch(command, u32((count+63)/64), read_bytes = u64(2*count)*size_of(f32))
 }
 
 @(private)
@@ -6229,7 +6276,8 @@ qwen4_vk_hybrid_dispatch_combine :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, executor.combine_set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, u32((width+63)/64))
+	read_elements := (gpu_count+1+int(has_cpu_partial))*width + gpu_count + 1
+	vk.cmd_dispatch(command, u32((width+63)/64), read_bytes = u64(read_elements)*size_of(f32))
 	return .None
 }
 

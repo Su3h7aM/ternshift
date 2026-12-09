@@ -73,6 +73,10 @@ Step_Metrics :: struct {
 	max_submission_ns: u64,
 	max_dispatch_ns: u64,
 	slow_submissions: u64,
+	compute_gap_ns: u64,
+	max_compute_gap_ns: u64,
+	compute_gap_samples: u64,
+	compute_timeline_missing: u64,
 	gpu_idle_for_cpu_ns: u64,
 	gpu_idle_cpu_samples: u64,
 	gpu_idle_cpu_missing: u64,
@@ -82,10 +86,27 @@ Metrics :: struct {
 	step: Step_Metrics,
 	submissions: ^Latency_Histogram,
 	dispatches: ^Latency_Histogram,
+	profile_shaders: bool,
+	shaders: map[string]Shader_Timing,
 	slots: [dynamic]Submission_Timing,
 	scratch: [dynamic]u64,
 	compute_ranges: [dynamic]Tick_Range,
 	compute_origin: u64,
+	compute_phase: ^Latency_Histogram,
+	previous_compute_end: Maybe(u64),
+}
+
+Shader_Timing :: struct {
+	samples: u64,
+	duration_ns: u64,
+	read_bytes: u64,
+	read_samples: u64,
+}
+
+@(private)
+Dispatch_Operands :: struct {
+	name: string,
+	read_bytes: u64,
 }
 
 @(private)
@@ -104,6 +125,7 @@ Submission_Timing :: struct {
 	cpu_end_ticks: u64,
 	cpu_deviation_ns: u64,
 	cpu_ns: u64,
+	operands: [dynamic]Dispatch_Operands,
 }
 
 @(private)
@@ -115,7 +137,9 @@ metrics_destroy :: proc(ctx: ^Compute_Context, metrics: ^Metrics) {
 	ctx.metrics = nil
 	for &slot in metrics.slots {
 		destroy_timestamp_queries(ctx, &slot.queries)
+		delete(slot.operands)
 	}
+	delete(metrics.shaders)
 	delete(metrics.slots)
 	delete(metrics.scratch)
 	delete(metrics.compute_ranges)
@@ -124,22 +148,50 @@ metrics_destroy :: proc(ctx: ^Compute_Context, metrics: ^Metrics) {
 
 metrics_stop_step :: proc(ctx: ^Compute_Context) -> Step_Metrics {
 	metrics := ctx.metrics
+	if metrics.compute_phase != metrics.submissions {
+		metrics.previous_compute_end = nil
+		metrics.compute_phase = metrics.submissions
+	}
 	slice.sort_by(metrics.compute_ranges[:], proc(left, right: Tick_Range) -> bool {
 		return left.start < right.start
 	})
 	range_end := min(i64)
 	busy_ticks: u64
-	for range in metrics.compute_ranges {
+	gap_ticks, max_gap_ticks, gap_samples: u64
+	if len(metrics.compute_ranges) > 0 {
+		if previous_end, ok := metrics.previous_compute_end.(u64); ok {
+			first_start := metrics.compute_origin + u64(metrics.compute_ranges[0].start)
+			gap_ticks = u64(max(0, tick_delta(previous_end, first_start, ctx.compute_timestamp_bits)))
+			max_gap_ticks = gap_ticks
+			gap_samples = 1
+		}
+	}
+	for range, index in metrics.compute_ranges {
+		if index > 0 {
+			gap := u64(max(0, range.start - range_end))
+			gap_ticks += gap
+			max_gap_ticks = max(max_gap_ticks, gap)
+			gap_samples += 1
+		}
 		if range.end > range_end {
 			busy_ticks += u64(range.end - max(range_end, range.start))
 			range_end = range.end
 		}
 	}
 	metrics.step.gpu_busy_ns += ticks_to_ns(ctx, busy_ticks)
+	if metrics.step.compute_timeline_missing > 0 {
+		metrics.previous_compute_end = nil
+	} else if len(metrics.compute_ranges) > 0 {
+		metrics.previous_compute_end = metrics.compute_origin + u64(range_end)
+		metrics.step.compute_gap_ns = ticks_to_ns(ctx, gap_ticks)
+		metrics.step.max_compute_gap_ns = ticks_to_ns(ctx, max_gap_ticks)
+		metrics.step.compute_gap_samples = gap_samples
+	}
 	step := metrics.step
 	metrics.step = {}
 	metrics.submissions = nil
 	metrics.dispatches = nil
+	metrics.profile_shaders = false
 	clear(&metrics.compute_ranges)
 	return step
 }
@@ -179,7 +231,9 @@ metrics_cmd_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, t
 		queries, _ = create_timestamp_queries(ctx, METRICS_QUERY_COUNT)
 		ctx.last_result = last_result
 	}
-	slot^ = {buffer = buffer, queries = queries, transfer = transfer}
+	operands := slot.operands
+	clear(&operands)
+	slot^ = {buffer = buffer, queries = queries, transfer = transfer, operands = operands}
 	if queries.pool == 0 || (transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits) == 0 {
 		return
 	}
@@ -188,10 +242,13 @@ metrics_cmd_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, t
 }
 
 @(private)
-metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing) {
+metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read_bytes: u64) {
 	index := 2 + slot.dispatches*2
 	if index >= slot.queries.count {
 		return
+	}
+	if command.ctx.metrics.profile_shaders {
+		append(&slot.operands, Dispatch_Operands{command.profile_name, read_bytes})
 	}
 	if index % METRICS_QUERY_RESET_BATCH == 0 {
 		vulkan.CmdResetQueryPool(command.buffer, slot.queries.pool, index, METRICS_QUERY_RESET_BATCH)
@@ -278,6 +335,10 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 		return
 	}
 	metrics.step.recorded_submissions += 1
+	compute_timed := false
+	defer if !slot.transfer && !compute_timed {
+		metrics.step.compute_timeline_missing += 1
+	}
 	defer if slot.cpu_ended && !slot.cpu_end_valid {
 		metrics.step.gpu_idle_cpu_missing += 1
 	}
@@ -316,6 +377,7 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 		}
 		start := tick_delta(metrics.compute_origin, values[0], valid_bits)
 		append(&metrics.compute_ranges, Tick_Range{start, start + duration})
+		compute_timed = true
 	}
 	for index := 2; index < len(values); index += 2 {
 		ticks := tick_delta(values[index], values[index+1], valid_bits)
@@ -327,6 +389,18 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 		metrics.step.max_dispatch_ns = max(metrics.step.max_dispatch_ns, dispatch_ns)
 		metrics.step.timed_dispatches += 1
 		metrics.step.untimed_dispatches -= 1
+		dispatch := (index - 2)/2
+		if dispatch < len(slot.operands) {
+			operands := slot.operands[dispatch]
+			if operands.name != "" {
+				timing := metrics.shaders[operands.name]
+				timing.samples += 1
+				timing.duration_ns += dispatch_ns
+				timing.read_bytes += operands.read_bytes
+				timing.read_samples += u64(operands.read_bytes != 0)
+				metrics.shaders[operands.name] = timing
+			}
+		}
 	}
 	if slot.cpu_end_valid {
 		gap := tick_delta(values[1], slot.cpu_end_ticks, valid_bits)
