@@ -207,6 +207,38 @@ test_sampler_repeat_penalty_moves_both_signs :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_sampler_repeat_penalty_applies_once_per_token :: proc(t: ^testing.T) {
+	sampler, ready := filled_sampler(t, {repeat_penalty = 2, repeat_last_n = -1}, 3)
+	if !ready {
+		return
+	}
+	defer sampler_destroy(&sampler)
+
+	history := []i32{0, 1, 0, 1}
+	for _ in 0..<2 {
+		logits := [3]f32{8, -2, 3}
+		testing.expect_value(t, sample(&sampler, logits[:], history), i32(0))
+		testing.expect_value(t, logits, [3]f32{4, -4, 3})
+	}
+}
+
+@(test)
+test_sampler_skips_non_finite_logits :: proc(t: ^testing.T) {
+	sampler, ready := filled_sampler(t, {top_k = 1, top_p = 0.5}, 4)
+	if !ready {
+		return
+	}
+	defer sampler_destroy(&sampler)
+
+	logits := []f32{math.QNAN_F32, math.INF_F32, -math.INF_F32, -1}
+	for temp in ([]f32{0, 0.8}) {
+		sampler.params.temp = temp
+		testing.expect_value(t, sample(&sampler, logits, nil), i32(3))
+		testing.expect_value(t, sample(&sampler, logits[:3], nil), i32(-1))
+	}
+}
+
+@(test)
 test_sampler_ignores_out_of_range_history :: proc(t: ^testing.T) {
 	params := Sampler_Params {
 		temp           = 0,

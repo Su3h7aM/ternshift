@@ -866,7 +866,7 @@ qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
 				continue
 			}
 			worker := &ws.workers[slot]
-			base := ref.expert_id*ff+row_start
+			base := expert_slot*ff+row_start
 			gate_dst := ws.expert_gate[base:][:row_count]
 			up_dst := ws.expert_up[base:][:row_count]
 			swiglu_dst := ws.expert_swiglu[base:][:row_count]
@@ -903,12 +903,12 @@ qwen4_moe_cpu_down_body :: proc(start, end, _: int, user_data: rawptr) {
 			continue
 		}
 		buf := worker.down[:row_count]
-		for &ref in job.refs {
+		for &ref, expert_slot in job.refs {
 			down := qwen4_moe_cpu_expert_weight(job.block.ffn_down_exps, ref.expert_id, row_start, row_count)
 			if down.data == nil {
 				continue
 			}
-			source := ws.expert_swiglu[ref.expert_id*ff:][:ff]
+			source := ws.expert_swiglu[expert_slot*ff:][:ff]
 			cpu.mat_vec(buf, down, source, &worker.scratch)
 			weight := ref.weight
 			for value, channel in buf {

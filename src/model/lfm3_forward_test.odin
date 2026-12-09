@@ -450,7 +450,7 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 	}
 	cols :: 512
 	rows :: 13
-	tokens :: 17
+	tokens :: PREFILL_TOKEN_BLOCK + 1
 
 	x := make([]f32, tokens*cols)
 	defer delete(x)
@@ -489,6 +489,44 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 			expect_slices_close(t, "prefill row", dst[token*rows:][:rows], want, 1e-5)
 		}
 	}
+}
+
+@(test)
+lfm3_attention_accepts_unaligned_output :: proc(t: ^testing.T) {
+	backing: [4]Vec8f32
+	values := slice.reinterpret([]f32, backing[:])
+	out := values[1:][:8]
+	query := [8]f32{1, 0, 0, 0, 0, 0, 0, 0}
+	keys := [16]f32{0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0}
+	data := [16]f32{1, 2, 3, 4, 5, 6, 7, 8, 2, 4, 6, 8, 10, 12, 14, 16}
+	job := Attention_Job {
+		out = out, q = query[:], k = keys[:], v = data[:],
+		kv_dim = 8, heads = 1, kv_heads = 1, head_dim = 8,
+		scale = 1, base = 1, rows = 2, tokens = 1,
+	}
+	attention_body(0, 1, 0, &job)
+	for value, index in out {
+		want := (data[index]*math.exp_f32(-1) + data[8+index]) / (1 + math.exp_f32(-1))
+		testing.expectf(t, math.abs(value - want) < 1e-6, "channel %d: got %v, want %v", index, value, want)
+	}
+}
+
+@(test)
+lfm3_projection_propagates_unsupported_dtype :: proc(t: ^testing.T) {
+	weights := [1]i32{1}
+	view := Tensor_View{data = slice.reinterpret([]u8, weights[:]), dtype = .I32, rows = 1, cols = 1}
+	src := [2]f32{1, 2}
+	dst := [2]f32{3, 4}
+	scratch: cpu.Scratch
+	if !testing.expect(t, cpu.scratch_init(&scratch, 1) == nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	for count in 1..=2 {
+		kernels := Kernels{scratch = &scratch, count = count}
+		testing.expect_value(t, project(&kernels, dst[:], src[:], view), cpu.Matmul_Error.Unsupported_Dtype)
+	}
+	testing.expect_value(t, dst, [2]f32{3, 4})
 }
 
 // The fused FFN projection must match running both projections and the activation

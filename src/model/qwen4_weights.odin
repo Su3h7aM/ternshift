@@ -512,7 +512,7 @@ qwen4_config_validate :: proc(cfg: ^Qwen4_Config) -> Qwen4_Error {
 	}
 
 	ple := &cfg.ple
-	if ple.ngram_size <= 0 || ple.heads_per_ngram <= 0 || ple.conv_kernel <= 1 {
+	if ple.ngram_size <= 0 || ple.heads_per_ngram <= 0 || ple.heads_per_ngram > 16 || ple.conv_kernel <= 1 {
 		return .Invalid_Metadata
 	}
 	if ple.embedding_length <= 0 {

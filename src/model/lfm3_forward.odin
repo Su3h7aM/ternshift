@@ -231,7 +231,7 @@ lfm3_forward_token :: proc(
 	tokens := [1]i32{token_id}
 	rows := decode_rows(state)
 	mode := compute_logits ? LFM3_Logits_Mode.Last : LFM3_Logits_Mode.None
-	return forward_pass(
+	logits, err := forward_pass(
 		w = w,
 		state = state,
 		scratch = scratch,
@@ -241,6 +241,8 @@ lfm3_forward_token :: proc(
 		rows = &rows,
 		mode = mode,
 	)
+	ensure(err == .None, "LFM3 forward: unsupported matrix weight dtype")
+	return logits
 }
 
 // lfm3_forward_batch runs `token_ids` as one prefill batch starting at
@@ -272,7 +274,7 @@ lfm3_forward_batch :: proc(
 	defer batch_destroy(&batch)
 
 	mode := compute_last_logits ? LFM3_Logits_Mode.Last : LFM3_Logits_Mode.None
-	return forward_pass(
+	logits, err := forward_pass(
 		w = w,
 		state = state,
 		scratch = scratch,
@@ -285,6 +287,8 @@ lfm3_forward_batch :: proc(
 		swa_k = batch.swa_k,
 		swa_v = batch.swa_v,
 	)
+	ensure(err == .None, "LFM3 forward: unsupported matrix weight dtype")
+	return logits
 }
 
 // lfm3_forward_batch_logits runs `token_ids` as one prefill batch and writes the
@@ -309,7 +313,7 @@ lfm3_forward_batch_logits :: proc(
 	ensure(batch_err == nil, "cannot allocate the prefill arena")
 	defer batch_destroy(&batch)
 
-	return forward_pass(
+	logits, err := forward_pass(
 		w = w,
 		state = state,
 		scratch = scratch,
@@ -323,6 +327,8 @@ lfm3_forward_batch_logits :: proc(
 		swa_k = batch.swa_k,
 		swa_v = batch.swa_v,
 	)
+	ensure(err == .None, "LFM3 forward: unsupported matrix weight dtype")
+	return logits
 }
 
 // Kernels is the per-pass kernel workspace: the caller's quantized-activation
@@ -357,7 +363,7 @@ forward_pass :: proc(
 	q8: []quant.Block_Q8_K = nil,
 	swa_k: []f32 = nil,
 	swa_v: []f32 = nil,
-) -> []f32 {
+) -> (logits: []f32, err: cpu.Matmul_Error) {
 	cfg := &w.cfg
 	count := len(tokens)
 	embedding := cfg.embedding_length
@@ -397,7 +403,7 @@ forward_pass :: proc(
 
 		switch layer.kind {
 		case .ShortConv:
-			project(&kernels, rows.bcx, rows.h, layer.shortconv_in_proj)
+			project(&kernels, rows.bcx, rows.h, layer.shortconv_in_proj) or_return
 			kernel, kernel_ok := float_vector(layer.shortconv_conv)
 			ensure(kernel_ok, "the ShortConv kernel must be F32")
 			shortconv_rows(
@@ -410,13 +416,13 @@ forward_pass :: proc(
 				cfg.shortconv_l_cache,
 				pool,
 			)
-			project(&kernels, rows.h, rows.conv_out, layer.shortconv_out_proj)
+			project(&kernels, rows.h, rows.conv_out, layer.shortconv_out_proj) or_return
 		case .Full_Attn, .SWA_Attn:
 			kv_heads := int(cfg.head_count_kv[layer_index])
 			kv_dim := kv_heads*cfg.value_length
-			project(&kernels, rows.q, rows.h, layer.attn_q)
-			project(&kernels, rows.k[:count*kv_dim], rows.h, layer.attn_k)
-			project(&kernels, rows.v[:count*kv_dim], rows.h, layer.attn_v)
+			project(&kernels, rows.q, rows.h, layer.attn_q) or_return
+			project(&kernels, rows.k[:count*kv_dim], rows.h, layer.attn_k) or_return
+			project(&kernels, rows.v[:count*kv_dim], rows.h, layer.attn_v) or_return
 
 			q_norm, q_norm_ok := float_vector(layer.attn_q_norm)
 			k_norm, k_norm_ok := float_vector(layer.attn_k_norm)
@@ -462,9 +468,9 @@ forward_pass :: proc(
 				pool = pool,
 			)
 
-			project(&kernels, rows.attn_gate, rows.h, layer.attn_gate)
+			project(&kernels, rows.attn_gate, rows.h, layer.attn_gate) or_return
 			rows_attn_gate(pool, rows.attn_out, rows.attn_gate, heads, head_dim, count)
-			project(&kernels, rows.h, rows.attn_out, layer.attn_output)
+			project(&kernels, rows.h, rows.attn_out, layer.attn_output) or_return
 		}
 
 		// Sandwich norms wrap the mixer and the FFN, and both residuals add the
@@ -482,8 +488,8 @@ forward_pass :: proc(
 		ffn_norm, ffn_norm_ok := float_vector(layer.ffn_norm)
 		ensure(ffn_norm_ok, "the FFN norm must be F32")
 		rows_norm(pool, rows.x, rows.h, ffn_norm, epsilon, count, embedding)
-		project_pair_swiglu(&kernels, rows, layer.ffn_gate, layer.ffn_up)
-		project(&kernels, rows.conv_out, rows.ffn_gate, layer.ffn_down)
+		project_pair_swiglu(&kernels, rows, layer.ffn_gate, layer.ffn_up) or_return
+		project(&kernels, rows.conv_out, rows.ffn_gate, layer.ffn_down) or_return
 
 		if layer.has_post_ffw_norm {
 			post_ffw, post_ffw_ok := float_vector(layer.post_ffw_norm)
@@ -493,28 +499,28 @@ forward_pass :: proc(
 		rows_add(pool, rows.x, rows.conv_out, rows.h, count, embedding)
 	}
 
-	state.pos = start_pos + count
-
 	output_norm, output_norm_ok := float_vector(w.output_norm)
 	ensure(output_norm_ok, "the output norm must be F32")
 
-	logits := state.scratch.logits
 	switch mode {
 	case .None:
-		return nil
 	case .Last:
+		dst := state.scratch.logits
 		last := rows.x[(count - 1)*embedding:][:embedding]
 		rows_norm(pool, last, last, output_norm, epsilon, 1, embedding)
-		f32_matmul(logits, last, w.output, 1, &kernels)
-		return logits
+		kernels.count = 1
+		project(&kernels, dst, last, w.output) or_return
+		logits = dst
 	case .All:
 		vocab := w.output.rows
 		ensure(len(all_logits) >= count*vocab, "the logits buffer must cover every token")
 		rows_norm(pool, rows.x, rows.x, output_norm, epsilon, count, embedding)
-		f32_matmul(all_logits[:count*vocab], rows.x, w.output, count, &kernels)
-		return all_logits[:count*vocab]
+		dst := all_logits[:count*vocab]
+		project(&kernels, dst, rows.x, w.output) or_return
+		logits = dst
 	}
-	return nil
+	state.pos = start_pos + count
+	return logits, .None
 }
 
 // attention_rows stores the batch key/value rows and computes grouped-query
@@ -696,7 +702,7 @@ attention_body :: proc(start, end, _: int, user_data: rawptr) {
 				d := 0
 				for ; d + 8 <= head_dim; d += 8 {
 					scaled := simd.from_slice(Vec8f32, result[d:])*rescale_vec
-					(cast(^Vec8f32)&result[d])^ = scaled
+					intrinsics.unaligned_store(cast(^Vec8f32)&result[d], scaled)
 				}
 				for ; d < head_dim; d += 1 {
 					result[d] *= rescale
@@ -710,7 +716,7 @@ attention_body :: proc(start, end, _: int, user_data: rawptr) {
 			d := 0
 			for ; d + 8 <= head_dim; d += 8 {
 				updated := simd.from_slice(Vec8f32, result[d:]) + weight_vec*simd.from_slice(Vec8f32, value[d:])
-				(cast(^Vec8f32)&result[d])^ = updated
+				intrinsics.unaligned_store(cast(^Vec8f32)&result[d], updated)
 			}
 			for ; d < head_dim; d += 1 {
 				result[d] += weight*value[d]
@@ -721,7 +727,7 @@ attention_body :: proc(start, end, _: int, user_data: rawptr) {
 		d := 0
 		for ; d + 8 <= head_dim; d += 8 {
 			normalized := simd.from_slice(Vec8f32, result[d:])*inverse_vec
-			(cast(^Vec8f32)&result[d])^ = normalized
+			intrinsics.unaligned_store(cast(^Vec8f32)&result[d], normalized)
 		}
 		for ; d < head_dim; d += 1 {
 			result[d] *= inverse
@@ -1036,28 +1042,19 @@ mat_weight :: proc(view: Tensor_View) -> cpu.Mat_Weight {
 // project multiplies `view` by the `count` activation rows in `src` and writes
 // `count * view.rows` floats into `dst`. Both slices are token-major.
 @(private)
-project :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) {
+project :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) -> cpu.Matmul_Error {
 	ensure(len(dst) >= k.count*view.rows, "the projection destination is too small")
 	ensure(len(src) >= k.count*view.cols, "the projection source is too short")
 	if k.count == 1 {
-		cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
-		return
+		return cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
 	}
 	when LFM3_AVX2 {
 		if prefill_native_supported(view.dtype) {
 			prefill_native(dst, src, view, {}, false, k)
-			return
+			return .None
 		}
 	}
-	prefill_portable(dst, src, view, {}, false, k)
-}
-
-// project_f32 is the vocabulary projection: it is the only place a pass
-// multiplies by the tied token embedding, whose dtype differs from the layer
-// matrices.
-@(private)
-project_f32 :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) {
-	project(k, dst, src, view)
+	return prefill_portable(dst, src, view, {}, false, k)
 }
 
 // project_pair_swiglu computes the FFN gate and up projections of every token and
@@ -1068,24 +1065,24 @@ project_f32 :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) {
 // activation into the tile epilogue, so it writes the up projection straight from
 // registers instead of materializing a second buffer.
 @(private)
-project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) {
+project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) -> cpu.Matmul_Error {
 	count := k.count
 	ensure(gate.rows == up.rows && gate.cols == up.cols, "the paired FFN weights must match")
 	ensure(len(rows.ffn_gate) >= count*gate.rows, "the FFN gate buffer is too short")
 	if count == 1 {
 		gate_out := rows.ffn_gate[:gate.rows]
 		up_out := rows.ffn_up[:up.rows]
-		cpu.mat_vec_pair(gate_out, up_out, mat_weight(gate), mat_weight(up), rows.x, k.scratch, k.pool)
+		cpu.mat_vec_pair(gate_out, up_out, mat_weight(gate), mat_weight(up), rows.x, k.scratch, k.pool) or_return
 		cpu.swiglu(gate_out, gate_out, up_out)
-		return
+		return .None
 	}
 	when LFM3_AVX2 {
 		if prefill_native_supported(gate.dtype) && prefill_native_supported(up.dtype) {
 			prefill_native(rows.ffn_gate, rows.x, gate, up, true, k)
-			return
+			return .None
 		}
 	}
-	prefill_portable(rows.ffn_gate, rows.x, gate, up, true, k)
+	return prefill_portable(rows.ffn_gate, rows.x, gate, up, true, k)
 }
 
 // prefill_native_supported reports whether the direct prefill tiling can consume
@@ -1100,28 +1097,6 @@ prefill_native_supported :: proc(dtype: tensor.DType) -> bool {
 		return false
 	}
 	return false
-}
-
-// f32_matmul is the vocabulary projection helper. It takes the real matmul path
-// so a prefill projects the whole batch when the mode asks for it.
-@(private)
-f32_matmul :: proc(dst, src: []f32, view: Tensor_View, count: int, k: ^Kernels) {
-	if count == 0 || view.rows == 0 || view.cols == 0 {
-		return
-	}
-	ensure(len(dst) >= count*view.rows, "the projection destination is too small")
-	ensure(len(src) >= count*view.cols, "the projection source is too short")
-	if count == 1 {
-		cpu.mat_vec(dst[:view.rows], mat_weight(view), src[:view.cols], k.scratch, k.pool)
-		return
-	}
-	when LFM3_AVX2 {
-		if prefill_native_supported(view.dtype) {
-			prefill_native(dst, src, view, {}, false, k)
-			return
-		}
-	}
-	prefill_portable(dst, src, view, {}, false, k)
 }
 
 // Quantize_Job is one dispatch of the batched activation quantizer.
@@ -1161,7 +1136,6 @@ Prefill_Job :: struct {
 	up_row_bytes: int,
 	t0:       int,
 	tb:       int,
-	count:    int,
 	swiglu:   bool,
 }
 
@@ -1193,7 +1167,7 @@ prefill_tile_body :: proc(start, end, _: int, user_data: rawptr) {
 			for lane in 0 ..< PREFILL_TOKENS_PER_GROUP {
 				// Past the last token the group repeats it: the arithmetic stays
 				// valid and the duplicate results are simply not stored.
-				token := job.t0 + min(first + lane, job.count - 1)
+				token := job.t0 + min(first + lane, job.tb - 1)
 				ys[lane] = raw_data(job.q8[token*job.nb:])
 			}
 			gemm_group(job.weight.dtype, pointers, job.nb, ys, production[:])
@@ -1306,7 +1280,6 @@ prefill_native :: proc(
 		nb           = nb,
 		row_bytes    = tensor_view_row_bytes(view),
 		t0           = 0,
-		count        = count,
 		swiglu       = swiglu,
 	}
 	if swiglu {
@@ -1340,7 +1313,7 @@ prefill_portable :: proc(
 	view, up: Tensor_View,
 	swiglu: bool,
 	k: ^Kernels,
-) {
+) -> cpu.Matmul_Error {
 	count := k.count
 	rows := view.rows
 	cols := view.cols
@@ -1369,13 +1342,14 @@ prefill_portable :: proc(
 		taken := min(block, count - t0)
 		block_dst := dst[t0*rows:][:taken*rows]
 		block_src := src[t0*cols:][:taken*cols]
-		cpu.mat_mul(block_dst, weight, block_src, taken, &scratch, k.pool)
+		cpu.mat_mul(block_dst, weight, block_src, taken, &scratch, k.pool) or_return
 		if swiglu {
 			block_up := up_staging[:taken*rows]
-			cpu.mat_mul(block_up, mat_weight(up), block_src, taken, &scratch, k.pool)
+			cpu.mat_mul(block_up, mat_weight(up), block_src, taken, &scratch, k.pool) or_return
 			cpu.swiglu(block_dst, block_dst, block_up)
 		}
 	}
+	return .None
 }
 
 // float_vector exposes an F32 tensor view as weights for a norm or convolution.

@@ -104,8 +104,8 @@ sampler_destroy :: proc(sampler: ^Sampler) {
 	sampler^ = {}
 }
 
-// sample picks the next token id from `logits`, or returns -1 when `logits` is
-// empty.
+// sample picks the next token id from the finite `logits`, or returns -1
+// when there are none.
 //
 // The repeat penalty is written into `logits` in place, so pass the logits of
 // the current step and do not sample the same buffer twice. `recent_tokens`
@@ -116,21 +116,29 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	if len(logits) == 0 {
 		return -1
 	}
-	apply_repeat_penalty(sampler.params, logits, recent_tokens)
-	if sampler.params.temp <= 0 {
-		return argmax(logits)
-	}
-
 	ensure(
 		len(logits) <= sampler.vocab_size,
 		"logits are longer than the sampler workspace; pass the vocabulary size to sampler_init",
 	)
-	candidates := sampler.candidates[:len(logits)]
-	for logit, index in logits {
-		candidates[index] = {logit = logit, index = i32(index)}
+	workspace := sampler.candidates[:len(logits)]
+	apply_repeat_penalty(sampler.params, logits, recent_tokens, workspace)
+	if sampler.params.temp <= 0 || math.is_nan(sampler.params.temp) || math.is_inf(sampler.params.temp) {
+		return argmax(logits)
 	}
 
-	kept := len(candidates)
+	kept := 0
+	for logit, index in logits {
+		if math.is_nan(logit) || math.is_inf(logit) {
+			continue
+		}
+		workspace[kept] = {logit = logit, index = i32(index)}
+		kept += 1
+	}
+	if kept == 0 {
+		return -1
+	}
+	candidates := workspace[:kept]
+
 	if sampler.params.top_k > 0 && int(sampler.params.top_k) < kept {
 		kept = int(sampler.params.top_k)
 		select_top_k(candidates, kept)
@@ -223,9 +231,10 @@ ppl :: proc(acc: ^Perplexity_Acc) -> f64 {
 
 // apply_repeat_penalty scales the logits of the recent token window in place.
 @(private)
-apply_repeat_penalty :: proc(params: Sampler_Params, logits: []f32, recent: []i32) {
+apply_repeat_penalty :: proc(params: Sampler_Params, logits: []f32, recent: []i32, workspace: []Candidate) {
 	penalty := params.repeat_penalty
-	if penalty <= 0 || penalty == 1 || params.repeat_last_n == 0 || len(recent) == 0 {
+	if penalty <= 0 || penalty == 1 || math.is_nan(penalty) || math.is_inf(penalty) ||
+	   params.repeat_last_n == 0 || len(recent) == 0 {
 		return
 	}
 	window := recent
@@ -233,9 +242,15 @@ apply_repeat_penalty :: proc(params: Sampler_Params, logits: []f32, recent: []i3
 		window = recent[len(recent) - int(params.repeat_last_n):]
 	}
 	for id in window {
-		if id < 0 || int(id) >= len(logits) {
+		if id >= 0 && int(id) < len(logits) {
+			workspace[id].weight = 0
+		}
+	}
+	for id in window {
+		if id < 0 || int(id) >= len(logits) || workspace[id].weight != 0 {
 			continue
 		}
+		workspace[id].weight = 1
 		if logits[id] > 0 {
 			logits[id] /= penalty
 		} else {
@@ -244,12 +259,15 @@ apply_repeat_penalty :: proc(params: Sampler_Params, logits: []f32, recent: []i3
 	}
 }
 
-// argmax returns the first index holding the largest logit.
+// argmax returns the first index holding the largest finite logit, or -1.
 @(private)
 argmax :: proc(logits: []f32) -> i32 {
-	best := 0
+	best := -1
 	for logit, index in logits {
-		if logit > logits[best] {
+		if math.is_nan(logit) || math.is_inf(logit) {
+			continue
+		}
+		if best < 0 || logit > logits[best] {
 			best = index
 		}
 	}

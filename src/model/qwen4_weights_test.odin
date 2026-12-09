@@ -731,6 +731,12 @@ test_qwen4_config_validation :: proc(t: ^testing.T) {
 	bad_ple.ple.head_vocab_sizes = vocab[:1]
 	testing.expect_value(t, qwen4_config_validate(&bad_ple), Qwen4_Error.Invalid_Metadata)
 
+	wide_ple := cfg
+	wide_ple.ple.heads_per_ngram = 16
+	testing.expect_value(t, qwen4_config_validate(&wide_ple), Qwen4_Error.None)
+	wide_ple.ple.heads_per_ngram = 17
+	testing.expect_value(t, qwen4_config_validate(&wide_ple), Qwen4_Error.Invalid_Metadata)
+
 	missing_layer := cfg
 	missing_layer.ple.layers = []i32{9}
 	testing.expect_value(t, qwen4_config_validate(&missing_layer), Qwen4_Error.Invalid_Metadata)
