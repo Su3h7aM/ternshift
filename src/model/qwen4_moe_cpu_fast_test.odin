@@ -518,7 +518,7 @@ qwen4_moe_cpu_check_buckets :: proc(
 		}
 	}
 
-	for tokens in ([]int{1, 4, 32}) {
+	for tokens in ([]int{1, 4, 5, 32}) {
 		testing.expect(t, qwen4_batch_routes_build(&routes, tokens, ids[:tokens*top_k], weights[:tokens*top_k]))
 		testing.expect(t, qwen4_batch_routes_split_by_slabs(&routes, nil))
 
@@ -552,6 +552,15 @@ qwen4_moe_cpu_check_buckets :: proc(
 			abs_err,
 			rel_err,
 		)
+		if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+			partials := make([]f32, tokens*top_k*dim)
+			defer delete(partials)
+			mem.zero_slice(got)
+			testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, got, &pool, partials))
+			abs_err, rel_err = moe_cpu_error(got, want)
+			testing.expectf(t, rel_err <= 2e-4, "%v verify tokens=%d: max_abs_err %v max_rel_err %v",
+				tensor.dtype_name(dtype), tokens, abs_err, rel_err)
+		}
 		delete(want)
 		delete(got)
 	}

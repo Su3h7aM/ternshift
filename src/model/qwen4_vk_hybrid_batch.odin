@@ -371,6 +371,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	ffn_host_ram:  []f32,
 	route_logits:  []f32,
 	cpu_partial:   []f32,
+	verify_cpu_partials: []f32,
 	ple_rows_flat: []i32,
 	ple_hist_roll: [2]i32,
 }
@@ -529,6 +530,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.batched_slabs, allocator, loc)
 	delete(batch.batched_slots, allocator, loc)
 	delete(batch.cpu_partial, allocator, loc)
+	delete(batch.verify_cpu_partials, allocator, loc)
 	delete(batch.ple_rows_flat, allocator, loc)
 	delete(batch.hc_norm, allocator, loc)
 	delete(batch.hc_mix, allocator, loc)
@@ -1526,12 +1528,13 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	if scratch_err := cpu.scratch_init(&batch.scratch, scratch_cols, scratch_rows, executor.allocator, loc); scratch_err != nil {
 		return .Out_Of_Memory
 	}
-	host_arrays: [3]struct {
+	host_arrays: [4]struct {
 		dst:   ^[]f32,
 		count: int,
 	} = {
 		{&batch.route_logits, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.expert_count},
 		{&batch.cpu_partial, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.embedding_length},
+		{&batch.verify_cpu_partials, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*cfg.expert_used_count*cfg.embedding_length},
 		{&batch.ffn_host_ram, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.embedding_length},
 	}
 	for entry in host_arrays {
@@ -2961,6 +2964,7 @@ Qwen4_Vk_Hybrid_Batch_Cpu_Job :: struct {
 	layer:    int,
 	x:        []f32,
 	pool:     ^tensor.Thread_Pool,
+	route_partials: []f32,
 	ok:       bool,
 	start:    time.Tick,
 	end:      time.Tick,
@@ -2975,7 +2979,7 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 	for &value in out {
 		value = 0
 	}
-	job.ok = qwen4_moe_cpu_run_buckets(&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool)
+	job.ok = qwen4_moe_cpu_run_buckets(&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool, job.route_partials)
 	job.end = qwen4_vk_hybrid_cpu_tick(executor)
 }
 
@@ -3164,47 +3168,13 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		qwen4_vk_hybrid_batch_cpu_job(&cpu_job)
 	}
 	if cpu_entries > 0 && mode == .Verify {
-		cpu_out := batch.cpu_partial[:tokens*width]
-		for &value in cpu_out {
-			value = 0
-		}
-		{
-			// Match single-token decode's router-slot fold order. Batched
-			// expert-major buckets change F32 addition order and can flip a
-			// near-tied greedy argmax during speculative verification.
-			for token in 0 ..< tokens {
-				cpu_ref_count := 0
-				for route_slot in 0 ..< cfg.expert_used_count {
-					found := false
-					for &bucket in routes.cpu_buckets {
-						for entry_index in 0 ..< int(bucket.count) {
-							entry := routes.entries[int(bucket.offset)+entry_index]
-							if int(entry.token_idx) == token && int(entry.slot) == route_slot {
-								executor.cpu_refs[cpu_ref_count] = {int(bucket.expert_id), entry.weight}
-								cpu_ref_count += 1
-								found = true
-								break
-							}
-						}
-						if found {
-							break
-						}
-					}
-				}
-				row := ffn_host[token*width:][:width]
-				partial := cpu_out[token*width:][:width]
-				if !qwen4_moe_cpu_run_decode(
-					&executor.moe_cpu,
-					block,
-					layer,
-					row,
-					executor.cpu_refs[:cpu_ref_count],
-					partial,
-					pool,
-				) {
-					return .Unsupported_Weights
-				}
+		cpu_job.route_partials = batch.verify_cpu_partials
+		qwen4_vk_hybrid_batch_cpu_job(&cpu_job)
+		if !cpu_job.ok {
+			if wait_err := qwen4_vk_hybrid_batch_wait_pending(executor); wait_err != .None {
+				return wait_err
 			}
+			return .Unsupported_Weights
 		}
 	}
 	if !layer_data.shared_gpu {

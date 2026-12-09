@@ -20,6 +20,42 @@ test_qwen4_mtp_vk_reservation_requires_supported_geometry :: proc(t: ^testing.T)
 	testing.expect_value(t, err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 }
 
+@(test)
+test_qwen4_mtp_gpu_bank_and_heat :: proc(t: ^testing.T) {
+	dims := Qwen4_Mtp_Vk_Dims{width = 2048, ff = 512, experts = 256}
+	matrix_bytes := u64(2048/256*176*512)
+	bank := qwen4_mtp_gpu_bank_layout(dims, 64, 32<<20)
+	testing.expect_value(t, bank.count, int((32<<20)/(3*matrix_bytes)))
+	testing.expect_value(t, bank.matrix_bytes, matrix_bytes)
+	testing.expect_value(t, bank.bytes, u64(bank.count)*3*matrix_bytes)
+	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, 64, 0).count, 64)
+	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, 64, 3*matrix_bytes-1).count, 0)
+
+	router := [?]f32{1, 1, 2, 2, 3, 3}
+	scores: [3]f32
+	qwen4_mtp_gpu_rank(router[:], 2, scores[:], nil)
+	testing.expect(t, scores[2] > scores[1] && scores[1] > scores[0])
+	qwen4_mtp_gpu_rank(router[:], 2, scores[:], []f32{4, 0, 0})
+	top, err := residency_profile_top_experts(scores[:], 1, 3, 2)
+	if !testing.expect_value(t, err, Residency_Profile_Error.None) {
+		return
+	}
+	defer delete(top)
+	if testing.expect_value(t, len(top), 2) {
+		testing.expect_value(t, top[0].expert, 0)
+		testing.expect_value(t, top[1].expert, 2)
+	}
+}
+
+@(test)
+test_qwen4_mtp_shortlist_order :: proc(t: ^testing.T) {
+	recent := [?]i32{9, 7, -1, 9, 0, 11}
+	shortlist: [8]u32
+	count := qwen4_mtp_vk_build_shortlist(shortlist[:], recent[:], 10)
+	testing.expect_value(t, count, len(shortlist))
+	testing.expect_value(t, shortlist, [8]u32{0, 9, 7, 1, 2, 3, 4, 5})
+}
+
 // Real-model tests load the observed Qwen4 GGUF. Each one returns without
 // failing when the file is absent, so the suite runs on machines without the
 // model. Parity thresholds follow the MTP Vulkan contract.

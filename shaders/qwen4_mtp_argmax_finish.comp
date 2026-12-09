@@ -1,0 +1,35 @@
+#version 460
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Partials { uvec2 values[]; } partials;
+layout(std430, binding = 1) writeonly buffer Winner { uvec2 value; } winner;
+
+layout(push_constant) uniform Params {
+	uint count;
+} params;
+
+shared uvec3 candidates[64];
+
+uvec3 choose(uvec3 left, uvec3 right) {
+	return right.x > left.x || (right.x == left.x && right.z < left.z) ? right : left;
+}
+
+void main() {
+	uint lane = gl_LocalInvocationID.x;
+	uvec3 best = uvec3(0u, 0u, 0xffffffffu);
+	for (uint group = lane; group < params.count; group += 64u) {
+		best = choose(best, uvec3(partials.values[group], group));
+	}
+	candidates[lane] = best;
+	barrier();
+	for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+		if (lane < stride) {
+			candidates[lane] = choose(candidates[lane], candidates[lane + stride]);
+		}
+		barrier();
+	}
+	if (lane == 0u) {
+		winner.value = candidates[0].xy;
+	}
+}

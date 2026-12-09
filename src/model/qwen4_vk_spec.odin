@@ -19,13 +19,13 @@ import "core:time"
 //      text, where the continuation usually repeats verbatim.
 //   2. GPU blk.40 MTP (`qwen4_mtp_vk.odin`), only when the n-gram drafter has
 //      no match: one fast greedy draft (`K = 1`, GPU argmax, no logits or
-//      residual copy) by default, or a chained `K = 2` when configured. The
+//      residual copy) by default, or a chain of up to four when configured. The
 //      first draft consumes the committed trunk hidden state seeded from the
 //      previous verification (`h_trunk` row of the last fed token) plus the
 //      embedding of the token about to be fed; a chained draft consumes the
 //      previous draft's `h_nextn`. Either the exact full-vocabulary head or a
-//      caller-sized shortlist (`mtp_shortlist_capacity`, rebuilt per draft
-//      from the recent committed tokens plus the chain input).
+//      caller-sized shortlist (`mtp_shortlist_capacity`, seeded from recent
+//      committed tokens). The resident GPU path shares it across a round.
 //
 // Verification is exact greedy speculative decoding: verify
 // `[cur, drafts...]` with `qwen4_vk_hybrid_verify_batch`, accept the
@@ -49,8 +49,8 @@ import "core:time"
 // one in Q6_K (`Qwen4_Vk_Spec_State.shared_output`), so Track B pays no
 // second LM-head copy. Otherwise the drafter uploads and owns its head; the
 // delta is reported by `qwen4_vk_spec_vram_delta_bytes`. The remaining MTP
-// cost is the blk.40 dense weights plus caches (about 40 MiB at the 35B
-// geometry), and the hybrid snapshot buffers are already inside the batch
+// cost is the blk.40 dense weights, caches and resident experts. The hybrid
+// snapshot buffers are already inside the batch
 // reserve the executor layout holds back.
 //
 // The executor must already hold the prompt's state: the caller prefills it
@@ -63,9 +63,7 @@ import "core:time"
 
 QWEN4_VK_SPEC_MAX_DRAFT_NGRAM :: 4
 
-// QWEN4_VK_SPEC_MAX_DRAFT_MTP caps the chained blk.40 draft. `K=1` is the
-// primary configuration; `K=2` and `K=3` are available to callers that measure them.
-QWEN4_VK_SPEC_MAX_DRAFT_MTP :: 3
+QWEN4_VK_SPEC_MAX_DRAFT_MTP :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY - 1
 
 // QWEN4_VK_SPEC_MAX_DRAFT is the largest draft the verify window holds:
 // `M = draft + 1 <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY`.
@@ -100,6 +98,7 @@ Qwen4_Vk_Spec_Options :: struct {
 	max_draft_ngram:        int,
 	max_draft_mtp:          int,
 	mtp_shortlist_capacity: int,
+	mtp_gpu:                 Qwen4_Mtp_Gpu_Options,
 	ngram_window:           int,
 	// disable_adaptive_gate turns off the SpecGate governor (enabled by
 	// default): drafting is never paused or shrunk no matter how the
@@ -125,6 +124,11 @@ Qwen4_Vk_Spec_Stats :: struct {
 	mtp_steps:      int,
 	mtp_drafted:    int,
 	mtp_accepted:   int,
+	mtp_proposed_at: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]int,
+	mtp_accepted_at: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]int,
+	draft_ns:        u64,
+	verify_ns:       u64,
+	rollback_ns:     u64,
 	fallback_steps: int,
 	// paused_steps counts steps where the SpecGate suppressed drafting and
 	// the loop took the plain M=1 fallback instead.
@@ -343,6 +347,10 @@ qwen4_vk_spec_init :: proc(
 	if executor.weights == nil {
 		return .Invalid_Argument
 	}
+	if options.enable_mtp && options.mtp_gpu.resident_experts > 0 && executor.weights.token_embd.dtype != .IQ4_NL {
+		spec.last_mtp_err = .Unsupported_Weights
+		return .Mtp
+	}
 	cfg := &executor.weights.cfg
 	if cfg.vocab_size <= 0 || cfg.embedding_length <= 0 || cfg.hc_count <= 0 {
 		return .Invalid_Argument
@@ -420,6 +428,7 @@ qwen4_vk_spec_init :: proc(
 		mtp_options := Qwen4_Mtp_Vk_Options {
 			ctx         = &executor.ctx,
 			router_mode = executor.router_mode,
+			gpu         = options.mtp_gpu,
 		}
 		if options.mtp_shortlist_capacity > 0 {
 			mtp_options.shortlist_capacity = min(options.mtp_shortlist_capacity, built.vocab)
@@ -442,7 +451,7 @@ qwen4_vk_spec_init :: proc(
 			allocator,
 			loc,
 		); mtp_err != .None {
-			built.last_mtp_err = mtp_err
+			spec.last_mtp_err = mtp_err
 			return .Mtp
 		}
 		built.mtp_ready = true
@@ -551,6 +560,12 @@ qwen4_vk_spec_record :: proc(
 		stats.mtp_steps += 1
 		stats.mtp_drafted += draft_len
 		stats.mtp_accepted += result.accepted_count
+		for index in 0 ..< draft_len {
+			stats.mtp_proposed_at[index] += 1
+		}
+		for index in 0 ..< result.accepted_count {
+			stats.mtp_accepted_at[index] += 1
+		}
 	}
 }
 
@@ -589,54 +604,35 @@ qwen4_vk_spec_draft_mtp :: proc(
 	weights := spec.executor.weights
 	h_in := spec.h_seed
 	token_in := cur_token
+	gpu_chain := spec.mtp.gpu.active > 0
+	shortlist_ids: []u32
 	for step in 0 ..< count {
-		cpu.embed_row(
-			weights.token_embd.data,
-			weights.token_embd.dtype,
-			int(token_in),
-			spec.width,
-			spec.embed_buf,
-		)
-		shortlist_ids: []u32
-		if len(spec.shortlist) > 0 {
+		packed_embedding: []u8
+		if gpu_chain {
+			row_bytes := tensor.dtype_byte_size(.IQ4_NL, spec.width)
+			packed_embedding = weights.token_embd.data[int(token_in)*row_bytes:][:row_bytes]
+		} else {
+			cpu.embed_row(weights.token_embd.data, weights.token_embd.dtype, int(token_in), spec.width, spec.embed_buf)
+		}
+		if len(spec.shortlist) > 0 && (!gpu_chain || step == 0) {
 			recent := spec.chain_recent[:spec.recent_count + 1]
 			copy(recent, spec.recent_buf[:spec.recent_count])
 			recent[spec.recent_count] = token_in
 			n := qwen4_mtp_vk_build_shortlist(spec.shortlist, recent, spec.vocab)
 			shortlist_ids = spec.shortlist[:n]
 		}
-		if step + 1 < count {
-			result, step_err := qwen4_mtp_vk_step(
-				&spec.mtp,
-				pool,
-				h_in,
-				spec.embed_buf,
-				h_nextn_out = spec.h_chain,
-				shortlist_ids = shortlist_ids,
-			)
-			if step_err != .None {
-				spec.last_mtp_err = step_err
-				_ = qwen4_mtp_vk_rewind(&spec.mtp, base)
-				return .Mtp
-			}
-			spec.draft[step] = result.draft_token
-			h_in = spec.h_chain
-			token_in = result.draft_token
-		} else {
-			result, step_err := qwen4_mtp_vk_step(
-				&spec.mtp,
-				pool,
-				h_in,
-				spec.embed_buf,
-				shortlist_ids = shortlist_ids,
-			)
-			if step_err != .None {
-				spec.last_mtp_err = step_err
-				_ = qwen4_mtp_vk_rewind(&spec.mtp, base)
-				return .Mtp
-			}
-			spec.draft[step] = result.draft_token
+		h_out := spec.h_chain if !gpu_chain && step+1 < count else nil
+		result, step_err := qwen4_mtp_vk_run_step(
+			&spec.mtp, pool, h_in, spec.embed_buf, shortlist_ids, nil, h_out, gpu_chain && step > 0, packed_embedding,
+		)
+		if step_err != .None {
+			spec.last_mtp_err = step_err
+			_ = qwen4_mtp_vk_rewind(&spec.mtp, base)
+			return .Mtp
 		}
+		spec.draft[step] = result.draft_token
+		h_in = h_out
+		token_in = result.draft_token
 	}
 	return .None
 }
@@ -713,9 +709,11 @@ qwen4_vk_spec_round :: proc(
 		}
 		if draft_len == 0 && spec.enable_mtp && spec.mtp_ready && spec.seed_valid {
 			draft_len = min(draft_cap, spec.max_draft_mtp)
+			draft_start := time.tick_now()
 			if draft_err := qwen4_vk_spec_draft_mtp(spec, pool, current, draft_len); draft_err != .None {
 				return 0, draft_err
 			}
+			spec.stats.draft_ns += u64(time.tick_since(draft_start))
 			source = .Mtp
 		}
 	}
@@ -759,6 +757,7 @@ qwen4_vk_spec_round :: proc(
 			return 0, .Hybrid
 		}
 	}
+	verify_start := time.tick_now()
 	verify, verify_err := qwen4_vk_hybrid_verify_batch(
 		executor, state, inputs, nil, spec.h_rows, scratch, pool, snap_arg,
 	)
@@ -766,16 +765,20 @@ qwen4_vk_spec_round :: proc(
 		spec.last_hybrid_err = verify_err
 		return 0, .Hybrid
 	}
+	stats := &spec.stats
+	stats.verify_ns += u64(time.tick_since(verify_start))
 	drafts := spec.draft[:draft_len]
 	result := spec_verify_greedy(drafts, verify.tokens[:len(inputs)])
 	result = qwen4_vk_spec_truncate(result, drafts, stop_tokens)
 	commit_inputs := result.accepted_count + 1
+	rollback_start := time.tick_now()
 	if commit_err := qwen4_vk_hybrid_commit_or_rollback(
 		executor, state, &spec.snap, pos, commit_inputs, inputs, scratch, pool,
 	); commit_err != .None {
 		spec.last_hybrid_err = commit_err
 		return 0, .Hybrid
 	}
+	stats.rollback_ns += u64(time.tick_since(rollback_start))
 	if source == .Mtp && !qwen4_mtp_vk_rewind(&spec.mtp, mtp_base + result.accepted_count) {
 		spec.last_mtp_err = .Invalid_Argument
 		return 0, .Mtp

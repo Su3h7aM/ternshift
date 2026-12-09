@@ -295,7 +295,7 @@ open_session :: proc(
 				fmt.eprintfln("ternshift: --mtp requires a Q6_K output head shared with the Vulkan trunk")
 				return session, false
 			}
-			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&session.qwen4.cfg, positions)
+			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&session.qwen4.cfg, positions, model.QWEN4_MTP_GPU_DEFAULT_RESIDENT)
 			if reserve_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot size the drafter: %s", model.qwen4_mtp_vk_error_string(reserve_err))
 				return session, false
