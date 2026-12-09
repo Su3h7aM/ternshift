@@ -513,9 +513,10 @@ Qwen4_Vk_Hybrid_Gdn_Params :: struct #packed {
 Qwen4_Vk_Hybrid_Gdn_Trunk_Params :: struct #packed {
 	base:         Qwen4_Vk_Hybrid_Gdn_Params,
 	window_start: u32,
+	state_only:   u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params) == 36)
+#assert(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params) == 40)
 
 // Qwen4_Vk_Hybrid_Gdn_Decode_Params mirrors `shaders/qwen4_gdn_decode.comp`,
 // reusing the 32-byte push-constant slot of `Qwen4_Vk_Hybrid_Gdn_Params` with
@@ -804,6 +805,7 @@ Qwen4_Vk_Hybrid_Profile :: struct {
 // in place, never copied.
 Qwen4_Vk_Hybrid_Executor :: struct {
 	allocator:         mem.Allocator,
+	verify_epoch:      u64,
 	ctx:               vk.Compute_Context,
 	weights:           ^Qwen4_Weights,
 	residency:         Residency_Manager,
@@ -5430,6 +5432,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	state: ^Qwen4_State,
 	force_sync: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
+	executor.verify_epoch += 1
 	if !executor.trunk_enabled || state == nil {
 		return .Unsupported_Weights
 	}
@@ -5527,7 +5530,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 			continue
 		}
 		usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}
-		if kind == .Ple_Conv || kind == .Ple_Weight {
+		if kind == .Ple_Weight {
 			usage -= {.TRANSFER_SRC}
 		}
 		if err := qwen4_vk_hybrid_create_buffer(executor, buffer, sizes[kind].bytes, .Device_Local, usage); err != .None {

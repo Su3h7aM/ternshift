@@ -69,6 +69,8 @@ QWEN4_VK_SPEC_MAX_DRAFT_MTP :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY - 1
 // `M = draft + 1 <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY`.
 QWEN4_VK_SPEC_MAX_DRAFT :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY - 1
 
+QWEN4_VK_SPEC_DEFAULT_DRAFT :: 2
+
 QWEN4_VK_SPEC_DEFAULT_NGRAM_WINDOW :: 4096
 
 QWEN4_VK_SPEC_RECENT_TOKENS :: 32
@@ -280,7 +282,6 @@ Qwen4_Vk_Spec_State :: struct {
 	vocab:           int,
 	draft:           [QWEN4_VK_SPEC_MAX_DRAFT]i32,
 	inputs:          [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]i32,
-	h_rows:          []f32,
 	h_chain:         []f32,
 	h_seed:          []f32,
 	seed_valid:      bool,
@@ -357,7 +358,7 @@ qwen4_vk_spec_init :: proc(
 	}
 	max_ngram := options.max_draft_ngram
 	if max_ngram == 0 {
-		max_ngram = QWEN4_VK_SPEC_MAX_DRAFT_NGRAM
+		max_ngram = QWEN4_VK_SPEC_DEFAULT_DRAFT
 	}
 	max_mtp := options.max_draft_mtp
 	if max_mtp == 0 {
@@ -398,16 +399,6 @@ qwen4_vk_spec_init :: proc(
 		built.last_hybrid_err = snap_err
 		return .Hybrid
 	}
-	h_rows, h_rows_err := make(
-		[]f32,
-		QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * built.hidden,
-		allocator,
-		loc,
-	)
-	if h_rows_err != nil {
-		return .Out_Of_Memory
-	}
-	built.h_rows = h_rows
 	h_chain, h_chain_err := make([]f32, built.hidden, allocator, loc)
 	if h_chain_err != nil {
 		return .Out_Of_Memory
@@ -490,7 +481,6 @@ qwen4_vk_spec_destroy :: proc(spec: ^Qwen4_Vk_Spec_State, loc := #caller_locatio
 		qwen4_vk_hybrid_snapshot_destroy(&spec.snap, loc)
 	}
 	ngram_drafter_destroy(&spec.drafter)
-	delete(spec.h_rows, allocator, loc)
 	delete(spec.h_chain, allocator, loc)
 	delete(spec.h_seed, allocator, loc)
 	delete(spec.embed_buf, allocator, loc)
@@ -533,6 +523,10 @@ qwen4_vk_spec_vram_delta_bytes :: proc(spec: ^Qwen4_Vk_Spec_State) -> u64 {
 		return 0
 	}
 	total := spec.snap.recurrent_sz + spec.snap.conv_sz + spec.snap.ple_conv_sz
+	if spec.executor.batch != nil {
+		history := &spec.executor.batch.verify_state
+		total += history.gdn_inputs.size + history.ple_history.size
+	}
 	if spec.mtp_ready {
 		total += spec.mtp.vram_device_bytes + spec.mtp.vram_host_bytes
 	}
@@ -759,7 +753,7 @@ qwen4_vk_spec_round :: proc(
 	}
 	verify_start := time.tick_now()
 	verify, verify_err := qwen4_vk_hybrid_verify_batch(
-		executor, state, inputs, nil, spec.h_rows, scratch, pool, snap_arg,
+		executor, state, inputs, nil, nil, scratch, pool, snap_arg,
 	)
 	if verify_err != .None {
 		spec.last_hybrid_err = verify_err
@@ -782,9 +776,6 @@ qwen4_vk_spec_round :: proc(
 	if source == .Mtp && !qwen4_mtp_vk_rewind(&spec.mtp, mtp_base + result.accepted_count) {
 		spec.last_mtp_err = .Invalid_Argument
 		return 0, .Mtp
-	}
-	if snap_arg != nil && commit_inputs == 1 {
-		copy(state.res_hc[:spec.hidden], spec.h_rows[:spec.hidden])
 	}
 	copy(spec.h_seed, state.res_hc[:spec.hidden])
 	spec.seed_valid = true

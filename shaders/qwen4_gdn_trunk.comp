@@ -90,6 +90,7 @@ layout(push_constant) uniform Params {
 	uint state_offset;
 	float eps;
 	uint window_start;
+	uint state_only;
 } params;
 
 // Q/K are broadcast within the wave; V, Z, the head output and the state tile
@@ -306,6 +307,9 @@ void main() {
 			}
 		}
 
+		if (params.state_only != 0u) {
+			continue;
+		}
 		for (uint t = 0u; t < tokens; ++t) {
 			float square = 0.0;
 			for (uint slot = 0u; slot < 2u; ++slot) {

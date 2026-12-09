@@ -192,10 +192,19 @@ void main() {
 				}
 				sum = fma(lagged, conv_weight.values[channel * params.kernel_size + tap], sum);
 			}
-			if (token == 0u && params.snapshot_enabled != 0u) {
+			if (token == 0u && params.snapshot_enabled == 1u) {
 				for (uint column = 0u; column < history; ++column) {
 					snapshot.values[column * flat_width + channel] =
 						conv_state.values[column * flat_width + channel];
+				}
+			}
+			if (params.snapshot_enabled == 2u && token + 1u < params.tokens) {
+				for (uint column = 0u; column < history; ++column) {
+					uint source = token + 1u + column;
+					float value = source < history
+						? conv_state.values[source * flat_width + channel]
+						: normalized.values[(source - history) * flat_width + channel];
+					snapshot.values[(token * history + column) * flat_width + channel] = value;
 				}
 			}
 			output_data.values[token_base + channel] = hidden_data.values[token_base + channel] +

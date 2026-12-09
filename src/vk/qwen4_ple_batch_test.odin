@@ -112,7 +112,7 @@ qwen4_ple_batch_run_case :: proc(
 	ctx: ^Compute_Context,
 	pipeline: ^Qwen4_Test_Pipeline,
 	tokens: int,
-	snapshot_enabled: bool,
+	snapshot_mode: u32,
 	seed: u32,
 ) {
 	streams :: 4
@@ -162,6 +162,10 @@ qwen4_ple_batch_run_case :: proc(
 	conv_state_expected := make([]f32, len(conv_state_initial))
 	defer delete(conv_state_expected)
 	copy(conv_state_expected, conv_state_initial)
+	history_elems := len(conv_state_initial)
+	snapshot_rows := tokens-1 if snapshot_mode == 2 else 1
+	prefix_histories := make([]f32, snapshot_rows*history_elems)
+	defer delete(prefix_histories)
 	key_scratch := make([]f32, flat_width)
 	defer delete(key_scratch)
 	query_scratch := make([]f32, flat_width)
@@ -206,6 +210,9 @@ qwen4_ple_batch_run_case :: proc(
 			dilation,
 			eps,
 		)
+		if snapshot_mode == 2 && token+1 < tokens {
+			copy(prefix_histories[token*history_elems:][:history_elems], conv_state_expected)
+		}
 	}
 
 	hidden_buffer, hidden_ok := qwen4_upload_f32(t, ctx, hidden)
@@ -276,7 +283,7 @@ qwen4_ple_batch_run_case :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &normalized_buffer)
-	snapshot_sentinel := make([]f32, history*flat_width)
+	snapshot_sentinel := make([]f32, snapshot_rows*history_elems)
 	defer delete(snapshot_sentinel)
 	for &entry in snapshot_sentinel {
 		entry = QWEN4_PLE_BATCH_SENTINEL
@@ -302,17 +309,13 @@ qwen4_ple_batch_run_case :: proc(
 		&normalized_buffer,
 		&snapshot_buffer,
 	}
-	snapshot_flag: u32 = 0
-	if snapshot_enabled {
-		snapshot_flag = 1
-	}
 	params := Qwen4_PLE_Batch_Params{
 		streams          = streams,
 		width            = width,
 		kernel_size      = kernel_size,
 		dilation         = dilation,
 		tokens           = u32(tokens),
-		snapshot_enabled = snapshot_flag,
+		snapshot_enabled = snapshot_mode,
 		eps              = eps,
 	}
 	command, command_err := cmd_begin(ctx)
@@ -334,15 +337,15 @@ qwen4_ple_batch_run_case :: proc(
 
 	// fmt.aprintf labels are deleted by the defers below, including on
 	// the early-return downloads that fail.
-	gated_label := fmt.aprintf("PLE batch T=%d snapshot=%v gated", tokens, snapshot_enabled)
+	gated_label := fmt.aprintf("PLE batch T=%d snapshot=%v gated", tokens, snapshot_mode)
 	defer delete(gated_label)
-	gates_label := fmt.aprintf("PLE batch T=%d snapshot=%v gates", tokens, snapshot_enabled)
+	gates_label := fmt.aprintf("PLE batch T=%d snapshot=%v gates", tokens, snapshot_mode)
 	defer delete(gates_label)
-	output_label := fmt.aprintf("PLE batch T=%d snapshot=%v output", tokens, snapshot_enabled)
+	output_label := fmt.aprintf("PLE batch T=%d snapshot=%v output", tokens, snapshot_mode)
 	defer delete(output_label)
-	history_label := fmt.aprintf("PLE batch T=%d snapshot=%v final history", tokens, snapshot_enabled)
+	history_label := fmt.aprintf("PLE batch T=%d snapshot=%v final history", tokens, snapshot_mode)
 	defer delete(history_label)
-	snapshot_label := fmt.aprintf("PLE batch T=%d snapshot=%v snapshot", tokens, snapshot_enabled)
+	snapshot_label := fmt.aprintf("PLE batch T=%d snapshot=%v snapshot", tokens, snapshot_mode)
 	defer delete(snapshot_label)
 
 	gated_got, gated_got_ok := qwen4_download_f32(t, ctx, &gated_buffer, tokens*flat_width)
@@ -369,16 +372,19 @@ qwen4_ple_batch_run_case :: proc(
 	}
 	defer delete(conv_state_got)
 	qwen4_ple_batch_expect_close(t, conv_state_got, conv_state_expected, history_label)
-	snapshot_got, snapshot_got_ok := qwen4_download_f32(t, ctx, &snapshot_buffer, history*flat_width)
+	snapshot_got, snapshot_got_ok := qwen4_download_f32(t, ctx, &snapshot_buffer, len(snapshot_sentinel))
 	if !snapshot_got_ok {
 		return
 	}
 	defer delete(snapshot_got)
-	if snapshot_enabled {
+	switch snapshot_mode {
+	case 1:
 		// The snapshot is a pure copy of the pre-window history, so the
 		// match must be bit-exact; restoring it rolls back the batch.
 		qwen4_ple_batch_expect_exact(t, snapshot_got, conv_state_initial, snapshot_label)
-	} else {
+	case 2:
+		qwen4_ple_batch_expect_close(t, snapshot_got, prefix_histories, snapshot_label)
+	case:
 		qwen4_ple_batch_expect_exact(t, snapshot_got, snapshot_sentinel, snapshot_label)
 	}
 }
@@ -590,10 +596,11 @@ qwen4_ple_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
-	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 1, true, 0x8401)
-	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 4, true, 0x8402)
-	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 64, true, 0x8403)
-	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 4, false, 0x8404)
+	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 1, 1, 0x8401)
+	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 4, 1, 0x8402)
+	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 64, 1, 0x8403)
+	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 4, 0, 0x8404)
+	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 5, 2, 0x8405)
 }
 
 @(test)

@@ -31,9 +31,10 @@ Qwen4_GDN_Trunk_Params :: struct #packed {
 	state_offset:     u32,
 	eps:              f32,
 	window_start:     u32,
+	state_only:       u32,
 }
 
-#assert(size_of(Qwen4_GDN_Trunk_Params) == 36)
+#assert(size_of(Qwen4_GDN_Trunk_Params) == 40)
 
 Qwen4_GDN_Trunk_Case :: struct {
 	pipeline:    Qwen4_Test_Pipeline,
