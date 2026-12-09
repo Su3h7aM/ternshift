@@ -17,7 +17,7 @@ QWEN4_BATCH_ROUTES_DEFAULT_MAX_TOKENS :: 512
 
 // Qwen4_Route_Entry is one `(token, slot)` routing assignment inside an expert
 // bucket. `weight` is the router weight of that assignment, copied verbatim so
-// the scatter-combine can weight the expert output without touching the router
+// the combine pass can weight the expert output without touching the router
 // arrays again.
 Qwen4_Route_Entry :: struct {
 	token_idx: i32,
@@ -41,15 +41,20 @@ Qwen4_Route_Bucket :: struct {
 	promoted:     bool,
 }
 
+@(private)
+Qwen4_Route_Expert_Scratch :: struct {
+	count:  i32,
+	cursor: i32,
+}
+
 // Qwen4_Batch_Routes is the pre-allocated MoE routing workspace of one batched
 // step: `pp128`/`pp512` prefill or `M=2..5` MTP verification.
 //
 // `qwen4_batch_routes_init` allocates every buffer once, sized by
 // `max_tokens * top_k` assignments and `n_experts` experts. After that,
-// `qwen4_batch_routes_build`, `qwen4_batch_routes_split_by_residency` and
-// `qwen4_batch_routes_scatter_combine` allocate nothing: building is a stable
-// two-pass counting sort in `O(T*K + E)`, and the split only writes bucket
-// descriptors into pre-allocated tables.
+// `qwen4_batch_routes_build` runs a stable two-pass counting sort in
+// `O(T*K + E)` without allocating. Partitioning writes bucket descriptors into
+// pre-allocated tables.
 //
 // After a successful build the workspace exposes three views:
 //
@@ -75,11 +80,7 @@ Qwen4_Batch_Routes :: struct {
 	top_k:      int,
 	// token_count is the token count of the last successful build, or 0.
 	token_count: int,
-	// counts[e] is the assignment count of expert e in the last build.
-	counts:  []i32,
-	// cursors is scratch used while filling the buckets: the next write
-	// position of each expert.
-	cursors: []i32,
+	expert_scratch: #soa[]Qwen4_Route_Expert_Scratch,
 	// active_experts, bucket_offsets and entries are the truncated views of
 	// the last build; their lengths are the valid counts, their storage is
 	// the matching `*_storage` slice.
@@ -138,16 +139,11 @@ qwen4_batch_routes_init :: proc(
 		qwen4_batch_routes_destroy(&built, loc)
 	}
 
-	counts, counts_err := make([]i32, n_experts, allocator, loc)
-	if counts_err != nil {
+	expert_scratch, scratch_err := make(#soa[]Qwen4_Route_Expert_Scratch, n_experts, allocator, loc)
+	if scratch_err != nil {
 		return false
 	}
-	built.counts = counts
-	cursors, cursors_err := make([]i32, n_experts, allocator, loc)
-	if cursors_err != nil {
-		return false
-	}
-	built.cursors = cursors
+	built.expert_scratch = expert_scratch
 	active, active_err := make([]i32, n_experts, allocator, loc)
 	if active_err != nil {
 		return false
@@ -198,11 +194,8 @@ qwen4_batch_routes_destroy :: proc(br: ^Qwen4_Batch_Routes, loc := #caller_locat
 		return
 	}
 	allocator := br.allocator
-	if br.counts != nil {
-		delete(br.counts, allocator, loc)
-	}
-	if br.cursors != nil {
-		delete(br.cursors, allocator, loc)
+	if len(br.expert_scratch) > 0 {
+		delete(br.expert_scratch, allocator, loc)
 	}
 	if br.active_storage != nil {
 		delete(br.active_storage, allocator, loc)
@@ -230,10 +223,10 @@ qwen4_batch_routes_destroy :: proc(br: ^Qwen4_Batch_Routes, loc := #caller_locat
 @(private)
 qwen4_batch_routes_clear :: proc(br: ^Qwen4_Batch_Routes) {
 	br.token_count = 0
-	for &count in br.counts {
+	for &count in br.expert_scratch.count {
 		count = 0
 	}
-	for &cursor in br.cursors {
+	for &cursor in br.expert_scratch.cursor {
 		cursor = 0
 	}
 	if br.active_storage != nil {
@@ -309,18 +302,18 @@ qwen4_batch_routes_build :: proc(
 			qwen4_batch_routes_clear(br)
 			return false
 		}
-		br.counts[expert_id] += 1
+		br.expert_scratch.count[expert_id] += 1
 	}
 
 	// Prefix pass: ascending active experts, CSR offsets, fill cursors.
 	active_count := 0
 	running: i32 = 0
-	for expert, expert_index in br.counts {
-		if expert > 0 {
+	for count, expert_index in br.expert_scratch.count {
+		if count > 0 {
 			br.active_storage[active_count] = i32(expert_index)
 			br.offsets_storage[active_count] = running
-			br.cursors[expert_index] = running
-			running += expert
+			br.expert_scratch.cursor[expert_index] = running
+			running += count
 			active_count += 1
 		}
 	}
@@ -332,13 +325,13 @@ qwen4_batch_routes_build :: proc(
 		for slot in 0 ..< br.top_k {
 			index := base + slot
 			expert_id := expert_ids[index]
-			position := br.cursors[expert_id]
+			position := br.expert_scratch.cursor[expert_id]
 			br.entries_storage[position] = Qwen4_Route_Entry {
 				token_idx = i32(token),
 				slot      = i32(slot),
 				weight    = expert_weights[index],
 			}
-			br.cursors[expert_id] += 1
+			br.expert_scratch.cursor[expert_id] += 1
 		}
 	}
 
@@ -398,114 +391,4 @@ qwen4_batch_routes_split_by_slabs :: proc(
 	br.gpu_buckets = br.gpu_storage[:gpu_count]
 	br.cpu_buckets = br.cpu_storage[:cpu_count]
 	return true
-}
-
-// qwen4_batch_routes_split_by_residency is `qwen4_batch_routes_split_by_slabs`
-// over one layer of a `Residency_Manager`: buckets whose expert occupies a
-// VRAM slab in `layer` go to `gpu_buckets` with that slab index, the rest go
-// to `cpu_buckets`. A nil manager splits everything to the CPU tier. It
-// returns false for an uninitialized workspace or an out-of-range layer, and
-// allocates nothing.
-qwen4_batch_routes_split_by_residency :: proc(
-	br: ^Qwen4_Batch_Routes,
-	manager: ^Residency_Manager,
-	layer: int,
-) -> bool {
-	if br == nil {
-		return false
-	}
-	if manager == nil {
-		return qwen4_batch_routes_split_by_slabs(br, nil)
-	}
-	if layer < 0 || layer >= manager.layer_count || manager.expert_count != br.n_experts {
-		return false
-	}
-	start := layer * br.n_experts
-	if start < 0 || start > len(manager.slab_for_expert) || br.n_experts > len(manager.slab_for_expert) - start {
-		return false
-	}
-	return qwen4_batch_routes_split_by_slabs(br, manager.slab_for_expert[start:start + br.n_experts])
-}
-
-// qwen4_batch_routes_scatter_combine writes the per-token weighted parts sum
-// into `dst`, allocating nothing.
-//
-// `expert_outs` is entry-major, in bucket order: row `i` of `dim` values is
-// the expert output produced for `entries[i]`, exactly the layout a grouped
-// GEMM emits. `dst` is zeroed over `token_count * dim` and then accumulated as
-// `dst[t] += entries[i].weight * expert_outs[i]` for every entry of token `t`.
-//
-// The accumulation visits slots in ascending order per token (one pass over
-// the entries per slot), so the additions for each token happen in the same
-// order a naive token-major loop over slots would make them, bit for bit.
-// Entries naming a token outside `token_count` or a negative slot are skipped,
-// and a call with undersized `dst` or `expert_outs` is a no-op.
-qwen4_batch_routes_scatter_combine :: proc(
-	dst: []f32,
-	token_count: int,
-	dim: int,
-	entries: []Qwen4_Route_Entry,
-	expert_outs: []f32,
-) {
-	if token_count <= 0 || dim <= 0 {
-		return
-	}
-	if token_count > max(int) / dim {
-		return
-	}
-	total := token_count * dim
-	if len(dst) < total || len(entries) > max(int) / dim || len(expert_outs) < len(entries) * dim {
-		return
-	}
-	for &value in dst[:total] {
-		value = 0
-	}
-	if len(entries) == 0 {
-		return
-	}
-
-	max_slot: i32 = -1
-	for entry in entries {
-		if entry.slot > max_slot {
-			max_slot = entry.slot
-		}
-	}
-	// Slot passes cost one sweep per slot. Valid build output has
-	// `max_slot + 1 == top_k <= len(entries)`, so the exact-order path is
-	// linear in `top_k`. A sparse caller-supplied entry set with a huge slot
-	// falls back to a single grouped sweep instead of looping over the gap.
-	if max_slot >= 0 && int(max_slot) + 1 <= len(entries) {
-		for slot in i32(0) ..= max_slot {
-			for entry, entry_index in entries {
-				if entry.slot != slot {
-					continue
-				}
-				token := int(entry.token_idx)
-				if entry.token_idx < 0 || token >= token_count {
-					continue
-				}
-				source := entry_index * dim
-				target := token * dim
-				for d in 0 ..< dim {
-					dst[target + d] += entry.weight * expert_outs[source + d]
-				}
-			}
-		}
-		return
-	}
-
-	for entry, entry_index in entries {
-		if entry.slot < 0 {
-			continue
-		}
-		token := int(entry.token_idx)
-		if entry.token_idx < 0 || token >= token_count {
-			continue
-		}
-		source := entry_index * dim
-		target := token * dim
-		for d in 0 ..< dim {
-			dst[target + d] += entry.weight * expert_outs[source + d]
-		}
-	}
 }
