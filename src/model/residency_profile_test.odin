@@ -387,14 +387,13 @@ residency_preload_fills_expected_slabs_from_synthetic_profile :: proc(t: ^testin
 	testing.expect_value(t, manager.total_slabs, 2)
 
 	scores := make([]f32, 8, context.temp_allocator)
-	scores[1] = 3 // layer 0, expert 1
-	scores[6] = 9 // layer 1, expert 2 (hotter, first slab)
-	scores[4] = 100 // layer 1, expert 0 — same layer, waits for round 2
+	scores[1] = 3
+	scores[6] = 9
+	scores[4] = 100
 
 	filled := residency_preload_into_manager(&manager, scores)
 	testing.expect_value(t, filled, 2)
 	testing.expect_value(t, manager.used_slabs, 2)
-	// Per-layer quota: one slab per layer, hottest expert of each layer.
 	testing.expect(t, residency_slab_for(&manager, 1, 0) >= 0, "layer1 expert0 must be preloaded")
 	testing.expect(t, residency_slab_for(&manager, 0, 1) >= 0, "layer0 expert1 must be preloaded")
 	testing.expect_value(t, residency_slab_for(&manager, 1, 2), -1)
@@ -402,7 +401,7 @@ residency_preload_fills_expected_slabs_from_synthetic_profile :: proc(t: ^testin
 }
 
 @(test)
-residency_preload_warms_every_round_until_the_pool_is_full :: proc(t: ^testing.T) {
+residency_preload_ranks_remaining_slabs_globally :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {
 		expert_slab_bytes = 1 << 20,
@@ -419,16 +418,107 @@ residency_preload_warms_every_round_until_the_pool_is_full :: proc(t: ^testing.T
 	filled := residency_preload_into_manager(&manager, scores)
 	testing.expect_value(t, filled, 5)
 	testing.expect_value(t, manager.used_slabs, 5)
-	testing.expect(t, residency_slab_for(&manager, 1, 3) >= 0, "layer1 expert3 takes round 1")
-	testing.expect(t, residency_slab_for(&manager, 0, 3) >= 0, "layer0 expert3 takes round 1")
-	testing.expect(t, residency_slab_for(&manager, 1, 2) >= 0, "layer1 expert2 takes round 2")
-	testing.expect(t, residency_slab_for(&manager, 0, 2) >= 0, "layer0 expert2 takes round 2")
-	testing.expect(t, residency_slab_for(&manager, 0, 1) >= 0, "layer0 takes the remainder")
-	testing.expect_value(t, residency_slab_for(&manager, 1, 1), -1)
+	testing.expect_value(t, manager.decode_layers[0].protected_slabs, 2)
+	testing.expect_value(t, manager.decode_layers[1].protected_slabs, 3)
+	testing.expect(t, residency_slab_for(&manager, 1, 1) >= 0)
+	testing.expect_value(t, residency_slab_for(&manager, 0, 1), -1)
 }
 
 @(test)
-residency_decode_adopts_prefill_slabs_within_layer_quota :: proc(t: ^testing.T) {
+residency_decode_global_floor_hysteresis_and_cooldown :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1024,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+17*1024,
+	}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 2, 12), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_cooldown_steps = 4
+	scores: [24]f32
+	for expert in 0 ..< 9 {
+		scores[expert] = 20
+	}
+	for expert in 0 ..< 8 {
+		scores[12+expert] = 40
+	}
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 17)
+	testing.expect_value(t, manager.decode_layers[0].protected_slabs, 9)
+	testing.expect_value(t, manager.decode_layers[1].protected_slabs, 8)
+
+	manager.access[20].hits = 23
+	testing.expect_value(t, residency_record_decode(&manager, 1, 8, 1, 1, 3, nil), Residency_Access.Miss)
+	testing.expect_value(t, residency_record_decode(&manager, 1, 8, 2, 1, 3, nil), Residency_Access.Promoted)
+	testing.expect_value(t, manager.decode_layers[0].protected_slabs, 8)
+	testing.expect_value(t, manager.decode_layers[1].protected_slabs, 9)
+	selected := []u32{0, 1, 2, 3, 4, 5, 6, 7, 8}
+	for expert in 0 ..< 9 {
+		if residency_slab_for(&manager, 0, expert) < 0 {
+			manager.access[expert].hits = 100
+			testing.expect_value(t, residency_record_decode(&manager, 0, expert, 5, 1, 3, selected), Residency_Access.Miss)
+			testing.expect_value(t, residency_record_decode(&manager, 0, expert, 6, 1, 3, selected), Residency_Access.Promoted)
+		}
+	}
+	testing.expect_value(t, manager.decode_layers[0].protected_slabs, 9)
+	testing.expect_value(t, manager.decode_layers[1].protected_slabs, 8)
+	testing.expect_value(t, manager.used_slabs, 17)
+}
+
+@(test)
+residency_verify_graph_learns_only_committed_unfrozen_routes :: proc(t: ^testing.T) {
+	weights: Qwen4_Weights
+	weights.cfg.expert_used_count = 1
+	batch: Qwen4_Vk_Hybrid_Batch
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights, batch = &batch}
+	layout := Residency_Layout {
+		expert_slab_bytes = 1024,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+1024,
+	}
+	manager := &executor.residency
+	if !testing.expect_value(t, residency_manager_init(manager, layout, 1, 3), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	residency_place_expert(manager, 0, 0, 0)
+	original_slabs := [3]i32{0, -1, -1}
+	readback: [14]u32
+	copy(readback[11:], []u32{0, 1, 2})
+	layers := [1]Qwen4_Vk_Verify_Layer{{cpu_ns_per_miss = 1000}}
+	graph := &batch.verify_graph
+	graph.tokens = 3
+	graph.layers = layers[:]
+	graph.readback_stride = len(readback)
+	graph.readback.mapped = raw_data(readback[:])
+	graph.residency.mapped = raw_data(original_slabs[:])
+	graph.account_epoch = 1
+	testing.expect_value(t, qwen4_vk_verify_graph_commit_residency(&executor, 1, 2), Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, manager.expert_hits, u64(1))
+	testing.expect_value(t, manager.expert_misses, u64(1))
+	testing.expect_value(t, manager.access[0].hits, u32(1))
+	testing.expect_value(t, manager.access[1].hits, u32(1))
+	testing.expect_value(t, manager.access[2].hits, u32(0))
+	testing.expect_value(t, executor.decode_tokens, u64(2))
+
+	executor.freeze_promotions = true
+	executor.decode_max_promotions_per_token = 1
+	manager.promote_min_hits = 1
+	layers[0].cpu_ns_per_miss = 2000
+	graph.account_epoch = 2
+	testing.expect_value(t, qwen4_vk_verify_graph_commit_residency(&executor, 2, 2), Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, manager.expert_hits, u64(2))
+	testing.expect_value(t, manager.expert_misses, u64(2))
+	testing.expect_value(t, manager.access[1].hits, u32(1))
+	testing.expect_value(t, manager.decode_layers[0].cpu_ns_per_miss, f64(1000))
+	testing.expect_value(t, manager.promotions, u64(0))
+	testing.expect_value(t, executor.pending_upload_count, 0)
+	testing.expect_value(t, residency_slab_for(manager, 0, 0), 0)
+	testing.expect_value(t, qwen4_vk_verify_graph_commit_residency(&executor, 2, 2), Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, executor.decode_tokens, u64(4))
+}
+
+@(test)
+residency_decode_adopts_prefill_slabs_within_layer_floor :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {
 		expert_slab_bytes = 1024,

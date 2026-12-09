@@ -2,6 +2,7 @@ package model
 
 import "core:mem"
 import "core:slice"
+import "core:time"
 import "vendor:vulkan"
 import tensor "../tensor"
 import vk "../vk"
@@ -26,6 +27,7 @@ Qwen4_Vk_Verify_Layer :: struct {
 	experts:        vk.Command_Resources,
 	route_cached:   bool,
 	experts_cached: bool,
+	cpu_ns_per_miss: f64,
 }
 
 @(private)
@@ -46,6 +48,7 @@ Qwen4_Vk_Verify_Graph :: struct {
 	tokens:          int,
 	snap_rec:        vulkan.Buffer,
 	snap_conv:       vulkan.Buffer,
+	account_epoch:   u64,
 }
 
 @(private)
@@ -327,6 +330,8 @@ qwen4_vk_verify_graph_cpu :: proc(
 	}
 	elements := tokens*cfg.embedding_length
 	bytes := elements*size_of(f32)
+	slots := &graph.layers[layer]
+	slots.cpu_ns_per_miss = 0
 	if count == 0 {
 		mem.zero(batch.ffn_read_b.mapped, bytes)
 		return .None
@@ -341,9 +346,17 @@ qwen4_vk_verify_graph_cpu :: proc(
 	mem.copy(raw_data(ffn), batch.ffn_read_b.mapped, bytes)
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	job := Qwen4_Vk_Hybrid_Batch_Cpu_Job{executor = executor, batch = batch, layer = layer, x = ffn, pool = pool}
+	measure_cost := !executor.freeze_promotions && executor.residency.total_slabs > 0
+	start: time.Tick
+	if measure_cost {
+		start = time.tick_now()
+	}
 	qwen4_vk_hybrid_batch_cpu_job(&job)
 	if !job.ok {
 		return .Unsupported_Weights
+	}
+	if measure_cost {
+		slots.cpu_ns_per_miss = f64(max(time.duration_nanoseconds(time.tick_since(start)), 0))/f64(count)
 	}
 	mem.copy(batch.ffn_read_b.mapped, raw_data(batch.cpu_partial), bytes)
 	qwen4_vk_hybrid_cpu_elapsed(executor, job.start, graph.layers[layer].experts.buffer, job.end)
@@ -356,22 +369,8 @@ qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, token
 	batch := executor.batch
 	graph := &batch.verify_graph
 	entries := tokens*executor.weights.cfg.expert_used_count
-	counts := batch.routes.expert_scratch.count
 	for layer in 0 ..< len(graph.layers) {
 		result := qwen4_vk_verify_graph_readback(graph, layer)
-		ids := result[2+3*entries:][:entries]
-		for &count in counts {
-			count = 0
-		}
-		for expert in ids {
-			counts[expert] += 1
-		}
-		for expert in ids {
-			if count := counts[expert]; count > 0 {
-				residency_prefill_lookup(&executor.residency, layer, int(expert), u32(count))
-				counts[expert] = 0
-			}
-		}
 		cpu_count := int(result[0])
 		gpu_count := entries-cpu_count
 		executor.counters.forwards += 1
@@ -383,6 +382,82 @@ qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, token
 			executor.counters.batched_blocks += 1
 		}
 	}
+}
+
+@(private)
+qwen4_vk_verify_graph_commit_residency :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, epoch: u64, accepted: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	batch := executor.batch
+	graph := &batch.verify_graph
+	if epoch == 0 || graph.account_epoch != epoch {
+		return .None
+	}
+	graph.account_epoch = 0
+	executor.decode_tokens += u64(accepted)
+	manager := &executor.residency
+	top_k := executor.weights.cfg.expert_used_count
+	ids_start := 2+3*graph.tokens*top_k
+	old_slabs := slice.from_ptr((^i32)(graph.residency.mapped), len(manager.slab_for_expert))
+	promotion_cap := min(manager.max_promotions_per_step, executor.decode_max_promotions_per_token)
+	queued_experts: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int
+	for slots, layer in graph.layers {
+		if sample := slots.cpu_ns_per_miss; !executor.freeze_promotions && sample > 0 {
+			estimate := &manager.decode_layers[layer].cpu_ns_per_miss
+			estimate^ = estimate^ > 0 ? estimate^+(sample-estimate^)/8 : sample
+		}
+	}
+	for token in 0 ..< accepted {
+		step := executor.decode_tokens-u64(accepted-token)
+		for offset in 0 ..< len(graph.layers) {
+			layer := int((step+u64(offset))%u64(len(graph.layers)))
+			result := qwen4_vk_verify_graph_readback(graph, layer)
+			experts := result[ids_start+token*top_k:][:top_k]
+			for expert in experts {
+				index := layer*manager.expert_count+int(expert)
+				if old_slabs[index] >= 0 {
+					manager.expert_hits += 1
+				} else {
+					manager.expert_misses += 1
+				}
+				if executor.freeze_promotions {
+					continue
+				}
+				residency_touch_decode(manager, layer, int(expert), step)
+				pending := executor.pending_upload_count
+				if pending == len(queued_experts) || slice.contains(queued_experts[:pending], index) {
+					continue
+				}
+				access := residency_admit_decode(manager, layer, int(expert), step, promotion_cap,
+					executor.promote_hysteresis_margin, experts)
+				if access == .Promoted {
+					slab := residency_slab_for(manager, layer, int(expert))
+					if qwen4_vk_hybrid_upload_promotion(executor, slab, true) {
+						queued_experts[pending] = index
+					}
+				}
+			}
+		}
+	}
+	if executor.pending_upload_count == 0 {
+		return .None
+	}
+	command, begin_err := vk.cmd_begin_reuse(&executor.ctx, &batch.submit)
+	uploaded := false
+	defer qwen4_vk_hybrid_finish_pending_uploads(executor, uploaded)
+	if begin_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, begin_err)
+	}
+	defer vk.cmd_abandon_reuse(&command)
+	qwen4_vk_hybrid_record_pending_uploads(executor, &command) or_return
+	if upload_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, &batch.submit); upload_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, upload_err)
+	}
+	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &batch.submit); wait_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+	}
+	uploaded = true
+	return .None
 }
 
 @(private)
@@ -464,5 +539,6 @@ qwen4_vk_verify_graph_run :: proc(
 	wait_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_verify_graph_wait(executor) or_return
 	qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
+	graph.account_epoch = snap != nil ? executor.verify_epoch : 0
 	return .None
 }

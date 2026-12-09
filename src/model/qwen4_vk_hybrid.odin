@@ -270,8 +270,8 @@ Qwen4_Vk_Hybrid_Error :: enum {
 // Q8_0 gate tables in VRAM when they fit and on the host otherwise. Quantization
 // can change the selected experts. `residency_profile`
 // and `profile_path` (both optional) warm-start the slabs: when the profile
-// is non-nil its persisted heat is seeded into the manager and a per-layer
-// quota of top experts is placed in slabs during init, before token 1.
+// is non-nil its persisted heat is seeded into the manager and experts are
+// placed by estimated miss savings, with a per-layer floor, before token 1.
 // On clean close the executor records its token count and saves the profile
 // profile is saved through the atomic writer only when it is dirty and disk
 // cache is not disabled (`TERNSHIFT_NO_DISK_CACHE=1`). The executor borrows
@@ -1139,7 +1139,7 @@ qwen4_vk_hybrid_init_quantized_router :: proc(
 }
 
 // qwen4_vk_hybrid_preload_from_profile places the profile's top experts in
-// free slabs (one per layer per round) and uploads each placed expert, so
+// free slabs by estimated miss savings and uploads each placed expert, so
 // token 1 already routes hot experts on the GPU. Placement only: routing
 // and arithmetic are unchanged, so outputs match the cold-start run up to
 // the existing CPU-vs-GPU tier rounding.
@@ -1150,52 +1150,21 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		return
 	}
 	manager := &executor.residency
-	attempted, alloc_err := make([]bool, manager.layer_count, executor.allocator)
-	if alloc_err != nil {
-		return
-	}
-	defer delete(attempted, executor.allocator)
 	slab_cap := min(manager.total_slabs, len(manager.slabs))
-	round_filled := 0
 	for manager.used_slabs < slab_cap {
-		best := -1
-		best_score: f32
-		for score, index in profile.scores {
-			layer := index/manager.expert_count
-			layer_state := &manager.decode_layers[layer]
-			occupied := layer_state.protected_slabs+layer_state.transient_slabs
-			if !attempted[layer] && manager.slab_for_expert[index] < 0 && score > best_score &&
-			   occupied < residency_decode_quota(manager, layer) {
-				best = index
-				best_score = score
-			}
-		}
+		best := residency_preload_candidate(manager, profile.scores)
 		if best < 0 {
-			if round_filled == 0 {
-				break
-			}
-			for &layer_attempted in attempted {
-				layer_attempted = false
-			}
-			round_filled = 0
-			continue
+			break
 		}
 		layer := best/manager.expert_count
 		expert := best%manager.expert_count
-		attempted[layer] = true
 		slab := manager.used_slabs
-		if qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab) == .None {
-			quota := residency_decode_quota(manager, layer)
-			protected_quota := quota-quota/4
-			provisional := manager.decode_layers[layer].protected_slabs >= protected_quota
-			residency_place_expert(manager, slab, layer, expert, u32(provisional))
-			stat := &manager.access[best]
-			stat.last_step = manager.step
-			stat.demoted = false
-			qwen4_vk_hybrid_finish_upload(executor, slab, true)
-			manager.warm_start = true
-			round_filled += 1
+		if qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab) != .None {
+			break
 		}
+		residency_place_expert(manager, slab, layer, expert)
+		qwen4_vk_hybrid_finish_upload(executor, slab, true)
+		manager.warm_start = true
 	}
 }
 

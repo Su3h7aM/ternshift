@@ -459,10 +459,8 @@ residency_profile_disk_cache_disabled :: proc() -> bool {
 	return found && value == "1"
 }
 
-// residency_preload_into_manager fills free slabs with the top-ranked experts
-// of `scores`, at most one per layer per round, until the slab pool is full or
-// no positive score remains. Each round resets the per-layer quota, so rounds
-// continue past the first `layer_count` slabs and the whole pool is warmed.
+// residency_preload_into_manager fills free slabs by estimated miss savings,
+// prioritizing layers below the decode floor.
 // Seeding alone only promotes an expert on its first routed access; preloading
 // places it in a slab before token 1 (the caller uploads each newly placed
 // expert). Returns the slabs filled. Invalid scores or a bad shape fill nothing.
@@ -482,49 +480,46 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 	if free <= 0 {
 		return 0
 	}
-	filled_layers := make([]bool, manager.layer_count, context.temp_allocator)
 	filled := 0
-	round_filled := 0
 	for filled < free {
-		best := -1
-		best_score: f32 = 0
-		for value, index in scores {
-			layer := index / manager.expert_count
-			if filled_layers[layer] || value <= best_score || manager.slab_for_expert[index] >= 0 ||
-			   manager.decode_layers[layer].protected_slabs >= residency_decode_quota(manager, layer) {
-				continue
-			}
-			best = index
-			best_score = value
-		}
+		best := residency_preload_candidate(manager, scores)
 		if best < 0 {
-			// The round placed every layer it could: start the next one so the
-			// next-hottest expert of every layer can fill the remaining slabs.
-			// A round that placed nothing means no positive score is left.
-			if round_filled == 0 {
-				break
-			}
-			for &layer_filled in filled_layers {
-				layer_filled = false
-			}
-			round_filled = 0
-			continue
+			break
 		}
-		layer := best / manager.expert_count
-		expert := best % manager.expert_count
-		slab_index := manager.used_slabs
-		residency_place_expert(manager, slab_index, layer, expert)
+		residency_place_expert(manager, manager.used_slabs, best/manager.expert_count, best%manager.expert_count)
 		stat := &manager.access[best]
-		if hits := profile_hits_from_f32(best_score); hits > stat.hits {
-			stat.hits = hits
-		}
+		stat.hits = max(stat.hits, profile_hits_from_f32(scores[best]))
 		stat.last_step = manager.step
 		stat.demoted = false
-		filled_layers[layer] = true
-		round_filled += 1
 		filled += 1
 	}
 	return filled
+}
+
+@(private)
+residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) -> int {
+	floor := residency_decode_floor(manager)
+	shared_space := residency_shared_space(manager, floor)
+	best := -1
+	best_value: f64
+	best_below_floor := false
+	for score, index in scores {
+		if score <= 0 || manager.slab_for_expert[index] >= 0 {
+			continue
+		}
+		layer := index / manager.expert_count
+		below_floor := manager.decode_layers[layer].protected_slabs < floor
+		if !below_floor && !shared_space {
+			continue
+		}
+		value := residency_decode_benefit(manager, layer, f64(score))
+		if (below_floor && !best_below_floor) || (below_floor == best_below_floor && value > best_value) {
+			best = index
+			best_value = value
+			best_below_floor = below_floor
+		}
+	}
+	return best
 }
 
 // residency_profile_dims_valid rejects empty and oversized tables.
