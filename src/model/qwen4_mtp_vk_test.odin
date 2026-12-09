@@ -638,11 +638,14 @@ qwen4_mtp_vk_ref_step_pos0 :: proc(
 
 	res := make([]f64, hidden)
 	defer delete(res)
+	h_normed := make([]f64, hidden)
+	defer delete(h_normed)
 	joined := make([]f64, 2*width)
 	defer delete(joined)
 	mtp_ref_rms_norm(joined[:width], e64, mtp_ref_f32(block.nextn_enorm), eps)
+	mtp_ref_rms_norm(h_normed, h64, mtp_ref_f32(block.nextn_hnorm), eps)
 	for stream in 0 ..< streams {
-		mtp_ref_rms_norm(joined[width:], h64[stream*width:][:width], mtp_ref_f32(block.nextn_hnorm)[stream*width:][:width], eps)
+		copy(joined[width:], h_normed[stream*width:][:width])
 		mtp_ref_gemv(res[stream*width:][:width], block.nextn_eh_proj.data, block.nextn_eh_proj.dtype, 0, width, 2*width, joined)
 	}
 

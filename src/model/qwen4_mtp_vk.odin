@@ -65,7 +65,7 @@ QWEN4_MTP_VK_ROWS_PER_LANE :: 4
 // written once, the first time a dispatch uses it, and reused by every later
 // step; the arena is never reset.
 @(private)
-QWEN4_MTP_VK_MAX_SETS :: 128
+QWEN4_MTP_VK_MAX_SETS :: 160
 
 @(private)
 QWEN4_MTP_VK_MAX_BINDINGS :: 16
@@ -94,7 +94,9 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	max_seq: int,
 	resident_experts := 0,
 ) -> (bytes: u64, err: Qwen4_Mtp_Vk_Error) {
-	FIXED_BYTES :: QWEN4_MTP_VK_STAGING_CHUNK_BYTES + u64(64 << 20)
+	// Dense blk.40 weights (~36 MiB) plus activation scratch (~12 MiB).
+	// The temporary 64 MiB upload staging buffer is destroyed before init returns.
+	FIXED_BYTES :: u64(48 << 20)
 	if cfg == nil || max_seq <= 0 || resident_experts < 0 {
 		return 0, .Invalid_Argument
 	}
@@ -167,6 +169,7 @@ Qwen4_Mtp_Vk_Result :: struct {
 	draft_token:   i32,
 	argmax_index:  int,
 	argmax_value:  f32,
+	draft_prob:    f32,
 }
 
 @(private)
@@ -197,6 +200,7 @@ Qwen4_Mtp_Vk_Dims :: struct {
 @(private)
 Qwen4_Mtp_Vk_Pipelines :: struct {
 	gemv_q5:   vk.Compute_Pipeline,
+	gemv_m_q5: vk.Compute_Pipeline,
 	gemv_q6:   vk.Compute_Pipeline,
 	gemv_bf16: vk.Compute_Pipeline,
 	gemv_q8:   vk.Compute_Pipeline,
@@ -570,6 +574,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		}
 		pipelines := [?]^vk.Compute_Pipeline{
 			&state.pipes.gemv_q5,
+			&state.pipes.gemv_m_q5,
 			&state.pipes.gemv_q6,
 			&state.pipes.gemv_bf16,
 			&state.pipes.gemv_q8,
@@ -724,6 +729,9 @@ qwen4_mtp_vk_run_step :: proc(
 	h_nextn_out: []f32,
 	reuse_hidden := false,
 	packed_embedding: []u8 = nil,
+	catchup_h: []f32 = nil,
+	catchup_tokens: []i32 = nil,
+	token_embd: Tensor_View = {},
 ) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
 	if state == nil || !state.ready {
 		return {}, .Invalid_Argument
@@ -735,7 +743,12 @@ qwen4_mtp_vk_run_step :: proc(
 	   (!reuse_hidden && len(h_trunk) != dims.hidden) {
 		return {}, .Invalid_Argument
 	}
-	if state.pos >= state.max_seq {
+	catchup_count := len(catchup_tokens)
+	if catchup_count > 0 && (state.gpu.active == 0 || reuse_hidden || catchup_count >= QWEN4_MTP_KV_BATCH_MAX ||
+	   len(catchup_h) < catchup_count*dims.hidden || token_embd.dtype != .IQ4_NL) {
+		return {}, .Invalid_Argument
+	}
+	if state.pos+catchup_count >= state.max_seq {
 		return {}, .Position_Overflow
 	}
 	if len(shortlist_ids) > state.shortlist_capacity {
@@ -761,7 +774,6 @@ qwen4_mtp_vk_run_step :: proc(
 	step_start := time.tick_now()
 	defer state.profile.total_ns += mtp_elapsed(step_start)
 	b := &state.bufs
-	pos := state.pos
 	width := dims.width
 	streams := dims.streams
 	hidden := dims.hidden
@@ -773,6 +785,29 @@ qwen4_mtp_vk_run_step :: proc(
 	if cmd_err != .None {
 		return {}, qwen4_mtp_vk_fail(state, cmd_err)
 	}
+	if catchup_count > 0 {
+		// Stage catch-up h_rows and packed embeddings in slots 1..catchup_count
+		// of gpu.raw_input (slot 0 stays reserved for draft step 0 below).
+		slot_stride := hidden + width
+		raw := mtp_host_f32(gpu.raw_input, (catchup_count+1)*slot_stride)
+		row_bytes := tensor.dtype_byte_size(.IQ4_NL, width)
+		for i in 0 ..< catchup_count {
+			base := (i+1)*slot_stride
+			copy(raw[base:][:hidden], catchup_h[i*hidden:][:hidden])
+			tok := int(catchup_tokens[i])
+			copy(mem.slice_to_bytes(raw[base+hidden:]), token_embd.data[tok*row_bytes:][:row_bytes])
+		}
+		for i in 0 ..< catchup_count {
+			base := u32((i+1)*slot_stride)
+			qwen4_mtp_vk_record_kv_one(
+				state, &cmd, state.pos+i,
+				mtp_whole(gpu.raw_input), base,
+				mtp_whole(gpu.raw_input), base+u32(hidden),
+				true,
+			)
+		}
+	}
+	pos := state.pos + catchup_count
 	if gpu_moe {
 		qwen4_mtp_gpu_record_input(state, &cmd, h_trunk, next_embedding, reuse_hidden, packed_embedding)
 	} else {
@@ -781,28 +816,22 @@ qwen4_mtp_vk_run_step :: proc(
 		for stream in 1 ..< streams {
 			copy(x[stream*2*width:][:width], x[:width])
 		}
+		sum_sq: f64
+		for value in h_trunk[:hidden] {
+			v := f64(value)
+			sum_sq += v * v
+		}
+		scale := f32(1.0 / math.sqrt_f64(sum_sq/f64(hidden) + f64(dims.eps)))
 		for stream in 0 ..< streams {
-			cpu.rms_norm(
-				x[stream*2*width+width:][:width],
-				h_trunk[stream*width:][:width],
-				state.hnorm_host[stream*width:][:width],
-				dims.eps,
-			)
+			dst := x[stream*2*width+width:][:width]
+			src := h_trunk[stream*width:][:width]
+			norm_w := state.hnorm_host[stream*width:][:width]
+			for index in 0 ..< width {
+				dst[index] = src[index] * scale * norm_w[index]
+			}
 		}
 	}
-	for stream in 0 ..< streams {
-		mtp_gemv(
-			state,
-			&cmd,
-			.Q5_K,
-			mtp_whole(b.eh_proj),
-			mtp_part(b.x_in, u64(stream*2*width*size_of(f32)), u64(2*width*size_of(f32))),
-			mtp_whole(b.res),
-			width,
-			2*width,
-			stream*width,
-		)
-	}
+	mtp_gemv_m_q5(state, &cmd, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
 	mtp_barrier(&cmd)
 	mtp_hc_premix(state, &cmd, b.norm_hc_attn, b.norm_hc_attn_u, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(&cmd)
@@ -940,9 +969,12 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_argmax_dispatch(state, &cmd, logit_count)
 	if gpu_moe {
 		mtp_barrier(&cmd)
-		groups := u32(qwen4_mtp_vk_argmax_groups(logit_count))
-		binds := [2]Qwen4_Mtp_Vk_Bind{mtp_whole(b.argmax_partials), mtp_whole(gpu.winner)}
-		mtp_dispatch(state, &cmd, &gpu.finish_pipe, binds[:], &groups, size_of(groups), 1, 1)
+		finish := Qwen4_Mtp_Gpu_Finish_Params{
+			groups = u32(qwen4_mtp_vk_argmax_groups(logit_count)),
+			logit_count = u32(logit_count),
+		}
+		binds := [3]Qwen4_Mtp_Vk_Bind{mtp_whole(b.argmax_partials), mtp_whole(gpu.winner), mtp_whole(b.logits)}
+		mtp_dispatch(state, &cmd, &gpu.finish_pipe, binds[:], &finish, size_of(finish), 1, 1)
 	}
 	vk.cmd_barrier_host_read(&cmd)
 	if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
@@ -951,10 +983,12 @@ qwen4_mtp_vk_run_step :: proc(
 
 	argmax_index: int
 	argmax_value: f32
+	draft_prob: f32 = 1.0
 	if gpu_moe {
-		winner := mtp_host_u32(gpu.winner, 2)
+		winner := mtp_host_u32(gpu.winner, 4)
 		argmax_index = int(winner[1])
 		argmax_value = qwen4_mtp_vk_ordered_key_to_f32(winner[0])
+		draft_prob = transmute(f32)winner[2]
 	} else {
 		argmax_index, argmax_value = qwen4_mtp_vk_argmax_result(state, logit_count)
 	}
@@ -966,6 +1000,7 @@ qwen4_mtp_vk_run_step :: proc(
 		draft_token  = draft_token,
 		argmax_index = argmax_index,
 		argmax_value = argmax_value,
+		draft_prob   = draft_prob,
 	}
 	if logits_out != nil {
 		copy(logits_out, mtp_host_f32(b.logits, logit_count))
@@ -975,7 +1010,7 @@ qwen4_mtp_vk_run_step :: proc(
 		copy(h_nextn_out, mtp_host_f32(b.res, hidden))
 		result.h_nextn = h_nextn_out
 	}
-	state.pos += 1
+	state.pos = pos + 1
 	state.profile.drafts += 1
 	return result, .None
 }
@@ -1242,6 +1277,7 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
 	names := [?]string{
 		"gemv_q5_k.spv",
+		"lfm3_gemv_m_q5_k.spv",
 		"gemv_q6_k.spv",
 		"gemv_bf16.spv",
 		"qwen4_hc.spv",
@@ -1258,9 +1294,10 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"qwen4_moe_batched_down.spv",
 		"qwen4_mtp_argmax_finish.spv",
 	}
-	bindings := [len(names)]int{3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3, 5, 6, 4, 2}
+	bindings := [len(names)]int{3, 3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3, 5, 6, 4, 3}
 	push := [len(names)]u32{
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_HC_Params),
@@ -1275,10 +1312,11 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		size_of(Qwen4_Mtp_Gpu_Input_Params),
 		size_of(Qwen4_Mtp_Gpu_Route_Params),
 		size_of(Qwen4_Vk_Hybrid_Batched_Down_Params),
-		size_of(u32),
+		size_of(Qwen4_Mtp_Gpu_Finish_Params),
 	}
 	pipes := [len(names)]^vk.Compute_Pipeline{
 		&state.pipes.gemv_q5,
+		&state.pipes.gemv_m_q5,
 		&state.pipes.gemv_q6,
 		&state.pipes.gemv_bf16,
 		&state.pipes.hc,
@@ -1909,6 +1947,202 @@ mtp_gemv :: proc(
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &params, size_of(params)) {
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
+}
+
+@(private)
+mtp_gemv_m_q5 :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	weight, activation, output: Qwen4_Mtp_Vk_Bind,
+	n, k, m: int,
+) {
+	if state.err != .None {
+		return
+	}
+	base, rows_per_group, ok := mtp_gemv_plan(256, n, k, 0)
+	if !ok || m <= 0 || m > 5 {
+		state.err = .Invalid_Argument
+		return
+	}
+	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.ctx.caps.max_compute_workgroup_count)
+	if plan_err != .None {
+		state.err = .Invalid_Argument
+		return
+	}
+	params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
+		n                  = base.n,
+		k                  = base.k,
+		output_offset      = 0,
+		lanes_per_row_log2 = base.lanes_per_row_log2,
+		m                  = u32(m),
+		x_offset           = 0,
+	}
+	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
+	if mtp_bind_pipeline(state, cmd, &state.pipes.gemv_m_q5, binds[:], &params, size_of(params)) {
+		vk.cmd_dispatch_gemv(cmd, plan)
+	}
+}
+
+// qwen4_mtp_vk_record_kv_one records only the KV and indexer cache write for
+// one exact target (h_trunk, next_token) pair at absolute position `pos`.
+@(private)
+qwen4_mtp_vk_record_kv_one :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	pos: int,
+	hidden_bind: Qwen4_Mtp_Vk_Bind,
+	hidden_offset: u32,
+	embed_bind: Qwen4_Mtp_Vk_Bind,
+	embed_offset: u32,
+	packed_embedding: bool,
+) {
+	gpu := &state.gpu
+	b := &state.bufs
+	dims := state.dims
+	width := dims.width
+	streams := dims.streams
+	low_rank := dims.low_rank
+	in_params := Qwen4_Mtp_Gpu_Input_Params{
+		width            = u32(width),
+		streams          = u32(streams),
+		eps              = dims.eps,
+		packed_embedding = u32(packed_embedding),
+		hidden_offset    = hidden_offset,
+		embed_offset     = embed_offset,
+	}
+	in_binds := [5]Qwen4_Mtp_Vk_Bind{
+		hidden_bind,
+		embed_bind,
+		mtp_whole(gpu.hidden_norm),
+		mtp_whole(gpu.embed_norm),
+		mtp_whole(b.x_in),
+	}
+	mtp_barrier(cmd)
+	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, 1)
+	mtp_barrier(cmd)
+	mtp_gemv_m_q5(state, cmd, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
+	mtp_barrier(cmd)
+	mtp_hc_premix(state, cmd, b.norm_hc_attn, b.norm_hc_attn_u, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
+	mtp_barrier(cmd)
+	mtp_gemv(state, cmd, .Q5_K, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
+	mtp_gemv(state, cmd, .Q5_K, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
+	mtp_gemv(state, cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
+	mtp_barrier(cmd)
+	qsa := qwen4_mtp_vk_qsa_params(state, pos)
+	mtp_qsa_dispatch(state, cmd, &qsa, 0, u32(dims.n_heads+dims.n_kv), 1)
+	mtp_barrier(cmd)
+	mtp_qsa_dispatch(state, cmd, &qsa, 1, u32(dims.idx_heads+1), 1)
+	mtp_barrier(cmd)
+}
+
+// qwen4_mtp_vk_prefill_kv_gpu populates MTP KV and indexer cells
+// `start_pos ..< start_pos + len(next_tokens)` directly from device-resident
+// trunk hidden rows `h_buf[h_row_base ..]` without running MoE or the LM head.
+@(private)
+qwen4_mtp_vk_prefill_kv_gpu :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	h_buf: ^vk.Buffer,
+	h_row_base: int,
+	next_tokens: []i32,
+	token_embd: Tensor_View,
+	start_pos: int,
+) -> Qwen4_Mtp_Vk_Error {
+	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
+		return .None
+	}
+	if h_buf == nil || token_embd.dtype != .IQ4_NL || start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
+		return .Invalid_Argument
+	}
+	dims := state.dims
+	gpu := &state.gpu
+	row_bytes := tensor.dtype_byte_size(.IQ4_NL, dims.width)
+	embed_stride := dims.width
+	state.err = .None
+	for offset := 0; offset < len(next_tokens); offset += QWEN4_MTP_KV_BATCH_MAX {
+		chunk := min(QWEN4_MTP_KV_BATCH_MAX, len(next_tokens)-offset)
+		raw := mtp_host_f32(gpu.raw_input, chunk*embed_stride)
+		for i in 0 ..< chunk {
+			tok := int(next_tokens[offset+i])
+			copy(mem.slice_to_bytes(raw[i*embed_stride:]), token_embd.data[tok*row_bytes:][:row_bytes])
+		}
+		cmd, cmd_err := vk.cmd_begin(&state.ctx)
+		if cmd_err != .None {
+			return qwen4_mtp_vk_fail(state, cmd_err)
+		}
+		for i in 0 ..< chunk {
+			qwen4_mtp_vk_record_kv_one(
+				state, &cmd, start_pos+offset+i,
+				mtp_whole(h_buf^), u32((h_row_base+offset+i)*dims.hidden),
+				mtp_whole(gpu.raw_input), u32(i*embed_stride),
+				true,
+			)
+		}
+		if state.err != .None {
+			vk.cmd_cancel(&cmd)
+			return state.err
+		}
+		if submit_err := vk.cmd_end_and_submit(&cmd); submit_err != .None {
+			return qwen4_mtp_vk_fail(state, submit_err)
+		}
+	}
+	state.pos = start_pos + len(next_tokens)
+	return .None
+}
+
+// qwen4_mtp_vk_append_kv_host populates MTP KV and indexer cells from host
+// trunk hidden rows `h_rows` paired with `next_tokens` at `start_pos`.
+@(private)
+qwen4_mtp_vk_append_kv_host :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	h_rows: []f32,
+	next_tokens: []i32,
+	token_embd: Tensor_View,
+	start_pos: int,
+) -> Qwen4_Mtp_Vk_Error {
+	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
+		return .None
+	}
+	dims := state.dims
+	if len(h_rows) < len(next_tokens)*dims.hidden || token_embd.dtype != .IQ4_NL ||
+	   start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
+		return .Invalid_Argument
+	}
+	gpu := &state.gpu
+	row_bytes := tensor.dtype_byte_size(.IQ4_NL, dims.width)
+	slot_stride := dims.hidden + dims.width
+	state.err = .None
+	for offset := 0; offset < len(next_tokens); offset += QWEN4_MTP_KV_BATCH_MAX {
+		chunk := min(QWEN4_MTP_KV_BATCH_MAX, len(next_tokens)-offset)
+		raw := mtp_host_f32(gpu.raw_input, chunk*slot_stride)
+		for i in 0 ..< chunk {
+			base := i*slot_stride
+			copy(raw[base:][:dims.hidden], h_rows[(offset+i)*dims.hidden:][:dims.hidden])
+			tok := int(next_tokens[offset+i])
+			copy(mem.slice_to_bytes(raw[base+dims.hidden:]), token_embd.data[tok*row_bytes:][:row_bytes])
+		}
+		cmd, cmd_err := vk.cmd_begin(&state.ctx)
+		if cmd_err != .None {
+			return qwen4_mtp_vk_fail(state, cmd_err)
+		}
+		for i in 0 ..< chunk {
+			base := u32(i*slot_stride)
+			qwen4_mtp_vk_record_kv_one(
+				state, &cmd, start_pos+offset+i,
+				mtp_whole(gpu.raw_input), base,
+				mtp_whole(gpu.raw_input), base+u32(dims.hidden),
+				true,
+			)
+		}
+		if state.err != .None {
+			vk.cmd_cancel(&cmd)
+			return state.err
+		}
+		if submit_err := vk.cmd_end_and_submit(&cmd); submit_err != .None {
+			return qwen4_mtp_vk_fail(state, submit_err)
+		}
+	}
+	state.pos = start_pos + len(next_tokens)
+	return .None
 }
 
 @(private)

@@ -3130,7 +3130,6 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		qwen4_vk_hybrid_batch_cpu_job(&cpu_job)
 	}
 	if cpu_entries > 0 && mode == .Verify {
-		cpu_job.route_partials = batch.verify_cpu_partials
 		qwen4_vk_hybrid_batch_cpu_job(&cpu_job)
 		if !cpu_job.ok {
 			if wait_err := qwen4_vk_hybrid_batch_wait_pending(executor); wait_err != .None {
@@ -3650,6 +3649,12 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}
+	if executor.mtp_prefill != nil && start_pos > 0 && len(tokens) > 0 {
+		hidden := weights.cfg.hc_count * weights.cfg.embedding_length
+		_ = qwen4_mtp_vk_append_kv_host(
+			executor.mtp_prefill, state.res_hc[:hidden], tokens[:1], weights.token_embd, start_pos-1,
+		)
+	}
 	for offset := 0; offset < len(tokens); {
 		batch := executor.batch
 		count := qwen4_vk_hybrid_prefill_rows(
@@ -3685,6 +3690,15 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			compute_logits && last, .Prefill, all_logits = chunk_logits,
 		); chunk_err != .None {
 			return nil, chunk_err
+		}
+		if executor.mtp_prefill != nil {
+			pair_count := min(count, len(tokens)-offset-1)
+			if pair_count > 0 {
+				_ = qwen4_mtp_vk_prefill_kv_gpu(
+					executor.mtp_prefill, &batch.res_b, 0,
+					tokens[offset+1:offset+1+pair_count], weights.token_embd, start_pos+offset,
+				)
+			}
 		}
 		offset += count
 		if batch.submit.timing != nil {

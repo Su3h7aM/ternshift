@@ -868,6 +868,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	cpu_down:          []f32,
 	// The fast CPU MoE tier: one pre-allocated workspace whose workers stream
 	// the missed experts in a single dispatch, and the per-slot refs it consumes.
+	mtp_prefill:       ^Qwen4_Mtp_Vk_State,
 	moe_cpu:           Qwen4_Moe_Cpu_Scratch,
 	cpu_refs:          []Qwen4_Moe_Cpu_Expert_Ref,
 	shared_gate_host:  [1]f32,

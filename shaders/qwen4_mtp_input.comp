@@ -10,8 +10,11 @@ layout(std430, binding = 4) writeonly buffer Fusion_Input { float values[]; } fu
 
 layout(push_constant) uniform Params {
 	uint width;
+	uint streams;
 	float eps;
 	uint packed_embedding;
+	uint hidden_offset;
+	uint embed_offset;
 } params;
 
 shared vec2 squares[64];
@@ -20,12 +23,12 @@ const int iq4_values[16] = int[16](
 	1, 13, 25, 38, 53, 69, 89, 113);
 
 uint load_u8(uint index) {
-	return (embedding.words[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu;
+	return (embedding.words[params.embed_offset + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu;
 }
 
 float embed_at(uint index) {
 	if (params.packed_embedding == 0u) {
-		return uintBitsToFloat(embedding.words[index]);
+		return uintBitsToFloat(embedding.words[params.embed_offset + index]);
 	}
 	uint block = (index >> 5u) * 18u;
 	uint lane = index & 31u;
@@ -37,13 +40,18 @@ float embed_at(uint index) {
 
 void main() {
 	uint lane = gl_LocalInvocationID.x;
-	uint hidden_base = gl_WorkGroupID.x * params.width;
-	vec2 sum = vec2(0.0);
+	uint hidden_len = params.streams * params.width;
+	float sum_e = 0.0;
 	for (uint index = lane; index < params.width; index += 64u) {
-		vec2 value = vec2(embed_at(index), hidden.values[hidden_base + index]);
-		sum = fma(value, value, sum);
+		float e = embed_at(index);
+		sum_e = fma(e, e, sum_e);
 	}
-	squares[lane] = sum;
+	float sum_h = 0.0;
+	for (uint index = lane; index < hidden_len; index += 64u) {
+		float h = hidden.values[params.hidden_offset + index];
+		sum_h = fma(h, h, sum_h);
+	}
+	squares[lane] = vec2(sum_e, sum_h);
 	barrier();
 	for (uint stride = 32u; stride != 0u; stride >>= 1u) {
 		if (lane < stride) {
@@ -51,11 +59,16 @@ void main() {
 		}
 		barrier();
 	}
-	vec2 scale = inversesqrt(squares[0] / float(params.width) + params.eps);
+	float scale_e = inversesqrt(squares[0].x / float(params.width) + params.eps);
+	float scale_h = inversesqrt(squares[0].y / float(hidden_len) + params.eps);
 	for (uint index = lane; index < params.width; index += 64u) {
-		fusion_input.values[2u * hidden_base + index] =
-			embed_at(index) * scale.x * embed_norm.values[index];
-		fusion_input.values[2u * hidden_base + params.width + index] =
-			hidden.values[hidden_base + index] * scale.y * hidden_norm.values[hidden_base + index];
+		float normed_e = embed_at(index) * scale_e * embed_norm.values[index];
+		for (uint stream = 0u; stream < params.streams; ++stream) {
+			uint h_idx = stream * params.width + index;
+			uint dst_base = stream * 2u * params.width;
+			fusion_input.values[dst_base + index] = normed_e;
+			fusion_input.values[dst_base + params.width + index] =
+				hidden.values[params.hidden_offset + h_idx] * scale_h * hidden_norm.values[h_idx];
+		}
 	}
 }
