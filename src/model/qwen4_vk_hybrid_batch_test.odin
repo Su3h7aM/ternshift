@@ -986,7 +986,7 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 			}
 			fmt.printf("[qwen4-batch] %s baseline cosine=%.9f argmax=%d floor=%.3f\n", fixture.name, check.cosine, check.argmax, floor)
 			testing.expectf(t, check.cosine > floor, "%s baseline cosine %.9f below %.3f", fixture.name, check.cosine, floor)
-			testing.expectf(t, check.argmax == 271, "%s argmax %d is not 271", fixture.name, check.argmax)
+			testing.expectf(t, check.argmax == check.want_argmax, "%s argmax %d does not match the reference %d", fixture.name, check.argmax, check.want_argmax)
 			delete(reference)
 		}
 		testing.expect_value(t, vs_seq.argmax, vs_seq.want_argmax)
