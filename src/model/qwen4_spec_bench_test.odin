@@ -154,12 +154,14 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			return
 		}
 	}
+	profile_verify := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY", context.temp_allocator) == "1"
 	options := Qwen4_Vk_Hybrid_Options {
 		max_seq = max_seq,
 		vram_total_bytes = budget.vram_budget_bytes,
 		reserved_vram_bytes = reserve,
 		cpu_threads = max(1, budget.threads),
 		low_priority = budget.gpu.low_priority,
+		profile = profile_verify,
 		on_submit_timeout = timeout,
 	}
 	init_err := qwen4_vk_hybrid_init(&executor, &weights, options)
@@ -256,6 +258,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			defer delete(prompt_hidden)
 			reference, got: [DECODE]i32
 			token := seed
+			executor.profile = {}
+			executor.counters = {}
 			plain_start := time.now()
 			for &next, index in reference {
 				decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
@@ -271,6 +275,21 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			reference_hash := hash.fnv64a(transmute([]u8)reference[:])
 			fmt.printf("[qwen4-spec] %s %d %s %.2f tok/s hash %016x\n", prompt_case.name, context_size,
 				"plain" if plain_only else "plain-matched-budget", rate, reference_hash)
+			if profile_verify {
+				p := executor.profile
+				c := executor.counters
+				total_exp := c.gpu_experts + c.cpu_experts
+				hit_pct := 100.0 * f64(c.gpu_experts) / f64(max(u64(1), total_exp))
+				toks := f64(DECODE)
+				fmt.printf(
+					"[qwen4-spec-prof] %s plain toks=%d trunk=%.2fms route=%.2fms cpu_exp=%.2fms gpu_exp=%.2fms wait=%.2fms combine=%.2fms gpu_hits=%d cpu_misses=%d hit=%.1f%%\n",
+					prompt_case.name, DECODE,
+					f64(p.trunk_ns)/1e6/toks, f64(p.route_ns)/1e6/toks,
+					f64(p.cpu_experts_ns)/1e6/toks, f64(p.gpu_experts_ns)/1e6/toks,
+					f64(p.wait_ns)/1e6/toks, f64(p.combine_ns)/1e6/toks,
+					c.gpu_experts, c.cpu_experts, hit_pct,
+				)
+			}
 			if plain_only {
 				continue
 			}
@@ -290,6 +309,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				spec.shortlist_dirty = true
 				spec.gate.enabled = config.gate
 				qwen4_mtp_vk_profile_reset(&spec.mtp)
+				executor.profile = {}
+				executor.counters = {}
 				if restore_err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prompt_snapshot); !testing.expect_value(t, restore_err, Qwen4_Vk_Hybrid_Error.None) {
 					return
 				}
@@ -308,15 +329,31 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					config.label, spec.mtp.profile.fences, spec.mtp.profile.routed_ns, stats.mtp_drafted) {
 					return
 				}
+				rounds := f64(max(1, stats.mtp_steps+stats.ngram_steps))
 				fmt.printf(
 					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step\n",
 					prompt_case.name, context_size, config.label, spec_rate, spec_rate/rate,
 					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.mtp_accepted_at, stats.mtp_proposed_at, stats.paused_steps,
 					f64(stats.draft_ns)/1e6/f64(max(1, stats.mtp_drafted)), spec.mtp.profile.fences,
-					f64(stats.verify_ns)/1e6/f64(max(1, stats.mtp_steps+stats.ngram_steps)),
-					f64(stats.rollback_ns)/1e6/f64(max(1, stats.mtp_steps+stats.ngram_steps)),
+					f64(stats.verify_ns)/1e6/rounds,
+					f64(stats.rollback_ns)/1e6/rounds,
 					f64(count)*1000/spec_rate/f64(max(1, stats.core.steps)),
 				)
+				if profile_verify {
+					p := executor.profile
+					c := executor.counters
+					total_exp := c.gpu_experts + c.cpu_experts
+					hit_pct := 100.0 * f64(c.gpu_experts) / f64(max(u64(1), total_exp))
+					fmt.printf(
+						"[qwen4-spec-prof] %s %s rounds=%d trunk=%.2fms route=%.2fms cpu_exp=%.2fms gpu_exp=%.2fms wait=%.2fms combine=%.2fms gpu_hits=%d cpu_misses=%d hit=%.1f%% dispatches/rd=%.1f\n",
+						prompt_case.name, config.label, stats.mtp_steps+stats.ngram_steps,
+						f64(p.trunk_ns)/1e6/rounds, f64(p.route_ns)/1e6/rounds,
+						f64(p.cpu_experts_ns)/1e6/rounds, f64(p.gpu_experts_ns)/1e6/rounds,
+						f64(p.wait_ns)/1e6/rounds, f64(p.combine_ns)/1e6/rounds,
+						c.gpu_experts, c.cpu_experts, hit_pct,
+						f64(c.expert_dispatches)/rounds,
+					)
+				}
 			}
 		}
 	}
