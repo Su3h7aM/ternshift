@@ -243,15 +243,23 @@ def case_run(case, directory, gpu, args):
                for part in case.command]
     result = {"case": case.name, "kind": case.kind, "command": command}
     result["cache_before"] = cache_state(case.model, evict=case.cache_policy == "cold")
-    result["cpu_idle_before_percent"], result["gpu_busy_before_samples"] = idle_sample(gpu)
+    idle_windows = []
+    for _ in range(10):
+        idle, samples = idle_sample(gpu)
+        busy = [sample for sample in samples if sample is not None]
+        median_busy = statistics.median(busy) if busy else None
+        idle_windows.append({"cpu_idle_percent": idle, "gpu_busy_percent": samples, "gpu_busy_median": median_busy})
+        if idle >= args.min_idle and (median_busy or 0) <= 10:
+            break
+    result["idle_windows"] = idle_windows
+    result["cpu_idle_before_percent"] = idle
+    result["gpu_busy_before_median"] = median_busy
     result["desktop"] = output("ps", "-eo", "comm,pcpu,rss", "--sort=-pcpu").splitlines()[:24]
     before = gpu.sample()
     result["system_before"] = before
-    busy = [sample for sample in result["gpu_busy_before_samples"] if sample is not None]
-    result["gpu_busy_before_median"] = statistics.median(busy) if busy else None
-    if result["cpu_idle_before_percent"] < args.min_idle or (result["gpu_busy_before_median"] or 0) > 10:
+    if idle < args.min_idle or (median_busy or 0) > 10:
         result["stop"] = (f"background load before {case.name}: CPU idle "
-                          f"{result['cpu_idle_before_percent']:.1f}%, median GPU busy {result['gpu_busy_before_median']}%")
+                          f"{idle:.1f}%, median GPU busy {median_busy}%")
         prefix.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
         raise StopBattery(result["stop"])
     print(case.name, flush=True)
