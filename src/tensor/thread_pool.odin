@@ -175,10 +175,19 @@ thread_pool_init :: proc(
 // A dispatch that another caller started is waited out first, so no helper is
 // ever in the middle of a body when the exit request is published.
 thread_pool_destroy :: proc(pool: ^Thread_Pool) {
-	if pool == nil || pool.num_threads == 0 {
+	if pool == nil {
 		return
 	}
 	sync.lock(&pool.dispatch)
+	if pool.num_threads == 0 {
+		sync.unlock(&pool.dispatch)
+		return
+	}
+	// Frees must use the allocator the pool was created with, not the caller's.
+	previous_allocator := context.allocator
+	context.allocator = pool.allocator
+	defer context.allocator = previous_allocator
+
 	state := sync.atomic_load_explicit(&pool.state, .Acquire)
 	if state & POOL_SHUTDOWN == 0 {
 		sync.atomic_store_explicit(&pool.state, state | POOL_SHUTDOWN, .Release)
@@ -223,11 +232,13 @@ parallel_for :: proc(
 	if body == nil || total_items <= 0 {
 		return
 	}
-	if pool == nil || pool.num_threads <= 1 || pool.spawned == 0 {
+	if pool == nil {
 		body(0, total_items, 0, user_data)
 		return
 	}
 
+	// Lifecycle fields (`num_threads`, `spawned`) are only read under the
+	// dispatch lock, which destroy holds while it tears them down.
 	// A body that dispatches on its own pool, or another host thread using the
 	// same pool, must not wait here: the helpers are already busy with work
 	// that owes completions this call would consume. Running inline keeps both
@@ -260,7 +271,11 @@ parallel_for :: proc(
 		seq = 1
 	}
 
+	// The completion count is armed before the job becomes visible: a helper that
+	// reads the new job (even without having seen the state change) must find
+	// credits to consume, or its decrement would underflow the counter.
 	sync.lock(&pool.job_mutex)
+	sync.atomic_store_explicit(&pool.pending, u32(chunks - 1), .Release)
 	pool.job = Pool_Job {
 		seq       = seq,
 		total     = total_items,
@@ -272,7 +287,6 @@ parallel_for :: proc(
 
 	// Chunks 1 ..< chunks belong to the helpers with those indexes; each owes
 	// exactly one completion. `chunks - 1 <= spawned`, so every owner exists.
-	sync.atomic_store_explicit(&pool.pending, u32(chunks - 1), .Release)
 	// Publish. The store changes the word helpers compare against and the wake
 	// releases those already asleep on it; `chunks - 1 >= 1` guarantees that at
 	// least one helper must run, so this cannot wake an empty job.
