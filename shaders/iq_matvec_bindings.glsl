@@ -8,7 +8,11 @@
 #endif
 #extension GL_EXT_control_flow_attributes : enable
 
+#ifdef IQ_PREFILL_TILED
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
 #if defined(TERNSHIFT_PORTABLE) && !defined(IQ_PREFILL_GEMM)
 #include "workgroup_subgroups.glsl"
 #endif
@@ -102,9 +106,15 @@ vec4 unpack_u8x4(uint word) {
 		float(word >> 24u));
 }
 
+#ifdef IQ_PREFILL_TILED
+void unpack_signed8(uint g0, uint g1, uint signs, out vec4 v0, out vec4 v1) {
+	v0 = unpack_u8x4(g0);
+	v1 = unpack_u8x4(g1);
+#else
 float dot_signed8(uint g0, uint g1, uint signs, vec4 x0, vec4 x1) {
 	vec4 v0 = unpack_u8x4(g0);
 	vec4 v1 = unpack_u8x4(g1);
+#endif
 	v0.x = ((signs & 1u) != 0u) ? -v0.x : v0.x;
 	v0.y = ((signs & 2u) != 0u) ? -v0.y : v0.y;
 	v0.z = ((signs & 4u) != 0u) ? -v0.z : v0.z;
@@ -113,7 +123,9 @@ float dot_signed8(uint g0, uint g1, uint signs, vec4 x0, vec4 x1) {
 	v1.y = ((signs & 32u) != 0u) ? -v1.y : v1.y;
 	v1.z = ((signs & 64u) != 0u) ? -v1.z : v1.z;
 	v1.w = ((signs & 128u) != 0u) ? -v1.w : v1.w;
+#ifndef IQ_PREFILL_TILED
 	return dot(v0, x0) + dot(v1, x1);
+#endif
 }
 
 uint ksigns_from_7bit(uint s7) {

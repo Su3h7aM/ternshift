@@ -412,11 +412,11 @@ qwen4_vk_hybrid_batch_ceil :: proc(value, unit: int) -> int {
 @(private)
 qwen4_vk_hybrid_batch_gemm_capable :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, cols: int) -> bool {
 	switch kernel {
-	case .F32, .IQ2_XXS, .IQ2_XS, .IQ3_XXS, .IQ1_M:
+	case .F32:
 		return false
 	case .BF16, .Q8_0:
 		return cols > 0 && cols%32 == 0
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_S, .IQ3_S:
+	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 		return cols > 0 && cols%256 == 0
 	}
 	return false
@@ -617,11 +617,20 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 			return err
 		}
 	}
-	iq_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string}{
-		{.IQ2_S, "qwen4_gemm_iq2_s.spv"},
-		{.IQ3_S, "qwen4_gemm_iq3_s.spv"},
+	iq_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
+		{.IQ2_S, "qwen4_gemm_iq2_s.spv", 0},
+		{.IQ3_S, "qwen4_gemm_iq3_s.spv", 0},
+		{.IQ2_XXS, "qwen4_gemm_iq2_xxs.spv", 512},
+		{.IQ2_XS, "qwen4_gemm_iq2_xs.spv", 1024},
+		{.IQ3_XXS, "qwen4_gemm_iq3_xxs.spv", 256},
+		{.IQ1_M, "qwen4_gemm_iq1_m.spv", 1024},
 	}
 	for entry in iq_entries {
+		if entry.tiled_grid_words != 0 &&
+		   (!qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words) ||
+		    !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel)) {
+			continue
+		}
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
 		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
@@ -657,6 +666,14 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	}
 	qwen4_vk_hybrid_batch_load_gemv_m_pipelines(executor, batch)
 	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_iq_tiled_supported :: proc(caps: ^vk.Device_Caps, grid_words: u32) -> bool {
+	tile_bytes := (128 + 64) * 17 * size_of([2]f32)
+	return caps.max_compute_workgroup_invocations >= 256 &&
+	       caps.max_compute_workgroup_size[0] >= 256 &&
+	       caps.max_compute_shared_memory_size >= u32(tile_bytes) + grid_words * size_of(u32)
 }
 
 @(private)
@@ -1683,13 +1700,13 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	switch kernel {
-	case .BF16, .Q8_0, .IQ4_XS, .IQ2_S, .IQ3_S:
+	case .BF16, .Q8_0, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	case .Q4_K, .Q5_K, .Q6_K:
 		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params16{n = u32(rows), k = u32(cols), n_tokens = u32(tokens)}
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	case .F32, .IQ2_XXS, .IQ2_XS, .IQ3_XXS, .IQ1_M:
+	case .F32:
 		return .Unsupported_Weights
 	}
 	if qwen4_vk_hybrid_batch_iq_gemm_kernel(kernel) {

@@ -132,22 +132,34 @@ const uint IQ_GRID[1024] = uint[1024](
 
 shared uint iq_grid[1024];
 
+#ifdef IQ_PREFILL_TILED
+void unpack_iq1m_8(uint g16, float delta, out vec4 v0, out vec4 v1) {
+	int g = int(g16);
+#else
 float dot_iq1m_8(uint g16, float delta, vec4 x0, vec4 x1) {
 	int g = int(g16);
-	vec4 v0 = vec4(
+	vec4 v0, v1;
+#endif
+	v0 = vec4(
 		float(bitfieldExtract(g, 0, 2)),
 		float(bitfieldExtract(g, 2, 2)),
 		float(bitfieldExtract(g, 4, 2)),
 		float(bitfieldExtract(g, 6, 2))) + vec4(delta);
-	vec4 v1 = vec4(
+	v1 = vec4(
 		float(bitfieldExtract(g, 8, 2)),
 		float(bitfieldExtract(g, 10, 2)),
 		float(bitfieldExtract(g, 12, 2)),
 		float(bitfieldExtract(g, 14, 2))) + vec4(delta);
+#ifndef IQ_PREFILL_TILED
 	return dot(v0, x0) + dot(v1, x1);
+#endif
 }
 
+#ifdef IQ_PREFILL_TILED
+void iq_stage(uint bbase, uint ib32, uint slot) {
+#else
 float iq_dot(uint bbase, uint ib32, vec4 x[8], float accumulator) {
+#endif
 	uint sc01 = read_u32(bbase + 48u);
 	uint sc23 = read_u32(bbase + 52u);
 	uint sc0 = sc01 & 0xffffu;
@@ -179,10 +191,18 @@ float iq_dot(uint bbase, uint ib32, vec4 x[8], float accumulator) {
 	[[unroll]] for (uint l = 0u; l < 4u; ++l) {
 		uint gword = iq_grid[idx[l] >> 1u];
 		uint g16 = ((idx[l] & 1u) == 0u) ? (gword & 0xffffu) : (gword >> 16u);
+#ifdef IQ_PREFILL_TILED
+		vec4 low, high;
+		unpack_iq1m_8(g16, delta[l], low, high);
+		iq_stage_pair(slot + l * 4u, l < 2u ? dl1 : dl2, low, high);
+#else
 		float dp = dot_iq1m_8(g16, delta[l], x[2u * l], x[2u * l + 1u]);
 		if (l < 2u) s0 += dp; else s1 += dp;
+#endif
 	}
+#ifndef IQ_PREFILL_TILED
 	accumulator = fma(dl1, s0, accumulator);
 	accumulator = fma(dl2, s1, accumulator);
 	return accumulator;
+#endif
 }

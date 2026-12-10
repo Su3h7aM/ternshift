@@ -42,6 +42,48 @@ test_qwen4_vk_hybrid_batch_iq_offload_selection :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_hybrid_batch_gsq_tiled_selection :: proc(t: ^testing.T) {
+	caps := vk.Device_Caps {
+		max_compute_workgroup_invocations = 256,
+		max_compute_workgroup_size = {256, 1, 1},
+		max_compute_shared_memory_size = 30_208,
+	}
+	testing.expect(t, qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, 1024))
+	caps.max_compute_shared_memory_size -= 1
+	testing.expect(t, !qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, 1024))
+	testing.expect(t, qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, 512))
+	caps.max_compute_workgroup_size[0] = 128
+	testing.expect(t, !qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, 256))
+	caps.max_compute_workgroup_size[0] = 256
+	caps.max_compute_workgroup_invocations = 128
+	testing.expect(t, !qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, 256))
+
+	batch := Qwen4_Vk_Hybrid_Batch{offload_slots = 1}
+	pairs := [?][2]Qwen4_Vk_Hybrid_Gemv{
+		{.IQ3_S, .IQ3_S}, {.IQ3_S, .IQ2_S},
+		{.IQ2_S, .IQ3_S}, {.IQ2_S, .IQ2_S}, {.IQ2_S, .IQ3_XXS},
+		{.IQ2_XXS, .IQ3_S}, {.IQ2_XXS, .IQ2_XS},
+		{.IQ2_XS, .IQ3_S}, {.IQ2_XS, .IQ2_S}, {.IQ2_XS, .IQ3_XXS},
+		{.IQ3_XXS, .IQ3_S}, {.IQ3_XXS, .IQ3_XXS},
+		{.IQ1_M, .IQ2_XXS},
+	}
+	for pair in pairs {
+		batch.gemm_pipes[pair[0]].pipeline = 1
+		batch.gemm_pipes[pair[1]].pipeline = 1
+	}
+	for pair in pairs {
+		gate, down := pair[0], pair[1]
+		testing.expect(t, qwen4_vk_hybrid_batch_offload_capable(&batch, gate, gate, down, 2048, 512))
+		testing.expect(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, gate, 2048, 32))
+		testing.expect(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, down, 512, 32))
+		testing.expect(t, !qwen4_vk_hybrid_batch_use_batched_mat(&batch, down, 512, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
+		batch.gemm_pipes[down].pipeline = 0
+		testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, gate, gate, down, 2048, 512))
+		batch.gemm_pipes[down].pipeline = 1
+	}
+}
+
+@(test)
 test_qwen4_vk_hybrid_batch_iq_mixed_staging :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {

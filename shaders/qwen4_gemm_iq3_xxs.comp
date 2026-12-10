@@ -1,0 +1,3 @@
+#version 460
+#define IQ_TILED_IQ3_XXS
+#include "qwen4_gemm_iq_tiled.glsl"

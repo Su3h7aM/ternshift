@@ -132,7 +132,11 @@ const uint IQ_GRID[1024] = uint[1024](
 
 shared uint iq_grid[1024];
 
+#ifdef IQ_PREFILL_TILED
+void iq_stage(uint bbase, uint ib32, uint slot) {
+#else
 float iq_dot(uint bbase, uint ib32, vec4 x[8], float accumulator) {
+#endif
 	float d = unpackHalf2x16(read_u16(bbase)).x;
 	uint sc = read_u8(bbase + 66u + ib32);
 	float db0 = d * (0.5 + float(sc & 0x0fu)) * 0.25;
@@ -143,10 +147,16 @@ float iq_dot(uint bbase, uint ib32, vec4 x[8], float accumulator) {
 		uint q = read_u16(bbase + 2u + (ib32 * 4u + l) * 2u);
 		uint gi = (q & 511u) * 2u;
 		uint signs = ksigns_from_7bit(q >> 9u);
+#ifdef IQ_PREFILL_TILED
+		iq_stage_signed8(slot + l * 4u, l < 2u ? db0 : db1, iq_grid[gi], iq_grid[gi + 1u], signs);
+#else
 		float dp = dot_signed8(iq_grid[gi], iq_grid[gi + 1u], signs, x[2u * l], x[2u * l + 1u]);
 		if (l < 2u) s0 += dp; else s1 += dp;
+#endif
 	}
+#ifndef IQ_PREFILL_TILED
 	accumulator = fma(db0, s0, accumulator);
 	accumulator = fma(db1, s1, accumulator);
 	return accumulator;
+#endif
 }
