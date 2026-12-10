@@ -165,3 +165,6 @@ At 32,000 prompt tokens and 104 decode forwards with 1,500 matched expert slabs,
 The real-model speculative verifier matched all 32 top-1 predictions per code/prose fixture in both profiles. PPL changed by −1.69% for code and +2.02% for prose. The 1K and 8K speed matrices completed. The 33-token ChatML smoke test ran at 17.74 tok/s plain and 15.11 tok/s with MTP. T3 Code, KWin, btop and other desktop processes stayed open. The monitor recorded no hardware stop conditions. The shortened run omitted llama.cpp, the remaining profile benchmarks, and the full GPU test and ASan suites.
 
 The run report is saved at `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/battery-96eddb6/summary.md`, alongside the commands, cache residency, clock samples, and per-case logs.
+
+## Ternshift agent-context baseline, 2026-12-10
+
