@@ -543,6 +543,26 @@ qwen4_vk_hybrid_test_init :: proc(
 }
 
 @(private)
+qwen4_vk_hybrid_test_make_resident :: proc(t: ^testing.T, executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	manager := &executor.residency
+	if !testing.expect_value(t, manager.total_slabs, manager.layer_count*manager.expert_count) {
+		return false
+	}
+	for layer in 0 ..< manager.layer_count {
+		for expert in 0 ..< manager.expert_count {
+			slab := manager.used_slabs
+			err := qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab)
+			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+				return false
+			}
+			residency_place_expert(manager, slab, layer, expert)
+		}
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(executor, true)
+	return true
+}
+
+@(private)
 qwen4_vk_hybrid_test_input :: proc(input: []f32, step: u64) {
 	rng := Qwen4_Vk_Hybrid_Rng{state = 0x9E37_79B9+step*0x1000_0001}
 	for &value in input {
@@ -2444,6 +2464,9 @@ qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) 
 	for layer in executor.layers {
 		testing.expect(t, layer.routed_batch != .None, "every block must pick a batched format")
 	}
+	if !qwen4_vk_hybrid_test_make_resident(t, &executor) {
+		return
+	}
 
 	width := shape.width
 	input := make([]f32, width)
@@ -2455,25 +2478,13 @@ qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) 
 	for step in 0 ..< 4 {
 		qwen4_vk_hybrid_test_input(input, u64(step))
 		for layer in 0 ..< fx.cfg.trunk_block_count {
-			// Warm until every routed expert of this input is resident, so both
-			// runs below see the same placement.
 			executor.batched_experts = false
-			for _ in 0 ..< 4 {
-				if err := qwen4_vk_hybrid_moe_forward(&executor, layer, u64(step), input, want, &fx.scratch, &fx.pool); err != .None {
-					testing.expectf(t, false, "warm forward: %s", qwen4_vk_hybrid_error_string(err))
-					return
-				}
-				if executor.counters.last_cpu_experts == 0 {
-					break
-				}
-			}
-			if !testing.expect_value(t, executor.counters.last_cpu_experts, 0) {
-				return
-			}
-
 			before := executor.counters
 			if err := qwen4_vk_hybrid_moe_forward(&executor, layer, u64(step), input, want, &fx.scratch, &fx.pool); err != .None {
 				testing.expectf(t, false, "per-expert forward: %s", qwen4_vk_hybrid_error_string(err))
+				return
+			}
+			if !testing.expect_value(t, executor.counters.last_cpu_experts, 0) {
 				return
 			}
 			per_expert_dispatches := executor.counters.expert_dispatches-before.expert_dispatches

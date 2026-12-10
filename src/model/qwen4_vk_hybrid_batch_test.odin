@@ -1499,6 +1499,9 @@ test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^te
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
+	if !qwen4_vk_hybrid_test_make_resident(t, &executor) {
+		return
+	}
 	cfg := &fx.weights.cfg
 	vocab := cfg.vocab_size
 	hidden := fx.state.hidden
@@ -1581,6 +1584,7 @@ test_qwen4_vk_hybrid_batch_verify_matches_decode_within_tolerance :: proc(t: ^te
 		return
 	}
 	qwen4_verify_expect_logits(t, got_next, next_logits, len(tokens), len(tokens))
+	testing.expect_value(t, executor.counters.cpu_experts, u64(0))
 }
 
 // test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache checks that
