@@ -25,6 +25,14 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - `src/vk`: Vulkan integration
 - `src/model`: model loading and execution
 
+## Future portability direction
+
+- Review architecture and kernel changes toward one distribution per host OS and architecture, with runtime selection among compatible implemented kernels.
+- Determine CPU legality from the CPU and OS-enabled ISA state, and Vulkan legality from enabled features, subgroups, and device limits. Do not select kernels by hardware name or vendor ID.
+- Keep legality separate from measured performance: first filter to legal kernels, then choose among them using measurements for the workload and device.
+- Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
+- Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
+
 ## Testing requirements
 
 - Add focused `@(test)` procedures for observable behavior and regressions.

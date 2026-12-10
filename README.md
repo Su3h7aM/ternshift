@@ -20,6 +20,10 @@ Rather than relying exclusively on static model placement, Ternshift aims to con
 
 The goal is not simply to achieve the highest possible tokens per second. It is to achieve the best sustainable inference performance within a given resource budget.
 
+### Portability and Runtime Kernel Selection
+
+The architectural goal is one distribution per host OS and architecture, selecting among compatible implemented CPU and Vulkan kernels at runtime. CPU legality should follow the CPU and OS-enabled ISA state; Vulkan legality should follow enabled features, subgroups, and device limits. Keep legality separate from measured performance, and preserve useful portable and alternative paths for future model families and devices. RX 580 and Zen 3 remain active tuning focuses. This is future design direction, not a statement of current guarantees or a requirement to implement it now.
+
 ## Core Principles
 
 - **Performance first.** Extract as much performance as possible from modern CPUs and GPUs.
