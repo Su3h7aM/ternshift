@@ -25,6 +25,9 @@ Transfer_Ring :: struct {
 }
 
 transfer_ring_init :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, slot_bytes: u64) -> (err: Vk_Error) {
+	if ctx.transfer_ring_owner != 0 || ring.timeline != 0 {
+		return .Device_Unsupported
+	}
 	if !ctx.caps.timeline_semaphore {
 		return .Device_Unsupported
 	}
@@ -64,6 +67,7 @@ transfer_ring_init :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, slot_byt
 		return .Command_Buffer_Create_Failed
 	}
 	ring.slot_bytes = slot_bytes
+	ctx.transfer_ring_owner = ring.timeline
 	return .None
 }
 
@@ -173,6 +177,9 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 	}
 	if ctx.transfer_acquire.semaphore == ring.timeline {
 		ctx.transfer_acquire = {}
+	}
+	if ring.timeline != 0 && ctx.transfer_ring_owner == ring.timeline {
+		ctx.transfer_ring_owner = 0
 	}
 	if ring.commands[0] != nil {
 		vulkan.FreeCommandBuffers(ctx.device, ring.pool, TRANSFER_RING_SLOTS, &ring.commands[0])

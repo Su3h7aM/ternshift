@@ -1375,7 +1375,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 	upload_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	decode_cap := executor.decode_max_promotions_per_token
-	async_promotions := executor.residency_phase == .Decode
+	async_promotions := executor.residency_phase == .Decode && executor.promotion_ring.timeline != 0
 	if async_promotions {
 		decode_cap = qwen4_vk_hybrid_async_promotion_cap(executor, step)
 	} else if executor.freeze_promotions {
@@ -5121,6 +5121,9 @@ qwen4_vk_hybrid_async_promotion_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 	if executor.freeze_promotions {
 		return 0
 	}
+	if executor.promotion_ring.timeline == 0 {
+		return min(executor.decode_max_promotions_per_token, QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN)
+	}
 	manager := &executor.residency
 	attempted := manager.step == step ? manager.promotions_this_step : 0
 	return max(0, min(executor.decode_max_promotions_per_token, QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN,
@@ -5130,6 +5133,11 @@ qwen4_vk_hybrid_async_promotion_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 @(private)
 qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> Qwen4_Vk_Hybrid_Error {
 	occupant := executor.residency.slabs[slab]
+	if executor.promotion_ring.timeline == 0 {
+		err := qwen4_vk_hybrid_upload_expert(executor, int(occupant.layer), int(occupant.expert), slab)
+		qwen4_vk_hybrid_finish_upload(executor, slab, err == .None)
+		return err
+	}
 	submitted := false
 	defer if !submitted {
 		qwen4_vk_hybrid_finish_upload(executor, slab, false)

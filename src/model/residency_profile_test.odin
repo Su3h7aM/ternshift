@@ -518,6 +518,37 @@ residency_verify_graph_learns_only_committed_unfrozen_routes :: proc(t: ^testing
 }
 
 @(test)
+residency_verify_disabled_ring_releases_failed_promotion :: proc(t: ^testing.T) {
+	weights := Qwen4_Weights{cfg = {expert_used_count = 1}}
+	batch: Qwen4_Vk_Hybrid_Batch
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights,
+		batch = &batch,
+		decode_max_promotions_per_token = 1,
+	}
+	manager := &executor.residency
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(manager, 1, 1, 1)) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	manager.promote_min_hits = 1
+	old_slabs := [1]i32{-1}
+	readback: [6]u32
+	layers: [1]Qwen4_Vk_Verify_Layer
+	graph := &batch.verify_graph
+	graph.tokens = 1
+	graph.layers = layers[:]
+	graph.readback_stride = len(readback)
+	graph.readback.mapped = raw_data(readback[:])
+	graph.residency.mapped = raw_data(old_slabs[:])
+	graph.account_epoch = 1
+	testing.expect_value(t, qwen4_vk_verify_graph_commit_residency(&executor, 1, 1), Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	testing.expect_value(t, manager.promotions, u64(1))
+	testing.expect_value(t, manager.used_slabs, 0)
+	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
+}
+
+@(test)
 residency_decode_adopts_prefill_slabs_within_layer_floor :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {

@@ -82,6 +82,50 @@ test_qwen4_async_promotion_protects_slab_until_timeline_completion :: proc(t: ^t
 }
 
 @(test)
+test_qwen4_disabled_ring_promotion_failure_releases_slab :: proc(t: ^testing.T) {
+	executor := Qwen4_Vk_Hybrid_Executor{decode_max_promotions_per_token = 1}
+	manager := &executor.residency
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(manager, 1, 1, 1)) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	testing.expect_value(t, qwen4_vk_hybrid_async_promotion_cap(&executor, 1), 1)
+	residency_place_expert(manager, 0, 0, 0)
+	residency_reserve_upload(manager, 0)
+	testing.expect_value(t, qwen4_vk_hybrid_queue_promotion(&executor, 0), Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
+	testing.expect_value(t, manager.used_slabs, 0)
+	testing.expect_value(t, executor.counters.uploads, u64(0))
+}
+
+@(test)
+test_qwen4_decode_graph_accounts_with_disabled_ring :: proc(t: ^testing.T) {
+	weights := Qwen4_Weights{cfg = {expert_used_count = 1}}
+	layers: [1]Qwen4_Vk_Decode_Layer
+	readback := [5]u32{1, 0, 0, 0, 0}
+	accesses: [1]Residency_Access
+	slabs: [1]int
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights,
+		decode_graph = {layers = layers[:], route_readback = {mapped = &readback[0]}},
+		decode_max_promotions_per_token = 1,
+		accesses = accesses[:],
+		slab_indices = slabs[:],
+	}
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 1, 1, 1)) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	executor.residency.promote_min_hits = 1
+	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
+	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
+	testing.expect_value(t, promotions[0], 0)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+	qwen4_vk_hybrid_finish_upload(&executor, promotions[0], false)
+	testing.expect_value(t, executor.residency.used_slabs, 0)
+}
+
+@(test)
 test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {

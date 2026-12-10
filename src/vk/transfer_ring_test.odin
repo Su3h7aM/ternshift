@@ -48,6 +48,16 @@ transfer_ring_disabled_lifecycle :: proc(t: ^testing.T) {
 }
 
 @(test)
+transfer_ring_rejects_second_owner :: proc(t: ^testing.T) {
+	ctx := Compute_Context{transfer_ring_owner = 42, transfer_acquire = {42, 3}}
+	second: Transfer_Ring
+	testing.expect_value(t, transfer_ring_init(&ctx, &second, 4), Vk_Error.Device_Unsupported)
+	testing.expect_value(t, transfer_ring_destroy(&ctx, &second), Vk_Error.None)
+	testing.expect_value(t, ctx.transfer_ring_owner, vulkan.Semaphore(42))
+	testing.expect_value(t, ctx.transfer_acquire, Timeline_Point{42, 3})
+}
+
+@(test)
 transfer_ring_copies_and_drains :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
