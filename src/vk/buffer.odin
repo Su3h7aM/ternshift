@@ -128,7 +128,7 @@ create_buffer :: proc(
 
 // Unmaps, frees and destroys a buffer. Consuming a zeroed buffer is a no-op.
 destroy_buffer :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
-	if buffer == nil || buffer.handle == 0 {
+	if buffer == nil || buffer.handle == 0 || submission_wait_failed(ctx) {
 		return
 	}
 	if buffer.mapped != nil {
@@ -188,8 +188,8 @@ copy_buffer :: proc(
 	   dst_offset > dst.size || size > dst.size - dst_offset {
 		return .Buffer_Too_Small
 	}
-	if ctx.device_lost {
-		return .Device_Lost
+	if err := submission_status(ctx); err != .None {
+		return err
 	}
 
 	pool := ctx.command_pool
@@ -211,7 +211,9 @@ copy_buffer :: proc(
 	if result != .SUCCESS {
 		return .Command_Buffer_Create_Failed
 	}
-	defer vulkan.FreeCommandBuffers(ctx.device, pool, 1, &command)
+	defer if !submission_wait_failed(ctx) {
+		vulkan.FreeCommandBuffers(ctx.device, pool, 1, &command)
+	}
 
 	begin_info := vulkan.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,

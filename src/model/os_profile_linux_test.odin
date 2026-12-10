@@ -49,7 +49,6 @@ os_profile_balanced_budget_cooperates_on_rx580 :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.schedule.ioprio_class, LINUX_IOPRIO_CLASS_BE)
 	testing.expect_value(t, budget.schedule.ioprio_level, BALANCED_IOPRIO_LEVEL)
 	testing.expect(t, budget.gpu.low_priority, "balanced runs must ask for a low queue priority")
-	testing.expect_value(t, budget.gpu.submit_slice_tokens, BALANCED_GPU_SUBMIT_TOKENS)
 }
 
 @(test)
@@ -216,11 +215,6 @@ os_profile_balanced_is_os_cooperative :: proc(t: ^testing.T) {
 
 	gpu_balanced := os_profile_gpu_hints(.Balanced)
 	testing.expect(t, gpu_balanced.low_priority, "balanced must ask for a low GPU queue priority")
-	testing.expect(
-		t,
-		gpu_balanced.submit_slice_tokens > 0,
-		"balanced must slice Vulkan prefill into short submissions",
-	)
 	testing.expect_value(t, os_profile_gpu_hints(.Performance), Gpu_Hints{})
 }
 

@@ -226,7 +226,6 @@ Session :: struct {
 	exec_profile:      model.Execution_Profile,
 	cpu_threads:       int,
 	ctx:               int,
-	gpu_submit_tokens: int,
 	metrics:           ^Run_Metrics,
 }
 
@@ -286,7 +285,6 @@ open_session :: proc(
 	_ = model.os_profile_apply_scheduling(exec_profile)
 	session.exec_profile = exec_profile
 	session.cpu_threads = resources.threads
-	session.gpu_submit_tokens = resources.gpu.submit_slice_tokens
 
 	file, open_failure := open_cli_model(path, ngram_path)
 	if open_failure != "" {

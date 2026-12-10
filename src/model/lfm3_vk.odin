@@ -558,6 +558,8 @@ LFM3_Vk_Executor :: struct {
 	recorded_argmax: bool,
 	recording_slot:  int,
 	submission_failed: bool,
+	prefill_budgets: [2]vk.Submit_Budget,
+	prefill_timing: vk.Submission_Sample,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -1002,6 +1004,9 @@ lfm3_vk_init :: proc(
 			return prof_err
 		}
 	}
+	last_result := ex.ctx.last_result
+	ex.prefill_timing.queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
+	ex.ctx.last_result = last_result
 	return .None
 }
 
@@ -1012,11 +1017,15 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		return
 	}
 	if ex.ctx.device != nil {
+		if ex.ctx.wait_error != .None {
+			return
+		}
 		if ex.submission_failed {
-			if err := vk.wait_device_idle(&ex.ctx); err != .None && err != .Device_Lost {
+			if err := vk.wait_queued_work(&ex.ctx, "LFM3 drain"); err != .None && err != .Device_Lost {
 				return
 			}
 		}
+		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing.queries)
 		if ex.profile.queries.pool != 0 {
 			vk.destroy_timestamp_queries(&ex.ctx, &ex.profile.queries)
 		}
@@ -2199,7 +2208,7 @@ lfm3_vk_profile_collect :: proc(ex: ^LFM3_Vk_Executor) {
 		int(count) * size_of(u64),
 		&profile.scratch[0],
 		vulkan.DeviceSize(size_of(u64)),
-		{._64, .WAIT},
+		{._64},
 	)
 	if result != .SUCCESS {
 		profile.slots_used = 0
@@ -2294,7 +2303,11 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 // stream, which then replays a step from another position and corrupts the KV
 // cache and ShortConv history.
 @(private)
-lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Command, err: LFM3_Vk_Error) {
+lfm3_vk_cmd_begin :: proc(
+	ex: ^LFM3_Vk_Executor,
+	slot := -1,
+	phase: vk.Submission_Phase = .Dense,
+) -> (command: vk.Command, err: LFM3_Vk_Error) {
 	if ex.submission_failed {
 		return {}, .Submit_Failed
 	}
@@ -2314,7 +2327,7 @@ lfm3_vk_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, slot := -1) -> (command: vk.Com
 		return {}, .Submit_Failed
 	}
 	ex.recording_slot = use_slot
-	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot])
+	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot], phase = phase)
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
 }
 
@@ -2348,8 +2361,14 @@ lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error 
 
 // lfm3_vk_wait blocks until a submission slot's fence signals.
 @(private)
-lfm3_vk_wait :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
-	if err := vk.wait_for_submission(&ex.ctx, &ex.fences[slot]); err != .None {
+lfm3_vk_wait :: proc(
+	ex: ^LFM3_Vk_Executor,
+	slot: int,
+	layer: Maybe(int) = nil,
+	sample: ^vk.Submission_Sample = nil,
+) -> LFM3_Vk_Error {
+	label := sample != nil ? "LFM3 prefill" : "LFM3 decode"
+	if err := vk.wait_for_submission(&ex.ctx, &ex.fences[slot], label, layer, sample); err != .None {
 		ex.submission_failed = true
 		return .Submit_Failed
 	}
@@ -3069,21 +3088,30 @@ lfm3_vk_validate_forward :: proc(ex: ^LFM3_Vk_Executor, token_count, pos: int) -
 }
 
 @(private)
-lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
-	cfg := &ex.cfg
-	request := min(requested, ex.ctx.low_priority ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
-	visible := u64(pos + request)
+lfm3_vk_prefill_work :: proc(cfg: ^LFM3_Config, visible: int, score_rows: bool) -> u64 {
 	width := u64(cfg.embedding_length)
 	projection := width * max(u64(cfg.feed_forward_length), 3 * width)
-	attention := u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length) * visible
+	attention := u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length) * u64(visible)
 	work := max(projection, attention)
 	if score_rows {
 		work = max(work, width * u64(cfg.vocab_size))
 	}
-	if ex.ctx.low_priority {
-		return vk.prefill_dispatch_rows(&ex.ctx, request, work, LFM3_VK_PREFILL_DISPATCH_WORK)
+	return work
+}
+
+@(private)
+lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
+	balanced := ex.ctx.low_priority
+	request := min(requested, balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
+	budget := &ex.prefill_budgets[int(score_rows)]
+	policy := vk.submit_policy(balanced)
+	if budget.class_max == 0 || budget.policy != policy {
+		work := lfm3_vk_prefill_work(&ex.cfg, pos + 1, score_rows)
+		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK
+		budget^ = vk.submit_budget_init(policy, work, class_max)
 	}
-	return vk.prefill_rows(&ex.ctx, request, work)
+	work := lfm3_vk_prefill_work(&ex.cfg, pos + request, score_rows)
+	return vk.submit_budget_rows(budget^, request, int(ex.ctx.caps.max_compute_workgroup_count[1]), work)
 }
 
 @(private)
@@ -3137,19 +3165,28 @@ lfm3_vk_run_step :: proc(
 	tokens, pos: int,
 	compute_last_logits, run_argmax: bool,
 	score_rows: int = 0,
+	prefill: bool = false,
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
-	if ex.ctx.low_priority && tokens > 1 {
+	sample: ^vk.Submission_Sample
+	if prefill {
+		sample = &ex.prefill_timing
+		sample.max_ns = 0
+	}
+	if ex.ctx.low_priority && prefill {
 		ex.recorded_slot = -1
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += LFM3_VK_BALANCED_PREFILL_LAYERS {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count)
-			command, command_err := lfm3_vk_cmd_begin(ex, slot)
+			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Split)
 			if command_err != .None {
 				return command_err
 			}
+			vk.cmd_begin_submission_sample(&command, sample)
 			lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, first_layer, end_layer)
-			lfm3_vk_submit(ex) or_return
+			vk.cmd_end_submission_sample(&command, sample)
+			lfm3_vk_submit_async(ex, slot) or_return
+			lfm3_vk_wait(ex, slot, first_layer, sample) or_return
 		}
 		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
 		if ex.profile.enabled {
@@ -3157,7 +3194,7 @@ lfm3_vk_run_step :: proc(
 		}
 		return .None
 	}
-	if lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows) {
+	if !prefill && lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows) {
 		slot = ex.recorded_slot
 		ex.recorded_slot = -1
 	} else {
@@ -3166,7 +3203,13 @@ lfm3_vk_run_step :: proc(
 		if command_err != .None {
 			return command_err
 		}
+		if sample != nil {
+			vk.cmd_begin_submission_sample(&command, sample)
+		}
 		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows)
+		if sample != nil {
+			vk.cmd_end_submission_sample(&command, sample)
+		}
 	}
 	ex.active_slot = slot
 	record_end := time.tick_now()
@@ -3177,7 +3220,7 @@ lfm3_vk_run_step :: proc(
 	// Timestamps live in one query pool, so the profiled path records inline. A
 	// scoring step carries a batch-shaped tail, so only a plain decode step is
 	// worth predicting.
-	if !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.max_seq {
+	if !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.max_seq {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
@@ -3187,7 +3230,7 @@ lfm3_vk_run_step :: proc(
 			ex.recorded_argmax = run_argmax
 		}
 	}
-	if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {
+	if wait_err := lfm3_vk_wait(ex, slot, sample = sample); wait_err != .None {
 		return wait_err
 	}
 	ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_end)))
@@ -3215,8 +3258,10 @@ lfm3_vk_forward_batch :: proc(
 	if err = lfm3_vk_validate_forward(ex, len(tokens), pos); err != .None {
 		return nil, err
 	}
+	prefill := len(tokens) > 1
 	for offset := 0; offset < len(tokens); {
-		count := lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, false)
+		count := prefill ? lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, false) : 1
+		chunk_submits := vk.metrics_prefill_chunk_start(&ex.ctx)
 		if err = lfm3_vk_prepare(ex, tokens[offset:offset + count], pos + offset); err != .None {
 			return nil, err
 		}
@@ -3225,8 +3270,13 @@ lfm3_vk_forward_batch :: proc(
 		if last_logits {
 			lfm3_vk_bind_final_row(ex, count - 1)
 		}
-		if err = lfm3_vk_run_step(ex, count, pos + offset - count, last_logits, false); err != .None {
+		if err = lfm3_vk_run_step(ex, count, pos + offset - count, last_logits, false, prefill = prefill); err != .None {
 			return nil, err
+		}
+		if prefill {
+			vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
+			work := lfm3_vk_prefill_work(&ex.cfg, pos + offset, false)
+			vk.submit_budget_observe(&ex.prefill_budgets[0], work, count, ex.prefill_timing.max_ns)
 		}
 	}
 	if !compute_last_logits {
@@ -3273,8 +3323,12 @@ lfm3_vk_forward_batch_logits :: proc(
 	vocab := ex.cfg.vocab_size
 	for offset := 0; offset < len(tokens); {
 		count := lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, true)
+		chunk_submits := vk.metrics_prefill_chunk_start(&ex.ctx)
 		lfm3_vk_prepare(ex, tokens[offset:offset + count], pos + offset) or_return
-		lfm3_vk_run_step(ex, count, pos + offset, false, false, count) or_return
+		lfm3_vk_run_step(ex, count, pos + offset, false, false, count, prefill = true) or_return
+		vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
+		work := lfm3_vk_prefill_work(&ex.cfg, pos + offset + count, true)
+		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing.max_ns)
 		mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))
 		offset += count
 	}

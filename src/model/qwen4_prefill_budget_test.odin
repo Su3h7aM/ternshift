@@ -22,25 +22,19 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 		compress_ratios = ratios[:],
 	}
 	ctx: vk.Compute_Context
-	startup_budget := QWEN4_PREFILL_STARTUP_WORK
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 512)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, startup_budget) < 512)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, startup_budget) < 16)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, 0) < 100)
+	budget: vk.Submit_Budget
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budget), 1)
+	budget.work = budget.class_max
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budget), 512)
+	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, &budget) < 512)
 	ctx.low_priority = true
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 128)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, startup_budget) < 128)
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, startup_budget), 1)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budget), 1)
+	budget.work = budget.class_max
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budget), 128)
+	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, &budget) < 128)
+	score_budget: vk.Submit_Budget
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, &score_budget), 1)
+	testing.expect_value(t, score_budget.class_max, vk.BALANCED_PREFILL_WORK)
 	ctx.caps.max_compute_workgroup_count[1] = 64
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 64)
-	ctx.caps.max_compute_workgroup_count[1] = 0
-	ctx.low_priority = false
-
-	work := qwen4_vk_hybrid_prefill_work(&cfg, 512, false, index_cost = 4) * 512
-	budget := qwen4_vk_hybrid_prefill_budget_after_sample(startup_budget, work, 250_000_000)
-	testing.expect_value(t, budget, work / 2)
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, budget), 256)
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_budget_after_sample(budget, work / 2, 60_000_000), budget)
-	ctx.caps.max_compute_workgroup_count[1] = 64
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, startup_budget), 64)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budget), 64)
 }

@@ -1,7 +1,6 @@
 package main
 
 import "core:testing"
-import "model"
 
 // A Balanced run asks for a low GPU queue priority in the resource profile; the
 // Qwen4 Vulkan path must carry that flag into the executor options instead of
@@ -67,11 +66,9 @@ qwen4_vk_prefill_chunk_leaves_row_sizing_to_executor :: proc(t: ^testing.T) {
 	session := Session{
 		engine = engine,
 		exec_profile = .Balanced,
-		gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS,
 	}
 	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
 
 	session.exec_profile = .Performance
-	session.gpu_submit_tokens = 0
 	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
 }

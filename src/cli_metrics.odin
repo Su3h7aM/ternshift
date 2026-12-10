@@ -519,6 +519,16 @@ metrics_finish :: proc(
 			fmt.eprintfln("  single fence wait   max %.3f ms   %d waits over %.0f ms",
 				max_wait, responsiveness.slow_fence_waits, responsiveness.slow_fence_wait_ms)
 		}
+		ceiling_ms := f64(vk.submit_policy(capture.ctx.low_priority).ceiling_ns)/1e6
+		fmt.eprintfln("  submission duration bins (ms, upper bounds) %v, then overflow", vk.SUBMISSION_HISTOGRAM_LIMITS_MS)
+		for &histogram, phase in capture.vulkan.submission_phases {
+			fmt.eprintfln("  %-10s bins %v   max %.3f ms   %d over %.0f ms   %d host estimates",
+				vk.submission_phase_label(phase), histogram.bins, f64(histogram.max_ns)/1e6, histogram.over_ceiling, ceiling_ms,
+				histogram.host_samples)
+		}
+		for chunk, index in capture.vulkan.prefill_chunks {
+			fmt.eprintfln("  prefill chunk %d   %d rows   %d vkQueueSubmit calls", index+1, chunk.rows, chunk.submits)
+		}
 	}
 	metrics_print_phase("prefill", prefill)
 	metrics_print_phase("decode", decode)

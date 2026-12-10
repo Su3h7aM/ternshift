@@ -25,9 +25,10 @@
 // They differ only in how the run cooperates with the rest of the machine.
 // Balanced asks the kernel for SCHED_BATCH at nice +5 and best-effort I/O at the
 // lowest level, requests a low Vulkan queue priority when the driver supports
-// it, and slices long prefill submissions so a non-preemptible Polaris dispatch
-// never holds the compositor off for more than a few milliseconds. Performance
-// leaves CPU and I/O priority at the default and submits a prefill batch whole.
+// it, and splits some dense prefill work across multiple submissions.
+// Performance leaves CPU and I/O priority at the default. Both profiles size
+// prefill chunks from completed submission times and stop submitting GPU work
+// after a one-second wait times out.
 // VRAM is sized from the free VRAM sysfs reports minus a profile margin, and
 // total VRAM use never crosses the profile's ceiling for the card: Balanced
 // keeps its margin plus slack free below the card's full size and Performance

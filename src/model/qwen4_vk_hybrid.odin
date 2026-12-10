@@ -1217,6 +1217,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		return .None
 	}
 	if executor.ctx.device != nil {
+		if vk.submission_wait_failed(&executor.ctx) {
+			return qwen4_vk_hybrid_vk_failure(executor, vk.submission_status(&executor.ctx))
+		}
 		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None && executor.last_vk_error != .Device_Lost {
 			return err
 		}
@@ -2096,10 +2099,12 @@ qwen4_vk_hybrid_moe_begin :: proc(
 
 	moe.gpu_start = qwen4_vk_hybrid_tick(executor)
 	slot := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
+	slot.phase = .Experts
 	command, command_err := vk.cmd_begin_reuse(&executor.ctx, slot)
 	if command_err != .None {
 		return moe, qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
+	slot.layer = layer
 	if executor.pending_upload_count > 0 {
 		qwen4_vk_hybrid_host_to_transfer(&command)
 		if upload_err := qwen4_vk_hybrid_record_pending_uploads(executor, &command); upload_err != .None {
@@ -2145,6 +2150,7 @@ qwen4_vk_hybrid_moe_combine_begin :: proc(
 	if command_err != .None {
 		return {}, qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
+	executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT].layer = executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT].layer
 	qwen4_vk_hybrid_stamp_reset(executor, &command)
 	qwen4_vk_hybrid_stamp(executor, &command, 0)
 	qwen4_vk_hybrid_host_to_compute(&command)
@@ -2196,7 +2202,7 @@ qwen4_vk_hybrid_moe_drain :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 		if executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT].in_flight {
 			return
 		}
-		if err := vk.wait_device_idle(&executor.ctx); err != .None && err != .Device_Lost {
+		if err := vk.wait_queued_work(&executor.ctx, "Qwen4 experts drain", false, experts_slot.layer); err != .None && err != .Device_Lost {
 			return
 		}
 		experts_slot.in_flight = false
@@ -2219,7 +2225,7 @@ qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwe
 		vk.metrics_cmd_retire(ctx, experts.buffer)
 	}
 	if experts.in_flight {
-		if err := vk.wait_device_idle(ctx); err != .None {
+		if err := vk.wait_queued_work(ctx, "Qwen4 experts drain", false, experts.layer); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 		experts.in_flight = false
@@ -2596,7 +2602,9 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 
 	// ---- layer 0 dense block (expand + dense) -----------------------------
 	trunk_wall := qwen4_vk_hybrid_tick(executor)
-	command, command_err := vk.cmd_begin_reuse(&executor.ctx, &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT])
+	dense_slot := &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]
+	dense_slot.layer = 0
+	command, command_err := vk.cmd_begin_reuse(&executor.ctx, dense_slot)
 	if command_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
@@ -5329,7 +5337,7 @@ qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sla
 	   qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), staging) != .None {
 		return .None
 	}
-	if err := vk.transfer_ring_submit(&executor.ctx, ring, &executor.slab_pool[slab_data.chunk], slab_data.offset, slab); err != .None {
+	if err := vk.transfer_ring_submit(&executor.ctx, ring, &executor.slab_pool[slab_data.chunk], slab_data.offset, slab, int(occupant.layer)); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	submitted = true
@@ -6703,8 +6711,8 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	if command == nil || slot == nil || !command.active || slot.in_flight || command.buffer != slot.buffer {
 		return .Command_Record_Failed
 	}
-	if ctx.device_lost {
-		return .Device_Lost
+	if err := vk.submission_status(ctx); err != .None {
+		return err
 	}
 	vk.metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)

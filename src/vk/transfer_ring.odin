@@ -20,6 +20,7 @@ Transfer_Ring :: struct {
 	slot_bytes: u64,
 	commands: [TRANSFER_RING_SLOTS]vulkan.CommandBuffer,
 	tags: [TRANSFER_RING_SLOTS]int,
+	layers: [TRANSFER_RING_SLOTS]Maybe(int),
 	submitted, retired: u64,
 	acquired: bool,
 }
@@ -85,13 +86,20 @@ transfer_ring_staging :: proc(ring: ^Transfer_Ring) -> rawptr {
 	return mem.ptr_offset((^u8)(ring.staging.mapped), int(ring.submitted%TRANSFER_RING_SLOTS*ring.slot_bytes))
 }
 
-transfer_ring_submit :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, dst: ^Buffer, offset: u64, tag: int) -> Vk_Error {
+transfer_ring_submit :: proc(
+	ctx: ^Compute_Context,
+	ring: ^Transfer_Ring,
+	dst: ^Buffer,
+	offset: u64,
+	tag: int,
+	layer: Maybe(int) = nil,
+) -> Vk_Error {
 	if transfer_ring_available(ring) == 0 || dst.handle == 0 || offset > dst.size ||
 	   ring.slot_bytes > dst.size-offset || (offset|ring.slot_bytes)%4 != 0 {
 		return .Invalid_Buffer_Size
 	}
-	if ctx.device_lost {
-		return .Device_Lost
+	if err := submission_status(ctx); err != .None {
+		return err
 	}
 	slot := ring.submitted%TRANSFER_RING_SLOTS
 	command := &ring.commands[slot]
@@ -104,13 +112,16 @@ transfer_ring_submit :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, dst: ^
 	if result := vulkan.BeginCommandBuffer(command^, &begin); result != .SUCCESS {
 		return submission_error(ctx, result)
 	}
+	metrics_cmd_begin(ctx, command^, ring.queue != ctx.queue, .Promotion)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(slot*ring.slot_bytes),
 		dstOffset = vulkan.DeviceSize(offset),
 		size = vulkan.DeviceSize(ring.slot_bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
+	metrics_cmd_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
+		metrics_cmd_discard(ctx, command^)
 		return submission_error(ctx, result)
 	}
 	value := ring.submitted+1
@@ -128,9 +139,11 @@ transfer_ring_submit :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, dst: ^
 		pSignalSemaphores = &ring.timeline,
 	}
 	if result := queue_submit_raw(ctx, ring.queue, slice.from_ptr(&info, 1), 0); result != .SUCCESS {
+		metrics_cmd_discard(ctx, command^)
 		return submission_error(ctx, result)
 	}
 	ring.tags[slot] = tag
+	ring.layers[slot] = layer
 	ring.submitted = value
 	return .None
 }
@@ -138,6 +151,9 @@ transfer_ring_submit :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, dst: ^
 transfer_ring_poll :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> (completed: u64, err: Vk_Error) {
 	if ring.submitted == ring.retired {
 		return ring.retired, .None
+	}
+	if err = submission_status(ctx); err != .None {
+		return
 	}
 	if result := vulkan.GetSemaphoreCounterValue(ctx.device, ring.timeline, &completed); result != .SUCCESS {
 		return 0, submission_error(ctx, result)
@@ -149,7 +165,9 @@ transfer_ring_retire :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, comple
 	if ring.retired >= min(completed, ring.submitted) {
 		return 0, false
 	}
-	tag = ring.tags[ring.retired%TRANSFER_RING_SLOTS]
+	slot := ring.retired%TRANSFER_RING_SLOTS
+	tag = ring.tags[slot]
+	metrics_cmd_retire(ctx, ring.commands[slot])
 	ring.retired += 1
 	ctx.transfer_acquire = {ring.timeline, ring.retired}
 	ring.acquired = true
@@ -163,7 +181,8 @@ transfer_ring_wait :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk_Er
 	if ctx.device_lost {
 		return .Device_Lost
 	}
-	return wait_timeline_semaphore(ctx, ring.timeline, ring.submitted)
+	layer := ring.layers[(ring.submitted-1)%TRANSFER_RING_SLOTS]
+	return wait_timeline_semaphore(ctx, ring.timeline, ring.submitted, "promotion transfer", layer)
 }
 
 transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk_Error {
@@ -171,8 +190,19 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 		return err
 	}
 	if ring.acquired && !ctx.device_lost {
-		if result := vulkan.QueueWaitIdle(ctx.queue); result != .SUCCESS && result != .ERROR_DEVICE_LOST {
-			return submission_error(ctx, result)
+		if err := wait_queued_work(ctx, "promotion acquire drain"); err != .None && err != .Device_Lost {
+			return err
+		}
+	}
+	if ctx.wait_error != .None {
+		return ctx.wait_error
+	}
+	for value in ring.retired ..< ring.submitted {
+		command := ring.commands[value%TRANSFER_RING_SLOTS]
+		if ctx.device_lost {
+			metrics_cmd_discard(ctx, command)
+		} else {
+			metrics_cmd_retire(ctx, command)
 		}
 	}
 	if ctx.transfer_acquire.semaphore == ring.timeline {
@@ -210,6 +240,7 @@ Transfer_Stream :: struct {
 	slot_count:        int,
 	commands:          [TRANSFER_STREAM_MAX_SLOTS]vulkan.CommandBuffer,
 	slot_values:       [TRANSFER_STREAM_MAX_SLOTS]u64,
+	slot_layers:       [TRANSFER_STREAM_MAX_SLOTS]Maybe(int),
 	submitted:         u64,
 	compute_submitted: u64,
 	next_slot:         int,
@@ -286,8 +317,8 @@ transfer_stream_acquire_slot :: proc(
 	if !transfer_stream_active(stream) || ctx == nil {
 		return 0, nil, .Device_Unsupported
 	}
-	if ctx.device_lost {
-		return 0, nil, .Device_Lost
+	if err = submission_status(ctx); err != .None {
+		return
 	}
 	slot = stream.next_slot
 	needed := stream.slot_values[slot]
@@ -297,10 +328,11 @@ transfer_stream_acquire_slot :: proc(
 			return 0, nil, submission_error(ctx, result)
 		}
 		if completed < needed {
-			if wait_err := wait_timeline_semaphore(ctx, stream.transfer_timeline, needed); wait_err != .None {
+			if wait_err := wait_timeline_semaphore(ctx, stream.transfer_timeline, needed, "SDMA staging reuse", stream.slot_layers[slot]); wait_err != .None {
 				return 0, nil, wait_err
 			}
 		}
+		metrics_cmd_retire(ctx, stream.commands[slot])
 		stream.slot_values[slot] = 0
 	}
 	mapped = mem.ptr_offset((^u8)(stream.staging.mapped), int(u64(slot)*stream.slot_bytes))
@@ -318,14 +350,16 @@ transfer_stream_submit :: proc(
 	dst_offset: u64,
 	copy_bytes: u64,
 	wait_compute_value: u64 = 0,
+	phase: Submission_Phase = .SDMA,
+	layer: Maybe(int) = nil,
 ) -> (transfer_value: u64, err: Vk_Error) {
 	if !transfer_stream_active(stream) || ctx == nil || slot < 0 || slot >= stream.slot_count ||
 	   dst == nil || dst.handle == 0 || copy_bytes == 0 || copy_bytes > stream.slot_bytes ||
 	   dst_offset > dst.size || copy_bytes > dst.size-dst_offset || (dst_offset|copy_bytes)%4 != 0 {
 		return 0, .Invalid_Buffer_Size
 	}
-	if ctx.device_lost {
-		return 0, .Device_Lost
+	if err = submission_status(ctx); err != .None {
+		return
 	}
 	command := &stream.commands[slot]
 	if result := vulkan.ResetCommandBuffer(command^, {}); result != .SUCCESS {
@@ -337,13 +371,16 @@ transfer_stream_submit :: proc(
 	if result := vulkan.BeginCommandBuffer(command^, &begin); result != .SUCCESS {
 		return 0, submission_error(ctx, result)
 	}
+	metrics_cmd_begin(ctx, command^, stream.queue != ctx.queue, phase)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(u64(slot)*stream.slot_bytes),
 		dstOffset = vulkan.DeviceSize(dst_offset),
 		size = vulkan.DeviceSize(copy_bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)
+	metrics_cmd_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
+		metrics_cmd_discard(ctx, command^)
 		return 0, submission_error(ctx, result)
 	}
 	signal_val := stream.submitted + 1
@@ -368,10 +405,12 @@ transfer_stream_submit :: proc(
 		pSignalSemaphores = &stream.transfer_timeline,
 	}
 	if result := queue_submit_raw(ctx, stream.queue, slice.from_ptr(&info, 1), 0); result != .SUCCESS {
+		metrics_cmd_discard(ctx, command^)
 		return 0, submission_error(ctx, result)
 	}
 	stream.submitted = signal_val
 	stream.slot_values[slot] = signal_val
+	stream.slot_layers[slot] = layer
 	stream.next_slot = (slot + 1) % stream.slot_count
 	return signal_val, .None
 }
@@ -383,25 +422,55 @@ transfer_stream_wait_all :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream
 	if ctx.device_lost {
 		return .Device_Lost
 	}
-	if err := wait_timeline_semaphore(ctx, stream.transfer_timeline, stream.submitted); err != .None {
+	if err := wait_timeline_semaphore(ctx, stream.transfer_timeline, stream.submitted, "SDMA transfer drain"); err != .None {
 		return err
 	}
-	stream.slot_values = {}
+	transfer_stream_retire(ctx, stream, stream.submitted)
 	return .None
+}
+
+@(private)
+transfer_stream_retire :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream, completed: u64) {
+	for &value, slot in stream.slot_values[:stream.slot_count] {
+		if value != 0 && value <= completed {
+			metrics_cmd_retire(ctx, stream.commands[slot])
+			value = 0
+		}
+	}
+}
+
+metrics_transfer_stream_retire :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream) {
+	if ctx.metrics == nil || !transfer_stream_active(stream) || stream.submitted == 0 {
+		return
+	}
+	completed: u64
+	if vulkan.GetSemaphoreCounterValue(ctx.device, stream.transfer_timeline, &completed) == .SUCCESS {
+		transfer_stream_retire(ctx, stream, completed)
+	}
 }
 
 transfer_stream_destroy :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream) -> Vk_Error {
 	if ctx == nil || stream == nil {
 		return .None
 	}
+	if ctx.wait_error != .None {
+		return ctx.wait_error
+	}
 	if stream.transfer_timeline != 0 && stream.submitted > 0 && !ctx.device_lost {
-		if err := wait_timeline_semaphore(ctx, stream.transfer_timeline, stream.submitted); err != .None && err != .Device_Lost {
+		if err := wait_timeline_semaphore(ctx, stream.transfer_timeline, stream.submitted, "SDMA transfer drain"); err != .None && err != .Device_Lost {
 			return err
 		}
 	}
 	if stream.compute_timeline != 0 && stream.compute_submitted > 0 && !ctx.device_lost {
-		if err := wait_timeline_semaphore(ctx, stream.compute_timeline, stream.compute_submitted); err != .None && err != .Device_Lost {
+		if err := wait_timeline_semaphore(ctx, stream.compute_timeline, stream.compute_submitted, "SDMA consumer drain"); err != .None && err != .Device_Lost {
 			return err
+		}
+	}
+	if !ctx.device_lost {
+		transfer_stream_retire(ctx, stream, stream.submitted)
+	} else {
+		for command in stream.commands[:stream.slot_count] {
+			metrics_cmd_discard(ctx, command)
 		}
 	}
 	if stream.commands[0] != nil && stream.slot_count > 0 {

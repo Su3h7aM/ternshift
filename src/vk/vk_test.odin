@@ -330,12 +330,10 @@ device_extension_lookup_reads_past_128_entries :: proc(t: ^testing.T) {
 @(test)
 reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.T) {
 	wait_for_fences := vulkan.WaitForFences
-	device_wait_idle := vulkan.DeviceWaitIdle
+	queue_submit_fn := vulkan.QueueSubmit
 	defer vulkan.WaitForFences = wait_for_fences
-	defer vulkan.DeviceWaitIdle = device_wait_idle
-	vulkan.DeviceWaitIdle = proc "system" (_: vulkan.Device) -> vulkan.Result {
-		return .ERROR_OUT_OF_HOST_MEMORY
-	}
+	defer vulkan.QueueSubmit = queue_submit_fn
+	vulkan.QueueSubmit = nil
 	vulkan.WaitForFences = proc "system" (
 		_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
 	) -> vulkan.Result {
@@ -349,8 +347,8 @@ reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.
 	testing.expect_value(t, slot.fence, vulkan.Fence(1))
 	testing.expect_value(t, destroy_command_resources(&ctx, &slot), Vk_Error.Submit_Timed_Out)
 	testing.expect_value(t, ctx.last_result, vulkan.Result.TIMEOUT)
-	testing.expect_value(t, wait_device_idle(&ctx), Vk_Error.Submit_Failed)
-	testing.expect_value(t, ctx.last_result, vulkan.Result.ERROR_OUT_OF_HOST_MEMORY)
+	testing.expect_value(t, wait_queued_work(&ctx, "test drain"), Vk_Error.Submit_Timed_Out)
+	testing.expect_value(t, queue_submit_raw(&ctx, nil, {}, 0), vulkan.Result.TIMEOUT)
 	testing.expect(t, slot.in_flight)
 	testing.expect_value(t, slot.fence, vulkan.Fence(1))
 
@@ -359,6 +357,9 @@ reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.
 	) -> vulkan.Result {
 		return .SUCCESS
 	}
+	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.Submit_Timed_Out)
+	testing.expect(t, slot.in_flight)
+	ctx = {}
 	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.None)
 	testing.expect(t, !slot.in_flight)
 
@@ -371,6 +372,100 @@ reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.
 	testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.Device_Lost)
 	testing.expect(t, ctx.device_lost)
 	testing.expect(t, !slot.in_flight)
+}
+
+@(test)
+compute_family_prefers_timestamps_then_compute_only :: proc(t: ^testing.T) {
+	timed_compute := vulkan.QueueFamilyProperties{queueCount = 1, queueFlags = {.COMPUTE}, timestampValidBits = 32}
+	timed_graphics := timed_compute
+	timed_graphics.queueFlags += {.GRAPHICS}
+	untimed_compute := timed_compute
+	untimed_compute.timestampValidBits = 0
+	testing.expect_value(t, compute_family_score(timed_compute), 7)
+	testing.expect_value(t, compute_family_score(timed_graphics), 5)
+	testing.expect_value(t, compute_family_score(untimed_compute), 3)
+	testing.expect_value(t, compute_family_score({queueCount = 1, queueFlags = {.TRANSFER}}), -1)
+	testing.expect_value(t, compute_family_score({queueFlags = {.COMPUTE}}), -1)
+}
+
+@(test)
+timeline_timeout_stops_borrowed_and_owner_submissions :: proc(t: ^testing.T) {
+	wait_semaphores := vulkan.WaitSemaphores
+	defer vulkan.WaitSemaphores = wait_semaphores
+	vulkan.WaitSemaphores = proc "system" (
+		_: vulkan.Device, info: ^vulkan.SemaphoreWaitInfo, timeout: u64,
+	) -> vulkan.Result {
+		if info.semaphoreCount != 1 || info.pValues[0] != 5 || timeout != 1_000_000_000 {
+			return .ERROR_UNKNOWN
+		}
+		return .TIMEOUT
+	}
+	owner: Compute_Context
+	borrowed := Compute_Context{submission_owner = &owner}
+	testing.expect_value(t, wait_timeline_semaphore(&borrowed, 1, 5, "test transfer", 3), Vk_Error.Submit_Timed_Out)
+	testing.expect_value(t, submission_status(&owner), Vk_Error.Submit_Timed_Out)
+	vulkan.WaitSemaphores = nil
+	testing.expect_value(t, wait_timeline_semaphore(&owner, 1, 5), Vk_Error.Submit_Timed_Out)
+	testing.expect_value(t, queue_submit_raw(&borrowed, nil, {}, 0), vulkan.Result.TIMEOUT)
+}
+
+@(test)
+queued_work_waits_for_both_fences_under_one_deadline :: proc(t: ^testing.T) {
+	create_fence := vulkan.CreateFence
+	destroy_fence := vulkan.DestroyFence
+	queue_submit_fn := vulkan.QueueSubmit
+	wait_for_fences := vulkan.WaitForFences
+	defer vulkan.CreateFence = create_fence
+	defer vulkan.DestroyFence = destroy_fence
+	defer vulkan.QueueSubmit = queue_submit_fn
+	defer vulkan.WaitForFences = wait_for_fences
+	vulkan.CreateFence = proc "system" (
+		_: vulkan.Device, _: ^vulkan.FenceCreateInfo, _: ^vulkan.AllocationCallbacks, fence: ^vulkan.Fence,
+	) -> vulkan.Result {
+		fence^ = vulkan.Fence(uintptr(fence))
+		return .SUCCESS
+	}
+	vulkan.DestroyFence = proc "system" (_: vulkan.Device, _: vulkan.Fence, _: ^vulkan.AllocationCallbacks) {}
+	vulkan.QueueSubmit = proc "system" (
+		_: vulkan.Queue, count: u32, _: [^]vulkan.SubmitInfo, fence: vulkan.Fence,
+	) -> vulkan.Result {
+		return count == 0 && fence != 0 ? .SUCCESS : .ERROR_UNKNOWN
+	}
+	vulkan.WaitForFences = proc "system" (
+		_: vulkan.Device, count: u32, fences: [^]vulkan.Fence, wait_all: b32, timeout: u64,
+	) -> vulkan.Result {
+		return count == 2 && fences[0] != fences[1] && wait_all && timeout == 1_000_000_000 ? .SUCCESS : .ERROR_UNKNOWN
+	}
+	ctx := Compute_Context{has_dedicated_transfer = true}
+	testing.expect_value(t, wait_queued_work(&ctx, "test drain", true), Vk_Error.None)
+}
+
+@(test)
+submission_sample_reads_ready_queries_or_uses_host_time :: proc(t: ^testing.T) {
+	query_results := vulkan.GetQueryPoolResults
+	defer vulkan.GetQueryPoolResults = query_results
+	vulkan.GetQueryPoolResults = proc "system" (
+		_: vulkan.Device, _: vulkan.QueryPool, _: u32, count: u32,
+		_: int, data: rawptr, _: vulkan.DeviceSize, flags: vulkan.QueryResultFlags,
+	) -> vulkan.Result {
+		if count != 2 || flags != {._64} {
+			return .NOT_READY
+		}
+		ticks := ([^]u64)(data)
+		ticks[0] = 252
+		ticks[1] = 4
+		return .SUCCESS
+	}
+	ctx := Compute_Context{compute_timestamp_bits = 8, timestamp_period_ns = 2}
+	sample := Submission_Sample{queries = {valid = true}}
+	collect_submission_sample(&ctx, &sample, 100)
+	testing.expect_value(t, sample.max_ns, 16)
+	testing.expect_value(t, ctx.last_submission_ns, 16)
+	sample.queries.valid = false
+	vulkan.GetQueryPoolResults = nil
+	collect_submission_sample(&ctx, &sample, 100)
+	testing.expect_value(t, sample.max_ns, 100)
+	testing.expect_value(t, ctx.last_submission_ns, 16)
 }
 
 @(test)

@@ -7,7 +7,41 @@ import "core:time"
 import "vendor:vulkan"
 
 SLOW_SUBMISSION_NS :: u64(8_000_000)
-SLOW_FENCE_WAIT_NS :: u64(2_000_000_000)
+SLOW_FENCE_WAIT_NS :: u64(100_000_000)
+SUBMISSION_HISTOGRAM_LIMITS_MS :: [8]u64{1, 4, 8, 16, 33, 50, 100, 250}
+
+Submission_Phase :: enum {
+	Dense,
+	Experts,
+	SDMA,
+	Split,
+	MTP,
+	Promotion,
+}
+
+@(private)
+submission_phase_labels := [Submission_Phase]string{
+	.Dense = "dense",
+	.Experts = "experts",
+	.SDMA = "SDMA",
+	.Split = "split",
+	.MTP = "MTP",
+	.Promotion = "promotion",
+}
+
+submission_phase_label :: proc(phase: Submission_Phase) -> string {
+	return submission_phase_labels[phase]
+}
+
+Submission_Histogram :: struct {
+	bins: [len(SUBMISSION_HISTOGRAM_LIMITS_MS)+1]u64,
+	samples, host_samples, max_ns, over_ceiling: u64,
+}
+
+Prefill_Chunk_Metrics :: struct {
+	rows: int,
+	submits: u64,
+}
 
 Latency_Histogram :: struct {
 	bins: [64][16]u64,
@@ -94,6 +128,8 @@ Metrics :: struct {
 	compute_origin: u64,
 	compute_phase: ^Latency_Histogram,
 	previous_compute_end: Maybe(u64),
+	submission_phases: [Submission_Phase]Submission_Histogram,
+	prefill_chunks: [dynamic]Prefill_Chunk_Metrics,
 }
 
 Shader_Timing :: struct {
@@ -121,6 +157,8 @@ Submission_Timing :: struct {
 	dispatches: u32,
 	unprofiled_indirect_dispatches: u64,
 	transfer: bool,
+	phase: Submission_Phase,
+	submitted_at: time.Tick,
 	cpu_ended: bool,
 	cpu_end_valid: bool,
 	cpu_end_ticks: u64,
@@ -144,7 +182,35 @@ metrics_destroy :: proc(ctx: ^Compute_Context, metrics: ^Metrics) {
 	delete(metrics.slots)
 	delete(metrics.scratch)
 	delete(metrics.compute_ranges)
+	delete(metrics.prefill_chunks)
 	metrics^ = {}
+}
+
+metrics_prefill_chunk_start :: proc(ctx: ^Compute_Context) -> u64 {
+	return ctx.metrics != nil ? ctx.metrics.step.submits : 0
+}
+
+metrics_prefill_chunk_end :: proc(ctx: ^Compute_Context, start: u64, rows: int) {
+	if ctx.metrics != nil && ctx.metrics.submissions != nil {
+		append(&ctx.metrics.prefill_chunks, Prefill_Chunk_Metrics{rows, ctx.metrics.step.submits-start})
+	}
+}
+
+@(private)
+metrics_submission_record :: proc(ctx: ^Compute_Context, phase: Submission_Phase, ns: u64, host: bool) {
+	histogram := &ctx.metrics.submission_phases[phase]
+	bin := len(SUBMISSION_HISTOGRAM_LIMITS_MS)
+	for bound, index in SUBMISSION_HISTOGRAM_LIMITS_MS {
+		if ns <= bound * 1_000_000 {
+			bin = index
+			break
+		}
+	}
+	histogram.bins[bin] += 1
+	histogram.samples += 1
+	histogram.host_samples += u64(host)
+	histogram.max_ns = max(histogram.max_ns, ns)
+	histogram.over_ceiling += u64(ns > submit_policy(ctx.low_priority).ceiling_ns)
 }
 
 metrics_stop_step :: proc(ctx: ^Compute_Context) -> Step_Metrics {
@@ -212,7 +278,12 @@ metrics_timestamp :: proc(buffer: vulkan.CommandBuffer, slot: ^Submission_Timing
 	vulkan.CmdWriteTimestamp(buffer, stage, slot.queries.pool, index)
 }
 
-metrics_cmd_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, transfer := false) {
+metrics_cmd_begin :: proc(
+	ctx: ^Compute_Context,
+	buffer: vulkan.CommandBuffer,
+	transfer := false,
+	phase: Submission_Phase = .Dense,
+) {
 	if ctx.metrics == nil || ctx.metrics.submissions == nil {
 		return
 	}
@@ -229,12 +300,12 @@ metrics_cmd_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, t
 	if queries.pool == 0 &&
 	   (transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits) > 0 {
 		last_result := ctx.last_result
-		queries, _ = create_timestamp_queries(ctx, METRICS_QUERY_COUNT)
+		queries, _ = create_timestamp_queries(ctx, METRICS_QUERY_COUNT, transfer)
 		ctx.last_result = last_result
 	}
 	operands := slot.operands
 	clear(&operands)
-	slot^ = {buffer = buffer, queries = queries, transfer = transfer, operands = operands}
+	slot^ = {buffer = buffer, queries = queries, transfer = transfer, phase = phase, operands = operands}
 	if queries.pool == 0 || (transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits) == 0 {
 		return
 	}
@@ -245,7 +316,7 @@ metrics_cmd_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, t
 @(private)
 metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read_bytes: u64) {
 	index := 2 + slot.dispatches*2
-	if index >= slot.queries.count {
+	if index >= slot.queries.count || command.ctx.compute_timestamp_bits == 0 {
 		return
 	}
 	if command.ctx.metrics.profile_shaders {
@@ -261,7 +332,7 @@ metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read
 @(private)
 metrics_dispatch_end :: proc(command: ^Command, slot: ^Submission_Timing) {
 	index := 3 + slot.dispatches*2
-	if index < slot.queries.count {
+	if index < slot.queries.count && command.ctx.compute_timestamp_bits > 0 {
 		metrics_timestamp(command.buffer, slot, index, {.COMPUTE_SHADER})
 	}
 	slot.dispatches += 1
@@ -341,6 +412,10 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 	}
 	metrics.step.recorded_submissions += 1
 	compute_timed := false
+	gpu_timed := false
+	defer if !gpu_timed && slot.submitted_at != {} {
+		metrics_submission_record(ctx, slot.phase, u64(time.tick_since(slot.submitted_at)), true)
+	}
 	defer if !slot.transfer && !compute_timed {
 		metrics.step.compute_timeline_missing += 1
 	}
@@ -370,6 +445,9 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 		return
 	}
 	ns := ticks_to_ns(ctx, u64(duration))
+	gpu_timed = true
+	submission_owner(ctx).last_submission_ns = ns
+	metrics_submission_record(ctx, slot.phase, ns, false)
 	latency_record(metrics.submissions, ns)
 	metrics.step.timed_submissions += 1
 	metrics.step.max_submission_ns = max(metrics.step.max_submission_ns, ns)
@@ -459,20 +537,44 @@ queue_submit_raw :: proc(
 	infos: []vulkan.SubmitInfo,
 	fence: vulkan.Fence,
 ) -> vulkan.Result {
+	status := submission_status(ctx)
+	if status == .Device_Lost {
+		return .ERROR_DEVICE_LOST
+	}
+	if status == .Submit_Timed_Out {
+		return .TIMEOUT
+	}
+	if status != .None {
+		return .ERROR_UNKNOWN
+	}
+	metrics_active := ctx.metrics != nil && ctx.metrics.submissions != nil
+	started := metrics_active ? time.tick_now() : time.Tick{}
 	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
-	if ctx.metrics != nil && ctx.metrics.submissions != nil && result == .SUCCESS {
+	if result == .ERROR_DEVICE_LOST {
+		submission_owner(ctx).device_lost = true
+	}
+	if metrics_active {
 		ctx.metrics.step.submits += 1
+		if result == .SUCCESS {
+			for &info in infos {
+				for buffer in info.pCommandBuffers[:info.commandBufferCount] {
+					if slot := metrics_slot(ctx.metrics, buffer); slot != nil {
+						slot.submitted_at = started
+					}
+				}
+			}
+		}
 	}
 	return result
 }
 
 @(private)
-wait_fences :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence, timeout_ns: u64) -> vulkan.Result {
+wait_fences :: proc(ctx: ^Compute_Context, count: u32, fences: [^]vulkan.Fence, timeout_ns: u64) -> vulkan.Result {
 	if ctx.metrics == nil || ctx.metrics.submissions == nil {
-		return vulkan.WaitForFences(ctx.device, 1, fence, true, timeout_ns)
+		return vulkan.WaitForFences(ctx.device, count, fences, true, timeout_ns)
 	}
 	start := time.tick_now()
-	result := vulkan.WaitForFences(ctx.device, 1, fence, true, timeout_ns)
+	result := vulkan.WaitForFences(ctx.device, count, fences, true, timeout_ns)
 	ns := u64(time.tick_since(start))
 	step := &ctx.metrics.step
 	step.fence_wait_ns += ns
@@ -480,7 +582,7 @@ wait_fences :: proc(ctx: ^Compute_Context, fence: ^vulkan.Fence, timeout_ns: u64
 	step.max_fence_wait_ns = max(step.max_fence_wait_ns, ns)
 	if ns > SLOW_FENCE_WAIT_NS {
 		step.slow_fence_waits += 1
-		fmt.eprintfln("vk metrics WARNING   fence wait %.3f s exceeded 2 s   %v", f64(ns)/1e9, result)
+		fmt.eprintfln("vk metrics WARNING   fence wait %.3f ms exceeded %.0f ms   %v", f64(ns)/1e6, f64(SLOW_FENCE_WAIT_NS)/1e6, result)
 	}
 	return result
 }

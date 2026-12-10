@@ -1,6 +1,7 @@
 package vk
 
 import "core:dynlib"
+import "core:fmt"
 import "core:strings"
 import "vendor:vulkan"
 
@@ -20,8 +21,7 @@ DESCRIPTOR_POOL_STORAGE_BUFFERS :: 1024
 // Uniform-buffer descriptors the shared pool can hold at once.
 DESCRIPTOR_POOL_UNIFORM_BUFFERS :: 128
 
-SUBMIT_TIMEOUT_NS :: u64(4) * 1_000_000_000
-BALANCED_SUBMIT_TIMEOUT_NS :: SUBMIT_TIMEOUT_NS / 2
+SUBMIT_TIMEOUT_NS :: u64(1_000_000_000)
 
 // Capabilities the scheduler needs to know about, gathered once at init.
 Device_Caps :: struct {
@@ -61,9 +61,6 @@ Device_Caps :: struct {
 	shader_integer_dot_product:        bool,
 	memory_properties:                 vulkan.PhysicalDeviceMemoryProperties,
 	device_local_host_visible_bytes:   u64,
-	// VK_KHR_global_priority / VK_EXT_global_priority lets a caller request a low
-	// queue priority. Device creation still falls back silently when unsupported.
-	global_priority_supported: bool,
 	// VK_KHR_shader_integer_dot_product / Vulkan 1.3 properties. These report
 	// hardware acceleration only; the instructions remain available without it.
 	integer_dot_product_4x8_signed_accelerated:          bool,
@@ -125,6 +122,9 @@ Compute_Context :: struct {
 	caps:                        Device_Caps,
 	last_result:                 vulkan.Result,
 	device_lost:                 bool,
+	submission_owner:            ^Compute_Context,
+	wait_error:                  Vk_Error,
+	last_submission_ns:          u64,
 	low_priority:                bool,
 	on_submit_timeout:           proc(timeout_ns: u64) -> !,
 	pipeline_cache:              vulkan.PipelineCache,
@@ -139,8 +139,7 @@ Compute_Context :: struct {
 // value creates an ordinary context.
 Init_Options :: struct {
 	// low_priority requests a low global queue priority through
-	// VK_KHR_global_priority or VK_EXT_global_priority. When the driver cannot
-	// honor it, device creation retries without the request and stays silent.
+	// VK_KHR_global_priority or VK_EXT_global_priority when the family lists LOW.
 	low_priority: bool,
 	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
@@ -208,20 +207,31 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		vk_destroy(ctx)
 		return err
 	}
+	fmt.eprintfln("Vulkan queues: compute family %d (%d timestamp bits), transfer family %d (%d timestamp bits), has_dedicated_transfer=%v",
+		ctx.compute_family, ctx.compute_timestamp_bits, ctx.transfer_family, ctx.transfer_timestamp_bits, ctx.has_dedicated_transfer)
 	return .None
 }
 
 // Releases every Vulkan object the context owns and unloads the loader. Safe to
 // call on a zeroed or already destroyed context. The pipeline cache is written
-// back to disk first when it changed. A failed drain leaves the context owned
-// by the caller so the resources can be retired later.
+// back to disk first when it changed. Failed submission waits leave possibly
+// pending objects untouched for process exit.
 vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	if ctx == nil {
 		return .None
 	}
 	if ctx.device != nil {
-		if err := wait_device_idle(ctx); err != .None && err != .Device_Lost {
-			return err
+		if ctx.wait_error != .None {
+			return ctx.wait_error
+		}
+		if !ctx.device_lost {
+			result := vulkan.DeviceWaitIdle(ctx.device)
+			ctx.last_result = result
+			if result != .SUCCESS {
+				if err := submission_error(ctx, result); err != .Device_Lost {
+					return err
+				}
+			}
 		}
 		if ctx.descriptor_pool != 0 {
 			vulkan.DestroyDescriptorPool(ctx.device, ctx.descriptor_pool, nil)
@@ -440,16 +450,10 @@ device_candidate :: proc(
 			continue
 		}
 		flags := family.queueFlags
-		if .COMPUTE in flags {
-			family_score := 1
-			if family.timestampValidBits > 0 {
-				family_score += 2
-			}
-			if family_score > compute_score {
-				compute_score = family_score
-				compute_family = index
-				compute_timestamp_bits = family.timestampValidBits
-			}
+		if family_score := compute_family_score(family); family_score > compute_score {
+			compute_score = family_score
+			compute_family = index
+			compute_timestamp_bits = family.timestampValidBits
 		}
 		if .TRANSFER in flags && !has_transfer_only && .GRAPHICS not_in flags && .COMPUTE not_in flags {
 			has_transfer_only = true
@@ -462,7 +466,7 @@ device_candidate :: proc(
 	}
 
 	score = device_type_score(properties.deviceType)
-	if compute_score == 3 {
+	if compute_timestamp_bits > 0 {
 		score += 5
 	}
 
@@ -472,9 +476,17 @@ device_candidate :: proc(
 		transfer_family        = has_transfer_only ? transfer_family : compute_family,
 		has_dedicated_transfer = has_transfer_only,
 		compute_timestamp_bits = compute_timestamp_bits,
-		transfer_timestamp_bits = transfer_timestamp_bits,
+		transfer_timestamp_bits = has_transfer_only ? transfer_timestamp_bits : compute_timestamp_bits,
 	}
 	return choice, score, true
+}
+
+@(private)
+compute_family_score :: proc(family: vulkan.QueueFamilyProperties) -> int {
+	if family.queueCount == 0 || .COMPUTE not_in family.queueFlags {
+		return -1
+	}
+	return 1 + (family.timestampValidBits > 0 ? 4 : 0) + (.GRAPHICS not_in family.queueFlags ? 2 : 0)
 }
 
 // Higher is better; a discrete GPU always beats an integrated one.
@@ -641,9 +653,6 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		ctx.physical_device,
 		vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME,
 	)
-	ctx.caps.global_priority_supported =
-		device_extension_supported(ctx.physical_device, vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
-		device_extension_supported(ctx.physical_device, vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME)
 }
 
 @(private)
@@ -690,6 +699,24 @@ device_extension_supported :: proc(physical_device: vulkan.PhysicalDevice, name:
 }
 
 @(private)
+query_low_priorities :: proc(physical: vulkan.PhysicalDevice) -> (supports_low: [MAX_QUEUE_FAMILIES]bool) {
+	families: [MAX_QUEUE_FAMILIES]vulkan.QueueFamilyProperties2
+	priorities: [MAX_QUEUE_FAMILIES]vulkan.QueueFamilyGlobalPriorityProperties
+	for &family, index in families {
+		priorities[index].sType = .QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES
+		family = {sType = .QUEUE_FAMILY_PROPERTIES_2, pNext = &priorities[index]}
+	}
+	count := u32(len(families))
+	vulkan.GetPhysicalDeviceQueueFamilyProperties2(physical, &count, raw_data(families[:]))
+	for &priority, index in priorities[:count] {
+		for level in priority.priorities[:min(priority.priorityCount, len(priority.priorities))] {
+			supports_low[index] |= level == .LOW
+		}
+	}
+	return
+}
+
+@(private)
 create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority: bool) -> Vk_Error {
 	priority: f32 = 1.0
 	queue_infos: [2]vulkan.DeviceQueueCreateInfo
@@ -711,7 +738,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		queue_count += 1
 	}
 
-	extension_names: [4]cstring
+	extension_names: [5]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
@@ -746,26 +773,53 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		}
 	}
 
-	// Ask for a low-priority queue only when the driver advertises the extension.
-	// The request stays on the stack for the lifetime of CreateDevice.
-	queue_priority_info: vulkan.DeviceQueueGlobalPriorityCreateInfo
-	priority_extension: cstring
-	if low_priority && ctx.caps.global_priority_supported {
+	queue_priority_info := vulkan.DeviceQueueGlobalPriorityCreateInfo {
+		sType = .DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
+		globalPriority = .LOW,
+	}
+	priority_features := vulkan.PhysicalDeviceGlobalPriorityQueryFeatures {
+		sType = .PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES,
+	}
+	base_extension_count := extension_count
+	if low_priority {
+		priority_extension: cstring
 		switch {
 		case device_extension_supported(ctx.physical_device, vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME):
 			priority_extension = vulkan.KHR_GLOBAL_PRIORITY_EXTENSION_NAME
-		case:
+		case device_extension_supported(ctx.physical_device, vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME) &&
+		     device_extension_supported(ctx.physical_device, vulkan.EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME):
 			priority_extension = vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME
 		}
-		queue_priority_info = {
-			sType          = .DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
-			globalPriority = .LOW,
+		supports_low: [MAX_QUEUE_FAMILIES]bool
+		if priority_extension != nil {
+			supported := vulkan.PhysicalDeviceFeatures2 {
+				sType = .PHYSICAL_DEVICE_FEATURES_2,
+				pNext = &priority_features,
+			}
+			vulkan.GetPhysicalDeviceFeatures2(ctx.physical_device, &supported)
+			if priority_features.globalPriorityQuery {
+				supports_low = query_low_priorities(ctx.physical_device)
+			}
 		}
-		for index in 0 ..< queue_count {
-			queue_infos[index].pNext = &queue_priority_info
+		requested_low := false
+		for &info in queue_infos[:queue_count] {
+			if supports_low[info.queueFamilyIndex] {
+				info.pNext = &queue_priority_info
+				requested_low = true
+			} else {
+				fmt.eprintfln("Vulkan queue family %d does not advertise LOW global priority", info.queueFamilyIndex)
+			}
 		}
-		extension_names[extension_count] = priority_extension
-		extension_count += 1
+		if requested_low {
+			priority_features.pNext = features.pNext
+			features.pNext = &priority_features
+			extension_names[extension_count] = priority_extension
+			extension_count += 1
+			if priority_extension == vulkan.EXT_GLOBAL_PRIORITY_EXTENSION_NAME {
+				extension_names[extension_count] = vulkan.EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME
+				extension_count += 1
+			}
+		}
 	}
 
 	create_info := vulkan.DeviceCreateInfo {
@@ -778,14 +832,16 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	}
 	result := vulkan.CreateDevice(ctx.physical_device, &create_info, nil, &ctx.device)
 	ctx.last_result = result
-	if result != .SUCCESS && priority_extension != nil {
-		// The family may not list LOW among its priorities even though the
-		// extension exists. Retry without the request rather than failing a run.
-		for index in 0 ..< queue_count {
-			queue_infos[index].pNext = nil
+	if result != .SUCCESS && extension_count > base_extension_count {
+		for &info in queue_infos[:queue_count] {
+			if info.pNext != nil {
+				fmt.eprintfln("Vulkan queue family %d dropped LOW global priority after vkCreateDevice returned %v",
+					info.queueFamilyIndex, result)
+				info.pNext = nil
+			}
 		}
-		extension_count -= 1
-		create_info.enabledExtensionCount = u32(extension_count)
+		create_info.enabledExtensionCount = u32(base_extension_count)
+		features.pNext = priority_features.pNext
 		result = vulkan.CreateDevice(ctx.physical_device, &create_info, nil, &ctx.device)
 		ctx.last_result = result
 	}

@@ -1737,7 +1737,7 @@ vk_test_probe_gemv :: proc(
 		int(size_of(ticks)),
 		&ticks[0],
 		vulkan.DeviceSize(size_of(u64)),
-		{._64, .WAIT},
+		{._64},
 	)
 	if result != .SUCCESS {
 		testing.expectf(t, false, "%s: timestamp readback failed", label)

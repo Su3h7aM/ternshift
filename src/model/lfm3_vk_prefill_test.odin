@@ -3,6 +3,7 @@ package model
 import "core:os"
 import "core:slice"
 import "core:testing"
+import "../vk"
 
 @(test)
 test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
@@ -13,6 +14,13 @@ test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
 	ex.cfg.head_count = 16
 	ex.cfg.key_length = 128
 	ex.cfg.value_length = 128
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 1)
+	budget := &ex.prefill_budgets[0]
+	work := lfm3_vk_prefill_work(&ex.cfg, 64, false)
+	for _ in 0 ..< 32 {
+		count := lfm3_vk_prefill_rows(&ex, 512, 0, false)
+		vk.submit_budget_observe(budget, work, count, 1_000_000)
+	}
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 64)
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 17, 0, false), 17)
 	ex.ctx.caps.max_compute_workgroup_count[1] = 32

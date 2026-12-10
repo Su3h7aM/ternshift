@@ -350,6 +350,8 @@ Qwen4_Mtp_Vk_State :: struct {
 	bufs:               Qwen4_Mtp_Vk_Buffers,
 	owned:              [dynamic]vk.Buffer,
 	submit:             vk.Command_Resources,
+	kv_prefill_budget:  vk.Submit_Budget,
+	kv_prefill_timing:  vk.Submission_Sample,
 	arena:              vk.Descriptor_Arena,
 	sets:               [dynamic]Qwen4_Mtp_Vk_Set,
 	moe:                Qwen4_Moe_Cpu_Scratch,
@@ -523,6 +525,7 @@ qwen4_mtp_vk_init :: proc(
 
 	if options.ctx != nil {
 		built.ctx = options.ctx^
+		built.ctx.submission_owner = options.ctx
 	} else {
 		if vk_err := vk.vk_init(&built.ctx); vk_err != .None {
 			built.vk_error = vk_err
@@ -552,6 +555,10 @@ qwen4_mtp_vk_init :: proc(
 	if alloc_err := qwen4_mtp_vk_allocate(&built, pool, loc); alloc_err != .None {
 		return alloc_err
 	}
+	built.submit.phase = .MTP
+	last_result := built.ctx.last_result
+	built.kv_prefill_timing.queries, _ = vk.create_timestamp_queries(&built.ctx, 2)
+	built.ctx.last_result = last_result
 	built.ready = true
 	state^ = built
 	return .None
@@ -560,12 +567,13 @@ qwen4_mtp_vk_init :: proc(
 // qwen4_mtp_vk_destroy releases every buffer, pipeline and host scratch the
 // state owns, and the private context if it created one. Safe on a zeroed state.
 qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location) {
-	if state == nil {
+	if state == nil || vk.submission_wait_failed(&state.ctx) {
 		return
 	}
 	if state.ctx.device != nil {
 		qwen4_mtp_gpu_save_heat(state)
 		_ = vk.destroy_command_resources(&state.ctx, &state.submit)
+		vk.destroy_timestamp_queries(&state.ctx, &state.kv_prefill_timing.queries)
 		vk.descriptor_arena_destroy(&state.ctx, &state.arena)
 		for &buffer in state.owned {
 			vk.destroy_buffer(&state.ctx, &buffer)
@@ -2102,6 +2110,33 @@ mtp_stage_embedding :: proc(dst: []f32, view: Tensor_View, token: i32) -> bool {
 	return true
 }
 
+@(private)
+mtp_prefill_rows :: proc(state: ^Qwen4_Mtp_Vk_State, remaining: int, row_work: u64) -> int {
+	budget := &state.kv_prefill_budget
+	policy := vk.submit_policy(state.ctx.low_priority)
+	if budget.class_max == 0 || budget.policy != policy {
+		budget^ = vk.submit_budget_init(policy, row_work, row_work * QWEN4_MTP_KV_BATCH_MAX)
+	}
+	return vk.submit_budget_rows(budget^, min(remaining, QWEN4_MTP_KV_BATCH_MAX), 0, row_work)
+}
+
+@(private)
+mtp_prefill_submit :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	command: ^vk.Command,
+	rows: int,
+	row_work: u64,
+) -> Qwen4_Mtp_Vk_Error {
+	if err := vk.cmd_end_and_submit_reuse(&state.ctx, command, &state.submit); err != .None {
+		return qwen4_mtp_vk_fail(state, err)
+	}
+	if err := vk.cmd_wait_reuse(&state.ctx, &state.submit); err != .None {
+		return qwen4_mtp_vk_fail(state, err)
+	}
+	vk.submit_budget_observe(&state.kv_prefill_budget, row_work, rows, state.kv_prefill_timing.max_ns)
+	return .None
+}
+
 // qwen4_mtp_vk_prefill_kv_gpu populates MTP KV and indexer cells
 // `start_pos ..< start_pos + len(next_tokens)` directly from device-resident
 // trunk hidden rows `h_buf[h_row_base ..]` without running MoE or the LM head.
@@ -2123,9 +2158,12 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	dims := state.dims
 	gpu := &state.gpu
 	embed_stride := dims.width
+	row_work := u64(dims.hidden) * u64(dims.width)
 	state.err = .None
-	for offset := 0; offset < len(next_tokens); offset += QWEN4_MTP_KV_BATCH_MAX {
-		chunk := min(QWEN4_MTP_KV_BATCH_MAX, len(next_tokens)-offset)
+	state.submit.timing = &state.kv_prefill_timing
+	defer state.submit.timing = nil
+	for offset := 0; offset < len(next_tokens); {
+		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work)
 		raw := mtp_host_f32(gpu.raw_input, chunk*embed_stride)
 		for i in 0 ..< chunk {
 			if !mtp_stage_embedding(raw[i*embed_stride:][:embed_stride], token_embd, next_tokens[offset+i]) {
@@ -2136,6 +2174,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 		if cmd_err != .None {
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
+		state.kv_prefill_timing.max_ns = 0
 		for i in 0 ..< chunk {
 			qwen4_mtp_vk_record_kv_one(
 				state, &cmd, start_pos+offset+i,
@@ -2148,12 +2187,8 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 			vk.cmd_abandon_reuse(&cmd)
 			return state.err
 		}
-		if submit_err := vk.cmd_end_and_submit_reuse(&state.ctx, &cmd, &state.submit); submit_err != .None {
-			return qwen4_mtp_vk_fail(state, submit_err)
-		}
-		if wait_err := vk.cmd_wait_reuse(&state.ctx, &state.submit); wait_err != .None {
-			return qwen4_mtp_vk_fail(state, wait_err)
-		}
+		mtp_prefill_submit(state, &cmd, chunk, row_work) or_return
+		offset += chunk
 	}
 	state.pos = start_pos + len(next_tokens)
 	return .None
@@ -2179,9 +2214,12 @@ qwen4_mtp_vk_append_kv_host :: proc(
 	}
 	gpu := &state.gpu
 	slot_stride := dims.hidden + dims.width
+	row_work := u64(dims.hidden) * u64(dims.width)
 	state.err = .None
-	for offset := 0; offset < len(next_tokens); offset += QWEN4_MTP_KV_BATCH_MAX {
-		chunk := min(QWEN4_MTP_KV_BATCH_MAX, len(next_tokens)-offset)
+	state.submit.timing = &state.kv_prefill_timing
+	defer state.submit.timing = nil
+	for offset := 0; offset < len(next_tokens); {
+		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work)
 		raw := mtp_host_f32(gpu.raw_input, chunk*slot_stride)
 		for i in 0 ..< chunk {
 			base := i*slot_stride
@@ -2194,6 +2232,7 @@ qwen4_mtp_vk_append_kv_host :: proc(
 		if cmd_err != .None {
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
+		state.kv_prefill_timing.max_ns = 0
 		for i in 0 ..< chunk {
 			base := u32(i*slot_stride)
 			qwen4_mtp_vk_record_kv_one(
@@ -2207,12 +2246,8 @@ qwen4_mtp_vk_append_kv_host :: proc(
 			vk.cmd_abandon_reuse(&cmd)
 			return state.err
 		}
-		if submit_err := vk.cmd_end_and_submit_reuse(&state.ctx, &cmd, &state.submit); submit_err != .None {
-			return qwen4_mtp_vk_fail(state, submit_err)
-		}
-		if wait_err := vk.cmd_wait_reuse(&state.ctx, &state.submit); wait_err != .None {
-			return qwen4_mtp_vk_fail(state, wait_err)
-		}
+		mtp_prefill_submit(state, &cmd, chunk, row_work) or_return
+		offset += chunk
 	}
 	state.pos = start_pos + len(next_tokens)
 	return .None

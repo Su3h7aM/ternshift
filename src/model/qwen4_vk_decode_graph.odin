@@ -216,6 +216,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 		return .None
 	}
 	slots.route_cached = false
+	slots.route.layer = layer
 	command, err := vk.cmd_begin_reuse(&executor.ctx, &slots.route)
 	if err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -251,6 +252,8 @@ qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		return .None
 	}
 	slots.experts_cached = false
+	slots.experts.layer = layer
+	slots.experts.phase = .Experts
 	command, err := vk.cmd_begin_reuse(&executor.ctx, &slots.experts)
 	if err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -434,7 +437,7 @@ qwen4_vk_decode_graph_run :: proc(
 		graph.submitted += 1
 		executor.counters.expert_dispatches += u64(2*len(graph.groups)+5)
 		wait_start := qwen4_vk_hybrid_tick(executor)
-		if wait_err := vk.wait_timeline_semaphore(&executor.ctx, graph.ready, graph.ready_value); wait_err != .None {
+		if wait_err := vk.wait_timeline_semaphore(&executor.ctx, graph.ready, graph.ready_value, "Qwen4 decode routes", layer); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
 		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)

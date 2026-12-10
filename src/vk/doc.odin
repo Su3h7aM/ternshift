@@ -11,6 +11,9 @@
 //
 // metrics.odin collects optional submission and dispatch timestamps, host
 // fence waits, and latency histograms through the existing command paths.
+// work_budget.odin defines profile deadlines and adapts prefill batch sizes
+// from completed submissions. A failed wait with work possibly still pending
+// stops further submissions and leaves those Vulkan objects for process exit.
 // transfer_ring.odin stages slab uploads in reusable coherent GTT slots.
 // The compute queue acquires only values the host has observed as complete.
 // Each context supports one active upload ring.

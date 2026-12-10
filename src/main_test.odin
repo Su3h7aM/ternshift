@@ -146,16 +146,16 @@ options_quant_bench_accepts_its_documented_set :: proc(t: ^testing.T) {
 }
 
 @(test)
-session_prefill_chunk_slices_only_balanced_vulkan :: proc(t: ^testing.T) {
-	cpu := Session{gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS}
+session_prefill_chunk_leaves_row_sizing_to_vulkan :: proc(t: ^testing.T) {
+	cpu: Session
 	testing.expect_value(t, session_prefill_chunk(&cpu), PREFILL_CHUNK)
 
 	engine := new(Lfm3_Vk_Engine)
 	defer free(engine)
-	vk_session := Session{engine = engine, gpu_submit_tokens = model.BALANCED_GPU_SUBMIT_TOKENS}
+	vk_session := Session{engine = engine, exec_profile = .Balanced}
 	testing.expect_value(t, session_prefill_chunk(&vk_session), PREFILL_CHUNK)
 
-	vk_session.gpu_submit_tokens = 0
+	vk_session.exec_profile = .Performance
 	testing.expect_value(t, session_prefill_chunk(&vk_session), PREFILL_CHUNK)
 }
 

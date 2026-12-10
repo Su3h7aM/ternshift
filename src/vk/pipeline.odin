@@ -294,7 +294,7 @@ create_loaded_compute_pipeline :: proc(
 
 // Destroys the pipeline, its layout and its descriptor set layout.
 destroy_compute_pipeline :: proc(ctx: ^Compute_Context, pipeline: ^Compute_Pipeline) {
-	if pipeline == nil {
+	if pipeline == nil || submission_wait_failed(ctx) {
 		return
 	}
 	if pipeline.pipeline != 0 {

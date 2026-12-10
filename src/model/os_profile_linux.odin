@@ -68,13 +68,6 @@ LINUX_IOPRIO_CLASS_IDLE :: 3
 // BALANCED_IOPRIO_LEVEL is the lowest best-effort level (7 of 0..7).
 BALANCED_IOPRIO_LEVEL :: 7
 
-// BALANCED_GPU_SUBMIT_TOKENS bounds one Vulkan prefill submission. A Polaris
-// compute dispatch cannot be preempted, so a balanced run slices long prompts
-// into small batches; 16 tokens is about 15 ms at the measured ~1k tok/s LFM3
-// prefill, which keeps a frame's worth of GPU free for the compositor. A single
-// decode token is already about one frame and is never split.
-BALANCED_GPU_SUBMIT_TOKENS :: 16
-
 // LINUX_DRM_CARD_SCAN_LIMIT bounds the /sys/class/drm/card<N> probe.
 LINUX_DRM_CARD_SCAN_LIMIT :: 16
 
@@ -104,11 +97,9 @@ Scheduling_Hints :: struct {
 }
 
 // Gpu_Hints is the device side of a profile. `low_priority` requests a low
-// global queue priority when the driver advertises the extension;
-// `submit_slice_tokens` is zero when a forward batch goes in one submission.
+// global queue priority when the family supports it.
 Gpu_Hints :: struct {
-	low_priority:        bool,
-	submit_slice_tokens: int,
+	low_priority: bool,
 }
 
 // Resource_Budget is what one run may use: worker threads, VRAM, and RAM for the
@@ -150,7 +141,7 @@ os_profile_scheduling_hints :: proc(profile: Execution_Profile) -> Scheduling_Hi
 os_profile_gpu_hints :: proc(profile: Execution_Profile) -> Gpu_Hints {
 	switch profile {
 	case .Balanced:
-		return {low_priority = true, submit_slice_tokens = BALANCED_GPU_SUBMIT_TOKENS}
+		return {low_priority = true}
 	case .Performance:
 		return {}
 	}

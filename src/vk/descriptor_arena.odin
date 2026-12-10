@@ -44,7 +44,7 @@ descriptor_arena_create :: proc(
 }
 
 descriptor_arena_destroy :: proc(ctx: ^Compute_Context, arena: ^Descriptor_Arena) {
-	if arena == nil {
+	if arena == nil || submission_wait_failed(ctx) {
 		return
 	}
 	if arena.pool != 0 {
