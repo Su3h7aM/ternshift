@@ -309,8 +309,9 @@ command_bench :: proc(args: []string) {
 			bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 			stats, pending, enabled := model.qwen4_expert_prediction_stats(&engine.exec)
 			fmt.eprintfln(
-				"bench untimed expert prediction: enabled=%v submitted=%d bytes=%d ready_hits=%d unavailable=%d wrong_route=%d interrupted=%d pending=%v",
-				enabled, stats.submitted, stats.bytes, stats.ready_hits, stats.unavailable, stats.wrong_route, stats.interrupted, pending,
+				"bench untimed expert prediction: enabled=%v submitted=%d bytes=%d ready_hits=%d unavailable=%d wrong_route=%d interrupted=%d confident=%d skipped_cap=%d skipped_ring=%d skipped_backoff=%d skipped_admit=%d pending=%v",
+				enabled, stats.submitted, stats.bytes, stats.ready_hits, stats.unavailable, stats.wrong_route, stats.interrupted,
+				stats.confident, stats.skipped_cap, stats.skipped_ring, stats.skipped_backoff, stats.skipped_admit, pending,
 			)
 		}
 	}
