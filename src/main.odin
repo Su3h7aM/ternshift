@@ -12,6 +12,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import model "./model"
 import "vk"
 
 // VERSION is the reported CLI version.
@@ -88,7 +89,7 @@ usage:
       [--ngram <file.gguf>]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--accuracy exact|fast] [--profile-vk] [--mtp] [--chat [--system <text>]]
+      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]
@@ -134,7 +135,8 @@ options:
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
-  --mtp opts into experimental speculative decoding for greedy Qwen4 Vulkan run.
+  --mtp N opts into experimental speculative decoding predicting N draft tokens
+      per step (1..%d, 0 disables) for greedy Qwen4 Vulkan run.
   --metrics reports per-phase inference and GPU responsiveness metrics.
   --metrics-json <path> also writes per-step measurements and a Perfetto timeline.
   --metrics-window N sets the target tokens per throughput window (default 1000).
@@ -149,6 +151,7 @@ options:
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
 		VERSION,
+		model.QWEN4_VK_SPEC_MAX_DRAFT_MTP,
 	)
 }
 
@@ -158,7 +161,7 @@ MAX_THREADS :: 1024
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", "mtp"}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics"}
 
 NGRAM_OPTION :: "ngram"
 

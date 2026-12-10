@@ -1,21 +1,54 @@
 package main
 
+import "core:fmt"
 import "core:math"
 import "core:testing"
 import model "./model"
 
 @(test)
-mtp_option_is_opt_in :: proc(t: ^testing.T) {
-	cases := [?]struct{ args: []string, enabled: bool }{
-		{[]string{"model.gguf"}, false},
-		{[]string{"model.gguf", "--mtp"}, true},
-		{[]string{"model.gguf", "--mtp=off"}, false},
+mtp_option_parses_draft_count :: proc(t: ^testing.T) {
+	max_str := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
+	cases := [?]struct {
+		args:   []string,
+		drafts: int,
+	}{
+		{[]string{"model.gguf"}, 0},
+		{[]string{"model.gguf", "--mtp", "0"}, 0},
+		{[]string{"model.gguf", "--mtp=0"}, 0},
+		{[]string{"model.gguf", "--mtp", "1"}, 1},
+		{[]string{"model.gguf", "--mtp", "2"}, 2},
+		{[]string{"model.gguf", "--mtp=3"}, 3},
+		{[]string{"model.gguf", "--mtp", max_str}, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP},
 	}
 	for config in cases {
 		options := options_parse(config.args, []string{"mtp"})
 		defer options_destroy(&options)
 		testing.expect_value(t, len(options.positional), 1)
-		testing.expect_value(t, option_flag(&options, "mtp"), config.enabled)
+		drafts, failure := parse_mtp_option(&options)
+		testing.expect_value(t, failure, "")
+		testing.expect_value(t, drafts, config.drafts)
+	}
+}
+
+@(test)
+mtp_option_rejects_invalid_and_out_of_range_values :: proc(t: ^testing.T) {
+	over_max := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)
+	bad_cases := [?][]string{
+		{"model.gguf", "--mtp="},
+		{"model.gguf", "--mtp=off"},
+		{"model.gguf", "--mtp=on"},
+		{"model.gguf", "--mtp", "abc"},
+		{"model.gguf", "--mtp", "1.5"},
+		{"model.gguf", "--mtp", "-1"},
+		{"model.gguf", "--mtp", over_max},
+		{"model.gguf", "--mtp", "--prompt"},
+	}
+	for args in bad_cases {
+		options := options_parse(args, []string{"mtp", "prompt"})
+		defer options_destroy(&options)
+		drafts, failure := parse_mtp_option(&options)
+		testing.expect_value(t, drafts, 0)
+		testing.expectf(t, failure != "", "expected error for args %v", args)
 	}
 }
 

@@ -285,8 +285,8 @@ command_run :: proc(args: []string) {
 		repeat_last_n  = 64,
 		seed           = option_u64(&options, "seed", 1),
 	}
-	mtp := option_flag(&options, "mtp")
-	if mtp && (!greedy_decode_params(params) || device == .Cpu) {
+	mtp_drafts := option_mtp_drafts(&options)
+	if mtp_drafts > 0 && (!greedy_decode_params(params) || device == .Cpu) {
 		fail("--mtp requires greedy sampling on the Qwen4 Vulkan backend")
 	}
 
@@ -296,7 +296,7 @@ command_run :: proc(args: []string) {
 	session, opened := open_session(
 		path, ctx, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
-		qwen4_mtp = mtp,
+		qwen4_mtp = mtp_drafts > 0,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 	)
 	if !opened {
@@ -358,7 +358,7 @@ command_run :: proc(args: []string) {
 	defer model.qwen4_mtp_weights_destroy(&mtp_weights)
 	defer model.qwen4_vk_spec_destroy(&spec)
 	spec_engine: ^Qwen4_Vk_Engine
-	if mtp {
+	if mtp_drafts > 0 {
 		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
 		if !on_gpu || !engine.exec.trunk_enabled {
 			fail("--mtp requires the Qwen4 Vulkan trunk")
@@ -371,7 +371,7 @@ command_run :: proc(args: []string) {
 		if init_err := model.qwen4_vk_spec_init(
 			&spec, &engine.exec, &engine.state, &mtp_weights,
 			{
-				enable_mtp = true, max_draft_mtp = model.QWEN4_VK_SPEC_DEFAULT_DRAFT, mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST,
+				enable_mtp = true, max_draft_mtp = mtp_drafts, mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST,
 				mtp_gpu = {resident_experts = model.QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
 			}, &engine.pool,
 		); init_err != .None {
@@ -398,7 +398,7 @@ command_run :: proc(args: []string) {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
-	queue: [model.LFM3_VK_CHAIN_MAX_STEPS]i32
+	queue: [max(model.LFM3_VK_CHAIN_MAX_STEPS, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)]i32
 	queue_len, queue_head := 0, 0
 	stop_tokens := [2]i32{session.tokenizer.config.eos_id, im_end if chat else -1}
 	pending: i32 = -1
@@ -484,6 +484,33 @@ command_run :: proc(args: []string) {
 		generation_seconds,
 		ttft_seconds,
 	)
+}
+
+// parse_mtp_option reads `--mtp` as the number of draft tokens per step.
+// Absent or 0 disables MTP; 1..=QWEN4_VK_SPEC_MAX_DRAFT_MTP enables it.
+@(private)
+parse_mtp_option :: proc(options: ^Options) -> (drafts: int, failure: string) {
+	value, found := options.named["mtp"]
+	if !found {
+		return 0, ""
+	}
+	parsed, ok := strconv.parse_int(value)
+	if !ok {
+		return 0, fmt.tprintf("option --mtp needs an integer, got %q", value)
+	}
+	if parsed < 0 || parsed > model.QWEN4_VK_SPEC_MAX_DRAFT_MTP {
+		return 0, fmt.tprintf("option --mtp must be between 0 and %d, got %d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP, parsed)
+	}
+	return parsed, ""
+}
+
+@(private)
+option_mtp_drafts :: proc(options: ^Options) -> int {
+	drafts, failure := parse_mtp_option(options)
+	if failure != "" {
+		fail(failure)
+	}
+	return drafts
 }
 
 // greedy_decode_params reports whether `params` make the sampler a plain argmax:
