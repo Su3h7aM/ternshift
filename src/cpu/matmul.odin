@@ -222,7 +222,15 @@ dot_row_group :: proc(
 			dot_iq4_xs_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_XS), len(q8_k[0]), k_ptrs, dst)
 		case .IQ4_NL:
 			dot_iq4_nl_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_NL), len(q8_0[0]), q8_ptrs, dst)
-		case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+		case .IQ3_S:
+			when TL == 1 {
+				for row in 0..<MAT_ROWS_PER_TILE {
+					out[row][0] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[0], q8_k[0], q8_0[0])
+				}
+			} else {
+				dot_iq3_s_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_S), len(q8_k[0]), k_ptrs, dst)
+			}
+		case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ1_M:
 			for lane in 0..<TL {
 				for row in 0..<MAT_ROWS_PER_TILE {
 					out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])

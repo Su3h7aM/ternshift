@@ -688,6 +688,50 @@ when AVX2_KERNELS {
 		return sum
 	}
 
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq3_s_multi_avx2 :: proc(
+		weights: [4][^]quant.Block_IQ3_S,
+		nb: int,
+		acts: [$TL][^]quant.Block_Q8_K,
+		out: [^]f32,
+	) {
+		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
+		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
+		shifts := x86._mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)
+		for row in 0..<4 {
+			for start := 0; start < TL; start += 2 {
+				sums: [2]f32
+				for bi in 0..<nb {
+					block := &weights[row][bi]
+					acc: [2]x86.__m256i
+					for group in 0..<quant.QK_K/32 {
+						low := x86._mm256_cvtepu8_epi32(x86._mm_loadl_epi64(cast(^x86.__m128i)&block.qs[group*8]))
+						high := x86._mm256_sllv_epi32(x86._mm256_set1_epi32(i32(block.qh[group])), shifts)
+						indices := x86._mm256_or_si256(low, x86._mm256_and_si256(high, x86._mm256_set1_epi32(256)))
+						grid := x86._mm256_i32gather_epi32(cast(^i32)&quant.IQ3S_GRID[0], indices, 4)
+						flags := intrinsics.unaligned_load(cast(^i32)&block.signs[group*4])
+						signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(flags), sign_bytes)
+						negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
+						signed_grid := x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
+						scale := (block.scales[group/2] >> u8(4*(group%2))) & 15
+						factor := x86._mm256_set1_epi16(i16(2*scale+1))
+						#unroll for lane in 0..<2 {
+							pairs := mul_add_i8(load_u8x32(&acts[start+lane][bi].qs[group*32]), signed_grid)
+							acc[lane] = x86._mm256_add_epi32(acc[lane], x86._mm256_madd_epi16(pairs, factor))
+						}
+					}
+					#unroll for lane in 0..<2 {
+						halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc[lane]), x86._mm256_extracti128_si256(acc[lane], 1))
+						sums[lane] += quant.f16_to_f32(block.d)*acts[start+lane][bi].d*f32(hsum_i32x4(halves))
+					}
+				}
+				#unroll for lane in 0..<2 {
+					out[row*TL+start+lane] = sums[lane]
+				}
+			}
+		}
+	}
+
 	@(private = "file", enable_target_feature = VEC_FEATURES)
 	iq4_xs_row_n :: proc "c" (
 		w: [^]quant.Block_IQ4_XS,

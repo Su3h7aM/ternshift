@@ -38,6 +38,66 @@ iq2_s_signed_grid_dot :: proc(t: ^testing.T) {
 }
 
 @(test)
+iq3_s_multi_activation_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		weights: [4][3]quant.Block_IQ3_S
+		activations: [8][3]quant.Block_Q8_K
+		weight_ptrs: [4][^]quant.Block_IQ3_S
+		act_ptrs: [8][^]quant.Block_Q8_K
+		for &row, row_index in weights {
+			weight_ptrs[row_index] = &row[0]
+			for &block, block_index in row {
+				block.d = quant.f32_to_f16(f32(row_index+block_index+1)*0.125)
+				for &value, index in block.qs {
+					value = u8((index*37+row_index*19+block_index)%256)
+				}
+				for &value, index in block.qh {
+					value = u8((index*73+row_index*47+block_index)%256)
+				}
+				for &value, index in block.signs {
+					value = u8((index*41+row_index*17+block_index)%256)
+				}
+				for &value, index in block.scales {
+					value = u8((index*31+row_index*59+block_index)%256)
+				}
+			}
+		}
+		for &row, lane in activations {
+			act_ptrs[lane] = &row[0]
+			for &block, bi in row {
+				block.d = f32(lane+bi+1)*0.03125
+				for &value, index in block.qs {
+					value = i8((index*37+lane*11+bi)%256-128)
+				}
+			}
+		}
+		out: [4][8]f32
+		dot_iq3_s_multi_avx2(weight_ptrs, 3, act_ptrs, &out[0][0])
+		for row in 0..<4 {
+			for lane in 0..<8 {
+				testing.expect_value(t, out[row][lane], dot_iq3_s_q8_k(weights[row][:], activations[lane][:]))
+			}
+		}
+		for width in 2..=4 {
+			if width == 3 {
+				continue
+			}
+			result: [32]f32
+			if width == 2 {
+				dot_iq3_s_multi_avx2(weight_ptrs, 3, [2][^]quant.Block_Q8_K{act_ptrs[0], act_ptrs[1]}, &result[0])
+			} else {
+				dot_iq3_s_multi_avx2(weight_ptrs, 3, [4][^]quant.Block_Q8_K{act_ptrs[0], act_ptrs[1], act_ptrs[2], act_ptrs[3]}, &result[0])
+			}
+			for row in 0..<4 {
+				for lane in 0..<width {
+					testing.expect_value(t, result[row*width+lane], out[row][lane])
+				}
+			}
+		}
+	}
+}
+
+@(test)
 iq3_s_signed_grid_dot :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		blocks: [2]quant.Block_IQ3_S
