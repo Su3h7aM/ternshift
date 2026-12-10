@@ -1496,7 +1496,7 @@ qwen4_vk_hybrid_batched_format :: proc(
 qwen4_vk_hybrid_batched_iq_shaders :: proc(dtype: tensor.DType) -> (gate_up, down: string) {
 	#partial switch dtype {
 	case .IQ1_M:
-		return "qwen4_moe_batched_iq1_m_gate_up.spv", ""
+		return "qwen4_moe_batched_iq1_m_gate_up.spv", "qwen4_moe_batched_iq1_m_down.spv"
 	case .IQ2_XXS:
 		return "qwen4_moe_batched_iq2_xxs_gate_up.spv", "qwen4_moe_batched_iq2_xxs_down.spv"
 	case .IQ2_XS:

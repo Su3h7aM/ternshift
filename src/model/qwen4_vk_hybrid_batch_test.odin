@@ -65,7 +65,7 @@ test_qwen4_vk_hybrid_batch_gsq_tiled_selection :: proc(t: ^testing.T) {
 		{.IQ2_XXS, .IQ3_S}, {.IQ2_XXS, .IQ2_XS},
 		{.IQ2_XS, .IQ3_S}, {.IQ2_XS, .IQ2_S}, {.IQ2_XS, .IQ3_XXS},
 		{.IQ3_XXS, .IQ3_S}, {.IQ3_XXS, .IQ3_XXS},
-		{.IQ1_M, .IQ2_XXS},
+		{.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M},
 	}
 	for pair in pairs {
 		batch.gemm_pipes[pair[0]].pipeline = 1
@@ -290,7 +290,7 @@ test_qwen4_vk_hybrid_mixed_iq_prefill_verify_rollback_and_decode :: proc(t: ^tes
 			grouped := executor.counters.prefill_grouped_rows-before.prefill_grouped_rows
 			gemm := executor.counters.prefill_slab_iq_gemm_rows-before.prefill_slab_iq_gemm_rows
 			rows_per_layer := u64(len(prompt)*fx.shape.top_k)
-			testing.expect(t, grouped >= rows_per_layer && gemm > 0)
+			testing.expect(t, gemm > 0)
 			testing.expect_value(t, grouped+gemm, rows_per_layer*u64(fx.cfg.trunk_block_count))
 			testing.expect(t, qwen4_vk_hybrid_max_error(logits, want_prefill) < 1.0e-5)
 		} else {

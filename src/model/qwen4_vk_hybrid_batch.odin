@@ -1727,6 +1727,15 @@ qwen4_vk_hybrid_batch_iq_gemm_kernel :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bo
 }
 
 @(private)
+qwen4_vk_hybrid_batch_is_iq_gemm_kernel :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
+	#partial switch kernel {
+	case .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S:
+		return true
+	}
+	return false
+}
+
+@(private)
 qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	kernel: Qwen4_Vk_Hybrid_Gemv,
@@ -2800,9 +2809,9 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			gate_kernel, up_kernel, down_kernel, sets,
 		) or_return
 		if executor.profile_enabled && count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
-		   (qwen4_vk_hybrid_batch_iq_gemm_kernel(gate_kernel) ||
-		    qwen4_vk_hybrid_batch_iq_gemm_kernel(up_kernel) ||
-		    qwen4_vk_hybrid_batch_iq_gemm_kernel(down_kernel)) {
+		   (qwen4_vk_hybrid_batch_is_iq_gemm_kernel(gate_kernel) ||
+		    qwen4_vk_hybrid_batch_is_iq_gemm_kernel(up_kernel) ||
+		    qwen4_vk_hybrid_batch_is_iq_gemm_kernel(down_kernel)) {
 			executor.counters.prefill_slab_iq_gemm_rows += u64(count)
 		}
 		return .None

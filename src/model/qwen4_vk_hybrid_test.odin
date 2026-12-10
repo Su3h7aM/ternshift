@@ -2305,12 +2305,11 @@ test_qwen4_vk_hybrid_batched_format_selects_supported_dtypes :: proc(t: ^testing
 		{.IQ2_XXS, .IQ3_S}, {.IQ2_XXS, .IQ2_XS},
 		{.IQ2_XS, .IQ3_S}, {.IQ2_XS, .IQ2_S}, {.IQ2_XS, .IQ3_XXS},
 		{.IQ3_XXS, .IQ3_S}, {.IQ3_XXS, .IQ3_XXS},
-		{.IQ1_M, .IQ2_XXS},
+		{.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M}, {.IQ3_S, .IQ1_M},
 	}) {
 		testing.expect_value(t, qwen4_vk_hybrid_batched_format(pair[0], pair[0], pair[1], 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ)
 	}
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ2_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
-	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ3_S, .IQ1_M, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q6_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q5_K, .Q5_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
@@ -2589,7 +2588,7 @@ test_qwen4_vk_hybrid_batched_parity_iq3_s :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_hybrid_batched_parity_mixed_iq :: proc(t: ^testing.T) {
 	for pair in ([?][2]tensor.DType{
-		{.IQ1_M, .IQ2_XXS}, {.IQ2_XXS, .IQ2_XS}, {.IQ2_XS, .IQ3_XXS},
+		{.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M}, {.IQ2_XXS, .IQ2_XS}, {.IQ2_XS, .IQ3_XXS},
 		{.IQ3_XXS, .IQ3_S}, {.IQ2_S, .IQ2_S},
 	}) {
 		qwen4_vk_hybrid_batched_parity(t, pair[0], pair[1])
