@@ -525,6 +525,13 @@ Residency_Stats :: struct {
 	hits_ratio:    f64,
 }
 
+@(private)
+Residency_Event :: struct {
+	step: u64,
+	slot, layer, expert: i32,
+	kind: enum { Admission, Eviction },
+}
+
 // Residency_Manager is the three-tier placement state: a global dynamic slab
 // cache over every routed expert of the model, plus the promotion policy that
 // decides which experts deserve L1.
@@ -557,6 +564,8 @@ Residency_Manager :: struct {
 	expert_misses:           u64,
 	promotions:              u64,
 	evictions:               u64,
+	recent_events:           [16]Residency_Event,
+	event_count:             u64,
 }
 
 // residency_manager_init allocates the expert table and the slab table for the
@@ -846,6 +855,7 @@ residency_place_expert :: proc(manager: ^Residency_Manager, slab, layer, expert:
 	manager.used_slabs = max(manager.used_slabs, slab+1)
 	manager.slab_for_expert[layer*manager.expert_count+expert] = i32(slab)
 	manager.slabs[slab] = {true, i32(layer), i32(expert), prefill_hits}
+	residency_record_event(manager, {manager.step, i32(slab), i32(layer), i32(expert), .Admission})
 	if prefill_hits == 0 {
 		manager.decode_layers[layer].protected_slabs += 1
 	} else {
@@ -880,8 +890,15 @@ residency_evict_slab :: proc(manager: ^Residency_Manager, slab_index: int, step:
 		stat.demoted = true
 		stat.demote_step = step
 	}
+	residency_record_event(manager, {step, i32(slab_index), slab.layer, slab.expert, .Eviction})
 	residency_clear_slab(manager, slab_index)
 	manager.evictions += 1
+}
+
+@(private)
+residency_record_event :: proc(manager: ^Residency_Manager, event: Residency_Event) {
+	manager.recent_events[manager.event_count % len(manager.recent_events)] = event
+	manager.event_count += 1
 }
 
 @(private)
