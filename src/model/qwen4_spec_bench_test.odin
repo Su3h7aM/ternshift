@@ -289,9 +289,13 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		prefix_len := context_size - 96
 		prefix_ids := background_ids[:prefix_len]
 		fmt.printf("[qwen4-spec] prefill prefix for %d tokens\n", context_size)
+		prefix_stamp := desktop_probe_stamp(desktop)
 		if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prefix_ids, 0, false);
 		   !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 			return
+		}
+		if prefix_stamp > 0 {
+			desktop_probe_phase(desktop, fmt.tprintf("%d shared prefix prefill", context_size), prefix_stamp)
 		}
 		if err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 			return
@@ -313,9 +317,13 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			if err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 				return
 			}
+			suffix_stamp := desktop_probe_stamp(desktop)
 			logits, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt[prefix_len:], prefix_len)
 			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 				return
+			}
+			if suffix_stamp > 0 {
+				desktop_probe_phase(desktop, fmt.tprintf("%s %d suffix prefill", prompt_case.name, context_size), suffix_stamp)
 			}
 			seed := argmax(logits)
 			if !testing.expect(t, seed >= 0) {
@@ -367,11 +375,15 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				"plain" if plain_only else "plain-matched-budget", rate, reference_hash, plain_hit_pct)
 			plain_profile, plain_counters := executor.profile, executor.counters
 			qwen4_state_reset(&state)
+			prefill_stamp := desktop_probe_stamp(desktop)
 			prefill_start := time.tick_now()
 			_, prefill_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt, 0, true)
 			prefill_elapsed := time.tick_since(prefill_start)
 			if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
 				return
+			}
+			if prefill_stamp > 0 {
+				desktop_probe_phase(desktop, fmt.tprintf("%s %d full prefill", prompt_case.name, context_size), prefill_stamp)
 			}
 			fmt.printf(
 				"[qwen4-spec] %s %d prefill %.2f tok/s, driver VRAM %.2f MiB, accounted %.2f MiB\n",
