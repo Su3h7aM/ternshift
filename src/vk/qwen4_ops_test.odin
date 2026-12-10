@@ -323,7 +323,9 @@ qwen4_benchmark_gemv :: proc(
 		return 0
 	}
 	defer destroy_buffer(ctx, &x_buffer)
-	output_count := n * (GEMV_WARMUP_DISPATCHES + GEMV_BENCH_DISPATCHES)
+	warmup_dispatches := gemv_bench_dispatch_count(u64(len(weights)), GEMV_BENCH_WARMUP_BYTES, GEMV_WARMUP_DISPATCHES)
+	bench_dispatches := gemv_bench_dispatch_count(u64(len(weights)), GEMV_BENCH_PASS_BYTES, GEMV_BENCH_DISPATCHES)
+	output_count := n * (warmup_dispatches + bench_dispatches)
 	output_buffer, output_ok := qwen4_buffer_create(t, ctx, u64(output_count*size_of(f32)), .Device_Local)
 	if !output_ok {
 		return 0
@@ -352,12 +354,12 @@ qwen4_benchmark_gemv :: proc(
 		testing.expectf(t, false, "%s bind: %s", label, vk_error_string(bind_err))
 		return 0
 	}
-	for index in 0..<GEMV_WARMUP_DISPATCHES {
+	for index in 0..<warmup_dispatches {
 		gemv_dispatch(&command, ctx, &pipeline.pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
 	}
 	for pass in 0..<GEMV_BENCH_PASSES {
 		cmd_write_timestamp(&command, &queries, u32(2*pass))
-		for index in 0..<GEMV_BENCH_DISPATCHES {
+		for index in 0..<bench_dispatches {
 			gemv_dispatch(
 				&command,
 				ctx,
@@ -366,7 +368,7 @@ qwen4_benchmark_gemv :: proc(
 				k,
 				unit,
 				GEMV_ROWS_PER_LANE,
-				(GEMV_WARMUP_DISPATCHES+index)*n,
+				(warmup_dispatches+index)*n,
 			)
 		}
 		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
@@ -391,8 +393,8 @@ qwen4_benchmark_gemv :: proc(
 	if best_ns == 0 {
 		return 0
 	}
-	gb_per_second := f64(len(weights) * GEMV_BENCH_DISPATCHES) / f64(best_ns)
-	fmt.printfln("%s %dx%d: %v GB/s after %d warmup dispatches", label, n, k, gb_per_second, GEMV_WARMUP_DISPATCHES)
+	gb_per_second := f64(len(weights) * bench_dispatches) / f64(best_ns)
+	fmt.printfln("%s %dx%d: %v GB/s after %d warmup dispatches", label, n, k, gb_per_second, warmup_dispatches)
 	return gb_per_second
 }
 

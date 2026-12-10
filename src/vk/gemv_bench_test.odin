@@ -15,6 +15,16 @@ GEMV_BENCH_DISPATCHES :: 50
 // without them the first measured matrix runs in the low DPM state.
 GEMV_WARMUP_DISPATCHES :: 400
 GEMV_BENCH_PASSES :: 3
+// Byte budgets for single-submission GPU microbenchmarks so large matrices
+// stay near ~50 ms and never approach the 1 s GPU watchdog or 2 s ring timeout.
+GEMV_BENCH_WARMUP_BYTES :: u64(4) << 30
+GEMV_BENCH_PASS_BYTES :: u64(2) << 30
+
+// Returns how many dispatches of `weight_bytes` fit within `budget`, clamped to `4..cap`.
+gemv_bench_dispatch_count :: proc(weight_bytes, budget: u64, cap: int) -> int {
+	count := int(budget / max(weight_bytes, 1))
+	return clamp(count, 4, cap)
+}
 
 // Elements decoded by one lane in one "unit": a Q4_K/Q5_K unit is one 16-byte
 // qs vector and a Q6_K unit is one 16-byte ql vector, so each covers 32 elements
@@ -450,7 +460,9 @@ benchmark_gemv :: proc(
 	}
 	defer destroy_buffer(ctx, &x_buffer)
 
-	y_count := n * (GEMV_WARMUP_DISPATCHES + GEMV_BENCH_DISPATCHES)
+	warmup_dispatches := gemv_bench_dispatch_count(u64(len(weights)), GEMV_BENCH_WARMUP_BYTES, GEMV_WARMUP_DISPATCHES)
+	bench_dispatches := gemv_bench_dispatch_count(u64(len(weights)), GEMV_BENCH_PASS_BYTES, GEMV_BENCH_DISPATCHES)
+	y_count := n * (warmup_dispatches + bench_dispatches)
 	y_buffer, y_err := create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)
 	testing.expectf(t, y_err == .None, "%s benchmark output buffer: %s", label, vk_error_string(y_err))
 	if y_err != .None {
@@ -485,13 +497,13 @@ benchmark_gemv :: proc(
 		testing.expectf(t, false, "%s benchmark descriptor bind: %s", label, vk_error_string(bind_err))
 		return
 	}
-	for index in 0..<GEMV_WARMUP_DISPATCHES {
+	for index in 0..<warmup_dispatches {
 		gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
 	}
 	for pass in 0..<GEMV_BENCH_PASSES {
 		cmd_write_timestamp(&command, &queries, u32(2*pass))
-		for index in 0..<GEMV_BENCH_DISPATCHES {
-			output_offset := (GEMV_WARMUP_DISPATCHES + index) * n
+		for index in 0..<bench_dispatches {
+			output_offset := (warmup_dispatches + index) * n
 			gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, output_offset)
 		}
 		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
@@ -519,8 +531,8 @@ benchmark_gemv :: proc(
 		return
 	}
 	total_ms := f64(best_ns) / 1_000_000.0
-	ms_per_dispatch := total_ms / f64(GEMV_BENCH_DISPATCHES)
-	effective_gb_per_second := f64(len(weights) * GEMV_BENCH_DISPATCHES) / f64(best_ns)
+	ms_per_dispatch := total_ms / f64(bench_dispatches)
+	effective_gb_per_second := f64(len(weights) * bench_dispatches) / f64(best_ns)
 	fmt.printfln(
 		"%s GEMV %dx%d: %v ms total, %v ms/dispatch, %v GB/s",
 		label,

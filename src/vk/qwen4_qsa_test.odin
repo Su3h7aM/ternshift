@@ -683,7 +683,10 @@ qwen4_gemv_f32_benchmark :: proc(
 		return 0
 	}
 	defer destroy_buffer(ctx, &activations_buffer)
-	output_count := n * (QWEN4_F32_GEMV_WARMUP_DISPATCHES + QWEN4_F32_GEMV_BENCH_DISPATCHES)
+	weight_bytes := u64(len(weights) * size_of(f32))
+	warmup_dispatches := gemv_bench_dispatch_count(weight_bytes, GEMV_BENCH_WARMUP_BYTES, QWEN4_F32_GEMV_WARMUP_DISPATCHES)
+	bench_dispatches := gemv_bench_dispatch_count(weight_bytes, GEMV_BENCH_PASS_BYTES, QWEN4_F32_GEMV_BENCH_DISPATCHES)
+	output_count := n * (warmup_dispatches + bench_dispatches)
 	output_buffer, output_ok := qwen4_buffer_create(t, ctx, u64(output_count*size_of(f32)), .Device_Local)
 	if !output_ok {
 		return 0
@@ -712,15 +715,15 @@ qwen4_gemv_f32_benchmark :: proc(
 		return 0
 	}
 	params := Qwen4_GEMV_F32_Params{n = u32(n), k = u32(k)}
-	for dispatch in 0..<QWEN4_F32_GEMV_WARMUP_DISPATCHES {
+	for dispatch in 0..<warmup_dispatches {
 		params.output_offset = u32(dispatch*n)
 		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
 		cmd_dispatch(&command, u32((n+3)/4))
 	}
 	for pass in 0..<QWEN4_F32_GEMV_BENCH_PASSES {
 		cmd_write_timestamp(&command, &queries, u32(2*pass))
-		for dispatch in 0..<QWEN4_F32_GEMV_BENCH_DISPATCHES {
-			output_index := QWEN4_F32_GEMV_WARMUP_DISPATCHES + dispatch
+		for dispatch in 0..<bench_dispatches {
+			output_index := warmup_dispatches + dispatch
 			params.output_offset = u32(output_index*n)
 			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
 			cmd_dispatch(&command, u32((n+3)/4))
@@ -746,13 +749,13 @@ qwen4_gemv_f32_benchmark :: proc(
 	if best_ns == 0 {
 		return 0
 	}
-	bandwidth := f64(len(weights)*size_of(f32)*QWEN4_F32_GEMV_BENCH_DISPATCHES) / f64(best_ns)
+	bandwidth := f64(len(weights)*size_of(f32)*bench_dispatches) / f64(best_ns)
 	fmt.printfln(
 		"F32 GEMV %dx%d: %v GB/s after %d warmup dispatches",
 		n,
 		k,
 		bandwidth,
-		QWEN4_F32_GEMV_WARMUP_DISPATCHES,
+		warmup_dispatches,
 	)
 	return bandwidth
 }

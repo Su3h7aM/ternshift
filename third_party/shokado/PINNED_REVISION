@@ -1,0 +1,14 @@
+upstream: https://github.com/shokado/shokado
+version: 0.1.1-alpha
+commit: 6eceee0bb121da408050d79a5162bf80756bf925
+license: MIT (see COPYRIGHT)
+
+Files vendored verbatim from upstream at the pinned commit:
+- bento.h (generated via `make unified` from upstream commit 6eceee0bb121da408050d79a5162bf80756bf925)
+- std.bento (copied from std/std.bento)
+- COPYRIGHT (copied from COPYRIGHT)
+
+Local wrapper files (not upstream):
+- bento_shim.h (minimal C ABI for Odin dynamic loading and AOT CLI)
+- bento_shim.c (single-TU implementation of bento.h + C ABI)
+- bento_cli.c (AOT compiler driver built to build/bento-compile)

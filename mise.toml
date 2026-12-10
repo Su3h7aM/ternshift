@@ -37,11 +37,28 @@ for package in src/*; do
   odin test "$package" $flags
 done'''
 
+[tasks.bento-lib]
+description = "Build the pinned Shokado/Bento shared library and AOT compiler driver"
+run = '''set -eu
+mkdir -p build/lib build/shaders/sbc
+cc="${CC:-clang}"
+"$cc" -std=c11 -O2 -DNDEBUG -fPIC -fvisibility=hidden -shared \
+  third_party/shokado/bento_shim.c -o build/lib/libternshift_bento.so
+"$cc" -std=c11 -O2 -DNDEBUG \
+  third_party/shokado/bento_cli.c -Lbuild/lib -Wl,-rpath,'$ORIGIN/lib' -lternshift_bento \
+  -o build/bento-compile
+./build/bento-compile --compile-sbc -o build/shaders/sbc/std.sbc third_party/shokado/std.bento'''
+
 [tasks.shaders]
-description = "Compile and validate all compute shaders"
+description = "Compile and validate all compute shaders (Bento via Shokado, plus any remaining GLSL during migration)"
+depends = ["bento-lib"]
 run = '''set -eu
 found=0
-mkdir -p build/shaders
+mkdir -p build/shaders build/shaders/sbc
+if [ -x shaders_bento/build.sh ]; then
+  found=1
+  ./shaders_bento/build.sh
+fi
 compile_shader() {
   shader="$1"
   output="$2"
