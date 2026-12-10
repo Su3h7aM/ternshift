@@ -1086,7 +1086,12 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	}
 	cfg := &fx.weights.cfg
 	top_k := cfg.expert_used_count
-	tokens := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
+	block := &fx.weights.blocks[0]
+	gate_k, _ := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up_k, _ := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down_k, _ := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	min_entries := qwen4_vk_hybrid_batch_offload_min_entries(gate_k, up_k, down_k, qwen4_vk_hybrid_batch_sdma_active(batch), true)
+	tokens := min_entries
 	ids := make([]i32, tokens*top_k)
 	defer delete(ids)
 	weights := make([]f32, tokens*top_k)
@@ -1114,7 +1119,7 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	testing.expect_value(t, gpu_on, tokens*top_k)
 	offloaded := 0
 	for bucket in batch.routes.offload_buckets {
-		testing.expectf(t, int(bucket.count) >= QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES, "offloaded bucket of %d entries is below the threshold", bucket.count)
+		testing.expectf(t, int(bucket.count) >= min_entries, "offloaded bucket of %d entries is below the threshold %d", bucket.count, min_entries)
 		testing.expect_value(t, int(bucket.slab_index), -1)
 		offloaded += int(bucket.count)
 	}
@@ -1133,7 +1138,7 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	testing.expect_value(t, gpu_on-gpu_off, offloaded)
 	// One entry short of the threshold changes nothing: the buckets stay on the
 	// CPU tier.
-	tokens = QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES-1
+	tokens = min_entries-1
 	if !testing.expect(t, build(batch, tokens, top_k, ids, weights), "small routes must build") {
 		return
 	}
@@ -2595,5 +2600,150 @@ test_qwen4_vk_hybrid_batch_gsq_verify_matches_decode :: proc(t: ^testing.T) {
 			diff := qwen4_vk_hybrid_max_error(got_logits[k*vocab:][:vocab], ref_logits[(r+k)*vocab:][:vocab])
 			testing.expectf(t, diff < 1.0e-3, "pos=%d max_diff=%g", start+r+k, diff)
 		}
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
+	// 12 experts with top_k=12 exceeds the old 8-miss cap and wraps both the
+	// multi-slot scratch ring and staging ring within each layer.
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.experts = 12
+	shape.top_k = 12
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	vocab := fx.weights.cfg.vocab_size
+	// 24 tokens hits the offload threshold in both SDMA (8) and fallback (24)
+	// modes so both paths stream all 12 experts per layer on the GPU.
+	prompt: [24]i32
+	for &token, index in prompt {
+		token = i32(index%7+1)
+	}
+
+	resident: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &resident) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&resident)
+	resident.residency.promote_min_hits = 1
+	qwen4_state_reset(&fx.state)
+	ref_out, ref_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &resident, prompt[:], 0, true)
+	if !testing.expectf(t, ref_err == .None, "resident ref: %s", qwen4_vk_hybrid_error_string(ref_err)) {
+		return
+	}
+	want := make([]f32, vocab)
+	defer delete(want)
+	copy(want, ref_out)
+
+	// Path A: async SDMA streaming (when dedicated transfer queue exists).
+	sdma_exec: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &sdma_exec) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&sdma_exec)
+	qwen4_vk_hybrid_set_freeze_promotions(&sdma_exec, true)
+	qwen4_state_reset(&fx.state)
+	before_a := qwen4_vk_hybrid_counters(&sdma_exec)
+	got_a, err_a := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &sdma_exec, prompt[:], 0, true)
+	if !testing.expectf(t, err_a == .None, "sdma offload: %s", qwen4_vk_hybrid_error_string(err_a)) {
+		return
+	}
+	after_a := qwen4_vk_hybrid_counters(&sdma_exec)
+	testing.expect_value(t, int(after_a.cpu_experts-before_a.cpu_experts), 0)
+	testing.expect_value(t, int(after_a.gpu_experts-before_a.gpu_experts), len(prompt)*shape.top_k*fx.cfg.trunk_block_count)
+	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_a)), 0)
+	if sdma_exec.ctx.has_dedicated_transfer && sdma_exec.ctx.caps.timeline_semaphore {
+		testing.expect(t, qwen4_vk_hybrid_batch_sdma_active(sdma_exec.batch))
+		testing.expect(t, sdma_exec.batch.offload_stream.submitted >= u64(shape.experts*fx.cfg.trunk_block_count))
+	}
+
+	// Path B: explicit fallback without dedicated transfer queue.
+	fallback: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &fallback) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&fallback)
+	fallback.ctx.has_dedicated_transfer = false
+	qwen4_vk_hybrid_set_freeze_promotions(&fallback, true)
+	qwen4_state_reset(&fx.state)
+	before_b := qwen4_vk_hybrid_counters(&fallback)
+	got_b, err_b := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &fallback, prompt[:], 0, true)
+	if !testing.expectf(t, err_b == .None, "fallback offload: %s", qwen4_vk_hybrid_error_string(err_b)) {
+		return
+	}
+	after_b := qwen4_vk_hybrid_counters(&fallback)
+	testing.expect(t, !qwen4_vk_hybrid_batch_sdma_active(fallback.batch))
+	testing.expect_value(t, int(after_b.cpu_experts-before_b.cpu_experts), 0)
+	testing.expect_value(t, int(after_b.gpu_experts-before_b.gpu_experts), len(prompt)*shape.top_k*fx.cfg.trunk_block_count)
+	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_b)), 0)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_mixed_iq_sdma_parity :: proc(t: ^testing.T) {
+	// Exercises mixed IQ expert dtypes (IQ2_XXS, IQ3_S, IQ4_XS, IQ1_M) through
+	// both <=16-token and <=32-token tiled GEMM paths and SDMA offload streaming.
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.width = 256
+	shape.ff = 256
+	shape.shared_ff = 256
+	shape.experts = 10
+	shape.top_k = 10
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape), "mixed iq fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x9e3779b97f4a7c15}
+	b0 := &fx.weights.blocks[0]
+	b0.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ2_XXS)
+	b0.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ2_XXS)
+	b0.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .IQ3_S)
+	b1 := &fx.weights.blocks[1]
+	b1.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ4_XS)
+	b1.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ4_XS)
+	b1.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .IQ1_M)
+
+	resident: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &resident) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&resident)
+	resident.residency.promote_min_hits = 1
+
+	offload: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &offload) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&offload)
+	qwen4_vk_hybrid_set_freeze_promotions(&offload, true)
+
+	// Test both <=16 tokens (10) and <=32 tokens (24) to cover both small-tile
+	// branches in qwen4_gemm_accumulate_128x64.glsl.
+	lengths := [2]int{10, 24}
+	vocab := fx.weights.cfg.vocab_size
+	want := make([]f32, vocab)
+	defer delete(want)
+	for n_tokens in lengths {
+		prompt := make([]i32, n_tokens)
+		defer delete(prompt)
+		for i in 0 ..< n_tokens {
+			prompt[i] = i32((i*5+1)%shape.vocab)
+		}
+		qwen4_state_reset(&fx.state)
+		ref_out, ref_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &resident, prompt, 0, true)
+		if !testing.expectf(t, ref_err == .None, "iq resident n=%d: %s", n_tokens, qwen4_vk_hybrid_error_string(ref_err)) {
+			return
+		}
+		copy(want, ref_out)
+
+		qwen4_state_reset(&fx.state)
+		got_out, got_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &offload, prompt, 0, true)
+		if !testing.expectf(t, got_err == .None, "iq offload n=%d: %s", n_tokens, qwen4_vk_hybrid_error_string(got_err)) {
+			return
+		}
+		testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_out)), 0)
 	}
 }

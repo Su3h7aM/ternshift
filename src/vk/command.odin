@@ -333,6 +333,23 @@ cmd_end_and_submit_reuse :: proc(
 	return cmd_submit_reuse(ctx, resources)
 }
 
+// cmd_end_and_submit_reuse_sync ends a recording and submits it on the compute
+// queue with optional timeline semaphore wait and signal points.
+cmd_end_and_submit_reuse_sync :: proc(
+	ctx: ^Compute_Context,
+	command: ^Command,
+	resources: ^Command_Resources,
+	wait_semaphore: vulkan.Semaphore = 0,
+	wait_value: u64 = 0,
+	signal_semaphore: vulkan.Semaphore = 0,
+	signal_value: u64 = 0,
+) -> Vk_Error {
+	if err := cmd_end_reuse(ctx, command, resources); err != .None {
+		return err
+	}
+	return cmd_submit_reuse_sync(ctx, resources, wait_semaphore, wait_value, signal_semaphore, signal_value)
+}
+
 cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Command_Resources) -> Vk_Error {
 	if ctx == nil || command == nil || resources == nil || !command.active ||
 	   resources.fence == 0 || resources.in_flight || command.buffer != resources.buffer {
@@ -401,6 +418,67 @@ cmd_submit_reuse :: proc(
 		if lead != nil {
 			metrics_cmd_discard(ctx, lead.buffer)
 		}
+		return submission_error(ctx, result)
+	}
+	resources.in_flight = true
+	return .None
+}
+
+// cmd_submit_reuse_sync submits a recorded command buffer on the compute queue
+// with optional timeline semaphore wait and signal points. Wait-stage covers
+// compute and transfer so cross-queue uploads become visible before shaders or
+// buffer copies read them.
+cmd_submit_reuse_sync :: proc(
+	ctx: ^Compute_Context,
+	resources: ^Command_Resources,
+	wait_semaphore: vulkan.Semaphore = 0,
+	wait_value: u64 = 0,
+	signal_semaphore: vulkan.Semaphore = 0,
+	signal_value: u64 = 0,
+) -> Vk_Error {
+	if wait_semaphore == 0 && signal_semaphore == 0 {
+		return cmd_submit_reuse(ctx, resources)
+	}
+	if ctx == nil || resources == nil || resources.buffer == nil || resources.fence == 0 ||
+	   resources.in_flight || !ctx.caps.timeline_semaphore {
+		return .Command_Record_Failed
+	}
+	if ctx.device_lost {
+		return .Device_Lost
+	}
+	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
+	if result != .SUCCESS {
+		metrics_cmd_discard(ctx, resources.buffer)
+		return submission_error(ctx, result)
+	}
+	wait_sem := wait_semaphore
+	wait_val := wait_value
+	signal_sem := signal_semaphore
+	signal_val := signal_value
+	wait_stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER}
+	timeline := vulkan.TimelineSemaphoreSubmitInfo {
+		sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		waitSemaphoreValueCount = wait_sem != 0 ? 1 : 0,
+		pWaitSemaphoreValues = wait_sem != 0 ? &wait_val : nil,
+		signalSemaphoreValueCount = signal_sem != 0 ? 1 : 0,
+		pSignalSemaphoreValues = signal_sem != 0 ? &signal_val : nil,
+	}
+	info := vulkan.SubmitInfo {
+		sType = .SUBMIT_INFO,
+		pNext = &timeline,
+		waitSemaphoreCount = wait_sem != 0 ? 1 : 0,
+		pWaitSemaphores = wait_sem != 0 ? &wait_sem : nil,
+		pWaitDstStageMask = wait_sem != 0 ? &wait_stage : nil,
+		commandBufferCount = 1,
+		pCommandBuffers = &resources.buffer,
+		signalSemaphoreCount = signal_sem != 0 ? 1 : 0,
+		pSignalSemaphores = signal_sem != 0 ? &signal_sem : nil,
+	}
+	infos := [1]vulkan.SubmitInfo{info}
+	result = queue_submit_batch(ctx, ctx.queue, infos[:], resources.fence)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		metrics_cmd_discard(ctx, resources.buffer)
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true

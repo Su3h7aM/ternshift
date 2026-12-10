@@ -3400,7 +3400,8 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	if executor.trunk_enabled {
 		_, state_bytes = qwen4_vk_hybrid_state_sizes(weights, executor.max_seq, alignment)
 		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, executor.max_seq, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
-		batch_reserve := saturating_add(QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES, executor.slab_stride)
+		scratch_slots := max(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride), 1)
+		batch_reserve := saturating_add(QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES, u64(scratch_slots)*executor.slab_stride)
 		batch_reserve = saturating_add(batch_reserve, u64(score_words)*size_of(f32) + u64(list_words)*size_of(u32))
 		reserved = saturating_add(reserved, batch_reserve)
 	}
