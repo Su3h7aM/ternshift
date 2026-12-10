@@ -1,8 +1,11 @@
 package model
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
+import "core:slice"
 import "core:testing"
+import tensor "../tensor"
 import vk "../vk"
 
 @(test)
@@ -195,9 +198,10 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	defer qwen4_vk_hybrid_fixture_destroy(&fixture)
 	shape := fixture.shape
 	rng := Qwen4_Vk_Hybrid_Rng{state = 0x1245ab13}
-	for &block in fixture.weights.blocks {
-		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
-		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+	for &block, layer in fixture.weights.blocks {
+		gate_dtype := tensor.DType.IQ4_XS if layer == 0 else tensor.DType.Q4_K
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
 		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
 		mem.zero(raw_data(block.ffn_gate_inp.data), len(block.ffn_gate_inp.data))
 	}
@@ -236,7 +240,10 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		return
 	}
 	defer qwen4_state_destroy(&reference)
-	tokens :: [?]i32{5, 9, 3, 12, 4}
+	tokens: [QWEN4_VK_HYBRID_BATCH_SHAPE.seq]i32
+	for &token, pos in tokens {
+		token = i32((pos*17+5)%shape.vocab)
+	}
 	device_logits: [len(tokens)][QWEN4_VK_HYBRID_BATCH_SHAPE.vocab]f32
 	device_residual: [len(tokens)][QWEN4_VK_HYBRID_BATCH_SHAPE.width*QWEN4_VK_HYBRID_BATCH_SHAPE.streams]f32
 	before := executor.counters
@@ -281,6 +288,88 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	}
 	executor.ctx.caps.timeline_semaphore = true
 	testing.expect_value(t, executor.last_vk_error, vk.Vk_Error.None)
+	if executor.promotion_ring.timeline == 0 {
+		fmt.println("skipping decode graph promotion stress: promotion ring unavailable")
+		return
+	}
+
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
+	initial_evictions := executor.residency.evictions
+	initial_uploads := executor.counters.uploads
+	promoted_placements: [len(tokens)][len(placements)][2]int
+	qwen4_state_reset(&fixture.state)
+	for token, pos in tokens {
+		winner: i32
+		_, err := qwen4_vk_hybrid_forward_token_gpu(
+			&fixture.weights, &fixture.state, &fixture.scratch, &fixture.pool, &executor, token, pos, true, &winner,
+		)
+		if !testing.expectf(t, err == .None, "device forward during promotion churn: %v (%v)", err, executor.last_vk_error) {
+			return
+		}
+		logits := slice.from_ptr((^f32)(executor.trunk_buffers.logits_buf.mapped), shape.vocab)
+		for value, index in logits {
+			if !testing.expectf(t, !math.is_nan(value) && !math.is_inf(value), "non-finite logit %d during promotion at token %d", index, pos) {
+				return
+			}
+		}
+		if !testing.expectf(t, winner >= 0 && int(winner) < len(logits), "invalid device argmax at token %d: %d", pos, winner) {
+			return
+		}
+		testing.expect_value(t, logits[winner], logits[qwen4_argmax(logits)])
+		copy(device_logits[pos][:], logits)
+		copy(device_residual[pos][:], fixture.state.res_hc)
+		for &placement in promoted_placements[pos] {
+			placement = {-1, -1}
+		}
+		snapshot := slice.from_ptr((^i32)(executor.decode_graph.residency.mapped), len(executor.residency.slab_for_expert))
+		for slab, index in snapshot {
+			if slab >= 0 {
+				promoted_placements[pos][slab] = {index/shape.experts, index%shape.experts}
+			}
+		}
+		if pos%2 == 0 && !testing.expect_value(t, vk.transfer_ring_wait(&executor.ctx, &executor.promotion_ring), vk.Vk_Error.None) {
+			return
+		}
+	}
+	testing.expect(t, executor.residency.evictions > initial_evictions, "decode must evict a resident expert")
+	testing.expect(t, executor.counters.uploads-initial_uploads > vk.TRANSFER_RING_SLOTS, "decode must retire promotions after reusing a ring slot")
+
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	qwen4_state_reset(&reference)
+	for token, pos in tokens {
+		for placement, index in promoted_placements[pos] {
+			slab := executor.residency.slabs[index]
+			if int(slab.layer) != placement[0] || int(slab.expert) != placement[1] {
+				residency_clear_slab(&executor.residency, index)
+			}
+		}
+		for placement, index in promoted_placements[pos] {
+			if placement[0] < 0 || executor.residency.slabs[index].occupant {
+				continue
+			}
+			layer, expert := placement[0], placement[1]
+			if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, layer, expert, index), Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			residency_place_expert(&executor.residency, index, layer, expert)
+		}
+		logits, err := qwen4_vk_hybrid_forward_token_gpu(
+			&fixture.weights, &reference, &fixture.scratch, &fixture.pool, &executor, token, pos, true,
+		)
+		if !testing.expectf(t, err == .None, "device forward with replayed placement: %v (%v)", err, executor.last_vk_error) {
+			return
+		}
+		for value, index in logits {
+			if !testing.expectf(t, math.abs(value-device_logits[pos][index]) <= 1e-6, "async upload changed logit %d at token %d", index, pos) {
+				return
+			}
+		}
+		for value, index in reference.res_hc {
+			if !testing.expectf(t, math.abs(value-device_residual[pos][index]) <= 1e-6, "async upload changed residual %d at token %d", index, pos) {
+				return
+			}
+		}
+	}
 }
 
 // Lane overrides parse per scope and kernel; malformed or out-of-range
