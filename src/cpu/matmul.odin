@@ -148,6 +148,9 @@ row_dot :: proc(
 		return dot_iq2_s_q8_k(blocks, q8_k)
 	case .IQ3_XXS:
 		blocks := slice.reinterpret([]quant.Block_IQ3_XXS, data)
+		when AVX2_KERNELS {
+			return dot_iq3_xxs_q8_k_avx2(blocks, q8_k)
+		}
 		return dot_iq3_xxs_q8_k(blocks, q8_k)
 	case .IQ3_S:
 		blocks := slice.reinterpret([]quant.Block_IQ3_S, data)
@@ -157,6 +160,9 @@ row_dot :: proc(
 		return dot_iq3_s_q8_k(blocks, q8_k)
 	case .IQ1_M:
 		blocks := slice.reinterpret([]quant.Block_IQ1_M, data)
+		when AVX2_KERNELS {
+			return dot_iq1_m_q8_k_avx2(blocks, q8_k)
+		}
 		return dot_iq1_m_q8_k(blocks, q8_k)
 	case .Q8_K, .I32, .U32:
 		panic("cpu: unsupported weight dtype")
@@ -228,18 +234,25 @@ dot_row_group :: proc(
 			dot_iq4_xs_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_XS), len(q8_k[0]), k_ptrs, dst)
 		case .IQ4_NL:
 			dot_iq4_nl_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_NL), len(q8_0[0]), q8_ptrs, dst)
-		case .IQ3_S:
+		case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 			when TL == 1 {
 				for row in 0..<MAT_ROWS_PER_TILE {
 					out[row][0] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[0], q8_k[0], q8_0[0])
 				}
 			} else {
-				dot_iq3_s_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_S), len(q8_k[0]), k_ptrs, dst)
-			}
-		case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ1_M:
-			for lane in 0..<TL {
-				for row in 0..<MAT_ROWS_PER_TILE {
-					out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])
+				#partial switch weight.dtype {
+				case .IQ2_XXS:
+					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_XXS), len(q8_k[0]), k_ptrs, dst)
+				case .IQ2_XS:
+					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_XS), len(q8_k[0]), k_ptrs, dst)
+				case .IQ2_S:
+					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_S), len(q8_k[0]), k_ptrs, dst)
+				case .IQ3_XXS:
+					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_XXS), len(q8_k[0]), k_ptrs, dst)
+				case .IQ3_S:
+					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_S), len(q8_k[0]), k_ptrs, dst)
+				case .IQ1_M:
+					dot_iq1_m_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_M), len(q8_k[0]), k_ptrs, dst)
 				}
 			}
 		case .Q8_K, .I32, .U32:

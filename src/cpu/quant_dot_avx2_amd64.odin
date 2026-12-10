@@ -624,8 +624,116 @@ when AVX2_KERNELS {
 		return x86._mm256_maddubs_epi16(ax, sb)
 	}
 
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq_apply_signs :: #force_inline proc "c" (
+		grid: x86.__m256i,
+		flags: i32,
+		sign_bits, sign_bytes: x86.__m256i,
+	) -> x86.__m256i {
+		signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(flags), sign_bytes)
+		negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
+		return x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq_unpack_group :: #force_inline proc "c" (
+		block: ^$W,
+		group: int,
+		sign_bits, sign_bytes: x86.__m256i,
+	) -> (signed_grid, scales: x86.__m256i) #no_bounds_check {
+		when W == quant.Block_IQ2_XXS {
+			base := group*4
+			indices := u32(block.qs[base]) | (u32(block.qs[base+1]) << 16)
+			sign_scales := u32(block.qs[base+2]) | (u32(block.qs[base+3]) << 16)
+			grids: [4]u64
+			flags: u32
+			#unroll for part in 0..<4 {
+				grids[part] = quant.IQ2XXS_GRID[(indices >> u32(8*part)) & 255]
+				flags |= u32(quant.KSIGNS_IQ2XS[(sign_scales >> u32(7*part)) & 127]) << u32(8*part)
+			}
+			grid := x86._mm256_setr_epi64x(
+				i64(grids[0]),
+				i64(grids[1]),
+				i64(grids[2]),
+				i64(grids[3]),
+			)
+			signed_grid = iq_apply_signs(grid, i32(flags), sign_bits, sign_bytes)
+			scales = x86._mm256_set1_epi16(i16(1 + 2*(sign_scales >> 28)))
+		} else when W == quant.Block_IQ2_XS {
+			grids: [4]u64
+			flags: u32
+			#unroll for part in 0..<4 {
+				value := block.qs[group*4+part]
+				grids[part] = quant.IQ2XS_GRID[value & 511]
+				flags |= u32(quant.KSIGNS_IQ2XS[value >> 9]) << u32(8*part)
+			}
+			grid := x86._mm256_setr_epi64x(
+				i64(grids[0]),
+				i64(grids[1]),
+				i64(grids[2]),
+				i64(grids[3]),
+			)
+			signed_grid = iq_apply_signs(grid, i32(flags), sign_bits, sign_bytes)
+			scale := block.scales[group]
+			lo := x86._mm_set1_epi16(i16(1 + 2*(scale & 15)))
+			hi := x86._mm_set1_epi16(i16(1 + 2*(scale >> 4)))
+			scales = x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
+		} else when W == quant.Block_IQ2_S {
+			high := u32(block.qh[group])
+			base := group*4
+			grid := x86._mm256_setr_epi64x(
+				i64(quant.IQ2S_GRID[u32(block.qs[base]) | ((high << 8) & 0x300)]),
+				i64(quant.IQ2S_GRID[u32(block.qs[base+1]) | ((high << 6) & 0x300)]),
+				i64(quant.IQ2S_GRID[u32(block.qs[base+2]) | ((high << 4) & 0x300)]),
+				i64(quant.IQ2S_GRID[u32(block.qs[base+3]) | ((high << 2) & 0x300)]),
+			)
+			flags := intrinsics.unaligned_load(cast(^i32)&block.qs[quant.QK_K/8+base])
+			signed_grid = iq_apply_signs(grid, flags, sign_bits, sign_bytes)
+			scale := block.scales[group]
+			lo := x86._mm_set1_epi16(i16(1 + 2*(scale & 15)))
+			hi := x86._mm_set1_epi16(i16(1 + 2*(scale >> 4)))
+			scales = x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
+		} else when W == quant.Block_IQ3_XXS {
+			indices := x86._mm256_cvtepu8_epi32(x86._mm_loadl_epi64(cast(^x86.__m128i)&block.qs[group*8]))
+			grid := x86._mm256_i32gather_epi32(cast(^i32)&quant.IQ3XXS_GRID[0], indices, 4)
+			aux32 := intrinsics.unaligned_load(cast(^u32)&block.qs[quant.QK_K/4+group*4])
+			flags: u32
+			#unroll for part in 0..<4 {
+				flags |= u32(quant.KSIGNS_IQ2XS[(aux32 >> u32(7*part)) & 127]) << u32(8*part)
+			}
+			signed_grid = iq_apply_signs(grid, i32(flags), sign_bits, sign_bytes)
+			scales = x86._mm256_set1_epi16(i16(1 + 2*(aux32 >> 28)))
+		} else when W == quant.Block_IQ3_S {
+			shifts := x86._mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)
+			low := x86._mm256_cvtepu8_epi32(x86._mm_loadl_epi64(cast(^x86.__m128i)&block.qs[group*8]))
+			high := x86._mm256_sllv_epi32(x86._mm256_set1_epi32(i32(block.qh[group])), shifts)
+			indices := x86._mm256_or_si256(low, x86._mm256_and_si256(high, x86._mm256_set1_epi32(256)))
+			grid := x86._mm256_i32gather_epi32(cast(^i32)&quant.IQ3S_GRID[0], indices, 4)
+			flags := intrinsics.unaligned_load(cast(^i32)&block.signs[group*4])
+			signed_grid = iq_apply_signs(grid, flags, sign_bits, sign_bytes)
+			scale := (block.scales[group/2] >> u8(4*(group%2))) & 15
+			scales = x86._mm256_set1_epi16(i16(2*scale + 1))
+		} else {
+			#panic("unsupported IQ block")
+		}
+		return
+	}
+
+	@(private = "file")
+	iq_row_scale :: #force_inline proc "contextless" ($W: typeid) -> f32 {
+		when W == quant.Block_IQ2_XXS || W == quant.Block_IQ2_XS || W == quant.Block_IQ2_S {
+			return 0.125
+		} else when W == quant.Block_IQ3_XXS {
+			return 0.25
+		} else when W == quant.Block_IQ3_S {
+			return 1
+		} else {
+			#panic("unsupported IQ block")
+		}
+	}
+
 	@(private, enable_target_feature = VEC_FEATURES)
-	dot_iq2_xs_q8_k_avx2 :: proc(weights: []$W, acts: []quant.Block_Q8_K) -> f32 {
+	dot_iq_q8_k_avx2 :: proc(weights: []$W, acts: []quant.Block_Q8_K) -> f32 {
 		assert(len(weights) == len(acts))
 		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
 		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
@@ -634,109 +742,77 @@ when AVX2_KERNELS {
 			act := &acts[index]
 			acc := x86._mm256_setzero_si256()
 			for group in 0..<quant.QK_K/32 {
-				grids: [4]u64
-				flags: u32
-				scale_lo, scale_hi: i16
-				when W == quant.Block_IQ2_XXS {
-					base := group*4
-					indices := u32(block.qs[base]) | (u32(block.qs[base+1]) << 16)
-					sign_scales := u32(block.qs[base+2]) | (u32(block.qs[base+3]) << 16)
-					#unroll for part in 0..<4 {
-						grids[part] = quant.IQ2XXS_GRID[(indices >> u32(8*part)) & 255]
-						flags |= u32(quant.KSIGNS_IQ2XS[(sign_scales >> u32(7*part)) & 127]) << u32(8*part)
-					}
-					scale_lo = i16(1+2*(sign_scales >> 28))
-					scale_hi = scale_lo
-				} else when W == quant.Block_IQ2_XS {
-					#unroll for part in 0..<4 {
-						value := block.qs[group*4+part]
-						grids[part] = quant.IQ2XS_GRID[value & 511]
-						flags |= u32(quant.KSIGNS_IQ2XS[value >> 9]) << u32(8*part)
-					}
-					scale := block.scales[group]
-					scale_lo = i16(1+2*(scale & 15))
-					scale_hi = i16(1+2*(scale >> 4))
-				} else {
-					#panic("unsupported IQ2 block")
-				}
-				grid := x86._mm256_setr_epi64x(transmute(i64)grids[0], transmute(i64)grids[1], transmute(i64)grids[2], transmute(i64)grids[3])
-				signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(transmute(i32)flags), sign_bytes)
-				negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
-				signed_grid := x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
+				signed_grid, scales := iq_unpack_group(&block, group, sign_bits, sign_bytes)
 				pairs := mul_add_i8(load_u8x32(&act.qs[group*32]), signed_grid)
-				lo := x86._mm_set1_epi16(scale_lo)
-				hi := x86._mm_set1_epi16(scale_hi)
-				scales := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
 				acc = x86._mm256_add_epi32(acc, x86._mm256_madd_epi16(pairs, scales))
 			}
 			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
 			sum += quant.f16_to_f32(block.d)*act.d*f32(hsum_i32x4(halves))
 		}
-		return 0.125*sum
+		when W == quant.Block_IQ3_S {
+			return sum
+		} else {
+			return iq_row_scale(W)*sum
+		}
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq_multi_avx2 :: proc(
+		weights: [4][^]$W,
+		nb: int,
+		acts: [$TL][^]quant.Block_Q8_K,
+		out: [^]f32,
+	) #no_bounds_check {
+		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
+		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
+		for row in 0..<4 {
+			for start := 0; start < TL; start += 2 {
+				sums: [2]f32
+				for bi in 0..<nb {
+					block := &weights[row][bi]
+					d := quant.f16_to_f32(block.d)
+					acc: [2]x86.__m256i
+					for group in 0..<quant.QK_K/32 {
+						signed_grid, scales := iq_unpack_group(block, group, sign_bits, sign_bytes)
+						#unroll for lane in 0..<2 {
+							pairs := mul_add_i8(load_u8x32(&acts[start+lane][bi].qs[group*32]), signed_grid)
+							acc[lane] = x86._mm256_add_epi32(acc[lane], x86._mm256_madd_epi16(pairs, scales))
+						}
+					}
+					#unroll for lane in 0..<2 {
+						halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc[lane]), x86._mm256_extracti128_si256(acc[lane], 1))
+						sums[lane] += d*acts[start+lane][bi].d*f32(hsum_i32x4(halves))
+					}
+				}
+				#unroll for lane in 0..<2 {
+					when W == quant.Block_IQ3_S {
+						out[row*TL+start+lane] = sums[lane]
+					} else {
+						out[row*TL+start+lane] = iq_row_scale(W)*sums[lane]
+					}
+				}
+			}
+		}
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq2_xs_q8_k_avx2 :: proc(weights: []$W, acts: []quant.Block_Q8_K) -> f32 {
+		return dot_iq_q8_k_avx2(weights, acts)
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
 	dot_iq2_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ2_S, acts: []quant.Block_Q8_K) -> f32 {
-		assert(len(weights) == len(acts))
-		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
-		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
-		sum: f32
-		for &block, index in weights {
-			act := &acts[index]
-			acc := x86._mm256_setzero_si256()
-			for group in 0..<quant.QK_K/32 {
-				high := u32(block.qh[group])
-				base := group*4
-				grid := x86._mm256_setr_epi64x(
-					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base]) | ((high << 8) & 0x300)],
-					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base+1]) | ((high << 6) & 0x300)],
-					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base+2]) | ((high << 4) & 0x300)],
-					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base+3]) | ((high << 2) & 0x300)],
-				)
-				flags := intrinsics.unaligned_load(cast(^i32)&block.qs[quant.QK_K/8+base])
-				signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(flags), sign_bytes)
-				negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
-				signed_grid := x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
-				pairs := mul_add_i8(load_u8x32(&act.qs[group*32]), signed_grid)
-				scale := block.scales[group]
-				lo := x86._mm_set1_epi16(i16(1+2*(scale&15)))
-				hi := x86._mm_set1_epi16(i16(1+2*(scale>>4)))
-				scales := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
-				acc = x86._mm256_add_epi32(acc, x86._mm256_madd_epi16(pairs, scales))
-			}
-			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
-			sum += quant.f16_to_f32(block.d)*act.d*f32(hsum_i32x4(halves))
-		}
-		return 0.125*sum
+		return dot_iq_q8_k_avx2(weights, acts)
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq3_xxs_q8_k_avx2 :: proc(weights: []quant.Block_IQ3_XXS, acts: []quant.Block_Q8_K) -> f32 {
+		return dot_iq_q8_k_avx2(weights, acts)
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
 	dot_iq3_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ3_S, acts: []quant.Block_Q8_K) -> f32 {
-		assert(len(weights) == len(acts))
-		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
-		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
-		shifts := x86._mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)
-		sum: f32
-		for &block, index in weights {
-			act := &acts[index]
-			acc := x86._mm256_setzero_si256()
-			for group in 0 ..< quant.QK_K/32 {
-				low := x86._mm256_cvtepu8_epi32(x86._mm_loadl_epi64(cast(^x86.__m128i)&block.qs[group*8]))
-				high := x86._mm256_sllv_epi32(x86._mm256_set1_epi32(i32(block.qh[group])), shifts)
-				indices := x86._mm256_or_si256(low, x86._mm256_and_si256(high, x86._mm256_set1_epi32(256)))
-				grid := x86._mm256_i32gather_epi32(cast(^i32)&quant.IQ3S_GRID[0], indices, 4)
-				flags := intrinsics.unaligned_load(cast(^i32)&block.signs[group*4])
-				signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(flags), sign_bytes)
-				negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
-				signed_grid := x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
-				pairs := mul_add_i8(load_u8x32(&act.qs[group*32]), signed_grid)
-				scale := (block.scales[group/2] >> u8(4*(group%2))) & 15
-				acc = x86._mm256_add_epi32(acc, x86._mm256_madd_epi16(pairs, x86._mm256_set1_epi16(i16(2*scale+1))))
-			}
-			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
-			sum += quant.f16_to_f32(block.d)*act.d*f32(hsum_i32x4(halves))
-		}
-		return sum
+		return dot_iq_q8_k_avx2(weights, acts)
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
@@ -746,34 +822,108 @@ when AVX2_KERNELS {
 		acts: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) {
-		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
-		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
-		shifts := x86._mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)
+		dot_iq_multi_avx2(weights, nb, acts, out)
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq1_m_block_scales :: #force_inline proc "c" (block: ^quant.Block_IQ1_M) -> (d: f32, sc: [4]u16) {
+		sc = intrinsics.unaligned_load(cast(^[4]u16)&block.scales[0])
+		d_u16 := (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)
+		d = quant.f16_to_f32(d_u16)
+		return
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq1_m_unpack_group :: #force_inline proc "c" (
+		block: ^quant.Block_IQ1_M,
+		sc: [4]u16,
+		group: int,
+	) -> (grid, delta_vec, scales: x86.__m256i) #no_bounds_check {
+		qh0 := u32(block.qh[2*group+0])
+		qh1 := u32(block.qh[2*group+1])
+		base := 4*group
+		grid = x86._mm256_setr_epi64x(
+			i64(quant.IQ1S_GRID[u32(block.qs[base+0]) | ((qh0 << 8) & 0x700)]),
+			i64(quant.IQ1S_GRID[u32(block.qs[base+1]) | ((qh0 << 4) & 0x700)]),
+			i64(quant.IQ1S_GRID[u32(block.qs[base+2]) | ((qh1 << 8) & 0x700)]),
+			i64(quant.IQ1S_GRID[u32(block.qs[base+3]) | ((qh1 << 4) & 0x700)]),
+		)
+		pos :: i64(0x0001000100010001)
+		delta_vec = x86._mm256_setr_epi64x(
+			i64(-1) if qh0&0x08 != 0 else pos,
+			i64(-1) if qh0&0x80 != 0 else pos,
+			i64(-1) if qh1&0x08 != 0 else pos,
+			i64(-1) if qh1&0x80 != 0 else pos,
+		)
+		sc_w := sc[group/2]
+		ls1 := i16(2*((sc_w >> u16(6*(group%2)+0)) & 7) + 1)
+		ls2 := i16(2*((sc_w >> u16(6*(group%2)+3)) & 7) + 1)
+		lo := x86._mm_set1_epi16(ls1)
+		hi := x86._mm_set1_epi16(ls2)
+		scales = x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
+		return
+	}
+
+	// Combines 8*sum(q8*grid) + sum(q8*delta) per 16-bit pair before applying the
+	// group scale, so one i32 accumulator covers both terms without overflow and
+	// multiplies by IQ1M_DELTA (0.125) once per block.
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq1_m_accum_group :: #force_inline proc "c" (
+		acc, act_qs, grid, delta_vec, scales, ones: x86.__m256i,
+	) -> x86.__m256i {
+		pairs1 := mul_add_i8(act_qs, grid)
+		pairs2 := x86._mm256_maddubs_epi16(ones, act_qs)
+		combined := x86._mm256_add_epi16(
+			x86._mm256_slli_epi16(pairs1, 3),
+			x86._mm256_sign_epi16(pairs2, delta_vec),
+		)
+		return x86._mm256_add_epi32(acc, x86._mm256_madd_epi16(combined, scales))
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq1_m_q8_k_avx2 :: proc(weights: []quant.Block_IQ1_M, acts: []quant.Block_Q8_K) -> f32 {
+		assert(len(weights) == len(acts))
+		ones := x86._mm256_set1_epi8(1)
+		sum: f32
+		for &block, index in weights {
+			act := &acts[index]
+			d, sc := iq1_m_block_scales(&block)
+			acc := x86._mm256_setzero_si256()
+			for group in 0..<quant.QK_K/32 {
+				grid, delta_vec, scales := iq1_m_unpack_group(&block, sc, group)
+				acc = iq1_m_accum_group(acc, load_u8x32(&act.qs[group*32]), grid, delta_vec, scales, ones)
+			}
+			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
+			sum += (d*act.d)*(quant.IQ1M_DELTA*f32(hsum_i32x4(halves)))
+		}
+		return sum
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq1_m_multi_avx2 :: proc(
+		weights: [4][^]quant.Block_IQ1_M,
+		nb: int,
+		acts: [$TL][^]quant.Block_Q8_K,
+		out: [^]f32,
+	) #no_bounds_check {
+		ones := x86._mm256_set1_epi8(1)
 		for row in 0..<4 {
 			for start := 0; start < TL; start += 2 {
 				sums: [2]f32
 				for bi in 0..<nb {
 					block := &weights[row][bi]
+					d, sc := iq1_m_block_scales(block)
 					acc: [2]x86.__m256i
 					for group in 0..<quant.QK_K/32 {
-						low := x86._mm256_cvtepu8_epi32(x86._mm_loadl_epi64(cast(^x86.__m128i)&block.qs[group*8]))
-						high := x86._mm256_sllv_epi32(x86._mm256_set1_epi32(i32(block.qh[group])), shifts)
-						indices := x86._mm256_or_si256(low, x86._mm256_and_si256(high, x86._mm256_set1_epi32(256)))
-						grid := x86._mm256_i32gather_epi32(cast(^i32)&quant.IQ3S_GRID[0], indices, 4)
-						flags := intrinsics.unaligned_load(cast(^i32)&block.signs[group*4])
-						signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(flags), sign_bytes)
-						negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
-						signed_grid := x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
-						scale := (block.scales[group/2] >> u8(4*(group%2))) & 15
-						factor := x86._mm256_set1_epi16(i16(2*scale+1))
+						grid, delta_vec, scales := iq1_m_unpack_group(block, sc, group)
 						#unroll for lane in 0..<2 {
-							pairs := mul_add_i8(load_u8x32(&acts[start+lane][bi].qs[group*32]), signed_grid)
-							acc[lane] = x86._mm256_add_epi32(acc[lane], x86._mm256_madd_epi16(pairs, factor))
+							act_qs := load_u8x32(&acts[start+lane][bi].qs[group*32])
+							acc[lane] = iq1_m_accum_group(acc[lane], act_qs, grid, delta_vec, scales, ones)
 						}
 					}
 					#unroll for lane in 0..<2 {
 						halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc[lane]), x86._mm256_extracti128_si256(acc[lane], 1))
-						sums[lane] += quant.f16_to_f32(block.d)*acts[start+lane][bi].d*f32(hsum_i32x4(halves))
+						sums[lane] += (d*acts[start+lane][bi].d)*(quant.IQ1M_DELTA*f32(hsum_i32x4(halves)))
 					}
 				}
 				#unroll for lane in 0..<2 {

@@ -168,6 +168,334 @@ iq3_s_signed_grid_dot :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+iq3_xxs_signed_grid_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		blocks: [3]quant.Block_IQ3_XXS
+		acts: [3]quant.Block_Q8_K
+		for &act, bi in acts {
+			act.d = f32(bi+1)*0.03125
+			for &value, channel in act.qs {
+				value = i8((channel*37+bi*11)%256 - 128)
+			}
+			blocks[bi].d = quant.f32_to_f16(f32(bi+1)*0.125)
+		}
+		// Edge case: extreme -128/+127 activations with all-zero and all-ones payloads.
+		edge_acts: [2]quant.Block_Q8_K
+		edge_blocks: [2]quant.Block_IQ3_XXS
+		edge_acts[0].d = 0.0625
+		edge_acts[1].d = -0.03125
+		edge_blocks[0].d = quant.f32_to_f16(0.25)
+		edge_blocks[1].d = quant.f32_to_f16(-0.125)
+		for channel in 0..<quant.QK_K {
+			edge_acts[0].qs[channel] = -128
+			edge_acts[1].qs[channel] = 127 if channel%2 == 0 else -128
+		}
+		for i in 0..<len(edge_blocks[1].qs) {
+			edge_blocks[1].qs[i] = 0xff
+		}
+		testing.expect_value(t, dot_iq3_xxs_q8_k_avx2(edge_blocks[:], edge_acts[:]), dot_iq3_xxs_q8_k(edge_blocks[:], edge_acts[:]))
+
+		for iteration in 0..<256 {
+			for bi in 0..<len(acts) {
+				for group in 0..<quant.QK_K/32 {
+					for part in 0..<8 {
+						blocks[bi].qs[group*8+part] = u8((iteration+group*13+part*29+bi*7)%256)
+					}
+					aux32 := u32((iteration+group+bi)%16) << 28
+					for part in 0..<4 {
+						sign := u32((iteration+group*17+part*31+bi*5)%128)
+						aux32 |= sign << u32(part*7)
+					}
+					sbase := quant.QK_K/4 + group*4
+					blocks[bi].qs[sbase+0] = u8(aux32 & 0xff)
+					blocks[bi].qs[sbase+1] = u8((aux32 >> 8) & 0xff)
+					blocks[bi].qs[sbase+2] = u8((aux32 >> 16) & 0xff)
+					blocks[bi].qs[sbase+3] = u8((aux32 >> 24) & 0xff)
+				}
+			}
+			testing.expect_value(t, dot_iq3_xxs_q8_k_avx2(blocks[:], acts[:]), dot_iq3_xxs_q8_k(blocks[:], acts[:]))
+		}
+	}
+}
+
+@(test)
+iq1_m_signed_grid_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		pack_iq1_m_scales :: proc(d_val: f32, sub_scales: [16]u16) -> [8]u8 {
+			d_u16 := quant.f32_to_f16(d_val)
+			sc: [4]u16
+			for k in 0..<4 {
+				lo := (sub_scales[4*k+0] & 7) | ((sub_scales[4*k+1] & 7) << 3)
+				hi := (sub_scales[4*k+2] & 7) | ((sub_scales[4*k+3] & 7) << 3)
+				d_nib := (d_u16 >> u16(4*k)) & 0x000f
+				sc[k] = lo | (hi << 6) | (d_nib << 12)
+			}
+			out: [8]u8
+			for k in 0..<4 {
+				out[2*k+0] = u8(sc[k] & 0xff)
+				out[2*k+1] = u8(sc[k] >> 8)
+			}
+			return out
+		}
+
+		// Edge case: -128 activations against -1/+1/0 grid entries and all delta/scale extremes.
+		edge_blocks: [3]quant.Block_IQ1_M
+		edge_acts: [3]quant.Block_Q8_K
+		edge_acts[0].d = 0.0625
+		edge_acts[1].d = -0.03125
+		edge_acts[2].d = 0.125
+		for channel in 0..<quant.QK_K {
+			edge_acts[0].qs[channel] = -128
+			edge_acts[1].qs[channel] = 127
+			edge_acts[2].qs[channel] = -128 if channel%3 == 0 else (127 if channel%3 == 1 else 0)
+		}
+		all_zero := [16]u16{}
+		all_seven := [16]u16{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}
+		alt_scales := [16]u16{0, 7, 1, 6, 2, 5, 3, 4, 7, 0, 6, 1, 5, 2, 4, 3}
+		edge_blocks[0].scales = pack_iq1_m_scales(0.25, all_seven)
+		edge_blocks[1].scales = pack_iq1_m_scales(-0.125, all_zero)
+		edge_blocks[2].scales = pack_iq1_m_scales(0.0, alt_scales)
+		for i in 0..<len(edge_blocks[0].qh) {
+			edge_blocks[0].qh[i] = 0x88 // all negative deltas, high index 0 (grid 0 = all -1)
+			edge_blocks[1].qh[i] = 0x77 // all positive deltas, max high index 7
+			edge_blocks[2].qh[i] = 0x8f
+		}
+		for i in 0..<len(edge_blocks[1].qs) {
+			edge_blocks[1].qs[i] = 0xff
+		}
+		testing.expect_value(t, dot_iq1_m_q8_k_avx2(edge_blocks[:], edge_acts[:]), dot_iq1_m_q8_k(edge_blocks[:], edge_acts[:]))
+
+		// Sweep all 2048 IQ1S_GRID entries, delta combinations, and sub-scales.
+		blocks: [3]quant.Block_IQ1_M
+		acts: [3]quant.Block_Q8_K
+		for &act, bi in acts {
+			act.d = f32(bi+1)*0.03125
+			for &value, channel in act.qs {
+				value = i8((channel*37+bi*11)%256 - 128)
+			}
+		}
+		for iteration in 0..<256 {
+			for bi in 0..<len(acts) {
+				for i in 0..<len(blocks[bi].qs) {
+					blocks[bi].qs[i] = u8((iteration+i*17+bi*29)%256)
+				}
+				for i in 0..<len(blocks[bi].qh) {
+					blocks[bi].qh[i] = u8((iteration*3+i*23+bi*41)%256)
+				}
+				sub: [16]u16
+				for k in 0..<16 {
+					sub[k] = u16((iteration+k*5+bi*3)%8)
+				}
+				d_val := f32((iteration%7)-3)*0.0625 + 0.03125*f32(bi+1)
+				blocks[bi].scales = pack_iq1_m_scales(d_val, sub)
+			}
+			testing.expect_value(t, dot_iq1_m_q8_k_avx2(blocks[:], acts[:]), dot_iq1_m_q8_k(blocks[:], acts[:]))
+		}
+	}
+}
+
+@(test)
+iq_lowbit_multi_activation_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		activations: [8][3]quant.Block_Q8_K
+		act_ptrs: [8][^]quant.Block_Q8_K
+		for &row, lane in activations {
+			act_ptrs[lane] = &row[0]
+			for &block, bi in row {
+				block.d = f32(lane+bi+1)*0.03125
+				for &value, index in block.qs {
+					value = i8((index*37+lane*11+bi*5)%256 - 128)
+				}
+			}
+		}
+		act2 := [2][^]quant.Block_Q8_K{act_ptrs[0], act_ptrs[1]}
+		act4 := [4][^]quant.Block_Q8_K{act_ptrs[0], act_ptrs[1], act_ptrs[2], act_ptrs[3]}
+
+		// IQ2_XXS
+		{
+			weights: [4][3]quant.Block_IQ2_XXS
+			wptrs: [4][^]quant.Block_IQ2_XXS
+			for &row, r in weights {
+				wptrs[r] = &row[0]
+				for &b, bi in row {
+					b.d = quant.f32_to_f16(f32(r+bi+1)*0.125)
+					for &v, i in b.qs {
+						v = u16((i*257+r*131+bi*53)&0xffff)
+					}
+				}
+			}
+			out8: [4][8]f32
+			out4: [4][4]f32
+			out2: [4][2]f32
+			dot_iq_multi_avx2(wptrs, 3, act_ptrs, &out8[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act4, &out4[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act2, &out2[0][0])
+			for r in 0..<4 {
+				for l in 0..<8 {
+					want := dot_iq2_xxs_q8_k(weights[r][:], activations[l][:])
+					testing.expect_value(t, out8[r][l], want)
+					if l < 4 {
+						testing.expect_value(t, out4[r][l], want)
+					}
+					if l < 2 {
+						testing.expect_value(t, out2[r][l], want)
+					}
+				}
+			}
+		}
+
+		// IQ2_XS
+		{
+			weights: [4][3]quant.Block_IQ2_XS
+			wptrs: [4][^]quant.Block_IQ2_XS
+			for &row, r in weights {
+				wptrs[r] = &row[0]
+				for &b, bi in row {
+					b.d = quant.f32_to_f16(f32(r+bi+1)*0.125)
+					for &v, i in b.qs {
+						v = u16((i*311+r*97+bi*43)&0xffff)
+					}
+					for &v, i in b.scales {
+						v = u8((i*41+r*19+bi*7)%256)
+					}
+				}
+			}
+			out8: [4][8]f32
+			out4: [4][4]f32
+			out2: [4][2]f32
+			dot_iq_multi_avx2(wptrs, 3, act_ptrs, &out8[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act4, &out4[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act2, &out2[0][0])
+			for r in 0..<4 {
+				for l in 0..<8 {
+					want := dot_iq2_xs_q8_k(weights[r][:], activations[l][:])
+					testing.expect_value(t, out8[r][l], want)
+					if l < 4 {
+						testing.expect_value(t, out4[r][l], want)
+					}
+					if l < 2 {
+						testing.expect_value(t, out2[r][l], want)
+					}
+				}
+			}
+		}
+
+		// IQ2_S
+		{
+			weights: [4][3]quant.Block_IQ2_S
+			wptrs: [4][^]quant.Block_IQ2_S
+			for &row, r in weights {
+				wptrs[r] = &row[0]
+				for &b, bi in row {
+					b.d = quant.f32_to_f16(f32(r+bi+1)*0.125)
+					for &v, i in b.qs {
+						v = u8((i*37+r*19+bi*13)%256)
+					}
+					for &v, i in b.qh {
+						v = u8((i*73+r*47+bi*11)%256)
+					}
+					for &v, i in b.scales {
+						v = u8((i*41+r*23+bi*5)%256)
+					}
+				}
+			}
+			out8: [4][8]f32
+			out4: [4][4]f32
+			out2: [4][2]f32
+			dot_iq_multi_avx2(wptrs, 3, act_ptrs, &out8[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act4, &out4[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act2, &out2[0][0])
+			for r in 0..<4 {
+				for l in 0..<8 {
+					want := dot_iq2_s_q8_k(weights[r][:], activations[l][:])
+					testing.expect_value(t, out8[r][l], want)
+					if l < 4 {
+						testing.expect_value(t, out4[r][l], want)
+					}
+					if l < 2 {
+						testing.expect_value(t, out2[r][l], want)
+					}
+				}
+			}
+		}
+
+		// IQ3_XXS
+		{
+			weights: [4][3]quant.Block_IQ3_XXS
+			wptrs: [4][^]quant.Block_IQ3_XXS
+			for &row, r in weights {
+				wptrs[r] = &row[0]
+				for &b, bi in row {
+					b.d = quant.f32_to_f16(f32(r+bi+1)*0.125)
+					for &v, i in b.qs {
+						v = u8((i*43+r*29+bi*17)%256)
+					}
+				}
+			}
+			out8: [4][8]f32
+			out4: [4][4]f32
+			out2: [4][2]f32
+			dot_iq_multi_avx2(wptrs, 3, act_ptrs, &out8[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act4, &out4[0][0])
+			dot_iq_multi_avx2(wptrs, 3, act2, &out2[0][0])
+			for r in 0..<4 {
+				for l in 0..<8 {
+					want := dot_iq3_xxs_q8_k(weights[r][:], activations[l][:])
+					testing.expect_value(t, out8[r][l], want)
+					if l < 4 {
+						testing.expect_value(t, out4[r][l], want)
+					}
+					if l < 2 {
+						testing.expect_value(t, out2[r][l], want)
+					}
+				}
+			}
+		}
+
+		// IQ1_M
+		{
+			weights: [4][3]quant.Block_IQ1_M
+			wptrs: [4][^]quant.Block_IQ1_M
+			for &row, r in weights {
+				wptrs[r] = &row[0]
+				for &b, bi in row {
+					for &v, i in b.qs {
+						v = u8((i*31+r*17+bi*13)%256)
+					}
+					for &v, i in b.qh {
+						v = u8((i*53+r*23+bi*7)%256)
+					}
+					d_u16 := quant.f32_to_f16(f32(r+bi+1)*0.0625)
+					for k in 0..<4 {
+						word := u16(((r*13+bi*19+k*29)&0x0fff) | (int((d_u16>>u16(4*k))&0x000f) << 12))
+						b.scales[2*k+0] = u8(word & 0xff)
+						b.scales[2*k+1] = u8(word >> 8)
+					}
+				}
+			}
+			out8: [4][8]f32
+			out4: [4][4]f32
+			out2: [4][2]f32
+			dot_iq1_m_multi_avx2(wptrs, 3, act_ptrs, &out8[0][0])
+			dot_iq1_m_multi_avx2(wptrs, 3, act4, &out4[0][0])
+			dot_iq1_m_multi_avx2(wptrs, 3, act2, &out2[0][0])
+			for r in 0..<4 {
+				for l in 0..<8 {
+					want := dot_iq1_m_q8_k(weights[r][:], activations[l][:])
+					testing.expect_value(t, out8[r][l], want)
+					if l < 4 {
+						testing.expect_value(t, out4[r][l], want)
+					}
+					if l < 2 {
+						testing.expect_value(t, out2[r][l], want)
+					}
+				}
+			}
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic weight builders for every supported dtype
 // ---------------------------------------------------------------------------
