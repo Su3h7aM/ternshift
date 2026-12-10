@@ -41,6 +41,38 @@ test_qwen4_vk_hybrid_batch_iq_offload_selection :: proc(t: ^testing.T) {
 	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ2_S, 2048, 512))
 }
 
+// test_qwen4_vk_hybrid_batch_offload_cutoff_policy pins the row cutoff
+// of both offload policies. A dedicated SDMA transfer queue overlaps its PCIe
+// copies with GPU compute, so it streams small buckets. The compute-queue
+// fallback serializes them with compute, so it keeps the 32-row cutoff for
+// every kernel, as does verification on either queue.
+@(test)
+test_qwen4_vk_hybrid_batch_offload_cutoff_policy :: proc(t: ^testing.T) {
+	kernels := [?][3]Qwen4_Vk_Hybrid_Gemv{
+		{.Q8_0, .Q8_0, .Q8_0},
+		{.Q4_K, .Q6_K, .Q5_K},
+		{.IQ3_S, .IQ2_XXS, .IQ3_S},
+		{.IQ1_M, .IQ1_M, .IQ1_M},
+		{.Q8_0, .Q8_0, .IQ4_XS},
+	}
+	sdma_min := QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_IQ_MIN_ENTRIES
+	sdma_max := QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES
+	fallback := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
+	testing.expect(t, sdma_min < fallback && sdma_max < fallback)
+	for trio, index in kernels {
+		iq := index >= 2
+		got := qwen4_vk_hybrid_batch_offload_min_entries(trio[0], trio[1], trio[2], true, true)
+		testing.expectf(t, got == (iq ? sdma_min : sdma_max), "sdma kernels %v: cutoff %d", trio, got)
+		got = qwen4_vk_hybrid_batch_offload_min_entries(trio[0], trio[1], trio[2], false, true)
+		testing.expectf(t, got == fallback, "fallback kernels %v: cutoff %d", trio, got)
+		queues := [2]bool{true, false}
+		for sdma in queues {
+			got = qwen4_vk_hybrid_batch_offload_min_entries(trio[0], trio[1], trio[2], sdma, false)
+			testing.expectf(t, got == fallback, "verify sdma=%v kernels %v: cutoff %d", sdma, trio, got)
+		}
+	}
+}
+
 @(test)
 test_qwen4_vk_hybrid_batch_gsq_tiled_selection :: proc(t: ^testing.T) {
 	caps := vk.Device_Caps {
@@ -1058,9 +1090,12 @@ test_qwen4_vk_hybrid_batch_prefill_promotes_resident :: proc(t: ^testing.T) {
 
 // test_qwen4_vk_hybrid_batch_offload_split_accounts checks the third MoE tier of
 // `qwen4_vk_hybrid_batch_moe_split`: a non-resident bucket with at least
-// `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES` entries becomes an offload bucket
-// (counted on the GPU tier), a smaller one keeps the CPU tier, and turning the
-// tier off leaves exactly the offloaded entries back on the CPU.
+// as many entries as the active cutoff (32, or less over a dedicated SDMA
+// transfer queue) becomes an offload bucket (counted on the GPU tier), a
+// smaller one keeps the CPU tier, and turning the tier off leaves exactly the
+// offloaded entries back on the CPU. Both policies are then applied to the
+// same routes: SDMA streams from its own cutoff and ignores the staging cap,
+// the compute-queue fallback keeps the 32-row cutoff and the cap.
 @(test)
 test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
@@ -1153,6 +1188,60 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(batch.routes.offload_buckets), 0)
 	testing.expect_value(t, small_gpu, 0)
 	testing.expect_value(t, small_cpu, tokens*top_k)
+
+
+	// The same routes under both placement policies. Once a transfer stream
+	// exists, `dedicated` is what separates the two policies, so flipping it
+	// selects one on any device. A device without a transfer stream only has
+	// the fallback.
+	stream_active := vk.transfer_stream_active(&batch.offload_stream)
+	stream_dedicated := batch.offload_stream.dedicated
+	defer batch.offload_stream.dedicated = stream_dedicated
+	full_slots := batch.offload_slots
+	defer batch.offload_slots = full_slots
+	sdma_rows := qwen4_vk_hybrid_batch_offload_min_entries(gate_k, up_k, down_k, true, true)
+	cutoff_rows := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
+	wide_ids := make([]i32, cutoff_rows*top_k)
+	defer delete(wide_ids)
+	wide_weights := make([]f32, cutoff_rows*top_k)
+	defer delete(wide_weights)
+	Case :: struct {rows, slots, offloaded: int}
+	policies := [2]bool{true, false}
+	for sdma in policies {
+		if sdma && !stream_active {
+			continue
+		}
+		label := sdma ? "sdma" : "fallback"
+		batch.offload_stream.dedicated = sdma
+		testing.expect_value(t, qwen4_vk_hybrid_batch_sdma_active(batch), sdma)
+		// Each bucket holds `rows` entries. `slots` of 0 keeps the executor's
+		// own staging slots. SDMA streams both experts from its own cutoff and
+		// ignores the slot cap; the fallback streams nothing below 32 rows and
+		// then only as many experts as there are staging slots.
+		cases := [?]Case{
+			{sdma_rows, 0, sdma ? 2 : 0},
+			{cutoff_rows - 1, 0, sdma ? 2 : 0},
+			{cutoff_rows, 0, 2},
+			{cutoff_rows, 1, sdma ? 2 : 1},
+		}
+		for c in cases {
+			batch.offload_slots = c.slots > 0 ? c.slots : full_slots
+			if !testing.expectf(t, build(batch, c.rows, top_k, wide_ids, wide_weights), "%s routes of %d rows must build", label, c.rows) {
+				continue
+			}
+			gpu, cpu, err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, true)
+			if !testing.expectf(t, err == .None, "%s split at %d rows: %s", label, c.rows, qwen4_vk_hybrid_error_string(err)) {
+				continue
+			}
+			testing.expectf(t,
+				len(batch.routes.offload_buckets) == c.offloaded &&
+				gpu == c.rows*c.offloaded && cpu == c.rows*(2-c.offloaded),
+				"%s rows=%d slots=%d: %d offloaded, gpu %d, cpu %d; want %d offloaded, gpu %d, cpu %d",
+				label, c.rows, batch.offload_slots,
+				len(batch.routes.offload_buckets), gpu, cpu,
+				c.offloaded, c.rows*c.offloaded, c.rows*(2-c.offloaded))
+		}
+	}
 }
 
 // test_qwen4_vk_hybrid_batch_offload_matches_resident checks that the offload
@@ -2607,10 +2696,94 @@ test_qwen4_vk_hybrid_batch_gsq_verify_matches_decode :: proc(t: ^testing.T) {
 	}
 }
 
+// qwen4_hybrid_batch_test_sdma_active builds the lazily allocated batch
+// workspace of a frozen executor with a short prefill and reports whether the
+// executor streams miss experts over a dedicated SDMA transfer queue.
+@(private)
+qwen4_vk_hybrid_batch_test_sdma_active :: proc(
+	t: ^testing.T,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+) -> bool {
+	warmup := [4]i32{1, 2, 3, 4}
+	_, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, executor, warmup[:], 0, true)
+	if !testing.expectf(t, err == .None, "warmup: %s", qwen4_vk_hybrid_error_string(err)) {
+		return false
+	}
+	qwen4_state_reset(&fx.state)
+	return qwen4_vk_hybrid_batch_sdma_active(executor.batch)
+}
+
+// qwen4_hybrid_batch_expect_offload_policy runs one frozen prefill through a
+// cold executor and checks where the offload policy placed the routed experts.
+// The fixture must route every token to every expert, so each bucket holds as
+// many rows as the prompt. With `sdma`, a dedicated SDMA transfer queue
+// streams every miss from `QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES`
+// rows on with no per-layer cap. Without one the copies share the compute
+// queue, so only buckets of at least `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES`
+// rows are streamed and at most `offload_slots` of them per layer; the rest
+// run on the CPU. `want` is the resident reference for the same prompt.
+@(private)
+qwen4_vk_hybrid_batch_expect_offload_policy :: proc(
+	t: ^testing.T,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	prompt: []i32,
+	want: []f32,
+	sdma: bool,
+) {
+	experts := fx.cfg.expert_count
+	blocks := fx.cfg.trunk_block_count
+	streamed := 0
+	if sdma {
+		streamed = experts
+	} else if len(prompt) >= QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES {
+		streamed = min(executor.batch.offload_slots, experts)
+	}
+	label := sdma ? "sdma" : "fallback"
+	qwen4_state_reset(&fx.state)
+	before := qwen4_vk_hybrid_counters(executor)
+	got, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, executor, prompt, 0, true)
+	if !testing.expectf(t, err == .None, "%s offload: %s", label, qwen4_vk_hybrid_error_string(err)) {
+		return
+	}
+	after := qwen4_vk_hybrid_counters(executor)
+	testing.expectf(t, qwen4_vk_hybrid_batch_sdma_active(executor.batch) == sdma,
+		"%s rows=%d: sdma_active must stay %v", label, len(prompt), sdma)
+	gpu := int(after.gpu_experts-before.gpu_experts)
+	cpu := int(after.cpu_experts-before.cpu_experts)
+	testing.expectf(t, gpu == len(prompt)*streamed*blocks,
+		"%s rows=%d: %d streamed experts per layer, want %d", label, len(prompt), gpu/max(len(prompt)*blocks, 1), streamed)
+	testing.expectf(t, cpu == len(prompt)*(experts-streamed)*blocks,
+		"%s rows=%d: %d CPU experts per layer, want %d", label, len(prompt), cpu/max(len(prompt)*blocks, 1), experts-streamed)
+	if streamed == experts {
+		// Every expert ran the same GPU grouped GEMMs as the resident run.
+		testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got)), 0)
+	} else {
+		// The CPU tier dequantizes and accumulates in another order, so only
+		// the logits of a fully streamed run are byte for byte the reference.
+		// A run that kept misses on the CPU must still produce real logits.
+		finite, non_zero := true, false
+		for value in got {
+			finite = finite && !math.is_nan(value) && !math.is_inf(value)
+			non_zero = non_zero || value != 0
+		}
+		testing.expectf(t, finite && non_zero, "%s rows=%d: logits must be finite and non-zero", label, len(prompt))
+	}
+}
+
+// test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback checks both offload
+// policies of `qwen4_vk_hybrid_batch_moe_split` on the same routes. A
+// dedicated SDMA transfer queue streams every miss expert from 8 rows on with
+// no per-layer cap. The compute-queue fallback (no dedicated transfer queue)
+// streams only from 32 rows and at most `offload_slots` experts per layer;
+// smaller misses stay on the CPU.
 @(test)
 test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
-	// 12 experts with top_k=12 exceeds the old 8-miss cap and wraps both the
-	// multi-slot scratch ring and staging ring within each layer.
+	// 12 experts with top_k=12: every token visits every expert, so each bucket
+	// holds as many rows as the prompt. The experts outnumber the staging cap
+	// (`offload_slots` is at most 8), and both policies wrap the staging ring
+	// within each layer.
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
 	shape.experts = 12
 	shape.top_k = 12
@@ -2619,52 +2792,62 @@ test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	experts := fx.cfg.expert_count
+	blocks := fx.cfg.trunk_block_count
 	vocab := fx.weights.cfg.vocab_size
-	// 24 tokens hits the offload threshold in both SDMA (8) and fallback (24)
-	// modes so both paths stream all 12 experts per layer on the GPU.
-	prompt: [24]i32
+	// At the SDMA dense cutoff, between the two cutoffs, and at the fallback
+	// cutoff.
+	lengths := [3]int{
+		QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES,
+		(QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES + QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES)/2,
+		QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES,
+	}
+	prompt: [QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES]i32
 	for &token, index in prompt {
 		token = i32(index%7+1)
 	}
+	want := make([]f32, vocab*len(lengths))
+	defer delete(want)
 
+	// Resident reference: a cold chunk promotes its active experts into slabs
+	// and runs every bucket from there.
 	resident: Qwen4_Vk_Hybrid_Executor
 	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &resident) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&resident)
 	resident.residency.promote_min_hits = 1
-	qwen4_state_reset(&fx.state)
-	ref_out, ref_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &resident, prompt[:], 0, true)
-	if !testing.expectf(t, ref_err == .None, "resident ref: %s", qwen4_vk_hybrid_error_string(ref_err)) {
-		return
-	}
-	want := make([]f32, vocab)
-	defer delete(want)
-	copy(want, ref_out)
-
-	// Path A: async SDMA streaming (when dedicated transfer queue exists).
-	sdma_exec: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &sdma_exec) {
-		return
-	}
-	defer qwen4_vk_hybrid_destroy(&sdma_exec)
-	qwen4_vk_hybrid_set_freeze_promotions(&sdma_exec, true)
-	qwen4_state_reset(&fx.state)
-	before_a := qwen4_vk_hybrid_counters(&sdma_exec)
-	got_a, err_a := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &sdma_exec, prompt[:], 0, true)
-	if !testing.expectf(t, err_a == .None, "sdma offload: %s", qwen4_vk_hybrid_error_string(err_a)) {
-		return
-	}
-	after_a := qwen4_vk_hybrid_counters(&sdma_exec)
-	testing.expect_value(t, int(after_a.cpu_experts-before_a.cpu_experts), 0)
-	testing.expect_value(t, int(after_a.gpu_experts-before_a.gpu_experts), len(prompt)*shape.top_k*fx.cfg.trunk_block_count)
-	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_a)), 0)
-	if sdma_exec.ctx.has_dedicated_transfer && sdma_exec.ctx.caps.timeline_semaphore {
-		testing.expect(t, qwen4_vk_hybrid_batch_sdma_active(sdma_exec.batch))
-		testing.expect(t, sdma_exec.batch.offload_stream.submitted >= u64(shape.experts*fx.cfg.trunk_block_count))
+	for rows, index in lengths {
+		qwen4_state_reset(&fx.state)
+		ref_out, ref_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &resident, prompt[:rows], 0, true)
+		if !testing.expectf(t, ref_err == .None, "resident ref rows=%d: %s", rows, qwen4_vk_hybrid_error_string(ref_err)) {
+			return
+		}
+		copy(want[index*vocab:][:vocab], ref_out)
 	}
 
-	// Path B: explicit fallback without dedicated transfer queue.
+	// Path A: the policy of the device's own queues. Only a device with a
+	// dedicated transfer queue and timeline semaphores streams over SDMA;
+	// another device follows the fallback policy here as well.
+	device: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &device) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&device)
+	qwen4_vk_hybrid_set_freeze_promotions(&device, true)
+	sdma := qwen4_vk_hybrid_batch_test_sdma_active(t, &fx, &device)
+	for rows, index in lengths {
+		qwen4_vk_hybrid_batch_expect_offload_policy(t, &fx, &device, prompt[:rows], want[index*vocab:][:vocab], sdma)
+	}
+	if sdma {
+		testing.expectf(t, device.batch.offload_slots > 0 && device.batch.offload_slots < experts,
+			"the fixture must outrun the %d staging slots", device.batch.offload_slots)
+		testing.expect(t, device.batch.offload_stream.submitted >= u64(len(lengths)*experts*blocks))
+	}
+
+	// Path B: the fallback on a device that does have a dedicated transfer
+	// queue. The flag is cleared before the first forward allocates the batch,
+	// so no transfer stream exists, as on a device without one.
 	fallback: Qwen4_Vk_Hybrid_Executor
 	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &fallback) {
 		return
@@ -2672,29 +2855,25 @@ test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
 	defer qwen4_vk_hybrid_destroy(&fallback)
 	fallback.ctx.has_dedicated_transfer = false
 	qwen4_vk_hybrid_set_freeze_promotions(&fallback, true)
-	qwen4_state_reset(&fx.state)
-	before_b := qwen4_vk_hybrid_counters(&fallback)
-	got_b, err_b := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &fallback, prompt[:], 0, true)
-	if !testing.expectf(t, err_b == .None, "fallback offload: %s", qwen4_vk_hybrid_error_string(err_b)) {
-		return
+	for rows, index in lengths {
+		qwen4_vk_hybrid_batch_expect_offload_policy(t, &fx, &fallback, prompt[:rows], want[index*vocab:][:vocab], false)
 	}
-	after_b := qwen4_vk_hybrid_counters(&fallback)
-	testing.expect(t, !qwen4_vk_hybrid_batch_sdma_active(fallback.batch))
-	testing.expect_value(t, int(after_b.cpu_experts-before_b.cpu_experts), 0)
-	testing.expect_value(t, int(after_b.gpu_experts-before_b.gpu_experts), len(prompt)*shape.top_k*fx.cfg.trunk_block_count)
-	testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_b)), 0)
+	testing.expectf(t, fallback.batch.offload_slots > 0 && fallback.batch.offload_slots < experts,
+		"the fixture must outrun the %d staging slots", fallback.batch.offload_slots)
 }
-
 @(test)
 test_qwen4_vk_hybrid_batch_mixed_iq_sdma_parity :: proc(t: ^testing.T) {
 	// Exercises mixed IQ expert dtypes (IQ2_XXS, IQ3_S, IQ4_XS, IQ1_M) through
 	// both <=16-token and <=32-token tiled GEMM paths and SDMA offload streaming.
+	// Every expert fits the staging cap, so the compute-queue fallback can also
+	// stream the whole layer once a prompt reaches its 32-row cutoff.
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
 	shape.width = 256
 	shape.ff = 256
 	shape.shared_ff = 256
-	shape.experts = 10
-	shape.top_k = 10
+	shape.experts = 6
+	shape.top_k = 6
+	shape.seq = 64
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape), "mixed iq fixture must build") {
 		return
@@ -2723,10 +2902,22 @@ test_qwen4_vk_hybrid_batch_mixed_iq_sdma_parity :: proc(t: ^testing.T) {
 	}
 	defer qwen4_vk_hybrid_destroy(&offload)
 	qwen4_vk_hybrid_set_freeze_promotions(&offload, true)
+	qwen4_vk_hybrid_batch_test_sdma_active(t, &fx, &offload)
 
-	// Test both <=16 tokens (10) and <=32 tokens (24) to cover both small-tile
-	// branches in qwen4_gemm_accumulate_128x64.glsl.
+	// SDMA covers both small-tile branches in
+	// qwen4_gemm_accumulate_128x64.glsl: <=16 tokens (10) and <=32 tokens (24).
+	// The fallback only streams from its 32-row cutoff, so it covers the <=32
+	// and >32 tiles instead.
+	if !testing.expectf(t, offload.batch.offload_slots >= shape.experts, "the fixture must fit the %d staging slots", offload.batch.offload_slots) {
+		return
+	}
 	lengths := [2]int{10, 24}
+	if !qwen4_vk_hybrid_batch_sdma_active(offload.batch) {
+		lengths = {
+			QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES,
+			QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES*3/2,
+		}
+	}
 	vocab := fx.weights.cfg.vocab_size
 	want := make([]f32, vocab)
 	defer delete(want)

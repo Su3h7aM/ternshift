@@ -32,8 +32,10 @@ import vk "../vk"
 //   - MoE routes on the GPU when the Q8_0 tables fit and on the host otherwise.
 //     It buckets by counting sort (`qwen4_batch_routes.odin`), runs VRAM-hit buckets as
 //     grouped GEMMs on the GPU (single-token buckets through the same GEMM
-//     with one token) plus the shared expert as a GEMM. A miss bucket with at
-//     least `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES` entries is staged into
+//     with one token) plus the shared expert as a GEMM. A miss bucket large
+//     enough for the active policy (at least
+//     `QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES` entries without a dedicated
+//     transfer queue, fewer with one) is staged into
 //     the offload scratch slab and takes the same grouped GEMMs, so only the
 //     small misses are left for `qwen4_moe_cpu_run_buckets` to stream on the
 //     CPU beside the GPU submission. A GPU combine preserves each token's
@@ -88,11 +90,13 @@ QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS :: 8
 // queue streams experts into multi-slot VRAM scratch concurrently with GPU
 // compute, even small/medium buckets amortize the transfer; IQ kernels have
 // smaller slabs and higher CPU dequant cost than K-quant/dense kernels.
-QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES :: 16
+// Without a dedicated transfer queue the PCIe copies serialize on the compute
+// queue, so a miss is only streamed from this many rows and at most
+// `offload_slots` buckets per layer. Smaller misses stay on the CPU, where
+// they overlap with GPU compute for free.
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES :: 32
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_IQ_MIN_ENTRIES :: 6
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES :: 8
-QWEN4_VK_HYBRID_BATCH_OFFLOAD_FALLBACK_DENSE_MIN_ENTRIES :: 24
-QWEN4_VK_HYBRID_BATCH_OFFLOAD_VERIFY_MIN_ENTRIES :: 32
 
 // QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES bounds the host staging ring the
 // offload tier keeps. Prefill streams through the ring without a hard 8-miss
@@ -1933,17 +1937,14 @@ qwen4_vk_hybrid_batch_offload_min_entries :: proc(
 	sdma_active: bool,
 	prefill: bool,
 ) -> int {
-	if !prefill {
-		return QWEN4_VK_HYBRID_BATCH_OFFLOAD_VERIFY_MIN_ENTRIES
+	if !prefill || !sdma_active {
+		return QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
 	}
 	iq := qwen4_vk_hybrid_batch_is_iq_gemm_kernel(gate) ||
 	      qwen4_vk_hybrid_batch_is_iq_gemm_kernel(up) ||
 	      qwen4_vk_hybrid_batch_is_iq_gemm_kernel(down) ||
 	      gate == .IQ4_XS || up == .IQ4_XS || down == .IQ4_XS
-	if sdma_active {
-		return iq ? QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_IQ_MIN_ENTRIES : QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES
-	}
-	return iq ? QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES : QWEN4_VK_HYBRID_BATCH_OFFLOAD_FALLBACK_DENSE_MIN_ENTRIES
+	return iq ? QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_IQ_MIN_ENTRIES : QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES
 }
 
 @(private)
@@ -2779,13 +2780,13 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	width := executor.weights.cfg.embedding_length
 	ff := executor.weights.cfg.expert_ff_len
 	offload_limit := 0
-	offload_min := QWEN4_VK_HYBRID_BATCH_OFFLOAD_VERIFY_MIN_ENTRIES
+	offload_min := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
 	if gate_ok && up_ok && down_ok && qwen4_vk_hybrid_batch_offload_capable(
 		batch, gate_kernel, up_kernel, down_kernel, width, ff,
 	) {
 		sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
 		offload_min = qwen4_vk_hybrid_batch_offload_min_entries(gate_kernel, up_kernel, down_kernel, sdma_active, promote)
-		offload_limit = promote ? len(routes.offload_storage) : batch.offload_slots
+		offload_limit = (promote && sdma_active) ? len(routes.offload_storage) : batch.offload_slots
 	}
 	gpu_count := 0
 	cpu_count := 0
