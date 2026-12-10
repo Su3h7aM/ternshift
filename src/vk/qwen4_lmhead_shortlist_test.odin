@@ -290,8 +290,25 @@ qwen4_lmhead_shortlist_q6_k_matches_full_gemv :: proc(t: ^testing.T) {
 	}
 }
 
+// SHORTLIST_WARMUP_BYTES and SHORTLIST_PASS_BYTES bound the weight traffic of
+// the single timed submission. The full 248,320-row head reads ~0.42 GB per
+// dispatch, so the generic 400 + 3×50 dispatch schedule ran for over a second
+// in one submission and tripped the 1 s GPU watchdog. These budgets keep the
+// whole submission near 50 ms at Polaris bandwidth (estimate) while still
+// lifting the memory clock out of its idle state before the timed passes.
+SHORTLIST_WARMUP_BYTES :: u64(4) << 30
+SHORTLIST_PASS_BYTES :: u64(2) << 30
+
+// shortlist_dispatch_count returns how many dispatches of `weight_bytes`
+// fit in `budget`, between 4 and `cap`.
+shortlist_dispatch_count :: proc(weight_bytes, budget: u64, cap: int) -> int {
+	count := int(budget / max(weight_bytes, 1))
+	return clamp(count, 4, cap)
+}
+
 // Times `groups` workgroups of `pipeline` with the same warm-up and pass
-// structure as benchmark_gemv, reporting the fastest pass. Every dispatch
+// structure as benchmark_gemv, reporting the fastest pass. Dispatch counts
+// are sized from `weight_bytes` so the submission stays short. Every dispatch
 // writes the same output buffer, which is benign here: all writes carry the
 // same values, and only the timing matters.
 shortlist_time_dispatches :: proc(
@@ -326,12 +343,14 @@ shortlist_time_dispatches :: proc(
 		return
 	}
 	cmd_push_constants(&command, pipeline, params, params_size)
-	for _ in 0 ..< GEMV_WARMUP_DISPATCHES {
+	warmup := shortlist_dispatch_count(weight_bytes, SHORTLIST_WARMUP_BYTES, GEMV_WARMUP_DISPATCHES)
+	per_pass := shortlist_dispatch_count(weight_bytes, SHORTLIST_PASS_BYTES, GEMV_BENCH_DISPATCHES)
+	for _ in 0 ..< warmup {
 		cmd_dispatch(&command, groups)
 	}
 	for pass in 0 ..< GEMV_BENCH_PASSES {
 		cmd_write_timestamp(&command, &queries, u32(2 * pass))
-		for _ in 0 ..< GEMV_BENCH_DISPATCHES {
+		for _ in 0 ..< per_pass {
 			cmd_dispatch(&command, groups)
 		}
 		cmd_write_timestamp(&command, &queries, u32(2 * pass + 1))
@@ -357,8 +376,8 @@ shortlist_time_dispatches :: proc(
 		return
 	}
 	total_ms := f64(best_ns) / 1_000_000.0
-	ms_per_dispatch := total_ms / f64(GEMV_BENCH_DISPATCHES)
-	gb_per_second := f64(weight_bytes * GEMV_BENCH_DISPATCHES) / f64(best_ns)
+	ms_per_dispatch := total_ms / f64(per_pass)
+	gb_per_second := f64(weight_bytes * u64(per_pass)) / f64(best_ns)
 	fmt.printfln("%s: %v ms/dispatch, %v GB/s", label, ms_per_dispatch, gb_per_second)
 }
 
