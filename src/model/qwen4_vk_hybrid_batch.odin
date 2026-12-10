@@ -626,9 +626,8 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		{.IQ1_M, "qwen4_gemm_iq1_m.spv", 1024},
 	}
 	for entry in iq_entries {
-		if entry.tiled_grid_words != 0 &&
-		   (!qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words) ||
-		    !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel)) {
+		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
+		   (entry.tiled_grid_words != 0 && !qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words)) {
 			continue
 		}
 		last_result := executor.ctx.last_result

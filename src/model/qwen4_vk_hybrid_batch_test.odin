@@ -2446,3 +2446,153 @@ test_qwen4_vk_hybrid_gdn_prefill_parity :: proc(t: ^testing.T) {
 		testing.expectf(t, rec_err <= 1.0e-5, "M=%d gdn_prefill recurrent_state max err %g", count, rec_err)
 	}
 }
+
+@(test)
+test_qwen4_vk_hybrid_batch_gsq_verify_matches_decode :: proc(t: ^testing.T) {
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.width = 2048
+	shape.ff = 512
+	shape.shared_ff = 512
+	shape.heads = 8
+	shape.v_heads = 16
+	shape.seq = 32
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x51A2_7C3D}
+	qk_dim := shape.heads*shape.ssm_state
+	v_dim := shape.v_heads*shape.ssm_state
+	q_dim := shape.heads*shape.head_dim
+	kv_dim := shape.kv_heads*shape.head_dim
+
+	make_2d := proc(fx: ^Qwen4_Vk_Hybrid_Fixture, rng: ^Qwen4_Vk_Hybrid_Rng, rows, cols: int, dtype: tensor.DType) -> Tensor_View {
+		view := qwen4_vk_hybrid_fixture_random_expert(fx, rng, rows, cols, rows, 1, dtype)
+		view.info.dims = {u64(cols), u64(rows), 0, 0}
+		view.info.n_dims = 2
+		return view
+	}
+	make_q6_k := proc(fx: ^Qwen4_Vk_Hybrid_Fixture, rng: ^Qwen4_Vk_Hybrid_Rng, rows, cols: int) -> Tensor_View {
+		row_bytes := tensor.dtype_byte_size(.Q6_K, cols)
+		payload := make([]u8, rows*row_bytes)
+		for &b in payload {
+			b = u8(qwen4_vk_hybrid_rand(rng, 0, 256))
+		}
+		for off := 0; off < len(payload); off += 210 {
+			payload[off+208] = 0x00
+			payload[off+209] = 0x0c
+		}
+		append(&fx.payloads, payload)
+		info := new(gguf.Tensor)
+		info.dims = {u64(cols), u64(rows), 0, 0}
+		info.n_dims = 2
+		info.type = .Q6_K
+		info.nbytes = u64(len(payload))
+		append(&fx.infos, info)
+		return Tensor_View{info = info, data = payload, dtype = .Q6_K, rows = rows, cols = cols}
+	}
+
+	make_bf16 := proc(fx: ^Qwen4_Vk_Hybrid_Fixture, rng: ^Qwen4_Vk_Hybrid_Rng, rows, cols: int) -> Tensor_View {
+		payload := make([]u8, rows*cols*2)
+		words := slice.reinterpret([]u16, payload)
+		for &w in words {
+			v := qwen4_vk_hybrid_rand(rng, -0.1, 0.1)
+			w = u16(transmute(u32)v >> 16)
+		}
+		append(&fx.payloads, payload)
+		info := new(gguf.Tensor)
+		info.dims = {u64(cols), u64(rows), 0, 0}
+		info.n_dims = 2
+		info.type = .BF16
+		info.nbytes = u64(len(payload))
+		append(&fx.infos, info)
+		return Tensor_View{info = info, data = payload, dtype = .BF16, rows = rows, cols = cols}
+	}
+
+	fx.weights.output = make_q6_k(&fx, &rng, shape.vocab, shape.width)
+	b0 := &fx.weights.blocks[0]
+	b0.attn_qkv_gate = make_2d(&fx, &rng, 2*qk_dim+2*v_dim, shape.width, .Q4_K)
+	b0.ssm_beta_alpha = make_bf16(&fx, &rng, 2*shape.v_heads, shape.width)
+	b0.ssm_out = make_q6_k(&fx, &rng, shape.width, v_dim)
+	b0.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ2_XXS)
+	b0.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ2_XXS)
+	b0.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .IQ3_S)
+
+	b1 := &fx.weights.blocks[1]
+	b1.attn_q = make_2d(&fx, &rng, 2*q_dim, shape.width, .IQ4_XS)
+	b1.attn_k = make_bf16(&fx, &rng, kv_dim, shape.width)
+	b1.attn_v = make_bf16(&fx, &rng, kv_dim, shape.width)
+	b1.attn_output = make_2d(&fx, &rng, shape.width, q_dim, .Q5_K)
+	b1.indexer_q_proj = make_bf16(&fx, &rng, shape.indexer_heads*shape.indexer_key, shape.width)
+	b1.indexer_k_proj = make_bf16(&fx, &rng, shape.indexer_key, shape.width)
+	b1.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ2_S)
+	b1.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ2_S)
+	b1.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .IQ2_S)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 4}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	placements := [?][2]int{{0, 0}, {0, 1}, {1, 0}, {1, 1}}
+	for placement, slab in placements {
+		if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, placement[0], placement[1], slab), Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		residency_place_expert(&executor.residency, slab, placement[0], placement[1])
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+
+	prompt := make([]i32, 20)
+	defer delete(prompt)
+	for i in 0 ..< len(prompt) {
+		prompt[i] = i32((i*7 + 3) % shape.vocab)
+	}
+	start := 8
+	rows := len(prompt) - start
+	vocab := shape.vocab
+	ref_logits := make([]f32, rows*vocab)
+	defer delete(ref_logits)
+	got_logits := make([]f32, 4*vocab)
+	defer delete(got_logits)
+
+	qwen4_state_reset(&fx.state)
+	if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:start], 0, false); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	for r in 0 ..< rows {
+		logits, err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[start+r], start+r)
+		if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		copy(ref_logits[r*vocab:][:vocab], logits)
+	}
+
+	qwen4_state_reset(&fx.state)
+	if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:start], 0, false); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	for r := 0; r < rows; r += 4 {
+		count := min(4, rows-r)
+		inputs := prompt[start+r:][:count]
+		_, err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, inputs, got_logits[:count*vocab], nil, &fx.scratch, &fx.pool, &snap)
+		if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		if count > 1 {
+			if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, start+r, count, inputs, &fx.scratch, &fx.pool); !testing.expect_value(t, cerr, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+		}
+		for k in 0 ..< count {
+			diff := qwen4_vk_hybrid_max_error(got_logits[k*vocab:][:vocab], ref_logits[(r+k)*vocab:][:vocab])
+			testing.expectf(t, diff < 1.0e-3, "pos=%d max_diff=%g", start+r+k, diff)
+		}
+	}
+}
