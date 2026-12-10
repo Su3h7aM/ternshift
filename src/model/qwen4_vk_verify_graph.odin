@@ -176,10 +176,11 @@ qwen4_vk_verify_graph_record_plan :: proc(
 	cfg := &executor.weights.cfg
 	width, ff := cfg.embedding_length, cfg.expert_ff_len
 	gate_kernel, supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_gate_exps.dtype)
+	down_kernel, down_supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_down_exps.dtype)
 	limits := executor.ctx.caps.max_compute_workgroup_count
 	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits)
-	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(.Q5_K, width, ff, 0, limits)
-	if !supported || !gate_ok || !down_ok {
+	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits)
+	if !supported || !down_supported || !gate_ok || !down_ok {
 		return .Unsupported_Weights
 	}
 	params := Qwen4_Vk_Verify_Plan_Params{
@@ -262,7 +263,7 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, &command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
-	qwen4_vk_hybrid_record_batched_down(executor, &command, batch.batched_sets, graph.groups, &graph.indirect) or_return
+	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, &command, layer, tokens) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return

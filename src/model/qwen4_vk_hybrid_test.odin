@@ -2299,8 +2299,9 @@ test_qwen4_vk_hybrid_moe_parity_wide_route :: proc(t: ^testing.T) {
 test_qwen4_vk_hybrid_batched_format_selects_supported_dtypes :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .IQ4_XS, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ4_XS)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.Q4_K)
-	// Mixed gate/up, a non-Q5_K down, a Q5_K gate or a partial superblock all
-	// keep the per-expert path.
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ3_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ3_S)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ2_S, .IQ2_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ3_S, .IQ2_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q6_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q5_K, .Q5_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
@@ -2368,7 +2369,7 @@ test_qwen4_vk_hybrid_batched_lane_plan_matches_per_expert :: proc(t: ^testing.T)
 	// The batched shaders reuse the per-expert lane split and rows per
 	// workgroup, so each row folds in the same order on both paths. At the
 	// observed shape that is 128 workgroups per expert in x for both phases.
-	for kernel in ([]Qwen4_Vk_Hybrid_Gemv{.IQ4_XS, .Q4_K}) {
+	for kernel in ([]Qwen4_Vk_Hybrid_Gemv{.IQ4_XS, .Q4_K, .IQ3_S}) {
 		params, plan, ok := qwen4_vk_hybrid_gemv_plan(kernel, 512, 2048, 0)
 		testing.expect(t, ok, "gate/up must plan")
 		testing.expect_value(t, params.lanes_per_row_log2, u32(6))
@@ -2413,8 +2414,11 @@ qwen4_vk_hybrid_fixture_random_expert :: proc(
 	case .Q5_K:
 		block_bytes = size_of(quant.Block_Q5_K)
 		d, dmin = 5.0e-4, 2.5e-4
+	case .IQ3_S:
+		block_bytes = size_of(quant.Block_IQ3_S)
+		d = 1.0e-4
 	case:
-		panic("random expert fixture supports IQ4_XS, Q4_K and Q5_K only")
+		panic("unsupported random expert fixture type")
 	}
 	words := slice.reinterpret([]u16, payload)
 	for block := 0; block*block_bytes < len(payload); block += 1 {
@@ -2442,11 +2446,11 @@ qwen4_vk_hybrid_fixture_random_expert :: proc(
 }
 
 // qwen4_vk_hybrid_batched_parity runs every block of a fixture whose routed
-// experts are `gate_dtype` gate/up and Q5_K down through the per-expert GEMV
+// experts use `gate_dtype` and `down_dtype` through the per-expert GEMV
 // path and then the batched shaders, with every routed expert resident, and
 // requires the two outputs to agree.
 @(private)
-qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) {
+qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType, down_dtype := tensor.DType.Q5_K) {
 	shape := QWEN4_VK_HYBRID_QUANTIZED
 	shape.experts = 8
 	shape.top_k = 4
@@ -2461,7 +2465,7 @@ qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) 
 		rng := Qwen4_Vk_Hybrid_Rng{state = 0xBA7C_4ED0+u64(block_index)*0x100}
 		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
 		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
-		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, down_dtype)
 	}
 
 	executor: Qwen4_Vk_Hybrid_Executor
@@ -2470,7 +2474,7 @@ qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) 
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
-	if !testing.expect(t, executor.batched_experts, "batched experts must be enabled for IQ4_XS/Q4_K + Q5_K") {
+	if !testing.expect(t, executor.batched_experts, "batched experts must be enabled for the fixture format") {
 		return
 	}
 	for layer in executor.layers {
@@ -2542,6 +2546,11 @@ test_qwen4_vk_hybrid_batched_parity_iq4_xs :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_hybrid_batched_parity_q4_k :: proc(t: ^testing.T) {
 	qwen4_vk_hybrid_batched_parity(t, .Q4_K)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batched_parity_iq3_s :: proc(t: ^testing.T) {
+	qwen4_vk_hybrid_batched_parity(t, .IQ3_S, .IQ3_S)
 }
 
 // test_qwen4_vk_hybrid_gdn_decode_grid pins the M=1 GDN decode dispatch grid

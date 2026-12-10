@@ -174,12 +174,13 @@ qwen4_vk_decode_graph_plan :: proc(
 	cfg := &executor.weights.cfg
 	width, ff := cfg.embedding_length, cfg.expert_ff_len
 	gate_kernel, supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_gate_exps.dtype)
-	if !supported {
+	down_kernel, down_supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_down_exps.dtype)
+	if !supported || !down_supported {
 		return .Unsupported_Weights
 	}
 	limits := executor.ctx.caps.max_compute_workgroup_count
 	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits)
-	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(.Q5_K, width, ff, 0, limits)
+	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits)
 	if !gate_ok || !down_ok || u32(cfg.expert_used_count) > limits[1] {
 		return .Unsupported_Weights
 	}
