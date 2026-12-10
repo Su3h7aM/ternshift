@@ -458,15 +458,17 @@ qwen4_vk_hybrid_batch_res_read_plan :: proc(
 }
 
 QWEN4_VK_HYBRID_QSA_OP2_TOKEN_TILE :: 4
+QWEN4_VK_HYBRID_QSA_OP2_MIN_TILED_TOKENS :: 4
 QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS :: 2048
 QWEN4_VK_HYBRID_QSA_OP2_SHARED_BYTES :: u32(16 * 1024)
 QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG :: 256
+QWEN4_VK_HYBRID_QSA_OP2_TARGET_WGS :: 256
 
 // qwen4_vk_hybrid_batch_qsa_op2_grid picks the `(groups_x, groups_y)` dispatch
 // for `qwen4_qsa_batch.comp` operation 2 from device capabilities. When shared
-// memory and workgroup limits support caching per-token indexer queries, each
-// workgroup loops over a tile of pools across up to 4 tokens; otherwise it
-// falls back to one `(pool, token)` workgroup.
+// memory, workgroup limits, and `token_count >= 4` justify caching per-token
+// indexer queries, each workgroup loops over a tile of pools across up to 4
+// tokens; otherwise it falls back to one `(pool, token)` workgroup.
 @(private)
 qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
 	caps: ^vk.Device_Caps,
@@ -478,6 +480,11 @@ qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
 	fallback_x := u32(pool_total)
 	fallback_y := u32(token_count)
 	if caps == nil {
+		return fallback_x, fallback_y
+	}
+	fallback_fits := (caps.max_compute_workgroup_count[0] == 0 || fallback_x <= caps.max_compute_workgroup_count[0]) &&
+		(caps.max_compute_workgroup_count[1] == 0 || fallback_y <= caps.max_compute_workgroup_count[1])
+	if token_count < QWEN4_VK_HYBRID_QSA_OP2_MIN_TILED_TOKENS && fallback_fits {
 		return fallback_x, fallback_y
 	}
 	q_floats := idx_heads * idx_dim
@@ -494,7 +501,7 @@ qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
 	gy := (token_count + token_tile - 1) / token_tile
 	pools_per_wg := QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG
 	if gy < 8 {
-		target_x := max(1, (32 + gy - 1) / gy)
+		target_x := max(1, (QWEN4_VK_HYBRID_QSA_OP2_TARGET_WGS + gy - 1) / gy)
 		pools_per_wg = clamp(pool_total / target_x, 1, QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG)
 	}
 	gx := (pool_total + pools_per_wg - 1) / pools_per_wg

@@ -607,6 +607,7 @@ void main() {
 						uint q_tok_base = lt * q_stride;
 						for (uint head = 0u; head < params.idx_heads; ++head) {
 							uint q_head_base = q_tok_base + head * 128u;
+							// Intentional contraction-order trade-off: fma pairs (lane, lane+64) so near-tie bits can differ from sequential accumulation.
 							float partial = fma(cached_idx_q[q_head_base + lane], k0, cached_idx_q[q_head_base + lane + 64u] * k1);
 							score += max(attention_sum(partial) * inv_sqrt_dim, 0.0);
 						}

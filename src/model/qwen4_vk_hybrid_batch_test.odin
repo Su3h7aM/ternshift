@@ -2331,23 +2331,54 @@ test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
 		max_compute_workgroup_size        = {256, 64, 64},
 		max_compute_workgroup_count       = {65535, 65535, 65535},
 	}
-	gx_64k, gy_64k := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 282, 4, 128)
-	testing.expect_value(t, gx_64k, u32(64))
-	testing.expect_value(t, gy_64k, u32(71))
+	check_grid :: proc(
+		t: ^testing.T,
+		caps: ^vk.Device_Caps,
+		pool_total, token_count, idx_heads, idx_dim: int,
+		expect_tiled: bool,
+		min_total_wgs: u32,
+	) {
+		gx, gy := qwen4_vk_hybrid_batch_qsa_op2_grid(caps, pool_total, token_count, idx_heads, idx_dim)
+		testing.expect(t, gx >= 1 && gy >= 1, "grid dimensions must be positive")
+		if caps != nil {
+			if caps.max_compute_workgroup_count[0] > 0 {
+				testing.expect(t, gx <= caps.max_compute_workgroup_count[0], "gx exceeds device cap")
+			}
+			if caps.max_compute_workgroup_count[1] > 0 {
+				testing.expect(t, gy <= caps.max_compute_workgroup_count[1], "gy exceeds device cap")
+			}
+		}
+		pools_per_wg := (pool_total + int(gx) - 1) / int(gx)
+		tokens_per_wg := (token_count + int(gy) - 1) / int(gy)
+		testing.expect(t, int(gx)*pools_per_wg >= pool_total, "grid must cover every pool")
+		testing.expect(t, int(gy)*tokens_per_wg >= token_count, "grid must cover every token")
+		testing.expect(t, gx*gy >= min_total_wgs, "grid must expose enough workgroup parallelism")
+		if expect_tiled {
+			testing.expect(t, tokens_per_wg*idx_heads*idx_dim <= QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS, "tile queries must fit shared cache")
+			testing.expect(t, pools_per_wg <= QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG, "pools per workgroup must stay bounded")
+		} else {
+			testing.expect_value(t, pools_per_wg, 1)
+			testing.expect_value(t, tokens_per_wg, 1)
+		}
+	}
 
-	gx_1, gy_1 := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 1, 4, 128)
-	testing.expect_value(t, gx_1, u32(64))
-	testing.expect_value(t, gy_1, u32(1))
+	// M=1 and M=2 stay on 1-pool-per-WG for decode/small-M occupancy; M>=4 tile with >=256 WGs.
+	check_grid(t, &caps, 16384, 1, 4, 128, false, 16384)
+	check_grid(t, &caps, 16384, 2, 4, 128, false, 16384)
+	check_grid(t, &caps, 16384, 4, 4, 128, true, 256)
+	check_grid(t, &caps, 16384, 16, 4, 128, true, 256)
+	check_grid(t, &caps, 16384, 282, 4, 128, true, 256)
 
 	low_shared := caps
 	low_shared.max_compute_shared_memory_size = 8 * 1024
-	fb_x, fb_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&low_shared, 16384, 282, 4, 128)
-	testing.expect_value(t, fb_x, u32(16384))
-	testing.expect_value(t, fb_y, u32(282))
+	check_grid(t, &low_shared, 16384, 282, 4, 128, false, 16384)
 
-	wide_q_x, wide_q_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 1024, 16, 16, 256)
-	testing.expect_value(t, wide_q_x, u32(1024))
-	testing.expect_value(t, wide_q_y, u32(16))
+	check_grid(t, &caps, 1024, 16, 16, 256, false, 1024)
+	check_grid(t, nil, 1024, 16, 4, 128, false, 1024)
+
+	z_x, z_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 0, 16, 4, 128)
+	testing.expect_value(t, z_x, u32(0))
+	testing.expect_value(t, z_y, u32(0))
 }
 
 @(test)
@@ -2967,5 +2998,192 @@ test_qwen4_vk_hybrid_batch_mixed_iq_sdma_parity :: proc(t: ^testing.T) {
 			return
 		}
 		testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_out)), 0)
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_qsa_op3_radix_edge_cases :: proc(t: ^testing.T) {
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping QSA op3 radix edge test: %v", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+
+	shader, shader_err := vk.load_shader("qwen4_qsa_batch.spv", ctx = &ctx)
+	if shader_err != .None {
+		fmt.printfln("skipping QSA op3 radix edge test: %v", shader_err)
+		return
+	}
+	defer vk.destroy_shader(&shader)
+
+	pipe, pipe_err := vk.create_compute_pipeline(&ctx, shader, 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params)))
+	if !testing.expect_value(t, pipe_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &pipe)
+
+	run_op3_case :: proc(
+		t: ^testing.T,
+		ctx: ^vk.Compute_Context,
+		pipe: ^vk.Compute_Pipeline,
+		name: string,
+		scores: []f32,
+		kpool, top_k, pool_top_k, seq_len: int,
+	) {
+		pool_count := seq_len / kpool
+		list_stride := top_k + kpool
+		scores_buf, s_err := vk.create_buffer(ctx, u64(len(scores))*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+		if !testing.expect_value(t, s_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.destroy_buffer(ctx, &scores_buf)
+		mem.copy(scores_buf.mapped, raw_data(scores), len(scores)*size_of(f32))
+
+		list_buf, l_err := vk.create_buffer(ctx, u64(list_stride)*size_of(u32), .Readback, {.STORAGE_BUFFER})
+		if !testing.expect_value(t, l_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.destroy_buffer(ctx, &list_buf)
+
+		bindings: [16]^vk.Buffer
+		for &b in bindings {
+			b = &scores_buf
+		}
+		bindings[13] = &list_buf
+
+		arena, arena_err := vk.descriptor_arena_create(ctx, 1, 16)
+		if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.descriptor_arena_destroy(ctx, &arena)
+		set, set_err := vk.descriptor_arena_bind(ctx, &arena, pipe, bindings[:])
+		if !testing.expect_value(t, set_err, vk.Vk_Error.None) {
+			return
+		}
+
+		cmd, cmd_err := vk.cmd_begin(ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		vk.cmd_bind_pipeline(&cmd, pipe)
+		qwen4_vk_hybrid_bind_set(&cmd, pipe, set)
+		params := Qwen4_Vk_Hybrid_Qsa_Params{
+			operation   = 3,
+			seq_len     = u32(seq_len),
+			pos_offset  = u32(seq_len - 1),
+			token_count = 1,
+			max_seq     = u32(seq_len),
+			n_head      = 1,
+			n_head_kv   = 1,
+			head_dim    = 128,
+			idx_heads   = 4,
+			idx_dim     = 128,
+			kpool       = u32(kpool),
+			top_k       = u32(top_k),
+			pool_top_k  = u32(pool_top_k),
+		}
+		vk.cmd_push_constants(&cmd, pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, 1, 1)
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+
+		working := make([]f32, pool_count)
+		defer delete(working)
+		selected := make([]int, pool_top_k)
+		defer delete(selected)
+		count := cpu.qwen4_qsa_select_pools(selected, scores, working, nil, pool_count, top_k, kpool)
+
+		expected := make([]bool, seq_len)
+		defer delete(expected)
+		for pool in selected[:count] {
+			for pos in pool*kpool ..< (pool+1)*kpool {
+				expected[pos] = true
+			}
+		}
+		for pos in pool_count*kpool ..< seq_len {
+			expected[pos] = true
+		}
+
+		actual := slice.from_ptr((^u32)(list_buf.mapped), list_stride)
+		expected_count := 0
+		for keep, pos in expected {
+			if keep {
+				if !testing.expectf(t, actual[expected_count+1] == u32(pos), "%s slot %d: got %d, want %d", name, expected_count, actual[expected_count+1], pos) {
+					return
+				}
+				expected_count += 1
+			}
+		}
+		testing.expectf(t, actual[0] == u32(expected_count), "%s count: got %d, want %d", name, actual[0], expected_count)
+	}
+
+	KPOOL :: 64
+	TOP_K :: 2048
+	POOL_TOP_K :: 32
+
+	// 1) Many equal scores at cutoff: 10 above (2.0), 100 tied at cutoff (1.0), rest below.
+	{
+		pools :: 512
+		scores := make([]f32, pools)
+		defer delete(scores)
+		for i in 0 ..< pools {
+			switch {
+			case i >= 200 && i < 210:
+				scores[i] = 2.0
+			case i%4 == 1 && i < 400:
+				scores[i] = 1.0
+			case:
+				scores[i] = -0.5 + f32(i%7)*0.1
+			}
+		}
+		run_op3_case(t, &ctx, &pipe, "equal-ties-at-cutoff", scores, KPOOL, TOP_K, POOL_TOP_K, pools*KPOOL)
+	}
+
+	// 2) NaN, -inf, +inf scores, including fewer valid pools than select_count (cutoff == 0u).
+	{
+		pools :: 300
+		scores := make([]f32, pools)
+		defer delete(scores)
+		nan := transmute(f32)u32(0x7fc0_0000)
+		for i in 0 ..< pools {
+			switch {
+			case i == 17 || i == 255:
+				scores[i] = math.INF_F32
+			case i%3 == 0:
+				scores[i] = nan
+			case i%3 == 1:
+				scores[i] = -math.INF_F32
+			case i < 30:
+				scores[i] = f32(i) * 0.25
+			case:
+				scores[i] = -math.INF_F32
+			}
+		}
+		run_op3_case(t, &ctx, &pipe, "nan-neginf-posinf", scores, KPOOL, TOP_K, POOL_TOP_K, pools*KPOOL)
+	}
+
+	// 3) select_count == pool_count (visible > top_k via 1 tail token).
+	{
+		pools :: 32
+		scores := make([]f32, pools)
+		defer delete(scores)
+		for i in 0 ..< pools {
+			scores[i] = f32(pools - i) * 0.1
+		}
+		run_op3_case(t, &ctx, &pipe, "select-all-pools", scores, KPOOL, TOP_K, POOL_TOP_K, pools*KPOOL + 1)
+	}
+
+	// 4) select_count == 1 with top-score ties.
+	{
+		pools :: 300
+		scores := make([]f32, pools)
+		defer delete(scores)
+		for i in 0 ..< pools {
+			scores[i] = (i == 42 || i == 199) ? 9.5 : f32(i%10) * 0.5
+		}
+		run_op3_case(t, &ctx, &pipe, "select-single-pool-tie", scores, KPOOL, KPOOL, POOL_TOP_K, pools*KPOOL + 1)
 	}
 }
