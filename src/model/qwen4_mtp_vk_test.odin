@@ -11,32 +11,7 @@ import cpu "../cpu"
 import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
-
-@(test)
-test_qwen4_mtp_q4_upload_layout :: proc(t: ^testing.T) {
-	source: [6]quant.Block_Q4_K
-	expanded: [6]quant.Block_Q5_K
-	for &block, index in source {
-		block.d = 0x3600 + u16(index)
-		block.dmin = 0x3200 + u16(index)
-		for &scale, channel in block.scales {
-			scale = u8(3*channel+11*index)
-		}
-		for &value, channel in block.qs {
-			value = u8(channel*17+index)
-		}
-	}
-	dst := mem.slice_to_bytes(expanded[:])
-	for &value in dst {
-		value = 0xff
-	}
-	src := mem.slice_to_bytes(source[:])
-	testing.expect(t, !mtp_expand_q4_k(dst[1:], src))
-	testing.expect(t, mtp_expand_q4_k(dst, src))
-	for block, index in source {
-		testing.expect_value(t, quant.dequantize_q5_k(expanded[index]), quant.dequantize_q4_k(block))
-	}
-}
+import vk "../vk"
 
 @(test)
 test_qwen4_mtp_embedding_staging :: proc(t: ^testing.T) {
@@ -59,24 +34,29 @@ test_qwen4_mtp_embedding_staging :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_mtp_vk_reservation_requires_supported_geometry :: proc(t: ^testing.T) {
-	cfg: Qwen4_Config
-	bytes, err := qwen4_mtp_vk_shared_reserve_bytes(&cfg, 1024)
+	weights: Qwen4_Mtp_Weights
+	bytes, err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 1024)
 	testing.expect_value(t, err, Qwen4_Mtp_Vk_Error.Unsupported_Weights)
 	testing.expect_value(t, bytes, u64(0))
-	_, err = qwen4_mtp_vk_shared_reserve_bytes(&cfg, 0)
+	_, err = qwen4_mtp_vk_shared_reserve_bytes(&weights, 0)
 	testing.expect_value(t, err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 }
 
 @(test)
 test_qwen4_mtp_gpu_bank_and_heat :: proc(t: ^testing.T) {
 	dims := Qwen4_Mtp_Vk_Dims{width = 2048, ff = 512, experts = 256}
-	matrix_bytes := u64(2048/256*176*512)
-	bank := qwen4_mtp_gpu_bank_layout(dims, 64, 32<<20)
-	testing.expect_value(t, bank.count, int((32<<20)/(3*matrix_bytes)))
-	testing.expect_value(t, bank.matrix_bytes, matrix_bytes)
-	testing.expect_value(t, bank.bytes, u64(bank.count)*3*matrix_bytes)
-	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, 64, 0).count, 64)
-	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, 64, 3*matrix_bytes-1).count, 0)
+	q4_bytes := u64(589_824)
+	q5_bytes := u64(720_896)
+	mixed := [3]tensor.DType{.Q4_K, .Q5_K, .Q4_K}
+	stride := 2*q4_bytes + q5_bytes
+	bank := qwen4_mtp_gpu_bank_layout(dims, mixed, 64, 32<<20)
+	testing.expect_value(t, bank.count, int((32<<20)/stride))
+	testing.expect_value(t, bank.matrix_bytes, [3]u64{q4_bytes, q5_bytes, q4_bytes})
+	testing.expect_value(t, bank.stride, stride)
+	testing.expect_value(t, bank.bytes, u64(bank.count)*stride)
+	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, mixed, 64, stride-1).count, 0)
+	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, {.Q4_K, .Q4_K, .Q4_K}, 64, 0).bytes, u64(108<<20))
+	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, {.Q5_K, .Q5_K, .Q5_K}, 64, 0).bytes, u64(132<<20))
 
 	router := [?]f32{1, 1, 2, 2, 3, 3}
 	scores: [3]f32
@@ -91,6 +71,104 @@ test_qwen4_mtp_gpu_bank_and_heat :: proc(t: ^testing.T) {
 	if testing.expect_value(t, len(top), 2) {
 		testing.expect_value(t, top[0].expert, 0)
 		testing.expect_value(t, top[1].expert, 2)
+	}
+}
+
+@(test)
+test_qwen4_mtp_gpu_q4_projection_parity :: proc(t: ^testing.T) {
+	state := Qwen4_Mtp_Vk_State{allocator = context.allocator}
+	if err := vk.vk_init(&state.ctx); err != .None {
+		fmt.printfln("[qwen4-mtp-vk] skipped: Vulkan unavailable (%v)", err)
+		return
+	}
+	state.ctx_owned = true
+	defer qwen4_mtp_vk_destroy(&state)
+	state.owned = make([dynamic]vk.Buffer, 0, 16)
+	state.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, 8)
+	state.arena, state.vk_error = vk.descriptor_arena_create(&state.ctx, 8, 32)
+	if !testing.expect_value(t, state.vk_error, vk.Vk_Error.None) {
+		return
+	}
+	state.gpu.active = 2
+	state.gpu.project_dtypes = {.Q4_K, .Q4_K, .Q4_K}
+	pipeline_err := qwen4_mtp_vk_load_pipelines(&state)
+	if state.vk_error == .Shader_Not_Found {
+		fmt.printfln("[qwen4-mtp-vk] skipped: build shaders with mise run shaders")
+		return
+	}
+	if !testing.expect_value(t, pipeline_err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+
+	ROWS :: 7
+	COLS :: 2*quant.QK_K
+	ROW_BLOCKS :: COLS/quant.QK_K
+	MATRIX_BLOCKS :: ROWS*ROW_BLOCKS
+	MATRIX_BYTES :: MATRIX_BLOCKS*size_of(quant.Block_Q4_K)
+	bank: [6*MATRIX_BLOCKS]quant.Block_Q4_K
+	for &block, index in bank {
+		block.d = 0x2400 + u16(index)
+		block.dmin = 0x2000 + u16(index)
+		for &scale, channel in block.scales {
+			scale = u8(3*channel+11*index)
+		}
+		for &value, channel in block.qs {
+			value = u8(channel*17+index)
+		}
+	}
+	input: [2*COLS]f32
+	qwen4_mtp_vk_test_inputs(input[:], 101)
+	input[0] = 1
+	router: [4*COLS]f32
+	router[0], router[COLS], router[2*COLS], router[3*COLS] = 0.5, 4.0, 1.5, -0.125
+	resident := [3]u32{0, max(u32), 1}
+	state.dims = {width = COLS, experts = len(resident)}
+	gpu := &state.gpu
+	gpu.bank.matrix_bytes = {MATRIX_BYTES, MATRIX_BYTES, MATRIX_BYTES}
+	mtp_alloc(&state, &state.bufs.staging, 16<<10, .Staging)
+	mtp_upload(&state, &gpu.experts, mem.slice_to_bytes(bank[:]))
+	mtp_upload(&state, &gpu.act, mem.slice_to_bytes(input[:]))
+	mtp_upload(&state, &gpu.resident, mem.slice_to_bytes(resident[:]))
+	mtp_upload(&state, &state.bufs.router, mem.slice_to_bytes(router[:]))
+	mtp_upload(&state, &state.bufs.mixed_ffn, mem.slice_to_bytes(input[:COLS]))
+	mtp_alloc(&state, &state.bufs.router_logits, 4*size_of(f32), .Device_Local)
+	mtp_alloc(&state, &state.bufs.gate_scalar, size_of(f32), .Readback)
+	mtp_alloc(&state, &gpu.entries, 6*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Device_Local)
+	mtp_alloc(&state, &gpu.heat_buffer, 3*size_of(u32), .Device_Local)
+	mtp_alloc(&state, &gpu.weights, 2*size_of(f32), .Readback)
+	mtp_alloc(&state, &gpu.outputs, 2*ROWS*size_of(f32), .Readback)
+	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	cmd, cmd_err := vk.cmd_begin(&state.ctx)
+	if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+		return
+	}
+	qwen4_mtp_gpu_record_route(&state, &cmd)
+	qwen4_mtp_gpu_project(&state, &cmd, gpu.act, gpu.outputs, ROWS, COLS, 2)
+	vk.cmd_barrier_host_read(&cmd)
+	elapsed: u64
+	if !testing.expect_value(t, mtp_submit(&state, &cmd, &elapsed), Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	testing.expect_value(t, mtp_host_f32(state.bufs.gate_scalar, 1)[0], f32(-0.125))
+	route_weights := mtp_host_f32(gpu.weights, 2)
+	testing.expect(t, math.abs(route_weights[0]-1/(1+math.exp_f32(-1))) <= 1e-6)
+	testing.expect(t, math.abs(route_weights[0]+route_weights[1]-1) <= 1e-6)
+	result := mtp_host_f32(gpu.outputs, 2*ROWS)
+	slot_offsets := [2]int{5*MATRIX_BLOCKS, 2*MATRIX_BLOCKS}
+	for offset, slot in slot_offsets {
+		input_f64: [COLS]f64
+		for value, channel in input[slot*COLS:][:COLS] {
+			input_f64[channel] = f64(value)
+		}
+		expected: [ROWS]f64
+		mtp_ref_gemv(expected[:], mem.slice_to_bytes(bank[offset:][:MATRIX_BLOCKS]), .Q4_K, 0, ROWS, COLS, input_f64[:])
+		for value, row in expected {
+			actual := f64(result[slot*ROWS+row])
+			testing.expectf(t, math.abs(actual-value) <= 2e-5*max(1, math.abs(value)),
+				"slot %d row %d: GPU %.8f vs CPU %.8f", slot, row, actual, value)
+		}
 	}
 }
 
@@ -144,8 +222,9 @@ Qwen4_Mtp_Vk_Test_Model :: struct {
 
 @(private)
 qwen4_mtp_vk_test_open :: proc(t: ^testing.T, model: ^Qwen4_Mtp_Vk_Test_Model) -> bool {
-	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+	path := qwen4_mtp_vk_test_model_path()
+	file, open_err := gguf.open(path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", path, open_err) {
 		return false
 	}
 	model.file = file
@@ -178,9 +257,16 @@ qwen4_mtp_vk_test_close :: proc(model: ^Qwen4_Mtp_Vk_Test_Model) {
 }
 
 @(private)
+qwen4_mtp_vk_test_model_path :: proc() -> string {
+	path := os.get_env("TERNSHIFT_TEST_QWEN4_MTP_MODEL", context.temp_allocator)
+	return path if path != "" else QWEN4_FULL_MODEL_PATH
+}
+
+@(private)
 qwen4_mtp_vk_test_model_present :: proc(t: ^testing.T) -> bool {
-	if !os.exists(QWEN4_FULL_MODEL_PATH) {
-		fmt.printf("[qwen4-mtp-vk] skipped: model not found at %s\n", QWEN4_FULL_MODEL_PATH)
+	path := qwen4_mtp_vk_test_model_path()
+	if !os.exists(path) {
+		fmt.printfln("[qwen4-mtp-vk] skipped: model not found at %s", path)
 		return false
 	}
 	return true
@@ -298,6 +384,10 @@ qwen4_mtp_vk_q8_gpu_router :: proc(t: ^testing.T) {
 	}
 	defer qwen4_mtp_vk_test_close(&model)
 
+	if model.mtp.block.nextn_eh_proj.dtype != .Q5_K {
+		fmt.printfln("[qwen4-mtp-vk] skipped: legacy Q8_0 router requires the Q5_K drafter")
+		return
+	}
 	gpu: Qwen4_Mtp_Vk_State
 	if !qwen4_mtp_vk_test_state_init(t, &model, &gpu, nil, 4, {router_mode = .Q8_0_GPU}) {
 		return
@@ -578,10 +668,20 @@ mtp_ref_gemv :: proc(dst: []f64, bytes: []u8, dtype: tensor.DType, row_start, ro
 	row_bytes := tensor.dtype_byte_size(dtype, cols)
 	for r in 0 ..< rows {
 		row := bytes[(row_start+r)*row_bytes:][:row_bytes]
-		if dtype == .Q6_K {
+		#partial switch dtype {
+		case .Q6_K:
 			dst[r] = mtp_ref_dot_q6k(row, x)
-		} else {
+		case .Q5_K:
 			dst[r] = mtp_ref_dot_q5k(row, x)
+		case .Q4_K:
+			dst[r] = 0
+			for block, block_index in mem.slice_data_cast([]quant.Block_Q4_K, row) {
+				for weight, channel in quant.dequantize_q4_k(block) {
+					dst[r] += f64(weight)*x[block_index*quant.QK_K+channel]
+				}
+			}
+		case:
+			unreachable()
 		}
 	}
 }

@@ -101,7 +101,17 @@ Run `model.test_qwen4_vk_prefill_verify_profiles_full` with `TERNSHIFT_TEST_QWEN
 
 ## GSQ-RCO greedy decode
 
-The GSQ-RCO trunk uses BF16 token embeddings, a separate Q8_0 PLE table, and 17 Q4_K weights in block 40. The drafter uploads its dense projections and selected routed experts in the Q5_K layout with zero high bits. At 64 experts the bank occupies 132 MiB, including the 24 MiB expansion. The trunk and drafter share the Q6_K output head.
+GSQ-RCO records 14 dense projections and three routed projections in Q4_K in block 40. The drafter uploads those bytes directly, along with the BF16 indexer, F32 norms and F32 router and shared gate. When the trunk has the same Q6_K output tensor resident, the drafter borrows its buffer. The CPU reference may quantize temporary activations to Q8_K during dot products.
+
+| Draft allocation at 64 resident experts | Expanded layout | Native layout |
+|---|---:|---:|
+| Dense Q4_K projection payloads | 35,368,960 B | 28,938,240 B |
+| Routed expert bank | 138,412,032 B | 113,246,208 B |
+| Router and shared gate payloads | 559,232 B | 2,105,344 B |
+
+The three payloads total 28.66 MiB less in the native layout. This allocation calculation excludes the shared head, caches, scratch and Vulkan driver overhead. The GPU bank still drafts from its resident subset. Compare its acceptance, PPL, KL and top-1 against the baseline under matched residency.
+
+The synthetic shader test exercises F32 routing and both activation and output strides of the batched Q4_K down projection. Set `TERNSHIFT_TEST_QWEN4_MTP_MODEL` to the first GSQ-RCO shard and run `model.qwen4_mtp_vk_f64_exactness` or `model.qwen4_mtp_vk_full_vocab_parity` to check the host-expert drafter on the full model. The decode matrix below exercises the resident GPU bank and reports its bytes alongside the driver VRAM delta.
 
 ```bash
 dir="$HOME/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"

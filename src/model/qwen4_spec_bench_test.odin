@@ -195,7 +195,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	reserve: u64
 	if !plain_only {
 		reserve_err: Qwen4_Mtp_Vk_Error
-		reserve, reserve_err = qwen4_mtp_vk_shared_reserve_bytes(&weights.cfg, max_seq+1, resident_experts)
+		reserve, reserve_err = qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, max_seq+1, resident_experts)
 		if !testing.expect_value(t, reserve_err, Qwen4_Mtp_Vk_Error.None) {
 			return
 		}

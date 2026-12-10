@@ -20,7 +20,9 @@ layout(std430, binding = 5) buffer Heat { uint counts[]; } heat;
 layout(push_constant) uniform Params {
 	uint experts;
 	uint route_count;
-	uint matrix_stride;
+	uint gate_stride;
+	uint up_stride;
+	uint down_stride;
 	uint heat_count;
 } params;
 
@@ -101,11 +103,13 @@ void main() {
 			float m = exp(best_score - s_peak);
 			s_masses[rank] = m;
 			s_total += m;
-			uint base = resident.slots[best] * 3u * params.matrix_stride;
-			for (uint matrix = 0u; matrix < 3u; ++matrix) {
-				entries.values[matrix * params.route_count + rank] =
-					Expert(0u, 0u, base + matrix * params.matrix_stride, rank, 0u);
-			}
+			uint stride = params.gate_stride + params.up_stride + params.down_stride;
+			uint gate = resident.slots[best] * stride;
+			uint up = gate + params.gate_stride;
+			uint down = up + params.up_stride;
+			entries.values[rank] = Expert(0u, 0u, gate, rank, 0u);
+			entries.values[params.route_count + rank] = Expert(0u, 0u, up, rank, 0u);
+			entries.values[2u * params.route_count + rank] = Expert(0u, 0u, down, rank, 0u);
 		}
 		barrier();
 	}

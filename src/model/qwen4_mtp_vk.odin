@@ -14,7 +14,7 @@ import vk "../vk"
 // per call. The resident expert bank runs the entire draft in one submission.
 // The host expert path uses two submissions and retains all routed experts.
 //
-// Residency. The block's Q5_K and BF16 projections, the shared expert, the nextn
+// Residency. The block's Q4_K or Q5_K and BF16 projections, the shared expert, the nextn
 // fusion, the three HC mixers and f32 copies of the RMS norms live in device
 // buffers (about 36 MiB plus small activation scratch). The GPU path adds a
 // bounded bank of routed experts. The host path reads experts from GGUF. The
@@ -38,13 +38,12 @@ import vk "../vk"
 //       (full Q6_K GEMV or the shortlist kernel), GPU argmax over the logits
 //       into the mapped partials buffer                          -> wait
 //
-// The HC down and up projections are Q5_K, which the existing `qwen4_hc*.comp`
+// The HC down and up projections are Q4_K or Q5_K, which the `qwen4_hc*.comp`
 // shaders cannot read (they take f32 weights), so `qwen4_hc_fused.comp`
 // `pre_mix` is never used here. The down and up projections run on
-// `gemv_q5_k.comp`. The down projection's `1/streams` scale is folded into one
-// f32 copy of each HC norm, so the down output is already divided and
-// `lfm3_swiglu.comp` with a ones vector gives the exact `silu`; a second,
-// unscaled copy of each norm feeds the mix. The injection logits land in the
+// the matching GEMV. The HC norm shader writes scaled activations for the down
+// projection and unscaled activations for the mix. `lfm3_swiglu.comp` with
+// a ones vector gives `silu`. The injection logits land in the
 // four slots `qwen4_hc_fused.comp` mode 1 reads, so the residual injection
 // stays on the GPU. The stream mix itself is `qwen4_hc.comp` operation 2 with
 // `low_rank = 1`: binding the gate buffer as the up weight and a single 1.0 as
@@ -88,24 +87,31 @@ QWEN4_MTP_VK_STAGING_CHUNK_BYTES :: u64(64 << 20)
 
 // qwen4_mtp_vk_shared_reserve_bytes reserves space for the Qwen4-35B
 // drafter alongside an executor that already holds the Q6_K output head.
-// The fixed allowance covers the dense block, scratch, and upload staging.
+// The fixed allowance covers activation scratch, norms and alignment padding.
 qwen4_mtp_vk_shared_reserve_bytes :: proc(
-	cfg: ^Qwen4_Config,
+	weights: ^Qwen4_Mtp_Weights,
 	max_seq: int,
 	resident_experts := 0,
 ) -> (bytes: u64, err: Qwen4_Mtp_Vk_Error) {
-	// Dense blk.40 weights (~36 MiB) plus activation scratch (~12 MiB).
-	// The temporary 64 MiB upload staging buffer is destroyed before init returns.
-	FIXED_BYTES :: u64(48 << 20)
-	if cfg == nil || max_seq <= 0 || resident_experts < 0 {
+	SCRATCH_BYTES :: u64(12 << 20)
+	if weights == nil || max_seq <= 0 || resident_experts < 0 {
 		return 0, .Invalid_Argument
 	}
-	dims := qwen4_mtp_vk_dims(cfg) or_return
+	dims := qwen4_mtp_vk_dims(&weights.cfg) or_return
+	block := &weights.block
+	if !qwen4_mtp_vk_block_supported(block, dims) {
+		return 0, .Unsupported_Weights
+	}
 	cache_words := u64(max_seq)*(2*u64(dims.kv_dim) + u64(dims.idx_dim)) +
 		u64(max(1, max_seq/dims.kpool))*(u64(dims.idx_dim) + 1) +
 		u64(qwen4_vk_qsa_list_words(max_seq, dims.kpool))
-	bank := qwen4_mtp_gpu_bank_layout(dims, resident_experts, 0)
-	return FIXED_BYTES + cache_words*size_of(f32) + bank.bytes, .None
+	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(block), resident_experts, 0)
+	dense_bytes := u64(len(block.indexer_q_proj.data)+len(block.indexer_k_proj.data)) + 2*QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+	for view in qwen4_mtp_k_projections(block) {
+		dense_bytes += u64(len(view.data)) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+	}
+	router_bytes := u64(dims.experts+1)*u64(dims.width)*size_of(f32)
+	return SCRATCH_BYTES + dense_bytes + router_bytes + cache_words*size_of(f32) + bank.bytes, .None
 }
 
 @(private)
@@ -141,8 +147,8 @@ Qwen4_Mtp_Vk_Error :: enum {
 // with the state. `shared_output` borrows an `output.weight` buffer of Q6_K rows
 // (vocab x width) already resident in that context. Without it the head is
 // uploaded and owned here. `shortlist_capacity` bounds the shortlist length
-// (default: the vocabulary size). `router_mode` enables Q8_0 routing and sets
-// where the gate table lives. Exact MTP uses the F32 host router.
+// (default: the vocabulary size). `router_mode` enables optional Q8_0 routing
+// for the legacy Q5_K host-expert drafter. GSQ-RCO and GPU experts use F32.
 Qwen4_Mtp_Vk_Options :: struct {
 	ctx:                ^vk.Compute_Context,
 	shared_output:      ^vk.Buffer,
@@ -199,11 +205,14 @@ Qwen4_Mtp_Vk_Dims :: struct {
 
 @(private)
 Qwen4_Mtp_Vk_Pipelines :: struct {
+	gemv_q4:   vk.Compute_Pipeline,
+	gemv_m_q4: vk.Compute_Pipeline,
 	gemv_q5:   vk.Compute_Pipeline,
 	gemv_m_q5: vk.Compute_Pipeline,
 	gemv_q6:   vk.Compute_Pipeline,
 	gemv_bf16: vk.Compute_Pipeline,
 	gemv_q8:   vk.Compute_Pipeline,
+	gemv_f32:  vk.Compute_Pipeline,
 	route:     vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
@@ -238,15 +247,9 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	router_ids:   vk.Buffer,
 	router_weights: vk.Buffer,
 	output:       vk.Buffer,
-	// f32 norms, device-local. The `norm_hc_*` copies are pre-scaled by
-	// 1/streams for the down projection; the `norm_hc_*_u` copies are unscaled
-	// for the `qwen4_hc.comp` operation 2 stream mix, which divides itself.
 	norm_hc_attn:   vk.Buffer,
 	norm_hc_ffn:    vk.Buffer,
 	norm_hc_head:   vk.Buffer,
-	norm_hc_attn_u: vk.Buffer,
-	norm_hc_ffn_u:  vk.Buffer,
-	norm_hc_head_u: vk.Buffer,
 	norm_attn_q:  vk.Buffer,
 	norm_attn_k:  vk.Buffer,
 	norm_idx_q:   vk.Buffer,
@@ -274,6 +277,7 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	normed_attn:  vk.Buffer,
 	normed_ffn:   vk.Buffer,
 	normed_head:  vk.Buffer,
+	normed_down:  vk.Buffer,
 	raw_attn:     vk.Buffer,
 	raw_ffn:      vk.Buffer,
 	raw_head:     vk.Buffer,
@@ -454,14 +458,6 @@ Qwen4_Mtp_Vk_Bind :: struct {
 	range:  u64,
 }
 
-@(private)
-Qwen4_Mtp_Vk_Kernel :: enum u8 {
-	Q5_K,
-	Q6_K,
-	BF16,
-	Q8_0,
-}
-
 // qwen4_mtp_vk_error_string names a failure.
 qwen4_mtp_vk_error_string :: proc(err: Qwen4_Mtp_Vk_Error) -> string {
 	switch err {
@@ -513,7 +509,8 @@ qwen4_mtp_vk_init :: proc(
 	built.dims = dims
 	built.block = weights.block
 	built.max_seq = max_seq
-	if options.router_mode == .Q8_0_GPU || options.router_mode == .Q8_0_Host {
+	if weights.block.nextn_eh_proj.dtype == .Q5_K &&
+	   (options.router_mode == .Q8_0_GPU || options.router_mode == .Q8_0_Host) {
 		built.router_mode = options.router_mode
 	}
 	built.shortlist_capacity = dims.vocab
@@ -573,11 +570,14 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 			vk.destroy_buffer(&state.ctx, &buffer)
 		}
 		pipelines := [?]^vk.Compute_Pipeline{
+			&state.pipes.gemv_q4,
+			&state.pipes.gemv_m_q4,
 			&state.pipes.gemv_q5,
 			&state.pipes.gemv_m_q5,
 			&state.pipes.gemv_q6,
 			&state.pipes.gemv_bf16,
 			&state.pipes.gemv_q8,
+			&state.pipes.gemv_f32,
 			&state.pipes.route,
 			&state.pipes.hc,
 			&state.pipes.hc_fused,
@@ -588,7 +588,8 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 			&state.pipes.argmax,
 			&state.gpu.input_pipe,
 			&state.gpu.route_pipe,
-			&state.gpu.project_pipe,
+			&state.gpu.project_q4,
+			&state.gpu.project_q5,
 			&state.gpu.finish_pipe,
 		}
 		for pipe in pipelines {
@@ -832,19 +833,20 @@ qwen4_mtp_vk_run_step :: proc(
 			}
 		}
 	}
-	mtp_gemv_m_q5(state, &cmd, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
+	block := &state.block
+	mtp_gemv_m(state, &cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
 	mtp_barrier(&cmd)
-	mtp_hc_premix(state, &cmd, b.norm_hc_attn, b.norm_hc_attn_u, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
+	mtp_hc_premix(state, &cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(&cmd)
 
 	head_dim := dims.head_dim
-	row_bytes := u64(tensor.dtype_byte_size(.Q5_K, width))
+	row_bytes := u64(tensor_view_row_bytes(block.attn_q))
 	for head in 0 ..< dims.n_heads {
 		q_row := u64(head*2*head_dim)
 		mtp_gemv(
 			state,
 			&cmd,
-			.Q5_K,
+			block.attn_q.dtype,
 			mtp_part(b.attn_q, q_row*row_bytes, u64(head_dim)*row_bytes),
 			mtp_whole(b.mixed_attn),
 			mtp_whole(b.query),
@@ -855,7 +857,7 @@ qwen4_mtp_vk_run_step :: proc(
 		mtp_gemv(
 			state,
 			&cmd,
-			.Q5_K,
+			block.attn_q.dtype,
 			mtp_part(b.attn_q, (q_row+u64(head_dim))*row_bytes, u64(head_dim)*row_bytes),
 			mtp_whole(b.mixed_attn),
 			mtp_whole(b.attn_gate),
@@ -864,8 +866,8 @@ qwen4_mtp_vk_run_step :: proc(
 			head*head_dim,
 		)
 	}
-	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
-	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
+	mtp_gemv(state, &cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
+	mtp_gemv(state, &cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
 	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
 	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
 	mtp_barrier(&cmd)
@@ -884,11 +886,11 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_qsa_dispatch(state, &cmd, &qsa, 4, u32(dims.n_heads), 1)
 	mtp_barrier(&cmd)
-	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.attn_out), mtp_whole(b.attn_context), mtp_whole(b.attn_layer), width, dims.n_heads*head_dim, 0)
+	mtp_gemv(state, &cmd, block.attn_output.dtype, mtp_whole(b.attn_out), mtp_whole(b.attn_context), mtp_whole(b.attn_layer), width, dims.n_heads*head_dim, 0)
 	mtp_barrier(&cmd)
 	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.attn_layer), mtp_part(b.raw_attn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
 	mtp_barrier(&cmd)
-	mtp_hc_premix(state, &cmd, b.norm_hc_ffn, b.norm_hc_ffn_u, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
+	mtp_hc_premix(state, &cmd, {block.hc_ffn_down_inject.dtype, block.hc_ffn_up.dtype}, b.norm_hc_ffn, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
 	mtp_barrier(&cmd)
 	if gpu_moe {
 		qwen4_mtp_gpu_record_experts(state, &cmd)
@@ -917,12 +919,12 @@ qwen4_mtp_vk_run_step :: proc(
 		}
 	}
 
-	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.sh_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_gate_out), dims.shared_ff, width, 0)
-	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.sh_up), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_up_out), dims.shared_ff, width, 0)
+	mtp_gemv(state, &cmd, block.ffn_gate_shexp.dtype, mtp_whole(b.sh_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_gate_out), dims.shared_ff, width, 0)
+	mtp_gemv(state, &cmd, block.ffn_up_shexp.dtype, mtp_whole(b.sh_up), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_up_out), dims.shared_ff, width, 0)
 	mtp_barrier(&cmd)
 	mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
 	mtp_barrier(&cmd)
-	mtp_gemv(state, &cmd, .Q5_K, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
+	mtp_gemv(state, &cmd, block.ffn_down_shexp.dtype, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
 	mtp_barrier(&cmd)
 	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu.active), has_cpu_partial = u32(!gpu_moe)}
 	combine_binds := [6]Qwen4_Mtp_Vk_Bind{mtp_whole(b.dummy), mtp_whole(b.dummy), mtp_whole(b.sh_out), mtp_whole(b.gate_scalar), mtp_whole(b.cpu_partial), mtp_whole(b.ffn_layer)}
@@ -944,7 +946,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.ffn_layer), mtp_part(b.raw_ffn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
 	mtp_barrier(&cmd)
-	mtp_hc_premix(state, &cmd, b.norm_hc_head, b.norm_hc_head_u, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec)
+	mtp_hc_premix(state, &cmd, {block.nextn_hc_head_down.dtype, block.nextn_hc_head_up.dtype}, b.norm_hc_head, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec)
 	mtp_barrier(&cmd)
 
 	// The LM head, exact over the full vocabulary or over the shortlist.
@@ -1190,6 +1192,16 @@ qwen4_mtp_vk_dims :: proc(cfg: ^Qwen4_Config) -> (dims: Qwen4_Mtp_Vk_Dims, err: 
 }
 
 @(private)
+qwen4_mtp_k_projections :: proc(block: ^Qwen4_Block_Weights) -> [14]Tensor_View {
+	return {
+		block.nextn_eh_proj, block.attn_q, block.attn_k, block.attn_v, block.attn_output,
+		block.hc_attn_down_inject, block.hc_attn_up, block.hc_ffn_down_inject, block.hc_ffn_up,
+		block.nextn_hc_head_down, block.nextn_hc_head_up, block.ffn_gate_shexp, block.ffn_up_shexp,
+		block.ffn_down_shexp,
+	}
+}
+
+@(private)
 qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mtp_Vk_Dims) -> bool {
 	hidden := dims.hidden
 	shapes_ok :=
@@ -1214,26 +1226,27 @@ qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mt
 	if !shapes_ok {
 		return false
 	}
-	for view in ([?]Tensor_View{
-		block.nextn_eh_proj, block.attn_q, block.attn_k, block.attn_v, block.attn_output,
-		block.hc_attn_down_inject, block.hc_attn_up, block.hc_ffn_down_inject, block.hc_ffn_up,
-		block.nextn_hc_head_down, block.nextn_hc_head_up, block.ffn_gate_shexp, block.ffn_up_shexp,
-		block.ffn_down_shexp, block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps,
-	}) {
-		if (view.dtype != .Q5_K && view.dtype != .Q4_K) || view.cols%quant.QK_K != 0 ||
-		   len(view.data) != view.rows*tensor_view_row_bytes(view) {
+	for view in qwen4_mtp_k_projections(block) {
+		if !qwen4_mtp_k_projection(view) {
 			return false
 		}
 	}
 	for view, index in ([3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}) {
 		cols := dims.ff if index == 2 else dims.width
 		rows := dims.width if index == 2 else dims.ff
-		if view.cols != cols || view.rows != rows*dims.experts || expert_slice_count(view) != dims.experts {
+		if view.cols != cols || view.rows != rows*dims.experts || expert_slice_count(view) != dims.experts ||
+		   !qwen4_mtp_k_projection(view) {
 			return false
 		}
 	}
 	return block.indexer_q_proj.dtype == .BF16 && block.indexer_k_proj.dtype == .BF16 &&
 		block.ffn_gate_inp.dtype == .F32 && block.ffn_gate_inp_shexp.dtype == .F32
+}
+
+@(private)
+qwen4_mtp_k_projection :: proc(view: Tensor_View) -> bool {
+	return (view.dtype == .Q4_K || view.dtype == .Q5_K) && view.cols%quant.QK_K == 0 &&
+		len(view.data) == view.rows*tensor_view_row_bytes(view)
 }
 
 @(private)
@@ -1301,8 +1314,12 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"qwen4_mtp_route.spv",
 		"qwen4_moe_batched_down.spv",
 		"qwen4_mtp_argmax_finish.spv",
+		"gemv_q4_k.spv",
+		"lfm3_gemv_m_q4_k.spv",
+		"qwen4_gemv_f32.spv",
+		"qwen4_mtp_experts_q4_k.spv",
 	}
-	bindings := [len(names)]int{3, 3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3, 5, 6, 4, 3}
+	bindings := [len(names)]int{3, 3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3, 5, 6, 4, 3, 3, 3, 3, 4}
 	push := [len(names)]u32{
 		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
@@ -1321,6 +1338,10 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		size_of(Qwen4_Mtp_Gpu_Route_Params),
 		size_of(Qwen4_Vk_Hybrid_Batched_Down_Params),
 		size_of(Qwen4_Mtp_Gpu_Finish_Params),
+		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
+		size_of(Qwen4_Mtp_Vk_Gemv_Params),
+		size_of(Qwen4_Vk_Hybrid_Batched_Down_Params),
 	}
 	pipes := [len(names)]^vk.Compute_Pipeline{
 		&state.pipes.gemv_q5,
@@ -1338,16 +1359,30 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		&state.pipes.route,
 		&state.gpu.input_pipe,
 		&state.gpu.route_pipe,
-		&state.gpu.project_pipe,
+		&state.gpu.project_q5,
 		&state.gpu.finish_pipe,
+		&state.pipes.gemv_q4,
+		&state.pipes.gemv_m_q4,
+		&state.pipes.gemv_f32,
+		&state.gpu.project_q4,
 	}
 	gpu_moe := state.gpu.active > 0
+	project_q4, project_q5 := false, false
+	if gpu_moe {
+		for dtype in state.gpu.project_dtypes {
+			project_q4 ||= dtype == .Q4_K
+			project_q5 ||= dtype == .Q5_K
+		}
+	}
 	for name, index in names {
 		pipe_target := pipes[index]
-		if (pipe_target == &state.pipes.gemv_q8 && !gpu_moe && state.router_mode != .Q8_0_GPU) ||
+		if (pipe_target == &state.pipes.gemv_q8 && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
+		   (pipe_target == &state.pipes.gemv_f32 && !gpu_moe) ||
 		   (pipe_target == &state.pipes.route && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
+		   (pipe_target == &state.gpu.project_q4 && !project_q4) ||
+		   (pipe_target == &state.gpu.project_q5 && !project_q5) ||
 		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.route_pipe ||
-		    pipe_target == &state.gpu.project_pipe || pipe_target == &state.gpu.finish_pipe)) {
+		    pipe_target == &state.gpu.finish_pipe)) {
 			continue
 		}
 		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
@@ -1419,62 +1454,6 @@ mtp_upload :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, bytes: []u8) {
 }
 
 @(private)
-mtp_expand_q4_k :: proc(dst, src: []u8) -> bool {
-	if len(src)%size_of(quant.Block_Q4_K) != 0 ||
-	   len(dst) != len(src)/size_of(quant.Block_Q4_K)*size_of(quant.Block_Q5_K) {
-		return false
-	}
-	blocks := mem.slice_data_cast([]quant.Block_Q5_K, dst)
-	for block, index in mem.slice_data_cast([]quant.Block_Q4_K, src) {
-		blocks[index] = {d = block.d, dmin = block.dmin, scales = block.scales, qs = block.qs}
-	}
-	return true
-}
-
-@(private)
-mtp_upload_projection :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, view: Tensor_View) {
-	if state.err != .None {
-		return
-	}
-	if view.dtype == .Q5_K {
-		mtp_upload(state, dst, view.data)
-		return
-	}
-	expanded, err := make([]u8, tensor.dtype_byte_size(.Q5_K, view.cols)*view.rows, state.allocator)
-	if err != nil {
-		state.err = .Out_Of_Memory
-		return
-	}
-	defer delete(expanded, state.allocator)
-	if !mtp_expand_q4_k(expanded, view.data) {
-		state.err = .Unsupported_Weights
-		return
-	}
-	mtp_upload(state, dst, expanded)
-}
-
-// mtp_upload_scaled uploads an F32 norm multiplied by `scale`. The product is
-// exact for 0.25 because it only changes the binary exponent.
-@(private)
-mtp_upload_scaled :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, view: Tensor_View, scale: f32) {
-	values, ok := tensor_view_f32(view)
-	if !ok {
-		state.err = .Unsupported_Weights
-		return
-	}
-	scaled, alloc_err := make([]f32, len(values), state.allocator)
-	if alloc_err != nil {
-		state.err = .Out_Of_Memory
-		return
-	}
-	defer delete(scaled, state.allocator)
-	for value, index in values {
-		scaled[index] = value * scale
-	}
-	mtp_upload(state, dst, mem.slice_data_cast([]u8, scaled))
-}
-
-@(private)
 qwen4_mtp_vk_upload :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	weights: ^Qwen4_Mtp_Weights,
@@ -1483,22 +1462,22 @@ qwen4_mtp_vk_upload :: proc(
 	b := &state.bufs
 	block := &state.block
 	mtp_alloc(state, &b.staging, QWEN4_MTP_VK_STAGING_CHUNK_BYTES, .Staging)
-	mtp_upload_projection(state, &b.eh_proj, block.nextn_eh_proj)
-	mtp_upload_projection(state, &b.attn_q, block.attn_q)
-	mtp_upload_projection(state, &b.attn_k, block.attn_k)
-	mtp_upload_projection(state, &b.attn_v, block.attn_v)
-	mtp_upload_projection(state, &b.attn_out, block.attn_output)
+	mtp_upload(state, &b.eh_proj, block.nextn_eh_proj.data)
+	mtp_upload(state, &b.attn_q, block.attn_q.data)
+	mtp_upload(state, &b.attn_k, block.attn_k.data)
+	mtp_upload(state, &b.attn_v, block.attn_v.data)
+	mtp_upload(state, &b.attn_out, block.attn_output.data)
 	mtp_upload(state, &b.idx_q, block.indexer_q_proj.data)
 	mtp_upload(state, &b.idx_k, block.indexer_k_proj.data)
-	mtp_upload_projection(state, &b.hc_attn_down, block.hc_attn_down_inject)
-	mtp_upload_projection(state, &b.hc_attn_up, block.hc_attn_up)
-	mtp_upload_projection(state, &b.hc_ffn_down, block.hc_ffn_down_inject)
-	mtp_upload_projection(state, &b.hc_ffn_up, block.hc_ffn_up)
-	mtp_upload_projection(state, &b.hc_head_down, block.nextn_hc_head_down)
-	mtp_upload_projection(state, &b.hc_head_up, block.nextn_hc_head_up)
-	mtp_upload_projection(state, &b.sh_gate, block.ffn_gate_shexp)
-	mtp_upload_projection(state, &b.sh_up, block.ffn_up_shexp)
-	mtp_upload_projection(state, &b.sh_down, block.ffn_down_shexp)
+	mtp_upload(state, &b.hc_attn_down, block.hc_attn_down_inject.data)
+	mtp_upload(state, &b.hc_attn_up, block.hc_attn_up.data)
+	mtp_upload(state, &b.hc_ffn_down, block.hc_ffn_down_inject.data)
+	mtp_upload(state, &b.hc_ffn_up, block.hc_ffn_up.data)
+	mtp_upload(state, &b.hc_head_down, block.nextn_hc_head_down.data)
+	mtp_upload(state, &b.hc_head_up, block.nextn_hc_head_up.data)
+	mtp_upload(state, &b.sh_gate, block.ffn_gate_shexp.data)
+	mtp_upload(state, &b.sh_up, block.ffn_up_shexp.data)
+	mtp_upload(state, &b.sh_down, block.ffn_down_shexp.data)
 	if options.shared_output != nil {
 		expected := u64(weights.output.rows) * u64(tensor.dtype_byte_size(.Q6_K, weights.output.cols))
 		if options.shared_output.size < expected {
@@ -1510,12 +1489,9 @@ qwen4_mtp_vk_upload :: proc(
 		state.output_owned = true
 	}
 
-	mtp_upload_scaled(state, &b.norm_hc_attn, block.hc_attn_norm, 0.25)
-	mtp_upload_scaled(state, &b.norm_hc_ffn, block.hc_ffn_norm, 0.25)
-	mtp_upload_scaled(state, &b.norm_hc_head, block.nextn_hc_head_norm, 0.25)
-	mtp_upload(state, &b.norm_hc_attn_u, block.hc_attn_norm.data)
-	mtp_upload(state, &b.norm_hc_ffn_u, block.hc_ffn_norm.data)
-	mtp_upload(state, &b.norm_hc_head_u, block.nextn_hc_head_norm.data)
+	mtp_upload(state, &b.norm_hc_attn, block.hc_attn_norm.data)
+	mtp_upload(state, &b.norm_hc_ffn, block.hc_ffn_norm.data)
+	mtp_upload(state, &b.norm_hc_head, block.nextn_hc_head_norm.data)
 	mtp_upload(state, &b.norm_attn_q, block.attn_q_norm.data)
 	mtp_upload(state, &b.norm_attn_k, block.attn_k_norm.data)
 	mtp_upload(state, &b.norm_idx_q, block.indexer_q_norm.data)
@@ -1694,6 +1670,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		{&b.normed_attn, d.hidden},
 		{&b.normed_ffn, d.hidden},
 		{&b.normed_head, d.hidden},
+		{&b.normed_down, d.hidden},
 		{&b.raw_attn, d.low_rank + d.streams},
 		{&b.raw_ffn, d.low_rank + d.streams},
 		{&b.raw_head, d.low_rank},
@@ -1955,7 +1932,7 @@ mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mt
 mtp_gemv :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	cmd: ^vk.Command,
-	kernel: Qwen4_Mtp_Vk_Kernel,
+	kernel: tensor.DType,
 	weight, activation, output: Qwen4_Mtp_Vk_Bind,
 	n, k, output_offset: int,
 ) {
@@ -1964,7 +1941,9 @@ mtp_gemv :: proc(
 	}
 	unit_width := 256
 	pipe: ^vk.Compute_Pipeline
-	switch kernel {
+	#partial switch kernel {
+	case .Q4_K:
+		pipe = &state.pipes.gemv_q4
 	case .Q5_K:
 		pipe = &state.pipes.gemv_q5
 	case .Q6_K:
@@ -1975,8 +1954,18 @@ mtp_gemv :: proc(
 	case .Q8_0:
 		pipe = &state.pipes.gemv_q8
 		unit_width = quant.QK8_0
+	case .F32:
+		pipe = &state.pipes.gemv_f32
+		unit_width = 4
+	case:
+		state.err = .Unsupported_Weights
+		return
 	}
 	params, rows_per_group, ok := mtp_gemv_plan(unit_width, n, k, output_offset)
+	if kernel == .F32 {
+		rows_per_group = 4
+		params.lanes_per_row_log2 = 0
+	}
 	if !ok {
 		state.err = .Invalid_Argument
 		return
@@ -1993,9 +1982,10 @@ mtp_gemv :: proc(
 }
 
 @(private)
-mtp_gemv_m_q5 :: proc(
+mtp_gemv_m :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	cmd: ^vk.Command,
+	dtype: tensor.DType,
 	weight, activation, output: Qwen4_Mtp_Vk_Bind,
 	n, k, m: int,
 ) {
@@ -2021,7 +2011,8 @@ mtp_gemv_m_q5 :: proc(
 		x_offset           = 0,
 	}
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
-	if mtp_bind_pipeline(state, cmd, &state.pipes.gemv_m_q5, binds[:], &params, size_of(params)) {
+	pipe := &state.pipes.gemv_m_q4 if dtype == .Q4_K else &state.pipes.gemv_m_q5
+	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &params, size_of(params)) {
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
 }
@@ -2063,12 +2054,13 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	mtp_barrier(cmd)
 	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, 1)
 	mtp_barrier(cmd)
-	mtp_gemv_m_q5(state, cmd, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
+	block := &state.block
+	mtp_gemv_m(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
 	mtp_barrier(cmd)
-	mtp_hc_premix(state, cmd, b.norm_hc_attn, b.norm_hc_attn_u, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
+	mtp_hc_premix(state, cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(cmd)
-	mtp_gemv(state, cmd, .Q5_K, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
-	mtp_gemv(state, cmd, .Q5_K, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
+	mtp_gemv(state, cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
+	mtp_gemv(state, cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
 	mtp_gemv(state, cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
 	mtp_barrier(cmd)
 	qsa := qwen4_mtp_vk_qsa_params(state, pos)
@@ -2213,14 +2205,13 @@ mtp_swiglu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, up, out: 
 	mtp_dispatch(state, cmd, &state.pipes.swiglu, binds[:], &params, size_of(params), u32((count+63)/64), 1)
 }
 
-// mtp_hc_norm writes normed = RMSNorm_per_stream(residual) * norm, one
-// workgroup per stream. `norm` is the pre-scaled copy.
+// mtp_hc_norm writes both HC activation scales, one workgroup per stream.
 @(private)
 mtp_hc_norm :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, residual, norm, normed: vk.Buffer) {
 	d := state.dims
-	params := Qwen4_Mtp_Vk_HC_Params{op = 0, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
+	params := Qwen4_Mtp_Vk_HC_Params{op = 8, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
 	dummy := mtp_whole(state.bufs.dummy)
-	binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(residual), mtp_whole(norm), dummy, dummy, mtp_whole(normed), dummy, dummy, dummy, dummy}
+	binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(residual), mtp_whole(norm), dummy, dummy, mtp_whole(normed), mtp_whole(state.bufs.normed_down), dummy, dummy, dummy}
 	mtp_dispatch(state, cmd, &state.pipes.hc, binds[:], &params, size_of(params), u32(d.streams), 1)
 }
 
@@ -2264,30 +2255,27 @@ mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qw
 	mtp_dispatch(state, cmd, &state.pipes.qsa, binds[:], &params, size_of(params), groups_x, groups_y)
 }
 
-// mtp_hc_premix runs one HC pre-mix on the GPU: the scaled norm and the Q5_K
-// down projection (its 1/streams scale rides in `norm_scaled`), the SwiGLU,
-// the Q5_K up projection, then the stream mix from the unscaled normed buffer
-// the second normalization leaves behind. `down_rows` is low_rank+streams for
+// mtp_hc_premix runs the HC norm, down projection, SiLU, up projection,
+// and stream mix. `down_rows` is low_rank+streams for
 // the attention and FFN mixers, which also emit the inject logits into the
 // tail of `raw`, and low_rank for the head mixer.
 @(private)
 mtp_hc_premix :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	cmd: ^vk.Command,
-	norm_scaled, norm_unscaled, normed, down_w: vk.Buffer,
+	dtypes: [2]tensor.DType,
+	norm, normed, down_w: vk.Buffer,
 	down_rows: int,
 	up_w, raw, proj, gate, mixed: vk.Buffer,
 ) {
 	d := state.dims
-	mtp_hc_norm(state, cmd, state.bufs.res, norm_scaled, normed)
+	mtp_hc_norm(state, cmd, state.bufs.res, norm, normed)
 	mtp_barrier(cmd)
-	mtp_gemv(state, cmd, .Q5_K, mtp_whole(down_w), mtp_whole(normed), mtp_whole(raw), down_rows, d.hidden, 0)
+	mtp_gemv(state, cmd, dtypes[0], mtp_whole(down_w), mtp_whole(state.bufs.normed_down), mtp_whole(raw), down_rows, d.hidden, 0)
 	mtp_barrier(cmd)
 	mtp_swiglu(state, cmd, mtp_part(raw, 0, u64(d.low_rank*size_of(f32))), mtp_whole(state.bufs.ones), mtp_whole(proj), d.low_rank)
 	mtp_barrier(cmd)
-	mtp_gemv(state, cmd, .Q5_K, mtp_whole(up_w), mtp_whole(proj), mtp_whole(gate), d.hidden, d.low_rank, 0)
-	mtp_barrier(cmd)
-	mtp_hc_norm(state, cmd, state.bufs.res, norm_unscaled, normed)
+	mtp_gemv(state, cmd, dtypes[1], mtp_whole(up_w), mtp_whole(proj), mtp_whole(gate), d.hidden, d.low_rank, 0)
 	mtp_barrier(cmd)
 	mtp_hc_mix_gpu(state, cmd, gate, normed, mixed)
 	mtp_barrier(cmd)

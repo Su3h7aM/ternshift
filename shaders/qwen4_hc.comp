@@ -81,7 +81,8 @@ void main() {
 	uint flat_width = params.streams * params.width;
 
 	bool inject = params.operation == 7u;
-	bool dual_rmsnorm = params.operation == 6u || inject;
+	bool mtp_rmsnorm = params.operation == 8u;
+	bool dual_rmsnorm = params.operation == 6u || inject || mtp_rmsnorm;
 	if (params.operation == 0u || dual_rmsnorm) {
 		uint stream = gl_WorkGroupID.x;
 		if (stream >= params.streams) {
@@ -107,7 +108,9 @@ void main() {
 			uint weight_index = weight_base + channel;
 			float normalized = residual.values[data_index] * inv_rms;
 			normed.values[data_index] = normalized * norm_weight.values[weight_index];
-			if (dual_rmsnorm) {
+			if (mtp_rmsnorm) {
+				projection.values[data_index] = normalized * (norm_weight.values[weight_index] / float(params.streams));
+			} else if (dual_rmsnorm) {
 				projection.values[data_index] = normalized * down_inject.values[weight_index];
 			}
 		}

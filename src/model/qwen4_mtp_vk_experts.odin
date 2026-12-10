@@ -17,7 +17,8 @@ Qwen4_Mtp_Gpu_Options :: struct {
 @(private)
 Qwen4_Mtp_Gpu_Bank :: struct {
 	count:        int,
-	matrix_bytes: u64,
+	matrix_bytes: [3]u64,
+	stride:       u64,
 	bytes:        u64,
 }
 
@@ -31,7 +32,9 @@ Qwen4_Mtp_Gpu_State :: struct {
 	heat_path:   string,
 	input_pipe:  vk.Compute_Pipeline,
 	route_pipe:  vk.Compute_Pipeline,
-	project_pipe: vk.Compute_Pipeline,
+	project_q4:  vk.Compute_Pipeline,
+	project_q5:  vk.Compute_Pipeline,
+	project_dtypes: [3]tensor.DType,
 	finish_pipe: vk.Compute_Pipeline,
 	raw_input:   vk.Buffer,
 	hidden_norm:  vk.Buffer,
@@ -52,7 +55,9 @@ Qwen4_Mtp_Gpu_State :: struct {
 Qwen4_Mtp_Gpu_Route_Params :: struct #packed {
 	experts:       u32,
 	active:        u32,
-	matrix_stride: u32,
+	gate_stride:   u32,
+	up_stride:     u32,
+	down_stride:   u32,
 	heat_count:    u32,
 }
 
@@ -76,20 +81,37 @@ Qwen4_Mtp_Gpu_Finish_Params :: struct #packed {
 }
 
 @(private)
-qwen4_mtp_gpu_bank_layout :: proc(dims: Qwen4_Mtp_Vk_Dims, quota: int, max_range: u64) -> Qwen4_Mtp_Gpu_Bank {
+qwen4_mtp_gpu_bank_layout :: proc(dims: Qwen4_Mtp_Vk_Dims, dtypes: [3]tensor.DType, quota: int, max_range: u64) -> Qwen4_Mtp_Gpu_Bank {
 	if quota <= 0 || dims.width <= 0 || dims.ff <= 0 || dims.width%256 != 0 || dims.ff%256 != 0 {
 		return {}
 	}
-	matrix_bytes := u64(tensor.dtype_byte_size(.Q5_K, dims.width)) * u64(dims.ff)
-	if matrix_bytes == 0 || matrix_bytes > u64(max(u32))/3 {
-		return {}
+	matrix_bytes: [3]u64
+	stride: u64
+	for dtype, index in dtypes {
+		if dtype != .Q4_K && dtype != .Q5_K {
+			return {}
+		}
+		cols, rows := dims.width, dims.ff
+		if index == 2 {
+			cols, rows = dims.ff, dims.width
+		}
+		row_bytes := u64(tensor.dtype_byte_size(dtype, cols))
+		if row_bytes == 0 || u64(rows) > u64(max(u32))/row_bytes {
+			return {}
+		}
+		matrix_bytes[index] = row_bytes*u64(rows)
+		stride += matrix_bytes[index]
 	}
-	stride := 3*matrix_bytes
 	count := min(quota, dims.experts, int(u64(max(u32))/stride))
 	if max_range != 0 {
 		count = min(count, int(max_range/stride))
 	}
-	return {count, matrix_bytes, u64(count)*stride}
+	return {count, matrix_bytes, stride, u64(count)*stride}
+}
+
+@(private)
+qwen4_mtp_expert_dtypes :: proc(block: ^Qwen4_Block_Weights) -> [3]tensor.DType {
+	return {block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, block.ffn_down_exps.dtype}
 }
 
 @(private)
@@ -103,7 +125,8 @@ qwen4_mtp_gpu_configure :: proc(state: ^Qwen4_Mtp_Vk_State, options: Qwen4_Mtp_G
 		return .None
 	}
 	gpu := &state.gpu
-	gpu.bank = qwen4_mtp_gpu_bank_layout(dims, options.resident_experts, u64(state.ctx.caps.max_storage_buffer_range))
+	gpu.project_dtypes = qwen4_mtp_expert_dtypes(&state.block)
+	gpu.bank = qwen4_mtp_gpu_bank_layout(dims, gpu.project_dtypes, options.resident_experts, u64(state.ctx.caps.max_storage_buffer_range))
 	if gpu.bank.count == 0 {
 		return .Unsupported_Device
 	}
@@ -127,8 +150,8 @@ qwen4_mtp_gpu_begin_heat :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp
 	if fp_err != .None {
 		return
 	}
-	MTP_Q8_HEAT_NAMESPACE :: u64(0x17bb9e8c449db8b3)
-	fingerprint ~= MTP_Q8_HEAT_NAMESPACE
+	MTP_F32_HEAT_NAMESPACE :: u64(0x31933908b71a052e)
+	fingerprint ~= MTP_F32_HEAT_NAMESPACE
 	path, path_err := residency_profile_path(fingerprint, state.allocator)
 	if path_err != .None {
 		return
@@ -202,7 +225,7 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 		return state.err
 	}
 	staging := &state.bufs.staging
-	stride := 3*bank.matrix_bytes
+	stride := bank.stride
 	per_copy := int(staging.size/stride)
 	if per_copy == 0 {
 		return .Unsupported_Weights
@@ -212,19 +235,15 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 		group := top[first:min(first+per_copy, len(top))]
 		for selected, index in group {
 			slots[selected.expert] = u32(first+index)
+			offset := u64(index)*stride
 			for view, projection in ([3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}) {
 				data := expert_slice(view, selected.expert)
-				offset := u64(index)*stride + u64(projection)*bank.matrix_bytes
-				dst := ([^]u8)(staging.mapped)[offset:offset+bank.matrix_bytes]
-				if view.dtype == .Q4_K {
-					if !mtp_expand_q4_k(dst, data) {
-						return .Unsupported_Weights
-					}
-				} else if len(data) == len(dst) {
-					copy(dst, data)
-				} else {
+				matrix_bytes := bank.matrix_bytes[projection]
+				if u64(len(data)) != matrix_bytes {
 					return .Unsupported_Weights
 				}
+				copy(([^]u8)(staging.mapped)[offset:offset+matrix_bytes], data)
+				offset += matrix_bytes
 			}
 		}
 		if err := vk.copy_buffer(&state.ctx, &gpu.experts, staging, u64(len(group))*stride, u64(first)*stride); err != .None {
@@ -241,12 +260,7 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 	defer delete(router_and_gate, state.allocator)
 	copy(router_and_gate, router[:dims.experts*dims.width])
 	copy(router_and_gate[dims.experts*dims.width:], shared_gate[:dims.width])
-	table, quant_err := qwen4_router_cpu_quantized_init(router_and_gate, dims.width, dims.experts+1, state.allocator)
-	if quant_err != nil {
-		return .Out_Of_Memory
-	}
-	defer qwen4_router_cpu_quantized_destroy(&table)
-	mtp_upload(state, &state.bufs.router, mem.slice_to_bytes(table.blocks))
+	mtp_upload(state, &state.bufs.router, mem.slice_to_bytes(router_and_gate))
 	return state.err
 }
 
@@ -322,21 +336,25 @@ qwen4_mtp_gpu_project :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, inpu
 		lanes_per_row_log2 = params.lanes_per_row_log2,
 	}
 	binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(gpu.experts), mtp_whole(input), mtp_whole(gpu.entries), mtp_whole(output)}
-	if mtp_bind_pipeline(state, cmd, &gpu.project_pipe, binds[:], &project, size_of(project)) {
+	pipe := &gpu.project_q4 if gpu.project_dtypes[projection] == .Q4_K else &gpu.project_q5
+	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &project, size_of(project)) {
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
 }
 
 @(private)
-qwen4_mtp_gpu_record_experts :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) {
+qwen4_mtp_gpu_record_route :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) {
 	gpu := &state.gpu
 	b := &state.bufs
 	dims := state.dims
-	mtp_gemv(state, cmd, .Q8_0, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts+1, dims.width, 0)
+	mtp_gemv(state, cmd, .F32, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts+1, dims.width, 0)
 	mtp_barrier(cmd)
 	params := Qwen4_Mtp_Gpu_Route_Params{
 		experts = u32(dims.experts), active = u32(gpu.active),
-		matrix_stride = u32(gpu.bank.matrix_bytes/16), heat_count = u32(gpu.heat_count),
+		gate_stride = u32(gpu.bank.matrix_bytes[0]/16),
+		up_stride = u32(gpu.bank.matrix_bytes[1]/16),
+		down_stride = u32(gpu.bank.matrix_bytes[2]/16),
+		heat_count = u32(gpu.heat_count),
 	}
 	binds := [6]Qwen4_Mtp_Vk_Bind{
 		mtp_whole(b.router_logits), mtp_whole(gpu.resident), mtp_whole(gpu.entries),
@@ -344,6 +362,14 @@ qwen4_mtp_gpu_record_experts :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Comman
 	}
 	mtp_dispatch(state, cmd, &gpu.route_pipe, binds[:], &params, size_of(params), 1, 1)
 	mtp_barrier(cmd)
+}
+
+@(private)
+qwen4_mtp_gpu_record_experts :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) {
+	gpu := &state.gpu
+	b := &state.bufs
+	dims := state.dims
+	qwen4_mtp_gpu_record_route(state, cmd)
 	qwen4_mtp_gpu_project(state, cmd, b.mixed_ffn, gpu.gate, dims.ff, dims.width, 0)
 	qwen4_mtp_gpu_project(state, cmd, b.mixed_ffn, gpu.up, dims.ff, dims.width, 1)
 	mtp_barrier(cmd)

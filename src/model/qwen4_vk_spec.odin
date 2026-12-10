@@ -442,7 +442,8 @@ qwen4_vk_spec_init :: proc(
 		if executor.trunk_enabled &&
 		   executor.output_weight.handle != 0 &&
 		   executor.output_kernel == .Q6_K &&
-		   mtp_weights.output.dtype == .Q6_K {
+		   mtp_weights.output.dtype == .Q6_K &&
+		   raw_data(executor.weights.output.data) == raw_data(mtp_weights.output.data) {
 			mtp_options.shared_output = &executor.output_weight
 			built.shared_output = true
 		}
