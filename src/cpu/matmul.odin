@@ -130,9 +130,15 @@ row_dot :: proc(
 		return dot_iq4_nl_q8_0(blocks, q8_0)
 	case .IQ2_XXS:
 		blocks := slice.reinterpret([]quant.Block_IQ2_XXS, data)
+		when AVX2_KERNELS {
+			return dot_iq2_xs_q8_k_avx2(blocks, q8_k)
+		}
 		return dot_iq2_xxs_q8_k(blocks, q8_k)
 	case .IQ2_XS:
 		blocks := slice.reinterpret([]quant.Block_IQ2_XS, data)
+		when AVX2_KERNELS {
+			return dot_iq2_xs_q8_k_avx2(blocks, q8_k)
+		}
 		return dot_iq2_xs_q8_k(blocks, q8_k)
 	case .IQ2_S:
 		blocks := slice.reinterpret([]quant.Block_IQ2_S, data)

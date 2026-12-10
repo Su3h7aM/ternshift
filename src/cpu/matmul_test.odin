@@ -6,6 +6,45 @@ import "../quant"
 import "../tensor"
 
 @(test)
+iq2_xs_xxs_signed_grid_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		xs: [3]quant.Block_IQ2_XS
+		xxs: [3]quant.Block_IQ2_XXS
+		acts: [3]quant.Block_Q8_K
+		for &act, bi in acts {
+			act.d = f32(bi+1)*0.03125
+			for &value, channel in act.qs {
+				value = i8((channel*37+bi*11)%256-128)
+			}
+			xs[bi].d = quant.f32_to_f16(f32(bi+1)*0.125)
+			xxs[bi].d = xs[bi].d
+		}
+		for iteration in 0..<512 {
+			for bi in 0..<len(acts) {
+				for group in 0..<quant.QK_K/32 {
+					indices: u32
+					sign_scales := u32((iteration+group+bi)%16) << 28
+					for part in 0..<4 {
+						grid := (iteration+group*13+part*71+bi*29)%512
+						sign := (iteration+group*17+part*31+bi*7)%128
+						xs[bi].qs[group*4+part] = u16(grid | (sign << 9))
+						indices |= u32(grid & 255) << u32(part*8)
+						sign_scales |= u32(sign) << u32(part*7)
+					}
+					xs[bi].scales[group] = u8((iteration+group*41+bi*19)%256)
+					xxs[bi].qs[group*4] = u16(indices & 0xffff)
+					xxs[bi].qs[group*4+1] = u16(indices >> 16)
+					xxs[bi].qs[group*4+2] = u16(sign_scales & 0xffff)
+					xxs[bi].qs[group*4+3] = u16(sign_scales >> 16)
+				}
+			}
+			testing.expect_value(t, dot_iq2_xs_q8_k_avx2(xs[:], acts[:]), dot_iq2_xs_q8_k(xs[:], acts[:]))
+			testing.expect_value(t, dot_iq2_xs_q8_k_avx2(xxs[:], acts[:]), dot_iq2_xxs_q8_k(xxs[:], acts[:]))
+		}
+	}
+}
+
+@(test)
 iq2_s_signed_grid_dot :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		blocks: [3]quant.Block_IQ2_S
