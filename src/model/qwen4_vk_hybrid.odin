@@ -341,8 +341,8 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	// The batched routed-expert pair: one dispatch per slab chunk each.
 	moe_gate_up: vk.Compute_Pipeline,
 	moe_down:    vk.Compute_Pipeline,
-	moe_iq3_gate_up: vk.Compute_Pipeline,
-	moe_iq3_down:    vk.Compute_Pipeline,
+	moe_iq_gate_up: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	moe_iq_down:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gdn:         vk.Compute_Pipeline,
 	gdn_decode:  vk.Compute_Pipeline,
 	qsa:         vk.Compute_Pipeline,
@@ -438,12 +438,12 @@ Qwen4_Vk_Hybrid_SwiGLU_Params :: struct #packed {
 // Qwen4_Vk_Hybrid_Batched_Format is the routed gate/up block layout the batched
 // expert shaders decode (`format` in
 // `shaders/qwen4_moe_batched_gate_up_swiglu.comp`). `None` keeps a layer on the
-// per-expert GEMV path. IQ3_S also identifies the matching IQ3_S down format.
+// per-expert GEMV path. IQ selects separate gate/up and down pipelines by dtype.
 Qwen4_Vk_Hybrid_Batched_Format :: enum u8 {
 	None,
 	IQ4_XS,
 	Q4_K,
-	IQ3_S,
+	IQ,
 }
 
 // Qwen4_Vk_Hybrid_Batched_Entry is one row of the expert table both batched
@@ -492,13 +492,11 @@ Qwen4_Vk_Hybrid_Batched_Down_Params :: struct #packed {
 #assert(size_of(Qwen4_Vk_Hybrid_Batched_Down_Params) == 24)
 
 // Qwen4_Vk_Hybrid_Batched_Sets binds one slab chunk to the two batched expert
-// pipelines.
+// phases. Their kernels share the same four storage bindings.
 @(private)
 Qwen4_Vk_Hybrid_Batched_Sets :: struct {
 	gate_up: vulkan.DescriptorSet,
 	down:    vulkan.DescriptorSet,
-	iq3_gate_up: vulkan.DescriptorSet,
-	iq3_down:    vulkan.DescriptorSet,
 }
 
 // The push-constant layouts of the fused trunk shaders, mirroring
@@ -1265,8 +1263,12 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.swiglu)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_gate_up)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_down)
-		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_iq3_gate_up)
-		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_iq3_down)
+		for &pipeline in executor.pipelines.moe_iq_gate_up {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
+		for &pipeline in executor.pipelines.moe_iq_down {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gdn)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gdn_decode)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa)
@@ -1471,8 +1473,10 @@ qwen4_vk_hybrid_batched_format :: proc(
 	if gate != up || width <= 0 || ff <= 0 || width%256 != 0 || ff%256 != 0 {
 		return .None
 	}
-	if down == .IQ3_S && gate == .IQ3_S {
-		return .IQ3_S
+	gate_shader, _ := qwen4_vk_hybrid_batched_iq_shaders(gate)
+	_, down_shader := qwen4_vk_hybrid_batched_iq_shaders(down)
+	if gate_shader != "" && down_shader != "" {
+		return .IQ
 	}
 	if down != .Q5_K {
 		return .None
@@ -1487,7 +1491,26 @@ qwen4_vk_hybrid_batched_format :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_iq3_batch_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+qwen4_vk_hybrid_batched_iq_shaders :: proc(dtype: tensor.DType) -> (gate_up, down: string) {
+	#partial switch dtype {
+	case .IQ1_M:
+		return "qwen4_moe_batched_iq1_m_gate_up.spv", ""
+	case .IQ2_XXS:
+		return "qwen4_moe_batched_iq2_xxs_gate_up.spv", "qwen4_moe_batched_iq2_xxs_down.spv"
+	case .IQ2_XS:
+		return "qwen4_moe_batched_iq2_xs_gate_up.spv", "qwen4_moe_batched_iq2_xs_down.spv"
+	case .IQ2_S:
+		return "qwen4_moe_batched_iq2_s_gate_up.spv", "qwen4_moe_batched_iq2_s_down.spv"
+	case .IQ3_XXS:
+		return "qwen4_moe_batched_iq3_xxs_gate_up.spv", "qwen4_moe_batched_iq3_xxs_down.spv"
+	case .IQ3_S:
+		return "qwen4_moe_batched_iq3_s_gate_up.spv", "qwen4_moe_batched_iq3_s_down.spv"
+	}
+	return "", ""
+}
+
+@(private)
+qwen4_vk_hybrid_iq_batch_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
 	cfg := &executor.weights.cfg
 	if executor.residency.total_slabs <= 0 {
 		return false
@@ -1496,7 +1519,7 @@ qwen4_vk_hybrid_iq3_batch_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor)
 		if qwen4_vk_hybrid_batched_format(
 			block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, block.ffn_down_exps.dtype,
 			cfg.embedding_length, cfg.expert_ff_len,
-		) == .IQ3_S {
+		) == .IQ {
 			return true
 		}
 	}
@@ -1674,9 +1697,8 @@ qwen4_vk_hybrid_record_batched_gate_up :: proc(
 		return .Unsupported_Weights
 	}
 	format := executor.layers[layer].routed_batch
-	pipeline := &executor.pipelines.moe_iq3_gate_up if format == .IQ3_S else &executor.pipelines.moe_gate_up
+	pipeline := &executor.pipelines.moe_iq_gate_up[gate_kernel] if format == .IQ else &executor.pipelines.moe_gate_up
 	for group in groups {
-		bound := sets[group.chunk]
 		params := Qwen4_Vk_Hybrid_Batched_Gate_Up_Params {
 			n          = u32(cfg.expert_ff_len),
 			k          = u32(cfg.embedding_length),
@@ -1685,7 +1707,7 @@ qwen4_vk_hybrid_record_batched_gate_up :: proc(
 			format     = format == .Q4_K ? 1 : 0,
 		}
 		qwen4_vk_hybrid_dispatch_batched(
-			executor, command, pipeline, bound.iq3_gate_up if format == .IQ3_S else bound.gate_up,
+			executor, command, pipeline, sets[group.chunk].gate_up,
 			gate_kernel, cfg.expert_ff_len, cfg.embedding_length, group.count, 2, min(input_rows, group.count),
 			&params, u32(size_of(params)), &params.lanes_per_row_log2,
 			indirect, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE,
@@ -1711,10 +1733,8 @@ qwen4_vk_hybrid_record_batched_down :: proc(
 	if !supported {
 		return .Unsupported_Weights
 	}
-	iq3 := executor.layers[layer].routed_batch == .IQ3_S
-	pipeline := &executor.pipelines.moe_iq3_down if iq3 else &executor.pipelines.moe_down
+	pipeline := &executor.pipelines.moe_iq_down[kernel] if executor.layers[layer].routed_batch == .IQ else &executor.pipelines.moe_down
 	for group in groups {
-		bound := sets[group.chunk]
 		params := Qwen4_Vk_Hybrid_Batched_Down_Params {
 			n          = u32(cfg.embedding_length),
 			k          = u32(cfg.expert_ff_len),
@@ -1723,7 +1743,7 @@ qwen4_vk_hybrid_record_batched_down :: proc(
 			out_stride = u32(cfg.embedding_length),
 		}
 		qwen4_vk_hybrid_dispatch_batched(
-			executor, command, pipeline, bound.iq3_down if iq3 else bound.down,
+			executor, command, pipeline, sets[group.chunk].down,
 			kernel, cfg.embedding_length, cfg.expert_ff_len, group.count, 1, group.count,
 			&params, u32(size_of(params)), &params.lanes_per_row_log2,
 			indirect, u64(group.chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE + size_of(vulkan.DispatchIndirectCommand),
@@ -3680,16 +3700,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	); err != .None {
 		return err
 	}
-	if qwen4_vk_hybrid_iq3_batch_supported(executor) {
-		qwen4_vk_hybrid_create_pipeline(
-			executor, &executor.pipelines.moe_iq3_gate_up, "qwen4_moe_batched_iq3_s_gate_up.spv",
-			4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Gate_Up_Params)),
-		) or_return
-		qwen4_vk_hybrid_create_pipeline(
-			executor, &executor.pipelines.moe_iq3_down, "qwen4_moe_batched_iq3_s_down.spv",
-			4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Down_Params)),
-		) or_return
-	}
+	qwen4_vk_hybrid_load_batched_iq_pipelines(executor) or_return
 	if !executor.trunk_enabled {
 		return .None
 	}
@@ -3714,6 +3725,33 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	for entry in trunk_pipelines {
 		if err := qwen4_vk_hybrid_create_pipeline(executor, entry.pipeline, entry.name, entry.bindings, entry.push); err != .None {
 			return err
+		}
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_load_batched_iq_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	if executor.residency.total_slabs <= 0 {
+		return .None
+	}
+	cfg := &executor.weights.cfg
+	for &block in executor.weights.blocks[:cfg.trunk_block_count] {
+		gate_dtype, up_dtype, down_dtype := block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, block.ffn_down_exps.dtype
+		if qwen4_vk_hybrid_batched_format(gate_dtype, up_dtype, down_dtype, cfg.embedding_length, cfg.expert_ff_len) != .IQ {
+			continue
+		}
+		gate_kernel, _ := qwen4_vk_hybrid_dtype_kernel(gate_dtype)
+		down_kernel, _ := qwen4_vk_hybrid_dtype_kernel(down_dtype)
+		gate := &executor.pipelines.moe_iq_gate_up[gate_kernel]
+		down := &executor.pipelines.moe_iq_down[down_kernel]
+		gate_shader, _ := qwen4_vk_hybrid_batched_iq_shaders(gate_dtype)
+		_, down_shader := qwen4_vk_hybrid_batched_iq_shaders(down_dtype)
+		if gate.pipeline == 0 {
+			qwen4_vk_hybrid_create_pipeline(executor, gate, gate_shader, 4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Gate_Up_Params))) or_return
+		}
+		if down.pipeline == 0 {
+			qwen4_vk_hybrid_create_pipeline(executor, down, down_shader, 4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Down_Params))) or_return
 		}
 	}
 	return .None
@@ -3920,7 +3958,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	// table it addresses them through, and the host plan scratch.
 	verify_slots := cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	batched_slots := verify_slots
-	if executor.trunk_enabled && executor.pipelines.moe_iq3_gate_up.pipeline != 0 {
+	if executor.trunk_enabled && qwen4_vk_hybrid_iq_batch_supported(executor) {
 		batched_slots = cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 	}
 	if err := qwen4_vk_hybrid_create_buffer(
@@ -4378,9 +4416,6 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 	set_count := u64(len(executor.layers))*QWEN4_VK_HYBRID_DENSE_COUNT +
 		u64(len(executor.slabs))*u64(2+executor.batch_slots) + 3 +
 		u64(len(executor.slab_pool))*2
-	if executor.pipelines.moe_iq3_gate_up.pipeline != 0 {
-		set_count += u64(len(executor.slab_pool))*2
-	}
 	if executor.trunk_enabled {
 		set_count += u64(len(executor.layers))*26 + 9
 	}
@@ -4603,10 +4638,6 @@ qwen4_vk_hybrid_bind_batched_sets :: proc(
 			{buffer = output},
 		}
 		sets[chunk].down = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_down, down_ranges[:]) or_return
-		if executor.pipelines.moe_iq3_gate_up.pipeline != 0 {
-			sets[chunk].iq3_gate_up = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_iq3_gate_up, gate_up_ranges[:]) or_return
-			sets[chunk].iq3_down = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_iq3_down, down_ranges[:]) or_return
-		}
 	}
 	return .None
 }

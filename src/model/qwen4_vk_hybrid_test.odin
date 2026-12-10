@@ -2299,9 +2299,18 @@ test_qwen4_vk_hybrid_moe_parity_wide_route :: proc(t: ^testing.T) {
 test_qwen4_vk_hybrid_batched_format_selects_supported_dtypes :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .IQ4_XS, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ4_XS)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.Q4_K)
-	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ3_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ3_S)
-	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ2_S, .IQ2_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
-	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ3_S, .IQ2_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	for pair in ([?][2]tensor.DType{
+		{.IQ3_S, .IQ3_S}, {.IQ3_S, .IQ2_S},
+		{.IQ2_S, .IQ3_S}, {.IQ2_S, .IQ2_S}, {.IQ2_S, .IQ3_XXS},
+		{.IQ2_XXS, .IQ3_S}, {.IQ2_XXS, .IQ2_XS},
+		{.IQ2_XS, .IQ3_S}, {.IQ2_XS, .IQ2_S}, {.IQ2_XS, .IQ3_XXS},
+		{.IQ3_XXS, .IQ3_S}, {.IQ3_XXS, .IQ3_XXS},
+		{.IQ1_M, .IQ2_XXS},
+	}) {
+		testing.expect_value(t, qwen4_vk_hybrid_batched_format(pair[0], pair[0], pair[1], 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ)
+	}
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ2_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ3_S, .IQ1_M, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q6_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q5_K, .Q5_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
@@ -2417,6 +2426,21 @@ qwen4_vk_hybrid_fixture_random_expert :: proc(
 	case .IQ3_S:
 		block_bytes = size_of(quant.Block_IQ3_S)
 		d = 1.0e-4
+	case .IQ3_XXS:
+		block_bytes = size_of(quant.Block_IQ3_XXS)
+		d = 1.0e-4
+	case .IQ2_S:
+		block_bytes = size_of(quant.Block_IQ2_S)
+		d = 1.0e-4
+	case .IQ2_XS:
+		block_bytes = size_of(quant.Block_IQ2_XS)
+		d = 1.0e-4
+	case .IQ2_XXS:
+		block_bytes = size_of(quant.Block_IQ2_XXS)
+		d = 1.0e-4
+	case .IQ1_M:
+		block_bytes = size_of(quant.Block_IQ1_M)
+		d = 1.0e-4
 	case:
 		panic("unsupported random expert fixture type")
 	}
@@ -2424,7 +2448,16 @@ qwen4_vk_hybrid_fixture_random_expert :: proc(
 	for block := 0; block*block_bytes < len(payload); block += 1 {
 		base := block*block_bytes/2
 		jitter := qwen4_vk_hybrid_rand(rng, 0.5, 1.5)
-		words[base] = quant.f32_to_f16(d*jitter)
+		scale := quant.f32_to_f16(d*jitter)
+		if dtype == .IQ1_M {
+			scale_base := base + int(offset_of(quant.Block_IQ1_M, scales))/size_of(u16)
+			for nibble in 0 ..< 4 {
+				word := &words[scale_base+nibble]
+				word^ = (word^ & 0x0fff) | ((scale << u16(12-4*nibble)) & 0xf000)
+			}
+		} else {
+			words[base] = scale
+		}
 		if dmin != 0 {
 			words[base+1] = quant.f32_to_f16(dmin*jitter)
 		}
@@ -2551,6 +2584,16 @@ test_qwen4_vk_hybrid_batched_parity_q4_k :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_hybrid_batched_parity_iq3_s :: proc(t: ^testing.T) {
 	qwen4_vk_hybrid_batched_parity(t, .IQ3_S, .IQ3_S)
+}
+
+@(test)
+test_qwen4_vk_hybrid_batched_parity_mixed_iq :: proc(t: ^testing.T) {
+	for pair in ([?][2]tensor.DType{
+		{.IQ1_M, .IQ2_XXS}, {.IQ2_XXS, .IQ2_XS}, {.IQ2_XS, .IQ3_XXS},
+		{.IQ3_XXS, .IQ3_S}, {.IQ2_S, .IQ2_S},
+	}) {
+		qwen4_vk_hybrid_batched_parity(t, pair[0], pair[1])
+	}
 }
 
 // test_qwen4_vk_hybrid_gdn_decode_grid pins the M=1 GDN decode dispatch grid

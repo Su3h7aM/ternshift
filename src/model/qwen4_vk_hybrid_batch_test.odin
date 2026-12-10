@@ -64,18 +64,20 @@ test_qwen4_vk_hybrid_batch_expert_rows_preserve_router_slots :: proc(t: ^testing
 }
 
 @(test)
-test_qwen4_vk_hybrid_iq3_s_prefill_and_verify_match_per_expert :: proc(t: ^testing.T) {
+test_qwen4_vk_hybrid_mixed_iq_prefill_verify_rollback_and_decode :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
 	shape := fx.shape
+	formats := [2][2]tensor.DType{{.IQ1_M, .IQ2_XXS}, {.IQ3_S, .IQ2_S}}
 	for &block, layer in fx.weights.blocks {
+		gate_dtype, down_dtype := formats[layer][0], formats[layer][1]
 		rng := Qwen4_Vk_Hybrid_Rng{state = 0xA92C_53D1+u64(layer)*0x100}
-		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ3_S)
-		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .IQ3_S)
-		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .IQ3_S)
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, down_dtype)
 	}
 	executor: Qwen4_Vk_Hybrid_Executor
 	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
@@ -88,7 +90,7 @@ test_qwen4_vk_hybrid_iq3_s_prefill_and_verify_match_per_expert :: proc(t: ^testi
 	   !testing.expect_value(t, qwen4_vk_hybrid_batch_ensure(&executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
 		return
 	}
-	prompt := [12]i32{1, 2, 3, 5, 8, 13, 21, 34, 55, 4, 7, 11}
+	prompt := [?]i32{1, 2, 3, 5, 8, 13, 21, 34, 55, 4, 7, 11, 1, 8, 32, 17, 5, 20}
 	drafts := [3]i32{9, 12, 16}
 	want_prefill := make([]f32, fx.cfg.vocab_size)
 	defer delete(want_prefill)
@@ -98,6 +100,13 @@ test_qwen4_vk_hybrid_iq3_s_prefill_and_verify_match_per_expert :: proc(t: ^testi
 	defer delete(got_verify)
 	verify_res := make([]f32, len(drafts)*fx.state.hidden)
 	defer delete(verify_res)
+	want_decode := make([]f32, fx.cfg.vocab_size)
+	defer delete(want_decode)
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
 	for batched in ([2]bool{false, true}) {
 		executor.batched_experts = batched
 		qwen4_state_reset(&fx.state)
@@ -113,9 +122,30 @@ test_qwen4_vk_hybrid_iq3_s_prefill_and_verify_match_per_expert :: proc(t: ^testi
 			copy(want_prefill, logits)
 		}
 		verify_out := got_verify if batched else want_verify
-		_, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, drafts[:], verify_out, verify_res, &fx.scratch, &fx.pool)
+		_, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, drafts[:], verify_out, verify_res, &fx.scratch, &fx.pool, &snap)
 		if !testing.expect_value(t, verify_err, Qwen4_Vk_Hybrid_Error.None) {
 			return
+		}
+		commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, len(prompt), 1, drafts[:], &fx.scratch, &fx.pool)
+		if !testing.expect_value(t, commit_err, Qwen4_Vk_Hybrid_Error.None) ||
+		   !testing.expect_value(t, fx.state.pos, len(prompt)+1) {
+			return
+		}
+		executor.residency_phase = .Decode
+		next_logits, decode_err := qwen4_vk_hybrid_forward_token(
+			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 7, len(prompt)+1,
+		)
+		if !testing.expect_value(t, decode_err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		if batched {
+			testing.expect(t, qwen4_vk_hybrid_max_error(next_logits, want_decode) < 1.0e-5)
+			if executor.ctx.caps.timeline_semaphore {
+				testing.expect_value(t, executor.batch.verify_graph.ready_value, u64(fx.cfg.trunk_block_count))
+				testing.expect_value(t, executor.decode_graph.ready_value, u64(fx.cfg.trunk_block_count))
+			}
+		} else {
+			copy(want_decode, next_logits)
 		}
 	}
 	testing.expect(t, qwen4_vk_hybrid_max_error(got_verify, want_verify) < 1.0e-5)

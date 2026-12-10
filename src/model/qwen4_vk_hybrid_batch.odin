@@ -717,7 +717,7 @@ qwen4_vk_hybrid_batch_create_pool :: proc(
 		}
 	}
 	set_count := u64(layers*2+1) +
-		u64(layers) + u64(len(executor.slabs))*3 + u64(len(executor.batched_sets))*4 + u64(layers)*50 + 4096
+		u64(layers) + u64(len(executor.slabs))*3 + u64(len(executor.batched_sets))*2 + u64(layers)*50 + 4096
 	if set_count == 0 || set_count > u64(max(u32))/16 {
 		return .Invalid_Argument
 	}
@@ -3358,7 +3358,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	route_count := tokens*cfg.expert_used_count
 	moe.batched_resident = executor.batched_experts && len(batch.batched_sets) > 0 &&
 		route_count <= len(batch.batched_slabs) &&
-		((mode == .Verify && layer_data.routed_batch != .None) || layer_data.routed_batch == .IQ3_S)
+		((mode == .Verify && layer_data.routed_batch != .None) || layer_data.routed_batch == .IQ)
 	combine_start := qwen4_vk_hybrid_tick(executor)
 	combine_routes := slice.from_ptr((^Qwen4_Vk_Hybrid_Batch_Combine_Route)(batch.combine_routes_b.mapped), route_count)
 	batched_slabs, batched_slots: []int

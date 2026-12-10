@@ -1,6 +1,8 @@
 #version 460
 #ifndef TERNSHIFT_PORTABLE
-#define IQ3_S_WAVE64
+#define IQ_WAVE64
 #endif
-#define IQ3_S_BATCHED_DOWN
-#include "iq3_s_matvec.glsl"
+#define IQ_BATCHED_DOWN
+#include "iq_matvec_bindings.glsl"
+#include "iq3_s_decode.glsl"
+#include "iq_matvec.glsl"
