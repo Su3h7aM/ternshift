@@ -20,10 +20,10 @@ GEMV_BENCH_PASSES :: 3
 GEMV_BENCH_WARMUP_BYTES :: u64(4) << 30
 GEMV_BENCH_PASS_BYTES :: u64(2) << 30
 
-// Returns how many dispatches of `weight_bytes` fit within `budget`, clamped to `4..cap`.
+// Returns how many dispatches of `weight_bytes` fit within `budget`, clamped to `1..cap`.
 gemv_bench_dispatch_count :: proc(weight_bytes, budget: u64, cap: int) -> int {
 	count := int(budget / max(weight_bytes, 1))
-	return clamp(count, 4, cap)
+	return clamp(count, 1, cap)
 }
 
 // Elements decoded by one lane in one "unit": a Q4_K/Q5_K unit is one 16-byte
@@ -485,32 +485,51 @@ benchmark_gemv :: proc(
 	}
 	defer destroy_timestamp_queries(ctx, &queries)
 
-	command, command_err := cmd_begin(ctx)
-	testing.expectf(t, command_err == .None, "%s benchmark command buffer: %s", label, vk_error_string(command_err))
-	if command_err != .None {
-		return
-	}
-	cmd_reset_timestamps(&command, &queries)
-	cmd_bind_pipeline(&command, pipeline)
-	if bind_err := cmd_bind_buffers(&command, descriptor_set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "%s benchmark descriptor bind: %s", label, vk_error_string(bind_err))
-		return
-	}
-	for index in 0..<warmup_dispatches {
-		gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
+	// Run warmup and each timed pass in separate submissions so no single
+	// submission exceeds its per-phase byte budget.
+	{
+		warmup_cmd, warmup_err := cmd_begin(ctx)
+		testing.expectf(t, warmup_err == .None, "%s benchmark warmup command buffer: %s", label, vk_error_string(warmup_err))
+		if warmup_err != .None {
+			return
+		}
+		cmd_reset_timestamps(&warmup_cmd, &queries)
+		cmd_bind_pipeline(&warmup_cmd, pipeline)
+		if bind_err := cmd_bind_buffers(&warmup_cmd, descriptor_set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}); bind_err != .None {
+			cmd_cancel(&warmup_cmd)
+			testing.expectf(t, false, "%s benchmark descriptor bind: %s", label, vk_error_string(bind_err))
+			return
+		}
+		for index in 0..<warmup_dispatches {
+			gemv_dispatch(&warmup_cmd, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
+		}
+		if submit_err := cmd_end_and_submit(&warmup_cmd); submit_err != .None {
+			testing.expectf(t, false, "%s benchmark warmup submit: %s", label, vk_error_string(submit_err))
+			return
+		}
 	}
 	for pass in 0..<GEMV_BENCH_PASSES {
+		command, command_err := cmd_begin(ctx)
+		testing.expectf(t, command_err == .None, "%s benchmark command buffer: %s", label, vk_error_string(command_err))
+		if command_err != .None {
+			return
+		}
+		cmd_bind_pipeline(&command, pipeline)
+		if bind_err := cmd_bind_buffers(&command, descriptor_set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}); bind_err != .None {
+			cmd_cancel(&command)
+			testing.expectf(t, false, "%s benchmark descriptor bind: %s", label, vk_error_string(bind_err))
+			return
+		}
 		cmd_write_timestamp(&command, &queries, u32(2*pass))
 		for index in 0..<bench_dispatches {
 			output_offset := (warmup_dispatches + index) * n
 			gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, output_offset)
 		}
 		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
-	}
-	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "%s benchmark submit: %s", label, vk_error_string(submit_err))
-		return
+		if submit_err := cmd_end_and_submit(&command); submit_err != .None {
+			testing.expectf(t, false, "%s benchmark submit: %s", label, vk_error_string(submit_err))
+			return
+		}
 	}
 
 	best_ns: u64

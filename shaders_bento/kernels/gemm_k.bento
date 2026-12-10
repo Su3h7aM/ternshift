@@ -90,12 +90,15 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 	let rem_tokens = token_base < n_tokens ? (n_tokens - token_base) : 0;
 	let live_cols = rem_tokens > 48 ? 4 : (rem_tokens > 32 ? 3 : (rem_tokens > 16 ? 2 : 1));
 
-	let acc: [array; 8][array; 4]f32;
-	for let i: u32 = 0; i < 8; i += 1 {
-		for let j: u32 = 0; j < 4; j += 1 {
-			acc[i][j] = 0.0;
-		}
-	}
+	// 8 rows x 4 tokens register tile in 8 pure SSA f32x4 vectors (zero stack array!).
+	let a0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a2 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a3 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a5 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a6 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a7 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 
 	// Prefetch state (unused fields eliminated by const if).
 	let w_header = u32x4 { 0, 0, 0, 0 };
@@ -337,75 +340,96 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 
-		// --- 8 rows x (1..4) live token columns register tile ---
+		// --- 8 rows x (1..4) live token columns in pure SSA f32x4 registers ---
+		let r0 = row_group * ROW_SLOTS;
+		let r1 = (row_group + 16) * ROW_SLOTS;
+		let r2 = (row_group + 32) * ROW_SLOTS;
+		let r3 = (row_group + 48) * ROW_SLOTS;
+		let r4 = (row_group + 64) * ROW_SLOTS;
+		let r5 = (row_group + 80) * ROW_SLOTS;
+		let r6 = (row_group + 96) * ROW_SLOTS;
+		let r7 = (row_group + 112) * ROW_SLOTS;
+		let t0 = token_group * ROW_SLOTS;
+		let t1 = (token_group + 16) * ROW_SLOTS;
+		let t2 = (token_group + 32) * ROW_SLOTS;
+		let t3 = (token_group + 48) * ROW_SLOTS;
 		if live_cols == 4 {
 			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
-				let w: [array; 8]f32x2;
-				let x: [array; 4]f32x2;
-				for let i: u32 = 0; i < 8; i += 1 {
-					w[i] = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
-				}
-				for let j: u32 = 0; j < 4; j += 1 {
-					x[j] = tile_x[(token_group + j * 16) * ROW_SLOTS + kstep];
-				}
-				for let i: u32 = 0; i < 8; i += 1 {
-					for let j: u32 = 0; j < 4; j += 1 {
-						acc[i][j] = std::fma(w[i].x, x[j].x, acc[i][j]);
-						acc[i][j] = std::fma(w[i].y, x[j].y, acc[i][j]);
-					}
-				}
+				let x0 = tile_x[t0 + kstep];
+				let x1 = tile_x[t1 + kstep];
+				let x2 = tile_x[t2 + kstep];
+				let x3 = tile_x[t3 + kstep];
+				let xx = f32x4 { x0.x, x1.x, x2.x, x3.x };
+				let xy = f32x4 { x0.y, x1.y, x2.y, x3.y };
+				let w0 = tile_w[r0 + kstep]; a0 = std::fma(f32x4 { w0.y, w0.y, w0.y, w0.y }, xy, std::fma(f32x4 { w0.x, w0.x, w0.x, w0.x }, xx, a0));
+				let w1 = tile_w[r1 + kstep]; a1 = std::fma(f32x4 { w1.y, w1.y, w1.y, w1.y }, xy, std::fma(f32x4 { w1.x, w1.x, w1.x, w1.x }, xx, a1));
+				let w2 = tile_w[r2 + kstep]; a2 = std::fma(f32x4 { w2.y, w2.y, w2.y, w2.y }, xy, std::fma(f32x4 { w2.x, w2.x, w2.x, w2.x }, xx, a2));
+				let w3 = tile_w[r3 + kstep]; a3 = std::fma(f32x4 { w3.y, w3.y, w3.y, w3.y }, xy, std::fma(f32x4 { w3.x, w3.x, w3.x, w3.x }, xx, a3));
+				let w4 = tile_w[r4 + kstep]; a4 = std::fma(f32x4 { w4.y, w4.y, w4.y, w4.y }, xy, std::fma(f32x4 { w4.x, w4.x, w4.x, w4.x }, xx, a4));
+				let w5 = tile_w[r5 + kstep]; a5 = std::fma(f32x4 { w5.y, w5.y, w5.y, w5.y }, xy, std::fma(f32x4 { w5.x, w5.x, w5.x, w5.x }, xx, a5));
+				let w6 = tile_w[r6 + kstep]; a6 = std::fma(f32x4 { w6.y, w6.y, w6.y, w6.y }, xy, std::fma(f32x4 { w6.x, w6.x, w6.x, w6.x }, xx, a6));
+				let w7 = tile_w[r7 + kstep]; a7 = std::fma(f32x4 { w7.y, w7.y, w7.y, w7.y }, xy, std::fma(f32x4 { w7.x, w7.x, w7.x, w7.x }, xx, a7));
 			}
 		} else if live_cols == 3 {
 			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
-				let w: [array; 8]f32x2;
-				let x: [array; 3]f32x2;
-				for let i: u32 = 0; i < 8; i += 1 {
-					w[i] = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
-				}
-				for let j: u32 = 0; j < 3; j += 1 {
-					x[j] = tile_x[(token_group + j * 16) * ROW_SLOTS + kstep];
-				}
-				for let i: u32 = 0; i < 8; i += 1 {
-					for let j: u32 = 0; j < 3; j += 1 {
-						acc[i][j] = std::fma(w[i].x, x[j].x, acc[i][j]);
-						acc[i][j] = std::fma(w[i].y, x[j].y, acc[i][j]);
-					}
-				}
+				let x0 = tile_x[t0 + kstep];
+				let x1 = tile_x[t1 + kstep];
+				let x2 = tile_x[t2 + kstep];
+				let xx = f32x4 { x0.x, x1.x, x2.x, 0.0 };
+				let xy = f32x4 { x0.y, x1.y, x2.y, 0.0 };
+				let w0 = tile_w[r0 + kstep]; a0 = std::fma(f32x4 { w0.y, w0.y, w0.y, 0.0 }, xy, std::fma(f32x4 { w0.x, w0.x, w0.x, 0.0 }, xx, a0));
+				let w1 = tile_w[r1 + kstep]; a1 = std::fma(f32x4 { w1.y, w1.y, w1.y, 0.0 }, xy, std::fma(f32x4 { w1.x, w1.x, w1.x, 0.0 }, xx, a1));
+				let w2 = tile_w[r2 + kstep]; a2 = std::fma(f32x4 { w2.y, w2.y, w2.y, 0.0 }, xy, std::fma(f32x4 { w2.x, w2.x, w2.x, 0.0 }, xx, a2));
+				let w3 = tile_w[r3 + kstep]; a3 = std::fma(f32x4 { w3.y, w3.y, w3.y, 0.0 }, xy, std::fma(f32x4 { w3.x, w3.x, w3.x, 0.0 }, xx, a3));
+				let w4 = tile_w[r4 + kstep]; a4 = std::fma(f32x4 { w4.y, w4.y, w4.y, 0.0 }, xy, std::fma(f32x4 { w4.x, w4.x, w4.x, 0.0 }, xx, a4));
+				let w5 = tile_w[r5 + kstep]; a5 = std::fma(f32x4 { w5.y, w5.y, w5.y, 0.0 }, xy, std::fma(f32x4 { w5.x, w5.x, w5.x, 0.0 }, xx, a5));
+				let w6 = tile_w[r6 + kstep]; a6 = std::fma(f32x4 { w6.y, w6.y, w6.y, 0.0 }, xy, std::fma(f32x4 { w6.x, w6.x, w6.x, 0.0 }, xx, a6));
+				let w7 = tile_w[r7 + kstep]; a7 = std::fma(f32x4 { w7.y, w7.y, w7.y, 0.0 }, xy, std::fma(f32x4 { w7.x, w7.x, w7.x, 0.0 }, xx, a7));
 			}
 		} else if live_cols == 2 {
 			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
-				let x0 = tile_x[token_group * ROW_SLOTS + kstep];
-				let x1 = tile_x[(token_group + 16) * ROW_SLOTS + kstep];
-				for let i: u32 = 0; i < 8; i += 1 {
-					let wi = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
-					acc[i][0] = std::fma(wi.x, x0.x, acc[i][0]);
-					acc[i][0] = std::fma(wi.y, x0.y, acc[i][0]);
-					acc[i][1] = std::fma(wi.x, x1.x, acc[i][1]);
-					acc[i][1] = std::fma(wi.y, x1.y, acc[i][1]);
-				}
+				let x0 = tile_x[t0 + kstep];
+				let x1 = tile_x[t1 + kstep];
+				let w0 = tile_w[r0 + kstep]; a0.x = std::fma(w0.y, x0.y, std::fma(w0.x, x0.x, a0.x)); a0.y = std::fma(w0.y, x1.y, std::fma(w0.x, x1.x, a0.y));
+				let w1 = tile_w[r1 + kstep]; a1.x = std::fma(w1.y, x0.y, std::fma(w1.x, x0.x, a1.x)); a1.y = std::fma(w1.y, x1.y, std::fma(w1.x, x1.x, a1.y));
+				let w2 = tile_w[r2 + kstep]; a2.x = std::fma(w2.y, x0.y, std::fma(w2.x, x0.x, a2.x)); a2.y = std::fma(w2.y, x1.y, std::fma(w2.x, x1.x, a2.y));
+				let w3 = tile_w[r3 + kstep]; a3.x = std::fma(w3.y, x0.y, std::fma(w3.x, x0.x, a3.x)); a3.y = std::fma(w3.y, x1.y, std::fma(w3.x, x1.x, a3.y));
+				let w4 = tile_w[r4 + kstep]; a4.x = std::fma(w4.y, x0.y, std::fma(w4.x, x0.x, a4.x)); a4.y = std::fma(w4.y, x1.y, std::fma(w4.x, x1.x, a4.y));
+				let w5 = tile_w[r5 + kstep]; a5.x = std::fma(w5.y, x0.y, std::fma(w5.x, x0.x, a5.x)); a5.y = std::fma(w5.y, x1.y, std::fma(w5.x, x1.x, a5.y));
+				let w6 = tile_w[r6 + kstep]; a6.x = std::fma(w6.y, x0.y, std::fma(w6.x, x0.x, a6.x)); a6.y = std::fma(w6.y, x1.y, std::fma(w6.x, x1.x, a6.y));
+				let w7 = tile_w[r7 + kstep]; a7.x = std::fma(w7.y, x0.y, std::fma(w7.x, x0.x, a7.x)); a7.y = std::fma(w7.y, x1.y, std::fma(w7.x, x1.x, a7.y));
 			}
 		} else {
 			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
-				let x0 = tile_x[token_group * ROW_SLOTS + kstep];
-				for let i: u32 = 0; i < 8; i += 1 {
-					let wi = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
-					acc[i][0] = std::fma(wi.x, x0.x, acc[i][0]);
-					acc[i][0] = std::fma(wi.y, x0.y, acc[i][0]);
-				}
+				let x0 = tile_x[t0 + kstep];
+				let w0 = tile_w[r0 + kstep]; a0.x = std::fma(w0.y, x0.y, std::fma(w0.x, x0.x, a0.x));
+				let w1 = tile_w[r1 + kstep]; a1.x = std::fma(w1.y, x0.y, std::fma(w1.x, x0.x, a1.x));
+				let w2 = tile_w[r2 + kstep]; a2.x = std::fma(w2.y, x0.y, std::fma(w2.x, x0.x, a2.x));
+				let w3 = tile_w[r3 + kstep]; a3.x = std::fma(w3.y, x0.y, std::fma(w3.x, x0.x, a3.x));
+				let w4 = tile_w[r4 + kstep]; a4.x = std::fma(w4.y, x0.y, std::fma(w4.x, x0.x, a4.x));
+				let w5 = tile_w[r5 + kstep]; a5.x = std::fma(w5.y, x0.y, std::fma(w5.x, x0.x, a5.x));
+				let w6 = tile_w[r6 + kstep]; a6.x = std::fma(w6.y, x0.y, std::fma(w6.x, x0.x, a6.x));
+				let w7 = tile_w[r7 + kstep]; a7.x = std::fma(w7.y, x0.y, std::fma(w7.x, x0.x, a7.x));
 			}
 		}
 	}
 
 	// Store live outputs
+	let acc_rows: [array; 8]f32x4;
+	acc_rows[0] = a0; acc_rows[1] = a1; acc_rows[2] = a2; acc_rows[3] = a3;
+	acc_rows[4] = a4; acc_rows[5] = a5; acc_rows[6] = a6; acc_rows[7] = a7;
+	let ot0 = token_base + token_group;
+	let ot1 = ot0 + 16;
+	let ot2 = ot0 + 32;
+	let ot3 = ot0 + 48;
 	for let i: u32 = 0; i < 8; i += 1 {
 		let out_row = row_base + row_group + i * 16;
 		thread if out_row < n {
-			for let j: u32 = 0; j < 4; j += 1 {
-				let out_token = token_base + token_group + j * 16;
-				thread if out_token < n_tokens {
-					cs.output_data[out_token * n + out_row] = acc[i][j];
-				}
-			}
+			let v = acc_rows[i];
+			if ot0 < n_tokens { cs.output_data[ot0 * n + out_row] = v.x; }
+			if ot1 < n_tokens { cs.output_data[ot1 * n + out_row] = v.y; }
+			if ot2 < n_tokens { cs.output_data[ot2 * n + out_row] = v.z; }
+			if ot3 < n_tokens { cs.output_data[ot3 * n + out_row] = v.w; }
 		}
 	}
 }

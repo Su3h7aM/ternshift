@@ -167,7 +167,7 @@ LFM3_VK_ARGMAX_PER_THREAD :: 4
 LFM3_VK_ATTN_PREFILL_TILE :: 32
 
 @(private)
-LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: 128
+LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: LFM3_VK_MAX_BATCH
 LFM3_VK_BALANCED_PREFILL_TOKENS :: 64
 LFM3_VK_BALANCED_PREFILL_LAYERS :: 4
 LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
@@ -559,7 +559,7 @@ LFM3_Vk_Executor :: struct {
 	recording_slot:  int,
 	submission_failed: bool,
 	prefill_budgets: [2]vk.Submit_Budget,
-	prefill_timing: vk.Submission_Sample,
+	prefill_timing:  [2]vk.Submission_Sample,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -1005,7 +1005,8 @@ lfm3_vk_init :: proc(
 		}
 	}
 	last_result := ex.ctx.last_result
-	ex.prefill_timing.queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
+	ex.prefill_timing[0].queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
+	ex.prefill_timing[1].queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
 	ex.ctx.last_result = last_result
 	return .None
 }
@@ -1025,7 +1026,8 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 				return
 			}
 		}
-		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing.queries)
+		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[0].queries)
+		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[1].queries)
 		if ex.profile.queries.pool != 0 {
 			vk.destroy_timestamp_queries(&ex.ctx, &ex.profile.queries)
 		}
@@ -2952,6 +2954,10 @@ lfm3_vk_record :: proc(
 		lfm3_vk_dispatch_embed(ex, command, tokens)
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
+	} else {
+		// Order this prefill slice after the previous slice's compute writes
+		// when slices are double-buffered on the same queue.
+		vk.cmd_barrier_compute(command)
 	}
 
 	lfm3_vk_record_trunk(ex, command, tokens, pos, first_layer, last_layer)
@@ -3092,8 +3098,18 @@ lfm3_vk_validate_forward :: proc(ex: ^LFM3_Vk_Executor, token_count, pos: int) -
 lfm3_vk_prefill_work :: proc(cfg: ^LFM3_Config, visible: int, score_rows: bool) -> u64 {
 	width := u64(cfg.embedding_length)
 	projection := width * max(u64(cfg.feed_forward_length), 3 * width)
+	// Only attention layers scale with context length (e.g. 6/24 on LFM3-1.7B).
+	// Weight attention by the actual fraction of attention layers so 8K+
+	// prompts do not over-estimate per-token cost and halve the chunk size.
+	attn_layers := 0
+	for kv in cfg.head_count_kv {
+		if kv > 0 {
+			attn_layers += 1
+		}
+	}
+	block_count := max(cfg.block_count, 1)
 	attention := u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length) * u64(visible)
-	work := max(projection, attention)
+	work := projection + (attention * u64(attn_layers)) / u64(block_count)
 	if score_rows {
 		work = max(work, width * u64(cfg.vocab_size))
 	}
@@ -3103,11 +3119,14 @@ lfm3_vk_prefill_work :: proc(cfg: ^LFM3_Config, visible: int, score_rows: bool) 
 @(private)
 lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
 	balanced := ex.ctx.low_priority
-	request := min(requested, balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
+	cap_rows := min(ex.max_batch, balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
+	request := min(requested, cap_rows)
 	policy := vk.submit_policy(balanced)
 	if ex.prefill_budgets[0].policy != policy {
-		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
-		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK
+		// With 4-layer slicing (6 slices per chunk), Performance mode can run
+		// up to 512 tokens per chunk while keeping each 4-layer slice <= 50 ms.
+		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK * 4
+		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK * 8
 		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
 	}
 	work := lfm3_vk_prefill_work(&ex.cfg, pos + request, score_rows)
@@ -3169,31 +3188,59 @@ lfm3_vk_run_step :: proc(
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
-	sample: ^vk.Submission_Sample
 	if prefill {
-		sample = &ex.prefill_timing
-		sample.duration = {}
-	}
-	if prefill {
+		ex.prefill_timing[0].duration = {}
+		ex.prefill_timing[1].duration = {}
 		ex.recorded_slot = -1
+		// Ping-pong double-buffer the 4-layer slices across the two command
+		// slots so the next slice is recorded and queued while the previous
+		// slice is still executing on the GPU (zero GPU-idle gaps).
+		overlap := !ex.profile.enabled
+		prev_slot := -1
+		prev_first_layer := 0
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += LFM3_VK_BALANCED_PREFILL_LAYERS {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count)
+			cur_sample := &ex.prefill_timing[slot]
 			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Split)
 			if command_err != .None {
+				if prev_slot >= 0 {
+					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer)
+				}
 				return command_err
 			}
-			vk.cmd_begin_submission_sample(&command, sample)
+			vk.cmd_begin_submission_sample(&command, cur_sample)
 			lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, first_layer, end_layer)
-			vk.cmd_end_submission_sample(&command, sample)
-			lfm3_vk_submit_async(ex, slot) or_return
-			lfm3_vk_wait(ex, slot, first_layer, sample) or_return
+			vk.cmd_end_submission_sample(&command, cur_sample)
+			if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
+				if prev_slot >= 0 {
+					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer)
+				}
+				return submit_err
+			}
+			if overlap {
+				if prev_slot >= 0 {
+					lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot]) or_return
+				}
+				prev_slot = slot
+				prev_first_layer = first_layer
+				slot ~= 1
+			} else {
+				lfm3_vk_wait(ex, slot, first_layer, cur_sample) or_return
+			}
 		}
+		if prev_slot >= 0 {
+			lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot]) or_return
+		}
+		ex.active_slot = slot
+		ex.prefill_timing[0].duration.gpu_ns += ex.prefill_timing[1].duration.gpu_ns
+		ex.prefill_timing[0].duration.submissions += ex.prefill_timing[1].duration.submissions
 		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
 		if ex.profile.enabled {
 			lfm3_vk_profile_collect(ex)
 		}
 		return .None
 	}
+	sample: ^vk.Submission_Sample = nil
 	if !prefill && lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows) {
 		slot = ex.recorded_slot
 		ex.recorded_slot = -1
@@ -3276,7 +3323,7 @@ lfm3_vk_forward_batch :: proc(
 		if prefill {
 			vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
 			work := lfm3_vk_prefill_work(&ex.cfg, pos + offset, false)
-			vk.submit_budget_observe(&ex.prefill_budgets[0], work, count, ex.prefill_timing.duration)
+			vk.submit_budget_observe(&ex.prefill_budgets[0], work, count, ex.prefill_timing[0].duration)
 		}
 	}
 	if !compute_last_logits {
@@ -3328,7 +3375,7 @@ lfm3_vk_forward_batch_logits :: proc(
 		lfm3_vk_run_step(ex, count, pos + offset, false, false, count, prefill = true) or_return
 		vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
 		work := lfm3_vk_prefill_work(&ex.cfg, pos + offset + count, true)
-		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing.duration)
+		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing[0].duration)
 		mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))
 		offset += count
 	}

@@ -116,6 +116,7 @@ Step_Metrics :: struct {
 	gpu_idle_for_cpu_ns: u64,
 	gpu_idle_cpu_samples: u64,
 	gpu_idle_cpu_missing: u64,
+	expert_stream_bytes: u64,
 }
 
 Metrics :: struct {

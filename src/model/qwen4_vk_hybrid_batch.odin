@@ -60,9 +60,10 @@ import vk "../vk"
 // `QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES`, keeping the default auto budget
 // under 4,750 MiB accounted.
 
-QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
+QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 2048
+QWEN4_VK_HYBRID_BATCH_BALANCED_MAX_TOKENS :: 512
 
-QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 512
+QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 2048
 QWEN4_BALANCED_PREFILL_ROWS :: 128
 QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 
@@ -70,7 +71,9 @@ QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 QWEN4_BALANCED_PREFILL_SCORE_ROWS :: 16
 
 @(private)
-QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: u64(1) << 34
+QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: u64(1) << 37
+@(private)
+QWEN4_PERFORMANCE_PREFILL_SEED_WORK :: u64(1) << 36
 
 // QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS bounds the mapped logits buffer below
 // common Vulkan storage-buffer range limits while retaining token-parallel
@@ -106,8 +109,8 @@ QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS :: 8
 
 // Multi-slot device-local offload scratch enables SDMA to stream the next
 // expert(s) into VRAM while compute executes the current scratch slot(s).
-QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_BYTES :: u64(12) << 20
-QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS :: 4
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_BYTES :: u64(24) << 20
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS :: 8
 
 @(private)
 QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_STAGING :: 2
@@ -131,6 +134,17 @@ QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS :: 32
 // (a layer is never both kinds), and the MoE gate/up/swizzle rows ride each
 // other in submission order.
 QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES :: u64(192) << 20
+QWEN4_VK_HYBRID_BATCH_PERF_RESERVE_BYTES :: u64(576) << 20
+
+@(private)
+qwen4_vk_hybrid_batch_max_tokens :: proc(low_priority: bool) -> int {
+	return low_priority ? QWEN4_VK_HYBRID_BATCH_BALANCED_MAX_TOKENS : QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+}
+
+@(private)
+qwen4_vk_hybrid_batch_reserve_bytes :: proc(low_priority: bool) -> u64 {
+	return low_priority ? QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES : QWEN4_VK_HYBRID_BATCH_PERF_RESERVE_BYTES
+}
 
 @(private)
 Qwen4_Vk_Hybrid_Batch_Gemm_Params12 :: struct #packed {
@@ -380,6 +394,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	sh_swiglu_set:  vulkan.DescriptorSet,
 	argmax_groups:  int,
 	// Host scratch.
+	max_tokens:    int,
 	routes:        Qwen4_Batch_Routes,
 	ple_scratch:   Qwen4_Ple_Batch_Scratch,
 	moe_cpu:       Qwen4_Moe_Cpu_Scratch,
@@ -844,7 +859,8 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	state: ^Qwen4_State,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
-	max_tok := QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+	max_tok := qwen4_vk_hybrid_batch_max_tokens(executor.ctx.low_priority)
+	batch.max_tokens = max_tok
 	width := cfg.embedding_length
 	streams := cfg.hc_count
 	hidden := streams*width
@@ -1056,7 +1072,7 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_gate, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_up, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_down, len(executor.slabs), allocator, loc)
-	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.output_gemv, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.output_gemv, batch.max_tokens, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.output_gemv_b, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.shared_bias_batch, layers, allocator, loc)
 	if !sets_ok {
@@ -1150,7 +1166,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	layers := len(executor.layers)
 	width := cfg.embedding_length
 	low := cfg.hc_low_rank
-	max_tok := QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+	max_tok := batch.max_tokens
 	if bind.recurrent.handle == 0 || bind.conv.handle == 0 {
 		return .Unsupported_Weights
 	}
@@ -1642,11 +1658,12 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		return built_err
 	}
 	cfg := &executor.weights.cfg
-	if !qwen4_batch_routes_init(&batch.routes, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, cfg.expert_count, cfg.expert_used_count, executor.allocator, loc) {
+	max_tok := batch.max_tokens
+	if !qwen4_batch_routes_init(&batch.routes, max_tok, cfg.expert_count, cfg.expert_used_count, executor.allocator, loc) {
 		return .Out_Of_Memory
 	}
 	if batch.has_ple {
-		ple_rows := QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*2*cfg.ple.heads_per_ngram
+		ple_rows := max_tok*2*cfg.ple.heads_per_ngram
 		if ple_err := qwen4_ple_batch_init(&batch.ple_scratch, ple_rows, executor.allocator, loc); ple_err != .None {
 			return .Out_Of_Memory
 		}
@@ -1665,7 +1682,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		cfg.embedding_length,
 		cfg.expert_ff_len,
 		cfg.expert_count,
-		QWEN4_VK_HYBRID_BATCH_MAX_TOKENS,
+		max_tok,
 		threads,
 		cfg.expert_count,
 		cfg.trunk_block_count,
@@ -1678,7 +1695,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	scratch_cols := max(cfg.hc_count*cfg.embedding_length, max(cfg.expert_ff_len, cfg.shared_ff_len))
 	scratch_rows := 1
 	if executor.router_mode == .Q8_0_Host {
-		scratch_rows = QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+		scratch_rows = max_tok
 	}
 	if scratch_err := cpu.scratch_init(&batch.scratch, scratch_cols, scratch_rows, executor.allocator, loc); scratch_err != nil {
 		return .Out_Of_Memory
@@ -1687,10 +1704,10 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		dst:   ^[]f32,
 		count: int,
 	} = {
-		{&batch.route_logits, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.expert_count},
-		{&batch.cpu_partial, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.embedding_length},
+		{&batch.route_logits, max_tok*cfg.expert_count},
+		{&batch.cpu_partial, max_tok*cfg.embedding_length},
 		{&batch.verify_cpu_partials, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY*cfg.expert_used_count*cfg.embedding_length},
-		{&batch.ffn_host_ram, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.embedding_length},
+		{&batch.ffn_host_ram, max_tok*cfg.embedding_length},
 	}
 	for entry in host_arrays {
 		values, alloc_err := make([]f32, entry.count, executor.allocator, loc)
@@ -1699,12 +1716,12 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		}
 		entry.dst^ = values
 	}
-	route_ids, route_ids_err := make([]i32, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.expert_used_count, executor.allocator, loc)
+	route_ids, route_ids_err := make([]i32, max_tok*cfg.expert_used_count, executor.allocator, loc)
 	if route_ids_err != nil {
 		return .Out_Of_Memory
 	}
 	batch.route_ids = route_ids
-	route_weights, route_weights_err := make([]f32, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS*cfg.expert_used_count, executor.allocator, loc)
+	route_weights, route_weights_err := make([]f32, max_tok*cfg.expert_used_count, executor.allocator, loc)
 	if route_weights_err != nil {
 		return .Out_Of_Memory
 	}
@@ -3104,6 +3121,9 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 		mem.copy(rawptr(start), raw_data(data), len(data))
 		mem.set(rawptr(start+uintptr(len(data))), 0, int(capacities[index])-len(data))
 	}
+	if executor.ctx.metrics != nil {
+		executor.ctx.metrics.step.expert_stream_bytes += executor.slab_stride
+	}
 	return .None
 }
 
@@ -3222,6 +3242,11 @@ qwen4_vk_hybrid_batch_record_shared :: proc(
 }
 
 @(private)
+qwen4_vk_hybrid_batch_shared_bias_on_gpu :: proc(batch: ^Qwen4_Vk_Hybrid_Batch, width, tokens: int) -> bool {
+	return batch != nil && batch.gemv_m_pipes[.F32].pipeline != 0 && tokens > 1 && width > 0 && width%4 == 0
+}
+
+@(private)
 qwen4_vk_hybrid_batch_record_shared_gate_up :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
@@ -3238,6 +3263,17 @@ qwen4_vk_hybrid_batch_record_shared_gate_up :: proc(
 			qwen4_vk_hybrid_batch_dispatch_gemv_m(
 				executor, batch, command, .F32, batch.shared_bias_batch[layer], 1, width, tokens,
 			) or_return
+		} else if qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens) {
+			pipeline := &batch.gemv_m_pipes[.F32]
+			params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
+				n = 1,
+				k = u32(width),
+				m = u32(tokens),
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.shared_bias_batch[layer])
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch(command, 1)
 		} else {
 			for token in 0 ..< tokens {
 				qwen4_vk_hybrid_dispatch_gemv(
@@ -3344,7 +3380,8 @@ qwen4_vk_hybrid_batch_submit_shared :: proc(
 	slot.layer = layer
 	defer vk.cmd_abandon_reuse(&command)
 	qwen4_vk_hybrid_barrier_all(&command)
-	qwen4_vk_hybrid_batch_record_shared(executor, batch, &command, layer, tokens, false) or_return
+	shared_bias := qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, executor.weights.cfg.embedding_length, tokens)
+	qwen4_vk_hybrid_batch_record_shared(executor, batch, &command, layer, tokens, shared_bias) or_return
 	if err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
@@ -3639,7 +3676,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	if !gate_ok || !up_ok || !down_ok {
 		return .Unsupported_Weights
 	}
-	group_sz := (!balanced && scratch_slots >= 4) ? 2 : 1
+	group_sz := (!balanced && scratch_slots >= 4) ? min(scratch_slots/2, 4) : 1
 	gpu_offset := resident_entries
 	for idx := 0; idx < len(offload_buckets); {
 		batch_n := min(group_sz, len(offload_buckets)-idx)
@@ -3904,7 +3941,8 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		return .Unsupported_Weights
 	}
 	moe.gpu_entries, moe.cpu_entries = qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, mode == .Prefill) or_return
-	if !ffn_copied && (moe.cpu_entries > 0 || mode != .Verify || !layer_data.shared_gpu) {
+	shared_bias_gpu := layer_data.shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
+	if !ffn_copied && (moe.cpu_entries > 0 || !shared_bias_gpu) {
 		mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens*width*size_of(f32))
 	}
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
@@ -4046,7 +4084,8 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		cpu_end = qwen4_vk_hybrid_cpu_tick(executor)
 	}
 	combine_start := qwen4_vk_hybrid_tick(executor)
-	if mode != .Verify || !layer_data.shared_gpu {
+	shared_bias_gpu := layer_data.shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
+	if !shared_bias_gpu {
 		shared_gates := slice.from_ptr((^f32)(batch.logits_b.mapped), tokens)
 		if block.ffn_gate_inp_shexp.dtype == .F32 {
 			gate_vec := slice.reinterpret([]f32, block.ffn_gate_inp_shexp.data)
@@ -4391,7 +4430,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	defer if err != .None && trunk_submitted {
 		executor.trunk_bind.poisoned = true
 	}
-	split_dense := mode == .Prefill && executor.ctx.low_priority
+	split_dense := mode == .Prefill && (executor.ctx.low_priority || tokens_count > QWEN4_VK_HYBRID_BATCH_BALANCED_MAX_TOKENS)
 	batch.split_submit.phase = .Split
 	combine: Qwen4_Vk_Hybrid_Batch_Combine_Params
 	for layer in 0 ..= cfg.trunk_block_count {
@@ -4504,7 +4543,7 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 			budgets[0] = vk.submit_budget_init(policy, QWEN4_BALANCED_PREFILL_DISPATCH_WORK, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
 			budgets[1] = vk.submit_budget_init(policy, vk.BALANCED_PREFILL_WORK, vk.BALANCED_PREFILL_WORK)
 		} else {
-			budgets[0] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
+			budgets[0] = vk.submit_budget_init(policy, QWEN4_PERFORMANCE_PREFILL_SEED_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 			budgets[1] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, vk.PERFORMANCE_PREFILL_WORK)
 		}
 	}
@@ -4583,7 +4622,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if work_scratch == nil {
 		work_scratch = &executor.batch.scratch
 	}
-	chunk_tokens := min(max_chunk_tokens, QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS)
+	chunk_tokens := min(max_chunk_tokens, qwen4_vk_hybrid_batch_max_tokens(executor.ctx.low_priority))
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}

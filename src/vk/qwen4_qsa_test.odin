@@ -720,19 +720,38 @@ qwen4_gemv_f32_benchmark :: proc(
 		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
 		cmd_dispatch(&command, u32((n+3)/4))
 	}
+	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
+		testing.expectf(t, false, "F32 GEMV warmup submit: %s", vk_error_string(submit_err))
+		return 0
+	}
 	for pass in 0..<QWEN4_F32_GEMV_BENCH_PASSES {
-		cmd_write_timestamp(&command, &queries, u32(2*pass))
+		pass_cmd, pass_err := cmd_begin(ctx)
+		if pass_err != .None {
+			testing.expectf(t, false, "F32 GEMV command: %s", vk_error_string(pass_err))
+			return 0
+		}
+		cmd_bind_pipeline(&pass_cmd, &pipeline.pipeline)
+		if bind_err := cmd_bind_buffers(
+			&pass_cmd,
+			pipeline.set,
+			[]^Buffer{&weights_buffer, &activations_buffer, &output_buffer},
+		); bind_err != .None {
+			cmd_cancel(&pass_cmd)
+			testing.expectf(t, false, "F32 GEMV bind: %s", vk_error_string(bind_err))
+			return 0
+		}
+		cmd_write_timestamp(&pass_cmd, &queries, u32(2*pass))
 		for dispatch in 0..<bench_dispatches {
 			output_index := warmup_dispatches + dispatch
 			params.output_offset = u32(output_index*n)
-			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-			cmd_dispatch(&command, u32((n+3)/4))
+			cmd_push_constants(&pass_cmd, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&pass_cmd, u32((n+3)/4))
 		}
-		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
-	}
-	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "F32 GEMV benchmark submit: %s", vk_error_string(submit_err))
-		return 0
+		cmd_write_timestamp(&pass_cmd, &queries, u32(2*pass+1))
+		if submit_err := cmd_end_and_submit(&pass_cmd); submit_err != .None {
+			testing.expectf(t, false, "F32 GEMV benchmark submit: %s", vk_error_string(submit_err))
+			return 0
+		}
 	}
 	best_ns: u64
 	for pass in 0..<QWEN4_F32_GEMV_BENCH_PASSES {

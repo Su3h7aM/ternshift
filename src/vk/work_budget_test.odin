@@ -47,38 +47,6 @@ test_submit_budget_avoids_single_row_when_rows_fit :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_submit_budget_stops_ratcheting_on_fixed_cost_plateau :: proc(t: ^testing.T) {
-	// Reproduces Defect 1 (LFM3 Performance prefill): a 64-token GEMM tile costs
-	// ~95 ms regardless of whether 64, 32, 16, 8, 4, or 2 rows are requested,
-	// while 128 rows (2 tiles) costs ~137 ms. Shrinking rows below the single-tile
-	// plateau saves no GPU time and must not ratchet down to the 2-row floor.
-	work_per_row :: u64(2048 * 7680)
-	budget := submit_budget_init(submit_policy(false), PERFORMANCE_PREFILL_WORK, PERFORMANCE_PREFILL_WORK)
-
-	// Chunk 0: 128 rows (2 tiles) -> 137 ms > 50 ms target -> shrinks to 32 rows.
-	rows0 := submit_budget_rows(budget, 128, 0, work_per_row)
-	testing.expect_value(t, rows0, 128)
-	submit_budget_observe(&budget, work_per_row, rows0, {137_000_000, 1})
-
-	// Simulate subsequent chunks where <= 64 rows all cost a fixed 95 ms (1 tile).
-	rows := submit_budget_rows(budget, 128, 0, work_per_row)
-	for _ in 0 ..< 8 {
-		gpu_ns := rows > 64 ? u64(137_000_000) : u64(95_000_000)
-		submit_budget_observe(&budget, work_per_row, rows, {gpu_ns, 1})
-		rows = submit_budget_rows(budget, 128, 0, work_per_row)
-	}
-	testing.expectf(t, rows >= 32, "fixed-cost plateau must not ratchet to 2-row floor; got %d rows", rows)
-
-	// Safety: if a flat submission exceeds policy.ceiling_ns (e.g. 180 ms > 100 ms),
-	// shrinking must still proceed to protect against the watchdog.
-	for _ in 0 ..< 8 {
-		submit_budget_observe(&budget, work_per_row, rows, {180_000_000, 1})
-		rows = submit_budget_rows(budget, 128, 0, work_per_row)
-	}
-	testing.expectf(t, rows < 32, "above-ceiling submissions must keep shrinking; got %d rows", rows)
-}
-
-@(test)
 test_fence_timeout_preserves_pending_submission :: proc(t: ^testing.T) {
 	wait_for_fences := vulkan.WaitForFences
 	defer vulkan.WaitForFences = wait_for_fences

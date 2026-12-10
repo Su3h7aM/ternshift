@@ -101,6 +101,8 @@ Phase_Summary :: struct {
 	wall_ms_per_token: f64,
 	tokens_per_second: f64,
 	gpu_busy_ms_per_token: f64,
+	gpu_busy_pct: f64,
+	expert_mb_per_token: f64,
 	compute_gap_ms_per_token: Maybe(f64),
 	max_compute_gap_ms: Maybe(f64),
 	fence_wait_ms_per_token: f64,
@@ -316,6 +318,7 @@ metrics_add_step :: proc(capture: ^Run_Metrics, phase: Metrics_Phase, position: 
 	totals.vulkan.gpu_idle_for_cpu_ns += step.vulkan.gpu_idle_for_cpu_ns
 	totals.vulkan.gpu_idle_cpu_samples += step.vulkan.gpu_idle_cpu_samples
 	totals.vulkan.gpu_idle_cpu_missing += step.vulkan.gpu_idle_cpu_missing
+	totals.vulkan.expert_stream_bytes += step.vulkan.expert_stream_bytes
 	totals.experts.cpu_ns += step.experts.cpu_ns
 	totals.experts.promotion_bytes += step.experts.promotion_bytes
 	totals.experts.gpu_assignments += step.experts.gpu_assignments
@@ -379,6 +382,8 @@ metrics_phase_summary :: proc(stats: ^Phase_Metrics) -> Phase_Summary {
 		wall_ms_per_token = f64(totals.wall_ns)*per_token/1e6,
 		tokens_per_second = metrics_rate(totals.tokens, totals.wall_ns),
 		gpu_busy_ms_per_token = f64(timing.gpu_busy_ns)*per_token/1e6,
+		gpu_busy_pct = totals.wall_ns > 0 ? f64(timing.gpu_busy_ns)*100.0/f64(totals.wall_ns) : 0,
+		expert_mb_per_token = f64(timing.expert_stream_bytes)*per_token/1e6,
 		fence_wait_ms_per_token = f64(timing.fence_wait_ns)*per_token/1e6,
 		submits_per_token = f64(timing.submits)*per_token,
 		fence_waits_per_token = f64(timing.fence_waits)*per_token,
@@ -436,8 +441,12 @@ metrics_print_phase :: proc(name: string, report: Phase_Summary) {
 	if counts.submits > 0 {
 		metrics_print_latency("single submission", report.submission)
 		metrics_print_latency("single dispatch", report.dispatch)
-		fmt.eprintfln("  GPU %.3f timestamped ms/token   %.2f submits/token   %.2f fence waits/token   %.3f fence ms/token",
-			report.gpu_busy_ms_per_token, report.submits_per_token, report.fence_waits_per_token, report.fence_wait_ms_per_token)
+		fmt.eprintfln("  GPU %.3f timestamped ms/token (%.1f%% busy)   %.2f submits/token   %.2f fence waits/token   %.3f fence ms/token",
+			report.gpu_busy_ms_per_token, report.gpu_busy_pct, report.submits_per_token, report.fence_waits_per_token, report.fence_wait_ms_per_token)
+		if counts.expert_stream_bytes > 0 {
+			fmt.eprintfln("  expert PCIe stream %.3f MB/token (%.1f MB total)",
+				report.expert_mb_per_token, f64(counts.expert_stream_bytes)/1e6)
+		}
 	}
 	if counts.timed_submissions < counts.recorded_submissions || counts.untimed_dispatches > 0 {
 		fmt.eprintfln("  missing timestamps for %d submissions and %d dispatches",

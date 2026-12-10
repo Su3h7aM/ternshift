@@ -84,3 +84,204 @@ export fn dot_iq1_8(g16: u32, delta: f32, x0: f32x4, x1: f32x4) -> f32 {
 	let p = unpack_iq1_8(g16, delta);
 	return std::dot(p.v0, x0) + std::dot(p.v1, x1);
 }
+
+export fn dot_iq4_xs_32(
+	weights: &storage [array; _]u32,
+	kvalues: &workgroup [array; 16]f32,
+	block_word: u32,
+	sub: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let h0 = weights[block_word];
+	let h1 = weights[block_word + 1];
+	let sc_lo = (h1 >> (sub * 4)) & 0x0f;
+	let sc_hi = (h0 >> (16 + sub * 2)) & 0x03;
+	let d = std::unpack_half2x16(h0 & 0xffff).x;
+	let scale = d * (((sc_lo | (sc_hi << 4)) as i32 - 32) as f32);
+	let q_base = block_word + 2 + sub * 4;
+	let a = acc;
+	for let w: u32 = 0; w < 4; w += 1 {
+		let q = weights[q_base + w];
+		let lo = f32x4 { kvalues[q & 0x0f], kvalues[(q >> 8) & 0x0f], kvalues[(q >> 16) & 0x0f], kvalues[(q >> 24) & 0x0f] };
+		let hi = f32x4 { kvalues[(q >> 4) & 0x0f], kvalues[(q >> 12) & 0x0f], kvalues[(q >> 20) & 0x0f], kvalues[(q >> 28) & 0x0f] };
+		a = std::fma(scale, std::dot(lo, x[w]) + std::dot(hi, x[w + 4]), a);
+	}
+	return a;
+}
+
+export fn dot_iq3_xxs_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let q0 = read_u32(weights, bbase + 2 + ib32 * 8);
+	let q1 = read_u32(weights, bbase + 6 + ib32 * 8);
+	let aux32 = read_u32(weights, bbase + 66 + ib32 * 4);
+	let db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5;
+	let sum: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let qw = l < 2 ? q0 : q1;
+		let sh = (l & 1) * 16;
+		let g0 = iq_grid[(qw >> sh) & 0xff];
+		let g1 = iq_grid[(qw >> (sh + 8)) & 0xff];
+		let signs = ksigns_from_7bit((aux32 >> (7 * l)) & 127);
+		sum += dot_signed8(g0, g1, signs, x[2 * l], x[2 * l + 1]);
+	}
+	return std::fma(db, sum, acc);
+}
+
+export fn dot_iq3_s_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let q0 = read_u32(weights, bbase + 2 + ib32 * 8);
+	let q1 = read_u32(weights, bbase + 6 + ib32 * 8);
+	let qh = read_u8(weights, bbase + 66 + ib32);
+	let sg4 = read_u32(weights, bbase + 74 + ib32 * 4);
+	let sc_byte = read_u8(weights, bbase + 106 + (ib32 >> 1));
+	let sc = (ib32 & 1) == 0 ? (sc_byte & 0x0f) : (sc_byte >> 4);
+	let db = d * ((1 + 2 * sc) as f32);
+	let sum: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let qw = l < 2 ? q0 : q1;
+		let sh = (l & 1) * 16;
+		let idx0 = ((qw >> sh) & 0xff) | ((qh << (8 - 2 * l)) & 256);
+		let idx1 = ((qw >> (sh + 8)) & 0xff) | ((qh << (7 - 2 * l)) & 256);
+		let signs = (sg4 >> (8 * l)) & 0xff;
+		sum += dot_signed8(iq_grid[idx0], iq_grid[idx1], signs, x[2 * l], x[2 * l + 1]);
+	}
+	return std::fma(db, sum, acc);
+}
+
+export fn dot_iq2_xxs_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let aux0 = read_u32(weights, bbase + 2 + ib32 * 8);
+	let aux1 = read_u32(weights, bbase + 6 + ib32 * 8);
+	let db = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25;
+	let sum: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let gi = ((aux0 >> (8 * l)) & 0xff) * 2;
+		let signs = ksigns_from_7bit((aux1 >> (7 * l)) & 127);
+		sum += dot_signed8(iq_grid[gi], iq_grid[gi + 1], signs, x[2 * l], x[2 * l + 1]);
+	}
+	return std::fma(db, sum, acc);
+}
+
+export fn dot_iq2_xs_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let sc = read_u8(weights, bbase + 66 + ib32);
+	let db0 = d * (0.5 + ((sc & 0x0f) as f32)) * 0.25;
+	let db1 = d * (0.5 + ((sc >> 4) as f32)) * 0.25;
+	let s0: f32 = 0.0;
+	let s1: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let q = read_u16(weights, bbase + 2 + (ib32 * 4 + l) * 2);
+		let gi = (q & 511) * 2;
+		let signs = ksigns_from_7bit(q >> 9);
+		let dp = dot_signed8(iq_grid[gi], iq_grid[gi + 1], signs, x[2 * l], x[2 * l + 1]);
+		if l < 2 { s0 += dp; } else { s1 += dp; }
+	}
+	return std::fma(db1, s1, std::fma(db0, s0, acc));
+}
+
+export fn dot_iq2_s_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let qs4 = read_u32(weights, bbase + 2 + ib32 * 4);
+	let sg4 = read_u32(weights, bbase + 34 + ib32 * 4);
+	let qh = read_u8(weights, bbase + 66 + ib32);
+	let sc = read_u8(weights, bbase + 74 + ib32);
+	let db0 = d * (0.5 + ((sc & 0x0f) as f32)) * 0.25;
+	let db1 = d * (0.5 + ((sc >> 4) as f32)) * 0.25;
+	let s0: f32 = 0.0;
+	let s1: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let ql = (qs4 >> (8 * l)) & 0xff;
+		let gi = (ql | ((qh << (8 - 2 * l)) & 0x300)) * 2;
+		let signs = (sg4 >> (8 * l)) & 0xff;
+		let dp = dot_signed8(iq_grid[gi], iq_grid[gi + 1], signs, x[2 * l], x[2 * l + 1]);
+		if l < 2 { s0 += dp; } else { s1 += dp; }
+	}
+	return std::fma(db1, s1, std::fma(db0, s0, acc));
+}
+
+export fn dot_iq1_s_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let qs4 = read_u32(weights, bbase + 2 + ib32 * 4);
+	let qh = read_u16(weights, bbase + 34 + ib32 * 2);
+	let dl = d * ((2 * ((qh >> 12) & 7) + 1) as f32);
+	let delta: f32 = (qh & 0x8000) != 0 ? -0.125 : 0.125;
+	let idx: [array; 4]u32;
+	idx[0] = (qs4 & 0xff) | ((qh << 8) & 0x700);
+	idx[1] = ((qs4 >> 8) & 0xff) | ((qh << 5) & 0x700);
+	idx[2] = ((qs4 >> 16) & 0xff) | ((qh << 2) & 0x700);
+	idx[3] = (qs4 >> 24) | ((qh >> 1) & 0x700);
+	let s: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let gword = iq_grid[idx[l] >> 1];
+		let g16 = (idx[l] & 1) == 0 ? (gword & 0xffff) : (gword >> 16);
+		s += dot_iq1_8(g16, delta, x[2 * l], x[2 * l + 1]);
+	}
+	return std::fma(dl, s, acc);
+}
+
+export fn dot_iq1_m_32(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let sc01 = read_u32(weights, bbase + 48);
+	let sc23 = read_u32(weights, bbase + 52);
+	let sc0 = sc01 & 0xffff;
+	let sc1 = sc01 >> 16;
+	let sc2 = sc23 & 0xffff;
+	let sc3 = sc23 >> 16;
+	let d_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
+	let d = std::unpack_half2x16(d_u16).x;
+	let sc_w = (ib32 >> 1) == 0 ? sc0 : ((ib32 >> 1) == 1 ? sc1 : ((ib32 >> 1) == 2 ? sc2 : sc3));
+	let sc_shift = 6 * (ib32 & 1);
+	let dl1 = d * ((2 * ((sc_w >> sc_shift) & 7) + 1) as f32);
+	let dl2 = d * ((2 * ((sc_w >> (sc_shift + 3)) & 7) + 1) as f32);
+	let qs4 = read_u32(weights, bbase + ib32 * 4);
+	let qh2 = read_u16(weights, bbase + 32 + ib32 * 2);
+	let qh0 = qh2 & 0xff;
+	let qh1 = qh2 >> 8;
+	let idx: [array; 4]u32;
+	idx[0] = (qs4 & 0xff) | ((qh0 << 8) & 0x700);
+	idx[1] = ((qs4 >> 8) & 0xff) | ((qh0 << 4) & 0x700);
+	idx[2] = ((qs4 >> 16) & 0xff) | ((qh1 << 8) & 0x700);
+	idx[3] = (qs4 >> 24) | ((qh1 << 4) & 0x700);
+	let delta: [array; 4]f32;
+	delta[0] = (qh0 & 0x08) != 0 ? -0.125 : 0.125;
+	delta[1] = (qh0 & 0x80) != 0 ? -0.125 : 0.125;
+	delta[2] = (qh1 & 0x08) != 0 ? -0.125 : 0.125;
+	delta[3] = (qh1 & 0x80) != 0 ? -0.125 : 0.125;
+	let s0: f32 = 0.0;
+	let s1: f32 = 0.0;
+	for let l: u32 = 0; l < 4; l += 1 {
+		let gword = iq_grid[idx[l] >> 1];
+		let g16 = (idx[l] & 1) == 0 ? (gword & 0xffff) : (gword >> 16);
+		let dp = dot_iq1_8(g16, delta[l], x[2 * l], x[2 * l + 1]);
+		if l < 2 { s0 += dp; } else { s1 += dp; }
+	}
+	return std::fma(dl2, s1, std::fma(dl1, s0, acc));
+}

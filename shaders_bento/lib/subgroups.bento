@@ -20,7 +20,7 @@ export fn wg_barrier() {
 
 // Reduce a single f32 across 64 lanes of a workgroup.
 // - Native: fixed Wave64 subgroup -> single hardware simdgroup_add, zero barriers.
-// - Subgroup: any subgroup size dividing 64 -> simdgroup_add + 1 LDS barrier.
+// - Subgroup: any subgroup size dividing 64 (e.g. Warp32 on T4) -> simdgroup_add + 1 LDS barrier.
 // - Portable: pure LDS tree, no subgroup ops.
 export fn reduce_sum_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f32 with (simd: std::SimdGroup) {
 	const if SubgroupSpec.Mode == .Native {
@@ -47,5 +47,58 @@ export fn reduce_sum_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32)
 			wg_barrier();
 		}
 		return scratch[0];
+	}
+}
+
+// Reduce a f32x4 across each contiguous power-of-two sub-group of `lanes_per_row`
+// lanes (1, 2, 4, 8, 16, 32, or 64) inside a 64-lane workgroup.
+// Result is guaranteed valid in lane_unit == 0 (lane % lanes_per_row == 0).
+export fn reduce_vec4_subrow(
+	val: f32x4,
+	lane: u32,
+	lanes_per_row: u32,
+	scratch: &workgroup [array; 64]f32x4,
+) -> f32x4 with (simd: std::SimdGroup) {
+	const if SubgroupSpec.Mode == .Native {
+		let t = val;
+		if lanes_per_row > 1 { t += std::simdgroup_shuffle_xor(t, 1); }
+		if lanes_per_row > 2 { t += std::simdgroup_shuffle_xor(t, 2); }
+		if lanes_per_row > 4 { t += std::simdgroup_shuffle_xor(t, 4); }
+		if lanes_per_row > 8 { t += std::simdgroup_shuffle_xor(t, 8); }
+		if lanes_per_row > 16 { t += std::simdgroup_shuffle_xor(t, 16); }
+		if lanes_per_row > 32 { t += std::simdgroup_shuffle_xor(t, 32); }
+		return t;
+	} else const if SubgroupSpec.Mode == .Subgroup {
+		let t = val;
+		let s = simd.size;
+		if lanes_per_row > 1 && s > 1 { t += std::simdgroup_shuffle_xor(t, 1); }
+		if lanes_per_row > 2 && s > 2 { t += std::simdgroup_shuffle_xor(t, 2); }
+		if lanes_per_row > 4 && s > 4 { t += std::simdgroup_shuffle_xor(t, 4); }
+		if lanes_per_row > 8 && s > 8 { t += std::simdgroup_shuffle_xor(t, 8); }
+		if lanes_per_row > 16 && s > 16 { t += std::simdgroup_shuffle_xor(t, 16); }
+		if lanes_per_row > 32 && s > 32 { t += std::simdgroup_shuffle_xor(t, 32); }
+		scratch[lane] = t;
+		wg_barrier();
+		if lanes_per_row > s {
+			let base = lane & ~(lanes_per_row - 1);
+			let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			for let off: u32 = 0; off < lanes_per_row; off += s {
+				sum += scratch[base + off];
+			}
+			return sum;
+		}
+		return t;
+	} else {
+		scratch[lane] = val;
+		wg_barrier();
+		let lane_unit = lane & (lanes_per_row - 1);
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if step < lanes_per_row && lane_unit < step {
+				scratch[lane] += scratch[lane + step];
+			}
+			wg_barrier();
+		}
+		return scratch[lane];
 	}
 }
