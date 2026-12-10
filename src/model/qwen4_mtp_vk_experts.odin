@@ -102,10 +102,6 @@ qwen4_mtp_gpu_configure :: proc(state: ^Qwen4_Mtp_Vk_State, options: Qwen4_Mtp_G
 	if options.resident_experts == 0 {
 		return .None
 	}
-	block := &state.block
-	if block.ffn_gate_exps.dtype != .Q5_K || block.ffn_up_exps.dtype != .Q5_K || block.ffn_down_exps.dtype != .Q5_K {
-		return .Unsupported_Weights
-	}
 	gpu := &state.gpu
 	gpu.bank = qwen4_mtp_gpu_bank_layout(dims, options.resident_experts, u64(state.ctx.caps.max_storage_buffer_range))
 	if gpu.bank.count == 0 {
@@ -218,11 +214,17 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 			slots[selected.expert] = u32(first+index)
 			for view, projection in ([3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}) {
 				data := expert_slice(view, selected.expert)
-				if u64(len(data)) != bank.matrix_bytes {
+				offset := u64(index)*stride + u64(projection)*bank.matrix_bytes
+				dst := ([^]u8)(staging.mapped)[offset:offset+bank.matrix_bytes]
+				if view.dtype == .Q4_K {
+					if !mtp_expand_q4_k(dst, data) {
+						return .Unsupported_Weights
+					}
+				} else if len(data) == len(dst) {
+					copy(dst, data)
+				} else {
 					return .Unsupported_Weights
 				}
-				offset := u64(index)*stride + u64(projection)*bank.matrix_bytes
-				mem.copy(rawptr(uintptr(staging.mapped)+uintptr(offset)), raw_data(data), len(data))
 			}
 		}
 		if err := vk.copy_buffer(&state.ctx, &gpu.experts, staging, u64(len(group))*stride, u64(first)*stride); err != .None {

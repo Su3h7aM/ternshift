@@ -297,6 +297,7 @@ Qwen4_Vk_Spec_State :: struct {
 	catchup_h:       []f32,
 	catchup_tokens:  [QWEN4_MTP_KV_BATCH_MAX]i32,
 	catchup_count:   int,
+	mtp_origin:      int,
 	recent_buf:      [QWEN4_VK_SPEC_RECENT_TOKENS]i32,
 	recent_count:    int,
 	chain_recent:    [QWEN4_VK_SPEC_RECENT_TOKENS + 1]i32,
@@ -358,7 +359,8 @@ qwen4_vk_spec_init :: proc(
 	if executor.weights == nil {
 		return .Invalid_Argument
 	}
-	if options.enable_mtp && options.mtp_gpu.resident_experts > 0 && executor.weights.token_embd.dtype != .IQ4_NL {
+	if options.enable_mtp && options.mtp_gpu.resident_experts > 0 &&
+	   executor.weights.token_embd.dtype != .IQ4_NL && executor.weights.token_embd.dtype != .BF16 {
 		spec.last_mtp_err = .Unsupported_Weights
 		return .Mtp
 	}
@@ -684,27 +686,29 @@ qwen4_vk_spec_shortlist_ids :: proc(spec: ^Qwen4_Vk_Spec_State, extra_token: i32
 }
 
 @(private)
-qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, token: i32) {
+qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, token: i32) -> Qwen4_Vk_Spec_Error {
 	if !spec.mtp_ready || spec.mtp.gpu.active == 0 || len(spec.catchup_h) == 0 {
-		return
+		return .None
 	}
 	weights := spec.executor.weights
-	if weights == nil || weights.token_embd.dtype != .IQ4_NL {
-		return
-	}
 	if spec.catchup_count >= QWEN4_MTP_KV_BATCH_MAX-1 {
-		_ = qwen4_mtp_vk_append_kv_host(
+		err := qwen4_mtp_vk_append_kv_host(
 			&spec.mtp,
 			spec.catchup_h[:spec.catchup_count*spec.hidden],
 			spec.catchup_tokens[:spec.catchup_count],
 			weights.token_embd,
 			spec.mtp.pos,
 		)
+		if err != .None {
+			spec.last_mtp_err = err
+			return .Mtp
+		}
 		spec.catchup_count = 0
 	}
 	copy(spec.catchup_h[spec.catchup_count*spec.hidden:][:spec.hidden], h_row[:spec.hidden])
 	spec.catchup_tokens[spec.catchup_count] = token
 	spec.catchup_count += 1
+	return .None
 }
 
 // qwen4_vk_spec_draft_mtp drafts up to `count` tokens with the GPU
@@ -730,7 +734,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 	shortlist_ids: []u32
 	for step in 0 ..< count {
 		packed_embedding: []u8
-		if gpu_chain {
+		if gpu_chain && weights.token_embd.dtype == .IQ4_NL {
 			row_bytes := tensor.dtype_byte_size(.IQ4_NL, spec.width)
 			packed_embedding = weights.token_embd.data[int(token_in)*row_bytes:][:row_bytes]
 		} else {
@@ -788,10 +792,15 @@ qwen4_vk_spec_begin :: proc(
 	}
 
 	prefilled_pos := spec.mtp.pos
+	if spec.mtp_ready && spec.mtp.gpu.active > 0 && prefilled_pos > 0 && prefilled_pos < spec.state.pos-1 {
+		spec.last_mtp_err = .Invalid_Argument
+		return .Mtp
+	}
 	qwen4_vk_spec_reset(spec)
 	if spec.mtp_ready && spec.mtp.gpu.active > 0 && spec.state.pos > 0 && prefilled_pos >= spec.state.pos-1 {
 		spec.mtp.pos = spec.state.pos - 1
 	}
+	spec.mtp_origin = max(0, spec.state.pos-1-spec.mtp.pos)
 	qwen4_vk_spec_ingest(spec, prompt)
 	qwen4_vk_spec_ingest(spec, []i32{first_token})
 	if spec.state.pos > 0 {
@@ -824,6 +833,11 @@ qwen4_vk_spec_round :: proc(
 		return 0, .Invalid_Argument
 	}
 	executor := spec.executor
+	if spec.mtp_ready && spec.mtp.gpu.active > 0 && executor.trunk_enabled && spec.seed_valid &&
+	   spec.mtp_origin+spec.mtp.pos+spec.catchup_count != pos-1 {
+		spec.last_mtp_err = .Invalid_Argument
+		return 0, .Mtp
+	}
 	round_start := time.tick_now()
 	source := Qwen4_Vk_Spec_Source.None
 	draft_len := 0
@@ -870,7 +884,7 @@ qwen4_vk_spec_round :: proc(
 			return 0, .Hybrid
 		}
 		if spec.seed_valid {
-			qwen4_vk_spec_queue_catchup(spec, spec.h_seed, current)
+			qwen4_vk_spec_queue_catchup(spec, spec.h_seed, current) or_return
 		}
 		qwen4_vk_spec_record(&spec.stats, .None, 0, spec_result(0, next))
 		out[0] = next
@@ -915,7 +929,7 @@ qwen4_vk_spec_round :: proc(
 	drafts := spec.draft[:draft_len]
 	result := spec_verify_greedy(drafts, verify.tokens[:len(inputs)])
 	result = qwen4_vk_spec_truncate(result, drafts, stop_tokens)
-	commit_inputs := result.accepted_count + 1
+	commit_inputs := result.committed_len
 	rollback_start := time.tick_now()
 	if commit_err := qwen4_vk_hybrid_commit_or_rollback(
 		executor, state, &spec.snap, pos, commit_inputs, inputs, scratch, pool,
@@ -932,25 +946,25 @@ qwen4_vk_spec_round :: proc(
 				spec.last_mtp_err = .Invalid_Argument
 				return 0, .Mtp
 			}
-			if result.accepted_count > 0 && executor.trunk_enabled && executor.batch != nil {
+			if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil {
 				rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)
-				for j in 0 ..< result.accepted_count {
-					qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1])
+				for j in 0 ..< commit_inputs-1 {
+					qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1]) or_return
 				}
 			}
 		} else {
-			target_pos := min(spec.mtp.pos, mtp_step0_pos + result.accepted_count + 1)
+			target_pos := min(spec.mtp.pos, mtp_step0_pos + commit_inputs)
 			if !qwen4_mtp_vk_rewind(&spec.mtp, target_pos) {
 				spec.last_mtp_err = .Invalid_Argument
 				return 0, .Mtp
 			}
 		}
 	} else if source == .Ngram && spec.mtp_ready && spec.mtp.gpu.active > 0 && spec.seed_valid {
-		qwen4_vk_spec_queue_catchup(spec, spec.h_seed, inputs[0])
-		if result.accepted_count > 0 && executor.trunk_enabled && executor.batch != nil {
+		qwen4_vk_spec_queue_catchup(spec, spec.h_seed, inputs[0]) or_return
+		if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil {
 			rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)
-			for j in 0 ..< result.accepted_count {
-				qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1])
+			for j in 0 ..< commit_inputs-1 {
+				qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1]) or_return
 			}
 		}
 	}
@@ -978,7 +992,7 @@ qwen4_vk_spec_truncate :: proc(
 				accepted_count = index + 1,
 				bonus_token = result.bonus_token,
 				committed_len = index + 1,
-				rollback_snapshot_index = index + 1,
+				rollback_snapshot_index = index,
 			}
 		}
 	}

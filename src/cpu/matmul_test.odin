@@ -5,6 +5,38 @@ import "core:testing"
 import "../quant"
 import "../tensor"
 
+@(test)
+iq3_s_signed_grid_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		blocks: [2]quant.Block_IQ3_S
+		acts: [2]quant.Block_Q8_K
+		for &block, index in blocks {
+			block.d = quant.f32_to_f16(0.125)
+			acts[index].d = 0.03125
+			for &value, channel in acts[index].qs {
+				value = i8(channel-128)
+			}
+			for &value, group in block.qs {
+				value = u8(group*37+index)
+			}
+			for &value, group in block.qh {
+				value = u8(group*31+index)
+			}
+			for &value, group in block.scales {
+				value = u8(group*41+index)
+			}
+		}
+		for mask in 0 ..< 256 {
+			for &block in blocks {
+				for &value, group in block.signs {
+					value = u8(mask+group)
+				}
+			}
+			testing.expect_value(t, dot_iq3_s_q8_k_avx2(blocks[:], acts[:]), dot_iq3_s_q8_k(blocks[:], acts[:]))
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic weight builders for every supported dtype
 // ---------------------------------------------------------------------------

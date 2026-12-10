@@ -2,13 +2,60 @@ package model
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:testing"
 import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
+
+@(test)
+test_qwen4_mtp_q4_upload_layout :: proc(t: ^testing.T) {
+	source: [6]quant.Block_Q4_K
+	expanded: [6]quant.Block_Q5_K
+	for &block, index in source {
+		block.d = 0x3600 + u16(index)
+		block.dmin = 0x3200 + u16(index)
+		for &scale, channel in block.scales {
+			scale = u8(3*channel+11*index)
+		}
+		for &value, channel in block.qs {
+			value = u8(channel*17+index)
+		}
+	}
+	dst := mem.slice_to_bytes(expanded[:])
+	for &value in dst {
+		value = 0xff
+	}
+	src := mem.slice_to_bytes(source[:])
+	testing.expect(t, !mtp_expand_q4_k(dst[1:], src))
+	testing.expect(t, mtp_expand_q4_k(dst, src))
+	for block, index in source {
+		testing.expect_value(t, quant.dequantize_q5_k(expanded[index]), quant.dequantize_q4_k(block))
+	}
+}
+
+@(test)
+test_qwen4_mtp_embedding_staging :: proc(t: ^testing.T) {
+	words := [?]u16{0, 0, 0x4080, 0xc000}
+	bf := Tensor_View{dtype = .BF16, rows = 2, cols = 2, data = mem.slice_to_bytes(words[:])}
+	row: [2]f32
+	testing.expect(t, mtp_stage_embedding(row[:], bf, 1))
+	testing.expect_value(t, row, [2]f32{4, -2})
+	testing.expect(t, !mtp_stage_embedding(row[:], bf, 2))
+	testing.expect(t, !mtp_stage_embedding(row[:1], bf, 0))
+	encoded: [36]u8
+	for &value, index in encoded {
+		value = u8(index)
+	}
+	packed := Tensor_View{dtype = .IQ4_NL, rows = 2, cols = 32, data = encoded[:]}
+	slot: [32]f32
+	testing.expect(t, mtp_stage_embedding(slot[:], packed, 1))
+	testing.expect(t, slice.equal(mem.slice_to_bytes(slot[:])[:18], encoded[18:]))
+}
 
 @(test)
 test_qwen4_mtp_vk_reservation_requires_supported_geometry :: proc(t: ^testing.T) {

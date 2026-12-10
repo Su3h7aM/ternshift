@@ -584,6 +584,9 @@ greedy_mtp_round :: proc(
 	out, stop_tokens: []i32,
 ) -> int {
 	step := metrics_step_begin(session, .Decode)
+	drafted := spec.stats.mtp_drafted
+	accepted := spec.stats.mtp_accepted
+	verify_ns := spec.stats.verify_ns
 	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens)
 	if err != .None {
 		qwen4_vk_check(spec.last_hybrid_err, "speculative decode")
@@ -593,6 +596,10 @@ greedy_mtp_round :: proc(
 		fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(err)))
 	}
 	metrics_step_end(session, .Decode, step, position, written)
+	if engine.exec.profile_enabled {
+		fmt.eprintfln("MTP pos %d, accepted %d/%d, verify %.3f ms, emitted %d", position,
+			spec.stats.mtp_accepted-accepted, spec.stats.mtp_drafted-drafted, f64(spec.stats.verify_ns-verify_ns)/1e6, written)
+	}
 	return written
 }
 

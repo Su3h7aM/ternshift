@@ -20,7 +20,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		return
 	}
 
-	DECODE :: 128
+	DECODE :: #config(QWEN4_SPEC_BENCH_DECODE, 128)
+	#assert(DECODE > 0)
 	variant := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_VARIANT", context.temp_allocator)
 	mode := Execution_Profile.Balanced
 	if profile, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_PROFILE", context.allocator); found {
@@ -78,18 +79,20 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		slab_limit = parsed
 	}
 	case_filter := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_CASE", context.temp_allocator)
-	contexts := [3]int{512, 1024, 8192}
-	context_sizes := contexts[1:]
+	contexts := [?]int{128, 512, 1024, 8192}
+	context_sizes := contexts[2:]
 	if selection, found := os.lookup_env("TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT", context.allocator); found {
 		defer delete(selection)
 		switch selection {
 		case "", "all":
-		case "512":
+		case "128":
 			context_sizes = contexts[:1]
-		case "1024":
+		case "512":
 			context_sizes = contexts[1:2]
+		case "1024":
+			context_sizes = contexts[2:3]
 		case "8192":
-			context_sizes = contexts[2:]
+			context_sizes = contexts[3:]
 		case:
 			testing.expectf(t, false, "unknown speculative benchmark context %q", selection)
 			return
@@ -97,7 +100,18 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	}
 	max_context := context_sizes[len(context_sizes)-1]
 	max_seq := max_context + DECODE
-	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
+	path := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_MODEL", context.temp_allocator)
+	if path == "" {
+		path = QWEN4_FULL_MODEL_PATH
+	}
+	ngram := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_NGRAM", context.temp_allocator)
+	file: ^gguf.File
+	open_err: gguf.Error
+	if ngram == "" {
+		file, open_err = gguf.open(path, .Auto)
+	} else {
+		file, open_err = gguf.open_split_with_companion(path, ngram, QWEN4_PLE_TABLE_NAME, .Auto)
+	}
 	if !testing.expectf(t, open_err == .None, "open model: %v", open_err) {
 		return
 	}
@@ -300,6 +314,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		if err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 			return
 		}
+		prefix_hidden := slice.clone(state.res_hc)
+		defer delete(prefix_hidden)
 		for prompt_case in cases {
 			if case_filter != "" && case_filter != prompt_case.name {
 				continue
@@ -317,6 +333,10 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			if err := qwen4_vk_hybrid_snapshot_restore(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 				return
 			}
+			if spec.mtp_ready && !testing.expect(t, qwen4_mtp_vk_rewind(&spec.mtp, prefix_len-1)) {
+				return
+			}
+			copy(state.res_hc, prefix_hidden)
 			suffix_stamp := desktop_probe_stamp(desktop)
 			logits, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt[prefix_len:], prefix_len)
 			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
@@ -531,8 +551,148 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			if check_quality && !qwen4_spec_quality_case(t, &spec, &scratch, &pool, prompt_case.name, prompt, 4) {
 				return
 			}
+			if check_quality && !qwen4_spec_check_mtp_rollback(t, &spec, &scratch, &pool, prompt) {
+				return
+			}
+			if check_quality && !qwen4_spec_check_mtp_stop(t, &spec, &scratch, &pool, prompt) {
+				return
+			}
 		}
 	}
+}
+
+@(private = "file")
+qwen4_spec_check_mtp_stop :: proc(
+	t: ^testing.T, spec: ^Qwen4_Vk_Spec_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool, prompt: []i32,
+) -> bool {
+	state := spec.state
+	executor := spec.executor
+	stop_pos := -1
+	stop, next: i32
+	spec.enable_ngram = false
+	spec.enable_mtp = true
+	spec.gate.enabled = false
+	spec.mtp_min_p = 0
+	spec.max_draft_mtp = 2
+	for repeat in ([2]bool{false, true}) {
+		qwen4_state_reset(state)
+		logits, err := qwen4_vk_hybrid_forward_batch(executor.weights, state, scratch, pool, executor, prompt, 0)
+		if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return false
+		}
+		current := argmax(logits)
+		if !testing.expect_value(t, qwen4_vk_spec_begin(spec, prompt, current), Qwen4_Vk_Spec_Error.None) {
+			return false
+		}
+		for state.pos < state.max_seq-2 {
+			pos := state.pos
+			stops: []i32
+			if repeat && pos == stop_pos {
+				stops = []i32{stop}
+			}
+			out: [3]i32
+			count, round_err := qwen4_vk_spec_round(spec, scratch, pool, current, out[:], stops)
+			if !testing.expect_value(t, round_err, Qwen4_Vk_Spec_Error.None) {
+				return false
+			}
+			if stops != nil {
+				if !testing.expect(t, count == 1 && out[0] == stop && state.pos == pos+1 &&
+					spec.mtp.pos+spec.catchup_count == state.pos-1) {
+					return false
+				}
+				_, resume_err := qwen4_vk_spec_round(spec, scratch, pool, stop, out[:], nil)
+				return testing.expect_value(t, resume_err, Qwen4_Vk_Spec_Error.None) &&
+					testing.expect_value(t, out[0], next)
+			}
+			if !repeat && count >= 2 {
+				stop_pos, stop, next = pos, out[0], out[1]
+				break
+			}
+			current = out[count-1]
+		}
+	}
+	return testing.expect(t, false, "could not replay an accepted stop draft")
+}
+
+@(private = "file")
+qwen4_spec_check_mtp_rollback :: proc(
+	t: ^testing.T, spec: ^Qwen4_Vk_Spec_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool, prompt: []i32,
+) -> bool {
+	executor := spec.executor
+	state := spec.state
+	weights := executor.weights
+	embedding := weights.token_embd
+	prefix := prompt[:8]
+	shortlist := [?]u32{17, 41, 392, 1023}
+	hidden_rows := make([]f32, 5*spec.hidden)
+	defer delete(hidden_rows)
+	reference := make([]f32, spec.vocab)
+	defer delete(reference)
+	for kept in 1 ..= 4 {
+		draft_reference: [len(shortlist)]f32
+		for replay in ([2]bool{false, true}) {
+			qwen4_state_reset(state)
+			_, prefill_err := qwen4_vk_hybrid_forward_batch(weights, state, scratch, pool, executor, prefix, 0)
+			if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
+				return false
+			}
+			inputs: [4]i32
+			copy(inputs[:], prompt[8:12])
+			if replay {
+				copy(inputs[kept:], prompt[20:][:4-kept])
+			}
+			if !testing.expect_value(t, qwen4_vk_spec_begin(spec, prefix, inputs[0]), Qwen4_Vk_Spec_Error.None) {
+				return false
+			}
+			base := spec.mtp.pos
+			copy(hidden_rows, spec.h_seed)
+			if replay {
+				_, _, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, inputs[0], 3)
+				if !testing.expect_value(t, draft_err, Qwen4_Vk_Spec_Error.None) {
+					return false
+				}
+			}
+			_, err := qwen4_vk_hybrid_verify_batch(executor, state, inputs[:], nil, hidden_rows[spec.hidden:], scratch, pool, &spec.snap)
+			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) ||
+			   !testing.expect_value(t, qwen4_vk_hybrid_commit_or_rollback(executor, state, &spec.snap, len(prefix), kept, inputs[:], scratch, pool), Qwen4_Vk_Hybrid_Error.None) {
+				return false
+			}
+			prev := prefix[len(prefix)-1] if kept == 1 else inputs[kept-2]
+			testing.expect_value(t, state.ple.history, [2]i32{prev, inputs[kept-1]})
+			testing.expect_value(t, state.pos, len(prefix)+kept)
+			catchup_h: []f32
+			catchup_tokens: []i32
+			if replay {
+				if !testing.expect(t, qwen4_mtp_vk_rewind(&spec.mtp, base+1)) {
+					return false
+				}
+				catchup_h = hidden_rows[spec.hidden:][:spec.hidden*(kept-1)]
+				catchup_tokens = inputs[1:kept]
+			} else if !testing.expect_value(t, qwen4_mtp_vk_append_kv_host(&spec.mtp, hidden_rows, inputs[:kept], embedding, base), Qwen4_Mtp_Vk_Error.None) {
+				return false
+			}
+			next := prompt[12]
+			cpu.embed_row(embedding.data, embedding.dtype, int(next), spec.width, spec.embed_buf)
+			logits: [len(shortlist)]f32
+			_, step_err := qwen4_mtp_vk_run_step(&spec.mtp, pool, state.res_hc, spec.embed_buf, shortlist[:], logits[:], nil, false, nil, catchup_h, catchup_tokens, embedding)
+			if !testing.expect_value(t, step_err, Qwen4_Mtp_Vk_Error.None) {
+				return false
+			}
+			testing.expect_value(t, spec.mtp.pos, state.pos)
+			target, target_err := qwen4_vk_hybrid_forward_token(weights, state, scratch, pool, executor, next, state.pos)
+			if !testing.expect_value(t, target_err, Qwen4_Vk_Hybrid_Error.None) {
+				return false
+			}
+			if replay {
+				testing.expect(t, qwen4_vk_hybrid_batch_max_diff(draft_reference[:], logits[:]) <= 1e-5)
+				testing.expect(t, qwen4_vk_hybrid_batch_max_diff(reference, target) <= 1e-5)
+			} else {
+				draft_reference = logits
+				copy(reference, target)
+			}
+		}
+	}
+	return true
 }
 
 @(private = "file")

@@ -98,3 +98,44 @@ For each code, prose and chat prompt, compare the 64-token wall-clock rate of n-
 For matched residency, run each variant in a separate process with the same `TERNSHIFT_TEST_QWEN4_SPEC_CASE=code|prose|chat`, context, and `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE=performance`. Set `TERNSHIFT_TEST_QWEN4_SPEC_VARIANT=plain|mtp-k1|mtp-k2|mtp-k3` to select the timed variant. Both paths reserve the same MTP memory and accept the same optional cap in `TERNSHIFT_TEST_QWEN4_SPEC_SLAB_LIMIT`. The matrix uses the CLI heat profile and reports occupied slabs at load. Set `TERNSHIFT_TEST_QWEN4_SPEC_SEED_HEAT=1` to require populated seed slabs. Legacy mixed prefill/decode profiles are rejected and regenerate after a CLI decode session closes cleanly. Use `TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=512` with `TERNSHIFT_TEST_QWEN4_SPEC_PROMPT_FILE` for a custom short corpus.
 
 Run `model.test_qwen4_vk_prefill_verify_profiles_full` with `TERNSHIFT_TEST_QWEN4_BATCH_FULL=1` to check snapshot and rollback behavior and report teacher-forced perplexity, mean KL from plain decode to batched verify, and top-1 agreement on aligned prose and code tokens in both profiles. These metrics characterize the M=2 verifier. The wall-clock runs separately include drafting, verification and rollback. Evaluate the quality change against the speedup with the candidate's actual expert slab budget before changing the default. Smoke-test `run --mtp --metrics` against `run --mtp=off --metrics` on the same prompt, including ChatML turn termination.
+
+## GSQ-RCO greedy decode
+
+The GSQ-RCO trunk uses BF16 token embeddings, a separate Q8_0 PLE table, and 17 Q4_K weights in block 40. The drafter uploads its dense projections and selected routed experts in the Q5_K layout with zero high bits. At 64 experts the bank occupies 132 MiB, including the 24 MiB expansion. The trunk and drafter share the Q6_K output head.
+
+```bash
+dir="$HOME/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+export TERNSHIFT_TEST_QWEN4_SPEC_MODEL="$dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+export TERNSHIFT_TEST_QWEN4_SPEC_NGRAM="$dir/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+export TERNSHIFT_NO_DISK_CACHE=1
+mise run shaders
+mise run build-release
+build/ternshift run "$TERNSHIFT_TEST_QWEN4_SPEC_MODEL" --ngram "$TERNSHIFT_TEST_QWEN4_SPEC_NGRAM" \
+  --device vk --profile performance --ctx 64 --temp 0 --max-tokens 24 \
+  --prompt 'Count from one to twenty in English: one, two,' --mtp
+
+export TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 TERNSHIFT_TEST_QWEN4_SPEC_PROFILE=performance
+export TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=128 TERNSHIFT_TEST_QWEN4_SPEC_CASE=code
+export TERNSHIFT_TEST_QWEN4_SPEC_SLAB_LIMIT=512 TERNSHIFT_TEST_QWEN4_SPEC_FREEZE_L1=1
+export TERNSHIFT_TEST_QWEN4_SPEC_VARIANT=mtp-k2,mtp-k3
+odin build src/model -build-mode:test -o:speed -microarch:native -out:build/gsq-matrix \
+  -define:ODIN_TEST_THREADS=1 -define:QWEN4_SPEC_BENCH_DECODE=24 \
+  -define:ODIN_TEST_NAMES=model.test_qwen4_spec_decode_matrix
+build/gsq-matrix
+TERNSHIFT_TEST_QWEN4_SPEC_QUALITY=1 TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY=1 build/gsq-matrix
+```
+
+On a Ryzen 7 5700X and RX 580, the 128-token code fixture gave these uninstrumented results over 24 decode tokens. Both runs froze the same placement after warmup (`44498b13ae4b8569`). `fincore` reported 3,554,511 trunk pages and 2,836 PLE pages resident before both runs. The comparison starts with working MTP and changes only the IQ3_S CPU dot kernel.
+
+| Measurement | Portable IQ3_S dot | AVX2 IQ3_S dot |
+|---|---:|---:|
+| Prefill, tok/s | 22.71 | 29.38 |
+| Plain, tok/s | 11.83 | 13.92 |
+| MTP K2, tok/s | 9.16 | 11.79 |
+| MTP K3, tok/s | 8.24 | 10.58 |
+| K2 verify, ms/round | 248.53 | 192.87 |
+| K3 verify, ms/round | 285.21 | 220.97 |
+
+All six decodes produced hash `76c3aa2716d1fdfd`. K2 accepted 13/20 drafts over ten rounds and K3 accepted 14/28 over ten rounds. Resident expert hits were 21.1% plain and 21.5% speculative. Measured card VRAM was 4,276 MiB after K2, with 512 trunk slabs and 64 draft experts. A separate diagnostic measured 206.47 to 157.73 CPU expert ms/K2 round. Across 32 aligned positions, M=4 plain/verifier PPL was 19.4134/19.6296, KL was 0.0298894 nats/token and top-1 agreement was 26/32 with both CPU kernels.
+
+The public CLI uses adaptive K2. In the 12-token counting smoke above, plain/MTP decode was 18.09/18.57 tok/s, prefill was 23.99/23.54 tok/s, and TTFT was 500.4/510.2 ms. MTP accepted 7/8 drafts with eight paused steps. The short run does not establish a CLI speed advantage. `--profile-vk` reports acceptance and verifier time for each round. A Balanced smoke peaked at 6,632 MiB total card use (50 ms sampling, 6,656 MiB ceiling). The legacy UD-Q4_K_S smoke accepted 6/7 drafts.

@@ -141,7 +141,7 @@ test_qwen4_vk_spec_round_stops_at_either_token :: proc(t: ^testing.T) {
 	result := qwen4_vk_spec_truncate(spec_result(3, 5), drafts[:], stop_tokens[:])
 	testing.expect_value(t, result.accepted_count, 2)
 	testing.expect_value(t, result.committed_len, 2)
-	testing.expect_value(t, result.rollback_snapshot_index, 2)
+	testing.expect_value(t, result.rollback_snapshot_index, 1)
 
 	bonus_stop := spec_result(1, 12)
 	testing.expect_value(t, qwen4_vk_spec_truncate(bonus_stop, drafts[:], stop_tokens[:]), bonus_stop)
@@ -453,6 +453,7 @@ test_qwen4_vk_spec_synthetic_ngram_parity :: proc(t: ^testing.T) {
 		qwen4_vk_spec_error_string(eos_err),
 	)
 	testing.expect_value(t, generated, eos_index + 1)
+	testing.expect_value(t, fx.state.pos, len(prompt)+generated)
 	for index in 0 ..< generated {
 		testing.expect_value(t, got[index], reference[index])
 	}

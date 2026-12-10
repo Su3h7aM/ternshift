@@ -248,6 +248,7 @@ Qwen4_Vk_Hybrid_Error :: enum {
 	Vulkan,
 	Non_Finite_Logits,
 	Context_Exceeds_VRAM,
+	Mtp_Prefill,
 }
 
 // Qwen4_Vk_Hybrid_Options configures an executor.
@@ -967,6 +968,8 @@ qwen4_vk_hybrid_error_string :: proc(err: Qwen4_Vk_Hybrid_Error) -> string {
 		return "no finite logits"
 	case .Context_Exceeds_VRAM:
 		return "Qwen4 context and fixed Vulkan allocations exceed the VRAM budget"
+	case .Mtp_Prefill:
+		return "failed to populate Qwen4 MTP KV during trunk prefill"
 	}
 	return "unknown error"
 }

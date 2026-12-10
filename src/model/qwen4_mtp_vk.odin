@@ -745,7 +745,7 @@ qwen4_mtp_vk_run_step :: proc(
 	}
 	catchup_count := len(catchup_tokens)
 	if catchup_count > 0 && (state.gpu.active == 0 || reuse_hidden || catchup_count >= QWEN4_MTP_KV_BATCH_MAX ||
-	   len(catchup_h) < catchup_count*dims.hidden || token_embd.dtype != .IQ4_NL) {
+	   len(catchup_h) < catchup_count*dims.hidden) {
 		return {}, .Invalid_Argument
 	}
 	if state.pos+catchup_count >= state.max_seq {
@@ -790,12 +790,13 @@ qwen4_mtp_vk_run_step :: proc(
 		// of gpu.raw_input (slot 0 stays reserved for draft step 0 below).
 		slot_stride := hidden + width
 		raw := mtp_host_f32(gpu.raw_input, (catchup_count+1)*slot_stride)
-		row_bytes := tensor.dtype_byte_size(.IQ4_NL, width)
 		for i in 0 ..< catchup_count {
 			base := (i+1)*slot_stride
 			copy(raw[base:][:hidden], catchup_h[i*hidden:][:hidden])
-			tok := int(catchup_tokens[i])
-			copy(mem.slice_to_bytes(raw[base+hidden:]), token_embd.data[tok*row_bytes:][:row_bytes])
+			if !mtp_stage_embedding(raw[base+hidden:][:width], token_embd, catchup_tokens[i]) {
+				vk.cmd_cancel(&cmd)
+				return {}, .Invalid_Argument
+			}
 		}
 		for i in 0 ..< catchup_count {
 			base := u32((i+1)*slot_stride)
@@ -803,7 +804,7 @@ qwen4_mtp_vk_run_step :: proc(
 				state, &cmd, state.pos+i,
 				mtp_whole(gpu.raw_input), base,
 				mtp_whole(gpu.raw_input), base+u32(hidden),
-				true,
+				token_embd.dtype == .IQ4_NL,
 			)
 		}
 	}
@@ -837,7 +838,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 
 	head_dim := dims.head_dim
-	row_bytes := u64(width/256) * 176
+	row_bytes := u64(tensor.dtype_byte_size(.Q5_K, width))
 	for head in 0 ..< dims.n_heads {
 		q_row := u64(head*2*head_dim)
 		mtp_gemv(
@@ -1191,7 +1192,6 @@ qwen4_mtp_vk_dims :: proc(cfg: ^Qwen4_Config) -> (dims: Qwen4_Mtp_Vk_Dims, err: 
 @(private)
 qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mtp_Vk_Dims) -> bool {
 	hidden := dims.hidden
-	q5 := tensor.DType.Q5_K
 	shapes_ok :=
 		block.nextn_eh_proj.rows == dims.width && block.nextn_eh_proj.cols == 2*dims.width &&
 		block.attn_q.rows == 2*dims.n_heads*dims.head_dim && block.attn_q.cols == dims.width &&
@@ -1214,18 +1214,26 @@ qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mt
 	if !shapes_ok {
 		return false
 	}
-	dtypes_ok :=
-		block.nextn_eh_proj.dtype == q5 && block.attn_q.dtype == q5 && block.attn_k.dtype == q5 &&
-		block.attn_v.dtype == q5 && block.attn_output.dtype == q5 &&
-		block.indexer_q_proj.dtype == .BF16 && block.indexer_k_proj.dtype == .BF16 &&
-		block.hc_attn_down_inject.dtype == q5 && block.hc_attn_up.dtype == q5 &&
-		block.hc_ffn_down_inject.dtype == q5 && block.hc_ffn_up.dtype == q5 &&
-		block.nextn_hc_head_down.dtype == q5 && block.nextn_hc_head_up.dtype == q5 &&
-		block.ffn_gate_shexp.dtype == q5 && block.ffn_up_shexp.dtype == q5 &&
-		block.ffn_down_shexp.dtype == q5 && block.ffn_gate_exps.dtype == q5 &&
-		block.ffn_up_exps.dtype == q5 && block.ffn_down_exps.dtype == q5 &&
+	for view in ([?]Tensor_View{
+		block.nextn_eh_proj, block.attn_q, block.attn_k, block.attn_v, block.attn_output,
+		block.hc_attn_down_inject, block.hc_attn_up, block.hc_ffn_down_inject, block.hc_ffn_up,
+		block.nextn_hc_head_down, block.nextn_hc_head_up, block.ffn_gate_shexp, block.ffn_up_shexp,
+		block.ffn_down_shexp, block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps,
+	}) {
+		if (view.dtype != .Q5_K && view.dtype != .Q4_K) || view.cols%quant.QK_K != 0 ||
+		   len(view.data) != view.rows*tensor_view_row_bytes(view) {
+			return false
+		}
+	}
+	for view, index in ([3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}) {
+		cols := dims.ff if index == 2 else dims.width
+		rows := dims.width if index == 2 else dims.ff
+		if view.cols != cols || view.rows != rows*dims.experts || expert_slice_count(view) != dims.experts {
+			return false
+		}
+	}
+	return block.indexer_q_proj.dtype == .BF16 && block.indexer_k_proj.dtype == .BF16 &&
 		block.ffn_gate_inp.dtype == .F32 && block.ffn_gate_inp_shexp.dtype == .F32
-	return dtypes_ok
 }
 
 @(private)
@@ -1410,6 +1418,41 @@ mtp_upload :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, bytes: []u8) {
 	}
 }
 
+@(private)
+mtp_expand_q4_k :: proc(dst, src: []u8) -> bool {
+	if len(src)%size_of(quant.Block_Q4_K) != 0 ||
+	   len(dst) != len(src)/size_of(quant.Block_Q4_K)*size_of(quant.Block_Q5_K) {
+		return false
+	}
+	blocks := mem.slice_data_cast([]quant.Block_Q5_K, dst)
+	for block, index in mem.slice_data_cast([]quant.Block_Q4_K, src) {
+		blocks[index] = {d = block.d, dmin = block.dmin, scales = block.scales, qs = block.qs}
+	}
+	return true
+}
+
+@(private)
+mtp_upload_projection :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, view: Tensor_View) {
+	if state.err != .None {
+		return
+	}
+	if view.dtype == .Q5_K {
+		mtp_upload(state, dst, view.data)
+		return
+	}
+	expanded, err := make([]u8, tensor.dtype_byte_size(.Q5_K, view.cols)*view.rows, state.allocator)
+	if err != nil {
+		state.err = .Out_Of_Memory
+		return
+	}
+	defer delete(expanded, state.allocator)
+	if !mtp_expand_q4_k(expanded, view.data) {
+		state.err = .Unsupported_Weights
+		return
+	}
+	mtp_upload(state, dst, expanded)
+}
+
 // mtp_upload_scaled uploads an F32 norm multiplied by `scale`. The product is
 // exact for 0.25 because it only changes the binary exponent.
 @(private)
@@ -1440,22 +1483,22 @@ qwen4_mtp_vk_upload :: proc(
 	b := &state.bufs
 	block := &state.block
 	mtp_alloc(state, &b.staging, QWEN4_MTP_VK_STAGING_CHUNK_BYTES, .Staging)
-	mtp_upload(state, &b.eh_proj, block.nextn_eh_proj.data)
-	mtp_upload(state, &b.attn_q, block.attn_q.data)
-	mtp_upload(state, &b.attn_k, block.attn_k.data)
-	mtp_upload(state, &b.attn_v, block.attn_v.data)
-	mtp_upload(state, &b.attn_out, block.attn_output.data)
+	mtp_upload_projection(state, &b.eh_proj, block.nextn_eh_proj)
+	mtp_upload_projection(state, &b.attn_q, block.attn_q)
+	mtp_upload_projection(state, &b.attn_k, block.attn_k)
+	mtp_upload_projection(state, &b.attn_v, block.attn_v)
+	mtp_upload_projection(state, &b.attn_out, block.attn_output)
 	mtp_upload(state, &b.idx_q, block.indexer_q_proj.data)
 	mtp_upload(state, &b.idx_k, block.indexer_k_proj.data)
-	mtp_upload(state, &b.hc_attn_down, block.hc_attn_down_inject.data)
-	mtp_upload(state, &b.hc_attn_up, block.hc_attn_up.data)
-	mtp_upload(state, &b.hc_ffn_down, block.hc_ffn_down_inject.data)
-	mtp_upload(state, &b.hc_ffn_up, block.hc_ffn_up.data)
-	mtp_upload(state, &b.hc_head_down, block.nextn_hc_head_down.data)
-	mtp_upload(state, &b.hc_head_up, block.nextn_hc_head_up.data)
-	mtp_upload(state, &b.sh_gate, block.ffn_gate_shexp.data)
-	mtp_upload(state, &b.sh_up, block.ffn_up_shexp.data)
-	mtp_upload(state, &b.sh_down, block.ffn_down_shexp.data)
+	mtp_upload_projection(state, &b.hc_attn_down, block.hc_attn_down_inject)
+	mtp_upload_projection(state, &b.hc_attn_up, block.hc_attn_up)
+	mtp_upload_projection(state, &b.hc_ffn_down, block.hc_ffn_down_inject)
+	mtp_upload_projection(state, &b.hc_ffn_up, block.hc_ffn_up)
+	mtp_upload_projection(state, &b.hc_head_down, block.nextn_hc_head_down)
+	mtp_upload_projection(state, &b.hc_head_up, block.nextn_hc_head_up)
+	mtp_upload_projection(state, &b.sh_gate, block.ffn_gate_shexp)
+	mtp_upload_projection(state, &b.sh_up, block.ffn_up_shexp)
+	mtp_upload_projection(state, &b.sh_down, block.ffn_down_shexp)
 	if options.shared_output != nil {
 		expected := u64(weights.output.rows) * u64(tensor.dtype_byte_size(.Q6_K, weights.output.cols))
 		if options.shared_output.size < expected {
@@ -2035,6 +2078,24 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	mtp_barrier(cmd)
 }
 
+@(private)
+mtp_stage_embedding :: proc(dst: []f32, view: Tensor_View, token: i32) -> bool {
+	if len(dst) != view.cols || token < 0 || int(token) >= view.rows ||
+	   (view.dtype != .IQ4_NL && view.dtype != .BF16) {
+		return false
+	}
+	stride := tensor_view_row_bytes(view)
+	if stride <= 0 || int(token) >= len(view.data)/stride {
+		return false
+	}
+	if view.dtype == .IQ4_NL {
+		copy(mem.slice_to_bytes(dst), view.data[int(token)*stride:][:stride])
+	} else {
+		cpu.embed_row(view.data, view.dtype, int(token), view.cols, dst)
+	}
+	return true
+}
+
 // qwen4_mtp_vk_prefill_kv_gpu populates MTP KV and indexer cells
 // `start_pos ..< start_pos + len(next_tokens)` directly from device-resident
 // trunk hidden rows `h_buf[h_row_base ..]` without running MoE or the LM head.
@@ -2050,20 +2111,20 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
 	}
-	if h_buf == nil || token_embd.dtype != .IQ4_NL || start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
+	if h_buf == nil || start_pos != state.pos || start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
 		return .Invalid_Argument
 	}
 	dims := state.dims
 	gpu := &state.gpu
-	row_bytes := tensor.dtype_byte_size(.IQ4_NL, dims.width)
 	embed_stride := dims.width
 	state.err = .None
 	for offset := 0; offset < len(next_tokens); offset += QWEN4_MTP_KV_BATCH_MAX {
 		chunk := min(QWEN4_MTP_KV_BATCH_MAX, len(next_tokens)-offset)
 		raw := mtp_host_f32(gpu.raw_input, chunk*embed_stride)
 		for i in 0 ..< chunk {
-			tok := int(next_tokens[offset+i])
-			copy(mem.slice_to_bytes(raw[i*embed_stride:]), token_embd.data[tok*row_bytes:][:row_bytes])
+			if !mtp_stage_embedding(raw[i*embed_stride:][:embed_stride], token_embd, next_tokens[offset+i]) {
+				return .Invalid_Argument
+			}
 		}
 		cmd, cmd_err := vk.cmd_begin(&state.ctx)
 		if cmd_err != .None {
@@ -2074,7 +2135,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 				state, &cmd, start_pos+offset+i,
 				mtp_whole(h_buf^), u32((h_row_base+offset+i)*dims.hidden),
 				mtp_whole(gpu.raw_input), u32(i*embed_stride),
-				true,
+				token_embd.dtype == .IQ4_NL,
 			)
 		}
 		if state.err != .None {
@@ -2103,12 +2164,11 @@ qwen4_mtp_vk_append_kv_host :: proc(
 		return .None
 	}
 	dims := state.dims
-	if len(h_rows) < len(next_tokens)*dims.hidden || token_embd.dtype != .IQ4_NL ||
+	if len(h_rows) < len(next_tokens)*dims.hidden || start_pos != state.pos ||
 	   start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
 		return .Invalid_Argument
 	}
 	gpu := &state.gpu
-	row_bytes := tensor.dtype_byte_size(.IQ4_NL, dims.width)
 	slot_stride := dims.hidden + dims.width
 	state.err = .None
 	for offset := 0; offset < len(next_tokens); offset += QWEN4_MTP_KV_BATCH_MAX {
@@ -2117,8 +2177,9 @@ qwen4_mtp_vk_append_kv_host :: proc(
 		for i in 0 ..< chunk {
 			base := i*slot_stride
 			copy(raw[base:][:dims.hidden], h_rows[(offset+i)*dims.hidden:][:dims.hidden])
-			tok := int(next_tokens[offset+i])
-			copy(mem.slice_to_bytes(raw[base+dims.hidden:]), token_embd.data[tok*row_bytes:][:row_bytes])
+			if !mtp_stage_embedding(raw[base+dims.hidden:][:dims.width], token_embd, next_tokens[offset+i]) {
+				return .Invalid_Argument
+			}
 		}
 		cmd, cmd_err := vk.cmd_begin(&state.ctx)
 		if cmd_err != .None {
@@ -2130,7 +2191,7 @@ qwen4_mtp_vk_append_kv_host :: proc(
 				state, &cmd, start_pos+offset+i,
 				mtp_whole(gpu.raw_input), base,
 				mtp_whole(gpu.raw_input), base+u32(dims.hidden),
-				true,
+				token_embd.dtype == .IQ4_NL,
 			)
 		}
 		if state.err != .None {

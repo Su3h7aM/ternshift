@@ -542,7 +542,7 @@ qwen4_vk_hybrid_test_init :: proc(
 	case .Vulkan, .Unsupported_Device:
 		fmt.printfln("skipping hybrid device test: %s (%v)", qwen4_vk_hybrid_error_string(err), executor.last_vk_error)
 		return false
-	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed, .Non_Finite_Logits, .Context_Exceeds_VRAM:
+	case .Invalid_Argument, .Unsupported_Weights, .Out_Of_Memory, .Residency_Init_Failed, .Non_Finite_Logits, .Context_Exceeds_VRAM, .Mtp_Prefill:
 		testing.expectf(t, false, "hybrid init: %s", qwen4_vk_hybrid_error_string(err))
 		return false
 	}

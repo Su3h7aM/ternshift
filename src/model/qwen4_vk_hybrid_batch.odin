@@ -3936,6 +3936,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	}
 	if start_pos == 0 {
 		state.ple.history = {-1, -1}
+		if executor.mtp_prefill != nil {
+			executor.mtp_prefill.pos = 0
+		}
 	}
 	if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, start_pos == 0); bind_err != .None {
 		return nil, bind_err
@@ -3953,9 +3956,12 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	}
 	if executor.mtp_prefill != nil && start_pos > 0 && len(tokens) > 0 {
 		hidden := weights.cfg.hc_count * weights.cfg.embedding_length
-		_ = qwen4_mtp_vk_append_kv_host(
+		if err := qwen4_mtp_vk_append_kv_host(
 			executor.mtp_prefill, state.res_hc[:hidden], tokens[:1], weights.token_embd, start_pos-1,
-		)
+		); err != .None {
+			executor.mtp_prefill.err = err
+			return nil, .Mtp_Prefill
+		}
 	}
 	for offset := 0; offset < len(tokens); {
 		batch := executor.batch
@@ -3996,10 +4002,13 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		if executor.mtp_prefill != nil {
 			pair_count := min(count, len(tokens)-offset-1)
 			if pair_count > 0 {
-				_ = qwen4_mtp_vk_prefill_kv_gpu(
+				if err := qwen4_mtp_vk_prefill_kv_gpu(
 					executor.mtp_prefill, &batch.res_b, 0,
 					tokens[offset+1:offset+1+pair_count], weights.token_embd, start_pos+offset,
-				)
+				); err != .None {
+					executor.mtp_prefill.err = err
+					return nil, .Mtp_Prefill
+				}
 			}
 		}
 		offset += count
