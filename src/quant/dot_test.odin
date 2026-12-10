@@ -193,3 +193,57 @@ test_iq4_dot_kernels :: proc(t: ^testing.T) {
 	dequantize_row_iq4_nl(iq4[:], dequantized[:])
 	expect_dot_close(t, vec_dot_iq4_nl_q8_0(iq4[:], q8_0[:]), dot_f32_scalar_raw(dequantized[:], x[:]))
 }
+
+@(test)
+test_iq_lowbit_dot_kernels :: proc(t: ^testing.T) {
+	fill_std :: proc(dst: []u8) {
+		dst[0] = 0x00
+		dst[1] = 0x38
+		for j in 2..<len(dst) {
+			dst[j] = u8((j*37 + 19) & 0xff)
+		}
+	}
+	x := make_dot_activations()
+	q8_k: [1]Block_Q8_K
+	quantize_row_q8_k(x[:], q8_k[:])
+
+	b2xxs: [1]Block_IQ2_XXS
+	fill_std((cast([^]u8)&b2xxs[0])[:size_of(Block_IQ2_XXS)])
+	expect_dot_close(t, vec_dot_iq2_xxs_q8_k(b2xxs[:], q8_k[:]), vec_dot_iq2_xxs_q8_k_ref(b2xxs[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq2_xxs_f32(b2xxs[:], x[:]), vec_dot_iq2_xxs_q8_k(b2xxs[:], q8_k[:]))
+
+	b2xs: [1]Block_IQ2_XS
+	fill_std((cast([^]u8)&b2xs[0])[:size_of(Block_IQ2_XS)])
+	expect_dot_close(t, vec_dot_iq2_xs_q8_k(b2xs[:], q8_k[:]), vec_dot_iq2_xs_q8_k_ref(b2xs[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq2_xs_f32(b2xs[:], x[:]), vec_dot_iq2_xs_q8_k(b2xs[:], q8_k[:]))
+
+	b2s: [1]Block_IQ2_S
+	fill_std((cast([^]u8)&b2s[0])[:size_of(Block_IQ2_S)])
+	expect_dot_close(t, vec_dot_iq2_s_q8_k(b2s[:], q8_k[:]), vec_dot_iq2_s_q8_k_ref(b2s[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq2_s_f32(b2s[:], x[:]), vec_dot_iq2_s_q8_k(b2s[:], q8_k[:]))
+
+	b3xxs: [1]Block_IQ3_XXS
+	fill_std((cast([^]u8)&b3xxs[0])[:size_of(Block_IQ3_XXS)])
+	expect_dot_close(t, vec_dot_iq3_xxs_q8_k(b3xxs[:], q8_k[:]), vec_dot_iq3_xxs_q8_k_ref(b3xxs[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq3_xxs_f32(b3xxs[:], x[:]), vec_dot_iq3_xxs_q8_k(b3xxs[:], q8_k[:]))
+
+	b3s: [1]Block_IQ3_S
+	fill_std((cast([^]u8)&b3s[0])[:size_of(Block_IQ3_S)])
+	expect_dot_close(t, vec_dot_iq3_s_q8_k(b3s[:], q8_k[:]), vec_dot_iq3_s_q8_k_ref(b3s[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq3_s_f32(b3s[:], x[:]), vec_dot_iq3_s_q8_k(b3s[:], q8_k[:]))
+
+	b1m: [1]Block_IQ1_M
+	for j in 0..<32 {
+		b1m[0].qs[j] = u8((j*37 + 13) & 0xff)
+	}
+	for j in 0..<16 {
+		b1m[0].qh[j] = u8((j*53 + 7) & 0xff)
+	}
+	sc := [4]u16{0x0123, 0x0456, 0x8789, 0x3abc}
+	for k in 0..<4 {
+		b1m[0].scales[2*k+0] = u8(sc[k] & 0xff)
+		b1m[0].scales[2*k+1] = u8(sc[k] >> 8)
+	}
+	expect_dot_close(t, vec_dot_iq1_m_q8_k(b1m[:], q8_k[:]), vec_dot_iq1_m_q8_k_ref(b1m[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq1_m_f32(b1m[:], x[:]), vec_dot_iq1_m_q8_k(b1m[:], q8_k[:]))
+}

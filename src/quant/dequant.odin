@@ -126,6 +126,162 @@ dequantize_iq4_xs :: proc(block: Block_IQ4_XS) -> [QK_K]f32 {
 	return dst
 }
 
+dequantize_iq2_xxs :: proc(block: Block_IQ2_XXS) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for ib32 in 0..<QK_K/32 {
+		aux0 := u32(block.qs[4*ib32+0]) | (u32(block.qs[4*ib32+1]) << 16)
+		aux1 := u32(block.qs[4*ib32+2]) | (u32(block.qs[4*ib32+3]) << 16)
+		db := d*(0.5 + f32(aux1>>28))*0.25
+		for l in 0..<4 {
+			grid := IQ2XXS_GRID[(aux0>>u32(8*l))&0xff]
+			signs := KSIGNS_IQ2XS[(aux1>>u32(7*l))&127]
+			ybase := ib32*32 + l*8
+			for j in 0..<8 {
+				g := f32(u8((grid>>u64(8*j))&0xff))
+				dst[ybase+j] = db*g*(signs&KMASK_IQ2XS[j] != 0 ? -1.0 : 1.0)
+			}
+		}
+	}
+	return dst
+}
+
+dequantize_iq2_xs :: proc(block: Block_IQ2_XS) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for ib32 in 0..<QK_K/32 {
+		db := [2]f32{
+			d*(0.5 + f32(block.scales[ib32]&0x0f))*0.25,
+			d*(0.5 + f32(block.scales[ib32]>>4))*0.25,
+		}
+		for l in 0..<4 {
+			q := block.qs[4*ib32+l]
+			grid := IQ2XS_GRID[q&511]
+			signs := KSIGNS_IQ2XS[q>>9]
+			dl := db[l/2]
+			ybase := ib32*32 + l*8
+			for j in 0..<8 {
+				g := f32(u8((grid>>u64(8*j))&0xff))
+				dst[ybase+j] = dl*g*(signs&KMASK_IQ2XS[j] != 0 ? -1.0 : 1.0)
+			}
+		}
+	}
+	return dst
+}
+
+dequantize_iq2_s :: proc(block: Block_IQ2_S) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for ib32 in 0..<QK_K/32 {
+		db := [2]f32{
+			d*(0.5 + f32(block.scales[ib32]&0x0f))*0.25,
+			d*(0.5 + f32(block.scales[ib32]>>4))*0.25,
+		}
+		qh := u32(block.qh[ib32])
+		for l in 0..<4 {
+			dl := db[l/2]
+			gidx := u32(block.qs[4*ib32+l]) | ((qh << u32(8-2*l)) & 0x300)
+			grid := IQ2S_GRID[gidx]
+			signs := block.qs[QK_K/8+4*ib32+l]
+			ybase := ib32*32 + l*8
+			for j in 0..<8 {
+				g := f32(u8((grid>>u64(8*j))&0xff))
+				dst[ybase+j] = dl*g*(signs&KMASK_IQ2XS[j] != 0 ? -1.0 : 1.0)
+			}
+		}
+	}
+	return dst
+}
+
+dequantize_iq3_xxs :: proc(block: Block_IQ3_XXS) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for ib32 in 0..<QK_K/32 {
+		sbase := QK_K/4 + 4*ib32
+		aux32 := u32(block.qs[sbase+0]) |
+			(u32(block.qs[sbase+1]) << 8) |
+			(u32(block.qs[sbase+2]) << 16) |
+			(u32(block.qs[sbase+3]) << 24)
+		db := d*(0.5 + f32(aux32>>28))*0.5
+		for l in 0..<4 {
+			signs := KSIGNS_IQ2XS[(aux32>>u32(7*l))&127]
+			grid1 := IQ3XXS_GRID[block.qs[8*ib32+2*l+0]]
+			grid2 := IQ3XXS_GRID[block.qs[8*ib32+2*l+1]]
+			ybase := ib32*32 + l*8
+			for j in 0..<4 {
+				g1 := f32(u8((grid1>>u32(8*j))&0xff))
+				g2 := f32(u8((grid2>>u32(8*j))&0xff))
+				dst[ybase+j+0] = db*g1*(signs&KMASK_IQ2XS[j+0] != 0 ? -1.0 : 1.0)
+				dst[ybase+j+4] = db*g2*(signs&KMASK_IQ2XS[j+4] != 0 ? -1.0 : 1.0)
+			}
+		}
+	}
+	return dst
+}
+
+dequantize_iq3_s :: proc(block: Block_IQ3_S) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for ib32 in 0..<QK_K/32 {
+		sc_byte := block.scales[ib32/2]
+		sc := (sc_byte & 0x0f) if ib32%2 == 0 else (sc_byte >> 4)
+		db := d*f32(1 + 2*int(sc))
+		qh := u32(block.qh[ib32])
+		for l in 0..<4 {
+			g1 := IQ3S_GRID[u32(block.qs[8*ib32+2*l+0]) | ((qh << u32(8-2*l)) & 256)]
+			g2 := IQ3S_GRID[u32(block.qs[8*ib32+2*l+1]) | ((qh << u32(7-2*l)) & 256)]
+			signs := block.signs[4*ib32+l]
+			ybase := ib32*32 + l*8
+			for j in 0..<4 {
+				v1 := f32(u8((g1>>u32(8*j))&0xff))
+				v2 := f32(u8((g2>>u32(8*j))&0xff))
+				dst[ybase+j+0] = db*v1*(signs&KMASK_IQ2XS[j+0] != 0 ? -1.0 : 1.0)
+				dst[ybase+j+4] = db*v2*(signs&KMASK_IQ2XS[j+4] != 0 ? -1.0 : 1.0)
+			}
+		}
+	}
+	return dst
+}
+
+dequantize_iq1_m :: proc(block: Block_IQ1_M) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	sc: [4]u16
+	for k in 0..<4 {
+		sc[k] = u16(block.scales[2*k+0]) | (u16(block.scales[2*k+1]) << 8)
+	}
+	d_u16 := (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)
+	d := f16_to_f32(d_u16)
+	for ib in 0..<QK_K/32 {
+		sc_w := sc[ib/2]
+		dl1 := d*f32(2*int((sc_w>>u16(6*(ib%2)+0))&0x7) + 1)
+		dl2 := d*f32(2*int((sc_w>>u16(6*(ib%2)+3))&0x7) + 1)
+		qh0 := block.qh[2*ib+0]
+		qh1 := block.qh[2*ib+1]
+		idx := [4]u32{
+			u32(block.qs[4*ib+0]) | ((u32(qh0) << 8) & 0x700),
+			u32(block.qs[4*ib+1]) | ((u32(qh0) << 4) & 0x700),
+			u32(block.qs[4*ib+2]) | ((u32(qh1) << 8) & 0x700),
+			u32(block.qs[4*ib+3]) | ((u32(qh1) << 4) & 0x700),
+		}
+		delta := [4]f32{
+			qh0&0x08 != 0 ? -IQ1M_DELTA : IQ1M_DELTA,
+			qh0&0x80 != 0 ? -IQ1M_DELTA : IQ1M_DELTA,
+			qh1&0x08 != 0 ? -IQ1M_DELTA : IQ1M_DELTA,
+			qh1&0x80 != 0 ? -IQ1M_DELTA : IQ1M_DELTA,
+		}
+		for l in 0..<4 {
+			dl := dl1 if l < 2 else dl2
+			grid := IQ1S_GRID[idx[l]]
+			ybase := ib*32 + l*8
+			for j in 0..<8 {
+				g := i8(u8((grid>>u64(8*j))&0xff))
+				dst[ybase+j] = dl*(f32(g) + delta[l])
+			}
+		}
+	}
+	return dst
+}
+
 dequantize_row_f32 :: proc(src, dst: []f32) {
 	assert(len(src) == len(dst))
 	copy(dst, src)
@@ -197,6 +353,54 @@ dequantize_row_iq4_xs :: proc(src: []Block_IQ4_XS, dst: []f32) {
 	assert(len(dst) == len(src)*QK_K)
 	for block, i in src {
 		values := dequantize_iq4_xs(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq2_xxs :: proc(src: []Block_IQ2_XXS, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq2_xxs(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq2_xs :: proc(src: []Block_IQ2_XS, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq2_xs(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq2_s :: proc(src: []Block_IQ2_S, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq2_s(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq3_xxs :: proc(src: []Block_IQ3_XXS, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq3_xxs(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq3_s :: proc(src: []Block_IQ3_S, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq3_s(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq1_m :: proc(src: []Block_IQ1_M, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq1_m(block)
 		copy(dst[i*QK_K:], values[:])
 	}
 }

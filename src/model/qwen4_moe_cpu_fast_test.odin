@@ -81,6 +81,37 @@ moe_cpu_fixture_blocks :: proc(data: []u8, dtype: tensor.DType, salt: int) {
 				block.qs[j] = u8((index*73+j*41+salt*19)%256)
 			}
 		}
+	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+		block_bytes := tensor.dtype_block_bytes(dtype)
+		n_blocks := len(data) / block_bytes
+		for bi in 0..<n_blocks {
+			base := bi * block_bytes
+			if dtype == .IQ1_M {
+				for j in 0..<32 {
+					data[base+j] = u8((bi*31 + j*37 + salt*13) & 0xff)
+				}
+				for j in 0..<16 {
+					data[base+32+j] = u8((bi*19 + j*53 + salt*7) & 0xff)
+				}
+				sc := [4]u16{
+					u16((bi*17 + salt*11 + 0x0123) & 0x0fff),
+					u16((bi*23 + salt*13 + 0x0456) & 0x0fff),
+					u16(0x8000 | ((bi*29 + salt*17 + 0x0789) & 0x0fff)),
+					u16(0x1000 | ((bi*31 + salt*19 + 0x0abc) & 0x0fff)),
+				}
+				for k in 0..<4 {
+					data[base+48+2*k+0] = u8(sc[k] & 0xff)
+					data[base+48+2*k+1] = u8(sc[k] >> 8)
+				}
+			} else {
+				d := quant.f32_to_f16(0.0005 + 0.0001*f32((bi+salt)%5))
+				data[base+0] = u8(d & 0xff)
+				data[base+1] = u8(d >> 8)
+				for j in 2..<block_bytes {
+					data[base+j] = u8((bi*41 + j*37 + salt*19) & 0xff)
+				}
+			}
+		}
 	case .F32, .F16, .BF16, .Q8_0, .Q6_K, .Q8_K, .IQ4_NL, .I32, .U32:
 		panic("test fixture does not build this expert dtype")
 	}
@@ -155,6 +186,18 @@ moe_cpu_fixture_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 		return .IQ4_XS
 	case .IQ4_NL:
 		return .IQ4_NL
+	case .IQ2_XXS:
+		return .IQ2_XXS
+	case .IQ2_XS:
+		return .IQ2_XS
+	case .IQ2_S:
+		return .IQ2_S
+	case .IQ3_XXS:
+		return .IQ3_XXS
+	case .IQ3_S:
+		return .IQ3_S
+	case .IQ1_M:
+		return .IQ1_M
 	case .I32, .U32:
 		return .I32
 	}
@@ -458,6 +501,17 @@ qwen4_moe_cpu_buckets_match_reference :: proc(t: ^testing.T) {
 	experts :: 8
 	top_k :: 4
 	for dtype in ([]tensor.DType{.Q4_K, .IQ4_XS, .Q5_K}) {
+		qwen4_moe_cpu_check_buckets(t, dtype, dim, ff, experts, top_k)
+	}
+}
+
+@(test)
+qwen4_moe_cpu_iq_lowbit_buckets_match_reference :: proc(t: ^testing.T) {
+	dim :: 512
+	ff :: 256
+	experts :: 4
+	top_k :: 2
+	for dtype in ([]tensor.DType{.IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M}) {
 		qwen4_moe_cpu_check_buckets(t, dtype, dim, ff, experts, top_k)
 	}
 }

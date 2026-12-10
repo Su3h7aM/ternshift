@@ -173,6 +173,59 @@ make_iq4_nl_weight :: proc(rows, cols: int) -> ([]u8, []f32) {
 }
 
 @(private)
+make_iq_bytes_weight :: proc(dtype: tensor.DType, rows, cols: int) -> ([]u8, []f32) {
+	row_bytes := tensor.dtype_byte_size(dtype, cols)
+	block_bytes := tensor.dtype_block_bytes(dtype)
+	n_blocks := (rows*cols)/quant.QK_K
+	bytes := make([]u8, rows*row_bytes)
+	for bi in 0..<n_blocks {
+		base := bi*block_bytes
+		if dtype == .IQ1_M {
+			for j in 0..<32 {
+				bytes[base+j] = u8((bi*31+j*37+13)%256)
+			}
+			for j in 0..<16 {
+				bytes[base+32+j] = u8((bi*19+j*53+7)%256)
+			}
+			// Pack f16 scale d = 0.03125 (0x2800) into the top nibbles of the 4 u16 words.
+			sc := [4]u16{
+				u16((bi*17+0x0123)&0x0fff),
+				u16((bi*23+0x0456)&0x0fff),
+				u16(0x8000 | ((bi*29+0x0789)&0x0fff)),
+				u16(0x2000 | ((bi*31+0x0abc)&0x0fff)),
+			}
+			for k in 0..<4 {
+				bytes[base+48+2*k+0] = u8(sc[k] & 0xff)
+				bytes[base+48+2*k+1] = u8(sc[k] >> 8)
+			}
+		} else {
+			d := quant.f32_to_f16(0.02 + 0.005*f32(bi%5))
+			bytes[base+0] = u8(d & 0xff)
+			bytes[base+1] = u8(d >> 8)
+			for j in 2..<block_bytes {
+				bytes[base+j] = u8((bi*41+j*37+19)%256)
+			}
+		}
+	}
+	reference := make([]f32, rows*cols)
+	#partial switch dtype {
+	case .IQ2_XXS:
+		quant.dequantize_row_iq2_xxs(slice.reinterpret([]quant.Block_IQ2_XXS, bytes), reference)
+	case .IQ2_XS:
+		quant.dequantize_row_iq2_xs(slice.reinterpret([]quant.Block_IQ2_XS, bytes), reference)
+	case .IQ2_S:
+		quant.dequantize_row_iq2_s(slice.reinterpret([]quant.Block_IQ2_S, bytes), reference)
+	case .IQ3_XXS:
+		quant.dequantize_row_iq3_xxs(slice.reinterpret([]quant.Block_IQ3_XXS, bytes), reference)
+	case .IQ3_S:
+		quant.dequantize_row_iq3_s(slice.reinterpret([]quant.Block_IQ3_S, bytes), reference)
+	case .IQ1_M:
+		quant.dequantize_row_iq1_m(slice.reinterpret([]quant.Block_IQ1_M, bytes), reference)
+	}
+	return bytes, reference
+}
+
+@(private)
 make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, []f32) {
 	bytes: []u8
 	reference: []f32
@@ -195,6 +248,8 @@ make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, [
 		bytes, reference = make_iq4_xs_weight(rows, cols)
 	case .IQ4_NL:
 		bytes, reference = make_iq4_nl_weight(rows, cols)
+	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+		bytes, reference = make_iq_bytes_weight(dtype, rows, cols)
 	case .Q8_K, .I32, .U32:
 		panic("no test weight builder for this dtype")
 	}

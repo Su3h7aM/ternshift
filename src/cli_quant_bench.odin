@@ -309,7 +309,7 @@ quant_bench_fill_weights :: proc(dtype: tensor.DType, rows, cols: int, allocator
 		for &value, i in values {
 			value = 0.05 + f32(i%13)*0.001953125
 		}
-	case .F16, .Q8_K, .IQ4_NL, .I32, .U32:
+	case .F16, .Q8_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
 		panic("quant-bench: no weight builder for this dtype")
 	}
 	return data

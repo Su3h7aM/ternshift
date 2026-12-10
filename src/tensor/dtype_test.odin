@@ -17,6 +17,12 @@ dtype_block_layouts_match_ggml_sizes :: proc(t: ^testing.T) {
 	testing.expect_value(t, dtype_block_bytes(.Q8_K), 292)
 	testing.expect_value(t, dtype_block_bytes(.IQ4_XS), 136)
 	testing.expect_value(t, dtype_block_bytes(.IQ4_NL), 18)
+	testing.expect_value(t, dtype_block_bytes(.IQ2_XXS), 66)
+	testing.expect_value(t, dtype_block_bytes(.IQ2_XS), 74)
+	testing.expect_value(t, dtype_block_bytes(.IQ2_S), 82)
+	testing.expect_value(t, dtype_block_bytes(.IQ3_XXS), 98)
+	testing.expect_value(t, dtype_block_bytes(.IQ3_S), 110)
+	testing.expect_value(t, dtype_block_bytes(.IQ1_M), 56)
 }
 
 @(test)

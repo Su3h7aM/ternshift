@@ -141,7 +141,7 @@ kv_cache_store :: proc(cache: ^KV_Cache, pos: int, k, v: []f32) {
 			k_dst[base+i] = quant.f32_to_f16(k[i])
 			v_dst[base+i] = quant.f32_to_f16(v[i])
 		}
-	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
 		panic("cpu: unsupported KV cache dtype")
 	}
 }
@@ -375,7 +375,7 @@ attention_step_body :: proc(start, end, _: int, user_data: rawptr) {
 			start,
 			end,
 		)
-	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
 		panic("cpu: unsupported KV cache dtype")
 	}
 }
@@ -478,7 +478,7 @@ attention_prefill_body :: proc(start, end, _: int, user_data: rawptr) {
 			start,
 			end,
 		)
-	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
 		panic("cpu: unsupported KV cache dtype")
 	}
 }

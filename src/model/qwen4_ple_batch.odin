@@ -148,10 +148,12 @@ qwen4_ple_batch_fetch :: proc(
 	   len(scratch.miss_rows) < len(tokens) {
 		return 0, 0, 0, false
 	}
-	if cache.table.file == nil || cache.table.info == nil || cache.table.dtype != tensor.DType.IQ4_NL ||
-	   ple_dim <= 0 || ple_dim % QWEN4_PLE_ROW_BLOCK != 0 ||
+	table_dtype := cache.table.dtype
+	dtype_supported := table_dtype == .IQ4_NL || table_dtype == .Q8_0
+	if cache.table.file == nil || cache.table.info == nil || !dtype_supported ||
+	   ple_dim <= 0 || ple_dim % tensor.dtype_block_elements(table_dtype) != 0 ||
 	   cache.table.row_bytes <= 0 || cache.row_bytes != cache.table.row_bytes ||
-	   cache.table.row_bytes != tensor.dtype_byte_size(cache.table.dtype, ple_dim) ||
+	   cache.table.row_bytes != tensor.dtype_byte_size(table_dtype, ple_dim) ||
 	   len(cache.slots) == 0 || len(cache.buckets) == 0 {
 		return 0, 0, 0, false
 	}
@@ -196,7 +198,7 @@ qwen4_ple_batch_fetch :: proc(
 			if index+1 < unique_rows {
 				group_end = scratch.group_starts[index+1]
 			}
-			qwen4_ple_batch_write_row(pairs[scratch.group_starts[index]:group_end], data, out_embeddings, ple_dim)
+			qwen4_ple_batch_write_row(pairs[scratch.group_starts[index]:group_end], data, table_dtype, out_embeddings, ple_dim)
 			if resident {
 				cache_hits += 1
 			} else {
@@ -238,13 +240,14 @@ qwen4_ple_batch_cache_resident :: proc(cache: ^PLE_Cold_Cache, row: int) -> bool
 qwen4_ple_batch_write_row :: proc(
 	pairs: []Qwen4_Ple_Batch_Pair,
 	row_data: []u8,
+	dtype: tensor.DType,
 	out_embeddings: []f32,
 	ple_dim: int,
 ) {
 	first := pairs[0].token_idx * ple_dim
 	embedding := out_embeddings[first:first + ple_dim]
 	row := [1]u32{0}
-	cpu.qwen4_ple_embed_rows_iq4_nl(embedding, row_data, row[:], 1, ple_dim)
+	cpu.qwen4_ple_embed_rows(embedding, row_data, dtype, row[:], 1, ple_dim)
 	for pair in pairs[1:] {
 		base := pair.token_idx * ple_dim
 		copy(out_embeddings[base:base + ple_dim], embedding)

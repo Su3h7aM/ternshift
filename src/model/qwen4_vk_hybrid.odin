@@ -99,7 +99,7 @@ import vk "../vk"
 
 // QWEN4_VK_HYBRID_GEMV_COUNT is the number of quantized weight formats the
 // executor dispatches.
-QWEN4_VK_HYBRID_GEMV_COUNT :: 7
+QWEN4_VK_HYBRID_GEMV_COUNT :: 13
 
 // QWEN4_VK_HYBRID_DENSE_COUNT is the number of always-resident MoE tensors per
 // block: shared gate, shared up, shared down and the shared gate dot, plus the
@@ -312,6 +312,12 @@ Qwen4_Vk_Hybrid_Gemv :: enum u8 {
 	Q5_K,
 	Q6_K,
 	IQ4_XS,
+	IQ2_XXS,
+	IQ2_XS,
+	IQ2_S,
+	IQ3_XXS,
+	IQ3_S,
+	IQ1_M,
 }
 
 // Qwen4_Vk_Hybrid_Dense names the always-resident tensors of a block in the
@@ -3520,6 +3526,39 @@ qwen4_vk_hybrid_router_kernel :: proc(mode: Qwen4_Router_Mode) -> Qwen4_Vk_Hybri
 }
 
 @(private)
+qwen4_vk_hybrid_model_uses_kernel :: proc(weights: ^Qwen4_Weights, kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
+	if weights == nil {
+		return false
+	}
+	check_view :: proc(view: Tensor_View, want: Qwen4_Vk_Hybrid_Gemv) -> bool {
+		if view.info == nil {
+			return false
+		}
+		k, ok := qwen4_vk_hybrid_dtype_kernel(view.dtype)
+		return ok && k == want
+	}
+	if check_view(weights.output, kernel) || check_view(weights.output_hc_down, kernel) || check_view(weights.output_hc_up, kernel) {
+		return true
+	}
+	for &block in weights.blocks {
+		views := [?]Tensor_View{
+			block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps,
+			block.ffn_gate_shexp, block.ffn_up_shexp, block.ffn_down_shexp,
+			block.hc_attn_down_inject, block.hc_attn_up, block.hc_ffn_down_inject, block.hc_ffn_up,
+			block.attn_qkv_gate, block.ssm_beta_alpha, block.ssm_out,
+			block.attn_q, block.attn_k, block.attn_v, block.attn_output,
+			block.indexer_q_proj, block.indexer_k_proj, block.ple_key, block.ple_value,
+		}
+		for view in views {
+			if check_view(view, kernel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private)
 qwen4_vk_hybrid_load_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 ) -> Qwen4_Vk_Hybrid_Error {
@@ -3531,8 +3570,18 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		"gemv_q5_k.spv",
 		"gemv_q6_k.spv",
 		"gemv_iq4_xs.spv",
+		"gemv_iq2_xxs.spv",
+		"gemv_iq2_xs.spv",
+		"gemv_iq2_s.spv",
+		"gemv_iq3_xxs.spv",
+		"gemv_iq3_s.spv",
+		"gemv_iq1_m.spv",
 	}
 	for name, index in shader_names {
+		kernel := Qwen4_Vk_Hybrid_Gemv(index)
+		if index >= int(Qwen4_Vk_Hybrid_Gemv.IQ2_XXS) && !qwen4_vk_hybrid_model_uses_kernel(executor.weights, kernel) {
+			continue
+		}
 		if err := qwen4_vk_hybrid_create_pipeline(
 			executor,
 			&executor.pipelines.gemv[index],
@@ -6274,7 +6323,7 @@ qwen4_vk_hybrid_compute_ple_emb :: proc(
 		if !ok {
 			return .Unsupported_Weights
 		}
-		cpu.qwen4_ple_embed_rows_iq4_nl(s.ple_emb[head*dim:(head+1)*dim], data, dummy[:], 1, dim)
+		cpu.qwen4_ple_embed_rows(s.ple_emb[head*dim:(head+1)*dim], data, ple.cache.table.dtype, dummy[:], 1, dim)
 	}
 	mem.copy(executor.trunk_buffers.ple_emb_buf.mapped, raw_data(s.ple_emb[:heads*dim]), heads*dim*size_of(f32))
 	return .None
@@ -6338,6 +6387,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 qwen4_vk_hybrid_gemv_read_bytes :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, rows, cols, matrices, inputs: int) -> u64 {
 	dtypes := [Qwen4_Vk_Hybrid_Gemv]tensor.DType {
 		.F32 = .F32, .BF16 = .BF16, .Q8_0 = .Q8_0, .Q4_K = .Q4_K, .Q5_K = .Q5_K, .Q6_K = .Q6_K, .IQ4_XS = .IQ4_XS,
+		.IQ2_XXS = .IQ2_XXS, .IQ2_XS = .IQ2_XS, .IQ2_S = .IQ2_S, .IQ3_XXS = .IQ3_XXS, .IQ3_S = .IQ3_S, .IQ1_M = .IQ1_M,
 	}
 	return u64(tensor.dtype_byte_size(dtypes[kernel], cols))*u64(rows)*u64(matrices) +
 		u64(cols)*u64(inputs)*size_of(f32)
@@ -6368,7 +6418,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 		unit_width = 8
 	case .Q8_0:
 		unit_width = 32
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS:
+	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 		// These kernels address a superblock through `k >> 8`, so the activation
 		// width must be a whole number of 256-element blocks.
 		unit_width = 256
@@ -6598,6 +6648,18 @@ qwen4_vk_hybrid_dtype_kernel :: proc(dtype: tensor.DType) -> (kernel: Qwen4_Vk_H
 		return .Q6_K, true
 	case .IQ4_XS:
 		return .IQ4_XS, true
+	case .IQ2_XXS:
+		return .IQ2_XXS, true
+	case .IQ2_XS:
+		return .IQ2_XS, true
+	case .IQ2_S:
+		return .IQ2_S, true
+	case .IQ3_XXS:
+		return .IQ3_XXS, true
+	case .IQ3_S:
+		return .IQ3_S, true
+	case .IQ1_M:
+		return .IQ1_M, true
 	case .F16, .IQ4_NL, .Q8_K, .I32, .U32:
 		return .F32, false
 	}

@@ -14,6 +14,12 @@ DType :: enum u8 {
 	Q8_K,
 	IQ4_XS,
 	IQ4_NL,
+	IQ2_XXS,
+	IQ2_XS,
+	IQ2_S,
+	IQ3_XXS,
+	IQ3_S,
+	IQ1_M,
 	I32,
 	U32,
 }
@@ -46,10 +52,16 @@ DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 	.Q5_K   = {elements = 256, bytes = 176},
 	.Q6_K   = {elements = 256, bytes = 210},
 	.Q8_K   = {elements = 256, bytes = 292},
-	.IQ4_XS = {elements = 256, bytes = 136},
-	.IQ4_NL = {elements = 32, bytes = 18},
-	.I32    = {elements = 1, bytes = 4},
-	.U32    = {elements = 1, bytes = 4},
+	.IQ4_XS  = {elements = 256, bytes = 136},
+	.IQ4_NL  = {elements = 32, bytes = 18},
+	.IQ2_XXS = {elements = 256, bytes = 66},
+	.IQ2_XS  = {elements = 256, bytes = 74},
+	.IQ2_S   = {elements = 256, bytes = 82},
+	.IQ3_XXS = {elements = 256, bytes = 98},
+	.IQ3_S   = {elements = 256, bytes = 110},
+	.IQ1_M   = {elements = 256, bytes = 56},
+	.I32     = {elements = 1, bytes = 4},
+	.U32     = {elements = 1, bytes = 4},
 }
 
 #assert(DTYPE_BLOCK_LAYOUTS[.Q8_0].elements == quant.QK8_0 && DTYPE_BLOCK_LAYOUTS[.Q8_0].bytes == size_of(quant.Block_Q8_0))
@@ -59,6 +71,12 @@ DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 #assert(DTYPE_BLOCK_LAYOUTS[.Q8_K].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.Q8_K].bytes == size_of(quant.Block_Q8_K))
 #assert(DTYPE_BLOCK_LAYOUTS[.IQ4_XS].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ4_XS].bytes == size_of(quant.Block_IQ4_XS))
 #assert(DTYPE_BLOCK_LAYOUTS[.IQ4_NL].elements == quant.QK4_NL && DTYPE_BLOCK_LAYOUTS[.IQ4_NL].bytes == size_of(quant.Block_IQ4_NL))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ2_XXS].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ2_XXS].bytes == size_of(quant.Block_IQ2_XXS))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ2_XS].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ2_XS].bytes == size_of(quant.Block_IQ2_XS))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ2_S].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ2_S].bytes == size_of(quant.Block_IQ2_S))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ3_XXS].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ3_XXS].bytes == size_of(quant.Block_IQ3_XXS))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ3_S].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ3_S].bytes == size_of(quant.Block_IQ3_S))
+#assert(DTYPE_BLOCK_LAYOUTS[.IQ1_M].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ1_M].bytes == size_of(quant.Block_IQ1_M))
 
 @(rodata)
 DTYPE_BLOCKS := DTYPE_BLOCK_LAYOUTS
@@ -86,6 +104,18 @@ dtype_name :: proc(dtype: DType) -> string {
 		return "IQ4_XS"
 	case .IQ4_NL:
 		return "IQ4_NL"
+	case .IQ2_XXS:
+		return "IQ2_XXS"
+	case .IQ2_XS:
+		return "IQ2_XS"
+	case .IQ2_S:
+		return "IQ2_S"
+	case .IQ3_XXS:
+		return "IQ3_XXS"
+	case .IQ3_S:
+		return "IQ3_S"
+	case .IQ1_M:
+		return "IQ1_M"
 	case .I32:
 		return "I32"
 	case .U32:

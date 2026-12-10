@@ -297,10 +297,19 @@ QWEN4_EMBED_DTYPES := [7]tensor.DType{.IQ4_NL, .Q4_K, .Q5_K, .Q6_K, .Q8_0, .F16,
 QWEN4_PROJECTION_DTYPES := [8]tensor.DType{.Q8_0, .Q5_K, .Q6_K, .Q4_K, .IQ4_XS, .BF16, .F16, .F32}
 
 @(rodata)
-QWEN4_EXPERT_GATE_DTYPES := [4]tensor.DType{.IQ4_XS, .Q4_K, .Q5_K, .Q6_K}
+QWEN4_PLE_TABLE_DTYPES := [2]tensor.DType{.IQ4_NL, .Q8_0}
 
 @(rodata)
-QWEN4_EXPERT_DOWN_DTYPES := [4]tensor.DType{.Q5_K, .Q6_K, .Q4_K, .IQ4_XS}
+QWEN4_EXPERT_GATE_DTYPES := [10]tensor.DType{
+	.IQ4_XS, .Q4_K, .Q5_K, .Q6_K,
+	.IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+}
+
+@(rodata)
+QWEN4_EXPERT_DOWN_DTYPES := [10]tensor.DType{
+	.Q5_K, .Q6_K, .Q4_K, .IQ4_XS,
+	.IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+}
 
 // qwen4_config_from_file parses every geometry key of a Qwen4 GGUF.
 //
@@ -690,13 +699,14 @@ qwen4_weights_load :: proc(
 		QWEN4_PLE_TABLE_NAME,
 		cfg.ple.embedding_length,
 		0,
-		tensor.DType.IQ4_NL,
+		QWEN4_PLE_TABLE_DTYPES[:],
 		&loaded,
 	)
 	if ple_err != .None {
 		return {}, ple_err
 	}
-	if ple_table.row_bytes != QWEN4_PLE_ROW_BYTES || ple_table.cols != cfg.ple.embedding_length {
+	if ple_table.cols != cfg.ple.embedding_length ||
+	   ple_table.row_bytes != tensor.dtype_byte_size(ple_table.dtype, cfg.ple.embedding_length) {
 		return {}, .Invalid_Cold_Tensor
 	}
 	built.ple_table = ple_table
@@ -988,7 +998,7 @@ qwen4_cold_ref :: proc(
 	file: ^gguf.File,
 	name: string,
 	cols, rows: int,
-	dtype_want: tensor.DType,
+	dtypes: []tensor.DType,
 	loaded: ^int,
 ) -> (Cold_Tensor_Ref, Qwen4_Error) {
 	info, found := gguf.find_tensor(file, name)
@@ -996,7 +1006,17 @@ qwen4_cold_ref :: proc(
 		return {}, .Missing_Tensor
 	}
 	dtype, supported := dtype_from_ggml(info.type)
-	if !supported || dtype != dtype_want {
+	if !supported {
+		return {}, .Invalid_Tensor_Type
+	}
+	allowed := false
+	for candidate in dtypes {
+		if dtype == candidate {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
 		return {}, .Invalid_Tensor_Type
 	}
 	dims := gguf.tensor_dims(info)

@@ -161,6 +161,18 @@ qwen4_vk_hybrid_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 		return .Q8_K
 	case .IQ4_XS:
 		return .IQ4_XS
+	case .IQ2_XXS:
+		return .IQ2_XXS
+	case .IQ2_XS:
+		return .IQ2_XS
+	case .IQ2_S:
+		return .IQ2_S
+	case .IQ3_XXS:
+		return .IQ3_XXS
+	case .IQ3_S:
+		return .IQ3_S
+	case .IQ1_M:
+		return .IQ1_M
 	case .IQ4_NL:
 		return .IQ4_NL
 	case .I32:
@@ -211,7 +223,7 @@ qwen4_vk_hybrid_encode_row :: proc(dst: []u8, dtype: tensor.DType, values: []f32
 				block.qs[index] = i8(q)
 			}
 		}
-	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
 		panic("test fixture does not encode this dtype")
 	}
 }
@@ -634,7 +646,7 @@ qwen4_vk_hybrid_dequant_row :: proc(dst: []f32, dtype: tensor.DType, data: []u8)
 			values := quant.dequantize_q8_0(block)
 			copy(dst[index*quant.QK8_0:], values[:])
 		}
-	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .I32, .U32:
+	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
 		panic("test reference does not decode this dtype")
 	}
 }

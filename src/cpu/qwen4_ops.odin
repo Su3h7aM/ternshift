@@ -2,7 +2,6 @@ package cpu
 
 import "core:math"
 import "core:slice"
-import "../quant"
 import "../tensor"
 
 // Qwen4exp constants from the observed checkpoint configuration.
@@ -772,20 +771,32 @@ qwen4_ple_hash_token :: proc(
 
 // Gathers IQ4_NL PLE rows into head-major [head, embedding_dim] scratch.
 // The row dequantizer borrows the GGUF payload and allocates nothing.
+// Dequantizes `len(row_indices)` PLE rows from `table_bytes` encoded as `dtype`
+// into `dst` (row-major `[len(row_indices), embedding_dim]`).
+qwen4_ple_embed_rows :: proc(
+	dst: []f32,
+	table_bytes: []u8,
+	dtype: tensor.DType,
+	row_indices: []u32,
+	table_rows, embedding_dim: int,
+) {
+	assert(table_rows >= 0 && embedding_dim > 0, "invalid PLE table dimensions")
+	assert(embedding_dim%tensor.dtype_block_elements(dtype) == 0, "PLE row width must be block aligned")
+	assert(len(dst) >= len(row_indices)*embedding_dim, "PLE embedding destination is too short")
+	for head in 0..<len(row_indices) {
+		row := row_indices[head]
+		assert(row < u32(table_rows), "PLE row index is outside the embedding table")
+		embed_row(table_bytes, dtype, int(row), embedding_dim, dst[head*embedding_dim:(head+1)*embedding_dim])
+	}
+}
+
 qwen4_ple_embed_rows_iq4_nl :: proc(
 	dst: []f32,
 	table_bytes: []u8,
 	row_indices: []u32,
 	table_rows, embedding_dim: int,
 ) {
-	assert(table_rows >= 0 && embedding_dim > 0, "invalid PLE table dimensions")
-	assert(embedding_dim%quant.QK4_NL == 0, "IQ4_NL PLE row width must be block aligned")
-	assert(len(dst) >= len(row_indices)*embedding_dim, "PLE embedding destination is too short")
-	for head in 0..<len(row_indices) {
-		row := row_indices[head]
-		assert(row < u32(table_rows), "PLE row index is outside the embedding table")
-		embed_row(table_bytes, .IQ4_NL, int(row), embedding_dim, dst[head*embedding_dim:(head+1)*embedding_dim])
-	}
+	qwen4_ple_embed_rows(dst, table_bytes, .IQ4_NL, row_indices, table_rows, embedding_dim)
 }
 
 // Computes signed-sqrt PLE similarities, applies sigmoid, and broadcasts each

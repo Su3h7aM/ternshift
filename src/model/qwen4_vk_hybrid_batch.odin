@@ -410,7 +410,7 @@ qwen4_vk_hybrid_batch_ceil :: proc(value, unit: int) -> int {
 @(private)
 qwen4_vk_hybrid_batch_gemm_capable :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, cols: int) -> bool {
 	switch kernel {
-	case .F32:
+	case .F32, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 		return false
 	case .BF16, .Q8_0:
 		return cols > 0 && cols%32 == 0
@@ -1143,13 +1143,13 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block0.ffn_gate_exps.dtype)
 		up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block0.ffn_up_exps.dtype)
 		down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block0.ffn_down_exps.dtype)
-		if gate_kernel == .F32 {
+		if batch.gemm_pipes[int(gate_kernel)].pipeline == 0 {
 			gate_kernel = .Q8_0
 		}
-		if up_kernel == .F32 {
+		if batch.gemm_pipes[int(up_kernel)].pipeline == 0 {
 			up_kernel = .Q8_0
 		}
-		if down_kernel == .F32 {
+		if batch.gemm_pipes[int(down_kernel)].pipeline == 0 {
 			down_kernel = .Q8_0
 		}
 		_ = gate_ok
@@ -1676,7 +1676,7 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	case .Q4_K, .Q5_K, .Q6_K:
 		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params16{n = u32(rows), k = u32(cols), n_tokens = u32(tokens)}
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	case .F32:
+	case .F32, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 		return .Unsupported_Weights
 	}
 	vk.cmd_dispatch(
@@ -1709,6 +1709,8 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .Q6_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
+	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+		return false
 	}
 	return false
 }
@@ -1789,7 +1791,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 			switch kernel {
 			case .Q8_0: rows_per_group = 4
 			case .BF16, .Q6_K: rows_per_group = 16
-			case .F32, .IQ4_XS, .Q4_K, .Q5_K:
+			case .F32, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
 			}
 		}
 		if rows_per_group != 0 && spec_pipeline.pipeline != 0 {

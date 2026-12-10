@@ -261,7 +261,7 @@ qwen4_ple_apply :: proc(
 		row := int(s.ple_rows[head])
 		data, ok := ple_cold_cache_row(&ple.cache, row)
 		ensure(ok, "Qwen4 PLE cold-table row read failed")
-		cpu.qwen4_ple_embed_rows_iq4_nl(s.ple_emb[head*dim:(head+1)*dim], data, dummy[:], 1, dim)
+		cpu.qwen4_ple_embed_rows(s.ple_emb[head*dim:(head+1)*dim], data, ple.cache.table.dtype, dummy[:], 1, dim)
 	}
 
 	cpu.mat_vec(s.ple_key, qwen4_mat_weight(block.ple_key), s.ple_emb, scratch, pool)

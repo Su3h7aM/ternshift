@@ -539,6 +539,104 @@ qwen4_gemv_formats_match_cpu_and_reach_bandwidth_target :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+qwen4_iq_lowbit_gemv_shaders_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 IQ GEMV GPU tests: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	Case :: struct {
+		name:        string,
+		shader:      string,
+		block_bytes: int,
+		is_iq1_m:    bool,
+	}
+	cases := [6]Case{
+		{"IQ2_XXS", "gemv_iq2_xxs.spv", size_of(quant.Block_IQ2_XXS), false},
+		{"IQ2_XS",  "gemv_iq2_xs.spv",  size_of(quant.Block_IQ2_XS),  false},
+		{"IQ2_S",   "gemv_iq2_s.spv",   size_of(quant.Block_IQ2_S),   false},
+		{"IQ3_XXS", "gemv_iq3_xxs.spv", size_of(quant.Block_IQ3_XXS), false},
+		{"IQ3_S",   "gemv_iq3_s.spv",   size_of(quant.Block_IQ3_S),   false},
+		{"IQ1_M",   "gemv_iq1_m.spv",   size_of(quant.Block_IQ1_M),   true},
+	}
+	shapes := [2][2]int{{7, 2048}, {13, 512}}
+	for entry in cases {
+		pipeline, ok := qwen4_pipeline_create(t, &ctx, entry.shader, 3, u32(size_of(Gemv_Params)))
+		if !ok {
+			return
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		for shape in shapes {
+			n := shape[0]
+			k := shape[1]
+			blocks_per_row := k / quant.QK_K
+			total_blocks := n * blocks_per_row
+			raw := make([]u8, total_blocks * entry.block_bytes)
+			defer delete(raw)
+			for bi in 0 ..< total_blocks {
+				base := bi * entry.block_bytes
+				if entry.is_iq1_m {
+					for j in 0 ..< 32 {
+						raw[base+j] = u8((bi*31 + j*37 + 13) & 0xff)
+					}
+					for j in 0 ..< 16 {
+						raw[base+32+j] = u8((bi*19 + j*53 + 7) & 0xff)
+					}
+					sc := [4]u16{
+						u16((bi*17 + 0x0123) & 0x0fff),
+						u16((bi*23 + 0x0456) & 0x0fff),
+						u16(0x8000 | ((bi*29 + 0x0789) & 0x0fff)),
+						u16(0x2000 | ((bi*31 + 0x0abc) & 0x0fff)),
+					}
+					for s_idx in 0 ..< 4 {
+						raw[base+48+2*s_idx+0] = u8(sc[s_idx] & 0xff)
+						raw[base+48+2*s_idx+1] = u8(sc[s_idx] >> 8)
+					}
+				} else {
+					d := quant.f32_to_f16(0.015625 + 0.00390625 * f32(bi % 5))
+					raw[base+0] = u8(d & 0xff)
+					raw[base+1] = u8(d >> 8)
+					for j in 2 ..< entry.block_bytes {
+						raw[base+j] = u8((bi*41 + j*37 + 19) & 0xff)
+					}
+				}
+			}
+			x := make([]f32, k)
+			defer delete(x)
+			qwen4_fill_random(x, 0x9100 + u32(k), 0.5)
+			expected := make([]f32, n)
+			defer delete(expected)
+			deq := make([]f32, n * k)
+			defer delete(deq)
+			switch entry.name {
+			case "IQ2_XXS":
+				quant.dequantize_row_iq2_xxs(slice.reinterpret([]quant.Block_IQ2_XXS, raw), deq)
+			case "IQ2_XS":
+				quant.dequantize_row_iq2_xs(slice.reinterpret([]quant.Block_IQ2_XS, raw), deq)
+			case "IQ2_S":
+				quant.dequantize_row_iq2_s(slice.reinterpret([]quant.Block_IQ2_S, raw), deq)
+			case "IQ3_XXS":
+				quant.dequantize_row_iq3_xxs(slice.reinterpret([]quant.Block_IQ3_XXS, raw), deq)
+			case "IQ3_S":
+				quant.dequantize_row_iq3_s(slice.reinterpret([]quant.Block_IQ3_S, raw), deq)
+			case "IQ1_M":
+				quant.dequantize_row_iq1_m(slice.reinterpret([]quant.Block_IQ1_M, raw), deq)
+			}
+			for row in 0 ..< n {
+				sum: f32
+				for col in 0 ..< k {
+					sum += deq[row*k+col] * x[col]
+				}
+				expected[row] = sum
+			}
+			qwen4_gemv_case(t, &ctx, &pipeline, raw, x, expected, n, k, 256, entry.name)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Four-stream Hyper-Connections
 // ---------------------------------------------------------------------------
