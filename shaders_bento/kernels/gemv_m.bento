@@ -133,7 +133,14 @@ fn dot_q5_word_scalar(
 	let hi_q = ((packed >> 4) & 0x0f0f0f0f) | (((plane >> shift_hi) & 0x01010101) << 4);
 	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(lo_q), ks.nbias_low);
 	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4(hi_q), ks.nbias_high);
-	return acc + std::dot(w_lo, xlow) + std::dot(w_hi, xhigh);
+	let a = std::fma(w_lo.x, xlow.x, acc);
+	a = std::fma(w_lo.y, xlow.y, a);
+	a = std::fma(w_lo.z, xlow.z, a);
+	a = std::fma(w_lo.w, xlow.w, a);
+	a = std::fma(w_hi.x, xhigh.x, a);
+	a = std::fma(w_hi.y, xhigh.y, a);
+	a = std::fma(w_hi.z, xhigh.z, a);
+	return std::fma(w_hi.w, xhigh.w, a);
 }
 
 fn dot_q6_word_scalar(
@@ -145,7 +152,14 @@ fn dot_q6_word_scalar(
 	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
 	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
 	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
-	return acc + std::dot(w_lo, xlow) + std::dot(w_hi, xhigh);
+	let a = std::fma(w_lo.x, xlow.x, acc);
+	a = std::fma(w_lo.y, xlow.y, a);
+	a = std::fma(w_lo.z, xlow.z, a);
+	a = std::fma(w_lo.w, xlow.w, a);
+	a = std::fma(w_hi.x, xhigh.x, a);
+	a = std::fma(w_hi.y, xhigh.y, a);
+	a = std::fma(w_hi.z, xhigh.z, a);
+	return std::fma(w_hi.w, xhigh.w, a);
 }
 
 fn eval_row_f32(
@@ -462,10 +476,89 @@ fn eval_row_iq4_xs(
 	return f32x4 { a0, a1, a2, a3 };
 }
 
+fn eval_bf16_tile_lds(
+	weights: &storage [array; _]u32,
+	sh_x: &workgroup [array; 256]f32x4,
+	row: u32, n: u32, units: u32, tile_u: u32, lane_unit: u32, tm: u32,
+	acc: f32x4,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let w_base = r * units * 4 + (tile_u + lane_unit * 4) * 4;
+	let a0 = acc.x;
+	let a1 = acc.y;
+	let a2 = acc.z;
+	let a3 = acc.w;
+	for let i: u32 = 0; i < 4; i += 1 {
+		let w4 = load_u32x4(weights, w_base + i * 4);
+		let p0 = quant_k::unpack_bf16x2(w4.x);
+		let p1 = quant_k::unpack_bf16x2(w4.y);
+		let p2 = quant_k::unpack_bf16x2(w4.z);
+		let p3 = quant_k::unpack_bf16x2(w4.w);
+		let wl = f32x4 { p0.x, p0.y, p1.x, p1.y };
+		let wh = f32x4 { p2.x, p2.y, p3.x, p3.y };
+		let xb = (lane_unit * 4 + i) * 2;
+		a0 += std::dot(wl, sh_x[xb]) + std::dot(wh, sh_x[xb + 1]);
+		if tm > 1 { a1 += std::dot(wl, sh_x[64 + xb]) + std::dot(wh, sh_x[64 + xb + 1]); }
+		if tm > 2 { a2 += std::dot(wl, sh_x[128 + xb]) + std::dot(wh, sh_x[128 + xb + 1]); }
+		if tm > 3 { a3 += std::dot(wl, sh_x[192 + xb]) + std::dot(wh, sh_x[192 + xb + 1]); }
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_q6_k_tile_lds(
+	weights: &storage [array; _]u32,
+	sh_x: &workgroup [array; 256]f32x4,
+	row: u32, n: u32, k: u32, block: u32, lane_unit: u32, tm: u32,
+	acc: f32x4,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let boff = r * (k >> 8) * quant_k::Q6K_BLOCK_BYTES + block * quant_k::Q6K_BLOCK_BYTES;
+	let half_idx = lane_unit >> 2;
+	let quarter = lane_unit & 3;
+	let d_off = boff + 208;
+	let d_bits = (weights[d_off >> 2] >> ((d_off & 3) * 8)) & 0xffff;
+	let d = std::unpack_half2x16(d_bits).x;
+
+	let sc_lo_off = boff + 192 + half_idx * 8 + quarter;
+	let sc_hi_off = sc_lo_off + 4;
+	let sc_lo_byte = (weights[sc_lo_off >> 2] >> ((sc_lo_off & 3) * 8)) & 0xff;
+	let sc_hi_byte = (weights[sc_hi_off >> 2] >> ((sc_hi_off & 3) * 8)) & 0xff;
+	let sl_val = d * ((((sc_lo_byte << 24) as i32) >> 24) as f32);
+	let sh_val = d * ((((sc_hi_byte << 24) as i32) >> 24) as f32);
+	let sl_v = f32x4 { sl_val, sl_val, sl_val, sl_val };
+	let sh_v = f32x4 { sh_val, sh_val, sh_val, sh_val };
+	let nl_v = sl_v * -32.0;
+	let nh_v = sh_v * -32.0;
+
+	let ql_base = boff + half_idx * 64 + (quarter & 1) * 16 + (quarter >> 1) * 32;
+	let qh_base = boff + 128 + half_idx * 32 + (quarter & 1) * 16;
+	let qh_shift = (quarter >> 1) * 2;
+	let shift_lo = qh_shift;
+	let shift_hi = qh_shift + 4;
+	let xb = half_idx * 32 + quarter * 4;
+
+	let a0 = acc.x;
+	let a1 = acc.y;
+	let a2 = acc.z;
+	let a3 = acc.w;
+	for let c: u32 = 0; c < 4; c += 1 {
+		let ql_off = ql_base + c * 4;
+		let qh_off = qh_base + c * 4;
+		let ql_word = quant_k::funnel_u32(weights[ql_off >> 2], weights[(ql_off >> 2) + 1], (ql_off & 3) * 8);
+		let qh_word = quant_k::funnel_u32(weights[qh_off >> 2], weights[(qh_off >> 2) + 1], (qh_off & 3) * 8);
+		a0 = dot_q6_word_scalar(ql_word, qh_word, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, sh_x[xb + c], sh_x[xb + 16 + c], a0);
+		if tm > 1 { a1 = dot_q6_word_scalar(ql_word, qh_word, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, sh_x[64 + xb + c], sh_x[64 + xb + 16 + c], a1); }
+		if tm > 2 { a2 = dot_q6_word_scalar(ql_word, qh_word, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, sh_x[128 + xb + c], sh_x[128 + xb + 16 + c], a2); }
+		if tm > 3 { a3 = dot_q6_word_scalar(ql_word, qh_word, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, sh_x[192 + xb + c], sh_x[192 + xb + 16 + c], a3); }
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 64]f32x4;
 	let kvalues: workgroup [array; 16]f32;
+	let sh_x: workgroup [array; 256]f32x4;
 	let lane = wg.thread.id.x;
 
 	const if GemvMSpec.Format == .IQ4_XS {
@@ -518,16 +611,28 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let row_in_wg = lane >> 3;
 		let lane_unit = lane & 7;
 		let row_base = (group * 8 + row_in_wg) * 2;
+		let n_tiles = k >> 8;
+		let units = x_stride >> 1;
 		workgroup for let t_base: u32 = 0; t_base < m; t_base += 4 {
 			let tm = std::min(m - t_base, 4);
 			let r0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 			let r1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-			const if GemvMSpec.Format == .BF16 {
-				r0 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 0, n, x_stride, lane_unit, 8, t_base, tm, x_off);
-				r1 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 1, n, x_stride, lane_unit, 8, t_base, tm, x_off);
-			} else const if GemvMSpec.Format == .Q6_K {
-				r0 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 0, n, k, x_stride, lane_unit, 8, t_base, tm, x_off);
-				r1 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 1, n, k, x_stride, lane_unit, 8, t_base, tm, x_off);
+			let x0_base = x_off + t_base * x_stride;
+			workgroup for let tile: u32 = 0; tile < n_tiles; tile += 1 {
+				let tile_x = x0_base + tile * 64 + lane;
+				sh_x[lane] = cs.activations[tile_x];
+				if tm > 1 { sh_x[64 + lane] = cs.activations[tile_x + x_stride]; }
+				if tm > 2 { sh_x[128 + lane] = cs.activations[tile_x + 2 * x_stride]; }
+				if tm > 3 { sh_x[192 + lane] = cs.activations[tile_x + 3 * x_stride]; }
+				subgroups::wg_barrier();
+				const if GemvMSpec.Format == .BF16 {
+					r0 = eval_bf16_tile_lds(&cs.weights, &sh_x, row_base + 0, n, units, tile * 32, lane_unit, tm, r0);
+					r1 = eval_bf16_tile_lds(&cs.weights, &sh_x, row_base + 1, n, units, tile * 32, lane_unit, tm, r1);
+				} else const if GemvMSpec.Format == .Q6_K {
+					r0 = eval_q6_k_tile_lds(&cs.weights, &sh_x, row_base + 0, n, k, tile, lane_unit, tm, r0);
+					r1 = eval_q6_k_tile_lds(&cs.weights, &sh_x, row_base + 1, n, k, tile, lane_unit, tm, r1);
+				}
+				subgroups::wg_barrier();
 			}
 			store_row_tokens(&cs.output_data, r0, n, out_base, t_base, tm, row_base + 0, lane, lane_unit, 8, &scratch);
 			store_row_tokens(&cs.output_data, r1, n, out_base, t_base, tm, row_base + 1, lane, lane_unit, 8, &scratch);
@@ -536,6 +641,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	const if GemvMSpec.Format == .F32 {
+		workgroup if n == 1 {
+			let stride_t = wg.count.x * 4;
+			workgroup for let t_base: u32 = wg.id.x * 4; t_base < m; t_base += stride_t {
+				let tm = std::min(m - t_base, 4);
+				let r0 = eval_row_f32(&cs.weights, &cs.activations, 0, 1, x_stride, lane, t_base, tm, x_off);
+				store_row_tokens(&cs.output_data, r0, 1, out_base, t_base, tm, 0, lane, lane, 64, &scratch);
+			}
+			return;
+		}
 		let row_base = group * 4;
 		workgroup if row_base >= n {
 			return;

@@ -11,6 +11,7 @@ done'''
 
 [tasks.test]
 description = "Run root and test-bearing Odin packages with memory checks enabled"
+depends = ["bento-lib"]
 run = '''set -eu
 flags="-debug -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 # shellcheck disable=SC2086
@@ -25,6 +26,7 @@ done'''
 
 [tasks.test-asan]
 description = "Run root and test-bearing Odin packages with AddressSanitizer"
+depends = ["bento-lib"]
 run = '''set -eu
 flags="-debug -sanitize:address -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 # shellcheck disable=SC2086
@@ -40,6 +42,7 @@ done'''
 [tasks.bento-lib]
 description = "Build the pinned Shokado/Bento shared library and AOT compiler driver"
 run = '''set -eu
+sha256sum -c --quiet third_party/shokado/SHA256SUMS
 mkdir -p build/lib build/shaders/sbc
 cc="${CC:-clang}"
 "$cc" -std=c11 -O2 -DNDEBUG -fPIC -fvisibility=hidden -shared \

@@ -491,12 +491,12 @@ submission_sample_accumulates_only_gpu_timestamps :: proc(t: ^testing.T) {
 	sample := Submission_Sample{queries = {valid = true}}
 	collect_submission_sample(&ctx, &sample)
 	collect_submission_sample(&ctx, &sample)
-	testing.expect_value(t, sample.duration, Submission_Duration{32, 2})
+	testing.expect_value(t, sample.duration, Submission_Duration{32, 2, 16})
 	testing.expect_value(t, ctx.last_submission_ns, 16)
 	sample.queries.valid = false
 	vulkan.GetQueryPoolResults = nil
 	collect_submission_sample(&ctx, &sample)
-	testing.expect_value(t, sample.duration, Submission_Duration{32, 2})
+	testing.expect_value(t, sample.duration, Submission_Duration{32, 2, 16})
 	testing.expect_value(t, ctx.last_submission_ns, 16)
 }
 

@@ -36,16 +36,31 @@ workgroup_limit_x :: proc(caps: ^Device_Caps) -> u32 {
 Shader_Properties :: struct {
 	subgroup_operations: vulkan.SubgroupFeatureFlags,
 	workgroup_x:         u32,
+	shared_memory_bytes: u32,
 }
 
 @(private)
 shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	SPIRV_HEADER_WORDS :: 5
-	OP_CAPABILITY :: 17
 	OP_EXECUTION_MODE :: 16
+	OP_CAPABILITY :: 17
+	OP_TYPE_INT :: 21
+	OP_TYPE_FLOAT :: 22
+	OP_TYPE_VECTOR :: 23
+	OP_TYPE_ARRAY :: 28
+	OP_TYPE_STRUCT :: 30
+	OP_TYPE_POINTER :: 32
+	OP_CONSTANT :: 43
+	OP_FUNCTION :: 54
+	OP_VARIABLE :: 59
 	LOCAL_SIZE_MODE :: 17
+	STORAGE_CLASS_WORKGROUP :: 4
 	GROUP_NON_UNIFORM :: 61
 	GROUP_NON_UNIFORM_QUAD :: 68
+
+	type_sizes := make(map[u32]u32, 32, context.temp_allocator)
+	wg_ptr_elem := make(map[u32]u32, 16, context.temp_allocator)
+	int_consts := make(map[u32]u32, 32, context.temp_allocator)
 
 	for offset := SPIRV_HEADER_WORDS; offset < len(words); {
 		instruction := words[offset]
@@ -64,8 +79,49 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 		case OP_EXECUTION_MODE:
 			if count == 6 && words[offset + 2] == LOCAL_SIZE_MODE {
 				properties.workgroup_x = words[offset + 3]
-				return
 			}
+		case OP_TYPE_INT, OP_TYPE_FLOAT:
+			if count >= 3 {
+				type_sizes[words[offset + 1]] = max(words[offset + 2] / 8, 1)
+			}
+		case OP_TYPE_VECTOR:
+			if count == 4 {
+				elem := type_sizes[words[offset + 2]]
+				type_sizes[words[offset + 1]] = elem * words[offset + 3]
+			}
+		case OP_TYPE_ARRAY:
+			if count == 4 {
+				elem := type_sizes[words[offset + 2]]
+				length := int_consts[words[offset + 3]]
+				type_sizes[words[offset + 1]] = elem * length
+			}
+		case OP_TYPE_STRUCT:
+			if count >= 2 {
+				total: u32
+				for member := 2; member < count; member += 1 {
+					member_size := type_sizes[words[offset + member]]
+					total = (total + 3) & ~u32(3)
+					total += member_size
+				}
+				type_sizes[words[offset + 1]] = (total + 3) & ~u32(3)
+			}
+		case OP_TYPE_POINTER:
+			if count == 4 && words[offset + 2] == STORAGE_CLASS_WORKGROUP {
+				wg_ptr_elem[words[offset + 1]] = words[offset + 3]
+			}
+		case OP_CONSTANT:
+			if count == 4 {
+				int_consts[words[offset + 2]] = words[offset + 3]
+			}
+		case OP_VARIABLE:
+			if count >= 4 && words[offset + 3] == STORAGE_CLASS_WORKGROUP {
+				if elem_id, ok := wg_ptr_elem[words[offset + 1]]; ok {
+					size := (type_sizes[elem_id] + 3) & ~u32(3)
+					properties.shared_memory_bytes += size
+				}
+			}
+		case OP_FUNCTION:
+			return
 		}
 		offset += count
 	}
@@ -90,13 +146,6 @@ choose_shader_variant :: proc(
 	if shader.subgroup_operations == {} {
 		return {}
 	}
-	required_shared: u32
-	switch name {
-	case "lfm3_flash_attn_prefill.spv":
-		required_shared = 53_760
-	case "qwen4_gdn_trunk.spv":
-		required_shared = 48_640
-	}
 	native_size :: 64
 	workgroup_limit := workgroup_limit_x(caps)
 	dynamic_broadcast_supported :=
@@ -106,23 +155,13 @@ choose_shader_variant :: proc(
 	   caps.compute_full_subgroups &&
 	   shader.subgroup_operations <= caps.subgroup_supported_operations &&
 	   shader.workgroup_x <= workgroup_limit &&
-	   required_shared <= caps.max_compute_shared_memory_size &&
+	   shader.shared_memory_bytes <= caps.max_compute_shared_memory_size &&
 	   dynamic_broadcast_supported &&
 	   native_supported {
 		return {required_subgroup = required_native, full_subgroups = true}
 	}
 	variant := Shader_Variant{portable = true}
 	portable_x := shader.workgroup_x
-	if name == "lfm3_fused_res_norm.spv" {
-		variant.specialized_x = workgroup_limit >= 256 ? 256 : workgroup_limit >= 128 ? 128 : 64
-		portable_x = variant.specialized_x
-	}
-	switch name {
-	case "lfm3_gqa_attn.spv", "qwen4_hc_fused.spv":
-		portable_x = 64
-	case "lfm3_flash_attn_prefill.spv":
-		portable_x = 128
-	}
 	native_operations: vulkan.SubgroupFeatureFlags = {.BASIC, .ARITHMETIC, .SHUFFLE}
 	if .COMPUTE in caps.subgroup_supported_stages &&
 	   caps.compute_full_subgroups &&

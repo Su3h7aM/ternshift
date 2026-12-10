@@ -1,6 +1,5 @@
 package vk
 
-import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -10,11 +9,12 @@ import "core:testing"
 test_bento_runtime_compile_link_and_feature_specialize :: proc(t: ^testing.T) {
 	compiler: Bento_Compiler
 	init_err := bento_compiler_init(&compiler)
-	if init_err == .Library_Unavailable {
-		fmt.printfln("skipping Bento runtime compiler test: libternshift_bento.so not built")
-		return
-	}
-	if !testing.expect_value(t, init_err, Bento_Error.None) {
+	if !testing.expectf(
+		t,
+		init_err == .None,
+		"bento_compiler_init failed (%v); run `mise run bento-lib` before running tests",
+		init_err,
+	) {
 		return
 	}
 	defer bento_compiler_destroy(&compiler)

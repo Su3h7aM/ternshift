@@ -71,9 +71,7 @@ QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 QWEN4_BALANCED_PREFILL_SCORE_ROWS :: 16
 
 @(private)
-QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: u64(1) << 37
-@(private)
-QWEN4_PERFORMANCE_PREFILL_SEED_WORK :: u64(1) << 36
+QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: u64(1) << 34
 
 // QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS bounds the mapped logits buffer below
 // common Vulkan storage-buffer range limits while retaining token-parallel
@@ -270,9 +268,9 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	verify_state: Qwen4_Vk_Verify_State,
 	verify_graph: Qwen4_Vk_Verify_Graph,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
-	gemv_m_pipes: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
-	gemv_m_spec:  [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]vk.Compute_Pipeline,
-	gemv_m_q8_small: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]vk.Compute_Pipeline,
+	gemv_m_pipes:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	gemv_m_q8_small: vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
 	// `qwen4_gdn_prefill.comp`: same 10-binding layout as the trunk pipeline,
 	// so the per-layer `gdn_sets` bind to either.
@@ -607,14 +605,10 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemv_m_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
-		for &pipes in batch.gemv_m_spec {
-			for &pipeline in pipes {
-				vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
-			}
-		}
-		for &pipeline in batch.gemv_m_q8_small {
+		for &pipeline in batch.gemv_m_spec {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		vk.destroy_compute_pipeline(&executor.ctx, &batch.gemv_m_q8_small)
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -793,27 +787,21 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		if name == "" {
 			continue
 		}
-		for m in 1 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-			_ = qwen4_vk_hybrid_create_pipeline_spec_m(
-				executor,
-				&batch.gemv_m_spec[kernel][m],
-				name,
-				3,
-				u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
-				u32(m),
-			)
-		}
-	}
-	for m in 1 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-		_ = qwen4_vk_hybrid_create_pipeline_spec_m(
+		_ = qwen4_vk_hybrid_create_pipeline(
 			executor,
-			&batch.gemv_m_q8_small[m],
-			"qwen4_gemv_m_q8_0_small.spv",
+			&batch.gemv_m_spec[kernel],
+			name,
 			3,
 			u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
-			u32(m),
 		)
 	}
+	_ = qwen4_vk_hybrid_create_pipeline(
+		executor,
+		&batch.gemv_m_q8_small,
+		"qwen4_gemv_m_q8_0_small.spv",
+		3,
+		u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+	)
 	executor.last_vk_error = last_vk_error
 }
 
@@ -1924,12 +1912,12 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	}
 	pipeline := &batch.gemv_m_pipes[kernel]
 	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-		spec_pipeline := &batch.gemv_m_spec[kernel][tokens]
+		spec_pipeline := &batch.gemv_m_spec[kernel]
 		rows_per_group: u32
 		if kernel == .F32 {
 			rows_per_group = 1
-		} else if kernel == .Q8_0 && rows <= 128 && batch.gemv_m_q8_small[tokens].pipeline != 0 {
-			spec_pipeline = &batch.gemv_m_q8_small[tokens]
+		} else if kernel == .Q8_0 && rows <= 128 && batch.gemv_m_q8_small.pipeline != 0 {
+			spec_pipeline = &batch.gemv_m_q8_small
 			rows_per_group = 1
 		} else if cols%256 == 0 {
 			switch kernel {
@@ -3273,7 +3261,7 @@ qwen4_vk_hybrid_batch_record_shared_gate_up :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			qwen4_vk_hybrid_bind_set(command, pipeline, batch.shared_bias_batch[layer])
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-			vk.cmd_dispatch(command, 1)
+			vk.cmd_dispatch(command, u32((tokens + 3) / 4))
 		} else {
 			for token in 0 ..< tokens {
 				qwen4_vk_hybrid_dispatch_gemv(
@@ -3676,10 +3664,21 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	if !gate_ok || !up_ok || !down_ok {
 		return .Unsupported_Weights
 	}
-	group_sz := (!balanced && scratch_slots >= 4) ? min(scratch_slots/2, 4) : 1
+	group_sz := (!balanced && scratch_slots >= 4) ? 2 : 1
 	gpu_offset := resident_entries
 	for idx := 0; idx < len(offload_buckets); {
-		batch_n := min(group_sz, len(offload_buckets)-idx)
+		max_n := min(group_sz, len(offload_buckets)-idx)
+		batch_n := 0
+		work := 0
+		for batch_n < max_n {
+			cur := offload_buckets[idx+batch_n]
+			bucket_work := balanced ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
+			if batch_n > 0 && work+bucket_work > work_limit {
+				break
+			}
+			work += bucket_work
+			batch_n += 1
+		}
 		wait_transfer: u64
 		for k in 0 ..< batch_n {
 			s := (idx+k)%scratch_slots
@@ -4543,7 +4542,7 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 			budgets[0] = vk.submit_budget_init(policy, QWEN4_BALANCED_PREFILL_DISPATCH_WORK, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
 			budgets[1] = vk.submit_budget_init(policy, vk.BALANCED_PREFILL_WORK, vk.BALANCED_PREFILL_WORK)
 		} else {
-			budgets[0] = vk.submit_budget_init(policy, QWEN4_PERFORMANCE_PREFILL_SEED_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
+			budgets[0] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 			budgets[1] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, vk.PERFORMANCE_PREFILL_WORK)
 		}
 	}
@@ -4689,12 +4688,14 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count)
 		offset += count
 		timing := vk.Submission_Duration{
-			gpu_ns = batch.prefill_timing.duration.gpu_ns + batch.split_timing.duration.gpu_ns,
+			gpu_ns      = batch.prefill_timing.duration.gpu_ns + batch.split_timing.duration.gpu_ns,
 			submissions = batch.prefill_timing.duration.submissions + batch.split_timing.duration.submissions,
+			max_gpu_ns  = max(batch.prefill_timing.duration.max_gpu_ns, batch.split_timing.duration.max_gpu_ns),
 		}
 		for sample in batch.expert_timing {
 			timing.gpu_ns += sample.duration.gpu_ns
 			timing.submissions += sample.duration.submissions
+			timing.max_gpu_ns = max(timing.max_gpu_ns, sample.duration.max_gpu_ns)
 		}
 		work_per_row := qwen4_vk_hybrid_prefill_work(
 			&weights.cfg, start_pos + offset, score_rows, index_cost = score_rows ? 1 : 4,

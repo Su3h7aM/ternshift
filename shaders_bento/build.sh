@@ -118,8 +118,10 @@ link_spv_variants qwen4_moe_route       --feature=RouteSpec.Batch=false "$SBC_DI
 link_spv_variants qwen4_moe_route_batch --feature=RouteSpec.Batch=true  "$SBC_DIR/qwen4_moe_control.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel qwen4_moe_combine
-link_spv qwen4_moe_combine.spv       --feature=CombineSpec.Batch=false "$SBC_DIR/qwen4_moe_combine.sbc"
-link_spv qwen4_moe_combine_batch.spv --feature=CombineSpec.Batch=true  "$SBC_DIR/qwen4_moe_combine.sbc"
+link_spv qwen4_moe_combine.spv "$SBC_DIR/qwen4_moe_combine.sbc"
+
+compile_kernel qwen4_moe_combine_batch
+link_spv qwen4_moe_combine_batch.spv "$SBC_DIR/qwen4_moe_combine_batch.sbc"
 
 # 11. Family D3: Qwen4 Hyper-Connections (replaces 2 GLSL .comp)
 compile_kernel qwen4_hc

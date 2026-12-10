@@ -41,12 +41,14 @@ submit_budget_rows :: proc(budget: Submit_Budget, requested, grid_rows: int, wor
 }
 
 Submission_Duration :: struct {
-	gpu_ns, submissions: u64,
+	gpu_ns, submissions, max_gpu_ns: u64,
 }
 
-// Chunk work is estimated from the sum of GPU timestamps against one target
-// per timed submission. The growth dead band keeps timings near target from
-// pushing the next chunk back up a rung immediately after a reduction.
+// Chunk work is estimated from both the mean GPU timestamp across submissions
+// and the single slowest submission (`max_gpu_ns`) so a hot expert bucket or
+// dense slice cannot hide behind many tiny submissions. The growth dead band
+// keeps timings near target from pushing the next chunk back up a rung
+// immediately after a reduction.
 submit_budget_observe :: proc(budget: ^Submit_Budget, work_per_row: u64, rows: int, timing: Submission_Duration) {
 	if timing.gpu_ns == 0 || timing.submissions == 0 || rows <= 0 {
 		return
@@ -55,14 +57,28 @@ submit_budget_observe :: proc(budget: ^Submit_Budget, work_per_row: u64, rows: i
 	used_work := min(u128(row_work) * u128(rows), u128(max(u64)))
 	target := min(u128(budget.policy.target_ns) * u128(timing.submissions), u128(max(u64)))
 	duration := u128(timing.gpu_ns)
+	max_ns := u128(timing.max_gpu_ns)
+	single_target := u128(budget.policy.target_ns)
 
-	if duration > target {
-		reduced := min(used_work, u128(budget.work)) * target / duration
+	mean_over := duration > target
+	max_over := max_ns > single_target
+	if mean_over || max_over {
+		base_work := min(used_work, u128(budget.work))
+		reduced := base_work
+		if mean_over {
+			reduced = min(reduced, base_work * target / duration)
+		}
+		if max_over {
+			reduced = min(reduced, base_work * single_target / max_ns)
+		}
 		budget.work = u64(max(reduced, 1))
 		return
 	}
-	if duration <= target * 3 / 4 {
+	if duration <= target * 3 / 4 && (max_ns == 0 || max_ns <= single_target * 3 / 4) {
 		estimated := used_work * target / duration
+		if max_ns > 0 {
+			estimated = min(estimated, used_work * single_target / max_ns)
+		}
 		growth_limit := u128(budget.work) + u128(max(1, budget.work / 4))
 		budget.work = u64(clamp(estimated, u128(budget.work), min(growth_limit, u128(budget.class_max))))
 	}

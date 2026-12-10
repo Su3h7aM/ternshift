@@ -338,28 +338,32 @@ qwen4_benchmark_gemv :: proc(
 	}
 	defer destroy_timestamp_queries(ctx, &queries)
 
-	command, command_err := cmd_begin(ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "%s cmd_begin: %s", label, vk_error_string(command_err))
-		return 0
-	}
-	cmd_reset_timestamps(&command, &queries)
-	cmd_bind_pipeline(&command, &pipeline.pipeline)
-	if bind_err := cmd_bind_buffers(
-		&command,
-		pipeline.set,
-		[]^Buffer{&weight_buffer, &x_buffer, &output_buffer},
-	); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "%s bind: %s", label, vk_error_string(bind_err))
-		return 0
-	}
-	for index in 0..<warmup_dispatches {
-		gemv_dispatch(&command, ctx, &pipeline.pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
-	}
-	if err := cmd_end_and_submit(&command); err != .None {
-		testing.expectf(t, false, "%s warmup submit: %s", label, vk_error_string(err))
-		return 0
+	for warmup_pass in 0 ..< 2 {
+		command, command_err := cmd_begin(ctx)
+		if command_err != .None {
+			testing.expectf(t, false, "%s cmd_begin: %s", label, vk_error_string(command_err))
+			return 0
+		}
+		if warmup_pass == 0 {
+			cmd_reset_timestamps(&command, &queries)
+		}
+		cmd_bind_pipeline(&command, &pipeline.pipeline)
+		if bind_err := cmd_bind_buffers(
+			&command,
+			pipeline.set,
+			[]^Buffer{&weight_buffer, &x_buffer, &output_buffer},
+		); bind_err != .None {
+			cmd_cancel(&command)
+			testing.expectf(t, false, "%s bind: %s", label, vk_error_string(bind_err))
+			return 0
+		}
+		for index in 0..<warmup_dispatches {
+			gemv_dispatch(&command, ctx, &pipeline.pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
+		}
+		if err := cmd_end_and_submit(&command); err != .None {
+			testing.expectf(t, false, "%s warmup submit: %s", label, vk_error_string(err))
+			return 0
+		}
 	}
 	for pass in 0..<GEMV_BENCH_PASSES {
 		pass_cmd, pass_err := cmd_begin(ctx)

@@ -1,30 +1,19 @@
 import std;
 
-// Unified Qwen4 MoE combine (single decode & batch prefill via feature).
-// Replaces shaders/qwen4_moe_combine.comp and shaders/qwen4_moe_combine_batch.comp.
-
-feature CombineSpec {
-	Batch: b8,
-}
-
-[[layout(.Std430)]]
-struct BatchRoute {
-	weight:       f32,
-	output_index: u32,
-}
+// Qwen4 MoE combine for single-token decode (12-byte push constant contract).
+// Replaces shaders/qwen4_moe_combine.comp.
 
 [[layout(.Std430)]]
 struct Params {
-	width: u32,
-	p1:    u32, // Single: gpu_experts;     Batch: tokens
-	p2:    u32, // Single: has_cpu_partial; Batch: top_k
-	p3:    u32, // Single: unused;          Batch: has_cpu_partial
+	width:           u32,
+	gpu_experts:     u32,
+	has_cpu_partial: u32,
 }
 
 struct Bindings {
 	[[immediate(0)]] pc:             Params,
 	[[storage(0)]]   routed_experts: [array; _]f32,
-	[[storage(1)]]   routed_meta:    [array; _]u32, // Single: f32 weights; Batch: BatchRoute pairs
+	[[storage(1)]]   routed_meta:    [array; _]u32, // f32 weights (+ indirect count/flag when has_cpu_partial == 2)
 	[[storage(2)]]   shared_expert:  [array; _]f32,
 	[[storage(3)]]   shared_gates:   [array; _]f32,
 	[[storage(4)]]   cpu_partial:    [array; _]f32,
@@ -32,49 +21,26 @@ struct Bindings {
 }
 
 [[stage(.Compute), workgroup_size(64)]]
-fn main(cs: Bindings) with (d: std::Dispatch, wg: std::WorkGroup) {
+fn main(cs: Bindings) with (d: std::Dispatch) {
 	let channel = d.thread.id.x;
-	const if CombineSpec.Batch {
-		let token = wg.id.y;
-		if channel >= cs.pc.width || token >= cs.pc.p1 {
-			return;
-		}
-		let sum: f32 = 0.0;
-		for let slot: u32 = 0; slot < cs.pc.p2; slot += 1 {
-			let base = (token * cs.pc.p2 + slot) * 2;
-			let w = std::uint_bits_to_float(cs.routed_meta[base]);
-			let out_i = cs.routed_meta[base + 1];
-			if out_i != 0xffffffff {
-				sum = std::fma(w, cs.routed_experts[out_i * cs.pc.width + channel], sum);
-			}
-		}
-		let out_idx = token * cs.pc.width + channel;
-		let sg = 1.0 / (1.0 + std::exp(-cs.shared_gates[token]));
-		sum = std::fma(sg, cs.shared_expert[out_idx], sum);
-		if cs.pc.p3 != 0 {
-			sum += cs.cpu_partial[out_idx];
-		}
-		cs.output_data[out_idx] = sum;
-	} else {
-		if channel >= cs.pc.width {
-			return;
-		}
-		let gpu_experts = cs.pc.p1;
-		let has_cpu = cs.pc.p2 != 0;
-		if cs.pc.p2 == 2 {
-			gpu_experts = std::uint_bits_to_float(cs.routed_meta[cs.pc.p1]) as u32;
-			has_cpu = std::uint_bits_to_float(cs.routed_meta[cs.pc.p1 + 1]) != 0.0;
-		}
-		let sum: f32 = 0.0;
-		for let e: u32 = 0; e < gpu_experts; e += 1 {
-			let w = std::uint_bits_to_float(cs.routed_meta[e]);
-			sum = std::fma(w, cs.routed_experts[e * cs.pc.width + channel], sum);
-		}
-		let sg = 1.0 / (1.0 + std::exp(-cs.shared_gates[0]));
-		sum = std::fma(sg, cs.shared_expert[channel], sum);
-		if has_cpu {
-			sum += cs.cpu_partial[channel];
-		}
-		cs.output_data[channel] = sum;
+	if channel >= cs.pc.width {
+		return;
 	}
+	let gpu_experts = cs.pc.gpu_experts;
+	let has_cpu = cs.pc.has_cpu_partial != 0;
+	if cs.pc.has_cpu_partial == 2 {
+		gpu_experts = std::uint_bits_to_float(cs.routed_meta[cs.pc.gpu_experts]) as u32;
+		has_cpu = std::uint_bits_to_float(cs.routed_meta[cs.pc.gpu_experts + 1]) != 0.0;
+	}
+	let sum: f32 = 0.0;
+	for let e: u32 = 0; e < gpu_experts; e += 1 {
+		let w = std::uint_bits_to_float(cs.routed_meta[e]);
+		sum = std::fma(w, cs.routed_experts[e * cs.pc.width + channel], sum);
+	}
+	let sg = 1.0 / (1.0 + std::exp(-cs.shared_gates[0]));
+	sum = std::fma(sg, cs.shared_expert[channel], sum);
+	if has_cpu {
+		sum += cs.cpu_partial[channel];
+	}
+	cs.output_data[channel] = sum;
 }

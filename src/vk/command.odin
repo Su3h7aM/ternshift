@@ -606,6 +606,7 @@ collect_submission_sample :: proc(ctx: ^Compute_Context, sample: ^Submission_Sam
 	duration_ns := ticks_to_ns(ctx, duration)
 	sample.duration.gpu_ns += duration_ns
 	sample.duration.submissions += 1
+	sample.duration.max_gpu_ns = max(sample.duration.max_gpu_ns, duration_ns)
 	submission_owner(ctx).last_submission_ns = duration_ns
 }
 

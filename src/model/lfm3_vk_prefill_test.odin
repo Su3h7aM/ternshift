@@ -19,7 +19,7 @@ test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
 	work := lfm3_vk_prefill_work(&ex.cfg, 64, false)
 	for _ in 0 ..< 32 {
 		count := lfm3_vk_prefill_rows(&ex, 512, 0, false)
-		vk.submit_budget_observe(budget, work, count, {1_000_000, 1})
+		vk.submit_budget_observe(budget, work, count, {1_000_000, 1, 1_000_000})
 	}
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 64)
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 17, 0, false), 17)

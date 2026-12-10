@@ -57,7 +57,7 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 			offset += rows
 			budget := &budgets[0]
 			work := qwen4_vk_hybrid_prefill_work(&cfg, offset, false, index_cost = 4)
-			vk.submit_budget_observe(budget, work, rows, {budget.policy.target_ns, 4})
+			vk.submit_budget_observe(budget, work, rows, {budget.policy.target_ns, 4, budget.policy.target_ns / 4})
 		}
 		testing.expect_value(t, offset, plan.tokens)
 	}

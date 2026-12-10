@@ -3119,13 +3119,16 @@ lfm3_vk_prefill_work :: proc(cfg: ^LFM3_Config, visible: int, score_rows: bool) 
 @(private)
 lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
 	balanced := ex.ctx.low_priority
-	cap_rows := min(ex.max_batch, balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
+	cap_rows := balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS
+	if ex.max_batch > 0 {
+		cap_rows = min(cap_rows, ex.max_batch)
+	}
 	request := min(requested, cap_rows)
 	policy := vk.submit_policy(balanced)
 	if ex.prefill_budgets[0].policy != policy {
-		// With 4-layer slicing (6 slices per chunk), Performance mode can run
-		// up to 512 tokens per chunk while keeping each 4-layer slice <= 50 ms.
-		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK * 4
+		// Start conservatively from the safe 2 GiB seed before any GPU timing exists,
+		// and allow growth up to 512 rows once measured 4-layer slice timings fit the budget.
+		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
 		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK * 8
 		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
 	}
@@ -3234,6 +3237,7 @@ lfm3_vk_run_step :: proc(
 		ex.active_slot = slot
 		ex.prefill_timing[0].duration.gpu_ns += ex.prefill_timing[1].duration.gpu_ns
 		ex.prefill_timing[0].duration.submissions += ex.prefill_timing[1].duration.submissions
+		ex.prefill_timing[0].duration.max_gpu_ns = max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns)
 		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
 		if ex.profile.enabled {
 			lfm3_vk_profile_collect(ex)

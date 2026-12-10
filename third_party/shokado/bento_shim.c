@@ -38,12 +38,18 @@ static void ts_free(void* udata, void* data, SKDLength size, SKDLength alignment
 	(void)udata;
 	(void)size;
 	(void)alignment;
+	if (!data) {
+		return;
+	}
 	free(((void**)data)[-1]);
 }
 
 static void* ts_realloc(void* udata, void* data, SKDLength old_size, SKDLength new_size,
                         SKDLength alignment)
 {
+	if (!data) {
+		return ts_alloc(udata, new_size, alignment);
+	}
 	(void)udata;
 	if (alignment < sizeof(void*)) {
 		alignment = sizeof(void*);

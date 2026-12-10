@@ -485,15 +485,17 @@ benchmark_gemv :: proc(
 	}
 	defer destroy_timestamp_queries(ctx, &queries)
 
-	// Run warmup and each timed pass in separate submissions so no single
-	// submission exceeds its per-phase byte budget.
-	{
+	// Run two short warmup submissions so clocks settle even on large matrices
+	// that clamp to 1 dispatch per submission, then time each pass separately.
+	for warmup_pass in 0 ..< 2 {
 		warmup_cmd, warmup_err := cmd_begin(ctx)
 		testing.expectf(t, warmup_err == .None, "%s benchmark warmup command buffer: %s", label, vk_error_string(warmup_err))
 		if warmup_err != .None {
 			return
 		}
-		cmd_reset_timestamps(&warmup_cmd, &queries)
+		if warmup_pass == 0 {
+			cmd_reset_timestamps(&warmup_cmd, &queries)
+		}
 		cmd_bind_pipeline(&warmup_cmd, pipeline)
 		if bind_err := cmd_bind_buffers(&warmup_cmd, descriptor_set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}); bind_err != .None {
 			cmd_cancel(&warmup_cmd)

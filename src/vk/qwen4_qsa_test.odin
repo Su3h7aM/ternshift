@@ -698,31 +698,35 @@ qwen4_gemv_f32_benchmark :: proc(
 		return 0
 	}
 	defer destroy_timestamp_queries(ctx, &queries)
-	command, command_err := cmd_begin(ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "F32 GEMV cmd_begin: %s", vk_error_string(command_err))
-		return 0
-	}
-	cmd_reset_timestamps(&command, &queries)
-	cmd_bind_pipeline(&command, &pipeline.pipeline)
-	if bind_err := cmd_bind_buffers(
-		&command,
-		pipeline.set,
-		[]^Buffer{&weights_buffer, &activations_buffer, &output_buffer},
-	); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "F32 GEMV bind: %s", vk_error_string(bind_err))
-		return 0
-	}
 	params := Qwen4_GEMV_F32_Params{n = u32(n), k = u32(k)}
-	for dispatch in 0..<warmup_dispatches {
-		params.output_offset = u32(dispatch*n)
-		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-		cmd_dispatch(&command, u32((n+3)/4))
-	}
-	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "F32 GEMV warmup submit: %s", vk_error_string(submit_err))
-		return 0
+	for warmup_pass in 0 ..< 2 {
+		command, command_err := cmd_begin(ctx)
+		if command_err != .None {
+			testing.expectf(t, false, "F32 GEMV cmd_begin: %s", vk_error_string(command_err))
+			return 0
+		}
+		if warmup_pass == 0 {
+			cmd_reset_timestamps(&command, &queries)
+		}
+		cmd_bind_pipeline(&command, &pipeline.pipeline)
+		if bind_err := cmd_bind_buffers(
+			&command,
+			pipeline.set,
+			[]^Buffer{&weights_buffer, &activations_buffer, &output_buffer},
+		); bind_err != .None {
+			cmd_cancel(&command)
+			testing.expectf(t, false, "F32 GEMV bind: %s", vk_error_string(bind_err))
+			return 0
+		}
+		for dispatch in 0..<warmup_dispatches {
+			params.output_offset = u32(dispatch*n)
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&command, u32((n+3)/4))
+		}
+		if submit_err := cmd_end_and_submit(&command); submit_err != .None {
+			testing.expectf(t, false, "F32 GEMV warmup submit: %s", vk_error_string(submit_err))
+			return 0
+		}
 	}
 	for pass in 0..<QWEN4_F32_GEMV_BENCH_PASSES {
 		pass_cmd, pass_err := cmd_begin(ctx)
