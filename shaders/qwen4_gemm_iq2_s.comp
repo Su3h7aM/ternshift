@@ -1,3 +1,0 @@
-#version 460
-#define QWEN4_IQ2_S_BATCH
-#include "qwen4_gemm_iq_s.glsl"

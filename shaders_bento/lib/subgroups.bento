@@ -1,0 +1,51 @@
+module subgroups;
+
+import std;
+
+export enum SubgroupMode {
+	Native,
+	Portable,
+	Subgroup,
+}
+
+export feature SubgroupSpec {
+	Mode: SubgroupMode,
+}
+
+export const WG_MEM_ORDERED: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+
+export fn wg_barrier() {
+	std::barrier(.Workgroup, .Workgroup, WG_MEM_ORDERED);
+}
+
+// Reduce a single f32 across 64 lanes of a workgroup.
+// - Native: fixed Wave64 subgroup -> single hardware simdgroup_add, zero barriers.
+// - Subgroup: any subgroup size dividing 64 -> simdgroup_add + 1 LDS barrier.
+// - Portable: pure LDS tree, no subgroup ops.
+export fn reduce_sum_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f32 with (simd: std::SimdGroup) {
+	const if SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(val, .Reduce);
+	} else const if SubgroupSpec.Mode == .Subgroup {
+		let sum = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = sum;
+		}
+		wg_barrier();
+		let total: f32 = 0.0;
+		for let i: u32 = 0; i < simd.count; i += 1 {
+			total += scratch[i];
+		}
+		return total;
+	} else {
+		scratch[lane] = val;
+		wg_barrier();
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if lane < step {
+				scratch[lane] += scratch[lane + step];
+			}
+			wg_barrier();
+		}
+		return scratch[0];
+	}
+}

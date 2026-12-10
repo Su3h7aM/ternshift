@@ -1,3 +1,0 @@
-#version 460
-#define IQ_TILED_IQ2_XS
-#include "qwen4_gemm_iq_tiled.glsl"

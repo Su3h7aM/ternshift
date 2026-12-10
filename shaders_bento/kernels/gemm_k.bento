@@ -1,0 +1,411 @@
+import std;
+import quant_k;
+
+// Unified software-pipelined LDS-tiled GEMM for K-quants, Q8_0, and BF16:
+//   Y[t, n] = sum_k X[t, k] * W[n, k]^T
+//
+// Replaces 5 separate GLSL shaders (1,038 LOC):
+//   gemm_q4_k.comp, gemm_q5_k.comp, gemm_q6_k.comp,
+//   qwen4_gemm_q8_0.comp, qwen4_gemm_bf16.comp
+//
+// Optimizations over GLSL:
+// - Shared quant_k scale/unpack primitives
+// - Software-pipelined prefetch for ALL 5 formats (including BF16)
+// - Uniform live-column FMA pruning: partial token tiles (1..16, 17..32, 33..48)
+//   skip dead register columns via uniform scalar branches (up to 4x less FMA!)
+
+enum KFormat {
+	Q4_K,
+	Q5_K,
+	Q6_K,
+	Q8_0,
+	BF16,
+}
+
+feature GemmSpec {
+	Format: KFormat,
+}
+
+const TILE_ROWS: u32 = 128;
+const TILE_TOKENS: u32 = 64;
+const ROW_SLOTS: u32 = 17;
+const WG_ORDERED: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+
+[[layout(.Std430)]]
+struct Params {
+	n:        u32,
+	k:        u32,
+	n_tokens: u32,
+}
+
+struct BindingsVec4 {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32x4,
+	[[storage(1)]]   activations: [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+}
+
+struct BindingsWords {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   activations: [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+}
+
+fn load_u32x4_from_words(words: &storage [array; _]u32, base: u32) -> u32x4 {
+	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
+	let tile_w: workgroup [array; 2176]f32x2;
+	let tile_x: workgroup [array; 1088]f32x2;
+
+	let tid = wg.thread.id.x;
+	let row_group = tid & 15;
+	let token_group = tid >> 4;
+	let row_base = wg.id.x * TILE_ROWS;
+	let token_base = wg.id.y * TILE_TOKENS;
+
+	let n = cs.pc.n;
+	let k = cs.pc.k;
+	let n_tokens = cs.pc.n_tokens;
+
+	let blocks_per_row = k >> 8;
+	let units_per_row = k >> 5;
+	let token_stride = k >> 2;
+
+	let stages_weight = tid < TILE_ROWS;
+	let weight_row = std::min(row_base + tid, n - 1);
+	let row_in_bounds = (row_base + tid) < n;
+	let row_block = weight_row * blocks_per_row;
+
+	// Activation staging: 4 threads per token row, 2 f32x4 each.
+	let stage_token = token_base + (tid >> 2);
+	let stage_quarter = tid & 3;
+	let stage_upper = stage_quarter >> 1;
+	let stage_token_live = stage_token < n_tokens;
+
+	// Uniform live-column count (1..4) for partial tail / small-M tiles.
+	let rem_tokens = token_base < n_tokens ? (n_tokens - token_base) : 0;
+	let live_cols = rem_tokens > 48 ? 4 : (rem_tokens > 32 ? 3 : (rem_tokens > 16 ? 2 : 1));
+
+	let acc: [array; 8][array; 4]f32;
+	for let i: u32 = 0; i < 8; i += 1 {
+		for let j: u32 = 0; j < 4; j += 1 {
+			acc[i][j] = 0.0;
+		}
+	}
+
+	// Prefetch state (unused fields eliminated by const if).
+	let w_header = u32x4 { 0, 0, 0, 0 };
+	let w_qh_v = u32x4 { 0, 0, 0, 0 };
+	let w_qs = u32x4 { 0, 0, 0, 0 };
+	let w_ql: [array; 5]u32;
+	let w_qh_a: [array; 5]u32;
+	let w_scale: [array; 3]u32;
+	let w_d: u32 = 0;
+	let w_shift: u32 = 0;
+	let w_q8: [array; 9]u32;
+	let w_bf16: [array; 16]u32;
+	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+
+	let row_byte_q6 = row_block * quant_k::Q6K_BLOCK_BYTES;
+	let row_block_q8 = weight_row * units_per_row;
+	let weight_stride_bf16 = k >> 1;
+
+	// --- Slice 0 prefetch ---
+	if units_per_row > 0 {
+		thread if stages_weight {
+			const if GemmSpec.Format == .Q4_K {
+				let base_w = row_block * (quant_k::Q4K_BLOCK_VECTORS * 4);
+				w_header = load_u32x4_from_words(&cs.weights, base_w);
+				w_qs = load_u32x4_from_words(&cs.weights, base_w + 4);
+			} else const if GemmSpec.Format == .Q5_K {
+				let base_w = row_block * (quant_k::Q5K_BLOCK_VECTORS * 4);
+				w_header = load_u32x4_from_words(&cs.weights, base_w);
+				w_qh_v = load_u32x4_from_words(&cs.weights, base_w + 4);
+				w_qs = load_u32x4_from_words(&cs.weights, base_w + 12);
+			} else const if GemmSpec.Format == .Q6_K {
+				w_shift = (row_byte_q6 & 3) * 8;
+				let ql_word = row_byte_q6 >> 2;
+				let qh_word = (row_byte_q6 + 128) >> 2;
+				let sc_word = (row_byte_q6 + 192) >> 2;
+				for let i: u32 = 0; i < 5; i += 1 {
+					w_ql[i] = cs.weights[ql_word + i];
+					w_qh_a[i] = cs.weights[qh_word + i];
+				}
+				for let i: u32 = 0; i < 3; i += 1 {
+					w_scale[i] = cs.weights[sc_word + i];
+				}
+				w_d = cs.weights[(row_byte_q6 + 208) >> 2];
+			} else const if GemmSpec.Format == .Q8_0 {
+				let word_base = (row_block_q8 * quant_k::Q8_0_BLOCK_BYTES) >> 2;
+				for let i: u32 = 0; i < 9; i += 1 {
+					w_q8[i] = cs.weights[word_base + i];
+				}
+			} else {
+				let block_word = weight_row * weight_stride_bf16;
+				for let i: u32 = 0; i < 16; i += 1 {
+					w_bf16[i] = cs.weights[block_word + i];
+				}
+			}
+		}
+
+		thread if stage_token_live {
+			let src: u32 = 0;
+			const if GemmSpec.Format == .Q4_K || GemmSpec.Format == .Q5_K {
+				src = stage_token * token_stride + quant_k::slice_xbase_q45(0) + stage_upper * 8 + (stage_quarter & 1) * 2;
+			} else const if GemmSpec.Format == .Q6_K {
+				src = stage_token * token_stride + quant_k::slice_xbase_q6(0) + stage_upper * 16 + (stage_quarter & 1) * 2;
+			} else {
+				src = stage_token * token_stride + stage_quarter * 2;
+			}
+			x_a = cs.activations[src];
+			x_b = cs.activations[src + 1];
+		}
+	}
+
+	// --- Main pipelined K-loop ---
+	workgroup for let slice: u32 = 0; slice < units_per_row; slice += 1 {
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+
+		// Publish prefetched weight slice into tile_w
+		thread if stages_weight {
+			let slot = tid * ROW_SLOTS;
+			const if GemmSpec.Format == .Q4_K {
+				let chunk = (slice & 7) >> 1;
+				let ks = quant_k::decode_k_scales(w_header, chunk);
+				let packed: [array; 4]u32;
+				packed[0] = w_qs.x;
+				packed[1] = w_qs.y;
+				packed[2] = w_qs.z;
+				packed[3] = w_qs.w;
+				for let d: u32 = 0; d < 4; d += 1 {
+					let word = packed[d];
+					let low = std::fma(ks.scale_low, quant_k::unpack_u8x4(word & 0x0f0f0f0f), ks.nbias_low);
+					let high = std::fma(ks.scale_high, quant_k::unpack_u8x4((word >> 4) & 0x0f0f0f0f), ks.nbias_high);
+					tile_w[slot + d * 2] = low.xy;
+					tile_w[slot + d * 2 + 1] = low.zw;
+					tile_w[slot + 8 + d * 2] = high.xy;
+					tile_w[slot + 8 + d * 2 + 1] = high.zw;
+				}
+			} else const if GemmSpec.Format == .Q5_K {
+				let chunk = (slice & 7) >> 1;
+				let group = chunk * 2;
+				let shift_low = group;
+				let shift_high = group + 1;
+				let ks = quant_k::decode_k_scales(w_header, chunk);
+				let packed: [array; 4]u32;
+				packed[0] = w_qs.x;
+				packed[1] = w_qs.y;
+				packed[2] = w_qs.z;
+				packed[3] = w_qs.w;
+				let fifth: [array; 4]u32;
+				fifth[0] = w_qh_v.x;
+				fifth[1] = w_qh_v.y;
+				fifth[2] = w_qh_v.z;
+				fifth[3] = w_qh_v.w;
+				for let d: u32 = 0; d < 4; d += 1 {
+					let word = packed[d];
+					let plane = fifth[d];
+					let lo_q = (word & 0x0f0f0f0f) | (((plane >> shift_low) & 0x01010101) << 4);
+					let hi_q = ((word >> 4) & 0x0f0f0f0f) | (((plane >> shift_high) & 0x01010101) << 4);
+					let low = std::fma(ks.scale_low, quant_k::unpack_u8x4(lo_q), ks.nbias_low);
+					let high = std::fma(ks.scale_high, quant_k::unpack_u8x4(hi_q), ks.nbias_high);
+					tile_w[slot + d * 2] = low.xy;
+					tile_w[slot + d * 2 + 1] = low.zw;
+					tile_w[slot + 8 + d * 2] = high.xy;
+					tile_w[slot + 8 + d * 2 + 1] = high.zw;
+				}
+			} else const if GemmSpec.Format == .Q6_K {
+				let quarter = slice & 3;
+				let shift_low = (quarter >> 1) * 2;
+				let shift_high = shift_low + 4;
+				let d = std::unpack_half2x16(quant_k::funnel_u32(w_d, 0, w_shift) & 0xffff).x;
+				let sc_lo_b = (quant_k::funnel_u32(w_scale[0], w_scale[1], w_shift) >> (quarter * 8)) & 0xff;
+				let sc_hi_b = (quant_k::funnel_u32(w_scale[1], w_scale[2], w_shift) >> (quarter * 8)) & 0xff;
+				let sl = d * ((((sc_lo_b << 24) as i32) >> 24) as f32);
+				let sh = d * ((((sc_hi_b << 24) as i32) >> 24) as f32);
+				let scale_low4 = f32x4 { sl, sl, sl, sl };
+				let scale_high4 = f32x4 { sh, sh, sh, sh };
+				let nbias_low4 = scale_low4 * -32.0;
+				let nbias_high4 = scale_high4 * -32.0;
+				for let w4: u32 = 0; w4 < 4; w4 += 1 {
+					let ql = quant_k::funnel_u32(w_ql[w4], w_ql[w4 + 1], w_shift);
+					let qh = quant_k::funnel_u32(w_qh_a[w4], w_qh_a[w4 + 1], w_shift);
+					let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_low) & 0x03030303) << 4);
+					let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_high) & 0x03030303) << 4);
+					let low = std::fma(scale_low4, quant_k::unpack_u8x4(lo_q), nbias_low4);
+					let high = std::fma(scale_high4, quant_k::unpack_u8x4(hi_q), nbias_high4);
+					tile_w[slot + w4 * 2] = low.xy;
+					tile_w[slot + w4 * 2 + 1] = low.zw;
+					tile_w[slot + 8 + w4 * 2] = high.xy;
+					tile_w[slot + 8 + w4 * 2 + 1] = high.zw;
+				}
+			} else const if GemmSpec.Format == .Q8_0 {
+				if row_in_bounds {
+					let scale_shift = ((row_block_q8 + slice) & 1) * 16;
+					let payload_shift = 16 - scale_shift;
+					let carry_mask = 0xffff >> scale_shift;
+					let d = std::unpack_half2x16(w_q8[0] >> scale_shift).x;
+					for let w: u32 = 0; w < 8; w += 1 {
+						let packed = ((w_q8[w] >> 16) & carry_mask) | (w_q8[w + 1] << payload_shift);
+						let q = quant_k::unpack_i8x4(packed) * d;
+						tile_w[slot + w * 2] = q.xy;
+						tile_w[slot + w * 2 + 1] = q.zw;
+					}
+				} else {
+					for let ks: u32 = 0; ks < 16; ks += 1 {
+						tile_w[slot + ks] = f32x2 { 0.0, 0.0 };
+					}
+				}
+			} else {
+				if row_in_bounds {
+					for let w: u32 = 0; w < 16; w += 1 {
+						tile_w[slot + w] = quant_k::unpack_bf16x2(w_bf16[w]);
+					}
+				} else {
+					for let ks: u32 = 0; ks < 16; ks += 1 {
+						tile_w[slot + ks] = f32x2 { 0.0, 0.0 };
+					}
+				}
+			}
+		}
+
+		// Publish prefetched activation slice into tile_x
+		let x_slot = (tid >> 2) * ROW_SLOTS + stage_quarter * 4;
+		tile_x[x_slot] = x_a.xy;
+		tile_x[x_slot + 1] = x_a.zw;
+		tile_x[x_slot + 2] = x_b.xy;
+		tile_x[x_slot + 3] = x_b.zw;
+
+		// Issue next slice's loads before barrier + FMA
+		let next = slice + 1;
+		if next < units_per_row {
+			thread if stages_weight {
+				const if GemmSpec.Format == .Q4_K {
+					let base_w = (row_block + (next >> 3)) * (quant_k::Q4K_BLOCK_VECTORS * 4);
+					w_header = load_u32x4_from_words(&cs.weights, base_w);
+					w_qs = load_u32x4_from_words(&cs.weights, base_w + (1 + (next & 7)) * 4);
+				} else const if GemmSpec.Format == .Q5_K {
+					let base_w = (row_block + (next >> 3)) * (quant_k::Q5K_BLOCK_VECTORS * 4);
+					w_header = load_u32x4_from_words(&cs.weights, base_w);
+					w_qh_v = load_u32x4_from_words(&cs.weights, base_w + (1 + (next & 1)) * 4);
+					w_qs = load_u32x4_from_words(&cs.weights, base_w + (3 + (next & 7)) * 4);
+				} else const if GemmSpec.Format == .Q6_K {
+					let next_byte = (row_block + (next >> 3)) * quant_k::Q6K_BLOCK_BYTES;
+					w_shift = (next_byte & 3) * 8;
+					let next_ql = (next_byte + (next & 7) * 16) >> 2;
+					let next_qh = (next_byte + 128 + ((next & 7) >> 2) * 32 + (next & 1) * 16) >> 2;
+					let next_sc = (next_byte + 192 + ((next & 7) >> 2) * 8) >> 2;
+					for let i: u32 = 0; i < 5; i += 1 {
+						w_ql[i] = cs.weights[next_ql + i];
+						w_qh_a[i] = cs.weights[next_qh + i];
+					}
+					for let i: u32 = 0; i < 3; i += 1 {
+						w_scale[i] = cs.weights[next_sc + i];
+					}
+					w_d = cs.weights[(next_byte + 208) >> 2];
+				} else const if GemmSpec.Format == .Q8_0 {
+					let word_base = ((row_block_q8 + next) * quant_k::Q8_0_BLOCK_BYTES) >> 2;
+					for let i: u32 = 0; i < 9; i += 1 {
+						w_q8[i] = cs.weights[word_base + i];
+					}
+				} else {
+					let block_word = weight_row * weight_stride_bf16 + next * 16;
+					for let i: u32 = 0; i < 16; i += 1 {
+						w_bf16[i] = cs.weights[block_word + i];
+					}
+				}
+			}
+
+			thread if stage_token_live {
+				let src: u32 = 0;
+				const if GemmSpec.Format == .Q4_K || GemmSpec.Format == .Q5_K {
+					src = stage_token * token_stride + quant_k::slice_xbase_q45(next) + stage_upper * 8 + (stage_quarter & 1) * 2;
+				} else const if GemmSpec.Format == .Q6_K {
+					src = stage_token * token_stride + quant_k::slice_xbase_q6(next) + stage_upper * 16 + (stage_quarter & 1) * 2;
+				} else {
+					src = stage_token * token_stride + next * 8 + stage_quarter * 2;
+				}
+				x_a = cs.activations[src];
+				x_b = cs.activations[src + 1];
+			}
+		}
+
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+
+		// --- 8 rows x (1..4) live token columns register tile ---
+		if live_cols == 4 {
+			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+				let w: [array; 8]f32x2;
+				let x: [array; 4]f32x2;
+				for let i: u32 = 0; i < 8; i += 1 {
+					w[i] = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
+				}
+				for let j: u32 = 0; j < 4; j += 1 {
+					x[j] = tile_x[(token_group + j * 16) * ROW_SLOTS + kstep];
+				}
+				for let i: u32 = 0; i < 8; i += 1 {
+					for let j: u32 = 0; j < 4; j += 1 {
+						acc[i][j] = std::fma(w[i].x, x[j].x, acc[i][j]);
+						acc[i][j] = std::fma(w[i].y, x[j].y, acc[i][j]);
+					}
+				}
+			}
+		} else if live_cols == 3 {
+			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+				let w: [array; 8]f32x2;
+				let x: [array; 3]f32x2;
+				for let i: u32 = 0; i < 8; i += 1 {
+					w[i] = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
+				}
+				for let j: u32 = 0; j < 3; j += 1 {
+					x[j] = tile_x[(token_group + j * 16) * ROW_SLOTS + kstep];
+				}
+				for let i: u32 = 0; i < 8; i += 1 {
+					for let j: u32 = 0; j < 3; j += 1 {
+						acc[i][j] = std::fma(w[i].x, x[j].x, acc[i][j]);
+						acc[i][j] = std::fma(w[i].y, x[j].y, acc[i][j]);
+					}
+				}
+			}
+		} else if live_cols == 2 {
+			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+				let x0 = tile_x[token_group * ROW_SLOTS + kstep];
+				let x1 = tile_x[(token_group + 16) * ROW_SLOTS + kstep];
+				for let i: u32 = 0; i < 8; i += 1 {
+					let wi = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
+					acc[i][0] = std::fma(wi.x, x0.x, acc[i][0]);
+					acc[i][0] = std::fma(wi.y, x0.y, acc[i][0]);
+					acc[i][1] = std::fma(wi.x, x1.x, acc[i][1]);
+					acc[i][1] = std::fma(wi.y, x1.y, acc[i][1]);
+				}
+			}
+		} else {
+			for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+				let x0 = tile_x[token_group * ROW_SLOTS + kstep];
+				for let i: u32 = 0; i < 8; i += 1 {
+					let wi = tile_w[(row_group + i * 16) * ROW_SLOTS + kstep];
+					acc[i][0] = std::fma(wi.x, x0.x, acc[i][0]);
+					acc[i][0] = std::fma(wi.y, x0.y, acc[i][0]);
+				}
+			}
+		}
+	}
+
+	// Store live outputs
+	for let i: u32 = 0; i < 8; i += 1 {
+		let out_row = row_base + row_group + i * 16;
+		thread if out_row < n {
+			for let j: u32 = 0; j < 4; j += 1 {
+				let out_token = token_base + token_group + j * 16;
+				thread if out_token < n_tokens {
+					cs.output_data[out_token * n + out_row] = acc[i][j];
+				}
+			}
+		}
+	}
+}

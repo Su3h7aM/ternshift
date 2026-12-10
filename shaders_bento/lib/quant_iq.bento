@@ -1,0 +1,86 @@
+module quant_iq;
+
+import std;
+import quant_k;
+
+export fn read_u32(words: &storage [array; _]u32, byte_off: u32) -> u32 {
+	let w = byte_off >> 2;
+	let s = (byte_off & 3) * 8;
+	let lo = words[w];
+	if s == 0 {
+		return lo;
+	}
+	let hi = words[w + 1];
+	return (lo >> s) | (hi << (32 - s));
+}
+
+export fn read_u16(words: &storage [array; _]u32, byte_off: u32) -> u32 {
+	let w = byte_off >> 2;
+	let s = (byte_off & 3) * 8;
+	let lo = words[w];
+	if s <= 16 {
+		return (lo >> s) & 0xffff;
+	}
+	let hi = words[w + 1];
+	return ((lo >> 24) | (hi << 8)) & 0xffff;
+}
+
+export fn read_u8(words: &storage [array; _]u32, byte_off: u32) -> u32 {
+	let w = byte_off >> 2;
+	let s = (byte_off & 3) * 8;
+	return (words[w] >> s) & 0xff;
+}
+
+export fn ksigns_from_7bit(s7: u32) -> u32 {
+	return s7 | ((std::bit_count(s7) & 1) << 7);
+}
+
+export struct Pair4 {
+	v0: f32x4,
+	v1: f32x4,
+}
+
+export fn unpack_signed8(g0: u32, g1: u32, signs: u32) -> Pair4 {
+	let a = quant_k::unpack_u8x4(g0);
+	let b = quant_k::unpack_u8x4(g1);
+	let v0 = f32x4 {
+		(signs & 1) != 0 ? -a.x : a.x,
+		(signs & 2) != 0 ? -a.y : a.y,
+		(signs & 4) != 0 ? -a.z : a.z,
+		(signs & 8) != 0 ? -a.w : a.w,
+	};
+	let v1 = f32x4 {
+		(signs & 16) != 0 ? -b.x : b.x,
+		(signs & 32) != 0 ? -b.y : b.y,
+		(signs & 64) != 0 ? -b.z : b.z,
+		(signs & 128) != 0 ? -b.w : b.w,
+	};
+	return Pair4 { .v0 = v0, .v1 = v1 };
+}
+
+export fn dot_signed8(g0: u32, g1: u32, signs: u32, x0: f32x4, x1: f32x4) -> f32 {
+	let p = unpack_signed8(g0, g1, signs);
+	return std::dot(p.v0, x0) + std::dot(p.v1, x1);
+}
+
+export fn unpack_iq1_8(g16: u32, delta: f32) -> Pair4 {
+	let g = g16 as i32;
+	let v0 = f32x4 {
+		(std::bitfield_extract(g, 0, 2) as f32) + delta,
+		(std::bitfield_extract(g, 2, 2) as f32) + delta,
+		(std::bitfield_extract(g, 4, 2) as f32) + delta,
+		(std::bitfield_extract(g, 6, 2) as f32) + delta,
+	};
+	let v1 = f32x4 {
+		(std::bitfield_extract(g, 8, 2) as f32) + delta,
+		(std::bitfield_extract(g, 10, 2) as f32) + delta,
+		(std::bitfield_extract(g, 12, 2) as f32) + delta,
+		(std::bitfield_extract(g, 14, 2) as f32) + delta,
+	};
+	return Pair4 { .v0 = v0, .v1 = v1 };
+}
+
+export fn dot_iq1_8(g16: u32, delta: f32, x0: f32x4, x1: f32x4) -> f32 {
+	let p = unpack_iq1_8(g16, delta);
+	return std::dot(p.v0, x0) + std::dot(p.v1, x1);
+}

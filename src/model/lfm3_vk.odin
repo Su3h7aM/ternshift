@@ -3174,7 +3174,7 @@ lfm3_vk_run_step :: proc(
 		sample = &ex.prefill_timing
 		sample.duration = {}
 	}
-	if ex.ctx.low_priority && prefill {
+	if prefill {
 		ex.recorded_slot = -1
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += LFM3_VK_BALANCED_PREFILL_LAYERS {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count)

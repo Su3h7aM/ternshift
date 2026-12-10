@@ -55,10 +55,6 @@ depends = ["bento-lib"]
 run = '''set -eu
 found=0
 mkdir -p build/shaders build/shaders/sbc
-if [ -x shaders_bento/build.sh ]; then
-  found=1
-  ./shaders_bento/build.sh
-fi
 compile_shader() {
   shader="$1"
   output="$2"
@@ -83,6 +79,10 @@ for shader in shaders/*.comp; do
     compile_shader "$shader" build/shaders/qwen4_moe_route_batch.spv -DQWEN4_BATCH_ROUTER
   fi
 done
+if [ -x shaders_bento/build.sh ]; then
+  found=1
+  ./shaders_bento/build.sh
+fi
 if [ "$found" -eq 0 ]; then
   echo "No compute shaders found; skipping."
 fi'''

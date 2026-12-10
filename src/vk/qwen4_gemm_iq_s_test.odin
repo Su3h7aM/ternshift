@@ -42,7 +42,7 @@ qwen4_gemm_iq_s_matches_dequantized :: proc(t: ^testing.T) {
 		if ok {
 			weight_buffer, weight_ok := qwen4_upload_raw(t, &ctx, bytes, GEMV_WEIGHT_TAIL_BYTES)
 			if weight_ok {
-				token_counts := [?]int{1, 3, 4, 5, 32}
+				token_counts := [?]int{1, 3, 4, 5, 32, 65}
 				for tokens in token_counts {
 					x := make([]f32, tokens*cols)
 					qwen4_fill_activations(x)
@@ -55,7 +55,7 @@ qwen4_gemm_iq_s_matches_dequantized :: proc(t: ^testing.T) {
 							if cmd_bind_buffers(&command, pipeline.set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}) == .None {
 								params := Qwen4_GEMM_IQ4_XS_Params{u32(rows), u32(cols), u32(tokens)}
 								cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-								cmd_dispatch(&command, u32(rows), u32((tokens+3)/4))
+								cmd_dispatch(&command, u32((rows+127)/128), u32((tokens+63)/64))
 								testing.expect(t, cmd_end_and_submit(&command) == .None)
 								got, got_ok := qwen4_download_f32(t, &ctx, &y_buffer, tokens*rows)
 								if got_ok {

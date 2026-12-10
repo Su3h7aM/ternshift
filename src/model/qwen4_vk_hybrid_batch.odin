@@ -688,8 +688,8 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		}
 	}
 	iq_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ2_S, "qwen4_gemm_iq2_s.spv", 0},
-		{.IQ3_S, "qwen4_gemm_iq3_s.spv", 0},
+		{.IQ2_S, "qwen4_gemm_iq2_s.spv", 2048},
+		{.IQ3_S, "qwen4_gemm_iq3_s.spv", 512},
 		{.IQ2_XXS, "qwen4_gemm_iq2_xxs.spv", 512},
 		{.IQ2_XS, "qwen4_gemm_iq2_xs.spv", 1024},
 		{.IQ3_XXS, "qwen4_gemm_iq3_xxs.spv", 256},
@@ -1797,21 +1797,12 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	case .F32:
 		return .Unsupported_Weights
 	}
-	if qwen4_vk_hybrid_batch_iq_gemm_kernel(kernel) {
-		vk.cmd_dispatch(command, u32(rows), u32(qwen4_vk_hybrid_batch_ceil(tokens, 4)))
-		return .None
-	}
 	vk.cmd_dispatch(
 		command,
 		u32(qwen4_vk_hybrid_batch_ceil(rows, 128)),
 		u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)),
 	)
 	return .None
-}
-
-@(private)
-qwen4_vk_hybrid_batch_iq_gemm_kernel :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
-	return kernel == .IQ2_S || kernel == .IQ3_S
 }
 
 @(private)
