@@ -300,15 +300,15 @@ QWEN4_PROJECTION_DTYPES := [8]tensor.DType{.Q8_0, .Q5_K, .Q6_K, .Q4_K, .IQ4_XS, 
 QWEN4_PLE_TABLE_DTYPES := [3]tensor.DType{.IQ4_NL, .Q8_0, .BF16}
 
 @(rodata)
-QWEN4_EXPERT_GATE_DTYPES := [10]tensor.DType{
+QWEN4_EXPERT_GATE_DTYPES := [11]tensor.DType{
 	.IQ4_XS, .Q4_K, .Q5_K, .Q6_K,
-	.IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+	.IQ1_S, .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
 }
 
 @(rodata)
-QWEN4_EXPERT_DOWN_DTYPES := [10]tensor.DType{
+QWEN4_EXPERT_DOWN_DTYPES := [11]tensor.DType{
 	.Q5_K, .Q6_K, .Q4_K, .IQ4_XS,
-	.IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+	.IQ1_S, .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
 }
 
 // qwen4_config_from_file parses every geometry key of a Qwen4 GGUF.

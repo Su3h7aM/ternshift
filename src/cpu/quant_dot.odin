@@ -393,6 +393,40 @@ dot_iq3_s_q8_k :: proc(weights: []quant.Block_IQ3_S, acts: []quant.Block_Q8_K) -
 	return sum
 }
 
+// IQ1_S · Q8_K: 256-element blocks, 1.5625 bpw codebook dot product.
+@(private)
+dot_iq1_s_q8_k :: proc(weights: []quant.Block_IQ1_S, acts: []quant.Block_Q8_K) -> f32 {
+	assert(len(weights) == len(acts), "weight and activation block counts differ")
+	sum := f32(0)
+	for bi in 0..<len(weights) {
+		wb := &weights[bi]
+		yb := &acts[bi]
+		d := quant.f16_to_f32(wb.d)*yb.d
+		sumi1, sumi2: i32
+		for ib in 0..<quant.QK_K/32 {
+			qh := wb.qh[ib]
+			ls := i32(2*((qh >> 12) & 7) + 1)
+			delta := i32(-1) if (qh & 0x8000) != 0 else i32(1)
+			lsum1, lsum2: i32
+			for l in 0..<4 {
+				gidx := u32(wb.qs[4*ib+l]) | (((u32(qh) >> u32(3*l)) & 7) << 8)
+				grid := quant.IQ1S_GRID[gidx]
+				ybase := ib*32 + l*8
+				for j in 0..<8 {
+					q8 := i32(yb.qs[ybase+j])
+					g := i32(i8(u8((grid >> u64(8*j)) & 0xff)))
+					lsum1 += q8*g
+					lsum2 += q8
+				}
+			}
+			sumi1 += ls*lsum1
+			sumi2 += ls*delta*lsum2
+		}
+		sum += d*(f32(sumi1) + quant.IQ1S_DELTA*f32(sumi2))
+	}
+	return sum
+}
+
 // IQ1_M · Q8_K: 256-element blocks, 1.75 bpw codebook dot product.
 @(private)
 dot_iq1_m_q8_k :: proc(weights: []quant.Block_IQ1_M, acts: []quant.Block_Q8_K) -> f32 {

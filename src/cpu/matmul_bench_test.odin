@@ -85,7 +85,7 @@ make_bench_weight :: proc(dtype: tensor.DType, rows, cols: int) -> Mat_Weight {
 				block.qs[j] = i8(i32((i*31+j*17)%255) - 127)
 			}
 		}
-	case .F32, .F16, .BF16, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .Q8_K, .I32, .U32:
+	case .F32, .F16, .BF16, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .Q8_K, .I32, .U32:
 		panic("cpu: no benchmark weight builder for this dtype")
 	}
 	return Mat_Weight{data = data, dtype = dtype, rows = rows, cols = cols}

@@ -65,6 +65,7 @@ test_qwen4_vk_hybrid_batch_gsq_tiled_selection :: proc(t: ^testing.T) {
 		{.IQ2_XXS, .IQ3_S}, {.IQ2_XXS, .IQ2_XS},
 		{.IQ2_XS, .IQ3_S}, {.IQ2_XS, .IQ2_S}, {.IQ2_XS, .IQ3_XXS},
 		{.IQ3_XXS, .IQ3_S}, {.IQ3_XXS, .IQ3_XXS},
+		{.IQ1_S, .IQ1_S}, {.IQ1_S, .IQ2_S},
 		{.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M},
 	}
 	for pair in pairs {
@@ -242,7 +243,7 @@ test_qwen4_vk_hybrid_mixed_iq_prefill_verify_rollback_and_decode :: proc(t: ^tes
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
 	shape := fx.shape
-	formats := [2][2]tensor.DType{{.IQ1_M, .IQ2_XXS}, {.IQ3_S, .IQ2_S}}
+	formats := [2][2]tensor.DType{{.IQ1_S, .IQ1_M}, {.IQ3_S, .IQ2_S}}
 	for &block, layer in fx.weights.blocks {
 		gate_dtype, down_dtype := formats[layer][0], formats[layer][1]
 		rng := Qwen4_Vk_Hybrid_Rng{state = 0xA92C_53D1+u64(layer)*0x100}

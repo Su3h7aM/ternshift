@@ -99,7 +99,7 @@ import vk "../vk"
 
 // QWEN4_VK_HYBRID_GEMV_COUNT is the number of quantized weight formats the
 // executor dispatches.
-QWEN4_VK_HYBRID_GEMV_COUNT :: 13
+QWEN4_VK_HYBRID_GEMV_COUNT :: 14
 
 // QWEN4_VK_HYBRID_DENSE_COUNT is the number of always-resident MoE tensors per
 // block: shared gate, shared up, shared down and the shared gate dot, plus the
@@ -318,6 +318,7 @@ Qwen4_Vk_Hybrid_Gemv :: enum u8 {
 	IQ2_S,
 	IQ3_XXS,
 	IQ3_S,
+	IQ1_S,
 	IQ1_M,
 }
 
@@ -1495,6 +1496,8 @@ qwen4_vk_hybrid_batched_format :: proc(
 @(private)
 qwen4_vk_hybrid_batched_iq_shaders :: proc(dtype: tensor.DType) -> (gate_up, down: string) {
 	#partial switch dtype {
+	case .IQ1_S:
+		return "qwen4_moe_batched_iq1_s_gate_up.spv", "qwen4_moe_batched_iq1_s_down.spv"
 	case .IQ1_M:
 		return "qwen4_moe_batched_iq1_m_gate_up.spv", "qwen4_moe_batched_iq1_m_down.spv"
 	case .IQ2_XXS:
@@ -3640,6 +3643,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		"gemv_iq2_s.spv",
 		"gemv_iq3_xxs.spv",
 		"gemv_iq3_s.spv",
+		"gemv_iq1_s.spv",
 		"gemv_iq1_m.spv",
 	}
 	for name, index in shader_names {
@@ -6484,7 +6488,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 qwen4_vk_hybrid_gemv_read_bytes :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, rows, cols, matrices, inputs: int) -> u64 {
 	dtypes := [Qwen4_Vk_Hybrid_Gemv]tensor.DType {
 		.F32 = .F32, .BF16 = .BF16, .Q8_0 = .Q8_0, .Q4_K = .Q4_K, .Q5_K = .Q5_K, .Q6_K = .Q6_K, .IQ4_XS = .IQ4_XS,
-		.IQ2_XXS = .IQ2_XXS, .IQ2_XS = .IQ2_XS, .IQ2_S = .IQ2_S, .IQ3_XXS = .IQ3_XXS, .IQ3_S = .IQ3_S, .IQ1_M = .IQ1_M,
+		.IQ2_XXS = .IQ2_XXS, .IQ2_XS = .IQ2_XS, .IQ2_S = .IQ2_S, .IQ3_XXS = .IQ3_XXS, .IQ3_S = .IQ3_S, .IQ1_S = .IQ1_S, .IQ1_M = .IQ1_M,
 	}
 	return u64(tensor.dtype_byte_size(dtypes[kernel], cols))*u64(rows)*u64(matrices) +
 		u64(cols)*u64(inputs)*size_of(f32)
@@ -6515,7 +6519,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 		unit_width = 8
 	case .Q8_0:
 		unit_width = 32
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		// These kernels address a superblock through `k >> 8`, so the activation
 		// width must be a whole number of 256-element blocks.
 		unit_width = 256
@@ -6755,6 +6759,8 @@ qwen4_vk_hybrid_dtype_kernel :: proc(dtype: tensor.DType) -> (kernel: Qwen4_Vk_H
 		return .IQ3_XXS, true
 	case .IQ3_S:
 		return .IQ3_S, true
+	case .IQ1_S:
+		return .IQ1_S, true
 	case .IQ1_M:
 		return .IQ1_M, true
 	case .F16, .IQ4_NL, .Q8_K, .I32, .U32:

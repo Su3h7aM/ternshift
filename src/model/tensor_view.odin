@@ -80,6 +80,8 @@ dtype_from_ggml :: proc(kind: gguf.GGML_Type) -> (tensor.DType, bool) {
 		return .IQ3_XXS, true
 	case .IQ3_S:
 		return .IQ3_S, true
+	case .IQ1_S:
+		return .IQ1_S, true
 	case .IQ1_M:
 		return .IQ1_M, true
 	case .I32:

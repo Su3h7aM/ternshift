@@ -416,7 +416,7 @@ qwen4_vk_hybrid_batch_gemm_capable :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, cols: i
 		return false
 	case .BF16, .Q8_0:
 		return cols > 0 && cols%32 == 0
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		return cols > 0 && cols%256 == 0
 	}
 	return false
@@ -623,6 +623,7 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		{.IQ2_XXS, "qwen4_gemm_iq2_xxs.spv", 512},
 		{.IQ2_XS, "qwen4_gemm_iq2_xs.spv", 1024},
 		{.IQ3_XXS, "qwen4_gemm_iq3_xxs.spv", 256},
+		{.IQ1_S, "qwen4_gemm_iq1_s.spv", 1024},
 		{.IQ1_M, "qwen4_gemm_iq1_m.spv", 1024},
 	}
 	for entry in iq_entries {
@@ -1699,7 +1700,7 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	switch kernel {
-	case .BF16, .Q8_0, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .BF16, .Q8_0, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	case .Q4_K, .Q5_K, .Q6_K:
@@ -1728,7 +1729,7 @@ qwen4_vk_hybrid_batch_iq_gemm_kernel :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bo
 @(private)
 qwen4_vk_hybrid_batch_is_iq_gemm_kernel :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
 	#partial switch kernel {
-	case .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S:
+	case .IQ1_S, .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S:
 		return true
 	}
 	return false
@@ -1756,7 +1757,7 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .Q6_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
-	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		return false
 	}
 	return false
@@ -1838,7 +1839,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 			switch kernel {
 			case .Q8_0: rows_per_group = 4
 			case .BF16, .Q6_K: rows_per_group = 16
-			case .F32, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+			case .F32, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 			}
 		}
 		if rows_per_group != 0 && spec_pipeline.pipeline != 0 {

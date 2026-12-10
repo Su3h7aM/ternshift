@@ -107,7 +107,8 @@ qwen4_gemm_iq_tiled_matches_dequantized :: proc(t: ^testing.T) {
 		grid_words:  u32,
 		is_iq1_m:    bool,
 	}
-	cases := [4]Case{
+	cases := [5]Case{
+		{"IQ1_S",   "qwen4_gemm_iq1_s.spv",   size_of(quant.Block_IQ1_S),   1024, false},
 		{"IQ1_M",   "qwen4_gemm_iq1_m.spv",   size_of(quant.Block_IQ1_M),   1024, true},
 		{"IQ2_XXS", "qwen4_gemm_iq2_xxs.spv", size_of(quant.Block_IQ2_XXS),  512, false},
 		{"IQ2_XS",  "qwen4_gemm_iq2_xs.spv",  size_of(quant.Block_IQ2_XS),  1024, false},
@@ -171,6 +172,8 @@ qwen4_gemm_iq_tiled_matches_dequantized :: proc(t: ^testing.T) {
 			decoded := make([]f32, rows * cols)
 			defer delete(decoded)
 			switch entry.name {
+			case "IQ1_S":
+				quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, raw), decoded)
 			case "IQ1_M":
 				quant.dequantize_row_iq1_m(slice.reinterpret([]quant.Block_IQ1_M, raw), decoded)
 			case "IQ2_XXS":

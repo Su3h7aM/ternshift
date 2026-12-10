@@ -97,5 +97,6 @@ TEST_DTYPES := []tensor.DType {
 	.IQ2_S,
 	.IQ3_XXS,
 	.IQ3_S,
+	.IQ1_S,
 	.IQ1_M,
 }

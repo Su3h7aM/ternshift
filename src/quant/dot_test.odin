@@ -232,6 +232,11 @@ test_iq_lowbit_dot_kernels :: proc(t: ^testing.T) {
 	expect_dot_close(t, vec_dot_iq3_s_q8_k(b3s[:], q8_k[:]), vec_dot_iq3_s_q8_k_ref(b3s[:], q8_k[:]))
 	expect_dot_close(t, vec_dot_iq3_s_f32(b3s[:], x[:]), vec_dot_iq3_s_q8_k(b3s[:], q8_k[:]))
 
+	b1s: [1]Block_IQ1_S
+	fill_std((cast([^]u8)&b1s[0])[:size_of(Block_IQ1_S)])
+	expect_dot_close(t, vec_dot_iq1_s_q8_k(b1s[:], q8_k[:]), vec_dot_iq1_s_q8_k_ref(b1s[:], q8_k[:]))
+	expect_dot_close(t, vec_dot_iq1_s_f32(b1s[:], x[:]), vec_dot_iq1_s_q8_k(b1s[:], q8_k[:]))
+
 	b1m: [1]Block_IQ1_M
 	for j in 0..<32 {
 		b1m[0].qs[j] = u8((j*37 + 13) & 0xff)

@@ -339,6 +339,28 @@ vec_dot_iq3_s_q8_k :: proc(weights: []Block_IQ3_S, activations: []Block_Q8_K) ->
 	return sum
 }
 
+vec_dot_iq1_s_q8_k_ref :: proc(weights: []Block_IQ1_S, activations: []Block_Q8_K) -> f32 {
+	assert(len(weights) == len(activations))
+	sum: f32
+	for i in 0..<len(weights) {
+		w := dequantize_iq1_s(weights[i])
+		x := dequantize_q8_k(activations[i])
+		sum += dot_f32_scalar_raw(w[:], x[:])
+	}
+	return sum
+}
+
+vec_dot_iq1_s_q8_k :: proc(weights: []Block_IQ1_S, activations: []Block_Q8_K) -> f32 {
+	assert(len(weights) == len(activations))
+	sum: f32
+	for i in 0..<len(weights) {
+		w := dequantize_iq1_s(weights[i])
+		x := dequantize_q8_k(activations[i])
+		sum += dot_f32_simd_raw(w[:], x[:])
+	}
+	return sum
+}
+
 vec_dot_iq1_m_q8_k_ref :: proc(weights: []Block_IQ1_M, activations: []Block_Q8_K) -> f32 {
 	assert(len(weights) == len(activations))
 	sum: f32
@@ -505,6 +527,18 @@ vec_dot_iq3_s_f32 :: proc(weights: []Block_IQ3_S, activations: []f32) -> f32 {
 		w := weights[i:i+1]
 		x_row := [1]Block_Q8_K{x}
 		sum += vec_dot_iq3_s_q8_k(w, x_row[:])
+	}
+	return sum
+}
+
+vec_dot_iq1_s_f32 :: proc(weights: []Block_IQ1_S, activations: []f32) -> f32 {
+	assert(len(activations) == len(weights)*QK_K)
+	sum: f32
+	for i in 0..<len(weights) {
+		x := quantize_q8_k_block(activations[i*QK_K:(i+1)*QK_K])
+		w := weights[i:i+1]
+		x_row := [1]Block_Q8_K{x}
+		sum += vec_dot_iq1_s_q8_k(w, x_row[:])
 	}
 	return sum
 }

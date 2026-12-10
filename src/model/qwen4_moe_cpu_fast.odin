@@ -966,7 +966,7 @@ qwen4_moe_cpu_expert_count :: proc(block: ^Qwen4_Block_Weights) -> int {
 qwen4_moe_cpu_supported_dtype :: proc(dtype: tensor.DType) -> bool {
 	switch dtype {
 	case .F32, .F16, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ4_NL,
-	     .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	     .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		return true
 	case .Q8_K, .I32, .U32:
 		return false

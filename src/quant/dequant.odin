@@ -243,6 +243,27 @@ dequantize_iq3_s :: proc(block: Block_IQ3_S) -> [QK_K]f32 {
 	return dst
 }
 
+dequantize_iq1_s :: proc(block: Block_IQ1_S) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for ib in 0..<8 {
+		qh := block.qh[ib]
+		dl := d * f32(2*((qh >> 12) & 7) + 1)
+		delta := -IQ1S_DELTA if (qh & 0x8000) != 0 else IQ1S_DELTA
+		qs_base := ib * 4
+		for l in 0..<4 {
+			idx := u16(block.qs[qs_base+l]) | (((qh >> u16(3*l)) & 7) << 8)
+			grid := IQ1S_GRID[idx]
+			ybase := ib*32 + l*8
+			for j in 0..<8 {
+				g := i8(u8((grid >> u64(8*j)) & 0xff))
+				dst[ybase+j] = dl * (f32(g) + delta)
+			}
+		}
+	}
+	return dst
+}
+
 dequantize_iq1_m :: proc(block: Block_IQ1_M) -> [QK_K]f32 {
 	dst: [QK_K]f32
 	sc: [4]u16
@@ -393,6 +414,14 @@ dequantize_row_iq3_s :: proc(src: []Block_IQ3_S, dst: []f32) {
 	assert(len(dst) == len(src)*QK_K)
 	for block, i in src {
 		values := dequantize_iq3_s(block)
+		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_iq1_s :: proc(src: []Block_IQ1_S, dst: []f32) {
+	assert(len(dst) == len(src)*QK_K)
+	for block, i in src {
+		values := dequantize_iq1_s(block)
 		copy(dst[i*QK_K:], values[:])
 	}
 }

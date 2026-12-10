@@ -208,7 +208,7 @@ fill_test_weight :: proc(data: []u8, dtype: tensor.DType, seed: u32) {
 				block.scales[j] = i8(i32((i*3 + j*5 + int(seed32))%17) - 8)
 			}
 		}
-	case .F32, .F16, .BF16, .Q8_0, .IQ4_NL, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .Q8_K, .I32, .U32:
+	case .F32, .F16, .BF16, .Q8_0, .IQ4_NL, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .Q8_K, .I32, .U32:
 		panic("no synthetic weight builder for this dtype")
 	}
 }

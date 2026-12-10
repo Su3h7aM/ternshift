@@ -171,6 +171,8 @@ qwen4_vk_hybrid_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 		return .IQ3_XXS
 	case .IQ3_S:
 		return .IQ3_S
+	case .IQ1_S:
+		return .IQ1_S
 	case .IQ1_M:
 		return .IQ1_M
 	case .IQ4_NL:
@@ -223,7 +225,7 @@ qwen4_vk_hybrid_encode_row :: proc(dst: []u8, dtype: tensor.DType, values: []f32
 				block.qs[index] = i8(q)
 			}
 		}
-	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
+	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .I32, .U32:
 		panic("test fixture does not encode this dtype")
 	}
 }
@@ -646,7 +648,7 @@ qwen4_vk_hybrid_dequant_row :: proc(dst: []f32, dtype: tensor.DType, data: []u8)
 			values := quant.dequantize_q8_0(block)
 			copy(dst[index*quant.QK8_0:], values[:])
 		}
-	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
+	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .I32, .U32:
 		panic("test reference does not decode this dtype")
 	}
 }
@@ -2305,6 +2307,7 @@ test_qwen4_vk_hybrid_batched_format_selects_supported_dtypes :: proc(t: ^testing
 		{.IQ2_XXS, .IQ3_S}, {.IQ2_XXS, .IQ2_XS},
 		{.IQ2_XS, .IQ3_S}, {.IQ2_XS, .IQ2_S}, {.IQ2_XS, .IQ3_XXS},
 		{.IQ3_XXS, .IQ3_S}, {.IQ3_XXS, .IQ3_XXS},
+		{.IQ1_S, .IQ1_S}, {.IQ1_S, .IQ2_S}, {.IQ3_S, .IQ1_S},
 		{.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M}, {.IQ3_S, .IQ1_M},
 	}) {
 		testing.expect_value(t, qwen4_vk_hybrid_batched_format(pair[0], pair[0], pair[1], 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ)
@@ -2436,6 +2439,9 @@ qwen4_vk_hybrid_fixture_random_expert :: proc(
 		d = 1.0e-4
 	case .IQ2_XXS:
 		block_bytes = size_of(quant.Block_IQ2_XXS)
+		d = 1.0e-4
+	case .IQ1_S:
+		block_bytes = size_of(quant.Block_IQ1_S)
 		d = 1.0e-4
 	case .IQ1_M:
 		block_bytes = size_of(quant.Block_IQ1_M)
@@ -2588,7 +2594,7 @@ test_qwen4_vk_hybrid_batched_parity_iq3_s :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_hybrid_batched_parity_mixed_iq :: proc(t: ^testing.T) {
 	for pair in ([?][2]tensor.DType{
-		{.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M}, {.IQ2_XXS, .IQ2_XS}, {.IQ2_XS, .IQ3_XXS},
+		{.IQ1_S, .IQ1_S}, {.IQ1_S, .IQ2_S}, {.IQ1_M, .IQ2_XXS}, {.IQ1_M, .IQ1_M}, {.IQ2_XXS, .IQ2_XS}, {.IQ2_XS, .IQ3_XXS},
 		{.IQ3_XXS, .IQ3_S}, {.IQ2_S, .IQ2_S},
 	}) {
 		qwen4_vk_hybrid_batched_parity(t, pair[0], pair[1])

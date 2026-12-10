@@ -81,7 +81,7 @@ moe_cpu_fixture_blocks :: proc(data: []u8, dtype: tensor.DType, salt: int) {
 				block.qs[j] = u8((index*73+j*41+salt*19)%256)
 			}
 		}
-	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		block_bytes := tensor.dtype_block_bytes(dtype)
 		n_blocks := len(data) / block_bytes
 		for bi in 0..<n_blocks {
@@ -196,6 +196,8 @@ moe_cpu_fixture_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 		return .IQ3_XXS
 	case .IQ3_S:
 		return .IQ3_S
+	case .IQ1_S:
+		return .IQ1_S
 	case .IQ1_M:
 		return .IQ1_M
 	case .I32, .U32:
@@ -511,7 +513,7 @@ qwen4_moe_cpu_iq_lowbit_buckets_match_reference :: proc(t: ^testing.T) {
 	ff :: 256
 	experts :: 4
 	top_k :: 2
-	for dtype in ([]tensor.DType{.IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M}) {
+	for dtype in ([]tensor.DType{.IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M}) {
 		qwen4_moe_cpu_check_buckets(t, dtype, dim, ff, experts, top_k)
 	}
 }

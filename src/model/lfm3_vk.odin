@@ -818,7 +818,7 @@ lfm3_vk_kernel :: proc(dtype: tensor.DType) -> (Lfm3_Vk_Kernel, bool) {
 		return .Q5_K, true
 	case .Q6_K:
 		return .Q6_K, true
-	case .F32, .F16, .BF16, .Q8_0, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M, .I32, .U32:
+	case .F32, .F16, .BF16, .Q8_0, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .I32, .U32:
 		return .Q4_K, false
 	}
 	return .Q4_K, false

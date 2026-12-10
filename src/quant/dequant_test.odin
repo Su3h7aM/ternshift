@@ -254,6 +254,11 @@ test_iq_dequant_matches_ggml_golden :: proc(t: ^testing.T) {
 	v_iq3_s := dequantize_iq3_s(b_iq3_s)
 	expect_vals(t, "IQ3_S", v_iq3_s[:], -27.5, 16.5, -16.5, 49.5, -77.5, 121.5, -173.0)
 
+	b_iq1_s: Block_IQ1_S
+	fill_standard((cast([^]u8)&b_iq1_s)[:size_of(b_iq1_s)])
+	v_iq1_s := dequantize_iq1_s(b_iq1_s)
+	expect_vals(t, "IQ1_S", v_iq1_s[:], 0.3125, 0.3125, 0.3125, -2.1875, 0.5625, 0.3125, -31.53125)
+
 	b_iq1_m: Block_IQ1_M
 	for j in 0..<32 {
 		b_iq1_m.qs[j] = u8((j*37 + 13) & 0xff)

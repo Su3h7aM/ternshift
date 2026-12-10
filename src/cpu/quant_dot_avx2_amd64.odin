@@ -934,6 +934,78 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq1_s_unpack_group :: #force_inline proc "c" (
+		block: ^quant.Block_IQ1_S,
+		group: int,
+	) -> (grid, delta_vec, scales: x86.__m256i) #no_bounds_check {
+		qh := u32(block.qh[group])
+		base := 4*group
+		grid = x86._mm256_setr_epi64x(
+			i64(quant.IQ1S_GRID[u32(block.qs[base+0]) | ((qh << 8) & 0x700)]),
+			i64(quant.IQ1S_GRID[u32(block.qs[base+1]) | ((qh << 5) & 0x700)]),
+			i64(quant.IQ1S_GRID[u32(block.qs[base+2]) | ((qh << 2) & 0x700)]),
+			i64(quant.IQ1S_GRID[u32(block.qs[base+3]) | ((qh >> 1) & 0x700)]),
+		)
+		delta_vec = x86._mm256_set1_epi16(-1 if (qh & 0x8000) != 0 else 1)
+		ls := i16(2*((qh >> 12) & 7) + 1)
+		scales = x86._mm256_set1_epi16(ls)
+		return
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq1_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ1_S, acts: []quant.Block_Q8_K) -> f32 {
+		assert(len(weights) == len(acts))
+		ones := x86._mm256_set1_epi8(1)
+		sum: f32
+		for &block, index in weights {
+			act := &acts[index]
+			d := quant.f16_to_f32(block.d)
+			acc := x86._mm256_setzero_si256()
+			for group in 0..<quant.QK_K/32 {
+				grid, delta_vec, scales := iq1_s_unpack_group(&block, group)
+				acc = iq1_m_accum_group(acc, load_u8x32(&act.qs[group*32]), grid, delta_vec, scales, ones)
+			}
+			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
+			sum += (d*act.d)*(quant.IQ1S_DELTA*f32(hsum_i32x4(halves)))
+		}
+		return sum
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq1_s_multi_avx2 :: proc(
+		weights: [4][^]quant.Block_IQ1_S,
+		nb: int,
+		acts: [$TL][^]quant.Block_Q8_K,
+		out: [^]f32,
+	) #no_bounds_check {
+		ones := x86._mm256_set1_epi8(1)
+		for row in 0..<4 {
+			for start := 0; start < TL; start += 2 {
+				sums: [2]f32
+				for bi in 0..<nb {
+					block := &weights[row][bi]
+					d := quant.f16_to_f32(block.d)
+					acc: [2]x86.__m256i
+					for group in 0..<quant.QK_K/32 {
+						grid, delta_vec, scales := iq1_s_unpack_group(block, group)
+						#unroll for lane in 0..<2 {
+							act_qs := load_u8x32(&acts[start+lane][bi].qs[group*32])
+							acc[lane] = iq1_m_accum_group(acc[lane], act_qs, grid, delta_vec, scales, ones)
+						}
+					}
+					#unroll for lane in 0..<2 {
+						halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc[lane]), x86._mm256_extracti128_si256(acc[lane], 1))
+						sums[lane] += (d*acts[start+lane][bi].d)*(quant.IQ1S_DELTA*f32(hsum_i32x4(halves)))
+					}
+				}
+				#unroll for lane in 0..<2 {
+					out[row*TL+start+lane] = sums[lane]
+				}
+			}
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
 	iq4_xs_row_n :: proc "c" (
 		w: [^]quant.Block_IQ4_XS,
 		nb: int,

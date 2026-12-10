@@ -84,6 +84,12 @@ Block_IQ3_S :: struct #packed {
 	scales: [QK_K / 64]u8,
 }
 
+Block_IQ1_S :: struct #packed {
+	d:  u16,
+	qs: [QK_K / 8]u8,
+	qh: [QK_K / 32]u16,
+}
+
 Block_IQ1_M :: struct #packed {
 	qs:     [QK_K / 8]u8,
 	qh:     [QK_K / 16]u8,
@@ -153,6 +159,11 @@ Block_IQ1_M :: struct #packed {
 #assert(offset_of(Block_IQ3_S, qh) == 66)
 #assert(offset_of(Block_IQ3_S, signs) == 74)
 #assert(offset_of(Block_IQ3_S, scales) == 106)
+
+#assert(size_of(Block_IQ1_S) == 50)
+#assert(offset_of(Block_IQ1_S, d) == 0)
+#assert(offset_of(Block_IQ1_S, qs) == 2)
+#assert(offset_of(Block_IQ1_S, qh) == 34)
 
 #assert(size_of(Block_IQ1_M) == 56)
 #assert(offset_of(Block_IQ1_M, qs) == 0)

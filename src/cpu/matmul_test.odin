@@ -220,6 +220,66 @@ iq3_xxs_signed_grid_dot :: proc(t: ^testing.T) {
 }
 
 @(test)
+iq1_s_signed_grid_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		// Edge case: -128 activations against -1/+1/0 grid entries and all delta/scale extremes.
+		edge_blocks: [3]quant.Block_IQ1_S
+		edge_acts: [3]quant.Block_Q8_K
+		edge_acts[0].d = 0.0625
+		edge_acts[1].d = -0.03125
+		edge_acts[2].d = 0.125
+		for i in 0..<quant.QK_K {
+			edge_acts[0].qs[i] = -128
+			edge_acts[1].qs[i] = 127 if (i & 1) == 0 else -128
+			edge_acts[2].qs[i] = i8((i*29)%256 - 128)
+		}
+		edge_blocks[0].d = quant.f32_to_f16(0.25)
+		edge_blocks[1].d = quant.f32_to_f16(-0.125)
+		edge_blocks[2].d = quant.f32_to_f16(0.0)
+		for i in 0..<len(edge_blocks[0].qh) {
+			edge_blocks[0].qh[i] = 0xf000 // negative delta, scale 7, high index 0
+			edge_blocks[1].qh[i] = 0x0fff // positive delta, scale 0, high index 7
+			edge_blocks[2].qh[i] = u16(0x8000 | ((i & 7) << 12) | ((i*173) & 0x0fff))
+		}
+		for i in 0..<len(edge_blocks[1].qs) {
+			edge_blocks[1].qs[i] = 0xff
+			edge_blocks[2].qs[i] = u8((i*41 + 9) & 0xff)
+		}
+		testing.expect_value(t, dot_iq1_s_q8_k_avx2(edge_blocks[:], edge_acts[:]), dot_iq1_s_q8_k(edge_blocks[:], edge_acts[:]))
+
+		// Sweep all 2048 IQ1S_GRID entries, delta combinations, and sub-scales.
+		blocks: [3]quant.Block_IQ1_S
+		acts: [3]quant.Block_Q8_K
+		for &act, bi in acts {
+			act.d = f32(bi+1)*0.03125
+			for i in 0..<quant.QK_K {
+				act.qs[i] = i8((i*37 + bi*53)%256 - 128)
+			}
+		}
+		for iteration in 0..<64 {
+			for bi in 0..<3 {
+				blocks[bi].d = quant.f32_to_f16(f32((iteration%7)-3)*0.0625 + 0.03125*f32(bi+1))
+				for group in 0..<8 {
+					qh: u16
+					for l in 0..<4 {
+						idx := (iteration*32 + group*4 + l + bi*7) % 2048
+						blocks[bi].qs[4*group+l] = u8(idx & 0xff)
+						qh |= u16((idx >> 8) & 7) << u16(3*l)
+					}
+					sc := u16((iteration + group*5 + bi*3) % 8)
+					qh |= sc << 12
+					if ((iteration + group + bi) & 1) != 0 {
+						qh |= 0x8000
+					}
+					blocks[bi].qh[group] = qh
+				}
+			}
+			testing.expect_value(t, dot_iq1_s_q8_k_avx2(blocks[:], acts[:]), dot_iq1_s_q8_k(blocks[:], acts[:]))
+		}
+	}
+}
+
+@(test)
 iq1_m_signed_grid_dot :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		pack_iq1_m_scales :: proc(d_val: f32, sub_scales: [16]u16) -> [8]u8 {
@@ -442,6 +502,42 @@ iq_lowbit_multi_activation_dot :: proc(t: ^testing.T) {
 			for r in 0..<4 {
 				for l in 0..<8 {
 					want := dot_iq3_xxs_q8_k(weights[r][:], activations[l][:])
+					testing.expect_value(t, out8[r][l], want)
+					if l < 4 {
+						testing.expect_value(t, out4[r][l], want)
+					}
+					if l < 2 {
+						testing.expect_value(t, out2[r][l], want)
+					}
+				}
+			}
+		}
+
+		// IQ1_S
+		{
+			weights: [4][3]quant.Block_IQ1_S
+			wptrs: [4][^]quant.Block_IQ1_S
+			for &row, r in weights {
+				wptrs[r] = &row[0]
+				for &b, bi in row {
+					b.d = quant.f32_to_f16(0.02 + 0.01*f32(r+bi))
+					for i in 0..<32 {
+						b.qs[i] = u8((r*67 + bi*31 + i*37 + 13) & 0xff)
+					}
+					for i in 0..<8 {
+						b.qh[i] = u16((r*251 + bi*97 + i*193 + 7) & 0xffff)
+					}
+				}
+			}
+			out8: [4][8]f32
+			out4: [4][4]f32
+			out2: [4][2]f32
+			dot_iq1_s_multi_avx2(wptrs, 3, act_ptrs, &out8[0][0])
+			dot_iq1_s_multi_avx2(wptrs, 3, act4, &out4[0][0])
+			dot_iq1_s_multi_avx2(wptrs, 3, act2, &out2[0][0])
+			for r in 0..<4 {
+				for l in 0..<8 {
+					want := dot_iq1_s_q8_k(weights[r][:], activations[l][:])
 					testing.expect_value(t, out8[r][l], want)
 					if l < 4 {
 						testing.expect_value(t, out4[r][l], want)
@@ -710,6 +806,8 @@ make_iq_bytes_weight :: proc(dtype: tensor.DType, rows, cols: int) -> ([]u8, []f
 		quant.dequantize_row_iq3_xxs(slice.reinterpret([]quant.Block_IQ3_XXS, bytes), reference)
 	case .IQ3_S:
 		quant.dequantize_row_iq3_s(slice.reinterpret([]quant.Block_IQ3_S, bytes), reference)
+	case .IQ1_S:
+		quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, bytes), reference)
 	case .IQ1_M:
 		quant.dequantize_row_iq1_m(slice.reinterpret([]quant.Block_IQ1_M, bytes), reference)
 	}
@@ -739,7 +837,7 @@ make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, [
 		bytes, reference = make_iq4_xs_weight(rows, cols)
 	case .IQ4_NL:
 		bytes, reference = make_iq4_nl_weight(rows, cols)
-	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		bytes, reference = make_iq_bytes_weight(dtype, rows, cols)
 	case .Q8_K, .I32, .U32:
 		panic("no test weight builder for this dtype")

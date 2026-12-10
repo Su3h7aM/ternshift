@@ -29,6 +29,8 @@ void iq_stage_signed8(uint slot, float scale, uint g0, uint g1, uint signs) {
 #include "iq2_xs_decode.glsl"
 #elif defined(IQ_TILED_IQ3_XXS)
 #include "iq3_xxs_decode.glsl"
+#elif defined(IQ_TILED_IQ1_S)
+#include "iq1_s_decode.glsl"
 #elif defined(IQ_TILED_IQ1_M)
 #include "iq1_m_decode.glsl"
 #endif

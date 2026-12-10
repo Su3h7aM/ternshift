@@ -554,12 +554,13 @@ qwen4_iq_lowbit_gemv_shaders_match_cpu :: proc(t: ^testing.T) {
 		block_bytes: int,
 		is_iq1_m:    bool,
 	}
-	cases := [6]Case{
+	cases := [7]Case{
 		{"IQ2_XXS", "gemv_iq2_xxs.spv", size_of(quant.Block_IQ2_XXS), false},
 		{"IQ2_XS",  "gemv_iq2_xs.spv",  size_of(quant.Block_IQ2_XS),  false},
 		{"IQ2_S",   "gemv_iq2_s.spv",   size_of(quant.Block_IQ2_S),   false},
 		{"IQ3_XXS", "gemv_iq3_xxs.spv", size_of(quant.Block_IQ3_XXS), false},
 		{"IQ3_S",   "gemv_iq3_s.spv",   size_of(quant.Block_IQ3_S),   false},
+		{"IQ1_S",   "gemv_iq1_s.spv",   size_of(quant.Block_IQ1_S),   false},
 		{"IQ1_M",   "gemv_iq1_m.spv",   size_of(quant.Block_IQ1_M),   true},
 	}
 	shapes := [2][2]int{{7, 2048}, {13, 512}}
@@ -622,6 +623,8 @@ qwen4_iq_lowbit_gemv_shaders_match_cpu :: proc(t: ^testing.T) {
 				quant.dequantize_row_iq3_xxs(slice.reinterpret([]quant.Block_IQ3_XXS, raw), deq)
 			case "IQ3_S":
 				quant.dequantize_row_iq3_s(slice.reinterpret([]quant.Block_IQ3_S, raw), deq)
+			case "IQ1_S":
+				quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, raw), deq)
 			case "IQ1_M":
 				quant.dequantize_row_iq1_m(slice.reinterpret([]quant.Block_IQ1_M, raw), deq)
 			}
@@ -634,6 +637,222 @@ qwen4_iq_lowbit_gemv_shaders_match_cpu :: proc(t: ^testing.T) {
 			}
 			qwen4_gemv_case(t, &ctx, &pipeline, raw, x, expected, n, k, 256, entry.name)
 		}
+	}
+}
+
+@(test)
+qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 batched IQ1_S MoE GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	Expert_Entry :: struct {
+		gate:      u32,
+		up:        u32,
+		down:      u32,
+		slot:      u32,
+		input_row: u32,
+	}
+	Gate_Up_Params :: struct {
+		n:                   u32,
+		k:                   u32,
+		table_base:          u32,
+		out_stride:          u32,
+		lanes_per_row_log2:  u32,
+		format:              u32,
+	}
+	Down_Params :: struct {
+		n:                   u32,
+		k:                   u32,
+		table_base:          u32,
+		act_stride:          u32,
+		lanes_per_row_log2:  u32,
+		out_stride:          u32,
+	}
+
+	align16 :: proc(n: int) -> int {
+		return (n + 15) & ~int(15)
+	}
+	fill_iq1_s_blocks :: proc(dst: []u8, seed: int) {
+		block_bytes :: size_of(quant.Block_IQ1_S)
+		n_blocks := len(dst) / block_bytes
+		for bi in 0 ..< n_blocks {
+			base := bi * block_bytes
+			d := quant.f32_to_f16(0.015625 + 0.00390625 * f32((bi + seed) % 5))
+			dst[base+0] = u8(d & 0xff)
+			dst[base+1] = u8(d >> 8)
+			for j in 2 ..< block_bytes {
+				dst[base+j] = u8(((bi+seed)*41 + j*37 + 19) & 0xff)
+			}
+		}
+	}
+
+	hidden :: 512
+	inter :: 256
+	experts :: 2
+	tokens :: 2
+
+	gate_bytes := inter * (hidden / quant.QK_K) * size_of(quant.Block_IQ1_S)
+	down_bytes := hidden * (inter / quant.QK_K) * size_of(quant.Block_IQ1_S)
+	gate_stride := align16(gate_bytes)
+	down_stride := align16(down_bytes)
+	slab_bytes := experts * (2 * gate_stride + down_stride)
+	slab := make([]u8, slab_bytes)
+	defer delete(slab)
+
+	entries := [experts]Expert_Entry{}
+	for e in 0 ..< experts {
+		base := e * (2 * gate_stride + down_stride)
+		gate_off := base
+		up_off := base + gate_stride
+		down_off := base + 2 * gate_stride
+		fill_iq1_s_blocks(slab[gate_off:gate_off+gate_bytes], e*100+1)
+		fill_iq1_s_blocks(slab[up_off:up_off+gate_bytes], e*100+37)
+		fill_iq1_s_blocks(slab[down_off:down_off+down_bytes], e*100+73)
+		entries[e] = Expert_Entry{
+			gate      = u32(gate_off / 16),
+			up        = u32(up_off / 16),
+			down      = u32(down_off / 16),
+			slot      = u32(e),
+			input_row = u32(e % tokens),
+		}
+	}
+
+	x := make([]f32, tokens * hidden)
+	defer delete(x)
+	qwen4_fill_random(x, 0x7151, 0.5)
+
+	want_mid := make([]f32, experts * inter)
+	defer delete(want_mid)
+	want_out := make([]f32, experts * hidden)
+	defer delete(want_out)
+
+	gate_deq := make([]f32, inter * hidden)
+	defer delete(gate_deq)
+	up_deq := make([]f32, inter * hidden)
+	defer delete(up_deq)
+	down_deq := make([]f32, hidden * inter)
+	defer delete(down_deq)
+
+	for e in 0 ..< experts {
+		gate_off := int(entries[e].gate) * 16
+		up_off := int(entries[e].up) * 16
+		down_off := int(entries[e].down) * 16
+		quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, slab[gate_off:gate_off+gate_bytes]), gate_deq)
+		quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, slab[up_off:up_off+gate_bytes]), up_deq)
+		quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, slab[down_off:down_off+down_bytes]), down_deq)
+		in_row := x[int(entries[e].input_row)*hidden : (int(entries[e].input_row)+1)*hidden]
+		for row in 0 ..< inter {
+			g_sum, u_sum: f32
+			for col in 0 ..< hidden {
+				g_sum += gate_deq[row*hidden+col] * in_row[col]
+				u_sum += up_deq[row*hidden+col] * in_row[col]
+			}
+			want_mid[e*inter+row] = (g_sum / (1.0 + math.exp(-g_sum))) * u_sum
+		}
+		mid_row := want_mid[e*inter : (e+1)*inter]
+		for row in 0 ..< hidden {
+			sum: f32
+			for col in 0 ..< inter {
+				sum += down_deq[row*inter+col] * mid_row[col]
+			}
+			want_out[e*hidden+row] = sum
+		}
+	}
+
+	gate_up_pipe, gu_ok := qwen4_pipeline_create(t, &ctx, "qwen4_moe_batched_iq1_s_gate_up.spv", 4, u32(size_of(Gate_Up_Params)))
+	if !gu_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &gate_up_pipe)
+	down_pipe, dn_ok := qwen4_pipeline_create(t, &ctx, "qwen4_moe_batched_iq1_s_down.spv", 4, u32(size_of(Down_Params)))
+	if !dn_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &down_pipe)
+
+	weight_buf, w_ok := qwen4_upload_raw(t, &ctx, slab, GEMV_WEIGHT_TAIL_BYTES)
+	x_buf, x_ok := qwen4_upload_f32(t, &ctx, x)
+	table_buf, tbl_ok := qwen4_upload_raw(t, &ctx, slice.bytes_from_ptr(&entries[0], size_of(entries)), 0)
+	mid_buf, mid_ok := qwen4_buffer_create(t, &ctx, u64(len(want_mid) * size_of(f32)), .Device_Local)
+	out_buf, out_ok := qwen4_buffer_create(t, &ctx, u64(len(want_out) * size_of(f32)), .Device_Local)
+	defer if w_ok { destroy_buffer(&ctx, &weight_buf) }
+	defer if x_ok { destroy_buffer(&ctx, &x_buf) }
+	defer if tbl_ok { destroy_buffer(&ctx, &table_buf) }
+	defer if mid_ok { destroy_buffer(&ctx, &mid_buf) }
+	defer if out_ok { destroy_buffer(&ctx, &out_buf) }
+	if !w_ok || !x_ok || !tbl_ok || !mid_ok || !out_ok {
+		return
+	}
+
+	lanes_log2 := u32(3) // 8 lanes/row -> 32 rows/workgroup
+	rows_per_wg := (64 >> lanes_log2) * 4
+
+	command, err := cmd_begin(&ctx)
+	if !testing.expect(t, err == .None, "batched IQ1_S cmd_begin failed") {
+		return
+	}
+	cmd_bind_pipeline(&command, &gate_up_pipe.pipeline)
+	if !testing.expect(t, cmd_bind_buffers(&command, gate_up_pipe.set, []^Buffer{&weight_buf, &x_buf, &table_buf, &mid_buf}) == .None, "gate_up bind failed") {
+		cmd_cancel(&command)
+		return
+	}
+	gu_params := Gate_Up_Params{
+		n                  = inter,
+		k                  = hidden,
+		table_base         = 0,
+		out_stride         = inter,
+		lanes_per_row_log2 = lanes_log2,
+		format             = 0,
+	}
+	cmd_push_constants(&command, &gate_up_pipe.pipeline, &gu_params, u32(size_of(gu_params)))
+	cmd_dispatch(&command, u32((inter + int(rows_per_wg) - 1) / int(rows_per_wg)), experts, 1)
+	cmd_barrier_compute(&command)
+
+	cmd_bind_pipeline(&command, &down_pipe.pipeline)
+	if !testing.expect(t, cmd_bind_buffers(&command, down_pipe.set, []^Buffer{&weight_buf, &mid_buf, &table_buf, &out_buf}) == .None, "down bind failed") {
+		cmd_cancel(&command)
+		return
+	}
+	dn_params := Down_Params{
+		n                  = hidden,
+		k                  = inter,
+		table_base         = 0,
+		act_stride         = inter,
+		lanes_per_row_log2 = lanes_log2,
+		out_stride         = hidden,
+	}
+	cmd_push_constants(&command, &down_pipe.pipeline, &dn_params, u32(size_of(dn_params)))
+	cmd_dispatch(&command, u32((hidden + int(rows_per_wg) - 1) / int(rows_per_wg)), experts, 1)
+	if !testing.expect(t, cmd_end_and_submit(&command) == .None, "batched IQ1_S submit failed") {
+		return
+	}
+
+	got_mid, mid_dl_ok := qwen4_download_f32(t, &ctx, &mid_buf, len(want_mid))
+	defer delete(got_mid)
+	got_out, out_dl_ok := qwen4_download_f32(t, &ctx, &out_buf, len(want_out))
+	defer delete(got_out)
+	if !mid_dl_ok || !out_dl_ok {
+		return
+	}
+	for i in 0 ..< len(want_mid) {
+		testing.expectf(
+			t,
+			math.abs(got_mid[i] - want_mid[i]) <= 1e-4 * max(1.0, math.abs(want_mid[i])),
+			"batched IQ1_S gate_up[%d]: got %v want %v",
+			i, got_mid[i], want_mid[i],
+		)
+	}
+	for i in 0 ..< len(want_out) {
+		testing.expectf(
+			t,
+			math.abs(got_out[i] - want_out[i]) <= 1e-4 * max(1.0, math.abs(want_out[i])),
+			"batched IQ1_S down[%d]: got %v want %v",
+			i, got_out[i], want_out[i],
+		)
 	}
 }
 
