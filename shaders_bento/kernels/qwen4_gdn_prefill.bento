@@ -1,0 +1,347 @@
+import std;
+import subgroups;
+
+// Qwen4 Gated DeltaNet prefill over arbitrary n_tokens (ops 0, 1, 2).
+// Replaces shaders/qwen4_gdn_prefill.comp (+ _portable/_subgroup).
+// Wave32-safe (explicit 2 logical 64-lane groups / 4 row quarters) and uses
+// 8 pure SSA f32x4 state registers per lane (zero stack array spilling).
+
+[[layout(.Std430)]]
+struct Params {
+	n_qk_heads:       u32,
+	n_v_heads:        u32,
+	head_dim:         u32,
+	kernel_size:      u32,
+	n_tokens:         u32,
+	snapshot_enabled: u32,
+	state_offset:     u32,
+	eps:              f32,
+	operation:        u32,
+	window_start:     u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:              Params,
+	[[storage(0)]]   conv_input:      [array; _]f32,
+	[[storage(1)]]   conv_state:      [array; _]f32,
+	[[storage(2)]]   conv_weight:     [array; _]f32,
+	[[storage(3)]]   beta_alpha:      [array; _]f32,
+	[[storage(4)]]   ssm_a:           [array; _]f32,
+	[[storage(5)]]   dt_bias:         [array; _]f32,
+	[[storage(6)]]   recurrent_state: [array; _]f32,
+	[[storage(7)]]   norm_weight:     [array; _]f32,
+	[[storage(8)]]   output_data:     [array; _]f32,
+	[[storage(9)]]   snapshot:        [array; _]f32,
+}
+
+const HEAD_DIM: u32 = 128;
+
+fn sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp(-x));
+}
+
+fn silu(x: f32) -> f32 {
+	return x * sigmoid(x);
+}
+
+fn softplus(x: f32) -> f32 {
+	if x > 20.0 { return x; }
+	if x < -20.0 { return std::exp(x); }
+	return std::log(1.0 + std::exp(x));
+}
+
+fn reduce64_of_128(val: f32, d: u32, lwave: u32, lane: u32, scratch: &workgroup [array; 128]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(val, .Reduce);
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		let s = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = s;
+		}
+		subgroups::wg_barrier();
+		let subs = 64 / simd.size;
+		let base = lwave * subs;
+		let tot: f32 = 0.0;
+		for let i: u32 = 0; i < subs; i += 1 {
+			tot += scratch[base + i];
+		}
+		subgroups::wg_barrier();
+		return tot;
+	} else {
+		scratch[d] = val;
+		subgroups::wg_barrier();
+		let base = lwave * 64;
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if lane < step {
+				scratch[base + lane] += scratch[base + lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		let res = scratch[base];
+		subgroups::wg_barrier();
+		return res;
+	}
+}
+
+fn load_state4(
+	rec: &storage [array; _]f32,
+	snap: &storage [array; _]f32,
+	head_base: u32, row: u32, col: u32, snap_en: u32,
+) -> f32x4 {
+	let i0 = head_base + (row + 0) * HEAD_DIM + col;
+	let i1 = head_base + (row + 1) * HEAD_DIM + col;
+	let i2 = head_base + (row + 2) * HEAD_DIM + col;
+	let i3 = head_base + (row + 3) * HEAD_DIM + col;
+	let v0 = rec[i0];
+	let v1 = rec[i1];
+	let v2 = rec[i2];
+	let v3 = rec[i3];
+	if snap_en == 1 {
+		snap[i0] = v0;
+		snap[i1] = v1;
+		snap[i2] = v2;
+		snap[i3] = v3;
+	}
+	return f32x4 { v0, v1, v2, v3 };
+}
+
+fn store_state4(dst: &storage [array; _]f32, head_base: u32, row: u32, col: u32, s: f32x4) {
+	dst[head_base + (row + 0) * HEAD_DIM + col] = s.x;
+	dst[head_base + (row + 1) * HEAD_DIM + col] = s.y;
+	dst[head_base + (row + 2) * HEAD_DIM + col] = s.z;
+	dst[head_base + (row + 3) * HEAD_DIM + col] = s.w;
+}
+
+fn load_sh4(sh: &workgroup [array; 256]f32, base: u32) -> f32x4 {
+	return f32x4 { sh[base + 0], sh[base + 1], sh[base + 2], sh[base + 3] };
+}
+
+[[stage(.Compute), workgroup_size(128)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let q_sh: workgroup [array; 256]f32;
+	let k_sh: workgroup [array; 256]f32;
+	let pred_sh: workgroup [array; 128]f32;
+	let out_sh: workgroup [array; 128]f32;
+
+	workgroup if cs.pc.head_dim != HEAD_DIM || cs.pc.kernel_size != 4 ||
+		cs.pc.n_qk_heads == 0 || cs.pc.n_v_heads == 0 || cs.pc.n_tokens == 0 ||
+		(cs.pc.n_v_heads % cs.pc.n_qk_heads) != 0 {
+		return;
+	}
+
+	let tokens = cs.pc.n_tokens;
+	let qk_width = cs.pc.n_qk_heads * HEAD_DIM;
+	let v_width = cs.pc.n_v_heads * HEAD_DIM;
+	let input_channels = 2 * qk_width + 2 * v_width;
+	let conv_channels = 2 * qk_width + v_width;
+	let v_base = 2 * qk_width;
+	let z_base = v_base + v_width;
+
+	let d = wg.thread.id.x;
+	let lwave = d >> 6;
+	let lane = d & 63;
+
+	workgroup if cs.pc.operation == 0 {
+		let wgid = wg.id.x;
+		workgroup if wgid < cs.pc.n_qk_heads {
+			let ch0 = lwave * qk_width + wgid * HEAD_DIM + lane;
+			let ch1 = ch0 + 64;
+			let h0_0 = cs.conv_state[0 * conv_channels + ch0];
+			let h1_0 = cs.conv_state[1 * conv_channels + ch0];
+			let h2_0 = cs.conv_state[2 * conv_channels + ch0];
+			let h0_1 = cs.conv_state[0 * conv_channels + ch1];
+			let h1_1 = cs.conv_state[1 * conv_channels + ch1];
+			let h2_1 = cs.conv_state[2 * conv_channels + ch1];
+			let w0 = f32x4 { cs.conv_weight[ch0 * 4 + 0], cs.conv_weight[ch0 * 4 + 1], cs.conv_weight[ch0 * 4 + 2], cs.conv_weight[ch0 * 4 + 3] };
+			let w1 = f32x4 { cs.conv_weight[ch1 * 4 + 0], cs.conv_weight[ch1 * 4 + 1], cs.conv_weight[ch1 * 4 + 2], cs.conv_weight[ch1 * 4 + 3] };
+
+			workgroup for let t: u32 = 0; t < tokens; t += 1 {
+				let row_in = (cs.pc.window_start + t) * input_channels;
+				let r0 = cs.conv_input[row_in + ch0];
+				let r1 = cs.conv_input[row_in + ch1];
+				let a0 = silu(std::fma(r0, w0.w, std::fma(h2_0, w0.z, std::fma(h1_0, w0.y, h0_0 * w0.x))));
+				let a1 = silu(std::fma(r1, w1.w, std::fma(h2_1, w1.z, std::fma(h1_1, w1.y, h0_1 * w1.x))));
+				h0_0 = h1_0; h1_0 = h2_0; h2_0 = r0;
+				h0_1 = h1_1; h1_1 = h2_1; h2_1 = r1;
+				let scale = std::inverse_sqrt(reduce64_of_128(a0 * a0 + a1 * a1, d, lwave, lane, &pred_sh) + cs.pc.eps);
+				cs.conv_input[row_in + ch0] = a0 * scale;
+				cs.conv_input[row_in + ch1] = a1 * scale;
+			}
+			cs.conv_state[0 * conv_channels + ch0] = h0_0;
+			cs.conv_state[1 * conv_channels + ch0] = h1_0;
+			cs.conv_state[2 * conv_channels + ch0] = h2_0;
+			cs.conv_state[0 * conv_channels + ch1] = h0_1;
+			cs.conv_state[1 * conv_channels + ch1] = h1_1;
+			cs.conv_state[2 * conv_channels + ch1] = h2_1;
+		} else if wgid < cs.pc.n_qk_heads + cs.pc.n_v_heads {
+			let vh = wgid - cs.pc.n_qk_heads;
+			let ch0 = v_base + vh * HEAD_DIM + d;
+			let h0 = cs.conv_state[0 * conv_channels + ch0];
+			let h1 = cs.conv_state[1 * conv_channels + ch0];
+			let h2 = cs.conv_state[2 * conv_channels + ch0];
+			let w = f32x4 { cs.conv_weight[ch0 * 4 + 0], cs.conv_weight[ch0 * 4 + 1], cs.conv_weight[ch0 * 4 + 2], cs.conv_weight[ch0 * 4 + 3] };
+			for let t: u32 = 0; t < tokens; t += 1 {
+				let row_in = (cs.pc.window_start + t) * input_channels;
+				let raw = cs.conv_input[row_in + ch0];
+				let act = silu(std::fma(raw, w.w, std::fma(h2, w.z, std::fma(h1, w.y, h0 * w.x))));
+				h0 = h1; h1 = h2; h2 = raw;
+				cs.conv_input[row_in + ch0] = act;
+			}
+			cs.conv_state[0 * conv_channels + ch0] = h0;
+			cs.conv_state[1 * conv_channels + ch0] = h1;
+			cs.conv_state[2 * conv_channels + ch0] = h2;
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 1 {
+		let col_tile = wg.id.x;
+		let vh = wg.id.y;
+		workgroup if col_tile >= 4 || vh >= cs.pc.n_v_heads {
+			return;
+		}
+		let qk_head = vh % cs.pc.n_qk_heads;
+		let q_ch = qk_head * HEAD_DIM + d;
+		let k_ch = qk_width + q_ch;
+		let col_in_tile = d & 31;
+		let row_quarter = d >> 5;
+		let col = col_tile * 32 + col_in_tile;
+		let row_base = row_quarter * 32;
+		let v_ch = v_base + vh * HEAD_DIM + col;
+		let gate_stride = 2 * cs.pc.n_v_heads;
+		let a_log = cs.ssm_a[vh];
+		let bias = cs.dt_bias[vh];
+		let out_scale = std::inverse_sqrt(128.0);
+
+		q_sh[d] = cs.conv_input[q_ch];
+		k_sh[d] = cs.conv_input[k_ch];
+		let v_val = cs.conv_input[v_ch];
+		let beta_raw = cs.beta_alpha[vh];
+		let alpha_raw = cs.beta_alpha[vh + cs.pc.n_v_heads];
+
+		let head_base = cs.pc.state_offset + vh * HEAD_DIM * HEAD_DIM;
+		let s0 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 0, col, cs.pc.snapshot_enabled);
+		let s1 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 4, col, cs.pc.snapshot_enabled);
+		let s2 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 8, col, cs.pc.snapshot_enabled);
+		let s3 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 12, col, cs.pc.snapshot_enabled);
+		let s4 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 16, col, cs.pc.snapshot_enabled);
+		let s5 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 20, col, cs.pc.snapshot_enabled);
+		let s6 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 24, col, cs.pc.snapshot_enabled);
+		let s7 = load_state4(&cs.recurrent_state, &cs.snapshot, head_base, row_base + 28, col, cs.pc.snapshot_enabled);
+		subgroups::wg_barrier();
+
+		workgroup for let t: u32 = 0; t < tokens; t += 1 {
+			let buf = (t & 1) * HEAD_DIM;
+			let next_buf = HEAD_DIM - buf;
+
+			let has_next = t + 1 < tokens;
+			let q_next: f32 = 0.0;
+			let k_next: f32 = 0.0;
+			let v_next: f32 = 0.0;
+			let beta_next: f32 = 0.0;
+			let alpha_next: f32 = 0.0;
+			if has_next {
+				let row_in = (t + 1) * input_channels;
+				let gate_in = (t + 1) * gate_stride + vh;
+				q_next = cs.conv_input[row_in + q_ch];
+				k_next = cs.conv_input[row_in + k_ch];
+				v_next = cs.conv_input[row_in + v_ch];
+				beta_next = cs.beta_alpha[gate_in];
+				alpha_next = cs.beta_alpha[gate_in + cs.pc.n_v_heads];
+			}
+
+			let beta = sigmoid(beta_raw);
+			let decay = std::exp(a_log * softplus(alpha_raw + bias));
+			s0 = s0 * decay; s1 = s1 * decay; s2 = s2 * decay; s3 = s3 * decay;
+			s4 = s4 * decay; s5 = s5 * decay; s6 = s6 * decay; s7 = s7 * decay;
+
+			let k0 = load_sh4(&k_sh, buf + row_base + 0);
+			let k1 = load_sh4(&k_sh, buf + row_base + 4);
+			let k2 = load_sh4(&k_sh, buf + row_base + 8);
+			let k3 = load_sh4(&k_sh, buf + row_base + 12);
+			let k4 = load_sh4(&k_sh, buf + row_base + 16);
+			let k5 = load_sh4(&k_sh, buf + row_base + 20);
+			let k6 = load_sh4(&k_sh, buf + row_base + 24);
+			let k7 = load_sh4(&k_sh, buf + row_base + 28);
+
+			let pred = std::dot(s0, k0) + std::dot(s1, k1) + std::dot(s2, k2) + std::dot(s3, k3)
+				+ std::dot(s4, k4) + std::dot(s5, k5) + std::dot(s6, k6) + std::dot(s7, k7);
+			pred_sh[row_quarter * 32 + col_in_tile] = pred;
+			subgroups::wg_barrier();
+
+			let full_pred = pred_sh[0 * 32 + col_in_tile] + pred_sh[1 * 32 + col_in_tile]
+				+ pred_sh[2 * 32 + col_in_tile] + pred_sh[3 * 32 + col_in_tile];
+			let delta = (v_val - full_pred) * beta;
+			let dv = f32x4 { delta, delta, delta, delta };
+
+			s0 = std::fma(k0, dv, s0); s1 = std::fma(k1, dv, s1);
+			s2 = std::fma(k2, dv, s2); s3 = std::fma(k3, dv, s3);
+			s4 = std::fma(k4, dv, s4); s5 = std::fma(k5, dv, s5);
+			s6 = std::fma(k6, dv, s6); s7 = std::fma(k7, dv, s7);
+
+			if t == 0 && cs.pc.snapshot_enabled == 2 {
+				store_state4(&cs.snapshot, head_base, row_base + 0, col, s0);
+				store_state4(&cs.snapshot, head_base, row_base + 4, col, s1);
+				store_state4(&cs.snapshot, head_base, row_base + 8, col, s2);
+				store_state4(&cs.snapshot, head_base, row_base + 12, col, s3);
+				store_state4(&cs.snapshot, head_base, row_base + 16, col, s4);
+				store_state4(&cs.snapshot, head_base, row_base + 20, col, s5);
+				store_state4(&cs.snapshot, head_base, row_base + 24, col, s6);
+				store_state4(&cs.snapshot, head_base, row_base + 28, col, s7);
+			}
+
+			let out_v = std::dot(s0, load_sh4(&q_sh, buf + row_base + 0))
+				+ std::dot(s1, load_sh4(&q_sh, buf + row_base + 4))
+				+ std::dot(s2, load_sh4(&q_sh, buf + row_base + 8))
+				+ std::dot(s3, load_sh4(&q_sh, buf + row_base + 12))
+				+ std::dot(s4, load_sh4(&q_sh, buf + row_base + 16))
+				+ std::dot(s5, load_sh4(&q_sh, buf + row_base + 20))
+				+ std::dot(s6, load_sh4(&q_sh, buf + row_base + 24))
+				+ std::dot(s7, load_sh4(&q_sh, buf + row_base + 28));
+			out_sh[row_quarter * 32 + col_in_tile] = out_v;
+			if has_next {
+				q_sh[next_buf + d] = q_next;
+				k_sh[next_buf + d] = k_next;
+			}
+			subgroups::wg_barrier();
+
+			thread if cs.pc.snapshot_enabled != 3 && row_quarter == 0 {
+				let total = out_sh[0 * 32 + col_in_tile] + out_sh[1 * 32 + col_in_tile]
+					+ out_sh[2 * 32 + col_in_tile] + out_sh[3 * 32 + col_in_tile];
+				cs.output_data[t * v_width + vh * HEAD_DIM + col] = total * out_scale;
+			}
+			v_val = v_next;
+			beta_raw = beta_next;
+			alpha_raw = alpha_next;
+		}
+
+		store_state4(&cs.recurrent_state, head_base, row_base + 0, col, s0);
+		store_state4(&cs.recurrent_state, head_base, row_base + 4, col, s1);
+		store_state4(&cs.recurrent_state, head_base, row_base + 8, col, s2);
+		store_state4(&cs.recurrent_state, head_base, row_base + 12, col, s3);
+		store_state4(&cs.recurrent_state, head_base, row_base + 16, col, s4);
+		store_state4(&cs.recurrent_state, head_base, row_base + 20, col, s5);
+		store_state4(&cs.recurrent_state, head_base, row_base + 24, col, s6);
+		store_state4(&cs.recurrent_state, head_base, row_base + 28, col, s7);
+		return;
+	}
+
+	workgroup if cs.pc.operation == 2 {
+		let vh = wg.id.x;
+		workgroup if vh >= cs.pc.n_v_heads {
+			return;
+		}
+		let t = wg.id.y * 2 + lwave;
+		let safe_t = std::min(t, tokens - 1);
+		let out_base = safe_t * v_width + vh * HEAD_DIM;
+		let z_idx = safe_t * input_channels + z_base + vh * HEAD_DIM;
+		let o0 = cs.output_data[out_base + lane];
+		let o1 = cs.output_data[out_base + lane + 64];
+		let inv_rms = std::inverse_sqrt(reduce64_of_128(o0 * o0 + o1 * o1, d, lwave, lane, &pred_sh) / 128.0 + cs.pc.eps);
+		thread if t < tokens {
+			cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * sigmoid(cs.conv_input[z_idx + lane]);
+			cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * sigmoid(cs.conv_input[z_idx + lane + 64]);
+		}
+	}
+}

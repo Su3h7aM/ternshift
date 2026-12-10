@@ -1,0 +1,39 @@
+import std;
+
+// Unified elementwise binary ops for LFM3/Qwen4:
+//   Add    -> lfm3_vec_add.spv
+//   SwiGLU -> lfm3_swiglu.spv
+
+enum BinOp {
+	Add,
+	SwiGLU,
+}
+
+feature BinOpSpec {
+	Op: BinOp,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	count: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   a:   [array; _]f32,
+	[[storage(1)]]   b:   [array; _]f32,
+	[[storage(2)]]   dst: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (d: std::Dispatch) {
+	let i = d.thread.id.x;
+	if i < cs.pc.count {
+		const if BinOpSpec.Op == .Add {
+			cs.dst[i] = cs.a[i] + cs.b[i];
+		} else {
+			let g = cs.a[i];
+			cs.dst[i] = (g / (1.0 + std::exp(-g))) * cs.b[i];
+		}
+	}
+}

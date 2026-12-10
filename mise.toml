@@ -75,9 +75,6 @@ for shader in shaders/*.comp; do
   [ -f "$shader" ] || continue
   found=1
   compile_shader "$shader" "build/shaders/$(basename "${shader%.comp}").spv"
-  if [ "$shader" = "shaders/qwen4_moe_route.comp" ]; then
-    compile_shader "$shader" build/shaders/qwen4_moe_route_batch.spv -DQWEN4_BATCH_ROUTER
-  fi
 done
 if [ -x shaders_bento/build.sh ]; then
   found=1

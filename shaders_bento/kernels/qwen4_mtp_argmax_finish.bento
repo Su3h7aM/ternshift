@@ -1,0 +1,76 @@
+import std;
+import subgroups;
+
+// MTP argmax finish + winner softmax probability.
+// Replaces shaders/qwen4_mtp_argmax_finish.comp.
+
+[[layout(.Std430)]]
+struct Params {
+	groups:      u32,
+	logit_count: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   partials: [array; _]u32x2,
+	[[storage(1)]]   winner:   [array; _]u32x4,
+	[[storage(2)]]   logits:   [array; _]f32,
+}
+
+fn choose(left: u32x3, right: u32x3) -> u32x3 {
+	if right.x > left.x || (right.x == left.x && right.z < left.z) {
+		return right;
+	}
+	return left;
+}
+
+fn key_to_f32(key: u32) -> f32 {
+	let bits = (key & 0x80000000) == 0 ? ~key : (key & 0x7fffffff);
+	return std::uint_bits_to_float(bits);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let candidates: workgroup [array; 256]u32x3;
+	let exp_sums: workgroup [array; 256]f32;
+	let lane = wg.thread.id.x;
+
+	let best = u32x3 { 0, 0, 0xffffffff };
+	for let g: u32 = lane; g < cs.pc.groups; g += 256 {
+		let p = cs.partials[g];
+		best = choose(best, u32x3 { p.x, p.y, g });
+	}
+	candidates[lane] = best;
+	subgroups::wg_barrier();
+	const for let shift: u32 = 0; shift < 8; shift += 1 {
+		let stride: u32 = 128 >> shift;
+		thread if lane < stride {
+			candidates[lane] = choose(candidates[lane], candidates[lane + stride]);
+		}
+		subgroups::wg_barrier();
+	}
+
+	let max_val = key_to_f32(candidates[0].x);
+	let local_sum: f32 = 0.0;
+	for let idx: u32 = lane; idx < cs.pc.logit_count; idx += 256 {
+		let v = cs.logits[idx];
+		let bits = std::float_bits_to_uint(v);
+		thread if (bits & 0x7f800000) != 0x7f800000 {
+			local_sum += std::exp(v - max_val);
+		}
+	}
+	exp_sums[lane] = local_sum;
+	subgroups::wg_barrier();
+	const for let shift: u32 = 0; shift < 8; shift += 1 {
+		let stride: u32 = 128 >> shift;
+		thread if lane < stride {
+			exp_sums[lane] += exp_sums[lane + stride];
+		}
+		subgroups::wg_barrier();
+	}
+
+	thread if lane == 0 {
+		let prob: f32 = exp_sums[0] > 0.0 ? (1.0 / exp_sums[0]) : 0.0;
+		cs.winner[0] = u32x4 { candidates[0].x, candidates[0].y, std::float_bits_to_uint(prob), 0 };
+	}
+}

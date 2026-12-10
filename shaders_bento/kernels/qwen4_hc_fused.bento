@@ -1,0 +1,342 @@
+import std;
+import subgroups;
+
+// Fused multi-stream Hyper-Connections stages (modes 0..3), one workgroup per token.
+// Replaces shaders/qwen4_hc_fused.comp (+ _portable/_subgroup).
+// Uses 256-thread workgroups (4 Wave64 / 8 Wave32) in Native/Subgroup modes and
+// pure LDS reduction in Portable mode.
+
+[[layout(.Std430)]]
+struct Params {
+	mode:     u32,
+	streams:  u32,
+	width:    u32,
+	low_rank: u32,
+	eps:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   residual:    [array; _]f32,
+	[[storage(1)]]   norm_weight: [array; _]f32,
+	[[storage(2)]]   down_inject: [array; _]f32,
+	[[storage(3)]]   up_weight:   [array; _]f32,
+	[[storage(4)]]   normed:      [array; _]f32,
+	[[storage(5)]]   projection:  [array; _]f32,
+	[[storage(6)]]   x_in:        [array; _]f32,
+	[[storage(7)]]   hc_state:    [array; _]f32,
+	[[storage(8)]]   input_data:  [array; _]f32,
+}
+
+const WG_SIZE: u32 = 256;
+const BUF_WG_ORDERED: u32 = std::ACQUIRE_RELEASE | std::STORAGE_MEMORY | std::WORKGROUP_MEMORY;
+
+fn sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp(-x));
+}
+
+fn silu(x: f32) -> f32 {
+	return x * sigmoid(x);
+}
+
+fn buf_wg_barrier() {
+	std::barrier(.Workgroup, .Workgroup, BUF_WG_ORDERED);
+}
+
+fn reduce_wg_256(val: f32, tid: u32, scratch: &workgroup [array; 256]f32) -> f32 {
+	scratch[tid] = val;
+	subgroups::wg_barrier();
+	const for let shift: u32 = 0; shift < 8; shift += 1 {
+		let step: u32 = 128 >> shift;
+		thread if tid < step {
+			scratch[tid] += scratch[tid + step];
+		}
+		subgroups::wg_barrier();
+	}
+	return scratch[0];
+}
+
+fn down_row_dot_raw(
+	down_inject: &storage [array; _]f32,
+	normed: &storage [array; _]f32,
+	row_base: u32,
+	normed_base: u32,
+	span: u32,
+	lane: u32,
+	step: u32,
+) -> f32 {
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let col: u32 = lane;
+	for ; col + 3 * step < span; col += 4 * step {
+		a0 = std::fma(down_inject[row_base + col], normed[normed_base + col], a0);
+		a1 = std::fma(down_inject[row_base + col + step], normed[normed_base + col + step], a1);
+		a2 = std::fma(down_inject[row_base + col + 2 * step], normed[normed_base + col + 2 * step], a2);
+		a3 = std::fma(down_inject[row_base + col + 3 * step], normed[normed_base + col + 3 * step], a3);
+	}
+	let total = (a0 + a1) + (a2 + a3);
+	for ; col < span; col += step {
+		total = std::fma(down_inject[row_base + col], normed[normed_base + col], total);
+	}
+	return total;
+}
+
+fn up_channel_logits_raw(
+	up_weight: &storage [array; _]f32,
+	projection: &storage [array; _]f32,
+	channel: u32,
+	width: u32,
+	low_rank: u32,
+	proj_base: u32,
+	lane: u32,
+	step: u32,
+) -> f32x4 {
+	let r0 = channel * low_rank;
+	let r1 = (width + channel) * low_rank;
+	let r2 = (2 * width + channel) * low_rank;
+	let r3 = (3 * width + channel) * low_rank;
+	let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	for let r: u32 = lane; r < low_rank; r += step {
+		let p = projection[proj_base + r];
+		acc.x = std::fma(up_weight[r0 + r], p, acc.x);
+		acc.y = std::fma(up_weight[r1 + r], p, acc.y);
+		acc.z = std::fma(up_weight[r2 + r], p, acc.z);
+		acc.w = std::fma(up_weight[r3 + r], p, acc.w);
+	}
+	return acc;
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_sums: workgroup [array; 128]f32;
+	let red_f32: workgroup [array; 256]f32;
+	let red_vec4: workgroup [array; 256]f32x4;
+
+	let token = wg.id.x;
+	let tid = wg.thread.id.x;
+	let streams = cs.pc.streams;
+	let width = cs.pc.width;
+	let low_rank = cs.pc.low_rank;
+	let flat_width = streams * width;
+	let flat_base = token * flat_width;
+	let rows = low_rank + streams;
+
+	let lane: u32 = tid;
+	let wave: u32 = 0;
+	let waves: u32 = 1;
+	let step: u32 = WG_SIZE;
+	const if subgroups::SubgroupSpec.Mode != .Portable {
+		lane = simd.lane;
+		wave = simd.id;
+		waves = simd.count;
+		step = simd.size;
+	}
+
+	workgroup if cs.pc.mode == 0 {
+		let sum_sq = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		workgroup for let s: u32 = 0; s < streams; s += 1 {
+			let base = flat_base + s * width;
+			let acc: f32 = 0.0;
+			for let ch: u32 = tid; ch < width; ch += WG_SIZE {
+				let v = cs.residual[base + ch];
+				acc = std::fma(v, v, acc);
+			}
+			workgroup if s == 0 { sum_sq.x = acc; }
+			else if s == 1 { sum_sq.y = acc; }
+			else if s == 2 { sum_sq.z = acc; }
+			else { sum_sq.w = acc; }
+		}
+
+		let inv_rms = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const if subgroups::SubgroupSpec.Mode == .Portable {
+			red_vec4[tid] = sum_sq;
+			subgroups::wg_barrier();
+			const for let shift: u32 = 0; shift < 8; shift += 1 {
+				let st: u32 = 128 >> shift;
+				thread if tid < st {
+					red_vec4[tid] += red_vec4[tid + st];
+				}
+				subgroups::wg_barrier();
+			}
+			let wsq = red_vec4[0];
+			let wf = width as f32;
+			inv_rms = f32x4 {
+				std::inverse_sqrt(wsq.x / wf + cs.pc.eps),
+				std::inverse_sqrt(wsq.y / wf + cs.pc.eps),
+				std::inverse_sqrt(wsq.z / wf + cs.pc.eps),
+				std::inverse_sqrt(wsq.w / wf + cs.pc.eps),
+			};
+		} else {
+			let wsq = std::simdgroup_add(sum_sq, .Reduce);
+			thread if lane == 0 {
+				wave_sums[0 * 32 + wave] = wsq.x;
+				wave_sums[1 * 32 + wave] = wsq.y;
+				wave_sums[2 * 32 + wave] = wsq.z;
+				wave_sums[3 * 32 + wave] = wsq.w;
+			}
+			subgroups::wg_barrier();
+			let t0: f32 = 0.0;
+			let t1: f32 = 0.0;
+			let t2: f32 = 0.0;
+			let t3: f32 = 0.0;
+			for let w: u32 = 0; w < waves; w += 1 {
+				t0 += wave_sums[0 * 32 + w];
+				t1 += wave_sums[1 * 32 + w];
+				t2 += wave_sums[2 * 32 + w];
+				t3 += wave_sums[3 * 32 + w];
+			}
+			let wf = width as f32;
+			inv_rms = f32x4 {
+				std::inverse_sqrt(t0 / wf + cs.pc.eps),
+				std::inverse_sqrt(t1 / wf + cs.pc.eps),
+				std::inverse_sqrt(t2 / wf + cs.pc.eps),
+				std::inverse_sqrt(t3 / wf + cs.pc.eps),
+			};
+		}
+
+		for let idx: u32 = tid; idx < flat_width; idx += WG_SIZE {
+			let s = idx / width;
+			let fi = flat_base + idx;
+			let ir = inv_rms.w;
+			if s == 0 { ir = inv_rms.x; }
+			else if s == 1 { ir = inv_rms.y; }
+			else if s == 2 { ir = inv_rms.z; }
+			cs.normed[fi] = cs.residual[fi] * ir * cs.norm_weight[idx];
+		}
+		buf_wg_barrier();
+
+		workgroup for let row_base: u32 = 0; row_base < rows; row_base += waves {
+			let row = row_base + wave;
+			const if subgroups::SubgroupSpec.Mode == .Portable {
+				let raw = down_row_dot_raw(&cs.down_inject, &cs.normed, row * flat_width, flat_base, flat_width, lane, step);
+				let sum = reduce_wg_256(raw, lane, &red_f32);
+				thread if lane == 0 {
+					sum = sum / (streams as f32);
+					thread if row < low_rank {
+						cs.projection[token * rows + row] = silu(sum);
+					} else {
+						cs.projection[token * rows + row] = sum;
+						cs.hc_state[token * streams + row - low_rank] = sum;
+					}
+				}
+			} else {
+				simdgroup if row < rows {
+					let raw = down_row_dot_raw(&cs.down_inject, &cs.normed, row * flat_width, flat_base, flat_width, lane, step);
+					let sum = std::simdgroup_add(raw, .Reduce);
+					thread if lane == 0 {
+						sum = sum / (streams as f32);
+						thread if row < low_rank {
+							cs.projection[token * rows + row] = silu(sum);
+						} else {
+							cs.projection[token * rows + row] = sum;
+							cs.hc_state[token * streams + row - low_rank] = sum;
+						}
+					}
+				}
+			}
+		}
+		buf_wg_barrier();
+
+		workgroup for let ch_base: u32 = 0; ch_base < width; ch_base += waves {
+			let ch = ch_base + wave;
+			const if subgroups::SubgroupSpec.Mode == .Portable {
+				let mixed: f32 = 0.0;
+				workgroup if streams == 4 {
+					let raw = up_channel_logits_raw(&cs.up_weight, &cs.projection, ch, width, low_rank, token * rows, lane, step);
+					red_vec4[lane] = raw;
+					subgroups::wg_barrier();
+					const for let shift: u32 = 0; shift < 8; shift += 1 {
+						let st: u32 = 128 >> shift;
+						thread if lane < st {
+							red_vec4[lane] += red_vec4[lane + st];
+						}
+						subgroups::wg_barrier();
+					}
+					let logits = red_vec4[0];
+					mixed = cs.normed[flat_base + ch] * sigmoid(logits.x)
+						+ cs.normed[flat_base + width + ch] * sigmoid(logits.y)
+						+ cs.normed[flat_base + 2 * width + ch] * sigmoid(logits.z)
+						+ cs.normed[flat_base + 3 * width + ch] * sigmoid(logits.w);
+				} else {
+					workgroup for let s: u32 = 0; s < streams; s += 1 {
+						let row = s * width + ch;
+						let wbase = row * low_rank;
+						let partial: f32 = 0.0;
+						for let r: u32 = lane; r < low_rank; r += step {
+							partial = std::fma(cs.up_weight[wbase + r], cs.projection[token * rows + r], partial);
+						}
+						let gl = reduce_wg_256(partial, lane, &red_f32);
+						thread if lane == 0 {
+							mixed = std::fma(cs.normed[flat_base + row], sigmoid(gl), mixed);
+						}
+					}
+				}
+				thread if lane == 0 {
+					cs.x_in[token * width + ch] = mixed / (streams as f32);
+				}
+			} else {
+				simdgroup if ch < width {
+					let mixed: f32 = 0.0;
+					workgroup if streams == 4 {
+						let raw = up_channel_logits_raw(&cs.up_weight, &cs.projection, ch, width, low_rank, token * rows, lane, step);
+						let logits = std::simdgroup_add(raw, .Reduce);
+						mixed = cs.normed[flat_base + ch] * sigmoid(logits.x)
+							+ cs.normed[flat_base + width + ch] * sigmoid(logits.y)
+							+ cs.normed[flat_base + 2 * width + ch] * sigmoid(logits.z)
+							+ cs.normed[flat_base + 3 * width + ch] * sigmoid(logits.w);
+					} else {
+						for let s: u32 = 0; s < streams; s += 1 {
+							let row = s * width + ch;
+							let wbase = row * low_rank;
+							let partial: f32 = 0.0;
+							for let r: u32 = lane; r < low_rank; r += step {
+								partial = std::fma(cs.up_weight[wbase + r], cs.projection[token * rows + r], partial);
+							}
+							let gl = std::simdgroup_add(partial, .Reduce);
+							thread if lane == 0 {
+								mixed = std::fma(cs.normed[flat_base + row], sigmoid(gl), mixed);
+							}
+						}
+					}
+					thread if lane == 0 {
+						cs.x_in[token * width + ch] = mixed / (streams as f32);
+					}
+				}
+			}
+		}
+		return;
+	}
+
+	if cs.pc.mode == 1 {
+		for let s: u32 = 0; s < streams; s += 1 {
+			let inj = 2.0 * sigmoid(cs.hc_state[token * streams + s]);
+			let base = flat_base + s * width;
+			for let ch: u32 = tid; ch < width; ch += WG_SIZE {
+				cs.residual[base + ch] = std::fma(cs.input_data[token * width + ch], inj, cs.residual[base + ch]);
+			}
+		}
+		return;
+	}
+
+	if cs.pc.mode == 2 {
+		for let s: u32 = 0; s < streams; s += 1 {
+			let base = flat_base + s * width;
+			for let ch: u32 = tid; ch < width; ch += WG_SIZE {
+				cs.residual[base + ch] = cs.input_data[token * width + ch];
+			}
+		}
+		return;
+	}
+
+	if cs.pc.mode == 3 {
+		for let ch: u32 = tid; ch < width; ch += WG_SIZE {
+			let sum: f32 = 0.0;
+			for let s: u32 = 0; s < streams; s += 1 {
+				sum += cs.residual[flat_base + s * width + ch];
+			}
+			cs.x_in[token * width + ch] = sum / (streams as f32);
+		}
+	}
+}

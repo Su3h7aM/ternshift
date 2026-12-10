@@ -1,0 +1,301 @@
+import std;
+import subgroups;
+
+// Qwen4 QSA single-token attention (ops 0..4).
+// Replaces shaders/qwen4_qsa_attn.comp (+ _portable/_subgroup).
+
+[[layout(.Std430)]]
+struct Params {
+	operation:  u32,
+	seq_len:    u32,
+	pos:        u32,
+	max_seq:    u32,
+	n_head:     u32,
+	n_head_kv:  u32,
+	head_dim:   u32,
+	idx_heads:  u32,
+	idx_dim:    u32,
+	kpool:      u32,
+	top_k:      u32,
+	pool_top_k: u32,
+	n_rot:      u32,
+	freq_base:  f32,
+	eps:        f32,
+	scale:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:               Params,
+	[[storage(0)]]   query_data:       [array; _]f32,
+	[[storage(1)]]   key_data:         [array; _]f32,
+	[[storage(2)]]   value_data:       [array; _]f32,
+	[[storage(3)]]   query_norm:       [array; _]f32,
+	[[storage(4)]]   key_norm:         [array; _]f32,
+	[[storage(5)]]   k_cache:          [array; _]f32,
+	[[storage(6)]]   v_cache:          [array; _]f32,
+	[[storage(7)]]   index_query:      [array; _]f32,
+	[[storage(8)]]   index_keys:       [array; _]f32,
+	[[storage(9)]]   index_query_norm: [array; _]f32,
+	[[storage(10)]]  index_key_norm:   [array; _]f32,
+	[[storage(11)]]  pool_keys:        [array; _]f32,
+	[[storage(12)]]  pool_scores:      [array; _]f32,
+	[[storage(13)]]  token_mask:       [array; _]u32,
+	[[storage(14)]]  attention_output: [array; _]f32,
+	[[storage(15)]]  attention_gate:   [array; _]f32,
+}
+
+const ROPE_FREQ: [array; 32]f32 = [array; 32]f32 {
+	1.0, 0.604296386, 0.365174115, 0.220673412,
+	0.133352146, 0.0805842206, 0.0486967526, 0.0294272713,
+	0.0177827943, 0.0107460786, 0.00649381615, 0.0039241896,
+	0.00237137382, 0.00143301254, 0.000865964335, 0.000523299095,
+	0.000316227757, 0.0001910953, 0.0001154782, 0.0000697830619,
+	0.0000421696495, 0.0000254829683, 0.000015399266, 0.0000093057206,
+	0.00000562341347, 0.00000339820826, 0.00000205352512, 0.00000124093776,
+	0.000000749894184, 0.00000045315835, 0.000000273841977, 0.000000165481708,
+};
+
+fn rotate_row(
+	row: &workgroup [array; 256]f32,
+	lane: u32,
+	position: u32,
+	n_rot: u32,
+	freq_base: f32,
+) {
+	let half_rot = n_rot >> 1;
+	for let pair: u32 = lane; pair < half_rot; pair += 64 {
+		let freq = (freq_base == 10000000.0 && n_rot == 64)
+			? ROPE_FREQ[pair]
+			: std::pow(freq_base, -2.0 * (pair as f32) / (n_rot as f32));
+		let theta = (position as f32) * freq;
+		let turns = std::round(theta * 0.15915494309189535);
+		let rem_hi = std::fma(-turns, 6.25, theta);
+		let rem_mid = std::fma(-turns, 0.033203125, rem_hi);
+		let reduced = std::fma(turns, 0.000017817820413523, rem_mid);
+		let c = std::cos(reduced);
+		let s = std::sin(reduced);
+		let x0 = row[pair];
+		let x1 = row[half_rot + pair];
+		row[pair] = x0 * c - x1 * s;
+		row[half_rot + pair] = x0 * s + x1 * c;
+	}
+	subgroups::wg_barrier();
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let row_values: workgroup [array; 256]f32;
+	let red: workgroup [array; 64]f32;
+
+	let lane = wg.thread.id.x;
+	let kv_dim = cs.pc.n_head_kv * cs.pc.head_dim;
+	let pool_count = cs.pc.seq_len / cs.pc.kpool;
+
+	workgroup if cs.pc.operation == 0 {
+		let slot = wg.id.x;
+		let is_q = slot < cs.pc.n_head;
+		let head = is_q ? slot : (slot - cs.pc.n_head);
+		workgroup if slot >= cs.pc.n_head + cs.pc.n_head_kv || cs.pc.pos >= cs.pc.max_seq {
+			return;
+		}
+		let dim = cs.pc.head_dim;
+		let base = head * dim;
+		let sq: f32 = 0.0;
+		for let d: u32 = lane; d < dim; d += 64 {
+			let v = is_q ? cs.query_data[base + d] : cs.key_data[base + d];
+			sq = std::fma(v, v, sq);
+		}
+		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (dim as f32) + cs.pc.eps);
+		for let d: u32 = lane; d < dim; d += 64 {
+			let v = is_q ? cs.query_data[base + d] : cs.key_data[base + d];
+			let w = is_q ? cs.query_norm[d] : cs.key_norm[d];
+			row_values[d] = v * inv_rms * w;
+		}
+		subgroups::wg_barrier();
+		rotate_row(&row_values, lane, cs.pc.pos, cs.pc.n_rot, cs.pc.freq_base);
+		workgroup if is_q {
+			for let d: u32 = lane; d < dim; d += 64 {
+				cs.query_data[base + d] = row_values[d];
+			}
+			return;
+		}
+		let cache_base = cs.pc.pos * kv_dim + head * dim;
+		for let d: u32 = lane; d < dim; d += 64 {
+			cs.k_cache[cache_base + d] = row_values[d];
+			cs.v_cache[cache_base + d] = cs.value_data[base + d];
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 1 {
+		let work = wg.id.x;
+		let idx_dim = cs.pc.idx_dim;
+		workgroup if work < cs.pc.idx_heads {
+			let base = work * idx_dim;
+			let sq: f32 = 0.0;
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				let v = cs.index_query[base + d];
+				sq = std::fma(v, v, sq);
+			}
+			let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
+			}
+			subgroups::wg_barrier();
+			rotate_row(&row_values, lane, cs.pc.pos, cs.pc.n_rot, cs.pc.freq_base);
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				cs.index_query[base + d] = row_values[d];
+			}
+			return;
+		}
+		let pool = work - cs.pc.idx_heads;
+		workgroup if pool >= pool_count {
+			return;
+		}
+		let raw_base = pool * cs.pc.kpool * idx_dim;
+		let sq: f32 = 0.0;
+		for let d: u32 = lane; d < idx_dim; d += 64 {
+			let mean: f32 = 0.0;
+			for let m: u32 = 0; m < cs.pc.kpool; m += 1 {
+				mean += cs.index_keys[raw_base + m * idx_dim + d];
+			}
+			mean = mean / (cs.pc.kpool as f32);
+			row_values[d] = mean;
+			sq = std::fma(mean, mean, sq);
+		}
+		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+		for let d: u32 = lane; d < idx_dim; d += 64 {
+			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
+		}
+		subgroups::wg_barrier();
+		rotate_row(&row_values, lane, pool * cs.pc.kpool, cs.pc.n_rot, cs.pc.freq_base);
+		let out_base = pool * idx_dim;
+		for let d: u32 = lane; d < idx_dim; d += 64 {
+			cs.pool_keys[out_base + d] = row_values[d];
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 2 {
+		let pool = wg.id.x;
+		workgroup if pool >= pool_count {
+			return;
+		}
+		let idx_dim = cs.pc.idx_dim;
+		let inv_sqrt_dim = std::inverse_sqrt(idx_dim as f32);
+		let score: f32 = 0.0;
+		let key_base = pool * idx_dim;
+		workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
+			let q_base = head * idx_dim;
+			let partial: f32 = 0.0;
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				partial = std::fma(cs.index_query[q_base + d], cs.pool_keys[key_base + d], partial);
+			}
+			score += std::max(subgroups::reduce_sum_64(partial, lane, &red) * inv_sqrt_dim, 0.0);
+		}
+		thread if lane == 0 {
+			cs.pool_scores[pool] = score;
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 3 {
+		thread if wg.id.x == 0 && lane == 0 {
+			if cs.pc.seq_len <= cs.pc.top_k {
+				for let tok: u32 = 0; tok < cs.pc.seq_len; tok += 1 {
+					cs.token_mask[tok] = 1;
+				}
+			} else {
+				for let tok: u32 = 0; tok < cs.pc.seq_len; tok += 1 {
+					cs.token_mask[tok] = 0;
+				}
+				for let p: u32 = 0; p < pool_count; p += 1 {
+					cs.token_mask[cs.pc.seq_len + p] = 0;
+				}
+				let select_count = std::min(std::min(pool_count, cs.pc.pool_top_k), cs.pc.top_k / cs.pc.kpool);
+				let neg_inf = -std::uint_bits_to_float(0x7f800000);
+				for let sel: u32 = 0; sel < select_count; sel += 1 {
+					let best_pool = pool_count;
+					let best_score = neg_inf;
+					for let p: u32 = 0; p < pool_count; p += 1 {
+						if cs.token_mask[cs.pc.seq_len + p] == 0 && cs.pool_scores[p] > best_score {
+							best_score = cs.pool_scores[p];
+							best_pool = p;
+						}
+					}
+					if best_pool < pool_count {
+						cs.token_mask[cs.pc.seq_len + best_pool] = 1;
+						let first = best_pool * cs.pc.kpool;
+						for let m: u32 = 0; m < cs.pc.kpool; m += 1 {
+							let tok = first + m;
+							if tok < cs.pc.seq_len {
+								cs.token_mask[tok] = 1;
+							}
+						}
+					}
+				}
+				for let tok: u32 = pool_count * cs.pc.kpool; tok < cs.pc.seq_len; tok += 1 {
+					cs.token_mask[tok] = 1;
+				}
+			}
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 4 {
+		let head = wg.id.x;
+		workgroup if head >= cs.pc.n_head || cs.pc.seq_len == 0 {
+			return;
+		}
+		let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
+		let cache_head_base = kv_head * cs.pc.head_dim;
+		let q_base = head * cs.pc.head_dim;
+		let qv = f32x4 {
+			cs.query_data[q_base + lane + 0],
+			cs.query_data[q_base + lane + 64],
+			cs.query_data[q_base + lane + 128],
+			cs.query_data[q_base + lane + 192],
+		};
+		let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let rmax = -std::uint_bits_to_float(0x7f800000);
+		let rsum: f32 = 0.0;
+		workgroup for let tok: u32 = 0; tok < cs.pc.seq_len; tok += 1 {
+			let live = cs.token_mask[tok] != 0;
+			let cb = tok * kv_dim + cache_head_base;
+			let partial: f32 = 0.0;
+			thread if live {
+				let kv = f32x4 {
+					cs.k_cache[cb + lane + 0],
+					cs.k_cache[cb + lane + 64],
+					cs.k_cache[cb + lane + 128],
+					cs.k_cache[cb + lane + 192],
+				};
+				partial = std::dot(qv, kv);
+			}
+			let score = subgroups::reduce_sum_64(partial, lane, &red) * cs.pc.scale;
+			thread if live {
+				let next_max = std::max(rmax, score);
+				let corr = std::exp(rmax - next_max);
+				let w = std::exp(score - next_max);
+				rsum = std::fma(rsum, corr, w);
+				let vv = f32x4 {
+					cs.v_cache[cb + lane + 0],
+					cs.v_cache[cb + lane + 64],
+					cs.v_cache[cb + lane + 128],
+					cs.v_cache[cb + lane + 192],
+				};
+				acc = std::fma(f32x4 { w, w, w, w }, vv, acc * corr);
+				rmax = next_max;
+			}
+		}
+		let inv_sum = 1.0 / rsum;
+		let o0 = q_base + lane + 0;
+		let o1 = q_base + lane + 64;
+		let o2 = q_base + lane + 128;
+		let o3 = q_base + lane + 192;
+		cs.attention_output[o0] = acc.x * inv_sum / (1.0 + std::exp(-cs.attention_gate[o0]));
+		cs.attention_output[o1] = acc.y * inv_sum / (1.0 + std::exp(-cs.attention_gate[o1]));
+		cs.attention_output[o2] = acc.z * inv_sum / (1.0 + std::exp(-cs.attention_gate[o2]));
+		cs.attention_output[o3] = acc.w * inv_sum / (1.0 + std::exp(-cs.attention_gate[o3]));
+	}
+}

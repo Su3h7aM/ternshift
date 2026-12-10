@@ -1,0 +1,241 @@
+import std;
+import quant_k;
+import subgroups;
+
+// Unified 4-wave K-split GEMV for short-N LFM3 decode matrices:
+//   Q4_K, Q5_K, Q6_K
+// Replaces 3 GLSL .comp shaders (~560 LOC) + _portable/_subgroup variants.
+
+enum SplitFormat {
+	Q4_K,
+	Q5_K,
+	Q6_K,
+}
+
+feature SplitGemvSpec {
+	Format: SplitFormat,
+}
+
+const ROWS_PER_LANE: u32 = 6;
+const MAX_WAVES: u32 = 8;
+
+[[layout(.Std430)]]
+struct Params {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   activations: [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+}
+
+fn load_u32x4(words: &storage [array; _]u32, base: u32) -> u32x4 {
+	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
+}
+
+fn dot_q4_vec(packed: u32, ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32x4) -> f32x4 {
+	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(packed & 0x0f0f0f0f), ks.nbias_low);
+	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4((packed >> 4) & 0x0f0f0f0f), ks.nbias_high);
+	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
+}
+
+fn dot_q5_vec(
+	packed: u32, plane: u32, shift_lo: u32, shift_hi: u32,
+	ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32x4,
+) -> f32x4 {
+	let lo_q = (packed & 0x0f0f0f0f) | (((plane >> shift_lo) & 0x01010101) << 4);
+	let hi_q = ((packed >> 4) & 0x0f0f0f0f) | (((plane >> shift_hi) & 0x01010101) << 4);
+	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(lo_q), ks.nbias_low);
+	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4(hi_q), ks.nbias_high);
+	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
+}
+
+fn dot_q6_vec(
+	ql: u32, qh: u32, shift_lo: u32, shift_hi: u32,
+	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
+	xlow: f32x4, xhigh: f32x4, acc: f32x4,
+) -> f32x4 {
+	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
+	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
+	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
+	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
+	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_partial: workgroup [array; 8][array; 6]f32;
+	let portable_scratch: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let wave: u32 = 0;
+	let lane: u32 = 0;
+	let waves: u32 = 4;
+	let lane_step: u32 = 64;
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		wave = tid >> 6;
+		lane = tid & 63;
+		waves = 4;
+		lane_step = 64;
+	} else {
+		wave = simd.id;
+		lane = simd.lane;
+		waves = simd.count;
+		lane_step = simd.size;
+	}
+
+	let n = cs.pc.n;
+	let k = cs.pc.k;
+	let row_base = wg.id.x * ROWS_PER_LANE;
+	let units_per_row = k >> 5;
+	let blocks_per_row = k >> 8;
+
+	let slice_mag = (units_per_row + waves - 1) / waves;
+	let unit_begin = std::min(wave * slice_mag, units_per_row);
+	let unit_end = std::min(unit_begin + slice_mag, units_per_row);
+
+	let rows: [array; 6]u32;
+	let acc: [array; 6]f32x4;
+	for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+		rows[r] = std::min(row_base + r, n - 1) * blocks_per_row;
+		acc[r] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+
+	for let unit: u32 = unit_begin + lane; unit < unit_end; unit += lane_step {
+		let block = unit >> 3;
+		let vec_in_block = unit & 7;
+		const if SplitGemvSpec.Format == .Q4_K {
+			let chunk = vec_in_block >> 1;
+			let xbase = block * 64 + chunk * 16 + (vec_in_block & 1) * 4;
+			let x_lo: [array; 4]f32x4;
+			let x_hi: [array; 4]f32x4;
+			for let d: u32 = 0; d < 4; d += 1 {
+				x_lo[d] = cs.activations[xbase + d];
+				x_hi[d] = cs.activations[xbase + 8 + d];
+			}
+			for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+				let base_w = (rows[r] + block) * (quant_k::Q4K_BLOCK_VECTORS * 4);
+				let header = load_u32x4(&cs.weights, base_w);
+				let qs = load_u32x4(&cs.weights, base_w + (1 + vec_in_block) * 4);
+				let ks = quant_k::decode_k_scales(header, chunk);
+				acc[r] = dot_q4_vec(qs.x, ks, x_lo[0], x_hi[0], acc[r]);
+				acc[r] = dot_q4_vec(qs.y, ks, x_lo[1], x_hi[1], acc[r]);
+				acc[r] = dot_q4_vec(qs.z, ks, x_lo[2], x_hi[2], acc[r]);
+				acc[r] = dot_q4_vec(qs.w, ks, x_lo[3], x_hi[3], acc[r]);
+			}
+		} else const if SplitGemvSpec.Format == .Q5_K {
+			let chunk = vec_in_block >> 1;
+			let shift_lo = chunk * 2;
+			let shift_hi = shift_lo + 1;
+			let xbase = block * 64 + chunk * 16 + (vec_in_block & 1) * 4;
+			let x_lo: [array; 4]f32x4;
+			let x_hi: [array; 4]f32x4;
+			for let d: u32 = 0; d < 4; d += 1 {
+				x_lo[d] = cs.activations[xbase + d];
+				x_hi[d] = cs.activations[xbase + 8 + d];
+			}
+			for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+				let base_w = (rows[r] + block) * (quant_k::Q5K_BLOCK_VECTORS * 4);
+				let header = load_u32x4(&cs.weights, base_w);
+				let qh = load_u32x4(&cs.weights, base_w + (1 + (vec_in_block & 1)) * 4);
+				let qs = load_u32x4(&cs.weights, base_w + (3 + vec_in_block) * 4);
+				let ks = quant_k::decode_k_scales(header, chunk);
+				acc[r] = dot_q5_vec(qs.x, qh.x, shift_lo, shift_hi, ks, x_lo[0], x_hi[0], acc[r]);
+				acc[r] = dot_q5_vec(qs.y, qh.y, shift_lo, shift_hi, ks, x_lo[1], x_hi[1], acc[r]);
+				acc[r] = dot_q5_vec(qs.z, qh.z, shift_lo, shift_hi, ks, x_lo[2], x_hi[2], acc[r]);
+				acc[r] = dot_q5_vec(qs.w, qh.w, shift_lo, shift_hi, ks, x_lo[3], x_hi[3], acc[r]);
+			}
+		} else {
+			let half_idx = vec_in_block >> 2;
+			let t = vec_in_block & 3;
+			let xbase = block * 64 + half_idx * 32 + t * 4;
+			let shift_lo = (t >> 1) * 2;
+			let shift_hi = shift_lo + 4;
+			let x_lo: [array; 4]f32x4;
+			let x_hi: [array; 4]f32x4;
+			for let d: u32 = 0; d < 4; d += 1 {
+				x_lo[d] = cs.activations[xbase + d];
+				x_hi[d] = cs.activations[xbase + 16 + d];
+			}
+			for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+				let block_byte = (rows[r] + block) * quant_k::Q6K_BLOCK_BYTES;
+				let shift = (block_byte & 3) * 8;
+				let d_word = cs.weights[(block_byte + 208) >> 2];
+				let d = std::unpack_half2x16(quant_k::funnel_u32(d_word, 0, shift) & 0xffff).x;
+				let sc_w = (block_byte + 192 + half_idx * 8) >> 2;
+				let s0 = cs.weights[sc_w];
+				let s1 = cs.weights[sc_w + 1];
+				let s2 = cs.weights[sc_w + 2];
+				let sc_lo_b = (quant_k::funnel_u32(s0, s1, shift) >> (t * 8)) & 0xff;
+				let sc_hi_b = (quant_k::funnel_u32(s1, s2, shift) >> (t * 8)) & 0xff;
+				let sl_s = d * ((((sc_lo_b << 24) as i32) >> 24) as f32);
+				let sh_s = d * ((((sc_hi_b << 24) as i32) >> 24) as f32);
+				let sl = f32x4 { sl_s, sl_s, sl_s, sl_s };
+				let sh = f32x4 { sh_s, sh_s, sh_s, sh_s };
+				let nl = sl * -32.0;
+				let nh = sh * -32.0;
+				let ql_w = (block_byte + vec_in_block * 16) >> 2;
+				let qh_w = (block_byte + 128 + half_idx * 32 + (t & 1) * 16) >> 2;
+				let ql0 = cs.weights[ql_w];
+				let qh0 = cs.weights[qh_w];
+				for let d: u32 = 0; d < 4; d += 1 {
+					let ql1 = cs.weights[ql_w + d + 1];
+					let qh1 = cs.weights[qh_w + d + 1];
+					let ql = quant_k::funnel_u32(ql0, ql1, shift);
+					let qh = quant_k::funnel_u32(qh0, qh1, shift);
+					acc[r] = dot_q6_vec(ql, qh, shift_lo, shift_hi, sl, sh, nl, nh, x_lo[d], x_hi[d], acc[r]);
+					ql0 = ql1;
+					qh0 = qh1;
+				}
+			}
+		}
+	}
+
+	let partial: [array; 6]f32;
+	for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+		partial[r] = acc[r].x + acc[r].y + acc[r].z + acc[r].w;
+	}
+
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		workgroup for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+			portable_scratch[tid] = partial[r];
+			subgroups::wg_barrier();
+			const for let sh: u32 = 0; sh < 8; sh += 1 {
+				let step: u32 = 128 >> sh;
+				thread if tid < step {
+					portable_scratch[tid] += portable_scratch[tid + step];
+				}
+				subgroups::wg_barrier();
+			}
+			thread if tid == 0 {
+				let out_row = row_base + r;
+				if out_row < n {
+					cs.output_data[cs.pc.output_offset + out_row] = portable_scratch[0];
+				}
+			}
+		}
+	} else {
+		for let r: u32 = 0; r < ROWS_PER_LANE; r += 1 {
+			let s = std::simdgroup_add(partial[r], .Reduce);
+			thread if lane == 0 {
+				wave_partial[wave][r] = s;
+			}
+		}
+		subgroups::wg_barrier();
+		thread if wave == 0 && lane < ROWS_PER_LANE {
+			let total: f32 = 0.0;
+			for let other: u32 = 0; other < waves; other += 1 {
+				total += wave_partial[other][lane];
+			}
+			let out_row = row_base + lane;
+			if out_row < n {
+				cs.output_data[cs.pc.output_offset + out_row] = total;
+			}
+		}
+	}
+}

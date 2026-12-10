@@ -1,0 +1,96 @@
+import std;
+import iq_tables;
+import subgroups;
+
+// MTP input fusion: RMSNorm(embed) + RMSNorm(hidden) concatenated per stream.
+// Replaces shaders/qwen4_mtp_input.comp.
+
+[[layout(.Std430)]]
+struct Params {
+	width:            u32,
+	streams:          u32,
+	eps:              f32,
+	packed_embedding: u32,
+	hidden_offset:    u32,
+	embed_offset:     u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:           Params,
+	[[storage(0)]]   hidden:       [array; _]f32,
+	[[storage(1)]]   embedding:    [array; _]u32,
+	[[storage(2)]]   hidden_norm:  [array; _]f32,
+	[[storage(3)]]   embed_norm:   [array; _]f32,
+	[[storage(4)]]   fusion_input: [array; _]f32,
+}
+
+fn load_u8(emb: &storage [array; _]u32, emb_off: u32, idx: u32) -> u32 {
+	return (emb[emb_off + (idx >> 2)] >> ((idx & 3) * 8)) & 0xff;
+}
+
+fn embed_at(
+	emb: &storage [array; _]u32,
+	kvals: &workgroup [array; 16]f32,
+	packed_embedding: u32,
+	emb_off: u32,
+	idx: u32,
+) -> f32 {
+	if packed_embedding == 0 {
+		return std::uint_bits_to_float(emb[emb_off + idx]);
+	}
+	let block = (idx >> 5) * 18;
+	let lane = idx & 31;
+	let scale = std::unpack_half2x16(load_u8(emb, emb_off, block) | (load_u8(emb, emb_off, block + 1) << 8)).x;
+	let packed = load_u8(emb, emb_off, block + 2 + (lane & 15));
+	let val = (packed >> ((lane >> 4) * 4)) & 15;
+	return scale * kvals[val];
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let squares: workgroup [array; 64]f32x2;
+	let kvals: workgroup [array; 16]f32;
+	let lane = wg.thread.id.x;
+
+	thread if lane < 16 {
+		kvals[lane] = iq_tables::IQ4_NL_KVALUES[lane];
+	}
+	subgroups::wg_barrier();
+
+	let width = cs.pc.width;
+	let streams = cs.pc.streams;
+	let hidden_len = streams * width;
+
+	let sum_e: f32 = 0.0;
+	for let idx: u32 = lane; idx < width; idx += 64 {
+		let e = embed_at(&cs.embedding, &kvals, cs.pc.packed_embedding, cs.pc.embed_offset, idx);
+		sum_e = std::fma(e, e, sum_e);
+	}
+	let sum_h: f32 = 0.0;
+	for let idx: u32 = lane; idx < hidden_len; idx += 64 {
+		let h = cs.hidden[cs.pc.hidden_offset + idx];
+		sum_h = std::fma(h, h, sum_h);
+	}
+	squares[lane] = f32x2 { sum_e, sum_h };
+	subgroups::wg_barrier();
+
+	const for let shift: u32 = 0; shift < 6; shift += 1 {
+		let stride: u32 = 32 >> shift;
+		thread if lane < stride {
+			squares[lane] += squares[lane + stride];
+		}
+		subgroups::wg_barrier();
+	}
+
+	let scale_e = std::inverse_sqrt(squares[0].x / (width as f32) + cs.pc.eps);
+	let scale_h = std::inverse_sqrt(squares[0].y / (hidden_len as f32) + cs.pc.eps);
+	for let idx: u32 = lane; idx < width; idx += 64 {
+		let normed_e = embed_at(&cs.embedding, &kvals, cs.pc.packed_embedding, cs.pc.embed_offset, idx) * scale_e * cs.embed_norm[idx];
+		for let s: u32 = 0; s < streams; s += 1 {
+			let h_idx = s * width + idx;
+			let dst_base = s * 2 * width;
+			cs.fusion_input[dst_base + idx] = normed_e;
+			cs.fusion_input[dst_base + width + idx] = cs.hidden[cs.pc.hidden_offset + h_idx] * scale_h * cs.hidden_norm[h_idx];
+		}
+	}
+}

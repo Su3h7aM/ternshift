@@ -1,0 +1,165 @@
+import std;
+import quant_iq;
+import iq_tables;
+import subgroups;
+
+// Unified single-vector GEMV for ALL 8 IQ quant formats:
+//   IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M
+// Replaces 8 GLSL .comp shaders + their _portable/_subgroup variants.
+
+enum IqGemvFormat {
+	IQ4_XS,
+	IQ3_XXS,
+	IQ3_S,
+	IQ2_XXS,
+	IQ2_XS,
+	IQ2_S,
+	IQ1_S,
+	IQ1_M,
+}
+
+feature IqGemvSpec {
+	Format: IqGemvFormat,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   activations: [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+}
+
+fn run_gemv_iq(
+	pc: Params,
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	iq_grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: IqGemvFormat,
+	const BLOCK_BYTES: u32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+	let kvalues: workgroup [array; 16]f32;
+
+	let lane = wg.thread.id.x;
+	const if FMT == .IQ4_XS {
+		thread if lane < 16 {
+			kvalues[lane] = iq_tables::IQ4_NL_KVALUES[lane];
+		}
+	} else {
+		for let i: u32 = lane; i < GRID_LEN; i += 64 {
+			const if FMT == .IQ3_XXS {
+				iq_grid[i] = iq_tables::IQ3_XXS_GRID[i];
+			} else const if FMT == .IQ3_S {
+				iq_grid[i] = iq_tables::IQ3_S_GRID[i];
+			} else const if FMT == .IQ2_XXS {
+				iq_grid[i] = iq_tables::IQ2_XXS_GRID[i];
+			} else const if FMT == .IQ2_XS {
+				iq_grid[i] = iq_tables::IQ2_XS_GRID[i];
+			} else const if FMT == .IQ2_S {
+				iq_grid[i] = iq_tables::IQ2_S_GRID[i];
+			} else {
+				iq_grid[i] = iq_tables::IQ1_GRID[i];
+			}
+		}
+	}
+	subgroups::wg_barrier();
+
+	let n = pc.n;
+	let k = pc.k;
+	let lanes_per_row: u32 = 1 << pc.lanes_per_row_log2;
+	let rows_per_wave = (64 >> pc.lanes_per_row_log2) * 4;
+	let row_base = wg.id.x * rows_per_wave + (lane >> pc.lanes_per_row_log2) * 4;
+	let units_per_row = k >> 5;
+	let blocks_per_row = k >> 8;
+	let lane_unit = lane & (lanes_per_row - 1);
+
+	let rows: [array; 4]u32;
+	let acc: [array; 4]f32;
+	for let r: u32 = 0; r < 4; r += 1 {
+		rows[r] = std::min(row_base + r, n - 1) * blocks_per_row;
+		acc[r] = 0.0;
+	}
+
+	for let unit: u32 = lane_unit; unit < units_per_row; unit += lanes_per_row {
+		let block = unit >> 3;
+		let ib32 = unit & 7;
+		let x_base = unit * 8;
+		let x: [array; 8]f32x4;
+		for let c: u32 = 0; c < 8; c += 1 {
+			x[c] = activations[x_base + c];
+		}
+		for let r: u32 = 0; r < 4; r += 1 {
+			let sb = rows[r] + block;
+			const if FMT == .IQ4_XS {
+				acc[r] = quant_iq::dot_iq4_xs_32(weights, &kvalues, sb * 34, ib32, x, acc[r]);
+			} else const if FMT == .IQ3_XXS {
+				acc[r] = quant_iq::dot_iq3_xxs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			} else const if FMT == .IQ3_S {
+				acc[r] = quant_iq::dot_iq3_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			} else const if FMT == .IQ2_XXS {
+				acc[r] = quant_iq::dot_iq2_xxs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			} else const if FMT == .IQ2_XS {
+				acc[r] = quant_iq::dot_iq2_xs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			} else const if FMT == .IQ2_S {
+				acc[r] = quant_iq::dot_iq2_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			} else const if FMT == .IQ1_S {
+				acc[r] = quant_iq::dot_iq1_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			} else {
+				acc[r] = quant_iq::dot_iq1_m_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+			}
+		}
+	}
+
+	let totals = subgroups::reduce_vec4_subrow(f32x4 { acc[0], acc[1], acc[2], acc[3] }, lane, lanes_per_row, &scratch);
+	thread if lane_unit == 0 {
+		let vals: [array; 4]f32;
+		vals[0] = totals.x;
+		vals[1] = totals.y;
+		vals[2] = totals.z;
+		vals[3] = totals.w;
+		for let r: u32 = 0; r < 4; r += 1 {
+			let out_row = row_base + r;
+			if out_row < n {
+				output_data[pc.output_offset + out_row] = vals[r];
+			}
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	const if IqGemvSpec.Format == .IQ4_XS {
+		let g: workgroup [array; 1]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ4_XS, 136);
+	} else const if IqGemvSpec.Format == .IQ3_XXS {
+		let g: workgroup [array; 256]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ3_XXS, 98);
+	} else const if IqGemvSpec.Format == .IQ3_S {
+		let g: workgroup [array; 512]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ3_S, 110);
+	} else const if IqGemvSpec.Format == .IQ2_XXS {
+		let g: workgroup [array; 512]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ2_XXS, 66);
+	} else const if IqGemvSpec.Format == .IQ2_XS {
+		let g: workgroup [array; 1024]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ2_XS, 74);
+	} else const if IqGemvSpec.Format == .IQ2_S {
+		let g: workgroup [array; 2048]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ2_S, 82);
+	} else const if IqGemvSpec.Format == .IQ1_S {
+		let g: workgroup [array; 1024]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ1_S, 50);
+	} else {
+		let g: workgroup [array; 1024]u32;
+		run_gemv_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ1_M, 56);
+	}
+}

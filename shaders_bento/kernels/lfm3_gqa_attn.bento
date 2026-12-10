@@ -1,0 +1,285 @@
+import std;
+import subgroups;
+
+// LFM3 grouped-query attention for decode (with optional fused QK-norm + RoPE + KV store).
+// Replaces shaders/lfm3_gqa_attn.comp (+ _portable/_subgroup).
+// Uses 256 threads = 4 logical 64-lane groups (Wave32-safe on T4 and Wave64-native on RX 580).
+
+[[layout(.Std430)]]
+struct Params {
+	n_tokens:     u32,
+	n_head:       u32,
+	n_head_kv:    u32,
+	head_dim:     u32,
+	start_pos:    u32,
+	swa_window:   u32,
+	has_gate:     u32,
+	kv_cache_f16: u32,
+	scale:        f32,
+	n_rot:        u32,
+	fused:        u32,
+	has_factors:  u32,
+	freq_base:    f32,
+	eps:          f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:           Params,
+	[[storage(0)]]   q:            [array; _]f32,
+	[[storage(1)]]   out_value:    [array; _]f32,
+	[[storage(2)]]   k_cache:      [array; _]u32,
+	[[storage(3)]]   v_cache:      [array; _]u32,
+	[[storage(4)]]   gate:         [array; _]f32,
+	[[storage(5)]]   k:            [array; _]f32,
+	[[storage(6)]]   v:            [array; _]f32,
+	[[storage(7)]]   q_norm:       [array; _]f32,
+	[[storage(8)]]   k_norm:       [array; _]f32,
+	[[storage(9)]]   rope_factors: [array; _]f32,
+}
+
+const LOGICAL_WAVES: u32 = 4;
+const NEG_INF: f32 = -3.402823466e38;
+
+fn load_kv_elem(cache: &storage [array; _]u32, elem: u32, is_f16: u32) -> f32 {
+	if is_f16 != 0 {
+		let packed = std::unpack_half2x16(cache[elem >> 1]);
+		return (elem & 1) == 0 ? packed.x : packed.y;
+	}
+	return std::uint_bits_to_float(cache[elem]);
+}
+
+fn round_kv(value: f32, is_f16: u32) -> f32 {
+	if is_f16 != 0 {
+		return std::unpack_half2x16(std::pack_half2x16(f32x2 { value, 0.0 })).x;
+	}
+	return value;
+}
+
+fn reduce64_f32(val: f32, tid: u32, lane: u32, lwave: u32, scratch: &workgroup [array; 256]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(val, .Reduce);
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		let s = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = s;
+		}
+		subgroups::wg_barrier();
+		let subs = 64 / simd.size;
+		let base = lwave * subs;
+		let tot: f32 = 0.0;
+		for let i: u32 = 0; i < subs; i += 1 {
+			tot += scratch[base + i];
+		}
+		subgroups::wg_barrier();
+		return tot;
+	} else {
+		scratch[tid] = val;
+		subgroups::wg_barrier();
+		let base = lwave * 64;
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if lane < step {
+				scratch[base + lane] += scratch[base + lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		let res = scratch[base];
+		subgroups::wg_barrier();
+		return res;
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_max: workgroup [array; 4]f32;
+	let wave_sum: workgroup [array; 4]f32;
+	let wave_acc: workgroup [array; 512]f32;
+	let qk_rows: workgroup [array; 256]f32;
+	let red: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let lwave = tid >> 6;
+	let lane = tid & 63;
+
+	let token = wg.id.x / cs.pc.n_head;
+	let head = wg.id.x % cs.pc.n_head;
+	workgroup if token >= cs.pc.n_tokens {
+		return;
+	}
+
+	let hd = cs.pc.head_dim;
+	let pos = cs.pc.start_pos + token;
+	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
+	let query_base = (token * cs.pc.n_head + head) * hd;
+	let kv_dim = cs.pc.n_head_kv * hd;
+	let cache_head = kv_head * hd;
+	let first_head = (kv_head * cs.pc.n_head + cs.pc.n_head_kv - 1) / cs.pc.n_head_kv;
+
+	let first_key: u32 = 0;
+	if cs.pc.swa_window > 0 && pos + 1 > cs.pc.swa_window {
+		first_key = pos + 1 - cs.pc.swa_window;
+	}
+
+	let fused = cs.pc.fused != 0;
+	let visible_count = pos + 1 - first_key;
+	let key_count = fused ? (pos - first_key) : visible_count;
+	let slice = (key_count + LOGICAL_WAVES - 1) / LOGICAL_WAVES;
+	let key_begin = first_key + std::min(lwave * slice, key_count);
+	let key_end = first_key + std::min((lwave + 1) * slice, key_count);
+
+	let has_dim0 = lane < hd;
+	let has_dim1 = lane + 64 < hd;
+
+	// Fused prologue: lwave 0 normalizes & RoPEs Q, lwave 1 normalizes & RoPEs K.
+	workgroup if fused {
+		let x0: f32 = 0.0;
+		let x1: f32 = 0.0;
+		let is_k = lwave == 1;
+		thread if lwave < 2 {
+			let src = is_k ? cache_head : query_base;
+			thread if has_dim0 { x0 = is_k ? cs.k[src + lane] : cs.q[src + lane]; }
+			thread if has_dim1 { x1 = is_k ? cs.k[src + lane + 64] : cs.q[src + lane + 64]; }
+		}
+		let sq = reduce64_f32(x0 * x0 + x1 * x1, tid, lane, lwave, &red);
+		let rscale = std::inverse_sqrt(sq / (hd as f32) + cs.pc.eps);
+		thread if lwave < 2 {
+			let row_off = lwave * 128;
+			thread if has_dim0 {
+				let nw = is_k ? cs.k_norm[lane] : cs.q_norm[lane];
+				qk_rows[row_off + lane] = x0 * rscale * nw;
+			}
+			thread if has_dim1 {
+				let nw = is_k ? cs.k_norm[lane + 64] : cs.q_norm[lane + 64];
+				qk_rows[row_off + lane + 64] = x1 * rscale * nw;
+			}
+		}
+		subgroups::wg_barrier();
+
+		let half_rot = cs.pc.n_rot >> 1;
+		thread if lwave < 2 {
+			let row_off = lwave * 128;
+			for let j: u32 = lane; j < half_rot; j += 64 {
+				let theta = (pos as f32) * std::pow(cs.pc.freq_base, -2.0 * (j as f32) / (cs.pc.n_rot as f32));
+				if cs.pc.has_factors != 0 {
+					theta = theta / cs.rope_factors[j];
+				}
+				let c = std::cos(theta);
+				let s = std::sin(theta);
+				let a = qk_rows[row_off + j];
+				let b = qk_rows[row_off + j + half_rot];
+				qk_rows[row_off + j] = a * c - b * s;
+				qk_rows[row_off + j + half_rot] = a * s + b * c;
+			}
+		}
+		subgroups::wg_barrier();
+
+		workgroup if head == first_head {
+			let cache_base = pos * kv_dim + cache_head;
+			if cs.pc.kv_cache_f16 != 0 {
+				thread if tid < (hd >> 1) {
+					cs.k_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { qk_rows[128 + 2 * tid], qk_rows[128 + 2 * tid + 1] });
+					cs.v_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { cs.v[cache_head + 2 * tid], cs.v[cache_head + 2 * tid + 1] });
+				}
+			} else {
+				thread if tid < hd {
+					cs.k_cache[cache_base + tid] = std::float_bits_to_uint(qk_rows[128 + tid]);
+					cs.v_cache[cache_base + tid] = std::float_bits_to_uint(cs.v[cache_head + tid]);
+				}
+			}
+		}
+	}
+
+	let q0: f32 = 0.0;
+	let q1: f32 = 0.0;
+	if fused {
+		thread if has_dim0 { q0 = qk_rows[lane]; }
+		thread if has_dim1 { q1 = qk_rows[lane + 64]; }
+	} else {
+		thread if has_dim0 { q0 = cs.q[query_base + lane]; }
+		thread if has_dim1 { q1 = cs.q[query_base + lane + 64]; }
+	}
+
+	let running_max: f32 = NEG_INF;
+	let running_sum: f32 = 0.0;
+	let acc0: f32 = 0.0;
+	let acc1: f32 = 0.0;
+
+	workgroup if fused {
+		let k0: f32 = 0.0;
+		let k1: f32 = 0.0;
+		let v0: f32 = 0.0;
+		let v1: f32 = 0.0;
+		thread if has_dim0 {
+			k0 = round_kv(qk_rows[128 + lane], cs.pc.kv_cache_f16);
+			v0 = round_kv(cs.v[cache_head + lane], cs.pc.kv_cache_f16);
+		}
+		thread if has_dim1 {
+			k1 = round_kv(qk_rows[128 + lane + 64], cs.pc.kv_cache_f16);
+			v1 = round_kv(cs.v[cache_head + lane + 64], cs.pc.kv_cache_f16);
+		}
+		let cur_score = reduce64_f32(q0 * k0 + q1 * k1, tid, lane, lwave, &red) * cs.pc.scale;
+		thread if lwave == 0 {
+			running_max = cur_score;
+			running_sum = 1.0;
+			acc0 = v0;
+			acc1 = v1;
+		}
+	}
+
+	// All 4 logical waves march in lockstep for `slice` steps so barriers inside
+	// reduce64_f32 remain workgroup-uniform on Wave32/Portable devices.
+	workgroup for let step: u32 = 0; step < slice; step += 1 {
+		let key = key_begin + step;
+		let live = key < key_end;
+		let partial: f32 = 0.0;
+		let k_base = live ? (key * kv_dim + cache_head) : 0;
+		thread if live && has_dim0 {
+			partial = std::fma(q0, load_kv_elem(&cs.k_cache, k_base + lane, cs.pc.kv_cache_f16), partial);
+		}
+		thread if live && has_dim1 {
+			partial = std::fma(q1, load_kv_elem(&cs.k_cache, k_base + lane + 64, cs.pc.kv_cache_f16), partial);
+		}
+		let score = reduce64_f32(partial, tid, lane, lwave, &red) * cs.pc.scale;
+		thread if live {
+			let new_max = std::max(running_max, score);
+			let corr = std::exp(running_max - new_max);
+			let weight = std::exp(score - new_max);
+			running_sum = std::fma(running_sum, corr, weight);
+			thread if has_dim0 {
+				acc0 = std::fma(weight, load_kv_elem(&cs.v_cache, k_base + lane, cs.pc.kv_cache_f16), acc0 * corr);
+			}
+			thread if has_dim1 {
+				acc1 = std::fma(weight, load_kv_elem(&cs.v_cache, k_base + lane + 64, cs.pc.kv_cache_f16), acc1 * corr);
+			}
+			running_max = new_max;
+		}
+	}
+
+	thread if lane == 0 {
+		wave_max[lwave] = running_max;
+		wave_sum[lwave] = running_sum;
+	}
+	thread if has_dim0 { wave_acc[lwave * 128 + lane] = acc0; }
+	thread if has_dim1 { wave_acc[lwave * 128 + lane + 64] = acc1; }
+	subgroups::wg_barrier();
+
+	thread if lwave == 0 {
+		let merged_max = std::max(std::max(wave_max[0], wave_max[1]), std::max(wave_max[2], wave_max[3]));
+		let merged_sum: f32 = 0.0;
+		let merged0: f32 = 0.0;
+		let merged1: f32 = 0.0;
+		for let w: u32 = 0; w < LOGICAL_WAVES; w += 1 {
+			let factor = std::exp(wave_max[w] - merged_max);
+			merged_sum = std::fma(wave_sum[w], factor, merged_sum);
+			thread if has_dim0 { merged0 = std::fma(wave_acc[w * 128 + lane], factor, merged0); }
+			thread if has_dim1 { merged1 = std::fma(wave_acc[w * 128 + lane + 64], factor, merged1); }
+		}
+		let gate_scale: f32 = 1.0;
+		if cs.pc.has_gate != 0 {
+			gate_scale = 1.0 / (1.0 + std::exp(-cs.gate[token * cs.pc.n_head + head]));
+		}
+		let inv_sum = gate_scale / merged_sum;
+		thread if has_dim0 { cs.out_value[query_base + lane] = merged0 * inv_sum; }
+		thread if has_dim1 { cs.out_value[query_base + lane + 64] = merged1 * inv_sum; }
+	}
+}

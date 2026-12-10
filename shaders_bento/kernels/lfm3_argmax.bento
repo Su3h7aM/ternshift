@@ -1,0 +1,89 @@
+import std;
+import subgroups;
+
+// Greedy argmax over logits vector, one pass per workgroup with Wave32/Wave64-safe reduction.
+// Replaces shaders/lfm3_argmax.comp (+ _portable/_subgroup).
+
+[[layout(.Std430)]]
+struct Params {
+	count:  u32,
+	groups: u32,
+	stride: u32,
+	row:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   logits:   [array; _]f32,
+	[[storage(1)]]   partials: [array; _]u32x2,
+}
+
+fn order_key(value: f32) -> u32 {
+	let bits = std::float_bits_to_uint(value);
+	if (bits & 0x7f800000) == 0x7f800000 {
+		return 0;
+	}
+	return (bits & 0x80000000) != 0 ? ~bits : (bits | 0x80000000);
+}
+
+fn pick_better(a: u32x2, b: u32x2) -> u32x2 {
+	if a.x > b.x || (a.x == b.x && a.y < b.y) {
+		return a;
+	}
+	return b;
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_best: workgroup [array; 256]u32x2;
+	let tid = wg.thread.id.x;
+	let base = wg.id.x * 1024;
+	let count = cs.pc.count;
+	let row_base = cs.pc.row * count;
+
+	let best_key: u32 = 0;
+	let best_idx: u32 = 0;
+	const for let slot: u32 = 0; slot < 4; slot += 1 {
+		let idx = base + slot * 256 + tid;
+		thread if idx < count {
+			let key = order_key(cs.logits[row_base + idx]);
+			thread if key > best_key {
+				best_key = key;
+				best_idx = idx;
+			}
+		}
+	}
+
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		wave_best[tid] = u32x2 { best_key, best_idx };
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				let a = wave_best[tid];
+				let b = wave_best[tid + step];
+				wave_best[tid] = pick_better(b, a);
+			}
+			subgroups::wg_barrier();
+		}
+		thread if tid == 0 {
+			cs.partials[cs.pc.row * cs.pc.groups + wg.id.x] = wave_best[0];
+		}
+	} else {
+		let wave_key = std::simdgroup_max(best_key, .Reduce);
+		let cand_lane = best_key == wave_key ? simd.lane : (simd.size - 1);
+		let win_lane = std::simdgroup_min(cand_lane, .Reduce);
+		let wave_idx = std::simdgroup_broadcast(best_idx, win_lane);
+		thread if simd.lane == 0 {
+			wave_best[simd.id] = u32x2 { wave_key, wave_idx };
+		}
+		subgroups::wg_barrier();
+		thread if tid == 0 {
+			let winner = wave_best[0];
+			for let w: u32 = 1; w < simd.count; w += 1 {
+				winner = pick_better(wave_best[w], winner);
+			}
+			cs.partials[cs.pc.row * cs.pc.groups + wg.id.x] = winner;
+		}
+	}
+}

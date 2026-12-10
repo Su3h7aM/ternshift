@@ -1,0 +1,159 @@
+import std;
+import subgroups;
+
+// Batched PLE block for causal tokens (ops 0..3).
+// Replaces shaders/qwen4_ple_batch.comp (+ _portable/_subgroup).
+
+[[layout(.Std430)]]
+struct Params {
+	operation:        u32,
+	streams:          u32,
+	width:            u32,
+	kernel_size:      u32,
+	dilation:         u32,
+	tokens:           u32,
+	snapshot_enabled: u32,
+	eps:              f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   hidden_data: [array; _]f32,
+	[[storage(1)]]   query_data:  [array; _]f32,
+	[[storage(2)]]   value_data:  [array; _]f32,
+	[[storage(3)]]   key_norm:    [array; _]f32,
+	[[storage(4)]]   query_norm:  [array; _]f32,
+	[[storage(5)]]   gated:       [array; _]f32,
+	[[storage(6)]]   gates:       [array; _]f32,
+	[[storage(7)]]   ple_norm:    [array; _]f32,
+	[[storage(8)]]   conv_weight: [array; _]f32,
+	[[storage(9)]]   conv_state:  [array; _]f32,
+	[[storage(10)]]  output_data: [array; _]f32,
+	[[storage(11)]]  normalized:  [array; _]f32,
+	[[storage(12)]]  snapshot:    [array; _]f32,
+}
+
+fn sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp(-x));
+}
+
+fn silu(x: f32) -> f32 {
+	return x * sigmoid(x);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let red: workgroup [array; 64]f32;
+	let stream = wg.id.x;
+	let token = wg.id.y;
+	let lane = wg.thread.id.x;
+	workgroup if stream >= cs.pc.streams || token >= cs.pc.tokens {
+		return;
+	}
+	let width = cs.pc.width;
+	let flat_width = cs.pc.streams * width;
+	let ks = cs.pc.kernel_size;
+	let history = (ks - 1) * cs.pc.dilation;
+	let token_base = token * flat_width;
+	let base = token_base + stream * width;
+
+	workgroup if cs.pc.operation == 0 {
+		let ksq: f32 = 0.0;
+		let qsq: f32 = 0.0;
+		for let d: u32 = lane; d < width; d += 64 {
+			let k = cs.hidden_data[base + d];
+			let q = cs.query_data[base + d];
+			ksq = std::fma(k, k, ksq);
+			qsq = std::fma(q, q, qsq);
+		}
+		let k_inv = std::inverse_sqrt(subgroups::reduce_sum_64(ksq, lane, &red) / (width as f32) + cs.pc.eps);
+		let q_inv = std::inverse_sqrt(subgroups::reduce_sum_64(qsq, lane, &red) / (width as f32) + cs.pc.eps);
+		let sim_p: f32 = 0.0;
+		for let d: u32 = lane; d < width; d += 64 {
+			let k = cs.hidden_data[base + d] * k_inv * cs.key_norm[stream * width + d];
+			let q = cs.query_data[base + d] * q_inv * cs.query_norm[stream * width + d];
+			sim_p = std::fma(k, q, sim_p);
+		}
+		let similarity = subgroups::reduce_sum_64(sim_p, lane, &red) / std::sqrt(width as f32);
+		let signed_root: f32 = 0.0;
+		if similarity != 0.0 {
+			signed_root = std::sqrt(std::max(std::abs(similarity), 1.0e-6));
+			if similarity < 0.0 {
+				signed_root = -signed_root;
+			}
+		}
+		let gate = sigmoid(signed_root);
+		thread if lane == 0 {
+			cs.gates[token * cs.pc.streams + stream] = gate;
+		}
+		for let d: u32 = lane; d < width; d += 64 {
+			cs.gated[base + d] = cs.value_data[token * width + d] * gate;
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 1 {
+		let sq: f32 = 0.0;
+		for let d: u32 = lane; d < width; d += 64 {
+			let v = cs.gated[base + d];
+			sq = std::fma(v, v, sq);
+		}
+		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (width as f32) + cs.pc.eps);
+		for let d: u32 = lane; d < width; d += 64 {
+			let ch = stream * width + d;
+			cs.normalized[token_base + ch] = cs.gated[token_base + ch] * inv_rms * cs.ple_norm[ch];
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 2 {
+		for let d: u32 = lane; d < width; d += 64 {
+			let ch = stream * width + d;
+			let sum = cs.normalized[token_base + ch] * cs.conv_weight[ch * ks + ks - 1];
+			for let tap: u32 = 0; tap + 1 < ks; tap += 1 {
+				let lag = ((ks - 1 - tap) * cs.pc.dilation) as i32;
+				let src_tok = (token as i32) - lag;
+				let lagged: f32 = 0.0;
+				if src_tok >= 0 {
+					lagged = cs.normalized[(src_tok as u32) * flat_width + ch];
+				} else {
+					lagged = cs.conv_state[((history as i32) + src_tok) as u32 * flat_width + ch];
+				}
+				sum = std::fma(lagged, cs.conv_weight[ch * ks + tap], sum);
+			}
+			if token == 0 && cs.pc.snapshot_enabled == 1 {
+				for let col: u32 = 0; col < history; col += 1 {
+					cs.snapshot[col * flat_width + ch] = cs.conv_state[col * flat_width + ch];
+				}
+			}
+			if cs.pc.snapshot_enabled == 2 && token + 1 < cs.pc.tokens {
+				for let col: u32 = 0; col < history; col += 1 {
+					let src = token + 1 + col;
+					let val = src < history ? cs.conv_state[src * flat_width + ch] : cs.normalized[(src - history) * flat_width + ch];
+					cs.snapshot[(token * history + col) * flat_width + ch] = val;
+				}
+			}
+			cs.output_data[token_base + ch] = cs.hidden_data[token_base + ch] + cs.gated[token_base + ch] + silu(sum);
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 3 {
+		workgroup if token != cs.pc.tokens - 1 {
+			return;
+		}
+		for let d: u32 = lane; d < width; d += 64 {
+			let ch = stream * width + d;
+			for let col: u32 = 0; col < history; col += 1 {
+				let src_tok = (cs.pc.tokens as i32) - (history as i32) + (col as i32);
+				let val: f32 = 0.0;
+				if src_tok >= 0 {
+					val = cs.normalized[(src_tok as u32) * flat_width + ch];
+				} else {
+					val = cs.conv_state[((history as i32) + src_tok) as u32 * flat_width + ch];
+				}
+				cs.conv_state[col * flat_width + ch] = val;
+			}
+		}
+	}
+}

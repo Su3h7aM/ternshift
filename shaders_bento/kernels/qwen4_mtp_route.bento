@@ -1,0 +1,146 @@
+import std;
+import subgroups;
+
+// MTP resident-only MoE router + heat tracking.
+// Replaces shaders/qwen4_mtp_route.comp.
+
+[[layout(.Std430)]]
+struct Expert {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	experts:     u32,
+	route_count: u32,
+	gate_stride: u32,
+	up_stride:   u32,
+	down_stride: u32,
+	heat_count:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   logits:      [array; _]f32,
+	[[storage(1)]]   resident:    [array; _]u32,
+	[[storage(2)]]   entries:     [array; _]Expert,
+	[[storage(3)]]   weights:     [array; _]f32,
+	[[storage(4)]]   shared_gate: [array; _]f32,
+	[[storage(5)]]   heat:        [array; _]u32,
+}
+
+const MISSING: u32 = 0xffffffff;
+const LOWEST: f32 = -3.402823466e38;
+
+fn safe_score(logits: &storage [array; _]f32, expert: u32) -> f32 {
+	let v = logits[expert];
+	let bits = std::float_bits_to_uint(v);
+	return (bits & 0x7f800000) == 0x7f800000 ? LOWEST : v;
+}
+
+fn pick_best(
+	lane: u32,
+	experts: u32,
+	scores: &workgroup [array; 256]f32,
+	avail: &workgroup [array; 256]u32,
+	s_val: &workgroup [array; 64]f32,
+	s_idx: &workgroup [array; 64]u32,
+) {
+	let best_val: f32 = LOWEST;
+	let best_idx: u32 = MISSING;
+	for let e: u32 = lane; e < experts; e += 64 {
+		thread if avail[e] != 0 {
+			let v = scores[e];
+			thread if best_idx == MISSING || v > best_val || (v == best_val && e < best_idx) {
+				best_val = v;
+				best_idx = e;
+			}
+		}
+	}
+	s_val[lane] = best_val;
+	s_idx[lane] = best_idx;
+	subgroups::wg_barrier();
+	const for let shift: u32 = 0; shift < 6; shift += 1 {
+		let stride: u32 = 32 >> shift;
+		thread if lane < stride {
+			let r_idx = s_idx[lane + stride];
+			let r_val = s_val[lane + stride];
+			let l_idx = s_idx[lane];
+			let l_val = s_val[lane];
+			thread if r_idx != MISSING && (l_idx == MISSING || r_val > l_val || (r_val == l_val && r_idx < l_idx)) {
+				s_val[lane] = r_val;
+				s_idx[lane] = r_idx;
+			}
+		}
+		subgroups::wg_barrier();
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let s_scores: workgroup [array; 256]f32;
+	let s_res_avail: workgroup [array; 256]u32;
+	let s_heat_avail: workgroup [array; 256]u32;
+	let s_best_val: workgroup [array; 64]f32;
+	let s_best_idx: workgroup [array; 64]u32;
+	let s_masses: workgroup [array; 16]f32;
+	let s_state: workgroup [array; 2]f32;
+
+	let lane = wg.thread.id.x;
+	let experts = cs.pc.experts;
+	for let e: u32 = lane; e < experts; e += 64 {
+		s_scores[e] = safe_score(&cs.logits, e);
+		s_res_avail[e] = cs.resident[e] != MISSING ? 1 : 0;
+		s_heat_avail[e] = 1;
+	}
+	thread if lane == 0 {
+		s_state[0] = LOWEST;
+		s_state[1] = 0.0;
+		cs.shared_gate[0] = cs.logits[experts];
+	}
+	subgroups::wg_barrier();
+
+	workgroup for let rank: u32 = 0; rank < cs.pc.route_count; rank += 1 {
+		pick_best(lane, experts, &s_scores, &s_res_avail, &s_best_val, &s_best_idx);
+		let best = s_best_idx[0];
+		let best_score = s_best_val[0];
+		thread if lane == 0 && best != MISSING {
+			s_res_avail[best] = 0;
+			if rank == 0 {
+				s_state[0] = best_score;
+			}
+			let m = std::exp(best_score - s_state[0]);
+			s_masses[rank] = m;
+			s_state[1] += m;
+			let stride = cs.pc.gate_stride + cs.pc.up_stride + cs.pc.down_stride;
+			let gate = cs.resident[best] * stride;
+			let up = gate + cs.pc.gate_stride;
+			let down = up + cs.pc.up_stride;
+			cs.entries[rank] = Expert { .gate = 0, .up = 0, .down = gate, .slot = rank, .input_row = 0 };
+			cs.entries[cs.pc.route_count + rank] = Expert { .gate = 0, .up = 0, .down = up, .slot = rank, .input_row = 0 };
+			cs.entries[2 * cs.pc.route_count + rank] = Expert { .gate = 0, .up = 0, .down = down, .slot = rank, .input_row = 0 };
+		}
+		subgroups::wg_barrier();
+	}
+
+	thread if lane == 0 {
+		let denom: f32 = s_state[1] > 0.0 ? s_state[1] : 1.0;
+		for let rank: u32 = 0; rank < cs.pc.route_count; rank += 1 {
+			cs.weights[rank] = s_masses[rank] / denom;
+		}
+	}
+
+	workgroup for let rank: u32 = 0; rank < cs.pc.heat_count; rank += 1 {
+		pick_best(lane, experts, &s_scores, &s_heat_avail, &s_best_val, &s_best_idx);
+		let best = s_best_idx[0];
+		thread if lane == 0 && best != MISSING {
+			s_heat_avail[best] = 0;
+			cs.heat[best] += 1;
+		}
+		subgroups::wg_barrier();
+	}
+}

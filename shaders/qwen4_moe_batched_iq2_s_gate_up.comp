@@ -1,8 +1,0 @@
-#version 460
-#ifndef TERNSHIFT_PORTABLE
-#define IQ_WAVE64
-#endif
-#define IQ_BATCHED_GATE_UP
-#include "iq_matvec_bindings.glsl"
-#include "iq2_s_decode.glsl"
-#include "iq_matvec.glsl"

@@ -1,0 +1,51 @@
+import std;
+import subgroups;
+
+// LFM3 RMSNorm (with optional fused residual add & writeback).
+// Replaces shaders/lfm3_rms_norm.comp (+ _portable/_subgroup).
+
+[[layout(.Std430)]]
+struct Params {
+	n:              u32,
+	has_residual:   u32,
+	write_residual: u32,
+	eps:            f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   x:        [array; _]f32x4,
+	[[storage(1)]]   residual: [array; _]f32x4,
+	[[storage(2)]]   weight:   [array; _]f32x4,
+	[[storage(3)]]   y:        [array; _]f32x4,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32;
+	let lane = wg.thread.id.x;
+	let n4 = cs.pc.n >> 2;
+	let base = wg.id.x * n4;
+
+	let sum_sq: f32 = 0.0;
+	for let i: u32 = lane; i < n4; i += 64 {
+		let v = cs.x[base + i];
+		if cs.pc.has_residual != 0 {
+			v += cs.residual[base + i];
+		}
+		sum_sq += std::dot(v, v);
+	}
+
+	let total_sq = subgroups::reduce_sum_64(sum_sq, lane, &scratch);
+	let scale = std::inverse_sqrt(total_sq / (cs.pc.n as f32) + cs.pc.eps);
+	for let i: u32 = lane; i < n4; i += 64 {
+		let v = cs.x[base + i];
+		if cs.pc.has_residual != 0 {
+			v += cs.residual[base + i];
+		}
+		if cs.pc.write_residual != 0 {
+			cs.x[base + i] = v;
+		}
+		cs.y[base + i] = v * scale * cs.weight[i];
+	}
+}

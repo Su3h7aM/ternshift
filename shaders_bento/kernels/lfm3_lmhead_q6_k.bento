@@ -1,0 +1,223 @@
+import std;
+import quant_k;
+import subgroups;
+
+// Fused final RMSNorm + Q6_K LM head GEMV (256 threads = 4 logical 64-lane groups).
+// Replaces shaders/lfm3_lmhead_q6_k.comp (+ _portable/_subgroup).
+// Wave32-safe (explicit 4 logical 64-lane groups, 32 rows/WG on every GPU).
+
+[[layout(.Std430)]]
+struct Params {
+	rows: u32,
+	cols: u32,
+	eps:  f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weight_data: [array; _]u32,
+	[[storage(1)]]   hidden_data: [array; _]f32x4,
+	[[storage(2)]]   norm_data:   [array; _]f32x4,
+	[[storage(3)]]   output_data: [array; _]f32,
+}
+
+fn lmhead_sx_index(e: u32) -> u32 {
+	let unit = ((e >> 6) << 3) | ((e >> 3) & 4) | ((e >> 2) & 3);
+	let j = (e & 3) | ((e >> 2) & 4);
+	return unit * 8 + (j ^ (unit & 7));
+}
+
+fn dot_q6_word(
+	ql: u32, qh: u32, shift_lo: u32, shift_hi: u32,
+	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
+	xlow: f32x4, xhigh: f32x4, acc: f32x4,
+) -> f32x4 {
+	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
+	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
+	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
+	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
+	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
+}
+
+fn eval_q6_row_unit(
+	weights: &storage [array; _]u32,
+	row_blk: u32, block: u32, v_in_blk: u32, half_idx: u32, t: u32,
+	shift_lo: u32, shift_hi: u32,
+	x0l: f32x4, x1l: f32x4, x2l: f32x4, x3l: f32x4,
+	x0h: f32x4, x1h: f32x4, x2h: f32x4, x3h: f32x4,
+	acc: f32x4,
+) -> f32x4 {
+	let block_byte = (row_blk + block) * quant_k::Q6K_BLOCK_BYTES;
+	let shift = (block_byte & 3) * 8;
+	let ql_word = (block_byte + v_in_blk * 16) >> 2;
+	let qh_word = (block_byte + 128 + half_idx * 32 + (t & 1) * 16) >> 2;
+	let scale_word = (block_byte + 192 + half_idx * 8) >> 2;
+	let d_word = (block_byte + 208) >> 2;
+
+	let d = std::unpack_half2x16((weights[d_word] >> shift) & 0xffff).x;
+	let sc_lo_bits = (quant_k::funnel_u32(weights[scale_word], weights[scale_word + 1], shift) >> (t * 8)) & 0xff;
+	let sc_hi_bits = (quant_k::funnel_u32(weights[scale_word + 1], weights[scale_word + 2], shift) >> (t * 8)) & 0xff;
+	let sl_s = d * ((((sc_lo_bits << 24) as i32) >> 24) as f32);
+	let sh_s = d * ((((sc_hi_bits << 24) as i32) >> 24) as f32);
+	let sl = f32x4 { sl_s, sl_s, sl_s, sl_s };
+	let sh = f32x4 { sh_s, sh_s, sh_s, sh_s };
+	let nl = sl * -32.0;
+	let nh = sh * -32.0;
+
+	let a = dot_q6_word(quant_k::funnel_u32(weights[ql_word + 0], weights[ql_word + 1], shift), quant_k::funnel_u32(weights[qh_word + 0], weights[qh_word + 1], shift), shift_lo, shift_hi, sl, sh, nl, nh, x0l, x0h, acc);
+	a = dot_q6_word(quant_k::funnel_u32(weights[ql_word + 1], weights[ql_word + 2], shift), quant_k::funnel_u32(weights[qh_word + 1], weights[qh_word + 2], shift), shift_lo, shift_hi, sl, sh, nl, nh, x1l, x1h, a);
+	a = dot_q6_word(quant_k::funnel_u32(weights[ql_word + 2], weights[ql_word + 3], shift), quant_k::funnel_u32(weights[qh_word + 2], weights[qh_word + 3], shift), shift_lo, shift_hi, sl, sh, nl, nh, x2l, x2h, a);
+	return dot_q6_word(quant_k::funnel_u32(weights[ql_word + 3], weights[ql_word + 4], shift), quant_k::funnel_u32(weights[qh_word + 3], weights[qh_word + 4], shift), shift_lo, shift_hi, sl, sh, nl, nh, x3l, x3h, a);
+}
+
+fn reduce_group64_f32(val: f32, tid: u32, lane: u32, lwave: u32, scratch: &workgroup [array; 256]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(val, .Reduce);
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		let s = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = s;
+		}
+		subgroups::wg_barrier();
+		let subs_per_64 = 64 / simd.size;
+		let base = lwave * subs_per_64;
+		let tot: f32 = 0.0;
+		for let i: u32 = 0; i < subs_per_64; i += 1 {
+			tot += scratch[base + i];
+		}
+		subgroups::wg_barrier();
+		return tot;
+	} else {
+		scratch[tid] = val;
+		subgroups::wg_barrier();
+		let base = lwave * 64;
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if lane < step {
+				scratch[base + lane] += scratch[base + lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		return scratch[base];
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let sx: workgroup [array; 512]f32x4;
+	let red: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let lwave = tid >> 6;
+	let lane = tid & 63;
+	let vec4_cols = cs.pc.cols >> 2;
+
+	// Prologue: load raw hidden row into swizzled LDS + sum of squares.
+	let sum_sq: f32 = 0.0;
+	for let i: u32 = tid; i < vec4_cols; i += 256 {
+		let v = cs.hidden_data[i];
+		sx[lmhead_sx_index(i)] = v;
+		sum_sq += std::dot(v, v);
+	}
+
+	let total_sq: f32 = 0.0;
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		red[tid] = sum_sq;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				red[tid] += red[tid + step];
+			}
+			subgroups::wg_barrier();
+		}
+		total_sq = red[0];
+	} else {
+		let wsq = std::simdgroup_add(sum_sq, .Reduce);
+		thread if simd.lane == 0 {
+			red[simd.id] = wsq;
+		}
+		subgroups::wg_barrier();
+		for let w: u32 = 0; w < simd.count; w += 1 {
+			total_sq += red[w];
+		}
+	}
+	let inv = std::inverse_sqrt(total_sq / (cs.pc.cols as f32) + cs.pc.eps);
+
+	for let i: u32 = tid; i < vec4_cols; i += 256 {
+		sx[lmhead_sx_index(i)] = sx[lmhead_sx_index(i)] * (cs.norm_data[i] * inv);
+	}
+	subgroups::wg_barrier();
+
+	// Q6_K GEMV core: 4 logical 64-lane groups x 8 rows = 32 rows/WG.
+	let rows = cs.pc.rows;
+	let row_base = (wg.id.x * 4 + lwave) * 8;
+	let units_per_row = cs.pc.cols >> 5;
+	let blocks_per_row = cs.pc.cols >> 8;
+
+	let r0 = std::min(row_base + 0, rows - 1) * blocks_per_row;
+	let r1 = std::min(row_base + 1, rows - 1) * blocks_per_row;
+	let r2 = std::min(row_base + 2, rows - 1) * blocks_per_row;
+	let r3 = std::min(row_base + 3, rows - 1) * blocks_per_row;
+	let r4 = std::min(row_base + 4, rows - 1) * blocks_per_row;
+	let r5 = std::min(row_base + 5, rows - 1) * blocks_per_row;
+	let r6 = std::min(row_base + 6, rows - 1) * blocks_per_row;
+	let r7 = std::min(row_base + 7, rows - 1) * blocks_per_row;
+
+	let a0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a2 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a3 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a5 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a6 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a7 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+
+	for let unit: u32 = lane; unit < units_per_row; unit += 64 {
+		let block = unit >> 3;
+		let v_in_blk = unit & 7;
+		let half_idx = v_in_blk >> 2;
+		let t = v_in_blk & 3;
+		let shift_lo = (t >> 1) * 2;
+		let shift_hi = shift_lo + 4;
+		let swz = unit & 7;
+
+		let x0l = sx[unit * 8 + (0 ^ swz)];
+		let x1l = sx[unit * 8 + (1 ^ swz)];
+		let x2l = sx[unit * 8 + (2 ^ swz)];
+		let x3l = sx[unit * 8 + (3 ^ swz)];
+		let x0h = sx[unit * 8 + (4 ^ swz)];
+		let x1h = sx[unit * 8 + (5 ^ swz)];
+		let x2h = sx[unit * 8 + (6 ^ swz)];
+		let x3h = sx[unit * 8 + (7 ^ swz)];
+
+		a0 = eval_q6_row_unit(&cs.weight_data, r0, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a0);
+		a1 = eval_q6_row_unit(&cs.weight_data, r1, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a1);
+		a2 = eval_q6_row_unit(&cs.weight_data, r2, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a2);
+		a3 = eval_q6_row_unit(&cs.weight_data, r3, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a3);
+		a4 = eval_q6_row_unit(&cs.weight_data, r4, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a4);
+		a5 = eval_q6_row_unit(&cs.weight_data, r5, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a5);
+		a6 = eval_q6_row_unit(&cs.weight_data, r6, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a6);
+		a7 = eval_q6_row_unit(&cs.weight_data, r7, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a7);
+	}
+
+	let t0 = reduce_group64_f32(a0.x + a0.y + a0.z + a0.w, tid, lane, lwave, &red);
+	let t1 = reduce_group64_f32(a1.x + a1.y + a1.z + a1.w, tid, lane, lwave, &red);
+	let t2 = reduce_group64_f32(a2.x + a2.y + a2.z + a2.w, tid, lane, lwave, &red);
+	let t3 = reduce_group64_f32(a3.x + a3.y + a3.z + a3.w, tid, lane, lwave, &red);
+	let t4 = reduce_group64_f32(a4.x + a4.y + a4.z + a4.w, tid, lane, lwave, &red);
+	let t5 = reduce_group64_f32(a5.x + a5.y + a5.z + a5.w, tid, lane, lwave, &red);
+	let t6 = reduce_group64_f32(a6.x + a6.y + a6.z + a6.w, tid, lane, lwave, &red);
+	let t7 = reduce_group64_f32(a7.x + a7.y + a7.z + a7.w, tid, lane, lwave, &red);
+
+	thread if lane == 0 {
+		thread if row_base + 0 < rows { cs.output_data[row_base + 0] = t0; }
+		thread if row_base + 1 < rows { cs.output_data[row_base + 1] = t1; }
+		thread if row_base + 2 < rows { cs.output_data[row_base + 2] = t2; }
+		thread if row_base + 3 < rows { cs.output_data[row_base + 3] = t3; }
+		thread if row_base + 4 < rows { cs.output_data[row_base + 4] = t4; }
+		thread if row_base + 5 < rows { cs.output_data[row_base + 5] = t5; }
+		thread if row_base + 6 < rows { cs.output_data[row_base + 6] = t6; }
+		thread if row_base + 7 < rows { cs.output_data[row_base + 7] = t7; }
+	}
+}

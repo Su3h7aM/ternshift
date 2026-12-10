@@ -1,0 +1,94 @@
+import std;
+
+// Single-token MoE expert dispatch planner.
+// Replaces shaders/qwen4_moe_plan.comp.
+
+[[layout(.Std430)]]
+struct Expert {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	layer:           u32,
+	experts:         u32,
+	top_k:           u32,
+	chunks:          u32,
+	slabs_per_chunk: u32,
+	stride:          u32,
+	up_offset:       u32,
+	down_offset:     u32,
+	gate_groups:     u32,
+	down_groups:     u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:               Params,
+	[[storage(0)]]   selected_ids:     [array; _]u32,
+	[[storage(1)]]   selected_weights: [array; _]f32,
+	[[storage(2)]]   residency:        [array; _]i32,
+	[[storage(3)]]   expert_table:     [array; _]Expert,
+	[[storage(4)]]   dispatches:       [array; _]u32,
+	[[storage(5)]]   combine_weights:  [array; _]f32,
+	[[storage(6)]]   route_readback:   [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	for let chunk: u32 = 0; chunk < cs.pc.chunks; chunk += 1 {
+		let base = chunk * 6;
+		cs.dispatches[base + 0] = cs.pc.gate_groups;
+		cs.dispatches[base + 1] = 0;
+		cs.dispatches[base + 2] = 1;
+		cs.dispatches[base + 3] = cs.pc.down_groups;
+		cs.dispatches[base + 4] = 0;
+		cs.dispatches[base + 5] = 1;
+	}
+
+	let gpu_count: u32 = 0;
+	let cpu_count: u32 = 0;
+	let valid: u32 = 1;
+	let readback_base = cs.pc.layer * (2 + 3 * cs.pc.top_k);
+	let ids_base = readback_base + 2 + 2 * cs.pc.top_k;
+	for let rank: u32 = 0; rank < cs.pc.top_k; rank += 1 {
+		let expert = cs.selected_ids[rank];
+		cs.route_readback[ids_base + rank] = expert;
+		if expert >= cs.pc.experts {
+			valid = 0;
+		} else {
+			let weight = cs.selected_weights[rank];
+			let slab = cs.residency[cs.pc.layer * cs.pc.experts + expert];
+			if slab < 0 {
+				let miss = readback_base + 2 + 2 * cpu_count;
+				cpu_count += 1;
+				cs.route_readback[miss] = expert;
+				cs.route_readback[miss + 1] = std::float_bits_to_uint(weight);
+			} else {
+				let uslab = slab as u32;
+				let chunk = uslab / cs.pc.slabs_per_chunk;
+				let offset = (uslab % cs.pc.slabs_per_chunk) * cs.pc.stride;
+				let args = chunk * 6;
+				let entry = cs.dispatches[args + 1];
+				cs.dispatches[args + 1] = entry + 1;
+				cs.dispatches[args + 4] = entry + 1;
+				cs.expert_table[chunk * cs.pc.top_k + entry] = Expert {
+					.gate = offset,
+					.up = offset + cs.pc.up_offset,
+					.down = offset + cs.pc.down_offset,
+					.slot = gpu_count,
+					.input_row = 0,
+				};
+				cs.combine_weights[gpu_count] = weight;
+				gpu_count += 1;
+			}
+		}
+	}
+	cs.combine_weights[cs.pc.top_k] = gpu_count as f32;
+	cs.combine_weights[cs.pc.top_k + 1] = cpu_count as f32;
+	cs.route_readback[readback_base] = cpu_count;
+	cs.route_readback[readback_base + 1] = valid;
+}

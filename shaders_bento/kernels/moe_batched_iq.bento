@@ -1,0 +1,240 @@
+import std;
+import quant_iq;
+import iq_tables;
+import subgroups;
+
+// Unified batched MoE routed-expert kernel for ALL 7 IQ formats x {GateUpSwiGLU, Down}:
+//   IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M
+// Replaces 14 GLSL .comp shaders + their _portable/_subgroup variants!
+
+enum MoeIqFormat {
+	IQ3_XXS,
+	IQ3_S,
+	IQ2_XXS,
+	IQ2_XS,
+	IQ2_S,
+	IQ1_S,
+	IQ1_M,
+}
+
+enum MoeIqOp {
+	GateUp,
+	Down,
+}
+
+feature MoeIqSpec {
+	Format: MoeIqFormat,
+	Op:     MoeIqOp,
+}
+
+[[layout(.Std430)]]
+struct Expert {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	n:                  u32,
+	k:                  u32,
+	table_base:         u32,
+	stride_or_out:      u32, // GateUp: out_stride; Down: act_stride
+	lanes_per_row_log2: u32,
+	extra:              u32, // GateUp: format (unused); Down: out_stride
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   activations: [array; _]f32x4,
+	[[storage(2)]]   table:       [array; _]Expert,
+	[[storage(3)]]   output_data: [array; _]f32,
+}
+
+fn dot_iq_dispatch(
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const GRID_LEN]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+	const FMT: MoeIqFormat,
+) -> f32 {
+	const if FMT == .IQ3_XXS {
+		return quant_iq::dot_iq3_xxs_32(weights, iq_grid, bbase, ib32, x, acc);
+	} else const if FMT == .IQ3_S {
+		return quant_iq::dot_iq3_s_32(weights, iq_grid, bbase, ib32, x, acc);
+	} else const if FMT == .IQ2_XXS {
+		return quant_iq::dot_iq2_xxs_32(weights, iq_grid, bbase, ib32, x, acc);
+	} else const if FMT == .IQ2_XS {
+		return quant_iq::dot_iq2_xs_32(weights, iq_grid, bbase, ib32, x, acc);
+	} else const if FMT == .IQ2_S {
+		return quant_iq::dot_iq2_s_32(weights, iq_grid, bbase, ib32, x, acc);
+	} else const if FMT == .IQ1_S {
+		return quant_iq::dot_iq1_s_32(weights, iq_grid, bbase, ib32, x, acc);
+	} else {
+		return quant_iq::dot_iq1_m_32(weights, iq_grid, bbase, ib32, x, acc);
+	}
+}
+
+fn run_moe_iq(
+	pc: Params,
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	table: &storage [array; _]Expert,
+	output_data: &storage [array; _]f32,
+	iq_grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: MoeIqFormat,
+	const OP: MoeIqOp,
+	const BLOCK_BYTES: u32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+
+	let lane = wg.thread.id.x;
+	for let i: u32 = lane; i < GRID_LEN; i += 64 {
+		const if FMT == .IQ3_XXS {
+			iq_grid[i] = iq_tables::IQ3_XXS_GRID[i];
+		} else const if FMT == .IQ3_S {
+			iq_grid[i] = iq_tables::IQ3_S_GRID[i];
+		} else const if FMT == .IQ2_XXS {
+			iq_grid[i] = iq_tables::IQ2_XXS_GRID[i];
+		} else const if FMT == .IQ2_XS {
+			iq_grid[i] = iq_tables::IQ2_XS_GRID[i];
+		} else const if FMT == .IQ2_S {
+			iq_grid[i] = iq_tables::IQ2_S_GRID[i];
+		} else {
+			iq_grid[i] = iq_tables::IQ1_GRID[i];
+		}
+	}
+	subgroups::wg_barrier();
+
+	let n = pc.n;
+	let k = pc.k;
+	let lanes_per_row: u32 = 1 << pc.lanes_per_row_log2;
+	let rows_per_wave = (64 >> pc.lanes_per_row_log2) * 4;
+	let row_base = wg.id.x * rows_per_wave + (lane >> pc.lanes_per_row_log2) * 4;
+	let units_per_row = k >> 5;
+	let blocks_per_row = k >> 8;
+	let lane_unit = lane & (lanes_per_row - 1);
+
+	let entry = table[pc.table_base + wg.id.y];
+	let weight_base: u32 = 0;
+	let up_base: u32 = 0;
+	let act_base: u32 = 0;
+	let out_base: u32 = 0;
+	const if OP == .GateUp {
+		weight_base = entry.gate * 16;
+		up_base = entry.up * 16;
+		act_base = (entry.input_row * k) >> 2;
+		out_base = entry.slot * pc.stride_or_out;
+	} else {
+		weight_base = entry.down * 16;
+		act_base = (entry.slot * pc.stride_or_out) >> 2;
+		out_base = entry.slot * pc.extra;
+	}
+
+	let rows: [array; 4]u32;
+	let acc: [array; 4]f32;
+	let up_acc: [array; 4]f32;
+	for let r: u32 = 0; r < 4; r += 1 {
+		rows[r] = std::min(row_base + r, n - 1) * blocks_per_row;
+		acc[r] = 0.0;
+		up_acc[r] = 0.0;
+	}
+
+	for let unit: u32 = lane_unit; unit < units_per_row; unit += lanes_per_row {
+		let block = unit >> 3;
+		let ib32 = unit & 7;
+		let x_base = act_base + unit * 8;
+		let x: [array; 8]f32x4;
+		for let c: u32 = 0; c < 8; c += 1 {
+			x[c] = activations[x_base + c];
+		}
+		for let r: u32 = 0; r < 4; r += 1 {
+			let block_byte = (rows[r] + block) * BLOCK_BYTES;
+			acc[r] = dot_iq_dispatch(weights, iq_grid, weight_base + block_byte, ib32, x, acc[r], FMT);
+			const if OP == .GateUp {
+				up_acc[r] = dot_iq_dispatch(weights, iq_grid, up_base + block_byte, ib32, x, up_acc[r], FMT);
+			}
+		}
+	}
+
+	let totals = subgroups::reduce_vec4_subrow(f32x4 { acc[0], acc[1], acc[2], acc[3] }, lane, lanes_per_row, &scratch);
+	const if OP == .GateUp {
+		let up = subgroups::reduce_vec4_subrow(f32x4 { up_acc[0], up_acc[1], up_acc[2], up_acc[3] }, lane, lanes_per_row, &scratch);
+		totals = f32x4 {
+			(totals.x / (1.0 + std::exp(-totals.x))) * up.x,
+			(totals.y / (1.0 + std::exp(-totals.y))) * up.y,
+			(totals.z / (1.0 + std::exp(-totals.z))) * up.z,
+			(totals.w / (1.0 + std::exp(-totals.w))) * up.w,
+		};
+	}
+
+	thread if lane_unit == 0 {
+		let vals: [array; 4]f32;
+		vals[0] = totals.x;
+		vals[1] = totals.y;
+		vals[2] = totals.z;
+		vals[3] = totals.w;
+		for let r: u32 = 0; r < 4; r += 1 {
+			let out_row = row_base + r;
+			if out_row < n {
+				output_data[out_base + out_row] = vals[r];
+			}
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	const if MoeIqSpec.Format == .IQ3_XXS {
+		let g: workgroup [array; 256]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ3_XXS, .GateUp, 98);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ3_XXS, .Down, 98);
+		}
+	} else const if MoeIqSpec.Format == .IQ3_S {
+		let g: workgroup [array; 512]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ3_S, .GateUp, 110);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ3_S, .Down, 110);
+		}
+	} else const if MoeIqSpec.Format == .IQ2_XXS {
+		let g: workgroup [array; 512]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ2_XXS, .GateUp, 66);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ2_XXS, .Down, 66);
+		}
+	} else const if MoeIqSpec.Format == .IQ2_XS {
+		let g: workgroup [array; 1024]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ2_XS, .GateUp, 74);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ2_XS, .Down, 74);
+		}
+	} else const if MoeIqSpec.Format == .IQ2_S {
+		let g: workgroup [array; 2048]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ2_S, .GateUp, 82);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ2_S, .Down, 82);
+		}
+	} else const if MoeIqSpec.Format == .IQ1_S {
+		let g: workgroup [array; 1024]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ1_S, .GateUp, 50);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ1_S, .Down, 50);
+		}
+	} else {
+		let g: workgroup [array; 1024]u32;
+		const if MoeIqSpec.Op == .GateUp {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ1_M, .GateUp, 56);
+		} else {
+			run_moe_iq(cs.pc, &cs.weights, &cs.activations, &cs.table, &cs.output_data, &g, .IQ1_M, .Down, 56);
+		}
+	}
+}

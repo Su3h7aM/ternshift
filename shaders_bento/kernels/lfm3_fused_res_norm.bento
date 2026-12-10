@@ -1,0 +1,94 @@
+import std;
+import subgroups;
+
+// Fused LFM3 residual add and bi-norm stage, one 256-thread workgroup per token row.
+// Replaces shaders/lfm3_fused_res_norm.comp (+ _portable/_subgroup).
+
+[[layout(.Std430)]]
+struct Params {
+	n:        u32,
+	has_post: u32,
+	has_next: u32,
+	eps:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   sub:      [array; _]f32x4,
+	[[storage(1)]]   x_in:     [array; _]f32x4,
+	[[storage(2)]]   post_w:   [array; _]f32x4,
+	[[storage(3)]]   next_w:   [array; _]f32x4,
+	[[storage(4)]]   sum_out:  [array; _]f32x4,
+	[[storage(5)]]   next_out: [array; _]f32x4,
+}
+
+fn group_sum_256(
+	val: f32,
+	tid: u32,
+	slot_offset: u32,
+	wave_sum: &workgroup [array; 32]f32,
+	port_scratch: &workgroup [array; 256]f32,
+) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		port_scratch[tid] = val;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				port_scratch[tid] += port_scratch[tid + step];
+			}
+			subgroups::wg_barrier();
+		}
+		return port_scratch[0];
+	} else {
+		let partial = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			wave_sum[slot_offset + simd.id] = partial;
+		}
+		subgroups::wg_barrier();
+		let total: f32 = 0.0;
+		for let w: u32 = 0; w < simd.count; w += 1 {
+			total += wave_sum[slot_offset + w];
+		}
+		return total;
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_sum: workgroup [array; 32]f32;
+	let port_scratch: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let n4 = cs.pc.n >> 2;
+	let base = wg.id.x * n4;
+
+	let post_scale: f32 = 1.0;
+	workgroup if cs.pc.has_post != 0 {
+		let sq: f32 = 0.0;
+		for let i: u32 = tid; i < n4; i += 256 {
+			let v = cs.sub[base + i];
+			sq += std::dot(v, v);
+		}
+		post_scale = std::inverse_sqrt(group_sum_256(sq, tid, 0, &wave_sum, &port_scratch) / (cs.pc.n as f32) + cs.pc.eps);
+	}
+
+	let sum_sq: f32 = 0.0;
+	for let i: u32 = tid; i < n4; i += 256 {
+		let scaled = cs.sub[base + i] * (cs.post_w[i] * post_scale);
+		cs.sub[base + i] = scaled;
+		let total = scaled + cs.x_in[base + i];
+		cs.sum_out[base + i] = total;
+		sum_sq += std::dot(total, total);
+	}
+
+	workgroup if cs.pc.has_next == 0 {
+		return;
+	}
+
+	let next_scale = std::inverse_sqrt(group_sum_256(sum_sq, tid, 16, &wave_sum, &port_scratch) / (cs.pc.n as f32) + cs.pc.eps);
+	for let i: u32 = tid; i < n4; i += 256 {
+		let total = cs.sub[base + i] + cs.x_in[base + i];
+		cs.next_out[base + i] = total * (cs.next_w[i] * next_scale);
+	}
+}

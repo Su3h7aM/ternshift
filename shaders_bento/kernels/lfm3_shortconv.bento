@@ -1,0 +1,50 @@
+import std;
+
+// LFM3 ShortConv (replaces shaders/lfm3_shortconv.comp).
+
+[[layout(.Std430)]]
+struct Params {
+	n_tokens: u32,
+	d_inner:  u32,
+	l_cache:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   bcx:         [array; _]f32,
+	[[storage(1)]]   conv_state:  [array; _]f32,
+	[[storage(2)]]   conv_weight: [array; _]f32,
+	[[storage(3)]]   out_value:   [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let channel = wg.id.x * 64 + wg.thread.id.x;
+	let d_inner = cs.pc.d_inner;
+	if channel >= d_inner {
+		return;
+	}
+	let d_conv = cs.pc.l_cache - 1;
+	let state: [array; 8]f32;
+	for let tap: u32 = 0; tap < d_conv; tap += 1 {
+		state[tap] = cs.conv_state[tap * d_inner + channel];
+	}
+	for let token: u32 = 0; token < cs.pc.n_tokens; token += 1 {
+		let base = token * 3 * d_inner + channel;
+		let bx = cs.bcx[base] * cs.bcx[base + 2 * d_inner];
+		let acc = bx * cs.conv_weight[d_conv * d_inner + channel];
+		for let tap: u32 = 0; tap < d_conv; tap += 1 {
+			acc = std::fma(state[tap], cs.conv_weight[tap * d_inner + channel], acc);
+		}
+		cs.out_value[token * d_inner + channel] = acc * cs.bcx[base + d_inner];
+		for let tap: u32 = 0; tap + 1 < d_conv; tap += 1 {
+			state[tap] = state[tap + 1];
+		}
+		if d_conv > 0 {
+			state[d_conv - 1] = bx;
+		}
+	}
+	for let tap: u32 = 0; tap < d_conv; tap += 1 {
+		cs.conv_state[tap * d_inner + channel] = state[tap];
+	}
+}

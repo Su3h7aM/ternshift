@@ -1,0 +1,107 @@
+import std;
+
+// Batched MoE expert dispatch planner.
+// Replaces shaders/qwen4_moe_plan_batch.comp.
+
+[[layout(.Std430)]]
+struct Expert {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+[[layout(.Std430)]]
+struct Route {
+	weight:       f32,
+	output_index: u32,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	layer:           u32,
+	experts:         u32,
+	top_k:           u32,
+	chunks:          u32,
+	slabs_per_chunk: u32,
+	stride:          u32,
+	up_offset:       u32,
+	down_offset:     u32,
+	gate_groups:     u32,
+	down_groups:     u32,
+	tokens:          u32,
+	readback_stride: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:               Params,
+	[[storage(0)]]   selected_ids:     [array; _]u32,
+	[[storage(1)]]   selected_weights: [array; _]f32,
+	[[storage(2)]]   residency:        [array; _]i32,
+	[[storage(3)]]   expert_table:     [array; _]Expert,
+	[[storage(4)]]   dispatches:       [array; _]u32,
+	[[storage(5)]]   combine_routes:   [array; _]Route,
+	[[storage(6)]]   readback:         [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	for let chunk: u32 = 0; chunk < cs.pc.chunks; chunk += 1 {
+		let args = chunk * 6;
+		cs.dispatches[args + 0] = cs.pc.gate_groups;
+		cs.dispatches[args + 1] = 0;
+		cs.dispatches[args + 2] = 1;
+		cs.dispatches[args + 3] = cs.pc.down_groups;
+		cs.dispatches[args + 4] = 0;
+		cs.dispatches[args + 5] = 1;
+	}
+
+	let route_count = cs.pc.tokens * cs.pc.top_k;
+	let base = cs.pc.layer * cs.pc.readback_stride;
+	let ids_base = base + 2 + 3 * route_count;
+	let cpu_count: u32 = 0;
+	let gpu_count: u32 = 0;
+	let valid: u32 = 1;
+	for let index: u32 = 0; index < route_count; index += 1 {
+		let expert = cs.selected_ids[index];
+		let weight = cs.selected_weights[index];
+		cs.readback[ids_base + index] = expert;
+		cs.combine_routes[index] = Route { .weight = weight, .output_index = 0xffffffff };
+		if expert >= cs.pc.experts {
+			valid = 0;
+		} else {
+			let slab = cs.residency[cs.pc.layer * cs.pc.experts + expert];
+			if slab < 0 {
+				let miss = base + 2 + 3 * cpu_count;
+				cpu_count += 1;
+				cs.readback[miss] = index;
+				cs.readback[miss + 1] = expert;
+				cs.readback[miss + 2] = std::float_bits_to_uint(weight);
+			} else {
+				let uslab = slab as u32;
+				let chunk = uslab / cs.pc.slabs_per_chunk;
+				if chunk >= cs.pc.chunks {
+					valid = 0;
+				} else {
+					let offset = (uslab % cs.pc.slabs_per_chunk) * cs.pc.stride;
+					let args = chunk * 6;
+					let entry = cs.dispatches[args + 1];
+					cs.dispatches[args + 1] = entry + 1;
+					cs.dispatches[args + 4] = entry + 1;
+					cs.expert_table[chunk * route_count + entry] = Expert {
+						.gate = offset,
+						.up = offset + cs.pc.up_offset,
+						.down = offset + cs.pc.down_offset,
+						.slot = gpu_count,
+						.input_row = index / cs.pc.top_k,
+					};
+					cs.combine_routes[index] = Route { .weight = weight, .output_index = gpu_count };
+					gpu_count += 1;
+				}
+			}
+		}
+	}
+	cs.readback[base] = cpu_count;
+	cs.readback[base + 1] = valid;
+}

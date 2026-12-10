@@ -1,0 +1,524 @@
+import std;
+import quant_k;
+import iq_tables;
+import subgroups;
+
+// Unified multi-vector GEMV (M tokens simultaneously) for all dense, K-quant, and IQ4_XS formats:
+//   F32, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS
+//
+// Replaces 8 GLSL .comp shaders + qwen4_gemv_m.glsl (~1,800 LOC):
+//   lfm3_gemv_m_q4_k, lfm3_gemv_m_q5_k, lfm3_gemv_m_q6_k,
+//   qwen4_gemv_m_f32, qwen4_gemv_m_bf16, qwen4_gemv_m_q8_0,
+//   qwen4_gemv_m_q6_k, qwen4_gemv_m_iq4_xs.
+//
+// Pure SSA f32x4 accumulators (up to 4 tokens per pass, zero stack arrays) with
+// Wave32/Wave64-safe subgroup reduction via subgroups::reduce_vec4_subrow.
+
+enum GemvMFormat {
+	F32,
+	BF16,
+	Q8_0,
+	Q4_K,
+	Q5_K,
+	Q6_K,
+	IQ4_XS,
+}
+
+feature GemvMSpec {
+	Format: GemvMFormat,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+	m:                  u32,
+	x_offset:           u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   activations: [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+}
+
+fn load_u32x4(words: &storage [array; _]u32, base: u32) -> u32x4 {
+	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
+}
+
+fn load_f32x4_words(words: &storage [array; _]u32, base: u32) -> f32x4 {
+	return f32x4 {
+		std::uint_bits_to_float(words[base]),
+		std::uint_bits_to_float(words[base + 1]),
+		std::uint_bits_to_float(words[base + 2]),
+		std::uint_bits_to_float(words[base + 3]),
+	};
+}
+
+fn store_quad_token(
+	output_data: &storage [array; _]f32,
+	acc: f32x4,
+	n: u32,
+	out_base: u32,
+	token: u32,
+	row_base: u32,
+	lane: u32,
+	lane_unit: u32,
+	lanes_per_row: u32,
+	scratch: &workgroup [array; 64]f32x4,
+) with (simd: std::SimdGroup) {
+	let total = subgroups::reduce_vec4_subrow(acc, lane, lanes_per_row, scratch);
+	thread if lane_unit == 0 {
+		let base = out_base + token * n + row_base;
+		thread if row_base + 0 < n { output_data[base + 0] = total.x; }
+		thread if row_base + 1 < n { output_data[base + 1] = total.y; }
+		thread if row_base + 2 < n { output_data[base + 2] = total.z; }
+		thread if row_base + 3 < n { output_data[base + 3] = total.w; }
+	}
+}
+
+fn dot_q4_word_scalar(packed: u32, ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32) -> f32 {
+	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(packed & 0x0f0f0f0f), ks.nbias_low);
+	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4((packed >> 4) & 0x0f0f0f0f), ks.nbias_high);
+	let a = std::fma(w_lo.x, xlow.x, acc);
+	a = std::fma(w_lo.y, xlow.y, a);
+	a = std::fma(w_lo.z, xlow.z, a);
+	a = std::fma(w_lo.w, xlow.w, a);
+	a = std::fma(w_hi.x, xhigh.x, a);
+	a = std::fma(w_hi.y, xhigh.y, a);
+	a = std::fma(w_hi.z, xhigh.z, a);
+	return std::fma(w_hi.w, xhigh.w, a);
+}
+
+fn dot_q5_word_scalar(
+	packed: u32, plane: u32, shift_lo: u32, shift_hi: u32,
+	ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32,
+) -> f32 {
+	let lo_q = (packed & 0x0f0f0f0f) | (((plane >> shift_lo) & 0x01010101) << 4);
+	let hi_q = ((packed >> 4) & 0x0f0f0f0f) | (((plane >> shift_hi) & 0x01010101) << 4);
+	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(lo_q), ks.nbias_low);
+	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4(hi_q), ks.nbias_high);
+	return acc + std::dot(w_lo, xlow) + std::dot(w_hi, xhigh);
+}
+
+fn dot_q6_word_scalar(
+	ql: u32, qh: u32, shift_lo: u32, shift_hi: u32,
+	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
+	xlow: f32x4, xhigh: f32x4, acc: f32,
+) -> f32 {
+	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
+	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
+	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
+	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
+	return acc + std::dot(w_lo, xlow) + std::dot(w_hi, xhigh);
+}
+
+fn eval_row_f32(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	row: u32, n: u32, x_stride: u32, lane: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let w_row = r * x_stride * 4;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let v: u32 = lane; v < x_stride; v += 64 {
+		let w = load_f32x4_words(weights, w_row + v * 4);
+		a0 += std::dot(w, activations[x0_base + v]);
+		if tm > 1 { a1 += std::dot(w, activations[x1_base + v]); }
+		if tm > 2 { a2 += std::dot(w, activations[x2_base + v]); }
+		if tm > 3 { a3 += std::dot(w, activations[x3_base + v]); }
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_row_bf16(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	row: u32, n: u32, x_stride: u32, lane_unit: u32, lanes_per_row: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let units = x_stride >> 1;
+	let w_row = r * units * 4;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let u: u32 = lane_unit; u < units; u += lanes_per_row {
+		let w4 = load_u32x4(weights, w_row + u * 4);
+		let p0 = quant_k::unpack_bf16x2(w4.x);
+		let p1 = quant_k::unpack_bf16x2(w4.y);
+		let p2 = quant_k::unpack_bf16x2(w4.z);
+		let p3 = quant_k::unpack_bf16x2(w4.w);
+		let wl = f32x4 { p0.x, p0.y, p1.x, p1.y };
+		let wh = f32x4 { p2.x, p2.y, p3.x, p3.y };
+		let xb = u * 2;
+		a0 += std::dot(wl, activations[x0_base + xb]) + std::dot(wh, activations[x0_base + xb + 1]);
+		if tm > 1 { a1 += std::dot(wl, activations[x1_base + xb]) + std::dot(wh, activations[x1_base + xb + 1]); }
+		if tm > 2 { a2 += std::dot(wl, activations[x2_base + xb]) + std::dot(wh, activations[x2_base + xb + 1]); }
+		if tm > 3 { a3 += std::dot(wl, activations[x3_base + xb]) + std::dot(wh, activations[x3_base + xb + 1]); }
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_row_q8_0(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	row: u32, n: u32, k: u32, x_stride: u32, lane_unit: u32, lanes_per_row: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let blocks = k >> 5;
+	let row_bytes = r * blocks * quant_k::Q8_0_BLOCK_BYTES;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let b: u32 = lane_unit; b < blocks; b += lanes_per_row {
+		let boff = row_bytes + b * quant_k::Q8_0_BLOCK_BYTES;
+		let word_idx = boff >> 2;
+		let byte_shift = (boff & 3) * 8;
+		let d_bits = (weights[word_idx] >> byte_shift) & 0xffff;
+		let scale = std::unpack_half2x16(d_bits).x;
+		let q_off = boff + 2;
+		let q_word = q_off >> 2;
+		let q_shift = (q_off & 3) * 8;
+		let xb = b * 8;
+		let b0: f32 = 0.0;
+		let b1: f32 = 0.0;
+		let b2: f32 = 0.0;
+		let b3: f32 = 0.0;
+		for let g: u32 = 0; g < 8; g += 1 {
+			let packed = quant_k::funnel_u32(weights[q_word + g], weights[q_word + g + 1], q_shift);
+			let q = quant_k::unpack_i8x4(packed);
+			b0 += std::dot(q, activations[x0_base + xb + g]);
+			if tm > 1 { b1 += std::dot(q, activations[x1_base + xb + g]); }
+			if tm > 2 { b2 += std::dot(q, activations[x2_base + xb + g]); }
+			if tm > 3 { b3 += std::dot(q, activations[x3_base + xb + g]); }
+		}
+		a0 = std::fma(scale, b0, a0);
+		if tm > 1 { a1 = std::fma(scale, b1, a1); }
+		if tm > 2 { a2 = std::fma(scale, b2, a2); }
+		if tm > 3 { a3 = std::fma(scale, b3, a3); }
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_row_q4_k(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	row: u32, n: u32, k: u32, x_stride: u32, lane_unit: u32, lanes_per_row: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let slices = (k >> 8) * 8;
+	let row_vec_base = r * (k >> 8) * quant_k::Q4K_BLOCK_VECTORS * 4;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let sl: u32 = lane_unit; sl < slices; sl += lanes_per_row {
+		let block = sl >> 3;
+		let v_in_blk = sl & 7;
+		let chunk = v_in_blk >> 1;
+		let blk_base = row_vec_base + block * quant_k::Q4K_BLOCK_VECTORS * 4;
+		let header = load_u32x4(weights, blk_base);
+		let qs = load_u32x4(weights, blk_base + (1 + v_in_blk) * 4);
+		let ks = quant_k::decode_k_scales(header, chunk);
+		let xb = quant_k::slice_xbase_q45(sl);
+		for let c: u32 = 0; c < 4; c += 1 {
+			let packed = qs.w;
+			if c == 0 { packed = qs.x; }
+			else if c == 1 { packed = qs.y; }
+			else if c == 2 { packed = qs.z; }
+			a0 = dot_q4_word_scalar(packed, ks, activations[x0_base + xb + c], activations[x0_base + xb + 8 + c], a0);
+			if tm > 1 { a1 = dot_q4_word_scalar(packed, ks, activations[x1_base + xb + c], activations[x1_base + xb + 8 + c], a1); }
+			if tm > 2 { a2 = dot_q4_word_scalar(packed, ks, activations[x2_base + xb + c], activations[x2_base + xb + 8 + c], a2); }
+			if tm > 3 { a3 = dot_q4_word_scalar(packed, ks, activations[x3_base + xb + c], activations[x3_base + xb + 8 + c], a3); }
+		}
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_row_q5_k(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	row: u32, n: u32, k: u32, x_stride: u32, lane_unit: u32, lanes_per_row: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let slices = (k >> 8) * 8;
+	let row_vec_base = r * (k >> 8) * quant_k::Q5K_BLOCK_VECTORS * 4;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let sl: u32 = lane_unit; sl < slices; sl += lanes_per_row {
+		let block = sl >> 3;
+		let v_in_blk = sl & 7;
+		let chunk = v_in_blk >> 1;
+		let sub = v_in_blk & 1;
+		let blk_base = row_vec_base + block * quant_k::Q5K_BLOCK_VECTORS * 4;
+		let header = load_u32x4(weights, blk_base);
+		let qh = load_u32x4(weights, blk_base + (1 + sub) * 4);
+		let qs = load_u32x4(weights, blk_base + (3 + v_in_blk) * 4);
+		let ks = quant_k::decode_k_scales(header, chunk);
+		let shift_lo = chunk * 2;
+		let shift_hi = shift_lo + 1;
+		let xb = quant_k::slice_xbase_q45(sl);
+		for let c: u32 = 0; c < 4; c += 1 {
+			let packed = qs.w;
+			let plane = qh.w;
+			if c == 0 { packed = qs.x; plane = qh.x; }
+			else if c == 1 { packed = qs.y; plane = qh.y; }
+			else if c == 2 { packed = qs.z; plane = qh.z; }
+			a0 = dot_q5_word_scalar(packed, plane, shift_lo, shift_hi, ks, activations[x0_base + xb + c], activations[x0_base + xb + 8 + c], a0);
+			if tm > 1 { a1 = dot_q5_word_scalar(packed, plane, shift_lo, shift_hi, ks, activations[x1_base + xb + c], activations[x1_base + xb + 8 + c], a1); }
+			if tm > 2 { a2 = dot_q5_word_scalar(packed, plane, shift_lo, shift_hi, ks, activations[x2_base + xb + c], activations[x2_base + xb + 8 + c], a2); }
+			if tm > 3 { a3 = dot_q5_word_scalar(packed, plane, shift_lo, shift_hi, ks, activations[x3_base + xb + c], activations[x3_base + xb + 8 + c], a3); }
+		}
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_row_q6_k(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	row: u32, n: u32, k: u32, x_stride: u32, lane_unit: u32, lanes_per_row: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let slices = (k >> 8) * 8;
+	let row_bytes = r * (k >> 8) * quant_k::Q6K_BLOCK_BYTES;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let sl: u32 = lane_unit; sl < slices; sl += lanes_per_row {
+		let block = sl >> 3;
+		let v_in_blk = sl & 7;
+		let half_idx = v_in_blk >> 2;
+		let quarter = v_in_blk & 3;
+		let boff = row_bytes + block * quant_k::Q6K_BLOCK_BYTES;
+		let d_off = boff + 208;
+		let d_bits = (weights[d_off >> 2] >> ((d_off & 3) * 8)) & 0xffff;
+		let d = std::unpack_half2x16(d_bits).x;
+
+		let sc_lo_off = boff + 192 + half_idx * 8 + quarter;
+		let sc_hi_off = sc_lo_off + 4;
+		let sc_lo_byte = (weights[sc_lo_off >> 2] >> ((sc_lo_off & 3) * 8)) & 0xff;
+		let sc_hi_byte = (weights[sc_hi_off >> 2] >> ((sc_hi_off & 3) * 8)) & 0xff;
+		let sl_val = d * ((((sc_lo_byte << 24) as i32) >> 24) as f32);
+		let sh_val = d * ((((sc_hi_byte << 24) as i32) >> 24) as f32);
+		let sl_v = f32x4 { sl_val, sl_val, sl_val, sl_val };
+		let sh_v = f32x4 { sh_val, sh_val, sh_val, sh_val };
+		let nl_v = sl_v * -32.0;
+		let nh_v = sh_v * -32.0;
+
+		let ql_off = boff + half_idx * 64 + quarter * 16;
+		let qh_off = boff + 128 + half_idx * 32 + (quarter & 1) * 16;
+		let ql_word = ql_off >> 2;
+		let ql_shift = (ql_off & 3) * 8;
+		let qh_word = qh_off >> 2;
+		let qh_shift = (qh_off & 3) * 8;
+		let shift_lo = (quarter >> 1) * 2;
+		let shift_hi = shift_lo + 4;
+		let xb = quant_k::slice_xbase_q6(sl);
+
+		for let c: u32 = 0; c < 4; c += 1 {
+			let ql = quant_k::funnel_u32(weights[ql_word + c], weights[ql_word + c + 1], ql_shift);
+			let qh = quant_k::funnel_u32(weights[qh_word + c], weights[qh_word + c + 1], qh_shift);
+			a0 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x0_base + xb + c], activations[x0_base + xb + 16 + c], a0);
+			if tm > 1 { a1 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x1_base + xb + c], activations[x1_base + xb + 16 + c], a1); }
+			if tm > 2 { a2 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x2_base + xb + c], activations[x2_base + xb + 16 + c], a2); }
+			if tm > 3 { a3 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x3_base + xb + c], activations[x3_base + xb + 16 + c], a3); }
+		}
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+fn eval_row_iq4_xs(
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	kvalues: &workgroup [array; 16]f32,
+	row: u32, n: u32, k: u32, x_stride: u32, lane_unit: u32, lanes_per_row: u32,
+	t_base: u32, tm: u32, x_off: u32,
+) -> f32x4 {
+	let r = std::min(row, n - 1);
+	let blocks = k >> 8;
+	let units = blocks * 8;
+	let row_bytes = r * blocks * 136;
+	let a0: f32 = 0.0;
+	let a1: f32 = 0.0;
+	let a2: f32 = 0.0;
+	let a3: f32 = 0.0;
+	let x0_base = x_off + t_base * x_stride;
+	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
+	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
+	let x3_base = x0_base + (tm > 3 ? 3 * x_stride : 0);
+	for let u: u32 = lane_unit; u < units; u += lanes_per_row {
+		let block = u >> 3;
+		let sub = u & 7;
+		let boff = row_bytes + block * 136;
+		let d = std::unpack_half2x16(weights[boff >> 2] & 0xffff).x;
+		let scales_h = (weights[boff >> 2] >> 16) & 0xffff;
+		let scales_l_word = weights[(boff >> 2) + 1];
+		let sl = (scales_l_word >> ((sub >> 1) * 8 + (sub & 1) * 4)) & 0xf;
+		let sh = (scales_h >> (sub * 2)) & 0x3;
+		let sc = d * (((sl | (sh << 4)) as i32 - 32) as f32);
+		let q_word = (boff >> 2) + 2 + sub * 4;
+		let xb = block * 64 + sub * 8;
+		let b0: f32 = 0.0;
+		let b1: f32 = 0.0;
+		let b2: f32 = 0.0;
+		let b3: f32 = 0.0;
+		for let c: u32 = 0; c < 4; c += 1 {
+			let q = weights[q_word + c];
+			let wl = f32x4 {
+				kvalues[q & 0xf],
+				kvalues[(q >> 8) & 0xf],
+				kvalues[(q >> 16) & 0xf],
+				kvalues[(q >> 24) & 0xf],
+			};
+			let wh = f32x4 {
+				kvalues[(q >> 4) & 0xf],
+				kvalues[(q >> 12) & 0xf],
+				kvalues[(q >> 20) & 0xf],
+				kvalues[(q >> 28) & 0xf],
+			};
+			b0 += std::dot(wl, activations[x0_base + xb + c]) + std::dot(wh, activations[x0_base + xb + 4 + c]);
+			if tm > 1 { b1 += std::dot(wl, activations[x1_base + xb + c]) + std::dot(wh, activations[x1_base + xb + 4 + c]); }
+			if tm > 2 { b2 += std::dot(wl, activations[x2_base + xb + c]) + std::dot(wh, activations[x2_base + xb + 4 + c]); }
+			if tm > 3 { b3 += std::dot(wl, activations[x3_base + xb + c]) + std::dot(wh, activations[x3_base + xb + 4 + c]); }
+		}
+		a0 = std::fma(sc, b0, a0);
+		if tm > 1 { a1 = std::fma(sc, b1, a1); }
+		if tm > 2 { a2 = std::fma(sc, b2, a2); }
+		if tm > 3 { a3 = std::fma(sc, b3, a3); }
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+	let kvalues: workgroup [array; 16]f32;
+	let lane = wg.thread.id.x;
+
+	const if GemvMSpec.Format == .IQ4_XS {
+		thread if lane < 16 {
+			kvalues[lane] = iq_tables::IQ4_NL_KVALUES[lane];
+		}
+		subgroups::wg_barrier();
+	}
+
+	let n = cs.pc.n;
+	let k = cs.pc.k;
+	let out_base = cs.pc.output_offset;
+	let m = cs.pc.m;
+	let x_off = cs.pc.x_offset;
+	let x_stride = k >> 2;
+	let group = wg.id.x + wg.id.y * wg.count.x;
+
+	const if GemvMSpec.Format == .F32 {
+		let row_base = group * 4;
+		workgroup if row_base >= n {
+			return;
+		}
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += 4 {
+			let tm = std::min(m - t_base, 4);
+			let r0 = eval_row_f32(&cs.weights, &cs.activations, row_base + 0, n, x_stride, lane, t_base, tm, x_off);
+			let r1 = eval_row_f32(&cs.weights, &cs.activations, row_base + 1, n, x_stride, lane, t_base, tm, x_off);
+			let r2 = eval_row_f32(&cs.weights, &cs.activations, row_base + 2, n, x_stride, lane, t_base, tm, x_off);
+			let r3 = eval_row_f32(&cs.weights, &cs.activations, row_base + 3, n, x_stride, lane, t_base, tm, x_off);
+			store_quad_token(&cs.output_data, f32x4 { r0.x, r1.x, r2.x, r3.x }, n, out_base, t_base + 0, row_base, lane, lane, 64, &scratch);
+			workgroup if tm > 1 { store_quad_token(&cs.output_data, f32x4 { r0.y, r1.y, r2.y, r3.y }, n, out_base, t_base + 1, row_base, lane, lane, 64, &scratch); }
+			workgroup if tm > 2 { store_quad_token(&cs.output_data, f32x4 { r0.z, r1.z, r2.z, r3.z }, n, out_base, t_base + 2, row_base, lane, lane, 64, &scratch); }
+			workgroup if tm > 3 { store_quad_token(&cs.output_data, f32x4 { r0.w, r1.w, r2.w, r3.w }, n, out_base, t_base + 3, row_base, lane, lane, 64, &scratch); }
+		}
+		return;
+	}
+
+	let log2 = cs.pc.lanes_per_row_log2 & 31;
+	let lanes_per_row: u32 = 1 << log2;
+	let row_groups: u32 = 64 >> log2;
+	let row_in_wg = lane >> log2;
+	let lane_unit = lane & (lanes_per_row - 1);
+	let row_base = (group * row_groups + row_in_wg) * 4;
+
+	workgroup for let t_base: u32 = 0; t_base < m; t_base += 4 {
+		let tm = std::min(m - t_base, 4);
+		let r0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let r1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let r2 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let r3 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+
+		const if GemvMSpec.Format == .BF16 {
+			r0 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 0, n, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r1 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 1, n, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r2 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 2, n, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r3 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 3, n, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+		} else const if GemvMSpec.Format == .Q8_0 {
+			r0 = eval_row_q8_0(&cs.weights, &cs.activations, row_base + 0, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r1 = eval_row_q8_0(&cs.weights, &cs.activations, row_base + 1, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r2 = eval_row_q8_0(&cs.weights, &cs.activations, row_base + 2, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r3 = eval_row_q8_0(&cs.weights, &cs.activations, row_base + 3, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+		} else const if GemvMSpec.Format == .Q4_K {
+			r0 = eval_row_q4_k(&cs.weights, &cs.activations, row_base + 0, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r1 = eval_row_q4_k(&cs.weights, &cs.activations, row_base + 1, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r2 = eval_row_q4_k(&cs.weights, &cs.activations, row_base + 2, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r3 = eval_row_q4_k(&cs.weights, &cs.activations, row_base + 3, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+		} else const if GemvMSpec.Format == .Q5_K {
+			r0 = eval_row_q5_k(&cs.weights, &cs.activations, row_base + 0, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r1 = eval_row_q5_k(&cs.weights, &cs.activations, row_base + 1, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r2 = eval_row_q5_k(&cs.weights, &cs.activations, row_base + 2, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r3 = eval_row_q5_k(&cs.weights, &cs.activations, row_base + 3, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+		} else const if GemvMSpec.Format == .Q6_K {
+			r0 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 0, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r1 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 1, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r2 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 2, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r3 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 3, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+		} else const if GemvMSpec.Format == .IQ4_XS {
+			r0 = eval_row_iq4_xs(&cs.weights, &cs.activations, &kvalues, row_base + 0, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r1 = eval_row_iq4_xs(&cs.weights, &cs.activations, &kvalues, row_base + 1, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r2 = eval_row_iq4_xs(&cs.weights, &cs.activations, &kvalues, row_base + 2, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+			r3 = eval_row_iq4_xs(&cs.weights, &cs.activations, &kvalues, row_base + 3, n, k, x_stride, lane_unit, lanes_per_row, t_base, tm, x_off);
+		}
+
+		store_quad_token(&cs.output_data, f32x4 { r0.x, r1.x, r2.x, r3.x }, n, out_base, t_base + 0, row_base, lane, lane_unit, lanes_per_row, &scratch);
+		workgroup if tm > 1 { store_quad_token(&cs.output_data, f32x4 { r0.y, r1.y, r2.y, r3.y }, n, out_base, t_base + 1, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+		workgroup if tm > 2 { store_quad_token(&cs.output_data, f32x4 { r0.z, r1.z, r2.z, r3.z }, n, out_base, t_base + 2, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+		workgroup if tm > 3 { store_quad_token(&cs.output_data, f32x4 { r0.w, r1.w, r2.w, r3.w }, n, out_base, t_base + 3, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+	}
+}

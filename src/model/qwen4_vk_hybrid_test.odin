@@ -3105,17 +3105,17 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 // operation codes, and the shader must define the same bit values.
 @(test)
 test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) {
-	shader := string(#load("../../shaders/qwen4_qsa_batch.comp"))
+	shader := string(#load("../../shaders_bento/kernels/qwen4_qsa_batch.bento"))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG, u32(0x40000000))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0x80000000))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & 0xff, u32(0))
-	testing.expect(t, strings.contains(shader, "QSA_INTERLEAVED_BIT = 0x40000000u"))
-	testing.expect(t, strings.contains(shader, "QSA_KV_F16_BIT = 0x80000000u"))
+	testing.expect(t, strings.contains(shader, "QSA_INTERLEAVED_BIT: u32 = 0x40000000"))
+	testing.expect(t, strings.contains(shader, "QSA_KV_F16_BIT: u32 = 0x80000000"))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG, u32(0x20000000))
-	testing.expect(t, strings.contains(shader, "QSA_INDEX_F16_BIT = 0x20000000u"))
-	testing.expect(t, strings.contains(shader, "QSA_OP_MASK = 0x1fffffffu"))
-	testing.expect(t, strings.contains(shader, "QSA_RANK_TILE = 256u"))
+	testing.expect(t, strings.contains(shader, "QSA_INDEX_F16_BIT: u32 = 0x20000000"))
+	testing.expect(t, strings.contains(shader, "QSA_OP_MASK: u32 = 0x1fffffff"))
+	testing.expect(t, strings.contains(shader, "QSA_RANK_TILE: u32 = 256"))
 }
 
 @(test)
