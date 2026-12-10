@@ -34,6 +34,10 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			return
 		}
 	}
+	desktop := desktop_probe_open(mode)
+	defer if desktop != nil {
+		os.close(desktop)
+	}
 	configs := [?]struct {label: string, depth, active, shortlist: int, min_p: f32, ngram, gate: bool}{
 		{"ngram-k4", 0, 0, 0, 0, true, true},
 		{"mtp-k1", 1, 2, 16384, 0, false, false},
@@ -223,9 +227,11 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	if !testing.expect(t, executor.trunk_enabled, "matrix requires the GPU trunk") {
 		return
 	}
+	warmup_stamp := desktop_probe_stamp(desktop)
 	if warm_err := qwen4_vk_hybrid_warmup(&executor); !testing.expect_value(t, warm_err, Qwen4_Vk_Hybrid_Error.None) {
 		return
 	}
+	desktop_probe_phase(desktop, "executor warmup", warmup_stamp)
 
 	prefix, prompt_snapshot: Qwen4_Vk_Hybrid_Snapshot
 	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&prefix, &executor, &state), Qwen4_Vk_Hybrid_Error.None) {
@@ -332,6 +338,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				executor.counters = {}
 				plain_hits_before := executor.residency.expert_hits
 				plain_misses_before := executor.residency.expert_misses
+				plain_stamp := desktop_probe_stamp(desktop)
 				plain_start := time.tick_now()
 				for &next, index in reference {
 					decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
@@ -344,6 +351,10 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					token = decoded
 				}
 				rate = f64(DECODE)/time.duration_seconds(time.tick_since(plain_start))
+				if plain_stamp > 0 {
+					phase := "plain decode" if rep > 0 else "plain warmup decode"
+					desktop_probe_phase(desktop, fmt.tprintf("%s %d %s", prompt_case.name, context_size, phase), plain_stamp)
+				}
 				plain_hit_pct = qwen4_spec_bench_resident_pct(&executor.residency, plain_hits_before, plain_misses_before)
 				if rep == 0 {
 					qwen4_vk_hybrid_set_freeze_promotions(&executor, freeze)
@@ -419,11 +430,15 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				}
 				hits_before := executor.residency.expert_hits
 				misses_before := executor.residency.expert_misses
+				decode_stamp := desktop_probe_stamp(desktop)
 				start := time.now()
 				count, stats, generation_err := qwen4_vk_generate_speculative(
 					&spec, &state, &scratch, &pool, prompt, seed, context_size, got[:],
 				)
 				spec_rate := f64(count)/time.duration_seconds(time.since(start))
+				if decode_stamp > 0 {
+					desktop_probe_phase(desktop, fmt.tprintf("%s %d %s decode", prompt_case.name, context_size, config.label), decode_stamp)
+				}
 				step_metrics: vk.Step_Metrics
 				if profile_shaders {
 					step_metrics = vk.metrics_stop_step(&executor.ctx)

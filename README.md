@@ -242,6 +242,8 @@ Platform APIs, Vulkan drivers, and shader tooling remain necessary components of
 
 `run` and `bench` report inference timings, Vulkan submission and dispatch latency, and Qwen4 expert placement with `--metrics`. Use `--metrics-json <path>` to save a per-step report and Perfetto timeline. See [Collecting performance metrics](docs/performance-metrics.md) for commands and field definitions.
 
+Balanced stress runs can also report compositor presentation gaps. See [Measuring desktop responsiveness](docs/desktop-responsiveness.md).
+
 Ternshift aims to expose metrics such as:
 
 - Prompt processing throughput.
