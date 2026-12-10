@@ -412,6 +412,12 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1<<20),
 			)
 			if profile_verify {
+				fmt.printf(
+					"[qwen4-spec-prefill-paths] %s %d grouped_rows=%d slab_iq_gemm_rows=%d\n",
+					prompt_case.name, context_size,
+					executor.counters.prefill_grouped_rows-plain_counters.prefill_grouped_rows,
+					executor.counters.prefill_slab_iq_gemm_rows-plain_counters.prefill_slab_iq_gemm_rows,
+				)
 				p := plain_profile
 				c := plain_counters
 				total_exp := c.gpu_experts + c.cpu_experts

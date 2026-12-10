@@ -113,6 +113,8 @@ The three payloads total 28.66 MiB less in the native layout. This allocation ca
 
 The synthetic shader test exercises F32 routing and both activation and output strides of the batched Q4_K down projection. Set `TERNSHIFT_TEST_QWEN4_MTP_MODEL` to the first GSQ-RCO shard and run `model.qwen4_mtp_vk_f64_exactness` or `model.qwen4_mtp_vk_full_vocab_parity` to check the host-expert drafter on the full model. The decode matrix below exercises the resident GPU bank and reports its bytes alongside the driver VRAM delta.
 
+In the combined experiment, a prefill bucket already in a slab uses GEMM from six routed rows when all three projection pipelines support the shape. Smaller eligible buckets use grouped GEMV. Prefill promotions still upload before projection, and the nonresident offload tier keeps its 32-row minimum. Decode and verify keep their grouped selection rules. In a diagnostic run, `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY=1` reports `grouped_rows` and `slab_iq_gemm_rows` for full prefill. Nonzero values show both paths ran, independently of offload. `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_SHADERS=1` reports grouped `qwen4_moe_batched_*` dispatches during speculative decode. Disable profiling for throughput measurements.
+
 ```bash
 dir="$HOME/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 export TERNSHIFT_TEST_QWEN4_SPEC_MODEL="$dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"

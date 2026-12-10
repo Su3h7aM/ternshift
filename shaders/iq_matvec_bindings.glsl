@@ -1,7 +1,7 @@
-#ifdef IQ_WAVE64
+#if defined(IQ_WAVE64) && !defined(IQ_PREFILL_GEMM)
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#elif defined(TERNSHIFT_NATIVE_SUBGROUP)
+#elif defined(TERNSHIFT_NATIVE_SUBGROUP) && !defined(IQ_PREFILL_GEMM)
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -9,7 +9,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-#ifdef TERNSHIFT_PORTABLE
+#if defined(TERNSHIFT_PORTABLE) && !defined(IQ_PREFILL_GEMM)
 #include "workgroup_subgroups.glsl"
 #endif
 
@@ -44,6 +44,11 @@ layout(std430, binding = 2) writeonly buffer Output {
 #endif
 
 layout(push_constant) uniform Params {
+#ifdef IQ_PREFILL_GEMM
+	uint rows;
+	uint cols;
+	uint tokens;
+#else
 	uint n;
 	uint k;
 #ifdef IQ_BATCHED_GATE_UP
@@ -59,6 +64,7 @@ layout(push_constant) uniform Params {
 #else
 	uint output_offset;
 	uint lanes_per_row_log2;
+#endif
 #endif
 } params;
 

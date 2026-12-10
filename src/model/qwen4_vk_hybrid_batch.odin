@@ -412,11 +412,11 @@ qwen4_vk_hybrid_batch_ceil :: proc(value, unit: int) -> int {
 @(private)
 qwen4_vk_hybrid_batch_gemm_capable :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, cols: int) -> bool {
 	switch kernel {
-	case .F32, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .F32, .IQ2_XXS, .IQ2_XS, .IQ3_XXS, .IQ1_M:
 		return false
 	case .BF16, .Q8_0:
 		return cols > 0 && cols%32 == 0
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS:
+	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_S, .IQ3_S:
 		return cols > 0 && cols%256 == 0
 	}
 	return false
@@ -616,6 +616,17 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, entry.push); err != .None {
 			return err
 		}
+	}
+	iq_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string}{
+		{.IQ2_S, "qwen4_gemm_iq2_s.spv"},
+		{.IQ3_S, "qwen4_gemm_iq3_s.spv"},
+	}
+	for entry in iq_entries {
+		last_result := executor.ctx.last_result
+		last_vk_error := executor.last_vk_error
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
+		executor.ctx.last_result = last_result
+		executor.last_vk_error = last_vk_error
 	}
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
@@ -1672,14 +1683,18 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	switch kernel {
-	case .BF16, .Q8_0, .IQ4_XS:
+	case .BF16, .Q8_0, .IQ4_XS, .IQ2_S, .IQ3_S:
 		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	case .Q4_K, .Q5_K, .Q6_K:
 		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params16{n = u32(rows), k = u32(cols), n_tokens = u32(tokens)}
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	case .F32, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_M:
+	case .F32, .IQ2_XXS, .IQ2_XS, .IQ3_XXS, .IQ1_M:
 		return .Unsupported_Weights
+	}
+	if qwen4_vk_hybrid_batch_iq_gemm_kernel(kernel) {
+		vk.cmd_dispatch(command, u32(rows), u32(qwen4_vk_hybrid_batch_ceil(tokens, 4)))
+		return .None
 	}
 	vk.cmd_dispatch(
 		command,
@@ -1687,6 +1702,11 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 		u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)),
 	)
 	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_iq_gemm_kernel :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
+	return kernel == .IQ2_S || kernel == .IQ3_S
 }
 
 @(private)
@@ -1826,7 +1846,58 @@ qwen4_vk_hybrid_batch_use_batched_mat :: proc(
 	cols, tokens: int,
 ) -> bool {
 	return qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) ||
-	       (tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols))
+	       (batch != nil && batch.gemm_pipes[int(kernel)].pipeline != 0 &&
+	        tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols))
+}
+
+@(private)
+qwen4_vk_hybrid_batch_offload_capable :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	gate, up, down: Qwen4_Vk_Hybrid_Gemv,
+	width, ff: int,
+) -> bool {
+	return batch != nil && batch.offload_slots > 0 &&
+	       qwen4_vk_hybrid_batch_expert_gemm_capable(batch, gate, up, down, width, ff)
+}
+
+@(private)
+qwen4_vk_hybrid_batch_expert_gemm_capable :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	gate, up, down: Qwen4_Vk_Hybrid_Gemv,
+	width, ff: int,
+) -> bool {
+	kernels := [3]Qwen4_Vk_Hybrid_Gemv{gate, up, down}
+	columns := [3]int{width, width, ff}
+	for kernel, index in kernels {
+		if batch.gemm_pipes[int(kernel)].pipeline == 0 ||
+		   !qwen4_vk_hybrid_batch_gemm_capable(kernel, columns[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+qwen4_vk_hybrid_batch_resident_gemm_min :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layer: int,
+) -> int {
+	block := &executor.weights.blocks[layer]
+	cfg := &executor.weights.cfg
+	gate, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	if gate_ok && up_ok && down_ok &&
+	   qwen4_vk_hybrid_batch_expert_gemm_capable(batch, gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
+		return QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
+	}
+	return 0
+}
+
+@(private)
+qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, resident_gemm_min: int) -> bool {
+	return !bucket.promoted && (resident_gemm_min == 0 || int(bucket.count) < resident_gemm_min)
 }
 
 // qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m runs one token-major
@@ -2604,10 +2675,10 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_up_exps.dtype)
 	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_down_exps.dtype)
 	offload_limit := 0
-	if batch.offload_slots > 0 && gate_ok && up_ok && down_ok &&
-	   qwen4_vk_hybrid_batch_gemm_capable(gate_kernel, executor.weights.cfg.embedding_length) &&
-	   qwen4_vk_hybrid_batch_gemm_capable(up_kernel, executor.weights.cfg.embedding_length) &&
-	   qwen4_vk_hybrid_batch_gemm_capable(down_kernel, executor.weights.cfg.expert_ff_len) {
+	if gate_ok && up_ok && down_ok && qwen4_vk_hybrid_batch_offload_capable(
+		batch, gate_kernel, up_kernel, down_kernel,
+		executor.weights.cfg.embedding_length, executor.weights.cfg.expert_ff_len,
+	) {
 		offload_limit = batch.offload_slots
 	}
 	gpu_count := 0
@@ -2701,10 +2772,17 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			up   = batch.slab_up[slab],
 			down = batch.slab_down[slab],
 		}
-		return qwen4_vk_hybrid_batch_record_expert_bucket(
+		qwen4_vk_hybrid_batch_record_expert_bucket(
 			executor, batch, command, bucket, gpu_offset,
 			gate_kernel, up_kernel, down_kernel, sets,
-		)
+		) or_return
+		if executor.profile_enabled && count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		   (qwen4_vk_hybrid_batch_iq_gemm_kernel(gate_kernel) ||
+		    qwen4_vk_hybrid_batch_iq_gemm_kernel(up_kernel) ||
+		    qwen4_vk_hybrid_batch_iq_gemm_kernel(down_kernel)) {
+			executor.counters.prefill_slab_iq_gemm_rows += u64(count)
+		}
+		return .None
 	} else {
 		// Single-token GEMV path through the existing slab sets: each entry
 		// runs sequentially in this submission, so the shared single-token
@@ -3135,6 +3213,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 	layer, resident_entries, first_slot: int,
 	tokens: int,
 	batched_resident: bool,
+	resident_gemm_min: int,
 	last_experts: ^vulkan.CommandBuffer,
 ) -> Qwen4_Vk_Hybrid_Error {
 	slot_index := first_slot
@@ -3151,7 +3230,8 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 		gpu_offset := offloaded ? resident_entries : 0
 		bucket_index := 0
 		for bucket_index < len(buckets) {
-			if batched_resident && !offloaded && !buckets[bucket_index].promoted {
+			if batched_resident && !offloaded &&
+			   qwen4_vk_hybrid_batch_group_resident_bucket(buckets[bucket_index], resident_gemm_min) {
 				gpu_offset += int(buckets[bucket_index].count)
 				bucket_index += 1
 				continue
@@ -3175,7 +3255,8 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 			qwen4_vk_hybrid_barrier_all(&command)
 			staged := 0
 			for bucket in buckets[bucket_index:][:group_count] {
-				if batched_resident && !offloaded && !bucket.promoted {
+				if batched_resident && !offloaded &&
+				   qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min) {
 					gpu_offset += int(bucket.count)
 					continue
 				}
@@ -3235,6 +3316,9 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 			if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); submit_err != .None {
 				return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 			}
+			if executor.profile_enabled {
+				executor.counters.prefill_grouped_rows += u64(part[0].count)
+			}
 			last_experts^ = slot.buffer
 			slot_index = 1-slot_index
 		}
@@ -3274,6 +3358,7 @@ qwen4_vk_hybrid_batch_plan_outputs :: proc(
 	top_k: int,
 	combine_routes: []Qwen4_Vk_Hybrid_Batch_Combine_Route,
 	batched_slabs, batched_slots: []int,
+	resident_gemm_min := 0,
 ) -> (resident_entries: int) {
 	for &route in combine_routes {
 		route = {weight = 0, output_index = max(u32)}
@@ -3285,12 +3370,13 @@ qwen4_vk_hybrid_batch_plan_outputs :: proc(
 	for buckets, tier in ([2][]Qwen4_Route_Bucket{routes.gpu_buckets, routes.offload_buckets}) {
 		batch_tier := tier == 0 && len(batched_slabs) > 0
 		for bucket in buckets {
+			grouped := batch_tier && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min)
 			for entry_index in 0 ..< int(bucket.count) {
 				entry := routes.entries[int(bucket.offset)+entry_index]
 				index := int(entry.token_idx)*top_k+int(entry.slot)
 				output := gpu_index+entry_index
 				combine_routes[index] = {weight = entry.weight, output_index = u32(output)}
-				if batch_tier && !bucket.promoted {
+				if grouped {
 					batched_slabs[index] = int(bucket.slab_index)
 					batched_slots[index] = output
 				}
@@ -3310,6 +3396,7 @@ Qwen4_Vk_Hybrid_Batch_Moe :: struct {
 	cpu_entries:      int,
 	resident_entries: int,
 	batched_resident: bool,
+	resident_gemm_min: int,
 	last_experts:     vulkan.CommandBuffer,
 	start:            time.Tick,
 	gpu_start:        time.Tick,
@@ -3365,8 +3452,13 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	if moe.batched_resident {
 		batched_slabs = batch.batched_slabs[:route_count]
 		batched_slots = batch.batched_slots[:route_count]
+		if mode == .Prefill {
+			moe.resident_gemm_min = qwen4_vk_hybrid_batch_resident_gemm_min(executor, batch, layer)
+		}
 	}
-	moe.resident_entries = qwen4_vk_hybrid_batch_plan_outputs(routes, cfg.expert_used_count, combine_routes, batched_slabs, batched_slots)
+	moe.resident_entries = qwen4_vk_hybrid_batch_plan_outputs(
+		routes, cfg.expert_used_count, combine_routes, batched_slabs, batched_slots, moe.resident_gemm_min,
+	)
 	qwen4_vk_hybrid_elapsed(executor, combine_start, &executor.profile.combine_ns)
 	combine^ = {
 		width = u32(width),
@@ -3450,7 +3542,8 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		}
 		first_slot := moe.last_experts != nil ? 1 : 0
 		qwen4_vk_hybrid_batch_submit_prefill_buckets(
-			executor, batch, layer, moe.resident_entries, first_slot, tokens, moe.batched_resident, &moe.last_experts,
+			executor, batch, layer, moe.resident_entries, first_slot, tokens, moe.batched_resident,
+			moe.resident_gemm_min, &moe.last_experts,
 		) or_return
 	}
 	// CPU tier runs beside the GPU submission.

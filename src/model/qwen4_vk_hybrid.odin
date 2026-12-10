@@ -783,6 +783,8 @@ Qwen4_Vk_Hybrid_Counters :: struct {
 	// experts ran through the batched shaders.
 	expert_dispatches: u64,
 	batched_blocks:    u64,
+	prefill_grouped_rows: u64,
+	prefill_slab_iq_gemm_rows: u64,
 	// resident_slabs is the occupied slab count when the snapshot was taken
 	// (filled by `qwen4_vk_hybrid_counters`).
 	resident_slabs:    int,

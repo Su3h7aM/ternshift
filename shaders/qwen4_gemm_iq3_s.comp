@@ -1,0 +1,2 @@
+#version 460
+#include "qwen4_gemm_iq_s.glsl"

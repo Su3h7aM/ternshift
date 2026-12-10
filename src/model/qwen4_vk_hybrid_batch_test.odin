@@ -18,6 +18,76 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(test)
+test_qwen4_vk_hybrid_batch_iq_offload_selection :: proc(t: ^testing.T) {
+	batch: Qwen4_Vk_Hybrid_Batch
+	batch.offload_slots = 1
+	batch.gemm_pipes[int(Qwen4_Vk_Hybrid_Gemv.IQ2_S)].pipeline = 1
+	batch.gemm_pipes[int(Qwen4_Vk_Hybrid_Gemv.IQ3_S)].pipeline = 1
+	batch.gemm_pipes[int(Qwen4_Vk_Hybrid_Gemv.Q4_K)].pipeline = 1
+	testing.expect(t, qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ3_S, 2048, 512))
+	testing.expect(t, qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ3_S, .IQ3_S, .Q4_K, 2048, 512))
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ3_S, .IQ3_S, .IQ3_XXS, 2048, 512))
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ3_S, 2048, 513))
+	testing.expect(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, .IQ3_S, 2048, 32))
+	testing.expect(t, !qwen4_vk_hybrid_batch_use_batched_mat(&batch, .IQ3_S, 2048, 2))
+	RESIDENT_MIN :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
+	testing.expect(t, qwen4_vk_hybrid_batch_group_resident_bucket({count = RESIDENT_MIN-1}, RESIDENT_MIN))
+	testing.expect(t, !qwen4_vk_hybrid_batch_group_resident_bucket({count = RESIDENT_MIN}, RESIDENT_MIN))
+	testing.expect(t, qwen4_vk_hybrid_batch_group_resident_bucket({count = RESIDENT_MIN}, 0))
+	batch.gemm_pipes[int(Qwen4_Vk_Hybrid_Gemv.IQ3_S)].pipeline = 0
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ3_S, 2048, 512))
+	testing.expect(t, !qwen4_vk_hybrid_batch_use_batched_mat(&batch, .IQ3_S, 2048, 32))
+	batch.offload_slots = 0
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ2_S, 2048, 512))
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_iq_mixed_staging :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	block := &fx.weights.blocks[0]
+	views := [3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}
+	views[0].dtype = .IQ2_S
+	views[1].dtype = .IQ2_S
+	views[2].dtype = .IQ3_S
+	for &view, index in views {
+		view.data = make([]u8, expert_slice_bytes(view)*expert_slice_count(view))
+		for &value, pos in view.data {
+			value = u8((index*31+pos*17)%256)
+		}
+	}
+	defer for view in views { delete(view.data) }
+	block.ffn_gate_exps = views[0]
+	block.ffn_up_exps = views[1]
+	block.ffn_down_exps = views[2]
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &fx.weights}
+	executor.gate_capacity = u64(expert_slice_bytes(views[0])+4)
+	executor.up_capacity = u64(expert_slice_bytes(views[1])+4)
+	executor.down_capacity = u64(expert_slice_bytes(views[2])+4)
+	executor.up_offset = executor.gate_capacity
+	executor.down_offset = executor.up_offset+executor.up_capacity
+	executor.slab_stride = executor.down_offset+executor.down_capacity
+	staging := make([]u8, int(2*executor.slab_stride)+1)
+	defer delete(staging)
+	staging[len(staging)-1] = 0xa5
+	testing.expect_value(t, qwen4_vk_hybrid_batch_stage_expert(&executor, 0, 1, raw_data(staging), executor.slab_stride), Qwen4_Vk_Hybrid_Error.None)
+	offsets := [3]u64{0, executor.up_offset, executor.down_offset}
+	for view, index in views {
+		payload := expert_slice(view, 1)
+		start := int(executor.slab_stride+offsets[index])
+		testing.expect_value(t, mem.compare(staging[start:][:len(payload)], payload), 0)
+		testing.expect_value(t, mem.compare(staging[start+len(payload):][:4], []u8{0, 0, 0, 0}), 0)
+	}
+	testing.expect_value(t, staging[len(staging)-1], u8(0xa5))
+	executor.down_capacity = u64(expert_slice_bytes(views[2])-1)
+	_, ok := qwen4_vk_hybrid_batch_expert_payload(&executor, 0, 1)
+	testing.expect(t, !ok)
+}
+
+@(test)
 test_qwen4_vk_hybrid_batch_expert_rows_preserve_router_slots :: proc(t: ^testing.T) {
 	entries := [5]Qwen4_Route_Entry{
 		{0, 1, 0.25},
@@ -55,6 +125,12 @@ test_qwen4_vk_hybrid_batch_expert_rows_preserve_router_slots :: proc(t: ^testing
 	testing.expect_value(t, table[1].input_row, u32(0))
 	testing.expect_value(t, table[2].slot, u32(1))
 	testing.expect_value(t, table[2].input_row, u32(1))
+
+	testing.expect_value(t, qwen4_vk_hybrid_batch_plan_outputs(&routes, 3, combine[:], slabs[:], slots[:], 2), 3)
+	testing.expect_value(t, slabs, [6]int{-1, -1, -1, -1, -1, 1})
+	testing.expect_value(t, combine[1].output_index, u32(0))
+	testing.expect_value(t, combine[3].output_index, u32(1))
+	testing.expect_value(t, combine[5].output_index, u32(2))
 
 	resident[0].promoted = true
 	testing.expect_value(t, qwen4_vk_hybrid_batch_plan_outputs(&routes, 3, combine[:], slabs[:], slots[:]), 3)
@@ -110,13 +186,17 @@ test_qwen4_vk_hybrid_mixed_iq_prefill_verify_rollback_and_decode :: proc(t: ^tes
 	for batched in ([2]bool{false, true}) {
 		executor.batched_experts = batched
 		qwen4_state_reset(&fx.state)
-		before := executor.counters.batched_blocks
+		before := executor.counters
 		logits, prefill_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, true)
 		if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
 			return
 		}
 		if batched {
-			testing.expect_value(t, executor.counters.batched_blocks-before, u64(fx.cfg.trunk_block_count))
+			grouped := executor.counters.prefill_grouped_rows-before.prefill_grouped_rows
+			gemm := executor.counters.prefill_slab_iq_gemm_rows-before.prefill_slab_iq_gemm_rows
+			rows_per_layer := u64(len(prompt)*fx.shape.top_k)
+			testing.expect(t, grouped >= rows_per_layer && gemm > 0)
+			testing.expect_value(t, grouped+gemm, rows_per_layer*u64(fx.cfg.trunk_block_count))
 			testing.expect(t, qwen4_vk_hybrid_max_error(logits, want_prefill) < 1.0e-5)
 		} else {
 			copy(want_prefill, logits)
