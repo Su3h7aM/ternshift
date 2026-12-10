@@ -297,7 +297,7 @@ QWEN4_EMBED_DTYPES := [7]tensor.DType{.IQ4_NL, .Q4_K, .Q5_K, .Q6_K, .Q8_0, .F16,
 QWEN4_PROJECTION_DTYPES := [8]tensor.DType{.Q8_0, .Q5_K, .Q6_K, .Q4_K, .IQ4_XS, .BF16, .F16, .F32}
 
 @(rodata)
-QWEN4_PLE_TABLE_DTYPES := [2]tensor.DType{.IQ4_NL, .Q8_0}
+QWEN4_PLE_TABLE_DTYPES := [3]tensor.DType{.IQ4_NL, .Q8_0, .BF16}
 
 @(rodata)
 QWEN4_EXPERT_GATE_DTYPES := [10]tensor.DType{

@@ -3,11 +3,7 @@ package model
 import "core:mem"
 import "core:slice"
 import cpu "../cpu"
-
-// QWEN4_PLE_ROW_BLOCK is the IQ4_NL block width of one PLE table row. The
-// per-layer embedding width must be a whole number of these so a row is a
-// self-contained byte payload.
-QWEN4_PLE_ROW_BLOCK :: 32
+import tensor "../tensor"
 
 // Qwen4_Recurrent_State is the per-sequence cache of one Gated DeltaNet layer.
 //
@@ -203,7 +199,7 @@ qwen4_state_geometry :: proc(cfg: ^Qwen4_Config) -> bool {
 	if full_attention > 0 && qwen4_state_compress_ratio(cfg) <= 1 {
 		return false
 	}
-	if len(cfg.ple.layers) > 0 && cfg.ple.embedding_length%QWEN4_PLE_ROW_BLOCK != 0 {
+	if len(cfg.ple.layers) > 0 && cfg.ple.embedding_length <= 0 {
 		return false
 	}
 	return true
@@ -618,6 +614,10 @@ qwen4_ple_state_init :: proc(
 	ple := &state.ple
 	if len(cfg.ple.layers) == 0 {
 		return .None
+	}
+	block_elems := tensor.dtype_block_elements(weights.ple_table.dtype)
+	if block_elems <= 0 || cfg.ple.embedding_length%block_elems != 0 {
+		return .Invalid_Cold_Tensor
 	}
 	heads := 2*cfg.ple.heads_per_ngram
 	if len(cfg.ple.head_offsets) < heads || len(cfg.ple.head_vocab_sizes) < heads {

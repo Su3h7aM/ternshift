@@ -414,3 +414,123 @@ test_qwen4_ple_batch_q8_0_table :: proc(t: ^testing.T) {
 		testing.expect(t, ple_batch_expect_bits(t, got[idx*cols:(idx+1)*cols], want), "Q8_0 PLE row must match embed_row")
 	}
 }
+
+@(test)
+test_qwen4_ple_batch_bf16_table :: proc(t: ^testing.T) {
+	dir, dir_err := os.temp_directory(context.allocator)
+	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
+		return
+	}
+	defer delete(dir, context.allocator)
+	path, join_err := filepath.join([]string{dir, "ternshift_ple_batch_bf16.gguf"}, context.allocator)
+	if !testing.expectf(t, join_err == nil, "join temp path: %v", join_err) {
+		return
+	}
+	defer delete(path, context.allocator)
+
+	rows :: 32
+	// Intentionally not a multiple of 32 to verify BF16 needs no quantized block alignment.
+	cols :: 48
+	row_bytes :: cols * 2
+	image: [dynamic]u8
+	defer delete(image)
+	for symbol in gguf.GGUF_MAGIC {
+		append(&image, u8(symbol))
+	}
+	ple_batch_put_u32(&image, 3)
+	ple_batch_put_u64(&image, 1)
+	ple_batch_put_u64(&image, 0)
+	ple_batch_put_text(&image, QWEN4_PLE_TABLE_NAME)
+	ple_batch_put_u32(&image, 2)
+	ple_batch_put_u64(&image, cols)
+	ple_batch_put_u64(&image, rows)
+	ple_batch_put_u32(&image, u32(gguf.GGML_Type.BF16))
+	ple_batch_put_u64(&image, 0)
+	for len(image) % int(gguf.DEFAULT_ALIGNMENT) != 0 {
+		append(&image, 0)
+	}
+
+	f32_ref := make([]f32, rows * cols)
+	defer delete(f32_ref)
+	for row in 0 ..< rows {
+		for col in 0 ..< cols {
+			val := f32((row * 13 + col * 7) % 97 - 48) * 0.25
+			bits := transmute(u32)val & 0xFFFF0000
+			f32_ref[row*cols + col] = transmute(f32)bits
+			bf16 := u16(bits >> 16)
+			append(&image, u8(bf16 & 0xFF), u8(bf16 >> 8))
+		}
+	}
+	if !testing.expectf(t, os.write_entire_file(path, image[:]) == nil, "write synthetic BF16 PLE gguf") {
+		return
+	}
+	defer os.remove(path)
+
+	opened, open_err := gguf.open(path, .Cold_Fd)
+	if !testing.expectf(t, open_err == .None, "open synthetic BF16 PLE gguf: %v", open_err) {
+		return
+	}
+	defer gguf.close(opened)
+
+	loaded := 0
+	table, ref_err := qwen4_cold_ref(opened, QWEN4_PLE_TABLE_NAME, cols, 0, QWEN4_PLE_TABLE_DTYPES[:], &loaded)
+	if !testing.expectf(t, ref_err == .None, "qwen4_cold_ref BF16: %s", qwen4_error_string(ref_err)) {
+		return
+	}
+	testing.expect_value(t, table.dtype, tensor.DType.BF16)
+	testing.expect_value(t, table.row_bytes, row_bytes)
+	testing.expect_value(t, loaded, 1)
+
+	cache: PLE_Cold_Cache
+	if init_err := ple_cold_cache_init(&cache, table, 4 * row_bytes); !testing.expectf(t, init_err == .None, "cache init: %s", qwen4_error_string(init_err)) {
+		return
+	}
+	defer ple_cold_cache_destroy(&cache)
+
+	scratch: Qwen4_Ple_Batch_Scratch
+	if init_err := qwen4_ple_batch_init(&scratch, 8); !testing.expectf(t, init_err == .None, "scratch init: %s", qwen4_error_string(init_err)) {
+		return
+	}
+	defer qwen4_ple_batch_destroy(&scratch)
+
+	tokens := []i32{19, 2, 19, 31, 0, 2}
+	got := make([]f32, len(tokens) * cols)
+	defer delete(got)
+	unique, hits, reads, fetch_ok := qwen4_ple_batch_fetch(&cache, &scratch, tokens, got)
+	testing.expect(t, fetch_ok, "BF16 batch fetch must succeed")
+	testing.expect_value(t, unique, 4)
+	testing.expect_value(t, hits, 0)
+	testing.expect_value(t, reads, 4)
+	testing.expect_value(t, cache.disk_bytes_read, u64(4 * row_bytes))
+
+	for tok, idx in tokens {
+		row := int(tok)
+		testing.expect(
+			t,
+			ple_batch_expect_bits(t, got[idx*cols:(idx+1)*cols], f32_ref[row*cols:(row+1)*cols]),
+			"BF16 PLE batch row must match F32 reference",
+		)
+	}
+
+	// Second fetch on warm rows hits cache and matches direct cold-cache embed lookup.
+	hit_tokens := []i32{2, 31}
+	hit_got := make([]f32, len(hit_tokens) * cols)
+	defer delete(hit_got)
+	u2, h2, r2, ok2 := qwen4_ple_batch_fetch(&cache, &scratch, hit_tokens, hit_got)
+	testing.expect(t, ok2, "BF16 warm batch fetch must succeed")
+	testing.expect_value(t, u2, 2)
+	testing.expect_value(t, h2, 2)
+	testing.expect_value(t, r2, 0)
+
+	single := make([]f32, cols)
+	defer delete(single)
+	dummy := [1]u32{0}
+	for tok, idx in hit_tokens {
+		row := int(tok)
+		row_data, row_ok := ple_cold_cache_row(&cache, row)
+		testing.expect(t, row_ok, "BF16 cold cache row must succeed")
+		cpu.qwen4_ple_embed_rows(single, row_data, .BF16, dummy[:], 1, cols)
+		testing.expect(t, ple_batch_expect_bits(t, single, f32_ref[row*cols:(row+1)*cols]), "BF16 single row must match F32 reference")
+		testing.expect(t, ple_batch_expect_bits(t, hit_got[idx*cols:(idx+1)*cols], f32_ref[row*cols:(row+1)*cols]), "BF16 warm row must match F32 reference")
+	}
+}

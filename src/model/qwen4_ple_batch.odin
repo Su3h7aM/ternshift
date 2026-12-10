@@ -149,7 +149,7 @@ qwen4_ple_batch_fetch :: proc(
 		return 0, 0, 0, false
 	}
 	table_dtype := cache.table.dtype
-	dtype_supported := table_dtype == .IQ4_NL || table_dtype == .Q8_0
+	dtype_supported := slice.contains(QWEN4_PLE_TABLE_DTYPES[:], table_dtype)
 	if cache.table.file == nil || cache.table.info == nil || !dtype_supported ||
 	   ple_dim <= 0 || ple_dim % tensor.dtype_block_elements(table_dtype) != 0 ||
 	   cache.table.row_bytes <= 0 || cache.row_bytes != cache.table.row_bytes ||
