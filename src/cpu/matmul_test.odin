@@ -6,6 +6,38 @@ import "../quant"
 import "../tensor"
 
 @(test)
+iq2_s_signed_grid_dot :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		blocks: [3]quant.Block_IQ2_S
+		acts: [3]quant.Block_Q8_K
+		for &block, index in blocks {
+			block.d = quant.f32_to_f16(0.125*f32(index+1))
+			acts[index].d = 0.03125
+			for &value, channel in acts[index].qs {
+				value = i8(channel-128)
+			}
+			for &value, group in block.qs {
+				value = u8((group*37+index*13)%256)
+			}
+			for &value, group in block.qh {
+				value = u8((group*73+index*47)%256)
+			}
+			for &value, group in block.scales {
+				value = u8((group*41+index*19)%256)
+			}
+		}
+		for mask in 0..<256 {
+			for &block in blocks {
+				for group in 0..<quant.QK_K/8 {
+					block.qs[quant.QK_K/8+group] = u8((mask+group)%256)
+				}
+			}
+			testing.expect_value(t, dot_iq2_s_q8_k_avx2(blocks[:], acts[:]), dot_iq2_s_q8_k(blocks[:], acts[:]))
+		}
+	}
+}
+
+@(test)
 iq3_s_signed_grid_dot :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		blocks: [2]quant.Block_IQ3_S

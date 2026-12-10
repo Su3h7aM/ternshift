@@ -625,6 +625,41 @@ when AVX2_KERNELS {
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq2_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ2_S, acts: []quant.Block_Q8_K) -> f32 {
+		assert(len(weights) == len(acts))
+		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
+		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
+		sum: f32
+		for &block, index in weights {
+			act := &acts[index]
+			acc := x86._mm256_setzero_si256()
+			for group in 0..<quant.QK_K/32 {
+				high := u32(block.qh[group])
+				base := group*4
+				grid := x86._mm256_setr_epi64x(
+					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base]) | ((high << 8) & 0x300)],
+					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base+1]) | ((high << 6) & 0x300)],
+					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base+2]) | ((high << 4) & 0x300)],
+					transmute(i64)quant.IQ2S_GRID[u32(block.qs[base+3]) | ((high << 2) & 0x300)],
+				)
+				flags := intrinsics.unaligned_load(cast(^i32)&block.qs[quant.QK_K/8+base])
+				signs := x86._mm256_shuffle_epi8(x86._mm256_set1_epi32(flags), sign_bytes)
+				negate := x86._mm256_cmpeq_epi8(x86._mm256_and_si256(signs, sign_bits), sign_bits)
+				signed_grid := x86._mm256_sub_epi8(x86._mm256_xor_si256(grid, negate), negate)
+				pairs := mul_add_i8(load_u8x32(&act.qs[group*32]), signed_grid)
+				scale := block.scales[group]
+				lo := x86._mm_set1_epi16(i16(1+2*(scale&15)))
+				hi := x86._mm_set1_epi16(i16(1+2*(scale>>4)))
+				scales := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
+				acc = x86._mm256_add_epi32(acc, x86._mm256_madd_epi16(pairs, scales))
+			}
+			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
+			sum += quant.f16_to_f32(block.d)*act.d*f32(hsum_i32x4(halves))
+		}
+		return 0.125*sum
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
 	dot_iq3_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ3_S, acts: []quant.Block_Q8_K) -> f32 {
 		assert(len(weights) == len(acts))
 		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
