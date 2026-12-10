@@ -49,6 +49,11 @@ Lfm3_Attn_Params :: struct #packed {
 	has_gate:     u32,
 	kv_cache_f16: u32,
 	scale:        f32,
+	n_rot:        u32,
+	fused:        u32,
+	has_factors:  u32,
+	freq_base:    f32,
+	eps:          f32,
 }
 
 @(private)
@@ -71,7 +76,7 @@ Lfm3_Embed_Params :: struct #packed {
 
 #assert(size_of(Lfm3_RMS_Norm_Params) == 16)
 #assert(size_of(Lfm3_QK_Params) == 40)
-#assert(size_of(Lfm3_Attn_Params) == 36)
+#assert(size_of(Lfm3_Attn_Params) == 56)
 #assert(size_of(Lfm3_Shortconv_Params) == 12)
 #assert(size_of(Lfm3_Count_Params) == 4)
 #assert(size_of(Lfm3_Embed_Params) == 8)
@@ -716,7 +721,7 @@ lfm3_run_attention :: proc(
 	gpu, ok := lfm3_gpu_begin(
 		t,
 		"lfm3_gqa_attn.spv",
-		5,
+		10,
 		u32(size_of(Lfm3_Attn_Params)),
 	)
 	if !ok {
@@ -830,6 +835,13 @@ lfm3_run_attention :: proc(
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_gate)
 
+	dummy_vals := [1]f32{0}
+	buffer_dummy, dummy_ok := lfm3_upload_f32(t, &gpu.ctx, dummy_vals[:])
+	if !dummy_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_dummy)
+
 	params := Lfm3_Attn_Params {
 		n_tokens     = u32(n_tokens),
 		n_head       = LFM3_N_HEAD,
@@ -850,6 +862,11 @@ lfm3_run_attention :: proc(
 			&buffer_k_cache,
 			&buffer_v_cache,
 			&buffer_gate,
+			&buffer_dummy,
+			&buffer_dummy,
+			&buffer_dummy,
+			&buffer_dummy,
+			&buffer_dummy,
 		},
 		&params,
 		u32(size_of(params)),

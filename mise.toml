@@ -50,39 +50,11 @@ cc="${CC:-clang}"
 ./build/bento-compile --compile-sbc -o build/shaders/sbc/std.sbc third_party/shokado/std.bento'''
 
 [tasks.shaders]
-description = "Compile and validate all compute shaders (Bento via Shokado, plus any remaining GLSL during migration)"
+description = "Compile and validate all Bento compute shaders via pinned Shokado"
 depends = ["bento-lib"]
 run = '''set -eu
-found=0
 mkdir -p build/shaders build/shaders/sbc
-compile_shader() {
-  shader="$1"
-  output="$2"
-  shift 2
-  glslc --target-env=vulkan1.2 -O "$@" "$shader" -o "$output"
-  spirv-val --target-env vulkan1.2 "$output"
-  if grep -q '^#ifndef TERNSHIFT_PORTABLE' "$shader"; then
-    for mode in portable subgroup; do
-      variant="${output%.spv}_$mode.spv"
-      feature=""
-      if [ "$mode" = subgroup ]; then feature="-DTERNSHIFT_NATIVE_SUBGROUP"; fi
-      glslc --target-env=vulkan1.2 -O -DTERNSHIFT_PORTABLE $feature "$@" "$shader" -o "$variant"
-      spirv-val --target-env vulkan1.2 "$variant"
-    done
-  fi
-}
-for shader in shaders/*.comp; do
-  [ -f "$shader" ] || continue
-  found=1
-  compile_shader "$shader" "build/shaders/$(basename "${shader%.comp}").spv"
-done
-if [ -x shaders_bento/build.sh ]; then
-  found=1
-  ./shaders_bento/build.sh
-fi
-if [ "$found" -eq 0 ]; then
-  echo "No compute shaders found; skipping."
-fi'''
+./shaders_bento/build.sh'''
 
 
 [tasks.build-debug]

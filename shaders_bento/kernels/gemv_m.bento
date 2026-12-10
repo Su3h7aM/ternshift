@@ -6,10 +6,12 @@ import subgroups;
 // Unified multi-vector GEMV (M tokens simultaneously) for all dense, K-quant, and IQ4_XS formats:
 //   F32, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS
 //
-// Replaces 8 GLSL .comp shaders + qwen4_gemv_m.glsl (~1,800 LOC):
+// Replaces 12 GLSL .comp shaders + qwen4_gemv_m.glsl + qwen4_gemv_m_q8_0_spec.glsl (~2,450 LOC):
 //   lfm3_gemv_m_q4_k, lfm3_gemv_m_q5_k, lfm3_gemv_m_q6_k,
 //   qwen4_gemv_m_f32, qwen4_gemv_m_bf16, qwen4_gemv_m_q8_0,
-//   qwen4_gemv_m_q6_k, qwen4_gemv_m_iq4_xs.
+//   qwen4_gemv_m_q6_k, qwen4_gemv_m_iq4_xs,
+//   qwen4_gemv_m_bf16_lds, qwen4_gemv_m_q6_k_lds,
+//   qwen4_gemv_m_q8_0_lds, qwen4_gemv_m_q8_0_small.
 //
 // Pure SSA f32x4 accumulators (up to 4 tokens per pass, zero stack arrays) with
 // Wave32/Wave64-safe subgroup reduction via subgroups::reduce_vec4_subrow.
@@ -24,8 +26,16 @@ enum GemvMFormat {
 	IQ4_XS,
 }
 
+enum GemvMLayout {
+	Generic,
+	Rows1,
+	Rows4,
+	Rows16,
+}
+
 feature GemvMSpec {
 	Format: GemvMFormat,
+	Layout: GemvMLayout,
 }
 
 [[layout(.Std430)]]
@@ -56,6 +66,28 @@ fn load_f32x4_words(words: &storage [array; _]u32, base: u32) -> f32x4 {
 		std::uint_bits_to_float(words[base + 2]),
 		std::uint_bits_to_float(words[base + 3]),
 	};
+}
+
+fn store_row_tokens(
+	output_data: &storage [array; _]f32,
+	acc: f32x4,
+	n: u32,
+	out_base: u32,
+	t_base: u32,
+	tm: u32,
+	row: u32,
+	lane: u32,
+	lane_unit: u32,
+	lanes_per_row: u32,
+	scratch: &workgroup [array; 64]f32x4,
+) with (simd: std::SimdGroup) {
+	let total = subgroups::reduce_vec4_subrow(acc, lane, lanes_per_row, scratch);
+	thread if lane_unit == 0 && row < n {
+		output_data[out_base + (t_base + 0) * n + row] = total.x;
+		thread if tm > 1 { output_data[out_base + (t_base + 1) * n + row] = total.y; }
+		thread if tm > 2 { output_data[out_base + (t_base + 2) * n + row] = total.z; }
+		thread if tm > 3 { output_data[out_base + (t_base + 3) * n + row] = total.w; }
+	}
 }
 
 fn store_quad_token(
@@ -450,6 +482,58 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let x_off = cs.pc.x_offset;
 	let x_stride = k >> 2;
 	let group = wg.id.x + wg.id.y * wg.count.x;
+
+	const if GemvMSpec.Layout == .Rows1 {
+		let row = group;
+		workgroup if row >= n {
+			return;
+		}
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += 4 {
+			let tm = std::min(m - t_base, 4);
+			let r0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			const if GemvMSpec.Format == .Q8_0 {
+				r0 = eval_row_q8_0(&cs.weights, &cs.activations, row, n, k, x_stride, lane, 64, t_base, tm, x_off);
+			}
+			store_row_tokens(&cs.output_data, r0, n, out_base, t_base, tm, row, lane, lane, 64, &scratch);
+		}
+		return;
+	}
+
+	const if GemvMSpec.Layout == .Rows4 {
+		let row_in_wg = lane >> 4;
+		let lane_unit = lane & 15;
+		let row = group * 4 + row_in_wg;
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += 4 {
+			let tm = std::min(m - t_base, 4);
+			let r0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			const if GemvMSpec.Format == .Q8_0 {
+				r0 = eval_row_q8_0(&cs.weights, &cs.activations, row, n, k, x_stride, lane_unit, 16, t_base, tm, x_off);
+			}
+			store_row_tokens(&cs.output_data, r0, n, out_base, t_base, tm, row, lane, lane_unit, 16, &scratch);
+		}
+		return;
+	}
+
+	const if GemvMSpec.Layout == .Rows16 {
+		let row_in_wg = lane >> 3;
+		let lane_unit = lane & 7;
+		let row_base = (group * 8 + row_in_wg) * 2;
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += 4 {
+			let tm = std::min(m - t_base, 4);
+			let r0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let r1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			const if GemvMSpec.Format == .BF16 {
+				r0 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 0, n, x_stride, lane_unit, 8, t_base, tm, x_off);
+				r1 = eval_row_bf16(&cs.weights, &cs.activations, row_base + 1, n, x_stride, lane_unit, 8, t_base, tm, x_off);
+			} else const if GemvMSpec.Format == .Q6_K {
+				r0 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 0, n, k, x_stride, lane_unit, 8, t_base, tm, x_off);
+				r1 = eval_row_q6_k(&cs.weights, &cs.activations, row_base + 1, n, k, x_stride, lane_unit, 8, t_base, tm, x_off);
+			}
+			store_row_tokens(&cs.output_data, r0, n, out_base, t_base, tm, row_base + 0, lane, lane_unit, 8, &scratch);
+			store_row_tokens(&cs.output_data, r1, n, out_base, t_base, tm, row_base + 1, lane, lane_unit, 8, &scratch);
+		}
+		return;
+	}
 
 	const if GemvMSpec.Format == .F32 {
 		let row_base = group * 4;

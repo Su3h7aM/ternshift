@@ -212,14 +212,13 @@ transfer_stream_exercise_overlap :: proc(t: ^testing.T, ctx: ^Compute_Context) {
 	testing.expect_value(t, stream.dedicated, ctx.has_dedicated_transfer && ctx.transfer_queue != nil && ctx.transfer_family != ctx.compute_family)
 
 	submits: [2]Command_Resources
+	defer for &slot in submits {
+		_ = destroy_command_resources(ctx, &slot)
+	}
 	for &slot in submits {
 		if !testing.expect_value(t, create_command_resources(ctx, &slot), Vk_Error.None) {
 			return
 		}
-		defer destroy_command_resources(ctx, &slot)
-	}
-	defer for &slot in submits {
-		_ = cmd_wait_reuse(ctx, &slot)
 	}
 
 	scratch_tval: [SCRATCH_SLOTS]u64
