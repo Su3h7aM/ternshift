@@ -12,12 +12,17 @@ test_metrics_shader_capture_starts_with_empty_map :: proc(t: ^testing.T) {
 	capture: Run_Metrics
 	metrics_attach(&capture, &session, {enabled = true, profile_shaders = true})
 	defer vk.metrics_destroy(capture.ctx, &capture.vulkan)
+	defer metrics_cleanup(&capture)
 
 	testing.expect_value(t, len(capture.vulkan.shaders), 0)
-	_ = metrics_step_begin(&session, .Prefill)
-	testing.expect(t, !capture.vulkan.profile_shaders)
+	start := metrics_step_begin(&session, .Prefill)
+	testing.expect(t, capture.vulkan.profile_shaders)
+	capture.vulkan.shaders["prefill"] = {}
+	metrics_step_end(&session, .Prefill, start, 0, 1)
 	_ = metrics_step_begin(&session, .Decode)
 	testing.expect(t, capture.vulkan.profile_shaders)
+	testing.expect_value(t, len(capture.vulkan.shaders), 0)
+	testing.expect_value(t, len(capture.prefill_shader_timings), 1)
 }
 
 @(test)

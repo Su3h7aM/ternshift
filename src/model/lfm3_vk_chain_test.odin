@@ -19,6 +19,7 @@ import "core:fmt"
 import "core:os"
 import "core:testing"
 import "core:time"
+import vk "../vk"
 
 // LFM3_VK_CHAIN_BENCH_GATE enables the tg128 benchmark comparison.
 LFM3_VK_CHAIN_BENCH_GATE :: "TERNSHIFT_TEST_LFM3_VK_CHAIN_BENCH"
@@ -364,6 +365,19 @@ test_lfm3_vk_chain_steps_by_profile :: proc(t: ^testing.T) {
 	testing.expect_value(t, performance, LFM3_VK_CHAIN_MAX_STEPS)
 	testing.expect(t, balanced >= 1 && balanced <= 2, "a balanced chain keeps submissions short")
 	testing.expect(t, balanced < performance)
+}
+
+@(test)
+test_lfm3_vk_chain_budget_uses_measured_token_time :: proc(t: ^testing.T) {
+	balanced := vk.submit_policy(true)
+	performance := vk.submit_policy(false)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 0, performance.target_ns), 1)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 14_500_000, performance.target_ns), 3)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 14_500_000, balanced.target_ns), 1)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 5_000_000, balanced.target_ns), 2)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 1_000_000, performance.target_ns), 8)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(2, 1_000_000, performance.target_ns), 2)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 70_000_000, performance.target_ns), 1)
 }
 
 // test_lfm3_vk_chain_forward_rejects_unready checks the argument guards that

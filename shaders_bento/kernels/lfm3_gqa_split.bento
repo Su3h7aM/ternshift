@@ -1,0 +1,134 @@
+import std;
+import subgroups;
+
+enum Stage { Partition, Merge }
+
+feature SplitGqa {
+	Stage: Stage,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	visible:   u32,
+	kv_heads:  u32,
+	splits:    u32,
+	has_gate:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] query: [array; _]f32x2,
+	[[storage(1)]] output: [array; _]f32x2,
+	[[storage(2)]] keys: [array; _]u32,
+	[[storage(3)]] values: [array; _]u32,
+	[[storage(4)]] gate: [array; _]f32,
+	[[storage(5)]] partials: [array; _]f32x2,
+}
+
+const HEADS_PER_KV: u32 = 4;
+const PAIRS_PER_HEAD: u32 = 64;
+const ROW_STRIDE: u32 = PAIRS_PER_HEAD + 1;
+const SCALE: f32 = 0.08838834764831845;
+const MERGE_PARTS: u32 = 4;
+const MERGE_COLUMNS: u32 = PAIRS_PER_HEAD / MERGE_PARTS;
+
+fn reduce_scores(partial: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(partial, .Reduce);
+	} else {
+		let score = subgroups::reduce_vec4_subrow(partial, lane, PAIRS_PER_HEAD, scratch);
+		subgroups::wg_barrier();
+		return score;
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let lane = wg.thread.id.x;
+	let neg_inf = std::uint_bits_to_float(0xff800000);
+	const if SplitGqa.Stage == .Partition {
+		let scratch: workgroup [array; 64]f32x4;
+		let first_head = wg.id.x * HEADS_PER_KV;
+		let per_split = (cs.pc.visible + cs.pc.splits - 1) / cs.pc.splits;
+		let first = wg.id.y * per_split;
+		let end = std::min(first + per_split, cs.pc.visible);
+		let query_lo: f32x4;
+		let query_hi: f32x4;
+		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+			let query = cs.query[(first_head + head) * PAIRS_PER_HEAD + lane];
+			query_lo[head] = query.x;
+			query_hi[head] = query.y;
+		}
+		let peak = f32x4 { neg_inf, neg_inf, neg_inf, neg_inf };
+		let mass = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let out_lo = mass;
+		let out_hi = mass;
+		let stride = cs.pc.kv_heads * PAIRS_PER_HEAD;
+		let head_pair = wg.id.x * PAIRS_PER_HEAD + lane;
+		workgroup for let key: u32 = first; key < end; key += 1 {
+			let index = key * stride + head_pair;
+			let k = std::unpack_half2x16(cs.keys[index]);
+			let v = std::unpack_half2x16(cs.values[index]);
+			let score = reduce_scores(std::fma(query_lo, k.xxxx, query_hi * k.y), lane, &scratch) * SCALE;
+			let next_peak = std::max(peak, score);
+			let correction = std::exp(peak - next_peak);
+			let weight = std::exp(score - next_peak);
+			mass = std::fma(mass, correction, weight);
+			out_lo = std::fma(weight, v.xxxx, out_lo * correction);
+			out_hi = std::fma(weight, v.yyyy, out_hi * correction);
+			peak = next_peak;
+		}
+		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+			let base = ((first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+			cs.partials[base + lane] = f32x2 { out_lo[head], out_hi[head] };
+			thread if lane == 0 {
+				cs.partials[base + PAIRS_PER_HEAD] = f32x2 { peak[head], mass[head] };
+			}
+		}
+	} else {
+		let merged_stats: workgroup [array; 64]f32x2;
+		let merged_values: workgroup [array; 64]f32x2;
+		let head = wg.id.x;
+		let column = lane % MERGE_COLUMNS;
+		let pair = wg.id.y * MERGE_COLUMNS + column;
+		let merge_part = lane / MERGE_COLUMNS;
+		let first = head * cs.pc.splits * ROW_STRIDE;
+		let peak = neg_inf;
+		let mass = 0.0;
+		let output = f32x2 { 0.0, 0.0 };
+		for let part = merge_part; part < cs.pc.splits; part += MERGE_PARTS {
+			let base = first + part * ROW_STRIDE;
+			let stats = cs.partials[base + PAIRS_PER_HEAD];
+			if stats.y > 0.0 {
+				let next_peak = std::max(peak, stats.x);
+				let correction = std::exp(peak - next_peak);
+				let weight = std::exp(stats.x - next_peak);
+				mass = std::fma(stats.y, weight, mass * correction);
+				output = std::fma(cs.partials[base + pair], f32x2 { weight, weight }, output * correction);
+				peak = next_peak;
+			}
+		}
+		merged_stats[lane] = f32x2 { peak, mass };
+		merged_values[lane] = output;
+		subgroups::wg_barrier();
+		thread if merge_part == 0 {
+			const for let part: u32 = 1; part < MERGE_PARTS; part += 1 {
+				peak = std::max(peak, merged_stats[column + part * MERGE_COLUMNS].x);
+			}
+			mass = 0.0;
+			output = f32x2 { 0.0, 0.0 };
+			const for let part: u32 = 0; part < MERGE_PARTS; part += 1 {
+				let index = column + part * MERGE_COLUMNS;
+				let stats = merged_stats[index];
+				let weight = std::exp(stats.x - peak);
+				mass = std::fma(stats.y, weight, mass);
+				output = std::fma(merged_values[index], f32x2 { weight, weight }, output);
+			}
+			let scale = 1.0 / mass;
+			if cs.pc.has_gate != 0 {
+				scale /= 1.0 + std::exp(-cs.gate[head]);
+			}
+			cs.output[head * PAIRS_PER_HEAD + pair] = output * scale;
+		}
+	}
+}

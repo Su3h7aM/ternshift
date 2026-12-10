@@ -2266,6 +2266,61 @@ test_lfm3_vk_attn_fused_parity :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lfm3_vk_attn_split_parity :: proc(t: ^testing.T) {
+	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+		return
+	}
+	PROMPT_LEN :: LFM3_VK_ATTN_SPLIT_MIN_KEYS + 9
+	LONG_POS :: 32_768
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, LONG_POS+1, LFM3_VK_GEMM_TILE, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	if ex.acts.attn_partials.bytes == 0 {
+		return
+	}
+
+	prompt: [PROMPT_LEN]u32
+	for &token, index in prompt {
+		token = LFM3_VK_PROMPT_C2[index % 8]
+	}
+	positions := [2]int{PROMPT_LEN, LONG_POS}
+	vocab := ex.cfg.vocab_size
+	reference := make([]f32, len(positions) * vocab)
+	defer delete(reference)
+	partials := ex.acts.attn_partials
+	ex.unfused_qk_attn = true
+	split_modes := [2]bool{false, true}
+	for split in split_modes {
+		ex.acts.attn_partials = split ? partials : {}
+		if !testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None) {
+			return
+		}
+		for start := 0; start < len(prompt); start += LFM3_VK_GEMM_TILE {
+			end := min(start + LFM3_VK_GEMM_TILE, len(prompt))
+			if _, err := lfm3_vk_forward_batch(&ex, prompt[start:end], start, false); !testing.expect_value(t, err, LFM3_Vk_Error.None) {
+				return
+			}
+		}
+		for position, index in positions {
+			logits, err := lfm3_vk_forward_batch(&ex, prompt[index:index+1], position, true)
+			if !testing.expect_value(t, err, LFM3_Vk_Error.None) {
+				return
+			}
+			expected := reference[index * vocab:][:vocab]
+			if split {
+				diff, at := vk_test_worst_diff(logits, expected)
+				testing.expectf(t, diff < 2e-2, "split attention at position %d differs by %v at logit %d", position, diff, at)
+				testing.expect_value(t, argmax(logits), argmax(expected))
+			} else {
+				copy(expected, logits)
+			}
+		}
+	}
+}
+
+@(test)
 test_lfm3_vk_kv_cache_bytes_packed_f16 :: proc(t: ^testing.T) {
 	// Two bytes per element: half of the F32 layout.
 	max_seq, dim := 4096, 512

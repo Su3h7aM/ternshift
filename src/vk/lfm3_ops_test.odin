@@ -901,6 +901,7 @@ lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 	lfm3_run_attention(t, 1, 17, 0, 1, 0, 0x3003)
 	// Full causal prefill reading a packed F16 KV cache.
 	lfm3_run_attention(t, 5, 64, 0, 0, 1, 0x3004)
+	lfm3_run_attention(t, 1, 4098, 0, 1, 1, 0x3005)
 }
 
 // ---------------------------------------------------------------------------

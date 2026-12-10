@@ -58,6 +58,15 @@ lfm3_vk_chain_steps :: proc(profile: Execution_Profile) -> int {
 	return LFM3_VK_CHAIN_BALANCED_STEPS
 }
 
+@(private)
+lfm3_vk_chain_budget_steps :: proc(limit: int, token_ns, target_ns: u64) -> int {
+	if token_ns == 0 {
+		return 1
+	}
+	headroom := target_ns - target_ns / 8
+	return int(clamp(headroom / token_ns, 1, u64(limit)))
+}
+
 // Push constants of shaders/lfm3_embed_indirect_q6_k.comp. The indirect embed
 // of chunk-local step s publishes the token that feeds it (the argmax result
 // of step s - 1) into sink[s].
@@ -85,6 +94,9 @@ LFM3_Vk_Chain :: struct {
 	out_tokens:        vk.Buffer,
 	conv_checkpoints:  vk.Buffer,
 	conv_state_bytes:  u64,
+	timing:            vk.Submission_Sample,
+	token_ns:          u64,
+	next_position:     int,
 	ready:             bool,
 }
 
@@ -168,6 +180,7 @@ lfm3_vk_chain_init :: proc(
 		return set_err
 	}
 
+	chain.timing.queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
 	chain.ready = true
 	return .None
 }
@@ -183,6 +196,7 @@ lfm3_vk_chain_destroy :: proc(ex: ^LFM3_Vk_Executor, chain: ^LFM3_Vk_Chain) {
 		vk.destroy_compute_pipeline(&ex.ctx, &chain.embed_indirect)
 		vk.destroy_buffer(&ex.ctx, &chain.out_tokens)
 		vk.destroy_buffer(&ex.ctx, &chain.conv_checkpoints)
+		vk.destroy_timestamp_queries(&ex.ctx, &chain.timing.queries)
 	}
 	chain^ = {}
 }
@@ -344,14 +358,20 @@ lfm3_vk_forward_greedy_chain :: proc(
 	}
 
 	// The token sink holds one slot per step, sized by the executor's batch.
-	steps := clamp(max_steps, 1, min(LFM3_VK_CHAIN_MAX_STEPS, ex.max_batch))
+	step_limit := clamp(max_steps, 1, min(LFM3_VK_CHAIN_MAX_STEPS, ex.max_batch))
+	policy := vk.submit_policy(ex.ctx.low_priority)
+	if start_pos != chain.next_position {
+		chain.token_ns = 0
+	}
 	// Timestamps would write into the step path's query pool without its reset
 	// and drain the pipeline at every op; the chain records without them.
 	profile_enabled := ex.profile.enabled
 	ex.profile.enabled = false
 	defer ex.profile.enabled = profile_enabled
 
-	for chunk_start := 0; chunk_start < len(out_tokens); chunk_start += steps {
+	for generated < len(out_tokens) {
+		chunk_start := generated
+		steps := lfm3_vk_chain_budget_steps(step_limit, chain.token_ns, policy.target_ns)
 		chunk := min(steps, len(out_tokens) - chunk_start)
 		// Never plan past the context end: a short final chunk still runs.
 		chunk = min(chunk, ex.max_seq - (start_pos + chunk_start))
@@ -386,6 +406,8 @@ lfm3_vk_forward_greedy_chain :: proc(
 			return generated, command_err
 		}
 
+		chain.timing.duration = {}
+		vk.cmd_begin_submission_sample(&command, &chain.timing)
 		checkpoint_conv := eos_token >= 0 && chain.conv_checkpoints.handle != 0
 		lfm3_vk_chain_record_step(ex, chain, &command, start_pos + chunk_start, false, 0)
 		for step in 1 ..< chunk {
@@ -399,15 +421,23 @@ lfm3_vk_forward_greedy_chain :: proc(
 		}
 		// Make the sink and the final argmax partials visible to the host.
 		vk.cmd_barrier_host_read(&command)
+		vk.cmd_end_submission_sample(&command, &chain.timing)
 		ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, time.tick_now())))
 
+		submit_start := time.tick_now()
 		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 			return generated, submit_err
 		}
-		if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {
+		if wait_err := lfm3_vk_wait(ex, slot, sample = &chain.timing, label = "LFM3 decode"); wait_err != .None {
 			return generated, wait_err
 		}
 		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
+		elapsed_ns := chain.timing.duration.gpu_ns
+		if elapsed_ns == 0 {
+			elapsed_ns = u64(time.duration_nanoseconds(time.tick_since(submit_start)))
+		}
+		chain.token_ns = (elapsed_ns + u64(chunk) - 1) / u64(chunk)
+		chain.next_position = start_pos + chunk_start + chunk
 
 		// The chain invalidates any step-by-step prefetch and keeps the
 		// submission slots alternating for the next caller.

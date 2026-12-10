@@ -73,6 +73,7 @@ Run_Metrics :: struct {
 	vulkan: vk.Metrics,
 	origin: time.Tick,
 	phase: [Metrics_Phase]Phase_Metrics,
+	prefill_shader_timings: map[string]vk.Shader_Timing,
 	windows: [dynamic]Metrics_Window,
 	steps: [dynamic]Metrics_Step,
 	gpu_clocks_start: Gpu_Clocks,
@@ -174,6 +175,7 @@ Metrics_Report :: struct {
 	benchmark_repetitions: Maybe(Benchmark_Rates),
 	prefill: Phase_Summary,
 	decode: Phase_Summary,
+	prefill_shaders: []Shader_Summary,
 	decode_shaders: []Shader_Summary,
 	windows: []Metrics_Window,
 	steps: []Metrics_Step,
@@ -202,12 +204,13 @@ metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metric
 		capture.ctx = &engine.exec.ctx
 	case ^Qwen4_Vk_Engine:
 		capture.ctx = &engine.exec.ctx
-		if options.profile_shaders {
-			capture.vulkan.shaders = make(map[string]vk.Shader_Timing, 32)
-		}
 	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
 	}
 	if capture.ctx != nil {
+		if options.profile_shaders {
+			capture.vulkan.shaders = make(map[string]vk.Shader_Timing, 32)
+			capture.prefill_shader_timings = make(map[string]vk.Shader_Timing, 32)
+		}
 		capture.ctx.metrics = &capture.vulkan
 		if options.json_path != "" {
 			capture.gpu_clocks_start = metrics_gpu_clocks(capture.ctx)
@@ -220,6 +223,7 @@ metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metric
 metrics_cleanup :: proc(capture: ^Run_Metrics) {
 	delete(capture.steps)
 	delete(capture.windows)
+	delete(capture.prefill_shader_timings)
 }
 
 metrics_phase_name :: proc(phase: Metrics_Phase) -> string {
@@ -271,7 +275,10 @@ metrics_step_begin :: #force_inline proc(session: ^Session, phase: Metrics_Phase
 	}
 	capture.vulkan.submissions = &capture.phase[phase].submissions
 	capture.vulkan.dispatches = &capture.phase[phase].dispatches
-	capture.vulkan.profile_shaders = capture.vulkan.shaders != nil && phase == .Decode
+	capture.vulkan.profile_shaders = capture.vulkan.shaders != nil
+	if phase == .Prefill {
+		capture.vulkan.shaders, capture.prefill_shader_timings = capture.prefill_shader_timings, capture.vulkan.shaders
+	}
 	return {time.tick_now(), metrics_experts(session)}
 }
 
@@ -289,6 +296,9 @@ metrics_step_end :: proc(session: ^Session, phase: Metrics_Phase, start: Metrics
 	}
 	if capture.ctx != nil {
 		step.vulkan = vk.metrics_stop_step(capture.ctx)
+	}
+	if phase == .Prefill {
+		capture.vulkan.shaders, capture.prefill_shader_timings = capture.prefill_shader_timings, capture.vulkan.shaders
 	}
 	metrics_add_step(capture, phase, position, u64(time.tick_diff(capture.origin, start.tick)), step)
 }
@@ -517,6 +527,8 @@ metrics_finish :: proc(
 	decode := metrics_phase_summary(&capture.phase[.Decode])
 	shaders := metrics_shader_summary(capture.vulkan.shaders, decode.totals.tokens)
 	defer delete(shaders)
+	prefill_shaders := metrics_shader_summary(capture.prefill_shader_timings, prefill.totals.tokens)
+	defer delete(prefill_shaders)
 	responsiveness := metrics_responsiveness(&capture.phase[.Prefill], &capture.phase[.Decode])
 	if capture.ctx != nil {
 		fmt.eprintfln("metrics GPU responsiveness")
@@ -600,6 +612,7 @@ metrics_finish :: proc(
 		benchmark_repetitions = repetitions,
 		prefill = prefill,
 		decode = decode,
+		prefill_shaders = prefill_shaders,
 		decode_shaders = shaders,
 		windows = capture.windows[:],
 		steps = capture.steps[:],

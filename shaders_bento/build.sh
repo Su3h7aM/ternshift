@@ -175,6 +175,10 @@ link_spv_variants lfm3_flash_attn_prefill "$SBC_DIR/lfm3_flash_attn_prefill.sbc"
 
 compile_kernel lfm3_gqa_attn
 link_spv_variants lfm3_gqa_attn "$SBC_DIR/lfm3_gqa_attn.sbc" "$SBC_DIR/subgroups.sbc"
+compile_kernel lfm3_gqa_split
+link_spv_variants lfm3_gqa_split --feature=SplitGqa.Stage=Partition "$SBC_DIR/lfm3_gqa_split.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv lfm3_gqa_merge.spv --feature=SplitGqa.Stage=Merge --feature=subgroups::SubgroupSpec.Mode=Portable \
+  "$SBC_DIR/lfm3_gqa_split.sbc" "$SBC_DIR/subgroups.sbc"
 
 # 14. Family F: Qwen4 MoE Plan, MTP, and PLE (replaces 7 GLSL .comp)
 compile_kernel qwen4_moe_plan
