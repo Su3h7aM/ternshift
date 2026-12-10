@@ -304,8 +304,8 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		prefix_ids := background_ids[:prefix_len]
 		fmt.printf("[qwen4-spec] prefill prefix for %d tokens\n", context_size)
 		prefix_stamp := desktop_probe_stamp(desktop)
-		if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prefix_ids, 0, false);
-		   !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+		_, prefix_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prefix_ids, 0, false)
+		if !testing.expect_value(t, prefix_err, Qwen4_Vk_Hybrid_Error.None) {
 			return
 		}
 		if prefix_stamp > 0 {
@@ -573,6 +573,9 @@ qwen4_spec_check_mtp_stop :: proc(
 ) -> bool {
 	state := spec.state
 	executor := spec.executor
+	was_frozen := executor.freeze_promotions
+	qwen4_vk_hybrid_set_freeze_promotions(executor, true)
+	defer qwen4_vk_hybrid_set_freeze_promotions(executor, was_frozen)
 	stop_pos := -1
 	stop, next: i32
 	spec.enable_ngram = false
@@ -625,6 +628,9 @@ qwen4_spec_check_mtp_rollback :: proc(
 	t: ^testing.T, spec: ^Qwen4_Vk_Spec_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool, prompt: []i32,
 ) -> bool {
 	executor := spec.executor
+	was_frozen := executor.freeze_promotions
+	qwen4_vk_hybrid_set_freeze_promotions(executor, true)
+	defer qwen4_vk_hybrid_set_freeze_promotions(executor, was_frozen)
 	state := spec.state
 	weights := executor.weights
 	embedding := weights.token_embd

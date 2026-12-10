@@ -191,9 +191,18 @@ test_qwen4_mtp_shortlist_order :: proc(t: ^testing.T) {
 // f64-accumulated reference with exact dequantized weights, which the
 // exactness test below holds to QWEN4_MTP_VK_TEST_EXACT_COSINE; the gap here
 // is the CPU reference's activation quantization, not GPU error, and no Q8_K
-// emulation is added to chase it.
+// emulation is added to chase it. When that Q8_K gap crosses a near-tie at the
+// 8th top-k router boundary (1/8 flipped experts while pre-MoE `mixed_ffn`
+// still clears QWEN4_MTP_VK_TEST_MIN_COSINE), post-MoE cosine drops slightly;
+// the flip floors below bound that case without loosening exact-route steps.
 @(private)
 QWEN4_MTP_VK_TEST_MIN_COSINE :: 0.9985
+
+@(private)
+QWEN4_MTP_VK_TEST_FLIP_LOGIT_COSINE :: 0.99
+
+@(private)
+QWEN4_MTP_VK_TEST_FLIP_H_COSINE :: 0.995
 
 @(private)
 QWEN4_MTP_VK_TEST_EXACT_COSINE :: 0.999999
@@ -223,7 +232,14 @@ Qwen4_Mtp_Vk_Test_Model :: struct {
 @(private)
 qwen4_mtp_vk_test_open :: proc(t: ^testing.T, model: ^Qwen4_Mtp_Vk_Test_Model) -> bool {
 	path := qwen4_mtp_vk_test_model_path()
-	file, open_err := gguf.open(path, .Auto)
+	ngram := qwen4_mtp_vk_test_ngram_path()
+	file: ^gguf.File
+	open_err: gguf.Error
+	if ngram == "" {
+		file, open_err = gguf.open(path, .Auto)
+	} else {
+		file, open_err = gguf.open_split_with_companion(path, ngram, QWEN4_PLE_TABLE_NAME, .Auto)
+	}
 	if !testing.expectf(t, open_err == .None, "open %s: %v", path, open_err) {
 		return false
 	}
@@ -263,10 +279,20 @@ qwen4_mtp_vk_test_model_path :: proc() -> string {
 }
 
 @(private)
+qwen4_mtp_vk_test_ngram_path :: proc() -> string {
+	return os.get_env("TERNSHIFT_TEST_QWEN4_MTP_NGRAM", context.temp_allocator)
+}
+
+@(private)
 qwen4_mtp_vk_test_model_present :: proc(t: ^testing.T) -> bool {
 	path := qwen4_mtp_vk_test_model_path()
 	if !os.exists(path) {
 		fmt.printfln("[qwen4-mtp-vk] skipped: model not found at %s", path)
+		return false
+	}
+	ngram := qwen4_mtp_vk_test_ngram_path()
+	if ngram != "" && !os.exists(ngram) {
+		fmt.printfln("[qwen4-mtp-vk] skipped: ngram companion not found at %s", ngram)
 		return false
 	}
 	return true
@@ -417,6 +443,17 @@ qwen4_mtp_vk_q8_gpu_router :: proc(t: ^testing.T) {
 	testing.expect(t, math.abs(sum - 1) <= 1.0e-5)
 }
 
+@(private)
+qwen4_mtp_vk_route_flips :: proc(a: []int, b: []i32) -> int {
+	flips := 0
+	for id in a {
+		if !slice.contains(b, i32(id)) {
+			flips += 1
+		}
+	}
+	return flips
+}
+
 @(test)
 qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 	if !qwen4_mtp_vk_test_model_present(t) {
@@ -468,6 +505,7 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 
 	qwen4_mtp_vk_test_inputs(h_trunk, 7)
 	token := i32(1)
+	top_k := gpu.dims.top_k_experts
 	for step in 0 ..< QWEN4_MTP_VK_TEST_STEPS {
 		qwen4_mtp_vk_test_embedding(&model, token, embedding)
 		cpu_result := qwen4_mtp_forward_step(&model.mtp, &cpu_state, &scratch, &pool, h_trunk, embedding)
@@ -479,19 +517,28 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 		if !testing.expectf(t, gpu_err == .None, "step %d: GPU forward failed: %s", step, qwen4_mtp_vk_error_string(gpu_err)) {
 			return
 		}
+		mixed_cos := qwen4_mtp_vk_cosine(cpu_state.inner.scratch.mixed[:width], mtp_host_f32(gpu.bufs.mixed_ffn, width))
 		logit_cos := qwen4_mtp_vk_cosine(cpu_logits_copy, gpu_result.logits)
 		h_cos := qwen4_mtp_vk_cosine(cpu_h_copy, gpu_result.h_nextn)
+		flips := qwen4_mtp_vk_route_flips(cpu_state.inner.scratch.experts[:top_k], gpu.route_ids[:top_k])
 		fmt.printf(
-			"[qwen4-mtp-vk] parity step=%d logit_cos=%.8f h_nextn_cos=%.8f logit_max_abs=%.3e cpu_token=%d gpu_token=%d\n",
+			"[qwen4-mtp-vk] parity step=%d mixed_cos=%.8f logit_cos=%.8f h_nextn_cos=%.8f route_flips=%d/%d logit_max_abs=%.3e cpu_token=%d gpu_token=%d\n",
 			step,
+			mixed_cos,
 			logit_cos,
 			h_cos,
+			flips,
+			top_k,
 			qwen4_mtp_vk_max_abs_diff(cpu_logits_copy, gpu_result.logits),
 			cpu_token,
 			gpu_result.draft_token,
 		)
-		testing.expectf(t, logit_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: logit cosine %.8f below %.4f", step, logit_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
-		testing.expectf(t, h_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: h_nextn cosine %.8f below %.4f", step, h_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
+		testing.expectf(t, mixed_cos >= QWEN4_MTP_VK_TEST_MIN_COSINE, "step %d: mixed_ffn cosine %.8f below %.4f", step, mixed_cos, QWEN4_MTP_VK_TEST_MIN_COSINE)
+		testing.expectf(t, flips <= 1, "step %d: routed expert flips %d/%d exceeds 1", step, flips, top_k)
+		min_logit_cos := QWEN4_MTP_VK_TEST_MIN_COSINE if flips == 0 else QWEN4_MTP_VK_TEST_FLIP_LOGIT_COSINE
+		min_h_cos := QWEN4_MTP_VK_TEST_MIN_COSINE if flips == 0 else QWEN4_MTP_VK_TEST_FLIP_H_COSINE
+		testing.expectf(t, logit_cos >= min_logit_cos, "step %d: logit cosine %.8f below %.4f (flips=%d)", step, logit_cos, min_logit_cos, flips)
+		testing.expectf(t, h_cos >= min_h_cos, "step %d: h_nextn cosine %.8f below %.4f (flips=%d)", step, h_cos, min_h_cos, flips)
 		testing.expectf(t, cpu_token == gpu_result.draft_token, "step %d: argmax CPU %d vs GPU %d", step, cpu_token, gpu_result.draft_token)
 		// The GPU argmax from the mapped partials must equal the host scan of the same logits.
 		host_index := qwen4_mtp_vk_argmax(gpu_result.logits)
