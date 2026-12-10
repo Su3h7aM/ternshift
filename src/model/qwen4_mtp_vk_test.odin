@@ -33,6 +33,42 @@ test_qwen4_mtp_embedding_staging :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_mtp_vk_reuses_submit_slot :: proc(t: ^testing.T) {
+	state := Qwen4_Mtp_Vk_State{allocator = context.allocator}
+	if err := vk.vk_init(&state.ctx); err != .None {
+		fmt.printfln("[qwen4-mtp-vk] skipped submit-slot reuse test: Vulkan unavailable (%v)", err)
+		return
+	}
+	state.ctx_owned = true
+	defer qwen4_mtp_vk_destroy(&state)
+
+	bucket: u64
+	cmd1, err1 := vk.cmd_begin_reuse(&state.ctx, &state.submit)
+	if !testing.expect_value(t, err1, vk.Vk_Error.None) {
+		return
+	}
+	if !testing.expect_value(t, mtp_submit(&state, &cmd1, &bucket), Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	buf_handle := state.submit.buffer
+	fence_handle := state.submit.fence
+	testing.expect(t, buf_handle != nil && fence_handle != 0)
+	testing.expect_value(t, state.submit.reuse_count, u64(1))
+
+	cmd2, err2 := vk.cmd_begin_reuse(&state.ctx, &state.submit)
+	if !testing.expect_value(t, err2, vk.Vk_Error.None) {
+		return
+	}
+	if !testing.expect_value(t, mtp_submit(&state, &cmd2, &bucket), Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	testing.expect_value(t, state.submit.buffer, buf_handle)
+	testing.expect_value(t, state.submit.fence, fence_handle)
+	testing.expect_value(t, state.submit.reuse_count, u64(2))
+	testing.expect_value(t, state.profile.fences, u64(2))
+}
+
+@(test)
 test_qwen4_mtp_vk_reservation_requires_supported_geometry :: proc(t: ^testing.T) {
 	weights: Qwen4_Mtp_Weights
 	bytes, err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 1024)
@@ -140,7 +176,7 @@ test_qwen4_mtp_gpu_q4_projection_parity :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
 		return
 	}
-	cmd, cmd_err := vk.cmd_begin(&state.ctx)
+	cmd, cmd_err := vk.cmd_begin_reuse(&state.ctx, &state.submit)
 	if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
 		return
 	}

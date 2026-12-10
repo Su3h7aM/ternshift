@@ -551,6 +551,7 @@ Residency_Manager :: struct {
 	promote_cooldown_steps:  u64,
 	max_promotions_per_step: int,
 	promotions_this_step:    int,
+	fills_this_step:         int,
 	step:                    u64,
 	expert_hits:             u64,
 	expert_misses:           u64,
@@ -673,6 +674,7 @@ residency_record_access :: proc(
 	if step != manager.step {
 		manager.step = step
 		manager.promotions_this_step = 0
+		manager.fills_this_step = 0
 	}
 	index := layer * manager.expert_count + expert
 	stat := &manager.access[index]
@@ -989,6 +991,25 @@ residency_touch_decode :: proc(manager: ^Residency_Manager, layer, expert: int, 
 }
 
 @(private)
+residency_decode_free_slab :: proc(manager: ^Residency_Manager, layer: int) -> int {
+	floor := residency_decode_floor(manager)
+	can_grow := manager.decode_layers[layer].protected_slabs < floor ||
+	            residency_shared_space(manager, floor)
+	if !can_grow {
+		return -1
+	}
+	if manager.used_slabs < manager.total_slabs {
+		return manager.used_slabs
+	}
+	for slab, slab_index in manager.slabs[:manager.used_slabs] {
+		if !slab.occupant {
+			return slab_index
+		}
+	}
+	return -1
+}
+
+@(private)
 residency_admit_decode :: proc(
 	manager: ^Residency_Manager,
 	layer, expert: int,
@@ -996,10 +1017,12 @@ residency_admit_decode :: proc(
 	promotion_cap: int,
 	margin: u32,
 	selected: []u32,
+	fill_cap := -1,
 ) -> Residency_Access {
 	if step != manager.step {
 		manager.step = step
 		manager.promotions_this_step = 0
+		manager.fills_this_step = 0
 	}
 	index := layer*manager.expert_count+expert
 	stat := &manager.access[index]
@@ -1017,9 +1040,32 @@ residency_admit_decode :: proc(
 		return .Hit
 	}
 	if slab == int(RESIDENCY_UPLOAD_PENDING) ||
-	   manager.total_slabs == 0 || manager.promotions_this_step >= promotion_cap ||
+	   manager.total_slabs == 0 ||
 	   stat.hits < manager.promote_min_hits ||
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
+		return .Miss
+	}
+	if free_slab := residency_decode_free_slab(manager, layer); free_slab >= 0 {
+		if fill_cap >= 0 {
+			if manager.fills_this_step >= fill_cap {
+				return .Miss
+			}
+			residency_place_expert(manager, free_slab, layer, expert)
+			stat.demoted = false
+			manager.promotions += 1
+			manager.fills_this_step += 1
+			return .Promoted
+		}
+		if manager.promotions_this_step >= promotion_cap {
+			return .Miss
+		}
+		residency_place_expert(manager, free_slab, layer, expert)
+		stat.demoted = false
+		manager.promotions += 1
+		manager.promotions_this_step += 1
+		return .Promoted
+	}
+	if manager.promotions_this_step >= promotion_cap {
 		return .Miss
 	}
 	slab = residency_decode_victim(manager, layer, step, stat.hits, margin, selected)
@@ -1042,6 +1088,7 @@ residency_record_decode :: proc(
 	promotion_cap: int,
 	margin: u32,
 	selected: []u32,
+	fill_cap := -1,
 ) -> Residency_Access {
 	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count {
 		return .Miss
@@ -1052,7 +1099,7 @@ residency_record_decode :: proc(
 	} else {
 		manager.expert_misses += 1
 	}
-	return residency_admit_decode(manager, layer, expert, step, promotion_cap, margin, selected)
+	return residency_admit_decode(manager, layer, expert, step, promotion_cap, margin, selected, fill_cap)
 }
 
 @(private)

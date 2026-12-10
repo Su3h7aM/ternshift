@@ -350,6 +350,7 @@ qwen4_vk_decode_graph_cpu :: proc(
 qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, promotions: []int) -> (count: int) {
 	top_k := executor.weights.cfg.expert_used_count
 	cap := qwen4_vk_hybrid_async_promotion_cap(executor, executor.decode_tokens)
+	fill_cap := min(qwen4_vk_hybrid_async_fill_cap(executor, executor.decode_tokens), len(promotions))
 	layers := executor.decode_graph.layers
 	if len(layers) == 0 {
 		return
@@ -362,12 +363,16 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		gpu_count := top_k-cpu_count
 		ids := result[2+2*top_k:]
 		qwen4_route_trace(executor.route_trace, layer, 1, ids)
+		remaining_slots := max(0, len(promotions) - count)
+		layer_cap := min(cap, executor.residency.promotions_this_step + remaining_slots)
+		layer_fill_cap := min(fill_cap, executor.residency.fills_this_step + remaining_slots)
 		qwen4_vk_hybrid_plan_routes(
 			&executor.residency, layer, ids, executor.decode_tokens,
-			executor.accesses[:top_k], executor.slab_indices[:top_k], cap, executor.promote_hysteresis_margin,
+			executor.accesses[:top_k], executor.slab_indices[:top_k], layer_cap, executor.promote_hysteresis_margin,
+			.Decode, layer_fill_cap,
 		)
 		for access, rank in executor.accesses[:top_k] {
-			if slab := executor.slab_indices[rank]; access == .Promoted && slab >= 0 {
+			if slab := executor.slab_indices[rank]; access == .Promoted && slab >= 0 && count < len(promotions) {
 				residency_reserve_upload(&executor.residency, slab)
 				promotions[count] = slab
 				count += 1
@@ -404,7 +409,7 @@ qwen4_vk_decode_graph_run :: proc(
 	graph := &executor.decode_graph
 	slabs := executor.residency.slab_for_expert
 	mem.copy(graph.residency.mapped, raw_data(slabs), len(slabs)*size_of(i32))
-	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
+	promotions: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int
 	queued, count := 0, 0
 	defer if err != .None {
 		for slab in promotions[queued:count] {

@@ -56,7 +56,8 @@ float dot_bf16_pair(uvec4 packed, vec4 x0, vec4 x1) {
 
 void main() {
 	uint lane = gl_SubgroupInvocationID;
-	uint lanes_per_row_log2 = params.lanes_per_row_log2;
+	uint lanes_per_row_log2 = params.lanes_per_row_log2 & 0xFFu;
+	uint silu_rows = params.lanes_per_row_log2 >> 8u;
 	uint lanes_per_row = 1u << lanes_per_row_log2;
 	uint rows_per_wave = (64u >> lanes_per_row_log2) * ROWS_PER_LANE;
 	uint wave_row = gl_WorkGroupID.x * rows_per_wave;
@@ -93,7 +94,11 @@ void main() {
 		[[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
 			const uint out_row = row_base + r;
 			if (out_row < params.n) {
-				output_data.values[params.output_offset + out_row] = totals[r];
+				float value = totals[r];
+				if (out_row < silu_rows) {
+					value = value / (1.0 + exp(-value));
+				}
+				output_data.values[params.output_offset + out_row] = value;
 			}
 		}
 	}

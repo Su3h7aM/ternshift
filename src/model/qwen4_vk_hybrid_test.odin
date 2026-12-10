@@ -3117,3 +3117,165 @@ test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) 
 	testing.expect(t, strings.contains(shader, "QSA_OP_MASK = 0x1fffffffu"))
 	testing.expect(t, strings.contains(shader, "QSA_RANK_TILE = 256u"))
 }
+
+@(test)
+test_qwen4_vk_gemv_fused_silu_parity :: proc(t: ^testing.T) {
+	testing.expect(t, qwen4_vk_hybrid_gemv_supports_fused_silu(.F32, 16))
+	testing.expect(t, qwen4_vk_hybrid_gemv_supports_fused_silu(.BF16, 16))
+	testing.expect(t, qwen4_vk_hybrid_gemv_supports_fused_silu(.Q8_0, 16))
+	testing.expect(t, !qwen4_vk_hybrid_gemv_supports_fused_silu(.Q4_K, 16))
+	testing.expect(t, !qwen4_vk_hybrid_gemv_supports_fused_silu(.F32, 0))
+
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("[qwen4-vk-hybrid] skipped fused SiLU GEMV parity: Vulkan unavailable (%v)", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+
+	LOW_RANK :: 12
+	STREAMS :: 4
+	ROWS :: LOW_RANK + STREAMS
+	COLS :: 64
+
+	x: [COLS]f32
+	for &value, i in x {
+		value = f32((i%11)-5) * 0.125
+	}
+	w_f32: [ROWS * COLS]f32
+	for row in 0 ..< ROWS {
+		for col in 0 ..< COLS {
+			w_f32[row*COLS+col] = f32(((row*17 + col*7) % 19) - 9) * 0.0625
+		}
+	}
+
+	Case :: struct {
+		kernel: Qwen4_Vk_Hybrid_Gemv,
+		shader: string,
+		dtype:  tensor.DType,
+		tol:    f32,
+	}
+	cases := [?]Case{
+		{.F32, "qwen4_gemv_f32.spv", .F32, 1e-5},
+		{.BF16, "gemv_bf16.spv", .BF16, 2e-2},
+		{.Q8_0, "gemv_q8_0.spv", .Q8_0, 2e-2},
+	}
+
+	act_buf, act_err := vk.create_buffer(&ctx, size_of(x), .Host_Visible, {.STORAGE_BUFFER})
+	if !testing.expect_value(t, act_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &act_buf)
+	copy(slice.from_ptr((^f32)(act_buf.mapped), COLS), x[:])
+
+	out_buf, out_err := vk.create_buffer(&ctx, ROWS*size_of(f32), .Readback, {.STORAGE_BUFFER})
+	if !testing.expect_value(t, out_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &out_buf)
+
+	arena, arena_err := vk.descriptor_arena_create(&ctx, 4, 12)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.descriptor_arena_destroy(&ctx, &arena)
+
+	for tc in cases {
+		shader, shader_err := vk.load_shader(tc.shader, ctx = &ctx)
+		if shader_err == .Shader_Not_Found {
+			fmt.printfln("[qwen4-vk-hybrid] skipped fused SiLU GEMV parity: %s missing", tc.shader)
+			return
+		}
+		if !testing.expect_value(t, shader_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.destroy_shader(&shader)
+
+		pipe, pipe_err := vk.create_compute_pipeline(&ctx, shader, 3, u32(size_of(Qwen4_Vk_Hybrid_Gemv_Params)))
+		if !testing.expect_value(t, pipe_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.destroy_compute_pipeline(&ctx, &pipe)
+
+		weight_bytes := make([]u8, tensor.dtype_byte_size(tc.dtype, COLS)*ROWS)
+		defer delete(weight_bytes)
+		#partial switch tc.dtype {
+		case .F32:
+			copy(weight_bytes, mem.slice_to_bytes(w_f32[:]))
+		case .BF16:
+			bf := slice.reinterpret([]u16, weight_bytes)
+			for v, i in w_f32 {
+				bf[i] = u16(transmute(u32)v >> 16)
+			}
+		case .Q8_0:
+			// Each weight is an integer multiple of 1/16, so f16 scale = 1/16 (0x2c00)
+			// encodes every entry losslessly into Q8_0.
+			row_bytes := tensor.dtype_byte_size(.Q8_0, COLS)
+			blocks_per_row := COLS / quant.QK8_0
+			for row in 0 ..< ROWS {
+				for blk in 0 ..< blocks_per_row {
+					dst := weight_bytes[row*row_bytes + blk*34:][:34]
+					dst[0] = 0x00
+					dst[1] = 0x2c
+					for k in 0 ..< quant.QK8_0 {
+						q := i8(math.round_f32(w_f32[row*COLS + blk*quant.QK8_0 + k] * 16.0))
+						dst[2 + k] = u8(q)
+					}
+				}
+			}
+		case:
+			unreachable()
+		}
+
+		w_buf, w_err := vk.create_buffer(&ctx, u64(len(weight_bytes)), .Host_Visible, {.STORAGE_BUFFER})
+		if !testing.expect_value(t, w_err, vk.Vk_Error.None) {
+			return
+		}
+		defer vk.destroy_buffer(&ctx, &w_buf)
+		mem.copy(w_buf.mapped, raw_data(weight_bytes), len(weight_bytes))
+
+		set, set_err := vk.descriptor_arena_allocate(&ctx, &arena, &pipe)
+		if !testing.expect_value(t, set_err, vk.Vk_Error.None) {
+			return
+		}
+		bufs := [3]^vk.Buffer{&w_buf, &act_buf, &out_buf}
+		if !testing.expect_value(t, vk.update_descriptor_buffers(&ctx, set, bufs[:]), vk.Vk_Error.None) {
+			return
+		}
+
+		params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(tc.kernel, ROWS, COLS, 0, ctx.caps.max_compute_workgroup_count)
+		if !testing.expect(t, plan_ok) {
+			return
+		}
+		if tc.kernel == .F32 {
+			params.lanes_per_row_log2 = u32(LOW_RANK)
+		} else {
+			params.lanes_per_row_log2 |= u32(LOW_RANK) << 8
+		}
+
+		cmd, cmd_err := vk.cmd_begin(&ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		vk.cmd_bind_pipeline(&cmd, &pipe)
+		dset := set
+		vulkan.CmdBindDescriptorSets(cmd.buffer, .COMPUTE, pipe.layout, 0, 1, &dset, 0, nil)
+		vk.cmd_push_constants(&cmd, &pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch_gemv(&cmd, plan)
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+
+		got := slice.from_ptr((^f32)(out_buf.mapped), ROWS)
+		for row in 0 ..< ROWS {
+			dot: f32
+			for col in 0 ..< COLS {
+				dot += w_f32[row*COLS+col] * x[col]
+			}
+			want := dot / (1.0 + math.exp_f32(-dot)) if row < LOW_RANK else dot
+			diff := math.abs(got[row] - want)
+			testing.expectf(t, diff <= tc.tol, "%v row %d: got %.6f want %.6f (diff %.6f)", tc.kernel, row, got[row], want, diff)
+		}
+	}
+}

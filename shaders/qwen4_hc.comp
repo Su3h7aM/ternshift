@@ -142,14 +142,22 @@ void main() {
 			return;
 		}
 		float sum = 0.0;
-		for (uint stream = 0u; stream < params.streams; ++stream) {
-			uint row = stream * params.width + index;
-			float gate_logit = 0.0;
-			uint base = row * params.low_rank;
-			for (uint rank = 0u; rank < params.low_rank; ++rank) {
-				gate_logit = fma(up_weight.values[base + rank], projection.values[rank], gate_logit);
+		if (params.low_rank == 1u) {
+			float p0 = projection.values[0];
+			for (uint stream = 0u; stream < params.streams; ++stream) {
+				uint row = stream * params.width + index;
+				sum = fma(normed.values[row], sigmoid(up_weight.values[row] * p0), sum);
 			}
-			sum = fma(normed.values[row], sigmoid(gate_logit), sum);
+		} else {
+			for (uint stream = 0u; stream < params.streams; ++stream) {
+				uint row = stream * params.width + index;
+				float gate_logit = 0.0;
+				uint base = row * params.low_rank;
+				for (uint rank = 0u; rank < params.low_rank; ++rank) {
+					gate_logit = fma(up_weight.values[base + rank], projection.values[rank], gate_logit);
+				}
+				sum = fma(normed.values[row], sigmoid(gate_logit), sum);
+			}
 		}
 		mixer.values[index] = sum / float(params.streams);
 		return;

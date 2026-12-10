@@ -32,7 +32,7 @@ layout(push_constant) uniform Params {
 	uint n;
 	uint k;
 	uint output_offset;
-	uint reserved;
+	uint silu_rows;
 } params;
 
 #define ROWS_PER_LANE 4u
@@ -48,6 +48,9 @@ float accumulate_row(uint row, uint units_per_row, uint unit, vec4 x, float sum)
 void write_row(uint row, uint lane, float sum) {
 	float total = subgroupAdd(sum);
 	if (lane == 0u && row < params.n) {
+		if (row < params.silu_rows) {
+			total = total / (1.0 + exp(-total));
+		}
 		output_data.values[params.output_offset + row] = total;
 	}
 }

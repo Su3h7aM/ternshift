@@ -427,8 +427,9 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 				}
 				residency_touch_decode(manager, layer, int(expert), step)
 				promotion_cap := min(manager.max_promotions_per_step, qwen4_vk_hybrid_async_promotion_cap(executor, step))
+				fill_cap := qwen4_vk_hybrid_async_fill_cap(executor, step)
 				access := residency_admit_decode(manager, layer, int(expert), step, promotion_cap,
-					executor.promote_hysteresis_margin, experts)
+					executor.promote_hysteresis_margin, experts, fill_cap)
 				if access == .Promoted {
 					slab := residency_slab_for(manager, layer, int(expert))
 					residency_reserve_upload(manager, slab)

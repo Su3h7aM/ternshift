@@ -126,6 +126,49 @@ test_qwen4_decode_graph_accounts_with_disabled_ring :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_cold_fill_budget_splits_from_eviction_cap :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 4, 1, 8)) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 1
+
+	// With free slabs available, cold fills use `fill_cap` (4) rather than the
+	// steady-state eviction `promotion_cap` (1), and do not consume eviction budget.
+	for expert in 0 ..< 4 {
+		testing.expect_value(
+			t,
+			residency_record_decode(&manager, 0, expert, 1, 1, 3, nil, 4),
+			Residency_Access.Promoted,
+		)
+	}
+	testing.expect_value(t, manager.used_slabs, 4)
+	testing.expect_value(t, manager.fills_this_step, 4)
+	testing.expect_value(t, manager.promotions_this_step, 0)
+	testing.expect_value(t, manager.evictions, u64(0))
+
+	// Once slabs are full, replacements obey `promotion_cap` (1) and hysteresis.
+	for _ in 0 ..< 5 {
+		_ = residency_record_decode(&manager, 0, 4, 2, 0, 3, nil, 4)
+		_ = residency_record_decode(&manager, 0, 5, 2, 0, 3, nil, 4)
+	}
+	testing.expect_value(t, residency_record_decode(&manager, 0, 4, 3, 1, 3, nil, 4), Residency_Access.Promoted)
+	testing.expect_value(t, manager.promotions_this_step, 1)
+	testing.expect_value(t, manager.evictions, u64(1))
+	testing.expect_value(t, residency_record_decode(&manager, 0, 5, 3, 1, 3, nil, 4), Residency_Access.Miss)
+
+	// Async fill cap scales with transfer ring slots and honors freeze_promotions.
+	executor := Qwen4_Vk_Hybrid_Executor{
+		decode_max_promotions_per_token = 1,
+		promotion_ring = {timeline = 1},
+	}
+	testing.expect_value(t, qwen4_vk_hybrid_async_fill_cap(&executor, 1), min(QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS, vk.TRANSFER_RING_SLOTS))
+	executor.freeze_promotions = true
+	testing.expect_value(t, qwen4_vk_hybrid_async_fill_cap(&executor, 1), 0)
+}
+
+@(test)
 test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {

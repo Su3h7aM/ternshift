@@ -291,7 +291,6 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	mixed_ffn:    vk.Buffer,
 	head_vec:     vk.Buffer,
 	query:        vk.Buffer,
-	attn_gate:    vk.Buffer,
 	key:          vk.Buffer,
 	value:        vk.Buffer,
 	index_query:  vk.Buffer,
@@ -350,6 +349,7 @@ Qwen4_Mtp_Vk_State :: struct {
 	pipes:              Qwen4_Mtp_Vk_Pipelines,
 	bufs:               Qwen4_Mtp_Vk_Buffers,
 	owned:              [dynamic]vk.Buffer,
+	submit:             vk.Command_Resources,
 	arena:              vk.Descriptor_Arena,
 	sets:               [dynamic]Qwen4_Mtp_Vk_Set,
 	moe:                Qwen4_Moe_Cpu_Scratch,
@@ -565,6 +565,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 	}
 	if state.ctx.device != nil {
 		qwen4_mtp_gpu_save_heat(state)
+		_ = vk.destroy_command_resources(&state.ctx, &state.submit)
 		vk.descriptor_arena_destroy(&state.ctx, &state.arena)
 		for &buffer in state.owned {
 			vk.destroy_buffer(&state.ctx, &buffer)
@@ -782,7 +783,7 @@ qwen4_mtp_vk_run_step :: proc(
 	gpu := &state.gpu
 	gpu_moe := gpu.active > 0
 
-	cmd, cmd_err := vk.cmd_begin(&state.ctx)
+	cmd, cmd_err := vk.cmd_begin_reuse(&state.ctx, &state.submit)
 	if cmd_err != .None {
 		return {}, qwen4_mtp_vk_fail(state, cmd_err)
 	}
@@ -795,7 +796,7 @@ qwen4_mtp_vk_run_step :: proc(
 			base := (i+1)*slot_stride
 			copy(raw[base:][:hidden], catchup_h[i*hidden:][:hidden])
 			if !mtp_stage_embedding(raw[base+hidden:][:width], token_embd, catchup_tokens[i]) {
-				vk.cmd_cancel(&cmd)
+				vk.cmd_abandon_reuse(&cmd)
 				return {}, .Invalid_Argument
 			}
 		}
@@ -840,32 +841,17 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 
 	head_dim := dims.head_dim
-	row_bytes := u64(tensor_view_row_bytes(block.attn_q))
-	for head in 0 ..< dims.n_heads {
-		q_row := u64(head*2*head_dim)
-		mtp_gemv(
-			state,
-			&cmd,
-			block.attn_q.dtype,
-			mtp_part(b.attn_q, q_row*row_bytes, u64(head_dim)*row_bytes),
-			mtp_whole(b.mixed_attn),
-			mtp_whole(b.query),
-			head_dim,
-			width,
-			head*head_dim,
-		)
-		mtp_gemv(
-			state,
-			&cmd,
-			block.attn_q.dtype,
-			mtp_part(b.attn_q, (q_row+u64(head_dim))*row_bytes, u64(head_dim)*row_bytes),
-			mtp_whole(b.mixed_attn),
-			mtp_whole(b.attn_gate),
-			head_dim,
-			width,
-			head*head_dim,
-		)
-	}
+	mtp_gemv(
+		state,
+		&cmd,
+		block.attn_q.dtype,
+		mtp_whole(b.attn_q),
+		mtp_whole(b.mixed_attn),
+		mtp_whole(b.query),
+		2*dims.n_heads*head_dim,
+		width,
+		0,
+	)
 	mtp_gemv(state, &cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
 	mtp_gemv(state, &cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
 	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
@@ -913,7 +899,7 @@ qwen4_mtp_vk_run_step :: proc(
 		if routed_err := qwen4_mtp_vk_host_experts(state, pool); routed_err != .None {
 			return {}, routed_err
 		}
-		cmd, cmd_err = vk.cmd_begin(&state.ctx)
+		cmd, cmd_err = vk.cmd_begin_reuse(&state.ctx, &state.submit)
 		if cmd_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, cmd_err)
 		}
@@ -1682,8 +1668,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		{&b.gate_head, d.hidden},
 		{&b.mixed_attn, d.width},
 		{&b.head_vec, d.width},
-		{&b.query, d.n_heads * d.head_dim},
-		{&b.attn_gate, d.n_heads * d.head_dim},
+		{&b.query, 2 * d.n_heads * d.head_dim},
 		{&b.key, d.kv_dim},
 		{&b.value, d.kv_dim},
 		{&b.index_query, d.idx_heads * d.idx_dim},
@@ -1784,16 +1769,19 @@ mtp_barrier :: proc(cmd: ^vk.Command) {
 	vk.cmd_barrier_compute(cmd)
 }
 
-// mtp_submit ends the command buffer, submits it and blocks on its fence,
-// charging the elapsed time to `bucket` and counting the fence.
+// mtp_submit ends the reusable command buffer, submits it and blocks on its
+// reused fence, charging the elapsed time to `bucket` and counting the fence.
 @(private)
 mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, bucket: ^u64) -> Qwen4_Mtp_Vk_Error {
 	if state.err != .None {
-		vk.cmd_cancel(cmd)
+		vk.cmd_abandon_reuse(cmd)
 		return state.err
 	}
 	start := time.tick_now()
-	err := vk.cmd_end_and_submit(cmd)
+	err := vk.cmd_end_and_submit_reuse(&state.ctx, cmd, &state.submit)
+	if err == .None {
+		err = vk.cmd_wait_reuse(&state.ctx, &state.submit)
+	}
 	bucket^ += mtp_elapsed(start)
 	state.profile.fences += 1
 	if err != .None {
@@ -1929,12 +1917,27 @@ mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mt
 }
 
 @(private)
+mtp_gemv_supports_fused_silu :: proc(kernel: tensor.DType, silu_rows: int) -> bool {
+	if silu_rows <= 0 {
+		return false
+	}
+	#partial switch kernel {
+	case .F32:
+		return silu_rows <= int(max(u32))
+	case .BF16, .Q8_0:
+		return silu_rows <= 0xFFFFFF
+	}
+	return false
+}
+
+@(private)
 mtp_gemv :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	cmd: ^vk.Command,
 	kernel: tensor.DType,
 	weight, activation, output: Qwen4_Mtp_Vk_Bind,
 	n, k, output_offset: int,
+	silu_rows := 0,
 ) {
 	if state.err != .None {
 		return
@@ -1969,6 +1972,17 @@ mtp_gemv :: proc(
 	if !ok {
 		state.err = .Invalid_Argument
 		return
+	}
+	if silu_rows > 0 {
+		if !mtp_gemv_supports_fused_silu(kernel, silu_rows) {
+			state.err = .Unsupported_Weights
+			return
+		}
+		if kernel == .F32 {
+			params.lanes_per_row_log2 = u32(silu_rows)
+		} else {
+			params.lanes_per_row_log2 |= u32(silu_rows) << 8
+		}
 	}
 	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.ctx.caps.max_compute_workgroup_count)
 	if plan_err != .None {
@@ -2118,7 +2132,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 				return .Invalid_Argument
 			}
 		}
-		cmd, cmd_err := vk.cmd_begin(&state.ctx)
+		cmd, cmd_err := vk.cmd_begin_reuse(&state.ctx, &state.submit)
 		if cmd_err != .None {
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
@@ -2131,11 +2145,14 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 			)
 		}
 		if state.err != .None {
-			vk.cmd_cancel(&cmd)
+			vk.cmd_abandon_reuse(&cmd)
 			return state.err
 		}
-		if submit_err := vk.cmd_end_and_submit(&cmd); submit_err != .None {
+		if submit_err := vk.cmd_end_and_submit_reuse(&state.ctx, &cmd, &state.submit); submit_err != .None {
 			return qwen4_mtp_vk_fail(state, submit_err)
+		}
+		if wait_err := vk.cmd_wait_reuse(&state.ctx, &state.submit); wait_err != .None {
+			return qwen4_mtp_vk_fail(state, wait_err)
 		}
 	}
 	state.pos = start_pos + len(next_tokens)
@@ -2173,7 +2190,7 @@ qwen4_mtp_vk_append_kv_host :: proc(
 				return .Invalid_Argument
 			}
 		}
-		cmd, cmd_err := vk.cmd_begin(&state.ctx)
+		cmd, cmd_err := vk.cmd_begin_reuse(&state.ctx, &state.submit)
 		if cmd_err != .None {
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
@@ -2187,11 +2204,14 @@ qwen4_mtp_vk_append_kv_host :: proc(
 			)
 		}
 		if state.err != .None {
-			vk.cmd_cancel(&cmd)
+			vk.cmd_abandon_reuse(&cmd)
 			return state.err
 		}
-		if submit_err := vk.cmd_end_and_submit(&cmd); submit_err != .None {
+		if submit_err := vk.cmd_end_and_submit_reuse(&state.ctx, &cmd, &state.submit); submit_err != .None {
 			return qwen4_mtp_vk_fail(state, submit_err)
+		}
+		if wait_err := vk.cmd_wait_reuse(&state.ctx, &state.submit); wait_err != .None {
+			return qwen4_mtp_vk_fail(state, wait_err)
 		}
 	}
 	state.pos = start_pos + len(next_tokens)
@@ -2233,7 +2253,7 @@ mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qw
 	}
 	b := &state.bufs
 	params := base^
-	params.operation = operation
+	params.operation = operation | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
 	binds := [16]Qwen4_Mtp_Vk_Bind{
 		mtp_whole(b.query),
 		mtp_whole(b.key),
@@ -2250,7 +2270,7 @@ mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qw
 		mtp_whole(b.pool_scores),
 		mtp_whole(b.token_list),
 		mtp_whole(b.attn_context),
-		mtp_whole(b.attn_gate),
+		mtp_whole(b.dummy),
 	}
 	mtp_dispatch(state, cmd, &state.pipes.qsa, binds[:], &params, size_of(params), groups_x, groups_y)
 }
@@ -2271,11 +2291,16 @@ mtp_hc_premix :: proc(
 	d := state.dims
 	mtp_hc_norm(state, cmd, state.bufs.res, norm, normed)
 	mtp_barrier(cmd)
-	mtp_gemv(state, cmd, dtypes[0], mtp_whole(down_w), mtp_whole(state.bufs.normed_down), mtp_whole(raw), down_rows, d.hidden, 0)
+	fused_silu := mtp_gemv_supports_fused_silu(dtypes[0], d.low_rank)
+	mtp_gemv(state, cmd, dtypes[0], mtp_whole(down_w), mtp_whole(state.bufs.normed_down), mtp_whole(raw), down_rows, d.hidden, 0, d.low_rank if fused_silu else 0)
 	mtp_barrier(cmd)
-	mtp_swiglu(state, cmd, mtp_part(raw, 0, u64(d.low_rank*size_of(f32))), mtp_whole(state.bufs.ones), mtp_whole(proj), d.low_rank)
-	mtp_barrier(cmd)
-	mtp_gemv(state, cmd, dtypes[1], mtp_whole(up_w), mtp_whole(proj), mtp_whole(gate), d.hidden, d.low_rank, 0)
+	up_input := mtp_part(raw, 0, u64(d.low_rank*size_of(f32)))
+	if !fused_silu {
+		mtp_swiglu(state, cmd, up_input, mtp_whole(state.bufs.ones), mtp_whole(proj), d.low_rank)
+		mtp_barrier(cmd)
+		up_input = mtp_whole(proj)
+	}
+	mtp_gemv(state, cmd, dtypes[1], mtp_whole(up_w), up_input, mtp_whole(gate), d.hidden, d.low_rank, 0)
 	mtp_barrier(cmd)
 	mtp_hc_mix_gpu(state, cmd, gate, normed, mixed)
 	mtp_barrier(cmd)

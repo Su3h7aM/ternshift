@@ -1225,6 +1225,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		if executor.batch != nil {
 			executor.batch.submit.in_flight = false
+			executor.batch.split_submit.in_flight = false
 			executor.batch.verify_experts.in_flight = false
 		}
 		for &slot in executor.decode_submits {
@@ -1396,9 +1397,11 @@ qwen4_vk_hybrid_route_plan :: proc(
 	upload_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	decode_cap := executor.decode_max_promotions_per_token
+	decode_fill_cap := -1
 	async_promotions := executor.residency_phase == .Decode && executor.promotion_ring.timeline != 0
 	if async_promotions {
 		decode_cap = qwen4_vk_hybrid_async_promotion_cap(executor, step)
+		decode_fill_cap = qwen4_vk_hybrid_async_fill_cap(executor, step)
 	} else if executor.freeze_promotions {
 		decode_cap = 0
 	}
@@ -1412,6 +1415,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 		decode_cap,
 		executor.promote_hysteresis_margin,
 		executor.residency_phase,
+		decode_fill_cap,
 	)
 	if !plan_ok {
 		return 0, 0, .Unsupported_Weights
@@ -2250,6 +2254,7 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	max_promotions := -1,
 	hysteresis_margin: u32 = 0,
 	phase: Qwen4_Residency_Phase = .Decode,
+	max_fills := -1,
 ) -> (gpu_count: int, ok: bool) {
 	if manager == nil || len(accesses) < len(experts) || len(slab_indices) < len(experts) {
 		return 0, false
@@ -2261,7 +2266,7 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	if phase == .Decode {
 		for expert, index in experts {
 			accesses[index] = residency_record_decode(
-				manager, layer, int(expert), step, effective_cap, hysteresis_margin, experts,
+				manager, layer, int(expert), step, effective_cap, hysteresis_margin, experts, max_fills,
 			)
 		}
 	} else {
@@ -5281,6 +5286,27 @@ qwen4_vk_hybrid_async_promotion_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 	                  attempted+vk.transfer_ring_available(&executor.promotion_ring)))
 }
 
+// qwen4_vk_hybrid_async_fill_cap returns the per-token cold-fill budget for
+// free slabs (no eviction). When an async SDMA transfer ring is active, cold
+// fills can saturate up to the available ring slots without being throttled by
+// the steady-state eviction cap; without a ring, falls back to the replacement
+// cap so synchronous uploads never stall the critical path.
+@(private)
+qwen4_vk_hybrid_async_fill_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, step: u64) -> int {
+	if executor.freeze_promotions || executor.decode_max_promotions_per_token <= 0 {
+		return 0
+	}
+	if executor.promotion_ring.timeline == 0 {
+		return qwen4_vk_hybrid_async_promotion_cap(executor, step)
+	}
+	manager := &executor.residency
+	attempted_fills := manager.step == step ? manager.fills_this_step : 0
+	attempted_replacements := manager.step == step ? manager.promotions_this_step : 0
+	available := vk.transfer_ring_available(&executor.promotion_ring)
+	ring_remaining := max(0, available - attempted_replacements)
+	return max(0, min(QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS, attempted_fills+ring_remaining))
+}
+
 @(private)
 qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> Qwen4_Vk_Hybrid_Error {
 	occupant := executor.residency.slabs[slab]
@@ -6003,19 +6029,23 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	norm := QWEN4_VK_HC_INJECT_NORM if inject else QWEN4_VK_HC_DUAL_NORM
 	qwen4_vk_hybrid_dispatch_hc(executor, command, sets.norm, norm, u32(low_rank), u32(streams))
 	vk.cmd_barrier_compute(command)
-	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, down_kernel, down_set, down_rows, hidden, 0); err != .None {
+	fused_silu := qwen4_vk_hybrid_gemv_supports_fused_silu(down_kernel, low_rank)
+	if err := qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, down_kernel, down_set, down_rows, hidden, 0,
+		low_rank if fused_silu else 0,
+	); err != .None {
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	{
+	if !fused_silu {
 		pipeline := &executor.pipelines.swiglu
 		params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(low_rank)}
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, executor.hc_silu_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 		vk.cmd_dispatch(command, u32((low_rank+63)/64), read_bytes = u64(2*low_rank)*size_of(f32))
+		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_barrier_compute(command)
 	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, up_kernel, up_set, hidden, low_rank, 0); err != .None {
 		return err
 	}
@@ -6461,6 +6491,20 @@ qwen4_vk_hybrid_stamp_elapsed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, begin
 }
 
 @(private)
+qwen4_vk_hybrid_gemv_supports_fused_silu :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, silu_rows: int) -> bool {
+	if silu_rows <= 0 {
+		return false
+	}
+	#partial switch kernel {
+	case .F32:
+		return silu_rows <= int(max(u32))
+	case .BF16, .Q8_0:
+		return silu_rows <= 0xFFFFFF
+	}
+	return false
+}
+
+@(private)
 qwen4_vk_hybrid_dispatch_gemv :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
@@ -6468,8 +6512,9 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 	set: vulkan.DescriptorSet,
 	n, k: int,
 	output_offset: int,
+	silu_rows := 0,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if n <= 0 || k <= 0 || output_offset < 0 || n > int(max(u32)) || k > int(max(u32)) ||
+	if n <= 0 || k <= 0 || output_offset < 0 || silu_rows < 0 || n > int(max(u32)) || k > int(max(u32)) ||
 		output_offset > int(max(u32)) || set == 0 {
 		return .Invalid_Argument
 	}
@@ -6477,6 +6522,16 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count)
 	if !plan_ok {
 		return .Unsupported_Weights
+	}
+	if silu_rows > 0 {
+		if !qwen4_vk_hybrid_gemv_supports_fused_silu(kernel, silu_rows) {
+			return .Unsupported_Weights
+		}
+		if kernel == .F32 {
+			params.lanes_per_row_log2 = u32(silu_rows)
+		} else {
+			params.lanes_per_row_log2 |= u32(silu_rows) << 8
+		}
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
