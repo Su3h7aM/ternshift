@@ -217,6 +217,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 	}
 	slots.route_cached = false
 	slots.route.layer = layer
+	slots.route.phase = .Route
 	command, err := vk.cmd_begin_reuse(&executor.ctx, &slots.route)
 	if err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)

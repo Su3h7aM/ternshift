@@ -625,6 +625,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 qwen4_mtp_vk_reset :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	if state != nil {
 		state.pos = 0
+		state.kv_prefill_budget = {}
 	}
 }
 
@@ -2115,7 +2116,8 @@ mtp_prefill_rows :: proc(state: ^Qwen4_Mtp_Vk_State, remaining: int, row_work: u
 	budget := &state.kv_prefill_budget
 	policy := vk.submit_policy(state.ctx.low_priority)
 	if budget.class_max == 0 || budget.policy != policy {
-		budget^ = vk.submit_budget_init(policy, row_work, row_work * QWEN4_MTP_KV_BATCH_MAX)
+		seed := state.ctx.low_priority ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
+		budget^ = vk.submit_budget_init(policy, seed, row_work * QWEN4_MTP_KV_BATCH_MAX)
 	}
 	return vk.submit_budget_rows(budget^, min(remaining, QWEN4_MTP_KV_BATCH_MAX), 0, row_work)
 }
@@ -2133,7 +2135,7 @@ mtp_prefill_submit :: proc(
 	if err := vk.cmd_wait_reuse(&state.ctx, &state.submit); err != .None {
 		return qwen4_mtp_vk_fail(state, err)
 	}
-	vk.submit_budget_observe(&state.kv_prefill_budget, row_work, rows, state.kv_prefill_timing.max_ns)
+	vk.submit_budget_observe(&state.kv_prefill_budget, row_work, rows, state.kv_prefill_timing.duration)
 	return .None
 }
 
@@ -2174,7 +2176,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 		if cmd_err != .None {
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
-		state.kv_prefill_timing.max_ns = 0
+		state.kv_prefill_timing.duration = {}
 		for i in 0 ..< chunk {
 			qwen4_mtp_vk_record_kv_one(
 				state, &cmd, start_pos+offset+i,
@@ -2232,7 +2234,7 @@ qwen4_mtp_vk_append_kv_host :: proc(
 		if cmd_err != .None {
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
-		state.kv_prefill_timing.max_ns = 0
+		state.kv_prefill_timing.duration = {}
 		for i in 0 ..< chunk {
 			base := u32(i*slot_stride)
 			qwen4_mtp_vk_record_kv_one(

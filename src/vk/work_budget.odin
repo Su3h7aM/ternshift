@@ -1,10 +1,14 @@
 package vk
 
+import "core:math/bits"
+
 BALANCED_PREFILL_WORK :: u64(1) << 29
 PERFORMANCE_PREFILL_WORK :: u64(1) << 31
 
 Submit_Policy :: struct {
-	target_ns, ceiling_ns, watchdog_ns: u64,
+	target_ns: u64,
+	ceiling_ns: u64, // Threshold for metrics and alerts.
+	watchdog_ns: u64,
 }
 
 submit_policy :: proc(balanced: bool) -> Submit_Policy {
@@ -19,31 +23,45 @@ Submit_Budget :: struct {
 	work, class_max: u64,
 }
 
-submit_budget_init :: proc(policy: Submit_Policy, work_per_row, class_max: u64) -> Submit_Budget {
+submit_budget_init :: proc(policy: Submit_Policy, seed_work, class_max: u64) -> Submit_Budget {
 	limit := max(class_max, 1)
-	return {policy, clamp(work_per_row, 1, limit), limit}
+	return {policy, clamp(seed_work, 1, limit), limit}
 }
 
 submit_budget_rows :: proc(budget: Submit_Budget, requested, grid_rows: int, work_per_row: u64) -> int {
 	row_limit := grid_rows > 0 ? min(requested, grid_rows) : requested
-	if row_limit <= 0 {
-		return 0
+	if row_limit <= 1 {
+		return max(row_limit, 0)
 	}
-	return int(clamp(budget.work / max(work_per_row, 1), 1, u64(row_limit)))
+	affordable := max(2, budget.work / max(work_per_row, 1))
+	if affordable >= u64(row_limit) {
+		return row_limit
+	}
+	return int(u64(1) << (63 - bits.count_leading_zeros(affordable)))
 }
 
-submit_budget_observe :: proc(budget: ^Submit_Budget, work_per_row: u64, rows: int, duration_ns: u64) {
-	if duration_ns == 0 || rows <= 0 {
+Submission_Duration :: struct {
+	gpu_ns, submissions: u64,
+}
+
+// Chunk work is estimated from the sum of GPU timestamps against one target
+// per timed submission. The growth dead band keeps timings near target from
+// pushing the next chunk back up a rung immediately after a reduction.
+submit_budget_observe :: proc(budget: ^Submit_Budget, work_per_row: u64, rows: int, timing: Submission_Duration) {
+	if timing.gpu_ns == 0 || timing.submissions == 0 || rows <= 0 {
 		return
 	}
-	work := max(work_per_row, 1)
-	used_work := min(u128(work) * u128(rows), u128(max(u64)))
-	estimated := used_work * u128(budget.policy.target_ns) / u128(duration_ns)
-	if duration_ns > budget.policy.target_ns {
-		reduced := min(used_work, u128(budget.work)) * u128(budget.policy.target_ns) / u128(duration_ns)
-		budget.work = u64(max(reduced, u128(min(work, budget.work))))
+	used_work := min(u128(max(work_per_row, 1)) * u128(rows), u128(max(u64)))
+	target := min(u128(budget.policy.target_ns) * u128(timing.submissions), u128(max(u64)))
+	duration := u128(timing.gpu_ns)
+	if duration > target {
+		reduced := min(used_work, u128(budget.work)) * target / duration
+		budget.work = u64(max(reduced, 1))
 		return
 	}
-	growth_limit := u128(budget.work) * 5 / 4
-	budget.work = u64(clamp(estimated, u128(budget.work), min(growth_limit, u128(budget.class_max))))
+	if duration <= target * 3 / 4 {
+		estimated := used_work * target / duration
+		growth_limit := u128(budget.work) + u128(max(1, budget.work / 4))
+		budget.work = u64(clamp(estimated, u128(budget.work), min(growth_limit, u128(budget.class_max))))
+	}
 }

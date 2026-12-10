@@ -3060,6 +3060,7 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	}
 	ex.recorded_slot = -1
 	ex.recorded_pos = 0
+	ex.prefill_budgets = {}
 	if ex.state_bytes == 0 {
 		return .None
 	}
@@ -3103,15 +3104,14 @@ lfm3_vk_prefill_work :: proc(cfg: ^LFM3_Config, visible: int, score_rows: bool) 
 lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
 	balanced := ex.ctx.low_priority
 	request := min(requested, balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS)
-	budget := &ex.prefill_budgets[int(score_rows)]
 	policy := vk.submit_policy(balanced)
-	if budget.class_max == 0 || budget.policy != policy {
-		work := lfm3_vk_prefill_work(&ex.cfg, pos + 1, score_rows)
+	if ex.prefill_budgets[0].policy != policy {
+		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
 		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK
-		budget^ = vk.submit_budget_init(policy, work, class_max)
+		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
 	}
 	work := lfm3_vk_prefill_work(&ex.cfg, pos + request, score_rows)
-	return vk.submit_budget_rows(budget^, request, int(ex.ctx.caps.max_compute_workgroup_count[1]), work)
+	return vk.submit_budget_rows(ex.prefill_budgets[int(score_rows)], request, int(ex.ctx.caps.max_compute_workgroup_count[1]), work)
 }
 
 @(private)
@@ -3172,7 +3172,7 @@ lfm3_vk_run_step :: proc(
 	sample: ^vk.Submission_Sample
 	if prefill {
 		sample = &ex.prefill_timing
-		sample.max_ns = 0
+		sample.duration = {}
 	}
 	if ex.ctx.low_priority && prefill {
 		ex.recorded_slot = -1
@@ -3276,7 +3276,7 @@ lfm3_vk_forward_batch :: proc(
 		if prefill {
 			vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
 			work := lfm3_vk_prefill_work(&ex.cfg, pos + offset, false)
-			vk.submit_budget_observe(&ex.prefill_budgets[0], work, count, ex.prefill_timing.max_ns)
+			vk.submit_budget_observe(&ex.prefill_budgets[0], work, count, ex.prefill_timing.duration)
 		}
 	}
 	if !compute_last_logits {
@@ -3328,7 +3328,7 @@ lfm3_vk_forward_batch_logits :: proc(
 		lfm3_vk_run_step(ex, count, pos + offset, false, false, count, prefill = true) or_return
 		vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
 		work := lfm3_vk_prefill_work(&ex.cfg, pos + offset + count, true)
-		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing.max_ns)
+		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing.duration)
 		mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))
 		offset += count
 	}

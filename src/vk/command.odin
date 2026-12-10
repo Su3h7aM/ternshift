@@ -1,7 +1,6 @@
 package vk
 
 import "core:fmt"
-import "core:time"
 import "vendor:vulkan"
 
 // A primary command buffer being recorded. One Command is one submission: begin
@@ -530,12 +529,12 @@ wait_timeline_semaphore :: proc(
 		pSemaphores = &wait_semaphore,
 		pValues = &wait_value,
 	}
-	timeout := submit_policy(ctx.low_priority).watchdog_ns
+	timeout := submit_policy(submission_owner(ctx).low_priority).watchdog_ns
 	result := vulkan.WaitSemaphores(ctx.device, &info, timeout)
 	return submission_wait_result(ctx, result, label, layer)
 }
 
-// Waits up to SUBMIT_TIMEOUT_NS for the set's last submission. On timeout or a
+// Waits up to the policy watchdog for the set's last submission. On timeout or a
 // failed wait the caller retains the slot and all resources it references.
 cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> Vk_Error {
 	if ctx == nil || resources == nil || !resources.in_flight {
@@ -572,10 +571,10 @@ Timestamp_Queries :: struct {
 	valid: bool,
 }
 
-// Measures the longest completed submission through a reusable command slot.
+// Accumulates completed GPU timestamp samples through a reusable command slot.
 Submission_Sample :: struct {
 	queries: Timestamp_Queries,
-	max_ns: u64,
+	duration: Submission_Duration,
 }
 
 cmd_begin_submission_sample :: proc(command: ^Command, sample: ^Submission_Sample) {
@@ -592,20 +591,22 @@ cmd_end_submission_sample :: proc(command: ^Command, sample: ^Submission_Sample)
 }
 
 @(private)
-collect_submission_sample :: proc(ctx: ^Compute_Context, sample: ^Submission_Sample, host_ns: u64) {
-	duration_ns := host_ns
-	if sample.queries.valid {
-		ticks: [2]u64
-		result := vulkan.GetQueryPoolResults(
-			ctx.device, sample.queries.pool, 0, 2, size_of(ticks), &ticks[0], size_of(u64), {._64},
-		)
-		if result == .SUCCESS {
-			duration := timestamp_delta(ticks[0], ticks[1], ctx.compute_timestamp_bits)
-			duration_ns = ticks_to_ns(ctx, duration)
-			submission_owner(ctx).last_submission_ns = duration_ns
-		}
+collect_submission_sample :: proc(ctx: ^Compute_Context, sample: ^Submission_Sample) {
+	if !sample.queries.valid {
+		return
 	}
-	sample.max_ns = max(sample.max_ns, duration_ns)
+	ticks: [2]u64
+	result := vulkan.GetQueryPoolResults(
+		ctx.device, sample.queries.pool, 0, 2, size_of(ticks), &ticks[0], size_of(u64), {._64},
+	)
+	if result != .SUCCESS {
+		return
+	}
+	duration := timestamp_delta(ticks[0], ticks[1], ctx.compute_timestamp_bits)
+	duration_ns := ticks_to_ns(ctx, duration)
+	sample.duration.gpu_ns += duration_ns
+	sample.duration.submissions += 1
+	submission_owner(ctx).last_submission_ns = duration_ns
 }
 
 // Creates a timestamp query pool when the selected queue supports timestamps.
@@ -776,8 +777,8 @@ submission_wait_result :: proc(
 		fmt.eprintfln("Vulkan %s wait failed (%v), last GPU submission %.3f ms",
 			label, result, f64(owner.last_submission_ns)/1e6)
 	}
-	if err == .Submit_Timed_Out && ctx.on_submit_timeout != nil {
-		ctx.on_submit_timeout(SUBMIT_TIMEOUT_NS)
+	if err == .Submit_Timed_Out && owner.on_submit_timeout != nil {
+		owner.on_submit_timeout(submit_policy(owner.low_priority).watchdog_ns)
 	}
 	return err
 }
@@ -789,10 +790,9 @@ wait_for_submission :: proc(
 	layer: Maybe(int) = nil,
 	sample: ^Submission_Sample = nil,
 ) -> Vk_Error {
-	start := sample != nil ? time.tick_now() : time.Tick{}
 	err := wait_submission_fences(ctx, 1, fence, label, layer)
 	if err == .None && sample != nil {
-		collect_submission_sample(ctx, sample, u64(time.tick_since(start)))
+		collect_submission_sample(ctx, sample)
 	}
 	return err
 }
@@ -808,7 +808,7 @@ wait_submission_fences :: proc(
 	if err := submission_status(ctx); err != .None {
 		return err
 	}
-	timeout := submit_policy(ctx.low_priority).watchdog_ns
+	timeout := submit_policy(submission_owner(ctx).low_priority).watchdog_ns
 	result := wait_fences(ctx, count, fences, timeout)
 	return submission_wait_result(ctx, result, label, layer)
 }

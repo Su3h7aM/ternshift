@@ -438,10 +438,41 @@ queued_work_waits_for_both_fences_under_one_deadline :: proc(t: ^testing.T) {
 	}
 	ctx := Compute_Context{has_dedicated_transfer = true}
 	testing.expect_value(t, wait_queued_work(&ctx, "test drain", true), Vk_Error.None)
+
+	vulkan.WaitForFences = proc "system" (
+		_: vulkan.Device, count: u32, _: [^]vulkan.Fence, wait_all: b32, timeout: u64,
+	) -> vulkan.Result {
+		return count == 2 && wait_all && timeout == 1_000_000_000 ? .TIMEOUT : .ERROR_UNKNOWN
+	}
+	ctx.device = cast(vulkan.Device)&ctx
+	ctx.queue = cast(vulkan.Queue)&ctx
+	testing.expect_value(t, vk_destroy(&ctx), Vk_Error.Submit_Timed_Out)
+	testing.expect(t, ctx.device != nil)
+	testing.expect_value(t, submission_status(&ctx), Vk_Error.Submit_Timed_Out)
 }
 
 @(test)
-submission_sample_reads_ready_queries_or_uses_host_time :: proc(t: ^testing.T) {
+transfer_retirement_poll_failure_stops_owner_and_borrower :: proc(t: ^testing.T) {
+	get_counter := vulkan.GetSemaphoreCounterValue
+	defer vulkan.GetSemaphoreCounterValue = get_counter
+	vulkan.GetSemaphoreCounterValue = proc "system" (_: vulkan.Device, _: vulkan.Semaphore, _: ^u64) -> vulkan.Result {
+		return .ERROR_OUT_OF_HOST_MEMORY
+	}
+	owner: Compute_Context
+	borrowed := Compute_Context{submission_owner = &owner}
+	ring := Transfer_Ring{timeline = 1, submitted = 1}
+	_, err := transfer_ring_poll(&borrowed, &ring)
+	testing.expect_value(t, err, Vk_Error.Submit_Failed)
+	testing.expect_value(t, submission_status(&owner), Vk_Error.Submit_Failed)
+	testing.expect_value(t, transfer_ring_destroy(&borrowed, &ring), Vk_Error.Submit_Failed)
+	testing.expect_value(t, ring.timeline, vulkan.Semaphore(1))
+	stream := Transfer_Stream{transfer_timeline = 2}
+	testing.expect_value(t, transfer_stream_destroy(&borrowed, &stream), Vk_Error.Submit_Failed)
+	testing.expect_value(t, stream.transfer_timeline, vulkan.Semaphore(2))
+}
+
+@(test)
+submission_sample_accumulates_only_gpu_timestamps :: proc(t: ^testing.T) {
 	query_results := vulkan.GetQueryPoolResults
 	defer vulkan.GetQueryPoolResults = query_results
 	vulkan.GetQueryPoolResults = proc "system" (
@@ -458,13 +489,14 @@ submission_sample_reads_ready_queries_or_uses_host_time :: proc(t: ^testing.T) {
 	}
 	ctx := Compute_Context{compute_timestamp_bits = 8, timestamp_period_ns = 2}
 	sample := Submission_Sample{queries = {valid = true}}
-	collect_submission_sample(&ctx, &sample, 100)
-	testing.expect_value(t, sample.max_ns, 16)
+	collect_submission_sample(&ctx, &sample)
+	collect_submission_sample(&ctx, &sample)
+	testing.expect_value(t, sample.duration, Submission_Duration{32, 2})
 	testing.expect_value(t, ctx.last_submission_ns, 16)
 	sample.queries.valid = false
 	vulkan.GetQueryPoolResults = nil
-	collect_submission_sample(&ctx, &sample, 100)
-	testing.expect_value(t, sample.max_ns, 100)
+	collect_submission_sample(&ctx, &sample)
+	testing.expect_value(t, sample.duration, Submission_Duration{32, 2})
 	testing.expect_value(t, ctx.last_submission_ns, 16)
 }
 

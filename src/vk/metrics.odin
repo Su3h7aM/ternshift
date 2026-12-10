@@ -17,6 +17,7 @@ Submission_Phase :: enum {
 	Split,
 	MTP,
 	Promotion,
+	Route,
 }
 
 @(private)
@@ -27,6 +28,7 @@ submission_phase_labels := [Submission_Phase]string{
 	.Split = "split",
 	.MTP = "MTP",
 	.Promotion = "promotion",
+	.Route = "route",
 }
 
 submission_phase_label :: proc(phase: Submission_Phase) -> string {
@@ -210,7 +212,7 @@ metrics_submission_record :: proc(ctx: ^Compute_Context, phase: Submission_Phase
 	histogram.samples += 1
 	histogram.host_samples += u64(host)
 	histogram.max_ns = max(histogram.max_ns, ns)
-	histogram.over_ceiling += u64(ns > submit_policy(ctx.low_priority).ceiling_ns)
+	histogram.over_ceiling += u64(ns > submit_policy(submission_owner(ctx).low_priority).ceiling_ns)
 }
 
 metrics_stop_step :: proc(ctx: ^Compute_Context) -> Step_Metrics {

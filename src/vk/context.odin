@@ -221,16 +221,12 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		return .None
 	}
 	if ctx.device != nil {
-		if ctx.wait_error != .None {
-			return ctx.wait_error
+		if submission_wait_failed(ctx) {
+			return submission_owner(ctx).wait_error
 		}
-		if !ctx.device_lost {
-			result := vulkan.DeviceWaitIdle(ctx.device)
-			ctx.last_result = result
-			if result != .SUCCESS {
-				if err := submission_error(ctx, result); err != .Device_Lost {
-					return err
-				}
+		if ctx.queue != nil && !ctx.device_lost {
+			if err := wait_queued_work(ctx, "device drain", include_transfer = true); err != .None && err != .Device_Lost {
+				return err
 			}
 		}
 		if ctx.descriptor_pool != 0 {

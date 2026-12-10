@@ -5725,6 +5725,9 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	qwen4_vk_hybrid_wait_pending(executor) or_return
 	if force_sync || (bind.bound && bind.state != state) {
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
+		if executor.batch != nil {
+			executor.batch.prefill_budgets = {}
+		}
 	}
 	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {
 		if force_sync {

@@ -4,33 +4,46 @@ import "core:testing"
 import "vendor:vulkan"
 
 @(test)
-test_submit_budget :: proc(t: ^testing.T) {
-	balanced, performance := submit_policy(true), submit_policy(false)
-	testing.expect_value(t, balanced, Submit_Policy{16_000_000, 33_000_000, 1_000_000_000})
-	testing.expect_value(t, performance, Submit_Policy{50_000_000, 100_000_000, 1_000_000_000})
-	budget := submit_budget_init(balanced, 64, 120)
-	testing.expect_value(t, submit_budget_rows(budget, 10, 0, 64), 1)
-	submit_budget_observe(&budget, 64, 1, 4_000_000)
-	testing.expect_value(t, budget.work, 80)
-	submit_budget_observe(&budget, 64, 1, 4_000_000)
-	testing.expect_value(t, budget.work, 100)
-	submit_budget_observe(&budget, 64, 1, 4_000_000)
-	testing.expect_value(t, budget.work, 120)
-	testing.expect_value(t, submit_budget_rows(budget, 10, 3, 16), 3)
-	testing.expect_value(t, submit_budget_rows(budget, 2, 3, 16), 2)
-	testing.expect_value(t, submit_budget_rows(budget, 0, 3, 16), 0)
-	submit_budget_observe(&budget, 24, 5, 32_000_000)
-	testing.expect_value(t, budget.work, 60)
-	submit_budget_observe(&budget, 64, 1, 0)
-	testing.expect_value(t, budget.work, 60)
-	testing.expect_value(t, submit_budget_rows(budget, 10, 3, 64), 1)
-	submit_budget_observe(&budget, 48, 1, 100_000_000)
-	testing.expect_value(t, budget.work, 48)
-	submit_budget_observe(&budget, 48, 1, 4_000_000)
-	testing.expect_value(t, budget.work, 60)
-	budget = submit_budget_init(performance, max(u64), max(u64))
-	submit_budget_observe(&budget, max(u64), max(int), 1)
+test_submit_budget_matches_chunk_timing_units :: proc(t: ^testing.T) {
+	policy := submit_policy(true)
+	testing.expect_value(t, policy, Submit_Policy{16_000_000, 33_000_000, 1_000_000_000})
+	testing.expect_value(t, submit_policy(false), Submit_Policy{50_000_000, 100_000_000, 1_000_000_000})
+	budget := submit_budget_init(policy, 128, 256)
+	submit_budget_observe(&budget, 16, 8, {64_000_000, 4})
+	testing.expect_value(t, budget.work, 128)
+	submit_budget_observe(&budget, 16, 8, {128_000_000, 4})
+	testing.expect_value(t, budget.work, 64)
+	submit_budget_observe(&budget, 16, 4, {})
+	testing.expect_value(t, budget.work, 64)
+	budget = submit_budget_init(submit_policy(false), max(u64), max(u64))
+	submit_budget_observe(&budget, max(u64), max(int), {1, 1})
 	testing.expect_value(t, budget.work, max(u64))
+}
+
+@(test)
+test_submit_budget_ladder_and_hysteresis :: proc(t: ^testing.T) {
+	budget := submit_budget_init(submit_policy(true), 128, 160)
+	submit_budget_observe(&budget, 16, 8, {16_000_001, 1})
+	testing.expect_value(t, submit_budget_rows(budget, 32, 0, 16), 4)
+	for duration in ([?]u64{13_000_000, 15_999_999, 16_000_000}) {
+		submit_budget_observe(&budget, 16, 4, {duration, 1})
+		testing.expect_value(t, submit_budget_rows(budget, 32, 0, 16), 4)
+	}
+	submit_budget_observe(&budget, 16, 4, {4_000_000, 1})
+	testing.expect_value(t, budget.work, 158)
+	testing.expect_value(t, submit_budget_rows(budget, 32, 0, 16), 8)
+	testing.expect_value(t, submit_budget_rows(budget, 9, 0, 16), 9)
+	testing.expect_value(t, submit_budget_rows(budget, 32, 3, 16), 3)
+}
+
+@(test)
+test_submit_budget_avoids_single_row_when_rows_fit :: proc(t: ^testing.T) {
+	budget := submit_budget_init(submit_policy(true), 1, 256)
+	testing.expect_value(t, submit_budget_rows(budget, 0, 0, 64), 0)
+	testing.expect_value(t, submit_budget_rows(budget, 1, 0, 64), 1)
+	testing.expect_value(t, submit_budget_rows(budget, 2, 0, 64), 2)
+	testing.expect_value(t, submit_budget_rows(budget, 32, 3, 64), 2)
+	testing.expect_value(t, submit_budget_rows(budget, 32, 1, 64), 1)
 }
 
 @(test)

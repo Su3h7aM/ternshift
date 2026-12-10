@@ -2179,14 +2179,11 @@ test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 	for step in 0 ..< STEPS {
 		testing.expect_value(t, argmax(runs[0][step*vocab:][:vocab]), argmax(runs[1][step*vocab:][:vocab]))
 	}
-	tolerance: f32
-	if vk.device_name(&ex.ctx) != "AMD Radeon RX 580 Series (RADV POLARIS10)" {
-		scale: f32
-		for logit in runs[1] {
-			scale = max(scale, math.abs(logit))
-		}
-		tolerance = 2 * f32(STEPS*ex.cfg.block_count) * math.F32_EPSILON * scale
+	scale: f32
+	for logit in runs[1] {
+		scale = max(scale, math.abs(logit))
 	}
+	tolerance := 2 * f32(STEPS*ex.cfg.block_count) * math.F32_EPSILON * scale
 	testing.expectf(t, diff <= tolerance, "fused in_proj + conv diverged by %v (limit %v)", diff, tolerance)
 }
 

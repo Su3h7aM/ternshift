@@ -4493,25 +4493,25 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 	cfg: ^Qwen4_Config,
 	requested, pos: int,
 	score_rows: bool,
-	budget: ^vk.Submit_Budget,
+	budgets: ^[2]vk.Submit_Budget,
 ) -> int {
 	rows := requested
-	class_max := QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK
-	if score_rows {
-		class_max = vk.PERFORMANCE_PREFILL_WORK
-	}
 	if ctx.low_priority {
 		rows = min(rows, score_rows ? QWEN4_BALANCED_PREFILL_SCORE_ROWS : QWEN4_BALANCED_PREFILL_ROWS)
-		class_max = score_rows ? vk.BALANCED_PREFILL_WORK : QWEN4_BALANCED_PREFILL_DISPATCH_WORK
 	}
 	index_cost := score_rows ? u64(1) : u64(4)
 	policy := vk.submit_policy(ctx.low_priority)
-	if budget.class_max == 0 || budget.policy != policy {
-		row_work := qwen4_vk_hybrid_prefill_work(cfg, pos + 1, score_rows, index_cost)
-		budget^ = vk.submit_budget_init(policy, row_work, class_max)
+	if budgets[0].policy != policy {
+		if ctx.low_priority {
+			budgets[0] = vk.submit_budget_init(policy, QWEN4_BALANCED_PREFILL_DISPATCH_WORK, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
+			budgets[1] = vk.submit_budget_init(policy, vk.BALANCED_PREFILL_WORK, vk.BALANCED_PREFILL_WORK)
+		} else {
+			budgets[0] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
+			budgets[1] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, vk.PERFORMANCE_PREFILL_WORK)
+		}
 	}
 	work := qwen4_vk_hybrid_prefill_work(cfg, pos + rows, score_rows, index_cost)
-	return vk.submit_budget_rows(budget^, rows, int(ctx.caps.max_compute_workgroup_count[1]), work)
+	return vk.submit_budget_rows(budgets[int(score_rows)], rows, int(ctx.caps.max_compute_workgroup_count[1]), work)
 }
 
 // qwen4_vk_hybrid_forward_batch feeds `tokens` through the hybrid executor
@@ -4572,7 +4572,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if start_pos == 0 {
 		state.ple.history = {-1, -1}
 		if executor.mtp_prefill != nil {
-			executor.mtp_prefill.pos = 0
+			qwen4_mtp_vk_reset(executor.mtp_prefill)
 		}
 	}
 	if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, start_pos == 0); bind_err != .None {
@@ -4605,7 +4605,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		chunk_submits := vk.metrics_prefill_chunk_start(&executor.ctx)
 		count := qwen4_vk_hybrid_prefill_rows(
 			&executor.ctx, &weights.cfg, min(chunk_tokens, len(tokens)-offset), start_pos+offset,
-			score_rows, budget,
+			score_rows, &batch.prefill_budgets,
 		)
 		last := offset+count == len(tokens)
 		chunk_logits: []f32
@@ -4613,13 +4613,13 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			vocab := weights.cfg.vocab_size
 			chunk_logits = all_logits[offset*vocab:][:count*vocab]
 		}
-		batch.prefill_timing.max_ns = 0
+		batch.prefill_timing.duration = {}
 		batch.submit.timing = &batch.prefill_timing
-		batch.split_timing.max_ns = 0
+		batch.split_timing.duration = {}
 		batch.split_submit.timing = &batch.split_timing
 		for &slot, index in batch.expert_submits {
 			sample := &batch.expert_timing[index]
-			sample.max_ns = 0
+			sample.duration = {}
 			slot.timing = sample
 		}
 		defer {
@@ -4651,14 +4651,18 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		vk.metrics_transfer_stream_retire(&executor.ctx, &batch.offload_stream)
 		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count)
 		offset += count
-		duration_ns := max(batch.prefill_timing.max_ns, batch.split_timing.max_ns)
+		timing := vk.Submission_Duration{
+			gpu_ns = batch.prefill_timing.duration.gpu_ns + batch.split_timing.duration.gpu_ns,
+			submissions = batch.prefill_timing.duration.submissions + batch.split_timing.duration.submissions,
+		}
 		for sample in batch.expert_timing {
-			duration_ns = max(duration_ns, sample.max_ns)
+			timing.gpu_ns += sample.duration.gpu_ns
+			timing.submissions += sample.duration.submissions
 		}
 		work_per_row := qwen4_vk_hybrid_prefill_work(
 			&weights.cfg, start_pos + offset, score_rows, index_cost = score_rows ? 1 : 4,
 		)
-		vk.submit_budget_observe(budget, work_per_row, count, duration_ns)
+		vk.submit_budget_observe(budget, work_per_row, count, timing)
 	}
 	if !compute_logits {
 		if all_logits != nil {

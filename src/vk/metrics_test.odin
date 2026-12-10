@@ -11,14 +11,17 @@ test_metrics_submission_phase_ceiling_and_prefill_chunk_count :: proc(t: ^testin
 	metrics_submission_record(&ctx, .Experts, 33_000_000, false)
 	metrics_submission_record(&ctx, .Experts, 33_000_001, true)
 	metrics_submission_record(&ctx, .SDMA, 251_000_000, false)
+	borrowed := Compute_Context{metrics = &metrics, submission_owner = &ctx}
+	metrics_submission_record(&borrowed, .Route, 33_000_001, false)
 	ctx.low_priority = false
-	metrics_submission_record(&ctx, .MTP, 100_000_000, false)
+	metrics_submission_record(&borrowed, .MTP, 100_000_000, false)
 	testing.expect_value(t, metrics.submission_phases[.Experts].bins[4], 1)
 	testing.expect_value(t, metrics.submission_phases[.Experts].bins[5], 1)
 	testing.expect_value(t, metrics.submission_phases[.Experts].over_ceiling, 1)
 	testing.expect_value(t, metrics.submission_phases[.Experts].host_samples, 1)
 	testing.expect_value(t, metrics.submission_phases[.Experts].max_ns, 33_000_001)
 	testing.expect_value(t, metrics.submission_phases[.SDMA].bins[8], 1)
+	testing.expect_value(t, metrics.submission_phases[.Route].over_ceiling, 1)
 	testing.expect_value(t, metrics.submission_phases[.MTP].over_ceiling, 0)
 
 	metrics.step.submits = 8
