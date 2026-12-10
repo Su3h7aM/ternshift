@@ -99,6 +99,63 @@ model_arch_from_architecture :: proc(architecture: string) -> (arch: Model_Arch,
 	return .Lfm3, false
 }
 
+@(private)
+open_cli_model :: proc(path, ngram_path: string) -> (file: ^gguf.File, failure: string) {
+	open_err: gguf.Error
+	if ngram_path == "" {
+		file, open_err = gguf.open(path, .Auto)
+		if open_err != .None {
+			return nil, fmt.tprintf("cannot open %q: %v", path, open_err)
+		}
+		return file, ""
+	}
+
+	file, open_err = gguf.open_split_with_companion(path, ngram_path, model.QWEN4_PLE_TABLE_NAME, .Auto)
+	if open_err != .None {
+		detail := fmt.tprintf("%v", open_err)
+		#partial switch open_err {
+		case .Shard_Mismatch:
+			detail = "expected GGUF shards with split.no 0 and 1, split.count 2 and compatible version, alignment, architecture and tensor counts"
+		case .Invalid_Companion_Tensor:
+			detail = "the two-dimensional per_layer_token_embd.weight tensor must appear only in the second shard, as its sole tensor"
+		}
+		return nil, fmt.tprintf("cannot open trunk %q with --ngram %q: %s", path, ngram_path, detail)
+	}
+	defer if failure != "" {
+		gguf.close(file)
+		file = nil
+	}
+	architecture, _ := gguf.get_string(file, "general.architecture")
+	arch, known := model_arch_from_architecture(architecture)
+	if !known || arch != .Qwen4 {
+		return file, fmt.tprintf("--ngram requires a Qwen4 trunk, got architecture %q in %q", architecture, path)
+	}
+	table, _ := gguf.find_tensor(file, model.QWEN4_PLE_TABLE_NAME)
+	width, has_width := gguf.get_u64(file, fmt.tprintf("%s.embedding_length_per_layer_input", architecture))
+	if !has_width || width != table.dims[0] {
+		return file, fmt.tprintf("--ngram %q: %s width %d does not match the PLE embedding length in %q",
+			ngram_path, table.name, table.dims[0], path)
+	}
+	offset_key := fmt.tprintf("%s.ple.head_offsets", architecture)
+	vocab_key := fmt.tprintf("%s.ple.head_vocab_sizes", architecture)
+	_, has_offsets := gguf.get_value(file, offset_key)
+	_, has_vocabs := gguf.get_value(file, vocab_key)
+	if has_offsets || has_vocabs {
+		offsets, offsets_ok := gguf.get_u64_array(file, offset_key)
+		vocabs, vocabs_ok := gguf.get_u64_array(file, vocab_key)
+		if !offsets_ok || !vocabs_ok || len(offsets) == 0 || len(offsets) != len(vocabs) {
+			return file, fmt.tprintf("--ngram %q: invalid PLE head offsets or vocabulary sizes in %q", ngram_path, path)
+		}
+		rows := table.dims[1]
+		for offset, index in offsets {
+			if offset >= rows || vocabs[index] == 0 || vocabs[index] > rows - offset {
+				return file, fmt.tprintf("--ngram %q: %s lacks rows for PLE head %d in %q", ngram_path, table.name, index, path)
+			}
+		}
+	}
+	return file, ""
+}
+
 // Lfm3_Cpu_Engine is the host forward pass: KV caches and convolution histories,
 // the quantized activation workspace and the worker pool.
 Lfm3_Cpu_Engine :: struct {
@@ -203,6 +260,7 @@ open_session :: proc(
 	cache_before_load: ^Maybe(u64) = nil,
 	qwen4_mtp: bool = false,
 	qwen4_slab_limit: int = 0,
+	ngram_path: string = "",
 ) -> (
 	session: ^Session,
 	ok: bool,
@@ -230,9 +288,9 @@ open_session :: proc(
 	session.cpu_threads = resources.threads
 	session.gpu_submit_tokens = resources.gpu.submit_slice_tokens
 
-	file, open_err := gguf.open(path, .Auto)
-	if open_err != .None {
-		fmt.eprintfln("ternshift: cannot open %s: %v", path, open_err)
+	file, open_failure := open_cli_model(path, ngram_path)
+	if open_failure != "" {
+		fmt.eprintfln("ternshift: %s", open_failure)
 		return session, false
 	}
 	session.file = file

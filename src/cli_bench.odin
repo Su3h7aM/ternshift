@@ -23,7 +23,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 // is exactly the reference protocol, which is why the number is comparable to the
 // llama.cpp baseline.
 command_perplexity :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk"})
+	options := options_parse(args, []string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", NGRAM_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -52,7 +52,11 @@ command_perplexity :: proc(args: []string) {
 
 	// The scored half of each chunk needs that many all-rows logits on Vulkan;
 	// the CPU path needs no such sizing and ignores `score_batch`.
-	session, opened := open_session(path, ctx, threads, device, exec_profile, profile, score_batch = ctx - ctx / 2)
+	session, opened := open_session(
+		path, ctx, threads, device, exec_profile, profile,
+		score_batch = ctx - ctx / 2,
+		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+	)
 	if !opened {
 		os.exit(1)
 	}
@@ -162,7 +166,7 @@ perplexity_eval :: proc(
 command_bench :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window"},
+		[]string{"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -198,6 +202,7 @@ command_bench :: proc(args: []string) {
 		path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
 		qwen4_slab_limit = slab_limit,
+		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 	)
 	if !opened {
 		os.exit(1)

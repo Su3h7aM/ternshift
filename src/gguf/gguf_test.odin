@@ -1,6 +1,7 @@
 package gguf
 
 import "core:bytes"
+import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
@@ -299,9 +300,13 @@ build_split_shard :: proc(
 	kind: GGML_Type,
 	declared_tensors: u64,
 	payload: []u8,
+	architecture := "",
 ) -> (w: Writer, data_offset: u64) {
 	kv_count := u32(2)
 	if declared_tensors != 0 {
+		kv_count += 1
+	}
+	if architecture != "" {
 		kv_count += 1
 	}
 	w_magic(&w, GGUF_MAGIC)
@@ -312,6 +317,9 @@ build_split_shard :: proc(
 	w_kv_u32(&w, "split.count", count)
 	if declared_tensors != 0 {
 		w_kv_u64(&w, "split.tensors.count", declared_tensors)
+	}
+	if architecture != "" {
+		w_kv_string(&w, "general.architecture", architecture)
 	}
 	w_tensor_header(&w, tensor_name, dims, kind, 0)
 
@@ -770,6 +778,86 @@ test_split_file :: proc(t: ^testing.T) {
 		close(single)
 	}
 	testing.expect_value(t, single_err, Error.Missing_Shard)
+}
+
+@(test)
+test_explicit_ngram_shard :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "ternshift-gguf-ngram-*", context.allocator)
+	if !testing.expectf(t, dir_err == nil, "create temp directory: %v", dir_err) {
+		return
+	}
+	defer delete(dir)
+	defer os.remove_all(dir)
+	table_dir := fmt.tprintf("%s/tables", dir)
+	if !testing.expect(t, os.make_directory(table_dir) == nil) {
+		return
+	}
+
+	trunk := fmt.tprintf("%s/trunk-00001-of-00002.gguf", dir)
+	conventional := fmt.tprintf("%s/trunk-00002-of-00002.gguf", dir)
+	explicit := fmt.tprintf("%s/unrelated.gguf", table_dir)
+	table_name :: "per_layer_token_embd.weight"
+	trunk_data, _ := build_split_shard(0, 2, "a.weight", []u64{1}, .F32, 2, []u8{0, 0, 0, 0}, "qwen4exp")
+	defer delete(trunk_data.data)
+	sibling, _ := build_split_shard(1, 2, "b.weight", []u64{1}, .F32, 2, []u8{0, 0, 0, 0})
+	defer delete(sibling.data)
+	if !testing.expect(t, os.write_entire_file(trunk, trunk_data.data[:]) == nil) ||
+	   !testing.expect(t, os.write_entire_file(conventional, sibling.data[:]) == nil) {
+		return
+	}
+	auto, auto_err := open(trunk, .Cold_Fd)
+	if !testing.expect_value(t, auto_err, Error.None) {
+		return
+	}
+	defer close(auto)
+	_, auto_found := find_tensor(auto, "b.weight")
+	testing.expect(t, auto_found)
+
+	_, missing_err := open_split_with_companion(trunk, explicit, table_name, .Cold_Fd)
+	testing.expect_value(t, missing_err, Error.Open_Failed)
+	cases := [?]struct {
+		index, count: u32,
+		name:         string,
+		dims:         []u64,
+		total:        u64,
+		architecture: string,
+		err:          Error,
+	}{
+		{1, 2, table_name, {1, 2}, 2, "", .None},
+		{1, 2, table_name, {1, 2}, 0, "qwen4exp", .None},
+		{0, 2, table_name, {1, 2}, 2, "", .Shard_Mismatch},
+		{1, 3, table_name, {1, 2}, 2, "", .Shard_Mismatch},
+		{1, 2, table_name, {1, 2}, 3, "", .Shard_Mismatch},
+		{1, 2, table_name, {1, 2}, 2, "other", .Shard_Mismatch},
+		{1, 2, "wrong.weight", {1, 2}, 2, "", .Invalid_Companion_Tensor},
+		{1, 2, table_name, {2}, 2, "", .Invalid_Companion_Tensor},
+	}
+	payload := []u8{1, 2, 3, 4, 5, 6, 7, 8}
+	for test_case in cases {
+		data, _ := build_split_shard(test_case.index, test_case.count, test_case.name, test_case.dims,
+			.F32, test_case.total, payload, test_case.architecture)
+		defer delete(data.data)
+		if !testing.expect(t, os.write_entire_file(explicit, data.data[:]) == nil) {
+			return
+		}
+		file, err := open_split_with_companion(trunk, explicit, table_name, .Cold_Fd)
+		defer close(file)
+		testing.expect_value(t, err, test_case.err)
+		if err != .None {
+			testing.expect(t, file == nil)
+			continue
+		}
+		table, found := find_tensor(file, table_name)
+		if !testing.expect(t, found) {
+			continue
+		}
+		testing.expect_value(t, table.shard, u32(1))
+		readback: [8]u8
+		copied, read_err := read_tensor_range(file, table, 0, readback[:])
+		testing.expect_value(t, read_err, Error.None)
+		testing.expect_value(t, copied, len(readback))
+		testing.expect(t, bytes.equal(readback[:], payload))
+	}
 }
 
 @(test)

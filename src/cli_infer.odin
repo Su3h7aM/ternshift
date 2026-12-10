@@ -11,43 +11,33 @@ import gguf "./gguf"
 import model "./model"
 import tokenizer "./tokenizer"
 
-// command_inspect prints the geometry, tensor inventory and tokenizer facts of an
-// LFM3 file without allocating an inference state.
+// command_inspect prints the model's tensor inventory and tokenizer facts
+// without allocating an inference state.
 command_inspect :: proc(args: []string) {
-	options := options_parse(args, []string{})
+	options := options_parse(args, []string{NGRAM_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
-	file, open_err := gguf.open(path, .Auto)
-	if open_err != .None {
-		fail(fmt.tprintf("cannot open %s: %v", path, open_err))
+	file, open_failure := open_cli_model(path, option_string(&options, NGRAM_OPTION, ""))
+	if open_failure != "" {
+		fail(open_failure)
 	}
 	defer gguf.close(file)
-
-	cfg, cfg_err := model.lfm3_config_from_file(file)
-	if cfg_err != .None {
-		fail(fmt.tprintf("%s is not an LFM3 file: %s", path, model.lfm3_error_string(cfg_err)))
-	}
-	defer model.lfm3_config_destroy(&cfg)
 
 	name, _ := gguf.get_string(file, "general.name")
 	architecture, _ := gguf.get_string(file, "general.architecture")
 	pre, _ := gguf.get_string(file, "tokenizer.ggml.pre")
 	vocab_model, _ := gguf.get_string(file, "tokenizer.ggml.model")
-
-	shortconv, swa, full := 0, 0, 0
-	kv_heads := 0
-	for layer in 0 ..< cfg.block_count {
-		switch model.lfm3_layer_kind(&cfg, layer) {
-		case .ShortConv:
-			shortconv += 1
-		case .SWA_Attn:
-			swa += 1
-		case .Full_Attn:
-			full += 1
+	arch, known := model_arch_from_architecture(architecture)
+	lfm3: model.LFM3_Config
+	if !known || arch == .Lfm3 {
+		cfg, cfg_err := model.lfm3_config_from_file(file)
+		if cfg_err != .None {
+			fail(fmt.tprintf("%s is not an LFM3 file: %s", path, model.lfm3_error_string(cfg_err)))
 		}
-		kv_heads = max(kv_heads, int(cfg.head_count_kv[layer]))
+		lfm3 = cfg
 	}
+	defer model.lfm3_config_destroy(&lfm3)
 
 	payload: u64 = 0
 	histogram := make(map[gguf.GGML_Type]int)
@@ -65,21 +55,11 @@ command_inspect :: proc(args: []string) {
 	fmt.printfln("model:        %s", path)
 	fmt.printfln("name:         %s", name)
 	fmt.printfln("architecture: %s", architecture)
-	fmt.printfln(
-		"layers:       %d (%d shortconv, %d sliding-window attention, %d full attention)",
-		cfg.block_count,
-		shortconv,
-		swa,
-		full,
-	)
-	fmt.printfln("embedding:    %d", cfg.embedding_length)
-	fmt.printfln("feed_forward: %d", cfg.feed_forward_length)
-	fmt.printfln("heads:        %d query, up to %d key/value", cfg.head_count, kv_heads)
-	fmt.printfln("head_width:   %d key, %d value", cfg.key_length, cfg.value_length)
-	fmt.printfln("rope:         %d dimensions, base %.0f, swa base %.0f", cfg.rope_dim, cfg.rope_freq_base, cfg.rope_freq_base_swa)
-	fmt.printfln("sliding:      window %d, shortconv l_cache %d", cfg.sliding_window, cfg.shortconv_l_cache)
-	fmt.printfln("context:      %d", cfg.context_length)
-	fmt.printfln("vocabulary:   %d", cfg.vocab_size)
+	if arch == .Lfm3 {
+		inspect_lfm3_geometry(&lfm3)
+	} else if table, found := gguf.find_tensor(file, model.QWEN4_PLE_TABLE_NAME); found {
+		fmt.printfln("ngram table:  %v %v (shard %d)", table.type, gguf.tensor_dims(table), table.shard)
+	}
 	fmt.printfln("tensors:      %d, %d MiB payload", len(file.tensors), payload >> 20)
 	fmt.print("dtypes:       ")
 	first := true
@@ -106,9 +86,41 @@ command_inspect :: proc(args: []string) {
 	)
 }
 
+@(private)
+inspect_lfm3_geometry :: proc(cfg: ^model.LFM3_Config) {
+	shortconv, swa, full := 0, 0, 0
+	kv_heads := 0
+	for layer in 0 ..< cfg.block_count {
+		switch model.lfm3_layer_kind(cfg, layer) {
+		case .ShortConv:
+			shortconv += 1
+		case .SWA_Attn:
+			swa += 1
+		case .Full_Attn:
+			full += 1
+		}
+		kv_heads = max(kv_heads, int(cfg.head_count_kv[layer]))
+	}
+	fmt.printfln(
+		"layers:       %d (%d shortconv, %d sliding-window attention, %d full attention)",
+		cfg.block_count,
+		shortconv,
+		swa,
+		full,
+	)
+	fmt.printfln("embedding:    %d", cfg.embedding_length)
+	fmt.printfln("feed_forward: %d", cfg.feed_forward_length)
+	fmt.printfln("heads:        %d query, up to %d key/value", cfg.head_count, kv_heads)
+	fmt.printfln("head_width:   %d key, %d value", cfg.key_length, cfg.value_length)
+	fmt.printfln("rope:         %d dimensions, base %.0f, swa base %.0f", cfg.rope_dim, cfg.rope_freq_base, cfg.rope_freq_base_swa)
+	fmt.printfln("sliding:      window %d, shortconv l_cache %d", cfg.sliding_window, cfg.shortconv_l_cache)
+	fmt.printfln("context:      %d", cfg.context_length)
+	fmt.printfln("vocabulary:   %d", cfg.vocab_size)
+}
+
 // command_tokenize prints the token ids of `text`, matching llama-tokenize.
 command_tokenize :: proc(args: []string) {
-	options := options_parse(args, []string{})
+	options := options_parse(args, []string{NGRAM_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 	if len(options.positional) < 2 {
@@ -116,9 +128,9 @@ command_tokenize :: proc(args: []string) {
 	}
 
 	text := options.positional[1]
-	file, open_err := gguf.open(path, .Auto)
-	if open_err != .None {
-		fail(fmt.tprintf("cannot open %s: %v", path, open_err))
+	file, open_failure := open_cli_model(path, option_string(&options, NGRAM_OPTION, ""))
+	if open_failure != "" {
+		fail(open_failure)
 	}
 	defer gguf.close(file)
 
@@ -146,7 +158,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", "profile-vk"})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", "profile-vk", NGRAM_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -169,7 +181,10 @@ command_dump_logits :: proc(args: []string) {
 		fail("--tokens needs at least one id")
 	}
 
-	session, opened := open_session(path, len(ids), threads, device, exec_profile, profile)
+	session, opened := open_session(
+		path, len(ids), threads, device, exec_profile, profile,
+		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+	)
 	if !opened {
 		os.exit(1)
 	}
@@ -215,6 +230,7 @@ command_run :: proc(args: []string) {
 	options := options_parse(
 		args,
 		[]string{
+			NGRAM_OPTION,
 			"prompt",
 			"max-tokens",
 			"temp",
@@ -281,6 +297,7 @@ command_run :: proc(args: []string) {
 		path, ctx, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
 		qwen4_mtp = mtp,
+		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 	)
 	if !opened {
 		os.exit(1)

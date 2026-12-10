@@ -36,6 +36,22 @@ The architectural goal is one distribution per host OS and architecture, selecti
 
 ## Architecture
 
+### Qwen4 Models With a Separate Ngram Table
+
+Pass the trunk GGUF as the model path and the matching ngram GGUF with
+`--ngram`. The files can have independent names and live in different directories.
+
+```sh
+ternshift inspect ./Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --ngram ./tables/Qwen4-35B-A3B-ngram-Q8_0.gguf
+```
+
+`inspect` reads the combined tensor inventory without loading inference weights.
+For generation and scoring, the inference backend also checks the tensor
+formats it supports. The current Qwen4 inference backend requires an IQ4_NL
+ngram table. Ordinary numbered split GGUFs still open by passing the model
+path alone.
+
 ### Three-Tier Memory Architecture
 
 Memory management is a fundamental component of Ternshift, not an optional offloading mechanism added after the fact.

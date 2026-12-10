@@ -11,9 +11,11 @@ Layout
     tensor `offset` is relative to that shard's own payload start.
   - Split models follow the `-NNNNN-of-MMMMM.gguf` convention; `split.no` is the
     zero based shard index and `split.count` the shard total.
+  - `open_split_with_companion` uses two supplied paths in shard order and
+    validates their split metadata and the single tensor in the companion.
 
 Ownership
-`open` and `open_split` return a `File` that owns every shard mapping, file
+The open procedures return a `File` that owns every shard mapping, file
 descriptor, metadata string and tensor name. `close` releases all of it. Views
 returned by `get_string`, `get_string_array`, `tensor_bytes` and the array
 getters borrow the file and die with it.

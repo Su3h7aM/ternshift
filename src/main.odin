@@ -82,20 +82,24 @@ usage :: proc(stream: ^os.File) {
 
 usage:
   ternshift devices
-  ternshift inspect <model.gguf>
-  ternshift tokenize <model.gguf> <text>
+  ternshift inspect <model.gguf> [--ngram <file.gguf>]
+  ternshift tokenize <model.gguf> <text> [--ngram <file.gguf>]
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
+      [--ngram <file.gguf>]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
+      [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
+      [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile performance]
       [--accuracy exact|fast] [--profile-vk]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
+      [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N]
       [--device auto] [--profile performance] [--accuracy exact|fast]
       [--profile-vk] [--metrics] [--metrics-json <path>] [--metrics-window 1000]
@@ -110,6 +114,10 @@ models:
   model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
 
 options:
+  --ngram <file.gguf> supplies the second shard of a two-shard Qwen4 model
+      explicitly. Pass the trunk as the model path. The two paths can have
+      independent names and live in different directories.
+      Example: ternshift inspect ./trunk.gguf --ngram ./tables/ngram.gguf
   --device auto|vk|cpu picks the backend. auto uses Vulkan when it initializes
       and falls back to the CPU; vk fails instead of falling back.
   --profile balanced|performance picks how the run coexists with the machine.
@@ -151,6 +159,8 @@ MAX_THREADS :: 1024
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
 OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", "mtp"}
+
+NGRAM_OPTION :: "ngram"
 
 // ACCURACY_OPTION is the process-wide accuracy switch. It selects engine
 // behaviour rather than a command argument, so `options_parse` accepts it for
@@ -229,11 +239,19 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 				value = option_bool_value(name, value)
 			}
 		} else if !has_value {
-			if index >= len(args) {
+			if index >= len(args) || (name == NGRAM_OPTION && strings.has_prefix(args[index], "--")) {
 				fail(fmt.tprintf("option --%s needs a value", name))
 			}
 			value = args[index]
 			index += 1
+		}
+		if name == NGRAM_OPTION {
+			if value == "" {
+				fail("option --ngram needs a GGUF path")
+			}
+			if name in options.named {
+				fail("option --ngram may only be given once")
+			}
 		}
 		options.named[name] = value
 	}

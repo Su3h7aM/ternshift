@@ -67,6 +67,29 @@ open_split :: proc(
 	allocator := context.allocator,
 	loc := #caller_location,
 ) -> (file: ^File, err: Error) {
+	return open_split_files(paths, mode, "", allocator, loc)
+}
+
+open_split_with_companion :: proc(
+	trunk_path, companion_path, companion_tensor: string,
+	mode := Open_Mode.Auto,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (file: ^File, err: Error) {
+	if trunk_path == "" || companion_path == "" || companion_tensor == "" {
+		return nil, .Invalid_Argument
+	}
+	return open_split_files([]string{trunk_path, companion_path}, mode, companion_tensor, allocator, loc)
+}
+
+@(private)
+open_split_files :: proc(
+	paths: []string,
+	mode: Open_Mode,
+	companion_tensor: string,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> (file: ^File, err: Error) {
 	if len(paths) == 0 {
 		return nil, .Invalid_Argument
 	}
@@ -82,7 +105,7 @@ open_split :: proc(
 	created.tensors = make([dynamic]Tensor, allocator, loc)
 	created.kv_index = make(map[string]int, allocator, loc)
 	created.tensor_index = make(map[string]u32, allocator, loc)
-	if populate_err := populate_file(created, paths, mode, loc); populate_err != .None {
+	if populate_err := populate_file(created, paths, mode, companion_tensor, loc); populate_err != .None {
 		close(created)
 		return nil, populate_err
 	}
@@ -92,7 +115,13 @@ open_split :: proc(
 // populate_file loads every shard into the freshly allocated `file`. On error
 // the caller still owns `file` and releases it with `close`.
 @(private)
-populate_file :: proc(file: ^File, paths: []string, mode: Open_Mode, loc := #caller_location) -> Error {
+populate_file :: proc(
+	file: ^File,
+	paths: []string,
+	mode: Open_Mode,
+	companion_tensor: string,
+	loc := #caller_location,
+) -> Error {
 	first_path, clone_err := strings.clone(paths[0], file.allocator, loc)
 	if clone_err != nil {
 		return .Out_Of_Memory
@@ -101,7 +130,7 @@ populate_file :: proc(file: ^File, paths: []string, mode: Open_Mode, loc := #cal
 
 	expected := u32(len(paths))
 	for path, index in paths {
-		if load_err := load_shard(file, path, mode, u32(index), expected, loc); load_err != .None {
+		if load_err := load_shard(file, path, mode, u32(index), expected, companion_tensor, loc); load_err != .None {
 			return load_err
 		}
 	}
@@ -273,6 +302,7 @@ load_shard :: proc(
 	mode: Open_Mode,
 	index: u32,
 	expected: u32,
+	companion_tensor: string,
 	loc := #caller_location,
 ) -> (err: Error) {
 	shard := shard_open(path, mode, index, file.allocator, loc) or_return
@@ -284,6 +314,11 @@ load_shard :: proc(
 		header_destroy(&header, file.allocator)
 	}
 
+	if companion_tensor != "" {
+		if err = validate_companion_shard(file, &header, index, expected, companion_tensor); err != .None {
+			return err
+		}
+	}
 	if header.split_count > expected {
 		return .Missing_Shard
 	}
@@ -332,6 +367,49 @@ load_shard :: proc(
 	shard.n_tensors = u32(len(header.tensors))
 	append(&file.shards, shard)
 	merge_header(file, &header, index)
+	return .None
+}
+
+@(private)
+validate_companion_shard :: proc(
+	file: ^File,
+	header: ^Header,
+	index, expected: u32,
+	companion_tensor: string,
+) -> Error {
+	_, has_split_no := header_lookup(header, "split.no")
+	if !has_split_no || header.split_no != index || header.split_count != expected {
+		return .Shard_Mismatch
+	}
+	if _, has_total := header_lookup(header, "split.tensors.count"); has_total && header.declared_tensors == 0 {
+		return .Shard_Mismatch
+	}
+	if index == 0 {
+		for tensor in header.tensors {
+			if tensor.name == companion_tensor {
+				return .Invalid_Companion_Tensor
+			}
+		}
+		return .None
+	}
+
+	if companion_arch, present := header_lookup(header, "general.architecture"); present {
+		architecture, valid := companion_arch.value.(string)
+		trunk_arch, found := get_string(file, "general.architecture")
+		if !valid || !found || architecture != trunk_arch {
+			return .Shard_Mismatch
+		}
+	}
+	if len(header.tensors) != 1 || header.tensors[0].name != companion_tensor ||
+	   header.tensors[0].n_dims != 2 {
+		return .Invalid_Companion_Tensor
+	}
+	total := u64(file.shards[0].n_tensors) + 1
+	if u64(len(file.tensors)) + 1 != total ||
+	   (file.declared_tensors != 0 && file.declared_tensors != total) ||
+	   (header.declared_tensors != 0 && header.declared_tensors != total) {
+		return .Shard_Mismatch
+	}
 	return .None
 }
 

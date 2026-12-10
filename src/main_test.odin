@@ -25,6 +25,21 @@ options_split_positional_and_named :: proc(t: ^testing.T) {
 }
 
 @(test)
+options_ngram_path :: proc(t: ^testing.T) {
+	cases := [?][]string{
+		{"trunk.gguf", "--ngram", "separate directory/table.gguf"},
+		{"trunk.gguf", "--ngram=separate directory/table.gguf"},
+	}
+	for args in cases {
+		options := options_parse(args, []string{NGRAM_OPTION})
+		defer options_destroy(&options)
+		testing.expect_value(t, len(options.positional), 1)
+		testing.expect_value(t, model_path(&options), "trunk.gguf")
+		testing.expect_value(t, option_string(&options, NGRAM_OPTION, ""), "separate directory/table.gguf")
+	}
+}
+
+@(test)
 options_flag_takes_no_value :: proc(t: ^testing.T) {
 	allowed := []string{"device", "profile-vk"}
 	options := options_parse([]string{"model.gguf", "--profile-vk", "--device", "vk"}, allowed)

@@ -52,6 +52,7 @@ Error :: enum {
 	Invalid_Argument,
 	Out_Of_Memory,
 	Unsupported,
+	Invalid_Companion_Tensor,
 }
 
 // Open_Mode selects how tensor payloads are reached.
