@@ -148,10 +148,9 @@ fn dot_q6_word_scalar(
 	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
 	xlow: f32x4, xhigh: f32x4, acc: f32,
 ) -> f32 {
-	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
-	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
-	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
-	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
+	let word = quant_k::decode_q6_word(ql, qh, shift_lo, shift_hi, sl, sh, nl, nh);
+	let w_lo = word.low;
+	let w_hi = word.high;
 	let a = std::fma(w_lo.x, xlow.x, acc);
 	a = std::fma(w_lo.y, xlow.y, a);
 	a = std::fma(w_lo.z, xlow.z, a);
@@ -363,10 +362,11 @@ fn eval_row_q6_k(
 	let r = std::min(row, n - 1);
 	let slices = (k >> 8) * 8;
 	let row_bytes = r * (k >> 8) * quant_k::Q6K_BLOCK_BYTES;
-	let a0: f32 = 0.0;
-	let a1: f32 = 0.0;
-	let a2: f32 = 0.0;
-	let a3: f32 = 0.0;
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a0 = zero;
+	let a1 = zero;
+	let a2 = zero;
+	let a3 = zero;
 	let x0_base = x_off + t_base * x_stride;
 	let x1_base = x0_base + (tm > 1 ? x_stride : 0);
 	let x2_base = x0_base + (tm > 2 ? 2 * x_stride : 0);
@@ -405,13 +405,19 @@ fn eval_row_q6_k(
 		for let c: u32 = 0; c < 4; c += 1 {
 			let ql = quant_k::funnel_u32(weights[ql_word + c], weights[ql_word + c + 1], ql_shift);
 			let qh = quant_k::funnel_u32(weights[qh_word + c], weights[qh_word + c + 1], qh_shift);
-			a0 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x0_base + xb + c], activations[x0_base + xb + 16 + c], a0);
-			if tm > 1 { a1 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x1_base + xb + c], activations[x1_base + xb + 16 + c], a1); }
-			if tm > 2 { a2 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x2_base + xb + c], activations[x2_base + xb + 16 + c], a2); }
-			if tm > 3 { a3 = dot_q6_word_scalar(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v, activations[x3_base + xb + c], activations[x3_base + xb + 16 + c], a3); }
+			let word = quant_k::decode_q6_word(ql, qh, shift_lo, shift_hi, sl_v, sh_v, nl_v, nh_v);
+			a0 = quant_k::accumulate_q6_word(word, activations[x0_base + xb + c], activations[x0_base + xb + 16 + c], a0);
+			if tm > 1 { a1 = quant_k::accumulate_q6_word(word, activations[x1_base + xb + c], activations[x1_base + xb + 16 + c], a1); }
+			if tm > 2 { a2 = quant_k::accumulate_q6_word(word, activations[x2_base + xb + c], activations[x2_base + xb + 16 + c], a2); }
+			if tm > 3 { a3 = quant_k::accumulate_q6_word(word, activations[x3_base + xb + c], activations[x3_base + xb + 16 + c], a3); }
 		}
 	}
-	return f32x4 { a0, a1, a2, a3 };
+	return f32x4 {
+		a0.x + a0.y + a0.z + a0.w,
+		a1.x + a1.y + a1.z + a1.w,
+		a2.x + a2.y + a2.z + a2.w,
+		a3.x + a3.y + a3.z + a3.w,
+	};
 }
 
 fn eval_row_iq4_xs(

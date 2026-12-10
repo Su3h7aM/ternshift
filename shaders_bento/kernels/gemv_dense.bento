@@ -67,18 +67,6 @@ fn dot_q5_word(
 	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
 }
 
-fn dot_q6_word(
-	ql: u32, qh: u32, shift_lo: u32, shift_hi: u32,
-	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
-	xlow: f32x4, xhigh: f32x4, acc: f32x4,
-) -> f32x4 {
-	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
-	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
-	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
-	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
-	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
-}
-
 fn silu(x: f32) -> f32 {
 	return x / (1.0 + std::exp(-x));
 }
@@ -234,7 +222,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					let qh1 = cs.weights[qh_w + d + 1];
 					let ql = quant_k::funnel_u32(ql0, ql1, shift);
 					let qh = quant_k::funnel_u32(qh0, qh1, shift);
-					acc[r] = dot_q6_word(ql, qh, shift_lo, shift_hi, sl, sh, nl, nh, x_lo[d], x_hi[d], acc[r]);
+					let word = quant_k::decode_q6_word(ql, qh, shift_lo, shift_hi, sl, sh, nl, nh);
+					acc[r] = quant_k::accumulate_q6_word(word, x_lo[d], x_hi[d], acc[r]);
 					ql0 = ql1;
 					qh0 = qh1;
 				}
