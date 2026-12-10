@@ -84,6 +84,59 @@ test_qwen4_vk_hybrid_batch_gsq_tiled_selection :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_hybrid_batch_rejects_oversized_expert_bucket :: proc(t: ^testing.T) {
+	TOKENS :: QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+	TOP_K :: 8
+	blocks := [1]Qwen4_Block_Weights{{
+		ffn_gate_exps = {dtype = .IQ3_S},
+		ffn_up_exps = {dtype = .IQ3_S},
+		ffn_down_exps = {dtype = .IQ3_S},
+	}}
+	weights := Qwen4_Weights {
+		cfg = {embedding_length = 2048, expert_ff_len = 512, expert_count = 256, expert_used_count = TOP_K},
+		blocks = blocks[:],
+	}
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights}
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 1, 1, weights.cfg.expert_count)) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	residency_place_expert(&executor.residency, 0, 0, 0)
+	batch: Qwen4_Vk_Hybrid_Batch
+	if !testing.expect(t, qwen4_batch_routes_init(&batch.routes, TOKENS, weights.cfg.expert_count, TOP_K)) {
+		return
+	}
+	defer qwen4_batch_routes_destroy(&batch.routes)
+	ids: [TOKENS*TOP_K]i32
+	route_weights: [TOKENS*TOP_K]f32
+	for &id, index in ids {
+		id = i32(index%TOP_K)
+	}
+	if !testing.expect(t, qwen4_batch_routes_build(&batch.routes, TOKENS, ids[:], route_weights[:])) {
+		return
+	}
+	gpu_entries, _, valid_err := qwen4_vk_hybrid_batch_moe_split(&executor, &batch, 0, false)
+	testing.expect_value(t, valid_err, Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, gpu_entries, TOKENS)
+
+	logits: [256]f32
+	logits[0] = math.QNAN_F32
+	selected: [TOP_K]int
+	probabilities: [256]f32
+	cpu.qwen4_moe_route(selected[:], route_weights[:TOP_K], logits[:], probabilities[:])
+	for expert, slot in selected {
+		ids[slot] = i32(expert)
+	}
+	if !testing.expect(t, qwen4_batch_routes_build(&batch.routes, TOKENS, ids[:], route_weights[:])) {
+		return
+	}
+	testing.expect_value(t, batch.routes.bucket_offsets[1], i32(TOKENS+TOP_K-1))
+	oversized_gpu_entries, _, err := qwen4_vk_hybrid_batch_moe_split(&executor, &batch, 0, false)
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.Unsupported_Weights)
+	testing.expect_value(t, oversized_gpu_entries, 0)
+}
+
+@(test)
 test_qwen4_vk_hybrid_batch_iq_mixed_staging :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {

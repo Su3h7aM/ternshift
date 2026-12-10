@@ -2679,6 +2679,12 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	if active > len(routes.gpu_storage) {
 		return 0, 0, .Invalid_Argument
 	}
+	for index in 0 ..< active {
+		count := routes.bucket_offsets[index+1]-routes.bucket_offsets[index]
+		if count > QWEN4_VK_HYBRID_BATCH_MAX_TOKENS {
+			return 0, 0, .Unsupported_Weights
+		}
+	}
 	promoting := promote && !executor.freeze_promotions && active > 0
 	qwen4_vk_hybrid_batch_plan_buckets(
 		manager,
