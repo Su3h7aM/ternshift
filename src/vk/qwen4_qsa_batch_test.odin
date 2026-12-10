@@ -431,6 +431,7 @@ qwen4_qsa_batch_run_case :: proc(
 	pos_offset, token_count: int,
 	seed: u32,
 	index_f16 := false,
+	op2_tiled := false,
 ) {
 	seq_len := pos_offset + token_count
 	kv_dim := QWEN4_QSA_N_HEAD_KV * QWEN4_QSA_HEAD_DIM
@@ -812,10 +813,19 @@ qwen4_qsa_batch_run_case :: proc(
 		return
 	}
 	params := qwen4_qsa_batch_params(0, seq_len, pos_offset, token_count)
+	op2_x := u32(pool_total)
+	op2_y := u32(token_count)
+	if op2_tiled && pool_total > 0 {
+		op2_y = u32((token_count + 3) / 4)
+		op2_x = u32((pool_total + 63) / 64)
+		if op2_x < 1 {
+			op2_x = 1
+		}
+	}
 	groups := [5][2]u32{
 		{append_groups, u32(token_count)},
 		{u32(QWEN4_QSA_IDX_HEADS + new_pools), u32(token_count)},
-		{u32(pool_total), u32(token_count)},
+		{op2_x, op2_y},
 		{1, u32(token_count)},
 		{QWEN4_QSA_N_HEAD, u32(token_count)},
 	}
@@ -1202,6 +1212,25 @@ qwen4_qsa_batch_packed_index_matches_cpu :: proc(t: ^testing.T) {
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2556, 4, 0xa301, true)
+}
+
+@(test)
+qwen4_qsa_batch_op2_tiled_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA tiled op2 test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 0, 13, 0xc101, true, true)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2557, 7, 0xc201, false, true)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2557, 7, 0xc201, true, true)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 4093, 17, 0xc301, true, true)
 }
 
 @(test)

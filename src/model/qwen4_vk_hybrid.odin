@@ -6253,6 +6253,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	index_prepare_bytes := u64((idx_heads+1+int(new_pools > 0))*idx_dim)*size_of(f32) +
 		u64(new_pools*kpool*idx_dim)*index_element_bytes
 	index_score_bytes := u64(pool_total*idx_dim)*index_element_bytes + u64(idx_heads*idx_dim)*size_of(f32)
+	op2_groups_x, _ := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, 1, idx_heads, idx_dim)
 	groups := [?]struct {
 		operation:  u32,
 		x, z:       u32,
@@ -6260,7 +6261,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	}{
 		{0, u32(append_groups), 1, u64(q_dim+2*kv_dim+2*key_length+index_projection_values)*size_of(f32)},
 		{1, u32(idx_heads+new_pools), 1, index_prepare_bytes},
-		{2, sparse ? u32(pool_total) : 0, 1, index_score_bytes},
+		{2, sparse ? op2_groups_x : 0, 1, index_score_bytes},
 		{QWEN4_VK_HYBRID_QSA_RANK_SORT, sparse ? u32(rank_tiles) : 0, 1, pool_score_bytes},
 		{QWEN4_VK_HYBRID_QSA_RANK_CUTOFF, sparse ? 1 : 0, 1, u64(rank_tiles)*sorted_tile_bytes},
 		{QWEN4_VK_HYBRID_QSA_RANK_EMIT, sparse ? u32(rank_tiles) : 0, 1, pool_score_bytes+u64(max(0, rank_tiles-1))*sorted_tile_bytes+2*size_of(u32)},

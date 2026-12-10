@@ -457,6 +457,56 @@ qwen4_vk_hybrid_batch_res_read_plan :: proc(
 	return u64((tokens_count-1)*hidden)*size_of(f32), u64(hidden)*size_of(f32), 1
 }
 
+QWEN4_VK_HYBRID_QSA_OP2_TOKEN_TILE :: 4
+QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS :: 2048
+QWEN4_VK_HYBRID_QSA_OP2_SHARED_BYTES :: u32(16 * 1024)
+QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG :: 256
+
+// qwen4_vk_hybrid_batch_qsa_op2_grid picks the `(groups_x, groups_y)` dispatch
+// for `qwen4_qsa_batch.comp` operation 2 from device capabilities. When shared
+// memory and workgroup limits support caching per-token indexer queries, each
+// workgroup loops over a tile of pools across up to 4 tokens; otherwise it
+// falls back to one `(pool, token)` workgroup.
+@(private)
+qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
+	caps: ^vk.Device_Caps,
+	pool_total, token_count, idx_heads, idx_dim: int,
+) -> (groups_x: u32, groups_y: u32) {
+	if pool_total <= 0 || token_count <= 0 {
+		return 0, 0
+	}
+	fallback_x := u32(pool_total)
+	fallback_y := u32(token_count)
+	if caps == nil {
+		return fallback_x, fallback_y
+	}
+	q_floats := idx_heads * idx_dim
+	if q_floats <= 0 || q_floats > QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS {
+		return fallback_x, fallback_y
+	}
+	if caps.max_compute_shared_memory_size < QWEN4_VK_HYBRID_QSA_OP2_SHARED_BYTES ||
+	   caps.max_compute_workgroup_invocations < 64 ||
+	   caps.max_compute_workgroup_size[0] < 64 {
+		return fallback_x, fallback_y
+	}
+	token_tile := min(QWEN4_VK_HYBRID_QSA_OP2_TOKEN_TILE, QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS / q_floats)
+	token_tile = max(token_tile, 1)
+	gy := (token_count + token_tile - 1) / token_tile
+	pools_per_wg := QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG
+	if gy < 8 {
+		target_x := max(1, (32 + gy - 1) / gy)
+		pools_per_wg = clamp(pool_total / target_x, 1, QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG)
+	}
+	gx := (pool_total + pools_per_wg - 1) / pools_per_wg
+	if caps.max_compute_workgroup_count[0] > 0 && u32(gx) > caps.max_compute_workgroup_count[0] {
+		return fallback_x, fallback_y
+	}
+	if caps.max_compute_workgroup_count[1] > 0 && u32(gy) > caps.max_compute_workgroup_count[1] {
+		return fallback_x, fallback_y
+	}
+	return u32(gx), u32(gy)
+}
+
 // qwen4_vk_hybrid_batch_qsa_operation_flags selects the cache and interleaved
 // Q|gate layouts used by `qwen4_qsa_batch.comp`.
 @(private)
@@ -2515,6 +2565,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	for operation in 0 ..< 4 {
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation), idx_dim)
 		groups_x: u32
+		groups_y := u32(tokens)
 		switch operation {
 		case 0:
 			groups_x = u32(append_groups)
@@ -2524,14 +2575,16 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			if !sparse_needed || pool_total == 0 {
 				continue
 			}
-			groups_x = u32(pool_total)
+			groups_x, groups_y = qwen4_vk_hybrid_batch_qsa_op2_grid(
+				&executor.ctx.caps, pool_total, tokens, idx_heads, idx_dim,
+			)
 		case 3:
 			if !sparse_needed {
 				continue
 			}
 			groups_x = 1
 		}
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, u32(tokens))
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
 		vk.cmd_barrier_compute(command)
 	}
 	if use_split_attn {

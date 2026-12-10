@@ -2324,6 +2324,33 @@ test_qwen4_vk_hybrid_batch_qsa_interleaved_and_idx_copy :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
+	caps := vk.Device_Caps{
+		max_compute_shared_memory_size    = 32 * 1024,
+		max_compute_workgroup_invocations = 256,
+		max_compute_workgroup_size        = {256, 64, 64},
+		max_compute_workgroup_count       = {65535, 65535, 65535},
+	}
+	gx_64k, gy_64k := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 282, 4, 128)
+	testing.expect_value(t, gx_64k, u32(64))
+	testing.expect_value(t, gy_64k, u32(71))
+
+	gx_1, gy_1 := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 1, 4, 128)
+	testing.expect_value(t, gx_1, u32(64))
+	testing.expect_value(t, gy_1, u32(1))
+
+	low_shared := caps
+	low_shared.max_compute_shared_memory_size = 8 * 1024
+	fb_x, fb_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&low_shared, 16384, 282, 4, 128)
+	testing.expect_value(t, fb_x, u32(16384))
+	testing.expect_value(t, fb_y, u32(282))
+
+	wide_q_x, wide_q_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 1024, 16, 16, 256)
+	testing.expect_value(t, wide_q_x, u32(1024))
+	testing.expect_value(t, wide_q_y, u32(16))
+}
+
+@(test)
 test_qwen4_vk_hybrid_batch_hc_norm_dispatch_uses_dual_token_axis :: proc(t: ^testing.T) {
 	op, gx, gy := qwen4_vk_hybrid_batch_hc_norm_dispatch(4, 512)
 	testing.expect_value(t, op, u32(6))
