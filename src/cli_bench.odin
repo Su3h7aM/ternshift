@@ -25,7 +25,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -91,8 +91,13 @@ command_perplexity :: proc(args: []string) {
 	if evaluated <= 0 {
 		fail("--ctx is too small to score any token")
 	}
+	quality: Quality_State
+	quality_begin(&quality, option_string(&options, "save-logits", ""), option_string(&options, "kld", ""), {
+		vocab = u32(session_vocab_size(session)), ctx = u32(ctx), chunks = u32(chunks),
+		tokens_hash = quality_tokens_hash(ids[:min(len(ids), chunks*ctx)]),
+	})
 	started := time.tick_now()
-	acc, squared, wanted := perplexity_eval(session, ids, ctx, chunks)
+	acc, squared, wanted := perplexity_eval(session, ids, ctx, chunks, &quality)
 	wall := seconds_since(started)
 	metrics_finish(session, "perplexity", wanted*ctx, nil, nil)
 	if wanted == 0 {
@@ -126,6 +131,7 @@ command_perplexity :: proc(args: []string) {
 		session_print_profile(session)
 	}
 	fmt.printfln("PPL %.4f +/- %.5f (%d tokens, %.2f s, Peak RSS %.0f MiB)", ppl, sigma*ppl, acc.count, wall, peak_rss_mib())
+	quality_finish(&quality)
 }
 
 // perplexity_eval scores the second half of each complete context window and
@@ -134,6 +140,7 @@ perplexity_eval :: proc(
 	session: ^Session,
 	ids: []i32,
 	ctx, chunks: int,
+	quality: ^Quality_State = nil,
 ) -> (acc: model.Perplexity_Acc, squared: f64, wanted: int) {
 	usable := len(ids)/ctx
 	if usable == 0 {
@@ -157,7 +164,11 @@ perplexity_eval :: proc(
 		metrics_step_end(session, .Prefill, step, 0, ctx)
 		for index in 0 ..< evaluated {
 			target := ids[base + context_only + index + 1]
-			loss := model.cross_entropy_loss(out[index*vocab:(index + 1)*vocab], target)
+			row := out[index*vocab:(index + 1)*vocab]
+			loss := model.cross_entropy_loss(row, target)
+			if quality != nil {
+				quality_observe(quality, row)
+			}
 			model.add(&acc, loss)
 			squared += loss*loss
 		}

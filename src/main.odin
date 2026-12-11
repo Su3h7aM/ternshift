@@ -106,7 +106,10 @@ usage:
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile performance]
       [--accuracy exact|fast] [--profile-vk] [--metrics] [--metrics-json <path>]
-      [--freeze-residency]
+      [--freeze-residency] [--save-logits <ref.bin> | --kld <ref.bin>]
+      --save-logits stores each scored row's top-64 log-probs as a reference;
+      --kld scores this run against one: KLD mean/p99/max, top-1 agreement,
+      non-finite rows. Same --ctx, --chunks and corpus as the reference.
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N]
