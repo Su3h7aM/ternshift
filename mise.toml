@@ -57,7 +57,7 @@ description = "Compile and validate all Bento compute shaders via pinned Shokado
 depends = ["bento-lib"]
 run = '''set -eu
 mkdir -p build/shaders build/shaders/sbc
-./shaders_bento/build.sh'''
+./shaders/build.sh'''
 
 
 [tasks.build-debug]

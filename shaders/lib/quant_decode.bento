@@ -3,7 +3,7 @@ module quant_decode;
 import std;
 
 // Shared quantized weight decoders for all 14 GPU formats:
-//   Hot priority order (docs/kernel-consolidation-map.md §0.1):
+//   Hot priority order:
 //     Q4_K, Q6_K, IQ3_S, Q8_0, Q5_K, IQ2_S, IQ3_XXS, IQ2_XXS, IQ2_XS,
 //     IQ4_XS, BF16, F32, IQ1_M, plus generic-supported IQ1_S.
 //

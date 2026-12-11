@@ -9,12 +9,12 @@ mkdir -p "$SBC_DIR" "$OUT_DIR"/{vulkan1.3,vulkan1.4}
 
 compile_lib() {
   local name="$1"
-  "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$SBC_DIR/${name}.sbc" "shaders_bento/lib/${name}.bento"
+  "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$SBC_DIR/${name}.sbc" "shaders/lib/${name}.bento"
 }
 
 compile_kernel() {
   local name="$1"
-  "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$SBC_DIR/${name}.sbc" "shaders_bento/kernels/${name}.bento"
+  "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$SBC_DIR/${name}.sbc" "shaders/kernels/${name}.bento"
 }
 
 link_spv() {
@@ -52,13 +52,13 @@ link_spv_variants() {
 # 1. Shared libraries (quant_decode compiled by build.d/quant.sh before kernels)
 compile_lib subgroups
 compile_lib topk
-if [ -f "shaders_bento/build.d/quant.sh" ]; then
-  # shellcheck source=shaders_bento/build.d/quant.sh
-  source "shaders_bento/build.d/quant.sh"
+if [ -f "shaders/build.d/quant.sh" ]; then
+  # shellcheck source=shaders/build.d/quant.sh
+  source "shaders/build.d/quant.sh"
 fi
 
 # 2. Per-unit build fragments (quant.sh ran first with base shared libs).
-for unit_script in shaders_bento/build.d/*.sh; do
+for unit_script in shaders/build.d/*.sh; do
   [ -f "$unit_script" ] || continue
   [ "$(basename "$unit_script")" = "quant.sh" ] && continue
   # shellcheck disable=SC1090

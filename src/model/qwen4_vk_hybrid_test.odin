@@ -3132,7 +3132,7 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 // operation codes, and the shader must define the same bit values.
 @(test)
 test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) {
-	shader := string(#load("../../shaders_bento/kernels/attn_qsa.bento"))
+	shader := string(#load("../../shaders/kernels/attn_qsa.bento"))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG, u32(0x40000000))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0x80000000))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0))

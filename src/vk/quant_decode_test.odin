@@ -336,9 +336,9 @@ quant_decode_compile_libs :: proc(
 		return nil, nil, false
 	}
 
-	qd_path, _ := filepath.join({source_root, "shaders_bento", "lib", "quant_decode.bento"}, context.temp_allocator)
+	qd_path, _ := filepath.join({source_root, "shaders", "lib", "quant_decode.bento"}, context.temp_allocator)
 	qd_src, qd_read_err := os.read_entire_file(qd_path, context.temp_allocator)
-	if !testing.expect(t, qd_read_err == nil, "shaders_bento/lib/quant_decode.bento must exist") {
+	if !testing.expect(t, qd_read_err == nil, "shaders/lib/quant_decode.bento must exist") {
 		delete(std_sbc)
 		return nil, nil, false
 	}

@@ -1,7 +1,7 @@
 package model
 
 // Device tests for the tiled Flash-Attention prefill kernel
-// (`shaders_bento/kernels/attn_gqa.bento`).
+// (`shaders/kernels/attn_gqa.bento`).
 //
 // Two layers of coverage:
 //
