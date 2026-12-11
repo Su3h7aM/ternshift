@@ -16,6 +16,11 @@ from time import perf_counter
 import unicodedata
 from urllib.request import urlopen
 
+if __package__:
+    from .llama_task_eval import run_llama_batch
+else:
+    from llama_task_eval import run_llama_batch
+
 
 ROOT = Path(__file__).resolve().parent.parent
 SELECTION = ROOT / "testdata/eval_selection.json"
@@ -308,6 +313,10 @@ def summarize(items):
 
 def run(args):
     started = perf_counter()
+    if args.engine == "llamacpp" and args.accuracy != "exact":
+        raise ValueError("--accuracy fast is a ternshift-only option")
+    if args.llama_cpu_moe < 0 or (args.llama_cpu_moe and args.engine == "ternshift"):
+        raise ValueError("--llama-cpu-moe requires a nonnegative layer count and --engine llamacpp")
     if args.quick and args.needle_32k:
         raise ValueError("--needle-32k requires the full suite")
     if args.needle_32k:
@@ -330,15 +339,17 @@ def run(args):
     if not grade_python("def stable_unique(items):\n    return list(dict.fromkeys(items))", sandbox):
         raise ValueError("Bubblewrap sandbox probe failed")
 
-    report = {"suite_version": SUITE_VERSION, "source_revisions": {name: source[0] for name, source in SOURCES.items()},
+    report = {"suite_version": SUITE_VERSION, "engine": args.engine,
+              "source_revisions": {name: source[0] for name, source in SOURCES.items()},
               "model": str(args.model.resolve()),
               "ngram": str(args.ngram.resolve()) if args.ngram else None, "accuracy": args.accuracy,
               "quick": args.quick, "needle_32k": args.needle_32k, "batches": [], "items": []}
     batches = [(items, 2048 if args.quick else 9216)]
     if extra:
         batches.append((extra, 36864))
+    engine_batch = run_llama_batch if args.engine == "llamacpp" else run_batch
     for batch, ctx in batches:
-        header, responses = run_batch(args, batch, ctx)
+        header, responses = engine_batch(args, batch, ctx)
         report["batches"].append(header)
         for item, response in zip(batch, responses, strict=True):
             check_needle_size(item, response)
@@ -370,6 +381,11 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--engine", choices=["ternshift", "llamacpp"], default="ternshift")
+    parser.add_argument("--llama-server", type=lambda path: str(Path(path).resolve()),
+                        default=str(Path.home() / "Projects/llama.cpp/build/bin/llama-server"))
+    parser.add_argument("--llama-cpu-moe", type=int, default=0, metavar="N",
+                        help="keep experts from the first N layers on the CPU (36 for Qwen4)")
     parser.add_argument("--ngram", type=Path)
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--needle-32k", action="store_true")

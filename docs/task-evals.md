@@ -55,3 +55,80 @@ For the 80 exam items, an exact McNemar power calculation at two-sided α = 0.05
 ## Batch inference format
 
 `ternshift infer-batch model.gguf --file requests.jsonl --ctx 2048` opens one model session and resets sequence state between requests. Write one object per line with `id`, `prompt` and either `choices` or `max_tokens`. Prompts are already rendered and can contain special tokens. Choices are literal single-token continuations. Generation stops at EOS, `<|im_end|>` or the specified limit. Standard output is JSONL with a session metadata record followed by one result per request in input order.
+
+## llama.cpp comparison
+
+Use the Vulkan build of `llama-server`. The December 11 comparison used `5825fefbc`, built on the evaluation host in `/path/to/llama.cpp/build/bin`. Set `LD_LIBRARY_PATH` if the binaries were moved after linking and still look for their shared libraries in the original build directory.
+
+```sh
+llama_bin="$HOME/Projects/llama.cpp/build/bin"
+export LD_LIBRARY_PATH="$llama_bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+mise run eval -- /path/to/lfm3.gguf --engine llamacpp \
+  --llama-server "$llama_bin/llama-server" \
+  --offline --reference build/lfm3-reference.json --output build/lfm3-llama.json
+mise run eval -- /path/to/qwen4-first-shard.gguf --engine llamacpp \
+  --llama-server "$llama_bin/llama-server" \
+  --llama-cpu-moe 36 --ngram /path/to/ngram.gguf \
+  --offline --reference build/qwen4-reference.json --output build/qwen4-llama.json
+```
+
+The adapter sends the same rendered ChatML, verifies each answer letter appends one token, and takes the raw first-token log probabilities from `/completion`. The server normalizes over the full vocabulary before returning the top 256 entries. If an answer is missing, the adapter repeats the prompt with a full-vocabulary response and records the retry. Generation uses temperature zero, seed 1 and the same token budgets. Prompt-cache reuse, context shifting, and multi-request batching are disabled.
+
+Both engines use the model weights as stored. The llama.cpp comparison uses eight threads, Vulkan layer offload, flash attention off, and `-b 64 -ub 64` for every prompt, including the needle. Qwen4 uses `-ncmoe 36` and the same Q8_0 PLE shard via `--ple`. Keep `-b 64 -ub 64`, use stock clocks and voltage on an idle machine, and check the kernel log for GPU resets before and after each run.
+
+### Perplexity
+
+Use the first 65,536 bytes of `$TERNSHIFT_BENCH_DIR/prompts/corpus.txt`, decoded as UTF-8, and omit the line containing `<|` so literal chat-control tokens do not affect the comparison. The resulting 65,258-byte corpus has SHA-256 `3594e462f19f90dc1cee93071a385742b51f83ec4f5b58ca9802c01d5bdd05d4`. For each model, the first 6,144 token IDs match between engines. Both score 3,069 next tokens in the second halves of three 2,048-token windows.
+
+```sh
+head -c 65536 $TERNSHIFT_BENCH_DIR/prompts/corpus.txt | sed '/<|/d' > "$corpus"
+build/ternshift perplexity "$model" --file "$corpus" --chunks 3 --ctx 2048 \
+  --profile performance --device vk --threads 8
+"$llama_bin/llama-perplexity" -m "$model" -f "$corpus" \
+  --chunks 3 --no-escape -c 2048 -dev Vulkan0 -ngl 99 -fit off -fa off \
+  -b 64 -ub 64 -t 8 -tb 8 --no-warmup
+```
+
+For Qwen4, append `--ngram "$ple"` to ternshift and `-ncmoe 36 --ple "$ple"` to llama.cpp.
+
+### RX 580 results, December 11, 2026
+
+Ternshift `d05c8d5` used `-o:speed -microarch:native -no-bounds-check`, the Performance profile and `TERNSHIFT_NO_DISK_CACHE=1`. The llama.cpp `5825fefbc` build used Release, native CPU instructions and Vulkan. Both used eight threads on an idle Ryzen 7 5700X with the RX 580 at the fixed 1340 MHz / 1080 mV profile. Model files started cold by `fincore`. Full-suite context capacity was 9,216. Task wall time includes model loading and grading.
+
+The throughput probe uses the same raw prompt and identical prompt token IDs within each model, context capacity 2,048, greedy decoding and a cap of 65 generated tokens. The prompts are `$TERNSHIFT_BENCH_DIR/prompts/prompt-lfm-1024.txt` and `prompt-gsq-1024.txt`. Rates come from the native `ternshift run` and `llama-completion` timing summaries in one uninstrumented run per engine. Decode timing covers 64 steps after the first token. Both rates exclude model loading. The probe pairs started at 50–53 °C in `high` DPM mode, with the same 1340 MHz / 1080 mV core setting. The rates describe these configurations, including the llama.cpp microbatch cap and each engine's Qwen4 expert placement.
+
+#### LFM3 1.7B BR Q4_K_S
+
+| Measure | ternshift | llama.cpp |
+|---|---:|---:|
+| ENEM | 24/48 | 24/48 |
+| POSCOMP | 13/32 | 14/32 |
+| Agent tasks | 3/6 | 3/6 |
+| 8K needle | 1/1 | 1/1 |
+| Total | 41/87 | 42/87 |
+| Task wall time | 30.2 s | 41.8 s |
+| PPL | 28.7052 | 28.7205 |
+| Prefill, 1,012 tokens | 1,142.34 tok/s | 793.76 tok/s |
+| Decode, 64 steps | 130.34 tok/s | 123.30 tok/s |
+
+The 8K prompt was 8,177 tokens in both engines. The sole flip from ternshift to llama.cpp was `poscomp/POSCOMP_2023_8`, wrong→right. The exam delta was +1.25 percentage points and the exact McNemar p-value was 1.00 on exams and on the full suite. The PPL difference was +0.05% on this corpus.
+
+#### Qwen4 35B-A3B GSQ-RCO IQ3_XXS
+
+| Measure | ternshift | llama.cpp |
+|---|---:|---:|
+| ENEM | 38/48 | 39/48 |
+| POSCOMP | 25/32 | 25/32 |
+| Agent tasks | 4/6 | 3/6 |
+| 8K needle | 1/1 | 1/1 |
+| Total | 68/87 | 68/87 |
+| Task wall time | 187.2 s | 570.9 s |
+| PPL | 6.1107 | 6.1501 |
+| Prefill, 1,030 tokens | 81.91 tok/s | 47.78 tok/s |
+| Decode, 64 steps | 32.31 tok/s | 18.21 tok/s |
+
+The 8K prompt was 8,178 tokens in both engines. The optional 32K probe was outside this comparison's GPU window. The PPL difference was +0.64% on this corpus. The host reported `high` DPM mode for the llama.cpp PPL run and `manual` for the ternshift run, with the same 1340 MHz / 1080 mV core setting.
+
+Going from ternshift to llama.cpp, `enem/2022/questao_140` and `tool-call/1` flipped right→wrong. The tool-call arguments were correct inside a Markdown fence, which fails the strict JSON grader. `enem/2023/questao_99` and `enem/2023/questao_108` flipped wrong→right. The exam delta was +1.25 percentage points and the overall delta was zero. Both exact McNemar p-values were 1.00.
+
+Neither model's exam delta clears the suite's noise floor. The 80 exam items have about 80% power to detect a 15 percentage-point difference at 20% paired discordance. The PPL values describe this corpus, and the per-task scores describe these fixed items.
