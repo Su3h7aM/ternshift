@@ -98,7 +98,7 @@ usage:
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile performance]
-      [--accuracy exact|fast] [--profile-vk]
+      [--accuracy exact|fast] [--profile-vk] [--metrics] [--metrics-json <path>]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N]

@@ -23,7 +23,10 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 // is exactly the reference protocol, which is why the number is comparable to the
 // llama.cpp baseline.
 command_perplexity :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", NGRAM_OPTION})
+	options := options_parse(
+		args,
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION},
+	)
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -61,6 +64,10 @@ command_perplexity :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	// `--metrics` reports per-submission GPU times for the scoring prefill.
+	capture: Run_Metrics
+	defer metrics_cleanup(&capture)
+	metrics_attach(&capture, session, metrics_options(&options, profile))
 
 	// The window must fit the context the engine was actually sized for, which
 	// is `--ctx` clamped to the model's trained context.
@@ -81,6 +88,7 @@ command_perplexity :: proc(args: []string) {
 	started := time.tick_now()
 	acc, squared, wanted := perplexity_eval(session, ids, ctx, chunks)
 	wall := seconds_since(started)
+	metrics_finish(session, "perplexity", wanted*ctx, nil, nil)
 	if wanted == 0 {
 		fail(fmt.tprintf("the corpus tokenizes to %d tokens, fewer than one --ctx chunk", len(ids)))
 	}
@@ -137,8 +145,10 @@ perplexity_eval :: proc(
 	for chunk in 0 ..< wanted {
 		base := chunk*ctx
 		session_reset(session)
+		step := metrics_step_begin(session, .Prefill)
 		session_forward_tokens(session, ids[base:base + context_only], 0, false)
 		session_forward_all_logits(session, ids[base + context_only:base + ctx], context_only, out)
+		metrics_step_end(session, .Prefill, step, 0, ctx)
 		for index in 0 ..< evaluated {
 			target := ids[base + context_only + index + 1]
 			loss := model.cross_entropy_loss(out[index*vocab:(index + 1)*vocab], target)
