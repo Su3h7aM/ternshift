@@ -954,9 +954,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// `TERNSHIFT_QWEN4_GEMV_LANES`.
 	gemv_lanes_dense:                [Qwen4_Vk_Hybrid_Gemv]int,
 	gemv_lanes_moe:                  [Qwen4_Vk_Hybrid_Gemv]int,
-	// Keeps small verify windows on GEMV-M instead of the per-token GEMV
-	// (`TERNSHIFT_QWEN4_VERIFY_GEMV_M=1`, for A/B of the GEMV-M kernels).
-	verify_force_gemv_m:             bool,
+	// Blocks on per-layer decode route waits without polling first
+	// (`TERNSHIFT_QWEN4_DECODE_SPIN=0`, for A/B).
+	decode_spin_disabled:            bool,
 	decode_max_promotions_per_token: int,
 	promote_hysteresis_margin:       u32,
 	residency_phase:                 Qwen4_Residency_Phase,
@@ -1028,7 +1028,7 @@ qwen4_vk_hybrid_init :: proc(
 	built.profile_enabled = options.profile
 	built.freeze_promotions = options.freeze_promotions
 	qwen4_vk_hybrid_parse_gemv_lanes(&built, os.get_env("TERNSHIFT_QWEN4_GEMV_LANES", context.temp_allocator))
-	built.verify_force_gemv_m = os.get_env("TERNSHIFT_QWEN4_VERIFY_GEMV_M", context.temp_allocator) != ""
+	built.decode_spin_disabled = os.get_env("TERNSHIFT_QWEN4_DECODE_SPIN", context.temp_allocator) == "0"
 	built.decode_max_promotions_per_token = QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
 	built.residency_profile = options.residency_profile

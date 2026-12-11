@@ -79,6 +79,22 @@ Qwen4_Vk_Decode_Graph :: struct {
 @(private)
 QWEN4_DECODE_PREDICATED_ENV :: "TERNSHIFT_QWEN4_DECODE_PREDICATED"
 
+// QWEN4_VK_DECODE_SPIN_NS bounds the poll on each per-layer route wait in
+// Performance decode; a layer's route takes 0.3-0.8 ms on the RX 580.
+@(private)
+QWEN4_VK_DECODE_SPIN_NS :: u64(2_000_000)
+
+// qwen4_vk_decode_spin_ns is the per-layer route-wait poll: on in
+// Performance, off in Balanced (which must leave the CPU to other work) and
+// when `TERNSHIFT_QWEN4_DECODE_SPIN=0`.
+@(private)
+qwen4_vk_decode_spin_ns :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
+	if executor.ctx.low_priority || executor.decode_spin_disabled {
+		return 0
+	}
+	return QWEN4_VK_DECODE_SPIN_NS
+}
+
 @(private)
 qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
 	if !executor.ctx.caps.timeline_semaphore || !qwen4_router_on_gpu(executor.router_mode) ||
@@ -541,7 +557,10 @@ qwen4_vk_decode_graph_run_per_layer :: proc(
 		graph.submitted += 1
 		executor.counters.expert_dispatches += u64(2*len(graph.groups)+5)
 		wait_start := qwen4_vk_hybrid_tick(executor)
-		if wait_err := vk.wait_timeline_semaphore(&executor.ctx, graph.ready, graph.ready_value, "Qwen4 decode routes", layer); wait_err != .None {
+		if wait_err := vk.wait_timeline_semaphore(
+			&executor.ctx, graph.ready, graph.ready_value, "Qwen4 decode routes", layer,
+			qwen4_vk_decode_spin_ns(executor),
+		); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
 		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)

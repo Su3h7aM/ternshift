@@ -2260,23 +2260,18 @@ qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, 
 // projection through GEMV-M when the small-token fast path applies and
 // through the tiled GEMM otherwise.
 // qwen4_vk_hybrid_batch_prefer_per_token picks the single-token GEMV per
-// row over GEMV-M for small verify windows where it is measured faster. On the
-// RX 580 (GSQ-RCO, M=2 verify) the GEMV-M kernels ran at 21 GB/s (IQ4_XS),
-// 20 GB/s (BF16) and 38 GB/s (Q8_0) against 163, 108 and 126 GB/s for the
-// single-token GEMV, so M single-token passes cost less up to M=5 for IQ4_XS
-// and up to M=3 for Q8_0. Their shared-strip GEMV-M still measured 52 and
-// 34 GB/s; BF16's reached 87 GB/s and beats the per-token GEMV, so BF16
-// keeps GEMV-M. The single-token path is also exactly the M=1 arithmetic.
+// row over GEMV-M for verify windows where that is measured faster. On the
+// RX 580 (GSQ-RCO, M=2 verify) the IQ4_XS and Q8_0 GEMV-M kernels reached 52
+// and 33 GB/s (shared strip; an aligned-load Q8_0 rewrite did not help)
+// against 163 and 126 GB/s for the single-token GEMV, so up to M=5 the
+// per-token passes cost less. BF16's shared strip reached 87 GB/s and beats
+// its per-token GEMV, so BF16 keeps GEMV-M. The single-token path is also
+// exactly the M=1 arithmetic.
 @(private)
-qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int, force_gemv_m := false) -> bool {
-	if force_gemv_m {
-		return false
-	}
+qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int) -> bool {
 	#partial switch kernel {
-	case .IQ4_XS:
+	case .IQ4_XS, .Q8_0:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
-	case .Q8_0:
-		return tokens <= 3
 	}
 	return false
 }
@@ -2316,7 +2311,7 @@ qwen4_vk_hybrid_batch_project :: proc(
 	rows, cols, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens, executor.verify_force_gemv_m) {
+	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens) {
 		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
 	}
 	for token in 0 ..< tokens {
@@ -2420,7 +2415,7 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, executor.verify_force_gemv_m) {
+	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens) {
 		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
 			return err
 		}

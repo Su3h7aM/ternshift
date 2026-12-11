@@ -1,6 +1,8 @@
 package vk
 
+import "base:intrinsics"
 import "core:fmt"
+import "core:time"
 import "vendor:vulkan"
 
 // A primary command buffer being recorded. One Command is one submission: begin
@@ -587,9 +589,29 @@ wait_timeline_semaphore :: proc(
 	value: u64,
 	label: string = "timeline semaphore",
 	layer: Maybe(int) = nil,
+	spin_ns: u64 = 0,
 ) -> Vk_Error {
 	if err := submission_status(ctx); err != .None {
 		return err
+	}
+	// A short poll first: for sub-millisecond waits the kernel wake-up of a
+	// blocking wait is a large share of the round trip. Past `spin_ns` the
+	// wait blocks as usual, so a long or hung submission costs no CPU.
+	if spin_ns > 0 {
+		start := time.tick_now()
+		for {
+			counter: u64
+			if vulkan.GetSemaphoreCounterValue(ctx.device, semaphore, &counter) != .SUCCESS {
+				break
+			}
+			if counter >= value {
+				return .None
+			}
+			if u64(time.tick_since(start)) >= spin_ns {
+				break
+			}
+			intrinsics.cpu_relax()
+		}
 	}
 	wait_semaphore := semaphore
 	wait_value := value
