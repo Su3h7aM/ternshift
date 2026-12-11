@@ -23,9 +23,8 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	}
 	ctx: vk.Compute_Context
 	budgets: [2]vk.Submit_Budget
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 64)
-	testing.expect_value(t, budgets[0].work, vk.PERFORMANCE_PREFILL_WORK)
-	budgets[0].work = budgets[0].class_max
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
+	testing.expect_value(t, budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
 	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, &budgets) < 512)
 	ctx.low_priority = true
@@ -38,11 +37,11 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 64)
 	ctx.low_priority = false
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, &budgets), 4)
-	testing.expect_value(t, budgets[0].work, vk.PERFORMANCE_PREFILL_WORK)
+	testing.expect_value(t, budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 
 	plans := [?]struct{balanced: bool, tokens: int, chunks: []int}{
-		{false, 92, {64, 28}},
-		{false, 505, {64, 64, 128, 128, 121}},
+		{false, 92, {92}},
+		{false, 505, {505}},
 		{true, 92, {92}},
 		{true, 505, {128, 128, 128, 121}},
 	}
@@ -81,6 +80,6 @@ test_qwen4_prefill_restart_reseeds_budgets :: proc(t: ^testing.T) {
 	qwen4_state_reset(&state)
 	testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &state, true), Qwen4_Vk_Hybrid_Error.None)
 	qwen4_vk_hybrid_prefill_rows(&executor.ctx, &weights.cfg, 16, 0, true, &batch.prefill_budgets)
-	testing.expect_value(t, batch.prefill_budgets[0].work, vk.PERFORMANCE_PREFILL_WORK)
+	testing.expect_value(t, batch.prefill_budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 	testing.expect_value(t, batch.prefill_budgets[1].work, vk.PERFORMANCE_PREFILL_WORK)
 }

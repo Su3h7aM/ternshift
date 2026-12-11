@@ -60,7 +60,15 @@ import vk "../vk"
 // `QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES`, keeping the default auto budget
 // under 4,750 MiB accounted.
 
-QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
+// QWEN4_VK_HYBRID_BATCH_MAX_TOKENS is the largest prefill chunk. Larger chunks
+// give each routed expert more rows per grouped GEMM and stream each missed
+// expert once for more tokens, at the cost of token-major scratch that grows
+// linearly (see the reserve below). Build with
+// `-define:TERNSHIFT_QWEN4_PREFILL_CHUNK=1024` (a power of two, 512..2048) to
+// measure the trade-off.
+QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: #config(TERNSHIFT_QWEN4_PREFILL_CHUNK, 512)
+#assert(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS >= 512 && QWEN4_VK_HYBRID_BATCH_MAX_TOKENS <= 2048)
+#assert(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS & (QWEN4_VK_HYBRID_BATCH_MAX_TOKENS-1) == 0)
 QWEN4_BALANCED_PREFILL_ROWS :: 128
 QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 
@@ -68,7 +76,7 @@ QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 QWEN4_BALANCED_PREFILL_SCORE_ROWS :: 16
 
 @(private)
-QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: u64(1) << 34
+QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: (u64(1) << 34) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
 
 // QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS bounds the mapped logits buffer below
 // common Vulkan storage-buffer range limits while retaining token-parallel
@@ -128,7 +136,7 @@ QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS :: 32
 // scratch, the QSA pack/attention rows ride the recurrent-only GDN buffers
 // (a layer is never both kinds), and the MoE gate/up/swizzle rows ride each
 // other in submission order.
-QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES :: u64(192) << 20
+QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES :: (u64(192) << 20) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
 
 @(private)
 Qwen4_Vk_Hybrid_Batch_Gemm_Params12 :: struct #packed {
@@ -4541,7 +4549,10 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 			budgets[0] = vk.submit_budget_init(policy, QWEN4_BALANCED_PREFILL_DISPATCH_WORK, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
 			budgets[1] = vk.submit_budget_init(policy, vk.BALANCED_PREFILL_WORK, vk.BALANCED_PREFILL_WORK)
 		} else {
-			budgets[0] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
+			// Performance starts at the full chunk: ramping up from small
+			// chunks gave the first quarter of a 2K prompt only a few rows per
+			// expert. Observed submission times still shrink it when needed.
+			budgets[0] = vk.submit_budget_init(policy, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 			budgets[1] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, vk.PERFORMANCE_PREFILL_WORK)
 		}
 	}
