@@ -17,6 +17,11 @@ Buffer_Kind :: enum u8 {
 	// memory. Writers must record `cmd_barrier_host_read` before the host reads.
 	Readback,
 	Staging_GTT,
+	// Small host-written tables the device reads often: prefers memory that
+	// is both device-local and host-visible (the BAR heap), so the GPU reads
+	// VRAM and the host writes without a copy. Falls back to any host-visible
+	// coherent memory.
+	Device_Mapped,
 }
 
 // A Vulkan buffer plus its bound memory. `mapped` is non-nil exactly when the
@@ -27,6 +32,8 @@ Buffer :: struct {
 	size:   u64,
 	kind:   Buffer_Kind,
 	mapped: rawptr,
+	// Property flags of the memory type the allocation landed in.
+	memory_flags: vulkan.MemoryPropertyFlags,
 }
 
 // Direction of a staged host/device transfer.
@@ -97,6 +104,7 @@ create_buffer :: proc(
 		result = vulkan.AllocateMemory(ctx.device, &allocate_info, nil, &buffer.memory)
 		ctx.last_result = result
 		if result != .ERROR_OUT_OF_DEVICE_MEMORY {
+			buffer.memory_flags = ctx.memory_properties.memoryTypes[memory_type].propertyFlags
 			break
 		}
 		type_bits &= ~(u32(1) << memory_type)
@@ -356,6 +364,8 @@ select_memory_type :: proc(
 			score = int(.DEVICE_LOCAL not_in flags)
 		case .Readback:
 			score = 2 * int(.HOST_CACHED in flags) + int(.DEVICE_LOCAL not_in flags)
+		case .Device_Mapped:
+			score = int(.DEVICE_LOCAL in flags)
 		}
 		if score > best_score || (score == best_score && heap_size > best_heap_size) {
 			memory_type = index

@@ -1,6 +1,7 @@
 package model
 
 import "core:math"
+import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:thread"
@@ -218,6 +219,16 @@ Qwen4_Vk_Hybrid_Batch_Gemm_Params12 :: struct #packed {
 	rows:   u32,
 	cols:   u32,
 	tokens: u32,
+}
+
+// Push constants of the indexed expert GEMMs (`gemm_iq_indexed.bento`).
+@(private)
+Qwen4_Vk_Hybrid_Batch_Gemm_Indexed_Params :: struct #packed {
+	rows:             u32,
+	cols:             u32,
+	tokens:           u32,
+	row_id_base:      u32,
+	out_token_offset: u32,
 }
 
 @(private)
@@ -458,6 +469,16 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	offload_scratch:       vk.Buffer,
 	offload_staging:       vk.Buffer,
 	offload_stream:        vk.Transfer_Stream,
+	// Indexed expert GEMMs (IQ formats): a bucket reads its token rows straight
+	// from `ffn_mixed_b` through `row_ids_b` and writes its down rows straight
+	// into `moe_out_b`, with no gather or scatter copy. `row_ids_b` holds this
+	// layer's route entries' token indices, then an identity run of
+	// `max_tokens` rows for the down projection.
+	indexed_pipes:         [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	row_ids_b:             vk.Buffer,
+	row_ids_identity:      int,
+	offload_indexed:       [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]Qwen4_Vk_Hybrid_Batch_Expert_Sets,
+	offload_indexed_ready: bool,
 	offload_slots:         int,
 	offload_scratch_slots: int,
 	offload_gate:          [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]vulkan.DescriptorSet,
@@ -786,6 +807,9 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	for &pipeline in scratch.grouped_pipes {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
+	for &pipeline in scratch.indexed_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.argmax_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gdn_prefill_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.combine_pipe)
@@ -833,6 +857,29 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
+	// Indexed expert GEMMs, optional: without one a bucket keeps the gather
+	// and scatter copies around the plain GEMM.
+	indexed_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
+		{.IQ4_XS, "qwen4_gemm_indexed_iq4_xs.spv", 0},
+		{.IQ2_S, "qwen4_gemm_indexed_iq2_s.spv", 2048},
+		{.IQ3_S, "qwen4_gemm_indexed_iq3_s.spv", 512},
+		{.IQ2_XXS, "qwen4_gemm_indexed_iq2_xxs.spv", 512},
+		{.IQ2_XS, "qwen4_gemm_indexed_iq2_xs.spv", 1024},
+		{.IQ3_XXS, "qwen4_gemm_indexed_iq3_xxs.spv", 256},
+		{.IQ1_S, "qwen4_gemm_indexed_iq1_s.spv", 1024},
+		{.IQ1_M, "qwen4_gemm_indexed_iq1_m.spv", 1024},
+	}
+	for entry in indexed_entries {
+		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
+		   (entry.tiled_grid_words != 0 && !qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words)) {
+			continue
+		}
+		last_result := executor.ctx.last_result
+		last_vk_error := executor.last_vk_error
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.indexed_pipes[int(entry.kernel)], entry.name, 4, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Indexed_Params)))
+		executor.ctx.last_result = last_result
+		executor.last_vk_error = last_vk_error
+	}
 	// Grouped expert GEMMs, optional: without one a layer keeps the
 	// per-bucket dispatches.
 	grouped_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
@@ -852,7 +899,7 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		}
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[int(entry.kernel)], entry.name, 4, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[int(entry.kernel)], entry.name, 5, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
@@ -1098,6 +1145,15 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.head_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_layer_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_in_b, &batch.attn_mixed_b, width*max_tok)
+	batch.row_ids_identity = max_tok*cfg.expert_used_count
+	qwen4_vk_hybrid_create_buffer(executor, &batch.row_ids_b, u64(batch.row_ids_identity+max_tok)*size_of(u32), .Device_Mapped) or_return
+	row_ids := slice.from_ptr((^u32)(batch.row_ids_b.mapped), batch.row_ids_identity+max_tok)
+	for &value, index in row_ids[batch.row_ids_identity:] {
+		value = u32(index)
+	}
+	if executor.profile_enabled {
+		fmt.eprintfln("Qwen4 expert row table: %d KiB, memory %v", batch.row_ids_b.size >> 10, batch.row_ids_b.memory_flags)
+	}
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.q_packed_b, &batch.gdn_conv_in_b, 2*q_dim*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.attn_out_b, &batch.gdn_out_b, q_dim*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_gate_b, &batch.moe_gate_b, cfg.shared_ff_len*max_tok)
@@ -1296,14 +1352,15 @@ qwen4_vk_hybrid_batch_create_grouped_sets :: proc(executor: ^Qwen4_Vk_Hybrid_Exe
 	region := u64(QWEN4_VK_HYBRID_GROUPED_MAX_TILES*QWEN4_VK_HYBRID_GROUPED_TILE_BYTES)
 	for &chunk_sets, chunk in batch.grouped_sets {
 		for projection in 0 ..< 3 {
-			act := projection == 2 ? &batch.moe_sw_b : &batch.moe_in_b
+			act := projection == 2 ? &batch.moe_sw_b : &batch.ffn_mixed_b
 			out := projection == 0 ? &batch.moe_gate_b : (projection == 1 ? &batch.moe_up_b : &batch.moe_out_b)
 			for slot in 0 ..< 2 {
-				ranges := [4]vk.Buffer_Range{
+				ranges := [5]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_whole(&executor.slab_pool[chunk]),
 					qwen4_vk_hybrid_batch_whole(act),
 					qwen4_vk_hybrid_batch_whole(out),
 					qwen4_vk_hybrid_batch_range(&batch.grouped_tiles, qwen4_vk_hybrid_batch_grouped_region(slot, projection), region),
+					qwen4_vk_hybrid_batch_whole(&batch.row_ids_b),
 				}
 				set, err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, layout, ranges[:])
 				if err != .None {
@@ -1510,6 +1567,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				batch.offload_up[scratch_slot] = offload_sets.up
 				batch.offload_down[scratch_slot] = offload_sets.down
 			}
+			qwen4_vk_hybrid_batch_make_offload_indexed_sets(executor, batch) or_return
 		}
 		qwen4_vk_hybrid_batch_create_grouped_sets(executor, batch) or_return
 	}
@@ -3409,13 +3467,22 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 	if err := qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(bucket.expert_id), staging_buf.mapped, base); err != .None {
 		return err
 	}
-	qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
+	indexed := qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count)
+	if !indexed {
+		qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
+	}
 	// Host writes and the previous bucket's compute reads both precede this
 	// bucket's transfer; the transfer write then precedes its GEMMs.
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_batch_host_to_transfer(command)
 	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &batch.offload_scratch, 0, executor.slab_stride)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
+	if indexed {
+		return qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
+			executor, batch, command, bucket, gpu_offset,
+			gate_kernel, up_kernel, down_kernel, batch.offload_indexed[0],
+		)
+	}
 	sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
 		gate = batch.offload_gate[0],
 		up   = batch.offload_up[0],
@@ -3756,7 +3823,8 @@ Qwen4_Vk_Hybrid_Grouped_Kernels :: struct {
 qwen4_vk_hybrid_batch_grouped_kernels :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer: int,
 ) -> (kernels: Qwen4_Vk_Hybrid_Grouped_Kernels, ok: bool) {
-	if batch.grouped_disabled || len(batch.grouped_sets) == 0 || batch.grouped_tiles.mapped == nil {
+	if batch.grouped_disabled || len(batch.grouped_sets) == 0 || batch.grouped_tiles.mapped == nil ||
+	   batch.row_ids_b.mapped == nil {
 		return
 	}
 	cfg := &executor.weights.cfg
@@ -3819,28 +3887,13 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	ff := cfg.expert_ff_len
-	row_bytes := vulkan.DeviceSize(width)*size_of(f32)
-	// Gather every bucket's token rows contiguously, bucket after bucket.
-	qwen4_vk_hybrid_cmd_copy_begin(command)
-	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
-	filled := 0
+	// Gate and up read each bucket's token rows from `ffn_mixed_b` through the
+	// layer's row table (`row_ids_b`, filled in moe_begin); down reads the
+	// wave-contiguous SwiGLU rows through the table's identity run. No copies.
 	wave_rows := 0
 	for entry in wave {
-		entries := batch.routes.entries[int(entry.bucket.offset):][:int(entry.bucket.count)]
-		for route in entries {
-			if filled == len(regions) {
-				vulkan.CmdCopyBuffer(command.buffer, batch.ffn_mixed_b.handle, batch.moe_in_b.handle, u32(filled), &regions[0])
-				filled = 0
-			}
-			regions[filled] = {vulkan.DeviceSize(route.token_idx)*row_bytes, vulkan.DeviceSize(wave_rows)*row_bytes, row_bytes}
-			filled += 1
-			wave_rows += 1
-		}
+		wave_rows += int(entry.bucket.count)
 	}
-	if filled > 0 {
-		vulkan.CmdCopyBuffer(command.buffer, batch.ffn_mixed_b.handle, batch.moe_in_b.handle, u32(filled), &regions[0])
-	}
-	qwen4_vk_hybrid_cmd_copy_end(command, false)
 
 	// Tile tables, ordered by slab chunk so each chunk's dispatch reads one range.
 	chunks := len(batch.grouped_sets)
@@ -3868,6 +3921,8 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 				if slab.chunk == chunk {
 					weight_base := u32(slab.offset + projection_offsets[projection])
 					out_offset := projection == 2 ? u32(entry.gpu_offset - row) : 0
+					// u32 wrapping: row_ids[row_base + token] is the bucket's entry.
+					row_base := projection == 2 ? u32(batch.row_ids_identity) : u32(int(entry.bucket.offset)) - u32(row)
 					for token := row; token < row+count; token += QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS {
 						for row_tile in 0 ..< row_tiles {
 							if tile >= QWEN4_VK_HYBRID_GROUPED_MAX_TILES {
@@ -3879,7 +3934,7 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 							words[2] = u32(token)
 							words[3] = u32(row+count)
 							words[4] = out_offset
-							words[5] = 0
+							words[5] = row_base
 							words[6] = 0
 							words[7] = 0
 							tile += 1
@@ -4193,16 +4248,23 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		for k in 0 ..< batch_n {
 			bucket := offload_buckets[idx+k]
 			s := (idx+k)%scratch_slots
-			qwen4_vk_hybrid_batch_gather_bucket_rows(batch, &command, bucket, width)
-			sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
-				gate = batch.offload_gate[s],
-				up   = batch.offload_up[s],
-				down = batch.offload_down[s],
+			if qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, int(bucket.count)) {
+				qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
+					executor, batch, &command, bucket, gpu_offset,
+					gate_kernel, up_kernel, down_kernel, batch.offload_indexed[s],
+				) or_return
+			} else {
+				qwen4_vk_hybrid_batch_gather_bucket_rows(batch, &command, bucket, width)
+				sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
+					gate = batch.offload_gate[s],
+					up   = batch.offload_up[s],
+					down = batch.offload_down[s],
+				}
+				qwen4_vk_hybrid_batch_record_expert_bucket(
+					executor, batch, &command, bucket, gpu_offset,
+					gate_kernel, up_kernel, down_kernel, sets,
+				) or_return
 			}
-			qwen4_vk_hybrid_batch_record_expert_bucket(
-				executor, batch, &command, bucket, gpu_offset,
-				gate_kernel, up_kernel, down_kernel, sets,
-			) or_return
 			gpu_offset += int(bucket.count)
 		}
 		sig_val := needs_signal ? (stream.compute_submitted + 1) : 0
@@ -4439,6 +4501,14 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	}
 	if !qwen4_batch_routes_build(routes, tokens, batch.route_ids[:tokens*cfg.expert_used_count], batch.route_weights[:tokens*cfg.expert_used_count]) {
 		return .Unsupported_Weights
+	}
+	// The previous layer's expert submissions have all retired, so the row
+	// table is free to rewrite.
+	if batch.row_ids_b.mapped != nil && len(routes.entries) <= batch.row_ids_identity {
+		row_ids := slice.from_ptr((^u32)(batch.row_ids_b.mapped), len(routes.entries))
+		for entry, index in routes.entries {
+			row_ids[index] = u32(entry.token_idx)
+		}
 	}
 	moe.gpu_entries, moe.cpu_entries = qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, mode == .Prefill) or_return
 	shared_bias_gpu := layer_data.shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
@@ -4781,7 +4851,11 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 		   !qwen4_vk_hybrid_batch_gemm_capable(executor.output_kernel, width) {
 			return .Unsupported_Weights
 		}
-		if !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens) {
+		// Small verify windows of a Q8_0 or IQ4_XS head take the per-token GEMV
+		// like the trunk projections (`prefer_per_token`).
+		if !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens) ||
+		   (mode == .Verify && tokens <= len(batch.output_gemv_b) &&
+		    qwen4_vk_hybrid_batch_prefer_per_token(executor.output_kernel, tokens)) {
 			for token in 0 ..< tokens {
 				qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, batch.output_gemv_b[token], cfg.vocab_size, width, token*cfg.vocab_size) or_return
 			}
@@ -5836,4 +5910,117 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	return qwen4_vk_hybrid_replay_tokens(
 		executor, state, scratch, pool, committed_tokens[:accepted_count], base_pos,
 	)
+}
+
+// qwen4_vk_hybrid_batch_make_offload_indexed_sets binds each offload scratch
+// slot for the indexed expert GEMMs: gate and up read `ffn_mixed_b` rows
+// through `row_ids_b`, down reads `moe_sw_b` and writes `moe_out_b`. Every
+// indexed pipeline declares the same four bindings.
+@(private)
+qwen4_vk_hybrid_batch_make_offload_indexed_sets :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+) -> Qwen4_Vk_Hybrid_Error {
+	layout: ^vk.Compute_Pipeline
+	for &pipe in batch.indexed_pipes {
+		if pipe.pipeline != 0 {
+			layout = &pipe
+			break
+		}
+	}
+	if layout == nil || batch.row_ids_b.handle == 0 {
+		return .None
+	}
+	for scratch_slot in 0 ..< batch.offload_scratch_slots {
+		offset := u64(scratch_slot)*executor.slab_stride
+		gate := [4]vk.Buffer_Range{
+			qwen4_vk_hybrid_batch_range(&batch.offload_scratch, offset, executor.gate_capacity),
+			qwen4_vk_hybrid_batch_whole(&batch.ffn_mixed_b),
+			qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
+			qwen4_vk_hybrid_batch_whole(&batch.row_ids_b),
+		}
+		up := [4]vk.Buffer_Range{
+			qwen4_vk_hybrid_batch_range(&batch.offload_scratch, offset+executor.up_offset, executor.up_capacity),
+			qwen4_vk_hybrid_batch_whole(&batch.ffn_mixed_b),
+			qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
+			qwen4_vk_hybrid_batch_whole(&batch.row_ids_b),
+		}
+		down := [4]vk.Buffer_Range{
+			qwen4_vk_hybrid_batch_range(&batch.offload_scratch, offset+executor.down_offset, executor.down_capacity),
+			qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
+			qwen4_vk_hybrid_batch_whole(&batch.moe_out_b),
+			qwen4_vk_hybrid_batch_whole(&batch.row_ids_b),
+		}
+		sets := &batch.offload_indexed[scratch_slot]
+		sets.gate = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, layout, gate[:]) or_return
+		sets.up = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, layout, up[:]) or_return
+		sets.down = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, layout, down[:]) or_return
+	}
+	batch.offload_indexed_ready = true
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_indexed_usable reports whether an offloaded bucket of
+// `count` rows takes the indexed GEMMs: all three kernels have an indexed
+// pipeline and the bucket is past the GEMV-M sizes, which keep the copies.
+@(private)
+qwen4_vk_hybrid_batch_indexed_usable :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	gate, up, down: Qwen4_Vk_Hybrid_Gemv,
+	count: int,
+) -> bool {
+	cfg := &executor.weights.cfg
+	return batch.offload_indexed_ready && count > 0 && count <= batch.max_tokens &&
+		batch.indexed_pipes[int(gate)].pipeline != 0 && batch.indexed_pipes[int(up)].pipeline != 0 &&
+		batch.indexed_pipes[int(down)].pipeline != 0 &&
+		!qwen4_vk_hybrid_batch_gemv_m_capable(batch, gate, cfg.embedding_length, count) &&
+		!qwen4_vk_hybrid_batch_gemv_m_capable(batch, down, cfg.expert_ff_len, count)
+}
+
+@(private)
+qwen4_vk_hybrid_batch_dispatch_gemm_indexed :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	kernel: Qwen4_Vk_Hybrid_Gemv,
+	set: vulkan.DescriptorSet,
+	rows, cols, tokens, row_id_base, out_token_offset: int,
+) {
+	pipeline := &batch.indexed_pipes[int(kernel)]
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, set)
+	params := Qwen4_Vk_Hybrid_Batch_Gemm_Indexed_Params{
+		rows = u32(rows), cols = u32(cols), tokens = u32(tokens),
+		row_id_base = u32(row_id_base), out_token_offset = u32(out_token_offset),
+	}
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, u32(qwen4_vk_hybrid_batch_ceil(rows, 128)), u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)))
+}
+
+// qwen4_vk_hybrid_batch_record_expert_bucket_indexed runs one bucket through
+// the indexed GEMMs: gate and up read the bucket's token rows from
+// `ffn_mixed_b` by route entry, and down writes its rows straight to
+// `moe_out_b` at `gpu_offset`. No transfer touches the bucket.
+@(private)
+qwen4_vk_hybrid_batch_record_expert_bucket_indexed :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	bucket: Qwen4_Route_Bucket,
+	gpu_offset: int,
+	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
+	sets: Qwen4_Vk_Hybrid_Batch_Expert_Sets,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	ff := cfg.expert_ff_len
+	count := int(bucket.count)
+	qwen4_vk_hybrid_batch_dispatch_gemm_indexed(batch, command, gate_kernel, sets.gate, ff, width, count, int(bucket.offset), 0)
+	qwen4_vk_hybrid_batch_dispatch_gemm_indexed(batch, command, up_kernel, sets.up, ff, width, count, int(bucket.offset), 0)
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_gemm_indexed(batch, command, down_kernel, sets.down, width, ff, count, batch.row_ids_identity, gpu_offset)
+	vk.cmd_barrier_compute(command)
+	return .None
 }

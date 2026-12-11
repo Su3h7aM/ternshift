@@ -1,6 +1,8 @@
 package vk
 
+import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:slice"
 import "core:testing"
 import "../quant"
@@ -242,5 +244,358 @@ qwen4_gemm_iq_tiled_matches_dequantized :: proc(t: ^testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The per-bucket IQ GEMMs must be bitwise reproducible at expert shapes and
+// prefill bucket sizes: the same weights and activations, dispatched again,
+// give the same bits. Weight bytes are arbitrary; only repeatability counts.
+@(test)
+qwen4_gemm_iq_is_deterministic :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	Case :: struct {
+		shader:      string,
+		block_bytes: int,
+	}
+	cases := [4]Case{
+		{"qwen4_gemm_iq2_xs.spv", size_of(quant.Block_IQ2_XS)},
+		{"qwen4_gemm_iq2_s.spv", size_of(quant.Block_IQ2_S)},
+		{"qwen4_gemm_iq3_xxs.spv", size_of(quant.Block_IQ3_XXS)},
+		{"qwen4_gemm_iq3_s.spv", size_of(quant.Block_IQ3_S)},
+	}
+	shapes := [2][2]int{{512, 2048}, {2048, 512}}
+	token_counts := [3]int{65, 336, 575}
+	REPEATS :: 16
+	for entry in cases {
+		pipeline, ok := qwen4_pipeline_create(t, &ctx, entry.shader, 3, u32(size_of(Qwen4_GEMM_IQ4_XS_Params)))
+		if !ok {
+			continue
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		for shape in shapes {
+			rows, cols := shape[0], shape[1]
+			raw := make([]u8, rows*(cols/quant.QK_K)*entry.block_bytes)
+			defer delete(raw)
+			for &value, index in raw {
+				value = u8((index*41 + (index>>7)*37 + 19) & 0xff)
+			}
+			// Keep every block's f16 scale finite and small.
+			for base := 0; base+1 < len(raw); base += entry.block_bytes {
+				d := quant.f32_to_f16(0.015625 + 0.00390625*f32((base/entry.block_bytes)%5))
+				raw[base], raw[base+1] = u8(d & 0xff), u8(d >> 8)
+			}
+			weight_buffer, weight_ok := qwen4_upload_raw(t, &ctx, raw, GEMV_WEIGHT_TAIL_BYTES)
+			if !weight_ok {
+				continue
+			}
+			defer destroy_buffer(&ctx, &weight_buffer)
+			for tokens in token_counts {
+				x := make([]f32, tokens*cols)
+				defer delete(x)
+				qwen4_fill_activations(x)
+				x_buffer, x_ok := qwen4_upload_f32(t, &ctx, x)
+				y_buffer, y_ok := qwen4_buffer_create(t, &ctx, u64(tokens*rows*size_of(f32)), .Device_Local)
+				defer if x_ok { destroy_buffer(&ctx, &x_buffer) }
+				defer if y_ok { destroy_buffer(&ctx, &y_buffer) }
+				if !x_ok || !y_ok {
+					continue
+				}
+				first: []f32
+				defer delete(first)
+				for repeat in 0 ..< REPEATS {
+					command, err := cmd_begin(&ctx)
+					if !testing.expect(t, err == .None) {
+						break
+					}
+					cmd_bind_pipeline(&command, &pipeline.pipeline)
+					if cmd_bind_buffers(&command, pipeline.set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}) != .None {
+						cmd_cancel(&command)
+						testing.expect(t, false, "binding failed")
+						break
+					}
+					params := Qwen4_GEMM_IQ4_XS_Params{u32(rows), u32(cols), u32(tokens)}
+					cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+					cmd_dispatch(&command, u32((rows+127)/128), u32((tokens+63)/64))
+					if !testing.expect(t, cmd_end_and_submit(&command) == .None) {
+						break
+					}
+					got, got_ok := qwen4_download_f32(t, &ctx, &y_buffer, tokens*rows)
+					if !got_ok {
+						break
+					}
+					if repeat == 0 {
+						first = got
+						continue
+					}
+					mismatches, first_bad := 0, -1
+					for value, index in got {
+						if transmute(u32)value != transmute(u32)first[index] {
+							mismatches += 1
+							if first_bad < 0 {
+								first_bad = index
+							}
+						}
+					}
+					delete(got)
+					if !testing.expectf(t, mismatches == 0, "%s rows=%d cols=%d tokens=%d repeat %d: %d values differ, first at token %d row %d",
+						entry.shader, rows, cols, tokens, repeat, mismatches, first_bad/max(rows, 1), first_bad%max(rows, 1)) {
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// The same repeatability check for the gemm_k family (K-quants, Q8_0, BF16),
+// which shares the software-pipelined LDS tiling, at many token tiles.
+@(test)
+qwen4_gemm_k_is_deterministic :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	Fix :: enum {Kquant_Front, Q6_K, Q8_0, BF16}
+	Case :: struct {
+		shader:      string,
+		block_bytes: int,
+		block_elems: int,
+		fix:         Fix,
+		params16:    bool,
+	}
+	cases := [5]Case{
+		{"gemm_q4_k.spv", 144, 256, .Kquant_Front, true},
+		{"gemm_q5_k.spv", 176, 256, .Kquant_Front, true},
+		{"gemm_q6_k.spv", 210, 256, .Q6_K, true},
+		{"qwen4_gemm_q8_0.spv", 34, 32, .Q8_0, false},
+		{"qwen4_gemm_bf16.spv", 2, 1, .BF16, false},
+	}
+	shapes := [2][2]int{{512, 2048}, {2048, 512}}
+	token_counts := [3]int{65, 336, 575}
+	REPEATS :: 16
+	for entry in cases {
+		push_size := u32(16 if entry.params16 else 12)
+		pipeline, ok := qwen4_pipeline_create(t, &ctx, entry.shader, 3, push_size)
+		if !ok {
+			continue
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		for shape in shapes {
+			rows, cols := shape[0], shape[1]
+			raw := make([]u8, rows*(cols/entry.block_elems)*entry.block_bytes)
+			defer delete(raw)
+			for &value, index in raw {
+				value = u8((index*41 + (index>>7)*37 + 19) & 0xff)
+			}
+			small_f16 :: proc(raw: []u8, at, seed: int) {
+				d := quant.f32_to_f16(0.015625 + 0.00390625*f32(seed%5))
+				raw[at], raw[at+1] = u8(d & 0xff), u8(d >> 8)
+			}
+			switch entry.fix {
+			case .Kquant_Front:
+				for base, block := 0, 0; base < len(raw); base, block = base+entry.block_bytes, block+1 {
+					small_f16(raw, base, block)
+					small_f16(raw, base+2, block+1)
+				}
+			case .Q6_K:
+				for base, block := 0, 0; base < len(raw); base, block = base+entry.block_bytes, block+1 {
+					small_f16(raw, base+208, block)
+				}
+			case .Q8_0:
+				for base, block := 0, 0; base < len(raw); base, block = base+entry.block_bytes, block+1 {
+					small_f16(raw, base, block)
+				}
+			case .BF16:
+				// Sign and low mantissa bits vary; the exponent stays near 1.
+				for i := 1; i < len(raw); i += 2 {
+					raw[i] = (raw[i] & 0x80) | 0x3f
+				}
+			}
+			weight_buffer, weight_ok := qwen4_upload_raw(t, &ctx, raw, GEMV_WEIGHT_TAIL_BYTES)
+			if !weight_ok {
+				continue
+			}
+			defer destroy_buffer(&ctx, &weight_buffer)
+			for tokens in token_counts {
+				x := make([]f32, tokens*cols)
+				defer delete(x)
+				qwen4_fill_activations(x)
+				x_buffer, x_ok := qwen4_upload_f32(t, &ctx, x)
+				y_buffer, y_ok := qwen4_buffer_create(t, &ctx, u64(tokens*rows*size_of(f32)), .Device_Local)
+				defer if x_ok { destroy_buffer(&ctx, &x_buffer) }
+				defer if y_ok { destroy_buffer(&ctx, &y_buffer) }
+				if !x_ok || !y_ok {
+					continue
+				}
+				first: []f32
+				defer delete(first)
+				for repeat in 0 ..< REPEATS {
+					command, err := cmd_begin(&ctx)
+					if !testing.expect(t, err == .None) {
+						break
+					}
+					cmd_bind_pipeline(&command, &pipeline.pipeline)
+					if cmd_bind_buffers(&command, pipeline.set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}) != .None {
+						cmd_cancel(&command)
+						testing.expect(t, false, "binding failed")
+						break
+					}
+					params := [4]u32{u32(rows), u32(cols), u32(tokens), 0}
+					cmd_push_constants(&command, &pipeline.pipeline, &params, push_size)
+					cmd_dispatch(&command, u32((rows+127)/128), u32((tokens+63)/64))
+					if !testing.expect(t, cmd_end_and_submit(&command) == .None) {
+						break
+					}
+					got, got_ok := qwen4_download_f32(t, &ctx, &y_buffer, tokens*rows)
+					if !got_ok {
+						break
+					}
+					if repeat == 0 {
+						first = got
+						continue
+					}
+					mismatches, first_bad := 0, -1
+					for value, index in got {
+						if transmute(u32)value != transmute(u32)first[index] {
+							mismatches += 1
+							if first_bad < 0 {
+								first_bad = index
+							}
+						}
+					}
+					delete(got)
+					if !testing.expectf(t, mismatches == 0, "%s rows=%d cols=%d tokens=%d repeat %d: %d values differ, first at token %d row %d",
+						entry.shader, rows, cols, tokens, repeat, mismatches, first_bad/max(rows, 1), first_bad%max(rows, 1)) {
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// The indexed IQ GEMM (row-id gather in, row offset out) must give the same
+// bits as the plain GEMM run on the gathered rows, and leave the output rows
+// outside its window untouched.
+@(test)
+qwen4_gemm_iq_indexed_matches_gathered :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	Case :: struct {
+		format:      string,
+		block_bytes: int,
+	}
+	cases := [4]Case{
+		{"iq2_xs", size_of(quant.Block_IQ2_XS)},
+		{"iq2_s", size_of(quant.Block_IQ2_S)},
+		{"iq3_xxs", size_of(quant.Block_IQ3_XXS)},
+		{"iq3_s", size_of(quant.Block_IQ3_S)},
+	}
+	Indexed_Params :: struct #packed {
+		rows, cols, tokens, row_id_base, out_token_offset: u32,
+	}
+	ROWS :: 512
+	COLS :: 1024
+	SOURCE_ROWS :: 700
+	COUNT :: 337
+	ROW_BASE :: 11
+	OUT_OFFSET :: 5
+	for entry in cases {
+		plain, plain_ok := qwen4_pipeline_create(t, &ctx, fmt.tprintf("qwen4_gemm_%s.spv", entry.format), 3, u32(size_of(Qwen4_GEMM_IQ4_XS_Params)))
+		if !plain_ok {
+			continue
+		}
+		defer qwen4_pipeline_destroy(&ctx, &plain)
+		indexed, indexed_ok := qwen4_pipeline_create(t, &ctx, fmt.tprintf("qwen4_gemm_indexed_%s.spv", entry.format), 4, u32(size_of(Indexed_Params)))
+		if !testing.expectf(t, indexed_ok, "indexed pipeline for %s", entry.format) {
+			continue
+		}
+		defer qwen4_pipeline_destroy(&ctx, &indexed)
+		raw := make([]u8, ROWS*(COLS/quant.QK_K)*entry.block_bytes)
+		defer delete(raw)
+		for &value, index in raw {
+			value = u8((index*29 + (index>>9)*53 + 7) & 0xff)
+		}
+		for base, block := 0, 0; base < len(raw); base, block = base+entry.block_bytes, block+1 {
+			d := quant.f32_to_f16(0.015625 + 0.00390625*f32(block%5))
+			raw[base], raw[base+1] = u8(d & 0xff), u8(d >> 8)
+		}
+		source := make([]f32, SOURCE_ROWS*COLS)
+		defer delete(source)
+		qwen4_fill_activations(source)
+		row_ids := make([]u32, ROW_BASE+COUNT)
+		defer delete(row_ids)
+		gathered := make([]f32, COUNT*COLS)
+		defer delete(gathered)
+		for i in 0 ..< COUNT {
+			row := (i*389 + 17) % SOURCE_ROWS
+			row_ids[ROW_BASE+i] = u32(row)
+			copy(gathered[i*COLS:][:COLS], source[row*COLS:][:COLS])
+		}
+		weights, w_ok := qwen4_upload_raw(t, &ctx, raw, GEMV_WEIGHT_TAIL_BYTES)
+		src_buf, s_ok := qwen4_upload_f32(t, &ctx, source)
+		gat_buf, g_ok := qwen4_upload_f32(t, &ctx, gathered)
+		ids_buf, i_ok := qwen4_upload_raw(t, &ctx, mem.slice_to_bytes(row_ids), 0)
+		sentinel := make([]f32, (COUNT+2*OUT_OFFSET)*ROWS)
+		defer delete(sentinel)
+		for &value in sentinel {
+			value = -7.25
+		}
+		out_plain, p_ok := qwen4_buffer_create(t, &ctx, u64(COUNT*ROWS*size_of(f32)), .Device_Local)
+		out_indexed, o_ok := qwen4_upload_f32(t, &ctx, sentinel)
+		defer if w_ok { destroy_buffer(&ctx, &weights) }
+		defer if s_ok { destroy_buffer(&ctx, &src_buf) }
+		defer if g_ok { destroy_buffer(&ctx, &gat_buf) }
+		defer if i_ok { destroy_buffer(&ctx, &ids_buf) }
+		defer if p_ok { destroy_buffer(&ctx, &out_plain) }
+		defer if o_ok { destroy_buffer(&ctx, &out_indexed) }
+		if !(w_ok && s_ok && g_ok && i_ok && p_ok && o_ok) {
+			continue
+		}
+		command, err := cmd_begin(&ctx)
+		if !testing.expect(t, err == .None) {
+			continue
+		}
+		cmd_bind_pipeline(&command, &plain.pipeline)
+		testing.expect(t, cmd_bind_buffers(&command, plain.set, []^Buffer{&weights, &gat_buf, &out_plain}) == .None)
+		plain_params := Qwen4_GEMM_IQ4_XS_Params{ROWS, COLS, COUNT}
+		cmd_push_constants(&command, &plain.pipeline, &plain_params, u32(size_of(plain_params)))
+		cmd_dispatch(&command, (ROWS+127)/128, (COUNT+63)/64)
+		cmd_bind_pipeline(&command, &indexed.pipeline)
+		testing.expect(t, cmd_bind_buffers(&command, indexed.set, []^Buffer{&weights, &src_buf, &out_indexed, &ids_buf}) == .None)
+		indexed_params := Indexed_Params{ROWS, COLS, COUNT, ROW_BASE, OUT_OFFSET}
+		cmd_push_constants(&command, &indexed.pipeline, &indexed_params, u32(size_of(indexed_params)))
+		cmd_dispatch(&command, (ROWS+127)/128, (COUNT+63)/64)
+		if !testing.expect(t, cmd_end_and_submit(&command) == .None) {
+			continue
+		}
+		want, want_ok := qwen4_download_f32(t, &ctx, &out_plain, COUNT*ROWS)
+		got, got_ok := qwen4_download_f32(t, &ctx, &out_indexed, (COUNT+2*OUT_OFFSET)*ROWS)
+		defer delete(want)
+		defer delete(got)
+		if !want_ok || !got_ok {
+			continue
+		}
+		mismatches := 0
+		for value, index in want {
+			mismatches += int(transmute(u32)value != transmute(u32)got[OUT_OFFSET*ROWS+index])
+		}
+		untouched := 0
+		for value in got[:OUT_OFFSET*ROWS] {
+			untouched += int(value == -7.25)
+		}
+		for value in got[(OUT_OFFSET+COUNT)*ROWS:] {
+			untouched += int(value == -7.25)
+		}
+		testing.expectf(t, mismatches == 0, "%s: %d of %d indexed values differ from the gathered GEMM", entry.format, mismatches, len(want))
+		testing.expectf(t, untouched == 2*OUT_OFFSET*ROWS, "%s: indexed GEMM wrote outside its rows", entry.format)
 	}
 }

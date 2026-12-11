@@ -42,6 +42,9 @@ export fn run_gemm_iq(
 	tokens: u32,
 	weight_byte_base: u32,
 	out_token_offset: u32,
+	// Activation row this thread stages (token_base + tid / 4 for contiguous
+	// inputs, or an indexed row); token masking still uses `tokens`.
+	x_row: u32,
 	weights: &storage [array; _]u32,
 	activations: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32,
@@ -89,7 +92,7 @@ export fn run_gemm_iq(
 	let stage_token = token_base + (tid >> 2);
 	let stage_quarter = tid & 3;
 	let token_live = stage_token < tokens;
-	let x_base = stage_token * vec4_stride + stage_quarter * 2;
+	let x_base = x_row * vec4_stride + stage_quarter * 2;
 	let x_slot = (tid >> 2) * ROW_SLOTS + stage_quarter * 4;
 
 	let rem_tokens = token_base < tokens ? (tokens - token_base) : 0;

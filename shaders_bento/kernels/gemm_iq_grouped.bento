@@ -13,7 +13,10 @@ import gemm_iq_core;
 //           contiguous in `activations`),
 //   [0].w = end of the bucket's input rows (exclusive),
 //   [1].x = output row of input row 0 for this bucket (input row r goes to
-//           output row [1].x + r).
+//           output row [1].x + r),
+//   [1].y = row-table offset: input row r reads activation row
+//           row_ids[[1].y + r] (u32 wrapping), so gate/up read the routed
+//           token rows in place and down reads an identity run.
 
 feature IqGemmSpec {
 	Format: gemm_iq_core::IqFormat,
@@ -32,36 +35,41 @@ struct Bindings {
 	[[storage(1)]]   activations: [array; _]f32x4,
 	[[storage(2)]]   output_data: [array; _]f32,
 	[[storage(3)]]   tiles:       [array; _]u32x4,
+	[[storage(4)]]   row_ids:     [array; _]u32,
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let tile_index = cs.pc.tile_base + wg.id.x;
 	let tile = cs.tiles[2 * tile_index];
-	let out_offset = cs.tiles[2 * tile_index + 1].x;
+	let extra = cs.tiles[2 * tile_index + 1];
+	let out_offset = extra.x;
+	// Dead rows past the bucket's end read its last live row; never stored.
+	let stage_token = std::min(tile.z + (wg.thread.id.x >> 2), tile.w - 1);
+	let x_row = cs.row_ids[extra.y + stage_token];
 	const if IqGemmSpec.Format == .IQ4_XS {
 		let g: workgroup [array; 1]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ4_XS, 136);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ4_XS, 136);
 	} else const if IqGemmSpec.Format == .IQ3_XXS {
 		let g: workgroup [array; 256]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ3_XXS, 98);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ3_XXS, 98);
 	} else const if IqGemmSpec.Format == .IQ3_S {
 		let g: workgroup [array; 512]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ3_S, 110);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ3_S, 110);
 	} else const if IqGemmSpec.Format == .IQ2_XXS {
 		let g: workgroup [array; 512]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ2_XXS, 66);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ2_XXS, 66);
 	} else const if IqGemmSpec.Format == .IQ2_XS {
 		let g: workgroup [array; 1024]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ2_XS, 74);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ2_XS, 74);
 	} else const if IqGemmSpec.Format == .IQ2_S {
 		let g: workgroup [array; 2048]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ2_S, 82);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ2_S, 82);
 	} else const if IqGemmSpec.Format == .IQ1_S {
 		let g: workgroup [array; 1024]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ1_S, 50);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ1_S, 50);
 	} else {
 		let g: workgroup [array; 1024]u32;
-		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ1_M, 56);
+		gemm_iq_core::run_gemm_iq(cs.pc.rows, cs.pc.cols, tile.y * 128, tile.z, tile.w, tile.x, out_offset, x_row, &cs.weights, &cs.activations, &cs.output_data, &g, gemm_iq_core::IqFormat.IQ1_M, 56);
 	}
 }

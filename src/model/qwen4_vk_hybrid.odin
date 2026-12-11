@@ -288,6 +288,8 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	profile:             bool,
 	freeze_promotions:   bool,
 	quantized_router:    bool,
+	// Stores the F32 GPU router as BF16 (see `router_bf16` on the executor).
+	router_bf16:         bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
 }
@@ -1032,7 +1034,7 @@ qwen4_vk_hybrid_init :: proc(
 	built.freeze_promotions = options.freeze_promotions
 	qwen4_vk_hybrid_parse_gemv_lanes(&built, os.get_env("TERNSHIFT_QWEN4_GEMV_LANES", context.temp_allocator))
 	built.decode_spin_disabled = os.get_env("TERNSHIFT_QWEN4_DECODE_SPIN", context.temp_allocator) == "0"
-	built.router_bf16 = os.get_env("TERNSHIFT_QWEN4_ROUTER_BF16", context.temp_allocator) == "1"
+	built.router_bf16 = options.router_bf16 || os.get_env("TERNSHIFT_QWEN4_ROUTER_BF16", context.temp_allocator) == "1"
 	built.verify_route = os.get_env("TERNSHIFT_QWEN4_VERIFY_ROUTE", context.temp_allocator) == "1"
 	built.decode_max_promotions_per_token = QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN

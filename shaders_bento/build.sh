@@ -61,6 +61,12 @@ for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   link_spv "qwen4_gemm_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
     "$SBC_DIR/gemm_iq.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
 done
+compile_kernel gemm_iq_indexed
+for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+  lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
+  link_spv "qwen4_gemm_indexed_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
+    "$SBC_DIR/gemm_iq_indexed.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
+done
 compile_kernel gemm_iq_grouped
 for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')

@@ -3258,3 +3258,65 @@ test_qwen4_vk_hybrid_batch_qsa_op3_radix_edge_cases :: proc(t: ^testing.T) {
 		run_op3_case(t, &ctx, &pipe, "select-single-pool-tie", scores, KPOOL, KPOOL, POOL_TOP_K, pools*KPOOL + 1)
 	}
 }
+
+// Prefill must be bitwise reproducible: the same prompt on the same
+// executor gives the same logits and residual every time, with the router on
+// the host (F32) or batched on the GPU (BF16), with every expert resident and
+// with half of them on the CPU tier.
+@(test)
+test_qwen4_vk_hybrid_prefill_is_deterministic :: proc(t: ^testing.T) {
+	REPEATS :: 5
+	for router_bf16 in ([2]bool{false, true}) {
+		for all_resident in ([2]bool{true, false}) {
+			fx: Qwen4_Vk_Hybrid_Fixture
+			if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+				return
+			}
+			defer qwen4_vk_hybrid_fixture_destroy(&fx)
+			all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+			slab_limit := all_experts if all_resident else all_experts/2
+			executor: Qwen4_Vk_Hybrid_Executor
+			if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = slab_limit, router_bf16 = router_bf16}) {
+				return
+			}
+			defer qwen4_vk_hybrid_destroy(&executor)
+			if !executor.trunk_enabled {
+				fmt.println("skipping prefill determinism test: GPU trunk unavailable")
+				return
+			}
+			if all_resident && !qwen4_vk_hybrid_test_make_resident(t, &executor) {
+				return
+			}
+			qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+			prompt := [?]i32{1, 2, 3, 5, 8, 13, 21, 34, 55, 4, 7, 11, 1, 8, 32, 17, 5, 20, 9, 14, 23, 6, 2, 30, 12, 19, 27, 3}
+			want_logits := make([]f32, fx.cfg.vocab_size)
+			defer delete(want_logits)
+			want_res := make([]f32, len(fx.state.res_hc))
+			defer delete(want_res)
+			for repeat in 0 ..< REPEATS {
+				qwen4_state_reset(&fx.state)
+				logits, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, true)
+				if !testing.expectf(t, err == .None, "bf16=%v resident=%v repeat %d: %v", router_bf16, all_resident, repeat, err) {
+					return
+				}
+				if repeat == 0 {
+					copy(want_logits, logits)
+					copy(want_res, fx.state.res_hc)
+					continue
+				}
+				for value, index in logits {
+					if !testing.expectf(t, transmute(u32)value == transmute(u32)want_logits[index],
+						"bf16=%v resident=%v repeat %d: logit %d is %v, first run %v", router_bf16, all_resident, repeat, index, value, want_logits[index]) {
+						return
+					}
+				}
+				for value, index in fx.state.res_hc {
+					if !testing.expectf(t, transmute(u32)value == transmute(u32)want_res[index],
+						"bf16=%v resident=%v repeat %d: residual %d differs", router_bf16, all_resident, repeat, index) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
