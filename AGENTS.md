@@ -45,6 +45,7 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - Keep as few kernels as possible. Build them from generic Bento parts that take the quant format, width and shape as parameters, so that one optimization serves every model family and format that uses that part.
 - When LFM3 and Qwen4 (or two formats) compute the same thing in separate shaders, extract the common part into `shaders_bento/lib` and have both use it. Prefer extending a shared kernel over adding a model-specific one.
 - A model-specific or format-specific variant is allowed only when a measurement shows the shared version cannot reach the same speed. Record that measurement in the commit.
+- Every quant format the engine supports stays supported, so a GGUF from Hugging Face or one the user quantized runs even when it is not the fastest path. Consolidation and optimization must not drop a format, and a format with no optimized path falls back to a slower generic one. The current test and benchmark models (LFM3-1.7B-BR Q4_K_S and Qwen4-35B-A3B GSQ-RCO IQ3_XXS) only keep test rounds short; they do not limit support.
 
 ## Testing requirements
 
