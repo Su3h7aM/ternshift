@@ -33,6 +33,10 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
 - Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
 
+## Pre-release freedom
+
+- The engine has no release and no users yet. Backward compatibility is not a constraint: rewrite or refactor internals, file names, kernel structure, CLI details and APIs whenever it makes the engine faster, more efficient or simpler to maintain. The rules in the other sections still apply.
+
 ## Model weights as stored
 
 - Run every model as it is on disk. The GGUF's quantization was chosen per tensor for quality; the engine does not second-guess it.
