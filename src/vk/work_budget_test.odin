@@ -4,6 +4,16 @@ import "core:testing"
 import "vendor:vulkan"
 
 @(test)
+test_transfer_chunk_bounds_one_shot_submissions :: proc(t: ^testing.T) {
+	testing.expect_value(t, TRANSFER_CHUNK_BYTES, u64(16) << 20)
+	testing.expect_value(t, transfer_chunk_bytes(0), u64(0))
+	testing.expect_value(t, transfer_chunk_bytes(4), u64(4))
+	testing.expect_value(t, transfer_chunk_bytes(TRANSFER_CHUNK_BYTES), TRANSFER_CHUNK_BYTES)
+	testing.expect_value(t, transfer_chunk_bytes((TRANSFER_CHUNK_BYTES * 3) + 8), TRANSFER_CHUNK_BYTES)
+	testing.expect_value(t, transfer_chunk_bytes(max(u64)), TRANSFER_CHUNK_BYTES)
+}
+
+@(test)
 test_submit_budget_matches_chunk_timing_units :: proc(t: ^testing.T) {
 	policy := submit_policy(true)
 	testing.expect_value(t, policy, Submit_Policy{16_000_000, 33_000_000, 1_000_000_000})

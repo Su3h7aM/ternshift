@@ -520,6 +520,62 @@ copy_buffer_rejects_overflowing_ranges :: proc(t: ^testing.T) {
 }
 
 @(test)
+copy_and_zero_buffer_cross_chunk_bounds :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	// One chunk plus a tail: the copy and the fill must both cross the
+	// TRANSFER_CHUNK_BYTES boundary and land every byte.
+	bytes := TRANSFER_CHUNK_BYTES + 16
+	src, src_ok := qwen4_buffer_create(t, &ctx, bytes, .Device_Local)
+	if !src_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &src)
+	dst, dst_ok := qwen4_buffer_create(t, &ctx, bytes, .Device_Local)
+	if !dst_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &dst)
+
+	pattern := make([]u8, int(bytes))
+	defer delete(pattern)
+	for &byte, index in pattern {
+		byte = u8(index)
+	}
+	if !testing.expect_value(t, upload_bytes(&ctx, &src, pattern), Vk_Error.None) {
+		return
+	}
+	if !testing.expect_value(t, upload_bytes(&ctx, &dst, pattern), Vk_Error.None) {
+		return
+	}
+	if !testing.expect_value(t, copy_buffer(&ctx, &dst, &src, bytes - 8, 8, 0), Vk_Error.None) {
+		return
+	}
+	got := make([]u8, int(bytes))
+	defer delete(got)
+	if !testing.expect_value(t, download_bytes(&ctx, &dst, got), Vk_Error.None) {
+		return
+	}
+	testing.expect(t, slice.equal(got[:8], pattern[:8]))
+	testing.expect(t, slice.equal(got[8:], pattern[:bytes - 8]))
+
+	if !testing.expect_value(t, zero_buffer(&ctx, &dst, 0, bytes), Vk_Error.None) {
+		return
+	}
+	if !testing.expect_value(t, download_bytes(&ctx, &dst, got), Vk_Error.None) {
+		return
+	}
+	zeros := make([]u8, int(bytes))
+	defer delete(zeros)
+	testing.expect(t, slice.equal(got, zeros))
+}
+
+@(test)
 argmax_ignores_nonfinite_logits_and_breaks_ties_by_index :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {

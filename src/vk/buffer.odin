@@ -180,8 +180,30 @@ download_bytes :: proc(ctx: ^Compute_Context, buffer: ^Buffer, dst: []u8) -> Vk_
 }
 
 // Records and blocks on a buffer-to-buffer copy between `src_offset` and
-// `dst_offset`. Uses the dedicated transfer queue when the device has one.
+// `dst_offset`, in bounded chunks so no single submission moves more than
+// TRANSFER_CHUNK_BYTES. Uses the dedicated transfer queue when the device
+// has one.
 copy_buffer :: proc(
+	ctx: ^Compute_Context,
+	dst: ^Buffer,
+	src: ^Buffer,
+	size: u64,
+	dst_offset: u64 = 0,
+	src_offset: u64 = 0,
+) -> Vk_Error {
+	done: u64 = 0
+	for done < size {
+		chunk := transfer_chunk_bytes(size - done)
+		if err := copy_buffer_range(ctx, dst, src, chunk, dst_offset + done, src_offset + done); err != .None {
+			return err
+		}
+		done += chunk
+	}
+	return .None
+}
+
+@(private)
+copy_buffer_range :: proc(
 	ctx: ^Compute_Context,
 	dst: ^Buffer,
 	src: ^Buffer,
@@ -291,8 +313,9 @@ record_host_read_barrier :: proc(
 
 // Zeroes `size` bytes of `buffer` from `offset`; a size of zero runs to the end
 // of the buffer. Offset and size must be multiples of four. Mapped buffers are
-// cleared with memset. Device_Local buffers are cleared on the GPU in a one-shot
-// submission, so no staging buffer is needed.
+// cleared with memset. Device_Local buffers are cleared on the GPU in bounded
+// one-shot submissions, so no staging buffer is needed and no single fill
+// submission sweeps the whole buffer.
 zero_buffer :: proc(
 	ctx: ^Compute_Context,
 	buffer: ^Buffer,
@@ -308,7 +331,25 @@ zero_buffer :: proc(
 		mem.zero(rawptr(uintptr(buffer.mapped) + uintptr(offset)), int(length))
 		return .None
 	}
+	length := size == 0 ? buffer.size - offset : size
+	done: u64 = 0
+	for done < length {
+		chunk := transfer_chunk_bytes(length - done)
+		if err := zero_buffer_range(ctx, buffer, offset + done, chunk); err != .None {
+			return err
+		}
+		done += chunk
+	}
+	return .None
+}
 
+@(private)
+zero_buffer_range :: proc(
+	ctx: ^Compute_Context,
+	buffer: ^Buffer,
+	offset: u64,
+	size: u64,
+) -> Vk_Error {
 	command, begin_err := cmd_begin(ctx)
 	if begin_err != .None {
 		return begin_err

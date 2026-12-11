@@ -5,6 +5,16 @@ import "core:math/bits"
 BALANCED_PREFILL_WORK :: u64(1) << 29
 PERFORMANCE_PREFILL_WORK :: u64(1) << 31
 
+// Largest byte range one blocking copy or fill submission may move. At
+// PCIe transfer rates this is a few milliseconds of GPU work, far below the
+// 1 s fence watchdog, so a one-shot submission can never hold the GPU for
+// seconds just because the caller asked for a large region.
+TRANSFER_CHUNK_BYTES :: u64(16) << 20
+
+transfer_chunk_bytes :: proc(total: u64) -> u64 {
+	return min(total, TRANSFER_CHUNK_BYTES)
+}
+
 Submit_Policy :: struct {
 	target_ns: u64,
 	ceiling_ns: u64, // Threshold for metrics and alerts.
