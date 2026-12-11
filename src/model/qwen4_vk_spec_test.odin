@@ -22,6 +22,7 @@ import cpu "../cpu"
 import gguf "../gguf"
 import tensor "../tensor"
 import tokenizer "../tokenizer"
+import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -149,6 +150,14 @@ test_qwen4_vk_spec_round_stops_at_either_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_spec_truncate(spec_result(3, 5), drafts[:], nil), spec_result(3, 5))
 }
 
+// qwen4_vk_spec_test_gate_warm feeds the gate its warm-up M=1 samples.
+@(private = "file")
+qwen4_vk_spec_test_gate_warm :: proc(gate: ^Qwen4_Vk_Spec_Gate, nanoseconds: f64) {
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_M1_WARMUP {
+		qwen4_vk_spec_gate_record_m1(gate, nanoseconds)
+	}
+}
+
 // qwen4_vk_spec_test_gate_round runs one gate decision the way spec_round
 // does: a paused step, a declined step that arms a pause, or a drafted round
 // accepting `accept(k)` drafts at `cost(k)` nanoseconds. It returns the draft
@@ -179,7 +188,7 @@ qwen4_vk_spec_test_gate_round :: proc(
 test_qwen4_vk_spec_gate_keeps_paying_drafts :: proc(t: ^testing.T) {
 	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
 	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 3), 0)
-	qwen4_vk_spec_gate_record_m1(&gate, 41.5e6)
+	qwen4_vk_spec_test_gate_warm(&gate, 41.5e6)
 	costs := []f64{41.5e6, 57.3e6, 77.0e6, 98.0e6}
 	paused, drafted := 0, 0
 	for round in 0 ..< 400 {
@@ -201,7 +210,7 @@ test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 	// No draft is ever accepted and a round costs 1.4 M=1 steps: after the
 	// first probes the gate pauses 1, 2, 4, 8, 16, 16 steps, one probe between.
 	loser := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
-	qwen4_vk_spec_gate_record_m1(&loser, 1.0e6)
+	qwen4_vk_spec_test_gate_warm(&loser, 1.0e6)
 	costs := []f64{1.0e6, 1.4e6, 1.8e6, 2.2e6, 2.6e6}
 	pattern: [dynamic]int
 	defer delete(pattern)
@@ -251,7 +260,7 @@ test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_spec_gate_adapts_draft_length :: proc(t: ^testing.T) {
 	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
-	qwen4_vk_spec_gate_record_m1(&gate, 10.0e6)
+	qwen4_vk_spec_test_gate_warm(&gate, 10.0e6)
 	source := &gate.sources[.Mtp]
 	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
 		source.proposed[index] = 20
@@ -1359,4 +1368,66 @@ test_qwen4_spec_gate_m1_warmup_keeps_minimum :: proc(t: ^testing.T) {
 	testing.expect_value(t, gate.ema_m1_ns, 30.0e6)
 	qwen4_vk_spec_gate_record_m1(&gate, 38.0e6)
 	testing.expect(t, gate.ema_m1_ns > 30.0e6 && gate.ema_m1_ns < 31.5e6)
+}
+
+// Regression for the inflated M=1 baseline (round 26 run 1: 38.4 ms against
+// 27 ms plain): the gate must not draft, or arm a pause, before it has every
+// warm-up sample, so a cold first step cannot become the baseline.
+@(test)
+test_qwen4_spec_gate_waits_for_m1_warmup :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	gate.sources[.Mtp].proposed[0] = 20
+	gate.sources[.Mtp].accepted[0] = 20
+	cold := []f64{48.0e6, 38.0e6, 27.0e6}
+	for sample, index in cold {
+		testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 3), 0)
+		qwen4_vk_spec_gate_decline(&gate)
+		testing.expect_value(t, qwen4_vk_spec_gate_paused(&gate), false)
+		testing.expect_value(t, gate.backoff, 1)
+		qwen4_vk_spec_gate_record_m1(&gate, sample)
+		testing.expect_value(t, gate.m1_samples, index+1)
+	}
+	testing.expect_value(t, gate.ema_m1_ns, 27.0e6)
+	testing.expect(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 3) > 0)
+}
+
+// The MTP shortlist follows the stream: once the recent-token ring is full,
+// each new distinct token evicts the oldest, and evicted ids fall back to the
+// ascending filler only.
+@(test)
+test_qwen4_spec_shortlist_ring_follows_recent_tokens :: proc(t: ^testing.T) {
+	vocab :: 64
+	shortlist: [8]u32
+	seen: [(vocab+63)/64]u64
+	ring: [4]u32
+	spec := Qwen4_Vk_Spec_State{
+		vocab = vocab, shortlist = shortlist[:], shortlist_seen = seen[:], shortlist_hist = ring[:],
+		shortlist_dirty = true,
+	}
+	in_list :: proc(list: []u32, token: u32) -> bool {
+		return slice.contains(list, token)
+	}
+	qwen4_vk_spec_ingest(&spec, []i32{40, 41, 40, 42, 43})
+	ids := qwen4_vk_spec_shortlist_ids(&spec, 44)
+	testing.expect_value(t, len(ids), 8)
+	// Ring holds 41 42 43 44 (40 was evicted by 44); the rest is 0, 1, 2, 3.
+	for token in ([]u32{41, 42, 43, 44, 0, 1, 2, 3}) {
+		testing.expectf(t, in_list(ids, token), "token %d missing from %v", token, ids)
+	}
+	testing.expect(t, !in_list(ids, 40))
+	// Far past the ring capacity the newest tokens still enter.
+	for token in 50 ..< 60 {
+		qwen4_vk_spec_ingest(&spec, []i32{i32(token)})
+	}
+	ids = qwen4_vk_spec_shortlist_ids(&spec, -1)
+	for token in ([]u32{56, 57, 58, 59}) {
+		testing.expectf(t, in_list(ids, token), "token %d missing from %v", token, ids)
+	}
+	testing.expect(t, !in_list(ids, 44) && !in_list(ids, 55))
+	testing.expect_value(t, spec.shortlist_hist_n, 4)
+	set := 0
+	for word in seen {
+		set += int(intrinsics.count_ones(word))
+	}
+	testing.expect_value(t, set, 4)
 }

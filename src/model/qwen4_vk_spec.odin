@@ -139,6 +139,9 @@ Qwen4_Vk_Spec_Stats :: struct {
 	rounds:          int,
 	round_ns:        u64,
 	m1_ns:           u64,
+	// The first QWEN4_VK_SPEC_M1_SAMPLE_LOG M=1 trunk steps, in order, for
+	// the round summary.
+	m1_first_ns:     [QWEN4_VK_SPEC_M1_SAMPLE_LOG]u64,
 	// Executor stage time spent inside verification (non-zero with
 	// `--profile-vk`): GPU route/trunk waits, CPU experts, host routing.
 	verify_profile:  Qwen4_Vk_Hybrid_Profile,
@@ -158,10 +161,17 @@ QWEN4_VK_SPEC_GATE_MAX_BACKOFF :: 16
 QWEN4_VK_SPEC_GATE_DECAY :: f32(0.95)
 
 // M=1 samples whose minimum seeds the baseline before the EMA takes over. The
-// first fallback step after prefill runs cold (50 ms against a 30 ms steady
-// state on the RX 580), and a baseline seeded from it alone made every
-// draft length look profitable for the next dozen steps.
+// gate drafts nothing until it has all of them, so a stream starts with this
+// many consecutive plain decode-graph steps. The first decode steps after
+// prefill run cold (38-50 ms against a 27-30 ms steady state on the RX 580),
+// and drafting after the first sample left the baseline at that cold value:
+// rounds take M=1 steps only on pauses, so it was rarely sampled again and
+// every draft length looked about 1.4x better than it was.
 QWEN4_VK_SPEC_GATE_M1_WARMUP :: 3
+
+// QWEN4_VK_SPEC_M1_SAMPLE_LOG is how many leading M=1 step times the round
+// summary lists.
+QWEN4_VK_SPEC_M1_SAMPLE_LOG :: 6
 
 // Weight of each round-cost sample in the per-window cost EMA.
 QWEN4_VK_SPEC_GATE_COST_ALPHA :: 0.125
@@ -266,8 +276,8 @@ qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_S
 
 // qwen4_vk_spec_gate_draft_len picks the draft length in [0, max_draft]
 // with the best expected throughput for `kind`. A disabled gate always drafts
-// `max_draft`; an enabled gate drafts nothing until it has an M=1 baseline,
-// and at least one token on a probe round.
+// `max_draft`; an enabled gate drafts nothing until it has its warm-up M=1
+// samples, and at least one token on a probe round.
 @(private)
 qwen4_vk_spec_gate_draft_len :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, max_draft: int) -> int {
 	if max_draft <= 0 {
@@ -276,7 +286,7 @@ qwen4_vk_spec_gate_draft_len :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_S
 	if gate == nil || !gate.enabled {
 		return max_draft
 	}
-	if gate.ema_m1_ns <= 0 {
+	if gate.ema_m1_ns <= 0 || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP {
 		return 0
 	}
 	best, best_gain := 0, f32(1)
@@ -311,7 +321,7 @@ qwen4_vk_spec_gate_consume_pause :: proc(gate: ^Qwen4_Vk_Spec_Gate) {
 // round: the M=1 step that follows is the first of a backoff pause.
 @(private)
 qwen4_vk_spec_gate_decline :: proc(gate: ^Qwen4_Vk_Spec_Gate) {
-	if gate == nil || !gate.enabled || gate.ema_m1_ns <= 0 {
+	if gate == nil || !gate.enabled || gate.ema_m1_ns <= 0 || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP {
 		return
 	}
 	pause := min(max(gate.backoff, 1), QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
@@ -405,8 +415,11 @@ Qwen4_Vk_Spec_State :: struct {
 	embed_buf:       []f32,
 	shortlist:       []u32,
 	shortlist_seen:  []u64,
+	// Ring of the most recent distinct committed tokens (first-seen order);
+	// `shortlist_seen` marks exactly the tokens in it.
 	shortlist_hist:  []u32,
 	shortlist_hist_n: int,
+	shortlist_hist_head: int,
 	shortlist_len:   int,
 	shortlist_dirty: bool,
 	catchup_h:       []f32,
@@ -664,6 +677,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 		mem.zero_slice(spec.shortlist_seen)
 	}
 	spec.shortlist_hist_n = 0
+	spec.shortlist_hist_head = 0
 	spec.shortlist_len = 0
 	spec.shortlist_dirty = true
 	spec.stats = {}
@@ -743,19 +757,37 @@ qwen4_vk_spec_ingest :: proc(spec: ^Qwen4_Vk_Spec_State, tokens: []i32) {
 			copy(spec.recent_buf[:], spec.recent_buf[1:])
 			spec.recent_buf[QWEN4_VK_SPEC_RECENT_TOKENS - 1] = token
 		}
-		if has_seen && token >= 0 && int(token) < spec.vocab {
-			idx := int(token)
-			bit := u64(1) << u64(idx&63)
-			if spec.shortlist_seen[idx>>6]&bit == 0 {
-				spec.shortlist_seen[idx>>6] |= bit
-				if spec.shortlist_hist_n < len(spec.shortlist_hist) {
-					spec.shortlist_hist[spec.shortlist_hist_n] = u32(token)
-					spec.shortlist_hist_n += 1
-					spec.shortlist_dirty = true
-				}
-			}
+		if has_seen {
+			qwen4_vk_spec_shortlist_note(spec, token)
 		}
 	}
+}
+
+// qwen4_vk_spec_shortlist_note records `token` in the recent-token ring when
+// it is not already there. A full ring evicts its oldest entry, so the
+// shortlist keeps following the stream instead of freezing once the ring
+// fills.
+@(private)
+qwen4_vk_spec_shortlist_note :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32) {
+	ring := spec.shortlist_hist
+	if token < 0 || int(token) >= spec.vocab || len(ring) == 0 {
+		return
+	}
+	idx := int(token)
+	bit := u64(1) << u64(idx&63)
+	if spec.shortlist_seen[idx>>6]&bit != 0 {
+		return
+	}
+	if spec.shortlist_hist_n == len(ring) {
+		old := int(ring[spec.shortlist_hist_head])
+		spec.shortlist_seen[old>>6] &~= u64(1) << u64(old&63)
+	} else {
+		spec.shortlist_hist_n += 1
+	}
+	ring[spec.shortlist_hist_head] = u32(token)
+	spec.shortlist_hist_head = (spec.shortlist_hist_head + 1) % len(ring)
+	spec.shortlist_seen[idx>>6] |= bit
+	spec.shortlist_dirty = true
 }
 
 @(private)
@@ -770,18 +802,7 @@ qwen4_vk_spec_shortlist_ids :: proc(spec: ^Qwen4_Vk_Spec_State, extra_token: i32
 		n := qwen4_mtp_vk_build_shortlist(spec.shortlist, recent, spec.vocab)
 		return spec.shortlist[:n]
 	}
-	if extra_token >= 0 && int(extra_token) < spec.vocab {
-		idx := int(extra_token)
-		bit := u64(1) << u64(idx&63)
-		if spec.shortlist_seen[idx>>6]&bit == 0 {
-			spec.shortlist_seen[idx>>6] |= bit
-			if spec.shortlist_hist_n < len(spec.shortlist_hist) {
-				spec.shortlist_hist[spec.shortlist_hist_n] = u32(extra_token)
-				spec.shortlist_hist_n += 1
-				spec.shortlist_dirty = true
-			}
-		}
-	}
+	qwen4_vk_spec_shortlist_note(spec, extra_token)
 	if spec.shortlist_dirty || spec.shortlist_len != len(spec.shortlist) {
 		cap_len := min(len(spec.shortlist), spec.vocab)
 		count := min(spec.shortlist_hist_n, cap_len)
@@ -993,10 +1014,13 @@ qwen4_vk_spec_round :: proc(
 	}
 
 	if draft_len == 0 {
+		// The baseline times only the trunk step, the same call plain decode
+		// makes (`session_greedy_token`); MTP catch-up bookkeeping is excluded.
 		m1_start := time.tick_now()
 		next, step_err := qwen4_vk_hybrid_forward_token_argmax(
 			executor.weights, state, scratch, pool, executor, current, pos,
 		)
+		m1_ns := time.tick_since(m1_start)
 		if step_err != .None {
 			spec.last_hybrid_err = step_err
 			return 0, .Hybrid
@@ -1009,7 +1033,9 @@ qwen4_vk_spec_round :: proc(
 		qwen4_vk_spec_ingest(spec, out[:1])
 		copy(spec.h_seed, state.res_hc[:spec.hidden])
 		spec.seed_valid = true
-		m1_ns := time.tick_since(m1_start)
+		if spec.stats.fallback_steps <= QWEN4_VK_SPEC_M1_SAMPLE_LOG {
+			spec.stats.m1_first_ns[spec.stats.fallback_steps-1] = u64(m1_ns)
+		}
 		spec.stats.m1_ns += u64(m1_ns)
 		qwen4_vk_spec_gate_record_m1(&spec.gate, f64(m1_ns))
 		if gate_paused {
@@ -1207,6 +1233,13 @@ qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := con
 	fmt.sbprintf(&b, "%d rounds, mean %.2f ms (draft %.2f, verify %.2f, commit %.2f); %d M=1 steps, mean %.2f ms",
 		st.rounds, f64(st.round_ns)/rounds/1e6, f64(st.draft_ns)/rounds/1e6, f64(st.verify_ns)/rounds/1e6,
 		f64(st.rollback_ns)/rounds/1e6, st.fallback_steps, f64(st.m1_ns)/m1_steps/1e6)
+	if logged := min(st.fallback_steps, QWEN4_VK_SPEC_M1_SAMPLE_LOG); logged > 0 {
+		strings.write_string(&b, " (first:")
+		for sample in st.m1_first_ns[:logged] {
+			fmt.sbprintf(&b, " %.1f", f64(sample)/1e6)
+		}
+		strings.write_string(&b, ")")
+	}
 	p := &st.verify_profile
 	if p.trunk_ns+p.wait_ns+p.moe_ns > 0 {
 		fmt.sbprintf(&b, "; verify stages per round: trunk %.2f, wait %.2f, cpu experts %.2f, route %.2f ms",
