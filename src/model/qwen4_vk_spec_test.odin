@@ -1347,3 +1347,16 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+// A cold first M=1 step must not seed the baseline: the gate keeps the
+// minimum of the first samples, then averages.
+@(test)
+test_qwen4_spec_gate_m1_warmup_keeps_minimum :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true}
+	qwen4_vk_spec_gate_record_m1(&gate, 50.0e6)
+	qwen4_vk_spec_gate_record_m1(&gate, 30.0e6)
+	qwen4_vk_spec_gate_record_m1(&gate, 31.0e6)
+	testing.expect_value(t, gate.ema_m1_ns, 30.0e6)
+	qwen4_vk_spec_gate_record_m1(&gate, 38.0e6)
+	testing.expect(t, gate.ema_m1_ns > 30.0e6 && gate.ema_m1_ns < 31.5e6)
+}

@@ -157,6 +157,12 @@ QWEN4_VK_SPEC_GATE_MAX_BACKOFF :: 16
 // so a span that stops accepting is noticed within a few rounds.
 QWEN4_VK_SPEC_GATE_DECAY :: f32(0.95)
 
+// M=1 samples whose minimum seeds the baseline before the EMA takes over. The
+// first fallback step after prefill runs cold (50 ms against a 30 ms steady
+// state on the RX 580), and a baseline seeded from it alone made every
+// draft length look profitable for the next dozen steps.
+QWEN4_VK_SPEC_GATE_M1_WARMUP :: 3
+
 // Weight of each round-cost sample in the per-window cost EMA.
 QWEN4_VK_SPEC_GATE_COST_ALPHA :: 0.125
 
@@ -192,6 +198,9 @@ Qwen4_Vk_Spec_Gate_Source :: struct {
 Qwen4_Vk_Spec_Gate :: struct {
 	enabled:    bool,
 	ema_m1_ns:  f64,
+	// M=1 samples folded so far; the first QWEN4_VK_SPEC_GATE_M1_WARMUP keep
+	// their minimum, so one cold step cannot inflate the baseline.
+	m1_samples: int,
 	sources:    [Qwen4_Vk_Spec_Source]Qwen4_Vk_Spec_Gate_Source,
 	backoff:    int,
 	pause_left: int,
@@ -318,8 +327,11 @@ qwen4_vk_spec_gate_record_m1 :: proc(gate: ^Qwen4_Vk_Spec_Gate, nanoseconds: f64
 	if gate == nil || !gate.enabled || nanoseconds <= 0 {
 		return
 	}
+	gate.m1_samples += 1
 	if gate.ema_m1_ns <= 0 {
 		gate.ema_m1_ns = nanoseconds
+	} else if gate.m1_samples <= QWEN4_VK_SPEC_GATE_M1_WARMUP {
+		gate.ema_m1_ns = min(gate.ema_m1_ns, nanoseconds)
 	} else {
 		gate.ema_m1_ns += QWEN4_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-gate.ema_m1_ns)
 	}
