@@ -6257,6 +6257,10 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		u64(new_pools*kpool*idx_dim)*index_element_bytes
 	index_score_bytes := u64(pool_total*idx_dim)*index_element_bytes + u64(idx_heads*idx_dim)*size_of(f32)
 	op2_groups_x, _ := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, 1, idx_heads, idx_dim)
+	use_gqa4 := !QWEN4_VK_F32_KV && key_length == 256 && cfg.head_count_kv > 0 && cfg.head_count % (4*cfg.head_count_kv) == 0
+	attn_groups_x := u32(cfg.head_count/4) if use_gqa4 else u32(cfg.head_count)
+	attn_full_op := u32(10) if use_gqa4 else u32(4)
+	attn_split_op := u32(11) if use_gqa4 else u32(5)
 	groups := [?]struct {
 		operation:  u32,
 		x, z:       u32,
@@ -6268,8 +6272,8 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		{QWEN4_VK_HYBRID_QSA_RANK_SORT, sparse ? u32(rank_tiles) : 0, 1, pool_score_bytes},
 		{QWEN4_VK_HYBRID_QSA_RANK_CUTOFF, sparse ? 1 : 0, 1, u64(rank_tiles)*sorted_tile_bytes},
 		{QWEN4_VK_HYBRID_QSA_RANK_EMIT, sparse ? u32(rank_tiles) : 0, 1, pool_score_bytes+u64(max(0, rank_tiles-1))*sorted_tile_bytes+2*size_of(u32)},
-		{4, splits <= 1 ? u32(cfg.head_count) : 0, 1, cache_bytes+list_bytes+2*gate_bytes},
-		{5, splits > 1 ? u32(cfg.head_count) : 0, u32(splits), cache_bytes+list_bytes+gate_bytes},
+		{attn_full_op, splits <= 1 ? attn_groups_x : 0, 1, cache_bytes+list_bytes+2*gate_bytes},
+		{attn_split_op, splits > 1 ? attn_groups_x : 0, u32(splits), cache_bytes+list_bytes+gate_bytes},
 		{6, splits > 1 ? u32(cfg.head_count) : 0, 1, u64(splits*cfg.head_count*(key_length+2))*size_of(f32)+gate_bytes+u64(sparse)*size_of(u32)},
 	}
 	pipeline := &executor.pipelines.qsa

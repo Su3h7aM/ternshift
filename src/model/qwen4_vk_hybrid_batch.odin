@@ -2585,17 +2585,19 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
 		vk.cmd_barrier_compute(command)
 	}
+	use_gqa4 := !QWEN4_VK_F32_KV && key_length == 256 && cfg.head_count_kv > 0 && cfg.head_count % (4*cfg.head_count_kv) == 0
+	attn_groups_x := u32(cfg.head_count/4) if use_gqa4 else u32(cfg.head_count)
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	if use_split_attn {
-		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(5, idx_dim)
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens), u32(max_splits))
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 11 : 5, idx_dim)
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(tokens), u32(max_splits))
 		vk.cmd_barrier_compute(command)
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(6, idx_dim)
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens))
 		vk.cmd_barrier_compute(command)
 	} else {
-		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(4, idx_dim)
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens))
+		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 10 : 4, idx_dim)
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(tokens))
 		vk.cmd_barrier_compute(command)
 	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
