@@ -1,7 +1,4 @@
 import std;
-import quant_k;
-import quant_iq;
-import iq_tables;
 import gemm_iq_core;
 
 // Grouped IQ GEMM for routed experts (MegaBlocks-style grouped GEMM, as in

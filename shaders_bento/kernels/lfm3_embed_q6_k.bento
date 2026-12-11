@@ -1,5 +1,5 @@
 import std;
-import quant_iq;
+import quant_decode;
 
 // LFM3 Q6_K tied-embedding lookup (replaces shaders/lfm3_embed_q6_k.comp).
 
@@ -16,11 +16,6 @@ struct Bindings {
 	[[storage(2)]]   out_value:  [array; _]f32,
 }
 
-fn load_i8_from_words(words: &storage [array; _]u32, byte_idx: u32) -> f32 {
-	let u = quant_iq::read_u8(words, byte_idx);
-	return (((u << 24) as i32) >> 24) as f32;
-}
-
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let blocks_per_row = cs.pc.n_embd / 256;
@@ -31,35 +26,16 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		return;
 	}
 	let row_token = cs.token_ids[token];
-	let block_base = (row_token * blocks_per_row + block) * 210;
+	let block_base = (row_token * blocks_per_row + block) * quant_decode::Q6K_BLOCK_BYTES;
 
 	let lane = wg.thread.id.x;
 	let l = lane & 31;
 	let half_block = lane >> 5;
 
-	let ql_base = half_block * 64;
-	let qh_base = 128 + half_block * 32;
-	let sc_base = 192 + half_block * 8;
-
-	let ql0 = quant_iq::read_u8(&cs.token_embd, block_base + ql_base + l);
-	let ql1 = quant_iq::read_u8(&cs.token_embd, block_base + ql_base + l + 32);
-	let qh = quant_iq::read_u8(&cs.token_embd, block_base + qh_base + l);
-
-	let q1 = (((ql0 & 0x0f) | ((qh & 0x03) << 4)) as i32 - 32) as f32;
-	let q2 = (((ql1 & 0x0f) | (((qh >> 2) & 0x03) << 4)) as i32 - 32) as f32;
-	let q3 = (((ql0 >> 4) | (((qh >> 4) & 0x03) << 4)) as i32 - 32) as f32;
-	let q4 = (((ql1 >> 4) | (((qh >> 6) & 0x03) << 4)) as i32 - 32) as f32;
-
-	let is = l / 16;
-	let d = std::unpack_half2x16(quant_iq::read_u16(&cs.token_embd, block_base + 208)).x;
-	let s0 = load_i8_from_words(&cs.token_embd, block_base + sc_base + is);
-	let s1 = load_i8_from_words(&cs.token_embd, block_base + sc_base + is + 2);
-	let s2 = load_i8_from_words(&cs.token_embd, block_base + sc_base + is + 4);
-	let s3 = load_i8_from_words(&cs.token_embd, block_base + sc_base + is + 6);
-
+	let vals = quant_decode::row_q6(&cs.token_embd, block_base, lane);
 	let out_base = token * cs.pc.n_embd + block * 256 + half_block * 128;
-	cs.out_value[out_base + l] = d * s0 * q1;
-	cs.out_value[out_base + l + 32] = d * s1 * q2;
-	cs.out_value[out_base + l + 64] = d * s2 * q3;
-	cs.out_value[out_base + l + 96] = d * s3 * q4;
+	cs.out_value[out_base + l] = vals.x;
+	cs.out_value[out_base + l + 32] = vals.y;
+	cs.out_value[out_base + l + 64] = vals.z;
+	cs.out_value[out_base + l + 96] = vals.w;
 }

@@ -1,6 +1,5 @@
 import std;
-import quant_iq;
-import iq_tables;
+import quant_decode;
 import subgroups;
 
 // Unified single-vector GEMV for ALL 8 IQ quant formats:
@@ -52,24 +51,22 @@ fn run_gemv_iq(
 	let lane = wg.thread.id.x;
 	const if FMT == .IQ4_XS {
 		thread if lane < 16 {
-			kvalues[lane] = iq_tables::IQ4_NL_KVALUES[lane];
+			kvalues[lane] = quant_decode::IQ4_NL_KVALUES[lane];
 		}
+	} else const if FMT == .IQ3_XXS {
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ3_XXS);
+	} else const if FMT == .IQ3_S {
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ3_S);
+	} else const if FMT == .IQ2_XXS {
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ2_XXS);
+	} else const if FMT == .IQ2_XS {
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ2_XS);
+	} else const if FMT == .IQ2_S {
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ2_S);
+	} else const if FMT == .IQ1_S {
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ1_S);
 	} else {
-		for let i: u32 = lane; i < GRID_LEN; i += 64 {
-			const if FMT == .IQ3_XXS {
-				iq_grid[i] = iq_tables::IQ3_XXS_GRID[i];
-			} else const if FMT == .IQ3_S {
-				iq_grid[i] = iq_tables::IQ3_S_GRID[i];
-			} else const if FMT == .IQ2_XXS {
-				iq_grid[i] = iq_tables::IQ2_XXS_GRID[i];
-			} else const if FMT == .IQ2_XS {
-				iq_grid[i] = iq_tables::IQ2_XS_GRID[i];
-			} else const if FMT == .IQ2_S {
-				iq_grid[i] = iq_tables::IQ2_S_GRID[i];
-			} else {
-				iq_grid[i] = iq_tables::IQ1_GRID[i];
-			}
-		}
+		quant_decode::load_grid(iq_grid, lane, 64, .IQ1_M);
 	}
 	subgroups::wg_barrier();
 
@@ -100,21 +97,21 @@ fn run_gemv_iq(
 		for let r: u32 = 0; r < 4; r += 1 {
 			let sb = rows[r] + block;
 			const if FMT == .IQ4_XS {
-				acc[r] = quant_iq::dot_iq4_xs_32(weights, &kvalues, sb * 34, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq4_xs_32(weights, &kvalues, sb * 34, ib32, x, acc[r]);
 			} else const if FMT == .IQ3_XXS {
-				acc[r] = quant_iq::dot_iq3_xxs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq3_xxs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			} else const if FMT == .IQ3_S {
-				acc[r] = quant_iq::dot_iq3_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq3_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			} else const if FMT == .IQ2_XXS {
-				acc[r] = quant_iq::dot_iq2_xxs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq2_xxs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			} else const if FMT == .IQ2_XS {
-				acc[r] = quant_iq::dot_iq2_xs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq2_xs_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			} else const if FMT == .IQ2_S {
-				acc[r] = quant_iq::dot_iq2_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq2_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			} else const if FMT == .IQ1_S {
-				acc[r] = quant_iq::dot_iq1_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq1_s_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			} else {
-				acc[r] = quant_iq::dot_iq1_m_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
+				acc[r] = quant_decode::dot_iq1_m_32(weights, iq_grid, sb * BLOCK_BYTES, ib32, x, acc[r]);
 			}
 		}
 	}

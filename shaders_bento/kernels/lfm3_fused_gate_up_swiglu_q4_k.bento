@@ -1,10 +1,10 @@
 import std;
-import quant_k;
+import quant_decode;
 import subgroups;
 
 // Fused Q4_K FFN gate + up projection and SwiGLU for single-token decode.
 // Replaces shaders/lfm3_fused_gate_up_swiglu_q4_k.comp (+ _portable/_subgroup).
-// Uses shared quant_k::decode_k_scales and Wave32/Wave64-safe reduction.
+// Uses shared quant_decode::dot_q4_k_32_vec4 and Wave32/Wave64-safe reduction.
 
 [[layout(.Std430)]]
 struct Params {
@@ -20,34 +20,6 @@ struct Bindings {
 	[[storage(1)]]   up_data:     [array; _]u32,
 	[[storage(2)]]   activations: [array; _]f32x4,
 	[[storage(3)]]   output_data: [array; _]f32,
-}
-
-fn load_u32x4(words: &storage [array; _]u32, base: u32) -> u32x4 {
-	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
-}
-
-fn q4k_unit_dot(
-	header: u32x4,
-	qs: u32x4,
-	chunk: u32,
-	x0l: f32x4, x1l: f32x4, x2l: f32x4, x3l: f32x4,
-	x0h: f32x4, x1h: f32x4, x2h: f32x4, x3h: f32x4,
-	acc: f32x4,
-) -> f32x4 {
-	let ks = quant_k::decode_k_scales(header, chunk);
-	let a = acc;
-	let w0l = std::fma(ks.scale_low, quant_k::unpack_u8x4(qs.x & 0x0f0f0f0f), ks.nbias_low);
-	let w0h = std::fma(ks.scale_high, quant_k::unpack_u8x4((qs.x >> 4) & 0x0f0f0f0f), ks.nbias_high);
-	a = std::fma(w0h, x0h, std::fma(w0l, x0l, a));
-	let w1l = std::fma(ks.scale_low, quant_k::unpack_u8x4(qs.y & 0x0f0f0f0f), ks.nbias_low);
-	let w1h = std::fma(ks.scale_high, quant_k::unpack_u8x4((qs.y >> 4) & 0x0f0f0f0f), ks.nbias_high);
-	a = std::fma(w1h, x1h, std::fma(w1l, x1l, a));
-	let w2l = std::fma(ks.scale_low, quant_k::unpack_u8x4(qs.z & 0x0f0f0f0f), ks.nbias_low);
-	let w2h = std::fma(ks.scale_high, quant_k::unpack_u8x4((qs.z >> 4) & 0x0f0f0f0f), ks.nbias_high);
-	a = std::fma(w2h, x2h, std::fma(w2l, x2l, a));
-	let w3l = std::fma(ks.scale_low, quant_k::unpack_u8x4(qs.w & 0x0f0f0f0f), ks.nbias_low);
-	let w3h = std::fma(ks.scale_high, quant_k::unpack_u8x4((qs.w >> 4) & 0x0f0f0f0f), ks.nbias_high);
-	return std::fma(w3h, x3h, std::fma(w3l, x3l, a));
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -75,27 +47,28 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	for let unit: u32 = lane_unit; unit < units_per_row; unit += lanes_per_row {
 		let block = unit >> 3;
 		let v_in_blk = unit & 7;
-		let chunk = v_in_blk >> 1;
-		let xb = quant_k::slice_xbase_q45(unit);
+		let xb = quant_decode::slice_xbase_q45(unit);
 
-		let x0l = cs.activations[xb + 0];
-		let x1l = cs.activations[xb + 1];
-		let x2l = cs.activations[xb + 2];
-		let x3l = cs.activations[xb + 3];
-		let x0h = cs.activations[xb + 8];
-		let x1h = cs.activations[xb + 9];
-		let x2h = cs.activations[xb + 10];
-		let x3h = cs.activations[xb + 11];
+		let x_lo = [array; 4]f32x4 {
+			cs.activations[xb + 0],
+			cs.activations[xb + 1],
+			cs.activations[xb + 2],
+			cs.activations[xb + 3],
+		};
+		let x_hi = [array; 4]f32x4 {
+			cs.activations[xb + 8],
+			cs.activations[xb + 9],
+			cs.activations[xb + 10],
+			cs.activations[xb + 11],
+		};
 
-		let h0 = (r0 + block) * quant_k::Q4K_BLOCK_VECTORS * 4;
-		let q0 = h0 + (1 + v_in_blk) * 4;
-		g0 = q4k_unit_dot(load_u32x4(&cs.gate_data, h0), load_u32x4(&cs.gate_data, q0), chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, g0);
-		u0 = q4k_unit_dot(load_u32x4(&cs.up_data, h0), load_u32x4(&cs.up_data, q0), chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, u0);
+		let h0 = (r0 + block) * quant_decode::Q4K_BLOCK_VECTORS * 4;
+		g0 = quant_decode::dot_q4_k_32_vec4(&cs.gate_data, h0, v_in_blk, x_lo, x_hi, g0);
+		u0 = quant_decode::dot_q4_k_32_vec4(&cs.up_data, h0, v_in_blk, x_lo, x_hi, u0);
 
-		let h1 = (r1 + block) * quant_k::Q4K_BLOCK_VECTORS * 4;
-		let q1 = h1 + (1 + v_in_blk) * 4;
-		g1 = q4k_unit_dot(load_u32x4(&cs.gate_data, h1), load_u32x4(&cs.gate_data, q1), chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, g1);
-		u1 = q4k_unit_dot(load_u32x4(&cs.up_data, h1), load_u32x4(&cs.up_data, q1), chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, u1);
+		let h1 = (r1 + block) * quant_decode::Q4K_BLOCK_VECTORS * 4;
+		g1 = quant_decode::dot_q4_k_32_vec4(&cs.gate_data, h1, v_in_blk, x_lo, x_hi, g1);
+		u1 = quant_decode::dot_q4_k_32_vec4(&cs.up_data, h1, v_in_blk, x_lo, x_hi, u1);
 	}
 
 	let partials = f32x4 {

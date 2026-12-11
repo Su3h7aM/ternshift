@@ -1,5 +1,5 @@
 import std;
-import quant_k;
+import quant_decode;
 import subgroups;
 
 // Unified single-vector GEMV for all dense & K-quant formats:
@@ -37,34 +37,6 @@ struct Bindings {
 	[[storage(0)]]   weights:     [array; _]u32,
 	[[storage(1)]]   activations: [array; _]f32x4,
 	[[storage(2)]]   output_data: [array; _]f32,
-}
-
-fn load_u32x4(words: &storage [array; _]u32, base: u32) -> u32x4 {
-	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
-}
-
-fn dot_q4_word(packed: u32, ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32) -> f32 {
-	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(packed & 0x0f0f0f0f), ks.nbias_low);
-	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4((packed >> 4) & 0x0f0f0f0f), ks.nbias_high);
-	let a = std::fma(w_lo.x, xlow.x, acc);
-	a = std::fma(w_lo.y, xlow.y, a);
-	a = std::fma(w_lo.z, xlow.z, a);
-	a = std::fma(w_lo.w, xlow.w, a);
-	a = std::fma(w_hi.x, xhigh.x, a);
-	a = std::fma(w_hi.y, xhigh.y, a);
-	a = std::fma(w_hi.z, xhigh.z, a);
-	return std::fma(w_hi.w, xhigh.w, a);
-}
-
-fn dot_q5_word(
-	packed: u32, plane: u32, shift_lo: u32, shift_hi: u32,
-	ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32x4,
-) -> f32x4 {
-	let lo_q = (packed & 0x0f0f0f0f) | (((plane >> shift_lo) & 0x01010101) << 4);
-	let hi_q = ((packed >> 4) & 0x0f0f0f0f) | (((plane >> shift_hi) & 0x01010101) << 4);
-	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(lo_q), ks.nbias_low);
-	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4(hi_q), ks.nbias_high);
-	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
 }
 
 fn silu(x: f32) -> f32 {
@@ -122,14 +94,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				x_hi[d] = cs.activations[xbase + 8 + d];
 			}
 			for let r: u32 = 0; r < 4; r += 1 {
-				let base_w = (rows[r] + block) * (quant_k::Q4K_BLOCK_VECTORS * 4);
-				let header = load_u32x4(&cs.weights, base_w);
-				let qs = load_u32x4(&cs.weights, base_w + (1 + vec_in_block) * 4);
-				let ks = quant_k::decode_k_scales(header, chunk);
-				acc[r] = dot_q4_word(qs.x, ks, x_lo[0], x_hi[0], acc[r]);
-				acc[r] = dot_q4_word(qs.y, ks, x_lo[1], x_hi[1], acc[r]);
-				acc[r] = dot_q4_word(qs.z, ks, x_lo[2], x_hi[2], acc[r]);
-				acc[r] = dot_q4_word(qs.w, ks, x_lo[3], x_hi[3], acc[r]);
+				let base_w = (rows[r] + block) * (quant_decode::Q4K_BLOCK_VECTORS * 4);
+				acc[r] = quant_decode::dot_q4_k_32(&cs.weights, base_w, vec_in_block, x_lo, x_hi, acc[r]);
 			}
 		}
 		totals = f32x4 { acc[0], acc[1], acc[2], acc[3] };
@@ -146,8 +112,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let block = unit >> 3;
 			let vec_in_block = unit & 7;
 			let chunk = vec_in_block >> 1;
-			let shift_lo = chunk * 2;
-			let shift_hi = shift_lo + 1;
 			let xbase = block * 64 + chunk * 16 + (vec_in_block & 1) * 4;
 			let x_lo: [array; 4]f32x4;
 			let x_hi: [array; 4]f32x4;
@@ -156,15 +120,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				x_hi[d] = cs.activations[xbase + 8 + d];
 			}
 			for let r: u32 = 0; r < 4; r += 1 {
-				let base_w = (rows[r] + block) * (quant_k::Q5K_BLOCK_VECTORS * 4);
-				let header = load_u32x4(&cs.weights, base_w);
-				let qh = load_u32x4(&cs.weights, base_w + (1 + (vec_in_block & 1)) * 4);
-				let qs = load_u32x4(&cs.weights, base_w + (3 + vec_in_block) * 4);
-				let ks = quant_k::decode_k_scales(header, chunk);
-				acc[r] = dot_q5_word(qs.x, qh.x, shift_lo, shift_hi, ks, x_lo[0], x_hi[0], acc[r]);
-				acc[r] = dot_q5_word(qs.y, qh.y, shift_lo, shift_hi, ks, x_lo[1], x_hi[1], acc[r]);
-				acc[r] = dot_q5_word(qs.z, qh.z, shift_lo, shift_hi, ks, x_lo[2], x_hi[2], acc[r]);
-				acc[r] = dot_q5_word(qs.w, qh.w, shift_lo, shift_hi, ks, x_lo[3], x_hi[3], acc[r]);
+				let base_w = (rows[r] + block) * (quant_decode::Q5K_BLOCK_VECTORS * 4);
+				acc[r] = quant_decode::dot_q5_k_32_vec4(&cs.weights, base_w, vec_in_block, x_lo, x_hi, acc[r]);
 			}
 		}
 		totals = f32x4 {
@@ -188,8 +145,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let half_idx = vec_in_block >> 2;
 			let t = vec_in_block & 3;
 			let xbase = block * 64 + half_idx * 32 + t * 4;
-			let shift_lo = (t >> 1) * 2;
-			let shift_hi = shift_lo + 4;
 			let x_lo: [array; 4]f32x4;
 			let x_hi: [array; 4]f32x4;
 			for let d: u32 = 0; d < 4; d += 1 {
@@ -197,36 +152,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				x_hi[d] = cs.activations[xbase + 16 + d];
 			}
 			for let r: u32 = 0; r < 4; r += 1 {
-				let block_byte = (rows[r] + block) * quant_k::Q6K_BLOCK_BYTES;
-				let shift = (block_byte & 3) * 8;
-				let d_word = cs.weights[(block_byte + 208) >> 2];
-				let d = std::unpack_half2x16(quant_k::funnel_u32(d_word, 0, shift) & 0xffff).x;
-				let sc_w = (block_byte + 192 + half_idx * 8) >> 2;
-				let s0 = cs.weights[sc_w];
-				let s1 = cs.weights[sc_w + 1];
-				let s2 = cs.weights[sc_w + 2];
-				let sc_lo_b = (quant_k::funnel_u32(s0, s1, shift) >> (t * 8)) & 0xff;
-				let sc_hi_b = (quant_k::funnel_u32(s1, s2, shift) >> (t * 8)) & 0xff;
-				let sl_s = d * ((((sc_lo_b << 24) as i32) >> 24) as f32);
-				let sh_s = d * ((((sc_hi_b << 24) as i32) >> 24) as f32);
-				let sl = f32x4 { sl_s, sl_s, sl_s, sl_s };
-				let sh = f32x4 { sh_s, sh_s, sh_s, sh_s };
-				let nl = sl * -32.0;
-				let nh = sh * -32.0;
-				let ql_w = (block_byte + vec_in_block * 16) >> 2;
-				let qh_w = (block_byte + 128 + half_idx * 32 + (t & 1) * 16) >> 2;
-				let ql0 = cs.weights[ql_w];
-				let qh0 = cs.weights[qh_w];
-				for let d: u32 = 0; d < 4; d += 1 {
-					let ql1 = cs.weights[ql_w + d + 1];
-					let qh1 = cs.weights[qh_w + d + 1];
-					let ql = quant_k::funnel_u32(ql0, ql1, shift);
-					let qh = quant_k::funnel_u32(qh0, qh1, shift);
-					let word = quant_k::decode_q6_word(ql, qh, shift_lo, shift_hi, sl, sh, nl, nh);
-					acc[r] = quant_k::accumulate_q6_word(word, x_lo[d], x_hi[d], acc[r]);
-					ql0 = ql1;
-					qh0 = qh1;
-				}
+				let block_byte = (rows[r] + block) * quant_decode::Q6K_BLOCK_BYTES;
+				acc[r] = quant_decode::dot_q6_k_32_vec4(&cs.weights, block_byte, vec_in_block, x_lo, x_hi, acc[r]);
 			}
 		}
 		totals = f32x4 {
@@ -250,21 +177,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				x[c] = cs.activations[x_base + c];
 			}
 			for let r: u32 = 0; r < 4; r += 1 {
-				let block_byte = (rows[r] + unit) * quant_k::Q8_0_BLOCK_BYTES;
-				let word_base = block_byte >> 2;
-				let scale_shift = (block_byte & 2) * 8;
-				let payload_shift = 16 - scale_shift;
-				let carry_mask = 0xffff >> scale_shift;
-				let prev = cs.weights[word_base];
-				let d = std::unpack_half2x16(prev >> scale_shift).x;
-				let bdot: f32 = 0.0;
-				for let c: u32 = 0; c < 8; c += 1 {
-					let next = cs.weights[word_base + c + 1];
-					let packed = ((prev >> 16) & carry_mask) | (next << payload_shift);
-					bdot += std::dot(quant_k::unpack_i8x4(packed), x[c]);
-					prev = next;
-				}
-				acc[r] = std::fma(d, bdot, acc[r]);
+				let block_byte = (rows[r] + unit) * quant_decode::Q8_0_BLOCK_BYTES;
+				acc[r] = quant_decode::dot_q8_0_32(&cs.weights, block_byte, x, acc[r]);
 			}
 		}
 		totals = f32x4 { acc[0], acc[1], acc[2], acc[3] };
@@ -280,19 +194,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let x0 = cs.activations[unit * 2];
 			let x1 = cs.activations[unit * 2 + 1];
 			for let r: u32 = 0; r < 4; r += 1 {
-				let wb = (rows[r] + unit) * 4;
-				let p0 = quant_k::unpack_bf16x2(cs.weights[wb]);
-				let p1 = quant_k::unpack_bf16x2(cs.weights[wb + 1]);
-				let p2 = quant_k::unpack_bf16x2(cs.weights[wb + 2]);
-				let p3 = quant_k::unpack_bf16x2(cs.weights[wb + 3]);
-				let s = std::fma(p0.x, x0.x, acc[r]);
-				s = std::fma(p0.y, x0.y, s);
-				s = std::fma(p1.x, x0.z, s);
-				s = std::fma(p1.y, x0.w, s);
-				s = std::fma(p2.x, x1.x, s);
-				s = std::fma(p2.y, x1.y, s);
-				s = std::fma(p3.x, x1.z, s);
-				acc[r] = std::fma(p3.y, x1.w, s);
+				acc[r] = quant_decode::dot_bf16_8(&cs.weights, (rows[r] + unit) * 4, x0, x1, acc[r]);
 			}
 		}
 		totals = f32x4 { acc[0], acc[1], acc[2], acc[3] };
@@ -308,13 +210,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let row = row_base + r;
 				if row < n {
 					let wb = (row * units_per_row + unit) * 4;
-					let w = f32x4 {
-						std::uint_bits_to_float(cs.weights[wb]),
-						std::uint_bits_to_float(cs.weights[wb + 1]),
-						std::uint_bits_to_float(cs.weights[wb + 2]),
-						std::uint_bits_to_float(cs.weights[wb + 3]),
-					};
-					acc[r] += std::dot(w, x);
+					acc[r] += std::dot(quant_decode::load_f32x4(&cs.weights, wb), x);
 				}
 			}
 		}

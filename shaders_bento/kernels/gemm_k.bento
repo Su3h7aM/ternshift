@@ -1,5 +1,5 @@
 import std;
-import quant_k;
+import quant_decode;
 
 // Unified software-pipelined LDS-tiled GEMM for K-quants, Q8_0, and BF16:
 //   Y[t, n] = sum_k X[t, k] * W[n, k]^T
@@ -49,10 +49,6 @@ struct BindingsWords {
 	[[storage(0)]]   weights:     [array; _]u32,
 	[[storage(1)]]   activations: [array; _]f32x4,
 	[[storage(2)]]   output_data: [array; _]f32,
-}
-
-fn load_u32x4_from_words(words: &storage [array; _]u32, base: u32) -> u32x4 {
-	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
 }
 
 [[stage(.Compute), workgroup_size(256)]]
@@ -113,7 +109,7 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 
-	let row_byte_q6 = row_block * quant_k::Q6K_BLOCK_BYTES;
+	let row_byte_q6 = row_block * quant_decode::Q6K_BLOCK_BYTES;
 	let row_block_q8 = weight_row * units_per_row;
 	let weight_stride_bf16 = k >> 1;
 
@@ -121,14 +117,14 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 	if units_per_row > 0 {
 		thread if stages_weight {
 			const if GemmSpec.Format == .Q4_K {
-				let base_w = row_block * (quant_k::Q4K_BLOCK_VECTORS * 4);
-				w_header = load_u32x4_from_words(&cs.weights, base_w);
-				w_qs = load_u32x4_from_words(&cs.weights, base_w + 4);
+				let base_w = row_block * (quant_decode::Q4K_BLOCK_VECTORS * 4);
+				w_header = quant_decode::load_u32x4(&cs.weights, base_w);
+				w_qs = quant_decode::load_u32x4(&cs.weights, base_w + 4);
 			} else const if GemmSpec.Format == .Q5_K {
-				let base_w = row_block * (quant_k::Q5K_BLOCK_VECTORS * 4);
-				w_header = load_u32x4_from_words(&cs.weights, base_w);
-				w_qh_v = load_u32x4_from_words(&cs.weights, base_w + 4);
-				w_qs = load_u32x4_from_words(&cs.weights, base_w + 12);
+				let base_w = row_block * (quant_decode::Q5K_BLOCK_VECTORS * 4);
+				w_header = quant_decode::load_u32x4(&cs.weights, base_w);
+				w_qh_v = quant_decode::load_u32x4(&cs.weights, base_w + 4);
+				w_qs = quant_decode::load_u32x4(&cs.weights, base_w + 12);
 			} else const if GemmSpec.Format == .Q6_K {
 				w_shift = (row_byte_q6 & 3) * 8;
 				let ql_word = row_byte_q6 >> 2;
@@ -143,7 +139,7 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 				}
 				w_d = cs.weights[(row_byte_q6 + 208) >> 2];
 			} else const if GemmSpec.Format == .Q8_0 {
-				let word_base = (row_block_q8 * quant_k::Q8_0_BLOCK_BYTES) >> 2;
+				let word_base = (row_block_q8 * quant_decode::Q8_0_BLOCK_BYTES) >> 2;
 				for let i: u32 = 0; i < 9; i += 1 {
 					w_q8[i] = cs.weights[word_base + i];
 				}
@@ -158,9 +154,9 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 		thread if stage_token_live {
 			let src: u32 = 0;
 			const if GemmSpec.Format == .Q4_K || GemmSpec.Format == .Q5_K {
-				src = stage_token * token_stride + quant_k::slice_xbase_q45(0) + stage_upper * 8 + (stage_quarter & 1) * 2;
+				src = stage_token * token_stride + quant_decode::slice_xbase_q45(0) + stage_upper * 8 + (stage_quarter & 1) * 2;
 			} else const if GemmSpec.Format == .Q6_K {
-				src = stage_token * token_stride + quant_k::slice_xbase_q6(0) + stage_upper * 16 + (stage_quarter & 1) * 2;
+				src = stage_token * token_stride + quant_decode::slice_xbase_q6(0) + stage_upper * 16 + (stage_quarter & 1) * 2;
 			} else {
 				src = stage_token * token_stride + stage_quarter * 2;
 			}
@@ -177,87 +173,14 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 		thread if stages_weight {
 			let slot = tid * ROW_SLOTS;
 			const if GemmSpec.Format == .Q4_K {
-				let chunk = (slice & 7) >> 1;
-				let ks = quant_k::decode_k_scales(w_header, chunk);
-				let packed: [array; 4]u32;
-				packed[0] = w_qs.x;
-				packed[1] = w_qs.y;
-				packed[2] = w_qs.z;
-				packed[3] = w_qs.w;
-				for let d: u32 = 0; d < 4; d += 1 {
-					let word = packed[d];
-					let low = std::fma(ks.scale_low, quant_k::unpack_u8x4(word & 0x0f0f0f0f), ks.nbias_low);
-					let high = std::fma(ks.scale_high, quant_k::unpack_u8x4((word >> 4) & 0x0f0f0f0f), ks.nbias_high);
-					tile_w[slot + d * 2] = low.xy;
-					tile_w[slot + d * 2 + 1] = low.zw;
-					tile_w[slot + 8 + d * 2] = high.xy;
-					tile_w[slot + 8 + d * 2 + 1] = high.zw;
-				}
+				quant_decode::stage_q4_k_words(&tile_w, slot, w_header, w_qs, (slice & 7) >> 1);
 			} else const if GemmSpec.Format == .Q5_K {
-				let chunk = (slice & 7) >> 1;
-				let group = chunk * 2;
-				let shift_low = group;
-				let shift_high = group + 1;
-				let ks = quant_k::decode_k_scales(w_header, chunk);
-				let packed: [array; 4]u32;
-				packed[0] = w_qs.x;
-				packed[1] = w_qs.y;
-				packed[2] = w_qs.z;
-				packed[3] = w_qs.w;
-				let fifth: [array; 4]u32;
-				fifth[0] = w_qh_v.x;
-				fifth[1] = w_qh_v.y;
-				fifth[2] = w_qh_v.z;
-				fifth[3] = w_qh_v.w;
-				for let d: u32 = 0; d < 4; d += 1 {
-					let word = packed[d];
-					let plane = fifth[d];
-					let lo_q = (word & 0x0f0f0f0f) | (((plane >> shift_low) & 0x01010101) << 4);
-					let hi_q = ((word >> 4) & 0x0f0f0f0f) | (((plane >> shift_high) & 0x01010101) << 4);
-					let low = std::fma(ks.scale_low, quant_k::unpack_u8x4(lo_q), ks.nbias_low);
-					let high = std::fma(ks.scale_high, quant_k::unpack_u8x4(hi_q), ks.nbias_high);
-					tile_w[slot + d * 2] = low.xy;
-					tile_w[slot + d * 2 + 1] = low.zw;
-					tile_w[slot + 8 + d * 2] = high.xy;
-					tile_w[slot + 8 + d * 2 + 1] = high.zw;
-				}
+				quant_decode::stage_q5_k_words(&tile_w, slot, w_header, w_qh_v, w_qs, (slice & 7) >> 1);
 			} else const if GemmSpec.Format == .Q6_K {
-				let quarter = slice & 3;
-				let shift_low = (quarter >> 1) * 2;
-				let shift_high = shift_low + 4;
-				let d = std::unpack_half2x16(quant_k::funnel_u32(w_d, 0, w_shift) & 0xffff).x;
-				let sc_lo_b = (quant_k::funnel_u32(w_scale[0], w_scale[1], w_shift) >> (quarter * 8)) & 0xff;
-				let sc_hi_b = (quant_k::funnel_u32(w_scale[1], w_scale[2], w_shift) >> (quarter * 8)) & 0xff;
-				let sl = d * ((((sc_lo_b << 24) as i32) >> 24) as f32);
-				let sh = d * ((((sc_hi_b << 24) as i32) >> 24) as f32);
-				let scale_low4 = f32x4 { sl, sl, sl, sl };
-				let scale_high4 = f32x4 { sh, sh, sh, sh };
-				let nbias_low4 = scale_low4 * -32.0;
-				let nbias_high4 = scale_high4 * -32.0;
-				for let w4: u32 = 0; w4 < 4; w4 += 1 {
-					let ql = quant_k::funnel_u32(w_ql[w4], w_ql[w4 + 1], w_shift);
-					let qh = quant_k::funnel_u32(w_qh_a[w4], w_qh_a[w4 + 1], w_shift);
-					let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_low) & 0x03030303) << 4);
-					let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_high) & 0x03030303) << 4);
-					let low = std::fma(scale_low4, quant_k::unpack_u8x4(lo_q), nbias_low4);
-					let high = std::fma(scale_high4, quant_k::unpack_u8x4(hi_q), nbias_high4);
-					tile_w[slot + w4 * 2] = low.xy;
-					tile_w[slot + w4 * 2 + 1] = low.zw;
-					tile_w[slot + 8 + w4 * 2] = high.xy;
-					tile_w[slot + 8 + w4 * 2 + 1] = high.zw;
-				}
+				quant_decode::stage_q6_k_words(&tile_w, slot, &w_ql, &w_qh_a, &w_scale, w_d, w_shift, slice & 3);
 			} else const if GemmSpec.Format == .Q8_0 {
 				if row_in_bounds {
-					let scale_shift = ((row_block_q8 + slice) & 1) * 16;
-					let payload_shift = 16 - scale_shift;
-					let carry_mask = 0xffff >> scale_shift;
-					let d = std::unpack_half2x16(w_q8[0] >> scale_shift).x;
-					for let w: u32 = 0; w < 8; w += 1 {
-						let packed = ((w_q8[w] >> 16) & carry_mask) | (w_q8[w + 1] << payload_shift);
-						let q = quant_k::unpack_i8x4(packed) * d;
-						tile_w[slot + w * 2] = q.xy;
-						tile_w[slot + w * 2 + 1] = q.zw;
-					}
+					quant_decode::stage_q8_0_words(&tile_w, slot, &w_q8, ((row_block_q8 + slice) & 1) * 16);
 				} else {
 					for let ks: u32 = 0; ks < 16; ks += 1 {
 						tile_w[slot + ks] = f32x2 { 0.0, 0.0 };
@@ -265,9 +188,7 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 				}
 			} else {
 				if row_in_bounds {
-					for let w: u32 = 0; w < 16; w += 1 {
-						tile_w[slot + w] = quant_k::unpack_bf16x2(w_bf16[w]);
-					}
+					quant_decode::stage_bf16_words(&tile_w, slot, &w_bf16);
 				} else {
 					for let ks: u32 = 0; ks < 16; ks += 1 {
 						tile_w[slot + ks] = f32x2 { 0.0, 0.0 };
@@ -288,20 +209,20 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 		if next < units_per_row {
 			thread if stages_weight {
 				const if GemmSpec.Format == .Q4_K {
-					let base_w = (row_block + (next >> 3)) * (quant_k::Q4K_BLOCK_VECTORS * 4);
+					let base_w = (row_block + (next >> 3)) * (quant_decode::Q4K_BLOCK_VECTORS * 4);
 					if GemmSpec.Header == .Slice || (next & 7) == 0 {
-						w_header = load_u32x4_from_words(&cs.weights, base_w);
+						w_header = quant_decode::load_u32x4(&cs.weights, base_w);
 					}
-					w_qs = load_u32x4_from_words(&cs.weights, base_w + (1 + (next & 7)) * 4);
+					w_qs = quant_decode::load_u32x4(&cs.weights, base_w + (1 + (next & 7)) * 4);
 				} else const if GemmSpec.Format == .Q5_K {
-					let base_w = (row_block + (next >> 3)) * (quant_k::Q5K_BLOCK_VECTORS * 4);
+					let base_w = (row_block + (next >> 3)) * (quant_decode::Q5K_BLOCK_VECTORS * 4);
 					if GemmSpec.Header == .Slice || (next & 7) == 0 {
-						w_header = load_u32x4_from_words(&cs.weights, base_w);
+						w_header = quant_decode::load_u32x4(&cs.weights, base_w);
 					}
-					w_qh_v = load_u32x4_from_words(&cs.weights, base_w + (1 + (next & 1)) * 4);
-					w_qs = load_u32x4_from_words(&cs.weights, base_w + (3 + (next & 7)) * 4);
+					w_qh_v = quant_decode::load_u32x4(&cs.weights, base_w + (1 + (next & 1)) * 4);
+					w_qs = quant_decode::load_u32x4(&cs.weights, base_w + (3 + (next & 7)) * 4);
 				} else const if GemmSpec.Format == .Q6_K {
-					let next_byte = (row_block + (next >> 3)) * quant_k::Q6K_BLOCK_BYTES;
+					let next_byte = (row_block + (next >> 3)) * quant_decode::Q6K_BLOCK_BYTES;
 					w_shift = (next_byte & 3) * 8;
 					let next_ql = (next_byte + (next & 7) * 16) >> 2;
 					let next_qh = (next_byte + 128 + ((next & 7) >> 2) * 32 + (next & 1) * 16) >> 2;
@@ -315,7 +236,7 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 					}
 					w_d = cs.weights[(next_byte + 208) >> 2];
 				} else const if GemmSpec.Format == .Q8_0 {
-					let word_base = ((row_block_q8 + next) * quant_k::Q8_0_BLOCK_BYTES) >> 2;
+					let word_base = ((row_block_q8 + next) * quant_decode::Q8_0_BLOCK_BYTES) >> 2;
 					for let i: u32 = 0; i < 9; i += 1 {
 						w_q8[i] = cs.weights[word_base + i];
 					}
@@ -330,9 +251,9 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 			thread if stage_token_live {
 				let src: u32 = 0;
 				const if GemmSpec.Format == .Q4_K || GemmSpec.Format == .Q5_K {
-					src = stage_token * token_stride + quant_k::slice_xbase_q45(next) + stage_upper * 8 + (stage_quarter & 1) * 2;
+					src = stage_token * token_stride + quant_decode::slice_xbase_q45(next) + stage_upper * 8 + (stage_quarter & 1) * 2;
 				} else const if GemmSpec.Format == .Q6_K {
-					src = stage_token * token_stride + quant_k::slice_xbase_q6(next) + stage_upper * 16 + (stage_quarter & 1) * 2;
+					src = stage_token * token_stride + quant_decode::slice_xbase_q6(next) + stage_upper * 16 + (stage_quarter & 1) * 2;
 				} else {
 					src = stage_token * token_stride + next * 8 + stage_quarter * 2;
 				}

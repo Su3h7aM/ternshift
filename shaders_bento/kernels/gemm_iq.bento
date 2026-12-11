@@ -1,7 +1,4 @@
 import std;
-import quant_k;
-import quant_iq;
-import iq_tables;
 import gemm_iq_core;
 
 // Unified LDS-tiled 128x64 GEMM for ALL 8 IQ quant formats:

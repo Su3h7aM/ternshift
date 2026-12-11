@@ -32,11 +32,12 @@ link_spv_variants() {
   link_spv "${base}_subgroup.spv" --feature=subgroups::SubgroupSpec.Mode=Subgroup "$@"
 }
 
-# 1. Shared libraries
-compile_lib quant_k
+# 1. Shared libraries (quant_decode compiled by build.d/quant.sh before kernels)
 compile_lib subgroups
-compile_lib iq_tables
-compile_lib quant_iq
+if [ -f "shaders_bento/build.d/quant.sh" ]; then
+  # shellcheck source=shaders_bento/build.d/quant.sh
+  source "shaders_bento/build.d/quant.sh"
+fi
 
 # 2. Family A1: Unified K-quant / Q8_0 / BF16 Prefill GEMM (5 GLSL .comp deleted)
 compile_kernel gemm_k
@@ -44,13 +45,13 @@ for pair in "Q4_K:gemm_q4_k" "Q5_K:gemm_q5_k" "Q6_K:gemm_q6_k" "Q8_0:qwen4_gemm_
   fmt="${pair%%:*}"
   out="${pair##*:}"
   link_spv "$out.spv" --feature="GemmSpec.Format=$fmt" --feature=GemmSpec.Header=Slice \
-    "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
+    "$SBC_DIR/gemm_k.sbc" "$QUANT_SBC"
 done
 for pair in "Q4_K:q4_k" "Q5_K:q5_k"; do
   fmt="${pair%%:*}"
   out="${pair##*:}"
   link_spv "lfm3_gemm_${out}_reuse_header.spv" --feature="GemmSpec.Format=$fmt" --feature=GemmSpec.Header=Block \
-    "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
+    "$SBC_DIR/gemm_k.sbc" "$QUANT_SBC"
 done
 
 # 3. Family A2: Unified IQ Prefill GEMM (8 GLSL .comp deleted; IQ3_S/IQ2_S tiled 128x64)
@@ -59,19 +60,19 @@ compile_kernel gemm_iq
 for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv "qwen4_gemm_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
+    "$SBC_DIR/gemm_iq.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$QUANT_SBC"
 done
 compile_kernel gemm_iq_indexed
 for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv "qwen4_gemm_indexed_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq_indexed.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
+    "$SBC_DIR/gemm_iq_indexed.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$QUANT_SBC"
 done
 compile_kernel gemm_iq_grouped
 for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv "qwen4_gemm_grouped_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq_grouped.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
+    "$SBC_DIR/gemm_iq_grouped.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$QUANT_SBC"
 done
 
 # 4. Family B1: Unified Dense / K-quant GEMV (replaces 6 GLSL .comp + gemv_q4_k.glsl)
@@ -80,7 +81,7 @@ for pair in "Q4_K:gemv_q4_k" "Q5_K:gemv_q5_k" "Q6_K:gemv_q6_k" "Q8_0:gemv_q8_0" 
   fmt="${pair%%:*}"
   out="${pair##*:}"
   link_spv_variants "$out" --feature="DenseGemvSpec.Format=${fmt}" \
-    "$SBC_DIR/gemv_dense.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/gemv_dense.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
 # 5. Family B2: Unified IQ GEMV (replaces 8 GLSL .comp)
@@ -88,7 +89,7 @@ compile_kernel gemv_iq
 for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv_variants "gemv_${lower}" --feature="IqGemvSpec.Format=${fmt}" \
-    "$SBC_DIR/gemv_iq.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/gemv_iq.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
 # 6. Family B3: Unified K-split GEMV (replaces 3 GLSL .comp)
@@ -96,26 +97,26 @@ compile_kernel gemv_split_k
 for fmt in Q4_K Q5_K Q6_K; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv_variants "lfm3_gemv_split_${lower}" --feature="SplitGemvSpec.Format=${fmt}" \
-    "$SBC_DIR/gemv_split_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/gemv_split_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
 # 7. Family C1: Unified MoE Batched K/IQ4_XS (replaces 3 GLSL .comp)
 compile_kernel moe_batched_k
 link_spv_variants qwen4_moe_batched_gate_up_swiglu --feature=MoeKSpec.Op=GateUpSwiGLU \
-  "$SBC_DIR/moe_batched_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+  "$SBC_DIR/moe_batched_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 link_spv_variants qwen4_moe_batched_down --feature=MoeKSpec.Op=DownQ5K \
-  "$SBC_DIR/moe_batched_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+  "$SBC_DIR/moe_batched_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 link_spv_variants qwen4_mtp_experts_q4_k --feature=MoeKSpec.Op=DownQ4K \
-  "$SBC_DIR/moe_batched_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+  "$SBC_DIR/moe_batched_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 # 8. Family C2: Unified MoE Batched IQ (replaces 14 GLSL .comp)
 compile_kernel moe_batched_iq
 for fmt in IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv_variants "qwen4_moe_batched_${lower}_gate_up" --feature="MoeIqSpec.Format=${fmt}" --feature=MoeIqSpec.Op=GateUp \
-    "$SBC_DIR/moe_batched_iq.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/moe_batched_iq.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
   link_spv_variants "qwen4_moe_batched_${lower}_down" --feature="MoeIqSpec.Format=${fmt}" --feature=MoeIqSpec.Op=Down \
-    "$SBC_DIR/moe_batched_iq.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/moe_batched_iq.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
 # 9. Family D1: LFM3 Elementwise / Norm / ShortConv / Q6_K Embed (replaces 5 GLSL .comp)
@@ -130,7 +131,7 @@ compile_kernel lfm3_shortconv
 link_spv lfm3_shortconv.spv "$SBC_DIR/lfm3_shortconv.sbc"
 
 compile_kernel lfm3_embed_q6_k
-link_spv lfm3_embed_q6_k.spv "$SBC_DIR/lfm3_embed_q6_k.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/quant_k.sbc"
+link_spv lfm3_embed_q6_k.spv "$SBC_DIR/lfm3_embed_q6_k.sbc" "$QUANT_SBC"
 
 # 10. Family D2: Qwen4 MoE Control Plane (replaces 4 GLSL .comp + 1 variant)
 compile_kernel qwen4_moe_control
@@ -158,7 +159,7 @@ link_gemv_m() {
   local name="$1" format="$2" layout="${3:-Generic}" width="${4:-Dynamic}"
   link_spv_variants "$name" --feature="GemvMSpec.Format=$format" \
     --feature="GemvMSpec.Layout=$layout" --feature="GemvMSpec.Width=$width" \
-    "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/gemv_m.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 }
 link_gemv_m lfm3_gemv_m_q4_k Q4_K
 for width in 2 5; do
@@ -181,7 +182,7 @@ compile_kernel lfm3_argmax
 link_spv_variants lfm3_argmax "$SBC_DIR/lfm3_argmax.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_embed_indirect_q6_k
-link_spv lfm3_embed_indirect_q6_k.spv "$SBC_DIR/lfm3_embed_indirect_q6_k.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv lfm3_embed_indirect_q6_k.spv "$SBC_DIR/lfm3_embed_indirect_q6_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_fused_res_norm
 link_spv_variants lfm3_fused_res_norm "$SBC_DIR/lfm3_fused_res_norm.sbc" "$SBC_DIR/subgroups.sbc"
@@ -190,13 +191,13 @@ compile_kernel lfm3_qk_norm_rope_kv
 link_spv_variants lfm3_qk_norm_rope_kv "$SBC_DIR/lfm3_qk_norm_rope_kv.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_fused_gate_up_swiglu_q4_k
-link_spv_variants lfm3_fused_gate_up_swiglu_q4_k "$SBC_DIR/lfm3_fused_gate_up_swiglu_q4_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_fused_gate_up_swiglu_q4_k "$SBC_DIR/lfm3_fused_gate_up_swiglu_q4_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_fused_in_proj_conv_q4_k
-link_spv_variants lfm3_fused_in_proj_conv_q4_k "$SBC_DIR/lfm3_fused_in_proj_conv_q4_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_fused_in_proj_conv_q4_k "$SBC_DIR/lfm3_fused_in_proj_conv_q4_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel qwen4_lmhead_shortlist_q6_k
-link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_flash_attn_prefill
 link_spv_variants lfm3_flash_attn_prefill --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
@@ -221,7 +222,7 @@ compile_kernel qwen4_mtp_argmax_finish
 link_spv qwen4_mtp_argmax_finish.spv "$SBC_DIR/qwen4_mtp_argmax_finish.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel qwen4_mtp_input
-link_spv qwen4_mtp_input.spv "$SBC_DIR/qwen4_mtp_input.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv qwen4_mtp_input.spv "$SBC_DIR/qwen4_mtp_input.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel qwen4_mtp_route
 link_spv qwen4_mtp_route.spv "$SBC_DIR/qwen4_mtp_route.sbc" "$SBC_DIR/subgroups.sbc"
@@ -251,3 +252,11 @@ link_spv_variants qwen4_qsa_attn "$SBC_DIR/qwen4_qsa_attn.sbc" "$SBC_DIR/subgrou
 
 compile_kernel qwen4_qsa_batch
 link_spv_variants qwen4_qsa_batch "$SBC_DIR/qwen4_qsa_batch.sbc" "$SBC_DIR/subgroups.sbc"
+
+# 17. Per-unit build fragments (quant.sh ran first with base shared libs).
+for unit_script in shaders_bento/build.d/*.sh; do
+  [ -f "$unit_script" ] || continue
+  [ "$(basename "$unit_script")" = "quant.sh" ] && continue
+  # shellcheck disable=SC1090
+  source "$unit_script"
+done

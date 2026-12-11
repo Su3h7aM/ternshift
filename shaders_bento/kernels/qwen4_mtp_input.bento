@@ -1,5 +1,5 @@
 import std;
-import iq_tables;
+import quant_decode;
 import subgroups;
 
 // MTP input fusion: RMSNorm(embed) + RMSNorm(hidden) concatenated per stream.
@@ -28,10 +28,6 @@ struct Bindings {
 	[[storage(4)]]   fusion_input: [array; _]f32,
 }
 
-fn load_u8(emb: &storage [array; _]u32, emb_off: u32, idx: u32) -> u32 {
-	return (emb[emb_off + (idx >> 2)] >> ((idx & 3) * 8)) & 0xff;
-}
-
 fn embed_at(
 	emb: &storage [array; _]u32,
 	kvals: &workgroup [array; 16]f32,
@@ -42,12 +38,7 @@ fn embed_at(
 	if packed_embedding == 0 {
 		return std::uint_bits_to_float(emb[emb_off + idx]);
 	}
-	let block = (idx >> 5) * 18;
-	let lane = idx & 31;
-	let scale = std::unpack_half2x16(load_u8(emb, emb_off, block) | (load_u8(emb, emb_off, block + 1) << 8)).x;
-	let packed = load_u8(emb, emb_off, block + 2 + (lane & 15));
-	let val = (packed >> ((lane >> 4) * 4)) & 15;
-	return scale * kvals[val];
+	return quant_decode::decode_iq4_nl_elem(emb, kvals, emb_off, idx);
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -57,7 +48,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let lane = wg.thread.id.x;
 
 	thread if lane < 16 {
-		kvals[lane] = iq_tables::IQ4_NL_KVALUES[lane];
+		kvals[lane] = quant_decode::IQ4_NL_KVALUES[lane];
 	}
 	subgroups::wg_barrier();
 

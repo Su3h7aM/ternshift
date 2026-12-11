@@ -1,5 +1,5 @@
 import std;
-import quant_k;
+import quant_decode;
 import subgroups;
 
 // Fused LFM3 ShortConv in_proj (Q4_K GEMV) + causal conv for T == 1 decode.
@@ -20,40 +20,6 @@ struct Bindings {
 	[[storage(2)]]   conv_state:  [array; _]f32,
 	[[storage(3)]]   conv_weight: [array; _]f32,
 	[[storage(4)]]   out_value:   [array; _]f32,
-}
-
-fn load_u32x4(words: &storage [array; _]u32, base: u32) -> u32x4 {
-	return u32x4 { words[base], words[base + 1], words[base + 2], words[base + 3] };
-}
-
-fn q4k_dot_word(packed: u32, ks: quant_k::KScales, xlow: f32x4, xhigh: f32x4, acc: f32) -> f32 {
-	let w_lo = std::fma(ks.scale_low, quant_k::unpack_u8x4(packed & 0x0f0f0f0f), ks.nbias_low);
-	let w_hi = std::fma(ks.scale_high, quant_k::unpack_u8x4((packed >> 4) & 0x0f0f0f0f), ks.nbias_high);
-	let a = std::fma(w_lo.x, xlow.x, acc);
-	a = std::fma(w_lo.y, xlow.y, a);
-	a = std::fma(w_lo.z, xlow.z, a);
-	a = std::fma(w_lo.w, xlow.w, a);
-	a = std::fma(w_hi.x, xhigh.x, a);
-	a = std::fma(w_hi.y, xhigh.y, a);
-	a = std::fma(w_hi.z, xhigh.z, a);
-	return std::fma(w_hi.w, xhigh.w, a);
-}
-
-fn eval_row_unit(
-	weights: &storage [array; _]u32,
-	row_blk: u32, block: u32, v_in_blk: u32, chunk: u32,
-	x0l: f32x4, x1l: f32x4, x2l: f32x4, x3l: f32x4,
-	x0h: f32x4, x1h: f32x4, x2h: f32x4, x3h: f32x4,
-	acc: f32,
-) -> f32 {
-	let hb = (row_blk + block) * quant_k::Q4K_BLOCK_VECTORS * 4;
-	let header = load_u32x4(weights, hb);
-	let qs = load_u32x4(weights, hb + (1 + v_in_blk) * 4);
-	let ks = quant_k::decode_k_scales(header, chunk);
-	let a = q4k_dot_word(qs.x, ks, x0l, x0h, acc);
-	a = q4k_dot_word(qs.y, ks, x1l, x1h, a);
-	a = q4k_dot_word(qs.z, ks, x2l, x2h, a);
-	return q4k_dot_word(qs.w, ks, x3l, x3h, a);
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -81,21 +47,24 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	for let unit: u32 = lane_unit; unit < units_per_row; unit += lanes_per_row {
 		let block = unit >> 3;
 		let v_in_blk = unit & 7;
-		let chunk = v_in_blk >> 1;
-		let xb = quant_k::slice_xbase_q45(unit);
+		let xb = quant_decode::slice_xbase_q45(unit);
 
-		let x0l = cs.activations[xb + 0];
-		let x1l = cs.activations[xb + 1];
-		let x2l = cs.activations[xb + 2];
-		let x3l = cs.activations[xb + 3];
-		let x0h = cs.activations[xb + 8];
-		let x1h = cs.activations[xb + 9];
-		let x2h = cs.activations[xb + 10];
-		let x3h = cs.activations[xb + 11];
+		let x_lo = [array; 4]f32x4 {
+			cs.activations[xb + 0],
+			cs.activations[xb + 1],
+			cs.activations[xb + 2],
+			cs.activations[xb + 3],
+		};
+		let x_hi = [array; 4]f32x4 {
+			cs.activations[xb + 8],
+			cs.activations[xb + 9],
+			cs.activations[xb + 10],
+			cs.activations[xb + 11],
+		};
 
-		a0 = eval_row_unit(&cs.weight_data, r0, block, v_in_blk, chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a0);
-		a1 = eval_row_unit(&cs.weight_data, r1, block, v_in_blk, chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a1);
-		a2 = eval_row_unit(&cs.weight_data, r2, block, v_in_blk, chunk, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a2);
+		a0 = quant_decode::dot_q4_k_32(&cs.weight_data, (r0 + block) * quant_decode::Q4K_BLOCK_VECTORS * 4, v_in_blk, x_lo, x_hi, a0);
+		a1 = quant_decode::dot_q4_k_32(&cs.weight_data, (r1 + block) * quant_decode::Q4K_BLOCK_VECTORS * 4, v_in_blk, x_lo, x_hi, a1);
+		a2 = quant_decode::dot_q4_k_32(&cs.weight_data, (r2 + block) * quant_decode::Q4K_BLOCK_VECTORS * 4, v_in_blk, x_lo, x_hi, a2);
 	}
 
 	let totals = subgroups::reduce_vec4_subrow(f32x4 { a0, a1, a2, 0.0 }, lane, lanes_per_row, &scratch);

@@ -1,5 +1,5 @@
 import std;
-import quant_k;
+import quant_decode;
 import subgroups;
 
 // Q6_K LM head restricted to a shortlist of vocabulary rows.
@@ -17,49 +17,6 @@ struct Bindings {
 	[[storage(1)]]   activations: [array; _]f32x4,
 	[[storage(2)]]   shortlist:   [array; _]u32,
 	[[storage(3)]]   output_data: [array; _]f32,
-}
-
-fn dot_q6_word(
-	ql: u32, qh: u32, shift_lo: u32, shift_hi: u32,
-	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
-	xlow: f32x4, xhigh: f32x4, acc: f32x4,
-) -> f32x4 {
-	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
-	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
-	let w_lo = std::fma(sl, quant_k::unpack_u8x4(lo_q), nl);
-	let w_hi = std::fma(sh, quant_k::unpack_u8x4(hi_q), nh);
-	return std::fma(w_hi, xhigh, std::fma(w_lo, xlow, acc));
-}
-
-fn eval_q6_row_unit(
-	weights: &storage [array; _]u32,
-	row_blk: u32, block: u32, v_in_blk: u32, half_idx: u32, t: u32,
-	shift_lo: u32, shift_hi: u32,
-	x0l: f32x4, x1l: f32x4, x2l: f32x4, x3l: f32x4,
-	x0h: f32x4, x1h: f32x4, x2h: f32x4, x3h: f32x4,
-	acc: f32x4,
-) -> f32x4 {
-	let block_byte = (row_blk + block) * quant_k::Q6K_BLOCK_BYTES;
-	let shift = (block_byte & 3) * 8;
-	let ql_word = (block_byte + v_in_blk * 16) >> 2;
-	let qh_word = (block_byte + 128 + half_idx * 32 + (t & 1) * 16) >> 2;
-	let scale_word = (block_byte + 192 + half_idx * 8) >> 2;
-	let d_word = (block_byte + 208) >> 2;
-
-	let d = std::unpack_half2x16((weights[d_word] >> shift) & 0xffff).x;
-	let sc_lo_bits = (quant_k::funnel_u32(weights[scale_word], weights[scale_word + 1], shift) >> (t * 8)) & 0xff;
-	let sc_hi_bits = (quant_k::funnel_u32(weights[scale_word + 1], weights[scale_word + 2], shift) >> (t * 8)) & 0xff;
-	let sl_s = d * ((((sc_lo_bits << 24) as i32) >> 24) as f32);
-	let sh_s = d * ((((sc_hi_bits << 24) as i32) >> 24) as f32);
-	let sl = f32x4 { sl_s, sl_s, sl_s, sl_s };
-	let sh = f32x4 { sh_s, sh_s, sh_s, sh_s };
-	let nl = sl * -32.0;
-	let nh = sh * -32.0;
-
-	let a = dot_q6_word(quant_k::funnel_u32(weights[ql_word + 0], weights[ql_word + 1], shift), quant_k::funnel_u32(weights[qh_word + 0], weights[qh_word + 1], shift), shift_lo, shift_hi, sl, sh, nl, nh, x0l, x0h, acc);
-	a = dot_q6_word(quant_k::funnel_u32(weights[ql_word + 1], weights[ql_word + 2], shift), quant_k::funnel_u32(weights[qh_word + 1], weights[qh_word + 2], shift), shift_lo, shift_hi, sl, sh, nl, nh, x1l, x1h, a);
-	a = dot_q6_word(quant_k::funnel_u32(weights[ql_word + 2], weights[ql_word + 3], shift), quant_k::funnel_u32(weights[qh_word + 2], weights[qh_word + 3], shift), shift_lo, shift_hi, sl, sh, nl, nh, x2l, x2h, a);
-	return dot_q6_word(quant_k::funnel_u32(weights[ql_word + 3], weights[ql_word + 4], shift), quant_k::funnel_u32(weights[qh_word + 3], weights[qh_word + 4], shift), shift_lo, shift_hi, sl, sh, nl, nh, x3l, x3h, a);
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -88,25 +45,25 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	for let unit: u32 = lane; unit < units_per_row; unit += 64 {
 		let block = unit >> 3;
 		let v_in_blk = unit & 7;
-		let half_idx = v_in_blk >> 2;
-		let t = v_in_blk & 3;
-		let xb = quant_k::slice_xbase_q6(unit);
-		let shift_lo = (t >> 1) * 2;
-		let shift_hi = shift_lo + 4;
+		let xb = quant_decode::slice_xbase_q6(unit);
 
-		let x0l = cs.activations[xb + 0];
-		let x1l = cs.activations[xb + 1];
-		let x2l = cs.activations[xb + 2];
-		let x3l = cs.activations[xb + 3];
-		let x0h = cs.activations[xb + 16];
-		let x1h = cs.activations[xb + 17];
-		let x2h = cs.activations[xb + 18];
-		let x3h = cs.activations[xb + 19];
+		let x_lo = [array; 4]f32x4 {
+			cs.activations[xb + 0],
+			cs.activations[xb + 1],
+			cs.activations[xb + 2],
+			cs.activations[xb + 3],
+		};
+		let x_hi = [array; 4]f32x4 {
+			cs.activations[xb + 16],
+			cs.activations[xb + 17],
+			cs.activations[xb + 18],
+			cs.activations[xb + 19],
+		};
 
-		a0 = eval_q6_row_unit(&cs.weight_data, r0, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a0);
-		a1 = eval_q6_row_unit(&cs.weight_data, r1, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a1);
-		a2 = eval_q6_row_unit(&cs.weight_data, r2, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a2);
-		a3 = eval_q6_row_unit(&cs.weight_data, r3, block, v_in_blk, half_idx, t, shift_lo, shift_hi, x0l, x1l, x2l, x3l, x0h, x1h, x2h, x3h, a3);
+		a0 = quant_decode::dot_q6_k_32_vec4(&cs.weight_data, (r0 + block) * quant_decode::Q6K_BLOCK_BYTES, v_in_blk, x_lo, x_hi, a0);
+		a1 = quant_decode::dot_q6_k_32_vec4(&cs.weight_data, (r1 + block) * quant_decode::Q6K_BLOCK_BYTES, v_in_blk, x_lo, x_hi, a1);
+		a2 = quant_decode::dot_q6_k_32_vec4(&cs.weight_data, (r2 + block) * quant_decode::Q6K_BLOCK_BYTES, v_in_blk, x_lo, x_hi, a2);
+		a3 = quant_decode::dot_q6_k_32_vec4(&cs.weight_data, (r3 + block) * quant_decode::Q6K_BLOCK_BYTES, v_in_blk, x_lo, x_hi, a3);
 	}
 
 	let totals = subgroups::reduce_vec4_subrow(
