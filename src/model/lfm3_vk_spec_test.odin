@@ -214,6 +214,22 @@ test_lfm3_vk_spec_split_attention_parity :: proc(t: ^testing.T) {
 	verify_err := lfm3_vk_spec_verify(&ex, &spec, inputs[:], PROMPT, got[:])
 	testing.expectf(t, verify_err == .None, "verify: %s", lfm3_vk_error_string(verify_err))
 	testing.expect_value(t, got, expected)
+
+	replay_seed, replay_ok := spec_test_prefill(t, &ex, prompt[:])
+	if !replay_ok {
+		return
+	}
+	first, first_err := lfm3_vk_forward_token_argmax(&ex, u32(replay_seed), PROMPT)
+	if !testing.expect_value(t, first_err, LFM3_Vk_Error.None) {
+		return
+	}
+	testing.expect_value(t, i32(first), inputs[1])
+	if !testing.expect_value(t, ex.recording_slot, ex.active_slot ~ 1) {
+		return
+	}
+	verify_err = lfm3_vk_spec_verify(&ex, &spec, inputs[1:], PROMPT + 1, got[1:])
+	testing.expect_value(t, verify_err, LFM3_Vk_Error.None)
+	testing.expect_value(t, got, expected)
 }
 
 // spec_bench_case runs one timed M=1 vs speculative comparison over `prompt`

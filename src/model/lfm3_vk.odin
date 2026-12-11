@@ -1046,6 +1046,12 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 				return
 			}
 		}
+		for &buffer in ex.command_buffers {
+			if buffer != nil {
+				vk.metrics_cmd_discard(&ex.ctx, buffer)
+				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
+			}
+		}
 		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[0].queries)
 		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[1].queries)
 		if ex.profile.queries.pool != 0 {
@@ -1089,19 +1095,6 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		for fence in ex.fences {
 			if fence != 0 {
 				vulkan.DestroyFence(ex.ctx.device, fence, nil)
-			}
-		}
-		// A predicted step the caller never used may still be recording; a
-		// command buffer cannot be freed in that state, so close it first.
-		if ex.recording_slot >= 0 && ex.recording_slot < len(ex.command_buffers) {
-			if buffer := ex.command_buffers[ex.recording_slot]; buffer != nil {
-				vulkan.EndCommandBuffer(buffer)
-			}
-			ex.recording_slot = -1
-		}
-		for &buffer in ex.command_buffers {
-			if buffer != nil {
-				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
 		vk.vk_destroy(&ex.ctx)
@@ -2336,12 +2329,8 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 
 // lfm3_vk_cmd_begin starts recording one submission slot.
 //
-// A predicted step that the caller never asks for leaves its command buffer in
-// the recording state; Vulkan requires it be closed before the buffer is
-// recorded again, so an abandoned recording is ended here. Skipping it is not
-// benign: the driver may reject the begin, or keep appending to the stale
-// stream, which then replays a step from another position and corrupts the KV
-// cache and ShortConv history.
+// A fresh recording discards any unused predicted step, regardless of which
+// slot the caller is about to use.
 @(private)
 lfm3_vk_cmd_begin :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -2352,9 +2341,16 @@ lfm3_vk_cmd_begin :: proc(
 		return {}, .Submit_Failed
 	}
 	use_slot := slot >= 0 ? slot : ex.active_slot
-	if ex.recording_slot == use_slot {
-		vulkan.EndCommandBuffer(ex.command_buffers[use_slot])
+	if ex.recording_slot >= 0 {
+		abandoned := ex.command_buffers[ex.recording_slot]
+		result := vulkan.ResetCommandBuffer(abandoned, {})
+		ex.ctx.last_result = result
+		if result != .SUCCESS {
+			return {}, .Submit_Failed
+		}
+		vk.metrics_cmd_discard(&ex.ctx, abandoned)
 		ex.recording_slot = -1
+		ex.recorded_slot = -1
 	}
 	// No ONE_TIME_SUBMIT: the buffer is re-recorded for every token, so telling
 	// the driver it is a one-shot makes it drop the state it could have reused.
@@ -3145,8 +3141,8 @@ lfm3_vk_record :: proc(
 // serve a fresh sequence from position zero.
 //
 // A pre-recorded step belongs to the old sequence's positions, so the prediction
-// is dropped here; the abandoned recording in its slot is closed by
-// `lfm3_vk_cmd_begin` the next time that slot is recorded.
+// is dropped here; `lfm3_vk_cmd_begin` discards the abandoned recording
+// before starting the next one.
 lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if ex == nil || !ex.kernels_ready {
 		return .Invalid_Argument
