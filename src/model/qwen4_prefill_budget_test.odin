@@ -146,6 +146,12 @@ test_qwen4_verify_prefers_per_token_gemv :: proc(t: ^testing.T) {
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1))
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q6_K, 2))
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q5_K, 2))
+	batch: Qwen4_Vk_Hybrid_Batch
+	batch.gemv_m_fixed[.Q8_0][4].pipeline = 1
+	batch.gemv_m_fixed[.IQ4_XS][3].pipeline = 1
+	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, 4, &batch))
+	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, 3, &batch))
+	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, 3, &batch))
 }
 
 // BF16 router storage rounds to nearest even and keeps NaN a NaN.

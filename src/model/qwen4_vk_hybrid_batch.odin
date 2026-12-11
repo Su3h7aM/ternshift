@@ -329,6 +329,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// Keeps the per-bucket expert GEMMs (tests compare the two paths).
 	grouped_disabled: bool,
 	gemv_m_pipes:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	gemv_m_fixed:    [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]vk.Compute_Pipeline,
 	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_q8_small: vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
@@ -678,6 +679,11 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemv_m_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		for &widths in batch.gemv_m_fixed {
+			for &pipeline in widths {
+				vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+			}
+		}
 		for &pipeline in batch.gemv_m_spec {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -771,6 +777,11 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	executor.last_vk_error = last_vk_error
 	for &pipeline in scratch.gemv_m_pipes {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	for &widths in scratch.gemv_m_fixed {
+		for &pipeline in widths {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
 	}
 	for &pipeline in scratch.gemv_m_spec {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -927,7 +938,7 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		.Q8_0   = "qwen4_gemv_m_q8_0.spv",
 		.Q4_K   = "lfm3_gemv_m_q4_k.spv",
 		.Q5_K   = "lfm3_gemv_m_q5_k.spv",
-		.Q6_K   = "qwen4_gemv_m_q6_k.spv",
+		.Q6_K   = "lfm3_gemv_m_q6_k.spv",
 		.IQ4_XS = "qwen4_gemv_m_iq4_xs.spv",
 	}
 	last_vk_error := executor.last_vk_error
@@ -935,6 +946,23 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		if name != "" {
 			_ = qwen4_vk_hybrid_create_pipeline(
 				executor, &batch.gemv_m_pipes[kernel], name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+			)
+		}
+	}
+	fixed_names := #partial [Qwen4_Vk_Hybrid_Gemv][4]string{
+		.F32    = {"gemv_f32_m2.spv", "gemv_f32_m3.spv", "gemv_f32_m4.spv", "gemv_f32_m5.spv"},
+		.BF16   = {"gemv_bf16_m2.spv", "gemv_bf16_m3.spv", "gemv_bf16_m4.spv", "gemv_bf16_m5.spv"},
+		.Q8_0   = {"gemv_q8_0_m2.spv", "gemv_q8_0_m3.spv", "gemv_q8_0_m4.spv", "gemv_q8_0_m5.spv"},
+		.Q4_K   = {"gemv_q4_k_m2.spv", "gemv_q4_k_m3.spv", "gemv_q4_k_m4.spv", "gemv_q4_k_m5.spv"},
+		.Q5_K   = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
+		.Q6_K   = {"gemv_q6_k_lds_m2.spv", "gemv_q6_k_lds_m3.spv", "gemv_q6_k_lds_m4.spv", "gemv_q6_k_lds_m5.spv"},
+		.IQ4_XS = {"gemv_iq4_xs_m2.spv", "gemv_iq4_xs_m3.spv", "gemv_iq4_xs_m4.spv", "gemv_iq4_xs_m5.spv"},
+	}
+	for kernel in ([7]Qwen4_Vk_Hybrid_Gemv{.F32, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS}) {
+		for width in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+			_ = qwen4_vk_hybrid_create_pipeline(
+				executor, &batch.gemv_m_fixed[kernel][width], fixed_names[kernel][width - 2], 3,
+				u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
 			)
 		}
 	}
@@ -2151,11 +2179,19 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 		return .Unsupported_Weights
 	}
 	pipeline := &batch.gemv_m_pipes[kernel]
-	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+	if kernel == .Q6_K && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[.Q6_K][tokens].pipeline != 0 {
+		spec_grid, grid_err := vk.gemv_plan_for_device(&executor.ctx, plan.n, 16)
+		if grid_err == .None {
+			grid = spec_grid
+			pipeline = &batch.gemv_m_fixed[.Q6_K][tokens]
+		}
+	} else if kernel != .Q6_K && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+		pipeline = &batch.gemv_m_fixed[kernel][tokens]
+	} else if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
 		spec_pipeline := &batch.gemv_m_spec[kernel]
 		rows_per_group: u32
 		if kernel == .F32 {
-			rows_per_group = 1
+			rows_per_group = grid.rows_per_workgroup
 		} else if cols%256 == 0 {
 			// Q8_0 and BF16 keep the generic shared-strip layout: their
 			// Rows1/Rows4/Rows16 variants measured 4-38 GB/s on the RX 580.
@@ -2298,7 +2334,14 @@ qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, 
 // its per-token GEMV, so BF16 keeps GEMV-M. The single-token path is also
 // exactly the M=1 arithmetic.
 @(private)
-qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int) -> bool {
+qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int, batch: ^Qwen4_Vk_Hybrid_Batch = nil) -> bool {
+	if kernel == .IQ4_XS {
+		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
+	}
+	if batch != nil && 2 <= tokens && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+	   batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+		return false
+	}
 	#partial switch kernel {
 	case .IQ4_XS, .Q8_0:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
@@ -2341,7 +2384,7 @@ qwen4_vk_hybrid_batch_project :: proc(
 	rows, cols, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens) {
+	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens, batch) {
 		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
 	}
 	for token in 0 ..< tokens {
@@ -2445,7 +2488,7 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens) {
+	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, batch) {
 		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
 			return err
 		}
@@ -4823,7 +4866,7 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 		// like the trunk projections (`prefer_per_token`).
 		if !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens) ||
 		   (mode == .Verify && tokens <= len(batch.output_gemv_b) &&
-		    qwen4_vk_hybrid_batch_prefer_per_token(executor.output_kernel, tokens)) {
+		    qwen4_vk_hybrid_batch_prefer_per_token(executor.output_kernel, tokens, batch)) {
 			for token in 0 ..< tokens {
 				qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, batch.output_gemv_b[token], cfg.vocab_size, width, token*cfg.vocab_size) or_return
 			}

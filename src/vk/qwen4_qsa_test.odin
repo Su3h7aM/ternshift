@@ -35,7 +35,7 @@ Qwen4_GEMV_F32_Params :: struct #packed {
 	n:             u32,
 	k:             u32,
 	output_offset: u32,
-	reserved:      u32,
+	reserved:      [3]u32,
 }
 
 Qwen4_Moe_Combine_Params :: struct #packed {
@@ -45,7 +45,7 @@ Qwen4_Moe_Combine_Params :: struct #packed {
 }
 
 #assert(size_of(Qwen4_QSA_Params) == 76)
-#assert(size_of(Qwen4_GEMV_F32_Params) == 16)
+#assert(size_of(Qwen4_GEMV_F32_Params) == 24)
 #assert(size_of(Qwen4_Moe_Combine_Params) == 12)
 
 QWEN4_QSA_N_HEAD :: 16

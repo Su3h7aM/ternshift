@@ -328,11 +328,12 @@ quant_bench_fill_activations :: proc(x: []f32) {
 // quant_bench_gemv_dispatch_plan mirrors the GEMV planner in src/vk: pick how
 // many lanes of one Wave64 workgroup share a weight row (the most lanes that
 // keep the idle-lane fraction at or below 1/8) and how many workgroups cover
-// `n` rows. The F32 GEMV shader assigns four rows per workgroup itself and
+// `n` rows. The F32 GEMV shader assigns one or four rows per workgroup and
 // ignores the lane plan.
 quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format) -> (groups: u32, lanes_log2: u32) {
 	if format == .F32 {
-		return u32((n + 3)/4), 0
+		rows_per_group := vk.gemv_f32_rows_per_workgroup(n, k)
+		return u32((n + rows_per_group - 1)/rows_per_group), 0
 	}
 	unit := quant_bench_format_gemv_unit(format)
 	units_per_row := k/unit
@@ -357,6 +358,8 @@ QB_Gemv_Params :: struct #packed {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	single_row:         u32,
+	reserved:           u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,7 +1180,12 @@ quant_bench_gpu_bench_gemv :: proc(
 		return 0, false
 	}
 
-	params := QB_Gemv_Params{n = u32(n), k = u32(k), lanes_per_row_log2 = lanes_log2}
+	params := QB_Gemv_Params{
+		n                  = u32(n),
+		k                  = u32(k),
+		lanes_per_row_log2 = lanes_log2,
+		single_row         = u32(format == .F32 && vk.gemv_f32_rows_per_workgroup(n, k) == 1),
+	}
 	for index := 0; index < QUANT_BENCH_GEMV_WARMUP; index += 1 {
 		params.output_offset = u32(index*n)
 		vk.cmd_push_constants(&command, pipeline, &params, size_of(QB_Gemv_Params))

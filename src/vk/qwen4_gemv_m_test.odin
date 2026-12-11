@@ -72,7 +72,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .Q6_K:
-			shader_name = "qwen4_gemv_m_q6_k.spv"
+			shader_name = "lfm3_gemv_m_q6_k.spv"
 			weights := make([]quant.Block_Q6_K, ROWS*cols/quant.QK_K)
 			defer delete(weights)
 			fill_gemv_q6(weights)
@@ -108,6 +108,22 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 		}
 		defer destroy_buffer(&ctx, &x_buffer)
 		for tokens in 1 ..= MAX_TOKENS {
+			active := &pipeline
+			fixed: Qwen4_Test_Pipeline
+			defer if active == &fixed {
+				qwen4_pipeline_destroy(&ctx, &fixed)
+			}
+			if 2 <= tokens && tokens <= 5 && (shape.format == .Q8_0 || shape.format == .IQ4_XS) {
+				buffer: [64]u8
+				format := "q8_0" if shape.format == .Q8_0 else "iq4_xs"
+				name := fmt.bprintf(buffer[:], "gemv_%s_m%d.spv", format, tokens)
+				fixed_ok: bool
+				fixed, fixed_ok = qwen4_pipeline_create(t, &ctx, name, 3, size_of(Params))
+				if !fixed_ok {
+					return
+				}
+				active = &fixed
+			}
 			out: [OUTPUT_OFFSET+ROWS*MAX_TOKENS+1]f32
 			for &value in out {
 				value = 12345
@@ -121,15 +137,18 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			if !testing.expect_value(t, begin_err, Vk_Error.None) {
 				return
 			}
-			cmd_bind_pipeline(&command, &pipeline.pipeline)
-			bind_err := cmd_bind_buffers(&command, pipeline.set, {&weight_buffer, &x_buffer, &y_buffer})
+			cmd_bind_pipeline(&command, &active.pipeline)
+			bind_err := cmd_bind_buffers(&command, active.set, {&weight_buffer, &x_buffer, &y_buffer})
 			if !testing.expect_value(t, bind_err, Vk_Error.None) {
 				cmd_cancel(&command)
 				return
 			}
 			params := Params{ROWS, u32(cols), OUTPUT_OFFSET, shape.lanes_log2, u32(tokens), INPUT_OFFSET/4}
-			cmd_push_constants(&command, &pipeline.pipeline, &params, size_of(params))
+			cmd_push_constants(&command, &active.pipeline, &params, size_of(params))
 			rows_per_group := 256 >> shape.lanes_log2
+			if shape.format == .F32 {
+				rows_per_group = gemv_f32_rows_per_workgroup(ROWS, cols)
+			}
 			cmd_dispatch(&command, u32((ROWS+rows_per_group-1)/rows_per_group))
 			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 				return

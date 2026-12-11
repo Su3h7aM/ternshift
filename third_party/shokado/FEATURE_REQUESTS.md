@@ -49,6 +49,7 @@ When a kernel change hits a missing feature, add an entry here with the measurem
 - **Benefit:** prefill, decode, and split merge could share one source file with their own push-constant layouts and use the same Vulkan pipeline loader.
 - **Today:** the GQA entries share a 60-byte push block. The build rewrites the selected `OpEntryPoint` name to `main` and validates all three Vulkan targets.
 - **Evidence:** `shaders_bento/kernels/attn_gqa.bento` and `shaders_bento/build.d/attn.sh`.
+- **GEMV evidence:** selecting a single-token link variant leaves the full shared 24-byte push block in SPIR-V. Vulkan validation rejects a pipeline with a range sized for the variant's live fields. The GEMV host layouts reserve the full block.
 
 ### Dead push-constant members after specialization
 
@@ -69,6 +70,7 @@ When a kernel change hits a missing feature, add an entry here with the measurem
 - **Benefit:** a 64-row routed GEMM prototype, which has a smaller LDS weight array, reached 362.29 tok/s on Qwen4 GSQ 2K prefill. The shipped shared kernel keeps a 128-row LDS allocation and reached 354.68 tok/s. Higher or configurable limits would let the shared kernel take that 2% gain.
 - **Today:** the shared GEMM keeps the 128-row LDS allocation.
 - **Evidence:** measured on the RX 580 in Performance mode while building the shared GEMM core (commit `a9e9c9f`).
+- **GEMV evidence:** nested unrolling of the fixed-width accumulator and quant decode exceeded the function-cloning limit. `shaders_bento/lib/matvec_core.bento` keeps unrolling inside the individual quant decoders and uses bounded loops over activation columns.
 
 ### Link-time features in generic functions
 
@@ -76,6 +78,7 @@ When a kernel change hits a missing feature, add an entry here with the measurem
 - **Benefit:** the partition could select the subgroup reduction in place when linking native and portable kernels.
 - **Today:** `grouped_partition` specializes on constant dimensions and calls the concrete `grouped_score` helper to select the reduction.
 - **Evidence:** `shaders_bento/lib/attn_core.bento`.
+- **GEMV evidence:** the compiler rejected a feature-dependent `const if` in a shared generic matvec function. The entry point in `shaders_bento/kernels/gemv.bento` resolves the feature and passes its value as an ordinary argument for link-time folding.
 
 ## Language
 

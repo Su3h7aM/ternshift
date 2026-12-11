@@ -1,0 +1,104 @@
+import std;
+import quant_decode;
+import matvec_core;
+import subgroups;
+
+feature SplitGemvSpec {
+	Format: quant_decode::Format,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	n: u32,
+	k: u32,
+	output_offset: u32,
+	lanes_per_row_log2: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32,
+	[[storage(1)]] input_data: [array; _]f32x4,
+	[[storage(2)]] output_data: [array; _]f32,
+	[[storage(3)]] aux: [array; _]u32,
+}
+
+const ROWS: u32 = 6;
+
+fn run(
+	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32, aux_weights: &storage [array; _]u32,
+	grid: &workgroup [array; 1]u32,
+	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, portable: b32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let partials: workgroup [array; 8][array; ROWS]f32;
+	let scratch: workgroup [array; 256]f32;
+	let tid = wg.thread.id.x;
+	let wave = tid >> 6;
+	let lane = tid & 63;
+	let waves: u32 = 4;
+	let step: u32 = 64;
+	workgroup if !portable {
+		wave = simd.id;
+		lane = simd.lane;
+		waves = simd.count;
+		step = simd.size;
+	}
+
+	let limit = matvec_core::units(pc.k, FMT);
+	let stride = matvec_core::row_bytes(pc.k, FMT, BLOCK_BYTES);
+	let chunk = (limit + waves - 1) / waves;
+	let first = wave * chunk;
+	let last = std::min(first + chunk, limit);
+	let row_base = wg.id.x * ROWS;
+	let bases: [array; ROWS]u32;
+	for let row: u32 = 0; row < ROWS; row += 1 {
+		bases[row] = std::min(row_base + row, pc.n - 1) * stride;
+	}
+	let sum = matvec_core::strip(weights, aux_weights, input_data, 0, bases,
+		first + lane, last, step, grid, FMT, BLOCK_BYTES, true, ROWS);
+
+	workgroup if portable {
+		workgroup for let row: u32 = 0; row < ROWS; row += 1 {
+			scratch[tid] = sum[row];
+			subgroups::wg_barrier();
+			workgroup for let distance: u32 = 128; distance > 0; distance >>= 1 {
+				thread if tid < distance {
+					scratch[tid] += scratch[tid + distance];
+				}
+				subgroups::wg_barrier();
+			}
+			thread if tid == 0 && row_base + row < pc.n {
+				output_data[pc.output_offset + row_base + row] = scratch[0];
+			}
+			subgroups::wg_barrier();
+		}
+	} else {
+		workgroup for let row: u32 = 0; row < ROWS; row += 1 {
+			let sum_wave = std::simdgroup_add(sum[row], .Reduce);
+			thread if lane == 0 {
+				partials[wave][row] = sum_wave;
+			}
+		}
+		subgroups::wg_barrier();
+		thread if wave == 0 && lane < ROWS && row_base + lane < pc.n {
+			let total: f32 = 0.0;
+			for let other: u32 = 0; other < waves; other += 1 {
+				total += partials[other][lane];
+			}
+			output_data[pc.output_offset + row_base + lane] = total;
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let grid: workgroup [array; 1]u32;
+	const if SplitGemvSpec.Format == .Q4_K {
+		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, subgroups::SubgroupSpec.Mode == .Portable);
+	} else const if SplitGemvSpec.Format == .Q5_K {
+		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, subgroups::SubgroupSpec.Mode == .Portable);
+	} else {
+		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, subgroups::SubgroupSpec.Mode == .Portable);
+	}
+}

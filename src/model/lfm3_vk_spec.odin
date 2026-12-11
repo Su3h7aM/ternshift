@@ -41,12 +41,6 @@ import vk "../vk"
 // so the draft is capped at LFM3_VK_SPEC_MAX_M - 1.
 LFM3_VK_SPEC_MAX_M :: 5
 
-@(private)
-LFM3_Q4_GEMV_M_SHADERS :: [LFM3_VK_SPEC_MAX_M + 1]string{
-	2 = "lfm3_gemv_m_q4_k_m2.spv",
-	5 = "lfm3_gemv_m_q4_k_m5.spv",
-}
-
 // Lfm3_Vk_Gemv_M_Params mirrors layout(push_constant) in
 // shaders/lfm3_gemv_m_q{4,5,6}_k.comp. `m` is the column count (1..MAX_M),
 // `x_offset` and `output_offset` are in the shader's natural units (vec4
@@ -75,6 +69,7 @@ Lfm3_Vk_Gemv_M_Params :: struct #packed {
 @(private)
 Lfm3_Vk_Spec_Layer_Sets :: struct {
 	ds_in_proj:    vulkan.DescriptorSet,
+	ds_proj_conv:  vulkan.DescriptorSet,
 	ds_out_proj:   vulkan.DescriptorSet,
 	ds_q:          vulkan.DescriptorSet,
 	ds_k:          vulkan.DescriptorSet,
@@ -83,6 +78,7 @@ Lfm3_Vk_Spec_Layer_Sets :: struct {
 	ds_attn_out:   vulkan.DescriptorSet,
 	ds_ffn_gate:   vulkan.DescriptorSet,
 	ds_ffn_up:     vulkan.DescriptorSet,
+	ds_gate_up:    vulkan.DescriptorSet,
 	ds_ffn_down:   vulkan.DescriptorSet,
 	ds_conv_restore: vulkan.DescriptorSet,
 }
@@ -139,7 +135,10 @@ LFM3_Vk_Spec_State :: struct {
 	max_draft:           int,
 
 	gemv_m_q4:           vk.Compute_Pipeline,
-	gemv_m_q4_fixed:     [len(LFM3_Q4_GEMV_M_SHADERS)]vk.Compute_Pipeline,
+	gemv_m_fixed:        [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_q6_lds:         [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_gate_up:        [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_proj_conv:      [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_m_q5:           vk.Compute_Pipeline,
 	gemv_m_q6:           vk.Compute_Pipeline,
 	layer_sets:          []Lfm3_Vk_Spec_Layer_Sets,
@@ -427,16 +426,21 @@ lfm3_vk_spec_init :: proc(
 	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q4_k.spv", 3, push_size, &s.gemv_m_q4); pipe_err != .None {
 		return pipe_err
 	}
-	for name, width in LFM3_Q4_GEMV_M_SHADERS {
-		if width > steps {
-			break
+	projection_names := [Lfm3_Vk_Kernel][4]string{
+		.Q4_K = {"gemv_q4_k_m2.spv", "gemv_q4_k_m3.spv", "gemv_q4_k_m4.spv", "gemv_q4_k_m5.spv"},
+		.Q5_K = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
+		.Q6_K = {"gemv_q6_k_m2.spv", "gemv_q6_k_m3.spv", "gemv_q6_k_m4.spv", "gemv_q6_k_m5.spv"},
+	}
+	q6_lds_names := [4]string{"gemv_q6_k_lds_m2.spv", "gemv_q6_k_lds_m3.spv", "gemv_q6_k_lds_m4.spv", "gemv_q6_k_lds_m5.spv"}
+	gate_names := [4]string{"gemv_gate_up_q4_k_m2.spv", "gemv_gate_up_q4_k_m3.spv", "gemv_gate_up_q4_k_m4.spv", "gemv_gate_up_q4_k_m5.spv"}
+	conv_names := [4]string{"gemv_conv_q4_k_m2.spv", "gemv_conv_q4_k_m3.spv", "gemv_conv_q4_k_m4.spv", "gemv_conv_q4_k_m5.spv"}
+	for width in 2 ..= steps {
+		for names, kernel in projection_names {
+			lfm3_vk_load_pipeline(exec, names[width - 2], 3, push_size, &s.gemv_m_fixed[kernel][width]) or_return
 		}
-		if name == "" {
-			continue
-		}
-		if pipe_err := lfm3_vk_load_pipeline(exec, name, 3, push_size, &s.gemv_m_q4_fixed[width]); pipe_err != .None {
-			return pipe_err
-		}
+		lfm3_vk_load_pipeline(exec, q6_lds_names[width - 2], 3, push_size, &s.gemv_q6_lds[width]) or_return
+		lfm3_vk_load_pipeline(exec, gate_names[width - 2], 4, push_size, &s.gemv_gate_up[width]) or_return
+		lfm3_vk_load_pipeline(exec, conv_names[width - 2], 7, size_of(Lfm3_Vk_In_Proj_Conv_Params), &s.gemv_proj_conv[width]) or_return
 	}
 	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q5_k.spv", 3, push_size, &s.gemv_m_q5); pipe_err != .None {
 		return pipe_err
@@ -484,10 +488,10 @@ lfm3_vk_spec_init :: proc(
 	bcx_stride_bytes := u64(steps * 3 * emb) * u64(size_of(f32))
 	for layer, index in exec.layers {
 		if layer.kind == .ShortConv {
-			s.conv_offsets[index] = lfm3_vk_align_up(live_bytes, 16)
+			s.conv_offsets[index] = lfm3_vk_align_up(live_bytes, max(exec.binding_alignment, 16))
 			live_bytes = s.conv_offsets[index] + u64(layer.conv_state.rows * layer.conv_state.cols * size_of(f32))
-			s.bcx_offsets[index] = bcx_live_bytes
-			bcx_live_bytes += bcx_stride_bytes
+			s.bcx_offsets[index] = lfm3_vk_align_up(bcx_live_bytes, max(exec.binding_alignment, 16))
+			bcx_live_bytes = s.bcx_offsets[index] + bcx_stride_bytes
 		}
 	}
 	s.conv_slot_bytes = lfm3_vk_align_up(live_bytes, 16)
@@ -540,6 +544,18 @@ lfm3_vk_spec_init :: proc(
 				offset = acts.q.offset,
 				size   = u64(steps * acts.q.cols) * u64(size_of(f32)),
 			}
+			if layer.has_fused_in_proj_conv && layer.conv_state.rows > 0 && steps >= 2 {
+				history := Gpu_Slice {
+					buffer = &s.conv_snapshots,
+					offset = s.conv_offsets[layer_index],
+					size = u64(layer.conv_state.rows * layer.conv_state.cols) * u64(size_of(f32)),
+				}
+				lfm3_vk_make_set_into(exec, &s.gemv_proj_conv[2], &sets.ds_proj_conv,
+					lfm3_vk_gpu_slice(exec, layer.shortconv_in_proj), lfm3_vk_gpu_slice(exec, acts.h),
+					q_slice, lfm3_vk_gpu_slice(exec, layer.conv_state), lfm3_vk_gpu_slice(exec, layer.shortconv_conv),
+					bcx_slice, history,
+				) or_return
+			}
 			if make_err := lfm3_vk_make_set_into(
 				exec,
 				&exec.pipes.shortconv,
@@ -573,6 +589,12 @@ lfm3_vk_spec_init :: proc(
 		}
 		if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_ffn_up, layer.ffn_up, acts.h2, acts.up); make_err != .None {
 			return make_err
+		}
+		if layer.has_fused_gate_up && steps >= 2 {
+			lfm3_vk_make_set_into(exec, &s.gemv_gate_up[2], &sets.ds_gate_up,
+				lfm3_vk_gpu_slice(exec, layer.ffn_gate), lfm3_vk_gpu_slice(exec, acts.h2),
+				lfm3_vk_gpu_slice(exec, acts.buf), lfm3_vk_gpu_slice(exec, layer.ffn_up),
+			) or_return
 		}
 		if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_ffn_down, layer.ffn_down, acts.buf, acts.m2); make_err != .None {
 			return make_err
@@ -659,7 +681,18 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
 		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q4)
-		for &pipeline in s.gemv_m_q4_fixed {
+		for &widths in s.gemv_m_fixed {
+			for &pipeline in widths {
+				vk.destroy_compute_pipeline(ctx, &pipeline)
+			}
+		}
+		for &pipeline in s.gemv_q6_lds {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
+		for &pipeline in s.gemv_gate_up {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
+		for &pipeline in s.gemv_proj_conv {
 			vk.destroy_compute_pipeline(ctx, &pipeline)
 		}
 		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q5)
@@ -699,18 +732,18 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 // Recording
 // ---------------------------------------------------------------------------
 
-// lfm3_vk_spec_barrier_to_transfer publishes shader writes to the transfer
-// stage so a ShortConv snapshot copy can read the state arena.
+// lfm3_vk_spec_barrier_to_transfer publishes the state arena and snapshots
+// to the transfer stage before copying ShortConv state.
 @(private)
 lfm3_vk_spec_barrier_to_transfer :: proc(command: ^vk.Command) {
 	barrier := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
-		srcAccessMask = {.SHADER_WRITE},
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
 		dstAccessMask = {.TRANSFER_READ},
 	}
 	vulkan.CmdPipelineBarrier(
 		command.buffer,
-		{.COMPUTE_SHADER},
+		{.COMPUTE_SHADER, .TRANSFER},
 		{.TRANSFER},
 		{},
 		1,
@@ -776,10 +809,13 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	ensure(supported, "weight dtype has no multi-vector GEMV kernel")
 	ensure(m >= 1 && m <= LFM3_VK_SPEC_MAX_M, "verify width outside the GEMV_M column bound")
 	pipeline := lfm3_vk_spec_gemv_m_pipeline(s, kernel)
-	if kernel == .Q4_K && s.gemv_m_q4_fixed[m].pipeline != 0 {
-		pipeline = &s.gemv_m_q4_fixed[m]
-	}
 	plan, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
+	if kernel == .Q6_K && weight.cols % 256 == 0 && weight.rows >= 1024 && s.gemv_q6_lds[m].pipeline != 0 {
+		pipeline = &s.gemv_q6_lds[m]
+		groups = u32((weight.rows + 15) / 16)
+	} else if s.gemv_m_fixed[kernel][m].pipeline != 0 {
+		pipeline = &s.gemv_m_fixed[kernel][m]
+	}
 	params := Lfm3_Vk_Gemv_M_Params {
 		n                  = plan.n,
 		k                  = plan.k,
@@ -842,39 +878,42 @@ lfm3_vk_spec_record_verify :: proc(
 
 		switch layer.kind {
 		case .ShortConv:
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_in_proj, layer.shortconv_in_proj, m)
-			vk.cmd_barrier_compute(command)
-			if spec.conv_snapshots.handle != 0 && spec.bcx_snapshots.handle != 0 {
-				// Snapshot this layer's rollback inputs while they are live:
-				// the M bcx rows just projected and the conv state as it was
-				// before this pass. One barrier pair covers both copies.
-				lfm3_vk_spec_barrier_to_transfer(command)
-				lfm3_vk_spec_copy(
-					command,
-					spec.bcx_snapshots.handle,
-					ex.act_buffer.handle,
-					u64(m * 3 * cfg.embedding_length) * u64(size_of(f32)),
-					spec.bcx_offsets[layer_index],
-					ex.acts.bcx.offset,
-				)
-				state_size := u64(layer.conv_state.rows * layer.conv_state.cols * size_of(f32))
-				if state_size > 0 {
+			if m >= 2 && sets.ds_proj_conv != 0 {
+				pipeline := &spec.gemv_proj_conv[m]
+				params, groups := lfm3_vk_in_proj_conv_plan(cfg.embedding_length, layer.shortconv_in_proj.cols, cfg.shortconv_l_cache)
+				vk.cmd_bind_pipeline(command, pipeline)
+				lfm3_vk_bind_set(command, sets.ds_proj_conv)
+				vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+				vk.cmd_dispatch(command, groups, read_bytes = layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes)
+			} else {
+				lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_in_proj, layer.shortconv_in_proj, m)
+				vk.cmd_barrier_compute(command)
+				if spec.conv_snapshots.handle != 0 && spec.bcx_snapshots.handle != 0 {
+					lfm3_vk_spec_barrier_to_transfer(command)
 					lfm3_vk_spec_copy(
 						command,
-						spec.conv_snapshots.handle,
-						ex.state_buffer.handle,
-						state_size,
-						spec.conv_offsets[layer_index],
-						layer.conv_state.offset,
+						spec.bcx_snapshots.handle,
+						ex.act_buffer.handle,
+						u64(m * 3 * cfg.embedding_length) * u64(size_of(f32)),
+						spec.bcx_offsets[layer_index],
+						ex.acts.bcx.offset,
 					)
+					state_size := u64(layer.conv_state.rows * layer.conv_state.cols * size_of(f32))
+					if state_size > 0 {
+						lfm3_vk_spec_copy(
+							command,
+							spec.conv_snapshots.handle,
+							ex.state_buffer.handle,
+							state_size,
+							spec.conv_offsets[layer_index],
+							layer.conv_state.offset,
+						)
+					}
+					lfm3_vk_spec_barrier_from_transfer(command)
+					vk.cmd_barrier_compute(command)
 				}
-				lfm3_vk_spec_barrier_from_transfer(command)
-				// The snapshot round-trip through the transfer stage does not
-				// by itself publish the in-projection's compute writes to the
-				// conv dispatch that reads them back.
-				vk.cmd_barrier_compute(command)
+				lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, m)
 			}
-			lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, m)
 			vk.cmd_barrier_compute(command)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_out_proj, layer.shortconv_out_proj, m)
 			vk.cmd_barrier_compute(command)
@@ -902,13 +941,20 @@ lfm3_vk_spec_record_verify :: proc(
 		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, m, layer.has_post_attention_norm, true)
 		vk.cmd_barrier_compute(command)
 
-		// Gate and up are independent GEMV_M projections; the fused M=1
-		// gate/up kernel has no multi-row form, and SwiGLU then folds the
-		// M*ff-long pair exactly as it would for one row.
-		lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_gate, layer.ffn_gate, m)
-		lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_up, layer.ffn_up, m)
-		vk.cmd_barrier_compute(command)
-		lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
+		if m >= 2 && sets.ds_gate_up != 0 {
+			pipeline := &spec.gemv_gate_up[m]
+			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
+			params := Lfm3_Vk_Gemv_M_Params{n = plan.n, k = plan.k, lanes_per_row_log2 = plan.lanes_per_row_log2, m = u32(m)}
+			vk.cmd_bind_pipeline(command, pipeline)
+			lfm3_vk_bind_set(command, sets.ds_gate_up)
+			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			vk.cmd_dispatch(command, groups, read_bytes = layer.ffn_gate.bytes + layer.ffn_up.bytes)
+		} else {
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_gate, layer.ffn_gate, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_up, layer.ffn_up, m)
+			vk.cmd_barrier_compute(command)
+			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
+		}
 		vk.cmd_barrier_compute(command)
 
 		lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_down, layer.ffn_down, m)
@@ -1039,6 +1085,7 @@ lfm3_vk_spec_restore_conv :: proc(
 	if command_err != .None {
 		return command_err
 	}
+	lfm3_vk_spec_barrier_to_transfer(&command)
 	for layer, index in ex.layers {
 		if layer.kind != .ShortConv {
 			continue

@@ -406,6 +406,7 @@ Qwen4_Mtp_Vk_Gemv_Params :: struct #packed {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	reserved:           [2]u32,
 }
 
 // Shared layout of qwen4_hc.comp (operation) and qwen4_hc_fused.comp (mode).
@@ -458,6 +459,7 @@ Qwen4_Mtp_Vk_Combine_Params :: struct #packed {
 Qwen4_Mtp_Vk_Shortlist_Params :: struct #packed {
 	shortlist_len: u32,
 	cols:          u32,
+	reserved:      [4]u32,
 }
 
 // Layout of the partial argmax push constants.
@@ -469,11 +471,11 @@ Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
 	reserved: u32,
 }
 
-#assert(size_of(Qwen4_Mtp_Vk_Gemv_Params) == 16)
+#assert(size_of(Qwen4_Mtp_Vk_Gemv_Params) == 24)
 #assert(size_of(Qwen4_Mtp_Vk_HC_Params) == 20)
 #assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 76)
 #assert(size_of(Qwen4_Mtp_Vk_Combine_Params) == 12)
-#assert(size_of(Qwen4_Mtp_Vk_Shortlist_Params) == 8)
+#assert(size_of(Qwen4_Mtp_Vk_Shortlist_Params) == 24)
 #assert(size_of(Qwen4_Mtp_Vk_Argmax_Params) == 16)
 
 // Qwen4_Mtp_Vk_Bind is one storage binding by handle, offset and range.
@@ -990,7 +992,7 @@ qwen4_mtp_vk_run_step :: proc(
 	} else {
 		copy(mtp_host_u32(b.shortlist_ids, shortlist_len), shortlist_ids)
 		params := Qwen4_Mtp_Vk_Shortlist_Params{shortlist_len = u32(shortlist_len), cols = u32(width)}
-		shortlist_binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.shortlist_ids), mtp_whole(b.logits)}
+		shortlist_binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), mtp_whole(b.shortlist_ids)}
 		mtp_dispatch(
 			state,
 			&cmd,
@@ -1340,18 +1342,18 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"attn_qsa.spv",
 		"swiglu.spv",
 		"moe_combine.spv",
-		"qwen4_lmhead_shortlist_q6_k.spv",
+		"gemv_indexed_q6_k.spv",
 		"argmax_partial.spv",
 		"gemv_q8_0.spv",
 		"moe_route_batch.spv",
 		"norm_dual_embedding.spv",
 		"moe_route_resident.spv",
-		"qwen4_moe_batched_down.spv",
+		"gemv_expert_q5_k_down.spv",
 		"argmax_finish.spv",
 		"gemv_q4_k.spv",
 		"lfm3_gemv_m_q4_k.spv",
 		"qwen4_gemv_f32.spv",
-		"qwen4_mtp_experts_q4_k.spv",
+		"gemv_expert_q4_k_down.spv",
 	}
 	bindings := [len(names)]int{3, 3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3, 5, 6, 4, 3, 3, 3, 3, 4}
 	push := [len(names)]u32{

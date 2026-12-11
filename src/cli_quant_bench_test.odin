@@ -178,6 +178,10 @@ quant_bench_gemv_plan_lanes :: proc(t: ^testing.T) {
 	groups_f32, lanes_f32 := quant_bench_gemv_dispatch_plan(4096, 2048, .F32)
 	testing.expect_value(t, lanes_f32, u32(0))
 	testing.expect_value(t, groups_f32, u32(1024))
+
+	groups_router, lanes_router := quant_bench_gemv_dispatch_plan(256, 2048, .F32)
+	testing.expect_value(t, lanes_router, u32(0))
+	testing.expect_value(t, groups_router, u32(256))
 }
 
 @(test)

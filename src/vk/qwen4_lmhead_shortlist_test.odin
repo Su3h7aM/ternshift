@@ -10,7 +10,7 @@ import "vendor:vulkan"
 // Output slots one Wave64 workgroup computes. Must match ROWS_PER_LANE in
 // shaders/qwen4_lmhead_shortlist_q6_k.comp.
 SHORTLIST_SLOTS_PER_WAVE :: 4
-SHORTLIST_Q6_SHADER :: "qwen4_lmhead_shortlist_q6_k.spv"
+SHORTLIST_Q6_SHADER :: "gemv_indexed_q6_k.spv"
 SHORTLIST_COLS :: 2048
 SHORTLIST_PARITY_ROWS :: 65536
 // Qwen4-35B-A3B output.weight rows (248,320 x 2048 Q6_K, about 417 MiB).
@@ -22,6 +22,7 @@ SHORTLIST_GUARD_VALUE :: f32(-12345.5)
 Shortlist_Params :: struct {
 	shortlist_len: u32,
 	cols:          u32,
+	reserved:      [4]u32,
 }
 
 create_shortlist_pipeline :: proc(
@@ -92,7 +93,7 @@ shortlist_record :: proc(
 	shortlist_len: u32,
 ) -> Vk_Error {
 	cmd_bind_pipeline(command, pipeline)
-	buffers := [4]^Buffer{weights, x, ids, output}
+	buffers := [4]^Buffer{weights, x, output, ids}
 	if bind_err := cmd_bind_buffers(command, descriptor_set, buffers[:]); bind_err != .None {
 		return bind_err
 	}
@@ -481,7 +482,7 @@ qwen4_lmhead_shortlist_q6_k_bandwidth :: proc(t: ^testing.T) {
 			shortlist_len = shortlist_len,
 			cols          = SHORTLIST_COLS,
 		}
-		buffers := [4]^Buffer{&weight_buffer, &x_buffer, &ids_buffer, &shortlist_y_buffer}
+		buffers := [4]^Buffer{&weight_buffer, &x_buffer, &shortlist_y_buffer, &ids_buffer}
 		label := fmt.tprintf("shortlist %d rows", shortlist_len)
 		shortlist_time_dispatches(
 			t,

@@ -58,6 +58,7 @@ Quant_Decode_Gemv_Params :: struct #packed {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	reserved:           [2]u32,
 }
 
 @(private)
@@ -885,7 +886,7 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 					if spec.name == "F32" {
 						log2 = 0 // silu_rows = 0 for F32 GEMV
 					}
-					params := Quant_Decode_Gemv_Params{u32(rows), u32(cols), 0, log2}
+					params := Quant_Decode_Gemv_Params{n = u32(rows), k = u32(cols), lanes_per_row_log2 = log2}
 					if qwen4_dispatch_single(t, &ctx, &pipe, []^Buffer{&w_buf, &x1_buf, &y_buf}, &params, u32(size_of(params)), u32((rows + 3) / 4)) {
 						got, g_ok := qwen4_download_f32(t, &ctx, &y_buf, rows)
 						if g_ok {

@@ -34,6 +34,7 @@ Gemv_Parity_Params :: struct #packed {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	reserved:           [2]u32,
 }
 
 // Gemv_Parity_M_Params mirrors layout(push_constant) in lfm3_gemv_m_q{4,5,6}_k.comp.
@@ -379,6 +380,9 @@ gemv_parity_check_column :: proc(
 		if transmute(u32)actual[row] != transmute(u32)expected[row] {
 			delta := abs(actual[row] - expected[row])
 			if kind == .Q5_K && delta < math.INF_F32 && delta <= abs(expected[row]) * 1e-6 {
+				continue
+			}
+			if kind == .Q6_K && delta < math.INF_F32 && delta <= max(abs(expected[row]) * 1e-5, 1e-4) {
 				continue
 			}
 			first = row

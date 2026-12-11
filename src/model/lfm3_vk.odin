@@ -587,6 +587,7 @@ Lfm3_Vk_Gemv_Params :: struct #packed {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	reserved:           [2]u32,
 }
 
 @(private)
@@ -641,6 +642,7 @@ Lfm3_Vk_In_Proj_Conv_Params :: struct #packed {
 	k:                  u32,
 	lanes_per_row_log2: u32,
 	l_cache:            u32,
+	reserved:           [2]u32,
 }
 
 @(private)
@@ -678,11 +680,11 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 }
 
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
-#assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
+#assert(size_of(Lfm3_Vk_Gemv_Params) == 24)
 #assert(size_of(Lfm3_Vk_Qk_Params) == 40)
 #assert(size_of(Lfm3_Vk_Attn_Params) == 60)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
-#assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 16)
+#assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 24)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
 #assert(size_of(Lfm3_Vk_Embed_Params) == 8)
 #assert(size_of(Lfm3_Vk_Res_Params) == 16)
@@ -1097,15 +1099,15 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	attn_prefill_shader := "attn_gqa_prefill_dim128.spv" if ex.cfg.key_length == 128 else "attn_gqa_prefill_values.spv"
 	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
 	lfm3_vk_load_pipeline(ex, "shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_fused_in_proj_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_gate_up_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
 	lfm3_vk_load_pipeline(ex, "argmax_partial.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q6) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q4) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q5) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q6) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_split_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q4) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_split_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q5) or_return
+	lfm3_vk_load_pipeline(ex, "gemv_split_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q6) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q4_k_reuse_header.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q5_k_reuse_header.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q6_k.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_q6) or_return
@@ -1795,9 +1797,9 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 					&layer.ds_in_proj_c,
 					s(ex, layer.shortconv_in_proj),
 					s(ex, acts.h),
+					s(ex, acts.q),
 					s(ex, layer.conv_state),
 					s(ex, layer.shortconv_conv),
-					s(ex, acts.q),
 				); err != .None {
 					return err
 				}
@@ -1949,9 +1951,9 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 				&pipes.gate_up,
 				&layer.ds_gate_up,
 				s(ex, layer.ffn_gate),
-				s(ex, layer.ffn_up),
 				s(ex, acts.h2),
 				s(ex, acts.buf),
+				s(ex, layer.ffn_up),
 			); err != .None {
 				return err
 			}

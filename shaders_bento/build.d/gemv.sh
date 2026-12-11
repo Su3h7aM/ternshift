@@ -1,0 +1,53 @@
+compile_lib matvec_core
+compile_kernel gemv
+compile_kernel gemv_split
+
+link_gemv() {
+  local name="$1" format="$2" op="$3" columns="${4:-M1}" geometry="${5:-Row4}"
+  link_spv_variants "$name" --feature="GemvSpec.Format=$format" \
+    --feature="GemvSpec.Op=$op" --feature="GemvSpec.Columns=$columns" \
+    --feature="GemvSpec.Geometry=$geometry" \
+    "$SBC_DIR/gemv.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
+}
+
+for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+  name="gemv_${format,,}"
+  [[ "$format" != F32 ]] || name=qwen4_gemv_f32
+  link_gemv "$name" "$format" Dense
+done
+
+for format in Q4_K Q5_K Q6_K; do
+  link_spv_variants "gemv_split_${format,,}" --feature="SplitGemvSpec.Format=$format" \
+    "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
+done
+
+for format in Q4_K IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+  link_gemv "gemv_expert_${format,,}_gate_up" "$format" ExpertGateUp
+done
+for format in Q4_K Q5_K IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+  link_gemv "gemv_expert_${format,,}_down" "$format" ExpertDown
+done
+
+link_gemv gemv_indexed_q6_k Q6_K Indexed
+link_gemv gemv_gate_up_q4_k Q4_K GateUp
+link_gemv gemv_conv_q4_k Q4_K Conv
+
+for format in Q4_K Q5_K Q6_K; do
+  link_gemv "lfm3_gemv_m_${format,,}" "$format" Dense Dynamic
+done
+for format in F32 BF16 Q8_0 IQ4_XS; do
+  link_gemv "qwen4_gemv_m_${format,,}" "$format" Dense Dynamic
+done
+link_gemv qwen4_gemv_m_q8_0_small Q8_0 Dense Dynamic Rows1
+link_gemv qwen4_gemv_m_q8_0_lds Q8_0 Dense Dynamic Rows4
+link_gemv qwen4_gemv_m_bf16_lds BF16 Dense Dynamic Rows16
+link_gemv qwen4_gemv_m_q6_k_lds Q6_K Dense Dynamic Rows16
+
+for columns in 2 3 4 5; do
+  for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS; do
+    link_gemv "gemv_${format,,}_m${columns}" "$format" Dense "M${columns}"
+  done
+  link_gemv "gemv_q6_k_lds_m${columns}" Q6_K Dense "M${columns}" Rows16
+  link_gemv "gemv_gate_up_q4_k_m${columns}" Q4_K GateUp "M${columns}"
+  link_gemv "gemv_conv_q4_k_m${columns}" Q4_K Conv "M${columns}"
+done

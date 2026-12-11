@@ -770,12 +770,12 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 		}
 	}
 
-	gate_up_pipe, gu_ok := qwen4_pipeline_create(t, &ctx, "qwen4_moe_batched_iq1_s_gate_up.spv", 4, u32(size_of(Gate_Up_Params)))
+	gate_up_pipe, gu_ok := qwen4_pipeline_create(t, &ctx, "gemv_expert_iq1_s_gate_up.spv", 4, u32(size_of(Gate_Up_Params)))
 	if !gu_ok {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &gate_up_pipe)
-	down_pipe, dn_ok := qwen4_pipeline_create(t, &ctx, "qwen4_moe_batched_iq1_s_down.spv", 4, u32(size_of(Down_Params)))
+	down_pipe, dn_ok := qwen4_pipeline_create(t, &ctx, "gemv_expert_iq1_s_down.spv", 4, u32(size_of(Down_Params)))
 	if !dn_ok {
 		return
 	}
@@ -803,7 +803,7 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	cmd_bind_pipeline(&command, &gate_up_pipe.pipeline)
-	if !testing.expect(t, cmd_bind_buffers(&command, gate_up_pipe.set, []^Buffer{&weight_buf, &x_buf, &table_buf, &mid_buf}) == .None, "gate_up bind failed") {
+	if !testing.expect(t, cmd_bind_buffers(&command, gate_up_pipe.set, []^Buffer{&weight_buf, &x_buf, &mid_buf, &table_buf}) == .None, "gate_up bind failed") {
 		cmd_cancel(&command)
 		return
 	}
@@ -820,7 +820,7 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 	cmd_barrier_compute(&command)
 
 	cmd_bind_pipeline(&command, &down_pipe.pipeline)
-	if !testing.expect(t, cmd_bind_buffers(&command, down_pipe.set, []^Buffer{&weight_buf, &mid_buf, &table_buf, &out_buf}) == .None, "down bind failed") {
+	if !testing.expect(t, cmd_bind_buffers(&command, down_pipe.set, []^Buffer{&weight_buf, &mid_buf, &out_buf, &table_buf}) == .None, "down bind failed") {
 		cmd_cancel(&command)
 		return
 	}

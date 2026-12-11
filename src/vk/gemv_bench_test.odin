@@ -47,6 +47,7 @@ Gemv_Params :: struct {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	reserved:           [2]u32,
 }
 
 // How a dispatch splits rows across one Wave64 workgroup. A workgroup always

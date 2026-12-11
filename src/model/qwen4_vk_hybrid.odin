@@ -345,6 +345,7 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	swiglu:    vk.Compute_Pipeline,
 	// The batched routed-expert pair: one dispatch per slab chunk each.
 	moe_gate_up: vk.Compute_Pipeline,
+	moe_gate_up_q4: vk.Compute_Pipeline,
 	moe_down:    vk.Compute_Pipeline,
 	moe_iq_gate_up: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	moe_iq_down:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
@@ -420,7 +421,11 @@ Qwen4_Vk_Hybrid_Gemv_Params :: struct #packed {
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
+	single_row:         u32,
+	reserved:           u32,
 }
+
+#assert(size_of(Qwen4_Vk_Hybrid_Gemv_Params) == 24)
 
 @(private)
 Qwen4_Vk_Hybrid_Route_Params :: struct #packed {
@@ -1278,6 +1283,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.combine)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.swiglu)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_gate_up)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_gate_up_q4)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.moe_down)
 		for &pipeline in executor.pipelines.moe_iq_gate_up {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -1514,19 +1520,19 @@ qwen4_vk_hybrid_batched_format :: proc(
 qwen4_vk_hybrid_batched_iq_shaders :: proc(dtype: tensor.DType) -> (gate_up, down: string) {
 	#partial switch dtype {
 	case .IQ1_S:
-		return "qwen4_moe_batched_iq1_s_gate_up.spv", "qwen4_moe_batched_iq1_s_down.spv"
+		return "gemv_expert_iq1_s_gate_up.spv", "gemv_expert_iq1_s_down.spv"
 	case .IQ1_M:
-		return "qwen4_moe_batched_iq1_m_gate_up.spv", "qwen4_moe_batched_iq1_m_down.spv"
+		return "gemv_expert_iq1_m_gate_up.spv", "gemv_expert_iq1_m_down.spv"
 	case .IQ2_XXS:
-		return "qwen4_moe_batched_iq2_xxs_gate_up.spv", "qwen4_moe_batched_iq2_xxs_down.spv"
+		return "gemv_expert_iq2_xxs_gate_up.spv", "gemv_expert_iq2_xxs_down.spv"
 	case .IQ2_XS:
-		return "qwen4_moe_batched_iq2_xs_gate_up.spv", "qwen4_moe_batched_iq2_xs_down.spv"
+		return "gemv_expert_iq2_xs_gate_up.spv", "gemv_expert_iq2_xs_down.spv"
 	case .IQ2_S:
-		return "qwen4_moe_batched_iq2_s_gate_up.spv", "qwen4_moe_batched_iq2_s_down.spv"
+		return "gemv_expert_iq2_s_gate_up.spv", "gemv_expert_iq2_s_down.spv"
 	case .IQ3_XXS:
-		return "qwen4_moe_batched_iq3_xxs_gate_up.spv", "qwen4_moe_batched_iq3_xxs_down.spv"
+		return "gemv_expert_iq3_xxs_gate_up.spv", "gemv_expert_iq3_xxs_down.spv"
 	case .IQ3_S:
-		return "qwen4_moe_batched_iq3_s_gate_up.spv", "qwen4_moe_batched_iq3_s_down.spv"
+		return "gemv_expert_iq3_s_gate_up.spv", "gemv_expert_iq3_s_down.spv"
 	}
 	return "", ""
 }
@@ -1719,7 +1725,12 @@ qwen4_vk_hybrid_record_batched_gate_up :: proc(
 		return .Unsupported_Weights
 	}
 	format := executor.layers[layer].routed_batch
-	pipeline := &executor.pipelines.moe_iq_gate_up[gate_kernel] if format == .IQ else &executor.pipelines.moe_gate_up
+	pipeline := &executor.pipelines.moe_gate_up
+	switch format {
+	case .IQ: pipeline = &executor.pipelines.moe_iq_gate_up[gate_kernel]
+	case .Q4_K: pipeline = &executor.pipelines.moe_gate_up_q4
+	case .IQ4_XS, .None:
+	}
 	for group in groups {
 		params := Qwen4_Vk_Hybrid_Batched_Gate_Up_Params {
 			n          = u32(cfg.expert_ff_len),
@@ -3737,7 +3748,16 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&executor.pipelines.moe_gate_up,
-		"qwen4_moe_batched_gate_up_swiglu.spv",
+		"gemv_expert_iq4_xs_gate_up.spv",
+		4,
+		u32(size_of(Qwen4_Vk_Hybrid_Batched_Gate_Up_Params)),
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_create_pipeline(
+		executor,
+		&executor.pipelines.moe_gate_up_q4,
+		"gemv_expert_q4_k_gate_up.spv",
 		4,
 		u32(size_of(Qwen4_Vk_Hybrid_Batched_Gate_Up_Params)),
 	); err != .None {
@@ -3746,7 +3766,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&executor.pipelines.moe_down,
-		"qwen4_moe_batched_down.spv",
+		"gemv_expert_q5_k_down.spv",
 		4,
 		u32(size_of(Qwen4_Vk_Hybrid_Batched_Down_Params)),
 	); err != .None {
@@ -4696,15 +4716,15 @@ qwen4_vk_hybrid_bind_batched_sets :: proc(
 		gate_up_ranges := [4]vk.Buffer_Range{
 			{buffer = &buffer},
 			{buffer = input},
-			{buffer = &executor.buffers.batched_table},
 			{buffer = &executor.buffers.batched_swiglu},
+			{buffer = &executor.buffers.batched_table},
 		}
 		sets[chunk].gate_up = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_gate_up, gate_up_ranges[:]) or_return
 		down_ranges := [4]vk.Buffer_Range{
 			{buffer = &buffer},
 			{buffer = &executor.buffers.batched_swiglu},
-			{buffer = &executor.buffers.batched_table},
 			{buffer = output},
+			{buffer = &executor.buffers.batched_table},
 		}
 		sets[chunk].down = qwen4_vk_hybrid_bind_ranges(executor, arena, &executor.pipelines.moe_down, down_ranges[:]) or_return
 	}
@@ -6668,7 +6688,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 	switch kernel {
 	case .F32:
 		unit_width = 4
-		rows_per_lane = 4
+		rows_per_lane = vk.gemv_f32_rows_per_workgroup(n, k)
 		many_units = false
 	case .BF16:
 		unit_width = 8
@@ -6688,6 +6708,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 		output_offset = u32(output_offset),
 	}
 	if !many_units {
+		params.single_row = u32(rows_per_lane == 1)
 		return qwen4_vk_hybrid_gemv_finish_plan(params, n, rows_per_lane, max_group_count)
 	}
 	units_per_row := k/32

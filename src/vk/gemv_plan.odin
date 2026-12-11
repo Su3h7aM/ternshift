@@ -15,6 +15,10 @@ Gemv_Dispatch_Plan :: struct {
 	groups:             [3]u32,
 }
 
+gemv_f32_rows_per_workgroup :: proc(rows, cols: int) -> int {
+	return 1 if rows <= 256 && cols >= 512 else 4
+}
+
 // Computes the grid and checks every axis against `max_group_count`.
 gemv_plan_make :: proc(
 	rows: u32,

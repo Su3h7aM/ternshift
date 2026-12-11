@@ -340,7 +340,7 @@ qwen4_mtp_gpu_project :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, inpu
 		act_stride = u32(cols if projection == 2 else 0), out_stride = u32(rows),
 		lanes_per_row_log2 = params.lanes_per_row_log2,
 	}
-	binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(gpu.experts), mtp_whole(input), mtp_whole(gpu.entries), mtp_whole(output)}
+	binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(gpu.experts), mtp_whole(input), mtp_whole(output), mtp_whole(gpu.entries)}
 	pipe := &gpu.project_q4 if gpu.project_dtypes[projection] == .Q4_K else &gpu.project_q5
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &project, size_of(project)) {
 		vk.cmd_dispatch_gemv(cmd, plan)

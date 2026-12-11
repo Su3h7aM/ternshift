@@ -1,5 +1,12 @@
 package model
 
+LFM3_Q4_GEMV_M_SHADERS :: [LFM3_VK_SPEC_MAX_M + 1]string{
+	2 = "gemv_q4_k_m2.spv",
+	3 = "gemv_q4_k_m3.spv",
+	4 = "gemv_q4_k_m4.spv",
+	5 = "gemv_q4_k_m5.spv",
+}
+
 // Device tests for the multi-vector Q4_K GEMV (shaders/lfm3_gemv_m_q4_k.comp).
 //
 // Lossless speculative verification multiplies one Q4_K weight matrix by M
