@@ -17,7 +17,7 @@ export fn unpack_u8x4(packed: u32) -> f32x4 {
 	};
 }
 
-export struct Q6Word {
+export struct KWord {
 	low:  f32x4,
 	high: f32x4,
 }
@@ -25,16 +25,16 @@ export struct Q6Word {
 export fn decode_q6_word(
 	ql: u32, qh: u32, shift_lo: u32, shift_hi: u32,
 	sl: f32x4, sh: f32x4, nl: f32x4, nh: f32x4,
-) -> Q6Word {
+) -> KWord {
 	let lo_q = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
 	let hi_q = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
-	return Q6Word {
+	return KWord {
 		.low = std::fma(sl, unpack_u8x4(lo_q), nl),
 		.high = std::fma(sh, unpack_u8x4(hi_q), nh),
 	};
 }
 
-export fn accumulate_q6_word(word: Q6Word, xlow: f32x4, xhigh: f32x4, acc: f32x4) -> f32x4 {
+export fn accumulate_q6_word(word: KWord, xlow: f32x4, xhigh: f32x4, acc: f32x4) -> f32x4 {
 	return std::fma(word.high, xhigh, std::fma(word.low, xlow, acc));
 }
 

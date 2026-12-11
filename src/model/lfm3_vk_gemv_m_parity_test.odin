@@ -18,7 +18,7 @@ import "vendor:vulkan"
 import "../quant"
 import "../vk"
 
-GEMV_PARITY_MAX :: 5
+GEMV_PARITY_MAX :: QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS
 GEMV_PARITY_ROWS_PER_LANE :: 4
 GEMV_PARITY_WEIGHT_TAIL_BYTES :: 16
 
@@ -402,7 +402,7 @@ gemv_parity_check_column :: proc(
 }
 
 // test_lfm3_vk_gemv_m_plain_parity is the decode-parity gate: every column of
-// every M=1..5 gemv_m dispatch must match the plain single-vector GEMV at
+// every supported gemv_m width must match the plain single-vector GEMV at
 // real Qwen4 and LFM3 shapes. Q5_K scalar and vector accumulations differ in
 // operation order. Their relative tolerance is 1e-6.
 @(test)
@@ -471,7 +471,7 @@ test_lfm3_vk_gemv_m_plain_parity :: proc(t: ^testing.T) {
 					gemv_parity_check_column(t, baselines, multi, m, column, shape.n, kind, label)
 				}
 			}
-			fmt.printfln("%s: checked gemv_m M=1..5 against plain gemv (all columns)", label)
+			fmt.printfln("%s: checked gemv_m M=1..%d against plain gemv (all columns)", label, GEMV_PARITY_MAX)
 		}
 	}
 }
