@@ -1,0 +1,75 @@
+# Bento and Shokado feature requests
+
+These are features the ternshift shaders could use that the pinned Bento/Shokado revision (see `PINNED_REVISION`) does not provide. Each entry says what is missing, what it would buy us, what we do today instead, and where the evidence is. Use this list when updating the pinned revision or when talking to upstream.
+
+When a kernel change hits a missing feature, add an entry here with the measurement or the file that shows the cost. Remove an entry once a pinned revision provides the feature and a kernel uses it.
+
+## Code generation
+
+### Specialization constants (`OpSpecConstant`)
+
+- **Missing:** Bento has no way to declare a Vulkan specialization constant, and Shokado emits none.
+- **Benefit:** one SPIR-V module per kernel, with tile sizes, row counts (`M`) and format switches chosen at pipeline creation. Fewer build artifacts and faster shader builds. Tile sizes could be tuned at run time from measurements without relinking.
+- **Today:** Bento `feature` + `const if`, instantiated per variant at build time or at run time through `ternshift_bento_link_spirv`. The build emits 789 validated artifacts across the Vulkan 1.2/1.3/1.4 bundles.
+- **Evidence:** `docs/bento/capability-matrix.md` (section 6, item 1).
+
+### Workgroup size from specialization constants (`LocalSizeId`)
+
+- **Missing:** `workgroup_size(X, Y, Z)` lowers only to `OpExecutionMode LocalSize` with literal values.
+- **Benefit:** the workgroup size could follow the device's subgroup size and limits at pipeline creation instead of needing a separate variant per size.
+- **Today:** one build variant per workgroup size.
+- **Evidence:** the pinned generator has no option for it; found while adding the Vulkan 1.4 target (commit `910ca98`).
+
+### Zero-initialized workgroup memory
+
+- **Missing:** no codegen for `Workgroup` variables with a null initializer (`VK_KHR_zero_initialize_workgroup_memory`, core in Vulkan 1.3). The engine already enables the feature on the RX 580.
+- **Benefit:** a kernel that needs zeroed workgroup memory, such as an accumulating reduction, would not need its own zeroing loop and barrier.
+- **Today:** such a kernel must zero the memory itself and then call `std::barrier`.
+- **Evidence:** the pinned generator has no option for it; found while adding the Vulkan 1.4 target (commit `910ca98`).
+
+### Expect and assume hints (`SPV_KHR_expect_assume`)
+
+- **Missing:** no Bento builtin for `OpAssumeTrueKHR` or `OpExpectKHR`.
+- **Benefit:** lets the driver compiler drop bounds and tail checks that a kernel knows are always true, such as shapes that are multiples of the tile size, and lay out likely branches first.
+- **Today:** none; such checks stay in the hot loops.
+- **Evidence:** the pinned generator has no option for it; found while adding the Vulkan 1.4 target (commit `910ca98`).
+
+### Per-scope floating-point contraction
+
+- **Missing:** Shokado marks `a * b + c` as `NoContraction` unless contraction is allowed for the whole module (`SKD_IR_FAST_ALLOWCONTRACT`).
+- **Benefit:** allow `v_fma_f32`/`v_mad_f32` fusion in hot dot-product loops while keeping strict math elsewhere in the same shader.
+- **Today:** `TERNSHIFT_BENTO_MATH_CONTRACT` for the whole module plus explicit `std::fma` in hot loops.
+- **Evidence:** `docs/bento/capability-matrix.md` (section 6, item 2).
+
+## Linker and specialization limits
+
+### Function cloning and unroll limits during specialization
+
+- **Missing:** the pinned linker hits its function-cloning and unroll limits when a shared kernel is specialized with a smaller workgroup-memory allocation.
+- **Benefit:** a 64-row routed GEMM prototype, which has a smaller LDS weight array, reached 362.29 tok/s on Qwen4 GSQ 2K prefill. The shipped shared kernel keeps a 128-row LDS allocation and reached 354.68 tok/s. Higher or configurable limits would let the shared kernel take that 2% gain.
+- **Today:** the shared GEMM keeps the 128-row LDS allocation.
+- **Evidence:** measured on the RX 580 in Performance mode while building the shared GEMM core (commit `a9e9c9f`).
+
+## Language
+
+### Interfaces or traits for generic parameters
+
+- **Missing:** `interface` is a reserved word that the parser rejects (`bento.h`, "'interface' is reserved").
+- **Benefit:** quant formats could be written as types that implement one decode interface, so a shared GEMM or GEMV takes a format type instead of switching on a format constant.
+- **Today:** a `const` format parameter with `const if` branches in `shaders_bento/lib/quant_decode.bento`, plus generic `[T: Bound]` for small helpers.
+- **Evidence:** measured while consolidating the shared GEMV and GEMM kernels.
+
+### Explicit bindings for `[[constant]]` buffers
+
+- **Missing:** Shokado numbers storage-buffer bindings after any `[[constant]]` buffers in set 0, so a `[[constant]]` buffer shifts every `[[storage(N)]]` binding.
+- **Benefit:** constant buffers could be used for small read-only tables without breaking the host binding layout.
+- **Today:** kernels use only `[[storage(N)]]` and `[[immediate(offset)]]`, never `[[constant]]`.
+- **Evidence:** `docs/bento/capability-matrix.md` (section 6, item 3).
+
+## Not needed on the RX 580, useful on other GPUs
+
+Polaris lacks the hardware for these, so they do not block current tuning. They matter for the portability direction in `AGENTS.md`.
+
+- **Cooperative matrix (`VK_KHR_cooperative_matrix`):** not in Shokado. The main GEMM speedup on RDNA3+, NVIDIA and Intel Arc.
+- **Native `bf16` type:** not in Shokado. BF16 weights are loaded as packed `u32` and widened with `uint_bits_to_float(x << 16)`.
+- **Buffer device address:** not in Shokado. The engine uses descriptor-bound storage buffers and does not need it today.

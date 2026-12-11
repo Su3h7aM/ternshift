@@ -12,3 +12,4 @@ Local wrapper files (not upstream):
 - bento_shim.h (minimal C ABI for Odin dynamic loading and AOT CLI)
 - bento_shim.c (single-TU implementation of bento.h + C ABI)
 - bento_cli.c (AOT compiler driver built to build/bento-compile)
+- FEATURE_REQUESTS.md (features ternshift could use that this revision lacks)
