@@ -2127,11 +2127,11 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 		if kernel == .F32 {
 			rows_per_group = 1
 		} else if cols%256 == 0 {
-			// Q8_0 keeps the generic shared-strip layout: its Rows1/Rows4
-			// variants measured 4-38 GB/s on the RX 580.
+			// Q8_0 and BF16 keep the generic shared-strip layout: their
+			// Rows1/Rows4/Rows16 variants measured 4-38 GB/s on the RX 580.
 			switch kernel {
-			case .BF16, .Q6_K: rows_per_group = 16
-			case .F32, .Q8_0, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
+			case .Q6_K: rows_per_group = 16
+			case .F32, .BF16, .Q8_0, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 			}
 		}
 		if rows_per_group != 0 && spec_pipeline.pipeline != 0 {

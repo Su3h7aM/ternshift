@@ -708,6 +708,69 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 
+	const if GemvMSpec.Format == .BF16 {
+		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let units = x_stride >> 1;
+		let wr = u32x4 {
+			std::min(row_base, n - 1), std::min(row_base + 1, n - 1),
+			std::min(row_base + 2, n - 1), std::min(row_base + 3, n - 1),
+		} * (units * 4);
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += K_TILE_COLUMNS {
+			let columns = std::min(m - t_base, K_TILE_COLUMNS);
+			let a0 = zero;
+			let a1 = zero;
+			let a2 = zero;
+			let a3 = zero;
+			let a4 = zero;
+			for let u: u32 = lane_unit; u < units; u += lanes_per_row {
+				let wl: [array; 4]f32x4;
+				let wh: [array; 4]f32x4;
+				const for let r: u32 = 0; r < 4; r += 1 {
+					let w4 = load_u32x4(&cs.weights, wr[r] + u * 4);
+					let p0 = quant_k::unpack_bf16x2(w4.x);
+					let p1 = quant_k::unpack_bf16x2(w4.y);
+					let p2 = quant_k::unpack_bf16x2(w4.z);
+					let p3 = quant_k::unpack_bf16x2(w4.w);
+					wl[r] = f32x4 { p0.x, p0.y, p1.x, p1.y };
+					wh[r] = f32x4 { p2.x, p2.y, p3.x, p3.y };
+				}
+				let xb = x_off + t_base * x_stride + u * 2;
+				let lo0 = cs.activations[xb];
+				let hi0 = cs.activations[xb + 1];
+				a0 += f32x4 {
+					std::dot(wl[0], lo0) + std::dot(wh[0], hi0), std::dot(wl[1], lo0) + std::dot(wh[1], hi0),
+					std::dot(wl[2], lo0) + std::dot(wh[2], hi0), std::dot(wl[3], lo0) + std::dot(wh[3], hi0),
+				};
+				if columns > 1 {
+					let lo = cs.activations[xb + x_stride];
+					let hi = cs.activations[xb + x_stride + 1];
+					a1 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+				}
+				if columns > 2 {
+					let lo = cs.activations[xb + 2 * x_stride];
+					let hi = cs.activations[xb + 2 * x_stride + 1];
+					a2 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+				}
+				if columns > 3 {
+					let lo = cs.activations[xb + 3 * x_stride];
+					let hi = cs.activations[xb + 3 * x_stride + 1];
+					a3 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+				}
+				if columns > 4 {
+					let lo = cs.activations[xb + 4 * x_stride];
+					let hi = cs.activations[xb + 4 * x_stride + 1];
+					a4 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+				}
+			}
+			store_quad_token(&cs.output_data, a0, n, out_base, t_base, row_base, lane, lane_unit, lanes_per_row, &scratch);
+			workgroup if columns > 1 { store_quad_token(&cs.output_data, a1, n, out_base, t_base + 1, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 2 { store_quad_token(&cs.output_data, a2, n, out_base, t_base + 2, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 3 { store_quad_token(&cs.output_data, a3, n, out_base, t_base + 3, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 4 { store_quad_token(&cs.output_data, a4, n, out_base, t_base + 4, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+		}
+		return;
+	}
+
 	const if GemvMSpec.Format == .IQ4_XS {
 		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let blocks = k >> 8;
