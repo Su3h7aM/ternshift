@@ -467,6 +467,15 @@ qwen4_moe_cpu_check_decode :: proc(
 			)
 		}
 
+		// The result must not depend on how the pool schedules the work:
+		// partials are indexed by work unit and folded in a fixed order.
+		for value, index in threaded {
+			if transmute(u32)value != transmute(u32)got[index] {
+				testing.expectf(t, false, "%v misses=%d: pooled and serial differ at %d (%v vs %v)",
+					tensor.dtype_name(dtype), count, index, value, got[index])
+				break
+			}
+		}
 		for pooled in 0..<2 {
 			source := pooled == 0 ? threaded : got
 			abs_err, rel_err := moe_cpu_error(source, want)
