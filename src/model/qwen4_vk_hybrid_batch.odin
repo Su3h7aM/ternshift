@@ -3731,7 +3731,7 @@ qwen4_vk_hybrid_batch_grouped_done :: proc(
 	bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min, max_tokens: int, balanced: bool,
 ) -> bool {
 	wave_cap := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS : max_tokens
-	return grouped && !bucket.promoted && bucket.count > 1 && int(bucket.count) <= wave_cap &&
+	return grouped && !bucket.promoted && bucket.count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && int(bucket.count) <= wave_cap &&
 		!(batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min))
 }
 
@@ -3946,7 +3946,10 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	work_limit := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES : QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS
 	grouped_kernels, grouped := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer)
 	grouped_bucket :: proc(bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min: int) -> bool {
-		return grouped && !bucket.promoted && bucket.count > 1 &&
+		// Buckets of up to MAX_VERIFY rows keep the per-bucket path, which may
+		// pick GEMV-M for them; grouped waves only replace GEMM buckets, so the
+		// result stays bit-identical to the per-bucket path.
+		return grouped && !bucket.promoted && bucket.count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
 			!(batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min))
 	}
 	if grouped {
