@@ -14,7 +14,7 @@ VEC_ADD_LOCAL_SIZE :: 64
 // Runs the vec_add compute shader end to end on the real GPU: upload inputs,
 // dispatch, measure with GPU timestamps, read the result back and compare.
 @(private)
-run_vec_add :: proc(t: ^testing.T, item_count: int) {
+run_vec_add :: proc(t: ^testing.T, item_count: int, push_descriptors: bool = false) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
 		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
@@ -51,7 +51,8 @@ run_vec_add :: proc(t: ^testing.T, item_count: int) {
 		budget.heap_count,
 	)
 
-	shader, shader_err := load_shader("lfm3_vec_add.spv")
+	shader_ctx := push_descriptors ? &ctx : nil
+	shader, shader_err := load_shader("lfm3_vec_add.spv", ctx = shader_ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping GPU test: %s; run `mise run shaders` first",
@@ -61,17 +62,21 @@ run_vec_add :: proc(t: ^testing.T, item_count: int) {
 	}
 	defer destroy_shader(&shader)
 
-	pipeline, pipeline_err := create_compute_pipeline(&ctx, shader.words, 3, size_of(u32))
+	pipeline, pipeline_err := create_compute_pipeline(&ctx, shader.words, 3, size_of(u32), push_descriptors)
 	testing.expect_value(t, pipeline_err, Vk_Error.None)
 	if pipeline_err != .None {
 		return
 	}
 	defer destroy_compute_pipeline(&ctx, &pipeline)
 
-	descriptor_set, set_err := allocate_descriptor_set(&ctx, &pipeline)
-	testing.expect_value(t, set_err, Vk_Error.None)
-	if set_err != .None {
-		return
+	testing.expect_value(t, pipeline.push_descriptors, push_descriptors && ctx.caps.push_descriptor && ctx.caps.max_push_descriptors >= 3)
+	descriptor_set: vulkan.DescriptorSet
+	if !pipeline.push_descriptors {
+		set, set_err := allocate_descriptor_set(&ctx, &pipeline)
+		if !testing.expect_value(t, set_err, Vk_Error.None) {
+			return
+		}
+		descriptor_set = set
 	}
 
 	input_a := make([]f32, item_count)
@@ -143,11 +148,13 @@ run_vec_add :: proc(t: ^testing.T, item_count: int) {
 	cmd_reset_timestamps(&command, &queries)
 	cmd_write_timestamp(&command, &queries, 0)
 	cmd_bind_pipeline(&command, &pipeline)
-	bind_err := cmd_bind_buffers(
-		&command,
-		descriptor_set,
-		[]^Buffer{&buffer_a, &buffer_b, &buffer_c},
-	)
+	bind_err: Vk_Error
+	if pipeline.push_descriptors {
+		ranges := [3]Buffer_Range{{buffer = &buffer_a}, {buffer = &buffer_b}, {buffer = &buffer_c}}
+		bind_err = cmd_push_descriptor_ranges(&command, &pipeline, ranges[:])
+	} else {
+		bind_err = cmd_bind_buffers(&command, descriptor_set, {&buffer_a, &buffer_b, &buffer_c})
+	}
 	if bind_err != .None {
 		cmd_cancel(&command)
 		testing.expectf(t, false, "descriptor bind failed: %s", vk_error_string(bind_err))
@@ -211,6 +218,11 @@ vec_add_4096_f32_on_gpu :: proc(t: ^testing.T) {
 @(test)
 vec_add_handles_a_partial_final_workgroup :: proc(t: ^testing.T) {
 	run_vec_add(t, 100)
+}
+
+@(test)
+vec_add_with_push_descriptors :: proc(t: ^testing.T) {
+	run_vec_add(t, 4096, push_descriptors = true)
 }
 
 @(test)

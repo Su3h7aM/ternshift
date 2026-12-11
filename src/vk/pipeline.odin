@@ -79,11 +79,7 @@ load_shader :: proc(
 		executable_build = executable_build_dir,
 		source_build = source_build,
 	})
-	full_path := shader_path_for(directory, name)
-	if full_path == "" {
-		return {}, .Shader_Not_Found
-	}
-	shader = read_shader_file(full_path, allocator) or_return
+	shader = read_shader_file(shader_target_path(directory, name, ctx), allocator) or_return
 	if ctx == nil {
 		return shader, .None
 	}
@@ -92,12 +88,34 @@ load_shader :: proc(
 		destroy_shader(&shader, allocator)
 		suffix := variant.native_reductions ? "subgroup" : "portable"
 		portable_name := fmt.tprintf("%s_%s.spv", strings.trim_suffix(name, ".spv"), suffix)
-		shader = read_shader_file(shader_path_for(directory, portable_name), allocator) or_return
+		shader = read_shader_file(shader_target_path(directory, portable_name, ctx), allocator) or_return
 	}
 	shader.full_subgroups = variant.full_subgroups
 	shader.required_subgroup = variant.required_subgroup
 	shader.specialized_x = variant.specialized_x
 	return shader, .None
+}
+
+@(private)
+shader_target_path :: proc(directory, name: string, ctx: ^Compute_Context) -> string {
+	if ctx != nil && ctx.caps.shader_integer_dot_product {
+		caps := &ctx.caps
+		if caps.effective_api_version >= vulkan.API_VERSION_1_4 &&
+		   caps.shader_float_controls2 && caps.scalar_block_layout && caps.shader_subgroup_rotate &&
+		   .COMPUTE in caps.subgroup_supported_stages && .ROTATE in caps.subgroup_supported_operations {
+			path := shader_path_for(directory, fmt.tprintf("vulkan1.4/%s", name))
+			if os.exists(path) {
+				return path
+			}
+		}
+		if caps.effective_api_version >= vulkan.API_VERSION_1_3 {
+			path := shader_path_for(directory, fmt.tprintf("vulkan1.3/%s", name))
+			if os.exists(path) {
+				return path
+			}
+		}
+	}
+	return shader_path_for(directory, name)
 }
 
 @(private)
@@ -133,6 +151,7 @@ Compute_Pipeline :: struct {
 	descriptor_set_layout: vulkan.DescriptorSetLayout,
 	bindings:              int,
 	push_constant_size:    u32,
+	push_descriptors:      bool,
 	profile_name:          string,
 }
 
@@ -150,8 +169,9 @@ create_spirv_compute_pipeline :: proc(
 	spirv: []u32,
 	bindings_count: int,
 	push_const_size: u32 = 0,
+	push_descriptors: bool = false,
 ) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
-	return create_loaded_compute_pipeline(ctx, Shader_Bytecode{words = spirv}, bindings_count, push_const_size)
+	return create_loaded_compute_pipeline(ctx, Shader_Bytecode{words = spirv}, bindings_count, push_const_size, push_descriptors)
 }
 
 @(private)
@@ -160,6 +180,7 @@ create_loaded_compute_pipeline :: proc(
 	shader: Shader_Bytecode,
 	bindings_count: int,
 	push_const_size: u32 = 0,
+	push_descriptors: bool = false,
 ) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
 	spirv := shader.words
 	if len(spirv) == 0 {
@@ -198,6 +219,11 @@ create_loaded_compute_pipeline :: proc(
 		sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
 		bindingCount = u32(bindings_count),
 		pBindings    = &bindings[0],
+	}
+	pipeline.push_descriptors = push_descriptors && bindings_count > 0 &&
+		ctx.cmd_push_descriptor_set != nil && u32(bindings_count) <= ctx.caps.max_push_descriptors
+	if pipeline.push_descriptors {
+		set_layout_info.flags = {.PUSH_DESCRIPTOR}
 	}
 	result = vulkan.CreateDescriptorSetLayout(
 		ctx.device,
@@ -314,6 +340,9 @@ allocate_descriptor_set :: proc(
 	ctx: ^Compute_Context,
 	pipeline: ^Compute_Pipeline,
 ) -> (set: vulkan.DescriptorSet, err: Vk_Error) {
+	if pipeline.push_descriptors {
+		return {}, .Descriptor_Set_Allocate_Failed
+	}
 	allocate_info := vulkan.DescriptorSetAllocateInfo {
 		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
 		descriptorPool     = ctx.descriptor_pool,
@@ -379,16 +408,10 @@ update_descriptor_ranges :: proc(
 
 	infos: [MAX_PIPELINE_BINDINGS]vulkan.DescriptorBufferInfo
 	writes: [MAX_PIPELINE_BINDINGS]vulkan.WriteDescriptorSet
-	for range, index in ranges {
-		size, err := resolve_buffer_range(range, ctx.caps)
-		if err != .None {
-			return err
-		}
-		infos[index] = vulkan.DescriptorBufferInfo {
-			buffer = range.buffer.handle,
-			offset = vulkan.DeviceSize(range.offset),
-			range  = vulkan.DeviceSize(size),
-		}
+	if err := prepare_descriptor_infos(ctx, ranges, infos[:len(ranges)]); err != .None {
+		return err
+	}
+	for index in 0 ..< len(ranges) {
 		writes[index] = vulkan.WriteDescriptorSet {
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = set,
@@ -400,6 +423,26 @@ update_descriptor_ranges :: proc(
 		}
 	}
 	vulkan.UpdateDescriptorSets(ctx.device, u32(len(ranges)), &writes[0], 0, nil)
+	return .None
+}
+
+@(private)
+prepare_descriptor_infos :: proc(
+	ctx: ^Compute_Context,
+	ranges: []Buffer_Range,
+	infos: []vulkan.DescriptorBufferInfo,
+) -> Vk_Error {
+	for range, index in ranges {
+		size, err := resolve_buffer_range(range, ctx.caps)
+		if err != .None {
+			return err
+		}
+		infos[index] = vulkan.DescriptorBufferInfo {
+			buffer = range.buffer.handle,
+			offset = vulkan.DeviceSize(range.offset),
+			range  = vulkan.DeviceSize(size),
+		}
+	}
 	return .None
 }
 

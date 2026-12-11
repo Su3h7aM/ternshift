@@ -61,6 +61,7 @@ Qwen4_Vk_Decode_Graph :: struct {
 	route_readback: vk.Buffer,
 	plan:         vk.Compute_Pipeline,
 	plan_set:     vulkan.DescriptorSet,
+	plan_ranges:  [8]vk.Buffer_Range,
 	// Conditional-rendering predicates: word `layer` gates that layer, word
 	// `len(layers)` gates the tail. Host-visible so the host resets and reads it.
 	layer_ready:  vk.Buffer,
@@ -160,8 +161,9 @@ qwen4_vk_decode_graph_init :: proc(
 	graph.predicated_opt_in ||= os.get_env(QWEN4_DECODE_PREDICATED_ENV, context.temp_allocator) != ""
 	qwen4_vk_hybrid_create_pipeline(
 		executor, &graph.plan, "qwen4_moe_plan.spv", 8, u32(size_of(Qwen4_Vk_Decode_Plan_Params)),
+		push_descriptors = true,
 	) or_return
-	ranges := [8]vk.Buffer_Range {
+	graph.plan_ranges = {
 		{buffer = &executor.buffers.selected_ids},
 		{buffer = &executor.buffers.selected_weights},
 		{buffer = &graph.residency},
@@ -171,7 +173,10 @@ qwen4_vk_decode_graph_init :: proc(
 		{buffer = &graph.route_readback},
 		{buffer = &graph.layer_ready},
 	}
-	return qwen4_vk_hybrid_make_static_set(executor, &graph.plan, &graph.plan_set, ranges[:])
+	if graph.plan.push_descriptors {
+		return .None
+	}
+	return qwen4_vk_hybrid_make_static_set(executor, &graph.plan, &graph.plan_set, graph.plan_ranges[:])
 }
 
 @(private)
@@ -250,7 +255,13 @@ qwen4_vk_decode_graph_plan :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &graph.plan)
-	qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
+	if graph.plan.push_descriptors {
+		if err := vk.cmd_push_descriptor_ranges(command, &graph.plan, graph.plan_ranges[:]); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	} else {
+		qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
+	}
 	vk.cmd_push_constants(command, &graph.plan, &params, u32(size_of(params)))
 	vk.cmd_dispatch(command, 1, read_bytes = 3*u64(cfg.expert_used_count)*size_of(u32))
 	vk.cmd_barrier_host_read(command)

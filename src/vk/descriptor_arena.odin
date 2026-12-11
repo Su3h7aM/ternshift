@@ -72,7 +72,7 @@ descriptor_arena_allocate :: proc(
 	arena: ^Descriptor_Arena,
 	pipeline: ^Compute_Pipeline,
 ) -> (set: vulkan.DescriptorSet, err: Vk_Error) {
-	if arena.sets_used >= arena.max_sets || arena.buffers_used + u32(pipeline.bindings) > arena.max_buffers {
+	if pipeline.push_descriptors || arena.sets_used >= arena.max_sets || arena.buffers_used + u32(pipeline.bindings) > arena.max_buffers {
 		return {}, .Descriptor_Set_Allocate_Failed
 	}
 	allocate_info := vulkan.DescriptorSetAllocateInfo {

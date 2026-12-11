@@ -5,7 +5,7 @@ BENTO="./build/bento-compile"
 SBC_DIR="build/shaders/sbc"
 OUT_DIR="build/shaders"
 
-mkdir -p "$SBC_DIR" "$OUT_DIR"
+mkdir -p "$SBC_DIR" "$OUT_DIR"/{vulkan1.3,vulkan1.4}
 
 compile_lib() {
   local name="$1"
@@ -20,8 +20,17 @@ compile_kernel() {
 link_spv() {
   local out="$1"
   shift
-  "$BENTO" --link-spirv --env=vulkan1.2 -o "$OUT_DIR/${out}" "$@"
-  spirv-val --target-env vulkan1.2 "$OUT_DIR/${out}"
+  link_spv_env vulkan1.2 "$OUT_DIR/$out" "$@"
+  link_spv_env vulkan1.3 "$OUT_DIR/vulkan1.3/$out" "$@"
+  link_spv_env vulkan1.4 "$OUT_DIR/vulkan1.4/$out" \
+    --vk-subgroup-rotate --vk-signed-zero-inf-nan-preserve "$@"
+}
+
+link_spv_env() {
+  local env="$1" path="$2"
+  shift 2
+  "$BENTO" --link-spirv --env="$env" -o "$path" "$@"
+  spirv-val --target-env "$env" "$path"
 }
 
 link_spv_variants() {

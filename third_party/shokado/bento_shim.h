@@ -40,6 +40,7 @@ typedef enum Ternshift_Bento_Gen_Flags {
 	TERNSHIFT_BENTO_VK_SUBGROUP_ROTATE          = 1u << 6,
 	TERNSHIFT_BENTO_VK_MIXED_FLOAT_DOT_PRODUCT  = 1u << 7,
 	TERNSHIFT_BENTO_VK_ATOMIC_FLOAT             = 1u << 8,
+	TERNSHIFT_BENTO_VK_SIGNED_ZERO_INF_NAN_PRESERVE = 1u << 9,
 } Ternshift_Bento_Gen_Flags;
 
 typedef struct Ternshift_Bento_Spirv_Options {

@@ -587,6 +587,9 @@ TS_EXPORT Ternshift_Bento_Result ternshift_bento_link_spirv(
 		if (flags & TERNSHIFT_BENTO_VK_ATOMIC_FLOAT) {
 			gopts.vk_shader_atomic_float = true;
 		}
+		if (flags & TERNSHIFT_BENTO_VK_SIGNED_ZERO_INF_NAN_PRESERVE) {
+			gopts.vk_signed_zero_inf_nan_preserve = true;
+		}
 
 		SKDBufferStream code;
 		skd_buffer_stream_init(&code, NULL, &TS_HEAP);

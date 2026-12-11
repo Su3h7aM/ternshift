@@ -72,6 +72,27 @@ cmd_bind_buffers :: proc(
 	return .None
 }
 
+cmd_push_descriptor_ranges :: proc(command: ^Command, pipeline: ^Compute_Pipeline, ranges: []Buffer_Range) -> Vk_Error {
+	if !pipeline.push_descriptors || command.ctx.cmd_push_descriptor_set == nil {
+		return .Device_Unsupported
+	}
+	if len(ranges) != pipeline.bindings {
+		return .Invalid_Binding_Count
+	}
+	infos: [MAX_PIPELINE_BINDINGS]vulkan.DescriptorBufferInfo
+	if err := prepare_descriptor_infos(command.ctx, ranges, infos[:len(ranges)]); err != .None {
+		return err
+	}
+	write := vulkan.WriteDescriptorSet {
+		sType           = .WRITE_DESCRIPTOR_SET,
+		descriptorCount = u32(len(ranges)),
+		descriptorType  = .STORAGE_BUFFER,
+		pBufferInfo     = &infos[0],
+	}
+	command.ctx.cmd_push_descriptor_set(command.buffer, .COMPUTE, pipeline.layout, 0, 1, &write)
+	return .None
+}
+
 // Uploads `size` bytes of push constants to the bound pipeline's layout.
 cmd_push_constants :: proc(command: ^Command, pipeline: ^Compute_Pipeline, data: rawptr, size: u32) {
 	ensure(size <= pipeline.push_constant_size, "push constant exceeds the pipeline range")

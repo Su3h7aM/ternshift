@@ -93,6 +93,8 @@ int main(int argc, char** argv) {
 			flags |= TERNSHIFT_BENTO_VK_TRINARY_MINMAX;
 		} else if (strcmp(arg, "--vk-subgroup-rotate") == 0) {
 			flags |= TERNSHIFT_BENTO_VK_SUBGROUP_ROTATE;
+		} else if (strcmp(arg, "--vk-signed-zero-inf-nan-preserve") == 0) {
+			flags |= TERNSHIFT_BENTO_VK_SIGNED_ZERO_INF_NAN_PRESERVE;
 		} else if (strncmp(arg, "--feature=", 10) == 0) {
 			if (feature_count < 64) {
 				const size_t flen = strlen(arg + 10);
