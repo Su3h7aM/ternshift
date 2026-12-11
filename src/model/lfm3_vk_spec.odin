@@ -38,6 +38,12 @@ import vk "../vk"
 // so the draft is capped at LFM3_VK_SPEC_MAX_M - 1.
 LFM3_VK_SPEC_MAX_M :: 5
 
+@(private)
+LFM3_Q4_GEMV_M_SHADERS :: [LFM3_VK_SPEC_MAX_M + 1]string{
+	2 = "lfm3_gemv_m_q4_k_m2.spv",
+	5 = "lfm3_gemv_m_q4_k_m5.spv",
+}
+
 // Lfm3_Vk_Gemv_M_Params mirrors layout(push_constant) in
 // shaders/lfm3_gemv_m_q{4,5,6}_k.comp. `m` is the column count (1..MAX_M),
 // `x_offset` and `output_offset` are in the shader's natural units (vec4
@@ -93,6 +99,7 @@ LFM3_Vk_Spec_State :: struct {
 	draft_width:         int,
 
 	gemv_m_q4:           vk.Compute_Pipeline,
+	gemv_m_q4_fixed:     [len(LFM3_Q4_GEMV_M_SHADERS)]vk.Compute_Pipeline,
 	gemv_m_q5:           vk.Compute_Pipeline,
 	gemv_m_q6:           vk.Compute_Pipeline,
 	layer_sets:          []Lfm3_Vk_Spec_Layer_Sets,
@@ -201,6 +208,17 @@ lfm3_vk_spec_init :: proc(
 	push_size := u32(size_of(Lfm3_Vk_Gemv_M_Params))
 	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q4_k.spv", 3, push_size, &s.gemv_m_q4); pipe_err != .None {
 		return pipe_err
+	}
+	for name, width in LFM3_Q4_GEMV_M_SHADERS {
+		if width > steps {
+			break
+		}
+		if name == "" {
+			continue
+		}
+		if pipe_err := lfm3_vk_load_pipeline(exec, name, 3, push_size, &s.gemv_m_q4_fixed[width]); pipe_err != .None {
+			return pipe_err
+		}
 	}
 	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q5_k.spv", 3, push_size, &s.gemv_m_q5); pipe_err != .None {
 		return pipe_err
@@ -424,6 +442,9 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
 		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q4)
+		for &pipeline in s.gemv_m_q4_fixed {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
 		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q5)
 		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q6)
 		vk.destroy_buffer(ctx, &s.lm_in_buffer)
@@ -543,6 +564,9 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	ensure(supported, "weight dtype has no multi-vector GEMV kernel")
 	ensure(m >= 1 && m <= LFM3_VK_SPEC_MAX_M, "verify width outside the GEMV_M column bound")
 	pipeline := lfm3_vk_spec_gemv_m_pipeline(s, kernel)
+	if kernel == .Q4_K && s.gemv_m_q4_fixed[m].pipeline != 0 {
+		pipeline = &s.gemv_m_q4_fixed[m]
+	}
 	plan, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
 	params := Lfm3_Vk_Gemv_M_Params {
 		n                  = plan.n,
@@ -744,7 +768,7 @@ lfm3_vk_spec_verify :: proc(
 	out_targets: []i32,
 ) -> LFM3_Vk_Error {
 	ensure(len(out_targets) == len(inputs), "one target per verify input")
-	ensure(len(inputs) >= 1 && len(inputs) <= LFM3_VK_SPEC_MAX_M, "verify width outside the GEMV_M column bound")
+	ensure(len(inputs) >= 1 && len(inputs) <= spec.max_draft + 1, "verify width exceeds allocated draft columns")
 	lfm3_vk_validate_forward(ex, len(inputs), pos) or_return
 	if ex.token_buffer.mapped == nil {
 		return .Transfer_Failed

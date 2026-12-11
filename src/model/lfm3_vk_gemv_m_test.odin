@@ -52,6 +52,7 @@ Gemv_M_Harness :: struct {
 	ctx:      ^vk.Compute_Context,
 	shader:   vk.Shader_Bytecode,
 	pipeline: vk.Compute_Pipeline,
+	fixed:    [len(LFM3_Q4_GEMV_M_SHADERS)]vk.Compute_Pipeline,
 	set:      vulkan.DescriptorSet,
 	weights:  vk.Buffer,
 	x:        vk.Buffer,
@@ -120,12 +121,29 @@ gemv_m_harness_begin :: proc(
 		return false
 	}
 	h.pipeline = pipeline
+	for name, width in LFM3_Q4_GEMV_M_SHADERS {
+		if name == "" {
+			continue
+		}
+		fixed, load_err := vk.load_shader(name, ctx = ctx)
+		if load_err != .None {
+			testing.expectf(t, false, "load %s: %s", name, vk.vk_error_string(load_err))
+			gemv_m_harness_destroy(h)
+			return false
+		}
+		defer vk.destroy_shader(&fixed)
+		h.fixed[width], pipeline_err = vk.create_compute_pipeline(ctx, fixed, 3, u32(size_of(Gemv_M_Params)))
+		if pipeline_err != .None {
+			testing.expectf(t, false, "create %s: %s", name, vk.vk_error_string(pipeline_err))
+			gemv_m_harness_destroy(h)
+			return false
+		}
+	}
 
 	set, set_err := vk.allocate_descriptor_set(ctx, &h.pipeline)
 	if set_err != .None {
 		testing.expectf(t, false, "gemv m descriptor set: %s", vk.vk_error_string(set_err))
-		vk.destroy_compute_pipeline(ctx, &h.pipeline)
-		vk.destroy_shader(&h.shader)
+		gemv_m_harness_destroy(h)
 		return false
 	}
 	h.set = set
@@ -181,7 +199,17 @@ gemv_m_harness_destroy :: proc(h: ^Gemv_M_Harness) {
 	if h.pipeline.pipeline != 0 {
 		vk.destroy_compute_pipeline(h.ctx, &h.pipeline)
 	}
+	for &pipeline in h.fixed {
+		vk.destroy_compute_pipeline(h.ctx, &pipeline)
+	}
 	vk.destroy_shader(&h.shader)
+}
+
+gemv_m_harness_pipeline :: proc(h: ^Gemv_M_Harness, m: int) -> ^vk.Compute_Pipeline {
+	if m < len(h.fixed) && h.fixed[m].pipeline != 0 {
+		return &h.fixed[m]
+	}
+	return &h.pipeline
 }
 
 // gemv_m_record appends one dispatch to `command`.
@@ -198,7 +226,7 @@ gemv_m_record :: proc(
 		m                  = u32(m),
 		x_offset           = u32(x_offset),
 	}
-	vk.cmd_push_constants(command, &h.pipeline, &params, u32(size_of(params)))
+	vk.cmd_push_constants(command, gemv_m_harness_pipeline(h, m), &params, u32(size_of(params)))
 	vk.cmd_dispatch(command, u32((n + GEMV_M_ROWS_PER_WAVE - 1) / GEMV_M_ROWS_PER_WAVE))
 }
 
@@ -213,7 +241,7 @@ gemv_m_run :: proc(
 		testing.expectf(t, false, "gemv m command buffer: %s", vk.vk_error_string(command_err))
 		return false
 	}
-	vk.cmd_bind_pipeline(&command, &h.pipeline)
+	vk.cmd_bind_pipeline(&command, gemv_m_harness_pipeline(h, m))
 	if bind_err := vk.cmd_bind_buffers(
 		&command,
 		h.set,
@@ -484,7 +512,7 @@ gemv_m_bench :: proc(
 		return 0, false
 	}
 	vk.cmd_reset_timestamps(&command, &queries)
-	vk.cmd_bind_pipeline(&command, &h.pipeline)
+	vk.cmd_bind_pipeline(&command, gemv_m_harness_pipeline(h, m))
 	if bind_err := vk.cmd_bind_buffers(
 		&command,
 		h.set,

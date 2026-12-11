@@ -91,6 +91,7 @@ usage:
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
+      [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile balanced]

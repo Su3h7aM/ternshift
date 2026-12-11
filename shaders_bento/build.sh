@@ -148,18 +148,27 @@ link_spv_variants qwen4_hc_fused "$SBC_DIR/qwen4_hc_fused.sbc" "$SBC_DIR/subgrou
 
 # 12. Family B4: Unified Multi-Vector GEMV-M (replaces 12 GLSL .comp + 2 .glsl)
 compile_kernel gemv_m
-link_spv_variants lfm3_gemv_m_q4_k        --feature=GemvMSpec.Format=Q4_K   --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants lfm3_gemv_m_q5_k        --feature=GemvMSpec.Format=Q5_K   --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants lfm3_gemv_m_q6_k        --feature=GemvMSpec.Format=Q6_K   --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_f32        --feature=GemvMSpec.Format=F32    --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_bf16       --feature=GemvMSpec.Format=BF16   --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_q8_0       --feature=GemvMSpec.Format=Q8_0   --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_q6_k       --feature=GemvMSpec.Format=Q6_K   --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_iq4_xs     --feature=GemvMSpec.Format=IQ4_XS --feature=GemvMSpec.Layout=Generic "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_q8_0_small --feature=GemvMSpec.Format=Q8_0   --feature=GemvMSpec.Layout=Rows1   "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_q8_0_lds   --feature=GemvMSpec.Format=Q8_0   --feature=GemvMSpec.Layout=Rows4   "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_bf16_lds   --feature=GemvMSpec.Format=BF16   --feature=GemvMSpec.Layout=Rows16  "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_gemv_m_q6_k_lds   --feature=GemvMSpec.Format=Q6_K   --feature=GemvMSpec.Layout=Rows16  "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+link_gemv_m() {
+  local name="$1" format="$2" layout="${3:-Generic}" width="${4:-Dynamic}"
+  link_spv_variants "$name" --feature="GemvMSpec.Format=$format" \
+    --feature="GemvMSpec.Layout=$layout" --feature="GemvMSpec.Width=$width" \
+    "$SBC_DIR/gemv_m.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/subgroups.sbc"
+}
+link_gemv_m lfm3_gemv_m_q4_k Q4_K
+for width in 2 5; do
+  link_gemv_m "lfm3_gemv_m_q4_k_m${width}" Q4_K Generic "M${width}"
+done
+link_gemv_m lfm3_gemv_m_q5_k Q5_K
+link_gemv_m lfm3_gemv_m_q6_k Q6_K
+link_gemv_m qwen4_gemv_m_f32 F32
+link_gemv_m qwen4_gemv_m_bf16 BF16
+link_gemv_m qwen4_gemv_m_q8_0 Q8_0
+link_gemv_m qwen4_gemv_m_q6_k Q6_K
+link_gemv_m qwen4_gemv_m_iq4_xs IQ4_XS
+link_gemv_m qwen4_gemv_m_q8_0_small Q8_0 Rows1
+link_gemv_m qwen4_gemv_m_q8_0_lds Q8_0 Rows4
+link_gemv_m qwen4_gemv_m_bf16_lds BF16 Rows16
+link_gemv_m qwen4_gemv_m_q6_k_lds Q6_K Rows16
 
 # 13. Family E: Remaining LFM3 & LM-head kernels (replaces 10 GLSL .comp)
 compile_kernel lfm3_argmax

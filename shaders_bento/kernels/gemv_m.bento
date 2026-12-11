@@ -33,9 +33,16 @@ enum GemvMLayout {
 	Rows16,
 }
 
+enum GemvMWidth {
+	Dynamic,
+	M2,
+	M5,
+}
+
 feature GemvMSpec {
 	Format: GemvMFormat,
 	Layout: GemvMLayout,
+	Width: GemvMWidth,
 }
 
 const K_TILE_COLUMNS: u32 = 5;
@@ -398,6 +405,58 @@ fn fold_q4_columns(
 	workgroup if columns > 3 { sums.a3 = fold_q4_pair(weights, x, index + 3 * stride, sums.a3); }
 	workgroup if columns > 4 { sums.a4 = fold_q4_pair(weights, x, index + 4 * stride, sums.a4); }
 	return sums;
+}
+
+fn fold_q4_fixed_columns(
+	packed: [array; 4]KSlice, component: u32, x: &storage [array; _]f32x4,
+	base: u32, stride: u32, acc: [array; K_TILE_COLUMNS]f32x4,
+) -> [array; K_TILE_COLUMNS]f32x4 {
+	let weights = decode_q4_pair(packed, component);
+	let sums = acc;
+	const for let column: u32 = 0; column < K_TILE_COLUMNS; column += 1 {
+		const if column < 2 || GemvMSpec.Width == .M5 {
+			let index = base + column * stride + component;
+			sums[column] = fold_q4_pair(weights, x, index, sums[column]);
+		}
+	}
+	return sums;
+}
+
+fn gemv_q4_fixed(
+	pc: Params, weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4, output: &storage [array; _]f32,
+	row_base: u32, lane: u32, lane_unit: u32, lanes_per_row: u32,
+	scratch: &workgroup [array; 64]f32x4,
+) with (simd: std::SimdGroup) {
+	let n = pc.n;
+	let blocks = pc.k >> 8;
+	let stride = pc.k >> 2;
+	let row0 = std::min(row_base, n - 1) * blocks;
+	let row1 = std::min(row_base + 1, n - 1) * blocks;
+	let row2 = std::min(row_base + 2, n - 1) * blocks;
+	let row3 = std::min(row_base + 3, n - 1) * blocks;
+	let sums: [array; K_TILE_COLUMNS]f32x4;
+	const for let column: u32 = 0; column < K_TILE_COLUMNS; column += 1 {
+		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	for let slice: u32 = lane_unit; slice < blocks * 8; slice += lanes_per_row {
+		let block = slice >> 3;
+		let unit = slice & 7;
+		let base = pc.x_offset + quant_k::slice_xbase_q45(slice);
+		let packed = [array; 4]KSlice {
+			load_k_slice(weights, row0 + block, unit),
+			load_k_slice(weights, row1 + block, unit),
+			load_k_slice(weights, row2 + block, unit),
+			load_k_slice(weights, row3 + block, unit),
+		};
+		sums = fold_q4_fixed_columns(packed, 0, activations, base, stride, sums);
+		sums = fold_q4_fixed_columns(packed, 2, activations, base, stride, sums);
+	}
+	const for let column: u32 = 0; column < K_TILE_COLUMNS; column += 1 {
+		const if column < 2 || GemvMSpec.Width == .M5 {
+			store_quad_token(output, sums[column], n, pc.output_offset, column, row_base, lane, lane_unit, lanes_per_row, scratch);
+		}
+	}
 }
 
 fn k_accumulator_rows(acc: KAccumulator) -> f32x4 {
@@ -887,6 +946,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			workgroup if columns > 3 { store_quad_token(&cs.output_data, a3, n, out_base, t_base + 3, row_base, lane, lane_unit, lanes_per_row, &scratch); }
 			workgroup if columns > 4 { store_quad_token(&cs.output_data, a4, n, out_base, t_base + 4, row_base, lane, lane_unit, lanes_per_row, &scratch); }
 		}
+		return;
+	}
+
+	const if GemvMSpec.Format == .Q4_K && GemvMSpec.Width != .Dynamic {
+		gemv_q4_fixed(cs.pc, &cs.weights, &cs.activations, &cs.output_data, row_base, lane, lane_unit, lanes_per_row, &scratch);
 		return;
 	}
 

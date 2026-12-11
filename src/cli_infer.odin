@@ -1,5 +1,6 @@
 package main
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -248,6 +249,7 @@ command_run :: proc(args: []string) {
 			"metrics",
 			"metrics-json",
 			"metrics-window",
+			"token-ids",
 			"chat",
 			"system",
 			FREEZE_RESIDENCY_OPTION,
@@ -501,6 +503,16 @@ command_run :: proc(args: []string) {
 	fmt.println()
 
 	generation_seconds := seconds_since(tg_started)
+	if token_path := option_string(&options, "token-ids", ""); token_path != "" {
+		payload, marshal_err := json.marshal(history[len(prompt_ids):])
+		if marshal_err != nil {
+			fail("cannot encode generated token IDs")
+		}
+		defer delete(payload)
+		if write_err := os.write_entire_file(token_path, payload); write_err != nil {
+			fail(fmt.tprintf("cannot write generated token IDs to %s: %v", token_path, write_err))
+		}
+	}
 	if profile {
 		session_print_profile(session)
 	}
