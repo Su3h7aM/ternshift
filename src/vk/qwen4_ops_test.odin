@@ -1028,7 +1028,7 @@ qwen4_hc_stages_match_cpu :: proc(t: ^testing.T) {
 		{operation = 2, streams = streams, width = width, low_rank = low_rank, eps = eps},
 		{operation = 3, streams = streams, width = width, low_rank = low_rank, eps = eps},
 	}
-	groups := [4]u32{streams, u32((low_rank+streams+63)/64), u32((width+63)/64), u32((flat_width+63)/64)}
+	groups := [4]u32{streams, low_rank+streams, u32((width+63)/64), u32((flat_width+63)/64)}
 	command, command_err := cmd_begin(&ctx)
 	if command_err != .None {
 		testing.expectf(t, false, "HC cmd_begin: %s", vk_error_string(command_err))
