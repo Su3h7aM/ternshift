@@ -4520,7 +4520,11 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	defer if err != .None && trunk_submitted {
 		executor.trunk_bind.poisoned = true
 	}
-	split_dense := mode == .Prefill && (executor.ctx.low_priority || !score_rows)
+	// Every prefill splits its dense work into several submissions, including
+	// perplexity scoring under Performance, so the token-sliced QSA ops always
+	// land in their own submissions and no single submission grows with
+	// context length.
+	split_dense := mode == .Prefill
 	batch.split_submit.phase = .Split
 	combine: Qwen4_Vk_Hybrid_Batch_Combine_Params
 	for layer in 0 ..= cfg.trunk_block_count {
