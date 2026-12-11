@@ -65,10 +65,15 @@ spec_test_prefill :: proc(t: ^testing.T, ex: ^LFM3_Vk_Executor, prompt: []u32) -
 		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
 		return 0, false
 	}
-	logits, prefill_err := lfm3_vk_forward_batch(ex, prompt, 0, true)
-	if prefill_err != .None {
-		testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(prefill_err))
-		return 0, false
+	logits: []f32
+	for start := 0; start < len(prompt); start += ex.max_batch {
+		end := min(start + ex.max_batch, len(prompt))
+		row, prefill_err := lfm3_vk_forward_batch(ex, prompt[start:end], start, end == len(prompt))
+		if prefill_err != .None {
+			testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(prefill_err))
+			return 0, false
+		}
+		logits = row
 	}
 	return i32(argmax(logits)), true
 }
@@ -173,6 +178,42 @@ test_lfm3_vk_spec_greedy_parity :: proc(t: ^testing.T) {
 	testing.expectf(t, stats.drafted > 0, "drafter never proposed over %d steps", STEPS)
 	testing.expectf(t, stats.accepted > 0, "drafter never accepted over %d steps", STEPS)
 	testing.expectf(t, stats.accepted < stats.drafted, "drafter never rejected over %d steps", STEPS)
+}
+
+@(test)
+test_lfm3_vk_spec_split_attention_parity :: proc(t: ^testing.T) {
+	PROMPT :: LFM3_VK_ATTN_SPLIT_MIN_KEYS + 16
+	ex: LFM3_Vk_Executor
+	spec: LFM3_Vk_Spec_State
+	if !spec_test_init(t, &ex, &spec, PROMPT + LFM3_VK_SPEC_MAX_M) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	defer lfm3_vk_spec_destroy(&spec)
+
+	prompt: [PROMPT]u32
+	for &token, index in prompt {
+		token = CHAIN_PROMPT_TOKENS[index % len(CHAIN_PROMPT_TOKENS)]
+	}
+	seed, ok := spec_test_prefill(t, &ex, prompt[:])
+	if !ok {
+		return
+	}
+	expected: [LFM3_VK_SPEC_MAX_M]i32
+	if !spec_test_m1(t, &ex, seed, PROMPT, expected[:]) {
+		return
+	}
+	verify_seed, verify_ok := spec_test_prefill(t, &ex, prompt[:])
+	if !verify_ok {
+		return
+	}
+	inputs: [LFM3_VK_SPEC_MAX_M]i32
+	inputs[0] = verify_seed
+	copy(inputs[1:], expected[:])
+	got: [LFM3_VK_SPEC_MAX_M]i32
+	verify_err := lfm3_vk_spec_verify(&ex, &spec, inputs[:], PROMPT, got[:])
+	testing.expectf(t, verify_err == .None, "verify: %s", lfm3_vk_error_string(verify_err))
+	testing.expect_value(t, got, expected)
 }
 
 // spec_bench_case runs one timed M=1 vs speculative comparison over `prompt`
@@ -332,17 +373,17 @@ test_lfm3_vk_spec_eos_inside_accepted_draft_is_kept :: proc(t: ^testing.T) {
 		committed_len  = 4,
 		bonus_token    = 42,
 	}
-	written, accepted, stop := lfm3_vk_spec_eos_truncate(draft, result, 9)
+	written, accepted, stop := lfm3_vk_spec_eos_truncate(draft, result, []i32{7, 9})
 	testing.expect_value(t, written, 2)
 	testing.expect_value(t, accepted, 2)
 	testing.expect(t, stop)
 
-	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, 42)
+	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, []i32{42})
 	testing.expect_value(t, written, 4)
 	testing.expect_value(t, accepted, 3)
 	testing.expect(t, stop)
 
-	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, -1)
+	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, []i32{-1})
 	testing.expect_value(t, written, 4)
 	testing.expect_value(t, accepted, 3)
 	testing.expect(t, !stop)

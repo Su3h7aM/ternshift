@@ -2,30 +2,11 @@ package model
 
 // Lossless n-gram speculative decoding for the LFM3 Vulkan executor.
 //
-// `lfm3_vk_generate_speculative` drafts up to `max_draft` tokens with the
-// prompt-lookup drafter in `spec_ngram.odin` (about 0.144 µs per draft, no
-// allocation), then verifies the draft in ONE Vulkan submission and commits
-// `accepted + 1` tokens per step. Drafts are only ever committed after the
-// target model itself produced them, so the greedy token stream is identical
-// to pure single-token decoding — the test suite pins 0 token differences.
-//
-// Verification is a true M-row forward (`M = draft_len + 1`, `2 <= M <= 5`):
-// all M candidate tokens are embedded into the first M rows of the executor's
-// batch activation arena, and every projection runs the bit-exact
-// multi-vector GEMV kernels (`lfm3_gemv_m_q{4,5,6}_k.comp`), which stream each
-// weight matrix ONCE for all M tokens instead of once per token. Column j of
-// an M dispatch is bitwise identical to an M=1 GEMV of the same column (same
-// lane -> block mapping, same FMA order, same subgroup reduction), so the
-// verify pass pays roughly 1.8-2.2x of an M=1 pass at M=5 rather than 5x. The
-// batch-aware kernels (embed, RMSNorm, fused residual norm, QK-norm/RoPE+KV,
-// GQA attention, SwiGLU) already handle this row shape, so they are recorded
-// once with `rows = M`. Two M=1-only specialisations are deliberately not
-// used here: the fused gate/up+SwiGLU kernel (replaced by gate/up GEMV_M plus
-// the separate SwiGLU, whose silu expression is identical) and the K-split
-// down projection (replaced by plain GEMV_M). Those two can differ from the
-// M=1 decode path by about an ULP, so the tests pin exact greedy parity —
-// 0 token differences over 32 and 128 decoded tokens — rather than assuming
-// it.
+// Prompt lookup proposes up to `max_draft` tokens. The verifier processes
+// the current token and the proposed suffix as one batch of up to five rows,
+// submitting a few layers at a time. The greedy check commits the accepted
+// prefix and the target's next token. Tests compare the resulting token
+// stream with single-token decode, including after ShortConv rollback.
 //
 // ShortConv state is a rolling history, not position-addressed, so a partial
 // rejection must roll it back to the accepted prefix. The verify pass runs
@@ -109,6 +90,7 @@ LFM3_Vk_Spec_State :: struct {
 	allocator:           mem.Allocator,
 	drafter:             Ngram_Drafter,
 	max_draft:           int,
+	draft_width:         int,
 
 	gemv_m_q4:           vk.Compute_Pipeline,
 	gemv_m_q5:           vk.Compute_Pipeline,
@@ -195,6 +177,9 @@ lfm3_vk_spec_init :: proc(
 		return .Invalid_Argument
 	}
 	steps := max_draft + 1
+	if steps > exec.max_batch {
+		return .Batch_Too_Large
+	}
 	cfg := &exec.cfg
 	emb := cfg.embedding_length
 	s^ = {}
@@ -570,7 +555,7 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups)
+	vk.cmd_dispatch(command, groups, read_bytes = weight.bytes)
 }
 
 // lfm3_vk_spec_dispatch_argmax_row reduces verify logits row `step` with that
@@ -592,12 +577,7 @@ lfm3_vk_spec_dispatch_argmax_row :: proc(
 	vk.cmd_dispatch(command, u32(ex.argmax_groups))
 }
 
-// lfm3_vk_spec_record_verify records the whole M-row verify forward at
-// absolute positions `pos ..< pos + m` into one command buffer: embed all M
-// tokens, then per layer the M-row norm/projection/mixer/FFN graph (ShortConv
-// as one M-row dispatch after snapshotting its bcx rows and pre-pass state
-// for a possible rollback replay, attention causal over `pos ..< pos + m`),
-// and finally the M-row final norm, LM head and per-row argmax reductions.
+// lfm3_vk_spec_record_verify records a slice of the M-row verifier trunk.
 @(private)
 lfm3_vk_spec_record_verify :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -605,14 +585,17 @@ lfm3_vk_spec_record_verify :: proc(
 	command: ^vk.Command,
 	m: int,
 	pos: int,
+	first_layer, end_layer: int,
 ) {
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
 
-	lfm3_vk_dispatch_embed(ex, command, m)
+	if first_layer == 0 {
+		lfm3_vk_dispatch_embed(ex, command, m)
+	}
 	vk.cmd_barrier_compute(command)
 
-	for layer_index in 0 ..< cfg.block_count {
+	for layer_index in first_layer ..< end_layer {
 		layer := &ex.layers[layer_index]
 		sets := &spec.layer_sets[layer_index]
 
@@ -668,7 +651,13 @@ lfm3_vk_spec_record_verify :: proc(
 
 			lfm3_vk_dispatch_qk_norm(ex, command, layer, m, pos)
 			vk.cmd_barrier_compute(command)
-			lfm3_vk_dispatch_attn(ex, command, layer, m, pos)
+			if pos + 1 >= LFM3_VK_ATTN_SPLIT_MIN_KEYS &&
+			   u32(m) <= ex.ctx.caps.max_compute_workgroup_count[2] &&
+			   lfm3_vk_attn_split_layer(ex, layer) {
+				lfm3_vk_dispatch_attn_split(ex, command, layer, pos, m)
+			} else {
+				lfm3_vk_dispatch_attn(ex, command, layer, m, pos)
+			}
 			vk.cmd_barrier_compute(command)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_attn_out, layer.attn_output, m)
 			vk.cmd_barrier_compute(command)
@@ -699,7 +688,16 @@ lfm3_vk_spec_record_verify :: proc(
 		)
 		vk.cmd_barrier_compute(command)
 	}
+}
 
+@(private)
+lfm3_vk_spec_record_head :: proc(
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	command: ^vk.Command,
+	m: int,
+) {
+	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_norm(ex, command, spec.ds_final_norm, m)
 	vk.cmd_barrier_compute(command)
 
@@ -734,7 +732,7 @@ lfm3_vk_spec_finish_slot :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_Stat
 }
 
 // lfm3_vk_spec_verify feeds `inputs` at positions `pos ..< pos + len(inputs)`
-// as one M-row forward in a single submission and writes each row's greedy
+// as one M-row forward in layer slices and writes each row's greedy
 // argmax into `out_targets`. `out_targets[i]` is the target's token after the
 // first i inputs beyond the first — the layout `spec_verify_greedy` expects.
 @(private)
@@ -747,6 +745,7 @@ lfm3_vk_spec_verify :: proc(
 ) -> LFM3_Vk_Error {
 	ensure(len(out_targets) == len(inputs), "one target per verify input")
 	ensure(len(inputs) >= 1 && len(inputs) <= LFM3_VK_SPEC_MAX_M, "verify width outside the GEMV_M column bound")
+	lfm3_vk_validate_forward(ex, len(inputs), pos) or_return
 	if ex.token_buffer.mapped == nil {
 		return .Transfer_Failed
 	}
@@ -755,21 +754,32 @@ lfm3_vk_spec_verify :: proc(
 		ids[step] = u32(token)
 	}
 
-	slot := ex.active_slot
-	command, command_err := lfm3_vk_cmd_begin(ex, slot)
-	if command_err != .None {
-		return command_err
+	LAYERS_PER_SUBMIT :: 4
+	for first_layer := 0; first_layer <= ex.cfg.block_count; first_layer = min(first_layer + LAYERS_PER_SUBMIT, ex.cfg.block_count) {
+		slot := ex.active_slot
+		command, command_err := lfm3_vk_cmd_begin(ex, slot)
+		if command_err != .None {
+			return command_err
+		}
+		head := first_layer == ex.cfg.block_count
+		if head {
+			lfm3_vk_spec_record_head(ex, spec, &command, len(inputs))
+		} else {
+			end_layer := min(first_layer + LAYERS_PER_SUBMIT, ex.cfg.block_count)
+			lfm3_vk_spec_record_verify(ex, spec, &command, len(inputs), pos, first_layer, end_layer)
+		}
+		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
+			return submit_err
+		}
+		if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {
+			return wait_err
+		}
+		ex.recorded_slot = -1
+		ex.active_slot = slot ~ 1
+		if head {
+			break
+		}
 	}
-	lfm3_vk_spec_record_verify(ex, spec, &command, len(inputs), pos)
-	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
-		return submit_err
-	}
-	if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {
-		return wait_err
-	}
-	// The verify pass invalidates any step-by-step prefetch, as the chain does.
-	ex.recorded_slot = -1
-	ex.active_slot = slot ~ 1
 
 	for step in 0 ..< len(inputs) {
 		out_targets[step] = lfm3_vk_spec_finish_slot(ex, spec, step)
@@ -876,110 +886,110 @@ lfm3_vk_generate_speculative :: proc(
 	stats: Spec_Stats,
 	err: LFM3_Vk_Error,
 ) {
-	if ex == nil || spec == nil || !spec.ready || !ex.kernels_ready {
+	if len(out_tokens) == 0 || start_pos < 0 {
 		return 0, {}, .Invalid_Argument
 	}
-	if len(out_tokens) == 0 {
-		return 0, {}, .Invalid_Argument
+	if begin_err := lfm3_vk_spec_begin(ex, spec, prompt, first_token); begin_err != .None {
+		return 0, {}, begin_err
 	}
-	if first_token < 0 || u64(first_token) >= u64(ex.cfg.vocab_size) {
-		return 0, {}, .Invalid_Argument
-	}
-	if start_pos < 0 || spec.argmax_slots.mapped == nil {
-		return 0, {}, .Invalid_Argument
-	}
-	for token in prompt {
-		if token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
-			return 0, {}, .Invalid_Argument
-		}
-	}
-
-	ngram_drafter_reset(&spec.drafter)
-	ngram_drafter_ingest(&spec.drafter, prompt)
-	ngram_drafter_ingest(&spec.drafter, []i32{first_token})
-
-	targets := spec.targets
+	stop_tokens := [1]i32{eos_token}
 	pos := start_pos
 	cur := first_token
-
-	for generated < len(out_tokens) {
-		room := ex.max_seq - pos
-		if room <= 0 {
-			break
-		}
-
-		draft_len := ngram_drafter_draft(&spec.drafter, spec.draft)
-		// The bonus token needs a slot in `out_tokens` and every verify input
-		// needs a sequence position; clamp the draft to both.
-		draft_len = min(draft_len, len(out_tokens) - generated - 1)
-		draft_len = min(draft_len, room - 1)
-
-		if draft_len <= 0 {
-			next, step_err := lfm3_vk_forward_token_argmax(ex, u32(cur), pos)
-			if step_err != .None {
-				return generated, stats, step_err
-			}
-			result := spec_result(0, i32(next))
-			spec_stats_record(&stats, 0, result)
-			out_tokens[generated] = i32(next)
-			generated += 1
-			ngram_drafter_ingest(&spec.drafter, []i32{i32(next)})
-			cur = i32(next)
-			pos += 1
-			if i32(next) == eos_token && eos_token >= 0 {
-				break
-			}
-			continue
-		}
-
-		inputs := spec.inputs[:draft_len + 1]
-		inputs[0] = cur
-		copy(inputs[1:], spec.draft[:draft_len])
-		for token in inputs {
-			if token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
-				return generated, stats, .Invalid_Argument
-			}
-		}
-		if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, targets[:draft_len + 1]); verify_err != .None {
-			return generated, stats, verify_err
-		}
-
-		result := spec_verify_greedy(spec.draft[:draft_len], targets[:draft_len + 1])
-		accepted := result.accepted_count
-		if accepted < draft_len {
-			if restore_err := lfm3_vk_spec_restore_conv(ex, spec, accepted); restore_err != .None {
-				return generated, stats, restore_err
-			}
-		}
-
-		// An EOS inside the committed block truncates the output write (and
-		// the stats) at the EOS token; the restored state already matches
-		// the accepted prefix the caller asked to keep.
-		written, written_accepted, stop := lfm3_vk_spec_eos_truncate(spec.draft[:draft_len], result, eos_token)
-
-		adjusted := result
-		adjusted.accepted_count = written_accepted
-		adjusted.committed_len = written
-		spec_stats_record(&stats, draft_len, adjusted)
-
-		copy(out_tokens[generated:], spec.draft[:written_accepted])
-		if written > written_accepted {
-			out_tokens[generated + written_accepted] = result.bonus_token
-		}
-		if written_accepted > 0 {
-			ngram_drafter_ingest(&spec.drafter, spec.draft[:written_accepted])
-		}
-		if written > written_accepted {
-			ngram_drafter_ingest(&spec.drafter, []i32{result.bonus_token})
+	for generated < len(out_tokens) && pos < ex.max_seq {
+		written, stop, step_err := lfm3_vk_spec_round(ex, spec, cur, pos, out_tokens[generated:], stop_tokens[:], &stats)
+		if step_err != .None {
+			return generated, stats, step_err
 		}
 		generated += written
-		cur = result.bonus_token
-		pos += result.committed_len
 		if stop {
 			break
 		}
+		cur = out_tokens[generated - 1]
+		pos += written
 	}
 	return generated, stats, .None
+}
+
+lfm3_vk_spec_begin :: proc(
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	prompt: []i32,
+	first_token: i32,
+) -> LFM3_Vk_Error {
+	if ex == nil || spec == nil || spec.exec != ex || !spec.ready || !ex.kernels_ready {
+		return .Invalid_Argument
+	}
+	if first_token < 0 || u64(first_token) >= u64(ex.cfg.vocab_size) || spec.argmax_slots.mapped == nil {
+		return .Invalid_Argument
+	}
+	for token in prompt {
+		if token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
+			return .Invalid_Argument
+		}
+	}
+	ngram_drafter_reset(&spec.drafter)
+	spec.draft_width = 1
+	ngram_drafter_ingest(&spec.drafter, prompt)
+	ngram_drafter_ingest(&spec.drafter, []i32{first_token})
+	return .None
+}
+
+lfm3_vk_spec_round :: proc(
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	token: i32,
+	pos: int,
+	out_tokens: []i32,
+	stop_tokens: []i32,
+	stats: ^Spec_Stats,
+) -> (written: int, stop: bool, err: LFM3_Vk_Error) {
+	if ex == nil || spec == nil || spec.exec != ex || !spec.ready ||
+	   len(out_tokens) == 0 || pos < 0 || pos >= ex.max_seq ||
+	   token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
+		return 0, false, .Invalid_Argument
+	}
+	draft_limit := min(spec.draft_width, len(out_tokens) - 1, ex.max_seq - pos - 1)
+	draft_len := ngram_drafter_draft(&spec.drafter, spec.draft[:draft_limit])
+	draft := spec.draft[:draft_len]
+
+	result: Spec_Verify_Result
+	if draft_len == 0 {
+		next, step_err := lfm3_vk_forward_token_argmax(ex, u32(token), pos)
+		if step_err != .None {
+			return 0, false, step_err
+		}
+		result = spec_result(0, i32(next))
+	} else {
+		inputs := spec.inputs[:draft_len + 1]
+		inputs[0] = token
+		copy(inputs[1:], draft)
+		targets := spec.targets[:len(inputs)]
+		if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, targets); verify_err != .None {
+			return 0, false, verify_err
+		}
+		result = spec_verify_greedy(draft, targets)
+		if result.accepted_count == draft_len {
+			spec.draft_width = min(spec.max_draft, spec.draft_width + 2)
+		} else {
+			spec.draft_width = max(1, spec.draft_width - 1)
+		}
+	}
+	accepted: int
+	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, stop_tokens)
+	if written - 1 < draft_len {
+		if restore_err := lfm3_vk_spec_restore_conv(ex, spec, written - 1); restore_err != .None {
+			return 0, false, restore_err
+		}
+	}
+	result.accepted_count = accepted
+	result.committed_len = written
+	spec_stats_record(stats, draft_len, result)
+	copy(out_tokens, draft[:accepted])
+	if written > accepted {
+		out_tokens[accepted] = result.bonus_token
+	}
+	ngram_drafter_ingest(&spec.drafter, out_tokens[:written])
+	return written, stop, .None
 }
 
 // lfm3_vk_spec_eos_truncate returns how many tokens of a verified block to
@@ -990,23 +1000,22 @@ lfm3_vk_generate_speculative :: proc(
 lfm3_vk_spec_eos_truncate :: proc(
 	draft: []i32,
 	result: Spec_Verify_Result,
-	eos_token: i32,
+	stop_tokens: []i32,
 ) -> (
 	written, written_accepted: int,
 	stop: bool,
 ) {
 	written = result.committed_len
 	written_accepted = result.accepted_count
-	if eos_token < 0 {
-		return
-	}
 	for j in 0 ..< result.accepted_count {
-		if draft[j] == eos_token {
-			return j + 1, j + 1, true
+		for token in stop_tokens {
+			if token >= 0 && draft[j] == token {
+				return j + 1, j + 1, true
+			}
 		}
 	}
-	if result.bonus_token == eos_token {
-		stop = true
+	for token in stop_tokens {
+		stop = stop || (token >= 0 && result.bonus_token == token)
 	}
 	return
 }

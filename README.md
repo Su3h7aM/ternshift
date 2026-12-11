@@ -219,6 +219,11 @@ Support for additional architectures and modalities may be introduced as the run
 
 The core architecture should remain independent of any specific model family.
 
+For greedy LFM3 Vulkan generation, `ternshift run --draft N` enables prompt
+lookup with up to `N` candidate tokens per verification pass. Use 1 through 4
+to enable it or 0 for ordinary greedy decoding. The verifier adjusts its draft
+length based on recent acceptance and reports accepted and proposed counts.
+
 Qwen4's Vulkan hybrid backend defaults to `--accuracy exact`, which uses F32
 router weights. With `--accuracy fast`, it uses Q8_0 router weights for decode,
 prefill, and speculative decoding. The Q8_0 tables use about a quarter of the

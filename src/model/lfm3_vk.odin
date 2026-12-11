@@ -2625,24 +2625,27 @@ lfm3_vk_dispatch_attn_split :: proc(
 	command: ^vk.Command,
 	layer: ^LFM3_Vk_Layer,
 	pos: int,
+	tokens := 1,
 ) {
+	scratch_splits := ex.acts.attn_partials.rows / (ex.cfg.head_count * tokens)
 	params := Lfm3_Vk_Attn_Split_Params{
 		visible  = u32(pos + 1),
 		kv_heads = u32(layer.n_head_kv),
-		splits   = u32(lfm3_vk_attn_split_count(ex, pos + 1)),
+		splits   = u32(min(scratch_splits, lfm3_vk_attn_split_count(ex, pos + tokens))),
 		has_gate = layer.attn_gate.rows > 0 ? 1 : 0,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
 	lfm3_vk_bind_set(command, layer.ds_attn_split)
 	vk.cmd_push_constants(command, &ex.pipes.attn_split, &params, size_of(params))
-	kv_bytes := u64(params.visible) * u64(params.kv_heads) * 128 * 2 * size_of(u16)
-	vk.cmd_dispatch(command, params.kv_heads, params.splits, read_bytes = kv_bytes)
+	visible_sum := u64(tokens * (2 * pos + tokens + 1) / 2)
+	kv_bytes := visible_sum * u64(params.kv_heads) * 128 * 2 * size_of(u16)
+	vk.cmd_dispatch(command, params.kv_heads, params.splits, u32(tokens), read_bytes = kv_bytes)
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_merge)
 	lfm3_vk_bind_set(command, layer.ds_attn_merge)
 	vk.cmd_push_constants(command, &ex.pipes.attn_merge, &params, size_of(params))
-	partial_bytes := u64(params.splits) * u64(ex.cfg.head_count) * (128 + 2) * size_of(f32)
-	vk.cmd_dispatch(command, u32(ex.cfg.head_count), 4, read_bytes = partial_bytes)
+	partial_bytes := u64(params.splits) * u64(tokens * ex.cfg.head_count) * (128 + 2) * size_of(f32)
+	vk.cmd_dispatch(command, u32(ex.cfg.head_count), 4, u32(tokens), read_bytes = partial_bytes)
 }
 
 // lfm3_vk_attn_fused_ok reports whether a forward of `tokens` rows can run QK

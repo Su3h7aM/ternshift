@@ -46,16 +46,20 @@ fn reduce_scores(partial: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let lane = wg.thread.id.x;
 	let neg_inf = std::uint_bits_to_float(0xff800000);
+	let row = wg.id.z;
+	let heads = cs.pc.kv_heads * HEADS_PER_KV;
+	let row_head = row * heads;
 	const if SplitGqa.Stage == .Partition {
 		let scratch: workgroup [array; 64]f32x4;
 		let first_head = wg.id.x * HEADS_PER_KV;
-		let per_split = (cs.pc.visible + cs.pc.splits - 1) / cs.pc.splits;
+		let visible = cs.pc.visible + row;
+		let per_split = (visible + cs.pc.splits - 1) / cs.pc.splits;
 		let first = wg.id.y * per_split;
-		let end = std::min(first + per_split, cs.pc.visible);
+		let end = std::min(first + per_split, visible);
 		let query_lo: f32x4;
 		let query_hi: f32x4;
 		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-			let query = cs.query[(first_head + head) * PAIRS_PER_HEAD + lane];
+			let query = cs.query[(row_head + first_head + head) * PAIRS_PER_HEAD + lane];
 			query_lo[head] = query.x;
 			query_hi[head] = query.y;
 		}
@@ -79,7 +83,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			peak = next_peak;
 		}
 		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-			let base = ((first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+			let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
 			cs.partials[base + lane] = f32x2 { out_lo[head], out_hi[head] };
 			thread if lane == 0 {
 				cs.partials[base + PAIRS_PER_HEAD] = f32x2 { peak[head], mass[head] };
@@ -92,7 +96,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let column = lane % MERGE_COLUMNS;
 		let pair = wg.id.y * MERGE_COLUMNS + column;
 		let merge_part = lane / MERGE_COLUMNS;
-		let first = head * cs.pc.splits * ROW_STRIDE;
+		let first = (row_head + head) * cs.pc.splits * ROW_STRIDE;
 		let peak = neg_inf;
 		let mass = 0.0;
 		let output = f32x2 { 0.0, 0.0 };
@@ -126,9 +130,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 			let scale = 1.0 / mass;
 			if cs.pc.has_gate != 0 {
-				scale /= 1.0 + std::exp(-cs.gate[head]);
+				scale /= 1.0 + std::exp(-cs.gate[row_head + head]);
 			}
-			cs.output[head * PAIRS_PER_HEAD + pair] = output * scale;
+			cs.output[(row_head + head) * PAIRS_PER_HEAD + pair] = output * scale;
 		}
 	}
 }

@@ -244,6 +244,7 @@ command_run :: proc(args: []string) {
 			"profile",
 			"profile-vk",
 			"mtp",
+			"draft",
 			"metrics",
 			"metrics-json",
 			"metrics-window",
@@ -286,6 +287,13 @@ command_run :: proc(args: []string) {
 		seed           = option_u64(&options, "seed", 1),
 	}
 	mtp_drafts := option_mtp_drafts(&options)
+	drafts, draft_failure := parse_draft_count(&options, "draft", model.LFM3_VK_SPEC_MAX_M - 1)
+	if draft_failure != "" {
+		fail(draft_failure)
+	}
+	if drafts > 0 && (mtp_drafts > 0 || !greedy_decode_params(params) || device == .Cpu) {
+		fail("--draft requires greedy LFM3 Vulkan decoding and cannot be combined with --mtp")
+	}
 	if mtp_drafts > 0 && (!greedy_decode_params(params) || device == .Cpu) {
 		fail("--mtp requires greedy sampling on the Qwen4 Vulkan backend")
 	}
@@ -353,6 +361,19 @@ command_run :: proc(args: []string) {
 		cache_at_capture = metrics_page_cache(session.file)
 	}
 	metrics_attach(&capture, session, metrics)
+	prompt_lookup: model.LFM3_Vk_Spec_State
+	defer model.lfm3_vk_spec_destroy(&prompt_lookup)
+	draft_stats: model.Spec_Stats
+	draft_engine: ^Lfm3_Vk_Engine
+	if drafts > 0 {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			fail("--draft requires the LFM3 Vulkan backend")
+		}
+		window := max(model.NGRAM_MIN_WINDOW, len(prompt_ids) + max_tokens)
+		vk_check(model.lfm3_vk_spec_init(&prompt_lookup, &engine.exec, window, drafts), "initialize prompt lookup")
+		draft_engine = engine
+	}
 	spec: model.Qwen4_Vk_Spec_State
 	mtp_weights: model.Qwen4_Mtp_Weights
 	defer model.qwen4_mtp_weights_destroy(&mtp_weights)
@@ -394,7 +415,7 @@ command_run :: proc(args: []string) {
 	// tokens from a chained LFM3 submission or a verified Qwen4 round.
 	device_greedy := greedy_on_device(session, params)
 	chain: Greedy_Chain
-	if device_greedy && !profile {
+	if device_greedy && !profile && !prompt_lookup.ready {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
@@ -431,7 +452,7 @@ command_run :: proc(args: []string) {
 		if position >= session.ctx || generated >= max_tokens {
 			break
 		}
-		if spec.ready || chain.ready {
+		if spec.ready || chain.ready || prompt_lookup.ready {
 			if queue_head >= queue_len {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
 				if spec.ready {
@@ -441,6 +462,17 @@ command_run :: proc(args: []string) {
 						}
 					}
 					queue_len = greedy_mtp_round(&spec, session, spec_engine, next, position, queue[:limit], stop_tokens[:])
+				} else if prompt_lookup.ready {
+					if generated == 1 {
+						vk_check(model.lfm3_vk_spec_begin(&draft_engine.exec, &prompt_lookup, prompt_ids, next), "start prompt lookup")
+					}
+					step := metrics_step_begin(session, .Decode)
+					written, _, err := model.lfm3_vk_spec_round(
+						&draft_engine.exec, &prompt_lookup, next, position, queue[:limit], stop_tokens[:], &draft_stats,
+					)
+					vk_check(err, "verify prompt lookup")
+					metrics_step_end(session, .Decode, step, position, written)
+					queue_len = written
 				} else {
 					queue_len = greedy_chain_run(&chain, session, next, position, queue[:min(chain.steps, limit)])
 				}
@@ -475,6 +507,10 @@ command_run :: proc(args: []string) {
 			f64(model.qwen4_vk_spec_vram_delta_bytes(&spec))/(1<<20),
 		)
 	}
+	if prompt_lookup.ready {
+		fmt.eprintfln("Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",
+			draft_stats.accepted, draft_stats.drafted, 100 * draft_stats.acceptance_rate, draft_stats.steps, draft_stats.avg_tokens_per_step)
+	}
 	metrics_finish(session, "run", len(prompt_ids), cache_before, cache_at_capture)
 	report_stats(
 		fmt.tprintf("run [%s]", session_device_name(session)),
@@ -490,16 +526,21 @@ command_run :: proc(args: []string) {
 // Absent or 0 disables MTP; 1..=QWEN4_VK_SPEC_MAX_DRAFT_MTP enables it.
 @(private)
 parse_mtp_option :: proc(options: ^Options) -> (drafts: int, failure: string) {
-	value, found := options.named["mtp"]
+	return parse_draft_count(options, "mtp", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
+}
+
+@(private)
+parse_draft_count :: proc(options: ^Options, name: string, maximum: int) -> (drafts: int, failure: string) {
+	value, found := options.named[name]
 	if !found {
 		return 0, ""
 	}
 	parsed, ok := strconv.parse_int(value)
 	if !ok {
-		return 0, fmt.tprintf("option --mtp needs an integer, got %q", value)
+		return 0, fmt.tprintf("option --%s needs an integer, got %q", name, value)
 	}
-	if parsed < 0 || parsed > model.QWEN4_VK_SPEC_MAX_DRAFT_MTP {
-		return 0, fmt.tprintf("option --mtp must be between 0 and %d, got %d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP, parsed)
+	if parsed < 0 || parsed > maximum {
+		return 0, fmt.tprintf("option --%s must be between 0 and %d, got %d", name, maximum, parsed)
 	}
 	return parsed, ""
 }

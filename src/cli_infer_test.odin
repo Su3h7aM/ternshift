@@ -6,6 +6,21 @@ import "core:testing"
 import model "./model"
 
 @(test)
+prompt_lookup_option_limits_draft_count :: proc(t: ^testing.T) {
+	maximum := model.LFM3_VK_SPEC_MAX_M - 1
+	valid := options_parse([]string{"model.gguf", "--draft=4"}, []string{"draft"})
+	defer options_destroy(&valid)
+	drafts, failure := parse_draft_count(&valid, "draft", maximum)
+	testing.expect_value(t, drafts, maximum)
+	testing.expect_value(t, failure, "")
+
+	invalid := options_parse([]string{"model.gguf", "--draft=5"}, []string{"draft"})
+	defer options_destroy(&invalid)
+	_, failure = parse_draft_count(&invalid, "draft", maximum)
+	testing.expect(t, failure != "")
+}
+
+@(test)
 mtp_option_parses_draft_count :: proc(t: ^testing.T) {
 	max_str := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
 	cases := [?]struct {
