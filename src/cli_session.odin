@@ -737,8 +737,8 @@ session_prefill_chunk :: proc(session: ^Session) -> int {
 	// The Qwen4 Vulkan executor sizes its own chunks; a larger batch lets each
 	// routed expert see more rows per grouped GEMM.
 	if session != nil {
-		if _, ok := session.engine.(^Qwen4_Vk_Engine); ok {
-			return model.QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+		if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
+			return model.qwen4_vk_hybrid_prefill_chunk(&engine.exec)
 		}
 	}
 	return PREFILL_CHUNK

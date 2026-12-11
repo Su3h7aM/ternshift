@@ -60,15 +60,31 @@ import vk "../vk"
 // `QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES`, keeping the default auto budget
 // under 4,750 MiB accounted.
 
-// QWEN4_VK_HYBRID_BATCH_MAX_TOKENS is the largest prefill chunk. Larger chunks
-// give each routed expert more rows per grouped GEMM and stream each missed
-// expert once for more tokens, at the cost of token-major scratch that grows
-// linearly (see the reserve below). Build with
-// `-define:TERNSHIFT_QWEN4_PREFILL_CHUNK=1024` (a power of two, 512..2048) to
-// measure the trade-off.
-QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: #config(TERNSHIFT_QWEN4_PREFILL_CHUNK, 512)
-#assert(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS >= 512 && QWEN4_VK_HYBRID_BATCH_MAX_TOKENS <= 2048)
-#assert(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS & (QWEN4_VK_HYBRID_BATCH_MAX_TOKENS-1) == 0)
+// QWEN4_VK_HYBRID_BATCH_MAX_TOKENS bounds every prefill chunk; the executor
+// sizes its scratch for `qwen4_vk_hybrid_batch_chunk_tokens`, chosen by the
+// resource profile. A larger chunk gives each routed expert more rows per
+// grouped GEMM and streams each missed expert once for more tokens, at the
+// cost of token-major scratch that grows linearly and comes out of the expert
+// slabs. Measured on the RX 580 with GSQ-RCO at 2K: 512 → 2048 rows took
+// prefill from 135.7 to 210 tok/s for 1.8% decode (hit rate 95.9 → 94.7%).
+QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 2048
+
+// Balanced prefill never runs more than 128 rows per chunk, so it keeps the
+// small scratch and leaves the VRAM to expert slabs.
+QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS :: 512
+
+// qwen4_vk_hybrid_batch_chunk_tokens is the prefill chunk the executor
+// allocates for: the full chunk under Performance, the small one under
+// Balanced.
+qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool) -> int {
+	return QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS if low_priority else QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+}
+
+// qwen4_vk_hybrid_prefill_chunk is the largest batch a caller should hand to
+// `qwen4_vk_hybrid_forward_batch` on this executor.
+qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
+	return qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
+}
 QWEN4_BALANCED_PREFILL_ROWS :: 128
 QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 
@@ -136,7 +152,14 @@ QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS :: 32
 // scratch, the QSA pack/attention rows ride the recurrent-only GDN buffers
 // (a layer is never both kinds), and the MoE gate/up/swizzle rows ride each
 // other in submission order.
-QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES :: (u64(192) << 20) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
+QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 :: u64(192) << 20
+
+// qwen4_vk_hybrid_batch_reserve_bytes scales the 512-token reserve to a
+// chunk of `tokens`; the token-major buffers grow linearly with it.
+@(private)
+qwen4_vk_hybrid_batch_reserve_bytes :: proc(tokens: int) -> u64 {
+	return QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 * u64(tokens) / 512
+}
 
 @(private)
 Qwen4_Vk_Hybrid_Batch_Gemm_Params12 :: struct #packed {
@@ -841,7 +864,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	state: ^Qwen4_State,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
-	max_tok :: QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+	max_tok := qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
 	batch.max_tokens = max_tok
 	width := cfg.embedding_length
 	streams := cfg.hc_count
@@ -2822,7 +2845,7 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	}
 	for index in 0 ..< active {
 		count := routes.bucket_offsets[index+1]-routes.bucket_offsets[index]
-		if count > QWEN4_VK_HYBRID_BATCH_MAX_TOKENS {
+		if int(count) > batch.max_tokens {
 			return 0, 0, .Unsupported_Weights
 		}
 	}
@@ -4631,7 +4654,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if work_scratch == nil {
 		work_scratch = &executor.batch.scratch
 	}
-	chunk_tokens := min(max_chunk_tokens, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
+	chunk_tokens := min(max_chunk_tokens, executor.batch.max_tokens)
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}

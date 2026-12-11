@@ -135,7 +135,7 @@ test_qwen4_vk_hybrid_batch_rejects_oversized_expert_bucket :: proc(t: ^testing.T
 	}
 	defer residency_manager_destroy(&executor.residency)
 	residency_place_expert(&executor.residency, 0, 0, 0)
-	batch: Qwen4_Vk_Hybrid_Batch
+	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = TOKENS}
 	if !testing.expect(t, qwen4_batch_routes_init(&batch.routes, TOKENS, weights.cfg.expert_count, TOP_K)) {
 		return
 	}

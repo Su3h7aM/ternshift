@@ -57,6 +57,15 @@ fn stage_pair(tile_w: &workgroup [array; 2176]f32x2, slot: u32, scale: f32, p: q
 	tile_w[slot + 3] = p.v1.zw * scale;
 }
 
+// iq2_grid_word expands four 4-bit IQ2 grid codes into their four bytes.
+fn iq2_grid_word(codes: u32) -> u32 {
+	let b0 = (iq_tables::IQ2_GRID_BYTES >> (8 * (codes & 0xf))) & 0xff;
+	let b1 = (iq_tables::IQ2_GRID_BYTES >> (8 * ((codes >> 4) & 0xf))) & 0xff;
+	let b2 = (iq_tables::IQ2_GRID_BYTES >> (8 * ((codes >> 8) & 0xf))) & 0xff;
+	let b3 = (iq_tables::IQ2_GRID_BYTES >> (8 * ((codes >> 12) & 0xf))) & 0xff;
+	return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
 // Raw words of one 32-weight group, loaded one K slice ahead of staging.
 struct Raw {
 	a: u32x4,
@@ -236,9 +245,9 @@ fn stage_raw(
 		let db1 = d * (0.5 + ((sc >> 4) as f32)) * 0.25;
 		for let l: u32 = 0; l < 4; l += 1 {
 			let ql = (qs4 >> (8 * l)) & 0xff;
-			let gi = (ql | ((qh << (8 - 2 * l)) & 0x300)) * 2;
+			let packed = iq_grid[ql | ((qh << (8 - 2 * l)) & 0x300)];
 			let signs = (sg4 >> (8 * l)) & 0xff;
-			stage_pair(tile_w, slot + l * 4, l < 2 ? db0 : db1, quant_iq::unpack_signed8(iq_grid[gi], iq_grid[gi + 1], signs));
+			stage_pair(tile_w, slot + l * 4, l < 2 ? db0 : db1, quant_iq::unpack_signed8(iq2_grid_word(packed), iq2_grid_word(packed >> 16), signs));
 		}
 	} else const if FMT == .IQ1_S {
 		let d = std::unpack_half2x16(raw.a.x).x;
@@ -334,7 +343,7 @@ fn run_gemm_iq(
 			} else const if FMT == .IQ2_XS {
 				iq_grid[i] = iq_tables::IQ2_XS_GRID[i];
 			} else const if FMT == .IQ2_S {
-				iq_grid[i] = iq_tables::IQ2_S_GRID[i];
+				iq_grid[i] = iq_tables::IQ2_S_GRID_PACKED[i];
 			} else {
 				iq_grid[i] = iq_tables::IQ1_GRID[i];
 			}
@@ -528,7 +537,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		let g: workgroup [array; 1024]u32;
 		run_gemm_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ2_XS, 74);
 	} else const if IqGemmSpec.Format == .IQ2_S {
-		let g: workgroup [array; 2048]u32;
+		let g: workgroup [array; 1024]u32;
 		run_gemm_iq(cs.pc, &cs.weights, &cs.activations, &cs.output_data, &g, .IQ2_S, 82);
 	} else const if IqGemmSpec.Format == .IQ1_S {
 		let g: workgroup [array; 1024]u32;

@@ -26,7 +26,10 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
 	testing.expect_value(t, budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, &budgets) < 512)
+	// Attention and indexer work per row grow with position, so a full
+	// 2048-row Performance chunk shrinks near 64K.
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 0, false, &budgets), 2048)
+	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 65536-2048, false, &budgets) < 2048)
 	ctx.low_priority = true
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 128)
 	testing.expect_value(t, budgets[0].work, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
@@ -82,4 +85,21 @@ test_qwen4_prefill_restart_reseeds_budgets :: proc(t: ^testing.T) {
 	qwen4_vk_hybrid_prefill_rows(&executor.ctx, &weights.cfg, 16, 0, true, &batch.prefill_budgets)
 	testing.expect_value(t, batch.prefill_budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 	testing.expect_value(t, batch.prefill_budgets[1].work, vk.PERFORMANCE_PREFILL_WORK)
+}
+
+// Performance allocates the full prefill chunk; Balanced keeps the small one
+// and the smaller reserve, so it does not give up expert slabs for rows it
+// never runs.
+@(test)
+test_qwen4_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(false), QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(true), QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS)
+	testing.expect(t, QWEN4_BALANCED_PREFILL_ROWS <= QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_reserve_bytes(QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS), QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_reserve_bytes(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS), 4*QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512)
+	performance: Qwen4_Vk_Hybrid_Executor
+	balanced: Qwen4_Vk_Hybrid_Executor
+	balanced.ctx.low_priority = true
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_chunk(&performance), 2048)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_chunk(&balanced), 512)
 }
