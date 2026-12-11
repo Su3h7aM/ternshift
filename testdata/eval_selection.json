@@ -1,0 +1,25 @@
+{
+  "seed": "ternshift-task-eval-v1",
+  "enem": {
+    "2022/languages": ["enem/2022/questao_23", "enem/2022/questao_45", "enem/2022/questao_15", "enem/2022/questao_24"],
+    "2022/humanities": ["enem/2022/questao_76", "enem/2022/questao_47", "enem/2022/questao_50", "enem/2022/questao_48"],
+    "2022/natural-sciences": ["enem/2022/questao_107", "enem/2022/questao_124", "enem/2022/questao_96", "enem/2022/questao_104"],
+    "2022/mathematics": ["enem/2022/questao_164", "enem/2022/questao_140", "enem/2022/questao_154", "enem/2022/questao_163"],
+    "2023/languages": ["enem/2023/questao_28", "enem/2023/questao_38", "enem/2023/questao_26", "enem/2023/questao_45"],
+    "2023/humanities": ["enem/2023/questao_88", "enem/2023/questao_46", "enem/2023/questao_80", "enem/2023/questao_47"],
+    "2023/natural-sciences": ["enem/2023/questao_122", "enem/2023/questao_99", "enem/2023/questao_131", "enem/2023/questao_108"],
+    "2023/mathematics": ["enem/2023/questao_146", "enem/2023/questao_145", "enem/2023/questao_155", "enem/2023/questao_178"],
+    "2024/languages": ["enem/2024/questao_34", "enem/2024/questao_20", "enem/2024/questao_44", "enem/2024/questao_31"],
+    "2024/humanities": ["enem/2024/questao_58", "enem/2024/questao_79", "enem/2024/questao_80", "enem/2024/questao_84"],
+    "2024/natural-sciences": ["enem/2024/questao_121", "enem/2024/questao_94", "enem/2024/questao_92", "enem/2024/questao_103"],
+    "2024/mathematics": ["enem/2024/questao_138", "enem/2024/questao_143", "enem/2024/questao_159", "enem/2024/questao_177"]
+  },
+  "poscomp": {
+    "2022/mathematics": ["POSCOMP_2022_3", "POSCOMP_2022_17", "POSCOMP_2022_11", "POSCOMP_2022_14", "POSCOMP_2022_15"],
+    "2022/computer_fundamentals": ["POSCOMP_2022_33", "POSCOMP_2022_48", "POSCOMP_2022_42", "POSCOMP_2022_28", "POSCOMP_2022_47", "POSCOMP_2022_35"],
+    "2022/computer_technology": ["POSCOMP_2022_58", "POSCOMP_2022_61", "POSCOMP_2022_52", "POSCOMP_2022_57", "POSCOMP_2022_51"],
+    "2023/mathematics": ["POSCOMP_2023_20", "POSCOMP_2023_19", "POSCOMP_2023_5", "POSCOMP_2023_4", "POSCOMP_2023_8"],
+    "2023/computer_fundamentals": ["POSCOMP_2023_41", "POSCOMP_2023_24", "POSCOMP_2023_36", "POSCOMP_2023_40", "POSCOMP_2023_39", "POSCOMP_2023_29"],
+    "2023/computer_technology": ["POSCOMP_2023_60", "POSCOMP_2023_54", "POSCOMP_2023_69", "POSCOMP_2023_65", "POSCOMP_2023_66"]
+  }
+}

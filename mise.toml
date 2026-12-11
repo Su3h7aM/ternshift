@@ -82,6 +82,10 @@ odin build src -out:build/ternshift -o:speed -microarch:native -no-bounds-check 
   "-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=$dirty" \
   "-define:TERNSHIFT_BUILD_FLAGS=-o:speed -microarch:native -no-bounds-check"'''
 
+[tasks.eval]
+description = "Run fixed task evaluations (args: model.gguf [--quick] [--reference result.json])"
+run = '''exec "${TERNSHIFT_EVAL_PYTHON:-python3}" -B tools/task_eval.py "$@"'''
+
 [tasks.baselines]
 description = "Regenerate the llama.cpp reference fixtures the quality tests read (args: all|lfm3|qwen)"
 run = '''set -eu

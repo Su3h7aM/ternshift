@@ -1,0 +1,206 @@
+package main
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:time"
+import gguf "./gguf"
+import model "./model"
+import tokenizer "./tokenizer"
+
+@(private)
+Batch_Request :: struct {
+	id:          string,
+	prompt:      string,
+	choices:     []string,
+	max_tokens:  int,
+}
+
+@(private)
+Batch_Result :: struct {
+	id:                string,
+	prompt_tokens:     int,
+	generated_tokens:  int,
+	text:              string,
+	logprobs:          []f64,
+	seconds:           f64,
+}
+
+command_infer_batch :: proc(args: []string) {
+	options := options_parse(args, []string{"file", "ctx", "threads", "device", "profile", NGRAM_OPTION})
+	defer options_destroy(&options)
+	path := model_path(&options)
+	request_path := option_string(&options, "file", "")
+	requested_ctx := option_int(&options, "ctx", DEFAULT_CTX)
+	if request_path == "" || requested_ctx <= 0 {
+		fail("infer-batch needs --file and a positive --ctx")
+	}
+	input, read_err := os.read_entire_file(request_path, context.allocator)
+	if read_err != nil {
+		fail(fmt.tprintf("cannot read %s: %v", request_path, read_err))
+	}
+	defer delete(input)
+	remaining := string(input)
+	if strings.trim_space(remaining) == "" {
+		fail("infer-batch needs at least one request")
+	}
+
+	started := time.tick_now()
+	cache_before: Maybe(u64)
+	session, opened := open_session(
+		path, requested_ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
+		cache_before_load = &cache_before, ngram_path = option_string(&options, NGRAM_OPTION, ""),
+	)
+	if !opened {
+		os.exit(1)
+	}
+	defer destroy_session(session)
+	architecture, _ := gguf.get_string(session.file, "general.architecture")
+	name, _ := gguf.get_string(session.file, "general.name")
+	im_end, has_im_end := session.tokenizer.special_ids[CHAT_IM_END]
+	if !has_im_end {
+		im_end = -1
+	}
+	write_batch_json(struct {
+		model_name:        string,
+		architecture:     string,
+		ctx:              int,
+		device:           string,
+		profile:          string,
+		threads:          int,
+		build_commit:     string,
+		build_flags:      string,
+		build_dirty:      bool,
+		page_cache_bytes: Maybe(u64),
+		load_seconds:     f64,
+	}{
+		name, architecture, session.ctx, session_device_name(session), session_profile_name(session),
+		session.cpu_threads, BUILD_COMMIT, BUILD_FLAGS, BUILD_GIT_DIRTY, cache_before, seconds_since(started),
+	})
+	free_all(context.temp_allocator)
+
+	first := true
+	for line in strings.split_lines_iterator(&remaining) {
+		if strings.trim_space(line) == "" {
+			continue
+		}
+		request: Batch_Request
+		if err := json.unmarshal(transmute([]u8)line, &request, allocator = context.temp_allocator); err != nil {
+			fail(fmt.tprintf("invalid infer-batch request: %v", err))
+		}
+		scoring := len(request.choices) > 0
+		if request.id == "" || request.prompt == "" ||
+		   (scoring && (len(request.choices) < 2 || request.max_tokens != 0)) ||
+		   (!scoring && request.max_tokens <= 0) {
+			fail("each request needs an id, a prompt and either at least two choices or positive max_tokens")
+		}
+		if !first {
+			session_reset(session)
+		}
+		first = false
+		run_batch_request(session, request, im_end)
+		free_all(context.temp_allocator)
+	}
+}
+
+@(private)
+run_batch_request :: proc(session: ^Session, request: Batch_Request, im_end: i32) {
+	started := time.tick_now()
+	ids, encode_err := tokenizer.encode(&session.tokenizer, request.prompt, true, context.temp_allocator)
+	if encode_err != .None || len(ids) == 0 {
+		fail(fmt.tprintf("%s: cannot tokenize prompt", request.id))
+	}
+	if len(ids) > session.ctx || request.max_tokens > session.ctx - len(ids) {
+		fail(fmt.tprintf("%s: %d prompt tokens plus %d generated tokens exceed context %d",
+			request.id, len(ids), request.max_tokens, session.ctx))
+	}
+
+	result := Batch_Result{id = request.id, prompt_tokens = len(ids)}
+	if len(request.choices) > 0 {
+		targets := make([]i32, len(request.choices), context.temp_allocator)
+		for choice, index in request.choices {
+			full, err := tokenizer.encode(
+				&session.tokenizer, fmt.tprintf("%s%s", request.prompt, choice), true, context.temp_allocator,
+			)
+			target, ok := batch_choice_token(ids, full)
+			if err != .None || !ok {
+				fail(fmt.tprintf("%s: choice %q must append one token without changing the prefix", request.id, choice))
+			}
+			for previous in targets[:index] {
+				if target == previous {
+					fail(fmt.tprintf("%s: choices must tokenize to distinct tokens", request.id))
+				}
+			}
+			targets[index] = target
+		}
+		result.logprobs = make([]f64, len(targets), context.temp_allocator)
+		logits := prefill_tokens(session, ids, 0)
+		if !batch_choice_logprobs(logits, targets, result.logprobs) {
+			fail(fmt.tprintf("%s: cannot score choices from invalid logits", request.id))
+		}
+	} else {
+		generated := make([dynamic]i32, 0, request.max_tokens, context.temp_allocator)
+		logits := prefill_tokens(session, ids, 0)
+		next := argmax_token(logits)
+		for step in 0 ..< request.max_tokens {
+			if next < 0 || int(next) >= session_vocab_size(session) {
+				fail(fmt.tprintf("%s: invalid greedy token at step %d", request.id, step))
+			}
+			result.generated_tokens += 1
+			if next == im_end || next == session.tokenizer.config.eos_id {
+				break
+			}
+			append(&generated, next)
+			if step + 1 < request.max_tokens {
+				next = session_greedy_token(session, next, len(ids) + step)
+			}
+		}
+		text, err := tokenizer.decode(&session.tokenizer, generated[:], context.temp_allocator)
+		if err != .None {
+			fail(fmt.tprintf("%s: cannot decode generated tokens", request.id))
+		}
+		result.text = text
+	}
+	result.seconds = seconds_since(started)
+	write_batch_json(result)
+}
+
+@(private)
+batch_choice_token :: proc(prompt, joint: []i32) -> (i32, bool) {
+	if len(joint) != len(prompt) + 1 || !slice.equal(prompt, joint[:len(prompt)]) {
+		return 0, false
+	}
+	return joint[len(prompt)], true
+}
+
+@(private)
+batch_choice_logprobs :: proc(logits: []f32, targets: []i32, logprobs: []f64) -> bool {
+	anchor := targets[0]
+	loss := model.cross_entropy_loss(logits, anchor)
+	if math.is_nan(loss) || math.is_inf(loss) {
+		return false
+	}
+	for target, index in targets {
+		if target < 0 || int(target) >= len(logits) {
+			return false
+		}
+		value := f64(logits[target]) - f64(logits[anchor]) - loss
+		if math.is_nan(value) || math.is_inf(value) {
+			return false
+		}
+		logprobs[index] = value
+	}
+	return true
+}
+
+@(private)
+write_batch_json :: proc(value: any) {
+	payload, err := json.marshal(value, allocator = context.temp_allocator)
+	if err != nil {
+		fail(fmt.tprintf("cannot encode infer-batch result: %v", err))
+	}
+	fmt.println(string(payload))
+}

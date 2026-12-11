@@ -56,6 +56,8 @@ main :: proc() {
 		command_tokenize(rest)
 	case "run":
 		command_run(rest)
+	case "infer-batch":
+		command_infer_batch(rest)
 	case "dump-logits":
 		command_dump_logits(rest)
 	case "perplexity":
@@ -92,6 +94,10 @@ usage:
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
+  ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
+      [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
+      [--accuracy exact|fast]
+      Score single-token continuations or generate greedily for each JSONL request.
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile balanced]
@@ -186,7 +192,7 @@ GLOBAL_OPTIONS :: []string{ACCURACY_OPTION}
 @(private)
 command_accepts_accuracy :: proc(command: string) -> bool {
 	switch command {
-	case "run", "dump-logits", "perplexity", "bench":
+	case "run", "infer-batch", "dump-logits", "perplexity", "bench":
 		return true
 	}
 	return false
