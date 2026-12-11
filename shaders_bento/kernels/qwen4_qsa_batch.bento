@@ -27,6 +27,12 @@ struct Params {
 	freq_base:   f32,
 	eps:         f32,
 	scale:       f32,
+	// Token slice of this dispatch: rows [token_base, token_base + slice_rows)
+	// of the `token_count` batch rows. `slice_rows == 0` means the rest of the
+	// batch. The host slices the position-dependent ops so no submission
+	// grows with context length.
+	token_base:  u32,
+	slice_rows:  u32,
 }
 
 struct Bindings {
@@ -374,7 +380,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let cached_idx_q: workgroup [array; QSA_OP2_QUERY_FLOATS]f32;
 
 	let lane = wg.thread.id.x;
-	let token = wg.id.y;
+	let token = cs.pc.token_base + wg.id.y;
 	workgroup if token >= cs.pc.token_count {
 		return;
 	}
@@ -513,12 +519,14 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	workgroup if op == 2 {
-		let tokens_per_wg = (cs.pc.token_count + wg.count.y - 1) / wg.count.y;
-		let t_start = wg.id.y * tokens_per_wg;
-		workgroup if t_start >= cs.pc.token_count {
+		let slice_end = cs.pc.slice_rows == 0 ? cs.pc.token_count : std::min(cs.pc.token_count, cs.pc.token_base + cs.pc.slice_rows);
+		let slice_tokens = slice_end - cs.pc.token_base;
+		let tokens_per_wg = (slice_tokens + wg.count.y - 1) / wg.count.y;
+		let t_start = cs.pc.token_base + wg.id.y * tokens_per_wg;
+		workgroup if t_start >= slice_end {
 			return;
 		}
-		let t_end = std::min(cs.pc.token_count, t_start + tokens_per_wg);
+		let t_end = std::min(slice_end, t_start + tokens_per_wg);
 		let tile_tokens = t_end - t_start;
 		let pools_per_wg = (pool_count_total + wg.count.x - 1) / wg.count.x;
 		let first_pool = wg.id.x * pools_per_wg;

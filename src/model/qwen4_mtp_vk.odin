@@ -406,6 +406,9 @@ Qwen4_Mtp_Vk_QSA_Params :: struct #packed {
 	freq_base:   f32,
 	eps:         f32,
 	scale:       f32,
+	// Token slice; zero means the whole batch (see qwen4_qsa_batch.bento).
+	token_base:  u32,
+	slice_rows:  u32,
 }
 
 @(private)
@@ -437,7 +440,7 @@ Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
 
 #assert(size_of(Qwen4_Mtp_Vk_Gemv_Params) == 16)
 #assert(size_of(Qwen4_Mtp_Vk_HC_Params) == 20)
-#assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 68)
+#assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 76)
 #assert(size_of(Qwen4_Mtp_Vk_Combine_Params) == 12)
 #assert(size_of(Qwen4_Mtp_Vk_Shortlist_Params) == 8)
 #assert(size_of(Qwen4_Mtp_Vk_Argmax_Params) == 16)

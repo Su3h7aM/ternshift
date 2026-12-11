@@ -26,10 +26,11 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
 	testing.expect_value(t, budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
-	// Attention and indexer work per row grow with position, so a full
-	// 2048-row Performance chunk shrinks near 64K.
+	// QSA selection and attention are sliced along tokens, so a full
+	// 2048-row Performance chunk stays full near 64K; the position-dependent
+	// cost goes into the slice size instead.
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 0, false, &budgets), 2048)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 65536-2048, false, &budgets) < 2048)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 65536-2048, false, &budgets), 2048)
 	ctx.low_priority = true
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 128)
 	testing.expect_value(t, budgets[0].work, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
@@ -102,4 +103,32 @@ test_qwen4_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
 	balanced.ctx.low_priority = true
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_chunk(&performance), 2048)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_chunk(&balanced), 512)
+}
+
+// QSA slices shrink as the attended positions and index pools grow, never
+// fall below one row, and the slice budget reacts to measured submissions.
+@(test)
+test_qwen4_qsa_slices_follow_position :: proc(t: ^testing.T) {
+	work := QWEN4_QSA_SLICE_WORK_PERFORMANCE
+	short := qwen4_vk_hybrid_qsa_slice_rows(work, 0, 2048, 4)
+	mid := qwen4_vk_hybrid_qsa_slice_rows(work, 2048, 2048, 4)
+	long := qwen4_vk_hybrid_qsa_slice_rows(work, 32768-2048, 2048, 4)
+	testing.expectf(t, short > mid && mid > long && long >= 1, "slice rows %d, %d, %d", short, mid, long)
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_slice_rows(work, 0, 4, 4), 4)
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_slice_rows(1, 1 << 20, 2048, 4), 1)
+	// The cost grows with position, so a slice at 32K costs no more than the
+	// budget allows.
+	testing.expect(t, u64(long)*qwen4_vk_hybrid_qsa_row_cost(32768, 4) <= work)
+
+	policy := vk.submit_policy(false)
+	batch := Qwen4_Vk_Hybrid_Batch{qsa_slice_work = work}
+	qwen4_vk_hybrid_qsa_slice_observe(&batch, policy, work, 97_000_000)
+	testing.expect(t, batch.qsa_slice_work < work/2)
+	shrunk := batch.qsa_slice_work
+	qwen4_vk_hybrid_qsa_slice_observe(&batch, policy, work, 30_000_000)
+	testing.expect_value(t, batch.qsa_slice_work, shrunk)
+	for _ in 0 ..< 32 {
+		qwen4_vk_hybrid_qsa_slice_observe(&batch, policy, work, 10_000_000)
+	}
+	testing.expect_value(t, batch.qsa_slice_work, 4*work)
 }

@@ -94,6 +94,58 @@ QWEN4_BALANCED_PREFILL_SCORE_ROWS :: 16
 @(private)
 QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: (u64(1) << 34) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
 
+// Initial row-cost budgets of one sliced QSA prefill submission. The cost of a
+// row at `visible` positions is its attended positions plus twice its index
+// pools (scoring and selection, see `qwen4_vk_hybrid_qsa_row_cost`). On the
+// RX 580 one unit is about 16 ns, so these start near 24 ms (Performance) and
+// 8 ms (Balanced); measured submission times then scale them per prompt.
+@(private)
+QWEN4_QSA_SLICE_WORK_PERFORMANCE :: u64(1_500_000)
+@(private)
+QWEN4_QSA_SLICE_WORK_BALANCED :: u64(500_000)
+
+// qwen4_vk_hybrid_qsa_sliced reports whether chunk sizing may leave QSA
+// selection and attention to token slicing: Performance prefill without score
+// rows. Balanced keeps pricing them into its small chunks too.
+@(private)
+qwen4_vk_hybrid_qsa_sliced :: proc(low_priority, score_rows: bool) -> bool {
+	return !low_priority && !score_rows
+}
+
+// qwen4_vk_hybrid_qsa_row_cost is the relative QSA prefill cost of one row
+// that sees `visible` positions.
+@(private)
+qwen4_vk_hybrid_qsa_row_cost :: proc(visible, kpool: int) -> u64 {
+	attended := min(visible, cpu.QWEN4_QSA_TOP_K + kpool)
+	pools := visible > cpu.QWEN4_QSA_TOP_K ? visible / max(kpool, 1) : 0
+	return u64(max(attended + 2*pools, 1))
+}
+
+// qwen4_vk_hybrid_qsa_slice_rows splits the position-dependent QSA ops of a
+// chunk into token slices whose cost fits `work`, priced at the chunk's last
+// (most expensive) row. It returns at least one row.
+@(private)
+qwen4_vk_hybrid_qsa_slice_rows :: proc(work: u64, pos, tokens, kpool: int) -> int {
+	cost := qwen4_vk_hybrid_qsa_row_cost(pos+tokens, kpool)
+	return clamp(int(work/cost), 1, max(tokens, 1))
+}
+
+// qwen4_vk_hybrid_qsa_slice_observe scales the QSA slice budget by the
+// chunk's longest submission: down when it passed the policy target, up by a
+// quarter (to four times the seed) when it used under half of it.
+@(private)
+qwen4_vk_hybrid_qsa_slice_observe :: proc(batch: ^Qwen4_Vk_Hybrid_Batch, policy: vk.Submit_Policy, seed, max_gpu_ns: u64) {
+	if max_gpu_ns == 0 || batch.qsa_slice_work == 0 {
+		return
+	}
+	target := policy.target_ns * 9 / 10
+	if max_gpu_ns > target {
+		batch.qsa_slice_work = max(u64(1), batch.qsa_slice_work * target / max_gpu_ns * 9 / 10)
+	} else if max_gpu_ns < target / 2 {
+		batch.qsa_slice_work = min(batch.qsa_slice_work + batch.qsa_slice_work/4, 4*seed)
+	}
+}
+
 // QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS bounds the mapped logits buffer below
 // common Vulkan storage-buffer range limits while retaining token-parallel
 // prefill for all-position scoring.
@@ -302,6 +354,9 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	prefill_timing: vk.Submission_Sample,
 	split_timing: vk.Submission_Sample,
 	prefill_budgets: [2]vk.Submit_Budget,
+	// Row-cost budget of one sliced QSA submission (see
+	// `qwen4_vk_hybrid_qsa_slice_rows`); zero until the first prefill.
+	qsa_slice_work:  u64,
 	// Token-major activation graph.
 	res_b:          vk.Buffer,
 	normed_down_b:  vk.Buffer,
@@ -2591,45 +2646,51 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	sparse_needed := seq_len > cpu.QWEN4_QSA_TOP_K
 	max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool))
 	use_split_attn := tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && !QWEN4_VK_F32_KV && key_length == 256 && max_splits > 1
-	for operation in 0 ..< 4 {
+	for operation in 0 ..< 2 {
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation), idx_dim)
-		groups_x: u32
-		groups_y := u32(tokens)
-		switch operation {
-		case 0:
-			groups_x = u32(append_groups)
-		case 1:
-			groups_x = u32(idx_heads+new_pools)
-		case 2:
-			if !sparse_needed || pool_total == 0 {
-				continue
-			}
-			groups_x, groups_y = qwen4_vk_hybrid_batch_qsa_op2_grid(
-				&executor.ctx.caps, pool_total, tokens, idx_heads, idx_dim,
-			)
-		case 3:
-			if !sparse_needed {
-				continue
-			}
-			groups_x = 1
-		}
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
+		groups_x := u32(append_groups) if operation == 0 else u32(idx_heads+new_pools)
+		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, u32(tokens))
 		vk.cmd_barrier_compute(command)
 	}
 	use_gqa4 := !QWEN4_VK_F32_KV && key_length == 256 && cfg.head_count_kv > 0 && cfg.head_count % (4*cfg.head_count_kv) == 0
 	attn_groups_x := u32(cfg.head_count/4) if use_gqa4 else u32(cfg.head_count)
+	// Selection and attention grow with position. Slice them along tokens,
+	// one submission per slice, so no submission grows with context length.
+	slice_rows := tokens
+	if split_dense && !use_split_attn && batch.qsa_slice_work > 0 {
+		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(batch.qsa_slice_work, pos, tokens, kpool)
+	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
-	if use_split_attn {
-		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 11 : 5, idx_dim)
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(tokens), u32(max_splits))
-		vk.cmd_barrier_compute(command)
-		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(6, idx_dim)
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens))
-		vk.cmd_barrier_compute(command)
-	} else {
-		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 10 : 4, idx_dim)
-		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(tokens))
-		vk.cmd_barrier_compute(command)
+	for base := 0; base < tokens; base += slice_rows {
+		rows := min(slice_rows, tokens-base)
+		params.token_base = u32(base)
+		params.slice_rows = u32(rows)
+		if base > 0 {
+			qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
+		}
+		if sparse_needed && pool_total > 0 {
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(2, idx_dim)
+			groups_x, groups_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, rows, idx_heads, idx_dim)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
+			vk.cmd_barrier_compute(command)
+		}
+		if sparse_needed {
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(3, idx_dim)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, 1, u32(rows))
+			vk.cmd_barrier_compute(command)
+		}
+		if use_split_attn {
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 11 : 5, idx_dim)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows), u32(max_splits))
+			vk.cmd_barrier_compute(command)
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(6, idx_dim)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(rows))
+			vk.cmd_barrier_compute(command)
+		} else {
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 10 : 4, idx_dim)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows))
+			vk.cmd_barrier_compute(command)
+		}
 	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	return qwen4_vk_hybrid_batch_project(
@@ -4537,6 +4598,7 @@ qwen4_vk_hybrid_prefill_work :: proc(
 	visible: int,
 	score_rows: bool,
 	index_cost: u64 = 1,
+	qsa_sliced := false,
 ) -> u64 {
 	pools := u64(qwen4_state_pool_count(cfg, visible))
 	width := u64(cfg.embedding_length)
@@ -4546,7 +4608,15 @@ qwen4_vk_hybrid_prefill_work :: proc(
 	attention := u64(min(visible, cpu.QWEN4_QSA_TOP_K + max(0, qwen4_state_compress_ratio(cfg)-1))) *
 		u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length)
 	experts := width * u64(cfg.expert_used_count) * u64(cfg.expert_ff_len) * 3
-	work := max(width * qkv_width, gdn, index * index_cost + attention, experts)
+	// With `qsa_sliced` (Performance prefill without score rows) the QSA
+	// selection and attention run as token slices in their own submissions
+	// (`qwen4_vk_hybrid_qsa_slice_rows`), so they no longer bound the chunk and
+	// long prompts keep the full chunk for MoE. Balanced still sizes its small
+	// chunks by them as well.
+	work := max(width * qkv_width, gdn, experts)
+	if !qsa_sliced {
+		work = max(work, index * index_cost + attention)
+	}
 	if score_rows {
 		work = max(work, width * u64(cfg.vocab_size))
 	}
@@ -4579,7 +4649,7 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 			budgets[1] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, vk.PERFORMANCE_PREFILL_WORK)
 		}
 	}
-	work := qwen4_vk_hybrid_prefill_work(cfg, pos + rows, score_rows, index_cost)
+	work := qwen4_vk_hybrid_prefill_work(cfg, pos + rows, score_rows, index_cost, qwen4_vk_hybrid_qsa_sliced(ctx.low_priority, score_rows))
 	return vk.submit_budget_rows(budgets[int(score_rows)], rows, int(ctx.caps.max_compute_workgroup_count[1]), work)
 }
 
@@ -4671,6 +4741,10 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		batch := executor.batch
 		score_rows := all_logits != nil
 		budget := &batch.prefill_budgets[int(score_rows)]
+		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_BALANCED : QWEN4_QSA_SLICE_WORK_PERFORMANCE
+		if batch.qsa_slice_work == 0 {
+			batch.qsa_slice_work = qsa_seed
+		}
 		chunk_submits := vk.metrics_prefill_chunk_start(&executor.ctx)
 		count := qwen4_vk_hybrid_prefill_rows(
 			&executor.ctx, &weights.cfg, min(chunk_tokens, len(tokens)-offset), start_pos+offset,
@@ -4731,9 +4805,11 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		}
 		work_per_row := qwen4_vk_hybrid_prefill_work(
 			&weights.cfg, start_pos + offset, score_rows, index_cost = score_rows ? 1 : 4,
+			qsa_sliced = qwen4_vk_hybrid_qsa_sliced(executor.ctx.low_priority, score_rows),
 		)
 		work_before := budget.work
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
+		qwen4_vk_hybrid_qsa_slice_observe(batch, budget.policy, qsa_seed, timing.max_gpu_ns)
 		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count, timing.max_gpu_ns, budget.work < work_before)
 	}
 	if !compute_logits {

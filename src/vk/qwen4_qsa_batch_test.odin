@@ -30,9 +30,12 @@ Qwen4_QSA_Batch_Params :: struct #packed {
 	freq_base:   f32,
 	eps:         f32,
 	scale:       f32,
+	// Token slice; zero means the whole batch (see qwen4_qsa_batch.bento).
+	token_base:  u32,
+	slice_rows:  u32,
 }
 
-#assert(size_of(Qwen4_QSA_Batch_Params) == 68)
+#assert(size_of(Qwen4_QSA_Batch_Params) == 76)
 
 QWEN4_QSA_BATCH_TOLERANCE :: f32(1.0e-5)
 QWEN4_QSA_BATCH_LAYERS :: 10
@@ -432,6 +435,7 @@ qwen4_qsa_batch_run_case :: proc(
 	seed: u32,
 	index_f16 := false,
 	op2_tiled := false,
+	slices := 1,
 ) {
 	seq_len := pos_offset + token_count
 	kv_dim := QWEN4_QSA_N_HEAD_KV * QWEN4_QSA_HEAD_DIM
@@ -829,11 +833,29 @@ qwen4_qsa_batch_run_case :: proc(
 		{1, u32(token_count)},
 		{QWEN4_QSA_N_HEAD, u32(token_count)},
 	}
-	for op in 0..<5 {
+	for op in 0..<2 {
 		params.operation = u32(op) | flags
 		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
 		cmd_dispatch(&command, groups[op][0], groups[op][1])
-		if op < 4 {
+		cmd_barrier_compute(&command)
+	}
+	// Ops 2-4 run per token slice, as the prefill host records them.
+	slice_rows := max(1, (token_count + slices - 1) / max(slices, 1))
+	for base := 0; base < token_count; base += slice_rows {
+		rows := min(slice_rows, token_count - base)
+		params.token_base = u32(base)
+		params.slice_rows = slices > 1 ? u32(rows) : 0
+		for op in 2..<5 {
+			gx, gy := groups[op][0], u32(rows)
+			if op == 2 && op2_tiled && pool_total > 0 {
+				gy = u32((rows + 3) / 4)
+			}
+			if slices <= 1 {
+				gy = groups[op][1]
+			}
+			params.operation = u32(op) | flags
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&command, gx, gy)
 			cmd_barrier_compute(&command)
 		}
 	}
@@ -1231,6 +1253,26 @@ qwen4_qsa_batch_op2_tiled_matches_cpu :: proc(t: ^testing.T) {
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2557, 7, 0xc201, false, true)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2557, 7, 0xc201, true, true)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 4093, 17, 0xc301, true, true)
+}
+
+// Slicing ops 2-4 along tokens (token_base/slice_rows) must give the same
+// result as one dispatch over the whole batch.
+@(test)
+qwen4_qsa_batch_token_slices_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA token slice test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 12, 9, 0xd101, false, false, 3)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2557, 7, 0xd201, true, true, 3)
+	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 4093, 17, 0xd301, true, true, 4)
 }
 
 @(test)

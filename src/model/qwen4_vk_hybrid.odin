@@ -577,9 +577,12 @@ Qwen4_Vk_Hybrid_Qsa_Params :: struct #packed {
 	freq_base:   f32,
 	eps:         f32,
 	scale:       f32,
+	// Token slice; zero means the whole batch (see qwen4_qsa_batch.bento).
+	token_base:  u32,
+	slice_rows:  u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 68)
+#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 76)
 
 @(private)
 Qwen4_Vk_Hybrid_Ple_Params :: struct #packed {
@@ -5733,6 +5736,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
 		if executor.batch != nil {
 			executor.batch.prefill_budgets = {}
+			executor.batch.qsa_slice_work = 0
 		}
 	}
 	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {
