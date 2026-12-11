@@ -35,12 +35,13 @@ test_lfm3_vk_reset_reseeds_prefill :: proc(t: ^testing.T) {
 	ex := LFM3_Vk_Executor{kernels_ready = true}
 	ex.cfg.embedding_length = 2048
 	ex.cfg.feed_forward_length = 8192
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 128)
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 512)
 	ex.prefill_budgets[0].work = 1
 	ex.prefill_budgets[1].work = 1
 	testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None)
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, true), 128)
-	testing.expect_value(t, ex.prefill_budgets[0].work, vk.PERFORMANCE_PREFILL_WORK)
+	testing.expect_value(t, ex.prefill_budgets[1].work, vk.PERFORMANCE_PREFILL_WORK)
+	testing.expect_value(t, ex.prefill_budgets[0].policy.target_ns, u64(45_000_000))
 	ex.prefill_budgets[0].work = 1
 	ex.ctx.low_priority = true
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 32)
@@ -49,7 +50,7 @@ test_lfm3_vk_reset_reseeds_prefill :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_vk_wide_prefill_plan :: proc(t: ^testing.T) {
-	ex := LFM3_Vk_Executor{wide_prefill = true}
+	ex: LFM3_Vk_Executor
 	ex.cfg.embedding_length = 2048
 	ex.cfg.feed_forward_length = 7680
 	ex.cfg.head_count = 16
@@ -94,10 +95,10 @@ test_lfm3_vk_wide_prefill_parity :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None) {
 		return
 	}
-	ex.wide_prefill = true
+	ex.ctx.low_priority = true
 	logits, err = lfm3_vk_forward_batch(&ex, tokens[:], 0, true)
 	if testing.expect_value(t, err, LFM3_Vk_Error.None) {
-		vk_test_compare_logits(t, "wide prefill", logits, expected, 0.999999, 0.002)
+		vk_test_compare_logits(t, "Balanced vs Performance prefill", logits, expected, 0.999999, 0.002)
 	}
 }
 

@@ -505,7 +505,6 @@ open_vk_engine :: proc(
 			profile      = profile,
 			low_priority = low_priority,
 			score_batch  = score_batch,
-			wide_prefill = os.get_env("TERNSHIFT_LFM3_WIDE_PREFILL", context.temp_allocator) == "1",
 			on_submit_timeout = fail_gpu_watchdog,
 		},
 	)

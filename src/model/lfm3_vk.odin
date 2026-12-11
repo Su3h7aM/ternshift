@@ -312,7 +312,6 @@ LFM3_Vk_Options :: struct {
 	profile:      bool,
 	low_priority: bool,
 	score_batch:  int,
-	wide_prefill: bool,
 	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
@@ -568,7 +567,6 @@ LFM3_Vk_Executor :: struct {
 	submission_failed: bool,
 	prefill_budgets: [2]vk.Submit_Budget,
 	prefill_timing:  [2]vk.Submission_Sample,
-	wide_prefill:    bool,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -1004,7 +1002,6 @@ lfm3_vk_init :: proc(
 	ex.max_batch = options.max_batch > 0 ? options.max_batch : LFM3_VK_MAX_BATCH
 	ex.max_batch = max(ex.max_batch, LFM3_VK_GEMM_TILE)
 	ex.score_batch = min(max(options.score_batch, 0), ex.max_batch)
-	ex.wide_prefill = options.wide_prefill
 
 	defer if err != .None {
 		lfm3_vk_destroy(ex)
@@ -3218,12 +3215,10 @@ lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_r
 	request := min(requested, cap_rows)
 	policy := vk.submit_policy(balanced)
 	if ex.prefill_budgets[1].policy != policy {
-		// Start conservatively from the safe 2 GiB seed before any GPU timing exists,
-		// and allow growth up to 512 rows once measured 4-layer slice timings fit the budget.
 		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
 		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK * 8
 		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
-		if ex.wide_prefill && !balanced {
+		if !balanced {
 			wide_policy := policy
 			wide_policy.target_ns = 45_000_000
 			wide_seed := u64(cap_rows) * lfm3_vk_prefill_work(&ex.cfg, LFM3_VK_WIDE_PREFILL_SEED_CONTEXT, false)
@@ -3300,7 +3295,7 @@ lfm3_vk_run_step :: proc(
 		prev_slot := -1
 		prev_first_layer := 0
 		slice_layers := LFM3_VK_BALANCED_PREFILL_LAYERS
-		if ex.wide_prefill && !ex.ctx.low_priority && score_rows == 0 {
+		if !ex.ctx.low_priority && score_rows == 0 {
 			slice_layers = LFM3_VK_WIDE_PREFILL_LAYERS
 		}
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
