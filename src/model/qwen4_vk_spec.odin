@@ -134,6 +134,14 @@ Qwen4_Vk_Spec_Stats :: struct {
 	draft_ns:        u64,
 	verify_ns:       u64,
 	rollback_ns:     u64,
+	// Whole speculative rounds and their wall time, and the M=1 fallback
+	// steps' wall time.
+	rounds:          int,
+	round_ns:        u64,
+	m1_ns:           u64,
+	// Executor stage time spent inside verification (non-zero with
+	// `--profile-vk`): GPU route/trunk waits, CPU experts, host routing.
+	verify_profile:  Qwen4_Vk_Hybrid_Profile,
 	fallback_steps: int,
 	// paused_steps counts steps where the SpecGate suppressed drafting and
 	// the loop took the plain M=1 fallback instead.
@@ -989,7 +997,9 @@ qwen4_vk_spec_round :: proc(
 		qwen4_vk_spec_ingest(spec, out[:1])
 		copy(spec.h_seed, state.res_hc[:spec.hidden])
 		spec.seed_valid = true
-		qwen4_vk_spec_gate_record_m1(&spec.gate, f64(time.tick_since(m1_start)))
+		m1_ns := time.tick_since(m1_start)
+		spec.stats.m1_ns += u64(m1_ns)
+		qwen4_vk_spec_gate_record_m1(&spec.gate, f64(m1_ns))
 		if gate_paused {
 			qwen4_vk_spec_gate_consume_pause(&spec.gate)
 		}
@@ -1015,9 +1025,11 @@ qwen4_vk_spec_round :: proc(
 		}
 	}
 	verify_start := time.tick_now()
+	profile_before := executor.profile
 	verify, verify_err := qwen4_vk_hybrid_verify_batch(
 		executor, state, inputs, nil, nil, scratch, pool, snap_arg,
 	)
+	qwen4_vk_spec_add_profile(&spec.stats.verify_profile, profile_before, executor.profile)
 	if verify_err != .None {
 		spec.last_hybrid_err = verify_err
 		return 0, .Hybrid
@@ -1075,7 +1087,10 @@ qwen4_vk_spec_round :: proc(
 		out[result.accepted_count] = result.bonus_token
 	}
 	qwen4_vk_spec_ingest(spec, out[:result.committed_len])
-	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, f64(time.tick_since(round_start)))
+	round_ns := f64(time.tick_since(round_start))
+	spec.stats.rounds += 1
+	spec.stats.round_ns += u64(round_ns)
+	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, round_ns)
 	return result.committed_len, .None
 }
 
@@ -1151,6 +1166,39 @@ qwen4_vk_spec_gate_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := cont
 	fmt.sbprintf(&b, ", acceptance")
 	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
 		fmt.sbprintf(&b, " %.2f", qwen4_vk_spec_gate_acceptance(source, index))
+	}
+	return strings.to_string(b)
+}
+
+// qwen4_vk_spec_add_profile adds the executor stage time between two
+// profile snapshots into `into`.
+@(private)
+qwen4_vk_spec_add_profile :: proc(into: ^Qwen4_Vk_Hybrid_Profile, before, after: Qwen4_Vk_Hybrid_Profile) {
+	into.route_ns += after.route_ns - before.route_ns
+	into.wait_ns += after.wait_ns - before.wait_ns
+	into.trunk_ns += after.trunk_ns - before.trunk_ns
+	into.moe_ns += after.moe_ns - before.moe_ns
+	into.cpu_experts_ns += after.cpu_experts_ns - before.cpu_experts_ns
+	into.gpu_experts_ns += after.gpu_experts_ns - before.gpu_experts_ns
+	into.combine_ns += after.combine_ns - before.combine_ns
+	into.upload_ns += after.upload_ns - before.upload_ns
+}
+
+// qwen4_vk_spec_round_summary splits the mean speculative round into
+// draft, verify and commit time, next to the mean M=1 step, and (with
+// `--profile-vk`) verify's executor stages.
+qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := context.allocator) -> string {
+	st := &spec.stats
+	b := strings.builder_make(allocator)
+	rounds := f64(max(st.rounds, 1))
+	m1_steps := f64(max(st.fallback_steps, 1))
+	fmt.sbprintf(&b, "%d rounds, mean %.2f ms (draft %.2f, verify %.2f, commit %.2f); %d M=1 steps, mean %.2f ms",
+		st.rounds, f64(st.round_ns)/rounds/1e6, f64(st.draft_ns)/rounds/1e6, f64(st.verify_ns)/rounds/1e6,
+		f64(st.rollback_ns)/rounds/1e6, st.fallback_steps, f64(st.m1_ns)/m1_steps/1e6)
+	p := &st.verify_profile
+	if p.trunk_ns+p.wait_ns+p.moe_ns > 0 {
+		fmt.sbprintf(&b, "; verify stages per round: trunk %.2f, wait %.2f, cpu experts %.2f, route %.2f ms",
+			f64(p.trunk_ns)/rounds/1e6, f64(p.wait_ns)/rounds/1e6, f64(p.moe_ns)/rounds/1e6, f64(p.route_ns)/rounds/1e6)
 	}
 	return strings.to_string(b)
 }
