@@ -282,10 +282,10 @@ lfm3_vk_chain_record_step :: proc(
 	vk.cmd_barrier_compute(command)
 
 	// The layers and the logits head are recorded by the same procedures as
-	// `lfm3_vk_record`, fused LM head included, so the two paths issue an
+	// `lfm3_vk_record`, so the two paths issue an
 	// identical dispatch stream.
 	lfm3_vk_record_trunk(ex, command, 1, pos)
-	lfm3_vk_record_head(ex, command, 1)
+	lfm3_vk_record_head(ex, command)
 	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_argmax(ex, command)
 }

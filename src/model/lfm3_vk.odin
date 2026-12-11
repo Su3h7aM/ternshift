@@ -38,9 +38,7 @@ package model
 //     reduce with `subgroupAdd` and spread one row over four waves, and attention
 //     splits the visible key range across the waves of its workgroup and merges
 //     the online-softmax state once, because a decode step gives the norm one
-//     workgroup and attention sixteen. The single-token tail fuses the final
-//     RMSNorm into the tied Q6_K LM head (`lfm3_lmhead_q6_k`), which removes the
-//     norm dispatch and the barrier between it and the head.
+//     workgroup and attention sixteen.
 //
 // Two command buffer / fence pairs are created at init and reused for every
 // forward, so a token allocates no Vulkan object. A decode loop hands position p
@@ -180,21 +178,6 @@ LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
 // handles: its Q tile is staged as head_dim / 4 vec4s per row against
 // MAX_DIM_VEC 32, and its V row is 64 vec2 slots.
 LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM :: 128
-
-// LFM3_VK_LMHEAD_WAVES and LFM3_VK_LMHEAD_ROWS_PER_LANE match the launch
-// geometry of shaders/lfm3_lmhead_q6_k.comp: a 256-invocation workgroup holds
-// four Wave64 subgroups and each subgroup walks this many vocabulary rows, so
-// one workgroup covers WAVES * ROWS_PER_LANE logits.
-LFM3_VK_LMHEAD_WAVES :: 4
-LFM3_VK_LMHEAD_ROWS_PER_LANE :: 8
-
-// LFM3_VK_LMHEAD_MAX_COLS is the widest hidden width the fused head folds into
-// its shared-memory row (512 vec4 slots).
-LFM3_VK_LMHEAD_MAX_COLS :: 2048
-
-// LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP is the number of vocabulary rows one fused
-// head workgroup covers.
-LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP :: LFM3_VK_LMHEAD_WAVES * LFM3_VK_LMHEAD_ROWS_PER_LANE
 
 // LFM3_Vk_Error is the closed set of executor failures. `None` means success.
 LFM3_Vk_Error :: enum {
@@ -466,9 +449,6 @@ LFM3_Vk_Pipelines :: struct {
 	// in_proj_conv is the fused Q4_K ShortConv in_proj GEMV + conv of the
 	// single-token decode path.
 	in_proj_conv: vk.Compute_Pipeline,
-	// lmhead is the fused final-RMSNorm + Q6_K LM head of the single-token
-	// decode tail.
-	lmhead:       vk.Compute_Pipeline,
 	argmax:       vk.Compute_Pipeline,
 	gemv_q4:       vk.Compute_Pipeline,
 	gemv_q5:       vk.Compute_Pipeline,
@@ -582,17 +562,9 @@ LFM3_Vk_Executor :: struct {
 	ds_embed:      vulkan.DescriptorSet,
 	ds_final_norm: vulkan.DescriptorSet,
 	ds_lm_head:    vulkan.DescriptorSet,
-	// ds_lmhead is the fused final-norm + LM head set: the tied Q6_K table, the
-	// raw last hidden row, the final norm weight and the logits buffer. Only
-	// built when `has_fused_lm_head` holds.
-	ds_lmhead:     vulkan.DescriptorSet,
 	ds_argmax:     vulkan.DescriptorSet,
 	lm_row_offset: u64,
 
-	// has_fused_lm_head is true when the tied head can take the fused final
-	// norm + Q6_K GEMV kernel: a Q6_K table whose row width fits the kernel's
-	// shared-memory row and its 256-wide superblock addressing.
-	has_fused_lm_head: bool,
 	kernels_ready: bool,
 	profile:       LFM3_Vk_Profile,
 }
@@ -724,15 +696,6 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 	reserved: u32,
 }
 
-// Lfm3_Vk_Lmhead_Params mirrors the push constants of
-// shaders/lfm3_lmhead_q6_k.comp, the fused final-RMSNorm + Q6_K LM head.
-@(private)
-Lfm3_Vk_Lmhead_Params :: struct #packed {
-	rows: u32,
-	cols: u32,
-	eps:  f32,
-}
-
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemm_Params) == 16)
@@ -744,7 +707,6 @@ Lfm3_Vk_Lmhead_Params :: struct #packed {
 #assert(size_of(Lfm3_Vk_Embed_Params) == 8)
 #assert(size_of(Lfm3_Vk_Res_Params) == 16)
 #assert(size_of(Lfm3_Vk_Argmax_Params) == 16)
-#assert(size_of(Lfm3_Vk_Lmhead_Params) == 12)
 
 // ---------------------------------------------------------------------------
 // Geometry helpers
@@ -1074,7 +1036,6 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.shortconv)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gate_up)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.in_proj_conv)
-		vk.destroy_compute_pipeline(&ex.ctx, &pipes.lmhead)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.argmax)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q4)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_q5)
@@ -1158,7 +1119,6 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_in_proj_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_lmhead_q6_k.spv", 4, size_of(Lfm3_Vk_Lmhead_Params), &pipes.lmhead) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_argmax.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
@@ -2068,27 +2028,6 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		return err
 	}
 
-	// The fused head folds the final norm into its prologue and reads the raw
-	// hidden row directly, so it needs its own set: table, hidden row (row 0,
-	// re-pointed by lfm3_vk_bind_final_row like the final norm's), norm weight
-	// and logits.
-	ex.has_fused_lm_head = ex.token_embd.dtype == .Q6_K &&
-		emb % 256 == 0 &&
-		emb <= LFM3_VK_LMHEAD_MAX_COLS
-	if ex.has_fused_lm_head {
-		if err := lfm3_vk_make_set_into(
-			ex,
-			&pipes.lmhead,
-			&ex.ds_lmhead,
-			s(ex, ex.token_embd),
-			{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = u64(emb) * 4},
-			s(ex, ex.output_norm),
-			lfm3_vk_host_slice(&ex.logits_buffer),
-		); err != .None {
-			return err
-		}
-	}
-
 	// Argmax over the logits the LM head just wrote.
 	if err := lfm3_vk_make_set_into(
 		ex,
@@ -2157,8 +2096,7 @@ lfm3_vk_build_score :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 
 // lfm3_vk_bind_final_row points the final norm at the last token row of the
 // current batch. It only touches a descriptor when the row changes, so decode
-// never updates a descriptor. The fused head's raw-hidden-row binding follows
-// the same row.
+// never updates a descriptor.
 @(private)
 lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
 	offset := u64(row) * u64(ex.cfg.embedding_length) * u64(size_of(f32))
@@ -2176,15 +2114,6 @@ lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
 		lfm3_vk_gpu_slice(ex, ex.acts.lm_in),
 	}
 	lfm3_vk_write_set(ex, ex.ds_final_norm, parts)
-	if ex.has_fused_lm_head {
-		fused_parts := []Gpu_Slice {
-			lfm3_vk_gpu_slice(ex, ex.token_embd),
-			{buffer = &ex.act_buffer, offset = ex.final_x.offset + offset, size = u64(ex.cfg.embedding_length) * 4},
-			lfm3_vk_gpu_slice(ex, ex.output_norm),
-			lfm3_vk_host_slice(&ex.logits_buffer),
-		}
-		lfm3_vk_write_set(ex, ex.ds_lmhead, fused_parts)
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2795,28 +2724,6 @@ lfm3_vk_dispatch_in_proj_conv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 	lfm3_vk_dispatch_gemv(ex, command, groups, layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes)
 }
 
-// lfm3_vk_dispatch_lmhead_fused issues the fused final-RMSNorm + Q6_K LM head:
-// each 256-invocation workgroup normalizes the last hidden row into its own
-// shared-memory copy in the prologue and then runs the Q6_K GEMV core over
-// ROWS_PER_WORKGROUP vocabulary rows, which removes the norm dispatch and the
-// compute barrier between it and the head.
-@(private)
-lfm3_vk_dispatch_lmhead_fused :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
-	params := Lfm3_Vk_Lmhead_Params {
-		rows = u32(ex.cfg.vocab_size),
-		cols = u32(ex.cfg.embedding_length),
-		eps  = ex.cfg.rms_epsilon,
-	}
-	vk.cmd_bind_pipeline(command, &ex.pipes.lmhead)
-	lfm3_vk_bind_set(command, ex.ds_lmhead)
-	vk.cmd_push_constants(command, &ex.pipes.lmhead, &params, size_of(params))
-	vk.cmd_dispatch(
-		command,
-		u32((ex.cfg.vocab_size + LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP - 1) / LFM3_VK_LMHEAD_ROWS_PER_WORKGROUP),
-		read_bytes = ex.token_embd.bytes,
-	)
-}
-
 // lfm3_vk_dispatch_argmax reduces the logits vector to one candidate per
 // workgroup, leaving a 1 KiB partial buffer for the caller to finish.
 @(private)
@@ -2982,36 +2889,28 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 }
 
 // lfm3_vk_record_head records the final RMSNorm of the bound hidden row and
-// the tied LM head into the device logits. The fused kernel folds the norm
-// into the head's prologue, so the single-token decode tail is one dispatch
-// with no barrier between norm and head.
+// the tied LM head into the device logits.
 @(private)
-lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens: int) {
-	if tokens == 1 && ex.has_fused_lm_head {
-		lfm3_vk_profile_begin(ex, command, .Lm_Head)
-		lfm3_vk_dispatch_lmhead_fused(ex, command)
-		lfm3_vk_profile_end(ex, command)
-	} else {
-		lfm3_vk_profile_begin(ex, command, .Norm)
-		lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
-		lfm3_vk_profile_end(ex, command)
-		vk.cmd_barrier_compute(command)
+lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+	lfm3_vk_profile_begin(ex, command, .Norm)
+	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
+	lfm3_vk_profile_end(ex, command)
+	vk.cmd_barrier_compute(command)
 
-		lfm3_vk_profile_begin(ex, command, .Lm_Head)
-		kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
-		ensure(supported, "LM head dtype has no LFM3 kernel")
-		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-		params, groups := lfm3_vk_gemv_plan(
-			ex.token_embd.rows,
-			ex.token_embd.cols,
-			LFM3_VK_GEMV_ROWS_PER_LANE,
-		)
-		vk.cmd_bind_pipeline(command, pipeline)
-		lfm3_vk_bind_set(command, ex.ds_lm_head)
-		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-		lfm3_vk_dispatch_gemv(ex, command, groups)
-		lfm3_vk_profile_end(ex, command)
-	}
+	lfm3_vk_profile_begin(ex, command, .Lm_Head)
+	kernel, supported := lfm3_vk_kernel(ex.token_embd.dtype)
+	ensure(supported, "LM head dtype has no LFM3 kernel")
+	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
+	params, groups := lfm3_vk_gemv_plan(
+		ex.token_embd.rows,
+		ex.token_embd.cols,
+		LFM3_VK_GEMV_ROWS_PER_LANE,
+	)
+	vk.cmd_bind_pipeline(command, pipeline)
+	lfm3_vk_bind_set(command, ex.ds_lm_head)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	lfm3_vk_dispatch_gemv(ex, command, groups, ex.token_embd.bytes)
+	lfm3_vk_profile_end(ex, command)
 }
 
 // lfm3_vk_record records the whole forward pass of one batch into `command`.
@@ -3099,7 +2998,7 @@ lfm3_vk_record :: proc(
 		return
 	}
 
-	lfm3_vk_record_head(ex, command, tokens)
+	lfm3_vk_record_head(ex, command)
 
 	if run_argmax {
 		vk.cmd_barrier_compute(command)

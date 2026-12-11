@@ -180,9 +180,6 @@ link_spv_variants lfm3_fused_gate_up_swiglu_q4_k "$SBC_DIR/lfm3_fused_gate_up_sw
 compile_kernel lfm3_fused_in_proj_conv_q4_k
 link_spv_variants lfm3_fused_in_proj_conv_q4_k "$SBC_DIR/lfm3_fused_in_proj_conv_q4_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
 
-compile_kernel lfm3_lmhead_q6_k
-link_spv_variants lfm3_lmhead_q6_k "$SBC_DIR/lfm3_lmhead_q6_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
-
 compile_kernel qwen4_lmhead_shortlist_q6_k
 link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
 

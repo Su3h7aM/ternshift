@@ -319,6 +319,28 @@ fn decode_k_word(slice: KSlice, index: u32, shift: u32) -> quant_k::KWord {
 	};
 }
 
+struct Q4Pair {
+	first:  [array; 4]quant_k::KWord,
+	second: [array; 4]quant_k::KWord,
+}
+
+fn decode_q4_pair(packed: [array; 4]KSlice, component: u32) -> Q4Pair {
+	let expanded: Q4Pair;
+	const for let row: u32 = 0; row < 4; row += 1 {
+		expanded.first[row] = decode_k_word(packed[row], component, 0);
+		expanded.second[row] = decode_k_word(packed[row], component + 1, 0);
+	}
+	return expanded;
+}
+
+struct Q4Columns {
+	a0: f32x4,
+	a1: f32x4,
+	a2: f32x4,
+	a3: f32x4,
+	a4: f32x4,
+}
+
 struct KAccumulator {
 	first: f32x4,
 	second: f32x4,
@@ -350,6 +372,32 @@ fn fold_k_quad(
 		sum = std::fma(w, f32x4 { x, x, x, x }, sum);
 	}
 	return KAccumulator { .first = sum, .second = acc.second, .third = acc.third, .fourth = acc.fourth };
+}
+
+fn fold_q4_pair(
+	weights: Q4Pair, x: &storage [array; _]f32x4, index: u32, acc: f32x4,
+) -> f32x4 {
+	let empty = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let partial = KAccumulator { .first = acc, .second = empty, .third = empty, .fourth = empty };
+	let first = weights.first;
+	let second = weights.second;
+	let sum = fold_k_quad(first[0], first[1], first[2], first[3], x[index], x[index + 8], partial);
+	return fold_k_quad(second[0], second[1], second[2], second[3], x[index + 1], x[index + 9], sum).first;
+}
+
+fn fold_q4_columns(
+	packed: [array; 4]KSlice, component: u32, x: &storage [array; _]f32x4,
+	base: u32, stride: u32, columns: u32, acc: Q4Columns,
+) -> Q4Columns {
+	let weights = decode_q4_pair(packed, component);
+	let index = base + component;
+	let sums = acc;
+	if columns > 0 { sums.a0 = fold_q4_pair(weights, x, index, sums.a0); }
+	workgroup if columns > 1 { sums.a1 = fold_q4_pair(weights, x, index + stride, sums.a1); }
+	workgroup if columns > 2 { sums.a2 = fold_q4_pair(weights, x, index + 2 * stride, sums.a2); }
+	workgroup if columns > 3 { sums.a3 = fold_q4_pair(weights, x, index + 3 * stride, sums.a3); }
+	workgroup if columns > 4 { sums.a4 = fold_q4_pair(weights, x, index + 4 * stride, sums.a4); }
+	return sums;
 }
 
 fn k_accumulator_rows(acc: KAccumulator) -> f32x4 {
@@ -874,18 +922,30 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let packed1 = load_k_slice(&cs.weights, row1 + block, unit);
 				let packed2 = load_k_slice(&cs.weights, row2 + block, unit);
 				let packed3 = load_k_slice(&cs.weights, row3 + block, unit);
-				const for let component: u32 = 0; component < 4; component += 1 {
-					let lo = activation_base + component;
-					let hi = lo + high_offset;
-					let w0 = decode_k_word(packed0, component, shift);
-					let w1 = decode_k_word(packed1, component, shift);
-					let w2 = decode_k_word(packed2, component, shift);
-					let w3 = decode_k_word(packed3, component, shift);
-					a0 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo], cs.activations[hi], a0);
-					if columns > 1 { a1 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + x_stride], cs.activations[hi + x_stride], a1); }
-					if columns > 2 { a2 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + 2 * x_stride], cs.activations[hi + 2 * x_stride], a2); }
-					if columns > 3 { a3 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + 3 * x_stride], cs.activations[hi + 3 * x_stride], a3); }
-					if columns > 4 { a4 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + 4 * x_stride], cs.activations[hi + 4 * x_stride], a4); }
+				const if GemvMSpec.Format == .Q4_K {
+					let packed = [array; 4]KSlice { packed0, packed1, packed2, packed3 };
+					let sums = Q4Columns { .a0 = a0.first, .a1 = a1.first, .a2 = a2.first, .a3 = a3.first, .a4 = a4.first };
+					sums = fold_q4_columns(packed, 0, &cs.activations, activation_base, x_stride, columns, sums);
+					sums = fold_q4_columns(packed, 2, &cs.activations, activation_base, x_stride, columns, sums);
+					a0.first = sums.a0;
+					a1.first = sums.a1;
+					a2.first = sums.a2;
+					a3.first = sums.a3;
+					a4.first = sums.a4;
+				} else {
+					const for let component: u32 = 0; component < 4; component += 1 {
+						let lo = activation_base + component;
+						let hi = lo + high_offset;
+						let w0 = decode_k_word(packed0, component, shift);
+						let w1 = decode_k_word(packed1, component, shift);
+						let w2 = decode_k_word(packed2, component, shift);
+						let w3 = decode_k_word(packed3, component, shift);
+						a0 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo], cs.activations[hi], a0);
+						if columns > 1 { a1 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + x_stride], cs.activations[hi + x_stride], a1); }
+						if columns > 2 { a2 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + 2 * x_stride], cs.activations[hi + 2 * x_stride], a2); }
+						if columns > 3 { a3 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + 3 * x_stride], cs.activations[hi + 3 * x_stride], a3); }
+						if columns > 4 { a4 = fold_k_quad(w0, w1, w2, w3, cs.activations[lo + 4 * x_stride], cs.activations[hi + 4 * x_stride], a4); }
+					}
 				}
 			}
 			store_quad_token(&cs.output_data, k_accumulator_rows(a0), n, out_base, t_base, row_base, lane, lane_unit, lanes_per_row, &scratch);
