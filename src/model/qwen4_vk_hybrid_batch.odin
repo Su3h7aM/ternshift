@@ -2100,7 +2100,7 @@ qwen4_vk_hybrid_batch_dispatch_hc_op :: proc(
 	groups_y: u32 = 1,
 ) {
 	cfg := &executor.weights.cfg
-	pipeline := &executor.pipelines.hc
+	pipeline := qwen4_vk_hybrid_hc_pipeline(executor, operation)
 	params := Qwen4_Vk_Hybrid_Hc_Params{
 		operation = operation,
 		streams   = u32(streams),

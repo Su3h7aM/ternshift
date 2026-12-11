@@ -133,6 +133,8 @@ link_spv qwen4_moe_combine_batch.spv "$SBC_DIR/qwen4_moe_combine_batch.sbc"
 # 11. Family D3: Qwen4 Hyper-Connections (replaces 2 GLSL .comp)
 compile_kernel qwen4_hc
 link_spv_variants qwen4_hc "$SBC_DIR/qwen4_hc.sbc" "$SBC_DIR/subgroups.sbc"
+compile_kernel qwen4_hc_norm
+link_spv_variants qwen4_hc_norm "$SBC_DIR/qwen4_hc_norm.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel qwen4_hc_fused
 link_spv_variants qwen4_hc_fused "$SBC_DIR/qwen4_hc_fused.sbc" "$SBC_DIR/subgroups.sbc"

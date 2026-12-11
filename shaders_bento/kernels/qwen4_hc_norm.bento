@@ -1,0 +1,120 @@
+import std;
+import subgroups;
+
+// Hyper-Connections per-stream RMSNorm stages (qwen4_hc ops 0, 6, 7 and 8)
+// with one 256-thread workgroup per (stream, token) row and vec4 loads.
+//
+// The 64-thread qwen4_hc version walks a 2048-wide row in 32 dependent
+// load steps per lane; at four workgroups per mixer that chain is latency
+// bound. Here each lane loads two vec4 per pass. Same bindings and push
+// constants as qwen4_hc, so the same descriptor sets bind here. Requires
+// `width % 4 == 0`.
+//
+// op 0: normed = rmsnorm(residual) * norm_weight
+// op 6: op 0, plus projection = rmsnorm(residual) * down_inject
+// op 7: residual += 2*sigmoid(inject_logits[stream]) * expand_input, then op 6
+// op 8: op 0, plus projection = rmsnorm(residual) * norm_weight / streams
+
+[[layout(.Std430)]]
+struct Params {
+	operation: u32,
+	streams:   u32,
+	width:     u32,
+	low_rank:  u32,
+	eps:       f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:            Params,
+	[[storage(0)]]   residual:      [array; _]f32x4,
+	[[storage(1)]]   norm_weight:   [array; _]f32x4,
+	[[storage(2)]]   down_inject:   [array; _]f32x4,
+	[[storage(3)]]   up_weight:     [array; _]f32,
+	[[storage(4)]]   normed:        [array; _]f32x4,
+	[[storage(5)]]   projection:    [array; _]f32x4,
+	[[storage(6)]]   mixer:         [array; _]f32,
+	[[storage(7)]]   inject_logits: [array; _]f32,
+	[[storage(8)]]   expand_input:  [array; _]f32x4,
+}
+
+fn group_sum_256(
+	val: f32,
+	tid: u32,
+	wave_sum: &workgroup [array; 32]f32,
+	port_scratch: &workgroup [array; 256]f32,
+) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		port_scratch[tid] = val;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				port_scratch[tid] += port_scratch[tid + step];
+			}
+			subgroups::wg_barrier();
+		}
+		return port_scratch[0];
+	} else {
+		let partial = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			wave_sum[simd.id] = partial;
+		}
+		subgroups::wg_barrier();
+		let total: f32 = 0.0;
+		for let w: u32 = 0; w < simd.count; w += 1 {
+			total += wave_sum[w];
+		}
+		return total;
+	}
+}
+
+fn sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp(-x));
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_sum: workgroup [array; 32]f32;
+	let port_scratch: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let stream = wg.id.x;
+	let token = wg.id.y;
+	let streams = cs.pc.streams;
+	workgroup if stream >= streams {
+		return;
+	}
+	let op = cs.pc.operation;
+	let inject = op == 7;
+	let width4 = cs.pc.width >> 2;
+	let weight_base = stream * width4;
+	let data_base = token * streams * width4 + weight_base;
+	let expand_base = token * width4;
+	let injection: f32 = 0.0;
+	if inject {
+		injection = 2.0 * sigmoid(cs.inject_logits[stream]);
+	}
+
+	let sq: f32 = 0.0;
+	for let i: u32 = tid; i < width4; i += 256 {
+		let v = cs.residual[data_base + i];
+		if inject {
+			v = v + cs.expand_input[expand_base + i] * injection;
+			cs.residual[data_base + i] = v;
+		}
+		sq += std::dot(v, v);
+	}
+	let inv_rms = std::inverse_sqrt(group_sum_256(sq, tid, &wave_sum, &port_scratch) / (cs.pc.width as f32) + cs.pc.eps);
+	let inv_streams = 1.0 / (streams as f32);
+
+	for let i: u32 = tid; i < width4; i += 256 {
+		let n = cs.residual[data_base + i] * inv_rms;
+		let nw = cs.norm_weight[weight_base + i];
+		cs.normed[data_base + i] = n * nw;
+		if op == 8 {
+			cs.projection[data_base + i] = n * (nw * inv_streams);
+		} else if op == 6 || inject {
+			cs.projection[data_base + i] = n * cs.down_inject[weight_base + i];
+		}
+	}
+}

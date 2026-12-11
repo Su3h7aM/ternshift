@@ -349,6 +349,9 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	qsa:         vk.Compute_Pipeline,
 	ple:       vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
+	// hc_norm runs the per-stream RMSNorm ops of `hc` with 256 threads per
+	// row; it binds the same descriptor sets.
+	hc_norm:   vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
 	// argmax is `lfm3_argmax.comp`, shared with the batch verifier: one
 	// candidate per 1024 logits for the greedy decode fast path.
@@ -1281,6 +1284,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.ple)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_norm)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_fused)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.argmax)
 	}
@@ -3739,6 +3743,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.qsa, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.ple, "qwen4_ple_batch.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
 		{&executor.pipelines.hc, "qwen4_hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
+		{&executor.pipelines.hc_norm, "qwen4_hc_norm.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_fused, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Fused_Params))},
 		{&executor.pipelines.argmax, "lfm3_argmax.spv", 2, u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params))},
 	}
@@ -5950,6 +5955,18 @@ QWEN4_VK_HC_DUAL_NORM :: u32(6)
 @(private)
 QWEN4_VK_HC_INJECT_NORM :: u32(7)
 
+// qwen4_vk_hybrid_hc_pipeline picks the 256-thread `hc_norm` kernel for the
+// per-stream RMSNorm operations (0, 6, 7, 8) on rows of whole vec4s, and the
+// 64-thread `hc` kernel otherwise.
+@(private)
+qwen4_vk_hybrid_hc_pipeline :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, operation: u32) -> ^vk.Compute_Pipeline {
+	norm := operation == 0 || operation == QWEN4_VK_HC_DUAL_NORM || operation == QWEN4_VK_HC_INJECT_NORM || operation == 8
+	if norm && executor.weights.cfg.embedding_length%4 == 0 && executor.pipelines.hc_norm.pipeline != 0 {
+		return &executor.pipelines.hc_norm
+	}
+	return &executor.pipelines.hc
+}
+
 @(private)
 qwen4_vk_hybrid_dispatch_hc :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -5960,7 +5977,7 @@ qwen4_vk_hybrid_dispatch_hc :: proc(
 	groups: u32,
 ) {
 	cfg := &executor.weights.cfg
-	pipeline := &executor.pipelines.hc
+	pipeline := qwen4_vk_hybrid_hc_pipeline(executor, operation)
 	params := Qwen4_Vk_Hybrid_Hc_Params{
 		operation = operation,
 		streams   = u32(cfg.hc_count),
