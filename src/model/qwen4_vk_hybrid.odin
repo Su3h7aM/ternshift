@@ -792,6 +792,8 @@ Qwen4_Vk_Hybrid_Counters :: struct {
 	batched_blocks:    u64,
 	prefill_grouped_rows: u64,
 	prefill_slab_iq_gemm_rows: u64,
+	// Expert rows that ran through grouped GEMM waves.
+	prefill_grouped_gemm_rows: u64,
 	// resident_slabs is the occupied slab count when the snapshot was taken
 	// (filled by `qwen4_vk_hybrid_counters`).
 	resident_slabs:    int,

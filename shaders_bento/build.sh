@@ -54,11 +54,18 @@ for pair in "Q4_K:q4_k" "Q5_K:q5_k"; do
 done
 
 # 3. Family A2: Unified IQ Prefill GEMM (8 GLSL .comp deleted; IQ3_S/IQ2_S tiled 128x64)
+compile_lib gemm_iq_core
 compile_kernel gemm_iq
 for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
   lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
   link_spv "qwen4_gemm_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
+    "$SBC_DIR/gemm_iq.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
+done
+compile_kernel gemm_iq_grouped
+for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+  lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
+  link_spv "qwen4_gemm_grouped_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
+    "$SBC_DIR/gemm_iq_grouped.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$SBC_DIR/quant_iq.sbc" "$SBC_DIR/iq_tables.sbc" "$SBC_DIR/quant_k.sbc"
 done
 
 # 4. Family B1: Unified Dense / K-quant GEMV (replaces 6 GLSL .comp + gemv_q4_k.glsl)

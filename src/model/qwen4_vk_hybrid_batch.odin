@@ -337,6 +337,15 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	verify_state: Qwen4_Vk_Verify_State,
 	verify_graph: Qwen4_Vk_Verify_Graph,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	// Grouped IQ expert GEMMs (`gemm_iq_grouped.bento`): one dispatch per
+	// projection and slab chunk covers every resident bucket of a wave.
+	// `grouped_tiles` holds one tile table region per expert submit slot and
+	// projection; `grouped_sets[chunk][projection][slot]` binds them.
+	grouped_pipes: [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	grouped_tiles: vk.Buffer,
+	grouped_sets:  [][3][2]vulkan.DescriptorSet,
+	// Keeps the per-bucket expert GEMMs (tests compare the two paths).
+	grouped_disabled: bool,
 	gemv_m_pipes:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_q8_small: vk.Compute_Pipeline,
@@ -684,6 +693,10 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		for &pipeline in batch.grouped_pipes {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
+		vk.destroy_buffer(&executor.ctx, &batch.grouped_tiles)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_prefill_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
@@ -697,6 +710,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.route_weights, allocator, loc)
 	delete(batch.route_logits, allocator, loc)
 	delete(batch.batched_sets, allocator, loc)
+	delete(batch.grouped_sets, allocator, loc)
 	delete(batch.batched_slabs, allocator, loc)
 	delete(batch.batched_slots, allocator, loc)
 	delete(batch.cpu_partial, allocator, loc)
@@ -785,6 +799,29 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
 		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
+		executor.ctx.last_result = last_result
+		executor.last_vk_error = last_vk_error
+	}
+	// Grouped expert GEMMs, optional: without one a layer keeps the
+	// per-bucket dispatches.
+	grouped_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
+		{.IQ4_XS, "qwen4_gemm_grouped_iq4_xs.spv", 0},
+		{.IQ2_S, "qwen4_gemm_grouped_iq2_s.spv", 2048},
+		{.IQ3_S, "qwen4_gemm_grouped_iq3_s.spv", 512},
+		{.IQ2_XXS, "qwen4_gemm_grouped_iq2_xxs.spv", 512},
+		{.IQ2_XS, "qwen4_gemm_grouped_iq2_xs.spv", 1024},
+		{.IQ3_XXS, "qwen4_gemm_grouped_iq3_xxs.spv", 256},
+		{.IQ1_S, "qwen4_gemm_grouped_iq1_s.spv", 1024},
+		{.IQ1_M, "qwen4_gemm_grouped_iq1_m.spv", 1024},
+	}
+	for entry in grouped_entries {
+		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
+		   (entry.tiled_grid_words != 0 && !qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words)) {
+			continue
+		}
+		last_result := executor.ctx.last_result
+		last_vk_error := executor.last_vk_error
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[int(entry.kernel)], entry.name, 4, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
@@ -1179,6 +1216,75 @@ Qwen4_Vk_Hybrid_Batch_Expert_Sets :: struct {
 // qwen4_vk_hybrid_batch_make_expert_sets binds `buffer` at `offset` with the
 // slab layout `qwen4_vk_hybrid_upload_expert` writes: gate, then up, then down
 // at `executor.{gate,up,down}_capacity`.
+// QWEN4_VK_HYBRID_GROUPED_MAX_TILES bounds one projection's tile table in one
+// grouped submission; a wave closes before it would exceed it.
+@(private)
+QWEN4_VK_HYBRID_GROUPED_MAX_TILES :: 8192
+
+// QWEN4_VK_HYBRID_GROUPED_TILE_BYTES is one tile: two u32x4 (see
+// `gemm_iq_grouped.bento`).
+@(private)
+QWEN4_VK_HYBRID_GROUPED_TILE_BYTES :: 32
+
+// qwen4_vk_hybrid_batch_grouped_region is the byte offset of the tile
+// table for `projection` (0 gate, 1 up, 2 down) of expert submit `slot`.
+@(private)
+qwen4_vk_hybrid_batch_grouped_region :: proc(slot, projection: int) -> u64 {
+	return u64(slot*3+projection)*QWEN4_VK_HYBRID_GROUPED_MAX_TILES*QWEN4_VK_HYBRID_GROUPED_TILE_BYTES
+}
+
+// qwen4_vk_hybrid_batch_create_grouped_sets allocates the tile tables and
+// binds one set per slab chunk, projection and submit slot. It leaves the
+// grouped path off when no grouped pipeline loaded.
+@(private)
+qwen4_vk_hybrid_batch_create_grouped_sets :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch) -> Qwen4_Vk_Hybrid_Error {
+	layout: ^vk.Compute_Pipeline
+	for &pipeline in batch.grouped_pipes {
+		if pipeline.pipeline != 0 {
+			layout = &pipeline
+			break
+		}
+	}
+	if layout == nil || len(executor.slab_pool) == 0 {
+		return .None
+	}
+	// Sets are rebound on every call (the batch buffers they name may have
+	// been reallocated); the tile tables and the set array are made once.
+	if batch.grouped_tiles.handle == 0 {
+		tile_bytes := qwen4_vk_hybrid_batch_grouped_region(2, 0)
+		qwen4_vk_hybrid_create_buffer(executor, &batch.grouped_tiles, tile_bytes, .Host_Visible, {.STORAGE_BUFFER}) or_return
+	}
+	if len(batch.grouped_sets) != len(executor.slab_pool) {
+		delete(batch.grouped_sets, batch.allocator)
+		sets, sets_err := make([][3][2]vulkan.DescriptorSet, len(executor.slab_pool), batch.allocator)
+		if sets_err != nil {
+			return .Out_Of_Memory
+		}
+		batch.grouped_sets = sets
+	}
+	region := u64(QWEN4_VK_HYBRID_GROUPED_MAX_TILES*QWEN4_VK_HYBRID_GROUPED_TILE_BYTES)
+	for &chunk_sets, chunk in batch.grouped_sets {
+		for projection in 0 ..< 3 {
+			act := projection == 2 ? &batch.moe_sw_b : &batch.moe_in_b
+			out := projection == 0 ? &batch.moe_gate_b : (projection == 1 ? &batch.moe_up_b : &batch.moe_out_b)
+			for slot in 0 ..< 2 {
+				ranges := [4]vk.Buffer_Range{
+					qwen4_vk_hybrid_batch_whole(&executor.slab_pool[chunk]),
+					qwen4_vk_hybrid_batch_whole(act),
+					qwen4_vk_hybrid_batch_whole(out),
+					qwen4_vk_hybrid_batch_range(&batch.grouped_tiles, qwen4_vk_hybrid_batch_grouped_region(slot, projection), region),
+				}
+				set, err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, layout, ranges[:])
+				if err != .None {
+					return err
+				}
+				chunk_sets[projection][slot] = set
+			}
+		}
+	}
+	return .None
+}
+
 @(private)
 qwen4_vk_hybrid_batch_make_expert_sets :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -1374,6 +1480,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				batch.offload_down[scratch_slot] = offload_sets.down
 			}
 		}
+		qwen4_vk_hybrid_batch_create_grouped_sets(executor, batch) or_return
 	}
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_dim := cfg.indexer_key_length
@@ -3585,6 +3692,190 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 // offloads launch on SDMA before resident compute begins, then each offload
 // compute submission signals `stream.compute_timeline` so SDMA immediately
 // refills freed scratch slots without stalling the host or compute queue.
+// Qwen4_Vk_Hybrid_Grouped_Kernels names the three expert projections' GEMM
+// kernels of one layer when all of them have a grouped pipeline.
+@(private)
+Qwen4_Vk_Hybrid_Grouped_Kernels :: struct {
+	gate, up, down: Qwen4_Vk_Hybrid_Gemv,
+}
+
+// qwen4_vk_hybrid_batch_grouped_kernels reports whether `layer`'s resident
+// GEMM buckets can run as grouped dispatches.
+@(private)
+qwen4_vk_hybrid_batch_grouped_kernels :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer: int,
+) -> (kernels: Qwen4_Vk_Hybrid_Grouped_Kernels, ok: bool) {
+	if batch.grouped_disabled || len(batch.grouped_sets) == 0 || batch.grouped_tiles.mapped == nil {
+		return
+	}
+	cfg := &executor.weights.cfg
+	block := &executor.weights.blocks[layer]
+	gate, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	if !gate_ok || !up_ok || !down_ok ||
+	   batch.grouped_pipes[int(gate)].pipeline == 0 || batch.grouped_pipes[int(up)].pipeline == 0 ||
+	   batch.grouped_pipes[int(down)].pipeline == 0 ||
+	   !qwen4_vk_hybrid_batch_gemm_capable(gate, cfg.embedding_length) ||
+	   !qwen4_vk_hybrid_batch_gemm_capable(up, cfg.embedding_length) ||
+	   !qwen4_vk_hybrid_batch_gemm_capable(down, cfg.expert_ff_len) {
+		return
+	}
+	return {gate, up, down}, true
+}
+
+// qwen4_vk_hybrid_batch_grouped_done reports whether Phase 1 already ran
+// `bucket` in a grouped wave, so the per-bucket loop must skip it.
+@(private)
+qwen4_vk_hybrid_batch_grouped_done :: proc(
+	bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min, max_tokens: int, balanced: bool,
+) -> bool {
+	wave_cap := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS : max_tokens
+	return grouped && !bucket.promoted && bucket.count > 1 && int(bucket.count) <= wave_cap &&
+		!(batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min))
+}
+
+// qwen4_vk_hybrid_batch_grouped_bucket_tiles is the number of tiles one
+// bucket of `count` rows adds to the gate, up and down tables.
+@(private)
+qwen4_vk_hybrid_batch_grouped_bucket_tiles :: proc(count, ff, width: int) -> (gate_up, down: int) {
+	token_tiles := qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)
+	return token_tiles*qwen4_vk_hybrid_batch_ceil(ff, 128), token_tiles*qwen4_vk_hybrid_batch_ceil(width, 128)
+}
+
+// Qwen4_Vk_Hybrid_Grouped_Entry is one bucket of a grouped wave with its
+// output slot in the GPU readback region.
+@(private)
+Qwen4_Vk_Hybrid_Grouped_Entry :: struct {
+	bucket:     Qwen4_Route_Bucket,
+	gpu_offset: int,
+}
+
+// qwen4_vk_hybrid_batch_record_grouped_wave records a wave of resident
+// buckets as grouped GEMMs: gather all their rows into `moe_in_b`, then per
+// slab chunk one gate, one up and (after SwiGLU) one down dispatch whose tile
+// tables address every bucket's weights and rows. Down writes each bucket's
+// rows straight to its `moe_out_b` slot, so no scatter copy is needed.
+@(private)
+qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	slot: int,
+	wave: []Qwen4_Vk_Hybrid_Grouped_Entry,
+	kernels: Qwen4_Vk_Hybrid_Grouped_Kernels,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	ff := cfg.expert_ff_len
+	row_bytes := vulkan.DeviceSize(width)*size_of(f32)
+	// Gather every bucket's token rows contiguously, bucket after bucket.
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
+	filled := 0
+	wave_rows := 0
+	for entry in wave {
+		entries := batch.routes.entries[int(entry.bucket.offset):][:int(entry.bucket.count)]
+		for route in entries {
+			if filled == len(regions) {
+				vulkan.CmdCopyBuffer(command.buffer, batch.ffn_mixed_b.handle, batch.moe_in_b.handle, u32(filled), &regions[0])
+				filled = 0
+			}
+			regions[filled] = {vulkan.DeviceSize(route.token_idx)*row_bytes, vulkan.DeviceSize(wave_rows)*row_bytes, row_bytes}
+			filled += 1
+			wave_rows += 1
+		}
+	}
+	if filled > 0 {
+		vulkan.CmdCopyBuffer(command.buffer, batch.ffn_mixed_b.handle, batch.moe_in_b.handle, u32(filled), &regions[0])
+	}
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+
+	// Tile tables, ordered by slab chunk so each chunk's dispatch reads one range.
+	chunks := len(batch.grouped_sets)
+	projection_offsets := [3]u64{0, executor.up_offset, executor.down_offset}
+	projection_rows := [3]int{ff, ff, width}
+	chunk_ranges: [3][]int
+	starts: [3][dynamic]int
+	defer for &list in starts {
+		delete(list)
+	}
+	for projection in 0 ..< 3 {
+		base := slice.from_ptr(
+			(^u32)(uintptr(batch.grouped_tiles.mapped)+uintptr(qwen4_vk_hybrid_batch_grouped_region(slot, projection))),
+			QWEN4_VK_HYBRID_GROUPED_MAX_TILES*8,
+		)
+		tile := 0
+		row_tiles := qwen4_vk_hybrid_batch_ceil(projection_rows[projection], 128)
+		resize(&starts[projection], chunks+1)
+		for chunk in 0 ..< chunks {
+			starts[projection][chunk] = tile
+			row := 0
+			for entry in wave {
+				count := int(entry.bucket.count)
+				slab := &executor.slabs[int(entry.bucket.slab_index)]
+				if slab.chunk == chunk {
+					weight_base := u32(slab.offset + projection_offsets[projection])
+					out_offset := projection == 2 ? u32(entry.gpu_offset - row) : 0
+					for token := row; token < row+count; token += QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS {
+						for row_tile in 0 ..< row_tiles {
+							if tile >= QWEN4_VK_HYBRID_GROUPED_MAX_TILES {
+								return .Invalid_Argument
+							}
+							words := base[tile*8:][:8]
+							words[0] = weight_base
+							words[1] = u32(row_tile)
+							words[2] = u32(token)
+							words[3] = u32(row+count)
+							words[4] = out_offset
+							words[5] = 0
+							words[6] = 0
+							words[7] = 0
+							tile += 1
+						}
+					}
+				}
+				row += count
+			}
+		}
+		starts[projection][chunks] = tile
+		chunk_ranges[projection] = starts[projection][:]
+	}
+
+	dispatch :: proc(
+		executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, command: ^vk.Command,
+		slot, projection: int, kernel: Qwen4_Vk_Hybrid_Gemv, rows, cols: int, starts: []int,
+	) {
+		pipeline := &batch.grouped_pipes[int(kernel)]
+		vk.cmd_bind_pipeline(command, pipeline)
+		for chunk in 0 ..< len(starts)-1 {
+			count := starts[chunk+1]-starts[chunk]
+			if count == 0 {
+				continue
+			}
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.grouped_sets[chunk][projection][slot])
+			params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(starts[chunk])}
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch(command, u32(count))
+		}
+	}
+	dispatch(executor, batch, command, slot, 0, kernels.gate, ff, width, chunk_ranges[0])
+	dispatch(executor, batch, command, slot, 1, kernels.up, ff, width, chunk_ranges[1])
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, wave_rows*ff)
+	vk.cmd_barrier_compute(command)
+	dispatch(executor, batch, command, slot, 2, kernels.down, width, ff, chunk_ranges[2])
+	executor.counters.prefill_grouped_gemm_rows += u64(wave_rows)
+	if executor.profile_enabled {
+		for entry in wave {
+			if entry.bucket.count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+				executor.counters.prefill_slab_iq_gemm_rows += u64(entry.bucket.count)
+			}
+		}
+	}
+	return .None
+}
+
 @(private)
 qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -3649,14 +3940,78 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	}
 
 	// Phase 1: Resident non-promoted buckets run while SDMA fills promoted
-	// slabs and the initial offload scratch wave.
+	// slabs and the initial offload scratch wave. Multi-row buckets run as
+	// grouped GEMM waves when the layer's kernels allow it; the rest keep the
+	// per-bucket dispatches below.
 	work_limit := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES : QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS
-	{
+	grouped_kernels, grouped := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer)
+	grouped_bucket :: proc(bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min: int) -> bool {
+		return grouped && !bucket.promoted && bucket.count > 1 &&
+			!(batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min))
+	}
+	if grouped {
+		ff := cfg.expert_ff_len
+		wave_cap := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS : batch.max_tokens
+		wave: [dynamic]Qwen4_Vk_Hybrid_Grouped_Entry
+		defer delete(wave)
+		gpu_offset := 0
+		bucket_index := 0
+		for bucket_index <= len(gpu_buckets) {
+			flush := bucket_index == len(gpu_buckets)
+			rows, gate_tiles, down_tiles := 0, 0, 0
+			for entry in wave {
+				g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(int(entry.bucket.count), ff, width)
+				rows += int(entry.bucket.count)
+				gate_tiles += g
+				down_tiles += d
+			}
+			eligible := false
+			if !flush {
+				bucket := gpu_buckets[bucket_index]
+				eligible = grouped_bucket(bucket, grouped, batched_resident, resident_gemm_min)
+				if eligible {
+					g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(int(bucket.count), ff, width)
+					fits := rows+int(bucket.count) <= wave_cap && gate_tiles+g <= QWEN4_VK_HYBRID_GROUPED_MAX_TILES &&
+						down_tiles+d <= QWEN4_VK_HYBRID_GROUPED_MAX_TILES
+					flush = !fits && len(wave) > 0
+					if int(bucket.count) > wave_cap {
+						// Larger than a whole wave: leave it to the per-bucket path.
+						eligible = false
+					}
+				}
+			}
+			if flush && len(wave) > 0 {
+				slot := &batch.expert_submits[slot_index]
+				command := qwen4_vk_hybrid_batch_wait_and_begin_expert(executor, slot, layer) or_return
+				defer vk.cmd_abandon_reuse(&command)
+				qwen4_vk_hybrid_barrier_all(&command)
+				qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, &command, slot_index, wave[:], grouped_kernels) or_return
+				if err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); err != .None {
+					return qwen4_vk_hybrid_vk_failure(executor, err)
+				}
+				last_experts^ = slot.buffer
+				slot_index = 1-slot_index
+				clear(&wave)
+				continue
+			}
+			if bucket_index == len(gpu_buckets) {
+				break
+			}
+			bucket := gpu_buckets[bucket_index]
+			if eligible {
+				append(&wave, Qwen4_Vk_Hybrid_Grouped_Entry{bucket, gpu_offset})
+			}
+			gpu_offset += int(bucket.count)
+			bucket_index += 1
+		}
+	}
+	per_bucket: {
 		gpu_offset := 0
 		bucket_index := 0
 		for bucket_index < len(gpu_buckets) {
 			bucket := gpu_buckets[bucket_index]
-			if bucket.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min)) {
+			if bucket.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min)) ||
+			   (qwen4_vk_hybrid_batch_grouped_done(bucket, grouped, batched_resident, resident_gemm_min, batch.max_tokens, balanced)) {
 				gpu_offset += int(bucket.count)
 				bucket_index += 1
 				continue
@@ -3669,7 +4024,8 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 			recorded := 0
 			for bucket_index < len(gpu_buckets) && recorded < QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_BUCKETS {
 				cur := gpu_buckets[bucket_index]
-				if cur.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(cur, resident_gemm_min)) {
+				if cur.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(cur, resident_gemm_min)) ||
+				   qwen4_vk_hybrid_batch_grouped_done(cur, grouped, batched_resident, resident_gemm_min, batch.max_tokens, balanced) {
 					gpu_offset += int(cur.count)
 					bucket_index += 1
 					continue

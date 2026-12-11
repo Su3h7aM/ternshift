@@ -267,6 +267,63 @@ test_qwen4_vk_hybrid_batch_expert_rows_preserve_router_slots :: proc(t: ^testing
 	testing.expect_value(t, combine[5].output_index, u32(2))
 }
 
+// Grouped expert GEMM waves compute each expert row exactly as the
+// per-bucket GEMM does (same tile, same K order), so prefill logits must match
+// bit for bit, across IQ formats and with the down rows landing at each
+// bucket's own output slot.
+@(test)
+test_qwen4_vk_hybrid_grouped_expert_gemm_matches_per_bucket :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	shape := fx.shape
+	formats := [2][2]tensor.DType{{.IQ3_S, .IQ2_S}, {.IQ2_XXS, .IQ3_XXS}}
+	for &block, layer in fx.weights.blocks {
+		gate_dtype, down_dtype := formats[layer][0], formats[layer][1]
+		rng := Qwen4_Vk_Hybrid_Rng{state = 0x5EED_6E0B+u64(layer)*0x100}
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, down_dtype)
+	}
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !qwen4_vk_hybrid_test_make_resident(t, &executor) ||
+	   !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &fx.state, true), Qwen4_Vk_Hybrid_Error.None) ||
+	   !testing.expect_value(t, qwen4_vk_hybrid_batch_ensure(&executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	if !qwen4_vk_hybrid_batch_sdma_active(executor.batch) {
+		fmt.println("skipping grouped expert GEMM test: no dedicated transfer queue")
+		return
+	}
+	prompt := [?]i32{1, 2, 3, 5, 8, 13, 21, 34, 55, 4, 7, 11, 1, 8, 32, 17, 5, 20}
+	want := make([]f32, fx.cfg.vocab_size)
+	defer delete(want)
+	for grouped in ([2]bool{false, true}) {
+		executor.batch.grouped_disabled = !grouped
+		qwen4_state_reset(&fx.state)
+		before := executor.counters.prefill_grouped_gemm_rows
+		logits, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, true)
+		if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		rows := executor.counters.prefill_grouped_gemm_rows-before
+		if grouped {
+			testing.expectf(t, rows > 0, "grouped path must run, got %d rows", rows)
+			testing.expectf(t, qwen4_vk_hybrid_max_error(logits, want) == 0, "grouped logits differ by %v", qwen4_vk_hybrid_max_error(logits, want))
+		} else {
+			testing.expect_value(t, rows, u64(0))
+			copy(want, logits)
+		}
+	}
+	executor.batch.grouped_disabled = false
+}
+
 @(test)
 test_qwen4_vk_hybrid_mixed_iq_prefill_verify_rollback_and_decode :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
