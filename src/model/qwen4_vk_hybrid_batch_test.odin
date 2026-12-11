@@ -350,7 +350,9 @@ test_qwen4_vk_hybrid_mixed_iq_prefill_verify_rollback_and_decode :: proc(t: ^tes
 			testing.expect(t, qwen4_vk_hybrid_max_error(next_logits, want_decode) < 1.0e-5)
 			if executor.ctx.caps.timeline_semaphore {
 				testing.expect_value(t, executor.batch.verify_graph.ready_value, u64(fx.cfg.trunk_block_count))
-				testing.expect_value(t, executor.decode_graph.ready_value, u64(fx.cfg.trunk_block_count))
+				if !executor.decode_graph.predicated {
+					testing.expect_value(t, executor.decode_graph.ready_value, u64(fx.cfg.trunk_block_count))
+				}
 			}
 		} else {
 			copy(want_decode, next_logits)

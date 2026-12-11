@@ -2,6 +2,11 @@ import std;
 
 // Single-token MoE expert dispatch planner (wave64-parallel init & residency gather).
 // Replaces shaders/qwen4_moe_plan.comp.
+//
+// `layer_ready[layer + 1]` is the conditional-rendering predicate for the next
+// layer: 1 when every routed expert is resident on the GPU, 0 on a miss or an
+// invalid id. A zero stops the rest of the predicated token so the host can run
+// the missed experts before the next layer combines them.
 
 [[layout(.Std430)]]
 struct Expert {
@@ -35,6 +40,7 @@ struct Bindings {
 	[[storage(4)]]   dispatches:       [array; _]u32,
 	[[storage(5)]]   combine_weights:  [array; _]f32,
 	[[storage(6)]]   route_readback:   [array; _]u32,
+	[[storage(7)]]   layer_ready:      [array; _]u32,
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -112,6 +118,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			cs.combine_weights[top_k + 1] = cpu_count as f32;
 			cs.route_readback[readback_base] = cpu_count;
 			cs.route_readback[readback_base + 1] = valid;
+			cs.layer_ready[cs.pc.layer + 1] = cpu_count == 0 && valid == 1 ? 1 : 0;
 		}
 		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
@@ -168,5 +175,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		cs.combine_weights[top_k + 1] = cpu_count as f32;
 		cs.route_readback[readback_base] = cpu_count;
 		cs.route_readback[readback_base + 1] = valid;
+		cs.layer_ready[cs.pc.layer + 1] = cpu_count == 0 && valid == 1 ? 1 : 0;
 	}
 }

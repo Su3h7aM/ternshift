@@ -124,6 +124,38 @@ cmd_barrier_compute_to_indirect :: proc(command: ^Command) {
 	)
 }
 
+// Orders shader and host writes before a later conditional-rendering
+// predicate read, so a predicate written by an earlier dispatch or by the host
+// is visible when `cmd_begin_conditional` evaluates it.
+cmd_barrier_to_conditional :: proc(command: ^Command) {
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE, .HOST_WRITE},
+		dstAccessMask = {.CONDITIONAL_RENDERING_READ_EXT},
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer, {.COMPUTE_SHADER, .HOST}, {.CONDITIONAL_RENDERING_EXT},
+		{}, 1, &barrier, 0, nil, 0, nil,
+	)
+}
+
+// cmd_begin_conditional predicates every following dispatch in this command
+// buffer on the 32-bit word at `offset`: a zero word skips them. Transfers and
+// barriers still execute. Requires `caps.conditional_rendering` and a buffer
+// created with the CONDITIONAL_RENDERING_EXT usage.
+cmd_begin_conditional :: proc(command: ^Command, predicate: ^Buffer, offset: u64) {
+	info := vulkan.ConditionalRenderingBeginInfoEXT {
+		sType  = .CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+		buffer = predicate.handle,
+		offset = vulkan.DeviceSize(offset),
+	}
+	vulkan.CmdBeginConditionalRenderingEXT(command.buffer, &info)
+}
+
+cmd_end_conditional :: proc(command: ^Command) {
+	vulkan.CmdEndConditionalRenderingEXT(command.buffer)
+}
+
 // Orders this dispatch's writes before the next dispatch's reads.
 cmd_barrier_compute :: proc(command: ^Command) {
 	barrier := vulkan.MemoryBarrier {
@@ -431,6 +463,44 @@ cmd_submit_reuse :: proc(
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
+	return .None
+}
+
+// cmd_submit_reuse_chain queues `buffers` in order as one batch on the compute
+// queue behind `last`'s fence. Only `last` is marked in flight; every buffer
+// in the chain completes no later than it, so `cmd_wait_reuse(last)` covers
+// the whole chain.
+cmd_submit_reuse_chain :: proc(
+	ctx: ^Compute_Context,
+	buffers: []vulkan.CommandBuffer,
+	last: ^Command_Resources,
+) -> Vk_Error {
+	if ctx == nil || last == nil || last.buffer == nil || last.fence == 0 || last.in_flight ||
+	   len(buffers) == 0 || buffers[len(buffers)-1] != last.buffer {
+		return .Command_Record_Failed
+	}
+	if err := submission_status(ctx); err != .None {
+		return err
+	}
+	result := vulkan.ResetFences(ctx.device, 1, &last.fence)
+	if result != .SUCCESS {
+		for buffer in buffers {
+			metrics_cmd_discard(ctx, buffer)
+		}
+		return submission_error(ctx, result)
+	}
+	submission := [1]vulkan.SubmitInfo {
+		{sType = .SUBMIT_INFO, commandBufferCount = u32(len(buffers)), pCommandBuffers = raw_data(buffers)},
+	}
+	result = queue_submit_batch(ctx, ctx.queue, submission[:], last.fence)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		for buffer in buffers {
+			metrics_cmd_discard(ctx, buffer)
+		}
+		return submission_error(ctx, result)
+	}
+	last.in_flight = true
 	return .None
 }
 

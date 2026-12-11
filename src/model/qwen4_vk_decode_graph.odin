@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import "core:os"
 import "core:slice"
 import "core:time"
 import "vendor:vulkan"
@@ -34,6 +35,18 @@ Qwen4_Vk_Decode_Layer :: struct {
 	cpu_miss_ns:    f64,
 }
 
+// Qwen4_Vk_Decode_Graph schedules one decode token.
+//
+// With conditional rendering (`predicated`), the whole token is queued at once.
+// Each layer's route and expert command buffers are predicated on
+// `layer_ready[layer]`, which the previous layer's planner sets to 1 only when
+// all its routed experts are resident. A miss leaves the next word 0, so the
+// rest of the token skips its dispatches; the host then runs the missed experts
+// on the CPU and resubmits from the next layer. All-resident tokens make no
+// host round trip between layers.
+//
+// Without it, every layer is submitted separately and the host waits for its
+// route before the next layer.
 @(private)
 Qwen4_Vk_Decode_Graph :: struct {
 	layers:       []Qwen4_Vk_Decode_Layer,
@@ -48,7 +61,24 @@ Qwen4_Vk_Decode_Graph :: struct {
 	route_readback: vk.Buffer,
 	plan:         vk.Compute_Pipeline,
 	plan_set:     vulkan.DescriptorSet,
+	// Conditional-rendering predicates: word `layer` gates that layer, word
+	// `len(layers)` gates the tail. Host-visible so the host resets and reads it.
+	layer_ready:  vk.Buffer,
+	predicated:   bool,
+	// Keep the per-layer schedule: set by tests, or from the environment.
+	force_per_layer: bool,
+	env_per_layer:   bool,
+	chain:        []vulkan.CommandBuffer,
+	// First layer of the chain still in flight, for metrics retirement.
+	chain_first:  int,
+	// Resubmissions after a miss in the last token (diagnostics and tests).
+	resumes:      int,
 }
+
+// Setting this variable to any value forces the per-layer synchronous decode
+// schedule, for A/B comparison against the predicated one.
+@(private)
+QWEN4_DECODE_PER_LAYER_ENV :: "TERNSHIFT_QWEN4_DECODE_PER_LAYER"
 
 @(private)
 qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
@@ -108,10 +138,20 @@ qwen4_vk_decode_graph_init :: proc(
 	}
 	graph.indirect = indirect
 	executor.vram_accounted_bytes += indirect.size
-	qwen4_vk_hybrid_create_pipeline(
-		executor, &graph.plan, "qwen4_moe_plan.spv", 7, u32(size_of(Qwen4_Vk_Decode_Plan_Params)),
+	qwen4_vk_hybrid_create_buffer(
+		executor, &graph.layer_ready, u64(len(layers)+1)*size_of(u32), .Host_Visible,
+		{.STORAGE_BUFFER, .CONDITIONAL_RENDERING_EXT},
 	) or_return
-	ranges := [7]vk.Buffer_Range {
+	graph.env_per_layer = os.get_env(QWEN4_DECODE_PER_LAYER_ENV, context.temp_allocator) != ""
+	chain, chain_err := make([]vulkan.CommandBuffer, 2*len(layers)+1, executor.allocator, loc)
+	if chain_err != nil {
+		return .Out_Of_Memory
+	}
+	graph.chain = chain
+	qwen4_vk_hybrid_create_pipeline(
+		executor, &graph.plan, "qwen4_moe_plan.spv", 8, u32(size_of(Qwen4_Vk_Decode_Plan_Params)),
+	) or_return
+	ranges := [8]vk.Buffer_Range {
 		{buffer = &executor.buffers.selected_ids},
 		{buffer = &executor.buffers.selected_weights},
 		{buffer = &graph.residency},
@@ -119,6 +159,7 @@ qwen4_vk_decode_graph_init :: proc(
 		{buffer = &graph.indirect},
 		{buffer = &executor.buffers.gpu_weights},
 		{buffer = &graph.route_readback},
+		{buffer = &graph.layer_ready},
 	}
 	return qwen4_vk_hybrid_make_static_set(executor, &graph.plan, &graph.plan_set, ranges[:])
 }
@@ -140,6 +181,8 @@ qwen4_vk_decode_graph_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	vk.destroy_buffer(&executor.ctx, &graph.residency)
 	vk.destroy_buffer(&executor.ctx, &graph.indirect)
 	vk.destroy_buffer(&executor.ctx, &graph.route_readback)
+	vk.destroy_buffer(&executor.ctx, &graph.layer_ready)
+	delete(graph.chain, executor.allocator, loc)
 	delete(graph.layers, executor.allocator, loc)
 	delete(graph.groups, executor.allocator, loc)
 	graph^ = {}
@@ -154,6 +197,12 @@ qwen4_vk_decode_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4
 	if err := vk.cmd_wait_reuse(&executor.ctx, graph.pending); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
+	if graph.predicated {
+		for &layer in graph.layers[graph.chain_first:] {
+			vk.metrics_cmd_retire(&executor.ctx, layer.route.buffer)
+			vk.metrics_cmd_retire(&executor.ctx, layer.experts.buffer)
+		}
+	}
 	for &layer in graph.layers[:graph.submitted] {
 		vk.metrics_cmd_retire(&executor.ctx, layer.route.buffer)
 		if layer.experts.in_flight {
@@ -161,6 +210,7 @@ qwen4_vk_decode_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4
 			vk.metrics_cmd_retire(&executor.ctx, layer.experts.buffer)
 		}
 	}
+	graph.chain_first = len(graph.layers)
 	graph.pending = nil
 	graph.submitted = 0
 	return .None
@@ -225,6 +275,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 	defer vk.cmd_abandon_reuse(&command)
 	qwen4_vk_hybrid_host_to_compute(&command)
 	qwen4_vk_hybrid_barrier_all(&command)
+	qwen4_vk_decode_graph_begin_predicate(executor, &command, layer)
 	cfg := &executor.weights.cfg
 	has_ple := block.has_ple
 	if layer == 0 {
@@ -240,6 +291,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 	}
 	qwen4_vk_hybrid_record_dense_block(executor, &command, layer, pos, layer != 0 && !has_ple, copy_expert_input = true) or_return
 	qwen4_vk_decode_graph_plan(executor, &command, layer) or_return
+	qwen4_vk_decode_graph_end_predicate(executor, &command)
 	qwen4_vk_decode_graph_end(executor, &command, &slots.route) or_return
 	slots.route_cached = cacheable
 	return .None
@@ -261,7 +313,12 @@ qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	}
 	defer vk.cmd_abandon_reuse(&command)
 	vk.cmd_barrier_compute_to_indirect(&command)
+	// The route buffer's barrier already made `layer_ready[layer]` visible.
+	if executor.decode_graph.predicated {
+		vk.cmd_begin_conditional(&command, &executor.decode_graph.layer_ready, u64(layer)*size_of(u32))
+	}
 	qwen4_vk_hybrid_record_gpu_experts_batched(executor, &command, layer, indirect = true) or_return
+	qwen4_vk_decode_graph_end_predicate(executor, &command)
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
 	slots.experts_cached = cacheable
 	return .None
@@ -279,14 +336,36 @@ qwen4_vk_decode_graph_record_tail :: proc(
 	defer vk.cmd_abandon_reuse(&command)
 	qwen4_vk_hybrid_host_to_compute(&command)
 	qwen4_vk_hybrid_barrier_all(&command)
+	qwen4_vk_decode_graph_begin_predicate(executor, &command, len(executor.decode_graph.layers))
 	cfg := &executor.weights.cfg
 	qwen4_vk_hybrid_dispatch_combine(executor, &command, cfg.embedding_length, cfg.expert_used_count, false, device_route = true) or_return
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_dispatch_hc_fused(executor, &command, executor.layers[len(executor.layers)-1].hc_ffn.post, 1)
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_record_decode_tail(executor, &command, hidden, compute_logits, argmax) or_return
+	qwen4_vk_decode_graph_end_predicate(executor, &command)
 	vk.cmd_barrier_host_read(&command)
 	return qwen4_vk_decode_graph_end(executor, &command, slot)
+}
+
+// qwen4_vk_decode_graph_begin_predicate gates the rest of the buffer on
+// `layer_ready[index]`. Skipped buffers still run their transfers; those only
+// re-copy unchanged data or are rewritten when the layer is resubmitted.
+@(private)
+qwen4_vk_decode_graph_begin_predicate :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, index: int) {
+	graph := &executor.decode_graph
+	if !graph.predicated {
+		return
+	}
+	vk.cmd_barrier_to_conditional(command)
+	vk.cmd_begin_conditional(command, &graph.layer_ready, u64(index)*size_of(u32))
+}
+
+@(private)
+qwen4_vk_decode_graph_end_predicate :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command) {
+	if executor.decode_graph.predicated {
+		vk.cmd_end_conditional(command)
+	}
 }
 
 @(private)
@@ -411,6 +490,16 @@ qwen4_vk_decode_graph_run :: proc(
 	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	total_start := qwen4_vk_hybrid_tick(executor)
 	graph := &executor.decode_graph
+	// Route verification needs every layer's route on the host.
+	predicated := executor.ctx.caps.conditional_rendering && !executor.verify_route &&
+		!graph.force_per_layer && !graph.env_per_layer
+	if predicated != graph.predicated {
+		graph.predicated = predicated
+		for &slots in graph.layers {
+			slots.route_cached = false
+			slots.experts_cached = false
+		}
+	}
 	slabs := executor.residency.slab_for_expert
 	mem.copy(graph.residency.mapped, raw_data(slabs), len(slabs)*size_of(i32))
 	promotions: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int
@@ -429,6 +518,34 @@ qwen4_vk_decode_graph_run :: proc(
 		qwen4_vk_decode_graph_record_experts(executor, layer) or_return
 	}
 	qwen4_vk_decode_graph_record_tail(executor, state.hidden, compute_logits, argmax) or_return
+	if graph.predicated {
+		qwen4_vk_decode_graph_run_predicated(executor, state, scratch, pool) or_return
+	} else {
+		qwen4_vk_decode_graph_run_per_layer(executor, state, scratch, pool) or_return
+	}
+	route_start := qwen4_vk_hybrid_tick(executor)
+	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:])
+	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
+	qwen4_vk_decode_graph_wait(executor) or_return
+	if count > 0 {
+		upload_start := qwen4_vk_hybrid_tick(executor)
+		for slab in promotions[:count] {
+			queued += 1
+			qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
+		}
+		qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
+	}
+	qwen4_vk_hybrid_elapsed(executor, total_start, &executor.profile.total_ns)
+	return .None
+}
+
+// qwen4_vk_decode_graph_run_per_layer submits each layer separately and waits
+// for its route before submitting the next one. It leaves the tail in flight.
+@(private)
+qwen4_vk_decode_graph_run_per_layer :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
+) -> Qwen4_Vk_Hybrid_Error {
+	graph := &executor.decode_graph
 	for &slots, layer in graph.layers {
 		graph.ready_value += 1
 		if submit_err := vk.cmd_submit_reuse(&executor.ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
@@ -448,18 +565,67 @@ qwen4_vk_decode_graph_run :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
 	graph.pending = &graph.tail
-	route_start := qwen4_vk_hybrid_tick(executor)
-	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:])
-	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
-	qwen4_vk_decode_graph_wait(executor) or_return
-	if count > 0 {
-		upload_start := qwen4_vk_hybrid_tick(executor)
-		for slab in promotions[:count] {
-			queued += 1
-			qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
-		}
-		qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
-	}
-	qwen4_vk_hybrid_elapsed(executor, total_start, &executor.profile.total_ns)
 	return .None
+}
+
+// qwen4_vk_decode_graph_run_predicated queues every remaining layer as one
+// submission and the tail right behind it. When a layer's planner reports a CPU
+// expert, the rest of the queued work skips its dispatches; the host waits,
+// runs that layer's CPU experts and requeues from the next layer. It returns
+// with all layers complete and the tail in flight, so residency accounting
+// overlaps the tail.
+@(private)
+qwen4_vk_decode_graph_run_predicated :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
+) -> Qwen4_Vk_Hybrid_Error {
+	graph := &executor.decode_graph
+	layers := len(graph.layers)
+	last := &graph.layers[layers-1].experts
+	ready := slice.from_ptr((^u32)(graph.layer_ready.mapped), layers+1)
+	slice.zero(ready)
+	for &slots in graph.layers {
+		slots.cpu_miss_ns = 0
+	}
+	graph.resumes = 0
+	start := 0
+	for {
+		ready[start] = 1
+		count := 0
+		for &slots in graph.layers[start:] {
+			graph.chain[count] = slots.route.buffer
+			graph.chain[count+1] = slots.experts.buffer
+			count += 2
+		}
+		if submit_err := vk.cmd_submit_reuse_chain(&executor.ctx, graph.chain[:count], last); submit_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+		}
+		graph.pending = last
+		graph.chain_first = start
+		executor.counters.expert_dispatches += u64((layers-start)*(2*len(graph.groups)+5))
+		if submit_err := vk.cmd_submit_reuse(&executor.ctx, &graph.tail); submit_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+		}
+		graph.pending = &graph.tail
+		wait_start := qwen4_vk_hybrid_tick(executor)
+		if wait_err := vk.cmd_wait_reuse(&executor.ctx, last); wait_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+		}
+		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
+		stop := start
+		for stop < layers && ready[stop+1] == 1 {
+			stop += 1
+		}
+		if stop == layers {
+			return .None
+		}
+		// Layer `stop` ran and reported a CPU expert or an invalid route; the
+		// skipped tail must retire before the chain is requeued.
+		qwen4_vk_decode_graph_wait(executor) or_return
+		qwen4_vk_decode_graph_cpu(executor, stop, state.scratch.mixed, scratch, pool) or_return
+		if qwen4_vk_decode_graph_readback(executor, stop)[0] == 0 {
+			return .Unsupported_Weights
+		}
+		graph.resumes += 1
+		start = stop + 1
+	}
 }

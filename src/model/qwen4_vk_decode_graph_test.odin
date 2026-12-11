@@ -170,6 +170,18 @@ test_qwen4_cold_fill_budget_splits_from_eviction_cap :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
+	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = true)
+}
+
+// The predicated schedule must match the host-planned forward exactly while
+// stopping and resuming once per token at the layer with a CPU expert.
+@(test)
+test_qwen4_vk_decode_graph_predicated_mixed_residency :: proc(t: ^testing.T) {
+	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = false)
+}
+
+@(private = "file")
+run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {
 		return
@@ -204,6 +216,11 @@ test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 	if !testing.expect(t, qwen4_vk_decode_graph_supported(&executor), "fixture must exercise the device planner") {
 		return
 	}
+	if !per_layer && !executor.ctx.caps.conditional_rendering {
+		fmt.println("skipping predicated decode graph test: conditional rendering unavailable")
+		return
+	}
+	executor.decode_graph.force_per_layer = per_layer
 
 	reference, state_err := qwen4_state_init(&fixture.weights, shape.seq)
 	if !testing.expect_value(t, state_err, Qwen4_Error.None) {
@@ -224,7 +241,13 @@ test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 		copy(device_logits[pos][:], logits)
 		copy(device_residual[pos][:], fixture.state.res_hc)
 	}
-	testing.expect_value(t, executor.decode_graph.ready_value, u64(len(tokens)*len(fixture.weights.blocks)))
+	testing.expect_value(t, executor.decode_graph.predicated, !per_layer)
+	if per_layer {
+		testing.expect_value(t, executor.decode_graph.ready_value, u64(len(tokens)*len(fixture.weights.blocks)))
+	} else {
+		testing.expect_value(t, executor.decode_graph.ready_value, u64(0))
+		testing.expect_value(t, executor.decode_graph.resumes, 1)
+	}
 	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(len(tokens)*len(placements)))
 	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(len(tokens)))
 	testing.expect_value(t, executor.decode_graph.layers[0].route.reuse_count, u64(1))

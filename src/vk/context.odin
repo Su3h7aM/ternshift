@@ -68,6 +68,9 @@ Device_Caps :: struct {
 	integer_dot_product_8bit_signed_accelerated:         bool,
 	integer_dot_product_16bit_signed_accelerated:        bool,
 	memory_budget_supported:                             bool,
+	// VK_EXT_conditional_rendering with the conditionalRendering feature:
+	// dispatches can be predicated on a GPU-written word.
+	conditional_rendering:                               bool,
 }
 
 // One GPU heap as reported by VK_EXT_memory_budget.
@@ -649,6 +652,17 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		ctx.physical_device,
 		vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME,
 	)
+	if device_extension_supported(physical, vulkan.EXT_CONDITIONAL_RENDERING_EXTENSION_NAME) {
+		conditional := vulkan.PhysicalDeviceConditionalRenderingFeaturesEXT {
+			sType = .PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+		}
+		supported := vulkan.PhysicalDeviceFeatures2 {
+			sType = .PHYSICAL_DEVICE_FEATURES_2,
+			pNext = &conditional,
+		}
+		vulkan.GetPhysicalDeviceFeatures2(physical, &supported)
+		ctx.caps.conditional_rendering = bool(conditional.conditionalRendering)
+	}
 }
 
 @(private)
@@ -734,7 +748,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		queue_count += 1
 	}
 
-	extension_names: [5]cstring
+	extension_names: [6]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
@@ -761,7 +775,18 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		subgroupSizeControl = b32(ctx.caps.subgroup_size_control),
 		computeFullSubgroups = b32(ctx.caps.compute_full_subgroups),
 	}
+	conditional_features := vulkan.PhysicalDeviceConditionalRenderingFeaturesEXT {
+		sType = .PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+		conditionalRendering = true,
+	}
+	if ctx.caps.conditional_rendering {
+		conditional_features.pNext = features.pNext
+		features.pNext = &conditional_features
+		extension_names[extension_count] = vulkan.EXT_CONDITIONAL_RENDERING_EXTENSION_NAME
+		extension_count += 1
+	}
 	if ctx.caps.subgroup_size_control || ctx.caps.compute_full_subgroups {
+		subgroup_control.pNext = features.pNext
 		features.pNext = &subgroup_control
 		if min(ctx.api_version, ctx.caps.api_version) < vulkan.API_VERSION_1_3 {
 			extension_names[extension_count] = vulkan.EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
