@@ -1,6 +1,15 @@
 import std;
 import subgroups;
 
+enum ValueLoad {
+	AfterScore,
+	BeforeScore,
+}
+
+feature PrefillSpec {
+	Values: ValueLoad,
+}
+
 // LFM3 gated grouped-query Flash-Attention for prefill (BQ=32, BK=32, online softmax).
 // Replaces shaders/lfm3_flash_attn_prefill.comp (+ _portable/_subgroup).
 // Uses 36.6 KiB LDS (reuses tile_kv for K then V), fitting within both 48 KiB (T4)
@@ -36,13 +45,19 @@ const K_VEC_STRIDE: u32 = 33;
 const NEG_INF: f32 = -3.402823466e38;
 const LOG2E: f32 = 1.4426950408889634;
 
+fn unpack_kv_vec4(packed: u32x2) -> f32x4 {
+	let lo = std::unpack_half2x16(packed.x);
+	let hi = std::unpack_half2x16(packed.y);
+	return f32x4 { lo.x, lo.y, hi.x, hi.y };
+}
+
+fn load_kv_half(words: &storage [array; _]u32, vec4_idx: u32) -> u32x2 {
+	return u32x2 { words[vec4_idx * 2], words[vec4_idx * 2 + 1] };
+}
+
 fn load_kv_vec4(words: &storage [array; _]u32, vec4_idx: u32, is_f16: u32) -> f32x4 {
 	if is_f16 != 0 {
-		let w0 = words[vec4_idx * 2];
-		let w1 = words[vec4_idx * 2 + 1];
-		let lo = std::unpack_half2x16(w0);
-		let hi = std::unpack_half2x16(w1);
-		return f32x4 { lo.x, lo.y, hi.x, hi.y };
+		return unpack_kv_vec4(load_kv_half(words, vec4_idx));
 	}
 	let b = vec4_idx * 4;
 	return f32x4 {
@@ -130,6 +145,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
 	let cache_head = kv_head * head_dim;
 	let last_key = cs.pc.start_pos + n_tokens - 1;
+	let prefetch_values = PrefillSpec.Values == .BeforeScore && chunks == MAX_DIM_VEC && cs.pc.kv_cache_f16 != 0;
+	let stage_key = tid / MAX_DIM_VEC;
+	let stage_vec = tid % MAX_DIM_VEC;
 
 	// Stage Q tile [32][chunks].
 	let q_vectors = BQ * chunks;
@@ -174,6 +192,17 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			tile_kv[sk * K_VEC_STRIDE + ch] = load_kv_vec4(&cs.k_data, src + ch, cs.pc.kv_cache_f16);
 		}
 		subgroups::wg_barrier();
+
+		let values_a = u32x2 { 0, 0 };
+		let values_b = u32x2 { 0, 0 };
+		workgroup if prefetch_values {
+			let key_a = std::min(tile_start + stage_key, last_key);
+			let key_b = std::min(tile_start + stage_key + BK / 2, last_key);
+			let vec_a = ((key_a * kv_dim + cache_head) >> 2) + stage_vec;
+			let vec_b = ((key_b * kv_dim + cache_head) >> 2) + stage_vec;
+			values_a = load_kv_half(&cs.v_data, vec_a);
+			values_b = load_kv_half(&cs.v_data, vec_b);
+		}
 
 		// S = Q K^T: one key against two query rows per lane.
 		let s0: f32 = 0.0;
@@ -255,12 +284,17 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		acc_a = acc_a * corr;
 		acc_b = acc_b * corr;
 
-		for let idx: u32 = tid; idx < BK * chunks; idx += 512 {
-			let sk = idx / chunks;
-			let ch = idx - sk * chunks;
-			let k_abs = std::min(tile_start + sk, last_key);
-			let src = (k_abs * kv_dim + cache_head) >> 2;
-			tile_kv[sk * K_VEC_STRIDE + ch] = load_kv_vec4(&cs.v_data, src + ch, cs.pc.kv_cache_f16);
+		workgroup if prefetch_values {
+			tile_kv[stage_key * K_VEC_STRIDE + stage_vec] = unpack_kv_vec4(values_a);
+			tile_kv[(stage_key + BK / 2) * K_VEC_STRIDE + stage_vec] = unpack_kv_vec4(values_b);
+		} else {
+			for let idx: u32 = tid; idx < BK * chunks; idx += 512 {
+				let sk = idx / chunks;
+				let ch = idx - sk * chunks;
+				let k_abs = std::min(tile_start + sk, last_key);
+				let src = (k_abs * kv_dim + cache_head) >> 2;
+				tile_kv[sk * K_VEC_STRIDE + ch] = load_kv_vec4(&cs.v_data, src + ch, cs.pc.kv_cache_f16);
+			}
 		}
 		subgroups::wg_barrier();
 
@@ -302,3 +336,4 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	}
 }
+

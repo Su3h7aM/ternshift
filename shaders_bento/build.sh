@@ -40,11 +40,18 @@ compile_lib quant_iq
 
 # 2. Family A1: Unified K-quant / Q8_0 / BF16 Prefill GEMM (5 GLSL .comp deleted)
 compile_kernel gemm_k
-link_spv gemm_q4_k.spv       --feature=GemmSpec.Format=Q4_K "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
-link_spv gemm_q5_k.spv       --feature=GemmSpec.Format=Q5_K "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
-link_spv gemm_q6_k.spv       --feature=GemmSpec.Format=Q6_K "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
-link_spv qwen4_gemm_q8_0.spv --feature=GemmSpec.Format=Q8_0 "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
-link_spv qwen4_gemm_bf16.spv --feature=GemmSpec.Format=BF16 "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
+for pair in "Q4_K:gemm_q4_k" "Q5_K:gemm_q5_k" "Q6_K:gemm_q6_k" "Q8_0:qwen4_gemm_q8_0" "BF16:qwen4_gemm_bf16"; do
+  fmt="${pair%%:*}"
+  out="${pair##*:}"
+  link_spv "$out.spv" --feature="GemmSpec.Format=$fmt" --feature=GemmSpec.Header=Slice \
+    "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
+done
+for pair in "Q4_K:q4_k" "Q5_K:q5_k"; do
+  fmt="${pair%%:*}"
+  out="${pair##*:}"
+  link_spv "lfm3_gemm_${out}_reuse_header.spv" --feature="GemmSpec.Format=$fmt" --feature=GemmSpec.Header=Block \
+    "$SBC_DIR/gemm_k.sbc" "$SBC_DIR/quant_k.sbc"
+done
 
 # 3. Family A2: Unified IQ Prefill GEMM (8 GLSL .comp deleted; IQ3_S/IQ2_S tiled 128x64)
 compile_kernel gemm_iq
@@ -171,7 +178,8 @@ compile_kernel qwen4_lmhead_shortlist_q6_k
 link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_flash_attn_prefill
-link_spv_variants lfm3_flash_attn_prefill "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_flash_attn_prefill --feature=PrefillSpec.Values=AfterScore "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_flash_attn_prefill_values --feature=PrefillSpec.Values=BeforeScore "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_gqa_attn
 link_spv_variants lfm3_gqa_attn "$SBC_DIR/lfm3_gqa_attn.sbc" "$SBC_DIR/subgroups.sbc"

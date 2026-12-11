@@ -717,12 +717,23 @@ lfm3_run_attention :: proc(
 	n_tokens, start_pos, swa_window: int,
 	has_gate, f16_cache: u32,
 	seed: u32,
+	prefill_shader := "",
 ) {
+	shader_name := "lfm3_gqa_attn.spv"
+	bindings := 10
+	push_size := u32(size_of(Lfm3_Attn_Params))
+	groups := u32(n_tokens * LFM3_N_HEAD)
+	if prefill_shader != "" {
+		shader_name = prefill_shader
+		bindings = 5
+		push_size = u32(offset_of(Lfm3_Attn_Params, n_rot))
+		groups = u32(((n_tokens + 31) / 32) * LFM3_N_HEAD)
+	}
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_gqa_attn.spv",
-		10,
-		u32(size_of(Lfm3_Attn_Params)),
+		shader_name,
+		bindings,
+		push_size,
 	)
 	if !ok {
 		return
@@ -853,27 +864,11 @@ lfm3_run_attention :: proc(
 		kv_cache_f16 = f16_cache,
 		scale        = cfg.scale,
 	}
-	dispatching := lfm3_dispatch(
-		t,
-		&gpu,
-		[]^Buffer {
-			&buffer_q,
-			&buffer_out,
-			&buffer_k_cache,
-			&buffer_v_cache,
-			&buffer_gate,
-			&buffer_dummy,
-			&buffer_dummy,
-			&buffer_dummy,
-			&buffer_dummy,
-			&buffer_dummy,
-		},
-		&params,
-		u32(size_of(params)),
-		u32(n_tokens*LFM3_N_HEAD),
-		1,
-		1,
-	)
+	buffers := [?]^Buffer{
+		&buffer_q, &buffer_out, &buffer_k_cache, &buffer_v_cache, &buffer_gate,
+		&buffer_dummy, &buffer_dummy, &buffer_dummy, &buffer_dummy, &buffer_dummy,
+	}
+	dispatching := lfm3_dispatch(t, &gpu, buffers[:bindings], &params, push_size, groups, 1, 1)
 	if !dispatching {
 		return
 	}
@@ -902,6 +897,14 @@ lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 	// Full causal prefill reading a packed F16 KV cache.
 	lfm3_run_attention(t, 5, 64, 0, 0, 1, 0x3004)
 	lfm3_run_attention(t, 1, 4098, 0, 1, 1, 0x3005)
+}
+
+@(test)
+lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
+	shader := "lfm3_flash_attn_prefill_values.spv"
+	lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101, shader)
+	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102, shader)
+	lfm3_run_attention(t, 37, 47, 17, 0, 0, 0x3103, shader)
 }
 
 // ---------------------------------------------------------------------------

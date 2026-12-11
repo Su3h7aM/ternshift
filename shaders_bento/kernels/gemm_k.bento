@@ -22,8 +22,14 @@ enum KFormat {
 	BF16,
 }
 
+enum HeaderLoad {
+	Slice,
+	Block,
+}
+
 feature GemmSpec {
 	Format: KFormat,
+	Header: HeaderLoad,
 }
 
 const TILE_ROWS: u32 = 128;
@@ -290,11 +296,15 @@ fn main(cs: BindingsWords) with (wg: std::WorkGroup) {
 			thread if stages_weight {
 				const if GemmSpec.Format == .Q4_K {
 					let base_w = (row_block + (next >> 3)) * (quant_k::Q4K_BLOCK_VECTORS * 4);
-					w_header = load_u32x4_from_words(&cs.weights, base_w);
+					if GemmSpec.Header == .Slice || (next & 7) == 0 {
+						w_header = load_u32x4_from_words(&cs.weights, base_w);
+					}
 					w_qs = load_u32x4_from_words(&cs.weights, base_w + (1 + (next & 7)) * 4);
 				} else const if GemmSpec.Format == .Q5_K {
 					let base_w = (row_block + (next >> 3)) * (quant_k::Q5K_BLOCK_VECTORS * 4);
-					w_header = load_u32x4_from_words(&cs.weights, base_w);
+					if GemmSpec.Header == .Slice || (next & 7) == 0 {
+						w_header = load_u32x4_from_words(&cs.weights, base_w);
+					}
 					w_qh_v = load_u32x4_from_words(&cs.weights, base_w + (1 + (next & 1)) * 4);
 					w_qs = load_u32x4_from_words(&cs.weights, base_w + (3 + (next & 7)) * 4);
 				} else const if GemmSpec.Format == .Q6_K {

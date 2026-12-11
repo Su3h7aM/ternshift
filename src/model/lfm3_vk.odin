@@ -1149,7 +1149,7 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_res_norm.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_qk_norm_rope_kv.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 10, size_of(Lfm3_Vk_Attn_Decode_Params), &pipes.attn) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_flash_attn_prefill.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_flash_attn_prefill_values.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_in_proj_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
@@ -1161,8 +1161,8 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q4) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q5) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q6) or_return
-	lfm3_vk_load_pipeline(ex, "gemm_q4_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q4) or_return
-	lfm3_vk_load_pipeline(ex, "gemm_q5_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q5) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gemm_q4_k_reuse_header.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q4) or_return
+	lfm3_vk_load_pipeline(ex, "lfm3_gemm_q5_k_reuse_header.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemm_q6_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q6) or_return
 	return .None
 }
