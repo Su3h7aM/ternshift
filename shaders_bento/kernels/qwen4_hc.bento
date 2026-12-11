@@ -39,7 +39,6 @@ fn silu(x: f32) -> f32 {
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let red_scratch: workgroup [array; 64]f32;
-	let res_sh: workgroup [array; 2048]f32;
 	let lane = wg.thread.id.x;
 	let index = wg.id.x * 64 + lane;
 	let width = cs.pc.width;
@@ -70,7 +69,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 		let sq0: f32 = 0.0;
 		let sq1: f32 = 0.0;
-		let use_lds = width <= 2048;
 		let base_ch: u32 = 0;
 		workgroup for ; base_ch + 128 <= width; base_ch += 128 {
 			let c0 = base_ch + lane;
@@ -85,10 +83,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				cs.residual[d0] = v0;
 				cs.residual[d1] = v1;
 			}
-			workgroup if use_lds {
-				res_sh[c0] = v0;
-				res_sh[c1] = v1;
-			}
 			sq0 = std::fma(v0, v0, sq0);
 			sq1 = std::fma(v1, v1, sq1);
 		}
@@ -101,9 +95,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					v0 = std::fma(cs.expand_input[token * width + c0], injection, v0);
 					cs.residual[d0] = v0;
 				}
-				if use_lds {
-					res_sh[c0] = v0;
-				}
 				sq0 = std::fma(v0, v0, sq0);
 			}
 		}
@@ -115,8 +106,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		for let c: u32 = lane; c < width; c += 64 {
 			let d0 = data_base + c;
 			let w0 = weight_base + c;
-			let rv = use_lds ? res_sh[c] : cs.residual[d0];
-			let n0 = rv * inv_rms;
+			let n0 = cs.residual[d0] * inv_rms;
 			let nw = cs.norm_weight[w0];
 			cs.normed[d0] = n0 * nw;
 			if mtp_rmsnorm {
