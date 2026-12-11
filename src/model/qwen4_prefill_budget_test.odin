@@ -139,10 +139,11 @@ test_qwen4_qsa_slices_follow_position :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_verify_prefers_per_token_gemv :: proc(t: ^testing.T) {
 	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, 2))
-	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.BF16, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
+	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
+	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.BF16, 2))
 	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, 3))
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, 4))
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.BF16, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1))
+	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1))
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q6_K, 2))
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q5_K, 2))
 }

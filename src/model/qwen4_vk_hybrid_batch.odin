@@ -2264,15 +2264,16 @@ qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, 
 // RX 580 (GSQ-RCO, M=2 verify) the GEMV-M kernels ran at 21 GB/s (IQ4_XS),
 // 20 GB/s (BF16) and 38 GB/s (Q8_0) against 163, 108 and 126 GB/s for the
 // single-token GEMV, so M single-token passes cost less up to M=5 for IQ4_XS
-// and BF16 and up to M=3 for Q8_0. The single-token path is also exactly the
-// M=1 arithmetic.
+// and up to M=3 for Q8_0. Their shared-strip GEMV-M still measured 52 and
+// 34 GB/s; BF16's reached 87 GB/s and beats the per-token GEMV, so BF16
+// keeps GEMV-M. The single-token path is also exactly the M=1 arithmetic.
 @(private)
 qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int, force_gemv_m := false) -> bool {
 	if force_gemv_m {
 		return false
 	}
 	#partial switch kernel {
-	case .IQ4_XS, .BF16:
+	case .IQ4_XS:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	case .Q8_0:
 		return tokens <= 3
