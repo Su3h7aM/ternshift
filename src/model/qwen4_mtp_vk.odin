@@ -2,6 +2,7 @@ package model
 
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:sys/linux"
 import "core:time"
 import "vendor:vulkan"
@@ -223,6 +224,33 @@ Qwen4_Mtp_Vk_Pipelines :: struct {
 	argmax:    vk.Compute_Pipeline,
 }
 
+// QWEN4_MTP_KV_PREFILL_ROWS bounds one batched MTP KV prefill chunk: the
+// token-major scratch of `Qwen4_Mtp_Kv_Batch` is sized for it.
+QWEN4_MTP_KV_PREFILL_ROWS :: 64
+
+// Qwen4_Mtp_Kv_Batch runs the MTP KV prefill over a chunk of tokens at once:
+// grouped GEMMs for the projections and token-axis HC, input and QSA
+// dispatches, instead of about twelve single-row dispatches per token.
+@(private)
+Qwen4_Mtp_Kv_Batch :: struct {
+	ready:         bool,
+	gemm:          [5]vk.Compute_Pipeline, // Q4_K, Q5_K, Q6_K, Q8_0, BF16
+	hc_norm:       vk.Compute_Pipeline,
+	x_in:          vk.Buffer,
+	res:           vk.Buffer,
+	normed:        vk.Buffer,
+	normed_down:   vk.Buffer,
+	raw:           vk.Buffer,
+	proj:          vk.Buffer,
+	ones:          vk.Buffer,
+	gate:          vk.Buffer,
+	mixed:         vk.Buffer,
+	query:         vk.Buffer,
+	key:           vk.Buffer,
+	value:         vk.Buffer,
+	index_query:   vk.Buffer,
+}
+
 @(private)
 Qwen4_Mtp_Vk_Buffers :: struct {
 	// Dense weights, device-local, tail padded.
@@ -332,6 +360,9 @@ Qwen4_Mtp_Vk_Profile :: struct {
 // It borrows the GGUF mapping through its weights, which must outlive it.
 Qwen4_Mtp_Vk_State :: struct {
 	allocator:          mem.Allocator,
+	kv_batch:           Qwen4_Mtp_Kv_Batch,
+	// Keeps the per-token KV prefill (`TERNSHIFT_QWEN4_MTP_KV_PER_TOKEN=1`).
+	kv_batch_disabled:  bool,
 	ctx:                vk.Compute_Context,
 	ctx_owned:          bool,
 	ready:              bool,
@@ -511,6 +542,7 @@ qwen4_mtp_vk_init :: proc(
 
 	built: Qwen4_Mtp_Vk_State
 	built.allocator = allocator
+	built.kv_batch_disabled = os.get_env("TERNSHIFT_QWEN4_MTP_KV_PER_TOKEN", context.temp_allocator) != ""
 	built.dims = dims
 	built.block = weights.block
 	built.max_seq = max_seq
@@ -607,6 +639,10 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		for pipe in pipelines {
 			vk.destroy_compute_pipeline(&state.ctx, pipe)
 		}
+		for &pipe in state.kv_batch.gemm {
+			vk.destroy_compute_pipeline(&state.ctx, &pipe)
+		}
+		vk.destroy_compute_pipeline(&state.ctx, &state.kv_batch.hc_norm)
 	}
 	if state.moe.allocator.procedure != nil {
 		qwen4_moe_cpu_scratch_destroy(&state.moe, loc)
@@ -1697,6 +1733,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	}
 	if gpu_moe {
 		qwen4_mtp_gpu_allocate(state)
+		mtp_kv_batch_allocate(state)
 	} else {
 		mtp_alloc(state, &b.cpu_partial, u64(d.width)*size_of(f32), .Staging)
 	}
@@ -2115,14 +2152,14 @@ mtp_stage_embedding :: proc(dst: []f32, view: Tensor_View, token: i32) -> bool {
 }
 
 @(private)
-mtp_prefill_rows :: proc(state: ^Qwen4_Mtp_Vk_State, remaining: int, row_work: u64) -> int {
+mtp_prefill_rows :: proc(state: ^Qwen4_Mtp_Vk_State, remaining: int, row_work: u64, max_rows := QWEN4_MTP_KV_BATCH_MAX) -> int {
 	budget := &state.kv_prefill_budget
 	policy := vk.submit_policy(state.ctx.low_priority)
-	if budget.class_max == 0 || budget.policy != policy {
+	if budget.class_max == 0 || budget.policy != policy || budget.class_max != row_work*u64(max_rows) {
 		seed := state.ctx.low_priority ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
-		budget^ = vk.submit_budget_init(policy, seed, row_work * QWEN4_MTP_KV_BATCH_MAX)
+		budget^ = vk.submit_budget_init(policy, seed, row_work * u64(max_rows))
 	}
-	return vk.submit_budget_rows(budget^, min(remaining, QWEN4_MTP_KV_BATCH_MAX), 0, row_work)
+	return vk.submit_budget_rows(budget^, min(remaining, max_rows), 0, row_work)
 }
 
 @(private)
@@ -2167,8 +2204,14 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	state.err = .None
 	state.submit.timing = &state.kv_prefill_timing
 	defer state.submit.timing = nil
+	// Batch the chunk when its index-key rows can be bound at their cache
+	// offset; otherwise record one token at a time.
+	idx_bytes := u64(dims.idx_dim*size_of(f32))
+	alignment := max(state.ctx.caps.min_storage_buffer_offset_alignment, 1)
+	batched := state.kv_batch.ready && idx_bytes%alignment == 0 && !state.kv_batch_disabled
+	max_rows := batched ? QWEN4_MTP_KV_PREFILL_ROWS : QWEN4_MTP_KV_BATCH_MAX
 	for offset := 0; offset < len(next_tokens); {
-		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work)
+		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work, max_rows)
 		raw := mtp_host_f32(gpu.raw_input, chunk*embed_stride)
 		for i in 0 ..< chunk {
 			if !mtp_stage_embedding(raw[i*embed_stride:][:embed_stride], token_embd, next_tokens[offset+i]) {
@@ -2180,7 +2223,15 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
 		state.kv_prefill_timing.duration = {}
-		for i in 0 ..< chunk {
+		if batched {
+			qwen4_mtp_vk_record_kv_batch(
+				state, &cmd, start_pos+offset, chunk,
+				mtp_whole(h_buf^), u32((h_row_base+offset)*dims.hidden),
+				mtp_whole(gpu.raw_input), 0,
+				token_embd.dtype == .IQ4_NL,
+			)
+		}
+		for i in 0 ..< (batched ? 0 : chunk) {
 			qwen4_mtp_vk_record_kv_one(
 				state, &cmd, start_pos+offset+i,
 				mtp_whole(h_buf^), u32((h_row_base+offset+i)*dims.hidden),
@@ -2359,4 +2410,221 @@ mtp_hc_mix_gpu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, norme
 	dummy := mtp_whole(state.bufs.dummy)
 	binds := [9]Qwen4_Mtp_Vk_Bind{dummy, dummy, dummy, mtp_whole(gate), mtp_whole(normed), mtp_whole(state.bufs.ones), mtp_whole(mixed), dummy, dummy}
 	mtp_dispatch(state, cmd, &state.pipes.hc, binds[:], &params, size_of(params), u32((d.width+63)/64), 1)
+}
+
+// mtp_kv_batch_load loads the batched KV prefill pipelines. Any failure only
+// leaves the per-token path in use.
+@(private)
+mtp_kv_batch_load :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	kb := &state.kv_batch
+	names := [6]string{"gemm_q4_k.spv", "gemm_q5_k.spv", "gemm_q6_k.spv", "qwen4_gemm_q8_0.spv", "qwen4_gemm_bf16.spv", "qwen4_hc_norm.spv"}
+	push := [6]u32{
+		size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16), size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16),
+		size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16), size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12),
+		size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12), size_of(Qwen4_Mtp_Vk_HC_Params),
+	}
+	for name, index in names {
+		target := index < 5 ? &kb.gemm[index] : &kb.hc_norm
+		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
+		if load_err != .None {
+			return
+		}
+		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, index < 5 ? 3 : 9, push[index])
+		vk.destroy_shader(&shader, state.allocator)
+		if pipe_err != .None {
+			return
+		}
+		target^ = pipe
+	}
+}
+
+// mtp_kv_batch_gemm_index maps a weight dtype to its GEMM pipeline slot.
+@(private)
+mtp_kv_batch_gemm_index :: proc(dtype: tensor.DType) -> (int, bool) {
+	#partial switch dtype {
+	case .Q4_K:
+		return 0, true
+	case .Q5_K:
+		return 1, true
+	case .Q6_K:
+		return 2, true
+	case .Q8_0:
+		return 3, true
+	case .BF16:
+		return 4, true
+	}
+	return 0, false
+}
+
+// mtp_kv_batch_capable reports whether every projection the KV prefill runs
+// has a loaded GEMM for its dtype and width.
+@(private)
+mtp_kv_batch_capable :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
+	kb := &state.kv_batch
+	d := state.dims
+	block := &state.block
+	if kb.hc_norm.pipeline == 0 || state.gpu.input_pipe.pipeline == 0 || d.width%4 != 0 {
+		return false
+	}
+	checks := [?]struct{dtype: tensor.DType, cols: int}{
+		{block.nextn_eh_proj.dtype, 2*d.width},
+		{block.hc_attn_down_inject.dtype, d.hidden},
+		{block.hc_attn_up.dtype, d.low_rank},
+		{block.attn_k.dtype, d.width},
+		{block.attn_v.dtype, d.width},
+		{.BF16, d.width},
+	}
+	for check in checks {
+		index, ok := mtp_kv_batch_gemm_index(check.dtype)
+		kernel, kernel_ok := qwen4_vk_hybrid_dtype_kernel(check.dtype)
+		if !ok || !kernel_ok || kb.gemm[index].pipeline == 0 || !qwen4_vk_hybrid_batch_gemm_capable(kernel, check.cols) {
+			return false
+		}
+	}
+	return true
+}
+
+// mtp_kv_batch_allocate sizes the token-major scratch for
+// QWEN4_MTP_KV_PREFILL_ROWS tokens (about 15 MiB for Qwen4-35B).
+@(private)
+mtp_kv_batch_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	mtp_kv_batch_load(state)
+	if !mtp_kv_batch_capable(state) {
+		return
+	}
+	kb := &state.kv_batch
+	d := state.dims
+	rows :: QWEN4_MTP_KV_PREFILL_ROWS
+	buffers := [?]struct{dst: ^vk.Buffer, count: int}{
+		{&kb.x_in, rows*d.streams*2*d.width},
+		{&kb.res, rows*d.hidden},
+		{&kb.normed, rows*d.hidden},
+		{&kb.normed_down, rows*d.hidden},
+		{&kb.raw, rows*d.low_rank},
+		{&kb.proj, rows*d.low_rank},
+		{&kb.gate, rows*d.hidden},
+		{&kb.mixed, rows*d.width},
+		{&kb.query, rows*2*d.n_heads*d.head_dim},
+		{&kb.key, rows*d.kv_dim},
+		{&kb.value, rows*d.kv_dim},
+		{&kb.index_query, rows*d.idx_heads*d.idx_dim},
+	}
+	for entry in buffers {
+		mtp_alloc(state, entry.dst, u64(entry.count*size_of(f32)), .Device_Local)
+	}
+	mtp_alloc(state, &kb.ones, u64(rows*d.low_rank*size_of(f32)), .Staging)
+	if state.err != .None {
+		return
+	}
+	for &value in mtp_host_f32(kb.ones, rows*d.low_rank) {
+		value = 1
+	}
+	kb.ready = true
+}
+
+// mtp_gemm records `out[t, r] = sum_c w[r, c] * act[t, c]` for `tokens` rows
+// of token-major activations with the batched GEMM kernel of `dtype`.
+@(private)
+mtp_gemm :: proc(
+	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, dtype: tensor.DType,
+	weight, activation, output: Qwen4_Mtp_Vk_Bind, rows, cols, tokens: int,
+) {
+	index, ok := mtp_kv_batch_gemm_index(dtype)
+	if !ok {
+		state.err = .Unsupported_Weights
+		return
+	}
+	pipe := &state.kv_batch.gemm[index]
+	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
+	groups_x := u32((rows+127)/128)
+	groups_y := u32((tokens+63)/64)
+	if index < 3 {
+		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params16{n = u32(rows), k = u32(cols), n_tokens = u32(tokens)}
+		mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
+	} else {
+		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
+		mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
+	}
+}
+
+// qwen4_mtp_vk_record_kv_batch is `qwen4_mtp_vk_record_kv_one` for `count`
+// consecutive positions starting at `pos`: hidden row `i` starts at float
+// `hidden_offset + i*hidden`, its embedding at word `embed_offset + i*width`.
+@(private)
+qwen4_mtp_vk_record_kv_batch :: proc(
+	state: ^Qwen4_Mtp_Vk_State,
+	cmd: ^vk.Command,
+	pos, count: int,
+	hidden_bind: Qwen4_Mtp_Vk_Bind,
+	hidden_offset: u32,
+	embed_bind: Qwen4_Mtp_Vk_Bind,
+	embed_offset: u32,
+	packed_embedding: bool,
+) {
+	gpu := &state.gpu
+	b := &state.bufs
+	kb := &state.kv_batch
+	d := state.dims
+	block := &state.block
+	dummy := mtp_whole(b.dummy)
+	in_params := Qwen4_Mtp_Gpu_Input_Params{
+		width            = u32(d.width),
+		streams          = u32(d.streams),
+		eps              = d.eps,
+		packed_embedding = u32(packed_embedding),
+		hidden_offset    = hidden_offset,
+		embed_offset     = embed_offset,
+		hidden_stride    = u32(d.hidden),
+		embed_stride     = u32(d.width),
+	}
+	in_binds := [5]Qwen4_Mtp_Vk_Bind{hidden_bind, embed_bind, mtp_whole(gpu.hidden_norm), mtp_whole(gpu.embed_norm), mtp_whole(kb.x_in)}
+	mtp_barrier(cmd)
+	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, u32(count))
+	mtp_barrier(cmd)
+	mtp_gemm(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(kb.x_in), mtp_whole(kb.res), d.width, 2*d.width, count*d.streams)
+	mtp_barrier(cmd)
+	norm_params := Qwen4_Mtp_Vk_HC_Params{op = 8, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
+	norm_binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(kb.res), mtp_whole(b.norm_hc_attn), dummy, dummy, mtp_whole(kb.normed), mtp_whole(kb.normed_down), dummy, dummy, dummy}
+	mtp_dispatch(state, cmd, &kb.hc_norm, norm_binds[:], &norm_params, size_of(norm_params), u32(d.streams), u32(count))
+	mtp_barrier(cmd)
+	// Only the low-rank rows of the down/inject projection feed the mix; the
+	// inject logits are not needed to fill the KV cache.
+	mtp_gemm(state, cmd, block.hc_attn_down_inject.dtype, mtp_whole(b.hc_attn_down), mtp_whole(kb.normed_down), mtp_whole(kb.raw), d.low_rank, d.hidden, count)
+	mtp_barrier(cmd)
+	mtp_swiglu(state, cmd, mtp_whole(kb.raw), mtp_whole(kb.ones), mtp_whole(kb.proj), count*d.low_rank)
+	mtp_barrier(cmd)
+	mtp_gemm(state, cmd, block.hc_attn_up.dtype, mtp_whole(b.hc_attn_up), mtp_whole(kb.proj), mtp_whole(kb.gate), d.hidden, d.low_rank, count)
+	mtp_barrier(cmd)
+	mix_params := Qwen4_Mtp_Vk_HC_Params{op = 5, streams = u32(d.streams), width = u32(d.width), low_rank = 1, eps = d.eps}
+	mix_binds := [9]Qwen4_Mtp_Vk_Bind{dummy, dummy, dummy, mtp_whole(kb.gate), mtp_whole(kb.normed), mtp_whole(kb.ones), mtp_whole(kb.mixed), dummy, dummy}
+	mtp_dispatch(state, cmd, &state.pipes.hc, mix_binds[:], &mix_params, size_of(mix_params), u32((d.width+63)/64), u32(count))
+	mtp_barrier(cmd)
+	mtp_gemm(state, cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(kb.mixed), mtp_whole(kb.key), d.kv_dim, d.width, count)
+	mtp_gemm(state, cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(kb.mixed), mtp_whole(kb.value), d.kv_dim, d.width, count)
+	idx_bytes := u64(d.idx_dim*size_of(f32))
+	mtp_gemm(state, cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(kb.mixed), mtp_part(b.index_keys, u64(pos)*idx_bytes, u64(count)*idx_bytes), d.idx_dim, d.width, count)
+	mtp_barrier(cmd)
+	qsa := qwen4_mtp_vk_qsa_params(state, pos)
+	qsa.seq_len = u32(pos + count)
+	qsa.token_count = u32(count)
+	qsa_binds := [16]Qwen4_Mtp_Vk_Bind{
+		mtp_whole(kb.query), mtp_whole(kb.key), mtp_whole(kb.value),
+		mtp_whole(b.norm_attn_q), mtp_whole(b.norm_attn_k),
+		mtp_whole(b.k_cache), mtp_whole(b.v_cache),
+		mtp_whole(kb.index_query), mtp_whole(b.index_keys),
+		mtp_whole(b.norm_idx_q), mtp_whole(b.norm_idx_k),
+		mtp_whole(b.pool_keys), mtp_whole(b.pool_scores), mtp_whole(b.token_list),
+		mtp_whole(b.attn_context), dummy,
+	}
+	for operation in 0 ..< 2 {
+		params := qsa
+		params.operation = u32(operation) | QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG
+		groups_x := u32(d.n_heads + d.n_kv)
+		if operation == 1 {
+			new_pools := (pos+count)/d.kpool - pos/d.kpool
+			groups_x = u32(d.idx_heads + new_pools)
+		}
+		mtp_dispatch(state, cmd, &state.pipes.qsa, qsa_binds[:], &params, size_of(params), groups_x, u32(count))
+		mtp_barrier(cmd)
+	}
 }

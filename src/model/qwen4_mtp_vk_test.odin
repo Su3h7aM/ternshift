@@ -1365,3 +1365,69 @@ qwen4_mtp_vk_bench_touch_experts :: proc(block: ^Qwen4_Block_Weights) -> int {
 	}
 	return sink
 }
+
+// The batched MTP KV prefill must fill the K, V, index-key and pool-key caches
+// like the per-token path, over two chunks that cross index pools. GEMM and
+// GEMV sum in different orders, so the check is a tight tolerance, not bits.
+@(test)
+qwen4_mtp_vk_batched_kv_prefill_matches_per_token :: proc(t: ^testing.T) {
+	if !qwen4_mtp_vk_test_model_present(t) {
+		return
+	}
+	model: Qwen4_Mtp_Vk_Test_Model
+	if !qwen4_mtp_vk_test_open(t, &model) {
+		return
+	}
+	defer qwen4_mtp_vk_test_close(&model)
+	TOKENS :: QWEN4_MTP_KV_PREFILL_ROWS + 9
+	gpu: Qwen4_Mtp_Vk_State
+	if !qwen4_mtp_vk_test_state_init(t, &model, &gpu, nil, TOKENS + 8, {gpu = {resident_experts = 8}}) {
+		return
+	}
+	defer qwen4_mtp_vk_destroy(&gpu)
+	if !gpu.kv_batch.ready {
+		fmt.println("[qwen4-mtp-vk] skipped: batched KV prefill unavailable")
+		return
+	}
+	hidden := make([]f32, TOKENS*gpu.dims.hidden)
+	defer delete(hidden)
+	qwen4_mtp_vk_test_inputs(hidden, 0x6b76)
+	h_buf, h_err := vk.create_buffer(&gpu.ctx, u64(len(hidden)*size_of(f32)), .Device_Local)
+	if !testing.expect_value(t, h_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&gpu.ctx, &h_buf)
+	testing.expect_value(t, vk.upload_bytes(&gpu.ctx, &h_buf, slice.to_bytes(hidden)), vk.Vk_Error.None)
+	tokens: [TOKENS]i32
+	for &token, index in tokens {
+		token = i32(1 + index*37 % 1000)
+	}
+	caches := [4]^vk.Buffer{&gpu.bufs.k_cache, &gpu.bufs.v_cache, &gpu.bufs.index_keys, &gpu.bufs.pool_keys}
+	lengths := [4]int{TOKENS*gpu.dims.kv_dim, TOKENS*gpu.dims.kv_dim, TOKENS*gpu.dims.idx_dim, TOKENS/gpu.dims.kpool*gpu.dims.idx_dim}
+	results: [2][4][]f32
+	defer for &pass in results {
+		for values in pass {
+			delete(values)
+		}
+	}
+	for per_token, pass in ([2]bool{true, false}) {
+		gpu.kv_batch_disabled = per_token
+		qwen4_mtp_vk_reset(&gpu)
+		err := qwen4_mtp_vk_prefill_kv_gpu(&gpu, &h_buf, 0, tokens[:], model.trunk.token_embd, 0)
+		if !testing.expectf(t, err == .None, "prefill (per_token=%v): %s", per_token, qwen4_mtp_vk_error_string(err)) {
+			return
+		}
+		for cache, index in caches {
+			values := make([]f32, int(cache.size)/size_of(f32))
+			testing.expect_value(t, vk.download_bytes(&gpu.ctx, cache, slice.to_bytes(values)), vk.Vk_Error.None)
+			results[pass][index] = values[:lengths[index]]
+		}
+	}
+	names := [4]string{"k_cache", "v_cache", "index_keys", "pool_keys"}
+	for name, index in names {
+		cosine := qwen4_mtp_vk_cosine(results[0][index], results[1][index])
+		diff := qwen4_mtp_vk_max_abs_diff(results[0][index], results[1][index])
+		fmt.printfln("[qwen4-mtp-vk] batched KV prefill %s cosine=%.8f max_abs=%.3e", name, cosine, diff)
+		testing.expectf(t, cosine >= 0.99999, "%s cosine %.8f", name, cosine)
+	}
+}

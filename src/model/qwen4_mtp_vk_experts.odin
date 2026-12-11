@@ -72,6 +72,8 @@ Qwen4_Mtp_Gpu_Input_Params :: struct #packed {
 	packed_embedding: u32,
 	hidden_offset:    u32,
 	embed_offset:     u32,
+	hidden_stride:    u32,
+	embed_stride:     u32,
 }
 
 @(private)
@@ -269,7 +271,10 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	dims := state.dims
 	gpu := &state.gpu
 	active := min(dims.top_k_experts, gpu.bank.count)
-	mtp_alloc(state, &gpu.raw_input, u64(QWEN4_MTP_KV_BATCH_MAX*(dims.hidden+dims.width))*size_of(f32), .Staging)
+	// Large enough for a catch-up batch and for one batched KV prefill
+	// chunk's embeddings.
+	raw_floats := max(QWEN4_MTP_KV_BATCH_MAX*(dims.hidden+dims.width), QWEN4_MTP_KV_PREFILL_ROWS*dims.width)
+	mtp_alloc(state, &gpu.raw_input, u64(raw_floats)*size_of(f32), .Staging)
 	mtp_alloc(state, &state.bufs.router_logits, u64(dims.experts+1)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.entries, u64(3*active)*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Device_Local)
 	mtp_alloc(state, &gpu.weights, u64(active)*size_of(f32), .Device_Local)

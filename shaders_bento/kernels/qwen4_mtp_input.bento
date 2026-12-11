@@ -13,6 +13,10 @@ struct Params {
 	packed_embedding: u32,
 	hidden_offset:    u32,
 	embed_offset:     u32,
+	// Token stride (workgroup y) of the hidden rows and embedding words; the
+	// output advances by `streams * 2 * width` per token. Zero for one token.
+	hidden_stride:    u32,
+	embed_stride:     u32,
 }
 
 struct Bindings {
@@ -60,15 +64,19 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let width = cs.pc.width;
 	let streams = cs.pc.streams;
 	let hidden_len = streams * width;
+	let token = wg.id.y;
+	let hidden_offset = cs.pc.hidden_offset + token * cs.pc.hidden_stride;
+	let embed_offset = cs.pc.embed_offset + token * cs.pc.embed_stride;
+	let out_base = token * streams * 2 * width;
 
 	let sum_e: f32 = 0.0;
 	for let idx: u32 = lane; idx < width; idx += 64 {
-		let e = embed_at(&cs.embedding, &kvals, cs.pc.packed_embedding, cs.pc.embed_offset, idx);
+		let e = embed_at(&cs.embedding, &kvals, cs.pc.packed_embedding, embed_offset, idx);
 		sum_e = std::fma(e, e, sum_e);
 	}
 	let sum_h: f32 = 0.0;
 	for let idx: u32 = lane; idx < hidden_len; idx += 64 {
-		let h = cs.hidden[cs.pc.hidden_offset + idx];
+		let h = cs.hidden[hidden_offset + idx];
 		sum_h = std::fma(h, h, sum_h);
 	}
 	squares[lane] = f32x2 { sum_e, sum_h };
@@ -85,12 +93,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let scale_e = std::inverse_sqrt(squares[0].x / (width as f32) + cs.pc.eps);
 	let scale_h = std::inverse_sqrt(squares[0].y / (hidden_len as f32) + cs.pc.eps);
 	for let idx: u32 = lane; idx < width; idx += 64 {
-		let normed_e = embed_at(&cs.embedding, &kvals, cs.pc.packed_embedding, cs.pc.embed_offset, idx) * scale_e * cs.embed_norm[idx];
+		let normed_e = embed_at(&cs.embedding, &kvals, cs.pc.packed_embedding, embed_offset, idx) * scale_e * cs.embed_norm[idx];
 		for let s: u32 = 0; s < streams; s += 1 {
 			let h_idx = s * width + idx;
-			let dst_base = s * 2 * width;
+			let dst_base = out_base + s * 2 * width;
 			cs.fusion_input[dst_base + idx] = normed_e;
-			cs.fusion_input[dst_base + width + idx] = cs.hidden[cs.pc.hidden_offset + h_idx] * scale_h * cs.hidden_norm[h_idx];
+			cs.fusion_input[dst_base + width + idx] = cs.hidden[hidden_offset + h_idx] * scale_h * cs.hidden_norm[h_idx];
 		}
 	}
 }
