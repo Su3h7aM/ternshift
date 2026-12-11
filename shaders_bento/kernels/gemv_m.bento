@@ -625,6 +625,176 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let lane_unit = lane & (lanes_per_row - 1);
 	let row_base = (group * row_groups + row_in_wg) * 4;
 
+	// Q8_0 and IQ4_XS: the K-quant shared strip applied to their blocks. Each
+	// lane decodes one block of four rows once and reuses it across up to five
+	// columns; each activation vector is loaded once per column and reused
+	// across the four rows. Per row and column the sums keep the per-row order
+	// of `eval_row_q8_0` / `eval_row_iq4_xs`.
+	const if GemvMSpec.Format == .Q8_0 {
+		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let blocks = k >> 5;
+		let rb0 = std::min(row_base, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
+		let rb1 = std::min(row_base + 1, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
+		let rb2 = std::min(row_base + 2, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
+		let rb3 = std::min(row_base + 3, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += K_TILE_COLUMNS {
+			let columns = std::min(m - t_base, K_TILE_COLUMNS);
+			let a0 = zero;
+			let a1 = zero;
+			let a2 = zero;
+			let a3 = zero;
+			let a4 = zero;
+			for let b: u32 = lane_unit; b < blocks; b += lanes_per_row {
+				let o0 = rb0 + b * quant_k::Q8_0_BLOCK_BYTES;
+				let o1 = rb1 + b * quant_k::Q8_0_BLOCK_BYTES;
+				let o2 = rb2 + b * quant_k::Q8_0_BLOCK_BYTES;
+				let o3 = rb3 + b * quant_k::Q8_0_BLOCK_BYTES;
+				let scales = f32x4 {
+					std::unpack_half2x16((cs.weights[o0 >> 2] >> ((o0 & 3) * 8)) & 0xffff).x,
+					std::unpack_half2x16((cs.weights[o1 >> 2] >> ((o1 & 3) * 8)) & 0xffff).x,
+					std::unpack_half2x16((cs.weights[o2 >> 2] >> ((o2 & 3) * 8)) & 0xffff).x,
+					std::unpack_half2x16((cs.weights[o3 >> 2] >> ((o3 & 3) * 8)) & 0xffff).x,
+				};
+				let w0 = (o0 + 2) >> 2;
+				let w1 = (o1 + 2) >> 2;
+				let w2 = (o2 + 2) >> 2;
+				let w3 = (o3 + 2) >> 2;
+				let s0 = ((o0 + 2) & 3) * 8;
+				let s1 = ((o1 + 2) & 3) * 8;
+				let s2 = ((o2 + 2) & 3) * 8;
+				let s3 = ((o3 + 2) & 3) * 8;
+				let xb = x_off + t_base * x_stride + b * 8;
+				let b0 = zero;
+				let b1 = zero;
+				let b2 = zero;
+				let b3 = zero;
+				let b4 = zero;
+				for let g: u32 = 0; g < 8; g += 1 {
+					let q0 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w0 + g], cs.weights[w0 + g + 1], s0));
+					let q1 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w1 + g], cs.weights[w1 + g + 1], s1));
+					let q2 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w2 + g], cs.weights[w2 + g + 1], s2));
+					let q3 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w3 + g], cs.weights[w3 + g + 1], s3));
+					let x0 = cs.activations[xb + g];
+					b0 += f32x4 { std::dot(q0, x0), std::dot(q1, x0), std::dot(q2, x0), std::dot(q3, x0) };
+					if columns > 1 {
+						let x1 = cs.activations[xb + x_stride + g];
+						b1 += f32x4 { std::dot(q0, x1), std::dot(q1, x1), std::dot(q2, x1), std::dot(q3, x1) };
+					}
+					if columns > 2 {
+						let x2 = cs.activations[xb + 2 * x_stride + g];
+						b2 += f32x4 { std::dot(q0, x2), std::dot(q1, x2), std::dot(q2, x2), std::dot(q3, x2) };
+					}
+					if columns > 3 {
+						let x3 = cs.activations[xb + 3 * x_stride + g];
+						b3 += f32x4 { std::dot(q0, x3), std::dot(q1, x3), std::dot(q2, x3), std::dot(q3, x3) };
+					}
+					if columns > 4 {
+						let x4 = cs.activations[xb + 4 * x_stride + g];
+						b4 += f32x4 { std::dot(q0, x4), std::dot(q1, x4), std::dot(q2, x4), std::dot(q3, x4) };
+					}
+				}
+				a0 = std::fma(scales, b0, a0);
+				a1 = std::fma(scales, b1, a1);
+				a2 = std::fma(scales, b2, a2);
+				a3 = std::fma(scales, b3, a3);
+				a4 = std::fma(scales, b4, a4);
+			}
+			store_quad_token(&cs.output_data, a0, n, out_base, t_base, row_base, lane, lane_unit, lanes_per_row, &scratch);
+			workgroup if columns > 1 { store_quad_token(&cs.output_data, a1, n, out_base, t_base + 1, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 2 { store_quad_token(&cs.output_data, a2, n, out_base, t_base + 2, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 3 { store_quad_token(&cs.output_data, a3, n, out_base, t_base + 3, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 4 { store_quad_token(&cs.output_data, a4, n, out_base, t_base + 4, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+		}
+		return;
+	}
+
+	const if GemvMSpec.Format == .IQ4_XS {
+		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let blocks = k >> 8;
+		let units = blocks * 8;
+		let rb0 = std::min(row_base, n - 1) * blocks * 136;
+		let rb1 = std::min(row_base + 1, n - 1) * blocks * 136;
+		let rb2 = std::min(row_base + 2, n - 1) * blocks * 136;
+		let rb3 = std::min(row_base + 3, n - 1) * blocks * 136;
+		workgroup for let t_base: u32 = 0; t_base < m; t_base += K_TILE_COLUMNS {
+			let columns = std::min(m - t_base, K_TILE_COLUMNS);
+			let a0 = zero;
+			let a1 = zero;
+			let a2 = zero;
+			let a3 = zero;
+			let a4 = zero;
+			for let u: u32 = lane_unit; u < units; u += lanes_per_row {
+				let block = u >> 3;
+				let sub = u & 7;
+				let offsets = u32x4 { rb0, rb1, rb2, rb3 } + block * 136;
+				let scales = zero;
+				let q_words = u32x4 { 0, 0, 0, 0 };
+				const for let r: u32 = 0; r < 4; r += 1 {
+					let word0 = cs.weights[offsets[r] >> 2];
+					let d = std::unpack_half2x16(word0 & 0xffff).x;
+					let scales_h = (word0 >> 16) & 0xffff;
+					let scales_l_word = cs.weights[(offsets[r] >> 2) + 1];
+					let sl = (scales_l_word >> ((sub >> 1) * 8 + (sub & 1) * 4)) & 0xf;
+					let sh = (scales_h >> (sub * 2)) & 0x3;
+					scales[r] = d * (((sl | (sh << 4)) as i32 - 32) as f32);
+					q_words[r] = (offsets[r] >> 2) + 2 + sub * 4;
+				}
+				let xb = x_off + t_base * x_stride + block * 64 + sub * 8;
+				let b0 = zero;
+				let b1 = zero;
+				let b2 = zero;
+				let b3 = zero;
+				let b4 = zero;
+				for let c: u32 = 0; c < 4; c += 1 {
+					let wl: [array; 4]f32x4;
+					let wh: [array; 4]f32x4;
+					const for let r: u32 = 0; r < 4; r += 1 {
+						let q = cs.weights[q_words[r] + c];
+						wl[r] = f32x4 { kvalues[q & 0xf], kvalues[(q >> 8) & 0xf], kvalues[(q >> 16) & 0xf], kvalues[(q >> 24) & 0xf] };
+						wh[r] = f32x4 { kvalues[(q >> 4) & 0xf], kvalues[(q >> 12) & 0xf], kvalues[(q >> 20) & 0xf], kvalues[(q >> 28) & 0xf] };
+					}
+					let lo0 = cs.activations[xb + c];
+					let hi0 = cs.activations[xb + 4 + c];
+					b0 += f32x4 {
+						std::dot(wl[0], lo0) + std::dot(wh[0], hi0), std::dot(wl[1], lo0) + std::dot(wh[1], hi0),
+						std::dot(wl[2], lo0) + std::dot(wh[2], hi0), std::dot(wl[3], lo0) + std::dot(wh[3], hi0),
+					};
+					if columns > 1 {
+						let lo = cs.activations[xb + x_stride + c];
+						let hi = cs.activations[xb + x_stride + 4 + c];
+						b1 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+					}
+					if columns > 2 {
+						let lo = cs.activations[xb + 2 * x_stride + c];
+						let hi = cs.activations[xb + 2 * x_stride + 4 + c];
+						b2 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+					}
+					if columns > 3 {
+						let lo = cs.activations[xb + 3 * x_stride + c];
+						let hi = cs.activations[xb + 3 * x_stride + 4 + c];
+						b3 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+					}
+					if columns > 4 {
+						let lo = cs.activations[xb + 4 * x_stride + c];
+						let hi = cs.activations[xb + 4 * x_stride + 4 + c];
+						b4 += f32x4 { std::dot(wl[0], lo) + std::dot(wh[0], hi), std::dot(wl[1], lo) + std::dot(wh[1], hi), std::dot(wl[2], lo) + std::dot(wh[2], hi), std::dot(wl[3], lo) + std::dot(wh[3], hi) };
+					}
+				}
+				a0 = std::fma(scales, b0, a0);
+				a1 = std::fma(scales, b1, a1);
+				a2 = std::fma(scales, b2, a2);
+				a3 = std::fma(scales, b3, a3);
+				a4 = std::fma(scales, b4, a4);
+			}
+			store_quad_token(&cs.output_data, a0, n, out_base, t_base, row_base, lane, lane_unit, lanes_per_row, &scratch);
+			workgroup if columns > 1 { store_quad_token(&cs.output_data, a1, n, out_base, t_base + 1, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 2 { store_quad_token(&cs.output_data, a2, n, out_base, t_base + 2, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 3 { store_quad_token(&cs.output_data, a3, n, out_base, t_base + 3, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+			workgroup if columns > 4 { store_quad_token(&cs.output_data, a4, n, out_base, t_base + 4, row_base, lane, lane_unit, lanes_per_row, &scratch); }
+		}
+		return;
+	}
+
 	const if GemvMSpec.Format == .Q4_K || GemvMSpec.Format == .Q5_K || GemvMSpec.Format == .Q6_K {
 		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let blocks = k >> 8;

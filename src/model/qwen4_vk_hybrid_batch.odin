@@ -2126,14 +2126,12 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 		rows_per_group: u32
 		if kernel == .F32 {
 			rows_per_group = 1
-		} else if kernel == .Q8_0 && rows <= 128 && batch.gemv_m_q8_small.pipeline != 0 {
-			spec_pipeline = &batch.gemv_m_q8_small
-			rows_per_group = 1
 		} else if cols%256 == 0 {
+			// Q8_0 keeps the generic shared-strip layout: its Rows1/Rows4
+			// variants measured 4-38 GB/s on the RX 580.
 			switch kernel {
-			case .Q8_0: rows_per_group = 4
 			case .BF16, .Q6_K: rows_per_group = 16
-			case .F32, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
+			case .F32, .Q8_0, .IQ4_XS, .Q4_K, .Q5_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 			}
 		}
 		if rows_per_group != 0 && spec_pipeline.pipeline != 0 {
@@ -2269,7 +2267,10 @@ qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, 
 // and BF16 and up to M=3 for Q8_0. The single-token path is also exactly the
 // M=1 arithmetic.
 @(private)
-qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int) -> bool {
+qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int, force_gemv_m := false) -> bool {
+	if force_gemv_m {
+		return false
+	}
 	#partial switch kernel {
 	case .IQ4_XS, .BF16:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
@@ -2314,7 +2315,7 @@ qwen4_vk_hybrid_batch_project :: proc(
 	rows, cols, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens) {
+	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens, executor.verify_force_gemv_m) {
 		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
 	}
 	for token in 0 ..< tokens {
@@ -2418,7 +2419,7 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
 	if qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens) {
+	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, executor.verify_force_gemv_m) {
 		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
 			return err
 		}
