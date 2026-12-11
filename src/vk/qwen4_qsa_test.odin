@@ -869,7 +869,7 @@ qwen4_moe_combine_matches_cpu_with_gpu_and_cpu_partials :: proc(t: ^testing.T) {
 	pipeline, pipeline_ok := qwen4_pipeline_create(
 		t,
 		&ctx,
-		"qwen4_moe_combine.spv",
+		"moe_combine.spv",
 		6,
 		u32(size_of(Qwen4_Moe_Combine_Params)),
 	)

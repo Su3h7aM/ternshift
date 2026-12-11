@@ -140,7 +140,7 @@ Shader_Variant :: struct {
 @(private)
 choose_shader_variant :: proc(
 	caps: ^Device_Caps,
-	name: string,
+	_: string,
 	shader: Shader_Properties,
 ) -> Shader_Variant {
 	if shader.subgroup_operations == {} {
@@ -148,15 +148,12 @@ choose_shader_variant :: proc(
 	}
 	native_size :: 64
 	workgroup_limit := workgroup_limit_x(caps)
-	dynamic_broadcast_supported :=
-		name != "lfm3_argmax.spv" || caps.subgroup_broadcast_dynamic_id
 	required_native, native_supported := stage_subgroup_size(caps, native_size, shader.workgroup_x)
 	if .COMPUTE in caps.subgroup_supported_stages &&
 	   caps.compute_full_subgroups &&
 	   shader.subgroup_operations <= caps.subgroup_supported_operations &&
 	   shader.workgroup_x <= workgroup_limit &&
 	   shader.shared_memory_bytes <= caps.max_compute_shared_memory_size &&
-	   dynamic_broadcast_supported &&
 	   native_supported {
 		return {required_subgroup = required_native, full_subgroups = true}
 	}

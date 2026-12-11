@@ -43,6 +43,7 @@ qwen4_hc_fused_dispatch :: proc(
 	tokens: int,
 ) -> bool {
 	push := params
+	tiles := (params.width+255)/256 if tokens == 1 && (params.mode == 1 || params.mode == 2) else 1
 	return qwen4_dispatch_single(
 		t,
 		ctx,
@@ -51,6 +52,7 @@ qwen4_hc_fused_dispatch :: proc(
 		&push,
 		u32(size_of(push)),
 		u32(tokens),
+		tiles,
 	)
 }
 
@@ -67,12 +69,12 @@ qwen4_hc_inject_norm_matches_separate_dispatches_bitwise :: proc(t: ^testing.T) 
 	width :: 130
 	hidden :: streams * width
 	eps :: f32(1e-5)
-	inject, inject_ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
+	inject, inject_ok := qwen4_pipeline_create(t, &ctx, "hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
 	if !inject_ok {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &inject)
-	norm, norm_ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc.spv", 9, u32(size_of(Qwen4_HC_Params)))
+	norm, norm_ok := qwen4_pipeline_create(t, &ctx, "hc.spv", 9, u32(size_of(Qwen4_HC_Params)))
 	if !norm_ok {
 		return
 	}
@@ -159,14 +161,14 @@ qwen4_hc_fused_modes_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
 	if !ok {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 
 	streams :: 4
-	width :: 32
+	width :: 270
 	low_rank :: 8
 	flat_width :: streams * width
 	eps := f32(1e-5)
@@ -326,7 +328,7 @@ qwen4_hc_fused_80_transition_gpu_timing :: proc(t: ^testing.T) {
 		fmt.printfln("skipping RX 580 timing on %s (subgroup %d)", device_name(&ctx), ctx.caps.subgroup_size)
 		return
 	}
-	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "hc_fused.spv", 9, u32(size_of(Qwen4_HC_Fused_Params)))
 	if !ok { return }
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 	queries, query_err := create_timestamp_queries(&ctx, 3)

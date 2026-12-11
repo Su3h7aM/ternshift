@@ -1,0 +1,87 @@
+import std;
+import reduce;
+import norm_core;
+
+feature NormSpec {
+	FusedResidual: b8,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	n:        u32,
+	has_post: u32,
+	has_next: u32,
+	eps:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   sub:      [array; _]f32x4,
+	[[storage(1)]]   x_in:     [array; _]f32x4,
+	[[storage(2)]]   post_w:   [array; _]f32x4,
+	[[storage(3)]]   next_w:   [array; _]f32x4,
+	[[storage(4)]]   sum_out:  [array; _]f32x4,
+	[[storage(5)]]   next_out: [array; _]f32x4,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let next_scratch: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let n4 = cs.pc.n >> 2;
+	let base = wg.id.x * n4;
+
+	const if !NormSpec.FusedResidual {
+		let sum_sq: f32 = 0.0;
+		for let i: u32 = tid; i < n4; i += 256 {
+			let value = cs.sub[base + i];
+			if cs.pc.has_post != 0 {
+				value += cs.x_in[base + i];
+			}
+			sum_sq += std::dot(value, value);
+		}
+		let scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &scratch), cs.pc.n, cs.pc.eps);
+		for let i: u32 = tid; i < n4; i += 256 {
+			let value = cs.sub[base + i];
+			if cs.pc.has_post != 0 {
+				value += cs.x_in[base + i];
+			}
+			if cs.pc.has_next != 0 {
+				cs.sub[base + i] = value;
+			}
+			cs.next_w[base + i] = value * scale * cs.post_w[i];
+		}
+		return;
+	}
+
+	let post_scale: f32 = 1.0;
+	workgroup if cs.pc.has_post != 0 {
+		let sq: f32 = 0.0;
+		for let i: u32 = tid; i < n4; i += 256 {
+			let v = cs.sub[base + i];
+			sq += std::dot(v, v);
+		}
+		post_scale = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), cs.pc.n, cs.pc.eps);
+	}
+
+	let sum_sq: f32 = 0.0;
+	for let i: u32 = tid; i < n4; i += 256 {
+		let scaled = cs.sub[base + i] * (cs.post_w[i] * post_scale);
+		cs.sub[base + i] = scaled;
+		let total = scaled + cs.x_in[base + i];
+		cs.sum_out[base + i] = total;
+		sum_sq += std::dot(total, total);
+	}
+
+	workgroup if cs.pc.has_next == 0 {
+		return;
+	}
+
+	let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &next_scratch), cs.pc.n, cs.pc.eps);
+	for let i: u32 = tid; i < n4; i += 256 {
+		let total = cs.sub[base + i] + cs.x_in[base + i];
+		cs.next_out[base + i] = total * (cs.next_w[i] * next_scale);
+	}
+}

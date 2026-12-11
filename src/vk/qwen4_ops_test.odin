@@ -18,23 +18,6 @@ Qwen4_HC_Params :: struct #packed {
 	eps:       f32,
 }
 
-Qwen4_GDN_Params :: struct #packed {
-	n_qk_heads: u32,
-	n_v_heads:  u32,
-	head_dim:   u32,
-	kernel_size: u32,
-	eps:        f32,
-}
-
-Qwen4_PLE_Params :: struct #packed {
-	operation:   u32,
-	streams:     u32,
-	width:       u32,
-	kernel_size: u32,
-	dilation:    u32,
-	eps:         f32,
-}
-
 Qwen4_MoE_Params :: struct #packed {
 	experts:      u32,
 	top_k:        u32,
@@ -42,8 +25,6 @@ Qwen4_MoE_Params :: struct #packed {
 }
 
 #assert(size_of(Qwen4_HC_Params) == 20)
-#assert(size_of(Qwen4_GDN_Params) == 20)
-#assert(size_of(Qwen4_PLE_Params) == 24)
 #assert(size_of(Qwen4_MoE_Params) == 12)
 
 Qwen4_Test_Pipeline :: struct {
@@ -143,6 +124,7 @@ qwen4_dispatch_single :: proc(
 	push: rawptr,
 	push_size: u32,
 	groups_x: u32,
+	groups_y: u32 = 1,
 ) -> bool {
 	command, command_err := cmd_begin(ctx)
 	if command_err != .None {
@@ -156,7 +138,7 @@ qwen4_dispatch_single :: proc(
 		return false
 	}
 	cmd_push_constants(&command, &pipeline.pipeline, push, push_size)
-	cmd_dispatch(&command, groups_x)
+	cmd_dispatch(&command, groups_x, groups_y)
 	if err := cmd_end_and_submit(&command); err != .None {
 		testing.expectf(t, false, "compute dispatch: %s", vk_error_string(err))
 		return false
@@ -953,7 +935,7 @@ qwen4_hc_stages_match_cpu :: proc(t: ^testing.T) {
 		copy(expanded_expected[stream*width:], expand_input)
 	}
 
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_hc.spv", 9, u32(size_of(Qwen4_HC_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "hc.spv", 9, u32(size_of(Qwen4_HC_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1278,7 +1260,7 @@ qwen4_gdn_convolution_recurrence_and_gate_match_cpu :: proc(t: ^testing.T) {
 	defer delete(expected)
 	cpu.qwen4_gdn_norm_gate(expected, recurrent_output, gate, norm_weight, n_v_heads, head_dim, eps)
 
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_gdn.spv", 9, u32(size_of(Qwen4_GDN_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "gdn_reference.spv", 10, u32(size_of(Qwen4_GDN_Trunk_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1340,12 +1322,14 @@ qwen4_gdn_convolution_recurrence_and_gate_match_cpu :: proc(t: ^testing.T) {
 		&recurrent_state_buffer,
 		&norm_weight_buffer,
 		&output_buffer,
+		&output_buffer,
 	}
-	params := Qwen4_GDN_Params{
+	params := Qwen4_GDN_Trunk_Params{
 		n_qk_heads = n_qk_heads,
 		n_v_heads = n_v_heads,
 		head_dim = head_dim,
 		kernel_size = kernel_size,
+		n_tokens = 1,
 		eps = eps,
 	}
 	if !qwen4_dispatch_single(t, &ctx, &pipeline, buffers, &params, u32(size_of(params)), n_qk_heads) {
@@ -1468,7 +1452,7 @@ qwen4_ple_gate_and_conv_match_cpu :: proc(t: ^testing.T) {
 		eps,
 	)
 
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_ple_conv.spv", 11, u32(size_of(Qwen4_PLE_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "ple.spv", 13, u32(size_of(Qwen4_PLE_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1546,31 +1530,14 @@ qwen4_ple_gate_and_conv_match_cpu :: proc(t: ^testing.T) {
 		&conv_weight_buffer,
 		&conv_state_buffer,
 		&output_buffer,
+		&output_buffer,
+		&output_buffer,
 	}
-	stages := [2]Qwen4_PLE_Params{
-		{operation = 0, streams = streams, width = width, kernel_size = kernel_size, dilation = dilation, eps = eps},
-		{operation = 1, streams = streams, width = width, kernel_size = kernel_size, dilation = dilation, eps = eps},
+	params := Qwen4_PLE_Batch_Params{
+		operation = 4, streams = streams, width = width, kernel_size = kernel_size, dilation = dilation,
+		tokens = 1, eps = eps,
 	}
-	command, command_err := cmd_begin(&ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "PLE cmd_begin: %s", vk_error_string(command_err))
-		return
-	}
-	cmd_bind_pipeline(&command, &pipeline.pipeline)
-	if bind_err := cmd_bind_buffers(&command, pipeline.set, buffers); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "PLE bind: %s", vk_error_string(bind_err))
-		return
-	}
-	for i in 0..<len(stages) {
-		cmd_push_constants(&command, &pipeline.pipeline, &stages[i], u32(size_of(stages[i])))
-		cmd_dispatch(&command, streams)
-		if i+1 < len(stages) {
-			cmd_barrier_compute(&command)
-		}
-	}
-	if err := cmd_end_and_submit(&command); err != .None {
-		testing.expectf(t, false, "PLE dispatch: %s", vk_error_string(err))
+	if !qwen4_dispatch_single(t, &ctx, &pipeline, buffers, &params, u32(size_of(params)), streams) {
 		return
 	}
 	gated_got, gated_got_ok := qwen4_download_f32(t, &ctx, &gated_buffer, flat_width)
@@ -1631,7 +1598,7 @@ qwen4_moe_route_matches_cpu_exact_ids_and_weights :: proc(t: ^testing.T) {
 	defer delete(probabilities)
 	cpu.qwen4_moe_route(selected_expected, weights_expected, logits, probabilities)
 
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_moe_route.spv", 3, u32(size_of(Qwen4_MoE_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "moe_route_single.spv", 3, u32(size_of(Qwen4_MoE_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1680,4 +1647,174 @@ qwen4_moe_route_matches_cpu_exact_ids_and_weights :: proc(t: ^testing.T) {
 	}
 	defer delete(weights_got)
 	qwen4_expect_close(t, weights_got, weights_expected, "MoE selected softmax weights")
+}
+
+@(test)
+moe_resident_route_keeps_rank_and_heat_independent :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping resident route GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	params := [6]u32{67, 2, 7, 3, 2, 3}
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "moe_route_resident.spv", 6, size_of(params))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	logits: [68]f32
+	resident: [67]u32
+	for &slot in resident {
+		slot = max(u32)
+	}
+	logits[67] = -0.5
+	resident[1], resident[64], resident[66] = 4, 2, 3
+	entries: [6][5]u32
+	weights: [2]f32
+	gate: [1]f32
+	heat: [67]u32
+	heat[64] = 8
+	data := [?][]u8{
+		slice.to_bytes(logits[:]), slice.to_bytes(resident[:]), slice.to_bytes(entries[:]),
+		slice.to_bytes(weights[:]), slice.to_bytes(gate[:]), slice.to_bytes(heat[:]),
+	}
+	buffers: [len(data)]Buffer
+	binds: [len(data)]^Buffer
+	uploaded := 0
+	defer for &buffer in buffers[:uploaded] {
+		destroy_buffer(&ctx, &buffer)
+	}
+	for values, index in data {
+		buffer, ok := qwen4_upload_raw(t, &ctx, values)
+		if !ok {
+			return
+		}
+		buffers[index] = buffer
+		binds[index] = &buffers[index]
+		uploaded += 1
+	}
+	if !qwen4_dispatch_single(t, &ctx, &pipeline, binds[:], &params, size_of(params), 1) {
+		return
+	}
+	for output in 2 ..< len(data) {
+		if !testing.expect_value(t, download_bytes(&ctx, binds[output], data[output]), Vk_Error.None) {
+			return
+		}
+	}
+	testing.expect_value(t, entries, [6][5]u32{
+		{0, 0, 48, 0, 0}, {0, 0, 24, 1, 0},
+		{0, 0, 55, 0, 0}, {0, 0, 31, 1, 0},
+		{0, 0, 58, 0, 0}, {0, 0, 34, 1, 0},
+	})
+	testing.expect_value(t, weights, [2]f32{0.5, 0.5})
+	testing.expect_value(t, gate[0], f32(-0.5))
+	for count, expert in heat {
+		expected: u32
+		switch expert {
+		case 0, 1, 2:
+			expected = 1
+		case 64:
+			expected = 8
+		}
+		testing.expect_value(t, count, expected)
+	}
+}
+
+@(test)
+moe_batch_plan_preserves_order_across_tiles :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping MoE plan GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	top_k :: 7
+	tokens :: 10
+	routes :: top_k * tokens
+	chunks :: 2
+	entries_width :: 5
+	readback_stride :: 2 + 4*routes
+	reciprocal_3 :: (1 << 32)/3
+	reciprocal_k :: (1 << 32)/top_k
+	params := [14]u32{1, 5, top_k, chunks, 3, 64, 4, 8, 9, 11, reciprocal_3, tokens, readback_stride, reciprocal_k}
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "moe_plan_batch.spv", 7, size_of(params))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+	ids: [routes]u32
+	weights: [routes]u32
+	for &expert, index in ids {
+		expert = u32(index % 5)
+		weights[index] = transmute(u32)(f32(index) / routes)
+	}
+	ids[routes-1] = 5
+	residency := [10]i32{-1, -1, -1, -1, -1, 4, -1, 0, 3, 2}
+	entries: [chunks][routes][entries_width]u32
+	dispatches: [chunks][6]u32
+	combine: [routes][2]u32
+	readback: [2][readback_stride]u32
+	data := [?][]u8{
+		slice.to_bytes(ids[:]), slice.to_bytes(weights[:]), slice.to_bytes(residency[:]),
+		slice.to_bytes(entries[:]), slice.to_bytes(dispatches[:]), slice.to_bytes(combine[:]), slice.to_bytes(readback[:]),
+	}
+	buffers: [len(data)]Buffer
+	binds: [len(data)]^Buffer
+	uploaded := 0
+	defer for &buffer in buffers[:uploaded] {
+		destroy_buffer(&ctx, &buffer)
+	}
+	for values, index in data {
+		buffer, ok := qwen4_upload_raw(t, &ctx, values)
+		if !ok {
+			return
+		}
+		buffers[index] = buffer
+		binds[index] = &buffers[index]
+		uploaded += 1
+	}
+	if !qwen4_dispatch_single(t, &ctx, &pipeline, binds[:], &params, size_of(params), 1) {
+		return
+	}
+	for output in 3 ..< len(data) {
+		if !testing.expect_value(t, download_bytes(&ctx, binds[output], data[output]), Vk_Error.None) {
+			return
+		}
+	}
+	gpu_count, cpu_count: u32
+	entries_per_chunk: [chunks]u32
+	for expert, index in ids {
+		testing.expect_value(t, readback[1][2+3*routes+index], expert)
+		if expert >= 5 {
+			testing.expect_value(t, combine[index], [2]u32{weights[index], max(u32)})
+			continue
+		}
+		slab := residency[5+expert]
+		if slab < 0 {
+			base := 2 + 3*cpu_count
+			testing.expect_value(t, combine[index], [2]u32{weights[index], max(u32)})
+			testing.expect_value(t, readback[1][base], u32(index))
+			testing.expect_value(t, readback[1][base+1], expert)
+			testing.expect_value(t, readback[1][base+2], weights[index])
+			cpu_count += 1
+			continue
+		}
+		chunk := int(slab / 3)
+		offset := u32(slab % 3) * 64
+		entry := entries_per_chunk[chunk]
+		testing.expect_value(t, entries[chunk][entry], [entries_width]u32{offset, offset+4, offset+8, gpu_count, u32(index/top_k)})
+		testing.expect_value(t, combine[index], [2]u32{weights[index], gpu_count})
+		entries_per_chunk[chunk] += 1
+		gpu_count += 1
+	}
+	for count, chunk in entries_per_chunk {
+		testing.expect_value(t, dispatches[chunk], [6]u32{9, count, 1, 11, count, 1})
+	}
+	testing.expect_value(t, readback[1][0], cpu_count)
+	testing.expect_value(t, readback[1][1], u32(0))
+	testing.expect_value(t, readback[0], [readback_stride]u32{})
 }

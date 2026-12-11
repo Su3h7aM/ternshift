@@ -154,7 +154,7 @@ LFM3_VK_PROFILE_MAX_OPS :: 512
 LFM3_VK_STAGING_BYTES :: 16 << 20
 
 // LFM3_VK_ARGMAX_LANES and LFM3_VK_ARGMAX_PER_THREAD mirror LANES and
-// PER_THREAD in shaders/lfm3_argmax.comp: one argmax workgroup covers
+// PER_THREAD in `argmax.bento`: one argmax workgroup covers
 // LANES * PER_THREAD logits and reports one candidate.
 LFM3_VK_ARGMAX_LANES :: 256
 LFM3_VK_ARGMAX_PER_THREAD :: 4
@@ -1088,18 +1088,18 @@ lfm3_vk_load_pipeline :: proc(
 @(private)
 lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	pipes := &ex.pipes
-	lfm3_vk_load_pipeline(ex, "lfm3_embed_q6_k.spv", 3, size_of(Lfm3_Vk_Embed_Params), &pipes.embed) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_rms_norm.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_fused_res_norm.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
+	lfm3_vk_load_pipeline(ex, "gather_q6_k.spv", 3, size_of(Lfm3_Vk_Embed_Params), &pipes.embed) or_return
+	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
+	lfm3_vk_load_pipeline(ex, "swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
+	lfm3_vk_load_pipeline(ex, "norm_residual.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
 	lfm3_vk_load_pipeline(ex, "qk_norm_rope.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
 	lfm3_vk_load_pipeline(ex, "attn_gqa_decode.spv", 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
 	attn_prefill_shader := "attn_gqa_prefill_dim128.spv" if ex.cfg.key_length == 128 else "attn_gqa_prefill_values.spv"
 	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
+	lfm3_vk_load_pipeline(ex, "shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_in_proj_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_argmax.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
+	lfm3_vk_load_pipeline(ex, "argmax_partial.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q4) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q5) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_q6) or_return
@@ -2703,7 +2703,7 @@ lfm3_vk_in_proj_conv_plan :: proc(d_inner, k, l_cache: int) -> (params: Lfm3_Vk_
 
 // lfm3_vk_in_proj_conv_ok reports whether the fused in_proj + conv kernel fits a
 // config: it holds at most eight conv taps in registers, like
-// lfm3_shortconv.comp, and walks whole Q4_K superblocks of the hidden row.
+// `shortconv`, and walks whole Q4_K superblocks of the hidden row.
 @(private)
 lfm3_vk_in_proj_conv_ok :: proc(cfg: ^LFM3_Config) -> bool {
 	return cfg.shortconv_l_cache >= 1 && cfg.shortconv_l_cache <= 9 && cfg.embedding_length % 256 == 0

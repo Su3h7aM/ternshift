@@ -119,7 +119,7 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 QWEN4_MTP_VK_DUMMY_BYTES :: u64(256)
 
 // QWEN4_MTP_VK_ARGMAX_LANES and QWEN4_MTP_VK_ARGMAX_PER_THREAD mirror LANES
-// and PER_THREAD in shaders/lfm3_argmax.comp: one argmax workgroup covers
+// and PER_THREAD in `argmax.bento`: one argmax workgroup covers
 // LANES * PER_THREAD logits and writes one 8-byte [ordered key, index]
 // partial, so the host finishes over ceil(count/1024) partials instead of
 // scanning the uncached logits buffer.
@@ -460,7 +460,7 @@ Qwen4_Mtp_Vk_Shortlist_Params :: struct #packed {
 	cols:          u32,
 }
 
-// Layout of shaders/lfm3_argmax.comp push constants.
+// Layout of the partial argmax push constants.
 @(private)
 Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
 	count:    u32,
@@ -1010,7 +1010,7 @@ qwen4_mtp_vk_run_step :: proc(
 			groups = u32(qwen4_mtp_vk_argmax_groups(logit_count)),
 			logit_count = u32(logit_count),
 		}
-		binds := [3]Qwen4_Mtp_Vk_Bind{mtp_whole(b.argmax_partials), mtp_whole(gpu.winner), mtp_whole(b.logits)}
+		binds := [3]Qwen4_Mtp_Vk_Bind{mtp_whole(b.logits), mtp_whole(b.argmax_partials), mtp_whole(gpu.winner)}
 		mtp_dispatch(state, &cmd, &gpu.finish_pipe, binds[:], &finish, size_of(finish), 1, 1)
 	}
 	vk.cmd_barrier_host_read(&cmd)
@@ -1064,7 +1064,7 @@ mtp_elapsed :: proc(start: time.Tick) -> u64 {
 	return u64(time.duration_nanoseconds(time.tick_diff(start, time.tick_now())))
 }
 
-// qwen4_mtp_vk_argmax_groups is the workgroup count `lfm3_argmax.comp` needs
+// qwen4_mtp_vk_argmax_groups is the workgroup count `argmax_partial` needs
 // for `count` logits: one partial per workgroup of LANES * PER_THREAD.
 @(private)
 qwen4_mtp_vk_argmax_groups :: proc(count: int) -> int {
@@ -1335,19 +1335,19 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"lfm3_gemv_m_q5_k.spv",
 		"gemv_q6_k.spv",
 		"gemv_bf16.spv",
-		"qwen4_hc.spv",
-		"qwen4_hc_fused.spv",
+		"hc.spv",
+		"hc_fused.spv",
 		"attn_qsa.spv",
-		"lfm3_swiglu.spv",
-		"qwen4_moe_combine.spv",
+		"swiglu.spv",
+		"moe_combine.spv",
 		"qwen4_lmhead_shortlist_q6_k.spv",
-		"lfm3_argmax.spv",
+		"argmax_partial.spv",
 		"gemv_q8_0.spv",
-		"qwen4_moe_route_batch.spv",
-		"qwen4_mtp_input.spv",
-		"qwen4_mtp_route.spv",
+		"moe_route_batch.spv",
+		"norm_dual_embedding.spv",
+		"moe_route_resident.spv",
 		"qwen4_moe_batched_down.spv",
-		"qwen4_mtp_argmax_finish.spv",
+		"argmax_finish.spv",
 		"gemv_q4_k.spv",
 		"lfm3_gemv_m_q4_k.spv",
 		"qwen4_gemv_f32.spv",
@@ -2334,7 +2334,7 @@ mtp_hc_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, residual: vk.B
 	params := Qwen4_Mtp_Vk_HC_Params{op = 1, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
 	dummy := mtp_whole(state.bufs.dummy)
 	binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(residual), dummy, dummy, dummy, dummy, dummy, dummy, hc_state, input}
-	mtp_dispatch(state, cmd, &state.pipes.hc_fused, binds[:], &params, size_of(params), 1, 1)
+	mtp_dispatch(state, cmd, &state.pipes.hc_fused, binds[:], &params, size_of(params), 1, u32((d.width+255)/256))
 }
 
 @(private)
@@ -2417,7 +2417,7 @@ mtp_hc_mix_gpu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, norme
 @(private)
 mtp_kv_batch_load :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	kb := &state.kv_batch
-	names := [6]string{"gemm_q4_k.spv", "gemm_q5_k.spv", "gemm_q6_k.spv", "gemm_q8_0.spv", "gemm_bf16.spv", "qwen4_hc_norm.spv"}
+	names := [6]string{"gemm_q4_k.spv", "gemm_q5_k.spv", "gemm_q6_k.spv", "gemm_q8_0.spv", "gemm_bf16.spv", "hc_rows.spv"}
 	for name, index in names {
 		target := index < 5 ? &kb.gemm[index] : &kb.hc_norm
 		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)

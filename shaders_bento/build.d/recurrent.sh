@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+compile_kernel gdn
+link_spv_variants gdn_decode --feature=GdnSpec.Phase=Decode "$SBC_DIR/gdn.sbc" "${NORM_LIBS[@]}"
+link_spv_variants gdn_prefill --feature=GdnSpec.Phase=Prefill "$SBC_DIR/gdn.sbc" "${NORM_LIBS[@]}"
+
+compile_kernel gdn_verify
+link_spv_variants gdn_verify --feature=VerifySpec.ConvolvedGate=false "$SBC_DIR/gdn_verify.sbc" "${NORM_LIBS[@]}"
+link_spv_variants gdn_reference --feature=VerifySpec.ConvolvedGate=true "$SBC_DIR/gdn_verify.sbc" "${NORM_LIBS[@]}"
+
+compile_kernel ple
+link_spv_variants ple "$SBC_DIR/ple.sbc" "${NORM_LIBS[@]}"

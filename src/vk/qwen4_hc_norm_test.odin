@@ -97,11 +97,11 @@ test_qwen4_hc_norm_matches_hc :: proc(t: ^testing.T) {
 		params := Qwen4_HC_Params{operation = op, streams = streams, width = width, low_rank = 1, eps = 1e-6}
 		// Op 0 normalizes token 0 only; the others run every token.
 		op_tokens := op == 0 ? 1 : tokens
-		want_r, want_n, want_p, want_ok := run_hc_norm_op(t, &ctx, "qwen4_hc.spv", params, op_tokens, residual, norm, down, inject, expand)
+		want_r, want_n, want_p, want_ok := run_hc_norm_op(t, &ctx, "hc.spv", params, op_tokens, residual, norm, down, inject, expand)
 		defer delete(want_r)
 		defer delete(want_n)
 		defer delete(want_p)
-		got_r, got_n, got_p, got_ok := run_hc_norm_op(t, &ctx, "qwen4_hc_norm.spv", params, op_tokens, residual, norm, down, inject, expand)
+		got_r, got_n, got_p, got_ok := run_hc_norm_op(t, &ctx, "hc_rows.spv", params, op_tokens, residual, norm, down, inject, expand)
 		defer delete(got_r)
 		defer delete(got_n)
 		defer delete(got_p)

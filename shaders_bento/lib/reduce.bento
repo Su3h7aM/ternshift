@@ -1,0 +1,62 @@
+module reduce;
+
+import std;
+import subgroups;
+
+export fn sum_64(value: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(value, .Reduce);
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		return sum_subgroups(value, scratch, true);
+	} else {
+		return sum_portable(value, lane, scratch, true);
+	}
+}
+
+export fn sum_128(value: f32, lane: u32, scratch: &workgroup [array; 128]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		return sum_portable(value, lane, scratch, false);
+	} else {
+		return sum_subgroups(value, scratch, false);
+	}
+}
+
+export fn sum_256(value: f32, lane: u32, scratch: &workgroup [array; 256]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		return sum_portable(value, lane, scratch, false);
+	} else {
+		return sum_subgroups(value, scratch, false);
+	}
+}
+
+fn sum_subgroups(value: f32, scratch: &workgroup [array; const N]f32, const reuse: b8) -> f32 with (simd: std::SimdGroup) {
+	let subtotal = std::simdgroup_add(value, .Reduce);
+	thread if simd.lane == 0 {
+		scratch[simd.id] = subtotal;
+	}
+	subgroups::wg_barrier();
+	let total: f32 = 0.0;
+	for let wave: u32 = 0; wave < simd.count; wave += 1 {
+		total += scratch[wave];
+	}
+	const if reuse {
+		subgroups::wg_barrier();
+	}
+	return total;
+}
+
+fn sum_portable(value: f32, lane: u32, scratch: &workgroup [array; const N]f32, const reuse: b8) -> f32 {
+	scratch[lane] = value;
+	subgroups::wg_barrier();
+	workgroup for let step: u32 = N / 2; step > 0; step >>= 1 {
+		thread if lane < step {
+			scratch[lane] += scratch[lane + step];
+		}
+		subgroups::wg_barrier();
+	}
+	let total = scratch[0];
+	const if reuse {
+		subgroups::wg_barrier();
+	}
+	return total;
+}

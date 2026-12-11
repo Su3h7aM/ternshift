@@ -9,9 +9,10 @@ import vk "../vk"
 
 @(private)
 Qwen4_Vk_Verify_Plan_Params :: struct #packed {
-	base:            Qwen4_Vk_Decode_Plan_Params,
-	tokens:          u32,
-	readback_stride: u32,
+	base:             Qwen4_Vk_Decode_Plan_Params,
+	tokens:           u32,
+	readback_stride:  u32,
+	top_k_reciprocal: u32,
 }
 
 @(private)
@@ -104,7 +105,7 @@ qwen4_vk_verify_graph_init :: proc(
 		{.STORAGE_BUFFER, .INDIRECT_BUFFER},
 	) or_return
 	qwen4_vk_hybrid_create_pipeline(
-		executor, &graph.plan, "qwen4_moe_plan_batch.spv", 7, u32(size_of(Qwen4_Vk_Verify_Plan_Params)),
+		executor, &graph.plan, "moe_plan_batch.spv", 7, u32(size_of(Qwen4_Vk_Verify_Plan_Params)),
 	) or_return
 	ranges := [7]vk.Buffer_Range{
 		{buffer = &batch.router_ids_b},
@@ -183,21 +184,25 @@ qwen4_vk_verify_graph_record_plan :: proc(
 	if !supported || !down_supported || !gate_ok || !down_ok {
 		return .Unsupported_Weights
 	}
+	slabs_per_chunk := u32(qwen4_vk_hybrid_slabs_per_chunk(executor))
+	top_k := u32(cfg.expert_used_count)
 	params := Qwen4_Vk_Verify_Plan_Params{
 		base = {
 			layer = u32(layer),
 			experts = u32(cfg.expert_count),
-			top_k = u32(cfg.expert_used_count),
+			top_k = top_k,
 			chunks = u32(len(graph.groups)),
-			slabs_per_chunk = u32(qwen4_vk_hybrid_slabs_per_chunk(executor)),
+			slabs_per_chunk = slabs_per_chunk,
 			stride = u32(executor.slab_stride / 16),
 			up_offset = u32(executor.up_offset / 16),
 			down_offset = u32(executor.down_offset / 16),
 			gate_groups = gate.groups[0],
 			down_groups = down.groups[0],
+			slab_reciprocal = qwen4_vk_plan_reciprocal(slabs_per_chunk),
 		},
 		tokens = u32(tokens),
 		readback_stride = u32(graph.readback_stride),
+		top_k_reciprocal = qwen4_vk_plan_reciprocal(top_k),
 	}
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &graph.plan)

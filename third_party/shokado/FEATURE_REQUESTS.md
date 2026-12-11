@@ -50,6 +50,19 @@ When a kernel change hits a missing feature, add an entry here with the measurem
 - **Today:** the GQA entries share a 60-byte push block. The build rewrites the selected `OpEntryPoint` name to `main` and validates all three Vulkan targets.
 - **Evidence:** `shaders_bento/kernels/attn_gqa.bento` and `shaders_bento/build.d/attn.sh`.
 
+### Dead push-constant members after specialization
+
+- **Missing:** specialization removes references to unused `[[immediate]]` members but retains their declarations in the SPIR-V push-constant block.
+- **Benefit:** shared variants could keep smaller host push ranges while the compiler preserves the offsets of active members.
+- **Today:** the small-kernel build fragments run `spirv-opt --eliminate-dead-members` on variants with narrower host ranges.
+- **Evidence:** the single-token MoE planner declared 56 bytes with a 44-byte host range. Vulkan pipeline validation rejected the range before dead-member elimination.
+
+### Variant-dependent storage buffer types
+
+- **Missing:** the compiler rejects overlapping storage bindings with distinct element types before link-time feature selection can choose one.
+- **Benefit:** the same source module could offer scalar and vector storage interfaces at a fixed descriptor layout.
+- **Today:** `norm.bento` and `norm_scalar.bento` have separate bindings and share arithmetic through `lib/norm_core.bento`. HC uses the same split in `hc.bento` and `hc_rows.bento`.
+
 ### Function cloning and unroll limits during specialization
 
 - **Missing:** the pinned linker hits its function-cloning and unroll limits when a shared kernel is specialized with a smaller workgroup-memory allocation.

@@ -1,0 +1,101 @@
+import std;
+import subgroups;
+import topk;
+
+feature ArgmaxSpec {
+	Finish: b8,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	count:  u32,
+	groups: u32,
+	stride: u32,
+	row:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   logits:   [array; _]f32,
+	[[storage(1)]]   partials: [array; _]u32x2,
+	[[storage(2)]]   winner:   [array; _]u32x4,
+}
+
+fn reduce_best(best: u32x2, tid: u32, wave_best: &workgroup [array; 256]u32x2) -> u32x2 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		wave_best[tid] = best;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				wave_best[tid] = topk::pick_better(wave_best[tid], wave_best[tid + step]);
+			}
+			subgroups::wg_barrier();
+		}
+		return wave_best[0];
+	} else {
+		let wave_key = std::simdgroup_max(best.x, .Reduce);
+		let wave_index = std::simdgroup_min(best.x == wave_key ? best.y : topk::MISSING, .Reduce);
+		thread if simd.lane == 0 {
+			wave_best[simd.id] = u32x2 { wave_key, wave_index };
+		}
+		subgroups::wg_barrier();
+		let winner = wave_best[0];
+		for let wave: u32 = 1; wave < simd.count; wave += 1 {
+			winner = topk::pick_better(winner, wave_best[wave]);
+		}
+		return winner;
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let wave_best: workgroup [array; 256]u32x2;
+	let exp_sums: workgroup [array; 256]f32;
+	let tid = wg.thread.id.x;
+	let best = u32x2 { 0, 0 };
+	const if ArgmaxSpec.Finish {
+		let groups = cs.pc.count;
+		let logits = cs.pc.groups;
+		for let group: u32 = tid; group < groups; group += 256 {
+			best = topk::pick_better(best, cs.partials[group]);
+		}
+		let winner = reduce_best(best, tid, &wave_best);
+		let max_val = topk::key_to_f32(winner.x);
+		let local_sum: f32 = 0.0;
+		for let idx: u32 = tid; idx < logits; idx += 256 {
+			let value = cs.logits[idx];
+			thread if topk::order_key(value) != 0 {
+				local_sum += std::exp(value - max_val);
+			}
+		}
+		exp_sums[tid] = local_sum;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let stride: u32 = 128 >> shift;
+			thread if tid < stride {
+				exp_sums[tid] += exp_sums[tid + stride];
+			}
+			subgroups::wg_barrier();
+		}
+		thread if tid == 0 {
+			let prob = exp_sums[0] > 0.0 ? (1.0 / exp_sums[0]) : 0.0;
+			cs.winner[0] = u32x4 { winner.x, winner.y, std::float_bits_to_uint(prob), 0 };
+		}
+	} else {
+		let base = wg.id.x * 1024;
+		let count = cs.pc.count;
+		let row_base = cs.pc.row * count;
+		const for let slot: u32 = 0; slot < 4; slot += 1 {
+			let idx = base + slot * 256 + tid;
+			thread if idx < count {
+				let key = topk::order_key(cs.logits[row_base + idx]);
+				best = topk::pick_better(best, u32x2 { key, idx });
+			}
+		}
+		let winner = reduce_best(best, tid, &wave_best);
+		thread if tid == 0 {
+			cs.partials[cs.pc.row * cs.pc.groups + wg.id.x] = winner;
+		}
+	}
+}

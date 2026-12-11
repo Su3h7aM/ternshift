@@ -1,10 +1,7 @@
 import std;
 import subgroups;
-
-// Fused multi-stream Hyper-Connections stages (modes 0..3), one workgroup per token.
-// Replaces shaders/qwen4_hc_fused.comp (+ _portable/_subgroup).
-// Uses 256-thread workgroups (4 Wave64 / 8 Wave32) in Native/Subgroup modes and
-// pure LDS reduction in Portable mode.
+import reduce;
+import norm_core;
 
 [[layout(.Std430)]]
 struct Params {
@@ -30,14 +27,6 @@ struct Bindings {
 
 const WG_SIZE: u32 = 256;
 const BUF_WG_ORDERED: u32 = std::ACQUIRE_RELEASE | std::STORAGE_MEMORY | std::WORKGROUP_MEMORY;
-
-fn sigmoid(x: f32) -> f32 {
-	return 1.0 / (1.0 + std::exp(-x));
-}
-
-fn silu(x: f32) -> f32 {
-	return x * sigmoid(x);
-}
 
 fn buf_wg_barrier() {
 	std::barrier(.Workgroup, .Workgroup, BUF_WG_ORDERED);
@@ -106,6 +95,104 @@ fn up_channel_logits_raw(
 		acc.w = std::fma(up_weight[r3 + r], p, acc.w);
 	}
 	return acc;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn stage(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let reduction: workgroup [array; 64]f32;
+	let pc = cs.pc;
+	let lane = wg.thread.id.x;
+	let width = pc.width;
+	let streams = pc.streams;
+	let span = width * streams;
+	let op = pc.mode;
+
+	workgroup if op == 0 || op >= 6 {
+		let stream = wg.id.x;
+		workgroup if stream >= streams {
+			return;
+		}
+		let token = op == 0 ? 0 : wg.id.y;
+		let weights_base = stream * width;
+		let base = token * span + weights_base;
+		let inject = op == 7;
+		let injection = inject ? 2.0 * norm_core::sigmoid(cs.hc_state[stream]) : 0.0;
+		let sq: f32 = 0.0;
+		for let ch: u32 = lane; ch < width; ch += 64 {
+			let value = cs.residual[base + ch];
+			if inject {
+				value = std::fma(cs.input_data[token * width + ch], injection, value);
+				cs.residual[base + ch] = value;
+			}
+			sq = std::fma(value, value, sq);
+		}
+		let scale = norm_core::rms_scale(reduce::sum_64(sq, lane, &reduction), width, pc.eps);
+		let stream_scale = 1.0 / (streams as f32);
+		for let ch: u32 = lane; ch < width; ch += 64 {
+			let value = cs.residual[base + ch] * scale;
+			let weight = cs.norm_weight[weights_base + ch];
+			cs.normed[base + ch] = value * weight;
+			if op == 8 {
+				cs.projection[base + ch] = value * (weight * stream_scale);
+			} else if op != 0 {
+				cs.projection[base + ch] = value * cs.down_inject[weights_base + ch];
+			}
+		}
+		return;
+	}
+
+	workgroup if op == 1 {
+		let row = wg.id.x;
+		workgroup if row >= pc.low_rank + streams {
+			return;
+		}
+		let partial = down_row_dot_raw(&cs.down_inject, &cs.normed, row * span, 0, span, lane, 64);
+		let sum = reduce::sum_64(partial, lane, &reduction) / (streams as f32);
+		thread if lane == 0 {
+			if row < pc.low_rank {
+				cs.projection[row] = norm_core::silu(sum);
+			} else {
+				cs.projection[row] = sum;
+				cs.hc_state[row - pc.low_rank] = sum;
+			}
+		}
+		return;
+	}
+
+	let index = wg.id.x * 64 + lane;
+	if op == 3 || op == 4 {
+		if index < span {
+			let channel = index % width;
+			if op == 3 {
+				let injection = 2.0 * norm_core::sigmoid(cs.hc_state[index / width]);
+				cs.residual[index] = std::fma(cs.x_in[channel], injection, cs.residual[index]);
+			} else {
+				cs.residual[index] = cs.input_data[channel];
+			}
+		}
+		return;
+	}
+	if index >= width {
+		return;
+	}
+	let token = op == 5 ? wg.id.y : 0;
+	let norm_base = token * span;
+	let proj_base = token * pc.low_rank;
+	let sum: f32 = 0.0;
+	for let stream: u32 = 0; stream < streams; stream += 1 {
+		let row = stream * width + index;
+		let base = norm_base + row * pc.low_rank;
+		let logit: f32 = 0.0;
+		if pc.low_rank == 1 {
+			logit = cs.up_weight[base] * cs.projection[proj_base];
+		} else {
+			for let rank: u32 = 0; rank < pc.low_rank; rank += 1 {
+				logit = std::fma(cs.up_weight[base + rank], cs.projection[proj_base + rank], logit);
+			}
+		}
+		sum = std::fma(cs.normed[norm_base + row], norm_core::sigmoid(logit), sum);
+	}
+	cs.x_in[token * width + index] = sum / (streams as f32);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
@@ -215,7 +302,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				thread if lane == 0 {
 					sum = sum / (streams as f32);
 					thread if row < low_rank {
-						cs.projection[token * rows + row] = silu(sum);
+						cs.projection[token * rows + row] = norm_core::silu(sum);
 					} else {
 						cs.projection[token * rows + row] = sum;
 						cs.hc_state[token * streams + row - low_rank] = sum;
@@ -228,7 +315,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					thread if lane == 0 {
 						sum = sum / (streams as f32);
 						thread if row < low_rank {
-							cs.projection[token * rows + row] = silu(sum);
+							cs.projection[token * rows + row] = norm_core::silu(sum);
 						} else {
 							cs.projection[token * rows + row] = sum;
 							cs.hc_state[token * streams + row - low_rank] = sum;
@@ -255,10 +342,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 						subgroups::wg_barrier();
 					}
 					let logits = red_vec4[0];
-					mixed = cs.normed[flat_base + ch] * sigmoid(logits.x)
-						+ cs.normed[flat_base + width + ch] * sigmoid(logits.y)
-						+ cs.normed[flat_base + 2 * width + ch] * sigmoid(logits.z)
-						+ cs.normed[flat_base + 3 * width + ch] * sigmoid(logits.w);
+					mixed = cs.normed[flat_base + ch] * norm_core::sigmoid(logits.x)
+						+ cs.normed[flat_base + width + ch] * norm_core::sigmoid(logits.y)
+						+ cs.normed[flat_base + 2 * width + ch] * norm_core::sigmoid(logits.z)
+						+ cs.normed[flat_base + 3 * width + ch] * norm_core::sigmoid(logits.w);
 				} else {
 					workgroup for let s: u32 = 0; s < streams; s += 1 {
 						let row = s * width + ch;
@@ -269,7 +356,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 						}
 						let gl = reduce_wg_256(partial, lane, &red_f32);
 						thread if lane == 0 {
-							mixed = std::fma(cs.normed[flat_base + row], sigmoid(gl), mixed);
+							mixed = std::fma(cs.normed[flat_base + row], norm_core::sigmoid(gl), mixed);
 						}
 					}
 				}
@@ -282,10 +369,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					workgroup if streams == 4 {
 						let raw = up_channel_logits_raw(&cs.up_weight, &cs.projection, ch, width, low_rank, token * rows, lane, step);
 						let logits = std::simdgroup_add(raw, .Reduce);
-						mixed = cs.normed[flat_base + ch] * sigmoid(logits.x)
-							+ cs.normed[flat_base + width + ch] * sigmoid(logits.y)
-							+ cs.normed[flat_base + 2 * width + ch] * sigmoid(logits.z)
-							+ cs.normed[flat_base + 3 * width + ch] * sigmoid(logits.w);
+						mixed = cs.normed[flat_base + ch] * norm_core::sigmoid(logits.x)
+							+ cs.normed[flat_base + width + ch] * norm_core::sigmoid(logits.y)
+							+ cs.normed[flat_base + 2 * width + ch] * norm_core::sigmoid(logits.z)
+							+ cs.normed[flat_base + 3 * width + ch] * norm_core::sigmoid(logits.w);
 					} else {
 						for let s: u32 = 0; s < streams; s += 1 {
 							let row = s * width + ch;
@@ -296,7 +383,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 							}
 							let gl = std::simdgroup_add(partial, .Reduce);
 							thread if lane == 0 {
-								mixed = std::fma(cs.normed[flat_base + row], sigmoid(gl), mixed);
+								mixed = std::fma(cs.normed[flat_base + row], norm_core::sigmoid(gl), mixed);
 							}
 						}
 					}
@@ -311,9 +398,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	if cs.pc.mode == 1 {
 		for let s: u32 = 0; s < streams; s += 1 {
-			let inj = 2.0 * sigmoid(cs.hc_state[token * streams + s]);
+			let inj = 2.0 * norm_core::sigmoid(cs.hc_state[token * streams + s]);
 			let base = flat_base + s * width;
-			for let ch: u32 = tid; ch < width; ch += WG_SIZE {
+			for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
 				cs.residual[base + ch] = std::fma(cs.input_data[token * width + ch], inj, cs.residual[base + ch]);
 			}
 		}
@@ -323,7 +410,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	if cs.pc.mode == 2 {
 		for let s: u32 = 0; s < streams; s += 1 {
 			let base = flat_base + s * width;
-			for let ch: u32 = tid; ch < width; ch += WG_SIZE {
+			for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
 				cs.residual[base + ch] = cs.input_data[token * width + ch];
 			}
 		}

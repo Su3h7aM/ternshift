@@ -78,7 +78,7 @@ lmhead_begin :: proc(t: ^testing.T, h: ^Lmhead_Harness) -> bool {
 		fmt.printfln("skipping LM head GPU test: %s", vk.vk_error_string(err))
 		return false
 	}
-	rms, rms_set, rms_ok := lmhead_pipeline(t, &h.ctx, "lfm3_rms_norm.spv", 4, size_of(Lmhead_Rms_Params))
+	rms, rms_set, rms_ok := lmhead_pipeline(t, &h.ctx, "norm_rms.spv", 4, size_of(Lmhead_Rms_Params))
 	if !rms_ok {
 		lmhead_destroy(h)
 		return false

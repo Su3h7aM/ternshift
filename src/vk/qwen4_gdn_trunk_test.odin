@@ -75,7 +75,7 @@ qwen4_gdn_trunk_case_create :: proc(
 	pipeline, pipeline_ok := qwen4_pipeline_create(
 		t,
 		ctx,
-		"qwen4_gdn_trunk.spv",
+		"gdn_verify.spv",
 		QWEN4_GDN_TRUNK_BINDINGS,
 		u32(size_of(Qwen4_GDN_Trunk_Params)),
 	)

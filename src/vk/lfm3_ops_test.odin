@@ -353,7 +353,7 @@ lfm3_run_rms_norm :: proc(
 ) {
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_rms_norm.spv",
+		"norm_rms.spv",
 		4,
 		u32(size_of(Lfm3_RMS_Norm_Params)),
 	)
@@ -919,7 +919,7 @@ lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
 lfm3_run_shortconv :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_shortconv.spv",
+		"shortconv.spv",
 		4,
 		u32(size_of(Lfm3_Shortconv_Params)),
 	)
@@ -1042,7 +1042,7 @@ lfm3_shortconv_matches_cpu :: proc(t: ^testing.T) {
 lfm3_run_swiglu :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_swiglu.spv",
+		"swiglu.spv",
 		3,
 		u32(size_of(Lfm3_Count_Params)),
 	)
@@ -1117,7 +1117,7 @@ lfm3_swiglu_matches_cpu :: proc(t: ^testing.T) {
 lfm3_run_vec_add :: proc(t: ^testing.T, count: int, alias_a: u32, seed: u32) {
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_vec_add.spv",
+		"vec_add.spv",
 		3,
 		u32(size_of(Lfm3_Count_Params)),
 	)
@@ -1222,7 +1222,7 @@ lfm3_run_embed_q6_k :: proc(
 ) {
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_embed_q6_k.spv",
+		"gather_q6_k.spv",
 		3,
 		u32(size_of(Lfm3_Embed_Params)),
 	)
@@ -1315,6 +1315,40 @@ lfm3_run_embed_q6_k :: proc(
 	}
 	defer delete(out_got)
 	lfm3_expect_close(t, out_got, expected, 1e-4, "embed q6_k out")
+
+	indirect := "gather_q6_k_indirect.spv"
+	indirect_params := [4]u32{LFM3_N_EMBD, 2, 1, 0}
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &gpu.ctx, indirect, 4, size_of(indirect_params))
+	if !pipeline_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&gpu.ctx, &pipeline)
+	candidates := [2][2]u32{{1, u32(vocab)}, {2, token_ids[0]}}
+	partials, partials_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(candidates[:]))
+	if !partials_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &partials)
+	slots := [2]u32{u32(vocab), u32(vocab)}
+	tokens, tokens_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(slots[:]))
+	if !tokens_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &tokens)
+	if !testing.expect_value(t, upload_bytes(&gpu.ctx, &buffer_out, slice.to_bytes(zeros)), Vk_Error.None) ||
+	   !qwen4_dispatch_single(t, &gpu.ctx, &pipeline, {&buffer_blocks, &partials, &buffer_out, &tokens},
+		&indirect_params, size_of(indirect_params), u32(blocks_per_row)) {
+		return
+	}
+	indirect_row, indirect_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, LFM3_N_EMBD)
+	if !indirect_ok {
+		return
+	}
+	defer delete(indirect_row)
+	testing.expect(t, slice.equal(slice.to_bytes(indirect_row), slice.to_bytes(out_got[:LFM3_N_EMBD])))
+	if testing.expect_value(t, download_bytes(&gpu.ctx, &tokens, slice.to_bytes(slots[:])), Vk_Error.None) {
+		testing.expect_value(t, slots, [2]u32{u32(vocab), token_ids[0]})
+	}
 }
 
 @(test)

@@ -8,16 +8,16 @@ package model
 // `LFM3_VK_CHAIN_MAX_STEPS` of those steps into ONE command buffer, so that
 // host gap is paid once per chunk instead of once per token.
 //
-// The chain is closed on the device: step s's `lfm3_argmax` leaves its
+// The chain is closed on the device: step s's `argmax_partial` leaves its
 // per-workgroup candidates in `argmax_partials`, and step s + 1's indirect
-// embed (`lfm3_embed_indirect_q6_k.comp`) finishes that reduction on the GPU,
+// embed (`gather_q6_k_indirect`) finishes that reduction on the GPU,
 // publishes the winner into a host-visible token sink and looks up its
 // embedding row. The host only finishes the argmax of each chunk's last step
 // (a 1 KiB scan that also produces the next chunk's input token) and copies
 // the sink after the single fence wait.
 //
 // Bit-exactness: the indirect embed dequantizes with the exact lane math of
-// `lfm3_embed_q6_k.comp`, both argmax finishes compare the same ordered-bit
+// `gather_q6_k`, both argmax finishes compare the same ordered-bit
 // keys with the same lowest-index tie-break, and every layer dispatch between
 // the two paths issues the same pipelines, descriptor sets and push constants
 // at the same positions. The chain therefore reproduces the step-by-step
@@ -67,7 +67,7 @@ lfm3_vk_chain_budget_steps :: proc(limit: int, token_ns, target_ns: u64) -> int 
 	return int(clamp(headroom / token_ns, 1, u64(limit)))
 }
 
-// Push constants of shaders/lfm3_embed_indirect_q6_k.comp. The indirect embed
+// Push constants of the indirect entry in `gather.bento`. The indirect embed
 // of chunk-local step s publishes the token that feeds it (the argmax result
 // of step s - 1) into sink[s].
 @(private)
@@ -124,7 +124,7 @@ lfm3_vk_chain_init :: proc(
 		lfm3_vk_chain_destroy(ex, chain)
 	}
 
-	shader, shader_err := vk.load_shader("lfm3_embed_indirect_q6_k.spv", ex.allocator)
+	shader, shader_err := vk.load_shader("gather_q6_k_indirect.spv", ex.allocator)
 	if shader_err != .None {
 		return .Shader_Missing
 	}
@@ -174,8 +174,8 @@ lfm3_vk_chain_init :: proc(
 		&chain.ds_embed_indirect,
 		slice(ex, ex.token_embd),
 		lfm3_vk_host_slice(&ex.argmax_partials),
-		lfm3_vk_host_slice(&chain.out_tokens),
 		slice(ex, ex.acts.x_a),
+		lfm3_vk_host_slice(&chain.out_tokens),
 	); set_err != .None {
 		return set_err
 	}

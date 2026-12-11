@@ -1,0 +1,20 @@
+module norm_core;
+
+import std;
+
+export fn sigmoid(value: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp(-value));
+}
+
+export fn silu(value: f32) -> f32 {
+	return value * sigmoid(value);
+}
+
+export fn rms_scale(squares: f32, width: u32, eps: f32) -> f32 {
+	return std::inverse_sqrt(squares / (width as f32) + eps);
+}
+
+export fn conv4(history: f32x4, weight: f32x4) -> f32 {
+	return std::fma(history.w, weight.w,
+		std::fma(history.z, weight.z, std::fma(history.y, weight.y, history.x * weight.x)));
+}

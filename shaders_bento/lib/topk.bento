@@ -1,0 +1,109 @@
+module topk;
+
+import std;
+import subgroups;
+
+export fn reduce_max_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_max(val, .Reduce);
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		let m = std::simdgroup_max(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = m;
+		}
+		subgroups::wg_barrier();
+		let best: f32 = -3.402823466e38;
+		for let i: u32 = 0; i < simd.count; i += 1 {
+			best = std::max(best, scratch[i]);
+		}
+		return best;
+	} else {
+		scratch[lane] = val;
+		subgroups::wg_barrier();
+		const for let sh: u32 = 0; sh < 6; sh += 1 {
+			let step: u32 = 32 >> sh;
+			thread if lane < step {
+				scratch[lane] = std::max(scratch[lane], scratch[lane + step]);
+			}
+			subgroups::wg_barrier();
+		}
+		return scratch[0];
+	}
+}
+
+fn reduce_min_u32_64(val: u32, lane: u32, scratch: &workgroup [array; 64]u32) -> u32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_min(val, .Reduce);
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		let m = std::simdgroup_min(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = m;
+		}
+		subgroups::wg_barrier();
+		let best: u32 = 0xffffffff;
+		for let i: u32 = 0; i < simd.count; i += 1 {
+			best = std::min(best, scratch[i]);
+		}
+		return best;
+	} else {
+		scratch[lane] = val;
+		subgroups::wg_barrier();
+		const for let sh: u32 = 0; sh < 6; sh += 1 {
+			let step: u32 = 32 >> sh;
+			thread if lane < step {
+				scratch[lane] = std::min(scratch[lane], scratch[lane + step]);
+			}
+			subgroups::wg_barrier();
+		}
+		return scratch[0];
+	}
+}
+
+export const MISSING: u32 = 0xffffffff;
+export const LOWEST: f32 = -3.402823466e38;
+
+export struct Candidate {
+	index: u32,
+	score: f32,
+}
+
+export fn select_64(
+	scores: f32x4,
+	mask: u32,
+	lane: u32,
+	floor: f32,
+	score_scratch: &workgroup [array; 64]f32,
+	index_scratch: &workgroup [array; 64]u32,
+) -> Candidate with (simd: std::SimdGroup) {
+	let best = floor;
+	let index = MISSING;
+	const for let part: u32 = 0; part < 4; part += 1 {
+		thread if (mask & (1 << part)) != 0 && (index == MISSING || scores[part] > best) {
+			best = scores[part];
+			index = lane + part * 64;
+		}
+	}
+	let maximum = reduce_max_64(best, lane, score_scratch);
+	let winner = reduce_min_u32_64(best == maximum ? index : MISSING, lane, index_scratch);
+	return Candidate { .index = winner, .score = maximum };
+}
+
+export fn order_key(value: f32) -> u32 {
+	let bits = std::float_bits_to_uint(value);
+	if (bits & 0x7f800000) == 0x7f800000 {
+		return 0;
+	}
+	return (bits & 0x80000000) != 0 ? ~bits : (bits | 0x80000000);
+}
+
+export fn key_to_f32(key: u32) -> f32 {
+	let bits = (key & 0x80000000) == 0 ? ~key : (key & 0x7fffffff);
+	return std::uint_bits_to_float(bits);
+}
+
+export fn pick_better(left: u32x2, right: u32x2) -> u32x2 {
+	if right.x > left.x || (right.x == left.x && right.y < left.y) {
+		return right;
+	}
+	return left;
+}

@@ -1,8 +1,6 @@
 import std;
-import subgroups;
-
-// Batched PLE block for causal tokens (ops 0..3).
-// Replaces shaders/qwen4_ple_batch.comp (+ _portable/_subgroup).
+import reduce;
+import norm_core;
 
 [[layout(.Std430)]]
 struct Params {
@@ -33,14 +31,6 @@ struct Bindings {
 	[[storage(12)]]  snapshot:    [array; _]f32,
 }
 
-fn sigmoid(x: f32) -> f32 {
-	return 1.0 / (1.0 + std::exp(-x));
-}
-
-fn silu(x: f32) -> f32 {
-	return x * sigmoid(x);
-}
-
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let red: workgroup [array; 64]f32;
@@ -57,7 +47,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let token_base = token * flat_width;
 	let base = token_base + stream * width;
 
-	workgroup if cs.pc.operation == 0 {
+	let operation = cs.pc.operation;
+	workgroup if operation == 4 || operation == 5 {
 		let ksq: f32 = 0.0;
 		let qsq: f32 = 0.0;
 		for let d: u32 = lane; d < width; d += 64 {
@@ -66,15 +57,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			ksq = std::fma(k, k, ksq);
 			qsq = std::fma(q, q, qsq);
 		}
-		let k_inv = std::inverse_sqrt(subgroups::reduce_sum_64(ksq, lane, &red) / (width as f32) + cs.pc.eps);
-		let q_inv = std::inverse_sqrt(subgroups::reduce_sum_64(qsq, lane, &red) / (width as f32) + cs.pc.eps);
+		let k_inv = norm_core::rms_scale(reduce::sum_64(ksq, lane, &red), width, cs.pc.eps);
+		let q_inv = norm_core::rms_scale(reduce::sum_64(qsq, lane, &red), width, cs.pc.eps);
 		let sim_p: f32 = 0.0;
 		for let d: u32 = lane; d < width; d += 64 {
 			let k = cs.hidden_data[base + d] * k_inv * cs.key_norm[stream * width + d];
 			let q = cs.query_data[base + d] * q_inv * cs.query_norm[stream * width + d];
 			sim_p = std::fma(k, q, sim_p);
 		}
-		let similarity = subgroups::reduce_sum_64(sim_p, lane, &red) / std::sqrt(width as f32);
+		let similarity = reduce::sum_64(sim_p, lane, &red) / std::sqrt(width as f32);
 		let signed_root: f32 = 0.0;
 		if similarity != 0.0 {
 			signed_root = std::sqrt(std::max(std::abs(similarity), 1.0e-6));
@@ -82,26 +73,38 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				signed_root = -signed_root;
 			}
 		}
-		let gate = sigmoid(signed_root);
+		let gate = norm_core::sigmoid(signed_root);
 		thread if lane == 0 {
 			cs.gates[token * cs.pc.streams + stream] = gate;
 		}
-		for let d: u32 = lane; d < width; d += 64 {
-			cs.gated[base + d] = cs.value_data[token * width + d] * gate;
-		}
-		return;
-	}
-
-	workgroup if cs.pc.operation == 1 {
 		let sq: f32 = 0.0;
 		for let d: u32 = lane; d < width; d += 64 {
-			let v = cs.gated[base + d];
-			sq = std::fma(v, v, sq);
+			let value = cs.value_data[token * width + d] * gate;
+			cs.gated[base + d] = value;
+			sq = std::fma(value, value, sq);
 		}
-		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (width as f32) + cs.pc.eps);
+		let inv = norm_core::rms_scale(reduce::sum_64(sq, lane, &red), width, cs.pc.eps);
 		for let d: u32 = lane; d < width; d += 64 {
-			let ch = stream * width + d;
-			cs.normalized[token_base + ch] = cs.gated[token_base + ch] * inv_rms * cs.ple_norm[ch];
+			let channel = stream * width + d;
+			let gated = cs.value_data[token * width + d] * gate;
+			let normalized = gated * inv * cs.ple_norm[channel];
+			if operation == 5 {
+				cs.normalized[base + d] = normalized;
+			} else {
+				let weight_base = channel * ks;
+				let sum = normalized * cs.conv_weight[weight_base + ks - 1];
+				for let tap: u32 = 0; tap + 1 < ks; tap += 1 {
+					let slot = tap * cs.pc.dilation * flat_width + channel;
+					sum = std::fma(cs.conv_state[slot], cs.conv_weight[weight_base + tap], sum);
+				}
+				for let slot: u32 = 0; slot + 1 < history; slot += 1 {
+					cs.conv_state[slot * flat_width + channel] = cs.conv_state[(slot + 1) * flat_width + channel];
+				}
+				if history > 0 {
+					cs.conv_state[(history - 1) * flat_width + channel] = normalized;
+				}
+				cs.output_data[channel] = cs.hidden_data[channel] + gated + norm_core::silu(sum);
+			}
 		}
 		return;
 	}
@@ -133,7 +136,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					cs.snapshot[(token * history + col) * flat_width + ch] = val;
 				}
 			}
-			cs.output_data[token_base + ch] = cs.hidden_data[token_base + ch] + cs.gated[token_base + ch] + silu(sum);
+			cs.output_data[token_base + ch] = cs.hidden_data[token_base + ch] + cs.gated[token_base + ch] + norm_core::silu(sum);
 		}
 		return;
 	}

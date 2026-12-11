@@ -1,0 +1,67 @@
+import std;
+
+feature CombineSpec {
+	Batch: b8,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	width:           u32,
+	experts_or_tokens: u32,
+	flags_or_top_k:    u32,
+	batch_cpu:         u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:             Params,
+	[[storage(0)]]   routed_experts: [array; _]f32,
+	[[storage(1)]]   routed_meta:    [array; _]u32,
+	[[storage(2)]]   shared_expert:  [array; _]f32,
+	[[storage(3)]]   shared_gates:   [array; _]f32,
+	[[storage(4)]]   cpu_partial:    [array; _]f32,
+	[[storage(5)]]   output_data:    [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (d: std::Dispatch, wg: std::WorkGroup) {
+	let channel = d.thread.id.x;
+	if channel >= cs.pc.width {
+		return;
+	}
+	let token: u32 = 0;
+	let routes = cs.pc.experts_or_tokens;
+	let has_cpu = cs.pc.flags_or_top_k != 0;
+	const if CombineSpec.Batch {
+		token = wg.id.y;
+		if token >= cs.pc.experts_or_tokens {
+			return;
+		}
+		routes = cs.pc.flags_or_top_k;
+		has_cpu = cs.pc.batch_cpu != 0;
+	} else {
+		if cs.pc.flags_or_top_k == 2 {
+			routes = std::uint_bits_to_float(cs.routed_meta[cs.pc.experts_or_tokens]) as u32;
+			has_cpu = std::uint_bits_to_float(cs.routed_meta[cs.pc.experts_or_tokens + 1]) != 0.0;
+		}
+	}
+	let sum: f32 = 0.0;
+	for let slot: u32 = 0; slot < routes; slot += 1 {
+		let meta = slot;
+		let row = slot;
+		const if CombineSpec.Batch {
+			meta = 2 * (token * routes + slot);
+			row = cs.routed_meta[meta + 1];
+		}
+		if row != 0xffffffff {
+			let weight = std::uint_bits_to_float(cs.routed_meta[meta]);
+			sum = std::fma(weight, cs.routed_experts[row * cs.pc.width + channel], sum);
+		}
+	}
+	let output_index = token * cs.pc.width + channel;
+	let shared_gate = 1.0 / (1.0 + std::exp(-cs.shared_gates[token]));
+	sum = std::fma(shared_gate, cs.shared_expert[output_index], sum);
+	if has_cpu {
+		sum += cs.cpu_partial[output_index];
+	}
+	cs.output_data[output_index] = sum;
+}

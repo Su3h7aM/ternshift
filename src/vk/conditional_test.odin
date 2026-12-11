@@ -21,7 +21,7 @@ run_conditional_vec_add :: proc(t: ^testing.T, predicate_value: f32, gpu_written
 		fmt.println("skipping GPU test: no conditional rendering")
 		return -1
 	}
-	shader, shader_err := load_shader("lfm3_vec_add.spv")
+	shader, shader_err := load_shader("vec_add.spv")
 	if shader_err != .None {
 		fmt.printfln("skipping GPU test: %s; run `mise run shaders` first", vk_error_string(shader_err))
 		return -1

@@ -1,10 +1,13 @@
 import std;
 import subgroups;
+import norm_core;
+import reduce;
 
-// Qwen4 Gated DeltaNet prefill over arbitrary n_tokens (ops 0, 1, 2).
-// Replaces shaders/qwen4_gdn_prefill.comp (+ _portable/_subgroup).
-// Wave32-safe (explicit 2 logical 64-lane groups / 4 row quarters) and uses
-// 8 pure SSA f32x4 state registers per lane (zero stack array spilling).
+enum GdnPhase { Decode, Prefill }
+
+feature GdnSpec {
+	Phase: GdnPhase,
+}
 
 [[layout(.Std430)]]
 struct Params {
@@ -35,14 +38,6 @@ struct Bindings {
 }
 
 const HEAD_DIM: u32 = 128;
-
-fn sigmoid(x: f32) -> f32 {
-	return 1.0 / (1.0 + std::exp(-x));
-}
-
-fn silu(x: f32) -> f32 {
-	return x * sigmoid(x);
-}
 
 fn softplus(x: f32) -> f32 {
 	if x > 20.0 { return x; }
@@ -131,6 +126,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	let tokens = cs.pc.n_tokens;
+	const if GdnSpec.Phase == .Decode {
+		tokens = 1;
+	}
 	let qk_width = cs.pc.n_qk_heads * HEAD_DIM;
 	let v_width = cs.pc.n_v_heads * HEAD_DIM;
 	let input_channels = 2 * qk_width + 2 * v_width;
@@ -160,8 +158,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let row_in = (cs.pc.window_start + t) * input_channels;
 				let r0 = cs.conv_input[row_in + ch0];
 				let r1 = cs.conv_input[row_in + ch1];
-				let a0 = silu(std::fma(r0, w0.w, std::fma(h2_0, w0.z, std::fma(h1_0, w0.y, h0_0 * w0.x))));
-				let a1 = silu(std::fma(r1, w1.w, std::fma(h2_1, w1.z, std::fma(h1_1, w1.y, h0_1 * w1.x))));
+				let a0 = norm_core::silu(norm_core::conv4(f32x4 { h0_0, h1_0, h2_0, r0 }, w0));
+				let a1 = norm_core::silu(norm_core::conv4(f32x4 { h0_1, h1_1, h2_1, r1 }, w1));
 				h0_0 = h1_0; h1_0 = h2_0; h2_0 = r0;
 				h0_1 = h1_1; h1_1 = h2_1; h2_1 = r1;
 				let scale = std::inverse_sqrt(reduce64_of_128(a0 * a0 + a1 * a1, d, lwave, lane, &pred_sh) + cs.pc.eps);
@@ -184,7 +182,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			for let t: u32 = 0; t < tokens; t += 1 {
 				let row_in = (cs.pc.window_start + t) * input_channels;
 				let raw = cs.conv_input[row_in + ch0];
-				let act = silu(std::fma(raw, w.w, std::fma(h2, w.z, std::fma(h1, w.y, h0 * w.x))));
+				let act = norm_core::silu(norm_core::conv4(f32x4 { h0, h1, h2, raw }, w));
 				h0 = h1; h1 = h2; h2 = raw;
 				cs.conv_input[row_in + ch0] = act;
 			}
@@ -251,7 +249,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				alpha_next = cs.beta_alpha[gate_in + cs.pc.n_v_heads];
 			}
 
-			let beta = sigmoid(beta_raw);
+			let beta = norm_core::sigmoid(beta_raw);
 			let decay = std::exp(a_log * softplus(alpha_raw + bias));
 			s0 = s0 * decay; s1 = s1 * decay; s2 = s2 * decay; s3 = s3 * decay;
 			s4 = s4 * decay; s5 = s5 * decay; s6 = s6 * decay; s7 = s7 * decay;
@@ -332,16 +330,23 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		workgroup if vh >= cs.pc.n_v_heads {
 			return;
 		}
+		const if GdnSpec.Phase == .Decode {
+			let index = vh * HEAD_DIM + d;
+			let value = cs.output_data[index];
+			let inv = norm_core::rms_scale(reduce::sum_128(value * value, d, &pred_sh), HEAD_DIM, cs.pc.eps);
+			cs.output_data[index] = value * inv * cs.norm_weight[d] * norm_core::sigmoid(cs.conv_input[z_base + index]);
+			return;
+		}
 		let t = wg.id.y * 2 + lwave;
 		let safe_t = std::min(t, tokens - 1);
 		let out_base = safe_t * v_width + vh * HEAD_DIM;
 		let z_idx = safe_t * input_channels + z_base + vh * HEAD_DIM;
 		let o0 = cs.output_data[out_base + lane];
 		let o1 = cs.output_data[out_base + lane + 64];
-		let inv_rms = std::inverse_sqrt(reduce64_of_128(o0 * o0 + o1 * o1, d, lwave, lane, &pred_sh) / 128.0 + cs.pc.eps);
+		let inv_rms = norm_core::rms_scale(reduce64_of_128(o0 * o0 + o1 * o1, d, lwave, lane, &pred_sh), HEAD_DIM, cs.pc.eps);
 		thread if t < tokens {
-			cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * sigmoid(cs.conv_input[z_idx + lane]);
-			cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * sigmoid(cs.conv_input[z_idx + lane + 64]);
+			cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(cs.conv_input[z_idx + lane]);
+			cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(cs.conv_input[z_idx + lane + 64]);
 		}
 	}
 }

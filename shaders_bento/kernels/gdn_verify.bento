@@ -1,9 +1,12 @@
 import std;
 import subgroups;
+import reduce;
+import norm_core;
 
 // Fused Qwen4 Gated DeltaNet trunk step for causal window M = 1..5.
-// Replaces shaders/qwen4_gdn_trunk.comp (+ _portable/_subgroup).
-// Uses <= 46 KiB LDS (fits both 48 KiB T4 and 64 KiB Polaris) and Wave32-safe reductions.
+feature VerifySpec {
+	ConvolvedGate: b8,
+}
 
 [[layout(.Std430)]]
 struct Params {
@@ -36,18 +39,27 @@ struct Bindings {
 const WAVE_WIDTH: u32 = 64;
 const HEAD_DIM: u32 = 128;
 
-fn sigmoid(x: f32) -> f32 {
-	return 1.0 / (1.0 + std::exp(-x));
-}
-
-fn silu(x: f32) -> f32 {
-	return x * sigmoid(x);
-}
-
 fn softplus(x: f32) -> f32 {
 	if x > 20.0 { return x; }
 	if x < -20.0 { return std::exp(x); }
 	return std::log(1.0 + std::exp(x));
+}
+
+fn convolve_gate(
+	input: &storage [array; _]f32,
+	state: &storage [array; _]f32,
+	weights: &storage [array; _]f32,
+	index: u32,
+	channel: u32,
+	stride: u32,
+) -> f32 {
+	let samples = f32x4 { state[channel], state[stride + channel], state[2 * stride + channel], input[index] };
+	let offset = channel * 4;
+	let weight = f32x4 { weights[offset], weights[offset + 1], weights[offset + 2], weights[offset + 3] };
+	state[channel] = samples.y;
+	state[stride + channel] = samples.z;
+	state[2 * stride + channel] = samples.w;
+	return norm_core::silu(norm_core::conv4(samples, weight));
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -72,6 +84,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let v_width = cs.pc.n_v_heads * HEAD_DIM;
 	let input_channels = 2 * qk_width + 2 * v_width;
 	let conv_channels = 2 * qk_width + v_width;
+	const if VerifySpec.ConvolvedGate {
+		conv_channels = input_channels;
+	}
 	let group_size = cs.pc.n_v_heads / cs.pc.n_qk_heads;
 	let q_base = qk_head * HEAD_DIM;
 	let k_base = qk_width + q_base;
@@ -103,8 +118,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let kacc = std::fma(knew, cs.conv_weight[kc * 4 + 3],
 				std::fma(hist[2 * 256 + HEAD_DIM + d], cs.conv_weight[kc * 4 + 2],
 					std::fma(hist[1 * 256 + HEAD_DIM + d], cs.conv_weight[kc * 4 + 1], hist[0 * 256 + HEAD_DIM + d] * cs.conv_weight[kc * 4 + 0])));
-			let qact = silu(qacc);
-			let kact = silu(kacc);
+			let qact = norm_core::silu(qacc);
+			let kact = norm_core::silu(kacc);
 			if slot == 0 { qv0 = qact; kv0 = kact; } else { qv1 = qact; kv1 = kact; }
 			hist[0 * 256 + d] = hist[1 * 256 + d];
 			hist[1 * 256 + d] = hist[2 * 256 + d];
@@ -113,8 +128,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			hist[1 * 256 + HEAD_DIM + d] = hist[2 * 256 + HEAD_DIM + d];
 			hist[2 * 256 + HEAD_DIM + d] = knew;
 		}
-		let q_scale = std::inverse_sqrt(subgroups::reduce_sum_64(qv0 * qv0 + qv1 * qv1, lane, &red) + cs.pc.eps);
-		let k_scale = std::inverse_sqrt(subgroups::reduce_sum_64(kv0 * kv0 + kv1 * kv1, lane, &red) + cs.pc.eps);
+		let q_scale = std::inverse_sqrt(reduce::sum_64(qv0 * qv0 + qv1 * qv1, lane, &red) + cs.pc.eps);
+		let k_scale = std::inverse_sqrt(reduce::sum_64(kv0 * kv0 + kv1 * kv1, lane, &red) + cs.pc.eps);
 		q_buf[t * HEAD_DIM + lane] = qv0 * q_scale;
 		q_buf[t * HEAD_DIM + lane + 64] = qv1 * q_scale;
 		k_buf[t * HEAD_DIM + lane] = kv0 * k_scale;
@@ -133,6 +148,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let inv_sqrt_hd = std::inverse_sqrt(128.0);
 	workgroup for let gh: u32 = 0; gh < group_size; gh += 1 {
 		let vh = qk_head + gh * cs.pc.n_qk_heads;
+		const if VerifySpec.ConvolvedGate {
+			vh = qk_head * group_size + gh;
+		}
 		let v_ch_base = v_base + vh * HEAD_DIM;
 		let z_ch_base = z_base + vh * HEAD_DIM;
 		for let slot: u32 = 0; slot < 2; slot += 1 {
@@ -149,8 +167,14 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let acc = std::fma(raw, cs.conv_weight[vc * 4 + 3],
 					std::fma(hist[2 * 256 + d], cs.conv_weight[vc * 4 + 2],
 						std::fma(hist[1 * 256 + d], cs.conv_weight[vc * 4 + 1], hist[0 * 256 + d] * cs.conv_weight[vc * 4 + 0])));
-				v_buf[t * HEAD_DIM + d] = silu(acc);
-				z_buf[t * HEAD_DIM + d] = cs.conv_input[(cs.pc.window_start + t) * input_channels + z_ch_base + d];
+				v_buf[t * HEAD_DIM + d] = norm_core::silu(acc);
+				let z_index = (cs.pc.window_start + t) * input_channels + z_ch_base + d;
+				const if VerifySpec.ConvolvedGate {
+					z_buf[t * HEAD_DIM + d] = convolve_gate(&cs.conv_input, &cs.conv_state, &cs.conv_weight,
+						z_index, z_ch_base + d, conv_channels);
+				} else {
+					z_buf[t * HEAD_DIM + d] = cs.conv_input[z_index];
+				}
 				hist[0 * 256 + d] = hist[1 * 256 + d];
 				hist[1 * 256 + d] = hist[2 * 256 + d];
 				hist[2 * 256 + d] = raw;
@@ -176,7 +200,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 			for let t: u32 = 0; t < tokens; t += 1 {
 				let gate_idx = (cs.pc.window_start + t) * 2 * cs.pc.n_v_heads + vh;
-				let beta = sigmoid(cs.beta_alpha[gate_idx]);
+				let beta = norm_core::sigmoid(cs.beta_alpha[gate_idx]);
 				let decay = std::exp(cs.ssm_a[vh] * softplus(cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]));
 				let pred: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
@@ -200,10 +224,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			workgroup for let t: u32 = 0; t < tokens; t += 1 {
 				let o0 = out_buf[t * HEAD_DIM + lane];
 				let o1 = out_buf[t * HEAD_DIM + lane + 64];
-				let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(o0 * o0 + o1 * o1, lane, &red) / 128.0 + cs.pc.eps);
+				let inv_rms = norm_core::rms_scale(reduce::sum_64(o0 * o0 + o1 * o1, lane, &red), HEAD_DIM, cs.pc.eps);
 				let out_base = (cs.pc.window_start + t) * cs.pc.n_v_heads * HEAD_DIM + vh * HEAD_DIM;
-				cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * sigmoid(z_buf[t * HEAD_DIM + lane]);
-				cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * sigmoid(z_buf[t * HEAD_DIM + lane + 64]);
+				cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane]);
+				cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane + 64]);
 			}
 		}
 	}

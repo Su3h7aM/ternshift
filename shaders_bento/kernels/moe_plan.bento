@@ -1,0 +1,180 @@
+import std;
+
+feature PlanSpec {
+	Batch: b8,
+}
+
+[[layout(.Std430)]]
+struct Expert {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	layer:           u32,
+	experts:         u32,
+	top_k:           u32,
+	chunks:          u32,
+	slabs_per_chunk: u32,
+	stride:          u32,
+	up_offset:       u32,
+	down_offset:     u32,
+	gate_groups:     u32,
+	down_groups:     u32,
+	slab_reciprocal: u32,
+	tokens:          u32,
+	readback_stride: u32,
+	top_k_reciprocal: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:               Params,
+	[[storage(0)]]   selected_ids:     [array; _]u32,
+	[[storage(1)]]   selected_weights: [array; _]f32,
+	[[storage(2)]]   residency:        [array; _]i32,
+	[[storage(3)]]   expert_table:     [array; _]Expert,
+	[[storage(4)]]   dispatches:       [array; _]u32,
+	[[storage(5)]]   combine:          [array; _]u32,
+	[[storage(6)]]   readback:         [array; _]u32,
+	[[storage(7)]]   layer_ready:      [array; _]u32,
+}
+
+const INVALID: u32 = 0xffffffff;
+const CPU: u32 = 0xfffffffe;
+
+fn quotient(value: u32, divisor: u32, reciprocal: u32) -> u32 {
+	let (_, estimate) = std::mul_extended(value, reciprocal);
+	return estimate + ((value - estimate * divisor) >= divisor ? 1 : 0);
+}
+
+fn tile_barrier() {
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let classes: workgroup [array; 64]u32;
+	let lane = wg.thread.id.x;
+	let route_count = cs.pc.top_k;
+	let miss_stride: u32 = 2;
+	let base = cs.pc.layer * (2 + 3 * route_count);
+	const if PlanSpec.Batch {
+		route_count *= cs.pc.tokens;
+		miss_stride = 3;
+		base = cs.pc.layer * cs.pc.readback_stride;
+	}
+	let ids_base = base + 2 + miss_stride * route_count;
+	let gpu_count: u32 = 0;
+	let cpu_count: u32 = 0;
+	let valid: u32 = 1;
+
+	workgroup for let tile: u32 = 0; tile < route_count; tile += 64 {
+		let live = std::min(route_count - tile, 64);
+		let index = tile + lane;
+		let class = INVALID;
+		let expert = INVALID;
+		let offset: u32 = 0;
+		thread if lane < live {
+			expert = cs.selected_ids[index];
+			thread if expert < cs.pc.experts {
+				let slab = cs.residency[cs.pc.layer * cs.pc.experts + expert];
+				thread if slab < 0 {
+					class = CPU;
+				} else {
+					let slab_id = slab as u32;
+					let chunk = quotient(slab_id, cs.pc.slabs_per_chunk, cs.pc.slab_reciprocal);
+					thread if chunk < cs.pc.chunks {
+						class = chunk;
+						offset = (slab_id - chunk * cs.pc.slabs_per_chunk) * cs.pc.stride;
+					}
+				}
+			}
+		}
+		classes[lane] = class;
+		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+
+		let chunk_rank: u32 = 0;
+		let gpu_rank = gpu_count;
+		let cpu_rank = cpu_count;
+		workgroup for let rank: u32 = 0; rank < live; rank += 1 {
+			let previous = classes[rank];
+			let before = rank < lane;
+			chunk_rank += before && previous == class ? 1 : 0;
+			gpu_rank += before && previous < CPU ? 1 : 0;
+			cpu_rank += before && previous == CPU ? 1 : 0;
+			gpu_count += previous < CPU ? 1 : 0;
+			cpu_count += previous == CPU ? 1 : 0;
+			valid &= previous == INVALID ? 0 : 1;
+		}
+
+		thread if lane < live {
+			let weight = std::float_bits_to_uint(cs.selected_weights[index]);
+			cs.readback[ids_base + index] = expert;
+			const if PlanSpec.Batch {
+				cs.combine[2 * index] = weight;
+				cs.combine[2 * index + 1] = class < CPU ? gpu_rank : INVALID;
+			}
+			thread if class < CPU {
+				let entry = chunk_rank;
+				thread if tile != 0 {
+					entry += cs.dispatches[6 * class + 1];
+				}
+				let row: u32 = 0;
+				const if PlanSpec.Batch {
+					row = quotient(index, cs.pc.top_k, cs.pc.top_k_reciprocal);
+				} else {
+					cs.combine[gpu_rank] = weight;
+				}
+				cs.expert_table[class * route_count + entry] = Expert {
+					.gate = offset, .up = offset + cs.pc.up_offset, .down = offset + cs.pc.down_offset,
+					.slot = gpu_rank, .input_row = row,
+				};
+			} else if class == CPU {
+				let miss = base + 2 + miss_stride * cpu_rank;
+				const if PlanSpec.Batch {
+					cs.readback[miss] = index;
+				}
+				cs.readback[miss + miss_stride - 2] = expert;
+				cs.readback[miss + miss_stride - 1] = weight;
+			}
+		}
+
+		workgroup if tile != 0 {
+			tile_barrier();
+		}
+		for let chunk: u32 = lane; chunk < cs.pc.chunks; chunk += 64 {
+			let count: u32 = 0;
+			for let rank: u32 = 0; rank < live; rank += 1 {
+				count += classes[rank] == chunk ? 1 : 0;
+			}
+			let args = chunk * 6;
+			if tile == 0 {
+				cs.dispatches[args] = cs.pc.gate_groups;
+				cs.dispatches[args + 2] = 1;
+				cs.dispatches[args + 3] = cs.pc.down_groups;
+				cs.dispatches[args + 5] = 1;
+			} else {
+				count += cs.dispatches[args + 1];
+			}
+			cs.dispatches[args + 1] = count;
+			cs.dispatches[args + 4] = count;
+		}
+		workgroup if tile + 64 < route_count {
+			tile_barrier();
+		}
+	}
+
+	thread if lane == 0 {
+		cs.readback[base] = cpu_count;
+		cs.readback[base + 1] = valid;
+		const if !PlanSpec.Batch {
+			cs.combine[cs.pc.top_k] = std::float_bits_to_uint(gpu_count as f32);
+			cs.combine[cs.pc.top_k + 1] = std::float_bits_to_uint(cpu_count as f32);
+			cs.layer_ready[cs.pc.layer + 1] = cpu_count == 0 && valid == 1 ? 1 : 0;
+		}
+	}
+}

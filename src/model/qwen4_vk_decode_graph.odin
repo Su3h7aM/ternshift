@@ -24,6 +24,12 @@ Qwen4_Vk_Decode_Plan_Params :: struct #packed {
 	down_offset:    u32,
 	gate_groups:    u32,
 	down_groups:    u32,
+	slab_reciprocal: u32,
+}
+
+@(private)
+qwen4_vk_plan_reciprocal :: proc(divisor: u32) -> u32 {
+	return u32((u64(1) << 32) / u64(divisor)) if divisor > 1 else max(u32)
 }
 
 @(private)
@@ -160,7 +166,7 @@ qwen4_vk_decode_graph_init :: proc(
 	) or_return
 	graph.predicated_opt_in ||= os.get_env(QWEN4_DECODE_PREDICATED_ENV, context.temp_allocator) != ""
 	qwen4_vk_hybrid_create_pipeline(
-		executor, &graph.plan, "qwen4_moe_plan.spv", 8, u32(size_of(Qwen4_Vk_Decode_Plan_Params)),
+		executor, &graph.plan, "moe_plan.spv", 8, u32(size_of(Qwen4_Vk_Decode_Plan_Params)),
 		push_descriptors = true,
 	) or_return
 	graph.plan_ranges = {
@@ -241,17 +247,19 @@ qwen4_vk_decode_graph_plan :: proc(
 	if !gate_ok || !down_ok || u32(cfg.expert_used_count) > limits[1] {
 		return .Unsupported_Weights
 	}
+	slabs_per_chunk := u32(qwen4_vk_hybrid_slabs_per_chunk(executor))
 	params := Qwen4_Vk_Decode_Plan_Params {
 		layer = u32(layer),
 		experts = u32(cfg.expert_count),
 		top_k = u32(cfg.expert_used_count),
 		chunks = u32(len(graph.groups)),
-		slabs_per_chunk = u32(qwen4_vk_hybrid_slabs_per_chunk(executor)),
+		slabs_per_chunk = slabs_per_chunk,
 		stride = u32(executor.slab_stride / 16),
 		up_offset = u32(executor.up_offset / 16),
 		down_offset = u32(executor.down_offset / 16),
 		gate_groups = gate.groups[0],
 		down_groups = down.groups[0],
+		slab_reciprocal = qwen4_vk_plan_reciprocal(slabs_per_chunk),
 	}
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &graph.plan)

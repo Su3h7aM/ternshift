@@ -2747,13 +2747,13 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 		return
 	}
 
-	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv", ctx = &ctx)
+	trunk_shader, trunk_shader_err := vk.load_shader("gdn_verify.spv", ctx = &ctx)
 	if trunk_shader_err != .None {
 		fmt.printfln("skipping GDN decode parity test: %v", trunk_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&trunk_shader)
-	decode_shader, decode_shader_err := vk.load_shader("qwen4_gdn_decode.spv", ctx = &ctx)
+	decode_shader, decode_shader_err := vk.load_shader("gdn_decode.spv", ctx = &ctx)
 	if decode_shader_err != .None {
 		fmt.printfln("skipping GDN decode parity test: %v", decode_shader_err)
 		return
@@ -2765,7 +2765,7 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk.destroy_compute_pipeline(&ctx, &trunk_pipe)
-	decode_pipe, decode_pipe_err := vk.create_compute_pipeline(&ctx, decode_shader, 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Decode_Params)))
+	decode_pipe, decode_pipe_err := vk.create_compute_pipeline(&ctx, decode_shader, 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)))
 	if !testing.expect_value(t, decode_pipe_err, vk.Vk_Error.None) {
 		return
 	}
@@ -2925,13 +2925,15 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
 			return
 		}
-		params := Qwen4_Vk_Hybrid_Gdn_Decode_Params{
-			n_qk_heads  = N_QK,
-			n_v_heads   = N_V,
-			head_dim    = HEAD_DIM,
-			kernel_size = KERNEL,
-			operation   = 0,
-			eps         = 1.0e-5,
+		params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
+			base = {
+				n_qk_heads  = N_QK,
+				n_v_heads   = N_V,
+				head_dim    = HEAD_DIM,
+				kernel_size = KERNEL,
+				n_tokens    = 1,
+				eps         = 1.0e-5,
+			},
 		}
 		vk.cmd_bind_pipeline(&cmd, &decode_pipe)
 		qwen4_vk_hybrid_bind_set(&cmd, &decode_pipe, set)
@@ -2971,7 +2973,7 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 }
 
 // test_qwen4_vk_hybrid_gpu_router_parity verifies the exact F32 GPU router
-// (`qwen4_gemv_f32.spv` + `qwen4_moe_route.spv`) matches the CPU F32 router
+// (`qwen4_gemv_f32.spv` + `moe_route_single.spv`) matches the CPU F32 router
 // (`qwen4_router_cpu_route_batch`) on top-8 ids and renormalized weights at
 // Qwen4 dimensions (256 experts, width 2048). Skips cleanly without a Wave64 GPU.
 @(test)
@@ -2989,7 +2991,7 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk.destroy_shader(&gemv_shader)
-	route_shader, route_shader_err := vk.load_shader("qwen4_moe_route.spv", ctx = &ctx)
+	route_shader, route_shader_err := vk.load_shader("moe_route_single.spv", ctx = &ctx)
 	if route_shader_err != .None {
 		fmt.printfln("skipping GPU router parity test: %v", route_shader_err)
 		return

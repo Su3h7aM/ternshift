@@ -35,6 +35,9 @@ link_spv_env() {
       | sed "/OpEntryPoint GLCompute/s/\"$SPV_ENTRY_NAME\"/\"main\"/" \
       | spirv-as --preserve-numeric-ids --target-env "$env" -o "$path"
   fi
+  if [[ ${COMPACT_PUSH_BLOCK:-0} == 1 ]]; then
+    spirv-opt --target-env="$env" --preserve-bindings --eliminate-dead-members "$path" -o "$path"
+  fi
   spirv-val --target-env "$env" "$path"
 }
 
@@ -48,6 +51,7 @@ link_spv_variants() {
 
 # 1. Shared libraries (quant_decode compiled by build.d/quant.sh before kernels)
 compile_lib subgroups
+compile_lib topk
 if [ -f "shaders_bento/build.d/quant.sh" ]; then
   # shellcheck source=shaders_bento/build.d/quant.sh
   source "shaders_bento/build.d/quant.sh"
@@ -101,40 +105,6 @@ for fmt in IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
     "$SBC_DIR/moe_batched_iq.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
-# 9. Family D1: LFM3 Elementwise / Norm / ShortConv / Q6_K Embed (replaces 5 GLSL .comp)
-compile_kernel lfm3_elementwise
-link_spv lfm3_vec_add.spv --feature=BinOpSpec.Op=Add    "$SBC_DIR/lfm3_elementwise.sbc"
-link_spv lfm3_swiglu.spv  --feature=BinOpSpec.Op=SwiGLU "$SBC_DIR/lfm3_elementwise.sbc"
-
-compile_kernel lfm3_rms_norm
-link_spv_variants lfm3_rms_norm "$SBC_DIR/lfm3_rms_norm.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel lfm3_shortconv
-link_spv lfm3_shortconv.spv "$SBC_DIR/lfm3_shortconv.sbc"
-
-compile_kernel lfm3_embed_q6_k
-link_spv lfm3_embed_q6_k.spv "$SBC_DIR/lfm3_embed_q6_k.sbc" "$QUANT_SBC"
-
-# 10. Family D2: Qwen4 MoE Control Plane (replaces 4 GLSL .comp + 1 variant)
-compile_kernel qwen4_moe_control
-link_spv_variants qwen4_moe_route       --feature=RouteSpec.Batch=false "$SBC_DIR/qwen4_moe_control.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants qwen4_moe_route_batch --feature=RouteSpec.Batch=true  "$SBC_DIR/qwen4_moe_control.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_moe_combine
-link_spv qwen4_moe_combine.spv "$SBC_DIR/qwen4_moe_combine.sbc"
-
-compile_kernel qwen4_moe_combine_batch
-link_spv qwen4_moe_combine_batch.spv "$SBC_DIR/qwen4_moe_combine_batch.sbc"
-
-# 11. Family D3: Qwen4 Hyper-Connections (replaces 2 GLSL .comp)
-compile_kernel qwen4_hc
-link_spv_variants qwen4_hc "$SBC_DIR/qwen4_hc.sbc" "$SBC_DIR/subgroups.sbc"
-compile_kernel qwen4_hc_norm
-link_spv_variants qwen4_hc_norm "$SBC_DIR/qwen4_hc_norm.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_hc_fused
-link_spv_variants qwen4_hc_fused "$SBC_DIR/qwen4_hc_fused.sbc" "$SBC_DIR/subgroups.sbc"
-
 # 12. Family B4: Unified Multi-Vector GEMV-M (replaces 12 GLSL .comp + 2 .glsl)
 compile_kernel gemv_m
 link_gemv_m() {
@@ -160,15 +130,6 @@ link_gemv_m qwen4_gemv_m_bf16_lds BF16 Rows16
 link_gemv_m qwen4_gemv_m_q6_k_lds Q6_K Rows16
 
 # 13. Family E: Remaining LFM3 & LM-head kernels (replaces 10 GLSL .comp)
-compile_kernel lfm3_argmax
-link_spv_variants lfm3_argmax "$SBC_DIR/lfm3_argmax.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel lfm3_embed_indirect_q6_k
-link_spv lfm3_embed_indirect_q6_k.spv "$SBC_DIR/lfm3_embed_indirect_q6_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel lfm3_fused_res_norm
-link_spv_variants lfm3_fused_res_norm "$SBC_DIR/lfm3_fused_res_norm.sbc" "$SBC_DIR/subgroups.sbc"
-
 compile_kernel lfm3_fused_gate_up_swiglu_q4_k
 link_spv_variants lfm3_fused_gate_up_swiglu_q4_k "$SBC_DIR/lfm3_fused_gate_up_swiglu_q4_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
@@ -177,41 +138,6 @@ link_spv_variants lfm3_fused_in_proj_conv_q4_k "$SBC_DIR/lfm3_fused_in_proj_conv
 
 compile_kernel qwen4_lmhead_shortlist_q6_k
 link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-
-# 14. Family F: Qwen4 MoE Plan, MTP, and PLE (replaces 7 GLSL .comp)
-compile_kernel qwen4_moe_plan
-link_spv qwen4_moe_plan.spv "$SBC_DIR/qwen4_moe_plan.sbc"
-
-compile_kernel qwen4_moe_plan_batch
-link_spv qwen4_moe_plan_batch.spv "$SBC_DIR/qwen4_moe_plan_batch.sbc"
-
-compile_kernel qwen4_mtp_argmax_finish
-link_spv qwen4_mtp_argmax_finish.spv "$SBC_DIR/qwen4_mtp_argmax_finish.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_mtp_input
-link_spv qwen4_mtp_input.spv "$SBC_DIR/qwen4_mtp_input.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_mtp_route
-link_spv qwen4_mtp_route.spv "$SBC_DIR/qwen4_mtp_route.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_ple_conv
-link_spv_variants qwen4_ple_conv "$SBC_DIR/qwen4_ple_conv.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_ple_batch
-link_spv_variants qwen4_ple_batch "$SBC_DIR/qwen4_ple_batch.sbc" "$SBC_DIR/subgroups.sbc"
-
-# 15. Family G: Qwen4 Gated DeltaNet (replaces 4 GLSL .comp)
-compile_kernel qwen4_gdn
-link_spv_variants qwen4_gdn "$SBC_DIR/qwen4_gdn.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_gdn_decode
-link_spv_variants qwen4_gdn_decode "$SBC_DIR/qwen4_gdn_decode.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_gdn_trunk
-link_spv_variants qwen4_gdn_trunk "$SBC_DIR/qwen4_gdn_trunk.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_gdn_prefill
-link_spv_variants qwen4_gdn_prefill "$SBC_DIR/qwen4_gdn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
 
 # 16. Per-unit build fragments (quant.sh ran first with base shared libs).
 for unit_script in shaders_bento/build.d/*.sh; do

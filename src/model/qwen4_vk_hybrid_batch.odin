@@ -19,14 +19,14 @@ import vk "../vk"
 //   - every dense projection is a GEMM over token-major activations, or the single-token GEMV
 //     copied row by row for an F32 tensor (no batched F32 GEMM shader exists);
 //   - layer 1 PLE uses the offset-sorted deduplicated fetch of
-//     `qwen4_ple_batch.odin` plus `qwen4_ple_batch.comp`;
-//   - the 30 GDN layers use `qwen4_gdn_prefill.comp` (three dispatches per
-//     layer over the whole prompt; `qwen4_gdn_trunk.comp` for windows of at
-//     most `MAX_VERIFY` tokens), and the 10 QSA layers use `qwen4_qsa_batch.comp`;
+//     `qwen4_ple_batch.odin` plus `ple.bento`;
+//   - the 30 GDN layers use `gdn_prefill` (three dispatches per layer over the
+//     whole prompt) or `gdn_verify` for windows of at most `MAX_VERIFY` tokens.
+//     The 10 QSA layers use `attn_qsa`;
 //   - hyper-connection pre-mixes run fused dual per-stream RMSNorm
-//     (`qwen4_hc.comp` operation 6 with `gl_WorkGroupID.y` = token), down/up
-//     GEMMs and one token-axis `qwen4_hc.comp` operation-5 stream mix dispatch
-//     per mixer; `qwen4_hc_fused.comp` is used only for post-mix inject and
+//     (`hc_rows` operation 6 with workgroup Y as token), down/up
+//     GEMMs and one token-axis `hc` operation-5 stream mix dispatch
+//     per mixer. `hc_fused` is used only for post-mix inject and
 //     expand, never for pre-mix;
 //   - MoE routes on the GPU when the Q8_0 tables fit and on the host otherwise.
 //     It buckets by counting sort (`qwen4_batch_routes.odin`), runs VRAM-hit buckets as
@@ -332,7 +332,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_q8_small: vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
-	// `qwen4_gdn_prefill.comp`: same 10-binding layout as the trunk pipeline,
+	// `gdn_prefill` shares the trunk pipeline's 10-binding layout,
 	// so the per-layer `gdn_sets` bind to either.
 	gdn_prefill_pipe: vk.Compute_Pipeline,
 	combine_pipe: vk.Compute_Pipeline,
@@ -748,7 +748,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 }
 
 // Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params mirrors the push constants of
-// `shaders/qwen4_gdn_prefill.comp`: the trunk block plus op and window_start.
+// `gdn.bento` for decode and prefill.
 Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params :: struct #packed {
 	base:         Qwen4_Vk_Hybrid_Gdn_Params,
 	operation:    u32,
@@ -880,7 +880,7 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&batch.argmax_pipe,
-		"lfm3_argmax.spv",
+		"argmax_partial.spv",
 		2,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params)),
 	); err != .None {
@@ -889,7 +889,7 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&batch.combine_pipe,
-		"qwen4_moe_combine_batch.spv",
+		"moe_combine_batch.spv",
 		6,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Combine_Params)),
 	); err != .None {
@@ -898,7 +898,7 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&batch.gdn_prefill_pipe,
-		"qwen4_gdn_prefill.spv",
+		"gdn_prefill.spv",
 		10,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)),
 	); err != .None {
@@ -2945,9 +2945,9 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
-	for operation in 0 ..< 4 {
+	for operation in ([?]u32{5, 2, 3}) {
 		save_prefixes := u32(2) if snap != nil && operation == 2 else u32(0)
-		qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], u32(operation), tokens, save_prefixes)
+		qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], operation, tokens, save_prefixes)
 		vk.cmd_barrier_compute(command)
 	}
 	return .None
@@ -5280,7 +5280,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 
 // qwen4_vk_hybrid_verify_batch runs `M = 1..5` speculative tokens at
 // `state.pos` through the batched trunk and returns each position's greedy
-// argmax token, computed by `lfm3_argmax.comp` from 8-byte partials (the
+// argmax token, computed from 8-byte partials (the
 // host never scans the vocab-wide logits unless `logits_out` asks for
 // them). `logits_out`, when non-nil, must hold `M * vocab_size` floats and
 // receives every position's logits token-major. `h_trunk_out`, when

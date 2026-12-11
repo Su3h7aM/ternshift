@@ -1,0 +1,74 @@
+import std;
+import quant_decode;
+import subgroups;
+import topk;
+
+feature GatherSpec {
+	Indirect: b8,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	tokens_or_width: u32,
+	width_or_groups: u32,
+	slot:            u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:         Params,
+	[[storage(0)]]   token_embd: [array; _]u32,
+	[[storage(1)]]   indices:    [array; _]u32,
+	[[storage(2)]]   out_value:  [array; _]f32,
+	[[storage(3)]]   token_out:  [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let candidates: workgroup [array; 64]u32x2;
+	let lane = wg.thread.id.x;
+	let width = cs.pc.width_or_groups;
+	const if GatherSpec.Indirect {
+		width = cs.pc.tokens_or_width;
+	}
+	let blocks_per_row = width / 256;
+	let block = wg.id.x;
+	let token: u32 = 0;
+	let row_token: u32 = 0;
+	const if GatherSpec.Indirect {
+		let best = u32x2 { 0, 0 };
+		for let group: u32 = lane; group < cs.pc.width_or_groups; group += 64 {
+			best = topk::pick_better(best, u32x2 { cs.indices[2 * group], cs.indices[2 * group + 1] });
+		}
+		candidates[lane] = best;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let stride: u32 = 32 >> shift;
+			thread if lane < stride {
+				candidates[lane] = topk::pick_better(candidates[lane], candidates[lane + stride]);
+			}
+			subgroups::wg_barrier();
+		}
+		row_token = candidates[0].y;
+		thread if block == 0 && lane == 0 {
+			cs.token_out[cs.pc.slot] = row_token;
+		}
+	} else {
+		token = block / blocks_per_row;
+		block %= blocks_per_row;
+		if token >= cs.pc.tokens_or_width {
+			return;
+		}
+		row_token = cs.indices[token];
+	}
+	let block_base = (row_token * blocks_per_row + block) * quant_decode::Q6K_BLOCK_BYTES;
+
+	let l = lane & 31;
+	let half_block = lane >> 5;
+
+	let vals = quant_decode::row_q6(&cs.token_embd, block_base, lane);
+	let out_base = token * width + block * 256 + half_block * 128;
+	cs.out_value[out_base + l] = vals.x;
+	cs.out_value[out_base + l + 32] = vals.y;
+	cs.out_value[out_base + l + 64] = vals.z;
+	cs.out_value[out_base + l + 96] = vals.w;
+}

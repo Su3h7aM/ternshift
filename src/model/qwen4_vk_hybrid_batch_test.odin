@@ -2478,13 +2478,13 @@ test_qwen4_vk_hybrid_gdn_prefill_parity :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk.vk_destroy(&ctx)
-	trunk_shader, trunk_shader_err := vk.load_shader("qwen4_gdn_trunk.spv", ctx = &ctx)
+	trunk_shader, trunk_shader_err := vk.load_shader("gdn_verify.spv", ctx = &ctx)
 	if trunk_shader_err != .None {
 		fmt.printfln("skipping GDN prefill parity test: %v", trunk_shader_err)
 		return
 	}
 	defer vk.destroy_shader(&trunk_shader)
-	prefill_shader, prefill_shader_err := vk.load_shader("qwen4_gdn_prefill.spv", ctx = &ctx)
+	prefill_shader, prefill_shader_err := vk.load_shader("gdn_prefill.spv", ctx = &ctx)
 	if prefill_shader_err != .None {
 		fmt.printfln("skipping GDN prefill parity test: %v", prefill_shader_err)
 		return

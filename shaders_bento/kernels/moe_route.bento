@@ -1,0 +1,200 @@
+import std;
+import subgroups;
+import topk;
+
+feature RouteSpec {
+	Mode: RouteMode,
+}
+
+enum RouteMode { Single, Batch, Resident }
+
+[[layout(.Std430)]]
+struct Params {
+	experts:     u32,
+	top_k:       u32,
+	floor_bits:  u32,
+	up_stride:   u32,
+	down_stride: u32,
+	heat_count:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   logits:      [array; _]f32,
+	[[storage(1)]]   ids:        [array; _]u32,
+	[[storage(2)]]   result:     [array; _]u32,
+	[[storage(3)]]   weights:    [array; _]f32,
+	[[storage(4)]]   shared_gate: [array; _]f32,
+	[[storage(5)]]   heat:        [array; _]u32,
+}
+
+fn clear_winner(mask: u32, winner: u32, lane: u32) -> u32 {
+	return (winner & 63) == lane ? mask & ~(1 << (winner >> 6)) : mask;
+}
+
+fn route(
+	pc: Params,
+	logits: &storage [array; _]f32,
+	ids: &storage [array; _]u32,
+	result: &storage [array; _]u32,
+	row: u32,
+	lane: u32,
+	score_scratch: &workgroup [array; 64]f32,
+	index_scratch: &workgroup [array; 64]u32,
+) with (simd: std::SimdGroup) {
+	let logits_base = row * pc.experts;
+	let top_base = row * pc.top_k;
+	let scores = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let mask: u32 = 0;
+	let local_max = topk::LOWEST;
+	const for let part: u32 = 0; part < 4; part += 1 {
+		let expert = lane + part * 64;
+		thread if expert < pc.experts {
+			let score = logits[logits_base + expert];
+			scores[part] = score;
+			local_max = std::max(local_max, score);
+			mask |= 1 << part;
+		}
+	}
+	let max_logit = topk::reduce_max_64(local_max, lane, score_scratch);
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+
+	let local_sum: f32 = 0.0;
+	const for let part: u32 = 0; part < 4; part += 1 {
+		thread if (mask & (1 << part)) != 0 {
+			let mass = std::exp(scores[part] - max_logit);
+			scores[part] = mass;
+			local_sum += mass;
+		}
+	}
+	let total = subgroups::reduce_sum_64(local_sum, lane, score_scratch);
+	const for let part: u32 = 0; part < 4; part += 1 {
+		let probability = scores[part] / total;
+		scores[part] = probability;
+		thread if !(probability >= 0.0) {
+			mask &= ~(1 << part);
+		}
+	}
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+
+	let selected_sum: f32 = 0.0;
+	workgroup for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
+		let best = topk::select_64(scores, mask, lane, -1.0, score_scratch, index_scratch);
+		let expert = best.index == topk::MISSING ? 0 : best.index;
+		mask = clear_winner(mask, expert, lane);
+		thread if lane == 0 {
+			ids[top_base + rank] = expert;
+			result[top_base + rank] = std::float_bits_to_uint(best.score);
+			selected_sum += best.score;
+		}
+	}
+	thread if lane == 0 {
+		let denom = std::max(selected_sum, std::uint_bits_to_float(pc.floor_bits));
+		for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
+			let at = top_base + rank;
+			result[at] = std::float_bits_to_uint(std::uint_bits_to_float(result[at]) / denom);
+		}
+	}
+}
+
+fn write_entry(entries: &storage [array; _]u32, index: u32, offset: u32, rank: u32) {
+	let base = index * 5;
+	entries[base] = 0;
+	entries[base + 1] = 0;
+	entries[base + 2] = offset;
+	entries[base + 3] = rank;
+	entries[base + 4] = 0;
+}
+
+fn route_resident(
+	pc: Params,
+	logits: &storage [array; _]f32,
+	resident: &storage [array; _]u32,
+	entries: &storage [array; _]u32,
+	weights: &storage [array; _]f32,
+	shared_gate: &storage [array; _]f32,
+	heat: &storage [array; _]u32,
+	lane: u32,
+	score_scratch: &workgroup [array; 64]f32,
+	index_scratch: &workgroup [array; 64]u32,
+) with (simd: std::SimdGroup) {
+	let scores = f32x4 { topk::LOWEST, topk::LOWEST, topk::LOWEST, topk::LOWEST };
+	let resident_mask: u32 = 0;
+	let heat_mask: u32 = 0;
+	const for let part: u32 = 0; part < 4; part += 1 {
+		let expert = lane + part * 64;
+		thread if expert < pc.experts {
+			let value = logits[expert];
+			let bits = std::float_bits_to_uint(value);
+			scores[part] = (bits & 0x7f800000) == 0x7f800000 ? topk::LOWEST : value;
+			heat_mask |= 1 << part;
+			thread if resident[expert] != topk::MISSING {
+				resident_mask |= 1 << part;
+			}
+		}
+	}
+
+	thread if lane == 0 {
+		shared_gate[0] = logits[pc.experts];
+	}
+	let peak = topk::LOWEST;
+	let total: f32 = 0.0;
+	workgroup for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
+		let best = topk::select_64(scores, resident_mask, lane, topk::LOWEST, score_scratch, index_scratch);
+		let winner = best.index;
+		thread if winner != topk::MISSING {
+			resident_mask = clear_winner(resident_mask, winner, lane);
+			thread if lane == 0 {
+				if rank == 0 {
+					peak = best.score;
+				}
+				let mass = std::exp(best.score - peak);
+				weights[rank] = mass;
+				total += mass;
+				let gate_stride = pc.floor_bits;
+				let stride = gate_stride + pc.up_stride + pc.down_stride;
+				let gate = resident[winner] * stride;
+				let up = gate + gate_stride;
+				let down = up + pc.up_stride;
+				write_entry(entries, rank, gate, rank);
+				write_entry(entries, pc.top_k + rank, up, rank);
+				write_entry(entries, 2 * pc.top_k + rank, down, rank);
+			}
+		} else if lane == 0 {
+			weights[rank] = 0.0;
+		}
+	}
+	thread if lane == 0 {
+		let denom = total > 0.0 ? total : 1.0;
+		for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
+			weights[rank] /= denom;
+		}
+	}
+	workgroup for let rank: u32 = 0; rank < pc.heat_count; rank += 1 {
+		let winner = topk::select_64(scores, heat_mask, lane, topk::LOWEST, score_scratch, index_scratch).index;
+		thread if winner != topk::MISSING {
+			heat_mask = clear_winner(heat_mask, winner, lane);
+			thread if lane == 0 {
+				heat[winner] += 1;
+			}
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let score_scratch: workgroup [array; 64]f32;
+	let index_scratch: workgroup [array; 64]u32;
+	const if RouteSpec.Mode == .Resident {
+		route_resident(cs.pc, &cs.logits, &cs.ids, &cs.result, &cs.weights, &cs.shared_gate, &cs.heat,
+			wg.thread.id.x, &score_scratch, &index_scratch);
+	} else const if RouteSpec.Mode == .Batch {
+		route(cs.pc, &cs.logits, &cs.ids, &cs.result, wg.id.x, wg.thread.id.x, &score_scratch, &index_scratch);
+	} else {
+		route(cs.pc, &cs.logits, &cs.ids, &cs.result, 0, wg.thread.id.x, &score_scratch, &index_scratch);
+	}
+}

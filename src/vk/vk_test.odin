@@ -8,7 +8,6 @@ import "core:strings"
 import "core:testing"
 import "vendor:vulkan"
 
-// Matches local_size_x in shaders/lfm3_vec_add.comp.
 VEC_ADD_LOCAL_SIZE :: 64
 
 // Runs the vec_add compute shader end to end on the real GPU: upload inputs,
@@ -52,7 +51,7 @@ run_vec_add :: proc(t: ^testing.T, item_count: int, push_descriptors: bool = fal
 	)
 
 	shader_ctx := push_descriptors ? &ctx : nil
-	shader, shader_err := load_shader("lfm3_vec_add.spv", ctx = shader_ctx)
+	shader, shader_err := load_shader("vec_add.spv", ctx = shader_ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping GPU test: %s; run `mise run shaders` first",
@@ -521,7 +520,7 @@ copy_buffer_rejects_overflowing_ranges :: proc(t: ^testing.T) {
 }
 
 @(test)
-lfm3_argmax_ignores_nonfinite_logits :: proc(t: ^testing.T) {
+argmax_ignores_nonfinite_logits_and_breaks_ties_by_index :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
 		fmt.printfln("skipping argmax GPU test: %s", vk_error_string(err))
@@ -529,16 +528,21 @@ lfm3_argmax_ignores_nonfinite_logits :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 
-	logits := [2][4]u32{
-		{0x7fc0_0000, 0x7f80_0000, 0xff80_0000, 0xbf80_0000},
-		{0x7fc0_0000, 0x7f80_0000, 0xff80_0000, 0xffc0_0000},
+	logits: [3][320]u32
+	for &row in logits {
+		for &value in row {
+			value = 0xff80_0000
+		}
 	}
+	logits[0][0], logits[0][1], logits[0][3] = 0x7fc0_0000, 0x7f80_0000, 0xbf80_0000
+	logits[1][0], logits[1][1], logits[1][3] = 0x7fc0_0000, 0x7f80_0000, 0xffc0_0000
+	logits[2][30], logits[2][256] = 0x3f80_0000, 0x3f80_0000
 	input, input_ok := qwen4_buffer_create(t, &ctx, size_of(logits), .Host_Visible)
 	if !input_ok {
 		return
 	}
 	defer destroy_buffer(&ctx, &input)
-	partials := [2][2]u32{{1, 1}, {1, 1}}
+	partials := [3][2]u32{{1, 1}, {1, 1}, {1, 1}}
 	output, output_ok := qwen4_buffer_create(t, &ctx, size_of(partials), .Host_Visible)
 	if !output_ok {
 		return
@@ -549,7 +553,7 @@ lfm3_argmax_ignores_nonfinite_logits :: proc(t: ^testing.T) {
 		return
 	}
 	params := [4]u32{len(logits[0]), 1, 0, 0}
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "lfm3_argmax.spv", 2, size_of(params))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "argmax_partial.spv", 2, size_of(params))
 	if !pipeline_ok {
 		return
 	}
@@ -571,7 +575,7 @@ lfm3_argmax_ignores_nonfinite_logits :: proc(t: ^testing.T) {
 	cmd_barrier_host_read(&command)
 	if testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 		testing.expect_value(t, download_bytes(&ctx, &output, slice.to_bytes(partials[:])), Vk_Error.None)
-		testing.expect_value(t, partials, [2][2]u32{{0x407f_ffff, 3}, {0, 0}})
+		testing.expect_value(t, partials, [3][2]u32{{0x407f_ffff, 3}, {0, 0}, {0xbf80_0000, 30}})
 	}
 }
 
@@ -699,7 +703,7 @@ make_cache_home :: proc(t: ^testing.T) -> (dir: string, ok: bool) {
 
 @(private)
 load_test_shader :: proc() -> (bytecode: Shader_Bytecode, ok: bool) {
-	loaded, err := load_shader("lfm3_vec_add.spv")
+	loaded, err := load_shader("vec_add.spv")
 	if err != .None {
 		fmt.printfln("skipping pipeline cache test: %s; run `mise run shaders` first", vk_error_string(err))
 		return {}, false
@@ -961,7 +965,7 @@ descriptor_arena_binds_and_resets_on_gpu :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 
-	shader, shader_err := load_shader("lfm3_vec_add.spv")
+	shader, shader_err := load_shader("vec_add.spv")
 	if shader_err != .None {
 		fmt.printfln("skipping GPU test: %s; run `mise run shaders` first", vk_error_string(shader_err))
 		return

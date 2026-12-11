@@ -99,8 +99,8 @@ qwen4_ple_batch_record :: proc(
 	params: ^Qwen4_PLE_Batch_Params,
 	tokens: int,
 ) {
-	for operation in 0..<4 {
-		params.operation = u32(operation)
+	for operation in ([?]u32{5, 2, 3}) {
+		params.operation = operation
 		cmd_push_constants(command, &pipeline.pipeline, params, u32(size_of(params^)))
 		cmd_dispatch(command, params.streams, u32(tokens))
 		cmd_barrier_compute(command)
@@ -591,7 +591,7 @@ qwen4_ple_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("Qwen4 PLE batch device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_ple_batch.spv", 13, u32(size_of(Qwen4_PLE_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "ple.spv", 13, u32(size_of(Qwen4_PLE_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -611,7 +611,7 @@ qwen4_ple_batch_benchmark_on_rx580 :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_ple_batch.spv", 13, u32(size_of(Qwen4_PLE_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "ple.spv", 13, u32(size_of(Qwen4_PLE_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}

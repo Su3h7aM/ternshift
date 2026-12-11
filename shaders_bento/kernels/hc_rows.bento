@@ -1,5 +1,6 @@
 import std;
-import subgroups;
+import reduce;
+import norm_core;
 
 // Hyper-Connections per-stream RMSNorm stages (qwen4_hc ops 0, 6, 7 and 8)
 // with one 256-thread workgroup per (stream, token) row and vec4 loads.
@@ -37,45 +38,9 @@ struct Bindings {
 	[[storage(8)]]   expand_input:  [array; _]f32x4,
 }
 
-fn group_sum_256(
-	val: f32,
-	tid: u32,
-	wave_sum: &workgroup [array; 32]f32,
-	port_scratch: &workgroup [array; 256]f32,
-) -> f32 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Portable {
-		port_scratch[tid] = val;
-		subgroups::wg_barrier();
-		const for let shift: u32 = 0; shift < 8; shift += 1 {
-			let step: u32 = 128 >> shift;
-			thread if tid < step {
-				port_scratch[tid] += port_scratch[tid + step];
-			}
-			subgroups::wg_barrier();
-		}
-		return port_scratch[0];
-	} else {
-		let partial = std::simdgroup_add(val, .Reduce);
-		thread if simd.lane == 0 {
-			wave_sum[simd.id] = partial;
-		}
-		subgroups::wg_barrier();
-		let total: f32 = 0.0;
-		for let w: u32 = 0; w < simd.count; w += 1 {
-			total += wave_sum[w];
-		}
-		return total;
-	}
-}
-
-fn sigmoid(x: f32) -> f32 {
-	return 1.0 / (1.0 + std::exp(-x));
-}
-
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let wave_sum: workgroup [array; 32]f32;
-	let port_scratch: workgroup [array; 256]f32;
+	let scratch: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
 	let stream = wg.id.x;
@@ -92,7 +57,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let expand_base = token * width4;
 	let injection: f32 = 0.0;
 	if inject {
-		injection = 2.0 * sigmoid(cs.inject_logits[stream]);
+		injection = 2.0 * norm_core::sigmoid(cs.inject_logits[stream]);
 	}
 
 	let sq: f32 = 0.0;
@@ -104,7 +69,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 		sq += std::dot(v, v);
 	}
-	let inv_rms = std::inverse_sqrt(group_sum_256(sq, tid, &wave_sum, &port_scratch) / (cs.pc.width as f32) + cs.pc.eps);
+	let inv_rms = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), cs.pc.width, cs.pc.eps);
 	let inv_streams = 1.0 / (streams as f32);
 
 	for let i: u32 = tid; i < width4; i += 256 {
