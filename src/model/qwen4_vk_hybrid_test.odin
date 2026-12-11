@@ -1435,23 +1435,41 @@ test_qwen4_vk_hybrid_moe_eviction_contention :: proc(t: ^testing.T) {
 		fmt.println("skipping decode eviction contention: promotion ring unavailable")
 		return
 	}
+	manager := &executor.residency
+	last_layer := fx.cfg.trunk_block_count-1
+	if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, last_layer, 0, 0), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	residency_place_expert(manager, 0, last_layer, 0)
 	executor.decode_max_promotions_per_token = 1
 	for round in 0 ..< 4 {
 		for layer in 0 ..< fx.cfg.trunk_block_count {
 			step := u64(round*fx.cfg.trunk_block_count+layer)
+			previous := manager.slabs[0]
 			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, step, 1.0e-4, false) {
 				return
 			}
 			testing.expect_value(t, executor.counters.last_gpu_experts, 0)
-			if !testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None) ||
-			   !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, step, 1.0e-4, false) {
+			pending := manager.slabs[0]
+			testing.expect_value(t, int(pending.layer), layer)
+			testing.expect(t, residency_slab_upload_pending(manager, pending))
+			testing.expect_value(t, residency_slab_for(manager, layer, int(pending.expert)), -1)
+			testing.expect_value(t, residency_slab_for(manager, int(previous.layer), int(previous.expert)), -1)
+			testing.expect_value(t, manager.fills_this_step, 0)
+			testing.expect_value(t, manager.promotions_this_step, 1)
+			if !testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			testing.expect_value(t, residency_slab_for(manager, layer, int(pending.expert)), 0)
+			if !qwen4_vk_hybrid_run_case(t, &fx, &executor, layer, step, 1.0e-4, false) {
 				return
 			}
 			testing.expect_value(t, executor.counters.last_gpu_experts, 1)
 			testing.expect_value(t, executor.counters.last_cpu_experts, fx.shape.top_k-1)
+			testing.expect_value(t, residency_slab_for(manager, layer, int(pending.expert)), 0)
+			testing.expect_value(t, manager.evictions, step+1)
 		}
 	}
-	testing.expect_value(t, executor.residency.evictions, u64(4*fx.cfg.trunk_block_count-1))
 }
 
 @(test)

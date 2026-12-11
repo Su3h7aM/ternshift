@@ -28,24 +28,45 @@ test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
 		return
 	}
 	defer residency_manager_destroy(&executor.residency)
-	executor.residency.promote_min_hits = 1
-	residency_place_expert(&executor.residency, 0, 2, 0)
+	manager := &executor.residency
+	manager.promote_min_hits = 1
+	residency_place_expert(manager, 0, 0, 1)
+	residency_place_expert(manager, 1, 1, 1)
+	residency_place_expert(manager, 2, 2, 0)
 
 	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
 	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
 	testing.expect_value(t, promotions[0], 1)
-	testing.expect_value(t, residency_slab_for(&executor.residency, 1, 0), -1)
-	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
-	testing.expect_value(t, executor.residency.promotions, u64(1))
+	testing.expect_value(t, manager.slab_for_expert[2], RESIDENCY_UPLOAD_PENDING)
+	testing.expect_value(t, residency_slab_for(manager, 1, 0), -1)
+	testing.expect_value(t, residency_slab_for(manager, 1, 1), -1)
+	testing.expect_value(t, residency_slab_for(manager, 0, 1), 0)
+	testing.expect_value(t, manager.promotions_this_step, 1)
+	testing.expect_value(t, manager.fills_this_step, 0)
+	testing.expect_value(t, manager.evictions, u64(1))
 	testing.expect_value(t, executor.counters.gpu_experts, u64(1))
 	testing.expect_value(t, executor.counters.cpu_experts, u64(2))
 	testing.expect_value(t, executor.counters.last_gpu_experts, 1)
 	testing.expect_value(t, executor.counters.last_cpu_experts, 0)
 
+	qwen4_vk_hybrid_finish_upload(&executor, 1, true)
+	testing.expect_value(t, residency_slab_for(manager, 1, 0), 1)
+
 	executor.decode_tokens = 2
+	readbacks[1] = {0, 1, 0, 0, 0}
+	readbacks[2] = {1, 1, 0, 0, 1}
 	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
 	testing.expect_value(t, promotions[0], 2)
-	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+	testing.expect_value(t, manager.slab_for_expert[5], RESIDENCY_UPLOAD_PENDING)
+	testing.expect_value(t, residency_slab_for(manager, 2, 1), -1)
+	testing.expect_value(t, residency_slab_for(manager, 2, 0), -1)
+	testing.expect_value(t, residency_slab_for(manager, 0, 1), 0)
+	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
+	testing.expect_value(t, manager.promotions_this_step, 1)
+	testing.expect_value(t, manager.fills_this_step, 0)
+	testing.expect_value(t, manager.evictions, u64(2))
+	qwen4_vk_hybrid_finish_upload(&executor, 2, true)
+	testing.expect_value(t, residency_slab_for(manager, 2, 1), 2)
 }
 
 @(test)
@@ -131,7 +152,7 @@ test_qwen4_decode_graph_accounts_with_disabled_ring :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_cold_fill_budget_splits_from_eviction_cap :: proc(t: ^testing.T) {
 	manager: Residency_Manager
-	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 4, 1, 8)) {
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 5, 1, 8)) {
 		return
 	}
 	defer residency_manager_destroy(&manager)
@@ -150,6 +171,11 @@ test_qwen4_cold_fill_budget_splits_from_eviction_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, manager.fills_this_step, 4)
 	testing.expect_value(t, manager.promotions_this_step, 0)
 	testing.expect_value(t, manager.evictions, u64(0))
+	testing.expect_value(t, residency_record_decode(&manager, 0, 6, 1, 1, 3, nil, 4), Residency_Access.Miss)
+	testing.expect_value(t, residency_slab_for(&manager, 0, 6), -1)
+	testing.expect_value(t, manager.used_slabs, 4)
+	testing.expect_value(t, residency_record_decode(&manager, 0, 6, 2, 1, 3, nil, 4), Residency_Access.Promoted)
+	testing.expect_value(t, residency_slab_for(&manager, 0, 6), 4)
 
 	// Once slabs are full, replacements obey `promotion_cap` (1) and hysteresis.
 	for _ in 0 ..< 5 {
