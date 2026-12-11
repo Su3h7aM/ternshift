@@ -90,7 +90,7 @@ usage:
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N] [--chat [--system <text>]]
-      [--metrics] [--metrics-json <path>] [--metrics-window 1000]
+      [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile balanced]
@@ -135,6 +135,8 @@ options:
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
+  --freeze-residency stops Qwen4 expert promotions after prefill so repeated
+      runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
   --mtp N opts into experimental speculative decoding predicting N draft tokens
       per step (1..%d, 0 disables) for greedy Qwen4 Vulkan run.
   --draft N verifies up to N prompt-lookup draft tokens per step
@@ -164,7 +166,7 @@ MAX_THREADS :: 1024
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics"}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", FREEZE_RESIDENCY_OPTION}
 
 NGRAM_OPTION :: "ngram"
 

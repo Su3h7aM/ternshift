@@ -250,6 +250,7 @@ command_run :: proc(args: []string) {
 			"metrics-window",
 			"chat",
 			"system",
+			FREEZE_RESIDENCY_OPTION,
 		},
 	)
 	defer options_destroy(&options)
@@ -403,6 +404,9 @@ command_run :: proc(args: []string) {
 	}
 	started := time.tick_now()
 	logits := prefill_tokens(session, prompt_ids, 0)
+	if freeze_residency_requested(&options) {
+		freeze_residency(session)
+	}
 	prefill_done := time.tick_now()
 	prefill_seconds := time.duration_seconds(time.tick_diff(started, prefill_done))
 	position := len(prompt_ids)
@@ -712,4 +716,26 @@ parse_token_ids :: proc(text: string) -> []i32 {
 		append(&ids, i32(value))
 	}
 	return ids[:]
+}
+
+// FREEZE_RESIDENCY_OPTION stops expert promotions once the prompt is
+// prefilled, so generation no longer depends on when asynchronous uploads
+// finish. With `TERNSHIFT_NO_DISK_CACHE=1` (no saved heat profile) repeated
+// runs then produce the same token IDs. `TERNSHIFT_FREEZE_RESIDENCY=1` has the
+// same effect.
+FREEZE_RESIDENCY_OPTION :: "freeze-residency"
+
+@(private)
+freeze_residency_requested :: proc(options: ^Options) -> bool {
+	return option_flag(options, FREEZE_RESIDENCY_OPTION) ||
+		os.get_env("TERNSHIFT_FREEZE_RESIDENCY", context.temp_allocator) != ""
+}
+
+// freeze_residency drains in-flight promotions and turns the promotion
+// policy off on a Qwen4 Vulkan engine; other backends have nothing to freeze.
+@(private)
+freeze_residency :: proc(session: ^Session) {
+	if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
+		model.qwen4_vk_hybrid_set_freeze_promotions(&engine.exec, true)
+	}
 }

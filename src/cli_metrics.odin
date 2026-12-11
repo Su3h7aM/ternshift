@@ -553,18 +553,8 @@ metrics_finish :: proc(
 	}
 	metrics_print_phase("prefill", prefill)
 	metrics_print_phase("decode", decode)
-	if len(shaders) > 0 {
-		fmt.eprintfln("  %-42s %12s %12s %12s", "decode shader", "ms/token", "read MB/token", "read GB/s")
-		for row in shaders {
-			bytes, has_bytes := row.read_bytes_per_token.(f64)
-			gb_per_s, has_rate := row.read_gb_per_second.(f64)
-			if has_bytes && has_rate {
-				fmt.eprintfln("  %-42s %12.3f %13.3f %12.2f", row.name, row.ms_per_token, bytes/1e6, gb_per_s)
-			} else {
-				fmt.eprintfln("  %-42s %12.3f", row.name, row.ms_per_token)
-			}
-		}
-	}
+	metrics_print_shaders("prefill shader", prefill_shaders)
+	metrics_print_shaders("decode shader", shaders)
 	for window in capture.windows {
 		fmt.eprintfln("  %s ctx [%d,%d)   %.2f tok/s", window.phase, window.ctx_start, window.ctx_end, window.tokens_per_second)
 	}
@@ -712,5 +702,23 @@ metrics_gpu_clocks :: proc(ctx: ^vk.Compute_Context) -> Gpu_Clocks {
 	return {
 		core_mhz = metrics_active_clock(fmt.tprintf("/sys/class/drm/card%d/device/pp_dpm_sclk", match)),
 		memory_mhz = metrics_active_clock(fmt.tprintf("/sys/class/drm/card%d/device/pp_dpm_mclk", match)),
+	}
+}
+
+// metrics_print_shaders prints one per-shader timing table, longest first.
+@(private)
+metrics_print_shaders :: proc(title: string, rows: []Shader_Summary) {
+	if len(rows) == 0 {
+		return
+	}
+	fmt.eprintfln("  %-42s %12s %12s %12s", title, "ms/token", "read MB/token", "read GB/s")
+	for row in rows {
+		bytes, has_bytes := row.read_bytes_per_token.(f64)
+		gb_per_s, has_rate := row.read_gb_per_second.(f64)
+		if has_bytes && has_rate {
+			fmt.eprintfln("  %-42s %12.3f %13.3f %12.2f", row.name, row.ms_per_token, bytes/1e6, gb_per_s)
+		} else {
+			fmt.eprintfln("  %-42s %12.3f", row.name, row.ms_per_token)
+		}
 	}
 }
