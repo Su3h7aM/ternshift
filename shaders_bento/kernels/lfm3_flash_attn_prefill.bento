@@ -6,8 +6,14 @@ enum ValueLoad {
 	BeforeScore,
 }
 
+enum HeadWidth {
+	Runtime,
+	Dim128,
+}
+
 feature PrefillSpec {
 	Values: ValueLoad,
+	Width: HeadWidth,
 }
 
 // LFM3 gated grouped-query Flash-Attention for prefill (BQ=32, BK=32, online softmax).
@@ -32,7 +38,7 @@ struct Params {
 struct Bindings {
 	[[immediate(0)]] pc:        Params,
 	[[storage(0)]]   q_data:    [array; _]f32x4,
-	[[storage(1)]]   out_data:  [array; _]f32,
+	[[storage(1)]]   out_data:  [array; _]f32x2,
 	[[storage(2)]]   k_data:    [array; _]u32,
 	[[storage(3)]]   v_data:    [array; _]u32,
 	[[storage(4)]]   gate_data: [array; _]f32,
@@ -140,6 +146,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	let n_tokens = cs.pc.n_tokens;
 	let head_dim = cs.pc.head_dim;
+	const if PrefillSpec.Width == .Dim128 {
+		head_dim = 128;
+	}
 	let chunks = head_dim >> 2;
 	let kv_dim = cs.pc.n_head_kv * head_dim;
 	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
@@ -315,7 +324,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	// Normalize, apply optional attention gate, store.
 	let dim_a = lane * 2;
-	let dim_b = dim_a + 1;
 	for let r: u32 = 0; r < 4; r += 1 {
 		let out_row = row_base + lwave * 4 + r;
 		thread if out_row < n_tokens {
@@ -331,8 +339,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			else if r == 2 { rs = rsum.z; aa = acc_a.z; ab = acc_b.z; }
 			let inv_sum = gate_scale / rs;
 			let out_base = (out_row * cs.pc.n_head + head) * head_dim;
-			thread if dim_a < head_dim { cs.out_data[out_base + dim_a] = aa * inv_sum; }
-			thread if dim_b < head_dim { cs.out_data[out_base + dim_b] = ab * inv_sum; }
+			thread if dim_a < head_dim {
+				cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * inv_sum, ab * inv_sum };
+			}
 		}
 	}
 }

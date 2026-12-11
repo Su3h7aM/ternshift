@@ -718,6 +718,7 @@ lfm3_run_attention :: proc(
 	has_gate, f16_cache: u32,
 	seed: u32,
 	prefill_shader := "",
+	head_dim := LFM3_HEAD_DIM,
 ) {
 	shader_name := "lfm3_gqa_attn.spv"
 	bindings := 10
@@ -740,15 +741,15 @@ lfm3_run_attention :: proc(
 	}
 	defer lfm3_gpu_destroy(&gpu)
 
-	kv_dim := LFM3_N_HEAD_KV*LFM3_HEAD_DIM
-	q_dim := LFM3_N_HEAD*LFM3_HEAD_DIM
+	kv_dim := LFM3_N_HEAD_KV*head_dim
+	q_dim := LFM3_N_HEAD*head_dim
 	max_seq := start_pos+n_tokens
 	cache: cpu.KV_Cache
 	if err := cpu.kv_cache_init(
 		&cache,
 		max_seq,
 		LFM3_N_HEAD_KV,
-		LFM3_HEAD_DIM,
+		head_dim,
 		f16_cache != 0 ? .F16 : .F32,
 	); err != nil {
 		testing.expectf(t, false, "kv_cache_init failed: %v", err)
@@ -784,7 +785,7 @@ lfm3_run_attention :: proc(
 	cfg := cpu.attention_config(
 		LFM3_N_HEAD,
 		LFM3_N_HEAD_KV,
-		LFM3_HEAD_DIM,
+		head_dim,
 		swa_window,
 	)
 	out_reference := make([]f32, n_tokens*q_dim)
@@ -813,7 +814,7 @@ lfm3_run_attention :: proc(
 				out_reference[token*q_dim:(token+1)*q_dim],
 				gate[token*LFM3_N_HEAD:(token+1)*LFM3_N_HEAD],
 				LFM3_N_HEAD,
-				LFM3_HEAD_DIM,
+				head_dim,
 			)
 		}
 	}
@@ -857,7 +858,7 @@ lfm3_run_attention :: proc(
 		n_tokens     = u32(n_tokens),
 		n_head       = LFM3_N_HEAD,
 		n_head_kv    = LFM3_N_HEAD_KV,
-		head_dim     = LFM3_HEAD_DIM,
+		head_dim     = u32(head_dim),
 		start_pos    = u32(start_pos),
 		swa_window   = u32(swa_window),
 		has_gate     = has_gate,
@@ -901,10 +902,13 @@ lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 
 @(test)
 lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
-	shader := "lfm3_flash_attn_prefill_values.spv"
-	lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101, shader)
-	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102, shader)
-	lfm3_run_attention(t, 37, 47, 17, 0, 0, 0x3103, shader)
+	shaders := [?]string{"lfm3_flash_attn_prefill_values.spv", "lfm3_flash_attn_prefill_dim128.spv"}
+	for shader in shaders {
+		lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101, shader)
+		lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102, shader)
+		lfm3_run_attention(t, 37, 47, 17, 0, 0, 0x3103, shader)
+	}
+	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3104, shaders[0], 64)
 }
 
 // ---------------------------------------------------------------------------

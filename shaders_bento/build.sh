@@ -178,8 +178,9 @@ compile_kernel qwen4_lmhead_shortlist_q6_k
 link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$SBC_DIR/quant_k.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_flash_attn_prefill
-link_spv_variants lfm3_flash_attn_prefill --feature=PrefillSpec.Values=AfterScore "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants lfm3_flash_attn_prefill_values --feature=PrefillSpec.Values=BeforeScore "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_flash_attn_prefill --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_flash_attn_prefill_values --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv_variants lfm3_flash_attn_prefill_dim128 --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel lfm3_gqa_attn
 link_spv_variants lfm3_gqa_attn "$SBC_DIR/lfm3_gqa_attn.sbc" "$SBC_DIR/subgroups.sbc"
