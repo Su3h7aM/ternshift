@@ -2,8 +2,10 @@ package model
 
 import cpu "../cpu"
 import tensor "../tensor"
+import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import "core:time"
 
 // Qwen4 Vulkan speculative decoding (QW4-I5): an n-gram drafter and
@@ -1130,4 +1132,25 @@ qwen4_vk_generate_speculative :: proc(
 		}
 	}
 	return generated, spec.stats, .None
+}
+
+// qwen4_vk_spec_gate_summary describes what the SpecGate measured: the M=1
+// step time, each measured verify window's mean round time and its ratio to
+// M=1, and the MTP acceptance estimate per draft position.
+qwen4_vk_spec_gate_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := context.allocator) -> string {
+	gate := &spec.gate
+	b := strings.builder_make(allocator)
+	m1 := gate.ema_m1_ns
+	fmt.sbprintf(&b, "M=1 %.2f ms", m1/1e6)
+	source := &gate.sources[.Mtp]
+	for window in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		if cost := source.cost_ns[window]; cost > 0 && m1 > 0 {
+			fmt.sbprintf(&b, ", M=%d %.2f ms (%.2fx)", window, cost/1e6, cost/m1)
+		}
+	}
+	fmt.sbprintf(&b, ", acceptance")
+	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
+		fmt.sbprintf(&b, " %.2f", qwen4_vk_spec_gate_acceptance(source, index))
+	}
+	return strings.to_string(b)
 }

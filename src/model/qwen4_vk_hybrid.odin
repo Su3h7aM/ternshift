@@ -7,6 +7,8 @@ import "core:mem"
 import "core:os"
 import "core:reflect"
 import "core:slice"
+import "core:strconv"
+import "core:strings"
 import "core:time"
 import "core:sys/linux"
 import "core:sys/posix"
@@ -947,6 +949,11 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// a token never blocks on a 1.8 MiB upload once the slabs are warm. Every
 	// non-resident expert then runs on the CPU tier.
 	freeze_promotions:               bool,
+	// Lane-count overrides for the dense and the batched-expert GEMVs, stored
+	// as log2+1 so the zero value means automatic; parsed from
+	// `TERNSHIFT_QWEN4_GEMV_LANES`.
+	gemv_lanes_dense:                [Qwen4_Vk_Hybrid_Gemv]int,
+	gemv_lanes_moe:                  [Qwen4_Vk_Hybrid_Gemv]int,
 	decode_max_promotions_per_token: int,
 	promote_hysteresis_margin:       u32,
 	residency_phase:                 Qwen4_Residency_Phase,
@@ -1017,6 +1024,7 @@ qwen4_vk_hybrid_init :: proc(
 	built.weights = weights
 	built.profile_enabled = options.profile
 	built.freeze_promotions = options.freeze_promotions
+	qwen4_vk_hybrid_parse_gemv_lanes(&built, os.get_env("TERNSHIFT_QWEN4_GEMV_LANES", context.temp_allocator))
 	built.decode_max_promotions_per_token = QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
 	built.residency_profile = options.residency_profile
@@ -1647,7 +1655,7 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 		return .Invalid_Argument
 	}
 	max_groups := executor.ctx.caps.max_compute_workgroup_count
-	gemv_params, gemv_plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, 0, max_groups)
+	gemv_params, gemv_plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, 0, max_groups, executor.gemv_lanes_moe[kernel]-1)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
@@ -6562,7 +6570,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 		return .Invalid_Argument
 	}
 	pipeline := &executor.pipelines.gemv[int(kernel)]
-	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count)
+	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count, executor.gemv_lanes_dense[kernel]-1)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
@@ -6602,6 +6610,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	n, k, output_offset: int,
 	max_group_count := QWEN4_VK_HYBRID_GEMV_UNBOUNDED_GRID,
+	lanes_override := -1,
 ) -> (params: Qwen4_Vk_Hybrid_Gemv_Params, plan: vk.Gemv_Dispatch_Plan, ok: bool) {
 	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) {
 		return {}, {}, false
@@ -6647,6 +6656,12 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 	}
 	if log2_lanes < 0 {
 		return {}, {}, false
+	}
+	// A measured override (`TERNSHIFT_QWEN4_GEMV_LANES`) replaces the
+	// waste-based choice; every lane count from 1 to 64 is valid because the
+	// kernels stride a row's units by the lane count.
+	if lanes_override >= 0 && lanes_override <= 6 {
+		log2_lanes = lanes_override
 	}
 	params.lanes_per_row_log2 = u32(log2_lanes)
 	lanes_per_row := 1 << u32(log2_lanes)
@@ -6996,4 +7011,31 @@ qwen4_vk_hybrid_read_hex_file :: proc(path: string) -> (value: u64, ok: bool) {
 		value = value*16+digit
 	}
 	return value, digits > 0
+}
+
+// qwen4_vk_hybrid_parse_gemv_lanes reads per-kernel GEMV lane overrides for
+// tuning: a comma list of `dense:<KERNEL>=<log2>` or `moe:<KERNEL>=<log2>`,
+// e.g. `moe:IQ3_S=4,dense:Q8_0=5`. Unknown entries are ignored.
+@(private)
+qwen4_vk_hybrid_parse_gemv_lanes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, spec: string) {
+	rest := spec
+	for item in strings.split_iterator(&rest, ",") {
+		scope, _, tail := strings.partition(strings.trim_space(item), ":")
+		name, _, digits := strings.partition(tail, "=")
+		lanes, lanes_ok := strconv.parse_int(digits)
+		if !lanes_ok || lanes < 0 || lanes > 6 {
+			continue
+		}
+		for kernel in Qwen4_Vk_Hybrid_Gemv {
+			if fmt.tprint(kernel) != name {
+				continue
+			}
+			switch scope {
+			case "dense":
+				executor.gemv_lanes_dense[kernel] = lanes+1
+			case "moe":
+				executor.gemv_lanes_moe[kernel] = lanes+1
+			}
+		}
+	}
 }

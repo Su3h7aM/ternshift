@@ -510,6 +510,7 @@ command_run :: proc(args: []string) {
 			spec.stats.mtp_accepted, spec.stats.mtp_drafted, spec.stats.paused_steps,
 			f64(model.qwen4_vk_spec_vram_delta_bytes(&spec))/(1<<20),
 		)
+		fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(&spec, context.temp_allocator))
 	}
 	if prompt_lookup.ready {
 		fmt.eprintfln("Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",

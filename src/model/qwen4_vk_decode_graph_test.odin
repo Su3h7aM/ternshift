@@ -282,3 +282,21 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	executor.ctx.caps.timeline_semaphore = true
 	testing.expect_value(t, executor.last_vk_error, vk.Vk_Error.None)
 }
+
+// Lane overrides parse per scope and kernel; malformed or out-of-range
+// entries are ignored and the zero value keeps the automatic choice.
+@(test)
+test_qwen4_gemv_lane_overrides_parse :: proc(t: ^testing.T) {
+	executor: Qwen4_Vk_Hybrid_Executor
+	qwen4_vk_hybrid_parse_gemv_lanes(&executor, "moe:IQ3_S=4, dense:Q8_0=5,bogus,moe:IQ2_S=9,moe:Q5_K=x")
+	testing.expect_value(t, executor.gemv_lanes_moe[.IQ3_S]-1, 4)
+	testing.expect_value(t, executor.gemv_lanes_dense[.Q8_0]-1, 5)
+	testing.expect_value(t, executor.gemv_lanes_moe[.IQ2_S], 0)
+	testing.expect_value(t, executor.gemv_lanes_moe[.Q5_K], 0)
+	testing.expect_value(t, executor.gemv_lanes_dense[.IQ3_S], 0)
+	auto, _, auto_ok := qwen4_vk_hybrid_gemv_plan(.IQ3_S, 512, 2048, 0)
+	forced, _, forced_ok := qwen4_vk_hybrid_gemv_plan(.IQ3_S, 512, 2048, 0, lanes_override = 4)
+	testing.expect(t, auto_ok && forced_ok)
+	testing.expect_value(t, auto.lanes_per_row_log2, u32(6))
+	testing.expect_value(t, forced.lanes_per_row_log2, u32(4))
+}
