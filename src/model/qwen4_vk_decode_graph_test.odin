@@ -229,7 +229,7 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		fmt.println("skipping predicated decode graph test: conditional rendering unavailable")
 		return
 	}
-	executor.decode_graph.force_per_layer = per_layer
+	executor.decode_graph.predicated_opt_in = !per_layer
 
 	reference, state_err := qwen4_state_init(&fixture.weights, shape.seq)
 	if !testing.expect_value(t, state_err, Qwen4_Error.None) {

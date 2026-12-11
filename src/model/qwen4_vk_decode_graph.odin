@@ -65,9 +65,9 @@ Qwen4_Vk_Decode_Graph :: struct {
 	// `len(layers)` gates the tail. Host-visible so the host resets and reads it.
 	layer_ready:  vk.Buffer,
 	predicated:   bool,
-	// Keep the per-layer schedule: set by tests, or from the environment.
-	force_per_layer: bool,
-	env_per_layer:   bool,
+	// Opt in to the predicated schedule: set by tests before the first
+	// decode, or from the environment.
+	predicated_opt_in: bool,
 	chain:        []vulkan.CommandBuffer,
 	// First layer of the chain still in flight, for metrics retirement.
 	chain_first:  int,
@@ -75,10 +75,12 @@ Qwen4_Vk_Decode_Graph :: struct {
 	resumes:      int,
 }
 
-// Setting this variable to any value forces the per-layer synchronous decode
-// schedule, for A/B comparison against the predicated one.
+// Setting this variable to any value opts in to the predicated decode
+// schedule. It is off by default: on the RX 580 with GSQ-RCO (98.5% resident,
+// about seven miss resumes per token) each resume skipped the rest of the
+// token and cost about 1.2 ms, so decode fell from 37.7 to 28.7 tok/s.
 @(private)
-QWEN4_DECODE_PER_LAYER_ENV :: "TERNSHIFT_QWEN4_DECODE_PER_LAYER"
+QWEN4_DECODE_PREDICATED_ENV :: "TERNSHIFT_QWEN4_DECODE_PREDICATED"
 
 @(private)
 qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
@@ -142,7 +144,7 @@ qwen4_vk_decode_graph_init :: proc(
 		executor, &graph.layer_ready, u64(len(layers)+1)*size_of(u32), .Host_Visible,
 		{.STORAGE_BUFFER, .CONDITIONAL_RENDERING_EXT},
 	) or_return
-	graph.env_per_layer = os.get_env(QWEN4_DECODE_PER_LAYER_ENV, context.temp_allocator) != ""
+	graph.predicated_opt_in ||= os.get_env(QWEN4_DECODE_PREDICATED_ENV, context.temp_allocator) != ""
 	chain, chain_err := make([]vulkan.CommandBuffer, 2*len(layers)+1, executor.allocator, loc)
 	if chain_err != nil {
 		return .Out_Of_Memory
@@ -492,7 +494,7 @@ qwen4_vk_decode_graph_run :: proc(
 	graph := &executor.decode_graph
 	// Route verification needs every layer's route on the host.
 	predicated := executor.ctx.caps.conditional_rendering && !executor.verify_route &&
-		!graph.force_per_layer && !graph.env_per_layer
+		graph.predicated_opt_in
 	if predicated != graph.predicated {
 		graph.predicated = predicated
 		for &slots in graph.layers {
