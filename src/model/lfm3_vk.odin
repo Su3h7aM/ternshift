@@ -170,8 +170,10 @@ LFM3_VK_ATTN_PREFILL_TILE :: 32
 LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: LFM3_VK_MAX_BATCH
 LFM3_VK_BALANCED_PREFILL_TOKENS :: 64
 LFM3_VK_BALANCED_PREFILL_LAYERS :: 4
+LFM3_VK_BALANCED_GENERATION_LAYERS :: 3
+LFM3_VK_BALANCED_GENERATION_TARGET_NS :: 15_000_000
 LFM3_VK_WIDE_PREFILL_LAYERS :: 2
-LFM3_VK_WIDE_PREFILL_SEED_CONTEXT :: 2048
+LFM3_VK_GENERATION_PREFILL_SEED_CONTEXT :: 2048
 LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
 
 // LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM is the widest head the tiled prefill kernel
@@ -3218,12 +3220,10 @@ lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_r
 		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
 		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK * 8
 		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
-		if !balanced {
-			wide_policy := policy
-			wide_policy.target_ns = 45_000_000
-			wide_seed := u64(cap_rows) * lfm3_vk_prefill_work(&ex.cfg, LFM3_VK_WIDE_PREFILL_SEED_CONTEXT, false)
-			ex.prefill_budgets[0] = vk.submit_budget_init(wide_policy, wide_seed, class_max)
-		}
+		generation_policy := policy
+		generation_policy.target_ns = balanced ? LFM3_VK_BALANCED_GENERATION_TARGET_NS : 45_000_000
+		generation_seed := u64(cap_rows) * lfm3_vk_prefill_work(&ex.cfg, LFM3_VK_GENERATION_PREFILL_SEED_CONTEXT, false)
+		ex.prefill_budgets[0] = vk.submit_budget_init(generation_policy, generation_seed, class_max)
 	}
 	work := lfm3_vk_prefill_work(&ex.cfg, pos + request, score_rows)
 	return vk.submit_budget_rows(ex.prefill_budgets[int(score_rows)], request, int(ex.ctx.caps.max_compute_workgroup_count[1]), work)
@@ -3295,8 +3295,8 @@ lfm3_vk_run_step :: proc(
 		prev_slot := -1
 		prev_first_layer := 0
 		slice_layers := LFM3_VK_BALANCED_PREFILL_LAYERS
-		if !ex.ctx.low_priority && score_rows == 0 {
-			slice_layers = LFM3_VK_WIDE_PREFILL_LAYERS
+		if score_rows == 0 {
+			slice_layers = ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_WIDE_PREFILL_LAYERS
 		}
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count, slice_layers)

@@ -200,3 +200,23 @@ All 256 generated IDs matched across the Performance repeats and revisions at ea
 Memory held at 2,000 MHz in all landing samples. The mean of the two runs' sampled core clocks and powers was 1,328 → 1,324 MHz and 138.44 → 139.89 W at 2K, and 1,338 → 1,323 MHz and 125.86 → 145.57 W at 32K.
 
 The instrumented head-only Qwen4-35B-A3B GSQ-RCO IQ3_XXS smoke run used Performance with MTP 3. It processed 1,982 prompt tokens at 51.52 tok/s, timed 63 decode tokens at 20.03 tok/s, and reached first token in 38.471 s. It accepted 6 of 10 drafts. Prefill submission max/p99 was 71.73/23.07 ms, and decode was 7.01/2.49 ms. The first shard was partly resident before this run, so these figures describe the smoke test conditions.
+
+### Balanced LFM3 prefill retune
+
+The Balanced retune starts with up to 64 rows, submits three layers at a time, and adapts toward a 15 ms target. The RX 580 comparison used the same model, clocks, build flags, and warm caches as the landing comparison. Throughput is the mean of two uninstrumented runs per arm against `8546354e`. The archived prompts rendered to 2,124 and 8,129 tokens. All runs generated the same 256 token IDs at each prompt length.
+
+| Balanced LFM3 workload | Prefill tok/s, old → retuned | Decode tok/s, old → retuned | TTFT, old → retuned |
+|---|---:|---:|---:|
+| 2K | 504.38 → 684.74 | 126.75 → 126.79 | 4.212 → 3.102 s |
+| 8K | 446.34 → 620.80 | 115.26 → 114.53 | 18.213 → 13.103 s |
+
+| Instrumented submission max/p99 | Old | Retuned |
+|---|---:|---:|
+| 2K prefill | 12.98/12.98 ms | 14.43/14.43 ms |
+| 2K decode | 8.85/8.85 ms | 8.60/8.60 ms |
+| 8K prefill | 18.54/15.73 ms | 15.08/15.08 ms |
+| 8K decode | 9.44/9.44 ms | 9.27/9.27 ms |
+
+The instrumented 2K retune reached 593.60 prefill tok/s against 432.80 on `8546354e` and 636.27 on `810d4826` in the earlier landing run. The 8K synchronization-validation run peaked at 15.15 ms GPU submission time and 15.55 ms fence wait.
+
+The uninstrumented runs sampled 1,340 MHz core and 2,000 MHz memory throughout. Mean sampled power was 130.71 → 134.55 W at 2K and 129.98 → 138.01 W at 8K. In a separate 8K Wayland presentation check at 75 Hz, p99 frame gaps were 13.344 → 13.345 ms, and maximum gaps were 26.679 → 26.677 ms. About 0.55% of gaps exceeded 1.5 refresh intervals in each run.
