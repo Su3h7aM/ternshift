@@ -220,3 +220,15 @@ The Balanced retune starts with up to 64 rows, submits three layers at a time, a
 The instrumented 2K retune reached 593.60 prefill tok/s against 432.80 on `8546354e` and 636.27 on `810d4826` in the earlier landing run. The 8K synchronization-validation run peaked at 15.15 ms GPU submission time and 15.55 ms fence wait.
 
 The uninstrumented runs sampled 1,340 MHz core and 2,000 MHz memory throughout. Mean sampled power was 130.71 → 134.55 W at 2K and 129.98 → 138.01 W at 8K. In a separate 8K Wayland presentation check at 75 Hz, p99 frame gaps were 13.344 → 13.345 ms, and maximum gaps were 26.679 → 26.677 ms. About 0.55% of gaps exceeded 1.5 refresh intervals in each run.
+
+### Combined landing, Balanced 8K
+
+The combined `74b0252` landing compared with pre-landing main `810d4826` on the 8,129-token LFM3 prompt. These are means of two uninstrumented runs per revision, with identical 256-token output streams. Core and memory clocks held at 1,340 and 2,000 MHz. Mean sampled power was 137.49 → 139.04 W.
+
+| Balanced 8K LFM3 | Main | Combined head |
+|---|---:|---:|
+| Prefill tok/s | 687.81 | 631.38 |
+| Decode tok/s | 74.51 | 115.17 |
+| TTFT | 11.819 s | 12.875 s |
+
+A separate instrumented pair recorded prefill GPU submission max/p99 of 19.06/19.06 → 15.11/15.11 ms and decode of 27.34/27.34 → 9.21/9.21 ms. Prefill throughput in that pair was 607.83 → 441.77 tok/s. The plain comparison establishes the 8.2% prefill slowdown alongside the 54.6% decode gain. The combined head spent 99.61% of prefill wall time on GPU work in the instrumented run.
