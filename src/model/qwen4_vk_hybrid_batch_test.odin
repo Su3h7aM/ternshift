@@ -805,13 +805,16 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 		testing.expect_value(t, executor.batch.submit.fence, fence)
 		prefill_recordings := executor.batch.submit.reuse_count - recordings
 		split_used := executor.batch.split_submit.reuse_count - split_recordings
+		// One submission per layer and head per chunk would be this many.
+		grouped_recordings = u64(2*(cfg.trunk_block_count+1))
 		if low_priority {
 			testing.expectf(t, prefill_recordings+split_used > grouped_recordings, "Balanced prefill must split dense submissions")
 			testing.expectf(t, split_used > 0, "Balanced prefill must rotate across split_submit instead of self-fencing")
 		} else {
-			grouped_recordings = prefill_recordings
-			testing.expect_value(t, grouped_recordings, u64(2*(cfg.trunk_block_count+1)))
-			testing.expect_value(t, split_used, u64(0))
+			// Performance scoring prefill splits too, so token-sliced QSA work
+			// never shares one long submission.
+			testing.expectf(t, prefill_recordings+split_used > grouped_recordings, "Performance scoring prefill must split dense submissions")
+			testing.expectf(t, split_used > 0, "Performance scoring prefill must rotate across split_submit")
 		}
 		testing.expect_value(t, qwen4_vk_hybrid_batch_max_diff(got_logits, batch_all_logits[(len(prompt)-1)*vocab:]), 0)
 		for index in 0 ..< len(prompt) {
