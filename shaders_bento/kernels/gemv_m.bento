@@ -631,12 +631,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	// across the four rows. Per row and column the sums keep the per-row order
 	// of `eval_row_q8_0` / `eval_row_iq4_xs`.
 	const if GemvMSpec.Format == .Q8_0 {
+		// Q8_0 blocks are 34 bytes, so every block starts on a 2-byte
+		// boundary: read its nine covering words once with a 16-bit carry (as
+		// `gemv_dense`), then reuse the decoded words across the columns.
 		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let blocks = k >> 5;
-		let rb0 = std::min(row_base, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
-		let rb1 = std::min(row_base + 1, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
-		let rb2 = std::min(row_base + 2, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
-		let rb3 = std::min(row_base + 3, n - 1) * blocks * quant_k::Q8_0_BLOCK_BYTES;
+		let rows = u32x4 {
+			std::min(row_base, n - 1), std::min(row_base + 1, n - 1),
+			std::min(row_base + 2, n - 1), std::min(row_base + 3, n - 1),
+		} * blocks;
 		workgroup for let t_base: u32 = 0; t_base < m; t_base += K_TILE_COLUMNS {
 			let columns = std::min(m - t_base, K_TILE_COLUMNS);
 			let a0 = zero;
@@ -645,59 +648,40 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let a3 = zero;
 			let a4 = zero;
 			for let b: u32 = lane_unit; b < blocks; b += lanes_per_row {
-				let o0 = rb0 + b * quant_k::Q8_0_BLOCK_BYTES;
-				let o1 = rb1 + b * quant_k::Q8_0_BLOCK_BYTES;
-				let o2 = rb2 + b * quant_k::Q8_0_BLOCK_BYTES;
-				let o3 = rb3 + b * quant_k::Q8_0_BLOCK_BYTES;
-				let scales = f32x4 {
-					std::unpack_half2x16((cs.weights[o0 >> 2] >> ((o0 & 3) * 8)) & 0xffff).x,
-					std::unpack_half2x16((cs.weights[o1 >> 2] >> ((o1 & 3) * 8)) & 0xffff).x,
-					std::unpack_half2x16((cs.weights[o2 >> 2] >> ((o2 & 3) * 8)) & 0xffff).x,
-					std::unpack_half2x16((cs.weights[o3 >> 2] >> ((o3 & 3) * 8)) & 0xffff).x,
-				};
-				let w0 = (o0 + 2) >> 2;
-				let w1 = (o1 + 2) >> 2;
-				let w2 = (o2 + 2) >> 2;
-				let w3 = (o3 + 2) >> 2;
-				let s0 = ((o0 + 2) & 3) * 8;
-				let s1 = ((o1 + 2) & 3) * 8;
-				let s2 = ((o2 + 2) & 3) * 8;
-				let s3 = ((o3 + 2) & 3) * 8;
 				let xb = x_off + t_base * x_stride + b * 8;
-				let b0 = zero;
-				let b1 = zero;
-				let b2 = zero;
-				let b3 = zero;
-				let b4 = zero;
-				for let g: u32 = 0; g < 8; g += 1 {
-					let q0 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w0 + g], cs.weights[w0 + g + 1], s0));
-					let q1 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w1 + g], cs.weights[w1 + g + 1], s1));
-					let q2 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w2 + g], cs.weights[w2 + g + 1], s2));
-					let q3 = quant_k::unpack_i8x4(quant_k::funnel_u32(cs.weights[w3 + g], cs.weights[w3 + g + 1], s3));
-					let x0 = cs.activations[xb + g];
-					b0 += f32x4 { std::dot(q0, x0), std::dot(q1, x0), std::dot(q2, x0), std::dot(q3, x0) };
-					if columns > 1 {
-						let x1 = cs.activations[xb + x_stride + g];
-						b1 += f32x4 { std::dot(q0, x1), std::dot(q1, x1), std::dot(q2, x1), std::dot(q3, x1) };
+				const for let r: u32 = 0; r < 4; r += 1 {
+					let block_byte = (rows[r] + b) * quant_k::Q8_0_BLOCK_BYTES;
+					let word_base = block_byte >> 2;
+					let scale_shift = (block_byte & 2) * 8;
+					let payload_shift = 16 - scale_shift;
+					let carry_mask = 0xffff >> scale_shift;
+					let prev = cs.weights[word_base];
+					let d = std::unpack_half2x16(prev >> scale_shift).x;
+					let q: [array; 8]u32;
+					for let c: u32 = 0; c < 8; c += 1 {
+						let next = cs.weights[word_base + c + 1];
+						q[c] = ((prev >> 16) & carry_mask) | (next << payload_shift);
+						prev = next;
 					}
-					if columns > 2 {
-						let x2 = cs.activations[xb + 2 * x_stride + g];
-						b2 += f32x4 { std::dot(q0, x2), std::dot(q1, x2), std::dot(q2, x2), std::dot(q3, x2) };
+					let s0: f32 = 0.0;
+					let s1: f32 = 0.0;
+					let s2: f32 = 0.0;
+					let s3: f32 = 0.0;
+					let s4: f32 = 0.0;
+					for let c: u32 = 0; c < 8; c += 1 {
+						let w = quant_k::unpack_i8x4(q[c]);
+						s0 += std::dot(w, cs.activations[xb + c]);
+						if columns > 1 { s1 += std::dot(w, cs.activations[xb + x_stride + c]); }
+						if columns > 2 { s2 += std::dot(w, cs.activations[xb + 2 * x_stride + c]); }
+						if columns > 3 { s3 += std::dot(w, cs.activations[xb + 3 * x_stride + c]); }
+						if columns > 4 { s4 += std::dot(w, cs.activations[xb + 4 * x_stride + c]); }
 					}
-					if columns > 3 {
-						let x3 = cs.activations[xb + 3 * x_stride + g];
-						b3 += f32x4 { std::dot(q0, x3), std::dot(q1, x3), std::dot(q2, x3), std::dot(q3, x3) };
-					}
-					if columns > 4 {
-						let x4 = cs.activations[xb + 4 * x_stride + g];
-						b4 += f32x4 { std::dot(q0, x4), std::dot(q1, x4), std::dot(q2, x4), std::dot(q3, x4) };
-					}
+					a0[r] = std::fma(d, s0, a0[r]);
+					a1[r] = std::fma(d, s1, a1[r]);
+					a2[r] = std::fma(d, s2, a2[r]);
+					a3[r] = std::fma(d, s3, a3[r]);
+					a4[r] = std::fma(d, s4, a4[r]);
 				}
-				a0 = std::fma(scales, b0, a0);
-				a1 = std::fma(scales, b1, a1);
-				a2 = std::fma(scales, b2, a2);
-				a3 = std::fma(scales, b3, a3);
-				a4 = std::fma(scales, b4, a4);
 			}
 			store_quad_token(&cs.output_data, a0, n, out_base, t_base, row_base, lane, lane_unit, lanes_per_row, &scratch);
 			workgroup if columns > 1 { store_quad_token(&cs.output_data, a1, n, out_base, t_base + 1, row_base, lane, lane_unit, lanes_per_row, &scratch); }
