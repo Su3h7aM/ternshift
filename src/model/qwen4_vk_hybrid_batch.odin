@@ -1656,7 +1656,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 		if qwen4_router_on_gpu(executor.router_mode) {
 			router := &layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Router)]
-			router_kernel := qwen4_vk_hybrid_router_kernel(executor.router_mode)
+			router_kernel := qwen4_vk_hybrid_router_kernel(executor)
 			set, set_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, router_kernel, router, 0, &batch.ffn_mixed_b, &batch.router_logits_b)
 			if set_err != .None {
 				return set_err
@@ -2065,6 +2065,9 @@ qwen4_vk_hybrid_batch_router_on_gpu :: proc(
 ) -> bool {
 	if executor.router_mode == .Q8_0_GPU {
 		return true
+	}
+	if executor.router_mode == .F32_GPU && executor.router_bf16 {
+		return tokens == 1 || qwen4_vk_hybrid_batch_use_batched_mat(batch, .BF16, executor.weights.cfg.embedding_length, tokens)
 	}
 	if executor.router_mode == .F32_GPU {
 		return tokens == 1 || qwen4_vk_hybrid_batch_gemv_m_capable(batch, .F32, executor.weights.cfg.embedding_length, tokens)
@@ -3447,7 +3450,7 @@ qwen4_vk_hybrid_batch_record_route :: proc(
 	experts := cfg.expert_count
 	width := cfg.embedding_length
 	set := batch.proj_router[layer]
-	router_kernel := qwen4_vk_hybrid_router_kernel(executor.router_mode)
+	router_kernel := qwen4_vk_hybrid_router_kernel(executor)
 	if tokens == 1 {
 		qwen4_vk_hybrid_dispatch_gemv(executor, command, router_kernel, set, experts, width, 0) or_return
 	} else {

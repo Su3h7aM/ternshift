@@ -147,3 +147,15 @@ test_qwen4_verify_prefers_per_token_gemv :: proc(t: ^testing.T) {
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q6_K, 2))
 	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q5_K, 2))
 }
+
+// BF16 router storage rounds to nearest even and keeps NaN a NaN.
+@(test)
+test_qwen4_router_bf16_rounding :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(1.0), u16(0x3f80))
+	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x3f808000)), u16(0x3f80)) // tie to even
+	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x3f818000)), u16(0x3f82)) // tie to even, up
+	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x3f808001)), u16(0x3f81))
+	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(-2.5), u16(0xc020))
+	nan := qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x7f800001))
+	testing.expect(t, nan&0x7f80 == 0x7f80 && nan&0x7f != 0)
+}

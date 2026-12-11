@@ -504,6 +504,11 @@ command_run :: proc(args: []string) {
 	if profile {
 		session_print_profile(session)
 	}
+	if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok && engine.exec.verify_route {
+		counters := engine.exec.counters
+		fmt.eprintfln("route check: %d of %d MoE blocks chose a different top-k than the F32 CPU router",
+			counters.route_mismatches, counters.route_checks)
+	}
 	if spec.ready {
 		fmt.eprintfln(
 			"MTP: %d/%d drafts accepted, %d paused steps, %.1f MiB of buffers including rollback",

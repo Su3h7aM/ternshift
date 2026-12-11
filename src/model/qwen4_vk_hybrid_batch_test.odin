@@ -671,7 +671,7 @@ test_qwen4_vk_hybrid_q8_router_parity :: proc(t: ^testing.T) {
 		record_err: Qwen4_Vk_Hybrid_Error
 		if tokens == 1 {
 			set := executor.layers[0].sets[int(Qwen4_Vk_Hybrid_Dense.Router)]
-			record_err = qwen4_vk_hybrid_dispatch_gemv(&executor, &cmd, qwen4_vk_hybrid_router_kernel(executor.router_mode), set, EXPERTS, WIDTH, 0)
+			record_err = qwen4_vk_hybrid_dispatch_gemv(&executor, &cmd, qwen4_vk_hybrid_router_kernel(&executor), set, EXPERTS, WIDTH, 0)
 			vk.cmd_barrier_compute(&cmd)
 			qwen4_vk_hybrid_dispatch_route(&executor, &cmd, executor.route_set, 1)
 		} else {

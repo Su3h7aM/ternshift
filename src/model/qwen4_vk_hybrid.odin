@@ -957,6 +957,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// Blocks on per-layer decode route waits without polling first
 	// (`TERNSHIFT_QWEN4_DECODE_SPIN=0`, for A/B).
 	decode_spin_disabled:            bool,
+	// Stores the F32 GPU router as BF16 (`TERNSHIFT_QWEN4_ROUTER_BF16=1`):
+	// half the bytes, and batched routing on the GPU for any chunk size.
+	router_bf16:                     bool,
 	decode_max_promotions_per_token: int,
 	promote_hysteresis_margin:       u32,
 	residency_phase:                 Qwen4_Residency_Phase,
@@ -1029,6 +1032,8 @@ qwen4_vk_hybrid_init :: proc(
 	built.freeze_promotions = options.freeze_promotions
 	qwen4_vk_hybrid_parse_gemv_lanes(&built, os.get_env("TERNSHIFT_QWEN4_GEMV_LANES", context.temp_allocator))
 	built.decode_spin_disabled = os.get_env("TERNSHIFT_QWEN4_DECODE_SPIN", context.temp_allocator) == "0"
+	built.router_bf16 = os.get_env("TERNSHIFT_QWEN4_ROUTER_BF16", context.temp_allocator) == "1"
+	built.verify_route = os.get_env("TERNSHIFT_QWEN4_VERIFY_ROUTE", context.temp_allocator) == "1"
 	built.decode_max_promotions_per_token = QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
 	built.residency_profile = options.residency_profile
@@ -3628,8 +3633,25 @@ qwen4_vk_hybrid_q8_router_bytes :: proc(rows, cols: int) -> u64 {
 }
 
 @(private)
-qwen4_vk_hybrid_router_kernel :: proc(mode: Qwen4_Router_Mode) -> Qwen4_Vk_Hybrid_Gemv {
-	return .Q8_0 if mode == .Q8_0_GPU else .F32
+qwen4_vk_hybrid_router_kernel :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Gemv {
+	switch {
+	case executor.router_mode == .Q8_0_GPU:
+		return .Q8_0
+	case executor.router_bf16 && executor.router_mode == .F32_GPU:
+		return .BF16
+	}
+	return .F32
+}
+
+// qwen4_vk_hybrid_bf16_bits rounds an f32 to bfloat16, nearest even; NaN
+// stays a quiet NaN.
+@(private)
+qwen4_vk_hybrid_bf16_bits :: proc(value: f32) -> u16 {
+	bits := transmute(u32)value
+	if bits&0x7fffffff > 0x7f800000 {
+		return u16(bits>>16) | 0x40
+	}
+	return u16((bits + 0x7fff + ((bits>>16)&1)) >> 16)
 }
 
 @(private)
@@ -4100,11 +4122,25 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			padded := qwen4_vk_hybrid_padded_weight_bytes(view)
 			router: Qwen4_Router_Cpu_Quantized
 			defer qwen4_router_cpu_quantized_destroy(&router)
+			router_bf16_bytes: []u16
+			defer delete(router_bf16_bytes, executor.allocator)
 			if weight_index == int(Qwen4_Vk_Hybrid_Dense.Router) {
 				if !qwen4_router_on_gpu(executor.router_mode) {
 					continue
 				}
-				if executor.router_mode == .Q8_0_GPU {
+				if executor.router_bf16 && executor.router_mode == .F32_GPU {
+					gate := slice.reinterpret([]f32, view.data)
+					packed, packed_err := make([]u16, len(gate), executor.allocator)
+					if packed_err != nil {
+						return .Out_Of_Memory
+					}
+					for value, element in gate {
+						packed[element] = qwen4_vk_hybrid_bf16_bits(value)
+					}
+					router_bf16_bytes = packed
+					data = mem.slice_to_bytes(packed)
+					padded = qwen4_vk_hybrid_align_up(u64(len(data))+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES, 4)
+				} else if executor.router_mode == .Q8_0_GPU {
 					gate := slice.reinterpret([]f32, view.data)
 					quantized, quantized_err := qwen4_router_cpu_quantized_init(gate, view.cols, view.rows, executor.allocator)
 					if quantized_err == .Invalid_Argument {
@@ -4482,7 +4518,7 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	for &layer in executor.layers {
 		kernels := [QWEN4_VK_HYBRID_DENSE_COUNT]Qwen4_Vk_Hybrid_Gemv{
-			qwen4_vk_hybrid_router_kernel(executor.router_mode),
+			qwen4_vk_hybrid_router_kernel(executor),
 			layer.gate_kernel,
 			layer.up_kernel,
 			layer.down_kernel,
@@ -6452,7 +6488,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	if qwen4_router_on_gpu(executor.router_mode) {
 		vk.cmd_barrier_compute(command)
 		if err := qwen4_vk_hybrid_dispatch_gemv(
-			executor, command, qwen4_vk_hybrid_router_kernel(executor.router_mode),
+			executor, command, qwen4_vk_hybrid_router_kernel(executor),
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
 			cfg.expert_count, cfg.embedding_length, 0,
 		); err != .None {
