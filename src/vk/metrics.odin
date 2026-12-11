@@ -43,6 +43,11 @@ Submission_Histogram :: struct {
 Prefill_Chunk_Metrics :: struct {
 	rows: int,
 	submits: u64,
+	// Longest GPU submission in the chunk, and whether the timing feedback
+	// shrank the row budget after it (zero/false when the caller does not
+	// report them).
+	max_submission_ns: u64,
+	shrank: bool,
 }
 
 Latency_Histogram :: struct {
@@ -193,9 +198,9 @@ metrics_prefill_chunk_start :: proc(ctx: ^Compute_Context) -> u64 {
 	return ctx.metrics != nil ? ctx.metrics.step.submits : 0
 }
 
-metrics_prefill_chunk_end :: proc(ctx: ^Compute_Context, start: u64, rows: int) {
+metrics_prefill_chunk_end :: proc(ctx: ^Compute_Context, start: u64, rows: int, max_submission_ns: u64 = 0, shrank := false) {
 	if ctx.metrics != nil && ctx.metrics.submissions != nil {
-		append(&ctx.metrics.prefill_chunks, Prefill_Chunk_Metrics{rows, ctx.metrics.step.submits-start})
+		append(&ctx.metrics.prefill_chunks, Prefill_Chunk_Metrics{rows, ctx.metrics.step.submits-start, max_submission_ns, shrank})
 	}
 }
 

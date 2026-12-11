@@ -548,7 +548,8 @@ metrics_finish :: proc(
 				histogram.host_samples)
 		}
 		for chunk, index in capture.vulkan.prefill_chunks {
-			fmt.eprintfln("  prefill chunk %d   %d rows   %d vkQueueSubmit calls", index+1, chunk.rows, chunk.submits)
+			fmt.eprintfln("  prefill chunk %d   %d rows   %d vkQueueSubmit calls   max submission %.3f ms%s",
+				index+1, chunk.rows, chunk.submits, f64(chunk.max_submission_ns)/1e6, chunk.shrank ? "   budget shrank" : "")
 		}
 	}
 	metrics_print_phase("prefill", prefill)

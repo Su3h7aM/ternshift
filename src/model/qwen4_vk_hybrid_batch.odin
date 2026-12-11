@@ -4718,7 +4718,6 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			}
 		}
 		vk.metrics_transfer_stream_retire(&executor.ctx, &batch.offload_stream)
-		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count)
 		offset += count
 		timing := vk.Submission_Duration{
 			gpu_ns      = batch.prefill_timing.duration.gpu_ns + batch.split_timing.duration.gpu_ns,
@@ -4733,7 +4732,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		work_per_row := qwen4_vk_hybrid_prefill_work(
 			&weights.cfg, start_pos + offset, score_rows, index_cost = score_rows ? 1 : 4,
 		)
+		work_before := budget.work
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
+		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count, timing.max_gpu_ns, budget.work < work_before)
 	}
 	if !compute_logits {
 		if all_logits != nil {
