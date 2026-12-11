@@ -1346,7 +1346,7 @@ qwen4_sessions_label_their_backend_and_vocabulary :: proc(t: ^testing.T) {
 	testing.expect_value(t, session_device_name(&session), "vk")
 	testing.expect(t, session_on_gpu(&session))
 	testing.expect_value(t, session_vocab_size(&session), 248_320)
-	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
+	testing.expect_value(t, session_prefill_chunk(&session), model.qwen4_vk_hybrid_prefill_chunk(&gpu.exec))
 
 	cpu := new(Qwen4_Cpu_Engine)
 	defer free(cpu)

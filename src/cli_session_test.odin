@@ -1,6 +1,7 @@
 package main
 
 import "core:testing"
+import model "./model"
 
 // A Balanced run asks for a low GPU queue priority in the resource profile; the
 // Qwen4 Vulkan path must carry that flag into the executor options instead of
@@ -60,15 +61,19 @@ qwen4_vk_exec_options_wire_the_router_accuracy :: proc(t: ^testing.T) {
 }
 
 @(test)
-qwen4_vk_prefill_chunk_leaves_row_sizing_to_executor :: proc(t: ^testing.T) {
+qwen4_vk_prefill_chunk_follows_executor_profile :: proc(t: ^testing.T) {
+	// The Qwen4 Vulkan executor sizes its own prefill scratch from the
+	// profile it was created with, and the CLI hands it batches of that size.
 	engine := new(Qwen4_Vk_Engine)
 	defer free(engine)
 	session := Session{
 		engine = engine,
 		exec_profile = .Balanced,
 	}
-	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
+	engine.exec.ctx.low_priority = true
+	testing.expect_value(t, session_prefill_chunk(&session), model.QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS)
 
 	session.exec_profile = .Performance
-	testing.expect_value(t, session_prefill_chunk(&session), PREFILL_CHUNK)
+	engine.exec.ctx.low_priority = false
+	testing.expect_value(t, session_prefill_chunk(&session), model.QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
 }

@@ -2096,7 +2096,7 @@ test_qwen4_vk_hybrid_batch_defers_staging_promoted_experts :: proc(t: ^testing.T
 	for &value in staging {
 		value = 0xff
 	}
-	batch: Qwen4_Vk_Hybrid_Batch
+	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = QWEN4_VK_HYBRID_BATCH_MAX_TOKENS}
 	batch.offload_staging.mapped = raw_data(staging)
 	if !testing.expect(t, qwen4_batch_routes_init(&batch.routes, 1, cfg.expert_count, cfg.expert_used_count)) {
 		return
