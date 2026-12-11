@@ -44,13 +44,6 @@ struct Params {
 	n_tokens: u32,
 }
 
-struct BindingsVec4 {
-	[[immediate(0)]] pc:          Params,
-	[[storage(0)]]   weights:     [array; _]u32x4,
-	[[storage(1)]]   activations: [array; _]f32x4,
-	[[storage(2)]]   output_data: [array; _]f32,
-}
-
 struct BindingsWords {
 	[[immediate(0)]] pc:          Params,
 	[[storage(0)]]   weights:     [array; _]u32,

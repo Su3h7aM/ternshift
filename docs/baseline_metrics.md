@@ -168,3 +168,35 @@ The run report is saved at `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/b
 
 ## Ternshift agent-context baseline, 2026-12-10
 
+## Bento LFM3 checkpoint, 2026-12-11
+
+Ternshift `c562df41` on the RX 580 used the archived LFM3-1.7B-BR Q4_K_S agent prompts, a warm model page cache and pipeline cache, Performance, greedy sampling, and `-o:speed -microarch:native -no-bounds-check`. The two uninstrumented repetitions at each length generated 256 IDs and timed 255 decode tokens. Both repetitions matched every generated ID at each length.
+
+| Rendered prompt | Context capacity | Prefill tok/s | Decode tok/s | TTFT | Prefill submit max/p99 | Decode submit max/p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| 2,124 | 4,096 | 1,090.60 | 128.44 | 1.948 s | 45.68/45.68 ms | 41.76/41.76 ms |
+| 32,805 | 41,828 | 607.65 | 98.03 | 53.988 s | 46.35/44.04 ms | 42.81/42.81 ms |
+
+Submission timing comes from separate instrumented runs. The manual GPU profile specified 1,340 MHz at 1,080 mV, 2,000 MHz memory, and a 160 W cap. Sampled mean core clock and power were 1,310 MHz and 138.13 W at 2K, and 1,316 MHz and 142.77 W at 32K.
+
+### Landing comparison
+
+The RX 580 landing run compared `810d4826` with `c562df41` using the same model, archived prompts, build flags, and warmed caches. Performance throughput is the mean of two uninstrumented runs per revision. Balanced throughput comes from one instrumented run per revision.
+
+| LFM3 workload | Prefill tok/s, main → head | Decode tok/s, main → head | TTFT, main → head |
+|---|---:|---:|---:|
+| Performance 2K | 1,036.23 → 1,109.02 | 112.87 → 128.48 | 2.050 → 1.916 s |
+| Performance 32K | 231.49 → 612.73 | 31.39 → 98.07 | 141.715 → 53.542 s |
+| Balanced 2K | 636.27 → 432.85 | 107.13 → 117.67 | 3.339 → 4.907 s |
+
+All 256 generated IDs matched across the Performance repeats and revisions at each context. The Balanced streams also matched across revisions. Balanced prefill throughput fell 32.0% as the submission count rose from 204 to 402. The maximum prefill GPU submission fell from 17.31 to 12.83 ms.
+
+| Balanced 2K latency | Main max / p99 | Head max / p99 |
+|---|---:|---:|
+| Prefill GPU submission | 17.31 / 16.78 ms | 12.83 / 12.83 ms |
+| Decode GPU submission | 18.29 / 18.29 ms | 8.52 / 8.52 ms |
+| Maximum fence wait | 18.99 ms | 13.13 ms |
+
+Memory held at 2,000 MHz in all landing samples. The mean of the two runs' sampled core clocks and powers was 1,328 → 1,324 MHz and 138.44 → 139.89 W at 2K, and 1,338 → 1,323 MHz and 125.86 → 145.57 W at 32K.
+
+The instrumented head-only Qwen4-35B-A3B GSQ-RCO IQ3_XXS smoke run used Performance with MTP 3. It processed 1,982 prompt tokens at 51.52 tok/s, timed 63 decode tokens at 20.03 tok/s, and reached first token in 38.471 s. It accepted 6 of 10 drafts. Prefill submission max/p99 was 71.73/23.07 ms, and decode was 7.01/2.49 ms. The first shard was partly resident before this run, so these figures describe the smoke test conditions.
