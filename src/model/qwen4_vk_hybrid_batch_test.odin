@@ -3081,7 +3081,7 @@ test_qwen4_vk_hybrid_batch_qsa_op3_radix_edge_cases :: proc(t: ^testing.T) {
 	}
 	defer vk.vk_destroy(&ctx)
 
-	shader, shader_err := vk.load_shader("qwen4_qsa_batch.spv", ctx = &ctx)
+	shader, shader_err := vk.load_shader("attn_qsa.spv", ctx = &ctx)
 	if shader_err != .None {
 		fmt.printfln("skipping QSA op3 radix edge test: %v", shader_err)
 		return

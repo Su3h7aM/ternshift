@@ -1,12 +1,10 @@
 import std;
 import subgroups;
+import attn_core;
+import rope;
 
-// Batched Qwen4 QSA attention (ops 0..9) for prefill, verify, and decode.
-// Replaces shaders/qwen4_qsa_batch.comp (+ _portable/_subgroup).
-// - Wave32-safe reductions & prefix scans (works on both T4 Wave32 and RX 580 Wave64)
-// - 4x larger op==2 LDS query cache (8192 floats = 32 KiB, 16 tokens/WG) to cut
-//   global pool_keys reads 4x at 8K-32K context (Defect 4)
-// - Pure SSA f32x4 accumulators in op==4/5/6 (zero stack array spilling)
+// QSA prefill, verify and decode. The indexer scores and ranks pools before
+// attention consumes the compact token list. Dense positions read KV in order.
 
 [[layout(.Std430)]]
 struct Params {
@@ -59,48 +57,10 @@ const QSA_OP_MASK: u32 = 0x1fffffff;
 const QSA_KV_F16_BIT: u32 = 0x80000000;
 const QSA_INTERLEAVED_BIT: u32 = 0x40000000;
 const QSA_INDEX_F16_BIT: u32 = 0x20000000;
-const QSA_DECODE_SPLIT_SIZE: u32 = 128;
+const QSA_DECODE_SPLIT_SIZE: u32 = 32;
 const QSA_RANK_TILE: u32 = 256;
 const QSA_OP2_QUERY_FLOATS: u32 = 2048;
 const ATOMIC_NONE: u32 = 0;
-
-const ROPE_FREQ: [array; 32]f32 = [array; 32]f32 {
-	1.0, 0.604296386, 0.365174115, 0.220673412,
-	0.133352146, 0.0805842206, 0.0486967526, 0.0294272713,
-	0.0177827943, 0.0107460786, 0.00649381615, 0.0039241896,
-	0.00237137382, 0.00143301254, 0.000865964335, 0.000523299095,
-	0.000316227757, 0.0001910953, 0.0001154782, 0.0000697830619,
-	0.0000421696495, 0.0000254829683, 0.000015399266, 0.0000093057206,
-	0.00000562341347, 0.00000339820826, 0.00000205352512, 0.00000124093776,
-	0.000000749894184, 0.00000045315835, 0.000000273841977, 0.000000165481708,
-};
-
-fn rotate_row(
-	row: &workgroup [array; 256]f32,
-	lane: u32,
-	position: u32,
-	n_rot: u32,
-	freq_base: f32,
-) {
-	let half_rot = n_rot >> 1;
-	for let pair: u32 = lane; pair < half_rot; pair += 64 {
-		let freq = (freq_base == 10000000.0 && n_rot == 64)
-			? ROPE_FREQ[pair]
-			: std::pow(freq_base, -2.0 * (pair as f32) / (n_rot as f32));
-		let theta = (position as f32) * freq;
-		let turns = std::round(theta * 0.15915494309189535);
-		let rem_hi = std::fma(-turns, 6.25, theta);
-		let rem_mid = std::fma(-turns, 0.033203125, rem_hi);
-		let reduced = std::fma(turns, 0.000017817820413523, rem_mid);
-		let c = std::cos(reduced);
-		let s = std::sin(reduced);
-		let x0 = row[pair];
-		let x1 = row[half_rot + pair];
-		row[pair] = x0 * c - x1 * s;
-		row[half_rot + pair] = x0 * s + x1 * c;
-	}
-	subgroups::wg_barrier();
-}
 
 fn decode_partial_base(token: u32, head: u32, split: u32, max_splits: u32, n_head: u32, head_dim: u32) -> u32 {
 	return ((token * max_splits + split) * n_head + head) * (head_dim + 2);
@@ -156,7 +116,7 @@ fn pool_score_cutoff(
 	score_base: u32,
 	pool_count: u32,
 	select_count: u32,
-) -> u32 {
+) -> u32 with (simd: std::SimdGroup) {
 	workgroup if select_count == 0 {
 		return 0xffffffff;
 	}
@@ -176,29 +136,45 @@ fn pool_score_cutoff(
 			}
 		}
 		subgroups::wg_barrier();
-		thread if lane == 0 {
-			let cum: u32 = 0;
-			let chosen: u32 = 0;
-			let found: u32 = 0;
-			for let step: u32 = 0; step < 256; step += 1 {
-				let b = 255 - step;
-				if found == 0 {
+		const if subgroups::SubgroupSpec.Mode == .Native {
+			let bin = 255 - lane * 4;
+			let a = rank_tile[bin];
+			let b = rank_tile[bin - 1];
+			let c = rank_tile[bin - 2];
+			let d = rank_tile[bin - 3];
+			let prior = std::simdgroup_add(a + b + c + d, .Exclusive);
+			let selected_lane = std::simdgroup_min(
+				prior < remaining && remaining <= prior + a + b + c + d ? lane : 64,
+				.Reduce,
+			);
+			let delta = remaining - prior;
+			let offset: u32 = delta <= a ? 0 : (delta <= a + b ? 1 : (delta <= a + b + c ? 2 : 3));
+			let skipped = prior + (offset == 0 ? 0 : (offset == 1 ? a : (offset == 2 ? a + b : a + b + c)));
+			let chosen = std::simdgroup_shuffle(bin - offset, selected_lane);
+			remaining -= std::simdgroup_shuffle(skipped, selected_lane);
+			cutoff |= chosen << shift;
+		} else {
+			thread if lane == 0 {
+				let cum: u32 = 0;
+				let chosen: u32 = 0;
+				for let step: u32 = 0; step < 256; step += 1 {
+					let b = 255 - step;
 					let c = rank_tile[b];
 					if cum + c >= remaining {
 						chosen = b;
 						remaining -= cum;
-						found = 1;
-					} else {
-						cum += c;
+						break;
 					}
+					cum += c;
 				}
+				group_counts[0] = u32x2 { chosen, remaining };
 			}
-			group_counts[0] = u32x2 { chosen, remaining };
+			subgroups::wg_barrier();
+			let chosen = group_counts[0].x;
+			remaining = group_counts[0].y;
+			cutoff |= chosen << shift;
 		}
 		subgroups::wg_barrier();
-		let chosen = group_counts[0].x;
-		remaining = group_counts[0].y;
-		cutoff = cutoff | (chosen << shift);
 		prefix_mask = prefix_mask | (0xff << shift);
 	}
 	return cutoff;
@@ -419,19 +395,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let tok_base = token * (is_q ? q_count : kv_dim);
 		let base = tok_base + head * dim;
 		let q_row = interleaved ? (token * 2 * q_count + head * 2 * dim) : base;
-		let sq: f32 = 0.0;
-		for let d: u32 = lane; d < dim; d += 64 {
-			let v = is_q ? cs.query_data[q_row + d] : cs.key_data[base + d];
-			sq = std::fma(v, v, sq);
+		workgroup if is_q {
+			attn_core::normalize_qk(&cs.query_data, &cs.query_norm, &row_values, &red, q_row, dim, lane, cs.pc.eps);
+		} else {
+			attn_core::normalize_qk(&cs.key_data, &cs.key_norm, &row_values, &red, base, dim, lane, cs.pc.eps);
 		}
-		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (dim as f32) + cs.pc.eps);
-		for let d: u32 = lane; d < dim; d += 64 {
-			let v = is_q ? cs.query_data[q_row + d] : cs.key_data[base + d];
-			let w = is_q ? cs.query_norm[d] : cs.key_norm[d];
-			row_values[d] = v * inv_rms * w;
-		}
-		subgroups::wg_barrier();
-		rotate_row(&row_values, lane, pos, cs.pc.n_rot, cs.pc.freq_base);
+		rope::rotate_reduced_row(&row_values, lane, pos, cs.pc.n_rot, cs.pc.freq_base);
 		workgroup if is_q {
 			for let d: u32 = lane; d < dim; d += 64 {
 				cs.query_data[q_row + d] = row_values[d];
@@ -439,20 +408,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			return;
 		}
 		let cache_base = pos * kv_dim + head * dim;
-		if kv_f16 {
-			let pair_base = cache_base >> 1;
-			let pair_count = dim >> 1;
-			for let p: u32 = lane; p < pair_count; p += 64 {
-				let d = p << 1;
-				cs.k_cache[pair_base + p] = std::pack_half2x16(f32x2 { row_values[d], row_values[d + 1] });
-				cs.v_cache[pair_base + p] = std::pack_half2x16(f32x2 { cs.value_data[base + d], cs.value_data[base + d + 1] });
-			}
-		} else {
-			for let d: u32 = lane; d < dim; d += 64 {
-				cs.k_cache[cache_base + d] = std::float_bits_to_uint(row_values[d]);
-				cs.v_cache[cache_base + d] = std::float_bits_to_uint(cs.value_data[base + d]);
-			}
-		}
+		attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row_values, &cs.value_data, cache_base, base, dim, lane, kv_f16);
 		return;
 	}
 
@@ -471,7 +427,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
 			}
 			subgroups::wg_barrier();
-			rotate_row(&row_values, lane, pos, cs.pc.n_rot, cs.pc.freq_base);
+			rope::rotate_reduced_row(&row_values, lane, pos, cs.pc.n_rot, cs.pc.freq_base);
 			for let d: u32 = lane; d < idx_dim; d += 64 {
 				cs.index_query[base + d] = row_values[d];
 			}
@@ -503,7 +459,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
 		}
 		subgroups::wg_barrier();
-		rotate_row(&row_values, lane, pool * cs.pc.kpool, cs.pc.n_rot, cs.pc.freq_base);
+		rope::rotate_reduced_row(&row_values, lane, pool * cs.pc.kpool, cs.pc.n_rot, cs.pc.freq_base);
 		let out_base = pool * idx_dim;
 		if index_f16 != 0 {
 			for let p: u32 = lane; p < (idx_dim >> 1); p += 64 {
@@ -698,156 +654,126 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 
-	workgroup if op == 10 || op == 11 {
-		// GQA-4 shared-K/V attention: 1 workgroup serves 4 Q heads sharing one KV head,
-		// cutting K/V VRAM traffic and subgroup reductions by 4x (op 10 = full, op 11 = split).
-		let head_base = wg.id.x * 4;
-		workgroup if head_base + 3 >= cs.pc.n_head || visible == 0 || !kv_f16 {
+	workgroup if op >= 10 && op <= 13 {
+		let split = (op & 1) != 0;
+		let groups: u32 = op >= 12 ? 2 : 1;
+		let head_base = wg.id.x * (4 * groups);
+		workgroup if head_base + 4 * groups > cs.pc.n_head || visible == 0 || !kv_f16 {
 			return;
 		}
-		let max_splits = (std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool) + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_splits = (std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool - 1) + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
 		let kv_head = (head_base * cs.pc.n_head_kv) / cs.pc.n_head;
-		let cache_head_base = kv_head * cs.pc.head_dim;
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
 		let sparse = visible > cs.pc.top_k;
 		let attention_count = sparse ? cs.token_list[list_base] : visible;
-		let first: u32 = op == 11 ? (wg.id.z * QSA_DECODE_SPLIT_SIZE) : 0;
-		let end: u32 = op == 11 ? std::min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
-		workgroup if op == 11 && first >= end {
+		let first = split ? wg.id.z * QSA_DECODE_SPLIT_SIZE : 0;
+		let end = split ? std::min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
+		workgroup if first >= end {
 			return;
 		}
-
-		let pair0 = lane;
-		let pair1 = lane + 64;
-		let d0 = pair0 << 1;
-		let d1 = pair1 << 1;
-		let q_step = interleaved ? (2 * cs.pc.head_dim) : cs.pc.head_dim;
-		let qr0 = interleaved ? (token * 2 * q_count + head_base * 2 * cs.pc.head_dim) : (token * q_count + head_base * cs.pc.head_dim);
-		let qr1 = qr0 + q_step;
-		let qr2 = qr1 + q_step;
-		let qr3 = qr2 + q_step;
-
-		let q0_lo = f32x2 { cs.query_data[qr0 + d0], cs.query_data[qr0 + d0 + 1] };
-		let q0_hi = f32x2 { cs.query_data[qr0 + d1], cs.query_data[qr0 + d1 + 1] };
-		let q1_lo = f32x2 { cs.query_data[qr1 + d0], cs.query_data[qr1 + d0 + 1] };
-		let q1_hi = f32x2 { cs.query_data[qr1 + d1], cs.query_data[qr1 + d1 + 1] };
-		let q2_lo = f32x2 { cs.query_data[qr2 + d0], cs.query_data[qr2 + d0 + 1] };
-		let q2_hi = f32x2 { cs.query_data[qr2 + d1], cs.query_data[qr2 + d1 + 1] };
-		let q3_lo = f32x2 { cs.query_data[qr3 + d0], cs.query_data[qr3 + d0 + 1] };
-		let q3_hi = f32x2 { cs.query_data[qr3 + d1], cs.query_data[qr3 + d1 + 1] };
-
-		let acc0_lo = f32x2 { 0.0, 0.0 };
-		let acc0_hi = f32x2 { 0.0, 0.0 };
-		let acc1_lo = f32x2 { 0.0, 0.0 };
-		let acc1_hi = f32x2 { 0.0, 0.0 };
-		let acc2_lo = f32x2 { 0.0, 0.0 };
-		let acc2_hi = f32x2 { 0.0, 0.0 };
-		let acc3_lo = f32x2 { 0.0, 0.0 };
-		let acc3_hi = f32x2 { 0.0, 0.0 };
-		let neg_inf = -std::uint_bits_to_float(0x7f800000);
-		let rmax = f32x4 { neg_inf, neg_inf, neg_inf, neg_inf };
-		let rsum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-
-		let kv_pair_stride = kv_dim >> 1;
-		let head_pair_base = cache_head_base >> 1;
-		let scale = cs.pc.scale;
-
-		workgroup for let item: u32 = first; item < end; item += 1 {
-			let t = sparse ? cs.token_list[list_base + 1 + item] : item;
-			let pbase = t * kv_pair_stride + head_pair_base;
-			let k0 = std::unpack_half2x16(cs.k_cache[pbase + pair0]);
-			let k1 = std::unpack_half2x16(cs.k_cache[pbase + pair1]);
-
-			let p0 = std::fma(q0_lo.x, k0.x, std::fma(q0_lo.y, k0.y, std::fma(q0_hi.x, k1.x, q0_hi.y * k1.y)));
-			let p1 = std::fma(q1_lo.x, k0.x, std::fma(q1_lo.y, k0.y, std::fma(q1_hi.x, k1.x, q1_hi.y * k1.y)));
-			let p2 = std::fma(q2_lo.x, k0.x, std::fma(q2_lo.y, k0.y, std::fma(q2_hi.x, k1.x, q2_hi.y * k1.y)));
-			let p3 = std::fma(q3_lo.x, k0.x, std::fma(q3_lo.y, k0.y, std::fma(q3_hi.x, k1.x, q3_hi.y * k1.y)));
-			let scores = subgroups::reduce_vec4_subrow(f32x4 { p0, p1, p2, p3 }, lane, 64, &red4) * scale;
-
-			let v0 = std::unpack_half2x16(cs.v_cache[pbase + pair0]);
-			let v1 = std::unpack_half2x16(cs.v_cache[pbase + pair1]);
-
-			let nm0 = std::max(rmax.x, scores.x);
-			let c0 = std::exp(rmax.x - nm0);
-			let w0 = std::exp(scores.x - nm0);
-			rsum.x = std::fma(rsum.x, c0, w0);
-			acc0_lo = std::fma(f32x2 { w0, w0 }, v0, acc0_lo * c0);
-			acc0_hi = std::fma(f32x2 { w0, w0 }, v1, acc0_hi * c0);
-			rmax.x = nm0;
-
-			let nm1 = std::max(rmax.y, scores.y);
-			let c1 = std::exp(rmax.y - nm1);
-			let w1 = std::exp(scores.y - nm1);
-			rsum.y = std::fma(rsum.y, c1, w1);
-			acc1_lo = std::fma(f32x2 { w1, w1 }, v0, acc1_lo * c1);
-			acc1_hi = std::fma(f32x2 { w1, w1 }, v1, acc1_hi * c1);
-			rmax.y = nm1;
-
-			let nm2 = std::max(rmax.z, scores.z);
-			let c2 = std::exp(rmax.z - nm2);
-			let w2 = std::exp(scores.z - nm2);
-			rsum.z = std::fma(rsum.z, c2, w2);
-			acc2_lo = std::fma(f32x2 { w2, w2 }, v0, acc2_lo * c2);
-			acc2_hi = std::fma(f32x2 { w2, w2 }, v1, acc2_hi * c2);
-			rmax.z = nm2;
-
-			let nm3 = std::max(rmax.w, scores.w);
-			let c3 = std::exp(rmax.w - nm3);
-			let w3 = std::exp(scores.w - nm3);
-			rsum.w = std::fma(rsum.w, c3, w3);
-			acc3_lo = std::fma(f32x2 { w3, w3 }, v0, acc3_lo * c3);
-			acc3_hi = std::fma(f32x2 { w3, w3 }, v1, acc3_hi * c3);
-			rmax.w = nm3;
+		let q_stride = interleaved ? 2 * cs.pc.head_dim : cs.pc.head_dim;
+		let q_base = (token * cs.pc.n_head + head_base) * q_stride;
+		let kv_base = (kv_head * cs.pc.head_dim) >> 1;
+		let partials: [array; 2]attn_core::GroupedPartial;
+		workgroup if groups == 2 {
+			partials = attn_core::grouped_partition(
+				2, 2, 64, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
+				lane, q_base, q_stride, kv_base, kv_dim >> 1, sparse, list_base + 1, first, end, cs.pc.scale,
+			);
+		} else {
+			partials = attn_core::grouped_partition(
+				1, 2, 64, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
+				lane, q_base, q_stride, kv_base, kv_dim >> 1, sparse, list_base + 1, first, end, cs.pc.scale,
+			);
 		}
-
-		workgroup if op == 11 {
-			let b0 = decode_partial_base(token, head_base + 0, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
-			let b1 = decode_partial_base(token, head_base + 1, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
-			let b2 = decode_partial_base(token, head_base + 2, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
-			let b3 = decode_partial_base(token, head_base + 3, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
-			cs.qsa_scratch[b0 + d0] = std::float_bits_to_uint(acc0_lo.x);
-			cs.qsa_scratch[b0 + d0 + 1] = std::float_bits_to_uint(acc0_lo.y);
-			cs.qsa_scratch[b0 + d1] = std::float_bits_to_uint(acc0_hi.x);
-			cs.qsa_scratch[b0 + d1 + 1] = std::float_bits_to_uint(acc0_hi.y);
-			cs.qsa_scratch[b1 + d0] = std::float_bits_to_uint(acc1_lo.x);
-			cs.qsa_scratch[b1 + d0 + 1] = std::float_bits_to_uint(acc1_lo.y);
-			cs.qsa_scratch[b1 + d1] = std::float_bits_to_uint(acc1_hi.x);
-			cs.qsa_scratch[b1 + d1 + 1] = std::float_bits_to_uint(acc1_hi.y);
-			cs.qsa_scratch[b2 + d0] = std::float_bits_to_uint(acc2_lo.x);
-			cs.qsa_scratch[b2 + d0 + 1] = std::float_bits_to_uint(acc2_lo.y);
-			cs.qsa_scratch[b2 + d1] = std::float_bits_to_uint(acc2_hi.x);
-			cs.qsa_scratch[b2 + d1 + 1] = std::float_bits_to_uint(acc2_hi.y);
-			cs.qsa_scratch[b3 + d0] = std::float_bits_to_uint(acc3_lo.x);
-			cs.qsa_scratch[b3 + d0 + 1] = std::float_bits_to_uint(acc3_lo.y);
-			cs.qsa_scratch[b3 + d1] = std::float_bits_to_uint(acc3_hi.x);
-			cs.qsa_scratch[b3 + d1 + 1] = std::float_bits_to_uint(acc3_hi.y);
-			thread if pair0 == 0 {
-				cs.qsa_scratch[b0 + cs.pc.head_dim] = std::float_bits_to_uint(rmax.x);
-				cs.qsa_scratch[b0 + cs.pc.head_dim + 1] = std::float_bits_to_uint(rsum.x);
-				cs.qsa_scratch[b1 + cs.pc.head_dim] = std::float_bits_to_uint(rmax.y);
-				cs.qsa_scratch[b1 + cs.pc.head_dim + 1] = std::float_bits_to_uint(rsum.y);
-				cs.qsa_scratch[b2 + cs.pc.head_dim] = std::float_bits_to_uint(rmax.z);
-				cs.qsa_scratch[b2 + cs.pc.head_dim + 1] = std::float_bits_to_uint(rsum.z);
-				cs.qsa_scratch[b3 + cs.pc.head_dim] = std::float_bits_to_uint(rmax.w);
-				cs.qsa_scratch[b3 + cs.pc.head_dim + 1] = std::float_bits_to_uint(rsum.w);
+		let dim = lane * 2;
+		const for let group: u32 = 0; group < 2; group += 1 {
+			workgroup if group < groups {
+				let partial = partials[group];
+				const for let head: u32 = 0; head < 4; head += 1 {
+					let slot = head_base + group * 4 + head;
+					workgroup if split {
+						let base = decode_partial_base(token, slot, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
+						cs.qsa_scratch[base + dim] = std::float_bits_to_uint(partial.lo[head]);
+						cs.qsa_scratch[base + dim + 1] = std::float_bits_to_uint(partial.hi[head]);
+						cs.qsa_scratch[base + dim + 128] = std::float_bits_to_uint(partial.lo_next[head]);
+						cs.qsa_scratch[base + dim + 129] = std::float_bits_to_uint(partial.hi_next[head]);
+						thread if lane == 0 {
+							cs.qsa_scratch[base + cs.pc.head_dim] = std::float_bits_to_uint(partial.peak[head]);
+							cs.qsa_scratch[base + cs.pc.head_dim + 1] = std::float_bits_to_uint(partial.mass[head]);
+						}
+					} else {
+						let q_slot = token * cs.pc.n_head + slot;
+						let out = q_slot * cs.pc.head_dim;
+						let gate = interleaved ? q_slot * q_stride + cs.pc.head_dim : out;
+						let inv_mass = 1.0 / partial.mass[head];
+						let gv0 = interleaved ? cs.query_data[gate + dim] : cs.gate_or_index_projection[gate + dim];
+						let gv1 = interleaved ? cs.query_data[gate + dim + 1] : cs.gate_or_index_projection[gate + dim + 1];
+						let gv2 = interleaved ? cs.query_data[gate + dim + 128] : cs.gate_or_index_projection[gate + dim + 128];
+						let gv3 = interleaved ? cs.query_data[gate + dim + 129] : cs.gate_or_index_projection[gate + dim + 129];
+						cs.attention_output[out + dim] = partial.lo[head] * inv_mass / (1.0 + std::exp(-gv0));
+						cs.attention_output[out + dim + 1] = partial.hi[head] * inv_mass / (1.0 + std::exp(-gv1));
+						cs.attention_output[out + dim + 128] = partial.lo_next[head] * inv_mass / (1.0 + std::exp(-gv2));
+						cs.attention_output[out + dim + 129] = partial.hi_next[head] * inv_mass / (1.0 + std::exp(-gv3));
+					}
+				}
 			}
-			return;
 		}
+		return;
+	}
 
-		for let h: u32 = 0; h < 4; h += 1 {
-			let qb = token * q_count + (head_base + h) * cs.pc.head_dim;
-			let gb = interleaved ? (qr0 + h * q_step + cs.pc.head_dim) : qb;
-			let al = h == 0 ? acc0_lo : (h == 1 ? acc1_lo : (h == 2 ? acc2_lo : acc3_lo));
-			let ah = h == 0 ? acc0_hi : (h == 1 ? acc1_hi : (h == 2 ? acc2_hi : acc3_hi));
-			let inv_s = 1.0 / (h == 0 ? rsum.x : (h == 1 ? rsum.y : (h == 2 ? rsum.z : rsum.w)));
-			let gv0 = interleaved ? cs.query_data[gb + d0] : cs.gate_or_index_projection[gb + d0];
-			let gv1 = interleaved ? cs.query_data[gb + d0 + 1] : cs.gate_or_index_projection[gb + d0 + 1];
-			let gv2 = interleaved ? cs.query_data[gb + d1] : cs.gate_or_index_projection[gb + d1];
-			let gv3 = interleaved ? cs.query_data[gb + d1 + 1] : cs.gate_or_index_projection[gb + d1 + 1];
-			cs.attention_output[qb + d0] = al.x * inv_s / (1.0 + std::exp(-gv0));
-			cs.attention_output[qb + d0 + 1] = al.y * inv_s / (1.0 + std::exp(-gv1));
-			cs.attention_output[qb + d1] = ah.x * inv_s / (1.0 + std::exp(-gv2));
-			cs.attention_output[qb + d1 + 1] = ah.y * inv_s / (1.0 + std::exp(-gv3));
+	workgroup if op == 14 {
+		let stats: workgroup [array; 64]f32x2;
+		let outputs: workgroup [array; 64]f32x4;
+		let head = wg.id.x;
+		let part = lane >> 4;
+		let col = lane & 15;
+		let dim = wg.id.z * 64 + col * 4;
+		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
+		let count = visible > cs.pc.top_k ? cs.token_list[list_base] : visible;
+		let splits = (count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool - 1);
+		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let peak = std::uint_bits_to_float(0xff800000);
+		let mass = 0.0;
+		let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		for let split = part; split < splits; split += 4 {
+			let base = decode_partial_base(token, head, split, max_splits, cs.pc.n_head, cs.pc.head_dim);
+			let split_peak = std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim]);
+			let split_mass = std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim + 1]);
+			let value = f32x4 {
+				std::uint_bits_to_float(cs.qsa_scratch[base + dim]),
+				std::uint_bits_to_float(cs.qsa_scratch[base + dim + 1]),
+				std::uint_bits_to_float(cs.qsa_scratch[base + dim + 2]),
+				std::uint_bits_to_float(cs.qsa_scratch[base + dim + 3]),
+			};
+			let weights = attn_core::softmax_weights(peak, split_peak);
+			mass = attn_core::merge_mass(mass, split_mass, weights);
+			acc = attn_core::merge_value4(acc, value, weights);
+			peak = weights.peak;
+		}
+		stats[lane] = f32x2 { peak, mass };
+		outputs[lane] = acc;
+		subgroups::wg_barrier();
+		thread if part == 0 {
+			const for let other: u32 = 1; other < 4; other += 1 {
+				peak = std::max(peak, stats[col + other * 16].x);
+			}
+			mass = 0.0;
+			acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			const for let other: u32 = 0; other < 4; other += 1 {
+				let index = col + other * 16;
+				let weight = stats[index].y > 0.0 ? attn_core::merge_weight(stats[index].x, peak) : 0.0;
+				mass = std::fma(stats[index].y, weight, mass);
+				acc = std::fma(outputs[index], f32x4 { weight, weight, weight, weight }, acc);
+			}
+			let inv_mass = 1.0 / mass;
+			let base = (token * cs.pc.n_head + head) * cs.pc.head_dim;
+			let gate = interleaved ? base * 2 + cs.pc.head_dim : base;
+			const for let slot: u32 = 0; slot < 4; slot += 1 {
+				let gv = interleaved ? cs.query_data[gate + dim + slot] : cs.gate_or_index_projection[gate + dim + slot];
+				cs.attention_output[base + dim + slot] = acc[slot] * inv_mass / (1.0 + std::exp(-gv));
+			}
 		}
 		return;
 	}
@@ -857,7 +783,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		workgroup if head >= cs.pc.n_head || visible == 0 || (op != 4 && !kv_f16) {
 			return;
 		}
-		let max_splits = (std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool) + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_splits = (std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool - 1) + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
 		let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
 		let cache_head_base = kv_head * cs.pc.head_dim;
 		let query_base = token * q_count + head * cs.pc.head_dim;
@@ -882,15 +808,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				for let sp: u32 = 0; sp < splits; sp += 1 {
 					let base = decode_partial_base(token, head, sp, max_splits, cs.pc.n_head, cs.pc.head_dim);
 					let sp_max = std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim]);
-					let next_max = std::max(rmax, sp_max);
-					let corr = std::exp(rmax - next_max);
-					let w = std::exp(sp_max - next_max);
-					rsum = std::fma(w, std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim + 1]), rsum * corr);
+					let weights = attn_core::softmax_weights(rmax, sp_max);
+					rsum = attn_core::merge_mass(rsum, std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim + 1]), weights);
 					let p0 = f32x2 { std::uint_bits_to_float(cs.qsa_scratch[base + d0]), std::uint_bits_to_float(cs.qsa_scratch[base + d0 + 1]) };
 					let p1 = f32x2 { std::uint_bits_to_float(cs.qsa_scratch[base + d1]), std::uint_bits_to_float(cs.qsa_scratch[base + d1 + 1]) };
-					acc0 = std::fma(f32x2 { w, w }, p0, acc0 * corr);
-					acc1 = std::fma(f32x2 { w, w }, p1, acc1 * corr);
-					rmax = next_max;
+					acc0 = attn_core::merge_value(acc0, p0, weights);
+					acc1 = attn_core::merge_value(acc1, p1, weights);
+					rmax = weights.peak;
 				}
 			} else {
 				let first: u32 = op == 5 ? (wg.id.z * QSA_DECODE_SPLIT_SIZE) : 0;
@@ -905,19 +829,19 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				workgroup for let item: u32 = first; item < end; item += 1 {
 					let t = sparse ? cs.token_list[list_base + 1 + item] : item;
 					let pbase = t * kv_pair_stride + head_pair_base;
-					let k0 = std::unpack_half2x16(cs.k_cache[pbase + pair0]);
-					let k1 = std::unpack_half2x16(cs.k_cache[pbase + pair1]);
+					let k0 = attn_core::load_kv_pair(&cs.k_cache, pbase + pair0);
+					let k1 = attn_core::load_kv_pair(&cs.k_cache, pbase + pair1);
 					let partial = std::fma(q0.x, k0.x, std::fma(q0.y, k0.y, std::fma(q1.x, k1.x, q1.y * k1.y)));
 					let score = subgroups::reduce_sum_64(partial, lane, &red) * cs.pc.scale;
-					let next_max = std::max(rmax, score);
-					let corr = std::exp(rmax - next_max);
-					let w = std::exp(score - next_max);
+					let weights = attn_core::softmax_weights(rmax, score);
+					let corr = weights.correction;
+					let w = weights.weight;
 					rsum = std::fma(rsum, corr, w);
-					let v0 = std::unpack_half2x16(cs.v_cache[pbase + pair0]);
-					let v1 = std::unpack_half2x16(cs.v_cache[pbase + pair1]);
+					let v0 = attn_core::load_kv_pair(&cs.v_cache, pbase + pair0);
+					let v1 = attn_core::load_kv_pair(&cs.v_cache, pbase + pair1);
 					acc0 = std::fma(f32x2 { w, w }, v0, acc0 * corr);
 					acc1 = std::fma(f32x2 { w, w }, v1, acc1 * corr);
-					rmax = next_max;
+					rmax = weights.peak;
 				}
 				workgroup if op == 5 {
 					let base = decode_partial_base(token, head, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
@@ -968,9 +892,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				std::uint_bits_to_float(cs.k_cache[cb + lane + 192]),
 			};
 			let score = subgroups::reduce_sum_64(std::dot(qv, kv), lane, &red) * cs.pc.scale;
-			let next_max = std::max(rmax, score);
-			let corr = std::exp(rmax - next_max);
-			let w = std::exp(score - next_max);
+			let weights = attn_core::softmax_weights(rmax, score);
+			let corr = weights.correction;
+			let w = weights.weight;
 			rsum = std::fma(rsum, corr, w);
 			let vv = f32x4 {
 				std::uint_bits_to_float(cs.v_cache[cb + lane + 0]),
@@ -979,7 +903,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				std::uint_bits_to_float(cs.v_cache[cb + lane + 192]),
 			};
 			acc = std::fma(f32x4 { w, w, w, w }, vv, acc * corr);
-			rmax = next_max;
+			rmax = weights.peak;
 		}
 		let inv_sum = 1.0 / rsum;
 		let o0 = query_base + lane + 0;
@@ -998,5 +922,246 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		cs.attention_output[o1] = acc.y * inv_sum / (1.0 + std::exp(-gv1));
 		cs.attention_output[o2] = acc.z * inv_sum / (1.0 + std::exp(-gv2));
 		cs.attention_output[o3] = acc.w * inv_sum / (1.0 + std::exp(-gv3));
+	}
+}
+
+// Qwen4 QSA single-token attention (ops 0..4).
+// Replaces shaders/qwen4_qsa_attn.comp (+ _portable/_subgroup).
+
+struct MaskBindings {
+	[[immediate(0)]] pc:               Params,
+	[[storage(0)]]   query_data:       [array; _]f32,
+	[[storage(1)]]   key_data:         [array; _]f32,
+	[[storage(2)]]   value_data:       [array; _]f32,
+	[[storage(3)]]   query_norm:       [array; _]f32,
+	[[storage(4)]]   key_norm:         [array; _]f32,
+	[[storage(5)]]   k_cache:          [array; _]f32,
+	[[storage(6)]]   v_cache:          [array; _]f32,
+	[[storage(7)]]   index_query:      [array; _]f32,
+	[[storage(8)]]   index_keys:       [array; _]f32,
+	[[storage(9)]]   index_query_norm: [array; _]f32,
+	[[storage(10)]]  index_key_norm:   [array; _]f32,
+	[[storage(11)]]  pool_keys:        [array; _]f32,
+	[[storage(12)]]  pool_scores:      [array; _]f32,
+	[[storage(13)]]  token_mask:       [array; _]u32,
+	[[storage(14)]]  attention_output: [array; _]f32,
+	[[storage(15)]]  attention_gate:   [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let row_values: workgroup [array; 256]f32;
+	let red: workgroup [array; 64]f32;
+
+	let lane = wg.thread.id.x;
+	let kv_dim = cs.pc.n_head_kv * cs.pc.head_dim;
+	let pool_count = cs.pc.seq_len / cs.pc.kpool;
+
+	workgroup if cs.pc.operation == 0 {
+		let slot = wg.id.x;
+		let is_q = slot < cs.pc.n_head;
+		let head = is_q ? slot : (slot - cs.pc.n_head);
+		workgroup if slot >= cs.pc.n_head + cs.pc.n_head_kv || cs.pc.pos_offset >= cs.pc.max_seq {
+			return;
+		}
+		let dim = cs.pc.head_dim;
+		let base = head * dim;
+		let sq: f32 = 0.0;
+		for let d: u32 = lane; d < dim; d += 64 {
+			let v = is_q ? cs.query_data[base + d] : cs.key_data[base + d];
+			sq = std::fma(v, v, sq);
+		}
+		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (dim as f32) + cs.pc.eps);
+		for let d: u32 = lane; d < dim; d += 64 {
+			let v = is_q ? cs.query_data[base + d] : cs.key_data[base + d];
+			let w = is_q ? cs.query_norm[d] : cs.key_norm[d];
+			row_values[d] = v * inv_rms * w;
+		}
+		subgroups::wg_barrier();
+		rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset, cs.pc.n_rot, cs.pc.freq_base);
+		workgroup if is_q {
+			for let d: u32 = lane; d < dim; d += 64 {
+				cs.query_data[base + d] = row_values[d];
+			}
+			return;
+		}
+		let cache_base = cs.pc.pos_offset * kv_dim + head * dim;
+		for let d: u32 = lane; d < dim; d += 64 {
+			cs.k_cache[cache_base + d] = row_values[d];
+			cs.v_cache[cache_base + d] = cs.value_data[base + d];
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 1 {
+		let work = wg.id.x;
+		let idx_dim = cs.pc.idx_dim;
+		workgroup if work < cs.pc.idx_heads {
+			let base = work * idx_dim;
+			let sq: f32 = 0.0;
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				let v = cs.index_query[base + d];
+				sq = std::fma(v, v, sq);
+			}
+			let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
+			}
+			subgroups::wg_barrier();
+			rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset, cs.pc.n_rot, cs.pc.freq_base);
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				cs.index_query[base + d] = row_values[d];
+			}
+			return;
+		}
+		let pool = work - cs.pc.idx_heads;
+		workgroup if pool >= pool_count {
+			return;
+		}
+		let raw_base = pool * cs.pc.kpool * idx_dim;
+		let sq: f32 = 0.0;
+		for let d: u32 = lane; d < idx_dim; d += 64 {
+			let mean: f32 = 0.0;
+			for let m: u32 = 0; m < cs.pc.kpool; m += 1 {
+				mean += cs.index_keys[raw_base + m * idx_dim + d];
+			}
+			mean = mean / (cs.pc.kpool as f32);
+			row_values[d] = mean;
+			sq = std::fma(mean, mean, sq);
+		}
+		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+		for let d: u32 = lane; d < idx_dim; d += 64 {
+			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
+		}
+		subgroups::wg_barrier();
+		rope::rotate_reduced_row(&row_values, lane, pool * cs.pc.kpool, cs.pc.n_rot, cs.pc.freq_base);
+		let out_base = pool * idx_dim;
+		for let d: u32 = lane; d < idx_dim; d += 64 {
+			cs.pool_keys[out_base + d] = row_values[d];
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 2 {
+		let pool = wg.id.x;
+		workgroup if pool >= pool_count {
+			return;
+		}
+		let idx_dim = cs.pc.idx_dim;
+		let inv_sqrt_dim = std::inverse_sqrt(idx_dim as f32);
+		let score: f32 = 0.0;
+		let key_base = pool * idx_dim;
+		workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
+			let q_base = head * idx_dim;
+			let partial: f32 = 0.0;
+			for let d: u32 = lane; d < idx_dim; d += 64 {
+				partial = std::fma(cs.index_query[q_base + d], cs.pool_keys[key_base + d], partial);
+			}
+			score += std::max(subgroups::reduce_sum_64(partial, lane, &red) * inv_sqrt_dim, 0.0);
+		}
+		thread if lane == 0 {
+			cs.pool_scores[pool] = score;
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 3 {
+		thread if wg.id.x == 0 && lane == 0 {
+			if cs.pc.seq_len <= cs.pc.top_k {
+				for let tok: u32 = 0; tok < cs.pc.seq_len; tok += 1 {
+					cs.token_mask[tok] = 1;
+				}
+			} else {
+				for let tok: u32 = 0; tok < cs.pc.seq_len; tok += 1 {
+					cs.token_mask[tok] = 0;
+				}
+				for let p: u32 = 0; p < pool_count; p += 1 {
+					cs.token_mask[cs.pc.seq_len + p] = 0;
+				}
+				let select_count = std::min(std::min(pool_count, cs.pc.pool_top_k), cs.pc.top_k / cs.pc.kpool);
+				let neg_inf = -std::uint_bits_to_float(0x7f800000);
+				for let sel: u32 = 0; sel < select_count; sel += 1 {
+					let best_pool = pool_count;
+					let best_score = neg_inf;
+					for let p: u32 = 0; p < pool_count; p += 1 {
+						if cs.token_mask[cs.pc.seq_len + p] == 0 && cs.pool_scores[p] > best_score {
+							best_score = cs.pool_scores[p];
+							best_pool = p;
+						}
+					}
+					if best_pool < pool_count {
+						cs.token_mask[cs.pc.seq_len + best_pool] = 1;
+						let first = best_pool * cs.pc.kpool;
+						for let m: u32 = 0; m < cs.pc.kpool; m += 1 {
+							let tok = first + m;
+							if tok < cs.pc.seq_len {
+								cs.token_mask[tok] = 1;
+							}
+						}
+					}
+				}
+				for let tok: u32 = pool_count * cs.pc.kpool; tok < cs.pc.seq_len; tok += 1 {
+					cs.token_mask[tok] = 1;
+				}
+			}
+		}
+		return;
+	}
+
+	workgroup if cs.pc.operation == 4 {
+		let head = wg.id.x;
+		workgroup if head >= cs.pc.n_head || cs.pc.seq_len == 0 {
+			return;
+		}
+		let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
+		let cache_head_base = kv_head * cs.pc.head_dim;
+		let q_base = head * cs.pc.head_dim;
+		let qv = f32x4 {
+			cs.query_data[q_base + lane + 0],
+			cs.query_data[q_base + lane + 64],
+			cs.query_data[q_base + lane + 128],
+			cs.query_data[q_base + lane + 192],
+		};
+		let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let rmax = -std::uint_bits_to_float(0x7f800000);
+		let rsum: f32 = 0.0;
+		workgroup for let tok: u32 = 0; tok < cs.pc.seq_len; tok += 1 {
+			let live = cs.token_mask[tok] != 0;
+			let cb = tok * kv_dim + cache_head_base;
+			let partial: f32 = 0.0;
+			thread if live {
+				let kv = f32x4 {
+					cs.k_cache[cb + lane + 0],
+					cs.k_cache[cb + lane + 64],
+					cs.k_cache[cb + lane + 128],
+					cs.k_cache[cb + lane + 192],
+				};
+				partial = std::dot(qv, kv);
+			}
+			let score = subgroups::reduce_sum_64(partial, lane, &red) * cs.pc.scale;
+			thread if live {
+				let weights = attn_core::softmax_weights(rmax, score);
+				let corr = weights.correction;
+				let w = weights.weight;
+				rsum = std::fma(rsum, corr, w);
+				let vv = f32x4 {
+					cs.v_cache[cb + lane + 0],
+					cs.v_cache[cb + lane + 64],
+					cs.v_cache[cb + lane + 128],
+					cs.v_cache[cb + lane + 192],
+				};
+				acc = std::fma(f32x4 { w, w, w, w }, vv, acc * corr);
+				rmax = weights.peak;
+			}
+		}
+		let inv_sum = 1.0 / rsum;
+		let o0 = q_base + lane + 0;
+		let o1 = q_base + lane + 64;
+		let o2 = q_base + lane + 128;
+		let o3 = q_base + lane + 192;
+		cs.attention_output[o0] = acc.x * inv_sum / (1.0 + std::exp(-cs.attention_gate[o0]));
+		cs.attention_output[o1] = acc.y * inv_sum / (1.0 + std::exp(-cs.attention_gate[o1]));
+		cs.attention_output[o2] = acc.z * inv_sum / (1.0 + std::exp(-cs.attention_gate[o2]));
+		cs.attention_output[o3] = acc.w * inv_sum / (1.0 + std::exp(-cs.attention_gate[o3]));
 	}
 }

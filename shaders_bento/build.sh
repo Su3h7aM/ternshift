@@ -30,6 +30,11 @@ link_spv_env() {
   local env="$1" path="$2"
   shift 2
   "$BENTO" --link-spirv --env="$env" -o "$path" "$@"
+  if [[ ${SPV_ENTRY_NAME:-main} != main ]]; then
+    spirv-dis --raw-id "$path" \
+      | sed "/OpEntryPoint GLCompute/s/\"$SPV_ENTRY_NAME\"/\"main\"/" \
+      | spirv-as --preserve-numeric-ids --target-env "$env" -o "$path"
+  fi
   spirv-val --target-env "$env" "$path"
 }
 
@@ -164,9 +169,6 @@ link_spv lfm3_embed_indirect_q6_k.spv "$SBC_DIR/lfm3_embed_indirect_q6_k.sbc" "$
 compile_kernel lfm3_fused_res_norm
 link_spv_variants lfm3_fused_res_norm "$SBC_DIR/lfm3_fused_res_norm.sbc" "$SBC_DIR/subgroups.sbc"
 
-compile_kernel lfm3_qk_norm_rope_kv
-link_spv_variants lfm3_qk_norm_rope_kv "$SBC_DIR/lfm3_qk_norm_rope_kv.sbc" "$SBC_DIR/subgroups.sbc"
-
 compile_kernel lfm3_fused_gate_up_swiglu_q4_k
 link_spv_variants lfm3_fused_gate_up_swiglu_q4_k "$SBC_DIR/lfm3_fused_gate_up_swiglu_q4_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
@@ -175,18 +177,6 @@ link_spv_variants lfm3_fused_in_proj_conv_q4_k "$SBC_DIR/lfm3_fused_in_proj_conv
 
 compile_kernel qwen4_lmhead_shortlist_q6_k
 link_spv_variants qwen4_lmhead_shortlist_q6_k "$SBC_DIR/qwen4_lmhead_shortlist_q6_k.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel lfm3_flash_attn_prefill
-link_spv_variants lfm3_flash_attn_prefill --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants lfm3_flash_attn_prefill_values --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv_variants lfm3_flash_attn_prefill_dim128 --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "$SBC_DIR/lfm3_flash_attn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel lfm3_gqa_attn
-link_spv_variants lfm3_gqa_attn "$SBC_DIR/lfm3_gqa_attn.sbc" "$SBC_DIR/subgroups.sbc"
-compile_kernel lfm3_gqa_split
-link_spv_variants lfm3_gqa_split --feature=SplitGqa.Stage=Partition "$SBC_DIR/lfm3_gqa_split.sbc" "$SBC_DIR/subgroups.sbc"
-link_spv lfm3_gqa_merge.spv --feature=SplitGqa.Stage=Merge --feature=subgroups::SubgroupSpec.Mode=Portable \
-  "$SBC_DIR/lfm3_gqa_split.sbc" "$SBC_DIR/subgroups.sbc"
 
 # 14. Family F: Qwen4 MoE Plan, MTP, and PLE (replaces 7 GLSL .comp)
 compile_kernel qwen4_moe_plan
@@ -223,14 +213,7 @@ link_spv_variants qwen4_gdn_trunk "$SBC_DIR/qwen4_gdn_trunk.sbc" "$SBC_DIR/subgr
 compile_kernel qwen4_gdn_prefill
 link_spv_variants qwen4_gdn_prefill "$SBC_DIR/qwen4_gdn_prefill.sbc" "$SBC_DIR/subgroups.sbc"
 
-# 16. Family H: Qwen4 QSA Sparse Attention (replaces 2 GLSL .comp)
-compile_kernel qwen4_qsa_attn
-link_spv_variants qwen4_qsa_attn "$SBC_DIR/qwen4_qsa_attn.sbc" "$SBC_DIR/subgroups.sbc"
-
-compile_kernel qwen4_qsa_batch
-link_spv_variants qwen4_qsa_batch "$SBC_DIR/qwen4_qsa_batch.sbc" "$SBC_DIR/subgroups.sbc"
-
-# 17. Per-unit build fragments (quant.sh ran first with base shared libs).
+# 16. Per-unit build fragments (quant.sh ran first with base shared libs).
 for unit_script in shaders_bento/build.d/*.sh; do
   [ -f "$unit_script" ] || continue
   [ "$(basename "$unit_script")" = "quant.sh" ] && continue

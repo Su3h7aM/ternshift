@@ -54,6 +54,7 @@ Lfm3_Attn_Params :: struct #packed {
 	has_factors:  u32,
 	freq_base:    f32,
 	eps:          f32,
+	splits:       u32,
 }
 
 @(private)
@@ -76,7 +77,7 @@ Lfm3_Embed_Params :: struct #packed {
 
 #assert(size_of(Lfm3_RMS_Norm_Params) == 16)
 #assert(size_of(Lfm3_QK_Params) == 40)
-#assert(size_of(Lfm3_Attn_Params) == 56)
+#assert(size_of(Lfm3_Attn_Params) == 60)
 #assert(size_of(Lfm3_Shortconv_Params) == 12)
 #assert(size_of(Lfm3_Count_Params) == 4)
 #assert(size_of(Lfm3_Embed_Params) == 8)
@@ -480,7 +481,7 @@ lfm3_run_qk_rope_kv :: proc(
 ) {
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"lfm3_qk_norm_rope_kv.spv",
+		"qk_norm_rope.spv",
 		8,
 		u32(size_of(Lfm3_QK_Params)),
 	)
@@ -720,14 +721,13 @@ lfm3_run_attention :: proc(
 	prefill_shader := "",
 	head_dim := LFM3_HEAD_DIM,
 ) {
-	shader_name := "lfm3_gqa_attn.spv"
+	shader_name := "attn_gqa_decode.spv"
 	bindings := 10
 	push_size := u32(size_of(Lfm3_Attn_Params))
 	groups := u32(n_tokens * LFM3_N_HEAD)
 	if prefill_shader != "" {
 		shader_name = prefill_shader
 		bindings = 5
-		push_size = u32(offset_of(Lfm3_Attn_Params, n_rot))
 		groups = u32(((n_tokens + 31) / 32) * LFM3_N_HEAD)
 	}
 	gpu, ok := lfm3_gpu_begin(
@@ -902,7 +902,7 @@ lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 
 @(test)
 lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
-	shaders := [?]string{"lfm3_flash_attn_prefill_values.spv", "lfm3_flash_attn_prefill_dim128.spv"}
+	shaders := [?]string{"attn_gqa_prefill_values.spv", "attn_gqa_prefill_dim128.spv"}
 	for shader in shaders {
 		lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101, shader)
 		lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102, shader)

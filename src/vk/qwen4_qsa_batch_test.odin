@@ -30,7 +30,7 @@ Qwen4_QSA_Batch_Params :: struct #packed {
 	freq_base:   f32,
 	eps:         f32,
 	scale:       f32,
-	// Token slice; zero means the whole batch (see qwen4_qsa_batch.bento).
+	// Token slice; zero means the whole batch (see attn_qsa.bento).
 	token_base:  u32,
 	slice_rows:  u32,
 }
@@ -66,7 +66,7 @@ qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !ok {
 		return
 	}
@@ -301,13 +301,13 @@ qwen4_qsa_split_decode_matches_serial :: proc(t: ^testing.T, context_lengths: []
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 
-	SPLIT_SIZE :: 128
+	SPLIT_SIZE :: 32
 	LIST_WORDS :: QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL
 	MAX_SPLITS :: (LIST_WORDS-1+SPLIT_SIZE-1)/SPLIT_SIZE
 	SCRATCH_WORDS :: MAX_SPLITS*QWEN4_QSA_N_HEAD*(QWEN4_QSA_HEAD_DIM+2)
@@ -384,8 +384,8 @@ qwen4_qsa_split_decode_matches_serial :: proc(t: ^testing.T, context_lengths: []
 			}
 		}
 		serial: [Q_WIDTH]f32
-		for pass in 0 ..< 2 {
-			split_decode := pass == 1
+		for pass in 0 ..< 5 {
+			split_decode := pass == 1 || pass == 2 || pass == 3
 			command, command_err := cmd_begin(&ctx)
 			if !testing.expect_value(t, command_err, Vk_Error.None) {
 				return
@@ -396,30 +396,43 @@ qwen4_qsa_split_decode_matches_serial :: proc(t: ^testing.T, context_lengths: []
 				return
 			}
 			params := qwen4_qsa_batch_params(FLAGS|4, visible, visible-1, 1)
-			if !split_decode && sparse {
+			if pass == 0 && sparse {
 				params.operation = FLAGS|3
 				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
 				cmd_dispatch(&command, 1)
 				cmd_barrier_compute(&command)
 			}
 			params.operation = FLAGS|4
+			groups := u32(QWEN4_QSA_N_HEAD)
+			if pass == 4 {
+				params.operation = FLAGS|12
+				groups /= 8
+			}
 			if split_decode {
 				count_bound := min(visible, QWEN4_QSA_TOP_K+visible%QWEN4_QSA_KPOOL)
 				params.operation = FLAGS|5
+				partition_groups := groups
+				if pass == 2 {
+					params.operation = FLAGS|11
+					partition_groups /= 4
+				} else if pass == 3 {
+					params.operation = FLAGS|13
+					partition_groups /= 8
+				}
 				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-				cmd_dispatch(&command, QWEN4_QSA_N_HEAD, 1, u32((count_bound+SPLIT_SIZE-1)/SPLIT_SIZE))
+				cmd_dispatch(&command, partition_groups, 1, u32((count_bound+SPLIT_SIZE-1)/SPLIT_SIZE))
 				cmd_barrier_compute(&command)
-				params.operation = FLAGS|6
+				params.operation = FLAGS | (u32(14) if pass == 3 else u32(6))
 			}
 			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-			cmd_dispatch(&command, QWEN4_QSA_N_HEAD)
+			cmd_dispatch(&command, groups, 1, 4 if pass == 3 else 1)
 			cmd_barrier_host_read(&command)
 			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 				return
 			}
 			got := slice.from_ptr((^f32)(output.mapped), Q_WIDTH)
-			if split_decode {
-				qwen4_qsa_batch_expect_max_abs(t, got, serial[:], fmt.tprintf("split decode at context %d", visible))
+			if pass != 0 {
+				qwen4_qsa_batch_expect_max_abs(t, got, serial[:], fmt.tprintf("attention pass %d at context %d", pass, visible))
 			} else {
 				copy(serial[:], got)
 			}
@@ -1209,7 +1222,7 @@ qwen4_qsa_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("Qwen4 QSA batch device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1228,7 +1241,7 @@ qwen4_qsa_batch_packed_index_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1244,7 +1257,7 @@ qwen4_qsa_batch_op2_tiled_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1265,7 +1278,7 @@ qwen4_qsa_batch_token_slices_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}
@@ -1283,7 +1296,7 @@ qwen4_qsa_batch_10_layers_benchmark_on_rx580 :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_batch.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
 	if !pipeline_ok {
 		return
 	}

@@ -1,0 +1,50 @@
+module rope;
+
+import std;
+import subgroups;
+
+const ROPE_FREQ: [array; 32]f32 = [array; 32]f32 {
+	1.0, 0.604296386, 0.365174115, 0.220673412,
+	0.133352146, 0.0805842206, 0.0486967526, 0.0294272713,
+	0.0177827943, 0.0107460786, 0.00649381615, 0.0039241896,
+	0.00237137382, 0.00143301254, 0.000865964335, 0.000523299095,
+	0.000316227757, 0.0001910953, 0.0001154782, 0.0000697830619,
+	0.0000421696495, 0.0000254829683, 0.000015399266, 0.0000093057206,
+	0.00000562341347, 0.00000339820826, 0.00000205352512, 0.00000124093776,
+	0.000000749894184, 0.00000045315835, 0.000000273841977, 0.000000165481708,
+};
+
+// NEOX layout pairs the two halves of the rotary dimensions (Su et al., arXiv:2104.09864).
+export fn angle(position: u32, pair: u32, width: u32, freq_base: f32) -> f32 {
+	return (position as f32) * std::pow(freq_base, -2.0 * (pair as f32) / (width as f32));
+}
+
+export fn rotate_pair(lo: f32, hi: f32, theta: f32) -> f32x2 {
+	let c = std::cos(theta);
+	let s = std::sin(theta);
+	return f32x2 { lo * c - hi * s, lo * s + hi * c };
+}
+
+export fn rotate_reduced_row(
+	row: &workgroup [array; 256]f32,
+	lane: u32,
+	position: u32,
+	n_rot: u32,
+	freq_base: f32,
+) {
+	let half_rot = n_rot >> 1;
+	for let pair: u32 = lane; pair < half_rot; pair += 64 {
+		let freq = (freq_base == 10000000.0 && n_rot == 64)
+			? ROPE_FREQ[pair]
+			: std::pow(freq_base, -2.0 * (pair as f32) / (n_rot as f32));
+		let theta = (position as f32) * freq;
+		let turns = std::round(theta * 0.15915494309189535);
+		let rem_hi = std::fma(-turns, 6.25, theta);
+		let rem_mid = std::fma(-turns, 0.033203125, rem_hi);
+		let reduced = std::fma(turns, 0.000017817820413523, rem_mid);
+		let rotated = rotate_pair(row[pair], row[half_rot + pair], reduced);
+		row[pair] = rotated.x;
+		row[half_rot + pair] = rotated.y;
+	}
+	subgroups::wg_barrier();
+}

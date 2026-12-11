@@ -1182,7 +1182,7 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 		sizes, planned := qwen4_vk_hybrid_state_sizes(&weights, int(slots), 256)
 		pools := slots/16
 		list_words := u64(1) if slots == 512 else 2048+16
-		splits := u64(4) if slots == 512 else 17
+		splits := u64(16) if slots == 512 else 65
 		scratch_bytes := splits*16*(256+2)*4
 		expected := [Qwen4_Vk_State_Buffer]u64{
 			.Recurrent   = 30*32*128*128*4,
@@ -1219,9 +1219,9 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 	weights.cfg.head_count = 1
 	weights.cfg.head_count_kv = 1
 	weights.cfg.indexer_key_length = 127
-	for slots in ([2]int{65_536, 65_552}) {
+	for slots in ([2]int{135_168, 135_184}) {
 		pools := slots/16
-		tiles := 16 if slots == 65_536 else 17
+		tiles := 33 if slots == 135_168 else 34
 		sizes, _ := qwen4_vk_hybrid_state_sizes(&weights, slots, 256)
 		testing.expect_value(t, sizes[.Index_Raw].layer_bytes, u64(slots*127)*size_of(f32))
 		testing.expect_value(t, sizes[.Index_Pool].layer_bytes, u64(pools*127)*size_of(f32))
@@ -3123,7 +3123,7 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 // operation codes, and the shader must define the same bit values.
 @(test)
 test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) {
-	shader := string(#load("../../shaders_bento/kernels/qwen4_qsa_batch.bento"))
+	shader := string(#load("../../shaders_bento/kernels/attn_qsa.bento"))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG, u32(0x40000000))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0x80000000))
 	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0))
@@ -3134,6 +3134,25 @@ test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) 
 	testing.expect(t, strings.contains(shader, "QSA_INDEX_F16_BIT: u32 = 0x20000000"))
 	testing.expect(t, strings.contains(shader, "QSA_OP_MASK: u32 = 0x1fffffff"))
 	testing.expect(t, strings.contains(shader, "QSA_RANK_TILE: u32 = 256"))
+}
+
+@(test)
+test_qwen4_vk_qsa_dispatch_groups_only_heads_sharing_kv :: proc(t: ^testing.T) {
+	cfg := Qwen4_Config{head_count = 16, head_count_kv = 2}
+	groups, full, split := qwen4_vk_qsa_dispatch_shape(&cfg, 256)
+	when QWEN4_VK_F32_KV {
+		testing.expect_value(t, [3]u32{groups, full, split}, [3]u32{16, 4, 5})
+	} else {
+		testing.expect_value(t, [3]u32{groups, full, split}, [3]u32{2, 12, 13})
+		groups, full, split = qwen4_vk_qsa_dispatch_shape(&cfg, 256, decode = false)
+		testing.expect_value(t, [3]u32{groups, full, split}, [3]u32{4, 10, 11})
+		cfg.head_count_kv = 4
+		groups, full, split = qwen4_vk_qsa_dispatch_shape(&cfg, 256)
+		testing.expect_value(t, [3]u32{groups, full, split}, [3]u32{4, 10, 11})
+		cfg.head_count_kv = 8
+		groups, full, split = qwen4_vk_qsa_dispatch_shape(&cfg, 256)
+		testing.expect_value(t, [3]u32{groups, full, split}, [3]u32{16, 4, 5})
+	}
 }
 
 @(test)

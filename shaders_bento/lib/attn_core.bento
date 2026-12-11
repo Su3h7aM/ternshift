@@ -1,0 +1,255 @@
+module attn_core;
+
+import std;
+import subgroups;
+
+export const NEG_INF: f32 = -3.402823466e38;
+export const LOG2E: f32 = 1.4426950408889634;
+
+export struct SoftmaxWeights {
+	peak: f32,
+	correction: f32,
+	weight: f32,
+}
+
+export struct SoftmaxWeights4 {
+	peak: f32x4,
+	correction: f32x4,
+	weight: f32x4,
+}
+
+// Online softmax (Milakov and Gimelshein, arXiv:1805.02867).
+export fn softmax_weights(peak: f32, score: f32) -> SoftmaxWeights {
+	let next = std::max(peak, score);
+	return SoftmaxWeights { next, merge_weight(peak, next), merge_weight(score, next) };
+}
+
+export fn softmax_weights4(peak: f32x4, score: f32x4) -> SoftmaxWeights4 {
+	let delta = score - peak;
+	let scale = std::exp(-std::abs(delta));
+	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
+	let replaces_peak = b32x4 { delta.x > 0.0, delta.y > 0.0, delta.z > 0.0, delta.w > 0.0 };
+	return SoftmaxWeights4 {
+		std::max(peak, score),
+		std::select(replaces_peak, scale, one),
+		std::select(replaces_peak, one, scale),
+	};
+}
+
+export fn merge_weight(peak: f32, merged_peak: f32) -> f32 {
+	return std::exp(peak - merged_peak);
+}
+
+export fn tile_weight(peak: f32, merged_peak: f32) -> f32 {
+	return std::exp2((peak - merged_peak) * LOG2E);
+}
+
+// Flash-Decoding merges a partition's unnormalized output and softmax mass
+// after rescaling both to the same peak.
+export fn merge_mass(mass: f32, part_mass: f32, weights: SoftmaxWeights) -> f32 {
+	return std::fma(part_mass, weights.weight, mass * weights.correction);
+}
+
+export fn merge_value(value: f32x2, part_value: f32x2, weights: SoftmaxWeights) -> f32x2 {
+	return std::fma(part_value, f32x2 { weights.weight, weights.weight }, value * weights.correction);
+}
+
+export fn merge_value4(value: f32x4, part_value: f32x4, weights: SoftmaxWeights) -> f32x4 {
+	let weight = weights.weight;
+	return std::fma(part_value, f32x4 { weight, weight, weight, weight }, value * weights.correction);
+}
+
+export fn load_kv_elem(cache: &storage [array; _]u32, elem: u32, is_f16: u32) -> f32 {
+	if is_f16 != 0 {
+		let packed = std::unpack_half2x16(cache[elem >> 1]);
+		return (elem & 1) == 0 ? packed.x : packed.y;
+	}
+	return std::uint_bits_to_float(cache[elem]);
+}
+
+export fn round_kv(value: f32, is_f16: u32) -> f32 {
+	if is_f16 != 0 {
+		return std::unpack_half2x16(std::pack_half2x16(f32x2 { value, 0.0 })).x;
+	}
+	return value;
+}
+
+export fn load_kv_pair(cache: &storage [array; _]u32, word: u32) -> f32x2 {
+	return std::unpack_half2x16(cache[word]);
+}
+
+export fn unpack_kv_vec4(packed: u32x2) -> f32x4 {
+	let lo = std::unpack_half2x16(packed.x);
+	let hi = std::unpack_half2x16(packed.y);
+	return f32x4 { lo.x, lo.y, hi.x, hi.y };
+}
+
+export fn load_kv_half(words: &storage [array; _]u32, vec4_idx: u32) -> u32x2 {
+	return u32x2 { words[vec4_idx * 2], words[vec4_idx * 2 + 1] };
+}
+
+export fn load_kv_vec4(words: &storage [array; _]u32, vec4_idx: u32, is_f16: u32) -> f32x4 {
+	if is_f16 != 0 {
+		return unpack_kv_vec4(load_kv_half(words, vec4_idx));
+	}
+	let base = vec4_idx * 4;
+	return f32x4 {
+		std::uint_bits_to_float(words[base]),
+		std::uint_bits_to_float(words[base + 1]),
+		std::uint_bits_to_float(words[base + 2]),
+		std::uint_bits_to_float(words[base + 3]),
+	};
+}
+
+export fn normalize_qk(
+	source: &storage [array; _]f32,
+	weight: &storage [array; _]f32,
+	row: &workgroup [array; 256]f32,
+	scratch: &workgroup [array; 64]f32,
+	base: u32, width: u32, lane: u32, eps: f32,
+) with (simd: std::SimdGroup) {
+	let square_sum: f32 = 0.0;
+	for let dim = lane; dim < width; dim += 64 {
+		let value = source[base + dim];
+		square_sum = std::fma(value, value, square_sum);
+	}
+	let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(square_sum, lane, scratch) / (width as f32) + eps);
+	for let dim = lane; dim < width; dim += 64 {
+		row[dim] = source[base + dim] * inv_rms * weight[dim];
+	}
+	subgroups::wg_barrier();
+}
+
+export fn store_kv(
+	keys: &storage [array; _]u32,
+	values: &storage [array; _]u32,
+	row: &workgroup [array; 256]f32,
+	value_source: &storage [array; _]f32,
+	cache_base: u32, value_base: u32, width: u32, lane: u32, packed: b32,
+) {
+	if packed {
+		for let pair = lane; pair < (width >> 1); pair += 64 {
+			let dim = pair * 2;
+			let word = (cache_base >> 1) + pair;
+			keys[word] = std::pack_half2x16(f32x2 { row[dim], row[dim + 1] });
+			values[word] = std::pack_half2x16(f32x2 { value_source[value_base + dim], value_source[value_base + dim + 1] });
+		}
+	} else {
+		for let dim = lane; dim < width; dim += 64 {
+			keys[cache_base + dim] = std::float_bits_to_uint(row[dim]);
+			values[cache_base + dim] = std::float_bits_to_uint(value_source[value_base + dim]);
+		}
+	}
+}
+
+export struct GroupedPartial {
+	peak: f32x4,
+	mass: f32x4,
+	lo: f32x4,
+	hi: f32x4,
+	lo_next: f32x4,
+	hi_next: f32x4,
+}
+
+struct GroupedQuery {
+	lo: f32x4,
+	hi: f32x4,
+	lo_next: f32x4,
+	hi_next: f32x4,
+}
+
+fn grouped_score(
+	score: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4,
+) -> f32x4 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(score, .Reduce);
+	} else {
+		let reduced = subgroups::reduce_vec4_subrow(score, lane, 64, scratch);
+		subgroups::wg_barrier();
+		return reduced;
+	}
+}
+
+// GQA (Ainslie et al., arXiv:2305.13245) and Flash-Decoding
+// (Dao et al., PyTorch blog, October 2023). Each lane decodes its packed
+// cache words once and reuses them for all query heads in the partition.
+export fn grouped_partition(
+	const groups: u32,
+	const pairs_per_lane: u32,
+	const lanes_per_key: u32,
+	query: &storage [array; _]f32,
+	keys: &storage [array; _]u32,
+	values: &storage [array; _]u32,
+	token_list: &storage [array; _]u32,
+	scratch: &workgroup [array; 64]f32x4,
+	lane: u32, query_base: u32, query_stride: u32,
+	kv_base: u32, kv_stride: u32,
+	sparse: b32, list_base: u32,
+	first: u32, end: u32, scale: f32,
+) -> [array; 2]GroupedPartial with (simd: std::SimdGroup) requires groups <= 2 {
+	let queries: [array; 2]GroupedQuery;
+	let partials: [array; 2]GroupedPartial;
+	let neg_inf = std::uint_bits_to_float(0xff800000);
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let column = lane;
+	let key_offset: u32 = 0;
+	let keys_per_wave: u32 = 1;
+	const if lanes_per_key == 32 {
+		column = lane & 31;
+		key_offset = lane >> 5;
+		keys_per_wave = 2;
+	}
+	const for let group: u32 = 0; group < groups; group += 1 {
+		const for let head: u32 = 0; head < 4; head += 1 {
+			let elem = query_base + (group * 4 + head) * query_stride + column * 2;
+			queries[group].lo[head] = query[elem];
+			queries[group].hi[head] = query[elem + 1];
+			const if pairs_per_lane == 2 {
+				queries[group].lo_next[head] = query[elem + 2 * lanes_per_key];
+				queries[group].hi_next[head] = query[elem + 2 * lanes_per_key + 1];
+			}
+		}
+		partials[group] = GroupedPartial { f32x4 { neg_inf, neg_inf, neg_inf, neg_inf }, zero, zero, zero, zero, zero };
+	}
+	workgroup for let item: u32 = first; item < end; item += keys_per_wave {
+		let key_index = std::min(item + key_offset, end - 1);
+		let token = sparse ? token_list[list_base + key_index] : key_index;
+		let word = token * kv_stride + kv_base + column;
+		let key = load_kv_pair(keys, word);
+		let value = load_kv_pair(values, word);
+		let key_next = f32x2 { 0.0, 0.0 };
+		let value_next = f32x2 { 0.0, 0.0 };
+		const if pairs_per_lane == 2 {
+			key_next = load_kv_pair(keys, word + lanes_per_key);
+			value_next = load_kv_pair(values, word + lanes_per_key);
+		}
+		const for let group: u32 = 0; group < groups; group += 1 {
+			let qry = queries[group];
+			let state = partials[group];
+			let tail = qry.hi * key.y;
+			const if pairs_per_lane == 2 {
+				tail = std::fma(qry.hi, key.yyyy, std::fma(qry.lo_next, key_next.xxxx, qry.hi_next * key_next.y));
+			}
+			let dot = std::fma(qry.lo, key.xxxx, tail);
+			let score: f32x4;
+			const if lanes_per_key == 32 {
+				score = std::simdgroup_add(dot, .Reduce, 32) * scale;
+			} else {
+				score = grouped_score(dot, lane, scratch) * scale;
+			}
+			let weights = softmax_weights4(state.peak, score);
+			state.peak = weights.peak;
+			state.mass = std::fma(state.mass, weights.correction, weights.weight);
+			state.lo = std::fma(weights.weight, value.xxxx, state.lo * weights.correction);
+			state.hi = std::fma(weights.weight, value.yyyy, state.hi * weights.correction);
+			const if pairs_per_lane == 2 {
+				state.lo_next = std::fma(weights.weight, value_next.xxxx, state.lo_next * weights.correction);
+				state.hi_next = std::fma(weights.weight, value_next.yyyy, state.hi_next * weights.correction);
+			}
+			thread if item + key_offset < end {
+				partials[group] = state;
+			}
+		}
+	}
+	return partials;
+}

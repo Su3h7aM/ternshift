@@ -2829,7 +2829,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	}
 	pipeline := &executor.pipelines.qsa
 	sparse_needed := seq_len > cpu.QWEN4_QSA_TOP_K
-	max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool))
+	max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool - 1))
 	use_split_attn := tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && !QWEN4_VK_F32_KV && key_length == 256 && max_splits > 1
 	for operation in 0 ..< 2 {
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation), idx_dim)
@@ -2837,8 +2837,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, u32(tokens))
 		vk.cmd_barrier_compute(command)
 	}
-	use_gqa4 := !QWEN4_VK_F32_KV && key_length == 256 && cfg.head_count_kv > 0 && cfg.head_count % (4*cfg.head_count_kv) == 0
-	attn_groups_x := u32(cfg.head_count/4) if use_gqa4 else u32(cfg.head_count)
+	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length, tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY)
 	// Selection and attention grow with position. Slice them along tokens,
 	// one submission per slice, so no submission grows with context length.
 	slice_rows := tokens
@@ -2865,14 +2864,14 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			vk.cmd_barrier_compute(command)
 		}
 		if use_split_attn {
-			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 11 : 5, idx_dim)
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_split_op, idx_dim)
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows), u32(max_splits))
 			vk.cmd_barrier_compute(command)
-			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(6, idx_dim)
-			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(rows))
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(14, idx_dim)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(rows), 4)
 			vk.cmd_barrier_compute(command)
 		} else {
-			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(use_gqa4 ? 10 : 4, idx_dim)
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_full_op, idx_dim)
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows))
 			vk.cmd_barrier_compute(command)
 		}

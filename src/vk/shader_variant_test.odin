@@ -81,16 +81,16 @@ shader_variant_checks_shared_memory_and_descriptor_range :: proc(t: ^testing.T) 
 		subgroup_operations = {.BASIC, .ARITHMETIC},
 		shared_memory_bytes = 36_608,
 	}
-	testing.expect(t, choose_shader_variant(&caps, "lfm3_flash_attn_prefill.spv", shader).portable)
+	testing.expect(t, choose_shader_variant(&caps, "attn_gqa_prefill.spv", shader).portable)
 	caps.max_compute_shared_memory_size = 48 * 1024
-	testing.expect(t, !choose_shader_variant(&caps, "lfm3_flash_attn_prefill.spv", shader).portable)
+	testing.expect(t, !choose_shader_variant(&caps, "attn_gqa_prefill.spv", shader).portable)
 	testing.expect_value(t, inference_device_issue(&caps), "")
 	testing.expect(t, inference_device_issue(&caps, 256 * 1024 * 1024) != "")
 	caps.max_per_stage_storage_buffers = 15
 	testing.expect(t, inference_device_issue(&caps) != "")
 
 	// Verify SPIR-V reflection extracts real workgroup_x and shared_memory_bytes from compiled Bento .spv.
-	if spv, err := load_shader("lfm3_flash_attn_prefill.spv"); err == .None {
+	if spv, err := load_shader("attn_gqa_prefill.spv"); err == .None {
 		defer destroy_shader(&spv)
 		props := shader_properties(spv.words)
 		testing.expect_value(t, props.workgroup_x, u32(512))

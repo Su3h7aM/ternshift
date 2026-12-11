@@ -12,7 +12,8 @@ import "../cpu"
 Qwen4_QSA_Params :: struct #packed {
 	operation:  u32,
 	seq_len:    u32,
-	pos:        u32,
+	pos_offset: u32,
+	token_count: u32,
 	max_seq:    u32,
 	n_head:     u32,
 	n_head_kv:  u32,
@@ -26,6 +27,8 @@ Qwen4_QSA_Params :: struct #packed {
 	freq_base:  f32,
 	eps:        f32,
 	scale:      f32,
+	token_base: u32,
+	slice_rows: u32,
 }
 
 Qwen4_GEMV_F32_Params :: struct #packed {
@@ -41,7 +44,7 @@ Qwen4_Moe_Combine_Params :: struct #packed {
 	has_cpu_partial: u32,
 }
 
-#assert(size_of(Qwen4_QSA_Params) == 64)
+#assert(size_of(Qwen4_QSA_Params) == 76)
 #assert(size_of(Qwen4_GEMV_F32_Params) == 16)
 #assert(size_of(Qwen4_Moe_Combine_Params) == 12)
 
@@ -461,7 +464,7 @@ qwen4_qsa_run_case :: proc(
 	}
 	params := Qwen4_QSA_Params{
 		seq_len    = u32(seq_len),
-		pos        = u32(position),
+		pos_offset = u32(position),
 		max_seq    = u32(seq_len),
 		n_head     = QWEN4_QSA_N_HEAD,
 		n_head_kv  = QWEN4_QSA_N_HEAD_KV,
@@ -598,7 +601,7 @@ qwen4_qsa_dense_and_sparse_attention_match_cpu_on_rx580 :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("Qwen4 QSA device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "qwen4_qsa_attn.spv", 16, u32(size_of(Qwen4_QSA_Params)))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa_mask.spv", 16, u32(size_of(Qwen4_QSA_Params)))
 	if !pipeline_ok {
 		return
 	}

@@ -1,7 +1,7 @@
 package model
 
 // Device tests for the tiled Flash-Attention prefill kernel
-// (`shaders/lfm3_flash_attn_prefill.comp`).
+// (`shaders_bento/kernels/attn_gqa.bento`).
 //
 // Two layers of coverage:
 //
@@ -79,7 +79,7 @@ vk_attn_harness_begin :: proc(t: ^testing.T, h: ^Vk_Attn_Harness) -> bool {
 		fmt.printfln("skipping device test: %s", vk.vk_error_string(err))
 		return false
 	}
-	shader, shader_err := vk.load_shader("lfm3_flash_attn_prefill.spv", ctx = &h.ctx)
+	shader, shader_err := vk.load_shader("attn_gqa_prefill.spv", ctx = &h.ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping device test: %s; run `mise run shaders` first",
@@ -99,7 +99,7 @@ vk_attn_harness_begin :: proc(t: ^testing.T, h: ^Vk_Attn_Harness) -> bool {
 		testing.expectf(
 			t,
 			false,
-			"lfm3_flash_attn_prefill.spv: %s",
+			"attn_gqa_prefill.spv: %s",
 			vk.vk_error_string(pipeline_err),
 		)
 		vk_attn_harness_destroy(h)

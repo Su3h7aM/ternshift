@@ -437,7 +437,7 @@ Qwen4_Mtp_Vk_QSA_Params :: struct #packed {
 	freq_base:   f32,
 	eps:         f32,
 	scale:       f32,
-	// Token slice; zero means the whole batch (see qwen4_qsa_batch.bento).
+	// Token slice; zero means the whole batch (see attn_qsa.bento).
 	token_base:  u32,
 	slice_rows:  u32,
 }
@@ -1337,7 +1337,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"gemv_bf16.spv",
 		"qwen4_hc.spv",
 		"qwen4_hc_fused.spv",
-		"qwen4_qsa_batch.spv",
+		"attn_qsa.spv",
 		"lfm3_swiglu.spv",
 		"qwen4_moe_combine.spv",
 		"qwen4_lmhead_shortlist_q6_k.spv",

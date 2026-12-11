@@ -1,5 +1,7 @@
 import std;
 import subgroups;
+import attn_core;
+import rope;
 
 // Fused LFM3 Q/K RMSNorm, NEOX RoPE, and KV-cache store.
 // Replaces shaders/lfm3_qk_norm_rope_kv.comp (+ _portable/_subgroup).
@@ -53,44 +55,21 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		row_base = (token * cs.pc.n_head_kv + (slot - cs.pc.n_head)) * head_dim;
 	}
 
-	let sum_sq: f32 = 0.0;
 	workgroup if is_q {
-		for let i: u32 = lane; i < head_dim; i += 64 {
-			let val = cs.q[row_base + i];
-			sum_sq = std::fma(val, val, sum_sq);
-		}
+		attn_core::normalize_qk(&cs.q, &cs.q_norm, &row, &red_scratch, row_base, head_dim, lane, cs.pc.eps);
 	} else {
-		for let i: u32 = lane; i < head_dim; i += 64 {
-			let val = cs.k[row_base + i];
-			sum_sq = std::fma(val, val, sum_sq);
-		}
+		attn_core::normalize_qk(&cs.k, &cs.k_norm, &row, &red_scratch, row_base, head_dim, lane, cs.pc.eps);
 	}
-	let total_sq = subgroups::reduce_sum_64(sum_sq, lane, &red_scratch);
-	let scale = std::inverse_sqrt(total_sq / (head_dim as f32) + cs.pc.eps);
-
-	workgroup if is_q {
-		for let i: u32 = lane; i < head_dim; i += 64 {
-			row[i] = cs.q[row_base + i] * scale * cs.q_norm[i];
-		}
-	} else {
-		for let i: u32 = lane; i < head_dim; i += 64 {
-			row[i] = cs.k[row_base + i] * scale * cs.k_norm[i];
-		}
-	}
-	subgroups::wg_barrier();
 
 	let half_rot = cs.pc.n_rot >> 1;
 	for let j: u32 = lane; j < half_rot; j += 64 {
-		let theta = (pos as f32) * std::pow(cs.pc.freq_base, -2.0 * (j as f32) / (cs.pc.n_rot as f32));
+		let theta = rope::angle(pos, j, cs.pc.n_rot, cs.pc.freq_base);
 		if cs.pc.has_factors != 0 {
 			theta = theta / cs.rope_factors[j];
 		}
-		let c = std::cos(theta);
-		let s = std::sin(theta);
-		let x0 = row[j];
-		let x1 = row[j + half_rot];
-		row[j] = x0 * c - x1 * s;
-		row[j + half_rot] = x0 * s + x1 * c;
+		let rotated = rope::rotate_pair(row[j], row[j + half_rot], theta);
+		row[j] = rotated.x;
+		row[j + half_rot] = rotated.y;
 	}
 	subgroups::wg_barrier();
 
@@ -103,17 +82,5 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	let kv_head = slot - cs.pc.n_head;
 	let cache_base = pos * (cs.pc.n_head_kv * head_dim) + kv_head * head_dim;
-	if cs.pc.kv_cache_f16 != 0 {
-		let words = head_dim >> 1;
-		for let w: u32 = lane; w < words; w += 64 {
-			let i = w * 2;
-			cs.k_cache[(cache_base + i) >> 1] = std::pack_half2x16(f32x2 { row[i], row[i + 1] });
-			cs.v_cache[(cache_base + i) >> 1] = std::pack_half2x16(f32x2 { cs.v[row_base + i], cs.v[row_base + i + 1] });
-		}
-	} else {
-		for let i: u32 = lane; i < head_dim; i += 64 {
-			cs.k_cache[cache_base + i] = std::float_bits_to_uint(row[i]);
-			cs.v_cache[cache_base + i] = std::float_bits_to_uint(cs.v[row_base + i]);
-		}
-	}
+	attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row, &cs.v, cache_base, row_base, head_dim, lane, cs.pc.kv_cache_f16 != 0);
 }

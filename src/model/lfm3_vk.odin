@@ -30,7 +30,7 @@ package model
 //   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, which
 //     dequantize a weight block once per 128x64 output tile instead of once per
 //     token and keep the multiply in an 8x4 register tile. Attention swaps the
-//     decode kernel for `lfm3_flash_attn_prefill`, a drop-in ABI twin that tiles
+//     decode kernel for `attn_gqa_prefill`, which tiles
 //     the queries (32 rows per workgroup) and streams the keys through shared
 //     memory with an online softmax, which is about 1.7x faster at T = 512.
 //   - Everything else (embedding, RMSNorm, RoPE, attention, ShortConv, SwiGLU)
@@ -159,7 +159,7 @@ LFM3_VK_STAGING_BYTES :: 16 << 20
 LFM3_VK_ARGMAX_LANES :: 256
 LFM3_VK_ARGMAX_PER_THREAD :: 4
 
-// LFM3_VK_ATTN_PREFILL_TILE mirrors BQ in shaders/lfm3_flash_attn_prefill.comp:
+// LFM3_VK_ATTN_PREFILL_TILE mirrors BQ in attn_gqa.bento:
 // one prefill attention workgroup owns this many consecutive query rows of one
 // query head.
 LFM3_VK_ATTN_PREFILL_TILE :: 32
@@ -614,33 +614,22 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 	has_gate:     u32,
 	kv_cache_f16: u32,
 	scale:        f32,
-}
-
-// Lfm3_Vk_Attn_Decode_Params is the push-constant block of
-// shaders/lfm3_gqa_attn.comp: the prefill block plus the QK-norm and RoPE
-// constants the fused single-token path needs.
-@(private)
-Lfm3_Vk_Attn_Decode_Params :: struct #packed {
-	using base:  Lfm3_Vk_Attn_Params,
-	n_rot:       u32,
-	fused:       u32,
-	has_factors: u32,
-	freq_base:   f32,
-	eps:         f32,
-}
-
-@(private)
-Lfm3_Vk_Attn_Split_Params :: struct #packed {
-	visible:  u32,
-	kv_heads: u32,
-	splits:   u32,
-	has_gate: u32,
+	n_rot:        u32,
+	fused:        u32,
+	has_factors:  u32,
+	freq_base:    f32,
+	eps:          f32,
+	splits:       u32,
 }
 
 @(private)
 LFM3_VK_ATTN_SPLIT_MIN_KEYS :: 1024
 @(private)
 LFM3_VK_ATTN_SPLIT_TARGET_KEYS :: 64
+@(private)
+LFM3_VK_ATTN_SWA_MIN_KEYS :: 128
+@(private)
+LFM3_VK_ATTN_SWA_TARGET_KEYS :: 16
 @(private)
 LFM3_VK_ATTN_SPLIT_MAX :: 256
 
@@ -691,7 +680,7 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
 #assert(size_of(Lfm3_Vk_Qk_Params) == 40)
-#assert(size_of(Lfm3_Vk_Attn_Params) == 36)
+#assert(size_of(Lfm3_Vk_Attn_Params) == 60)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
 #assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 16)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
@@ -1103,9 +1092,9 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_rms_norm.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_res_norm.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_qk_norm_rope_kv.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gqa_attn.spv", 10, size_of(Lfm3_Vk_Attn_Decode_Params), &pipes.attn) or_return
-	attn_prefill_shader := "lfm3_flash_attn_prefill_dim128.spv" if ex.cfg.key_length == 128 else "lfm3_flash_attn_prefill_values.spv"
+	lfm3_vk_load_pipeline(ex, "qk_norm_rope.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
+	lfm3_vk_load_pipeline(ex, "attn_gqa_decode.spv", 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
+	attn_prefill_shader := "attn_gqa_prefill_dim128.spv" if ex.cfg.key_length == 128 else "attn_gqa_prefill_values.spv"
 	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_fused_gate_up_swiglu_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
@@ -1531,9 +1520,9 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	acts.attn_out = lfm3_vk_alloc_act(ex, &cursor, rows, out_dim)
 	acts.attn_gate = lfm3_vk_alloc_act(ex, &cursor, rows, cfg.head_count)
 	if cfg.key_length == 128 && cfg.value_length == 128 && LFM3_VK_KV_CACHE_F16 != 0 &&
-	   ex.ctx.caps.subgroup_size == 64 && ex.max_seq >= LFM3_VK_ATTN_SPLIT_MIN_KEYS {
-		lfm3_vk_load_pipeline(ex, "lfm3_gqa_split.spv", 6, size_of(Lfm3_Vk_Attn_Split_Params), &ex.pipes.attn_split) or_return
-		lfm3_vk_load_pipeline(ex, "lfm3_gqa_merge.spv", 6, size_of(Lfm3_Vk_Attn_Split_Params), &ex.pipes.attn_merge) or_return
+	   ex.ctx.caps.subgroup_size == 64 && ex.max_seq >= LFM3_VK_ATTN_SWA_MIN_KEYS {
+		lfm3_vk_load_pipeline(ex, "attn_gqa_split.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_split) or_return
+		lfm3_vk_load_pipeline(ex, "attn_gqa_merge.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_merge) or_return
 		splits := lfm3_vk_attn_split_count(ex, ex.max_seq)
 		acts.attn_partials = lfm3_vk_alloc_act(ex, &cursor, splits * cfg.head_count, cfg.key_length + 2)
 	}
@@ -2498,23 +2487,21 @@ lfm3_vk_dispatch_attn :: proc(
 	fused := false,
 ) {
 	cfg := &ex.cfg
-	params := Lfm3_Vk_Attn_Decode_Params {
-		base = {
-			n_tokens = u32(tokens),
-			n_head = u32(cfg.head_count),
-			n_head_kv = u32(layer.n_head_kv),
-			head_dim = u32(cfg.key_length),
-			start_pos = u32(pos),
-			swa_window = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
-			has_gate = layer.attn_gate.rows > 0 ? 1 : 0,
-			kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
-			scale = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
-		},
-		n_rot       = u32(cfg.rope_dim),
-		fused       = fused ? 1 : 0,
-		has_factors = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
-		freq_base   = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
-		eps         = cfg.rms_epsilon,
+	params := Lfm3_Vk_Attn_Params {
+		n_tokens     = u32(tokens),
+		n_head       = u32(cfg.head_count),
+		n_head_kv    = u32(layer.n_head_kv),
+		head_dim     = u32(cfg.key_length),
+		start_pos    = u32(pos),
+		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
+		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
+		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
+		n_rot        = u32(cfg.rope_dim),
+		fused        = fused ? 1 : 0,
+		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
+		freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
+		eps          = cfg.rms_epsilon,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn)
 	lfm3_vk_bind_set(command, layer.ds_attn)
@@ -2522,7 +2509,7 @@ lfm3_vk_dispatch_attn :: proc(
 	visible := pos + 1
 	if params.swa_window > 0 {
 		visible = min(visible, int(params.swa_window))
-		command.profile_name = "lfm3_gqa_attn.spv (SWA)"
+		command.profile_name = "attn_gqa_decode.spv (SWA)"
 	}
 	kv_bytes := u64(visible) * u64(layer.n_head_kv) * u64(cfg.key_length + cfg.value_length) * size_of(u16)
 	vk.cmd_dispatch(command, u32(tokens * cfg.head_count), read_bytes = kv_bytes)
@@ -2530,7 +2517,7 @@ lfm3_vk_dispatch_attn :: proc(
 
 @(private)
 lfm3_vk_attn_split_layer :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer) -> bool {
-	return ex.acts.attn_partials.bytes > 0 && layer.kind == .Full_Attn &&
+	return ex.acts.attn_partials.bytes > 0 &&
 	       ex.cfg.head_count == 4 * layer.n_head_kv
 }
 
@@ -2549,23 +2536,45 @@ lfm3_vk_dispatch_attn_split :: proc(
 	tokens := 1,
 ) {
 	scratch_splits := ex.acts.attn_partials.rows / (ex.cfg.head_count * tokens)
-	params := Lfm3_Vk_Attn_Split_Params{
-		visible  = u32(pos + 1),
-		kv_heads = u32(layer.n_head_kv),
-		splits   = u32(min(scratch_splits, lfm3_vk_attn_split_count(ex, pos + tokens))),
-		has_gate = layer.attn_gate.rows > 0 ? 1 : 0,
+	visible := pos + tokens
+	window := 0
+	requested := lfm3_vk_attn_split_count(ex, visible)
+	if layer.kind == .SWA_Attn {
+		window = ex.cfg.sliding_window
+		if window > 0 {
+			visible = min(visible, window)
+		}
+		requested = min(
+			(visible + LFM3_VK_ATTN_SWA_TARGET_KEYS - 1) / LFM3_VK_ATTN_SWA_TARGET_KEYS,
+			int(ex.ctx.caps.max_compute_workgroup_count[1]),
+		)
+	}
+	splits := u32(min(scratch_splits, requested))
+	params := Lfm3_Vk_Attn_Params {
+		n_head_kv  = u32(layer.n_head_kv),
+		start_pos  = u32(pos),
+		swa_window = u32(window),
+		has_gate   = layer.attn_gate.rows > 0 ? 1 : 0,
+		splits     = splits,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
 	lfm3_vk_bind_set(command, layer.ds_attn_split)
 	vk.cmd_push_constants(command, &ex.pipes.attn_split, &params, size_of(params))
-	visible_sum := u64(tokens * (2 * pos + tokens + 1) / 2)
-	kv_bytes := visible_sum * u64(params.kv_heads) * 128 * 2 * size_of(u16)
-	vk.cmd_dispatch(command, params.kv_heads, params.splits, u32(tokens), read_bytes = kv_bytes)
+	visible_sum: u64
+	for row in 1 ..= tokens {
+		keys := pos + row
+		if window > 0 {
+			keys = min(keys, window)
+		}
+		visible_sum += u64(keys)
+	}
+	kv_bytes := visible_sum * u64(params.n_head_kv) * 128 * 2 * size_of(u16)
+	vk.cmd_dispatch(command, params.n_head_kv, splits, u32(tokens), read_bytes = kv_bytes)
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_merge)
 	lfm3_vk_bind_set(command, layer.ds_attn_merge)
 	vk.cmd_push_constants(command, &ex.pipes.attn_merge, &params, size_of(params))
-	partial_bytes := u64(params.splits) * u64(tokens * ex.cfg.head_count) * (128 + 2) * size_of(f32)
+	partial_bytes := u64(splits) * u64(tokens * ex.cfg.head_count) * (128 + 2) * size_of(f32)
 	vk.cmd_dispatch(command, u32(ex.cfg.head_count), 4, u32(tokens), read_bytes = partial_bytes)
 }
 
@@ -2794,7 +2803,8 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 
 			// Single-token decode folds QK norm, RoPE and the KV store into the
 			// attention dispatch: one dispatch and one barrier fewer per layer.
-			split_attn := tokens == 1 && pos + 1 >= LFM3_VK_ATTN_SPLIT_MIN_KEYS && lfm3_vk_attn_split_layer(ex, layer)
+			split_min := LFM3_VK_ATTN_SWA_MIN_KEYS if layer.kind == .SWA_Attn else LFM3_VK_ATTN_SPLIT_MIN_KEYS
+			split_attn := tokens == 1 && pos + 1 >= split_min && lfm3_vk_attn_split_layer(ex, layer)
 			fused_attn := !split_attn && !ex.unfused_qk_attn && lfm3_vk_attn_fused_ok(cfg, tokens)
 			if !fused_attn {
 				lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
