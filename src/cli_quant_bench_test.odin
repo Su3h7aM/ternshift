@@ -191,7 +191,7 @@ quant_bench_format_table :: proc(t: ^testing.T) {
 	testing.expectf(t, math.abs(quant_bench_format_bpw(.F32) - 32.0) < 1e-9, "F32 bpw")
 
 	for format in quant_bench_formats {
-		_, _, supported := quant_bench_format_gemm_shader(format)
+		_, supported := quant_bench_format_gemm_shader(format)
 		testing.expectf(t, supported == (format != .F32), "%s GEMM support", quant_bench_format_name(format))
 	}
 }

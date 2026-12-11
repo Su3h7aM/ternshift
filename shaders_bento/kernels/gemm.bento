@@ -1,0 +1,126 @@
+import std;
+import gemm_core;
+import quant_decode;
+
+enum Mode {
+	Dense,
+	Indexed,
+	Grouped,
+}
+
+feature GemmSpec {
+	Format: quant_decode::Format,
+	Mode: Mode,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	rows: u32,
+	cols: u32,
+	tokens: u32,
+	row_id_base: u32,
+	output_offset: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32,
+	[[storage(1)]] activations: [array; _]f32x4,
+	[[storage(2)]] output_data: [array; _]f32,
+	[[storage(3)]] metadata: [array; _]u32,
+	[[storage(4)]] row_ids: [array; _]u32,
+}
+
+struct Tile {
+	rows: u32,
+	cols: u32,
+	row_base: u32,
+	token: u32,
+	token_end: u32,
+	x_row: u32,
+	weight_base: u32,
+	output_offset: u32,
+}
+
+fn run(
+	tile: Tile,
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+) with (wg: std::WorkGroup) {
+	gemm_core::run_gemm(tile.rows, tile.cols, tile.row_base, tile.token, tile.token_end,
+		tile.x_row, tile.weight_base, tile.output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let stage_row = wg.thread.id.x >> 2;
+	let token_base = wg.id.y * gemm_core::TILE_TOKENS;
+	let tile = Tile {
+		.rows = cs.pc.rows,
+		.cols = cs.pc.cols,
+		.row_base = wg.id.x * gemm_core::TILE_ROWS,
+		.token = token_base,
+		.token_end = cs.pc.tokens,
+		.x_row = token_base + stage_row,
+		.weight_base = 0,
+		.output_offset = 0,
+	};
+	const if GemmSpec.Mode == .Grouped {
+		let entry = 8 * (cs.pc.tokens + (wg.id.x >> 1));
+		tile.weight_base = cs.metadata[entry];
+		tile.row_base = cs.metadata[entry + 1] * gemm_core::TILE_ROWS + (wg.id.x & 1) * gemm_core::EXPERT_TILE_ROWS;
+		tile.token = cs.metadata[entry + 2];
+		tile.token_end = cs.metadata[entry + 3];
+		tile.output_offset = cs.metadata[entry + 4];
+		tile.x_row = cs.row_ids[cs.metadata[entry + 5] + std::min(tile.token + stage_row, tile.token_end - 1)];
+	} else const if GemmSpec.Mode == .Indexed {
+		tile.row_base = wg.id.x * gemm_core::EXPERT_TILE_ROWS;
+		tile.x_row = cs.metadata[cs.pc.row_id_base + std::min(tile.x_row, tile.token_end - 1)];
+		tile.output_offset = cs.pc.output_offset;
+	}
+
+	const if GemmSpec.Format == .Q4_K {
+		let grid: workgroup [array; 1]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .Q5_K {
+		let grid: workgroup [array; 1]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .Q6_K {
+		let grid: workgroup [array; 1]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .Q8_0 {
+		let grid: workgroup [array; 1]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .Q8_0, quant_decode::Q8_0_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .BF16 {
+		let grid: workgroup [array; 1]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .BF16, quant_decode::BF16_SLICE_BYTES);
+	} else const if GemmSpec.Format == .IQ4_XS {
+		let grid: workgroup [array; 16]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ4_XS, quant_decode::IQ4_XS_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ3_XXS {
+		let grid: workgroup [array; 256]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ3_XXS, quant_decode::IQ3_XXS_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ3_S {
+		let grid: workgroup [array; 512]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ3_S, quant_decode::IQ3_S_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ2_XXS {
+		let grid: workgroup [array; 512]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ2_XXS, quant_decode::IQ2_XXS_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ2_XS {
+		let grid: workgroup [array; 1024]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ2_XS, quant_decode::IQ2_XS_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ2_S {
+		let grid: workgroup [array; 2048]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ2_S, quant_decode::IQ2_S_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ1_S {
+		let grid: workgroup [array; 1024]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ1_S, quant_decode::IQ1_S_BLOCK_BYTES);
+	} else const if GemmSpec.Format == .IQ1_M {
+		let grid: workgroup [array; 1024]u32;
+		run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, .IQ1_M, quant_decode::IQ1_M_BLOCK_BYTES);
+	}
+}

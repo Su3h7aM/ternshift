@@ -149,27 +149,26 @@ quant_bench_format_gemv_shader :: proc(format: Quant_Bench_Format) -> string {
 	return ""
 }
 
-// quant_bench_format_gemm_shader names the batched GEMM shader and its push
-// constant size. F32 has no GEMM shader, so the third result is false and the
-// table prints n/a for that column.
-quant_bench_format_gemm_shader :: proc(format: Quant_Bench_Format) -> (name: string, push_bytes: u32, ok: bool) {
+// quant_bench_format_gemm_shader names the batched GEMM shader.
+// The table prints n/a for F32.
+quant_bench_format_gemm_shader :: proc(format: Quant_Bench_Format) -> (name: string, ok: bool) {
 	switch format {
 	case .Q4_K:
-		return "gemm_q4_k.spv", 16, true
+		return "gemm_q4_k.spv", true
 	case .Q5_K:
-		return "gemm_q5_k.spv", 16, true
+		return "gemm_q5_k.spv", true
 	case .Q6_K:
-		return "gemm_q6_k.spv", 16, true
+		return "gemm_q6_k.spv", true
 	case .Q8_0:
-		return "qwen4_gemm_q8_0.spv", 12, true
+		return "gemm_q8_0.spv", true
 	case .BF16:
-		return "qwen4_gemm_bf16.spv", 12, true
+		return "gemm_bf16.spv", true
 	case .IQ4_XS:
-		return "qwen4_gemm_iq4_xs.spv", 12, true
+		return "gemm_iq4_xs.spv", true
 	case .F32:
-		return "", 0, false
+		return "", false
 	}
-	return "", 0, false
+	return "", false
 }
 
 // Quant_Bench_Device is the backend a measured row belongs to.
@@ -352,21 +351,12 @@ quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format) ->
 }
 
 // Push-constant mirrors of the shader interfaces. The GEMV params are shared by
-// every GEMV shader; the GEMM params serve both ABI variants, the 16-byte
-// `gemm_q*_k` form (`n, k, n_tokens, reserved`) and the 12-byte Qwen4 form
-// (`rows, cols, tokens`).
+// every GEMV shader.
 QB_Gemv_Params :: struct #packed {
 	n:                  u32,
 	k:                  u32,
 	output_offset:      u32,
 	lanes_per_row_log2: u32,
-}
-
-QB_Gemm_Params :: struct #packed {
-	rows:     u32,
-	cols:     u32,
-	tokens:   u32,
-	reserved: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,7 +1008,7 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 			return false
 		}
 
-		gemm_name, gemm_push_bytes, gemm_supported := quant_bench_format_gemm_shader(format)
+		gemm_name, gemm_supported := quant_bench_format_gemm_shader(format)
 		gemm_shader: vk.Shader_Bytecode
 		gemm_pipeline: vk.Compute_Pipeline
 		gemm_set: vulkan.DescriptorSet
@@ -1031,7 +1021,7 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 				return false
 			}
 			pipeline_err: vk.Vk_Error
-			gemm_pipeline, pipeline_err = vk.create_compute_pipeline(&ctx, gemm_shader, 3, gemm_push_bytes)
+			gemm_pipeline, pipeline_err = vk.create_compute_pipeline(&ctx, gemm_shader, 3, size_of(vk.Gemm_Params))
 			if pipeline_err != .None {
 				fmt.eprintfln(
 					"quant-bench: cannot build the %s GEMM pipeline: %s",
@@ -1129,7 +1119,6 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 					n,
 					cfg.cols,
 					QUANT_BENCH_GEMM_TOKENS_GPU,
-					gemm_push_bytes,
 					cfg.iters,
 				); ok {
 					row.gemm_m = QUANT_BENCH_GEMM_TOKENS_GPU
@@ -1235,7 +1224,6 @@ quant_bench_gpu_bench_gemm :: proc(
 	weights: ^vk.Buffer,
 	x: ^vk.Buffer,
 	rows, cols, tokens: int,
-	push_bytes: u32,
 	iters: int,
 ) -> (ms: f64, ok: bool) {
 	groups_x := u32((rows + 127)/128)
@@ -1268,15 +1256,15 @@ quant_bench_gpu_bench_gemm :: proc(
 		return 0, false
 	}
 
-	params := QB_Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
+	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 	for index := 0; index < QUANT_BENCH_GEMM_WARMUP; index += 1 {
-		vk.cmd_push_constants(&command, pipeline, &params, push_bytes)
+		vk.cmd_push_constants(&command, pipeline, &params, size_of(params))
 		vk.cmd_dispatch(&command, groups_x, groups_y)
 	}
 	for pass := 0; pass < QUANT_BENCH_PASSES; pass += 1 {
 		vk.cmd_write_timestamp(&command, &queries, u32(2*pass))
 		for index := 0; index < iters; index += 1 {
-			vk.cmd_push_constants(&command, pipeline, &params, push_bytes)
+			vk.cmd_push_constants(&command, pipeline, &params, size_of(params))
 			vk.cmd_dispatch(&command, groups_x, groups_y)
 		}
 		vk.cmd_write_timestamp(&command, &queries, u32(2*pass + 1))

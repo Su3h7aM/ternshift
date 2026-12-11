@@ -16,9 +16,7 @@ import vk "../vk"
 //
 // One chunk of up to `QWEN4_VK_HYBRID_BATCH_MAX_TOKENS` tokens runs the whole
 // layer stack token-parallel:
-//   - every dense projection is a grouped GEMM (`qwen4_gemm_q8_0`,
-//     `qwen4_gemm_bf16`, `qwen4_gemm_iq4_xs`, `gemm_q4_k`, `gemm_q5_k`,
-//     `gemm_q6_k`) over token-major activations, or the single-token GEMV
+//   - every dense projection is a GEMM over token-major activations, or the single-token GEMV
 //     copied row by row for an F32 tensor (no batched F32 GEMM shader exists);
 //   - layer 1 PLE uses the offset-sorted deduplicated fetch of
 //     `qwen4_ple_batch.odin` plus `qwen4_ple_batch.comp`;
@@ -214,31 +212,6 @@ qwen4_vk_hybrid_batch_reserve_bytes :: proc(tokens: int) -> u64 {
 	return QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 * u64(tokens) / 512
 }
 
-@(private)
-Qwen4_Vk_Hybrid_Batch_Gemm_Params12 :: struct #packed {
-	rows:   u32,
-	cols:   u32,
-	tokens: u32,
-}
-
-// Push constants of the indexed expert GEMMs (`gemm_iq_indexed.bento`).
-@(private)
-Qwen4_Vk_Hybrid_Batch_Gemm_Indexed_Params :: struct #packed {
-	rows:             u32,
-	cols:             u32,
-	tokens:           u32,
-	row_id_base:      u32,
-	out_token_offset: u32,
-}
-
-@(private)
-Qwen4_Vk_Hybrid_Batch_Gemm_Params16 :: struct #packed {
-	n:        u32,
-	k:        u32,
-	n_tokens: u32,
-	reserved: u32,
-}
-
 // Qwen4_Vk_Hybrid_Batch_Gemv_M_Params extends the plain GEMV plan with the
 // token count and the first activation row's offset in vec4 units.
 @(private)
@@ -273,8 +246,6 @@ Qwen4_Vk_Hybrid_Batch_Argmax_Params :: struct #packed {
 	row:      u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12) == 12)
-#assert(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16) == 16)
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params) == 24)
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Combine_Params) == 16)
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Combine_Route) == 8)
@@ -348,7 +319,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	verify_state: Qwen4_Vk_Verify_State,
 	verify_graph: Qwen4_Vk_Verify_Graph,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
-	// Grouped IQ expert GEMMs (`gemm_iq_grouped.bento`): one dispatch per
+	// Grouped IQ expert GEMMs (`gemm.bento`): one dispatch per
 	// projection and slab chunk covers every resident bucket of a wave.
 	// `grouped_tiles` holds one tile table region per expert submit slot and
 	// projection; `grouped_sets[chunk][projection][slot]` binds them.
@@ -827,28 +798,27 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	entries := [6]struct {
 		kernel: Qwen4_Vk_Hybrid_Gemv,
 		name:   string,
-		push:   u32,
 	}{
-		{Qwen4_Vk_Hybrid_Gemv.BF16, "qwen4_gemm_bf16.spv", u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12))},
-		{Qwen4_Vk_Hybrid_Gemv.Q8_0, "qwen4_gemm_q8_0.spv", u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12))},
-		{Qwen4_Vk_Hybrid_Gemv.Q4_K, "gemm_q4_k.spv", u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16))},
-		{Qwen4_Vk_Hybrid_Gemv.Q5_K, "gemm_q5_k.spv", u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16))},
-		{Qwen4_Vk_Hybrid_Gemv.Q6_K, "gemm_q6_k.spv", u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16))},
-		{Qwen4_Vk_Hybrid_Gemv.IQ4_XS, "qwen4_gemm_iq4_xs.spv", u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12))},
+		{Qwen4_Vk_Hybrid_Gemv.BF16, "gemm_bf16.spv"},
+		{Qwen4_Vk_Hybrid_Gemv.Q8_0, "gemm_q8_0.spv"},
+		{Qwen4_Vk_Hybrid_Gemv.Q4_K, "gemm_q4_k.spv"},
+		{Qwen4_Vk_Hybrid_Gemv.Q5_K, "gemm_q5_k.spv"},
+		{Qwen4_Vk_Hybrid_Gemv.Q6_K, "gemm_q6_k.spv"},
+		{Qwen4_Vk_Hybrid_Gemv.IQ4_XS, "gemm_iq4_xs.spv"},
 	}
 	for entry in entries {
-		if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, entry.push); err != .None {
+		if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, size_of(vk.Gemm_Params)); err != .None {
 			return err
 		}
 	}
 	iq_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ2_S, "qwen4_gemm_iq2_s.spv", 2048},
-		{.IQ3_S, "qwen4_gemm_iq3_s.spv", 512},
-		{.IQ2_XXS, "qwen4_gemm_iq2_xxs.spv", 512},
-		{.IQ2_XS, "qwen4_gemm_iq2_xs.spv", 1024},
-		{.IQ3_XXS, "qwen4_gemm_iq3_xxs.spv", 256},
-		{.IQ1_S, "qwen4_gemm_iq1_s.spv", 1024},
-		{.IQ1_M, "qwen4_gemm_iq1_m.spv", 1024},
+		{.IQ2_S, "gemm_iq2_s.spv", 2048},
+		{.IQ3_S, "gemm_iq3_s.spv", 512},
+		{.IQ2_XXS, "gemm_iq2_xxs.spv", 512},
+		{.IQ2_XS, "gemm_iq2_xs.spv", 1024},
+		{.IQ3_XXS, "gemm_iq3_xxs.spv", 256},
+		{.IQ1_S, "gemm_iq1_s.spv", 1024},
+		{.IQ1_M, "gemm_iq1_m.spv", 1024},
 	}
 	for entry in iq_entries {
 		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
@@ -857,21 +827,21 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		}
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, u32(size_of(vk.Gemm_Params)))
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
 	// Indexed expert GEMMs, optional: without one a bucket keeps the gather
 	// and scatter copies around the plain GEMM.
 	indexed_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ4_XS, "qwen4_gemm_indexed_iq4_xs.spv", 0},
-		{.IQ2_S, "qwen4_gemm_indexed_iq2_s.spv", 2048},
-		{.IQ3_S, "qwen4_gemm_indexed_iq3_s.spv", 512},
-		{.IQ2_XXS, "qwen4_gemm_indexed_iq2_xxs.spv", 512},
-		{.IQ2_XS, "qwen4_gemm_indexed_iq2_xs.spv", 1024},
-		{.IQ3_XXS, "qwen4_gemm_indexed_iq3_xxs.spv", 256},
-		{.IQ1_S, "qwen4_gemm_indexed_iq1_s.spv", 1024},
-		{.IQ1_M, "qwen4_gemm_indexed_iq1_m.spv", 1024},
+		{.IQ4_XS, "gemm_indexed_iq4_xs.spv", 0},
+		{.IQ2_S, "gemm_indexed_iq2_s.spv", 2048},
+		{.IQ3_S, "gemm_indexed_iq3_s.spv", 512},
+		{.IQ2_XXS, "gemm_indexed_iq2_xxs.spv", 512},
+		{.IQ2_XS, "gemm_indexed_iq2_xs.spv", 1024},
+		{.IQ3_XXS, "gemm_indexed_iq3_xxs.spv", 256},
+		{.IQ1_S, "gemm_indexed_iq1_s.spv", 1024},
+		{.IQ1_M, "gemm_indexed_iq1_m.spv", 1024},
 	}
 	for entry in indexed_entries {
 		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
@@ -880,21 +850,21 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		}
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.indexed_pipes[int(entry.kernel)], entry.name, 4, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Indexed_Params)))
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.indexed_pipes[int(entry.kernel)], entry.name, 4, u32(size_of(vk.Gemm_Params)))
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
 	// Grouped expert GEMMs, optional: without one a layer keeps the
 	// per-bucket dispatches.
 	grouped_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ4_XS, "qwen4_gemm_grouped_iq4_xs.spv", 0},
-		{.IQ2_S, "qwen4_gemm_grouped_iq2_s.spv", 2048},
-		{.IQ3_S, "qwen4_gemm_grouped_iq3_s.spv", 512},
-		{.IQ2_XXS, "qwen4_gemm_grouped_iq2_xxs.spv", 512},
-		{.IQ2_XS, "qwen4_gemm_grouped_iq2_xs.spv", 1024},
-		{.IQ3_XXS, "qwen4_gemm_grouped_iq3_xxs.spv", 256},
-		{.IQ1_S, "qwen4_gemm_grouped_iq1_s.spv", 1024},
-		{.IQ1_M, "qwen4_gemm_grouped_iq1_m.spv", 1024},
+		{.IQ4_XS, "gemm_grouped_iq4_xs.spv", 0},
+		{.IQ2_S, "gemm_grouped_iq2_s.spv", 2048},
+		{.IQ3_S, "gemm_grouped_iq3_s.spv", 512},
+		{.IQ2_XXS, "gemm_grouped_iq2_xxs.spv", 512},
+		{.IQ2_XS, "gemm_grouped_iq2_xs.spv", 1024},
+		{.IQ3_XXS, "gemm_grouped_iq3_xxs.spv", 256},
+		{.IQ1_S, "gemm_grouped_iq1_s.spv", 1024},
+		{.IQ1_M, "gemm_grouped_iq1_m.spv", 1024},
 	}
 	for entry in grouped_entries {
 		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
@@ -903,7 +873,7 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		}
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[int(entry.kernel)], entry.name, 5, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12)))
+		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[int(entry.kernel)], entry.name, 5, u32(size_of(vk.Gemm_Params)))
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
@@ -1312,8 +1282,8 @@ Qwen4_Vk_Hybrid_Batch_Expert_Sets :: struct {
 @(private)
 QWEN4_VK_HYBRID_GROUPED_MAX_TILES :: 8192
 
-// QWEN4_VK_HYBRID_GROUPED_TILE_BYTES is one tile: two u32x4 (see
-// `gemm_iq_grouped.bento`).
+// QWEN4_VK_HYBRID_GROUPED_TILE_BYTES stores a 128-row tile descriptor.
+// Each descriptor feeds two 64-row workgroups in `gemm.bento`.
 @(private)
 QWEN4_VK_HYBRID_GROUPED_TILE_BYTES :: 32
 
@@ -2064,16 +2034,11 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	pipeline := &batch.gemm_pipes[int(kernel)]
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
-	switch kernel {
-	case .BF16, .Q8_0, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
-		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
-		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	case .Q4_K, .Q5_K, .Q6_K:
-		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params16{n = u32(rows), k = u32(cols), n_tokens = u32(tokens)}
-		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	case .F32:
+	if kernel == .F32 {
 		return .Unsupported_Weights
 	}
+	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(
 		command,
 		u32(qwen4_vk_hybrid_batch_ceil(rows, 128)),
@@ -3964,9 +3929,9 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 				continue
 			}
 			qwen4_vk_hybrid_bind_set(command, pipeline, batch.grouped_sets[chunk][projection][slot])
-			params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(starts[chunk])}
+			params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(starts[chunk])}
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-			vk.cmd_dispatch(command, u32(count))
+			vk.cmd_dispatch(command, u32(count*2))
 		}
 	}
 	dispatch(executor, batch, command, slot, 0, kernels.gate, ff, width, chunk_ranges[0])
@@ -5993,12 +5958,12 @@ qwen4_vk_hybrid_batch_dispatch_gemm_indexed :: proc(
 	pipeline := &batch.indexed_pipes[int(kernel)]
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
-	params := Qwen4_Vk_Hybrid_Batch_Gemm_Indexed_Params{
+	params := vk.Gemm_Params{
 		rows = u32(rows), cols = u32(cols), tokens = u32(tokens),
-		row_id_base = u32(row_id_base), out_token_offset = u32(out_token_offset),
+		row_id_base = u32(row_id_base), output_offset = u32(out_token_offset),
 	}
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, u32(qwen4_vk_hybrid_batch_ceil(rows, 128)), u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)))
+	vk.cmd_dispatch(command, u32(qwen4_vk_hybrid_batch_ceil(rows, 64)), u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)))
 }
 
 // qwen4_vk_hybrid_batch_record_expert_bucket_indexed runs one bucket through

@@ -2417,19 +2417,14 @@ mtp_hc_mix_gpu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, norme
 @(private)
 mtp_kv_batch_load :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	kb := &state.kv_batch
-	names := [6]string{"gemm_q4_k.spv", "gemm_q5_k.spv", "gemm_q6_k.spv", "qwen4_gemm_q8_0.spv", "qwen4_gemm_bf16.spv", "qwen4_hc_norm.spv"}
-	push := [6]u32{
-		size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16), size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16),
-		size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params16), size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12),
-		size_of(Qwen4_Vk_Hybrid_Batch_Gemm_Params12), size_of(Qwen4_Mtp_Vk_HC_Params),
-	}
+	names := [6]string{"gemm_q4_k.spv", "gemm_q5_k.spv", "gemm_q6_k.spv", "gemm_q8_0.spv", "gemm_bf16.spv", "qwen4_hc_norm.spv"}
 	for name, index in names {
 		target := index < 5 ? &kb.gemm[index] : &kb.hc_norm
 		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
 		if load_err != .None {
 			return
 		}
-		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, index < 5 ? 3 : 9, push[index])
+		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, index < 5 ? 3 : 9, index < 5 ? size_of(vk.Gemm_Params) : size_of(Qwen4_Mtp_Vk_HC_Params))
 		vk.destroy_shader(&shader, state.allocator)
 		if pipe_err != .None {
 			return
@@ -2538,13 +2533,8 @@ mtp_gemm :: proc(
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
 	groups_x := u32((rows+127)/128)
 	groups_y := u32((tokens+63)/64)
-	if index < 3 {
-		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params16{n = u32(rows), k = u32(cols), n_tokens = u32(tokens)}
-		mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
-	} else {
-		params := Qwen4_Vk_Hybrid_Batch_Gemm_Params12{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
-		mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
-	}
+	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
+	mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
 }
 
 // qwen4_mtp_vk_record_kv_batch is `qwen4_mtp_vk_record_kv_one` for `count`

@@ -7,12 +7,6 @@ import "core:testing"
 import "../cpu"
 import "../quant"
 
-Qwen4_GEMM_Q8_0_Params :: struct #packed {
-	rows:   u32,
-	cols:   u32,
-	tokens: u32,
-}
-
 QWEN4_GEMM_Q8_0_ROWS_PER_GROUP :: 128
 QWEN4_GEMM_Q8_0_TOKENS_PER_GROUP :: 64
 QWEN4_GEMM_Q8_0_WARMUP_DISPATCHES :: 8
@@ -24,7 +18,7 @@ qwen4_gemm_q8_0_dispatch :: proc(
 	pipeline: ^Compute_Pipeline,
 	rows, cols, tokens: int,
 ) {
-	params := Qwen4_GEMM_Q8_0_Params{u32(rows), u32(cols), u32(tokens)}
+	params := Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 	cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	cmd_dispatch(
 		command,
@@ -206,9 +200,9 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 	pipeline, ok := qwen4_pipeline_create(
 		t,
 		&ctx,
-		"qwen4_gemm_q8_0.spv",
+		"gemm_q8_0.spv",
 		3,
-		u32(size_of(Qwen4_GEMM_Q8_0_Params)),
+		u32(size_of(Gemm_Params)),
 	)
 	if !ok {
 		return
@@ -279,9 +273,9 @@ qwen4_gemm_q8_0_timestamp_benchmark :: proc(t: ^testing.T) {
 	pipeline, ok := qwen4_pipeline_create(
 		t,
 		&ctx,
-		"qwen4_gemm_q8_0.spv",
+		"gemm_q8_0.spv",
 		3,
-		u32(size_of(Qwen4_GEMM_Q8_0_Params)),
+		u32(size_of(Gemm_Params)),
 	)
 	if !ok {
 		return

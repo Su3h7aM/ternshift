@@ -590,14 +590,6 @@ Lfm3_Vk_Gemv_Params :: struct #packed {
 }
 
 @(private)
-Lfm3_Vk_Gemm_Params :: struct #packed {
-	n:        u32,
-	k:        u32,
-	n_tokens: u32,
-	reserved: u32,
-}
-
-@(private)
 Lfm3_Vk_Qk_Params :: struct #packed {
 	n_tokens:     u32,
 	n_head:       u32,
@@ -698,7 +690,6 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 16)
-#assert(size_of(Lfm3_Vk_Gemm_Params) == 16)
 #assert(size_of(Lfm3_Vk_Qk_Params) == 40)
 #assert(size_of(Lfm3_Vk_Attn_Params) == 36)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
@@ -1126,9 +1117,9 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q4_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q4) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q5_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q5) or_return
 	lfm3_vk_load_pipeline(ex, "lfm3_gemv_split_q6_k.spv", 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv_split_q6) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gemm_q4_k_reuse_header.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q4) or_return
-	lfm3_vk_load_pipeline(ex, "lfm3_gemm_q5_k_reuse_header.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q5) or_return
-	lfm3_vk_load_pipeline(ex, "gemm_q6_k.spv", 3, size_of(Lfm3_Vk_Gemm_Params), &pipes.gemm_q6) or_return
+	lfm3_vk_load_pipeline(ex, "gemm_q4_k_reuse_header.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_q4) or_return
+	lfm3_vk_load_pipeline(ex, "gemm_q5_k_reuse_header.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_q5) or_return
+	lfm3_vk_load_pipeline(ex, "gemm_q6_k.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_q6) or_return
 	return .None
 }
 
@@ -2453,10 +2444,10 @@ lfm3_vk_dispatch_matmul :: proc(
 		return
 	}
 	pipeline := lfm3_vk_gemm_pipeline(ex, kernel)
-	params := Lfm3_Vk_Gemm_Params {
-		n        = u32(weight.rows),
-		k        = u32(weight.cols),
-		n_tokens = u32(tokens),
+	params := vk.Gemm_Params {
+		rows = u32(weight.rows),
+		cols = u32(weight.cols),
+		tokens = u32(tokens),
 	}
 	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
 	vk.cmd_bind_pipeline(command, pipeline)

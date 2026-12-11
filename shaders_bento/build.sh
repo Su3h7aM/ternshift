@@ -48,41 +48,9 @@ if [ -f "shaders_bento/build.d/quant.sh" ]; then
   source "shaders_bento/build.d/quant.sh"
 fi
 
-# 2. Family A1: Unified K-quant / Q8_0 / BF16 Prefill GEMM (5 GLSL .comp deleted)
-compile_kernel gemm_k
-for pair in "Q4_K:gemm_q4_k" "Q5_K:gemm_q5_k" "Q6_K:gemm_q6_k" "Q8_0:qwen4_gemm_q8_0" "BF16:qwen4_gemm_bf16"; do
-  fmt="${pair%%:*}"
-  out="${pair##*:}"
-  link_spv "$out.spv" --feature="GemmSpec.Format=$fmt" --feature=GemmSpec.Header=Slice \
-    "$SBC_DIR/gemm_k.sbc" "$QUANT_SBC"
-done
-for pair in "Q4_K:q4_k" "Q5_K:q5_k"; do
-  fmt="${pair%%:*}"
-  out="${pair##*:}"
-  link_spv "lfm3_gemm_${out}_reuse_header.spv" --feature="GemmSpec.Format=$fmt" --feature=GemmSpec.Header=Block \
-    "$SBC_DIR/gemm_k.sbc" "$QUANT_SBC"
-done
-
-# 3. Family A2: Unified IQ Prefill GEMM (8 GLSL .comp deleted; IQ3_S/IQ2_S tiled 128x64)
-compile_lib gemm_iq_core
-compile_kernel gemm_iq
-for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
-  lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
-  link_spv "qwen4_gemm_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$QUANT_SBC"
-done
-compile_kernel gemm_iq_indexed
-for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
-  lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
-  link_spv "qwen4_gemm_indexed_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq_indexed.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$QUANT_SBC"
-done
-compile_kernel gemm_iq_grouped
-for fmt in IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
-  lower=$(echo "$fmt" | tr '[:upper:]' '[:lower:]')
-  link_spv "qwen4_gemm_grouped_${lower}.spv" --feature="IqGemmSpec.Format=${fmt}" \
-    "$SBC_DIR/gemm_iq_grouped.sbc" "$SBC_DIR/gemm_iq_core.sbc" "$QUANT_SBC"
-done
+# 2. Shared dense and expert GEMM
+# shellcheck source=shaders_bento/build.d/gemm.sh
+source shaders_bento/build.d/gemm.sh
 
 # 4. Family B1: Unified Dense / K-quant GEMV (replaces 6 GLSL .comp + gemv_q4_k.glsl)
 compile_kernel gemv_dense

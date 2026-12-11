@@ -115,7 +115,7 @@ vk_gemm_harness_begin :: proc(t: ^testing.T, h: ^Vk_Gemm_Harness, shader_name: s
 		&h.ctx,
 		h.shader,
 		3,
-		size_of(Lfm3_Vk_Gemm_Params),
+		size_of(vk.Gemm_Params),
 	)
 	if pipeline_err != .None {
 		testing.expectf(t, false, "%s: %s", shader_name, vk.vk_error_string(pipeline_err))
@@ -243,7 +243,7 @@ vk_gemm_dispatch :: proc(t: ^testing.T, h: ^Vk_Gemm_Harness, n, k, tokens: int) 
 		testing.expectf(t, false, "descriptor bind: %s", vk.vk_error_string(bind_err))
 		return false
 	}
-	params := Lfm3_Vk_Gemm_Params{n = u32(n), k = u32(k), n_tokens = u32(tokens)}
+	params := vk.Gemm_Params{rows = u32(n), cols = u32(k), tokens = u32(tokens)}
 	vk.cmd_push_constants(&command, &h.pipeline, &params, size_of(params))
 	groups_x, groups_y := lfm3_vk_gemm_groups(n, tokens)
 	vk.cmd_dispatch(&command, groups_x, groups_y)

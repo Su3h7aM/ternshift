@@ -1,0 +1,279 @@
+module gemm_core;
+
+import std;
+import quant_decode;
+
+enum TileShape {
+	Dense,
+	Expert,
+}
+
+feature GemmStage {
+	Header: quant_decode::HeaderLoad,
+	Shape: TileShape,
+}
+
+export const TILE_ROWS: u32 = 128;
+export const EXPERT_TILE_ROWS: u32 = 64;
+export const TILE_TOKENS: u32 = 64;
+const THREADS: u32 = 256;
+const ROW_GROUPS: u32 = 16;
+const TOKEN_GROUPS: u32 = 16;
+const ROW_SLOTS: u32 = 17;
+const WG_ORDERED: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+
+struct WeightSlice {
+	header: u32x4,
+	low: u32x4,
+	high: u32x4,
+	ql: [array; 5]u32,
+	qh: [array; 5]u32,
+	scales: [array; 3]u32,
+	d: u32,
+	shift: u32,
+	q8: [array; 9]u32,
+	bf16: [array; 16]u32,
+}
+
+fn prefetch_weight(
+	weights: &storage [array; _]u32,
+	carry: &thread WeightSlice,
+	row_bytes: u32, slice: u32,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+) {
+	const if FMT == .Q4_K || FMT == .Q5_K {
+		let base = (row_bytes + (slice >> 3) * BLOCK_BYTES) >> 2;
+		let in_block = slice & 7;
+		if GemmStage.Header == .Slice || in_block == 0 {
+			carry.header = quant_decode::load_u32x4(weights, base);
+		}
+		const if FMT == .Q4_K {
+			carry.low = quant_decode::load_u32x4(weights, base + (1 + in_block) * 4);
+		} else {
+			carry.high = quant_decode::load_u32x4(weights, base + (1 + (slice & 1)) * 4);
+			carry.low = quant_decode::load_u32x4(weights, base + (3 + in_block) * 4);
+		}
+	} else const if FMT == .Q6_K {
+		let base = row_bytes + (slice >> 3) * BLOCK_BYTES;
+		let in_block = slice & 7;
+		let half = in_block >> 2;
+		let low = (base + in_block * 16) >> 2;
+		let high = (base + 128 + half * 32 + (slice & 1) * 16) >> 2;
+		let scales = (base + 192 + half * 8) >> 2;
+		const for let i: u32 = 0; i < 5; i += 1 {
+			carry.ql[i] = weights[low + i];
+			carry.qh[i] = weights[high + i];
+		}
+		const for let i: u32 = 0; i < 3; i += 1 {
+			carry.scales[i] = weights[scales + i];
+		}
+		carry.d = weights[(base + 208) >> 2];
+		carry.shift = (base & 3) * 8;
+	} else const if FMT == .Q8_0 {
+		let base = row_bytes + slice * BLOCK_BYTES;
+		const for let i: u32 = 0; i < 9; i += 1 {
+			carry.q8[i] = weights[(base >> 2) + i];
+		}
+		carry.shift = (base & 2) * 8;
+	} else const if FMT == .BF16 {
+		let base = (row_bytes + slice * BLOCK_BYTES) >> 2;
+		const for let i: u32 = 0; i < 16; i += 1 {
+			carry.bf16[i] = weights[base + i];
+		}
+	}
+}
+
+fn stage_weight(
+	tile: &workgroup [array; 2176]f32x2,
+	slot: u32, slice: u32, row_bytes: u32,
+	first: u32, count: u32,
+	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+	carry: &thread WeightSlice,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+) {
+	const if FMT == .Q4_K {
+		quant_decode::stage_q4_k_words(tile, slot, carry.header, carry.low, (slice & 7) >> 1);
+	} else const if FMT == .Q5_K {
+		quant_decode::stage_q5_k_words(tile, slot, carry.header, carry.high, carry.low, (slice & 7) >> 1);
+	} else const if FMT == .Q6_K {
+		quant_decode::stage_q6_k_words(tile, slot, &carry.ql, &carry.qh, &carry.scales, carry.d, carry.shift, slice & 3);
+	} else const if FMT == .Q8_0 {
+		quant_decode::stage_q8_0_words(tile, slot, &carry.q8, carry.shift);
+	} else const if FMT == .BF16 {
+		quant_decode::stage_bf16_words(tile, slot, &carry.bf16);
+	} else {
+		quant_decode::stage_slice(tile, slot, weights, row_bytes, slice, first, count, grid, FMT, BLOCK_BYTES, .Slice);
+	}
+}
+
+fn activation_slice_offset(slice: u32, quarter: u32, const FMT: quant_decode::Format) -> u32 {
+	const if FMT == .Q4_K || FMT == .Q5_K {
+		return quant_decode::slice_xbase_q45(slice) + (quarter >> 1) * 8 + (quarter & 1) * 2;
+	} else const if FMT == .Q6_K {
+		return quant_decode::slice_xbase_q6(slice) + (quarter >> 1) * 16 + (quarter & 1) * 2;
+	} else {
+		return slice * 8 + quarter * 2;
+	}
+}
+
+fn accumulate(
+	acc: &thread [array; 8]f32x4,
+	tile_w: &workgroup [array; 2176]f32x2,
+	tile_x: &workgroup [array; 1088]f32x2,
+	row_group: u32, token_group: u32,
+	const LIVE: u32,
+) requires LIVE <= 4 {
+	for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const for let col: u32 = 0; col < LIVE; col += 1 {
+			let x = tile_x[(token_group + col * TOKEN_GROUPS) * ROW_SLOTS + kstep];
+			xx[col] = x.x;
+			xy[col] = x.y;
+		}
+		const for let row: u32 = 0; row < 8; row += 1 {
+			if GemmStage.Shape == .Dense || row < 4 {
+				let w = tile_w[(row_group + row * ROW_GROUPS) * ROW_SLOTS + kstep];
+				const if LIVE == 4 {
+					acc[row] = std::fma(f32x4 { w.y, w.y, w.y, w.y }, xy, std::fma(f32x4 { w.x, w.x, w.x, w.x }, xx, acc[row]));
+				} else const if LIVE == 3 {
+					acc[row].xyz = std::fma(f32x3 { w.y, w.y, w.y }, xy.xyz, std::fma(f32x3 { w.x, w.x, w.x }, xx.xyz, acc[row].xyz));
+				} else const if LIVE == 2 {
+					acc[row].xy = std::fma(f32x2 { w.y, w.y }, xy.xy, std::fma(f32x2 { w.x, w.x }, xx.xy, acc[row].xy));
+				} else {
+					acc[row].x = std::fma(w.y, xy.x, std::fma(w.x, xx.x, acc[row].x));
+				}
+			}
+		}
+	}
+}
+
+fn store_row(
+	output_data: &storage [array; _]f32,
+	rows: u32, row: u32, token_first: u32, token_end: u32, output_offset: u32,
+	value: f32x4,
+) {
+	thread if row < rows {
+		const for let col: u32 = 0; col < 4; col += 1 {
+			let token = token_first + col * TOKEN_GROUPS;
+			if token < token_end {
+				output_data[(output_offset + token) * rows + row] = value[col];
+			}
+		}
+	}
+}
+
+export fn run_gemm(
+	rows: u32, cols: u32, row_base: u32,
+	token_base: u32, token_end: u32, x_row: u32,
+	weight_base: u32, output_offset: u32,
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+) with (wg: std::WorkGroup) {
+	let tile_w: workgroup [array; 2176]f32x2;
+	let tile_x: workgroup [array; 1088]f32x2;
+
+	let tid = wg.thread.id.x;
+	let row_group = tid % ROW_GROUPS;
+	let token_group = tid / ROW_GROUPS;
+	let tile_rows = TILE_ROWS;
+	let weight_lane = tid;
+	let weight_part: u32 = 0;
+	let weight_count: u32 = 4;
+	if GemmStage.Shape == .Expert {
+		tile_rows = EXPERT_TILE_ROWS;
+		weight_lane = tid % EXPERT_TILE_ROWS;
+		weight_part = tid / EXPERT_TILE_ROWS;
+		weight_count = 1;
+	}
+	let stage_row = row_base + weight_lane;
+	let stage_token = token_base + (tid >> 2);
+	let weight_lane_live = weight_lane < tile_rows;
+	let stages_weight = weight_lane_live && stage_row < rows;
+	let token_live = stage_token < token_end;
+	let quarter = tid & 3;
+	let x_slot = (tid >> 2) * ROW_SLOTS + quarter * 4;
+	let x_base = x_row * (cols >> 2);
+	let slices = cols >> 5;
+	let row_blocks = cols >> 8;
+	const if FMT == .Q8_0 || FMT == .BF16 {
+		row_blocks = slices;
+	}
+	let row_bytes = weight_base + stage_row * row_blocks * BLOCK_BYTES;
+
+	quant_decode::load_grid(grid, tid, THREADS, FMT);
+
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let acc = [array; 8]f32x4 { zero, zero, zero, zero, zero, zero, zero, zero };
+	let carry: WeightSlice;
+	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	if slices > 0 {
+		thread if stages_weight {
+			prefetch_weight(weights, &carry, row_bytes, 0, FMT, BLOCK_BYTES);
+		}
+		thread if token_live {
+			let src = x_base + activation_slice_offset(0, quarter, FMT);
+			x_a = activations[src];
+			x_b = activations[src + 1];
+		}
+	}
+
+	let remaining = token_end - token_base;
+	workgroup for let slice: u32 = 0; slice < slices; slice += 1 {
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+
+		thread if weight_lane_live {
+			let slot = weight_lane * ROW_SLOTS;
+			if stages_weight {
+				stage_weight(&tile_w, slot, slice, row_bytes, weight_part, weight_count, weights, grid, &carry, FMT, BLOCK_BYTES);
+			} else {
+				for let step: u32 = weight_part * 4; step < (weight_part + weight_count) * 4; step += 1 {
+					tile_w[slot + step] = f32x2 { 0.0, 0.0 };
+				}
+			}
+		}
+		tile_x[x_slot] = x_a.xy;
+		tile_x[x_slot + 1] = x_a.zw;
+		tile_x[x_slot + 2] = x_b.xy;
+		tile_x[x_slot + 3] = x_b.zw;
+
+		let next = slice + 1;
+		if next < slices {
+			thread if stages_weight {
+				prefetch_weight(weights, &carry, row_bytes, next, FMT, BLOCK_BYTES);
+			}
+			thread if token_live {
+				let src = x_base + activation_slice_offset(next, quarter, FMT);
+				x_a = activations[src];
+				x_b = activations[src + 1];
+			}
+		}
+
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+
+		if remaining > 3 * TOKEN_GROUPS {
+			accumulate(&acc, &tile_w, &tile_x, row_group, token_group, 4);
+		} else if remaining > 2 * TOKEN_GROUPS {
+			accumulate(&acc, &tile_w, &tile_x, row_group, token_group, 3);
+		} else if remaining > TOKEN_GROUPS {
+			accumulate(&acc, &tile_w, &tile_x, row_group, token_group, 2);
+		} else {
+			accumulate(&acc, &tile_w, &tile_x, row_group, token_group, 1);
+		}
+	}
+
+	const for let row: u32 = 0; row < 8; row += 1 {
+		if GemmStage.Shape == .Dense || row < 4 {
+			store_row(output_data, rows, row_base + row_group + row * ROW_GROUPS,
+				token_base + token_group, token_end, output_offset, acc[row]);
+		}
+	}
+}

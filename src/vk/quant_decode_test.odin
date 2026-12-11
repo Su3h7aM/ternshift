@@ -20,18 +20,18 @@ Quant_Decode_Format_Spec :: struct {
 QUANT_DECODE_FORMATS :: [14]Quant_Decode_Format_Spec{
 	{"Q4_K",    144,    1, "gemv_q4_k.spv",     "gemm_q4_k.spv"},
 	{"Q6_K",    210,    1, "gemv_q6_k.spv",     "gemm_q6_k.spv"},
-	{"IQ3_S",   110,  512, "gemv_iq3_s.spv",    "qwen4_gemm_iq3_s.spv"},
-	{"Q8_0",     34,    1, "gemv_q8_0.spv",     "qwen4_gemm_q8_0.spv"},
+	{"IQ3_S",   110,  512, "gemv_iq3_s.spv",    "gemm_iq3_s.spv"},
+	{"Q8_0",     34,    1, "gemv_q8_0.spv",     "gemm_q8_0.spv"},
 	{"Q5_K",    176,    1, "gemv_q5_k.spv",     "gemm_q5_k.spv"},
-	{"IQ2_S",    82, 2048, "gemv_iq2_s.spv",    "qwen4_gemm_iq2_s.spv"},
-	{"IQ3_XXS",  98,  256, "gemv_iq3_xxs.spv",  "qwen4_gemm_iq3_xxs.spv"},
-	{"IQ2_XXS",  66,  512, "gemv_iq2_xxs.spv",  "qwen4_gemm_iq2_xxs.spv"},
-	{"IQ2_XS",   74, 1024, "gemv_iq2_xs.spv",   "qwen4_gemm_iq2_xs.spv"},
-	{"IQ4_XS",  136,   16, "gemv_iq4_xs.spv",   "qwen4_gemm_iq4_xs.spv"},
-	{"BF16",     64,    1, "gemv_bf16.spv",     "qwen4_gemm_bf16.spv"},
+	{"IQ2_S",    82, 2048, "gemv_iq2_s.spv",    "gemm_iq2_s.spv"},
+	{"IQ3_XXS",  98,  256, "gemv_iq3_xxs.spv",  "gemm_iq3_xxs.spv"},
+	{"IQ2_XXS",  66,  512, "gemv_iq2_xxs.spv",  "gemm_iq2_xxs.spv"},
+	{"IQ2_XS",   74, 1024, "gemv_iq2_xs.spv",   "gemm_iq2_xs.spv"},
+	{"IQ4_XS",  136,   16, "gemv_iq4_xs.spv",   "gemm_iq4_xs.spv"},
+	{"BF16",     64,    1, "gemv_bf16.spv",     "gemm_bf16.spv"},
 	{"F32",     128,    1, "qwen4_gemv_f32.spv", ""},
-	{"IQ1_M",    56, 1024, "gemv_iq1_m.spv",    "qwen4_gemm_iq1_m.spv"},
-	{"IQ1_S",    50, 1024, "gemv_iq1_s.spv",    "qwen4_gemm_iq1_s.spv"},
+	{"IQ1_M",    56, 1024, "gemv_iq1_m.spv",    "gemm_iq1_m.spv"},
+	{"IQ1_S",    50, 1024, "gemv_iq1_s.spv",    "gemm_iq1_s.spv"},
 }
 
 @(private)
@@ -196,7 +196,7 @@ fn run_stage(
 	}
 	let units = pc.cols >> 5;
 	for let slice: u32 = 0; slice < units; slice += 1 {
-		quant_decode::stage_slice(&tile, 0, weights, 0, slice, grid, FMT, BLOCK_BYTES, HEADER);
+		quant_decode::stage_slice(&tile, 0, weights, 0, slice, 0, 4, grid, FMT, BLOCK_BYTES, HEADER);
 		const if FMT == .Q4_K || FMT == .Q5_K {
 			let base = quant_decode::slice_xbase_q45(slice) * 4;
 			for let i: u32 = 0; i < 8; i += 1 {
@@ -906,7 +906,7 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 
 		// 5. Production GEMM smoke dispatch (all 13 formats, including IQ1_S).
 		if spec.gemm_shader != "" {
-			pipe, p_ok := qwen4_pipeline_create(t, &ctx, spec.gemm_shader, 3, u32(size_of(Qwen4_GEMM_IQ4_XS_Params)))
+			pipe, p_ok := qwen4_pipeline_create(t, &ctx, spec.gemm_shader, 3, u32(size_of(Gemm_Params)))
 			if p_ok {
 				defer qwen4_pipeline_destroy(&ctx, &pipe)
 				y_buf, y_ok := qwen4_buffer_create(t, &ctx, u64(tokens * rows * size_of(f32)), .Device_Local)
@@ -916,7 +916,7 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 					if testing.expectf(t, cmd_err == .None, "GEMM %s cmd_begin: %s", spec.gemm_shader, vk_error_string(cmd_err)) {
 						cmd_bind_pipeline(&command, &pipe.pipeline)
 						if cmd_bind_buffers(&command, pipe.set, []^Buffer{&w_buf, &xm_buf, &y_buf}) == .None {
-							params := Qwen4_GEMM_IQ4_XS_Params{u32(rows), u32(cols), u32(tokens)}
+							params := Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 							cmd_push_constants(&command, &pipe.pipeline, &params, u32(size_of(params)))
 							cmd_dispatch(&command, u32((rows + 127) / 128), u32((tokens + 63) / 64))
 							if testing.expectf(t, cmd_end_and_submit(&command) == .None, "GEMM %s submit failed", spec.gemm_shader) {

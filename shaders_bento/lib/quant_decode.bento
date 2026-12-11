@@ -373,7 +373,7 @@ export fn stage_q4_k_words(
 	packed[1] = qs.y;
 	packed[2] = qs.z;
 	packed[3] = qs.w;
-	for let d: u32 = 0; d < 4; d += 1 {
+	const for let d: u32 = 0; d < 4; d += 1 {
 		stage_k_word(tile_w, slot, d, decode_q4_word(packed[d], ks));
 	}
 }
@@ -479,7 +479,7 @@ export fn stage_q6_k_words(
 	let shift_low = (quarter >> 1) * 2;
 	let shift_high = shift_low + 4;
 	let ks = decode_q6_scales_words(w_scale[0], w_scale[1], w_scale[2], w_d, w_shift, quarter);
-	for let w4: u32 = 0; w4 < 4; w4 += 1 {
+	const for let w4: u32 = 0; w4 < 4; w4 += 1 {
 		let ql = funnel_u32(w_ql[w4], w_ql[w4 + 1], w_shift);
 		let qh = funnel_u32(w_qh[w4], w_qh[w4 + 1], w_shift);
 		let word = decode_q6_word(ql, qh, shift_low, shift_high, ks.scale_low, ks.scale_high, ks.nbias_low, ks.nbias_high);
@@ -576,9 +576,10 @@ export fn stage_iq3_s_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sub = load_iq3_s_sub(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, sub.db, decode_iq3_s_8(sub, iq_grid, l));
 	}
 }
@@ -663,7 +664,7 @@ export fn stage_q8_0_words(
 	let payload_shift = 16 - scale_shift;
 	let carry_mask = 0xffff >> scale_shift;
 	let d = std::unpack_half2x16(w_q8[0] >> scale_shift).x;
-	for let w: u32 = 0; w < 8; w += 1 {
+	const for let w: u32 = 0; w < 8; w += 1 {
 		let packed = q8_0_carry_word(w_q8[w], w_q8[w + 1], payload_shift, carry_mask);
 		let q = unpack_i8x4(packed) * d;
 		tile_w[slot + w * 2] = q.xy;
@@ -745,7 +746,7 @@ export fn stage_q5_k_words(
 	fifth[1] = qh.y;
 	fifth[2] = qh.z;
 	fifth[3] = qh.w;
-	for let d: u32 = 0; d < 4; d += 1 {
+	const for let d: u32 = 0; d < 4; d += 1 {
 		stage_k_word(tile_w, slot, d, decode_q5_word(packed[d], fifth[d], shift_low, shift_high, ks));
 	}
 }
@@ -804,9 +805,10 @@ export fn stage_iq2_s_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sub = load_iq2_s_sub(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, l < 2 ? sub.db0 : sub.db1, decode_iq2_s_8(sub, iq_grid, l));
 	}
 }
@@ -862,9 +864,10 @@ export fn stage_iq3_xxs_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sub = load_iq3_xxs_sub(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, sub.db, decode_iq3_xxs_8(sub, iq_grid, l));
 	}
 }
@@ -914,9 +917,10 @@ export fn stage_iq2_xxs_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sub = load_iq2_xxs_sub(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, sub.db, decode_iq2_xxs_8(sub, iq_grid, l));
 	}
 }
@@ -970,9 +974,10 @@ export fn stage_iq2_xs_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sc = load_iq2_xs_scales(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, l < 2 ? sc.db0 : sc.db1, decode_iq2_xs_8(weights, iq_grid, bbase, ib32, l));
 	}
 }
@@ -1074,10 +1079,11 @@ export fn stage_iq4_xs_32_grid(
 	grid: &workgroup [array; const N]u32,
 	block_word: u32,
 	sub: u32,
+	first: u32, count: u32,
 ) {
 	let scale = decode_iq4_xs_scale(weights, block_word, sub);
 	let q_base = block_word + 2 + sub * 4;
-	for let w: u32 = 0; w < 4; w += 1 {
+	for let w: u32 = first; w < first + count; w += 1 {
 		let p = unpack_iq4_word_grid(weights[q_base + w], grid);
 		tile_w[slot + w * 2] = p.v0.xy * scale;
 		tile_w[slot + w * 2 + 1] = p.v0.zw * scale;
@@ -1143,7 +1149,7 @@ export fn stage_bf16_words(
 	slot: u32,
 	w_bf16: &thread [array; 16]u32,
 ) {
-	for let w: u32 = 0; w < 16; w += 1 {
+	const for let w: u32 = 0; w < 16; w += 1 {
 		tile_w[slot + w] = unpack_bf16x2(w_bf16[w]);
 	}
 }
@@ -1244,9 +1250,10 @@ export fn stage_iq1_m_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sub = load_iq1_m_sub(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, l < 2 ? sub.dl1 : sub.dl2, decode_iq1_m_8(sub, iq_grid, l));
 	}
 }
@@ -1299,9 +1306,10 @@ export fn stage_iq1_s_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32,
+	first: u32, count: u32,
 ) {
 	let sub = load_iq1_s_sub(weights, bbase, ib32);
-	for let l: u32 = 0; l < 4; l += 1 {
+	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, sub.dl, decode_iq1_s_8(sub, iq_grid, l));
 	}
 }
@@ -1410,6 +1418,7 @@ export fn stage_slice(
 	weights: &storage [array; _]u32,
 	row_base_bytes: u32,
 	slice: u32,
+	first: u32, count: u32,
 	grid: &workgroup [array; const N]u32,
 	const FMT: Format,
 	const BLOCK_BYTES: u32,
@@ -1445,7 +1454,7 @@ export fn stage_slice(
 		stage_q6_k_words(tile, slot, &w_ql, &w_qh, &w_scale, w_d, shift, quarter);
 	} else const if FMT == .IQ3_S {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq3_s_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq3_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else const if FMT == .Q8_0 {
 		let bbase = row_base_bytes + slice * BLOCK_BYTES;
 		let word_base = bbase >> 2;
@@ -1464,19 +1473,19 @@ export fn stage_slice(
 		stage_q5_k_words(tile, slot, header, qh, qs, vec_in_block >> 1);
 	} else const if FMT == .IQ2_S {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq2_s_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq2_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else const if FMT == .IQ3_XXS {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq3_xxs_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq3_xxs_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else const if FMT == .IQ2_XXS {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq2_xxs_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq2_xxs_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else const if FMT == .IQ2_XS {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq2_xs_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq2_xs_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else const if FMT == .IQ4_XS {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq4_xs_32_grid(tile, slot, weights, grid, bbase >> 2, slice & 7);
+		stage_iq4_xs_32_grid(tile, slot, weights, grid, bbase >> 2, slice & 7, first, count);
 	} else const if FMT == .BF16 {
 		let bbase = row_base_bytes + slice * BLOCK_BYTES;
 		let word_base = bbase >> 2;
@@ -1490,10 +1499,10 @@ export fn stage_slice(
 		stage_f32_32(tile, slot, weights, bbase >> 2);
 	} else const if FMT == .IQ1_M {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq1_m_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq1_m_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
-		stage_iq1_s_32(tile, slot, weights, grid, bbase, slice & 7);
+		stage_iq1_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	}
 }
 

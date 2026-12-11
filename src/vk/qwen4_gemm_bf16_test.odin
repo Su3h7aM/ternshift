@@ -7,12 +7,6 @@ import "core:testing"
 import "../cpu"
 import "../quant"
 
-Qwen4_GEMM_BF16_Params :: struct #packed {
-	rows:   u32,
-	cols:   u32,
-	tokens: u32,
-}
-
 QWEN4_GEMM_BF16_ROWS_PER_GROUP :: 128
 QWEN4_GEMM_BF16_TOKENS_PER_GROUP :: 64
 QWEN4_GEMM_BF16_WARMUP_DISPATCHES :: 8
@@ -20,7 +14,7 @@ QWEN4_GEMM_BF16_BENCH_DISPATCHES :: 8
 QWEN4_GEMM_BF16_BENCH_PASSES :: 3
 
 qwen4_gemm_bf16_dispatch :: proc(command: ^Command, pipeline: ^Compute_Pipeline, rows, cols, tokens: int) {
-	params := Qwen4_GEMM_BF16_Params{u32(rows), u32(cols), u32(tokens)}
+	params := Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 	cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	cmd_dispatch(
 		command,
@@ -176,7 +170,7 @@ qwen4_gemm_bf16_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 		return
 	}
 	defer vk_destroy(&ctx)
-	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_gemm_bf16.spv", 3, u32(size_of(Qwen4_GEMM_BF16_Params)))
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "gemm_bf16.spv", 3, u32(size_of(Gemm_Params)))
 	if !ok {
 		return
 	}
@@ -223,7 +217,7 @@ qwen4_gemm_bf16_timestamp_benchmark :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 	fmt.printfln("BF16 GEMM benchmark device: %s", device_name(&ctx))
-	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qwen4_gemm_bf16.spv", 3, u32(size_of(Qwen4_GEMM_BF16_Params)))
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "gemm_bf16.spv", 3, u32(size_of(Gemm_Params)))
 	if !ok {
 		return
 	}
