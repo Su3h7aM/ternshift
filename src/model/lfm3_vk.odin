@@ -170,6 +170,8 @@ LFM3_VK_ATTN_PREFILL_TILE :: 32
 LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: LFM3_VK_MAX_BATCH
 LFM3_VK_BALANCED_PREFILL_TOKENS :: 64
 LFM3_VK_BALANCED_PREFILL_LAYERS :: 4
+LFM3_VK_WIDE_PREFILL_LAYERS :: 2
+LFM3_VK_WIDE_PREFILL_SEED_CONTEXT :: 2048
 LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
 
 // LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM is the widest head the tiled prefill kernel
@@ -310,6 +312,7 @@ LFM3_Vk_Options :: struct {
 	profile:      bool,
 	low_priority: bool,
 	score_batch:  int,
+	wide_prefill: bool,
 	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
@@ -565,6 +568,7 @@ LFM3_Vk_Executor :: struct {
 	submission_failed: bool,
 	prefill_budgets: [2]vk.Submit_Budget,
 	prefill_timing:  [2]vk.Submission_Sample,
+	wide_prefill:    bool,
 
 	token_embd:  Gpu_Tensor,
 	output_norm: Gpu_Tensor,
@@ -1000,6 +1004,7 @@ lfm3_vk_init :: proc(
 	ex.max_batch = options.max_batch > 0 ? options.max_batch : LFM3_VK_MAX_BATCH
 	ex.max_batch = max(ex.max_batch, LFM3_VK_GEMM_TILE)
 	ex.score_batch = min(max(options.score_batch, 0), ex.max_batch)
+	ex.wide_prefill = options.wide_prefill
 
 	defer if err != .None {
 		lfm3_vk_destroy(ex)
@@ -2529,7 +2534,7 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, gemm_set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups_x, groups_y)
+	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * weight.bytes)
 }
 
 // LFM3_VK_KV_CACHE_F16 selects the packed binary16 device KV cache (two values
@@ -3212,12 +3217,18 @@ lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_r
 	}
 	request := min(requested, cap_rows)
 	policy := vk.submit_policy(balanced)
-	if ex.prefill_budgets[0].policy != policy {
+	if ex.prefill_budgets[1].policy != policy {
 		// Start conservatively from the safe 2 GiB seed before any GPU timing exists,
 		// and allow growth up to 512 rows once measured 4-layer slice timings fit the budget.
 		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
 		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK * 8
 		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
+		if ex.wide_prefill && !balanced {
+			wide_policy := policy
+			wide_policy.target_ns = 45_000_000
+			wide_seed := u64(cap_rows) * lfm3_vk_prefill_work(&ex.cfg, LFM3_VK_WIDE_PREFILL_SEED_CONTEXT, false)
+			ex.prefill_budgets[0] = vk.submit_budget_init(wide_policy, wide_seed, class_max)
+		}
 	}
 	work := lfm3_vk_prefill_work(&ex.cfg, pos + request, score_rows)
 	return vk.submit_budget_rows(ex.prefill_budgets[int(score_rows)], request, int(ex.ctx.caps.max_compute_workgroup_count[1]), work)
@@ -3256,8 +3267,8 @@ lfm3_vk_recorded_matches :: proc(
 }
 
 @(private)
-lfm3_vk_prefill_slice_end :: proc(first_layer, block_count: int) -> int {
-	return min(first_layer + LFM3_VK_BALANCED_PREFILL_LAYERS, block_count)
+lfm3_vk_prefill_slice_end :: proc(first_layer, block_count: int, layers := LFM3_VK_BALANCED_PREFILL_LAYERS) -> int {
+	return min(first_layer + layers, block_count)
 }
 
 // lfm3_vk_run_step submits one step and, while it runs on the GPU, records the
@@ -3282,14 +3293,18 @@ lfm3_vk_run_step :: proc(
 		ex.prefill_timing[0].duration = {}
 		ex.prefill_timing[1].duration = {}
 		ex.recorded_slot = -1
-		// Ping-pong double-buffer the 4-layer slices across the two command
+		// Ping-pong layer slices across the two command
 		// slots so the next slice is recorded and queued while the previous
 		// slice is still executing on the GPU (zero GPU-idle gaps).
 		overlap := !ex.profile.enabled
 		prev_slot := -1
 		prev_first_layer := 0
-		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += LFM3_VK_BALANCED_PREFILL_LAYERS {
-			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count)
+		slice_layers := LFM3_VK_BALANCED_PREFILL_LAYERS
+		if ex.wide_prefill && !ex.ctx.low_priority && score_rows == 0 {
+			slice_layers = LFM3_VK_WIDE_PREFILL_LAYERS
+		}
+		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
+			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count, slice_layers)
 			cur_sample := &ex.prefill_timing[slot]
 			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Split)
 			if command_err != .None {
