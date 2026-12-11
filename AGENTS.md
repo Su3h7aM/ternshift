@@ -33,6 +33,12 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
 - Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
 
+## Repository content
+
+- The repository is public. Everything in it, code, tests, scripts and docs, must work and make sense for someone who clones it on another machine.
+- Never reference paths or files that exist only on one machine: home directories, `~/.cache`, `/tmp` outputs, local model folders, other local checkouts or agent worktrees and handoff notes. Code finds models and data through CLI options, environment variables or XDG directories, and tests skip with a clear message when a model is not configured.
+- If a file is needed to understand or reproduce something, commit it to the repository, but only when it is important to the project. Otherwise put the relevant fact in the text (a number, a commit id, an upstream URL) instead of pointing at the file.
+
 ## Pre-release freedom
 
 - The engine has no release and no users yet. Backward compatibility is not a constraint: rewrite or refactor internals, file names, kernel structure, CLI details and APIs whenever it makes the engine faster, more efficient or simpler to maintain. The rules in the other sections still apply.
