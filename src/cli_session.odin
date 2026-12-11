@@ -805,7 +805,7 @@ session_forward_tokens :: proc(
 				start_pos,
 				compute_logits = compute_last_logits,
 			)
-			qwen4_vk_check(err, "prefill")
+			qwen4_vk_check(err, "prefill", &engine.exec)
 			return logits
 		}
 		logits, err := model.qwen4_vk_hybrid_forward_tokens(
@@ -818,7 +818,7 @@ session_forward_tokens :: proc(
 			start_pos,
 			compute_last_logits,
 		)
-		qwen4_vk_check(err, "prefill")
+		qwen4_vk_check(err, "prefill", &engine.exec)
 		return logits
 	}
 	return nil
@@ -863,7 +863,7 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 			position,
 			true,
 		)
-		qwen4_vk_check(err, "decode")
+		qwen4_vk_check(err, "decode", &engine.exec)
 		return logits
 	}
 	return nil
@@ -889,7 +889,7 @@ session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i3
 			token,
 			position,
 		)
-		qwen4_vk_check(err, "decode")
+		qwen4_vk_check(err, "decode", &engine.exec)
 		return next
 	}
 	return argmax_token(session_forward_token(session, token, position))
@@ -963,7 +963,7 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 			start_pos,
 			all_logits = out,
 		)
-		qwen4_vk_check(err, "perplexity scoring")
+		qwen4_vk_check(err, "perplexity scoring", &engine.exec)
 	}
 }
 
@@ -1112,10 +1112,14 @@ session_vocab_size :: proc(session: ^Session) -> int {
 // qwen4_vk_check turns a hybrid executor failure into a CLI failure with the
 // stage that hit it.
 @(private)
-qwen4_vk_check :: proc(err: model.Qwen4_Vk_Hybrid_Error, stage: string) {
-	if err != .None {
-		fail(fmt.tprintf("Qwen4 %s failed: %s", stage, model.qwen4_vk_hybrid_error_string(err)))
+qwen4_vk_check :: proc(err: model.Qwen4_Vk_Hybrid_Error, stage: string, executor: ^model.Qwen4_Vk_Hybrid_Executor = nil) {
+	if err == .None {
+		return
 	}
+	if err == .Vulkan && executor != nil {
+		fail(fmt.tprintf("Qwen4 %s failed: %s (%s)", stage, model.qwen4_vk_hybrid_error_string(err), vk.vk_error_string(executor.last_vk_error)))
+	}
+	fail(fmt.tprintf("Qwen4 %s failed: %s", stage, model.qwen4_vk_hybrid_error_string(err)))
 }
 
 @(private)

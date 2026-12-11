@@ -180,8 +180,14 @@ test_qwen4_vk_decode_graph_predicated_mixed_residency :: proc(t: ^testing.T) {
 	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = false)
 }
 
+// A miss in the last layer leaves only the tail to resubmit.
+@(test)
+test_qwen4_vk_decode_graph_predicated_last_layer_miss :: proc(t: ^testing.T) {
+	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = false, last_layer_miss = true)
+}
+
 @(private = "file")
-run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool) {
+run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool, last_layer_miss := false) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {
 		return
@@ -205,6 +211,9 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		return
 	}
 	placements := [?][2]int{{0, 0}, {1, 0}, {1, 1}}
+	if last_layer_miss {
+		placements = {{0, 0}, {0, 1}, {1, 0}}
+	}
 	for placement, slab in placements {
 		layer, expert := placement[0], placement[1]
 		if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
@@ -251,6 +260,9 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(len(tokens)*len(placements)))
 	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(len(tokens)))
 	testing.expect_value(t, executor.decode_graph.layers[0].route.reuse_count, u64(1))
+	if last_layer_miss {
+		testing.expect_value(t, executor.decode_graph.resumes, 1)
+	}
 	testing.expect_value(t, executor.decode_graph.layers[1].route.reuse_count, u64(len(tokens)))
 	for &layer in executor.decode_graph.layers {
 		testing.expect_value(t, layer.experts.reuse_count, u64(1))

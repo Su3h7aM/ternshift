@@ -596,16 +596,22 @@ qwen4_vk_decode_graph_run_predicated :: proc(
 			graph.chain[count+1] = slots.experts.buffer
 			count += 2
 		}
-		if submit_err := vk.cmd_submit_reuse_chain(&executor.ctx, graph.chain[:count], last); submit_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+		if count > 0 {
+			if submit_err := vk.cmd_submit_reuse_chain(&executor.ctx, graph.chain[:count], last); submit_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+			}
+			graph.pending = last
+			graph.chain_first = start
+			executor.counters.expert_dispatches += u64((layers-start)*(2*len(graph.groups)+5))
 		}
-		graph.pending = last
-		graph.chain_first = start
-		executor.counters.expert_dispatches += u64((layers-start)*(2*len(graph.groups)+5))
 		if submit_err := vk.cmd_submit_reuse(&executor.ctx, &graph.tail); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 		}
 		graph.pending = &graph.tail
+		if count == 0 {
+			// The miss was in the last layer: only the tail was left.
+			return .None
+		}
 		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, last); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
