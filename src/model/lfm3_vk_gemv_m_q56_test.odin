@@ -654,26 +654,12 @@ test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
 		}
 		defer gemv_m_q56_harness_destroy(&harness)
 
-		single, single_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 1, GEMV_M_Q56_BENCH_DISPATCHES)
-		if !single_ok {
+		label := fmt.tprintf("%s %dx%d", gemv_m_q56_kind_name(shape.kind), shape.n, shape.k)
+		timing, measured := gemv_m_measure(t, &harness, label, shape.n, shape.k, GEMV_M_Q56_BENCH_DISPATCHES, gemv_m_q56_bench)
+		if !measured {
 			return
 		}
-		two, two_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 2, GEMV_M_Q56_BENCH_DISPATCHES)
-		if !two_ok {
-			return
-		}
-		three, three_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 3, GEMV_M_Q56_BENCH_DISPATCHES)
-		if !three_ok {
-			return
-		}
-		four, four_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 4, GEMV_M_Q56_BENCH_DISPATCHES)
-		if !four_ok {
-			return
-		}
-		five, five_ok := gemv_m_q56_bench(t, &harness, shape.n, shape.k, 5, GEMV_M_Q56_BENCH_DISPATCHES)
-		if !five_ok {
-			return
-		}
+		single, two, three, four, five := timing.ms[0], timing.ms[1], timing.ms[2], timing.ms[3], timing.ms[4]
 		fmt.printfln(
 			"GEMV M %s %dx%d us: M=1 %.2f | M=2 %.2f | M=3 %.2f | M=4 %.2f | M=5 %.2f",
 			gemv_m_q56_kind_name(shape.kind),
@@ -685,8 +671,7 @@ test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
 			four * 1e3,
 			five * 1e3,
 		)
-		ratio_four := four / math.max(single, 1e-9)
-		ratio_five := five / math.max(single, 1e-9)
+		ratio_four, ratio_five := timing.ratio[3], timing.ratio[4]
 		fmt.printfln(
 			"GEMV M %s %dx%d: M=1 %.4f ms | M=4 %.4f ms (%.3fx, target 1.25x) | M=5 %.4f ms (%.3fx)",
 			gemv_m_q56_kind_name(shape.kind),

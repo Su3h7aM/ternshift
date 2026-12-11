@@ -37,6 +37,69 @@ GEMV_M_WEIGHT_TAIL_BYTES :: 16
 // timed dispatch writes its own output block so dispatches cannot alias.
 GEMV_M_WARMUP_DISPATCHES :: 400
 GEMV_M_BENCH_DISPATCHES :: 25
+GEMV_M_BENCH_SAMPLES :: 7
+
+Gemv_M_Timing :: struct {
+	ms:    [GEMV_M_MAX]f64,
+	ratio: [GEMV_M_MAX]f64,
+}
+
+gemv_m_timing_medians :: proc(samples: [GEMV_M_BENCH_SAMPLES][GEMV_M_MAX]f64) -> (timing: Gemv_M_Timing) {
+	for column in 0 ..< GEMV_M_MAX {
+		durations, ratios: [GEMV_M_BENCH_SAMPLES]f64
+		for sample, round in samples {
+			durations[round] = sample[column]
+			ratios[round] = sample[column] / sample[0]
+		}
+		slice.sort(durations[:])
+		slice.sort(ratios[:])
+		timing.ms[column] = durations[GEMV_M_BENCH_SAMPLES / 2]
+		timing.ratio[column] = ratios[GEMV_M_BENCH_SAMPLES / 2]
+	}
+	return
+}
+
+gemv_m_measure :: proc(
+	t: ^testing.T,
+	harness: ^$Harness,
+	shape_label: string,
+	rows, columns, dispatches: int,
+	bench: proc(^testing.T, ^Harness, int, int, int, int) -> (f64, bool),
+) -> (timing: Gemv_M_Timing, ok: bool) {
+	samples: [GEMV_M_BENCH_SAMPLES][GEMV_M_MAX]f64
+	for round in 0 ..< GEMV_M_BENCH_SAMPLES {
+		for index in 0 ..< GEMV_M_MAX {
+			column := (index + round) % GEMV_M_MAX
+			elapsed, measured := bench(t, harness, rows, columns, column + 1, dispatches)
+			if !measured {
+				return {}, false
+			}
+			samples[round][column] = elapsed
+		}
+		fmt.printfln(
+			"GEMV M %s sample %d/%d: M4/M1 %.3fx | M5/M1 %.3fx",
+			shape_label, round + 1, GEMV_M_BENCH_SAMPLES,
+			samples[round][3] / samples[round][0], samples[round][4] / samples[round][0],
+		)
+	}
+	return gemv_m_timing_medians(samples), true
+}
+
+@(test)
+test_lfm3_gemv_m_timing_medians :: proc(t: ^testing.T) {
+	samples := [GEMV_M_BENCH_SAMPLES][GEMV_M_MAX]f64{
+		{100, 200, 300, 100, 200},
+		{10, 20, 30, 25, 30},
+		{20, 40, 60, 50, 60},
+		{30, 60, 90, 72, 90},
+		{1, 2, 3, 20, 40},
+		{40, 80, 120, 100, 120},
+		{50, 100, 150, 130, 150},
+	}
+	result := gemv_m_timing_medians(samples)
+	testing.expect_value(t, result.ms, [GEMV_M_MAX]f64{30, 60, 90, 72, 90})
+	testing.expect_value(t, result.ratio, [GEMV_M_MAX]f64{1, 2, 3, 2.5, 3})
+}
 
 // Gemv_M_Params mirrors layout(push_constant) in the shader.
 Gemv_M_Params :: struct {
@@ -506,33 +569,39 @@ gemv_m_bench :: proc(
 	}
 	defer vk.destroy_timestamp_queries(h.ctx, &queries)
 
-	command, command_err := vk.cmd_begin(h.ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "gemv m bench command buffer: %s", vk.vk_error_string(command_err))
-		return 0, false
-	}
-	vk.cmd_reset_timestamps(&command, &queries)
-	vk.cmd_bind_pipeline(&command, gemv_m_harness_pipeline(h, m))
-	if bind_err := vk.cmd_bind_buffers(
-		&command,
-		h.set,
-		[]^vk.Buffer{&h.weights, &h.x, &h.y},
-	); bind_err != .None {
-		vk.cmd_cancel(&command)
-		testing.expectf(t, false, "gemv m bench descriptor bind: %s", vk.vk_error_string(bind_err))
-		return 0, false
-	}
-	for index in 0 ..< GEMV_M_WARMUP_DISPATCHES {
-		gemv_m_record(&command, h, n, k, m, 0, (index & 1) * n * m)
-	}
-	vk.cmd_write_timestamp(&command, &queries, 0)
-	for index in 0 ..< repeats {
-		gemv_m_record(&command, h, n, k, m, 0, index * n * m)
-	}
-	vk.cmd_write_timestamp(&command, &queries, 1)
-	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "gemv m bench submit: %s", vk.vk_error_string(submit_err))
-		return 0, false
+	warmup_submits := (GEMV_M_WARMUP_DISPATCHES + repeats - 1) / repeats
+	for submit in 0 ..= warmup_submits {
+		timed := submit == warmup_submits
+		command, command_err := vk.cmd_begin(h.ctx)
+		if command_err != .None {
+			testing.expectf(t, false, "gemv m bench command buffer: %s", vk.vk_error_string(command_err))
+			return 0, false
+		}
+		vk.cmd_bind_pipeline(&command, gemv_m_harness_pipeline(h, m))
+		if bind_err := vk.cmd_bind_buffers(
+			&command,
+			h.set,
+			[]^vk.Buffer{&h.weights, &h.x, &h.y},
+		); bind_err != .None {
+			vk.cmd_cancel(&command)
+			testing.expectf(t, false, "gemv m bench descriptor bind: %s", vk.vk_error_string(bind_err))
+			return 0, false
+		}
+		if timed {
+			vk.cmd_reset_timestamps(&command, &queries)
+			vk.cmd_write_timestamp(&command, &queries, 0)
+		}
+		dispatches := timed ? repeats : min(repeats, GEMV_M_WARMUP_DISPATCHES - submit * repeats)
+		for index in 0 ..< dispatches {
+			gemv_m_record(&command, h, n, k, m, 0, index * n * m)
+		}
+		if timed {
+			vk.cmd_write_timestamp(&command, &queries, 1)
+		}
+		if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
+			testing.expectf(t, false, "gemv m bench submit: %s", vk.vk_error_string(submit_err))
+			return 0, false
+		}
 	}
 
 	nanoseconds, elapsed_err := vk.elapsed_ns(h.ctx, queries, 0, 1)
@@ -576,26 +645,12 @@ test_lfm3_vk_gemv_m_bench :: proc(t: ^testing.T) {
 		}
 		defer gemv_m_harness_destroy(&harness)
 
-		single, single_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 1, GEMV_M_BENCH_DISPATCHES)
-		if !single_ok {
+		label := fmt.tprintf("%dx%d", shape.n, shape.k)
+		timing, measured := gemv_m_measure(t, &harness, label, shape.n, shape.k, GEMV_M_BENCH_DISPATCHES, gemv_m_bench)
+		if !measured {
 			return
 		}
-		two, two_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 2, GEMV_M_BENCH_DISPATCHES)
-		if !two_ok {
-			return
-		}
-		three, three_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 3, GEMV_M_BENCH_DISPATCHES)
-		if !three_ok {
-			return
-		}
-		four, four_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 4, GEMV_M_BENCH_DISPATCHES)
-		if !four_ok {
-			return
-		}
-		five, five_ok := gemv_m_bench(t, &harness, shape.n, shape.k, 5, GEMV_M_BENCH_DISPATCHES)
-		if !five_ok {
-			return
-		}
+		single, two, three, four, five := timing.ms[0], timing.ms[1], timing.ms[2], timing.ms[3], timing.ms[4]
 		fmt.printfln(
 			"GEMV M %dx%d us: M=1 %.2f | M=2 %.2f | M=3 %.2f | M=4 %.2f | M=5 %.2f",
 			shape.n,
@@ -606,8 +661,7 @@ test_lfm3_vk_gemv_m_bench :: proc(t: ^testing.T) {
 			four * 1e3,
 			five * 1e3,
 		)
-		ratio_four := four / math.max(single, 1e-9)
-		ratio_five := five / math.max(single, 1e-9)
+		ratio_four, ratio_five := timing.ratio[3], timing.ratio[4]
 		fmt.printfln(
 			"GEMV M %dx%d: M=1 %.4f ms | M=4 %.4f ms (%.3fx, target 1.25x) | M=5 %.4f ms (%.3fx)",
 			shape.n,
