@@ -717,7 +717,11 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.grouped_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		for &pipeline in batch.indexed_pipes {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
 		vk.destroy_buffer(&executor.ctx, &batch.grouped_tiles)
+		vk.destroy_buffer(&executor.ctx, &batch.row_ids_b)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_prefill_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
