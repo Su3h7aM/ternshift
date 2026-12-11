@@ -340,6 +340,24 @@ lfm3_vk_forward_greedy_chain :: proc(
 	generated: int,
 	err: LFM3_Vk_Error,
 ) {
+	stop_tokens := [1]i32{eos_token}
+	return lfm3_vk_forward_greedy_chain_stops(
+		ex, chain, initial_token, start_pos, out_tokens, stop_tokens[:] if eos_token >= 0 else nil, max_steps,
+	)
+}
+
+@(private)
+lfm3_vk_forward_greedy_chain_stops :: proc(
+	ex: ^LFM3_Vk_Executor,
+	chain: ^LFM3_Vk_Chain,
+	initial_token: i32,
+	start_pos: int,
+	out_tokens, stop_tokens: []i32,
+	max_steps: int,
+) -> (
+	generated: int,
+	err: LFM3_Vk_Error,
+) {
 	generated = 0
 	if ex == nil || chain == nil {
 		return 0, .Invalid_Argument
@@ -408,7 +426,7 @@ lfm3_vk_forward_greedy_chain :: proc(
 
 		chain.timing.duration = {}
 		vk.cmd_begin_submission_sample(&command, &chain.timing)
-		checkpoint_conv := eos_token >= 0 && chain.conv_checkpoints.handle != 0
+		checkpoint_conv := len(stop_tokens) > 0 && chain.conv_checkpoints.handle != 0
 		lfm3_vk_chain_record_step(ex, chain, &command, start_pos + chunk_start, false, 0)
 		for step in 1 ..< chunk {
 			if checkpoint_conv {
@@ -456,28 +474,39 @@ lfm3_vk_forward_greedy_chain :: proc(
 		out_tokens[chunk_start + chunk - 1] = lfm3_vk_chain_finish_partials(ex)
 		generated = chunk_start + chunk
 
-		if eos_token >= 0 {
+		if len(stop_tokens) > 0 {
 			for index in chunk_start ..< generated {
-				if out_tokens[index] == eos_token {
-					if checkpoint_conv && index + 1 < generated {
-						restore_slot := ex.active_slot
-						restore, restore_err := lfm3_vk_cmd_begin(ex, restore_slot)
-						if restore_err != .None {
-							return index + 1, restore_err
-						}
-						lfm3_vk_chain_copy_conv(ex, chain, &restore, index - chunk_start, true)
-						if submit_err := lfm3_vk_submit_async(ex, restore_slot); submit_err != .None {
-							return index + 1, submit_err
-						}
-						if wait_err := lfm3_vk_wait(ex, restore_slot); wait_err != .None {
-							return index + 1, wait_err
-						}
-						ex.active_slot = restore_slot ~ 1
-					}
-					return index + 1, .None
+				if !lfm3_vk_is_stop_token(out_tokens[index], stop_tokens) {
+					continue
 				}
+				if checkpoint_conv && index + 1 < generated {
+					restore_slot := ex.active_slot
+					restore, restore_err := lfm3_vk_cmd_begin(ex, restore_slot)
+					if restore_err != .None {
+						return index + 1, restore_err
+					}
+					lfm3_vk_chain_copy_conv(ex, chain, &restore, index - chunk_start, true)
+					if submit_err := lfm3_vk_submit_async(ex, restore_slot); submit_err != .None {
+						return index + 1, submit_err
+					}
+					if wait_err := lfm3_vk_wait(ex, restore_slot); wait_err != .None {
+						return index + 1, wait_err
+					}
+					ex.active_slot = restore_slot ~ 1
+				}
+				return index + 1, .None
 			}
 		}
 	}
 	return generated, .None
+}
+
+@(private)
+lfm3_vk_is_stop_token :: proc(token: i32, stop_tokens: []i32) -> bool {
+	for stop in stop_tokens {
+		if stop >= 0 && token == stop {
+			return true
+		}
+	}
+	return false
 }

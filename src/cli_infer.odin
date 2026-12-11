@@ -533,6 +533,7 @@ command_run :: proc(args: []string) {
 	if prompt_lookup.ready {
 		fmt.eprintfln("Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",
 			draft_stats.accepted, draft_stats.drafted, 100 * draft_stats.acceptance_rate, draft_stats.steps, draft_stats.avg_tokens_per_step)
+		fmt.eprintfln("Prompt lookup gate: %s", model.lfm3_vk_spec_gate_summary(&prompt_lookup, context.temp_allocator))
 	}
 	metrics_finish(session, "run", len(prompt_ids), cache_before, cache_at_capture)
 	report_stats(

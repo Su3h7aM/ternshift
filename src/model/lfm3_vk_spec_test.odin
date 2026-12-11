@@ -41,6 +41,7 @@ spec_test_init :: proc(
 	ex: ^LFM3_Vk_Executor,
 	spec: ^LFM3_Vk_Spec_State,
 	max_seq: int = 1024,
+	disable_gate := false,
 ) -> bool {
 	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
 		return false
@@ -48,7 +49,7 @@ spec_test_init :: proc(
 	if !vk_test_executor_init(t, ex, LFM3_VK_Q4_K_S_PATH, max_seq, 512, false) {
 		return false
 	}
-	err := lfm3_vk_spec_init(spec, ex, 4096, 4)
+	err := lfm3_vk_spec_init(spec, ex, 4096, 4, disable_gate = disable_gate)
 	testing.expectf(t, err == .None, "spec init: %s", lfm3_vk_error_string(err))
 	if err != .None {
 		lfm3_vk_destroy(ex)
@@ -108,7 +109,7 @@ spec_test_m1 :: proc(
 test_lfm3_vk_spec_greedy_parity :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	spec: LFM3_Vk_Spec_State
-	if !spec_test_init(t, &ex, &spec) {
+	if !spec_test_init(t, &ex, &spec, disable_gate = true) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)

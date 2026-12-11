@@ -96,7 +96,7 @@ usage:
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
       [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
-      [--accuracy exact|fast]
+      [--accuracy exact|fast] [--draft N]
       Score single-token continuations or generate greedily for each JSONL request.
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]

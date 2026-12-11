@@ -29,7 +29,10 @@ package model
 // the spec state before (or with) the executor: its descriptor sets live in
 // the executor's pool.
 
+import "core:fmt"
 import "core:mem"
+import "core:time"
+import "core:strings"
 import "vendor:vulkan"
 import vk "../vk"
 
@@ -65,9 +68,10 @@ Lfm3_Vk_Gemv_M_Params :: struct #packed {
 // Lfm3_Vk_Spec_Layer_Sets holds the per-layer descriptor sets of the
 // multi-vector GEMV pipelines. GEMV and GEMV_M own different descriptor set
 // layouts, so the executor's GEMV sets cannot be rebound to an M pipeline;
-// each matrix gets one M set here. `ds_conv_restore_steps[step]` is the
-// ShortConv rollback set whose `bcx` slice reads row `step` of this layer's
-// snapshot block, for replaying the conv over an accepted prefix.
+// each matrix gets one M set here. `ds_conv_restore` is the ShortConv rollback
+// set: its `bcx` slice is the layer's whole snapshot block, so one M-row conv
+// dispatch over rows `0 ..= accepted` replays the accepted prefix exactly (the
+// kernel loops tokens in-register, reading each row from the slice base).
 @(private)
 Lfm3_Vk_Spec_Layer_Sets :: struct {
 	ds_in_proj:    vulkan.DescriptorSet,
@@ -80,7 +84,44 @@ Lfm3_Vk_Spec_Layer_Sets :: struct {
 	ds_ffn_gate:   vulkan.DescriptorSet,
 	ds_ffn_up:     vulkan.DescriptorSet,
 	ds_ffn_down:   vulkan.DescriptorSet,
-	ds_conv_restore_steps: []vulkan.DescriptorSet,
+	ds_conv_restore: vulkan.DescriptorSet,
+}
+
+// LFM3_VK_SPEC_GATE_MAX_BACKOFF caps the SpecGate pause length: when no draft
+// length pays, drafting is suspended for 1, 2, 4, 8, then 16 steps before
+// each forced one-token re-probe, mirroring the Qwen4 gate.
+LFM3_VK_SPEC_GATE_MAX_BACKOFF :: 16
+
+// Per-round decay of the acceptance counts (about 20 drafted rounds of
+// memory) and the weight of each round-cost sample in the cost EMA.
+LFM3_VK_SPEC_GATE_DECAY :: f32(0.95)
+LFM3_VK_SPEC_GATE_COST_ALPHA :: 0.125
+LFM3_VK_SPEC_GATE_BASELINE_SAMPLES :: 3
+
+// Extra cost of each unmeasured verify column, relative to an M=1 step, until
+// a measurement replaces it. The Q4 GEMV-M microbenchmark shows a marginal
+// column near 0.4x of a full token, so 0.35 is a conservative prior.
+LFM3_VK_SPEC_GATE_COLUMN_PRIOR :: 0.35
+
+// Lfm3_Vk_Spec_Gate is the LFM3 draft-length governor. It picks each round's
+// draft length k to maximize expected emitted tokens per unit time, the
+// criterion of Leviathan et al. (2023), with measured inputs:
+//
+//   E[k] = 1 + sum_{j=1..k} prod_{i=1..j} alpha_i,   gain[k] = E[k] / C[k]
+//
+// C[k] is the measured mean round time with window k + 1 (draft, verify and
+// rollback), C[0] the measured wall time per chained plain token. k = 0 pauses drafting on
+// exponential backoff; each pause ends with a one-token probe.
+Lfm3_Vk_Spec_Gate :: struct {
+	enabled:       bool,
+	ema_m1_ns:     f64,
+	plain_samples: int,
+	cost_ns:       [LFM3_VK_SPEC_MAX_M + 1]f64,
+	proposed:      [LFM3_VK_SPEC_MAX_M - 1]f32,
+	accepted:      [LFM3_VK_SPEC_MAX_M - 1]f32,
+	backoff:       int,
+	pause_left:    int,
+	probe:         bool,
 }
 
 // LFM3_Vk_Spec_State is the pre-allocated speculative decoding state: the
@@ -96,7 +137,6 @@ LFM3_Vk_Spec_State :: struct {
 	allocator:           mem.Allocator,
 	drafter:             Ngram_Drafter,
 	max_draft:           int,
-	draft_width:         int,
 
 	gemv_m_q4:           vk.Compute_Pipeline,
 	gemv_m_q4_fixed:     [len(LFM3_Q4_GEMV_M_SHADERS)]vk.Compute_Pipeline,
@@ -119,7 +159,180 @@ LFM3_Vk_Spec_State :: struct {
 	draft:               []i32,
 	inputs:              []i32,
 	targets:             []i32,
+	gate:                Lfm3_Vk_Spec_Gate,
+	plain_chain:         LFM3_Vk_Chain,
 	ready:               bool,
+}
+
+// lfm3_vk_spec_gate_acceptance is the conditional acceptance estimate at
+// draft position `index`. Its one-sample prior is one half at the first
+// position and the previous position's estimate after it.
+@(private)
+lfm3_vk_spec_gate_acceptance :: proc(gate: ^Lfm3_Vk_Spec_Gate, index: int) -> f32 {
+	prior: f32 = 0.5
+	if index > 0 {
+		prior = lfm3_vk_spec_gate_acceptance(gate, index-1)
+	}
+	return (gate.accepted[index] + prior)/(gate.proposed[index] + 1)
+}
+
+// lfm3_vk_spec_gate_cost is C[k]: the measured mean round time for window
+// k + 1, or a linear extrapolation from the nearest shorter measured window.
+@(private)
+lfm3_vk_spec_gate_cost :: proc(gate: ^Lfm3_Vk_Spec_Gate, k: int) -> f64 {
+	if k == 0 {
+		return gate.ema_m1_ns
+	}
+	if cost := gate.cost_ns[k+1]; cost > 0 {
+		return cost
+	}
+	base_window, base_cost := 1, gate.ema_m1_ns
+	for window := k; window >= 2; window -= 1 {
+		if gate.cost_ns[window] > 0 {
+			base_window, base_cost = window, gate.cost_ns[window]
+			break
+		}
+	}
+	return base_cost + f64(k+1-base_window)*LFM3_VK_SPEC_GATE_COLUMN_PRIOR*gate.ema_m1_ns
+}
+
+// lfm3_vk_spec_gate_expected is E[k], the expected emitted tokens of a round
+// drafting k tokens.
+@(private)
+lfm3_vk_spec_gate_expected :: proc(gate: ^Lfm3_Vk_Spec_Gate, k: int) -> f32 {
+	expected, reach: f32 = 1, 1
+	for index in 0 ..< k {
+		reach *= lfm3_vk_spec_gate_acceptance(gate, index)
+		expected += reach
+	}
+	return expected
+}
+
+// lfm3_vk_spec_gate_draft_len picks the draft length in [0, max_draft] with
+// the best expected throughput. It drafts nothing until it has an M=1
+// baseline, and at least one token on a probe round.
+@(private)
+lfm3_vk_spec_gate_draft_len :: proc(gate: ^Lfm3_Vk_Spec_Gate, max_draft: int) -> int {
+	if max_draft <= 0 {
+		return 0
+	}
+	if gate == nil || !gate.enabled {
+		return max_draft
+	}
+	if gate.plain_samples < LFM3_VK_SPEC_GATE_BASELINE_SAMPLES || gate.pause_left > 0 {
+		return 0
+	}
+	best, best_gain := 0, f32(1)
+	for k in 1 ..= min(max_draft, LFM3_VK_SPEC_MAX_M-1) {
+		gain := lfm3_vk_spec_gate_expected(gate, k)*f32(gate.ema_m1_ns/lfm3_vk_spec_gate_cost(gate, k))
+		// Prefer the shorter draft unless the longer one is measurably better.
+		if gain > best_gain*1.01 {
+			best, best_gain = k, gain
+		}
+	}
+	if best == 0 && gate.probe {
+		return 1
+	}
+	return best
+}
+
+@(private)
+lfm3_vk_spec_gate_paused :: proc(gate: ^Lfm3_Vk_Spec_Gate) -> bool {
+	return gate != nil && gate.enabled && gate.pause_left > 0
+}
+
+// lfm3_vk_spec_gate_consume_pause spends the tokens emitted by a plain chunk.
+@(private)
+lfm3_vk_spec_gate_consume_pause :: proc(gate: ^Lfm3_Vk_Spec_Gate, written: int) {
+	if gate != nil && gate.pause_left > 0 {
+		gate.pause_left = max(0, gate.pause_left - written)
+		gate.probe = gate.pause_left == 0
+	}
+}
+
+// lfm3_vk_spec_gate_decline starts a backoff pause: no draft length pays.
+@(private)
+lfm3_vk_spec_gate_decline :: proc(gate: ^Lfm3_Vk_Spec_Gate) {
+	if gate == nil || !gate.enabled || gate.plain_samples < LFM3_VK_SPEC_GATE_BASELINE_SAMPLES {
+		return
+	}
+	pause := min(max(gate.backoff, 1), LFM3_VK_SPEC_GATE_MAX_BACKOFF)
+	gate.pause_left = pause
+	gate.backoff = min(pause*2, LFM3_VK_SPEC_GATE_MAX_BACKOFF)
+	gate.probe = false
+}
+
+// lfm3_vk_spec_gate_record_m1 seeds from the minimum of three plain chunks
+// before tracking wall time per emitted token with an EMA.
+@(private)
+lfm3_vk_spec_gate_record_m1 :: proc(gate: ^Lfm3_Vk_Spec_Gate, nanoseconds: f64) {
+	if gate == nil || !gate.enabled || nanoseconds <= 0 {
+		return
+	}
+	if gate.plain_samples < LFM3_VK_SPEC_GATE_BASELINE_SAMPLES {
+		gate.ema_m1_ns = nanoseconds if gate.plain_samples == 0 else min(gate.ema_m1_ns, nanoseconds)
+		gate.plain_samples += 1
+	} else {
+		gate.ema_m1_ns += LFM3_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-gate.ema_m1_ns)
+	}
+}
+
+// lfm3_vk_spec_gate_record_round folds one verified round into the model: a
+// round the gate chose itself (not a probe) resets the backoff.
+@(private)
+lfm3_vk_spec_gate_record_round :: proc(
+	gate: ^Lfm3_Vk_Spec_Gate, draft_len, accepted: int, nanoseconds: f64,
+) {
+	if gate == nil || !gate.enabled || draft_len <= 0 || draft_len > LFM3_VK_SPEC_MAX_M-1 || nanoseconds <= 0 {
+		return
+	}
+	window := draft_len + 1
+	if gate.cost_ns[window] <= 0 {
+		gate.cost_ns[window] = nanoseconds
+	} else {
+		gate.cost_ns[window] += LFM3_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-gate.cost_ns[window])
+	}
+	for index in 0 ..< LFM3_VK_SPEC_MAX_M-1 {
+		gate.proposed[index] *= LFM3_VK_SPEC_GATE_DECAY
+		gate.accepted[index] *= LFM3_VK_SPEC_GATE_DECAY
+	}
+	// Position i was evaluated only if every earlier draft was accepted, so
+	// positions 0 ..= accepted were reached (the rejected one included).
+	reached := draft_len
+	if accepted < draft_len {
+		reached = accepted + 1
+	}
+	for index in 0 ..< reached {
+		gate.proposed[index] += 1
+		if index < accepted {
+			gate.accepted[index] += 1
+		}
+	}
+	if !gate.probe {
+		gate.backoff = 1
+	}
+	gate.probe = false
+}
+
+// lfm3_vk_spec_gate_summary describes the governor's current model.
+lfm3_vk_spec_gate_summary :: proc(spec: ^LFM3_Vk_Spec_State, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	if spec == nil || !spec.gate.enabled {
+		fmt.sbprintf(&b, "off")
+		return strings.to_string(b)
+	}
+	gate := &spec.gate
+	fmt.sbprintf(&b, "plain %.2f ms/token", gate.ema_m1_ns/1e6)
+	for window in 2 ..= LFM3_VK_SPEC_MAX_M {
+		if cost := gate.cost_ns[window]; cost > 0 && gate.ema_m1_ns > 0 {
+			fmt.sbprintf(&b, ", M=%d %.2f ms (%.2fx)", window, cost/1e6, cost/gate.ema_m1_ns)
+		}
+	}
+	fmt.sbprintf(&b, ", acceptance")
+	for index in 0 ..< LFM3_VK_SPEC_MAX_M-1 {
+		fmt.sbprintf(&b, " %.2f", lfm3_vk_spec_gate_acceptance(gate, index))
+	}
+	return strings.to_string(b)
 }
 
 @(private)
@@ -171,6 +384,7 @@ lfm3_vk_spec_init :: proc(
 	exec: ^LFM3_Vk_Executor,
 	max_tokens: int,
 	max_draft: int = 4,
+	disable_gate := false,
 ) -> (
 	err: LFM3_Vk_Error,
 ) {
@@ -196,12 +410,16 @@ lfm3_vk_spec_init :: proc(
 		s.allocator = context.allocator
 	}
 	s.max_draft = max_draft
+	s.gate.enabled = !disable_gate
 	defer if err != .None {
 		lfm3_vk_spec_destroy(s)
 	}
 
 	if !ngram_drafter_init(&s.drafter, max_tokens, max_draft, s.allocator) {
 		return .Out_Of_Memory
+	}
+	if s.gate.enabled && !exec.profile.enabled {
+		lfm3_vk_chain_init(exec, &s.plain_chain) or_return
 	}
 
 	// The three multi-vector GEMV pipelines, shared by every layer's sets.
@@ -308,32 +526,30 @@ lfm3_vk_spec_init :: proc(
 			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_out_proj, layer.shortconv_out_proj, acts.q, acts.m); make_err != .None {
 				return make_err
 			}
-			sets.ds_conv_restore_steps = make([]vulkan.DescriptorSet, steps, s.allocator)
-			if sets.ds_conv_restore_steps == nil {
-				return .Out_Of_Memory
+			// One rollback set per conv layer: the whole `steps x 3*emb`
+			// snapshot block as `bcx` and row zero of the activation arena as
+			// `out_value`, so a single M-row dispatch replays any accepted
+			// prefix (see `lfm3_vk_spec_restore_conv`).
+			bcx_slice := Gpu_Slice {
+				buffer = &s.bcx_snapshots,
+				offset = s.bcx_offsets[layer_index],
+				size   = u64(steps * 3 * emb) * u64(size_of(f32)),
 			}
-			for step in 0 ..< steps {
-				bcx_slice := Gpu_Slice {
-					buffer = &s.bcx_snapshots,
-					offset = s.bcx_offsets[layer_index] + u64(step * 3 * emb) * u64(size_of(f32)),
-					size   = u64(3 * emb) * u64(size_of(f32)),
-				}
-				q_slice := Gpu_Slice {
-					buffer = &exec.act_buffer,
-					offset = acts.q.offset + u64(step * acts.q.cols) * u64(size_of(f32)),
-					size   = acts.q.bytes - u64(step * acts.q.cols) * u64(size_of(f32)),
-				}
-				if make_err := lfm3_vk_make_set_into(
-					exec,
-					&exec.pipes.shortconv,
-					&sets.ds_conv_restore_steps[step],
-					bcx_slice,
-					lfm3_vk_gpu_slice(exec, layer.conv_state),
-					lfm3_vk_gpu_slice(exec, layer.shortconv_conv),
-					q_slice,
-				); make_err != .None {
-					return make_err
-				}
+			q_slice := Gpu_Slice {
+				buffer = &exec.act_buffer,
+				offset = acts.q.offset,
+				size   = u64(steps * acts.q.cols) * u64(size_of(f32)),
+			}
+			if make_err := lfm3_vk_make_set_into(
+				exec,
+				&exec.pipes.shortconv,
+				&sets.ds_conv_restore,
+				bcx_slice,
+				lfm3_vk_gpu_slice(exec, layer.conv_state),
+				lfm3_vk_gpu_slice(exec, layer.shortconv_conv),
+				q_slice,
+			); make_err != .None {
+				return make_err
 			}
 		case .Full_Attn, .SWA_Attn:
 			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_q, layer.attn_q, acts.h, acts.q); make_err != .None {
@@ -439,6 +655,7 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 	if allocator.procedure == nil {
 		allocator = context.allocator
 	}
+	lfm3_vk_chain_destroy(s.exec, &s.plain_chain)
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
 		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q4)
@@ -454,11 +671,6 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 		vk.destroy_buffer(ctx, &s.bcx_snapshots)
 	}
 	ngram_drafter_destroy(&s.drafter)
-	for &sets in s.layer_sets {
-		if len(sets.ds_conv_restore_steps) > 0 {
-			delete(sets.ds_conv_restore_steps, allocator)
-		}
-	}
 	if len(s.layer_sets) > 0 {
 		delete(s.layer_sets, allocator)
 	}
@@ -756,7 +968,7 @@ lfm3_vk_spec_finish_slot :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_Stat
 }
 
 // lfm3_vk_spec_verify feeds `inputs` at positions `pos ..< pos + len(inputs)`
-// as one M-row forward in layer slices and writes each row's greedy
+// as one M-row forward in a single submission and writes each row's greedy
 // argmax into `out_targets`. `out_targets[i]` is the target's token after the
 // first i inputs beyond the first — the layout `spec_verify_greedy` expects.
 @(private)
@@ -778,32 +990,26 @@ lfm3_vk_spec_verify :: proc(
 		ids[step] = u32(token)
 	}
 
-	LAYERS_PER_SUBMIT :: 4
-	for first_layer := 0; first_layer <= ex.cfg.block_count; first_layer = min(first_layer + LAYERS_PER_SUBMIT, ex.cfg.block_count) {
-		slot := ex.active_slot
-		command, command_err := lfm3_vk_cmd_begin(ex, slot)
-		if command_err != .None {
-			return command_err
-		}
-		head := first_layer == ex.cfg.block_count
-		if head {
-			lfm3_vk_spec_record_head(ex, spec, &command, len(inputs))
-		} else {
-			end_layer := min(first_layer + LAYERS_PER_SUBMIT, ex.cfg.block_count)
-			lfm3_vk_spec_record_verify(ex, spec, &command, len(inputs), pos, first_layer, end_layer)
-		}
-		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
-			return submit_err
-		}
-		if wait_err := lfm3_vk_wait(ex, slot); wait_err != .None {
-			return wait_err
-		}
-		ex.recorded_slot = -1
-		ex.active_slot = slot ~ 1
-		if head {
-			break
-		}
+	// One submission for the whole verify window. A recorded round is ~20 ms of
+	// GPU work at M=5, well inside both profiles' submission limits, and the
+	// per-4-layer fence pair this replaces cost about 0.4 ms each. The greedy
+	// chain amortizes its host gap over eight tokens; a speculative round
+	// cannot, so the round must reach the GPU as one unit.
+	slot := ex.active_slot
+	command, command_err := lfm3_vk_cmd_begin(ex, slot)
+	if command_err != .None {
+		return command_err
 	}
+	lfm3_vk_spec_record_verify(ex, spec, &command, len(inputs), pos, 0, ex.cfg.block_count)
+	lfm3_vk_spec_record_head(ex, spec, &command, len(inputs))
+	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
+		return submit_err
+	}
+	if wait_err := lfm3_vk_wait(ex, slot, label = "LFM3 draft verify"); wait_err != .None {
+		return wait_err
+	}
+	ex.recorded_slot = -1
+	ex.active_slot = slot ~ 1
 
 	for step in 0 ..< len(inputs) {
 		out_targets[step] = lfm3_vk_spec_finish_slot(ex, spec, step)
@@ -813,7 +1019,7 @@ lfm3_vk_spec_verify :: proc(
 
 // lfm3_vk_spec_restore_conv rolls every ShortConv layer back to the state
 // after the first `accepted + 1` verify inputs: it restores each layer's
-// pre-pass conv state, then replays the conv step by step over the snapshotted
+// pre-pass conv state, then replays the conv in one dispatch over the snapshotted
 // bcx rows `0 ..= accepted`. The replay runs the same per-token kernel loop
 // as the M-row conv, so the restored state is bit-identical. KV needs no
 // restore: rewinding the position abandons the rejected suffix, which causal
@@ -824,6 +1030,7 @@ lfm3_vk_spec_restore_conv :: proc(
 	spec: ^LFM3_Vk_Spec_State,
 	accepted: int,
 ) -> LFM3_Vk_Error {
+	written := accepted + 1
 	if spec.conv_snapshots.handle == 0 || spec.bcx_snapshots.handle == 0 {
 		return .None
 	}
@@ -856,11 +1063,13 @@ lfm3_vk_spec_restore_conv :: proc(
 		if layer.kind != .ShortConv {
 			continue
 		}
+		// One M-row dispatch over the snapshot rows `0 ..< written` leaves the
+		// same state as feeding those tokens one at a time: the conv kernel
+		// loops tokens in-register over the same per-channel state. `written`
+		// is `accepted + 1`, at most `steps`.
 		sets := &spec.layer_sets[layer_index]
-		for step in 0 ..= accepted {
-			lfm3_vk_dispatch_conv(ex, &command, sets.ds_conv_restore_steps[step], 1)
-			vk.cmd_barrier_compute(&command)
-		}
+		lfm3_vk_dispatch_conv(ex, &command, sets.ds_conv_restore, written)
+		vk.cmd_barrier_compute(&command)
 	}
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
@@ -884,8 +1093,8 @@ lfm3_vk_spec_restore_conv :: proc(
 // `start_pos` (the caller prefills it); `first_token` is fed at `start_pos` —
 // typically the prefill's argmax. `prompt` is ingested into the drafter only
 // (plus `first_token`), so it should be the token sequence the executor
-// prefilled. Each step drafts with the drafter, falls back to a plain
-// `lfm3_vk_forward_token_argmax` when there is no draft, and otherwise
+// prefilled. Each step drafts with the drafter, falls back to plain decoding
+// when there is no draft, and otherwise
 // verifies `[cur, drafts...]` as one M-row forward, commits the accepted
 // prefix plus the target's bonus token, restores the exact ShortConv state on
 // a partial rejection and ingests the committed tokens into the drafter.
@@ -905,6 +1114,7 @@ lfm3_vk_generate_speculative :: proc(
 	start_pos: int,
 	out_tokens: []i32,
 	eos_token: i32 = -1,
+	alternate_stop: i32 = -1,
 ) -> (
 	generated: int,
 	stats: Spec_Stats,
@@ -916,7 +1126,7 @@ lfm3_vk_generate_speculative :: proc(
 	if begin_err := lfm3_vk_spec_begin(ex, spec, prompt, first_token); begin_err != .None {
 		return 0, {}, begin_err
 	}
-	stop_tokens := [1]i32{eos_token}
+	stop_tokens := [2]i32{eos_token, alternate_stop}
 	pos := start_pos
 	cur := first_token
 	for generated < len(out_tokens) && pos < ex.max_seq {
@@ -952,7 +1162,8 @@ lfm3_vk_spec_begin :: proc(
 		}
 	}
 	ngram_drafter_reset(&spec.drafter)
-	spec.draft_width = 1
+	spec.gate = {enabled = spec.gate.enabled}
+	spec.plain_chain.token_ns = 0
 	ngram_drafter_ingest(&spec.drafter, prompt)
 	ngram_drafter_ingest(&spec.drafter, []i32{first_token})
 	return .None
@@ -972,32 +1183,29 @@ lfm3_vk_spec_round :: proc(
 	   token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
 		return 0, false, .Invalid_Argument
 	}
-	draft_limit := min(spec.draft_width, len(out_tokens) - 1, ex.max_seq - pos - 1)
-	draft_len := ngram_drafter_draft(&spec.drafter, spec.draft[:draft_limit])
-	draft := spec.draft[:draft_len]
-
-	result: Spec_Verify_Result
-	if draft_len == 0 {
-		next, step_err := lfm3_vk_forward_token_argmax(ex, u32(token), pos)
-		if step_err != .None {
-			return 0, false, step_err
-		}
-		result = spec_result(0, i32(next))
-	} else {
-		inputs := spec.inputs[:draft_len + 1]
-		inputs[0] = token
-		copy(inputs[1:], draft)
-		targets := spec.targets[:len(inputs)]
-		if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, targets); verify_err != .None {
-			return 0, false, verify_err
-		}
-		result = spec_verify_greedy(draft, targets)
-		if result.accepted_count == draft_len {
-			spec.draft_width = min(spec.max_draft, spec.draft_width + 2)
+	draft_limit := min(spec.max_draft, len(out_tokens) - 1, ex.max_seq - pos - 1)
+	round_start := time.tick_now()
+	draft_len := 0
+	if !lfm3_vk_spec_gate_paused(&spec.gate) && draft_limit > 0 {
+		chosen := lfm3_vk_spec_gate_draft_len(&spec.gate, draft_limit)
+		if chosen > 0 {
+			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:chosen])
 		} else {
-			spec.draft_width = max(1, spec.draft_width - 1)
+			lfm3_vk_spec_gate_decline(&spec.gate)
 		}
 	}
+	if draft_len == 0 {
+		return lfm3_vk_spec_plain(ex, spec, token, pos, out_tokens, stop_tokens, stats)
+	}
+	draft := spec.draft[:draft_len]
+	inputs := spec.inputs[:draft_len + 1]
+	inputs[0] = token
+	copy(inputs[1:], draft)
+	targets := spec.targets[:len(inputs)]
+	if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, targets); verify_err != .None {
+		return 0, false, verify_err
+	}
+	result := spec_verify_greedy(draft, targets)
 	accepted: int
 	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, stop_tokens)
 	if written - 1 < draft_len {
@@ -1012,6 +1220,48 @@ lfm3_vk_spec_round :: proc(
 	if written > accepted {
 		out_tokens[accepted] = result.bonus_token
 	}
+	ngram_drafter_ingest(&spec.drafter, out_tokens[:written])
+	if !stop {
+		lfm3_vk_spec_gate_record_round(&spec.gate, draft_len, result.accepted_count, f64(time.tick_since(round_start)))
+	}
+	return written, stop, .None
+}
+
+@(private)
+lfm3_vk_spec_plain :: proc(
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	token: i32,
+	pos: int,
+	out_tokens, stop_tokens: []i32,
+	stats: ^Spec_Stats,
+) -> (written: int, stop: bool, err: LFM3_Vk_Error) {
+	started := time.tick_now()
+	if spec.plain_chain.ready {
+		profile := Execution_Profile.Balanced if ex.ctx.low_priority else Execution_Profile.Performance
+		steps := lfm3_vk_chain_steps(profile)
+		limit := min(steps, len(out_tokens))
+		written, err = lfm3_vk_forward_greedy_chain_stops(
+			ex, &spec.plain_chain, token, pos, out_tokens[:limit], stop_tokens, steps,
+		)
+		if err != .None {
+			return 0, false, err
+		}
+	} else {
+		next, step_err := lfm3_vk_forward_token_argmax(ex, u32(token), pos)
+		if step_err != .None {
+			return 0, false, step_err
+		}
+		out_tokens[0] = i32(next)
+		written = 1
+	}
+	stop = lfm3_vk_is_stop_token(out_tokens[written - 1], stop_tokens)
+	if !stop {
+		lfm3_vk_spec_gate_record_m1(&spec.gate, f64(time.tick_since(started)) / f64(written))
+		lfm3_vk_spec_gate_consume_pause(&spec.gate, written)
+	}
+	stats.steps += written - 1
+	spec_stats_record(stats, 0, {committed_len = written})
 	ngram_drafter_ingest(&spec.drafter, out_tokens[:written])
 	return written, stop, .None
 }
@@ -1032,14 +1282,10 @@ lfm3_vk_spec_eos_truncate :: proc(
 	written = result.committed_len
 	written_accepted = result.accepted_count
 	for j in 0 ..< result.accepted_count {
-		for token in stop_tokens {
-			if token >= 0 && draft[j] == token {
-				return j + 1, j + 1, true
-			}
+		if lfm3_vk_is_stop_token(draft[j], stop_tokens) {
+			return j + 1, j + 1, true
 		}
 	}
-	for token in stop_tokens {
-		stop = stop || (token >= 0 && result.bonus_token == token)
-	}
+	stop = lfm3_vk_is_stop_token(result.bonus_token, stop_tokens)
 	return
 }

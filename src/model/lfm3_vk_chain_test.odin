@@ -180,7 +180,10 @@ test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
 		return
 	}
-	generated, chain_err := lfm3_vk_forward_greedy_chain(&ex, &chain, seed, 0, chained, i32(first))
+	other_stop := i32((first + 1) % u32(ex.cfg.vocab_size))
+	generated, chain_err := lfm3_vk_forward_greedy_chain_stops(
+		&ex, &chain, seed, 0, chained, []i32{other_stop, i32(first)}, STEPS,
+	)
 	testing.expectf(t, chain_err == .None, "chain: %s", lfm3_vk_error_string(chain_err))
 	if chain_err != .None {
 		return
