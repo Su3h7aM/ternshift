@@ -37,8 +37,8 @@ import "core:time"
 // acceptance restores the snapshot and replays any additional accepted tokens
 // through single-token decode without logits. An adaptive SpecGate (on by default,
 // `disable_adaptive_gate` to turn off) watches the emitted-per-cost gain
-// online and pauses or shrinks drafting on exponential backoff when
-// verification stops paying. The MTP cursor is
+// online, picks each round's draft length for the best expected throughput,
+// and pauses drafting on exponential backoff when no length pays. The MTP cursor is
 // rewound with `qwen4_mtp_vk_rewind` to the committed draft count, so the
 // rejected blk.40 suffix is overwritten by the next draft before it can be
 // read. The committed trunk residual seeds the next MTP draft. Batched
@@ -138,53 +138,139 @@ Qwen4_Vk_Spec_Stats :: struct {
 	paused_steps:   int,
 }
 
-// QWEN4_VK_SPEC_GATE_MAX_BACKOFF caps the SpecGate pause length: a losing
-// speculative path suspends drafting for 1, 2, 4, 8, then 16 steps before each
-// re-probe, so structured spans recover quickly without paying the pause
-// check more often than that.
+// QWEN4_VK_SPEC_GATE_MAX_BACKOFF caps the SpecGate pause length: when no draft
+// length pays, drafting is suspended for 1, 2, 4, 8, then 16 steps before each
+// forced one-token re-probe.
 QWEN4_VK_SPEC_GATE_MAX_BACKOFF :: 16
 
-// Qwen4_Vk_Spec_Gate is the adaptive SpecGate governor: it tracks an online
-// EMA of emitted tokens per speculative round and of the full round cost relative
-// to an M=1 step, and derives the net gain `emitted / cost_ratio` (an M=1
-// step emits one token at cost 1). The EMAs are asymmetric — they react
-// fast (alpha 3/8) to samples that make the gain worse and slow (alpha 1/8)
-// to samples that make it better — so a span that stops accepting pauses
-// drafting within a few steps while a recovering span is not jerked back
-// and forth. Below gain 1.0 the gate pauses drafting on exponential
-// backoff; between 1.0 and 1.25 it shrinks the draft to one token.
-Qwen4_Vk_Spec_Gate :: struct {
-	enabled:       bool,
-	initialized:   bool,
-	samples:       int,
-	ema_emitted:   f32,
-	ema_cost:      f32,
-	ema_m1_ns:     f64,
-	backoff:       int,
-	pause_left:    int,
+// Per-round decay of the acceptance counts: about 20 drafted rounds of memory,
+// so a span that stops accepting is noticed within a few rounds.
+QWEN4_VK_SPEC_GATE_DECAY :: f32(0.95)
+
+// Weight of each round-cost sample in the per-window cost EMA.
+QWEN4_VK_SPEC_GATE_COST_ALPHA :: 0.125
+
+// Extra cost of each unmeasured verify column, relative to an M=1 step, until
+// a measurement replaces it.
+QWEN4_VK_SPEC_GATE_COLUMN_PRIOR :: 0.35
+
+// Qwen4_Vk_Spec_Gate_Source is the gate's model of one drafter: the mean cost
+// of a full speculative round for each verify window M (draft + 1), and decayed
+// counts of drafts proposed and accepted at each draft position.
+Qwen4_Vk_Spec_Gate_Source :: struct {
+	cost_ns:  [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]f64,
+	proposed: [QWEN4_VK_SPEC_MAX_DRAFT]f32,
+	accepted: [QWEN4_VK_SPEC_MAX_DRAFT]f32,
 }
 
-// qwen4_vk_spec_gate_gain is the current net-gain estimate; an unmeasured
-// or disabled gate reports 1 (no intervention beyond the draft cap).
+// Qwen4_Vk_Spec_Gate is the adaptive SpecGate governor. It picks each round's
+// draft length k to maximize expected emitted tokens per unit time, the
+// criterion of Leviathan et al. (2023), "Fast Inference from Transformers via
+// Speculative Decoding", section 3.4, with measured inputs instead of a fixed
+// acceptance rate and cost coefficient:
+//
+//   E[k] = 1 + sum_{j=1..k} prod_{i=1..j} alpha_i,   gain[k] = E[k] / C[k]
+//
+// alpha_i is the conditional acceptance rate at draft position i and C[k] the
+// mean wall time of a round with window k+1 (draft, verify and commit or
+// rollback), with C[0] the M=1 step. Means are unbiased (symmetric EMA and
+// decayed counts): the earlier asymmetric EMAs tracked a low quantile of the
+// emitted count and a high one of the cost, so the gain sat near 1 at 75%
+// acceptance and the gate paused most steps. k = 0 pauses drafting on
+// exponential backoff; each pause ends with a one-token probe so the
+// acceptance estimate stays current.
+Qwen4_Vk_Spec_Gate :: struct {
+	enabled:    bool,
+	ema_m1_ns:  f64,
+	sources:    [Qwen4_Vk_Spec_Source]Qwen4_Vk_Spec_Gate_Source,
+	backoff:    int,
+	pause_left: int,
+	probe:      bool,
+}
+
+// qwen4_vk_spec_gate_acceptance is the conditional acceptance estimate at
+// draft position `index`. Its one-sample prior is one half at the first
+// position and the previous position's estimate after it, so positions that
+// were never reached are explored as if they behaved like the last one seen.
 @(private)
-qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate) -> f32 {
-	if gate == nil || !gate.enabled || !gate.initialized || gate.ema_cost <= 0 {
+qwen4_vk_spec_gate_acceptance :: proc(source: ^Qwen4_Vk_Spec_Gate_Source, index: int) -> f32 {
+	prior: f32 = 0.5
+	if index > 0 {
+		prior = qwen4_vk_spec_gate_acceptance(source, index-1)
+	}
+	return (source.accepted[index] + prior)/(source.proposed[index] + 1)
+}
+
+// qwen4_vk_spec_gate_cost is C[k]: the measured mean round time for
+// window k+1, or a linear extrapolation from the nearest shorter measured
+// window when that window has no samples yet.
+@(private)
+qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spec_Gate_Source, k: int) -> f64 {
+	if k == 0 {
+		return gate.ema_m1_ns
+	}
+	if cost := source.cost_ns[k+1]; cost > 0 {
+		return cost
+	}
+	base_window, base_cost := 1, gate.ema_m1_ns
+	for window := k; window >= 2; window -= 1 {
+		if source.cost_ns[window] > 0 {
+			base_window, base_cost = window, source.cost_ns[window]
+			break
+		}
+	}
+	return base_cost + f64(k+1-base_window)*QWEN4_VK_SPEC_GATE_COLUMN_PRIOR*gate.ema_m1_ns
+}
+
+// qwen4_vk_spec_gate_expected is E[k], the expected emitted tokens of a
+// round drafting k tokens.
+@(private)
+qwen4_vk_spec_gate_expected :: proc(source: ^Qwen4_Vk_Spec_Gate_Source, k: int) -> f32 {
+	expected, reach: f32 = 1, 1
+	for index in 0 ..< k {
+		reach *= qwen4_vk_spec_gate_acceptance(source, index)
+		expected += reach
+	}
+	return expected
+}
+
+// qwen4_vk_spec_gate_gain is gain[k] relative to an M=1 step; 1 when the
+// M=1 cost is not measured yet.
+@(private)
+qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, k: int) -> f32 {
+	if gate == nil || gate.ema_m1_ns <= 0 {
 		return 1
 	}
-	return gate.ema_emitted/gate.ema_cost
+	source := &gate.sources[kind]
+	return qwen4_vk_spec_gate_expected(source, k)*f32(gate.ema_m1_ns/qwen4_vk_spec_gate_cost(gate, source, k))
 }
 
-// qwen4_vk_spec_gate_draft_cap bounds the next draft length: full length
-// while the gain is healthy or unmeasured, one token while it is marginal.
+// qwen4_vk_spec_gate_draft_len picks the draft length in [0, max_draft]
+// with the best expected throughput for `kind`. A disabled gate always drafts
+// `max_draft`; an enabled gate drafts nothing until it has an M=1 baseline,
+// and at least one token on a probe round.
 @(private)
-qwen4_vk_spec_gate_draft_cap :: proc(gate: ^Qwen4_Vk_Spec_Gate, max_draft: int) -> int {
-	if gate == nil || !gate.enabled || !gate.initialized {
+qwen4_vk_spec_gate_draft_len :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, max_draft: int) -> int {
+	if max_draft <= 0 {
+		return 0
+	}
+	if gate == nil || !gate.enabled {
 		return max_draft
 	}
-	if qwen4_vk_spec_gate_gain(gate) < 1.25 {
-		return min(max_draft, 1)
+	if gate.ema_m1_ns <= 0 {
+		return 0
 	}
-	return max_draft
+	best, best_gain := 0, f32(1)
+	for k in 1 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT) {
+		// Prefer the shorter draft unless the longer one is measurably better.
+		if gain := qwen4_vk_spec_gate_gain(gate, kind, k); gain > best_gain*1.01 {
+			best, best_gain = k, gain
+		}
+	}
+	if best == 0 && gate.probe {
+		return 1
+	}
+	return best
 }
 
 @(private)
@@ -193,12 +279,26 @@ qwen4_vk_spec_gate_paused :: proc(gate: ^Qwen4_Vk_Spec_Gate) -> bool {
 }
 
 // qwen4_vk_spec_gate_consume_pause spends one paused step on the M=1
-// fallback. When the pause drains, the next step re-probes drafting.
+// fallback. When the pause drains, the next round is a probe.
 @(private)
 qwen4_vk_spec_gate_consume_pause :: proc(gate: ^Qwen4_Vk_Spec_Gate) {
 	if gate != nil && gate.pause_left > 0 {
 		gate.pause_left -= 1
+		gate.probe = gate.pause_left == 0
 	}
+}
+
+// qwen4_vk_spec_gate_decline records that no drafter was worth running this
+// round: the M=1 step that follows is the first of a backoff pause.
+@(private)
+qwen4_vk_spec_gate_decline :: proc(gate: ^Qwen4_Vk_Spec_Gate) {
+	if gate == nil || !gate.enabled || gate.ema_m1_ns <= 0 {
+		return
+	}
+	pause := min(max(gate.backoff, 1), QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
+	gate.pause_left = pause
+	gate.backoff = min(pause*2, QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
+	gate.probe = false
 }
 
 // qwen4_vk_spec_gate_record_m1 folds one measured M=1 step duration into
@@ -211,50 +311,43 @@ qwen4_vk_spec_gate_record_m1 :: proc(gate: ^Qwen4_Vk_Spec_Gate, nanoseconds: f64
 	if gate.ema_m1_ns <= 0 {
 		gate.ema_m1_ns = nanoseconds
 	} else {
-		gate.ema_m1_ns = 0.8*gate.ema_m1_ns + 0.2*nanoseconds
+		gate.ema_m1_ns += QWEN4_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-gate.ema_m1_ns)
 	}
 }
 
-// qwen4_vk_spec_gate_record_round folds one speculative round into the gate:
-// `emitted` tokens were committed by a round that cost `nanoseconds`
-// against the M=1 baseline. After a few samples a net gain below 1.0 arms
-// the next backoff pause.
+// qwen4_vk_spec_gate_record_round folds one speculative round into the
+// drafter's model: `draft_len` drafts, of which the first `accepted` matched,
+// in a round that took `nanoseconds`. A round that the gate chose on its own
+// (not a probe) resets the backoff.
 @(private)
-qwen4_vk_spec_gate_record_round :: proc(gate: ^Qwen4_Vk_Spec_Gate, emitted: int, nanoseconds: f64) {
-	if gate == nil || !gate.enabled || gate.ema_m1_ns <= 0 || nanoseconds <= 0 {
+qwen4_vk_spec_gate_record_round :: proc(
+	gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, draft_len, accepted: int, nanoseconds: f64,
+) {
+	if gate == nil || !gate.enabled || draft_len <= 0 || draft_len > QWEN4_VK_SPEC_MAX_DRAFT || nanoseconds <= 0 {
 		return
 	}
-	ratio := max(f32(nanoseconds/gate.ema_m1_ns), 0.05)
-	sample := f32(emitted)
-	if !gate.initialized {
-		gate.ema_emitted = sample
-		gate.ema_cost = ratio
-		gate.initialized = true
+	source := &gate.sources[kind]
+	window := draft_len + 1
+	if source.cost_ns[window] <= 0 {
+		source.cost_ns[window] = nanoseconds
 	} else {
-		alpha_emitted: f32 = 0.125
-		if sample < gate.ema_emitted {
-			alpha_emitted = 0.375
-		}
-		gate.ema_emitted += alpha_emitted*(sample-gate.ema_emitted)
-		alpha_cost: f32 = 0.125
-		if ratio > gate.ema_cost {
-			alpha_cost = 0.375
-		}
-		gate.ema_cost += alpha_cost*(ratio-gate.ema_cost)
+		source.cost_ns[window] += QWEN4_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-source.cost_ns[window])
 	}
-	gate.samples += 1
-	if gate.backoff <= 0 {
+	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
+		source.proposed[index] *= QWEN4_VK_SPEC_GATE_DECAY
+		source.accepted[index] *= QWEN4_VK_SPEC_GATE_DECAY
+	}
+	// Position i was evaluated only if every earlier draft was accepted.
+	for index in 0 ..< min(draft_len, accepted+1) {
+		source.proposed[index] += 1
+		if index < accepted {
+			source.accepted[index] += 1
+		}
+	}
+	if !gate.probe {
 		gate.backoff = 1
 	}
-	if gate.samples >= 3 && gate.pause_left == 0 {
-		if qwen4_vk_spec_gate_gain(gate) < 1.0 {
-			pause := min(max(gate.backoff, 1), QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
-			gate.pause_left = pause
-			gate.backoff = min(pause*2, QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
-		} else {
-			gate.backoff = 1
-		}
-	}
+	gate.probe = false
 }
 
 // Qwen4_Vk_Spec_State is the pre-allocated speculative state: the n-gram
@@ -844,23 +937,18 @@ qwen4_vk_spec_round :: proc(
 	draft_len := 0
 	mtp_step0_pos := spec.mtp.pos
 	gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
-	if gate_paused {
-		spec.stats.paused_steps += 1
-	}
-	draft_cap := min(
-		qwen4_vk_spec_gate_draft_cap(&spec.gate, QWEN4_VK_SPEC_MAX_DRAFT),
-		len(out) - 1,
-		state.max_seq - pos - 1,
-	)
-	if !gate_paused && draft_cap > 0 && (!spec.gate.enabled || spec.gate.ema_m1_ns > 0) {
-		if spec.enable_ngram {
-			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:min(draft_cap, spec.max_draft_ngram)])
+	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT, len(out) - 1, state.max_seq - pos - 1)
+	if !gate_paused && draft_cap > 0 {
+		ngram_cap := spec.enable_ngram ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Ngram, min(draft_cap, spec.max_draft_ngram)) : 0
+		mtp_cap := spec.enable_mtp && spec.mtp_ready && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, min(draft_cap, spec.max_draft_mtp)) : 0
+		if ngram_cap > 0 {
+			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:ngram_cap])
 			if draft_len > 0 {
 				source = .Ngram
 			}
 		}
-		if draft_len == 0 && spec.enable_mtp && spec.mtp_ready && spec.seed_valid {
-			req := min(draft_cap, spec.max_draft_mtp)
+		if draft_len == 0 && mtp_cap > 0 {
+			req := mtp_cap
 			draft_start := time.tick_now()
 			produced, step0, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, current, req)
 			if draft_err != .None {
@@ -873,6 +961,13 @@ qwen4_vk_spec_round :: proc(
 				source = .Mtp
 			}
 		}
+		if ngram_cap == 0 && mtp_cap == 0 && (spec.enable_ngram || spec.enable_mtp) {
+			qwen4_vk_spec_gate_decline(&spec.gate)
+			gate_paused = qwen4_vk_spec_gate_paused(&spec.gate)
+		}
+	}
+	if gate_paused {
+		spec.stats.paused_steps += 1
 	}
 
 	if draft_len == 0 {
@@ -978,7 +1073,7 @@ qwen4_vk_spec_round :: proc(
 		out[result.accepted_count] = result.bonus_token
 	}
 	qwen4_vk_spec_ingest(spec, out[:result.committed_len])
-	qwen4_vk_spec_gate_record_round(&spec.gate, result.committed_len, f64(time.tick_since(round_start)))
+	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, f64(time.tick_since(round_start)))
 	return result.committed_len, .None
 }
 

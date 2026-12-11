@@ -25,6 +25,7 @@ import tokenizer "../tokenizer"
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:testing"
 import "core:time"
 
@@ -148,77 +149,131 @@ test_qwen4_vk_spec_round_stops_at_either_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_spec_truncate(spec_result(3, 5), drafts[:], nil), spec_result(3, 5))
 }
 
-@(test)
-test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
-	// Asymmetric EMA: a worse sample moves the estimate three times as far
-	// as a recovering sample of the same size.
-	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
-	qwen4_vk_spec_gate_record_round(&gate, 2, 2.0e6)
-	testing.expect_value(t, gate.samples, 0)
-	qwen4_vk_spec_gate_record_m1(&gate, 1.0e6)
-	qwen4_vk_spec_gate_record_round(&gate, 2, 2.0e6)
-	testing.expectf(t, gate.ema_emitted == 2 && gate.ema_cost == 2, "gate seed ema emitted=%.4f cost=%.4f", gate.ema_emitted, gate.ema_cost)
-	qwen4_vk_spec_gate_record_round(&gate, 1, 2.0e6)
-	testing.expectf(t, gate.ema_emitted > 1.62 && gate.ema_emitted < 1.63, "fast-down ema emitted=%.4f", gate.ema_emitted)
-	qwen4_vk_spec_gate_record_round(&gate, 2, 2.0e6)
-	testing.expectf(t, gate.ema_emitted > 1.67 && gate.ema_emitted < 1.68, "slow-up ema emitted=%.4f", gate.ema_emitted)
-
-	// A losing round (one token emitted at 4x the M=1 cost) arms
-	// pauses of 1, 2, 4, 8, 16, 16(cap) steps, one re-probe between each.
-	loser := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
-	qwen4_vk_spec_gate_record_m1(&loser, 1.0e6)
-	probe_bad :: proc(g: ^Qwen4_Vk_Spec_Gate) {
-		qwen4_vk_spec_gate_record_round(g, 1, 4.0e6)
+// qwen4_vk_spec_test_gate_round runs one gate decision the way spec_round
+// does: a paused step, a declined step that arms a pause, or a drafted round
+// accepting `accept(k)` drafts at `cost(k)` nanoseconds. It returns the draft
+// length used (0 for a plain step).
+@(private = "file")
+qwen4_vk_spec_test_gate_round :: proc(
+	gate: ^Qwen4_Vk_Spec_Gate, max_draft: int, accepted: int, costs: []f64,
+) -> int {
+	if qwen4_vk_spec_gate_paused(gate) {
+		qwen4_vk_spec_gate_consume_pause(gate)
+		return 0
 	}
-	drain :: proc(g: ^Qwen4_Vk_Spec_Gate) {
-		for qwen4_vk_spec_gate_paused(g) {
-			qwen4_vk_spec_gate_consume_pause(g)
+	k := qwen4_vk_spec_gate_draft_len(gate, .Mtp, max_draft)
+	if k == 0 {
+		qwen4_vk_spec_gate_decline(gate)
+		qwen4_vk_spec_gate_consume_pause(gate)
+		return 0
+	}
+	qwen4_vk_spec_gate_record_round(gate, .Mtp, k, min(accepted, k), costs[k])
+	return k
+}
+
+// Regression for the 2026-12-10 GSQ MTP-3 run: 75% acceptance, M=1 at
+// 41.5 ms, M=2 rounds at 57.3 ms and M=4 at 98 ms. Speculation pays at k=1
+// (1.75 tokens for 1.38x the time), so the gate must keep drafting; the old
+// asymmetric-EMA gate paused most steps here.
+@(test)
+test_qwen4_vk_spec_gate_keeps_paying_drafts :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 3), 0)
+	qwen4_vk_spec_gate_record_m1(&gate, 41.5e6)
+	costs := []f64{41.5e6, 57.3e6, 77.0e6, 98.0e6}
+	paused, drafted := 0, 0
+	for round in 0 ..< 400 {
+		accepted := round % 4 == 3 ? 0 : 3
+		if k := qwen4_vk_spec_test_gate_round(&gate, 3, accepted, costs); k == 0 {
+			paused += 1
+		} else {
+			drafted += 1
 		}
 	}
-	probe_bad(&loser)
-	probe_bad(&loser)
-	testing.expect_value(t, qwen4_vk_spec_gate_paused(&loser), false)
-	probe_bad(&loser)
-	testing.expect_value(t, loser.pause_left, 1)
-	drain(&loser)
-	probe_bad(&loser)
-	testing.expect_value(t, loser.pause_left, 2)
-	drain(&loser)
-	probe_bad(&loser)
-	testing.expect_value(t, loser.pause_left, 4)
-	drain(&loser)
-	probe_bad(&loser)
-	testing.expect_value(t, loser.pause_left, 8)
-	drain(&loser)
-	probe_bad(&loser)
-	testing.expect_value(t, loser.pause_left, 16)
-	drain(&loser)
-	probe_bad(&loser)
-	testing.expect_value(t, loser.pause_left, 16)
-	testing.expect_value(t, loser.backoff, 16)
-	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&loser, 4), 1)
-	drain(&loser)
+	testing.expectf(t, paused <= 4, "paused %d of 400 rounds", paused)
+	testing.expectf(t, gate.backoff == 1, "backoff %d", gate.backoff)
+	alpha := qwen4_vk_spec_gate_acceptance(&gate.sources[.Mtp], 0)
+	testing.expectf(t, alpha > 0.65 && alpha < 0.85, "position-0 acceptance %.3f", alpha)
+}
 
-	// Recovery: healthy probes (four tokens at M=1 cost) lift the gain back
-	// over 1.0, reset the backoff, and restore the full draft cap.
-	for _ in 0 ..< 64 {
-		qwen4_vk_spec_gate_record_round(&loser, 4, 1.0e6)
-		drain(&loser)
+@(test)
+test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
+	// No draft is ever accepted and a round costs 1.4 M=1 steps: after the
+	// first probes the gate pauses 1, 2, 4, 8, 16, 16 steps, one probe between.
+	loser := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_gate_record_m1(&loser, 1.0e6)
+	costs := []f64{1.0e6, 1.4e6, 1.8e6, 2.2e6, 2.6e6}
+	pattern: [dynamic]int
+	defer delete(pattern)
+	for _ in 0 ..< 80 {
+		append(&pattern, qwen4_vk_spec_test_gate_round(&loser, 4, 0, costs))
 	}
-	testing.expectf(t, qwen4_vk_spec_gate_gain(&loser) >= 1.0, "recovered gain %.4f", qwen4_vk_spec_gate_gain(&loser))
+	// Run lengths of consecutive plain steps between drafted rounds.
+	runs: [dynamic]int
+	defer delete(runs)
+	run := 0
+	for k in pattern {
+		if k == 0 {
+			run += 1
+		} else if run > 0 {
+			append(&runs, run)
+			run = 0
+		}
+	}
+	want := []int{1, 2, 4, 8, 16, 16}
+	if testing.expectf(t, len(runs) >= len(want), "pause runs %v", runs[:]) {
+		testing.expectf(t, slice.equal(runs[:len(want)], want), "pause runs %v", runs[:])
+	}
+	testing.expect_value(t, loser.backoff, QWEN4_VK_SPEC_GATE_MAX_BACKOFF)
+
+	// Recovery: probes that accept every draft at near-M=1 cost restore
+	// drafting at the full length and reset the backoff.
+	cheap := []f64{1.0e6, 1.1e6, 1.2e6, 1.3e6, 1.4e6}
+	for _ in 0 ..< 64 {
+		qwen4_vk_spec_test_gate_round(&loser, 4, 4, cheap)
+	}
 	testing.expect_value(t, loser.pause_left, 0)
 	testing.expect_value(t, loser.backoff, 1)
-	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&loser, 4), 4)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&loser, .Mtp, 4), 4)
 
-	// A disabled gate never pauses or shrinks, however bad the samples.
+	// A disabled gate always drafts the maximum, however bad the samples.
 	off := Qwen4_Vk_Spec_Gate{enabled = false, backoff = 1}
 	qwen4_vk_spec_gate_record_m1(&off, 1.0e6)
 	for _ in 0 ..< 8 {
-		qwen4_vk_spec_gate_record_round(&off, 1, 9.0e6)
+		qwen4_vk_spec_gate_record_round(&off, .Mtp, 4, 0, 9.0e6)
 	}
 	testing.expect_value(t, qwen4_vk_spec_gate_paused(&off), false)
-	testing.expect_value(t, qwen4_vk_spec_gate_draft_cap(&off, 4), 4)
-	testing.expect_value(t, off.pause_left, 0)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&off, .Mtp, 4), 4)
+}
+
+// The draft length follows the measured costs: an expensive extra column
+// keeps k=1, a cheap one lets a high-acceptance drafter go long.
+@(test)
+test_qwen4_vk_spec_gate_adapts_draft_length :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_gate_record_m1(&gate, 10.0e6)
+	source := &gate.sources[.Mtp]
+	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
+		source.proposed[index] = 20
+		source.accepted[index] = 18
+	}
+	for window in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		source.cost_ns[window] = 10.0e6*(1 + 0.1*f64(window-1))
+	}
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 4), 4)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 2), 2)
+	// The measured GSQ window costs (M=2..5 at 1.38, 2.0, 2.36, 2.8 M=1 steps)
+	// with 74% acceptance: only k=1 beats plain decode by the most.
+	measured := [?]f64{1.38, 2.0, 2.36, 2.8}
+	for ratio, index in measured {
+		source.cost_ns[index+2] = 10.0e6*ratio
+	}
+	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
+		source.accepted[index] = 15
+	}
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 4), 1)
+	// The n-gram drafter keeps its own model.
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Ngram, 4), 1)
 }
 
 // qwen4_vk_spec_test_prefill resets the fixture state, feeds `prompt`
