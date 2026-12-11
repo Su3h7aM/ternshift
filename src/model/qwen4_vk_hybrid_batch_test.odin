@@ -832,6 +832,19 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 			testing.expect_value(t, followup.argmax, followup.want_argmax)
 		}
 	}
+
+	executor.ctx.low_priority = false
+	qwen4_state_reset(&fx.state)
+	split_recordings := executor.batch.split_submit.reuse_count
+	got_logits, prefill_err := qwen4_vk_hybrid_forward_batch(
+		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, max_chunk_tokens = 4,
+	)
+	if testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
+		testing.expect(t, executor.batch.split_submit.reuse_count > split_recordings)
+		check := qwen4_check_logits(got_logits, want_logits)
+		testing.expectf(t, check.cosine >= 0.9999, "split prefill cosine %.9f", check.cosine)
+		testing.expect_value(t, check.argmax, check.want_argmax)
+	}
 }
 
 @(test)

@@ -55,7 +55,7 @@ const QSA_INTERLEAVED_BIT: u32 = 0x40000000;
 const QSA_INDEX_F16_BIT: u32 = 0x20000000;
 const QSA_DECODE_SPLIT_SIZE: u32 = 128;
 const QSA_RANK_TILE: u32 = 256;
-const QSA_OP2_QUERY_FLOATS: u32 = 8192;
+const QSA_OP2_QUERY_FLOATS: u32 = 2048;
 const ATOMIC_NONE: u32 = 0;
 
 const ROPE_FREQ: [array; 32]f32 = [array; 32]f32 {
@@ -370,7 +370,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let red: workgroup [array; 64]f32;
 	let group_counts: workgroup [array; 64]u32x2;
 	let rank_tile: workgroup [array; 256]u32;
-	let cached_idx_q: workgroup [array; 8192]f32;
+	let cached_idx_q: workgroup [array; QSA_OP2_QUERY_FLOATS]f32;
 
 	let lane = wg.thread.id.x;
 	let token = wg.id.y;

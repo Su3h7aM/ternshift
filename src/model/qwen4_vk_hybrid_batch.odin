@@ -13,7 +13,7 @@ import vk "../vk"
 // Batched Qwen4 prefill, speculative verify and rollback for the hybrid
 // Vulkan executor (QW4-I3).
 //
-// One chunk of up to `QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS` tokens runs the whole
+// One chunk of up to `QWEN4_VK_HYBRID_BATCH_MAX_TOKENS` tokens runs the whole
 // layer stack token-parallel:
 //   - every dense projection is a grouped GEMM (`qwen4_gemm_q8_0`,
 //     `qwen4_gemm_bf16`, `qwen4_gemm_iq4_xs`, `gemm_q4_k`, `gemm_q5_k`,
@@ -60,10 +60,7 @@ import vk "../vk"
 // `QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES`, keeping the default auto budget
 // under 4,750 MiB accounted.
 
-QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 2048
-QWEN4_VK_HYBRID_BATCH_BALANCED_MAX_TOKENS :: 512
-
-QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS :: 2048
+QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 512
 QWEN4_BALANCED_PREFILL_ROWS :: 128
 QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 
@@ -132,17 +129,6 @@ QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS :: 32
 // (a layer is never both kinds), and the MoE gate/up/swizzle rows ride each
 // other in submission order.
 QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES :: u64(192) << 20
-QWEN4_VK_HYBRID_BATCH_PERF_RESERVE_BYTES :: u64(576) << 20
-
-@(private)
-qwen4_vk_hybrid_batch_max_tokens :: proc(low_priority: bool) -> int {
-	return low_priority ? QWEN4_VK_HYBRID_BATCH_BALANCED_MAX_TOKENS : QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
-}
-
-@(private)
-qwen4_vk_hybrid_batch_reserve_bytes :: proc(low_priority: bool) -> u64 {
-	return low_priority ? QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES : QWEN4_VK_HYBRID_BATCH_PERF_RESERVE_BYTES
-}
 
 @(private)
 Qwen4_Vk_Hybrid_Batch_Gemm_Params12 :: struct #packed {
@@ -847,7 +833,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	state: ^Qwen4_State,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
-	max_tok := qwen4_vk_hybrid_batch_max_tokens(executor.ctx.low_priority)
+	max_tok :: QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 	batch.max_tokens = max_tok
 	width := cfg.embedding_length
 	streams := cfg.hc_count
@@ -2247,6 +2233,9 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 	layer: int,
 	tokens: int,
 	snap: ^Qwen4_Vk_Hybrid_Snapshot,
+	split_dense: bool = false,
+	trunk_submitted: ^bool = nil,
+	dense_slot: ^int = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
@@ -2272,6 +2261,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	if qwen4_vk_hybrid_batch_gdn_prefill_capable(cfg) && batch.gdn_prefill_pipe.pipeline != 0 {
 		pipeline := &batch.gdn_prefill_pipe
 		n_qk := u32(cfg.head_count)
@@ -2348,6 +2338,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				vk.cmd_barrier_compute(command)
 			}
 		}
+		qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 		return qwen4_vk_hybrid_batch_project(
 			executor, batch, command, layer_data.gdn_out_kernel,
 			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
@@ -2401,6 +2392,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				vk.cmd_barrier_compute(command)
 			}
 		}
+		qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 		return qwen4_vk_hybrid_batch_project(
 			executor, batch, command, layer_data.gdn_out_kernel,
 			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
@@ -2489,6 +2481,9 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	layer: int,
 	pos: int,
 	tokens: int,
+	split_dense: bool = false,
+	trunk_submitted: ^bool = nil,
+	dense_slot: ^int = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
@@ -2590,6 +2585,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
 		vk.cmd_barrier_compute(command)
 	}
+	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	if use_split_attn {
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(5, idx_dim)
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens), u32(max_splits))
@@ -2602,6 +2598,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(tokens))
 		vk.cmd_barrier_compute(command)
 	}
+	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	return qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.qsa_out_kernel,
 		batch.proj_qsa_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
@@ -4233,9 +4230,9 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	switch block.kind {
 	case .Recurrent:
-		qwen4_vk_hybrid_batch_record_gdn(executor, batch, command, layer, tokens, snap) or_return
+		qwen4_vk_hybrid_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_dense, trunk_submitted, dense_slot) or_return
 	case .Full_Attention, .Mtp:
-		qwen4_vk_hybrid_batch_record_qsa(executor, batch, command, layer, start_pos, tokens) or_return
+		qwen4_vk_hybrid_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
 	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
@@ -4429,7 +4426,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	defer if err != .None && trunk_submitted {
 		executor.trunk_bind.poisoned = true
 	}
-	split_dense := mode == .Prefill && (executor.ctx.low_priority || tokens_count > QWEN4_VK_HYBRID_BATCH_BALANCED_MAX_TOKENS)
+	split_dense := mode == .Prefill && (executor.ctx.low_priority || !score_rows)
 	batch.split_submit.phase = .Split
 	combine: Qwen4_Vk_Hybrid_Batch_Combine_Params
 	for layer in 0 ..= cfg.trunk_block_count {
@@ -4552,7 +4549,7 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 
 // qwen4_vk_hybrid_forward_batch feeds `tokens` through the hybrid executor
 // starting at `start_pos`, in prefill chunks of
-// `QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS`, and returns the last token's logits
+// `QWEN4_VK_HYBRID_BATCH_MAX_TOKENS`, and returns the last token's logits
 // when `compute_logits` is set. When the GPU trunk is enabled the chunk runs
 // token-parallel on the device (see the file header); otherwise it falls
 // back to the sequential M=1 driver, which is also the exact reference the
@@ -4568,7 +4565,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	start_pos: int,
 	compute_logits := true,
 	all_logits: []f32 = nil,
-	max_chunk_tokens := QWEN4_VK_HYBRID_BATCH_CHUNK_TOKENS,
+	max_chunk_tokens := QWEN4_VK_HYBRID_BATCH_MAX_TOKENS,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	if weights == nil || state == nil || executor == nil || executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -4621,7 +4618,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if work_scratch == nil {
 		work_scratch = &executor.batch.scratch
 	}
-	chunk_tokens := min(max_chunk_tokens, qwen4_vk_hybrid_batch_max_tokens(executor.ctx.low_priority))
+	chunk_tokens := min(max_chunk_tokens, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}

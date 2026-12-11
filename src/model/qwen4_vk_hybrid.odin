@@ -3412,10 +3412,9 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	state_bytes: u64
 	if executor.trunk_enabled {
 		_, state_bytes = qwen4_vk_hybrid_state_sizes(weights, executor.max_seq, alignment)
-		max_batch_tok := qwen4_vk_hybrid_batch_max_tokens(executor.ctx.low_priority)
-		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, executor.max_seq, max_batch_tok)
+		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, executor.max_seq, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
 		scratch_slots := max(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride), 1)
-		batch_reserve := saturating_add(qwen4_vk_hybrid_batch_reserve_bytes(executor.ctx.low_priority), u64(scratch_slots)*executor.slab_stride)
+		batch_reserve := saturating_add(QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES, u64(scratch_slots)*executor.slab_stride)
 		batch_reserve = saturating_add(batch_reserve, u64(score_words)*size_of(f32) + u64(list_words)*size_of(u32))
 		reserved = saturating_add(reserved, batch_reserve)
 	}
@@ -3980,7 +3979,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	verify_slots := cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	batched_slots := verify_slots
 	if executor.trunk_enabled && qwen4_vk_hybrid_iq_batch_supported(executor) {
-		batched_slots = cfg.expert_used_count*qwen4_vk_hybrid_batch_max_tokens(executor.ctx.low_priority)
+		batched_slots = cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 	}
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
