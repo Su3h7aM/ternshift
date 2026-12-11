@@ -734,7 +734,13 @@ session_profile_name :: proc(session: ^Session) -> string {
 // session_prefill_chunk is the caller's batch size. Vulkan executors may split
 // the batch further according to the model work and device grid limits.
 session_prefill_chunk :: proc(session: ^Session) -> int {
-	_ = session
+	// The Qwen4 Vulkan executor sizes its own chunks; a larger batch lets each
+	// routed expert see more rows per grouped GEMM.
+	if session != nil {
+		if _, ok := session.engine.(^Qwen4_Vk_Engine); ok {
+			return model.QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+		}
+	}
 	return PREFILL_CHUNK
 }
 
