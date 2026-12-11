@@ -1,7 +1,7 @@
 package model
 
-import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 import gguf "../gguf"
 import tensor "../tensor"
 
@@ -23,14 +23,13 @@ Dtype_Case :: struct {
 	dtype: tensor.DType,
 }
 
-// LFM3_Q4_K_S_PATH and LFM3_POLARIS_PATH are the two LFM3 files available on
-// the development machine. Their tests return early when a file is missing so
-// the suite stays portable.
+// LFM3_Q4_K_S_REL and LFM3_POLARIS_REL are the two LFM3 files, relative to
+// TERNSHIFT_MODEL_DIR. Their tests skip with a SKIPPED line when a file is missing.
 @(private)
-LFM3_Q4_K_S_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
+LFM3_Q4_K_S_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
 
 @(private)
-LFM3_POLARIS_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
+LFM3_POLARIS_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
 
 // LFM3_TENSOR_COUNT is every tensor the spec accounts for: 3 globals, ten per
 // ShortConv layer and fourteen per attention layer.
@@ -50,10 +49,11 @@ LFM3_EXPECTED_SWA_LAYERS :: 5
 
 @(test)
 test_lfm3_weights_q4_k_s :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
+	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
+	if lfm3_q4_k_s_path == "" {
 		return
 	}
-	check_lfm3_weights(t, LFM3_Q4_K_S_PATH, {
+	check_lfm3_weights(t, lfm3_q4_k_s_path, {
 		down_first  = .Q5_K,
 		down_third  = .Q5_K,
 		down_late   = .Q4_K,
@@ -64,10 +64,11 @@ test_lfm3_weights_q4_k_s :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_weights_polaris :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_POLARIS_PATH) {
+	lfm3_polaris_path := modeldir.resolve(LFM3_POLARIS_REL)
+	if lfm3_polaris_path == "" {
 		return
 	}
-	check_lfm3_weights(t, LFM3_POLARIS_PATH, {
+	check_lfm3_weights(t, lfm3_polaris_path, {
 		down_first  = .Q6_K,
 		down_third  = .Q4_K,
 		down_late   = .Q4_K,
@@ -340,13 +341,14 @@ test_config_validation :: proc(t: ^testing.T) {
 
 @(test)
 test_weights_load_rejects_cold_file :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
+	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
+	if lfm3_q4_k_s_path == "" {
 		return
 	}
 	// The geometry parses from a cold descriptor, but the tensor payloads have no
 	// mapping to hand out, so loading must fail instead of returning empty views.
-	file, open_err := gguf.open(LFM3_Q4_K_S_PATH, .Cold_Fd)
-	if !testing.expectf(t, open_err == .None, "open cold %s: %v", LFM3_Q4_K_S_PATH, open_err) {
+	file, open_err := gguf.open(lfm3_q4_k_s_path, .Cold_Fd)
+	if !testing.expectf(t, open_err == .None, "open cold %s: %v", lfm3_q4_k_s_path, open_err) {
 		return
 	}
 	defer gguf.close(file)

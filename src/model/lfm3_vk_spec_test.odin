@@ -25,6 +25,7 @@ package model
 import "core:fmt"
 import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 import "../gguf"
 import "../tokenizer"
@@ -43,10 +44,11 @@ spec_test_init :: proc(
 	max_seq: int = 1024,
 	disable_gate := false,
 ) -> bool {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return false
 	}
-	if !vk_test_executor_init(t, ex, LFM3_VK_Q4_K_S_PATH, max_seq, 512, false) {
+	if !vk_test_executor_init(t, ex, lfm3_vk_q4_k_s_path, max_seq, 512, false) {
 		return false
 	}
 	err := lfm3_vk_spec_init(spec, ex, 4096, 4, disable_gate = disable_gate)
@@ -332,7 +334,7 @@ test_lfm3_vk_spec_bench :: proc(t: ^testing.T) {
 	defer lfm3_vk_destroy(&ex)
 	defer lfm3_vk_spec_destroy(&spec)
 
-	file, open_err := gguf.open(LFM3_VK_Q4_K_S_PATH, .Cold_Fd)
+	file, open_err := gguf.open(modeldir.resolve(LFM3_VK_Q4_K_S_REL), .Cold_Fd)
 	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
 		return
 	}

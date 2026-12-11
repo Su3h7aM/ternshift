@@ -1,9 +1,9 @@
 package model
 
 import "core:mem"
-import "core:os"
 import "core:slice"
 import "core:testing"
+import modeldir "../modeldir"
 import gguf "../gguf"
 
 // LFM3_TEST_MAX_SEQ is the decode budget the state integration tests allocate.
@@ -244,18 +244,20 @@ test_state_step_helpers_allocate_nothing :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_state_q4_k_s :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_Q4_K_S_PATH) {
+	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
+	if lfm3_q4_k_s_path == "" {
 		return
 	}
-	check_lfm3_state(t, LFM3_Q4_K_S_PATH)
+	check_lfm3_state(t, lfm3_q4_k_s_path)
 }
 
 @(test)
 test_lfm3_state_polaris :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_POLARIS_PATH) {
+	lfm3_polaris_path := modeldir.resolve(LFM3_POLARIS_REL)
+	if lfm3_polaris_path == "" {
 		return
 	}
-	check_lfm3_state(t, LFM3_POLARIS_PATH)
+	check_lfm3_state(t, lfm3_polaris_path)
 }
 
 // check_lfm3_state loads one real model and builds the inference state for a 512

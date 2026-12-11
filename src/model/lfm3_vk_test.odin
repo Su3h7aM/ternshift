@@ -24,6 +24,7 @@ import "core:strconv"
 import "core:strings"
 import "core:slice"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
@@ -44,11 +45,11 @@ LFM3_VK_PROMPT_C2 := [24]u32 {
 // LFM3_VK_TEST_GATE names the environment variable that enables the full run.
 LFM3_VK_TEST_GATE :: "TERNSHIFT_TEST_LFM3_VK_FULL"
 
-// LFM3_VK_Q4_K_S_PATH and LFM3_VK_POLARIS_PATH are the two reference files on the
-// development machine; tests return early when one is absent.
-LFM3_VK_Q4_K_S_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
+// LFM3_VK_Q4_K_S_REL and LFM3_VK_POLARIS_REL are the two reference files, relative
+// to TERNSHIFT_MODEL_DIR; tests skip with a SKIPPED line when one is absent.
+LFM3_VK_Q4_K_S_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
 
-LFM3_VK_POLARIS_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
+LFM3_VK_POLARIS_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
 
 // LFM3_VK_LOGITS_ROOT holds the llama.cpp logits fixtures. It is resolved once at
 // test startup from TERNSHIFT_BASELINES or the XDG cache directory; when the
@@ -699,11 +700,12 @@ vk_test_executor_init_scored :: proc(
 // two-token steps must land where one four-token prefill did.
 @(test)
 test_lfm3_vk_forward_short :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 64, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -800,13 +802,14 @@ vk_test_compare_logits :: proc(
 // reproduces and gates.
 @(test)
 test_lfm3_vk_prefill_across_gemm_tiles :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	// Two full tiles plus a two-token tail.
 	TOKENS :: 130
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 512, 256, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 512, 256, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -857,7 +860,8 @@ test_lfm3_vk_cpu_prefill_parity :: proc(t: ^testing.T) {
 	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
 		return
 	}
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	TOKENS :: 512
@@ -867,7 +871,7 @@ test_lfm3_vk_cpu_prefill_parity :: proc(t: ^testing.T) {
 		token = LFM3_VK_PROMPT_C2[index % len(LFM3_VK_PROMPT_C2)]
 	}
 
-	file, open_err := gguf.open(LFM3_VK_Q4_K_S_PATH, .Mmap)
+	file, open_err := gguf.open(lfm3_vk_q4_k_s_path, .Mmap)
 	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
 		return
 	}
@@ -903,7 +907,7 @@ test_lfm3_vk_cpu_prefill_parity :: proc(t: ^testing.T) {
 	defer tensor.thread_pool_destroy(&pool)
 
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, TOKENS, 256, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, TOKENS, 256, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -1098,7 +1102,8 @@ test_lfm3_vk_perplexity :: proc(t: ^testing.T) {
 	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
 		return
 	}
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	if !os.exists(LFM3_VK_PPL_CORPUS) {
@@ -1107,7 +1112,7 @@ test_lfm3_vk_perplexity :: proc(t: ^testing.T) {
 	}
 	CTX :: LFM3_VK_PPL_CTX
 
-	file, open_err := gguf.open(LFM3_VK_Q4_K_S_PATH, .Cold_Fd)
+	file, open_err := gguf.open(lfm3_vk_q4_k_s_path, .Cold_Fd)
 	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
 		return
 	}
@@ -1130,7 +1135,7 @@ test_lfm3_vk_perplexity :: proc(t: ^testing.T) {
 	defer delete(ids)
 
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init_scored(t, &ex, LFM3_VK_Q4_K_S_PATH, CTX, CTX / 2) {
+	if !vk_test_executor_init_scored(t, &ex, lfm3_vk_q4_k_s_path, CTX, CTX / 2) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -1151,7 +1156,7 @@ test_lfm3_vk_perplexity :: proc(t: ^testing.T) {
 	// 8.8788 and the window is the +-0.05 the baselines were recorded with.
 	testing.expectf(t, math.abs(device_ppl - 8.8788) < 0.05, "device perplexity %.4f", device_ppl)
 
-	cpu, cpu_ok := vk_test_score_cpu(t, ids, LFM3_VK_Q4_K_S_PATH)
+	cpu, cpu_ok := vk_test_score_cpu(t, ids, lfm3_vk_q4_k_s_path)
 	if !cpu_ok {
 		return
 	}
@@ -1375,7 +1380,7 @@ test_lfm3_vk_full :: proc(t: ^testing.T) {
 	vk_test_check_logits(
 		t,
 		"q4_k_s c2",
-		LFM3_VK_Q4_K_S_PATH,
+		modeldir.resolve(LFM3_VK_Q4_K_S_REL),
 		fmt.tprintf("%s/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S.bin", LFM3_VK_LOGITS_ROOT),
 		fmt.tprintf("%s/lfm3_q4ks_c2/llamacpp-LFM3-1.7B-BR-Q4_K_S-tokens.bin", LFM3_VK_LOGITS_ROOT),
 		1510,
@@ -1383,14 +1388,14 @@ test_lfm3_vk_full :: proc(t: ^testing.T) {
 	vk_test_check_logits(
 		t,
 		"polaris c2",
-		LFM3_VK_POLARIS_PATH,
+		modeldir.resolve(LFM3_VK_POLARIS_REL),
 		fmt.tprintf("%s/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K.bin", LFM3_VK_LOGITS_ROOT),
 		fmt.tprintf("%s/lfm3_polaris_c2/llamacpp-LFM3-1.7B-BR-Polaris-4K-tokens.bin", LFM3_VK_LOGITS_ROOT),
 		1510,
 	)
 
-	vk_test_benchmark(t, LFM3_VK_Q4_K_S_PATH)
-	vk_test_benchmark(t, LFM3_VK_POLARIS_PATH)
+	vk_test_benchmark(t, modeldir.resolve(LFM3_VK_Q4_K_S_REL))
+	vk_test_benchmark(t, modeldir.resolve(LFM3_VK_POLARIS_REL))
 }
 
 @(private)
@@ -1764,11 +1769,12 @@ test_lfm3_vk_gemv_probe :: proc(t: ^testing.T) {
 	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) != "1" {
 		return
 	}
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 256, 512, true) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 256, 512, true) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -1835,11 +1841,12 @@ test_lfm3_vk_gemv_probe :: proc(t: ^testing.T) {
 // pre-recorded graph must produce exactly the logits of the inline recording.
 @(test)
 test_lfm3_vk_decode_pipeline :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 64, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -1911,11 +1918,12 @@ LFM3_VK_REPLAYS :: 5
 // defect first showed up as a flaky generation.
 @(test)
 test_lfm3_vk_decode_determinism :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 256, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 256, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -2045,11 +2053,12 @@ test_lfm3_vk_recorded_step_keys_on_forward_mode :: proc(t: ^testing.T) {
 // relies on this equivalence.
 @(test)
 test_lfm3_vk_argmax_matches_logits_after_reset :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 64, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -2120,11 +2129,12 @@ test_lfm3_vk_in_proj_conv_plan :: proc(t: ^testing.T) {
 // step at the reference logits' scale.
 @(test)
 test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 64, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -2216,11 +2226,12 @@ test_lfm3_vk_attn_fused_plan :: proc(t: ^testing.T) {
 // must agree to rounding noise and greedy decode must pick the same tokens.
 @(test)
 test_lfm3_vk_attn_fused_parity :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 512, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 512, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -2267,13 +2278,14 @@ test_lfm3_vk_attn_fused_parity :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_vk_attn_split_parity :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	PROMPT_LEN :: LFM3_VK_ATTN_SPLIT_MIN_KEYS + 9
 	LONG_POS :: 32_768
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, LONG_POS+1, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, LONG_POS+1, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)

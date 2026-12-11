@@ -12,6 +12,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 
 @(test)
@@ -102,7 +103,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	max_seq := max_context + DECODE
 	path := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_MODEL", context.temp_allocator)
 	if path == "" {
-		path = QWEN4_FULL_MODEL_PATH
+		path = modeldir.resolve(QWEN4_FULL_MODEL_REL)
 	}
 	ngram := os.get_env("TERNSHIFT_TEST_QWEN4_SPEC_NGRAM", context.temp_allocator)
 	file: ^gguf.File

@@ -371,6 +371,23 @@ Inference should be evaluated not only by tokens per second, but also by latency
 - OpenAI-compatible API server.
 - Integration with local AI agents.
 
+## Testing With Real Models
+
+`mise run test` runs without any model files. Tests that read a real GGUF find it
+under the directory in `TERNSHIFT_MODEL_DIR` and print a one-line `SKIPPED:`
+message when the variable is unset or the file is missing. The expected layout:
+
+```text
+$TERNSHIFT_MODEL_DIR/
+  LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf
+  LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf      (RX 580 tests only)
+  Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+  Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
+```
+
+Run them with `TERNSHIFT_MODEL_DIR=/path/to/models mise run test`. The lookup lives
+in `src/modeldir`.
+
 ## Project Status
 
 Ternshift is currently in the design and early development stage.

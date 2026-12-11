@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
@@ -311,7 +312,7 @@ qwen4_mtp_vk_test_close :: proc(model: ^Qwen4_Mtp_Vk_Test_Model) {
 @(private)
 qwen4_mtp_vk_test_model_path :: proc() -> string {
 	path := os.get_env("TERNSHIFT_TEST_QWEN4_MTP_MODEL", context.temp_allocator)
-	return path if path != "" else QWEN4_FULL_MODEL_PATH
+	return path if path != "" else modeldir.resolve(QWEN4_FULL_MODEL_REL)
 }
 
 @(private)

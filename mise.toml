@@ -4,7 +4,7 @@ run = '''set -eu
 flags="-vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
 # shellcheck disable=SC2086
 odin check src $flags
-for package in src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model; do
+for package in src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model src/modeldir; do
   # shellcheck disable=SC2086
   odin check "$package" $flags -no-entry-point
 done'''

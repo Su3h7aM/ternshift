@@ -1,19 +1,19 @@
 package gguf
 
 import "core:bytes"
-import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 
-// Real models available on the development machine. The integration tests
-// return early when a path is missing so the suite stays portable.
+// Real models are found relative to TERNSHIFT_MODEL_DIR (see package modeldir).
+// The integration tests return early, with a SKIPPED line, when one is missing.
 @(private)
-LFM3_MODEL_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
-
-@(private)
-QWEN_SPLIT_FIRST :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+LFM3_MODEL_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
 
 @(private)
-QWEN_SPLIT_SECOND :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
+QWEN_SPLIT_FIRST_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+
+@(private)
+QWEN_SPLIT_SECOND_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
 
 // QWEN_EXPERT_EMBED_BYTES is the encoded size of one IQ4_NL tensor of
 // 128 x 160003584 elements: 32 elements per 18 byte block.
@@ -32,12 +32,13 @@ any_non_zero :: proc(data: []u8) -> bool {
 
 @(test)
 test_lfm3_real_model :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_MODEL_PATH) {
+	lfm3_model_path := modeldir.resolve(LFM3_MODEL_REL)
+	if lfm3_model_path == "" {
 		return
 	}
 
-	file, err := open(LFM3_MODEL_PATH, .Cold_Fd)
-	if !testing.expectf(t, err == .None, "open %s: %v", LFM3_MODEL_PATH, err) {
+	file, err := open(lfm3_model_path, .Cold_Fd)
+	if !testing.expectf(t, err == .None, "open %s: %v", lfm3_model_path, err) {
 		return
 	}
 	defer close(file)
@@ -78,8 +79,8 @@ test_lfm3_real_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, copied, len(block))
 	testing.expect(t, any_non_zero(block), "a decoded block cannot be all zeroes")
 
-	mapped, mapped_err := open(LFM3_MODEL_PATH, .Mmap)
-	if !testing.expectf(t, mapped_err == .None, "open mapped %s: %v", LFM3_MODEL_PATH, mapped_err) {
+	mapped, mapped_err := open(lfm3_model_path, .Mmap)
+	if !testing.expectf(t, mapped_err == .None, "open mapped %s: %v", lfm3_model_path, mapped_err) {
 		return
 	}
 	defer close(mapped)
@@ -98,12 +99,14 @@ test_lfm3_real_model :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_split_real_model :: proc(t: ^testing.T) {
-	if !os.exists(QWEN_SPLIT_FIRST) || !os.exists(QWEN_SPLIT_SECOND) {
+	first_path := modeldir.resolve(QWEN_SPLIT_FIRST_REL)
+	second_path := modeldir.resolve(QWEN_SPLIT_SECOND_REL)
+	if first_path == "" || second_path == "" {
 		return
 	}
 
-	file, err := open(QWEN_SPLIT_FIRST, .Cold_Fd)
-	if !testing.expectf(t, err == .None, "open %s: %v", QWEN_SPLIT_FIRST, err) {
+	file, err := open(first_path, .Cold_Fd)
+	if !testing.expectf(t, err == .None, "open %s: %v", first_path, err) {
 		return
 	}
 	defer close(file)
@@ -157,8 +160,8 @@ test_qwen4_split_real_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, tail_err, Error.None)
 
 	// .Auto maps shard 0 and keeps the 11.5 GiB shard a cold descriptor.
-	auto_file, auto_err := open(QWEN_SPLIT_FIRST, .Auto)
-	if !testing.expectf(t, auto_err == .None, "open auto %s: %v", QWEN_SPLIT_FIRST, auto_err) {
+	auto_file, auto_err := open(first_path, .Auto)
+	if !testing.expectf(t, auto_err == .None, "open auto %s: %v", first_path, auto_err) {
 		return
 	}
 	defer close(auto_file)

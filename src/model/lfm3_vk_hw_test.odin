@@ -1,8 +1,8 @@
 package model
 
 import "core:fmt"
-import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 import "vendor:vulkan"
 import "../vk"
 
@@ -40,11 +40,12 @@ test_lfm3_vk_hw_load_step_stress :: proc(t: ^testing.T) {
 	when !LFM3_VK_HW_STRESS {
 		return
 	}
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 256, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 256, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)

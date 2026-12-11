@@ -8,15 +8,16 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
 import tensor "../tensor"
 
-// QWEN4_FULL_MODEL_PATH mirrors the loader fixture path. The full parity test
+// QWEN4_FULL_MODEL_REL mirrors the loader fixture path, relative to TERNSHIFT_MODEL_DIR. The full parity test
 // returns early when the file is absent, so the suite stays portable.
 @(private)
-QWEN4_FULL_MODEL_PATH :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+QWEN4_FULL_MODEL_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 
 // QWEN4_FULL_LOGITS_ROOT is the resolved `llama-debug --save-logits` directory
 // holding the reference rows and prompt token ids. It is filled once at test
@@ -616,12 +617,13 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 	if !qwen4_full_enabled() {
 		return
 	}
-	if !os.exists(QWEN4_FULL_MODEL_PATH) {
+	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
+	if qwen4_full_model_path == "" {
 		return
 	}
 
-	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
 		return
 	}
 	defer gguf.close(file)

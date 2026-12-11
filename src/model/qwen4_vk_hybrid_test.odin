@@ -32,6 +32,7 @@ import "core:strings"
 import "core:slice"
 import "core:sys/posix"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 import "vendor:vulkan"
 import gguf "../gguf"
@@ -1828,11 +1829,15 @@ qwen4_mtp_vk_f32_to_ordered_key_test :: proc(value: f32) -> u32 {
 // identical tokens. It skips without the model, the opt-in flag or a GPU.
 @(test)
 test_qwen4_vk_hybrid_argmax_matches_logits :: proc(t: ^testing.T) {
-	if !qwen4_vk_hybrid_full_enabled() || !os.exists(QWEN4_FULL_MODEL_PATH) {
+	if !qwen4_vk_hybrid_full_enabled() {
 		return
 	}
-	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
+	if qwen4_full_model_path == "" {
+		return
+	}
+	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
 		return
 	}
 	defer gguf.close(file)
@@ -1903,12 +1908,13 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 	if !qwen4_vk_hybrid_full_enabled() {
 		return
 	}
-	if !os.exists(QWEN4_FULL_MODEL_PATH) {
+	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
+	if qwen4_full_model_path == "" {
 		return
 	}
 
-	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
 		return
 	}
 	defer gguf.close(file)

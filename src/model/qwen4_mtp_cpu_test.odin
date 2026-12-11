@@ -5,6 +5,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
@@ -148,13 +149,14 @@ test_qwen4_mtp_blk40_probe :: proc(t: ^testing.T) {
 	if !qwen4_mtp_probe_enabled() {
 		return
 	}
-	if !os.exists(QWEN4_FULL_MODEL_PATH) {
-		testing.expectf(t, false, "MTP probe model not found: %s", QWEN4_FULL_MODEL_PATH)
+	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
+	if qwen4_full_model_path == "" {
+		testing.expectf(t, false, "MTP probe model %s not found: set TERNSHIFT_MODEL_DIR", QWEN4_FULL_MODEL_REL)
 		return
 	}
 
-	file, open_err := gguf.open(QWEN4_FULL_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_FULL_MODEL_PATH, open_err) {
+	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
 		return
 	}
 	defer gguf.close(file)

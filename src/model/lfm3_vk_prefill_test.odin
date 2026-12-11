@@ -1,8 +1,8 @@
 package model
 
-import "core:os"
 import "core:slice"
 import "core:testing"
+import modeldir "../modeldir"
 import "../vk"
 
 @(test)
@@ -79,11 +79,12 @@ test_lfm3_vk_wide_prefill_plan :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_vk_wide_prefill_parity :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 512, 512, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 512, 512, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -109,11 +110,12 @@ test_lfm3_vk_wide_prefill_parity :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_vk_balanced_prefill_parity :: proc(t: ^testing.T) {
-	if !os.exists(LFM3_VK_Q4_K_S_PATH) {
+	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if lfm3_vk_q4_k_s_path == "" {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, LFM3_VK_Q4_K_S_PATH, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_vk_q4_k_s_path, 64, LFM3_VK_GEMM_TILE, false) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)

@@ -24,6 +24,7 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - `src/cpu`: CPU execution backends
 - `src/vk`: Vulkan integration
 - `src/model`: model loading and execution
+- `src/modeldir`: model file lookup for integration tests (`TERNSHIFT_MODEL_DIR`)
 
 ## Future portability direction
 

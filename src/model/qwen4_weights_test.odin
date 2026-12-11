@@ -2,17 +2,17 @@ package model
 
 import "core:math"
 import "core:mem"
-import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
 
-// QWEN4_MODEL_PATH is the two shard UD-Q4_K_S file on the development machine.
-// The tests that need it return early when it is absent, so the suite stays
+// QWEN4_MODEL_REL is the two shard UD-Q4_K_S file, relative to TERNSHIFT_MODEL_DIR.
+// The tests that need it skip with a SKIPPED line when it is absent, so the suite stays
 // portable.
 @(private)
-QWEN4_MODEL_PATH :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+QWEN4_MODEL_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 
 // QWEN4_PLE_TABLE_ROWS is the observed per-layer embedding row count, the sum of
 // every hash head's vocabulary size.
@@ -71,15 +71,16 @@ open_qwen4_model :: proc(t: ^testing.T) -> (
 	weights: Qwen4_Weights,
 	ok: bool,
 ) {
-	if !os.exists(QWEN4_MODEL_PATH) {
+	qwen4_model_path := modeldir.resolve(QWEN4_MODEL_REL)
+	if qwen4_model_path == "" {
 		return nil, {}, false
 	}
-	opened, open_err := gguf.open(QWEN4_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_MODEL_PATH, open_err) {
+	opened, open_err := gguf.open(qwen4_model_path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_model_path, open_err) {
 		return nil, {}, false
 	}
 	loaded, load_err := qwen4_weights_load(opened, {mtp = .Validate})
-	if !testing.expectf(t, load_err == .None, "load %s: %s", QWEN4_MODEL_PATH, qwen4_error_string(load_err)) {
+	if !testing.expectf(t, load_err == .None, "load %s: %s", qwen4_model_path, qwen4_error_string(load_err)) {
 		gguf.close(opened)
 		return nil, {}, false
 	}
@@ -746,11 +747,12 @@ test_qwen4_config_validation :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_weights_reject_truncated_model :: proc(t: ^testing.T) {
-	if !os.exists(QWEN4_MODEL_PATH) {
+	qwen4_model_path := modeldir.resolve(QWEN4_MODEL_REL)
+	if qwen4_model_path == "" {
 		return
 	}
-	file, open_err := gguf.open(QWEN4_MODEL_PATH, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", QWEN4_MODEL_PATH, open_err) {
+	file, open_err := gguf.open(qwen4_model_path, .Auto)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_model_path, open_err) {
 		return
 	}
 	defer gguf.close(file)
@@ -768,12 +770,13 @@ test_qwen4_weights_reject_truncated_model :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_weights_reject_cold_shard :: proc(t: ^testing.T) {
-	if !os.exists(QWEN4_MODEL_PATH) {
+	qwen4_model_path := modeldir.resolve(QWEN4_MODEL_REL)
+	if qwen4_model_path == "" {
 		return
 	}
 	// Everything cold: the trunk payloads have no mapping, so loading fails
 	// instead of returning empty views.
-	file, open_err := gguf.open(QWEN4_MODEL_PATH, .Cold_Fd)
+	file, open_err := gguf.open(qwen4_model_path, .Cold_Fd)
 	if !testing.expectf(t, open_err == .None, "open cold: %v", open_err) {
 		return
 	}

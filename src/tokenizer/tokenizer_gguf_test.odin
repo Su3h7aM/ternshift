@@ -2,6 +2,7 @@ package tokenizer
 
 import "core:os"
 import "core:testing"
+import modeldir "../modeldir"
 import "../gguf"
 
 /*
@@ -14,10 +15,10 @@ stays independent of the model file format so the dependency graph stays acyclic
 */
 
 @(private)
-LFM3_PATH :: "/path/to/models/LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
+LFM3_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
 
 @(private)
-QWEN4_PATH :: "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+QWEN4_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 
 // Probe texts. Each one exercises a pre-tokenizer branch: contractions, letters
 // with a leading space, three digit groups, punctuation runs, whitespace runs,
@@ -301,12 +302,12 @@ run_parity :: proc(t: ^testing.T, path: string, kind: Pre_Type) {
 
 @(test)
 lfm3_gguf_encode_parity_test :: proc(t: ^testing.T) {
-	run_parity(t, LFM3_PATH, .Lfm2)
+	run_parity(t, modeldir.resolve(LFM3_REL), .Lfm2)
 }
 
 @(test)
 qwen4_gguf_encode_parity_test :: proc(t: ^testing.T) {
-	run_parity(t, QWEN4_PATH, .Qwen4)
+	run_parity(t, modeldir.resolve(QWEN4_REL), .Qwen4)
 }
 
 // The metadata these tokenizers are built from must not drift silently: a
@@ -319,8 +320,8 @@ gguf_tokenizer_metadata_test :: proc(t: ^testing.T) {
 		bos:   i32,
 		eos:   i32,
 	}{
-		{LFM3_PATH, 128000, 124894, 124900},
-		{QWEN4_PATH, 248320, -1, 248046},
+		{modeldir.resolve(LFM3_REL), 128000, 124894, 124900},
+		{modeldir.resolve(QWEN4_REL), 248320, -1, 248046},
 	}
 	for entry in lfm3_cases {
 		if !os.exists(entry.path) {
