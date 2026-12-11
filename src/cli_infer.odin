@@ -506,8 +506,8 @@ command_run :: proc(args: []string) {
 	}
 	if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok && engine.exec.verify_route {
 		counters := engine.exec.counters
-		fmt.eprintfln("route check: %d of %d MoE blocks chose a different top-k than the F32 CPU router",
-			counters.route_mismatches, counters.route_checks)
+		fmt.eprintfln("route check: %d of %d MoE blocks (%.2f%%) chose a different top-k set than the F32 CPU router",
+			counters.route_mismatches, counters.route_checks, 100*f64(counters.route_mismatches)/f64(max(counters.route_checks, 1)))
 	}
 	if spec.ready {
 		fmt.eprintfln(

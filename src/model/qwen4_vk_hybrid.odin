@@ -5568,8 +5568,13 @@ qwen4_vk_hybrid_verify_route :: proc(
 		probabilities,
 	)
 	executor.counters.route_checks += 1
+	// The selection order does not matter to the MoE sum, so compare sets.
 	for slot in 0 ..< top {
-		if executor.selected_ids_host[slot] != u32(executor.route_check_ids[slot]) {
+		found := false
+		for selected in executor.selected_ids_host[:top] {
+			found ||= selected == u32(executor.route_check_ids[slot])
+		}
+		if !found {
 			executor.counters.route_mismatches += 1
 			return
 		}
