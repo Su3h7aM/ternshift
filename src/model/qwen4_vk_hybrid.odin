@@ -1052,6 +1052,9 @@ qwen4_vk_hybrid_init :: proc(
 	if pipeline_err := qwen4_vk_hybrid_load_pipelines(&built); pipeline_err != .None {
 		return pipeline_err
 	}
+	if built.trunk_enabled {
+		qwen4_vk_hybrid_batch_warm_pipelines(&built)
+	}
 	if buffer_err := qwen4_vk_hybrid_allocate_buffers(&built, loc); buffer_err != .None {
 		return buffer_err
 	}

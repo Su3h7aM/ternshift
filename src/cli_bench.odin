@@ -25,7 +25,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -64,6 +64,12 @@ command_perplexity :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	// `--freeze-residency` keeps the expert placement the engine loaded (from
+	// the saved heat profile) for the whole run, so repeated runs score the
+	// same experts on the same device and give the same perplexity.
+	if freeze_residency_requested(&options) {
+		freeze_residency(session)
+	}
 	// `--metrics` reports per-submission GPU times for the scoring prefill.
 	capture: Run_Metrics
 	defer metrics_cleanup(&capture)

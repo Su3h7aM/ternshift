@@ -99,6 +99,7 @@ usage:
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile performance]
       [--accuracy exact|fast] [--profile-vk] [--metrics] [--metrics-json <path>]
+      [--freeze-residency]
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N]

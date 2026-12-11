@@ -760,6 +760,37 @@ Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params :: struct #packed {
 }
 #assert(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params) == 40)
 
+// qwen4_vk_hybrid_batch_warm_pipelines compiles every batch (prefill and
+// verify) pipeline once at executor load and drops it again, so the shared
+// pipeline cache holds them and the first prefill does not stall on shader
+// compilation (about 2.5 s on RADV for the GEMM family). Failures are ignored:
+// the real load in `qwen4_vk_hybrid_batch_ensure` reports them.
+@(private)
+qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	scratch: Qwen4_Vk_Hybrid_Batch
+	last_result := executor.ctx.last_result
+	last_vk_error := executor.last_vk_error
+	_ = qwen4_vk_hybrid_batch_load_pipelines(executor, &scratch)
+	executor.ctx.last_result = last_result
+	executor.last_vk_error = last_vk_error
+	for &pipeline in scratch.gemv_m_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	for &pipeline in scratch.gemv_m_spec {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gemv_m_q8_small)
+	for &pipeline in scratch.gemm_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	for &pipeline in scratch.grouped_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.argmax_pipe)
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gdn_prefill_pipe)
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.combine_pipe)
+}
+
 @(private)
 qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
