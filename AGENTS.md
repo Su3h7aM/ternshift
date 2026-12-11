@@ -33,6 +33,19 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 - Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
 - Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
 
+## Model weights as stored
+
+- Run every model as it is on disk. The GGUF's quantization was chosen per tensor for quality; the engine does not second-guess it.
+- Never change a weight's precision or format implicitly: no requantizing, downcasting (F32 to BF16/F16) or converting to another quant type at load, upload or run time unless the user asked for it with a CLI option. Changing the byte layout is allowed only when every value decodes to exactly the same number, as with padding, reordering or interleaving blocks.
+- Precision options are opt-in CLI flags that are off by default, documented in `--help` and named after what they change. Examples are a KV cache type, as in llama.cpp `--cache-type-k/-v`, and a tensor override. Environment variables may exist for experiments, but they are not a user-facing precision option.
+- Performance work optimizes the engine for the formats the model ships with: kernels, shaders, scheduling and memory movement. A speedup that depends on changing the weights does not count as a performance result.
+
+## Shared kernels
+
+- Keep as few kernels as possible. Build them from generic Bento parts that take the quant format, width and shape as parameters, so that one optimization serves every model family and format that uses that part.
+- When LFM3 and Qwen4 (or two formats) compute the same thing in separate shaders, extract the common part into `shaders_bento/lib` and have both use it. Prefer extending a shared kernel over adding a model-specific one.
+- A model-specific or format-specific variant is allowed only when a measurement shows the shared version cannot reach the same speed. Record that measurement in the commit.
+
 ## Testing requirements
 
 - Add focused `@(test)` procedures for observable behavior and regressions.
