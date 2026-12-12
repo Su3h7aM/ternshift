@@ -1800,6 +1800,29 @@ qwen4_vk_hybrid_full_enabled :: proc() -> bool {
 }
 
 @(test)
+test_qwen4_argmax_partials :: proc(t: ^testing.T) {
+	invalid := []u32{0, 0, 0, 1024}
+	for words := 0; words <= len(invalid); words += 2 {
+		index, _ := qwen4_argmax_partials(invalid[:words])
+		testing.expect_value(t, index, -1)
+	}
+	key := qwen4_mtp_vk_f32_to_ordered_key_test(-2)
+	partials := []u32{0, 37, key, 0, key, 21}
+	index, value := qwen4_argmax_partials(partials)
+	testing.expect_value(t, index, 0)
+	testing.expect_value(t, value, -2)
+	winner, logit := qwen4_argmax_partials(partials[2:4])
+	testing.expect_value(t, winner, 0)
+	testing.expect_value(t, logit, -2)
+
+	logits := []f32{transmute(f32)u32(0x7fc00000), transmute(f32)u32(0x7f800000), transmute(f32)u32(0xff800000), -2}
+	testing.expect_value(t, qwen4_batch_argmax(nil), -1)
+	testing.expect_value(t, qwen4_batch_argmax(logits[:3]), -1)
+	testing.expect_value(t, qwen4_batch_argmax(logits), 3)
+	testing.expect_value(t, qwen4_batch_argmax(logits[3:]), 0)
+}
+
+@(test)
 test_qwen4_vk_hybrid_argmax_reduce :: proc(t: ^testing.T) {
 	// (ordered key, index) pairs; the larger key wins, ties keep the first group.
 	partials := []u32{5, 10, 9, 2000, 9, 1000, 1, 3}
@@ -2230,6 +2253,15 @@ test_qwen4_vk_hybrid_batched_scratch_and_no_router_upload :: proc(t: ^testing.T)
 	testing.expect(t, executor.buffers.expert_gate.size >= need, "gate scratch must hold every slot")
 	testing.expect(t, executor.buffers.expert_up.size >= need, "up scratch must hold every slot")
 	testing.expect(t, executor.buffers.expert_swiglu.size >= need, "swiglu scratch must hold every slot")
+	buffers := &executor.buffers
+	for buffer in ([4]^vk.Buffer{&buffers.expert_gate, &buffers.expert_up, &buffers.expert_swiglu, &buffers.expert_outputs}) {
+		testing.expect_value(t, buffer.kind, vk.Buffer_Kind.Device_Local)
+		testing.expect(t, buffer.mapped == nil)
+	}
+	for buffer in ([5]^vk.Buffer{&buffers.input, &buffers.gpu_weights, &buffers.shared_out, &buffers.shared_gate, &buffers.batched_table}) {
+		testing.expect_value(t, buffer.kind, vk.Buffer_Kind.Device_Mapped)
+		testing.expect(t, buffer.mapped != nil)
+	}
 	for &slab in executor.slabs {
 		for slot in 0 ..< top_k {
 			testing.expect(t, slab.down_slots[slot] != 0, "every slot needs a bound down set")

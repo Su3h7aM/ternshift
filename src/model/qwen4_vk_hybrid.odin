@@ -608,7 +608,7 @@ Qwen4_Vk_Hybrid_Hc_Fused_Params :: struct #packed {
 
 #assert(size_of(Qwen4_Vk_Hybrid_Hc_Fused_Params) == 20)
 
-// Qwen4_Vk_Hybrid_Buffers is the host-visible scratch graph. `input` is the
+// Qwen4_Vk_Hybrid_Buffers is the MoE scratch graph. `input` is the
 // block's mixed activation, the expert buffers are the routed and shared SwiGLU
 // workspace, and `cpu_partial` holds the weighted contribution of every expert
 // that ran on the CPU.
@@ -2795,6 +2795,12 @@ qwen4_vk_hybrid_argmax_finish :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> i3
 // index) pairs. Ties keep the lowest workgroup. A zero key marks a group
 // without a finite logit. Returns -1 when no group has a candidate.
 qwen4_vk_hybrid_argmax_reduce :: proc(partials: []u32) -> i32 {
+	index, _ := qwen4_argmax_partials(partials)
+	return index
+}
+
+@(private)
+qwen4_argmax_partials :: proc(partials: []u32) -> (index: i32, value: f32) {
 	best_key := u32(0)
 	best_index := i32(-1)
 	for group in 0 ..< len(partials)/2 {
@@ -2804,7 +2810,10 @@ qwen4_vk_hybrid_argmax_reduce :: proc(partials: []u32) -> i32 {
 			best_index = i32(partials[group*2+1])
 		}
 	}
-	return best_index
+	if best_key == 0 {
+		return -1, 0
+	}
+	return best_index, qwen4_mtp_vk_ordered_key_to_f32(best_key)
 }
 
 // qwen4_vk_hybrid_forward_token_argmax runs one token and returns the greedy
@@ -3985,7 +3994,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.input, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.input, u64(cfg.embedding_length*size_of(f32)), .Device_Mapped); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.router_logits, u64(cfg.expert_count*size_of(f32)), .Device_Local); err != .None {
@@ -3997,30 +4006,30 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.selected_weights, u64(cfg.expert_used_count*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_gate, u64(activation_floats*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_gate, u64(activation_floats*size_of(f32)), .Device_Local); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_up, u64(activation_floats*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_up, u64(activation_floats*size_of(f32)), .Device_Local); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_swiglu, u64(activation_floats*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.expert_swiglu, u64(activation_floats*size_of(f32)), .Device_Local); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
 		&executor.buffers.expert_outputs,
 		u64(cfg.expert_used_count*cfg.embedding_length*size_of(f32)),
-		.Host_Visible,
+		.Device_Local,
 	); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.gpu_weights, u64((cfg.expert_used_count+2)*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.gpu_weights, u64((cfg.expert_used_count+2)*size_of(f32)), .Device_Mapped); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.shared_out, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.shared_out, u64(cfg.embedding_length*size_of(f32)), .Device_Mapped); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.shared_gate, u64(size_of(f32)), .Host_Visible); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.shared_gate, u64(size_of(f32)), .Device_Mapped); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.cpu_partial, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
@@ -4050,7 +4059,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		executor,
 		&executor.buffers.batched_table,
 		u64(max(chunk_count*verify_slots, batched_slots)*size_of(Qwen4_Vk_Hybrid_Batched_Entry)),
-		.Host_Visible,
+		.Device_Mapped,
 	); err != .None {
 		return err
 	}

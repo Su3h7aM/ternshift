@@ -1,5 +1,6 @@
 package model
 
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
@@ -138,6 +139,7 @@ Qwen4_Mtp_Vk_Error :: enum {
 	Out_Of_Memory,
 	Position_Overflow,
 	Shortlist_Invalid,
+	Non_Finite_Logits,
 	Vulkan,
 }
 
@@ -513,6 +515,8 @@ qwen4_mtp_vk_error_string :: proc(err: Qwen4_Mtp_Vk_Error) -> string {
 		return "MTP position exceeds the cache capacity"
 	case .Shortlist_Invalid:
 		return "shortlist exceeds its capacity or names a token outside the vocabulary"
+	case .Non_Finite_Logits:
+		return "MTP draft has no finite logits"
 	case .Vulkan:
 		return "Vulkan operation failed"
 	}
@@ -1020,24 +1024,27 @@ qwen4_mtp_vk_run_step :: proc(
 		return {}, submit_err
 	}
 
-	argmax_index: int
-	argmax_value: f32
+	partials: []u32
 	draft_prob: f32 = 1.0
 	if gpu_moe {
 		winner := mtp_host_u32(gpu.winner, 4)
-		argmax_index = int(winner[1])
-		argmax_value = qwen4_mtp_vk_ordered_key_to_f32(winner[0])
+		partials = winner[:2]
 		draft_prob = transmute(f32)winner[2]
 	} else {
-		argmax_index, argmax_value = qwen4_mtp_vk_argmax_result(state, logit_count)
+		partials = mtp_host_u32(b.argmax_partials, qwen4_mtp_vk_argmax_groups(logit_count)*2)
 	}
-	draft_token := i32(argmax_index)
+	argmax_index, argmax_value := qwen4_argmax_partials(partials)
+	if argmax_index < 0 {
+		fmt.eprintfln("Qwen4 MTP draft has no finite logits. position=%d logits=%d shortlist=%d", pos, logit_count, shortlist_len)
+		return {}, .Non_Finite_Logits
+	}
+	draft_token := argmax_index
 	if shortlist_len > 0 {
 		draft_token = i32(shortlist_ids[argmax_index])
 	}
 	result = Qwen4_Mtp_Vk_Result{
 		draft_token  = draft_token,
-		argmax_index = argmax_index,
+		argmax_index = int(argmax_index),
 		argmax_value = argmax_value,
 		draft_prob   = draft_prob,
 	}
@@ -1094,27 +1101,6 @@ mtp_argmax_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, count:
 	}
 	binds := [2]Qwen4_Mtp_Vk_Bind{mtp_whole(state.bufs.logits), mtp_whole(state.bufs.argmax_partials)}
 	mtp_dispatch(state, cmd, &state.pipes.argmax, binds[:], &params, size_of(params), u32(groups), 1)
-}
-
-// qwen4_mtp_vk_argmax_result finishes the GPU argmax on the host over the
-// mapped partials for `count` logits. Ordered-bit keys compare as unsigned
-// integers, so the finish is a plain max over one candidate per workgroup and
-// reads nothing beyond those partials. It returns the winning index into the
-// logits vector and the logit value there (the key inverted back to floats).
-@(private)
-qwen4_mtp_vk_argmax_result :: proc(state: ^Qwen4_Mtp_Vk_State, count: int) -> (index: int, value: f32) {
-	groups := qwen4_mtp_vk_argmax_groups(count)
-	partials := mtp_host_u32(state.bufs.argmax_partials, groups*2)
-	best_key := u32(0)
-	best_index := u32(0)
-	for group in 0 ..< groups {
-		key := partials[group*2]
-		if key > best_key {
-			best_key = key
-			best_index = partials[group*2 + 1]
-		}
-	}
-	return int(best_index), qwen4_mtp_vk_ordered_key_to_f32(best_key)
 }
 
 // qwen4_mtp_vk_ordered_key_to_f32 inverts the shader's monotone key:

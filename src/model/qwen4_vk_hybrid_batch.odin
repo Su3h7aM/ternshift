@@ -5344,6 +5344,10 @@ qwen4_vk_hybrid_verify_batch :: proc(
 				return {}, step_err
 			}
 			best := qwen4_batch_argmax(step_logits)
+			if best < 0 {
+				qwen4_vk_decode_failure(executor, token, base_pos+index, step_logits, false)
+				return {}, .Non_Finite_Logits
+			}
 			result.tokens[index] = i32(best)
 			result.values[index] = step_logits[best]
 			if logits_out != nil {
@@ -5406,6 +5410,16 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	); chunk_err != .None {
 		return {}, chunk_err
 	}
+	words := batch.argmax_groups*2
+	partials := slice.from_ptr((^u32)(batch.argmax_part_b.mapped), count*words)
+	for token, row in tokens {
+		result.tokens[row], result.values[row] = qwen4_argmax_partials(partials[row*words:][:words])
+		if result.tokens[row] < 0 {
+			executor.trunk_bind.poisoned = true
+			fmt.eprintfln("Qwen4 verification has no finite logits. position=%d input_token=%d row=%d", base_pos+row, token, row)
+			return {}, .Non_Finite_Logits
+		}
+	}
 	if snap_live {
 		snap_after_first.pos = base_pos+1
 		snap_after_first.ple_history = {initial_history[1], tokens[0]}
@@ -5413,20 +5427,6 @@ qwen4_vk_hybrid_verify_batch :: proc(
 		snap_after_first.verify_epoch = executor.verify_epoch
 		copy(snap_after_first.verified_tokens[:count], tokens)
 		snap_after_first.valid = true
-	}
-	partials := slice.from_ptr((^u32)(batch.argmax_part_b.mapped), count*batch.argmax_groups*2)
-	for token in 0 ..< count {
-		best_key := u32(0)
-		best_index := u32(0)
-		for group in 0 ..< batch.argmax_groups {
-			key := partials[token*batch.argmax_groups*2+group*2]
-			if key > best_key {
-				best_key = key
-				best_index = partials[token*batch.argmax_groups*2+group*2+1]
-			}
-		}
-		result.tokens[token] = i32(best_index)
-		result.values[token] = qwen4_mtp_vk_ordered_key_to_f32(best_key)
 	}
 	result.count = count
 	if logits_out != nil {
@@ -5447,13 +5447,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 
 @(private)
 qwen4_batch_argmax :: proc(values: []f32) -> int {
-	best := 0
-	for value, index in values {
-		if value > values[best] {
-			best = index
-		}
-	}
-	return best
+	return int(argmax(values))
 }
 
 @(private)

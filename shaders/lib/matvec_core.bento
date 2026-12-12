@@ -63,6 +63,33 @@ fn activation_strip(x: &storage [array; _]f32x4, base: u32, unit: u32, const FMT
 	return strip;
 }
 
+struct Q8Strip {
+	scale: f32,
+	values: [array; 4]f32x4,
+}
+
+fn load_q8_strip(weights: &storage [array; _]u32, base: u32, unit: u32) -> Q8Strip {
+	let header = quant_decode::load_q8_0_header(weights, base + (unit >> 1) * quant_decode::Q8_0_BLOCK_BYTES);
+	let first = header.word_base + (unit & 1) * 4;
+	let prev = weights[first];
+	let values: [array; 4]f32x4;
+	const for let word: u32 = 0; word < 4; word += 1 {
+		let next = weights[first + word + 1];
+		let packed = quant_decode::q8_0_carry_word(prev, next, header.payload_shift, header.carry_mask);
+		values[word] = quant_decode::unpack_i8x4(packed);
+		prev = next;
+	}
+	return Q8Strip { .scale = header.d, .values = values };
+}
+
+fn dot_q8_strip(strip: Q8Strip, x: [array; 8]f32x4, acc: f32) -> f32 {
+	let partial = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	const for let word: u32 = 0; word < 4; word += 1 {
+		partial = std::fma(strip.values[word], x[word], partial);
+	}
+	return std::fma(strip.scale, partial.x + partial.y + partial.z + partial.w, acc);
+}
+
 fn dot_unit(
 	weights: &storage [array; _]u32, base: u32, unit: u32,
 	x: [array; 8]f32x4, acc: f32x4, grid: &workgroup [array; const GRID_LEN]u32,
@@ -72,20 +99,10 @@ fn dot_unit(
 		let w = quant_decode::load_f32x4(weights, (base >> 2) + unit * 4);
 		return std::fma(w, x[0], acc);
 	} else const if FMT == .BF16 {
-		return f32x4 { quant_decode::dot_bf16_8(weights, (base >> 2) + unit * 4, x[0], x[1], acc.x), 0.0, 0.0, 0.0 };
+		let pair = quant_decode::unpack_bf16x8(quant_decode::load_u32x4(weights, (base >> 2) + unit * 4));
+		return std::fma(pair.v1, x[1], std::fma(pair.v0, x[0], acc));
 	} else const if FMT == .Q8_0 {
-		let header = quant_decode::load_q8_0_header(weights, base + (unit >> 1) * BLOCK_BYTES);
-		let first = header.word_base + (unit & 1) * 4;
-		let prev = weights[first];
-		let partial = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-		const for let word: u32 = 0; word < 4; word += 1 {
-			let next = weights[first + word + 1];
-			let packed = quant_decode::q8_0_carry_word(prev, next, header.payload_shift, header.carry_mask);
-			partial = std::fma(quant_decode::unpack_i8x4(packed), x[word], partial);
-			prev = next;
-		}
-		let dot = partial.x + partial.y + partial.z + partial.w;
-		return f32x4 { std::fma(header.d, dot, acc.x), 0.0, 0.0, 0.0 };
+		return f32x4 { dot_q8_strip(load_q8_strip(weights, base, unit), x, acc.x), 0.0, 0.0, 0.0 };
 	} else const if VECTOR_K {
 		let block = base + (unit >> 3) * BLOCK_BYTES;
 		let lo = [array; 4]f32x4 { x[0], x[1], x[2], x[3] };
@@ -101,6 +118,26 @@ fn dot_unit(
 		let sum = quant_decode::dot32(weights, base, unit, x, acc.x, grid, FMT, BLOCK_BYTES);
 		return f32x4 { sum, 0.0, 0.0, 0.0 };
 	}
+}
+
+export fn strip_f32_row(
+	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
+	base: u32, start: u32, limit: u32, step: u32,
+) -> f32 {
+	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let first = start;
+	for ; first + 3 * step < limit; first += 4 * step {
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
+			let unit = first + offset * step;
+			let weight = quant_decode::load_f32x4(weights, base + unit * 4);
+			sum = std::fma(weight, x[unit], sum);
+		}
+	}
+	for ; first < limit; first += step {
+		let weight = quant_decode::load_f32x4(weights, base + first * 4);
+		sum = std::fma(weight, x[first], sum);
+	}
+	return sum.x + sum.y + sum.z + sum.w;
 }
 
 export fn strip(
@@ -132,7 +169,7 @@ export fn strip(
 	let result: [array; ROWS]f32;
 	const for let row: u32 = 0; row < ROWS; row += 1 {
 		let sum = accum[row];
-		const if VECTOR_K || FMT == .F32 {
+		const if VECTOR_K || FMT == .F32 || FMT == .BF16 {
 			result[row] = sum.x + sum.y + sum.z + sum.w;
 		} else {
 			result[row] = sum.x;
@@ -535,6 +572,30 @@ struct MultiScalar {
 	c2: f32,
 	c3: f32,
 	c4: f32,
+}
+
+export fn strip_fixed_q8_0(
+	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
+	rows: u32x4, x_base: u32, x_stride: u32,
+	first: u32, limit: u32, step: u32, const COLS: u32,
+) -> [array; COLS]f32x4 {
+	let sums: [array; COLS]f32x4;
+	const for let column: u32 = 0; column < COLS; column += 1 {
+		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	for let unit: u32 = first; unit < limit * 2; unit += step {
+		let inputs: [array; COLS][array; 8]f32x4;
+		const for let column: u32 = 0; column < COLS; column += 1 {
+			inputs[column] = activation_strip(x, x_base + column * x_stride, unit, .Q8_0);
+		}
+		const for let row: u32 = 0; row < 4; row += 1 {
+			let decoded = load_q8_strip(weights, rows[row], unit);
+			const for let column: u32 = 0; column < COLS; column += 1 {
+				sums[column][row] = dot_q8_strip(decoded, inputs[column], sums[column][row]);
+			}
+		}
+	}
+	return sums;
 }
 
 export fn strip_multi_q8_0(

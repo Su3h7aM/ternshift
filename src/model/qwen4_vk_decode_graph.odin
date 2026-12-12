@@ -157,7 +157,7 @@ qwen4_vk_decode_graph_init :: proc(
 	}
 	graph.ready = semaphore
 	qwen4_vk_hybrid_create_buffer(
-		executor, &graph.residency, u64(len(executor.residency.slab_for_expert))*size_of(i32), .Host_Visible,
+		executor, &graph.residency, u64(len(executor.residency.slab_for_expert))*size_of(i32), .Device_Mapped,
 	) or_return
 	qwen4_vk_hybrid_create_buffer(
 		executor, &graph.route_readback, u64(len(layers)*(2+3*cfg.expert_used_count))*size_of(u32), .Readback,

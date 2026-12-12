@@ -530,16 +530,20 @@ struct Iq3SSub {
 	sg4: u32,
 }
 
+fn iq3_s_scale(weights: &storage [array; _]u32, bbase: u32, ib32: u32, d: f32) -> f32 {
+	let sc_byte = read_u8(weights, bbase + 106 + (ib32 >> 1));
+	let sc = (ib32 & 1) == 0 ? (sc_byte & 0x0f) : (sc_byte >> 4);
+	return d * ((1 + 2 * sc) as f32);
+}
+
 fn load_iq3_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3SSub {
 	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
 	let q0 = read_u32(weights, bbase + 2 + ib32 * 8);
 	let q1 = read_u32(weights, bbase + 6 + ib32 * 8);
 	let qh = read_u8(weights, bbase + 66 + ib32);
 	let sg4 = read_u32(weights, bbase + 74 + ib32 * 4);
-	let sc_byte = read_u8(weights, bbase + 106 + (ib32 >> 1));
-	let sc = (ib32 & 1) == 0 ? (sc_byte & 0x0f) : (sc_byte >> 4);
 	return Iq3SSub {
-		.db = d * ((1 + 2 * sc) as f32),
+		.db = iq3_s_scale(weights, bbase, ib32, d),
 		.q0 = q0,
 		.q1 = q1,
 		.qh = qh,
@@ -547,13 +551,35 @@ fn load_iq3_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3
 	};
 }
 
+fn iq3_s_indices(qw: u32, sh: u32, qh: u32, part: u32) -> u32x2 {
+	let idx0 = ((qw >> sh) & 0xff) | ((qh << (8 - 2 * part)) & 256);
+	let idx1 = ((qw >> (sh + 8)) & 0xff) | ((qh << (7 - 2 * part)) & 256);
+	return u32x2 { idx0, idx1 };
+}
+
 fn decode_iq3_s_8(sub: Iq3SSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
 	let qw = l < 2 ? sub.q0 : sub.q1;
 	let sh = (l & 1) * 16;
-	let idx0 = ((qw >> sh) & 0xff) | ((sub.qh << (8 - 2 * l)) & 256);
-	let idx1 = ((qw >> (sh + 8)) & 0xff) | ((sub.qh << (7 - 2 * l)) & 256);
+	let indices = iq3_s_indices(qw, sh, sub.qh, l);
 	let signs = (sub.sg4 >> (8 * l)) & 0xff;
-	return unpack_signed8(iq_grid[idx0], iq_grid[idx1], signs);
+	return unpack_signed8(iq_grid[indices.x], iq_grid[indices.y], signs);
+}
+
+export fn stage_iq3_s_8(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+) {
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let offset = bbase + 2 + ib32 * 8 + part * 2;
+	let qw = weights[offset >> 2];
+	let qh = read_u8(weights, bbase + 66 + ib32);
+	let signs = read_u8(weights, bbase + 74 + ib32 * 4 + part);
+	let db = iq3_s_scale(weights, bbase, ib32, d);
+	let indices = iq3_s_indices(qw, (offset & 2) * 8, qh, part);
+	stage_pair(tile_w, slot + part * 4, db, unpack_signed8(iq_grid[indices.x], iq_grid[indices.y], signs));
 }
 
 export fn dot_iq3_s_32(

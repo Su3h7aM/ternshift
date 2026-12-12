@@ -35,7 +35,9 @@ Qwen4_GEMV_F32_Params :: struct #packed {
 	n:             u32,
 	k:             u32,
 	output_offset: u32,
-	reserved:      [3]u32,
+	silu_rows:     u32,
+	single_row:    u32,
+	reserved:      u32,
 }
 
 Qwen4_Moe_Combine_Params :: struct #packed {
@@ -617,9 +619,15 @@ qwen4_gemv_f32_run_case :: proc(
 	weights, activations: []f32,
 	n, k: int,
 	label: string,
+	options: Qwen4_GEMV_F32_Params = {},
 ) {
-	expected := make([]f32, n)
+	params := options
+	params.n = u32(n)
+	params.k = u32(k)
+	offset := int(params.output_offset)
+	expected := make([]f32, n+2*offset)
 	defer delete(expected)
+	rows := expected[offset:][:n]
 	scratch: cpu.Scratch
 	if err := cpu.scratch_init(&scratch, k); err != nil {
 		testing.expectf(t, false, "%s scratch_init: %v", label, err)
@@ -627,11 +635,14 @@ qwen4_gemv_f32_run_case :: proc(
 	}
 	defer cpu.scratch_destroy(&scratch)
 	cpu.mat_vec(
-		expected,
+		rows,
 		cpu.Mat_Weight{data = slice.to_bytes(weights), dtype = .F32, rows = n, cols = k},
 		activations,
 		&scratch,
 	)
+	for &value in rows[:params.silu_rows] {
+		value = cpu.silu(value)
+	}
 	weights_buffer, weights_ok := qwen4_upload_f32(t, ctx, weights)
 	if !weights_ok {
 		return
@@ -642,14 +653,18 @@ qwen4_gemv_f32_run_case :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &activations_buffer)
-	output_zero := make([]f32, n)
-	defer delete(output_zero)
-	output_buffer, output_ok := qwen4_upload_f32(t, ctx, output_zero)
+	initial := make([]f32, len(expected))
+	defer delete(initial)
+	for &value in initial {
+		value = -7.25
+	}
+	copy(expected[:offset], initial[:offset])
+	copy(expected[offset+n:], initial[offset+n:])
+	output_buffer, output_ok := qwen4_upload_f32(t, ctx, initial)
 	if !output_ok {
 		return
 	}
 	defer destroy_buffer(ctx, &output_buffer)
-	params := Qwen4_GEMV_F32_Params{n = u32(n), k = u32(k)}
 	if !qwen4_dispatch_single(
 		t,
 		ctx,
@@ -657,16 +672,48 @@ qwen4_gemv_f32_run_case :: proc(
 		[]^Buffer{&weights_buffer, &activations_buffer, &output_buffer},
 		&params,
 		u32(size_of(params)),
-		u32((n+3)/4),
+		params.n if params.single_row != 0 else u32((n+3)/4),
 	) {
 		return
 	}
-	actual, actual_ok := qwen4_download_f32(t, ctx, &output_buffer, n)
+	actual, actual_ok := qwen4_download_f32(t, ctx, &output_buffer, len(expected))
 	if !actual_ok {
 		return
 	}
 	defer delete(actual)
 	qwen4_qsa_expect_max_abs(t, actual, expected, label)
+}
+
+@(test)
+qwen4_f32_router_single_row_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 F32 router GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	n :: 17
+	k :: 1028
+	weights := make([]f32, n*k)
+	defer delete(weights)
+	activations := make([]f32, k)
+	defer delete(activations)
+	qwen4_fill_random(weights, 0x9305, 0.015)
+	qwen4_fill_random(activations, 0x9306, 0.25)
+	activations[k-1] = 1
+	for row in 0..<n {
+		weights[(row+1)*k-1] = 0.25
+	}
+	params := Qwen4_GEMV_F32_Params{output_offset = 5, silu_rows = 7, single_row = 1}
+	shaders := [?]string{"qwen4_gemv_f32.spv", "qwen4_gemv_f32_portable.spv"}
+	for shader in shaders {
+		pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 3, u32(size_of(params)))
+		if !ok {
+			continue
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		qwen4_gemv_f32_run_case(t, &ctx, &pipeline, weights, activations, n, k, shader, params)
+	}
 }
 
 qwen4_gemv_f32_benchmark :: proc(

@@ -98,6 +98,9 @@ fn stage_weight(
 		quant_decode::stage_q8_0_words(tile, slot, &carry.q8, carry.shift);
 	} else const if FMT == .BF16 {
 		quant_decode::stage_bf16_words(tile, slot, &carry.bf16);
+	} else const if FMT == .IQ3_S && TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {
+		let base = row_bytes + (slice >> 3) * BLOCK_BYTES;
+		quant_decode::stage_iq3_s_8(tile, slot, weights, grid, base, slice & 7, first);
 	} else {
 		quant_decode::stage_slice(tile, slot, weights, row_bytes, slice, first, count, grid, FMT, BLOCK_BYTES, .Slice);
 	}
@@ -179,7 +182,11 @@ export fn run_gemm(
 	let weight_lane = tid;
 	let weight_part: u32 = 0;
 	let weight_count: u32 = 4;
-	const if TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {
+	const if TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS && FMT == .IQ3_S {
+		weight_lane = tid >> 2;
+		weight_part = tid & 3;
+		weight_count = 1;
+	} else const if TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {
 		weight_lane = tid % EXPERT_TILE_ROWS;
 		weight_part = tid / EXPERT_TILE_ROWS;
 		weight_count = 1;
