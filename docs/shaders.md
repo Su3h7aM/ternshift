@@ -5,10 +5,10 @@ All GPU kernels are written in [Bento](https://github.com/shokado/shokado) and c
 ## Build
 
 ```sh
-mise run shaders        # builds the Bento compiler (bento-lib) and every SPIR-V variant under build/shaders
+mise run shaders        # (sources in shaders/, build in scripts/shaders) builds the Bento compiler (bento-lib) and every SPIR-V variant under build/shaders
 ```
 
-`shaders/build.sh` compiles the shared libraries first, then runs one fragment per kernel family from `shaders/build.d/` (`attn`, `gather`, `gemm`, `gemv`, `moe`, `norm`, `quant`, `recurrent`). Every kernel is linked once per feature set and validated with `spirv-val`:
+`scripts/shaders` compiles the shared libraries first, then runs one fragment per kernel family from `scripts/lib/shaders/` (`attn`, `gather`, `gemm`, `gemv`, `moe`, `norm`, `quant`, `recurrent`). Every kernel is linked once per feature set and validated with `spirv-val`:
 
 - three Vulkan environments: 1.2 (`build/shaders/`), 1.3 and 1.4 (`build/shaders/vulkan1.3/`, `vulkan1.4/`). The runtime picks the bundle from the enabled device features and limits, never from the vendor or device name.
 - three subgroup modes per kernel: `Native` (default file name), `_subgroup` and `_portable`, selected from the device's subgroup size and supported operations.

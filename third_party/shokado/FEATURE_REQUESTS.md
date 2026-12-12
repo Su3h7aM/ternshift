@@ -48,7 +48,7 @@ When a kernel change hits a missing feature, add an entry here with the measurem
 - **Missing:** Shokado checks immediate ranges across entry points in one source module. Two entry points with different push-constant types at offset zero trigger an overlap error. The linked SPIR-V also exports the Bento function name, with no override for the Vulkan entry point name.
 - **Benefit:** prefill, decode, and split merge could share one source file with their own push-constant layouts and use the same Vulkan pipeline loader.
 - **Today:** the GQA entries share a 60-byte push block. The build rewrites the selected `OpEntryPoint` name to `main` and validates all three Vulkan targets.
-- **Evidence:** `shaders/kernels/attn_gqa.bento` and `shaders/build.d/attn.sh`.
+- **Evidence:** `shaders/kernels/attn_gqa.bento` and `scripts/lib/shaders/attn.sh`.
 - **GEMV evidence:** selecting a single-token link variant leaves the full shared 24-byte push block in SPIR-V. Vulkan validation rejects a pipeline with a range sized for the variant's live fields. The GEMV host layouts reserve the full block.
 
 ### Dead push-constant members after specialization
