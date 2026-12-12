@@ -318,6 +318,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	descriptors: vk.Descriptor_Arena,
 	verify_state: Qwen4_Vk_Verify_State,
 	verify_graph: Qwen4_Vk_Verify_Graph,
+	mode: Qwen4_Vk_Hybrid_Batch_Mode,
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	// Grouped IQ expert GEMMs (`gemm.bento`): one dispatch per
 	// projection and slab chunk covers every resident bucket of a wave.
@@ -822,72 +823,34 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 			return err
 		}
 	}
-	iq_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ2_S, "gemm_iq2_s.spv", 2048},
-		{.IQ3_S, "gemm_iq3_s.spv", 512},
-		{.IQ2_XXS, "gemm_iq2_xxs.spv", 512},
-		{.IQ2_XS, "gemm_iq2_xs.spv", 1024},
-		{.IQ3_XXS, "gemm_iq3_xxs.spv", 256},
-		{.IQ1_S, "gemm_iq1_s.spv", 1024},
-		{.IQ1_M, "gemm_iq1_m.spv", 1024},
-	}
-	for entry in iq_entries {
-		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
-		   (entry.tiled_grid_words != 0 && !qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words)) {
-			continue
+	load_iq :: proc(
+		executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch,
+		kernel: Qwen4_Vk_Hybrid_Gemv, $format: string, grid_words: u32,
+	) {
+		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, kernel) {
+			return
 		}
+		index := int(kernel)
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, u32(size_of(vk.Gemm_Params)))
+		if kernel != .IQ4_XS && qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, grid_words) {
+			_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[index], "gemm_"+format+".spv", 3, size_of(vk.Gemm_Params))
+		}
+		if qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, grid_words, routed = true) {
+			_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.indexed_pipes[index], "gemm_indexed_"+format+".spv", 4, size_of(vk.Gemm_Params))
+			_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[index], "gemm_grouped_"+format+".spv", 5, size_of(vk.Gemm_Params))
+		}
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
-	// Indexed expert GEMMs, optional: without one a bucket keeps the gather
-	// and scatter copies around the plain GEMM.
-	indexed_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ4_XS, "gemm_indexed_iq4_xs.spv", 0},
-		{.IQ2_S, "gemm_indexed_iq2_s.spv", 2048},
-		{.IQ3_S, "gemm_indexed_iq3_s.spv", 512},
-		{.IQ2_XXS, "gemm_indexed_iq2_xxs.spv", 512},
-		{.IQ2_XS, "gemm_indexed_iq2_xs.spv", 1024},
-		{.IQ3_XXS, "gemm_indexed_iq3_xxs.spv", 256},
-		{.IQ1_S, "gemm_indexed_iq1_s.spv", 1024},
-		{.IQ1_M, "gemm_indexed_iq1_m.spv", 1024},
-	}
-	for entry in indexed_entries {
-		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
-		   (entry.tiled_grid_words != 0 && !qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words)) {
-			continue
-		}
-		last_result := executor.ctx.last_result
-		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.indexed_pipes[int(entry.kernel)], entry.name, 4, u32(size_of(vk.Gemm_Params)))
-		executor.ctx.last_result = last_result
-		executor.last_vk_error = last_vk_error
-	}
-	// Grouped expert GEMMs, optional: without one a layer keeps the
-	// per-bucket dispatches.
-	grouped_entries := [?]struct{kernel: Qwen4_Vk_Hybrid_Gemv, name: string, tiled_grid_words: u32}{
-		{.IQ4_XS, "gemm_grouped_iq4_xs.spv", 0},
-		{.IQ2_S, "gemm_grouped_iq2_s.spv", 2048},
-		{.IQ3_S, "gemm_grouped_iq3_s.spv", 512},
-		{.IQ2_XXS, "gemm_grouped_iq2_xxs.spv", 512},
-		{.IQ2_XS, "gemm_grouped_iq2_xs.spv", 1024},
-		{.IQ3_XXS, "gemm_grouped_iq3_xxs.spv", 256},
-		{.IQ1_S, "gemm_grouped_iq1_s.spv", 1024},
-		{.IQ1_M, "gemm_grouped_iq1_m.spv", 1024},
-	}
-	for entry in grouped_entries {
-		if !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) ||
-		   (entry.tiled_grid_words != 0 && !qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, entry.tiled_grid_words)) {
-			continue
-		}
-		last_result := executor.ctx.last_result
-		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped_pipes[int(entry.kernel)], entry.name, 5, u32(size_of(vk.Gemm_Params)))
-		executor.ctx.last_result = last_result
-		executor.last_vk_error = last_vk_error
-	}
+	load_iq(executor, batch, .IQ4_XS, "iq4_xs", 16)
+	load_iq(executor, batch, .IQ3_XXS, "iq3_xxs", 256)
+	load_iq(executor, batch, .IQ3_S, "iq3_s", 512)
+	load_iq(executor, batch, .IQ2_XXS, "iq2_xxs", 512)
+	load_iq(executor, batch, .IQ2_XS, "iq2_xs", 1024)
+	load_iq(executor, batch, .IQ2_S, "iq2_s", 2048)
+	load_iq(executor, batch, .IQ1_S, "iq1_s", 1024)
+	load_iq(executor, batch, .IQ1_M, "iq1_m", 1024)
 	if err := qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&batch.argmax_pipe,
@@ -920,8 +883,9 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_batch_iq_tiled_supported :: proc(caps: ^vk.Device_Caps, grid_words: u32) -> bool {
-	tile_bytes := (128 + 64) * 17 * size_of([2]f32)
+qwen4_vk_hybrid_batch_iq_tiled_supported :: proc(caps: ^vk.Device_Caps, grid_words: u32, routed := false) -> bool {
+	weight_rows := routed ? 64 : 128
+	tile_bytes := (weight_rows + QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) * 17 * size_of([2]f32)
 	return caps.max_compute_workgroup_invocations >= 256 &&
 	       caps.max_compute_workgroup_size[0] >= 256 &&
 	       caps.max_compute_shared_memory_size >= u32(tile_bytes) + grid_words * size_of(u32)
@@ -2279,19 +2243,21 @@ qwen4_vk_hybrid_batch_offload_capable :: proc(
 	width, ff: int,
 ) -> bool {
 	return batch != nil && batch.offload_slots > 0 &&
-	       qwen4_vk_hybrid_batch_expert_gemm_capable(batch, gate, up, down, width, ff)
+	       (qwen4_vk_hybrid_batch_expert_gemm_capable(batch.gemm_pipes[:], gate, up, down, width, ff) ||
+	        (batch.offload_indexed_ready &&
+	         qwen4_vk_hybrid_batch_expert_gemm_capable(batch.indexed_pipes[:], gate, up, down, width, ff)))
 }
 
 @(private)
 qwen4_vk_hybrid_batch_expert_gemm_capable :: proc(
-	batch: ^Qwen4_Vk_Hybrid_Batch,
+	pipes: []vk.Compute_Pipeline,
 	gate, up, down: Qwen4_Vk_Hybrid_Gemv,
 	width, ff: int,
 ) -> bool {
 	kernels := [3]Qwen4_Vk_Hybrid_Gemv{gate, up, down}
 	columns := [3]int{width, width, ff}
 	for kernel, index in kernels {
-		if batch.gemm_pipes[int(kernel)].pipeline == 0 ||
+		if pipes[int(kernel)].pipeline == 0 ||
 		   !qwen4_vk_hybrid_batch_gemm_capable(kernel, columns[index]) {
 			return false
 		}
@@ -2305,13 +2271,18 @@ qwen4_vk_hybrid_batch_resident_gemm_min :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	layer: int,
 ) -> int {
+	if qwen4_vk_hybrid_batch_sdma_active(batch) {
+		if _, grouped := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer); grouped {
+			return QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
+		}
+	}
 	block := &executor.weights.blocks[layer]
 	cfg := &executor.weights.cfg
 	gate, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
 	up, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
 	down, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
 	if gate_ok && up_ok && down_ok &&
-	   qwen4_vk_hybrid_batch_expert_gemm_capable(batch, gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
+	   qwen4_vk_hybrid_batch_expert_gemm_capable(batch.gemm_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
 		return QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
 	}
 	return 0
@@ -2322,20 +2293,10 @@ qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, 
 	return !bucket.promoted && (resident_gemm_min == 0 || int(bucket.count) < resident_gemm_min)
 }
 
-// qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m runs one token-major
-// projection through GEMV-M when the small-token fast path applies and
-// through the tiled GEMM otherwise.
-// qwen4_vk_hybrid_batch_prefer_per_token picks the single-token GEMV per
-// row over GEMV-M for verify windows where that is measured faster. On the
-// RX 580 (GSQ-RCO, M=2 verify) the IQ4_XS and Q8_0 GEMV-M kernels reached 52
-// and 33 GB/s (shared strip; an aligned-load Q8_0 rewrite did not help)
-// against 163 and 126 GB/s for the single-token GEMV, so up to M=5 the
-// per-token passes cost less. BF16's shared strip reached 87 GB/s and beats
-// its per-token GEMV, so BF16 keeps GEMV-M. The single-token path is also
-// exactly the M=1 arithmetic.
+// Use single-token projections when the fixed-width verify pipeline is missing.
 @(private)
 qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int, batch: ^Qwen4_Vk_Hybrid_Batch = nil) -> bool {
-	if kernel == .IQ4_XS {
+	if kernel == .IQ4_XS && (batch == nil || batch.mode != .Verify) {
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	}
 	if batch != nil && 2 <= tokens && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
@@ -3217,9 +3178,10 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		for bucket in candidates {
 			count := int(bucket.count)
 			if offload_count < offload_limit && count >= offload_min &&
-			   qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
-			   qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
-			   qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count) {
+			   (qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) ||
+			    (qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
+			     qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
+			     qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count))) {
 				routes.offload_storage[offload_count] = bucket
 				offload_count += 1
 				gpu_entries += count
@@ -3469,16 +3431,16 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 	if !gate_ok || !up_ok || !down_ok {
 		return .Unsupported_Weights
 	}
-	if !qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) ||
-	   !qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) ||
-	   !qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count) {
+	indexed := qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count)
+	if !indexed && (!qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) ||
+	                !qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) ||
+	                !qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count)) {
 		return .Unsupported_Weights
 	}
 	base := u64(slot)*executor.slab_stride
 	if err := qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(bucket.expert_id), staging_buf.mapped, base); err != .None {
 		return err
 	}
-	indexed := qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count)
 	if !indexed {
 		qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
 	}
@@ -3844,11 +3806,7 @@ qwen4_vk_hybrid_batch_grouped_kernels :: proc(
 	up, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
 	down, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
 	if !gate_ok || !up_ok || !down_ok ||
-	   batch.grouped_pipes[int(gate)].pipeline == 0 || batch.grouped_pipes[int(up)].pipeline == 0 ||
-	   batch.grouped_pipes[int(down)].pipeline == 0 ||
-	   !qwen4_vk_hybrid_batch_gemm_capable(gate, cfg.embedding_length) ||
-	   !qwen4_vk_hybrid_batch_gemm_capable(up, cfg.embedding_length) ||
-	   !qwen4_vk_hybrid_batch_gemm_capable(down, cfg.expert_ff_len) {
+	   !qwen4_vk_hybrid_batch_expert_gemm_capable(batch.grouped_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
 		return
 	}
 	return {gate, up, down}, true
@@ -4862,8 +4820,6 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 		   !qwen4_vk_hybrid_batch_gemm_capable(executor.output_kernel, width) {
 			return .Unsupported_Weights
 		}
-		// Small verify windows of a Q8_0 or IQ4_XS head take the per-token GEMV
-		// like the trunk projections (`prefer_per_token`).
 		if !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens) ||
 		   (mode == .Verify && tokens <= len(batch.output_gemv_b) &&
 		    qwen4_vk_hybrid_batch_prefer_per_token(executor.output_kernel, tokens, batch)) {
@@ -4920,6 +4876,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	tokens_count := len(tokens)
 	batch := executor.batch
 	qwen4_vk_verify_graph_wait(executor) or_return
+	batch.mode = mode
 	// The snap-after-first split is only live for a verify window of more
 	// than one token against a ready snapshot with device buffers.
 	snap := snap_after_first
@@ -5982,9 +5939,8 @@ qwen4_vk_hybrid_batch_indexed_usable :: proc(
 	count: int,
 ) -> bool {
 	cfg := &executor.weights.cfg
-	return batch.offload_indexed_ready && count > 0 && count <= batch.max_tokens &&
-		batch.indexed_pipes[int(gate)].pipeline != 0 && batch.indexed_pipes[int(up)].pipeline != 0 &&
-		batch.indexed_pipes[int(down)].pipeline != 0 &&
+	return batch.offload_indexed_ready && count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && count <= batch.max_tokens &&
+		qwen4_vk_hybrid_batch_expert_gemm_capable(batch.indexed_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) &&
 		!qwen4_vk_hybrid_batch_gemv_m_capable(batch, gate, cfg.embedding_length, count) &&
 		!qwen4_vk_hybrid_batch_gemv_m_capable(batch, down, cfg.expert_ff_len, count)
 }

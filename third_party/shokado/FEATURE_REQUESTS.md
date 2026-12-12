@@ -68,7 +68,7 @@ When a kernel change hits a missing feature, add an entry here with the measurem
 
 - **Missing:** the pinned linker hits its function-cloning and unroll limits when a shared kernel is specialized with a smaller workgroup-memory allocation.
 - **Benefit:** a 64-row routed GEMM prototype, which has a smaller LDS weight array, reached 362.29 tok/s on Qwen4 GSQ 2K prefill. The shipped shared kernel keeps a 128-row LDS allocation and reached 354.68 tok/s. Higher or configurable limits would let the shared kernel take that 2% gain.
-- **Today:** the shared GEMM keeps the 128-row LDS allocation.
+- **Today:** `scripts/lib/shaders/gemm.sh` compiles the same entry point against two `gemm_shape` modules. Each supplies one constant for the weight array. The shared core infers the row count from its length. A feature-dependent `const if` inside generic `run` is rejected. A `workgroup if` instantiates both shapes and exceeds the generic cloning limit.
 - **Evidence:** measured on the RX 580 in Performance mode while building the shared GEMM core (commit `a9e9c9f`).
 - **GEMV evidence:** nested unrolling of the fixed-width accumulator and quant decode exceeded the function-cloning limit. `shaders/lib/matvec_core.bento` keeps unrolling inside the individual quant decoders and uses bounded loops over activation columns.
 

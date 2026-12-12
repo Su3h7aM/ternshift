@@ -128,6 +128,8 @@ Qwen4_Vk_Spec_Stats :: struct {
 	mtp_steps:      int,
 	mtp_drafted:    int,
 	mtp_accepted:   int,
+	mtp_skipped:    int,
+	mtp_skipped_trunk_ns: u64,
 	mtp_proposed_at: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]int,
 	mtp_accepted_at: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]int,
 	draft_ns:        u64,
@@ -148,6 +150,10 @@ Qwen4_Vk_Spec_Stats :: struct {
 	// paused_steps counts steps where the SpecGate suppressed drafting and
 	// the loop took the plain M=1 fallback instead.
 	paused_steps:   int,
+}
+
+qwen4_vk_spec_mtp_verified :: proc(stats: ^Qwen4_Vk_Spec_Stats) -> int {
+	return stats.mtp_drafted - stats.mtp_skipped
 }
 
 // QWEN4_VK_SPEC_GATE_MAX_BACKOFF caps the SpecGate pause length: when no draft
@@ -174,6 +180,8 @@ QWEN4_VK_SPEC_M1_SAMPLE_LOG :: 6
 
 // Weight of each round-cost sample in the per-window cost EMA.
 QWEN4_VK_SPEC_GATE_COST_ALPHA :: 0.125
+
+QWEN4_VK_SPEC_CONFIDENCE_BINS :: 4
 
 // Extra cost of each unmeasured verify column, relative to an M=1 step, until
 // a measurement replaces it.
@@ -207,6 +215,11 @@ Qwen4_Vk_Spec_Gate_Source :: struct {
 Qwen4_Vk_Spec_Gate :: struct {
 	enabled:    bool,
 	ema_m1_ns:  f64,
+	mtp_verify_pair_ns: f64,
+	mtp_pair_trials, mtp_pair_extras: f32,
+	mtp_confidence: [QWEN4_VK_SPEC_CONFIDENCE_BINS]struct {
+		trials, matches: f32,
+	},
 	// M=1 samples folded so far; the first QWEN4_VK_SPEC_GATE_M1_WARMUP keep
 	// their minimum, so one cold step cannot inflate the baseline.
 	m1_samples: int,
@@ -214,6 +227,47 @@ Qwen4_Vk_Spec_Gate :: struct {
 	backoff:    int,
 	pause_left: int,
 	probe:      bool,
+}
+
+@(private)
+qwen4_vk_spec_confidence_bin :: proc(probability: f32) -> int {
+	if !(probability >= 0 && probability <= 1) {
+		return -1
+	}
+	return min(int(probability*QWEN4_VK_SPEC_CONFIDENCE_BINS), QWEN4_VK_SPEC_CONFIDENCE_BINS-1)
+}
+
+@(private)
+qwen4_vk_spec_observe_mtp :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32, matched: bool, pair_ns: f64) {
+	if !gate.enabled {
+		return
+	}
+	if pair_ns > 0 {
+		if gate.mtp_verify_pair_ns == 0 {
+			gate.mtp_verify_pair_ns = pair_ns
+		} else {
+			gate.mtp_verify_pair_ns += QWEN4_VK_SPEC_GATE_COST_ALPHA*(pair_ns-gate.mtp_verify_pair_ns)
+		}
+	}
+	if index := qwen4_vk_spec_confidence_bin(probability); index >= 0 {
+		bin := &gate.mtp_confidence[index]
+		bin.trials = bin.trials*QWEN4_VK_SPEC_GATE_DECAY + 1
+		bin.matches = bin.matches*QWEN4_VK_SPEC_GATE_DECAY + (1 if matched else 0)
+	}
+}
+
+@(private)
+qwen4_vk_spec_skip_pair :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32) -> bool {
+	if !gate.enabled || gate.probe || gate.ema_m1_ns <= 0 || gate.mtp_verify_pair_ns <= gate.ema_m1_ns {
+		return false
+	}
+	index := qwen4_vk_spec_confidence_bin(probability)
+	if index < 0 {
+		return false
+	}
+	bin := gate.mtp_confidence[index]
+	match := (bin.matches + probability)/(bin.trials + 1)
+	return (1 + f64(match))*gate.ema_m1_ns < gate.mtp_verify_pair_ns
 }
 
 // qwen4_vk_spec_gate_acceptance is the conditional acceptance estimate at
@@ -270,7 +324,11 @@ qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_S
 		return 1
 	}
 	source := &gate.sources[kind]
-	return qwen4_vk_spec_gate_expected(source, k)*f32(gate.ema_m1_ns/qwen4_vk_spec_gate_cost(gate, source, k))
+	expected := qwen4_vk_spec_gate_expected(source, k)
+	if kind == .Mtp && k == 1 && gate.mtp_pair_trials > 0 {
+		expected = 1 + (gate.mtp_pair_extras + 0.5)/(gate.mtp_pair_trials + 1)
+	}
+	return expected*f32(gate.ema_m1_ns/qwen4_vk_spec_gate_cost(gate, source, k))
 }
 
 // qwen4_vk_spec_gate_draft_len picks the draft length in [0, max_draft]
@@ -353,11 +411,16 @@ qwen4_vk_spec_gate_record_m1 :: proc(gate: ^Qwen4_Vk_Spec_Gate, nanoseconds: f64
 @(private)
 qwen4_vk_spec_gate_record_round :: proc(
 	gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, draft_len, accepted: int, nanoseconds: f64,
+	skipped_pair := false,
 ) {
 	if gate == nil || !gate.enabled || draft_len <= 0 || draft_len > QWEN4_VK_SPEC_MAX_DRAFT || nanoseconds <= 0 {
 		return
 	}
 	source := &gate.sources[kind]
+	if kind == .Mtp && draft_len == 1 {
+		gate.mtp_pair_trials = gate.mtp_pair_trials*QWEN4_VK_SPEC_GATE_DECAY + 1
+		gate.mtp_pair_extras = gate.mtp_pair_extras*QWEN4_VK_SPEC_GATE_DECAY + (0 if skipped_pair else f32(accepted))
+	}
 	window := draft_len + 1
 	if source.cost_ns[window] <= 0 {
 		source.cost_ns[window] = nanoseconds
@@ -403,6 +466,7 @@ Qwen4_Vk_Spec_State :: struct {
 	max_draft_ngram: int,
 	max_draft_mtp:   int,
 	mtp_min_p:       f32,
+	mtp_first_prob:  f32,
 	width:           int,
 	hidden:          int,
 	vocab:           int,
@@ -898,6 +962,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 		}
 		if step == 0 {
 			spec.catchup_count = 0
+			spec.mtp_first_prob = result.draft_prob
 		}
 		spec.draft[step] = result.draft_token
 		produced = step + 1
@@ -946,6 +1011,34 @@ qwen4_vk_spec_begin :: proc(
 	return .None
 }
 
+@(private)
+qwen4_vk_spec_settle_m1 :: proc(
+	spec: ^Qwen4_Vk_Spec_State, current, next: i32, skipped_pair: bool, round_ns, m1_ns: u64,
+) -> Qwen4_Vk_Spec_Error {
+	stats := &spec.stats
+	if skipped_pair {
+		matched := next == spec.draft[0]
+		qwen4_vk_spec_observe_mtp(&spec.gate, spec.mtp_first_prob, matched, 0)
+		qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 1, int(matched), f64(round_ns), skipped_pair = true)
+		qwen4_vk_spec_record(stats, .Mtp, 1, spec_result(0, next))
+		stats.mtp_skipped += 1
+		stats.mtp_skipped_trunk_ns += m1_ns
+		stats.rounds += 1
+		stats.round_ns += round_ns
+	} else {
+		if spec.seed_valid {
+			qwen4_vk_spec_queue_catchup(spec, spec.h_seed, current) or_return
+		}
+		qwen4_vk_spec_record(stats, .None, 0, spec_result(0, next))
+		if stats.fallback_steps <= QWEN4_VK_SPEC_M1_SAMPLE_LOG {
+			stats.m1_first_ns[stats.fallback_steps-1] = m1_ns
+		}
+		stats.m1_ns += m1_ns
+	}
+	qwen4_vk_spec_gate_record_m1(&spec.gate, f64(m1_ns))
+	return .None
+}
+
 // qwen4_vk_spec_round consumes `current` at the bound state's position
 // and writes one verified continuation. Call spec_begin after prefill and
 // pass the final emitted token as `current` on each subsequent round.
@@ -977,6 +1070,7 @@ qwen4_vk_spec_round :: proc(
 	round_start := time.tick_now()
 	source := Qwen4_Vk_Spec_Source.None
 	draft_len := 0
+	skipped_pair := false
 	mtp_step0_pos := spec.mtp.pos
 	gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
 	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT, len(out) - 1, state.max_seq - pos - 1)
@@ -997,9 +1091,11 @@ qwen4_vk_spec_round :: proc(
 				return 0, draft_err
 			}
 			spec.stats.draft_ns += u64(time.tick_since(draft_start))
-			draft_len = produced
-			mtp_step0_pos = step0
-			if draft_len > 0 {
+			skipped_pair = produced == 1 && spec.mtp.gpu.active > 0 &&
+				qwen4_vk_spec_skip_pair(&spec.gate, spec.mtp_first_prob)
+			if !skipped_pair && produced > 0 {
+				draft_len = produced
+				mtp_step0_pos = step0
 				source = .Mtp
 			}
 		}
@@ -1024,19 +1120,11 @@ qwen4_vk_spec_round :: proc(
 			spec.last_hybrid_err = step_err
 			return 0, .Hybrid
 		}
-		if spec.seed_valid {
-			qwen4_vk_spec_queue_catchup(spec, spec.h_seed, current) or_return
-		}
-		qwen4_vk_spec_record(&spec.stats, .None, 0, spec_result(0, next))
+		qwen4_vk_spec_settle_m1(spec, current, next, skipped_pair, u64(time.tick_since(round_start)), u64(m1_ns)) or_return
 		out[0] = next
 		qwen4_vk_spec_ingest(spec, out[:1])
 		copy(spec.h_seed, state.res_hc[:spec.hidden])
 		spec.seed_valid = true
-		if spec.stats.fallback_steps <= QWEN4_VK_SPEC_M1_SAMPLE_LOG {
-			spec.stats.m1_first_ns[spec.stats.fallback_steps-1] = u64(m1_ns)
-		}
-		spec.stats.m1_ns += u64(m1_ns)
-		qwen4_vk_spec_gate_record_m1(&spec.gate, f64(m1_ns))
 		if gate_paused {
 			qwen4_vk_spec_gate_consume_pause(&spec.gate)
 		}
@@ -1087,6 +1175,8 @@ qwen4_vk_spec_round :: proc(
 	stats.rollback_ns += u64(time.tick_since(rollback_start))
 	if source == .Mtp {
 		if spec.mtp.gpu.active > 0 {
+			pair_ns := f64(time.tick_since(verify_start)) if draft_len == 1 else 0
+			qwen4_vk_spec_observe_mtp(&spec.gate, spec.mtp_first_prob, result.accepted_count > 0, pair_ns)
 			// Draft step 0 wrote exact cell `mtp_step0_pos` using (h_seed, inputs[0]).
 			// Keep that cell and queue exact target catch-up for any accepted drafts.
 			if !qwen4_mtp_vk_rewind(&spec.mtp, mtp_step0_pos + 1) {
@@ -1200,7 +1290,7 @@ qwen4_vk_spec_gate_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := cont
 			fmt.sbprintf(&b, ", M=%d %.2f ms (%.2fx)", window, cost/1e6, cost/m1)
 		}
 	}
-	fmt.sbprintf(&b, ", acceptance")
+	fmt.sbprintf(&b, ", match probability")
 	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
 		fmt.sbprintf(&b, " %.2f", qwen4_vk_spec_gate_acceptance(source, index))
 	}
@@ -1238,6 +1328,10 @@ qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := con
 			fmt.sbprintf(&b, " %.1f", f64(sample)/1e6)
 		}
 		strings.write_string(&b, ")")
+	}
+	if st.mtp_skipped > 0 {
+		fmt.sbprintf(&b, "; %d drafts routed to M=1 (%.2f ms trunk per skipped pair)",
+			st.mtp_skipped, f64(st.mtp_skipped_trunk_ns)/f64(st.mtp_skipped)/1e6)
 	}
 	p := &st.verify_profile
 	if p.trunk_ns+p.wait_ns+p.moe_ns > 0 {

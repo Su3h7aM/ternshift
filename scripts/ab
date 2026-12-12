@@ -3,7 +3,7 @@
 #USAGE flag "--quick" help="landing matrix: 2K only (default)"
 #USAGE flag "--full" help="full matrix: plain at 2K/8K/32K, speculative modes at 2K/8K"
 #USAGE flag "--plan" help="print the plan and exit without touching the GPU"
-#USAGE flag "--self-test" help="check parsing, statistics, regression flag and plan generation without a GPU"
+#USAGE flag "--self-test" help="check cache isolation, parsing, statistics, regression flags and plans without a GPU"
 #USAGE flag "--regen-prompts" help="regenerate testdata/ab prompts from tracked src/docs files and verify no local paths"
 #USAGE flag "--reference <rev>" help="reference commit (default main)"
 #USAGE flag "--candidate <rev>" help="candidate commit (default HEAD)"
@@ -38,10 +38,12 @@ usage: scripts/ab [--quick|--full] [--reference REV|--candidate REV]
 Compares two revisions on the fixed matrix under matched conditions:
 Performance profile, warmed page cache, GPU edge cooled to <=60 C before
 every timed run, alternating arm order, radeontop per run, kernel-log
-watchdog. Both arms share one frozen Qwen4 expert slab map (verified per
-run) plus one automatic-residency run. Writes ab-report.md (pasteable, no
-local paths) and ab-result.json outside the repo. Exit 1 on REGRESSION.
+watchdog. Each timed Qwen4 pair must have the same frozen expert slab
+map. Each arm also runs once with automatic residency. Writes ab-report.md
+(pasteable, no local paths) and ab-result.json outside the repo. Exit 1 on REGRESSION.
 Models come from TERNSHIFT_MODEL_DIR or --lfm/--qwen/--qwen-ngram.
+If the output directory contains a previous build or run, the script
+writes the new results in a separate run directory below it.
 USAGE
 }
 
@@ -91,15 +93,13 @@ EOF
 	echo "residency frozen: slabs 1500, map 0123456789abcdef" >"$errfile"
 	expect "residency line" '{"map":"0123456789abcdef","slabs":1500}' \
 		"$(ab_parse_residency "$errfile" | jq -cS .)"
-	local topline='1700000000.5: bus 05, gpu 93.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 100.00% 2.000ghz, sclk 100.00% 1.340ghz'
-	printf '%s\n%s\n' "$topline" "$topline" >"$errfile"
-	expect "radeontop calm" false "$(ab_parse_radeontop "$errfile" 2.0 | jq .throttled)"
-	expect "radeontop peak vram" 7200.00 "$(ab_parse_radeontop "$errfile" 2.0 | jq .peak_vram_mib)"
-	for _ in 1 2 3 4 5; do echo "$topline" | sed 's/sclk 100.00% 1.340ghz/sclk 40.00% 1.000ghz/' >>"$errfile"; done
-	expect "radeontop throttle flag" true "$(ab_parse_radeontop "$errfile" 2.0 | jq .throttled)"
-	expect "radeontop empty" null "$(ab_parse_radeontop /dev/null 2.0)"
 	expect "median spread" '11/1' \
 		"$(jq -rn -L "$AB_LIB" 'include "ab"; [10,12,11] | ab_median_spread | "\(.median)/\(.spread)"')"
+	expect "even median" 2.5 "$(jq -n -L "$AB_LIB" 'include "ab"; [4,1,2,3] | ab_median')"
+	expect "invalid rates" true "$(jq -n -L "$AB_LIB" 'include "ab";
+		all((null,0,-1,"1",infinite,nan) as $bad |
+			({prefill_tok_s:$bad,decode_tok_s:1},{prefill_tok_s:1,decode_tok_s:$bad});
+			ab_valid_rates | not)')"
 	expect "regression clear drop" true \
 		"$(jq -cn -L "$AB_LIB" 'include "ab"; ab_compare([100,101,99];[94,95,96]) | .regression')"
 	expect "regression inside 2pct floor" false \
@@ -125,6 +125,113 @@ EOF
 	printf 'something-else\n' >"$tmpdir/card0/device/hwmon/hwmon0/name"
 	printf 'edge\n' >"$tmpdir/card0/device/hwmon/hwmon0/temp1_label"; printf '30000\n' >"$tmpdir/card0/device/hwmon/hwmon0/temp1_input"
 	expect "edge temp discovery" "$hwmon/temp1_input" "$(ab_find_edge_temp "$tmpdir")"
+	local device=$tmpdir/card9/device
+	printf '0: 300Mhz *\n1: 900Mhz\n2: 800Mhz\n' >"$device/pp_dpm_sclk"
+	printf '0: 300MHz *\n1: 2000MHz\n' >"$device/pp_dpm_mclk"
+	ab_read_clocks "$(ab_find_edge_temp "$tmpdir")"
+	expect "maximum clocks in GHz" "0.9/2" "$AB_SET_SCLK/$AB_SET_MCLK"
+	local topline='1700000000.5: bus 05, gpu 93.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 99.00% 1.980ghz, sclk 99.00% 0.891ghz'
+	clock_summary() { ab_parse_radeontop "$errfile" "$AB_SET_SCLK" "$AB_SET_MCLK"; }
+	write_samples() {
+		local count=$1
+		while ((count > 0)); do
+			printf '%s\n' "$2"
+			count=$((count - 1))
+		done >"$errfile"
+	}
+	write_samples 4 "$topline"
+	expect "clock noise" false "$(clock_summary | jq .throttled)"
+	expect "radeontop peak vram" 7200.00 "$(clock_summary | jq .peak_vram_mib)"
+	write_samples 3 "${topline/0.891/0.800}"
+	expect "short shader clock drop" false "$(clock_summary | jq .throttled)"
+	echo "${topline/0.891/0.800}" >>"$errfile"
+	expect "low shader clock" true "$(clock_summary | jq .throttled)"
+	rm "$device/pp_dpm_sclk"
+	ab_read_clocks "$hwmon/temp1_input"
+	expect "missing shader levels" false "$(clock_summary | jq .throttled)"
+	write_samples 4 "${topline/1.980/1.800}"
+	expect "low memory clock" true "$(clock_summary | jq .throttled)"
+	expect "radeontop empty" null "$(ab_parse_radeontop /dev/null)"
+	local AB_OUT=$tmpdir ARM_NAMES=(reference candidate) AB_FAULT=
+	local AB_CACHE_ROOT
+	mkdir -p "$tmpdir/cache-runs/reference/ternshift/profiles" "$tmpdir/residency-seed"
+	echo old >"$tmpdir/cache-runs/reference/ternshift/profiles/model.tsprof"
+	ab_prepare_output
+	local AB_SEED_PROFILE=$AB_CACHE_ROOT/residency-seed/ternshift/profiles/model.tsprof
+	local arm home
+	mkdir -p "${AB_SEED_PROFILE%/*}"
+	echo trained >"$AB_SEED_PROFILE"
+	echo seed >"$AB_CACHE_ROOT/residency-seed/ternshift/vk-pipelines.bin"
+	for arm in "${ARM_NAMES[@]}"; do
+		home=$(ab_arm_cache "$arm" frozen)
+		expect "$arm starts without seed or peer pipelines" true "$([ ! -e "$home/ternshift/vk-pipelines.bin" ] && echo true)"
+		echo "$arm" >"$home/ternshift/vk-pipelines.bin"
+		echo "$arm" >"$home/mesa_shader_cache"
+		echo changed >"$home/ternshift/profiles/model.tsprof"
+	done
+	for arm in "${ARM_NAMES[@]}"; do
+		home=$(ab_arm_cache "$arm" frozen)
+		expect "$arm restores the trained profile" trained "$(cat "$home/ternshift/profiles/model.tsprof")"
+		expect "$arm retains its pipelines" "$arm" "$(cat "$home/ternshift/vk-pipelines.bin")"
+		expect "$arm retains its Mesa cache" "$arm" "$(cat "$home/mesa_shader_cache")"
+		home=$(ab_arm_cache "$arm" auto)
+		expect "$arm starts automatic residency without a profile" true "$([ ! -e "$home/ternshift/profiles/model.tsprof" ] && echo true)"
+	done
+	expect "keep the old profile" old "$(cat "$tmpdir/cache-runs/reference/ternshift/profiles/model.tsprof")"
+	local records=$tmpdir/runs/records.jsonl frozen sample=0
+	mkdir -p "$tmpdir/runs"
+	expect "use a new directory for the next run" true "$(
+		first=$AB_CACHE_ROOT
+		ab_prepare_output && [[ $AB_OUT == "$tmpdir"/run.* && $AB_CACHE_ROOT != "$first" ]] && echo true
+	)"
+	frozen=$(jq -c 'map(select(.model=="qwen4"))[0]' <<<"$cases")
+	local samples=(a b c c d d d d)
+	ab_run_once() {
+		local value=${samples[sample]:-missing}
+		sample=$((sample + 1))
+		jq -c --arg arm "${ARM_NAMES[$1]}" --arg tag "$3" --arg value "$value" --argjson rate "$sample" '
+			{case_key:.key, model, residency, arm:$arm, tag:$tag, timed:true, accepted:true,
+			 rates:(if $value=="invalid" then null else {prefill_tok_s:10,decode_tok_s:$rate} end),
+			 acceptance:{acceptance_rate:$rate},
+			 throttled:($value=="hot"), gpu:(if $value=="unknown" then null else
+			   {mean_busy_pct:$rate, throttled:($value=="hot"), sclk_mean_ghz:1, mclk_mean_ghz:2} end),
+			 residency_map:(if $value=="missing" then null else {slabs:1,map:$value} end)}' <<<"$2" >>"$8"
+	}
+	ab_timed_case "$frozen"
+	expect "retry both arms in reverse order" 'reference,candidate,candidate,reference' \
+		"$(jq -sr '.[0:4] | map(.arm) | join(",")' "$records")"
+	expect "reject both, allow distinct maps across reps" '[false,false,true,true,true,true,true,true]' \
+		"$(jq -sc 'map(.accepted)' "$records")"
+	expect "accepted pair statistics" '[true,3,2,[4,6,7],6,17]' \
+		"$(jq -sc -L "$AB_LIB" 'include "ab"; .[0].case_key as $key |
+			[(ab_residency | .match,.reference.runs_with_map,(.reference.maps|length)),
+			 ab_values(.;$key;"reference";"decode_tok_s"),
+			 ab_acceptance(.;$key;"reference").acceptance_rate, (ab_gpu_summary("reference").mean_busy_pct * 3 | round)]' "$records")"
+	: >"$records"
+	sample=0
+	samples=(invalid invalid a a)
+	ab_timed_case "$(jq -c '.reps=1' <<<"$frozen")"
+	expect "retry the pair if rates are missing" '[false,false,true,true]' \
+		"$(jq -sc 'map(.accepted)' "$records")"
+	: >"$records"
+	sample=0
+	samples=(hot a a)
+	ab_timed_case "$(ab_auto_case_json)"
+	expect "retry the throttled automatic run" '[false,true,true]' \
+		"$(jq -sc 'map(.accepted)' "$records")"
+	: >"$records"
+	sample=0
+	samples=(hot a hot hot)
+	if ab_timed_case "$frozen"; then expect "retry limit" abort success; fi
+	expect "reject throttled retries and missing maps" '[8,0]' \
+		"$(jq -sc '[length, (map(select(.accepted)) | length)]' "$records")"
+	expect "abort reason" true "$([ -n "$AB_FAULT" ] && echo true)"
+	: >"$records"
+	sample=0
+	samples=(hot unknown)
+	if ab_timed_case "$(jq -c '.[0]' <<<"$cases")"; then expect "unverified retry" abort success; fi
+	expect "no clock data after throttle" '["throttled","missing clock data"]' \
+		"$(jq -sc 'map(.rejection)' "$records")"
 	rm -rf "$tmpdir" "$errfile"
 	[ "$failures" -eq 0 ] || { echo "ab: $failures self-test check(s) failed" >&2; exit 1; }
 	echo "self-test passed"
@@ -193,6 +300,7 @@ if [ -z "$AB_OUT" ]; then
 	AB_OUT=${XDG_CACHE_HOME:-$HOME/.cache}/ternshift/ab/$(date -u +%Y%m%dT%H%M%SZ)
 fi
 case "$AB_OUT" in /*) ;; *) AB_OUT=$ROOT/$AB_OUT ;; esac
+ab_prepare_output || ab_die "cannot create the output or cache directory"
 builds_dir=$AB_OUT/builds
 mkdir -p "$builds_dir"
 

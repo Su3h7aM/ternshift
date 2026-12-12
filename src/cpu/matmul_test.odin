@@ -169,6 +169,41 @@ iq3_s_signed_grid_dot :: proc(t: ^testing.T) {
 }
 
 @(test)
+iq3_xxs_prepared_partial_tiles :: proc(t: ^testing.T) {
+	Rows :: 7
+	Tokens :: 9
+	Cols :: 2*quant.QK_K
+	blocks: [Rows*2]quant.Block_IQ3_XXS
+	for &block, index in blocks {
+		block.d = quant.f32_to_f16(f32(index+1)*0.03125)
+		for &value, offset in block.qs {
+			value = u8((index*71 + offset*37)%256)
+		}
+	}
+	weight := Mat_Weight{slice.reinterpret([]u8, blocks[:]), .IQ3_XXS, Rows, Cols}
+	scratch: Scratch
+	testing.expect(t, scratch_init(&scratch, Cols, Tokens) == nil)
+	defer scratch_destroy(&scratch)
+	for &activation, index in scratch.q8_k {
+		activation.d = f32(index+1)*0.015625
+		for &value, channel in activation.qs {
+			value = i8((channel*23 + index*13)%256 - 128)
+		}
+	}
+	input: [Tokens*Cols]f32
+	for count in ([5]int{1, 2, 3, 7, Tokens}) {
+		output: [Tokens*Rows]f32
+		mat_mul_prepared(output[:count*Rows], weight, input[:count*Cols], count, &scratch)
+		for token in 0..<count {
+			for row in 0..<Rows {
+				want := dot_iq3_xxs_q8_k(blocks[row*2:][:2], scratch.q8_k[token*2:][:2])
+				testing.expect_value(t, output[token*Rows+row], want)
+			}
+		}
+	}
+}
+
+@(test)
 iq3_xxs_signed_grid_dot :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		blocks: [3]quant.Block_IQ3_XXS

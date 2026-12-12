@@ -206,7 +206,7 @@ export fn dot_iq1_8(g16: u32, delta: f32, x0: f32x4, x1: f32x4) -> f32 {
 	return std::dot(p.v0, x0) + std::dot(p.v1, x1);
 }
 
-export fn stage_pair(tile_w: &workgroup [array; 2176]f32x2, slot: u32, scale: f32, p: Pair4) {
+export fn stage_pair(tile_w: &workgroup [array; const TILE_LEN]f32x2, slot: u32, scale: f32, p: Pair4) {
 	tile_w[slot] = p.v0.xy * scale;
 	tile_w[slot + 1] = p.v0.zw * scale;
 	tile_w[slot + 2] = p.v1.xy * scale;
@@ -302,7 +302,7 @@ export fn accumulate_q6_word(word: KWord, xlow: f32x4, xhigh: f32x4, acc: f32x4)
 	return accumulate_k_word_vec4(word, xlow, xhigh, acc);
 }
 
-fn stage_k_word(tile_w: &workgroup [array; 2176]f32x2, slot: u32, d: u32, word: KWord) {
+fn stage_k_word(tile_w: &workgroup [array; const TILE_LEN]f32x2, slot: u32, d: u32, word: KWord) {
 	tile_w[slot + d * 2] = word.low.xy;
 	tile_w[slot + d * 2 + 1] = word.low.zw;
 	tile_w[slot + 8 + d * 2] = word.high.xy;
@@ -361,7 +361,7 @@ export fn dot_q4_k_32_vec4(
 }
 
 export fn stage_q4_k_words(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	header: u32x4,
 	qs: u32x4,
@@ -467,7 +467,7 @@ export fn dot_q6_k_32(
 }
 
 export fn stage_q6_k_words(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	w_ql: &thread [array; 5]u32,
 	w_qh: &thread [array; 5]u32,
@@ -571,7 +571,7 @@ export fn dot_iq3_s_32(
 }
 
 export fn stage_iq3_s_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -656,7 +656,7 @@ export fn dot_q8_0_32(
 }
 
 export fn stage_q8_0_words(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	w_q8: &thread [array; 9]u32,
 	scale_shift: u32,
@@ -726,7 +726,7 @@ export fn dot_q5_k_32(
 }
 
 export fn stage_q5_k_words(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	header: u32x4,
 	qh: u32x4,
@@ -800,7 +800,7 @@ export fn dot_iq2_s_32(
 }
 
 export fn stage_iq2_s_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -859,7 +859,7 @@ export fn dot_iq3_xxs_32(
 }
 
 export fn stage_iq3_xxs_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -912,7 +912,7 @@ export fn dot_iq2_xxs_32(
 }
 
 export fn stage_iq2_xxs_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -969,7 +969,7 @@ export fn dot_iq2_xs_32(
 }
 
 export fn stage_iq2_xs_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -1054,7 +1054,7 @@ export fn dot_iq4_xs_32_grid(
 }
 
 export fn stage_iq4_xs_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	kvalues: &workgroup [array; 16]f32,
@@ -1073,7 +1073,7 @@ export fn stage_iq4_xs_32(
 }
 
 export fn stage_iq4_xs_32_grid(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	grid: &workgroup [array; const N]u32,
@@ -1145,7 +1145,7 @@ export fn dot_bf16_32(
 }
 
 export fn stage_bf16_words(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	w_bf16: &thread [array; 16]u32,
 ) {
@@ -1170,7 +1170,7 @@ export fn dot_f32_32(
 }
 
 export fn stage_f32_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	word_base: u32,
@@ -1245,7 +1245,7 @@ export fn dot_iq1_m_32(
 }
 
 export fn stage_iq1_m_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -1301,7 +1301,7 @@ export fn dot_iq1_s_32(
 }
 
 export fn stage_iq1_s_32(
-	tile_w: &workgroup [array; 2176]f32x2,
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -1413,7 +1413,7 @@ export fn dot32(
 // Unified 32-element LDS staging for all 13 GEMM formats (plus F32).
 // `row_base_bytes` is the row's starting byte offset in `weights`; writes 16 f32x2 at `tile[slot..slot+15]`.
 export fn stage_slice(
-	tile: &workgroup [array; 2176]f32x2,
+	tile: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
 	row_base_bytes: u32,

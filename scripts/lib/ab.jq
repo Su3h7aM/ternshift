@@ -7,8 +7,12 @@
 def ab_median:
   if length == 0 then null
   else sort | .[length / 2 | floor] as $m
-       | if length % 2 == 1 then $m else ($m + .[length / 2]) / 2 end
+       | if length % 2 == 1 then $m else ($m + .[length / 2 - 1]) / 2 end
   end;
+
+def ab_valid_rates:
+  type == "object" and
+  all((.prefill_tok_s, .decode_tok_s); type == "number" and isfinite and . > 0);
 
 # {median, spread} with spread = (max-min)/2 across reps (0 for one rep).
 def ab_median_spread:
@@ -51,18 +55,17 @@ def ab_acceptance($records; $case; $arm):
      accepted: ($vals[0].accepted // null), drafted: ($vals[0].drafted // null)};
 
 # radeontop summary over parsed samples [{gpu_busy_pct, vram_mb, mclk_ghz, sclk_ghz}]:
-# throttled when sclk stays <1.30 GHz for >=4 samples or mclk stays below 95%
-# of its set clock for >=4 samples. SET_MCLK_GHZ may be null.
+# Skip a clock if its DPM levels are unavailable.
 def ab_low_run($key; $below):
   reduce .[] as $s ({run: 0, worst: 0};
     .run = (if $s[$key] < $below then .run + 1 else 0 end)
     | .worst = ([.worst, .run] | max))
   | .worst;
 
-def ab_radeontop_summary($set_mclk):
+def ab_radeontop_summary($set_sclk; $set_mclk):
   if length == 0 then null
   else
-    (ab_low_run("sclk_ghz"; 1.30)) as $sclk_low
+    (if $set_sclk then ab_low_run("sclk_ghz"; 0.95 * $set_sclk) else 0 end) as $sclk_low
     | (if $set_mclk then ab_low_run("mclk_ghz"; 0.95 * $set_mclk) else 0 end) as $mclk_low
     | {samples: length,
        mean_busy_pct: (map(.gpu_busy_pct) | add / length),
@@ -72,8 +75,8 @@ def ab_radeontop_summary($set_mclk):
        mclk_mean_ghz: (map(.mclk_ghz) | add / length),
        mclk_min_ghz: (map(.mclk_ghz) | min),
        throttled: ($sclk_low >= 4 or $mclk_low >= 4),
-       throttle_reason: (([ (if $sclk_low >= 4 then "sclk <1.30 GHz for \($sclk_low) samples" else empty end),
-                              (if $mclk_low >= 4 then "mclk below set clock \($set_mclk) GHz for \($mclk_low) samples" else empty end) ]
+       throttle_reason: (([ (if $sclk_low >= 4 then "sclk below 95% of \($set_sclk) GHz for \($sclk_low) samples" else empty end),
+                              (if $mclk_low >= 4 then "mclk below 95% of \($set_mclk) GHz for \($mclk_low) samples" else empty end) ]
                           | if length == 0 then null else join("; ") end))}
   end;
 
@@ -111,18 +114,19 @@ def ab_gpu_summary($arm):
           peak_vram_mib: ($rows | map(.peak_vram_mib) | max)}
     end;
 
-# Frozen-residency evidence: distinct (slabs, map) per arm over frozen Qwen4 runs.
+def ab_pair_matches:
+  length == 2 and (map(.arm) | sort) == ["candidate", "reference"]
+  and .[0].residency_map.slabs != null and .[0].residency_map.map != null
+  and .[0].residency_map == .[1].residency_map;
+
 def ab_residency:
   def arm_maps($arm):
-    ([.[] | select(.timed == true and .arm == $arm and .model == "qwen4"
-                    and .residency == "frozen" and .residency_map != null)
-      | [.residency_map.slabs, .residency_map.map]] | unique) as $maps
-    | {runs_with_map: ([.[] | select(.timed == true and .arm == $arm and .model == "qwen4"
-                                      and .residency == "frozen" and .residency_map != null)] | length),
-       maps: $maps};
-  (arm_maps("reference")) as $r | (arm_maps("candidate")) as $c
-  | {reference: $r, candidate: $c,
-     match: ($r.maps == $c.maps and ($r.maps | length) == 1)};
+    map(select(.arm == $arm and .residency_map != null)
+        | [.residency_map.slabs, .residency_map.map])
+    | {runs_with_map: length, maps: unique};
+  map(select(.accepted != false and .timed and .model == "qwen4" and .residency == "frozen"))
+  | {reference: arm_maps("reference"), candidate: arm_maps("candidate"),
+     match: (length > 0 and (group_by(.case_key, .tag) | all(ab_pair_matches)))};
 
 # Number formatting for the markdown report: null -> em dash, else fixed digits
 # (rounded half away from zero, sign handled separately).

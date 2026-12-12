@@ -240,23 +240,23 @@ dot_row_group :: proc(
 			dot_iq4_xs_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_XS), len(q8_k[0]), k_ptrs, dst)
 		case .IQ4_NL:
 			dot_iq4_nl_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ4_NL), len(q8_0[0]), q8_ptrs, dst)
-		case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
+		case .IQ2_XXS:
+			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_XXS), len(q8_k[0]), k_ptrs, dst)
+		case .IQ2_XS:
+			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_XS), len(q8_k[0]), k_ptrs, dst)
+		case .IQ2_S:
+			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_S), len(q8_k[0]), k_ptrs, dst)
+		case .IQ3_XXS:
+			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_XXS), len(q8_k[0]), k_ptrs, dst)
+		case .IQ3_S:
+			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_S), len(q8_k[0]), k_ptrs, dst)
+		case .IQ1_S, .IQ1_M:
 			when TL == 1 {
 				for row in 0..<MAT_ROWS_PER_TILE {
 					out[row][0] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[0], q8_k[0], q8_0[0])
 				}
 			} else {
 				#partial switch weight.dtype {
-				case .IQ2_XXS:
-					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_XXS), len(q8_k[0]), k_ptrs, dst)
-				case .IQ2_XS:
-					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_XS), len(q8_k[0]), k_ptrs, dst)
-				case .IQ2_S:
-					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ2_S), len(q8_k[0]), k_ptrs, dst)
-				case .IQ3_XXS:
-					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_XXS), len(q8_k[0]), k_ptrs, dst)
-				case .IQ3_S:
-					dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_S), len(q8_k[0]), k_ptrs, dst)
 				case .IQ1_S:
 					dot_iq1_s_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_S), len(q8_k[0]), k_ptrs, dst)
 				case .IQ1_M:

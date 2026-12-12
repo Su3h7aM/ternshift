@@ -1,0 +1,5 @@
+module gemm_shape;
+
+import gemm_core;
+
+export const WEIGHT_SLOTS: u32 = gemm_core::TILE_ROWS * gemm_core::ROW_SLOTS;

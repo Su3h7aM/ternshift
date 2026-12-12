@@ -41,6 +41,14 @@ Qwen4_Vk_Decode_Layer :: struct {
 	cpu_miss_ns:    f64,
 }
 
+@(private)
+Qwen4_Vk_Decode_Tail_Key :: struct {
+	hidden:         int,
+	compute_logits: bool,
+	argmax:         bool,
+	predicated:     bool,
+}
+
 // Qwen4_Vk_Decode_Graph schedules one decode token.
 //
 // With conditional rendering (`predicated`), layers are queued a few ahead of
@@ -58,6 +66,8 @@ Qwen4_Vk_Decode_Graph :: struct {
 	layers:       []Qwen4_Vk_Decode_Layer,
 	groups:       []Qwen4_Vk_Hybrid_Batched_Group,
 	tail:         vk.Command_Resources,
+	tail_key:     Qwen4_Vk_Decode_Tail_Key,
+	tail_cached:  bool,
 	pending:      ^vk.Command_Resources,
 	submitted:    int,
 	ready:        vulkan.Semaphore,
@@ -349,7 +359,14 @@ qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 qwen4_vk_decode_graph_record_tail :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, hidden: int, compute_logits, argmax: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
-	slot := &executor.decode_graph.tail
+	graph := &executor.decode_graph
+	key := Qwen4_Vk_Decode_Tail_Key{hidden, compute_logits, argmax, graph.predicated}
+	cacheable := executor.ctx.metrics == nil
+	if cacheable && graph.tail_cached && graph.tail_key == key {
+		return .None
+	}
+	graph.tail_cached = false
+	slot := &graph.tail
 	command, err := vk.cmd_begin_reuse(&executor.ctx, slot)
 	if err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -366,7 +383,10 @@ qwen4_vk_decode_graph_record_tail :: proc(
 	qwen4_vk_hybrid_record_decode_tail(executor, &command, hidden, compute_logits, argmax) or_return
 	qwen4_vk_decode_graph_end_predicate(executor, &command)
 	vk.cmd_barrier_host_read(&command)
-	return qwen4_vk_decode_graph_end(executor, &command, slot)
+	qwen4_vk_decode_graph_end(executor, &command, slot) or_return
+	graph.tail_key = key
+	graph.tail_cached = cacheable
+	return .None
 }
 
 // qwen4_vk_decode_graph_begin_predicate gates the rest of the buffer on

@@ -27,6 +27,7 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 import modeldir "../modeldir"
 import "core:time"
@@ -204,6 +205,99 @@ test_qwen4_vk_spec_gate_keeps_paying_drafts :: proc(t: ^testing.T) {
 	testing.expectf(t, gate.backoff == 1, "backoff %d", gate.backoff)
 	alpha := qwen4_vk_spec_gate_acceptance(&gate.sources[.Mtp], 0)
 	testing.expectf(t, alpha > 0.65 && alpha < 0.85, "position-0 acceptance %.3f", alpha)
+}
+
+@(test)
+test_qwen4_vk_spec_pair_cost_and_confidence :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true}
+	qwen4_vk_spec_test_gate_warm(&gate, 30.0e6)
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.1))
+	qwen4_vk_spec_observe_mtp(&gate, 0.9, true, 42.0e6)
+	testing.expect(t, qwen4_vk_spec_skip_pair(&gate, 0.1))
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.5))
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 1))
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, -1))
+	gate.probe = true
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.1))
+	gate.probe = false
+	gate.enabled = false
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.1))
+	gate.enabled = true
+	gate.mtp_verify_pair_ns = 29.0e6
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0))
+}
+
+@(test)
+test_qwen4_vk_spec_pair_learns_from_plain_steps :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true}
+	qwen4_vk_spec_test_gate_warm(&gate, 30.0e6)
+	qwen4_vk_spec_observe_mtp(&gate, 0.9, true, 45.0e6)
+	testing.expect(t, qwen4_vk_spec_skip_pair(&gate, 0.1))
+	qwen4_vk_spec_observe_mtp(&gate, 0.1, true, 0)
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.1))
+	testing.expect_value(t, gate.mtp_verify_pair_ns, 45.0e6)
+	for _ in 0 ..< 5 {
+		qwen4_vk_spec_observe_mtp(&gate, 0.1, false, 45.0e6)
+	}
+	testing.expect(t, qwen4_vk_spec_skip_pair(&gate, 0.1))
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.9))
+}
+
+@(test)
+test_qwen4_vk_spec_pair_keeps_exact_draft_cell :: proc(t: ^testing.T) {
+	executor: Qwen4_Vk_Hybrid_Executor
+	spec := Qwen4_Vk_Spec_State{
+		executor = &executor, mtp_ready = true, seed_valid = true, hidden = 2,
+		h_seed = []f32{3, 4}, catchup_h = []f32{0, 0}, mtp_first_prob = 0.1,
+	}
+	spec.mtp.gpu.active = 1
+	spec.mtp.pos = 7
+	spec.draft[0] = 23
+	spec.gate.enabled = true
+	testing.expect_value(t, qwen4_vk_spec_settle_m1(&spec, 17, 23, true, 32_000_000, 30_000_000), Qwen4_Vk_Spec_Error.None)
+	testing.expect_value(t, spec.catchup_count, 0)
+	testing.expect_value(t, spec.mtp.pos, 7)
+	testing.expect_value(t, spec.gate.mtp_confidence[0].matches, 1)
+	testing.expect_value(t, spec.gate.sources[.Mtp].accepted[0], 1)
+	testing.expect_value(t, spec.gate.sources[.Mtp].proposed[1], 0)
+	testing.expect_value(t, spec.gate.mtp_pair_extras, 0)
+	testing.expect_value(t, spec.gate.mtp_pair_trials, 1)
+	testing.expect_value(t, qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, 1), f32(1.25*30/32))
+	testing.expect_value(t, qwen4_vk_spec_gate_expected(&spec.gate.sources[.Mtp], 2), 2.3125)
+	testing.expect_value(t, spec.gate.sources[.Mtp].cost_ns[2], 32.0e6)
+	testing.expect_value(t, qwen4_vk_spec_settle_m1(&spec, 23, 29, false, 30_000_000, 30_000_000), Qwen4_Vk_Spec_Error.None)
+	testing.expect_value(t, spec.catchup_count, 1)
+	testing.expect_value(t, spec.catchup_tokens[0], 23)
+	testing.expect(t, slice.equal(spec.catchup_h, spec.h_seed))
+}
+
+@(test)
+test_qwen4_vk_spec_pair_accounting :: proc(t: ^testing.T) {
+	spec: Qwen4_Vk_Spec_State
+	spec.gate.enabled = true
+	spec.draft[0] = 42
+	stats := &spec.stats
+	outcomes := []i32{42, 17}
+	for next in outcomes {
+		testing.expect_value(t, qwen4_vk_spec_settle_m1(&spec, 1, next, true, 32, 30), Qwen4_Vk_Spec_Error.None)
+	}
+	testing.expect_value(t, qwen4_vk_spec_mtp_verified(stats), 0)
+	testing.expect_value(t, stats.rounds, 2)
+	testing.expect_value(t, stats.round_ns, 64)
+	testing.expect_value(t, stats.mtp_skipped_trunk_ns, 60)
+	testing.expect_value(t, stats.fallback_steps, 0)
+	testing.expect_value(t, stats.core.committed, 2)
+	testing.expect_value(t, stats.core.accepted, 0)
+	summary := qwen4_vk_spec_round_summary(&spec, context.temp_allocator)
+	testing.expect(t, strings.has_prefix(summary, "2 rounds, mean "))
+	testing.expect(t, strings.contains(summary, "2 drafts routed to M=1"))
+	testing.expect_value(t, spec.gate.sources[.Mtp].accepted[0], QWEN4_VK_SPEC_GATE_DECAY)
+	qwen4_vk_spec_record(stats, .Mtp, 2, spec_result(1, 33))
+	testing.expect_value(t, stats.mtp_drafted, 4)
+	testing.expect_value(t, stats.mtp_accepted, 1)
+	testing.expect_value(t, stats.mtp_proposed_at, [4]int{3, 1, 0, 0})
+	testing.expect_value(t, qwen4_vk_spec_mtp_verified(stats), 2)
+	testing.expect_value(t, stats.core.acceptance_rate, 0.25)
 }
 
 @(test)

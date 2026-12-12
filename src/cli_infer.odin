@@ -523,11 +523,7 @@ command_run :: proc(args: []string) {
 			counters.route_mismatches, counters.route_checks, 100*f64(counters.route_mismatches)/f64(max(counters.route_checks, 1)))
 	}
 	if spec.ready {
-		fmt.eprintfln(
-			"MTP: %d/%d drafts accepted, %d paused steps, %.1f MiB of buffers including rollback",
-			spec.stats.mtp_accepted, spec.stats.mtp_drafted, spec.stats.paused_steps,
-			f64(model.qwen4_vk_spec_vram_delta_bytes(&spec))/(1<<20),
-		)
+		fmt.eprintln(mtp_acceptance_summary(&spec.stats, model.qwen4_vk_spec_vram_delta_bytes(&spec)))
 		fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(&spec, context.temp_allocator))
 		fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(&spec, context.temp_allocator))
 	}
@@ -694,6 +690,15 @@ greedy_mtp_round :: proc(
 			spec.stats.mtp_accepted-accepted, spec.stats.mtp_drafted-drafted, f64(spec.stats.verify_ns-verify_ns)/1e6, written)
 	}
 	return written
+}
+
+mtp_acceptance_summary :: proc(stats: ^model.Qwen4_Vk_Spec_Stats, buffer_bytes: u64) -> string {
+	return fmt.tprintf(
+		"MTP: %d/%d drafts accepted, %d paused steps, %.1f MiB of buffers including rollback\n"+
+		"MTP verified: %d/%d drafts accepted, %d skipped",
+		stats.mtp_accepted, stats.mtp_drafted, stats.paused_steps, f64(buffer_bytes)/(1<<20),
+		stats.mtp_accepted, model.qwen4_vk_spec_mtp_verified(stats), stats.mtp_skipped,
+	)
 }
 
 // prefill_tokens feeds `tokens` through the model in batches of at most the

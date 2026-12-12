@@ -29,6 +29,14 @@ prompt_lookup_option_limits_draft_count :: proc(t: ^testing.T) {
 }
 
 @(test)
+mtp_acceptance_counts_skipped_drafts :: proc(t: ^testing.T) {
+	stats := model.Qwen4_Vk_Spec_Stats{mtp_accepted = 3, mtp_drafted = 6, mtp_skipped = 2, paused_steps = 1}
+	testing.expect_value(t, mtp_acceptance_summary(&stats, 1<<20),
+		"MTP: 3/6 drafts accepted, 1 paused steps, 1.0 MiB of buffers including rollback\n"+
+		"MTP verified: 3/4 drafts accepted, 2 skipped")
+}
+
+@(test)
 mtp_option_parses_draft_count :: proc(t: ^testing.T) {
 	max_str := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
 	cases := [?]struct {

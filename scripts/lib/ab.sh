@@ -66,7 +66,8 @@ ab_render_plan() { # QUICK REPS DECODE_TOKENS THREADS REFERENCE_LABEL CANDIDATE_
 		if [ "$AB_SINGLE" = true ]; then
 			echo "qwen4 residency: steady-state automatic (shared warm-up-trained profile, live promotions, no freeze)"
 		else
-			echo "qwen4 residency: seeded training run (reference) -> identical frozen slab-map snapshot per timed run (--freeze-residency, map hash printed and verified per run); plus one automatic-residency run per arm (informational)"
+			echo "Each arm reuses its own warm driver, Mesa and Vulkan pipeline caches."
+			echo "qwen4 residency: restore the same reference profile before each frozen run and verify slab maps per timed pair (--freeze-residency). Each arm also runs once with automatic residency (informational)."
 		fi
 		printf '%-44s %-6s %-10s %s\n' "case" "ctx" "reps/arm" "timed runs"
 	} 
@@ -111,11 +112,20 @@ ab_temp_c() { # PATH -> integer milli/1000 or empty
 	awk -v v="$v" 'BEGIN { printf "%d", v / 1000 }' 2>/dev/null
 }
 
-ab_set_mclk_ghz() { # DEVICE_DIR -> GHz number or empty
-	local file=$1/pp_dpm_mclk
-	[ -f "$file" ] || return 0
-	grep -oE '[0-9]+MHz[[:space:]]*\*' "$file" 2>/dev/null | head -n1 |
-		awk '{ gsub(/MHz.*/, "", $1); if ($1 != "") printf "%s", $1 / 1000 }'
+ab_max_dpm_ghz() {
+	[ -r "$1" ] || return 0
+	LC_ALL=C awk '
+		$1 ~ /^[0-9]+:$/ && tolower($2) ~ /^[0-9]+mhz$/ && $2 + 0 > peak { peak = $2 + 0 }
+		END { if (peak > 0) print peak / 1000 }
+	' "$1" 2>/dev/null || return 0
+}
+
+ab_read_clocks() {
+	AB_SET_SCLK=; AB_SET_MCLK=
+	[ -f "$1" ] || return 0
+	local device_dir=${1%/hwmon/*}
+	AB_SET_SCLK=$(ab_max_dpm_ghz "$device_dir/pp_dpm_sclk")
+	AB_SET_MCLK=$(ab_max_dpm_ghz "$device_dir/pp_dpm_mclk")
 }
 
 ab_shards() { # MODEL -> shard paths, one per line
@@ -222,15 +232,15 @@ ab_parse_residency() { # TEXTFILE -> {slabs,map} or null
 		| if . == null then null else {slabs: (.s | tonumber), map: .m} end' 2>/dev/null || echo null
 }
 
-ab_parse_radeontop() { # LOGFILE SET_MCLK -> summary json or null
-	local f=$1 set=${2:-}
+ab_parse_radeontop() { # LOGFILE SET_SCLK SET_MCLK -> summary json or null
+	local f=$1
 	[ -s "$f" ] || { echo null; return 0; }
 	local samples
 	samples=$(sed -nE 's/.*gpu ([0-9.]+)%.*vram [0-9.]+% ([0-9.]+)mb.*mclk [0-9.]+% ([0-9.]+)ghz, sclk [0-9.]+% ([0-9.]+)ghz.*/\1 \2 \3 \4/p' "$f" |
 		jq -Rn '[inputs | select(length > 0) | split(" ") | {gpu_busy_pct: (.[0] | tonumber), vram_mb: (.[1] | tonumber), mclk_ghz: (.[2] | tonumber), sclk_ghz: (.[3] | tonumber)}]')
-	jq -cn -L "$AB_LIB" --argjson samples "$samples" --arg set "$set" '
+	jq -cn -L "$AB_LIB" --argjson samples "$samples" --argjson sclk "${2:-null}" --argjson mclk "${3:-null}" '
 		include "ab";
-		$samples | ab_radeontop_summary(if $set == "" then null else ($set | tonumber) end)' 2>/dev/null || echo null
+		$samples | ab_radeontop_summary($sclk; $mclk)' 2>/dev/null || echo null
 }
 
 # ---- watchdog ----------------------------------------------------------------
@@ -316,8 +326,30 @@ ab_resolve_arm() {
 }
 
 # ---- one engine run -------------------------------------------------------------
-# ab_run_once ARM_INDEX CASE_JSON TAG TIMED PROFILE DECODE_TOKENS COOLDOWN
-# Appends one record to $AB_OUT/runs/records.jsonl. Returns 1 with AB_FAULT set on failure.
+ab_prepare_output() {
+	local path
+	mkdir -p "$AB_OUT" || return 1
+	for path in builds runs kernel.log ab-result.json ab-report.md; do
+		if [ -e "$AB_OUT/$path" ] || [ -L "$AB_OUT/$path" ]; then
+			AB_OUT=$(mktemp -d "$AB_OUT/run.XXXXXXXX") || return 1
+			break
+		fi
+	done
+	AB_CACHE_ROOT=$(mktemp -d "$AB_OUT/cache.XXXXXXXX") || return 1
+}
+
+ab_arm_cache() { # ARM RESIDENCY
+	local home=${AB_CACHE_ROOT:?}/$1
+	local profiles=$home/ternshift/profiles
+	rm -rf "$profiles" || return 1
+	mkdir -p "$profiles" || return 1
+	if [ "$2" = frozen ]; then
+		cp "$AB_SEED_PROFILE" "$profiles/" || return 1
+	fi
+	printf '%s\n' "$home"
+}
+
+# ab_run_once ARM_INDEX CASE_JSON TAG TIMED PROFILE DECODE_TOKENS COOLDOWN [RECORD_FILE]
 ab_run_once() {
 	local arm_i=$1 case_json=$2 tag=$3 timed=$4 profile=$5 decode=$6 cooldown=$7
 	local arm=${ARM_NAMES[$arm_i]} bin=${ARM_BINS[$arm_i]} shaders=${ARM_SHADERS[$arm_i]}
@@ -329,7 +361,7 @@ ab_run_once() {
 	ctx=$(jq -r .ctx <<<"$case_json")
 	AB_COUNTER=$((AB_COUNTER + 1))
 	local stem; stem=$(printf '%03d-%s' "$AB_COUNTER" "$tag")
-	mkdir -p "$AB_OUT/runs" "$AB_OUT/cache-runs"
+	mkdir -p "$AB_OUT/runs"
 	local temp_start=
 	if [ "$cooldown" = true ]; then
 		temp_start=$(ab_wait_cool) || return 1
@@ -353,9 +385,9 @@ ab_run_once() {
 	if [ "$profile" = true ]; then cmd+=(--profile-vk --metrics-json "$AB_OUT/runs/$stem.metrics.json"); fi
 	local cache_home=$AB_OUT/cache-runs/$stem
 	local -a envs=("TERNSHIFT_SHADER_DIR=$shaders")
-	if [ "$model" = qwen4 ] && [ "$residency" = frozen ] && [ -n "$AB_SEED_SNAPSHOT" ]; then
-		rm -rf "$cache_home"; mkdir -p "$cache_home"
-		cp -r "$AB_SEED_SNAPSHOT"/* "$cache_home/" 2>/dev/null || true
+	if [ "$AB_SINGLE" = false ]; then
+		cache_home=$(ab_arm_cache "$arm" "$residency") || { AB_FAULT="cannot prepare cache for $arm"; return 1; }
+		envs+=("MESA_SHADER_CACHE_DIR=$cache_home")
 	elif [ "$residency" = auto-shared ]; then
 		# Steady-state automatic residency (bench-main): one shared cache
 		# home the untimed warm-up trains and every timed rep reuses, like
@@ -390,7 +422,7 @@ ab_run_once() {
 	local accepted=true throttled=false
 	local gpu_json=null
 	if [ -s "$radeontop_log" ]; then
-		gpu_json=$(ab_parse_radeontop "$radeontop_log" "$AB_SET_MCLK")
+		gpu_json=$(ab_parse_radeontop "$radeontop_log" "$AB_SET_SCLK" "$AB_SET_MCLK")
 		throttled=$(jq -r '.throttled // false' <<<"$gpu_json")
 	fi
 	local kernels_json=null
@@ -418,7 +450,7 @@ ab_run_once() {
 		 temp_end_c: (if $temp_end == "" then null else ($temp_end | tonumber) end),
 		 returncode: $rc, rates: $rates, acceptance: $acceptance,
 		 residency_map: $residency_map, gpu: $gpu, kernels: $kernels,
-		 wall_s: ($wall | tonumber)}' >>"$AB_OUT/runs/records.jsonl"
+		 wall_s: ($wall | tonumber)}' >>"${8:-$AB_OUT/runs/records.jsonl}" || { AB_FAULT="cannot write $stem record"; return 1; }
 	if [ "$rc" != 0 ]; then AB_FAULT="$stem exited $rc (see runs/$stem.err)"; return 1; fi
 	if grep -qiE "$AB_FAULT_RE" "$AB_OUT/runs/$stem.err"; then
 		AB_FAULT="$stem: GPU fault in engine output"; return 1
@@ -429,33 +461,59 @@ ab_run_once() {
 	return 0
 }
 
-# Throttle rerun: when a timed record is throttled, mark it unaccepted in place
-# (records are rewritten by key+arm+tag) and run the rep once more.
-ab_mark_unaccepted() { # RECORDS_FILE STEM_PREFIX_TAG ARM
-	local file=$1 tag=$2 arm=$3 tmp
-	tmp=$(mktemp)
-	jq -c --arg tag "$tag" --arg arm "$arm" \
-		'if .tag == $tag and .arm == $arm then .accepted = false else . end' "$file" >"$tmp" && mv "$tmp" "$file"
+ab_timed_attempts() {
+	local case_json=$1 base=$2
+	shift 2
+	local pending=$AB_OUT/runs/pending.jsonl limit=1 attempt tag arm reason failed verify=false
+	if [ "$#" = 2 ]; then limit=3; fi
+	for ((attempt = 0; attempt <= limit; attempt++)); do
+		tag=$base
+		if ((attempt > 0)); then tag="$base-retry$attempt"; fi
+		: >"$pending" || { AB_FAULT="cannot stage $tag"; return 1; }
+		failed=false
+		for arm in "$@"; do
+			ab_run_once "$arm" "$case_json" "$tag" true false "$AB_DECODE_TOKENS" true "$pending" || { failed=true; break; }
+		done
+		reason=$(jq -sr -L "$AB_LIB" --argjson count "$#" --argjson verify "$verify" '
+			include "ab";
+			if length != $count then "incomplete run"
+			elif any(.throttled) then "throttled"
+			elif $verify and any(.gpu.throttled != false) then "missing clock data"
+			elif any(.rates | ab_valid_rates | not) then "missing or invalid rates"
+			elif $count == 2 and (ab_pair_matches | not) then "missing or different frozen maps"
+			else "" end' "$pending") || { AB_FAULT="cannot verify $tag"; return 1; }
+		if [ "$failed" = true ]; then reason=${AB_FAULT:-"$tag failed"}; AB_FAULT=$reason; fi
+		jq -c --arg reason "$reason" 'if $reason == "" then . else .accepted = false | .rejection = $reason end' \
+			"$pending" >>"$AB_OUT/runs/records.jsonl" || { AB_FAULT="cannot save $tag"; return 1; }
+		rm -f "$pending"
+		[ "$failed" = false ] || return 1
+		[ -n "$reason" ] || return 0
+		echo "  rejected $tag: $reason"
+		if [ "$reason" = throttled ]; then verify=true; fi
+		if [ "$#" = 2 ]; then set -- "$2" "$1"; fi
+	done
+	AB_FAULT="$base: $reason after $limit retries"
+	return 1
 }
 
 ab_timed_case() { # CASE_JSON -> runs all reps for all arms, alternating order
 	local case_json=$1
 	local reps key; reps=$(jq -r .reps <<<"$case_json"); key=$(jq -r .key <<<"$case_json")
-	local rep i order tag
+	local rep i order tag paired=false
+	if [ "${#ARM_NAMES[@]}" = 2 ] && jq -e '.model == "qwen4" and .residency == "frozen"' <<<"$case_json" >/dev/null; then
+		paired=true
+	fi
 	for ((rep = 1; rep <= reps; rep++)); do
 		if [ $((rep % 2)) -eq 1 ]; then order=("${!ARM_NAMES[@]}")
 		else order=(); for ((i = ${#ARM_NAMES[@]} - 1; i >= 0; i--)); do order+=("$i"); done; fi
-		for i in "${order[@]}"; do
-			tag="$key r$rep"
-			ab_run_once "$i" "$case_json" "$tag" true false "$AB_DECODE_TOKENS" true || return 1
-			local last_throttled
-			last_throttled=$(tail -n1 "$AB_OUT/runs/records.jsonl" | jq -r '.throttled // false')
-			if [ "$last_throttled" = true ]; then
-				echo "  throttled; cooling and rerunning rep"
-				ab_mark_unaccepted "$AB_OUT/runs/records.jsonl" "$tag" "${ARM_NAMES[$i]}"
-				ab_run_once "$i" "$case_json" "$tag-A-rerun" true false "$AB_DECODE_TOKENS" true || return 1
-			fi
-		done
+		tag="$key r$rep"
+		if [ "$paired" = true ]; then
+			ab_timed_attempts "$case_json" "$tag" "${order[@]}" || return 1
+		else
+			for i in "${order[@]}"; do
+				ab_timed_attempts "$case_json" "$tag" "$i" || return 1
+			done
+		fi
 	done
 	return 0
 }
@@ -480,14 +538,16 @@ ab_seed_residency() { # reference arm index
 	local i=$1
 	AB_COUNTER=$((AB_COUNTER + 1))
 	local stem; stem=$(printf '%03d-residency-seed' "$AB_COUNTER")
-	mkdir -p "$AB_OUT/runs" "$AB_OUT/residency-seed"
+	local seed_home=${AB_CACHE_ROOT:?}/residency-seed
+	mkdir "$seed_home" || { AB_FAULT="cannot create seed cache"; return 1; }
 	local prompt; prompt=$(cat "$(ab_prompt_file "$AB_OUT" qwen4 2048)")
 	local -a cmd=("${ARM_BINS[$i]}" run "$AB_QWEN" --device vk --profile performance
 		--threads "$AB_THREADS" --ctx 3392 --prompt "$prompt" --temp 0 --seed 1
 		--max-tokens $((AB_DECODE_TOKENS + 1)))
 	[ -n "$AB_NGRAM" ] && cmd+=(--ngram "$AB_NGRAM")
 	(cd "$AB_ROOT" && env -u TERNSHIFT_NO_DISK_CACHE -u TERNSHIFT_FREEZE_RESIDENCY \
-		"TERNSHIFT_SHADER_DIR=${ARM_SHADERS[$i]}" "XDG_CACHE_HOME=$AB_OUT/residency-seed" \
+		"TERNSHIFT_SHADER_DIR=${ARM_SHADERS[$i]}" "XDG_CACHE_HOME=$seed_home" \
+		"MESA_SHADER_CACHE_DIR=$seed_home" \
 		"${cmd[@]}" >"$AB_OUT/runs/$stem.out" 2>"$AB_OUT/runs/$stem.err") &
 	local child=$! started=$SECONDS
 	while kill -0 "$child" 2>/dev/null; do
@@ -497,9 +557,9 @@ ab_seed_residency() { # reference arm index
 	done
 	wait "$child" 2>/dev/null; local rc=$?
 	[ "$rc" = 0 ] || { AB_FAULT="residency seed run exited $rc (see runs/$stem.err)"; return 1; }
-	local prof; prof=$(ls "$AB_OUT"/residency-seed/ternshift/profiles/*.tsprof 2>/dev/null | head -n1)
+	local prof; prof=$(ls "$seed_home"/ternshift/profiles/*.tsprof 2>/dev/null | head -n1)
 	[ -n "$prof" ] || { AB_FAULT="residency seed run produced no .tsprof profile"; return 1; }
-	AB_SEED_SNAPSHOT=$AB_OUT/residency-seed
+	AB_SEED_PROFILE=$prof
 	echo "residency seed: $(basename "$prof") ($(stat -c%s "$prof") bytes)"
 	return 0
 }
@@ -509,12 +569,9 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main
 	local suite=$1 ref_label=$2 cand_label=$3 cases_json=$4 seed=$5
 	mkdir -p "$AB_OUT/runs"
 	: >"$AB_OUT/runs/records.jsonl"
-	AB_COUNTER=0; AB_FAULT=; AB_SEED_SNAPSHOT=
+	AB_COUNTER=0; AB_FAULT=; AB_SEED_PROFILE=
 	AB_TEMP_PATH=$(ab_find_edge_temp)
-	local device_dir; device_dir=$(dirname "$(dirname "$(dirname "$AB_TEMP_PATH")")")
-	[ -f "$AB_TEMP_PATH" ] || device_dir=
-	AB_SET_MCLK=
-	[ -n "$device_dir" ] && AB_SET_MCLK=$(ab_set_mclk_ghz "$device_dir")
+	ab_read_clocks "$AB_TEMP_PATH"
 	local aborted= started=$SECONDS
 	ab_guard_start
 	# warm the page cache for every shard before any timed run
@@ -536,10 +593,7 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main
 	# automatic-residency absolute number (informational, A/B only)
 	if [ -z "$aborted" ] && [ "$AB_SINGLE" != true ]; then
 		local auto; auto=$(ab_auto_case_json)
-		local i
-		for i in "${!ARM_NAMES[@]}"; do
-			ab_run_once "$i" "$auto" "qwen4 2K plain auto r1" true false "$AB_DECODE_TOKENS" true || { aborted=$AB_FAULT; break; }
-		done
+		ab_timed_case "$auto" || aborted=$AB_FAULT
 	fi
 	# per-kernel breakdown: one instrumented run per arm, 2K per model (A/B only)
 	if [ -z "$aborted" ] && [ "$AB_SINGLE" != true ]; then
@@ -557,13 +611,12 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main
 	fi
 	ab_guard_stop
 	# assemble results
-	local records_json; records_json=$(jq -c -s '.' "$AB_OUT/runs/records.jsonl")
 	local all_cases=$cases_json
 	if [ "$AB_SINGLE" != true ]; then
 		all_cases=$(jq -c --argjson auto "[$(ab_auto_case_json)]" '. + $auto' <<<"$cases_json")
 	fi
 	if [ "$cand_label" = null ]; then cand_label=null; fi
-	jq -n -L "$AB_LIB" --argjson records "$records_json" --argjson cases "$all_cases" \
+	jq -n -L "$AB_LIB" --slurpfile records "$AB_OUT/runs/records.jsonl" --argjson cases "$all_cases" \
 		--arg suite "$suite" --argjson reps "$AB_REPS" --argjson decode "$AB_DECODE_TOKENS" \
 		--argjson threads "$AB_THREADS" --arg ref "$ref_label" --arg cand "$cand_label" \
 		--arg aborted "${aborted:-null}" --arg generated "$(date -u +%FT%TZ)" '
@@ -647,7 +700,7 @@ ab_render_report() { # RESULT_JSON -> stdout
 	# residency evidence
 	if jq -e '(.residency.reference.runs_with_map // 0) > 0 or (.residency.candidate.runs_with_map // 0) > 0' "$res" >/dev/null; then
 		echo
-		echo "Qwen4 frozen residency (verified per run from the engine's map hash):"
+		echo "Qwen4 frozen residency (verified per accepted timed pair):"
 		jq -r '
 			.residency as $r
 			| (["reference", "candidate"][] as $name

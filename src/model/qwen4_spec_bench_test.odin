@@ -468,18 +468,20 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					config.label, spec.mtp.profile.fences, spec.mtp.profile.routed_ns, stats.mtp_drafted) {
 					return
 				}
-				rounds := f64(max(1, stats.mtp_steps+stats.ngram_steps))
+				rounds := f64(max(1, stats.rounds))
+				verified_rounds := f64(max(1, stats.rounds - stats.mtp_skipped))
 				fmt.printf(
-					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step, resident hits %.1f%%, driver VRAM %.2f MiB, accounted %.2f MiB\n",
+					"[qwen4-spec] %s %d %s %.2f tok/s (%.2fx matched budget) hash %016x, accepted %d/%d by position %v/%v, paused %d, %.3f ms/draft (%d fences), %.3f ms/verify, %.3f ms/commit, %.3f ms/step, resident hits %.1f%%, driver VRAM %.2f MiB, accounted %.2f MiB, MTP verified %d/%d, skipped %d\n",
 					prompt_case.name, context_size, config.label, spec_rate, spec_rate/rate,
 					hash.fnv64a(transmute([]u8)got[:]), stats.core.accepted, stats.core.drafted, stats.mtp_accepted_at, stats.mtp_proposed_at, stats.paused_steps,
 					f64(stats.draft_ns)/1e6/f64(max(1, stats.mtp_drafted)), spec.mtp.profile.fences,
-					f64(stats.verify_ns)/1e6/rounds,
-					f64(stats.rollback_ns)/1e6/rounds,
+					f64(stats.verify_ns)/1e6/verified_rounds,
+					f64(stats.rollback_ns)/1e6/verified_rounds,
 					f64(count)*1000/spec_rate/f64(max(1, stats.core.steps)),
 					qwen4_spec_bench_resident_pct(&executor.residency, hits_before, misses_before),
 					f64(qwen4_vk_hybrid_vram_used_bytes(&executor.ctx))/(1<<20),
 					f64(qwen4_vk_hybrid_vram_accounted_bytes(&executor))/(1<<20),
+					stats.mtp_accepted, qwen4_vk_spec_mtp_verified(&stats), stats.mtp_skipped,
 				)
 				if profile_verify {
 					p := executor.profile
@@ -488,7 +490,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					hit_pct := 100.0 * f64(c.gpu_experts) / f64(max(u64(1), total_exp))
 					fmt.printf(
 						"[qwen4-spec-prof] %s %s rounds=%d trunk=%.2fms route=%.2fms cpu_exp=%.2fms gpu_exp=%.2fms wait=%.2fms combine=%.2fms gpu_hits=%d cpu_misses=%d hit=%.1f%% dispatches/rd=%.1f\n",
-						prompt_case.name, config.label, stats.mtp_steps+stats.ngram_steps,
+						prompt_case.name, config.label, stats.rounds,
 						f64(p.trunk_ns)/1e6/rounds, f64(p.route_ns)/1e6/rounds,
 						f64(p.cpu_experts_ns)/1e6/rounds, f64(p.gpu_experts_ns)/1e6/rounds,
 						f64(p.wait_ns)/1e6/rounds, f64(p.combine_ns)/1e6/rounds,

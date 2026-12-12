@@ -322,7 +322,7 @@ fn run_multi_iq4_xs(
 			store_dense_cols(output_data, &scratch, sums, n, pc.arg2 + token * n, row_base, 4, lane, lane_unit, lanes, live, 0);
 		}
 	} else {
-		let sums = matvec_core::strip_multi_iq4_xs(weights, input_data, rows, pc.arg5, x_stride, pc.arg4, lane_unit, limit, lanes, &grid, 0);
+		let sums = matvec_core::strip_multi_iq4_xs(weights, input_data, rows, pc.arg5, x_stride, COLS, lane_unit, limit, lanes, &grid, COLS);
 		store_dense_cols(output_data, &scratch, sums, n, pc.arg2, row_base, 4, lane, lane_unit, lanes, COLS, COLS);
 	}
 }

@@ -508,6 +508,43 @@ qwen4_benchmark_bf16_shape :: proc(t: ^testing.T, ctx: ^Compute_Context, pipelin
 }
 
 @(test)
+qwen4_gemv_q8_0_half_blocks_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Q8_0 GEMV GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "gemv_q8_0.spv", 3, u32(size_of(Gemv_Params)))
+	if !ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+	ROWS :: 7
+	block_counts := [5]int{1, 3, 64, 65, 256}
+	for blocks in block_counts {
+		cols := blocks * quant.QK8_0
+		weights := make([]quant.Block_Q8_0, ROWS*blocks)
+		defer delete(weights)
+		qwen4_fill_q8_weights(weights)
+		for &block, index in weights {
+			for &value, offset in block.qs {
+				value = i8((index*17 + offset*31)%256 - 128)
+			}
+		}
+		input := make([]f32, cols)
+		defer delete(input)
+		for &value, index in input {
+			value = f32(index%23 - 11) / 16
+		}
+		expected: [ROWS]f32
+		qwen4_reference_gemv_q8_0(weights, input, expected[:], ROWS, cols)
+		qwen4_gemv_case(t, &ctx, &pipeline, slice.to_bytes(weights), input, expected[:], ROWS, cols, quant.QK8_0, "Q8_0 half blocks")
+	}
+}
+
+@(test)
 qwen4_gemv_formats_match_cpu_and_reach_bandwidth_target :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {

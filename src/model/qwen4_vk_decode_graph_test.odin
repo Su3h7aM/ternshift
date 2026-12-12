@@ -9,6 +9,33 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(test)
+test_qwen4_vk_decode_graph_tail_reuse :: proc(t: ^testing.T) {
+	executor := Qwen4_Vk_Hybrid_Executor{ctx = {device_lost = true}}
+	graph := &executor.decode_graph
+	key := Qwen4_Vk_Decode_Tail_Key{hidden = 128, compute_logits = true}
+	graph.tail_key = key
+	graph.tail_cached = true
+	testing.expect_value(t, qwen4_vk_decode_graph_record_tail(&executor, 128, true, false), Qwen4_Vk_Hybrid_Error.None)
+
+	metrics: vk.Metrics
+	requests := [?]Qwen4_Vk_Decode_Tail_Key{
+		{64, true, false, false},
+		{128, false, false, false},
+		{128, true, true, false},
+		{128, true, false, true},
+		key,
+	}
+	for request, index in requests {
+		graph.tail_cached = true
+		graph.predicated = request.predicated
+		executor.ctx.metrics = request == key ? &metrics : nil
+		err := qwen4_vk_decode_graph_record_tail(&executor, request.hidden, request.compute_logits, request.argmax)
+		testing.expectf(t, err == .Vulkan && executor.last_vk_error == .Device_Lost, "expected a new recording for case %d", index)
+		testing.expect(t, !graph.tail_cached)
+	}
+}
+
+@(test)
 test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
 	weights := Qwen4_Weights{cfg = {expert_used_count = 1}}
 	layers: [3]Qwen4_Vk_Decode_Layer
@@ -293,6 +320,7 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(len(tokens)*len(placements)))
 	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(len(tokens)))
 	testing.expect_value(t, executor.decode_graph.layers[0].route.reuse_count, u64(1))
+	testing.expect_value(t, executor.decode_graph.tail.reuse_count, u64(1))
 	if last_layer_miss {
 		testing.expect_value(t, executor.decode_graph.resumes, 1)
 	}

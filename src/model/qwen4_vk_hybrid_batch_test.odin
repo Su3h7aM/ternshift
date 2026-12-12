@@ -11,6 +11,7 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:testing"
+import "vendor:vulkan"
 import modeldir "../modeldir"
 import "core:time"
 import gguf "../gguf"
@@ -72,6 +73,57 @@ test_qwen4_vk_hybrid_batch_offload_cutoff_policy :: proc(t: ^testing.T) {
 			testing.expectf(t, got == fallback, "verify sdma=%v kernels %v: cutoff %d", sdma, trio, got)
 		}
 	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_routed_tile_limits :: proc(t: ^testing.T) {
+	caps := vk.Device_Caps {
+		max_compute_workgroup_invocations = 256,
+		max_compute_workgroup_size = {256, 1, 1},
+	}
+	grid_sizes := [?]u32{16, 256, 512, 1024, 2048}
+	for words in grid_sizes {
+		caps.max_compute_shared_memory_size = 17_408 + words * size_of(u32)
+		testing.expect(t, qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, words, routed = true))
+		testing.expect(t, !qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, words))
+		caps.max_compute_shared_memory_size -= 1
+		testing.expect(t, !qwen4_vk_hybrid_batch_iq_tiled_supported(&caps, words, routed = true))
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_routed_only :: proc(t: ^testing.T) {
+	blocks := [1]Qwen4_Block_Weights{{
+		ffn_gate_exps = {dtype = .IQ2_S},
+		ffn_up_exps = {dtype = .IQ2_S},
+		ffn_down_exps = {dtype = .IQ3_S},
+	}}
+	weights := Qwen4_Weights{cfg = {embedding_length = 2048, expert_ff_len = 512}, blocks = blocks[:]}
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights}
+	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = 32, offload_slots = 1}
+	batch.indexed_pipes[Qwen4_Vk_Hybrid_Gemv.IQ2_S].pipeline = 1
+	batch.indexed_pipes[Qwen4_Vk_Hybrid_Gemv.IQ3_S].pipeline = 1
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ3_S, 2048, 512))
+	batch.offload_indexed_ready = true
+	testing.expect(t, qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ3_S, 2048, 512))
+	testing.expect(t, qwen4_vk_hybrid_batch_indexed_usable(&executor, &batch, .IQ2_S, .IQ2_S, .IQ3_S, 32))
+	testing.expect(t, !qwen4_vk_hybrid_batch_indexed_usable(&executor, &batch, .IQ2_S, .IQ2_S, .IQ3_S, 33))
+	testing.expect(t, !qwen4_vk_hybrid_batch_indexed_usable(&executor, &batch, .IQ2_S, .IQ2_S, .IQ3_S, 5))
+	batch.grouped_pipes = batch.indexed_pipes
+	batch.indexed_pipes[Qwen4_Vk_Hybrid_Gemv.IQ3_S].pipeline = 0
+	batch.gemm_pipes[Qwen4_Vk_Hybrid_Gemv.IQ3_S].pipeline = 1
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .IQ2_S, .IQ2_S, .IQ3_S, 2048, 512))
+
+	sets: [1][3][2]vulkan.DescriptorSet
+	batch.grouped_sets = sets[:]
+	batch.grouped_tiles.mapped = &sets
+	batch.row_ids_b.mapped = &sets
+	testing.expect_value(t, qwen4_vk_hybrid_batch_resident_gemm_min(&executor, &batch, 0), 0)
+	batch.offload_stream = {dedicated = true, transfer_timeline = 1, compute_timeline = 1, slot_count = 1}
+	batch.offload_scratch_slots = 1
+	testing.expect_value(t, qwen4_vk_hybrid_batch_resident_gemm_min(&executor, &batch, 0), QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1)
+	batch.grouped_disabled = true
+	testing.expect_value(t, qwen4_vk_hybrid_batch_resident_gemm_min(&executor, &batch, 0), 0)
 }
 
 @(test)
@@ -2092,6 +2144,23 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 	created := executor.ctx.pipelines_created - before
 	total := 9+built+spec_built+fixed_built
 	testing.expectf(t, created == total, "batch build created %d cached pipelines, want %d", created, total)
+}
+
+@(test)
+test_qwen4_verify_iq4_xs_fixed_width :: proc(t: ^testing.T) {
+	batch: Qwen4_Vk_Hybrid_Batch
+	batch.gemv_m_pipes[.IQ4_XS].pipeline = 1
+	prefer_single :: qwen4_vk_hybrid_batch_prefer_per_token
+	for tokens in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		batch.mode = .Verify
+		testing.expect(t, prefer_single(.IQ4_XS, tokens, &batch))
+		batch.gemv_m_fixed[.IQ4_XS][tokens].pipeline = 1
+		testing.expect(t, !prefer_single(.IQ4_XS, tokens, &batch))
+		testing.expect(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, .IQ4_XS, 2048, tokens))
+		testing.expect(t, !qwen4_vk_hybrid_batch_use_batched_mat(&batch, .IQ4_XS, 2047, tokens))
+		batch.mode = .Prefill
+		testing.expect(t, prefer_single(.IQ4_XS, tokens, &batch))
+	}
 }
 
 @(test)

@@ -144,6 +144,9 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 				return
 			}
 			params := Params{ROWS, u32(cols), OUTPUT_OFFSET, shape.lanes_log2, u32(tokens), INPUT_OFFSET/4}
+			if active == &fixed && shape.format == .IQ4_XS {
+				params.m = 0
+			}
 			cmd_push_constants(&command, &active.pipeline, &params, size_of(params))
 			rows_per_group := 256 >> shape.lanes_log2
 			if shape.format == .F32 {

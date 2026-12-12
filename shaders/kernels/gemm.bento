@@ -1,5 +1,6 @@
 import std;
 import gemm_core;
+import gemm_shape;
 import quant_decode;
 
 enum Mode {
@@ -51,8 +52,9 @@ fn run(
 	const FMT: quant_decode::Format,
 	const BLOCK_BYTES: u32,
 ) with (wg: std::WorkGroup) {
+	let tile_w: workgroup [array; gemm_shape::WEIGHT_SLOTS]f32x2;
 	gemm_core::run_gemm(tile.rows, tile.cols, tile.row_base, tile.token, tile.token_end,
-		tile.x_row, tile.weight_base, tile.output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES);
+		tile.x_row, tile.weight_base, tile.output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES, &tile_w);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
