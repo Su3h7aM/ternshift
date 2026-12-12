@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+#MISE description="Regenerate the llama.cpp reference fixtures the quality tests read (all|lfm3|qwen)"
+#USAGE arg "[mode]" help="all (default), lfm3 or qwen"
 # Regenerate the llama.cpp reference fixtures the quality tests compare against.
 #
 # The large artifacts (saved logits, ~0.5 MiB per LFM3 fixture and 1 MiB per
@@ -19,7 +21,7 @@
 # measured hybrid (`-ngl 99 -ncmoe 36`), which needs the GPU and about 22 GiB of
 # RAM: take the machine lock before running the qwen half.
 #
-# Usage: tools/gen_baselines.sh [all|lfm3|qwen]
+# Usage: scripts/baselines [all|lfm3|qwen]   (or: mise run baselines [mode])
 #
 # Environment:
 #   TERNSHIFT_BASELINES        output directory (default: XDG cache)
@@ -41,7 +43,7 @@ all | lfm3 | qwen) ;;
 	exit 0
 	;;
 *)
-	echo "gen_baselines: unknown mode '$MODE' (expected all, lfm3 or qwen)" >&2
+	echo "baselines: unknown mode '$MODE' (expected all, lfm3 or qwen)" >&2
 	exit 2
 	;;
 esac
@@ -76,7 +78,7 @@ POLARIS_STEM=llamacpp-LFM3-1.7B-BR-Polaris-4K
 QWEN4_STEM=llamacpp-Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002
 
 die() {
-	echo "gen_baselines: $*" >&2
+	echo "baselines: $*" >&2
 	exit 1
 }
 
@@ -116,8 +118,8 @@ cp -f "$TESTDATA/ppl_corpus.txt" "$ROOT/ppl_corpus.txt"
 
 LLAMA_VERSION=$("$LLAMA_BIN/llama-tokenize" --version 2>&1 | head -1)
 
-echo "gen_baselines: mode $MODE, fixtures in $ROOT"
-echo "gen_baselines: llama.cpp: $LLAMA_VERSION"
+echo "baselines: mode $MODE, fixtures in $ROOT"
+echo "baselines: llama.cpp: $LLAMA_VERSION"
 
 # save_logits <tag> <stem> <model> <prompt> <flags...>
 #
@@ -128,7 +130,7 @@ save_logits() {
 	shift 4
 	local dir=$ROOT/logits/$tag
 	mkdir -p "$dir"
-	echo "gen_baselines: logits $tag"
+	echo "baselines: logits $tag"
 	# shellcheck disable=SC2086
 	"$LLAMA_BIN/llama-debug" \
 		-m "$model" -f "$TESTDATA/prompts/$prompt.txt" \
@@ -144,19 +146,19 @@ score_ppl() {
 	local tag=$1 model=$2
 	shift 2
 	local out=$ROOT/ppl/$tag
-	echo "gen_baselines: perplexity $tag"
+	echo "baselines: perplexity $tag"
 	# shellcheck disable=SC2086
 	"$LLAMA_BIN/llama-perplexity" \
 		-m "$model" -f "$ROOT/ppl_corpus.txt" \
 		-c "$CTX" --chunks "$PPL_CHUNKS" -b "$PPL_BATCH" -ub "$PPL_BATCH" \
 		-t "$THREADS" -fa off "$@" \
 		> "$out.out" 2>&1 || die "llama-perplexity failed for $tag, see $out.out"
-	grep -E "Final estimate" "$out.out" | tail -1 | sed "s/^/gen_baselines: $tag /"
+	grep -E "Final estimate" "$out.out" | tail -1 | sed "s/^/baselines: $tag /"
 }
 
 write_tokens() {
 	local tokens=$ROOT/tokens.txt
-	echo "gen_baselines: token ids"
+	echo "baselines: token ids"
 	{
 		echo "TOKEN IDS -- llama-tokenize: $LLAMA_VERSION"
 		echo "prompt files: testdata/baselines/prompts/p{1..5}.txt (p5 parsed as special tokens by default)"
@@ -216,7 +218,7 @@ fi
 write_tokens
 # The summary is derived from the saved rows, so it always matches what the tests
 # load. python3 only reads the fixture files here; it never touches the models.
-echo "gen_baselines: logits summary"
+echo "baselines: logits summary"
 python3 - "$ROOT" <<'PY'
 import os, struct, sys
 
@@ -261,7 +263,7 @@ for tag in sorted(os.listdir(logits_root)):
     ]
 with open(os.path.join(root, "logits_summary.txt"), "w") as f:
     f.write("\n".join(lines))
-print(f"gen_baselines: wrote {os.path.join(root, 'logits_summary.txt')}")
+print(f"baselines: wrote {os.path.join(root, 'logits_summary.txt')}")
 PY
 
 echo
@@ -269,5 +271,5 @@ if [ "$MODE" = all ]; then
 	cp -f "$ROOT/tokens.txt" "$TESTDATA/tokens.txt"
 	cp -f "$ROOT/logits_summary.txt" "$TESTDATA/logits_summary.txt"
 fi
-echo "gen_baselines: done. Fixtures in $ROOT"
-echo "gen_baselines: tests read $ROOT/logits and the committed corpus in $TESTDATA"
+echo "baselines: done. Fixtures in $ROOT"
+echo "baselines: tests read $ROOT/logits and the committed corpus in $TESTDATA"

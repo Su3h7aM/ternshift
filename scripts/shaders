@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+#MISE description="Compile and validate all Bento compute shaders via the pinned Shokado"
+#MISE depends=["bento-lib"]
+#MISE sources=["shaders/**/*", "build/bento-compile"]
+#MISE outputs=["build/shaders/.stamp"]
+set -eu
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+	echo "usage: scripts/shaders   (runs shaders/build.sh; SPIR-V variants land in build/shaders)"
+	exit 0
+fi
+cd "$(dirname "$0")/.."
+mkdir -p build/shaders build/shaders/sbc
+./shaders/build.sh
+touch build/shaders/.stamp

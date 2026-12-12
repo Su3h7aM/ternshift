@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#MISE description="Type check all packages with strict Odin vet and style gates"
+set -eu
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+	echo "usage: scripts/check   (odin check of src and every package, warnings are errors)"
+	exit 0
+fi
+cd "$(dirname "$0")/.."
+flags="-vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
+# shellcheck disable=SC2086
+odin check src $flags
+for package in src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model src/modeldir; do
+	# shellcheck disable=SC2086
+	odin check "$package" $flags -no-entry-point
+done

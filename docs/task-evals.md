@@ -1,18 +1,14 @@
 # Task evaluations
 
-Run the suite on Linux with Bubblewrap, Python 3.10 or newer, and PyArrow. The Python grader also needs `/usr/bin/python3` and working unprivileged user namespaces.
+The runner is a shell script (`scripts/eval`) that needs `jq`, `curl` and `sha256sum`. Grading the generated Python also needs Bubblewrap, `/usr/bin/python3` and working unprivileged user namespaces; the candidate code is the only thing that ever runs under Python. `mise run eval` builds the release binary first.
 
 ```sh
-mise run shaders
-mise run build-release
-python3 -m venv build/eval-venv
-build/eval-venv/bin/python -m pip install pyarrow
-export TERNSHIFT_EVAL_PYTHON="$PWD/build/eval-venv/bin/python"
-
-mise run eval -- /path/to/lfm3.gguf --output build/lfm3-reference.json
-mise run eval -- /path/to/lfm3.gguf --reference build/lfm3-reference.json --output build/lfm3-current.json
-mise run eval -- /path/to/qwen4-first-shard.gguf --ngram /path/to/ngram.gguf --output build/qwen4-reference.json
+mise run eval /path/to/lfm3.gguf --output build/lfm3-reference.json
+mise run eval /path/to/lfm3.gguf --reference build/lfm3-reference.json --output build/lfm3-current.json
+mise run eval /path/to/qwen4-first-shard.gguf --ngram /path/to/ngram.gguf --output build/qwen4-reference.json
 ```
+
+Options: `--quick` (22 items), `--needle-32k` (adds the 32K needle item, Qwen4 only), `--reference result.json`, `--engine ternshift|llamacpp`, `--accuracy exact|fast`, `--threads N`, `--offline`. `scripts/eval --self-test` checks the grading and statistics logic without a model.
 
 `--quick` runs 22 items for a smoke check. Use `--offline` after the first download. The runner fetches only pinned JSONL and Parquet files and checks their hashes. It keeps those files under `build/eval-data/`. `--binary` selects another checkout's build of `ternshift` with `infer-batch` support. `--accuracy exact|fast` and `--threads` are available for controlled comparisons. Runs use Vulkan Performance and include model load, inference and grading in wall time. Use the same model, threads, page cache and expert residency when comparing build times.
 
@@ -32,14 +28,14 @@ The default run has 87 items. The optional `--needle-32k` adds one Qwen4 item in
 
 Exam choices use the same prefill row. `infer-batch` verifies that appending each answer letter preserves the prompt tokenization and adds exactly one distinct token. It reports each continuation's log probability under the full vocabulary softmax conditioned on the prompt. This follows [lm-evaluation-harness's likelihood-based multiple-choice format](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/task_guide.md). Generation uses single-step greedy decoding, short token limits and the explicit empty thinking block from both models' chat templates. The JSON case tests a defined text representation of a tool call. The Python subprocess receives the generated code and test inputs. The runner checks returned values against expected outputs on the host. Bubblewrap isolates the PID, user and network namespaces and mounts the Python runtime read-only. Resource limits and a three-second wall timeout bound execution.
 
-The fixed [item IDs](../testdata/eval_selection.json) cover four ENEM domains from each year and three POSCOMP subject areas from each year. Selection ranks eligible IDs by `SHA256("ternshift-task-eval-v1:" + item_id)`. Eligibility requires a valid label, a question and five nonempty options within 2,200 combined characters. For ENEM, use question ranges 11–45, 46–90, 91–135 and 136–180. Select four text items per stratum, except that each natural sciences group replaces its fourth item with the first fully described image item from the accessible exam. For POSCOMP, use the image-free items with matching subject tags and letter-prefixed options. Select 5 mathematics, 6 computer fundamentals and 5 technology items per year. Quick mode uses the first ID in each stratum. The subset uses domain and reasoning coverage as proxies for difficulty. [tinyBenchmarks](https://arxiv.org/abs/2402.14992) uses model response panels to estimate item difficulty and discrimination. This suite has no response panel for its pinned exams and reports accuracy on the selected items directly.
+The fixed [item IDs](../testdata/eval/selection.json) cover four ENEM domains from each year and three POSCOMP subject areas from each year. Selection ranks eligible IDs by `SHA256("ternshift-task-eval-v1:" + item_id)`. Eligibility requires a valid label, a question and five nonempty options within 2,200 combined characters. For ENEM, use question ranges 11–45, 46–90, 91–135 and 136–180. Select four text items per stratum, except that each natural sciences group replaces its fourth item with the first fully described image item from the accessible exam. For POSCOMP, use the image-free items with matching subject tags and letter-prefixed options. Select 5 mathematics, 6 computer fundamentals and 5 technology items per year. Quick mode uses the first ID in each stratum. The subset uses domain and reasoning coverage as proxies for difficulty. [tinyBenchmarks](https://arxiv.org/abs/2402.14992) uses model response panels to estimate item difficulty and discrimination. This suite has no response panel for its pinned exams and reports accuracy on the selected items directly.
 
 ## Sources and licenses
 
 | Maritaca AI dataset | License and use |
 |---|---|
 | [ENEM](https://huggingface.co/datasets/maritaca-ai/enem) | Apache 2.0. The accessible exam supplies image descriptions. Cite Pires et al., [Evaluating GPT-4's Vision Capabilities on Brazilian University Admission Exams](https://arxiv.org/abs/2311.14169), and Nunes et al., [Evaluating GPT-3.5 and GPT-4 Models on Brazilian University Admission Exams](https://arxiv.org/abs/2303.17003). |
-| [POSCOMP](https://huggingface.co/datasets/maritaca-ai/poscomp) | CC BY 4.0. Published by Almeida et al. in *PoETa v2: Toward More Robust Evaluation of Large Language Models in Portuguese*, IEEE Access 13, 214180–214200 (2025). |
+| [POSCOMP](https://huggingface.co/datasets/maritaca-ai/poscomp) | CC BY 4.0. The 32 selected items are copied to `testdata/eval/poscomp.jsonl` from the pinned revision `9bdc9e19` (source file SHA-256 `0b60b092…`). Published by Almeida et al. in *PoETa v2: Toward More Robust Evaluation of Large Language Models in Portuguese*, IEEE Access 13, 214180–214200 (2025). |
 | [BoolQ Portuguese](https://huggingface.co/datasets/maritaca-ai/boolq_pt) | The translation has no declared data license. [Upstream BoolQ](https://huggingface.co/datasets/google/boolq) declares CC BY-SA 3.0. Outside this subset. |
 | [SST-2 Portuguese](https://huggingface.co/datasets/maritaca-ai/sst2_pt) | The translation has no declared data license. [Upstream GLUE](https://huggingface.co/datasets/nyu-mll/glue) labels its license `other`. Outside this subset. |
 | [IMDb Portuguese](https://huggingface.co/datasets/maritaca-ai/imdb_pt) | The translation has no declared data license. [Upstream IMDb](https://huggingface.co/datasets/stanfordnlp/imdb) labels its license `other`. Outside this subset. |
@@ -61,12 +57,12 @@ For the 80 exam items, an exact McNemar power calculation at two-sided α = 0.05
 Use the Vulkan build of `llama-server`. The December 11 comparison used `5825fefbc`, built on the evaluation host in `/path/to/llama.cpp/build/bin`. Set `LD_LIBRARY_PATH` if the binaries were moved after linking and still look for their shared libraries in the original build directory.
 
 ```sh
-llama_bin="$HOME/Projects/llama.cpp/build/bin"
+llama_bin=/path/to/llama.cpp/build/bin
 export LD_LIBRARY_PATH="$llama_bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-mise run eval -- /path/to/lfm3.gguf --engine llamacpp \
+mise run eval /path/to/lfm3.gguf --engine llamacpp \
   --llama-server "$llama_bin/llama-server" \
   --offline --reference build/lfm3-reference.json --output build/lfm3-llama.json
-mise run eval -- /path/to/qwen4-first-shard.gguf --engine llamacpp \
+mise run eval /path/to/qwen4-first-shard.gguf --engine llamacpp \
   --llama-server "$llama_bin/llama-server" \
   --llama-cpu-moe 36 --ngram /path/to/ngram.gguf \
   --offline --reference build/qwen4-reference.json --output build/qwen4-llama.json

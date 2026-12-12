@@ -18,7 +18,7 @@ import "core:testing"
 //  4. /tmp/ternshift/baselines when no home directory is known
 //
 // The small artifacts (prompts, corpus, token ids, summary) are committed under
-// testdata/baselines/. `tools/gen_baselines.sh` rebuilds both halves.
+// testdata/baselines/. `scripts/baselines` rebuilds both halves.
 //
 // A quality test that cannot find its reference has to say so. A bare `return`
 // leaves the gate green while nothing was compared, which is how the fixtures
@@ -33,7 +33,7 @@ QUALITY_FIXTURES_ENV :: "TERNSHIFT_BASELINES"
 QUALITY_FIXTURES_REQUIRE_ENV :: "TERNSHIFT_REQUIRE_FIXTURES"
 
 // QUALITY_FIXTURES_HINT is the fix printed with every skip.
-QUALITY_FIXTURES_HINT :: "run tools/gen_baselines.sh"
+QUALITY_FIXTURES_HINT :: "run scripts/baselines"
 
 // QUALITY_FIXTURES_TESTDATA is the committed half of the fixtures. `#directory`
 // is resolved at compile time, so the path does not depend on the working

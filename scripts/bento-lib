@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#MISE description="Build the pinned Shokado/Bento shared library and AOT compiler driver"
+#MISE sources=["third_party/shokado/*.c", "third_party/shokado/*.h", "third_party/shokado/std.bento", "third_party/shokado/SHA256SUMS"]
+#MISE outputs=["build/lib/libternshift_bento.so", "build/bento-compile", "build/shaders/sbc/std.sbc"]
+set -eu
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+	echo "usage: scripts/bento-lib   (verifies the vendored checksum, builds libternshift_bento.so and build/bento-compile with \$CC, default clang)"
+	exit 0
+fi
+cd "$(dirname "$0")/.."
+sha256sum -c --quiet third_party/shokado/SHA256SUMS
+mkdir -p build/lib build/shaders/sbc
+cc="${CC:-clang}"
+"$cc" -std=c11 -O2 -DNDEBUG -fPIC -fvisibility=hidden -shared \
+	third_party/shokado/bento_shim.c -o build/lib/libternshift_bento.so
+"$cc" -std=c11 -O2 -DNDEBUG \
+	third_party/shokado/bento_cli.c -Lbuild/lib -Wl,-rpath,'$ORIGIN/lib' -lternshift_bento \
+	-o build/bento-compile
+./build/bento-compile --compile-sbc -o build/shaders/sbc/std.sbc third_party/shokado/std.bento

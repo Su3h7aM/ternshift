@@ -23,7 +23,7 @@ QWEN4_FULL_MODEL_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00
 // holding the reference rows and prompt token ids. It is filled once at test
 // startup from TERNSHIFT_BASELINES or the XDG cache directory; see
 // quality_fixtures_test.odin. A missing directory makes the parity test print an
-// explicit skip instead of passing silently, and tools/gen_baselines.sh rebuilds
+// explicit skip instead of passing silently, and scripts/baselines rebuilds
 // it.
 @(private)
 QWEN4_FULL_LOGITS_ROOT: string

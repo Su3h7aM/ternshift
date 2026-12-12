@@ -1,6 +1,6 @@
 # Collecting performance metrics
 
-Build with `mise run build-release` to record the Git commit, whether the worktree was dirty, and the `-o:speed -microarch:native -no-bounds-check` flags. Select `--device vk` to require the Vulkan backend and `--metrics` for a summary on stderr. This works for both LFM3 and Qwen4. Use `--metrics-json` to capture the same summary plus individual inference steps.
+Build with `mise run build --release` to record the Git commit, whether the worktree was dirty, and the `-o:speed -microarch:native -no-bounds-check` flags. Select `--device vk` to require the Vulkan backend and `--metrics` for a summary on stderr. This works for both LFM3 and Qwen4. Use `--metrics-json` to capture the same summary plus individual inference steps.
 
 ```sh
 build/ternshift run "$model" --device vk --profile balanced \

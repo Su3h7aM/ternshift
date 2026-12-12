@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#MISE description="Run the Odin unit tests (flags: --asan, --models)"
+#MISE depends=["bento-lib", "shaders"]
+#USAGE flag "--asan" help="run under AddressSanitizer"
+#USAGE flag "--models" help="also run the integration tests that load real models (needs TERNSHIFT_MODEL_DIR); built with -o:speed"
+set -eu
+asan=0
+models=0
+for arg in "$@"; do
+	case "$arg" in
+	--asan) asan=1 ;;
+	--models) models=1 ;;
+	-h | --help)
+		cat <<'USAGE'
+usage: scripts/test [--asan] [--models]
+  (default)  fast unit tests: CPU kernels, parsers, Vulkan tests on any Vulkan device
+             (a software ICD such as lavapipe works); no model files needed.
+  --asan     the same set under AddressSanitizer (-debug -sanitize:address).
+  --models   additionally run the integration tests that load real LFM3 and Qwen4 GGUFs
+             on the GPU. Needs TERNSHIFT_MODEL_DIR. The suite is compiled with
+             -o:speed -microarch:native (bounds checks stay on) because debug inference
+             is far too slow; with --asan it stays -debug.
+Flags combine. Tests run with ODIN_TEST_THREADS=1.
+USAGE
+		exit 0
+		;;
+	*) echo "test: unknown option $arg" >&2; exit 2 ;;
+	esac
+done
+cd "$(dirname "$0")/.."
+flags="-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+if [ "$asan" = 1 ]; then
+	flags="$flags -debug -sanitize:address"
+elif [ "$models" = 1 ]; then
+	flags="$flags -o:speed -microarch:native"
+else
+	flags="$flags -debug"
+fi
+if [ "$models" = 1 ]; then
+	if [ -z "${TERNSHIFT_MODEL_DIR:-}" ]; then
+		echo "test --models: set TERNSHIFT_MODEL_DIR to the directory holding the model trees" >&2
+		exit 2
+	fi
+	flags="$flags -define:TERNSHIFT_MODEL_TESTS=true"
+fi
+# shellcheck disable=SC2086
+odin test src $flags
+for package in src/*; do
+	[ -d "$package" ] || continue
+	set -- "$package"/*_test.odin
+	[ -f "$1" ] || continue
+	# shellcheck disable=SC2086
+	odin test "$package" $flags
+done

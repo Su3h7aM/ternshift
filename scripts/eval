@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+#MISE description="Run the fixed task evaluations (ENEM, POSCOMP, agent tasks) against a model"
+#MISE depends=["build --release"]
+#USAGE arg "[model]" help="GGUF to evaluate (first shard of a split model)"
+#USAGE flag "--engine <engine>" help="ternshift (default) or llamacpp" default="ternshift"
+#USAGE flag "--quick" help="one item per exam group and a shorter agent suite"
+#USAGE flag "--needle-32k" help="add the 32K needle item (Qwen4, separate session)"
+#USAGE flag "--reference <result.json>" help="paired comparison against an earlier result"
+#USAGE flag "--output <result.json>" help="result file (default build/eval-result.json)"
+#USAGE flag "--ngram <file.gguf>" help="second shard of a Qwen4 model"
+#USAGE flag "--accuracy <mode>" help="exact (default) or fast; ternshift only" default="exact"
+#USAGE flag "--threads <n>" help="CPU threads"
+#USAGE flag "--offline" help="use only cached datasets"
+#USAGE flag "--data-dir <dir>" help="dataset cache (default build/eval-data)"
+#USAGE flag "--binary <path>" help="ternshift binary (default build/ternshift)"
+#USAGE flag "--llama-server <path>" help="llama-server for --engine llamacpp (default: llama-server on PATH)"
+#USAGE flag "--llama-cpu-moe <n>" help="keep experts of the first N layers on the CPU (36 for Qwen4)" default="0"
+#USAGE flag "--self-test" help="check the grading and statistics logic without a model"
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+LIB=$ROOT/scripts/lib
+SELECTION=$ROOT/testdata/eval/selection.json
+POSCOMP=$ROOT/testdata/eval/poscomp.jsonl
+HF=https://huggingface.co/datasets/maritaca-ai
+SUITE_VERSION=1
+SANDBOX_TIMEOUT=3
+ENEM_REVISION=b2a7257356b0f56b740d57f23f8a575542ff6c0c
+POSCOMP_REVISION=9bdc9e19274f6f8dc80df7e0d58c2108be130f7f
+ENEM_FILES="2022.jsonl:ed53b9262a8a77e422d73d9fdc84500ab9c6aa8491fbed23e78900854c882e44
+2023.jsonl:69a585bac0c671dffc3b2052d4b1a583942dd991bb53d4fb5835aaaece8100d1
+2024.jsonl:1c546297ebfffac0780a98b92bd9aeba01b84f3c15ad93d666fe90dc560dbfb3"
+
+PY_CASES='[[], [0], [3, 2, 3, 1, 2], [1, 1, 1], [-2, 1, -2, 0, 1, 0], [5, 4, 3, 2, 1]]'
+PY_EXPECTED='[[], [0], [3, 2, 1], [1], [-2, 1, 0], [5, 4, 3, 2, 1]]'
+# The candidate is Python code, so grading it needs a Python interpreter: it only ever runs inside the sandbox.
+SANDBOX_WORKER='
+import json
+import resource
+import sys
+
+resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
+resource.setrlimit(resource.RLIMIT_AS, (128 << 20, 128 << 20))
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+source, cases = json.load(sys.stdin)
+namespace = {}
+exec(compile(source, "<candidate>", "exec"), namespace)
+function = namespace["stable_unique"]
+json.dump([function(case) for case in cases], sys.stdout)
+'
+
+die() { echo "eval: $*" >&2; exit 1; }
+
+usage() {
+	cat <<'USAGE'
+usage: scripts/eval <model.gguf> [options]      (mise run eval <model.gguf> [options])
+       scripts/eval --self-test
+
+  --engine ternshift|llamacpp   engine to score (default ternshift)
+  --quick                       one item per exam group, shorter agent suite (22 items)
+  --needle-32k                  add the 32K needle item in a separate session (Qwen4; not with --quick)
+  --reference result.json       paired comparison (McNemar) against an earlier result of the same suite
+  --output result.json          result file (default build/eval-result.json)
+  --ngram file.gguf             second shard of a Qwen4 model
+  --accuracy exact|fast         router accuracy, ternshift only (default exact)
+  --threads N                   CPU threads
+  --offline                     use only cached ENEM files
+  --data-dir DIR                dataset cache (default build/eval-data)
+  --binary PATH                 ternshift binary (default build/ternshift)
+  --llama-server PATH           llama-server (default: llama-server on PATH or $LLAMA_SERVER)
+  --llama-cpu-moe N             keep experts of the first N layers on the CPU (36 for Qwen4)
+  --self-test                   check the grading and statistics logic without a model
+
+Needs jq, curl and sha256sum. Python grading additionally needs bubblewrap and /usr/bin/python3.
+The 32 POSCOMP items are in testdata/eval/poscomp.jsonl (maritaca-ai/poscomp, CC-BY-4.0); the 48 ENEM items
+are downloaded from maritaca-ai/enem (Apache-2.0) at a pinned revision and hash-verified.
+USAGE
+}
+
+# ---- grading helpers --------------------------------------------------------
+
+sandbox_available() {
+	command -v bwrap >/dev/null 2>&1 && [ -x /usr/bin/python3 ]
+}
+
+# python_ok TEXT -> 0 when the candidate passes every case in the sandbox.
+python_ok() {
+	local text=$1 code out
+	code=$(jq -rn -L "$LIB" --arg t "$text" 'include "eval"; ($t | pystrip) as $x | (try ($x | capture("^```(?:python)?\\s*\\n(?<c>(?s:.*?))\\n```$").c) catch null) // $x')
+	out=$(mktemp)
+	if jq -cn --arg code "$code" --argjson cases "$PY_CASES" '[$code, $cases]' |
+		timeout "$SANDBOX_TIMEOUT" bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL --die-with-parent \
+			--clearenv --ro-bind /usr/bin/python3 /usr/bin/python3 \
+			--ro-bind /usr/lib /usr/lib --ro-bind-try /usr/lib64 /usr/lib64 \
+			--ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 \
+			--chdir / --remount-ro / /usr/bin/python3 -I -B -S -c "$SANDBOX_WORKER" >"$out" 2>/dev/null; then
+		if head -c 4096 "$out" | jq -e --argjson expected "$PY_EXPECTED" '. == $expected' >/dev/null 2>&1; then
+			rm -f "$out"
+			return 0
+		fi
+	fi
+	rm -f "$out"
+	return 1
+}
+
+# has_duplicate_keys TEXT -> 0 when the JSON text repeats an object key.
+has_duplicate_keys() {
+	printf '%s' "$1" | jq -e -n -L "$LIB" 'include "eval"; [inputs | select(length == 2) | .[0]] | stream_has_duplicates' --stream >/dev/null 2>&1
+}
+
+# grade_item ITEM_JSON RESPONSE_JSON -> {"prediction": ..., "correct": bool}; fails like the original on bad scores.
+grade_item() {
+	local item=$1 response=$2 task text ok=false dup=false
+	task=$(jq -r .task <<<"$item")
+	if [ "$(jq -r .max_tokens <<<"$item")" != 0 ]; then
+		text=$(jq -rn -L "$LIB" --argjson r "$response" 'include "eval"; $r.text | pystrip')
+		case "$task" in
+		python) python_ok "$text" && ok=true ;;
+		tool-call) has_duplicate_keys "$text" && dup=true ;;
+		esac
+	fi
+	jq -c -L "$LIB" --argjson item "$item" --argjson ok "$ok" --argjson dup "$dup" 'include "eval"; grade($item; $ok; $dup)' <<<"$response"
+}
+
+fingerprints() { # reads canonical item lines on stdin, prints one sha256 per line
+	local line
+	while IFS= read -r line; do
+		printf '%s' "$line" | sha256sum | cut -d' ' -f1
+	done
+}
+
+match_reference() { # CASES_JSON REFERENCE_FILE -> prints reference items keyed by id, or fails
+	jq -c -n --argjson cases "$1" --slurpfile ref "$2" '
+		($ref[0].items) as $items
+		| ($items | map({key: .id, value: .}) | from_entries) as $previous
+		| if ($previous | keys | sort) != ($cases | keys | sort) or ($previous | length) != ($items | length)
+		  then error("Reference must contain the same item IDs. Match --quick and --needle-32k.")
+		  else $cases | to_entries[] | select(.value != $previous[.key].case_sha256 or ($previous[.key].correct | type) != "boolean")
+		       | error("Invalid or mismatched reference item \(.key)") // empty end,
+		  $previous'
+}
+
+# ---- self test --------------------------------------------------------------
+
+self_test() {
+	local failures=0
+	expect() { # NAME EXPECTED ACTUAL
+		if [ "$2" = "$3" ]; then echo "ok   $1"; else
+			echo "FAIL $1: expected [$2] got [$3]"
+			failures=$((failures + 1))
+		fi
+	}
+	local row='{"question":"Read [[placeholder]]","alternatives":["[[placeholder]]","text"],"description":["first image","second image"]}'
+	expect "enem description order" '["Read first image","second image","text"]' \
+		"$(jq -c -n -L "$LIB" --argjson r "$row" 'include "eval"; $r | enem_text')"
+	expect "enem description count mismatch" null \
+		"$(jq -c -n -L "$LIB" --argjson r "$row" 'include "eval"; $r | .description = ["first image"] | enem_text')"
+
+	local choice='{"id":"id","task":"enem","question":"Question","expected":"B","max_tokens":0}'
+	expect "choice uses best option" '{"prediction":"B","correct":true}' \
+		"$(grade_item "$choice" '{"logprobs":[-10.0,-0.5,-7.0,-3.0,-12.0]}')"
+	if grade_item "$choice" '{"logprobs":[-10.0,null,-7.0,-3.0,-12.0]}' >/dev/null 2>&1; then
+		expect "non-finite score is rejected" error ok
+	else expect "non-finite score is rejected" error error; fi
+
+	local tool correct dup
+	tool=$(jq -c -n -L "$LIB" 'include "eval"; generation_items(true) | select(.task == "tool-call")')
+	correct='{"name":"lookup_weather","arguments":{"unit":"celsius","city":"Recife"}}'
+	expect "tool call accepts the exact object" true "$(grade_item "$tool" "$(jq -cn --arg t "$correct" '{text: $t}')" | jq .correct)"
+	expect "tool call rejects a fenced object" false \
+		"$(grade_item "$tool" "$(jq -cn --arg t "$(printf '```json\n%s\n```' "$correct")" '{text: $t}')" | jq .correct)"
+	dup=${correct/\"city\":\"Recife\"/\"city\":\"Natal\",\"city\":\"Recife\"}
+	expect "tool call rejects duplicate keys" false "$(grade_item "$tool" "$(jq -cn --arg t "$dup" '{text: $t}')" | jq .correct)"
+	local fact
+	fact=$(jq -c -n -L "$LIB" 'include "eval"; generation_items(true) | select(.id == "factual/pt")')
+	expect "short answers are normalized" true "$(grade_item "$fact" '{"text":" CAMBERRA. "}' | jq .correct)"
+
+	local cases reference previous result
+	cases='{"a":"fa","b":"fb","c":"fc"}'
+	reference=$(mktemp)
+	jq -n '{items: [{id: "a", case_sha256: "fa", correct: false}, {id: "b", case_sha256: "fb", correct: true}, {id: "c", case_sha256: "fc", correct: true}]}' >"$reference"
+	previous=$(match_reference "$cases" "$reference" | tail -n1)
+	result=$(jq -c -n -L "$LIB" --argjson p "$previous" 'include "eval"; paired_diff([{id: "a", correct: true}, {id: "b", correct: false}, {id: "c", correct: true}]; $p)')
+	expect "paired diff tracks flip directions" '{"right_to_wrong":["b"],"wrong_to_right":["a"],"delta":0,"mcnemar_p":1}' "$result"
+	if match_reference '{"a":"different","b":"fb","c":"fc"}' "$reference" >/dev/null 2>&1; then
+		expect "reference mismatch is rejected" error ok
+	else expect "reference mismatch is rejected" error error; fi
+	rm -f "$reference"
+
+	# llama.cpp adapter against a stubbed server
+	# shellcheck source=lib/eval-llama.sh
+	. "$LIB/eval-llama.sh"
+	local calls
+	calls=$(mktemp)
+	api() { # canned responses in order; the call is appended to $calls
+		printf '%s %s\n' "$1" "${2:-}" >>"$calls"
+		local n
+		n=$(wc -l <"$calls")
+		case "$n" in
+		1) echo '{"tokens":[4,9]}' ;;
+		2) echo '{"tokens":[4,9,12]}' ;;
+		3) echo '{"tokens":[4,9,17]}' ;;
+		4) echo '{"truncated":false,"tokens_evaluated":2,"completion_probabilities":[{"top_logprobs":[{"id":20,"logprob":-1},{"id":17,"logprob":-2},{"id":12,"logprob":-3}]}]}' ;;
+		esac
+	}
+	local out req
+	req='{"id":"exam","prompt":"Resposta:","choices":[" A"," B"]}'
+	out=$(llama_run_request "$req" 64 1024 | jq -c 'del(.seconds)')
+	expect "llama scores one raw prefill in option order" \
+		'{"id":"exam","prompt_tokens":2,"generated_tokens":0,"text":"","logprobs":[-3,-2],"logprob_retry":false}' "$out"
+	expect "llama scoring request" '{"cache_prompt":false,"n_predict":1,"post_sampling_probs":false,"prompt":[4,9],"seed":1,"temperature":0}' \
+		"$(sed -n '4p' "$calls" | cut -d' ' -f2- | jq -cS '{cache_prompt, n_predict, post_sampling_probs, prompt, seed, temperature}')"
+	: >"$calls"
+	api() {
+		printf '%s %s\n' "$1" "${2:-}" >>"$calls"
+		case "$(wc -l <"$calls")" in
+		1) echo '{"truncated":false,"tokens_evaluated":2,"completion_probabilities":[{"top_logprobs":[{"id":17,"logprob":-2}]}]}' ;;
+		2) echo '{"truncated":false,"tokens_evaluated":2,"completion_probabilities":[{"top_logprobs":[{"id":17,"logprob":-2},{"id":12,"logprob":-16}]}]}' ;;
+		esac
+	}
+	out=$(llama_choice_logprobs '{"prompt":[4,9],"cache_prompt":false}' '[12,17]' 1024)
+	expect "llama retries a missing choice with the full vocabulary" '{"logprobs":[-16,-2],"retry":true}' "$out"
+	expect "llama retry limits" '256 1024' "$(jq -r '.n_probs' <<<"$(sed -n '1p' "$calls" | cut -d' ' -f2-)") $(jq -r '.n_probs' <<<"$(sed -n '2p' "$calls" | cut -d' ' -f2-)")"
+	api() { echo '{"tokens":[4,10,12]}'; }
+	if llama_choice_token_ids "Resposta:" '[4,9]' '[" A"]' >/dev/null 2>&1; then
+		expect "merged prompt and choice is rejected" error ok
+	else expect "merged prompt and choice is rejected" error error; fi
+	rm -f "$calls"
+	[ "$failures" -eq 0 ] || die "$failures self-test check(s) failed"
+	echo "self-test passed"
+}
+
+# ---- run ----------------------------------------------------------------------
+
+ENGINE=ternshift
+LLAMA_SERVER=${LLAMA_SERVER:-llama-server}
+LLAMA_CPU_MOE=0
+NGRAM=
+QUICK=false
+NEEDLE=false
+OFFLINE=false
+REFERENCE=
+OUTPUT=$ROOT/build/eval-result.json
+DATA_DIR=$ROOT/build/eval-data
+BINARY=$ROOT/build/ternshift
+THREADS=
+ACCURACY=exact
+MODEL=
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h | --help) usage; exit 0 ;;
+	--self-test) self_test; exit 0 ;;
+	--engine) ENGINE=${2:?--engine needs a value}; shift ;;
+	--llama-server) LLAMA_SERVER=${2:?}; shift ;;
+	--llama-cpu-moe) LLAMA_CPU_MOE=${2:?}; shift ;;
+	--ngram) NGRAM=${2:?}; shift ;;
+	--quick) QUICK=true ;;
+	--needle-32k) NEEDLE=true ;;
+	--offline) OFFLINE=true ;;
+	--reference) REFERENCE=${2:?}; shift ;;
+	--output) OUTPUT=${2:?}; shift ;;
+	--data-dir) DATA_DIR=${2:?}; shift ;;
+	--binary) BINARY=${2:?}; shift ;;
+	--threads) THREADS=${2:?}; shift ;;
+	--accuracy) ACCURACY=${2:?}; shift ;;
+	-*) die "unknown option $1" ;;
+	*) [ -z "$MODEL" ] || die "unexpected argument $1"; MODEL=$1 ;;
+	esac
+	shift
+done
+
+[ -n "$MODEL" ] || { usage >&2; exit 2; }
+command -v jq >/dev/null || die "jq is required"
+case "$ENGINE" in ternshift | llamacpp) ;; *) die "--engine must be ternshift or llamacpp" ;; esac
+case "$ACCURACY" in exact | fast) ;; *) die "--accuracy must be exact or fast" ;; esac
+[ "$ENGINE" != llamacpp ] || [ "$ACCURACY" = exact ] || die "--accuracy fast is a ternshift-only option"
+case "$LLAMA_CPU_MOE" in '' | *[!0-9]*) die "--llama-cpu-moe requires a nonnegative layer count and --engine llamacpp" ;; esac
+{ [ "$LLAMA_CPU_MOE" -eq 0 ] || [ "$ENGINE" = llamacpp ]; } || die "--llama-cpu-moe requires a nonnegative layer count and --engine llamacpp"
+{ [ "$QUICK" = false ] || [ "$NEEDLE" = false ]; } || die "--needle-32k requires the full suite"
+abspath() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd)" "$(basename "$1")"); }
+MODEL=$(abspath "$MODEL")
+[ -z "$NGRAM" ] || NGRAM=$(abspath "$NGRAM")
+case "$BINARY" in /*) ;; *) BINARY=$(abspath "$BINARY") ;; esac
+if [ "$NEEDLE" = true ]; then
+	inspected=$("$BINARY" inspect "$MODEL" ${NGRAM:+--ngram "$NGRAM"})
+	grep -Eq '^architecture:[[:space:]]+qwen4(exp)?$' <<<"$inspected" || die "--needle-32k requires Qwen4"
+fi
+if [ -n "$REFERENCE" ]; then
+	[ "$(jq -r .suite_version "$REFERENCE")" = "$SUITE_VERSION" ] || die "Reference uses a different suite version"
+fi
+
+started=$(date +%s.%N)
+workdir=$(mktemp -d "${TMPDIR:-/tmp}/ternshift-eval-XXXXXX")
+trap 'rm -rf "$workdir"' EXIT
+
+# datasets: ENEM is downloaded at a pinned revision and verified; POSCOMP ships in testdata/eval
+mkdir -p "$DATA_DIR/enem/$ENEM_REVISION"
+enem_paths=()
+while IFS=: read -r name sha; do
+	path=$DATA_DIR/enem/$ENEM_REVISION/$name
+	if [ ! -f "$path" ]; then
+		[ "$OFFLINE" = false ] || die "Missing cached dataset file $path"
+		url=$HF/enem/resolve/$ENEM_REVISION/$name
+		curl -sSfL --max-filesize 4194305 -m 60 -o "$workdir/$name" "$url" || die "Cannot download $url"
+		[ "$(sha256sum "$workdir/$name" | cut -d' ' -f1)" = "$sha" ] || die "Unexpected content hash for $url"
+		mv "$workdir/$name" "$path"
+	fi
+	[ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] || die "Unexpected content hash for $path"
+	enem_paths+=("$path")
+done <<<"$ENEM_FILES"
+
+jq -c -n -L "$LIB" --slurpfile sel "$SELECTION" --slurpfile pc "$POSCOMP" \
+	--slurpfile e22 "${enem_paths[0]}" --slurpfile e23 "${enem_paths[1]}" --slurpfile e24 "${enem_paths[2]}" \
+	--argjson quick "$QUICK" --argjson needle "$NEEDLE" '
+	include "eval";
+	([$e22, $e23, $e24] | map(.[]) | map({key: "enem/\(.exam)/\(.id)", value: .}) | from_entries) as $enem
+	| ($pc | map({key: .id, value: .}) | from_entries) as $poscomp
+	| multiple_choice_items($enem; $poscomp; $sel[0]; $quick), generation_items($quick),
+	  (if $needle then needle_item("32k"; 3272) else empty end)' >"$workdir/all-items.jsonl" || die "cannot build the evaluation items"
+
+jq -r -L "$LIB" 'include "eval"; [request, .expected] | pyjson' "$workdir/all-items.jsonl" | fingerprints >"$workdir/fps.txt"
+jq -c -n --slurpfile items "$workdir/all-items.jsonl" --rawfile fps "$workdir/fps.txt" \
+	'($fps | split("\n") | map(select(. != ""))) as $f | [range(0; $items | length) | $items[.] + {case_sha256: $f[.]}]' >"$workdir/items.json"
+[ "$(jq 'map(.id) | unique | length' "$workdir/items.json")" = "$(jq length "$workdir/items.json")" ] || die "Duplicate IDs in selected evaluation items"
+cases=$(jq -c 'map({key: .id, value: .case_sha256}) | from_entries' "$workdir/items.json")
+previous=
+if [ -n "$REFERENCE" ]; then
+	previous=$(match_reference "$cases" "$REFERENCE" 2>&1 | tail -n1) || die "${previous:-reference check failed}"
+	jq -e . <<<"$previous" >/dev/null 2>&1 || die "$previous"
+fi
+
+if sandbox_available; then
+	python_ok $'def stable_unique(items):\n    return list(dict.fromkeys(items))' || die "Bubblewrap sandbox probe failed"
+else
+	die "Python grading requires Linux bubblewrap and /usr/bin/python3"
+fi
+
+# engine batches: the main suite, then the optional 32K needle in its own session
+n_main=$(jq 'map(select(.task != "needle-32k")) | length' "$workdir/items.json")
+if [ "$QUICK" = true ]; then main_ctx=2048; else main_ctx=9216; fi
+run_batch() { # BATCH_INDEX ITEMS_JSON CTX -> $workdir/batch-N.jsonl (header first)
+	local index=$1 items=$2 ctx=$3 file=$workdir/requests-$1.jsonl began
+	jq -c -L "$LIB" 'include "eval"; request' <<<"$(jq -c '.[]' <<<"$items")" >"$file"
+	if [ "$ENGINE" = llamacpp ]; then
+		# shellcheck source=lib/eval-llama.sh
+		. "$LIB/eval-llama.sh"
+		MODEL=$MODEL NGRAM=$NGRAM THREADS=$THREADS LLAMA_CPU_MOE=$LLAMA_CPU_MOE LLAMA_SERVER=$LLAMA_SERVER run_llama_batch "$file" "$ctx" >"$workdir/batch-$index.jsonl"
+	else
+		local -a command=("$BINARY" infer-batch "$MODEL" --ctx "$ctx" --device vk --profile performance --accuracy "$ACCURACY")
+		[ -z "$NGRAM" ] || command+=(--ngram "$NGRAM")
+		[ -z "$THREADS" ] || command+=(--threads "$THREADS")
+		began=$(date +%s.%N)
+		(cd "$ROOT" && "${command[@]}" --file "$file") >"$workdir/batch-raw-$index.jsonl"
+		jq -c --argjson wall "$(awk -v a="$began" -v b="$(date +%s.%N)" 'BEGIN { printf "%.6f", b - a }')" 'if input_line_number == 1 then . + {wall_seconds: $wall} else . end' "$workdir/batch-raw-$index.jsonl" >"$workdir/batch-$index.jsonl"
+	fi
+}
+
+batches='[]'
+results=$workdir/results.jsonl
+: >"$results"
+declare -a batch_items=("$(jq -c '[.[] | select(.task != "needle-32k")]' "$workdir/items.json")")
+if [ "$NEEDLE" = true ]; then
+	batch_items+=("$(jq -c '[.[] | select(.task == "needle-32k")]' "$workdir/items.json")")
+fi
+for index in "${!batch_items[@]}"; do
+	items=${batch_items[$index]}
+	if [ "$index" -eq 0 ]; then ctx=$main_ctx; else ctx=36864; fi
+	run_batch "$index" "$items" "$ctx"
+	header=$(head -n1 "$workdir/batch-$index.jsonl")
+	tail -n +2 "$workdir/batch-$index.jsonl" >"$workdir/responses-$index.jsonl"
+	[ "$(jq -c '.id' "$workdir/responses-$index.jsonl" | paste -sd, -)" = "$(jq -c '.[] | .id' <<<"$items" | paste -sd, -)" ] || die "Engine returned a different item list"
+	batches=$(jq -c --argjson h "$header" '. + [$h]' <<<"$batches")
+	i=0
+	while IFS= read -r response; do
+		item=$(jq -c ".[$i]" <<<"$items")
+		i=$((i + 1))
+		if [[ $(jq -r .task <<<"$item") == needle-* ]]; then
+			jq -en --argjson item "$item" --argjson r "$response" '
+				($item.task | ltrimstr("needle-") | rtrimstr("k") | tonumber * 1024) as $target
+				| if $target * 0.98 <= $r.prompt_tokens and $r.prompt_tokens <= $target * 1.02 then true
+				  else error("\($item.id) prompt tokenized to \($r.prompt_tokens) tokens, expected about \($target)") end' >/dev/null ||
+				die "needle prompt has the wrong size"
+		fi
+		graded=$(grade_item "$item" "$response") || die "Invalid scores for $(jq -r .id <<<"$item")"
+		jq -c --argjson item "$item" --argjson g "$graded" '. + {task: $item.task, prediction: $g.prediction, correct: $g.correct, case_sha256: $item.case_sha256}' <<<"$response" >>"$results"
+	done <"$workdir/responses-$index.jsonl"
+done
+: "$n_main"
+
+ended=$(date +%s.%N)
+wall=$(awk -v a="$started" -v b="$ended" 'BEGIN { printf "%.6f", b - a }')
+mkdir -p "$(dirname "$OUTPUT")"
+report=$workdir/report.json
+jq -n -L "$LIB" --slurpfile items "$results" --argjson batches "$batches" --argjson wall "$wall" \
+	--arg engine "$ENGINE" --arg model "$MODEL" --arg ngram "$NGRAM" --arg accuracy "$ACCURACY" \
+	--argjson quick "$QUICK" --argjson needle "$NEEDLE" --argjson suite "$SUITE_VERSION" \
+	--argjson previous "${previous:-null}" \
+	--arg enem_rev "$ENEM_REVISION" --arg poscomp_rev "$POSCOMP_REVISION" '
+	include "eval";
+	{suite_version: $suite, engine: $engine, source_revisions: {enem: $enem_rev, poscomp: $poscomp_rev},
+	 model: $model, ngram: (if $ngram == "" then null else $ngram end), accuracy: $accuracy,
+	 quick: $quick, needle_32k: $needle, batches: $batches, items: $items}
+	| .summary = (.items | summarize)
+	| if $previous != null then
+	    .paired_diff = (paired_diff(.items; $previous)
+	      + {exams: paired_diff(.items | map(select(.task == "enem" or .task == "poscomp")); $previous)})
+	  else . end
+	| .wall_seconds = $wall' >"$report"
+mv "$report" "$OUTPUT"
+
+jq -r '.summary | to_entries[] | [.key, .value.correct, .value.items, (.value.accuracy * 100), .value.seconds] | @tsv' "$OUTPUT" |
+	awk -F'\t' '{ printf "%-12s %3d/%-3d  %5.1f%%  %7.2fs\n", $1, $2, $3, $4, $5 }'
+printf 'Wall time %.1fs · %s\n' "$wall" "$OUTPUT"
+if jq -e 'has("paired_diff")' "$OUTPUT" >/dev/null; then
+	jq -r '.paired_diff | [.delta * 100, (.right_to_wrong | length), (.wrong_to_right | length), .mcnemar_p] | @tsv' "$OUTPUT" |
+		awk -F'\t' '{ printf "Paired %+.1f%% · %d right→wrong · %d wrong→right · exact p=%.3g · item IDs in JSON\n", $1, $2, $3, $4 }'
+fi

@@ -7,13 +7,14 @@
 
 ## Strict gates
 
-Run these before submitting Odin changes:
+Tasks are executable scripts in `scripts/` (mise file tasks); `mise tasks` lists them and `mise run <task> --help` shows their flags.
 
-- `mise run check`
-- `mise run test`
-- `mise run test-asan`
+- Any code change: `mise run check` and `mise run test`.
+- Pointer, allocator, container or foreign-memory code: also `mise run test --asan`.
+- Kernels, the engine or model code: also `mise run test --models` (runs the integration tests that load real LFM3 and Qwen4 models on the GPU; needs `TERNSHIFT_MODEL_DIR`).
+- Documentation-only changes need no gates.
 
-Build and shader tasks are available as `mise run build-debug`, `mise run build-release`, and `mise run shaders`.
+Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run shaders` (`build` runs it first).
 
 ## Package map
 
@@ -62,7 +63,7 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 
 - Add focused `@(test)` procedures for observable behavior and regressions.
 - Keep tests deterministic and run them with `ODIN_TEST_THREADS=1`.
-- Use `mise run test-asan` when changing pointer, allocator, container, or foreign-memory code.
+- Model-loading tests are skipped unless `mise run test --models` is used, so every test still lives in the tree and runs in one of the three modes.
 
 ## Resource profiles and benchmarks
 
@@ -78,7 +79,7 @@ Build and shader tasks are available as `mise run build-debug`, `mise run build-
 
 ## Shared hardware lock (agents)
 
-CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` test suites) need the orchestrator's lock. One holder at a time. Unit tests, `mise run check` and builds do not need it.
+CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` test suites) need the orchestrator's lock. One holder at a time. Unit tests (`mise run test`), `mise run check` and builds do not need it; `mise run test --models` and `mise run eval` do.
 
 - Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
 - After: ask `FREE <task>` with the result in one line.

@@ -121,7 +121,7 @@ export TERNSHIFT_TEST_QWEN4_SPEC_MODEL="$dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001
 export TERNSHIFT_TEST_QWEN4_SPEC_NGRAM="$dir/Qwen4-35B-A3B-ngram-Q8_0.gguf"
 export TERNSHIFT_NO_DISK_CACHE=1
 mise run shaders
-mise run build-release
+mise run build --release
 build/ternshift run "$TERNSHIFT_TEST_QWEN4_SPEC_MODEL" --ngram "$TERNSHIFT_TEST_QWEN4_SPEC_NGRAM" \
   --device vk --profile performance --ctx 64 --temp 0 --max-tokens 24 \
   --prompt 'Count from one to twenty in English: one, two,' --mtp

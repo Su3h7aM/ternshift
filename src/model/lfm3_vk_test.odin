@@ -54,7 +54,7 @@ LFM3_VK_POLARIS_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
 // LFM3_VK_LOGITS_ROOT holds the llama.cpp logits fixtures. It is resolved once at
 // test startup from TERNSHIFT_BASELINES or the XDG cache directory; when the
 // directory is absent the logits tests print an explicit skip instead of passing
-// silently. tools/gen_baselines.sh rebuilds it.
+// silently. scripts/baselines rebuilds it.
 LFM3_VK_LOGITS_ROOT: string
 
 // LFM3_VK_PPL_CORPUS is the committed reference text the perplexity baselines

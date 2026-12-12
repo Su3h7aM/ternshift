@@ -12,7 +12,7 @@ git and live in the cache directory instead.
 | `logits_summary.txt` | one block per saved-logits fixture: vocab, argmax, top-5, prompt ids |
 | `prompts/` | the canonical `c1`, `c2` and `p1`..`p5` prompts, no trailing newline |
 
-`tools/gen_baselines.sh` regenerates all of it, including the saved logits in
+`scripts/baselines` regenerates all of it, including the saved logits in
 `${TERNSHIFT_BASELINES:-$XDG_CACHE_HOME/ternshift/baselines}`. The prompts and the
 corpus are inputs; `tokens.txt` and `logits_summary.txt` are outputs, so copy the
 regenerated copies back here when their numbers change.
