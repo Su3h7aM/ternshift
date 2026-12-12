@@ -641,3 +641,126 @@ qwen4_gemm_iq_indexed_matches_gathered :: proc(t: ^testing.T) {
 		testing.expectf(t, grouped_mismatches == 0, "%s: %d grouped values differ from the indexed GEMM", entry.format, grouped_mismatches)
 	}
 }
+
+@(test)
+qwen4_gemm_grouped_iq3_xxs_wrapped_slots :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("SKIPPED: qwen4_gemm_grouped_iq3_xxs_wrapped_slots: vk_init failed: %v", err)
+		return
+	}
+	defer vk_destroy(&ctx)
+	grouped, ok := qwen4_pipeline_create(t, &ctx, "gemm_grouped_iq3_xxs.spv", 5, u32(size_of(Gemm_Params)))
+	if !ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &grouped)
+
+	ROWS :: 128
+	COLS :: quant.QK_K
+	GUARD :: 2
+	SENTINEL :: -12345.0
+	counts := [?]int{65, 64, 63, 6}
+	slots := [?]int{7, 0, 1, 2}
+	total := 0
+	for count in counts {
+		total += count
+	}
+	blocks := make([]quant.Block_IQ3_XXS, 8*ROWS)
+	defer delete(blocks)
+	for &block, index in blocks {
+		block.d = quant.f32_to_f16(f32(1+index/ROWS)/128)
+		for &value, byte in block.qs {
+			value = u8((index*31 + byte*37 + 17) & 255)
+		}
+	}
+	source := make([]f32, total*COLS)
+	defer delete(source)
+	for &value, index in source {
+		value = f32((index*17 + index/41)%7 - 3)/16
+	}
+	ids := make([]u32, total)
+	defer delete(ids)
+	for &id, index in ids {
+		id = u32((index*73 + 17)%total)
+	}
+	tiles: [dynamic][8]u32
+	defer delete(tiles)
+	start := 0
+	for count, bucket in counts {
+		end := start+count
+		for token := start; token < end; token += 64 {
+			append(&tiles, [8]u32{
+				u32(slots[bucket]*ROWS*size_of(quant.Block_IQ3_XXS)), 0, u32(token), u32(end),
+				GUARD, u32(total-end)-u32(start), 0, 0,
+			})
+		}
+		start = end
+	}
+	initial := make([]f32, (total+2*GUARD)*ROWS)
+	defer delete(initial)
+	for &value in initial {
+		value = SENTINEL
+	}
+	weights, weights_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(blocks), GEMV_WEIGHT_TAIL_BYTES)
+	if !weights_ok { return }
+	defer destroy_buffer(&ctx, &weights)
+	input, input_ok := qwen4_upload_f32(t, &ctx, source)
+	if !input_ok { return }
+	defer destroy_buffer(&ctx, &input)
+	output, output_ok := qwen4_upload_f32(t, &ctx, initial)
+	if !output_ok { return }
+	defer destroy_buffer(&ctx, &output)
+	table, table_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(tiles[:]))
+	if !table_ok { return }
+	defer destroy_buffer(&ctx, &table)
+	routes, routes_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(ids))
+	if !routes_ok { return }
+	defer destroy_buffer(&ctx, &routes)
+
+	command, err := cmd_begin(&ctx)
+	if !testing.expect(t, err == .None) {
+		return
+	}
+	cmd_bind_pipeline(&command, &grouped.pipeline)
+	buffers := []^Buffer{&weights, &input, &output, &table, &routes}
+	if !testing.expect(t, cmd_bind_buffers(&command, grouped.set, buffers) == .None) {
+		cmd_cancel(&command)
+		return
+	}
+	params := Gemm_Params{rows = ROWS, cols = COLS, tokens = 0}
+	cmd_push_constants(&command, &grouped.pipeline, &params, u32(size_of(params)))
+	cmd_dispatch(&command, u32(2*len(tiles)))
+	if !testing.expect(t, cmd_end_and_submit(&command) == .None) {
+		return
+	}
+	got, got_ok := qwen4_download_f32(t, &ctx, &output, len(initial))
+	defer delete(got)
+	if !got_ok {
+		return
+	}
+	for index in 0 ..< GUARD*ROWS {
+		if !testing.expect(t, got[index] == SENTINEL && got[len(got)-1-index] == SENTINEL, "grouped GEMM changed a guard row") {
+			return
+		}
+	}
+	start = 0
+	for count, bucket in counts {
+		slot := slots[bucket]
+		for row in 0 ..< ROWS {
+			decoded := quant.dequantize_iq3_xxs(blocks[slot*ROWS+row])
+			for local in 0 ..< count {
+				route := int(ids[total-start-count+local])
+				want: f32
+				for weight, col in decoded {
+					want += weight*source[route*COLS+col]
+				}
+				actual := got[(GUARD+start+local)*ROWS+row]
+				if !testing.expectf(t, actual == want, "slot=%d token=%d route=%d row=%d got=%g want=%g", slot, local, route, row, actual, want) {
+					return
+				}
+			}
+		}
+		start += count
+	}
+}
