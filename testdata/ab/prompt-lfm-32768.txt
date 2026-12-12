@@ -1,0 +1,1083 @@
+
+===== FILE: AGENTS.md =====
+# Odin project standards
+
+- Keep Odin code idiomatic, formatted with tabs, and free of unnecessary semicolons.
+- Keep package files together by directory; document multi-file packages in `doc.odin`.
+- Prefer explicit types, ownership, and error handling. Keep bounds checks enabled outside measured release builds.
+- Keep imports and package dependencies small and acyclic.
+
+## Strict gates
+
+Tasks are executable scripts in `scripts/` (mise file tasks); `mise tasks` lists them and `mise run <task> --help` shows their flags.
+
+- Any code change: `mise run check` and `mise run test`.
+- Pointer, allocator, container or foreign-memory code: also `mise run test --asan`.
+- Kernels, the engine or model code: also `mise run test --models` (runs the integration tests that load real LFM3 and Qwen4 models on the GPU; needs `TERNSHIFT_MODEL_DIR`).
+- Documentation-only changes need no gates.
+
+Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run shaders` (`build` runs it first).
+
+## Package map
+
+- `src/gguf`: GGUF model file parsing
+- `src/quant`: quantized tensor formats and operations
+- `src/tokenizer`: text tokenization
+- `src/tensor`: tensor storage and operations
+- `src/cpu`: CPU execution backends
+- `src/vk`: Vulkan integration
+- `src/model`: model loading and execution
+- `src/modeldir`: model file lookup for integration tests (`TERNSHIFT_MODEL_DIR`)
+
+## Future portability direction
+
+- Review architecture and kernel changes toward one distribution per host OS and architecture, with runtime selection among compatible implemented kernels.
+- Determine CPU legality from the CPU and OS-enabled ISA state, and Vulkan legality from enabled features, subgroups, and device limits. Do not select kernels by hardware name or vendor ID.
+- Keep legality separate from measured performance: first filter to legal kernels, then choose among them using measurements for the workload and device.
+- Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
+- Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
+
+## Repository content
+
+- The repository is public. Everything in it, code, tests, scripts and docs, must work and make sense for someone who clones it on another machine.
+- Never reference paths or files that exist only on one machine: home directories, `~/.cache`, `/tmp` outputs, local model folders, other local checkouts or agent worktrees and handoff notes. Code finds models and data through CLI options, environment variables or XDG directories, and tests skip with a clear message when a model is not configured.
+- If a file is needed to understand or reproduce something, commit it to the repository, but only when it is important to the project. Otherwise put the relevant fact in the text (a number, a commit id, an upstream URL) instead of pointing at the file.
+
+## Pre-release freedom
+
+- The engine has no release and no users yet. Backward compatibility is not a constraint: rewrite or refactor internals, file names, kernel structure, CLI details and APIs whenever it makes the engine faster, more efficient or simpler to maintain. The rules in the other sections still apply.
+
+## Model weights as stored
+
+- Run every model as it is on disk. The GGUF's quantization was chosen per tensor for quality; the engine does not second-guess it.
+- Never change a weight's precision or format implicitly: no requantizing, downcasting (F32 to BF16/F16) or converting to another quant type at load, upload or run time unless the user asked for it with a CLI option. Changing the byte layout is allowed only when every value decodes to exactly the same number, as with padding, reordering or interleaving blocks.
+- Precision options are opt-in CLI flags that are off by default, documented in `--help` and named after what they change. Examples are a KV cache type, as in llama.cpp `--cache-type-k/-v`, and a tensor override. Environment variables may exist for experiments, but they are not a user-facing precision option.
+- Performance work optimizes the engine for the formats the model ships with: kernels, shaders, scheduling and memory movement. A speedup that depends on changing the weights does not count as a performance result.
+
+## Shared kernels
+
+- Keep as few kernels as possible. Build them from generic Bento parts that take the quant format, width and shape as parameters, so that one optimization serves every model family and format that uses that part.
+- When LFM3 and Qwen4 (or two formats) compute the same thing in separate shaders, extract the common part into `shaders/lib` and have both use it. Prefer extending a shared kernel over adding a model-specific one.
+- `shaders/` holds only Bento sources (`kernels/`, `lib/`). The build, including the variant list per kernel family, lives in `scripts/shaders` and `scripts/lib/shaders/`.
+- A model-specific or format-specific variant is allowed only when a measurement shows the shared version cannot reach the same speed. Record that measurement in the commit.
+- Every quant format the engine supports stays supported, so a GGUF from Hugging Face or one the user quantized runs even when it is not the fastest path. Consolidation and optimization must not drop a format, and a format with no optimized path falls back to a slower generic one. The current test and benchmark models (LFM3-1.7B-BR Q4_K_S and Qwen4-35B-A3B GSQ-RCO IQ3_XXS) only keep test rounds short; they do not limit support.
+
+## Testing requirements
+
+- Add focused `@(test)` procedures for observable behavior and regressions.
+- Keep tests deterministic and run them with `ODIN_TEST_THREADS=1`.
+- Model-loading tests are skipped unless `mise run test --models` is used, so every test still lives in the tree and runs in one of the three modes.
+
+## Resource profiles and benchmarks
+
+- The engine has two runtime profiles: `Balanced` (default) and `Performance` (CLI `--profile balanced|performance`).
+- `Balanced` is not a set of hard caps. It uses as much of the hardware as it can, but must never saturate the machine or freeze the desktop; coexistence with other apps is left to the OS (low scheduling and I/O priority, short GPU submissions, VRAM/RAM sized from what is free with a small margin).
+- `Performance` takes the whole machine.
+- Quality and speed are a trade-off, not exact gates: no bitwise parity is required. Judge quality by PPL, KLD and top-1 agreement against the speed gained.
+- Regressions follow the same trade-off. A slowdown in any metric (prefill, decode, MTP, Balanced, VRAM, latency) is acceptable only when it buys a much larger gain elsewhere. Every change reports before/after for the metrics it can affect, measured on matched conditions (same residency, heat, page cache, profile, uninstrumented), and names any regression with its justification.
+- Heat skews back-to-back runs: a GPU that warms up throttles, so the last run of a series reads slow. Before each timed run, let the GPU cool to a fixed starting temperature (read its hwmon sensor), record the start and end temperature with the result, and alternate the order of the builds being compared. When a pair differs by more than the expected noise, cool down and rerun it before calling it a regression or a gain.
+- Label every decode number with its decoding mode: plain, `--mtp N` or `--draft N`, with the draft acceptance rate when drafting is on. Compare plain with plain and each speculative mode with the same mode.
+- Log GPU metrics during every timed run, for example with `radeontop -d <log> -i 1` on AMD (busy %, VRAM, memory and shader clocks). Report mean busy %, the lowest and mean clocks and peak VRAM with the result. A clock drop below the profile's set clock marks throttling; rerun that run after cooling.
+- Kernel and engine performance changes land with a `mise run ab --quick` report against the current main pasted in the commit message. Any REGRESSION flag in it needs a fix or an explicit justification under the trade-off rule above.
+- Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
+
+## Shared hardware lock (agents)
+
+CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` test suites) need the orchestrator's lock. One holder at a time. Unit tests (`mise run test`), `mise run check` and builds do not need it; `mise run test --models` and `mise run eval` do.
+
+- Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
+- After: ask `FREE <task>` with the result in one line.
+- Keep every message to the orchestrator short, caveman style.
+- While iterating, run only the focused tests for the code you changed (`-test-name:` filter). Run the full gates once, right before committing; never run two full gate runs at the same time.
+
+## Branches and landing (agents)
+
+- Only the orchestrator moves shared bookmarks/branches (`main`, `dev`). Subagents never move, reset or delete them.
+- Subagents commit on their own bookmark (`su3h7am/<task>`), rebased onto the current `main`, and report the commit id. The orchestrator lands it by fast-forward.
+- `main` only moves forward: the new commit must contain the previous `main` (`git merge-base --is-ancestor <old-main> <new>`).
+
+===== FILE: README.md =====
+# Ternshift
+
+**Adaptive inference. Hardware-aware by design.**
+
+Ternshift is a local LLM inference engine written in Odin. It runs GGUF models on native CPU kernels and Vulkan compute, with a software-managed memory hierarchy (VRAM, system RAM, disk) so models larger than VRAM still run on consumer hardware without taking over the machine.
+
+> Run the model. Keep your machine yours.
+
+Status: pre-release. The engine runs two model families, LFM3 and Qwen4 (35B-A3B, mixture of experts). Interfaces, flags and file names can still change.
+
+## What it does
+
+- **Hybrid execution.** Dense layers and resident experts run on the GPU, the rest on the CPU, with expert slabs promoted and evicted by access pattern over an asynchronous transfer ring.
+- **Weights run as stored.** The engine never requantizes, downcasts or converts a weight at load or run time. Precision changes are opt-in CLI flags (for example `--accuracy fast` for Q8_0 router tables).
+- **Two resource profiles.** `balanced` (default) uses as much of the machine as it can without freezing the desktop: low scheduling and I/O priority, short GPU submissions, memory sized from what is free. `performance` takes the whole machine.
+- **Speculative decoding.** Prompt-lookup drafting (`--draft N`) for LFM3 and the model's own multi-token-prediction head (`--mtp N`) for Qwen4; every drafted token is verified by the target model.
+- **Observability.** `--metrics`, `--metrics-json` and `--profile-vk` report prefill and decode speed, submission timing, residency and GPU time per shader.
+
+## Requirements
+
+- Linux on x86-64 (the CPU kernels use AVX2/FMA when available).
+- A Vulkan 1.2+ compute-capable GPU and driver (RADV, tested on an RX 580 / Polaris; other devices are selected by enabled features and limits, never by name). `ternshift devices` lists what the engine sees.
+- [mise](https://mise.jdx.dev), the Odin compiler (nightly), `clang`, and SPIRV-Tools (`spirv-val`, `spirv-opt`, `spirv-as`, `spirv-dis`). `mise run eval` also needs `jq`, `curl` and Bubblewrap.
+
+## Build
+
+```sh
+mise run shaders           # compile and validate the Bento compute shaders into build/shaders (build runs it first)
+mise run build --release   # optimized binary: build/ternshift (-o:speed -microarch:native)
+mise run build             # debug binary with bounds checks: build/ternshift-debug
+```
+
+## Run
+
+```sh
+build/ternshift devices
+build/ternshift inspect model.gguf
+build/ternshift run model.gguf --prompt "Explain stable sorting." --max-tokens 256
+build/ternshift run model.gguf --chat --device vk --profile performance --ctx 4096
+build/ternshift bench model.gguf --pp 512 --tg 128
+build/ternshift perplexity model.gguf --file testdata/baselines/ppl_corpus.txt
+```
+
+Useful `run` options: `--device auto|vk|cpu`, `--profile balanced|performance`, `--ctx N`, `--threads N`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--draft N` (LFM3, 1 to 4), `--mtp N` (Qwen4), `--metrics`. `ternshift --help` lists every command and option.
+
+Qwen4 models ship a trunk GGUF plus a separate ngram table. Pass the first shard of a split model and the sibling shards open with it, or pass the second file explicitly:
+
+```sh
+build/ternshift inspect ./trunk-00001-of-00002.gguf --ngram ./tables/ngram.gguf
+```
+
+## Models and formats
+
+- **Families:** LFM3 (CPU or whole-model Vulkan executor) and Qwen4-35B-A3B (hybrid CPU + Vulkan MoE executor). Architecture-specific notes: [LFM3](docs/lfm3_spec.md), [Qwen4](docs/qwen4_spec.md), [Qwen4 MTP](docs/qwen4_mtp_spec.md).
+- **Quantization:** Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32 and the IQ family (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) run on CPU and GPU. Block layouts are in [docs/quant_spec.md](docs/quant_spec.md). A format without a tuned kernel falls back to a slower generic path; no supported format is dropped.
+- **Where to get models:** any GGUF of a supported family from Hugging Face, or one you quantized yourself.
+
+## Testing
+
+```sh
+mise run check            # strict type check and style gates for every package
+mise run test             # fast unit tests; no model files needed
+mise run test --asan      # the same under AddressSanitizer (pointer and allocator changes)
+mise run test --models    # also the integration tests that load real models on the GPU
+mise run eval model.gguf  # fixed task evaluation (see docs/task-evals.md)
+```
+
+`mise run test` needs no model file: the integration tests that read a real GGUF print a one-line `SKIPPED:` message and pass. `mise run test --models` runs them, built with `-o:speed -microarch:native` because debug inference is far too slow, and needs `TERNSHIFT_MODEL_DIR`. Layout:
+
+```text
+$TERNSHIFT_MODEL_DIR/
+  LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf
+  Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+  Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
+```
+
+Run with `TERNSHIFT_MODEL_DIR=/path/to/models mise run test --models`. The lookup lives in `src/modeldir`. Quality tests compare against llama.cpp reference fixtures: small ones are committed in `testdata/baselines`, large ones are generated by `scripts/baselines` into `TERNSHIFT_BASELINES` or the XDG cache.
+
+## Environment
+
+| Variable | Use |
+|---|---|
+| `TERNSHIFT_MODEL_DIR` | root of local GGUF files for integration tests and benchmark drivers |
+| `TERNSHIFT_BASELINES` | directory of generated quality fixtures (default `$XDG_CACHE_HOME/ternshift/baselines`) |
+| `TERNSHIFT_NO_DISK_CACHE=1` | do not read or write the on-disk caches (Vulkan pipeline cache, saved residency profile; default location `$XDG_CACHE_HOME/ternshift`) |
+| `ODIN_TEST_THREADS` | test threads; use 1 for deterministic runs |
+
+## Benchmarks and documentation
+
+Benchmark protocol: matched conditions, Performance profile when comparing engines, GPU cooled to a fixed start temperature, decode numbers labeled with the decoding mode (see [AGENTS.md](AGENTS.md)). Metrics collection: [docs/performance-metrics.md](docs/performance-metrics.md); task evaluations: [docs/task-evals.md](docs/task-evals.md); reference fixtures: [docs/baseline_metrics.md](docs/baseline_metrics.md).
+
+Design references: [shaders and kernel layout](docs/shaders.md), [Bento capability matrix](docs/bento/capability-matrix.md), [Vulkan notes](docs/odin_vulkan_notes.md), [decode buffer ownership](docs/qwen4-decode-buffer-audit.md). Contributor rules (Odin style, gates, weights as stored, shared kernels) are in [AGENTS.md](AGENTS.md).
+
+## Architecture in brief
+
+| Tier | Storage | Role |
+|---|---|---|
+| L1 | GPU VRAM | hot, performance-critical tensors and resident experts |
+| L2 | system RAM | CPU-resident weights, GPU staging, evicted expert slabs |
+| L3 | SSD / NVMe | disk-backed weights loaded on demand |
+
+A residency manager promotes and demotes data by access frequency, transfer cost and the current memory budget. For mixture-of-experts models only a few experts are active per token, so hot experts stay in VRAM while the CPU executes cold ones, and promotion never changes which experts the router selects. Compute shaders are written in Bento and compiled to SPIR-V variants per Vulkan version and subgroup capability; kernels are shared across models and formats.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `third_party/shokado` keeps its upstream MIT license.
+
+===== FILE: docs/baseline_metrics.md =====
+# Reference baselines
+
+These are llama.cpp reference measurements from 2026-12-07/08, not ternshift performance results. Host: Ryzen 7 5700X (8C/16T), 31 GiB RAM, RX 580 Polaris 10 with 8192 MiB VRAM. Vulkan desktop idle use was about 997–1056 MiB. Benchmark runs used llama.cpp build 13023 (`78c06833d`), `-p 512 -n 128 -r 3`, CPU `-t 8`, and a 0.2 s VRAM sampler. Values are mean ± run standard deviation.
+
+## Throughput targets
+
+| Model / mode | Prompt processing, tok/s | Generation, tok/s | Peak RSS | Peak VRAM |
+|---|---:|---:|---:|---:|
+| LFM3 Q4_K_S CPU, `-ngl 0 -t 8` | 305.10 ± 1.24 | 34.73 ± 0.68 | 1142 MiB | 1459 MiB |
+| LFM3 Q4_K_S Vulkan, `-ngl 99` | 1046.63 ± 16.73 | 135.47 ± 0.24 | 1135 MiB | 2281 MiB (Δ1284 MiB) |
+| LFM3 Polaris-4K CPU | 281.29 ± 20.60 | 34.28 ± 0.92 | 1157 MiB | 1475 MiB |
+| LFM3 Polaris-4K Vulkan | 1039.10 ± 10.12 | 135.23 ± 0.11 | 1147 MiB | 2293 MiB (Δ1296 MiB) |
+| Qwen4 CPU, `-ngl 0 -t 8` | 141.62 ± 2.50 (pp512) | 9.75 ± 0.05 | 21954 MiB | 1938 MiB |
+| Qwen4 hybrid, `-ngl 99 -ncmoe 36` | 169.24 ± 2.79 (pp512); 69.02 ± 1.52 (pp128) | 20.69 ± 0.05 (tg128); 20.49 ± 0.18 (tg32) | 21753 MiB | 5794 MiB (Δ4797 MiB) |
+
+Qwen4 CPU pp128 is substantially slower than pp512: 24.74 ± 0.19 tok/s in the combined run, 55.88 ± 3.52 standalone. Always record prompt size. Qwen4's 31.82 GiB model is mmap-backed and partly disk-fed on this 22 GiB-available host; RSS approached 22 GiB without swap growth. Its max-fit probe at `-ncmoe 33` reached 6836 MiB VRAM and leaves little desktop headroom; `-ncmoe 36` is the measured hybrid target.
+
+TTFT reference for `/completion`, `n_predict=32`, prompt about 500 tokens, `-fa off`: LFM3 Q4_K_S CPU 1782 ms / 34.8 tok/s; Vulkan 517 ms / 111.0 tok/s; Qwen4 CPU 6916 ms / 9.8 tok/s; Qwen4 hybrid 3599 ms / 19.2 tok/s. TTFT and llama-bench generation use different run protocols and should not be compared as one measurement.
+
+## Perplexity targets
+
+| Model / mode | PPL | Wall | Peak RSS |
+|---|---:|---:|---:|
+| LFM3 Q4_K_S CPU | **8.8788 ± 0.76593** | 7.1 s | 1268 MiB |
+| LFM3 Polaris-4K CPU | **8.9271 ± 0.77208** | 7.0 s | 1280 MiB |
+| Qwen4 hybrid `-ngl 99 -ncmoe 36` | **3.7869 ± 0.27851** | 31.7 s | 21759 MiB |
+
+Reference corpus: 1728 words / 10,344 bytes; 2195 LFM3 tokens or 2142 Qwen4 tokens. Evaluation used context 512, three chunks, batch and ubatch 512, eight CPU threads, `-fa off`.
+
+## Tokenizer fixtures
+
+Both LFM3 variants use the same 128000-token `gpt2/lfm2` tokenizer and produce identical IDs. Qwen4 uses 248320-token `gpt2/qwen4`; all three observed models disable BOS insertion.
+
+| Prompt | LFM3 Q4_K_S / Polaris-4K | Qwen4 |
+|---|---|---|
+| p1, Portuguese question | 15 tokens | 13 tokens |
+| p2, Python Fibonacci | 24 (last ID 514, `)\n`) | 26 |
+| p3, fox and rocket | 13 | 16 |
+| p4, leading spaces, tabs and blank lines | 8 | 7 |
+| p5, parsed special-token text | 10 | 16 |
+| p5 with special parsing disabled | 33 | 36 |
+
+Selected exact IDs: LFM3 p1 `[38513,519,20,12511,9,11448,1304,107100,14915,13086,854,41267,1760,1434,22]`; p2 `[3162,8474,7946,4673,360,1288,316,787,316,927,229,26,3080,8474,7946,21,25,17,1510,8474,7946,21,26,514]`. Qwen4 p1 `[41304,1886,11,27429,0,17467,2295,235635,19820,945,68825,209510,13]`; p2 `[727,15336,1393,1590,198,262,460,307,413,307,361,220,17,745,15336,1393,12,16,8,478,15336,1393,12,17,8,198]`. Full arrays and special-token IDs are retained in `testdata/baselines/tokens.txt`.
+
+Special IDs used by fixtures: LFM3 BOS 124894 `<|startoftext|>`, EOS 124900 `<|im_end|>`, pad 124893 `<|pad|>`, `<|im_start|>` 124899, `<think>` 124901. Qwen4 EOS 248046 `<|im_end|>`, pad 248044 `<|endoftext|>`, `<|im_start|>` 248045, `<think>` 248068; tokenizer has no BOS ID.
+
+## Logits fixtures and verification rules
+
+Saved logits were generated with `llama-debug --save-logits` and `-fa off`. `logits_summary.txt` reports these first-token references:
+
+| Fixture | Prompt tokens | Last prompt ID | Argmax | Top-1 minus top-2 |
+|---|---:|---:|---:|---:|
+| LFM3 Q4_K_S c1 | 15 | 22 | 480 | 0.0110 (unstable near-tie) |
+| LFM3 Q4_K_S c2 | 24 | 17 | 1510 | 3.4177 |
+| LFM3 Polaris-4K c1 | 15 | 22 | 124900 (EOS) | 0.7099 |
+| LFM3 Polaris-4K c2 | 24 | 17 | 1510 | 2.9514 |
+| Qwen4 hybrid c1 | 13 | 13 | 271 | 2.0795 |
+| Qwen4 hybrid c2 | 25 | 8 | 271 | 1.3975 |
+
+Apply these three verification rules:
+
+1. **Pin flash attention.** Set `-fa off` or `-fa on` explicitly in every reference command. Tool defaults differ: on Polaris c2, completion with `-fa on` and server with `-fa off` produced different continuations.
+2. **Control the final newline.** `llama-completion -f` and `llama-debug -f` strip a trailing newline; server completion and `llama-tokenize` preserve it. The byte changes prompt tokenization and subsequent logits. Canonical c1/c2 files have no trailing newline.
+3. **Compare logits, not long greedy strings.** Use the saved `logits/*.bin` files and KL divergence (`llama-perplexity --kl-divergence --kl-divergence-base ...`) for regression checks. Do not use print-only `eval-callback` or unstable 64-token c1 greedy output as the acceptance reference. LFM3 Q4_K_S c1's top two logits differ by only 0.011; c2 has a stable 3.4-logit gap.
+
+Reference artifacts: `testdata/baselines/` (`ppl_corpus.txt`, `tokens.txt`, `logits_summary.txt`, `prompts/`) and `logits/<tag>/*.bin` in the cache directory described below. Perf repeatability was typically ±0.5% for generation; VRAM should be compared as a delta because compositor idle use moves by about 1 GiB.
+
+## Where the fixtures live
+
+Two halves, resolved the same way in every quality test (`src/model/quality_fixtures_test.odin`):
+
+| Half | Location | Regenerated by |
+|---|---|---|
+| Prompts, corpus, token ids, logits summary | `testdata/baselines/`, committed | `scripts/baselines` |
+| Saved logits (`logits/<tag>/*.bin`) and the optional Qwen4 CPU mirror | `${TERNSHIFT_BASELINES:-${XDG_CACHE_HOME:-$HOME/.cache}/ternshift/baselines}`, never committed | `scripts/baselines` |
+
+A relative `TERNSHIFT_BASELINES` is ignored, like `XDG_CACHE_HOME`. With neither variable set and no `HOME`, the root falls back to `/tmp/ternshift/baselines`.
+
+`scripts/baselines [all|lfm3|qwen]` rewrites the cache directory and the derived text fixtures with the exact command lines above (`-fa off`, `-t 8`, `-c 512`, `-n 1` for one saved row, prompts without a trailing newline). The `qwen` half runs the 31.82 GiB model as the measured hybrid (`-ngl 99 -ncmoe 36`), so it needs the GPU and about 22 GiB of RAM and belongs on an idle machine; `lfm3` is CPU-only and takes about a minute. Overrides: `TERNSHIFT_LLAMA_BIN`, `TERNSHIFT_LFM3_MODELS`, `TERNSHIFT_QWEN4_MODEL`, `TERNSHIFT_BASELINE_THREADS`.
+
+Tests that cannot find a fixture print one line, `SKIPPED: <fixture>: fixture missing at <path>; run scripts/baselines`, instead of returning silently. Set `TERNSHIFT_REQUIRE_FIXTURES=1` to turn those skips into failures in a gate that must run the quality tests for real. The LFM3 and Qwen4 parity tests keep their own opt-in gates (`TERNSHIFT_TEST_LFM3_VK_FULL=1`, `TERNSHIFT_TEST_QWEN4_FULL=1`) and still need the model files under `$TERNSHIFT_MODEL_DIR`.
+
+## 2026-12-09 stock voltage, Qwen4 new revision
+
+Partial baseline. At 09:56:52 BRT the RX 580 stopped responding during llama.cpp's LFM3 long-context prefill. The kernel logged compute and graphics ring timeouts and repeated `GPU reset end with ret = -19`. Sysfs stopped reporting an active clock state. The run produced zero timed decode windows. The Qwen4 comparative runs had yet to start.
+
+Ternshift `2c2c4943` ran on the RX 580 with `--device vk --profile performance --threads 8`, Odin `-o:speed -microarch:native -no-bounds-check`, and `TERNSHIFT_NO_DISK_CACHE=1`. llama.cpp build 13024 (`808675694`) used a Release Vulkan build (`-O3`, `GGML_NATIVE=ON`), eight threads, mmap, flash attention off, and all LFM3 layers offloaded. The short comparator harness used llama.cpp's library with the same sequential token IDs, one warmup and three timed repetitions, a cleared context before decode, and greedy argmax. Both requested context 640 for LFM3 short and 16384 for long. llama.cpp rounded 640 to 768 internally.
+
+The Qwen4 input was `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` (22,655,508,576 bytes, modified December 9 at 08:08 BRT) with shard 2 (11,520,258,240 bytes). LFM3 used `LFM3-1.7B-BR-Q4_K_S.gguf` (1,056,038,144 bytes). The Ryzen 7 5700X desktop had KWin Wayland, Waterfox, Zen, T3 Code, and btop running. The launch snapshots showed 89–98% CPU idle and 0–2% GPU busy, except the Qwen4 exact pp512/tg128 run, which started at 58% CPU idle while Colab and Odin processes were active.
+
+Peak RSS is process high-water RSS. Peak VRAM is system-wide AMDGPU VRAM sampled every 200 ms, with the increase from each run's prelaunch reading in parentheses. Sysfs showed automatic power management and a top core state of 1366 MHz at 1150 mV. The most common active core/memory states were 1366/2000 MHz for Qwen4 throughput and ternshift LFM3 long decode, 1366/1000 MHz for Qwen4 PPL, and 1300/2000 MHz for LFM3 short runs.
+
+| Model and engine | Prompt, tok/s | Decode, tok/s | Peak RSS, MiB | Peak VRAM, MiB | Model cache at launch |
+|---|---:|---:|---:|---:|---|
+| Qwen4 ternshift exact | pp128 123.72 ± 18.24 | tg64 21.36 ± 1.41 | 7329 | 7253 (+6052) | 0.07% / 0.00% |
+| Qwen4 ternshift exact | pp512 236.33 ± 23.83 | tg128 18.35 ± 1.18 | 12821 | 7256 (+6019) | 72.64% / 0.01% |
+| Qwen4 ternshift fast | pp128 128.24 ± 11.55 | tg64 21.46 ± 1.72 | 10363 | 7243 (+6016) | 93.38% / 0.00% |
+| Qwen4 ternshift fast | pp512 258.94 ± 10.32 | tg128 19.50 ± 2.18 | 14696 | 7289 (+6060) | 95.39% / 0.14% |
+| LFM3 ternshift cold | pp512 1096.79 ± 31.43 | tg128 134.81 ± 0.51 | 112 | 2314 (+1132) | 0% |
+| LFM3 ternshift warm | pp512 1111.06 ± 5.03 | tg128 136.33 ± 0.27 | 112 | 2328 (+1136) | 100% |
+| LFM3 llama.cpp warm | pp512 940.02 ± 13.35 | tg128 124.83 ± 0.53 | 1139 | 2514 (+1322) | 100% |
+| LFM3 ternshift long | pp9622 924.37 | tg6378 59.60 | 113 | 2708 (+1505) | 100% |
+
+Short-run rates are means ± sample standard deviations. Qwen4 cache percentages are `fincore` residency by shard. These initial Qwen4 rows have different cache residency and should be rerun from the same starting cache state before comparing accuracy modes or engines.
+
+| Qwen4 engine and mode | PPL | Evaluation time, s | Peak RSS, MiB | Peak VRAM, MiB | Model cache at launch |
+|---|---:|---:|---:|---:|---|
+| ternshift exact | 3.7565 ± 0.27564 | 22.37 | 15274 | 7265 (+6029) | 77.73% / 0.00% |
+| ternshift fast | 3.7880 ± 0.27974 | 20.32 | 15421 | 7278 (+6078) | 79.84% / 0.04% |
+
+PPL used `testdata/baselines/ppl_corpus.txt`, context 512, three chunks, and 765 scored tokens out of 2142 corpus tokens.
+
+LFM3's long run started with an identical 9622-token prompt on both engines, verified by comparing every prompt ID. The planned 6378 measured decode steps bring the context to 16000 tokens. The temporary ternshift timing build continued through EOS without changing argmax and logged each decode window. llama.cpp was configured to do the same. Neither harness applied repetition or presence penalties. The earlier 49.4 versus 81.4 tok/s result was over a longer decode interval and remains unconfirmed by this matched run.
+
+| LFM3 decode steps | ternshift, tok/s | llama.cpp, tok/s |
+|---|---:|---:|
+| 0–1000 | 68.00 | — |
+| 1000–2000 | 64.32 | — |
+| 2000–3000 | 61.44 | — |
+| 3000–4000 | 58.78 | — |
+| 4000–5000 | 56.28 | — |
+| 5000–6000 | 53.99 | — |
+| 6000–6378 | 52.60 | — |
+
+Raw logs, commands, prompt, timing harness, and kernel reset messages are saved locally under `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/`.
+
+### Integrated battery on `e860000`
+
+The RX 580 battery stopped at the first real-model correctness gate. The prepared candidate and reference (`0ef1237`) builds passed CPU compilation and shader validation with `-o:speed -microarch:native -no-bounds-check`. GPU execution reached only the candidate correctness checks.
+
+| Correctness check | Result |
+|---|---|
+| Synthetic split prefill, first decode, and QSA, packed F16 KV | 4 tests passed |
+| Synthetic split prefill, first decode, and QSA, FP32 KV | 4 tests passed |
+| Fused shader and long QSA rank parity | 2 tests passed |
+| Real Qwen4 Balanced rollback after accepting the first token | Failed. Maximum absolute logit difference 0.7961955 against a tolerance of 0.00001. Argmax matched for this probe. |
+| Real Qwen4 Balanced prose, speculative versus sequential | Failed. 18 of 32 token IDs differed, starting at zero-based step 13 (750 versus 15530). |
+
+The real-model test started with zero resident bytes in both Qwen4 shard files, 97.9% CPU idle, and 0% median GPU busy over the preflight window. KWin, T3 Code, btop and other desktop processes were running. Peak system-wide GPU allocation reached 6694 MiB. The monitor recorded no zero clocks, fence stop, or kernel fault. It terminated the test after the assertions above.
+
+The integrated A/B throughput, PPL, context sweeps, staging-fence profiles, three-engine comparison, and full GPU test and ASan suites remain pending. The Strata HIP executable built for gfx803, and the converted Qwen4 model passed CPU geometry validation. The conversion rounds 302 dense tensors to BF16. Strata rejected LFM3 at its architecture guard. No llama.cpp or Strata long prefill ran.
+
+Evidence is in `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/battery-e860000-final/`, including `summary.md` and `w17p-real-model-prefill-verify.{out,err}`.
+
+### Rerun on `96eddb6`
+
+RX 580 at stock voltage, Performance profile, eight CPU threads and `-o:speed -microarch:native -no-bounds-check` for Ternshift. The short rows use an identical 512-token prompt, context capacity 768, greedy sampling, and one timed run after a warmup. Both Ternshift Qwen4 runs launched with 20.08 GB of the original shards resident. The LFM3 file was fully resident. Strata used the converted Qwen4 pack, FP16 KV, and 128-token prefill chunks. It counted 511 tokens in prefill and 129 in decode because it processes the last prompt token in its decode window. It accepted zero drafts. Strata's working files differ from Ternshift's GGUF mappings, so their OS page-cache residency is not directly comparable.
+
+| Model and engine | Prefill tok/s | Decode tok/s | Peak VRAM MiB | Peak RSS MiB | Mean GPU W | Whole-run J/token |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 Ternshift `0ef1237` | 160.41 | 23.62 | 7344 | 5767 | 115.07 | 1.72 |
+| Qwen4 Ternshift `96eddb6` | 218.35 | 23.24 | 7343 | 5759 | 120.91 | 1.65 |
+| Qwen4 Strata gfx803 | 124.11 | 24.03 | 8160 | 19444 | 88.45 | 3.11 |
+| LFM3 Ternshift `0ef1237` | 1053.66 | 129.60 | 1798 | 124 | 135.29 | 0.38 |
+| LFM3 Ternshift `96eddb6` | 1055.03 | 129.45 | 1786 | 124 | 135.28 | 0.38 |
+
+At 32,000 prompt tokens and 104 decode forwards with 1,500 matched expert slabs, Qwen4 prefill improved from 111.35 to 185.70 tok/s and decode improved from 15.28 to 17.70 tok/s. System-wide VRAM peaked at 6815 MiB on `0ef1237` and 6699 MiB on `96eddb6`. The separate profiled runs recorded maximum decode fence waits of 4.73 ms and 4.75 ms. Per-shader rows were empty. The 32K final-prefill row differed in top-1 and had KL divergence of 0.5202 nats on this prompt. The first-decode rows followed independently chosen tokens after that divergence, which makes their KL unsuitable for a matched-input comparison.
+
+| Teacher-forced corpus | `0ef1237` PPL | `96eddb6` PPL | Change | KL nats/token | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 exact | 3.7684 | 3.7784 | +0.27% | 0.010578 | 733/765 |
+| Qwen4 fast | 3.8193 | 3.8112 | −0.21% | 0.009315 | 748/765 |
+| LFM3 exact | 8.8767 | 8.8767 | 0.00% | 0 | 765/765 |
+
+The real-model speculative verifier matched all 32 top-1 predictions per code/prose fixture in both profiles. PPL changed by −1.69% for code and +2.02% for prose. The 1K and 8K speed matrices completed. The 33-token ChatML smoke test ran at 17.74 tok/s plain and 15.11 tok/s with MTP. T3 Code, KWin, btop and other desktop processes stayed open. The monitor recorded no hardware stop conditions. The shortened run omitted llama.cpp, the remaining profile benchmarks, and the full GPU test and ASan suites.
+
+The run report is saved at `$XDG_STATE_HOME/ternshift/2026-12-09-stock-voltage/battery-96eddb6/summary.md`, alongside the commands, cache residency, clock samples, and per-case logs.
+
+## Ternshift agent-context baseline, 2026-12-10
+
+## Bento LFM3 checkpoint, 2026-12-11
+
+Ternshift `c562df41` on the RX 580 used the archived LFM3-1.7B-BR Q4_K_S agent prompts, a warm model page cache and pipeline cache, Performance, greedy sampling, and `-o:speed -microarch:native -no-bounds-check`. The two uninstrumented repetitions at each length generated 256 IDs and timed 255 decode tokens. Both repetitions matched every generated ID at each length.
+
+| Rendered prompt | Context capacity | Prefill tok/s | Decode tok/s | TTFT | Prefill submit max/p99 | Decode submit max/p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| 2,124 | 4,096 | 1,090.60 | 128.44 | 1.948 s | 45.68/45.68 ms | 41.76/41.76 ms |
+| 32,805 | 41,828 | 607.65 | 98.03 | 53.988 s | 46.35/44.04 ms | 42.81/42.81 ms |
+
+Submission timing comes from separate instrumented runs. The manual GPU profile specified 1,340 MHz at 1,080 mV, 2,000 MHz memory, and a 160 W cap. Sampled mean core clock and power were 1,310 MHz and 138.13 W at 2K, and 1,316 MHz and 142.77 W at 32K.
+
+### Landing comparison
+
+The RX 580 landing run compared `810d4826` with `c562df41` using the same model, archived prompts, build flags, and warmed caches. Performance throughput is the mean of two uninstrumented runs per revision. Balanced throughput comes from one instrumented run per revision.
+
+| LFM3 workload | Prefill tok/s, main → head | Decode tok/s, main → head | TTFT, main → head |
+|---|---:|---:|---:|
+| Performance 2K | 1,036.23 → 1,109.02 | 112.87 → 128.48 | 2.050 → 1.916 s |
+| Performance 32K | 231.49 → 612.73 | 31.39 → 98.07 | 141.715 → 53.542 s |
+| Balanced 2K | 636.27 → 432.85 | 107.13 → 117.67 | 3.339 → 4.907 s |
+
+All 256 generated IDs matched across the Performance repeats and revisions at each context. The Balanced streams also matched across revisions. Balanced prefill throughput fell 32.0% as the submission count rose from 204 to 402. The maximum prefill GPU submission fell from 17.31 to 12.83 ms.
+
+| Balanced 2K latency | Main max / p99 | Head max / p99 |
+|---|---:|---:|
+| Prefill GPU submission | 17.31 / 16.78 ms | 12.83 / 12.83 ms |
+| Decode GPU submission | 18.29 / 18.29 ms | 8.52 / 8.52 ms |
+| Maximum fence wait | 18.99 ms | 13.13 ms |
+
+Memory held at 2,000 MHz in all landing samples. The mean of the two runs' sampled core clocks and powers was 1,328 → 1,324 MHz and 138.44 → 139.89 W at 2K, and 1,338 → 1,323 MHz and 125.86 → 145.57 W at 32K.
+
+The instrumented head-only Qwen4-35B-A3B GSQ-RCO IQ3_XXS smoke run used Performance with MTP 3. It processed 1,982 prompt tokens at 51.52 tok/s, timed 63 decode tokens at 20.03 tok/s, and reached first token in 38.471 s. It accepted 6 of 10 drafts. Prefill submission max/p99 was 71.73/23.07 ms, and decode was 7.01/2.49 ms. The first shard was partly resident before this run, so these figures describe the smoke test conditions.
+
+### Balanced LFM3 prefill retune
+
+The Balanced retune starts with up to 64 rows, submits three layers at a time, and adapts toward a 15 ms target. The RX 580 comparison used the same model, clocks, build flags, and warm caches as the landing comparison. Throughput is the mean of two uninstrumented runs per arm against `8546354e`. The archived prompts rendered to 2,124 and 8,129 tokens. All runs generated the same 256 token IDs at each prompt length.
+
+| Balanced LFM3 workload | Prefill tok/s, old → retuned | Decode tok/s, old → retuned | TTFT, old → retuned |
+|---|---:|---:|---:|
+| 2K | 504.38 → 684.74 | 126.75 → 126.79 | 4.212 → 3.102 s |
+| 8K | 446.34 → 620.80 | 115.26 → 114.53 | 18.213 → 13.103 s |
+
+| Instrumented submission max/p99 | Old | Retuned |
+|---|---:|---:|
+| 2K prefill | 12.98/12.98 ms | 14.43/14.43 ms |
+| 2K decode | 8.85/8.85 ms | 8.60/8.60 ms |
+| 8K prefill | 18.54/15.73 ms | 15.08/15.08 ms |
+| 8K decode | 9.44/9.44 ms | 9.27/9.27 ms |
+
+The instrumented 2K retune reached 593.60 prefill tok/s against 432.80 on `8546354e` and 636.27 on `810d4826` in the earlier landing run. The 8K synchronization-validation run peaked at 15.15 ms GPU submission time and 15.55 ms fence wait.
+
+The uninstrumented runs sampled 1,340 MHz core and 2,000 MHz memory throughout. Mean sampled power was 130.71 → 134.55 W at 2K and 129.98 → 138.01 W at 8K. In a separate 8K Wayland presentation check at 75 Hz, p99 frame gaps were 13.344 → 13.345 ms, and maximum gaps were 26.679 → 26.677 ms. About 0.55% of gaps exceeded 1.5 refresh intervals in each run.
+
+### Combined landing, Balanced 8K
+
+The combined `74b0252` landing compared with pre-landing main `810d4826` on the 8,129-token LFM3 prompt. These are means of two uninstrumented runs per revision, with identical 256-token output streams. Core and memory clocks held at 1,340 and 2,000 MHz. Mean sampled power was 137.49 → 139.04 W.
+
+| Balanced 8K LFM3 | Main | Combined head |
+|---|---:|---:|
+| Prefill tok/s | 687.81 | 631.38 |
+| Decode tok/s | 74.51 | 115.17 |
+| TTFT | 11.819 s | 12.875 s |
+
+A separate instrumented pair recorded prefill GPU submission max/p99 of 19.06/19.06 → 15.11/15.11 ms and decode of 27.34/27.34 → 9.21/9.21 ms. Prefill throughput in that pair was 607.83 → 441.77 tok/s. The plain comparison establishes the 8.2% prefill slowdown alongside the 54.6% decode gain. The combined head spent 99.61% of prefill wall time on GPU work in the instrumented run.
+
+===== FILE: docs/bento/capability-matrix.md =====
+# Bento + Shokado Capability Matrix
+
+- **Pinned Shokado / Bento revision:** `6eceee0bb121da408050d79a5162bf80756bf925` (`0.1.1-alpha`, MIT, vendored as `third_party/shokado/bento.h` + `third_party/shokado/std.bento`)
+- **Host compiler / tools:** `clang` (C11), `odin dev-2026-12-nightly:709b1cf`, `glslc 2026.4`, `spirv-val` / `spirv-dis` (SPIRV-Tools v2026.4)
+- **Measured GPU:** AMD Radeon RX 580 Series (`RADV POLARIS10`, `vendorID=0x1002`, `deviceID=0x67df`), Mesa RADV `26.3.2-arch3.1`, Vulkan API `1.4.363`, Linux `7.3.8-1-cachyos`
+- **Untested GPUs (explicitly marked):** RDNA2/3/4, NVIDIA Turing/Ampere/Ada/Blackwell, Intel Arc, Apple/MoltenVK, Qualcomm/ARM mobile.
+
+Legend: `native` = direct hardware & SPIR-V instruction support; `emulated` = legal SPIR-V or language lowering, software/multi-instruction on target GPU; `unavailable` = unsupported by compiler or device; `untested` = supported in spec/source, not yet executed on hardware.
+
+## 1. Core Compute & Memory ABI
+
+| Capability | Bento Frontend | Shokado SPIR-V (`vulkan1.2`) | RX 580 (RADV Polaris10) | Notes / Verification |
+|---|---|---|---|---|
+| Compute stage & workgroup size | `native` (`[[stage(.Compute), workgroup_size(X,Y,Z)]]`) | `native` (`OpExecutionMode LocalSize`) | `native` (max 1024 invocations, 1024×1024×1024) | Verified via `spirv-val` + `spirv-dis` |
+| Storage buffers (`std430`) | `native` (`[[storage(N)]]`) | `native` (`StorageBuffer`, Set 0, Binding N when no `[[constant]]`) | `native` (max range 2 GiB+, >= 16 bindings) | Matches `create_compute_pipeline` ABI 1:1 |
+| Scalar block layout | `native` (`[[layout(.Scalar)]]`) | `native` (`--vk-scalar-block-layout`) | `native` (`scalarBlockLayout = true`) | Not currently enabled in `create_device`; enable feature-gated if used |
+| Push constants (`[[immediate]]`) | `native` (`[[immediate(offset)]]`) | `native` (`PushConstant` Block) | `native` (`maxPushConstantsSize = 256` B) | Verified via `spirv-dis` |
+| Workgroup shared memory (LDS) | `native` (`let x: workgroup [array; N]T`) | `native` (`Workgroup` storage class) | `native` (`maxComputeSharedMemorySize = 65536` B) | `[[workgroup_limit(B)]]` compile-time check supported |
+| Barriers & memory fences | `native` (`std::barrier`, `std::fence`) | `native` (`OpControlBarrier`, `OpMemoryBarrier`) | `native` | Explicit execution/memory scopes & semantics |
+| Buffer Device Address (BDA) | `unavailable` | `unavailable` | `native` (unused by engine) | Not needed; engine uses descriptor-bound storage buffers |
+| Vulkan `OpSpecConstant` | `unavailable` | `unavailable` | `native` | Replaced by Bento `feature` + `const if` + `skd_ir_instantiate` (AOT or runtime C ABI) |
+
+## 2. Numeric Types & Packed Storage
+
+| Capability | Bento Frontend | Shokado SPIR-V (`vulkan1.2`) | RX 580 (RADV Polaris10) | Notes / Verification |
+|---|---|---|---|---|
+| `f32` / `i32` / `u32` ALU & vectors | `native` | `native` | `native` | Primary compute path on Polaris |
+| `f16` ALU (`shaderFloat16`) | `native` (`f16`, `f16x2`, `f16x4`) | `native` (`OpCapability Float16`) | `unavailable` (`shaderFloat16 = false`) | Polaris has no native FP16 ALU; use `f32` ALU + packed `u32` `unpack_half2x16` |
+| `bf16` native type | `unavailable` | `unavailable` | `unavailable` | Same as GLSL: load `u16`/`u32`, `uint_bits_to_float(x << 16)` |
+| 16-bit storage (`storageBuffer16BitAccess`) | `native` (`u16`/`i16`/`f16` in storage) | `native` (`SPV_KHR_16bit_storage`, core SPIR-V 1.3) | `native` (`storageBuffer16BitAccess = true`) | Feature-gate before emitting `StorageBuffer16BitAccess`; `create_device` does not enable it yet |
+| 8-bit storage (`storageBuffer8BitAccess`) | `native` (`u8`/`i8` in storage) | `native` (`SPV_KHR_8bit_storage`, core SPIR-V 1.5) | `native` (`storageBuffer8BitAccess = true`, `shaderInt8 = true`) | Feature-gate before emitting; `u32`/`u32x4` aligned loads remain preferred for coalescing |
+| `pack_half2x16` / `unpack_half2x16` | `native` (`std::pack_half2x16`, `std::unpack_half2x16`) | `native` (`GLSL.std.450`) | `native` (`v_cvt_f32_f16` / `v_cvt_pkrtz_f16_f32`) | Fast hardware conversion on Polaris without `shaderFloat16` |
+| Bit extraction / insertion | `native` (`std::bitfield_extract`, `std::bitfield_insert`, `find_lsb`, `find_msb`, `bit_count`) | `native` (`OpBitFieldUExtract` / `SExtract` / `Insert`) | `native` (`v_bfe_u32` / `v_bfe_i32`) | Critical for Q4_K / Q5_K / Q6_K / IQ unpack |
+| `fma` & fast-math contraction | `native` (`std::fma`, `[[math(...)]]`, `--math-flags`) | `native` (`Fma` / drops `NoContraction`) | `native` (`v_fma_f32` / `v_mad_f32`) | **Important:** Bento emits `NoContraction` by default; pass `TERNSHIFT_BENTO_MATH_CONTRACT` (`SKD_IR_FAST_ALLOWCONTRACT`) or explicit `std::fma`! |
+| Trinary min/max (`min3`/`max3`/`median3`) | `native` (`std::min3`, `std::max3`, `std::median3`) | `native` (`VK_AMD_shader_trinary_minmax`) | `native` (extension rev 1) | Emulated cleanly when extension disabled |
+
+## 3. Subgroups (Wave64 / Portable)
+
+| Capability | Bento Frontend | Shokado SPIR-V (`vulkan1.2`) | RX 580 (RADV Polaris10) | Notes / Verification |
+|---|---|---|---|---|
+| Subgroup basic/vote/ballot/arithmetic/shuffle/clustered/quad | `native` (`std::SimdGroup`, `std::simdgroup_*`, `std::quad_*`) | `native` (`GroupNonUniform*`) | `native` (fixed `subgroupSize = 64`, `computeFullSubgroups = true`) | Verified via `simdgroup.bento` + `spirv-val` |
+| Dynamic subgroup broadcast (`subgroupBroadcastDynamicId`) | `native` (`std::simdgroup_broadcast`) | `native` (`OpGroupNonUniformBroadcast`) | `native` (`subgroupBroadcastDynamicId = true`) | Enabled in `create_device` |
+| Subgroup rotate (`VK_KHR_shader_subgroup_rotate`) | `native` (`std::simdgroup_rotate`) | `native` (`--vk-subgroup-rotate`) or `emulated` via shuffles | `native` (extension rev 2, not enabled in `create_device`) | Emulated via shuffles on `vulkan1.2` default |
+| Uniformity analysis | `native` (compile-time proof) | `native` | N/A | Rejects divergent barriers/subgroup ops at compile time |
+
+## 4. Atomics, Integer Dot Product & Matrix Hardware
+
+| Capability | Bento Frontend | Shokado SPIR-V (`vulkan1.2`) | RX 580 (RADV Polaris10) | Notes / Verification |
+|---|---|---|---|---|
+| 32-bit int atomics (workgroup & storage) | `native` (`std::atomic_add`, etc.) | `native` (`OpAtomic*`) | `native` | Used in QSA radix histogram & MoE routing |
+| 32-bit float atomics (`VK_EXT_shader_atomic_float`) | `native` (`std::atomic_add` on `f32`) | `native` (`--vk-atomic-float`) | `unavailable` (`shaderBufferFloat32AtomicAdd = false`) | Not used on Polaris |
+| Integer dot product (`dot4_add_i8` / `dot4_add_u8`) | `native` (`std::dot4_add_i8`, `std::dot4_add_u8`) | `native` (`OpSDot`/`OpUDot` with `--vk-integer-dot-product`) or `emulated` | `emulated` (`shaderIntegerDotProduct = true`, ALL `*Accelerated = false`) | Do NOT enable on Polaris; gate strictly on `caps.integer_dot_product_4x8_signed_accelerated` |
+| Mixed float dot product (`dot2_add`) | `native` (`std::dot2_add`) | `native` (`VK_VALVE_shader_mixed_float_dot_product`) | `unavailable` (`shaderFloat16 = false`) | Feature-gated for future GPUs |
+| Cooperative matrix (`VK_KHR_cooperative_matrix`) | `unavailable` | `unavailable` | `unavailable` | Neither Shokado nor Polaris supports `VK_KHR_cooperative_matrix` |
+
+## 5. Compilation, Specialization & Linking Pipeline
+
+| Capability | Status | Verification |
+|---|---|---|
+| Separate module compilation (`.bento` -> `.sbc`) | `native` | Verified (`std.bento` -> `std.sbc`, 147 KiB) |
+| Multi-module IR linking (`skd_link`) | `native` | Verified in `bento_shim.c` (`ternshift_bento_link_spirv`) |
+| Uber-shader `feature` + `const if` dead-branch elimination | `native` | Verified in `vk.test_bento_runtime_compile_link_and_feature_specialize` (7.16 ms total for std + shader + 2 variants) |
+| Optimizer (`SKD_OPT_ALL`: SROA, mem2reg, CSE, algebra, bits, fold, ifconv, inline, loop, DCE) | `native` | Enabled in both AOT CLI and Odin runtime C ABI |
+| Runtime Odin C ABI (`core:dynlib` -> `libternshift_bento.so`) | `native` | Verified with `ODIN_TEST_FAIL_ON_BAD_MEMORY=true` (zero leaks) |
+| AOT CLI (`build/bento-compile`, `mise run shaders`) | `native` | Verified |
+
+## 6. Known Shokado/Bento Limitations & Workarounds
+
+1. **No `OpSpecConstant`:** GLSL shaders `lfm3_fused_res_norm`, `qwen4_gemv_m_*`, and `lfm3_gemv_m_*` use `layout(constant_id = 0/1)` for workgroup size or `M`.
+   - **Workaround:** Bento `feature` + `const if` instantiated per variant (AOT for fixed set, or runtime via `ternshift_bento_link_spirv`). Cost: zero runtime overhead (actually *better* codegen because loop bounds and workgroup arrays are true compile-time constants); tiny compilation cost (< 5 ms per variant).
+2. **Default `NoContraction` on FP arithmetic:** Without `TERNSHIFT_BENTO_MATH_CONTRACT` (`SKD_IR_FAST_ALLOWCONTRACT`) or explicit `std::fma`, Shokado marks `a * b + c` as `NoContraction`, preventing GCN `v_fma_f32`/`v_mad_f32` fusion.
+   - **Workaround:** Enable `TERNSHIFT_BENTO_MATH_CONTRACT` by default for compute kernels and use explicit `std::fma` in hot dot/GEMM loops; keep `--strict-math` available for exact verification.
+3. **Descriptor binding numbering:** Shokado assigns storage buffer bindings sequentially *after* any `[[constant]]` buffers in set 0.
+   - **Workaround:** Use only `[[storage(N)]]` and `[[immediate(offset)]]` (push constants) in compute shaders — never `[[constant]]`. Verified via `spirv-dis`: `[[storage(N)]]` maps 1:1 to `DescriptorSet 0, Binding N`.
+4. **No `VK_KHR_cooperative_matrix` / `bf16`:** Neither is supported on RX 580 Polaris either. BF16 uses packed `u32` + `uint_bits_to_float(x << 16)` (identical to GLSL).
+
+===== FILE: docs/lfm3_spec.md =====
+# LFM3 architecture and tokenizer reference
+
+## Model layout
+
+The 24-layer LFM3 graph uses `head_count_kv[layer] == 0` to select ShortConv; nonzero selects attention. The observed layout is 13 ShortConv layers at `0,1,3,5,…,23`, and 11 attention layers at `2,4,…,22`. Attention layers `4,8,12,16,20` use sliding-window attention (SWA); the remaining attention layers use full attention. `n_embd=2048`, `n_ff=7680`, 16 query heads, 4 KV heads, head dimension 128. The output embedding is tied to `token_embd.weight`; `output.weight` is absent.
+
+Each layer applies attention RMSNorm, its ShortConv or attention mixer, optional post-attention RMSNorm, then a residual add. Next it applies FFN RMSNorm, SwiGLU (`down(silu(gate(x)) * up(x))`), optional post-FFN RMSNorm and a second residual add. Final RMSNorm feeds tied-embedding logits. Both post norms exist on all observed layers. RMS epsilon is `1e-5`.
+
+## ShortConv
+
+`shortconv.in_proj` produces `3 * 2048` channels split in this exact order:
+
+- `B = rows[0:2048]`
+- `C = rows[2048:4096]`
+- `x = rows[4096:6144]`
+
+The projection computes `B ⊙ x`; there is no sigmoid. The causal convolution output is multiplied by `C`, then passed through `shortconv.out_proj`:
+
+```text
+y = out_proj(C ⊙ conv1d(B ⊙ x))
+```
+
+`l_cache=7` means six retained input columns (`d_conv=l_cache-1`). The convolution weight has seven taps. Tap 0 multiplies the oldest state element and tap 6 the current input. For channel `c` and token `t`, `y[c,t] = Σ(i=0..6) state_or_input[i+t,c] * weight[i,c]`. State is six columns by 2048 channels, F32; the convolution weight is always F32. Stateful decoding prepends the six cached columns and stores the newest six columns afterward. The zero-state path prepends six zero columns. The noncausal decision path uses three columns of left padding and three of right padding.
+
+## Attention
+
+Projection dimensions are Q `[128,16,T]` and K/V `[128,4,T]`. Apply `attn_q_norm[128]` and `attn_k_norm[128]` independently to each head after projection and before RoPE, with RMS epsilon `1e-5`. Attention is scaled dot product with `1/sqrt(128)`. There are no QKV biases. `sigmoid(attn_gate @ h)` yields one scalar per query head; multiply each head's attention result by its gate before reshaping and `attn_output` projection.
+
+RoPE is NEOX pairing. Full attention uses `rope_freqs.weight`, a 64-entry partial-RoPE factor vector: 32 ones followed by 32 values of `1e30`. Thus only the first 64 of 128 dimensions rotate (pairs `(j,j+64)`, `j=0..31`); the other dimensions are unchanged. Full-attention base is `1e6`. SWA uses base `1e4`, without the factor tensor. Both use scale 1.
+
+SWA window is 256 positions with standard causal masking: keys are visible when `0 <= query_pos-key_pos < 256`; full attention is causal without that window. The SWA layers are `4,8,12,16,20`.
+
+## Weight types observed in Q4_K_S
+
+Embedding is Q6_K; one-dimensional norms and ShortConv kernel are F32. FFN gate/up are Q4_K; FFN down is Q5_K for layers 0–2, Q4_K thereafter. Attention projections are Q4_K except the first four `attn_v` tensors in layer order, which are Q5_K. `attn_q_norm` and `attn_k_norm` are 128-element F32 vectors.
+
+## Tokenizer: `gpt2` with `lfm2` pre-tokenizer
+
+Vocabulary size is 128000. The pre-tokenizer uses the Llama 3 regex:
+
+```regex
+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+```
+
+It operates on raw UTF-8 bytes, without NFC normalization or metaspace. GPT-2 byte-to-Unicode mapping is enabled. `ignore_merges=true`: if a complete regex piece is already a vocabulary token, it is emitted directly; otherwise ordinary ranked BPE merges run. Special tokens are split first when special-token parsing is enabled. `add_bos=true` is the pre-tokenizer configuration, but these observed GGUFs set `add_bos_token=false`; standard inference therefore does not prepend BOS. `clean_spaces=false`, `add_space_prefix=false`, and `escape_whitespaces=false`.
+
+The LFM3 Q4_K_S and Polaris-4K files share identical tokenizer metadata and token IDs. See [baseline_metrics.md](baseline_metrics.md) for reference prompt IDs and specials.
+
+===== FILE: docs/odin_vulkan_notes.md =====
+# Odin and Vulkan implementation notes
+
+## Memory placement and planning
+
+Use three storage tiers:
+
+1. **VRAM** for active compute and latency-sensitive tensors.
+2. **System RAM** for resident weights and staging buffers that do not fit on the GPU.
+3. **NVMe** for mmap-backed cold weights and model data that exceed RAM.
+
+The Strata planner should model tensor residency and transfer cost across all three tiers. For MoE, expert residency is adaptive: keep hot or recently selected experts in VRAM, retain other experts in RAM when possible, and page cold weights from NVMe. Budget against usable capacity after desktop and runtime overhead, not nominal device capacity. Track peak RSS, VRAM and transfer activity together when choosing placement.
+
+## Tensor and buffer separation
+
+The zml design distinction is useful: a **Tensor** describes shape, dtype, strides/layout and semantic operations; a **Buffer** owns or references bytes and their memory location. A tensor may be backed by different storage classes over its lifetime. Keep placement, allocation and transfer policy in buffer/storage abstractions instead of embedding device ownership into tensor shape metadata.
+
+## HRX system notes
+
+Treat the HRX system integration as the boundary for device discovery, memory budgets, synchronization and placement policy. Keep backend-specific handles and Vulkan lifetime rules below that boundary; model scheduling should consume capabilities and resource budgets rather than assume one GPU generation.
+
+## RX 580 / Polaris 10 baseline
+
+Observed device: AMD Radeon RX 580, RADV POLARIS10, 8192 MiB VRAM, Vulkan 1.4.363, Mesa 26.3.1. Vulkan reports subgroup size 64. `dot4x8` acceleration is unavailable; there is no fast packed 2×FP16 path. Do not assume subgroup 32 or accelerated integer dot products. Use FP32 accumulation and scalar or Wave64 execution paths, then benchmark device-specific alternatives. The baseline run used around 1.0 GiB VRAM at idle, so reserve headroom for the desktop.
+
+## Odin dev-2026-12 API surface
+
+The target compiler is `odin dev-2026-12-nightly:709b1cf`. Relevant standard/vendor packages:
+
+- `vendor:vulkan` — Vulkan API bindings.
+- `core:dynlib` — dynamic library loading.
+- `core:simd/x86` — x86 SIMD support.
+- `core:mem/virtual` — virtual-memory allocators and reservations.
+- `core:sys/posix` — POSIX system calls and types.
+- `core:thread` and `core:sync` — threads and synchronization primitives.
+
+Check installed compiler sources and the repository's locked compiler when an API signature or target detail matters; Odin's nightly APIs can change.
+
+===== FILE: docs/perf-history.md =====
+# Performance history
+
+Quick matrix (`mise run bench-main`), steady-state automatic residency (shared
+warm-up-trained profile, page cache warmed), Performance profile,
+median of reps, tok/s. Numbers only — no machine-local paths.
+
+| date | commit | lfm3 2K prefill | lfm3 plain | lfm3 draft4 decode (acc, per round) | qwen4 2K prefill | qwen4 plain | qwen4 mtp2 decode (acc, per round) | qwen4 mtp3 decode (acc, per round) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+
+===== FILE: docs/performance-metrics.md =====
+# Collecting performance metrics
+
+Build with `mise run build --release` to record the Git commit, whether the worktree was dirty, and the `-o:speed -microarch:native -no-bounds-check` flags. Select `--device vk` to require the Vulkan backend and `--metrics` for a summary on stderr. This works for both LFM3 and Qwen4. Use `--metrics-json` to capture the same summary plus individual inference steps.
+
+```sh
+build/ternshift run "$model" --device vk --profile balanced \
+  --ctx 4096 --prompt 'Explain stable sorting.' --max-tokens 1024 \
+  --metrics-json run.json --metrics-window 1000
+
+build/ternshift bench "$model" --device vk --profile performance \
+  --pp 512 --tg 128 --reps 3 --metrics-json bench.json
+
+jq '.responsiveness, .prefill, .decode, .windows' bench.json
+```
+
+## Reading latency and throughput
+
+- `responsiveness` leads with the max and p99 of a single GPU submission and a single compute dispatch. `prefill` and `decode` also report their own distributions. The max uses the longest recorded sample. P99 uses the nearest-rank histogram bucket's upper bound, capped at the actual max. At millisecond scales the bucket width is at most about 6.25% of its lower bound.
+- The report flags submissions above 8 ms and warns on stderr as soon as a captured fence wait returns after more than 2 seconds. For ring-timeout investigations, stop the validation run and report if that warning appears or the kernel log shows a ring timeout. `steps[].metrics.vulkan` gives the longest individual submission, dispatch, and fence wait for each inference step.
+- GPU durations come from timestamp pairs. A submission span covers execution from its starting timestamp through the final command, including intra-submission stalls. GPU busy time adds the timestamped submission spans. Calibrated device timestamps allow overlapping compute spans to count once. Dispatch timing adds an execution barrier before each sampled dispatch. Timestamp collection can change execution time. Duration fields in an empty latency distribution are `null`. Compare sample counts with recorded submissions and untimed dispatches to check coverage. Semaphore-only queue submissions count toward submit totals and carry no command-buffer timestamp.
+- Wall ms/token and window tok/s use the time spent in inference steps, including host recording and fence waits. Each window closes at the first step boundary at or above the target token count, or at phase end. `[ctx_start, ctx_end)` identifies its positions. `bench` and `run` continue from the prompt's context position.
+- Qwen4 reports resident hits over residency lookups and separately reports the fraction of routed assignments executed on Vulkan. Promotion bytes count the staged slab bytes committed during the phase. GPU idle for CPU experts estimates how much of the CPU expert phase remained after the corresponding expert submission finished. The JSON includes coverage counts and reports a `null` phase estimate if any required calibrated timestamp is missing.
+- Compute queue gaps measure uncovered time between timestamped compute submissions in a phase, including intervals between tokens. `compute_gap_ms_per_token` and `max_compute_gap_ms` require complete compute timing coverage and a shared device timestamp domain. A gap may overlap work on the transfer queue. The CPU expert wait estimate can overlap this interval.
+- On Qwen4, `--profile-vk` adds `decode_shaders` to the JSON and prints the same shader breakdown on stderr. Read bytes count unique logical input operands per dispatch, including weights, activations, state, and live KV. The resulting GB/s is effective bandwidth. Cache-line fetches, repeated reads within a dispatch, and writes are outside this estimate. To rank the RX 580's shaders by time above the read-bandwidth roofline, subtract `read_bytes_per_token / 256e6` from `ms_per_token`.
+
+Open the JSON in Perfetto to inspect the host inference timeline. Each complete event covers one model step, which can consume several prompt tokens or represent a chained decode submission. Context position and token count appear in the event arguments. [Perfetto Chrome JSON format](https://perfetto.dev/docs/getting-started/other-formats#chrome-json-format)
+
+## Comparing runs
+
+For comparisons with llama.cpp or another engine, use `--profile performance` on an otherwise idle machine. Match the model and quantization, prompt size, context, generation length, and cache state. The report stores the resident bytes across all GGUF shards from `fincore`, when available, before engine setup and again just before capture. GPU clock snapshots are the active sysfs clock levels when exposed by the matching DRM card.
+
+`bench` uses the first `--pp` tokens of the bundled `testdata/baselines/ppl_corpus.txt` or a corpus supplied with `--file`. If the prompt is longer than the corpus, it repeats the text tokens. The timed `--tg` forwards start after prefill and first-token selection. For a 512-token Strata comparison, take the first 512 IDs printed by `ternshift tokenize "$model" "$(cat testdata/baselines/ppl_corpus.txt)"` and pass them to Strata with `--tokens-file`. Earlier zero-context `bench` decode rates used a different workload.
+
+Use `--slab-limit N` to match Qwen4 Vulkan expert capacity across benchmarks. The profile's VRAM budget can yield fewer than `N` slabs. The benchmark reports actual capacity and the number occupied by saved heat before prefill.
+
+Use `benchmark_repetitions` or the normal `bench` throughput line for comparisons. Both include decode residency hit and GPU assignment rates from the timed runs. `bench` gathers its detailed timings in one additional pass after the throughput repetitions. `--profile-vk` also enables the legacy per-op or stage timing table and uses unchained decode for the diagnostic pass. Keep that flag consistent when comparing detailed captures.
+
+The report uses separate prefill and decode measurements as in llama-bench and latency histograms as in vLLM and SGLang. The Vulkan capture uses query pools and reads completed results in bulk, as in GGML's Vulkan profiler and Tracy. For hardware traces on supported configurations, RADV can capture data for Radeon GPU Profiler. [llama-bench](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) · [vLLM metrics](https://docs.vllm.ai/en/latest/usage/metrics.html) · [SGLang metrics](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/observability/metrics_collector.py) · [GGML Vulkan](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-vulkan/ggml-vulkan.cpp) · [Tracy Vulkan](https://github.com/wolfpld/tracy/blob/master/public/tracy/TracyVulkan.hpp) · [RADV capture settings](https://docs.mesa3d.org/envvars.html#radv-driver-environment-variables) · [Radeon GPU Profiler](https://gpuopen.com/rgp/) · [Vulkan timestamp specification](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdWriteTimestamp.html)
+
+===== FILE: docs/quant_spec.md =====
+# Quantized tensor reference
+
+Sizes below are one block. K-quants require row length divisible by 256; `Q8_0` requires multiples of 32. `ggml_row_size = n / block_size * type_size`. `ggml_half` is IEEE binary16.
+
+| Type | Elements/block | Bytes/block | Bits/element | Dot activation type |
+|---|---:|---:|---:|---|
+| F32 | 1 | 4 | 32 | F32 |
+| F16 | 1 | 2 | 16 | F16 |
+| BF16 | 1 | 2 | 16 | BF16 |
+| Q8_0 | 32 | 34 | 8.5 | Q8_0 |
+| Q4_K | 256 | 144 | 4.5 | Q8_K |
+| Q5_K | 256 | 176 | 5.5 | Q8_K |
+| Q6_K | 256 | 210 | 6.5625 | Q8_K |
+| Q8_K | 256 | 292 | 9.125 | Intermediate activation block |
+| IQ4_NL | 32 | 18 | 4.5 | Q8_0 |
+| IQ4_XS | 256 | 136 | 4.25 | Q8_K |
+
+## Block layouts and dequantization
+
+### F32, F16, BF16
+
+Each value is stored directly at its respective 32-, 16-, or 16-bit precision. Dot products widen operands to float for multiplication/accumulation; the generic scalar F32 implementation accumulates in double precision. F16 and BF16 reference paths use pairwise FMA with widened values.
+
+### Q8_0
+
+```text
+block_q8_0: fp16 d @0, int8 qs[32] @2                 // 34 bytes
+d = fp16(amax / 127)
+qs[j] = round(x[j] / d)
+x̂[j] = d * qs[j]
+```
+
+The Q8_0 × Q8_0 dot is `d_x*d_y * Σ(qs_x[j]*qs_y[j])`.
+
+### Q4_K
+
+```text
+block_q4_K: fp16 d @0, fp16 dmin @2,
+            uint8 scales[12] @4, uint8 qs[128] @16  // 144 bytes
+```
+Eight sub-block scale/min pairs cover 32 values each. Each 4-bit value is stored low nibble first, then high nibble. The 6-bit scale/min unpack for index `j` is:
+
+```text
+if j < 4: d_scale = scales[j] & 63; d_min = scales[j+4] & 63
+else:     d_scale = (scales[j+4] & 15) | ((scales[j-4] >> 6) << 4)
+          d_min   = (scales[j+4] >> 4) | ((scales[j] >> 6) << 4)
+```
+
+For each sub-block, `x̂ = d * d_scale * q - dmin * d_min`, with `q ∈ [0,15]`. Quantizer writes scale/min values as 6-bit values and stores global `d=fp16(max_scale/63)`, `dmin=fp16(max_min/63)`.
+
+For Q4_K × Q8_K, the dot is the weighted sum of each 32-element integer dot, scaled by `d_x*d_y*d_scale`, less the minimum correction `dmin_x*d_y * Σ(y.bsums[j]*d_min[j/2])`. `bsums` are sums of each Q8_K 16-value group.
+
+### Q5_K
+
+```text
+block_q5_K: fp16 d @0, fp16 dmin @2,
+            uint8 scales[12] @4, uint8 qh[32] @16,
+            uint8 qs[128] @48                       // 176 bytes
+```
+
+The low four bits are packed like Q4_K. The fifth bit comes from `qh`: each sub-block uses one bit of each byte, with masks `1,2,4,…,128` across the eight 32-value sub-blocks. Reconstructed `q` is low nibble plus 16 when that high bit is set. Dequantization is `x̂=d*d_scale*q-dmin*d_min`. Q5_K × Q8_K uses the Q4_K dot formula with 5-bit `q` values.
+
+### Q6_K
+
+```text
+block_q6_K: uint8 ql[128] @0, uint8 qh[64] @128,
+            int8 scales[16] @192, fp16 d @208     // 210 bytes
+```
+
+For each 128-value half, combine four 2-bit high fields with low nibbles and subtract 32. The four reconstructed lanes per `l` are:
+
+```text
+q1 = ((ql[l]    & 15) | (((qh[l] >> 0) & 3) << 4)) - 32
+q2 = ((ql[l+32] & 15) | (((qh[l] >> 2) & 3) << 4)) - 32
+q3 = ((ql[l] >> 4)     | (((qh[l] >> 4) & 3) << 4)) - 32
+q4 = ((ql[l+32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32
+```
+
+Apply corresponding signed scale: `x̂=d*scales[group]*q`; groups cover 16 values. Q6_K × Q8_K is `d_x*d_y * Σ(group_scale * Σ(q6*q8))`, with no min correction.
+
+### Q8_K
+
+```text
+block_q8_K: float32 d @0, int8 qs[256] @4,
+            int16 bsums[16] @260                     // 292 bytes
+```
+
+`x̂=d*qs`. Each `bsums` entry sums 16 quantized values. Reference quantization uses signed `iscale=-127/max_signed`; `qs=min(127,round(iscale*x))`, and `d=1/iscale`.
+
+### IQ4_NL
+
+18 bytes for 32 values: fp16 block scale followed by 16 bytes containing two 4-bit lookup indices per byte. Each index maps through:
+
+```text
+kvalues_iq4nl[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}
+```
+
+Dequantization is `x̂ = d * kvalues_iq4nl[index]`. The dot-product activation block is Q8_0; pairwise products use the lookup value and signed Q8_0 value, with both block scales applied.
+
+### IQ4_XS
+
+136 bytes for 256 values. Layout is fp16 global scale `d`, packed 6-bit high fields for eight sub-block scales, four bytes of packed low scale nibbles (two scales per byte), then 128 bytes of packed 4-bit lookup indices. Eight 32-value sub-blocks use the IQ4_NL lookup. Each signed sub-block scale is reconstructed from its low nibble and packed high bits, then multiplied by the global scale. The dot-product activation block is Q8_K; accumulate lookup-index × Q8_K integer products per sub-block and apply global and sub-block scales.
+
+## Generic dot reference
+
+For float types, the dot is `Σ(x_i*y_i)` after widening as above. For Q8_0 pairs, use the block-scaled integer dot. Q4_K/Q5_K use Q8_K activations and include the per-sub-block minimum correction; Q6_K uses Q8_K without a minimum term. IQ4_NL pairs with Q8_0; IQ4_XS pairs with Q8_K. Matrix multiplication applies the operation's outer scaling after the row dot product.
+
+## Notes on exactness
+
+The byte offsets and reference formulas describe GGML's serialized blocks and scalar/reference computation. SIMD kernels may reorder accumulation while preserving the same quantized representation; floating-point results can therefore differ by rounding. Quantizer search routines are implementation-specific; the decoding equations above define the stored representation.
+
+===== FILE: docs/qwen4-decode-buffer-audit.md =====
+# Qwen4 decode buffer ownership
+
+This audit covers the single-token Vulkan graph, legacy hybrid decode, and the transitions through prefill, speculative verify, and MTP in the GSQ-RCO implementation. The executor and its mapped buffers have one host caller.
+
+| Buffer | Producer and completion signal | Consumer and reuse boundary |
+| --- | --- | --- |
+| Promotion staging ring | The host packs an expert into the coherent mapped slot at `submitted % TRANSFER_RING_SLOTS`. `transfer_ring_submit` records the copy and signals `ring.timeline` at `submitted+1`. | The transfer queue reads the slot. Host polling or draining observes the timeline and retires the corresponding point. The availability check prevents refilling the slot or resetting its command buffer until retirement. |
+| Expert slab and residency map | In graph decode the host edits the live map after submitting the tail, but the GPU reads the graph’s separate mapped snapshot. The host waits for the tail before submitting replacement slab copies. A reserved expert remains a CPU miss until its copy retires. Legacy decode plans replacements after the preceding combine fence, and verify admits replacements after its tail on commit. | Transfer retirement publishes the point in `ctx.transfer_acquire`. The next compute submission waits at compute and transfer stages before the GPU can read the newly published slot. Victim selection excludes pending slots. Same-queue prefill copies use a transfer-to-compute barrier inside the experts command, and their staging is retired with the combine. Streamed prefill has its own transfer and compute consumption points. |
+| Embedding and PLE uploads | The host fills the mapped embedding and PLE input before submitting their consumer. Binding a trunk first drains pending decode and batch work. | The first route reads the embedding. Legacy PLE has one input slot, reused after the previous dense command finishes. Experts can still run while the host prepares the next legacy PLE input because the expert command does not bind that input. |
+| Router and FFN input readback | Each graph route writes its own route result row and copies the FFN input into the shared coherent readback. The route command records host visibility and signals `graph.ready`. Legacy route readback is covered by the dense or combine fence. | The host waits for the route’s value before reading or copying. The same-layer expert command reads device input and plan data and writes separate expert results. The host finishes its use of the readback before it submits the next route, which may overwrite the shared FFN input slot. Per-layer result rows survive through the accounting pass. |
+| CPU expert partial and GPU combine | The CPU pool finishes computing into host scratch before the caller copies the result into mapped `cpu_partial`. The next route or tail is submitted after this copy, with a host-to-compute barrier. GPU expert results are ordered before combine by the compute barrier. | In graph decode the next route consumes the preceding partial before producing and signaling its own route result. The host waits for that signal before writing the partial again. Legacy decode waits for the combine fence before reusing its mapped input, route tables, and partial. A graph layer with zero CPU misses leaves the slot untouched and combine skips it. |
+| Verify embedding, FFN input and partial | `batch.embd_b` aliases `batch.ffn_read_b`. The host fills embeddings before the first route, which consumes them before its compute-to-transfer barrier and FFN copy. The route then signals its timeline point. The CPU copies FFN input to private scratch, finishes CPU experts, and writes the partial back into the same mapping. It writes zeros for a layer without misses. | GPU experts use `batch.ffn_mixed_b`. The *next* route or tail reads the mapped partial after host publication. Its combine and compute-to-transfer dependency precede the next copy into `ffn_read_b`. Per-layer route rows survive until the verify accounting pass. The verify tail fence precedes host logit and residual reads and reuse of the batch buffers. |
+| MTP input, output, and draft state | The host fills raw catch-up inputs or the split path input, and fills shortlist indices before submission. In the split path, the first submission completes before the host consumes router and FFN data. The second submission follows the CPU routed-expert work. The GPU path keeps those intermediate activations on-device. | `mtp_submit` waits for its reusable fence before the host reads winner, partials or residual, or reuses mapped inputs on the next step. MTP only borrows the trunk’s read-only output weights and uses a separate activation and KV allocation. The speculative driver copies saved inputs and advances or rewinds MTP between synchronous steps. |
+| Trunk KV, QSA, recurrent state, and verify snapshots | Normal decode appends KV and index entries on the compute queue. QSA orders append, scoring, ranking, and output using command barriers. Explicit copy paths publish transfer writes to compute. Verify writes speculative KV positions and takes recurrent and convolution snapshots with ordered device copies. | No host access to the device KV/QSA buffers occurs in steady-state Vulkan decode. Bind/reset drains pending work before upload or replacement. Verify returns after its tail. Restore and commit use ordered copies/submissions and complete before reuse. Rejected KV positions remain above the logical position, outside subsequent reads until overwritten. |
+| Final logits, residual, and argmax | The tail copies the residual, computes logits and optionally reduces argmax. It publishes mapped output to the host. Legacy performs the same work in its final combine submission. | The caller waits for the tail or final combine fence before reading the outputs. The failure trace uses these same completed mappings. It can identify the first bad **retained** checkpoint, with embedding and the final FFN input ahead of residual and logits. Earlier layer activations have already been overwritten. |
+
+## Cold shard timing
+
+CPU misses read immutable GGUF mappings and write CPU-owned scratch. A shard-2 page fault can stretch the interval between the route signal and submission of the next route or tail. During that interval, GPU work can finish the current layer’s experts or an older promotion of a different reserved slab. It cannot consume the current layer’s unfinished host partial or overwrite the current FFN readback through the next route, since that route has yet to be submitted. Promotion packing can also fault, but it writes only the unsubmitted staging slot.
+
+The 32-token mixed-residency fixture exercises asynchronous promotion, eviction, ring wrap, IQ4_XS and Q4_K gate/up with Q5_K down, and a synchronous replay of identical placements. It passed on a Colab T4 with separate compute and transfer queues and Vulkan synchronization validation 1.4.363. This audit and fixture did not establish the cause of the intermittent 35B failure on RX 580. The known failures at roughly decode tokens 88 and 78 remain the evidence for timing sensitivity. The matched baseline reruns at 8K and 16K completed.
+
+The Vulkan primitives for these dependencies are `cmd_submit_reuse` in `src/vk/command.odin`, `cmd_barrier_host_read` and coherent buffer allocation in `src/vk/buffer.odin`, and `transfer_ring_retire` paired with `queue_submit_batch` in `src/vk/transfer_ring.odin` and `src/vk/metrics.odin`. The cold expert worker dispatch is in `src/model/qwen4_moe_cpu_fast.odin`, and the MTP fence is in `src/model/qwen4_mtp_vk.odin`.
+
+===== FILE: docs/qwen4_mtp_spec.md =====
+# Qwen4-35B-A3B MTP block specification
+
+## Scope and source
+
+Inspected the GGUF v3 header in `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` (911 tensor records, 70 metadata entries) and llama.cpp's Qwen4 graph plus `common/speculative.cpp`. GGUF tensor dimensions below are in header order. Byte sizes use GGML block geometry for the recorded dtype (Q5_K: 256 values / 176 bytes; F32: 4 bytes/value; BF16: 2 bytes/value). The second shard was not needed for these tensors: every `blk.40.*` tensor is recorded in this header.
+
+The header has `qwen4.nextn_predict_layers = 1`. There are no tensors named with a bare `mtp.*` or `nextn.*` prefix; MTP weights use `blk.40.nextn.*`. This shard contains no other MTP/NextN metadata keys.
+
+## Every `blk.40.*` tensor
+
+| Tensor | Shape | Dtype | Bytes |
+|---|---:|---|---:|
+| `blk.40.attn_k.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.attn_k_norm.weight` | `[256]` | F32 | 1,024 |
+| `blk.40.attn_output.weight` | `[4096,2048]` | Q5_K | 5,767,168 |
+| `blk.40.attn_q.weight` | `[2048,8192]` | Q5_K | 11,534,336 |
+| `blk.40.attn_q_norm.weight` | `[256]` | F32 | 1,024 |
+| `blk.40.attn_v.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.ffn_down_exps.weight` | `[512,2048,256]` | Q5_K | 184,549,376 |
+| `blk.40.ffn_down_shexp.weight` | `[512,2048]` | Q5_K | 720,896 |
+| `blk.40.ffn_gate_exps.weight` | `[2048,512,256]` | Q5_K | 184,549,376 |
+| `blk.40.ffn_gate_inp.weight` | `[2048,256]` | F32 | 2,097,152 |
+| `blk.40.ffn_gate_inp_shexp.weight` | `[2048]` | F32 | 8,192 |
+| `blk.40.ffn_gate_shexp.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.ffn_up_exps.weight` | `[2048,512,256]` | Q5_K | 184,549,376 |
+| `blk.40.ffn_up_shexp.weight` | `[2048,512]` | Q5_K | 720,896 |
+| `blk.40.hc_attn_down_inject.weight` | `[8192,260]` | Q5_K | 1,464,320 |
+| `blk.40.hc_attn_norm.weight` | `[8192]` | F32 | 32,768 |
+| `blk.40.hc_attn_up.weight` | `[256,8192]` | Q5_K | 1,441,792 |
+| `blk.40.hc_ffn_down_inject.weight` | `[8192,260]` | Q5_K | 1,464,320 |
+| `blk.40.hc_ffn_norm.weight` | `[8192]` | F32 | 32,768 |
+| `blk.40.hc_ffn_up.weight` | `[256,8192]` | Q5_K | 1,441,792 |
+| `blk.40.indexer.k_norm.weight` | `[128]` | F32 | 512 |
+| `blk.40.indexer.k_proj.weight` | `[2048,128]` | BF16 | 524,288 |
+| `blk.40.indexer.q_norm.weight` | `[128]` | F32 | 512 |
+| `blk.40.indexer.q_proj.weight` | `[2048,512]` | BF16 | 2,097,152 |
+| `blk.40.nextn.eh_proj.weight` | `[4096,2048]` | Q5_K | 5,767,168 |
+| `blk.40.nextn.enorm.weight` | `[2048]` | F32 | 8,192 |
+| `blk.40.nextn.hc_head_down.weight` | `[8192,256]` | Q5_K | 1,441,792 |
+| `blk.40.nextn.hc_head_norm.weight` | `[8192]` | F32 | 32,768 |
+| `blk.40.nextn.hc_head_up.weight` | `[256,8192]` | Q5_K | 1,441,792 |
+| `blk.40.nextn.hnorm.weight` | `[8192]` | F32 | 32,768 |
+
+There are **30 tensors**, totaling **593,886,208 bytes** (566.4 MiB, 0.5531 GiB) stored for block 40. This is the block's fully resident weight footprint, including all 256 experts. KV/indexer caches, activations, allocator overhead, and any backend-specific copies are excluded.
+
+## MTP graph and recurrence
+
+Let `d=2048` be model width, `c=4` the HC stream count, `h_t ∈ R^(8192)` the trunk's flattened four-stream output at position `t` (after trunk block 39), and `e_(t+1) ∈ R^2048` the embedding of the current next input token. The model graph applies learned RMSNorms, reshapes the hidden state into four streams, repeats the normalized token embedding for each stream, concatenates per stream, then applies the learned projection:
+
+```text
+H = reshape(RMSNorm(h_t; nextn.hnorm), [2048, 4])
+E = repeat(RMSNorm(e_(t+1); nextn.enorm), 4 streams)
+R0 = reshape(eh_proj(concat(E, H; channel axis)), [2048, 4])
+```
+
+The projection has 4096 input channels per stream pair and 2048 output channels; it is a dense learned fusion (`blk.40.nextn.eh_proj.weight`), not a direct sum. No `hc_count=1`/single hidden stream path applies: the GGUF has HC count 4 and width 8192.
+
+Block 40 then performs the Qwen4 HC attention mixer and HC FFN mixer on `R0`:
+
+1. `hc_attn_norm`, `hc_attn_down_inject`, and `hc_attn_up` form the HC attention input. The attention sublayer is full causal attention plus the QSA/indexer path, with this block's own KV and indexer cache. The QSA projections are `indexer.q_proj` / `indexer.k_proj`; full attention projections are `attn_q`, `attn_k`, `attn_v`, and `attn_output`. The Q/K norm tensors are per-head RMSNorm weights.
+2. The attention output is HC-injected into the four-stream residual.
+3. `hc_ffn_norm`, `hc_ffn_down_inject`, and `hc_ffn_up` form the HC FFN input. The FFN is MoE, not dense: 256 routed experts, top 8, plus one shared expert. The gate/up/down expert tensors are the three `ffn_*_exps` tensors; the `ffn_gate_inp` router selects routes, and the `ffn_*_shexp` tensors implement the shared SwiGLU expert and its sigmoid gate. Selected router weights are renormalized; the shared expert is added to the routed result.
+4. The resulting four-stream residual is flattened to 8192 and exported as `h_nextn`; this pre-head-mixer state seeds the next draft step. For logits, `nextn.hc_head_norm/down/up` mix the four streams to width 2048, then the shared model `output.weight` LM head produces vocabulary logits. No block-40-specific LM head or separate output norm tensor is present.
+
+The graph implementation is in llama.cpp `src/models/qwen4.cpp` (`graph_mtp`); tensor loading is in the same file's `load_arch_tensors`. The generic `common/speculative.cpp` MTP driver pairs each token with the previous position's `h_nextn`, samples a draft token, and feeds that token with the resulting `h_nextn` into the next decode. This model has exactly one trained MTP layer (`nextn_predict_layers=1`), so K=1, 2, or 3 drafts are **1, 2, or 3 autoregressive calls to the same block-40 head**, with its draft KV/cache growing across those calls. It is not three separately trained MTP heads. Draft length is bounded by the configured speculative limit and early stopping criteria.
+
+## Verification and losslessness
+
+Given draft distributions `q_i` and tokens `y_i`, the target main model evaluates the proposed sequence in a batched verification pass and supplies target distributions `p_i` at each position. For probabilistic rejection sampling, accept draft token `y_i` with probability `min(1, p_i(y_i)/q_i(y_i))`. At the first rejection, sample from the normalized residual distribution `max(0, p_i - q_i)` and stop using the remaining draft suffix. If all K drafts are accepted, sample the bonus token from the target distribution after the accepted prefix. This correction yields the same output distribution as sampling directly from the target (assuming the stored q/p distributions and sampler transformations correspond).
+
+For greedy decoding, accept a draft token exactly when it equals `argmax(p_i)`; on the first mismatch, emit `argmax(p_i)` and discard later draft tokens. If all K match, emit the target model's next argmax bonus token. Greedy matching is exact relative to the target's greedy sequence.
+
+## Weight traffic estimate
+
+For a one-token decode, count only weights that participate: all non-expert block tensors, shared-expert weights, and the selected 8/256 routed-expert slices. Applying that same rule to blocks 0–39 yields **2,619,511,296 bytes (2,498.16 MiB, 2.44 GiB)** of active trunk block weights per token. Block 40 yields **57,539,584 bytes (54.87 MiB)** per MTP draft token. The ratio is **2.20%** of one trunk token's active block-weight bytes. If measuring all weights resident rather than active expert slices, block 40 is 566.4 MiB versus 19.88 GiB for the 40 trunk blocks (2.78%).
+
+These are weight-byte estimates, not measured bandwidth or latency. A batched target verification of K draft positions reads the same trunk weight matrices over K token rows, so its matrix-weight traffic is approximately one trunk model's active weights while arithmetic scales with K; actual device traffic depends on batching, cache residency, quantized kernels, and routing. The comparison excludes global token embeddings/output weights and all runtime cache/activation memory on both sides.
+
+## Opt-in decode and GPU validation
+
+`ternshift run --mtp` enables the adaptive MTP drafter for greedy Qwen4 on Vulkan. It needs a supported MTP block and a Q6_K head shared with the GPU trunk. The CLI reserves space for the draft block and caches before sizing the expert slabs. `--mtp=off` selects plain greedy decode. The flag defaults to off.
+
+Run the decode matrix on the integrated build under the GPU lock. Record the build flags, execution profile, GPU state and both GGUF shards' page residency (`fincore`) before each run. The test uses the Balanced queue budget and aborts on a two-second fence timeout. Stop on zero active clocks, a ring timeout, an SMU error, or `failed ret is 65535` in the kernel log.
+
+```sh
+mise run shaders
+mise exec -- odin test src/model -o:speed -microarch:native \
+  -keep-executable -out:build/qwen4-spec-matrix \
+  -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
+  -define:ODIN_TEST_RANDOM_SEED=18 \
+  -define:ODIN_TEST_NAMES=model.test_qwen4_spec_decode_matrix
+TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=1024 build/qwen4-spec-matrix
+TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=8192 build/qwen4-spec-matrix
+```
+
+For each code, prose and chat prompt, compare the 64-token wall-clock rate of n-gram K=4, gated MTP K=1–3, and ungated MTP K=1 with plain device greedy. Each case runs one untimed plain decode from the prompt before measuring. Online promotions remain enabled by default. Set `TERNSHIFT_TEST_QWEN4_SPEC_FREEZE_L1=1` to freeze placement after that warmup.
+
+For matched residency, run each variant in a separate process with the same `TERNSHIFT_TEST_QWEN4_SPEC_CASE=code|prose|chat`, context, and `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE=performance`. Set `TERNSHIFT_TEST_QWEN4_SPEC_VARIANT=plain|mtp-k1|mtp-k2|mtp-k3` to select the timed variant. Both paths reserve the same MTP memory and accept the same optional cap in `TERNSHIFT_TEST_QWEN4_SPEC_SLAB_LIMIT`. The matrix uses the CLI heat profile and reports occupied slabs at load. Set `TERNSHIFT_TEST_QWEN4_SPEC_SEED_HEAT=1` to require populated seed slabs. Legacy mixed prefill/decode profiles are rejected and regenerate after a CLI decode session closes cleanly. Use `TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=512` with `TERNSHIFT_TEST_QWEN4_SPEC_PROMPT_FILE` for a custom short corpus.
+
+Run `model.test_qwen4_vk_prefill_verify_profiles_full` with `TERNSHIFT_TEST_QWEN4_BATCH_FULL=1` to check snapshot and rollback behavior and report teacher-forced perplexity, mean KL from plain decode to batched verify, and top-1 agreement on aligned prose and code tokens in both profiles. These metrics characterize the M=2 verifier. The wall-clock runs separately include drafting, verification and rollback. Evaluate the quality change against the speedup with the candidate's actual expert slab budget before changing the default. Smoke-test `run --mtp --metrics` against `run --mtp=off --metrics` on the same prompt, including ChatML turn termination.
+
+## GSQ-RCO greedy decode
+
+GSQ-RCO records 14 dense projections and three routed projections in Q4_K in block 40. The drafter uploads those bytes directly, along with the BF16 indexer, F32 norms and F32 router and shared gate. When the trunk has the same Q6_K output tensor resident, the drafter borrows its buffer. The CPU reference may quantize temporary activations to Q8_K during dot products.
+
+| Draft allocation at 64 resident experts | Expanded layout | Native layout |
+|---|---:|---:|
+| Dense Q4_K projection payloads | 35,368,960 B | 28,938,240 B |
+| Routed expert bank | 138,412,032 B | 113,246,208 B |
+| Router and shared gate payloads | 559,232 B | 2,105,344 B |
+
+The three payloads total 28.66 MiB less in the native layout. This allocation calculation excludes the shared head, caches, scratch and Vulkan driver overhead. The GPU bank still drafts from its resident subset. Compare its acceptance, PPL, KL and top-1 against the baseline under matched residency.
+
+The synthetic shader test exercises F32 routing and both activation and output strides of the batched Q4_K down projection. Set `TERNSHIFT_TEST_QWEN4_MTP_MODEL` to the first GSQ-RCO shard and run `model.qwen4_mtp_vk_f64_exactness` or `model.qwen4_mtp_vk_full_vocab_parity` to check the host-expert drafter on the full model. The decode matrix below exercises the resident GPU bank and reports its bytes alongside the driver VRAM delta.
+
+In the combined experiment, a prefill bucket already in a slab uses GEMM from six routed rows when all three projection pipelines support the shape. Smaller eligible buckets use grouped GEMV. Prefill promotions still upload before projection, and the nonresident offload tier keeps its 32-row minimum. Decode and verify keep their grouped selection rules. In a diagnostic run, `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY=1` reports `grouped_rows` and `slab_iq_gemm_rows` for full prefill. Nonzero values show both paths ran, independently of offload. `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_SHADERS=1` reports grouped `qwen4_moe_batched_*` dispatches during speculative decode. Disable profiling for throughput measurements.
+
+```bash
+dir="$HOME/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+export TERNSHIFT_TEST_QWEN4_SPEC_MODEL="$dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+export TERNSHIFT_TEST_QWEN4_SPEC_NGRAM="$dir/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+export TERNSHIFT_NO_DISK_CACHE=1
+mise run shaders
+mise run build --release
+build/ternshift run "$TERNSHIFT_TEST_QWEN4_SPEC_MODEL" --ngram "$TERNSHIFT_TEST_QWEN4_SPEC_NGRAM" \
+  --device vk --profile performance --ctx 64 --temp 0 --max-tokens 24 \
+  --prompt 'Count from one to twenty in English: one, two,' --mtp
+
+export TERNSHIFT_TEST_QWEN4_SPEC_FULL=1 TERNSHIFT_TEST_QWEN4_SPEC_PROFILE=performance
+export TERNSHIFT_TEST_QWEN4_SPEC_CONTEXT=128 TERNSHIFT_TEST_QWEN4_SPEC_CASE=code
+export TERNSHIFT_TEST_QWEN4_SPEC_SLAB_LIMIT=512 TERNSHIFT_TEST_QWEN4_SPEC_FREEZE_L1=1
+export TERNSHIFT_TEST_QWEN4_SPEC_VARIANT=mtp-k2,mtp-k3
+odin build src/model -build-mode:test -o:speed -microarch:native -out:build/gsq-matrix \
+  -define:ODIN_TEST_THREADS=1 -define:QWEN4_SPEC_BENCH_DECODE=24 \
+  -define:ODIN_TEST_NAMES=model.test_qwen4_spec_decode_matrix
+build/gsq-matrix
+TERNSHIFT_TEST_QWEN4_SPEC_QUALITY=1 TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY=1 build/gsq-matrix
+```
+
+On a Ryzen 7 5700X and RX 580, the 128-token code fixture gave these uninstrumented results over 24 decode tokens. Both runs froze the same placement after warmup (`44498b13ae4b8569`). `fincore` reported 3,554,511 trunk pages and 2,836 PLE pages resident before both runs. The comparison starts with working MTP and changes only the IQ3_S CPU dot kernel.
+
+| Measurement | Portable IQ3_S dot | AVX2 IQ3_S dot |
+|---|---:|---:|
+| Prefill, tok/s | 22.71 | 29.38 |
+| Plain, tok/s | 11.83 | 13.92 |
+| MTP K2, tok/s | 9.16 | 11.79 |
+| MTP K3, tok/s | 8.24 | 10.58 |
+| K2 verify, ms/round | 248.53 | 192.87 |
+| K3 verify, ms/round | 285.21 | 220.97 |
+
+All six decodes produced hash `76c3aa2716d1fdfd`. K2 accepted 13/20 drafts over ten rounds and K3 accepted 14/28 over ten rounds. Resident expert hits were 21.1% plain and 21.5% speculative. Measured card VRAM was 4,276 MiB after K2, with 512 trunk slabs and 64 draft experts. A separate diagnostic measured 206.47 to 157.73 CPU expert ms/K2 round. Across 32 aligned positions, M=4 plain/verifier PPL was 19.4134/19.6296, KL was 0.0298894 nats/token and top-1 agreement was 26/32 with both CPU kernels.
+
+The public CLI uses adaptive K2. In the 12-token counting smoke above, plain/MTP decode was 18.09/18.57 tok/s, prefill was 23.99/23.54 tok/s, and TTFT was 500.4/510.2 ms. MTP accepted 7/8 drafts with eight paused steps. The short run does not establish a CLI speed advantage. `--profile-vk` reports acceptance and verifier time for each round. A Balanced smoke peaked at 6,632 MiB total card use (50 ms sampling, 6,656 MiB ceiling). The legacy UD-Q4_K_S smoke accepted 6/7 drafts.
+
+===== FILE: docs/qwen4_spec.md =====
+# Qwen4 architecture and tokenizer reference
+
+## Dimensions and layer schedule
+
+The observed GGUF identifies architecture `qwen4exp`, with 41 blocks including one MTP block. The trunk has 40 layers (`0..39`); block 40 is the MTP layer (L40). Model width is 2048, vocabulary 248320, 16 attention heads, 2 KV heads, and Q/K/V head width 256. RoPE rotates 64 dimensions, uses IMROPE with sections `[11,11,10,0]`, base `1e7`, and epsilon `1e-6`.
+
+Trunk layers where `layer % 4 != 3` are recurrent Gated DeltaNet layers: 30 layers. Layers where `layer % 4 == 3` are full-attention layers with QSA indexer: 10 layers. MTP block 40 is a full-attention + QSA block, with its own KV and indexer cache; it is not part of the 40-layer trunk. MTP is a separate context and accepts the flattened four-stream hidden state from the trunk.
+
+## Four-stream Hyper-Connections
+
+Residual state is `[2048,4,T]`, initialized as four copies of token embeddings. Each attention and FFN mixer has a stream norm, down/inject projection and up projection. Norm is per stream over 2048 channels; flattening is stream-major (`s*2048+c`). The low-rank projection is scaled by `1/4`, split into 256 down channels and four injection gates. Apply SiLU to down channels, project back through `w_up`, then sigmoid-gate and average the four streams:
+
+```text
+mixed[c,t] = 1/4 * Σ(s=0..3) normed[c,s,t] * sigmoid(gate[c,s,t])
+inject[s,t] = 2 * sigmoid(inject_logits[s,t])
+residual[c,s,t] += mixer_output[c,t] * inject[s,t]
+```
+
+The final output mixer has no injection projection and replaces a conventional output norm. Before MTP, trunk state is flattened to `[8192,T]`. MTP normalizes token embedding at width 2048 and hidden state at width 8192, combines/repeats them across streams, projects to four streams, runs the L40 attention and MoE mixers, then applies its head mixer and output projection.
+
+## Recurrent Gated DeltaNet
+
+Each recurrent layer projects to Q/K/V plus gate in one `attn_qkv_gate` projection. Q and K each have 16 heads × 128; V and gate each have 32 × 128. `ssm_beta_alpha` produces 32 sigmoid beta values and 32 alpha values. Per-head decay input is `ssm_a * softplus(alpha + ssm_dt.bias)`, where `ssm_a=-exp(A_log)`.
+
+The causal depthwise convolution has kernel 4 and 8192 channels, with three cached columns. SiLU follows the convolution. Q and K are L2-normalized per 128-element head (`x / sqrt(sum(x²)+1e-6)`); V is not normalized. The recurrent state is `[128,128,32]` per layer. For each token and value head:
+
+```text
+S *= exp(g)
+delta[j] = (v[j] - Σ(i) S[i,j] * k[i]) * beta
+S[i,j] += k[i] * delta[j]
+out[j] = Σ(i) S[i,j] * q[i] / sqrt(128)
+```
+
+The output is RMSNormed with `ssm_norm`, multiplied by `sigmoid(z)` (not SiLU), reshaped to 4096 channels and projected back to width 2048.
+
+## Full attention and QSA
+
+Full-attention Q is projected as `[256,16]` per token, where each head consists of 256 query values and 256 gate values. Q and K receive per-head RMSNorm before RoPE; V receives neither. Attention output is multiplied by `sigmoid(gate)` before `attn_output` projection. Scale is `1/sqrt(256)`.
+
+QSA uses an indexer query with four 128-dimensional heads and a 128-dimensional key. Keys are grouped in pools of four. A pool key is the mean of its four raw keys, then RMSNormed and RoPE-encoded at the first member's position. The indexer query is projected, RMSNormed and RoPE-encoded. Per-pool score is the sum over four heads of `relu(q·k)/sqrt(128)`. Select up to 512 pools, then attend to their four token cells and the up to three live tail cells. The selected mask replaces the normal causal mask; pool/tail construction provides causality. This observed GGUF has no indexer `weights_proj`, so indexer head weights are uniform.
+
+RoPE uses IMROPE pairing over the first 64 of 256 dimensions; dimensions 64–255 are copied. `sections=[11,11,10,0]`, base `1e7`, scale 1 and no YaRN extension. For text positions, the three spatial/time coordinates are equal, so the position encoding reduces to ordinary NEOX rotation on the active dimensions.
+
+## PLE: per-layer embedding at L1
+
+PLE runs before the L1 attention mixer. It hashes the current token and up to two previous tokens into 16 embedding heads: eight bigram heads and eight trigram heads. Hashes use the model's three 64-bit layer multipliers, head-specific offsets and vocabulary sizes. EOS and unavailable history truncate context; image positions use the configured image token. The table has shape `[128,160003584]` and is IQ4_NL in this GGUF.
+
+PLE projects keys, values and queries, applies per-stream RMS normalization and computes a signed square-root similarity gate. The repeated gated value is normalized, passed through a dilation-3 depthwise convolution with kernel 4, and added to the four-stream residual along with the gated value. Its nine-column history is cached per sequence and layer, so chunked prefill preserves convolution context.
+
+## MoE
+
+Every trunk and MTP block has 256 routed experts, top-8 selection, expert width 512, and a separate shared expert of width 512. The router softmax is taken over all 256 experts before top-8 selection; selected weights are renormalized. Each routed expert computes `down(silu(gate(x))*up(x))`. The shared expert uses the same SwiGLU form and is multiplied by a sigmoid shared gate before addition to the routed output. No expert grouping or router bias is used in the observed model.
+
+## Tokenizer: `gpt2` with `qwen4` pre-tokenizer
+
+Vocabulary size is 248320. `qwen4` selects the `QWEN35` pre-tokenizer regex:
+
+```regex
+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+
+```
+
+The GGUF sets `ignore_merges=true` and `clean_spaces=false`. Exact whole-piece vocabulary matches take a tiktoken-style short-circuit and emit as one token; pieces without an exact match use merge ranks. These observed files declare no BOS token and `add_bos_token=false`; EOS is token 248046 (`<|im_end|>`), pad is 248044 (`<|endoftext|>`). Tokenizer examples and exact prompt IDs are in [baseline_metrics.md](baseline_metrics.md).
+
+===== FILE: docs/shaders.md =====
+# Shaders and kernel layout
+
+All GPU kernels are written in [Bento](https://github.com/shokado/shokado) and compiled to SPIR-V by the pinned Shokado toolchain vendored in `third_party/shokado`. There is no GLSL. Kernels are generic parts that take the quant format, shape and execution mode as compile-time features, so one optimization serves every model and format that uses the part.
+
+## Build
+
+```sh
+mise run shaders        # (sources in shaders/, build in scripts/shaders) builds the Bento compiler (bento-lib) and every SPIR-V variant under build/shaders
+```
+
+`scripts/shaders` compiles the shared libraries first, then runs one fragment per kernel family from `scripts/lib/shaders/` (`attn`, `gather`, `gemm`, `gemv`, `moe`, `norm`, `quant`, `recurrent`). Every kernel is linked once per feature set and validated with `spirv-val`:
+
+- three Vulkan environments: 1.2 (`build/shaders/`), 1.3 and 1.4 (`build/shaders/vulkan1.3/`, `vulkan1.4/`). The runtime picks the bundle from the enabled device features and limits, never from the vendor or device name.
+- three subgroup modes per kernel: `Native` (default file name), `_subgroup` and `_portable`, selected from the device's subgroup size and supported operations.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `shaders/lib/quant_decode.bento` | one set of weight decoders for all supported GPU quant formats (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32 and the IQ family); every GEMV and GEMM links against it |
+| `shaders/lib/matvec_core.bento` | the shared matrix-vector core: dense, split, expert gate/up and down, indexed and multi-column variants |
+| `shaders/lib/gemm_core.bento` | the shared tiled GEMM core for prefill, including routed and grouped expert GEMMs |
+| `shaders/lib/attn_core.bento` | shared attention loops (decode and prefill, sliding window clamp) |
+| `shaders/lib/{norm_core,reduce,rope,subgroups,topk}.bento` | RMSNorm, reductions, RoPE, subgroup abstraction (`Native`/`Subgroup`/`Portable`) and top-k selection |
+| `shaders/kernels/gemv.bento`, `gemv_split.bento` | decode matrix-vector kernels, instantiated per format and geometry (single-token decode, multi-token verify windows, expert and indexed forms); the split variant serves short-N matrices |
+| `shaders/kernels/gemm.bento` | prefill GEMM, instantiated per format |
+| `shaders/kernels/attn_gqa.bento`, `attn_qsa.bento`, `qk_norm_rope.bento` | LFM3 grouped-query attention, Qwen4 sparse attention (QSA), fused Q/K norm, RoPE and KV store |
+| `shaders/kernels/gdn.bento`, `gdn_verify.bento` | Qwen4 Gated DeltaNet recurrence for prefill, decode and short verify windows |
+| `shaders/kernels/hc.bento`, `hc_rows.bento` | Qwen4 Hyper-Connections stages |
+| `shaders/kernels/moe_route.bento`, `moe_plan.bento`, `moe_combine.bento` | expert routing, dispatch planning and the weighted combine |
+| `shaders/kernels/norm.bento`, `norm_scalar.bento`, `ple.bento`, `gather.bento`, `argmax.bento` | normalization, per-layer embeddings, embedding gather, greedy argmax |
+
+Rules for changing kernels (also in `AGENTS.md`): extend a shared part rather than adding a model-specific kernel, keep every supported quant format working (a format without a tuned path falls back to the generic one), and record a measurement in the commit when a specialized variant is added.
+
+## Toolchain
+
+`third_party/shokado` holds the pinned upstream Bento/Shokado sources (`PINNED_REVISION`, `SHA256SUMS`, MIT license in `COPYRIGHT`). `mise run bento-lib` verifies the checksum, builds `libternshift_bento.so` and the `bento-compile` driver with `clang`, and compiles Bento's `std` module. Missing Bento or Vulkan features that the engine needs are tracked in `third_party/shokado/FEATURE_REQUESTS.md`; what the compiler supports on the target GPUs is in [bento/capability-matrix.md](bento/capability-matrix.md).
+
+===== FILE: docs/task-evals.md =====
+# Task evaluations
+
+The runner is a shell script (`scripts/eval`) that needs `jq`, `curl` and `sha256sum`. Grading the generated Python also needs Bubblewrap, `/usr/bin/python3` and working unprivileged user namespaces; the candidate code is the only thing that ever runs under Python. `mise run eval` builds the release binary first.
+
+```sh
+mise run eval /path/to/lfm3.gguf --output build/lfm3-reference.json
+mise run eval /path/to/lfm3.gguf --reference build/lfm3-reference.json --output build/lfm3-current.json
+mise run eval /path/to/qwen4-first-shard.gguf --ngram /path/to/ngram.gguf --output build/qwen4-reference.json
+```
+
+Options: `--quick` (22 items), `--needle-32k` (adds the 32K needle item, Qwen4 only), `--reference result.json`, `--engine ternshift|llamacpp`, `--accuracy exact|fast`, `--threads N`, `--offline`. `scripts/eval --self-test` checks the grading and statistics logic without a model.
+
+`--quick` runs 22 items for a smoke check. Use `--offline` after the first download. The runner fetches only pinned JSONL and Parquet files and checks their hashes. It keeps those files under `build/eval-data/`. `--binary` selects another checkout's build of `ternshift` with `infer-batch` support. `--accuracy exact|fast` and `--threads` are available for controlled comparisons. Runs use Vulkan Performance and include model load, inference and grading in wall time. Use the same model, threads, page cache and expert residency when comparing build times.
+
+The default run has 87 items. The optional `--needle-32k` adds one Qwen4 item in a separate session. Start with the default suite for the 15-minute Qwen4 budget. The RX 580 planning estimates were 1–3 minutes for LFM3 and 5–10 minutes for Qwen4.
+
+## Tasks
+
+| Task | Full | Quick | Scoring |
+|---|---:|---:|---|
+| Maritaca AI ENEM 2022–2024 | 48 | 12 | Highest conditional log probability of A–E |
+| Maritaca AI POSCOMP 2022–2023 | 32 | 6 | Highest conditional log probability of A–E |
+| Arithmetic | 2 | 1 | Exact normalized number |
+| Portuguese and English factual QA | 2 | 1 | Normalized name with documented variants in the grader |
+| JSON tool call | 1 | 1 | Strict JSON object and expected arguments |
+| Python function | 1 | 1 | Six input/output cases in a sandboxed subprocess |
+| 8K needle retrieval | 1 | 0 | Exact normalized code from a record ⅜ into the prompt |
+
+Exam choices use the same prefill row. `infer-batch` verifies that appending each answer letter preserves the prompt tokenization and adds exactly one distinct token. It reports each continuation's log probability under the full vocabulary softmax conditioned on the prompt. This follows [lm-evaluation-harness's likelihood-based multiple-choice format](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/task_guide.md). Generation uses single-step greedy decoding, short token limits and the explicit empty thinking block from both models' chat templates. The JSON case tests a defined text representation of a tool call. The Python subprocess receives the generated code and test inputs. The runner checks returned values against expected outputs on the host. Bubblewrap isolates the PID, user and network namespaces and mounts the Python runtime read-only. Resource limits and a three-second wall timeout bound execution.
+
+The fixed [item IDs](../testdata/eval/selection.json) cover four ENEM domains from each year and three POSCOMP subject areas from each year. Selection ranks eligible IDs by `SHA256("ternshift-task-eval-v1:" + item_id)`. Eligibility requires a valid label, a question and five nonempty options within 2,200 combined characters. For ENEM, use question ranges 11–45, 46–90, 91–135 and 136–180. Select four text items per stratum, except that each natural sciences group replaces its fourth item with the first fully described image item from the accessible exam. For POSCOMP, use the image-free items with matching subject tags and letter-prefixed options. Select 5 mathematics, 6 computer fundamentals and 5 technology items per year. Quick mode uses the first ID in each stratum. The subset uses domain and reasoning coverage as proxies for difficulty. [tinyBenchmarks](https://arxiv.org/abs/2402.14992) uses model response panels to estimate item difficulty and dis

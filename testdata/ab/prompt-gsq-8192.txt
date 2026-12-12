@@ -1,0 +1,286 @@
+
+===== FILE: AGENTS.md =====
+# Odin project standards
+
+- Keep Odin code idiomatic, formatted with tabs, and free of unnecessary semicolons.
+- Keep package files together by directory; document multi-file packages in `doc.odin`.
+- Prefer explicit types, ownership, and error handling. Keep bounds checks enabled outside measured release builds.
+- Keep imports and package dependencies small and acyclic.
+
+## Strict gates
+
+Tasks are executable scripts in `scripts/` (mise file tasks); `mise tasks` lists them and `mise run <task> --help` shows their flags.
+
+- Any code change: `mise run check` and `mise run test`.
+- Pointer, allocator, container or foreign-memory code: also `mise run test --asan`.
+- Kernels, the engine or model code: also `mise run test --models` (runs the integration tests that load real LFM3 and Qwen4 models on the GPU; needs `TERNSHIFT_MODEL_DIR`).
+- Documentation-only changes need no gates.
+
+Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run shaders` (`build` runs it first).
+
+## Package map
+
+- `src/gguf`: GGUF model file parsing
+- `src/quant`: quantized tensor formats and operations
+- `src/tokenizer`: text tokenization
+- `src/tensor`: tensor storage and operations
+- `src/cpu`: CPU execution backends
+- `src/vk`: Vulkan integration
+- `src/model`: model loading and execution
+- `src/modeldir`: model file lookup for integration tests (`TERNSHIFT_MODEL_DIR`)
+
+## Future portability direction
+
+- Review architecture and kernel changes toward one distribution per host OS and architecture, with runtime selection among compatible implemented kernels.
+- Determine CPU legality from the CPU and OS-enabled ISA state, and Vulkan legality from enabled features, subgroups, and device limits. Do not select kernels by hardware name or vendor ID.
+- Keep legality separate from measured performance: first filter to legal kernels, then choose among them using measurements for the workload and device.
+- Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
+- Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
+
+## Repository content
+
+- The repository is public. Everything in it, code, tests, scripts and docs, must work and make sense for someone who clones it on another machine.
+- Never reference paths or files that exist only on one machine: home directories, `~/.cache`, `/tmp` outputs, local model folders, other local checkouts or agent worktrees and handoff notes. Code finds models and data through CLI options, environment variables or XDG directories, and tests skip with a clear message when a model is not configured.
+- If a file is needed to understand or reproduce something, commit it to the repository, but only when it is important to the project. Otherwise put the relevant fact in the text (a number, a commit id, an upstream URL) instead of pointing at the file.
+
+## Pre-release freedom
+
+- The engine has no release and no users yet. Backward compatibility is not a constraint: rewrite or refactor internals, file names, kernel structure, CLI details and APIs whenever it makes the engine faster, more efficient or simpler to maintain. The rules in the other sections still apply.
+
+## Model weights as stored
+
+- Run every model as it is on disk. The GGUF's quantization was chosen per tensor for quality; the engine does not second-guess it.
+- Never change a weight's precision or format implicitly: no requantizing, downcasting (F32 to BF16/F16) or converting to another quant type at load, upload or run time unless the user asked for it with a CLI option. Changing the byte layout is allowed only when every value decodes to exactly the same number, as with padding, reordering or interleaving blocks.
+- Precision options are opt-in CLI flags that are off by default, documented in `--help` and named after what they change. Examples are a KV cache type, as in llama.cpp `--cache-type-k/-v`, and a tensor override. Environment variables may exist for experiments, but they are not a user-facing precision option.
+- Performance work optimizes the engine for the formats the model ships with: kernels, shaders, scheduling and memory movement. A speedup that depends on changing the weights does not count as a performance result.
+
+## Shared kernels
+
+- Keep as few kernels as possible. Build them from generic Bento parts that take the quant format, width and shape as parameters, so that one optimization serves every model family and format that uses that part.
+- When LFM3 and Qwen4 (or two formats) compute the same thing in separate shaders, extract the common part into `shaders/lib` and have both use it. Prefer extending a shared kernel over adding a model-specific one.
+- `shaders/` holds only Bento sources (`kernels/`, `lib/`). The build, including the variant list per kernel family, lives in `scripts/shaders` and `scripts/lib/shaders/`.
+- A model-specific or format-specific variant is allowed only when a measurement shows the shared version cannot reach the same speed. Record that measurement in the commit.
+- Every quant format the engine supports stays supported, so a GGUF from Hugging Face or one the user quantized runs even when it is not the fastest path. Consolidation and optimization must not drop a format, and a format with no optimized path falls back to a slower generic one. The current test and benchmark models (LFM3-1.7B-BR Q4_K_S and Qwen4-35B-A3B GSQ-RCO IQ3_XXS) only keep test rounds short; they do not limit support.
+
+## Testing requirements
+
+- Add focused `@(test)` procedures for observable behavior and regressions.
+- Keep tests deterministic and run them with `ODIN_TEST_THREADS=1`.
+- Model-loading tests are skipped unless `mise run test --models` is used, so every test still lives in the tree and runs in one of the three modes.
+
+## Resource profiles and benchmarks
+
+- The engine has two runtime profiles: `Balanced` (default) and `Performance` (CLI `--profile balanced|performance`).
+- `Balanced` is not a set of hard caps. It uses as much of the hardware as it can, but must never saturate the machine or freeze the desktop; coexistence with other apps is left to the OS (low scheduling and I/O priority, short GPU submissions, VRAM/RAM sized from what is free with a small margin).
+- `Performance` takes the whole machine.
+- Quality and speed are a trade-off, not exact gates: no bitwise parity is required. Judge quality by PPL, KLD and top-1 agreement against the speed gained.
+- Regressions follow the same trade-off. A slowdown in any metric (prefill, decode, MTP, Balanced, VRAM, latency) is acceptable only when it buys a much larger gain elsewhere. Every change reports before/after for the metrics it can affect, measured on matched conditions (same residency, heat, page cache, profile, uninstrumented), and names any regression with its justification.
+- Heat skews back-to-back runs: a GPU that warms up throttles, so the last run of a series reads slow. Before each timed run, let the GPU cool to a fixed starting temperature (read its hwmon sensor), record the start and end temperature with the result, and alternate the order of the builds being compared. When a pair differs by more than the expected noise, cool down and rerun it before calling it a regression or a gain.
+- Label every decode number with its decoding mode: plain, `--mtp N` or `--draft N`, with the draft acceptance rate when drafting is on. Compare plain with plain and each speculative mode with the same mode.
+- Log GPU metrics during every timed run, for example with `radeontop -d <log> -i 1` on AMD (busy %, VRAM, memory and shader clocks). Report mean busy %, the lowest and mean clocks and peak VRAM with the result. A clock drop below the profile's set clock marks throttling; rerun that run after cooling.
+- Kernel and engine performance changes land with a `mise run ab --quick` report against the current main pasted in the commit message. Any REGRESSION flag in it needs a fix or an explicit justification under the trade-off rule above.
+- Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
+
+## Shared hardware lock (agents)
+
+CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` test suites) need the orchestrator's lock. One holder at a time. Unit tests (`mise run test`), `mise run check` and builds do not need it; `mise run test --models` and `mise run eval` do.
+
+- Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
+- After: ask `FREE <task>` with the result in one line.
+- Keep every message to the orchestrator short, caveman style.
+- While iterating, run only the focused tests for the code you changed (`-test-name:` filter). Run the full gates once, right before committing; never run two full gate runs at the same time.
+
+## Branches and landing (agents)
+
+- Only the orchestrator moves shared bookmarks/branches (`main`, `dev`). Subagents never move, reset or delete them.
+- Subagents commit on their own bookmark (`su3h7am/<task>`), rebased onto the current `main`, and report the commit id. The orchestrator lands it by fast-forward.
+- `main` only moves forward: the new commit must contain the previous `main` (`git merge-base --is-ancestor <old-main> <new>`).
+
+===== FILE: README.md =====
+# Ternshift
+
+**Adaptive inference. Hardware-aware by design.**
+
+Ternshift is a local LLM inference engine written in Odin. It runs GGUF models on native CPU kernels and Vulkan compute, with a software-managed memory hierarchy (VRAM, system RAM, disk) so models larger than VRAM still run on consumer hardware without taking over the machine.
+
+> Run the model. Keep your machine yours.
+
+Status: pre-release. The engine runs two model families, LFM3 and Qwen4 (35B-A3B, mixture of experts). Interfaces, flags and file names can still change.
+
+## What it does
+
+- **Hybrid execution.** Dense layers and resident experts run on the GPU, the rest on the CPU, with expert slabs promoted and evicted by access pattern over an asynchronous transfer ring.
+- **Weights run as stored.** The engine never requantizes, downcasts or converts a weight at load or run time. Precision changes are opt-in CLI flags (for example `--accuracy fast` for Q8_0 router tables).
+- **Two resource profiles.** `balanced` (default) uses as much of the machine as it can without freezing the desktop: low scheduling and I/O priority, short GPU submissions, memory sized from what is free. `performance` takes the whole machine.
+- **Speculative decoding.** Prompt-lookup drafting (`--draft N`) for LFM3 and the model's own multi-token-prediction head (`--mtp N`) for Qwen4; every drafted token is verified by the target model.
+- **Observability.** `--metrics`, `--metrics-json` and `--profile-vk` report prefill and decode speed, submission timing, residency and GPU time per shader.
+
+## Requirements
+
+- Linux on x86-64 (the CPU kernels use AVX2/FMA when available).
+- A Vulkan 1.2+ compute-capable GPU and driver (RADV, tested on an RX 580 / Polaris; other devices are selected by enabled features and limits, never by name). `ternshift devices` lists what the engine sees.
+- [mise](https://mise.jdx.dev), the Odin compiler (nightly), `clang`, and SPIRV-Tools (`spirv-val`, `spirv-opt`, `spirv-as`, `spirv-dis`). `mise run eval` also needs `jq`, `curl` and Bubblewrap.
+
+## Build
+
+```sh
+mise run shaders           # compile and validate the Bento compute shaders into build/shaders (build runs it first)
+mise run build --release   # optimized binary: build/ternshift (-o:speed -microarch:native)
+mise run build             # debug binary with bounds checks: build/ternshift-debug
+```
+
+## Run
+
+```sh
+build/ternshift devices
+build/ternshift inspect model.gguf
+build/ternshift run model.gguf --prompt "Explain stable sorting." --max-tokens 256
+build/ternshift run model.gguf --chat --device vk --profile performance --ctx 4096
+build/ternshift bench model.gguf --pp 512 --tg 128
+build/ternshift perplexity model.gguf --file testdata/baselines/ppl_corpus.txt
+```
+
+Useful `run` options: `--device auto|vk|cpu`, `--profile balanced|performance`, `--ctx N`, `--threads N`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--draft N` (LFM3, 1 to 4), `--mtp N` (Qwen4), `--metrics`. `ternshift --help` lists every command and option.
+
+Qwen4 models ship a trunk GGUF plus a separate ngram table. Pass the first shard of a split model and the sibling shards open with it, or pass the second file explicitly:
+
+```sh
+build/ternshift inspect ./trunk-00001-of-00002.gguf --ngram ./tables/ngram.gguf
+```
+
+## Models and formats
+
+- **Families:** LFM3 (CPU or whole-model Vulkan executor) and Qwen4-35B-A3B (hybrid CPU + Vulkan MoE executor). Architecture-specific notes: [LFM3](docs/lfm3_spec.md), [Qwen4](docs/qwen4_spec.md), [Qwen4 MTP](docs/qwen4_mtp_spec.md).
+- **Quantization:** Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32 and the IQ family (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) run on CPU and GPU. Block layouts are in [docs/quant_spec.md](docs/quant_spec.md). A format without a tuned kernel falls back to a slower generic path; no supported format is dropped.
+- **Where to get models:** any GGUF of a supported family from Hugging Face, or one you quantized yourself.
+
+## Testing
+
+```sh
+mise run check            # strict type check and style gates for every package
+mise run test             # fast unit tests; no model files needed
+mise run test --asan      # the same under AddressSanitizer (pointer and allocator changes)
+mise run test --models    # also the integration tests that load real models on the GPU
+mise run eval model.gguf  # fixed task evaluation (see docs/task-evals.md)
+```
+
+`mise run test` needs no model file: the integration tests that read a real GGUF print a one-line `SKIPPED:` message and pass. `mise run test --models` runs them, built with `-o:speed -microarch:native` because debug inference is far too slow, and needs `TERNSHIFT_MODEL_DIR`. Layout:
+
+```text
+$TERNSHIFT_MODEL_DIR/
+  LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf
+  Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+  Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
+```
+
+Run with `TERNSHIFT_MODEL_DIR=/path/to/models mise run test --models`. The lookup lives in `src/modeldir`. Quality tests compare against llama.cpp reference fixtures: small ones are committed in `testdata/baselines`, large ones are generated by `scripts/baselines` into `TERNSHIFT_BASELINES` or the XDG cache.
+
+## Environment
+
+| Variable | Use |
+|---|---|
+| `TERNSHIFT_MODEL_DIR` | root of local GGUF files for integration tests and benchmark drivers |
+| `TERNSHIFT_BASELINES` | directory of generated quality fixtures (default `$XDG_CACHE_HOME/ternshift/baselines`) |
+| `TERNSHIFT_NO_DISK_CACHE=1` | do not read or write the on-disk caches (Vulkan pipeline cache, saved residency profile; default location `$XDG_CACHE_HOME/ternshift`) |
+| `ODIN_TEST_THREADS` | test threads; use 1 for deterministic runs |
+
+## Benchmarks and documentation
+
+Benchmark protocol: matched conditions, Performance profile when comparing engines, GPU cooled to a fixed start temperature, decode numbers labeled with the decoding mode (see [AGENTS.md](AGENTS.md)). Metrics collection: [docs/performance-metrics.md](docs/performance-metrics.md); task evaluations: [docs/task-evals.md](docs/task-evals.md); reference fixtures: [docs/baseline_metrics.md](docs/baseline_metrics.md).
+
+Design references: [shaders and kernel layout](docs/shaders.md), [Bento capability matrix](docs/bento/capability-matrix.md), [Vulkan notes](docs/odin_vulkan_notes.md), [decode buffer ownership](docs/qwen4-decode-buffer-audit.md). Contributor rules (Odin style, gates, weights as stored, shared kernels) are in [AGENTS.md](AGENTS.md).
+
+## Architecture in brief
+
+| Tier | Storage | Role |
+|---|---|---|
+| L1 | GPU VRAM | hot, performance-critical tensors and resident experts |
+| L2 | system RAM | CPU-resident weights, GPU staging, evicted expert slabs |
+| L3 | SSD / NVMe | disk-backed weights loaded on demand |
+
+A residency manager promotes and demotes data by access frequency, transfer cost and the current memory budget. For mixture-of-experts models only a few experts are active per token, so hot experts stay in VRAM while the CPU executes cold ones, and promotion never changes which experts the router selects. Compute shaders are written in Bento and compiled to SPIR-V variants per Vulkan version and subgroup capability; kernels are shared across models and formats.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `third_party/shokado` keeps its upstream MIT license.
+
+===== FILE: docs/baseline_metrics.md =====
+# Reference baselines
+
+These are llama.cpp reference measurements from 2026-12-07/08, not ternshift performance results. Host: Ryzen 7 5700X (8C/16T), 31 GiB RAM, RX 580 Polaris 10 with 8192 MiB VRAM. Vulkan desktop idle use was about 997–1056 MiB. Benchmark runs used llama.cpp build 13023 (`78c06833d`), `-p 512 -n 128 -r 3`, CPU `-t 8`, and a 0.2 s VRAM sampler. Values are mean ± run standard deviation.
+
+## Throughput targets
+
+| Model / mode | Prompt processing, tok/s | Generation, tok/s | Peak RSS | Peak VRAM |
+|---|---:|---:|---:|---:|
+| LFM3 Q4_K_S CPU, `-ngl 0 -t 8` | 305.10 ± 1.24 | 34.73 ± 0.68 | 1142 MiB | 1459 MiB |
+| LFM3 Q4_K_S Vulkan, `-ngl 99` | 1046.63 ± 16.73 | 135.47 ± 0.24 | 1135 MiB | 2281 MiB (Δ1284 MiB) |
+| LFM3 Polaris-4K CPU | 281.29 ± 20.60 | 34.28 ± 0.92 | 1157 MiB | 1475 MiB |
+| LFM3 Polaris-4K Vulkan | 1039.10 ± 10.12 | 135.23 ± 0.11 | 1147 MiB | 2293 MiB (Δ1296 MiB) |
+| Qwen4 CPU, `-ngl 0 -t 8` | 141.62 ± 2.50 (pp512) | 9.75 ± 0.05 | 21954 MiB | 1938 MiB |
+| Qwen4 hybrid, `-ngl 99 -ncmoe 36` | 169.24 ± 2.79 (pp512); 69.02 ± 1.52 (pp128) | 20.69 ± 0.05 (tg128); 20.49 ± 0.18 (tg32) | 21753 MiB | 5794 MiB (Δ4797 MiB) |
+
+Qwen4 CPU pp128 is substantially slower than pp512: 24.74 ± 0.19 tok/s in the combined run, 55.88 ± 3.52 standalone. Always record prompt size. Qwen4's 31.82 GiB model is mmap-backed and partly disk-fed on this 22 GiB-available host; RSS approached 22 GiB without swap growth. Its max-fit probe at `-ncmoe 33` reached 6836 MiB VRAM and leaves little desktop headroom; `-ncmoe 36` is the measured hybrid target.
+
+TTFT reference for `/completion`, `n_predict=32`, prompt about 500 tokens, `-fa off`: LFM3 Q4_K_S CPU 1782 ms / 34.8 tok/s; Vulkan 517 ms / 111.0 tok/s; Qwen4 CPU 6916 ms / 9.8 tok/s; Qwen4 hybrid 3599 ms / 19.2 tok/s. TTFT and llama-bench generation use different run protocols and should not be compared as one measurement.
+
+## Perplexity targets
+
+| Model / mode | PPL | Wall | Peak RSS |
+|---|---:|---:|---:|
+| LFM3 Q4_K_S CPU | **8.8788 ± 0.76593** | 7.1 s | 1268 MiB |
+| LFM3 Polaris-4K CPU | **8.9271 ± 0.77208** | 7.0 s | 1280 MiB |
+| Qwen4 hybrid `-ngl 99 -ncmoe 36` | **3.7869 ± 0.27851** | 31.7 s | 21759 MiB |
+
+Reference corpus: 1728 words / 10,344 bytes; 2195 LFM3 tokens or 2142 Qwen4 tokens. Evaluation used context 512, three chunks, batch and ubatch 512, eight CPU threads, `-fa off`.
+
+## Tokenizer fixtures
+
+Both LFM3 variants use the same 128000-token `gpt2/lfm2` tokenizer and produce identical IDs. Qwen4 uses 248320-token `gpt2/qwen4`; all three observed models disable BOS insertion.
+
+| Prompt | LFM3 Q4_K_S / Polaris-4K | Qwen4 |
+|---|---|---|
+| p1, Portuguese question | 15 tokens | 13 tokens |
+| p2, Python Fibonacci | 24 (last ID 514, `)\n`) | 26 |
+| p3, fox and rocket | 13 | 16 |
+| p4, leading spaces, tabs and blank lines | 8 | 7 |
+| p5, parsed special-token text | 10 | 16 |
+| p5 with special parsing disabled | 33 | 36 |
+
+Selected exact IDs: LFM3 p1 `[38513,519,20,12511,9,11448,1304,107100,14915,13086,854,41267,1760,1434,22]`; p2 `[3162,8474,7946,4673,360,1288,316,787,316,927,229,26,3080,8474,7946,21,25,17,1510,8474,7946,21,26,514]`. Qwen4 p1 `[41304,1886,11,27429,0,17467,2295,235635,19820,945,68825,209510,13]`; p2 `[727,15336,1393,1590,198,262,460,307,413,307,361,220,17,745,15336,1393,12,16,8,478,15336,1393,12,17,8,198]`. Full arrays and special-token IDs are retained in `testdata/baselines/tokens.txt`.
+
+Special IDs used by fixtures: LFM3 BOS 124894 `<|startoftext|>`, EOS 124900 `<|im_end|>`, pad 124893 `<|pad|>`, `<|im_start|>` 124899, `<think>` 124901. Qwen4 EOS 248046 `<|im_end|>`, pad 248044 `<|endoftext|>`, `<|im_start|>` 248045, `<think>` 248068; tokenizer has no BOS ID.
+
+## Logits fixtures and verification rules
+
+Saved logits were generated with `llama-debug --save-logits` and `-fa off`. `logits_summary.txt` reports these first-token references:
+
+| Fixture | Prompt tokens | Last prompt ID | Argmax | Top-1 minus top-2 |
+|---|---:|---:|---:|---:|
+| LFM3 Q4_K_S c1 | 15 | 22 | 480 | 0.0110 (unstable near-tie) |
+| LFM3 Q4_K_S c2 | 24 | 17 | 1510 | 3.4177 |
+| LFM3 Polaris-4K c1 | 15 | 22 | 124900 (EOS) | 0.7099 |
+| LFM3 Polaris-4K c2 | 24 | 17 | 1510 | 2.9514 |
+| Qwen4 hybrid c1 | 13 | 13 | 271 | 2.0795 |
+| Qwen4 hybrid c2 | 25 | 8 | 271 | 1.3975 |
+
+Apply these three verification rules:
+
+1. **Pin flash attention.** Set `-fa off` or `-fa on` explicitly in every reference command. Tool defaults differ: on Polaris c2, completion with `-fa on` and server with `-fa off` produced different continuations.
+2. **Control the final newline.** `llama-completion -f` and `llama-debug -f` strip a trailing newline; server completion and `llama-tokenize` preserve it. The byte changes prompt tokenization and subsequent logits. Canonical c1/c2 files have no trailing newline.
+3. **Compare logits, not long greedy strings.** Use the saved `logits/*.bin` files and KL divergence (`llama-perplexity --kl-divergence --kl-divergence-base ...`) for regression checks. Do not use print-only `eval-callback` or unstable 64-token c1 greedy output as the acceptance reference. LFM3 Q4_K_S c1's top two logits differ by only 0.011; c2 has a stable 3.4-logit gap.
+
+Reference artifacts: `testdata/baselines/` (`ppl_corpus.txt`, `tokens.txt`, `logits_summary.txt`, `prompts/`) and `logits/<tag>/*.bin` in the cache directory described below. Perf repeatability was typically ±0.5% for generation; VRAM should be compared as a delta because compositor idle use moves by about 1 GiB.
+
+## Where the fixtures live
+
+Two halves, resolved the same way in every quality test (`src/model/quality_fixtures_test.odin`):
+
+| Half | Location | Regenerated by |
+|---|---|---|
+| Prompts, corpus, token ids, logits summary | `testdata/baselines/`, committed | `scripts/baselines` |
+| Saved logits (`logits/<tag>/*.bin`) and the optional Qwen4 CPU mirror | `${TERNSHIFT_BASELINES:-${XDG_CACHE_HOME:-$HOME/.cache}/ternshift/baselines}`, never committed | `scripts/baselines` |
+
+A relative `TERNSHIFT_BASELINES` is ignored, like `XDG_CACHE_HOME`. With neither variable set and no `HOME`, the root falls back to `/tmp/ternshift/baselines`.
+
+`scripts/baselines [all|lfm3|qwen]` rewrites the cache directory and the derived text fixtures with the exact command lines above (`-fa off`, `-t 8`, `-c 512`, `-n 1` for one saved row, prompts without a trailing newline). The `qwen` half runs the 31.82 GiB model as the measured hybrid (`-ngl 99 -nc

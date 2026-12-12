@@ -27,7 +27,8 @@ usage: scripts/bench-main [--candidate REV|--candidate-bin BIN --candidate-shade
                           [--lfm PATH] [--qwen PATH] [--qwen-ngram PATH]
 
 Runs the quick matrix (2K: LFM3 plain/draft4, Qwen4 plain/mtp2/mtp3) on one
-revision in automatic residency under the same protocol as scripts/ab, then
+revision in steady-state automatic residency (shared warm-up-trained
+profile) under the same protocol as scripts/ab, then
 appends one numbers-only row (commit, date, medians by mode) to
 docs/perf-history.md.
 USAGE
@@ -118,17 +119,17 @@ row=$(jq -rn -L "$AB_LIB" --argjson records "$records_json" --arg commit "$commi
 	def med($k): ab_case_medians($records; $k; "reference");
 	def num: ab_fmt(1);
 	def acc:
-		if .acceptance_rate == null then "—"
-		else "\(.acceptance_rate * 100 | floor)%/\(.accepted_per_round | num)" end;
-	"| \($date) | \($commit) | \(med("lfm3 2K plain auto").prefill | num) | \(med("lfm3 2K plain auto").decode | num) | \(med("lfm3 2K --draft 4 auto") | acc) | \(med("qwen4 2K plain auto").prefill | num) | \(med("qwen4 2K plain auto").decode | num) | \(med("qwen4 2K --mtp 2 auto") | acc) | \(med("qwen4 2K --mtp 3 auto") | acc) |"')
+		"\(.decode | num) (\(.acceptance_rate * 100 | round)%, \(.accepted_per_round | num))";
+	"| \($date) | \($commit) | \(med("lfm3 2K plain auto").prefill | num) | \(med("lfm3 2K plain auto").decode | num) | \(med("lfm3 2K --draft 4 auto") | acc) | \(med("qwen4 2K plain auto-shared").prefill | num) | \(med("qwen4 2K plain auto-shared").decode | num) | \(med("qwen4 2K --mtp 2 auto-shared") | acc) | \(med("qwen4 2K --mtp 3 auto-shared") | acc) |"')
 if [ ! -f "$HISTORY" ]; then
 	cat >"$HISTORY" <<'EOF'
 # Performance history
 
-Quick matrix (`mise run bench-main`), automatic residency, Performance profile,
+Quick matrix (`mise run bench-main`), steady-state automatic
+residency (shared warm-up-trained profile, page cache warmed), Performance profile,
 median of reps, tok/s. Numbers only — no machine-local paths.
 
-| date | commit | lfm3 2K prefill | lfm3 plain | lfm3 draft4 (acc) | qwen4 2K prefill | qwen4 plain | qwen4 mtp2 (acc/round) | qwen4 mtp3 (acc/round) |
+| date | commit | lfm3 2K prefill | lfm3 plain | lfm3 draft4 decode (acc, per round) | qwen4 2K prefill | qwen4 plain | qwen4 mtp2 decode (acc, per round) | qwen4 mtp3 decode (acc, per round) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 EOF
 fi

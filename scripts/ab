@@ -4,6 +4,7 @@
 #USAGE flag "--full" help="full matrix: plain at 2K/8K/32K, speculative modes at 2K/8K"
 #USAGE flag "--plan" help="print the plan and exit without touching the GPU"
 #USAGE flag "--self-test" help="check parsing, statistics, regression flag and plan generation without a GPU"
+#USAGE flag "--regen-prompts" help="regenerate testdata/ab prompts from tracked src/docs files and verify no local paths"
 #USAGE flag "--reference <rev>" help="reference commit (default main)"
 #USAGE flag "--candidate <rev>" help="candidate commit (default HEAD)"
 #USAGE flag "--reference-bin <path>" help="prebuilt reference binary (with --reference-shaders)"
@@ -113,7 +114,7 @@ EOF
 		"$(jq '[.[] | select(.model=="qwen4") | .residency] | all(. == "frozen")' <<<"$cases")"
 	expect "full matrix plain sizes" '2048,8192,32768' \
 		"$(ab_cases_json false 2 frozen | jq -r '[.[] | select(.mode=="plain" and .model=="qwen4") | .n] | join(",")')"
-	expect "prompt bytes lfm 2k" 7323 "$(ab_prompt_bytes lfm3 2048)"
+	expect "prompt file lfm 2k bytes" 7323 "$(stat -c%s "$(ab_prompt_file /nonexistent lfm3 2048)")"
 	local plan; plan=$(AB_SINGLE=false ab_render_plan true 3 256 8 main HEAD "lfm3=x")
 	expect "plan total" true "$([ "${plan##*total timed runs: }" != "$plan" ] && echo true || echo false)"
 	expect "plan total value" 36 "$(echo "$plan" | sed -n 's/.*total timed runs: \([0-9]*\).*/\1/p')"
@@ -134,6 +135,7 @@ while [ $# -gt 0 ]; do
 	-h | --help) usage; exit 0 ;;
 	--self-test) self_test; exit 0 ;;
 	--plan) PLAN=true ;;
+	--regen-prompts) ab_regen_prompts && ab_check_prompts; exit $? ;;
 	--quick) AB_QUICK=true ;;
 	--full) AB_QUICK=false ;;
 	--reference) REFERENCE_REV=${2:?}; shift ;;

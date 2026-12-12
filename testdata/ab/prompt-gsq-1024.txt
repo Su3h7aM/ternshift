@@ -1,0 +1,59 @@
+
+===== FILE: AGENTS.md =====
+# Odin project standards
+
+- Keep Odin code idiomatic, formatted with tabs, and free of unnecessary semicolons.
+- Keep package files together by directory; document multi-file packages in `doc.odin`.
+- Prefer explicit types, ownership, and error handling. Keep bounds checks enabled outside measured release builds.
+- Keep imports and package dependencies small and acyclic.
+
+## Strict gates
+
+Tasks are executable scripts in `scripts/` (mise file tasks); `mise tasks` lists them and `mise run <task> --help` shows their flags.
+
+- Any code change: `mise run check` and `mise run test`.
+- Pointer, allocator, container or foreign-memory code: also `mise run test --asan`.
+- Kernels, the engine or model code: also `mise run test --models` (runs the integration tests that load real LFM3 and Qwen4 models on the GPU; needs `TERNSHIFT_MODEL_DIR`).
+- Documentation-only changes need no gates.
+
+Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run shaders` (`build` runs it first).
+
+## Package map
+
+- `src/gguf`: GGUF model file parsing
+- `src/quant`: quantized tensor formats and operations
+- `src/tokenizer`: text tokenization
+- `src/tensor`: tensor storage and operations
+- `src/cpu`: CPU execution backends
+- `src/vk`: Vulkan integration
+- `src/model`: model loading and execution
+- `src/modeldir`: model file lookup for integration tests (`TERNSHIFT_MODEL_DIR`)
+
+## Future portability direction
+
+- Review architecture and kernel changes toward one distribution per host OS and architecture, with runtime selection among compatible implemented kernels.
+- Determine CPU legality from the CPU and OS-enabled ISA state, and Vulkan legality from enabled features, subgroups, and device limits. Do not select kernels by hardware name or vendor ID.
+- Keep legality separate from measured performance: first filter to legal kernels, then choose among them using measurements for the workload and device.
+- Preserve useful portable and alternative kernels for future model families and devices. RX 580 and Zen 3 remain present tuning focuses.
+- Treat this as future review direction, not a current guarantee or a requirement to implement it in unrelated changes.
+
+## Repository content
+
+- The repository is public. Everything in it, code, tests, scripts and docs, must work and make sense for someone who clones it on another machine.
+- Never reference paths or files that exist only on one machine: home directories, `~/.cache`, `/tmp` outputs, local model folders, other local checkouts or agent worktrees and handoff notes. Code finds models and data through CLI options, environment variables or XDG directories, and tests skip with a clear message when a model is not configured.
+- If a file is needed to understand or reproduce something, commit it to the repository, but only when it is important to the project. Otherwise put the relevant fact in the text (a number, a commit id, an upstream URL) instead of pointing at the file.
+
+## Pre-release freedom
+
+- The engine has no release and no users yet. Backward compatibility is not a constraint: rewrite or refactor internals, file names, kernel structure, CLI details and APIs whenever it makes the engine faster, more efficient or simpler to maintain. The rules in the other sections still apply.
+
+## Model weights as stored
+
+- Run every model as it is on disk. The GGUF's quantization was chosen per tensor for quality; the engine does not second-guess it.
+- Never change a weight's precision or format implicitly: no requantizing, downcasting (F32 to BF16/F16) or converting to another quant type at load, upload or run time unless the user asked for it with a CLI option. Changing the byte layout is allowed only when every value decodes to exactly the same number, as with padding, reordering or interleaving blocks.
+- Precision options are opt-in CLI flags that are off by default, documented in `--help` and named after what they change. Examples are a KV cache type, as in llama.cpp `--cache-type-k/-v`, and a tensor override. Environment variables may exist for experiments, but they are not a user-facing precision option.
+- Performance work optimizes the engine for the formats the model ships with: kernels, shaders, scheduling and memory movement. A speedup that depends on changing the weights does not count as a performance result.
+
+## Shared kernels
+
+- Keep as few kernels as possible. Build them from generic Bento parts that take the quant format, width and shape as parameters, so that one optimization serves every model family a

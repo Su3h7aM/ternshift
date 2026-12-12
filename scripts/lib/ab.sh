@@ -11,7 +11,6 @@
 AB_LIB=${AB_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 AB_ROOT=${AB_ROOT:-$(cd "$AB_LIB/../.." && pwd)}
 AB_BUILD_FLAGS="-o:speed -microarch:native -no-bounds-check"
-AB_CORPUS=$AB_ROOT/testdata/baselines/ppl_corpus.txt
 AB_FAULT_RE='ring[^[:cntrl:]]*timeout|gpu reset|device lost|did not signal its fence|VK_ERROR_DEVICE_LOST|amdgpu[^[:cntrl:]]*(fault|timeout|reset)'
 
 ab_die() { echo "ab: $*" >&2; exit 1; }
@@ -19,7 +18,8 @@ ab_die() { echo "ab: $*" >&2; exit 1; }
 # ---- case matrix ---------------------------------------------------------
 # ab_cases_json QUICK REPS RESIDENCY_MODE -> JSON array of cases.
 # RESIDENCY_MODE=frozen gives Qwen4 the frozen map and LFM3 automatic;
-# =auto gives every case automatic residency (bench-main).
+# =auto gives Qwen4 steady-state automatic residency (auto-shared:
+# shared warm-up-trained profile) and LFM3 automatic (bench-main).
 ab_cases_json() {
 	local quick=$1 reps=$2 mode=$3
 	local plain_sizes spec_sizes
@@ -30,7 +30,9 @@ ab_cases_json() {
 		def size_label: {"1024": "1K", "2048": "2K", "8192": "8K", "32768": "32K"}[tostring];
 		def ctx: (. + 256) * 5 / 4 | floor + 512;
 		def residency_of($model):
-			if $mode == "frozen" and $model == "qwen4" then "frozen" else "auto" end;
+			if $mode == "frozen" and $model == "qwen4" then "frozen"
+			elif $mode == "auto" and $model == "qwen4" then "auto-shared"
+			else "auto" end;
 		def case($model; $n; $mode_name; $label):
 			{n: $n, size: ($n | size_label), ctx: ($n | ctx), model: $model, mode: $mode_name,
 			 mode_label: $label, residency: residency_of($model), reps: $reps, informational: false,
@@ -62,7 +64,7 @@ ab_render_plan() { # QUICK REPS DECODE_TOKENS THREADS REFERENCE_LABEL CANDIDATE_
 		echo "models: $*"
 		echo "protocol: warm page cache for all shards; cool GPU edge to <=60 C before each timed run; alternate arm order per rep; radeontop -i 1 per run; kernel-log watchdog aborts on faults; $decode timed decode tokens per run (greedy, temp 0, seed 1, no chat template)"
 		if [ "$AB_SINGLE" = true ]; then
-			echo "qwen4 residency: automatic (fresh cold cache per run, no freeze)"
+			echo "qwen4 residency: steady-state automatic (shared warm-up-trained profile, live promotions, no freeze)"
 		else
 			echo "qwen4 residency: seeded training run (reference) -> identical frozen slab-map snapshot per timed run (--freeze-residency, map hash printed and verified per run); plus one automatic-residency run per arm (informational)"
 		fi
@@ -131,24 +133,52 @@ ab_find_model() { # MODEL_DIR FILENAME -> path or empty
 	find "$1" -name "$2" -type f 2>/dev/null | sort | head -n1
 }
 
-# Prompt bytes per (model, nominal) matching the old baseline token counts.
-ab_prompt_bytes() {
-	case "$1:$2" in
-	lfm3:1024) echo 4421 ;; lfm3:2048) echo 7323 ;; lfm3:8192) echo 26862 ;; lfm3:32768) echo 106585 ;;
-	qwen4:1024) echo 4554 ;; qwen4:2048) echo 6649 ;; qwen4:8192) echo 23412 ;; qwen4:32768) echo 100423 ;;
-	*) echo 7340 ;;
-	esac
+# Protocol prompts are committed under testdata/ab/, regenerated from files
+# tracked in this repo only (scripts/ab --regen-prompts): concatenated
+# src/**/*.odin then docs/*.md + AGENTS.md/README.md in sorted order, lines
+# matching the forbidden pattern dropped, cut to the nominal byte budget.
+# Key by model: lfm3 -> lfm, qwen4 -> gsq.
+AB_PROMPT_FORBIDDEN='/ho''me/|\.t''3/|\.loc''al/|inci''dent|ternshift''-bench'
+
+ab_regen_prompts() {
+	local bytes_lfm3_1024=4421 bytes_lfm3_2048=7323 bytes_lfm3_8192=26862 bytes_lfm3_32768=106585
+	local bytes_qwen4_1024=4554 bytes_qwen4_2048=6649 bytes_qwen4_8192=23412 bytes_qwen4_32768=100423
+	local corpus; corpus=$(mktemp)
+	(cd "$AB_ROOT" && git ls-files 'src/**/*.odin' 'docs/*.md' 'AGENTS.md' 'README.md' | LC_ALL=C sort) |
+		while IFS= read -r f; do
+			[ -f "$AB_ROOT/$f" ] || continue
+			printf '\n===== FILE: %s =====\n' "$f"
+			grep -vE "$AB_PROMPT_FORBIDDEN" "$AB_ROOT/$f" || true
+		done >"$corpus"
+	local total; total=$(stat -c%s "$corpus")
+	local key model n bytes
+	for spec in "lfm3 lfm 1024 $bytes_lfm3_1024" "lfm3 lfm 2048 $bytes_lfm3_2048" \
+		"lfm3 lfm 8192 $bytes_lfm3_8192" "lfm3 lfm 32768 $bytes_lfm3_32768" \
+		"qwen4 gsq 1024 $bytes_qwen4_1024" "qwen4 gsq 2048 $bytes_qwen4_2048" \
+		"qwen4 gsq 8192 $bytes_qwen4_8192" "qwen4 gsq 32768 $bytes_qwen4_32768"; do
+		set -- $spec; model=$1; key=$2; n=$3; bytes=$4
+		[ "$total" -ge "$bytes" ] || { echo "ab: tracked corpus ($total bytes) too small for prompt $key-$n ($bytes)" >&2; return 1; }
+		head -c "$bytes" "$corpus" >"$AB_ROOT/testdata/ab/prompt-$key-$n.txt"
+		echo "prompt-$key-$n.txt: $bytes bytes"
+	done
+	rm -f "$corpus"
 }
 
-ab_prompt_file() { # OUT MODEL NOMINAL -> deterministic prompt by repeating the committed corpus
-	local out=$1 model=$2 n=$3 bytes reps
-	bytes=$(ab_prompt_bytes "$model" "$n")
-	reps=$((bytes / 1024 / 10 + 2))
-	mkdir -p "$out/prompts"
-	local file="$out/prompts/$model-$n.txt"
-	if [ ! -f "$file" ]; then
-		{ for _ in $(seq 1 "$reps"); do cat "$AB_CORPUS"; done; } | head -c "$bytes" >"$file"
+ab_check_prompts() {
+	if grep -rnE "$AB_PROMPT_FORBIDDEN" "$AB_ROOT"/testdata/ab/prompt-*.txt; then
+		echo "ab: forbidden pattern in committed prompts" >&2; return 1
 	fi
+	return 0
+}
+ab_prompt_file() { # OUT MODEL NOMINAL -> committed prompt path
+	local model=$2 n=$3 key
+	case "$model" in
+	lfm3) key=lfm ;;
+	qwen4) key=gsq ;;
+	*) key=$model ;;
+	esac
+	local file=$AB_ROOT/testdata/ab/prompt-$key-$n.txt
+	[ -f "$file" ] || { AB_FAULT="missing protocol prompt $file"; return 1; }
 	printf '%s\n' "$file"
 }
 
@@ -326,6 +356,12 @@ ab_run_once() {
 	if [ "$model" = qwen4 ] && [ "$residency" = frozen ] && [ -n "$AB_SEED_SNAPSHOT" ]; then
 		rm -rf "$cache_home"; mkdir -p "$cache_home"
 		cp -r "$AB_SEED_SNAPSHOT"/* "$cache_home/" 2>/dev/null || true
+	elif [ "$residency" = auto-shared ]; then
+		# Steady-state automatic residency (bench-main): one shared cache
+		# home the untimed warm-up trains and every timed rep reuses, like
+		# a user running the model repeatedly. No freeze, live promotions.
+		cache_home=$AB_OUT/cache-auto
+		mkdir -p "$cache_home"
 	else
 		mkdir -p "$cache_home"; envs+=("TERNSHIFT_NO_DISK_CACHE=1")
 	fi
