@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+#MISE description="A/B benchmark two revisions on the fixed quick/full matrix (frozen Qwen4 residency, cooling, radeontop)"
+#USAGE flag "--quick" help="landing matrix: 2K only (default)"
+#USAGE flag "--full" help="full matrix: plain at 2K/8K/32K, speculative modes at 2K/8K"
+#USAGE flag "--plan" help="print the plan and exit without touching the GPU"
+#USAGE flag "--self-test" help="check parsing, statistics, regression flag and plan generation without a GPU"
+#USAGE flag "--reference <rev>" help="reference commit (default main)"
+#USAGE flag "--candidate <rev>" help="candidate commit (default HEAD)"
+#USAGE flag "--reference-bin <path>" help="prebuilt reference binary (with --reference-shaders)"
+#USAGE flag "--reference-shaders <dir>" help="reference shader directory"
+#USAGE flag "--candidate-bin <path>" help="prebuilt candidate binary (with --candidate-shaders)"
+#USAGE flag "--candidate-shaders <dir>" help="candidate shader directory"
+#USAGE flag "--reps <n>" help="timed reps per arm (default 3)" default="3"
+#USAGE flag "--decode-tokens <n>" help="timed decode tokens per run (default 256)" default="256"
+#USAGE flag "--threads <n>" help="CPU threads (default 8)" default="8"
+#USAGE flag "--out <dir>" help="output directory outside the repo (default XDG cache ternshift/ab/<stamp>)"
+#USAGE flag "--lfm <path>" help="LFM3 GGUF (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--qwen <path>" help="Qwen4 GSQ first shard (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--qwen-ngram <path>" help="Qwen4 ngram companion GGUF (default: sibling of the trunk)"
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+AB_LIB=$ROOT/scripts/lib
+# shellcheck source=lib/ab.sh
+. "$AB_LIB/ab.sh"
+
+usage() {
+	cat <<'USAGE'
+usage: scripts/ab [--quick|--full] [--reference REV|--candidate REV]
+                  [--reference-bin BIN --reference-shaders DIR]
+                  [--candidate-bin BIN --candidate-shaders DIR]
+                  [--reps N] [--decode-tokens N] [--threads N] [--out DIR]
+                  [--lfm PATH] [--qwen PATH] [--qwen-ngram PATH]
+       scripts/ab --plan        print the plan without touching the GPU
+       scripts/ab --self-test   check the logic without a GPU
+
+Compares two revisions on the fixed matrix under matched conditions:
+Performance profile, warmed page cache, GPU edge cooled to <=60 C before
+every timed run, alternating arm order, radeontop per run, kernel-log
+watchdog. Both arms share one frozen Qwen4 expert slab map (verified per
+run) plus one automatic-residency run. Writes ab-report.md (pasteable, no
+local paths) and ab-result.json outside the repo. Exit 1 on REGRESSION.
+Models come from TERNSHIFT_MODEL_DIR or --lfm/--qwen/--qwen-ngram.
+USAGE
+}
+
+AB_SINGLE=false
+AB_QUICK=true
+AB_REPS=3
+AB_DECODE_TOKENS=256
+AB_THREADS=8
+AB_COOL_TARGET_C=60
+AB_COOL_TIMEOUT_S=600
+AB_TIMEOUT_S=1800
+AB_BUILD_TIMEOUT_S=1800
+AB_OUT=
+AB_LFM=; AB_QWEN=; AB_NGRAM=
+REFERENCE_BIN=; REFERENCE_SHADERS=; CANDIDATE_BIN=; CANDIDATE_SHADERS=
+REFERENCE_REV=main; CANDIDATE_REV=HEAD
+PLAN=false
+
+self_test() {
+	local failures=0
+	expect() { # NAME EXPECTED ACTUAL
+		if [ "$2" = "$3" ]; then echo "ok   $1"; else
+			echo "FAIL $1: expected [$2] got [$3]"; failures=$((failures + 1))
+		fi
+	}
+	local errfile; errfile=$(mktemp)
+	cat >"$errfile" <<'EOF'
+run [vk]: pp1974 340.60 tok/s | tg256 36.40 tok/s | TTFT 5900.0 ms | Peak RSS 8192 MiB
+MTP: 18/24 drafts accepted, 3 paused steps, 100.0 MiB of buffers including rollback
+MTP rounds: 12 rounds, mean 1.00 ms (draft 0.10, verify 0.80, commit 0.10); 0 M=1 steps, mean 0.00 ms
+residency frozen: slabs 1500, map 0123456789abcdef
+EOF
+	expect "rate line" \
+		'{"decode_tok_s":36.40,"decode_tokens":256,"peak_rss_mib":8192,"prefill_tok_s":340.60,"prompt_tokens":1974,"ttft_ms":5900.0}' \
+		"$(ab_parse_rate "$errfile" | jq -cS .)"
+	expect "empty rate line" null "$(echo nothing >"$errfile"; ab_parse_rate "$errfile")"
+	cat >"$errfile" <<'EOF'
+MTP: 18/24 drafts accepted, 3 paused steps, 1.0 MiB
+MTP rounds: 12 rounds, mean 1.00 ms
+EOF
+	expect "mtp acceptance" '{"acceptance_rate":0.75,"accepted":18,"accepted_per_round":1.5,"drafted":24,"paused_steps":3,"rounds":12}' \
+		"$(ab_parse_acceptance "$errfile" mtp3 | jq -cS .)"
+	echo "Prompt lookup: 40/80 drafts accepted (50.0%), 80 steps, 1.50 tokens/step" >"$errfile"
+	expect "draft acceptance rate" 0.5 "$(ab_parse_acceptance "$errfile" draft4 | jq -r .acceptance_rate)"
+	expect "draft accepted per round" 0.5 "$(ab_parse_acceptance "$errfile" draft4 | jq -r .accepted_per_round)"
+	expect "plain has no acceptance" null "$(ab_parse_acceptance "$errfile" plain)"
+	echo "residency frozen: slabs 1500, map 0123456789abcdef" >"$errfile"
+	expect "residency line" '{"map":"0123456789abcdef","slabs":1500}' \
+		"$(ab_parse_residency "$errfile" | jq -cS .)"
+	local topline='1700000000.5: bus 05, gpu 93.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 100.00% 2.000ghz, sclk 100.00% 1.340ghz'
+	printf '%s\n%s\n' "$topline" "$topline" >"$errfile"
+	expect "radeontop calm" false "$(ab_parse_radeontop "$errfile" 2.0 | jq .throttled)"
+	expect "radeontop peak vram" 7200.00 "$(ab_parse_radeontop "$errfile" 2.0 | jq .peak_vram_mib)"
+	for _ in 1 2 3 4 5; do echo "$topline" | sed 's/sclk 100.00% 1.340ghz/sclk 40.00% 1.000ghz/' >>"$errfile"; done
+	expect "radeontop throttle flag" true "$(ab_parse_radeontop "$errfile" 2.0 | jq .throttled)"
+	expect "radeontop empty" null "$(ab_parse_radeontop /dev/null 2.0)"
+	expect "median spread" '11/1' \
+		"$(jq -rn -L "$AB_LIB" 'include "ab"; [10,12,11] | ab_median_spread | "\(.median)/\(.spread)"')"
+	expect "regression clear drop" true \
+		"$(jq -cn -L "$AB_LIB" 'include "ab"; ab_compare([100,101,99];[94,95,96]) | .regression')"
+	expect "regression inside 2pct floor" false \
+		"$(jq -cn -L "$AB_LIB" 'include "ab"; ab_compare([100,101,99];[99,99,99]) | .regression')"
+	expect "regression explained by spread" false \
+		"$(jq -cn -L "$AB_LIB" 'include "ab"; ab_compare([95,105,100];[90,100,95]) | .regression')"
+	expect "kernel diff ordering" 'b' \
+		"$(jq -rn -L "$AB_LIB" 'include "ab"; ab_kernel_diff({prefill:{a:1},decode:{b:2,c:0.5}};{prefill:{a:1.5},decode:{b:1,d:0.25}}) | .decode[0].kernel')"
+	local cases; cases=$(ab_cases_json true 3 frozen)
+	expect "quick matrix modes" '5' "$(jq 'length' <<<"$cases")"
+	expect "quick matrix qwen frozen" true \
+		"$(jq '[.[] | select(.model=="qwen4") | .residency] | all(. == "frozen")' <<<"$cases")"
+	expect "full matrix plain sizes" '2048,8192,32768' \
+		"$(ab_cases_json false 2 frozen | jq -r '[.[] | select(.mode=="plain" and .model=="qwen4") | .n] | join(",")')"
+	expect "prompt bytes lfm 2k" 7323 "$(ab_prompt_bytes lfm3 2048)"
+	local plan; plan=$(AB_SINGLE=false ab_render_plan true 3 256 8 main HEAD "lfm3=x")
+	expect "plan total" true "$([ "${plan##*total timed runs: }" != "$plan" ] && echo true || echo false)"
+	expect "plan total value" 36 "$(echo "$plan" | sed -n 's/.*total timed runs: \([0-9]*\).*/\1/p')"
+	local tmpdir; tmpdir=$(mktemp -d)
+	local hwmon=$tmpdir/card9/device/hwmon/hwmon3
+	mkdir -p "$hwmon" "$tmpdir/card0/device/hwmon/hwmon0"
+	printf 'amdgpu\n' >"$hwmon/name"; printf 'edge\n' >"$hwmon/temp1_label"; printf '46000\n' >"$hwmon/temp1_input"
+	printf 'something-else\n' >"$tmpdir/card0/device/hwmon/hwmon0/name"
+	printf 'edge\n' >"$tmpdir/card0/device/hwmon/hwmon0/temp1_label"; printf '30000\n' >"$tmpdir/card0/device/hwmon/hwmon0/temp1_input"
+	expect "edge temp discovery" "$hwmon/temp1_input" "$(ab_find_edge_temp "$tmpdir")"
+	rm -rf "$tmpdir" "$errfile"
+	[ "$failures" -eq 0 ] || { echo "ab: $failures self-test check(s) failed" >&2; exit 1; }
+	echo "self-test passed"
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h | --help) usage; exit 0 ;;
+	--self-test) self_test; exit 0 ;;
+	--plan) PLAN=true ;;
+	--quick) AB_QUICK=true ;;
+	--full) AB_QUICK=false ;;
+	--reference) REFERENCE_REV=${2:?}; shift ;;
+	--candidate) CANDIDATE_REV=${2:?}; shift ;;
+	--reference-bin) REFERENCE_BIN=${2:?}; shift ;;
+	--reference-shaders) REFERENCE_SHADERS=${2:?}; shift ;;
+	--candidate-bin) CANDIDATE_BIN=${2:?}; shift ;;
+	--candidate-shaders) CANDIDATE_SHADERS=${2:?}; shift ;;
+	--reps) AB_REPS=${2:?}; shift ;;
+	--decode-tokens) AB_DECODE_TOKENS=${2:?}; shift ;;
+	--threads) AB_THREADS=${2:?}; shift ;;
+	--out) AB_OUT=${2:?}; shift ;;
+	--lfm) AB_LFM=${2:?}; shift ;;
+	--qwen) AB_QWEN=${2:?}; shift ;;
+	--qwen-ngram) AB_NGRAM=${2:?}; shift ;;
+	--cool-target-c) AB_COOL_TARGET_C=${2:?}; shift ;;
+	--cool-timeout) AB_COOL_TIMEOUT_S=${2:?}; shift ;;
+	--timeout) AB_TIMEOUT_S=${2:?}; shift ;;
+	*) echo "ab: unknown option $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+case "$AB_REPS" in '' | *[!0-9]* | 0) echo "ab: --reps must be a positive integer" >&2; exit 2 ;; esac
+
+model_root=${TERNSHIFT_MODEL_DIR:-}
+[ -n "$AB_LFM" ] || AB_LFM=$(ab_find_model "$model_root" "LFM3-1.7B-BR-Q4_K_S.gguf")
+[ -n "$AB_QWEN" ] || AB_QWEN=$(ab_find_model "$model_root" "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+if [ -z "$AB_NGRAM" ] && [ -n "$AB_QWEN" ] && [ -f "$(dirname "$AB_QWEN")/Qwen4-35B-A3B-ngram-Q8_0.gguf" ]; then
+	AB_NGRAM=$(dirname "$AB_QWEN")/Qwen4-35B-A3B-ngram-Q8_0.gguf
+fi
+model_labels() {
+	local s=""
+	s="lfm3=${AB_LFM:+$(basename "$AB_LFM")}"
+	[ -n "$AB_LFM" ] || s="lfm3=<missing: set TERNSHIFT_MODEL_DIR or pass --lfm>"
+	s="$s qwen4=${AB_QWEN:+$(basename "$AB_QWEN")}"
+	[ -n "$AB_QWEN" ] || s="$s<missing: set TERNSHIFT_MODEL_DIR or pass --qwen>"
+	if [ -n "$AB_NGRAM" ]; then s="$s qwen4_ngram=$(basename "$AB_NGRAM")"
+	elif [ -n "$AB_QWEN" ]; then s="$s qwen4_ngram=<sibling shard auto-opened by the engine>"; fi
+	printf '%s' "$s"
+}
+
+if [ "$PLAN" = true ]; then
+	ref_label=$REFERENCE_REV; [ -n "$REFERENCE_BIN" ] && ref_label="$REFERENCE_REV (binary: $REFERENCE_BIN)"
+	cand_label=$CANDIDATE_REV; [ -n "$CANDIDATE_BIN" ] && cand_label="$CANDIDATE_REV (binary: $CANDIDATE_BIN)"
+	ab_render_plan "$AB_QUICK" "$AB_REPS" "$AB_DECODE_TOKENS" "$AB_THREADS" "$ref_label" "$cand_label" "$(model_labels)"
+	exit 0
+fi
+
+[ -n "$AB_LFM" ] && [ -f "$AB_LFM" ] || { echo "ab: LFM3 model not found: set TERNSHIFT_MODEL_DIR or pass --lfm" >&2; exit 2; }
+[ -n "$AB_QWEN" ] && [ -f "$AB_QWEN" ] || { echo "ab: Qwen4 model not found: set TERNSHIFT_MODEL_DIR or pass --qwen" >&2; exit 2; }
+[ -z "$AB_NGRAM" ] || [ -f "$AB_NGRAM" ] || { echo "ab: ngram companion not found: $AB_NGRAM" >&2; exit 2; }
+command -v jq >/dev/null || { echo "ab: jq is required" >&2; exit 2; }
+
+if [ -z "$AB_OUT" ]; then
+	AB_OUT=${XDG_CACHE_HOME:-$HOME/.cache}/ternshift/ab/$(date -u +%Y%m%dT%H%M%SZ)
+fi
+case "$AB_OUT" in /*) ;; *) AB_OUT=$ROOT/$AB_OUT ;; esac
+builds_dir=$AB_OUT/builds
+mkdir -p "$builds_dir"
+
+ARM_NAMES=(reference candidate)
+ARM_BINS=(); ARM_SHADERS=(); ARM_LABELS=()
+ab_resolve_arm reference "$REFERENCE_REV" "$REFERENCE_BIN" "$REFERENCE_SHADERS" "$builds_dir"
+ARM_BINS+=("$ARM_BIN"); ARM_SHADERS+=("$ARM_SHADER"); ARM_LABELS+=("$ARM_LABEL")
+ab_resolve_arm candidate "$CANDIDATE_REV" "$CANDIDATE_BIN" "$CANDIDATE_SHADERS" "$builds_dir"
+ARM_BINS+=("$ARM_BIN"); ARM_SHADERS+=("$ARM_SHADER"); ARM_LABELS+=("$ARM_LABEL")
+
+cases_json=$(ab_cases_json "$AB_QUICK" "$AB_REPS" frozen)
+suite=quick; [ "$AB_QUICK" = true ] || suite=full
+ab_execute "$suite" "${ARM_LABELS[0]}" "${ARM_LABELS[1]}" "$cases_json" true
+exit $?

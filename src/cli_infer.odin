@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:hash"
 import "core:math"
 import "core:os"
 import "core:slice"
@@ -757,5 +758,19 @@ freeze_residency_requested :: proc(options: ^Options) -> bool {
 freeze_residency :: proc(session: ^Session) {
 	if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
 		model.qwen4_vk_hybrid_set_freeze_promotions(&engine.exec, true)
+		fmt.eprintfln(
+			"residency frozen: slabs %d, map %016x",
+			engine.exec.residency.used_slabs,
+			residency_map_hash(engine.exec.residency.slab_for_expert),
+		)
 	}
+}
+
+// residency_map_hash fingerprints a Qwen4 expert slab placement (one i32
+// slab index per expert) so benchmark harnesses can verify that two runs
+// froze the identical map. The same FNV-1a hash the spec bench prints for
+// its warmed placement.
+@(private)
+residency_map_hash :: proc(slab_for_expert: []i32) -> u64 {
+	return hash.fnv64a(slice.to_bytes(slab_for_expert))
 }

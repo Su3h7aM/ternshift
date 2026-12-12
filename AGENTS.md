@@ -76,6 +76,7 @@ Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run
 - Heat skews back-to-back runs: a GPU that warms up throttles, so the last run of a series reads slow. Before each timed run, let the GPU cool to a fixed starting temperature (read its hwmon sensor), record the start and end temperature with the result, and alternate the order of the builds being compared. When a pair differs by more than the expected noise, cool down and rerun it before calling it a regression or a gain.
 - Label every decode number with its decoding mode: plain, `--mtp N` or `--draft N`, with the draft acceptance rate when drafting is on. Compare plain with plain and each speculative mode with the same mode.
 - Log GPU metrics during every timed run, for example with `radeontop -d <log> -i 1` on AMD (busy %, VRAM, memory and shader clocks). Report mean busy %, the lowest and mean clocks and peak VRAM with the result. A clock drop below the profile's set clock marks throttling; rerun that run after cooling.
+- Kernel and engine performance changes land with a `mise run ab --quick` report against the current main pasted in the commit message. Any REGRESSION flag in it needs a fix or an explicit justification under the trade-off rule above.
 - Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
 
 ## Shared hardware lock (agents)

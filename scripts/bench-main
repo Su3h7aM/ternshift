@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+#MISE description="Quick matrix on one revision in automatic residency; appends one row to docs/perf-history.md"
+#USAGE flag "--candidate <rev>" help="commit (default HEAD)"
+#USAGE flag "--candidate-bin <path>" help="prebuilt binary (with --candidate-shaders)"
+#USAGE flag "--candidate-shaders <dir>" help="shader directory"
+#USAGE flag "--reps <n>" help="timed reps (default 3)" default="3"
+#USAGE flag "--decode-tokens <n>" help="timed decode tokens per run (default 256)" default="256"
+#USAGE flag "--threads <n>" help="CPU threads (default 8)" default="8"
+#USAGE flag "--out <dir>" help="output directory outside the repo"
+#USAGE flag "--history <path>" help="perf history file (default docs/perf-history.md)"
+#USAGE flag "--lfm <path>" help="LFM3 GGUF (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--qwen <path>" help="Qwen4 GSQ first shard (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--qwen-ngram <path>" help="Qwen4 ngram companion GGUF"
+#USAGE flag "--plan" help="print the plan and exit without touching the GPU"
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+AB_LIB=$ROOT/scripts/lib
+# shellcheck source=lib/ab.sh
+. "$AB_LIB/ab.sh"
+
+usage() {
+	cat <<'USAGE'
+usage: scripts/bench-main [--candidate REV|--candidate-bin BIN --candidate-shaders DIR]
+                          [--reps N] [--decode-tokens N] [--threads N]
+                          [--out DIR] [--history PATH]
+                          [--lfm PATH] [--qwen PATH] [--qwen-ngram PATH]
+
+Runs the quick matrix (2K: LFM3 plain/draft4, Qwen4 plain/mtp2/mtp3) on one
+revision in automatic residency under the same protocol as scripts/ab, then
+appends one numbers-only row (commit, date, medians by mode) to
+docs/perf-history.md.
+USAGE
+}
+
+AB_SINGLE=true
+AB_QUICK=true
+AB_REPS=3
+AB_DECODE_TOKENS=256
+AB_THREADS=8
+AB_COOL_TARGET_C=60
+AB_COOL_TIMEOUT_S=600
+AB_TIMEOUT_S=1800
+AB_BUILD_TIMEOUT_S=1800
+AB_OUT=
+AB_LFM=; AB_QWEN=; AB_NGRAM=
+CANDIDATE_BIN=; CANDIDATE_SHADERS=
+CANDIDATE_REV=HEAD
+HISTORY=$ROOT/docs/perf-history.md
+PLAN=false
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-h | --help) usage; exit 0 ;;
+	--plan) PLAN=true ;;
+	--candidate) CANDIDATE_REV=${2:?}; shift ;;
+	--candidate-bin) CANDIDATE_BIN=${2:?}; shift ;;
+	--candidate-shaders) CANDIDATE_SHADERS=${2:?}; shift ;;
+	--reps) AB_REPS=${2:?}; shift ;;
+	--decode-tokens) AB_DECODE_TOKENS=${2:?}; shift ;;
+	--threads) AB_THREADS=${2:?}; shift ;;
+	--out) AB_OUT=${2:?}; shift ;;
+	--history) HISTORY=${2:?}; shift ;;
+	--lfm) AB_LFM=${2:?}; shift ;;
+	--qwen) AB_QWEN=${2:?}; shift ;;
+	--qwen-ngram) AB_NGRAM=${2:?}; shift ;;
+	--cool-target-c) AB_COOL_TARGET_C=${2:?}; shift ;;
+	--cool-timeout) AB_COOL_TIMEOUT_S=${2:?}; shift ;;
+	--timeout) AB_TIMEOUT_S=${2:?}; shift ;;
+	*) echo "bench-main: unknown option $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+case "$AB_REPS" in '' | *[!0-9]* | 0) echo "bench-main: --reps must be a positive integer" >&2; exit 2 ;; esac
+
+model_root=${TERNSHIFT_MODEL_DIR:-}
+[ -n "$AB_LFM" ] || AB_LFM=$(ab_find_model "$model_root" "LFM3-1.7B-BR-Q4_K_S.gguf")
+[ -n "$AB_QWEN" ] || AB_QWEN=$(ab_find_model "$model_root" "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+if [ -z "$AB_NGRAM" ] && [ -n "$AB_QWEN" ] && [ -f "$(dirname "$AB_QWEN")/Qwen4-35B-A3B-ngram-Q8_0.gguf" ]; then
+	AB_NGRAM=$(dirname "$AB_QWEN")/Qwen4-35B-A3B-ngram-Q8_0.gguf
+fi
+
+if [ "$PLAN" = true ]; then
+	ab_render_plan true "$AB_REPS" "$AB_DECODE_TOKENS" "$AB_THREADS" "$CANDIDATE_REV" "(single revision)" \
+		"lfm3=${AB_LFM:+$(basename "$AB_LFM")} qwen4=${AB_QWEN:+$(basename "$AB_QWEN")}"
+	exit 0
+fi
+
+[ -n "$AB_LFM" ] && [ -f "$AB_LFM" ] || { echo "bench-main: LFM3 model not found: set TERNSHIFT_MODEL_DIR or pass --lfm" >&2; exit 2; }
+[ -n "$AB_QWEN" ] && [ -f "$AB_QWEN" ] || { echo "bench-main: Qwen4 model not found: set TERNSHIFT_MODEL_DIR or pass --qwen" >&2; exit 2; }
+command -v jq >/dev/null || { echo "bench-main: jq is required" >&2; exit 2; }
+
+if [ -z "$AB_OUT" ]; then
+	AB_OUT=${XDG_CACHE_HOME:-$HOME/.cache}/ternshift/ab/$(date -u +%Y%m%dT%H%M%SZ)
+fi
+case "$AB_OUT" in /*) ;; *) AB_OUT=$ROOT/$AB_OUT ;; esac
+builds_dir=$AB_OUT/builds
+mkdir -p "$builds_dir"
+
+ARM_NAMES=(reference)
+ARM_BINS=(); ARM_SHADERS=(); ARM_LABELS=()
+ab_resolve_arm reference "$CANDIDATE_REV" "$CANDIDATE_BIN" "$CANDIDATE_SHADERS" "$builds_dir"
+ARM_BINS+=("$ARM_BIN"); ARM_SHADERS+=("$ARM_SHADER"); ARM_LABELS+=("$ARM_LABEL")
+
+cases_json=$(ab_cases_json true "$AB_REPS" auto)
+set +e
+ab_execute quick "${ARM_LABELS[0]}" null "$cases_json" false
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || { echo "bench-main: run aborted or failed (rc=$rc); history not updated" >&2; exit "$rc"; }
+
+commit=$(git -C "$ROOT" rev-parse --verify "${CANDIDATE_REV}^{commit}" 2>/dev/null | cut -c1-12)
+[ -n "$commit" ] || commit=$(git -C "$ROOT" rev-parse HEAD | cut -c1-12)
+records_json=$(jq -c .runs "$AB_RESULT_JSON")
+row=$(jq -rn -L "$AB_LIB" --argjson records "$records_json" --arg commit "$commit" \
+	--arg date "$(date -u +%F)" '
+	include "ab";
+	def med($k): ab_case_medians($records; $k; "reference");
+	def num: ab_fmt(1);
+	def acc:
+		if .acceptance_rate == null then "—"
+		else "\(.acceptance_rate * 100 | floor)%/\(.accepted_per_round | num)" end;
+	"| \($date) | \($commit) | \(med("lfm3 2K plain auto").prefill | num) | \(med("lfm3 2K plain auto").decode | num) | \(med("lfm3 2K --draft 4 auto") | acc) | \(med("qwen4 2K plain auto").prefill | num) | \(med("qwen4 2K plain auto").decode | num) | \(med("qwen4 2K --mtp 2 auto") | acc) | \(med("qwen4 2K --mtp 3 auto") | acc) |"')
+if [ ! -f "$HISTORY" ]; then
+	cat >"$HISTORY" <<'EOF'
+# Performance history
+
+Quick matrix (`mise run bench-main`), automatic residency, Performance profile,
+median of reps, tok/s. Numbers only — no machine-local paths.
+
+| date | commit | lfm3 2K prefill | lfm3 plain | lfm3 draft4 (acc) | qwen4 2K prefill | qwen4 plain | qwen4 mtp2 (acc/round) | qwen4 mtp3 (acc/round) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+EOF
+fi
+tmp_history=$(mktemp)
+awk -v commit="$commit" -v row="$row" '
+	BEGIN { replaced = 0 }
+	index($0, "| " commit " |") { print row; replaced = 1; next }
+	{ print }
+	END { if (!replaced) print row }
+' "$HISTORY" >"$tmp_history" && mv "$tmp_history" "$HISTORY"
+echo "appended $commit to $HISTORY"

@@ -6,6 +6,14 @@ import "core:testing"
 import model "./model"
 
 @(test)
+residency_map_hash_tracks_placement :: proc(t: ^testing.T) {
+	base := []i32{-1, 0, -1, 2}
+	testing.expect_value(t, residency_map_hash(base), residency_map_hash([]i32{-1, 0, -1, 2}))
+	testing.expect(t, residency_map_hash(base) != residency_map_hash([]i32{-1, 0, -1, 3}))
+	testing.expect(t, residency_map_hash(base) != residency_map_hash([]i32{-1, 0, -1}))
+}
+
+@(test)
 prompt_lookup_option_limits_draft_count :: proc(t: ^testing.T) {
 	maximum := model.LFM3_VK_SPEC_MAX_M - 1
 	valid := options_parse([]string{"model.gguf", "--draft=4"}, []string{"draft"})
