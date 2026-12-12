@@ -36,10 +36,6 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 			return
 		}
 	}
-	desktop := desktop_probe_open(mode)
-	defer if desktop != nil {
-		os.close(desktop)
-	}
 	configs := [?]struct {label: string, depth, active, shortlist: int, min_p: f32, ngram, gate: bool}{
 		{"ngram-k4", 0, 0, 0, 0, true, true},
 		{"mtp-k1", 1, 2, 16384, 0, false, false},
@@ -242,11 +238,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	if !testing.expect(t, executor.trunk_enabled, "matrix requires the GPU trunk") {
 		return
 	}
-	warmup_stamp := desktop_probe_stamp(desktop)
 	if warm_err := qwen4_vk_hybrid_warmup(&executor); !testing.expect_value(t, warm_err, Qwen4_Vk_Hybrid_Error.None) {
 		return
 	}
-	desktop_probe_phase(desktop, "executor warmup", warmup_stamp)
 
 	prefix, prompt_snapshot: Qwen4_Vk_Hybrid_Snapshot
 	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&prefix, &executor, &state), Qwen4_Vk_Hybrid_Error.None) {
@@ -304,13 +298,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 		prefix_len := context_size - 96
 		prefix_ids := background_ids[:prefix_len]
 		fmt.printf("[qwen4-spec] prefill prefix for %d tokens\n", context_size)
-		prefix_stamp := desktop_probe_stamp(desktop)
 		_, prefix_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prefix_ids, 0, false)
 		if !testing.expect_value(t, prefix_err, Qwen4_Vk_Hybrid_Error.None) {
 			return
-		}
-		if prefix_stamp > 0 {
-			desktop_probe_phase(desktop, fmt.tprintf("%d shared prefix prefill", context_size), prefix_stamp)
 		}
 		if err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &prefix); !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 			return
@@ -338,13 +328,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				return
 			}
 			copy(state.res_hc, prefix_hidden)
-			suffix_stamp := desktop_probe_stamp(desktop)
 			logits, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt[prefix_len:], prefix_len)
 			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 				return
-			}
-			if suffix_stamp > 0 {
-				desktop_probe_phase(desktop, fmt.tprintf("%s %d suffix prefill", prompt_case.name, context_size), suffix_stamp)
 			}
 			seed := argmax(logits)
 			if !testing.expect(t, seed >= 0) {
@@ -367,7 +353,6 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				executor.counters = {}
 				plain_hits_before := executor.residency.expert_hits
 				plain_misses_before := executor.residency.expert_misses
-				plain_stamp := desktop_probe_stamp(desktop)
 				plain_start := time.tick_now()
 				for &next, index in reference {
 					decoded, decode_err := qwen4_vk_hybrid_forward_token_argmax(
@@ -380,10 +365,6 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 					token = decoded
 				}
 				rate = f64(DECODE)/time.duration_seconds(time.tick_since(plain_start))
-				if plain_stamp > 0 {
-					phase := "plain decode" if rep > 0 else "plain warmup decode"
-					desktop_probe_phase(desktop, fmt.tprintf("%s %d %s", prompt_case.name, context_size, phase), plain_stamp)
-				}
 				plain_hit_pct = qwen4_spec_bench_resident_pct(&executor.residency, plain_hits_before, plain_misses_before)
 				if rep == 0 {
 					qwen4_vk_hybrid_set_freeze_promotions(&executor, freeze)
@@ -396,15 +377,11 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				"plain" if plain_only else "plain-matched-budget", rate, reference_hash, plain_hit_pct)
 			plain_profile, plain_counters := executor.profile, executor.counters
 			qwen4_state_reset(&state)
-			prefill_stamp := desktop_probe_stamp(desktop)
 			prefill_start := time.tick_now()
 			_, prefill_err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, prompt, 0, true)
 			prefill_elapsed := time.tick_since(prefill_start)
 			if !testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
 				return
-			}
-			if prefill_stamp > 0 {
-				desktop_probe_phase(desktop, fmt.tprintf("%s %d full prefill", prompt_case.name, context_size), prefill_stamp)
 			}
 			fmt.printf(
 				"[qwen4-spec] %s %d prefill %.2f tok/s, driver VRAM %.2f MiB, accounted %.2f MiB\n",
@@ -469,15 +446,11 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				}
 				hits_before := executor.residency.expert_hits
 				misses_before := executor.residency.expert_misses
-				decode_stamp := desktop_probe_stamp(desktop)
 				start := time.now()
 				count, stats, generation_err := qwen4_vk_generate_speculative(
 					&spec, &state, &scratch, &pool, prompt, seed, context_size, got[:],
 				)
 				spec_rate := f64(count)/time.duration_seconds(time.since(start))
-				if decode_stamp > 0 {
-					desktop_probe_phase(desktop, fmt.tprintf("%s %d %s decode", prompt_case.name, context_size, config.label), decode_stamp)
-				}
 				step_metrics: vk.Step_Metrics
 				if profile_shaders {
 					step_metrics = vk.metrics_stop_step(&executor.ctx)

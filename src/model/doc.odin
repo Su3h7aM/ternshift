@@ -13,7 +13,6 @@
 //     cache and history helpers a forward pass uses.
 //   - `os_profile_linux.odin`: `Execution_Profile`, a Linux host snapshot and
 //     the resource policy below.
-//   - `desktop_probe.odin`: monotonic phase timestamps for Balanced stress runs.
 //   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
 //     resident-expert planning and timeline readback for CPU misses.
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with

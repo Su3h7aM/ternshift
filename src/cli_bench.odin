@@ -216,10 +216,6 @@ command_bench :: proc(args: []string) {
 	if slab_limit < 0 {
 		fail("--slab-limit must be nonnegative")
 	}
-	desktop := model.desktop_probe_open(exec_profile)
-	defer if desktop != nil {
-		os.close(desktop)
-	}
 
 	vram_before, vram_known := vram_used_bytes()
 	cache_before, cache_at_capture: Maybe(u64)
@@ -297,11 +293,9 @@ command_bench :: proc(args: []string) {
 	// Timestamps drain the queue, so the timed reps run with them off. The GPU
 	// profile comes from one extra pass after the reps.
 	session_profile_set(session, false)
-	warmup_start := model.desktop_probe_stamp(desktop)
 	bench_pass(session, prompt, gen_tokens, &chain, chain_out)
-	model.desktop_probe_phase(desktop, "warmup", warmup_start)
 	for rep in 0 ..< reps {
-		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out, desktop)
+		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
@@ -414,25 +408,18 @@ bench_pass :: proc(
 	gen_tokens: int,
 	chain: ^Greedy_Chain,
 	chain_out: []i32,
-	desktop: ^os.File = nil,
 ) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Metrics) {
 	session_reset(session)
 
-	prefill_start := model.desktop_probe_stamp(desktop)
 	started := time.tick_now()
 	logits := prefill_tokens(session, prompt, 0)
 	pp_seconds = seconds_since(started)
 	token := argmax_token(logits)
 	// The first output token now exists, so this is the request's TTFT.
 	ttft_seconds = seconds_since(started)
-	model.desktop_probe_phase(desktop, "prefill", prefill_start)
 
 	decode_start := len(prompt)
 	experts_before := metrics_experts(session)
-	decode_stamp: i64
-	if gen_tokens > 0 {
-		decode_stamp = model.desktop_probe_stamp(desktop)
-	}
 	tg_started := time.tick_now()
 	if chain != nil && chain.ready && gen_tokens > 0 {
 		if session.metrics == nil {
@@ -452,7 +439,6 @@ bench_pass :: proc(
 		}
 	}
 	tg_seconds = seconds_since(tg_started)
-	model.desktop_probe_phase(desktop, "decode", decode_stamp)
 	experts = metrics_expert_delta(metrics_experts(session), experts_before)
 	return
 }
