@@ -315,22 +315,6 @@ bento_link_spirv :: proc(
 	return out, diagnostics, .None
 }
 
-// Translates a Vulkan device's queried capabilities into legal Shokado SPIR-V
-// generation flags (legality from features/limits only, never vendor/device name).
-bento_gen_flags_for_caps :: proc(caps: ^Device_Caps, optimize := true, contract := true) -> Bento_Gen_Flags {
-	flags: Bento_Gen_Flags
-	if optimize {
-		flags += {.Opt}
-	}
-	if contract {
-		flags += {.Math_Contract}
-	}
-	if caps != nil && caps.integer_dot_product_4x8_signed_accelerated {
-		flags += {.Vk_Integer_Dot_Product}
-	}
-	return flags
-}
-
 @(private)
 bento_library_filename :: proc() -> string {
 	when ODIN_OS == .Windows {

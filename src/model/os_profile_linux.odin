@@ -63,7 +63,6 @@ LINUX_IOPRIO_WHO_PROCESS :: 1
 // Linux I/O priority classes. Balanced uses best-effort at the lowest level:
 // disk reads for experts yield to interactive I/O but still get service.
 LINUX_IOPRIO_CLASS_BE :: 2
-LINUX_IOPRIO_CLASS_IDLE :: 3
 
 // BALANCED_IOPRIO_LEVEL is the lowest best-effort level (7 of 0..7).
 BALANCED_IOPRIO_LEVEL :: 7
