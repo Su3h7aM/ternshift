@@ -286,6 +286,11 @@ metrics_timestamp :: proc(buffer: vulkan.CommandBuffer, slot: ^Submission_Timing
 	vulkan.CmdWriteTimestamp(buffer, stage, slot.queries.pool, index)
 }
 
+@(private)
+metrics_timestamp_bits :: proc(ctx: ^Compute_Context, slot: ^Submission_Timing) -> u32 {
+	return slot.transfer ? 0 : ctx.compute_timestamp_bits
+}
+
 metrics_cmd_begin :: proc(
 	ctx: ^Compute_Context,
 	buffer: vulkan.CommandBuffer,
@@ -305,26 +310,28 @@ metrics_cmd_begin :: proc(
 		slot = &metrics.slots[len(metrics.slots)-1]
 	}
 	queries := slot.queries
-	if queries.pool == 0 &&
-	   (transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits) > 0 {
-		last_result := ctx.last_result
-		queries, _ = create_timestamp_queries(ctx, METRICS_QUERY_COUNT, transfer)
-		ctx.last_result = last_result
-	}
 	operands := slot.operands
 	clear(&operands)
 	slot^ = {buffer = buffer, queries = queries, transfer = transfer, phase = phase, operands = operands}
-	if queries.pool == 0 || (transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits) == 0 {
+	if metrics_timestamp_bits(ctx, slot) == 0 {
 		return
 	}
-	vulkan.CmdResetQueryPool(buffer, queries.pool, 0, transfer ? 2 : METRICS_QUERY_RESET_BATCH)
+	if slot.queries.pool == 0 {
+		last_result := ctx.last_result
+		slot.queries, _ = create_timestamp_queries(ctx, METRICS_QUERY_COUNT)
+		ctx.last_result = last_result
+		if slot.queries.pool == 0 {
+			return
+		}
+	}
+	vulkan.CmdResetQueryPool(buffer, slot.queries.pool, 0, METRICS_QUERY_RESET_BATCH)
 	metrics_timestamp(buffer, slot, 0, {.TOP_OF_PIPE})
 }
 
 @(private)
 metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read_bytes: u64) {
 	index := 2 + slot.dispatches*2
-	if index >= slot.queries.count || command.ctx.compute_timestamp_bits == 0 {
+	if index >= slot.queries.count || metrics_timestamp_bits(command.ctx, slot) == 0 {
 		return
 	}
 	if command.ctx.metrics.profile_shaders {
@@ -340,7 +347,7 @@ metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read
 @(private)
 metrics_dispatch_end :: proc(command: ^Command, slot: ^Submission_Timing) {
 	index := 3 + slot.dispatches*2
-	if index < slot.queries.count && command.ctx.compute_timestamp_bits > 0 {
+	if index < slot.queries.count && metrics_timestamp_bits(command.ctx, slot) > 0 {
 		metrics_timestamp(command.buffer, slot, index, {.COMPUTE_SHADER})
 	}
 	slot.dispatches += 1
@@ -349,7 +356,7 @@ metrics_dispatch_end :: proc(command: ^Command, slot: ^Submission_Timing) {
 metrics_cmd_end :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
 	if ctx.metrics != nil {
 		if slot := metrics_slot(ctx.metrics, buffer); slot != nil && slot.queries.pool != 0 &&
-		   (slot.transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits) > 0 {
+		   metrics_timestamp_bits(ctx, slot) > 0 {
 			metrics_timestamp(buffer, slot, 1, {.BOTTOM_OF_PIPE})
 		}
 	}
@@ -431,7 +438,7 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 		metrics.step.gpu_idle_cpu_missing += 1
 	}
 	metrics.step.untimed_dispatches += u64(slot.dispatches) + slot.unprofiled_indirect_dispatches
-	valid_bits := slot.transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits
+	valid_bits := metrics_timestamp_bits(ctx, slot)
 	if slot.queries.pool == 0 || valid_bits == 0 {
 		slot.cpu_end_valid = false
 		return
@@ -460,7 +467,7 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 	metrics.step.timed_submissions += 1
 	metrics.step.max_submission_ns = max(metrics.step.max_submission_ns, ns)
 	metrics.step.slow_submissions += u64(ns > SLOW_SUBMISSION_NS)
-	if slot.transfer || ctx.calibrated_timestamp == nil {
+	if ctx.calibrated_timestamp == nil {
 		metrics.step.gpu_busy_ns += ns
 	} else {
 		if len(metrics.compute_ranges) == 0 {

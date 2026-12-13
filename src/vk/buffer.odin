@@ -254,7 +254,7 @@ copy_buffer_range :: proc(
 	if result != .SUCCESS {
 		return .Command_Record_Failed
 	}
-	metrics_cmd_begin(ctx, command, queue != ctx.queue)
+	metrics_cmd_begin(ctx, command, ctx.has_dedicated_transfer, ctx.has_dedicated_transfer ? .SDMA : .Dense)
 	defer metrics_cmd_discard(ctx, command)
 
 	before := vulkan.MemoryBarrier {
