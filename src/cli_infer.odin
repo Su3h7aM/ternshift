@@ -254,6 +254,7 @@ run_options :: proc(args: []string) -> Options {
 			"chat",
 			"system",
 			FREEZE_RESIDENCY_OPTION,
+			PREFETCH_ROUTER_Q8_OPTION,
 		},
 	)
 }

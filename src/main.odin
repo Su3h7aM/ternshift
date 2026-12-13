@@ -93,7 +93,7 @@ usage:
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
-      [--slab-limit N]
+      [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
       [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
@@ -113,7 +113,7 @@ usage:
       non-finite rows. Same --ctx, --chunks and corpus as the reference.
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--ngram <file.gguf>]
-      [--file <corpus.txt>] [--slab-limit N]
+      [--file <corpus.txt>] [--slab-limit N] [--prefetch-router-q8]
       [--device auto] [--profile performance] [--accuracy exact|fast]
       [--profile-vk] [--metrics] [--metrics-json <path>] [--metrics-window 1000]
   ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
@@ -149,6 +149,12 @@ options:
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
+  --prefetch-router-q8 is experimental and off by default. For Qwen4 Vulkan
+      decode, a CPU Q8 copy of the next router predicts expert placement.
+      The main router stays exact. A correct prediction can replace a cold
+      expert after decode. This reserves one slab and needs a separate
+      transfer queue and the per-layer graph. Frozen residency, MTP,
+      fast accuracy and unsupported backends skip this feature.
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
       runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
   --mtp N opts into experimental speculative decoding predicting N draft tokens
@@ -178,9 +184,11 @@ options:
 // worker, so a typo must fail before anything is allocated.
 MAX_THREADS :: 1024
 
+PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
+
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", FREEZE_RESIDENCY_OPTION}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION}
 
 NGRAM_OPTION :: "ngram"
 
@@ -289,6 +297,7 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 		accuracy = parsed
 	}
 	cli_accuracy = accuracy
+	cli_prefetch_router_q8 = option_flag(&options, PREFETCH_ROUTER_Q8_OPTION) && !freeze_residency_requested(&options)
 	return options
 }
 

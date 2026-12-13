@@ -49,6 +49,7 @@ accuracy_parse :: proc(value: string) -> (accuracy: Accuracy, ok: bool) {
 // instead of every subcommand threading another argument through.
 @(private)
 cli_accuracy: Accuracy = .Exact
+cli_prefetch_router_q8: bool
 
 // option_device reads --device. An unknown name fails before anything loads.
 option_device :: proc(options: ^Options) -> Device {
@@ -624,6 +625,7 @@ open_qwen4_vk_engine :: proc(
 		}
 	}
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
+	options.prefetch_router_q8 = cli_prefetch_router_q8 && mtp_reserve == 0
 	options.max_seq = state.max_seq
 	options.reserved_vram_bytes = mtp_reserve
 	options.slab_limit = slab_limit

@@ -357,6 +357,7 @@ Expert_Access_Stat :: struct {
 	decay_epoch: u64,
 	touched:     bool,
 	demoted:     bool,
+	prefetched:  bool,
 	demote_step: u64,
 }
 
@@ -549,6 +550,7 @@ Residency_Manager :: struct {
 	vram_budget_bytes:       u64,
 	total_slabs:             int,
 	used_slabs:              int,
+	spare_plus_one:          int,
 	slab_for_expert:         []i32,
 	access:                  []Expert_Access_Stat,
 	slabs:                   []Expert_Slab,
@@ -794,7 +796,10 @@ residency_stats :: proc(manager: ^Residency_Manager) -> Residency_Stats {
 		promotions    = manager.promotions,
 		evictions     = manager.evictions,
 	}
-	slabbed := u64(manager.used_slabs) * manager.slab_bytes
+	if manager.spare_plus_one > 0 && manager.spare_plus_one <= manager.used_slabs {
+		stats.used_slabs -= 1
+	}
+	slabbed := u64(stats.used_slabs) * manager.slab_bytes
 	stats.l1_bytes = saturating_add(manager.dense_bytes, slabbed)
 
 	l2_experts, l3_experts := 0, 0
@@ -817,14 +822,30 @@ residency_stats :: proc(manager: ^Residency_Manager) -> Residency_Stats {
 	return stats
 }
 
+@(private)
+residency_next_slab :: proc(manager: ^Residency_Manager) -> int {
+	index := manager.used_slabs
+	if index+1 == manager.spare_plus_one {
+		index += 1
+	}
+	return index
+}
+
+@(private)
+residency_capacity :: proc(manager: ^Residency_Manager) -> int {
+	if manager.spare_plus_one > 0 && manager.spare_plus_one <= manager.total_slabs {
+		return manager.total_slabs-1
+	}
+	return manager.total_slabs
+}
+
 // residency_choose_slab reserves a slab for a promotion: the first unused slot
 // while the table fills, otherwise the lowest scoring resident expert, which is
 // evicted so the newcomer can take its place.
 @(private)
 residency_choose_slab :: proc(manager: ^Residency_Manager, step: u64) -> int {
-	if manager.used_slabs < manager.total_slabs && manager.used_slabs < len(manager.slabs) {
-		index := manager.used_slabs
-		manager.used_slabs += 1
+	if index := residency_next_slab(manager); index < min(manager.total_slabs, len(manager.slabs)) {
+		manager.used_slabs = index+1
 		return index
 	}
 	if len(manager.slabs) == 0 {
@@ -834,7 +855,7 @@ residency_choose_slab :: proc(manager: ^Residency_Manager, step: u64) -> int {
 	victim := -1
 	victim_score := max(u64)
 	for index in 0 ..< limit {
-		if residency_slab_upload_pending(manager, manager.slabs[index]) {
+		if index+1 == manager.spare_plus_one || residency_slab_upload_pending(manager, manager.slabs[index]) {
 			continue
 		}
 		score := residency_slab_score(manager, index, step)
@@ -870,7 +891,9 @@ residency_clear_slab :: proc(manager: ^Residency_Manager, slab_index: int) {
 		return
 	}
 	layer := int(slab.layer)
-	manager.slab_for_expert[layer*manager.expert_count+int(slab.expert)] = -1
+	index := layer*manager.expert_count+int(slab.expert)
+	manager.slab_for_expert[index] = -1
+	manager.access[index].prefetched = false
 	if slab.prefill_hits == 0 {
 		manager.decode_layers[layer].protected_slabs -= 1
 	} else {
@@ -903,7 +926,7 @@ residency_record_event :: proc(manager: ^Residency_Manager, event: Residency_Eve
 
 @(private)
 residency_decode_floor :: proc(manager: ^Residency_Manager) -> int {
-	return min(RESIDENCY_DECODE_SLABS_PER_LAYER_FLOOR, manager.total_slabs / manager.layer_count)
+	return min(RESIDENCY_DECODE_SLABS_PER_LAYER_FLOOR, residency_capacity(manager) / manager.layer_count)
 }
 
 @(private)
@@ -916,7 +939,7 @@ residency_shared_space :: proc(manager: ^Residency_Manager, floor: int, include_
 		}
 		reserved += max(floor, occupied)
 	}
-	return reserved < manager.total_slabs
+	return reserved < residency_capacity(manager)
 }
 
 @(private)
@@ -945,12 +968,13 @@ residency_decode_victim :: proc(
 	incoming_hits: u32,
 	margin: u32,
 	selected: []u32,
+	cold_only := false,
 ) -> int {
 	floor := residency_decode_floor(manager)
 	can_grow := manager.decode_layers[layer].protected_slabs < floor ||
 	            residency_shared_space(manager, floor)
-	if can_grow && manager.used_slabs < manager.total_slabs {
-		return manager.used_slabs
+	if next := residency_next_slab(manager); can_grow && next < manager.total_slabs {
+		return next
 	}
 	victim := -1
 	victim_value := max(f64)
@@ -958,13 +982,20 @@ residency_decode_victim :: proc(
 	transient := -1
 	for slab, slab_index in manager.slabs[:manager.used_slabs] {
 		if !slab.occupant {
-			if can_grow {
+			if can_grow && slab_index+1 != manager.spare_plus_one {
 				return slab_index
 			}
 			continue
 		}
 		victim_layer := int(slab.layer)
 		stat_index := victim_layer*manager.expert_count+int(slab.expert)
+		if cold_only {
+			stat := manager.access[stat_index]
+			if (stat.touched && stat.last_step >= step-min(step, 1)) ||
+			   residency_decode_hits(stat, step) >= incoming_hits {
+				continue
+			}
+		}
 		if manager.slab_for_expert[stat_index] < 0 ||
 		   (margin > 0 && victim_layer == layer && slice.contains(selected, u32(slab.expert))) {
 			continue
@@ -1015,11 +1046,11 @@ residency_decode_free_slab :: proc(manager: ^Residency_Manager, layer: int) -> i
 	if !can_grow {
 		return -1
 	}
-	if manager.used_slabs < manager.total_slabs {
-		return manager.used_slabs
+	if next := residency_next_slab(manager); next < manager.total_slabs {
+		return next
 	}
 	for slab, slab_index in manager.slabs[:manager.used_slabs] {
-		if !slab.occupant {
+		if !slab.occupant && slab_index+1 != manager.spare_plus_one {
 			return slab_index
 		}
 	}
@@ -1035,6 +1066,7 @@ residency_admit_decode :: proc(
 	margin: u32,
 	selected: []u32,
 	fill_cap := -1,
+	from_spare := false,
 ) -> Residency_Access {
 	if step != manager.step {
 		manager.step = step
@@ -1058,42 +1090,38 @@ residency_admit_decode :: proc(
 	}
 	if slab == int(RESIDENCY_UPLOAD_PENDING) ||
 	   manager.total_slabs == 0 ||
-	   stat.hits < manager.promote_min_hits ||
+	   (!from_spare && stat.hits < manager.promote_min_hits) ||
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
 		return .Miss
 	}
-	if free_slab := residency_decode_free_slab(manager, layer); free_slab >= 0 {
-		if fill_cap >= 0 {
-			if manager.fills_this_step >= fill_cap {
-				return .Miss
-			}
-			residency_place_expert(manager, free_slab, layer, expert)
-			stat.demoted = false
-			manager.promotions += 1
-			manager.fills_this_step += 1
-			return .Promoted
+	slab = residency_decode_free_slab(manager, layer)
+	if slab >= 0 && fill_cap >= 0 {
+		if manager.fills_this_step >= fill_cap {
+			return .Miss
 		}
+		manager.fills_this_step += 1
+	} else {
 		if manager.promotions_this_step >= promotion_cap {
 			return .Miss
 		}
-		residency_place_expert(manager, free_slab, layer, expert)
-		stat.demoted = false
-		manager.promotions += 1
+		if slab < 0 {
+			slab = residency_decode_victim(manager, layer, step, stat.hits, margin, selected, cold_only = from_spare)
+			if slab < 0 {
+				return .Miss
+			}
+			residency_evict_slab(manager, slab, step)
+		}
 		manager.promotions_this_step += 1
-		return .Promoted
 	}
-	if manager.promotions_this_step >= promotion_cap {
-		return .Miss
+	if from_spare {
+		spare := manager.spare_plus_one-1
+		manager.spare_plus_one = slab+1
+		slab = spare
+		stat.prefetched = true
 	}
-	slab = residency_decode_victim(manager, layer, step, stat.hits, margin, selected)
-	if slab < 0 {
-		return .Miss
-	}
-	residency_evict_slab(manager, slab, step)
 	residency_place_expert(manager, slab, layer, expert)
 	stat.demoted = false
 	manager.promotions += 1
-	manager.promotions_this_step += 1
 	return .Promoted
 }
 
@@ -1154,13 +1182,13 @@ residency_prefill_admit :: proc(
 	layer_state := &manager.decode_layers[layer]
 	can_grow := floor == 0 || layer_state.protected_slabs+layer_state.transient_slabs < floor ||
 	            residency_shared_space(manager, floor, include_transient = true)
-	slab_index := manager.used_slabs
+	slab_index := residency_next_slab(manager)
 	if !can_grow || slab_index >= manager.total_slabs {
 		slab_index = -1
 		victim_hits := max(u32)
 		for slab, index in manager.slabs[:manager.used_slabs] {
 			if !slab.occupant {
-				if !can_grow {
+				if !can_grow || index+1 == manager.spare_plus_one {
 					continue
 				}
 				slab_index = index

@@ -193,7 +193,7 @@ perplexity_eval :: proc(
 command_bench :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION},
+		[]string{"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION, PREFETCH_ROUTER_Q8_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -228,8 +228,15 @@ command_bench :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	prefetch: ^model.Qwen4_Router_Prefetch_Stats
 	if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
-		fmt.eprintfln("bench: Qwen4 expert slabs %d, preloaded %d", len(engine.exec.slabs), engine.exec.residency.used_slabs)
+		fmt.eprintfln("bench: Qwen4 expert slabs %d, preloaded %d", len(engine.exec.slabs), model.residency_stats(&engine.exec.residency).used_slabs)
+		if engine.exec.router_prefetch.enabled {
+			prefetch = &engine.exec.router_prefetch.stats
+		}
+	}
+	if option_flag(&options, PREFETCH_ROUTER_Q8_OPTION) && prefetch == nil {
+		fmt.eprintln("bench: router Q8 prefetch is inactive for this configuration")
 	}
 
 	// The benchmark sizes its engine to `--pp` plus `--tg`, clamped to the model
@@ -292,6 +299,9 @@ command_bench :: proc(args: []string) {
 	session_profile_set(session, false)
 	bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 	for rep in 0 ..< reps {
+		if prefetch != nil {
+			prefetch^ = {}
+		}
 		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
@@ -314,6 +324,15 @@ command_bench :: proc(args: []string) {
 			bench_format_rate(hit_rates[rep]),
 			bench_format_rate(assignment_rates[rep]),
 		)
+		if prefetch != nil {
+			fmt.eprintfln(
+				"bench rep %d router Q8 prefetch: tokens %d predictions %d proposed %d admitted %d published %d ready_hits %d late %d wrong %d busy %d bytes %d promotions %d late_promotions %d evictions %d reuse_hits %d normal_async_bytes %d | CPU predict %.3f ms stage+submit %.3f ms poll %.3f ms",
+				rep+1, prefetch.tokens, prefetch.predictions, prefetch.proposed, prefetch.admitted, prefetch.published,
+				prefetch.ready_hits, prefetch.late, prefetch.wrong, prefetch.busy, prefetch.bytes,
+				prefetch.promotions, prefetch.late_promotions, prefetch.evictions, prefetch.reuse_hits, prefetch.normal_bytes,
+				f64(prefetch.predict_ns)/1e6, f64(prefetch.stage_submit_ns)/1e6, f64(prefetch.poll_ns)/1e6,
+			)
+		}
 	}
 	if metrics.enabled {
 		if metrics.json_path != "" {

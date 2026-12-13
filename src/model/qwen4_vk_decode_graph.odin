@@ -39,6 +39,9 @@ Qwen4_Vk_Decode_Layer :: struct {
 	route_cached:   bool,
 	experts_cached: bool,
 	cpu_miss_ns:    f64,
+	prefetch_credit_ns: f64,
+	prefetch_retry: u64,
+	prefetch_last_plus_one: int,
 }
 
 @(private)
@@ -459,6 +462,9 @@ qwen4_vk_decode_graph_cpu :: proc(
 	if cpu_count == 0 {
 		return .None
 	}
+	if executor.router_prefetch.enabled {
+		qwen4_prefetch_try(executor, layer+1, mixed) or_return
+	}
 	for &value in executor.cpu_partial_host {
 		value = 0
 	}
@@ -487,6 +493,25 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		cpu_count := int(result[0])
 		gpu_count := top_k-cpu_count
 		ids := result[2+2*top_k:]
+		prefetch := &executor.router_prefetch
+		if prefetch.enabled {
+			for expert in ids {
+				if int(expert) < executor.residency.expert_count && executor.residency.access[layer*executor.residency.expert_count+int(expert)].prefetched {
+					prefetch.stats.reuse_hits += 1
+				}
+			}
+		}
+		prefetched_expert := -1
+		late_prefetched_expert := -1
+		if prefetch.target == layer && prefetch.ticket != 0 {
+			qwen4_prefetch_score(prefetch, ids)
+			qwen4_prefetch_feedback(executor)
+			if prefetch.hit {
+				prefetched_expert = prefetch.expert
+			} else if prefetch.matched && qwen4_prefetch_completed(executor) {
+				late_prefetched_expert = prefetch.expert
+			}
+		}
 		qwen4_route_trace(executor.route_trace, layer, 1, ids)
 		remaining_slots := max(0, len(promotions) - count)
 		layer_cap := min(cap, executor.residency.promotions_this_step + remaining_slots)
@@ -494,7 +519,7 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		qwen4_vk_hybrid_plan_routes(
 			&executor.residency, layer, ids, executor.decode_tokens,
 			executor.accesses[:top_k], executor.slab_indices[:top_k], layer_cap, executor.promote_hysteresis_margin,
-			.Decode, layer_fill_cap,
+			.Decode, layer_fill_cap, prefetched_expert, late_prefetched_expert,
 		)
 		for access, rank in executor.accesses[:top_k] {
 			if slab := executor.slab_indices[rank]; access == .Promoted && slab >= 0 && count < len(promotions) {
@@ -560,15 +585,24 @@ qwen4_vk_decode_graph_run :: proc(
 		qwen4_vk_decode_graph_record_experts(executor, layer) or_return
 	}
 	qwen4_vk_decode_graph_record_tail(executor, state.hidden, compute_logits, argmax) or_return
+	if executor.router_prefetch.enabled {
+		qwen4_prefetch_begin(executor)
+	}
 	if graph.predicated {
 		qwen4_vk_decode_graph_run_predicated(executor, state, scratch, pool) or_return
 	} else {
 		qwen4_vk_decode_graph_run_per_layer(executor, state, scratch, pool) or_return
 	}
+	if executor.router_prefetch.ticket > executor.promotion_ring.retired {
+		qwen4_prefetch_poll(executor) or_return
+	}
 	route_start := qwen4_vk_hybrid_tick(executor)
 	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:])
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	qwen4_vk_decode_graph_wait(executor) or_return
+	if executor.router_prefetch.matched {
+		qwen4_prefetch_commit(executor)
+	}
 	if count > 0 {
 		upload_start := qwen4_vk_hybrid_tick(executor)
 		for slab in promotions[:count] {
@@ -589,6 +623,9 @@ qwen4_vk_decode_graph_run_per_layer :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.decode_graph
 	for &slots, layer in graph.layers {
+		if executor.router_prefetch.ticket != 0 && executor.router_prefetch.target == layer {
+			qwen4_prefetch_publish(executor) or_return
+		}
 		graph.ready_value += 1
 		if submit_err := vk.cmd_submit_reuse(&executor.ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)

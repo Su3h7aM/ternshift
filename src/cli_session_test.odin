@@ -3,6 +3,28 @@ package main
 import "core:testing"
 import model "./model"
 
+@(test)
+qwen4_prefetch_router_flag :: proc(t: ^testing.T) {
+	previous := cli_prefetch_router_q8
+	accuracy := cli_accuracy
+	defer {
+		cli_prefetch_router_q8 = previous
+		cli_accuracy = accuracy
+	}
+	allowed := []string{PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION}
+	options := options_parse([]string{"--prefetch-router-q8", "model.gguf"}, allowed)
+	testing.expect_value(t, len(options.positional), 1)
+	testing.expect_value(t, cli_accuracy, Accuracy.Exact)
+	testing.expect(t, cli_prefetch_router_q8 == !freeze_residency_requested(&options))
+	options_destroy(&options)
+	disabled := [][]string{{"--prefetch-router-q8", "--freeze-residency"}, {"--prefetch-router-q8=off"}, {}}
+	for args in disabled {
+		parsed := options_parse(args, allowed)
+		testing.expect(t, !cli_prefetch_router_q8)
+		options_destroy(&parsed)
+	}
+}
+
 // A Balanced run asks for a low GPU queue priority in the resource profile; the
 // Qwen4 Vulkan path must carry that flag into the executor options instead of
 // dropping it on the way.

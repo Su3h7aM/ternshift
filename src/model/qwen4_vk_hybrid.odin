@@ -287,6 +287,7 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	on_submit_timeout:   proc(timeout_ns: u64) -> !,
 	profile:             bool,
 	freeze_promotions:   bool,
+	prefetch_router_q8:  bool,
 	quantized_router:    bool,
 	// Stores the F32 GPU router as BF16 (see `router_bf16` on the executor).
 	router_bf16:         bool,
@@ -832,6 +833,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	transfer_staging:  vk.Buffer,
 	transfer_capacity: int,
 	promotion_ring: vk.Transfer_Ring,
+	router_prefetch: Qwen4_Router_Prefetch,
 	pending_upload_slabs: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int,
 	pending_upload_count: int,
 	ff_capacity:       int,
@@ -857,7 +859,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// The host router writes i32 ids and reuses its logits for probabilities.
 	router_ids_host:   []i32,
 	router_logits_host: []f32,
-	// router_quantized holds one Q8_0 gate table per block in Q8_0_Host mode.
+	// The host router or the optional predictor owns these CPU tables.
 	// router_scratch is its activation workspace, owned here so a route call
 	// never borrows the caller's MoE scratch.
 	router_quantized:  []Qwen4_Router_Cpu_Quantized,
@@ -1075,14 +1077,21 @@ qwen4_vk_hybrid_init :: proc(
 	if descriptor_err := qwen4_vk_hybrid_create_descriptors(&built); descriptor_err != .None {
 		return descriptor_err
 	}
-	if built.residency_profile != nil &&
-	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
-		qwen4_vk_hybrid_preload_from_profile(&built)
-	}
 	if built.residency.total_slabs > 0 {
 		if ring_err := vk.transfer_ring_init(&built.ctx, &built.promotion_ring, built.slab_stride); ring_err == .Device_Lost {
 			return qwen4_vk_hybrid_vk_failure(&built, ring_err)
 		}
+	}
+	if options.prefetch_router_q8 && qwen4_prefetch_supported(&built) {
+		if router_err := qwen4_vk_hybrid_init_quantized_router(&built, loc); router_err != .None {
+			return router_err
+		}
+		built.residency.spare_plus_one = 1
+		built.router_prefetch.enabled = true
+	}
+	if built.residency_profile != nil &&
+	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
+		qwen4_vk_hybrid_preload_from_profile(&built)
 	}
 
 	// The CPU MoE workspace sizes the per-expert SwiGLU arena by the absolute
@@ -1185,14 +1194,14 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	}
 	manager := &executor.residency
 	slab_cap := min(manager.total_slabs, len(manager.slabs))
-	for manager.used_slabs < slab_cap {
+	for residency_next_slab(manager) < slab_cap {
 		best := residency_preload_candidate(manager, profile.scores)
 		if best < 0 {
 			break
 		}
 		layer := best/manager.expert_count
 		expert := best%manager.expert_count
-		slab := manager.used_slabs
+		slab := residency_next_slab(manager)
 		if qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab) != .None {
 			break
 		}
@@ -2295,6 +2304,8 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	hysteresis_margin: u32 = 0,
 	phase: Qwen4_Residency_Phase = .Decode,
 	max_fills := -1,
+	prefetched_expert := -1,
+	late_prefetched_expert := -1,
 ) -> (gpu_count: int, ok: bool) {
 	if manager == nil || len(accesses) < len(experts) || len(slab_indices) < len(experts) {
 		return 0, false
@@ -2305,6 +2316,18 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	}
 	if phase == .Decode {
 		for expert, index in experts {
+			if int(expert) == prefetched_expert {
+				residency_touch_decode(manager, layer, prefetched_expert, step)
+				manager.expert_hits += 1
+				accesses[index] = .Hit
+				continue
+			}
+			if int(expert) == late_prefetched_expert {
+				residency_touch_decode(manager, layer, late_prefetched_expert, step)
+				manager.expert_misses += 1
+				accesses[index] = .Miss
+				continue
+			}
 			accesses[index] = residency_record_decode(
 				manager, layer, int(expert), step, effective_cap, hysteresis_margin, experts, max_fills,
 			)
@@ -5432,6 +5455,9 @@ qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sla
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	submitted = true
+	if executor.router_prefetch.enabled {
+		executor.router_prefetch.stats.normal_bytes += executor.slab_stride
+	}
 	return .None
 }
 
@@ -5441,6 +5467,10 @@ qwen4_vk_hybrid_retire_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, c
 		slab, ready := vk.transfer_ring_retire(&executor.ctx, &executor.promotion_ring, completed)
 		if !ready {
 			break
+		}
+		if slab == QWEN4_PREFETCH_TAG {
+			executor.counters.uploads += 1
+			continue
 		}
 		qwen4_vk_hybrid_finish_upload(executor, slab, true)
 	}

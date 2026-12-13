@@ -476,17 +476,13 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 			return 0
 		}
 	}
-	free := min(manager.total_slabs, len(manager.slabs)) - manager.used_slabs
-	if free <= 0 {
-		return 0
-	}
 	filled := 0
-	for filled < free {
+	for residency_next_slab(manager) < min(manager.total_slabs, len(manager.slabs)) {
 		best := residency_preload_candidate(manager, scores)
 		if best < 0 {
 			break
 		}
-		residency_place_expert(manager, manager.used_slabs, best/manager.expert_count, best%manager.expert_count)
+		residency_place_expert(manager, residency_next_slab(manager), best/manager.expert_count, best%manager.expert_count)
 		stat := &manager.access[best]
 		stat.hits = max(stat.hits, profile_hits_from_f32(scores[best]))
 		stat.last_step = manager.step
