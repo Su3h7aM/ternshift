@@ -60,7 +60,8 @@ qwen4_mtp_forward_step_synthetic :: proc(t: ^testing.T) {
 		value = f32(index+1)*0.0625
 	}
 
-	first := qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
+	first, valid := qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
+	testing.expect(t, valid)
 	if !testing.expect_value(t, len(first.logits), TINY_VOCAB) {
 		return
 	}
@@ -80,7 +81,8 @@ qwen4_mtp_forward_step_synthetic :: proc(t: ^testing.T) {
 	copy(first_logits, first.logits)
 	defer delete(first_logits)
 	qwen4_mtp_state_reset(&state)
-	second := qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
+	second, repeated := qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
+	testing.expect(t, repeated)
 	for value, index in second.logits {
 		if !testing.expectf(t, value == first_logits[index], "MTP forward is not deterministic at logit %d: %v vs %v", index, value, first_logits[index]) {
 			return
@@ -93,10 +95,18 @@ qwen4_mtp_forward_step_synthetic :: proc(t: ^testing.T) {
 	previous_allocator := context.allocator
 	context.allocator = mem.tracking_allocator(&tracker)
 	qwen4_mtp_state_reset(&state)
-	_ = qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
+	_, valid = qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
 	context.allocator = previous_allocator
+	testing.expect(t, valid)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 	mem.tracking_allocator_destroy(&tracker)
+
+	qwen4_mtp_state_reset(&state)
+	qwen4_f32_tensor(state.blocks[0].ffn_gate_inp)[0] = math.QNAN_F32
+	failed, accepted := qwen4_mtp_forward_step(&mtp_weights, &state, &scratch, &pool, hidden, embedding)
+	testing.expect(t, !accepted)
+	testing.expect(t, failed.logits == nil && failed.h_nextn == nil)
+	testing.expect_value(t, state.inner.pos, 0)
 }
 
 @(test)
@@ -204,14 +214,21 @@ test_qwen4_mtp_blk40_probe :: proc(t: ^testing.T) {
 	defer delete(hidden_history)
 	qwen4_state_reset(&state)
 	target_logits: []f32
+	valid: bool
 	for token, position in prompt {
-		target_logits = qwen4_forward_token(&weights, &state, &scratch, &pool, token, position, position+1 == len(prompt))
+		target_logits, valid = qwen4_forward_token(&weights, &state, &scratch, &pool, token, position, position+1 == len(prompt))
+		if !testing.expect(t, valid) {
+			return
+		}
 		copy(hidden_history[position*state.hidden:(position+1)*state.hidden], state.res_hc)
 	}
 	target_tokens[0] = i32(qwen4_argmax(target_logits))
 	for index in 0 ..< PROBE_DECODE_STEPS-1 {
 		position := len(prompt)+index
-		target_logits = qwen4_forward_token(&weights, &state, &scratch, &pool, target_tokens[index], position)
+		target_logits, valid = qwen4_forward_token(&weights, &state, &scratch, &pool, target_tokens[index], position)
+		if !testing.expect(t, valid) {
+			return
+		}
 		copy(hidden_history[position*state.hidden:(position+1)*state.hidden], state.res_hc)
 		target_tokens[index+1] = i32(qwen4_argmax(target_logits))
 	}
@@ -236,7 +253,10 @@ test_qwen4_mtp_blk40_probe :: proc(t: ^testing.T) {
 			cpu.embed_row(weights.token_embd.data, weights.token_embd.dtype, int(input_token), state.width, mtp_state.inner.scratch.embd)
 			embedding := mtp_state.inner.scratch.embd
 			for draft_index in 0..<min(k, PROBE_DECODE_STEPS-start) {
-				result := qwen4_mtp_forward_step(&mtp_weights, &mtp_state, &scratch, &pool, h_trunk, embedding)
+				result, drafted := qwen4_mtp_forward_step(&mtp_weights, &mtp_state, &scratch, &pool, h_trunk, embedding)
+				if !testing.expect(t, drafted) {
+					return
+				}
 				if result.draft_token != target_tokens[start+draft_index] {
 					break
 				}

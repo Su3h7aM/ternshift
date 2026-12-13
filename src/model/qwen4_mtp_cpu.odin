@@ -144,7 +144,7 @@ qwen4_mtp_forward_step :: proc(
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
 	h_trunk, next_embedding: []f32,
-) -> Qwen4_Mtp_Result {
+) -> (result: Qwen4_Mtp_Result, valid: bool) {
 	ensure(weights != nil && state != nil && scratch != nil && pool != nil, "MTP step requires weights, state, scratch and pool")
 	base := &state.inner
 	block := &state.blocks[0]
@@ -169,7 +169,7 @@ qwen4_mtp_forward_step :: proc(
 	qwen4_attention_layer(&fake_weights, base, scratch, pool, block, 0, base.pos)
 	cpu.qwen4_hc_inject(base.res_hc, base.scratch.layer_out, base.scratch.inject, base.streams, w)
 	qwen4_hc_mix_layer(base, scratch, block, attn = false)
-	qwen4_moe_layer(&fake_weights, base, scratch, pool, block, 0, base.pos, nil)
+	qwen4_moe_layer(&fake_weights, base, scratch, pool, block, 0, base.pos, nil) or_return
 	cpu.qwen4_hc_inject(base.res_hc, base.scratch.layer_out, base.scratch.inject, base.streams, w)
 
 	head_norm, ok := tensor_view_f32(block.nextn_hc_head_norm)
@@ -187,7 +187,7 @@ qwen4_mtp_forward_step :: proc(
 	cpu.qwen4_hc_mix(base.scratch.head, base.scratch.inject[:0], base.res_hc, head_weights, head_work, scratch)
 	cpu.mat_vec(base.scratch.logits, qwen4_mat_weight(weights.output), base.scratch.head, scratch, pool)
 	base.pos += 1
-	return Qwen4_Mtp_Result{h_nextn = base.res_hc, logits = base.scratch.logits, draft_token = i32(qwen4_mtp_argmax(base.scratch.logits))}
+	return Qwen4_Mtp_Result{h_nextn = base.res_hc, logits = base.scratch.logits, draft_token = i32(qwen4_mtp_argmax(base.scratch.logits))}, true
 }
 
 @(private)

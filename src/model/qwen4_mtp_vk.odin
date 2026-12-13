@@ -1279,6 +1279,7 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 	mixed_ffn := mtp_host_f32(b.mixed_ffn, width)
 	top := dims.top_k_experts
 	route_start := time.tick_now()
+	non_finite: bool
 	switch state.router_mode {
 	case .Q8_0_GPU:
 		mem.copy(&state.route_ids[0], b.router_ids.mapped, top*size_of(i32))
@@ -1286,21 +1287,24 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 	case .Q8_0_Host:
 		if !qwen4_router_cpu_quantized_route_batch(
 			&state.router_quantized, mixed_ffn, 1, top, state.route_ids[:top],
-			state.route_weights[:top], state.route_logits[:dims.experts], &state.router_scratch, pool,
+			state.route_weights[:top], state.route_logits[:dims.experts], &state.router_scratch, pool, &non_finite,
 		) {
-			return .Invalid_Argument
+			return .Non_Finite_Logits if non_finite else .Invalid_Argument
 		}
 	case .F32_Host, .F32_GPU:
 		if !qwen4_router_cpu_route_batch(
 			state.router_gate, mixed_ffn, 1, width, dims.experts, top,
-			state.route_ids[:top], state.route_weights[:top], state.route_logits[:dims.experts], pool,
+			state.route_ids[:top], state.route_weights[:top], state.route_logits[:dims.experts], pool, &non_finite,
 		) {
-			return .Invalid_Argument
+			return .Non_Finite_Logits if non_finite else .Invalid_Argument
 		}
 	}
 	gate_dot: f32
 	for value, index in state.shared_gate_inp[:width] {
 		gate_dot += value * mixed_ffn[index]
+	}
+	if (transmute(u32)gate_dot & 0x7f80_0000) == 0x7f80_0000 {
+		return .Non_Finite_Logits
 	}
 	mtp_host_f32(b.gate_scalar, 1)[0] = gate_dot
 	for slot in 0 ..< top {

@@ -465,7 +465,8 @@ test_qwen4_forward_pools_more_than_four_keys :: proc(t: ^testing.T) {
 	defer cpu.scratch_destroy(&scratch)
 
 	tokens := []i32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	logits := qwen4_forward_tokens(&model.weights, &state, &scratch, nil, tokens, 0)
+	logits, ok := qwen4_forward_tokens(&model.weights, &state, &scratch, nil, tokens, 0)
+	testing.expect(t, ok)
 	testing.expect_value(t, len(logits), TINY_VOCAB)
 	testing.expect(t, state.attention[1].idx_pooled[TINY_INDEXER_HEAD_DIM] != 0)
 }
@@ -504,7 +505,8 @@ test_qwen4_state_smoke :: proc(t: ^testing.T) {
 	defer tensor.thread_pool_destroy(&pool)
 
 	tokens := []i32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	logits := qwen4_forward_tokens(&model.weights, &state, &scratch, &pool, tokens, 0)
+	logits, valid := qwen4_forward_tokens(&model.weights, &state, &scratch, &pool, tokens, 0)
+	testing.expect(t, valid)
 	if !testing.expect_value(t, len(logits), TINY_VOCAB) {
 		return
 	}
@@ -538,7 +540,8 @@ test_qwen4_state_smoke :: proc(t: ^testing.T) {
 	first := make([]f32, len(logits))
 	mem.copy(raw_data(first), raw_data(logits), len(logits)*size_of(f32))
 	defer delete(first)
-	again := qwen4_forward_tokens(&model.weights, &state, &scratch, &pool, tokens, 0)
+	again, repeated := qwen4_forward_tokens(&model.weights, &state, &scratch, &pool, tokens, 0)
+	testing.expect(t, repeated)
 	if !testing.expect_value(t, len(again), TINY_VOCAB) {
 		return
 	}
@@ -558,8 +561,40 @@ test_qwen4_state_smoke :: proc(t: ^testing.T) {
 		context.allocator = previous
 		mem.tracking_allocator_destroy(&tracker)
 	}
-	_ = qwen4_forward_token(&model.weights, &state, &scratch, &pool, 11, state.pos)
+	_, decoded := qwen4_forward_token(&model.weights, &state, &scratch, &pool, 11, state.pos)
+	testing.expect(t, decoded)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
+}
+
+@(test)
+test_qwen4_forward_rejects_negative_infinity :: proc(t: ^testing.T) {
+	model: Tiny_Qwen4
+	if !testing.expect(t, tiny_init(&model)) {
+		return
+	}
+	defer tiny_destroy(&model)
+	state, err := qwen4_state_init(&model.weights, TINY_SEQ)
+	if !testing.expect_value(t, err, Qwen4_Error.None) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+	scratch: cpu.Scratch
+	if !testing.expect(t, cpu.scratch_init(&scratch, TINY_HIDDEN) == nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	_, ok := qwen4_forward_token(&model.weights, &state, &scratch, nil, 1, 0, false)
+	if !testing.expect(t, ok) {
+		return
+	}
+	gate := qwen4_f32_tensor(model.weights.blocks[len(model.weights.blocks)-1].ffn_gate_inp)
+	gate[0] = -math.INF_F32 if state.scratch.mixed[0] > 0 else math.INF_F32
+	qwen4_state_reset(&state)
+	logits, valid := qwen4_forward_tokens(&model.weights, &state, &scratch, nil, []i32{1, 2}, 0)
+	testing.expect(t, !valid)
+	testing.expect(t, logits == nil)
+	testing.expect_value(t, state.pos, 0)
+	testing.expect_value(t, state.scratch.router_logits[0], -math.INF_F32)
 }
 
 @(test)
@@ -699,7 +734,8 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 
 		qwen4_state_reset(&state)
 		prefill_start := time.now()
-		logits := qwen4_forward_tokens(&weights, &state, &scratch, &pool, tokens, 0, true, &manager)
+		logits, valid := qwen4_forward_tokens(&weights, &state, &scratch, &pool, tokens, 0, true, &manager)
+		testing.expect(t, valid)
 		prefill_seconds := time.duration_seconds(time.since(prefill_start))
 		if !testing.expectf(t, len(logits) == weights.cfg.vocab_size, "%s: forward returned %d logits", fixture.name, len(logits)) {
 			continue
@@ -750,7 +786,8 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 		generated_start := time.now()
 		for step in 0 ..< QWEN4_FULL_GENERATED_TOKENS {
 			position := len(tokens)+step
-			step_logits := qwen4_forward_token(&weights, &state, &scratch, &pool, next, position, true, &manager)
+			step_logits, decoded := qwen4_forward_token(&weights, &state, &scratch, &pool, next, position, true, &manager)
+			testing.expect(t, decoded)
 			if !testing.expectf(t, len(step_logits) == weights.cfg.vocab_size, "%s: generation step %d failed", fixture.name, step) {
 				break
 			}

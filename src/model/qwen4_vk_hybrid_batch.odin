@@ -4460,10 +4460,10 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		route_elems := tokens*cfg.expert_used_count
 		mem.copy(raw_data(batch.route_ids), batch.router_ids_b.mapped, route_elems*size_of(i32))
 		mem.copy(raw_data(batch.route_weights), batch.router_weights_b.mapped, route_elems*size_of(f32))
-	} else if !qwen4_vk_hybrid_route_host(
-		executor, layer, ffn_host, tokens, batch.route_ids, batch.route_weights, batch.route_logits, &batch.scratch, pool,
-	) {
-		return .Unsupported_Weights
+	} else {
+		qwen4_vk_hybrid_route_host(
+			executor, layer, ffn_host, tokens, batch.route_ids, batch.route_weights, batch.route_logits, &batch.scratch, pool,
+		) or_return
 	}
 	if executor.route_trace != nil {
 		qwen4_route_trace(executor.route_trace, layer, tokens, slice.reinterpret([]u32, batch.route_ids[:tokens*cfg.expert_used_count]))

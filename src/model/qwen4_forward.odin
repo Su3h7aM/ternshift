@@ -115,6 +115,7 @@ qwen4_load_f16 :: proc(dst: []f32, src: []u16) {
 
 // qwen4_forward_token runs one Qwen4exp trunk token at `pos` and returns the
 // output logits, or nil when `compute_logits` is false.
+// If a router logit is not finite, reset the state before you use it again.
 //
 // It touches no allocator: every buffer comes from the pre-allocated `state`,
 // and `scratch` must have been sized for `state.hidden` columns. The `pos`
@@ -133,7 +134,7 @@ qwen4_forward_token :: proc(
 	pos: int,
 	compute_logits := true,
 	residency: ^Residency_Manager = nil,
-) -> []f32 {
+) -> (logits: []f32, ok: bool) {
 	ensure(weights != nil && state != nil && scratch != nil, "Qwen4 forward needs weights, state and scratch")
 	ensure(pos >= 0 && pos < state.max_seq, "Qwen4 position is outside the state")
 	ensure(int(token_id) >= 0 && int(token_id) < weights.cfg.vocab_size, "Qwen4 token id is outside the vocabulary")
@@ -170,7 +171,7 @@ qwen4_forward_token :: proc(
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 
 		qwen4_hc_mix_layer(state, scratch, block, attn = false, pool = pool)
-		qwen4_moe_layer(weights, state, scratch, pool, block, layer, pos, residency)
+		qwen4_moe_layer(weights, state, scratch, pool, block, layer, pos, residency) or_return
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 	}
 
@@ -181,10 +182,10 @@ qwen4_forward_token :: proc(
 	}
 	state.pos = pos+1
 	if !compute_logits {
-		return nil
+		return nil, true
 	}
 	cpu.mat_vec(state.scratch.logits, qwen4_mat_weight(weights.output), state.scratch.head, scratch, pool)
-	return state.scratch.logits
+	return state.scratch.logits, true
 }
 
 // qwen4_forward_tokens feeds `tokens` at positions `start_pos` onwards and
@@ -201,9 +202,9 @@ qwen4_forward_tokens :: proc(
 	start_pos: int,
 	compute_logits := true,
 	residency: ^Residency_Manager = nil,
-) -> []f32 {
+) -> (logits: []f32, ok: bool) {
 	if len(tokens) == 0 {
-		return nil
+		return nil, true
 	}
 	result: []f32
 	for token, index in tokens {
@@ -217,9 +218,9 @@ qwen4_forward_tokens :: proc(
 			start_pos+index,
 			compute_logits && last,
 			residency,
-		)
+		) or_return
 	}
-	return result
+	return result, true
 }
 
 // qwen4_ple_apply runs the layer-1 per-layer embedding: hash the current token
@@ -574,12 +575,15 @@ qwen4_moe_layer :: proc(
 	layer: int,
 	pos: int,
 	residency: ^Residency_Manager,
-) {
+) -> bool {
 	cfg := &state.cfg
 	s := &state.scratch
 	width := state.width
 
 	cpu.mat_vec(s.router_logits, qwen4_mat_weight(block.ffn_gate_inp), s.mixed, scratch, pool)
+	if !qwen4_router_finite(s.router_logits) {
+		return false
+	}
 	top := cpu.qwen4_moe_route(s.experts, s.expert_weights, s.router_logits, s.router_probs)
 	for slot in 0 ..< top {
 		expert := s.experts[slot]
@@ -607,4 +611,5 @@ qwen4_moe_layer :: proc(
 		s.mixed,
 	)
 	copy(s.layer_out, s.routed)
+	return true
 }

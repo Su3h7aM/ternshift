@@ -545,7 +545,10 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 	top_k := gpu.dims.top_k_experts
 	for step in 0 ..< QWEN4_MTP_VK_TEST_STEPS {
 		qwen4_mtp_vk_test_embedding(&model, token, embedding)
-		cpu_result := qwen4_mtp_forward_step(&model.mtp, &cpu_state, &scratch, &pool, h_trunk, embedding)
+		cpu_result, valid := qwen4_mtp_forward_step(&model.mtp, &cpu_state, &scratch, &pool, h_trunk, embedding)
+		if !testing.expect(t, valid) {
+			return
+		}
 		copy(cpu_logits_copy, cpu_result.logits)
 		copy(cpu_h_copy, cpu_result.h_nextn)
 		cpu_token := cpu_result.draft_token

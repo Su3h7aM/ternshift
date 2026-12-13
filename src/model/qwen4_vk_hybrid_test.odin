@@ -1293,7 +1293,9 @@ qwen4_vk_hybrid_run_case :: proc(
 	defer qwen4_vk_hybrid_block_check_destroy(&check)
 
 	copy(fx.state.scratch.mixed[:width], input)
-	qwen4_moe_layer(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &fx.weights.blocks[layer], layer, int(step), nil)
+	if !testing.expect(t, qwen4_moe_layer(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &fx.weights.blocks[layer], layer, int(step), nil)) {
+		return false
+	}
 	copy(check.want, fx.state.scratch.layer_out[:width])
 
 	if err := qwen4_vk_hybrid_moe_forward(executor, layer, step, input, check.got, &fx.scratch, &fx.pool); err != .None {

@@ -9,6 +9,60 @@ import "core:time"
 import cpu "../cpu"
 import tensor "../tensor"
 
+@(test)
+test_qwen4_router_non_finite :: proc(t: ^testing.T) {
+	gate := [3]f32{0, 1, math.QNAN_F32}
+	input := [3]f32{0, 0, math.INF_F32}
+	ids: [4]i32
+	weights: [4]f32
+	logits: [5]f32
+	logits[4] = -math.INF_F32
+	testing.expect(t, qwen4_router_cpu_route_batch(gate[:], input[:], 2, 1, 2, 2, ids[:], weights[:], logits[:], nil))
+	testing.expect_value(t, ids, [4]i32{0, 1, 0, 1})
+	testing.expect_value(t, weights, [4]f32{0.5, 0.5, 0.5, 0.5})
+	for invalid in ([3]f32{math.QNAN_F32, math.INF_F32, -math.INF_F32}) {
+		input[1] = invalid
+		non_finite: bool
+		testing.expect(t, !qwen4_router_cpu_route_batch(
+			gate[:], input[:], 2, 1, 2, 2, ids[:], weights[:], logits[:], nil, &non_finite,
+		))
+		testing.expect(t, non_finite)
+	}
+	mtp := Qwen4_Mtp_Vk_State{
+		router_mode = .F32_Host, router_gate = gate[:],
+		dims = {width = 1, experts = 2, top_k_experts = 1},
+		bufs = {mixed_ffn = {mapped = &input[1]}},
+	}
+	testing.expect_value(t, qwen4_mtp_vk_host_experts(&mtp, nil), Qwen4_Mtp_Vk_Error.Non_Finite_Logits)
+}
+
+@(test)
+test_qwen4_quantized_router_non_finite :: proc(t: ^testing.T) {
+	gate: [32]f32
+	gate[31] = math.QNAN_F32
+	_, invalid := qwen4_router_cpu_quantized_init(gate[:], 32, 1)
+	testing.expect_value(t, invalid, mem.Allocator_Error.Invalid_Argument)
+	gate[31] = 1
+	router, err := qwen4_router_cpu_quantized_init(gate[:], 32, 1)
+	if !testing.expect_value(t, err, mem.Allocator_Error.None) {
+		return
+	}
+	defer qwen4_router_cpu_quantized_destroy(&router)
+	scratch: cpu.Scratch
+	if !testing.expect_value(t, cpu.scratch_init(&scratch, 32), mem.Allocator_Error.None) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	ids: [1]i32
+	weights, logits: [1]f32
+	gate[31] = math.INF_F32
+	non_finite: bool
+	testing.expect(t, !qwen4_router_cpu_quantized_route_batch(
+		&router, gate[:], 1, 1, ids[:], weights[:], logits[:], &scratch, nil, &non_finite,
+	))
+	testing.expect(t, non_finite)
+}
+
 // Parity, allocation and timing tests for the CPU Qwen4 router
 // (`qwen4_router_cpu_route_batch`). The reference path is always
 // `cpu.qwen4_moe_route` over scalar-order logits: the CPU router must pick

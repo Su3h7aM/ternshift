@@ -790,7 +790,7 @@ session_forward_tokens :: proc(
 		vk_check(err, "prefill")
 		return logits
 	case ^Qwen4_Cpu_Engine:
-		return model.qwen4_forward_tokens(
+		logits, ok := model.qwen4_forward_tokens(
 			&session.qwen4,
 			&engine.state,
 			&engine.scratch,
@@ -799,6 +799,10 @@ session_forward_tokens :: proc(
 			start_pos,
 			compute_last_logits,
 		)
+		if !ok {
+			fail("A Qwen4 router logit is not finite during prefill.")
+		}
+		return logits
 	case ^Qwen4_Vk_Engine:
 		if len(tokens) > 1 {
 			logits, err := model.qwen4_vk_hybrid_forward_batch(
@@ -849,7 +853,7 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 		vk_check(err, "decode")
 		return logits
 	case ^Qwen4_Cpu_Engine:
-		return model.qwen4_forward_token(
+		logits, ok := model.qwen4_forward_token(
 			&session.qwen4,
 			&engine.state,
 			&engine.scratch,
@@ -858,6 +862,10 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 			position,
 			true,
 		)
+		if !ok {
+			fail("A Qwen4 router logit is not finite during decode.")
+		}
+		return logits
 	case ^Qwen4_Vk_Engine:
 		logits, err := model.qwen4_vk_hybrid_forward_token(
 			&session.qwen4,
@@ -948,7 +956,7 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 	case ^Qwen4_Cpu_Engine:
 		vocab := session.qwen4.cfg.vocab_size
 		for token, index in tokens {
-			logits := model.qwen4_forward_token(
+			logits, ok := model.qwen4_forward_token(
 				&session.qwen4,
 				&engine.state,
 				&engine.scratch,
@@ -956,6 +964,9 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 				token,
 				start_pos+index,
 			)
+			if !ok {
+				fail("A Qwen4 router logit is not finite during perplexity scoring.")
+			}
 			copy(out[index*vocab:(index+1)*vocab], logits)
 		}
 	case ^Qwen4_Vk_Engine:

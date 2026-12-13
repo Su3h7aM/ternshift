@@ -19,6 +19,11 @@
 //     residency shared with the verify graph. An admitted expert stays on the
 //     CPU until its queued slab upload completes.
 //
+// Qwen4 CPU state
+// If a forward pass returns `ok = false`, call `qwen4_state_reset` before reuse.
+// If an MTP step returns `valid = false`, call `qwen4_mtp_state_reset` before reuse.
+// In both cases, discard the result and start again at position zero.
+//
 // Execution profiles
 // `Balanced` (the default) and `Performance` both use every physical CPU core.
 // They differ only in how the run cooperates with the rest of the machine.

@@ -1345,19 +1345,25 @@ qwen4_vk_hybrid_route_host :: proc(
 	weights, logits: []f32,
 	router_scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
-) -> bool {
+) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
+	ok, non_finite: bool
 	if executor.router_mode == .Q8_0_Host {
-		return qwen4_router_cpu_quantized_route_batch(
+		ok = qwen4_router_cpu_quantized_route_batch(
 			&executor.router_quantized[layer], mixed, tokens, cfg.expert_used_count,
-			ids, weights, logits, router_scratch, pool,
+			ids, weights, logits, router_scratch, pool, &non_finite,
+		)
+	} else {
+		gate := slice.reinterpret([]f32, executor.weights.blocks[layer].ffn_gate_inp.data)
+		ok = qwen4_router_cpu_route_batch(
+			gate, mixed, tokens, cfg.embedding_length, cfg.expert_count, cfg.expert_used_count,
+			ids, weights, logits, pool, &non_finite,
 		)
 	}
-	gate := slice.reinterpret([]f32, executor.weights.blocks[layer].ffn_gate_inp.data)
-	return qwen4_router_cpu_route_batch(
-		gate, mixed, tokens, cfg.embedding_length, cfg.expert_count, cfg.expert_used_count,
-		ids, weights, logits, pool,
-	)
+	if !ok {
+		return .Non_Finite_Logits if non_finite else .Unsupported_Weights
+	}
+	return .None
 }
 
 // qwen4_vk_hybrid_route_plan consumes one block's route and resolves the
@@ -1389,12 +1395,10 @@ qwen4_vk_hybrid_route_plan :: proc(
 			}
 		}
 	} else {
-		if !qwen4_vk_hybrid_route_host(
+		qwen4_vk_hybrid_route_host(
 			executor, layer, mixed[:width], 1, executor.router_ids_host,
 			executor.selected_weights_host, executor.router_logits_host, &executor.router_scratch, pool,
-		) {
-			return 0, 0, .Unsupported_Weights
-		}
+		) or_return
 		for slot in 0 ..< top_k {
 			expert := executor.router_ids_host[slot]
 			if expert < 0 || int(expert) >= cfg.expert_count {
