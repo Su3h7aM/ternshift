@@ -99,6 +99,22 @@ shader_variant_checks_shared_memory_and_descriptor_range :: proc(t: ^testing.T) 
 }
 
 @(test)
+gdn_fallbacks_fit_minimum_shared_memory :: proc(t: ^testing.T) {
+	for name in ([]string{
+		"gdn_verify_portable.spv", "gdn_verify_subgroup.spv",
+		"gdn_reference_portable.spv", "gdn_reference_subgroup.spv",
+	}) {
+		shader, err := load_shader(name)
+		if !testing.expectf(t, err == .None, "%s: %s", name, vk_error_string(err)) {
+			continue
+		}
+		defer destroy_shader(&shader)
+		shared := shader_properties(shader.words).shared_memory_bytes
+		testing.expectf(t, shared > 0 && shared <= INFERENCE_MIN_SHARED_MEMORY, "%s uses %d shared bytes", name, shared)
+	}
+}
+
+@(test)
 memory_type_ranking_prefers_properties_and_fits_allocation :: proc(t: ^testing.T) {
 	memory := vulkan.PhysicalDeviceMemoryProperties{
 		memoryTypeCount = 5,

@@ -71,6 +71,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let out_buf: workgroup [array; 640]f32;
 	let hist: workgroup [array; 768]f32;
 	let state_tile: workgroup [array; 8192]f32;
+	let state_column: [array; HEAD_DIM]f32;
 	let red: workgroup [array; 64]f32;
 
 	let qk_head = wg.id.x;
@@ -193,7 +194,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 				let idx = head_base + i * HEAD_DIM + col;
 				let val = cs.recurrent_state[idx];
-				state_tile[i * WAVE_WIDTH + lane] = val;
+				const if subgroups::SubgroupSpec.Mode == .Native {
+					state_tile[i * WAVE_WIDTH + lane] = val;
+				} else {
+					state_column[i] = val;
+				}
 				if cs.pc.snapshot_enabled != 0 {
 					cs.snapshot[idx] = val;
 				}
@@ -204,19 +209,35 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let decay = std::exp(cs.ssm_a[vh] * softplus(cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]));
 				let pred: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
-					pred = std::fma(state_tile[i * WAVE_WIDTH + lane] * decay, k_buf[t * HEAD_DIM + i], pred);
+					let previous: f32 = 0.0;
+					const if subgroups::SubgroupSpec.Mode == .Native {
+						previous = state_tile[i * WAVE_WIDTH + lane];
+					} else {
+						previous = state_column[i];
+					}
+					pred = std::fma(previous * decay, k_buf[t * HEAD_DIM + i], pred);
 				}
 				let delta = (v_buf[t * HEAD_DIM + col] - pred) * beta;
 				let out_v: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
-					let updated = std::fma(k_buf[t * HEAD_DIM + i], delta, state_tile[i * WAVE_WIDTH + lane] * decay);
-					state_tile[i * WAVE_WIDTH + lane] = updated;
+					let updated: f32 = 0.0;
+					const if subgroups::SubgroupSpec.Mode == .Native {
+						updated = std::fma(k_buf[t * HEAD_DIM + i], delta, state_tile[i * WAVE_WIDTH + lane] * decay);
+						state_tile[i * WAVE_WIDTH + lane] = updated;
+					} else {
+						updated = std::fma(k_buf[t * HEAD_DIM + i], delta, state_column[i] * decay);
+						state_column[i] = updated;
+					}
 					out_v = std::fma(updated, q_buf[t * HEAD_DIM + i], out_v);
 				}
 				out_buf[t * HEAD_DIM + col] = out_v * inv_sqrt_hd;
 			}
 			for let i: u32 = 0; i < HEAD_DIM; i += 1 {
-				cs.recurrent_state[head_base + i * HEAD_DIM + col] = state_tile[i * WAVE_WIDTH + lane];
+				const if subgroups::SubgroupSpec.Mode == .Native {
+					cs.recurrent_state[head_base + i * HEAD_DIM + col] = state_tile[i * WAVE_WIDTH + lane];
+				} else {
+					cs.recurrent_state[head_base + i * HEAD_DIM + col] = state_column[i];
+				}
 			}
 		}
 
