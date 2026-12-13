@@ -1,19 +1,40 @@
 # Quantized tensor reference
 
-Sizes below are one block. K-quants require row length divisible by 256; `Q8_0` requires multiples of 32. `ggml_row_size = n / block_size * type_size`. `ggml_half` is IEEE binary16.
+Each matrix row contains whole blocks of its stored type. For a row of `n` elements, `ggml_row_size = n / block_size * type_size`. `ggml_half` is IEEE binary16. The last column describes the CPU dot product's temporary activations. Vulkan reads the same stored weights with F32 activations.
 
-| Type | Elements/block | Bytes/block | Bits/element | Dot activation type |
+| Type | Elements/block | Bytes/block | Bits/element | CPU dot activations |
 |---|---:|---:|---:|---|
 | F32 | 1 | 4 | 32 | F32 |
-| F16 | 1 | 2 | 16 | F16 |
-| BF16 | 1 | 2 | 16 | BF16 |
+| F16 | 1 | 2 | 16 | F32 |
+| BF16 | 1 | 2 | 16 | F32 |
+| F8_E4M3 | 1 | 1 | 8 | F32 |
+| Q1_0 | 128 | 18 | 1.125 | F32 |
+| Q2_0 | 64 | 18 | 2.25 | F32 |
+| Q4_0 | 32 | 18 | 4.5 | Q8_0 |
+| Q4_1 | 32 | 20 | 5 | Q8_0 |
+| Q5_0 | 32 | 22 | 5.5 | Q8_0 |
+| Q5_1 | 32 | 24 | 6 | Q8_0 |
 | Q8_0 | 32 | 34 | 8.5 | Q8_0 |
+| Q8_1 | 32 | 36 | 9 | Q8_0 |
+| Q2_K | 256 | 84 | 2.625 | Q8_K |
+| Q3_K | 256 | 110 | 3.4375 | Q8_K |
 | Q4_K | 256 | 144 | 4.5 | Q8_K |
 | Q5_K | 256 | 176 | 5.5 | Q8_K |
 | Q6_K | 256 | 210 | 6.5625 | Q8_K |
-| Q8_K | 256 | 292 | 9.125 | Intermediate activation block |
+| Q8_K | 256 | 292 | 9.125 | F32 |
+| IQ1_S | 256 | 50 | 1.5625 | Q8_K |
+| IQ1_M | 256 | 56 | 1.75 | Q8_K |
+| IQ2_XXS | 256 | 66 | 2.0625 | Q8_K |
+| IQ2_XS | 256 | 74 | 2.3125 | Q8_K |
+| IQ2_S | 256 | 82 | 2.5625 | Q8_K |
+| IQ3_XXS | 256 | 98 | 3.0625 | Q8_K |
+| IQ3_S | 256 | 110 | 3.4375 | Q8_K |
 | IQ4_NL | 32 | 18 | 4.5 | Q8_0 |
 | IQ4_XS | 256 | 136 | 4.25 | Q8_K |
+| TQ1_0 | 256 | 54 | 1.6875 | F32 |
+| TQ2_0 | 256 | 66 | 2.0625 | F32 |
+| MXFP4 | 32 | 17 | 4.25 | F32 |
+| NVFP4 | 64 | 36 | 4.5 | F32 |
 
 ## Block layouts and dequantization
 

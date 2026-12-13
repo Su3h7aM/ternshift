@@ -78,7 +78,7 @@ These are weight-byte estimates, not measured bandwidth or latency. A batched ta
 
 ## Opt-in decode and GPU validation
 
-`ternshift run --mtp` enables the adaptive MTP drafter for greedy Qwen4 on Vulkan. It needs a supported MTP block and a Q6_K head shared with the GPU trunk. The CLI reserves space for the draft block and caches before sizing the expert slabs. `--mtp=off` selects plain greedy decode. The flag defaults to off.
+`ternshift run --mtp` enables the adaptive MTP drafter for greedy Qwen4 on Vulkan. It needs a supported MTP block and an output head shared with the GPU trunk. Q6_K heads use an indexed shortlist. Other supported heads score the full vocabulary in their stored format. The CLI reserves space for the draft block and caches before sizing the expert slabs. `--mtp=off` selects plain greedy decode. The flag defaults to off.
 
 Run the decode matrix on the integrated build under the GPU lock. Record the build flags, execution profile, GPU state and both GGUF shards' page residency (`fincore`) before each run. The test uses the Balanced queue budget and aborts on a two-second fence timeout. Stop on zero active clocks, a ring timeout, an SMU error, or `failed ret is 65535` in the kernel log.
 

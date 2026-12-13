@@ -2,6 +2,12 @@
 // into tokens, the strict GGUF weight loader, and the pre-allocated inference
 // state a decode step runs on.
 //
+// Matrix weights
+// LFM3 and Qwen4 select CPU and Vulkan kernels per matrix using its stored
+// GGUF dtype. The 31 matrix dtypes share the block layouts in `tensor`.
+// Each row must contain whole blocks. Qwen4 auxiliary tensors retain their
+// own dtype requirements.
+//
 // Files
 //   - `sampler.odin`: `Sampler_Params`, a splitmix64 `Sampler` with greedy,
 //     top-k and nucleus sampling, `cross_entropy_loss` and `Perplexity_Acc`.
@@ -11,6 +17,10 @@
 //   - `lfm3_state.odin`: `LFM3_State`, the KV caches, ShortConv histories and
 //     activation scratch sized once for a maximum sequence length, plus the
 //     cache and history helpers a forward pass uses.
+//   - `backend_select.odin`: the backend choice. It checks the stored weights
+//     against the Vulkan and CPU kernels before any GPU memory is committed, so a
+//     quantization without a Vulkan kernel runs on the CPU unchanged and
+//     the diagnostic names the tensor and dtype.
 //   - `os_profile_linux.odin`: `Execution_Profile`, a Linux host snapshot and
 //     the resource policy below.
 //   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
