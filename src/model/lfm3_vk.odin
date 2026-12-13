@@ -30,9 +30,11 @@ package model
 //   - Prefill (`T > 1`) runs the tiled `gemm_q{4,5,6}_k` kernels instead, which
 //     dequantize a weight block once per 128x64 output tile instead of once per
 //     token and keep the multiply in an 8x4 register tile. Attention swaps the
-//     decode kernel for `attn_gqa_prefill`, which tiles
-//     the queries (32 rows per workgroup) and streams the keys through shared
-//     memory with an online softmax, which is about 1.7x faster at T = 512.
+//     decode kernel for `attn_gqa_prefill` when its selected variant fits the
+//     device's shared-memory limit. That kernel tiles the queries (32 rows per
+//     workgroup) and streams the keys through shared memory with an online
+//     softmax, which is about 1.7x faster at T = 512. Smaller devices use the
+//     batch-aware decode kernel for the same rows.
 //   - Everything else (embedding, RMSNorm, RoPE, attention, ShortConv, SwiGLU)
 //     uses the `lfm3_*` kernels, which are all batch-aware. The two norm kernels
 //     reduce with `subgroupAdd` and spread one row over four waves, and attention
@@ -1072,14 +1074,21 @@ lfm3_vk_load_pipeline :: proc(
 	bindings: int,
 	push_size: u32,
 	out: ^vk.Compute_Pipeline,
+	allow_device_fallback := false,
 ) -> LFM3_Vk_Error {
 	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx)
 	if shader_err != .None {
+		if shader_err == .Device_Unsupported {
+			return allow_device_fallback ? .None : .Unsupported_Device
+		}
 		return .Shader_Missing
 	}
 	defer vk.destroy_shader(&shader, ex.allocator)
 	pipeline, pipeline_err := vk.create_compute_pipeline(&ex.ctx, shader, bindings, push_size)
 	if pipeline_err != .None {
+		if pipeline_err == .Device_Unsupported {
+			return allow_device_fallback ? .None : .Unsupported_Device
+		}
 		return .Pipeline_Failed
 	}
 	pipeline.profile_name = name
@@ -1097,7 +1106,7 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	lfm3_vk_load_pipeline(ex, "qk_norm_rope.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
 	lfm3_vk_load_pipeline(ex, "attn_gqa_decode.spv", 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
 	attn_prefill_shader := "attn_gqa_prefill_dim128.spv" if ex.cfg.key_length == 128 else "attn_gqa_prefill_values.spv"
-	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill) or_return
+	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill, true) or_return
 	lfm3_vk_load_pipeline(ex, "shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_gate_up_q4_k.spv", 4, size_of(Lfm3_Vk_Gemv_Params), &pipes.gate_up) or_return
 	lfm3_vk_load_pipeline(ex, "gemv_conv_q4_k.spv", 5, size_of(Lfm3_Vk_In_Proj_Conv_Params), &pipes.in_proj_conv) or_return
@@ -1892,17 +1901,19 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 				lfm3_vk_make_set_into(ex, &pipes.attn_split, &layer.ds_attn_split, ..bindings[:]) or_return
 				lfm3_vk_make_set_into(ex, &pipes.attn_merge, &layer.ds_attn_merge, ..bindings[:]) or_return
 			}
-			if err := lfm3_vk_make_set_into(
-				ex,
-				&pipes.attn_prefill,
-				&layer.ds_attn_prefill,
-				s(ex, acts.q),
-				s(ex, acts.attn_out),
-				s(ex, layer.k_cache),
-				s(ex, layer.v_cache),
-				s(ex, acts.attn_gate),
-			); err != .None {
-				return err
+			if pipes.attn_prefill.pipeline != 0 {
+				if err := lfm3_vk_make_set_into(
+					ex,
+					&pipes.attn_prefill,
+					&layer.ds_attn_prefill,
+					s(ex, acts.q),
+					s(ex, acts.attn_out),
+					s(ex, layer.k_cache),
+					s(ex, layer.v_cache),
+					s(ex, acts.attn_gate),
+				); err != .None {
+					return err
+				}
 			}
 			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, o_kernel), &layer.ds_attn_out_g,
 				s(ex, layer.attn_output), s(ex, acts.attn_out), s(ex, acts.m)); err != .None { return err }
@@ -2595,12 +2606,17 @@ lfm3_vk_attn_fused_ok :: proc(cfg: ^LFM3_Config, tokens: int) -> bool {
 	)
 }
 
-// lfm3_vk_attn_prefill_ok reports whether the model's head geometry fits the
-// tiled Flash-Attention prefill kernel: head_dim up to 128 in whole vec4 chunks
-// (its Q tile staging and its vec2 V row); both KV cache layouts are handled.
+// lfm3_vk_attn_prefill_ok reports whether the optional tiled Flash-Attention
+// prefill kernel is loaded and the model's head geometry fits it. Devices whose
+// selected shader variant exceeds their shared-memory limit use the batch-aware
+// decode kernel below, which reads the same post-normalized KV cache.
 @(private)
-lfm3_vk_attn_prefill_ok :: proc(cfg: ^LFM3_Config) -> bool {
-	return cfg.key_length % 4 == 0 && cfg.key_length <= LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM
+lfm3_vk_attn_prefill_ok :: proc(ex: ^LFM3_Vk_Executor, cfg: ^LFM3_Config) -> bool {
+	return(
+		ex.pipes.attn_prefill.pipeline != 0 &&
+		cfg.key_length % 4 == 0 &&
+		cfg.key_length <= LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM
+	)
 }
 
 // lfm3_vk_dispatch_attn_prefill issues the tiled Flash-Attention prefill kernel:
@@ -2816,10 +2832,9 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			}
 
 			lfm3_vk_profile_begin(ex, command, .Attn)
-			// Prefill takes the tiled Flash-Attention kernel (drop-in ABI, about
-			// 1.7x faster at T = 512); the decode kernel keeps T == 1, where its
-			// flash-decoding slice merge over the visible keys is the better fit.
-			if tokens > 1 && lfm3_vk_attn_prefill_ok(cfg) {
+			// Use tiled Flash-Attention when its selected variant is legal. The
+			// batch-aware decode kernel remains the constrained-device fallback.
+			if tokens > 1 && lfm3_vk_attn_prefill_ok(ex, cfg) {
 				lfm3_vk_dispatch_attn_prefill(ex, command, layer, tokens, pos)
 			} else if split_attn {
 				lfm3_vk_dispatch_attn_split(ex, command, layer, pos)

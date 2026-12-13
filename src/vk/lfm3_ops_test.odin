@@ -901,6 +901,14 @@ lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 }
 
 @(test)
+lfm3_prefill_decode_fallback_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101)
+	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102)
+	lfm3_run_attention(t, 37, 47, 17, 0, 0, 0x3103)
+	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3104, "", 64)
+}
+
+@(test)
 lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
 	shaders := [?]string{"attn_gqa_prefill_values.spv", "attn_gqa_prefill_dim128.spv"}
 	for shader in shaders {

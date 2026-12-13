@@ -99,6 +99,34 @@ shader_variant_checks_shared_memory_and_descriptor_range :: proc(t: ^testing.T) 
 }
 
 @(test)
+load_shader_denies_shared_memory_below_reflected_boundary :: proc(t: ^testing.T) {
+	portable, err := load_shader("attn_gqa_prefill_values_portable.spv")
+	if !testing.expect_value(t, err, Vk_Error.None) {
+		return
+	}
+	defer destroy_shader(&portable)
+	required := shader_properties(portable.words).shared_memory_bytes
+	if !testing.expect(t, required > INFERENCE_MIN_SHARED_MEMORY) {
+		return
+	}
+
+	ctx: Compute_Context
+	ctx.caps.max_compute_workgroup_invocations = 512
+	ctx.caps.max_compute_workgroup_size = {512, 512, 64}
+	ctx.caps.max_compute_shared_memory_size = required
+	at_boundary, boundary_err := load_shader("attn_gqa_prefill_values.spv", ctx = &ctx)
+	defer destroy_shader(&at_boundary)
+	testing.expect_value(t, boundary_err, Vk_Error.None)
+	testing.expect_value(t, shader_properties(at_boundary.words).shared_memory_bytes, required)
+
+	ctx.caps.max_compute_shared_memory_size = required - 1
+	denied, denied_err := load_shader("attn_gqa_prefill_values.spv", ctx = &ctx)
+	defer destroy_shader(&denied)
+	testing.expect_value(t, denied_err, Vk_Error.Device_Unsupported)
+	testing.expect(t, denied.bytes == nil && denied.words == nil)
+}
+
+@(test)
 gdn_fallbacks_fit_minimum_shared_memory :: proc(t: ^testing.T) {
 	for name in ([]string{
 		"gdn_verify_portable.spv", "gdn_verify_subgroup.spv",

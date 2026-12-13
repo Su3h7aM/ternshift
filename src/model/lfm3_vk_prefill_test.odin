@@ -6,6 +6,21 @@ import modeldir "../modeldir"
 import "../vk"
 
 @(test)
+test_lfm3_vk_attn_prefill_selection :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	cfg := LFM3_Config{key_length = 128}
+
+	testing.expect(t, !lfm3_vk_attn_prefill_ok(&ex, &cfg), "missing optional pipeline must use fallback")
+	ex.pipes.attn_prefill.pipeline = 1
+	testing.expect(t, lfm3_vk_attn_prefill_ok(&ex, &cfg), "loaded optional pipeline must be selected")
+
+	cfg.key_length = LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM + 4
+	testing.expect(t, !lfm3_vk_attn_prefill_ok(&ex, &cfg), "head above tiled limit must use fallback")
+	cfg.key_length = 126
+	testing.expect(t, !lfm3_vk_attn_prefill_ok(&ex, &cfg), "non-vector-aligned head must use fallback")
+}
+
+@(test)
 test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	ex.ctx.low_priority = true

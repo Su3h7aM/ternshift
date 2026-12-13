@@ -90,6 +90,10 @@ load_shader :: proc(
 		portable_name := fmt.tprintf("%s_%s.spv", strings.trim_suffix(name, ".spv"), suffix)
 		shader = read_shader_file(shader_target_path(directory, portable_name, ctx), allocator) or_return
 	}
+	if shader_properties(shader.words).shared_memory_bytes > ctx.caps.max_compute_shared_memory_size {
+		destroy_shader(&shader, allocator)
+		return {}, .Device_Unsupported
+	}
 	shader.full_subgroups = variant.full_subgroups
 	shader.required_subgroup = variant.required_subgroup
 	shader.specialized_x = variant.specialized_x
