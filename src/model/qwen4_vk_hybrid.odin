@@ -2599,7 +2599,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	if compute_logits && argmax_out != nil {
 		argmax_out^ = qwen4_vk_hybrid_argmax_finish(executor)
 		if argmax_out^ < 0 {
-			qwen4_vk_decode_failure(executor, token_id, pos, nil, true)
+			qwen4_vk_decode_failure(executor, pos, nil, true)
 			return nil, .Non_Finite_Logits
 		}
 	} else if compute_logits {
@@ -2853,7 +2853,7 @@ qwen4_vk_hybrid_forward_token_argmax :: proc(
 	token = argmax(logits)
 	if token < 0 {
 		if executor != nil {
-			qwen4_vk_decode_failure(executor, token_id, pos, logits, false)
+			qwen4_vk_decode_failure(executor, pos, logits, false)
 		}
 		return token, .Non_Finite_Logits
 	}

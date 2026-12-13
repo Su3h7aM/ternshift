@@ -5346,7 +5346,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 			}
 			best := qwen4_batch_argmax(step_logits)
 			if best < 0 {
-				qwen4_vk_decode_failure(executor, token, base_pos+index, step_logits, false)
+				qwen4_vk_decode_failure(executor, base_pos+index, step_logits, false)
 				return {}, .Non_Finite_Logits
 			}
 			result.tokens[index] = i32(best)
@@ -5413,11 +5413,11 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	}
 	words := batch.argmax_groups*2
 	partials := slice.from_ptr((^u32)(batch.argmax_part_b.mapped), count*words)
-	for token, row in tokens {
+	for row in 0 ..< count {
 		result.tokens[row], result.values[row] = qwen4_argmax_partials(partials[row*words:][:words])
 		if result.tokens[row] < 0 {
 			executor.trunk_bind.poisoned = true
-			fmt.eprintfln("Qwen4 verification has no finite logits. position=%d input_token=%d row=%d", base_pos+row, token, row)
+			qwen4_vk_verify_failure(executor, base_pos, row, count, snap_live ? snap_after_first : nil)
 			return {}, .Non_Finite_Logits
 		}
 	}
