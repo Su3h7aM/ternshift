@@ -430,6 +430,7 @@ command_run :: proc(args: []string) {
 	queue_len, queue_head := 0, 0
 	stop_tokens := [2]i32{session.tokenizer.config.eos_id, im_end if chat else -1}
 	pending: i32 = -1
+	recovery_used := false
 	generated := 0
 	ttft_seconds := 0.0
 	tg_started := time.tick_now()
@@ -468,7 +469,7 @@ command_run :: proc(args: []string) {
 							fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 						}
 					}
-					queue_len = greedy_mtp_round(&spec, session, spec_engine, next, position, queue[:limit], stop_tokens[:])
+					queue_len = greedy_mtp_round(&spec, session, spec_engine, history[:], position, queue[:limit], stop_tokens[:], &recovery_used)
 				} else if prompt_lookup.ready {
 					if generated == 1 {
 						vk_check(model.lfm3_vk_spec_begin(&draft_engine.exec, &prompt_lookup, prompt_ids, next), "start prompt lookup")
@@ -489,7 +490,11 @@ command_run :: proc(args: []string) {
 			queue_head += 1
 		} else if device_greedy {
 			step := metrics_step_begin(session, .Decode)
-			pending = session_greedy_token(session, next, position)
+			if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
+				pending = greedy_qwen4_step(session, engine, history[:], position, &recovery_used)
+			} else {
+				pending = session_greedy_token(session, next, position)
+			}
 			metrics_step_end(session, .Decode, step, position, 1)
 		} else {
 			step := metrics_step_begin(session, .Decode)
@@ -664,20 +669,82 @@ greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, po
 }
 
 @(private)
+begin_qwen4_recovery :: proc(
+	session: ^Session,
+	history: []i32,
+	position: int,
+	used: ^bool,
+	err: model.Qwen4_Vk_Hybrid_Error,
+	spec: ^model.Qwen4_Vk_Spec_State = nil,
+	spec_err: model.Qwen4_Vk_Spec_Error = .None,
+) -> (prefix: []i32, ok: bool) {
+	if used^ || position <= 0 || len(history) != position + 1 {
+		return nil, false
+	}
+	if spec != nil {
+		if !spec.ready || !((spec_err == .Hybrid && err == .Non_Finite_Logits) ||
+		   (spec_err == .Mtp && spec.last_mtp_err == .Non_Finite_Logits)) {
+			return nil, false
+		}
+		fmt.eprintfln("Warning: Qwen4 MTP round at position %d had non-finite logits. Replaying %d confirmed tokens. Plain greedy decode will continue without MTP.", position, len(history))
+		fmt.eprintln(mtp_acceptance_summary(&spec.stats, model.qwen4_vk_spec_vram_delta_bytes(spec)))
+		model.qwen4_vk_spec_destroy(spec)
+	} else if err != .Non_Finite_Logits {
+		return nil, false
+	} else {
+		fmt.eprintfln("Warning: Qwen4 decode at position %d had non-finite logits. Replaying %d confirmed tokens.", position, len(history))
+	}
+	used^ = true
+	session_reset(session)
+	return history[:position], true
+}
+
+@(private)
+replay_qwen4_step :: proc(session: ^Session, prefix: []i32, token: i32) -> i32 {
+	chunk := session_prefill_chunk(session)
+	for start := 0; start < len(prefix); start += chunk {
+		session_forward_tokens(session, prefix[start:min(start+chunk, len(prefix))], start, false)
+	}
+	return session_greedy_token(session, token, len(prefix))
+}
+
+@(private)
+greedy_qwen4_step :: proc(session: ^Session, engine: ^Qwen4_Vk_Engine, history: []i32, position: int, used: ^bool) -> i32 {
+	token := history[position]
+	next, err := model.qwen4_vk_hybrid_forward_token_argmax(
+		&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, token, position,
+	)
+	if err != .None {
+		if prefix, recover := begin_qwen4_recovery(session, history, position, used, err); recover {
+			return replay_qwen4_step(session, prefix, token)
+		}
+		qwen4_vk_check(err, "decode", &engine.exec)
+	}
+	return next
+}
+
+@(private)
 greedy_mtp_round :: proc(
 	spec: ^model.Qwen4_Vk_Spec_State,
 	session: ^Session,
 	engine: ^Qwen4_Vk_Engine,
-	token: i32,
+	history: []i32,
 	position: int,
 	out, stop_tokens: []i32,
+	used: ^bool,
 ) -> int {
 	step := metrics_step_begin(session, .Decode)
 	drafted := spec.stats.mtp_drafted
 	accepted := spec.stats.mtp_accepted
 	verify_ns := spec.stats.verify_ns
+	token := history[position]
 	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens)
 	if err != .None {
+		if prefix, recover := begin_qwen4_recovery(session, history, position, used, spec.last_hybrid_err, spec, err); recover {
+			out[0] = replay_qwen4_step(session, prefix, token)
+			metrics_step_end(session, .Decode, step, position, 1)
+			return 1
+		}
 		qwen4_vk_check(spec.last_hybrid_err, "speculative decode")
 		if spec.last_mtp_err != .None {
 			fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))

@@ -2,8 +2,11 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:testing"
 import model "./model"
+import modeldir "./modeldir"
+import vk "./vk"
 
 @(test)
 residency_map_hash_tracks_placement :: proc(t: ^testing.T) {
@@ -26,6 +29,169 @@ prompt_lookup_option_limits_draft_count :: proc(t: ^testing.T) {
 	defer options_destroy(&invalid)
 	_, failure = parse_draft_count(&invalid, "draft", maximum)
 	testing.expect(t, failure != "")
+}
+
+@(test)
+mtp_recovery_replays_only_confirmed_prefix :: proc(t: ^testing.T) {
+	engine := new(Qwen4_Vk_Engine)
+	defer free(engine)
+	session := Session{engine = engine}
+	spec := model.Qwen4_Vk_Spec_State{ready = true, executor = &engine.exec, last_hybrid_err = .Non_Finite_Logits}
+	engine.exec.mtp_prefill = &spec.mtp
+	engine.exec.trunk_bind.poisoned = true
+	engine.state.pos = 5
+	engine.state.ple.history = {33, 44}
+	engine.state.res_hc = []f32{123}
+	history := []i32{0, 17, 4, 0}
+	used := false
+	prefix, ok := begin_qwen4_recovery(&session, history, 3, &used, spec.last_hybrid_err, &spec, .Hybrid)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(prefix), 3)
+	testing.expect(t, raw_data(prefix) == raw_data(history))
+	testing.expect_value(t, history[3], 0)
+	testing.expect_value(t, engine.state.pos, 0)
+	testing.expect_value(t, engine.state.ple.history[1], -1)
+	testing.expect_value(t, engine.state.res_hc[0], 0)
+	testing.expect(t, engine.exec.mtp_prefill == nil)
+	testing.expect(t, engine.exec.trunk_bind.poisoned)
+	testing.expect(t, !spec.ready)
+	_, retry := begin_qwen4_recovery(&session, history, 3, &used, .Non_Finite_Logits)
+	testing.expect(t, !retry)
+}
+
+@(test)
+plain_recovery_requires_non_finite_logits_and_one_retry :: proc(t: ^testing.T) {
+	engine := new(Qwen4_Vk_Engine)
+	defer free(engine)
+	session := Session{engine = engine}
+	engine.state.pos = 2
+	history := []i32{5, 17, 0}
+	used := false
+	errors := []model.Qwen4_Vk_Hybrid_Error{.None, .Vulkan, .Invalid_Argument, .Out_Of_Memory}
+	for err in errors {
+		_, ok := begin_qwen4_recovery(&session, history, 2, &used, err)
+		testing.expect(t, !ok && !used)
+	}
+	positions := []int{-1, 0, 1, 3}
+	for position in positions {
+		_, ok := begin_qwen4_recovery(&session, history, position, &used, .Non_Finite_Logits)
+		testing.expect(t, !ok && !used)
+	}
+	testing.expect_value(t, engine.state.pos, 2)
+	prefix, ok := begin_qwen4_recovery(&session, history, 2, &used, .Non_Finite_Logits)
+	testing.expect(t, ok && used)
+	testing.expect_value(t, len(prefix), 2)
+	testing.expect(t, raw_data(prefix) == raw_data(history))
+	testing.expect_value(t, engine.state.pos, 0)
+	engine.state.pos = 2
+	_, retry := begin_qwen4_recovery(&session, history, 2, &used, .Non_Finite_Logits)
+	testing.expect(t, !retry)
+	testing.expect_value(t, engine.state.pos, 2)
+}
+
+@(test)
+plain_recovery_resumes_after_poisoned_decode :: proc(t: ^testing.T) {
+	check_poisoned_recovery(t, false)
+}
+
+@(test)
+mtp_recovery_resumes_after_poisoned_verify :: proc(t: ^testing.T) {
+	check_poisoned_recovery(t, true)
+}
+
+@(private)
+check_poisoned_recovery :: proc(t: ^testing.T, mtp: bool) {
+	path := modeldir.resolve(BENCH_TEST_QWEN4_SHARD)
+	if path == "" {
+		return
+	}
+	session, opened := open_session(path, 16, 8, .Vk, .Performance, false, qwen4_slab_limit = 1)
+	if !testing.expect(t, opened) {
+		return
+	}
+	defer destroy_session(session)
+	engine := session.engine.(^Qwen4_Vk_Engine)
+	if !testing.expect(t, engine.exec.trunk_enabled) {
+		return
+	}
+
+	history := []i32{0, 17, 0}
+	position := len(history) - 1
+	prefix := history[:position]
+	session_forward_tokens(session, prefix, 0, false)
+	freeze_residency(session)
+
+	session_reset(session)
+	session_forward_tokens(session, prefix, 0, false)
+	want := session_greedy_token(session, history[position], position)
+	want_next := session_greedy_token(session, want, position + 1)
+
+	session_reset(session)
+	session_forward_tokens(session, prefix, 0, false)
+	spec: model.Qwen4_Vk_Spec_State
+	defer model.qwen4_vk_spec_destroy(&spec)
+	if mtp {
+		init_err := model.qwen4_vk_spec_init(
+			&spec, &engine.exec, &engine.state, nil, {enable_ngram = true, disable_adaptive_gate = true},
+		)
+		if !testing.expect_value(t, init_err, .None) {
+			return
+		}
+		if !testing.expect_value(t, model.qwen4_vk_spec_begin(&spec, prefix, history[position]), .None) {
+			return
+		}
+	}
+	cfg := &session.qwen4.cfg
+	poison := make([]f32, cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size)
+	defer delete(poison)
+	for &value in poison {
+		value = math.nan_f32()
+	}
+	bind := &engine.exec.trunk_bind
+	if !testing.expect_value(t, vk.upload_bytes(&engine.exec.ctx, &bind.recurrent, mem.slice_to_bytes(poison)), .None) {
+		return
+	}
+	out := [2]i32{-1, -1}
+	used := false
+	if mtp {
+		if !testing.expect(t, engine.exec.batch == nil || !engine.exec.batch.verify_state.ready) {
+			return
+		}
+		written := greedy_mtp_round(&spec, session, engine, history, position, out[:], nil, &used)
+		testing.expect(t, engine.exec.batch != nil && engine.exec.batch.verify_state.ready)
+		testing.expect_value(t, written, 1)
+		testing.expect_value(t, out[1], -1)
+	} else {
+		out[0] = greedy_qwen4_step(session, engine, history, position, &used)
+	}
+	if !testing.expect(t, used && !spec.ready && !bind.poisoned) ||
+	   !testing.expect_value(t, engine.state.pos, len(history)) {
+		return
+	}
+	testing.expect_value(t, out[0], want)
+	testing.expect_value(t, session_greedy_token(session, out[0], position + 1), want_next)
+}
+
+@(test)
+mtp_recovery_requires_matching_error_and_history :: proc(t: ^testing.T) {
+	engine := new(Qwen4_Vk_Engine)
+	defer free(engine)
+	session := Session{engine = engine}
+	spec := model.Qwen4_Vk_Spec_State{ready = true, executor = &engine.exec, last_mtp_err = .Non_Finite_Logits, last_hybrid_err = .Vulkan}
+	history := []i32{5, 0}
+	used := false
+	errors := []model.Qwen4_Vk_Spec_Error{.None, .Invalid_Argument, .Out_Of_Memory, .Hybrid}
+	for err in errors {
+		_, ok := begin_qwen4_recovery(&session, history, 1, &used, spec.last_hybrid_err, &spec, err)
+		testing.expect(t, !ok)
+	}
+	positions := []int{-1, 0, 2}
+	for position in positions {
+		_, ok := begin_qwen4_recovery(&session, history, position, &used, spec.last_hybrid_err, &spec, .Mtp)
+		testing.expect(t, !ok)
+	}
+	_, recover := begin_qwen4_recovery(&session, history, 1, &used, spec.last_hybrid_err, &spec, .Mtp)
+	testing.expect(t, recover)
 }
 
 @(test)
