@@ -599,16 +599,41 @@ export fn stage_iq3_s_8(
 	stage_pair(tile_w, slot + part * 4, db, unpack_signed8(iq_grid[indices.x], iq_grid[indices.y], signs));
 }
 
+fn iq3_s_signed_grid(grid: u32, signs: u32) -> f32x4 {
+	let bits = ((signs & 15) * 0x204081) & 0x01010101;
+	return unpack_i8x4((grid ^ (bits * 255)) + bits);
+}
+
 export fn dot_iq3_s_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
 ) -> f32 {
-	let sub = load_iq3_s_sub(weights, bbase, ib32);
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let payload = (bbase + 2) >> 2;
+	let aligned = (bbase & 2) != 0;
+	let codes = payload + ib32 * 2;
+	let signs = payload + 18 + ib32;
+	let first = weights[codes];
+	let middle = weights[codes + 1];
+	let last = weights[codes + 2];
+	let low = weights[signs];
+	let high = weights[signs + 1];
+	let sub = Iq3SSub {
+		.db = iq3_s_scale(weights, bbase, ib32, d),
+		.q0 = aligned ? first : (first >> 16) | (middle << 16),
+		.q1 = aligned ? middle : (middle >> 16) | (last << 16),
+		.qh = read_u8(weights, bbase + 66 + ib32),
+		.sg4 = aligned ? low : (low >> 16) | (high << 16),
+	};
 	let sum: f32 = 0.0;
 	for let l: u32 = 0; l < 4; l += 1 {
-		let p = decode_iq3_s_8(sub, iq_grid, l);
-		sum += std::dot(p.v0, x[2 * l]) + std::dot(p.v1, x[2 * l + 1]);
+		let qw = l < 2 ? sub.q0 : sub.q1;
+		let indices = iq3_s_indices(qw, (l & 1) * 16, sub.qh, l);
+		let sign_byte = sub.sg4 >> (8 * l);
+		let left = iq3_s_signed_grid(iq_grid[indices.x], sign_byte);
+		let right = iq3_s_signed_grid(iq_grid[indices.y], sign_byte >> 4);
+		sum += std::dot(left, x[2 * l]) + std::dot(right, x[2 * l + 1]);
 	}
 	return std::fma(sub.db, sum, acc);
 }
