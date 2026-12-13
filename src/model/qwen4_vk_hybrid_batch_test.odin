@@ -1790,56 +1790,121 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 			testing.expectf(t, result.tokens[index] == seq_arg[index], "verify position %d argmax %d != sequential %d", index, result.tokens[index], seq_arg[index])
 		}
 		fmt.printf("[qwen4-batch] M=4 verify tokens=%v sequential=%v\n", result.tokens, seq_arg)
-		// Rollback exactness per accepted count (batch vs batch).
 		next_token := c2_tokens[20]
-		for accepted in 0 ..= 3 {
+		for trial in ([]struct{width, accepted: int, capture: bool}{
+			{4, 0, false}, {4, 1, false}, {4, 2, false}, {4, 3, false},
+			{3, 1, false}, {3, 2, false}, {3, 1, true}, {3, 2, true},
+		}) {
+			accepted := trial.accepted
+			window := verify_tokens[:trial.width]
 			qwen4_state_reset(&state)
 			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, c2_tokens[:16], 0, false); err != .None {
 				testing.expectf(t, false, "rollback %d clean prefix failed", accepted)
 				return
 			}
-			if accepted > 0 {
-				if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, verify_tokens[:accepted], 16, false); err != .None {
-					testing.expectf(t, false, "rollback %d clean accepted failed", accepted)
+			want := make([]f32, vocab)
+			defer delete(want)
+			want_hidden := make([]f32, hidden)
+			defer delete(want_hidden)
+			continuation := [4]i32{next_token, window[0], window[1], window[2]}
+			if trial.capture {
+				clean := [4]i32{}
+				copy(clean[:accepted], window[:accepted])
+				copy(clean[accepted:trial.width], continuation[:trial.width-accepted])
+				if _, err := qwen4_vk_hybrid_verify_batch(&executor, &state, clean[:trial.width], logits_out, h_out, &scratch, &pool); err != .None {
+					testing.expectf(t, false, "rollback %v clean verify failed: %v", trial, err)
 					return
 				}
+				copy(want, logits_out[accepted*vocab:][:vocab])
+				copy(want_hidden, h_out[accepted*hidden:][:hidden])
+			} else {
+				for token, index in window[:accepted] {
+					if _, err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, token, 16+index, false); err != .None {
+						testing.expectf(t, false, "rollback %v clean decode %d failed: %v", trial, index, err)
+						return
+					}
+				}
+				clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_token, 16+accepted)
+				if !testing.expectf(t, clean_err == .None, "rollback %v clean next failed: %v", trial, clean_err) {
+					return
+				}
+				copy(want, clean_logits)
+				copy(want_hidden, state.res_hc[:hidden])
 			}
-			clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_token, 16+accepted)
-			if !testing.expectf(t, clean_err == .None, "rollback %d clean next failed", accepted) {
-				return
-			}
-			want := make([]f32, vocab)
-			copy(want, clean_logits)
 			qwen4_state_reset(&state)
 			if _, err := qwen4_vk_hybrid_forward_batch(&weights, &state, &scratch, &pool, &executor, c2_tokens[:16], 0, false); err != .None {
 				testing.expectf(t, false, "rollback %d prefix failed", accepted)
-				delete(want)
 				return
 			}
-			if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &snap); save_err != .None {
-				testing.expectf(t, false, "rollback %d save failed", accepted)
-				delete(want)
+			snap_arg := &snap if trial.capture else nil
+			if !trial.capture {
+				if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &state, &snap); save_err != .None {
+					testing.expectf(t, false, "rollback %v save failed: %v", trial, save_err)
+					return
+				}
+			}
+			if _, verr := qwen4_vk_hybrid_verify_batch(&executor, &state, window, nil, nil, &scratch, &pool, snap_arg); verr != .None {
+				testing.expectf(t, false, "rollback %v verify failed: %v", trial, verr)
 				return
 			}
-			if _, verr := qwen4_vk_hybrid_verify_batch(&executor, &state, verify_tokens, nil, nil, &scratch, &pool); verr != .None {
-				testing.expectf(t, false, "rollback %d verify failed", accepted)
-				delete(want)
+			if trial.capture {
+				testing.expect_value(t, snap.pos, 17)
+				testing.expect_value(t, snap.verified_count, trial.width)
+				testing.expect(t, snap.verify_epoch != 0 && snap.verify_epoch == executor.verify_epoch)
+			}
+			decode_before := executor.decode_tokens
+			forwards_before := executor.counters.tokens
+			if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, 16, accepted, window, &scratch, &pool); cerr != .None {
+				testing.expectf(t, false, "rollback %v commit failed: %v", trial, cerr)
 				return
 			}
-			if cerr := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, 16, accepted, verify_tokens, &scratch, &pool); cerr != .None {
-				testing.expectf(t, false, "rollback %d commit failed", accepted)
-				delete(want)
-				return
+			testing.expect_value(t, state.pos, 16+accepted)
+			replayed := 0 if trial.capture else accepted
+			testing.expect_value(t, executor.counters.tokens, forwards_before+u64(replayed))
+			accounted := accepted if !trial.capture || qwen4_vk_verify_graph_supported(&executor, trial.width) else 0
+			testing.expect_value(t, executor.decode_tokens, decode_before+u64(accounted))
+			got_logits, got_hidden: []f32
+			if trial.capture {
+				committed := h_out[(accepted-1)*hidden:][:hidden]
+				for value, index in state.res_hc[:hidden] {
+					if !testing.expectf(t, math.abs(value-committed[index]) <= 1.0e-5, "rollback %v committed hidden[%d] got %g expected %g", trial, index, value, committed[index]) {
+						return
+					}
+				}
+				if _, err := qwen4_vk_hybrid_verify_batch(&executor, &state, continuation[:trial.width], logits_out, h_out, &scratch, &pool); err != .None {
+					testing.expectf(t, false, "rollback %v next verify failed: %v", trial, err)
+					return
+				}
+				got_logits = logits_out[:vocab]
+				got_hidden = h_out[:hidden]
+				testing.expect_value(t, state.pos, 16+accepted+trial.width)
+			} else {
+				next_err: Qwen4_Vk_Hybrid_Error
+				got_logits, next_err = qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_token, 16+accepted)
+				if !testing.expectf(t, next_err == .None, "rollback %v next failed: %v", trial, next_err) {
+					return
+				}
+				got_hidden = state.res_hc[:hidden]
+				testing.expect_value(t, state.pos, 17+accepted)
 			}
-			got_logits, next_err := qwen4_vk_hybrid_forward_token(&weights, &state, &scratch, &pool, &executor, next_token, 16+accepted)
-			if !testing.expectf(t, next_err == .None, "rollback %d next failed", accepted) {
-				delete(want)
-				return
+			for row in ([]struct{label: string, got, expected: []f32}{
+				{"logits", got_logits, want}, {"hidden", got_hidden, want_hidden},
+			}) {
+				if !testing.expect_value(t, len(row.got), len(row.expected)) {
+					return
+				}
+				for value, index in row.got {
+					reference := row.expected[index]
+					if math.is_nan(value) || math.is_inf(value) || math.is_nan(reference) || math.is_inf(reference) {
+						testing.expectf(t, false, "rollback %v %s[%d] got %g expected %g", trial, row.label, index, value, reference)
+						return
+					}
+				}
+				worst := qwen4_vk_hybrid_batch_max_diff(row.got, row.expected)
+				testing.expectf(t, worst <= 1.0e-5, "rollback %v %s max diff %g exceeds 1e-5", trial, row.label, worst)
 			}
-			worst := qwen4_vk_hybrid_batch_max_diff(got_logits, want)
-			fmt.printf("[qwen4-batch] rollback accepted=%d max_diff=%.3g argmax_match=%v\n", accepted, worst, qwen4_argmax(got_logits) == qwen4_argmax(want))
-			testing.expectf(t, worst <= 1.0e-5, "rollback accepted=%d max diff %g exceeds 1e-5", accepted, worst)
-			delete(want)
+			logit_diff := qwen4_vk_hybrid_batch_max_diff(got_logits, want)
+			fmt.printf("[qwen4-batch] rollback accepted=%d max_diff=%.3g argmax_match=%v M=%d capture=%v\n", accepted, logit_diff, qwen4_argmax(got_logits) == qwen4_argmax(want), trial.width, trial.capture)
 		}
 	}
 	// Benchmarks: pp128 + warm tg32, then pp512, then M=2/M=4 verify timing.
