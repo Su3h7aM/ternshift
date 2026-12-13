@@ -338,13 +338,16 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			return;
 		}
 		let t = wg.id.y * 2 + lwave;
-		let safe_t = std::min(t, tokens - 1);
-		let out_base = safe_t * v_width + vh * HEAD_DIM;
-		let z_idx = safe_t * input_channels + z_base + vh * HEAD_DIM;
-		let o0 = cs.output_data[out_base + lane];
-		let o1 = cs.output_data[out_base + lane + 64];
+		let out_base = t * v_width + vh * HEAD_DIM;
+		let o0: f32 = 0.0;
+		let o1: f32 = 0.0;
+		thread if t < tokens {
+			o0 = cs.output_data[out_base + lane];
+			o1 = cs.output_data[out_base + lane + 64];
+		}
 		let inv_rms = norm_core::rms_scale(reduce64_of_128(o0 * o0 + o1 * o1, d, lwave, lane, &pred_sh), HEAD_DIM, cs.pc.eps);
 		thread if t < tokens {
+			let z_idx = t * input_channels + z_base + vh * HEAD_DIM;
 			cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(cs.conv_input[z_idx + lane]);
 			cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(cs.conv_input[z_idx + lane + 64]);
 		}

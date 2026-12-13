@@ -71,11 +71,12 @@ qwen4_gdn_trunk_case_create :: proc(
 	t: ^testing.T,
 	ctx: ^Compute_Context,
 	windows, layers: int,
+	shader_name := "gdn_verify.spv",
 ) -> (test_case: Qwen4_GDN_Trunk_Case, ok: bool) {
 	pipeline, pipeline_ok := qwen4_pipeline_create(
 		t,
 		ctx,
-		"gdn_verify.spv",
+		shader_name,
 		QWEN4_GDN_TRUNK_BINDINGS,
 		u32(size_of(Qwen4_GDN_Trunk_Params)),
 	)
@@ -279,6 +280,81 @@ qwen4_gdn_trunk_ref_step :: proc(ref: ^Qwen4_GDN_Trunk_Ref, conv_input, beta_alp
 		ref.head_dim,
 	)
 	cpu.qwen4_gdn_norm_gate(dst, ref.out, ref.z, ref.norm_weight, ref.v_heads, ref.head_dim, ref.eps)
+}
+
+@(test)
+qwen4_gdn_odd_verify_norm_gate :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GDN verification norm gate: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	TOKENS :: 3
+	DIM :: QWEN4_GDN_TRUNK_HEAD_DIM
+	HEADS :: QWEN4_GDN_TRUNK_V_HEADS
+	WIDTH :: HEADS * DIM
+	CHANNELS :: 2 * QWEN4_GDN_TRUNK_QK_HEADS * DIM + 2 * WIDTH
+	input := make([]f32, TOKENS*CHANNELS)
+	defer delete(input)
+	output := make([]f32, (TOKENS+1)*WIDTH)
+	defer delete(output)
+	want := make([]f32, TOKENS*WIDTH)
+	defer delete(want)
+	weight: [DIM]f32
+	seed := u32(0x6d31)
+	for &value in weight {
+		value = 1 + qwen4_rand(&seed)*0.5
+	}
+	for &value in output {
+		value = qwen4_rand(&seed)
+	}
+	for token in 0..<TOKENS {
+		end := (token+1)*CHANNELS
+		gate := input[end-WIDTH:end]
+		for &value in gate {
+			value = qwen4_rand(&seed)
+		}
+		start := token*WIDTH
+		cpu.qwen4_gdn_norm_gate(
+			want[start:][:WIDTH], output[start:][:WIDTH], gate, weight[:], HEADS, DIM, QWEN4_GDN_TRUNK_EPS,
+		)
+	}
+
+	params := struct #packed {
+		n_qk_heads, n_v_heads, head_dim, kernel_size: u32,
+		n_tokens, snapshot_enabled, state_offset: u32,
+		eps: f32,
+		operation, window_start: u32,
+	}{
+		n_qk_heads = QWEN4_GDN_TRUNK_QK_HEADS, n_v_heads = HEADS, head_dim = DIM,
+		kernel_size = QWEN4_GDN_TRUNK_KERNEL, n_tokens = TOKENS, eps = QWEN4_GDN_TRUNK_EPS,
+		operation = 2,
+	}
+	for name in ([]string{"gdn_prefill_portable.spv", "gdn_prefill.spv"}) {
+		test_case, ok := qwen4_gdn_trunk_case_create(t, &ctx, TOKENS+1, 1, name)
+		if !ok {
+			return
+		}
+		defer qwen4_gdn_trunk_case_destroy(&ctx, &test_case)
+		buffers := qwen4_gdn_trunk_buffers(&test_case)
+		if !qwen4_gdn_trunk_upload(t, &ctx, &test_case.conv_input, input) ||
+		   !qwen4_gdn_trunk_upload(t, &ctx, &test_case.norm_weight, weight[:]) ||
+		   !qwen4_gdn_trunk_upload(t, &ctx, &test_case.output, output) ||
+		   !qwen4_dispatch_single(
+			t, &ctx, &test_case.pipeline, buffers[:], &params, u32(size_of(params)), HEADS, (TOKENS+1)/2,
+		) {
+			return
+		}
+		got, downloaded := qwen4_download_f32(t, &ctx, &test_case.output, len(output))
+		if !downloaded {
+			return
+		}
+		defer delete(got)
+		qwen4_expect_close(t, got[:len(want)], want, name)
+		testing.expectf(t, slice.equal(got[len(want):], output[len(want):]), "%s wrote the inactive row", name)
+	}
 }
 
 @(test)
