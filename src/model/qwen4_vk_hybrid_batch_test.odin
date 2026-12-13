@@ -20,6 +20,38 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(test)
+test_qwen4_offload_wave_wrap_and_limits :: proc(t: ^testing.T) {
+	buckets: [12]Qwen4_Route_Bucket
+	for &bucket, index in buckets {
+		bucket = {expert_id = i32(index), slab_index = -1, offset = i32(500-index*32), count = 32}
+	}
+	wave: [4]Qwen4_Vk_Hybrid_Grouped_Entry
+	count, rows := qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 7, 900, 8, 512, 512, 2048, 4096)
+	testing.expect_value(t, count, 4)
+	testing.expect_value(t, rows, 128)
+	for entry, index in wave {
+		testing.expect_value(t, entry.offset, u64((7+index)%8)*4096)
+		testing.expect_value(t, entry.chunk, 0)
+		testing.expect_value(t, entry.gpu_offset, 900+32*index)
+		testing.expect_value(t, entry.bucket, buckets[7+index])
+	}
+	for bounds in ([][4]int{{7, 6, 512, 3}, {7, 8, 65, 2}, {11, 8, 512, 1}, {7, 2, 512, 1}, {7, 8, 31, 0}}) {
+		count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], bounds[0], 900, bounds[1], bounds[2], 512, 2048, 4096)
+		testing.expect_value(t, count, bounds[3])
+		testing.expect_value(t, rows, count*32)
+	}
+	buckets[0].count = 192
+	buckets[1].count = 64
+	count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 0, 0, 8, 512, 512, 2048, 4096)
+	testing.expect_value(t, count, 2)
+	testing.expect_value(t, rows, 256)
+	buckets[1].count = QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
+	count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 0, 0, 8, 512, 512, 2048, 4096)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, rows, 192)
+}
+
+@(test)
 test_qwen4_vk_hybrid_batch_iq_offload_selection :: proc(t: ^testing.T) {
 	batch: Qwen4_Vk_Hybrid_Batch
 	batch.offload_slots = 1
