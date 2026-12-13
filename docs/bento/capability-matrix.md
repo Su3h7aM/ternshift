@@ -61,7 +61,7 @@ Legend: `native` = direct hardware & SPIR-V instruction support; `emulated` = le
 | Multi-module IR linking (`skd_link`) | `native` | Verified in `bento_shim.c` (`ternshift_bento_link_spirv`) |
 | Uber-shader `feature` + `const if` dead-branch elimination | `native` | Verified in `vk.test_bento_runtime_compile_link_and_feature_specialize` (7.16 ms total for std + shader + 2 variants) |
 | Optimizer (`SKD_OPT_ALL`: SROA, mem2reg, CSE, algebra, bits, fold, ifconv, inline, loop, DCE) | `native` | Enabled in both AOT CLI and Odin runtime C ABI |
-| Runtime Odin C ABI (`core:dynlib` -> `libternshift_bento.so`) | `native` | Verified with `ODIN_TEST_FAIL_ON_BAD_MEMORY=true` (zero leaks) |
+| Runtime Odin C ABI (statically linked `bento.o`) | `native` | Verified with `ODIN_TEST_FAIL_ON_BAD_MEMORY=true` (zero leaks) |
 | AOT CLI (`build/bento-compile`, `mise run shaders`) | `native` | Verified |
 
 ## 6. Known Shokado/Bento Limitations & Workarounds

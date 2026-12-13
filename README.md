@@ -20,13 +20,14 @@ Status: pre-release. The engine runs two model families, LFM3 and Qwen4 (35B-A3B
 
 - Linux on x86-64 (the CPU kernels use AVX2/FMA when available).
 - A Vulkan 1.2+ compute-capable GPU and driver (RADV, tested on an RX 580 / Polaris; other devices are selected by enabled features and limits, never by name). `ternshift devices` lists what the engine sees.
-- [mise](https://mise.jdx.dev), the Odin compiler (nightly), `clang`, and SPIRV-Tools (`spirv-val`, `spirv-opt`, `spirv-as`, `spirv-dis`). `mise run eval` also needs `jq`, `curl` and Bubblewrap.
+- [mise](https://mise.jdx.dev), the Odin compiler (nightly) and `clang` for building. Tests and optional shader precompilation use `spirv-val` from SPIRV-Tools. `mise run eval` also needs `jq`, `curl` and Bubblewrap.
 
 ## Build
 
 ```sh
-mise run shaders           # compile and validate the Bento compute shaders into build/shaders (build runs it first)
-mise run build --release   # optimized binary: build/ternshift (-o:speed -microarch:native)
+mise run shaders           # optional precompilation for tests (Vulkan 1.2)
+mise run build --release --vulkan-version 1.3  # optional precompilation for 1.2, 1.3 or 1.4
+mise run build --release   # single executable with embedded Bento and shaders (-o:speed -microarch:native)
 mise run build             # debug binary with bounds checks: build/ternshift-debug
 ```
 
@@ -86,7 +87,7 @@ Quality tests compare against llama.cpp reference fixtures: small ones are commi
 |---|---|
 | `TERNSHIFT_MODEL_DIR` | root of local GGUF files for integration tests and benchmark drivers |
 | `TERNSHIFT_BASELINES` | directory of generated quality fixtures (default `$XDG_CACHE_HOME/ternshift/baselines`) |
-| `TERNSHIFT_NO_DISK_CACHE=1` | do not read or write the on-disk caches (Vulkan pipeline cache, saved residency profile; default location `$XDG_CACHE_HOME/ternshift`) |
+| `TERNSHIFT_NO_DISK_CACHE=1` | do not read or write the on-disk caches (SPIR-V, Vulkan pipelines, saved residency profile; default location `$XDG_CACHE_HOME/ternshift`) |
 | `ODIN_TEST_THREADS` | test threads; use 1 for deterministic runs |
 
 ## Benchmarks and documentation
@@ -103,7 +104,7 @@ Design references: [shaders and kernel layout](docs/shaders.md), [Bento capabili
 | L2 | system RAM | CPU-resident weights, GPU staging, evicted expert slabs |
 | L3 | SSD / NVMe | disk-backed weights loaded on demand |
 
-A residency manager promotes and demotes data by access frequency, transfer cost and the current memory budget. For mixture-of-experts models only a few experts are active per token, so hot experts stay in VRAM while the CPU executes cold ones, and promotion never changes which experts the router selects. Compute shaders are written in Bento and compiled to SPIR-V variants per Vulkan version and subgroup capability; kernels are shared across models and formats.
+A residency manager promotes and demotes data by access frequency, transfer cost and the current memory budget. For mixture-of-experts models only a few experts are active per token, so hot experts stay in VRAM while the CPU executes cold ones, and promotion never changes which experts the router selects. Ternshift compiles each Bento shader to SPIR-V on first use for the active GPU and reuses unchanged shaders across updates. See [shader packaging and runtime requirements](docs/shaders.md).
 
 ## License
 

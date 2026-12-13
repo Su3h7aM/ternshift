@@ -8,6 +8,8 @@
 //
 // Pipelines share one VkPipelineCache, seeded from and written back to the user's
 // cache directory per GPU and driver (see pipeline_cache.odin).
+// shader_cache.odin links Bento modules on first use and caches SPIR-V by
+// target and a digest of the compiler, module bytes and link options.
 //
 // metrics.odin collects optional submission and dispatch timestamps, host
 // fence waits, and latency histograms through the existing command paths.

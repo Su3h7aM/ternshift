@@ -1,17 +1,26 @@
 package vk
 
 import "core:c"
-import "core:dynlib"
-import "core:os"
-import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 
 // ---------------------------------------------------------------------------
 // Minimal C ABI binding for Shokado/Bento (third_party/shokado/bento_shim.h)
-// Loaded dynamically via `core:dynlib` so builds and checks have no static C
-// link dependency until `libternshift_bento.so` is built.
 // ---------------------------------------------------------------------------
+
+when RUNTIME_SHADERS {
+	foreign import bento "../../build/lib/bento.o"
+	foreign bento {
+		ternshift_bento_version :: proc "c" () -> cstring ---
+		ternshift_bento_compile_sbc :: proc "c" (
+			name: cstring, source: [^]u8, source_len: c.size_t,
+			imports: [^]C_Bento_Module_Bytes, import_count: c.size_t,
+			import_dirs: [^]cstring, import_dir_count: c.size_t,
+		) -> C_Bento_Result ---
+		ternshift_bento_link_spirv :: proc "c" (modules: [^]C_Bento_Module_Bytes, count: c.size_t, options: ^C_Bento_Spirv_Options) -> C_Bento_Result ---
+		ternshift_bento_result_free :: proc "c" (result: ^C_Bento_Result) ---
+	}
+}
 
 Bento_Gen_Flag :: enum u32 {
 	Opt,
@@ -23,6 +32,7 @@ Bento_Gen_Flag :: enum u32 {
 	Vk_Subgroup_Rotate,
 	Vk_Mixed_Float_Dot_Product,
 	Vk_Atomic_Float,
+	Vk_Signed_Zero_Inf_Nan_Preserve,
 }
 
 Bento_Gen_Flags :: bit_set[Bento_Gen_Flag; u32]
@@ -43,7 +53,6 @@ Bento_Spirv_Options :: struct {
 Bento_Error :: enum u8 {
 	None,
 	Library_Unavailable,
-	Symbol_Unavailable,
 	Compile_Failed,
 	Link_Failed,
 	Invalid_SPIRV,
@@ -101,73 +110,19 @@ Proc_Bento_Link_Spirv :: #type proc "c" (
 @(private)
 Proc_Bento_Result_Free :: #type proc "c" (result: ^C_Bento_Result)
 
-// Dynamically loaded Shokado/Bento compiler runtime.
-// Zero value owns nothing; destroying a zero value is a no-op.
 Bento_Compiler :: struct {
-	library:     dynlib.Library,
 	version_fn:  Proc_Bento_Version,
 	compile_sbc: Proc_Bento_Compile_Sbc,
 	link_spirv:  Proc_Bento_Link_Spirv,
 	result_free: Proc_Bento_Result_Free,
 }
 
-// Loads `libternshift_bento.so` from `TERNSHIFT_BENTO_LIB`, next to the
-// executable, or `<repo>/build/lib/libternshift_bento.so`.
-bento_compiler_init :: proc(compiler: ^Bento_Compiler) -> Bento_Error {
-	if compiler == nil {
-		return .Library_Unavailable
+embedded_bento :: proc() -> Bento_Compiler {
+	when RUNTIME_SHADERS {
+		return {ternshift_bento_version, ternshift_bento_compile_sbc, ternshift_bento_link_spirv, ternshift_bento_result_free}
+	} else {
+		return {}
 	}
-	if compiler.library != nil {
-		return .None
-	}
-	lib_name := bento_library_filename()
-	env_path := os.get_env("TERNSHIFT_BENTO_LIB", context.temp_allocator)
-	executable, exec_err := os.get_executable_path(context.temp_allocator)
-	exec_dir := exec_err == nil ? filepath.dir(executable) : ""
-	exec_lib := exec_dir != "" ? (filepath.join({exec_dir, "lib", lib_name}, context.temp_allocator) or_else "") : ""
-	source_root := filepath.dir(filepath.dir(filepath.dir(#directory)))
-	source_lib := filepath.join({source_root, "build", "lib", lib_name}, context.temp_allocator) or_else ""
-
-	candidates := [4]string{env_path, exec_lib, source_lib, lib_name}
-	loaded := false
-	for candidate in candidates {
-		if candidate == "" {
-			continue
-		}
-		if lib, ok := dynlib.load_library(candidate); ok {
-			compiler.library = lib
-			loaded = true
-			break
-		}
-	}
-	if !loaded {
-		return .Library_Unavailable
-	}
-
-	version_sym, ok_v := dynlib.symbol_address(compiler.library, "ternshift_bento_version")
-	compile_sym, ok_c := dynlib.symbol_address(compiler.library, "ternshift_bento_compile_sbc")
-	link_sym, ok_l := dynlib.symbol_address(compiler.library, "ternshift_bento_link_spirv")
-	free_sym, ok_f := dynlib.symbol_address(compiler.library, "ternshift_bento_result_free")
-	if !ok_v || !ok_c || !ok_l || !ok_f {
-		bento_compiler_destroy(compiler)
-		return .Symbol_Unavailable
-	}
-	compiler.version_fn = cast(Proc_Bento_Version)version_sym
-	compiler.compile_sbc = cast(Proc_Bento_Compile_Sbc)compile_sym
-	compiler.link_spirv = cast(Proc_Bento_Link_Spirv)link_sym
-	compiler.result_free = cast(Proc_Bento_Result_Free)free_sym
-	return .None
-}
-
-// Releases the dynamically loaded Shokado library.
-bento_compiler_destroy :: proc(compiler: ^Bento_Compiler) {
-	if compiler == nil {
-		return
-	}
-	if compiler.library != nil {
-		dynlib.unload_library(compiler.library)
-	}
-	compiler^ = {}
 }
 
 // Returns the pinned Shokado version reported by the loaded library.
@@ -315,13 +270,3 @@ bento_link_spirv :: proc(
 	return out, diagnostics, .None
 }
 
-@(private)
-bento_library_filename :: proc() -> string {
-	when ODIN_OS == .Windows {
-		return "ternshift_bento.dll"
-	} else when ODIN_OS == .Darwin {
-		return "libternshift_bento.dylib"
-	} else {
-		return "libternshift_bento.so"
-	}
-}

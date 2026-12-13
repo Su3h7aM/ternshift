@@ -42,6 +42,7 @@ shader_path_for :: proc(directory, name: string) -> string {
 // Compiled SPIR-V as read from disk. `bytes` owns the allocation; `words` is a
 // view of the same memory, word aligned for vkCreateShaderModule.
 Shader_Bytecode :: struct {
+	properties: Shader_Properties,
 	bytes: []u8,
 	words: []u32,
 	full_subgroups: bool,
@@ -50,12 +51,8 @@ Shader_Bytecode :: struct {
 	specialized_m: u32,
 }
 
-load_shader :: proc(
-	name: string,
-	allocator := context.allocator,
-	ctx: ^Compute_Context = nil,
-) -> (shader: Shader_Bytecode, err: Vk_Error) {
-	override := os.get_env("TERNSHIFT_SHADER_DIR", context.temp_allocator)
+@(private)
+precompiled_shader_directory :: proc(name, override: string) -> string {
 	executable, executable_err := os.get_executable_path(context.temp_allocator)
 	executable_dir := ""
 	if executable_err == nil {
@@ -73,24 +70,52 @@ load_shader :: proc(
 	if os.exists(shader_path_for(executable_build, name)) {
 		executable_build_dir = executable_build
 	}
-	directory := resolve_shader_directory({
+	return resolve_shader_directory({
 		environment = override,
 		executable_shaders = executable_shaders_dir,
 		executable_build = executable_build_dir,
 		source_build = source_build,
 	})
-	shader = read_shader_file(shader_target_path(directory, name, ctx), allocator) or_return
+}
+
+load_shader :: proc(
+	name: string,
+	allocator := context.allocator,
+	ctx: ^Compute_Context = nil,
+) -> (shader: Shader_Bytecode, err: Vk_Error) {
+	override := os.get_env("TERNSHIFT_SHADER_DIR", context.temp_allocator)
+	runtime_shaders := RUNTIME_SHADERS && override == "" && ctx != nil
+	directory := ""
+	if runtime_shaders {
+		shader = runtime_shader(name, ctx, allocator) or_return
+	} else {
+		directory = precompiled_shader_directory(name, override)
+		if target, read_err := os.read_entire_file(shader_path_for(directory, ".stamp"), context.temp_allocator); ctx != nil && read_err == nil {
+			required := strings.trim_space(string(target))
+			supported := shader_target(&ctx.caps)
+			if required != "1.2" && required != supported && !(required == "1.3" && supported == "1.4") {
+				return {}, .Device_Unsupported
+			}
+		}
+		shader = read_shader_file(shader_path_for(directory, name), allocator) or_return
+	}
 	if ctx == nil {
 		return shader, .None
 	}
-	variant := choose_shader_variant(&ctx.caps, name, shader_properties(shader.words))
+	shader.properties = shader_properties(shader.words)
+	variant := choose_shader_variant(&ctx.caps, name, shader.properties)
 	if variant.portable {
 		destroy_shader(&shader, allocator)
 		suffix := variant.native_reductions ? "subgroup" : "portable"
 		portable_name := fmt.tprintf("%s_%s.spv", strings.trim_suffix(name, ".spv"), suffix)
-		shader = read_shader_file(shader_target_path(directory, portable_name, ctx), allocator) or_return
+		if runtime_shaders {
+			shader = runtime_shader(portable_name, ctx, allocator) or_return
+		} else {
+			shader = read_shader_file(shader_path_for(directory, portable_name), allocator) or_return
+		}
+		shader.properties = shader_properties(shader.words)
 	}
-	if shader_properties(shader.words).shared_memory_bytes > ctx.caps.max_compute_shared_memory_size {
+	if shader.properties.shared_memory_bytes > ctx.caps.max_compute_shared_memory_size {
 		destroy_shader(&shader, allocator)
 		return {}, .Device_Unsupported
 	}
@@ -100,26 +125,18 @@ load_shader :: proc(
 	return shader, .None
 }
 
-@(private)
-shader_target_path :: proc(directory, name: string, ctx: ^Compute_Context) -> string {
-	if ctx != nil && ctx.caps.shader_integer_dot_product {
-		caps := &ctx.caps
+shader_target :: proc(caps: ^Device_Caps) -> string {
+	if caps.shader_integer_dot_product {
 		if caps.effective_api_version >= vulkan.API_VERSION_1_4 &&
 		   caps.shader_float_controls2 && caps.scalar_block_layout && caps.shader_subgroup_rotate &&
 		   .COMPUTE in caps.subgroup_supported_stages && .ROTATE in caps.subgroup_supported_operations {
-			path := shader_path_for(directory, fmt.tprintf("vulkan1.4/%s", name))
-			if os.exists(path) {
-				return path
-			}
+			return "1.4"
 		}
 		if caps.effective_api_version >= vulkan.API_VERSION_1_3 {
-			path := shader_path_for(directory, fmt.tprintf("vulkan1.3/%s", name))
-			if os.exists(path) {
-				return path
-			}
+			return "1.3"
 		}
 	}
-	return shader_path_for(directory, name)
+	return "1.2"
 }
 
 @(private)
@@ -190,6 +207,17 @@ create_loaded_compute_pipeline :: proc(
 	if len(spirv) == 0 {
 		return {}, .Shader_Empty
 	}
+	properties := shader.properties
+	if properties.entry == nil {
+		properties = shader_properties(spirv)
+	}
+	if properties.entry == nil {
+		return {}, .Shader_Read_Failed
+	}
+	layout_push_size := max(push_const_size, properties.push_bytes)
+	if layout_push_size > ctx.caps.max_push_constants_size {
+		return {}, .Device_Unsupported
+	}
 	if bindings_count < 0 || bindings_count > MAX_PIPELINE_BINDINGS {
 		return {}, .Invalid_Binding_Count
 	}
@@ -246,11 +274,11 @@ create_loaded_compute_pipeline :: proc(
 		setLayoutCount = 1,
 		pSetLayouts    = &pipeline.descriptor_set_layout,
 	}
-	if push_const_size > 0 {
+	if layout_push_size > 0 {
 		push_range = vulkan.PushConstantRange {
 			stageFlags = {.COMPUTE},
 			offset     = 0,
-			size       = push_const_size,
+			size       = layout_push_size,
 		}
 		layout_info.pushConstantRangeCount = 1
 		layout_info.pPushConstantRanges = &push_range
@@ -266,7 +294,7 @@ create_loaded_compute_pipeline :: proc(
 		sType  = .PIPELINE_SHADER_STAGE_CREATE_INFO,
 		stage  = {.COMPUTE},
 		module = shader_module,
-		pName  = "main",
+		pName  = properties.entry,
 	}
 	required_size: vulkan.PipelineShaderStageRequiredSubgroupSizeCreateInfo
 	if shader.required_subgroup != 0 {

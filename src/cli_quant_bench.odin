@@ -987,7 +987,7 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 		gemv_name := quant_bench_format_gemv_shader(format)
 		gemv_shader, gemv_load_err := vk.load_shader(gemv_name, ctx = &ctx)
 		if gemv_load_err != .None {
-			fmt.eprintfln("quant-bench: cannot load %s (run `mise run shaders` first)", gemv_name)
+			fmt.eprintfln("quant-bench: cannot load %s: %s", gemv_name, vk.vk_error_string(gemv_load_err))
 			return false
 		}
 		defer vk.destroy_shader(&gemv_shader)
@@ -1020,7 +1020,7 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 			load_err: vk.Vk_Error
 			gemm_shader, load_err = vk.load_shader(gemm_name, ctx = &ctx)
 			if load_err != .None {
-				fmt.eprintfln("quant-bench: cannot load %s (run `mise run shaders` first)", gemm_name)
+				fmt.eprintfln("quant-bench: cannot load %s: %s", gemm_name, vk.vk_error_string(load_err))
 				return false
 			}
 			pipeline_err: vk.Vk_Error

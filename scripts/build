@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 #MISE description="Build the ternshift executable (default: debug)"
-#MISE depends=["shaders"]
+#MISE depends=["bento-lib"]
+#USAGE flag "--vulkan-version <version>" help="precompile for Vulkan 1.2, 1.3 or 1.4 (default: compile on demand)"
 #USAGE flag "--release" help="optimized build: build/ternshift (-o:speed -microarch:native -no-bounds-check)"
 #USAGE flag "--debug" help="debug build with bounds checks: build/ternshift-debug (default)"
 set -eu
 mode=debug
-for arg in "$@"; do
+shader_args=()
+while (($#)); do
+	arg=$1
+	shift
 	case "$arg" in
+	--vulkan-version) shader_args+=("$arg" "${1:?missing Vulkan version}"); shift ;;
+	--vulkan-version=*) shader_args+=("$arg") ;;
 	--release) mode=release ;;
 	--debug) mode=debug ;;
 	-h | --help)
-		echo "usage: scripts/build [--release | --debug]"
+		echo "usage: scripts/build [--release | --debug] [--vulkan-version 1.2|1.3|1.4]"
 		echo "  --debug    (default) build/ternshift-debug, -debug -o:none"
 		echo "  --release  build/ternshift, -o:speed -microarch:native -no-bounds-check"
 		exit 0
@@ -19,6 +25,13 @@ for arg in "$@"; do
 	esac
 done
 cd "$(dirname "$0")/.."
+if ((${#shader_args[@]})); then
+	runtime=false
+	scripts/shaders "${shader_args[@]}"
+else
+	runtime=true
+	scripts/shaders --prepare
+fi
 mkdir -p build
 commit=$(git rev-parse HEAD 2>/dev/null || :)
 dirty=false
@@ -32,5 +45,6 @@ else
 fi
 # shellcheck disable=SC2086
 odin build src -out:"$out" $flags \
+	"-define:TERNSHIFT_RUNTIME_SHADERS=$runtime" \
 	"-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=$dirty" \
 	"-define:TERNSHIFT_BUILD_FLAGS=$flags"

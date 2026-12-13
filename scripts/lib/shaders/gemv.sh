@@ -7,7 +7,7 @@ link_gemv() {
   if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown)$ ]]; then
     entry=aligned_k
   fi
-  SPV_ENTRY_NAME="$entry" link_spv_variants "$name" --entry="$entry" \
+  link_spv_variants "$name" --entry="$entry" \
     --feature="GemvSpec.Op=$op" --feature="GemvSpec.Columns=$columns" \
     --feature="GemvSpec.Geometry=$geometry" \
     "$SBC_DIR/gemv_${format,,}.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"

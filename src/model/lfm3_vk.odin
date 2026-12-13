@@ -212,7 +212,7 @@ lfm3_vk_error_string :: proc(err: LFM3_Vk_Error) -> string {
 	case .Weights_Load:
 		return "could not load LFM3 weights"
 	case .Shader_Missing:
-		return "compiled shader missing; run `mise run shaders`"
+		return "could not load the required Vulkan shader"
 	case .Pipeline_Failed:
 		return "compute pipeline creation failed"
 	case .Descriptor_Failed:

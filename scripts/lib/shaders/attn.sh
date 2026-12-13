@@ -6,12 +6,10 @@ compile_kernel qk_norm_rope
 
 attn_libs=("$SBC_DIR/attn_core.sbc" "$SBC_DIR/rope.sbc" "$SBC_DIR/subgroups.sbc")
 
-# Bento exports the selected function's name. Each Vulkan module has one
-# entry, named main to match the compute pipeline loader.
 link_attn() {
   local out="$1" entry="$2" mode="$3"
   shift 3
-  SPV_ENTRY_NAME="$entry" link_spv "$out.spv" --entry="$entry" \
+  link_spv "$out.spv" --entry="$entry" \
     --feature="subgroups::SubgroupSpec.Mode=$mode" "$@" "${attn_libs[@]}"
 }
 

@@ -260,6 +260,103 @@ host_visible_buffer_round_trips :: proc(t: ^testing.T) {
 	testing.expect_value(t, upload_bytes(&ctx, &buffer, oversized[:]), Vk_Error.Buffer_Too_Small)
 }
 
+when RUNTIME_SHADERS && #config(TERNSHIFT_VALIDATE_SHADERS, false) {
+	@(test)
+	validate_embedded_shaders :: proc(t: ^testing.T) {
+		dir := os.get_env("SHADERS_OUT", context.temp_allocator)
+		stamp, stamp_err := os.read_entire_file(shader_path_for(dir, ".stamp"), context.temp_allocator)
+		if !testing.expect(t, stamp_err == nil) {
+			return
+		}
+		target := strings.trim_space(string(stamp))
+		count := 0
+		for asset in bundle {
+			if !strings.has_suffix(asset.name, ".recipe") {
+				continue
+			}
+			name := strings.trim_suffix(asset.name, ".recipe")
+			bytes, err := compile_shader(name, string(asset.data[65:]), target, context.allocator)
+			defer delete(bytes)
+			reference, read_err := os.read_entire_file(shader_path_for(dir, name), context.allocator)
+			defer delete(reference)
+			if !testing.expectf(t, err == .None && read_err == nil && slice.equal(bytes, reference), "Vulkan %s mismatch: %s", target, name) {
+				return
+			}
+			count += 1
+		}
+		testing.expect(t, count > 0)
+		fmt.printfln("Vulkan %s: %d embedded shaders matched validated CLI output", target, count)
+	}
+}
+
+@(test)
+runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
+	home, ok := make_cache_home(t)
+	if !ok {
+		return
+	}
+	defer delete(home)
+	defer os.remove_all(home)
+	ctx := Compute_Context{pipeline_cache_path = shader_path_for(home, "pipeline.bin")}
+	first, err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	if !testing.expect_value(t, err, Vk_Error.None) {
+		return
+	}
+	defer destroy_shader(&first)
+	properties := shader_properties(first.words)
+	testing.expect_value(t, string(properties.entry), "elementwise")
+	testing.expect_value(t, properties.push_bytes, u32(32))
+	reference, reference_err := load_shader("vec_add.spv")
+	defer destroy_shader(&reference)
+	testing.expect_value(t, reference_err, Vk_Error.None)
+	testing.expect(t, slice.equal(first.bytes, reference.bytes))
+	digest := string(shader_asset("vec_add.spv.recipe")[:64])
+	path := shader_path_for(home, fmt.tprintf("shaders/1.2-%s.bin", digest))
+	testing.expect(t, os.exists(path))
+	cached, cache_err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	defer destroy_shader(&cached)
+	testing.expect_value(t, cache_err, Vk_Error.None)
+	testing.expect(t, slice.equal(first.bytes, cached.bytes))
+	damaged, read_err := os.read_entire_file(path, context.temp_allocator)
+	if !testing.expect(t, read_err == nil && len(damaged) > 28) {
+		return
+	}
+	damaged[len(damaged) - 1] ~= 1
+	testing.expect(t, os.write_entire_file(path, damaged) == nil)
+	repaired, repair_err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	defer destroy_shader(&repaired)
+	testing.expect_value(t, repair_err, Vk_Error.None)
+	testing.expect(t, slice.equal(first.bytes, repaired.bytes))
+	ctx.caps.effective_api_version = vulkan.API_VERSION_1_3
+	ctx.caps.shader_integer_dot_product = true
+	changed, changed_err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	defer destroy_shader(&changed)
+	testing.expect_value(t, changed_err, Vk_Error.None)
+	testing.expect(t, os.exists(shader_path_for(home, fmt.tprintf("shaders/1.3-%s.bin", digest))))
+}
+
+@(test)
+shader_target_requires_enabled_features :: proc(t: ^testing.T) {
+	caps := Device_Caps{
+		effective_api_version = vulkan.API_VERSION_1_4,
+		shader_float_controls2 = true,
+		scalar_block_layout = true,
+		shader_subgroup_rotate = true,
+		subgroup_supported_stages = {.COMPUTE},
+		subgroup_supported_operations = {.ROTATE},
+	}
+	testing.expect_value(t, shader_target(&caps), "1.2")
+	caps.shader_integer_dot_product = true
+	testing.expect_value(t, shader_target(&caps), "1.4")
+	caps.shader_subgroup_rotate = false
+	testing.expect_value(t, shader_target(&caps), "1.3")
+	caps.shader_subgroup_rotate = true
+	caps.effective_api_version = vulkan.API_VERSION_1_3
+	testing.expect_value(t, shader_target(&caps), "1.3")
+	caps.effective_api_version = vulkan.API_VERSION_1_2
+	testing.expect_value(t, shader_target(&caps), "1.2")
+}
+
 @(test)
 shader_directory_resolution_is_ordered :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolve_shader_directory({

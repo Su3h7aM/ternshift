@@ -539,12 +539,7 @@ quant_decode_pipeline_from_spv :: proc(
 // verification that all compiled production .spv outputs exist and are valid SPIR-V.
 @(test)
 test_quant_decode_bento_compile_all_formats :: proc(t: ^testing.T) {
-	compiler: Bento_Compiler
-	init_err := bento_compiler_init(&compiler)
-	if !testing.expectf(t, init_err == .None, "bento_compiler_init failed: %v", init_err) {
-		return
-	}
-	defer bento_compiler_destroy(&compiler)
+	compiler := embedded_bento()
 
 	std_sbc, qd_sbc, libs_ok := quant_decode_compile_libs(t, &compiler)
 	if !libs_ok {
@@ -676,11 +671,7 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 
-	compiler: Bento_Compiler
-	if !testing.expect(t, bento_compiler_init(&compiler) == .None, "bento_compiler_init failed") {
-		return
-	}
-	defer bento_compiler_destroy(&compiler)
+	compiler := embedded_bento()
 
 	std_sbc, qd_sbc, libs_ok := quant_decode_compile_libs(t, &compiler)
 	if !libs_ok {

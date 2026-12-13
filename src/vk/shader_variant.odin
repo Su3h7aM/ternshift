@@ -1,6 +1,7 @@
 package vk
 
 import "core:fmt"
+import "core:slice"
 import "vendor:vulkan"
 
 INFERENCE_MIN_WORKGROUP :: 256
@@ -34,6 +35,8 @@ workgroup_limit_x :: proc(caps: ^Device_Caps) -> u32 {
 
 @(private)
 Shader_Properties :: struct {
+	entry:               cstring,
+	push_bytes:          u32,
 	subgroup_operations: vulkan.SubgroupFeatureFlags,
 	workgroup_x:         u32,
 	shared_memory_bytes: u32,
@@ -42,6 +45,10 @@ Shader_Properties :: struct {
 @(private)
 shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	SPIRV_HEADER_WORDS :: 5
+	OP_ENTRY_POINT :: 15
+	OP_MEMBER_DECORATE :: 72
+	DECORATION_OFFSET :: 35
+	STORAGE_CLASS_PUSH_CONSTANT :: 9
 	OP_EXECUTION_MODE :: 16
 	OP_CAPABILITY :: 17
 	OP_TYPE_INT :: 21
@@ -59,7 +66,8 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	GROUP_NON_UNIFORM_QUAD :: 68
 
 	type_sizes := make(map[u32]u32, 32, context.temp_allocator)
-	wg_ptr_elem := make(map[u32]u32, 16, context.temp_allocator)
+	ptr_elem := make(map[u32]u32, 16, context.temp_allocator)
+	member_offsets := make(map[[2]u32]u32, 16, context.temp_allocator)
 	int_consts := make(map[u32]u32, 32, context.temp_allocator)
 
 	for offset := SPIRV_HEADER_WORDS; offset < len(words); {
@@ -69,6 +77,17 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 			break
 		}
 		switch instruction & 0xffff {
+		case OP_ENTRY_POINT:
+			if count >= 4 {
+				name := slice.reinterpret([]u8, words[offset + 3:offset + count])
+				if name[0] != 0 && slice.contains(name, u8(0)) {
+					properties.entry = cstring(raw_data(name))
+				}
+			}
+		case OP_MEMBER_DECORATE:
+			if count == 5 && words[offset + 3] == DECORATION_OFFSET {
+				member_offsets[{words[offset + 1], words[offset + 2]}] = words[offset + 4]
+			}
 		case OP_CAPABILITY:
 			if count == 2 {
 				capability := words[offset + 1]
@@ -100,24 +119,32 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 				total: u32
 				for member := 2; member < count; member += 1 {
 					member_size := type_sizes[words[offset + member]]
-					total = (total + 3) & ~u32(3)
-					total += member_size
+					start, explicit := member_offsets[{words[offset + 1], u32(member - 2)}]
+					if !explicit {
+						start = (total + 3) & ~u32(3)
+					}
+					total = max(total, start + member_size)
 				}
 				type_sizes[words[offset + 1]] = (total + 3) & ~u32(3)
 			}
 		case OP_TYPE_POINTER:
-			if count == 4 && words[offset + 2] == STORAGE_CLASS_WORKGROUP {
-				wg_ptr_elem[words[offset + 1]] = words[offset + 3]
+			if count == 4 {
+				ptr_elem[words[offset + 1]] = words[offset + 3]
 			}
 		case OP_CONSTANT:
 			if count == 4 {
 				int_consts[words[offset + 2]] = words[offset + 3]
 			}
 		case OP_VARIABLE:
-			if count >= 4 && words[offset + 3] == STORAGE_CLASS_WORKGROUP {
-				if elem_id, ok := wg_ptr_elem[words[offset + 1]]; ok {
+			if count >= 4 {
+				if elem_id, ok := ptr_elem[words[offset + 1]]; ok {
 					size := (type_sizes[elem_id] + 3) & ~u32(3)
-					properties.shared_memory_bytes += size
+					switch words[offset + 3] {
+					case STORAGE_CLASS_WORKGROUP:
+						properties.shared_memory_bytes += size
+					case STORAGE_CLASS_PUSH_CONSTANT:
+						properties.push_bytes = size
+					}
 				}
 			}
 		case OP_FUNCTION:

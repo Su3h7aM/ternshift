@@ -70,6 +70,7 @@ Device_Caps :: struct {
 	maintenance6:                      bool,
 	push_descriptor:                   bool,
 	max_push_descriptors:              u32,
+	max_push_constants_size:           u32,
 	global_priority_query:             bool,
 	memory_properties:                 vulkan.PhysicalDeviceMemoryProperties,
 	device_local_host_visible_bytes:   u64,
@@ -654,6 +655,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.max_compute_workgroup_size = properties.limits.maxComputeWorkGroupSize
 	ctx.caps.max_compute_workgroup_count = properties.limits.maxComputeWorkGroupCount
 	ctx.caps.max_compute_shared_memory_size = properties.limits.maxComputeSharedMemorySize
+	ctx.caps.max_push_constants_size = properties.limits.maxPushConstantsSize
 	ctx.caps.max_per_stage_storage_buffers = properties.limits.maxPerStageDescriptorStorageBuffers
 	ctx.caps.max_descriptor_set_storage_buffers = properties.limits.maxDescriptorSetStorageBuffers
 	ctx.caps.max_storage_buffer_range = properties.limits.maxStorageBufferRange

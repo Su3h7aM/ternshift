@@ -3,6 +3,8 @@ package vk
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
+import "core:strings"
 import "vendor:vulkan"
 
 // Largest cache file read at init. A bigger file is ignored, and the next save
@@ -121,7 +123,7 @@ pipeline_cache_file_path :: proc(ctx: ^Compute_Context) -> (path: string, ok: bo
 // Reads a cache file no larger than PIPELINE_CACHE_MAX_BYTES. The bytes are
 // owned by the caller.
 @(private)
-read_pipeline_cache_file :: proc(path: string) -> (data: []u8, ok: bool) {
+read_pipeline_cache_file :: proc(path: string, allocator := context.allocator, checksum := false) -> (data: []u8, ok: bool) {
 	file, open_err := os.open(path, {.Read})
 	if open_err != nil {
 		return nil, false
@@ -131,13 +133,22 @@ read_pipeline_cache_file :: proc(path: string) -> (data: []u8, ok: bool) {
 	if size_err != nil || size <= 0 || size > PIPELINE_CACHE_MAX_BYTES {
 		return nil, false
 	}
-	buffer, alloc_err := make([]u8, int(size))
+	expected: [1]u64
+	if checksum {
+		header := slice.to_bytes(expected[:])
+		count, err := os.read(file, header)
+		if err != nil || count != len(header) || size <= size_of(expected) {
+			return nil, false
+		}
+		size -= size_of(expected)
+	}
+	buffer, alloc_err := make([]u8, int(size), allocator)
 	if alloc_err != nil {
 		return nil, false
 	}
 	read_count, read_err := os.read(file, buffer)
-	if read_err != nil || read_count != len(buffer) {
-		delete(buffer)
+	if read_err != nil || read_count != len(buffer) || (checksum && fnv1a_64(buffer) != expected[0]) {
+		delete(buffer, allocator)
 		return nil, false
 	}
 	return buffer, true
@@ -146,12 +157,21 @@ read_pipeline_cache_file :: proc(path: string) -> (data: []u8, ok: bool) {
 // Writes `data` to a temporary file beside `path`, syncs it and renames it over
 // `path`, so a reader never sees a partial cache. On failure the old file stays.
 @(private)
-write_pipeline_cache_file :: proc(path: string, data: []u8) {
+write_pipeline_cache_file :: proc(path: string, data: []u8, checksum := false) {
 	_ = os.make_directory_all(filepath.dir(path))
-	temp_path := fmt.tprintf("%s.tmp.%d", path, os.get_pid())
-	file, open_err := os.open(temp_path, {.Write, .Create, .Trunc})
+	file, open_err := os.create_temp_file(filepath.dir(path), "ternshift-*")
 	if open_err != nil {
 		return
+	}
+	temp_path := strings.clone(os.name(file), context.temp_allocator)
+	if checksum {
+		hash := [1]u64{fnv1a_64(data)}
+		count, err := os.write(file, slice.to_bytes(hash[:]))
+		if err != nil || count != size_of(hash) {
+			os.close(file)
+			os.remove(temp_path)
+			return
+		}
 	}
 	written, write_err := os.write(file, data)
 	sync_err := os.sync(file)

@@ -7,17 +7,7 @@ import "core:testing"
 
 @(test)
 test_bento_runtime_compile_link_and_feature_specialize :: proc(t: ^testing.T) {
-	compiler: Bento_Compiler
-	init_err := bento_compiler_init(&compiler)
-	if !testing.expectf(
-		t,
-		init_err == .None,
-		"bento_compiler_init failed (%v); run `mise run bento-lib` before running tests",
-		init_err,
-	) {
-		return
-	}
-	defer bento_compiler_destroy(&compiler)
+	compiler := embedded_bento()
 
 	testing.expect_value(t, bento_compiler_version(&compiler), "0.1.1-alpha")
 

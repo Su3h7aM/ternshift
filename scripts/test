@@ -28,7 +28,8 @@ USAGE
 	esac
 done
 cd "$(dirname "$0")/.."
-flags="-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+scripts/shaders --prepare
+flags="-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TERNSHIFT_RUNTIME_SHADERS=true"
 if [ "$asan" = 1 ]; then
 	flags="$flags -debug -sanitize:address"
 elif [ "$models" = 1 ]; then
