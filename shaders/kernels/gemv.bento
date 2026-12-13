@@ -8,7 +8,6 @@ enum Width { Dynamic, M1, M2, M3, M4, M5 }
 enum Layout { Row4, Rows1, Rows4, Rows16 }
 
 feature GemvSpec {
-	Format: quant_decode::Format,
 	Op: Mode,
 	Columns: Width,
 	Geometry: Layout,
@@ -443,7 +442,7 @@ fn run_m1(
 	let stride = matvec_core::row_bytes(k, FMT, BLOCK_BYTES);
 	let limit = matvec_core::units(k, FMT);
 	const if FMT == .F32 {
-		workgroup if pc.arg4 != 0 {
+		workgroup if op == .Dense && pc.arg4 != 0 {
 			let row = wg.id.x + wg.id.y * wg.count.x;
 			workgroup if row >= n {
 				return;
@@ -569,46 +568,8 @@ fn run_m1(
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if GemvSpec.Columns == .M1 {
-		const if GemvSpec.Format == .IQ4_XS {
-			let grid: workgroup [array; 16]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ4_XS, quant_decode::IQ4_XS_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ3_XXS {
-			let grid: workgroup [array; 256]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ3_XXS, quant_decode::IQ3_XXS_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ3_S {
-			let grid: workgroup [array; 512]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ3_S, quant_decode::IQ3_S_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ2_XXS {
-			let grid: workgroup [array; 512]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ2_XXS, quant_decode::IQ2_XXS_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ2_XS {
-			let grid: workgroup [array; 1024]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ2_XS, quant_decode::IQ2_XS_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ2_S {
-			let grid: workgroup [array; 2048]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ2_S, quant_decode::IQ2_S_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ1_S {
-			let grid: workgroup [array; 1024]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ1_S, quant_decode::IQ1_S_BLOCK_BYTES, GemvSpec.Op);
-		} else const if GemvSpec.Format == .IQ1_M {
-			let grid: workgroup [array; 1024]u32;
-			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .IQ1_M, quant_decode::IQ1_M_BLOCK_BYTES, GemvSpec.Op);
-		} else {
-			let grid: workgroup [array; 1]u32;
-			const if GemvSpec.Format == .Q4_K {
-				run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, GemvSpec.Op);
-			} else const if GemvSpec.Format == .Q5_K {
-				run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, GemvSpec.Op);
-			} else const if GemvSpec.Format == .Q6_K {
-				run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, GemvSpec.Op);
-			} else const if GemvSpec.Format == .Q8_0 {
-				run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .Q8_0, quant_decode::Q8_0_BLOCK_BYTES, GemvSpec.Op);
-			} else const if GemvSpec.Format == .BF16 {
-				run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .BF16, 16, GemvSpec.Op);
-			} else {
-				run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, .F32, 16, GemvSpec.Op);
-			}
-		}
+		let grid: workgroup [array; FORMAT_GRID]u32;
+		run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, FORMAT, FORMAT_BYTES, GemvSpec.Op);
 	} else const if GemvSpec.Op == .GateUp {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .GateUp, 2);
@@ -630,7 +591,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .Conv, 5);
 		}
 	} else const if GemvSpec.Geometry == .Rows16 {
-		const if GemvSpec.Format == .Q6_K {
+		const if FORMAT == .Q6_K {
 			const if GemvSpec.Columns == .M2 {
 				run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 2);
 			} else const if GemvSpec.Columns == .M3 {
@@ -645,7 +606,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 16, 0);
 		}
-	} else const if GemvSpec.Format == .Q4_K {
+	} else const if FORMAT == .Q4_K {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {
@@ -657,7 +618,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 0);
 		}
-	} else const if GemvSpec.Format == .Q5_K {
+	} else const if FORMAT == .Q5_K {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {
@@ -669,7 +630,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 0);
 		}
-	} else const if GemvSpec.Format == .Q6_K {
+	} else const if FORMAT == .Q6_K {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {
@@ -681,7 +642,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 0);
 		}
-	} else const if GemvSpec.Format == .Q8_0 {
+	} else const if FORMAT == .Q8_0 {
 		const if GemvSpec.Geometry == .Rows1 {
 			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0, .Rows1);
 		} else const if GemvSpec.Geometry == .Rows4 {
@@ -697,7 +658,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0, .Row4);
 		}
-	} else const if GemvSpec.Format == .IQ4_XS {
+	} else const if FORMAT == .IQ4_XS {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 2);
 		} else const if GemvSpec.Columns == .M3 {
@@ -709,7 +670,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0);
 		}
-	} else const if GemvSpec.Format == .BF16 {
+	} else const if FORMAT == .BF16 {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 2);
 		} else const if GemvSpec.Columns == .M3 {
@@ -769,7 +730,7 @@ fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup
 		rows[index] = std::min(row_base + index, pc.n - 1);
 	}
 	let sums: f32x4;
-	const if GemvSpec.Format == .Q5_K {
+	const if FORMAT == .Q5_K {
 		sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
 			lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS);
 	} else {

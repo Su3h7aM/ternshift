@@ -580,7 +580,11 @@ qwen4_moe_layer :: proc(
 	s := &state.scratch
 	width := state.width
 
-	cpu.mat_vec(s.router_logits, qwen4_mat_weight(block.ffn_gate_inp), s.mixed, scratch, pool)
+	if block.ffn_gate_inp.dtype == .F32 {
+		cpu.mat_vec(s.router_logits, qwen4_mat_weight(block.ffn_gate_inp), s.mixed, scratch, pool)
+	} else {
+		qwen4_router_project_stored(s.router_logits, block.ffn_gate_inp, s.mixed, 1)
+	}
 	if !qwen4_router_finite(s.router_logits) {
 		return false
 	}

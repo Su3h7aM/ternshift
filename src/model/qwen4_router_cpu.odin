@@ -46,6 +46,43 @@ import tensor "../tensor"
 @(private)
 QWEN4_ROUTER_CPU_ROWS_PER_TILE :: 4
 
+@(private)
+qwen4_router_project_stored :: proc(logits: []f32, gate: Tensor_View, input: []f32, tokens: int) {
+	values: [quant.QK_K]f32
+	data := gate.data
+	for expert in 0..<gate.rows {
+		for token in 0..<tokens {
+			logits[token*gate.rows+expert] = 0
+		}
+		for start := 0; start < gate.cols; start += len(values) {
+			count := min(len(values), gate.cols-start)
+			cpu.embed_row(data, gate.dtype, 0, count, values[:count])
+			data = data[tensor.dtype_byte_size(gate.dtype, count):]
+			for token in 0..<tokens {
+				logits[token*gate.rows+expert] += quant.vec_dot_f32(values[:count], input[token*gate.cols+start:][:count])
+			}
+		}
+	}
+}
+
+@(private)
+qwen4_router_route_stored :: proc(
+	gate: Tensor_View, input: []f32, tokens, top: int, ids: []i32, weights, logits: []f32,
+	pool: ^tensor.Thread_Pool, non_finite: ^bool,
+) -> bool {
+	if gate.dtype == .F32 {
+		data, ok := tensor_view_f32(gate)
+		return ok && qwen4_router_cpu_route_batch(data, input, tokens, gate.cols, gate.rows, top, ids, weights, logits, pool, non_finite)
+	}
+	if !qwen4_router_cpu_valid_batch(tokens, gate.cols, gate.rows, top, len(input), len(ids), len(weights), len(logits)) ||
+	   !qwen4_matrix_dtype(gate.dtype) || gate.cols%tensor.dtype_block_elements(gate.dtype) != 0 ||
+	   len(gate.data) != gate.rows*tensor_view_row_bytes(gate) {
+		return false
+	}
+	qwen4_router_project_stored(logits, gate, input, tokens)
+	return qwen4_router_cpu_select_batch(logits[:tokens*gate.rows], ids, weights, tokens, gate.rows, top, pool, non_finite)
+}
+
 // Dispatching to the pool costs a futex wake-up of the helper threads, so the
 // logits pass only fans out when the gate weight streamed per token is at
 // least this large, mirroring the threshold of the quantized matmul kernels.

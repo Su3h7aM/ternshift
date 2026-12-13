@@ -1,6 +1,7 @@
 package cpu
 
 import "base:intrinsics"
+import "core:slice"
 import "../quant"
 
 // Fused quantized dot products used by the matmul kernels.
@@ -21,6 +22,31 @@ AVX2_KERNELS :: ODIN_ARCH == .amd64 &&
 	intrinsics.has_target_feature("avx2") &&
 	intrinsics.has_target_feature("fma") &&
 	intrinsics.has_target_feature("f16c")
+
+@(private)
+dot_decoded_q8 :: proc(
+	data: []u8,
+	acts: []$Activation,
+	$decode: proc(block: $Block) -> [$Width]f32,
+) -> f32 {
+	weights := slice.reinterpret([]Block, data)
+	assert(len(weights) == len(acts))
+	sum: f32
+	for &act, index in acts {
+		#assert(Width == len(act.qs))
+		values := decode(weights[index])
+		scale: f32
+		when Activation == quant.Block_Q8_0 {
+			scale = quant.f16_to_f32(act.d)
+		} else {
+			scale = act.d
+		}
+		for value, lane in values {
+			sum += value*(scale*f32(act.qs[lane]))
+		}
+	}
+	return sum
+}
 
 // Q4_K · Q8_K. Value formula:
 //

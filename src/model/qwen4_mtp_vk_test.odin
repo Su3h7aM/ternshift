@@ -15,6 +15,18 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(test)
+test_qwen4_mtp_matrix_views :: proc(t: ^testing.T) {
+	bytes: [2048]u8
+	for dtype in QWEN4_PROJECTION_DTYPES {
+		size := 2*tensor.dtype_byte_size(dtype, 256)
+		view := Tensor_View{rows = 2, cols = 256, dtype = dtype, data = bytes[:size]}
+		testing.expect(t, qwen4_mtp_projection_ok(view))
+		view.data = view.data[:size-1]
+		testing.expect(t, !qwen4_mtp_projection_ok(view))
+	}
+}
+
+@(test)
 test_qwen4_mtp_embedding_staging :: proc(t: ^testing.T) {
 	words := [?]u16{0, 0, 0x4080, 0xc000}
 	bf := Tensor_View{dtype = .BF16, rows = 2, cols = 2, data = mem.slice_to_bytes(words[:])}
@@ -80,6 +92,27 @@ test_qwen4_mtp_vk_reservation_requires_supported_geometry :: proc(t: ^testing.T)
 }
 
 @(test)
+test_qwen4_mtp_gpu_f32_experts :: proc(t: ^testing.T) {
+	dims := Qwen4_Mtp_Vk_Dims{width = 2048, ff = 256, experts = 256}
+	bank := qwen4_mtp_gpu_bank_layout(dims, {.F32, .F32, .F32}, 64, 32<<20)
+	testing.expect_value(t, bank.count, 5)
+	testing.expect_value(t, bank.bytes, u64(30<<20))
+	mixed := qwen4_mtp_gpu_bank_layout(dims, {.F32, .Q4_K, .F32}, 1, 0)
+	testing.expect_value(t, mixed.matrix_bytes, [3]u64{2<<20, 294_912, 2<<20})
+	for projection in 0 ..< 3 {
+		rows := dims.width if projection == 2 else dims.ff
+		cols := dims.ff if projection == 2 else dims.width
+		params, plan, ok := qwen4_mtp_gpu_project_plan(.F32, rows, cols, projection, 3, {512, 3, 1})
+		testing.expect(t, ok)
+		testing.expect_value(t, params.lanes_per_row_log2, u32(6))
+		testing.expect_value(t, params.table_base, u32(projection*3))
+		testing.expect_value(t, params.act_stride, u32(cols if projection == 2 else 0))
+		testing.expect_value(t, params.out_stride, u32(rows))
+		testing.expect_value(t, plan.groups, [3]u32{u32(rows/4), 3, 1})
+	}
+}
+
+@(test)
 test_qwen4_mtp_gpu_bank_and_heat :: proc(t: ^testing.T) {
 	dims := Qwen4_Mtp_Vk_Dims{width = 2048, ff = 512, experts = 256}
 	q4_bytes := u64(589_824)
@@ -94,12 +127,22 @@ test_qwen4_mtp_gpu_bank_and_heat :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, mixed, 64, stride-1).count, 0)
 	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, {.Q4_K, .Q4_K, .Q4_K}, 64, 0).bytes, u64(108<<20))
 	testing.expect_value(t, qwen4_mtp_gpu_bank_layout(dims, {.Q5_K, .Q5_K, .Q5_K}, 64, 0).bytes, u64(132<<20))
+	formats := [3]tensor.DType{.IQ3_XXS, .Q8_0, .Q6_K}
+	other := qwen4_mtp_gpu_bank_layout(dims, formats, 1, 0)
+	testing.expect_value(t, other.count, 1)
+	for dtype, index in formats {
+		cols := dims.ff if index == 2 else dims.width
+		rows := dims.width if index == 2 else dims.ff
+		testing.expect_value(t, other.matrix_bytes[index], u64(tensor.dtype_byte_size(dtype, cols)*rows))
+	}
 
 	router := [?]f32{1, 1, 2, 2, 3, 3}
+	view := Tensor_View{rows = 3, cols = 2, dtype = .F32, data = mem.slice_to_bytes(router[:])}
+	row: [2]f32
 	scores: [3]f32
-	qwen4_mtp_gpu_rank(router[:], 2, scores[:], nil)
+	qwen4_mtp_gpu_rank(view, row[:], scores[:], nil)
 	testing.expect(t, scores[2] > scores[1] && scores[1] > scores[0])
-	qwen4_mtp_gpu_rank(router[:], 2, scores[:], []f32{4, 0, 0})
+	qwen4_mtp_gpu_rank(view, row[:], scores[:], []f32{4, 0, 0})
 	top, err := residency_profile_top_experts(scores[:], 1, 3, 2)
 	if !testing.expect_value(t, err, Residency_Profile_Error.None) {
 		return
@@ -457,7 +500,7 @@ qwen4_mtp_vk_q8_gpu_router :: proc(t: ^testing.T) {
 	}
 	defer qwen4_mtp_vk_destroy(&gpu)
 	testing.expect_value(t, len(gpu.router_quantized.blocks), 0)
-	testing.expect_value(t, len(gpu.router_gate), 0)
+	testing.expect_value(t, gpu.router_mode, Qwen4_Router_Mode.Q8_0_GPU)
 
 	h_trunk := make([]f32, gpu.dims.hidden)
 	defer delete(h_trunk)

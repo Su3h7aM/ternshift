@@ -101,7 +101,7 @@ import vk "../vk"
 
 // QWEN4_VK_HYBRID_GEMV_COUNT is the number of quantized weight formats the
 // executor dispatches.
-QWEN4_VK_HYBRID_GEMV_COUNT :: 14
+QWEN4_VK_HYBRID_GEMV_COUNT :: len(tensor.DType)
 
 // QWEN4_VK_HYBRID_DENSE_COUNT is the number of always-resident MoE tensors per
 // block: shared gate, shared up, shared down and the shared gate dot, plus the
@@ -310,22 +310,7 @@ qwen4_router_on_gpu :: proc(mode: Qwen4_Router_Mode) -> bool {
 
 // Qwen4_Vk_Hybrid_Gemv names the GEMV kernel family that consumes one weight
 // dtype.
-Qwen4_Vk_Hybrid_Gemv :: enum u8 {
-	F32,
-	BF16,
-	Q8_0,
-	Q4_K,
-	Q5_K,
-	Q6_K,
-	IQ4_XS,
-	IQ2_XXS,
-	IQ2_XS,
-	IQ2_S,
-	IQ3_XXS,
-	IQ3_S,
-	IQ1_S,
-	IQ1_M,
-}
+Qwen4_Vk_Hybrid_Gemv :: tensor.DType
 
 // Qwen4_Vk_Hybrid_Dense names the always-resident tensors of a block in the
 // order their descriptor sets are created.
@@ -1163,7 +1148,10 @@ qwen4_vk_hybrid_init_quantized_router :: proc(
 	}
 	for layer in 0 ..< cfg.trunk_block_count {
 		block := &executor.weights.blocks[layer]
-		gate_w := slice.reinterpret([]f32, block.ffn_gate_inp.data)
+		gate_w, ok := tensor_view_f32(block.ffn_gate_inp)
+		if !ok {
+			return .Unsupported_Weights
+		}
 		router, router_err := qwen4_router_cpu_quantized_init(
 			gate_w,
 			cfg.embedding_length,
@@ -1363,9 +1351,8 @@ qwen4_vk_hybrid_route_host :: proc(
 			ids, weights, logits, router_scratch, pool, &non_finite,
 		)
 	} else {
-		gate := slice.reinterpret([]f32, executor.weights.blocks[layer].ffn_gate_inp.data)
-		ok = qwen4_router_cpu_route_batch(
-			gate, mixed, tokens, cfg.embedding_length, cfg.expert_count, cfg.expert_used_count,
+		ok = qwen4_router_route_stored(
+			executor.weights.blocks[layer].ffn_gate_inp, mixed, tokens, cfg.expert_used_count,
 			ids, weights, logits, pool, &non_finite,
 		)
 	}
@@ -1521,42 +1508,21 @@ qwen4_vk_hybrid_batched_format :: proc(
 	if gate != up || width <= 0 || ff <= 0 || width%256 != 0 || ff%256 != 0 {
 		return .None
 	}
-	gate_shader, _ := qwen4_vk_hybrid_batched_iq_shaders(gate)
-	_, down_shader := qwen4_vk_hybrid_batched_iq_shaders(down)
-	if gate_shader != "" && down_shader != "" {
-		return .IQ
-	}
-	if down != .Q5_K {
+	if gate == .Q8_0 && down == .Q8_0 {
 		return .None
 	}
-	#partial switch gate {
-	case .IQ4_XS:
-		return .IQ4_XS
-	case .Q4_K:
-		return .Q4_K
+	if gate == .F32 || down == .F32 || !qwen4_matrix_dtype(gate) || !qwen4_matrix_dtype(down) {
+		return .None
 	}
-	return .None
-}
-
-@(private)
-qwen4_vk_hybrid_batched_iq_shaders :: proc(dtype: tensor.DType) -> (gate_up, down: string) {
-	#partial switch dtype {
-	case .IQ1_S:
-		return "gemv_expert_iq1_s_gate_up.spv", "gemv_expert_iq1_s_down.spv"
-	case .IQ1_M:
-		return "gemv_expert_iq1_m_gate_up.spv", "gemv_expert_iq1_m_down.spv"
-	case .IQ2_XXS:
-		return "gemv_expert_iq2_xxs_gate_up.spv", "gemv_expert_iq2_xxs_down.spv"
-	case .IQ2_XS:
-		return "gemv_expert_iq2_xs_gate_up.spv", "gemv_expert_iq2_xs_down.spv"
-	case .IQ2_S:
-		return "gemv_expert_iq2_s_gate_up.spv", "gemv_expert_iq2_s_down.spv"
-	case .IQ3_XXS:
-		return "gemv_expert_iq3_xxs_gate_up.spv", "gemv_expert_iq3_xxs_down.spv"
-	case .IQ3_S:
-		return "gemv_expert_iq3_s_gate_up.spv", "gemv_expert_iq3_s_down.spv"
+	if down == .Q5_K {
+		#partial switch gate {
+		case .IQ4_XS:
+			return .IQ4_XS
+		case .Q4_K:
+			return .Q4_K
+		}
 	}
-	return "", ""
+	return .IQ
 }
 
 @(private)
@@ -3057,7 +3023,7 @@ qwen4_vk_hybrid_weights_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -
 		return false
 	}
 	for &block in executor.weights.blocks {
-		if block.ffn_gate_inp.dtype != .F32 || block.ffn_gate_inp_shexp.dtype != .F32 {
+		if !qwen4_vk_hybrid_gemv_view_ok(block.ffn_gate_inp, cfg.expert_count, width) || block.ffn_gate_inp_shexp.dtype != .F32 {
 			return false
 		}
 		dtypes := [3]struct {
@@ -3079,8 +3045,6 @@ qwen4_vk_hybrid_weights_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -
 			}
 		}
 	}
-	// A shared expert the GPU cannot consume stays on the CPU; F16 is the only
-	// dtype the loader admits that lands there, and the CPU backend handles it.
 	return true
 }
 
@@ -3429,6 +3393,9 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 			weights.cfg.shared_ff_len,
 		)
 		router_bytes := qwen4_vk_hybrid_padded_weight_bytes(block.ffn_gate_inp)
+		if block.ffn_gate_inp.dtype != .F32 && (options.quantized_router || executor.router_bf16) {
+			return .Unsupported_Weights
+		}
 		if options.quantized_router {
 			router_bytes = qwen4_vk_hybrid_q8_router_bytes(block.ffn_gate_inp.rows, block.ffn_gate_inp.cols)
 		}
@@ -3674,14 +3641,14 @@ qwen4_vk_hybrid_q8_router_bytes :: proc(rows, cols: int) -> u64 {
 }
 
 @(private)
-qwen4_vk_hybrid_router_kernel :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Gemv {
+qwen4_vk_hybrid_router_kernel :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> Qwen4_Vk_Hybrid_Gemv {
 	switch {
 	case executor.router_mode == .Q8_0_GPU:
 		return .Q8_0
 	case executor.router_bf16 && executor.router_mode == .F32_GPU:
 		return .BF16
 	}
-	return .F32
+	return executor.weights.blocks[layer].ffn_gate_inp.dtype
 }
 
 // qwen4_vk_hybrid_bf16_bits rounds an f32 to bfloat16, nearest even; NaN
@@ -3711,6 +3678,9 @@ qwen4_vk_hybrid_model_uses_kernel :: proc(weights: ^Qwen4_Weights, kernel: Qwen4
 		return true
 	}
 	for &block in weights.blocks {
+		if kernel != .F32 && check_view(block.ffn_gate_inp, kernel) {
+			return true
+		}
 		views := [?]Tensor_View{
 			block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps,
 			block.ffn_gate_shexp, block.ffn_up_shexp, block.ffn_down_shexp,
@@ -3732,30 +3702,19 @@ qwen4_vk_hybrid_model_uses_kernel :: proc(weights: ^Qwen4_Weights, kernel: Qwen4
 qwen4_vk_hybrid_load_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 ) -> Qwen4_Vk_Hybrid_Error {
-	shader_names := [QWEN4_VK_HYBRID_GEMV_COUNT]string{
-		"qwen4_gemv_f32.spv",
-		"gemv_bf16.spv",
-		"gemv_q8_0.spv",
-		"gemv_q4_k.spv",
-		"gemv_q5_k.spv",
-		"gemv_q6_k.spv",
-		"gemv_iq4_xs.spv",
-		"gemv_iq2_xxs.spv",
-		"gemv_iq2_xs.spv",
-		"gemv_iq2_s.spv",
-		"gemv_iq3_xxs.spv",
-		"gemv_iq3_s.spv",
-		"gemv_iq1_s.spv",
-		"gemv_iq1_m.spv",
-	}
-	for name, index in shader_names {
-		kernel := Qwen4_Vk_Hybrid_Gemv(index)
-		if index >= int(Qwen4_Vk_Hybrid_Gemv.IQ2_XXS) && !qwen4_vk_hybrid_model_uses_kernel(executor.weights, kernel) {
+	COMMON :: bit_set[tensor.DType]{.F32, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS}
+	for kernel in QWEN4_PROJECTION_DTYPES {
+		if kernel not_in COMMON &&
+		   !qwen4_vk_hybrid_model_uses_kernel(executor.weights, kernel) {
 			continue
+		}
+		name := qwen4_matrix_shader("gemv", kernel)
+		if kernel == .F32 {
+			name = "qwen4_gemv_f32.spv"
 		}
 		if err := qwen4_vk_hybrid_create_pipeline(
 			executor,
-			&executor.pipelines.gemv[index],
+			&executor.pipelines.gemv[int(kernel)],
 			name,
 			3,
 			u32(size_of(Qwen4_Vk_Hybrid_Gemv_Params)),
@@ -3863,14 +3822,18 @@ qwen4_vk_hybrid_load_batched_iq_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Exe
 		down_kernel, _ := qwen4_vk_hybrid_dtype_kernel(down_dtype)
 		gate := &executor.pipelines.moe_iq_gate_up[gate_kernel]
 		down := &executor.pipelines.moe_iq_down[down_kernel]
-		gate_shader, _ := qwen4_vk_hybrid_batched_iq_shaders(gate_dtype)
-		_, down_shader := qwen4_vk_hybrid_batched_iq_shaders(down_dtype)
+		last_result := executor.ctx.last_result
+		last_vk_error := executor.last_vk_error
 		if gate.pipeline == 0 {
-			qwen4_vk_hybrid_create_pipeline(executor, gate, gate_shader, 4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Gate_Up_Params))) or_return
+			gate_shader := qwen4_matrix_shader("gemv_expert", gate_dtype, "_gate_up")
+			_ = qwen4_vk_hybrid_create_pipeline(executor, gate, gate_shader, 4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Gate_Up_Params)))
 		}
 		if down.pipeline == 0 {
-			qwen4_vk_hybrid_create_pipeline(executor, down, down_shader, 4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Down_Params))) or_return
+			down_shader := qwen4_matrix_shader("gemv_expert", down_dtype, "_down")
+			_ = qwen4_vk_hybrid_create_pipeline(executor, down, down_shader, 4, u32(size_of(Qwen4_Vk_Hybrid_Batched_Down_Params)))
 		}
+		executor.ctx.last_result = last_result
+		executor.last_vk_error = last_vk_error
 	}
 	return .None
 }
@@ -4568,9 +4531,9 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 
 @(private)
 qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
-	for &layer in executor.layers {
+	for &layer, index in executor.layers {
 		kernels := [QWEN4_VK_HYBRID_DENSE_COUNT]Qwen4_Vk_Hybrid_Gemv{
-			qwen4_vk_hybrid_router_kernel(executor),
+			qwen4_vk_hybrid_router_kernel(executor, index),
 			layer.gate_kernel,
 			layer.up_kernel,
 			layer.down_kernel,
@@ -4735,6 +4698,11 @@ qwen4_vk_hybrid_create_batched_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Ex
 			cfg.embedding_length,
 			cfg.expert_ff_len,
 		)
+		if layer.routed_batch == .IQ &&
+		   (executor.pipelines.moe_iq_gate_up[block.ffn_gate_exps.dtype].pipeline == 0 ||
+		    executor.pipelines.moe_iq_down[block.ffn_down_exps.dtype].pipeline == 0) {
+			layer.routed_batch = .None
+		}
 		if layer.routed_batch != .None {
 			any_layer = true
 		}
@@ -5619,7 +5587,11 @@ qwen4_vk_hybrid_verify_route :: proc(
 	logits := executor.cpu_down[:cfg.expert_count]
 	probabilities := executor.cpu_gate[:cfg.expert_count]
 	block := &executor.weights.blocks[layer]
-	cpu.mat_vec(logits, qwen4_vk_hybrid_mat_weight(block.ffn_gate_inp), input, scratch, pool)
+	if block.ffn_gate_inp.dtype == .F32 {
+		cpu.mat_vec(logits, qwen4_vk_hybrid_mat_weight(block.ffn_gate_inp), input, scratch, pool)
+	} else {
+		qwen4_router_project_stored(logits, block.ffn_gate_inp, input, 1)
+	}
 	top := cpu.qwen4_moe_route(
 		executor.route_check_ids,
 		executor.route_check_weights,
@@ -6567,7 +6539,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	if qwen4_router_on_gpu(executor.router_mode) {
 		vk.cmd_barrier_compute(command)
 		if err := qwen4_vk_hybrid_dispatch_gemv(
-			executor, command, qwen4_vk_hybrid_router_kernel(executor),
+			executor, command, qwen4_vk_hybrid_router_kernel(executor, layer),
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
 			cfg.expert_count, cfg.embedding_length, 0,
 		); err != .None {
@@ -6712,11 +6684,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 
 @(private)
 qwen4_vk_hybrid_gemv_read_bytes :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, rows, cols, matrices, inputs: int) -> u64 {
-	dtypes := [Qwen4_Vk_Hybrid_Gemv]tensor.DType {
-		.F32 = .F32, .BF16 = .BF16, .Q8_0 = .Q8_0, .Q4_K = .Q4_K, .Q5_K = .Q5_K, .Q6_K = .Q6_K, .IQ4_XS = .IQ4_XS,
-		.IQ2_XXS = .IQ2_XXS, .IQ2_XS = .IQ2_XS, .IQ2_S = .IQ2_S, .IQ3_XXS = .IQ3_XXS, .IQ3_S = .IQ3_S, .IQ1_S = .IQ1_S, .IQ1_M = .IQ1_M,
-	}
-	return u64(tensor.dtype_byte_size(dtypes[kernel], cols))*u64(rows)*u64(matrices) +
+	return u64(tensor.dtype_byte_size(kernel, cols))*u64(rows)*u64(matrices) +
 		u64(cols)*u64(inputs)*size_of(f32)
 }
 
@@ -6734,22 +6702,18 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) {
 		return {}, {}, false
 	}
-	unit_width := 32
+	unit_width := max(32, tensor.dtype_block_elements(kernel))
 	rows_per_lane := 4
 	many_units := true
-	switch kernel {
+	#partial switch kernel {
 	case .F32:
 		unit_width = 4
 		rows_per_lane = vk.gemv_f32_rows_per_workgroup(n, k)
 		many_units = false
 	case .BF16:
 		unit_width = 8
-	case .Q8_0:
-		unit_width = 32
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
-		// These kernels address a superblock through `k >> 8`, so the activation
-		// width must be a whole number of 256-element blocks.
-		unit_width = 256
+	case .I32, .U32:
+		return {}, {}, false
 	}
 	if k%unit_width != 0 {
 		return {}, {}, false
@@ -6968,39 +6932,13 @@ qwen4_vk_hybrid_barrier_all :: proc(command: ^vk.Command) {
 
 @(private)
 qwen4_vk_hybrid_dtype_kernel :: proc(dtype: tensor.DType) -> (kernel: Qwen4_Vk_Hybrid_Gemv, supported: bool) {
-	switch dtype {
-	case .F32:
-		return .F32, true
-	case .BF16:
-		return .BF16, true
-	case .Q8_0:
-		return .Q8_0, true
-	case .Q4_K:
-		return .Q4_K, true
-	case .Q5_K:
-		return .Q5_K, true
-	case .Q6_K:
-		return .Q6_K, true
-	case .IQ4_XS:
-		return .IQ4_XS, true
-	case .IQ2_XXS:
-		return .IQ2_XXS, true
-	case .IQ2_XS:
-		return .IQ2_XS, true
-	case .IQ2_S:
-		return .IQ2_S, true
-	case .IQ3_XXS:
-		return .IQ3_XXS, true
-	case .IQ3_S:
-		return .IQ3_S, true
-	case .IQ1_S:
-		return .IQ1_S, true
-	case .IQ1_M:
-		return .IQ1_M, true
-	case .F16, .IQ4_NL, .Q8_K, .I32, .U32:
-		return .F32, false
-	}
-	return .F32, false
+	return dtype, qwen4_matrix_dtype(dtype)
+}
+
+@(private)
+qwen4_matrix_shader :: proc(family: string, dtype: tensor.DType, suffix := "") -> string {
+	format := strings.to_lower(tensor.dtype_name(dtype), context.temp_allocator)
+	return fmt.tprintf("%s_%s%s.spv", family, format, suffix)
 }
 
 @(private)

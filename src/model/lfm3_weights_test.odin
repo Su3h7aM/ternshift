@@ -228,12 +228,33 @@ test_dtype_mapping :: proc(t: ^testing.T) {
 		{.F16, .F16},
 		{.BF16, .BF16},
 		{.Q8_0, .Q8_0},
+		{.Q4_0, .Q4_0},
+		{.Q4_1, .Q4_1},
+		{.Q5_0, .Q5_0},
+		{.Q5_1, .Q5_1},
+		{.Q8_1, .Q8_1},
+		{.Q2_K, .Q2_K},
+		{.Q3_K, .Q3_K},
 		{.Q4_K, .Q4_K},
 		{.Q5_K, .Q5_K},
 		{.Q6_K, .Q6_K},
 		{.Q8_K, .Q8_K},
 		{.IQ4_XS, .IQ4_XS},
 		{.IQ4_NL, .IQ4_NL},
+		{.IQ1_M, .IQ1_M},
+		{.IQ1_S, .IQ1_S},
+		{.IQ2_XXS, .IQ2_XXS},
+		{.IQ2_XS, .IQ2_XS},
+		{.IQ2_S, .IQ2_S},
+		{.IQ3_XXS, .IQ3_XXS},
+		{.IQ3_S, .IQ3_S},
+		{.TQ1_0, .TQ1_0},
+		{.TQ2_0, .TQ2_0},
+		{.MXFP4, .MXFP4},
+		{.NVFP4, .NVFP4},
+		{.Q1_0, .Q1_0},
+		{.Q2_0, .Q2_0},
+		{.F8_E4M3, .F8_E4M3},
 		{.I32, .I32},
 	}
 	for entry in supported {
@@ -242,7 +263,7 @@ test_dtype_mapping :: proc(t: ^testing.T) {
 		testing.expect_value(t, got, entry.dtype)
 	}
 
-	unsupported := []gguf.GGML_Type{.Q4_0, .Q4_1, .Q2_K, .Q3_K, .MXFP4, .TQ1_0}
+	unsupported := []gguf.GGML_Type{.I8, .I16, .I64, .F64}
 	for kind in unsupported {
 		_, ok := dtype_from_ggml(kind)
 		testing.expectf(t, !ok, "%v must be rejected", kind)
@@ -250,13 +271,14 @@ test_dtype_mapping :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_lfm3_tensor_view_rejects_unsupported_cpu_dtypes :: proc(t: ^testing.T) {
+test_lfm3_tensor_view_weight_types :: proc(t: ^testing.T) {
 	file: gguf.File
-	for kind in ([]gguf.GGML_Type{.Q8_K, .I32}) {
-		info := gguf.Tensor{type = kind, n_dims = 2, dims = {256, 1, 0, 0}}
-		_, err := tensor_view_of(&file, &info)
-		testing.expect_value(t, err, LFM3_Error.Invalid_Tensor_Type)
-	}
+	info := gguf.Tensor{type = .I32, n_dims = 2, dims = {256, 1, 0, 0}}
+	_, err := tensor_view_of(&file, &info)
+	testing.expect_value(t, err, LFM3_Error.Invalid_Tensor_Type)
+	info.type = .Q8_K
+	_, err = tensor_view_of(&file, &info)
+	testing.expect_value(t, err, LFM3_Error.Unmapped_Tensor)
 }
 
 @(test)

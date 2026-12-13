@@ -915,8 +915,17 @@ test_type_traits :: proc(t: ^testing.T) {
 		{GGML_Type.TQ1_0, 256, 54},
 		{GGML_Type.TQ2_0, 256, 66},
 		{GGML_Type.MXFP4, 32, 17},
+		{GGML_Type.NVFP4, 64, 36},
+		{GGML_Type.Q1_0, 128, 18},
+		{GGML_Type.Q2_0, 64, 18},
+		{GGML_Type.F8_E4M3, 1, 1},
+		{GGML_Type.Q8_1, 32, 36},
+		{GGML_Type.Q8_K, 256, 292},
 	}
 	for entry in cases {
+		decoded, valid := ggml_type_from_raw(u32(entry.kind))
+		testing.expect(t, valid)
+		testing.expect_value(t, decoded, entry.kind)
 		testing.expect_value(t, type_block_size(entry.kind), entry.block)
 		testing.expect_value(t, type_byte_size(entry.kind), entry.bytes)
 	}

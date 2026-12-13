@@ -13,6 +13,15 @@ import gguf "./gguf"
 import model "./model"
 import tokenizer "./tokenizer"
 
+qwen4_mtp_options :: proc(weights: ^model.Qwen4_Mtp_Weights, drafts: int) -> model.Qwen4_Vk_Spec_Options {
+	return {
+		enable_mtp = true,
+		max_draft_mtp = drafts,
+		mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST if weights.output.dtype == .Q6_K else 0,
+		mtp_gpu = {resident_experts = model.QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
+	}
+}
+
 // command_inspect prints the model's tensor inventory and tokenizer facts
 // without allocating an inference state.
 command_inspect :: proc(args: []string) {
@@ -404,10 +413,7 @@ command_run :: proc(args: []string) {
 		mtp_weights = weights
 		if init_err := model.qwen4_vk_spec_init(
 			&spec, &engine.exec, &engine.state, &mtp_weights,
-			{
-				enable_mtp = true, max_draft_mtp = mtp_drafts, mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST,
-				mtp_gpu = {resident_experts = model.QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
-			}, &engine.pool,
+			qwen4_mtp_options(&mtp_weights, mtp_drafts), &engine.pool,
 		); init_err != .None {
 			fail(fmt.tprintf("cannot initialize Qwen4 MTP: %s (%s)",
 				model.qwen4_vk_spec_error_string(init_err), model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))

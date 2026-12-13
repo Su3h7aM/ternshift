@@ -128,7 +128,7 @@ kv_cache_store :: proc(cache: ^KV_Cache, pos: int, k, v: []f32) {
 	assert(len(k) >= cache.kv_dim, "k is shorter than kv_dim")
 	assert(len(v) >= cache.kv_dim, "v is shorter than kv_dim")
 	base := pos*cache.kv_dim
-	switch cache.dtype {
+	#partial switch cache.dtype {
 	case .F32:
 		k_dst := slice.reinterpret([]f32, cache.k_data)
 		v_dst := slice.reinterpret([]f32, cache.v_data)
@@ -358,7 +358,7 @@ attention_step_typed :: proc(
 @(private)
 attention_step_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Attention_Step_Job)(user_data)
-	switch job.cache.dtype {
+	#partial switch job.cache.dtype {
 	case .F32:
 		attention_step_typed(
 			job,
@@ -461,7 +461,7 @@ attention_prefill_typed :: proc(
 @(private)
 attention_prefill_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Attention_Prefill_Job)(user_data)
-	switch job.cache.dtype {
+	#partial switch job.cache.dtype {
 	case .F32:
 		attention_prefill_typed(
 			job,

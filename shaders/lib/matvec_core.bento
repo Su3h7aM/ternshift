@@ -19,10 +19,8 @@ export fn row_bytes(k: u32, const FMT: quant_decode::Format, const BLOCK_BYTES: 
 		return k * 4;
 	} else const if FMT == .BF16 {
 		return k * 2;
-	} else const if FMT == .Q8_0 {
-		return (k >> 5) * BLOCK_BYTES;
 	} else {
-		return (k >> 8) * BLOCK_BYTES;
+		return quant_decode::block_index(k >> 5, FMT) * BLOCK_BYTES;
 	}
 }
 

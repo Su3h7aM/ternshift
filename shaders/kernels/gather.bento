@@ -24,17 +24,17 @@ struct Bindings {
 
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
-	let candidates: workgroup [array; 64]u32x2;
 	let lane = wg.thread.id.x;
 	let width = cs.pc.width_or_groups;
 	const if GatherSpec.Indirect {
 		width = cs.pc.tokens_or_width;
 	}
-	let blocks_per_row = width / 256;
+	let blocks_per_row = width / BLOCK_VALUES;
 	let block = wg.id.x;
 	let token: u32 = 0;
 	let row_token: u32 = 0;
 	const if GatherSpec.Indirect {
+		let candidates: workgroup [array; 64]u32x2;
 		let best = u32x2 { 0, 0 };
 		for let group: u32 = lane; group < cs.pc.width_or_groups; group += 64 {
 			best = topk::pick_better(best, u32x2 { cs.indices[2 * group], cs.indices[2 * group + 1] });
@@ -60,15 +60,33 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		}
 		row_token = cs.indices[token];
 	}
-	let block_base = (row_token * blocks_per_row + block) * quant_decode::Q6K_BLOCK_BYTES;
-
-	let l = lane & 31;
-	let half_block = lane >> 5;
-
-	let vals = quant_decode::row_q6(&cs.token_embd, block_base, lane);
-	let out_base = token * width + block * 256 + half_block * 128;
-	cs.out_value[out_base + l] = vals.x;
-	cs.out_value[out_base + l + 32] = vals.y;
-	cs.out_value[out_base + l + 64] = vals.z;
-	cs.out_value[out_base + l + 96] = vals.w;
+	let grid: workgroup [array; GRID_LEN]u32;
+	const if GRID_LEN > 1 {
+		quant_decode::load_grid(&grid, lane, 64, FORMAT);
+		subgroups::wg_barrier();
+	}
+	let tile: workgroup [array; 128]f32x2;
+	thread if lane < BLOCK_VALUES / 32 {
+		let base = (row_token * blocks_per_row + block) * BLOCK_BYTES;
+		quant_decode::stage_slice(
+			&tile, lane * 16, &cs.token_embd, base, lane, 0, 4,
+			&grid, FORMAT, BLOCK_BYTES, .Slice,
+		);
+	}
+	subgroups::wg_barrier();
+	thread if lane < BLOCK_VALUES / 4 {
+		let offset = lane;
+		const if FORMAT == .Q4_K || FORMAT == .Q5_K {
+			offset = quant_decode::slice_xbase_q45(lane >> 3) + (lane & 4) * 2 + (lane & 3);
+		} else const if FORMAT == .Q6_K {
+			offset = quant_decode::slice_xbase_q6(lane >> 3) + (lane & 4) * 4 + (lane & 3);
+		}
+		let out_base = token * width + block * BLOCK_VALUES + offset * 4;
+		let pair0 = tile[lane * 2];
+		let pair1 = tile[lane * 2 + 1];
+		cs.out_value[out_base + 0] = pair0.x;
+		cs.out_value[out_base + 1] = pair0.y;
+		cs.out_value[out_base + 2] = pair1.x;
+		cs.out_value[out_base + 3] = pair1.y;
+	}
 }

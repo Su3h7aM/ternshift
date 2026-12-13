@@ -934,9 +934,9 @@ qwen4_moe_cpu_block_fits :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, block: ^Qwen4_Block
 	if gate.cols != ws.dim || up.cols != ws.dim || down.cols != ws.ff {
 		return false
 	}
-	if !qwen4_moe_cpu_supported_dtype(gate.dtype) ||
-	   !qwen4_moe_cpu_supported_dtype(up.dtype) ||
-	   !qwen4_moe_cpu_supported_dtype(down.dtype) {
+	if !qwen4_matrix_dtype(gate.dtype) ||
+	   !qwen4_matrix_dtype(up.dtype) ||
+	   !qwen4_matrix_dtype(down.dtype) {
 		return false
 	}
 	if expert_slice_bytes(gate) != ws.ff*tensor_view_row_bytes(gate) {
@@ -957,21 +957,6 @@ qwen4_moe_cpu_block_fits :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, block: ^Qwen4_Block
 qwen4_moe_cpu_expert_count :: proc(block: ^Qwen4_Block_Weights) -> int {
 	gate := expert_slice_count(block.ffn_gate_exps)
 	return min(gate, min(expert_slice_count(block.ffn_up_exps), expert_slice_count(block.ffn_down_exps)))
-}
-
-// qwen4_moe_cpu_supported_dtype reports whether the quantized kernels can
-// stream a weight of this type. The activation-only and index types are not
-// weight formats the MoE tensors may use.
-@(private)
-qwen4_moe_cpu_supported_dtype :: proc(dtype: tensor.DType) -> bool {
-	switch dtype {
-	case .F32, .F16, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ4_NL,
-	     .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
-		return true
-	case .Q8_K, .I32, .U32:
-		return false
-	}
-	return false
 }
 
 // qwen4_moe_cpu_row_split maps part `part` of `parts` onto a contiguous range of

@@ -8,6 +8,13 @@ DType :: enum u8 {
 	F16,
 	BF16,
 	Q8_0,
+	Q4_0,
+	Q4_1,
+	Q5_0,
+	Q5_1,
+	Q8_1,
+	Q2_K,
+	Q3_K,
 	Q4_K,
 	Q5_K,
 	Q6_K,
@@ -23,6 +30,13 @@ DType :: enum u8 {
 	IQ1_M,
 	I32,
 	U32,
+	TQ1_0,
+	TQ2_0,
+	MXFP4,
+	NVFP4,
+	Q1_0,
+	Q2_0,
+	F8_E4M3,
 }
 
 // Tier a tensor is resident in.
@@ -49,6 +63,20 @@ DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 	.F16    = {elements = 1, bytes = 2},
 	.BF16   = {elements = 1, bytes = 2},
 	.Q8_0   = {elements = 32, bytes = 34},
+	.Q4_0   = {elements = 32, bytes = 18},
+	.Q4_1   = {elements = 32, bytes = 20},
+	.Q5_0   = {elements = 32, bytes = 22},
+	.Q5_1   = {elements = 32, bytes = 24},
+	.Q8_1   = {32, size_of(quant.Block_Q8_1)},
+	.TQ1_0  = {256, size_of(quant.Block_TQ1_0)},
+	.TQ2_0  = {256, size_of(quant.Block_TQ2_0)},
+	.MXFP4  = {32, size_of(quant.Block_MXFP4)},
+	.NVFP4  = {64, size_of(quant.Block_NVFP4)},
+	.Q1_0   = {128, size_of(quant.Block_Q1_0)},
+	.Q2_0   = {64, size_of(quant.Block_Q2_0)},
+	.F8_E4M3 = {1, 1},
+	.Q2_K   = {elements = 256, bytes = 84},
+	.Q3_K   = {elements = 256, bytes = 110},
 	.Q4_K   = {elements = 256, bytes = 144},
 	.Q5_K   = {elements = 256, bytes = 176},
 	.Q6_K   = {elements = 256, bytes = 210},
@@ -95,6 +123,20 @@ dtype_name :: proc(dtype: DType) -> string {
 		return "BF16"
 	case .Q8_0:
 		return "Q8_0"
+	case .Q4_0:
+		return "Q4_0"
+	case .Q4_1:
+		return "Q4_1"
+	case .Q5_0:
+		return "Q5_0"
+	case .Q5_1:
+		return "Q5_1"
+	case .Q8_1:
+		return "Q8_1"
+	case .Q2_K:
+		return "Q2_K"
+	case .Q3_K:
+		return "Q3_K"
 	case .Q4_K:
 		return "Q4_K"
 	case .Q5_K:
@@ -125,6 +167,20 @@ dtype_name :: proc(dtype: DType) -> string {
 		return "I32"
 	case .U32:
 		return "U32"
+	case .TQ1_0:
+		return "TQ1_0"
+	case .TQ2_0:
+		return "TQ2_0"
+	case .MXFP4:
+		return "MXFP4"
+	case .NVFP4:
+		return "NVFP4"
+	case .Q1_0:
+		return "Q1_0"
+	case .Q2_0:
+		return "Q2_0"
+	case .F8_E4M3:
+		return "F8_E4M3"
 	}
 	return "unknown"
 }

@@ -44,7 +44,7 @@ Moe_Cpu_Fixture :: struct {
 // reads the wrong slice cannot match the reference.
 @(private)
 moe_cpu_fixture_blocks :: proc(data: []u8, dtype: tensor.DType, salt: int) {
-	switch dtype {
+	#partial switch dtype {
 	case .Q4_K:
 		for &block, index in slice.reinterpret([]quant.Block_Q4_K, data) {
 			block.d = quant.f32_to_f16(0.0002)
@@ -165,7 +165,7 @@ moe_cpu_fixture_expert :: proc(
 // block self-consistent so `expert_slice` sees a real rank 3 tensor.
 @(private)
 moe_cpu_fixture_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
-	switch dtype {
+	#partial switch dtype {
 	case .F32:
 		return .F32
 	case .F16:

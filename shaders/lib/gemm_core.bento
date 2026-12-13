@@ -186,7 +186,7 @@ export fn run_gemm(
 		weight_lane = tid >> 2;
 		weight_part = tid & 3;
 		weight_count = 1;
-	} else const if TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {
+	} else const if TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS && GRID_LEN > 1 {
 		weight_lane = tid % EXPERT_TILE_ROWS;
 		weight_part = tid / EXPERT_TILE_ROWS;
 		weight_count = 1;
@@ -200,10 +200,7 @@ export fn run_gemm(
 	let x_slot = (tid >> 2) * ROW_SLOTS + quarter * 4;
 	let x_base = x_row * (cols >> 2);
 	let slices = cols >> 5;
-	let row_blocks = cols >> 8;
-	const if FMT == .Q8_0 || FMT == .BF16 {
-		row_blocks = slices;
-	}
+	let row_blocks = quant_decode::block_index(slices, FMT);
 	let row_bytes = weight_base + stage_row * row_blocks * BLOCK_BYTES;
 
 	quant_decode::load_grid(grid, tid, THREADS, FMT);

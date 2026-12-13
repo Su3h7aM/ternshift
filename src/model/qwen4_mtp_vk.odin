@@ -8,7 +8,6 @@ import "core:sys/linux"
 import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
-import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -16,7 +15,7 @@ import vk "../vk"
 // per call. The resident expert bank runs the entire draft in one submission.
 // The host expert path uses two submissions and retains all routed experts.
 //
-// Residency. The block's Q4_K or Q5_K and BF16 projections, the shared expert, the nextn
+// Residency. The block's stored projections, the shared expert, the nextn
 // fusion, the three HC mixers and f32 copies of the RMS norms live in device
 // buffers (about 36 MiB plus small activation scratch). The GPU path adds a
 // bounded bank of routed experts. The host path reads experts from GGUF. The
@@ -37,12 +36,10 @@ import vk "../vk"
 //       host: shared-gate scalar, routed experts on the thread pool
 //       router: GPU Q8_0 if resident, otherwise host
 //   S2  shared expert, MoE combine, FFN HC inject, head HC pre-mix, LM head
-//       (full Q6_K GEMV or the shortlist kernel), GPU argmax over the logits
+//       (full GEMV or the Q6_K shortlist kernel), GPU argmax over the logits
 //       into the mapped partials buffer                          -> wait
 //
-// The HC down and up projections are Q4_K or Q5_K, which the `qwen4_hc*.comp`
-// shaders cannot read (they take f32 weights), so `qwen4_hc_fused.comp`
-// `pre_mix` is never used here. The down and up projections run on
+// The HC down and up projections run on
 // the matching GEMV. The HC norm shader writes scaled activations for the down
 // projection and unscaled activations for the mix. `lfm3_swiglu.comp` with
 // a ones vector gives `silu`. The injection logits land in the
@@ -88,7 +85,7 @@ QWEN4_MTP_VK_WEIGHT_TAIL_BYTES :: 16
 QWEN4_MTP_VK_STAGING_CHUNK_BYTES :: u64(64 << 20)
 
 // qwen4_mtp_vk_shared_reserve_bytes reserves space for the Qwen4-35B
-// drafter alongside an executor that already holds the Q6_K output head.
+// drafter alongside an executor that already holds the output head.
 // The fixed allowance covers activation scratch, norms and alignment padding.
 qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	weights: ^Qwen4_Mtp_Weights,
@@ -108,8 +105,8 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 		u64(max(1, max_seq/dims.kpool))*(u64(dims.idx_dim) + 1) +
 		u64(qwen4_vk_qsa_list_words(max_seq, dims.kpool))
 	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(block), resident_experts, 0)
-	dense_bytes := u64(len(block.indexer_q_proj.data)+len(block.indexer_k_proj.data)) + 2*QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
-	for view in qwen4_mtp_k_projections(block) {
+	dense_bytes: u64
+	for view in qwen4_mtp_projections(block) {
 		dense_bytes += u64(len(view.data)) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
 	}
 	router_bytes := u64(dims.experts+1)*u64(dims.width)*size_of(f32)
@@ -147,11 +144,11 @@ Qwen4_Mtp_Vk_Error :: enum {
 //
 // `ctx` borrows an existing Vulkan context; its handles are copied and the
 // caller keeps ownership. Without it a private context is created and destroyed
-// with the state. `shared_output` borrows an `output.weight` buffer of Q6_K rows
+// with the state. `shared_output` borrows an `output.weight` buffer of stored rows
 // (vocab x width) already resident in that context. Without it the head is
 // uploaded and owned here. `shortlist_capacity` bounds the shortlist length
 // (default: the vocabulary size). `router_mode` enables optional Q8_0 routing
-// for the legacy Q5_K host-expert drafter. GSQ-RCO and GPU experts use F32.
+// for the legacy Q5_K host-expert drafter with an F32 router.
 Qwen4_Mtp_Vk_Options :: struct {
 	ctx:                ^vk.Compute_Context,
 	shared_output:      ^vk.Buffer,
@@ -208,14 +205,9 @@ Qwen4_Mtp_Vk_Dims :: struct {
 
 @(private)
 Qwen4_Mtp_Vk_Pipelines :: struct {
-	gemv_q4:   vk.Compute_Pipeline,
+	gemv:      [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	gemv_m_q4: vk.Compute_Pipeline,
-	gemv_q5:   vk.Compute_Pipeline,
 	gemv_m_q5: vk.Compute_Pipeline,
-	gemv_q6:   vk.Compute_Pipeline,
-	gemv_bf16: vk.Compute_Pipeline,
-	gemv_q8:   vk.Compute_Pipeline,
-	gemv_f32:  vk.Compute_Pipeline,
 	route:     vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
@@ -236,7 +228,7 @@ QWEN4_MTP_KV_PREFILL_ROWS :: 64
 @(private)
 Qwen4_Mtp_Kv_Batch :: struct {
 	ready:         bool,
-	gemm:          [5]vk.Compute_Pipeline, // Q4_K, Q5_K, Q6_K, Q8_0, BF16
+	gemm:          [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	hc_norm:       vk.Compute_Pipeline,
 	x_in:          vk.Buffer,
 	res:           vk.Buffer,
@@ -369,11 +361,11 @@ Qwen4_Mtp_Vk_State :: struct {
 	ctx_owned:          bool,
 	ready:              bool,
 	output_owned:       bool,
+	output_dtype:       tensor.DType,
 	dims:               Qwen4_Mtp_Vk_Dims,
 	block:              Qwen4_Block_Weights,
 	hnorm_host:         []f32,
 	enorm_host:         []f32,
-	router_gate:        []f32,
 	router_mode:        Qwen4_Router_Mode,
 	router_quantized:   Qwen4_Router_Cpu_Quantized,
 	router_scratch:     cpu.Scratch,
@@ -400,15 +392,6 @@ Qwen4_Mtp_Vk_State :: struct {
 	vram_host_bytes:    u64,
 	err:                Qwen4_Mtp_Vk_Error,
 	vk_error:           vk.Vk_Error,
-}
-
-@(private)
-Qwen4_Mtp_Vk_Gemv_Params :: struct #packed {
-	n:                  u32,
-	k:                  u32,
-	output_offset:      u32,
-	lanes_per_row_log2: u32,
-	reserved:           [2]u32,
 }
 
 // Shared layout of qwen4_hc.comp (operation) and qwen4_hc_fused.comp (mode).
@@ -473,7 +456,6 @@ Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
 	reserved: u32,
 }
 
-#assert(size_of(Qwen4_Mtp_Vk_Gemv_Params) == 24)
 #assert(size_of(Qwen4_Mtp_Vk_HC_Params) == 20)
 #assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 76)
 #assert(size_of(Qwen4_Mtp_Vk_Combine_Params) == 12)
@@ -551,8 +533,9 @@ qwen4_mtp_vk_init :: proc(
 	built.kv_batch_disabled = os.get_env("TERNSHIFT_QWEN4_MTP_KV_PER_TOKEN", context.temp_allocator) != ""
 	built.dims = dims
 	built.block = weights.block
+	built.output_dtype = weights.output.dtype
 	built.max_seq = max_seq
-	if weights.block.nextn_eh_proj.dtype == .Q5_K &&
+	if weights.block.ffn_gate_inp.dtype == .F32 && weights.block.nextn_eh_proj.dtype == .Q5_K &&
 	   (options.router_mode == .Q8_0_GPU || options.router_mode == .Q8_0_Host) {
 		built.router_mode = options.router_mode
 	}
@@ -577,7 +560,8 @@ qwen4_mtp_vk_init :: proc(
 	if vk.inference_device_issue(&built.ctx.caps) != "" {
 		return .Unsupported_Device
 	}
-	if !qwen4_mtp_vk_block_supported(&built.block, dims) || weights.output.dtype != .Q6_K ||
+	if !qwen4_mtp_vk_block_supported(&built.block, dims) || !qwen4_mtp_projection_ok(weights.output) ||
+		(built.shortlist_capacity < dims.vocab && built.output_dtype != .Q6_K) ||
 		weights.output.rows != dims.vocab || weights.output.cols != dims.width {
 		return .Unsupported_Weights
 	}
@@ -619,15 +603,15 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 		for &buffer in state.owned {
 			vk.destroy_buffer(&state.ctx, &buffer)
 		}
+		for &pipe in state.pipes.gemv {
+			vk.destroy_compute_pipeline(&state.ctx, &pipe)
+		}
+		for &pipe in state.gpu.project {
+			vk.destroy_compute_pipeline(&state.ctx, &pipe)
+		}
 		pipelines := [?]^vk.Compute_Pipeline{
-			&state.pipes.gemv_q4,
 			&state.pipes.gemv_m_q4,
-			&state.pipes.gemv_q5,
 			&state.pipes.gemv_m_q5,
-			&state.pipes.gemv_q6,
-			&state.pipes.gemv_bf16,
-			&state.pipes.gemv_q8,
-			&state.pipes.gemv_f32,
 			&state.pipes.route,
 			&state.pipes.hc,
 			&state.pipes.hc_fused,
@@ -638,8 +622,6 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 			&state.pipes.argmax,
 			&state.gpu.input_pipe,
 			&state.gpu.route_pipe,
-			&state.gpu.project_q4,
-			&state.gpu.project_q5,
 			&state.gpu.finish_pipe,
 		}
 		for pipe in pipelines {
@@ -807,7 +789,7 @@ qwen4_mtp_vk_run_step :: proc(
 	if state.pos+catchup_count >= state.max_seq {
 		return {}, .Position_Overflow
 	}
-	if len(shortlist_ids) > state.shortlist_capacity {
+	if len(shortlist_ids) > state.shortlist_capacity || (len(shortlist_ids) > 0 && state.output_dtype != .Q6_K) {
 		return {}, .Shortlist_Invalid
 	}
 	for id in shortlist_ids {
@@ -908,8 +890,8 @@ qwen4_mtp_vk_run_step :: proc(
 	)
 	mtp_gemv(state, &cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
 	mtp_gemv(state, &cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
-	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
-	mtp_gemv(state, &cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
+	mtp_gemv(state, &cmd, block.indexer_q_proj.dtype, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
+	mtp_gemv(state, &cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
 	mtp_barrier(&cmd)
 	qsa := qwen4_mtp_vk_qsa_params(state, pos)
 	mtp_qsa_dispatch(state, &cmd, &qsa, 0, u32(dims.n_heads+dims.n_kv), 1)
@@ -992,7 +974,7 @@ qwen4_mtp_vk_run_step :: proc(
 	// The LM head, exact over the full vocabulary or over the shortlist.
 	shortlist_len := len(shortlist_ids)
 	if shortlist_len == 0 {
-		mtp_gemv(state, &cmd, .Q6_K, mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), dims.vocab, width, 0)
+		mtp_gemv(state, &cmd, state.output_dtype, mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), dims.vocab, width, 0)
 	} else {
 		copy(mtp_host_u32(b.shortlist_ids, shortlist_len), shortlist_ids)
 		params := Qwen4_Mtp_Vk_Shortlist_Params{shortlist_len = u32(shortlist_len), cols = u32(width)}
@@ -1217,12 +1199,12 @@ qwen4_mtp_vk_dims :: proc(cfg: ^Qwen4_Config) -> (dims: Qwen4_Mtp_Vk_Dims, err: 
 }
 
 @(private)
-qwen4_mtp_k_projections :: proc(block: ^Qwen4_Block_Weights) -> [14]Tensor_View {
+qwen4_mtp_projections :: proc(block: ^Qwen4_Block_Weights) -> [16]Tensor_View {
 	return {
 		block.nextn_eh_proj, block.attn_q, block.attn_k, block.attn_v, block.attn_output,
 		block.hc_attn_down_inject, block.hc_attn_up, block.hc_ffn_down_inject, block.hc_ffn_up,
 		block.nextn_hc_head_down, block.nextn_hc_head_up, block.ffn_gate_shexp, block.ffn_up_shexp,
-		block.ffn_down_shexp,
+		block.ffn_down_shexp, block.indexer_q_proj, block.indexer_k_proj,
 	}
 }
 
@@ -1251,8 +1233,8 @@ qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mt
 	if !shapes_ok {
 		return false
 	}
-	for view in qwen4_mtp_k_projections(block) {
-		if !qwen4_mtp_k_projection(view) {
+	for view in qwen4_mtp_projections(block) {
+		if !qwen4_mtp_projection_ok(view) {
 			return false
 		}
 	}
@@ -1260,17 +1242,16 @@ qwen4_mtp_vk_block_supported :: proc(block: ^Qwen4_Block_Weights, dims: Qwen4_Mt
 		cols := dims.ff if index == 2 else dims.width
 		rows := dims.width if index == 2 else dims.ff
 		if view.cols != cols || view.rows != rows*dims.experts || expert_slice_count(view) != dims.experts ||
-		   !qwen4_mtp_k_projection(view) {
+		   !qwen4_mtp_projection_ok(view) {
 			return false
 		}
 	}
-	return block.indexer_q_proj.dtype == .BF16 && block.indexer_k_proj.dtype == .BF16 &&
-		block.ffn_gate_inp.dtype == .F32 && block.ffn_gate_inp_shexp.dtype == .F32
+	return qwen4_mtp_projection_ok(block.ffn_gate_inp) && block.ffn_gate_inp_shexp.dtype == .F32
 }
 
 @(private)
-qwen4_mtp_k_projection :: proc(view: Tensor_View) -> bool {
-	return (view.dtype == .Q4_K || view.dtype == .Q5_K) && view.cols%quant.QK_K == 0 &&
+qwen4_mtp_projection_ok :: proc(view: Tensor_View) -> bool {
+	return qwen4_vk_hybrid_gemv_view_ok(view, view.rows, view.cols) &&
 		len(view.data) == view.rows*tensor_view_row_bytes(view)
 }
 
@@ -1303,8 +1284,8 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 			return .Non_Finite_Logits if non_finite else .Invalid_Argument
 		}
 	case .F32_Host, .F32_GPU:
-		if !qwen4_router_cpu_route_batch(
-			state.router_gate, mixed_ffn, 1, width, dims.experts, top,
+		if !qwen4_router_route_stored(
+			state.block.ffn_gate_inp, mixed_ffn, 1, top,
 			state.route_ids[:top], state.route_weights[:top], state.route_logits[:dims.experts], pool, &non_finite,
 		) {
 			return .Non_Finite_Logits if non_finite else .Invalid_Argument
@@ -1334,10 +1315,7 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 @(private)
 qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
 	names := [?]string{
-		"gemv_q5_k.spv",
 		"lfm3_gemv_m_q5_k.spv",
-		"gemv_q6_k.spv",
-		"gemv_bf16.spv",
 		"hc.spv",
 		"hc_fused.spv",
 		"attn_qsa.spv",
@@ -1345,23 +1323,15 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"moe_combine.spv",
 		"gemv_indexed_q6_k.spv",
 		"argmax_partial.spv",
-		"gemv_q8_0.spv",
 		"moe_route_batch.spv",
 		"norm_dual_embedding.spv",
 		"moe_route_resident.spv",
-		"gemv_expert_q5_k_down.spv",
 		"argmax_finish.spv",
-		"gemv_q4_k.spv",
 		"lfm3_gemv_m_q4_k.spv",
-		"qwen4_gemv_f32.spv",
-		"gemv_expert_q4_k_down.spv",
 	}
-	bindings := [len(names)]int{3, 3, 3, 3, 9, 9, 16, 3, 6, 4, 2, 3, 3, 5, 6, 4, 3, 3, 3, 3, 4}
+	bindings := [len(names)]int{3, 9, 9, 16, 3, 6, 4, 2, 3, 5, 6, 3, 3}
 	push := [len(names)]u32{
-		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
-		size_of(Qwen4_Mtp_Vk_Gemv_Params),
-		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Mtp_Vk_HC_Params),
 		size_of(Qwen4_Mtp_Vk_HC_Params),
 		size_of(Qwen4_Mtp_Vk_QSA_Params),
@@ -1369,22 +1339,14 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		size_of(Qwen4_Mtp_Vk_Combine_Params),
 		size_of(Qwen4_Mtp_Vk_Shortlist_Params),
 		size_of(Qwen4_Mtp_Vk_Argmax_Params),
-		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Vk_Hybrid_Route_Params),
 		size_of(Qwen4_Mtp_Gpu_Input_Params),
 		size_of(Qwen4_Mtp_Gpu_Route_Params),
-		size_of(Qwen4_Vk_Hybrid_Batched_Down_Params),
 		size_of(Qwen4_Mtp_Gpu_Finish_Params),
-		size_of(Qwen4_Mtp_Vk_Gemv_Params),
 		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
-		size_of(Qwen4_Mtp_Vk_Gemv_Params),
-		size_of(Qwen4_Vk_Hybrid_Batched_Down_Params),
 	}
 	pipes := [len(names)]^vk.Compute_Pipeline{
-		&state.pipes.gemv_q5,
 		&state.pipes.gemv_m_q5,
-		&state.pipes.gemv_q6,
-		&state.pipes.gemv_bf16,
 		&state.pipes.hc,
 		&state.pipes.hc_fused,
 		&state.pipes.qsa,
@@ -1392,49 +1354,59 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		&state.pipes.combine,
 		&state.pipes.shortlist,
 		&state.pipes.argmax,
-		&state.pipes.gemv_q8,
 		&state.pipes.route,
 		&state.gpu.input_pipe,
 		&state.gpu.route_pipe,
-		&state.gpu.project_q5,
 		&state.gpu.finish_pipe,
-		&state.pipes.gemv_q4,
 		&state.pipes.gemv_m_q4,
-		&state.pipes.gemv_f32,
-		&state.gpu.project_q4,
 	}
 	gpu_moe := state.gpu.active > 0
-	project_q4, project_q5 := false, false
+	needed := bit_set[tensor.DType]{state.output_dtype}
 	if gpu_moe {
+		needed += {.F32, state.block.ffn_gate_inp.dtype}
 		for dtype in state.gpu.project_dtypes {
-			project_q4 ||= dtype == .Q4_K
-			project_q5 ||= dtype == .Q5_K
+			target := &state.gpu.project[int(dtype)]
+			if target.pipeline == 0 {
+				mtp_load_matrix(state, target, qwen4_matrix_shader("gemv_expert", dtype, "_down"), 4, size_of(Qwen4_Vk_Hybrid_Batched_Down_Params)) or_return
+			}
 		}
+	} else if state.router_mode == .Q8_0_GPU {
+		needed += {.Q8_0}
 	}
 	for name, index in names {
 		pipe_target := pipes[index]
-		if (pipe_target == &state.pipes.gemv_q8 && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
-		   (pipe_target == &state.pipes.gemv_f32 && !gpu_moe) ||
+		if (pipe_target == &state.pipes.shortlist && state.output_dtype != .Q6_K) ||
 		   (pipe_target == &state.pipes.route && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
-		   (pipe_target == &state.gpu.project_q4 && !project_q4) ||
-		   (pipe_target == &state.gpu.project_q5 && !project_q5) ||
 		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.route_pipe ||
 		    pipe_target == &state.gpu.finish_pipe)) {
 			continue
 		}
-		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
-		if load_err != .None {
-			state.vk_error = load_err
-			return .Vulkan
-		}
-		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, bindings[index], push[index])
-		vk.destroy_shader(&shader, state.allocator)
-		if pipe_err != .None {
-			state.vk_error = pipe_err
-			return .Vulkan
-		}
-		pipe_target^ = pipe
+		mtp_load_matrix(state, pipe_target, name, bindings[index], push[index]) or_return
 	}
+	for view in qwen4_mtp_projections(&state.block) {
+		needed += {view.dtype}
+	}
+	for dtype in needed {
+		name := "qwen4_gemv_f32.spv" if dtype == .F32 else qwen4_matrix_shader("gemv", dtype)
+		mtp_load_matrix(state, &state.pipes.gemv[int(dtype)], name, 3, size_of(Qwen4_Vk_Hybrid_Gemv_Params)) or_return
+	}
+	return .None
+}
+
+@(private)
+mtp_load_matrix :: proc(state: ^Qwen4_Mtp_Vk_State, target: ^vk.Compute_Pipeline, name: string, bindings: int, push: u32) -> Qwen4_Mtp_Vk_Error {
+	shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
+	if load_err != .None {
+		state.vk_error = load_err
+		return .Vulkan
+	}
+	defer vk.destroy_shader(&shader, state.allocator)
+	pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, bindings, push)
+	if pipe_err != .None {
+		state.vk_error = pipe_err
+		return .Vulkan
+	}
+	target^ = pipe
 	return .None
 }
 
@@ -1516,7 +1488,7 @@ qwen4_mtp_vk_upload :: proc(
 	mtp_upload(state, &b.sh_up, block.ffn_up_shexp.data)
 	mtp_upload(state, &b.sh_down, block.ffn_down_shexp.data)
 	if options.shared_output != nil {
-		expected := u64(weights.output.rows) * u64(tensor.dtype_byte_size(.Q6_K, weights.output.cols))
+		expected := u64(len(weights.output.data))
 		if options.shared_output.size < expected {
 			return .Unsupported_Weights
 		}
@@ -1541,7 +1513,7 @@ qwen4_mtp_vk_upload :: proc(
 	enorm, enorm_ok := tensor_view_f32(block.nextn_enorm)
 	router, router_ok := tensor_view_f32(block.ffn_gate_inp)
 	shared_gate, shared_ok := tensor_view_f32(block.ffn_gate_inp_shexp)
-	if !hnorm_ok || !enorm_ok || !router_ok || !shared_ok {
+	if !hnorm_ok || !enorm_ok || (block.ffn_gate_inp.dtype == .F32 && !router_ok) || !shared_ok {
 		return .Unsupported_Weights
 	}
 	state.hnorm_host = hnorm
@@ -1569,8 +1541,6 @@ qwen4_mtp_vk_upload :: proc(
 				return .Out_Of_Memory
 			}
 		}
-	} else {
-		state.router_gate = router
 	}
 	if state.err != .None {
 		return state.err
@@ -1936,52 +1906,6 @@ mtp_dispatch :: proc(
 	}
 }
 
-// mtp_gemv_plan mirrors the row/lane mapping of the GEMV kernels: each
-// workgroup covers `(64 >> log2) * ROWS_PER_LANE` rows, and the lane count per
-// row is the largest power of two whose unit padding stays within one eighth.
-@(private)
-mtp_gemv_plan :: proc(unit_width, n, k, output_offset: int) -> (params: Qwen4_Mtp_Vk_Gemv_Params, rows_per_group: u32, ok: bool) {
-	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) || k%unit_width != 0 {
-		return {}, 0, false
-	}
-	units_per_row := k / 32
-	log2_lanes := 6
-	for log2_lanes >= 0 {
-		lanes := 1 << uint(log2_lanes)
-		used := (units_per_row+lanes-1)/lanes*lanes
-		if (used-units_per_row)*8 <= used {
-			break
-		}
-		log2_lanes -= 1
-	}
-	if log2_lanes < 0 {
-		return {}, 0, false
-	}
-	lanes := 1 << uint(log2_lanes)
-	rows_per_group = u32(64 / lanes * QWEN4_MTP_VK_ROWS_PER_LANE)
-	params = Qwen4_Mtp_Vk_Gemv_Params{
-		n                  = u32(n),
-		k                  = u32(k),
-		output_offset      = u32(output_offset),
-		lanes_per_row_log2 = u32(log2_lanes),
-	}
-	return params, rows_per_group, true
-}
-
-@(private)
-mtp_gemv_supports_fused_silu :: proc(kernel: tensor.DType, silu_rows: int) -> bool {
-	if silu_rows <= 0 {
-		return false
-	}
-	#partial switch kernel {
-	case .F32:
-		return silu_rows <= int(max(u32))
-	case .BF16, .Q8_0:
-		return silu_rows <= 0xFFFFFF
-	}
-	return false
-}
-
 @(private)
 mtp_gemv :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
@@ -1994,39 +1918,14 @@ mtp_gemv :: proc(
 	if state.err != .None {
 		return
 	}
-	unit_width := 256
-	pipe: ^vk.Compute_Pipeline
-	#partial switch kernel {
-	case .Q4_K:
-		pipe = &state.pipes.gemv_q4
-	case .Q5_K:
-		pipe = &state.pipes.gemv_q5
-	case .Q6_K:
-		pipe = &state.pipes.gemv_q6
-	case .BF16:
-		pipe = &state.pipes.gemv_bf16
-		unit_width = 8
-	case .Q8_0:
-		pipe = &state.pipes.gemv_q8
-		unit_width = quant.QK8_0
-	case .F32:
-		pipe = &state.pipes.gemv_f32
-		unit_width = 4
-	case:
-		state.err = .Unsupported_Weights
-		return
-	}
-	params, rows_per_group, ok := mtp_gemv_plan(unit_width, n, k, output_offset)
-	if kernel == .F32 {
-		rows_per_group = 4
-		params.lanes_per_row_log2 = 0
-	}
-	if !ok {
+	pipe := &state.pipes.gemv[int(kernel)]
+	params, plan, ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, state.ctx.caps.max_compute_workgroup_count)
+	if !ok || pipe.pipeline == 0 {
 		state.err = .Invalid_Argument
 		return
 	}
 	if silu_rows > 0 {
-		if !mtp_gemv_supports_fused_silu(kernel, silu_rows) {
+		if !qwen4_vk_hybrid_gemv_supports_fused_silu(kernel, silu_rows) {
 			state.err = .Unsupported_Weights
 			return
 		}
@@ -2035,11 +1934,6 @@ mtp_gemv :: proc(
 		} else {
 			params.lanes_per_row_log2 |= u32(silu_rows) << 8
 		}
-	}
-	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.ctx.caps.max_compute_workgroup_count)
-	if plan_err != .None {
-		state.err = .Invalid_Argument
-		return
 	}
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &params, size_of(params)) {
@@ -2058,13 +1952,16 @@ mtp_gemv_m :: proc(
 	if state.err != .None {
 		return
 	}
-	base, rows_per_group, ok := mtp_gemv_plan(256, n, k, 0)
-	if !ok || m <= 0 || m > 5 {
-		state.err = .Invalid_Argument
+	if dtype != .Q4_K && dtype != .Q5_K {
+		stride := u64(k)*size_of(f32)
+		for stream in 0..<m {
+			row := Qwen4_Mtp_Vk_Bind{activation.buffer, activation.offset+u64(stream)*stride, stride}
+			mtp_gemv(state, cmd, dtype, weight, row, output, n, k, stream*n)
+		}
 		return
 	}
-	plan, plan_err := vk.gemv_plan_make(u32(n), rows_per_group, 1, state.ctx.caps.max_compute_workgroup_count)
-	if plan_err != .None {
+	base, plan, ok := qwen4_vk_hybrid_gemv_plan(dtype, n, k, 0, state.ctx.caps.max_compute_workgroup_count)
+	if !ok || m <= 0 || m > 5 {
 		state.err = .Invalid_Argument
 		return
 	}
@@ -2127,7 +2024,7 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	mtp_barrier(cmd)
 	mtp_gemv(state, cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
 	mtp_gemv(state, cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
-	mtp_gemv(state, cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
+	mtp_gemv(state, cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
 	mtp_barrier(cmd)
 	qsa := qwen4_mtp_vk_qsa_params(state, pos)
 	mtp_qsa_dispatch(state, cmd, &qsa, 0, u32(dims.n_heads+dims.n_kv), 1)
@@ -2139,7 +2036,7 @@ qwen4_mtp_vk_record_kv_one :: proc(
 @(private)
 mtp_stage_embedding :: proc(dst: []f32, view: Tensor_View, token: i32) -> bool {
 	if len(dst) != view.cols || token < 0 || int(token) >= view.rows ||
-	   (view.dtype != .IQ4_NL && view.dtype != .BF16) {
+	   !qwen4_matrix_dtype(view.dtype) || view.cols <= 0 || view.cols%tensor.dtype_block_elements(view.dtype) != 0 {
 		return false
 	}
 	stride := tensor_view_row_bytes(view)
@@ -2385,7 +2282,7 @@ mtp_hc_premix :: proc(
 	d := state.dims
 	mtp_hc_norm(state, cmd, state.bufs.res, norm, normed)
 	mtp_barrier(cmd)
-	fused_silu := mtp_gemv_supports_fused_silu(dtypes[0], d.low_rank)
+	fused_silu := qwen4_vk_hybrid_gemv_supports_fused_silu(dtypes[0], d.low_rank)
 	mtp_gemv(state, cmd, dtypes[0], mtp_whole(down_w), mtp_whole(state.bufs.normed_down), mtp_whole(raw), down_rows, d.hidden, 0, d.low_rank if fused_silu else 0)
 	mtp_barrier(cmd)
 	up_input := mtp_part(raw, 0, u64(d.low_rank*size_of(f32)))
@@ -2420,38 +2317,14 @@ mtp_hc_mix_gpu :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, gate, norme
 @(private)
 mtp_kv_batch_load :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	kb := &state.kv_batch
-	names := [6]string{"gemm_q4_k.spv", "gemm_q5_k.spv", "gemm_q6_k.spv", "gemm_q8_0.spv", "gemm_bf16.spv", "hc_rows.spv"}
-	for name, index in names {
-		target := index < 5 ? &kb.gemm[index] : &kb.hc_norm
-		shader, load_err := vk.load_shader(name, state.allocator, &state.ctx)
-		if load_err != .None {
+	block := &state.block
+	for view in ([6]Tensor_View{block.nextn_eh_proj, block.hc_attn_down_inject, block.hc_attn_up, block.attn_k, block.attn_v, block.indexer_k_proj}) {
+		target := &kb.gemm[int(view.dtype)]
+		if target.pipeline == 0 && mtp_load_matrix(state, target, qwen4_matrix_shader("gemm", view.dtype), 3, size_of(vk.Gemm_Params)) != .None {
 			return
 		}
-		pipe, pipe_err := vk.create_compute_pipeline(&state.ctx, shader, index < 5 ? 3 : 9, index < 5 ? size_of(vk.Gemm_Params) : size_of(Qwen4_Mtp_Vk_HC_Params))
-		vk.destroy_shader(&shader, state.allocator)
-		if pipe_err != .None {
-			return
-		}
-		target^ = pipe
 	}
-}
-
-// mtp_kv_batch_gemm_index maps a weight dtype to its GEMM pipeline slot.
-@(private)
-mtp_kv_batch_gemm_index :: proc(dtype: tensor.DType) -> (int, bool) {
-	#partial switch dtype {
-	case .Q4_K:
-		return 0, true
-	case .Q5_K:
-		return 1, true
-	case .Q6_K:
-		return 2, true
-	case .Q8_0:
-		return 3, true
-	case .BF16:
-		return 4, true
-	}
-	return 0, false
+	_ = mtp_load_matrix(state, &kb.hc_norm, "hc_rows.spv", 9, size_of(Qwen4_Mtp_Vk_HC_Params))
 }
 
 // mtp_kv_batch_capable reports whether every projection the KV prefill runs
@@ -2470,12 +2343,11 @@ mtp_kv_batch_capable :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
 		{block.hc_attn_up.dtype, d.low_rank},
 		{block.attn_k.dtype, d.width},
 		{block.attn_v.dtype, d.width},
-		{.BF16, d.width},
+		{block.indexer_k_proj.dtype, d.width},
 	}
 	for check in checks {
-		index, ok := mtp_kv_batch_gemm_index(check.dtype)
 		kernel, kernel_ok := qwen4_vk_hybrid_dtype_kernel(check.dtype)
-		if !ok || !kernel_ok || kb.gemm[index].pipeline == 0 || !qwen4_vk_hybrid_batch_gemm_capable(kernel, check.cols) {
+		if !kernel_ok || kb.gemm[int(kernel)].pipeline == 0 || !qwen4_vk_hybrid_batch_gemm_capable(kernel, check.cols) {
 			return false
 		}
 	}
@@ -2527,12 +2399,11 @@ mtp_gemm :: proc(
 	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, dtype: tensor.DType,
 	weight, activation, output: Qwen4_Mtp_Vk_Bind, rows, cols, tokens: int,
 ) {
-	index, ok := mtp_kv_batch_gemm_index(dtype)
-	if !ok {
+	pipe := &state.kv_batch.gemm[int(dtype)]
+	if pipe.pipeline == 0 {
 		state.err = .Unsupported_Weights
 		return
 	}
-	pipe := &state.kv_batch.gemm[index]
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
 	groups_x := u32((rows+127)/128)
 	groups_y := u32((tokens+63)/64)
@@ -2595,7 +2466,7 @@ qwen4_mtp_vk_record_kv_batch :: proc(
 	mtp_gemm(state, cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(kb.mixed), mtp_whole(kb.key), d.kv_dim, d.width, count)
 	mtp_gemm(state, cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(kb.mixed), mtp_whole(kb.value), d.kv_dim, d.width, count)
 	idx_bytes := u64(d.idx_dim*size_of(f32))
-	mtp_gemm(state, cmd, .BF16, mtp_whole(b.idx_k), mtp_whole(kb.mixed), mtp_part(b.index_keys, u64(pos)*idx_bytes, u64(count)*idx_bytes), d.idx_dim, d.width, count)
+	mtp_gemm(state, cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(kb.mixed), mtp_part(b.index_keys, u64(pos)*idx_bytes, u64(count)*idx_bytes), d.idx_dim, d.width, count)
 	mtp_barrier(cmd)
 	qsa := qwen4_mtp_vk_qsa_params(state, pos)
 	qsa.seq_len = u32(pos + count)

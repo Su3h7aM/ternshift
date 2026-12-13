@@ -143,7 +143,7 @@ qwen4_vk_hybrid_rand :: proc(rng: ^Qwen4_Vk_Hybrid_Rng, low, high: f32) -> f32 {
 
 @(private)
 qwen4_vk_hybrid_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
-	switch dtype {
+	#partial switch dtype {
 	case .F32:
 		return .F32
 	case .F16:
@@ -190,7 +190,7 @@ qwen4_vk_hybrid_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 // the encoding of `dtype`. Only the formats the tests use are implemented.
 @(private)
 qwen4_vk_hybrid_encode_row :: proc(dst: []u8, dtype: tensor.DType, values: []f32) {
-	switch dtype {
+	#partial switch dtype {
 	case .F32:
 		copy(slice.reinterpret([]f32, dst), values)
 	case .F16:
@@ -627,7 +627,7 @@ qwen4_vk_hybrid_test_route :: proc(
 // qwen4_vk_hybrid_dequant_row decodes one stored row into f32.
 @(private)
 qwen4_vk_hybrid_dequant_row :: proc(dst: []f32, dtype: tensor.DType, data: []u8) {
-	switch dtype {
+	#partial switch dtype {
 	case .F32:
 		copy(dst, slice.reinterpret([]f32, data))
 	case .F16:
@@ -1394,8 +1394,6 @@ test_qwen4_vk_hybrid_moe_parity_mixed_split :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_hybrid_moe_parity_all_ram :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	// F16 shared weights are the one projection dtype without a GPU GEMV, so this
-	// case also drives the shared expert through the CPU fallback.
 	if !testing.expect(t, qwen4_vk_hybrid_fixture_init(&fx, QWEN4_VK_HYBRID_SMALL, .F32, .F16), "fixture must build") {
 		return
 	}
@@ -1411,7 +1409,7 @@ test_qwen4_vk_hybrid_moe_parity_all_ram :: proc(t: ^testing.T) {
 		return
 	}
 	for &layer in executor.layers {
-		testing.expect(t, !layer.shared_gpu, "F16 shared weights must take the CPU path")
+		testing.expect(t, !layer.shared_gpu, "eight columns cannot fill a 32-value GEMV unit")
 	}
 
 	for step in 0 ..< 3 {
@@ -2379,11 +2377,41 @@ test_qwen4_vk_hybrid_batched_format_selects_supported_dtypes :: proc(t: ^testing
 	}
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ3_S, .IQ2_S, .IQ3_S, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.IQ4_XS, .Q4_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
-	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q6_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
-	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q5_K, .Q5_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q6_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q5_K, .Q5_K, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.F32, .F32, .Q5_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 2048, 384), Qwen4_Vk_Hybrid_Batched_Format.None)
 	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.Q4_K, .Q4_K, .Q5_K, 0, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+}
+
+@(test)
+test_qwen4_matrix_dispatch :: proc(t: ^testing.T) {
+	for dtype in tensor.DType {
+		kernel, ok := qwen4_vk_hybrid_dtype_kernel(dtype)
+		weight := dtype != .I32 && dtype != .U32
+		testing.expect_value(t, ok, weight)
+		testing.expect_value(t, qwen4_matrix_dtype(dtype), weight)
+		testing.expect_value(t, slice.contains(QWEN4_PROJECTION_DTYPES[:], dtype), weight)
+		testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_capable(kernel, 256), weight)
+		_, _, planned := qwen4_vk_hybrid_gemv_plan(kernel, 128, 256, 0)
+		testing.expect_value(t, planned, weight)
+		if weight {
+			testing.expect_value(t, kernel, dtype)
+			testing.expect_value(t, qwen4_vk_hybrid_gemv_read_bytes(kernel, 128, 256, 1, 1), u64(128*tensor.dtype_byte_size(dtype, 256)+1024))
+			_, _, partial := qwen4_vk_hybrid_gemv_plan(kernel, 128, 255, 0)
+			testing.expect(t, !partial)
+		}
+	}
+	testing.expect_value(t, qwen4_matrix_shader("gemv_expert", .IQ4_NL, "_down"), "gemv_expert_iq4_nl_down.spv")
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.F16, .Q4_0, .Q8_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.None)
+	testing.expect_value(t, qwen4_vk_hybrid_batched_format(.F16, .F16, .Q8_K, 2048, 512), Qwen4_Vk_Hybrid_Batched_Format.IQ)
+	batch: Qwen4_Vk_Hybrid_Batch
+	batch.offload_slots = 1
+	for dtype in ([3]tensor.DType{.F16, .Q4_0, .Q8_K}) {
+		batch.gemm_pipes[int(dtype)].pipeline = 1
+	}
+	testing.expect(t, qwen4_vk_hybrid_batch_offload_capable(&batch, .F16, .Q4_0, .Q8_K, 2048, 512))
+	testing.expect(t, !qwen4_vk_hybrid_batch_offload_capable(&batch, .F16, .Q4_0, .Q8_K, 2048, 384))
 }
 
 @(test)

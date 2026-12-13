@@ -6,6 +6,92 @@ import "../quant"
 import "../tensor"
 
 @(test)
+legacy_row_dot :: proc(t: ^testing.T) {
+	small: [2]quant.Block_Q8_0
+	large: [2]quant.Block_Q8_K
+	for index in 0..<2 {
+		small[index].d = quant.f32_to_f16(f32(index+1)*0.125)
+		large[index].d = f32(index+1)*0.03125
+		for &code, lane in large[index].qs {
+			code = i8((lane*37+index*11)%256-128)
+		}
+		copy(small[index].qs[:], large[index].qs[:])
+	}
+	formats := []tensor.DType{.Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1, .Q2_K, .Q3_K}
+	for dtype in formats {
+		cols := 2*tensor.dtype_block_elements(dtype)
+		data := make([]u8, 2*tensor.dtype_block_bytes(dtype))
+		defer delete(data)
+		for &byte, index in data {
+			byte = u8(0x30+index%13)
+		}
+		weights, acts: [2*quant.QK_K]f32
+		embed_row(data, dtype, 0, cols, weights[:cols])
+		if cols == 2*quant.QK8_0 {
+			decode_blocks(slice.to_bytes(small[:]), acts[:cols], quant.dequantize_q8_0)
+		} else {
+			decode_blocks(slice.to_bytes(large[:]), acts[:cols], quant.dequantize_q8_k)
+		}
+		weight := Mat_Weight{data = data, dtype = dtype, rows = 1, cols = cols}
+		got := row_dot(weight, len(data), 0, nil, large[:], small[:])
+		testing.expect_value(t, got, quant.vec_dot_f32_ref(weights[:cols], acts[:cols]))
+	}
+}
+
+@(test)
+packed_weight_rows :: proc(t: ^testing.T) {
+	Fixture :: struct {
+		dtype: tensor.DType,
+		width, size, scale_offset, code_offset, lane: int,
+		code: u8,
+		expected: f32,
+	}
+	fixtures := []Fixture{
+		{.Q1_0, 128, 18, 0, 17, 127, 128, 1},
+		{.Q2_0, 64, 18, 0, 17, 63, 192, 2},
+		{.TQ1_0, 256, 54, 52, 51, 255, 253, 1},
+		{.TQ2_0, 256, 66, 64, 63, 255, 128, 1},
+		{.MXFP4, 32, 17, 0, 16, 31, 0xf0, -6},
+		{.NVFP4, 64, 36, 3, 35, 63, 0x70, 6},
+		{.F8_E4M3, 1, 1, 0, 0, 0, 0xfe, -448},
+		{.Q8_K, 256, 292, 0, 259, 255, 253, -3},
+		{.Q8_1, 32, 36, 0, 35, 31, 2, 2},
+	}
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, 512, 2), nil)
+	defer scratch_destroy(&scratch)
+	for fixture in fixtures {
+		testing.expect(t, weight_dtype_supported(fixture.dtype))
+		testing.expect_value(t, tensor.dtype_block_bytes(fixture.dtype), fixture.size)
+		testing.expect_value(t, tensor.dtype_block_elements(fixture.dtype), fixture.width)
+		cols := 256 + fixture.width
+		row_size := cols/fixture.width*fixture.size
+		data := make([]u8, 2*row_size)
+		defer delete(data)
+		block := data[len(data)-fixture.size:]
+		#partial switch fixture.dtype {
+		case .MXFP4: block[0] = 127
+		case .NVFP4: block[3] = 56
+		case .F8_E4M3:
+		case .Q8_K: block[2], block[3] = 128, 63
+		case: block[fixture.scale_offset+1] = 60
+		}
+		block[fixture.code_offset] = fixture.code
+		values: [512]f32
+		embed_row(data, fixture.dtype, 1, cols, values[:])
+		testing.expect_value(t, values[256+fixture.lane], fixture.expected)
+		acts: [1024]f32
+		acts[256+fixture.lane] = 127
+		acts[cols+256+fixture.lane] = -127
+		weight := Mat_Weight{data = data, dtype = fixture.dtype, rows = 2, cols = cols}
+		output: [4]f32
+		testing.expect_value(t, mat_mul(output[:], weight, acts[:], 2, &scratch), .None)
+		testing.expect_value(t, output[1], 127*fixture.expected)
+		testing.expect_value(t, output[3], -127*fixture.expected)
+	}
+}
+
+@(test)
 iq2_xs_xxs_signed_grid_dot :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		xs: [3]quant.Block_IQ2_XS
@@ -853,7 +939,7 @@ make_iq_bytes_weight :: proc(dtype: tensor.DType, rows, cols: int) -> ([]u8, []f
 make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, []f32) {
 	bytes: []u8
 	reference: []f32
-	switch dtype {
+	#partial switch dtype {
 	case .F32:
 		bytes, reference = make_f32_weight(rows, cols)
 	case .F16:
@@ -1138,7 +1224,7 @@ unsupported_weight_dtype_returns_an_error :: proc(t: ^testing.T) {
 	dst := make([]f32, rows)
 	defer delete(dst)
 
-	for dtype in ([]tensor.DType{.Q8_K, .I32, .U32}) {
+	for dtype in ([]tensor.DType{.I32, .U32}) {
 		weight := Mat_Weight{data = data, dtype = dtype, rows = rows, cols = cols}
 		for i in 0..<rows {
 			dst[i] = 7

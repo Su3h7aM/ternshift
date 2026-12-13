@@ -612,15 +612,14 @@ layer_matrix :: proc(
 }
 
 // tensor_view_of builds a view from a tensor table entry through the shared
-// checked builder. LFM3 additionally rejects dtypes only the Qwen4 CPU kernels
-// understand (Q8_K, I32, U32).
+// checked builder.
 @(private)
 tensor_view_of :: proc(file: ^gguf.File, info: ^gguf.Tensor) -> (Tensor_View, LFM3_Error) {
 	if info == nil {
 		return {}, .Missing_Tensor
 	}
 	dtype, supported := dtype_from_ggml(info.type)
-	if !supported || dtype == .Q8_K || dtype == .I32 || dtype == .U32 {
+	if !supported || dtype == .I32 || dtype == .U32 {
 		return {}, .Invalid_Tensor_Type
 	}
 	view, view_err := tensor_view_build(file, info, LFM3_MAX_TENSOR_DIMS)

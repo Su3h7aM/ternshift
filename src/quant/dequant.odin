@@ -17,6 +17,188 @@ dequantize_q8_0 :: proc(block: Block_Q8_0) -> [QK8_0]f32 {
 	return dst
 }
 
+dequantize_q4_0 :: proc(block: Block_Q4_0) -> [QK8_0]f32 {
+	dst: [QK8_0]f32
+	d := f16_to_f32(block.d)
+	for i in 0..<QK8_0/2 {
+		dst[i] = d*f32(i32(block.qs[i]&0x0f)-8)
+		dst[i+16] = d*f32(i32(block.qs[i]>>4)-8)
+	}
+	return dst
+}
+
+dequantize_q4_1 :: proc(block: Block_Q4_1) -> [QK8_0]f32 {
+	dst: [QK8_0]f32
+	d, m := f16_to_f32(block.d), f16_to_f32(block.m)
+	for i in 0..<QK8_0/2 {
+		dst[i] = d*f32(block.qs[i]&0x0f)+m
+		dst[i+16] = d*f32(block.qs[i]>>4)+m
+	}
+	return dst
+}
+
+dequantize_q5_0 :: proc(block: Block_Q5_0) -> [QK8_0]f32 {
+	dst: [QK8_0]f32
+	d := f16_to_f32(block.d)
+	for i in 0..<QK8_0/2 {
+		lo, hi := i32(block.qs[i]&0x0f), i32(block.qs[i]>>4)
+		if block.qh&(u32(1)<<u32(i)) != 0 { lo += 16 }
+		if block.qh&(u32(1)<<u32(i+16)) != 0 { hi += 16 }
+		dst[i], dst[i+16] = d*f32(lo-16), d*f32(hi-16)
+	}
+	return dst
+}
+
+dequantize_q5_1 :: proc(block: Block_Q5_1) -> [QK8_0]f32 {
+	dst: [QK8_0]f32
+	d, m := f16_to_f32(block.d), f16_to_f32(block.m)
+	for i in 0..<QK8_0/2 {
+		lo, hi := i32(block.qs[i]&0x0f), i32(block.qs[i]>>4)
+		if block.qh&(u32(1)<<u32(i)) != 0 { lo += 16 }
+		if block.qh&(u32(1)<<u32(i+16)) != 0 { hi += 16 }
+		dst[i], dst[i+16] = d*f32(lo)+m, d*f32(hi)+m
+	}
+	return dst
+}
+
+dequantize_q1_0 :: proc(block: Block_Q1_0) -> [128]f32 {
+	dst: [128]f32
+	scale := f16_to_f32(block.d)
+	for &value, index in dst {
+		value = block.qs[index/8] & (1 << uint(index%8)) != 0 ? scale : -scale
+	}
+	return dst
+}
+
+dequantize_q2_0 :: proc(block: Block_Q2_0) -> [64]f32 {
+	dst: [64]f32
+	scale := f16_to_f32(block.d)
+	for &value, index in dst {
+		code := (block.qs[index/4] >> uint(2*(index%4))) & 3
+		value = (f32(code)-1)*scale
+	}
+	return dst
+}
+
+dequantize_tq1_0 :: proc(block: Block_TQ1_0) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	scale := f16_to_f32(block.d)
+	offset := 0
+	qs, qh := block.qs, block.qh
+	groups := [3][]u8{qs[:32], qs[32:], qh[:]}
+	for group in groups {
+		power := u8(1)
+		for _ in 0..<(len(group) == 4 ? 4 : 5) {
+			for packed in group {
+				digit := (u16(packed*power)*3) >> 8
+				dst[offset] = (f32(digit)-1)*scale
+				offset += 1
+			}
+			power *= 3
+		}
+	}
+	return dst
+}
+
+dequantize_tq2_0 :: proc(block: Block_TQ2_0) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	scale := f16_to_f32(block.d)
+	for &value, index in dst {
+		packed := block.qs[(index/128)*32 + index%32]
+		code := (packed >> uint(2*((index/32)%4))) & 3
+		value = (f32(code)-1)*scale
+	}
+	return dst
+}
+
+@(private)
+e4m3_magnitude :: proc(bits: u8) -> f32 {
+	exponent := u32(bits >> 3) & 15
+	mantissa := u32(bits & 7)
+	if exponent == 0 {
+		return f32(mantissa)/512
+	}
+	return transmute(f32)(((exponent+120) << 23) | (mantissa << 20))
+}
+
+f8_e4m3_to_f32 :: proc(bits: u8) -> f32 {
+	if bits & 127 == 127 {
+		return transmute(f32)u32(0x7fc00000)
+	}
+	magnitude := e4m3_magnitude(bits)
+	return bits & 128 != 0 ? -magnitude : magnitude
+}
+
+@(private)
+decode_fp4 :: proc(packed: []u8, half_scale: f32, dst: []f32) {
+	levels := [16]f32{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+	for pair, index in packed {
+		dst[index] = levels[pair & 15]*half_scale
+		dst[index+len(packed)] = levels[pair >> 4]*half_scale
+	}
+}
+
+dequantize_mxfp4 :: proc(block: Block_MXFP4) -> [32]f32 {
+	dst: [32]f32
+	exponent := u32(block.exponent)
+	bits := exponent < 2 ? u32(0x00200000) << exponent : (exponent-1) << 23
+	qs := block.qs
+	decode_fp4(qs[:], transmute(f32)bits, dst[:])
+	return dst
+}
+
+dequantize_nvfp4 :: proc(block: Block_NVFP4) -> [64]f32 {
+	dst: [64]f32
+	qs := block.qs
+	for bits, group in block.scales {
+		scale := bits == 127 ? f32(0) : e4m3_magnitude(bits)
+		decode_fp4(qs[group*8:][:8], scale*0.5, dst[group*16:][:16])
+	}
+	return dst
+}
+
+dequantize_q8_1 :: proc(block: Block_Q8_1) -> [QK8_0]f32 {
+	dst: [QK8_0]f32
+	d := f16_to_f32(block.d)
+	for i in 0..<QK8_0 {
+		dst[i] = d*f32(block.qs[i])
+	}
+	return dst
+}
+
+dequantize_q2_k :: proc(block: Block_Q2_K) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d, dmin := f16_to_f32(block.d), f16_to_f32(block.dmin)
+	for index in 0..<QK_K {
+		scale := block.scales[index/16]
+		packed := block.qs[index/128*32+index%32]
+		value := (packed >> u8(index/32%4*2)) & 3
+		dst[index] = d*f32(scale&15)*f32(value)-dmin*f32(scale>>4)
+	}
+	return dst
+}
+
+dequantize_q3_k :: proc(block: Block_Q3_K) -> [QK_K]f32 {
+	dst: [QK_K]f32
+	d := f16_to_f32(block.d)
+	for group in 0..<16 {
+		low := (block.scales[group%8] >> u8(4*(group/8)))&15
+		high := (block.scales[8+group%4] >> u8(2*(group/4)))&3
+		scale := f32(i32(low | (high<<4))-32)
+		base := group*16
+		for index in base..<base+16 {
+			lane := index%32
+			packed := block.qs[group/8*32+lane]
+			value := i32((packed >> u8(2*(group/2%4)))&3)
+			if block.hmask[lane]&(u8(1)<<u8(group/2)) == 0 {
+				value -= 4
+			}
+			dst[index] = d*scale*f32(value)
+		}
+	}
+	return dst
+}
+
 dequantize_q4_k :: proc(block: Block_Q4_K) -> [QK_K]f32 {
 	dst: [QK_K]f32
 	d := f16_to_f32(block.d)

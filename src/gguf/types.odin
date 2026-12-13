@@ -123,6 +123,9 @@ GGML_Type :: enum u32 {
 	TQ2_0   = 35,
 	MXFP4   = 39,
 	NVFP4   = 40,
+	Q1_0    = 41,
+	Q2_0    = 42,
+	F8_E4M3 = 43,
 }
 
 // Type_Traits is the number of elements covered by one block and the number of
@@ -222,7 +225,7 @@ value_type_from_raw :: proc(raw: u32) -> (Value_Type, bool) {
 @(private)
 ggml_type_from_raw :: proc(raw: u32) -> (GGML_Type, bool) {
 	switch raw {
-	case 0..=3, 6..=30, 34, 35, 39, 40:
+	case 0..=3, 6..=30, 34, 35, 39..=43:
 		return GGML_Type(raw), true
 	}
 	return .F32, false
@@ -239,7 +242,7 @@ type_traits :: proc(t: GGML_Type) -> Type_Traits {
 		return {1, 2}
 	case .F64, .I64:
 		return {1, 8}
-	case .I8:
+	case .I8, .F8_E4M3:
 		return {1, 1}
 	case .I32:
 		return {1, 4}
@@ -255,7 +258,13 @@ type_traits :: proc(t: GGML_Type) -> Type_Traits {
 		return {32, 34}
 	case .Q8_1:
 		return {32, 36}
-	case .MXFP4, .NVFP4:
+	case .NVFP4:
+		return {64, 36}
+	case .Q1_0:
+		return {128, 18}
+	case .Q2_0:
+		return {64, 18}
+	case .MXFP4:
 		return {32, 17}
 	case .Q2_K:
 		return {256, 84}

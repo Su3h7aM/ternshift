@@ -56,16 +56,21 @@ Matmul_Error :: enum u8 {
 @(private)
 activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
 	switch dtype {
-	case .F32, .F16, .BF16:
+	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		return .None, .None
-	case .Q8_0, .IQ4_NL:
+	case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .IQ4_NL:
 		return .Q8_0, .None
-	case .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
+	case .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		return .Q8_K, .None
-	case .Q8_K, .I32, .U32:
+	case .I32, .U32:
 		return .None, .Unsupported_Dtype
 	}
 	return .None, .None
+}
+
+weight_dtype_supported :: proc(dtype: tensor.DType) -> bool {
+	_, err := activation_kind(dtype)
+	return err == .None
 }
 
 @(private)
@@ -113,6 +118,20 @@ row_dot :: proc(
 	case .Q8_0:
 		blocks := slice.reinterpret([]quant.Block_Q8_0, data)
 		return dot_q8_0_q8_0(blocks, q8_0)
+	case .Q4_0:
+		return dot_decoded_q8(data, q8_0, quant.dequantize_q4_0)
+	case .Q4_1:
+		return dot_decoded_q8(data, q8_0, quant.dequantize_q4_1)
+	case .Q5_0:
+		return dot_decoded_q8(data, q8_0, quant.dequantize_q5_0)
+	case .Q5_1:
+		return dot_decoded_q8(data, q8_0, quant.dequantize_q5_1)
+	case .Q8_1:
+		return dot_decoded_q8(data, q8_0, quant.dequantize_q8_1)
+	case .Q2_K:
+		return dot_decoded_q8(data, q8_k, quant.dequantize_q2_k)
+	case .Q3_K:
+		return dot_decoded_q8(data, q8_k, quant.dequantize_q3_k)
 	case .Q4_K:
 		blocks := slice.reinterpret([]quant.Block_Q4_K, data)
 		return dot_q4_k_q8_k(blocks, q8_k)
@@ -170,7 +189,17 @@ row_dot :: proc(
 			return dot_iq1_m_q8_k_avx2(blocks, q8_k)
 		}
 		return dot_iq1_m_q8_k(blocks, q8_k)
-	case .Q8_K, .I32, .U32:
+	case .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+		values: [quant.QK_K]f32
+		sum := f32(0)
+		for start := 0; start < weight.cols; start += len(values) {
+			count := min(len(values), weight.cols-start)
+			embed_row(data, weight.dtype, 0, count, values[:count])
+			sum += quant.vec_dot_f32(values[:count], act[start:][:count])
+			data = data[tensor.dtype_byte_size(weight.dtype, count):]
+		}
+		return sum
+	case .I32, .U32:
 		panic("cpu: unsupported weight dtype")
 	}
 	return 0
@@ -263,7 +292,14 @@ dot_row_group :: proc(
 					dot_iq1_m_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_M), len(q8_k[0]), k_ptrs, dst)
 				}
 			}
-		case .Q8_K, .I32, .U32:
+		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1, .Q2_K, .Q3_K,
+		     .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+			for lane in 0..<TL {
+				for row in 0..<MAT_ROWS_PER_TILE {
+					out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])
+				}
+			}
+		case .I32, .U32:
 			panic("cpu: unsupported weight dtype")
 		}
 	} else {
@@ -750,6 +786,14 @@ mat_vec_pair_prepared :: proc(
 	}
 }
 
+@(private)
+decode_blocks :: proc(data: []u8, dst: []f32, decode: proc(block: $Block) -> [$Width]f32) {
+	for block, index in slice.reinterpret([]Block, data) {
+		values := decode(block)
+		copy(dst[index*Width:], values[:])
+	}
+}
+
 // Dequantizes one row of a weight matrix into `dst[:cols]`, the embedding-table
 // lookup used for token ids. Handles every weight dtype the matmul kernels
 // accept. Allocates nothing.
@@ -807,6 +851,48 @@ embed_row :: proc(
 			values := quant.dequantize_q6_k(block)
 			copy(dst[i*quant.QK_K:], values[:])
 		}
+	case .Q4_0:
+		blocks := slice.reinterpret([]quant.Block_Q4_0, data)
+		for block, i in blocks {
+			values := quant.dequantize_q4_0(block)
+			copy(dst[i*quant.QK8_0:], values[:])
+		}
+	case .Q4_1:
+		blocks := slice.reinterpret([]quant.Block_Q4_1, data)
+		for block, i in blocks {
+			values := quant.dequantize_q4_1(block)
+			copy(dst[i*quant.QK8_0:], values[:])
+		}
+	case .Q5_0:
+		blocks := slice.reinterpret([]quant.Block_Q5_0, data)
+		for block, i in blocks {
+			values := quant.dequantize_q5_0(block)
+			copy(dst[i*quant.QK8_0:], values[:])
+		}
+	case .Q5_1:
+		blocks := slice.reinterpret([]quant.Block_Q5_1, data)
+		for block, i in blocks {
+			values := quant.dequantize_q5_1(block)
+			copy(dst[i*quant.QK8_0:], values[:])
+		}
+	case .Q8_1:
+		blocks := slice.reinterpret([]quant.Block_Q8_1, data)
+		for block, i in blocks {
+			values := quant.dequantize_q8_1(block)
+			copy(dst[i*quant.QK8_0:], values[:])
+		}
+	case .Q2_K:
+		blocks := slice.reinterpret([]quant.Block_Q2_K, data)
+		for block, i in blocks {
+			values := quant.dequantize_q2_k(block)
+			copy(dst[i*quant.QK_K:], values[:])
+		}
+	case .Q3_K:
+		blocks := slice.reinterpret([]quant.Block_Q3_K, data)
+		for block, i in blocks {
+			values := quant.dequantize_q3_k(block)
+			copy(dst[i*quant.QK_K:], values[:])
+		}
 	case .IQ4_XS:
 		blocks := slice.reinterpret([]quant.Block_IQ4_XS, data)
 		for block, i in blocks {
@@ -861,7 +947,25 @@ embed_row :: proc(
 			values := quant.dequantize_iq1_m(block)
 			copy(dst[i*quant.QK_K:], values[:])
 		}
-	case .Q8_K, .I32, .U32:
+	case .F8_E4M3:
+		for bits, index in data {
+			dst[index] = quant.f8_e4m3_to_f32(bits)
+		}
+	case .Q8_K:
+		quant.dequantize_row_q8_k(slice.reinterpret([]quant.Block_Q8_K, data), dst[:cols])
+	case .Q1_0:
+		decode_blocks(data, dst, quant.dequantize_q1_0)
+	case .Q2_0:
+		decode_blocks(data, dst, quant.dequantize_q2_0)
+	case .TQ1_0:
+		decode_blocks(data, dst, quant.dequantize_tq1_0)
+	case .TQ2_0:
+		decode_blocks(data, dst, quant.dequantize_tq2_0)
+	case .MXFP4:
+		decode_blocks(data, dst, quant.dequantize_mxfp4)
+	case .NVFP4:
+		decode_blocks(data, dst, quant.dequantize_nvfp4)
+	case .I32, .U32:
 		panic("cpu: unsupported embedding dtype")
 	}
 }

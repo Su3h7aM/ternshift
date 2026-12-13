@@ -1,7 +1,20 @@
 package main
 
 import "core:testing"
+import gguf "./gguf"
 import model "./model"
+
+@(test)
+backend_request_mixed_lfm3 :: proc(t: ^testing.T) {
+	info: gguf.Tensor
+	weights := model.LFM3_Weights {
+		token_embd = {info = &info, dtype = .Q8_0},
+		output = {info = &info, dtype = .F8_E4M3},
+	}
+	testing.expect_value(t, model.lfm3_backend_select(&weights, backend_request(.Auto)).backend, model.Backend.Vulkan)
+	testing.expect_value(t, model.lfm3_backend_select(&weights, backend_request(.Vk)).backend, model.Backend.Vulkan)
+	testing.expect_value(t, model.lfm3_backend_select(&weights, backend_request(.Cpu)).backend, model.Backend.Cpu)
+}
 
 @(test)
 qwen4_prefetch_router_flag :: proc(t: ^testing.T) {
@@ -98,4 +111,14 @@ qwen4_vk_prefill_chunk_follows_executor_profile :: proc(t: ^testing.T) {
 	session.exec_profile = .Performance
 	engine.exec.ctx.low_priority = false
 	testing.expect_value(t, session_prefill_chunk(&session), model.QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
+}
+
+// The CLI device choice and the model's backend request must stay in step, so a
+// `--device vk` run never falls back and `--device cpu` never touches Vulkan.
+@(test)
+backend_request_follows_device :: proc(t: ^testing.T) {
+	testing.expect_value(t, backend_request(.Auto), model.Backend_Request.Auto)
+	testing.expect_value(t, backend_request(.Vk), model.Backend_Request.Vulkan)
+	testing.expect_value(t, backend_request(.Cpu), model.Backend_Request.Cpu)
+	testing.expect_value(t, device_option_name(.Vk), "--device vk")
 }

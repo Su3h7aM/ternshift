@@ -28,7 +28,7 @@ import "../tensor"
 make_bench_weight :: proc(dtype: tensor.DType, rows, cols: int) -> Mat_Weight {
 	row_bytes := tensor.dtype_byte_size(dtype, cols)
 	data := make([]u8, rows*row_bytes)
-	switch dtype {
+	#partial switch dtype {
 	case .Q4_K:
 		for &block, i in slice.reinterpret([]quant.Block_Q4_K, data) {
 			block.d = quant.f32_to_f16(0.05)

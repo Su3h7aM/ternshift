@@ -13,6 +13,32 @@ Block_Q8_0 :: struct #packed {
 	qs: [QK8_0]i8,
 }
 
+Block_Q4_0 :: struct #packed { d: u16, qs: [QK8_0 / 2]u8 }
+Block_Q4_1 :: struct #packed { d, m: u16, qs: [QK8_0 / 2]u8 }
+Block_Q5_0 :: struct #packed { d: u16, qh: u32, qs: [QK8_0 / 2]u8 }
+Block_Q5_1 :: struct #packed { d, m: u16, qh: u32, qs: [QK8_0 / 2]u8 }
+Block_Q8_1 :: struct #packed { d, sum: u16, qs: [QK8_0]i8 }
+Block_Q1_0 :: struct #packed { d: u16, qs: [16]u8 }
+Block_Q2_0 :: struct #packed { d: u16, qs: [16]u8 }
+Block_TQ1_0 :: struct #packed { qs: [48]u8, qh: [4]u8, d: u16 }
+Block_TQ2_0 :: struct #packed { qs: [64]u8, d: u16 }
+Block_MXFP4 :: struct #packed { exponent: u8, qs: [16]u8 }
+Block_NVFP4 :: struct #packed { scales: [4]u8, qs: [32]u8 }
+
+Block_Q2_K :: struct #packed {
+	scales: [QK_K / 16]u8,
+	qs: [QK_K / 4]u8,
+	d: u16,
+	dmin: u16,
+}
+
+Block_Q3_K :: struct #packed {
+	hmask: [QK_K / 8]u8,
+	qs: [QK_K / 4]u8,
+	scales: [K_SCALE_SIZE]u8,
+	d: u16,
+}
+
 Block_Q4_K :: struct #packed {
 	d:      u16,
 	dmin:   u16,
@@ -97,6 +123,14 @@ Block_IQ1_M :: struct #packed {
 }
 
 #assert(size_of(Block_Q8_0) == 34)
+#assert(size_of(Block_Q4_0) == 18)
+#assert(size_of(Block_Q4_1) == 20)
+#assert(size_of(Block_Q4_1) == 20)
+#assert(size_of(Block_Q5_0) == 22)
+#assert(size_of(Block_Q5_1) == 24)
+#assert(size_of(Block_Q8_1) == 36)
+#assert(size_of(Block_Q2_K) == 84)
+#assert(size_of(Block_Q3_K) == 110)
 #assert(offset_of(Block_Q8_0, d) == 0)
 #assert(offset_of(Block_Q8_0, qs) == 2)
 

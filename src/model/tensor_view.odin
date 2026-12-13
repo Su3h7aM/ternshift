@@ -58,6 +58,20 @@ dtype_from_ggml :: proc(kind: gguf.GGML_Type) -> (tensor.DType, bool) {
 		return .BF16, true
 	case .Q8_0:
 		return .Q8_0, true
+	case .Q4_0:
+		return .Q4_0, true
+	case .Q4_1:
+		return .Q4_1, true
+	case .Q5_0:
+		return .Q5_0, true
+	case .Q5_1:
+		return .Q5_1, true
+	case .Q8_1:
+		return .Q8_1, true
+	case .Q2_K:
+		return .Q2_K, true
+	case .Q3_K:
+		return .Q3_K, true
 	case .Q4_K:
 		return .Q4_K, true
 	case .Q5_K:
@@ -86,6 +100,20 @@ dtype_from_ggml :: proc(kind: gguf.GGML_Type) -> (tensor.DType, bool) {
 		return .IQ1_M, true
 	case .I32:
 		return .I32, true
+	case .TQ1_0:
+		return .TQ1_0, true
+	case .TQ2_0:
+		return .TQ2_0, true
+	case .MXFP4:
+		return .MXFP4, true
+	case .NVFP4:
+		return .NVFP4, true
+	case .Q1_0:
+		return .Q1_0, true
+	case .Q2_0:
+		return .Q2_0, true
+	case .F8_E4M3:
+		return .F8_E4M3, true
 	case:
 		return .F32, false
 	}

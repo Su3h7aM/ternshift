@@ -50,7 +50,7 @@ qwen4_mtp_view :: proc(gf: ^gguf.File, name: string, rows, cols: int) -> (view: 
 	if view.rows != rows || view.cols != cols {
 		return {}, .Invalid_Tensor_Shape
 	}
-	if dtype_err := qwen4_expect_dtype(view, QWEN4_EMBED_DTYPES[:]); dtype_err != .None {
+	if dtype_err := qwen4_expect_dtype(view, QWEN4_PROJECTION_DTYPES[:]); dtype_err != .None {
 		return {}, dtype_err
 	}
 	return view, .None

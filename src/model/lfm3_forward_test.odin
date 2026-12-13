@@ -170,7 +170,7 @@ forward_test_vmhwm_mib :: proc() -> f64 {
 fill_test_weight :: proc(data: []u8, dtype: tensor.DType, seed: u32) {
 	kind := u32(dtype)
 	seed32 := seed + kind*101
-	switch dtype {
+	#partial switch dtype {
 	case .Q4_K:
 		for &block, i in slice.reinterpret([]quant.Block_Q4_K, data) {
 			block.d = quant.f32_to_f16(0.005)

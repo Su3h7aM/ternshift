@@ -1,5 +1,4 @@
 compile_lib matvec_core
-compile_kernel gemv
 compile_kernel gemv_split
 
 link_gemv() {
@@ -8,28 +7,24 @@ link_gemv() {
   if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown)$ ]]; then
     entry=aligned_k
   fi
-  SPV_ENTRY_NAME="$entry" link_spv_variants "$name" --entry="$entry" --feature="GemvSpec.Format=$format" \
+  SPV_ENTRY_NAME="$entry" link_spv_variants "$name" --entry="$entry" \
     --feature="GemvSpec.Op=$op" --feature="GemvSpec.Columns=$columns" \
     --feature="GemvSpec.Geometry=$geometry" \
-    "$SBC_DIR/gemv.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
+    "$SBC_DIR/gemv_${format,,}.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 }
 
-for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+for format in "${QUANT_FORMATS[@]}"; do
+  compile_quant_kernel gemv "$format"
   name="gemv_${format,,}"
-  [[ "$format" != F32 ]] || name=qwen4_gemv_f32
   link_gemv "$name" "$format" Dense
+  link_gemv "gemv_expert_${format,,}_gate_up" "$format" ExpertGateUp
+  link_gemv "gemv_expert_${format,,}_down" "$format" ExpertDown
+  [[ "$format" != F32 ]] || link_gemv qwen4_gemv_f32 "$format" Dense
 done
 
 for format in Q4_K Q5_K Q6_K; do
   link_spv_variants "gemv_split_${format,,}" --feature="SplitGemvSpec.Format=$format" \
     "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-done
-
-for format in Q4_K IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
-  link_gemv "gemv_expert_${format,,}_gate_up" "$format" ExpertGateUp
-done
-for format in Q4_K Q5_K IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
-  link_gemv "gemv_expert_${format,,}_down" "$format" ExpertDown
 done
 
 link_gemv gemv_indexed_q6_k Q6_K Indexed

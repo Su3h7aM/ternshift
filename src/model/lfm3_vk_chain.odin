@@ -10,14 +10,14 @@ package model
 //
 // The chain is closed on the device: step s's `argmax_partial` leaves its
 // per-workgroup candidates in `argmax_partials`, and step s + 1's indirect
-// embed (`gather_q6_k_indirect`) finishes that reduction on the GPU,
+// embed (indirect gather) finishes that reduction on the GPU,
 // publishes the winner into a host-visible token sink and looks up its
 // embedding row. The host only finishes the argmax of each chunk's last step
 // (a 1 KiB scan that also produces the next chunk's input token) and copies
 // the sink after the single fence wait.
 //
 // Bit-exactness: the indirect embed dequantizes with the exact lane math of
-// `gather_q6_k`, both argmax finishes compare the same ordered-bit
+// the direct gather, both argmax finishes compare the same ordered-bit
 // keys with the same lowest-index tie-break, and every layer dispatch between
 // the two paths issues the same pipelines, descriptor sets and push constants
 // at the same positions. The chain therefore reproduces the step-by-step
@@ -84,8 +84,9 @@ Lfm3_Vk_Chain_Params :: struct #packed {
 // borrows the executor's context and descriptor pool; destroy it before (or
 // with) the executor.
 LFM3_Vk_Chain :: struct {
-	// The indirect embed pipeline: argmax finish + Q6_K lookup in one dispatch.
+	// The indirect embed pipeline: argmax finish + embedding lookup in one dispatch.
 	embed_indirect:    vk.Compute_Pipeline,
+	embed_name:        [64]u8,
 	// Binds the embedding table, the argmax partial buffer, the token sink
 	// and row 0 of the hidden-state arena, in that binding order.
 	ds_embed_indirect: vulkan.DescriptorSet,
@@ -124,21 +125,8 @@ lfm3_vk_chain_init :: proc(
 		lfm3_vk_chain_destroy(ex, chain)
 	}
 
-	shader, shader_err := vk.load_shader("gather_q6_k_indirect.spv", ex.allocator)
-	if shader_err != .None {
-		return .Shader_Missing
-	}
-	defer vk.destroy_shader(&shader, ex.allocator)
-	pipeline, pipeline_err := vk.create_compute_pipeline(
-		&ex.ctx,
-		shader.words,
-		4,
-		size_of(Lfm3_Vk_Chain_Params),
-	)
-	if pipeline_err != .None {
-		return .Pipeline_Failed
-	}
-	chain.embed_indirect = pipeline
+	name := lfm3_vk_shader_name(chain.embed_name[:], "gather", ex.token_embd.dtype, "_indirect")
+	lfm3_vk_load_pipeline(ex, name, 4, size_of(Lfm3_Vk_Chain_Params), &chain.embed_indirect) or_return
 
 	// Host-visible so the post-fence read-back is a plain memcpy.
 	buffer, buffer_err := vk.create_buffer(
@@ -239,7 +227,7 @@ lfm3_vk_chain_copy_conv :: proc(
 // ---------------------------------------------------------------------------
 
 // lfm3_vk_chain_record_step records one greedy decode step at absolute
-// position `pos` into `command`: embedding, every layer, final norm, tied LM
+// position `pos` into `command`: embedding, every layer, final norm, LM
 // head and argmax.
 //
 // `indirect` selects the embedding source. Step 0 of a chunk (and of the whole
@@ -274,8 +262,8 @@ lfm3_vk_chain_record_step :: proc(
 		vk.cmd_bind_pipeline(command, &chain.embed_indirect)
 		lfm3_vk_bind_set(command, chain.ds_embed_indirect)
 		vk.cmd_push_constants(command, &chain.embed_indirect, &params, size_of(params))
-		// One workgroup per (token, 256-element embedding block), token 0.
-		vk.cmd_dispatch(command, u32(cfg.embedding_length / 256))
+		values := lfm3_vk_embed_values_per_block(ex.token_embd.dtype)
+		vk.cmd_dispatch(command, u32(cfg.embedding_length / values))
 	} else {
 		lfm3_vk_dispatch_embed(ex, command, 1)
 	}

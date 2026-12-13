@@ -19,6 +19,13 @@ test_block_layouts :: proc(t: ^testing.T) {
 	testing.expect_value(t, offset_of(Block_Q8_0, qs), 2)
 	testing.expect_value(t, size_of(Block_Q4_K), 144)
 	testing.expect_value(t, offset_of(Block_Q4_K, qs), 16)
+	testing.expect_value(t, size_of(Block_Q4_0), 18)
+	testing.expect_value(t, size_of(Block_Q4_1), 20)
+	testing.expect_value(t, size_of(Block_Q5_0), 22)
+	testing.expect_value(t, size_of(Block_Q5_1), 24)
+	testing.expect_value(t, size_of(Block_Q8_1), 36)
+	testing.expect_value(t, size_of(Block_Q2_K), 84)
+	testing.expect_value(t, size_of(Block_Q3_K), 110)
 	testing.expect_value(t, size_of(Block_Q5_K), 176)
 	testing.expect_value(t, offset_of(Block_Q5_K, qs), 48)
 	testing.expect_value(t, size_of(Block_Q6_K), 210)
@@ -29,6 +36,46 @@ test_block_layouts :: proc(t: ^testing.T) {
 	testing.expect_value(t, offset_of(Block_IQ4_NL, qs), 2)
 	testing.expect_value(t, size_of(Block_IQ4_XS), 136)
 	testing.expect_value(t, offset_of(Block_IQ4_XS, qs), 8)
+}
+
+@(test)
+test_low_bit_k_planes :: proc(t: ^testing.T) {
+	q2 := Block_Q2_K{d = f32_to_f16(0.5), dmin = f32_to_f16(2)}
+	q2.scales[0], q2.scales[2], q2.scales[15] = 0x12, 0x04, 0x23
+	q2.qs[0], q2.qs[63] = 0x09, 0xc0
+	values2 := dequantize_q2_k(q2)
+	testing.expect_value(t, values2[0], -1)
+	testing.expect_value(t, values2[32], 4)
+	testing.expect_value(t, values2[255], 0.5)
+
+	q3 := Block_Q3_K{d = f32_to_f16(0.5)}
+	q3.scales[0], q3.scales[8] = 14, 1
+	q3.scales[7], q3.scales[11] = 0x30, 0x80
+	q3.qs[0], q3.qs[62], q3.qs[63] = 1, 0x80, 0x80
+	q3.hmask[31] = 0x80
+	values3 := dequantize_q3_k(q3)
+	testing.expect_value(t, values3[0], 3)
+	testing.expect_value(t, values3[254], -3)
+	testing.expect_value(t, values3[255], 3)
+}
+
+@(test)
+test_legacy_dequantization :: proc(t: ^testing.T) {
+	q4 := Block_Q4_0{d = f32_to_f16(0.5)}
+	q4.qs[0] = 0x10
+	v4 := dequantize_q4_0(q4)
+	testing.expect_value(t, v4[0], -4.0)
+	testing.expect_value(t, v4[16], -3.5)
+
+	q5 := Block_Q5_1{d = f32_to_f16(0.5), m = f32_to_f16(1.0), qh = 1}
+	q5.qs[0] = 0x01
+	v5 := dequantize_q5_1(q5)
+	testing.expect_value(t, v5[0], 9.5)
+	testing.expect_value(t, v5[16], 1.0)
+
+	q8 := Block_Q8_1{d = f32_to_f16(0.25), sum = f32_to_f16(1.0)}
+	q8.qs[0] = 4
+	testing.expect_value(t, dequantize_q8_1(q8)[0], 1.0)
 }
 
 @(test)

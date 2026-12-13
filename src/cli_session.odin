@@ -328,7 +328,20 @@ open_session :: proc(
 		positions := clamp_positions(max_seq, session.weights.cfg.context_length)
 		session.ctx = positions
 
-		if device == .Cpu {
+		// Check the stored weights against both backends before committing any GPU
+		// memory, so a quantization without a Vulkan kernel is named and runs on
+		// the CPU unchanged instead of failing deep inside the upload.
+		decision := model.lfm3_backend_select(&session.weights, backend_request(device))
+		note := model.backend_decision_string(decision, backend_request(device))
+		if decision.backend == .None {
+			hint := "; --device auto or --device cpu runs it on the CPU" if device == .Vk && decision.cpu.count == 0 else ""
+			fmt.eprintfln("ternshift: %s: %s%s", device_option_name(device), note, hint)
+			return session, false
+		}
+		if decision.fallback {
+			fmt.eprintfln("ternshift: Vulkan skipped: %s", note)
+		}
+		if decision.backend == .Cpu {
 			if !open_cpu_engine(session, positions, resources.threads) {
 				return session, false
 			}
@@ -353,10 +366,6 @@ open_session :: proc(
 		session.ctx = positions
 		mtp_reserve: u64
 		if qwen4_mtp {
-			if weights.output.dtype != .Q6_K {
-				fmt.eprintfln("ternshift: --mtp requires a Q6_K output head shared with the Vulkan trunk")
-				return session, false
-			}
 			mtp_weights, mtp_err := model.qwen4_mtp_weights_load(file, session.qwen4.cfg)
 			if mtp_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot map the drafter: %s", model.qwen4_error_string(mtp_err))
@@ -408,6 +417,34 @@ open_session :: proc(
 	}
 	session.tokenizer = loaded
 	return session, true
+}
+
+// backend_request maps the CLI device choice onto the backend selection request.
+@(private)
+backend_request :: proc(device: Device) -> model.Backend_Request {
+	switch device {
+	case .Auto:
+		return .Auto
+	case .Vk:
+		return .Vulkan
+	case .Cpu:
+		return .Cpu
+	}
+	return .Auto
+}
+
+// device_option_name is the `--device` spelling of `device`, for diagnostics.
+@(private)
+device_option_name :: proc(device: Device) -> string {
+	switch device {
+	case .Auto:
+		return "--device auto"
+	case .Vk:
+		return "--device vk"
+	case .Cpu:
+		return "--device cpu"
+	}
+	return "--device"
 }
 
 // clamp_positions turns `max_seq` into a decode budget inside the model context.
@@ -635,6 +672,13 @@ open_qwen4_vk_engine :: proc(
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
 	if exec_err != .None {
 		failure = model.qwen4_vk_hybrid_error_string(exec_err)
+		if exec_err == .Unsupported_Weights {
+			// Name the expert dtype when that is the cause; geometry limits keep
+			// the generic message.
+			if check := model.qwen4_vk_expert_check(&session.qwen4); check.count > 0 {
+				failure = fmt.tprintf("%s: %s", failure, model.backend_vulkan_blocked_string(check))
+			}
+		}
 		if exec_err == .Context_Exceeds_VRAM {
 			failure = fmt.tprintf("%s (requested context: %d tokens)", failure, budget)
 		}

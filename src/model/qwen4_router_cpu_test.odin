@@ -7,6 +7,7 @@ import "core:slice"
 import "core:testing"
 import "core:time"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 
 @(test)
@@ -29,11 +30,53 @@ test_qwen4_router_non_finite :: proc(t: ^testing.T) {
 		testing.expect(t, non_finite)
 	}
 	mtp := Qwen4_Mtp_Vk_State{
-		router_mode = .F32_Host, router_gate = gate[:],
+		router_mode = .F32_Host,
+		block = {ffn_gate_inp = {rows = 2, cols = 1, dtype = .F32, data = mem.slice_to_bytes(gate[:2])}},
 		dims = {width = 1, experts = 2, top_k_experts = 1},
 		bufs = {mixed_ffn = {mapped = &input[1]}},
 	}
 	testing.expect_value(t, qwen4_mtp_vk_host_experts(&mtp, nil), Qwen4_Mtp_Vk_Error.Non_Finite_Logits)
+}
+
+@(test)
+test_qwen4_router_layer_dispatch :: proc(t: ^testing.T) {
+	blocks: [2]Qwen4_Block_Weights
+	blocks[0].ffn_gate_inp.dtype = .F32
+	blocks[1].ffn_gate_inp.dtype = .IQ3_XXS
+	weights := Qwen4_Weights{blocks = blocks[:], cfg = {embedding_length = 2048}}
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights, router_mode = .F32_GPU}
+	batch: Qwen4_Vk_Hybrid_Batch
+	testing.expect_value(t, qwen4_vk_hybrid_router_kernel(&executor, 0), tensor.DType.F32)
+	testing.expect_value(t, qwen4_vk_hybrid_router_kernel(&executor, 1), tensor.DType.IQ3_XXS)
+	testing.expect(t, qwen4_vk_hybrid_batch_router_on_gpu(&executor, &batch, 1))
+	batch.gemv_m_pipes[.F32].pipeline = 1
+	testing.expect(t, !qwen4_vk_hybrid_batch_router_on_gpu(&executor, &batch, 2))
+	blocks[1].ffn_gate_inp.dtype = .Q8_0
+	batch.gemv_m_pipes[.Q8_0].pipeline = 1
+	testing.expect(t, qwen4_vk_hybrid_batch_router_on_gpu(&executor, &batch, 2))
+}
+
+@(test)
+test_qwen4_stored_router :: proc(t: ^testing.T) {
+	blocks: [18]quant.Block_Q8_0
+	blocks[8].d = 0x3c00
+	blocks[8].qs[1] = 1
+	blocks[17].d = 0x3c00
+	blocks[17].qs[1] = -1
+	gate := Tensor_View{rows = 2, cols = 288, dtype = .Q8_0, data = mem.slice_to_bytes(blocks[:])}
+	input: [576]f32
+	input[256], input[257] = 100, -0.125
+	input[544], input[545] = 100, 0.125
+	logits: [4]f32
+	qwen4_router_project_stored(logits[:], gate, input[:], 2)
+	testing.expect_value(t, logits, [4]f32{-0.125, 0.125, 0.125, -0.125})
+	ids: [2]i32
+	weights: [2]f32
+	non_finite: bool
+	testing.expect(t, qwen4_router_route_stored(gate, input[:], 2, 1, ids[:], weights[:], logits[:], nil, &non_finite))
+	testing.expect_value(t, ids, [2]i32{1, 0})
+	gate.data = gate.data[:len(gate.data)-1]
+	testing.expect(t, !qwen4_router_route_stored(gate, input[:], 2, 1, ids[:], weights[:], logits[:], nil, &non_finite))
 }
 
 @(test)

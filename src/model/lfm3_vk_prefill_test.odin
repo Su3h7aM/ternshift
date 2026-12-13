@@ -69,6 +69,18 @@ test_lfm3_vk_reset_reseeds_prefill :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lfm3_vk_prefill_gather_limit :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	ex.cfg.embedding_length = 2048
+	ex.cfg.feed_forward_length = 7680
+	ex.ctx.caps.max_compute_workgroup_count[0] = 16_384
+	ex.token_embd.dtype = .Q6_K
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 512)
+	ex.token_embd.dtype = .Q8_0
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 256)
+}
+
+@(test)
 test_lfm3_vk_wide_prefill_plan :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	ex.cfg.embedding_length = 2048

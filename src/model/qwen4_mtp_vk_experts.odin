@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import cpu "../cpu"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -32,8 +33,8 @@ Qwen4_Mtp_Gpu_State :: struct {
 	heat_path:   string,
 	input_pipe:  vk.Compute_Pipeline,
 	route_pipe:  vk.Compute_Pipeline,
-	project_q4:  vk.Compute_Pipeline,
-	project_q5:  vk.Compute_Pipeline,
+	project:     [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	shared_gate: vk.Buffer,
 	project_dtypes: [3]tensor.DType,
 	finish_pipe: vk.Compute_Pipeline,
 	raw_input:   vk.Buffer,
@@ -90,7 +91,7 @@ qwen4_mtp_gpu_bank_layout :: proc(dims: Qwen4_Mtp_Vk_Dims, dtypes: [3]tensor.DTy
 	matrix_bytes: [3]u64
 	stride: u64
 	for dtype, index in dtypes {
-		if dtype != .Q4_K && dtype != .Q5_K {
+		if !qwen4_matrix_dtype(dtype) {
 			return {}
 		}
 		cols, rows := dims.width, dims.ff
@@ -185,11 +186,12 @@ qwen4_mtp_gpu_save_heat :: proc(state: ^Qwen4_Mtp_Vk_State) {
 }
 
 @(private)
-qwen4_mtp_gpu_rank :: proc(router: []f32, width: int, scores: []f32, heat: []f32) {
+qwen4_mtp_gpu_rank :: proc(router: Tensor_View, row: []f32, scores: []f32, heat: []f32) {
 	peak: f64
 	norms: [QWEN4_MTP_VK_MAX_EXPERTS]f64
 	for expert in 0 ..< len(scores) {
-		for value in router[expert*width:][:width] {
+		cpu.embed_row(router.data, router.dtype, expert, router.cols, row)
+		for value in row {
 			norms[expert] += f64(value)*f64(value)
 		}
 		peak = max(peak, norms[expert])
@@ -209,7 +211,8 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 	bank := gpu.bank
 	qwen4_mtp_gpu_begin_heat(state, weights)
 	scores: [QWEN4_MTP_VK_MAX_EXPERTS]f32
-	qwen4_mtp_gpu_rank(router, dims.width, scores[:dims.experts], gpu.heat.scores)
+	row := mtp_host_f32(state.bufs.staging, dims.width)
+	qwen4_mtp_gpu_rank(state.block.ffn_gate_inp, row, scores[:dims.experts], gpu.heat.scores)
 	top, rank_err := residency_profile_top_experts(scores[:dims.experts], 1, dims.experts, bank.count, state.allocator)
 	if rank_err != .None {
 		return .Out_Of_Memory
@@ -255,6 +258,11 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 	mtp_upload(state, &gpu.resident, mem.slice_to_bytes(slots[:dims.experts]))
 	mtp_upload(state, &gpu.hidden_norm, block.nextn_hnorm.data)
 	mtp_upload(state, &gpu.embed_norm, block.nextn_enorm.data)
+	if block.ffn_gate_inp.dtype != .F32 {
+		mtp_upload(state, &state.bufs.router, block.ffn_gate_inp.data)
+		mtp_upload(state, &gpu.shared_gate, block.ffn_gate_inp_shexp.data)
+		return state.err
+	}
 	router_and_gate, alloc_err := make([]f32, (dims.experts+1)*dims.width, state.allocator)
 	if alloc_err != nil {
 		return .Out_Of_Memory
@@ -323,25 +331,37 @@ qwen4_mtp_gpu_record_input :: proc(
 }
 
 @(private)
+qwen4_mtp_gpu_project_plan :: proc(
+	kernel: tensor.DType, rows, cols, projection, active: int, limits: [3]u32,
+) -> (Qwen4_Vk_Hybrid_Batched_Down_Params, vk.Gemv_Dispatch_Plan, bool) {
+	params, geometry, ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0)
+	if !ok {
+		return {}, {}, false
+	}
+	if kernel == .F32 {
+		params.lanes_per_row_log2 = 6
+		geometry.rows_per_workgroup = 4
+	}
+	plan, plan_err := vk.gemv_plan_make(u32(rows), geometry.rows_per_workgroup, u32(active), limits)
+	project := Qwen4_Vk_Hybrid_Batched_Down_Params{
+		n = u32(rows), k = u32(cols), table_base = u32(projection*active),
+		act_stride = u32(cols if projection == 2 else 0), out_stride = u32(rows),
+		lanes_per_row_log2 = params.lanes_per_row_log2,
+	}
+	return project, plan, plan_err == .None
+}
+
+@(private)
 qwen4_mtp_gpu_project :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, input, output: vk.Buffer, rows, cols, projection: int) {
 	gpu := &state.gpu
-	params, rows_per_group, ok := mtp_gemv_plan(256, rows, cols, 0)
+	kernel := gpu.project_dtypes[projection]
+	project, plan, ok := qwen4_mtp_gpu_project_plan(kernel, rows, cols, projection, gpu.active, state.ctx.caps.max_compute_workgroup_count)
 	if !ok {
 		state.err = .Unsupported_Weights
 		return
 	}
-	plan, plan_err := vk.gemv_plan_make(u32(rows), rows_per_group, u32(gpu.active), state.ctx.caps.max_compute_workgroup_count)
-	if plan_err != .None {
-		state.err = .Unsupported_Weights
-		return
-	}
-	project := Qwen4_Vk_Hybrid_Batched_Down_Params{
-		n = u32(rows), k = u32(cols), table_base = u32(projection*gpu.active),
-		act_stride = u32(cols if projection == 2 else 0), out_stride = u32(rows),
-		lanes_per_row_log2 = params.lanes_per_row_log2,
-	}
 	binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(gpu.experts), mtp_whole(input), mtp_whole(output), mtp_whole(gpu.entries)}
-	pipe := &gpu.project_q4 if gpu.project_dtypes[projection] == .Q4_K else &gpu.project_q5
+	pipe := &gpu.project[int(kernel)]
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &project, size_of(project)) {
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
@@ -352,7 +372,12 @@ qwen4_mtp_gpu_record_route :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command)
 	gpu := &state.gpu
 	b := &state.bufs
 	dims := state.dims
-	mtp_gemv(state, cmd, .F32, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts+1, dims.width, 0)
+	kernel := state.block.ffn_gate_inp.dtype
+	rows := dims.experts + int(kernel == .F32)
+	mtp_gemv(state, cmd, kernel, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), rows, dims.width, 0)
+	if kernel != .F32 {
+		mtp_gemv(state, cmd, .F32, mtp_whole(gpu.shared_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), 1, dims.width, dims.experts)
+	}
 	mtp_barrier(cmd)
 	params := Qwen4_Mtp_Gpu_Route_Params{
 		experts = u32(dims.experts), active = u32(gpu.active),

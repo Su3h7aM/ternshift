@@ -321,21 +321,31 @@ test_qwen4_ple_batch_zero_alloc_and_bounds :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_qwen4_ple_batch_q8_0_table :: proc(t: ^testing.T) {
+test_qwen4_ple_batch_matrix_tables :: proc(t: ^testing.T) {
+	for kind in gguf.GGML_Type {
+		dtype, supported := dtype_from_ggml(kind)
+		if supported && dtype != .I32 && dtype != .U32 {
+			ple_batch_check_matrix_table(t, kind, dtype)
+		}
+	}
+}
+
+@(private)
+ple_batch_check_matrix_table :: proc(t: ^testing.T, kind: gguf.GGML_Type, dtype: tensor.DType) {
 	dir, dir_err := os.temp_directory(context.allocator)
 	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
 		return
 	}
 	defer delete(dir, context.allocator)
-	path, join_err := filepath.join([]string{dir, "ternshift_ple_batch_q8_0.gguf"}, context.allocator)
+	path, join_err := filepath.join([]string{dir, "ternshift_ple_batch_matrix.gguf"}, context.allocator)
 	if !testing.expectf(t, join_err == nil, "join temp path: %v", join_err) {
 		return
 	}
 	defer delete(path, context.allocator)
 
 	rows :: 32
-	cols :: 128
-	row_bytes :: 136 // 128 / 32 * 34
+	cols :: 256
+	row_bytes := tensor.dtype_byte_size(dtype, cols)
 	image: [dynamic]u8
 	defer delete(image)
 	for symbol in gguf.GGUF_MAGIC {
@@ -348,37 +358,33 @@ test_qwen4_ple_batch_q8_0_table :: proc(t: ^testing.T) {
 	ple_batch_put_u32(&image, 2)
 	ple_batch_put_u64(&image, cols)
 	ple_batch_put_u64(&image, rows)
-	ple_batch_put_u32(&image, u32(gguf.GGML_Type.Q8_0))
+	ple_batch_put_u32(&image, u32(kind))
 	ple_batch_put_u64(&image, 0)
 	for len(image) % int(gguf.DEFAULT_ALIGNMENT) != 0 {
 		append(&image, 0)
 	}
 	for row in 0 ..< rows {
-		for block in 0 ..< cols / 32 {
-			append(&image, 0x00, 0x38) // f16(0.5)
-			for idx in 0 ..< 32 {
-				val := i8(((row * 11 + block * 17 + idx * 5) % 121) - 60)
-				append(&image, u8(val))
-			}
+		for idx in 0 ..< row_bytes {
+			append(&image, u8((row * 11 + idx * 5) % 64))
 		}
 	}
-	if !testing.expectf(t, os.write_entire_file(path, image[:]) == nil, "write synthetic Q8_0 PLE gguf") {
+	if !testing.expectf(t, os.write_entire_file(path, image[:]) == nil, "write synthetic %v PLE gguf", kind) {
 		return
 	}
 	defer os.remove(path)
 
 	opened, open_err := gguf.open(path, .Cold_Fd)
-	if !testing.expectf(t, open_err == .None, "open synthetic Q8_0 PLE gguf: %v", open_err) {
+	if !testing.expectf(t, open_err == .None, "open synthetic %v PLE gguf: %v", kind, open_err) {
 		return
 	}
 	defer gguf.close(opened)
 
 	loaded := 0
-	table, ref_err := qwen4_cold_ref(opened, QWEN4_PLE_TABLE_NAME, cols, 0, QWEN4_PLE_TABLE_DTYPES[:], &loaded)
-	if !testing.expectf(t, ref_err == .None, "qwen4_cold_ref Q8_0: %s", qwen4_error_string(ref_err)) {
+	table, ref_err := qwen4_cold_ref(opened, QWEN4_PLE_TABLE_NAME, cols, 0, &loaded)
+	if !testing.expectf(t, ref_err == .None, "qwen4_cold_ref %v: %s", kind, qwen4_error_string(ref_err)) {
 		return
 	}
-	testing.expect_value(t, table.dtype, tensor.DType.Q8_0)
+	testing.expect_value(t, table.dtype, dtype)
 	testing.expect_value(t, table.row_bytes, row_bytes)
 	testing.expect_value(t, loaded, 1)
 
@@ -398,7 +404,7 @@ test_qwen4_ple_batch_q8_0_table :: proc(t: ^testing.T) {
 	got := make([]f32, len(tokens) * cols)
 	defer delete(got)
 	unique, hits, reads, fetch_ok := qwen4_ple_batch_fetch(&cache, &scratch, tokens, got)
-	testing.expect(t, fetch_ok, "Q8_0 batch fetch must succeed")
+	testing.expectf(t, fetch_ok, "%v batch fetch must succeed", kind)
 	testing.expect_value(t, unique, 4)
 	testing.expect_value(t, hits, 0)
 	testing.expect_value(t, reads, 4)
@@ -406,12 +412,19 @@ test_qwen4_ple_batch_q8_0_table :: proc(t: ^testing.T) {
 
 	want := make([]f32, cols)
 	defer delete(want)
-	raw_row: [row_bytes]u8
+	raw_row := make([]u8, row_bytes)
+	defer delete(raw_row)
 	for tok, idx in tokens {
-		n, rerr := gguf.read_tensor_range(opened, table.info, u64(tok) * row_bytes, raw_row[:])
+		n, rerr := gguf.read_tensor_range(opened, table.info, u64(tok) * u64(row_bytes), raw_row)
 		testing.expectf(t, rerr == .None && n == row_bytes, "direct read row %d", tok)
-		cpu.embed_row(raw_row[:], .Q8_0, 0, cols, want)
-		testing.expect(t, ple_batch_expect_bits(t, got[idx*cols:(idx+1)*cols], want), "Q8_0 PLE row must match embed_row")
+		cpu.embed_row(raw_row, dtype, 0, cols, want)
+		testing.expectf(t, ple_batch_expect_bits(t, got[idx*cols:(idx+1)*cols], want), "%v PLE row must match embed_row", kind)
+	}
+	if tensor.dtype_block_elements(dtype) > 1 {
+		table.info.dims[0] = cols - 1
+		_, shape_err := qwen4_cold_ref(opened, QWEN4_PLE_TABLE_NAME, cols - 1, 0, &loaded)
+		testing.expect_value(t, shape_err, Qwen4_Error.Invalid_Tensor_Shape)
+		testing.expect_value(t, loaded, 1)
 	}
 }
 
@@ -473,7 +486,7 @@ test_qwen4_ple_batch_bf16_table :: proc(t: ^testing.T) {
 	defer gguf.close(opened)
 
 	loaded := 0
-	table, ref_err := qwen4_cold_ref(opened, QWEN4_PLE_TABLE_NAME, cols, 0, QWEN4_PLE_TABLE_DTYPES[:], &loaded)
+	table, ref_err := qwen4_cold_ref(opened, QWEN4_PLE_TABLE_NAME, cols, 0, &loaded)
 	if !testing.expectf(t, ref_err == .None, "qwen4_cold_ref BF16: %s", qwen4_error_string(ref_err)) {
 		return
 	}

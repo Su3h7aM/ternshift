@@ -233,7 +233,7 @@ Quant_Bench_Row :: struct {
 quant_bench_fill_weights :: proc(dtype: tensor.DType, rows, cols: int, allocator := context.allocator) -> []u8 {
 	row_bytes := tensor.dtype_byte_size(dtype, cols)
 	data := make([]u8, rows*row_bytes, allocator)
-	switch dtype {
+	#partial switch dtype {
 	case .Q4_K:
 		blocks := slice.reinterpret([]quant.Block_Q4_K, data)
 		for &block, i in blocks {

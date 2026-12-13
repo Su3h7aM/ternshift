@@ -59,27 +59,9 @@ Lfm3_Vk_Gemv_M_Params :: struct #packed {
 
 #assert(size_of(Lfm3_Vk_Gemv_M_Params) == 24)
 
-// Lfm3_Vk_Spec_Layer_Sets holds the per-layer descriptor sets of the
-// multi-vector GEMV pipelines. GEMV and GEMV_M own different descriptor set
-// layouts, so the executor's GEMV sets cannot be rebound to an M pipeline;
-// each matrix gets one M set here. `ds_conv_restore` is the ShortConv rollback
-// set: its `bcx` slice is the layer's whole snapshot block, so one M-row conv
-// dispatch over rows `0 ..= accepted` replays the accepted prefix exactly (the
-// kernel loops tokens in-register, reading each row from the slice base).
 @(private)
 Lfm3_Vk_Spec_Layer_Sets :: struct {
-	ds_in_proj:    vulkan.DescriptorSet,
-	ds_proj_conv:  vulkan.DescriptorSet,
-	ds_out_proj:   vulkan.DescriptorSet,
-	ds_q:          vulkan.DescriptorSet,
-	ds_k:          vulkan.DescriptorSet,
-	ds_v:          vulkan.DescriptorSet,
-	ds_gate:       vulkan.DescriptorSet,
-	ds_attn_out:   vulkan.DescriptorSet,
-	ds_ffn_gate:   vulkan.DescriptorSet,
-	ds_ffn_up:     vulkan.DescriptorSet,
-	ds_gate_up:    vulkan.DescriptorSet,
-	ds_ffn_down:   vulkan.DescriptorSet,
+	ds_proj_conv:    vulkan.DescriptorSet,
 	ds_conv_restore: vulkan.DescriptorSet,
 }
 
@@ -121,8 +103,7 @@ Lfm3_Vk_Spec_Gate :: struct {
 }
 
 // LFM3_Vk_Spec_State is the pre-allocated speculative decoding state: the
-// n-gram drafter, the three multi-vector GEMV pipelines, one M descriptor set
-// per weight matrix, a tiny `steps x embedding` final-norm staging buffer and
+// n-gram drafter, fixed-width GEMV pipelines, a tiny `steps x embedding` final-norm staging buffer and
 // a `steps x vocab` verify-logits buffer (about 3 MiB together, and no extra
 // copy of any weight), the per-row argmax sets and candidate slots, the
 // ShortConv rollback snapshots and the host scratch the loop reuses. The M
@@ -134,13 +115,10 @@ LFM3_Vk_Spec_State :: struct {
 	drafter:             Ngram_Drafter,
 	max_draft:           int,
 
-	gemv_m_q4:           vk.Compute_Pipeline,
 	gemv_m_fixed:        [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_q6_lds:         [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_gate_up:        [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_proj_conv:      [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
-	gemv_m_q5:           vk.Compute_Pipeline,
-	gemv_m_q6:           vk.Compute_Pipeline,
 	layer_sets:          []Lfm3_Vk_Spec_Layer_Sets,
 	lm_in_buffer:        vk.Buffer,
 	verify_logits:       vk.Buffer,
@@ -335,46 +313,20 @@ lfm3_vk_spec_gate_summary :: proc(spec: ^LFM3_Vk_Spec_State, allocator := contex
 }
 
 @(private)
-lfm3_vk_spec_gemv_m_pipeline :: proc(s: ^LFM3_Vk_Spec_State, kernel: Lfm3_Vk_Kernel) -> ^vk.Compute_Pipeline {
-	switch kernel {
-	case .Q4_K:
-		return &s.gemv_m_q4
-	case .Q5_K:
-		return &s.gemv_m_q5
-	case .Q6_K:
-		return &s.gemv_m_q6
-	}
-	return &s.gemv_m_q4
-}
-
-// lfm3_vk_spec_make_gemv_m_set allocates one multi-vector GEMV descriptor set
-// binding (weight, input, output), the same three slices the executor's GEMV
-// sets bind, but shaped by the M pipeline's own layout.
-@(private)
-lfm3_vk_spec_make_gemv_m_set :: proc(
-	ex: ^LFM3_Vk_Executor,
-	s: ^LFM3_Vk_Spec_State,
-	out: ^vulkan.DescriptorSet,
-	weight, input, output: Gpu_Tensor,
-) -> LFM3_Vk_Error {
-	kernel, supported := lfm3_vk_kernel(weight.dtype)
-	if !supported {
-		return .Weights_Load
-	}
-	return lfm3_vk_make_set_into(
-		ex,
-		lfm3_vk_spec_gemv_m_pipeline(s, kernel),
-		out,
-		lfm3_vk_gpu_slice(ex, weight),
-		lfm3_vk_gpu_slice(ex, input),
-		lfm3_vk_gpu_slice(ex, output),
-	)
+LFM3_VK_SPEC_PROJECTIONS :: #partial [Lfm3_Vk_Kernel][4]string{
+	.F32 = {"gemv_f32_m2.spv", "gemv_f32_m3.spv", "gemv_f32_m4.spv", "gemv_f32_m5.spv"},
+	.BF16 = {"gemv_bf16_m2.spv", "gemv_bf16_m3.spv", "gemv_bf16_m4.spv", "gemv_bf16_m5.spv"},
+	.Q8_0 = {"gemv_q8_0_m2.spv", "gemv_q8_0_m3.spv", "gemv_q8_0_m4.spv", "gemv_q8_0_m5.spv"},
+	.IQ4_XS = {"gemv_iq4_xs_m2.spv", "gemv_iq4_xs_m3.spv", "gemv_iq4_xs_m4.spv", "gemv_iq4_xs_m5.spv"},
+	.Q4_K = {"gemv_q4_k_m2.spv", "gemv_q4_k_m3.spv", "gemv_q4_k_m4.spv", "gemv_q4_k_m5.spv"},
+	.Q5_K = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
+	.Q6_K = {"gemv_q6_k_m2.spv", "gemv_q6_k_m3.spv", "gemv_q6_k_m4.spv", "gemv_q6_k_m5.spv"},
 }
 
 // lfm3_vk_spec_init prepares a spec state for `exec`: a drafter over a window
 // of `max_tokens` tokens drafting up to `max_draft` tokens (at most
-// LFM3_VK_SPEC_MAX_M - 1, the multi-vector shaders' column bound), the three
-// GEMV_M pipelines, one M descriptor set per weight matrix, the verify
+// LFM3_VK_SPEC_MAX_M - 1, the multi-vector shaders' column bound), the
+// fixed-width GEMV pipelines, the verify
 // logits/final-norm buffers and the ShortConv rollback snapshots. The
 // executor must already be initialised. Destroy with
 // `lfm3_vk_spec_destroy` before the executor.
@@ -421,32 +373,26 @@ lfm3_vk_spec_init :: proc(
 		lfm3_vk_chain_init(exec, &s.plain_chain) or_return
 	}
 
-	// The three multi-vector GEMV pipelines, shared by every layer's sets.
 	push_size := u32(size_of(Lfm3_Vk_Gemv_M_Params))
-	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q4_k.spv", 3, push_size, &s.gemv_m_q4); pipe_err != .None {
-		return pipe_err
-	}
-	projection_names := [Lfm3_Vk_Kernel][4]string{
-		.Q4_K = {"gemv_q4_k_m2.spv", "gemv_q4_k_m3.spv", "gemv_q4_k_m4.spv", "gemv_q4_k_m5.spv"},
-		.Q5_K = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
-		.Q6_K = {"gemv_q6_k_m2.spv", "gemv_q6_k_m3.spv", "gemv_q6_k_m4.spv", "gemv_q6_k_m5.spv"},
-	}
 	q6_lds_names := [4]string{"gemv_q6_k_lds_m2.spv", "gemv_q6_k_lds_m3.spv", "gemv_q6_k_lds_m4.spv", "gemv_q6_k_lds_m5.spv"}
 	gate_names := [4]string{"gemv_gate_up_q4_k_m2.spv", "gemv_gate_up_q4_k_m3.spv", "gemv_gate_up_q4_k_m4.spv", "gemv_gate_up_q4_k_m5.spv"}
 	conv_names := [4]string{"gemv_conv_q4_k_m2.spv", "gemv_conv_q4_k_m3.spv", "gemv_conv_q4_k_m4.spv", "gemv_conv_q4_k_m5.spv"}
 	for width in 2 ..= steps {
-		for names, kernel in projection_names {
+		for names, kernel in LFM3_VK_SPEC_PROJECTIONS {
+			if names[width - 2] == "" || exec.pipes.gemv[kernel].pipeline == 0 {
+				continue
+			}
 			lfm3_vk_load_pipeline(exec, names[width - 2], 3, push_size, &s.gemv_m_fixed[kernel][width]) or_return
 		}
-		lfm3_vk_load_pipeline(exec, q6_lds_names[width - 2], 3, push_size, &s.gemv_q6_lds[width]) or_return
-		lfm3_vk_load_pipeline(exec, gate_names[width - 2], 4, push_size, &s.gemv_gate_up[width]) or_return
-		lfm3_vk_load_pipeline(exec, conv_names[width - 2], 7, size_of(Lfm3_Vk_In_Proj_Conv_Params), &s.gemv_proj_conv[width]) or_return
-	}
-	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q5_k.spv", 3, push_size, &s.gemv_m_q5); pipe_err != .None {
-		return pipe_err
-	}
-	if pipe_err := lfm3_vk_load_pipeline(exec, "lfm3_gemv_m_q6_k.spv", 3, push_size, &s.gemv_m_q6); pipe_err != .None {
-		return pipe_err
+		if exec.pipes.gemv[.Q6_K].pipeline != 0 {
+			lfm3_vk_load_pipeline(exec, q6_lds_names[width - 2], 3, push_size, &s.gemv_q6_lds[width]) or_return
+		}
+		if exec.pipes.gate_up.pipeline != 0 {
+			lfm3_vk_load_pipeline(exec, gate_names[width - 2], 4, push_size, &s.gemv_gate_up[width]) or_return
+		}
+		if exec.pipes.in_proj_conv.pipeline != 0 {
+			lfm3_vk_load_pipeline(exec, conv_names[width - 2], 7, size_of(Lfm3_Vk_In_Proj_Conv_Params), &s.gemv_proj_conv[width]) or_return
+		}
 	}
 
 	// Verify staging: the final norm writes `steps` rows here (the executor's
@@ -510,10 +456,6 @@ lfm3_vk_spec_init :: proc(
 		s.bcx_snapshots = bcx_snapshots
 	}
 
-	// One M descriptor set per weight matrix, plus the step-by-step ShortConv
-	// sets. Inputs and outputs are the executor's batch activations based at
-	// row zero: the GEMV_M kernels address row j at float offset j * cols,
-	// which is exactly the token-major layout those tensors already use.
 	s.layer_sets = make([]Lfm3_Vk_Spec_Layer_Sets, len(exec.layers), s.allocator)
 	if s.layer_sets == nil {
 		return .Out_Of_Memory
@@ -522,14 +464,7 @@ lfm3_vk_spec_init :: proc(
 	for layer_index in 0 ..< cfg.block_count {
 		layer := &exec.layers[layer_index]
 		sets := &s.layer_sets[layer_index]
-		switch layer.kind {
-		case .ShortConv:
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_in_proj, layer.shortconv_in_proj, acts.h, acts.bcx); make_err != .None {
-				return make_err
-			}
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_out_proj, layer.shortconv_out_proj, acts.q, acts.m); make_err != .None {
-				return make_err
-			}
+		if layer.kind == .ShortConv {
 			// One rollback set per conv layer: the whole `steps x 3*emb`
 			// snapshot block as `bcx` and row zero of the activation arena as
 			// `out_value`, so a single M-row dispatch replays any accepted
@@ -567,37 +502,6 @@ lfm3_vk_spec_init :: proc(
 			); make_err != .None {
 				return make_err
 			}
-		case .Full_Attn, .SWA_Attn:
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_q, layer.attn_q, acts.h, acts.q); make_err != .None {
-				return make_err
-			}
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_k, layer.attn_k, acts.h, acts.k); make_err != .None {
-				return make_err
-			}
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_v, layer.attn_v, acts.h, acts.v); make_err != .None {
-				return make_err
-			}
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_gate, layer.attn_gate, acts.h, acts.attn_gate); make_err != .None {
-				return make_err
-			}
-			if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_attn_out, layer.attn_output, acts.attn_out, acts.m); make_err != .None {
-				return make_err
-			}
-		}
-		if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_ffn_gate, layer.ffn_gate, acts.h2, acts.gate); make_err != .None {
-			return make_err
-		}
-		if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_ffn_up, layer.ffn_up, acts.h2, acts.up); make_err != .None {
-			return make_err
-		}
-		if layer.has_fused_gate_up && steps >= 2 {
-			lfm3_vk_make_set_into(exec, &s.gemv_gate_up[2], &sets.ds_gate_up,
-				lfm3_vk_gpu_slice(exec, layer.ffn_gate), lfm3_vk_gpu_slice(exec, acts.h2),
-				lfm3_vk_gpu_slice(exec, acts.buf), lfm3_vk_gpu_slice(exec, layer.ffn_up),
-			) or_return
-		}
-		if make_err := lfm3_vk_spec_make_gemv_m_set(exec, s, &sets.ds_ffn_down, layer.ffn_down, acts.buf, acts.m2); make_err != .None {
-			return make_err
 		}
 	}
 
@@ -614,17 +518,15 @@ lfm3_vk_spec_init :: proc(
 		return make_err
 	}
 
-	// LM head: the tied embedding matrix through the GEMV_M pipeline matching
-	// its dtype, writing all `steps` logit rows into the verify buffer.
-	lm_kernel, lm_supported := lfm3_vk_kernel(exec.token_embd.dtype)
+	lm_kernel, lm_supported := lfm3_vk_kernel(exec.output.dtype)
 	if !lm_supported {
 		return .Weights_Load
 	}
 	if make_err := lfm3_vk_make_set_into(
 		exec,
-		lfm3_vk_spec_gemv_m_pipeline(s, lm_kernel),
+		lfm3_vk_gemv_pipeline(exec, lm_kernel),
 		&s.ds_lm_head,
-		lfm3_vk_gpu_slice(exec, exec.token_embd),
+		lfm3_vk_gpu_slice(exec, exec.output),
 		lm_in_slice,
 		lfm3_vk_host_slice(&s.verify_logits),
 	); make_err != .None {
@@ -680,7 +582,6 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 	lfm3_vk_chain_destroy(s.exec, &s.plain_chain)
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
-		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q4)
 		for &widths in s.gemv_m_fixed {
 			for &pipeline in widths {
 				vk.destroy_compute_pipeline(ctx, &pipeline)
@@ -695,8 +596,6 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 		for &pipeline in s.gemv_proj_conv {
 			vk.destroy_compute_pipeline(ctx, &pipeline)
 		}
-		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q5)
-		vk.destroy_compute_pipeline(ctx, &s.gemv_m_q6)
 		vk.destroy_buffer(ctx, &s.lm_in_buffer)
 		vk.destroy_buffer(ctx, &s.verify_logits)
 		vk.destroy_buffer(ctx, &s.argmax_slots)
@@ -793,10 +692,8 @@ lfm3_vk_spec_copy :: proc(
 	vulkan.CmdCopyBuffer(command.buffer, src, dst, 1, &region)
 }
 
-// lfm3_vk_spec_dispatch_gemv_m issues one multi-vector GEMV: the weight
-// matrix is streamed once and applied to the first `m` activation rows. The
-// dispatch plan (lanes per row, rows per workgroup) is the plain GEMV plan,
-// which is what makes each column bitwise identical to an M=1 GEMV.
+// The dense GEMV, fixed-width GEMV and GEMM layouts all bind the same three
+// storage buffers. Verification can reuse the decode set for any of them.
 @(private)
 lfm3_vk_spec_dispatch_gemv_m :: proc(
 	s: ^LFM3_Vk_Spec_State,
@@ -808,13 +705,15 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	kernel, supported := lfm3_vk_kernel(weight.dtype)
 	ensure(supported, "weight dtype has no multi-vector GEMV kernel")
 	ensure(m >= 1 && m <= LFM3_VK_SPEC_MAX_M, "verify width outside the GEMV_M column bound")
-	pipeline := lfm3_vk_spec_gemv_m_pipeline(s, kernel)
-	plan, groups := lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
+	pipeline := &s.gemv_m_fixed[kernel][m]
+	if pipeline.pipeline == 0 {
+		lfm3_vk_dispatch_matmul(s.exec, command, set, set, weight, m)
+		return
+	}
+	plan, groups := lfm3_vk_dense_plan(weight)
 	if kernel == .Q6_K && weight.cols % 256 == 0 && weight.rows >= 1024 && s.gemv_q6_lds[m].pipeline != 0 {
 		pipeline = &s.gemv_q6_lds[m]
 		groups = u32((weight.rows + 15) / 16)
-	} else if s.gemv_m_fixed[kernel][m].pipeline != 0 {
-		pipeline = &s.gemv_m_fixed[kernel][m]
 	}
 	params := Lfm3_Vk_Gemv_M_Params {
 		n                  = plan.n,
@@ -886,7 +785,7 @@ lfm3_vk_spec_record_verify :: proc(
 				vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 				vk.cmd_dispatch(command, groups, read_bytes = layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes)
 			} else {
-				lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_in_proj, layer.shortconv_in_proj, m)
+				lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_in_proj_g, layer.shortconv_in_proj, m)
 				vk.cmd_barrier_compute(command)
 				if spec.conv_snapshots.handle != 0 && spec.bcx_snapshots.handle != 0 {
 					lfm3_vk_spec_barrier_to_transfer(command)
@@ -915,13 +814,13 @@ lfm3_vk_spec_record_verify :: proc(
 				lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, m)
 			}
 			vk.cmd_barrier_compute(command)
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_out_proj, layer.shortconv_out_proj, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_out_proj_g, layer.shortconv_out_proj, m)
 			vk.cmd_barrier_compute(command)
 		case .Full_Attn, .SWA_Attn:
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_q, layer.attn_q, m)
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_k, layer.attn_k, m)
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_v, layer.attn_v, m)
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_gate, layer.attn_gate, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_q_g, layer.attn_q, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_k_g, layer.attn_k, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_v_g, layer.attn_v, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_gate_g, layer.attn_gate, m)
 			vk.cmd_barrier_compute(command)
 
 			lfm3_vk_dispatch_qk_norm(ex, command, layer, m, pos)
@@ -934,30 +833,30 @@ lfm3_vk_spec_record_verify :: proc(
 				lfm3_vk_dispatch_attn(ex, command, layer, m, pos)
 			}
 			vk.cmd_barrier_compute(command)
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_attn_out, layer.attn_output, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_attn_out_g, layer.attn_output, m)
 			vk.cmd_barrier_compute(command)
 		}
 
 		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, m, layer.has_post_attention_norm, true)
 		vk.cmd_barrier_compute(command)
 
-		if m >= 2 && sets.ds_gate_up != 0 {
+		if m >= 2 && layer.ds_gate_up != 0 {
 			pipeline := &spec.gemv_gate_up[m]
 			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
 			params := Lfm3_Vk_Gemv_M_Params{n = plan.n, k = plan.k, lanes_per_row_log2 = plan.lanes_per_row_log2, m = u32(m)}
 			vk.cmd_bind_pipeline(command, pipeline)
-			lfm3_vk_bind_set(command, sets.ds_gate_up)
+			lfm3_vk_bind_set(command, layer.ds_gate_up)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 			vk.cmd_dispatch(command, groups, read_bytes = layer.ffn_gate.bytes + layer.ffn_up.bytes)
 		} else {
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_gate, layer.ffn_gate, m)
-			lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_up, layer.ffn_up, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_gate_g, layer.ffn_gate, m)
+			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_up_g, layer.ffn_up, m)
 			vk.cmd_barrier_compute(command)
 			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
 		}
 		vk.cmd_barrier_compute(command)
 
-		lfm3_vk_spec_dispatch_gemv_m(spec, command, sets.ds_ffn_down, layer.ffn_down, m)
+		lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_down_g, layer.ffn_down, m)
 		vk.cmd_barrier_compute(command)
 
 		lfm3_vk_dispatch_res_norm(
@@ -983,7 +882,7 @@ lfm3_vk_spec_record_head :: proc(
 	lfm3_vk_dispatch_norm(ex, command, spec.ds_final_norm, m)
 	vk.cmd_barrier_compute(command)
 
-	lfm3_vk_spec_dispatch_gemv_m(spec, command, spec.ds_lm_head, ex.token_embd, m)
+	lfm3_vk_spec_dispatch_gemv_m(spec, command, spec.ds_lm_head, ex.output, m)
 	vk.cmd_barrier_compute(command)
 
 	for step in 0 ..< m {

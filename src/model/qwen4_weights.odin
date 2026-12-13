@@ -290,25 +290,23 @@ Qwen4_Weights :: struct {
 @(rodata)
 QWEN4_F32_DTYPES := [1]tensor.DType{.F32}
 
-@(rodata)
-QWEN4_EMBED_DTYPES := [7]tensor.DType{.IQ4_NL, .Q4_K, .Q5_K, .Q6_K, .Q8_0, .F16, .BF16}
+QWEN4_PROJECTION_DTYPES := qwen4_projection_dtypes()
 
-@(rodata)
-QWEN4_PROJECTION_DTYPES := [8]tensor.DType{.Q8_0, .Q5_K, .Q6_K, .Q4_K, .IQ4_XS, .BF16, .F16, .F32}
-
-@(rodata)
-QWEN4_PLE_TABLE_DTYPES := [3]tensor.DType{.IQ4_NL, .Q8_0, .BF16}
-
-@(rodata)
-QWEN4_EXPERT_GATE_DTYPES := [11]tensor.DType{
-	.IQ4_XS, .Q4_K, .Q5_K, .Q6_K,
-	.IQ1_S, .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+@(private)
+qwen4_matrix_dtype :: proc "contextless" (dtype: tensor.DType) -> bool {
+	return dtype != .I32 && dtype != .U32
 }
 
-@(rodata)
-QWEN4_EXPERT_DOWN_DTYPES := [11]tensor.DType{
-	.Q5_K, .Q6_K, .Q4_K, .IQ4_XS,
-	.IQ1_S, .IQ1_M, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+@(private)
+qwen4_projection_dtypes :: proc "contextless" () -> (types: [len(tensor.DType)-2]tensor.DType) {
+	count := 0
+	for dtype in tensor.DType {
+		if qwen4_matrix_dtype(dtype) {
+			types[count] = dtype
+			count += 1
+		}
+	}
+	return
 }
 
 // qwen4_config_from_file parses every geometry key of a Qwen4 GGUF.
@@ -665,11 +663,11 @@ qwen4_weights_load :: proc(
 	loaded := 0
 	emb := cfg.embedding_length
 
-	built.token_embd = qwen4_top_tensor(file, &loaded, "token_embd.weight", 0, emb, QWEN4_EMBED_DTYPES[:]) or_return
+	built.token_embd = qwen4_top_tensor(file, &loaded, "token_embd.weight", 0, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	if built.token_embd.rows != cfg.vocab_size {
 		return {}, .Invalid_Tensor_Shape
 	}
-	built.output = qwen4_top_tensor(file, &loaded, "output.weight", cfg.vocab_size, emb, QWEN4_EMBED_DTYPES[:]) or_return
+	built.output = qwen4_top_tensor(file, &loaded, "output.weight", cfg.vocab_size, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	built.output_hc_norm = qwen4_top_tensor(file, &loaded, "output_hc_norm.weight", 1, cfg.hc_count * emb, QWEN4_F32_DTYPES[:]) or_return
 	built.output_hc_down = qwen4_top_tensor(file, &loaded, "output_hc_down.weight", cfg.hc_low_rank, cfg.hc_count * emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	built.output_hc_up = qwen4_top_tensor(file, &loaded, "output_hc_up.weight", cfg.hc_count * emb, cfg.hc_low_rank, QWEN4_PROJECTION_DTYPES[:]) or_return
@@ -699,7 +697,6 @@ qwen4_weights_load :: proc(
 		QWEN4_PLE_TABLE_NAME,
 		cfg.ple.embedding_length,
 		0,
-		QWEN4_PLE_TABLE_DTYPES[:],
 		&loaded,
 	)
 	if ple_err != .None {
@@ -777,11 +774,11 @@ qwen4_load_common_block :: proc(
 	streams := cfg.hc_count * emb
 	low_rank := cfg.hc_low_rank
 
-	out.ffn_gate_inp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_inp.weight", exp, emb, QWEN4_F32_DTYPES[:]) or_return
+	out.ffn_gate_inp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_inp.weight", exp, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_gate_inp_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_inp_shexp.weight", 1, emb, QWEN4_F32_DTYPES[:]) or_return
-	out.ffn_gate_exps = qwen4_block_tensor(file, layer, loaded, "ffn_gate_exps.weight", ff * exp, emb, QWEN4_EXPERT_GATE_DTYPES[:]) or_return
-	out.ffn_up_exps = qwen4_block_tensor(file, layer, loaded, "ffn_up_exps.weight", ff * exp, emb, QWEN4_EXPERT_GATE_DTYPES[:]) or_return
-	out.ffn_down_exps = qwen4_block_tensor(file, layer, loaded, "ffn_down_exps.weight", emb * exp, ff, QWEN4_EXPERT_DOWN_DTYPES[:]) or_return
+	out.ffn_gate_exps = qwen4_block_tensor(file, layer, loaded, "ffn_gate_exps.weight", ff * exp, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
+	out.ffn_up_exps = qwen4_block_tensor(file, layer, loaded, "ffn_up_exps.weight", ff * exp, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
+	out.ffn_down_exps = qwen4_block_tensor(file, layer, loaded, "ffn_down_exps.weight", emb * exp, ff, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_gate_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_shexp.weight", cfg.shared_ff_len, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_up_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_up_shexp.weight", cfg.shared_ff_len, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_down_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_down_shexp.weight", emb, cfg.shared_ff_len, QWEN4_PROJECTION_DTYPES[:]) or_return
@@ -998,7 +995,6 @@ qwen4_cold_ref :: proc(
 	file: ^gguf.File,
 	name: string,
 	cols, rows: int,
-	dtypes: []tensor.DType,
 	loaded: ^int,
 ) -> (Cold_Tensor_Ref, Qwen4_Error) {
 	info, found := gguf.find_tensor(file, name)
@@ -1006,17 +1002,7 @@ qwen4_cold_ref :: proc(
 		return {}, .Missing_Tensor
 	}
 	dtype, supported := dtype_from_ggml(info.type)
-	if !supported {
-		return {}, .Invalid_Tensor_Type
-	}
-	allowed := false
-	for candidate in dtypes {
-		if dtype == candidate {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	if !supported || !qwen4_matrix_dtype(dtype) {
 		return {}, .Invalid_Tensor_Type
 	}
 	dims := gguf.tensor_dims(info)
@@ -1026,7 +1012,7 @@ qwen4_cold_ref :: proc(
 	if dims[0] == 0 || dims[0] > u64(max(int)) || dims[1] == 0 || dims[1] > u64(max(int)) {
 		return {}, .Invalid_Tensor_Shape
 	}
-	if int(dims[0]) != cols {
+	if int(dims[0]) != cols || cols % tensor.dtype_block_elements(dtype) != 0 {
 		return {}, .Invalid_Tensor_Shape
 	}
 	if rows > 0 && int(dims[1]) != rows {

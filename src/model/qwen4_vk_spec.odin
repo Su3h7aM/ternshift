@@ -48,7 +48,7 @@ import "core:time"
 //
 // Residency: the MTP drafter borrows the executor's device-resident
 // `output.weight` (and its Vulkan context) whenever the GPU trunk uploaded
-// one in Q6_K (`Qwen4_Vk_Spec_State.shared_output`), so Track B pays no
+// the same tensor (`Qwen4_Vk_Spec_State.shared_output`), so Track B pays no
 // second LM-head copy. Otherwise the drafter uploads and owns its head; the
 // delta is reported by `qwen4_vk_spec_vram_delta_bytes`. The remaining MTP
 // cost is the blk.40 dense weights, caches and resident experts. The hybrid
@@ -551,7 +551,7 @@ qwen4_vk_spec_init :: proc(
 		return .Invalid_Argument
 	}
 	if options.enable_mtp && options.mtp_gpu.resident_experts > 0 &&
-	   executor.weights.token_embd.dtype != .IQ4_NL && executor.weights.token_embd.dtype != .BF16 {
+	   !qwen4_matrix_dtype(executor.weights.token_embd.dtype) {
 		spec.last_mtp_err = .Unsupported_Weights
 		return .Mtp
 	}
@@ -628,12 +628,9 @@ qwen4_vk_spec_init :: proc(
 		if options.mtp_shortlist_capacity > 0 {
 			mtp_options.shortlist_capacity = min(options.mtp_shortlist_capacity, built.vocab)
 		}
-		// Share the executor's LM head when the GPU trunk uploaded one in
-		// Q6_K: the MTP head then costs no extra VRAM (see the file header).
 		if executor.trunk_enabled &&
 		   executor.output_weight.handle != 0 &&
-		   executor.output_kernel == .Q6_K &&
-		   mtp_weights.output.dtype == .Q6_K &&
+		   executor.output_kernel == mtp_weights.output.dtype &&
 		   raw_data(executor.weights.output.data) == raw_data(mtp_weights.output.data) {
 			mtp_options.shared_output = &executor.output_weight
 			built.shared_output = true
