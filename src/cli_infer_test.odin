@@ -6,7 +6,82 @@ import "core:mem"
 import "core:testing"
 import model "./model"
 import modeldir "./modeldir"
+import tokenizer "./tokenizer"
 import vk "./vk"
+
+@(test)
+qwen4_mtp_output_selection :: proc(t: ^testing.T) {
+	weights: model.Qwen4_Mtp_Weights
+	weights.output.dtype = .Q6_K
+	fast := qwen4_mtp_options(&weights, 2)
+	testing.expect(t, fast.mtp_shortlist_capacity == model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST)
+	weights.output.dtype = .Q8_0
+	full := qwen4_mtp_options(&weights, 2)
+	testing.expect(t, full.enable_mtp && full.max_draft_mtp == 2)
+	testing.expect(t, full.mtp_shortlist_capacity == 0)
+}
+
+@(test)
+lfm3_q8_auto_draft_three :: proc(t: ^testing.T) {
+	path := modeldir.resolve("Minico-M2-1.7B-Q8_0.gguf")
+	if path == "" {
+		return
+	}
+	session, opened := open_session(path, 128, 8, .Auto, .Performance, false)
+	if !testing.expect(t, opened) {
+		return
+	}
+	defer destroy_session(session)
+	engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+	if !testing.expect(t, on_gpu, "auto must select LFM3 Vulkan") {
+		return
+	}
+	prompt, encode_err := tokenizer.encode(&session.tokenizer, "red blue green red blue green red blue green red blue", true)
+	if !testing.expect_value(t, encode_err, .None) {
+		return
+	}
+	defer delete(prompt)
+	sampler, sampler_err := model.sampler_init({temp = 0}, session_vocab_size(session))
+	if !testing.expect_value(t, sampler_err, .None) {
+		return
+	}
+	defer model.sampler_destroy(&sampler)
+
+	seed := model.sample(&sampler, prefill_tokens(session, prompt, 0), prompt)
+	if !testing.expect(t, seed >= 0 && seed != session.tokenizer.config.eos_id) {
+		return
+	}
+	plain, drafted: [16]i32
+	next := seed
+	for &token, index in plain {
+		next = session_greedy_token(session, next, len(prompt) + index)
+		if !testing.expect(t, next >= 0 && int(next) < sampler.vocab_size) {
+			return
+		}
+		token = next
+	}
+
+	session_reset(session)
+	spec: model.LFM3_Vk_Spec_State
+	defer model.lfm3_vk_spec_destroy(&spec)
+	init_err := model.lfm3_vk_spec_init(&spec, &engine.exec, max(model.NGRAM_MIN_WINDOW, session.ctx), 3)
+	if !testing.expect_value(t, init_err, .None) {
+		return
+	}
+	first := model.sample(&sampler, prefill_tokens(session, prompt, 0), prompt)
+	if !testing.expect_value(t, first, seed) {
+		return
+	}
+	spec.gate.enabled = false
+	lookup_history := [4]i32{seed, plain[0], plain[1], plain[2]}
+	count, stats, err := model.lfm3_vk_generate_speculative(&engine.exec, &spec, lookup_history[:], first, len(prompt), drafted[:])
+	if !testing.expect_value(t, err, .None) || !testing.expect_value(t, count, len(drafted)) {
+		return
+	}
+	testing.expect(t, stats.drafted >= 3, "expected three prompt lookup drafts")
+	testing.expect(t, plain[0] != plain[1], "expected a changing color sequence")
+	testing.expect_value(t, drafted, plain)
+}
 
 @(test)
 residency_map_hash_tracks_placement :: proc(t: ^testing.T) {
