@@ -55,29 +55,25 @@ def ab_acceptance($records; $case; $arm):
      accepted: ($vals[0].accepted // null), drafted: ($vals[0].drafted // null)};
 
 # radeontop summary over parsed samples [{gpu_busy_pct, vram_mb, mclk_ghz, sclk_ghz}]:
-# Skip a clock if its DPM levels are unavailable.
-def ab_low_run($key; $below):
-  reduce .[] as $s ({run: 0, worst: 0};
-    .run = (if $s[$key] < $below then .run + 1 else 0 end)
-    | .worst = ([.worst, .run] | max))
-  | .worst;
+def ab_clock_low($target):
+  $target != null and ((. * 1000 | round) < ($target * 1000 | round));
 
 def ab_radeontop_summary($set_sclk; $set_mclk):
   if length == 0 then null
   else
-    (if $set_sclk then ab_low_run("sclk_ghz"; 0.95 * $set_sclk) else 0 end) as $sclk_low
-    | (if $set_mclk then ab_low_run("mclk_ghz"; 0.95 * $set_mclk) else 0 end) as $mclk_low
+    (map(.sclk_ghz) | min) as $sclk
+    | (map(.mclk_ghz) | min) as $mclk
+    | [if ($sclk | ab_clock_low($set_sclk)) then "sclk \($sclk) below \($set_sclk) GHz" else empty end,
+       if ($mclk | ab_clock_low($set_mclk)) then "mclk \($mclk) below \($set_mclk) GHz" else empty end] as $drops
     | {samples: length,
        mean_busy_pct: (map(.gpu_busy_pct) | add / length),
        peak_vram_mib: (map(.vram_mb) | max),
        sclk_mean_ghz: (map(.sclk_ghz) | add / length),
-       sclk_min_ghz: (map(.sclk_ghz) | min),
+       sclk_min_ghz: $sclk,
        mclk_mean_ghz: (map(.mclk_ghz) | add / length),
-       mclk_min_ghz: (map(.mclk_ghz) | min),
-       throttled: ($sclk_low >= 4 or $mclk_low >= 4),
-       throttle_reason: (([ (if $sclk_low >= 4 then "sclk below 95% of \($set_sclk) GHz for \($sclk_low) samples" else empty end),
-                              (if $mclk_low >= 4 then "mclk below 95% of \($set_mclk) GHz for \($mclk_low) samples" else empty end) ]
-                          | if length == 0 then null else join("; ") end))}
+       mclk_min_ghz: $mclk,
+       throttled: (if $drops != [] then true elif $set_sclk and $set_mclk then false else null end),
+       throttle_reason: (if $drops != [] then $drops | join("; ") else null end)}
   end;
 
 # kernel maps {name: ms_per_token} -> diff rows sorted by |delta| descending.

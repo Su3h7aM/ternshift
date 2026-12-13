@@ -14,6 +14,8 @@
 #USAGE flag "--reps <n>" help="timed reps per arm (default 3)" default="3"
 #USAGE flag "--decode-tokens <n>" help="timed decode tokens per run (default 256)" default="256"
 #USAGE flag "--threads <n>" help="CPU threads (default 8)" default="8"
+#USAGE flag "--cool-target-c <n>" help="GPU edge temperature target in Celsius (default 60)"
+#USAGE flag "--cool-timeout <n>" help="cooldown timeout in seconds (default 600)"
 #USAGE flag "--out <dir>" help="output directory outside the repo (default XDG cache ternshift/ab/<stamp>)"
 #USAGE flag "--lfm <path>" help="LFM3 GGUF (default: found under TERNSHIFT_MODEL_DIR)"
 #USAGE flag "--qwen <path>" help="Qwen4 GSQ first shard (default: found under TERNSHIFT_MODEL_DIR)"
@@ -31,12 +33,13 @@ usage: scripts/ab [--quick|--full] [--reference REV|--candidate REV]
                   [--reference-bin BIN --reference-shaders DIR]
                   [--candidate-bin BIN --candidate-shaders DIR]
                   [--reps N] [--decode-tokens N] [--threads N] [--out DIR]
+                  [--cool-target-c N] [--cool-timeout SECONDS]
                   [--lfm PATH] [--qwen PATH] [--qwen-ngram PATH]
        scripts/ab --plan        print the plan without touching the GPU
        scripts/ab --self-test   check the logic without a GPU
 
 Compares two revisions on the fixed matrix under matched conditions:
-Performance profile, warmed page cache, GPU edge cooled to <=60 C before
+Performance profile, warmed page cache, GPU edge cooled to target (default 60 C) before
 every timed run, alternating arm order, radeontop per run, kernel-log
 watchdog. Each timed Qwen4 pair must have the same frozen expert slab
 map. Each arm also runs once with automatic residency. Writes ab-report.md
@@ -130,27 +133,19 @@ EOF
 	printf '0: 300MHz *\n1: 2000MHz\n' >"$device/pp_dpm_mclk"
 	ab_read_clocks "$(ab_find_edge_temp "$tmpdir")"
 	expect "maximum clocks in GHz" "0.9/2" "$AB_SET_SCLK/$AB_SET_MCLK"
-	local topline='1700000000.5: bus 05, gpu 93.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 99.00% 1.980ghz, sclk 99.00% 0.891ghz'
+	local topline='1700000000.5: bus 05, gpu 93.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 100.00% 2.000ghz, sclk 100.00% 0.900ghz'
 	clock_summary() { ab_parse_radeontop "$errfile" "$AB_SET_SCLK" "$AB_SET_MCLK"; }
-	write_samples() {
-		local count=$1
-		while ((count > 0)); do
-			printf '%s\n' "$2"
-			count=$((count - 1))
-		done >"$errfile"
-	}
-	write_samples 4 "$topline"
-	expect "clock noise" false "$(clock_summary | jq .throttled)"
+	echo "$topline" >"$errfile"
+	expect "clocks at target" false "$(clock_summary | jq .throttled)"
 	expect "radeontop peak vram" 7200.00 "$(clock_summary | jq .peak_vram_mib)"
-	write_samples 3 "${topline/0.891/0.800}"
-	expect "short shader clock drop" false "$(clock_summary | jq .throttled)"
-	echo "${topline/0.891/0.800}" >>"$errfile"
-	expect "low shader clock" true "$(clock_summary | jq .throttled)"
+	echo "${topline/0.900/0.899}" >>"$errfile"
+	echo "$topline" >>"$errfile"
+	expect "single 1 MHz shader drop" true "$(clock_summary | jq .throttled)"
 	rm "$device/pp_dpm_sclk"
 	ab_read_clocks "$hwmon/temp1_input"
-	expect "missing shader levels" false "$(clock_summary | jq .throttled)"
-	write_samples 4 "${topline/1.980/1.800}"
-	expect "low memory clock" true "$(clock_summary | jq .throttled)"
+	expect "missing shader levels" null "$(clock_summary | jq .throttled)"
+	echo "${topline/2.000/1.999}" >"$errfile"
+	expect "1 MHz memory drop without shader levels" true "$(clock_summary | jq .throttled)"
 	expect "radeontop empty" null "$(ab_parse_radeontop /dev/null)"
 	local AB_OUT=$tmpdir ARM_NAMES=(reference candidate) AB_FAULT=
 	local AB_CACHE_ROOT
