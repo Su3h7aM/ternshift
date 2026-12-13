@@ -278,7 +278,7 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	mtp_alloc(state, &state.bufs.router_logits, u64(dims.experts+1)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.entries, u64(3*active)*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Device_Local)
 	mtp_alloc(state, &gpu.weights, u64(active)*size_of(f32), .Device_Local)
-	mtp_alloc(state, &gpu.heat_buffer, u64(dims.experts)*size_of(u32), .Staging)
+	mtp_alloc(state, &gpu.heat_buffer, u64(dims.experts+1)*size_of(u32), .Readback)
 	mtp_alloc(state, &gpu.gate, u64(active*dims.ff)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.up, u64(active*dims.ff)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.act, u64(active*dims.ff)*size_of(f32), .Device_Local)

@@ -9,6 +9,38 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(test)
+test_qwen4_missing_gpu_route :: proc(t: ^testing.T) {
+	weights := Qwen4_Weights{cfg = {expert_used_count = 1, expert_count = 2}}
+	layers: [1]Qwen4_Vk_Decode_Layer
+	readback := [5]u32{0, 0, 0, 0, max(u32)}
+	verify_layers: [1]Qwen4_Vk_Verify_Layer
+	verify := [10]u32{0, 0, 0, 0, 0, 0, 0, 0, 0, max(u32)}
+	batch := Qwen4_Vk_Hybrid_Batch{
+		verify_graph = {layers = verify_layers[:], readback = {mapped = &verify[0]}, readback_stride = len(verify)},
+	}
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights,
+		batch = &batch,
+		decode_graph = {layers = layers[:], route_readback = {mapped = &readback[0]}},
+	}
+	testing.expect_value(t, qwen4_gpu_route_check([]u32{0}, 2), Qwen4_Vk_Hybrid_Error.None)
+	executor.decode_graph.pending = &executor.decode_graph.tail
+	testing.expect_value(t, qwen4_vk_decode_graph_resume(&executor, 0, nil, nil, nil), Qwen4_Vk_Hybrid_Error.Non_Finite_Logits)
+	testing.expect(t, executor.decode_graph.pending == nil && executor.trunk_bind.poisoned)
+	testing.expect_value(t, qwen4_vk_verify_graph_cpu(&executor, 0, 2, nil), Qwen4_Vk_Hybrid_Error.Non_Finite_Logits)
+	readback[4] = 0
+	testing.expect_value(t, qwen4_vk_decode_graph_cpu(&executor, 0, nil, nil, nil), Qwen4_Vk_Hybrid_Error.Unsupported_Weights)
+
+	ids := [2]i32{0, -1}
+	mtp := Qwen4_Mtp_Vk_State{
+		router_mode = .Q8_0_GPU,
+		dims = {experts = 2, top_k_experts = 2},
+		bufs = {router_ids = {mapped = &ids[0]}},
+	}
+	testing.expect_value(t, qwen4_mtp_vk_host_experts(&mtp, nil), Qwen4_Mtp_Vk_Error.Non_Finite_Logits)
+}
+
+@(test)
 test_qwen4_vk_decode_graph_tail_reuse :: proc(t: ^testing.T) {
 	executor := Qwen4_Vk_Hybrid_Executor{ctx = {device_lost = true}}
 	graph := &executor.decode_graph

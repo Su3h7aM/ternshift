@@ -1687,6 +1687,51 @@ qwen4_moe_route_matches_cpu_exact_ids_and_weights :: proc(t: ^testing.T) {
 }
 
 @(test)
+qwen4_moe_route_rejects_nonfinite_rows :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 MoE GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	params := Qwen4_MoE_Params{experts = 2, top_k = 2, renorm_floor = cpu.QWEN4_MOE_RENORM_FLOOR}
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "moe_route_batch.spv", 3, size_of(params))
+	if !ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	logits := [?]f32{0, 0, 1, math.INF_F32, -math.INF_F32, 1, 1, transmute(f32)u32(0x7fc00000)}
+	ids: [len(logits)]u32
+	weights: [len(logits)]f32
+	data := [?][]u8{slice.to_bytes(logits[:]), slice.to_bytes(ids[:]), slice.to_bytes(weights[:])}
+	buffers: [len(data)]Buffer
+	binds: [len(data)]^Buffer
+	uploaded_count := 0
+	defer for &buffer in buffers[:uploaded_count] {
+		destroy_buffer(&ctx, &buffer)
+	}
+	for bytes, index in data {
+		buffer, uploaded := qwen4_upload_raw(t, &ctx, bytes)
+		if !uploaded {
+			return
+		}
+		buffers[index] = buffer
+		binds[index] = &buffers[index]
+		uploaded_count += 1
+	}
+	if !qwen4_dispatch_single(t, &ctx, &pipeline, binds[:], &params, size_of(params), len(logits)/2) {
+		return
+	}
+	for index in 1 ..< len(data) {
+		testing.expect_value(t, download_bytes(&ctx, binds[index], data[index]), Vk_Error.None)
+	}
+	for id, index in ids {
+		testing.expect_value(t, id, u32(index) if index < 2 else max(u32))
+		testing.expect_value(t, weights[index], f32(0.5) if index < 2 else f32(0))
+	}
+}
+
+@(test)
 moe_resident_route_keeps_rank_and_heat_independent :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
@@ -1711,7 +1756,8 @@ moe_resident_route_keeps_rank_and_heat_independent :: proc(t: ^testing.T) {
 	entries: [6][5]u32
 	weights: [2]f32
 	gate: [1]f32
-	heat: [67]u32
+	heat: [68]u32
+	heat[67] = max(u32)
 	heat[64] = 8
 	data := [?][]u8{
 		slice.to_bytes(logits[:]), slice.to_bytes(resident[:]), slice.to_bytes(entries[:]),
@@ -1756,6 +1802,30 @@ moe_resident_route_keeps_rank_and_heat_independent :: proc(t: ^testing.T) {
 			expected = 8
 		}
 		testing.expect_value(t, count, expected)
+	}
+	previous := heat
+	previous[67] = max(u32)
+	invalid := [3]f32{math.QNAN_F32, -math.INF_F32, math.INF_F32}
+	for expert, index in ([3]int{64, 65, 67}) {
+		logits[expert] = invalid[index]
+		if !testing.expect_value(t, upload_bytes(&ctx, binds[0], data[0]), Vk_Error.None) ||
+		   !qwen4_dispatch_single(t, &ctx, &pipeline, binds[:], &params, size_of(params), 1) {
+			return
+		}
+		for output in 2 ..< len(data) {
+			if !testing.expect_value(t, download_bytes(&ctx, binds[output], data[output]), Vk_Error.None) {
+				return
+			}
+		}
+		testing.expect_value(t, heat, previous)
+		testing.expect_value(t, weights, [2]f32{})
+		testing.expect_value(t, gate[0], f32(0))
+		testing.expect_value(t, entries, [6][5]u32{
+			{0, 0, 0, 0, 0}, {0, 0, 0, 1, 0},
+			{0, 0, 7, 0, 0}, {0, 0, 7, 1, 0},
+			{0, 0, 10, 0, 0}, {0, 0, 10, 1, 0},
+		})
+		logits[expert] = 0
 	}
 }
 

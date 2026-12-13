@@ -171,7 +171,7 @@ test_qwen4_mtp_gpu_q4_projection_parity :: proc(t: ^testing.T) {
 	mtp_alloc(&state, &state.bufs.router_logits, 4*size_of(f32), .Device_Local)
 	mtp_alloc(&state, &state.bufs.gate_scalar, size_of(f32), .Readback)
 	mtp_alloc(&state, &gpu.entries, 6*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Device_Local)
-	mtp_alloc(&state, &gpu.heat_buffer, 3*size_of(u32), .Device_Local)
+	mtp_alloc(&state, &gpu.heat_buffer, 4*size_of(u32), .Device_Local)
 	mtp_alloc(&state, &gpu.weights, 2*size_of(f32), .Readback)
 	mtp_alloc(&state, &gpu.outputs, 2*ROWS*size_of(f32), .Readback)
 	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {

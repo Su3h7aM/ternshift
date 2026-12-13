@@ -1366,6 +1366,19 @@ qwen4_vk_hybrid_route_host :: proc(
 	return .None
 }
 
+@(private)
+qwen4_gpu_route_check :: proc(ids: []u32, experts: int) -> Qwen4_Vk_Hybrid_Error {
+	for expert in ids {
+		if expert == max(u32) {
+			return .Non_Finite_Logits
+		}
+		if expert >= u32(experts) {
+			return .Unsupported_Weights
+		}
+	}
+	return .None
+}
+
 // qwen4_vk_hybrid_route_plan consumes one block's route and resolves the
 // L1/L2 split: the selected experts, the compacted GPU weights, the CPU miss
 // refs and any promotions (uploads included) are all settled here, so the GPU
@@ -1389,11 +1402,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 
 	route_start := qwen4_vk_hybrid_tick(executor)
 	if precomputed_route {
-		for slot in 0 ..< top_k {
-			if int(executor.selected_ids_host[slot]) >= cfg.expert_count {
-				return 0, 0, .Unsupported_Weights
-			}
-		}
+		qwen4_gpu_route_check(executor.selected_ids_host[:top_k], cfg.expert_count) or_return
 	} else {
 		qwen4_vk_hybrid_route_host(
 			executor, layer, mixed[:width], 1, executor.router_ids_host,

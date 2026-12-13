@@ -47,10 +47,15 @@ fn route(
 	let scores = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let mask: u32 = 0;
 	let local_max = topk::LOWEST;
+	let invalid = false;
 	const for let part: u32 = 0; part < 4; part += 1 {
 		let expert = lane + part * 64;
 		thread if expert < pc.experts {
 			let score = logits[logits_base + expert];
+			thread if (std::float_bits_to_uint(score) & 0x7f800000) == 0x7f800000 {
+				invalid = true;
+				score = 0.0;
+			}
 			scores[part] = score;
 			local_max = std::max(local_max, score);
 			mask |= 1 << part;
@@ -69,13 +74,14 @@ fn route(
 			local_sum += mass;
 		}
 	}
-	let total = subgroups::reduce_sum_64(local_sum, lane, score_scratch);
+	// Each expert adds at most one. One invalid lane makes the row sum negative.
+	let total = subgroups::reduce_sum_64(invalid ? -(pc.experts as f32) : local_sum, lane, score_scratch);
+	thread if !(total > 0.0) {
+		mask = 0;
+		total = 1.0;
+	}
 	const for let part: u32 = 0; part < 4; part += 1 {
-		let probability = scores[part] / total;
-		scores[part] = probability;
-		thread if !(probability >= 0.0) {
-			mask &= ~(1 << part);
-		}
+		scores[part] /= total;
 	}
 	const if subgroups::SubgroupSpec.Mode != .Native {
 		subgroups::wg_barrier();
@@ -84,12 +90,14 @@ fn route(
 	let selected_sum: f32 = 0.0;
 	workgroup for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
 		let best = topk::select_64(scores, mask, lane, -1.0, score_scratch, index_scratch);
-		let expert = best.index == topk::MISSING ? 0 : best.index;
-		mask = clear_winner(mask, expert, lane);
+		thread if best.index != topk::MISSING {
+			mask = clear_winner(mask, best.index, lane);
+		}
 		thread if lane == 0 {
-			ids[top_base + rank] = expert;
-			result[top_base + rank] = std::float_bits_to_uint(best.score);
-			selected_sum += best.score;
+			let weight = best.index == topk::MISSING ? 0.0 : best.score;
+			ids[top_base + rank] = best.index;
+			result[top_base + rank] = std::float_bits_to_uint(weight);
+			selected_sum += weight;
 		}
 	}
 	thread if lane == 0 {
@@ -125,21 +133,38 @@ fn route_resident(
 	let scores = f32x4 { topk::LOWEST, topk::LOWEST, topk::LOWEST, topk::LOWEST };
 	let resident_mask: u32 = 0;
 	let heat_mask: u32 = 0;
+	let count: f32 = 0.0;
+	let invalid = false;
 	const for let part: u32 = 0; part < 4; part += 1 {
 		let expert = lane + part * 64;
 		thread if expert < pc.experts {
 			let value = logits[expert];
 			let bits = std::float_bits_to_uint(value);
-			scores[part] = (bits & 0x7f800000) == 0x7f800000 ? topk::LOWEST : value;
+			thread if (bits & 0x7f800000) == 0x7f800000 {
+				invalid = true;
+			}
+			scores[part] = value;
 			heat_mask |= 1 << part;
 			thread if resident[expert] != topk::MISSING {
 				resident_mask |= 1 << part;
+				count += 1.0;
 			}
 		}
 	}
 
+	let gate_logit = logits[pc.experts];
+	let available = subgroups::reduce_sum_64(invalid ? -(pc.experts as f32) : count, lane, score_scratch);
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+	let valid = available >= (pc.top_k as f32) && (std::float_bits_to_uint(gate_logit) & 0x7f800000) != 0x7f800000;
+	thread if !valid {
+		resident_mask = 0;
+		heat_mask = 0;
+	}
 	thread if lane == 0 {
-		shared_gate[0] = logits[pc.experts];
+		heat[pc.experts] = valid ? 0 : topk::MISSING;
+		shared_gate[0] = valid ? gate_logit : 0.0;
 	}
 	let peak = topk::LOWEST;
 	let total: f32 = 0.0;
@@ -166,6 +191,9 @@ fn route_resident(
 			}
 		} else if lane == 0 {
 			weights[rank] = 0.0;
+			write_entry(entries, rank, 0, rank);
+			write_entry(entries, pc.top_k + rank, pc.floor_bits, rank);
+			write_entry(entries, 2 * pc.top_k + rank, pc.floor_bits + pc.up_stride, rank);
 		}
 	}
 	thread if lane == 0 {

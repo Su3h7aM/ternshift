@@ -335,7 +335,9 @@ qwen4_vk_verify_graph_cpu :: proc(
 	cfg := &executor.weights.cfg
 	result := qwen4_vk_verify_graph_readback(graph, layer)
 	count := int(result[0])
-	if result[1] != 1 || count > tokens*cfg.expert_used_count {
+	entries := tokens*cfg.expert_used_count
+	if result[1] != 1 || count > entries {
+		qwen4_gpu_route_check(result[2+3*entries:][:entries], cfg.expert_count) or_return
 		return .Unsupported_Weights
 	}
 	elements := tokens*cfg.embedding_length

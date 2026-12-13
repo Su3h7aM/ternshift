@@ -439,6 +439,7 @@ qwen4_vk_decode_graph_cpu :: proc(
 	slots.cpu_miss_ns = 0
 	cpu_count := int(misses[0])
 	if misses[1] != 1 || cpu_count > top_k {
+		qwen4_gpu_route_check(misses[2+2*top_k:], cfg.expert_count) or_return
 		return .Unsupported_Weights
 	}
 	for slot in 0 ..< cpu_count {
@@ -677,11 +678,7 @@ qwen4_vk_decode_graph_run_predicated :: proc(
 			}
 			tail_queued = false
 		}
-		graph.pending = nil
-		qwen4_vk_decode_graph_cpu(executor, checked, state.scratch.mixed, scratch, pool) or_return
-		if qwen4_vk_decode_graph_readback(executor, checked)[0] == 0 {
-			return .Unsupported_Weights
-		}
+		qwen4_vk_decode_graph_resume(executor, checked, state.scratch.mixed, scratch, pool) or_return
 		graph.resumes += 1
 		checked += 1
 		queued = checked
@@ -694,6 +691,21 @@ qwen4_vk_decode_graph_run_predicated :: proc(
 		}
 	}
 	graph.pending = &graph.tail
+	return .None
+}
+
+@(private)
+qwen4_vk_decode_graph_resume :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, mixed: []f32, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
+) -> (err: Qwen4_Vk_Hybrid_Error) {
+	executor.decode_graph.pending = nil
+	defer if err != .None {
+		executor.trunk_bind.poisoned = true
+	}
+	qwen4_vk_decode_graph_cpu(executor, layer, mixed, scratch, pool) or_return
+	if qwen4_vk_decode_graph_readback(executor, layer)[0] == 0 {
+		return .Unsupported_Weights
+	}
 	return .None
 }
 

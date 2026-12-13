@@ -1027,6 +1027,9 @@ qwen4_mtp_vk_run_step :: proc(
 	partials: []u32
 	draft_prob: f32 = 1.0
 	if gpu_moe {
+		if mtp_host_u32(gpu.heat_buffer, dims.experts+1)[dims.experts] != 0 {
+			return {}, .Non_Finite_Logits
+		}
 		winner := mtp_host_u32(gpu.winner, 4)
 		partials = winner[:2]
 		draft_prob = transmute(f32)winner[2]
@@ -1283,6 +1286,14 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 	switch state.router_mode {
 	case .Q8_0_GPU:
 		mem.copy(&state.route_ids[0], b.router_ids.mapped, top*size_of(i32))
+		for expert in state.route_ids[:top] {
+			if expert == -1 {
+				return .Non_Finite_Logits
+			}
+			if expert < 0 || int(expert) >= dims.experts {
+				return .Invalid_Argument
+			}
+		}
 		mem.copy(&state.route_weights[0], b.router_weights.mapped, top*size_of(f32))
 	case .Q8_0_Host:
 		if !qwen4_router_cpu_quantized_route_batch(
