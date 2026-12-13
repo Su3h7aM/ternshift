@@ -227,8 +227,7 @@ export struct KScales {
 	nbias_high: f32x4,
 }
 
-// Two neighbouring 6-bit fields of the 12 packed Q4_K/Q5_K scale bytes as one u16.
-export fn scale_pair(scales: u32x3, index: u32) -> u32 {
+fn scale_pair(scales: u32x3, index: u32) -> u32 {
 	let word = index < 4 ? scales.x : (index < 8 ? scales.y : scales.z);
 	return (word >> ((index & 3) * 8)) & 0xffff;
 }
@@ -258,7 +257,25 @@ export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
 		mn_low = ((min_pair >> 4) & 0x0f) | ((min_top & 0xc0) >> 2);
 		mn_high = (((min_pair >> 8) >> 4) & 0x0f) | (((min_top >> 8) & 0xc0) >> 2);
 	}
+	return expand_k_scales(dm, sc_low, sc_high, mn_low, mn_high);
+}
 
+export fn decode_aligned_k_scales(header: u32x4, chunk: u32) -> KScales {
+	let dm = std::unpack_half2x16(header.x);
+	let shift = (chunk & 1) * 16;
+	let scales = header.y >> shift;
+	let mins = header.z >> shift;
+	let extra = header.w >> shift;
+	let scale_pair = chunk < 2 ? scales : (extra & 0x0f0f) | ((scales >> 2) & 0x3030);
+	let min_pair = chunk < 2 ? mins : ((extra >> 4) & 0x0f0f) | ((mins >> 2) & 0x3030);
+	let sc_low = scale_pair & 0x3f;
+	let sc_high = (scale_pair >> 8) & 0x3f;
+	let mn_low = min_pair & 0x3f;
+	let mn_high = (min_pair >> 8) & 0x3f;
+	return expand_k_scales(dm, sc_low, sc_high, mn_low, mn_high);
+}
+
+fn expand_k_scales(dm: f32x2, sc_low: u32, sc_high: u32, mn_low: u32, mn_high: u32) -> KScales {
 	let sl = dm.x * (sc_low as f32);
 	let sh = dm.x * (sc_high as f32);
 	let nl = -(dm.y * (mn_low as f32));

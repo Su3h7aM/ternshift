@@ -735,3 +735,47 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	}
 }
+
+struct AlignedBindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32x4,
+	[[storage(1)]] input_data: [array; _]f32x4,
+	[[storage(2)]] output_data: [array; _]f32,
+	[[storage(3)]] aux: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let pc = cs.pc;
+	workgroup if pc.n == 0 { return; }
+	let log2 = pc.arg3 & 31;
+	let weight_base: u32 = 0;
+	let input_base: u32 = 0;
+	let output_base = pc.arg2;
+	const if GemvSpec.Op == .ExpertDown {
+		log2 = pc.arg4;
+		let entry = (pc.arg2 + wg.id.y) * 5;
+		let slot = cs.aux[entry + 3];
+		weight_base = cs.aux[entry + 2];
+		input_base = (slot * pc.arg3) >> 2;
+		output_base = slot * pc.arg5;
+	}
+	let lane = wg.thread.id.x;
+	let lanes: u32 = 1 << log2;
+	let lane_unit = lane & (lanes - 1);
+	let row_base = (wg.id.x * (64 >> log2) + (lane >> log2)) * 4;
+	let rows: u32x4;
+	const for let index: u32 = 0; index < 4; index += 1 {
+		rows[index] = std::min(row_base + index, pc.n - 1);
+	}
+	let sums: f32x4;
+	const if GemvSpec.Format == .Q5_K {
+		sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
+			lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS);
+	} else {
+		sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
+			lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS);
+	}
+	let scratch: workgroup [array; 64]f32x4;
+	store_dense_col(&cs.output_data, &scratch, sums, pc.n, output_base, row_base, 4, lane, lane_unit, lanes, 0);
+}

@@ -249,6 +249,52 @@ fn decode_k_word(slice: KSlice, component: u32, shift: u32, const FMT: quant_dec
 	}
 }
 
+export fn strip_aligned_k(
+	weights: &storage [array; _]u32x4, x: &storage [array; _]f32x4,
+	rows: u32x4, weight_base: u32, x_base: u32, start: u32, limit: u32, step: u32,
+	const FMT: quant_decode::Format, const BLOCK_VECTORS: u32,
+) -> f32x4 {
+	let bases = rows * ((limit >> 3) * BLOCK_VECTORS) + weight_base;
+	let accum: [array; 4]f32x4;
+	const for let row: u32 = 0; row < 4; row += 1 {
+		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	for let unit: u32 = start; unit < limit; unit += step {
+		let input = activation_strip(x, x_base, unit, FMT);
+		let sub = unit & 7;
+		let offset = (unit >> 3) * BLOCK_VECTORS;
+		const for let row: u32 = 0; row < 4; row += 1 {
+			let base = bases[row] + offset;
+			let slice: KSlice;
+			slice.scales = quant_decode::decode_aligned_k_scales(weights[base], sub >> 1);
+			slice.packed = weights[base + (BLOCK_VECTORS - 8) + sub];
+			const if FMT == .Q5_K {
+				slice.planes = weights[base + 1 + (sub & 1)];
+			} else {
+				slice.planes = u32x4 { 0, 0, 0, 0 };
+			}
+			const for let word: u32 = 0; word < 4; word += 1 {
+				let decoded = decode_k_word(slice, word, sub & 6, FMT);
+				const if FMT == .Q5_K {
+					accum[row] = quant_decode::accumulate_k_word_vec4(decoded, input[word], input[word + 4], accum[row]);
+				} else {
+					accum[row].x = quant_decode::accumulate_k_word_scalar(decoded, input[word], input[word + 4], accum[row].x);
+				}
+			}
+		}
+	}
+	let result: f32x4;
+	const for let row: u32 = 0; row < 4; row += 1 {
+		let sum = accum[row];
+		const if FMT == .Q5_K {
+			result[row] = sum.x + sum.y + sum.z + sum.w;
+		} else {
+			result[row] = sum.x;
+		}
+	}
+	return result;
+}
+
 fn fold_k_rows(
 	w0: quant_decode::KWord, w1: quant_decode::KWord, w2: quant_decode::KWord, w3: quant_decode::KWord,
 	lo: f32x4, hi: f32x4, acc: f32x4, const FMT: quant_decode::Format,

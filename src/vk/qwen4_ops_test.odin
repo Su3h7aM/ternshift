@@ -684,6 +684,123 @@ qwen4_iq_lowbit_gemv_shaders_match_cpu :: proc(t: ^testing.T) {
 	}
 }
 
+Qwen4_Test_Expert_Entry :: struct {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+Qwen4_Test_Down_Params :: struct {
+	n:                  u32,
+	k:                  u32,
+	table_base:         u32,
+	act_stride:         u32,
+	lanes_per_row_log2: u32,
+	out_stride:         u32,
+}
+
+@(test)
+qwen4_expert_down_q4_k_q5_k_matches_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("Skipping expert down test. Vulkan initialization failed (%s).", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	n :: 7
+	k :: 768
+	act_stride :: k + 4
+	out_stride :: n + 5
+	table_base :: 1
+	slots :: [?]int{2, 0, 1}
+	blocks_per_expert :: n * (k / quant.QK_K)
+	slab_offset :: 48
+	sentinel :: -12345.0
+	params := Qwen4_Test_Down_Params{
+		n = n, k = k, table_base = table_base, act_stride = act_stride,
+		lanes_per_row_log2 = 3, out_stride = out_stride,
+	}
+	activations: [len(slots) * act_stride]f32
+	qwen4_fill_random(activations[:], 0x4375, 0.5)
+	input_buf, input_ok := qwen4_upload_f32(t, &ctx, activations[:])
+	if !input_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &input_buf)
+
+	formats :: [?]string{"q4_k", "q5_k"}
+	suffixes :: [?]string{"", "_portable"}
+	for format in formats {
+		block_bytes := format == "q4_k" ? size_of(quant.Block_Q4_K) : size_of(quant.Block_Q5_K)
+		expert_bytes := blocks_per_expert * block_bytes
+		slab := make([]u8, slab_offset + len(slots) * expert_bytes)
+		defer delete(slab)
+		weights := slab[slab_offset:]
+		if format == "q4_k" {
+			fill_gemv_q4(slice.reinterpret([]quant.Block_Q4_K, weights))
+		} else {
+			fill_gemv_q5(slice.reinterpret([]quant.Block_Q5_K, weights))
+		}
+		entries: [table_base + len(slots)]Qwen4_Test_Expert_Entry
+		initial: [len(slots) * out_stride]f32
+		slice.fill(initial[:], f32(sentinel))
+		want := initial
+		for slot, expert in slots {
+			offset := slab_offset + expert * expert_bytes
+			entries[table_base + expert] = {down = u32(offset / 16), slot = u32(slot)}
+			raw := slab[offset:offset + expert_bytes]
+			input := activations[slot * act_stride:][:k]
+			output := want[slot * out_stride:][:n]
+			if format == "q4_k" {
+				reference_gemv_q4(slice.reinterpret([]quant.Block_Q4_K, raw), input, n, k, output)
+			} else {
+				reference_gemv_q5(slice.reinterpret([]quant.Block_Q5_K, raw), input, n, k, output)
+			}
+		}
+		weight_buf, weight_ok := qwen4_upload_raw(t, &ctx, slab, GEMV_WEIGHT_TAIL_BYTES)
+		if !weight_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &weight_buf)
+		table_buf, table_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(entries[:]))
+		if !table_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &table_buf)
+
+		for suffix in suffixes {
+			name := fmt.tprintf("gemv_expert_%s_down%s.spv", format, suffix)
+			pipeline, ok := qwen4_pipeline_create(t, &ctx, name, 4, size_of(params))
+			if !ok {
+				continue
+			}
+			defer qwen4_pipeline_destroy(&ctx, &pipeline)
+			out_buf, out_ok := qwen4_upload_f32(t, &ctx, initial[:])
+			if !out_ok {
+				return
+			}
+			defer destroy_buffer(&ctx, &out_buf)
+			buffers := []^Buffer{&weight_buf, &input_buf, &out_buf, &table_buf}
+			if !qwen4_dispatch_single(t, &ctx, &pipeline, buffers, &params, size_of(params), 1, len(slots)) {
+				continue
+			}
+			got, downloaded := qwen4_download_f32(t, &ctx, &out_buf, len(want))
+			defer delete(got)
+			if !downloaded {
+				continue
+			}
+			for expected, index in want {
+				tolerance := index % out_stride < n ? 1e-4 * max(1.0, math.abs(expected)) : 0
+				testing.expectf(t, math.abs(got[index] - expected) <= tolerance,
+					"%s output[%d] got %v, expected %v", name, index, got[index], expected)
+			}
+		}
+	}
+}
+
 @(test)
 qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 	ctx: Compute_Context
@@ -693,13 +810,6 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 
-	Expert_Entry :: struct {
-		gate:      u32,
-		up:        u32,
-		down:      u32,
-		slot:      u32,
-		input_row: u32,
-	}
 	Gate_Up_Params :: struct {
 		n:                   u32,
 		k:                   u32,
@@ -707,14 +817,6 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 		out_stride:          u32,
 		lanes_per_row_log2:  u32,
 		format:              u32,
-	}
-	Down_Params :: struct {
-		n:                   u32,
-		k:                   u32,
-		table_base:          u32,
-		act_stride:          u32,
-		lanes_per_row_log2:  u32,
-		out_stride:          u32,
 	}
 
 	align16 :: proc(n: int) -> int {
@@ -747,7 +849,7 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 	slab := make([]u8, slab_bytes)
 	defer delete(slab)
 
-	entries := [experts]Expert_Entry{}
+	entries := [experts]Qwen4_Test_Expert_Entry{}
 	for e in 0 ..< experts {
 		base := e * (2 * gate_stride + down_stride)
 		gate_off := base
@@ -756,7 +858,7 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 		fill_iq1_s_blocks(slab[gate_off:gate_off+gate_bytes], e*100+1)
 		fill_iq1_s_blocks(slab[up_off:up_off+gate_bytes], e*100+37)
 		fill_iq1_s_blocks(slab[down_off:down_off+down_bytes], e*100+73)
-		entries[e] = Expert_Entry{
+		entries[e] = Qwen4_Test_Expert_Entry{
 			gate      = u32(gate_off / 16),
 			up        = u32(up_off / 16),
 			down      = u32(down_off / 16),
@@ -812,7 +914,7 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &gate_up_pipe)
-	down_pipe, dn_ok := qwen4_pipeline_create(t, &ctx, "gemv_expert_iq1_s_down.spv", 4, u32(size_of(Down_Params)))
+	down_pipe, dn_ok := qwen4_pipeline_create(t, &ctx, "gemv_expert_iq1_s_down.spv", 4, u32(size_of(Qwen4_Test_Down_Params)))
 	if !dn_ok {
 		return
 	}
@@ -861,7 +963,7 @@ qwen4_moe_batched_iq1_s_matches_cpu :: proc(t: ^testing.T) {
 		cmd_cancel(&command)
 		return
 	}
-	dn_params := Down_Params{
+	dn_params := Qwen4_Test_Down_Params{
 		n                  = hidden,
 		k                  = inter,
 		table_base         = 0,
