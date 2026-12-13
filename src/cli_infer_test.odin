@@ -203,6 +203,25 @@ mtp_acceptance_counts_skipped_drafts :: proc(t: ^testing.T) {
 }
 
 @(test)
+run_slab_limit_preserves_auto_and_mtp :: proc(t: ^testing.T) {
+	cases := []struct {
+		args: []string,
+		limit, drafts: int,
+	}{
+		{[]string{"model.gguf"}, 0, 0},
+		{[]string{"model.gguf", "--slab-limit=0"}, 0, 0},
+		{[]string{"model.gguf", "--slab-limit", "32", "--mtp=2"}, 32, 2},
+		{[]string{"model.gguf", fmt.tprintf("--slab-limit=%d", max(int))}, max(int), 0},
+	}
+	for config in cases {
+		options := run_options(config.args)
+		defer options_destroy(&options)
+		testing.expect_value(t, option_slab_limit(&options), config.limit)
+		testing.expect_value(t, option_mtp_drafts(&options), config.drafts)
+	}
+}
+
+@(test)
 mtp_option_parses_draft_count :: proc(t: ^testing.T) {
 	max_str := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
 	cases := [?]struct {

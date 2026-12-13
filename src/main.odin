@@ -93,6 +93,7 @@ usage:
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
+      [--slab-limit N]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
       [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
@@ -146,6 +147,8 @@ options:
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
+  --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
+      The default (0) lets the engine choose the size automatically.
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
       runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
   --mtp N opts into experimental speculative decoding predicting N draft tokens
@@ -338,6 +341,14 @@ option_int :: proc(options: ^Options, name: string, fallback: int) -> int {
 		fail(fmt.tprintf("option --%s needs an integer, got %q", name, value))
 	}
 	return parsed
+}
+
+option_slab_limit :: proc(options: ^Options) -> int {
+	limit := option_int(options, "slab-limit", 0)
+	if limit < 0 {
+		fail("--slab-limit must be nonnegative")
+	}
+	return limit
 }
 
 // option_f32 returns a floating point option, or `fallback` when absent.

@@ -226,10 +226,9 @@ command_dump_logits :: proc(args: []string) {
 	)
 }
 
-// command_run generates text from `--prompt`, streaming UTF-8 to stdout and the
-// throughput block to stderr.
-command_run :: proc(args: []string) {
-	options := options_parse(
+@(private)
+run_options :: proc(args: []string) -> Options {
+	return options_parse(
 		args,
 		[]string{
 			NGRAM_OPTION,
@@ -245,6 +244,7 @@ command_run :: proc(args: []string) {
 			"device",
 			"profile",
 			"profile-vk",
+			"slab-limit",
 			"mtp",
 			"draft",
 			"metrics",
@@ -256,6 +256,12 @@ command_run :: proc(args: []string) {
 			FREEZE_RESIDENCY_OPTION,
 		},
 	)
+}
+
+// command_run generates text from `--prompt`, streaming UTF-8 to stdout and the
+// throughput block to stderr.
+command_run :: proc(args: []string) {
+	options := run_options(args)
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -269,6 +275,7 @@ command_run :: proc(args: []string) {
 		fail("--system needs --chat")
 	}
 	max_tokens := option_int(&options, "max-tokens", 64)
+	slab_limit := option_slab_limit(&options)
 	threads := option_threads(&options)
 	ctx := option_int(&options, "ctx", DEFAULT_CTX)
 	device := option_device(&options)
@@ -309,6 +316,7 @@ command_run :: proc(args: []string) {
 		path, ctx, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
 		qwen4_mtp = mtp_drafts > 0,
+		qwen4_slab_limit = slab_limit,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 	)
 	if !opened {

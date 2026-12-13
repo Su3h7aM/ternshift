@@ -200,7 +200,7 @@ command_bench :: proc(args: []string) {
 
 	prompt_tokens := option_int(&options, "pp", 512)
 	gen_tokens := option_int(&options, "tg", 128)
-	slab_limit := option_int(&options, "slab-limit", 0)
+	slab_limit := option_slab_limit(&options)
 	threads := option_threads(&options)
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
@@ -212,9 +212,6 @@ command_bench :: proc(args: []string) {
 	}
 	if gen_tokens > max(int)-prompt_tokens {
 		fail("--pp plus --tg overflows the context size")
-	}
-	if slab_limit < 0 {
-		fail("--slab-limit must be nonnegative")
 	}
 
 	vram_before, vram_known := vram_used_bytes()
