@@ -363,7 +363,7 @@ link_decoded :: proc(
 	if !link.lower_for_target(&linked, entry, lowering_flags(target.options), &collected) {
 		return fail(&collected, allocator, .Lower_Failed)
 	}
-	iface, iface_ok := link.build_entry_interface(&linked, entry, "", opts.locator, &collected, allocator)
+	iface, iface_ok := link.build_entry_interface(&linked, entry, opts.export_name, opts.locator, &collected, allocator)
 	if !iface_ok { return fail(&collected, allocator, .Interface_Failed) }
 	defer free_interface(&iface, allocator)
 	if iface.export_name == 0 {

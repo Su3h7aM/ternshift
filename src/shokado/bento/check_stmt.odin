@@ -161,13 +161,37 @@ check_stmt :: proc(c: ^Checker, id: Node_Id) {
 }
 
 check_attributed :: proc(c: ^Checker, id: Node_Id, data: Attributed) {
-	attrs := parse_attrs(c, data.attrs, .Block)
 	inner := c.ast.nodes[data.node].data
+	_, is_let := inner.(Let)
+	attrs := parse_attrs(c, data.attrs, .Let if is_let else .Block)
 	_, is_block := inner.(Block)
 	saved_math, saved_policy := c.fn.math, c.fn.math_policy
 	if math, ok := attrs.math.?; ok {
 		if !is_block { error_at(c, id, "'math' applies to a block") }
 		c.fn.math, c.fn.math_policy = math, .Explicit_Flags if card(math) != 0 else .Explicit_Strict
+	}
+	if attrs.zero_init {
+		if let_data, has_let := inner.(Let); has_let {
+			if binding, is_binding := c.ast.nodes[let_data.binding].data.(Binding); is_binding {
+				if let_data.value != NIL {
+					error_at(c, id, "a zero-initialized workgroup variable has no initializer")
+				}
+				is_workgroup := false
+				if binding.type != NIL {
+					if space_type, is_space := c.ast.nodes[binding.type].data.(Type_Space); is_space {
+						if space, found := space_from_name(space_type.space); found && space == .Workgroup { is_workgroup = true }
+					}
+				}
+				if !is_workgroup {
+					error_at(c, id, "'zero_init' applies to a 'workgroup' variable")
+				}
+			} else {
+				error_at(c, id, "'zero_init' applies to a single workgroup variable")
+			}
+			c.r.zero_init[data.node] = true
+		} else {
+			error_at(c, id, "'zero_init' applies to a workgroup variable")
+		}
 	}
 	c.r.math[data.node] = ir.math_flags_resolve(c.fn.math_policy, c.fn.math, saved_math)
 	check_stmt(c, data.node)
@@ -254,6 +278,11 @@ add_local :: proc(c: ^Checker, id: Node_Id, local: Local) {
 }
 
 check_local_const :: proc(c: ^Checker, id: Node_Id, data: Const) {
+	for attr_id in ast_list(c.ast, data.info.attrs) {
+		if attr, ok := c.ast.nodes[attr_id].data.(Attr); ok && attr.name == "spec_id" {
+			error_at(c, attr_id, "'spec_id' applies only to a module-scope constant")
+		}
+	}
 	declared: ir.Type_Id
 	if data.type != NIL { declared = resolve_type(c, data.type) }
 	value := check_expr(c, data.value, {want = declared})

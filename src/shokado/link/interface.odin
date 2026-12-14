@@ -4,6 +4,15 @@ import "core:mem"
 import "core:slice"
 import "../ir"
 
+// Bento encodes a source [[spec_id(0)]] with a nonzero sentinel because IR
+// reserves Spec_Const_Id 0 as nil; map it back to SpecId 0 at the interface.
+SPEC_ZERO_ID :: ir.Spec_Const_Id(0x8000_0000)
+
+spec_constant_id :: proc(id: ir.Spec_Const_Id) -> u32 {
+	if id == SPEC_ZERO_ID { return 0 }
+	return u32(id)
+}
+
 Binding_Locator :: struct {
 	data: rawptr,
 	locate: proc(data: rawptr, global_name: string, kind: ir.Address_Space, raw_binding: u32) -> (set: u32, binding: u32, ok: bool),
@@ -224,7 +233,7 @@ build_entry_interface :: proc(mod: ^ir.Module, entry: ir.Func_Id, export_name: s
 			append(&workgroup_vars, ir.Workgroup_Var{id, global.name, global.type, layout.size, layout.alignment, global.zero_init})
 		case ir.Spec_Const_Binding:
 			interface_type(&builder, global.type)
-			append(&spec_constants, ir.Interface_Spec_Constant{binding.id, u32(binding.id), global.name, global.type, global.initializer})
+			append(&spec_constants, ir.Interface_Spec_Constant{binding.id, spec_constant_id(binding.id), global.name, global.type, global.initializer})
 		case nil:
 			return {}, link_error(mod, diags, global.span, "live global is missing its binding")
 		}

@@ -286,6 +286,12 @@ check_unary :: proc(c: ^Checker, id: Node_Id, data: Unary) -> Ty {
 		error_at(c, id, "unknown operator")
 		return poison_ty(c)
 	}
+	if operand.val.kind == .Spec && lanes == 0 {
+		// A specialization constant stays a constant operand: the emitted
+		// instruction reads the OpSpecConstant, not a folded value.
+		result.val = {}
+		return result
+	}
 	if operand.val.kind == .Sym && lanes == 0 {
 		// A symbolic (feature) operand has no concrete value to fold with:
 		// its Const_Val lanes are zero, so folding here would silently
@@ -534,6 +540,7 @@ compare_values :: proc(c: ^Checker, id: Node_Id, op: Token_Kind, lhs, rhs: Ty, t
 		result.val = make_symbolic(c, .Equal if op == .Eq else .Not_Equal, lhs, rhs, type)
 		return result
 	}
+	if lhs.val.kind == .Spec || rhs.val.kind == .Spec { return result }
 	if lhs.val.kind != .None && rhs.val.kind != .None {
 		equal := lhs.val.i == rhs.val.i
 		result.val = const_bool(equal if op == .Eq else !equal)
@@ -890,7 +897,7 @@ check_compound :: proc(c: ^Checker, id: Node_Id, data: Compound, ctx: Expr_Ctx) 
 	add :: proc(result: ^Ty, values: ^[dynamic]Const_Val, known: ^bool, ty: Ty) {
 		result.comptime &&= ty.comptime
 		result.uniformity = max(result.uniformity, ty.uniformity)
-		if ty.val.kind == .None || !ty.comptime { known^ = false }
+		if ty.val.kind == .None || ty.val.kind == .Spec || !ty.comptime { known^ = false }
 		append(values, ty.val)
 	}
 	switch data in ir.type_get(c.types, type) {
@@ -998,7 +1005,7 @@ check_compound :: proc(c: ^Checker, id: Node_Id, data: Compound, ctx: Expr_Ctx) 
 			result.comptime &&= ty.comptime
 			result.uniformity = max(result.uniformity, ty.uniformity)
 			slots[field_index] = ty.val
-			if ty.val.kind == .None || !ty.comptime { known = false }
+			if ty.val.kind == .None || ty.val.kind == .Spec || !ty.comptime { known = false }
 		}
 		for field, i in data.fields {
 			if !filled[i] && field.context_kind == nil { known = false }

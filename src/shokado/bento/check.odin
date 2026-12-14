@@ -28,6 +28,7 @@ Sema_Result :: struct {
 	math: map[Node_Id]ir.Math_Flags, // by Fn, Block or entry body node
 	uniformity: map[Node_Id]ir.Uniformity, // the scope a region runs in
 	field_spaces: map[ir.Nominal_Id][]Maybe(ir.Address_Space), // where each field of a bound struct lives
+	zero_init: map[Node_Id]bool, // workgroup lets declared with [[zero_init]]
 	ok: bool,
 }
 
@@ -104,6 +105,7 @@ check :: proc(ast: ^AST, diagnostics: ^ir.Diagnostics, options: Options = {}, al
 	result.math = make(map[Node_Id]ir.Math_Flags)
 	result.uniformity = make(map[Node_Id]ir.Uniformity)
 	result.field_spaces = make(map[ir.Nominal_Id][]Maybe(ir.Address_Space))
+	result.zero_init = make(map[Node_Id]bool)
 
 	c := Checker {
 		r = result,
@@ -160,12 +162,12 @@ record :: proc(c: ^Checker, id: Node_Id, ty: Ty) {
 
 // ---- attributes ----
 
-Attr_Subject :: enum u8 {Fn, Entry, Type, Const, Struct, Field, Block}
+Attr_Subject :: enum u8 {Fn, Entry, Type, Const, Struct, Field, Block, Let}
 Attr_Subjects :: bit_set[Attr_Subject; u8]
 
 Attrs :: struct {
 	stage: Maybe(ir.Stage),
-	size: [3]u32,
+	size: ir.Local_Size,
 	size_count: int,
 	limit: Maybe(u32),
 	opcode: Maybe(ir.Op),
@@ -173,9 +175,11 @@ Attrs :: struct {
 	layout: ir.Layout_Rule,
 	operand: Maybe(u32),
 	ctx_kind: Maybe(ir.Context_Kind),
+	spec_id: Maybe(u32),
 	storage, constant, immediate, image, texture, sampler, location, attribute: Maybe(u32),
 	math: Maybe(ir.Math_Flags),
 	inline: Maybe(bool),
+	zero_init: bool,
 }
 
 @(rodata)
@@ -187,6 +191,8 @@ attr_table := [?]struct {
 	{"stage", {.Entry}, 1, 1},
 	{"workgroup_size", {.Entry}, 1, 3},
 	{"workgroup_limit", {.Entry}, 1, 1},
+	{"spec_id", {.Const}, 1, 1},
+	{"zero_init", {.Let}, 0, 0},
 	{"early_depth_test", {.Entry}, 0, 0},
 	{"export", {.Fn, .Entry, .Type, .Const}, 0, 0},
 	{"opcode", {.Fn}, 1, 1},
@@ -257,6 +263,34 @@ attr_u32 :: proc(c: ^Checker, arg: Node_Id) -> (value: u32, ok: bool) {
 	return u32(ty.val.i), true
 }
 
+// attr_workgroup_dimension reads one workgroup_size argument: a literal
+// integer or a u32 specialization constant.
+attr_workgroup_dimension :: proc(c: ^Checker, arg: Node_Id) -> (dimension: ir.Local_Size_Dimension, ok: bool) {
+	ty := check_expr(c, arg, {want = c.u32_type})
+	if is_poison(c, ty.type) { return nil, false }
+	if ty.comptime {
+		#partial switch ty.val.kind {
+		case .Int:
+			if ty.val.i < 0 || ty.val.i > i128(max(u32)) {
+				error_at(c, arg, "attribute value %v is out of range", ty.val.i)
+				return nil, false
+			}
+			value := u32(ty.val.i)
+			if value == 0 { error_at(c, arg, "workgroup size must not be zero") }
+			return value, true
+		case .Spec:
+			scalar, scalar_ok := type_scalar(c, ty.type)
+			if !scalar_ok || scalar != .U32 {
+				error_at(c, arg, "a workgroup size specialization constant must have type u32")
+				return nil, false
+			}
+			return ty.val.spec, true
+		}
+	}
+	error_at(c, arg, "expected a constant integer or u32 specialization constant")
+	return nil, false
+}
+
 attr_selector :: proc(c: ^Checker, arg: Node_Id) -> (name: string, ok: bool) {
 	selector, is_selector := c.ast.nodes[arg].data.(Selector)
 	if !is_selector {
@@ -279,13 +313,10 @@ apply_attr :: proc(c: ^Checker, id: Node_Id, attr: Attr, args: []Node_Id, attrs:
 		}
 	case "workgroup_size":
 		for arg, i in args {
-			if value, ok := attr_u32(c, arg); ok {
-				if value == 0 { error_at(c, arg, "workgroup size must not be zero") }
-				attrs.size[i] = value
-			}
+			if dimension, ok := attr_workgroup_dimension(c, arg); ok { attrs.size[i] = dimension }
 		}
 		attrs.size_count = len(args)
-		for i in len(args) ..< 3 { attrs.size[i] = 1 }
+		for i in len(args) ..< 3 { attrs.size[i] = u32(1) }
 	case "workgroup_limit":
 		if value, ok := attr_u32(c, args[0]); ok { attrs.limit = value }
 	case "opcode":
@@ -336,6 +367,10 @@ apply_attr :: proc(c: ^Checker, id: Node_Id, attr: Attr, args: []Node_Id, attrs:
 		case "location": attrs.location = value
 		case "attribute": attrs.attribute = value
 		}
+	case "spec_id":
+		if value, ok := attr_u32(c, args[0]); ok { attrs.spec_id = value }
+	case "zero_init":
+		attrs.zero_init = true
 	case "inline":
 		ty := check_expr(c, args[0], {want = c.b32_type})
 		if ty.comptime && ty.val.kind == .Bool { attrs.inline = ty.val.i != 0 }
@@ -1013,6 +1048,16 @@ resolve_enum_decl :: proc(c: ^Checker, decl: ^Decl) {
 	if decl.type == 0 { decl.type = c.poison_type }
 }
 
+// Zero is reserved as the nil Spec_Const_Id by the IR, so Bento encodes a
+// source [[spec_id(0)]] with this sentinel. link and spirv map it back to
+// SpecId 0. User ids stay below the sentinel.
+SPEC_ZERO_ID :: ir.Spec_Const_Id(0x8000_0000)
+
+spec_const_id :: proc(source_id: u32) -> ir.Spec_Const_Id {
+	if source_id == 0 { return SPEC_ZERO_ID }
+	return ir.Spec_Const_Id(source_id)
+}
+
 resolve_const_decl :: proc(c: ^Checker, decl: ^Decl) {
 	data := c.ast.nodes[decl.node].data.(Const)
 	decl.attrs = parse_attrs(c, decl.info.attrs, .Const)
@@ -1027,6 +1072,40 @@ resolve_const_decl :: proc(c: ^Checker, decl: ^Decl) {
 	decl.type, decl.val, decl.comptime = ty.type if ty.type != 0 else c.poison_type, ty.val, ty.comptime
 	if !is_poison(c, ty.type) && !ty.comptime {
 		error_at(c, data.value, "the value of a constant must be known at compile time")
+	}
+	if spec_source, is_spec := decl.attrs.spec_id.?; is_spec {
+		if spec_source >= u32(SPEC_ZERO_ID) {
+			error_at(c, decl.node, "specialization constant id %d is out of range", spec_source)
+		}
+		_, scalar := ir.type_get(c.types, decl.type).(ir.Scalar)
+		if !scalar && !is_poison(c, decl.type) {
+			error_at(c, data.type if data.type != NIL else decl.node, "a specialization constant must have a scalar type")
+		}
+		#partial switch ty.val.kind {
+		case .Int, .Float, .Bool:
+		case:
+			if !is_poison(c, ty.type) {
+				error_at(c, data.value, "the default of a specialization constant must be a known scalar")
+			}
+		}
+		if !is_poison(c, decl.type) {
+			module := c.module
+			initializer := const_id(c, ty.val, decl.type)
+			spec := spec_const_id(spec_source)
+			global := ir.global_add(module, {
+				name = ir.name_intern(module, decl.name),
+				type = decl.type,
+				binding = ir.Spec_Const_Binding{spec},
+				initializer = initializer,
+				span = ir.span_add(module, ast_span(c.ast, decl.node)),
+			})
+			if decl.info.exported {
+				append(&module.exports, ir.Export{ir.name_intern(module, decl.name), global, ir.span_add(module, ast_span(c.ast, decl.node))})
+			}
+			decl.val = {kind = .Spec, spec = spec}
+			decl.comptime = true
+		}
+		return
 	}
 	if ty.comptime && !is_poison(c, decl.type) {
 		module := c.module

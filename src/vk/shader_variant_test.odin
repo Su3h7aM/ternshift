@@ -178,3 +178,59 @@ timestamp_delta_handles_queue_counter_wrap :: proc(t: ^testing.T) {
 	testing.expect_value(t, timestamp_delta(0xffff_ffff_ffff_fffe, 1, 64), u64(3))
 	testing.expect_value(t, timestamp_delta(249, 4, 0), u64(0))
 }
+
+@(private = "file")
+spirv_words :: proc(instructions: [][]u32) -> [dynamic]u32 {
+	words := make([dynamic]u32, 0, 64, context.temp_allocator)
+	append(&words, 0x07230203, 0x00010500, 0, 16, 0)
+	for inst in instructions {
+		append(&words, inst[0] | u32(len(inst)) << 16)
+		append(&words, ..inst[1:])
+	}
+	return words
+}
+
+@(test)
+shader_variant_local_size_literal :: proc(t: ^testing.T) {
+	// OpExecutionMode %1 LocalSize 128 2 1
+	words := spirv_words({{16, 1, 17, 128, 2, 1}})
+	props := shader_properties(words[:])
+	testing.expect_value(t, props.local_size, [3]u32{128, 2, 1})
+	testing.expect_value(t, props.workgroup_x, u32(128))
+	testing.expect(t, !props.has_spec_local_size)
+	testing.expect_value(t, resolved_local_size(props, {{spec_id = 0, value = 9}}), [3]u32{128, 2, 1})
+}
+
+@(test)
+shader_variant_spec_constants :: proc(t: ^testing.T) {
+	// ids: 2 = u32, 3 = bool, 4 = spec 5 (default 77), 5 = true spec 6, 6 = false spec 7, 7 = undecorated
+	words := spirv_words({
+		{71, 4, 1, 5}, {71, 5, 1, 6}, {71, 6, 1, 7},
+		{21, 2, 32, 0}, {20, 3},
+		{50, 2, 4, 77}, {48, 3, 5}, {49, 3, 6}, {50, 2, 7, 5},
+	})
+	props := shader_properties(words[:])
+	testing.expect_value(t, props.spec_constant_count, u32(3))
+	testing.expect_value(t, props.spec_constants[0], Spec_Constant{id = 4, spec_id = 5, default = 77})
+	testing.expect_value(t, props.spec_constants[1], Spec_Constant{id = 5, spec_id = 6, default = 1, is_boolean = true})
+	testing.expect_value(t, props.spec_constants[2], Spec_Constant{id = 6, spec_id = 7, default = 0, is_boolean = true})
+}
+
+@(test)
+shader_variant_local_size_id :: proc(t: ^testing.T) {
+	// X = spec 3 (default 64), Y = spec 7 (default 2), Z = plain constant 1.
+	words := spirv_words({
+		{331, 1, 38, 4, 5, 6},
+		{71, 4, 1, 3}, {71, 5, 1, 7},
+		{21, 2, 32, 0},
+		{50, 2, 4, 64}, {50, 2, 5, 2}, {43, 2, 6, 1},
+	})
+	props := shader_properties(words[:])
+	testing.expect(t, props.has_spec_local_size)
+	testing.expect_value(t, props.local_size, [3]u32{64, 2, 1})
+	testing.expect_value(t, props.workgroup_x, u32(64))
+	testing.expect_value(t, props.local_size_spec_ids, [3]u32{3, 7, NO_SPEC_ID})
+	testing.expect_value(t, resolved_local_size(props), [3]u32{64, 2, 1})
+	overrides := []Spec_Override{{spec_id = 3, value = 256}, {spec_id = 99, value = 5}}
+	testing.expect_value(t, resolved_local_size(props, overrides), [3]u32{256, 2, 1})
+}

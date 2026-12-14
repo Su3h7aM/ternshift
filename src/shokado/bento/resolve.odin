@@ -364,7 +364,11 @@ env_from_ir :: proc(c: ^Checker, module: ^ir.Module, name: string) -> ^Module_En
 			global, ok := ir.global_get(module, target)
 			if !ok { free(decl); continue }
 			decl.kind, decl.type = .Const, global.type
-			if global.initializer != 0 { decl.val, decl.comptime = const_from_ir(&module.constants, &module.types, global.initializer), true }
+			if binding, is_spec := global.binding.(ir.Spec_Const_Binding); is_spec {
+				decl.val, decl.comptime = {kind = .Spec, spec = binding.id}, true
+			} else if global.initializer != 0 {
+				decl.val, decl.comptime = const_from_ir(&module.constants, &module.types, global.initializer), true
+			}
 		case ir.Func_Id:
 			function := ir.function_get(module, target)
 			if function == nil { free(decl); continue }

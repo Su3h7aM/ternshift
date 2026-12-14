@@ -213,7 +213,7 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 	for spec in iface.spec_constants {
 		scalar, bits, spec_ok := spec_constant_default(&ctx, spec)
 		if !spec_ok { return nil, .Unsupported }
-		id := emit_constant(&writer, scalar, bits, u32(spec.id))
+		id := emit_constant(&writer, scalar, bits, spec.constant_id)
 		if id == 0 { return nil, .Unsupported }
 		ctx.spec_ids[spec.id] = id
 	}
@@ -293,14 +293,14 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 		emit_op_words(&writer.entry_points, 15, entry_words[:])
 	}
 
-	// Local size: literal, or LocalSizeId when spec constants are used and
-	// maintenance4 (Vulkan 1.3+) is available.
+	// Local size: LocalSizeId when spec constants are used and maintenance4
+	// (Vulkan 1.3+) is available; otherwise fall back to the literal default
+	// values in OpExecutionMode LocalSize.
 	uses_spec_size := false
 	for dim in iface.local_size {
 		if _, is_spec := dim.(ir.Spec_Const_Id); is_spec { uses_spec_size = true }
 	}
-	if uses_spec_size {
-		if !target.options.maintenance4 { return nil, .Unsupported }
+	if uses_spec_size && target.options.maintenance4 {
 		words := make([dynamic]u32, writer.allocator)
 		defer delete(words)
 		append(&words, entry_id, 38)
@@ -315,15 +315,17 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 				if id == 0 {
 					scalar: ir.Scalar = .U32
 					bits: u64
+					constant_id := u32(value)
 					for spec in iface.spec_constants {
 						if spec.id == value {
 							loaded, loaded_bits, loaded_ok := spec_constant_default(&ctx, spec)
 							if !loaded_ok { return nil, .Unsupported }
 							scalar = loaded
 							bits = loaded_bits
+							constant_id = spec.constant_id
 						}
 					}
-					id = emit_constant(&writer, scalar, bits, u32(value))
+					id = emit_constant(&writer, scalar, bits, constant_id)
 					if id == 0 { return nil, .Unsupported }
 					ctx.spec_ids[value] = id
 				}
@@ -336,9 +338,23 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 	} else {
 		dims: [3]u32
 		for dim, index in iface.local_size {
-			value, is_literal := dim.(u32)
-			if !is_literal { return nil, .Invalid_Interface }
-			dims[index] = value
+			switch value in dim {
+			case u32:
+				dims[index] = value
+			case ir.Spec_Const_Id:
+				found := false
+				for spec in iface.spec_constants {
+					if spec.id != value { continue }
+					_, bits, default_ok := spec_constant_default(&ctx, spec)
+					if !default_ok || bits > u64(max(u32)) { return nil, .Invalid_Interface }
+					dims[index] = u32(bits)
+					found = true
+					break
+				}
+				if !found { return nil, .Invalid_Interface }
+			case:
+				return nil, .Invalid_Interface
+			}
 		}
 		emit_op(&writer.execution_modes, 16, entry_id, 17, dims[0], dims[1], dims[2])
 	}

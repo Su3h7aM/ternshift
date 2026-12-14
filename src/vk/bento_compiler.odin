@@ -14,7 +14,15 @@ Bento_Gen_Flag :: enum u32 {
 	Vk_Mixed_Float_Dot_Product,
 	Vk_Atomic_Float,
 	Vk_Signed_Zero_Inf_Nan_Preserve,
+	Vk_Float_Controls2,
+	Vk_Maintenance4,
+	Vk_Zero_Init_Workgroup_Memory,
+	Vk_Expect_Assume,
 }
+
+#assert(len(Bento_Gen_Flag) == len(shokado.Gen_Flag))
+#assert(size_of(Bento_Gen_Flags) == size_of(shokado.Gen_Flags))
+#assert(int(Bento_Gen_Flag.Vk_Expect_Assume) == int(shokado.Gen_Flag.Vk_Expect_Assume))
 
 Bento_Gen_Flags :: bit_set[Bento_Gen_Flag; u32]
 

@@ -36,6 +36,7 @@ VK_FLAGS :: [?]struct {
 	{"--vk-float-controls2", .Vk_Float_Controls2},
 	{"--vk-maintenance4", .Vk_Maintenance4},
 	{"--vk-zero-init-workgroup-memory", .Vk_Zero_Init_Workgroup_Memory},
+	{"--vk-zero-init-workgroup", .Vk_Zero_Init_Workgroup_Memory},
 	{"--vk-expect-assume", .Vk_Expect_Assume},
 }
 

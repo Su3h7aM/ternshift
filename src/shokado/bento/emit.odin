@@ -751,7 +751,7 @@ emit_binding :: proc(e: ^Emitter, id: Node_Id, data: Let, binding: Binding) {
 	if space == .Workgroup {
 		global := ir.global_add(e.mod, {
 			name = ir.name_intern(e.mod, binding.name), type = type, binding = ir.Workgroup_Binding{}, access = .Read_Write,
-			span = span_of(e, id),
+			zero_init = id in e.r.zero_init, span = span_of(e, id),
 		})
 		slot := emit_value(e, .GLOBAL, ref_type(e, type, .Workgroup, .Read_Write), global)
 		declare(e, {name = binding.name, kind = .Memory, type = type, operand = slot})

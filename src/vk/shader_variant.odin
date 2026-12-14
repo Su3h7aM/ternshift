@@ -33,13 +33,59 @@ workgroup_limit_x :: proc(caps: ^Device_Caps) -> u32 {
 	return min(caps.max_compute_workgroup_invocations, caps.max_compute_workgroup_size[0])
 }
 
+MAX_SPEC_CONSTANTS :: 16
+NO_SPEC_ID :: max(u32)
+
+// Spec_Constant is one decorated OpSpecConstant* with its default value.
+@(private)
+Spec_Constant :: struct {
+	id:         u32, // SPIR-V result id
+	spec_id:    u32, // SpecId decoration
+	default:    u32, // booleans are 0 or 1
+	is_boolean: bool,
+}
+
+// Spec_Override replaces the default of the specialization constant `spec_id`.
+@(private)
+Spec_Override :: struct {
+	spec_id: u32,
+	value:   u32,
+}
+
 @(private)
 Shader_Properties :: struct {
 	entry:               cstring,
 	push_bytes:          u32,
 	subgroup_operations: vulkan.SubgroupFeatureFlags,
-	workgroup_x:         u32,
+	workgroup_x:         u32, // local_size[0] with defaults applied
+	local_size:          [3]u32, // LocalSize, or LocalSizeId with default spec values
+	has_spec_local_size: bool,
+	local_size_spec_ids: [3]u32, // SpecId per axis, NO_SPEC_ID when the axis is a plain constant
+	spec_constants:      [MAX_SPEC_CONSTANTS]Spec_Constant,
+	spec_constant_count: u32,
 	shared_memory_bytes: u32,
+}
+
+// resolved_local_size returns the workgroup size after applying `overrides`
+// to the specialized axes. Literal LocalSize shaders ignore overrides.
+@(private)
+resolved_local_size :: proc(props: Shader_Properties, overrides: []Spec_Override = nil) -> [3]u32 {
+	size := props.local_size
+	if !props.has_spec_local_size {
+		return size
+	}
+	for axis in 0 ..< 3 {
+		spec_id := props.local_size_spec_ids[axis]
+		if spec_id == NO_SPEC_ID {
+			continue
+		}
+		for override in overrides {
+			if override.spec_id == spec_id {
+				size[axis] = override.value
+			}
+		}
+	}
+	return size
 }
 
 @(private)
@@ -58,6 +104,13 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	OP_TYPE_STRUCT :: 30
 	OP_TYPE_POINTER :: 32
 	OP_CONSTANT :: 43
+	OP_SPEC_CONSTANT_TRUE :: 48
+	OP_SPEC_CONSTANT_FALSE :: 49
+	OP_SPEC_CONSTANT :: 50
+	OP_DECORATE :: 71
+	OP_EXECUTION_MODE_ID :: 331
+	DECORATION_SPEC_ID :: 1
+	LOCAL_SIZE_ID_MODE :: 38
 	OP_FUNCTION :: 54
 	OP_VARIABLE :: 59
 	LOCAL_SIZE_MODE :: 17
@@ -69,8 +122,11 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	ptr_elem := make(map[u32]u32, 16, context.temp_allocator)
 	member_offsets := make(map[[2]u32]u32, 16, context.temp_allocator)
 	int_consts := make(map[u32]u32, 32, context.temp_allocator)
+	spec_ids := make(map[u32]u32, 8, context.temp_allocator)
+	local_size_ids: [3]u32
+	has_local_size_id: bool
 
-	for offset := SPIRV_HEADER_WORDS; offset < len(words); {
+	scan: for offset := SPIRV_HEADER_WORDS; offset < len(words); {
 		instruction := words[offset]
 		count := int(instruction >> 16)
 		if count == 0 || count > len(words) - offset {
@@ -97,7 +153,36 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 			}
 		case OP_EXECUTION_MODE:
 			if count == 6 && words[offset + 2] == LOCAL_SIZE_MODE {
-				properties.workgroup_x = words[offset + 3]
+				properties.local_size = {words[offset + 3], words[offset + 4], words[offset + 5]}
+			}
+		case OP_EXECUTION_MODE_ID:
+			if count == 6 && words[offset + 2] == LOCAL_SIZE_ID_MODE {
+				local_size_ids = {words[offset + 3], words[offset + 4], words[offset + 5]}
+				has_local_size_id = true
+			}
+		case OP_DECORATE:
+			if count == 4 && words[offset + 2] == DECORATION_SPEC_ID {
+				spec_ids[words[offset + 1]] = words[offset + 3]
+			}
+		case OP_SPEC_CONSTANT, OP_SPEC_CONSTANT_TRUE, OP_SPEC_CONSTANT_FALSE:
+			opcode := instruction & 0xffff
+			if count >= 3 {
+				constant := Spec_Constant{id = words[offset + 2], is_boolean = opcode != OP_SPEC_CONSTANT}
+				switch opcode {
+				case OP_SPEC_CONSTANT:
+					if count >= 4 {
+						constant.default = words[offset + 3]
+					}
+				case OP_SPEC_CONSTANT_TRUE:
+					constant.default = 1
+				}
+				if spec_id, decorated := spec_ids[constant.id]; decorated &&
+				   properties.spec_constant_count < MAX_SPEC_CONSTANTS {
+					constant.spec_id = spec_id
+					properties.spec_constants[properties.spec_constant_count] = constant
+					properties.spec_constant_count += 1
+				}
+				int_consts[constant.id] = constant.default
 			}
 		case OP_TYPE_INT, OP_TYPE_FLOAT:
 			if count >= 3 {
@@ -148,10 +233,23 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 				}
 			}
 		case OP_FUNCTION:
-			return
+			break scan
 		}
 		offset += count
 	}
+	if has_local_size_id {
+		properties.has_spec_local_size = true
+		for axis in 0 ..< 3 {
+			properties.local_size[axis] = int_consts[local_size_ids[axis]]
+			properties.local_size_spec_ids[axis] = NO_SPEC_ID
+			for constant in properties.spec_constants[:properties.spec_constant_count] {
+				if constant.id == local_size_ids[axis] {
+					properties.local_size_spec_ids[axis] = constant.spec_id
+				}
+			}
+		}
+	}
+	properties.workgroup_x = properties.local_size[0]
 	return
 }
 

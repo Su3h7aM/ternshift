@@ -9,7 +9,7 @@ import "core:strings"
 // or falls back to i32, f32 or b32.
 Lit_Kind :: enum u8 {None, Int, Float, Bool}
 
-Const_Kind :: enum u8 {None, Int, Float, Bool, Agg, Sym}
+Const_Kind :: enum u8 {None, Int, Float, Bool, Agg, Sym, Spec}
 
 // Const_Val is a folded compile-time value. Aggregates (vectors, arrays,
 // structs) hold their members in order. Sym is a feature expression that stays
@@ -21,6 +21,7 @@ Const_Val :: struct {
 	f: f64,
 	items: []Const_Val,
 	sym: ir.Expr_Id,
+	spec: ir.Spec_Const_Id,
 }
 
 const_int :: proc(value: i128) -> Const_Val { return {kind = .Int, i = value} }
@@ -67,9 +68,10 @@ round_float :: proc(scalar: ir.Scalar, value: f64) -> f64 {
 
 fold_scalar_binary :: proc(op: Token_Kind, a, b: Const_Val, shape: Fold_Shape, scalar: Maybe(ir.Scalar) = nil) -> (result: Const_Val, err: Fold_Error) {
 	if a.kind == .None || b.kind == .None { return {}, .Invalid }
-	// Symbolic (feature) and aggregate values have no concrete lanes to
-	// fold with; their numeric fields are zero and would fold as 0.
-	if a.kind == .Sym || b.kind == .Sym || a.kind == .Agg || b.kind == .Agg { return {}, .Invalid }
+	// Symbolic (feature), specialization and aggregate values have no
+	// concrete lanes to fold with; their numeric fields are zero and would
+	// fold as 0.
+	if a.kind == .Sym || b.kind == .Sym || a.kind == .Spec || b.kind == .Spec || a.kind == .Agg || b.kind == .Agg { return {}, .Invalid }
 	#partial switch op {
 	case .LAnd: return const_bool(a.i != 0 && b.i != 0), .None
 	case .LOr: return const_bool(a.i != 0 || b.i != 0), .None
@@ -124,7 +126,7 @@ fold_scalar_binary :: proc(op: Token_Kind, a, b: Const_Val, shape: Fold_Shape, s
 }
 
 fold_scalar_unary :: proc(op: Token_Kind, a: Const_Val, shape: Fold_Shape, scalar: Maybe(ir.Scalar) = nil) -> (Const_Val, bool) {
-	if a.kind == .None || a.kind == .Sym || a.kind == .Agg { return {}, false }
+	if a.kind == .None || a.kind == .Sym || a.kind == .Spec || a.kind == .Agg { return {}, false }
 	#partial switch op {
 	case .Sub:
 		if a.kind == .Float { return const_float(-a.f), true }
@@ -157,7 +159,7 @@ fold_cast :: proc(value: Const_Val, to: ir.Scalar) -> (Const_Val, bool) {
 			clamped := clamp(i128(math.trunc(value.f)), low, high)
 			return const_int(clamped), true
 		}
-	case .None, .Agg, .Sym:
+	case .None, .Agg, .Sym, .Spec:
 	}
 	return {}, false
 }
@@ -209,7 +211,7 @@ const_to_lanes :: proc(c: ^Checker, value: Const_Val, type: ir.Type_Id, lanes: ^
 		case .Float:
 			if info.class != .Float { return false }
 			append(lanes, float_bits(data, value.f))
-		case .None, .Agg, .Sym: return false
+		case .None, .Agg, .Sym, .Spec: return false
 		}
 		return true
 	case ir.Enum: return const_to_lanes(c, value, data.base, lanes)
@@ -265,6 +267,7 @@ float_from_bits :: proc(scalar: ir.Scalar, bits: u64) -> f64 {
 // const_from_ir decodes an interned constant back into a folded value.
 const_from_ir :: proc(table: ^ir.Const_Table, types: ^ir.Type_Table, id: ir.Const_Id) -> Const_Val {
 	constant := ir.const_get(table, id)
+	if spec, ok := constant.value.(ir.Spec_Const_Id); ok { return {kind = .Spec, spec = spec} }
 	literal, ok := constant.value.(ir.Literal)
 	if !ok { return {} }
 	at := 0
@@ -313,6 +316,7 @@ decode_items :: proc(types: ^ir.Type_Table, element: ir.Type_Id, count: int, lan
 // const_id interns a folded value as a constant of a type in this module.
 const_id :: proc(c: ^Checker, value: Const_Val, type: ir.Type_Id) -> ir.Const_Id {
 	if value.kind == .Sym { return ir.const_intern(&c.module.constants, c.types, type, value.sym) }
+	if value.kind == .Spec { return ir.const_intern(&c.module.constants, c.types, type, value.spec) }
 	if value.kind == .None { return 0 }
 	lanes := make([dynamic]u64, context.temp_allocator)
 	if !const_to_lanes(c, value, type, &lanes) { return 0 }
@@ -330,6 +334,7 @@ const_equal :: proc(a, b: Const_Val) -> bool {
 		}
 		return true
 	case .Sym: return a.sym == b.sym
+	case .Spec: return a.spec == b.spec
 	}
 	return a.i == b.i
 }
