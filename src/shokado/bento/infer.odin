@@ -386,7 +386,7 @@ try_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg, explicit: []ir.Type
 	for id, i in params {
 		param := c.ast.nodes[id].data.(Param)
 		if !param.is_const || param.name == "" { continue }
-		local := Local{kind = .Const_Param, name = param.name, type = cand.params[i], node = id, comptime = true, uniformity = .Const}
+		local := Local{kind = .Const_Param, name = param.name, type = cand.params[i], node = id, comptime = true, uniformity = .Const, position = u32(i) + 1}
 		if !args[i].open && args[i].ty.comptime && args[i].selector == "" {
 			value := coerce_quiet(c, args[i].ty, cand.params[i])
 			local.known, local.val = value.kind != .None, value
@@ -659,6 +659,7 @@ IR_Bindings :: struct {
 	types: map[ir.Type_Id]ir.Type_Id,
 	counts: map[ir.Type_Id]ir.Array_Count, // a size is known, or it is a const generic of the caller
 	spaces: map[ir.Type_Id]ir.Address_Space,
+	const_args: map[u32]ir.Array_Count, // the value of each `const` parameter by position, when known
 }
 
 // try_ir_candidate matches a function imported from the IR alone. Its signature
@@ -675,6 +676,7 @@ try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candid
 		types = make(map[ir.Type_Id]ir.Type_Id, context.temp_allocator),
 		counts = make(map[ir.Type_Id]ir.Array_Count, context.temp_allocator),
 		spaces = make(map[ir.Type_Id]ir.Address_Space, context.temp_allocator),
+		const_args = make(map[u32]ir.Array_Count, context.temp_allocator),
 	}
 	cand.params = make([]ir.Type_Id, len(args))
 	cand.const_params = make([]bool, len(args))
@@ -713,6 +715,15 @@ try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candid
 				cand.reason = "literal does not fit"
 				return
 			}
+		}
+	}
+	for param, i in signature.params {
+		arg := args[i]
+		if !cand.const_params[i] || arg.open || arg.selector != "" || !arg.ty.comptime { continue }
+		value := coerce_quiet(c, arg.ty, param)
+		#partial switch value.kind {
+		case .Int: if value.i >= 0 { bindings.const_args[u32(i)] = u64(value.i) }
+		case .Sym: bindings.const_args[u32(i)] = value.sym
 		}
 	}
 	for param, i in signature.params {
@@ -821,6 +832,16 @@ unify_ir :: proc(c: ^Checker, module: ^ir.Module, pattern: ir.Type_Id, actual: i
 	return xlate_type(c, module, pattern) == actual
 }
 
+// const_param_count gives the size an array takes from a `const` parameter of
+// an imported signature. An argument that is not known yet leaves the count as
+// the parameter, the way the syntax of the function would.
+const_param_count :: proc(c: ^Checker, module: ^ir.Module, param: ir.Type_Id, bindings: ^IR_Bindings) -> (count: ir.Array_Count, ok: bool) {
+	generic, is_param := ir.type_get(&module.types, param).(ir.Generic_Param)
+	if !is_param || generic.owner.decl & CONST_PARAM_OWNER == 0 { return nil, false }
+	if value, known := bindings.const_args[u32(generic.owner.decl & ~CONST_PARAM_OWNER)]; known { return value, true }
+	return xlate_type(c, module, param), true
+}
+
 subst_ir :: proc(c: ^Checker, module: ^ir.Module, type: ir.Type_Id, bindings: ^IR_Bindings) -> ir.Type_Id {
 	if type == 0 { return c.void_type }
 	#partial switch data in ir.type_get(&module.types, type) {
@@ -854,6 +875,7 @@ subst_ir :: proc(c: ^Checker, module: ^ir.Module, type: ir.Type_Id, bindings: ^I
 		if param, generic := count.(ir.Type_Id); generic {
 			bound: bool
 			count, bound = bindings.counts[param]
+			if !bound { count, bound = const_param_count(c, module, param, bindings) }
 			if !bound { return 0 }
 		}
 		return ir.type_intern(c.types, ir.Array{element, count}) if element != 0 else 0

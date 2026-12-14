@@ -71,8 +71,11 @@ emit_type :: proc(writer: ^Writer, table: ^ir.Type_Table, type: ir.Type_Id, layo
 		column := simple_type(writer, 23, emit_scalar(writer, scalar), u32(shape.rows))
 		return simple_type(writer, 24, column, u32(shape.columns))
 	case ir.Ref:
+		// Bento thread-space locals and references are function-scoped
+		// storage (Storage Class Function, 7), matching OpVariable from
+		// ALLOCA. Private (6) is only for module-scope private globals.
 		storage := [ir.Address_Space]u32{
-			.Thread = 6, .Workgroup = 4, .Storage = 12, .Constant = 2,
+			.Thread = 7, .Workgroup = 4, .Storage = 12, .Constant = 2,
 			.Image = 11, .Immediate = 9, .Uniform = 2, .Function = 7,
 		}
 		// Storage/uniform references carry a layout rule so an array

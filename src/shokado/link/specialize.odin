@@ -12,6 +12,10 @@ MAX_SPECIALIZATION_DEPTH :: 128
 @(private)
 Instance :: struct {
 	arguments: []ir.Generic_Arg,
+	// Constant operands for the callee's `const` value parameters, in parameter
+	// order (zero for a parameter that is not const or not known). Instantiation
+	// is per distinct set of these, because they steer `const if`/`const for`.
+	const_arguments: []ir.Const_Id,
 	function: ir.Func_Id,
 	active: bool,
 }
@@ -48,6 +52,9 @@ Function_Clone :: struct {
 	state: ^Specializer,
 	remap: Remap,
 	source, target: ^ir.Function,
+	// Constants bound to the entry block's `const` parameters for this
+	// instantiation, in parameter order. Other entries stay zero.
+	entry_constants: []ir.Const_Id,
 	work: [dynamic]Block_Key,
 	blocks: map[Block_Key]Block_Clone,
 	values: map[Value_Key]ir.Operand,
@@ -90,7 +97,7 @@ specialize_module :: proc(input: ^ir.Module, options: Link_Options, output: ^ir.
 		ir.diagnostic_add(diagnostics, .Error, {}, "instruction growth budget must be non-negative")
 		return false
 	}
-	entry.function = instantiate(&state, entry.function, nil, entry.span) or_return
+	entry.function = instantiate(&state, entry.function, nil, nil, entry.span) or_return
 	entry.span = remap_span(&state.base, entry.span)
 	if options.export_name != "" {
 		entry.export_name = ir.name_intern(output, options.export_name)
@@ -177,16 +184,18 @@ specialize_global :: proc(state: ^Specializer, id: ir.Global_Id) -> ir.Global_Id
 
 @(private)
 instantiate :: proc(state: ^Specializer, id: ir.Func_Id, arguments: []ir.Generic_Arg,
-                    span: ir.Span_Id) -> (ir.Func_Id, bool) {
+                    const_arguments: []ir.Const_Id, span: ir.Span_Id) -> (ir.Func_Id, bool) {
 	base := &state.base
 	source := ir.function_get(base.source, id)
 	if source == nil {
 		remap_error(base, span, "invalid specialization target")
 		return 0, false
 	}
-	// The resolved feature values are fixed for this cache's lifetime.
+	// The resolved feature values are fixed for this cache's lifetime. The
+	// constant value arguments are part of the key: two calls that pass
+	// different constants to `const` parameters produce different bodies.
 	for instance in state.instances[id] {
-		if !slice.equal(instance.arguments, arguments) { continue }
+		if !slice.equal(instance.arguments, arguments) || !slice.equal(instance.const_arguments, const_arguments) { continue }
 		if instance.active {
 			ir.diagnostic_addf(base.diagnostics, .Error, ir.span_get(base.source, span),
 				"specialization recursion cycle involving %q", ir.name_get(base.source, source.name))
@@ -202,6 +211,10 @@ instantiate :: proc(state: ^Specializer, id: ir.Func_Id, arguments: []ir.Generic
 	defer state.depth -= 1
 	signature, ok := ir.type_get(&base.source.types, source.signature).(ir.Signature)
 	if !ok || len(signature.generics) != len(arguments) {
+		remap_error(base, span, "specialization arguments do not match the callee signature")
+		return 0, false
+	}
+	if len(const_arguments) != 0 && len(const_arguments) != len(signature.params) + len(signature.contexts) {
 		remap_error(base, span, "specialization arguments do not match the callee signature")
 		return 0, false
 	}
@@ -223,11 +236,11 @@ instantiate :: proc(state: ^Specializer, id: ir.Func_Id, arguments: []ir.Generic
 	target.definition, target.primitive = source.definition, source.primitive
 	target.math, target.span = source.math, remap_span(&remap, source.span)
 	instance := new(Instance, base.scratch)
-	instance^ = {slice.clone(arguments, base.scratch), function, true}
+	instance^ = {slice.clone(arguments, base.scratch), slice.clone(const_arguments, base.scratch), function, true}
 	instances := &state.instances[id]
 	instances.allocator = base.scratch
 	append(instances, instance)
-	if source.definition == .Body && !specialize_body(state, remap, source, target) { return 0, false }
+	if source.definition == .Body && !specialize_body(state, remap, source, target, const_arguments) { return 0, false }
 	instance.active = false
 	return function, true
 }
@@ -290,10 +303,12 @@ satisfies_bound :: proc(types: ^ir.Type_Table, id: ir.Type_Id, bound: ir.Bound) 
 }
 
 @(private)
-specialize_body :: proc(state: ^Specializer, remap: Remap, source, target: ^ir.Function) -> bool {
+specialize_body :: proc(state: ^Specializer, remap: Remap, source, target: ^ir.Function,
+                        const_arguments: []ir.Const_Id = nil) -> bool {
 	scratch := remap.scratch
 	clone := Function_Clone{
 		state = state, remap = remap, source = source, target = target,
+		entry_constants = const_arguments,
 		work = make([dynamic]Block_Key, scratch),
 		blocks = make(map[Block_Key]Block_Clone, scratch),
 		values = make(map[Value_Key]ir.Operand, scratch),
@@ -343,6 +358,12 @@ ensure_block :: proc(clone: ^Function_Clone, key: Block_Key) -> Block_Clone {
 		clone.values[{param.value, key.iteration}] = value
 		if index == 0 && key.iteration != nil && key.source == key.iteration.body {
 			clone.values[{param.value, key.iteration}] = key.iteration.induction
+		}
+		// Entry-block parameters carry the constants the caller bound to the
+		// callee's `const` parameters, so folding sees them from the start.
+		if key.iteration == nil && key.source == clone.source.entry && index < len(clone.entry_constants) &&
+		   clone.entry_constants[index] != 0 {
+			clone.known[value] = clone.entry_constants[index]
 		}
 	}
 	block := Block_Clone{target = id}
@@ -442,6 +463,37 @@ compile_time_constant :: proc(clone: ^Function_Clone, operand: ir.Operand) -> ir
 	return 0
 }
 
+// const_call_arguments resolves a call's value operands to the constants
+// bound to the callee's `const` parameters (scope .Const in the signature,
+// or a parameter whose entry-block uniformity is .Const). The result aligns
+// with the callee's params followed by its contexts; entries for parameters
+// that are not const, or whose argument is not a known constant, stay zero.
+// A nil result means plain instantiation: no state has to key on constants.
+@(private)
+const_call_arguments :: proc(clone: ^Function_Clone, callee: ^ir.Function, operands: []ir.Operand) -> []ir.Const_Id {
+	if callee == nil { return nil }
+	signature, ok := ir.type_get(&clone.remap.source.types, callee.signature).(ir.Signature)
+	if !ok { return nil }
+	checked := len(signature.params) + len(signature.contexts)
+	if checked == 0 || len(operands) != checked { return nil }
+	entry_block := ir.block_get(callee, callee.entry)
+	arguments := make([]ir.Const_Id, checked, clone.remap.scratch)
+	bound := false
+	for index in 0 ..< checked {
+		is_const := index < len(signature.params) && index in signature.const_params
+		if !is_const && entry_block != nil && index < len(entry_block.params) {
+			is_const = entry_block.params[index].uniformity == .Const
+		}
+		if !is_const { continue }
+		if constant := compile_time_constant(clone, operands[index]); constant != 0 {
+			arguments[index] = constant
+			bound = true
+		}
+	}
+	if !bound { return nil }
+	return arguments
+}
+
 @(private)
 specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key: Block_Key,
                                inst: ir.Inst, operands: []ir.Operand) -> bool {
@@ -468,7 +520,8 @@ specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key
 			clone.values[{inst.result, key.iteration}] = value
 			return true
 		}
-		id := instantiate(clone.state, template.callee, bindings, inst.span) or_return
+		constants := const_call_arguments(clone, callee, operands)
+		id := instantiate(clone.state, template.callee, bindings, constants, inst.span) or_return
 		args = make([]ir.Operand, len(operands)+1, clone.remap.scratch)
 		args[0] = id
 		copy(args[1:], operands)
@@ -476,7 +529,12 @@ specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key
 	case .CALL:
 		callee: ir.Func_Id
 		if len(args) > 0 { callee, _ = args[0].(ir.Func_Id) }
-		id := instantiate(clone.state, callee, nil, inst.span) or_return
+		callee_function := ir.function_get(clone.remap.source, callee)
+		constants: []ir.Const_Id
+		if callee_function != nil && callee_function.definition == .Body {
+			constants = const_call_arguments(clone, callee_function, args[1:])
+		}
+		id := instantiate(clone.state, callee, nil, constants, inst.span) or_return
 		args[0] = id
 	case .IV_CONST:
 		if key.iteration == nil || key.iteration.induction == 0 {
@@ -682,17 +740,36 @@ evaluate_instruction :: proc(clone: ^Function_Clone, op: ir.Op, type: ir.Type_Id
 	if op == .EXTRACT && len(args) == 2 {
 		return evaluate_extract(clone, type, args)
 	}
-	if len(args) == 0 || len(args) > 2 { return 0 }
-	constant := compile_time_constant(clone, args[0])
+	// Typed encodings lead with the compared/converted type. Comparisons are
+	// three-operand (`type, left, right`), conversions and bitcasts are two
+	// (`type, value`); the result type is the constant's own type.
+	values := args
+	if ir.op_info(op).encoding == .TYPED && len(args) > 0 {
+		values = args[1:]
+	}
+	#partial switch op {
+	case .CONVERT, .BITCAST:
+		if len(values) != 1 { return 0 }
+		constant := compile_time_constant(clone, values[0])
+		lane, known := literal_lane(module, constant)
+		if !known { return 0 }
+		return evaluate_cast(module, op, ir.const_get(&module.constants, constant).type, type, lane)
+	}
+	if len(values) == 0 || len(values) > 2 { return 0 }
+	constant := compile_time_constant(clone, values[0])
 	left, known := literal_lane(module, constant)
 	if !known { return 0 }
 	input := ir.const_get(&module.constants, constant).type
 	scalar, scalar_ok := ir.type_get(&module.types, input).(ir.Scalar)
-	if !scalar_ok { return 0 }
+	if !scalar_ok {
+		// Enum and domain constants compare by their underlying lane.
+		scalar, scalar_ok = underlying_scalar(module, input)
+		if !scalar_ok { return 0 }
+	}
 	bits := ir.scalar_info(scalar).bits
 	right: u64
-	if len(args) == 2 {
-		right, known = literal_lane(module, compile_time_constant(clone, args[1]))
+	if len(values) == 2 {
+		right, known = literal_lane(module, compile_time_constant(clone, values[1]))
 		if !known { return 0 }
 	}
 	signed_left, signed_right := signed_lane(left, bits), signed_lane(right, bits)
@@ -702,8 +779,10 @@ evaluate_instruction :: proc(clone: ^Function_Clone, op: ir.Op, type: ir.Type_Id
 	case .ISUB: lane = (left - right) & lane_mask(bits)
 	case .IMUL: lane = (left * right) & lane_mask(bits)
 	case .INEG: lane = (0 - left) & lane_mask(bits)
-	case .IEQ, .BEQ: lane = u64(left == right)
-	case .INE, .BNE: lane = u64(left != right)
+	case .IEQ: lane = u64(left == right)
+	case .BEQ: lane = u64((left != 0) == (right != 0))
+	case .INE: lane = u64(left != right)
+	case .BNE: lane = u64((left != 0) != (right != 0))
 	case .ILT: lane = u64(signed_left < signed_right)
 	case .ILEQ: lane = u64(signed_left <= signed_right)
 	case .IGT: lane = u64(signed_left > signed_right)
@@ -712,6 +791,29 @@ evaluate_instruction :: proc(clone: ^Function_Clone, op: ir.Op, type: ir.Type_Id
 	case .ULEQ: lane = u64(left <= right)
 	case .UGT: lane = u64(left > right)
 	case .UGEQ: lane = u64(left >= right)
+	case .BAND: lane = (left & right) & lane_mask(bits)
+	case .BOR: lane = (left | right) & lane_mask(bits)
+	case .BXOR: lane = (left ~ right) & lane_mask(bits)
+	case .BNOT: lane = (~left) & lane_mask(bits)
+	case .ISHL:
+		if right >= u64(bits) { return 0 }
+		lane = (left << right) & lane_mask(bits)
+	case .ISHR:
+		if right >= u64(bits) { return 0 }
+		lane = u64(signed_left >> right) & lane_mask(bits)
+	case .USHR:
+		if right >= u64(bits) { return 0 }
+		lane = left >> right
+	case .IDIV, .IREM:
+		if signed_right == 0 || (left == u64(1) << (bits - 1) && signed_right == -1) { return 0 }
+		lane = u64(signed_left / signed_right if op == .IDIV else signed_left % signed_right) & lane_mask(bits)
+	case .UDIV, .UREM:
+		if right == 0 { return 0 }
+		lane = left / right if op == .UDIV else left % right
+	case .IMIN: lane = u64(min(signed_left, signed_right)) & lane_mask(bits)
+	case .IMAX: lane = u64(max(signed_left, signed_right)) & lane_mask(bits)
+	case .UMIN: lane = min(left, right)
+	case .UMAX: lane = max(left, right)
 	case .FEQ, .FNE, .FLT, .FLEQ, .FGT, .FGEQ:
 		order, ok := ir.float_compare(scalar, left, right)
 		if !ok { return 0 }
@@ -729,6 +831,43 @@ evaluate_instruction :: proc(clone: ^Function_Clone, op: ir.Op, type: ir.Type_Id
 	case: return 0
 	}
 	return intern_lane(module, type, lane)
+}
+
+// underlying_scalar resolves the scalar below an enum or domain type, so
+// constants of those types still fold through integer operations.
+@(private)
+underlying_scalar :: proc(module: ^ir.Module, type_id: ir.Type_Id) -> (ir.Scalar, bool) {
+	type := type_id
+	for {
+		#partial switch shape in ir.type_get(&module.types, type) {
+		case ir.Scalar: return shape, true
+		case ir.Enum: type = shape.base
+		case ir.Domain: type = shape.underlying
+		case: return {}, false
+		}
+	}
+}
+
+// evaluate_cast folds a scalar CONVERT/BITCAST of one known lane, mirroring
+// the scalar folder in opt_scalar. Float-to-integer and integer-to-float
+// conversions are left unfolded.
+@(private)
+evaluate_cast :: proc(module: ^ir.Module, op: ir.Op, from_type, to_type: ir.Type_Id, lane: u64) -> ir.Const_Id {
+	from, from_ok := underlying_scalar(module, from_type)
+	to, to_ok := underlying_scalar(module, to_type)
+	if !from_ok || !to_ok { return 0 }
+	from_info, to_info := ir.scalar_info(from), ir.scalar_info(to)
+	if op == .BITCAST {
+		if from_info.bits != to_info.bits { return 0 }
+		return intern_lane(module, to_type, lane & lane_mask(to_info.bits))
+	}
+	if from == .F16 && to == .F32 { return intern_lane(module, to_type, u64(ir.f16_to_f32_bits(u16(lane)))) }
+	if from == .F32 && to == .F16 { return intern_lane(module, to_type, u64(ir.f32_to_f16_bits(u32(lane)))) }
+	if from_info.class == .Float || to_info.class == .Float { return 0 }
+	raw := lane
+	if from_info.class == .Sint { raw = u64(signed_lane(raw, from_info.bits)) }
+	if from_info.class == .Bool { raw = u64(raw != 0) }
+	return intern_lane(module, to_type, raw & lane_mask(to_info.bits))
 }
 
 @(private)

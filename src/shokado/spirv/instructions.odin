@@ -1242,6 +1242,9 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		}
 		ids: [2]u32
 		if !resolve_operands(ctx, operands[1:], ids[:]) {return false}
+		// SPIR-V comparisons need both operands to share the named
+		// vector type; Bento allows a scalar on either side.
+		if !broadcast_binary_operands(ctx, operands[1:], ids[:], operands[0].(ir.Type_Id)) {return false}
 		return emit_result_op(ctx, inst, opcode, ids[:])
 	case .SELECT:
 		if len(operands) != 3 {return false}
@@ -1478,29 +1481,29 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	}
 	#partial switch inst.op {
 	case .IADD:
-		opcode := u32(128); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(128); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .FADD:
-		opcode := u32(129); return emit_core(ctx, inst, operands, opcode, true)
+		opcode := u32(129); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .ISUB:
-		opcode := u32(130); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(130); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .FSUB:
-		opcode := u32(131); return emit_core(ctx, inst, operands, opcode, true)
+		opcode := u32(131); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .IMUL:
-		opcode := u32(132); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(132); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .FMUL:
-		opcode := u32(133); return emit_core(ctx, inst, operands, opcode, true)
+		opcode := u32(133); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .UDIV:
-		opcode := u32(134); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(134); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .IDIV:
-		opcode := u32(135); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(135); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .FDIV:
-		opcode := u32(136); return emit_core(ctx, inst, operands, opcode, true)
+		opcode := u32(136); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .UREM:
-		opcode := u32(137); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(137); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .IREM:
-		opcode := u32(138); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(138); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .FREM:
-		opcode := u32(140); return emit_core(ctx, inst, operands, opcode, true)
+		opcode := u32(140); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .INEG:
 		opcode := u32(126); return emit_core(ctx, inst, operands, opcode, false)
 	case .FNEG:
@@ -1510,23 +1513,23 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	case .ALL:
 		opcode := u32(155); return emit_core(ctx, inst, operands, opcode, false)
 	case .LAND:
-		opcode := u32(167); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(167); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .LOR:
-		opcode := u32(166); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(166); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .LNOT:
 		opcode := u32(168); return emit_core(ctx, inst, operands, opcode, false)
 	case .ISHL:
-		opcode := u32(196); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(196); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .ISHR:
-		opcode := u32(195); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(195); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .USHR:
-		opcode := u32(194); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(194); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .BAND:
-		opcode := u32(199); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(199); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .BOR:
-		opcode := u32(197); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(197); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .BXOR:
-		opcode := u32(198); return emit_core(ctx, inst, operands, opcode, false)
+		opcode := u32(198); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .BNOT:
 		opcode := u32(200); return emit_core(ctx, inst, operands, opcode, false)
 	case .BFI:
@@ -1684,6 +1687,70 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		return emit_glsl(ctx, inst, operands, number, true)
 	}
 	return false
+}
+
+// is_scalar_ir_type reports whether type is a scalar rather than a vector.
+@(private)
+is_scalar_ir_type :: proc(table: ^ir.Type_Table, type: ir.Type_Id) -> bool {
+	#partial switch _ in ir.type_get(table, type) {
+	case ir.Scalar, ir.Enum, ir.Domain:
+		return true
+	}
+	return false
+}
+
+// splat_scalar repeats one scalar id into every lane of a vector via
+// OpCompositeConstruct. The instruction is emitted in the current function
+// body so runtime operands precede it.
+@(private)
+splat_scalar :: proc(ctx: ^Emit_Context, result_type: ir.Type_Id, value: u32, lanes: int) -> u32 {
+	if value == 0 || lanes <= 0 || lanes > 16 {return 0}
+	parts: [16]u32
+	for lane in 0 ..< lanes {parts[lane] = value}
+	return emit_temp_op(ctx, result_type, 80, parts[:lanes])
+}
+
+// broadcast_binary_operands splats scalar operands of a component-wise
+// binary op to the result vector type. Bento permits vec op scalar and
+// scalar op vec, but SPIR-V arithmetic, bitwise and comparison
+// instructions require both operands to have the vector type. For
+// comparisons result_type is the named vector operand type.
+@(private)
+broadcast_binary_operands :: proc(
+	ctx: ^Emit_Context,
+	operands: []ir.Operand,
+	ids: []u32,
+	result_type: ir.Type_Id,
+) -> bool {
+	if len(operands) != len(ids) {return false}
+	vector, ok := ir.type_get(&ctx.module.types, result_type).(ir.Vector)
+	if !ok || vector.lanes <= 1 {return true}
+	table := &ctx.module.types
+	for operand, index in operands {
+		operand_type := operand_ir_type(ctx, operand)
+		if operand_type == 0 || operand_type == result_type {continue}
+		if _, is_vector := ir.type_get(table, operand_type).(ir.Vector); is_vector {continue}
+		if !is_scalar_ir_type(table, operand_type) {continue}
+		splatted := splat_scalar(ctx, result_type, ids[index], int(vector.lanes))
+		if splatted == 0 {return false}
+		ids[index] = splatted
+	}
+	return true
+}
+
+@(private)
+emit_binary_core :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	opcode: u32,
+	math: bool,
+) -> bool {
+	if len(operands) != 2 {return false}
+	ids: [2]u32
+	if !resolve_operands(ctx, operands, ids[:]) {return false}
+	if !broadcast_binary_operands(ctx, operands, ids[:], inst.type) {return false}
+	return emit_result_op(ctx, inst, opcode, ids[:], math)
 }
 
 @(private)

@@ -743,8 +743,12 @@ const_generic_in :: proc(c: ^Checker, id: Node_Id) -> ^Local {
 const_count :: proc(c: ^Checker, id: Node_Id, local: ^Local) -> ir.Array_Count {
 	if local.known && local.val.kind == .Int { return u64(local.val.i) }
 	if local.sym != 0 { return local.sym }
-	// The same generic always gives the same type, whichever node names it.
-	return ir.type_intern(c.types, ir.Generic_Param{owner = {c.module.id, 0}, index = u32(local.node), constraint = local.type})
+	// The same generic always gives the same type, whichever node names it. A
+	// const parameter also names its position, which lets an importer that
+	// holds only the IR bind the count to the argument.
+	owner := ir.Decl_Id(0)
+	if local.position != 0 { owner = CONST_PARAM_OWNER | ir.Decl_Id(local.position - 1) }
+	return ir.type_intern(c.types, ir.Generic_Param{owner = {c.module.id, owner}, index = u32(local.node), constraint = local.type})
 }
 
 @(private = "file")
@@ -1112,7 +1116,7 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 		if !is_poison(c, type) && !data_type(c, type) { error_at(c, id, "a parameter cannot have this type") }
 		if param.is_const && len(params) < ir.MAX_CONST_PARAMS { const_params += {len(params)} }
 		append(&params, type)
-		if param.is_const && param.name != "" { scope_add(c, {kind = .Const_Param, name = param.name, type = type, node = id, comptime = true}) }
+		if param.is_const && param.name != "" { scope_add(c, {kind = .Const_Param, name = param.name, type = type, node = id, comptime = true, position = u32(len(params))}) }
 	}
 	contexts := make([dynamic]ir.Context_Param, context.temp_allocator)
 	for id in ast_list(c.ast, data.with) {

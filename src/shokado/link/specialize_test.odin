@@ -307,11 +307,238 @@ test_feature_payload :: proc(t: ^testing.T) {
 	testing.expect(t, len(lanes) == 4 && lanes[0] == 1 && lanes[1] == 7 && lanes[2] == 253 && lanes[3] == 0x3f000000)
 
 	invalid: ir.Module
-	testing.expect(t, !resolve_modules({&module}, {features = bindings[:3]}, &invalid, &diagnostics))
+	// A missing binding is deferred: resolving succeeds and leaves the feature
+	// unbound, so specialization can report it only when actually read. An
+	// invalid binding still fails here.
+	deferred: ir.Module
+	testing.expect(t, resolve_modules({&module}, {features = bindings[:3]}, &deferred, &diagnostics))
+	ir.module_destroy(&deferred)
 	bindings[2].value = i64(128)
 	testing.expect(t, !resolve_modules({&module}, {features = bindings}, &invalid, &diagnostics))
 	message := ir.diagnostics_format(&diagnostics)
 	defer delete(message)
-	testing.expect(t, strings.contains(message, "missing required feature binding for settings field \"scale\""))
 	testing.expect(t, strings.contains(message, "invalid feature binding for settings field \"offset\""))
+}
+
+// Regression: constants bound to a callee's `const` parameters must reach the
+// callee body, so `const if`/`const for` on them (and on expressions built
+// from them) fold during specialization. Covers plain calls, template calls,
+// and a `count_of` result passed as a const argument.
+@(test)
+test_const_params_reach_const_if_and_for :: proc(t: ^testing.T) {
+	module: ir.Module
+	ir.module_init(&module, 1)
+	defer ir.module_destroy(&module)
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+
+	types := &module.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	i32_type := ir.type_intern(types, ir.Scalar.I32)
+	bool_type := ir.type_intern(types, ir.Scalar.B32)
+	void := ir.type_intern(types, ir.Void{})
+	zero_u32 := intern_lane(&module, u32_type, 0)
+	one_u32 := intern_lane(&module, u32_type, 1)
+	two_u32 := intern_lane(&module, u32_type, 2)
+	three_u32 := intern_lane(&module, u32_type, 3)
+	four_u32 := intern_lane(&module, u32_type, 4)
+	value_111 := intern_lane(&module, i32_type, 111)
+	value_222 := intern_lane(&module, i32_type, 222)
+
+	// choose(const fmt, const groups, value):
+	//   const if fmt == 1 && groups * 2 >= 4 && !(groups == 3) { 111 }
+	//   else { const for i in 0..groups { i }; 222 }
+	choose_sig := ir.type_intern(types, ir.Signature{
+		params = {u32_type, u32_type, i32_type}, result = i32_type, const_params = {0, 1},
+	})
+	choose := ir.function_add(&module, ir.name_intern(&module, "choose"), choose_sig, .Template)
+	builder := ir.builder_init(ir.function_get(&module, choose))
+	ir.builder_block(&builder)
+	fmt := ir.builder_param(&builder, u32_type, .Const)
+	groups := ir.builder_param(&builder, u32_type, .Const)
+	ir.builder_param(&builder, i32_type)
+	then_block := ir.builder_block(&builder)
+	else_block := ir.builder_block(&builder)
+	merge := ir.builder_block(&builder)
+	fmt_is_one := ir.inst_get(builder.function, ir.builder_emit(&builder, .IEQ, bool_type, {u32_type, fmt, one_u32})).result
+	doubled := ir.inst_get(builder.function, ir.builder_emit(&builder, .IMUL, u32_type, {groups, two_u32})).result
+	enough := ir.inst_get(builder.function, ir.builder_emit(&builder, .UGEQ, bool_type, {u32_type, doubled, four_u32})).result
+	groups_is_three := ir.inst_get(builder.function, ir.builder_emit(&builder, .IEQ, bool_type, {u32_type, groups, three_u32})).result
+	not_three := ir.inst_get(builder.function, ir.builder_emit(&builder, .LNOT, bool_type, {groups_is_three})).result
+	both := ir.inst_get(builder.function, ir.builder_emit(&builder, .LAND, bool_type, {fmt_is_one, enough})).result
+	condition := ir.inst_get(builder.function, ir.builder_emit(&builder, .LAND, bool_type, {both, not_three})).result
+	ir.builder_const_if(&builder, condition, {target = then_block}, {target = else_block}, merge)
+	ir.builder_position(&builder, then_block)
+	ir.builder_terminate(&builder, .YIELD, edges = {{merge, {value_111}}})
+	ir.builder_position(&builder, else_block)
+	header := ir.builder_block(&builder)
+	body := ir.builder_block(&builder)
+	continue_block := ir.builder_block(&builder)
+	after_loop := ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+	ir.builder_position(&builder, header)
+	ir.builder_const_for(&builder, zero_u32, groups, one_u32, {body, {zero_u32}}, after_loop, continue_block)
+	ir.builder_position(&builder, body)
+	index := ir.builder_param(&builder, u32_type, .Const)
+	converted := ir.inst_get(builder.function, ir.builder_emit(&builder, .CONVERT, i32_type, {u32_type, index})).result
+	ir.builder_emit(&builder, .IADD, i32_type, {converted, converted})
+	ir.builder_terminate(&builder, .CONTINUE, edges = {{target = continue_block}})
+	ir.builder_position(&builder, continue_block)
+	ir.builder_terminate(&builder, .LATCH_CONST, {index, one_u32}, {{target = header}})
+	ir.builder_position(&builder, after_loop)
+	ir.builder_terminate(&builder, .YIELD, edges = {{merge, {value_222}}})
+	ir.builder_position(&builder, merge)
+	merged := ir.builder_param(&builder, i32_type)
+	ir.builder_terminate(&builder, .RETURN, {merged})
+
+	// guard[T](const cap): const if cap == 3 { 333 } else { 444 }
+	type_param := ir.type_intern(types, ir.Generic_Param{owner = {module.id, 3}, constraint = ir.Bound.Any})
+	guard_sig := ir.type_intern(types, ir.Signature{
+		params = {u32_type}, result = i32_type, generics = {type_param}, const_params = {0},
+	})
+	guard := ir.function_add(&module, ir.name_intern(&module, "guard"), guard_sig, .Template)
+	builder = ir.builder_init(ir.function_get(&module, guard))
+	ir.builder_block(&builder)
+	cap := ir.builder_param(&builder, u32_type, .Const)
+	g_then := ir.builder_block(&builder)
+	g_else := ir.builder_block(&builder)
+	g_merge := ir.builder_block(&builder)
+	cap_is_three := ir.inst_get(builder.function, ir.builder_emit(&builder, .IEQ, bool_type, {u32_type, cap, three_u32})).result
+	ir.builder_const_if(&builder, cap_is_three, {target = g_then}, {target = g_else}, g_merge)
+	ir.builder_position(&builder, g_then)
+	ir.builder_terminate(&builder, .YIELD, edges = {{g_merge, {intern_lane(&module, i32_type, 333)}}})
+	ir.builder_position(&builder, g_else)
+	ir.builder_terminate(&builder, .YIELD, edges = {{g_merge, {intern_lane(&module, i32_type, 444)}}})
+	ir.builder_position(&builder, g_merge)
+	g_result := ir.builder_param(&builder, i32_type)
+	ir.builder_terminate(&builder, .RETURN, {g_result})
+
+	array_param := ir.type_intern(types, ir.Generic_Param{owner = {module.id, 4}, constraint = u32_type})
+	array3 := ir.type_intern(types, ir.Array{element = u32_type, count = u64(3)})
+	count_sig := ir.type_intern(types, ir.Signature{result = u32_type, generics = {array_param}, compile_time = true})
+	count_of := ir.function_add(&module, ir.name_intern(&module, "count_of"), count_sig, .Template)
+	count_fn := ir.function_get(&module, count_of)
+	count_fn.definition, count_fn.intrinsic = .Primitive, .Count_Of
+
+	main_sig := ir.type_intern(types, ir.Signature{result = void})
+	main := ir.function_add(&module, ir.name_intern(&module, "entry"), main_sig, .Template)
+	builder = ir.builder_init(ir.function_get(&module, main))
+	ir.builder_block(&builder)
+	seven := intern_lane(&module, i32_type, 7)
+	// Distinct const arguments must not share one cached instance.
+	ir.builder_emit(&builder, .CALL, i32_type, {choose, one_u32, two_u32, seven})
+	ir.builder_emit(&builder, .CALL, i32_type, {choose, zero_u32, two_u32, seven})
+	ir.builder_emit(&builder, .CALL, i32_type, {choose, one_u32, one_u32, seven})
+	count := ir.inst_get(builder.function, ir.builder_template_call(&builder, count_of, u32_type, nil, {array3})).result
+	ir.builder_template_call(&builder, guard, i32_type, {count}, {i32_type})
+	ir.builder_terminate(&builder, .RETURN)
+	test_entry(&module, main)
+
+	output: ir.Module
+	if !expect_success(t, link_modules({&module}, {}, &output, &diagnostics), &diagnostics) { return }
+	defer ir.module_destroy(&output)
+	testing.expect(t, ir.verify_module(&output, &diagnostics, .Specialized))
+	// entry + three `choose` instances + one `guard` instance; the intrinsic
+	// is folded away and produces no function.
+	testing.expect_value(t, len(output.functions), 5)
+	found := [4]int{}
+	for function in output.functions {
+		arguments: [dynamic]ir.Operand
+		defer delete(arguments)
+		for inst in function.instructions {
+			args, valid := ir.inst_operands(function, inst)
+			if !valid { continue }
+			append(&arguments, ..args)
+		}
+		for block in function.blocks {
+			for edge in block.edges { append(&arguments, ..edge.arguments) }
+		}
+		for arg in arguments {
+			if constant, is_const := arg.(ir.Const_Id); is_const {
+				if lane, known := literal_lane(&output, constant); known {
+					switch lane {
+					case 111: found[0] += 1
+					case 222: found[1] += 1
+					case 333: found[2] += 1
+					case 444: found[3] += 1
+					}
+				}
+			}
+		}
+	}
+	// Every `choose` yields exactly one branch constant; `guard` took its
+	// `cap == 3` branch, fed by the folded `count_of` result.
+	testing.expect_value(t, found[0], 1)
+	testing.expect(t, found[1] >= 2)
+	testing.expect_value(t, found[3], 0)
+}
+
+// Regression: a feature that the selected entry point never reads must not
+// fail linking for lack of a binding, while one it does read still errors.
+@(test)
+test_unbound_feature_errors_only_when_referenced :: proc(t: ^testing.T) {
+	module: ir.Module
+	ir.module_init(&module, 1)
+	defer ir.module_destroy(&module)
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+
+	types := &module.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	bool_type := ir.type_intern(types, ir.Scalar.B32)
+	void := ir.type_intern(types, ir.Void{})
+	wanted := ir.feature_add(&module, {name = ir.name_intern(&module, "Wanted"), type = u32_type})
+	ir.feature_add(&module, {name = ir.name_intern(&module, "Unused"), type = u32_type})
+	expr := ir.feature_expr_intern(&module.constants, {op = .Feature, feature = wanted})
+	settings := ir.const_intern(&module.constants, types, u32_type, expr)
+	zero := intern_lane(&module, u32_type, 0)
+
+	main_sig := ir.type_intern(types, ir.Signature{result = void})
+	main := ir.function_add(&module, ir.name_intern(&module, "main"), main_sig, .Template)
+	builder := ir.builder_init(ir.function_get(&module, main))
+	ir.builder_block(&builder)
+	then_block := ir.builder_block(&builder)
+	else_block := ir.builder_block(&builder)
+	merge := ir.builder_block(&builder)
+	is_zero := ir.inst_get(builder.function, ir.builder_emit(&builder, .IEQ, bool_type, {u32_type, settings, zero})).result
+	ir.builder_const_if(&builder, is_zero, {target = then_block}, {target = else_block}, merge)
+	ir.builder_position(&builder, then_block)
+	ir.builder_terminate(&builder, .BR, edges = {{target = merge}})
+	ir.builder_position(&builder, else_block)
+	ir.builder_terminate(&builder, .BR, edges = {{target = merge}})
+	ir.builder_position(&builder, merge)
+	ir.builder_terminate(&builder, .RETURN)
+	append(&module.entry_points, ir.Entry_Point{
+		function = main, export_name = ir.name_intern(&module, "main"),
+		stage = .Compute, workgroup_size = {u32(1), u32(1), u32(1)},
+	})
+
+	other := ir.function_add(&module, ir.name_intern(&module, "other"), main_sig, .Template)
+	builder = ir.builder_init(ir.function_get(&module, other))
+	ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .RETURN)
+	append(&module.entry_points, ir.Entry_Point{
+		function = other, export_name = ir.name_intern(&module, "other"),
+		stage = .Compute, workgroup_size = {u32(1), u32(1), u32(1)},
+	})
+
+	// The entry that reads neither feature links with no bindings at all.
+	other_output: ir.Module
+	if !expect_success(t, link_modules({&module}, {entry = "other"}, &other_output, &diagnostics), &diagnostics) { return }
+	ir.module_destroy(&other_output)
+
+	// The entry that reads `Wanted` reports the missing binding.
+	missing: ir.Module
+	testing.expect(t, !link_modules({&module}, {entry = "main"}, &missing, &diagnostics))
+	message := ir.diagnostics_format(&diagnostics)
+	defer delete(message)
+	testing.expect(t, strings.contains(message, "missing required feature binding for Wanted"))
+
+	// Binding `Wanted` is enough; `Unused` is never read by this entry.
+	bindings := []Feature_Binding{{module.id, "Wanted", "", u64(0)}}
+	bound_output: ir.Module
+	if !expect_success(t, link_modules({&module}, {entry = "main", features = bindings}, &bound_output, &diagnostics), &diagnostics) { return }
+	ir.module_destroy(&bound_output)
 }

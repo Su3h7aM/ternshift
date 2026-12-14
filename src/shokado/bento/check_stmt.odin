@@ -29,7 +29,7 @@ check_fn_body :: proc(c: ^Checker, decl: ^Decl) {
 	defer scope_pop(c)
 	push_generics(c, decl, data)
 	// Parameters.
-	for id in ast_list(c.ast, data.params) {
+	for id, position in ast_list(c.ast, data.params) {
 		param := c.ast.nodes[id].data.(Param) or_continue
 		type := resolve_signature_type(c, param.type)
 		local := Local{kind = .Var, name = param.name, type = type, node = id, uniformity = .Thread, access = .Read_Write}
@@ -38,6 +38,7 @@ check_fn_body :: proc(c: ^Checker, decl: ^Decl) {
 		if param.is_const {
 			// The value of a const parameter is the argument of each specialization.
 			local.kind, local.comptime, local.uniformity = .Const_Param, true, .Const
+			local.position = u32(position) + 1
 		}
 		scope_add(c, local)
 	}

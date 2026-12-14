@@ -395,3 +395,101 @@ emit_whole_push_struct_load_validates :: proc(t: ^testing.T) {
 	validate_spv(t, bytes, {"vulkan1.2"})
 	delete(bytes)
 }
+
+@(test)
+emit_thread_local_access_chain_validates :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	types := &mod.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	f32_type := ir.type_intern(types, ir.Scalar.F32)
+	void_type := ir.type_intern(types, ir.Void{})
+
+	out_global := buffer_global(&mod, "out", f32_type, .Write, 61)
+	out_wrapper, _ := ir.global_get(&mod, out_global)
+	local_fields := make([]ir.Field, 1, mod.allocator)
+	local_fields[0] = {name = ir.name_intern(&mod, "value"), type = f32_type}
+	local_struct := ir.type_intern(types, ir.Struct{identity = {mod.id, ir.Decl_Id(62)}, fields = local_fields})
+	local_struct_ref := ir.type_intern(types, ir.Ref{local_struct, .Thread, .Read_Write})
+	local_scalar_ref := ir.type_intern(types, ir.Ref{f32_type, .Thread, .Read_Write})
+
+	signature := ir.type_intern(types, ir.Signature{result = void_type})
+	entry_id := ir.function_add(&mod, ir.name_intern(&mod, "local"), signature, .Specialized)
+	append(&mod.entry_points, {function = entry_id, export_name = ir.name_intern(&mod, "local"), stage = .Compute, workgroup_size = {u32(64), u32(1), u32(1)}})
+	function := ir.function_get(&mod, entry_id)
+	builder := ir.builder_init(function)
+	ir.builder_block(&builder)
+	lane := res_of(function, ir.builder_emit(&builder, .INPUT, u32_type, {ir.Context_Kind.Workgroup_Thread_Index}))
+	slot := res_of(function, ir.builder_emit(&builder, .ALLOCA, local_struct_ref, {local_struct}))
+	field := res_of(function, ir.builder_emit(&builder, .ACCESS, local_scalar_ref, {slot, ir.Literal_Operand(0)}))
+	value := ir.const_intern(&mod.constants, types, f32_type, ir.Literal{{0x3f800000}})
+	ir.builder_emit(&builder, .STORE, 0, {field, value})
+	loaded := emit_load(&builder, f32_type, field)
+	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, f32_type, lane, loaded)
+	ir.builder_terminate(&builder, .RETURN)
+
+	iface := ir.Entry_Interface{
+		entry_name = ir.name_intern(&mod, "local"),
+		export_name = ir.name_intern(&mod, "local"),
+		stage = .Compute,
+		local_size = {u32(64), u32(1), u32(1)},
+		resources = {
+			{global = out_global, name = ir.name_intern(&mod, "out"), type = out_wrapper.type, space = .Storage, access = .Write, set = 0, binding = 0, layout = .Std430},
+		},
+		builtins = {{kind = .Workgroup_Thread_Index, type = u32_type}},
+	}
+	bytes, err := emit_module(&mod, &iface, {vulkan = .V1_2})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	testing.expect(t, len(bytes) > 0)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	delete(bytes)
+}
+
+@(test)
+emit_vector_scalar_broadcast_validates :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	types := &mod.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	f32_type := ir.type_intern(types, ir.Scalar.F32)
+	b32_type := ir.type_intern(types, ir.Scalar.B32)
+	vec4_f32 := ir.type_intern(types, ir.Vector{f32_type, 4})
+	vec4_b32 := ir.type_intern(types, ir.Vector{b32_type, 4})
+	void_type := ir.type_intern(types, ir.Void{})
+
+	out_global := buffer_global(&mod, "out", vec4_f32, .Write, 71)
+	out_wrapper, _ := ir.global_get(&mod, out_global)
+	signature := ir.type_intern(types, ir.Signature{result = void_type})
+	entry_id := ir.function_add(&mod, ir.name_intern(&mod, "broadcast"), signature, .Specialized)
+	append(&mod.entry_points, {function = entry_id, export_name = ir.name_intern(&mod, "broadcast"), stage = .Compute, workgroup_size = {u32(64), u32(1), u32(1)}})
+	function := ir.function_get(&mod, entry_id)
+	builder := ir.builder_init(function)
+	ir.builder_block(&builder)
+	lane := res_of(function, ir.builder_emit(&builder, .INPUT, u32_type, {ir.Context_Kind.Workgroup_Thread_Index}))
+	vector_const := ir.const_intern(&mod.constants, types, vec4_f32, ir.Literal{{0x3f800000, 0x40000000, 0x40400000, 0x40800000}})
+	scalar_const := ir.const_intern(&mod.constants, types, f32_type, ir.Literal{{0x40000000}})
+	mul := res_of(function, ir.builder_emit(&builder, .FMUL, vec4_f32, {vector_const, scalar_const}))
+	add := res_of(function, ir.builder_emit(&builder, .FADD, vec4_f32, {scalar_const, mul}))
+	cmp := res_of(function, ir.builder_emit(&builder, .FGT, vec4_b32, {vec4_f32, scalar_const, add}))
+	selected := res_of(function, ir.builder_emit(&builder, .SELECT, vec4_f32, {cmp, mul, add}))
+	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, vec4_f32, lane, selected)
+	ir.builder_terminate(&builder, .RETURN)
+
+	iface := ir.Entry_Interface{
+		entry_name = ir.name_intern(&mod, "broadcast"),
+		export_name = ir.name_intern(&mod, "broadcast"),
+		stage = .Compute,
+		local_size = {u32(64), u32(1), u32(1)},
+		resources = {
+			{global = out_global, name = ir.name_intern(&mod, "out"), type = out_wrapper.type, space = .Storage, access = .Write, set = 0, binding = 0, layout = .Std430},
+		},
+		builtins = {{kind = .Workgroup_Thread_Index, type = u32_type}},
+	}
+	bytes, err := emit_module(&mod, &iface, {vulkan = .V1_2})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	testing.expect(t, len(bytes) > 0)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	delete(bytes)
+}

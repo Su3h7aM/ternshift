@@ -87,6 +87,10 @@ Module_Env :: struct {
 	result: ^Sema_Result,
 }
 
+// CONST_PARAM_OWNER marks the owner of a Generic_Param that stands for a `const`
+// parameter in the size of an array. The low bits hold the parameter position.
+CONST_PARAM_OWNER :: ir.Decl_Id(0x8000_0000)
+
 Local_Kind :: enum u8 {Var, Type_Param, Const_Param, Space_Param, Context}
 
 // Local is a name in a lexical scope: a variable, a generic parameter or a
@@ -98,6 +102,7 @@ Local :: struct {
 	node: Node_Id,
 	val: Const_Val, // a known const, or the folded value of an untyped literal variable
 	sym: ir.Type_Id, // the generic count of the caller that a const generic is bound to
+	position: u32, // one more than the index of a `const` parameter, which sizes an array of a signature; zero otherwise
 	known: bool,
 	space: ir.Address_Space,
 	access: ir.Access_Mode,

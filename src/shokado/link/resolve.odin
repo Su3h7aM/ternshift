@@ -304,7 +304,12 @@ feature_constant :: proc(remap: ^Remap, id: ir.Feature_Id) -> ir.Const_Id {
 		return 0
 	}
 	feature := remap.source.features[int(id)-1]
-	if feature.default_value == 0 { remap_error(remap, feature.span, "feature has no bound value") }
+	if feature.default_value == 0 {
+		ir.diagnostic_addf(remap.diagnostics, .Error, ir.span_get(remap.source, feature.span),
+			"missing required feature binding for %s", ir.name_get(remap.source, feature.name))
+		remap.failed = true
+		return 0
+	}
 	return remap_constant(remap, feature.default_value)
 }
 
@@ -405,24 +410,27 @@ binding_lane :: proc(module: ^ir.Module, type: ir.Type_Id, value: Feature_Value)
 }
 
 @(private)
+// bind_field resolves one binding field. A missing binding is not an error:
+// it reports `missing` so the caller can leave the feature unbound and let
+// specialization report it only if the selected entry actually reads it.
+// An invalid (or duplicate) binding is still an error here.
 bind_field :: proc(remap: ^Remap, feature: ir.Feature, field: string, type: ir.Type_Id, index: int,
-                  default: []u64, options: Link_Options, used: []bool) -> (u64, bool) {
+                  default: []u64, options: Link_Options, used: []bool) -> (lane: u64, ok: bool, missing: bool) {
 	name := ir.name_get(remap.target, feature.name)
 	for binding, key in options.features {
 		if binding.module != remap.source.id || binding.feature != name || binding.field != field { continue }
-		lane, ok := binding_lane(remap.target, type, binding.value)
-		if used[key] || !ok {
+		bound_lane, valid := binding_lane(remap.target, type, binding.value)
+		if used[key] || !valid {
 			ir.diagnostic_addf(remap.diagnostics, .Error, ir.span_get(remap.target, feature.span),
 				"invalid feature binding for %s field %q in module %d", name, field, binding.module)
-			return 0, false
+			remap.failed = true
+			return 0, false, false
 		}
 		used[key] = true
-		return lane, true
+		return bound_lane, true, false
 	}
-	if index < len(default) { return default[index], true }
-	ir.diagnostic_addf(remap.diagnostics, .Error, ir.span_get(remap.target, feature.span),
-		"missing required feature binding for %s field %q in module %d", name, field, remap.source.id)
-	return 0, false
+	if index < len(default) { return default[index], true, false }
+	return 0, false, true
 }
 
 @(private)
@@ -441,16 +449,17 @@ bind_feature :: proc(remap: ^Remap, feature: ir.Feature, options: Link_Options, 
 		count := 0
 		for field in structure.fields {
 			if field.context_kind != nil { continue }
-			lane, valid := bind_field(remap, feature, ir.name_get(module, field.name), field.type,
+			lane, valid, missing := bind_field(remap, feature, ir.name_get(module, field.name), field.type,
 				count, literal.lanes, options, used)
+			if missing { return 0 }
 			if !valid { return 0 }
 			lanes[count] = lane
 			count += 1
 		}
 		return ir.const_intern(&module.constants, &module.types, feature.type, ir.Literal{lanes[:count]})
 	}
-	lane, ok := bind_field(remap, feature, "", feature.type, 0, literal.lanes, options, used)
-	if !ok { return 0 }
+	lane, ok, missing := bind_field(remap, feature, "", feature.type, 0, literal.lanes, options, used)
+	if missing || !ok { return 0 }
 	return intern_lane(module, feature.type, lane)
 }
 
@@ -537,11 +546,22 @@ resolve_modules :: proc(inputs: []^ir.Module, options: Link_Options, output: ^ir
 			feature := ir.Feature{remap_name(&remap, source.name), remap_type(&remap, source.type),
 				remap_constant(&remap, source.default_value), remap_span(&remap, source.span)}
 			bound := bind_feature(&remap, feature, options, used)
-			if bound == 0 {
+			if bound == 0 && remap.failed {
 				remap_error(&remap, input.features[index].span, "could not bind feature payload")
 				return false
 			}
-			feature.default_value = bound
+			if bound == 0 {
+				// No binding (or default) for this feature. Leave it unbound:
+				// specialization reports it only if the selected entry point
+				// actually reads it. Bindings already supplied for it still
+				// count as used, so they are not reported as unknown.
+				feature_name := ir.name_get(remap.target, feature.name)
+				for binding, key in options.features {
+					if binding.module == input.id && binding.feature == feature_name { used[key] = true }
+				}
+			} else {
+				feature.default_value = bound
+			}
 			output.features[int(remap.features[index+1])-1] = feature
 		}
 		for global, index in input.globals {
