@@ -897,22 +897,37 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 		}
 
 		// 5. Production GEMM smoke dispatch (all 13 formats, including IQ1_S).
+		// A nonzero output_offset must shift the dense GEMM's token rows and
+		// leave the sentinel rows before and after the write window intact.
 		if spec.gemm_shader != "" {
 			pipe, p_ok := qwen4_pipeline_create(t, &ctx, spec.gemm_shader, 3, u32(size_of(Gemm_Params)))
 			if p_ok {
 				defer qwen4_pipeline_destroy(&ctx, &pipe)
-				y_buf, y_ok := qwen4_buffer_create(t, &ctx, u64(tokens * rows * size_of(f32)), .Device_Local)
+				GEMM_OFFSET :: 2
+				before := GEMM_OFFSET * rows
+				after := (GEMM_OFFSET + tokens) * rows
+				output_values := make([]f32, after + rows)
+				defer delete(output_values)
+				for &value in output_values {
+					value = -7.25
+				}
+				y_buf, y_ok := qwen4_upload_f32(t, &ctx, output_values)
 				if y_ok {
 					defer destroy_buffer(&ctx, &y_buf)
 					command, cmd_err := cmd_begin(&ctx)
 					if testing.expectf(t, cmd_err == .None, "GEMM %s cmd_begin: %s", spec.gemm_shader, vk_error_string(cmd_err)) {
 						cmd_bind_pipeline(&command, &pipe.pipeline)
 						if cmd_bind_buffers(&command, pipe.set, []^Buffer{&w_buf, &xm_buf, &y_buf}) == .None {
-							params := Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
+							params := Gemm_Params{
+								rows          = u32(rows),
+								cols          = u32(cols),
+								tokens        = u32(tokens),
+								output_offset = u32(GEMM_OFFSET),
+							}
 							cmd_push_constants(&command, &pipe.pipeline, &params, u32(size_of(params)))
 							cmd_dispatch(&command, u32((rows + 127) / 128), u32((tokens + 63) / 64))
 							if testing.expectf(t, cmd_end_and_submit(&command) == .None, "GEMM %s submit failed", spec.gemm_shader) {
-								got, g_ok := qwen4_download_f32(t, &ctx, &y_buf, tokens * rows)
+								got, g_ok := qwen4_download_f32(t, &ctx, &y_buf, len(output_values))
 								if g_ok {
 									defer delete(got)
 									for tok in 0 ..< tokens {
@@ -921,7 +936,7 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 											for c in 0 ..< cols {
 												want += decoded[r * cols + c] * xm[tok * cols + c]
 											}
-											actual := got[tok * rows + r]
+											actual := got[(GEMM_OFFSET + tok) * rows + r]
 											testing.expectf(
 												t,
 												math.abs(actual - want) <= 1e-4 * max(1.0, math.abs(want)),
@@ -930,6 +945,14 @@ test_quant_decode_all_formats_gpu :: proc(t: ^testing.T) {
 											)
 										}
 									}
+									guards_ok := true
+									for index in 0 ..< before {
+										guards_ok = guards_ok && got[index] == -7.25
+									}
+									for index in after ..< len(got) {
+										guards_ok = guards_ok && got[index] == -7.25
+									}
+									testing.expectf(t, guards_ok, "GEMM %s wrote outside the shifted output window", spec.gemm_shader)
 								}
 							}
 						} else {

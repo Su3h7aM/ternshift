@@ -58,10 +58,12 @@ import vk "../vk"
 @(private)
 QWEN4_MTP_VK_ROWS_PER_LANE :: 4
 
-// QWEN4_MTP_VK_MAX_SETS bounds the distinct descriptor sets the state binds
-// (about 75). Every binding is a fixed buffer, so each set is allocated and
-// written once, the first time a dispatch uses it, and reused by every later
-// step; the arena is never reset.
+// QWEN4_MTP_VK_MAX_SETS bounds the static descriptor set cache. Every cached
+// set binds whole state buffers: position-dependent output columns go through
+// push constants (Gemm_Params.output_offset), so prompt length, chunk split,
+// draft rollback and repeated sessions never add entries. The cache is
+// allocated and written once per dispatch site, never reset or mutated while
+// in flight, and is reused until the state is destroyed.
 @(private)
 QWEN4_MTP_VK_MAX_SETS :: 160
 
@@ -137,6 +139,7 @@ Qwen4_Mtp_Vk_Error :: enum {
 	Position_Overflow,
 	Shortlist_Invalid,
 	Non_Finite_Logits,
+	Descriptor_Cache_Full,
 	Vulkan,
 }
 
@@ -499,6 +502,8 @@ qwen4_mtp_vk_error_string :: proc(err: Qwen4_Mtp_Vk_Error) -> string {
 		return "shortlist exceeds its capacity or names a token outside the vocabulary"
 	case .Non_Finite_Logits:
 		return "MTP draft has no finite logits"
+	case .Descriptor_Cache_Full:
+		return "MTP descriptor set cache capacity exhausted"
 	case .Vulkan:
 		return "Vulkan operation failed"
 	}
@@ -1829,6 +1834,10 @@ mtp_bind_set :: proc(state: ^Qwen4_Mtp_Vk_State, pipe: ^vk.Compute_Pipeline, bin
 			return entry.set
 		}
 	}
+	if len(state.sets) >= QWEN4_MTP_VK_MAX_SETS {
+		state.err = .Descriptor_Cache_Full
+		return 0
+	}
 	set, alloc_err := vk.descriptor_arena_allocate(&state.ctx, &state.arena, pipe)
 	if alloc_err != .None {
 		state.vk_error = alloc_err
@@ -2104,11 +2113,10 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	state.err = .None
 	state.submit.timing = &state.kv_prefill_timing
 	defer state.submit.timing = nil
-	// Batch the chunk when its index-key rows can be bound at their cache
-	// offset; otherwise record one token at a time.
-	idx_bytes := u64(dims.idx_dim*size_of(f32))
-	alignment := max(state.ctx.caps.min_storage_buffer_offset_alignment, 1)
-	batched := state.kv_batch.ready && idx_bytes%alignment == 0 && !state.kv_batch_disabled
+	// Batch the chunk when the batched KV pipelines are ready. Index-key cache
+	// rows are selected by the GEMM push constant, not by a binding offset, so
+	// no storage-buffer offset alignment is required.
+	batched := state.kv_batch.ready && !state.kv_batch_disabled
 	max_rows := batched ? QWEN4_MTP_KV_PREFILL_ROWS : QWEN4_MTP_KV_BATCH_MAX
 	for offset := 0; offset < len(next_tokens); {
 		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work, max_rows)
@@ -2392,22 +2400,34 @@ mtp_kv_batch_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	kb.ready = true
 }
 
-// mtp_gemm records `out[t, r] = sum_c w[r, c] * act[t, c]` for `tokens` rows
-// of token-major activations with the batched GEMM kernel of `dtype`.
+// mtp_gemm records `out[output_offset + t, r] = sum_c w[r, c] * act[t, c]` for
+// `tokens` rows of token-major activations with the batched GEMM kernel of
+// `dtype`. `output` is always bound whole and `output_offset` is pushed, so the
+// descriptor set depends only on the buffers and not on the cache position.
 @(private)
 mtp_gemm :: proc(
 	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, dtype: tensor.DType,
 	weight, activation, output: Qwen4_Mtp_Vk_Bind, rows, cols, tokens: int,
+	output_offset := 0,
 ) {
 	pipe := &state.kv_batch.gemm[int(dtype)]
 	if pipe.pipeline == 0 {
 		state.err = .Unsupported_Weights
 		return
 	}
+	if output_offset < 0 || output_offset > int(max(u32)) || tokens <= 0 {
+		state.err = .Invalid_Argument
+		return
+	}
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
 	groups_x := u32((rows+127)/128)
 	groups_y := u32((tokens+63)/64)
-	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
+	params := vk.Gemm_Params{
+		rows          = u32(rows),
+		cols          = u32(cols),
+		tokens        = u32(tokens),
+		output_offset = u32(output_offset),
+	}
 	mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
 }
 
@@ -2465,8 +2485,7 @@ qwen4_mtp_vk_record_kv_batch :: proc(
 	mtp_barrier(cmd)
 	mtp_gemm(state, cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(kb.mixed), mtp_whole(kb.key), d.kv_dim, d.width, count)
 	mtp_gemm(state, cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(kb.mixed), mtp_whole(kb.value), d.kv_dim, d.width, count)
-	idx_bytes := u64(d.idx_dim*size_of(f32))
-	mtp_gemm(state, cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(kb.mixed), mtp_part(b.index_keys, u64(pos)*idx_bytes, u64(count)*idx_bytes), d.idx_dim, d.width, count)
+	mtp_gemm(state, cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(kb.mixed), mtp_whole(b.index_keys), d.idx_dim, d.width, count, pos)
 	mtp_barrier(cmd)
 	qsa := qwen4_mtp_vk_qsa_params(state, pos)
 	qsa.seq_len = u32(pos + count)

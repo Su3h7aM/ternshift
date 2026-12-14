@@ -252,6 +252,173 @@ test_qwen4_mtp_gpu_q4_projection_parity :: proc(t: ^testing.T) {
 	}
 }
 
+// The batched MTP KV prefill used to bind a fresh slice of index_keys for every
+// chunk, which filled the 160-set static cache after the 8192-token prompt plus
+// the draft's other sets. A long prefill (more than 160 chunk starts) must now
+// reuse one whole-buffer descriptor set for the cache-offset GEMM, keep that
+// set across rewind, max-length draft offsets and a second session, and write
+// each chunk at its pushed output_offset.
+@(test)
+test_qwen4_mtp_vk_prefill_descriptors_are_position_independent :: proc(t: ^testing.T) {
+	state := Qwen4_Mtp_Vk_State{allocator = context.allocator}
+	if err := vk.vk_init(&state.ctx); err != .None {
+		fmt.printfln("[qwen4-mtp-vk] skipped descriptor regression: Vulkan unavailable (%v)", err)
+		return
+	}
+	state.ctx_owned = true
+	defer qwen4_mtp_vk_destroy(&state)
+
+	shader, shader_err := vk.load_shader("gemm_bf16.spv", state.allocator, &state.ctx)
+	if shader_err != .None {
+		fmt.printfln("[qwen4-mtp-vk] skipped descriptor regression: gemm_bf16.spv unavailable (%v)", shader_err)
+		return
+	}
+	pipeline, pipeline_err := vk.create_compute_pipeline(&state.ctx, shader, 3, size_of(vk.Gemm_Params))
+	vk.destroy_shader(&shader, state.allocator)
+	if !testing.expect_value(t, pipeline_err, vk.Vk_Error.None) {
+		return
+	}
+	state.kv_batch.gemm[int(tensor.DType.BF16)] = pipeline
+	state.owned = make([dynamic]vk.Buffer, 0, 4)
+	state.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, QWEN4_MTP_VK_MAX_SETS)
+	arena, arena_err := vk.descriptor_arena_create(
+		&state.ctx,
+		QWEN4_MTP_VK_MAX_SETS,
+		QWEN4_MTP_VK_MAX_SETS*QWEN4_MTP_VK_MAX_BINDINGS,
+	)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	state.arena = arena
+
+	ROWS :: 4
+	COLS :: 32
+	CHUNK_ROWS :: QWEN4_MTP_KV_PREFILL_ROWS
+	PREFILL_TOKENS :: (QWEN4_MTP_VK_MAX_SETS + 2)*CHUNK_ROWS - 1
+	weights := make([]u16, ROWS*COLS)
+	defer delete(weights)
+	for &value, index in weights {
+		value = quant.f32_to_bf16(f32((index*7%13)-6)/16.0)
+	}
+	activation := make([]f32, CHUNK_ROWS*COLS)
+	defer delete(activation)
+	for &value, index in activation {
+		col := index % COLS
+		value = f32((col*13+5)%17-8)/32.0
+	}
+	want: [ROWS]f32
+	for row in 0 ..< ROWS {
+		sum: f32
+		for col in 0 ..< COLS {
+			sum += quant.bf16_to_f32(weights[row*COLS+col])*activation[col]
+		}
+		want[row] = sum
+	}
+
+	weight_buf, act_buf, out_buf: vk.Buffer
+	mtp_alloc(&state, &weight_buf, u64(len(weights)*size_of(u16)), .Device_Local)
+	mtp_alloc(&state, &act_buf, u64(len(activation)*size_of(f32)), .Device_Local)
+	output_values := make([]f32, PREFILL_TOKENS*ROWS)
+	defer delete(output_values)
+	for &value in output_values {
+		value = -7.25
+	}
+	mtp_alloc(&state, &out_buf, u64(len(output_values)*size_of(f32)), .Device_Local)
+	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	if !testing.expect_value(t, vk.upload_bytes(&state.ctx, &weight_buf, slice.to_bytes(weights)), vk.Vk_Error.None) ||
+	   !testing.expect_value(t, vk.upload_bytes(&state.ctx, &act_buf, slice.to_bytes(activation)), vk.Vk_Error.None) ||
+	   !testing.expect_value(t, vk.upload_bytes(&state.ctx, &out_buf, slice.to_bytes(output_values)), vk.Vk_Error.None) {
+		return
+	}
+
+	command, cmd_err := vk.cmd_begin(&state.ctx)
+	if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+		return
+	}
+	pos := 0
+	chunks := 0
+	for pos < PREFILL_TOKENS {
+		count := min(CHUNK_ROWS, PREFILL_TOKENS-pos)
+		mtp_gemm(&state, &command, .BF16, mtp_whole(weight_buf), mtp_whole(act_buf), mtp_whole(out_buf), ROWS, COLS, count, pos)
+		if state.err != .None {
+			break
+		}
+		pos += count
+		chunks += 1
+	}
+	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
+		vk.cmd_cancel(&command)
+		return
+	}
+	testing.expect_value(t, chunks, QWEN4_MTP_VK_MAX_SETS+2)
+	testing.expect_value(t, len(state.sets), 1)
+	if !testing.expect_value(t, vk.cmd_end_and_submit(&command), vk.Vk_Error.None) {
+		return
+	}
+
+	got := make([]f32, len(output_values))
+	defer delete(got)
+	if !testing.expect_value(t, vk.download_bytes(&state.ctx, &out_buf, slice.to_bytes(got)), vk.Vk_Error.None) {
+		return
+	}
+	mismatches := 0
+	for token in 0 ..< PREFILL_TOKENS {
+		for row in 0 ..< ROWS {
+			actual := got[token*ROWS+row]
+			if math.abs(actual-want[row]) > 1e-4*max(1, math.abs(want[row])) {
+				if mismatches < 4 {
+					fmt.printfln(
+						"[qwen4-mtp-vk] prefill offset mismatch token=%d row=%d got=%v want=%v",
+						token, row, actual, want[row],
+					)
+				}
+				mismatches += 1
+			}
+		}
+	}
+	testing.expectf(t, mismatches == 0, "%d shifted prefill outputs differ", mismatches)
+
+	// Reuse the live cache for a rewind/reset pass with max-length draft
+	// offsets: this must neither allocate new sets nor mutate old ones.
+	sets_before := len(state.sets)
+	replay, replay_err := vk.cmd_begin(&state.ctx)
+	if !testing.expect_value(t, replay_err, vk.Vk_Error.None) {
+		return
+	}
+	qwen4_mtp_vk_reset(&state)
+	draft_base := PREFILL_TOKENS - QWEN4_VK_SPEC_MAX_DRAFT_MTP - 1
+	for step in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT_MTP {
+		mtp_gemm(&state, &replay, .BF16, mtp_whole(weight_buf), mtp_whole(act_buf), mtp_whole(out_buf), ROWS, COLS, 1, draft_base+1+step)
+	}
+	mtp_gemm(&state, &replay, .BF16, mtp_whole(weight_buf), mtp_whole(act_buf), mtp_whole(out_buf), ROWS, COLS, 1, draft_base+1)
+	mtp_gemm(&state, &replay, .BF16, mtp_whole(weight_buf), mtp_whole(act_buf), mtp_whole(out_buf), ROWS, COLS, 63, CHUNK_ROWS)
+	mtp_gemm(&state, &replay, .BF16, mtp_whole(weight_buf), mtp_whole(act_buf), mtp_whole(out_buf), ROWS, COLS, 17, PREFILL_TOKENS-17)
+	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
+		vk.cmd_cancel(&replay)
+		return
+	}
+	testing.expect_value(t, len(state.sets), sets_before)
+	testing.expect_value(t, vk.cmd_end_and_submit(&replay), vk.Vk_Error.None)
+}
+
+@(test)
+test_qwen4_mtp_vk_descriptor_cache_limit_error :: proc(t: ^testing.T) {
+	state := Qwen4_Mtp_Vk_State{}
+	state.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, QWEN4_MTP_VK_MAX_SETS)
+	defer delete(state.sets)
+	for _ in 0 ..< QWEN4_MTP_VK_MAX_SETS {
+		append(&state.sets, Qwen4_Mtp_Vk_Set{})
+	}
+	pipe := vk.Compute_Pipeline{bindings = 1}
+	binds := [1]Qwen4_Mtp_Vk_Bind{}
+	_ = mtp_bind_set(&state, &pipe, binds[:])
+	testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.Descriptor_Cache_Full)
+	testing.expect_value(t, state.vk_error, vk.Vk_Error.None)
+	testing.expect_value(t, qwen4_mtp_vk_error_string(.Descriptor_Cache_Full), "MTP descriptor set cache capacity exhausted")
+}
+
 @(test)
 test_qwen4_mtp_shortlist_order :: proc(t: ^testing.T) {
 	recent := [?]i32{9, 7, -1, 9, 0, 11}

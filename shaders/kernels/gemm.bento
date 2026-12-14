@@ -68,7 +68,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		.token_end = cs.pc.tokens,
 		.x_row = token_base + stage_row,
 		.weight_base = 0,
-		.output_offset = 0,
+		.output_offset = cs.pc.output_offset,
 	};
 	const if GemmSpec.Mode == .Grouped {
 		let entry = 8 * (cs.pc.tokens + (wg.id.x >> 1));
