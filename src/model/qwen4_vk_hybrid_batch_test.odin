@@ -2639,6 +2639,29 @@ test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_qsa_decode_op2_groups :: proc(t: ^testing.T) {
+	caps := vk.Device_Caps{
+		max_compute_shared_memory_size    = 16 * 1024,
+		max_compute_workgroup_invocations = 64,
+		max_compute_workgroup_size        = {64, 64, 64},
+		max_compute_workgroup_count       = {65535, 65535, 65535},
+	}
+	for pools in 511..=513 {
+		testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(&caps, pools, 4, 128), u32(pools))
+	}
+	for pair in ([?][2]int{{0, 0}, {1023, 1023}, {1024, 256}, {1025, 257}, {2048, 512}, {2049, 513}, {2304, 576}}) {
+		testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(&caps, pair[0], 4, 128), u32(pair[1]))
+	}
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(nil, 2304, 4, 128), u32(2304))
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(&caps, 2304, 17, 128), u32(2304))
+	caps.max_compute_shared_memory_size -= 1
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(&caps, 2304, 4, 128), u32(2304))
+	caps.max_compute_shared_memory_size += 1
+	caps.max_compute_workgroup_invocations = 32
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(&caps, 2304, 4, 128), u32(2304))
+}
+
+@(test)
 test_qwen4_vk_hybrid_batch_hc_norm_dispatch_uses_dual_token_axis :: proc(t: ^testing.T) {
 	op, gx, gy := qwen4_vk_hybrid_batch_hc_norm_dispatch(4, 512)
 	testing.expect_value(t, op, u32(6))

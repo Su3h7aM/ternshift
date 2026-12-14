@@ -6382,7 +6382,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	index_prepare_bytes := u64((idx_heads+1+int(new_pools > 0))*idx_dim)*size_of(f32) +
 		u64(new_pools*kpool*idx_dim)*index_element_bytes
 	index_score_bytes := u64(pool_total*idx_dim)*index_element_bytes + u64(idx_heads*idx_dim)*size_of(f32)
-	op2_groups_x, _ := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, 1, idx_heads, idx_dim)
+	op2_groups_x := qwen4_vk_hybrid_qsa_decode_op2_groups(&executor.ctx.caps, pool_total, idx_heads, idx_dim)
 	groups := [?]struct {
 		operation:  u32,
 		x, z:       u32,

@@ -59,6 +59,165 @@ qwen4_qsa_batch_expect_token_list :: proc(t: ^testing.T, row: int, got: []u32, e
 }
 
 @(test)
+qwen4_qsa_decode_op2_pool_groups_match :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA decode op2 test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+	MAX_SEQ :: 9216
+	MAX_POOLS :: MAX_SEQ/QWEN4_QSA_KPOOL
+	RANK_TILE :: 256
+	SCRATCH_WORDS :: MAX_POOLS+((MAX_POOLS+RANK_TILE-1)/RANK_TILE)*RANK_TILE+2
+	LIST_WORDS :: QWEN4_QSA_TOP_K+QWEN4_QSA_KPOOL
+	INDEX_F16 :: u32(0x2000_0000)
+	query_data: [QWEN4_QSA_IDX_HEADS*QWEN4_QSA_IDX_DIM]f32
+	for &value, index in query_data {
+		head := index/QWEN4_QSA_IDX_DIM
+		value = f32((index%8+1)*(head+1))*0.0625
+		if head%2 != 0 {
+			value = -value
+		}
+	}
+	key_data := make([]f32, MAX_POOLS*QWEN4_QSA_IDX_DIM)
+	defer delete(key_data)
+	packed_keys := make([]u16, len(key_data))
+	defer delete(packed_keys)
+	for &value, index in key_data {
+		pool := index/QWEN4_QSA_IDX_DIM
+		dim := index%QWEN4_QSA_IDX_DIM
+		value = f32((pool%17-8)*(dim%9+1))*0.001953125
+		packed_keys[index] = quant.f32_to_f16(value)
+	}
+	query, query_ok := qwen4_upload_f32(t, &ctx, query_data[:])
+	if !query_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &query)
+	keys, keys_ok := qwen4_upload_raw(t, &ctx, slice.to_bytes(packed_keys))
+	if !keys_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &keys)
+	scratch, scratch_ok := qwen4_buffer_create(t, &ctx, SCRATCH_WORDS*size_of(u32), .Device_Local)
+	if !scratch_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &scratch)
+	list, list_ok := qwen4_buffer_create(t, &ctx, LIST_WORDS*size_of(u32), .Readback)
+	if !list_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &list)
+	queries, query_err := create_timestamp_queries(&ctx, 2)
+	if !testing.expect_value(t, query_err, Vk_Error.None) {
+		return
+	}
+	defer destroy_timestamp_queries(&ctx, &queries)
+
+	buffers: [16]^Buffer
+	for &buffer in buffers {
+		buffer = &scratch
+	}
+	buffers[7] = &query
+	buffers[11] = &keys
+	buffers[13] = &list
+	token_list := slice.from_ptr((^u32)(list.mapped), LIST_WORDS)
+	scores, baseline, expected_scores, work, unwritten_scores: [MAX_POOLS]f32
+	for &score in unwritten_scores {
+		score = -1
+	}
+	expected_mask: [MAX_SEQ]bool
+	selected: [QWEN4_QSA_POOL_TOP_K]int
+	for visible in ([?]int{2047, 2048, 2049, 2050, 2051, 2052, 4100, 8192, 8197, 9215, MAX_SEQ}) {
+		pools := visible/QWEN4_QSA_KPOOL
+		tiles := (pools+RANK_TILE-1)/RANK_TILE
+		cpu.qwen4_qsa_scores(expected_scores[:], query_data[:], key_data, nil, pools, QWEN4_QSA_IDX_HEADS, QWEN4_QSA_IDX_DIM)
+		count := cpu.qwen4_qsa_select_pools(selected[:], expected_scores[:], work[:], nil, pools, QWEN4_QSA_TOP_K, QWEN4_QSA_KPOOL)
+		slice.zero(expected_mask[:visible])
+		for pool in selected[:count] {
+			for token in pool*QWEN4_QSA_KPOOL..<(pool+1)*QWEN4_QSA_KPOOL {
+				expected_mask[token] = true
+			}
+		}
+		for token in pools*QWEN4_QSA_KPOOL..<visible {
+			expected_mask[token] = true
+		}
+		for pools_per_group in ([?]int{1, 4, 8}) {
+			groups := u32((pools+pools_per_group-1)/pools_per_group)
+			if !testing.expect_value(t, upload_bytes(&ctx, &scratch, slice.to_bytes(unwritten_scores[:pools])), Vk_Error.None) {
+				return
+			}
+			slice.zero(token_list)
+			command, begin_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, begin_err, Vk_Error.None) {
+				return
+			}
+			defer cmd_cancel(&command)
+			cmd_bind_pipeline(&command, &pipeline.pipeline)
+			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+				return
+			}
+			cmd_reset_timestamps(&command, &queries)
+			params := qwen4_qsa_batch_params(2 | INDEX_F16, visible, visible-1, 1)
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&command, groups)
+			cmd_barrier_compute(&command)
+			cmd_write_timestamp(&command, &queries, 0)
+			cmd_dispatch(&command, groups)
+			cmd_barrier_compute(&command)
+			cmd_write_timestamp(&command, &queries, 1)
+			if visible > QWEN4_QSA_TOP_K && tiles > 4 {
+				for grid, index in ([3]u32{u32(tiles), 1, u32(tiles)}) {
+					params.operation = u32(7+index) | INDEX_F16
+					cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+					cmd_dispatch(&command, grid)
+					cmd_barrier_compute(&command)
+				}
+			} else if visible > QWEN4_QSA_TOP_K {
+				params.operation = 3 | INDEX_F16
+				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+				cmd_dispatch(&command, 1)
+			}
+			cmd_barrier_host_read(&command)
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
+			if !testing.expect_value(t, download_bytes(&ctx, &scratch, slice.to_bytes(scores[:pools])), Vk_Error.None) {
+				return
+			}
+			if queries.valid && visible >= 8192 {
+				nanos, timing_err := elapsed_ns(&ctx, queries, 0, 1)
+				if testing.expect_value(t, timing_err, Vk_Error.None) {
+					fmt.printfln("QSA plain decode op2, context %d, %d pools/group, %d groups: %d ns", visible, pools_per_group, groups, nanos)
+				}
+			}
+			if pools_per_group == 1 {
+				copy(baseline[:pools], scores[:pools])
+				qwen4_qsa_batch_expect_max_abs(t, scores[:pools], expected_scores[:pools], fmt.tprintf("QSA op2 context %d", visible))
+			} else {
+				for score, pool in scores[:pools] {
+					if !testing.expectf(t, transmute(u32)score == transmute(u32)baseline[pool],
+					   "context %d, %d pools/group, pool %d: %g vs %g", visible, pools_per_group, pool, score, baseline[pool]) {
+						return
+					}
+				}
+			}
+			if visible > QWEN4_QSA_TOP_K {
+				qwen4_qsa_batch_expect_token_list(t, 0, token_list, expected_mask[:visible])
+			}
+		}
+	}
+}
+
+@(test)
 qwen4_qsa_batch_long_pool_rank_matches_cpu :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {

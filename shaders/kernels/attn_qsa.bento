@@ -82,6 +82,18 @@ struct ScanResult {
 	total: u32x2,
 }
 
+fn reduce_index_score(
+	partial: f32,
+	lane: u32,
+	scratch: &workgroup [array; 64]f32,
+) -> f32 with (simd: std::SimdGroup) {
+	let total = subgroups::reduce_sum_64(partial, lane, scratch);
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+	return total;
+}
+
 fn pool_count_scan(
 	counts: u32x2,
 	lane: u32,
@@ -520,7 +532,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 							workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
 								let qhb = q_tok_base + head * 128;
 								let partial = std::fma(cached_idx_q[qhb + lane], k0, cached_idx_q[qhb + lane + 64] * k1);
-								score += std::max(subgroups::reduce_sum_64(partial, lane, &red) * inv_sqrt_dim, 0.0);
+								score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
 							}
 							thread if lane == 0 {
 								let t = t_start + lt;
@@ -546,7 +558,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 										let elem = key_base + d;
 										partial = std::fma(cached_idx_q[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
 									}
-									score += std::max(subgroups::reduce_sum_64(partial, lane, &red) * inv_sqrt_dim, 0.0);
+									score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
 								}
 								thread if lane == 0 {
 									cs.qsa_scratch[t * pool_count_total + pool] = std::float_bits_to_uint(score);
@@ -579,7 +591,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 							let elem = key_base + d;
 							partial = std::fma(cs.index_query[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
 						}
-						score += std::max(subgroups::reduce_sum_64(partial, lane, &red) * inv_sqrt_dim, 0.0);
+						score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
 					}
 					thread if lane == 0 {
 						cs.qsa_scratch[score_idx] = std::float_bits_to_uint(score);
