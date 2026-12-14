@@ -132,6 +132,8 @@ Qwen4_Moe_Cpu_Scratch :: struct {
 // It returns false on invalid geometry or out of memory, leaving the workspace
 // zeroed. Re-initialising an initialized workspace releases the old buffers
 // first. Only this call allocates; the runners do not.
+// Callers that supply route partials to every bucket run can omit their
+// dedicated allocation.
 qwen4_moe_cpu_scratch_init :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
 	dim, ff, max_experts, max_tokens, threads: int,
@@ -140,6 +142,7 @@ qwen4_moe_cpu_scratch_init :: proc(
 	allocator := context.allocator,
 	loc := #caller_location,
 	route_slots := 0,
+	allocate_bucket_partials := true,
 ) -> bool {
 	route_slots := route_slots if route_slots > 0 else max_experts
 	if ws == nil {
@@ -242,11 +245,13 @@ qwen4_moe_cpu_scratch_init :: proc(
 		return false
 	}
 
-	bucket_partials, bucket_err := make([]f32, max(threads, route_slots)*max_tokens*dim, allocator, loc)
-	if bucket_err != nil {
-		return false
+	if allocate_bucket_partials {
+		bucket_partials, bucket_err := make([]f32, max(threads, route_slots)*max_tokens*dim, allocator, loc)
+		if bucket_err != nil {
+			return false
+		}
+		built.bucket_partials = bucket_partials
 	}
-	built.bucket_partials = bucket_partials
 
 	bit_count := warm_layers*warm_experts
 	warm, warm_err := make([]u64, (bit_count+63)/64, allocator, loc)
@@ -413,8 +418,11 @@ qwen4_moe_cpu_run_decode :: proc(
 // successes; entries naming a token outside `token_count` are skipped by the
 // gather and the scatter alike.
 //
-// Each route writes a private token/slot partial, then the caller adds these in
-// router-slot order regardless of which worker processed each bucket.
+// Each route writes a private token/slot partial, then the reduction adds these
+// in router-slot order regardless of which worker processed each bucket.
+// Set `all_routes_on_cpu` only after a dense `qwen4_batch_routes_build` and a
+// split with an empty slab table. Every partial is then written before the
+// reduction, so the caller may supply scratch containing stale values.
 qwen4_moe_cpu_run_buckets :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
 	block: ^Qwen4_Block_Weights,
@@ -424,6 +432,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 	out_partials: []f32,
 	pool: ^tensor.Thread_Pool = nil,
 	route_partials: []f32 = nil,
+	all_routes_on_cpu := false,
 ) -> bool {
 	if ws == nil || block == nil || routes == nil || layer < 0 {
 		return false
@@ -453,7 +462,9 @@ qwen4_moe_cpu_run_buckets :: proc(
 		return false
 	}
 	partials := route_partials[:slot_count*ws.dim]
-	mem.zero_slice(partials)
+	if !all_routes_on_cpu {
+		mem.zero_slice(partials)
+	}
 	prepared := cpu.mat_mul_prepare_rows(
 		x, token_count, ws.dim, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch, pool,
 	) == .None
@@ -462,23 +473,45 @@ qwen4_moe_cpu_run_buckets :: proc(
 		token_count = token_count, units = min(len(routes.cpu_buckets), workers),
 		route_partials = partials, prepared = prepared,
 	}
-	if job.units > 0 && pool != nil && len(routes.cpu_buckets) < pool.num_threads {
+	pool_threads := pool.num_threads if job.units > 0 && pool != nil else 0
+	if len(routes.cpu_buckets) < pool_threads {
 		job.units = 1
 		job.pool = pool
 		qwen4_moe_cpu_buckets_body(0, 1, 0, rawptr(&job))
 	} else {
 		tensor.parallel_for(pool, job.units, rawptr(&job), qwen4_moe_cpu_buckets_body)
 	}
-	for token in 0 ..< token_count {
-		target := out_partials[token*ws.dim:][:ws.dim]
-		for slot in 0 ..< routes.top_k {
-			source := partials[(token*routes.top_k+slot)*ws.dim:][:ws.dim]
+	reduce := Qwen4_Moe_Cpu_Reduce_Job{out_partials, partials, ws.dim, routes.top_k}
+	if all_routes_on_cpu && token_count >= 32 && pool_threads > 1 &&
+	   len(partials)/pool_threads >= 64*1024/size_of(f32) {
+		tensor.parallel_for(pool, token_count, rawptr(&reduce), qwen4_moe_cpu_reduce_rows)
+	} else {
+		qwen4_moe_cpu_reduce_rows(0, token_count, 0, rawptr(&reduce))
+	}
+	return true
+}
+
+@(private)
+Qwen4_Moe_Cpu_Reduce_Job :: struct {
+	out:      []f32,
+	partials: []f32,
+	dim:      int,
+	top_k:    int,
+}
+
+@(private)
+qwen4_moe_cpu_reduce_rows :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_Moe_Cpu_Reduce_Job)(user_data)
+	dim := job.dim
+	for token in start ..< end {
+		target := job.out[token*dim:][:dim]
+		for slot in 0 ..< job.top_k {
+			source := job.partials[(token*job.top_k+slot)*dim:][:dim]
 			for value, channel in source {
 				target[channel] += value
 			}
 		}
 	}
-	return true
 }
 
 // qwen4_moe_cpu_buckets_valid checks every CPU bucket on the calling thread

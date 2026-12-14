@@ -278,16 +278,30 @@ qwen4_gdn_recurrent_step :: proc(
 	pool: ^tensor.Thread_Pool = nil,
 	layout := Qwen4_GDN_Head_Layout.Grouped,
 ) {
+	qwen4_gdn_recurrent_batch(out, state, q, k, v, decay, beta, n_qk_heads, n_v_heads, state_dim, 1, pool, layout)
+}
+
+qwen4_gdn_recurrent_batch :: proc(
+	out, state, q, k, v, decay, beta: []f32,
+	n_qk_heads, n_v_heads, state_dim, n_tokens: int,
+	pool: ^tensor.Thread_Pool = nil,
+	layout := Qwen4_GDN_Head_Layout.Grouped,
+) {
+	ensure(n_tokens >= 0, "invalid GDN token count")
+	if n_tokens == 0 {
+		return
+	}
 	ensure(n_qk_heads > 0 && n_v_heads >= n_qk_heads, "invalid GDN head layout")
 	ensure(layout == .Interleaved || n_v_heads%n_qk_heads == 0, "invalid GDN head grouping")
 	ensure(state_dim > 0, "GDN state dimension must be positive")
-	ensure(len(q) >= n_qk_heads*state_dim && len(k) >= n_qk_heads*state_dim, "GDN Q/K data is too short")
-	ensure(len(v) >= n_v_heads*state_dim && len(out) >= n_v_heads*state_dim, "GDN V/output data is too short")
+	ensure(min(len(q), len(k)) >= n_tokens*n_qk_heads*state_dim, "GDN Q/K data is too short")
+	ensure(min(len(v), len(out)) >= n_tokens*n_v_heads*state_dim, "GDN V/output data is too short")
 	ensure(len(state) >= n_v_heads*state_dim*state_dim, "GDN recurrent state is too short")
-	ensure(len(decay) >= n_v_heads && len(beta) >= n_v_heads, "GDN gates are too short")
+	ensure(min(len(decay), len(beta)) >= n_tokens*n_v_heads, "GDN gates are too short")
 	job := Qwen4_GDN_Job {
 		out = out, state = state, q = q, k = k, v = v, decay = decay, beta = beta,
 		dim = state_dim, n_qk_heads = n_qk_heads, group_size = n_v_heads/n_qk_heads,
+		n_tokens = n_tokens, n_v_heads = n_v_heads,
 		layout = layout, scale = 1.0/math.sqrt_f32(f32(state_dim)),
 	}
 	tensor.parallel_for(pool, n_v_heads, rawptr(&job), qwen4_gdn_heads_body)
@@ -297,6 +311,7 @@ qwen4_gdn_recurrent_step :: proc(
 Qwen4_GDN_Job :: struct {
 	out, state, q, k, v, decay, beta: []f32,
 	dim, n_qk_heads, group_size: int,
+	n_tokens, n_v_heads: int,
 	layout: Qwen4_GDN_Head_Layout,
 	scale: f32,
 }
@@ -307,13 +322,23 @@ qwen4_gdn_heads_body :: proc(start, end, _: int, user_data: rawptr) {
 	dim := job.dim
 	for head in start..<end {
 		qk_head := job.layout == .Interleaved ? head%job.n_qk_heads : head/job.group_size
-		query := job.q[qk_head*dim:][:dim]
-		key := job.k[qk_head*dim:][:dim]
-		value := job.v[head*dim:][:dim]
-		out := job.out[head*dim:][:dim]
 		state := job.state[head*dim*dim:][:dim*dim]
-		decay_scale := math.exp_f32(job.decay[head])
-		beta := job.beta[head]
+		qwen4_gdn_head_tokens(job, state, qk_head, head)
+	}
+}
+
+@(private)
+qwen4_gdn_head_tokens :: #force_inline proc(job: ^Qwen4_GDN_Job, state: []f32, qk_head, head: int) {
+	dim := job.dim
+	for token in 0..<job.n_tokens {
+		qk_offset := (token*job.n_qk_heads + qk_head)*dim
+		gate := token*job.n_v_heads + head
+		query := job.q[qk_offset:][:dim]
+		key := job.k[qk_offset:][:dim]
+		value := job.v[gate*dim:][:dim]
+		out := job.out[gate*dim:][:dim]
+		decay_scale := math.exp_f32(job.decay[gate])
+		beta := job.beta[gate]
 
 		slice.zero(out)
 		for row_index in 0..<dim {

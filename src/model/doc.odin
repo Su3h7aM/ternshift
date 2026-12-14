@@ -39,6 +39,14 @@
 //     CPU until its queued slab upload completes.
 //
 // Qwen4 CPU state
+// `qwen4_forward_tokens` runs up to 512 prompt rows at a time in layer order.
+// Dense projections consume token-major batches and routed experts consume
+// per-expert buckets. GDN, QSA and PLE update their histories in position
+// order inside each layer. Only the final token needs the output head.
+// Prefill allocates a workspace for one chunk and releases it before returning.
+// It uses token forwards for single tokens, residency tracking, multiple PLE
+// layers, or if the batch workspace cannot be allocated.
+//
 // If a forward pass returns `ok = false`, call `qwen4_state_reset` before reuse.
 // If an MTP step returns `valid = false`, call `qwen4_mtp_state_reset` before reuse.
 // In both cases, discard the result and start again at position zero.

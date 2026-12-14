@@ -13,4 +13,10 @@
 // Dispatch goes through tensor.Thread_Pool: passes parallelize over output
 // rows/tiles (matmul) and over heads (attention), and every worker writes a
 // disjoint region.
+//
+// Qwen4's `qwen4_gdn_recurrent_batch` takes packed token-major Q, K, V, decay
+// and beta buffers and writes packed token-major outputs. The recurrent
+// matrix is value-head-major and persists across batches. Output and state
+// must be disjoint from each other and from the inputs. Each worker processes
+// its value heads in token order, including when using the interleaved layout.
 package cpu

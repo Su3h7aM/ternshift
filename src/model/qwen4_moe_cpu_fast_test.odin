@@ -580,6 +580,8 @@ qwen4_moe_cpu_check_buckets :: proc(
 	x := make([]f32, max_tokens*dim)
 	defer delete(x)
 	moe_cpu_fill_input(x, 0x51CE_0002)
+	route_partials := make([]f32, max_tokens*top_k*dim)
+	defer delete(route_partials)
 
 	for token in 0..<max_tokens {
 		for slot in 0..<top_k {
@@ -595,7 +597,12 @@ qwen4_moe_cpu_check_buckets :: proc(
 
 		got := make([]f32, tokens*dim)
 		want := make([]f32, tokens*dim)
-		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, got, &pool))
+		for &value in route_partials {
+			value = 123
+		}
+		testing.expect(t, qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, got, &pool, route_partials, all_routes_on_cpu = true,
+		))
 		single := make([]f32, tokens*dim)
 		testing.expect(t, qwen4_moe_cpu_run_buckets(&single_workspace, &fixture.blocks[0], 0, &routes, x, single, &single_pool))
 		for value, index in got {

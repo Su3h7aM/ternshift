@@ -1,6 +1,7 @@
 package model
 
 import "core:math"
+import "core:simd"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
@@ -30,22 +31,41 @@ qwen4_expert_weight :: proc(view: Tensor_View, expert, rows: int) -> cpu.Mat_Wei
 	return {data = data, dtype = view.dtype, rows = rows, cols = view.cols}
 }
 
+@(private)
+Qwen4_Attention_Key_Lanes :: #simd[4]f32
+
+@(private)
+qwen4_attention_dot_keys :: #force_inline proc(
+	query: []f32, keys: []Qwen4_Attention_Key_Lanes, scale: f32,
+) -> [4]f32 {
+	dots: Qwen4_Attention_Key_Lanes
+	for value, dim in query {
+		dots += Qwen4_Attention_Key_Lanes(value)*keys[dim]
+	}
+	return simd.to_array(dots*Qwen4_Attention_Key_Lanes(scale))
+}
+
 // qwen4_attention_cells runs the softmax attention of every query head over the
-// cells the QSA mask keeps. `keys` and `values` are the f16 cache, widened on
-// read. `scores` stores the logits of the kept cells, then their softmax
-// weights; one buffer of `n_cells` floats is enough.
+// cells the QSA mask keeps. The caller supplies the f16 cache or its widened
+// f32 contents. `scores` stores the logits of the kept cells, then their
+// softmax weights; one buffer of `n_cells` floats is enough.
 @(private)
 qwen4_attention_cells :: proc(
 	dst, q, scores: []f32,
-	keys, values: []u16,
+	keys, values: []$T,
 	mask: []bool,
 	n_cells, n_heads, n_kv_heads, head_dim: int,
+	packed_keys: []Qwen4_Attention_Key_Lanes = nil,
 ) {
 	ensure(len(dst) >= n_heads*head_dim, "attention output is too short")
 	ensure(len(q) >= n_heads*head_dim, "attention query is too short")
 	ensure(len(keys) >= n_cells*n_kv_heads*head_dim, "attention key cache is too short")
 	ensure(len(values) >= n_cells*n_kv_heads*head_dim, "attention value cache is too short")
-	ensure(len(scores) >= n_cells && len(mask) >= n_cells, "attention score scratch is too short")
+	has_mask := true
+	when T == f32 {
+		has_mask = mask != nil
+	}
+	ensure(len(scores) >= n_cells && (!has_mask || len(mask) >= n_cells), "attention score scratch is too short")
 	ensure(n_kv_heads > 0 && n_heads%n_kv_heads == 0, "invalid attention head layout")
 	head_group := n_heads/n_kv_heads
 	scale := 1.0/math.sqrt_f32(f32(head_dim))
@@ -54,14 +74,31 @@ qwen4_attention_cells :: proc(
 		kv_head := head/head_group
 		q_base := head*head_dim
 		peak := -math.INF_F32
-		for cell in 0 ..< n_cells {
-			if !mask[cell] {
+		cell := 0
+		when T == f32 {
+			if packed_keys != nil && n_cells >= QWEN4_ATTENTION_SIMD_MIN_ROWS {
+				query := q[q_base:][:head_dim]
+				for ; cell+4 <= n_cells; cell += 4 {
+					k_base := (cell/4)*kv_width+kv_head*head_dim
+					dots := qwen4_attention_dot_keys(query, packed_keys[k_base:][:head_dim], scale)
+					#unroll for lane in 0 ..< 4 {
+						if !has_mask || mask[cell+lane] {
+							score := dots[lane]
+							scores[cell+lane] = score
+							peak = max(peak, score)
+						}
+					}
+				}
+			}
+		}
+		for ; cell < n_cells; cell += 1 {
+			if has_mask && !mask[cell] {
 				continue
 			}
 			k_base := cell*kv_width+kv_head*head_dim
 			score := f32(0)
 			for d in 0 ..< head_dim {
-				score += q[q_base+d]*quant.f16_to_f32(keys[k_base+d])
+				score += q[q_base+d]*qwen4_attention_cache_value(keys[k_base+d])
 			}
 			score *= scale
 			scores[cell] = score
@@ -69,12 +106,12 @@ qwen4_attention_cells :: proc(
 		}
 		ensure(peak > -math.INF_F32, "QSA mask hides every cell from the current token")
 		sum := f32(0)
-		for cell in 0 ..< n_cells {
-			if !mask[cell] {
+		for weight_cell in 0 ..< n_cells {
+			if has_mask && !mask[weight_cell] {
 				continue
 			}
-			weight := math.exp_f32(scores[cell]-peak)
-			scores[cell] = weight
+			weight := math.exp_f32(scores[weight_cell]-peak)
+			scores[weight_cell] = weight
 			sum += weight
 		}
 		inv_sum := 1.0/sum
@@ -82,16 +119,25 @@ qwen4_attention_cells :: proc(
 		for d in 0 ..< head_dim {
 			dst[out_base+d] = 0
 		}
-		for cell in 0 ..< n_cells {
-			if !mask[cell] {
+		for out_cell in 0 ..< n_cells {
+			if has_mask && !mask[out_cell] {
 				continue
 			}
-			weight := scores[cell]*inv_sum
-			v_base := cell*kv_width+kv_head*head_dim
+			weight := scores[out_cell]*inv_sum
+			v_base := out_cell*kv_width+kv_head*head_dim
 			for d in 0 ..< head_dim {
-				dst[out_base+d] += weight*quant.f16_to_f32(values[v_base+d])
+				dst[out_base+d] += weight*qwen4_attention_cache_value(values[v_base+d])
 			}
 		}
+	}
+}
+
+@(private)
+qwen4_attention_cache_value :: #force_inline proc(value: $T) -> f32 {
+	when T == u16 {
+		return quant.f16_to_f32(value)
+	} else {
+		return value
 	}
 }
 
@@ -190,9 +236,10 @@ qwen4_forward_token :: proc(
 
 // qwen4_forward_tokens feeds `tokens` at positions `start_pos` onwards and
 // returns the logits of the last token, or nil when `compute_logits` is false.
-//
-// Earlier tokens run with `compute_logits = false`, so a prompt costs one output
-// projection instead of one per token.
+// Multi-token prefill batches projections and experts in bounded chunks.
+// Residency tracking and models with multiple PLE blocks run in token order
+// to preserve the global residency policy and shared convolution history.
+// Reset the state before reusing it after a failed forward.
 qwen4_forward_tokens :: proc(
 	weights: ^Qwen4_Weights,
 	state: ^Qwen4_State,
@@ -206,6 +253,37 @@ qwen4_forward_tokens :: proc(
 	if len(tokens) == 0 {
 		return nil, true
 	}
+	if len(tokens) == 1 {
+		return qwen4_forward_token(weights, state, scratch, pool, tokens[0], start_pos, compute_logits, residency)
+	}
+	ensure(weights != nil && state != nil && scratch != nil, "Qwen4 forward needs weights, state and scratch")
+	ensure(start_pos >= 0 && start_pos < state.max_seq && len(tokens) <= state.max_seq-start_pos, "Qwen4 positions are outside the state")
+	ensure(scratch.max_cols >= state.hidden, "Qwen4 matmul scratch is narrower than the hidden width")
+	ensure(len(weights.blocks) == weights.cfg.trunk_block_count, "Qwen4 weight table does not cover the trunk")
+	for token in tokens {
+		ensure(token >= 0 && int(token) < weights.cfg.vocab_size, "Qwen4 token id is outside the vocabulary")
+	}
+
+	ple_layers := 0
+	for block in weights.blocks {
+		if block.has_ple {
+			ple_layers += 1
+		}
+	}
+	if residency == nil && ple_layers <= 1 {
+		batch: Qwen4_Cpu_Prefill
+		defer qwen4_cpu_prefill_destroy(&batch, state.allocator)
+		if qwen4_cpu_prefill_init(&batch, state, pool, min(len(tokens), QWEN4_CPU_PREFILL_ROWS)) {
+			qwen4_cpu_prefill_run(weights, state, &batch, tokens, start_pos) or_return
+			qwen4_hc_head(weights, state, scratch, pool)
+			if !compute_logits {
+				return nil, true
+			}
+			cpu.mat_vec(state.scratch.logits, qwen4_mat_weight(weights.output), state.scratch.head, scratch, pool)
+			return state.scratch.logits, true
+		}
+	}
+
 	result: []f32
 	for token, index in tokens {
 		last := index+1 == len(tokens)
@@ -237,15 +315,24 @@ qwen4_ple_apply :: proc(
 	layer: int,
 	pos: int,
 ) {
+	s := &state.scratch
+	block := &weights.blocks[layer]
+	qwen4_ple_embed(state, s.ple_emb, token_id, state.ple.history)
+	cpu.mat_vec(s.ple_key, qwen4_mat_weight(block.ple_key), s.ple_emb, scratch, pool)
+	cpu.mat_vec(s.ple_value, qwen4_mat_weight(block.ple_value), s.ple_emb, scratch, pool)
+	qwen4_ple_apply_projected(state, block, state.res_hc, s.ple_key, s.ple_value)
+}
+
+@(private)
+qwen4_ple_embed :: proc(state: ^Qwen4_State, embedding: []f32, token_id: i32, predecessors: [2]i32) {
 	cfg := &state.cfg
 	ple := &state.ple
 	s := &state.scratch
-	block := &weights.blocks[layer]
 	ensure(ple.has_table, "Qwen4 PLE layer has no cold table cache")
 	heads := 2*cfg.ple.heads_per_ngram
 	dim := cfg.ple.embedding_length
 
-	history := [2]i64{i64(ple.history[0]), i64(ple.history[1])}
+	history := [2]i64{i64(predecessors[0]), i64(predecessors[1])}
 	cpu.qwen4_ple_hash_token(
 		s.ple_rows,
 		i64(token_id),
@@ -262,17 +349,21 @@ qwen4_ple_apply :: proc(
 		row := int(s.ple_rows[head])
 		data, ok := ple_cold_cache_row(&ple.cache, row)
 		ensure(ok, "Qwen4 PLE cold-table row read failed")
-		cpu.qwen4_ple_embed_rows(s.ple_emb[head*dim:(head+1)*dim], data, ple.cache.table.dtype, dummy[:], 1, dim)
+		cpu.qwen4_ple_embed_rows(embedding[head*dim:][:dim], data, ple.cache.table.dtype, dummy[:], 1, dim)
 	}
+}
 
-	cpu.mat_vec(s.ple_key, qwen4_mat_weight(block.ple_key), s.ple_emb, scratch, pool)
-	cpu.mat_vec(s.ple_value, qwen4_mat_weight(block.ple_value), s.ple_emb, scratch, pool)
+@(private)
+qwen4_ple_apply_projected :: proc(state: ^Qwen4_State, block: ^Qwen4_Block_Weights, residual, key, value: []f32) {
+	cfg := &state.cfg
+	ple := &state.ple
+	s := &state.scratch
 	cpu.qwen4_ple_gate_values(
 		s.ple_gated,
 		s.ple_gates,
-		s.ple_key,
-		state.res_hc,
-		s.ple_value,
+		key,
+		residual,
+		value,
 		qwen4_f32_tensor(block.ple_norm_key),
 		qwen4_f32_tensor(block.ple_norm_query),
 		s.ple_key_norm,
@@ -282,8 +373,8 @@ qwen4_ple_apply :: proc(
 		cfg.rms_epsilon,
 	)
 	cpu.qwen4_ple_finish(
-		state.res_hc,
-		state.res_hc,
+		residual,
+		residual,
 		s.ple_gated,
 		ple.conv_hist,
 		ple.conv_weight,
@@ -375,53 +466,82 @@ qwen4_gdn_layer :: proc(
 	block: ^Qwen4_Block_Weights,
 	layer: int,
 ) {
+	s := &state.scratch
+	cpu.mat_vec(s.gdn_projected, qwen4_mat_weight(block.attn_qkv_gate), s.mixed, scratch, pool)
+	cpu.mat_vec(s.gdn_beta_alpha, qwen4_mat_weight(block.ssm_beta_alpha), s.mixed, scratch, pool)
+	input := Qwen4_Gdn_Input{s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_z, s.gdn_beta, s.gdn_decay}
+	recurrent := &state.recurrent[layer]
+	cfg := &state.cfg
+	qwen4_gdn_prepare(state, block, recurrent, s.gdn_projected, s.gdn_beta_alpha, input)
+	cpu.qwen4_gdn_recurrent_step(
+		s.gdn_rec, recurrent.state, input.q, input.k, input.v, input.decay, input.beta,
+		cfg.head_count, cfg.ssm_time_step_rank, cfg.ssm_state_size, pool, .Interleaved,
+	)
+	qwen4_gdn_finish(cfg, block, s.gdn_gated, s.gdn_rec, input.z)
+	cpu.mat_vec(s.layer_out, qwen4_mat_weight(block.ssm_out), s.gdn_gated, scratch, pool)
+}
+
+@(private)
+Qwen4_Gdn_Input :: struct {
+	q, k, v, z, beta, decay: []f32,
+}
+
+@(private)
+qwen4_gdn_prepare :: proc(
+	state: ^Qwen4_State,
+	block: ^Qwen4_Block_Weights,
+	recurrent: ^Qwen4_Recurrent_State,
+	projected, beta_alpha: []f32,
+	input: Qwen4_Gdn_Input,
+) {
 	cfg := &state.cfg
 	s := &state.scratch
-	recurrent := &state.recurrent[layer]
 	qk_heads := cfg.head_count
 	v_heads := cfg.ssm_time_step_rank
 	head_dim := cfg.ssm_state_size
 	channels := 2*cfg.ssm_inner_size
 	ensure(recurrent.conv != nil && recurrent.state != nil, "Qwen4 recurrent layer has no cache")
 
-	cpu.mat_vec(s.gdn_projected, qwen4_mat_weight(block.attn_qkv_gate), s.mixed, scratch, pool)
 	// The convolution covers Q, K and V only; the output gate keeps its raw
 	// projection. Splitting the merged layout therefore needs the convolved
 	// prefix followed by the untouched Z rows, which is what `gdn_conv` holds.
-	copy(s.gdn_conv[channels:], s.gdn_projected[channels:])
+	copy(s.gdn_conv[channels:], projected[channels:])
 	cpu.qwen4_gdn_conv_step(
 		s.gdn_conv[:channels],
 		recurrent.conv,
 		qwen4_f32_tensor(block.ssm_conv1d),
-		s.gdn_projected[:channels],
+		projected[:channels],
 		channels,
 		cfg.ssm_conv_kernel,
 	)
-	cpu.qwen4_gdn_split_qkv_gate(s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_z, s.gdn_conv, qk_heads, v_heads, head_dim)
-	cpu.mat_vec(s.gdn_beta_alpha, qwen4_mat_weight(block.ssm_beta_alpha), s.mixed, scratch, pool)
+	cpu.qwen4_gdn_split_qkv_gate(input.q, input.k, input.v, input.z, s.gdn_conv, qk_heads, v_heads, head_dim)
 	cpu.qwen4_gdn_compute_gates(
-		s.gdn_beta,
-		s.gdn_decay,
-		s.gdn_beta_alpha,
+		input.beta,
+		input.decay,
+		beta_alpha,
 		qwen4_f32_tensor(block.ssm_a),
 		qwen4_f32_tensor(block.ssm_dt_bias),
 	)
-	cpu.qwen4_gdn_l2_norm_heads(s.gdn_q, qk_heads, head_dim, cfg.rms_epsilon)
-	cpu.qwen4_gdn_l2_norm_heads(s.gdn_k, qk_heads, head_dim, cfg.rms_epsilon)
-	cpu.qwen4_gdn_recurrent_step(
-		s.gdn_rec, recurrent.state, s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_decay, s.gdn_beta,
-		qk_heads, v_heads, head_dim, pool, .Interleaved,
-	)
+	cpu.qwen4_gdn_l2_norm_heads(input.q, qk_heads, head_dim, cfg.rms_epsilon)
+	cpu.qwen4_gdn_l2_norm_heads(input.k, qk_heads, head_dim, cfg.rms_epsilon)
+}
+
+@(private)
+qwen4_gdn_finish :: proc(cfg: ^Qwen4_Config, block: ^Qwen4_Block_Weights, gated, output, z: []f32) {
 	cpu.qwen4_gdn_norm_gate(
-		s.gdn_gated,
-		s.gdn_rec,
-		s.gdn_z,
+		gated,
+		output,
+		z,
 		qwen4_f32_tensor(block.ssm_norm),
-		v_heads,
-		head_dim,
+		cfg.ssm_time_step_rank,
+		cfg.ssm_state_size,
 		cfg.rms_epsilon,
 	)
-	cpu.mat_vec(s.layer_out, qwen4_mat_weight(block.ssm_out), s.gdn_gated, scratch, pool)
+}
+
+@(private)
+Qwen4_Attention_Projected :: struct {
+	q_packed, k, v, idx_q, idx_k: []f32,
 }
 
 // qwen4_attention_layer runs one full-attention token mixer with the QSA sparse
@@ -436,6 +556,26 @@ qwen4_attention_layer :: proc(
 	layer: int,
 	pos: int,
 ) {
+	s := &state.scratch
+	projected := Qwen4_Attention_Projected{s.attn_q_packed, s.attn_k, s.attn_v, s.idx_q, s.idx_k_raw}
+	cpu.mat_vec(projected.q_packed, qwen4_mat_weight(block.attn_q), s.mixed, scratch, pool)
+	cpu.mat_vec(projected.k, qwen4_mat_weight(block.attn_k), s.mixed, scratch, pool)
+	cpu.mat_vec(projected.v, qwen4_mat_weight(block.attn_v), s.mixed, scratch, pool)
+	cpu.mat_vec(projected.idx_q, qwen4_mat_weight(block.indexer_q_proj), s.mixed, scratch, pool)
+	cpu.mat_vec(projected.idx_k, qwen4_mat_weight(block.indexer_k_proj), s.mixed, scratch, pool)
+	qwen4_attention_step(state, block, layer, pos, projected, s.attn_out)
+	cpu.mat_vec(s.layer_out, qwen4_mat_weight(block.attn_output), s.attn_out, scratch, pool)
+}
+
+@(private)
+qwen4_attention_step :: proc(
+	state: ^Qwen4_State,
+	block: ^Qwen4_Block_Weights,
+	layer, pos: int,
+	projected: Qwen4_Attention_Projected,
+	out: []f32,
+	pooled_prefix_ready := false,
+) {
 	cfg := &state.cfg
 	s := &state.scratch
 	attention := &state.attention[layer]
@@ -445,84 +585,27 @@ qwen4_attention_layer :: proc(
 	head_dim := cfg.key_length
 	kv_dim := qwen4_state_kv_dim(cfg)
 	indexer_dim := qwen4_state_indexer_key_dim(cfg)
-	indexer_head_dim := cfg.indexer_key_length
 	kpool := qwen4_state_compress_ratio(cfg)
 	ensure(kpool > 1, "Qwen4 full attention needs a QSA pool size")
 
-	// Q, the interleaved sigmoid gate, K and V, all from the same mixed input.
-	cpu.mat_vec(s.attn_q_packed, qwen4_mat_weight(block.attn_q), s.mixed, scratch, pool)
-	cpu.qwen4_full_attention_split_q_gate(s.attn_q, s.attn_gate, s.attn_q_packed, n_heads, head_dim)
-	cpu.mat_vec(s.attn_k, qwen4_mat_weight(block.attn_k), s.mixed, scratch, pool)
-	cpu.mat_vec(s.attn_v, qwen4_mat_weight(block.attn_v), s.mixed, scratch, pool)
-	cpu.qwen4_full_attention_prepare_qk(
-		s.attn_q,
-		s.attn_k,
-		qwen4_f32_tensor(block.attn_q_norm),
-		qwen4_f32_tensor(block.attn_k_norm),
-		pos,
-		n_heads,
-		n_kv_heads,
-		head_dim,
-		cfg.rope_dim,
-		cfg.rope_freq_base,
-		cfg.rms_epsilon,
-	)
+	qwen4_attention_prepare_qk(cfg, block, pos, s.attn_q, s.attn_gate, projected.q_packed, projected.k)
 
 	// The current cell is written before the indexer and the attention read the
 	// cache, exactly like the reference's copy-then-read order.
-	qwen4_store_f16(attention.k[pos*kv_dim:(pos+1)*kv_dim], s.attn_k)
-	qwen4_store_f16(attention.v[pos*kv_dim:(pos+1)*kv_dim], s.attn_v)
+	qwen4_store_f16(attention.k[pos*kv_dim:][:kv_dim], projected.k)
+	qwen4_store_f16(attention.v[pos*kv_dim:][:kv_dim], projected.v)
 
-	// QSA indexer: project the raw key, and the query with norm and rotation.
-	position := [4]int{pos, pos, pos, 0}
-	cpu.qwen4_qsa_project_query(
-		s.idx_q,
-		s.mixed,
-		qwen4_f32_tensor(block.indexer_q_norm),
-		qwen4_mat_weight(block.indexer_q_proj),
-		position,
-		cfg.indexer_head_count,
-		indexer_head_dim,
-		cfg.rope_dim,
-		cfg.rope_sections,
-		cfg.rope_freq_base,
-		cfg.rms_epsilon,
-		scratch,
-		pool,
-	)
-	cpu.qwen4_qsa_project_key(s.idx_k_raw, s.mixed, qwen4_mat_weight(block.indexer_k_proj), scratch, pool)
-	qwen4_store_f16(attention.idx_raw[pos*indexer_dim:pos*indexer_dim+indexer_head_dim], s.idx_k_raw)
-
-	// A pool is only readable once its last member exists, so it is pooled when
-	// the current position completes it.
-	if (pos+1)%kpool == 0 {
-		pool_index := pos/kpool
-		first_member := pool_index*kpool
-		members := s.idx_members[first_member:][:kpool]
-		raw := attention.idx_raw[first_member*indexer_dim:][:kpool*indexer_dim]
-		qwen4_load_f16(s.idx_raw_f32[:kpool*indexer_dim], raw)
-		cpu.qwen4_qsa_pool_keys(
-			s.idx_pooled_f32[:indexer_dim],
-			s.idx_raw_f32[:kpool*indexer_dim],
-			qwen4_f32_tensor(block.indexer_k_norm),
-			members,
-			1,
-			kpool,
-			indexer_head_dim,
-			cfg.rope_dim,
-			cfg.rope_sections,
-			cfg.rope_freq_base,
-			cfg.rms_epsilon,
-		)
-		qwen4_store_f16(attention.idx_pooled[pool_index*indexer_dim:(pool_index+1)*indexer_dim], s.idx_pooled_f32[:indexer_dim])
-	}
+	qwen4_attention_prepare_index_query(cfg, qwen4_f32_tensor(block.indexer_q_norm), pos, projected.idx_q)
+	qwen4_attention_store_index_key(state, block, attention, pos, kpool, projected.idx_k, pooled_prefix_ready)
 
 	n_cells := pos+1
 	n_pool := n_cells/kpool
 	selected := 0
 	if n_pool > 0 {
-		qwen4_load_f16(s.idx_pooled_f32[:n_pool*indexer_dim], attention.idx_pooled[:n_pool*indexer_dim])
-		cpu.qwen4_qsa_scores(s.idx_scores, s.idx_q, s.idx_pooled_f32, nil, n_pool, cfg.indexer_head_count, indexer_head_dim)
+		if !pooled_prefix_ready {
+			qwen4_load_f16(s.idx_pooled_f32[:n_pool*indexer_dim], attention.idx_pooled[:n_pool*indexer_dim])
+		}
+		cpu.qwen4_qsa_scores(s.idx_scores, projected.idx_q, s.idx_pooled_f32, nil, n_pool, cfg.indexer_head_count, indexer_dim)
 		selected = cpu.qwen4_qsa_select_pools(
 			s.idx_selected,
 			s.idx_scores,
@@ -547,7 +630,7 @@ qwen4_attention_layer :: proc(
 	)
 
 	qwen4_attention_cells(
-		s.attn_out,
+		out,
 		s.attn_q,
 		s.attn_scores,
 		attention.k,
@@ -558,8 +641,64 @@ qwen4_attention_layer :: proc(
 		n_kv_heads,
 		head_dim,
 	)
-	cpu.qwen4_full_attention_apply_gate(s.attn_out, s.attn_gate, n_heads, head_dim)
-	cpu.mat_vec(s.layer_out, qwen4_mat_weight(block.attn_output), s.attn_out, scratch, pool)
+	cpu.qwen4_full_attention_apply_gate(out, s.attn_gate, n_heads, head_dim)
+}
+
+@(private)
+qwen4_attention_prepare_qk :: proc(
+	cfg: ^Qwen4_Config,
+	block: ^Qwen4_Block_Weights,
+	pos: int,
+	query, gate, packed, key: []f32,
+) {
+	cpu.qwen4_full_attention_split_q_gate(query, gate, packed, cfg.head_count, cfg.key_length)
+	cpu.qwen4_full_attention_prepare_qk(
+		query, key, qwen4_f32_tensor(block.attn_q_norm), qwen4_f32_tensor(block.attn_k_norm),
+		pos, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, cfg.rms_epsilon,
+	)
+}
+
+@(private)
+qwen4_attention_prepare_index_query :: proc(cfg: ^Qwen4_Config, norm: []f32, pos: int, query: []f32) {
+	position := [4]int{pos, pos, pos, 0}
+	cpu.rms_norm_heads(query, norm, cfg.indexer_head_count, cfg.indexer_key_length, cfg.rms_epsilon)
+	cpu.qwen4_rope_imrope(
+		query, position, cfg.indexer_head_count, cfg.indexer_key_length, cfg.rope_dim, cfg.rope_sections, cfg.rope_freq_base,
+	)
+}
+
+// Save every raw key and pool the group when its last member arrives.
+@(private)
+qwen4_attention_store_index_key :: proc(
+	state: ^Qwen4_State,
+	block: ^Qwen4_Block_Weights,
+	attention: ^Qwen4_Attention_State,
+	pos, kpool: int,
+	key: []f32,
+	pooled_prefix_ready: bool,
+) {
+	cfg := &state.cfg
+	s := &state.scratch
+	indexer_dim := qwen4_state_indexer_key_dim(cfg)
+	qwen4_store_f16(attention.idx_raw[pos*indexer_dim:][:indexer_dim], key)
+	if (pos+1)%kpool != 0 {
+		return
+	}
+	pool_index := pos/kpool
+	first_member := pool_index*kpool
+	members := s.idx_members[first_member:][:kpool]
+	raw := attention.idx_raw[first_member*indexer_dim:][:kpool*indexer_dim]
+	pooled := s.idx_pooled_f32[pool_index*indexer_dim:][:indexer_dim]
+	stored := attention.idx_pooled[pool_index*indexer_dim:][:indexer_dim]
+	qwen4_load_f16(s.idx_raw_f32[:kpool*indexer_dim], raw)
+	cpu.qwen4_qsa_pool_keys(
+		pooled, s.idx_raw_f32[:kpool*indexer_dim], qwen4_f32_tensor(block.indexer_k_norm), members,
+		1, kpool, cfg.indexer_key_length, cfg.rope_dim, cfg.rope_sections, cfg.rope_freq_base, cfg.rms_epsilon,
+	)
+	qwen4_store_f16(stored, pooled)
+	if pooled_prefix_ready {
+		qwen4_load_f16(pooled, stored)
+	}
 }
 
 // qwen4_moe_layer runs one Mixture-of-Experts block: route to the top experts,

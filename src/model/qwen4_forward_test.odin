@@ -567,6 +567,83 @@ test_qwen4_state_smoke :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_cpu_prefill_internal_chunks :: proc(t: ^testing.T) {
+	model: Tiny_Qwen4
+	if !testing.expect(t, tiny_init(&model)) {
+		return
+	}
+	defer tiny_destroy(&model)
+	file, table, path, opened := ple_batch_setup(t, "ternshift-qwen4-cpu-prefill.gguf")
+	if !opened {
+		defer delete(path)
+		return
+	}
+	defer ple_batch_teardown(file, path)
+	layers := [1]i32{1}
+	multipliers := [3]u64{5, 7, 11}
+	offsets := [2]u64{0, 32}
+	sizes := [2]u64{32, 32}
+	model.weights.cfg.ple = Qwen4_Ple_Config{
+		layers = layers[:], ngram_size = 3, heads_per_ngram = 1, conv_kernel = 2,
+		eos_token_id = 5, image_token_id = 7, embedding_length = table.cols,
+		layer_multipliers = multipliers[:], head_offsets = offsets[:], head_vocab_sizes = sizes[:],
+	}
+	model.weights.ple_table = table
+	block := &model.weights.blocks[1]
+	block.has_ple = true
+	block.ple_key = tiny_new(&model, TINY_HIDDEN, 2*table.cols, -0.01, 0.01)
+	block.ple_value = tiny_new(&model, TINY_W, 2*table.cols, -0.01, 0.01)
+	block.ple_conv1d = tiny_new_expert(&model, TINY_HIDDEN, 2, TINY_HIDDEN, 1, -0.1, 0.1)
+	block.ple_norm_key = tiny_new(&model, 1, TINY_HIDDEN, 0.5, 1.5)
+	block.ple_norm_query = tiny_new(&model, 1, TINY_HIDDEN, 0.5, 1.5)
+	block.ple_norm_conv = tiny_new(&model, 1, TINY_HIDDEN, 0.5, 1.5)
+	state, err := qwen4_state_init(&model.weights, TINY_SEQ)
+	if !testing.expect_value(t, err, Qwen4_Error.None) {
+		return
+	}
+	defer qwen4_state_destroy(&state)
+	scratch: cpu.Scratch
+	if !testing.expect(t, cpu.scratch_init(&scratch, 2*table.cols) == nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	batch: Qwen4_Cpu_Prefill
+	defer qwen4_cpu_prefill_destroy(&batch, state.allocator)
+	if !testing.expect(t, qwen4_cpu_prefill_init(&batch, &state, nil, 3)) {
+		return
+	}
+	testing.expect_value(t, len(batch.moe.bucket_partials), 0)
+
+	tokens := []i32{1, 3, 2, 4, 7, 5, 2, 8}
+	if !testing.expect(t, qwen4_cpu_prefill_run(&model.weights, &state, &batch, tokens, 0)) {
+		return
+	}
+	testing.expect_value(t, state.pos, len(tokens))
+	testing.expect_value(t, state.ple.history, [2]i32{2, 8})
+	testing.expect_value(t, batch.routes.token_count, 2)
+	layer := len(model.weights.blocks)-1
+	for bucket in batch.routes.cpu_buckets {
+		testing.expect(t, qwen4_moe_cpu_is_warm(&batch.moe, layer, int(bucket.expert_id)))
+	}
+	chunked, ok := qwen4_forward_token(&model.weights, &state, &scratch, nil, 6, len(tokens))
+	if !testing.expect(t, ok) {
+		return
+	}
+	expected := slice.clone(chunked)
+	defer delete(expected)
+
+	qwen4_state_reset(&state)
+	for token, position in tokens {
+		_, valid := qwen4_forward_token(&model.weights, &state, &scratch, nil, token, position, false)
+		if !testing.expect(t, valid) {
+			return
+		}
+	}
+	serial, valid := qwen4_forward_token(&model.weights, &state, &scratch, nil, 6, len(tokens))
+	testing.expect(t, valid && slice.equal(expected, serial))
+}
+
+@(test)
 test_qwen4_forward_rejects_negative_infinity :: proc(t: ^testing.T) {
 	model: Tiny_Qwen4
 	if !testing.expect(t, tiny_init(&model)) {

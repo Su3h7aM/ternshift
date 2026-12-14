@@ -360,6 +360,51 @@ qwen4_gdn_parallel_head_layouts_match_reference :: proc(t: ^testing.T) {
 }
 
 @(test)
+qwen4_gdn_batch_matches_steps :: proc(t: ^testing.T) {
+	tokens :: 5
+	dim :: 7
+	qk_heads :: 2
+	value_heads :: 4
+	query, key: [tokens*qk_heads*dim]f32
+	value, want: [tokens*value_heads*dim]f32
+	decay, beta: [tokens*value_heads]f32
+	initial: [value_heads*dim*dim]f32
+	fill_random(query[:], 11)
+	fill_random(key[:], 17)
+	fill_random(value[:], 23)
+	fill_random(initial[:], 29)
+	fill_random(beta[:], 31)
+	fill_random(decay[:], 37)
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 3), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	for layout in Qwen4_GDN_Head_Layout {
+		expected := initial
+		for token in 0..<tokens {
+			qk_offset := token*qk_heads*dim
+			gate := token*value_heads
+			qwen4_gdn_recurrent_step(
+				want[gate*dim:], expected[:], query[qk_offset:], key[qk_offset:],
+				value[gate*dim:], decay[gate:], beta[gate:], qk_heads, value_heads, dim, nil, layout,
+			)
+		}
+		for workers in ([]^tensor.Thread_Pool{nil, &pool}) {
+			state := initial
+			out: [tokens*value_heads*dim]f32
+			qwen4_gdn_recurrent_batch(
+				out[:], state[:], query[:], key[:], value[:], decay[:], beta[:],
+				qk_heads, value_heads, dim, tokens, workers, layout,
+			)
+			qwen4_expect_close(t, out[:], want[:], 0, "batched GDN readout")
+			qwen4_expect_close(t, state[:], expected[:], 0, "batched GDN state")
+		}
+	}
+}
+
+@(test)
 qwen4_gdn_recurrent_update_and_norm_gate_match_reference :: proc(t: ^testing.T) {
 	dim :: 3
 	n_qk_heads :: 1
