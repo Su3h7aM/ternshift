@@ -288,7 +288,8 @@ check_let_pattern :: proc(c: ^Checker, id: Node_Id, data: Let, pattern: Pattern)
 				return
 			}
 			for _ in 0 ..< count { append(&types, shape.element) }
-		case ir.Scalar, ir.Matrix, ir.Ref, ir.Resource, ir.Struct, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison:
+		case ir.Scalar, ir.Matrix, ir.Ref, ir.Resource, ir.Struct, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison,
+		     ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref:
 			error_at(c, data.value, "cannot destructure %s with '[...]'", type_string(c, value.type))
 			return
 		case nil: return
@@ -643,7 +644,8 @@ check_for_in :: proc(c: ^Checker, id: Node_Id, data: For_In) {
 		switch shape in ir.type_get(c.types, value.type) {
 		case ir.Array: element = shape.element
 		case ir.Vector: element = shape.element
-		case ir.Scalar, ir.Matrix, ir.Ref, ir.Resource, ir.Struct, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison:
+		case ir.Scalar, ir.Matrix, ir.Ref, ir.Resource, ir.Struct, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison,
+		     ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref:
 			if !is_poison(c, value.type) { error_at(c, data.iterable, "cannot loop over %s", type_string(c, value.type)) }
 			element = c.poison_type
 		case nil: element = c.poison_type

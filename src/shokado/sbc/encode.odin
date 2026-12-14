@@ -93,6 +93,12 @@ enc_type :: proc(buf: ^[dynamic]u8, item: ir.Type) {
 	case ir.Scalar: put_u8(buf, u8(Type_Tag.Scalar)); put_u8(buf, u8(data))
 	case ir.Vector: put_u8(buf, u8(Type_Tag.Vector)); put_u32(buf, u32(data.element)); put_u8(buf, data.lanes)
 	case ir.Matrix: put_u8(buf, u8(Type_Tag.Matrix)); put_u32(buf, u32(data.element)); put_u8(buf, data.rows); put_u8(buf, data.columns)
+	case ir.Generic_Vector: put_u8(buf, u8(Type_Tag.Generic_Vector)); put_u32(buf, u32(data.element)); put_u32(buf, u32(data.lanes))
+	case ir.Generic_Matrix:
+		put_u8(buf, u8(Type_Tag.Generic_Matrix)); put_u32(buf, u32(data.element))
+		enc_generic_count(buf, data.columns); enc_generic_count(buf, data.rows)
+	case ir.Generic_Ref:
+		put_u8(buf, u8(Type_Tag.Generic_Ref)); put_u32(buf, u32(data.target)); put_u32(buf, u32(data.space)); put_u8(buf, u8(data.access))
 	case ir.Array:
 		put_u8(buf, u8(Type_Tag.Array)); put_u32(buf, u32(data.element))
 		switch count in data.count {
@@ -134,10 +140,18 @@ enc_type :: proc(buf: ^[dynamic]u8, item: ir.Type) {
 		case ir.Type_Id: put_u8(buf, u8(Generic_Constraint_Tag.Type_Id)); put_u32(buf, u32(c))
 		}
 	case ir.Signature:
-		put_u8(buf, u8(Type_Tag.Signature)); put_u32(buf, u32(data.result)); put_bool(buf, data.compile_time)
+		put_u8(buf, u8(Type_Tag.Signature)); put_u32(buf, u32(data.result)); put_u32(buf, u32(data.second)); put_u32(buf, transmute(u32)data.const_params); put_bool(buf, data.compile_time)
 		put_u32(buf, u32(len(data.params))); for p in data.params { put_u32(buf, u32(p)) }
 		put_u32(buf, u32(len(data.contexts))); for p in data.contexts { put_u8(buf, u8(p.kind)); put_u32(buf, u32(p.type)) }
 		put_u32(buf, u32(len(data.generics))); for p in data.generics { put_u32(buf, u32(p)) }
+	}
+}
+
+enc_generic_count :: proc(buf: ^[dynamic]u8, count: ir.Generic_Count) {
+	switch data in count {
+	case nil: put_u8(buf, 255)
+	case u8: put_u8(buf, u8(Generic_Count_Tag.Fixed)); put_u8(buf, data)
+	case ir.Type_Id: put_u8(buf, u8(Generic_Count_Tag.Type_Id)); put_u32(buf, u32(data))
 	}
 }
 

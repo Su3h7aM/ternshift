@@ -153,7 +153,7 @@ dec_types :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 }
 
 dec_type :: proc(mod: ^ir.Module, r: ^Reader) -> (ir.Type, Error) {
-	tag := rd_tag(r, u8(Type_Tag.Signature))
+	tag := rd_tag(r, u8(Type_Tag.Generic_Ref))
 	if r.err != .None { return nil, r.err }
 	ntypes := len(mod.types.items)
 	nnames := len(mod.names)
@@ -188,6 +188,38 @@ dec_type :: proc(mod: ^ir.Module, r: ^Reader) -> (ir.Type, Error) {
 	case .Domain: return dec_domain_type(mod, r)
 	case .Generic_Param: return dec_generic_param(r, ntypes)
 	case .Signature: return dec_signature_type(mod, r, ntypes)
+	case .Generic_Vector:
+		element := rd_u32(r); lanes := rd_u32(r)
+		if r.err != .None { return nil, r.err }
+		if !check_id(element, ntypes) || !check_id(lanes, ntypes) { return nil, .Invalid_Reference }
+		return ir.Generic_Vector{ir.Type_Id(element), ir.Type_Id(lanes)}, .None
+	case .Generic_Matrix:
+		element := rd_u32(r)
+		columns, columns_err := dec_generic_count(r, ntypes)
+		rows, rows_err := dec_generic_count(r, ntypes)
+		if r.err != .None { return nil, r.err }
+		if !check_id(element, ntypes) { return nil, .Invalid_Reference }
+		if columns_err != .None || rows_err != .None { return nil, .Invalid_Reference }
+		return ir.Generic_Matrix{ir.Type_Id(element), columns, rows}, .None
+	case .Generic_Ref:
+		target := rd_u32(r); space := rd_u32(r); access := rd_enum_u8(r, 3)
+		if r.err != .None { return nil, r.err }
+		if !check_id(target, ntypes) || !check_id(space, ntypes) { return nil, .Invalid_Reference }
+		return ir.Generic_Ref{ir.Type_Id(target), ir.Type_Id(space), ir.Access_Mode(access)}, .None
+	}
+	return nil, .Invalid_Section
+}
+
+dec_generic_count :: proc(r: ^Reader, ntypes: int) -> (ir.Generic_Count, Error) {
+	tag := rd_tag(r, u8(Generic_Count_Tag.Type_Id))
+	if r.err != .None { return nil, r.err }
+	switch Generic_Count_Tag(tag) {
+	case .Fixed: v := rd_u8(r); return v, r.err
+	case .Type_Id:
+		v := rd_u32(r)
+		if r.err != .None { return nil, r.err }
+		if !check_id(v, ntypes) { return nil, .Invalid_Reference }
+		return ir.Type_Id(v), .None
 	}
 	return nil, .Invalid_Section
 }
@@ -293,9 +325,10 @@ dec_generic_param :: proc(r: ^Reader, ntypes: int) -> (ir.Type, Error) {
 }
 
 dec_signature_type :: proc(mod: ^ir.Module, r: ^Reader, ntypes: int) -> (ir.Type, Error) {
-	result := rd_u32(r); compile_time := rd_bool(r)
+	result := rd_u32(r); second := rd_u32(r); const_bits := rd_u32(r); compile_time := rd_bool(r)
 	if r.err != .None { return nil, r.err }
 	if result != 0 && !check_id(result, ntypes) { return nil, .Invalid_Reference }
+	if second != 0 && !check_id(second, ntypes) { return nil, .Invalid_Reference }
 	param_count := rd_u32(r)
 	if !need(r, param_count, 4) { return nil, r.err }
 	params := make([]ir.Type_Id, int(param_count), mod.allocator)
@@ -308,7 +341,7 @@ dec_signature_type :: proc(mod: ^ir.Module, r: ^Reader, ntypes: int) -> (ir.Type
 	if !need(r, gen_count, 4) { return nil, r.err }
 	gens := make([]ir.Type_Id, int(gen_count), mod.allocator)
 	for i in 0 ..< int(gen_count) { v := rd_u32(r); if r.err != .None { return nil, r.err }; if !check_id(v, ntypes) { return nil, .Invalid_Reference }; gens[i] = ir.Type_Id(v) }
-	return ir.Signature{params = params, contexts = ctxs, result = ir.Type_Id(result), generics = gens, compile_time = compile_time}, .None
+	return ir.Signature{params = params, contexts = ctxs, result = ir.Type_Id(result), second = ir.Type_Id(second), const_params = transmute(bit_set[0 ..< ir.MAX_CONST_PARAMS; u32])const_bits, generics = gens, compile_time = compile_time}, .None
 }
 
 

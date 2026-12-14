@@ -411,6 +411,61 @@ fn f(a: f32) -> f32 {
 	testing.expectf(t, user_ok, "import from the IR failed:\n%s", text)
 }
 
+// std_from_ir checks `std` with syntax available and then checks `text` against
+// the module alone, the way a module compiled from `.sbc` bytes sees it.
+std_from_ir :: proc(t: ^testing.T, text: string) -> (messages: string, ok: bool) {
+	world, loaded := load_unit(t, "std")
+	defer free_world(world)
+	if !loaded { return }
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+	std := &world.units[0].result.module
+	load :: proc(data: rawptr, name: string) -> (^ir.Module, bool) {
+		return (^ir.Module)(data), name == "std"
+	}
+	user_ast, _ := parse(text, &diagnostics, "user")
+	defer ast_destroy(&user_ast)
+	user, user_ok := check(&user_ast, &diagnostics, {provider = {std, load}})
+	defer sema_destroy(user)
+	return ir.diagnostics_format(&diagnostics), user_ok
+}
+
+@(test)
+test_import_std_generic_shapes_from_ir_alone :: proc(t: ^testing.T) {
+	messages, ok := std_from_ir(t, `
+module user;
+import std;
+fn f(a: f32x4, b: f32x4, c: b32x4, m: [matrix; 3][vector; 2]f32, x: u32, y: u32, tile: &workgroup [array; 8]u32) -> u32 {
+	let d: f32 = std::dot(a, b);
+	let s: f32x4 = std::select(c, a, b);
+	let t: [matrix; 2][vector; 3]f32 = std::transpose(m);
+	let (low, high) = std::mul_extended(x, y);
+	let old: u32 = std::atomic_add(&tile[0], low + high, .Workgroup, 0);
+	return old;
+}
+`)
+	defer delete(messages)
+	testing.expectf(t, ok, "std shapes from the IR failed:\n%s", messages)
+}
+
+@(test)
+test_import_std_generic_shapes_reject_mismatch :: proc(t: ^testing.T) {
+	messages, ok := std_from_ir(t, `
+module user;
+import std;
+fn f(a: f32x4, b: f32x3, c: b32x4) -> f32 {
+	return std::dot(a, b);
+}
+fn g(x: &thread u32) -> u32 {
+	return std::atomic_add(x, 1, .Workgroup, 0);
+}
+`)
+	defer delete(messages)
+	testing.expect(t, !ok)
+	testing.expect(t, strings.count(messages, "no overload") + strings.count(messages, "cannot call") >= 2, messages)
+}
+
 @(test)
 test_statements_and_expressions :: proc(t: ^testing.T) {
 	expect_ok(t, `

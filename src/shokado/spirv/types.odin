@@ -75,7 +75,22 @@ emit_type :: proc(writer: ^Writer, table: ^ir.Type_Table, type: ir.Type_Id, layo
 			.Thread = 6, .Workgroup = 4, .Storage = 12, .Constant = 2,
 			.Image = 11, .Immediate = 9, .Uniform = 2, .Function = 7,
 		}
-		pointee := emit_type(writer, table, shape.target, rule, block)
+		// Storage/uniform references carry a layout rule so an array
+		// pointee gets the same type id (including its ArrayStride
+		// tag) as the same array inside a Block resource: spirv-val
+		// requires the exact id when a Block member is indexed or a
+		// Block-backed pointer is passed as a parameter. References
+		// already carrying a rule keep it.
+		ref_rule := rule
+		if ref_rule == .None {
+			#partial switch shape.space {
+			case .Storage:
+				ref_rule = .Std430
+			case .Constant, .Uniform:
+				ref_rule = .Std140
+			}
+		}
+		pointee := emit_type(writer, table, shape.target, ref_rule, block)
 		if pointee == 0 { return 0 }
 		return emit_pointer(writer, storage[shape.space], pointee)
 	case ir.Signature:
@@ -127,7 +142,7 @@ emit_type :: proc(writer: ^Writer, table: ^ir.Type_Table, type: ir.Type_Id, layo
 			if rule != .None || block { decorate_members(writer, id, size.fields) }
 		}
 		return id
-	case nil, ir.Poison, ir.Generic_Param, ir.Resource: return 0
+	case nil, ir.Poison, ir.Generic_Param, ir.Resource, ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref: return 0
 	}
 	return 0
 }

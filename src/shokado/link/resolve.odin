@@ -108,6 +108,16 @@ remap_type_inner :: proc(remap: ^Remap, input: ir.Type, id: ir.Type_Id) -> ir.Ty
 	#partial switch &data in type {
 	case ir.Vector: data.element = remap_type(remap, data.element)
 	case ir.Matrix: data.element = remap_type(remap, data.element)
+	case ir.Generic_Vector:
+		data.element = remap_type(remap, data.element)
+		data.lanes = remap_type(remap, data.lanes)
+	case ir.Generic_Matrix:
+		data.element = remap_type(remap, data.element)
+		if columns, ok := data.columns.(ir.Type_Id); ok { data.columns = remap_type(remap, columns) }
+		if rows, ok := data.rows.(ir.Type_Id); ok { data.rows = remap_type(remap, rows) }
+	case ir.Generic_Ref:
+		data.target = remap_type(remap, data.target)
+		data.space = remap_type(remap, data.space)
 	case ir.Array:
 		data.element = remap_type(remap, data.element)
 		#partial switch count in data.count {
@@ -173,6 +183,7 @@ remap_type_inner :: proc(remap: ^Remap, input: ir.Type, id: ir.Type_Id) -> ir.Ty
 		for &param in data.params { param = remap_type(remap, param) }
 		for &param in data.contexts { param.type = remap_type(remap, param.type) }
 		data.result = remap_type(remap, data.result)
+		data.second = remap_type(remap, data.second)
 		if remap.concrete {
 			data.generics = nil
 			data.compile_time = false

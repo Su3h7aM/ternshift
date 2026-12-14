@@ -69,6 +69,7 @@ Checker :: struct {
 	xlated: map[Xlate_Key]ir.Type_Id,
 	features: map[Feature_Key]ir.Feature_Id,
 	quiet_depth: int,
+	signature_shapes: bool, // a const or space generic makes a Generic_Vector, Generic_Matrix or Generic_Ref
 	void_type, poison_type, u32_type, b32_type, i32_type, f32_type: ir.Type_Id,
 	scalar_types: [ir.Scalar]ir.Type_Id,
 	entries: [dynamic]^Decl,
@@ -375,6 +376,10 @@ resolve_type_node :: proc(c: ^Checker, id: Node_Id) -> ir.Type_Id {
 	case Type_Ref:
 		if space, ok := c.ast.nodes[data.target].data.(Type_Space); ok {
 			target := resolve_type(c, space.target)
+			if param, generic := generic_space(c, space.space); generic && !is_poison(c, target) {
+				access := ir.Access_Mode.Read_Write
+				return ir.type_intern(c.types, ir.Generic_Ref{target, param, access})
+			}
 			address, found := resolve_space(c, data.target, space.space)
 			if !found || is_poison(c, target) { return c.poison_type }
 			return ir.type_intern(c.types, ir.Ref{target, address, space_access(address)})
@@ -399,6 +404,24 @@ resolve_type_node :: proc(c: ^Checker, id: Node_Id) -> ir.Type_Id {
 		error_at(c, id, "expected a type")
 	}
 	return c.poison_type
+}
+
+// generic_space finds the generic of a signature that a memory space names.
+generic_space :: proc(c: ^Checker, name: string) -> (param: ir.Type_Id, ok: bool) {
+	if !c.signature_shapes { return 0, false }
+	entity := lookup(c, name)
+	if entity.kind != .Local || entity.local.kind != .Space_Param || entity.local.known || entity.local.type == 0 { return 0, false }
+	return entity.local.type, true
+}
+
+// generic_count finds a vector or matrix dimension that names a const generic
+// of a signature. A dimension of a known size is not generic.
+generic_count :: proc(c: ^Checker, id: Node_Id) -> (count: ir.Type_Id, ok: bool) {
+	if !c.signature_shapes { return 0, false }
+	param := const_generic_in(c, id)
+	if param == nil || param.known { return 0, false }
+	count, ok = const_count(c, id, param).(ir.Type_Id)
+	return
 }
 
 resolve_space :: proc(c: ^Checker, id: Node_Id, name: string) -> (ir.Address_Space, bool) {
@@ -482,6 +505,15 @@ xlate_type :: proc(c: ^Checker, from: ^ir.Module, id: ir.Type_Id) -> ir.Type_Id 
 	case ir.Poison: result = c.poison_type
 	case ir.Vector: result = ir.type_intern(c.types, ir.Vector{xlate_type(c, from, data.element), data.lanes})
 	case ir.Matrix: result = ir.type_intern(c.types, ir.Matrix{xlate_type(c, from, data.element), data.columns, data.rows})
+	case ir.Generic_Vector: result = ir.type_intern(c.types, ir.Generic_Vector{xlate_type(c, from, data.element), xlate_type(c, from, data.lanes)})
+	case ir.Generic_Matrix:
+		xlate_count :: proc(c: ^Checker, from: ^ir.Module, count: ir.Generic_Count) -> ir.Generic_Count {
+			if param, ok := count.(ir.Type_Id); ok { return xlate_type(c, from, param) }
+			return count
+		}
+		result = ir.type_intern(c.types, ir.Generic_Matrix{xlate_type(c, from, data.element), xlate_count(c, from, data.columns), xlate_count(c, from, data.rows)})
+	case ir.Generic_Ref:
+		result = ir.type_intern(c.types, ir.Generic_Ref{xlate_type(c, from, data.target), xlate_type(c, from, data.space), data.access})
 	case ir.Array:
 		count := data.count
 		if param, ok := count.(ir.Type_Id); ok { count = xlate_type(c, from, param) }
@@ -518,6 +550,7 @@ xlate_type :: proc(c: ^Checker, from: ^ir.Module, id: ir.Type_Id) -> ir.Type_Id 
 		params := make([]ir.Type_Id, len(data.params), context.temp_allocator)
 		for param, i in data.params { params[i] = xlate_type(c, from, param) }
 		signature.params, signature.result = params, xlate_type(c, from, data.result)
+		signature.second = xlate_type(c, from, data.second)
 		result = ir.type_intern(c.types, signature)
 	case nil: result = 0
 	}
@@ -566,6 +599,9 @@ resolve_bracket :: proc(c: ^Checker, id: Node_Id, data: Type_Bracket) -> ir.Type
 	case .Vector:
 		element := resolve_type(c, data.elem)
 		if is_poison(c, element) { return element }
+		if param, generic := generic_count(c, data.count); generic {
+			return ir.type_intern(c.types, ir.Generic_Vector{element, param})
+		}
 		lanes, ok := count_value(c, data.count)
 		known, is_known := lanes.?
 		if !ok { return c.poison_type }
@@ -587,6 +623,22 @@ resolve_bracket :: proc(c: ^Checker, id: Node_Id, data: Type_Bracket) -> ir.Type
 			return c.poison_type
 		}
 		element := resolve_type(c, inner.elem)
+		columns_param, generic_columns := generic_count(c, data.count)
+		rows_param, generic_rows := generic_count(c, inner.count)
+		if generic_columns || generic_rows {
+			if is_poison(c, element) { return element }
+			columns, rows: ir.Generic_Count = columns_param, rows_param
+			known: bool
+			if !generic_columns {
+				columns, known = known_count(c, data.count)
+				if !known { return c.poison_type }
+			}
+			if !generic_rows {
+				rows, known = known_count(c, inner.count)
+				if !known { return c.poison_type }
+			}
+			return ir.type_intern(c.types, ir.Generic_Matrix{element, columns, rows})
+		}
 		columns, ok1 := count_value(c, data.count)
 		rows, ok2 := count_value(c, inner.count)
 		cols, has_cols := columns.?
@@ -638,6 +690,14 @@ resolve_resource :: proc(c: ^Checker, id: Node_Id, data: Type_Bracket, arrayed: 
 		return c.poison_type
 	}
 	return ir.type_intern(c.types, resource)
+}
+
+// known_count reads a matrix dimension that sits next to a generic one.
+known_count :: proc(c: ^Checker, id: Node_Id) -> (count: ir.Generic_Count, ok: bool) {
+	value, valid := count_value(c, id)
+	known, is_known := value.?
+	if !valid || !is_known || known > u64(max(u8)) { return nil, false }
+	return u8(known), true
 }
 
 // count_value reads the count of a bracket type. A count that names a generic
@@ -1041,6 +1101,7 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 		append(&generic_types, ir.type_intern(c.types, ir.Generic_Param{owner = {c.module.id, decl.id}, index = u32(i), constraint = constraint}))
 	}
 	params := make([dynamic]ir.Type_Id, context.temp_allocator)
+	const_params: bit_set[0 ..< ir.MAX_CONST_PARAMS; u32]
 	for id in ast_list(c.ast, data.params) {
 		param := c.ast.nodes[id].data.(Param) or_continue
 		if param.name != "" {
@@ -1049,6 +1110,7 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 		}
 		type := resolve_signature_type(c, param.type)
 		if !is_poison(c, type) && !data_type(c, type) { error_at(c, id, "a parameter cannot have this type") }
+		if param.is_const && len(params) < ir.MAX_CONST_PARAMS { const_params += {len(params)} }
 		append(&params, type)
 		if param.is_const && param.name != "" { scope_add(c, {kind = .Const_Param, name = param.name, type = type, node = id, comptime = true}) }
 	}
@@ -1061,13 +1123,14 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 		}
 		collect_contexts(c, type, &contexts)
 	}
-	result := c.void_type
+	result, second := c.void_type, ir.Type_Id(0)
 	if data.ret != NIL {
 		if tuple, ok := c.ast.nodes[data.ret].data.(Type_Tuple); ok {
 			elems := ast_list(c.ast, tuple.elems)
 			if len(elems) > 2 { error_at(c, data.ret, "a function returns at most two values") }
 			for elem in elems { resolve_signature_type(c, elem) }
 			result = resolve_signature_type(c, elems[0])
+			if len(elems) > 1 { second = resolve_signature_type(c, elems[1]) }
 		} else {
 			result = resolve_signature_type(c, data.ret)
 		}
@@ -1076,6 +1139,8 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 		params = params[:],
 		contexts = contexts[:],
 		result = result,
+		second = second,
+		const_params = const_params,
 		generics = generic_types[:],
 		compile_time = data.is_const,
 	})
@@ -1101,12 +1166,14 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 	}
 }
 
-// resolve_signature_type resolves a type of a signature. Shapes the IR cannot
-// hold, such as vectors with a generic lane count, resolve to poison without
-// an error.
+// resolve_signature_type resolves a type of a signature. A generic lane
+// count or memory space gives a Generic_Vector, Generic_Matrix or Generic_Ref.
+// Shapes the IR cannot hold resolve to poison without an error.
 resolve_signature_type :: proc(c: ^Checker, id: Node_Id) -> ir.Type_Id {
 	quiet(c)
+	c.signature_shapes = true
 	type := resolve_type(c, id)
+	c.signature_shapes = false
 	unquiet(c)
 	if is_poison(c, type) {
 		// Resolve again to report a real mistake. A generic shape stays quiet.

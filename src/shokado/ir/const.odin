@@ -138,7 +138,7 @@ check_lanes :: proc(types: ^Type_Table, id: Type_Id, lanes: []u64, at: int) -> (
 			at = next
 		}
 		return at, true
-	case nil, Void, Poison, Ref, Resource, Generic_Param, Signature:
+	case nil, Void, Poison, Ref, Resource, Generic_Param, Signature, Generic_Vector, Generic_Matrix, Generic_Ref:
 		return 0, false
 	}
 	return 0, false

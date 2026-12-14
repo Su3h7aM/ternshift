@@ -740,7 +740,8 @@ check_index :: proc(c: ^Checker, id: Node_Id, data: Index) -> Ty {
 	case ir.Matrix:
 		element = ir.type_intern(c.types, ir.Vector{data.element, data.rows})
 		count, counted = u64(data.columns), true
-	case ir.Scalar, ir.Ref, ir.Resource, ir.Struct, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison:
+	case ir.Scalar, ir.Ref, ir.Resource, ir.Struct, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison,
+	     ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref:
 		error_at(c, id, "cannot index %s", type_string(c, base.type))
 		return poison_ty(c)
 	case nil: return poison_ty(c)
@@ -999,7 +1000,8 @@ check_compound :: proc(c: ^Checker, id: Node_Id, data: Compound, ctx: Expr_Ctx) 
 			copy(stable, packed[:])
 			result.val.items = stable
 		}
-	case ir.Scalar, ir.Ref, ir.Resource, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison:
+	case ir.Scalar, ir.Ref, ir.Resource, ir.Enum, ir.Domain, ir.Generic_Param, ir.Signature, ir.Void, ir.Poison,
+	     ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref:
 		error_at(c, id, "%s cannot be built with '{...}'", type_string(c, type))
 		return poison_ty(c)
 	case nil: return poison_ty(c)

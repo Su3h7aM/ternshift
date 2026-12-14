@@ -116,3 +116,25 @@ validate_spirv :: proc(t: ^testing.T, bytes: []u8, environment: string) {
 	}
 	testing.expectf(t, state.exit_code == 0, "spirv-val failed:\n%s", string(stderr))
 }
+
+// Every module sees the others only as `.sbc` bytes, with no syntax behind
+// them, so the signatures of `std` must survive the IR and the wire format.
+@(test)
+test_sbc_only_imports :: proc(t: ^testing.T) {
+	names := [?]string{
+		"third_party/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/quant_decode.bento",
+		"shaders/lib/norm_core.bento", "shaders/lib/reduce.bento", "shaders/lib/rope.bento",
+		"shaders/lib/attn_core.bento", "shaders/lib/matvec_core.bento", "shaders/lib/gemm_core.bento",
+		"shaders/kernels/gdn.bento", "shaders/kernels/hc_rows.bento", "shaders/kernels/moe_plan.bento",
+		"shaders/kernels/norm.bento", "shaders/kernels/attn_qsa.bento",
+	}
+	built: [len(names)][]u8
+	count := 0
+	defer for index in 0 ..< count { delete(built[index]) }
+	for name in names {
+		bytes, ok := compile_repo_file(t, name, built[:count])
+		if !ok { return }
+		built[count] = bytes
+		count += 1
+	}
+}

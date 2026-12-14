@@ -329,3 +329,69 @@ emit_spec_constant_reused_in_body_validates :: proc(t: ^testing.T) {
 	validate_spv(t, bytes, {"vulkan1.3", "vulkan1.4"})
 	delete(bytes)
 }
+
+@(test)
+emit_whole_push_struct_load_validates :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	types := &mod.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	f32_type := ir.type_intern(types, ir.Scalar.F32)
+	void_type := ir.type_intern(types, ir.Void{})
+
+	out_global := buffer_global(&mod, "out", f32_type, .Write, 51)
+	out_wrapper, _ := ir.global_get(&mod, out_global)
+	params_fields := make([]ir.Field, 3, mod.allocator)
+	params_fields[0] = {name = ir.name_intern(&mod, "experts"), type = u32_type}
+	params_fields[1] = {name = ir.name_intern(&mod, "scale"), type = f32_type}
+	params_fields[2] = {name = ir.name_intern(&mod, "count"), type = u32_type}
+	params_value := ir.Struct{identity = {mod.id, ir.Decl_Id(52)}, fields = params_fields, layout = .Std430}
+	params_type := ir.type_intern(types, params_value)
+	push_global := ir.global_add(&mod, {name = ir.name_intern(&mod, "pc"), type = params_type, binding = ir.Immediate_Binding{offset = 0}, access = .Read})
+
+	helper_signature := ir.type_intern(types, ir.Signature{params = {params_type}, result = f32_type})
+	helper_id := ir.function_add(&mod, ir.name_intern(&mod, "use_whole"), helper_signature, .Specialized)
+	helper := ir.function_get(&mod, helper_id)
+	helper_builder := ir.builder_init(helper)
+	ir.builder_block(&helper_builder)
+	whole_param := ir.builder_param(&helper_builder, params_type)
+	scale := res_of(helper, ir.builder_emit(&helper_builder, .EXTRACT, f32_type, {whole_param, ir.Literal_Operand(1)}))
+	ir.builder_terminate(&helper_builder, .RETURN, {scale})
+
+	signature := ir.type_intern(types, ir.Signature{result = void_type})
+	entry_id := ir.function_add(&mod, ir.name_intern(&mod, "kernel"), signature, .Specialized)
+	append(&mod.entry_points, {function = entry_id, export_name = ir.name_intern(&mod, "kernel_whole_push"), stage = .Compute, workgroup_size = {u32(64), u32(1), u32(1)}})
+	function := ir.function_get(&mod, entry_id)
+	builder := ir.builder_init(function)
+	ir.builder_block(&builder)
+	lane := res_of(function, ir.builder_emit(&builder, .INPUT, u32_type, {ir.Context_Kind.Workgroup_Thread_Index}))
+	push_root := emit_global_ref(&builder, push_global, ir.type_intern(types, ir.Ref{params_type, .Immediate, .Read}))
+	whole := emit_load(&builder, params_type, push_root)
+	scaled := res_of(function, ir.builder_emit(&builder, .CALL, f32_type, {helper_id, whole}))
+	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, f32_type, lane, scaled)
+	ir.builder_terminate(&builder, .RETURN)
+
+	iface := ir.Entry_Interface{
+		entry_name = ir.name_intern(&mod, "kernel"),
+		export_name = ir.name_intern(&mod, "kernel_whole_push"),
+		stage = .Compute,
+		local_size = {u32(64), u32(1), u32(1)},
+		resources = {
+			{global = out_global, name = ir.name_intern(&mod, "out"), type = out_wrapper.type, space = .Storage, access = .Write, set = 0, binding = 0, layout = .Std430},
+		},
+		// Only "scale" is live in the push block: the whole load must
+		// still reconstruct the plain Params value (null for the dead
+		// fields) instead of loading the plain type from the Block
+		// pointer, which spirv-val rejects.
+		push_members = {
+			{global = push_global, name = ir.name_intern(&mod, "scale"), type = f32_type, original_offset = 4, remapped_index = 0},
+		},
+		builtins = {{kind = .Workgroup_Thread_Index, type = u32_type}},
+	}
+	bytes, err := emit_module(&mod, &iface, {vulkan = .V1_2})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	testing.expect(t, len(bytes) > 0)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	delete(bytes)
+}

@@ -49,11 +49,14 @@ test_entry_interface_live_members :: proc(t: ^testing.T) {
 	test_entry(&mod, entry)
 
 	iface, ok := build_entry_interface(&mod, entry, "custom", allocator = mod.allocator)
-	if !testing.expect(t, ok && len(iface.push_members) == 2) { return }
+	// The whole-aggregate LOAD marks every member live, so the dead U8
+	// field is kept alongside the accessed/extracted ones.
+	if !testing.expect(t, ok && len(iface.push_members) == 3) { return }
 	testing.expect_value(t, ir.name_get(&mod, iface.export_name), "custom")
-	testing.expect_value(t, iface.push_members[0], ir.Push_Member{glob, li, wide, 24, 0})
-	testing.expect_value(t, iface.push_members[1], ir.Push_Member{glob, stride, word, 32, 1})
-	testing.expect(t, .Int64 in iface.required_caps && .Push_Constant_8_Bit not_in iface.required_caps)
+	testing.expect_value(t, iface.push_members[0], ir.Push_Member{glob, ir.name_intern(&mod, "dead"), small, 16, 0})
+	testing.expect_value(t, iface.push_members[1], ir.Push_Member{glob, li, wide, 24, 1})
+	testing.expect_value(t, iface.push_members[2], ir.Push_Member{glob, stride, word, 32, 2})
+	testing.expect(t, .Int64 in iface.required_caps && .Push_Constant_8_Bit in iface.required_caps)
 }
 
 @(test)

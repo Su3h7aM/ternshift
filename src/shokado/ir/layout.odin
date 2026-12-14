@@ -53,9 +53,9 @@ compute_layout :: proc(table: ^Type_Table, id: Type_Id, rule: Layout_Rule) -> (r
 		return type_layout(table, data.base, rule)
 	case Domain:
 		return type_layout(table, data.underlying, rule)
-	case Generic_Param:
+	case Generic_Param, Generic_Vector, Generic_Matrix:
 		return {}, .Symbolic
-	case Ref, Resource, nil, Void, Poison, Signature:
+	case Ref, Resource, nil, Void, Poison, Signature, Generic_Ref:
 		return {}, .Invalid_Type
 	}
 	return result, .None

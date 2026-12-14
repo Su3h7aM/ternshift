@@ -350,7 +350,8 @@ env_from_ir :: proc(c: ^Checker, module: ^ir.Module, name: string) -> ^Module_En
 			case ir.Struct: decl.kind = .Feature if data.feature != 0 else .Struct
 			case ir.Enum: decl.kind = .Enum
 			case ir.Domain: decl.kind = .Domain
-			case ir.Scalar, ir.Vector, ir.Matrix, ir.Array, ir.Ref, ir.Resource, ir.Void, ir.Poison, ir.Generic_Param, ir.Signature:
+			case ir.Scalar, ir.Vector, ir.Matrix, ir.Array, ir.Ref, ir.Resource, ir.Void, ir.Poison, ir.Generic_Param, ir.Signature,
+			     ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref:
 				decl.kind = .Alias
 			case nil: free(decl); continue
 			}

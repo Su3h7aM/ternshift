@@ -339,6 +339,11 @@ immediate_usage :: proc(builder: ^Interface_Builder, function: ^ir.Function, op:
 		id = immediate_root(builder, function, load[0])
 		member_access = op == .EXTRACT && index == 0 && len(args) == 2
 	} else if op == .LOAD && index == 0 {
+		// A whole-aggregate load of the immediate global: the loaded
+		// value may be read field by field anywhere downstream, so
+		// every member must stay live in the push block. (Field loads
+		// go through ACCESS and are pruned precisely instead.)
+		builder.immediates[id].all = true
 		return
 	}
 	if id == 0 { return }

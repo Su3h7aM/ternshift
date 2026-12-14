@@ -3,7 +3,7 @@ package sbc
 import "../ir"
 
 MAGIC :: [4]u8{'S', 'K', 'D', 'O'}
-SCHEMA_VERSION :: u32(2)
+SCHEMA_VERSION :: u32(3)
 HEADER_SIZE :: 16
 SECTION_ENTRY_SIZE :: 16
 
@@ -46,6 +46,14 @@ Type_Tag :: enum u8 {
 	Domain = 10,
 	Generic_Param = 11,
 	Signature = 12,
+	Generic_Vector = 13,
+	Generic_Matrix = 14,
+	Generic_Ref = 15,
+}
+
+Generic_Count_Tag :: enum u8 {
+	Fixed = 0,
+	Type_Id = 1,
 }
 
 Array_Count_Tag :: enum u8 {

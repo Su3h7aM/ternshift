@@ -167,10 +167,22 @@ type_string :: proc(c: ^Checker, type: ir.Type_Id) -> string {
 	case ir.Generic_Param:
 		if data.constraint != nil { if bound, ok := data.constraint.(ir.Bound); ok { return names[bound] } }
 		return "const"
+	case ir.Generic_Vector: return fmt.tprintf("[vector; const %s]%s", type_string(c, data.lanes), type_string(c, data.element))
+	case ir.Generic_Matrix:
+		return fmt.tprintf("[matrix; %s][vector; %s]%s", count_string(c, data.columns), count_string(c, data.rows), type_string(c, data.element))
+	case ir.Generic_Ref: return fmt.tprintf("&%s %s", type_string(c, data.space), type_string(c, data.target))
 	case ir.Void: return "()"
 	case ir.Poison: return "<error>"
 	case ir.Signature: return "fn"
 	case nil: return "<none>"
+	}
+	return "?"
+}
+
+count_string :: proc(c: ^Checker, count: ir.Generic_Count) -> string {
+	switch value in count {
+	case u8: return fmt.tprintf("%d", value)
+	case ir.Type_Id: return fmt.tprintf("const %s", type_string(c, value))
 	}
 	return "?"
 }
@@ -642,6 +654,13 @@ args_string :: proc(c: ^Checker, args: []Arg) -> string {
 	return strings.to_string(builder)
 }
 
+// IR_Bindings is what the generics of an imported signature stand for.
+IR_Bindings :: struct {
+	types: map[ir.Type_Id]ir.Type_Id,
+	counts: map[ir.Type_Id]ir.Array_Count, // a size is known, or it is a const generic of the caller
+	spaces: map[ir.Type_Id]ir.Address_Space,
+}
+
 // try_ir_candidate matches a function imported from the IR alone. Its signature
 // is the one the module holds, with generic parameters as Generic_Param types.
 try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candidate) {
@@ -652,10 +671,15 @@ try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candid
 		cand.reason = "argument count does not match"
 		return
 	}
-	bindings := make(map[ir.Type_Id]ir.Type_Id, context.temp_allocator)
+	bindings := IR_Bindings {
+		types = make(map[ir.Type_Id]ir.Type_Id, context.temp_allocator),
+		counts = make(map[ir.Type_Id]ir.Array_Count, context.temp_allocator),
+		spaces = make(map[ir.Type_Id]ir.Address_Space, context.temp_allocator),
+	}
 	cand.params = make([]ir.Type_Id, len(args))
 	cand.const_params = make([]bool, len(args))
 	for param, i in signature.params {
+		cand.const_params[i] = i in signature.const_params
 		ty := args[i].ty
 		if args[i].open || args[i].selector != "" { continue }
 		if ty.lit != .None { continue }
@@ -670,7 +694,7 @@ try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candid
 		if generic, is_generic := ir.type_get(&module.types, param).(ir.Generic_Param); is_generic {
 			bound, _ := generic.constraint.(ir.Bound)
 			fallback := c.scalar_types[lit_fallback(ty.lit)]
-			if existing, bound_already := bindings[param]; bound_already {
+			if existing, bound_already := bindings.types[param]; bound_already {
 				if existing != fallback { cand.cost += 1 }
 				fits, in_range := lit_fits(c, ty, existing)
 				if !fits || !in_range {
@@ -678,7 +702,7 @@ try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candid
 					return
 				}
 			} else if matches_bound(c, bound, fallback) {
-				bindings[param] = fallback
+				bindings.types[param] = fallback
 			} else {
 				cand.reason = "literal does not fit"
 				return
@@ -699,46 +723,147 @@ try_ir_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg) -> (cand: Candid
 		}
 	}
 	cand.ret = subst_ir(c, module, signature.result, &bindings)
-	cand.ok = cand.ret != 0
+	if signature.second != 0 { cand.second = subst_ir(c, module, signature.second, &bindings) }
+	if cand.ret == 0 || (signature.second != 0 && cand.second == 0) {
+		cand.reason = "cannot infer a generic parameter"
+		return
+	}
+	cand.generic_args = make([]ir.Generic_Arg, len(signature.generics))
+	for generic, i in signature.generics {
+		param, is_param := ir.type_get(&module.types, generic).(ir.Generic_Param)
+		if !is_param { continue }
+		switch constraint in param.constraint {
+		case ir.Bound:
+			if type, bound := bindings.types[generic]; bound {
+				cand.generic_args[i] = type
+			} else if _, is_space := bindings.spaces[generic]; !is_space {
+				cand.reason = "cannot infer a generic parameter"
+				return
+			}
+		case ir.Type_Id:
+			count, bound := bindings.counts[generic]
+			if !bound {
+				cand.reason = "cannot infer a generic parameter"
+				return
+			}
+			switch value in count {
+			case u64: cand.generic_args[i] = const_id(c, const_int(i128(value)), xlate_type(c, module, constraint))
+			case ir.Type_Id: cand.generic_args[i] = value
+			case ir.Expr_Id, ir.Runtime_Count:
+			}
+		}
+	}
+	cand.ok = true
 	if len(signature.generics) != 0 { cand.cost += OVERLOAD_GENERIC_COST }
 	return
 }
 
-unify_ir :: proc(c: ^Checker, module: ^ir.Module, pattern: ir.Type_Id, actual: ir.Type_Id, bindings: ^map[ir.Type_Id]ir.Type_Id) -> bool {
+// unify_count_ir matches the dimension of a vector or matrix of an imported
+// signature and binds the const generic it names.
+unify_count_ir :: proc(pattern: ir.Generic_Count, actual: u8, bindings: ^IR_Bindings) -> bool {
+	switch value in pattern {
+	case u8: return value == actual
+	case ir.Type_Id: return bind_count_ir(value, u64(actual), bindings)
+	}
+	return false
+}
+
+// bind_count_ir gives a const generic of an imported signature its size.
+bind_count_ir :: proc(param: ir.Type_Id, actual: ir.Array_Count, bindings: ^IR_Bindings) -> bool {
+	if existing, ok := bindings.counts[param]; ok { return existing == actual }
+	bindings.counts[param] = actual
+	return true
+}
+
+unify_ir :: proc(c: ^Checker, module: ^ir.Module, pattern: ir.Type_Id, actual: ir.Type_Id, bindings: ^IR_Bindings) -> bool {
 	#partial switch data in ir.type_get(&module.types, pattern) {
 	case ir.Generic_Param:
-		if existing, ok := bindings[pattern]; ok { return existing == actual }
+		if existing, ok := bindings.types[pattern]; ok { return existing == actual }
 		bound, is_bound := data.constraint.(ir.Bound)
 		if is_bound && !matches_bound(c, bound, actual) { return false }
-		bindings[pattern] = actual
+		bindings.types[pattern] = actual
 		return true
 	case ir.Vector:
 		vector, ok := ir.type_get(c.types, actual).(ir.Vector)
 		return ok && vector.lanes == data.lanes && unify_ir(c, module, data.element, vector.element, bindings)
+	case ir.Generic_Vector:
+		vector, ok := ir.type_get(c.types, actual).(ir.Vector)
+		return ok && unify_count_ir(data.lanes, vector.lanes, bindings) && unify_ir(c, module, data.element, vector.element, bindings)
+	case ir.Generic_Matrix:
+		mat, ok := ir.type_get(c.types, actual).(ir.Matrix)
+		return ok && unify_count_ir(data.columns, mat.columns, bindings) && unify_count_ir(data.rows, mat.rows, bindings) &&
+		       unify_ir(c, module, data.element, mat.element, bindings)
 	case ir.Array:
 		array, ok := ir.type_get(c.types, actual).(ir.Array)
-		return ok && unify_ir(c, module, data.element, array.element, bindings)
+		if !ok { return false }
+		if param, generic := data.count.(ir.Type_Id); generic {
+			#partial switch count in array.count {
+			case u64, ir.Type_Id: if !bind_count_ir(param, array.count, bindings) { return false }
+			case: return false
+			}
+		}
+		return unify_ir(c, module, data.element, array.element, bindings)
 	case ir.Ref:
 		ref, ok := ir.type_get(c.types, actual).(ir.Ref)
 		return ok && ref.space == data.space && unify_ir(c, module, data.target, ref.target, bindings)
+	case ir.Generic_Ref:
+		ref, ok := ir.type_get(c.types, actual).(ir.Ref)
+		if !ok { return false }
+		if existing, bound := bindings.spaces[data.space]; bound {
+			if existing != ref.space { return false }
+		} else {
+			constraint := ir.type_get(&module.types, data.space).(ir.Generic_Param).constraint
+			if bound, is_bound := constraint.(ir.Bound); !is_bound || !space_matches_bound(bound, ref.space) { return false }
+			bindings.spaces[data.space] = ref.space
+		}
+		return unify_ir(c, module, data.target, ref.target, bindings)
 	}
 	return xlate_type(c, module, pattern) == actual
 }
 
-subst_ir :: proc(c: ^Checker, module: ^ir.Module, type: ir.Type_Id, bindings: ^map[ir.Type_Id]ir.Type_Id) -> ir.Type_Id {
+subst_ir :: proc(c: ^Checker, module: ^ir.Module, type: ir.Type_Id, bindings: ^IR_Bindings) -> ir.Type_Id {
 	if type == 0 { return c.void_type }
 	#partial switch data in ir.type_get(&module.types, type) {
 	case ir.Generic_Param:
-		return bindings[type] or_else 0
+		return bindings.types[type] or_else 0
 	case ir.Vector:
 		element := subst_ir(c, module, data.element, bindings)
 		return ir.type_intern(c.types, ir.Vector{element, data.lanes}) if element != 0 else 0
+	case ir.Generic_Vector:
+		element := subst_ir(c, module, data.element, bindings)
+		lanes, bound := bindings.counts[data.lanes].(u64)
+		return ir.type_intern(c.types, ir.Vector{element, u8(lanes)}) if element != 0 && bound else 0
+	case ir.Generic_Matrix:
+		element := subst_ir(c, module, data.element, bindings)
+		columns, rows: u8
+		for dimension, index in ([2]ir.Generic_Count{data.columns, data.rows}) {
+			size: u8
+			switch value in dimension {
+			case u8: size = value
+			case ir.Type_Id:
+				count, bound := bindings.counts[value].(u64)
+				if !bound { return 0 }
+				size = u8(count)
+			}
+			if index == 0 { columns = size } else { rows = size }
+		}
+		return ir.type_intern(c.types, ir.Matrix{element, columns, rows}) if element != 0 else 0
 	case ir.Array:
 		element := subst_ir(c, module, data.element, bindings)
-		return ir.type_intern(c.types, ir.Array{element, data.count}) if element != 0 else 0
+		count := data.count
+		if param, generic := count.(ir.Type_Id); generic {
+			bound: bool
+			count, bound = bindings.counts[param]
+			if !bound { return 0 }
+		}
+		return ir.type_intern(c.types, ir.Array{element, count}) if element != 0 else 0
 	case ir.Ref:
 		target := subst_ir(c, module, data.target, bindings)
 		return ir.type_intern(c.types, ir.Ref{target, data.space, data.access}) if target != 0 else 0
+	case ir.Generic_Ref:
+		target := subst_ir(c, module, data.target, bindings)
+		space, bound := bindings.spaces[data.space]
+		return ir.type_intern(c.types, ir.Ref{target, space, space_access(space)}) if target != 0 && bound else 0
 	}
 	return xlate_type(c, module, type)
 }

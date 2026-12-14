@@ -436,7 +436,8 @@ emit_function :: proc(e: ^Emitter, decl: ^Decl) {
 	}
 	if entry {
 		fn.signature = ir.type_intern(&e.mod.types, ir.Signature{
-			params = kept[:], contexts = signature.contexts, result = signature.result,
+			params = kept[:], contexts = signature.contexts, result = signature.result, second = signature.second,
+			const_params = signature.const_params,
 			generics = signature.generics, compile_time = signature.compile_time,
 		})
 	}
@@ -1766,6 +1767,7 @@ import_function :: proc(e: ^Emitter, callee: Callee, target: ^ir.Function) -> ir
 	for param, index in signature.generics { generics[index] = xlate_type(&e.c, other, param) }
 	translated := ir.type_intern(&e.mod.types, ir.Signature{
 		params = params, contexts = contexts, result = xlate_type(&e.c, other, signature.result),
+		second = xlate_type(&e.c, other, signature.second), const_params = signature.const_params,
 		generics = generics, compile_time = signature.compile_time,
 	})
 	name := ir.name_get(other, target.name)

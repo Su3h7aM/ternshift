@@ -1027,6 +1027,95 @@ emit_dot :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> b
 	return false
 }
 
+// emit_indexed_load emits OpAccessChain + OpLoad of one member of base.
+@(private)
+emit_indexed_load :: proc(ctx: ^Emit_Context, base, storage, member: u32, index: u32) -> u32 {
+	pointer_type := emit_pointer(ctx.writer, storage, member)
+	index_id := emit_constant(ctx.writer, .U32, u64(index))
+	if pointer_type == 0 || index_id == 0 { return 0 }
+	access_id := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, 65, []u32{pointer_type, access_id, base}, []u32{index_id})
+	load_id := alloc_id(ctx.writer)
+	emit_op(&ctx.writer.functions, 61, member, load_id, access_id)
+	return load_id
+}
+
+// emit_whole_global_load reconstructs a whole Block-backed global (a
+// push-constant variable, a storage/uniform Block struct, or a wrapped
+// one-field resource) as a plain value. The variable's pointee is the
+// Block-decorated struct type while inst.type is the plain struct type:
+// distinct SPIR-V types, so a direct OpLoad of the plain type from the
+// Block pointer fails spirv-val. Load each field through an access chain
+// and rebuild the plain aggregate with OpCompositeConstruct, which is
+// valid on every SPIR-V version (unlike OpCopyLogical, 1.4+ only).
+// Push-constant fields are addressed through their remapped indices; a
+// field with no live push member reconstructs as a null constant, which
+// is sound because the linker marks every field of a whole-loaded push
+// global live (see immediate_usage in link/interface.odin), and fields
+// absent from a hand-built interface are never read from the value.
+@(private)
+emit_whole_global_load :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> (bool, bool) {
+	if len(operands) != 1 || inst.result == 0 { return false, false }
+	pointer_value, is_value := operands[0].(ir.Value_Id)
+	if !is_value || ctx.function == nil { return false, false }
+	pointer_inst := ir.inst_get(ctx.function, ir.value_get(ctx.function, pointer_value).inst)
+	if pointer_inst == nil || pointer_inst.op != .GLOBAL { return false, false }
+	pointer_operands, operands_ok := ir.inst_operands(ctx.function, pointer_inst^)
+	if !operands_ok || len(pointer_operands) != 1 { return false, false }
+	global, is_global := pointer_operands[0].(ir.Global_Id)
+	if !is_global { return false, false }
+	global_data, global_ok := ir.global_get(ctx.module, global)
+	if !global_ok { return false, false }
+	_, is_immediate := global_data.binding.(ir.Immediate_Binding)
+	_, is_storage := global_data.binding.(ir.Storage_Binding)
+	_, is_constant := global_data.binding.(ir.Constant_Binding)
+	if !is_immediate && !is_storage && !is_constant { return false, false }
+	if global_data.type != inst.type { return false, false }
+	base := ctx.globals[global]
+	if base == 0 { return false, false }
+	plain := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	if plain == 0 { return false, true }
+	storage := u32(9) if is_immediate else u32(12) if is_storage else u32(2)
+	if ctx.wrapped_globals[global] && !is_immediate {
+		loaded_part := emit_indexed_load(ctx, base, storage, plain, 0)
+		if loaded_part == 0 { return true, false }
+		ctx.values[inst.result] = loaded_part
+		return true, true
+	}
+	structure, is_struct := ir.type_get(&ctx.module.types, inst.type).(ir.Struct)
+	if !is_struct { return false, false }
+	layout, layout_err := ir.type_layout(&ctx.module.types, inst.type, structure.layout)
+	if layout_err != .None { return true, false }
+	parts := make([dynamic]u32, ctx.writer.allocator)
+	defer delete(parts)
+	sequence: u32 = 0
+	for field, field_index in layout.fields {
+		if !field.has_storage { continue }
+		member := emit_type(ctx.writer, &ctx.module.types, structure.fields[field_index].type)
+		if member == 0 { return true, false }
+		if is_immediate {
+			remapped, found := ctx.writer.declarations[push_remap_key(ctx.writer, global, u32(field_index))]
+			if !found {
+				null_part := emit_null(ctx.writer, member)
+				if null_part == 0 { return true, false }
+				append(&parts, null_part)
+				sequence += 1
+				continue
+			}
+			loaded_part := emit_indexed_load(ctx, base, storage, member, remapped)
+			if loaded_part == 0 { return true, false }
+			append(&parts, loaded_part)
+		} else {
+			loaded_part := emit_indexed_load(ctx, base, storage, member, sequence)
+			if loaded_part == 0 { return true, false }
+			append(&parts, loaded_part)
+		}
+		sequence += 1
+	}
+	if len(parts) == 0 { return true, false }
+	return true, emit_result_op(ctx, inst, 80, parts[:])
+}
+
 emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
 	#partial switch inst.op {
 	case .NOP:
@@ -1041,6 +1130,8 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		return true
 	case .LOAD:
 		if len(operands) != 1 {return false}
+		handled, handled_ok := emit_whole_global_load(ctx, inst, operands)
+		if handled { return handled_ok }
 		type := emit_type(ctx.writer, &ctx.module.types, inst.type)
 		if type == 0 || inst.result == 0 {return false}
 		pointer := operand_id(ctx, operands[0])
@@ -1212,7 +1303,12 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 				base_inst := ir.inst_get(ctx.function, ir.value_get(ctx.function, base_value).inst)
 				if base_inst != nil && base_inst.op == .GLOBAL {
 					if base_operands, operands_ok := ir.inst_operands(ctx.function, base_inst^); operands_ok && len(base_operands) == 1 {
-						if global, is_global := base_operands[0].(ir.Global_Id); is_global && ctx.wrapped_globals[global] { wrapped = true }
+						if global, is_global := base_operands[0].(ir.Global_Id); is_global && ctx.wrapped_globals[global] {
+							global_data, global_ok := ir.global_get(ctx.module, global)
+							ref, is_ref := ir.type_get(&ctx.module.types, base_inst.type).(ir.Ref)
+							already_unwrapped := global_ok && global_data.type != base_inst.type && is_ref && ref.target == global_data.type
+							if !already_unwrapped { wrapped = true }
+						}
 					}
 				}
 			}

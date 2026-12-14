@@ -63,6 +63,13 @@ Void :: struct {}
 Poison :: struct {}
 Vector :: struct {element: Type_Id, lanes: u8}
 Matrix :: struct {element: Type_Id, columns, rows: u8}
+// Generic_Count is a vector or matrix dimension: a fixed size or a const generic.
+Generic_Count :: union {u8, Type_Id}
+// Generic_Vector, Generic_Matrix and Generic_Ref are shapes with a generic
+// size or address space. Only the signature of a template holds them.
+Generic_Vector :: struct {element: Type_Id, lanes: Type_Id}
+Generic_Matrix :: struct {element: Type_Id, columns, rows: Generic_Count}
+Generic_Ref :: struct {target: Type_Id, space: Type_Id, access: Access_Mode}
 Runtime_Count :: struct {}
 Array_Count :: union {u64, Type_Id, Expr_Id, Runtime_Count}
 Array :: struct {element: Type_Id, count: Array_Count}
@@ -111,11 +118,20 @@ Signature :: struct {
 	params: []Type_Id,
 	contexts: []Context_Param,
 	result: Type_Id,
+	// second is the second value of a pair result, or zero.
+	second: Type_Id,
 	generics: []Type_Id,
+	// const_params marks the parameters that a call must give a constant.
+	const_params: bit_set[0 ..< MAX_CONST_PARAMS; u32],
 	compile_time: bool,
 }
 
-Type :: union {Void, Poison, Scalar, Vector, Matrix, Array, Ref, Resource, Struct, Enum, Domain, Generic_Param, Signature}
+MAX_CONST_PARAMS :: 32
+
+Type :: union {
+	Void, Poison, Scalar, Vector, Matrix, Array, Ref, Resource, Struct, Enum, Domain, Generic_Param, Signature,
+	Generic_Vector, Generic_Matrix, Generic_Ref,
+}
 
 // Type_Table storage has the lifetime of its arena allocator.
 Type_Table :: struct {
@@ -133,6 +149,7 @@ Type_Key :: struct {
 	element: Type_Id,
 	count: u64,
 	attrs: u32,
+	extra: u64,
 }
 
 type_table_init :: proc(table: ^Type_Table, arena: mem.Allocator) {
@@ -176,6 +193,19 @@ type_intern :: proc(table: ^Type_Table, value: Type) -> Type_Id {
 		if data.rows < 2 || data.rows > 4 || data.columns < 2 || data.columns > 4 ||
 		   !type_is_component(table, data.element) { return 0 }
 		key = {kind = Matrix, element = data.element, attrs = u32(data.rows) | u32(data.columns) << 8}
+	case Generic_Vector:
+		if !type_is_component(table, data.element) || !type_is_const_param(table, data.lanes) { return 0 }
+		key = {kind = Generic_Vector, element = data.element, count = u64(data.lanes)}
+	case Generic_Matrix:
+		columns, columns_ok := generic_count_key(table, data.columns)
+		rows, rows_ok := generic_count_key(table, data.rows)
+		if !type_is_component(table, data.element) || !columns_ok || !rows_ok { return 0 }
+		key = {kind = Generic_Matrix, element = data.element, count = columns, extra = rows}
+	case Generic_Ref:
+		space, ok := type_get(table, data.space).(Generic_Param)
+		if _, is_bound := space.constraint.(Bound); !ok || !is_bound || data.access > max(Access_Mode) ||
+		   !type_is_data(table, data.target) { return 0 }
+		key = {kind = Generic_Ref, element = data.target, count = u64(data.space), attrs = u32(data.access)}
 	case Array:
 		if !type_is_data(table, data.element) { return 0 }
 		key = {kind = Array, element = data.element}
@@ -224,7 +254,10 @@ type_intern :: proc(table: ^Type_Table, value: Type) -> Type_Id {
 			key.element = constraint
 		}
 	case Signature:
-		if type_get(table, data.result) == nil { return 0 }
+		if type_get(table, data.result) == nil || (data.second != 0 && !type_is_data(table, data.second)) { return 0 }
+		for index in data.const_params {
+			if index >= len(data.params) { return 0 }
+		}
 		for param in data.params {
 			if !type_is_data(table, param) { return 0 }
 		}
@@ -234,7 +267,7 @@ type_intern :: proc(table: ^Type_Table, value: Type) -> Type_Id {
 		for param in data.generics {
 			if _, ok := type_get(table, param).(Generic_Param); !ok { return 0 }
 		}
-		key = {kind = Signature, element = data.result, count = u64(len(data.params)), attrs = u32(data.compile_time)}
+		key = {kind = Signature, element = data.result, count = u64(len(data.params)), attrs = u32(data.compile_time), extra = u64(data.second) | u64(transmute(u32)data.const_params) << 32}
 	}
 	head := table.keys[key]
 	for id := head; id != 0; id = table.next[int(id)-1] {
@@ -280,6 +313,17 @@ generic_args_equal :: proc(left, right: []Generic_Arg) -> bool {
 		if param != right[index] { return false }
 	}
 	return true
+}
+
+// generic_count_key returns the hash key of a dimension, which is zero for no
+// match and distinguishes a fixed size from a generic one.
+@(private)
+generic_count_key :: proc(table: ^Type_Table, count: Generic_Count) -> (key: u64, ok: bool) {
+	switch value in count {
+	case u8: return u64(value) << 1, value >= 2 && value <= 4
+	case Type_Id: return u64(value) << 1 | 1, type_is_const_param(table, value)
+	}
+	return 0, false
 }
 
 @(private)

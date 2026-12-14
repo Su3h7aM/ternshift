@@ -177,6 +177,48 @@ test_round_trip :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_generic_shapes_round_trip :: proc(t: ^testing.T) {
+	module: ir.Module
+	ir.module_init(&module, 5)
+	defer ir.module_destroy(&module)
+	types := &module.types
+	f32_type := ir.type_intern(types, ir.Scalar.F32)
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	element := ir.type_intern(types, ir.Generic_Param{owner = {module.id, 1}, index = 0, constraint = ir.Bound.Floating})
+	lanes := ir.type_intern(types, ir.Generic_Param{owner = {module.id, 1}, index = 1, constraint = u32_type})
+	space := ir.type_intern(types, ir.Generic_Param{owner = {module.id, 1}, index = 2, constraint = ir.Bound.Atomic})
+	vector := ir.type_intern(types, ir.Generic_Vector{element, lanes})
+	mat := ir.type_intern(types, ir.Generic_Matrix{element, lanes, u8(3)})
+	ref := ir.type_intern(types, ir.Generic_Ref{u32_type, space, .Read_Write})
+	testing.expect(t, vector != 0 && mat != 0 && ref != 0)
+	// A generic size must name a const generic, and a space a bounded generic.
+	testing.expect_value(t, ir.type_intern(types, ir.Generic_Vector{element, element}), ir.Type_Id(0))
+	testing.expect_value(t, ir.type_intern(types, ir.Generic_Ref{u32_type, lanes, .Read_Write}), ir.Type_Id(0))
+	params := slice.clone([]ir.Type_Id{vector, ref, u32_type}, module.allocator)
+	signature := ir.type_intern(types, ir.Signature{
+		params = params, result = f32_type, second = u32_type, const_params = {2},
+		generics = slice.clone([]ir.Type_Id{element, lanes, space}, module.allocator),
+	})
+	plain := ir.type_intern(types, ir.Signature{params = params, result = f32_type, generics = nil})
+	testing.expect(t, signature != 0 && signature != plain)
+	data, err := encode(&module)
+	if !testing.expect(t, err == .None) { return }
+	defer delete(data)
+	decoded, derr := decode(data)
+	if !testing.expect(t, derr == .None) { return }
+	defer destroy_decoded(&decoded)
+	testing.expect_value(t, len(decoded.types.items), len(module.types.items))
+	testing.expect_value(t, ir.type_get(&decoded.types, vector).(ir.Generic_Vector), ir.Generic_Vector{element, lanes})
+	testing.expect_value(t, ir.type_get(&decoded.types, mat).(ir.Generic_Matrix), ir.Generic_Matrix{element, lanes, u8(3)})
+	testing.expect_value(t, ir.type_get(&decoded.types, ref).(ir.Generic_Ref), ir.Generic_Ref{u32_type, space, .Read_Write})
+	shape, ok := ir.type_get(&decoded.types, signature).(ir.Signature)
+	testing.expect(t, ok)
+	testing.expect_value(t, shape.second, u32_type)
+	testing.expect_value(t, shape.const_params, bit_set[0 ..< ir.MAX_CONST_PARAMS; u32]{2})
+	testing.expect_value(t, len(shape.generics), 3)
+}
+
+@(test)
 test_empty_module_round_trip :: proc(t: ^testing.T) {
 	module: ir.Module
 	ir.module_init(&module)

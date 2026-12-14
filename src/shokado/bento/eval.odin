@@ -227,7 +227,8 @@ const_to_lanes :: proc(c: ^Checker, value: Const_Val, type: ir.Type_Id, lanes: ^
 			index += 1
 		}
 		return true
-	case ir.Void, ir.Poison, ir.Ref, ir.Resource, ir.Generic_Param, ir.Signature: return false
+	case ir.Void, ir.Poison, ir.Ref, ir.Resource, ir.Generic_Param, ir.Signature,
+	     ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref: return false
 	case nil: return false
 	}
 	return false
@@ -294,7 +295,7 @@ decode_lanes :: proc(types: ^ir.Type_Table, type: ir.Type_Id, lanes: []u64, at: 
 			if field.context_kind == nil { append(&items, decode_lanes(types, field.type, lanes, at)) }
 		}
 		return {kind = .Agg, items = items[:]}
-	case ir.Void, ir.Poison, ir.Ref, ir.Resource, ir.Generic_Param, ir.Signature, nil:
+	case ir.Void, ir.Poison, ir.Ref, ir.Resource, ir.Generic_Param, ir.Signature, ir.Generic_Vector, ir.Generic_Matrix, ir.Generic_Ref, nil:
 	}
 	return {}
 }

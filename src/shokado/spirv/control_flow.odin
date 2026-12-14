@@ -312,6 +312,35 @@ emit_push_access :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	return true, true
 }
 
+// emit_global_value returns the SPIR-V id for a .GLOBAL result. A
+// wrapped (non-struct) resource is declared as a one-field Block struct,
+// so when the IR reference points at the plain global type (e.g. a
+// storage array passed to a helper parameter) the Block pointer is
+// adjusted through field 0; passing it unchanged fails spirv-val. When
+// the reference already points at the wrapper struct, the variable id
+// is used as-is.
+@(private)
+emit_global_value :: proc(ctx: ^Emit_Context, inst: ir.Inst, global: ir.Global_Id) -> u32 {
+	base := ctx.globals[global]
+	if !ctx.wrapped_globals[global] { return base }
+	global_data, global_ok := ir.global_get(ctx.module, global)
+	if !global_ok { return 0 }
+	if global_data.type == inst.type { return base }
+	ref, is_ref := ir.type_get(&ctx.module.types, inst.type).(ir.Ref)
+	if !is_ref || ref.target != global_data.type { return base }
+	pointer_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	index_id := emit_constant(ctx.writer, .U32, 0)
+	if pointer_type == 0 || index_id == 0 { return 0 }
+	// The adjusted pointer is a computed (variable) pointer, e.g. when
+	// it is passed to a helper as a parameter.
+	require_extension(ctx.writer, "SPV_KHR_variable_pointers")
+	require_capability(ctx.writer, 4442) // VariablePointers
+	if ref.space == .Storage { require_capability(ctx.writer, 4441) } // VariablePointersStorageBuffer
+	access_id := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, 65, []u32{pointer_type, access_id, base}, []u32{index_id})
+	return access_id
+}
+
 @(private)
 emit_body_instruction :: proc(ctx: ^Emit_Context, funcs: map[ir.Func_Id]u32,
 							  builtins: ^map[ir.Context_Kind]u32,
@@ -323,8 +352,8 @@ emit_body_instruction :: proc(ctx: ^Emit_Context, funcs: map[ir.Func_Id]u32,
 		if len(operands) != 1 || inst.result == 0 { return false }
 		id, ok := operands[0].(ir.Global_Id)
 		if !ok || ctx.globals[id] == 0 { return false }
-		ctx.values[inst.result] = ctx.globals[id]
-		return true
+		ctx.values[inst.result] = emit_global_value(ctx, inst, id)
+		return ctx.values[inst.result] != 0
 	case .INPUT:
 		if len(operands) != 1 || inst.result == 0 { return false }
 		kind, ok := operands[0].(ir.Context_Kind)
