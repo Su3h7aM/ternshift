@@ -1,0 +1,325 @@
+package ir
+
+import "base:intrinsics"
+import "core:math"
+import "core:strconv"
+import "core:strings"
+import "core:testing"
+
+@(test)
+test_type_interning :: proc(t: ^testing.T) {
+	module: Module
+	module_init(&module, 1)
+	defer module_destroy(&module)
+	types := &module.types
+	float := type_intern(types, Scalar.F32)
+	vector := type_intern(types, Vector{float, 3})
+	testing.expect(t, float != 0 && vector != 0 && float != vector)
+	testing.expect_value(t, vector, type_intern(types, Vector{float, 3}))
+	testing.expect_value(t, type_intern(types, Vector{float, 5}), Type_Id(0))
+	testing.expect(t, Array_Count(u64(0)) != Array_Count(Runtime_Count{}))
+	identity := Nominal_Id{module.id, 1}
+	fields := [1]Field{{name = name_intern(&module, "item"), type = float}}
+	structure := type_intern(types, Struct{identity = identity, fields = fields[:]})
+	testing.expect_value(t, structure, type_intern(types, Struct{identity = identity, fields = fields[:]}))
+	fields[0].type = vector
+	testing.expect_value(t, type_get(types, structure).(Struct).fields[0].type, float)
+	testing.expect(t, structure != type_intern(types, Struct{identity = {module.id, 2}, fields = fields[:]}))
+	params := [1]Type_Id{vector}
+	signature := type_intern(types, Signature{params = params[:], result = float})
+	testing.expect_value(t, signature, type_intern(types, Signature{params = {vector}, result = float}))
+	params[0] = float
+	testing.expect(t, signature != type_intern(types, Signature{params = params[:], result = float}))
+	testing.expect_value(t, type_get(types, signature).(Signature).params[0], vector)
+}
+
+@(test)
+test_buffer_layouts :: proc(t: ^testing.T) {
+	module: Module
+	module_init(&module)
+	defer module_destroy(&module)
+	types := &module.types
+	float := type_intern(types, Scalar.F32)
+	vector := type_intern(types, Vector{float, 3})
+	array := type_intern(types, Array{float, u64(2)})
+	mat := type_intern(types, Matrix{float, 2, 3})
+	fields := []Field{{type = float}, {type = vector}, {type = float}, {type = array}, {type = mat}}
+	structure := type_intern(types, Struct{identity = {0, 1}, fields = fields})
+	Expected :: struct {rule: Layout_Rule, alignment, size: u64, offsets: [5]u64, array_stride, matrix_stride: u64}
+	for expected in ([]Expected{
+		{.None, 16, 80, {0, 16, 28, 32, 48}, 4, 16},
+		{.Std430, 16, 80, {0, 16, 28, 32, 48}, 4, 16},
+		{.Std140, 16, 96, {0, 16, 28, 32, 64}, 16, 16},
+		{.Scalar, 4, 52, {0, 4, 16, 20, 28}, 4, 12},
+	}) {
+		layout, err := type_layout(types, structure, expected.rule)
+		if !testing.expect(t, err == .None) { continue }
+		testing.expect_value(t, layout.size, expected.size)
+		testing.expect_value(t, layout.alignment, expected.alignment)
+		for field, index in layout.fields { testing.expect_value(t, field.offset, expected.offsets[index]) }
+		testing.expect_value(t, layout.fields[3].array_stride, expected.array_stride)
+		testing.expect_value(t, layout.fields[4].matrix_stride, expected.matrix_stride)
+		cached, _ := type_layout(types, structure, expected.rule)
+		testing.expect_value(t, raw_data(layout.fields), raw_data(cached.fields))
+	}
+	runtime_size := type_intern(types, Array{vector, Runtime_Count{}})
+	tail_struct := type_intern(types, Struct{identity = {0, 2}, fields = {{type = float}, {type = runtime_size}}})
+	tail, err := type_layout(types, tail_struct, .Std430)
+	testing.expect(t, err == .None && tail.runtime_sized && tail.size == 16 && tail.fields[1].array_stride == 16)
+	bad := type_intern(types, Array{runtime_size, u64(2)})
+	_, bad_err := type_layout(types, bad, .Std430)
+	testing.expect_value(t, bad_err, Layout_Error.Unsized_Element)
+}
+
+@(test)
+test_literal_bits_and_software_floats :: proc(t: ^testing.T) {
+	module: Module
+	module_init(&module)
+	defer module_destroy(&module)
+	types, constants := &module.types, &module.constants
+	float := type_intern(types, Scalar.F32)
+	positive := const_intern(constants, types, float, Literal{{0}})
+	negative := const_intern(constants, types, float, Literal{{0x80000000}})
+	testing.expect(t, positive != 0 && negative != 0 && positive != negative)
+	testing.expect_value(t, const_intern(constants, types, float, Literal{{0x80000000}}), negative)
+	testing.expect(t, const_intern(constants, types, float, Literal{{0x7fc00000}}) !=
+	                  const_intern(constants, types, float, Literal{{0x7fc00001}}))
+	byte_type := type_intern(types, Scalar.I8)
+	testing.expect(t, const_intern(constants, types, byte_type, Literal{{0x80}}) != 0)
+	testing.expect_value(t, const_intern(constants, types, byte_type, Literal{{0xff80}}), Const_Id(0))
+	for bits: u32; bits <= u32(max(u16)); bits += 1 {
+		if f32_to_f16_bits(f16_to_f32_bits(u16(bits))) != u16(bits) {
+			testing.expectf(t, false, "half round-trip failed for 0x%04x", bits)
+			break
+		}
+	}
+	testing.expect_value(t, f32_to_f16_bits(0x33000000), u16(0))
+	testing.expect_value(t, f32_to_f16_bits(0x33000001), u16(1))
+	testing.expect_value(t, f32_to_f16_bits(0x3f801000), u16(0x3c00))
+	testing.expect_value(t, f32_to_f16_bits(0x3f803000), u16(0x3c02))
+	testing.expect_value(t, pack_half2x16({f16_to_f32(0x8000), 1}), u32(0x3c008000))
+	testing.expect_value(t, transmute(u32)unpack_half2x16(0x3c008000)[0], u32(0x80000000))
+	value, ok := float_eval(.Fma, .F16, 0x3c01, 0x3bfe, 0xbc00)
+	testing.expect(t, ok && value == 0x8010)
+	value, ok = float_eval(.Add, .F16, 0x7d01, 0x7e02)
+	testing.expect(t, ok && value == 0x7f01)
+	value, ok = float_eval(.Div, .F64, 0x3ff0000000000000, 0)
+	testing.expect(t, ok && value == 0x7ff0000000000000)
+}
+
+@(test)
+test_software_float_matches_ieee :: proc(t: ^testing.T) {
+	seed: u64 = 0x5f2bd187c9c2dc21
+	for index in 0..<4000 {
+		seed = seed * 6364136223846793005 + 1
+		left := seed
+		seed = seed * 6364136223846793005 + 1
+		right := seed
+		seed = seed * 6364136223846793005 + 1
+		addend := seed
+		input := transmute(f64)left
+		other := transmute(f64)right
+		add := transmute(f64)addend
+		expected := [Float_Op]f64{
+			.Add = input + other, .Sub = input - other, .Mul = input * other,
+			.Div = input / other, .Rem = math.mod(input, other),
+			.Sqrt = math.sqrt(input), .Fma = intrinsics.fused_mul_add(input, other, add),
+			.Neg = -input, .Abs = abs(input), .Trunc = math.trunc(input),
+			.Floor = math.floor(input), .Ceil = math.ceil(input), .Round = math.round(input),
+			.Round_Even = intrinsics.simd_extract(intrinsics.simd_nearest(#simd[2]f64{input, 0}), 0),
+		}
+		order, ordered := float_compare(.F64, left, right)
+		expected_order := Float_Order.Unordered
+		if input < other { expected_order = .Less }
+		if input == other { expected_order = .Equal }
+		if input > other { expected_order = .Greater }
+		if !testing.expect(t, ordered && order == expected_order) { return }
+		for want, op in expected {
+			if math.is_nan(want) { continue }
+			actual, ok := float_eval(op, .F64, left, right, addend)
+			if !testing.expectf(t, ok && actual == transmute(u64)want, "%v case %d: got %016x, want %016x", op, index, actual, transmute(u64)want) {
+				return
+			}
+		}
+	}
+}
+
+@(test)
+test_std_bento_attributes :: proc(t: ^testing.T) {
+	source :: #load("../../../third_party/shokado/std.bento", string)
+	tables := []struct{prefix: string, count: int}{
+		{"[[opcode(", int(max(Op))+1}, {"[[context(", int(max(Context_Kind))+1}, {"[[intrinsic(", int(max(Intrinsic))+1},
+	}
+	for table in tables {
+		rest := source
+		for {
+			begin := strings.index(rest, table.prefix)
+			if begin < 0 { break }
+			rest = rest[begin+len(table.prefix):]
+			end := strings.index(rest, ")")
+			if !testing.expect(t, end > 0) { break }
+			index, ok := strconv.parse_int(rest[:end])
+			testing.expect(t, ok && index >= 0 && index < table.count)
+			rest = rest[end+1:]
+		}
+	}
+	pack, ok := op_from_index(125)
+	testing.expect(t, ok && pack == .PACKHALF2X16 && op_info(pack).name == "packhalf2x16")
+	unpack, _ := op_from_index(130)
+	testing.expect_value(t, unpack, Op.UNPACKHALF2X16)
+	round, _ := op_from_index(63)
+	testing.expect_value(t, round, Op.FROUND)
+	context_kind, _ := context_from_index(13)
+	testing.expect_value(t, context_info(context_kind).name, "dispatch_thread_id")
+	intrinsic, _ := intrinsic_from_index(3)
+	testing.expect_value(t, intrinsic, Intrinsic.Count_Of)
+}
+
+@(test)
+test_selection_and_compaction :: proc(t: ^testing.T) {
+	module: Module
+	module_init(&module)
+	defer module_destroy(&module)
+	diagnostics: Diagnostics
+	diagnostics_init(&diagnostics)
+	defer diagnostics_destroy(&diagnostics)
+	types := &module.types
+	boolean := type_intern(types, Scalar.B32)
+	int_type := type_intern(types, Scalar.I32)
+	signature := type_intern(types, Signature{params = {boolean, int_type}, result = int_type})
+	function := function_get(&module, function_add(&module, 0, signature, .Specialized))
+	builder := builder_init(function)
+	entry := builder_block(&builder)
+	condition := builder_param(&builder, boolean)
+	input := builder_param(&builder, int_type)
+	left := builder_block(&builder)
+	right := builder_block(&builder)
+	merge := builder_block(&builder)
+	testing.expect_value(t, builder.block, entry)
+	dead := builder_emit(&builder, .IADD, int_type, {input, input})
+	builder_if(&builder, condition, {target = left}, {target = right}, merge)
+	builder_position(&builder, left)
+	add := builder_emit(&builder, .IADD, int_type, {input, input})
+	left_value := inst_get(function, add).result
+	builder_terminate(&builder, .YIELD, edges = {{merge, {left_value}}})
+	builder_position(&builder, right)
+	builder_terminate(&builder, .YIELD, edges = {{merge, {input}}})
+	builder_position(&builder, merge)
+	result := builder_param(&builder, int_type)
+	builder_terminate(&builder, .RETURN, {result})
+	testing.expect(t, verify_module(&module, &diagnostics, .Specialized))
+	testing.expect(t, inst_erase(function, dead))
+	remap := function_compact(function)
+	defer delete(remap)
+	testing.expect(t, remap[dead] == 0 && remap[add] != add)
+	testing.expect_value(t, value_get(function, left_value).inst, remap[add])
+	testing.expect(t, verify_module(&module, &diagnostics, .Specialized))
+	block_get(function, right).edges[0].arguments[0] = left_value
+	testing.expect(t, !verify_module(&module, &diagnostics, .Specialized))
+	formatted := diagnostics_format(&diagnostics)
+	defer delete(formatted)
+	testing.expect(t, strings.contains(formatted, "invalid edge argument type or dominance"))
+}
+
+@(test)
+test_uniformity_and_recursive_calls :: proc(t: ^testing.T) {
+	module: Module
+	module_init(&module)
+	defer module_destroy(&module)
+	diagnostics: Diagnostics
+	diagnostics_init(&diagnostics)
+	defer diagnostics_destroy(&diagnostics)
+	types := &module.types
+	boolean := type_intern(types, Scalar.B32)
+	void := type_intern(types, Void{})
+	signature := type_intern(types, Signature{params = {boolean}, result = void})
+	function_id := function_add(&module, 0, signature, .Specialized)
+	function := function_get(&module, function_id)
+	builder := builder_init(function)
+	builder_block(&builder)
+	condition := builder_param(&builder, boolean)
+	left := builder_block(&builder)
+	right := builder_block(&builder)
+	merge := builder_block(&builder)
+	builder_if(&builder, condition, {target = left}, {target = right}, merge)
+	builder_position(&builder, left)
+	builder_emit(&builder, .BARRIER, 0, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Acquire_Release})
+	builder_terminate(&builder, .YIELD, edges = {{target = merge}})
+	builder_position(&builder, right)
+	builder_terminate(&builder, .YIELD, edges = {{target = merge}})
+	builder_position(&builder, merge)
+	builder_emit(&builder, .CALL, 0, {function_id, condition})
+	builder_terminate(&builder, .RETURN)
+	testing.expect(t, !verify_module(&module, &diagnostics))
+	formatted := diagnostics_format(&diagnostics)
+	defer delete(formatted)
+	testing.expect(t, strings.contains(formatted, "more uniform control flow"))
+	testing.expect(t, strings.contains(formatted, "recursive calls are forbidden"))
+}
+
+@(test)
+test_const_for_and_generic_call :: proc(t: ^testing.T) {
+	module: Module
+	module_init(&module)
+	defer module_destroy(&module)
+	diagnostics: Diagnostics
+	diagnostics_init(&diagnostics)
+	defer diagnostics_destroy(&diagnostics)
+	types, constants := &module.types, &module.constants
+	param := type_intern(types, Generic_Param{owner = {0, 1}, constraint = Bound.Numeric})
+	int_type := type_intern(types, Scalar.I32)
+	void := type_intern(types, Void{})
+	lower := const_intern(constants, types, int_type, Literal{{0}})
+	upper := const_intern(constants, types, int_type, Literal{{3}})
+	step := const_intern(constants, types, int_type, Literal{{1}})
+	generic_signature := type_intern(types, Signature{params = {param}, result = param, generics = {param}})
+	generic_id := function_add(&module, 0, generic_signature, .Template)
+	generic := function_get(&module, generic_id)
+	generic_builder := builder_init(generic)
+	builder_block(&generic_builder)
+	arg := builder_param(&generic_builder, param)
+	builder_terminate(&generic_builder, .RETURN, {arg})
+	signature := type_intern(types, Signature{result = void})
+	function := function_get(&module, function_add(&module, 0, signature, .Template))
+	builder := builder_init(function)
+	builder_block(&builder)
+	header := builder_block(&builder)
+	body := builder_block(&builder)
+	continuation := builder_block(&builder)
+	merge := builder_block(&builder)
+	builder_terminate(&builder, .BR, edges = {{target = header}})
+	builder_position(&builder, header)
+	builder_const_for(&builder, lower, upper, step, {body, {lower}}, merge, continuation)
+	builder_position(&builder, body)
+	induction := builder_param(&builder, int_type, .Const)
+	builder_template_call(&builder, generic_id, int_type, {induction}, {int_type})
+	builder_terminate(&builder, .CONTINUE, edges = {{target = continuation}})
+	builder_position(&builder, continuation)
+	builder_terminate(&builder, .LATCH_CONST, {induction, step}, {{target = header}})
+	builder_position(&builder, merge)
+	builder_terminate(&builder, .RETURN)
+	success := verify_module(&module, &diagnostics)
+	formatted := diagnostics_format(&diagnostics)
+	defer delete(formatted)
+	testing.expectf(t, success, "%s", formatted)
+	testing.expect(t, !verify_module(&module, &diagnostics, .Specialized))
+}
+
+@(test)
+test_entry_interface :: proc(t: ^testing.T) {
+	size := Local_Size{u32(32), Spec_Const_Id(3), u32(1)}
+	reflection := Entry_Interface{
+		entry_name = 1, export_name = 2, stage = .Compute, local_size = size, shared_memory_bytes = 256,
+		resources = {{space = .Storage, set = 1, binding = 2}, {space = .Constant, set = 3, binding = 4}},
+		push_members = {{original_offset = 24, remapped_index = 0}},
+		spec_constants = {{id = 3, constant_id = 7}},
+		workgroup_vars = {{bytes = 256, zero_init = true}},
+		builtins = {{kind = .Workgroup_Id}},
+		required_caps = {.Local_Size_Id, .Scalar_Block_Layout},
+	}
+	testing.expect_value(t, reflection.local_size[0].(u32), u32(32))
+	testing.expect_value(t, reflection.local_size[1].(Spec_Const_Id), reflection.spec_constants[0].id)
+	testing.expect_value(t, reflection.resources[1].binding, u32(4))
+	testing.expect_value(t, reflection.push_members[0].original_offset, u64(24))
+	testing.expect(t, reflection.workgroup_vars[0].zero_init && .Local_Size_Id in reflection.required_caps)
+}
