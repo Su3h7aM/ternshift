@@ -1,0 +1,312 @@
+package link
+
+import "core:testing"
+import "../ir"
+
+@(private)
+opt_test_function :: proc(mod: ^ir.Module, result: ir.Type_Id, params: []ir.Type_Id = nil) -> (ir.Func_Id, ir.Builder) {
+	void := ir.type_intern(&mod.types, ir.Void{})
+	signature := ir.type_intern(&mod.types, ir.Signature{params = params, result = result if result != 0 else void})
+	id := ir.function_add(mod, 0, signature, .Specialized)
+	builder := ir.builder_init(ir.function_get(mod, id))
+	ir.builder_block(&builder)
+	for type in params { ir.builder_param(&builder, type) }
+	return id, builder
+}
+
+@(private)
+opt_test_emit :: proc(builder: ^ir.Builder, op: ir.Op, type: ir.Type_Id, args: []ir.Operand) -> ir.Value_Id {
+	return ir.inst_get(builder.function, ir.builder_emit(builder, op, type, args)).result
+}
+
+@(private)
+opt_test_verify :: proc(t: ^testing.T, mod: ^ir.Module) {
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+	expect_success(t, ir.verify_module(mod, &diagnostics, .Specialized), &diagnostics)
+}
+
+@(private)
+opt_test_return :: proc(function: ^ir.Function, block: ir.Block_Id) -> ir.Operand {
+	term := ir.inst_get(function, ir.block_get(function, block).terminator)
+	args, _ := ir.inst_operands(function, term^)
+	return args[0]
+}
+
+@(private)
+opt_test_count :: proc(function: ^ir.Function, op: ir.Op) -> int {
+	count := 0
+	for inst in function.instructions {
+		if !inst.tombstone && inst.op == op { count += 1 }
+	}
+	return count
+}
+
+@(test)
+test_opt_fold_and_algebra :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	entry, integers := opt_test_function(&mod, word, {word})
+	input := ir.block_get(integers.function, integers.block).params[0].value
+	zero := intern_lane(&mod, word, 0)
+	six := intern_lane(&mod, word, 6)
+	three := intern_lane(&mod, word, 3)
+	seven := intern_lane(&mod, word, 7)
+	band := opt_test_emit(&integers, .BAND, word, {six, three})
+	cond := opt_test_emit(&integers, .ULT, boolean, {word, band, six})
+	identity := opt_test_emit(&integers, .ISHL, word, {input, zero})
+	sum := opt_test_emit(&integers, .IADD, word, {identity, zero})
+	selected := opt_test_emit(&integers, .SELECT, word, {cond, seven, sum})
+	ir.builder_terminate(&integers, .RETURN, {selected})
+
+	float_type := ir.type_intern(&mod.types, ir.Scalar.F32)
+	positive_zero := intern_lane(&mod, float_type, 0)
+	negative_zero := intern_lane(&mod, float_type, 0x80000000)
+	payload := intern_lane(&mod, float_type, 0xffc00123)
+	for input_bits in ([2]ir.Const_Id{negative_zero, payload}) {
+		_, floating := opt_test_function(&mod, float_type)
+		result := opt_test_emit(&floating, .FADD, float_type, {input_bits, negative_zero})
+		ir.builder_terminate(&floating, .RETURN, {result})
+	}
+	_, floating := opt_test_function(&mod, float_type, {float_type})
+	value := ir.block_get(floating.function, floating.block).params[0].value
+	floating.function.math = {.No_NaN, .No_Signed_Zero}
+	floating.math_policy = .Explicit_Strict
+	strict := opt_test_emit(&floating, .FMUL, float_type, {value, positive_zero})
+	floating.math_policy = .Inherited
+	fast := opt_test_emit(&floating, .FMUL, float_type, {value, positive_zero})
+	total := opt_test_emit(&floating, .FADD, float_type, {strict, fast})
+	ir.builder_terminate(&floating, .RETURN, {total})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Fold, .Algebra, .DCE}))
+	testing.expect_value(t, opt_test_return(integers.function, integers.block), ir.Operand(seven))
+	testing.expect_value(t, opt_test_return(mod.functions[1], 1), ir.Operand(negative_zero))
+	testing.expect_value(t, opt_test_return(mod.functions[2], 1), ir.Operand(payload))
+	testing.expect_value(t, opt_test_count(floating.function, .FMUL), 1)
+	testing.expect_value(t, opt_test_return(floating.function, floating.block), ir.Operand(strict))
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_cse_and_dce_effects :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	entry, builder := opt_test_function(&mod, word, {word})
+	input := ir.block_get(builder.function, builder.block).params[0].value
+	buffer := ir.global_add(&mod, {type = word, binding = ir.Workgroup_Binding{}, access = .Read_Write})
+	ptr := interface_test_use(&mod, &builder, buffer, .Workgroup)
+	one := intern_lane(&mod, word, 1)
+	first := opt_test_emit(&builder, .IADD, word, {input, one})
+	body := ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .BR, edges = {{target = body}})
+	ir.builder_position(&builder, body)
+	second := opt_test_emit(&builder, .IADD, word, {input, one})
+	ir.builder_emit(&builder, .STORE, 0, {ptr, first})
+	load := opt_test_emit(&builder, .LOAD, word, {ptr})
+	ir.builder_emit(&builder, .BARRIER, 0, {.Workgroup, .Workgroup, .Sequential})
+	ir.builder_emit(&builder, .STORE, 0, {ptr, second})
+	other := opt_test_emit(&builder, .LOAD, word, {ptr})
+	ir.builder_emit(&builder, .ATOMICIADD, word, {ptr, one, ir.Execution_Scope.Workgroup, ir.Memory_Order.Relaxed})
+	ir.builder_emit(&builder, .SIMDELECT, boolean)
+	pair := opt_test_emit(&builder, .IADD, word, {load, other})
+	dead := opt_test_emit(&builder, .BXOR, word, {input, one})
+	ir.builder_emit(&builder, .BNOT, word, {dead})
+	ir.builder_terminate(&builder, .RETURN, {pair})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.CSE, .DCE}))
+	for item in ([6]struct {op: ir.Op, count: int}{{.IADD, 2}, {.STORE, 2}, {.LOAD, 2}, {.BARRIER, 1}, {.ATOMICIADD, 1}, {.SIMDELECT, 1}}) {
+		testing.expect_value(t, opt_test_count(builder.function, item.op), item.count)
+	}
+	testing.expect_value(t, opt_test_count(builder.function, .BXOR), 0)
+	testing.expect_value(t, opt_test_count(builder.function, .BNOT), 0)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_cse_respects_dominance_and_math :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	float_type := ir.type_intern(&mod.types, ir.Scalar.F32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	entry, builder := opt_test_function(&mod, float_type, {float_type, boolean})
+	params := ir.block_get(builder.function, builder.block).params
+	value, condition := params[0].value, params[1].value
+	first := ir.builder_block(&builder)
+	second := ir.builder_block(&builder)
+	merge := ir.builder_block(&builder)
+	ir.builder_if(&builder, condition, {target = first}, {target = second}, merge)
+	ir.builder_position(&builder, first)
+	strict := opt_test_emit(&builder, .FMUL, float_type, {value, value})
+	builder.math, builder.math_policy = {.Allow_Reassoc}, .Explicit_Flags
+	fast := opt_test_emit(&builder, .FMUL, float_type, {value, value})
+	sum := opt_test_emit(&builder, .FADD, float_type, {strict, fast})
+	ir.builder_terminate(&builder, .YIELD, edges = {{merge, {sum}}})
+	ir.builder_position(&builder, second)
+	other := opt_test_emit(&builder, .FMUL, float_type, {value, value})
+	ir.builder_terminate(&builder, .YIELD, edges = {{merge, {other}}})
+	ir.builder_position(&builder, merge)
+	output := ir.builder_param(&builder, float_type)
+	ir.builder_terminate(&builder, .RETURN, {output})
+
+	testing.expect(t, optimize(&mod, entry, {.CSE}))
+	testing.expect_value(t, opt_test_count(builder.function, .FMUL), 3)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_inline_and_global_dce :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	float_type := ir.type_intern(&mod.types, ir.Scalar.F32)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	dead_global := ir.global_add(&mod, {type = word, binding = ir.Workgroup_Binding{}, access = .Read_Write})
+	live_global := ir.global_add(&mod, {type = word, binding = ir.Workgroup_Binding{}, access = .Read_Write})
+	dead, dead_body := opt_test_function(&mod, 0)
+	interface_test_use(&mod, &dead_body, dead_global, .Workgroup)
+	ir.builder_terminate(&dead_body, .RETURN)
+	helper, callee := opt_test_function(&mod, float_type, {float_type, boolean})
+	param := ir.block_get(callee.function, callee.block).params[0].value
+	cond := ir.block_get(callee.function, callee.block).params[1].value
+	first := ir.builder_block(&callee)
+	second := ir.builder_block(&callee)
+	merge := ir.builder_block(&callee)
+	ir.builder_if(&callee, cond, {target = first}, {target = second}, merge)
+	callee.function.math = {.Allow_Reassoc}
+	ir.builder_position(&callee, first)
+	left := opt_test_emit(&callee, .FADD, float_type, {param, param})
+	ir.builder_terminate(&callee, .YIELD, edges = {{merge, {left}}})
+	ir.builder_position(&callee, second)
+	callee.math_policy = .Explicit_Strict
+	right := opt_test_emit(&callee, .FMUL, float_type, {param, param})
+	ir.builder_terminate(&callee, .YIELD, edges = {{merge, {right}}})
+	ir.builder_position(&callee, merge)
+	selected := ir.builder_param(&callee, float_type)
+	ir.builder_terminate(&callee, .RETURN, {selected})
+	entry, caller := opt_test_function(&mod, float_type, {float_type, boolean})
+	params := ir.block_get(caller.function, caller.block).params
+	ptr := interface_test_use(&mod, &caller, live_global, .Workgroup)
+	result := opt_test_emit(&caller, .CALL, float_type, {helper, params[0].value, params[1].value})
+	ir.builder_emit(&caller, .STORE, 0, {ptr, intern_lane(&mod, word, 42)})
+	ir.builder_terminate(&caller, .RETURN, {result})
+	caller.function.math = {.No_Inf}
+	test_entry(&mod, entry)
+	append(&mod.exports, ir.Export{ir.name_intern(&mod, "dead"), dead, 0})
+	append(&mod.exports, ir.Export{ir.name_intern(&mod, "live"), live_global, 0})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry))
+	testing.expect_value(t, len(mod.functions), 1)
+	testing.expect_value(t, len(mod.globals), 1)
+	testing.expect_value(t, len(mod.exports), 1)
+	testing.expect_value(t, mod.entry_points[0].function, ir.Func_Id(1))
+	testing.expect_value(t, opt_test_count(caller.function, .CALL), 0)
+	for inst in caller.function.instructions {
+		if inst.op == .FADD {
+			testing.expect_value(t, inst.math, ir.Math_Flags{.Allow_Reassoc})
+			testing.expect_value(t, inst.math_policy, ir.Math_Policy.Explicit_Flags)
+		}
+		if inst.op == .FMUL {
+			testing.expect_value(t, inst.math, ir.Math_Flags{})
+			testing.expect_value(t, inst.math_policy, ir.Math_Policy.Explicit_Flags)
+		}
+	}
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_mem2reg_loop_and_sroa :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	array := ir.type_intern(&mod.types, ir.Array{word, u64(2)})
+	aggregate := ir.type_intern(&mod.types, ir.Struct{identity = {0, 1}, fields = {{type = array}, {type = word}}})
+	struct_ref := ir.type_intern(&mod.types, ir.Ref{aggregate, .Thread, .Read_Write})
+	array_ref := ir.type_intern(&mod.types, ir.Ref{array, .Thread, .Read_Write})
+	word_ref := ir.type_intern(&mod.types, ir.Ref{word, .Thread, .Read_Write})
+	entry, builder := opt_test_function(&mod, word, {boolean})
+	condition := ir.block_get(builder.function, builder.block).params[0].value
+	allocation := opt_test_emit(&builder, .ALLOCA, struct_ref, {aggregate})
+	field := opt_test_emit(&builder, .ACCESS, array_ref, {allocation, ir.Literal_Operand(0)})
+	slot := opt_test_emit(&builder, .ACCESS, word_ref, {field, ir.Literal_Operand(1)})
+	counter := opt_test_emit(&builder, .ALLOCA, word_ref, {word})
+	one := intern_lane(&mod, word, 1)
+	initial_array := opt_test_emit(&builder, .CONSTRUCT, array, {one, one})
+	initial_struct := opt_test_emit(&builder, .CONSTRUCT, aggregate, {initial_array, one})
+	ir.builder_emit(&builder, .STORE, 0, {allocation, initial_struct})
+	ir.builder_emit(&builder, .STORE, 0, {counter, one})
+	header := ir.builder_block(&builder)
+	body := ir.builder_block(&builder)
+	again := ir.builder_block(&builder)
+	finish := ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+	ir.builder_position(&builder, header)
+	ir.builder_loop(&builder, {target = body}, finish, again)
+	ir.builder_position(&builder, body)
+	updated := opt_test_emit(&builder, .LOAD, word, {slot})
+	value := opt_test_emit(&builder, .LOAD, word, {counter})
+	sum := opt_test_emit(&builder, .IADD, word, {value, updated})
+	ir.builder_emit(&builder, .STORE, 0, {counter, sum})
+	ir.builder_if(&builder, condition, {target = again}, {target = finish}, again)
+	ir.builder_position(&builder, again)
+	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+	ir.builder_position(&builder, finish)
+	final := opt_test_emit(&builder, .LOAD, word, {counter})
+	ir.builder_terminate(&builder, .RETURN, {final})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Mem2Reg, .SROA}))
+	for op in ([4]ir.Op{.ALLOCA, .ACCESS, .LOAD, .STORE}) {
+		testing.expect_value(t, opt_test_count(builder.function, op), 0)
+	}
+	testing.expect(t, len(ir.block_get(builder.function, header).params) != 0)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_local_memory_respects_escaping_refs :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	ref := ir.type_intern(&mod.types, ir.Ref{word, .Thread, .Read_Write})
+	entry, builder := opt_test_function(&mod, word)
+	helper, callee := opt_test_function(&mod, 0, {ref})
+	param := ir.block_get(callee.function, callee.block).params[0].value
+	one := intern_lane(&mod, word, 1)
+	two := intern_lane(&mod, word, 2)
+	ir.builder_emit(&callee, .STORE, 0, {param, one})
+	ir.builder_terminate(&callee, .RETURN)
+	local := opt_test_emit(&builder, .ALLOCA, ref, {word})
+	escaping := opt_test_emit(&builder, .ALLOCA, ref, {word})
+	ir.builder_emit(&builder, .STORE, 0, {local, one})
+	ir.builder_emit(&builder, .STORE, 0, {local, two})
+	forwarded := opt_test_emit(&builder, .LOAD, word, {local})
+	ir.builder_emit(&builder, .STORE, 0, {escaping, two})
+	ir.builder_emit(&builder, .CALL, 0, {helper, escaping})
+	loaded := opt_test_emit(&builder, .LOAD, word, {escaping})
+	sum := opt_test_emit(&builder, .IADD, word, {forwarded, loaded})
+	ir.builder_terminate(&builder, .RETURN, {sum})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Local_Memory}))
+	testing.expect_value(t, opt_test_count(builder.function, .LOAD), 1)
+	testing.expect_value(t, opt_test_count(builder.function, .STORE), 1)
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Inline, .Mem2Reg, .Fold, .DCE}))
+	testing.expect_value(t, opt_test_return(builder.function, builder.block), ir.Operand(intern_lane(&mod, word, 3)))
+	opt_test_verify(t, &mod)
+}

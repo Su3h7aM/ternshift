@@ -1,0 +1,118 @@
+package shokado
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+
+REPO_ROOT :: #directory + "../../"
+
+@(private)
+read_repo_file :: proc(t: ^testing.T, relative: string) -> (data: []u8, ok: bool) {
+	path := fmt.tprintf("%s%s", REPO_ROOT, relative)
+	bytes, err := os.read_entire_file(path, context.allocator)
+	if !testing.expectf(t, err == nil, "cannot read %s", path) { return nil, false }
+	return bytes, true
+}
+
+@(private)
+compile_repo_file :: proc(t: ^testing.T, relative: string, imports: [][]u8) -> (sbc_bytes: []u8, ok: bool) {
+	source, read_ok := read_repo_file(t, relative)
+	if !read_ok { return nil, false }
+	defer delete(source)
+	bytes, diagnostics, err := compile_sbc(relative, string(source), imports)
+	defer delete(diagnostics)
+	if !testing.expectf(t, err == .None, "compile %s: %v\n%s", relative, err, diagnostics) { return nil, false }
+	return bytes, true
+}
+
+@(test)
+test_parse_feature_override :: proc(t: ^testing.T) {
+	plain, ok := parse_feature_override("ArgmaxSpec.Finish=false")
+	testing.expect(t, ok)
+	testing.expect_value(t, plain, Feature_Override{"", "ArgmaxSpec", "Finish", "false"})
+	qualified: Feature_Override
+	qualified, ok = parse_feature_override("subgroups::SubgroupSpec.Mode=Native")
+	testing.expect(t, ok)
+	testing.expect_value(t, qualified, Feature_Override{"subgroups", "SubgroupSpec", "Mode", "Native"})
+	scalar: Feature_Override
+	scalar, ok = parse_feature_override("Flag=true")
+	testing.expect(t, ok)
+	testing.expect_value(t, scalar, Feature_Override{"", "Flag", "", "true"})
+	for bad in ([?]string{"NoEquals", "=1", "A.=1", "::A.B=1", "m::=1"}) {
+		_, ok = parse_feature_override(bad)
+		testing.expectf(t, !ok, "'%s' should not parse", bad)
+	}
+}
+
+@(test)
+test_link_rejects_bad_input :: proc(t: ^testing.T) {
+	_, diagnostics, err := link_spirv(nil)
+	defer delete(diagnostics)
+	testing.expect_value(t, err, Error.Link_Failed)
+	garbage := [][]u8{{1, 2, 3, 4}}
+	_, diagnostics2, err2 := link_spirv(garbage)
+	defer delete(diagnostics2)
+	testing.expect_value(t, err2, Error.Decode_Failed)
+}
+
+@(test)
+test_compile_reports_errors :: proc(t: ^testing.T) {
+	bytes, diagnostics, err := compile_sbc("bad.bento", "this is not bento")
+	defer delete(bytes)
+	defer delete(diagnostics)
+	testing.expect_value(t, err, Error.Compile_Failed)
+	testing.expect(t, strings.contains(diagnostics, "error"))
+}
+
+@(test)
+test_argmax_end_to_end :: proc(t: ^testing.T) {
+	names := [?]string{
+		"third_party/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/reduce.bento",
+		"shaders/lib/topk.bento", "shaders/kernels/argmax.bento",
+	}
+	built: [len(names)][]u8
+	count := 0
+	defer for index in 0 ..< count { delete(built[index]) }
+	for name in names {
+		// Each module sees the ones compiled before it.
+		bytes, ok := compile_repo_file(t, name, built[:count])
+		if !ok { return }
+		built[count] = bytes
+		count += 1
+	}
+
+	modules := built[:]
+	features := []Feature_Override{
+		{"subgroups", "SubgroupSpec", "Mode", "Native"},
+		{"", "ArgmaxSpec", "Finish", "false"},
+	}
+	spirv_bytes, diagnostics, err := link_spirv(modules, {entry = "main", features = features, flags = DEFAULT_FLAGS})
+	defer delete(spirv_bytes)
+	defer delete(diagnostics)
+	if !testing.expectf(t, err == .None, "link: %v\n%s", err, diagnostics) { return }
+	testing.expect(t, len(spirv_bytes) > 20 && len(spirv_bytes) % 4 == 0)
+	validate_spirv(t, spirv_bytes, "vulkan1.2")
+
+	// The same link without optimization still produces valid code.
+	plain, plain_diagnostics, plain_err := link_spirv(modules, {entry = "main", features = features})
+	defer delete(plain)
+	defer delete(plain_diagnostics)
+	if !testing.expectf(t, plain_err == .None, "link --no-opt: %v\n%s", plain_err, plain_diagnostics) { return }
+	validate_spirv(t, plain, "vulkan1.2")
+}
+
+@(private)
+validate_spirv :: proc(t: ^testing.T, bytes: []u8, environment: string) {
+	directory, _ := os.temp_directory(context.temp_allocator)
+	path := fmt.tprintf("%s/shokado_test_%d.spv", directory, os.get_pid())
+	if err := os.write_entire_file(path, bytes); !testing.expect(t, err == nil, "cannot write SPIR-V") { return }
+	defer os.remove(path)
+	state, _, stderr, err := os.process_exec({command = {"spirv-val", "--target-env", environment, path}}, context.allocator)
+	defer delete(stderr)
+	if err != nil {
+		testing.expectf(t, false, "spirv-val could not run: %v", err)
+		return
+	}
+	testing.expectf(t, state.exit_code == 0, "spirv-val failed:\n%s", string(stderr))
+}

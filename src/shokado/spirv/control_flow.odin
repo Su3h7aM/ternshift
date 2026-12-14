@@ -1,0 +1,664 @@
+package spirv
+
+import "core:mem"
+import "../ir"
+
+// Structured CFG emission, plus the body ops instructions.odin does not
+// lower (CALL, GLOBAL, INPUT, ALLOCA, SLOT). Labels and function ids are
+// allocated before any block is emitted so phis and back edges can forward
+// reference them; OpPhi incoming-value words are patched after the whole
+// function is emitted, because a predecessor may be emitted later.
+
+@(private)
+builtin_code :: proc(kind: ir.Context_Kind) -> (u32, bool) {
+	#partial switch kind {
+	case .Workgroup_Count:
+		return 24, true // NumWorkgroups
+	case .Workgroup_Size:
+		return 25, true // WorkgroupSize
+	case .Workgroup_Id:
+		return 26, true // WorkgroupId
+	case .Workgroup_Thread_Id:
+		return 27, true // LocalInvocationId
+	case .Dispatch_Thread_Id:
+		return 28, true // GlobalInvocationId
+	case .Workgroup_Thread_Index:
+		return 29, true // LocalInvocationIndex
+	case .Simdgroup_Size:
+		return 36, true // SubgroupSize
+	case .Simdgroup_Count:
+		return 38, true // NumSubgroups
+	case .Simdgroup_Id:
+		return 40, true // SubgroupId
+	case .Lane_Id:
+		return 41, true // SubgroupLocalInvocationId
+	case .Simdgroup_Eq_Mask:
+		return 4416, true // SubgroupEqMask
+	case .Simdgroup_Ge_Mask:
+		return 4417, true // SubgroupGeMask
+	case .Simdgroup_Gt_Mask:
+		return 4418, true // SubgroupGtMask
+	case .Simdgroup_Le_Mask:
+		return 4419, true // SubgroupLeMask
+	case .Simdgroup_Lt_Mask:
+		return 4420, true // SubgroupLtMask
+	}
+	return 0, false
+}
+
+// builtin_var returns, creating on first use, the Input variable for a
+// context kind. Creation is lazy so only builtins the entry point actually
+// uses appear in the module and in OpEntryPoint's interface list.
+@(private)
+builtin_var :: proc(ctx: ^Emit_Context, builtins: ^map[ir.Context_Kind]u32,
+					kind: ir.Context_Kind, type: ir.Type_Id) -> u32 {
+	if kind > max(ir.Context_Kind) { return 0 }
+	if variable, ok := builtins^[kind]; ok { return variable }
+	code, known := builtin_code(kind)
+	if !known { return 0 }
+	#partial switch kind {
+	case .Simdgroup_Eq_Mask, .Simdgroup_Ge_Mask, .Simdgroup_Gt_Mask, .Simdgroup_Le_Mask, .Simdgroup_Lt_Mask:
+		require_capability(ctx.writer, 64) // GroupNonUniformBallot
+	}
+	pointee := emit_type(ctx.writer, &ctx.module.types, type)
+	if pointee == 0 { return 0 }
+	pointer := emit_pointer(ctx.writer, 1, pointee)
+	id := alloc_id(ctx.writer)
+	emit_op(&ctx.writer.types_consts_globals, 59, pointer, id, 1)
+	decorate(ctx.writer, id, .BuiltIn, code)
+	builtins^[kind] = id
+	return id
+}
+
+// workgroup_size_value materializes WorkgroupSize as a constant composite
+// of the entry point's local size. SPIR-V requires that builtin to be a
+// constant, so it cannot be an Input OpVariable like the other builtins.
+// A spec-constant dimension makes it an OpSpecConstantComposite.
+@(private)
+workgroup_size_value :: proc(ctx: ^Emit_Context, type: ir.Type_Id) -> u32 {
+	vector, is_vector := ir.type_get(&ctx.module.types, type).(ir.Vector)
+	if !is_vector || vector.lanes != 3 { return 0 }
+	if scalar, is_scalar := ir.type_get(&ctx.module.types, vector.element).(ir.Scalar); !is_scalar || scalar != .U32 { return 0 }
+	result_type := emit_type(ctx.writer, &ctx.module.types, type)
+	if result_type == 0 { return 0 }
+	parts: [3]u32
+	any_spec := false
+	for dim, index in ctx.local_size {
+		switch value in dim {
+		case u32:
+			parts[index] = emit_constant(ctx.writer, .U32, u64(value))
+		case ir.Spec_Const_Id:
+			any_spec = true
+			id := ctx.spec_ids[value]
+			if id == 0 {
+				id = emit_constant(ctx.writer, .U32, 0, u32(value))
+				if id != 0 && ctx.spec_ids != nil { ctx.spec_ids[value] = id }
+			}
+			parts[index] = id
+		case:
+			return 0
+		}
+		if parts[index] == 0 { return 0 }
+	}
+	if any_spec {
+		id, _ := declare(ctx.writer, 51, result_type, 0, ..parts[:])
+		return id
+	}
+	return emit_composite(ctx.writer, result_type, ..parts[:])
+}
+
+// builtin_value returns the SPIR-V id of a context builtin's value in the
+// current function: a load from its Input variable, or the constant for
+// WorkgroupSize (which is not added to the entry interface list).
+@(private)
+builtin_value :: proc(ctx: ^Emit_Context, builtins: ^map[ir.Context_Kind]u32,
+					kind: ir.Context_Kind, type: ir.Type_Id) -> u32 {
+	if kind == .Workgroup_Size { return workgroup_size_value(ctx, type) }
+	variable := builtin_var(ctx, builtins, kind, type)
+	if variable == 0 { return 0 }
+	result_type := emit_type(ctx.writer, &ctx.module.types, type)
+	if result_type == 0 { return 0 }
+	id := alloc_id(ctx.writer)
+	emit_op(&ctx.writer.functions, 61, result_type, id, variable)
+	return id
+}
+
+// value_used reports whether a value is referenced by any instruction
+// operand (including terminators) or edge argument in the function.
+// Entry context parameters for unused struct fields have no users, so
+// their builtins (e.g. the SimdGroup masks) need not be emitted at all.
+// With include_calls=false, CALL/CALL_CONST operands do not count;
+// live_mask handles those transitively through callee masks instead,
+// so a param forwarded only into dead callee slots stays dead.
+@(private)
+value_used_calls :: proc(function: ^ir.Function, value: ir.Value_Id, include_calls: bool) -> bool {
+	for inst in function.instructions {
+		if inst.tombstone { continue }
+		if !include_calls && (inst.op == .CALL || inst.op == .CALL_CONST) { continue }
+		operands, operands_ok := ir.inst_operands(function, inst)
+		if !operands_ok { continue }
+		for operand in operands {
+			if used, is_value := operand.(ir.Value_Id); is_value && used == value { return true }
+		}
+	}
+	for block in function.blocks {
+		for edge in block.edges {
+			for argument in edge.arguments {
+				if used, is_value := argument.(ir.Value_Id); is_value && used == value { return true }
+			}
+		}
+	}
+	return false
+}
+
+@(private)
+value_used :: proc(function: ^ir.Function, value: ir.Value_Id) -> bool {
+	return value_used_calls(function, value, true)
+}
+
+// live_mask computes, for one function, which entry-block params
+// (regular params first, then contexts) are used, transitively through
+// calls: a context param forwarded to a callee is live only in the
+// slots the callee keeps live. ok is false on failure (bad signature,
+// param count mismatch, or a computing cycle); with pruning disabled
+// it returns (nil, true). Results are cached on the writer arena.
+// A zero-param function legitimately yields an empty mask, which
+// compares equal to nil, hence the explicit ok flag.
+@(private)
+live_mask :: proc(ctx: ^Emit_Context, function: ^ir.Function) -> ([]bool, bool) {
+	if !ctx.prune_contexts { return nil, true }
+	if mask, found := ctx.live_contexts[function]; found { return mask, true }
+	if ctx.computing[function] { return nil, false }
+	if ctx.computing == nil { ctx.computing = make(map[^ir.Function]bool, 16, ctx.writer.allocator) }
+	signature, is_signature := ir.type_get(&ctx.module.types, function.signature).(ir.Signature)
+	if !is_signature { return nil, false }
+	entry_block := ir.block_get(function, function.entry)
+	if entry_block == nil { return nil, false }
+	count := len(signature.params) + len(signature.contexts)
+	if len(entry_block.params) != count { return nil, false }
+	mask := make([]bool, count, ctx.writer.allocator)
+	ctx.computing[function] = true
+	defer delete_key(&ctx.computing, function)
+	for param, index in entry_block.params {
+		if value_used_calls(function, param.value, false) { mask[index] = true }
+	}
+	// Forwarding through calls (and call-like ops whose argument list is
+	// params+contexts): argument i keeps param slot i alive only when
+	// the callee's own mask keeps it.
+	for inst in function.instructions {
+		if inst.tombstone { continue }
+		operands, operands_ok := ir.inst_operands(function, inst)
+		if !operands_ok { continue }
+		callee: ir.Func_Id
+		arguments := operands
+		if inst.op == .CALL {
+			if len(operands) == 0 { continue }
+			id, is_func := operands[0].(ir.Func_Id)
+			if !is_func { continue }
+			callee, arguments = id, operands[1:]
+		} else if inst.op == .CALL_CONST {
+			template, template_ok := inst.template.?
+			if !template_ok { continue }
+			callee = template.callee
+		} else { continue }
+		target := ir.function_get(ctx.module, callee)
+		if target == nil || target.definition != .Body { continue }
+		callee_mask, callee_ok := live_mask(ctx, target)
+		if !callee_ok { return nil, false }
+		for argument, argument_index in arguments {
+			if argument_index >= len(mask) || argument_index >= len(callee_mask) || !callee_mask[argument_index] { continue }
+			if value, is_value := argument.(ir.Value_Id); is_value {
+				for param, param_index in entry_block.params {
+					if param.value == value { mask[param_index] = true }
+				}
+			}
+		}
+	}
+	ctx.live_contexts[function] = mask
+	return mask, true
+}
+
+// func_signature returns the signature with dead params/contexts removed
+// per live_mask. With pruning disabled it returns signature unchanged.
+@(private)
+func_signature :: proc(ctx: ^Emit_Context, function: ^ir.Function, signature: ir.Signature) -> ir.Signature {
+	if !ctx.prune_contexts { return signature }
+	mask, mask_ok := live_mask(ctx, function)
+	if !mask_ok { return {} }
+	params := make([dynamic]ir.Type_Id, 0, len(signature.params), ctx.writer.allocator)
+	for type, index in signature.params { if mask[index] { append(&params, type) } }
+	contexts := make([dynamic]ir.Context_Param, 0, len(signature.contexts), ctx.writer.allocator)
+	for param, index in signature.contexts { if mask[len(signature.params) + index] { append(&contexts, param) } }
+	return {params = params[:], contexts = contexts[:], result = signature.result}
+}
+
+call_live_args :: proc(ctx: ^Emit_Context, callee: ir.Func_Id) -> (live: []bool, live_ok: bool) {
+	if !ctx.prune_contexts { return nil, true }
+	target := ir.function_get(ctx.module, callee)
+	if target == nil { return nil, false }
+	return live_mask(ctx, target)
+}
+
+@(private)
+emit_call :: proc(ctx: ^Emit_Context, funcs: map[ir.Func_Id]u32,
+				  inst: ir.Inst, operands: []ir.Operand) -> bool {
+	callee: ir.Func_Id
+	arguments := operands
+	if inst.op == .CALL {
+		if len(operands) == 0 { return false }
+		id, ok := operands[0].(ir.Func_Id)
+		if !ok { return false }
+		callee, arguments = id, operands[1:]
+	} else {
+		template, ok := inst.template.?
+		if !ok { return false }
+		callee, arguments = template.callee, operands
+	}
+	target_id := funcs[callee]
+	if target_id == 0 { return false }
+	result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	if result_type == 0 {
+		target := ir.function_get(ctx.module, callee)
+		if target == nil { return false }
+		signature, ok := ir.type_get(&ctx.module.types, target.signature).(ir.Signature)
+		if !ok { return false }
+		result_type = emit_type(ctx.writer, &ctx.module.types, signature.result)
+		if result_type == 0 { return false }
+	}
+	words := make([dynamic]u32, ctx.writer.allocator)
+	defer delete(words)
+	append(&words, result_type, alloc_id(ctx.writer), target_id)
+	live_args, live_ok := call_live_args(ctx, callee)
+	if !live_ok { return false }
+	for argument, argument_index in arguments {
+		if live_args != nil && (argument_index >= len(live_args) || !live_args[argument_index]) { continue }
+		value := operand_id(ctx, argument)
+		if value == 0 { return false }
+		append(&words, value)
+	}
+	emit_op_words(&ctx.writer.functions, 57, words[:])
+	if inst.result != 0 { ctx.values[inst.result] = words[1] }
+	return true
+}
+
+
+@(private)
+emit_push_access :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> (bool, bool) {
+	if len(operands) != 2 || inst.result == 0 { return false, false }
+	base_value, is_value := operands[0].(ir.Value_Id)
+	if !is_value { return false, false }
+	base_inst := ir.inst_get(ctx.function, ir.value_get(ctx.function, base_value).inst)
+	if base_inst == nil || base_inst.op != .GLOBAL { return false, false }
+	base_operands, operands_ok := ir.inst_operands(ctx.function, base_inst^)
+	if !operands_ok || len(base_operands) != 1 { return false, false }
+	global, is_global := base_operands[0].(ir.Global_Id)
+	if !is_global { return false, false }
+	global_data, global_ok := ir.global_get(ctx.module, global)
+	if !global_ok { return false, false }
+	if _, is_immediate := global_data.binding.(ir.Immediate_Binding); !is_immediate { return false, false }
+	original, literal_ok := literal_word(ctx, operands[1])
+	if !literal_ok { return false, true }
+	key := push_remap_key(ctx.writer, global, u32(original))
+	remapped, found := ctx.writer.declarations[key]
+	if !found { return false, true }
+	result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	base_id := operand_id(ctx, operands[0])
+	if result_type == 0 || base_id == 0 { return false, true }
+	id := alloc_id(ctx.writer)
+	index_id := emit_constant(ctx.writer, .U32, u64(remapped))
+	if index_id == 0 { return false, true }
+	emit_op_typed(&ctx.writer.functions, 65, []u32{result_type, id, base_id}, []u32{index_id})
+	ctx.values[inst.result] = id
+	return true, true
+}
+
+@(private)
+emit_body_instruction :: proc(ctx: ^Emit_Context, funcs: map[ir.Func_Id]u32,
+							  builtins: ^map[ir.Context_Kind]u32,
+							  inst: ir.Inst, operands: []ir.Operand) -> bool {
+	#partial switch inst.op {
+	case .ALLOCA:
+		return inst.result != 0 && ctx.values[inst.result] != 0
+	case .GLOBAL:
+		if len(operands) != 1 || inst.result == 0 { return false }
+		id, ok := operands[0].(ir.Global_Id)
+		if !ok || ctx.globals[id] == 0 { return false }
+		ctx.values[inst.result] = ctx.globals[id]
+		return true
+	case .INPUT:
+		if len(operands) != 1 || inst.result == 0 { return false }
+		kind, ok := operands[0].(ir.Context_Kind)
+		if !ok { return false }
+		value := builtin_value(ctx, builtins, kind, inst.type)
+		if value == 0 { return false }
+		ctx.values[inst.result] = value
+		return true
+	case .SLOT:
+		if len(operands) != 1 || inst.result == 0 { return false }
+		value := operand_id(ctx, operands[0])
+		if value == 0 { return false }
+		ctx.values[inst.result] = value
+		return true
+	case .CALL, .CALL_CONST:
+		return emit_call(ctx, funcs, inst, operands)
+	case .ACCESS:
+		handled, ok := emit_push_access(ctx, inst, operands)
+		if handled { return ok }
+		return emit_instruction(ctx, inst, operands)
+	case .PHI, .IF, .IF_CONST, .LOOP, .LOOP_CONST, .LATCH_CONST, .YIELD, .BR, .BREAK, .CONTINUE, .KILL:
+		return false
+	}
+	return emit_instruction(ctx, inst, operands)
+}
+
+@(private)
+Block_Order_Construct :: struct {merge, continue_block: ir.Block_Id}
+
+@(private)
+Block_Order :: struct {
+	function:   ^ir.Function,
+	seen:       []bool,
+	order:      [dynamic]ir.Block_Id,
+	constructs: [dynamic]Block_Order_Construct,
+}
+
+@(private)
+block_order_deferred :: proc(state: ^Block_Order, target: ir.Block_Id) -> bool {
+	for construct in state.constructs {
+		if target == construct.merge || (construct.continue_block != 0 && target == construct.continue_block) { return true }
+	}
+	return false
+}
+
+@(private)
+block_order_visit :: proc(state: ^Block_Order, id: ir.Block_Id) {
+	if id == 0 || int(id) > len(state.function.blocks) || state.seen[int(id)] { return }
+	state.seen[int(id)] = true
+	append(&state.order, id)
+	block := state.function.blocks[int(id) - 1]
+	if block.region.kind != .None && block.region.merge != 0 {
+		append(&state.constructs, Block_Order_Construct{block.region.merge, block.region.continue_block})
+		for edge in block.edges {
+			if !block_order_deferred(state, edge.target) { block_order_visit(state, edge.target) }
+		}
+		pop(&state.constructs)
+		if block.region.continue_block != 0 { block_order_visit(state, block.region.continue_block) }
+		block_order_visit(state, block.region.merge)
+		return
+	}
+	for edge in block.edges {
+		if !block_order_deferred(state, edge.target) { block_order_visit(state, edge.target) }
+	}
+}
+
+// block_order returns blocks in structured emission order: entry first,
+// construct headers before their bodies, continue targets after the
+// body, and merge blocks last. Plain creation order puts merge blocks
+// before exit trampolines that dominate them, which spirv-val rejects.
+@(private)
+block_order :: proc(function: ^ir.Function, allocator: mem.Allocator) -> [dynamic]ir.Block_Id {
+	state := Block_Order{
+		function = function,
+		seen = make([]bool, len(function.blocks) + 1, allocator),
+		order = make([dynamic]ir.Block_Id, allocator),
+		constructs = make([dynamic]Block_Order_Construct, allocator),
+	}
+	block_order_visit(&state, function.entry)
+	for index in 0..<len(function.blocks) {
+		if !state.seen[index + 1] { append(&state.order, ir.Block_Id(index + 1)) }
+	}
+	return state.order
+}
+
+@(private)
+Pred_Edge :: struct {from: ir.Block_Id, edge: int}
+
+@(private)
+Phi_Patch :: struct {word: int, argument: ir.Operand}
+
+// emit_function emits one function definition. funcs must already hold an
+// id for every reachable callee, including this function itself. For the
+// entry point the SPIR-V function takes no parameters: context parameters
+// of the entry block become loads from Input builtins instead.
+emit_function :: proc(ctx: ^Emit_Context, function_id: u32, funcs: map[ir.Func_Id]u32,
+					  builtins: ^map[ir.Context_Kind]u32, is_entry: bool) -> bool {
+	function := ctx.function
+	if function == nil || function_id == 0 || len(function.blocks) == 0 { return false }
+	signature, ok := ir.type_get(&ctx.module.types, function.signature).(ir.Signature)
+	if !ok || signature.compile_time || len(signature.generics) != 0 { return false }
+	if function.entry == 0 || ir.block_get(function, function.entry) == nil { return false }
+	entry_block := ir.block_get(function, function.entry)
+	if len(entry_block.params) != len(signature.params) + len(signature.contexts) { return false }
+	if is_entry && len(signature.params) != 0 { return false }
+
+	result_type := emit_type(ctx.writer, &ctx.module.types, signature.result)
+	if result_type == 0 { return false }
+	// Live mask over params+contexts; empty when pruning is disabled.
+	mask: []bool
+	if !is_entry && ctx.prune_contexts {
+		mask_ok: bool
+		mask, mask_ok = live_mask(ctx, function)
+		if !mask_ok { return false }
+	}
+	function_type: u32
+	if is_entry {
+		function_type = simple_type(ctx.writer, 33, result_type)
+	} else if ctx.prune_contexts {
+		pruned := func_signature(ctx, function, signature)
+		pruned_id := ir.type_intern(&ctx.module.types, ir.Signature{params = pruned.params, contexts = pruned.contexts, result = signature.result})
+		if pruned_id == 0 { return false }
+		function_type = emit_type(ctx.writer, &ctx.module.types, pruned_id)
+	} else {
+		function_type = emit_type(ctx.writer, &ctx.module.types, function.signature)
+	}
+	if function_type == 0 { return false }
+
+	clear(&ctx.values)
+	clear(&ctx.blocks)
+
+	// Predecessors of every block, in source-block order. The slice and
+	// each inner edge list live on the writer arena (freed wholesale by
+	// writer_destroy); a zero [dynamic] would otherwise allocate its
+	// backing store from context.allocator in append and leak it.
+	preds := make([][dynamic]Pred_Edge, len(function.blocks) + 1, ctx.writer.allocator)
+	for index in 0..<len(preds) { preds[index].allocator = ctx.writer.allocator }
+	for block, index in function.blocks {
+		for edge, edge_index in block.edges {
+			if edge.target == 0 || int(edge.target) > len(function.blocks) { return false }
+			append(&preds[int(edge.target)], Pred_Edge{ir.Block_Id(index + 1), edge_index})
+		}
+	}
+	// One label id per block, allocated up front.
+	for index in 0..<len(function.blocks) {
+		ctx.blocks[ir.Block_Id(index + 1)] = alloc_id(ctx.writer)
+	}
+
+	emit_op(&ctx.writer.functions, 54, result_type, function_id, 0, function_type)
+	if !is_entry {
+		for param, param_index in entry_block.params {
+			if ctx.prune_contexts && (param_index >= len(mask) || !mask[param_index]) { continue }
+			type_id := emit_type(ctx.writer, &ctx.module.types, param.type)
+			if type_id == 0 { return false }
+			id := alloc_id(ctx.writer)
+			emit_op(&ctx.writer.functions, 55, type_id, id)
+			ctx.values[param.value] = id
+		}
+	}
+
+	patches := make([dynamic]Phi_Patch, ctx.writer.allocator)
+	defer delete(patches)
+
+	ordered := block_order(function, ctx.writer.allocator)
+	defer delete(ordered)
+	for ordered_id in ordered {
+		index := int(ordered_id) - 1
+		block := function.blocks[index]
+		block_id := ordered_id
+		emit_op(&ctx.writer.functions, 248, ctx.blocks[block_id])
+
+		// Function storage variables must precede all other instructions.
+		if block_id == function.entry {
+			for inst_id in block.instructions {
+				inst := ir.inst_get(function, inst_id)
+				if inst == nil || inst.op != .ALLOCA { continue }
+				if inst.result == 0 { return false }
+				args, args_ok := ir.inst_operands(function, inst^)
+				if !args_ok || len(args) != 1 { return false }
+				named, named_ok := args[0].(ir.Type_Id)
+				if !named_ok { return false }
+				ref_data, is_ref := ir.type_get(&ctx.module.types, inst.type).(ir.Ref)
+				_ = ref_data
+				if !is_ref { return false }
+				pointee := emit_type(ctx.writer, &ctx.module.types, named)
+				if pointee == 0 { return false }
+				pointer := emit_pointer(ctx.writer, 7, pointee)
+				id := alloc_id(ctx.writer)
+				emit_op(&ctx.writer.functions, 59, pointer, id, 7)
+				ctx.values[inst.result] = id
+			}
+			if is_entry {
+				// Transitive liveness over entry params+contexts: a field
+				// forwarded only into dead callee slots (e.g. the SimdGroup
+				// masks) gets no load and no Input variable. Fall back to
+				// direct use when the mask cannot be computed (recursion).
+				entry_mask, entry_mask_ok := live_mask(ctx, function)
+				for param, param_index in block.params {
+					if param_index < len(signature.params) { return false }
+					if ctx.prune_contexts && entry_mask_ok {
+						if param_index >= len(entry_mask) || !entry_mask[param_index] { continue }
+					} else if !value_used(function, param.value) { continue }
+					context_param := signature.contexts[param_index - len(signature.params)]
+					value := builtin_value(ctx, builtins, context_param.kind, param.type)
+					if value == 0 { return false }
+					ctx.values[param.value] = value
+				}
+			}
+		}
+
+		// OpPhi instructions for block parameters, other than entry params
+		// of the entry block (function parameters / builtin loads above).
+		if !(block_id == function.entry) && len(block.params) != 0 {
+			arguments := preds[int(block_id)]
+			if len(arguments) == 0 { return false }
+			for param in block.params {
+				result_id := emit_type(ctx.writer, &ctx.module.types, param.type)
+				if result_id == 0 { return false }
+				id := alloc_id(ctx.writer)
+				words := make([dynamic]u32, ctx.writer.allocator)
+				append(&words, result_id, id)
+				for pred in arguments {
+					edge := function.blocks[int(pred.from) - 1].edges[pred.edge]
+					if len(edge.arguments) != len(block.params) { delete(words); return false }
+					pred_index := index_of_param(block.params[:], param.value)
+					if pred_index < 0 { delete(words); return false }
+					argument := edge.arguments[pred_index]
+					value_word := len(ctx.writer.functions) + len(words) + 1
+					value := operand_id(ctx, argument)
+					append(&words, value, ctx.blocks[pred.from])
+					if value == 0 {
+						append(&patches, Phi_Patch{value_word, argument})
+					}
+				}
+				emit_op_words(&ctx.writer.functions, 245, words[:])
+				delete(words)
+				ctx.values[param.value] = id
+			}
+		}
+
+		for inst_id in block.instructions {
+			if inst_id == block.terminator { continue }
+			inst := ir.inst_get(function, inst_id)
+			if inst == nil { continue }
+			if block_id == function.entry && inst.op == .ALLOCA { continue }
+			operands, operands_ok := ir.inst_operands(function, inst^)
+			if !operands_ok { return false }
+			if !emit_body_instruction(ctx, funcs, builtins, inst^, operands) { return false }
+		}
+
+		if block.terminator == 0 { return false }
+		term := ir.inst_get(function, block.terminator)
+		if term == nil { return false }
+		operands, operands_ok := ir.inst_operands(function, term^)
+		if !operands_ok { return false }
+		if !emit_terminator(ctx, block_id, block, term^, operands) { return false }
+	}
+
+	// Backpatch phi operands whose defining block was emitted later.
+	for patch in patches {
+		value := operand_id(ctx, patch.argument)
+		if value == 0 { return false }
+		ctx.writer.functions[patch.word] = value
+	}
+
+	emit_op(&ctx.writer.functions, 56)
+	return true
+}
+
+@(private)
+index_of_param :: proc(params: []ir.Block_Param, value: ir.Value_Id) -> int {
+	for param, index in params {
+		if param.value == value { return index }
+	}
+	return -1
+}
+
+@(private)
+emit_terminator :: proc(ctx: ^Emit_Context, block_id: ir.Block_Id, block: ir.Block,
+						term: ir.Inst, operands: []ir.Operand) -> bool {
+	if term.tombstone { return false }
+	#partial switch term.op {
+	case .RETURN:
+		if len(operands) == 0 {
+			emit_op(&ctx.writer.functions, 253)
+			return true
+		}
+		if len(operands) != 1 { return false }
+		value := operand_id(ctx, operands[0])
+		if value == 0 { return false }
+		emit_op(&ctx.writer.functions, 254, value)
+		return true
+	case .KILL:
+		// OpKill is fragment-only; compute shaders use Unreachable here.
+		emit_op(&ctx.writer.functions, 255)
+		return true
+	case .IF, .IF_CONST:
+		if len(operands) != 1 || len(block.edges) != 2 { return false }
+		region_kind: ir.Region_Kind = .Selection if term.op == .IF else .Const_If
+		merge, branch_ok := merge_label(ctx, block, region_kind)
+		if !branch_ok { return false }
+		condition := operand_id(ctx, operands[0])
+		true_label := ctx.blocks[block.edges[0].target]
+		false_label := ctx.blocks[block.edges[1].target]
+		if condition == 0 || true_label == 0 || false_label == 0 { return false }
+		emit_op(&ctx.writer.functions, 247, merge, 0)
+		emit_op(&ctx.writer.functions, 250, condition, true_label, false_label)
+		return true
+	case .LOOP:
+		if len(operands) != 0 || len(block.edges) != 1 { return false }
+		merge, cont_ok := merge_label(ctx, block, .Loop)
+		if !cont_ok || block.region.continue_block == 0 { return false }
+		continue_label := ctx.blocks[block.region.continue_block]
+		body_label := ctx.blocks[block.edges[0].target]
+		if continue_label == 0 || body_label == 0 { return false }
+		emit_op(&ctx.writer.functions, 246, merge, continue_label, 0)
+		emit_op(&ctx.writer.functions, 249, body_label)
+		return true
+	case .BR, .YIELD, .BREAK, .CONTINUE:
+		if len(operands) != 0 || len(block.edges) != 1 { return false }
+		target := ctx.blocks[block.edges[0].target]
+		if target == 0 { return false }
+		emit_op(&ctx.writer.functions, 249, target)
+		return true
+	case .LOOP_CONST, .LATCH_CONST:
+		return false
+	case:
+		return false
+	}
+}
+
+@(private)
+merge_label :: proc(ctx: ^Emit_Context, block: ir.Block, kind: ir.Region_Kind) -> (u32, bool) {
+	if block.region.kind != kind || block.region.merge == 0 { return 0, false }
+	label := ctx.blocks[block.region.merge]
+	return label, label != 0
+}

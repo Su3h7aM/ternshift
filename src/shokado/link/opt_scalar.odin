@@ -1,0 +1,527 @@
+package link
+
+import "core:math/bits"
+import "core:mem"
+import "core:slice"
+import "../ir"
+
+@(private)
+opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator,
+                   simplify: proc(^ir.Module, ^ir.Function, ir.Inst, []ir.Operand) -> ir.Operand) {
+	replacements := make([]ir.Operand, len(function.values)+1, scratch)
+	for block in cfg.order {
+		for id in ir.block_get(function, block).instructions {
+			inst := ir.inst_get(function, id)
+			if inst == nil || inst.result == 0 || inst.secondary_result != 0 { continue }
+			args, _ := ir.inst_operands(function, inst^)
+			for &arg in args { arg = opt_resolve(replacements, arg) }
+			replacement := simplify(mod, function, inst^, args)
+			if replacement == nil || operand_type(mod, function, replacement) != inst.type { continue }
+			replacements[inst.result] = replacement
+			ir.inst_erase(function, id)
+		}
+	}
+	opt_rewrite(function, replacements)
+}
+
+@(private)
+opt_shape :: proc(mod: ^ir.Module, type: ir.Type_Id) -> (ir.Scalar, int) {
+	#partial switch shape in ir.type_get(&mod.types, type) {
+	case ir.Scalar: return shape, 1
+	case ir.Vector:
+		if scalar, ok := ir.type_get(&mod.types, shape.element).(ir.Scalar); ok { return scalar, int(shape.lanes) }
+	case ir.Matrix:
+		if scalar, ok := ir.type_get(&mod.types, shape.element).(ir.Scalar); ok {
+			return scalar, int(shape.rows)*int(shape.columns)
+		}
+	case:
+	}
+	return {}, 0
+}
+
+@(private)
+opt_literal :: proc(mod: ^ir.Module, operand: ir.Operand) -> []u64 {
+	id, ok := operand.(ir.Const_Id)
+	if !ok { return nil }
+	data, _ := ir.const_get(&mod.constants, id).value.(ir.Literal)
+	return data.lanes
+}
+
+@(private)
+opt_constant :: proc(mod: ^ir.Module, type: ir.Type_Id, lanes: []u64) -> ir.Operand {
+	input := slice.clone(lanes)
+	defer delete(input)
+	id := ir.const_intern(&mod.constants, &mod.types, type, ir.Literal{input})
+	if id == 0 { return nil }
+	return id
+}
+
+@(private)
+opt_fold :: proc(mod: ^ir.Module, function: ^ir.Function, inst: ir.Inst, args: []ir.Operand) -> ir.Operand {
+	if inst.op == .SELECT {
+		cond := opt_literal(mod, args[0])
+		if len(cond) == 0 { return nil }
+		first := cond[0] != 0
+		uniform := true
+		for lane in cond { uniform = uniform && (lane != 0) == first }
+		if uniform { return args[1 if first else 2] }
+		left, right := opt_literal(mod, args[1]), opt_literal(mod, args[2])
+		out: [16]u64
+		if len(cond) > len(out) || len(left) != len(cond) || len(right) != len(cond) { return nil }
+		for lane, index in cond {
+			out[index] = left[index] if lane != 0 else right[index]
+		}
+		return opt_constant(mod, inst.type, out[:len(cond)])
+	}
+	if inst.op == .ANY || inst.op == .ALL {
+		data := opt_literal(mod, args[0])
+		if len(data) == 0 { return nil }
+		result := inst.op == .ALL
+		for lane in data {
+			if (lane != 0) != result { result = !result; break }
+		}
+		return opt_constant(mod, inst.type, {u64(result)})
+	}
+	if inst.op == .BITCAST || inst.op == .CONVERT {
+		input := args[0].(ir.Type_Id)
+		if input == inst.type { return args[1] }
+		return opt_cast(mod, inst, input, opt_literal(mod, args[1]))
+	}
+	if inst.op == .EXTRACT {
+		value, is_value := args[0].(ir.Value_Id)
+		index, known := static_index(mod, args[1])
+		if is_value && known {
+			definition := ir.inst_get(function, ir.value_get(function, value).inst)
+			if definition != nil && definition.op == .CONSTRUCT {
+				operands, _ := ir.inst_operands(function, definition^)
+				#partial switch shape in ir.type_get(&mod.types, definition.type) {
+				case ir.Struct, ir.Array, ir.Matrix:
+					if index < u64(len(operands)) { return operands[index] }
+				case ir.Vector:
+					if len(operands) == int(shape.lanes) && index < u64(len(operands)) { return operands[index] }
+				}
+			}
+		}
+		return nil
+	}
+	info := ir.op_info(inst.op)
+	first := 0
+	input := inst.type
+	if info.encoding == .TYPED {
+		input = args[0].(ir.Type_Id)
+		first = 1
+	}
+	operands := args[first:]
+	if len(operands) == 0 || len(operands) > 4 { return nil }
+	scalar, input_count := opt_shape(mod, input)
+	_, count := opt_shape(mod, inst.type)
+	lanes: [256]u64
+	if count == 0 || count > len(lanes) || input_count != count { return nil }
+	sources: [4][]u64
+	for arg, index in operands {
+		source := opt_literal(mod, arg)
+		if len(source) != count && len(source) != 1 { return nil }
+		sources[index] = source
+	}
+	for &lane, index in lanes[:count] {
+		values: [4]u64
+		for source, slot in sources[:len(operands)] { values[slot] = source[index if len(source) != 1 else 0] }
+		value, ok := opt_fold_lane(inst.op, scalar, values)
+		if !ok { return nil }
+		lane = value
+	}
+	return opt_constant(mod, inst.type, lanes[:count])
+}
+
+@(private)
+opt_cast :: proc(mod: ^ir.Module, inst: ir.Inst, input: ir.Type_Id, source: []u64) -> ir.Operand {
+	from, count := opt_shape(mod, input)
+	to, output_count := opt_shape(mod, inst.type)
+	lanes: [256]u64
+	if count == 0 || count != output_count || count != len(source) || count > len(lanes) { return nil }
+	input_info, output_info := ir.scalar_info(from), ir.scalar_info(to)
+	if inst.op == .BITCAST {
+		if input_info.bits == output_info.bits { return opt_constant(mod, inst.type, source) }
+		return nil
+	}
+	for &lane, index in lanes[:count] {
+		raw := source[index]
+		if from == .F16 && to == .F32 {
+			lane = u64(ir.f16_to_f32_bits(u16(raw)))
+		} else if from == .F32 && to == .F16 {
+			lane = u64(ir.f32_to_f16_bits(u32(raw)))
+		} else if input_info.class != .Float && output_info.class != .Float {
+			if input_info.class == .Sint { raw = u64(signed_lane(raw, input_info.bits)) }
+			if input_info.class == .Bool { raw = u64(raw != 0) }
+			lane = raw & lane_mask(output_info.bits)
+		} else {
+			return nil
+		}
+	}
+	return opt_constant(mod, inst.type, lanes[:count])
+}
+
+@(private)
+opt_fold_lane :: proc(op: ir.Op, scalar: ir.Scalar, values: [4]u64) -> (u64, bool) {
+	left, right, third := values[0], values[1], values[2]
+	width := ir.scalar_info(scalar).bits
+	mask := lane_mask(width)
+	signed_left, signed_right := signed_lane(left, width), signed_lane(right, width)
+	#partial switch op {
+	case .IADD: return (left + right) & mask, true
+	case .ISUB: return (left - right) & mask, true
+	case .IMUL: return (left * right) & mask, true
+	case .IMAD: return (left * right + third) & mask, true
+	case .INEG: return (0 - left) & mask, true
+	case .IDIV, .IREM:
+		if signed_right == 0 || (left == (u64(1) << (width-1)) && signed_right == -1) { return 0, false }
+		result := signed_left / signed_right if op == .IDIV else signed_left % signed_right
+		return u64(result) & mask, true
+	case .UDIV, .UREM:
+		if right == 0 { return 0, false }
+		return (left / right if op == .UDIV else left % right), true
+	case .IMIN: return u64(min(signed_left, signed_right)) & mask, true
+	case .IMAX: return u64(max(signed_left, signed_right)) & mask, true
+	case .UMIN: return min(left, right), true
+	case .UMAX: return max(left, right), true
+	case .BAND: return left & right, true
+	case .BOR: return left | right, true
+	case .BXOR: return left ~ right, true
+	case .BNOT: return ~left & mask, true
+	case .ISHL, .ISHR, .USHR:
+		if right >= u64(width) { return 0, false }
+		if op == .ISHL { return (left << right) & mask, true }
+		if op == .ISHR { return u64(signed_left >> right) & mask, true }
+		return left >> right, true
+	case .IROTATE:
+		shift := right % u64(width)
+		return ((left << shift) | (left >> (u64(width)-shift))) & mask, true
+	case .BFI, .IBFE, .UBFE:
+		offset, count := right, third
+		if op == .BFI { offset, count = third, values[3] }
+		if offset > u64(width) || count > u64(width)-offset { return 0, false }
+		if count == 0 { return (left if op == .BFI else 0), true }
+		field := lane_mask(u8(count))
+		if op == .BFI { return (left &~ (field << offset)) | ((right & field) << offset), true }
+		raw := (left >> offset) & field
+		if op == .IBFE { raw = u64(signed_lane(raw, u8(count))) & mask }
+		return raw, true
+	case .BCOUNT: return u64(bits.count_ones(left)), true
+	case .BREV: return bits.reverse_bits(left) >> (64-width), true
+	case .ICLZ: return u64(bits.leading_zeros(left)) - u64(64-width), true
+	case .ICTZ: return min(u64(bits.trailing_zeros(left)), u64(width)), true
+	case .IEQ: return u64(left == right), true
+	case .INE: return u64(left != right), true
+	case .BEQ: return u64((left != 0) == (right != 0)), true
+	case .BNE: return u64((left != 0) != (right != 0)), true
+	case .ILT: return u64(signed_left < signed_right), true
+	case .ILEQ: return u64(signed_left <= signed_right), true
+	case .IGT: return u64(signed_left > signed_right), true
+	case .IGEQ: return u64(signed_left >= signed_right), true
+	case .ULT: return u64(left < right), true
+	case .ULEQ: return u64(left <= right), true
+	case .UGT: return u64(left > right), true
+	case .UGEQ: return u64(left >= right), true
+	case .LNOT: return u64(left == 0), true
+	case .LAND: return u64(left != 0 && right != 0), true
+	case .LOR: return u64(left != 0 || right != 0), true
+	case .FEQ, .FNE, .FLT, .FLEQ, .FGT, .FGEQ:
+		order, ok := ir.float_compare(scalar, left, right)
+		if !ok { return 0, false }
+		#partial switch op {
+		case .FEQ: return u64(order == .Equal), true
+		case .FNE: return u64(order != .Equal), true
+		case .FLT: return u64(order == .Less), true
+		case .FLEQ: return u64(order == .Less || order == .Equal), true
+		case .FGT: return u64(order == .Greater), true
+		case .FGEQ: return u64(order == .Greater || order == .Equal), true
+		}
+	}
+	float_op: ir.Float_Op
+	#partial switch op {
+	case .FADD: float_op = .Add
+	case .FSUB: float_op = .Sub
+	case .FMUL: float_op = .Mul
+	case .FDIV: float_op = .Div
+	case .FREM: float_op = .Rem
+	case .FMA: float_op = .Fma
+	case .FNEG: float_op = .Neg
+	case .FABS: float_op = .Abs
+	case .FSQRT: float_op = .Sqrt
+	case .FTRUNC: float_op = .Trunc
+	case .FFLOOR: float_op = .Floor
+	case .FCEIL: float_op = .Ceil
+	case .FROUND: float_op = .Round_Even
+	case: return 0, false
+	}
+	return ir.float_eval(float_op, scalar, left, right, third)
+}
+
+@(private)
+opt_splat_is :: proc(mod: ^ir.Module, operand: ir.Operand, raw: u64) -> bool {
+	data := opt_literal(mod, operand)
+	if len(data) == 0 { return false }
+	for lane in data {
+		if lane != raw { return false }
+	}
+	return true
+}
+
+@(private)
+opt_zero :: proc(mod: ^ir.Module, type: ir.Type_Id) -> ir.Operand {
+	_, count := opt_shape(mod, type)
+	lanes: [256]u64
+	if count == 0 || count > len(lanes) { return nil }
+	return opt_constant(mod, type, lanes[:count])
+}
+
+@(private)
+opt_algebra :: proc(mod: ^ir.Module, function: ^ir.Function, inst: ir.Inst, args: []ir.Operand) -> ir.Operand {
+	if inst.op == .INEG || inst.op == .FNEG || inst.op == .BNOT {
+		if value, ok := args[0].(ir.Value_Id); ok {
+			inner := ir.inst_get(function, ir.value_get(function, value).inst)
+			if inner != nil && inner.op == inst.op {
+				operands, _ := ir.inst_operands(function, inner^)
+				return operands[0]
+			}
+		}
+	}
+	if len(args) != 2 { return nil }
+	left, right := args[0], args[1]
+	flags := ir.math_flags_resolve(inst.math_policy, inst.math, function.math)
+	zero_left, zero_right := opt_splat_is(mod, left, 0), opt_splat_is(mod, right, 0)
+	#partial switch inst.op {
+	case .IADD, .BOR, .BXOR:
+		if zero_left { return right }
+		if zero_right { return left }
+	case .FADD:
+		if .No_NaN in flags && .No_Signed_Zero in flags {
+			if zero_left { return right }
+			if zero_right { return left }
+		}
+	case .ISUB:
+		if left == right { return opt_zero(mod, inst.type) }
+		if zero_right { return left }
+	case .FSUB:
+		if left == right && .No_NaN in flags && .No_Inf in flags { return opt_zero(mod, inst.type) }
+	case .IMUL, .BAND:
+		if zero_left || zero_right { return opt_zero(mod, inst.type) }
+		if inst.op == .IMUL {
+			if opt_splat_is(mod, left, 1) { return right }
+			if opt_splat_is(mod, right, 1) { return left }
+		}
+	case .FMUL:
+		if .No_NaN in flags {
+			if (zero_left || zero_right) && .No_Signed_Zero in flags { return opt_zero(mod, inst.type) }
+			scalar, _ := opt_shape(mod, inst.type)
+			one: u64
+			#partial switch scalar {
+			case .F16: one = 0x3c00
+			case .F32: one = 0x3f800000
+			case .F64: one = 0x3ff0000000000000
+			case: return nil
+			}
+			if opt_splat_is(mod, left, one) { return right }
+			if opt_splat_is(mod, right, one) { return left }
+		}
+	case .ISHL, .ISHR, .USHR:
+		if zero_right { return left }
+	}
+	return nil
+}
+
+@(private)
+opt_cse :: proc(function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator) {
+	Key :: struct {op: ir.Op, type, secondary: ir.Type_Id, math: ir.Math_Flags, count: int, prefix: [4]ir.Operand}
+	Candidate :: struct {id: ir.Inst_Id, block: ir.Block_Id, next: int}
+	seen := make(map[Key]int, scratch)
+	nodes := make([dynamic]Candidate, scratch)
+	append(&nodes, Candidate{})
+	replacements := make([]ir.Operand, len(function.values)+1, scratch)
+	for block in cfg.order {
+		for id in ir.block_get(function, block).instructions {
+			inst := ir.inst_get(function, id)
+			if inst == nil || inst.result == 0 || !instruction_pure(inst^) { continue }
+			#partial switch inst.op {
+			case .UNDEF, .ALLOCA, .LOAD, .IMGLOAD, .SAMPLELOD, .GATHER, .SPARSESAMPLELOD, .SPARSEGATHER,
+			     .SAMPLECMPLOD, .GATHERCMP, .SPARSESAMPLECMPLOD, .SPARSEGATHERCMP:
+				continue
+			}
+			args, _ := ir.inst_operands(function, inst^)
+			for &arg in args { arg = opt_resolve(replacements, arg) }
+			math := ir.math_flags_resolve(inst.math_policy, inst.math, function.math)
+			key := Key{op = inst.op, type = inst.type, secondary = inst.secondary_type, math = math, count = len(args)}
+			copy(key.prefix[:], args)
+			head := seen[key]
+			for cursor := head; cursor != 0; cursor = nodes[cursor].next {
+				candidate := nodes[cursor]
+				if !opt_dominates(cfg, candidate.block, block) { continue }
+				first := ir.inst_get(function, candidate.id)
+				previous, _ := ir.inst_operands(function, first^)
+				if !slice.equal(previous, args) { continue }
+				replacements[inst.result] = first.result
+				if inst.secondary_result != 0 { replacements[inst.secondary_result] = first.secondary_result }
+				ir.inst_erase(function, id)
+				break
+			}
+			if !inst.tombstone {
+				seen[key] = len(nodes)
+				append(&nodes, Candidate{id, block, head})
+			}
+		}
+	}
+	opt_rewrite(function, replacements)
+}
+
+@(private)
+opt_mark_def :: proc(function: ^ir.Function, operand: ir.Operand, live: []bool, work: ^[dynamic]ir.Inst_Id) {
+	value, ok := operand.(ir.Value_Id)
+	if !ok { return }
+	id := ir.value_get(function, value).inst
+	if id != 0 && !live[id] {
+		live[id] = true
+		append(work, id)
+	}
+}
+
+@(private)
+opt_dce :: proc(function: ^ir.Function, scratch: mem.Allocator) {
+	live := make([]bool, len(function.instructions)+1, scratch)
+	work := make([dynamic]ir.Inst_Id, scratch)
+	for inst, index in function.instructions {
+		if inst.tombstone || instruction_pure(inst) { continue }
+		id := ir.Inst_Id(index+1)
+		live[id] = true
+		append(&work, id)
+	}
+	for block in function.blocks {
+		for edge in block.edges {
+			for arg in edge.arguments { opt_mark_def(function, arg, live, &work) }
+		}
+	}
+	for at := 0; at < len(work); at += 1 {
+		args, _ := ir.inst_operands(function, ir.inst_get(function, work[at])^)
+		for arg in args { opt_mark_def(function, arg, live, &work) }
+	}
+	for keep, index in live[1:] {
+		if !keep { ir.inst_erase(function, ir.Inst_Id(index+1)) }
+	}
+}
+
+@(private)
+opt_global_dce :: proc(mod: ^ir.Module, entry: ir.Func_Id) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+	functions := make([]ir.Func_Id, len(mod.functions)+1, scratch)
+	globals := make([]ir.Global_Id, len(mod.globals)+1, scratch)
+	work := make([dynamic]ir.Func_Id, scratch)
+	append(&work, entry)
+	functions[entry] = 1
+	for at := 0; at < len(work); at += 1 {
+		function := ir.function_get(mod, work[at])
+		for inst in function.instructions {
+			if inst.tombstone { continue }
+			if template, ok := inst.template.?; ok && functions[template.callee] == 0 {
+				functions[template.callee] = 1
+				append(&work, template.callee)
+			}
+			args, _ := ir.inst_operands(function, inst)
+			for arg in args { opt_mark_global(arg, functions, globals, &work) }
+		}
+		for block in function.blocks {
+			for edge in block.edges {
+				for arg in edge.arguments { opt_mark_global(arg, functions, globals, &work) }
+			}
+		}
+	}
+	specs := make(map[ir.Spec_Const_Id]bool, scratch)
+	for constant in mod.constants.items {
+		if id, ok := constant.value.(ir.Spec_Const_Id); ok { specs[id] = true }
+	}
+	for point in mod.entry_points {
+		if functions[point.function] == 0 { continue }
+		for dimension in point.workgroup_size {
+			if id, ok := dimension.(ir.Spec_Const_Id); ok { specs[id] = true }
+		}
+	}
+	count := 0
+	for function, index in mod.functions {
+		if functions[index+1] == 0 { continue }
+		mod.functions[count] = function
+		count += 1
+		functions[index+1] = ir.Func_Id(count)
+	}
+	resize(&mod.functions, count)
+	count = 0
+	for global, index in mod.globals {
+		binding, _ := global.binding.(ir.Spec_Const_Binding)
+		if globals[index+1] == 0 && !specs[binding.id] { continue }
+		mod.globals[count] = global
+		count += 1
+		globals[index+1] = ir.Global_Id(count)
+	}
+	resize(&mod.globals, count)
+
+	for function in mod.functions {
+		for &inst in function.instructions {
+			if inst.tombstone { continue }
+			if template, ok := inst.template.?; ok {
+				inst.template = ir.Template_Call{functions[template.callee], template.arguments}
+			}
+			args, _ := ir.inst_operands(function, inst)
+			for &arg in args { opt_remap_global(&arg, functions, globals) }
+		}
+		for &block in function.blocks {
+			for &edge in block.edges {
+				for &arg in edge.arguments { opt_remap_global(&arg, functions, globals) }
+			}
+		}
+	}
+	count = 0
+	for point in mod.entry_points {
+		if functions[point.function] == 0 { continue }
+		next := point
+		next.function = functions[point.function]
+		mod.entry_points[count] = next
+		count += 1
+	}
+	resize(&mod.entry_points, count)
+	count = 0
+	for export in mod.exports {
+		next := export
+		#partial switch id in export.target {
+		case ir.Func_Id:
+			if functions[id] == 0 { continue }
+			next.target = functions[id]
+		case ir.Global_Id:
+			if globals[id] == 0 { continue }
+			next.target = globals[id]
+		}
+		mod.exports[count] = next
+		count += 1
+	}
+	resize(&mod.exports, count)
+}
+
+@(private)
+opt_mark_global :: proc(arg: ir.Operand, functions: []ir.Func_Id, globals: []ir.Global_Id, work: ^[dynamic]ir.Func_Id) {
+	#partial switch id in arg {
+	case ir.Func_Id:
+		if functions[id] == 0 {
+			functions[id] = 1
+			append(work, id)
+		}
+	case ir.Global_Id:
+		globals[id] = 1
+	}
+}
+
+@(private)
+opt_remap_global :: proc(arg: ^ir.Operand, functions: []ir.Func_Id, globals: []ir.Global_Id) {
+	#partial switch id in arg^ {
+	case ir.Func_Id: arg^ = functions[id]
+	case ir.Global_Id: arg^ = globals[id]
+	}
+}

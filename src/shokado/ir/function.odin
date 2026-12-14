@@ -30,6 +30,7 @@ Region_Kind :: enum u8 {None, Selection, Loop, Const_If, Const_For}
 Region :: struct {
 	kind: Region_Kind,
 	merge, continue_block: Block_Id,
+	scope: Uniformity,
 }
 Edge :: struct {target: Block_Id, arguments: []Operand}
 

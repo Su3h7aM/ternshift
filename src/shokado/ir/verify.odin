@@ -446,6 +446,7 @@ common_dominator :: proc(cfg: Verify_CFG, left, right: Block_Id) -> Block_Id {
 @(private)
 dominates :: proc(cfg: Verify_CFG, dominator, block: Block_Id) -> bool {
 	if !valid_id(dominator, len(cfg.idom)-1) || !valid_id(block, len(cfg.idom)-1) { return false }
+	if cfg.index[dominator] == 0 || cfg.index[block] == 0 { return dominator == block }
 	block := block
 	for cfg.index[block] > cfg.index[dominator] { block = cfg.idom[block] }
 	return block == dominator
@@ -461,6 +462,7 @@ verify_regions :: proc(state: ^Verify_State, cfg: Verify_CFG) {
 		id := Block_Id(index + 1)
 		term := inst_get(function, block.terminator)
 		region := block.region
+		if region.scope > max(Uniformity) { verify_error(state, block.span, "invalid region uniformity scope") }
 		kind: Region_Kind
 		edges := 0
 		#partial switch term.op {
@@ -569,23 +571,24 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 	function := cfg.function
 	values := make([]Uniformity, len(function.values) + 1, state.scratch)
 	control := make([]Uniformity, len(cfg.idom), state.scratch)
+	entry_control := make([]Uniformity, len(cfg.idom), state.scratch)
 	reconverges := make([]Block_Id, len(cfg.idom), state.scratch)
 	postdominates := make([]bool, len(cfg.idom), state.scratch)
 	for id in cfg.order {
 		block := block_get(function, id)
-		if (block.region.kind != .Selection && block.region.kind != .Const_If) ||
-		   !valid_id(block.region.merge, len(cfg.idom)-1) { continue }
-		for &mark in postdominates { mark = false }
+		if block.region.kind == .None || !valid_id(block.region.merge, len(cfg.idom)-1) ||
+		   !dominates(cfg, id, block.region.merge) || cfg.index[block.region.merge] == 0 { continue }
+		for &mark, index in postdominates { mark = dominates(cfg, id, Block_Id(index)) }
 		postdominates[block.region.merge] = true
 		for changed := true; changed; {
 			changed = false
 			for index := len(cfg.order)-1; index >= cfg.index[id]-1; index -= 1 {
 				block_id := cfg.order[index]
-				if postdominates[block_id] || !dominates(cfg, id, block_id) { continue }
+				if !postdominates[block_id] || block_id == block.region.merge { continue }
 				successors := block_get(function, block_id).edges
 				all_reach := len(successors) != 0
 				for edge in successors { all_reach = all_reach && postdominates[edge.target] }
-				if all_reach { postdominates[block_id], changed = true, true }
+				if !all_reach { postdominates[block_id], changed = false, true }
 			}
 		}
 		if postdominates[id] { reconverges[block.region.merge] = id }
@@ -599,7 +602,7 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 				inst := inst_get(function, inst_id)
 				if inst == nil || inst.result == 0 { continue }
 				operands, _ := inst_operands(function, inst^)
-				uniformity := instruction_uniformity(inst.op, operands, values)
+				uniformity := instruction_uniformity(state.module, function, inst.op, operands, values)
 				changed = raise_uniformity(&values[inst.result], uniformity) || changed
 				if inst.secondary_result != 0 { changed = raise_uniformity(&values[inst.secondary_result], uniformity) || changed }
 			}
@@ -607,16 +610,27 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 			outgoing := control[id]
 			if term.op == .IF || term.op == .IF_CONST || term.op == .LOOP_CONST {
 				operands, _ := inst_operands(function, term^)
-				for arg in operands { outgoing = max(outgoing, operand_uniformity(arg, values)) }
+				condition: Uniformity
+				for arg in operands { condition = max(condition, operand_uniformity(arg, values)) }
+				scope := block.region.scope
+				if scope == .Workgroup || scope == .Subgroup { condition = min(condition, scope) }
+				outgoing = max(outgoing, condition)
 			}
 			for edge in block.edges {
 				target := block_get(function, edge.target)
 				flow := outgoing
-				if header := reconverges[edge.target]; header != 0 { flow = control[header] }
+				if header := reconverges[edge.target]; header != 0 { flow = entry_control[header] }
 				changed = raise_uniformity(&control[edge.target], flow) || changed
+				if !dominates(cfg, edge.target, id) {
+					changed = raise_uniformity(&entry_control[edge.target], flow) || changed
+				}
 				for arg, index in edge.arguments[:min(len(target.params), len(edge.arguments))] {
 					param := target.params[index]
-					changed = raise_uniformity(&values[param.value], max(outgoing, operand_uniformity(arg, values))) || changed
+					uniformity := operand_uniformity(arg, values)
+					if term.op != .LOOP_CONST || edge.target != block.edges[0].target || index != 0 {
+						uniformity = max(outgoing, uniformity)
+					}
+					changed = raise_uniformity(&values[param.value], uniformity) || changed
 				}
 			}
 		}
@@ -641,7 +655,7 @@ operand_uniformity :: proc(operand: Operand, values: []Uniformity) -> Uniformity
 }
 
 @(private)
-instruction_uniformity :: proc(op: Op, operands: []Operand, values: []Uniformity) -> Uniformity {
+instruction_uniformity :: proc(module: ^Module, function: ^Function, op: Op, operands: []Operand, values: []Uniformity) -> Uniformity {
 	#partial switch op {
 	case .INPUT:
 		if len(operands) != 0 {
@@ -651,7 +665,15 @@ instruction_uniformity :: proc(op: Op, operands: []Operand, values: []Uniformity
 	case .SIMDALL, .SIMDANY, .SIMDIALLEQUAL, .SIMDFALLEQUAL, .SIMDBALLEQUAL, .SIMDBALLOT, .SIMDBROADCASTFIRST:
 		return .Subgroup
 	case .GLOBAL: return .Workgroup
-	case .UNDEF, .ALLOCA, .LOAD, .IMGLOAD, .CALL, .CALL_CONST, .SIMDELECT, .ISHELPERLANE:
+	case .LOAD:
+		if len(operands) > 0 {
+			if ref, ok := type_get(&module.types, operand_type(module, function, operands[0])).(Ref); ok &&
+			   (ref.space == .Immediate || ref.space == .Constant) {
+				return max(.Workgroup, operand_uniformity(operands[0], values))
+			}
+		}
+		return .Thread
+	case .UNDEF, .ALLOCA, .IMGLOAD, .CALL, .CALL_CONST, .SIMDELECT, .ISHELPERLANE:
 		return .Thread
 	}
 	if .Convergent in op_info(op).effects || .Impure in op_info(op).effects { return .Thread }
@@ -665,6 +687,20 @@ operand_type :: proc(module: ^Module, function: ^Function, operand: Operand) -> 
 	#partial switch id in operand {
 	case Value_Id: return value_get(function, id).type
 	case Const_Id: return const_get(&module.constants, id).type
+	case Type_Id: return generic_value_type(&module.types, function, id)
+	}
+	return 0
+}
+
+@(private)
+generic_value_type :: proc(types: ^Type_Table, function: ^Function, id: Type_Id) -> Type_Id {
+	param, ok := type_get(types, id).(Generic_Param)
+	if !ok { return 0 }
+	type, is_value := param.constraint.(Type_Id)
+	if !is_value { return 0 }
+	signature, _ := type_get(types, function.signature).(Signature)
+	for formal in signature.generics {
+		if formal == id { return type }
 	}
 	return 0
 }
@@ -856,6 +892,8 @@ verify_call :: proc(state: ^Verify_State, function: ^Function, check: ^Function_
 				valid = const_get(&module.constants, constant).type == constraint
 			} else if expr, expr_ok := bindings[index].(Expr_Id); expr_ok {
 				_, valid = feature_expr_get(&module.constants, expr)
+			} else if generic, forwarded := bindings[index].(Type_Id); forwarded && !specialized {
+				valid = generic_value_type(types, function, generic) == constraint
 			}
 		}
 		if !valid { verify_error(state, inst.span, "generic argument does not satisfy its parameter constraint") }
@@ -873,13 +911,14 @@ verify_call :: proc(state: ^Verify_State, function: ^Function, check: ^Function_
 	}
 	_, is_void := type_get(types, signature.result).(Void)
 	if inst.secondary_result != 0 || (is_void && inst.result != 0) ||
-	   (!is_void && !matches_template_type(module, signature.result, inst.type, signature.generics, bindings)) {
+	   (!is_void && !matches_template_type(module, signature.result, inst.type, signature.generics, bindings, !specialized)) {
 		verify_error(state, inst.span, "call result type does not match the callee")
 	}
 }
 
 @(private)
-matches_template_type :: proc(module: ^Module, pattern, actual: Type_Id, params: []Type_Id, arguments: []Generic_Arg) -> bool {
+matches_template_type :: proc(module: ^Module, pattern, actual: Type_Id, params: []Type_Id, arguments: []Generic_Arg,
+                              allow_dependent_count: bool = false) -> bool {
 	if actual == 0 { return false }
 	if pattern == actual { return true }
 	types := &module.types
@@ -926,7 +965,7 @@ matches_template_type :: proc(module: ^Module, pattern, actual: Type_Id, params:
 		return true
 	case Array:
 		array, ok := actual_type.(Array)
-		if !ok || !matches_template_type(module, expected.element, array.element, params, arguments) { return false }
+		if !ok || !matches_template_type(module, expected.element, array.element, params, arguments, allow_dependent_count) { return false }
 		if array.count == expected.count { return true }
 		if count_param, generic := expected.count.(Type_Id); generic {
 			for param, index in params {
@@ -936,6 +975,22 @@ matches_template_type :: proc(module: ^Module, pattern, actual: Type_Id, params:
 					return literal_ok && len(literal.lanes) == 1 && array.count == Array_Count(literal.lanes[0])
 				}
 				if expr, symbolic := arguments[index].(Expr_Id); symbolic { return array.count == Array_Count(expr) }
+				if generic, forwarded := arguments[index].(Type_Id); forwarded { return array.count == Array_Count(generic) }
+				return false
+			}
+			if allow_dependent_count {
+				formal, is_formal := type_get(types, count_param).(Generic_Param)
+				constraint, is_value := formal.constraint.(Type_Id)
+				if !is_formal || !is_value || !is_scalar_type(types, constraint) || !matches_kinds(types, constraint, .INT) { return false }
+				#partial switch count in array.count {
+				case u64: return true
+				case Type_Id:
+					param, is_param := type_get(types, count).(Generic_Param)
+					return is_param && param.constraint == formal.constraint
+				case Expr_Id:
+					_, is_expr := feature_expr_get(&module.constants, count)
+					return is_expr
+				}
 			}
 		}
 	}
@@ -1092,7 +1147,7 @@ type_rules := #partial [Op_Typing][6]Type_Rule{
 verify_typing :: proc(module: ^Module, function: ^Function, inst: Inst, operands: []Operand, info: Op_Info) -> bool {
 	types := &module.types
 	operand_types: [255]Type_Id
-	if !verify_operand_encoding(info.encoding, operands) { return false }
+	if !verify_operand_encoding(module, function, info.encoding, operands) { return false }
 	for arg, index in operands { operand_types[index] = operand_type(module, function, arg) }
 	first := 0
 	named: Type_Id
@@ -1263,14 +1318,15 @@ check_type_rule :: proc(types: ^Type_Table, rule: Type_Rule, kinds: Op_Kinds, co
 }
 
 @(private)
-verify_operand_encoding :: proc(encoding: Op_Encoding, operands: []Operand) -> bool {
+verify_operand_encoding :: proc(module: ^Module, function: ^Function, encoding: Op_Encoding, operands: []Operand) -> bool {
 	for arg, index in operands {
 		_, value := arg.(Value_Id)
 		_, constant := arg.(Const_Id)
 		_, literal := arg.(Literal_Operand)
 		_, scope := arg.(Execution_Scope)
 		_, order := arg.(Memory_Order)
-		ok := value || constant
+		generic, has_type := arg.(Type_Id)
+		ok := value || constant || (has_type && generic_value_type(&module.types, function, generic) != 0)
 		#partial switch encoding {
 		case .TYPED:
 			if index == 0 { _, ok = arg.(Type_Id) }

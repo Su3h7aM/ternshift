@@ -88,23 +88,23 @@ builder_terminate :: proc(builder: ^Builder, op: Op, operands: []Operand = nil, 
 	return id
 }
 
-builder_if :: proc(builder: ^Builder, condition: Operand, on_true, on_false: Edge, merge: Block_Id) -> Inst_Id {
-	return builder_terminate(builder, .IF, {condition}, {on_true, on_false}, {.Selection, merge, 0})
+builder_if :: proc(builder: ^Builder, condition: Operand, on_true, on_false: Edge, merge: Block_Id, scope: Uniformity = .Thread) -> Inst_Id {
+	return builder_terminate(builder, .IF, {condition}, {on_true, on_false}, {.Selection, merge, 0, scope})
 }
 
-builder_loop :: proc(builder: ^Builder, body: Edge, merge, continue_block: Block_Id) -> Inst_Id {
-	return builder_terminate(builder, .LOOP, nil, {body}, {.Loop, merge, continue_block})
+builder_loop :: proc(builder: ^Builder, body: Edge, merge, continue_block: Block_Id, scope: Uniformity = .Thread) -> Inst_Id {
+	return builder_terminate(builder, .LOOP, nil, {body}, {.Loop, merge, continue_block, scope})
 }
 
 builder_const_if :: proc(builder: ^Builder, condition: Operand, on_true, on_false: Edge, merge: Block_Id) -> Inst_Id {
-	return builder_terminate(builder, .IF_CONST, {condition}, {on_true, on_false}, {.Const_If, merge, 0})
+	return builder_terminate(builder, .IF_CONST, {condition}, {on_true, on_false}, {.Const_If, merge, 0, .Const})
 }
 
 // Const_For uses a half-open range. The body has the induction value as its
 // first parameter, with the lower bound passed as the first edge argument.
 builder_const_for :: proc(builder: ^Builder, lower, upper, step: Operand, body: Edge, merge, continue_block: Block_Id,
                           merge_arguments: []Operand = nil) -> Inst_Id {
-	return builder_terminate(builder, .LOOP_CONST, {lower, upper, step}, {body, {merge, merge_arguments}}, {.Const_For, merge, continue_block})
+	return builder_terminate(builder, .LOOP_CONST, {lower, upper, step}, {body, {merge, merge_arguments}}, {.Const_For, merge, continue_block, .Const})
 }
 
 // Template calls encode the callee in the template record. Regular calls

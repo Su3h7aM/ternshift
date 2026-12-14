@@ -1,0 +1,1618 @@
+package spirv
+
+import "../ir"
+
+Emit_Context :: struct {
+	writer:   ^Writer,
+	module:   ^ir.Module,
+	function: ^ir.Function,
+	values:   map[ir.Value_Id]u32,
+	globals:  map[ir.Global_Id]u32,
+	blocks:   map[ir.Block_Id]u32,
+	spec_ids: map[ir.Spec_Const_Id]u32,
+	// Resources whose IR type is not a struct are declared as a one-field
+	// Block struct in SPIR-V; accesses from their global need a leading
+	// constant field index 0 that the IR does not carry.
+	wrapped_globals: map[ir.Global_Id]bool,
+	// Per-function live masks over params+contexts (see live_mask in
+	// control_flow.odin); prune_contexts enables dropping dead ones.
+	// An empty mask compares equal to nil, so callers must not use nil
+	// to test for failure or for pruning being enabled.
+	prune_contexts: bool,
+	live_contexts: map[^ir.Function][]bool,
+	computing:     map[^ir.Function]bool,
+	// Entry point local size, needed to materialize the WorkgroupSize
+	// builtin as a constant composite (it may not be an OpVariable).
+	local_size: ir.Local_Size,
+}
+
+// There is no ir.Op for OpArrayLength, OpAssumeTrueKHR or OpExpectKHR, so
+// those are emitted by the emit_array_length / emit_assume_true /
+// emit_expect helpers below instead of through emit_instruction.
+
+@(private)
+math_flags_of :: proc(ctx: ^Emit_Context, inst: ir.Inst) -> ir.Math_Flags {
+	inherited: ir.Math_Flags
+	if ctx.function != nil {inherited = ctx.function.math}
+	return ir.math_flags_resolve(inst.math_policy, inst.math, inherited)
+}
+
+@(private)
+scalar_of_type :: proc(table: ^ir.Type_Table, type: ir.Type_Id) -> (ir.Scalar, bool) {
+	#partial switch data in ir.type_get(table, type) {
+	case ir.Scalar:
+		return data, true
+	case ir.Enum:
+		return scalar_of_type(table, data.base)
+	case ir.Domain:
+		return scalar_of_type(table, data.underlying)
+	case ir.Vector:
+		return scalar_of_type(table, data.element)
+	case ir.Matrix:
+		return scalar_of_type(table, data.element)
+	}
+	return {}, false
+}
+
+@(private)
+scalar_with_class_bits :: proc(class: ir.Scalar_Class, bits: u8) -> (ir.Scalar, bool) {
+	switch class {
+	case .Bool:
+		switch bits {
+		case 8:
+			return .B8, true
+		case 16:
+			return .B16, true
+		case 32:
+			return .B32, true
+		}
+	case .Sint:
+		switch bits {
+		case 8:
+			return .I8, true
+		case 16:
+			return .I16, true
+		case 32:
+			return .I32, true
+		case 64:
+			return .I64, true
+		}
+	case .Uint:
+		switch bits {
+		case 8:
+			return .U8, true
+		case 16:
+			return .U16, true
+		case 32:
+			return .U32, true
+		case 64:
+			return .U64, true
+		}
+	case .Float:
+		switch bits {
+		case 16:
+			return .F16, true
+		case 32:
+			return .F32, true
+		case 64:
+			return .F64, true
+		}
+	}
+	return {}, false
+}
+
+@(private)
+operand_ir_type :: proc(ctx: ^Emit_Context, operand: ir.Operand) -> ir.Type_Id {
+	#partial switch value in operand {
+	case ir.Value_Id:
+		if ctx.function != nil {return ir.value_get(ctx.function, value).type}
+	case ir.Const_Id:
+		return ir.const_get(&ctx.module.constants, value).type
+	case ir.Type_Id:
+		return value
+	}
+	return 0
+}
+
+@(private)
+literal_word :: proc(ctx: ^Emit_Context, operand: ir.Operand) -> (u64, bool) {
+	#partial switch value in operand {
+	case ir.Literal_Operand:
+		return u64(value), true
+	case ir.Const_Id:
+		constant := ir.const_get(&ctx.module.constants, value)
+		if literal, ok := constant.value.(ir.Literal); ok && len(literal.lanes) == 1 {
+			return literal.lanes[0], true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+emit_literal :: proc(ctx: ^Emit_Context, type: ir.Type_Id, lanes: []u64, cursor: ^int) -> u32 {
+	table := &ctx.module.types
+	#partial switch data in ir.type_get(table, type) {
+	case ir.Scalar:
+		if cursor^ >= len(lanes) {return 0}
+		lane := lanes[cursor^]
+		cursor^ = cursor^ + 1
+		return emit_constant(ctx.writer, data, lane)
+	case ir.Enum:
+		return emit_literal(ctx, data.base, lanes, cursor)
+	case ir.Domain:
+		return emit_literal(ctx, data.underlying, lanes, cursor)
+	case ir.Vector:
+		result_type := emit_type(ctx.writer, table, type)
+		if result_type == 0 {return 0}
+		parts := make([]u32, int(data.lanes))
+		defer delete(parts)
+		for index in 0 ..< int(data.lanes) {
+			parts[index] = emit_literal(ctx, data.element, lanes, cursor)
+			if parts[index] == 0 {return 0}
+		}
+		return emit_composite(ctx.writer, result_type, ..parts)
+	case ir.Matrix:
+		result_type := emit_type(ctx.writer, table, type)
+		if result_type == 0 {return 0}
+		column_type := ir.type_intern(table, ir.Vector{data.element, data.rows})
+		parts := make([]u32, int(data.columns))
+		defer delete(parts)
+		for index in 0 ..< int(data.columns) {
+			parts[index] = emit_literal(ctx, column_type, lanes, cursor)
+			if parts[index] == 0 {return 0}
+		}
+		return emit_composite(ctx.writer, result_type, ..parts)
+	case ir.Array:
+		count, ok := data.count.(u64)
+		if !ok {return 0}
+		result_type := emit_type(ctx.writer, table, type)
+		if result_type == 0 {return 0}
+		parts := make([]u32, int(count))
+		defer delete(parts)
+		for index in 0 ..< int(count) {
+			parts[index] = emit_literal(ctx, data.element, lanes, cursor)
+			if parts[index] == 0 {return 0}
+		}
+		return emit_composite(ctx.writer, result_type, ..parts)
+	case ir.Struct:
+		result_type := emit_type(ctx.writer, table, type)
+		if result_type == 0 {return 0}
+		parts := make([dynamic]u32)
+		defer delete(parts)
+		for field in data.fields {
+			if field.context_kind != nil {continue}
+			part := emit_literal(ctx, field.type, lanes, cursor)
+			if part == 0 {return 0}
+			append(&parts, part)
+		}
+		return emit_composite(ctx.writer, result_type, ..parts[:])
+	}
+	return 0
+}
+
+@(private)
+emit_const_id :: proc(ctx: ^Emit_Context, id: ir.Const_Id) -> u32 {
+	constant := ir.const_get(&ctx.module.constants, id)
+	if constant.type == 0 {return 0}
+	table := &ctx.module.types
+	switch value in constant.value {
+	case ir.Literal:
+		cursor := 0
+		return emit_literal(ctx, constant.type, value.lanes, &cursor)
+	case ir.Spec_Const_Id:
+		// Reuse the OpSpecConstant emitted for iface.spec_constants (with
+		// its default_value) when present; emitting a fresh one here with
+		// a zero default would duplicate the SpecId decoration.
+		spec := ctx.spec_ids[value]
+		if spec == 0 {
+			scalar, ok := scalar_of_type(table, constant.type)
+			if !ok {return 0}
+			spec = emit_constant(ctx.writer, scalar, 0, u32(value))
+			if spec == 0 {return 0}
+			if ctx.spec_ids != nil {ctx.spec_ids[value] = spec}
+		}
+		#partial switch data in ir.type_get(table, constant.type) {
+		case ir.Vector:
+			result_type := emit_type(ctx.writer, table, constant.type)
+			if result_type == 0 {return 0}
+			parts := make([]u32, int(data.lanes))
+			defer delete(parts)
+			for index in 0 ..< int(data.lanes) {parts[index] = spec}
+			return emit_composite(ctx.writer, result_type, ..parts)
+		case ir.Scalar, ir.Enum, ir.Domain:
+			return spec
+		}
+	case ir.Expr_Id:
+	}
+	return 0
+}
+
+
+operand_id :: proc(ctx: ^Emit_Context, operand: ir.Operand) -> u32 {
+	#partial switch value in operand {
+	case ir.Value_Id:
+		return ctx.values[value]
+	case ir.Const_Id:
+		return emit_const_id(ctx, value)
+	case ir.Global_Id:
+		return ctx.globals[value]
+	case ir.Literal_Operand:
+		return emit_constant(ctx.writer, .U32, u64(value))
+	case ir.Type_Id:
+		return emit_type(ctx.writer, &ctx.module.types, value)
+	}
+	return 0
+}
+
+@(private)
+resolve_operands :: proc(ctx: ^Emit_Context, operands: []ir.Operand, ids: []u32) -> bool {
+	if len(ids) < len(operands) {return false}
+	for operand, index in operands {
+		ids[index] = operand_id(ctx, operand)
+		if ids[index] == 0 {return false}
+	}
+	return true
+}
+
+
+@(private)
+emit_op_words :: proc(section: ^Words, opcode: u32, words: []u32) {
+	assert(opcode <= 0xffff && len(words) < 0xffff)
+	append(section, u32(len(words) + 1) << 16 | opcode)
+	append(section, ..words)
+}
+
+@(private)
+emit_op_typed :: proc(section: ^Words, opcode: u32, prefix: []u32, operands: []u32) -> bool {
+	if len(prefix) + len(operands) > 32 {return false}
+	words: [34]u32
+	copy(words[:], prefix)
+	copy(words[len(prefix):], operands)
+	emit_op_words(section, opcode, words[:len(prefix) + len(operands)])
+	return true
+}
+
+@(private)
+emit_result_op :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	opcode: u32,
+	operands: []u32,
+	math := false,
+) -> bool {
+	if inst.result == 0 {return false}
+	result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	if result_type == 0 {return false}
+	id := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, opcode, []u32{result_type, id}, operands)
+	ctx.values[inst.result] = id
+	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst))}
+	return true
+}
+
+@(private)
+emit_temp_op :: proc(
+	ctx: ^Emit_Context,
+	result_type: ir.Type_Id,
+	opcode: u32,
+	operands: []u32,
+	math := false,
+	inst := ir.Inst{},
+) -> u32 {
+	type_id := emit_type(ctx.writer, &ctx.module.types, result_type)
+	if type_id == 0 {return 0}
+	id := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, opcode, []u32{type_id, id}, operands)
+	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst))}
+	return id
+}
+
+@(private)
+import_ext_inst :: proc(writer: ^Writer, name: string) -> u32 {
+	if id, ok := writer.declarations[name]; ok {return id}
+	id := alloc_id(writer)
+	emit_string(&writer.ext_inst_imports, 11, name, id)
+	writer.declarations[name] = id
+	return id
+}
+
+@(private)
+emit_ext_result :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	set: u32,
+	number: u32,
+	operands: []u32,
+	math := false,
+) -> bool {
+	if inst.result == 0 || set == 0 {return false}
+	result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	if result_type == 0 {return false}
+	id := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, 12, []u32{result_type, id, set, number}, operands)
+	ctx.values[inst.result] = id
+	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst))}
+	return true
+}
+
+@(private)
+spirv_scope :: proc(scope: ir.Execution_Scope) -> u32 {
+	switch scope {
+	case .Device:
+		return 1
+	case .Workgroup:
+		return 2
+	case .Subgroup:
+		return 3
+	case .Thread:
+		return 4
+	}
+	return 0
+}
+
+// spirv_semantics maps an IR ordering plus the memory scope it applies
+// to onto a SPIR-V memory semantics mask. The ordering bits are the
+// std.bento constants (ACQUIRE 0x2, RELEASE 0x4, ACQUIRE_RELEASE 0x8,
+// SEQUENTIALLY_CONSISTENT 0x10); the memory-class bit comes from the
+// scope: Device storage is SPIR-V UniformMemory (std::STORAGE_MEMORY,
+// 0x40), Workgroup is WorkgroupMemory (std::WORKGROUP_MEMORY, 0x100),
+// Subgroup is SubgroupMemory (0x80), and an image pointer adds
+// ImageMemory (std::IMAGE_MEMORY, 0x800). A barrier between
+// Workgroup scopes with Acquire_Release therefore emits 0x108.
+@(private)
+spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false) -> u32 {
+	semantics: u32
+	switch order {
+	case .Relaxed:
+	case .Acquire:
+		semantics |= 0x2
+	case .Release:
+		semantics |= 0x4
+	case .Acquire_Release:
+		semantics |= 0x8
+	case .Sequential:
+		semantics |= 0x10
+	}
+	switch memory_scope {
+	case .Device:
+		semantics |= 0x40 // UniformMemory
+	case .Workgroup:
+		semantics |= 0x100 // WorkgroupMemory
+	case .Subgroup:
+		semantics |= 0x80 // SubgroupMemory
+	case .Thread:
+	}
+	if image_memory {semantics |= 0x800} // ImageMemory
+	return semantics
+}
+
+@(private)
+scope_constant :: proc(ctx: ^Emit_Context, scope: ir.Execution_Scope) -> u32 {
+	if scope == .Thread {return 0}
+	return emit_constant(ctx.writer, .U32, u64(spirv_scope(scope)))
+}
+
+@(private)
+semantics_constant :: proc(ctx: ^Emit_Context, order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false) -> u32 {
+	return emit_constant(ctx.writer, .U32, u64(spirv_semantics(order, memory_scope, image_memory)))
+}
+
+@(private)
+emit_barrier :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if inst.op == .BARRIER {
+		if len(operands) != 3 {return false}
+		execution, exec_ok := operands[0].(ir.Execution_Scope)
+		memory, mem_ok := operands[1].(ir.Execution_Scope)
+		order, order_ok := operands[2].(ir.Memory_Order)
+		if !exec_ok || !mem_ok || !order_ok {return false}
+		exec_id := scope_constant(ctx, execution)
+		mem_id := scope_constant(ctx, memory)
+		if exec_id == 0 || mem_id == 0 {return false}
+		emit_op(&ctx.writer.functions, 224, exec_id, mem_id, semantics_constant(ctx, order, memory))
+		return true
+	}
+	if len(operands) != 2 {return false}
+	memory, mem_ok := operands[0].(ir.Execution_Scope)
+	order, order_ok := operands[1].(ir.Memory_Order)
+	if !mem_ok || !order_ok || order == .Relaxed {return false}
+	mem_id := scope_constant(ctx, memory)
+	if mem_id == 0 {return false}
+	emit_op(&ctx.writer.functions, 225, mem_id, semantics_constant(ctx, order, memory))
+	return true
+}
+
+@(private)
+emit_atomic :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	opcode: u32
+	#partial switch inst.op {
+	case .ATOMICLOAD:
+		opcode = 227
+	case .ATOMICSTORE:
+		opcode = 228
+	case .ATOMICXCHG:
+		opcode = 229
+	case .ATOMICCMPXCHG:
+		opcode = 230
+	case .ATOMICIADD:
+		opcode = 234
+	case .ATOMICISUB:
+		opcode = 235
+	case .ATOMICIMIN:
+		opcode = 236
+	case .ATOMICUMIN:
+		opcode = 237
+	case .ATOMICIMAX:
+		opcode = 238
+	case .ATOMICUMAX:
+		opcode = 239
+	case .ATOMICBAND:
+		opcode = 240
+	case .ATOMICBOR:
+		opcode = 241
+	case .ATOMICBXOR:
+		opcode = 242
+	case .ATOMICFADD:
+		if !ctx.writer.target.options.atomic_float {return false}
+		require_extension(ctx.writer, "SPV_EXT_shader_atomic_float_add")
+		require_capability(ctx.writer, 6033)
+		opcode = 6035
+	case .ATOMICFMIN:
+		if !ctx.writer.target.options.atomic_float {return false}
+		require_extension(ctx.writer, "SPV_EXT_shader_atomic_float_min_max")
+		require_capability(ctx.writer, 5612)
+		opcode = 5614
+	case .ATOMICFMAX:
+		if !ctx.writer.target.options.atomic_float {return false}
+		require_extension(ctx.writer, "SPV_EXT_shader_atomic_float_min_max")
+		require_capability(ctx.writer, 5612)
+		opcode = 5615
+	case:
+		return false
+	}
+	is_cmp := inst.op == .ATOMICCMPXCHG
+	is_load := inst.op == .ATOMICLOAD
+	expected := 3 if is_load else 5 if is_cmp else 4
+	if len(operands) != expected {return false}
+	scope, scope_ok := operands[len(operands) - 2].(ir.Execution_Scope)
+	order, order_ok := operands[len(operands) - 1].(ir.Memory_Order)
+	if !scope_ok || !order_ok {return false}
+	pointer_type := operand_ir_type(ctx, operands[0])
+	image_memory := false
+	scalar_type := operand_ir_type(ctx, operands[0])
+	if ref, ok := ir.type_get(&ctx.module.types, pointer_type).(ir.Ref); ok {
+		scalar_type = ref.target
+		image_memory = ref.space == .Image
+	}
+	if inst.type != 0 && pointer_type == 0 {scalar_type = inst.type}
+	{
+		if scalar, scalar_ok := scalar_of_type(&ctx.module.types, scalar_type); scalar_ok {
+			info := ir.scalar_info(scalar)
+			if info.bits == 64 {
+				if info.class == .Float {return false}
+				require_capability(ctx.writer, 12)
+			}
+			if info.bits < 32 {return false}
+		}
+	}
+	scope_id := scope_constant(ctx, scope)
+	sem_id := semantics_constant(ctx, order, scope, image_memory)
+	pointer_id := operand_id(ctx, operands[0])
+	if scope_id == 0 || pointer_id == 0 {return false}
+	words: [8]u32
+	count := 0
+	words[count] = pointer_id
+	count += 1
+	words[count] = scope_id
+	count += 1
+	words[count] = sem_id
+	count += 1
+	if is_cmp {
+		unequal: u32 =
+			2 if order == .Acquire || order == .Acquire_Release else 18 if order == .Sequential else 0
+		words[count] =
+			semantics_constant(ctx, .Acquire, scope, image_memory) if unequal == 2 else semantics_constant(ctx, .Sequential, scope, image_memory) if unequal == 18 else semantics_constant(ctx, .Relaxed, scope, image_memory)
+		count += 1
+		value_id := operand_id(ctx, operands[2])
+		expected_id := operand_id(ctx, operands[1])
+		if value_id == 0 || expected_id == 0 {return false}
+		words[count] = value_id
+		count += 1
+		words[count] = expected_id
+		count += 1
+	} else if !is_load {
+		value_id := operand_id(ctx, operands[1])
+		if value_id == 0 {return false}
+		words[count] = value_id
+		count += 1
+	}
+	if opcode == 228 {
+		emit_op_words(&ctx.writer.functions, opcode, words[:count])
+		return true
+	}
+	return emit_result_op(ctx, inst, opcode, words[:count])
+}
+
+@(private)
+emit_subgroup :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	opcode: u32
+	is_scan := false
+	is_float := false
+	#partial switch inst.op {
+	case .SIMDELECT:
+		opcode = 333
+		require_capability(ctx.writer, 61)
+	case .SIMDALL:
+		opcode, is_float = 334, false
+	case .SIMDANY:
+		opcode = 335
+	case .SIMDIALLEQUAL, .SIMDFALLEQUAL, .SIMDBALLEQUAL:
+		opcode = 336
+	case .SIMDBROADCAST:
+		opcode = 337
+	case .SIMDBROADCASTFIRST:
+		opcode = 338
+	case .SIMDBALLOT:
+		opcode = 339
+	case .SIMDINVERSEBALLOT:
+		opcode = 340
+	case .SIMDBALLOTBIT:
+		opcode = 341
+	case .SIMDBALLOTCOUNT:
+		opcode = 342
+	case .SIMDBALLOTLSB:
+		opcode = 343
+	case .SIMDBALLOTMSB:
+		opcode = 344
+	case .SIMDSHUFFLE:
+		opcode = 345
+	case .SIMDSHUFFLEXOR:
+		opcode = 346
+	case .SIMDSHUFFLEUP:
+		opcode = 347
+	case .SIMDSHUFFLEDOWN:
+		opcode = 348
+	case .SIMDIADD:
+		opcode, is_scan = 349, true
+	case .SIMDFADD:
+		opcode, is_scan, is_float = 350, true, true
+	case .SIMDIMUL:
+		opcode, is_scan = 351, true
+	case .SIMDFMUL:
+		opcode, is_scan, is_float = 352, true, true
+	case .SIMDIMIN:
+		opcode, is_scan = 353, true
+	case .SIMDUMIN:
+		opcode, is_scan = 354, true
+	case .SIMDFMIN:
+		opcode, is_scan, is_float = 355, true, true
+	case .SIMDIMAX:
+		opcode, is_scan = 356, true
+	case .SIMDUMAX:
+		opcode, is_scan = 357, true
+	case .SIMDFMAX:
+		opcode, is_scan, is_float = 358, true, true
+	case .SIMDBAND:
+		opcode, is_scan = 359, true
+	case .SIMDBOR:
+		opcode, is_scan = 360, true
+	case .SIMDBXOR:
+		opcode, is_scan = 361, true
+	case .SIMDLAND:
+		opcode, is_scan = 362, true
+	case .SIMDLOR:
+		opcode, is_scan = 363, true
+	case .SIMDBNE:
+		opcode, is_scan = 364, true
+	case .QUADBROADCAST:
+		opcode = 365
+	case .QUADSWAP:
+		opcode = 366
+	case .SIMDROTATE:
+		if !ctx.writer.target.options.subgroup_rotate {return false}
+		require_extension(ctx.writer, "SPV_KHR_subgroup_rotate")
+		require_capability(ctx.writer, 6026)
+		opcode = 4431
+	case:
+		return false
+	}
+	require_capability(ctx.writer, 61)
+	#partial switch inst.op {
+	case .SIMDALL, .SIMDANY, .SIMDIALLEQUAL, .SIMDFALLEQUAL, .SIMDBALLEQUAL:
+		require_capability(ctx.writer, 62)
+	case .SIMDBALLOT,
+	     .SIMDINVERSEBALLOT,
+	     .SIMDBALLOTBIT,
+	     .SIMDBALLOTCOUNT,
+	     .SIMDBALLOTLSB,
+	     .SIMDBALLOTMSB,
+	     .SIMDBROADCAST,
+	     .SIMDBROADCASTFIRST:
+		require_capability(ctx.writer, 64)
+	case .SIMDSHUFFLE, .SIMDSHUFFLEXOR:
+		require_capability(ctx.writer, 65)
+	case .SIMDSHUFFLEUP, .SIMDSHUFFLEDOWN:
+		require_capability(ctx.writer, 66)
+	case .QUADBROADCAST, .QUADSWAP:
+		require_capability(ctx.writer, 68)
+	}
+	if is_scan {require_capability(ctx.writer, 63)}
+	if is_scan && len(operands) == 3 {require_capability(ctx.writer, 67)}
+	first := 0
+	#partial switch inst.op {
+	case .SIMDIALLEQUAL, .SIMDFALLEQUAL, .SIMDBALLEQUAL:
+		first = 1
+		if len(operands) != 2 {return false}
+	}
+	scope_id := emit_constant(ctx.writer, .U32, 3)
+	if scope_id == 0 {return false}
+	words: [16]u32
+	count := 0
+	words[count] = scope_id
+	count += 1
+	if is_scan || inst.op == .SIMDBALLOTCOUNT {
+		if len(operands) < first + 2 {return false}
+		operation, ok := literal_word(ctx, operands[first + 1])
+		if !ok {return false}
+		if is_scan && len(operands) == first + 3 {operation = 3}
+		words[count] = u32(operation)
+		count += 1
+	}
+	if inst.op == .SIMDELECT {
+		if len(operands) != 0 {return false}
+		return emit_result_op(ctx, inst, opcode, words[:count])
+	}
+	value_id := operand_id(ctx, operands[first])
+	if value_id == 0 {return false}
+	words[count] = value_id
+	count += 1
+	if is_scan {
+		if len(operands) == first + 3 {
+			cluster, ok := literal_word(ctx, operands[first + 2])
+			if !ok {return false}
+			cluster_id := emit_constant(ctx.writer, .U32, cluster)
+			if cluster_id == 0 {return false}
+			words[count] = cluster_id
+			count += 1
+		}
+		return emit_result_op(ctx, inst, opcode, words[:count], is_float)
+	}
+	if inst.op == .SIMDBALLOTCOUNT {
+		return emit_result_op(ctx, inst, opcode, words[:count])
+	}
+	if len(operands) > first + 1 {
+		extra_id := operand_id(ctx, operands[first + 1])
+		if extra_id == 0 {return false}
+		words[count] = extra_id
+		count += 1
+	}
+	return emit_result_op(ctx, inst, opcode, words[:count], is_float)
+}
+
+@(private)
+convert_opcode :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	opcode_out: ^u32,
+	value_out: ^u32,
+	already: ^bool,
+) -> bool {
+	if len(operands) != 2 {return false}
+	named, named_ok := operands[0].(ir.Type_Id)
+	if !named_ok {return false}
+	value := operand_id(ctx, operands[1])
+	if value == 0 {return false}
+	value_out^ = value
+	table := &ctx.module.types
+	src_scalar, src_ok := scalar_of_type(table, named)
+	dst_scalar, dst_ok := scalar_of_type(table, inst.type)
+	if !src_ok || !dst_ok {return false}
+	src := ir.scalar_info(src_scalar)
+	dst := ir.scalar_info(dst_scalar)
+	if src.class == .Bool || dst.class == .Bool {
+		already^ = src.class == .Bool && dst.class == .Bool
+		return already^
+	}
+	if src.class != .Float && dst.class == .Float {
+		opcode_out^ = 111 if src.class == .Sint else 112
+	} else if src.class == .Float && dst.class != .Float {
+		opcode_out^ = 110 if dst.class == .Sint else 109
+	} else if src.class == .Float && dst.class == .Float {
+		if src.bits == dst.bits {
+			already^ = true
+			return true
+		}
+		opcode_out^ = 115
+	} else if src.class != dst.class && src.bits == dst.bits {
+		opcode_out^ = 124
+	} else if src.bits != dst.bits {
+		opcode_out^ = 114 if src.class == .Sint else 113
+	} else {
+		already^ = true
+		return true
+	}
+	return true
+}
+
+@(private)
+emit_convert_or_bitcast :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+) -> bool {
+	if inst.op == .BITCAST {
+		if len(operands) != 2 {return false}
+		if _, ok := operands[0].(ir.Type_Id); !ok {return false}
+		value := operand_id(ctx, operands[1])
+		if value == 0 {return false}
+		ids := [1]u32{value}
+		return emit_result_op(ctx, inst, 124, ids[:])
+	}
+	opcode: u32
+	value: u32
+	already := false
+	if !convert_opcode(ctx, inst, operands, &opcode, &value, &already) {return false}
+	if already {
+		ctx.values[inst.result] = value
+		return true
+	}
+	is_bitcast_after_resize := (opcode == 113 || opcode == 114)
+	named := operands[0].(ir.Type_Id)
+	table := &ctx.module.types
+	src_scalar, src_ok := scalar_of_type(table, named)
+	dst_scalar, dst_ok := scalar_of_type(table, inst.type)
+	if !src_ok || !dst_ok {return false}
+	src := ir.scalar_info(src_scalar)
+	dst := ir.scalar_info(dst_scalar)
+	resized_value := value
+	if is_bitcast_after_resize && src.class != dst.class {
+		mid_scalar, mid_ok := scalar_with_class_bits(src.class, dst.bits)
+		if !mid_ok {return false}
+		mid_type := ir.Type_Id(0)
+		#partial switch data in ir.type_get(table, inst.type) {
+		case ir.Vector:
+			mid_type = ir.type_intern(
+				table,
+				ir.Vector{ir.type_intern(table, ir.Scalar(mid_scalar)), data.lanes},
+			)
+		case ir.Scalar, ir.Enum, ir.Domain:
+			mid_type = ir.type_intern(table, ir.Scalar(mid_scalar))
+		case:
+			return false
+		}
+		if mid_type == 0 {return false}
+		resized_value = emit_temp_op(ctx, mid_type, opcode, []u32{value})
+		if resized_value == 0 {return false}
+		ids := [1]u32{resized_value}
+		return emit_result_op(ctx, inst, 124, ids[:])
+	}
+	ids := [1]u32{resized_value}
+	math := src.class == .Float || dst.class == .Float
+	return emit_result_op(ctx, inst, opcode, ids[:], math && opcode == 115)
+}
+
+@(private)
+emit_extract :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 2 {return false}
+	composite := operand_id(ctx, operands[0])
+	if composite == 0 {return false}
+	if index, ok := literal_word(ctx, operands[1]); ok {
+		ids := [2]u32{composite, u32(index)}
+		return emit_result_op(ctx, inst, 81, ids[:])
+	}
+	index_id := operand_id(ctx, operands[1])
+	if index_id == 0 {return false}
+	ids := [2]u32{composite, index_id}
+	return emit_result_op(ctx, inst, 77, ids[:])
+}
+
+@(private)
+emit_insert :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 3 {return false}
+	aggregate := operand_id(ctx, operands[0])
+	part := operand_id(ctx, operands[1])
+	if aggregate == 0 || part == 0 {return false}
+	if index, ok := literal_word(ctx, operands[2]); ok {
+		ids := [3]u32{part, aggregate, u32(index)}
+		return emit_result_op(ctx, inst, 82, ids[:])
+	}
+	index_id := operand_id(ctx, operands[2])
+	if index_id == 0 {return false}
+	ids := [3]u32{aggregate, part, index_id}
+	return emit_result_op(ctx, inst, 78, ids[:])
+}
+
+emit_array_length :: proc(
+	ctx: ^Emit_Context,
+	result_type: ir.Type_Id,
+	structure: ir.Operand,
+	member: u32,
+) -> u32 {
+	type_id := emit_type(ctx.writer, &ctx.module.types, result_type)
+	if type_id == 0 {return 0}
+	struct_id := operand_id(ctx, structure)
+	if struct_id == 0 {return 0}
+	id := alloc_id(ctx.writer)
+	emit_op(&ctx.writer.functions, 68, type_id, id, struct_id, member)
+	return id
+}
+
+emit_assume_true :: proc(ctx: ^Emit_Context, condition: ir.Operand) -> bool {
+	if !ctx.writer.target.options.expect_assume {return false}
+	require_extension(ctx.writer, "SPV_KHR_expect_assume")
+	require_capability(ctx.writer, 5629)
+	id := operand_id(ctx, condition)
+	if id == 0 {return false}
+	emit_op(&ctx.writer.functions, 5630, id)
+	return true
+}
+
+emit_expect :: proc(
+	ctx: ^Emit_Context,
+	result: ir.Value_Id,
+	type: ir.Type_Id,
+	value, expected: ir.Operand,
+) -> bool {
+	if !ctx.writer.target.options.expect_assume || result == 0 {return false}
+	require_extension(ctx.writer, "SPV_KHR_expect_assume")
+	require_capability(ctx.writer, 5629)
+	type_id := emit_type(ctx.writer, &ctx.module.types, type)
+	if type_id == 0 {return false}
+	value_id := operand_id(ctx, value)
+	expected_id := operand_id(ctx, expected)
+	if value_id == 0 || expected_id == 0 {return false}
+	id := alloc_id(ctx.writer)
+	emit_op(&ctx.writer.functions, 5631, type_id, id, value_id, expected_id)
+	ctx.values[result] = id
+	return true
+}
+
+@(private)
+emit_extended_pair :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	opcode: u32,
+) -> bool {
+	if inst.result == 0 || inst.secondary_result == 0 || len(operands) != 2 {return false}
+	first_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	second_type := emit_type(ctx.writer, &ctx.module.types, inst.secondary_type)
+	if first_type == 0 || second_type == 0 {return false}
+	pair_type, _ := declare(ctx.writer, 30, 0, 0, first_type, second_type)
+	ids: [2]u32
+	if !resolve_operands(ctx, operands, ids[:]) {return false}
+	both := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, opcode, []u32{pair_type, both}, ids[:])
+	results := [2]ir.Value_Id{inst.result, inst.secondary_result}
+	for result, index in results {
+		type_id := first_type if index == 0 else second_type
+		extract := alloc_id(ctx.writer)
+		emit_op(&ctx.writer.functions, 81, type_id, extract, both, u32(index))
+		ctx.values[result] = extract
+	}
+	return true
+}
+
+@(private)
+emit_ext_pair :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	number: u32,
+) -> bool {
+	if inst.result == 0 || inst.secondary_result == 0 || len(operands) != 1 {return false}
+	first_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	second_type := emit_type(ctx.writer, &ctx.module.types, inst.secondary_type)
+	if first_type == 0 || second_type == 0 {return false}
+	pair_type, _ := declare(ctx.writer, 30, 0, 0, first_type, second_type)
+	set := import_glsl_std_450(ctx.writer)
+	value := operand_id(ctx, operands[0])
+	if value == 0 {return false}
+	both := alloc_id(ctx.writer)
+	emit_op(&ctx.writer.functions, 12, pair_type, both, set, number, value)
+	results := [2]ir.Value_Id{inst.result, inst.secondary_result}
+	for result, index in results {
+		type_id := first_type if index == 0 else second_type
+		extract := alloc_id(ctx.writer)
+		emit_op(&ctx.writer.functions, 81, type_id, extract, both, u32(index))
+		ctx.values[result] = extract
+	}
+	return true
+}
+
+@(private)
+emit_classify :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 2 {return false}
+	if _, ok := operands[0].(ir.Type_Id); !ok {return false}
+	value := operand_id(ctx, operands[1])
+	if value == 0 {return false}
+	#partial switch inst.op {
+	case .ISNAN:
+		ids := [1]u32{value}
+		return emit_result_op(ctx, inst, 156, ids[:])
+	case .ISINF:
+		ids := [1]u32{value}
+		return emit_result_op(ctx, inst, 157, ids[:])
+	case .ISFINITE, .ISNORMAL:
+		nan_id := emit_temp_op(ctx, inst.type, 156, []u32{value})
+		inf_id := emit_temp_op(ctx, inst.type, 157, []u32{value})
+		if nan_id == 0 || inf_id == 0 {return false}
+		not_nan := emit_temp_op(ctx, inst.type, 168, []u32{nan_id})
+		not_inf := emit_temp_op(ctx, inst.type, 168, []u32{inf_id})
+		finite := emit_temp_op(ctx, inst.type, 167, []u32{not_nan, not_inf})
+		if finite == 0 {return false}
+		if inst.op == .ISFINITE {
+			ctx.values[inst.result] = finite
+			return true
+		}
+		named := operands[0].(ir.Type_Id)
+		named_id := emit_type(ctx.writer, &ctx.module.types, named)
+		result_id := emit_type(ctx.writer, &ctx.module.types, inst.type)
+		zero := emit_null(ctx.writer, named_id)
+		if named_id == 0 || result_id == 0 || zero == 0 {return false}
+		not_zero := alloc_id(ctx.writer)
+		emit_op(&ctx.writer.functions, 183, result_id, not_zero, value, zero)
+		both := alloc_id(ctx.writer)
+		emit_op(&ctx.writer.functions, 167, result_id, both, finite, not_zero)
+		ctx.values[inst.result] = both
+		return true
+	}
+	return false
+}
+
+@(private)
+emit_matrix_product :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 2 {return false}
+	left_id := operand_id(ctx, operands[0])
+	right_id := operand_id(ctx, operands[1])
+	if left_id == 0 || right_id == 0 {return false}
+	table := &ctx.module.types
+	left_type := operand_ir_type(ctx, operands[0])
+	right_type := operand_ir_type(ctx, operands[1])
+	_, left_matrix := ir.type_get(table, left_type).(ir.Matrix)
+	_, right_matrix := ir.type_get(table, right_type).(ir.Matrix)
+	_, left_scalar := ir.type_get(table, left_type).(ir.Scalar)
+	_, right_scalar := ir.type_get(table, right_type).(ir.Scalar)
+	if left_scalar && !right_scalar {
+		opcode: u32 = 143 if right_matrix else 142
+		return emit_result_op(ctx, inst, opcode, []u32{right_id, left_id}, true)
+	}
+	if right_scalar && !left_scalar {
+		opcode: u32 = 143 if left_matrix else 142
+		return emit_result_op(ctx, inst, opcode, []u32{left_id, right_id}, true)
+	}
+	if left_matrix &&
+	   right_matrix {return emit_result_op(ctx, inst, 146, []u32{left_id, right_id}, true)}
+	if left_matrix {return emit_result_op(ctx, inst, 145, []u32{left_id, right_id}, true)}
+	if right_matrix {return emit_result_op(ctx, inst, 144, []u32{left_id, right_id}, true)}
+	return emit_result_op(ctx, inst, 133, []u32{left_id, right_id}, true)
+}
+
+@(private)
+emit_dot :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if inst.op == .IDOT {
+		if !ctx.writer.target.options.integer_dot_product || len(operands) != 2 {return false}
+		require_extension(ctx.writer, "SPV_KHR_integer_dot_product")
+		require_capability(ctx.writer, 6019)
+		require_capability(ctx.writer, 6016)
+		scalar, ok := scalar_of_type(&ctx.module.types, operand_ir_type(ctx, operands[0]))
+		if !ok {return false}
+		ids: [2]u32
+		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		opcode: u32 = 4450 if ir.scalar_info(scalar).class == .Sint else 4451
+		return emit_result_op(ctx, inst, opcode, ids[:])
+	}
+	if inst.op == .DOT4ADDI8 || inst.op == .DOT4ADDU8 {
+		if !ctx.writer.target.options.integer_dot_product || len(operands) != 3 {return false}
+		require_extension(ctx.writer, "SPV_KHR_integer_dot_product")
+		require_capability(ctx.writer, 6019)
+		require_capability(ctx.writer, 6018)
+		first_id := operand_id(ctx, operands[0])
+		second_id := operand_id(ctx, operands[1])
+		addend_id := operand_id(ctx, operands[2])
+		if first_id == 0 || second_id == 0 || addend_id == 0 {return false}
+		opcode: u32 = 4450 if inst.op == .DOT4ADDI8 else 4451
+		dot := emit_temp_op(ctx, inst.type, opcode, []u32{first_id, second_id, 0})
+		if dot == 0 {return false}
+		return emit_result_op(ctx, inst, 128, []u32{dot, addend_id})
+	}
+	if inst.op == .FDOT2ADD {
+		if !ctx.writer.target.options.mixed_float_dot_product || len(operands) != 3 {return false}
+		require_extension(ctx.writer, "SPV_VALVE_mixed_float_dot_product")
+		require_capability(ctx.writer, 6912)
+		ids: [3]u32
+		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		return emit_result_op(ctx, inst, 6916, ids[:], true)
+	}
+	return false
+}
+
+emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	#partial switch inst.op {
+	case .NOP:
+		emit_op(&ctx.writer.functions, 0)
+		return true
+	case .UNDEF:
+		type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+		if type == 0 || inst.result == 0 {return false}
+		id := alloc_id(ctx.writer)
+		ctx.values[inst.result] = id
+		emit_op(&ctx.writer.functions, 45, type, id)
+		return true
+	case .LOAD:
+		if len(operands) != 1 {return false}
+		type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+		if type == 0 || inst.result == 0 {return false}
+		pointer := operand_id(ctx, operands[0])
+		if pointer == 0 {return false}
+		id := alloc_id(ctx.writer)
+		ctx.values[inst.result] = id
+		emit_op(&ctx.writer.functions, 61, type, id, pointer)
+		return true
+	case .STORE:
+		if len(operands) != 2 {return false}
+		pointer := operand_id(ctx, operands[0])
+		value := operand_id(ctx, operands[1])
+		if pointer == 0 || value == 0 {return false}
+		emit_op(&ctx.writer.functions, 62, pointer, value)
+		return true
+	case .RETURN:
+		if len(operands) == 0 {
+			emit_op(&ctx.writer.functions, 253)
+		} else {
+			value := operand_id(ctx, operands[0])
+			if value == 0 {return false}
+			emit_op(&ctx.writer.functions, 254, value)
+		}
+		return true
+	case .BARRIER, .FENCE:
+		return emit_barrier(ctx, inst, operands)
+	case .ATOMICLOAD,
+	     .ATOMICSTORE,
+	     .ATOMICXCHG,
+	     .ATOMICCMPXCHG,
+	     .ATOMICIADD,
+	     .ATOMICISUB,
+	     .ATOMICIMIN,
+	     .ATOMICUMIN,
+	     .ATOMICIMAX,
+	     .ATOMICUMAX,
+	     .ATOMICBAND,
+	     .ATOMICBOR,
+	     .ATOMICBXOR,
+	     .ATOMICFADD,
+	     .ATOMICFMIN,
+	     .ATOMICFMAX:
+		return emit_atomic(ctx, inst, operands)
+	case .CONVERT, .BITCAST:
+		return emit_convert_or_bitcast(ctx, inst, operands)
+	case .ISNAN, .ISINF, .ISFINITE, .ISNORMAL:
+		return emit_classify(ctx, inst, operands)
+	case .IEQ,
+	     .FEQ,
+	     .BEQ,
+	     .INE,
+	     .FNE,
+	     .BNE,
+	     .ILT,
+	     .ULT,
+	     .FLT,
+	     .ILEQ,
+	     .ULEQ,
+	     .FLEQ,
+	     .IGT,
+	     .UGT,
+	     .FGT,
+	     .IGEQ,
+	     .UGEQ,
+	     .FGEQ:
+		if len(operands) != 3 {return false}
+		if _, ok := operands[0].(ir.Type_Id); !ok {return false}
+		opcode: u32
+		#partial switch inst.op {
+		case .IEQ:
+			opcode = 170
+		case .FEQ:
+			opcode = 180
+		case .BEQ:
+			opcode = 164
+		case .INE:
+			opcode = 171
+		case .FNE:
+			opcode = 183
+		case .BNE:
+			opcode = 165
+		case .ILT:
+			opcode = 177
+		case .ULT:
+			opcode = 176
+		case .FLT:
+			opcode = 184
+		case .ILEQ:
+			opcode = 179
+		case .ULEQ:
+			opcode = 178
+		case .FLEQ:
+			opcode = 188
+		case .IGT:
+			opcode = 173
+		case .UGT:
+			opcode = 172
+		case .FGT:
+			opcode = 186
+		case .IGEQ:
+			opcode = 175
+		case .UGEQ:
+			opcode = 174
+		case .FGEQ:
+			opcode = 190
+		case:
+			return false
+		}
+		ids: [2]u32
+		if !resolve_operands(ctx, operands[1:], ids[:]) {return false}
+		return emit_result_op(ctx, inst, opcode, ids[:])
+	case .SELECT:
+		if len(operands) != 3 {return false}
+		condition := operand_id(ctx, operands[0])
+		first := operand_id(ctx, operands[1])
+		second := operand_id(ctx, operands[2])
+		if condition == 0 || first == 0 || second == 0 {return false}
+		if vector, ok := ir.type_get(&ctx.module.types, inst.type).(ir.Vector);
+		   ok && int(vector.lanes) > 1 {
+			cond_type := operand_ir_type(ctx, operands[0])
+			if _, is_scalar := ir.type_get(&ctx.module.types, cond_type).(ir.Scalar); is_scalar {
+				bool_type := ir.type_intern(&ctx.module.types, ir.Vector{cond_type, vector.lanes})
+				bool_id := emit_type(ctx.writer, &ctx.module.types, bool_type)
+				if bool_id == 0 {return false}
+				parts := make([]u32, int(vector.lanes))
+				defer delete(parts)
+				for index in 0 ..< int(vector.lanes) {parts[index] = condition}
+				condition = emit_composite(ctx.writer, bool_id, ..parts)
+				if condition == 0 {return false}
+			}
+		}
+		return emit_result_op(ctx, inst, 169, []u32{condition, first, second})
+	case .CONSTRUCT:
+		if len(operands) == 0 || len(operands) > 16 {return false}
+		ids: [16]u32
+		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		return emit_result_op(ctx, inst, 80, ids[:len(operands)])
+	case .EXTRACT:
+		return emit_extract(ctx, inst, operands)
+	case .INSERT:
+		return emit_insert(ctx, inst, operands)
+	case .SHUFFLE:
+		if len(operands) != 2 {return false}
+		vector, ok := ir.type_get(&ctx.module.types, inst.type).(ir.Vector)
+		if !ok {return false}
+		mask, mask_ok := literal_word(ctx, operands[1])
+		if !mask_ok {return false}
+		source := operand_id(ctx, operands[0])
+		if source == 0 {return false}
+		words: [20]u32
+		if int(vector.lanes) + 2 > len(words) {return false}
+		words[0] = source
+		words[1] = source
+		for lane in 0 ..< int(vector.lanes) {
+			words[2 + lane] = u32((mask >> uint(2 * lane)) & 3)
+		}
+		return emit_result_op(ctx, inst, 79, words[:2 + int(vector.lanes)])
+	case .ACCESS:
+		if len(operands) < 2 || len(operands) > 16 {return false}
+		result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+		if result_type == 0 || inst.result == 0 {return false}
+		base := operand_id(ctx, operands[0])
+		if base == 0 {return false}
+		// A wrapped (non-struct) resource global is a one-field Block
+		// struct in SPIR-V, so index field 0 before the IR indices.
+		wrapped := false
+		if ctx.function != nil {
+			if base_value, is_value := operands[0].(ir.Value_Id); is_value {
+				base_inst := ir.inst_get(ctx.function, ir.value_get(ctx.function, base_value).inst)
+				if base_inst != nil && base_inst.op == .GLOBAL {
+					if base_operands, operands_ok := ir.inst_operands(ctx.function, base_inst^); operands_ok && len(base_operands) == 1 {
+						if global, is_global := base_operands[0].(ir.Global_Id); is_global && ctx.wrapped_globals[global] { wrapped = true }
+					}
+				}
+			}
+		}
+		ids: [16]u32
+		offset := 0
+		if wrapped {
+			ids[0] = emit_constant(ctx.writer, .U32, 0)
+			if ids[0] == 0 {return false}
+			offset = 1
+		}
+		if len(operands) - 1 > len(ids) - offset {return false}
+		if !resolve_operands(ctx, operands[1:], ids[offset:]) {return false}
+		id := alloc_id(ctx.writer)
+		emit_op_typed(
+			&ctx.writer.functions,
+			65,
+			[]u32{result_type, id, base},
+			ids[:len(operands) - 1 + offset],
+		)
+		ctx.values[inst.result] = id
+		return true
+	case .FCANONICALIZE:
+		if len(operands) != 1 || inst.result == 0 {return false}
+		value := operand_id(ctx, operands[0])
+		if value == 0 {return false}
+		ctx.values[inst.result] = value
+		return true
+	case .IADDC:
+		return emit_extended_pair(ctx, inst, operands, 149)
+	case .ISUBB:
+		return emit_extended_pair(ctx, inst, operands, 150)
+	case .UMULE:
+		return emit_extended_pair(ctx, inst, operands, 151)
+	case .IMULE:
+		return emit_extended_pair(ctx, inst, operands, 152)
+	case .FMODF:
+		return emit_ext_pair(ctx, inst, operands, 36)
+	case .FFREXP:
+		return emit_ext_pair(ctx, inst, operands, 52)
+	case .MFMUL:
+		return emit_matrix_product(ctx, inst, operands)
+	case .IDOT, .DOT4ADDI8, .DOT4ADDU8, .FDOT, .FDOT2ADD:
+		if inst.op == .FDOT {
+			if len(operands) != 2 {return false}
+			ids: [2]u32
+			if !resolve_operands(ctx, operands, ids[:]) {return false}
+			return emit_result_op(ctx, inst, 148, ids[:], true)
+		}
+		return emit_dot(ctx, inst, operands)
+	case .SIMDELECT,
+	     .SIMDALL,
+	     .SIMDANY,
+	     .SIMDIALLEQUAL,
+	     .SIMDFALLEQUAL,
+	     .SIMDBALLEQUAL,
+	     .SIMDBALLOT,
+	     .SIMDINVERSEBALLOT,
+	     .SIMDBALLOTBIT,
+	     .SIMDBALLOTCOUNT,
+	     .SIMDBALLOTLSB,
+	     .SIMDBALLOTMSB,
+	     .SIMDBROADCAST,
+	     .SIMDBROADCASTFIRST,
+	     .SIMDSHUFFLE,
+	     .SIMDSHUFFLEXOR,
+	     .SIMDSHUFFLEUP,
+	     .SIMDSHUFFLEDOWN,
+	     .SIMDROTATE,
+	     .SIMDIADD,
+	     .SIMDFADD,
+	     .SIMDIMUL,
+	     .SIMDFMUL,
+	     .SIMDIMIN,
+	     .SIMDUMIN,
+	     .SIMDFMIN,
+	     .SIMDIMAX,
+	     .SIMDUMAX,
+	     .SIMDFMAX,
+	     .SIMDBAND,
+	     .SIMDBOR,
+	     .SIMDBXOR,
+	     .SIMDLAND,
+	     .SIMDLOR,
+	     .SIMDBNE,
+	     .QUADBROADCAST,
+	     .QUADSWAP:
+		return emit_subgroup(ctx, inst, operands)
+	case .IMIN3, .UMIN3, .FMIN3, .IMAX3, .UMAX3, .FMAX3, .IMED3, .UMED3, .FMED3:
+		if !ctx.writer.target.options.trinary_minmax {return false}
+		require_extension(ctx.writer, "SPV_AMD_shader_trinary_minmax")
+		set := import_ext_inst(ctx.writer, "SPV_AMD_shader_trinary_minmax")
+		number: u32
+		is_float := false
+		#partial switch inst.op {
+		case .FMIN3:
+			number, is_float = 1, true
+		case .UMIN3:
+			number = 2
+		case .IMIN3:
+			number = 3
+		case .FMAX3:
+			number, is_float = 4, true
+		case .UMAX3:
+			number = 5
+		case .IMAX3:
+			number = 6
+		case .FMED3:
+			number, is_float = 7, true
+		case .UMED3:
+			number = 8
+		case .IMED3:
+			number = 9
+		case:
+			return false
+		}
+		if len(operands) != 3 {return false}
+		ids: [3]u32
+		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		return emit_ext_result(ctx, inst, set, number, ids[:], is_float)
+	case .IADDSAT,
+	     .UADDSAT,
+	     .ISUBSAT,
+	     .USUBSAT,
+	     .IABSDIFF,
+	     .UABSDIFF,
+	     .IHADD,
+	     .UHADD,
+	     .IRHADD,
+	     .URHADD,
+	     .ICLZ,
+	     .ICTZ:
+		require_extension(ctx.writer, "SPV_INTEL_shader_integer_functions2")
+		require_capability(ctx.writer, 5584)
+		opcode: u32
+		#partial switch inst.op {
+		case .IABSDIFF:
+			opcode = 5587
+		case .UABSDIFF:
+			opcode = 5588
+		case .IADDSAT:
+			opcode = 5589
+		case .UADDSAT:
+			opcode = 5590
+		case .IHADD:
+			opcode = 5591
+		case .UHADD:
+			opcode = 5592
+		case .IRHADD:
+			opcode = 5593
+		case .URHADD:
+			opcode = 5594
+		case .ISUBSAT:
+			opcode = 5595
+		case .USUBSAT:
+			opcode = 5596
+		case .ICLZ:
+			opcode = 5585
+		case .ICTZ:
+			opcode = 5586
+		case:
+			return false
+		}
+		ids: [8]u32
+		if len(operands) > len(ids) || !resolve_operands(ctx, operands, ids[:]) {return false}
+		return emit_result_op(ctx, inst, opcode, ids[:len(operands)])
+	}
+	#partial switch inst.op {
+	case .IADD:
+		opcode := u32(128); return emit_core(ctx, inst, operands, opcode, false)
+	case .FADD:
+		opcode := u32(129); return emit_core(ctx, inst, operands, opcode, true)
+	case .ISUB:
+		opcode := u32(130); return emit_core(ctx, inst, operands, opcode, false)
+	case .FSUB:
+		opcode := u32(131); return emit_core(ctx, inst, operands, opcode, true)
+	case .IMUL:
+		opcode := u32(132); return emit_core(ctx, inst, operands, opcode, false)
+	case .FMUL:
+		opcode := u32(133); return emit_core(ctx, inst, operands, opcode, true)
+	case .UDIV:
+		opcode := u32(134); return emit_core(ctx, inst, operands, opcode, false)
+	case .IDIV:
+		opcode := u32(135); return emit_core(ctx, inst, operands, opcode, false)
+	case .FDIV:
+		opcode := u32(136); return emit_core(ctx, inst, operands, opcode, true)
+	case .UREM:
+		opcode := u32(137); return emit_core(ctx, inst, operands, opcode, false)
+	case .IREM:
+		opcode := u32(138); return emit_core(ctx, inst, operands, opcode, false)
+	case .FREM:
+		opcode := u32(140); return emit_core(ctx, inst, operands, opcode, true)
+	case .INEG:
+		opcode := u32(126); return emit_core(ctx, inst, operands, opcode, false)
+	case .FNEG:
+		opcode := u32(127); return emit_core(ctx, inst, operands, opcode, true)
+	case .ANY:
+		opcode := u32(154); return emit_core(ctx, inst, operands, opcode, false)
+	case .ALL:
+		opcode := u32(155); return emit_core(ctx, inst, operands, opcode, false)
+	case .LAND:
+		opcode := u32(167); return emit_core(ctx, inst, operands, opcode, false)
+	case .LOR:
+		opcode := u32(166); return emit_core(ctx, inst, operands, opcode, false)
+	case .LNOT:
+		opcode := u32(168); return emit_core(ctx, inst, operands, opcode, false)
+	case .ISHL:
+		opcode := u32(196); return emit_core(ctx, inst, operands, opcode, false)
+	case .ISHR:
+		opcode := u32(195); return emit_core(ctx, inst, operands, opcode, false)
+	case .USHR:
+		opcode := u32(194); return emit_core(ctx, inst, operands, opcode, false)
+	case .BAND:
+		opcode := u32(199); return emit_core(ctx, inst, operands, opcode, false)
+	case .BOR:
+		opcode := u32(197); return emit_core(ctx, inst, operands, opcode, false)
+	case .BXOR:
+		opcode := u32(198); return emit_core(ctx, inst, operands, opcode, false)
+	case .BNOT:
+		opcode := u32(200); return emit_core(ctx, inst, operands, opcode, false)
+	case .BFI:
+		opcode := u32(201)
+		if len(operands) != 4 {return false}
+		return emit_core(ctx, inst, operands, opcode, false)
+	case .IBFE:
+		opcode := u32(202); return emit_core(ctx, inst, operands, opcode, false)
+	case .UBFE:
+		opcode := u32(203); return emit_core(ctx, inst, operands, opcode, false)
+	case .BREV:
+		opcode := u32(204); return emit_core(ctx, inst, operands, opcode, false)
+	case .BCOUNT:
+		opcode := u32(205); return emit_core(ctx, inst, operands, opcode, false)
+	case .MTRANSPOSE:
+		opcode := u32(84); return emit_core(ctx, inst, operands, opcode, false)
+	}
+	#partial switch inst.op {
+	case .FABS:
+		return emit_glsl(ctx, inst, operands, 4, true)
+	case .IABS:
+		return emit_glsl(ctx, inst, operands, 5, false)
+	case .FSIGN:
+		return emit_glsl(ctx, inst, operands, 6, true)
+	case .ISIGN:
+		return emit_glsl(ctx, inst, operands, 7, false)
+	case .FFLOOR:
+		return emit_glsl(ctx, inst, operands, 8, true)
+	case .FCEIL:
+		return emit_glsl(ctx, inst, operands, 9, true)
+	case .FFRACT:
+		return emit_glsl(ctx, inst, operands, 10, true)
+	case .FRADIANS:
+		return emit_glsl(ctx, inst, operands, 11, true)
+	case .FDEGREES:
+		return emit_glsl(ctx, inst, operands, 12, true)
+	case .FSIN:
+		return emit_glsl(ctx, inst, operands, 13, true)
+	case .FCOS:
+		return emit_glsl(ctx, inst, operands, 14, true)
+	case .FTAN:
+		return emit_glsl(ctx, inst, operands, 15, true)
+	case .FASIN:
+		return emit_glsl(ctx, inst, operands, 16, true)
+	case .FACOS:
+		return emit_glsl(ctx, inst, operands, 17, true)
+	case .FATAN:
+		return emit_glsl(ctx, inst, operands, 18, true)
+	case .FSINH:
+		return emit_glsl(ctx, inst, operands, 19, true)
+	case .FCOSH:
+		return emit_glsl(ctx, inst, operands, 20, true)
+	case .FTANH:
+		return emit_glsl(ctx, inst, operands, 21, true)
+	case .FASINH:
+		return emit_glsl(ctx, inst, operands, 22, true)
+	case .FACOSH:
+		return emit_glsl(ctx, inst, operands, 23, true)
+	case .FATANH:
+		return emit_glsl(ctx, inst, operands, 24, true)
+	case .FATAN2:
+		return emit_glsl(ctx, inst, operands, 25, true)
+	case .FPOW:
+		return emit_glsl(ctx, inst, operands, 26, true)
+	case .FEXP:
+		return emit_glsl(ctx, inst, operands, 27, true)
+	case .FLOG:
+		return emit_glsl(ctx, inst, operands, 28, true)
+	case .FEXP2:
+		return emit_glsl(ctx, inst, operands, 29, true)
+	case .FLOG2:
+		return emit_glsl(ctx, inst, operands, 30, true)
+	case .FSQRT:
+		return emit_glsl(ctx, inst, operands, 31, true)
+	case .FRSQRT:
+		return emit_glsl(ctx, inst, operands, 32, true)
+	case .MFDET:
+		return emit_glsl(ctx, inst, operands, 33, true)
+	case .MFINV:
+		return emit_glsl(ctx, inst, operands, 34, true)
+	case .UMIN:
+		return emit_glsl(ctx, inst, operands, 38, false)
+	case .IMIN:
+		return emit_glsl(ctx, inst, operands, 39, false)
+	case .UMAX:
+		return emit_glsl(ctx, inst, operands, 41, false)
+	case .IMAX:
+		return emit_glsl(ctx, inst, operands, 42, false)
+	case .UCLAMP:
+		return emit_glsl(ctx, inst, operands, 44, false)
+	case .ICLAMP:
+		return emit_glsl(ctx, inst, operands, 45, false)
+	case .FMIX:
+		return emit_glsl(ctx, inst, operands, 46, true)
+	case .FSTEP:
+		return emit_glsl(ctx, inst, operands, 48, true)
+	case .FSMOOTHSTEP:
+		return emit_glsl(ctx, inst, operands, 49, true)
+	case .FMA:
+		return emit_glsl(ctx, inst, operands, 50, true)
+	case .FLDEXP:
+		return emit_glsl(ctx, inst, operands, 53, true)
+	case .PACKSNORM4X8:
+		return emit_glsl(ctx, inst, operands, 54, false)
+	case .PACKUNORM4X8:
+		return emit_glsl(ctx, inst, operands, 55, false)
+	case .PACKSNORM2X16:
+		return emit_glsl(ctx, inst, operands, 56, false)
+	case .PACKUNORM2X16:
+		return emit_glsl(ctx, inst, operands, 57, false)
+	case .PACKHALF2X16:
+		return emit_glsl(ctx, inst, operands, 58, false)
+	case .UNPACKSNORM2X16:
+		return emit_glsl(ctx, inst, operands, 60, false)
+	case .UNPACKUNORM2X16:
+		return emit_glsl(ctx, inst, operands, 61, false)
+	case .UNPACKHALF2X16:
+		return emit_glsl(ctx, inst, operands, 62, false)
+	case .UNPACKSNORM4X8:
+		return emit_glsl(ctx, inst, operands, 63, false)
+	case .UNPACKUNORM4X8:
+		return emit_glsl(ctx, inst, operands, 64, false)
+	case .FLENGTH:
+		return emit_glsl(ctx, inst, operands, 66, true)
+	case .FDIST:
+		return emit_glsl(ctx, inst, operands, 67, true)
+	case .FCROSS:
+		return emit_glsl(ctx, inst, operands, 68, true)
+	case .FNORMALIZE:
+		return emit_glsl(ctx, inst, operands, 69, true)
+	case .FFACEFORWARD:
+		return emit_glsl(ctx, inst, operands, 70, true)
+	case .FREFLECT:
+		return emit_glsl(ctx, inst, operands, 71, true)
+	case .FREFRACT:
+		return emit_glsl(ctx, inst, operands, 72, true)
+	case .ILSB:
+		return emit_glsl(ctx, inst, operands, 73, false)
+	case .IMSB:
+		return emit_glsl(ctx, inst, operands, 74, false)
+	case .UMSB:
+		return emit_glsl(ctx, inst, operands, 75, false)
+	case .FTRUNC:
+		return emit_glsl(ctx, inst, operands, 3, true)
+	case .FROUND:
+		return emit_glsl(ctx, inst, operands, 2, true)
+	case .FMIN:
+		number: u32 = 79 if .No_NaN in math_flags_of(ctx, inst) else 37
+		return emit_glsl(ctx, inst, operands, number, true)
+	case .FMAX:
+		number: u32 = 80 if .No_NaN in math_flags_of(ctx, inst) else 40
+		return emit_glsl(ctx, inst, operands, number, true)
+	case .FCLAMP:
+		number: u32 = 81 if .No_NaN in math_flags_of(ctx, inst) else 43
+		return emit_glsl(ctx, inst, operands, number, true)
+	}
+	return false
+}
+
+@(private)
+emit_core :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	opcode: u32,
+	math: bool,
+) -> bool {
+	ids: [8]u32
+	if len(operands) > len(ids) || !resolve_operands(ctx, operands, ids[:]) {return false}
+	return emit_result_op(ctx, inst, opcode, ids[:len(operands)], math)
+}
+
+@(private)
+emit_glsl :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	number: u32,
+	math: bool,
+) -> bool {
+	ids: [8]u32
+	if len(operands) > len(ids) || !resolve_operands(ctx, operands, ids[:]) {return false}
+	set := import_glsl_std_450(ctx.writer)
+	return emit_ext_result(ctx, inst, set, number, ids[:len(operands)], math)
+}
