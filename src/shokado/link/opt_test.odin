@@ -310,3 +310,82 @@ test_opt_local_memory_respects_escaping_refs :: proc(t: ^testing.T) {
 	testing.expect_value(t, opt_test_return(builder.function, builder.block), ir.Operand(intern_lane(&mod, word, 3)))
 	opt_test_verify(t, &mod)
 }
+
+// Regression (gemm_q6_k/q8_0/bf16): SPIR-V rejects a pointer argument to
+// OpFunctionCall that is not a memory object declaration. Passing
+// `&carry.q8` is an ACCESS into a struct alloca, so the loop-carrying
+// callee must be inlined even though the loop-free structured check and the
+// size heuristic would skip it.
+@(test)
+test_opt_inline_forced_for_access_pointer_argument :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	array := ir.type_intern(&mod.types, ir.Array{word, u64(9)})
+	carrier := ir.type_intern(&mod.types, ir.Struct{identity = {0, 7}, fields = {{type = array}, {type = word}}})
+	carrier_ref := ir.type_intern(&mod.types, ir.Ref{carrier, .Thread, .Read_Write})
+	array_ref := ir.type_intern(&mod.types, ir.Ref{array, .Thread, .Read_Write})
+	word_ref := ir.type_intern(&mod.types, ir.Ref{word, .Thread, .Read_Write})
+	one := intern_lane(&mod, word, 1)
+
+	// bump(arr: &thread [9]u32, delta): runtime loop over arr[0], in the
+	// header/head/work/leave/continue shape the emitter produces.
+	callee_id, callee := opt_test_function(&mod, 0, {array_ref, word})
+	params := ir.block_get(callee.function, callee.block).params
+	arr_param, delta := params[0].value, params[1].value
+	entry_block := callee.block
+	bool_type := ir.type_intern(&mod.types, ir.Scalar.B32)
+	zero := intern_lane(&mod, word, 0)
+	header := ir.builder_block(&callee)
+	head := ir.builder_block(&callee)
+	work := ir.builder_block(&callee)
+	leave := ir.builder_block(&callee)
+	continue_block := ir.builder_block(&callee)
+	merge := ir.builder_block(&callee)
+	ir.builder_terminate(&callee, .BR, edges = {{target = header}})
+	ir.builder_position(&callee, header)
+	ir.builder_loop(&callee, {target = head}, merge, continue_block)
+	ir.builder_position(&callee, head)
+	cond := opt_test_emit(&callee, .IEQ, bool_type, {word, delta, zero})
+	ir.builder_if(&callee, cond, {target = work}, {target = leave}, work)
+	ir.builder_position(&callee, leave)
+	ir.builder_terminate(&callee, .BR, edges = {{target = merge}})
+	ir.builder_position(&callee, work)
+	elem := opt_test_emit(&callee, .ACCESS, word_ref, {arr_param, ir.Literal_Operand(0)})
+	value := opt_test_emit(&callee, .LOAD, word, {elem})
+	sum := opt_test_emit(&callee, .IADD, word, {value, delta})
+	ir.builder_emit(&callee, .STORE, 0, {elem, sum})
+	ir.builder_terminate(&callee, .BR, edges = {{target = continue_block}})
+	ir.builder_position(&callee, continue_block)
+	ir.builder_terminate(&callee, .BR, edges = {{target = header}})
+	ir.builder_position(&callee, merge)
+	ir.builder_terminate(&callee, .RETURN)
+	testing.expect_value(t, entry_block, ir.Block_Id(1))
+
+	entry, caller := opt_test_function(&mod, word, {word})
+	input := ir.block_get(caller.function, caller.block).params[0].value
+	storage := opt_test_emit(&caller, .ALLOCA, carrier_ref, {carrier})
+	initial: [10]ir.Operand
+	for slot in 0 ..< 9 { initial[slot] = one }
+	initial[9] = one
+	array_value := opt_test_emit(&caller, .CONSTRUCT, array, initial[:9])
+	carrier_value := opt_test_emit(&caller, .CONSTRUCT, carrier, {array_value, one})
+	ir.builder_emit(&caller, .STORE, 0, {storage, carrier_value})
+	field := opt_test_emit(&caller, .ACCESS, array_ref, {storage, ir.Literal_Operand(0)})
+	ir.builder_emit(&caller, .CALL, 0, {callee_id, field, one})
+	loaded := opt_test_emit(&caller, .LOAD, word, {opt_test_emit(&caller, .ACCESS, word_ref, {field, ir.Literal_Operand(0)})})
+	total := opt_test_emit(&caller, .IADD, word, {loaded, input})
+	ir.builder_terminate(&caller, .RETURN, {total})
+
+	opt_test_verify(t, &mod)
+	testing.expect_value(t, opt_test_count(caller.function, .CALL), 1)
+	testing.expect(t, optimize(&mod, entry, {.Inline}))
+	// The ACCESS-pointer call is gone and the callee's loop now lives in the
+	// caller; no call passes a sub-pointer any more.
+	testing.expect_value(t, opt_test_count(caller.function, .CALL), 0)
+	loops := false
+	for block in caller.function.blocks { loops = loops || block.region.kind == .Loop }
+	testing.expect(t, loops)
+	opt_test_verify(t, &mod)
+}

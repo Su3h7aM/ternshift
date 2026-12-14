@@ -229,6 +229,13 @@ instantiate :: proc(state: ^Specializer, id: ir.Func_Id, arguments: []ir.Generic
 			return 0, false
 		}
 	}
+	// Constants bound to `const` value parameters arrive as target-module
+	// constants. Hand them to the remap so an array count (or vector/matrix
+	// lane) named by such a parameter resolves to its concrete length when
+	// the signature and body types are remapped below.
+	if len(const_arguments) != 0 {
+		remap.const_arguments = slice.clone(const_arguments, base.scratch)
+	}
 	target_signature := remap_type(&remap, source.signature)
 	if remap.failed { return 0, false }
 	function := ir.function_add(base.target, remap_name(&remap, source.name), target_signature, .Specialized)
@@ -329,6 +336,7 @@ specialize_body :: proc(state: ^Specializer, remap: Remap, source, target: ^ir.F
 		}
 	}
 	reach_block(&clone, {source.entry, nil})
+	if !prescan_call_results(&clone) { return false }
 	for index := 0; index < len(clone.work); index += 1 {
 		if !specialize_block(&clone, clone.work[index]) { return false }
 	}
@@ -494,12 +502,151 @@ const_call_arguments :: proc(clone: ^Function_Clone, callee: ^ir.Function, opera
 	return arguments
 }
 
+// call_result_types reads the result types of a specialized call from the
+// callee's target signature. The source result type may name an array count
+// or a vector lane by the callee's own `const` parameter, which only the
+// callee's instantiation can resolve; remapping it in the caller's context
+// resolves that count against the caller's arguments instead.
+@(private)
+call_result_types :: proc(state: ^Specializer, id: ir.Func_Id) -> (ir.Type_Id, ir.Type_Id) {
+	function := ir.function_get(state.base.target, id)
+	if function == nil { return 0, 0 }
+	signature, ok := ir.type_get(&state.base.target.types, function.signature).(ir.Signature)
+	if !ok { return 0, 0 }
+	return signature.result, signature.second
+}
+
+// record_call_result stores the instantiated callee's result type under the
+// call's source result type, so other remaps of that type in this function
+// (the result variable's ALLOCA, typed operands) yield the concrete type.
+@(private)
+record_call_result :: proc(clone: ^Function_Clone, source_type: ir.Type_Id, id: ir.Func_Id) {
+	if source_type == 0 { return }
+	result, _ := call_result_types(clone.state, id)
+	if result == 0 { return }
+	if clone.remap.result_types == nil { clone.remap.result_types = make(map[ir.Type_Id]ir.Type_Id, clone.remap.scratch) }
+	// Calls to one callee with different `const` arguments give different
+	// result types under one source type; the first recording wins for other
+	// remaps in this function (each call itself still takes its type from
+	// its own callee signature).
+	if _, recorded := clone.remap.result_types[source_type]; !recorded { clone.remap.result_types[source_type] = result }
+}
+
+// type_mentions_const_param reports whether a source type names a `const`
+// parameter Generic_Param as an array count or a vector/matrix lane.
+@(private)
+type_mentions_const_param :: proc(module: ^ir.Module, id: ir.Type_Id, seen: []bool) -> bool {
+	if id == 0 || int(id)-1 >= len(seen) || seen[id-1] { return false }
+	seen[id-1] = true
+	#partial switch shape in ir.type_get(&module.types, id) {
+	case ir.Array:
+		if count, is_param := shape.count.(ir.Type_Id); is_param {
+			if _, is_const := const_param_position_from(module, count); is_const { return true }
+		}
+		return type_mentions_const_param(module, shape.element, seen)
+	case ir.Generic_Vector:
+		if _, is_const := const_param_position_from(module, shape.lanes); is_const { return true }
+		return type_mentions_const_param(module, shape.element, seen)
+	case ir.Generic_Matrix:
+		for dimension in ([2]ir.Generic_Count{shape.columns, shape.rows}) {
+			if param, is_param := dimension.(ir.Type_Id); is_param {
+				if _, is_const := const_param_position_from(module, param); is_const { return true }
+			}
+		}
+		return type_mentions_const_param(module, shape.element, seen)
+	case ir.Ref: return type_mentions_const_param(module, shape.target, seen)
+	case ir.Vector: return type_mentions_const_param(module, shape.element, seen)
+	case ir.Matrix: return type_mentions_const_param(module, shape.element, seen)
+	case ir.Struct:
+		for field in shape.fields { if type_mentions_const_param(module, field.type, seen) { return true } }
+	}
+	return false
+}
+
+@(private)
+const_param_position_from :: proc(module: ^ir.Module, id: ir.Type_Id) -> (int, bool) {
+	param, ok := ir.type_get(&module.types, id).(ir.Generic_Param)
+	if !ok { return 0, false }
+	return const_param_position(param)
+}
+
+// prescan_call_results instantiates, ahead of block copying, every reachable
+// call whose result type names a callee `const` parameter (see
+// record_call_result). Bento hoists result variables' ALLOCAs into the entry
+// block, which is copied before the call block, so the concrete result type
+// must be known by then. Operands that are not yet available (values defined
+// in uncopied blocks) leave the matching const argument unbound, which only
+// matters when the count depends on it.
+@(private)
+prescan_call_results :: proc(clone: ^Function_Clone) -> bool {
+	source := clone.source
+	reachable := make([]bool, len(source.blocks)+1, clone.remap.scratch)
+	work := make([dynamic]ir.Block_Id, clone.remap.scratch)
+	append(&work, source.entry)
+	for len(work) != 0 {
+		block_id := pop(&work)
+		if block_id == 0 || int(block_id) > len(source.blocks) || reachable[block_id] { continue }
+		reachable[block_id] = true
+		if block := ir.block_get(source, block_id); block != nil {
+			for edge in block.edges { append(&work, edge.target) }
+		}
+	}
+	for block, block_index in source.blocks {
+		if !reachable[block_index+1] { continue }
+		for id in block.instructions {
+			inst := ir.inst_get(source, id)
+			if inst == nil || inst.tombstone || inst.type == 0 { continue }
+			if inst.op != .CALL && inst.op != .CALL_CONST { continue }
+			seen := make([]bool, len(clone.remap.source.types.items), clone.remap.scratch)
+			if !type_mentions_const_param(clone.remap.source, inst.type, seen) { continue }
+			operands, valid := ir.inst_operands(source, inst^)
+			if !valid { continue }
+			callee: ir.Func_Id
+			value_operands := operands
+			bindings: []ir.Generic_Arg
+			if inst.op == .CALL_CONST {
+				template, has_template := inst.template.?
+				if !has_template { continue }
+				callee = template.callee
+				bindings = make([]ir.Generic_Arg, len(template.arguments), clone.remap.scratch)
+				for arg, index in template.arguments { bindings[index] = remap_argument(&clone.remap, arg) }
+			} else {
+				if len(operands) == 0 { continue }
+				callee, _ = operands[0].(ir.Func_Id)
+				value_operands = operands[1:]
+			}
+			if clone.remap.failed { return false }
+			callee_fn := ir.function_get(clone.remap.source, callee)
+			if callee_fn == nil || callee_fn.intrinsic != .None { continue }
+			specialized := make([]ir.Operand, len(value_operands), clone.remap.scratch)
+			for operand, index in value_operands {
+				#partial switch value in operand {
+				case ir.Const_Id: specialized[index] = remap_constant(&clone.remap, value)
+				case ir.Value_Id:
+					if mapped, ok := clone.values[{value, nil}]; ok { specialized[index] = mapped }
+				}
+			}
+			if clone.remap.failed { return false }
+			constants := const_call_arguments(clone, callee_fn, specialized)
+			target, ok := instantiate(clone.state, callee, bindings, constants, inst.span)
+			if !ok { return false }
+			record_call_result(clone, inst.type, target)
+		}
+	}
+	return !clone.remap.failed
+}
+
 @(private)
 specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key: Block_Key,
                                inst: ir.Inst, operands: []ir.Operand) -> bool {
 	op, args := inst.op, operands
-	type := remap_type(&clone.remap, inst.type)
-	secondary := remap_type(&clone.remap, inst.secondary_type)
+	// A call's result type comes from the instantiated callee (see
+	// call_result_types), so it is not remapped in this caller's context.
+	type, secondary: ir.Type_Id
+	if op != .CALL && op != .CALL_CONST {
+		type = remap_type(&clone.remap, inst.type)
+		secondary = remap_type(&clone.remap, inst.secondary_type)
+	}
 	#partial switch op {
 	case .CALL_CONST:
 		template, ok := inst.template.?
@@ -512,6 +659,7 @@ specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key
 		if clone.remap.failed { return false }
 		callee := ir.function_get(clone.remap.source, template.callee)
 		if callee != nil && callee.intrinsic != .None {
+			type = remap_type(&clone.remap, inst.type)
 			value := specialize_intrinsic(clone, callee.intrinsic, bindings, type)
 			if value == 0 {
 				remap_error(&clone.remap, inst.span, "could not evaluate type intrinsic")
@@ -522,6 +670,7 @@ specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key
 		}
 		constants := const_call_arguments(clone, callee, operands)
 		id := instantiate(clone.state, template.callee, bindings, constants, inst.span) or_return
+		if inst.type != 0 { record_call_result(clone, inst.type, id); type, secondary = call_result_types(clone.state, id) }
 		args = make([]ir.Operand, len(operands)+1, clone.remap.scratch)
 		args[0] = id
 		copy(args[1:], operands)
@@ -535,6 +684,7 @@ specialize_instruction :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key
 			constants = const_call_arguments(clone, callee_function, args[1:])
 		}
 		id := instantiate(clone.state, callee, nil, constants, inst.span) or_return
+		if inst.type != 0 { record_call_result(clone, inst.type, id); type, secondary = call_result_types(clone.state, id) }
 		args[0] = id
 	case .IV_CONST:
 		if key.iteration == nil || key.iteration.induction == 0 {

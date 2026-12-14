@@ -36,6 +36,19 @@ Remap :: struct {
 	expressions: map[ir.Expr_Id]ir.Expr_Id,
 	spans: map[ir.Span_Id]ir.Span_Id,
 	bindings: map[ir.Type_Id]ir.Generic_Arg,
+	// Constant operands bound to the function being specialized's `const` value
+	// parameters, in parameter order (target-module constants, zero where
+	// unbound). An array count or vector lane named by a `const` parameter is
+	// a Generic_Param owned by CONST_PARAM_OWNER_MASK with the parameter
+	// position in its low bits, not a generic: it resolves through these.
+	const_arguments: []ir.Const_Id,
+	// Target result types of calls in the function being specialized, keyed by
+	// the source result type. A result type may name an array count by the
+	// callee's own `const` parameter, which only the callee's instantiation
+	// resolves; recorded at each call site (and by a pre-scan) so other uses
+	// of that type in this function, such as the result variable's ALLOCA,
+	// resolve to the same concrete type.
+	result_types: map[ir.Type_Id]ir.Type_Id,
 	globals: []ir.Global_Id,
 	features: []ir.Feature_Id,
 	functions: []ir.Func_Id,
@@ -88,6 +101,39 @@ remap_nominal :: proc(remap: ^Remap, identity: ir.Nominal_Id) -> ir.Nominal_Id {
 	return identity
 }
 
+// Mirrors bento.CONST_PARAM_OWNER: marks a Generic_Param that stands for a
+// `const` parameter, with the parameter's position in the low bits.
+@(private)
+CONST_PARAM_OWNER_MASK :: ir.Decl_Id(0x8000_0000)
+
+@(private)
+const_param_position :: proc(param: ir.Generic_Param) -> (int, bool) {
+	if param.owner.decl & CONST_PARAM_OWNER_MASK == 0 { return 0, false }
+	return int(param.owner.decl & ~CONST_PARAM_OWNER_MASK), true
+}
+
+// const_length resolves a count named by a `const` parameter Generic_Param to
+// the concrete length bound for the function being specialized.
+@(private)
+const_length :: proc(remap: ^Remap, count: ir.Type_Id) -> (u64, bool) {
+	param, ok := ir.type_get(&remap.source.types, count).(ir.Generic_Param)
+	if !ok { return 0, false }
+	position, is_const := const_param_position(param)
+	if !is_const || position >= len(remap.const_arguments) || remap.const_arguments[position] == 0 { return 0, false }
+	return array_length(remap, remap.const_arguments[position])
+}
+
+// const_argument_id returns the target constant bound to the `const` parameter
+// a count names, when the function being specialized received one.
+@(private)
+const_argument_id :: proc(remap: ^Remap, count: ir.Type_Id) -> (ir.Const_Id, bool) {
+	param, ok := ir.type_get(&remap.source.types, count).(ir.Generic_Param)
+	if !ok { return 0, false }
+	position, is_const := const_param_position(param)
+	if !is_const || position >= len(remap.const_arguments) { return 0, false }
+	return remap.const_arguments[position], remap.const_arguments[position] != 0
+}
+
 @(private)
 remap_type :: proc(remap: ^Remap, id: ir.Type_Id) -> ir.Type_Id {
 	if id == 0 || remap.failed { return 0 }
@@ -95,6 +141,7 @@ remap_type :: proc(remap: ^Remap, id: ir.Type_Id) -> ir.Type_Id {
 		if result == 0 { remap_error(remap, 0, "recursive type reference during linking") }
 		return result
 	}
+	if mapped, ok := remap.result_types[id]; ok && mapped != 0 { return mapped }
 	remap.types[id] = 0
 	result := remap_type_inner(remap, ir.type_get(&remap.source.types, id), id)
 	remap.types[id] = result
@@ -110,9 +157,38 @@ remap_type_inner :: proc(remap: ^Remap, input: ir.Type, id: ir.Type_Id) -> ir.Ty
 	case ir.Matrix: data.element = remap_type(remap, data.element)
 	case ir.Generic_Vector:
 		data.element = remap_type(remap, data.element)
+		if generic, bound := remap.bindings[data.lanes].(ir.Const_Id); bound {
+			length, ok := array_length(remap, generic)
+			if !ok || length < 2 || length > 4 { return 0 }
+			return ir.type_intern(&remap.target.types, ir.Vector{data.element, u8(length)})
+		}
+		if remap.concrete {
+			if length, ok := const_length(remap, data.lanes); ok && length >= 2 && length <= 4 {
+				return ir.type_intern(&remap.target.types, ir.Vector{data.element, u8(length)})
+			}
+			return 0
+		}
 		data.lanes = remap_type(remap, data.lanes)
 	case ir.Generic_Matrix:
 		data.element = remap_type(remap, data.element)
+		if remap.concrete {
+			columns, rows: u8
+			for dimension, index in ([2]ir.Generic_Count{data.columns, data.rows}) {
+				size: u64
+				switch value in dimension {
+				case u8: size = u64(value)
+				case ir.Type_Id:
+					if bound, is_bound := remap.bindings[value].(ir.Const_Id); is_bound {
+						size, _ = array_length(remap, bound)
+					} else {
+						size, _ = const_length(remap, value)
+					}
+				}
+				if size < 2 || size > 4 { return 0 }
+				if index == 0 { columns = u8(size) } else { rows = u8(size) }
+			}
+			return ir.type_intern(&remap.target.types, ir.Matrix{data.element, columns, rows})
+		}
 		if columns, ok := data.columns.(ir.Type_Id); ok { data.columns = remap_type(remap, columns) }
 		if rows, ok := data.rows.(ir.Type_Id); ok { data.rows = remap_type(remap, rows) }
 	case ir.Generic_Ref:
@@ -123,7 +199,9 @@ remap_type_inner :: proc(remap: ^Remap, input: ir.Type, id: ir.Type_Id) -> ir.Ty
 		#partial switch count in data.count {
 		case ir.Type_Id:
 			if remap.concrete {
-				constant, _ := remap.bindings[count].(ir.Const_Id)
+				constant, bound := remap.bindings[count].(ir.Const_Id)
+				if !bound { constant, bound = const_argument_id(remap, count) }
+				if !bound || constant == 0 { return 0 }
 				length, ok := array_length(remap, constant)
 				if !ok { return 0 }
 				data.count = length

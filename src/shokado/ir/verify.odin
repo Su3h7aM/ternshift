@@ -593,6 +593,7 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 		}
 		if postdominates[id] { reconverges[block.region.merge] = id }
 	}
+	slots := make([]Uniformity, len(function.values) + 1, state.scratch)
 	for param in block_get(function, function.entry).params { values[param.value] = param.uniformity }
 	for changed := true; changed; {
 		changed = false
@@ -600,9 +601,16 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 			block := block_get(function, id)
 			for inst_id in block.instructions {
 				inst := inst_get(function, inst_id)
-				if inst == nil || inst.result == 0 { continue }
+				if inst == nil { continue }
 				operands, _ := inst_operands(function, inst^)
+				changed = track_local_slots(function, inst^, operands, values, slots, control[id]) || changed
+				if inst.result == 0 { continue }
 				uniformity := instruction_uniformity(state.module, function, inst.op, operands, values)
+				if inst.op == .LOAD && len(operands) > 0 {
+					if slot, index, ok := local_slot(function, operands[0], values); ok {
+						uniformity = max(slots[slot], index)
+					}
+				}
 				changed = raise_uniformity(&values[inst.result], uniformity) || changed
 				if inst.secondary_result != 0 { changed = raise_uniformity(&values[inst.secondary_result], uniformity) || changed }
 			}
@@ -626,6 +634,7 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 				}
 				for arg, index in edge.arguments[:min(len(target.params), len(edge.arguments))] {
 					param := target.params[index]
+					if slot, _, ok := local_slot(function, arg, values); ok { changed = raise_uniformity(&slots[slot], .Thread) || changed }
 					uniformity := operand_uniformity(arg, values)
 					if term.op != .LOOP_CONST || edge.target != block.edges[0].target || index != 0 {
 						uniformity = max(outgoing, uniformity)
@@ -636,6 +645,52 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 		}
 	}
 	return values, control
+}
+
+// Resolves a pointer operand to the ALLOCA that owns it, following ACCESS chains.
+// `index` is the uniformity of the indices applied on the way.
+@(private)
+local_slot :: proc(function: ^Function, operand: Operand, values: []Uniformity) -> (slot: Value_Id, index: Uniformity, ok: bool) {
+	current, is_value := operand.(Value_Id)
+	for is_value {
+		def := value_get(function, current)
+		if def.inst == 0 { return 0, .Const, false }
+		inst := inst_get(function, def.inst)
+		if inst == nil { return 0, .Const, false }
+		#partial switch inst.op {
+		case .ALLOCA: return current, index, true
+		case .ACCESS:
+			operands, _ := inst_operands(function, inst^)
+			if len(operands) != 2 { return 0, .Const, false }
+			index = max(index, operand_uniformity(operands[1], values))
+			current, is_value = operands[0].(Value_Id)
+		case: return 0, .Const, false
+		}
+	}
+	return 0, .Const, false
+}
+
+// Mutable locals live in ALLOCA slots. A slot is as divergent as the values stored into it and the control flow
+// storing them, so loads of it need not be assumed thread-varying. Any other use of the pointer
+// (call argument, stored pointer, atomic) makes the slot thread-varying.
+@(private)
+track_local_slots :: proc(function: ^Function, inst: Inst, operands: []Operand, values, slots: []Uniformity, control: Uniformity) -> bool {
+	changed := false
+	escaping := operands
+	#partial switch inst.op {
+	case .LOAD, .ACCESS, .ALLOCA: return false
+	case .STORE:
+		if len(operands) == 2 {
+			if slot, index, ok := local_slot(function, operands[0], values); ok {
+				changed = raise_uniformity(&slots[slot], max(index, control, operand_uniformity(operands[1], values)))
+			}
+			escaping = operands[1:]
+		}
+	}
+	for operand in escaping {
+		if slot, _, ok := local_slot(function, operand, values); ok { changed = raise_uniformity(&slots[slot], .Thread) || changed }
+	}
+	return changed
 }
 
 @(private)

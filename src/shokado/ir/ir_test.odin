@@ -257,6 +257,49 @@ test_uniformity_and_recursive_calls :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(formatted, "recursive calls are forbidden"))
 }
 
+// Builds `slot = value; if slot { barrier }` where the condition travels through a mutable local.
+@(test)
+test_mutable_local_keeps_uniformity :: proc(t: ^testing.T) {
+	for value_uniformity in ([2]Uniformity{.Workgroup, .Thread}) {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		types := &module.types
+		boolean := type_intern(types, Scalar.B32)
+		slot_type := type_intern(types, Ref{target = boolean, space = .Function, access = .Read_Write})
+		void := type_intern(types, Void{})
+		signature := type_intern(types, Signature{params = {boolean}, result = void})
+		function := function_get(&module, function_add(&module, 0, signature, .Specialized))
+		builder := builder_init(function)
+		builder_block(&builder)
+		left := builder_block(&builder)
+		merge := builder_block(&builder)
+		value := builder_param(&builder, boolean, value_uniformity)
+		slot := inst_get(function, builder_emit(&builder, .ALLOCA, slot_type, {boolean})).result
+		builder_emit(&builder, .STORE, 0, {slot, value})
+		condition := inst_get(function, builder_emit(&builder, .LOAD, boolean, {slot})).result
+		builder_if(&builder, condition, {target = left}, {target = merge}, merge)
+		builder_position(&builder, left)
+		builder_emit(&builder, .BARRIER, 0, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Acquire_Release})
+		builder_terminate(&builder, .YIELD, edges = {{target = merge}})
+		builder_position(&builder, merge)
+		builder_terminate(&builder, .RETURN)
+		ok := verify_module(&module, &diagnostics)
+		formatted := diagnostics_format(&diagnostics)
+		defer delete(formatted)
+		if value_uniformity == .Workgroup {
+			// A workgroup-uniform value stored into a mutable local stays workgroup-uniform.
+			testing.expectf(t, ok, "%s", formatted)
+		} else {
+			// A thread-varying value stored into the same local still makes the barrier divergent.
+			testing.expect(t, !ok && strings.contains(formatted, "more uniform control flow"))
+		}
+	}
+}
+
 @(test)
 test_const_for_and_generic_call :: proc(t: ^testing.T) {
 	module: Module

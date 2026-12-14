@@ -27,13 +27,15 @@ opt_inline :: proc(mod: ^ir.Module) {
 	}
 	ready_body := make([]bool, count, scratch)
 	structured := make([]bool, count, scratch)
+	structured_loops := make([]bool, count, scratch)
 	for at := 0; at < len(ready); at += 1 {
 		caller := ready[at]
 		function := ir.function_get(mod, caller)
 		if function.definition == .Body && function.mode == .Specialized {
-			opt_inline_body(mod, function, callers, ready_body, structured, scratch)
+			opt_inline_body(mod, function, callers, ready_body, structured, structured_loops, scratch)
 			ready_body[caller] = true
 			structured[caller] = opt_inline_structured(function, scratch)
+			structured_loops[caller] = opt_inline_structured(function, scratch, true)
 		}
 		for user in callers[caller] {
 			pending[user] -= 1
@@ -43,7 +45,7 @@ opt_inline :: proc(mod: ^ir.Module) {
 }
 
 @(private)
-opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dynamic]ir.Func_Id, ready, structured: []bool,
+opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dynamic]ir.Func_Id, ready, structured, structured_loops: []bool,
                         scratch: mem.Allocator) {
 	budget := 4096
 	order := make([dynamic]ir.Inst_Id, scratch)
@@ -64,9 +66,15 @@ opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dyn
 			term := ir.inst_get(callee, body.terminator)
 			if term.op != .RETURN { continue }
 			cost := len(body.instructions)-1
-			if cost > budget || !opt_inline_size(mod, callee, cost, len(callers[callee_id])) { continue }
-			if ir.Block_Id(index+1) != function.entry && opt_has_alloca(callee, body.instructions[:]) { continue }
-			budget -= cost
+			// A call whose pointer argument is not a memory object declaration
+			// (an ACCESS/SLOT sub-pointer) is invalid SPIR-V after lowering no
+			// matter the callee, so it inlines regardless of budget and size.
+			forced := opt_pointer_argument_call(mod, function, args)
+			if !forced {
+				if cost > budget || !opt_inline_size(mod, callee, cost, len(callers[callee_id])) { continue }
+				if ir.Block_Id(index+1) != function.entry && opt_has_alloca(callee, body.instructions[:]) { continue }
+				budget -= cost
+			} else if ir.Block_Id(index+1) != function.entry && opt_has_alloca(callee, body.instructions[:]) { continue }
 			builder := ir.Builder{function = function, block = ir.Block_Id(index+1)}
 			terminator := block.terminator
 			block.terminator = 0
@@ -87,7 +95,7 @@ opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dyn
 	initial_blocks := len(function.blocks)
 	for index in 0..<initial_blocks {
 		block_id := ir.Block_Id(index+1)
-		for budget > 0 {
+		for {
 			block := ir.block_get(function, block_id)
 			if block.region.kind == .Loop { break }
 			continuation: ir.Block_Id
@@ -96,6 +104,21 @@ opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dyn
 				if call.op != .CALL { continue }
 				args, _ := ir.inst_operands(function, call^)
 				callee_id := args[0].(ir.Func_Id)
+				// Forced inlining (see opt_pointer_argument_call) also applies
+				// to callees with loops, which the size heuristic and the
+				// loop-free structured check would otherwise skip.
+				forced := opt_pointer_argument_call(mod, function, args)
+				if forced {
+					if !structured_loops[callee_id] { continue }
+					callee := ir.function_get(mod, callee_id)
+					if opt_has_alloca(function, block.instructions[slot+1:]) { continue }
+					callee_has_alloca := false
+					for inst in callee.instructions { if !inst.tombstone && inst.op == .ALLOCA { callee_has_alloca = true; break } }
+					if callee_has_alloca && ir.Block_Id(index+1) != function.entry { continue }
+					continuation = opt_inline_cfg(function, block_id, slot, callee, args[1:], scratch)
+					break
+				}
+				if budget <= 0 { break }
 				if !structured[callee_id] { continue }
 				callee := ir.function_get(mod, callee_id)
 				cost := len(callee.instructions)+2
@@ -110,6 +133,35 @@ opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dyn
 		}
 	}
 	if len(function.blocks) != initial_blocks { opt_order_blocks(function, scratch) }
+}
+
+// opt_arg_is_memory_object reports whether a value used as a pointer operand
+// lowers to a SPIR-V memory object declaration (OpVariable or
+// OpFunctionParameter). ALLOCA and GLOBAL results and entry-block parameters
+// do. ACCESS and SLOT results lower to OpAccessChain, and non-entry block
+// parameters to OpPhi, neither of which is a memory object declaration.
+@(private)
+opt_arg_is_memory_object :: proc(function: ^ir.Function, value: ir.Value_Id) -> bool {
+	def := ir.value_get(function, value)
+	if def.inst == 0 { return def.block == function.entry }
+	inst := ir.inst_get(function, def.inst)
+	return inst != nil && (inst.op == .ALLOCA || inst.op == .GLOBAL)
+}
+
+// opt_pointer_argument_call reports whether a call passes a pointer argument
+// that is not a memory object declaration. SPIR-V rejects such operands to
+// OpFunctionCall outright, so the callee must be inlined to stay valid.
+// args[0] is the callee Func_Id, as in a CALL instruction's operands.
+@(private)
+opt_pointer_argument_call :: proc(mod: ^ir.Module, function: ^ir.Function, args: []ir.Operand) -> bool {
+	for operand in args[1:] {
+		value, ok := operand.(ir.Value_Id)
+		if !ok { continue }
+		type := ir.value_get(function, value).type
+		if _, is_ref := ir.type_get(&mod.types, type).(ir.Ref); !is_ref { continue }
+		if !opt_arg_is_memory_object(function, value) { return true }
+	}
+	return false
 }
 
 @(private)
@@ -157,10 +209,14 @@ opt_inline_size :: proc(mod: ^ir.Module, callee: ^ir.Function, cost, use_count: 
 }
 
 @(private)
-opt_inline_structured :: proc(function: ^ir.Function, scratch: mem.Allocator) -> bool {
+opt_inline_structured :: proc(function: ^ir.Function, scratch: mem.Allocator, loops: bool = false) -> bool {
 	if len(function.blocks) < 2 || len(function.instructions)+2 > 4096 { return false }
-	for param in ir.block_get(function, function.entry).params {
-		if param.uniformity != .Thread { return false }
+	// Forced (loop-carrying) inlining substitutes entry parameters directly
+	// with the caller's operands, so their uniformity need not be .Thread.
+	if !loops {
+		for param in ir.block_get(function, function.entry).params {
+			if param.uniformity != .Thread { return false }
+		}
 	}
 	returns := 0
 	for block in function.blocks {
@@ -169,18 +225,38 @@ opt_inline_structured :: proc(function: ^ir.Function, scratch: mem.Allocator) ->
 		#partial switch term.op {
 		case .RETURN: returns += 1
 		case .IF, .YIELD, .BR:
+			if loops && term.op == .YIELD { return false }
+		case .LOOP, .BREAK, .CONTINUE:
+			if !loops { return false }
 		case: return false
 		}
 	}
 	if returns != 1 { return false }
 	cfg := opt_cfg(function, scratch)
 	if len(cfg.order) != len(function.blocks) { return false }
+	for block in function.blocks {
+		if block.region.kind != .Loop { continue }
+		if block.region.continue_block == 0 || block.region.merge == 0 { return false }
+		if cfg.index[block.region.continue_block] <= cfg.index[block.region.merge] { return false }
+	}
 	rejoins := make([]bool, len(cfg.index), scratch)
 	for header in cfg.order {
 		block := ir.block_get(function, header)
 		if block.region.kind != .Selection { continue }
 		for &mark in rejoins { mark = false }
 		rejoins[block.region.merge] = true
+		// A selection arm may exit or re-enter an enclosing loop rather than
+		// ending at the selection merge; those blocks are valid rejoins here
+		// because the loop's own merge is the structured exit. Seed them so
+		// the backward scan can propagate through the arm.
+		if loops {
+			for candidate in function.blocks {
+				if candidate.region.kind == .Loop {
+					rejoins[candidate.region.merge] = true
+					rejoins[candidate.region.continue_block] = true
+				}
+			}
+		}
 		for index := len(cfg.order)-1; index >= cfg.index[header]-1; index -= 1 {
 			id := cfg.order[index]
 			edges := ir.block_get(function, id).edges
@@ -255,7 +331,7 @@ opt_inline_cfg :: proc(function: ^ir.Function, owner: ir.Block_Id, slot: int, ca
 					opt_inline_args(edge_args, edge.arguments, values)
 					edges[index] = {blocks[edge.target], edge_args}
 				}
-				region := ir.Region{kind = block.region.kind, merge = blocks[block.region.merge], scope = block.region.scope}
+				region := ir.Region{kind = block.region.kind, merge = blocks[block.region.merge], continue_block = blocks[block.region.continue_block], scope = block.region.scope}
 				ir.builder_terminate(&builder, inst.op, operands[:len(args)], edges[:len(block.edges)], region)
 			} else {
 				opt_inline_emit(&builder, inst^, operands[:len(args)], values)

@@ -359,8 +359,11 @@ spirv_scope :: proc(scope: ir.Execution_Scope) -> u32 {
 // Subgroup is SubgroupMemory (0x80), and an image pointer adds
 // ImageMemory (std::IMAGE_MEMORY, 0x800). A barrier between
 // Workgroup scopes with Acquire_Release therefore emits 0x108.
+// Relaxed maps to 0 (None): Vulkan forbids storage-class memory bits
+// with a relaxed memory order (VUID-StandaloneSpirv-MemorySemantics-10871).
 @(private)
 spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false) -> u32 {
+	if order == .Relaxed { return 0 }
 	semantics: u32
 	switch order {
 	case .Relaxed:

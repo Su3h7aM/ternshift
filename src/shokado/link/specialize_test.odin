@@ -542,3 +542,106 @@ test_unbound_feature_errors_only_when_referenced :: proc(t: ^testing.T) {
 	if !expect_success(t, link_modules({&module}, {entry = "main", features = bindings}, &bound_output, &diagnostics), &diagnostics) { return }
 	ir.module_destroy(&bound_output)
 }
+
+// Regression (gemv_q8_0_m2..m5, qwen4_gemv_m_q8_0): a callee returning
+// `[array; COLS]f32x4` where COLS is the callee's own `const` parameter. The
+// array count is a Generic_Param owned by CONST_PARAM_OWNER with the
+// parameter position in its low bits, not a signature generic, so it must
+// resolve from the const argument bound at the call — both in the callee's
+// signature/body and in the caller's hoisted ALLOCA for the result variable,
+// which is copied before the call block. Two instantiations with different
+// COLS values must not share one concrete array type.
+@(test)
+test_const_param_array_result_resolves_from_callee :: proc(t: ^testing.T) {
+	module: ir.Module
+	ir.module_init(&module, 1)
+	defer ir.module_destroy(&module)
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+
+	types := &module.types
+	word := ir.type_intern(types, ir.Scalar.U32)
+	float_type := ir.type_intern(types, ir.Scalar.F32)
+	vec4 := ir.type_intern(types, ir.Vector{float_type, 4})
+	void := ir.type_intern(types, ir.Void{})
+	// The callee's `const COLS` (parameter 0) as an array count.
+	cols_param := ir.type_intern(types, ir.Generic_Param{
+		owner = {module.id, ir.Decl_Id(0x8000_0000)},
+		index = 99,
+		constraint = word,
+	})
+	array_type := ir.type_intern(types, ir.Array{vec4, cols_param})
+	array_ref := ir.type_intern(types, ir.Ref{array_type, .Thread, .Read_Write})
+	vec_ref := ir.type_intern(types, ir.Ref{vec4, .Thread, .Read_Write})
+	zero_f := intern_lane(&module, float_type, 0)
+
+	// strip(const COLS) -> [array; COLS]f32x4, mirroring strip_fixed_q8_0.
+	strip_sig := ir.type_intern(types, ir.Signature{
+		params = {word}, result = array_type, const_params = {0},
+	})
+	strip := ir.function_add(&module, ir.name_intern(&module, "strip"), strip_sig, .Template)
+	builder := ir.builder_init(ir.function_get(&module, strip))
+	ir.builder_block(&builder)
+	ir.builder_param(&builder, word, .Const)
+	sums := ir.inst_get(builder.function, ir.builder_emit(&builder, .ALLOCA, array_ref, {array_type})).result
+	zero_vec := ir.inst_get(builder.function, ir.builder_emit(&builder, .CONSTRUCT, vec4, {zero_f, zero_f, zero_f, zero_f})).result
+	for lane in 0 ..< 2 {
+		slot := ir.inst_get(builder.function, ir.builder_emit(&builder, .ACCESS, vec_ref, {sums, ir.Literal_Operand(lane)})).result
+		ir.builder_emit(&builder, .STORE, 0, {slot, zero_vec})
+	}
+	header := ir.builder_block(&builder)
+	head := ir.builder_block(&builder)
+	continue_block := ir.builder_block(&builder)
+	merge := ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+	ir.builder_position(&builder, header)
+	ir.builder_terminate(&builder, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, .Thread})
+	ir.builder_position(&builder, head)
+	ir.builder_terminate(&builder, .BR, edges = {{target = merge}})
+	ir.builder_position(&builder, continue_block)
+	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+	ir.builder_position(&builder, merge)
+	loaded := ir.inst_get(builder.function, ir.builder_emit(&builder, .LOAD, array_type, {sums})).result
+	ir.builder_terminate(&builder, .RETURN, {loaded})
+
+	// run_multi(const COLS): hoisted ALLOCA for the result, then the call.
+	run_sig := ir.type_intern(types, ir.Signature{
+		params = {word}, result = void, const_params = {0},
+	})
+	run_multi := ir.function_add(&module, ir.name_intern(&module, "run_multi"), run_sig, .Template)
+	builder = ir.builder_init(ir.function_get(&module, run_multi))
+	ir.builder_block(&builder)
+	cols := ir.builder_param(&builder, word, .Const)
+	result_slot := ir.inst_get(builder.function, ir.builder_emit(&builder, .ALLOCA, array_ref, {array_type})).result
+	call := ir.inst_get(builder.function, ir.builder_emit(&builder, .CALL, array_type, {strip, cols})).result
+	ir.builder_emit(&builder, .STORE, 0, {result_slot, call})
+	ir.builder_terminate(&builder, .RETURN)
+
+	main_sig := ir.type_intern(types, ir.Signature{result = void})
+	main := ir.function_add(&module, ir.name_intern(&module, "entry"), main_sig, .Template)
+	builder = ir.builder_init(ir.function_get(&module, main))
+	ir.builder_block(&builder)
+	two := intern_lane(&module, word, 2)
+	three := intern_lane(&module, word, 3)
+	ir.builder_emit(&builder, .CALL, 0, {run_multi, two})
+	ir.builder_emit(&builder, .CALL, 0, {run_multi, three})
+	ir.builder_terminate(&builder, .RETURN)
+	test_entry(&module, main)
+	if !expect_success(t, ir.verify_module(&module, &diagnostics), &diagnostics) { return }
+
+	output: ir.Module
+	if !expect_success(t, link_modules({&module}, {}, &output, &diagnostics), &diagnostics) { return }
+	defer ir.module_destroy(&output)
+	testing.expect(t, ir.verify_module(&output, &diagnostics, .Specialized))
+	counts := [4]bool{}
+	for type in output.types.items {
+		_, is_generic := type.(ir.Generic_Param)
+		testing.expect(t, !is_generic)
+		if array, is_array := type.(ir.Array); is_array {
+			if count, concrete := array.count.(u64); concrete && count < len(counts) { counts[count] = true }
+		}
+	}
+	// Both COLS=2 and COLS=3 instantiations produced their concrete array.
+	testing.expect(t, counts[2] && counts[3])
+}

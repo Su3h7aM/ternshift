@@ -206,7 +206,7 @@ live_mask :: proc(ctx: ^Emit_Context, function: ^ir.Function) -> ([]bool, bool) 
 		callee_mask, callee_ok := live_mask(ctx, target)
 		if !callee_ok { return nil, false }
 		for argument, argument_index in arguments {
-			if argument_index >= len(mask) || argument_index >= len(callee_mask) || !callee_mask[argument_index] { continue }
+			if argument_index >= len(callee_mask) || !callee_mask[argument_index] { continue }
 			if value, is_value := argument.(ir.Value_Id); is_value {
 				for param, param_index in entry_block.params {
 					if param.value == value { mask[param_index] = true }
