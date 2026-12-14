@@ -768,7 +768,9 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201))
 		sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303)
-		Lanes :: min(TL, 4)
+		// Up to 8 activation rows share one grid/sign unpack. TL=8 is the Qwen4
+		// prefill tile; 4 narrower tiles keep their old shape.
+		Lanes :: min(TL, 8)
 		#assert(TL % Lanes == 0)
 		for row in 0..<Rows {
 			for start := 0; start < TL; start += Lanes {

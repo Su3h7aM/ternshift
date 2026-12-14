@@ -1,9 +1,11 @@
 package model
 
 import "core:math"
+import "core:mem"
 import "core:slice"
 import "core:testing"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 
 // These tests pin the observable behavior of qwen4_forward_tokens on the tiny
@@ -179,7 +181,12 @@ test_qwen4_cpu_prefill_matches_single_token_forwards :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_cpu_prefill_hc_tiles_match_serial :: proc(t: ^testing.T) {
-	count :: 25
+	run_hc_tile_parity(t, 9)
+	run_hc_tile_parity(t, 25)
+}
+
+@(private = "file")
+run_hc_tile_parity :: proc(t: ^testing.T, $count: int) {
 	streams :: 4
 	width :: 128
 	hidden :: streams*width
@@ -201,10 +208,18 @@ test_qwen4_cpu_prefill_hc_tiles_match_serial :: proc(t: ^testing.T) {
 	norm_weight := Tensor_View{dtype = .F32, data = slice.reinterpret([]u8, norm[:]), rows = 1, cols = hidden}
 	down := Tensor_View{dtype = .Q5_K, rows = rank+streams, cols = hidden}
 	up := Tensor_View{dtype = .Q5_K, rows = hidden, cols = rank}
-	down.data = make([]u8, down.rows*tensor.dtype_byte_size(down.dtype, down.cols))
-	defer delete(down.data)
-	up.data = make([]u8, up.rows*tensor.dtype_byte_size(up.dtype, up.cols))
-	defer delete(up.data)
+	down_data, down_err := make([]u8, down.rows*tensor.dtype_byte_size(down.dtype, down.cols))
+	if !testing.expect_value(t, down_err, nil) {
+		return
+	}
+	defer delete(down_data)
+	down.data = down_data
+	up_data, up_err := make([]u8, up.rows*tensor.dtype_byte_size(up.dtype, up.cols))
+	if !testing.expect_value(t, up_err, nil) {
+		return
+	}
+	defer delete(up_data)
+	up.data = up_data
 	fill_test_weight(down.data, down.dtype, 5)
 	fill_test_weight(up.data, up.dtype, 9)
 	weights := cpu.Qwen4_HC_Weights{
@@ -402,11 +417,17 @@ test_qwen4_cpu_prefill_matches_single_token_forwards_pooled :: proc(t: ^testing.
 
 @(test)
 test_qwen4_cpu_prefill_gdn_quantized_chunks_and_decode :: proc(t: ^testing.T) {
+	run_gdn_chunk_parity(t, .Q8_0)
+	run_gdn_chunk_parity(t, .BF16)
+}
+
+@(private = "file")
+run_gdn_chunk_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
+	defer qwen4_vk_hybrid_fixture_destroy(&fixture)
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {
 		return
 	}
-	defer qwen4_vk_hybrid_fixture_destroy(&fixture)
 	weights := &fixture.weights
 	serial, err := qwen4_state_init(weights, fixture.state.max_seq)
 	if !testing.expect_value(t, err, Qwen4_Error.None) {
@@ -421,7 +442,32 @@ test_qwen4_cpu_prefill_gdn_quantized_chunks_and_decode :: proc(t: ^testing.T) {
 	if !testing.expect(t, qwen4_cpu_prefill_init(&batch, &fixture.state, &fixture.pool, capacity)) {
 		return
 	}
-	block := &weights.blocks[layer]
+	block := weights.blocks[layer]
+	qkv := block.attn_qkv_gate
+	qkv_data, qkv_err := make([]u8, qkv.rows*tensor.dtype_byte_size(.Q5_K, qkv.cols))
+	if !testing.expect_value(t, qkv_err, nil) {
+		return
+	}
+	defer delete(qkv_data)
+	fill_test_weight(qkv_data, .Q5_K, 13)
+	block.attn_qkv_gate = {data = qkv_data, dtype = .Q5_K, rows = qkv.rows, cols = qkv.cols}
+
+	gate_bf16: []u16
+	if gate_dtype == .BF16 {
+		gate := block.ssm_beta_alpha
+		gate_err: mem.Allocator_Error
+		gate_bf16, gate_err = make([]u16, gate.rows*gate.cols)
+		if !testing.expect_value(t, gate_err, nil) {
+			return
+		}
+		for &value, index in gate_bf16 {
+			value = quant.f32_to_bf16(f32(index%101-50)/512)
+		}
+		block.ssm_beta_alpha = {
+			data = slice.reinterpret([]u8, gate_bf16), dtype = .BF16, rows = gate.rows, cols = gate.cols,
+		}
+	}
+	defer delete(gate_bf16)
 	width := fixture.state.width
 	position := 0
 	chunks := [2]int{2, capacity}
@@ -430,12 +476,12 @@ test_qwen4_cpu_prefill_gdn_quantized_chunks_and_decode :: proc(t: ^testing.T) {
 		for &value, index in batch.mixed[:count*width] {
 			value = f32(((position*width+index)*17)%103-51)*0.01
 		}
-		if !testing.expect(t, qwen4_cpu_prefill_gdn(&fixture.state, &batch, block, layer)) {
+		if !testing.expect(t, qwen4_cpu_prefill_gdn(&fixture.state, &batch, &block, layer)) {
 			return
 		}
 		for row in 0 ..< count {
 			copy(serial.scratch.mixed, qwen4_cpu_prefill_row(batch.mixed, row, width))
-			qwen4_gdn_layer(weights, &serial, &fixture.scratch, nil, block, layer)
+			qwen4_gdn_layer(weights, &serial, &fixture.scratch, nil, &block, layer)
 			expect_slice_equal(t, "GDN prefill row", qwen4_cpu_prefill_row(batch.layer_out, row, width), serial.scratch.layer_out)
 		}
 		expect_slice_equal(t, "GDN prefill convolution history", fixture.state.recurrent[layer].conv, serial.recurrent[layer].conv)
@@ -447,8 +493,8 @@ test_qwen4_cpu_prefill_gdn_quantized_chunks_and_decode :: proc(t: ^testing.T) {
 		value = f32(index%13-6)*0.07
 	}
 	copy(serial.scratch.mixed, fixture.state.scratch.mixed)
-	qwen4_gdn_layer(weights, &fixture.state, &fixture.scratch, &fixture.pool, block, layer)
-	qwen4_gdn_layer(weights, &serial, &fixture.scratch, nil, block, layer)
+	qwen4_gdn_layer(weights, &fixture.state, &fixture.scratch, &fixture.pool, &block, layer)
+	qwen4_gdn_layer(weights, &serial, &fixture.scratch, nil, &block, layer)
 	expect_slice_equal(t, "GDN continuation output", fixture.state.scratch.layer_out, serial.scratch.layer_out)
 	expect_slice_equal(t, "GDN continuation convolution history", fixture.state.recurrent[layer].conv, serial.recurrent[layer].conv)
 	expect_slice_equal(t, "GDN continuation recurrent state", fixture.state.recurrent[layer].state, serial.recurrent[layer].state)

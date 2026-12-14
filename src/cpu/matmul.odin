@@ -315,30 +315,38 @@ dot_row_group :: proc(
 // tiles are independent and every destination element is written once.
 @(private)
 Mat_Mul_Job :: struct {
-	dst:             []f32,
-	dst_pair:        []f32,
-	x:               []f32,
-	weight:          Mat_Weight,
-	weight_pair:     Mat_Weight,
-	q8_k:            []quant.Block_Q8_K,
-	q8_0:            []quant.Block_Q8_0,
-	cols:            int,
-	row_bytes:       int,
-	blocks_k:        int,
-	blocks_q8_0:     int,
-	n_tokens:        int,
-	tokens_per_tile: int,
-	row_tiles:       int,
+	dst:            []f32,
+	dst_pair:       []f32,
+	x:              []f32,
+	weight:         Mat_Weight,
+	weight_pair:    Mat_Weight,
+	q8_k:           []quant.Block_Q8_K,
+	q8_0:           []quant.Block_Q8_0,
+	cols:           int,
+	row_bytes:      int,
+	row_bytes_pair: int,
+	blocks_k:       int,
+	blocks_q8_0:    int,
+	n_tokens:       int,
+	row_tiles:      int,
 }
 
 @(private)
 mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Mat_Mul_Job)(user_data)
-	switch job.tokens_per_tile {
-	case 1: mat_mul_tiles(job, start, end, 1)
-	case 2: mat_mul_tiles(job, start, end, 2)
-	case 4: mat_mul_tiles(job, start, end, 4)
-	case 8: mat_mul_tiles(job, start, end, 8)
+	full_end := min(end, (job.n_tokens/MAT_TOKENS_PER_TILE)*job.row_tiles)
+	if start < full_end {
+		mat_mul_tiles(job, start, full_end, MAT_TOKENS_PER_TILE)
+	}
+	if full_end == end {
+		return
+	}
+	tail_start := max(start, full_end)
+	switch job.n_tokens%MAT_TOKENS_PER_TILE {
+	case 1: mat_mul_tiles(job, tail_start, end, 1)
+	case 2: mat_mul_tiles(job, tail_start, end, 2)
+	case 3, 4: mat_mul_tiles(job, tail_start, end, 4)
+	case 5, 6, 7: mat_mul_tiles(job, tail_start, end, MAT_TOKENS_PER_TILE)
 	case: unreachable()
 	}
 }
@@ -348,7 +356,7 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 	rows := job.weight.rows
 	for tile in start..<end {
 		n0 := (tile%job.row_tiles)*MAT_ROWS_PER_TILE
-		m0 := (tile/job.row_tiles)*TL
+		m0 := (tile/job.row_tiles)*MAT_TOKENS_PER_TILE
 		count := min(MAT_ROWS_PER_TILE, rows-n0)
 		lane_count := min(TL, job.n_tokens-m0)
 		acts: [TL][]f32
@@ -364,7 +372,7 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 		dot_row_group(job.weight, job.row_bytes, n0, acts, q8_k, q8_0, &out)
 		out_pair: [MAT_ROWS_PER_TILE][TL]f32
 		if job.dst_pair != nil {
-			dot_row_group(job.weight_pair, weight_row_bytes(job.weight_pair), n0, acts, q8_k, q8_0, &out_pair)
+			dot_row_group(job.weight_pair, job.row_bytes_pair, n0, acts, q8_k, q8_0, &out_pair)
 		}
 		for lane in 0..<lane_count {
 			base := (m0+lane)*rows + n0
@@ -375,6 +383,18 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 				}
 			}
 		}
+	}
+}
+
+@(private)
+mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
+	token_tiles := (job.n_tokens + MAT_TOKENS_PER_TILE - 1)/MAT_TOKENS_PER_TILE
+	tiles := job.row_tiles*token_tiles
+	streamed := job.weight.rows*(job.row_bytes + job.row_bytes_pair)*token_tiles
+	if pool_can_parallelize(pool, tiles, streamed) {
+		tensor.parallel_for(pool, tiles, rawptr(job), mat_mul_body)
+	} else {
+		mat_mul_body(0, tiles, 0, rawptr(job))
 	}
 }
 
@@ -392,26 +412,16 @@ mat_mul_pair_prepared :: proc(
 	}
 	assert(len(dst_a) >= n_tokens*weight_a.rows && len(dst_b) >= n_tokens*weight_a.rows)
 	cols := weight_a.cols
-	tokens_per_tile := 1
-	for tokens_per_tile < n_tokens && tokens_per_tile < MAT_TOKENS_PER_TILE {
-		tokens_per_tile *= 2
-	}
-	row_tiles := (weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE
 	job := Mat_Mul_Job {
 		dst = dst_a, dst_pair = dst_b, x = x, weight = weight_a, weight_pair = weight_b,
 		q8_k = scratch.q8_k, q8_0 = scratch.q8_0, cols = cols,
 		row_bytes = weight_row_bytes(weight_a),
+		row_bytes_pair = weight_row_bytes(weight_b),
 		blocks_k = tensor.dtype_block_count(.Q8_K, cols),
 		blocks_q8_0 = tensor.dtype_block_count(.Q8_0, cols),
-		n_tokens = n_tokens, tokens_per_tile = tokens_per_tile, row_tiles = row_tiles,
+		n_tokens = n_tokens, row_tiles = (weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE,
 	}
-	tiles := row_tiles*((n_tokens + tokens_per_tile - 1)/tokens_per_tile)
-	streamed := weight_a.rows*(job.row_bytes + weight_row_bytes(weight_b))*((n_tokens + tokens_per_tile - 1)/tokens_per_tile)
-	if pool_can_parallelize(pool, tiles, streamed) {
-		tensor.parallel_for(pool, tiles, rawptr(&job), mat_mul_body)
-	} else {
-		mat_mul_body(0, tiles, 0, rawptr(&job))
-	}
+	mat_mul_dispatch(&job, pool)
 }
 
 @(private)
@@ -602,32 +612,20 @@ mat_mul_prepared :: proc(
 	cols := weight.cols
 	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
-	tokens_per_tile := 1
-	for tokens_per_tile < n_tokens && tokens_per_tile < MAT_TOKENS_PER_TILE {
-		tokens_per_tile *= 2
-	}
-	row_tiles := (weight.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE
 	job := Mat_Mul_Job {
-		dst             = dst,
-		x               = x,
-		weight          = weight,
-		q8_k            = scratch.q8_k,
-		q8_0            = scratch.q8_0,
-		cols            = cols,
-		row_bytes       = weight_row_bytes(weight),
-		blocks_k        = blocks_k,
-		blocks_q8_0     = blocks_q8_0,
-		n_tokens        = n_tokens,
-		tokens_per_tile = tokens_per_tile,
-		row_tiles       = row_tiles,
+		dst         = dst,
+		x           = x,
+		weight      = weight,
+		q8_k        = scratch.q8_k,
+		q8_0        = scratch.q8_0,
+		cols        = cols,
+		row_bytes   = weight_row_bytes(weight),
+		blocks_k    = blocks_k,
+		blocks_q8_0 = blocks_q8_0,
+		n_tokens    = n_tokens,
+		row_tiles   = (weight.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE,
 	}
-	tiles := row_tiles*((n_tokens + tokens_per_tile - 1)/tokens_per_tile)
-	streamed := weight.rows*job.row_bytes*((n_tokens + tokens_per_tile - 1)/tokens_per_tile)
-	if pool_can_parallelize(pool, tiles, streamed) {
-		tensor.parallel_for(pool, tiles, rawptr(&job), mat_mul_body)
-	} else {
-		mat_mul_body(0, tiles, 0, rawptr(&job))
-	}
+	mat_mul_dispatch(&job, pool)
 }
 
 // Quantized matrix-vector product: `dst[n] = dot(weight_row[n], x)`.

@@ -446,7 +446,7 @@ quantized_matmul_throughput :: proc(t: ^testing.T) {
 large_tiled_mat_mul_handles_ragged_tiles :: proc(t: ^testing.T) {
 	cols :: 2048
 	rows :: 513
-	tokens :: 5
+	tokens :: 11
 	x := make([]f32, tokens*cols)
 	defer delete(x)
 	fill_random(x, 337)

@@ -257,7 +257,7 @@ iq3_s_signed_grid_dot :: proc(t: ^testing.T) {
 @(test)
 iq3_xxs_prepared_partial_tiles :: proc(t: ^testing.T) {
 	Rows :: 7
-	Tokens :: 9
+	Tokens :: 17
 	Cols :: 2*quant.QK_K
 	blocks: [Rows*2]quant.Block_IQ3_XXS
 	for &block, index in blocks {
@@ -267,23 +267,36 @@ iq3_xxs_prepared_partial_tiles :: proc(t: ^testing.T) {
 		}
 	}
 	weight := Mat_Weight{slice.reinterpret([]u8, blocks[:]), .IQ3_XXS, Rows, Cols}
+	weight_pair, reference := make_test_weight(.Q8_0, Rows, Cols)
+	defer delete(weight_pair.data)
+	defer delete(reference)
 	scratch: Scratch
 	testing.expect(t, scratch_init(&scratch, Cols, Tokens) == nil)
 	defer scratch_destroy(&scratch)
-	for &activation, index in scratch.q8_k {
-		activation.d = f32(index+1)*0.015625
-		for &value, channel in activation.qs {
-			value = i8((channel*23 + index*13)%256 - 128)
-		}
-	}
+	single: Scratch
+	testing.expect_value(t, scratch_init(&single, Cols), nil)
+	defer scratch_destroy(&single)
 	input: [Tokens*Cols]f32
-	for count in ([5]int{1, 2, 3, 7, Tokens}) {
-		output: [Tokens*Rows]f32
-		mat_mul_prepared(output[:count*Rows], weight, input[:count*Cols], count, &scratch)
+	fill_random(input[:], 197)
+	testing.expect_value(t, mat_mul_prepare_rows(input[:], Tokens, Cols, weight.dtype, weight_pair.dtype, &scratch), .None)
+	want_b: [Tokens*Rows]f32
+	for token in 0..<Tokens {
+		err := mat_vec(want_b[token*Rows:][:Rows], weight_pair, input[token*Cols:][:Cols], &single)
+		testing.expect_value(t, err, .None)
+	}
+	for count in 1..=Tokens {
+		output, output_a, output_b: [Tokens*Rows]f32
+		input_rows := input[:count*Cols]
+		mat_mul_prepared(output[:count*Rows], weight, input_rows, count, &scratch)
+		mat_mul_pair_prepared(output_a[:count*Rows], output_b[:count*Rows], weight, weight_pair, input_rows, count, &scratch)
 		for token in 0..<count {
+			acts_k := scratch.q8_k[token*2:][:2]
 			for row in 0..<Rows {
-				want := dot_iq3_xxs_q8_k(blocks[row*2:][:2], scratch.q8_k[token*2:][:2])
-				testing.expect_value(t, output[token*Rows+row], want)
+				want := dot_iq3_xxs_q8_k(blocks[row*2:][:2], acts_k)
+				index := token*Rows+row
+				testing.expect_value(t, output[index], want)
+				testing.expect_value(t, output_a[index], want)
+				testing.expect_value(t, output_b[index], want_b[index])
 			}
 		}
 	}
@@ -1177,6 +1190,59 @@ mat_mul_pair_matches_separate :: proc(t: ^testing.T) {
 		mat_mul_pair_prepared(gate_out, up_out, gate, up, x, tokens, &scratch)
 		expect_exact(t, gate_out[:tokens*rows], want_gate[:tokens*rows], "paired gate")
 		expect_exact(t, up_out[:tokens*rows], want_up[:tokens*rows], "paired up")
+	}
+}
+
+@(test)
+mat_mul_mixed_iq_pair_threaded_ragged_tokens :: proc(t: ^testing.T) {
+	rows :: 173
+	cols :: 4*quant.QK_K
+	max_tokens :: 17
+	input: [max_tokens*cols]f32
+	fill_random(input[:], 225)
+
+	scratch: Scratch
+	if !testing.expect_value(t, scratch_init(&scratch, cols, max_tokens), nil) {
+		return
+	}
+	defer scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 2), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	gate, gate_ref := make_test_weight(.IQ3_S, rows, cols)
+	defer delete(gate_ref)
+	defer delete(gate.data)
+	up, up_ref := make_test_weight(.IQ2_S, rows, cols)
+	defer delete(up_ref)
+	defer delete(up.data)
+	want_gate, want_up: [max_tokens*rows]f32
+	for token in 0..<max_tokens {
+		acts := activation_reference(gate.dtype, input[token*cols:][:cols])
+		defer delete(acts)
+		for row in 0..<rows {
+			want_gate[token*rows+row] = dot_reference(gate_ref[row*cols:][:cols], acts)
+			want_up[token*rows+row] = dot_reference(up_ref[row*cols:][:cols], acts)
+		}
+	}
+
+	row_tiles := (rows + MAT_ROWS_PER_TILE-1)/MAT_ROWS_PER_TILE
+	for tokens in ([3]int{9, 11, max_tokens}) {
+		token_tiles := (tokens + MAT_TOKENS_PER_TILE-1)/MAT_TOKENS_PER_TILE
+		streamed := (len(gate.data) + len(up.data))*token_tiles
+		if !testing.expect(t, pool_can_parallelize(&pool, row_tiles*token_tiles, streamed)) {
+			return
+		}
+		x := input[:tokens*cols]
+		if !testing.expect_value(t, mat_mul_prepare_rows(x, tokens, cols, gate.dtype, up.dtype, &scratch), Matmul_Error.None) {
+			return
+		}
+		got_gate, got_up: [max_tokens*rows]f32
+		mat_mul_pair_prepared(got_gate[:tokens*rows], got_up[:tokens*rows], gate, up, x, tokens, &scratch, &pool)
+		expect_close(t, got_gate[:tokens*rows], want_gate[:tokens*rows], 2e-4, "threaded IQ3_S")
+		expect_close(t, got_up[:tokens*rows], want_up[:tokens*rows], 2e-4, "threaded IQ2_S")
 	}
 }
 
