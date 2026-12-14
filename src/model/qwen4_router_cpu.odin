@@ -3,6 +3,7 @@ package model
 import "base:intrinsics"
 import "core:mem"
 import "core:simd"
+import "core:sync"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
@@ -45,6 +46,9 @@ import tensor "../tensor"
 
 @(private)
 QWEN4_ROUTER_CPU_ROWS_PER_TILE :: 4
+
+@(private)
+QWEN4_ROUTER_CPU_TOKENS_PER_TILE :: 16
 
 @(private)
 qwen4_router_project_stored :: proc(logits: []f32, gate: Tensor_View, input: []f32, tokens: int) {
@@ -171,6 +175,22 @@ qwen4_router_cpu_route_batch :: proc(
 		n_experts   = n_experts,
 		token_count = token_count,
 	}
+	token_tiles := 1 + (token_count - 1) / QWEN4_ROUTER_CPU_TOKENS_PER_TILE
+	if token_count * n_experts >= QWEN4_ROUTER_CPU_MIN_SOFTMAX_WORK &&
+	   qwen4_router_cpu_pool_parallel(pool, token_tiles) {
+		job := Qwen4_Router_Cpu_Batch_Job {
+			projection = logits_job,
+			selection  = {logits, out_ids, out_weights, n_experts, top_k},
+		}
+		tensor.parallel_for(pool, token_tiles, rawptr(&job), qwen4_router_cpu_batch_body)
+		if sync.atomic_load_explicit(&job.non_finite, .Relaxed) != 0 {
+			if non_finite != nil {
+				non_finite^ = true
+			}
+			return false
+		}
+		return true
+	}
 	tiles := token_count * tiles_per_token
 	if pool != nil && tiles > 1 && gate_elems > (QWEN4_ROUTER_CPU_MIN_PARALLEL_ELEMS - 1) / token_count {
 		tensor.parallel_for(pool, tiles, rawptr(&logits_job), qwen4_router_cpu_logits_body)
@@ -179,6 +199,35 @@ qwen4_router_cpu_route_batch :: proc(
 	}
 
 	return qwen4_router_cpu_select_batch(logits, out_ids, out_weights, token_count, n_experts, top_k, pool, non_finite)
+}
+
+@(private)
+Qwen4_Router_Cpu_Batch_Job :: struct {
+	projection: Qwen4_Router_Cpu_Logits_Job,
+	selection: Qwen4_Router_Cpu_Select_Job,
+	non_finite: u32,
+}
+
+@(private)
+qwen4_router_cpu_batch_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_Router_Cpu_Batch_Job)(user_data)
+	source := &job.projection
+	experts := source.n_experts
+	expert_tiles := 1 + (experts - 1) / QWEN4_ROUTER_CPU_ROWS_PER_TILE
+	for tile in start..<end {
+		first := tile * QWEN4_ROUTER_CPU_TOKENS_PER_TILE
+		count := min(source.token_count - first, QWEN4_ROUTER_CPU_TOKENS_PER_TILE)
+		projection := source^
+		projection.token_count = count
+		projection.x_batch = source.x_batch[first * source.dim:][:count * source.dim]
+		projection.logits = source.logits[first * experts:][:count * experts]
+		qwen4_router_cpu_logits_body(0, expert_tiles * count, 0, rawptr(&projection))
+		if !qwen4_router_finite(projection.logits) {
+			sync.atomic_store_explicit(&job.non_finite, 1, .Relaxed)
+			return
+		}
+		qwen4_router_cpu_select_body(first, first + count, 0, rawptr(&job.selection))
+	}
 }
 
 // Owns the Q8_0 gate weights for one layer. Activation scratch is supplied

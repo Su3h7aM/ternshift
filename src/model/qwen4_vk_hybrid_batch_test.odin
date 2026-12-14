@@ -3158,6 +3158,39 @@ test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
 		testing.expectf(t, device.batch.offload_slots > 0 && device.batch.offload_slots < experts,
 			"the fixture must outrun the %d staging slots", device.batch.offload_slots)
 		testing.expect(t, device.batch.offload_stream.submitted >= u64(len(lengths)*experts*blocks))
+
+		for layer in 0 ..< blocks {
+			slab := residency_next_slab(&device.residency)
+			if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&device, layer, 0, slab), Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			residency_place_expert(&device.residency, slab, layer, 0)
+		}
+		device.residency.warm_start = true
+		qwen4_vk_hybrid_set_freeze_promotions(&device, false)
+		device.ctx.low_priority = false
+		stream := &device.batch.offload_stream
+		promotions := QWEN4_VK_HYBRID_WARM_PREFILL_UPLOADS_PER_LAYER
+		misses := experts-1-promotions
+		if !testing.expect(t, misses > max(stream.slot_count, device.batch.offload_scratch_slots),
+			"mixed residency must wrap both SDMA rings within a layer") {
+			return
+		}
+		qwen4_state_reset(&fx.state)
+		before := qwen4_vk_hybrid_counters(&device)
+		transfers, refills := stream.submitted, stream.compute_submitted
+		rows := lengths[1]
+		got, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &device, prompt[:rows], 0, true)
+		if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		after := qwen4_vk_hybrid_counters(&device)
+		testing.expect_value(t, after.uploads-before.uploads, u64(promotions*blocks))
+		testing.expect_value(t, after.gpu_experts-before.gpu_experts, u64(rows*experts*blocks))
+		testing.expect_value(t, after.cpu_experts-before.cpu_experts, u64(0))
+		testing.expect_value(t, stream.submitted-transfers, u64((experts-1)*blocks))
+		testing.expect(t, stream.compute_submitted-refills >= u64(blocks))
+		testing.expect_value(t, mem.compare(mem.slice_to_bytes(want[vocab:][:vocab]), mem.slice_to_bytes(got)), 0)
 	}
 
 	// Path B: the fallback on a device that does have a dedicated transfer
@@ -3470,11 +3503,27 @@ test_qwen4_vk_hybrid_prefill_is_deterministic :: proc(t: ^testing.T) {
 				fmt.println("skipping prefill determinism test: GPU trunk unavailable")
 				return
 			}
+			for &layer in executor.layers {
+				if !testing.expect(t, layer.shared_gpu, "prefill fixture must run shared experts on the GPU") {
+					return
+				}
+			}
 			if all_resident && !qwen4_vk_hybrid_test_make_resident(t, &executor) {
 				return
 			}
 			qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
 			prompt := [?]i32{1, 2, 3, 5, 8, 13, 21, 34, 55, 4, 7, 11, 1, 8, 32, 17, 5, 20, 9, 14, 23, 6, 2, 30, 12, 19, 27, 3}
+			trace_rows := len(prompt)*fx.cfg.trunk_block_count
+			trace_ids := make([]u32, trace_rows*fx.cfg.expert_used_count)
+			defer delete(trace_ids)
+			trace_recorded := make([]bool, trace_rows)
+			defer delete(trace_recorded)
+			trace := Qwen4_Route_Trace{
+				ids = trace_ids, recorded = trace_recorded, rows = len(prompt),
+				layers = fx.cfg.trunk_block_count, top_k = fx.cfg.expert_used_count, record = true,
+			}
+			executor.route_trace = &trace
+			defer executor.route_trace = nil
 			want_logits := make([]f32, fx.cfg.vocab_size)
 			defer delete(want_logits)
 			want_res := make([]f32, len(fx.state.res_hc))
@@ -3485,7 +3534,13 @@ test_qwen4_vk_hybrid_prefill_is_deterministic :: proc(t: ^testing.T) {
 				if !testing.expectf(t, err == .None, "bf16=%v resident=%v repeat %d: %v", router_bf16, all_resident, repeat, err) {
 					return
 				}
+				for &slot in executor.batch.expert_submits {
+					testing.expect(t, !slot.in_flight, "prefill must retire expert submissions")
+				}
 				if repeat == 0 {
+					for layer in 0 ..< trace.layers {
+						testing.expect(t, trace_recorded[layer*trace.rows], "prefill must record the first route in each layer")
+					}
 					copy(want_logits, logits)
 					copy(want_res, fx.state.res_hc)
 					continue

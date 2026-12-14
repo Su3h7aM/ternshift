@@ -402,6 +402,17 @@ qwen4_moe_cpu_tiled_decode_uses_active_expert_slots :: proc(t: ^testing.T) {
 	qwen4_moe_cpu_check_decode(t, .Q4_K, 256, 256, 8, ids, weights)
 }
 
+@(test)
+qwen4_moe_cpu_shared_down_encoding_matches_decode :: proc(t: ^testing.T) {
+	ids := []int{7, 5, 3, 0, 1}
+	weights := []f32{0.2, 0.3, 0.1, 0.15, 0.25}
+	for dtype in ([]tensor.DType{.Q4_K, .IQ3_XXS}) {
+		for threads in ([]int{2, 8}) {
+			qwen4_moe_cpu_check_decode(t, dtype, 512, 512, 8, ids, weights, share_down_encoding = true, threads = threads)
+		}
+	}
+}
+
 @(private)
 qwen4_moe_cpu_check_decode :: proc(
 	t: ^testing.T,
@@ -409,6 +420,8 @@ qwen4_moe_cpu_check_decode :: proc(
 	dim, ff, experts: int,
 	ids: []int,
 	weights: []f32,
+	share_down_encoding := false,
+	threads := 8,
 ) {
 	fixture: Moe_Cpu_Fixture
 	if !moe_cpu_fixture_init(&fixture, 1, experts, dim, ff, dtype) {
@@ -418,7 +431,7 @@ qwen4_moe_cpu_check_decode :: proc(
 	defer moe_cpu_fixture_destroy(&fixture)
 
 	workspace: Qwen4_Moe_Cpu_Scratch
-	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, len(ids), 1, 8) {
+	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, len(ids), 1, threads) {
 		testing.expectf(t, false, "%v: workspace init failed", tensor.dtype_name(dtype))
 		return
 	}
@@ -426,7 +439,7 @@ qwen4_moe_cpu_check_decode :: proc(
 	testing.expect_value(t, len(workspace.expert_swiglu), min(len(ids), QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN-1)*ff)
 
 	pool: tensor.Thread_Pool
-	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
+	testing.expect_value(t, tensor.thread_pool_init(&pool, threads), tensor.Pool_Error.None)
 	defer tensor.thread_pool_destroy(&pool)
 
 	reference: Moe_Cpu_Reference
@@ -440,7 +453,7 @@ qwen4_moe_cpu_check_decode :: proc(
 	defer delete(x)
 	moe_cpu_fill_input(x, 0x51CE_0001)
 
-	for count in ([]int{1, 3, 5, 6, 8}) {
+	for count in ([]int{1, 2, 3, 5, 6, 8}) {
 		if count > len(ids) {
 			break
 		}
@@ -451,7 +464,9 @@ qwen4_moe_cpu_check_decode :: proc(
 		moe_cpu_fill_input(want, 0x51CE_0002)
 		copy(got, want)
 		copy(threaded, want)
-		testing.expect(t, qwen4_moe_cpu_run_decode(&workspace, &fixture.blocks[0], 0, x, refs[:count], threaded, &pool))
+		testing.expect(t, qwen4_moe_cpu_decode(
+			&workspace, &fixture.blocks[0], 0, x, refs[:count], threaded, &pool, share_down_encoding,
+		))
 		testing.expect(t, qwen4_moe_cpu_run_decode(&workspace, &fixture.blocks[0], 0, x, refs[:count], got, nil))
 
 		for index in 0..<count {

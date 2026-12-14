@@ -2006,16 +2006,14 @@ qwen4_vk_hybrid_run_cpu_phase :: proc(
 	cpu_count: int,
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
+	share_down_encoding := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	block := &executor.weights.blocks[layer]
 	layer_data := &executor.layers[layer]
 	if cpu_count > 0 {
-		// One dispatch streams every missed expert's gate, up and down matrices
-		// once each, so the CPU tier's only cost is the DRAM traffic while the
-		// GPU owns the slab-resident and shared experts.
-		if !qwen4_moe_cpu_run_decode(
+		if !qwen4_moe_cpu_decode(
 			&executor.moe_cpu,
 			block,
 			layer,
@@ -2023,6 +2021,7 @@ qwen4_vk_hybrid_run_cpu_phase :: proc(
 			executor.cpu_refs[:cpu_count],
 			executor.cpu_partial_host,
 			pool,
+			share_down_encoding,
 		) {
 			return .Unsupported_Weights
 		}

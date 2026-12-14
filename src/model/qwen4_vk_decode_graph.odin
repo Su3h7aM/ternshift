@@ -469,7 +469,7 @@ qwen4_vk_decode_graph_cpu :: proc(
 		value = 0
 	}
 	start := time.tick_now()
-	qwen4_vk_hybrid_run_cpu_phase(executor, layer, mixed, cpu_count, scratch, pool) or_return
+	qwen4_vk_hybrid_run_cpu_phase(executor, layer, mixed, cpu_count, scratch, pool, share_down_encoding = true) or_return
 	end := time.tick_now()
 	slots.cpu_miss_ns = f64(max(time.duration_nanoseconds(time.tick_diff(start, end)), 0))/f64(cpu_count)
 	qwen4_vk_hybrid_cpu_elapsed(executor, start, slots.experts.buffer, end)

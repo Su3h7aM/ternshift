@@ -80,6 +80,49 @@ test_qwen4_stored_router :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_host_router_tiled :: proc(t: ^testing.T) {
+	TOKENS :: 67
+	WIDTH :: 19
+	EXPERTS :: 257
+	TOP :: 8
+	gate: [EXPERTS*WIDTH]f32
+	input: [TOKENS*WIDTH]f32
+	qwen4_router_cpu_test_fill(gate[:], 1)
+	qwen4_router_cpu_test_fill(input[:(TOKENS-1)*WIDTH], 2)
+	blocks := [1]Qwen4_Block_Weights{
+		{ffn_gate_inp = {rows = EXPERTS, cols = WIDTH, dtype = .F32, data = mem.slice_to_bytes(gate[:])}},
+	}
+	weights := Qwen4_Weights{blocks = blocks[:], cfg = {expert_used_count = TOP}}
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights, router_mode = .F32_Host}
+	want_ids, got_ids: [TOKENS*TOP]i32
+	want_weights, got_weights: [TOKENS*TOP]f32
+	want_logits, got_logits: [TOKENS*EXPERTS]f32
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 4), tensor.Pool_Error.None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+
+	if !testing.expect_value(t, qwen4_vk_hybrid_route_host(
+		&executor, 0, input[:], TOKENS, want_ids[:], want_weights[:], want_logits[:], nil, nil,
+	), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	testing.expect_value(t, qwen4_vk_hybrid_route_host(
+		&executor, 0, input[:], TOKENS, got_ids[:], got_weights[:], got_logits[:], nil, &pool,
+	), Qwen4_Vk_Hybrid_Error.None)
+	testing.expect(t, slice.equal(got_ids[:], want_ids[:]))
+	testing.expect(t, slice.equal(got_weights[:], want_weights[:]))
+	testing.expect(t, slice.equal(got_logits[:], want_logits[:]))
+	testing.expect(t, slice.equal(got_ids[(TOKENS-1)*TOP:], []i32{0, 1, 2, 3, 4, 5, 6, 7}))
+
+	input[(TOKENS-1)*WIDTH] = math.QNAN_F32
+	testing.expect_value(t, qwen4_vk_hybrid_route_host(
+		&executor, 0, input[:], TOKENS, got_ids[:], got_weights[:], got_logits[:], nil, &pool,
+	), Qwen4_Vk_Hybrid_Error.Non_Finite_Logits)
+}
+
+@(test)
 test_qwen4_quantized_router_non_finite :: proc(t: ^testing.T) {
 	gate: [32]f32
 	gate[31] = math.QNAN_F32

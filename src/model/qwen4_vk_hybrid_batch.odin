@@ -3376,6 +3376,7 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	layer, expert: int,
 	staging: rawptr,
 	base: u64,
+	clear_padding := true,
 ) -> Qwen4_Vk_Hybrid_Error {
 	payload, ok := qwen4_vk_hybrid_batch_expert_payload(executor, layer, expert)
 	if !ok {
@@ -3386,7 +3387,9 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	for data, index in payload {
 		start := uintptr(staging)+uintptr(base+offsets[index])
 		mem.copy(rawptr(start), raw_data(data), len(data))
-		mem.set(rawptr(start+uintptr(len(data))), 0, int(capacities[index])-len(data))
+		if clear_padding {
+			mem.set(rawptr(start+uintptr(len(data))), 0, int(capacities[index])-len(data))
+		}
 	}
 	if executor.ctx.metrics != nil {
 		executor.ctx.metrics.step.expert_stream_bytes += executor.slab_stride
@@ -3731,6 +3734,77 @@ qwen4_vk_hybrid_batch_wait_and_begin_expert :: proc(
 	return command, .None
 }
 
+// This state lasts for one layer. Each projection's expert_slice has a fixed
+// byte length in that layer, so a staging slot's padding stays zero when it
+// wraps. transfer_stream_acquire_slot retires the previous reader first.
+@(private)
+Qwen4_Vk_Hybrid_Sdma_Seed :: struct {
+	submitted:     bool,
+	promotion:     u64,
+	scratch:       [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]u64,
+	padding_ready: [vk.TRANSFER_STREAM_MAX_SLOTS]bool,
+}
+
+@(private)
+qwen4_vk_hybrid_batch_stream_expert :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	stream: ^vk.Transfer_Stream,
+	seed: ^Qwen4_Vk_Hybrid_Sdma_Seed,
+	layer, expert: int,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	wait_compute: u64 = 0,
+	phase: vk.Submission_Phase = .SDMA,
+) -> (value: u64, err: Qwen4_Vk_Hybrid_Error) {
+	slot, mapped, acquire_err := vk.transfer_stream_acquire_slot(&executor.ctx, stream)
+	if acquire_err != .None {
+		return 0, qwen4_vk_hybrid_vk_failure(executor, acquire_err)
+	}
+	clear_padding := executor.ctx.low_priority || !seed.padding_ready[slot]
+	qwen4_vk_hybrid_batch_stage_expert(executor, layer, expert, mapped, 0, clear_padding) or_return
+	seed.padding_ready[slot] = true
+	submitted_value, submit_err := vk.transfer_stream_submit(
+		&executor.ctx, stream, slot, dst, dst_offset, executor.slab_stride, wait_compute, phase, layer,
+	)
+	if submit_err != .None {
+		return 0, qwen4_vk_hybrid_vk_failure(executor, submit_err)
+	}
+	return submitted_value, .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_seed_sdma :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layer: int,
+	seed: ^Qwen4_Vk_Hybrid_Sdma_Seed,
+) -> Qwen4_Vk_Hybrid_Error {
+	if seed == nil || seed.submitted {
+		return .None
+	}
+	stream := &batch.offload_stream
+	for bucket in batch.routes.gpu_buckets {
+		if !bucket.promoted {
+			continue
+		}
+		slab := &executor.slabs[int(bucket.slab_index)]
+		seed.promotion = qwen4_vk_hybrid_batch_stream_expert(
+			executor, stream, seed, layer, int(bucket.expert_id),
+			&executor.slab_pool[slab.chunk], slab.offset, phase = .Promotion,
+		) or_return
+	}
+	prefill_n := min(len(batch.routes.offload_buckets), batch.offload_scratch_slots)
+	for index in 0 ..< prefill_n {
+		bucket := batch.routes.offload_buckets[index]
+		seed.scratch[index] = qwen4_vk_hybrid_batch_stream_expert(
+			executor, stream, seed, layer, int(bucket.expert_id),
+			&batch.offload_scratch, u64(index)*executor.slab_stride,
+		) or_return
+	}
+	seed.submitted = true
+	return .None
+}
+
 @(private)
 qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -3739,6 +3813,7 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 	balanced: bool,
 	slot_index: ^int,
 	last_experts: ^vulkan.CommandBuffer,
+	sdma_seed: ^Qwen4_Vk_Hybrid_Sdma_Seed = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if resident_entries == 0 {
 		return .None
@@ -3771,17 +3846,12 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 			}
 			last_experts^ = slot.buffer
 			slot_index^ = 1-slot_index^
+			qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, sdma_seed) or_return
 		}
 	}
 	return .None
 }
 
-// qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma streams promoted and
-// offloaded miss experts over the dedicated SDMA transfer queue concurrently
-// with GPU compute. Promoted experts and the first `offload_scratch_slots`
-// offloads launch on SDMA before resident compute begins, then each offload
-// compute submission signals `stream.compute_timeline` so SDMA immediately
-// refills freed scratch slots without stalling the host or compute queue.
 // Qwen4_Vk_Hybrid_Grouped_Kernels names the three expert projections' GEMM
 // kernels of one layer when all of them have a grouped pipeline.
 @(private)
@@ -3984,6 +4054,8 @@ qwen4_vk_hybrid_batch_offload_wave :: proc(
 	return
 }
 
+// Performance starts resident compute before seeding the dedicated transfer
+// stream. The first promoted and offloaded consumers wait on their copies.
 @(private)
 qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -4004,47 +4076,9 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	gpu_buckets := batch.routes.gpu_buckets
 	offload_buckets := batch.routes.offload_buckets
 
-	// Kick off SDMA copies for promoted experts and the first wave of offload
-	// scratch slots before submitting resident compute.
-	promoted_count := 0
-	promoted_transfer_val: u64
-	for bucket in gpu_buckets {
-		if !bucket.promoted {
-			continue
-		}
-		promoted_count += 1
-		slab := &executor.slabs[int(bucket.slab_index)]
-		stage_slot, stage_ptr, acq_err := vk.transfer_stream_acquire_slot(&executor.ctx, stream)
-		if acq_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, acq_err)
-		}
-		qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(bucket.expert_id), stage_ptr, 0) or_return
-		val, sub_err := vk.transfer_stream_submit(
-			&executor.ctx, stream, stage_slot,
-			&executor.slab_pool[slab.chunk], slab.offset, executor.slab_stride, phase = .Promotion, layer = layer,
-		)
-		if sub_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-		}
-		promoted_transfer_val = val
-	}
-
-	scratch_transfer_val: [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]u64
-	prefill_n := min(len(offload_buckets), scratch_slots)
-	for idx in 0 ..< prefill_n {
-		stage_slot, stage_ptr, acq_err := vk.transfer_stream_acquire_slot(&executor.ctx, stream)
-		if acq_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, acq_err)
-		}
-		qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(offload_buckets[idx].expert_id), stage_ptr, 0) or_return
-		val, sub_err := vk.transfer_stream_submit(
-			&executor.ctx, stream, stage_slot,
-			&batch.offload_scratch, u64(idx)*executor.slab_stride, executor.slab_stride, layer = layer,
-		)
-		if sub_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-		}
-		scratch_transfer_val[idx] = val
+	seed: Qwen4_Vk_Hybrid_Sdma_Seed
+	if balanced {
+		qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, &seed) or_return
 	}
 
 	// Phase 1: Resident non-promoted buckets run while SDMA fills promoted
@@ -4102,6 +4136,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 				}
 				last_experts^ = slot.buffer
 				slot_index = 1-slot_index
+				qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, &seed) or_return
 				clear(&wave)
 				continue
 			}
@@ -4157,18 +4192,20 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 			}
 			last_experts^ = slot.buffer
 			slot_index = 1-slot_index
+			qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, &seed) or_return
 		}
 	}
 	if batched_resident {
 		qwen4_vk_hybrid_batch_submit_batched_resident(
-			executor, batch, layer, resident_entries, tokens, balanced, &slot_index, last_experts,
+			executor, batch, layer, resident_entries, tokens, balanced, &slot_index, last_experts, &seed,
 		) or_return
 	}
+	qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, &seed) or_return
 
-	// Phase 2: Promoted buckets wait once on `promoted_transfer_val`.
-	if promoted_count > 0 {
+	// Phase 2: Promoted buckets wait once on the final promotion copy.
+	if seed.promotion > 0 {
 		wait_sem := stream.transfer_timeline
-		wait_val := promoted_transfer_val
+		wait_val := seed.promotion
 		gpu_offset := 0
 		bucket_index := 0
 		for bucket_index < len(gpu_buckets) {
@@ -4249,7 +4286,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		wait_transfer: u64
 		for k in 0 ..< batch_n {
 			s := (idx+k)%scratch_slots
-			wait_transfer = max(wait_transfer, scratch_transfer_val[s])
+			wait_transfer = max(wait_transfer, seed.scratch[s])
 		}
 		needs_signal := (idx+scratch_slots) < len(offload_buckets)
 		slot := &batch.expert_submits[slot_index]
@@ -4303,19 +4340,10 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 					break
 				}
 				s := next_idx%scratch_slots
-				stage_slot, stage_ptr, acq_err := vk.transfer_stream_acquire_slot(&executor.ctx, stream)
-				if acq_err != .None {
-					return qwen4_vk_hybrid_vk_failure(executor, acq_err)
-				}
-				qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(offload_buckets[next_idx].expert_id), stage_ptr, 0) or_return
-				val, sub_err := vk.transfer_stream_submit(
-					&executor.ctx, stream, stage_slot,
-					&batch.offload_scratch, u64(s)*executor.slab_stride, executor.slab_stride, sig_val, layer = layer,
-				)
-				if sub_err != .None {
-					return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-				}
-				scratch_transfer_val[s] = val
+				seed.scratch[s] = qwen4_vk_hybrid_batch_stream_expert(
+					executor, stream, &seed, layer, int(offload_buckets[next_idx].expert_id),
+					&batch.offload_scratch, u64(s)*executor.slab_stride, sig_val,
+				) or_return
 			}
 		}
 		idx += batch_n
@@ -4491,11 +4519,8 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	width := cfg.embedding_length
 	layer_data := &executor.layers[layer]
 	routes := &batch.routes
-	moe^ = {start = qwen4_vk_hybrid_tick(executor)}
-	moe.gpu_start = moe.start
-	if mode == .Prefill && layer_data.shared_gpu {
-		qwen4_vk_hybrid_batch_submit_shared(executor, batch, layer, tokens) or_return
-		moe.last_experts = batch.expert_submits[0].buffer
+	if moe.last_experts == nil {
+		moe.start = qwen4_vk_hybrid_tick(executor)
 	}
 	route_start := qwen4_vk_hybrid_tick(executor)
 	router_on_gpu := qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens)
@@ -5029,9 +5054,11 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	split_dense := mode == .Prefill
 	batch.split_submit.phase = .Split
 	combine: Qwen4_Vk_Hybrid_Batch_Combine_Params
+	next_moe: Qwen4_Vk_Hybrid_Batch_Moe
 	for layer in 0 ..= cfg.trunk_block_count {
 		head := layer == cfg.trunk_block_count
-		moe: Qwen4_Vk_Hybrid_Batch_Moe
+		moe := next_moe
+		next_moe = {}
 		if layer > 0 {
 			qwen4_vk_hybrid_batch_moe_begin(executor, batch, layer-1, tokens_count, pool, mode, &moe, &combine) or_return
 			if mode == .Prefill {
@@ -5075,6 +5102,12 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		final_submit := qwen4_vk_hybrid_batch_dense_slot(batch, dense_slot)
 		if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, final_submit); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+		}
+		if mode == .Prefill && !head && executor.layers[layer].shared_gpu {
+			next_moe.start = qwen4_vk_hybrid_tick(executor)
+			next_moe.gpu_start = next_moe.start
+			qwen4_vk_hybrid_batch_submit_shared(executor, batch, layer, tokens_count) or_return
+			next_moe.last_experts = batch.expert_submits[0].buffer
 		}
 		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, final_submit); wait_err != .None {
