@@ -286,6 +286,20 @@ check_unary :: proc(c: ^Checker, id: Node_Id, data: Unary) -> Ty {
 		error_at(c, id, "unknown operator")
 		return poison_ty(c)
 	}
+	if operand.val.kind == .Sym && lanes == 0 {
+		// A symbolic (feature) operand has no concrete value to fold with:
+		// its Const_Val lanes are zero, so folding here would silently
+		// treat it as 0. `!` on a boolean feature becomes a symbolic Not
+		// for the linker to evaluate; other unary ops on a symbolic
+		// operand stay unfolded so the emitter emits the instruction on
+		// the (later resolved) constant instead of the bare operand.
+		if data.op == .LNot {
+			result.val = make_symbolic(c, .Not, operand, operand, result.type)
+		} else {
+			result.val = {}
+		}
+		return result
+	}
 	if operand.comptime && lanes == 0 && operand.val.kind != .None {
 		shape := shape_of_scalar(scalar) if operand.lit == .None else Fold_Shape{class = class_of_lit(operand.lit)}
 		if folded, folds := fold_scalar_unary(data.op, operand.val, shape); folds {

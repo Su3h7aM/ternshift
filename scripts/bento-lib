@@ -1,19 +1,15 @@
 #!/usr/bin/env bash
-#MISE description="Build the pinned Shokado/Bento object and AOT compiler driver"
-#MISE sources=["third_party/shokado/*.c", "third_party/shokado/*.h", "third_party/shokado/std.bento", "third_party/shokado/SHA256SUMS"]
-#MISE outputs=["build/lib/bento.o", "build/bento-compile", "build/shaders/sbc/std.sbc"]
+#MISE description="Build the Shokado/Bento AOT compiler driver and std.sbc"
+#MISE sources=["src/shokado/**/*.odin", "third_party/shokado/std.bento"]
+#MISE outputs=["build/bento-compile", "build/shaders/sbc/std.sbc"]
 set -eu
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-	echo "usage: scripts/bento-lib   (verifies the vendored checksum, builds bento.o and build/bento-compile with \$CC, default clang)"
+	echo "usage: scripts/bento-lib   (builds build/bento-compile from src/shokado/cli and compiles std.bento to std.sbc)"
 	exit 0
 fi
 cd "$(dirname "$0")/.."
-sha256sum -c --quiet third_party/shokado/SHA256SUMS
-mkdir -p build/lib build/shaders/sbc
-cc="${CC:-clang}"
-"$cc" -std=c11 -O2 -DNDEBUG -fPIC -fvisibility=hidden -c \
-	third_party/shokado/bento_shim.c -o build/lib/bento.o
-"$cc" -std=c11 -O2 -DNDEBUG \
-	third_party/shokado/bento_cli.c build/lib/bento.o -lm \
-	-o build/bento-compile
+mkdir -p build/shaders/sbc
+if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado third_party/shokado/std.bento -newer build/bento-compile \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
+	odin build src/shokado/cli -out:build/bento-compile -o:speed
+fi
 ./build/bento-compile --compile-sbc -o build/shaders/sbc/std.sbc third_party/shokado/std.bento

@@ -1,26 +1,7 @@
 package vk
 
-import "core:c"
-import "core:slice"
+import "../shokado"
 import "core:strings"
-
-// ---------------------------------------------------------------------------
-// Minimal C ABI binding for Shokado/Bento (third_party/shokado/bento_shim.h)
-// ---------------------------------------------------------------------------
-
-when RUNTIME_SHADERS {
-	foreign import bento "../../build/lib/bento.o"
-	foreign bento {
-		ternshift_bento_version :: proc "c" () -> cstring ---
-		ternshift_bento_compile_sbc :: proc "c" (
-			name: cstring, source: [^]u8, source_len: c.size_t,
-			imports: [^]C_Bento_Module_Bytes, import_count: c.size_t,
-			import_dirs: [^]cstring, import_dir_count: c.size_t,
-		) -> C_Bento_Result ---
-		ternshift_bento_link_spirv :: proc "c" (modules: [^]C_Bento_Module_Bytes, count: c.size_t, options: ^C_Bento_Spirv_Options) -> C_Bento_Result ---
-		ternshift_bento_result_free :: proc "c" (result: ^C_Bento_Result) ---
-	}
-}
 
 Bento_Gen_Flag :: enum u32 {
 	Opt,
@@ -59,78 +40,38 @@ Bento_Error :: enum u8 {
 	Out_Of_Memory,
 }
 
-@(private)
-C_Bento_Result :: struct {
-	status:      i32,
-	data:        [^]u8,
-	size:        c.size_t,
-	diagnostics: cstring,
-}
-
-@(private)
-C_Bento_Module_Bytes :: struct {
-	data: [^]u8,
-	size: c.size_t,
-}
-
-@(private)
-C_Bento_Feature :: struct {
-	feature: cstring,
-	field:   cstring,
-	value:   cstring,
-}
-
-@(private)
-C_Bento_Spirv_Options :: struct {
-	entry:         cstring,
-	environment:   cstring,
-	flags:         u32,
-	features:      [^]C_Bento_Feature,
-	feature_count: c.size_t,
-}
-
-@(private)
-Proc_Bento_Version :: #type proc "c" () -> cstring
-@(private)
-Proc_Bento_Compile_Sbc :: #type proc "c" (
-	name:             cstring,
-	source:           [^]u8,
-	source_len:       c.size_t,
-	imports:          [^]C_Bento_Module_Bytes,
-	import_count:     c.size_t,
-	import_dirs:      [^]cstring,
-	import_dir_count: c.size_t,
-) -> C_Bento_Result
-@(private)
-Proc_Bento_Link_Spirv :: #type proc "c" (
-	modules:      [^]C_Bento_Module_Bytes,
-	module_count: c.size_t,
-	options:      ^C_Bento_Spirv_Options,
-) -> C_Bento_Result
-@(private)
-Proc_Bento_Result_Free :: #type proc "c" (result: ^C_Bento_Result)
-
+// Bento_Compiler selects the in-process Shokado compiler (src/shokado).
 Bento_Compiler :: struct {
-	version_fn:  Proc_Bento_Version,
-	compile_sbc: Proc_Bento_Compile_Sbc,
-	link_spirv:  Proc_Bento_Link_Spirv,
-	result_free: Proc_Bento_Result_Free,
+	available: bool,
 }
 
 embedded_bento :: proc() -> Bento_Compiler {
-	when RUNTIME_SHADERS {
-		return {ternshift_bento_version, ternshift_bento_compile_sbc, ternshift_bento_link_spirv, ternshift_bento_result_free}
-	} else {
-		return {}
-	}
+	return {available = true}
 }
 
-// Returns the pinned Shokado version reported by the loaded library.
+// Returns the Shokado compiler version.
 bento_compiler_version :: proc(compiler: ^Bento_Compiler) -> string {
-	if compiler == nil || compiler.version_fn == nil {
+	if compiler == nil || !compiler.available {
 		return ""
 	}
-	return string(compiler.version_fn())
+	return shokado.VERSION
+}
+
+@(private)
+bento_error :: proc(err: shokado.Error) -> Bento_Error {
+	switch err {
+	case .None:
+		return .None
+	case .Out_Of_Memory:
+		return .Out_Of_Memory
+	case .Invalid_SPIRV:
+		return .Invalid_SPIRV
+	case .Compile_Failed, .Decode_Failed:
+		return .Compile_Failed
+	case .Link_Failed, .Specialize_Failed, .Interface_Failed, .Lower_Failed, .Emit_Failed:
+		return .Link_Failed
+	}
+	return .Link_Failed
 }
 
 // Compiles Bento source into Shokado IR bytecode (`.sbc`).
@@ -148,55 +89,11 @@ bento_compile_sbc :: proc(
 	diagnostics: string,
 	err: Bento_Error,
 ) {
-	if compiler == nil || compiler.compile_sbc == nil {
+	if compiler == nil || !compiler.available {
 		return nil, "", .Library_Unavailable
 	}
-	c_name := strings.clone_to_cstring(name, context.temp_allocator)
-	c_imports: []C_Bento_Module_Bytes
-	if len(imports) > 0 {
-		c_imports = make([]C_Bento_Module_Bytes, len(imports), context.temp_allocator)
-		for mod, i in imports {
-			c_imports[i] = {data = raw_data(mod), size = c.size_t(len(mod))}
-		}
-	}
-	c_dirs: []cstring
-	if len(import_dirs) > 0 {
-		c_dirs = make([]cstring, len(import_dirs), context.temp_allocator)
-		for dir, i in import_dirs {
-			c_dirs[i] = strings.clone_to_cstring(dir, context.temp_allocator)
-		}
-	}
-
-	res := compiler.compile_sbc(
-		c_name,
-		raw_data(source),
-		c.size_t(len(source)),
-		raw_data(c_imports),
-		c.size_t(len(c_imports)),
-		raw_data(c_dirs),
-		c.size_t(len(c_dirs)),
-	)
-	defer compiler.result_free(&res)
-
-	if res.diagnostics != nil {
-		diag_clone, diag_err := strings.clone(string(res.diagnostics), allocator, loc)
-		if diag_err == nil {
-			diagnostics = diag_clone
-		}
-	}
-	if res.status != 0 {
-		return nil, diagnostics, .Compile_Failed
-	}
-	if res.size > 0 {
-		out, alloc_err := make([]u8, int(res.size), allocator, loc)
-		if alloc_err != nil {
-			delete(diagnostics, allocator, loc)
-			return nil, "", .Out_Of_Memory
-		}
-		copy(out, slice.from_ptr(res.data, int(res.size)))
-		sbc = out
-	}
-	return sbc, diagnostics, .None
+	sbc_bytes, diag, compile_err := shokado.compile_sbc(name, source, imports, import_dirs, allocator)
+	return sbc_bytes, diag, bento_error(compile_err)
 }
 
 // Links `.sbc` modules, instantiates any feature overrides, optimizes, and
@@ -212,61 +109,27 @@ bento_link_spirv :: proc(
 	diagnostics: string,
 	err: Bento_Error,
 ) {
-	if compiler == nil || compiler.link_spirv == nil {
+	if compiler == nil || !compiler.available {
 		return nil, "", .Library_Unavailable
 	}
 	if len(modules) == 0 {
 		return nil, "", .Link_Failed
 	}
-	c_mods := make([]C_Bento_Module_Bytes, len(modules), context.temp_allocator)
-	for mod, i in modules {
-		c_mods[i] = {data = raw_data(mod), size = c.size_t(len(mod))}
-	}
-	c_feats: []C_Bento_Feature
-	if len(options.features) > 0 {
-		c_feats = make([]C_Bento_Feature, len(options.features), context.temp_allocator)
-		for feat, i in options.features {
-			c_feats[i] = {
-				feature = strings.clone_to_cstring(feat.feature, context.temp_allocator),
-				field   = strings.clone_to_cstring(feat.field, context.temp_allocator),
-				value   = strings.clone_to_cstring(feat.value, context.temp_allocator),
-			}
+	features := make([]shokado.Feature_Override, len(options.features), context.temp_allocator)
+	for feat, i in options.features {
+		features[i] = {feature = feat.feature, field = feat.field, value = feat.value}
+		// "module::Feature" names the declaring module.
+		if separator := strings.index(feat.feature, "::"); separator >= 0 {
+			features[i].module = feat.feature[:separator]
+			features[i].feature = feat.feature[separator + 2:]
 		}
 	}
-	c_opts := C_Bento_Spirv_Options {
-		entry         = options.entry != "" ? strings.clone_to_cstring(options.entry, context.temp_allocator) : "main",
-		environment   = options.environment != "" ? strings.clone_to_cstring(options.environment, context.temp_allocator) : "vulkan1.2",
-		flags         = transmute(u32)options.flags,
-		features      = raw_data(c_feats),
-		feature_count = c.size_t(len(c_feats)),
+	opts := shokado.Link_Options {
+		entry       = options.entry != "" ? options.entry : "main",
+		environment = options.environment != "" ? options.environment : "vulkan1.2",
+		flags       = transmute(shokado.Gen_Flags)options.flags,
+		features    = features,
 	}
-
-	res := compiler.link_spirv(raw_data(c_mods), c.size_t(len(c_mods)), &c_opts)
-	defer compiler.result_free(&res)
-
-	if res.diagnostics != nil {
-		diag_clone, diag_err := strings.clone(string(res.diagnostics), allocator, loc)
-		if diag_err == nil {
-			diagnostics = diag_clone
-		}
-	}
-	if res.status != 0 {
-		return nil, diagnostics, .Link_Failed
-	}
-	if res.size < 20 || res.size % 4 != 0 {
-		return nil, diagnostics, .Invalid_SPIRV
-	}
-	out, alloc_err := make([]u8, int(res.size), allocator, loc)
-	if alloc_err != nil {
-		delete(diagnostics, allocator, loc)
-		return nil, "", .Out_Of_Memory
-	}
-	copy(out, slice.from_ptr(res.data, int(res.size)))
-	words := slice.reinterpret([]u32, out)
-	if words[0] != 0x07230203 {
-		delete(out, allocator, loc)
-		return nil, diagnostics, .Invalid_SPIRV
-	}
-	return out, diagnostics, .None
+	spirv_bytes, diag, link_err := shokado.link_spirv(modules, opts, allocator)
+	return spirv_bytes, diag, bento_error(link_err)
 }
-

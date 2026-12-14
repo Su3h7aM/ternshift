@@ -57,6 +57,55 @@ test_link_rejects_bad_input :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_negated_feature_const_if_selects_correct_arm :: proc(t: ^testing.T) {
+	source := `
+feature Spec {
+	Batch: b8,
+}
+struct Bindings {
+	[[storage(0)]] out: [array; _]u32,
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	const if !Spec.Batch {
+		cs.out[0] = 111;
+	} else {
+		cs.out[0] = 222;
+	}
+	const if Spec.Batch {
+		cs.out[1] = 333;
+	} else {
+		cs.out[1] = 444;
+	}
+}
+`
+	sbc_bytes, diagnostics, err := compile_sbc("negated_feature.bento", source)
+	defer delete(sbc_bytes)
+	defer delete(diagnostics)
+	if !testing.expectf(t, err == .None, "compile: %v\n%s", err, diagnostics) { return }
+	contains_word :: proc(bytes: []u8, word: u32) -> bool {
+		words := transmute([]u32)bytes
+		for candidate in words { if candidate == word { return true } }
+		return false
+	}
+	for batch in ([?]bool{true, false}) {
+		features := []Feature_Override{{"", "Spec", "Batch", batch ? "true" : "false"}}
+		spirv_bytes, link_diagnostics, link_err := link_spirv({sbc_bytes}, {entry = "main", features = features})
+		defer delete(spirv_bytes)
+		defer delete(link_diagnostics)
+		if !testing.expectf(t, link_err == .None, "link (Batch=%v): %v\n%s", batch, link_err, link_diagnostics) { return }
+		defer validate_spirv(t, spirv_bytes, "vulkan1.2")
+		if batch {
+			testing.expect(t, !contains_word(spirv_bytes, 111) && contains_word(spirv_bytes, 222), "Batch=true must keep only the negated-else arm")
+			testing.expect(t, contains_word(spirv_bytes, 333) && !contains_word(spirv_bytes, 444), "Batch=true must keep only the positive arm")
+		} else {
+			testing.expect(t, contains_word(spirv_bytes, 111) && !contains_word(spirv_bytes, 222), "Batch=false must keep only the negated arm")
+			testing.expect(t, !contains_word(spirv_bytes, 333) && contains_word(spirv_bytes, 444), "Batch=false must keep only the positive-else arm")
+		}
+	}
+}
+
+@(test)
 test_compile_reports_errors :: proc(t: ^testing.T) {
 	bytes, diagnostics, err := compile_sbc("bad.bento", "this is not bento")
 	defer delete(bytes)

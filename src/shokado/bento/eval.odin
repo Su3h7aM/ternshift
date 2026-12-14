@@ -67,6 +67,9 @@ round_float :: proc(scalar: ir.Scalar, value: f64) -> f64 {
 
 fold_scalar_binary :: proc(op: Token_Kind, a, b: Const_Val, shape: Fold_Shape, scalar: Maybe(ir.Scalar) = nil) -> (result: Const_Val, err: Fold_Error) {
 	if a.kind == .None || b.kind == .None { return {}, .Invalid }
+	// Symbolic (feature) and aggregate values have no concrete lanes to
+	// fold with; their numeric fields are zero and would fold as 0.
+	if a.kind == .Sym || b.kind == .Sym || a.kind == .Agg || b.kind == .Agg { return {}, .Invalid }
 	#partial switch op {
 	case .LAnd: return const_bool(a.i != 0 && b.i != 0), .None
 	case .LOr: return const_bool(a.i != 0 || b.i != 0), .None
@@ -121,7 +124,7 @@ fold_scalar_binary :: proc(op: Token_Kind, a, b: Const_Val, shape: Fold_Shape, s
 }
 
 fold_scalar_unary :: proc(op: Token_Kind, a: Const_Val, shape: Fold_Shape, scalar: Maybe(ir.Scalar) = nil) -> (Const_Val, bool) {
-	if a.kind == .None { return {}, false }
+	if a.kind == .None || a.kind == .Sym || a.kind == .Agg { return {}, false }
 	#partial switch op {
 	case .Sub:
 		if a.kind == .Float { return const_float(-a.f), true }

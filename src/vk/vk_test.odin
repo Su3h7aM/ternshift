@@ -305,7 +305,7 @@ runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
 	defer destroy_shader(&first)
 	properties := shader_properties(first.words)
 	testing.expect_value(t, string(properties.entry), "elementwise")
-	testing.expect_value(t, properties.push_bytes, u32(32))
+	testing.expect_value(t, properties.push_bytes, u32(4))
 	reference, reference_err := load_shader("vec_add.spv")
 	defer destroy_shader(&reference)
 	testing.expect_value(t, reference_err, Vk_Error.None)

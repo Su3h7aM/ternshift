@@ -2,6 +2,7 @@ package spirv
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "../ir"
 
 Emit_Error :: enum {None, Invalid_Target, Invalid_Interface, Invalid_Module, Unsupported}
@@ -260,7 +261,13 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 
 	// Builtin Input variables created lazily during emission join the
 	// interface list for SPIR-V 1.4+.
-	for _, variable in builtins {
+	// Map order is unspecified, so order by id (creation order) to keep the
+	// output deterministic.
+	created := make([dynamic]u32, writer.allocator)
+	defer delete(created)
+	for _, variable in builtins { append(&created, variable) }
+	slice.sort(created[:])
+	for variable in created {
 		found := false
 		for existing in interface_vars { if existing == variable { found = true } }
 		if !found { append(&interface_vars, variable) }

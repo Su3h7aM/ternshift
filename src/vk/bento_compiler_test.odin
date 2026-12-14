@@ -1,5 +1,6 @@
 package vk
 
+import "../shokado"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -9,7 +10,7 @@ import "core:testing"
 test_bento_runtime_compile_link_and_feature_specialize :: proc(t: ^testing.T) {
 	compiler := embedded_bento()
 
-	testing.expect_value(t, bento_compiler_version(&compiler), "0.1.1-alpha")
+	testing.expect_value(t, bento_compiler_version(&compiler), shokado.VERSION)
 
 	// Compile vendored std.bento in-memory so the test needs no prebuilt .sbc files on disk.
 	source_root := filepath.dir(filepath.dir(filepath.dir(#directory)))
