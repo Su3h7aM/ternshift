@@ -222,7 +222,7 @@ feature_matches :: proc(name: string, override: Feature_Override) -> bool {
 @(private)
 bind_features :: proc(
 	overrides: []Feature_Override,
-	modules: []ir.Module,
+	modules: []^ir.Module,
 	diagnostics: ^ir.Diagnostics,
 	allocator: mem.Allocator,
 ) -> (bindings: []link.Feature_Binding, ok: bool) {
@@ -231,9 +231,9 @@ bind_features :: proc(
 	for override in overrides {
 		value := feature_value(override.value)
 		found := false
-		for &module in modules {
+		for module in modules {
 			for feature in module.features {
-				name := ir.name_get(&module, feature.name)
+				name := ir.name_get(module, feature.name)
 				if feature_matches(name, override) {
 					found = true
 					append(&list, link.Feature_Binding{module.id, name, "", value})
@@ -282,18 +282,6 @@ link_spirv :: proc(
 		ir.diagnostic_add(&collected, .Error, {}, "no input modules")
 		return fail(&collected, allocator, .Link_Failed)
 	}
-	version, valid := parse_environment(opts.environment)
-	if !valid {
-		ir.diagnostic_addf(&collected, .Error, {}, "unknown environment '%s' (want vulkan1.2, vulkan1.3 or vulkan1.4)", opts.environment)
-		return fail(&collected, allocator, .Link_Failed)
-	}
-	target_options := spirv_options(version, opts.flags)
-	target, target_valid := spirv.resolve_target(target_options)
-	if !target_valid {
-		ir.diagnostic_add(&collected, .Error, {}, "invalid target environment")
-		return fail(&collected, allocator, .Link_Failed)
-	}
-
 	decoded := make([]ir.Module, len(modules), allocator)
 	count := 0
 	defer {
@@ -313,7 +301,33 @@ link_spirv :: proc(
 	defer delete(inputs, allocator)
 	for &module, index in decoded { inputs[index] = &module }
 
-	bindings, bound := bind_features(opts.features, decoded, &collected, allocator)
+	return link_decoded(inputs, opts, allocator)
+}
+
+// link_decoded runs the link, specialize, optimize, lower and emit stages on
+// decoded modules. It only reads inputs, so concurrent calls may share them.
+@(private)
+link_decoded :: proc(
+	inputs: []^ir.Module,
+	opts: Link_Options,
+	allocator: mem.Allocator,
+) -> (spirv_bytes: []u8, diagnostics: string, err: Error) {
+	collected: ir.Diagnostics
+	ir.diagnostics_init(&collected, allocator)
+	defer ir.diagnostics_destroy(&collected)
+	version, valid := parse_environment(opts.environment)
+	if !valid {
+		ir.diagnostic_addf(&collected, .Error, {}, "unknown environment '%s' (want vulkan1.2, vulkan1.3 or vulkan1.4)", opts.environment)
+		return fail(&collected, allocator, .Link_Failed)
+	}
+	target_options := spirv_options(version, opts.flags)
+	target, target_valid := spirv.resolve_target(target_options)
+	if !target_valid {
+		ir.diagnostic_add(&collected, .Error, {}, "invalid target environment")
+		return fail(&collected, allocator, .Link_Failed)
+	}
+
+	bindings, bound := bind_features(opts.features, inputs, &collected, allocator)
 	if !bound { return fail(&collected, allocator, .Link_Failed) }
 	defer delete(bindings, allocator)
 	link_options := link.Link_Options{entry = opts.entry, export_name = opts.export_name, features = bindings}

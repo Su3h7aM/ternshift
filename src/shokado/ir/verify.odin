@@ -574,15 +574,28 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 	entry_control := make([]Uniformity, len(cfg.idom), state.scratch)
 	reconverges := make([]Block_Id, len(cfg.idom), state.scratch)
 	postdominates := make([]bool, len(cfg.idom), state.scratch)
+	// In DFS preorder a block's dominated subtree is the contiguous range
+	// [index[id], subtree_end[id]); computing the ends once lets each
+	// region scan only its own subtree instead of every block.
+	subtree_end := make([]int, len(cfg.idom), state.scratch)
+	for block, position in cfg.order { subtree_end[block] = position + 1 }
+	for position := len(cfg.order) - 1; position > 0; position -= 1 {
+		block := cfg.order[position]
+		if parent := cfg.idom[block]; parent != 0 && subtree_end[block] > subtree_end[parent] {
+			subtree_end[parent] = subtree_end[block]
+		}
+	}
 	for id in cfg.order {
 		block := block_get(function, id)
 		if block.region.kind == .None || !valid_id(block.region.merge, len(cfg.idom)-1) ||
 		   !dominates(cfg, id, block.region.merge) || cfg.index[block.region.merge] == 0 { continue }
-		for &mark, index in postdominates { mark = dominates(cfg, id, Block_Id(index)) }
+		for position := cfg.index[id] - 1; position < subtree_end[id]; position += 1 {
+			postdominates[cfg.order[position]] = true
+		}
 		postdominates[block.region.merge] = true
 		for changed := true; changed; {
 			changed = false
-			for index := len(cfg.order)-1; index >= cfg.index[id]-1; index -= 1 {
+			for index := subtree_end[id] - 1; index >= cfg.index[id]-1; index -= 1 {
 				block_id := cfg.order[index]
 				if !postdominates[block_id] || block_id == block.region.merge { continue }
 				successors := block_get(function, block_id).edges
@@ -592,6 +605,9 @@ analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG) -> ([]Uniformi
 			}
 		}
 		if postdominates[id] { reconverges[block.region.merge] = id }
+		for position := cfg.index[id] - 1; position < subtree_end[id]; position += 1 {
+			postdominates[cfg.order[position]] = false
+		}
 	}
 	slots := make([]Uniformity, len(function.values) + 1, state.scratch)
 	for param in block_get(function, function.entry).params { values[param.value] = param.uniformity }

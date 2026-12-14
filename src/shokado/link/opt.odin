@@ -141,6 +141,9 @@ opt_resolve :: proc(replacements: []ir.Operand, input: ir.Operand) -> ir.Operand
 
 @(private)
 opt_rewrite :: proc(function: ^ir.Function, replacements: []ir.Operand) {
+	any := false
+	for replacement in replacements { if replacement != nil { any = true; break } }
+	if !any { return }
 	for &operand in function.operands { operand = opt_resolve(replacements, operand) }
 	for &block in function.blocks {
 		for &edge in block.edges {

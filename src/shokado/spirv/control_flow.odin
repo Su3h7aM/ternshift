@@ -179,8 +179,29 @@ live_mask :: proc(ctx: ^Emit_Context, function: ^ir.Function) -> ([]bool, bool) 
 	mask := make([]bool, count, ctx.writer.allocator)
 	ctx.computing[function] = true
 	defer delete_key(&ctx.computing, function)
-	for param, index in entry_block.params {
-		if value_used_calls(function, param.value, false) { mask[index] = true }
+	{
+		// One scan collects every value used outside calls (matching
+		// value_used_calls(..., false)), instead of rescanning per param.
+		used := make([]bool, len(function.values) + 1, ctx.writer.allocator)
+		for inst in function.instructions {
+			if inst.tombstone { continue }
+			if inst.op == .CALL || inst.op == .CALL_CONST { continue }
+			operands, operands_ok := ir.inst_operands(function, inst)
+			if !operands_ok { continue }
+			for operand in operands {
+				if used_value, is_value := operand.(ir.Value_Id); is_value && int(used_value) < len(used) { used[used_value] = true }
+			}
+		}
+		for block in function.blocks {
+			for edge in block.edges {
+				for argument in edge.arguments {
+					if used_value, is_value := argument.(ir.Value_Id); is_value && int(used_value) < len(used) { used[used_value] = true }
+				}
+			}
+		}
+		for param, index in entry_block.params {
+			if int(param.value) < len(used) && used[param.value] { mask[index] = true }
+		}
 	}
 	// Forwarding through calls (and call-like ops whose argument list is
 	// params+contexts): argument i keeps param slot i alive only when

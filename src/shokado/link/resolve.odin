@@ -31,10 +31,12 @@ Remap :: struct {
 	anonymous: ir.Module_Id,
 	concrete: bool,
 	failed: bool,
-	types: map[ir.Type_Id]ir.Type_Id,
-	constants: map[ir.Const_Id]ir.Const_Id,
-	expressions: map[ir.Expr_Id]ir.Expr_Id,
-	spans: map[ir.Span_Id]ir.Span_Id,
+	// Dense remap tables indexed by source id (zero = unvisited,
+	// max = in progress); source ids are bounded by the source tables.
+	types: []ir.Type_Id,
+	constants: []ir.Const_Id,
+	expressions: []ir.Expr_Id,
+	spans: []ir.Span_Id,
 	bindings: map[ir.Type_Id]ir.Generic_Arg,
 	// Constant operands bound to the function being specialized's `const` value
 	// parameters, in parameter order (target-module constants, zero where
@@ -60,10 +62,10 @@ Remap :: struct {
 remap_init :: proc(source, target: ^ir.Module, diagnostics: ^ir.Diagnostics, scratch: mem.Allocator) -> Remap {
 	return {
 		source = source, target = target, diagnostics = diagnostics, scratch = scratch,
-		types = make(map[ir.Type_Id]ir.Type_Id, scratch),
-		constants = make(map[ir.Const_Id]ir.Const_Id, scratch),
-		expressions = make(map[ir.Expr_Id]ir.Expr_Id, scratch),
-		spans = make(map[ir.Span_Id]ir.Span_Id, scratch),
+		types = make([]ir.Type_Id, len(source.types.items) + 1, scratch),
+		constants = make([]ir.Const_Id, len(source.constants.items) + 1, scratch),
+		expressions = make([]ir.Expr_Id, len(source.constants.expressions) + 1, scratch),
+		spans = make([]ir.Span_Id, len(source.spans) + 1, scratch),
 	}
 }
 
@@ -89,10 +91,13 @@ remap_name :: proc(remap: ^Remap, id: ir.Name_Id) -> ir.Name_Id {
 @(private)
 remap_span :: proc(remap: ^Remap, id: ir.Span_Id) -> ir.Span_Id {
 	if id == 0 { return 0 }
-	if result, ok := remap.spans[id]; ok { return result }
-	result := ir.span_add(remap.target, ir.span_get(remap.source, id))
-	remap.spans[id] = result
-	return result
+	if int(id) < len(remap.spans) {
+		if result := remap.spans[id]; result != 0 { return result }
+		result := ir.span_add(remap.target, ir.span_get(remap.source, id))
+		remap.spans[id] = result
+		return result
+	}
+	return ir.span_add(remap.target, ir.span_get(remap.source, id))
 }
 
 @(private)
@@ -137,14 +142,19 @@ const_argument_id :: proc(remap: ^Remap, count: ir.Type_Id) -> (ir.Const_Id, boo
 @(private)
 remap_type :: proc(remap: ^Remap, id: ir.Type_Id) -> ir.Type_Id {
 	if id == 0 || remap.failed { return 0 }
-	if result, ok := remap.types[id]; ok {
-		if result == 0 { remap_error(remap, 0, "recursive type reference during linking") }
-		return result
+	if int(id) < len(remap.types) {
+		if result := remap.types[id]; result != 0 {
+			if result == max(ir.Type_Id) { remap_error(remap, 0, "recursive type reference during linking"); return 0 }
+			return result
+		}
+	} else if mapped, ok := remap.result_types[id]; ok && mapped != 0 {
+		return mapped
 	}
 	if mapped, ok := remap.result_types[id]; ok && mapped != 0 { return mapped }
-	remap.types[id] = 0
+	if int(id) < len(remap.types) { remap.types[id] = max(ir.Type_Id) }
 	result := remap_type_inner(remap, ir.type_get(&remap.source.types, id), id)
-	remap.types[id] = result
+	if int(id) < len(remap.types) { remap.types[id] = result }
+	else if result != 0 && remap.result_types == nil { remap.result_types = make(map[ir.Type_Id]ir.Type_Id, remap.scratch); remap.result_types[id] = result }
 	if result == 0 { remap_error(remap, 0, "could not resolve type during linking") }
 	return result
 }
@@ -291,11 +301,13 @@ remap_argument :: proc(remap: ^Remap, arg: ir.Generic_Arg) -> ir.Generic_Arg {
 @(private)
 remap_constant :: proc(remap: ^Remap, id: ir.Const_Id) -> ir.Const_Id {
 	if id == 0 || remap.failed { return 0 }
-	if result, ok := remap.constants[id]; ok {
-		if result == 0 { remap_error(remap, 0, "recursive constant reference during linking") }
-		return result
+	if int(id) < len(remap.constants) {
+		if result := remap.constants[id]; result != 0 {
+			if result == max(ir.Const_Id) { remap_error(remap, 0, "recursive constant reference during linking"); return 0 }
+			return result
+		}
+		remap.constants[id] = max(ir.Const_Id)
 	}
-	remap.constants[id] = 0
 	constant := ir.const_get(&remap.source.constants, id)
 	type := remap_type(remap, constant.type)
 	result: ir.Const_Id
@@ -306,20 +318,25 @@ remap_constant :: proc(remap: ^Remap, id: ir.Const_Id) -> ir.Const_Id {
 		if ok { constant.value = remap_expression(remap, expr) }
 		result = ir.const_intern(&remap.target.constants, &remap.target.types, type, constant.value)
 	}
-	remap.constants[id] = result
+	if int(id) < len(remap.constants) { remap.constants[id] = result }
 	if result == 0 { remap_error(remap, 0, "could not resolve constant during linking") }
 	return result
 }
 
 @(private)
 remap_expression :: proc(remap: ^Remap, id: ir.Expr_Id) -> ir.Expr_Id {
-	if result, ok := remap.expressions[id]; ok { return result }
+	if int(id) < len(remap.expressions) {
+		if result := remap.expressions[id]; result != 0 {
+			if result == max(ir.Expr_Id) { return 0 }
+			return result
+		}
+	}
 	expr, ok := ir.feature_expr_get(&remap.source.constants, id)
 	if !ok { return 0 }
 	expr.feature = lookup(remap.features, expr.feature)
 	for &operand in expr.operands { operand = remap_constant(remap, operand) }
 	result := ir.feature_expr_intern(&remap.target.constants, expr)
-	remap.expressions[id] = result
+	if int(id) < len(remap.expressions) { remap.expressions[id] = result if result != 0 else max(ir.Expr_Id) }
 	return result
 }
 
@@ -551,6 +568,32 @@ resolve_modules :: proc(inputs: []^ir.Module, options: Link_Options, output: ^ir
 	scratch := mem.dynamic_arena_allocator(&arena)
 	ir.module_init(output, allocator = allocator)
 	defer if !ok { ir.module_destroy(output) }
+	// Size the output tables from the inputs so interning does not
+	// repeatedly grow (and rehash) them while resolving.
+	{
+		names, spans, types, consts, globals, features, functions, exports, entries: int
+		for input in inputs {
+			if input == nil { continue }
+			names += len(input.names); spans += len(input.spans)
+			types += len(input.types.items); consts += len(input.constants.items)
+			globals += len(input.globals); features += len(input.features)
+			functions += len(input.functions); exports += len(input.exports); entries += len(input.entry_points)
+		}
+		_ = reserve(&output.names, names)
+		_ = reserve(&output.name_ids, names)
+		_ = reserve(&output.spans, spans)
+		_ = reserve(&output.types.items, types)
+		_ = reserve(&output.types.keys, types)
+		_ = reserve(&output.types.next, types)
+		_ = reserve(&output.constants.items, consts)
+		_ = reserve(&output.constants.buckets, consts)
+		_ = reserve(&output.constants.next, consts)
+		_ = reserve(&output.globals, globals)
+		_ = reserve(&output.features, features)
+		_ = reserve(&output.functions, functions)
+		_ = reserve(&output.exports, exports)
+		_ = reserve(&output.entry_points, entries)
+	}
 	remaps := make([]Remap, len(inputs), scratch)
 	modules := make(map[ir.Module_Id]int, scratch)
 	for input, index in inputs {
@@ -798,10 +841,15 @@ copy_function :: proc(remap: ^Remap, source, target: ^ir.Function) {
 	target.definition, target.primitive, target.intrinsic = source.definition, source.primitive, source.intrinsic
 	target.entry, target.math, target.span = source.entry, source.math, remap_span(remap, source.span)
 	allocator := target.allocator
+	_ = reserve(&target.blocks, len(source.blocks))
+	_ = reserve(&target.values, len(source.values))
+	_ = reserve(&target.instructions, len(source.instructions))
+	_ = reserve(&target.operands, len(source.operands))
 	append(&target.blocks, ..source.blocks[:])
 	append(&target.values, ..source.values[:])
 	append(&target.instructions, ..source.instructions[:])
-	for operand in source.operands { append(&target.operands, copy_operand(remap, operand)) }
+	resize(&target.operands, len(source.operands))
+	for operand, index in source.operands { target.operands[index] = copy_operand(remap, operand) }
 	for &value in target.values { value.type = remap_type(remap, value.type) }
 	for &inst in target.instructions {
 		inst.type = remap_type(remap, inst.type)

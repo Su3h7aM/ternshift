@@ -103,6 +103,8 @@ rd_enum_u8 :: proc(r: ^Reader, count: u32) -> u8 { v := rd_u8(r); if u32(v) >= c
 dec_names :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 4) { return r.err }
+	_ = reserve(&mod.names, int(count))
+	_ = reserve(&mod.name_ids, int(count))
 	for i in 0 ..< int(count) {
 		length := rd_u32(r)
 		if r.err != .None { return r.err }
@@ -118,6 +120,7 @@ dec_names :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 dec_spans :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 20) { return r.err }
+	_ = reserve(&mod.spans, int(count))
 	for _ in 0 ..< int(count) {
 		file_id := rd_u32(r); start := rd_u32(r); end := rd_u32(r); line := rd_u32(r); column := rd_u32(r)
 		if r.err != .None { return r.err }
@@ -139,6 +142,9 @@ check_id :: proc(id: u32, count: int) -> bool { return id <= u32(count) }
 dec_types :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 1) { return r.err }
+	_ = reserve(&mod.types.items, int(count))
+	_ = reserve(&mod.types.next, int(count))
+	_ = reserve(&mod.types.keys, int(count))
 	for index in 0 ..< int(count) {
 		item, err := dec_type(mod, r)
 		if err != .None { return err }
@@ -358,6 +364,9 @@ dec_constants :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	}
 	count := rd_u32(r)
 	if !need(r, count, 5) { return r.err }
+	_ = reserve(&mod.constants.items, int(count))
+	_ = reserve(&mod.constants.next, int(count))
+	_ = reserve(&mod.constants.buckets, int(count))
 	for index in 0 ..< int(count) {
 		type_id := rd_u32(r)
 		tag := rd_tag(r, 2)
@@ -384,6 +393,8 @@ dec_constants :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 dec_exprs_raw :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 17) { return r.err }
+	_ = reserve(&mod.constants.expressions, int(count))
+	_ = reserve(&mod.constants.expr_ids, int(count))
 	for _ in 0 ..< int(count) {
 		op_raw := rd_enum_u8(r, 7); feature := rd_u32(r)
 		operands: [3]ir.Const_Id
@@ -399,6 +410,7 @@ dec_exprs_raw :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 dec_tables :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	gcount := rd_u32(r)
 	if !need(r, gcount, 28) { return r.err }
+	_ = reserve(&mod.globals, int(gcount))
 	for _ in 0 ..< int(gcount) {
 		name := rd_u32(r); type_id := rd_u32(r); feature := rd_u32(r); initializer := rd_u32(r); span := rd_u32(r); access := rd_enum_u8(r, 3); zero_init := rd_bool(r)
 		tag := rd_tag(r, 4)
@@ -423,6 +435,7 @@ dec_tables :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 dec_features_imports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	fcount := rd_u32(r)
 	if !need(r, fcount, 16) { return r.err }
+	_ = reserve(&mod.features, int(fcount))
 	for _ in 0 ..< int(fcount) {
 		name := rd_u32(r); type_id := rd_u32(r); default_value := rd_u32(r); span := rd_u32(r)
 		if r.err != .None { return r.err }
@@ -432,6 +445,7 @@ dec_features_imports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	}
 	icount := rd_u32(r)
 	if !need(r, icount, 16) { return r.err }
+	_ = reserve(&mod.imports, int(icount))
 	for _ in 0 ..< int(icount) {
 		module_id := rd_u32(r); name := rd_u32(r); alias := rd_u32(r); span := rd_u32(r)
 		if r.err != .None { return r.err }
@@ -444,6 +458,7 @@ dec_features_imports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 dec_functions :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 26) { return r.err }
+	_ = reserve(&mod.functions, int(count))
 	for index in 0 ..< int(count) {
 		if err := dec_function(mod, r); err != .None { return err }
 		_ = index
@@ -474,6 +489,7 @@ dec_function :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 dec_values :: proc(f: ^ir.Function, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 16) { return r.err }
+	_ = reserve(&f.values, int(count))
 	for _ in 0 ..< int(count) {
 		type_id := rd_u32(r); block := rd_u32(r); inst := rd_u32(r); param := rd_i32(r)
 		if r.err != .None { return r.err }
@@ -485,6 +501,7 @@ dec_values :: proc(f: ^ir.Function, r: ^Reader) -> Error {
 dec_operands_table :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 5) { return r.err }
+	_ = reserve(&f.operands, int(count))
 	for _ in 0 ..< int(count) {
 		operand, err := dec_operand(r, f, mod)
 		if err != .None { return err }
@@ -496,6 +513,7 @@ dec_operands_table :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Erro
 dec_instructions :: proc(mod: ^ir.Module, f: ^ir.Function, r: ^Reader, nvalues: int) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 41) { return r.err }
+	_ = reserve(&f.instructions, int(count))
 	for _ in 0 ..< int(count) {
 		raw_op := rd_u32(r); op, ok := valid_op(raw_op); if !ok { return .Invalid_Opcode }
 		type_id := rd_u32(r); result := rd_u32(r); secondary_type := rd_u32(r); secondary_result := rd_u32(r)
@@ -547,6 +565,7 @@ dec_operand :: proc(r: ^Reader, f: ^ir.Function, mod: ^ir.Module) -> (ir.Operand
 dec_blocks :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 21) { return r.err }
+	_ = reserve(&f.blocks, int(count))
 	for _ in 0 ..< int(count) {
 		name := rd_u32(r); terminator := rd_u32(r); span := rd_u32(r); region_kind := rd_enum_u8(r, u32(len(ir.Region_Kind))); merge := rd_u32(r); cont := rd_u32(r)
 		scope := rd_enum_u8(r, u32(len(ir.Uniformity)))
@@ -554,6 +573,7 @@ dec_blocks :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 		block := ir.Block{name = ir.Name_Id(name), params = make([dynamic]ir.Block_Param, f.allocator), instructions = make([dynamic]ir.Inst_Id, f.allocator), terminator = ir.Inst_Id(terminator), region = ir.Region{kind = ir.Region_Kind(region_kind), merge = ir.Block_Id(merge), continue_block = ir.Block_Id(cont), scope = ir.Uniformity(scope)}, span = ir.Span_Id(span)}
 		param_count := rd_u32(r)
 		if !need(r, param_count, 13) { return r.err }
+		_ = reserve(&block.params, int(param_count))
 		for i in 0 ..< int(param_count) {
 			value := rd_u32(r); type_id := rd_u32(r); uniformity := rd_enum_u8(r, 4); pspan := rd_u32(r)
 			if r.err != .None { return r.err }
@@ -562,6 +582,7 @@ dec_blocks :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 		}
 		inst_count := rd_u32(r)
 		if !need(r, inst_count, 4) { return r.err }
+		_ = reserve(&block.instructions, int(inst_count))
 		for _ in 0 ..< int(inst_count) { append(&block.instructions, ir.Inst_Id(rd_u32(r))) }
 		if r.err != .None { return r.err }
 		edge_count := rd_u32(r)
@@ -587,6 +608,7 @@ dec_blocks :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 dec_exports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 13) { return r.err }
+	_ = reserve(&mod.exports, int(count))
 	for _ in 0 ..< int(count) {
 		name := rd_u32(r); span := rd_u32(r); tag := rd_tag(r, 2)
 		if r.err != .None { return r.err }
@@ -602,6 +624,7 @@ dec_exports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	}
 	ecount := rd_u32(r)
 	if !need(r, ecount, 25) { return r.err }
+	_ = reserve(&mod.entry_points, int(ecount))
 	for _ in 0 ..< int(ecount) {
 		func_id := rd_u32(r); export_name := rd_u32(r); stage := rd_enum_u8(r, 3); limit := rd_u32(r); span := rd_u32(r)
 		size: ir.Local_Size

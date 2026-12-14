@@ -13,6 +13,25 @@ encode :: proc(mod: ^ir.Module, allocator := context.allocator) -> ([]u8, Error)
 	sections: [SECTION_COUNT][dynamic]u8
 	for i in 0 ..< SECTION_COUNT { sections[i] = make([dynamic]u8, allocator) }
 	defer for i in 0 ..< SECTION_COUNT { delete(sections[i]) }
+	// Pre-size section buffers from table counts so encoding does not
+	// repeatedly grow (and copy) the large functions section.
+	{
+		names_bytes := 4
+		for name in mod.names { names_bytes += 4 + len(name) }
+		_ = reserve(&sections[(int(Section_Tag.Meta) - 1)], 4)
+		_ = reserve(&sections[(int(Section_Tag.Names) - 1)], names_bytes)
+		_ = reserve(&sections[(int(Section_Tag.Spans) - 1)], 4 + 20 * len(mod.spans))
+		_ = reserve(&sections[(int(Section_Tag.Types) - 1)], 4 + 24 * len(mod.types.items))
+		_ = reserve(&sections[(int(Section_Tag.Constants) - 1)], 8 + 17 * len(mod.constants.expressions) + 16 * len(mod.constants.items))
+		_ = reserve(&sections[(int(Section_Tag.Tables) - 1)], 12 + 40 * len(mod.globals) + 16 * len(mod.features) + 20 * len(mod.imports))
+		fn_bytes := 4
+		for f in mod.functions {
+			fn_bytes += 26 + 16 * len(f.values) + 5 * len(f.operands) + 41 * len(f.instructions) + 21 * len(f.blocks)
+			for block in f.blocks { fn_bytes += 13 * len(block.params) + 4 * len(block.instructions) + 8 * len(block.edges) }
+		}
+		_ = reserve(&sections[(int(Section_Tag.Functions) - 1)], fn_bytes)
+		_ = reserve(&sections[(int(Section_Tag.Exports) - 1)], 8 + 13 * len(mod.exports) + 25 * len(mod.entry_points))
+	}
 	enc_meta(&sections[(int(Section_Tag.Meta) - 1)], mod)
 	enc_names(&sections[(int(Section_Tag.Names) - 1)], mod)
 	enc_spans(&sections[(int(Section_Tag.Spans) - 1)], mod)
@@ -25,6 +44,7 @@ encode :: proc(mod: ^ir.Module, allocator := context.allocator) -> ([]u8, Error)
 	total := HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE
 	for section in sections { total += len(section) }
 	out := make([dynamic]u8, allocator)
+	_ = reserve(&out, total)
 	defer if len(out) == 0 { delete(out) }
 	magic := MAGIC
 	append_bytes(&out, magic[:])

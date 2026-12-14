@@ -85,6 +85,20 @@ specialize_module :: proc(input: ^ir.Module, options: Link_Options, output: ^ir.
 	scratch := mem.dynamic_arena_allocator(&arena)
 	ir.module_init(output, input.id, allocator)
 	defer if !ok { ir.module_destroy(output) }
+	// Specialization may unroll const loops, so size the output tables
+	// generously from the source to avoid repeated growth and rehashing.
+	_ = reserve(&output.names, len(input.names))
+	_ = reserve(&output.name_ids, len(input.names))
+	_ = reserve(&output.spans, len(input.spans))
+	_ = reserve(&output.types.items, len(input.types.items))
+	_ = reserve(&output.types.keys, len(input.types.items))
+	_ = reserve(&output.types.next, len(input.types.items))
+	_ = reserve(&output.constants.items, len(input.constants.items))
+	_ = reserve(&output.constants.buckets, len(input.constants.items))
+	_ = reserve(&output.constants.next, len(input.constants.items))
+	_ = reserve(&output.globals, len(input.globals))
+	_ = reserve(&output.features, len(input.features))
+	_ = reserve(&output.functions, len(input.functions) * 2 + 16)
 	entry := select_entry(input, options.entry, diagnostics) or_return
 	state := Specializer{
 		base = remap_init(input, output, diagnostics, scratch),
@@ -313,13 +327,24 @@ satisfies_bound :: proc(types: ^ir.Type_Table, id: ir.Type_Id, bound: ir.Bound) 
 specialize_body :: proc(state: ^Specializer, remap: Remap, source, target: ^ir.Function,
                         const_arguments: []ir.Const_Id = nil) -> bool {
 	scratch := remap.scratch
+	_ = reserve(&target.blocks, len(source.blocks))
+	_ = reserve(&target.values, len(source.values))
+	_ = reserve(&target.instructions, len(source.instructions))
+	_ = reserve(&target.operands, len(source.operands))
+	work := make([dynamic]Block_Key, 0, len(source.blocks), scratch)
+	blocks := make(map[Block_Key]Block_Clone, scratch)
+	_ = reserve(&blocks, len(source.blocks) + 1)
+	values := make(map[Value_Key]ir.Operand, scratch)
+	_ = reserve(&values, len(source.values) + 1)
+	known := make(map[ir.Value_Id]ir.Const_Id, scratch)
+	_ = reserve(&known, len(source.values) + 1)
 	clone := Function_Clone{
 		state = state, remap = remap, source = source, target = target,
 		entry_constants = const_arguments,
-		work = make([dynamic]Block_Key, scratch),
-		blocks = make(map[Block_Key]Block_Clone, scratch),
-		values = make(map[Value_Key]ir.Operand, scratch),
-		known = make(map[ir.Value_Id]ir.Const_Id, scratch),
+		work = work,
+		blocks = blocks,
+		values = values,
+		known = known,
 		predecessors = make([]int, len(source.blocks)+1, scratch),
 		const_merges = make([]bool, len(source.blocks)+1, scratch),
 	}

@@ -68,16 +68,28 @@ compile_kernel() {
   "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$SBC_DIR/${name}.sbc" "shaders/kernels/${name}.bento"
 }
 
+manifest=$(mktemp)
+trap 'rm -f -- "$manifest"' EXIT
+batch_flags=()
+if [[ $version == 1.4 ]]; then
+  batch_flags=(--vk-subgroup-rotate --vk-signed-zero-inf-nan-preserve)
+fi
+
+# finish_batch links all collected jobs across every CPU core, then validates the outputs in parallel.
+finish_batch() {
+  [[ $version != runtime ]] || return 0
+  "$BENTO" --link-batch "$manifest" --env="vulkan$version" "${batch_flags[@]}"
+  cut -f1 "$manifest" | xargs -P "$(nproc)" -n 1 spirv-val --target-env "vulkan$version"
+}
+
 link_spv() {
   local out="$1"
   shift
   if [[ $version != runtime ]]; then
-    local flags=()
-    if [[ $version == 1.4 ]]; then
-      flags=(--vk-subgroup-rotate --vk-signed-zero-inf-nan-preserve)
-    fi
-    "$BENTO" --link-spirv --env="vulkan$version" -o "$OUT_DIR/$out" "${flags[@]}" "$@"
-    spirv-val --target-env "vulkan$version" "$OUT_DIR/$out"
+    # Collected into a manifest; finish_batch links and validates everything at once.
+    printf '%s' "$OUT_DIR/$out" >> "$manifest"
+    printf '\t%s' "$@" >> "$manifest"
+    printf '\n' >> "$manifest"
     return
   fi
   local arg digest
@@ -119,4 +131,5 @@ for unit_script in scripts/lib/shaders/*.sh; do
   # shellcheck disable=SC1090
   source "$unit_script"
 done
+finish_batch
 echo "$version" > "$stamp"

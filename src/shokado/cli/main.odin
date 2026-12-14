@@ -4,16 +4,22 @@
 //	bento-compile --link-spirv [--entry=NAME] [--export=NAME] [--env=vulkan1.2|1.3|1.4]
 //	              [--feature=F.K=V]... [--no-opt] [--strict-math] [--fast-math] [--vk-*]
 //	              -o out.spv a.sbc...
+//	bento-compile --link-batch manifest [--jobs=N] [--env=...] [--vk-*] [--no-opt] [--strict-math] [--fast-math]
+//
+// A manifest has one job per line: out_path, then tab-separated --entry=, --export=,
+// --feature= and `.sbc` arguments. Each `.sbc` file is read and decoded once.
 package main
 
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "../"
 
 USAGE :: `usage:
   bento-compile --compile-sbc [-I dir]... -o out.sbc in.bento
   bento-compile --link-spirv [--entry=main] [--export=NAME] [--env=vulkan1.2] [--feature=F.K=V]... [--no-opt] [--strict-math] [--fast-math] [--vk-*] -o out.spv a.sbc...
+  bento-compile --link-batch manifest [--jobs=N] [--env=vulkan1.2] [--no-opt] [--strict-math] [--fast-math] [--vk-*]
 `
 
 VK_FLAGS :: [?]struct {
@@ -39,6 +45,8 @@ main :: proc() {
 
 run :: proc(args: []string) -> int {
 	mode_sbc, mode_spirv: bool
+	manifest: string
+	jobs: int
 	out_path: string
 	opts := shokado.Link_Options{entry = "main", environment = "vulkan1.2", flags = shokado.DEFAULT_FLAGS}
 	import_dirs: [dynamic]string
@@ -53,6 +61,16 @@ run :: proc(args: []string) -> int {
 		switch {
 		case arg == "--compile-sbc": mode_sbc = true
 		case arg == "--link-spirv": mode_spirv = true
+		case arg == "--link-batch" && index + 1 < len(args):
+			index += 1
+			manifest = args[index]
+		case strings.has_prefix(arg, "--jobs="):
+			value, ok := strconv.parse_int(arg[len("--jobs="):])
+			if !ok || value < 0 {
+				fmt.eprintfln("bento-compile: bad --jobs '%s'", arg[len("--jobs="):])
+				return 2
+			}
+			jobs = value
 		case arg == "-o" && index + 1 < len(args):
 			index += 1
 			out_path = args[index]
@@ -91,6 +109,8 @@ run :: proc(args: []string) -> int {
 	opts.features = features[:]
 
 	switch {
+	case manifest != "" && !mode_sbc && !mode_spirv && len(inputs) == 0 && out_path == "":
+		return link_batch(manifest, jobs, opts)
 	case mode_sbc && !mode_spirv && len(inputs) == 1 && out_path != "":
 		return compile(inputs[0], out_path, import_dirs[:])
 	case mode_spirv && !mode_sbc && len(inputs) >= 1 && out_path != "":
@@ -141,6 +161,114 @@ link :: proc(inputs: []string, out_path: string, opts: shokado.Link_Options) -> 
 		return 1
 	}
 	return write(out_path, spirv_bytes)
+}
+
+// link_batch links every job of a manifest across all CPU cores.
+link_batch :: proc(manifest_path: string, workers: int, base: shokado.Link_Options) -> int {
+	text, read_err := os.read_entire_file(manifest_path, context.allocator)
+	if read_err != nil {
+		fmt.eprintfln("bento-compile: cannot open '%s'", manifest_path)
+		return 1
+	}
+	defer delete(text)
+
+	paths: [dynamic]string // unique `.sbc` paths, indexed like modules
+	path_index := make(map[string]int)
+	jobs: [dynamic]shokado.Batch_Link_Job
+	outputs: [dynamic]string
+	features: [dynamic][]shokado.Feature_Override
+	indices: [dynamic][]int
+	defer {
+		for item in features { delete(item) }
+		for item in indices { delete(item) }
+		delete(features)
+		delete(indices)
+		delete(jobs)
+		delete(outputs)
+		delete(paths)
+		delete(path_index)
+	}
+
+	rest := string(text)
+	for raw in strings.split_lines_iterator(&rest) {
+		line := strings.trim_right(raw, "\r")
+		if line == "" { continue }
+		fields := strings.split(line, "\t")
+		defer delete(fields)
+		job := shokado.Batch_Link_Job{name = fields[0], opts = base}
+		job.opts.entry = "main"
+		overrides: [dynamic]shokado.Feature_Override
+		module_indices: [dynamic]int
+		for arg in fields[1:] {
+			switch {
+			case arg == "": continue
+			case strings.has_prefix(arg, "--entry="): job.opts.entry = arg[len("--entry="):]
+			case strings.has_prefix(arg, "--export="): job.opts.export_name = arg[len("--export="):]
+			case strings.has_prefix(arg, "--feature="):
+				override, ok := shokado.parse_feature_override(arg[len("--feature="):])
+				if !ok {
+					fmt.eprintfln("bento-compile: bad --feature '%s' (want Name.Field=Value)", arg[len("--feature="):])
+					delete(overrides)
+					delete(module_indices)
+					return 2
+				}
+				append(&overrides, override)
+			case strings.has_prefix(arg, "-"):
+				fmt.eprintfln("bento-compile: unknown manifest option '%s'", arg)
+				delete(overrides)
+				delete(module_indices)
+				return 2
+			case:
+				slot, known := path_index[arg]
+				if !known {
+					slot = len(paths)
+					path_index[arg] = slot
+					append(&paths, arg)
+				}
+				append(&module_indices, slot)
+			}
+		}
+		job.opts.features = overrides[:]
+		job.module_indices = module_indices[:]
+		append(&features, overrides[:])
+		append(&indices, module_indices[:])
+		append(&jobs, job)
+		append(&outputs, fields[0])
+	}
+	// The fields slices alias text, which outlives the batch; the strings in
+	// paths and outputs do too.
+
+	modules := make([][]u8, len(paths))
+	defer {
+		for module in modules { delete(module) }
+		delete(modules)
+	}
+	for path, index in paths {
+		bytes, err := os.read_entire_file(path, context.allocator)
+		if err != nil {
+			fmt.eprintfln("bento-compile: cannot open '%s'", path)
+			return 1
+		}
+		modules[index] = bytes
+	}
+
+	results := shokado.link_spirv_batch(modules, jobs[:], workers)
+	defer shokado.batch_results_destroy(results)
+	failed := 0
+	for result, index in results {
+		fmt.eprint(result.diagnostics)
+		if result.err != .None {
+			fmt.eprintfln("bento-compile: link/spirv failed for '%s' (%v)", outputs[index], result.err)
+			failed += 1
+			continue
+		}
+		if write(outputs[index], result.spirv) != 0 { failed += 1 }
+	}
+	if failed > 0 {
+		fmt.eprintfln("bento-compile: %d of %d jobs failed", failed, len(results))
+		return 1
+	}
+	return 0
 }
 
 write :: proc(path: string, data: []u8) -> int {

@@ -385,9 +385,43 @@ opt_inline_emit :: proc(builder: ^ir.Builder, inst: ir.Inst, operands, values: [
 @(private)
 Opt_Use :: struct {block: ir.Block_Id, inst: ir.Inst_Id, slot: int}
 
+// Flat per-value use lists: starts[v]..starts[v+1] in items, in the
+// original encounter order. One allocation replaces one dynamic per value.
 @(private)
-opt_uses :: proc(function: ^ir.Function, scratch: mem.Allocator) -> [][dynamic]Opt_Use {
-	uses := make([][dynamic]Opt_Use, len(function.values)+1, scratch)
+Opt_Uses :: struct {
+	starts: []int,
+	items: []Opt_Use,
+}
+
+@(private)
+opt_uses_of :: proc(uses: ^Opt_Uses, value: ir.Value_Id) -> []Opt_Use {
+	if int(value) + 1 >= len(uses.starts) { return nil }
+	return uses.items[uses.starts[value]:uses.starts[value + 1]]
+}
+
+@(private)
+opt_uses :: proc(function: ^ir.Function, scratch: mem.Allocator) -> Opt_Uses {
+	counts := make([]int, len(function.values) + 1, scratch)
+	for block in function.blocks {
+		for id in block.instructions {
+			inst := ir.inst_get(function, id)
+			if inst == nil { continue }
+			args, _ := ir.inst_operands(function, inst^)
+			for arg in args {
+				if value, ok := arg.(ir.Value_Id); ok && int(value) < len(counts) { counts[value] += 1 }
+			}
+		}
+		for edge in block.edges {
+			for arg in edge.arguments {
+				if value, ok := arg.(ir.Value_Id); ok && int(value) < len(counts) { counts[value] += 1 }
+			}
+		}
+	}
+	starts := make([]int, len(counts) + 1, scratch)
+	for count, value in counts { starts[value + 1] = starts[value] + count }
+	uses := Opt_Uses{starts = starts, items = make([]Opt_Use, starts[len(counts)], scratch)}
+	cursors := make([]int, len(counts), scratch)
+	copy(cursors, starts)
 	for block, index in function.blocks {
 		block_id := ir.Block_Id(index+1)
 		for id in block.instructions {
@@ -395,17 +429,17 @@ opt_uses :: proc(function: ^ir.Function, scratch: mem.Allocator) -> [][dynamic]O
 			if inst == nil { continue }
 			args, _ := ir.inst_operands(function, inst^)
 			for arg, slot in args {
-				if value, ok := arg.(ir.Value_Id); ok {
-					uses[value].allocator = scratch
-					append(&uses[value], Opt_Use{block_id, id, slot})
+				if value, ok := arg.(ir.Value_Id); ok && int(value) < len(counts) {
+					uses.items[cursors[value]] = Opt_Use{block_id, id, slot}
+					cursors[value] += 1
 				}
 			}
 		}
 		for edge in block.edges {
 			for arg, slot in edge.arguments {
-				if value, ok := arg.(ir.Value_Id); ok {
-					uses[value].allocator = scratch
-					append(&uses[value], Opt_Use{block_id, 0, slot})
+				if value, ok := arg.(ir.Value_Id); ok && int(value) < len(counts) {
+					uses.items[cursors[value]] = Opt_Use{block_id, 0, slot}
+					cursors[value] += 1
 				}
 			}
 		}
@@ -447,7 +481,7 @@ opt_mem2reg :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scrat
 		if cfg.index[owner] == 0 { continue }
 		clear(&work)
 		for &item in flow { item = {} }
-		accesses := uses[inst.result][:]
+		accesses := opt_uses_of(&uses, inst.result)
 		valid := true
 		for use in accesses {
 			if !opt_direct_memory(function, use) || cfg.index[use.block] == 0 {
@@ -573,9 +607,9 @@ opt_sroa_access :: proc(mod: ^ir.Module, function: ^ir.Function, use: Opt_Use, c
 }
 
 @(private)
-opt_sroa_safe :: proc(mod: ^ir.Module, function: ^ir.Function, uses: [][dynamic]Opt_Use, value: ir.Value_Id,
+opt_sroa_safe :: proc(mod: ^ir.Module, function: ^ir.Function, uses: ^Opt_Uses, value: ir.Value_Id,
                       count, depth: int) -> bool {
-	for use in uses[value] {
+	for use in opt_uses_of(uses, value) {
 		if opt_direct_memory(function, use) { continue }
 		if depth == 0 { return false }
 		if _, ok := opt_sroa_access(mod, function, use, count); !ok { return false }
@@ -600,8 +634,8 @@ opt_sroa_layer :: proc(mod: ^ir.Module, function: ^ir.Function, first, limit: in
 		members: [SROA_LIMIT]ir.Type_Id
 		count := opt_sroa_members(mod, type, &members)
 		if count == 0 { continue }
-		if !opt_sroa_safe(mod, function, uses, alloca.result, count, SROA_DEPTH) { continue }
-		root_uses := uses[alloca.result]
+		if !opt_sroa_safe(mod, function, &uses, alloca.result, count, SROA_DEPTH) { continue }
+		root_uses := opt_uses_of(&uses, alloca.result)
 		used: [SROA_LIMIT]bool
 		split, whole := false, false
 		for use in root_uses {
@@ -694,7 +728,7 @@ opt_local_memory :: proc(mod: ^ir.Module, function: ^ir.Function, scratch: mem.A
 	replacements := make([]ir.Operand, len(function.values)+1, scratch)
 	for inst in function.instructions {
 		if _, ok := opt_thread_alloca(mod, inst); !ok { continue }
-		accesses := uses[inst.result]
+		accesses := opt_uses_of(&uses, inst.result)
 		local := true
 		for use in accesses {
 			if !opt_direct_memory(function, use) { local = false; break }
