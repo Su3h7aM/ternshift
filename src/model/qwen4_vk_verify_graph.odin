@@ -304,12 +304,30 @@ qwen4_vk_verify_graph_readback :: proc(graph: ^Qwen4_Vk_Verify_Graph, layer: int
 }
 
 @(private)
-qwen4_vk_verify_graph_build_misses :: proc(routes: ^Qwen4_Batch_Routes, tokens: int, misses: []Qwen4_Vk_Verify_Miss) -> bool {
+qwen4_vk_verify_graph_build_misses :: proc(
+	routes: ^Qwen4_Batch_Routes,
+	tokens: int,
+	misses: []Qwen4_Vk_Verify_Miss,
+	seen: []u8 = nil,
+) -> bool {
 	qwen4_batch_routes_clear(routes)
 	total := tokens*routes.top_k
+	if seen != nil {
+		if len(seen) < total {
+			return false
+		}
+		mem.zero_slice(seen[:total])
+	}
 	for miss in misses {
 		if int(miss.expert) >= routes.n_experts || int(miss.index) >= total {
 			return false
+		}
+		if seen != nil {
+			index := int(miss.index)
+			if seen[index] != 0 {
+				return false
+			}
+			seen[index] = 1
 		}
 		routes.expert_scratch.count[miss.expert] += 1
 	}
@@ -351,13 +369,18 @@ qwen4_vk_verify_graph_cpu :: proc(
 	moe_start := qwen4_vk_hybrid_tick(executor)
 	route_start := qwen4_vk_hybrid_tick(executor)
 	misses := slice.from_ptr((^Qwen4_Vk_Verify_Miss)(&result[2]), count)
-	if !qwen4_vk_verify_graph_build_misses(&batch.routes, tokens, misses) {
+	if !qwen4_vk_verify_graph_build_misses(&batch.routes, tokens, misses, batch.moe_cpu.route_present) {
 		return .Unsupported_Weights
 	}
 	ffn := batch.ffn_host_ram[:elements]
 	mem.copy(raw_data(ffn), batch.ffn_read_b.mapped, bytes)
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
-	job := Qwen4_Vk_Hybrid_Batch_Cpu_Job{executor = executor, batch = batch, layer = layer, x = ffn, pool = pool}
+	// These routes hold only the CPU misses, so present slots overwrite their
+	// partials and the reduction can skip every untouched GPU slot instead of
+	// zeroing and folding the whole M*top_k slab.
+	job := Qwen4_Vk_Hybrid_Batch_Cpu_Job{
+		executor = executor, batch = batch, layer = layer, x = ffn, pool = pool, sparse_routes = true,
+	}
 	measure_cost := !executor.freeze_promotions && executor.residency.total_slabs > 0
 	start: time.Tick
 	if measure_cost {

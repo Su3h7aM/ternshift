@@ -850,6 +850,335 @@ qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Sparse CPU routes
+// ---------------------------------------------------------------------------
+
+@(private)
+Moe_Cpu_Test_Miss :: struct {
+	token, slot, expert: int,
+	weight:              f32,
+}
+
+// moe_cpu_test_build_sparse_routes builds only the listed CPU misses, the same
+// shape the MTP verify graph hands to the bucket runner after GPU planning.
+@(private)
+moe_cpu_test_build_sparse_routes :: proc(
+	routes: ^Qwen4_Batch_Routes,
+	token_count: int,
+	misses: []Moe_Cpu_Test_Miss,
+) -> bool {
+	qwen4_batch_routes_clear(routes)
+	for miss in misses {
+		if miss.expert < 0 || miss.expert >= routes.n_experts ||
+		   miss.token < 0 || miss.token >= token_count ||
+		   miss.slot < 0 || miss.slot >= routes.top_k {
+			return false
+		}
+		routes.expert_scratch.count[miss.expert] += 1
+	}
+	qwen4_batch_routes_prefix(routes, token_count, len(misses))
+	for miss in misses {
+		position := routes.expert_scratch.cursor[miss.expert]
+		routes.entries[position] = Qwen4_Route_Entry{
+			token_idx = i32(miss.token),
+			slot      = i32(miss.slot),
+			weight    = miss.weight,
+		}
+		routes.expert_scratch.cursor[miss.expert] += 1
+	}
+	return qwen4_batch_routes_split_by_slabs(routes, nil)
+}
+
+@(test)
+qwen4_moe_cpu_sparse_routes_match_full_partials :: proc(t: ^testing.T) {
+	dim :: 256
+	ff :: 256
+	experts :: 8
+	top_k :: 4
+	max_tokens :: 8
+	fixture: Moe_Cpu_Fixture
+	if !moe_cpu_fixture_init(&fixture, 1, experts, dim, ff, .Q4_K) {
+		testing.expect(t, false, "sparse bucket fixture build failed")
+		return
+	}
+	defer moe_cpu_fixture_destroy(&fixture)
+
+	workspace: Qwen4_Moe_Cpu_Scratch
+	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, experts, max_tokens, 8) {
+		testing.expect(t, false, "sparse bucket workspace init failed")
+		return
+	}
+	defer qwen4_moe_cpu_scratch_destroy(&workspace)
+
+	routes: Qwen4_Batch_Routes
+	if !qwen4_batch_routes_init(&routes, max_tokens, experts, top_k) {
+		testing.expect(t, false, "sparse bucket routes init failed")
+		return
+	}
+	defer qwen4_batch_routes_destroy(&routes)
+
+	pool: tensor.Thread_Pool
+	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&pool)
+
+	x := make([]f32, max_tokens*dim)
+	defer delete(x)
+	moe_cpu_fill_input(x, 0x51CE_0021)
+	partials := make([]f32, max_tokens*top_k*dim)
+	defer delete(partials)
+
+	// Different rows have different CPU miss masks, with empty rows, repeated
+	// experts across rows/slots, and enough buckets to hit both worker modes.
+	misses2 := [?]Moe_Cpu_Test_Miss{
+		{token = 0, slot = 0, expert = 2, weight = 0.37},
+		{token = 0, slot = 3, expert = 5, weight = -0.23},
+		{token = 1, slot = 1, expert = 2, weight = 0.41},
+		{token = 1, slot = 2, expert = 6, weight = 0.19},
+	}
+	misses3 := [?]Moe_Cpu_Test_Miss{
+		{token = 0, slot = 0, expert = 0, weight = 0.29},
+		{token = 0, slot = 2, expert = 3, weight = 0.13},
+		{token = 1, slot = 1, expert = 0, weight = -0.17},
+		{token = 1, slot = 3, expert = 7, weight = 0.31},
+		{token = 2, slot = 0, expert = 4, weight = 0.23},
+	}
+	misses4 := [?]Moe_Cpu_Test_Miss{
+		{token = 0, slot = 0, expert = 0, weight = 0.11},
+		{token = 0, slot = 1, expert = 1, weight = -0.07},
+		{token = 0, slot = 2, expert = 2, weight = 0.19},
+		{token = 0, slot = 3, expert = 3, weight = 0.05},
+		{token = 1, slot = 0, expert = 0, weight = 0.23},
+		{token = 1, slot = 2, expert = 4, weight = -0.13},
+		{token = 1, slot = 3, expert = 5, weight = 0.17},
+		{token = 3, slot = 1, expert = 6, weight = 0.09},
+		{token = 3, slot = 2, expert = 7, weight = -0.21},
+		{token = 3, slot = 3, expert = 1, weight = 0.27},
+	}
+	misses5 := [?]Moe_Cpu_Test_Miss{
+		{token = 0, slot = 0, expert = 1, weight = 0.31},
+		{token = 0, slot = 2, expert = 4, weight = -0.12},
+		{token = 1, slot = 3, expert = 1, weight = 0.07},
+		{token = 2, slot = 0, expert = 7, weight = 0.15},
+		{token = 3, slot = 1, expert = 2, weight = -0.19},
+		{token = 3, slot = 3, expert = 5, weight = 0.26},
+		{token = 4, slot = 2, expert = 0, weight = 0.33},
+	}
+	cases := [?]struct {
+		token_count: int,
+		misses:      []Moe_Cpu_Test_Miss,
+	}{
+		{2, misses2[:]},
+		{3, misses3[:]},
+		{4, misses4[:]},
+		{5, misses5[:]},
+	}
+	for test_case in cases {
+		if !testing.expectf(
+			t,
+			moe_cpu_test_build_sparse_routes(&routes, test_case.token_count, test_case.misses),
+			"M=%d sparse routes build failed",
+			test_case.token_count,
+		) {
+			continue
+		}
+		old_out := make([]f32, test_case.token_count*dim)
+		new_out := make([]f32, test_case.token_count*dim)
+		for &value in partials {
+			value = 12345
+		}
+		for &value in workspace.route_present {
+			value = 0xFF
+		}
+		if !testing.expectf(
+			t,
+			qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, old_out, &pool, partials),
+			"M=%d full partials failed",
+			test_case.token_count,
+		) {
+			delete(old_out)
+			delete(new_out)
+			continue
+		}
+		// Stale absent slots and a stale presence table must stay unread.
+		for &value in partials {
+			value = 12345
+		}
+		for &value in workspace.route_present {
+			value = 0xFF
+		}
+		if !testing.expectf(
+			t,
+			qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, new_out, &pool, partials, sparse_routes = true),
+			"M=%d sparse partials failed",
+			test_case.token_count,
+		) {
+			delete(old_out)
+			delete(new_out)
+			continue
+		}
+		testing.expectf(
+			t,
+			mem.compare(mem.slice_to_bytes(new_out), mem.slice_to_bytes(old_out)) == 0,
+			"M=%d sparse partials differ from full slot-order reduction",
+			test_case.token_count,
+		)
+		delete(old_out)
+		delete(new_out)
+	}
+
+	// An all-GPU batch has no CPU bucket at all: poison stale partials must not
+	// reach the zero output.
+	if testing.expect(t, moe_cpu_test_build_sparse_routes(&routes, 5, nil), "empty routes build failed") {
+		empty_out := make([]f32, 5*dim)
+		defer delete(empty_out)
+		for &value in partials {
+			value = 12345
+		}
+		for &value in workspace.route_present {
+			value = 0xFF
+		}
+		if testing.expect(t, qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, empty_out, &pool, partials, sparse_routes = true,
+		)) {
+			empty := true
+			for value in empty_out {
+				if value != 0 {
+					empty = false
+					break
+				}
+			}
+			testing.expect(t, empty, "all-GPU sparse bucket run must leave output zero")
+		}
+	}
+
+	// Duplicate valid (token,slot) entries across buckets must be rejected
+	// serially before workers touch either partials or presence.
+	dup_misses := [?]Moe_Cpu_Test_Miss{
+		{token = 0, slot = 0, expert = 0, weight = 0.1},
+		{token = 0, slot = 0, expert = 7, weight = -0.2},
+		{token = 0, slot = 1, expert = 1, weight = 0.3},
+		{token = 0, slot = 2, expert = 2, weight = 0.4},
+		{token = 0, slot = 3, expert = 3, weight = 0.5},
+		{token = 1, slot = 0, expert = 4, weight = 0.6},
+		{token = 1, slot = 1, expert = 5, weight = 0.7},
+		{token = 1, slot = 2, expert = 6, weight = 0.8},
+	}
+	if testing.expect(t, moe_cpu_test_build_sparse_routes(&routes, 2, dup_misses[:]), "duplicate routes build failed") {
+		dup_sparse := make([]f32, 2*dim)
+		dup_full := make([]f32, 2*dim)
+		defer delete(dup_sparse)
+		defer delete(dup_full)
+		for &value in dup_sparse {
+			value = 777
+		}
+		for &value in dup_full {
+			value = 777
+		}
+		for &value in partials {
+			value = 12345
+		}
+		testing.expect(t, !qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, dup_sparse, &pool, partials, sparse_routes = true,
+		))
+		testing.expect(t, !qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, dup_full, &pool, partials,
+		))
+		poison_intact := true
+		for value in dup_sparse {
+			if value != 777 {
+				poison_intact = false
+				break
+			}
+		}
+		for value in dup_full {
+			if value != 777 {
+				poison_intact = false
+				break
+			}
+		}
+		for value in partials {
+			if value != 12345 {
+				poison_intact = false
+				break
+			}
+		}
+		testing.expect(t, poison_intact, "rejected duplicates must not touch output or partials")
+	}
+
+	// A sparse call without its presence table is rejected instead of reading
+	// stale partials.
+	if testing.expect(t, moe_cpu_test_build_sparse_routes(&routes, 2, misses2[:]), "guard routes build failed") {
+		guard_out := make([]f32, 2*dim)
+		defer delete(guard_out)
+		saved_present := workspace.route_present
+		workspace.route_present = nil
+		testing.expect(t, !qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, guard_out, &pool, partials, sparse_routes = true,
+		))
+		testing.expect(t, !qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, guard_out, &pool, partials,
+		))
+		workspace.route_present = saved_present
+		// A malformed slot fails validation before touching outputs.
+		saved_slot := routes.entries[0].slot
+		routes.entries[0].slot = i32(top_k)
+		testing.expect(t, !qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, guard_out, &pool, partials, sparse_routes = true,
+		))
+		testing.expect(t, !qwen4_moe_cpu_run_buckets(
+			&workspace, &fixture.blocks[0], 0, &routes, x, guard_out, &pool, partials,
+		))
+		routes.entries[0].slot = saved_slot
+	}
+
+	// An out-of-range token assignment is skipped by both paths and marks no
+	// present slot.
+	if testing.expect(t, moe_cpu_test_build_sparse_routes(&routes, 2, misses2[:]), "skip routes build failed") {
+		routes.entries[0].token_idx = -1
+		old_out := make([]f32, 2*dim)
+		new_out := make([]f32, 2*dim)
+		defer delete(old_out)
+		defer delete(new_out)
+		if testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, old_out, &pool, partials)) {
+			for &value in partials {
+				value = 12345
+			}
+			if testing.expect(t, qwen4_moe_cpu_run_buckets(
+				&workspace, &fixture.blocks[0], 0, &routes, x, new_out, &pool, partials, sparse_routes = true,
+			)) {
+				testing.expect_value(t, mem.compare(mem.slice_to_bytes(new_out), mem.slice_to_bytes(old_out)), 0)
+			}
+		}
+	}
+}
+
+@(test)
+qwen4_vk_verify_graph_miss_translation_rejects_duplicates :: proc(t: ^testing.T) {
+	routes: Qwen4_Batch_Routes
+	if !testing.expect(t, qwen4_batch_routes_init(&routes, 8, 8, 4)) {
+		return
+	}
+	defer qwen4_batch_routes_destroy(&routes)
+	seen := make([]u8, 8*4)
+	defer delete(seen)
+	duplicate := [?]Qwen4_Vk_Verify_Miss{
+		{index = 3, expert = 1, weight = 0.25},
+		{index = 3, expert = 6, weight = 0.25},
+	}
+	testing.expect(t, !qwen4_vk_verify_graph_build_misses(&routes, 5, duplicate[:], seen))
+	valid_repeated := [?]Qwen4_Vk_Verify_Miss{
+		{index = 0, expert = 1, weight = 0.5},
+		{index = 4, expert = 1, weight = 0.5},
+	}
+	testing.expect(t, qwen4_vk_verify_graph_build_misses(&routes, 5, valid_repeated[:], seen))
+	out_of_range := [?]Qwen4_Vk_Verify_Miss{{index = 20, expert = 1, weight = 0.5}}
+	testing.expect(t, !qwen4_vk_verify_graph_build_misses(&routes, 5, out_of_range[:], seen))
+	short_seen := make([]u8, 4)
+	defer delete(short_seen)
+	testing.expect(t, !qwen4_vk_verify_graph_build_misses(&routes, 5, valid_repeated[:], short_seen))
+}
+
+// ---------------------------------------------------------------------------
 // Zero allocation
 // ---------------------------------------------------------------------------
 

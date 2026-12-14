@@ -1183,6 +1183,219 @@ test_qwen4_vk_verify_graph_mixed_residency :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_qwen4_vk_verify_graph_mixed_rows_m2_m5 :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	shape := fx.shape
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x1245ab13}
+	for &block in fx.weights.blocks {
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+		mem.zero(raw_data(block.ffn_gate_inp.data), len(block.ffn_gate_inp.data))
+	}
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30, slab_limit = 3}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !executor.ctx.caps.timeline_semaphore {
+		fmt.println("skipping verify graph test: timeline semaphores unavailable")
+		return
+	}
+	placements := [?][2]int{{0, 0}, {1, 0}, {1, 1}}
+	for placement, slab in placements {
+		layer, expert := placement[0], placement[1]
+		if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
+			return
+		}
+		residency_place_expert(&executor.residency, slab, layer, expert)
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	tokens := [?]i32{5, 9, 3, 12, 4, 8, 11, 19, 23, 29, 31, 2, 7, 3}
+	windows := [?]int{2, 3, 4, 5}
+	want := make([]f32, len(tokens)*shape.vocab)
+	defer delete(want)
+	want_res := make([]f32, len(tokens)*fx.state.hidden)
+	defer delete(want_res)
+	want_tokens: [14]i32
+	executor.ctx.caps.timeline_semaphore = false
+	pos := 0
+	for count in windows {
+		result, err := qwen4_vk_hybrid_verify_batch(
+			&executor, &fx.state, tokens[pos:][:count],
+			want[pos*shape.vocab:][:count*shape.vocab], want_res[pos*fx.state.hidden:][:count*fx.state.hidden],
+			&fx.scratch, &fx.pool,
+		)
+		if !testing.expectf(t, err == .None, "fallback M=%d: %v (%v)", count, err, executor.last_vk_error) {
+			return
+		}
+		for token in 0 ..< count {
+			want_tokens[pos+token] = result.tokens[token]
+		}
+		pos += count
+	}
+	qwen4_state_reset(&fx.state)
+	executor.ctx.caps.timeline_semaphore = true
+	before := executor.counters
+	pos = 0
+	for count, round in windows {
+		got: [5*QWEN4_VK_HYBRID_BATCH_SHAPE.vocab]f32
+		got_res: [5*QWEN4_VK_HYBRID_BATCH_SHAPE.width*QWEN4_VK_HYBRID_BATCH_SHAPE.streams]f32
+		result, err := qwen4_vk_hybrid_verify_batch(
+			&executor, &fx.state, tokens[pos:][:count], got[:count*shape.vocab], got_res[:count*fx.state.hidden],
+			&fx.scratch, &fx.pool,
+		)
+		if !testing.expectf(t, err == .None, "graph M=%d round %d: %v (%v)", count, round, err, executor.last_vk_error) {
+			return
+		}
+		for token in 0 ..< count {
+			testing.expect_value(t, result.tokens[token], want_tokens[pos+token])
+			row := got[token*shape.vocab:][:shape.vocab]
+			ref := want[(pos+token)*shape.vocab:][:shape.vocab]
+			qwen4_verify_expect_logits(t, row, ref, count, token)
+			qwen4_verify_expect_close(t,
+				got_res[token*fx.state.hidden:][:fx.state.hidden],
+				want_res[(pos+token)*fx.state.hidden:][:fx.state.hidden], count, token, "residual")
+		}
+		pos += count
+	}
+	graph := &executor.batch.verify_graph
+	if !testing.expect_value(t, graph.ready_value, u64(len(windows)*fx.cfg.trunk_block_count)) {
+		return
+	}
+	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(len(tokens)*len(placements)))
+	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(len(tokens)))
+
+	// Reuse the verify graph and snapshot across partial-accept rollbacks of
+	// the M=5 mixed window.
+	prefix := tokens[:4]
+	verify_tokens := tokens[4:9]
+	next_token: i32 = 27
+	vocab := shape.vocab
+	hidden := fx.state.hidden
+	snap: Qwen4_Vk_Hybrid_Snapshot
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	for accepted in ([]int{0, 2, 4}) {
+		qwen4_state_reset(&fx.state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix, 0, false); !testing.expectf(t, err == .None, "accepted %d prefix: %v", accepted, err) {
+			return
+		}
+		if accepted > 0 {
+			if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, verify_tokens[:accepted], 4, false); !testing.expectf(t, err == .None, "accepted %d replay: %v", accepted, err) {
+				return
+			}
+		}
+		clean_logits, clean_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, next_token, 4+accepted)
+		if !testing.expectf(t, clean_err == .None, "accepted %d clean next: %v", accepted, clean_err) {
+			return
+		}
+		want_logits := make([]f32, vocab)
+		copy(want_logits, clean_logits)
+		qwen4_state_reset(&fx.state)
+		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix, 0, false); !testing.expectf(t, err == .None, "accepted %d rollback prefix: %v", accepted, err) {
+			delete(want_logits)
+			return
+		}
+		if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &fx.state, &snap); !testing.expectf(t, save_err == .None, "accepted %d save: %v", accepted, save_err) {
+			delete(want_logits)
+			return
+		}
+		verify_snap: ^Qwen4_Vk_Hybrid_Snapshot = nil
+		if accepted > 0 {
+			verify_snap = &snap
+		}
+		result, err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, verify_tokens, nil, nil, &fx.scratch, &fx.pool, verify_snap)
+		if !testing.expectf(t, err == .None, "accepted %d verify: %v", accepted, err) || !testing.expect_value(t, result.count, 5) {
+			delete(want_logits)
+			return
+		}
+		if commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, 4, accepted, verify_tokens, &fx.scratch, &fx.pool); !testing.expectf(t, commit_err == .None, "accepted %d commit: %v", accepted, commit_err) {
+			delete(want_logits)
+			return
+		}
+		testing.expect_value(t, fx.state.pos, 4+accepted)
+		got_logits, got_err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, next_token, 4+accepted)
+		if !testing.expectf(t, got_err == .None, "accepted %d next: %v", accepted, got_err) {
+			delete(want_logits)
+			return
+		}
+		worst := qwen4_vk_hybrid_batch_max_diff(got_logits, want_logits)
+		testing.expectf(t, worst <= 1.0e-5, "accepted %d rollback max diff %g", accepted, worst)
+		testing.expect_value(t, qwen4_argmax(got_logits), qwen4_argmax(want_logits))
+		delete(want_logits)
+	}
+}
+
+@(test)
+test_qwen4_vk_verify_graph_all_gpu_m5 :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	shape := fx.shape
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x1245ab13}
+	for &block in fx.weights.blocks {
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, .Q4_K)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fx, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+		mem.zero(raw_data(block.ffn_gate_inp.data), len(block.ffn_gate_inp.data))
+	}
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !executor.ctx.caps.timeline_semaphore {
+		fmt.println("skipping verify graph test: timeline semaphores unavailable")
+		return
+	}
+	if !qwen4_vk_hybrid_test_make_resident(t, &executor) {
+		return
+	}
+	tokens := [5]i32{5, 9, 3, 12, 4}
+	want := make([]f32, 5*shape.vocab)
+	defer delete(want)
+	want_res := make([]f32, 5*fx.state.hidden)
+	defer delete(want_res)
+	want_tokens: [5]i32
+	executor.ctx.caps.timeline_semaphore = false
+	result, err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], want, want_res, &fx.scratch, &fx.pool)
+	if !testing.expectf(t, err == .None, "all-GPU fallback M=5: %v (%v)", err, executor.last_vk_error) {
+		return
+	}
+	copy(want_tokens[:], result.tokens[:])
+	qwen4_state_reset(&fx.state)
+	executor.ctx.caps.timeline_semaphore = true
+	before := executor.counters
+	got := make([]f32, 5*shape.vocab)
+	defer delete(got)
+	got_res := make([]f32, 5*fx.state.hidden)
+	defer delete(got_res)
+	result, err = qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], got, got_res, &fx.scratch, &fx.pool)
+	if !testing.expectf(t, err == .None, "all-GPU graph M=5: %v (%v)", err, executor.last_vk_error) {
+		return
+	}
+	for token in 0 ..< 5 {
+		testing.expect_value(t, result.tokens[token], want_tokens[token])
+		qwen4_verify_expect_logits(t, got[token*shape.vocab:][:shape.vocab], want[token*shape.vocab:][:shape.vocab], 5, token)
+		qwen4_verify_expect_close(t,
+			got_res[token*fx.state.hidden:][:fx.state.hidden],
+			want_res[token*fx.state.hidden:][:fx.state.hidden], 5, token, "residual")
+	}
+	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(0))
+	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts,
+		u64(5*shape.top_k*fx.cfg.trunk_block_count))
+}
+
 // test_qwen4_vk_hybrid_batch_prefill_promotes_resident checks that a prefill
 // chunk fills L1 from its own routing: a cold executor must promote its active
 // experts, upload exactly those it promoted, and then run them on the GPU

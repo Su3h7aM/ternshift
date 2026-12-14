@@ -118,6 +118,10 @@ Qwen4_Moe_Cpu_Scratch :: struct {
 	expert_swiglu:      []f32,
 	batch_in_scratch:   cpu.Scratch,
 	bucket_partials:    []f32,
+	// route_present is the serial CPU-bucket assignment table: validation
+	// rejects duplicate valid (token,slot) entries and marks slots so sparse
+	// runs need neither zeroing nor reducing untouched GPU/offload slots.
+	route_present:      []u8,
 	worker_tile_arena:  []f32,
 	worker_tile_cap:    int,
 	warm:               []u64,
@@ -163,6 +167,7 @@ qwen4_moe_cpu_scratch_init :: proc(
 		return false
 	}
 	if max_tokens > max(int)/(2*dim) || ff > max(int)/(3*max_tokens) ||
+	   max_tokens > max(int)/route_slots ||
 	   max(threads, route_slots) > max(int)/(max_tokens*dim) {
 		return false
 	}
@@ -252,6 +257,11 @@ qwen4_moe_cpu_scratch_init :: proc(
 		}
 		built.bucket_partials = bucket_partials
 	}
+	route_present, present_err := make([]u8, max_tokens*route_slots, allocator, loc)
+	if present_err != nil {
+		return false
+	}
+	built.route_present = route_present
 
 	bit_count := warm_layers*warm_experts
 	warm, warm_err := make([]u64, (bit_count+63)/64, allocator, loc)
@@ -288,6 +298,9 @@ qwen4_moe_cpu_scratch_destroy :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, loc := #caller
 	}
 	if ws.bucket_partials != nil {
 		delete(ws.bucket_partials, allocator, loc)
+	}
+	if ws.route_present != nil {
+		delete(ws.route_present, allocator, loc)
 	}
 	if ws.worker_tile_arena != nil {
 		delete(ws.worker_tile_arena, allocator, loc)
@@ -433,10 +446,16 @@ qwen4_moe_cpu_decode :: proc(
 // gather and the scatter alike.
 //
 // Each route writes a private token/slot partial, then the reduction adds these
-// in router-slot order regardless of which worker processed each bucket.
+// in router-slot order regardless of which worker processed each bucket. CPU
+// bucket validation is serial and rejects duplicate valid (token,slot) entries
+// across buckets before any workers start, so partial writes are disjoint;
+// entries naming tokens outside `token_count` remain ignored.
 // Set `all_routes_on_cpu` only after a dense `qwen4_batch_routes_build` and a
 // split with an empty slab table. Every partial is then written before the
 // reduction, so the caller may supply scratch containing stale values.
+// With `sparse_routes`, only slots marked by the serial validation are reduced;
+// absent (GPU/offload) slots are skipped instead of zeroed and added, so stale
+// scratch is never read and router-slot order is unchanged.
 qwen4_moe_cpu_run_buckets :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
 	block: ^Qwen4_Block_Weights,
@@ -447,6 +466,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 	pool: ^tensor.Thread_Pool = nil,
 	route_partials: []f32 = nil,
 	all_routes_on_cpu := false,
+	sparse_routes := false,
 ) -> bool {
 	if ws == nil || block == nil || routes == nil || layer < 0 {
 		return false
@@ -472,11 +492,16 @@ qwen4_moe_cpu_run_buckets :: proc(
 	}
 	slot_count := token_count*routes.top_k
 	if len(route_partials) < slot_count*ws.dim || workers == 0 ||
-	   !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes) {
+	   len(ws.route_present) < slot_count {
 		return false
 	}
 	partials := route_partials[:slot_count*ws.dim]
-	if !all_routes_on_cpu {
+	present := ws.route_present[:slot_count]
+	mem.zero_slice(present)
+	if !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes, present) {
+		return false
+	}
+	if !sparse_routes && !all_routes_on_cpu {
 		mem.zero_slice(partials)
 	}
 	prepared := cpu.mat_mul_prepare_rows(
@@ -495,7 +520,11 @@ qwen4_moe_cpu_run_buckets :: proc(
 	} else {
 		tensor.parallel_for(pool, job.units, rawptr(&job), qwen4_moe_cpu_buckets_body)
 	}
-	reduce := Qwen4_Moe_Cpu_Reduce_Job{out_partials, partials, ws.dim, routes.top_k}
+	reduce_present: []u8
+	if sparse_routes {
+		reduce_present = present
+	}
+	reduce := Qwen4_Moe_Cpu_Reduce_Job{out_partials, partials, reduce_present, ws.dim, routes.top_k}
 	if all_routes_on_cpu && token_count >= 32 && pool_threads > 1 &&
 	   len(partials)/pool_threads >= 64*1024/size_of(f32) {
 		tensor.parallel_for(pool, token_count, rawptr(&reduce), qwen4_moe_cpu_reduce_rows)
@@ -509,6 +538,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 Qwen4_Moe_Cpu_Reduce_Job :: struct {
 	out:      []f32,
 	partials: []f32,
+	present:  []u8,
 	dim:      int,
 	top_k:    int,
 }
@@ -520,7 +550,11 @@ qwen4_moe_cpu_reduce_rows :: proc(start, end, _: int, user_data: rawptr) {
 	for token in start ..< end {
 		target := job.out[token*dim:][:dim]
 		for slot in 0 ..< job.top_k {
-			source := job.partials[(token*job.top_k+slot)*dim:][:dim]
+			index := token*job.top_k+slot
+			if job.present != nil && job.present[index] == 0 {
+				continue
+			}
+			source := job.partials[index*dim:][:dim]
 			for value, channel in source {
 				target[channel] += value
 			}
@@ -529,14 +563,17 @@ qwen4_moe_cpu_reduce_rows :: proc(start, end, _: int, user_data: rawptr) {
 }
 
 // qwen4_moe_cpu_buckets_valid checks every CPU bucket on the calling thread
-// (range checks, expert weights present, warm-bit touches) so the parallel
-// body can stream without re-validating or racing the warm bitset.
+// (range checks, expert weights present, warm-bit touches) and marks valid
+// token/slot assignments in `present`, rejecting duplicates before dispatch so
+// workers never race the same partial. Invalid-token entries stay ignored,
+// matching the gather and scatter.
 @(private)
 qwen4_moe_cpu_buckets_valid :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
 	block: ^Qwen4_Block_Weights,
 	layer: int,
 	routes: ^Qwen4_Batch_Routes,
+	present: []u8,
 ) -> bool {
 	for &bucket in routes.cpu_buckets {
 		count := int(bucket.count)
@@ -564,6 +601,15 @@ qwen4_moe_cpu_buckets_valid :: proc(
 			if entry.slot < 0 || int(entry.slot) >= routes.top_k {
 				return false
 			}
+			token := int(entry.token_idx)
+			if token < 0 || token >= routes.token_count {
+				continue
+			}
+			index := token*routes.top_k+int(entry.slot)
+			if index >= len(present) || present[index] != 0 {
+				return false
+			}
+			present[index] = 1
 		}
 		qwen4_moe_cpu_touch(ws, block, layer, expert)
 	}
@@ -589,8 +635,8 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 qwen4_moe_cpu_bucket_scatter :: proc(job: ^Qwen4_Moe_Cpu_Buckets_Job, values: []f32, entry: Qwen4_Route_Entry) {
 	dim := job.ws.dim
 	token := int(entry.token_idx)
-	offset := (token*job.routes.top_k+int(entry.slot))*dim
-	target := job.route_partials[offset:][:dim]
+	slot_index := token*job.routes.top_k+int(entry.slot)
+	target := job.route_partials[slot_index*dim:][:dim]
 	for value, channel in values {
 		target[channel] = entry.weight*value
 	}
@@ -599,7 +645,9 @@ qwen4_moe_cpu_bucket_scatter :: proc(job: ^Qwen4_Moe_Cpu_Buckets_Job, values: []
 // qwen4_moe_cpu_buckets_body streams whole buckets, one slot per worker, with
 // the decode runner's per-entry mat-vec sequence (gate and up share the
 // worker's encoded input row, down consumes the SwiGLU product). Buckets were
-// validated and touched warm before dispatch, so this body never fails.
+// validated and touched warm before dispatch, and duplicate valid token/slot
+// assignments were rejected then, so this body never fails and writes each
+// route partial exactly once.
 //
 // Entries are gathered in chunks of `worker_tile_cap`. A bucket no larger than
 // the tile - which covers the whole prefill average - is therefore one gathered

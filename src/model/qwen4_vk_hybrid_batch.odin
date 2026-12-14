@@ -4448,15 +4448,16 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 
 @(private)
 Qwen4_Vk_Hybrid_Batch_Cpu_Job :: struct {
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	batch:    ^Qwen4_Vk_Hybrid_Batch,
-	layer:    int,
-	x:        []f32,
-	pool:     ^tensor.Thread_Pool,
+	executor:      ^Qwen4_Vk_Hybrid_Executor,
+	batch:         ^Qwen4_Vk_Hybrid_Batch,
+	layer:         int,
+	x:             []f32,
+	pool:          ^tensor.Thread_Pool,
 	route_partials: []f32,
-	ok:       bool,
-	start:    time.Tick,
-	end:      time.Tick,
+	sparse_routes: bool,
+	ok:            bool,
+	start:         time.Tick,
+	end:           time.Tick,
 }
 
 @(private)
@@ -4468,7 +4469,10 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 	for &value in out {
 		value = 0
 	}
-	job.ok = qwen4_moe_cpu_run_buckets(&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool, job.route_partials)
+	job.ok = qwen4_moe_cpu_run_buckets(
+		&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool,
+		job.route_partials, sparse_routes = job.sparse_routes,
+	)
 	job.end = qwen4_vk_hybrid_cpu_tick(executor)
 }
 
