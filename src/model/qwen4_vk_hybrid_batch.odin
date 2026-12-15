@@ -5060,16 +5060,16 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 			pipeline := &batch.argmax_pipe
 			vk.cmd_bind_pipeline(command, pipeline)
 			qwen4_vk_hybrid_bind_set(command, pipeline, batch.argmax_set)
-			for token in 0 ..< tokens {
-				params := Qwen4_Vk_Hybrid_Batch_Argmax_Params{
-					count  = u32(cfg.vocab_size),
-					groups = u32(batch.argmax_groups),
-					stride = 1024,
-					row    = u32(token),
-				}
-				vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-				vk.cmd_dispatch(command, u32(batch.argmax_groups))
+			// One dispatch for every verify row: workgroup y is the row
+			// offset from `row`, and each row writes its own partials slice.
+			params := Qwen4_Vk_Hybrid_Batch_Argmax_Params{
+				count  = u32(cfg.vocab_size),
+				groups = u32(batch.argmax_groups),
+				stride = 1024,
+				row    = 0,
 			}
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch(command, u32(batch.argmax_groups), u32(tokens))
 		}
 	} else if compute_logits {
 		qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, batch.output_gemv[tokens-1], cfg.vocab_size, width, 0) or_return
