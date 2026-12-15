@@ -13,7 +13,7 @@ import vk "./vk"
 qwen4_mtp_output_selection :: proc(t: ^testing.T) {
 	full := model.qwen4_mtp_options(2)
 	testing.expect(t, full.enable_mtp && full.max_draft_mtp == 2)
-	testing.expect(t, full.mtp_shortlist_capacity == 0)
+	testing.expect_value(t, full.mtp_shortlist_capacity, model.QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY)
 }
 
 @(test)

@@ -78,7 +78,7 @@ These are weight-byte estimates, not measured bandwidth or latency. A batched ta
 
 ## Opt-in decode and GPU validation
 
-`ternshift run --mtp` enables the adaptive MTP drafter for greedy Qwen4 on Vulkan. It needs a supported MTP block and an output head shared with the GPU trunk. All heads score the full vocabulary in their stored format. The model API still supports an indexed Q6_K shortlist through `mtp_shortlist_capacity`. The CLI reserves space for the draft block and caches before sizing the expert slabs. `--mtp=off` selects plain greedy decode. The flag defaults to off.
+`ternshift run --mtp` enables the adaptive MTP drafter for greedy Qwen4 on Vulkan. It needs a supported MTP block and an output head shared with the GPU trunk. Q6_K output heads default to a 24,576-token prompt-aware indexed shortlist (frequent base IDs + pinned prompt tokens + recent ring; override with `TERNSHIFT_QWEN4_MTP_SHORTLIST=0` for the full vocabulary), while other output dtypes score the full vocabulary in their stored format; verification always runs the exact full trunk and full LM head. The CLI reserves space for the draft block and caches before sizing the expert slabs. `--mtp=off` selects plain greedy decode. The flag defaults to off.
 
 The drafter selects the model's full top-k across all experts (8 of 256 on Qwen4-35B-A3B). The GPU runs resident selections and the CPU runs misses with their original routing weights. The default GPU bank holds up to 64 experts. For an approximate resident-only comparison, use `bench --mtp-active 2` with the same bank size.
 
