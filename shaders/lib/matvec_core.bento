@@ -980,51 +980,15 @@ export fn strip_multi_f32(
 	return MultiCols { .c0 = c0, .c1 = c1, .c2 = c2, .c3 = c3, .c4 = c4 };
 }
 
-fn eval_grid_row(
-	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
-	block: u32, sub_index: u32, x_base: u32, x_stride: u32, columns: u32,
-	grid: &workgroup [array; const GRID_LEN]u32,
-	acc: [array; MAX_COLUMNS]f32, const FMT: quant_decode::Format, const COLS: u32,
-) -> [array; MAX_COLUMNS]f32 {
-	let sub = quant_decode::load_grid_unit(weights, block, sub_index, FMT);
-	let sums = acc;
-	let dots: [array; MAX_COLUMNS]f32;
-	const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
-		dots[column] = 0.0;
+fn dot_grid_rows(pairs: [array; 4]quant_decode::Pair4, left: f32x4, right: f32x4) -> f32x4 {
+	let dots: f32x4;
+	const for let row: u32 = 0; row < 4; row += 1 {
+		dots[row] = std::dot(pairs[row].v0, left) + std::dot(pairs[row].v1, right);
 	}
-	for let fragment: u32 = 0; fragment < 4; fragment += 1 {
-		let pair = quant_decode::decode_grid_fragment(sub, weights, block, sub_index, grid, fragment, FMT);
-		let base = x_base + fragment * 2;
-		const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
-			let offset = base + column * x_stride;
-			const if COLS == 0 {
-				workgroup if columns > column {
-					dots[column] += std::dot(pair.v0, x[offset]) + std::dot(pair.v1, x[offset + 1]);
-				}
-			} else const if column < COLS {
-				dots[column] += std::dot(pair.v0, x[offset]) + std::dot(pair.v1, x[offset + 1]);
-			}
-		}
-		const if FMT == .IQ2_XS || FMT == .IQ2_S || FMT == .IQ1_M {
-			if fragment == 1 {
-				const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
-					const if COLS == 0 || column < COLS {
-						sums[column] = std::fma(sub.scales.x, dots[column], sums[column]);
-						dots[column] = 0.0;
-					}
-				}
-			}
-		}
-	}
-	const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
-		const if COLS == 0 || column < COLS {
-			sums[column] = std::fma(sub.scales.y, dots[column], sums[column]);
-		}
-	}
-	return sums;
+	return dots;
 }
 
-export fn strip_multi_generic(
+export fn strip_multi_grid(
 	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	rows: u32x4, x_base: u32, x_stride: u32, columns: u32,
 	first: u32, limit: u32, step: u32,
@@ -1037,16 +1001,42 @@ export fn strip_multi_generic(
 	}
 	for let unit: u32 = first; unit < limit; unit += step {
 		let block_off = (unit >> 3) * BLOCK_BYTES;
-		const for let row: u32 = 0; row < 4; row += 1 {
-			let acc: [array; MAX_COLUMNS]f32;
+		let sub = unit & 7;
+		let h0 = quant_decode::load_grid_unit(weights, rows.x + block_off, sub, FMT);
+		let h1 = quant_decode::load_grid_unit(weights, rows.y + block_off, sub, FMT);
+		let h2 = quant_decode::load_grid_unit(weights, rows.z + block_off, sub, FMT);
+		let h3 = quant_decode::load_grid_unit(weights, rows.w + block_off, sub, FMT);
+		let dots: [array; MAX_COLUMNS]f32x4;
+		const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+			dots[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		}
+		const for let fragment: u32 = 0; fragment < 4; fragment += 1 {
+			let pairs: [array; 4]quant_decode::Pair4;
+			pairs[0] = quant_decode::decode_grid_fragment(h0, grid, fragment, FMT);
+			pairs[1] = quant_decode::decode_grid_fragment(h1, grid, fragment, FMT);
+			pairs[2] = quant_decode::decode_grid_fragment(h2, grid, fragment, FMT);
+			pairs[3] = quant_decode::decode_grid_fragment(h3, grid, fragment, FMT);
+			let base = x_base + unit * 8 + fragment * 2;
 			const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
-				acc[column] = sums[column][row];
+				let offset = base + column * x_stride;
+				const if COLS == 0 {
+					workgroup if columns > column {
+						dots[column] += dot_grid_rows(pairs, x[offset], x[offset + 1]);
+					}
+				} else const if column < COLS {
+					dots[column] += dot_grid_rows(pairs, x[offset], x[offset + 1]);
+				}
 			}
-			let result = eval_grid_row(weights, x, rows[row] + block_off, unit & 7,
-				x_base + unit * 8, x_stride, columns, grid, acc, FMT, COLS);
-			const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
-				const if COLS == 0 || column < COLS {
-					sums[column][row] = result[column];
+			const if fragment == 3 || (fragment == 1 && (FMT == .IQ2_XS || FMT == .IQ2_S || FMT == .IQ1_M)) {
+				let scales = f32x4 {
+					h0.scales[fragment >> 1], h1.scales[fragment >> 1],
+					h2.scales[fragment >> 1], h3.scales[fragment >> 1],
+				};
+				const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+					const if COLS == 0 || column < COLS {
+						sums[column] = std::fma(scales, dots[column], sums[column]);
+						dots[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+					}
 				}
 			}
 		}

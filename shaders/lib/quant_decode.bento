@@ -582,17 +582,22 @@ fn iq3_s_scale(weights: &storage [array; _]u32, bbase: u32, ib32: u32, d: f32) -
 }
 
 fn load_iq3_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3SSub {
-	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
-	let q0 = read_u32(weights, bbase + 2 + ib32 * 8);
-	let q1 = read_u32(weights, bbase + 6 + ib32 * 8);
-	let qh = read_u8(weights, bbase + 66 + ib32);
-	let sg4 = read_u32(weights, bbase + 74 + ib32 * 4);
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let payload = (bbase + 2) >> 2;
+	let aligned = (bbase & 2) != 0;
+	let codes = payload + ib32 * 2;
+	let signs = payload + 18 + ib32;
+	let first = weights[codes];
+	let middle = weights[codes + 1];
+	let last = weights[codes + 2];
+	let low = weights[signs];
+	let high = weights[signs + 1];
 	return Iq3SSub {
 		.db = iq3_s_scale(weights, bbase, ib32, d),
-		.q0 = q0,
-		.q1 = q1,
-		.qh = qh,
-		.sg4 = sg4,
+		.q0 = aligned ? first : (first >> 16) | (middle << 16),
+		.q1 = aligned ? middle : (middle >> 16) | (last << 16),
+		.qh = read_u8(weights, bbase + 66 + ib32),
+		.sg4 = aligned ? low : (low >> 16) | (high << 16),
 	};
 }
 
@@ -607,7 +612,7 @@ fn decode_iq3_s_8(sub: Iq3SSub, iq_grid: &workgroup [array; const N]u32, l: u32)
 	let sh = (l & 1) * 16;
 	let indices = iq3_s_indices(qw, sh, sub.qh, l);
 	let signs = (sub.sg4 >> (8 * l)) & 0xff;
-	return unpack_signed8(iq_grid[indices.x], iq_grid[indices.y], signs);
+	return signed_pair_xor(iq_grid[indices.x], iq_grid[indices.y], signs);
 }
 
 export fn stage_iq3_s_8(
@@ -646,23 +651,7 @@ export fn dot_iq3_s_32(
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
 ) -> f32 {
-	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
-	let payload = (bbase + 2) >> 2;
-	let aligned = (bbase & 2) != 0;
-	let codes = payload + ib32 * 2;
-	let signs = payload + 18 + ib32;
-	let first = weights[codes];
-	let middle = weights[codes + 1];
-	let last = weights[codes + 2];
-	let low = weights[signs];
-	let high = weights[signs + 1];
-	let sub = Iq3SSub {
-		.db = iq3_s_scale(weights, bbase, ib32, d),
-		.q0 = aligned ? first : (first >> 16) | (middle << 16),
-		.q1 = aligned ? middle : (middle >> 16) | (last << 16),
-		.qh = read_u8(weights, bbase + 66 + ib32),
-		.sg4 = aligned ? low : (low >> 16) | (high << 16),
-	};
+	let sub = load_iq3_s_sub(weights, bbase, ib32);
 	let sum: f32 = 0.0;
 	for let l: u32 = 0; l < 4; l += 1 {
 		let qw = l < 2 ? sub.q0 : sub.q1;
@@ -1418,6 +1407,10 @@ fn decode_iq2_xs_8(
 ) -> Pair4 {
 	let offset = bbase + 2 + (ib32 * 4 + l) * 2;
 	let q = weights[offset >> 2] >> ((offset & 2) * 8);
+	return decode_iq2_xs_code(iq_grid, q);
+}
+
+fn decode_iq2_xs_code(iq_grid: &workgroup [array; const N]u32, q: u32) -> Pair4 {
 	let gi = (q & 511) * 2;
 	let signs = ksigns_from_7bit((q >> 9) & 127);
 	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
@@ -1790,6 +1783,7 @@ export struct GridUnit {
 	iq3_xxs: Iq3XxsSub,
 	iq3_s: Iq3SSub,
 	iq2_xxs: Iq2XxsSub,
+	iq2_xs: u32x2,
 	iq2_s: Iq2SSub,
 	iq1_s: Iq1SSub,
 	iq1_m: Iq1MSub,
@@ -1811,13 +1805,22 @@ export fn load_grid_unit(
 	} else const if FMT == .IQ2_XS {
 		let scales = load_iq2_xs_scales(weights, block, sub);
 		unit.scales = f32x2 { scales.db0, scales.db1 };
+		let base = ((block + 2) >> 2) + sub * 2;
+		let first = weights[base];
+		let middle = weights[base + 1];
+		let last = weights[base + 2];
+		let aligned = (block & 2) != 0;
+		unit.iq2_xs = u32x2 {
+			aligned ? first : (first >> 16) | (middle << 16),
+			aligned ? middle : (middle >> 16) | (last << 16),
+		};
 	} else const if FMT == .IQ2_S {
 		unit.iq2_s = load_iq2_s_sub(weights, block, sub);
 		unit.scales = f32x2 { unit.iq2_s.db0, unit.iq2_s.db1 };
 	} else const if FMT == .IQ1_S {
 		unit.iq1_s = load_iq1_s_sub(weights, block, sub);
 		unit.scales = f32x2 { unit.iq1_s.dl, unit.iq1_s.dl };
-	} else {
+	} else const if FMT == .IQ1_M {
 		unit.iq1_m = load_iq1_m_sub(weights, block, sub);
 		unit.scales = f32x2 { unit.iq1_m.dl1, unit.iq1_m.dl2 };
 	}
@@ -1825,8 +1828,7 @@ export fn load_grid_unit(
 }
 
 export fn decode_grid_fragment(
-	unit: GridUnit, weights: &storage [array; _]u32, block: u32, sub: u32,
-	grid: &workgroup [array; const N]u32, fragment: u32, const FMT: Format,
+	unit: GridUnit, grid: &workgroup [array; const N]u32, const fragment: u32, const FMT: Format,
 ) -> Pair4 {
 	const if FMT == .IQ3_XXS {
 		return decode_iq3_xxs_8(unit.iq3_xxs, grid, fragment);
@@ -1835,14 +1837,16 @@ export fn decode_grid_fragment(
 	} else const if FMT == .IQ2_XXS {
 		return decode_iq2_xxs_8(unit.iq2_xxs, grid, fragment);
 	} else const if FMT == .IQ2_XS {
-		return decode_iq2_xs_8(weights, grid, block, sub, fragment);
+		return decode_iq2_xs_code(grid, unit.iq2_xs[fragment >> 1] >> ((fragment & 1) * 16));
 	} else const if FMT == .IQ2_S {
 		return decode_iq2_s_8(unit.iq2_s, grid, fragment);
 	} else const if FMT == .IQ1_S {
 		return decode_iq1_s_8(unit.iq1_s, grid, fragment);
-	} else {
+	} else const if FMT == .IQ1_M {
 		return decode_iq1_m_8(unit.iq1_m, grid, fragment);
 	}
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	return Pair4 { .v0 = zero, .v1 = zero };
 }
 
 // --- Unified 32-element activation loader, dot32, and LDS stage_slice ---
@@ -2175,7 +2179,7 @@ export fn stage_slice(
 	} else const if FMT == .F16 {
 		let base = row_base_bytes + slice * BLOCK_BYTES;
 		for let word: u32 = first * 4; word < (first + count) * 4; word += 1 {
-			tile[slot + word] = std::unpack_half2x16(read_u32(weights, base + word * 4));
+			tile[slot + word] = std::unpack_half2x16(weights[(base >> 2) + word]);
 		}
 	} else {
 		for let word: u32 = first * 2; word < (first + count) * 2; word += 1 {
