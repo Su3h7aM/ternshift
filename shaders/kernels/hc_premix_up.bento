@@ -1,0 +1,88 @@
+import std;
+import quant_decode;
+import matvec_core;
+import subgroups;
+import norm_core;
+
+// Fused HC pre-mix up projection and stream mix: one lane group computes the
+// four stream rows of one output channel from the low-rank projection, then
+// applies the stream gates to the normalized residual and writes the averaged
+// mix. The row grouping is transposed relative to the standalone up GEMV (four
+// stream rows of one channel instead of four consecutive channels), keeping
+// the same per-row lane mapping and accumulation order.
+
+[[layout(.Std430)]]
+struct Params {
+	streams:    u32,
+	width:      u32,
+	low_rank:   u32,
+	lanes_log2: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:         Params,
+	[[storage(0)]]   residual:   [array; _]f32,
+	[[storage(1)]]   norm:       [array; _]f32,
+	[[storage(2)]]   inv_rms:    [array; _]f32,
+	[[storage(3)]]   weights:    [array; _]u32,
+	[[storage(4)]]   projection: [array; _]f32x4,
+	[[storage(5)]]   mixed_out:  [array; _]f32,
+}
+
+fn reduce(values: [array; 4]f32, lane: u32, lanes: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	let total = subgroups::reduce_vec4_subrow(f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch);
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+	return total;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+	let lane = wg.thread.id.x;
+	let width = cs.pc.width;
+	let low_rank = cs.pc.low_rank;
+	let log2: u32 = 6;
+	const if FORMAT != .F32 {
+		log2 = cs.pc.lanes_log2 & 31;
+	}
+	let lanes: u32 = 1 << log2;
+	let channels_per_wg: u32 = 64 >> log2;
+	let group: u32 = lane >> log2;
+	let lane_unit: u32 = lane & (lanes - 1);
+	let row_group: u32 = wg.id.x * channels_per_wg + group;
+	let channel: u32 = std::min(row_group, width - 1);
+	let stride = matvec_core::row_bytes(low_rank, FORMAT, FORMAT_BYTES);
+	let limit = matvec_core::units(low_rank, FORMAT);
+	let bases = [array; 4]u32 {
+		channel * stride,
+		(width + channel) * stride,
+		(2 * width + channel) * stride,
+		(3 * width + channel) * stride,
+	};
+	let grid: workgroup [array; FORMAT_GRID]u32;
+	matvec_core::init_grid(&grid, lane, 64, FORMAT);
+	let sum = matvec_core::strip(
+		&cs.weights, &cs.weights, &cs.projection, 0,
+		bases, lane_unit, limit, lanes, &grid,
+		FORMAT, FORMAT_BYTES, false, 4,
+	);
+	let total = reduce(sum, lane, lanes, &scratch);
+	thread if lane_unit == 0 && row_group < width {
+		let r0 = channel;
+		let r1 = width + channel;
+		let r2 = 2 * width + channel;
+		let r3 = 3 * width + channel;
+		let n0 = (cs.residual[r0] * cs.inv_rms[0]) * cs.norm[r0];
+		let n1 = (cs.residual[r1] * cs.inv_rms[1]) * cs.norm[r1];
+		let n2 = (cs.residual[r2] * cs.inv_rms[2]) * cs.norm[r2];
+		let n3 = (cs.residual[r3] * cs.inv_rms[3]) * cs.norm[r3];
+		let acc: f32 = 0.0;
+		acc = std::fma(n0, norm_core::sigmoid(total.x), acc);
+		acc = std::fma(n1, norm_core::sigmoid(total.y), acc);
+		acc = std::fma(n2, norm_core::sigmoid(total.z), acc);
+		acc = std::fma(n3, norm_core::sigmoid(total.w), acc);
+		cs.mixed_out[channel] = acc / 4.0;
+	}
+}

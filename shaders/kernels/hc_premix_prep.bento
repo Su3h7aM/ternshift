@@ -1,0 +1,59 @@
+import std;
+import reduce;
+import norm_core;
+
+// HC pre-mix prologue: inject the previous sublayer's output into the residual
+// streams when requested, then compute one inverse RMS scale per stream and
+// store the updated residual. The down and up/mix passes rebuild the
+// normalized row from the updated residual and these scales, avoiding the two
+// full hidden-sized normalized buffers the separate norm opcode writes.
+
+[[layout(.Std430)]]
+struct Params {
+	operation: u32,
+	streams:   u32,
+	width:     u32,
+	low_rank:  u32,
+	eps:       f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:            Params,
+	[[storage(0)]]   residual:      [array; _]f32x4,
+	[[storage(1)]]   inv_rms:       [array; _]f32,
+	[[storage(2)]]   inject_logits: [array; _]f32,
+	[[storage(3)]]   input_data:    [array; _]f32x4,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let tid = wg.thread.id.x;
+	let stream = wg.id.x;
+	let token = wg.id.y;
+	let streams = cs.pc.streams;
+	workgroup if stream >= streams {
+		return;
+	}
+	let width4 = cs.pc.width >> 2;
+	let data_base = token * streams * width4 + stream * width4;
+	let expand_base = token * width4;
+	let inject = cs.pc.operation != 0;
+	let injection: f32 = 0.0;
+	if inject {
+		injection = 2.0 * norm_core::sigmoid(cs.inject_logits[token * streams + stream]);
+	}
+	let sq: f32 = 0.0;
+	for let i: u32 = tid; i < width4; i += 256 {
+		let v = cs.residual[data_base + i];
+		if inject {
+			v = v + cs.input_data[expand_base + i] * injection;
+			cs.residual[data_base + i] = v;
+		}
+		sq += std::dot(v, v);
+	}
+	let inv = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), cs.pc.width, cs.pc.eps);
+	thread if tid == 0 {
+		cs.inv_rms[token * streams + stream] = inv;
+	}
+}

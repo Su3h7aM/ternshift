@@ -33,7 +33,7 @@ An explicit `--vulkan-version` on `build` precompiles all variants into `build/s
 | `shaders/kernels/gemm.bento` | prefill GEMM, instantiated per format |
 | `shaders/kernels/attn_gqa.bento`, `attn_qsa.bento`, `qk_norm_rope.bento` | LFM3 grouped-query attention, Qwen4 sparse attention (QSA), fused Q/K norm, RoPE and KV store |
 | `shaders/kernels/gdn.bento`, `gdn_verify.bento` | Qwen4 Gated DeltaNet recurrence for prefill, decode and short verify windows |
-| `shaders/kernels/hc.bento`, `hc_rows.bento` | Qwen4 Hyper-Connections stages |
+| `shaders/kernels/hc.bento`, `hc_rows.bento`, `hc_premix_*.bento` | Qwen4 Hyper-Connections stages and fused decode pre-mix passes |
 | `shaders/kernels/moe_route.bento`, `moe_plan.bento`, `moe_combine.bento` | expert routing, dispatch planning and the weighted combine |
 | `shaders/kernels/norm.bento`, `norm_scalar.bento`, `ple.bento`, `gather.bento`, `argmax.bento` | normalization, per-layer embeddings, embedding gather, greedy argmax |
 
