@@ -26,6 +26,8 @@ struct Params {
 	gate_groups:     u32,
 	down_groups:     u32,
 	slab_reciprocal: u32,
+	// Batch plan: tokens per layer. Single-token plan: the chunk index that
+	// receives missing experts for GPU streaming, or INVALID to keep them CPU.
 	tokens:          u32,
 	readback_stride: u32,
 	top_k_reciprocal: u32,
@@ -70,6 +72,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let ids_base = base + 2 + miss_stride * route_count;
 	let gpu_count: u32 = 0;
 	let cpu_count: u32 = 0;
+	let stream_count: u32 = 0;
 	let valid: u32 = 1;
 
 	workgroup for let tile: u32 = 0; tile < route_count; tile += 64 {
@@ -83,7 +86,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			thread if expert < cs.pc.experts {
 				let slab = cs.residency[cs.pc.layer * cs.pc.experts + expert];
 				thread if slab < 0 {
-					class = CPU;
+					const if PlanSpec.Batch {
+						class = CPU;
+					} else {
+						class = cs.pc.tokens < CPU ? cs.pc.tokens : CPU;
+					}
 				} else {
 					let slab_id = slab as u32;
 					let chunk = quotient(slab_id, cs.pc.slabs_per_chunk, cs.pc.slab_reciprocal);
@@ -108,6 +115,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			cpu_rank += before && previous == CPU ? 1 : 0;
 			gpu_count += previous < CPU ? 1 : 0;
 			cpu_count += previous == CPU ? 1 : 0;
+			const if !PlanSpec.Batch {
+				stream_count += cs.pc.tokens < CPU && previous == cs.pc.tokens ? 1 : 0;
+			}
 			valid &= previous == INVALID ? 0 : 1;
 		}
 
@@ -129,8 +139,17 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 				} else {
 					cs.combine[gpu_rank] = weight;
 				}
+				let write_offset = offset;
+				const if !PlanSpec.Batch {
+					if class == cs.pc.tokens {
+						write_offset = entry * cs.pc.stride;
+						let miss = base + 2 + miss_stride * entry;
+						cs.readback[miss] = expert;
+						cs.readback[miss + 1] = weight;
+					}
+				}
 				cs.expert_table[class * route_count + entry] = Expert {
-					.gate = offset, .up = offset + cs.pc.up_offset, .down = offset + cs.pc.down_offset,
+					.gate = write_offset, .up = write_offset + cs.pc.up_offset, .down = write_offset + cs.pc.down_offset,
 					.slot = gpu_rank, .input_row = row,
 				};
 			} else if class == CPU {
@@ -169,12 +188,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	}
 
 	thread if lane == 0 {
-		cs.readback[base] = cpu_count;
+		cs.readback[base] = cpu_count + stream_count;
 		cs.readback[base + 1] = valid;
 		const if !PlanSpec.Batch {
 			cs.combine[cs.pc.top_k] = std::float_bits_to_uint(gpu_count as f32);
 			cs.combine[cs.pc.top_k + 1] = std::float_bits_to_uint(cpu_count as f32);
-			cs.layer_ready[cs.pc.layer + 1] = cpu_count == 0 && valid == 1 ? 1 : 0;
+			cs.layer_ready[cs.pc.layer + 1] = cpu_count == 0 && stream_count == 0 && valid == 1 ? 1 : 0;
 		}
 	}
 }

@@ -4,18 +4,38 @@ import topk;
 
 feature RouteSpec {
 	Mode: RouteMode,
+	Fused: b8,
 }
 
 enum RouteMode { Single, Batch, Resident }
 
 [[layout(.Std430)]]
 struct Params {
-	experts:     u32,
-	top_k:       u32,
-	floor_bits:  u32,
-	up_stride:   u32,
-	down_stride: u32,
-	heat_count:  u32,
+	experts:         u32,
+	top_k:           u32,
+	floor_bits:      u32,
+	up_stride:       u32,
+	down_stride:     u32,
+	heat_count:      u32,
+	layer:           u32,
+	chunks:          u32,
+	slabs_per_chunk: u32,
+	stride_words:    u32,
+	up_offset_words: u32,
+	down_offset_words: u32,
+	slab_reciprocal: u32,
+	gate_groups:     u32,
+	down_groups:     u32,
+	stream_chunk:    u32,
+}
+
+[[layout(.Std430)]]
+struct PlanEntry {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
 }
 
 struct Bindings {
@@ -26,6 +46,12 @@ struct Bindings {
 	[[storage(3)]]   weights:    [array; _]f32,
 	[[storage(4)]]   shared_gate: [array; _]f32,
 	[[storage(5)]]   heat:        [array; _]u32,
+	[[storage(6)]]   residency:   [array; _]i32,
+	[[storage(7)]]   expert_table: [array; _]PlanEntry,
+	[[storage(8)]]   indirect:    [array; _]u32,
+	[[storage(9)]]   gpu_weights: [array; _]u32,
+	[[storage(10)]]  readback:    [array; _]u32,
+	[[storage(11)]]  layer_ready: [array; _]u32,
 }
 
 fn clear_winner(mask: u32, winner: u32, lane: u32) -> u32 {
@@ -213,6 +239,117 @@ fn route_resident(
 	}
 }
 
+fn plan_quotient(value: u32, divisor: u32, reciprocal: u32) -> u32 {
+	let (_, estimate) = std::mul_extended(value, reciprocal);
+	return estimate + ((value - estimate * divisor) >= divisor ? 1 : 0);
+}
+
+const INVALID: u32 = 0xffffffff;
+const CPU_CLASS: u32 = 0xfffffffe;
+
+// plan_tail folds the decode-graph residency plan (moe_plan single mode)
+// into the route workgroup. Lane arithmetic mirrors moe_plan exactly:
+// classes are packed per workgroup tile of 64, ranks are prefix counts over
+// the tile, and chunk dispatch counts accumulate across tiles (top_k <= 64
+// here, so a single tile covers every route and the accumulation branch of
+// the original never runs).
+fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _]u32, residency: &storage [array; _]i32, expert_table: &storage [array; _]PlanEntry, indirect: &storage [array; _]u32, gpu_weights: &storage [array; _]u32, readback: &storage [array; _]u32, layer_ready: &storage [array; _]u32, lane: u32) {
+	let classes: workgroup [array; 64]u32;
+	let route_count = pc.top_k;
+	let base = pc.layer * (2 + 3 * route_count);
+	let ids_base = base + 2 + 2 * route_count;
+	let stream_chunk: u32 = pc.stream_chunk < pc.chunks ? pc.stream_chunk : INVALID;
+	let gpu_count: u32 = 0;
+	let cpu_count: u32 = 0;
+	let stream_count: u32 = 0;
+	let valid: u32 = 1;
+	// One 64-wide tile: route_count experts are within the workgroup.
+	let class = INVALID;
+	let expert = INVALID;
+	let offset: u32 = 0;
+	thread if lane < route_count {
+		expert = ids[lane];
+		thread if expert < pc.experts {
+			let slab = residency[pc.layer * pc.experts + expert];
+			thread if slab < 0 {
+				if stream_chunk < CPU_CLASS {
+					class = stream_chunk;
+				} else {
+					class = CPU_CLASS;
+				}
+			} else {
+				let slab_id = slab as u32;
+				let chunk = plan_quotient(slab_id, pc.slabs_per_chunk, pc.slab_reciprocal);
+				thread if chunk < pc.chunks {
+					class = chunk;
+					offset = (slab_id - chunk * pc.slabs_per_chunk) * pc.stride_words;
+				}
+			}
+		}
+	}
+	classes[lane] = class;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let chunk_rank: u32 = 0;
+	let gpu_rank = gpu_count;
+	let cpu_rank = cpu_count;
+	workgroup for let rank: u32 = 0; rank < route_count; rank += 1 {
+		let previous = classes[rank];
+		let before = rank < lane;
+		chunk_rank += before && previous == class ? 1 : 0;
+		gpu_rank += before && previous < CPU_CLASS ? 1 : 0;
+		cpu_rank += before && previous == CPU_CLASS ? 1 : 0;
+		gpu_count += previous < CPU_CLASS ? 1 : 0;
+		cpu_count += previous == CPU_CLASS ? 1 : 0;
+		stream_count += stream_chunk < CPU_CLASS && previous == stream_chunk ? 1 : 0;
+		valid &= previous == INVALID ? 0 : 1;
+	}
+	thread if lane < route_count {
+		let weight = result[lane];
+		readback[ids_base + lane] = expert;
+		thread if class < CPU_CLASS {
+			let entry = chunk_rank;
+			let write_offset = offset;
+			if stream_chunk < CPU_CLASS {
+				if class == stream_chunk {
+					write_offset = entry * pc.stride_words;
+					let miss = base + 2 + 2 * entry;
+					readback[miss] = expert;
+					readback[miss + 1] = weight;
+				}
+			}
+			expert_table[class * route_count + entry] = PlanEntry {
+				.gate = write_offset, .up = write_offset + pc.up_offset_words, .down = write_offset + pc.down_offset_words,
+				.slot = gpu_rank, .input_row = 0,
+			};
+			gpu_weights[gpu_rank] = weight;
+		} else if class == CPU_CLASS {
+			let miss = base + 2 + 2 * cpu_rank;
+			readback[miss] = expert;
+			readback[miss + 1] = weight;
+		}
+	}
+	for let chunk: u32 = lane; chunk < pc.chunks; chunk += 64 {
+		let count: u32 = 0;
+		for let rank: u32 = 0; rank < route_count; rank += 1 {
+			count += classes[rank] == chunk ? 1 : 0;
+		}
+		let args = chunk * 6;
+		indirect[args] = pc.gate_groups;
+		indirect[args + 1] = count;
+		indirect[args + 2] = 1;
+		indirect[args + 3] = pc.down_groups;
+		indirect[args + 4] = count;
+		indirect[args + 5] = 1;
+	}
+	thread if lane == 0 {
+		readback[base] = cpu_count + stream_count;
+		readback[base + 1] = valid;
+		gpu_weights[pc.top_k] = std::float_bits_to_uint(gpu_count as f32);
+		gpu_weights[pc.top_k + 1] = std::float_bits_to_uint(cpu_count as f32);
+		layer_ready[pc.layer + 1] = cpu_count == 0 && stream_count == 0 && valid == 1 ? 1 : 0;
+	}
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let score_scratch: workgroup [array; 64]f32;
@@ -224,5 +361,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		route(cs.pc, &cs.logits, &cs.ids, &cs.result, wg.id.x, wg.thread.id.x, &score_scratch, &index_scratch);
 	} else {
 		route(cs.pc, &cs.logits, &cs.ids, &cs.result, 0, wg.thread.id.x, &score_scratch, &index_scratch);
+	}
+	const if RouteSpec.Fused {
+		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::STORAGE_MEMORY);
+		plan_tail(cs.pc, &cs.ids, &cs.result, &cs.residency, &cs.expert_table, &cs.indirect, &cs.gpu_weights, &cs.readback, &cs.layer_ready, wg.thread.id.x);
 	}
 }

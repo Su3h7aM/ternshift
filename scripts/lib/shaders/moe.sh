@@ -3,9 +3,11 @@
 compile_kernel moe_route
 for mode in Single Batch Resident; do
   name="moe_route_${mode,,}"
-  link_spv_variants "$name" --feature="RouteSpec.Mode=$mode" \
+  link_spv_variants "$name" --feature="RouteSpec.Mode=$mode" --feature="RouteSpec.Fused=false" \
     "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
 done
+link_spv_variants "moe_route_fused" --feature="RouteSpec.Mode=Batch" --feature="RouteSpec.Fused=true" \
+  "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel moe_plan
 link_spv moe_plan.spv --feature=PlanSpec.Batch=false "$SBC_DIR/moe_plan.sbc"
