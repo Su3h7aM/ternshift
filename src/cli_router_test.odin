@@ -2,6 +2,7 @@ package main
 
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -103,26 +104,39 @@ top-k = 10
 }
 
 @(test)
-router_scans_files_directories_and_links :: proc(t: ^testing.T) {
+router_scans_directories_recursively :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	root, make_err := os.make_directory_temp("", "ternshift-router-test-*", context.temp_allocator)
 	if make_err != nil {
 		testing.fail_now(t, "cannot create a temporary directory")
 	}
 	defer os.remove_all(root)
-	write :: proc(path: string) {
-		_ = os.write_entire_file(path, "x")
-	}
 	join :: proc(root, name: string) -> string {
 		return strings.concatenate({root, "/", name}, context.temp_allocator)
 	}
-	write(join(root, "plain.gguf"))
-	write(join(root, "mmproj-F16.gguf"))
-	write(join(root, "notes.txt"))
-	_ = os.make_directory(join(root, "split"))
-	write(join(root, "split/model-00002-of-00002.gguf"))
-	write(join(root, "split/model-00001-of-00002.gguf"))
-	write(join(root, "split/mmproj-F16.gguf"))
+	write :: proc(root, name: string) {
+		path := join(root, name)
+		_ = os.make_directory_all(filepath.dir(path))
+		_ = os.write_entire_file(path, "x")
+	}
+	write(root, "plain.gguf")
+	write(root, "mmproj-F16.gguf")
+	write(root, "notes.txt")
+	// A split model is its first shard, named without the shard suffix.
+	write(root, "split/model-00002-of-00002.gguf")
+	write(root, "split/model-00001-of-00002.gguf")
+	write(root, "split/mmproj-F16.gguf")
+	// One model with one n-gram table next to it takes the table.
+	write(root, "org/qwen/trunk-IQ3.gguf")
+	write(root, "org/qwen/trunk-ngram-Q8_0.gguf")
+	// A table that cannot be matched to a single model is left to the preset.
+	write(root, "two/trunk.gguf")
+	write(root, "two/trunk-ngram-Q8_0.gguf")
+	write(root, "two/trunk-ngram-BF16.gguf")
+	// The same name in two directories is told apart by the directory.
+	write(root, "a/same.gguf")
+	write(root, "b/same.gguf")
+	write(root, ".hidden/secret.gguf")
 	_ = os.make_directory(join(root, "empty"))
 	_ = os.symlink(join(root, "plain.gguf"), join(root, "linked.gguf"))
 
@@ -136,10 +150,29 @@ router_scans_files_directories_and_links :: proc(t: ^testing.T) {
 	for model in router.models {
 		append(&ids, model.id)
 	}
-	testing.expect_value(t, strings.join(ids[:], ",", context.temp_allocator), "linked,plain,split")
-	split := router_find_model(&router, "split")
+	slice.sort(ids[:])
+	testing.expect_value(t, strings.join(ids[:], ",", context.temp_allocator), "a/same,b/same,linked,model,plain,trunk,trunk-IQ3")
+
+	split := router_find_model(&router, "model")
 	testing.expect(t, split != nil)
 	testing.expect_value(t, filepath.base(split.path), "model-00001-of-00002.gguf")
+	qwen := router_find_model(&router, "trunk-IQ3")
+	testing.expect(t, qwen != nil)
+	testing.expect_value(t, filepath.base(qwen.options["ngram"]), "trunk-ngram-Q8_0.gguf")
+	testing.expect(t, "ngram" not_in router_find_model(&router, "trunk").options)
+	testing.expect(t, "ngram" not_in split.options)
+}
+
+@(test)
+router_shard_names_are_recognized :: proc(t: ^testing.T) {
+	base, index, ok := router_shard_name("Model-UD-Q4_K_S-00002-of-00003")
+	testing.expect(t, ok)
+	testing.expect_value(t, base, "Model-UD-Q4_K_S")
+	testing.expect_value(t, index, 2)
+	_, _, plain := router_shard_name("Model-Q4_K_S")
+	testing.expect(t, !plain)
+	_, _, malformed := router_shard_name("Model-0000x-of-00003")
+	testing.expect(t, !malformed)
 }
 
 @(test)

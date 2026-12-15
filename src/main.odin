@@ -212,10 +212,13 @@ options:
       its model in "model" and loads it when needed (?autoload=false refuses
       instead); GET /props?model=<id> reaches an instance. --models-max
       (default 1) is how many models stay loaded: the least recently used
-      idle one is unloaded to make room. A model is a .gguf file or a
-      subdirectory of --models-dir, or a [section] of --models-preset (an INI
-      file whose keys are serve options, [*] for all models, plus
-      load-on-startup, stop-timeout and model).
+      idle one is unloaded to make room. A model is a .gguf file found under
+      --models-dir (searched recursively; a split model is its first shard;
+      a lone *ngram*.gguf next to a lone model is its --ngram table), or a
+      [section] of --models-preset (an INI file whose keys are serve options,
+      [*] for all models, plus load-on-startup, stop-timeout and model).
+  serve logs one line per finished request to stderr with the prompt and
+      generation speed; responses carry the same numbers in usage and timings.
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,

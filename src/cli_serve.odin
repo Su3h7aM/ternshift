@@ -659,7 +659,29 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		prompt_seconds    = prompt_seconds,
 		decode_seconds    = decode_seconds,
 	}
+	serve_log_usage(state, job, finish, usage)
 	serve_complete(&output, finish, usage)
+}
+
+// serve_log_usage writes one line per finished request to stderr: how much of
+// the prompt ran or came from the cache and how fast, and the generation speed.
+@(private)
+serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Finish, usage: Serve_Usage) {
+	processed := usage.prompt_tokens - usage.cached_tokens
+	fmt.eprintfln(
+		"ternshift: [%s] %s %s: prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
+		state.config.model_name,
+		job.id,
+		job.kind == .Chat ? "chat" : "completion",
+		usage.prompt_tokens,
+		usage.cached_tokens,
+		usage.prompt_seconds * 1000,
+		f64(processed) / max(usage.prompt_seconds, 1e-9),
+		usage.completion_tokens,
+		usage.decode_seconds * 1000,
+		f64(usage.completion_tokens) / max(usage.decode_seconds, 1e-9),
+		finish == .Cancelled ? "client left" : serve_finish_reason(finish),
+	)
 }
 
 // serve_prefill brings the engine to the end of `prompt` and returns the

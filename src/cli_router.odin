@@ -65,6 +65,7 @@ Router_Model :: struct {
 	load_on_startup: bool,
 	stop_timeout:    time.Duration,
 	status:          Router_Status,
+	started:         time.Tick,
 	port:            int,
 	process:         os.Process,
 	args:            []string,
@@ -253,29 +254,156 @@ router_load_models :: proc(router: ^Router) {
 	}
 }
 
-// router_scan_models_dir adds one model per .gguf file, and one per
-// subdirectory (multi-file models) named after the subdirectory.
+// ROUTER_SCAN_DEPTH bounds the directory walk, which also ends a symbolic link
+// that points back up the tree.
+ROUTER_SCAN_DEPTH :: 8
+
+// Router_Found is a model file found while walking --models-dir. The strings
+// belong to the entry.
+@(private)
+Router_Found :: struct {
+	id:    string,
+	path:  string,
+	dir:   string,
+	// ngram is the n-gram table that sits next to the model, when there is
+	// exactly one.
+	ngram: string,
+}
+
+@(private)
+router_found_destroy :: proc(found: ^[dynamic]Router_Found) {
+	for entry in found {
+		delete(entry.id)
+		delete(entry.path)
+		delete(entry.dir)
+		delete(entry.ngram)
+	}
+	delete(found^)
+}
+
+// router_scan_models_dir adds the models found under --models-dir, which is
+// searched recursively. See router_walk for what counts as a model.
 @(private)
 router_scan_models_dir :: proc(router: ^Router) {
-	entries, err := os.read_all_directory_by_path(router.models_dir, context.allocator)
-	if err != nil {
-		fail(fmt.tprintf("cannot read --models-dir %s: %v", router.models_dir, err))
-	}
-	defer os.file_info_slice_delete(entries, context.allocator)
-	slice.sort_by(entries, proc(a, b: os.File_Info) -> bool {return a.name < b.name})
-	for entry in entries {
-		#partial switch router_entry_type(entry) {
-		case .Regular:
-			if strings.has_suffix(entry.name, ".gguf") && !strings.has_prefix(entry.name, "mmproj") {
-				router_add_model(router, strings.trim_suffix(entry.name, ".gguf"), entry.fullpath, "models_dir")
-			}
-		case .Directory:
-			if path, found := router_first_gguf(entry.fullpath); found {
-				router_add_model(router, entry.name, path, "models_dir")
-				delete(path)
+	found := make([dynamic]Router_Found)
+	defer router_found_destroy(&found)
+	router_walk(router.models_dir, router.models_dir, 0, &found)
+	// Two models with the same name in different directories are told apart
+	// by their directory.
+	duplicated := make([]bool, len(found), context.temp_allocator)
+	for entry, index in found {
+		for other, other_index in found {
+			if other_index != index && other.id == entry.id {
+				duplicated[index] = true
 			}
 		}
 	}
+	for &entry, index in found {
+		if !duplicated[index] {
+			continue
+		}
+		relative := strings.trim_left(strings.trim_prefix(entry.dir, router.models_dir), "/")
+		if relative != "" {
+			renamed := strings.concatenate({relative, "/", entry.id})
+			delete(entry.id)
+			entry.id = renamed
+		}
+	}
+	for entry in found {
+		if router_find_model(router, entry.id) != nil {
+			continue
+		}
+		model := router_add_model(router, entry.id, entry.path, "models_dir")
+		if entry.ngram != "" {
+			router_set_preset_option(model, "ngram", entry.ngram)
+		}
+	}
+}
+
+// router_walk collects the models of one directory and then of its
+// subdirectories. A model is a .gguf file; a split model is its first shard
+// (`name-00001-of-00003.gguf`) and takes the name without the shard suffix.
+// Projector files (`mmproj*`) are not models. A file with `ngram` in its name
+// is the n-gram table of a Qwen4 trunk: it is passed as --ngram when it is the
+// only table and the only model of its directory, and otherwise the preset
+// has to say which one.
+@(private)
+router_walk :: proc(root, directory: string, depth: int, found: ^[dynamic]Router_Found) {
+	entries, err := os.read_all_directory_by_path(directory, context.allocator)
+	if err != nil {
+		if depth == 0 {
+			fail(fmt.tprintf("cannot read --models-dir %s: %v", directory, err))
+		}
+		return
+	}
+	defer os.file_info_slice_delete(entries, context.allocator)
+	slice.sort_by(entries, proc(a, b: os.File_Info) -> bool {return a.name < b.name})
+	first := len(found)
+	tables := make([dynamic]string, context.temp_allocator)
+	subdirectories := make([dynamic]string, context.temp_allocator)
+	for entry in entries {
+		if strings.has_prefix(entry.name, ".") {
+			continue
+		}
+		#partial switch router_entry_type(entry) {
+		case .Regular:
+			if !strings.has_suffix(entry.name, ".gguf") || strings.has_prefix(entry.name, "mmproj") {
+				continue
+			}
+			if strings.contains(strings.to_lower(entry.name, context.temp_allocator), "ngram") {
+				append(&tables, entry.fullpath)
+				continue
+			}
+			stem := strings.trim_suffix(entry.name, ".gguf")
+			if base, index, is_shard := router_shard_name(stem); is_shard {
+				if index != 1 {
+					continue
+				}
+				stem = base
+			}
+			append(found, Router_Found{id = strings.clone(stem), path = strings.clone(entry.fullpath), dir = strings.clone(directory)})
+		case .Directory:
+			append(&subdirectories, strings.clone(entry.fullpath, context.temp_allocator))
+		}
+	}
+	models := len(found) - first
+	switch {
+	case models == 1 && len(tables) == 1:
+		found[first].ngram = strings.clone(tables[0])
+	case models > 0 && len(tables) > 0:
+		fmt.eprintfln(
+			"ternshift: %s holds %d models and %d n-gram tables; set `ngram` for the Qwen4 model in --models-preset",
+			directory, models, len(tables),
+		)
+	}
+	if depth < ROUTER_SCAN_DEPTH {
+		for subdirectory in subdirectories {
+			router_walk(root, subdirectory, depth + 1, found)
+		}
+	}
+}
+
+// router_shard_name splits `name-00002-of-00003` into the name and the shard
+// number.
+@(private)
+router_shard_name :: proc(stem: string) -> (base: string, index: int, ok: bool) {
+	SUFFIX :: len("-00001-of-00003")
+	if len(stem) <= SUFFIX {
+		return
+	}
+	suffix := stem[len(stem) - SUFFIX:]
+	if suffix[0] != '-' || suffix[6:10] != "-of-" {
+		return
+	}
+	for position in ([]int{1, 2, 3, 4, 5, 10, 11, 12, 13, 14}) {
+		if suffix[position] < '0' || suffix[position] > '9' {
+			return
+		}
+	}
+	for position in 1 ..= 5 {
+		index = index * 10 + int(suffix[position] - '0')
+	}
+	return stem[:len(stem) - SUFFIX], index, true
 }
 
 // router_entry_type is the type of a directory entry, following a symbolic
@@ -290,24 +418,6 @@ router_entry_type :: proc(entry: os.File_Info) -> os.File_Type {
 		return .Undetermined
 	}
 	return target.type
-}
-
-// router_first_gguf returns the first model file of a model directory, the
-// first shard when the model is split. Projector files are skipped.
-@(private)
-router_first_gguf :: proc(directory: string) -> (path: string, found: bool) {
-	entries, err := os.read_all_directory_by_path(directory, context.allocator)
-	if err != nil {
-		return
-	}
-	defer os.file_info_slice_delete(entries, context.allocator)
-	slice.sort_by(entries, proc(a, b: os.File_Info) -> bool {return a.name < b.name})
-	for entry in entries {
-		if router_entry_type(entry) == .Regular && strings.has_suffix(entry.name, ".gguf") && !strings.has_prefix(entry.name, "mmproj") {
-			return strings.clone(entry.fullpath), true
-		}
-	}
-	return
 }
 
 @(private)
@@ -536,6 +646,7 @@ router_spawn :: proc(router: ^Router, model: ^Router_Model) -> bool {
 	model.process = process
 	model.port = port
 	model.status = .Loading
+	model.started = time.tick_now()
 	model.failed = false
 	model.exit_code = 0
 	model.unloading = false
@@ -545,6 +656,7 @@ router_spawn :: proc(router: ^Router, model: ^Router_Model) -> bool {
 		thread.destroy(model.monitor)
 	}
 	model.monitor = thread.create_and_start_with_poly_data2(model, router, router_monitor)
+	fmt.eprintfln("ternshift: [%s] loading %s on port %d", model.id, model.path, port)
 	router_notify_locked(router, model)
 	return true
 }
@@ -572,6 +684,7 @@ router_monitor :: proc(model: ^Router_Model, router: ^Router) {
 				if model.status == .Loading {
 					model.status = .Loaded
 					model.last_used = time.tick_now()
+					fmt.eprintfln("ternshift: [%s] loaded in %.1f s", model.id, time.duration_seconds(time.tick_since(model.started)))
 					router_notify_locked(router, model)
 					sync.cond_broadcast(&router.changed)
 				}
@@ -592,7 +705,9 @@ router_monitor :: proc(model: ^Router_Model, router: ^Router) {
 		sync.cond_broadcast(&router.changed)
 		sync.mutex_unlock(&router.mutex)
 		if model.failed {
-			fmt.eprintfln("ternshift: instance of %s exited with code %d", model.id, model.exit_code)
+			fmt.eprintfln("ternshift: [%s] instance exited with code %d", model.id, model.exit_code)
+		} else {
+			fmt.eprintfln("ternshift: [%s] unloaded", model.id)
 		}
 		return
 	}
@@ -606,6 +721,7 @@ router_request_unload :: proc(model: ^Router_Model) {
 		return
 	}
 	model.unloading = true
+	fmt.eprintfln("ternshift: [%s] unloading", model.id)
 	model.kill_at = time.tick_add(time.tick_now(), model.stop_timeout)
 	_ = linux.kill(linux.Pid(model.process.pid), .SIGINT)
 }
@@ -1154,23 +1270,9 @@ router_proxy_body :: proc(user_data: rawptr, chunk: []u8) -> bool {
 // request may be holding it.
 @(private)
 router_reload :: proc(router: ^Router) {
-	if router.models_dir == "" {
-		return
+	if router.models_dir != "" {
+		router_scan_models_dir(router)
 	}
-	probe := Router {
-		models_dir = router.models_dir,
-	}
-	router_scan_models_dir(&probe)
-	for found in probe.models {
-		if router_find_model(router, found.id) == nil {
-			router_add_model(router, found.id, found.path, "models_dir")
-		}
-		delete(found.options)
-		delete(found.id)
-		delete(found.path)
-		free(found)
-	}
-	delete(probe.models)
 }
 
 // ---------------------------------------------------------------------------
