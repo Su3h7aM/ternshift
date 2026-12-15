@@ -6,13 +6,8 @@ import rope;
 // Fused LFM3 Q/K RMSNorm, NEOX RoPE, and KV-cache store.
 // Replaces shaders/lfm3_qk_norm_rope_kv.comp (+ _portable/_subgroup).
 
-// `F16` stores the packed binary16 cache; `Typed` stores K and V in the
-// formats `kv_type_k` and `kv_type_v` (attn_core::KV_*).
-enum KvMode { F16, Typed }
-
-feature KvSpec {
-	Mode: KvMode,
-}
+// K and V are stored in the formats attn_core::KvSpec picks; `Runtime`
+// stores the formats `kv_type_k` and `kv_type_v` (attn_core::KV_*).
 
 [[layout(.Std430)]]
 struct Params {
@@ -93,7 +88,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	let kv_head = slot - cs.pc.n_head;
 	let cache_row = attn_core::kv_row(pos, cs.pc.kv_ring_mask);
-	const if KvSpec.Mode == .F16 {
+	const if attn_core::KvSpec.Key == .F16 && attn_core::KvSpec.Value == .F16 {
 		let cache_base = cache_row * (cs.pc.n_head_kv * head_dim) + kv_head * head_dim;
 		attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row, &cs.v, cache_base, row_base, head_dim, lane, true);
 	} else {
@@ -101,9 +96,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			value_row[i] = cs.v[row_base + i];
 		}
 		subgroups::wg_barrier();
-		let k_layout = attn_core::kv_layout(cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
-		let v_layout = attn_core::kv_layout(cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, head_dim);
-		attn_core::store_kv_typed(&cs.k_cache, &row, attn_core::kv_head_word(k_layout, cache_row), head_dim, lane, k_layout.kind);
-		attn_core::store_kv_typed(&cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), head_dim, lane, v_layout.kind);
+		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
+		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, head_dim);
+		attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &row, attn_core::kv_head_word(k_layout, cache_row), head_dim, lane, cs.pc.kv_type_k);
+		attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), head_dim, lane, cs.pc.kv_type_v);
 	}
 }

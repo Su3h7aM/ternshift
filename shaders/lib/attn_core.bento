@@ -64,14 +64,6 @@ export fn kv_row(pos: u32, mask: u32) -> u32 {
 	return mask == 0 ? pos : (pos & mask);
 }
 
-export fn load_kv_elem(cache: &storage [array; _]u32, elem: u32, is_f16: u32) -> f32 {
-	if is_f16 != 0 {
-		let packed = std::unpack_half2x16(cache[elem >> 1]);
-		return (elem & 1) == 0 ? packed.x : packed.y;
-	}
-	return std::uint_bits_to_float(cache[elem]);
-}
-
 export fn round_kv(value: f32, is_f16: u32) -> f32 {
 	if is_f16 != 0 {
 		return std::unpack_half2x16(std::pack_half2x16(f32x2 { value, 0.0 })).x;
@@ -89,27 +81,32 @@ export fn unpack_kv_vec4(packed: u32x2) -> f32x4 {
 	return f32x4 { lo.x, lo.y, hi.x, hi.y };
 }
 
-export fn load_kv_half(words: &storage [array; _]u32, vec4_idx: u32) -> u32x2 {
-	return u32x2 { words[vec4_idx * 2], words[vec4_idx * 2 + 1] };
+// KV cache formats. KvSpec picks the K and V formats of an attention variant
+// at link time: every format but `Runtime` is decoded with no format dispatch,
+// and `Runtime` reads the format code the host passes (KV_* below), so one
+// precompiled variant serves every format.
+export enum KvFormat {
+	F32,
+	F16,
+	BF16,
+	Q8_0,
+	Q4_0,
+	Q4_1,
+	Q5_0,
+	Q5_1,
+	IQ4_NL,
+	Runtime,
 }
 
-export fn load_kv_vec4(words: &storage [array; _]u32, vec4_idx: u32, is_f16: u32) -> f32x4 {
-	if is_f16 != 0 {
-		return unpack_kv_vec4(load_kv_half(words, vec4_idx));
-	}
-	let base = vec4_idx * 4;
-	return f32x4 {
-		std::uint_bits_to_float(words[base]),
-		std::uint_bits_to_float(words[base + 1]),
-		std::uint_bits_to_float(words[base + 2]),
-		std::uint_bits_to_float(words[base + 3]),
-	};
+export feature KvSpec {
+	Key: KvFormat,
+	Value: KvFormat,
 }
 
-// Device KV cache formats for the typed attention variants. The codes are the
-// quant.KV_Cache_Type ordinals. A head's values are stored as in the GGML type,
-// except that every 32-value block is padded to whole u32 words (the 16-bit scale
-// takes a full word), so the threads that store adjacent blocks never share a word.
+// Format codes passed by the host for `Runtime`: the quant.KV_Cache_Type
+// ordinals. A head's values are stored as in the GGML type, except that every
+// 32-value block is padded to whole u32 words (the 16-bit scale takes a full
+// word), so the threads that store adjacent blocks never share a word.
 export const KV_F32: u32 = 1;
 export const KV_F16: u32 = 2;
 export const KV_BF16: u32 = 3;
@@ -120,26 +117,69 @@ export const KV_Q5_0: u32 = 7;
 export const KV_Q5_1: u32 = 8;
 export const KV_IQ4_NL: u32 = 9;
 
-// KvLayout addresses one KV head in a typed cache: `row_words` u32 words per
-// cache row, the head's first word in a row and the format code.
+// kv_type is the format code of `fmt`, or `runtime_type` for `Runtime`.
+export fn kv_type(const fmt: KvFormat, runtime_type: u32) -> u32 {
+	const if fmt == .F32 {
+		return KV_F32;
+	} else const if fmt == .F16 {
+		return KV_F16;
+	} else const if fmt == .BF16 {
+		return KV_BF16;
+	} else const if fmt == .Q8_0 {
+		return KV_Q8_0;
+	} else const if fmt == .Q4_0 {
+		return KV_Q4_0;
+	} else const if fmt == .Q4_1 {
+		return KV_Q4_1;
+	} else const if fmt == .Q5_0 {
+		return KV_Q5_0;
+	} else const if fmt == .Q5_1 {
+		return KV_Q5_1;
+	} else const if fmt == .IQ4_NL {
+		return KV_IQ4_NL;
+	} else {
+		return runtime_type;
+	}
+}
+
+// KvLayout addresses one KV head in a cache: `row_words` u32 words per cache
+// row, the head's first word in a row and the format code.
 export struct KvLayout {
 	row_words: u32,
 	head_base: u32,
 	kind: u32,
 }
 
+// Q8_0 blocks take 9 words: the f16 scale in the low half of word 0, then the
+// 32 signed codes, 4 per word. Q4_0, Q4_1 and IQ4_NL blocks take 5 words: the
+// header (f16 scale, and f16 minimum for Q4_1), then 16 bytes of nibbles. Q5_0
+// and Q5_1 blocks add the 32 high bits `qh` as word 1.
+const Q8_0_BLOCK_WORDS: u32 = 9;
+const Q5_BLOCK_WORDS: u32 = 6;
+const Q4_BLOCK_WORDS: u32 = 5;
+
 fn kv_block_words(kind: u32) -> u32 {
 	if kind == KV_Q8_0 {
 		return Q8_0_BLOCK_WORDS;
 	}
 	if kind == KV_Q5_0 || kind == KV_Q5_1 {
-		return 6;
+		return Q5_BLOCK_WORDS;
 	}
-	return 5;
+	return Q4_BLOCK_WORDS;
 }
 
-// kv_head_words is the number of u32 words one head of `width` values takes.
-// Block formats need `width % 32 == 0`, which the host checks.
+fn block_words(const fmt: KvFormat) -> u32 requires fmt != .F32 && fmt != .F16 && fmt != .BF16 && fmt != .Runtime {
+	const if fmt == .Q8_0 {
+		return Q8_0_BLOCK_WORDS;
+	} else const if fmt == .Q5_0 || fmt == .Q5_1 {
+		return Q5_BLOCK_WORDS;
+	} else {
+		return Q4_BLOCK_WORDS;
+	}
+}
+
+// kv_head_words is the number of u32 words one head of `width` values takes in
+// format `kind`. Block formats need `width % 32 == 0`, which the host checks.
 export fn kv_head_words(kind: u32, width: u32) -> u32 {
 	if kind == KV_F32 {
 		return width;
@@ -150,10 +190,24 @@ export fn kv_head_words(kind: u32, width: u32) -> u32 {
 	return (width >> 5) * kv_block_words(kind);
 }
 
-// kv_layout addresses head `kv_head` of a cache with `n_head_kv` heads of `width` values.
-export fn kv_layout(kind: u32, n_head_kv: u32, kv_head: u32, width: u32) -> KvLayout {
-	let head_words = kv_head_words(kind, width);
-	return KvLayout { n_head_kv * head_words, kv_head * head_words, kind };
+// kv_head_words_of is kv_head_words for `fmt`, folded at link time unless `fmt` is `Runtime`.
+export fn kv_head_words_of(const fmt: KvFormat, runtime_type: u32, width: u32) -> u32 {
+	const if fmt == .Runtime {
+		return kv_head_words(runtime_type, width);
+	} else const if fmt == .F32 {
+		return width;
+	} else const if fmt == .F16 || fmt == .BF16 {
+		return width >> 1;
+	} else {
+		return (width >> 5) * block_words(fmt);
+	}
+}
+
+// kv_layout addresses head `kv_head` of a cache with `n_head_kv` heads of
+// `width` values in format `fmt` (`runtime_type` for `Runtime`).
+export fn kv_layout(const fmt: KvFormat, runtime_type: u32, n_head_kv: u32, kv_head: u32, width: u32) -> KvLayout {
+	let head_words = kv_head_words_of(fmt, runtime_type, width);
+	return KvLayout { n_head_kv * head_words, kv_head * head_words, kv_type(fmt, runtime_type) };
 }
 
 // kv_head_word is the first word of the layout's head in cache row `row`.
@@ -161,39 +215,76 @@ export fn kv_head_word(layout: KvLayout, row: u32) -> u32 {
 	return row * layout.row_words + layout.head_base;
 }
 
-// Q8_0 blocks take 9 words: the f16 scale in the low half of word 0, then the
-// 32 signed codes, 4 per word.
-const Q8_0_BLOCK_WORDS: u32 = 9;
+// A KvChunk holds 4 consecutive values of a head in two words, so every
+// format but F32 can be staged and kept in registers or LDS like binary16:
+// the two packed 16-bit pairs for F16 and BF16, and the block header with the
+// 4 codes (one byte each, Q5's high bit merged in) for block formats.
+// Building a chunk only moves bits; unpack_kv_chunk decodes the same numbers
+// as the cache holds.
 
-// load_kv4_q8_0 decodes values `elem..elem+3` (`elem % 4 == 0`) of the Q8_0
-// head starting at word `base`: one code word and the block scale.
-export fn load_kv4_q8_0(cache: &storage [array; _]u32, base: u32, elem: u32) -> f32x4 {
-	let block = base + (elem >> 5) * Q8_0_BLOCK_WORDS;
-	return q8_0_codes4(cache, block, elem & 31) * std::unpack_half2x16(cache[block]).x;
-}
-
-// q8_0_codes4 is codes `within..within+3` (`within % 4 == 0`) of the Q8_0
-// block at word `block`, unscaled.
-fn q8_0_codes4(cache: &storage [array; _]u32, block: u32, within: u32) -> f32x4 {
-	return quant_decode::unpack_i8x4(cache[block + 1 + (within >> 2)]);
-}
-
-// load_kv2_q8_0 decodes values `elem` and `elem + 1` (`elem` even) of the Q8_0
-// head starting at word `base`.
-export fn load_kv2_q8_0(cache: &storage [array; _]u32, base: u32, elem: u32) -> f32x2 {
-	let block = base + (elem >> 5) * Q8_0_BLOCK_WORDS;
-	let scale = std::unpack_half2x16(cache[block]).x;
-	let codes = cache[block + 1 + ((elem & 31) >> 2)] >> ((elem & 2) << 3);
-	return f32x2 {
-		(((codes << 24) as i32) >> 24) as f32,
-		(((codes << 16) as i32) >> 24) as f32,
-	} * scale;
-}
-
-// load_kv4_typed decodes values `elem..elem+3` (`elem % 4 == 0`) of the head
+// load_kv_chunk reads values `elem..elem+3` (`elem % 4 == 0`) of the head
 // starting at word `base`.
-export fn load_kv4_typed(cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x4 {
-	if kind == KV_F32 {
+export fn load_kv_chunk(
+	const fmt: KvFormat, cache: &storage [array; _]u32, base: u32, elem: u32,
+) -> u32x2 requires fmt != .F32 && fmt != .Runtime {
+	const if fmt == .F16 || fmt == .BF16 {
+		let word = base + (elem >> 1);
+		return u32x2 { cache[word], cache[word + 1] };
+	} else {
+		let within = elem & 31;
+		let block = base + (elem >> 5) * block_words(fmt);
+		const if fmt == .Q8_0 {
+			return u32x2 { cache[block], cache[block + 1 + (within >> 2)] };
+		} else const if fmt == .Q5_0 || fmt == .Q5_1 {
+			// Byte j of the 16 nibble bytes holds value j in its low and value
+			// j + 16 in its high nibble; bit i of `qh` is bit 4 of value i.
+			let codes = (cache[block + 2 + ((within & 15) >> 2)] >> ((within & 16) >> 2)) & 0x0f0f0f0f;
+			let high = (cache[block + 1] >> within) & 0xf;
+			codes = codes | ((high & 1) << 4) | ((high & 2) << 11) | ((high & 4) << 18) | ((high & 8) << 25);
+			return u32x2 { cache[block], codes };
+		} else {
+			let codes = (cache[block + 1 + ((within & 15) >> 2)] >> ((within & 16) >> 2)) & 0x0f0f0f0f;
+			return u32x2 { cache[block], codes };
+		}
+	}
+}
+
+// unpack_kv_chunk decodes the 4 values of a chunk.
+export fn unpack_kv_chunk(const fmt: KvFormat, chunk: u32x2) -> f32x4 requires fmt != .F32 && fmt != .Runtime {
+	const if fmt == .F16 {
+		return unpack_kv_vec4(chunk);
+	} else const if fmt == .BF16 {
+		let lo = quant_decode::unpack_bf16x2(chunk.x);
+		let hi = quant_decode::unpack_bf16x2(chunk.y);
+		return f32x4 { lo.x, lo.y, hi.x, hi.y };
+	} else {
+		let header = std::unpack_half2x16(chunk.x);
+		const if fmt == .Q8_0 {
+			return quant_decode::unpack_i8x4(chunk.y) * header.x;
+		} else const if fmt == .IQ4_NL {
+			let codes = chunk.y;
+			return f32x4 {
+				quant_decode::IQ4_NL_KVALUES[codes & 15],
+				quant_decode::IQ4_NL_KVALUES[(codes >> 8) & 15],
+				quant_decode::IQ4_NL_KVALUES[(codes >> 16) & 15],
+				quant_decode::IQ4_NL_KVALUES[codes >> 24],
+			} * header.x;
+		} else {
+			let q = quant_decode::unpack_u8x4(chunk.y);
+			const if fmt == .Q4_1 || fmt == .Q5_1 {
+				return std::fma(q, header.xxxx, header.yyyy);
+			} else {
+				let bias: f32 = fmt == .Q5_0 ? 16.0 : 8.0;
+				return (q - f32x4 { bias, bias, bias, bias }) * header.x;
+			}
+		}
+	}
+}
+
+// load_kv4_fixed decodes values `elem..elem+3` (`elem % 4 == 0`) of the
+// head starting at word `base` in a link-time format.
+fn load_kv4_fixed(const fmt: KvFormat, cache: &storage [array; _]u32, base: u32, elem: u32) -> f32x4 requires fmt != .Runtime {
+	const if fmt == .F32 {
 		let word = base + elem;
 		return f32x4 {
 			std::uint_bits_to_float(cache[word]),
@@ -201,70 +292,103 @@ export fn load_kv4_typed(cache: &storage [array; _]u32, base: u32, elem: u32, ki
 			std::uint_bits_to_float(cache[word + 2]),
 			std::uint_bits_to_float(cache[word + 3]),
 		};
+	} else {
+		return unpack_kv_chunk(fmt, load_kv_chunk(fmt, cache, base, elem));
 	}
-	if kind == KV_F16 {
-		let word = base + (elem >> 1);
-		return unpack_kv_vec4(u32x2 { cache[word], cache[word + 1] });
-	}
-	if kind == KV_BF16 {
-		let word = base + (elem >> 1);
-		let lo = quant_decode::unpack_bf16x2(cache[word]);
-		let hi = quant_decode::unpack_bf16x2(cache[word + 1]);
-		return f32x4 { lo.x, lo.y, hi.x, hi.y };
-	}
-	let within = elem & 31;
-	let block = base + (elem >> 5) * kv_block_words(kind);
-	let header = std::unpack_half2x16(cache[block]);
-	if kind == KV_Q8_0 {
-		return q8_0_codes4(cache, block, within) * header.x;
-	}
-	// Byte j of the 16 nibble bytes holds value j in its low and value j + 16
-	// in its high nibble; Q5 keeps bit 4 of value i in bit i of `qh`.
-	let wide = kind == KV_Q5_0 || kind == KV_Q5_1;
-	let first: u32 = wide ? 2 : 1;
-	let codes = (cache[block + first + ((within & 15) >> 2)] >> ((within & 16) >> 2)) & 0x0f0f0f0f;
-	if wide {
-		let high = (cache[block + 1] >> within) & 0xf;
-		codes = codes | ((high & 1) << 4) | ((high & 2) << 11) | ((high & 4) << 18) | ((high & 8) << 25);
-	}
-	if kind == KV_IQ4_NL {
-		return f32x4 {
-			quant_decode::IQ4_NL_KVALUES[codes & 15],
-			quant_decode::IQ4_NL_KVALUES[(codes >> 8) & 15],
-			quant_decode::IQ4_NL_KVALUES[(codes >> 16) & 15],
-			quant_decode::IQ4_NL_KVALUES[codes >> 24],
-		} * header.x;
-	}
-	let q = quant_decode::unpack_u8x4(codes);
-	if kind == KV_Q4_1 || kind == KV_Q5_1 {
-		return std::fma(q, header.xxxx, header.yyyy);
-	}
-	let bias: f32 = wide ? 16.0 : 8.0;
-	return (q - f32x4 { bias, bias, bias, bias }) * header.x;
 }
 
-// load_kv2_typed decodes values `elem` and `elem + 1` (`elem` even).
-export fn load_kv2_typed(cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x2 {
+// load_kv4_typed decodes values `elem..elem+3` (`elem % 4 == 0`) of the head
+// starting at word `base` in format `kind`, chosen at run time.
+export fn load_kv4_typed(cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x4 {
 	if kind == KV_F16 {
-		return std::unpack_half2x16(cache[base + (elem >> 1)]);
+		return load_kv4_fixed(.F16, cache, base, elem);
+	}
+	if kind == KV_Q8_0 {
+		return load_kv4_fixed(.Q8_0, cache, base, elem);
+	}
+	if kind == KV_Q4_0 {
+		return load_kv4_fixed(.Q4_0, cache, base, elem);
 	}
 	if kind == KV_F32 {
-		return f32x2 { std::uint_bits_to_float(cache[base + elem]), std::uint_bits_to_float(cache[base + elem + 1]) };
+		return load_kv4_fixed(.F32, cache, base, elem);
 	}
 	if kind == KV_BF16 {
+		return load_kv4_fixed(.BF16, cache, base, elem);
+	}
+	if kind == KV_Q4_1 {
+		return load_kv4_fixed(.Q4_1, cache, base, elem);
+	}
+	if kind == KV_Q5_0 {
+		return load_kv4_fixed(.Q5_0, cache, base, elem);
+	}
+	if kind == KV_Q5_1 {
+		return load_kv4_fixed(.Q5_1, cache, base, elem);
+	}
+	return load_kv4_fixed(.IQ4_NL, cache, base, elem);
+}
+
+// load_kv4 decodes values `elem..elem+3` (`elem % 4 == 0`) of the head
+// starting at word `base` in format `fmt` (`kind` for `Runtime`).
+export fn load_kv4(const fmt: KvFormat, cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x4 {
+	const if fmt == .Runtime {
+		return load_kv4_typed(cache, base, elem, kind);
+	} else {
+		return load_kv4_fixed(fmt, cache, base, elem);
+	}
+}
+
+// load_kv2_fixed decodes values `elem` and `elem + 1` (`elem` even) in a link-time format.
+fn load_kv2_fixed(const fmt: KvFormat, cache: &storage [array; _]u32, base: u32, elem: u32) -> f32x2 requires fmt != .Runtime {
+	const if fmt == .F16 {
+		return std::unpack_half2x16(cache[base + (elem >> 1)]);
+	} else const if fmt == .BF16 {
 		return quant_decode::unpack_bf16x2(cache[base + (elem >> 1)]);
+	} else const if fmt == .F32 {
+		return f32x2 { std::uint_bits_to_float(cache[base + elem]), std::uint_bits_to_float(cache[base + elem + 1]) };
+	} else {
+		let quad = load_kv4_fixed(fmt, cache, base, elem & ~3);
+		return (elem & 2) == 0 ? quad.xy : quad.zw;
+	}
+}
+
+// load_kv2_typed decodes values `elem` and `elem + 1` (`elem` even) in format `kind`.
+export fn load_kv2_typed(cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x2 {
+	if kind == KV_F16 {
+		return load_kv2_fixed(.F16, cache, base, elem);
+	}
+	if kind == KV_F32 {
+		return load_kv2_fixed(.F32, cache, base, elem);
+	}
+	if kind == KV_BF16 {
+		return load_kv2_fixed(.BF16, cache, base, elem);
 	}
 	let quad = load_kv4_typed(cache, base, elem & ~3, kind);
 	return (elem & 2) == 0 ? quad.xy : quad.zw;
 }
 
-// load_kv1_typed decodes value `elem`.
-export fn load_kv1_typed(cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32 {
-	if kind == KV_F32 {
-		return std::uint_bits_to_float(cache[base + elem]);
+// load_kv2 decodes values `elem` and `elem + 1` (`elem` even) in format `fmt` (`kind` for `Runtime`).
+export fn load_kv2(const fmt: KvFormat, cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x2 {
+	const if fmt == .Runtime {
+		return load_kv2_typed(cache, base, elem, kind);
+	} else {
+		return load_kv2_fixed(fmt, cache, base, elem);
 	}
-	let pair = load_kv2_typed(cache, base, elem & ~1, kind);
-	return (elem & 1) == 0 ? pair.x : pair.y;
+}
+
+// load_kv1 decodes value `elem` in format `fmt` (`kind` for `Runtime`).
+export fn load_kv1(const fmt: KvFormat, cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32 {
+	const if fmt == .F32 {
+		return std::uint_bits_to_float(cache[base + elem]);
+	} else const if fmt == .Runtime {
+		if kind == KV_F32 {
+			return std::uint_bits_to_float(cache[base + elem]);
+		}
+		let pair = load_kv2_typed(cache, base, elem & ~1, kind);
+		return (elem & 1) == 0 ? pair.x : pair.y;
+	} else {
+		let pair = load_kv2_fixed(fmt, cache, base, elem & ~1);
+		return (elem & 1) == 0 ? pair.x : pair.y;
+	}
 }
 
 // kv_code is the quantized code of `value` in a block with step `scale`, minimum
@@ -375,6 +499,19 @@ export fn store_kv_typed(
 	}
 }
 
+// store_kv_format stores the `width` values of `row` as the head at word
+// `base` in format `fmt` (`runtime_type` for `Runtime`). Every lane of the
+// 64-lane group calls it.
+export fn store_kv_format(
+	const fmt: KvFormat,
+	cache: &storage [array; _]u32,
+	row: &workgroup [array; 256]f32,
+	base: u32, width: u32, lane: u32, runtime_type: u32,
+) {
+	store_kv_typed(cache, row, base, width, lane, kv_type(fmt, runtime_type));
+}
+
+
 export fn normalize_qk(
 	source: &storage [array; _]f32,
 	weight: &storage [array; _]f32,
@@ -444,34 +581,26 @@ fn grouped_score(
 	}
 }
 
-// grouped_partition cache modes. `GROUPED_KV_F16` reads the packed binary16
-// cache addressed by `kv_base` and `kv_stride` in pairs, `GROUPED_KV_TYPED`
-// reads `k_layout` and `v_layout` in their runtime formats, and
-// `GROUPED_KV_Q8_0` reads Q8_0 caches through those layouts with no format
-// dispatch.
-export const GROUPED_KV_F16: u32 = 0;
-export const GROUPED_KV_TYPED: u32 = 1;
-export const GROUPED_KV_Q8_0: u32 = 2;
-
 // GQA (Ainslie et al., arXiv:2305.13245) and Flash-Decoding
-// (Dao et al., PyTorch blog, October 2023). Each lane decodes its packed
-// cache words once and reuses them for all query heads in the partition.
-// A lane owns the value pairs `column` and, with two pairs per lane,
-// `column + lanes_per_key`, except in `GROUPED_KV_Q8_0` mode with two pairs per
-// lane: there it owns the consecutive pairs `2 * column` and `2 * column + 1`,
-// so each lane reads exactly one Q8_0 code word of K and of V per key.
+// (Dao et al., PyTorch blog, October 2023). Each lane decodes its cache
+// values once and reuses them for all query heads in the partition. K and V
+// are read through `k_layout` and `v_layout` in formats `key_fmt` and
+// `value_fmt`. With 32 lanes per key and two pairs per lane, a lane owns the
+// 4 consecutive values `4 * column..4 * column + 3`, one KvChunk of each of K
+// and V per key. Otherwise it owns the value pair `column` and, with two pairs
+// per lane, `column + lanes_per_key`.
 export fn grouped_partition(
 	const groups: u32,
 	const pairs_per_lane: u32,
 	const lanes_per_key: u32,
-	const kv_mode: u32,
+	const key_fmt: KvFormat,
+	const value_fmt: KvFormat,
 	query: &storage [array; _]f32,
 	keys: &storage [array; _]u32,
 	values: &storage [array; _]u32,
 	token_list: &storage [array; _]u32,
 	scratch: &workgroup [array; 64]f32x4,
-	lane: u32, query_base: u32, query_stride: u32,
-	kv_base: u32, kv_stride: u32, kv_ring_mask: u32,
+	lane: u32, query_base: u32, query_stride: u32, kv_ring_mask: u32,
 	sparse: b32, list_base: u32,
 	first: u32, end: u32, scale: f32,
 	k_layout: KvLayout, v_layout: KvLayout,
@@ -491,11 +620,9 @@ export fn grouped_partition(
 	// First value of the lane's first pair and distance to its second pair.
 	let pair_elem = column * 2;
 	let next_elem = 2 * lanes_per_key;
-	const if kv_mode == GROUPED_KV_Q8_0 {
-		const if pairs_per_lane == 2 {
-			pair_elem = column * 4;
-			next_elem = 2;
-		}
+	const if pairs_per_lane == 2 && lanes_per_key == 32 {
+		pair_elem = column * 4;
+		next_elem = 2;
 	}
 	const for let group: u32 = 0; group < groups; group += 1 {
 		const for let head: u32 = 0; head < 4; head += 1 {
@@ -512,40 +639,25 @@ export fn grouped_partition(
 	workgroup for let item: u32 = first; item < end; item += keys_per_wave {
 		let key_index = std::min(item + key_offset, end - 1);
 		let token = sparse ? token_list[list_base + key_index] : kv_row(key_index, kv_ring_mask);
+		let key_word = kv_head_word(k_layout, token);
+		let value_word = kv_head_word(v_layout, token);
 		let key = f32x2 { 0.0, 0.0 };
 		let value = f32x2 { 0.0, 0.0 };
 		let key_next = f32x2 { 0.0, 0.0 };
 		let value_next = f32x2 { 0.0, 0.0 };
-		const if kv_mode == GROUPED_KV_F16 {
-			let word = token * kv_stride + kv_base + column;
-			key = load_kv_pair(keys, word);
-			value = load_kv_pair(values, word);
-			const if pairs_per_lane == 2 {
-				key_next = load_kv_pair(keys, word + lanes_per_key);
-				value_next = load_kv_pair(values, word + lanes_per_key);
-			}
-		} else const if kv_mode == GROUPED_KV_Q8_0 {
-			let key_word = kv_head_word(k_layout, token);
-			let value_word = kv_head_word(v_layout, token);
-			const if pairs_per_lane == 2 {
-				let key4 = load_kv4_q8_0(keys, key_word, pair_elem);
-				let value4 = load_kv4_q8_0(values, value_word, pair_elem);
-				key = key4.xy;
-				key_next = key4.zw;
-				value = value4.xy;
-				value_next = value4.zw;
-			} else {
-				key = load_kv2_q8_0(keys, key_word, pair_elem);
-				value = load_kv2_q8_0(values, value_word, pair_elem);
-			}
+		const if pairs_per_lane == 2 && lanes_per_key == 32 {
+			let key4 = load_kv4(key_fmt, keys, key_word, pair_elem, k_layout.kind);
+			let value4 = load_kv4(value_fmt, values, value_word, pair_elem, v_layout.kind);
+			key = key4.xy;
+			key_next = key4.zw;
+			value = value4.xy;
+			value_next = value4.zw;
 		} else {
-			let key_word = kv_head_word(k_layout, token);
-			let value_word = kv_head_word(v_layout, token);
-			key = load_kv2_typed(keys, key_word, pair_elem, k_layout.kind);
-			value = load_kv2_typed(values, value_word, pair_elem, v_layout.kind);
+			key = load_kv2(key_fmt, keys, key_word, pair_elem, k_layout.kind);
+			value = load_kv2(value_fmt, values, value_word, pair_elem, v_layout.kind);
 			const if pairs_per_lane == 2 {
-				key_next = load_kv2_typed(keys, key_word, pair_elem + next_elem, k_layout.kind);
-				value_next = load_kv2_typed(values, value_word, pair_elem + next_elem, v_layout.kind);
+				key_next = load_kv2(key_fmt, keys, key_word, pair_elem + next_elem, k_layout.kind);
+				value_next = load_kv2(value_fmt, values, value_word, pair_elem + next_elem, v_layout.kind);
 			}
 		}
 		const for let group: u32 = 0; group < groups; group += 1 {

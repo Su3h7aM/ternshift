@@ -685,19 +685,18 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 		let q_stride = interleaved ? 2 * cs.pc.head_dim : cs.pc.head_dim;
 		let q_base = (token * cs.pc.n_head + head_base) * q_stride;
-		let kv_base = (kv_head * cs.pc.head_dim) >> 1;
 		let partials: [array; 2]attn_core::GroupedPartial;
-		let f16_layout = attn_core::KvLayout { 0, 0, attn_core::KV_F16 };
+		let f16_layout = attn_core::kv_layout(.F16, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
 		workgroup if groups == 2 {
 			partials = attn_core::grouped_partition(
-				2, 2, 64, 0, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
-				lane, q_base, q_stride, kv_base, kv_dim >> 1, 0, sparse, list_base + 1, first, end, cs.pc.scale,
+				2, 2, 64, .F16, .F16, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
+				lane, q_base, q_stride, 0, sparse, list_base + 1, first, end, cs.pc.scale,
 				f16_layout, f16_layout,
 			);
 		} else {
 			partials = attn_core::grouped_partition(
-				1, 2, 64, 0, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
-				lane, q_base, q_stride, kv_base, kv_dim >> 1, 0, sparse, list_base + 1, first, end, cs.pc.scale,
+				1, 2, 64, .F16, .F16, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
+				lane, q_base, q_stride, 0, sparse, list_base + 1, first, end, cs.pc.scale,
 				f16_layout, f16_layout,
 			);
 		}

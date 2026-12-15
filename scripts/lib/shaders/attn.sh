@@ -22,20 +22,27 @@ link_attn_variants() {
 }
 
 gqa_sbc="$SBC_DIR/attn_gqa.sbc"
-link_attn_variants attn_gqa_prefill prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=KvSpec.Mode=F16
-link_attn_variants attn_gqa_prefill_values prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime --feature=KvSpec.Mode=F16
-link_attn_variants attn_gqa_prefill_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=KvSpec.Mode=F16
-link_attn_variants attn_gqa_decode decode "$gqa_sbc" --feature=KvSpec.Mode=F16
-link_attn_variants attn_gqa_split split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition --feature=KvSpec.Mode=F16
-# Typed KV caches (--cache-type-k/-v other than f16 for both): one variant per kernel
-# reads every format through attn_core's typed loaders.
-link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=KvSpec.Mode=Typed
-link_attn_variants attn_gqa_decode_typed decode "$gqa_sbc" --feature=KvSpec.Mode=Typed
-link_attn_variants attn_gqa_split_typed split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition --feature=KvSpec.Mode=Typed
-# q8_0 K and V: split decode without runtime format dispatch.
-link_attn_variants attn_gqa_split_q8_0 split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition --feature=KvSpec.Mode=Q8_0
+# kv FORMAT [VALUE_FORMAT]: the attn_core::KvSpec features for K and V (V defaults to K).
+kv() {
+  printf '%s\n' "--feature=attn_core::KvSpec.Key=$1" "--feature=attn_core::KvSpec.Value=${2:-$1}"
+}
+mapfile -t kv_f16 < <(kv F16)
+mapfile -t kv_runtime < <(kv Runtime)
+mapfile -t kv_q8_0 < <(kv Q8_0)
+link_attn_variants attn_gqa_prefill prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}"
+link_attn_variants attn_gqa_prefill_values prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}"
+link_attn_variants attn_gqa_prefill_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "${kv_f16[@]}"
+link_attn_variants attn_gqa_decode decode "$gqa_sbc" "${kv_f16[@]}"
+link_attn_variants attn_gqa_split split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition "${kv_f16[@]}"
+# Other KV cache formats (--cache-type-k/-v): one variant per kernel reads every
+# format through attn_core's runtime format dispatch. Linking with another
+# KvSpec specializes a kernel to one K/V format pair with no dispatch.
+link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_runtime[@]}"
+link_attn_variants attn_gqa_decode_typed decode "$gqa_sbc" "${kv_runtime[@]}"
+link_attn_variants attn_gqa_split_typed split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition "${kv_runtime[@]}"
+link_attn_variants attn_gqa_split_q8_0 split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition "${kv_q8_0[@]}"
 link_attn attn_gqa_merge split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge
 link_attn_variants attn_qsa main "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants attn_qsa_mask mask_attention "$SBC_DIR/attn_qsa.sbc"
-link_attn_variants qk_norm_rope main "$SBC_DIR/qk_norm_rope.sbc" --feature=KvSpec.Mode=F16
-link_attn_variants qk_norm_rope_typed main "$SBC_DIR/qk_norm_rope.sbc" --feature=KvSpec.Mode=Typed
+link_attn_variants qk_norm_rope main "$SBC_DIR/qk_norm_rope.sbc" "${kv_f16[@]}"
+link_attn_variants qk_norm_rope_typed main "$SBC_DIR/qk_norm_rope.sbc" "${kv_runtime[@]}"

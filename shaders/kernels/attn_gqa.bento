@@ -7,15 +7,9 @@ import rope;
 // Replaces shaders/lfm3_gqa_attn.comp (+ _portable/_subgroup).
 // Uses 256 threads = 4 logical 64-lane groups (Wave32-safe on T4 and Wave64-native on RX 580).
 
-// `F16` reads the packed binary16 cache; `Typed` reads K and V in the formats
-// `kv_type_k` and `kv_type_v` (attn_core::KV_*) and never runs the fused store.
-// `Q8_0` reads Q8_0 K and V with no runtime format dispatch; only split_decode
-// is built with it.
-enum KvMode { F16, Typed, Q8_0 }
-
-feature KvSpec {
-	Mode: KvMode,
-}
+// K and V are read in the formats attn_core::KvSpec picks (`kv_type_k` and
+// `kv_type_v` for `Runtime`). The fused decode store writes binary16, so only
+// the F16 K and V variant runs it.
 
 [[layout(.Std430)]]
 struct DecodeParams {
@@ -53,39 +47,15 @@ struct DecodeBindings {
 }
 
 const LOGICAL_WAVES: u32 = 4;
-// F16_LAYOUT stands in for the typed layouts the binary16 variant never reads.
-const F16_LAYOUT: attn_core::KvLayout = attn_core::KvLayout { 0, 0, attn_core::KV_F16 };
 
-fn load_kv4(cache: &storage [array; _]u32, base: u32, is_f16: u32) -> f32x4 {
-	if is_f16 != 0 {
-		let lo = std::unpack_half2x16(cache[base >> 1]);
-		let hi = std::unpack_half2x16(cache[(base + 64) >> 1]);
-		return f32x4 { lo.x, lo.y, hi.x, hi.y };
-	}
-	return f32x4 {
-		std::uint_bits_to_float(cache[base]),
-		std::uint_bits_to_float(cache[base + 1]),
-		std::uint_bits_to_float(cache[base + 64]),
-		std::uint_bits_to_float(cache[base + 65]),
-	};
-}
-
-// load_kv4_typed reads values {dim, dim + 1, dim + 64, dim + 65} of a typed head.
-fn load_kv4_typed(cache: &storage [array; _]u32, layout: attn_core::KvLayout, row: u32, dim: u32) -> f32x4 {
-	let base = attn_core::kv_head_word(layout, row);
-	let lo = attn_core::load_kv2_typed(cache, base, dim, layout.kind);
-	let hi = attn_core::load_kv2_typed(cache, base, dim + 64, layout.kind);
+// load_kv_dims reads values {dim, dim + 1, dim + 64, dim + 65} of the head
+// starting at word `base`.
+fn load_kv_dims(
+	const fmt: attn_core::KvFormat, cache: &storage [array; _]u32, base: u32, dim: u32, kind: u32,
+) -> f32x4 {
+	let lo = attn_core::load_kv2(fmt, cache, base, dim, kind);
+	let hi = attn_core::load_kv2(fmt, cache, base, dim + 64, kind);
 	return f32x4 { lo.x, lo.y, hi.x, hi.y };
-}
-
-// load_kv1 reads one cache value: element `elem` of the binary16 cache, or
-// value `dim` of the typed head at word `base`.
-fn load_kv1(cache: &storage [array; _]u32, elem: u32, base: u32, dim: u32, kind: u32) -> f32 {
-	const if KvSpec.Mode == .F16 {
-		return attn_core::load_kv_elem(cache, elem, 1);
-	} else {
-		return attn_core::load_kv1_typed(cache, base, dim, kind);
-	}
 }
 
 fn reduce32_pair(value: f32x2) -> f32x2 {
@@ -162,13 +132,11 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	let fused = cs.pc.fused != 0;
-	let k_layout = F16_LAYOUT;
-	let v_layout = F16_LAYOUT;
-	const if KvSpec.Mode == .Typed {
+	const if attn_core::KvSpec.Key != .F16 || attn_core::KvSpec.Value != .F16 {
 		fused = false;
-		k_layout = attn_core::kv_layout(cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, hd);
-		v_layout = attn_core::kv_layout(cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, hd);
 	}
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, hd);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, hd);
 	let visible_count = pos + 1 - first_key;
 	let key_count = fused ? (pos - first_key) : visible_count;
 	let pair = false;
@@ -282,14 +250,8 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let value = zero;
 				thread if pos_key < end {
 					let row = attn_core::kv_row(pos_key, cs.pc.kv_ring_mask);
-					const if KvSpec.Mode == .F16 {
-						let base = row * kv_dim + cache_head + dim;
-						key = load_kv4(&cs.k_cache, base, 1);
-						value = load_kv4(&cs.v_cache, base, 1);
-					} else {
-						key = load_kv4_typed(&cs.k_cache, k_layout, row, dim);
-						value = load_kv4_typed(&cs.v_cache, v_layout, row, dim);
-					}
+					key = load_kv_dims(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, row), dim, k_layout.kind);
+					value = load_kv_dims(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, row), dim, v_layout.kind);
 				}
 				let score = reduce32_pair(f32x2 { std::dot(query, key), std::dot(next_query, key) }) * cs.pc.scale;
 				thread if pos_key < end {
@@ -383,19 +345,14 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let key = key_begin + step;
 		let live = key < key_end;
 		let partial: f32 = 0.0;
-		let k_base = live ? (attn_core::kv_row(key, cs.pc.kv_ring_mask) * kv_dim + cache_head) : 0;
-		let k_word: u32 = 0;
-		let v_word: u32 = 0;
-		const if KvSpec.Mode == .Typed {
-			let row = live ? attn_core::kv_row(key, cs.pc.kv_ring_mask) : 0;
-			k_word = attn_core::kv_head_word(k_layout, row);
-			v_word = attn_core::kv_head_word(v_layout, row);
-		}
+		let row = live ? attn_core::kv_row(key, cs.pc.kv_ring_mask) : 0;
+		let k_word = attn_core::kv_head_word(k_layout, row);
+		let v_word = attn_core::kv_head_word(v_layout, row);
 		thread if live && has_dim0 {
-			partial = std::fma(q0, load_kv1(&cs.k_cache, k_base + lane, k_word, lane, k_layout.kind), partial);
+			partial = std::fma(q0, attn_core::load_kv1(attn_core::KvSpec.Key, &cs.k_cache, k_word, lane, k_layout.kind), partial);
 		}
 		thread if live && has_dim1 {
-			partial = std::fma(q1, load_kv1(&cs.k_cache, k_base + lane + 64, k_word, lane + 64, k_layout.kind), partial);
+			partial = std::fma(q1, attn_core::load_kv1(attn_core::KvSpec.Key, &cs.k_cache, k_word, lane + 64, k_layout.kind), partial);
 		}
 		let score = reduce64_f32(partial, tid, lane, lwave, &red) * cs.pc.scale;
 		thread if live {
@@ -404,10 +361,10 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let weight = weights.weight;
 			running_sum = std::fma(running_sum, corr, weight);
 			thread if has_dim0 {
-				acc0 = std::fma(weight, load_kv1(&cs.v_cache, k_base + lane, v_word, lane, v_layout.kind), acc0 * corr);
+				acc0 = std::fma(weight, attn_core::load_kv1(attn_core::KvSpec.Value, &cs.v_cache, v_word, lane, v_layout.kind), acc0 * corr);
 			}
 			thread if has_dim1 {
-				acc1 = std::fma(weight, load_kv1(&cs.v_cache, k_base + lane + 64, v_word, lane + 64, v_layout.kind), acc1 * corr);
+				acc1 = std::fma(weight, attn_core::load_kv1(attn_core::KvSpec.Value, &cs.v_cache, v_word, lane + 64, v_layout.kind), acc1 * corr);
 			}
 			running_max = weights.peak;
 		}
@@ -460,7 +417,9 @@ feature PrefillSpec {
 // Gated grouped-query prefill tiled by query rows and keys
 // (FlashAttention-2, Dao, arXiv:2307.08691).
 // The runtime-width path reuses tile_kv for K then V. Dim128 keeps the
-// cache packed in LDS to fit twice as many full-precision queries.
+// cache in LDS as KvChunks (two words per 4 values) to fit twice as many
+// full-precision queries; it serves every K and V format with a chunk form
+// and the others take the runtime-width path.
 
 struct PrefillBindings {
 	[[immediate(0)]] pc:        DecodeParams,
@@ -469,18 +428,6 @@ struct PrefillBindings {
 	[[storage(2)]]   k_data:    [array; _]u32,
 	[[storage(3)]]   v_data:    [array; _]u32,
 	[[storage(4)]]   gate_data: [array; _]f32,
-}
-
-// load_tile_vec4 reads values `4 * ch .. 4 * ch + 3` of a head in cache row `row`.
-fn load_tile_vec4(
-	cache: &storage [array; _]u32, layout: attn_core::KvLayout,
-	row: u32, kv_dim: u32, cache_head: u32, ch: u32,
-) -> f32x4 {
-	const if KvSpec.Mode == .F16 {
-		return attn_core::load_kv_vec4(cache, ((row * kv_dim + cache_head) >> 2) + ch, 1);
-	} else {
-		return attn_core::load_kv4_typed(cache, attn_core::kv_head_word(layout, row), ch * 4, layout.kind);
-	}
 }
 
 const BQ: u32 = 32;
@@ -566,8 +513,8 @@ fn reduce_prefill4(value: f32x4, const maximum: b32, tid: u32, scratch: &workgro
 
 [[stage(.Compute), workgroup_size(512)]]
 fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	const if PrefillSpec.Width == .Dim128 {
-		// 32 KiB Q + 8 KiB packed K/V + 8 KiB weights (also reduction scratch).
+	const if PrefillSpec.Width == .Dim128 && attn_core::KvSpec.Key != .F32 && attn_core::KvSpec.Key != .Runtime && attn_core::KvSpec.Value != .F32 && attn_core::KvSpec.Value != .Runtime {
+		// 32 KiB Q + 8 KiB K/V chunks + 8 KiB weights (also reduction scratch).
 		let queries: workgroup [array; 2048]f32x4;
 		let cache: workgroup [array; 1024]u32x2;
 		let weights: workgroup [array; 512]f32x4;
@@ -586,6 +533,8 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let window = cs.pc.swa_window;
 		let first = cs.pc.start_pos + base + 1;
 		let begin = window > 0 && first > window ? first - window : 0;
+		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, 128);
+		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, 128);
 		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		const for let offset: u32 = 0; offset < 4; offset += 1 {
 			let query = zero;
@@ -604,17 +553,16 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			subgroups::wg_barrier();
 			let key0 = attn_core::kv_row(std::min(start + group, last), cs.pc.kv_ring_mask);
 			let key1 = attn_core::kv_row(std::min(start + group + 16, last), cs.pc.kv_ring_mask);
-			let idx0 = (key0 * cs.pc.n_head_kv + kv_head) * 32 + lane;
-			let idx1 = (key1 * cs.pc.n_head_kv + kv_head) * 32 + lane;
+			// Each lane stages chunk `lane` (values 4 * lane .. 4 * lane + 3) of keys `group` and `group + 16`.
 			// XOR the column with the key to spread strided K reads across banks.
-			cache[tid ^ group] = attn_core::load_kv_half(&cs.k_data, idx0);
-			cache[(tid + 512) ^ (group + 16)] = attn_core::load_kv_half(&cs.k_data, idx1);
+			cache[tid ^ group] = attn_core::load_kv_chunk(attn_core::KvSpec.Key, &cs.k_data, attn_core::kv_head_word(k_layout, key0), lane * 4);
+			cache[(tid + 512) ^ (group + 16)] = attn_core::load_kv_chunk(attn_core::KvSpec.Key, &cs.k_data, attn_core::kv_head_word(k_layout, key1), lane * 4);
 			subgroups::wg_barrier();
-			let val0 = attn_core::load_kv_half(&cs.v_data, idx0);
-			let val1 = attn_core::load_kv_half(&cs.v_data, idx1);
+			let val0 = attn_core::load_kv_chunk(attn_core::KvSpec.Value, &cs.v_data, attn_core::kv_head_word(v_layout, key0), lane * 4);
+			let val1 = attn_core::load_kv_chunk(attn_core::KvSpec.Value, &cs.v_data, attn_core::kv_head_word(v_layout, key1), lane * 4);
 			let scores = zero;
 			for let chunk: u32 = 0; chunk < 32; chunk += 1 {
-				let key = attn_core::unpack_kv_vec4(cache[lane * 32 + (chunk ^ lane)]);
+				let key = attn_core::unpack_kv_chunk(attn_core::KvSpec.Key, cache[lane * 32 + (chunk ^ lane)]);
 				const for let offset: u32 = 0; offset < 4; offset += 1 {
 					let query = queries[(group * 4 + offset) * 32 + chunk];
 					let score = std::fma(query.x, key.x, scores[offset]);
@@ -643,7 +591,7 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			cache[tid + 512] = val1;
 			subgroups::wg_barrier();
 			for let sk: u32 = 0; sk < BK; sk += 1 {
-				let val = attn_core::unpack_kv_vec4(cache[sk * 32 + lane]);
+				let val = attn_core::unpack_kv_chunk(attn_core::KvSpec.Value, cache[sk * 32 + lane]);
 				let prob4 = weights[group * 32 + sk];
 				acc0 = std::fma(prob4, val.xxxx, acc0);
 				acc1 = std::fma(prob4, val.yyyy, acc1);
@@ -684,18 +632,12 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	let n_tokens = cs.pc.n_tokens;
 	let head_dim = cs.pc.head_dim;
 	let chunks = head_dim >> 2;
-	let kv_dim = cs.pc.n_head_kv * head_dim;
 	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
-	let cache_head = kv_head * head_dim;
 	let last_key = cs.pc.start_pos + std::min(n_tokens, row_base + BQ) - 1;
-	let prefetch_values = PrefillSpec.Values == .BeforeScore && chunks == MAX_DIM_VEC;
-	let k_layout = F16_LAYOUT;
-	let v_layout = F16_LAYOUT;
-	const if KvSpec.Mode == .Typed {
-		prefetch_values = false;
-		k_layout = attn_core::kv_layout(cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
-		v_layout = attn_core::kv_layout(cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, head_dim);
-	}
+	// Prefetched values are held as KvChunks, which every format but F32 and `Runtime` has.
+	let prefetch_values = PrefillSpec.Values == .BeforeScore && attn_core::KvSpec.Value != .F32 && attn_core::KvSpec.Value != .Runtime && chunks == MAX_DIM_VEC;
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, head_dim);
 	let stage_key = tid / MAX_DIM_VEC;
 	let stage_vec = tid % MAX_DIM_VEC;
 
@@ -738,19 +680,22 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			let sk = idx / chunks;
 			let ch = idx - sk * chunks;
 			let k_abs = std::min(tile_start + sk, last_key);
-			tile_kv[sk * K_VEC_STRIDE + ch] = load_tile_vec4(&cs.k_data, k_layout, attn_core::kv_row(k_abs, cs.pc.kv_ring_mask), kv_dim, cache_head, ch);
+			let k_word = attn_core::kv_head_word(k_layout, attn_core::kv_row(k_abs, cs.pc.kv_ring_mask));
+			tile_kv[sk * K_VEC_STRIDE + ch] = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_data, k_word, ch * 4, k_layout.kind);
 		}
 		subgroups::wg_barrier();
 
 		let values_a = u32x2 { 0, 0 };
 		let values_b = u32x2 { 0, 0 };
-		workgroup if prefetch_values {
-			let key_a = std::min(tile_start + stage_key, last_key);
-			let key_b = std::min(tile_start + stage_key + BK / 2, last_key);
-			let vec_a = ((attn_core::kv_row(key_a, cs.pc.kv_ring_mask) * kv_dim + cache_head) >> 2) + stage_vec;
-			let vec_b = ((attn_core::kv_row(key_b, cs.pc.kv_ring_mask) * kv_dim + cache_head) >> 2) + stage_vec;
-			values_a = attn_core::load_kv_half(&cs.v_data, vec_a);
-			values_b = attn_core::load_kv_half(&cs.v_data, vec_b);
+		const if attn_core::KvSpec.Value != .F32 && attn_core::KvSpec.Value != .Runtime {
+			workgroup if prefetch_values {
+				let key_a = std::min(tile_start + stage_key, last_key);
+				let key_b = std::min(tile_start + stage_key + BK / 2, last_key);
+				let word_a = attn_core::kv_head_word(v_layout, attn_core::kv_row(key_a, cs.pc.kv_ring_mask));
+				let word_b = attn_core::kv_head_word(v_layout, attn_core::kv_row(key_b, cs.pc.kv_ring_mask));
+				values_a = attn_core::load_kv_chunk(attn_core::KvSpec.Value, &cs.v_data, word_a, stage_vec * 4);
+				values_b = attn_core::load_kv_chunk(attn_core::KvSpec.Value, &cs.v_data, word_b, stage_vec * 4);
+			}
 		}
 
 		// S = Q K^T: one key against two query rows per lane.
@@ -850,14 +795,17 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		acc_b = acc_b * corr;
 
 		workgroup if prefetch_values {
-			tile_kv[stage_key * K_VEC_STRIDE + stage_vec] = attn_core::unpack_kv_vec4(values_a);
-			tile_kv[(stage_key + BK / 2) * K_VEC_STRIDE + stage_vec] = attn_core::unpack_kv_vec4(values_b);
+			const if attn_core::KvSpec.Value != .F32 && attn_core::KvSpec.Value != .Runtime {
+				tile_kv[stage_key * K_VEC_STRIDE + stage_vec] = attn_core::unpack_kv_chunk(attn_core::KvSpec.Value, values_a);
+				tile_kv[(stage_key + BK / 2) * K_VEC_STRIDE + stage_vec] = attn_core::unpack_kv_chunk(attn_core::KvSpec.Value, values_b);
+			}
 		} else {
 			for let idx: u32 = tid; idx < BK * chunks; idx += 512 {
 				let sk = idx / chunks;
 				let ch = idx - sk * chunks;
 				let k_abs = std::min(tile_start + sk, last_key);
-				tile_kv[sk * K_VEC_STRIDE + ch] = load_tile_vec4(&cs.v_data, v_layout, attn_core::kv_row(k_abs, cs.pc.kv_ring_mask), kv_dim, cache_head, ch);
+				let v_word = attn_core::kv_head_word(v_layout, attn_core::kv_row(k_abs, cs.pc.kv_ring_mask));
+				tile_kv[sk * K_VEC_STRIDE + ch] = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_data, v_word, ch * 4, v_layout.kind);
 			}
 		}
 		subgroups::wg_barrier();
@@ -926,7 +874,7 @@ const MERGE_PARTS: u32 = 4;
 const MERGE_COLUMNS: u32 = PAIRS_PER_HEAD / MERGE_PARTS;
 
 // split_partition runs one Flash-Decoding partition of the 128-wide KV head
-// `kv_head` over the cache format this variant reads.
+// `kv_head` in the K and V formats of attn_core::KvSpec.
 fn split_partition(
 	const pairs_per_lane: u32,
 	const lanes_per_key: u32,
@@ -938,28 +886,14 @@ fn split_partition(
 	lane: u32, query_base: u32, kv_head: u32, n_head_kv: u32, kv_ring_mask: u32,
 	kv_type_k: u32, kv_type_v: u32, first: u32, end: u32,
 ) -> attn_core::GroupedPartial with (simd: std::SimdGroup) {
-	const if KvSpec.Mode == .Typed {
-		let k_layout = attn_core::kv_layout(kv_type_k, n_head_kv, kv_head, 128);
-		let v_layout = attn_core::kv_layout(kv_type_v, n_head_kv, kv_head, 128);
-		return attn_core::grouped_partition(
-			1, pairs_per_lane, lanes_per_key, attn_core::GROUPED_KV_TYPED, query, keys, values, token_list, scratch,
-			lane, query_base, 128, 0, 0, kv_ring_mask, false, 0, first, end, SCALE,
-			k_layout, v_layout,
-		)[0];
-	} else const if KvSpec.Mode == .Q8_0 {
-		let layout = attn_core::kv_layout(attn_core::KV_Q8_0, n_head_kv, kv_head, 128);
-		return attn_core::grouped_partition(
-			1, pairs_per_lane, lanes_per_key, attn_core::GROUPED_KV_Q8_0, query, keys, values, token_list, scratch,
-			lane, query_base, 128, 0, 0, kv_ring_mask, false, 0, first, end, SCALE,
-			layout, layout,
-		)[0];
-	} else {
-		return attn_core::grouped_partition(
-			1, pairs_per_lane, lanes_per_key, attn_core::GROUPED_KV_F16, query, keys, values, token_list, scratch,
-			lane, query_base, 128, kv_head * PAIRS_PER_HEAD, n_head_kv * PAIRS_PER_HEAD, kv_ring_mask, false, 0, first, end, SCALE,
-			F16_LAYOUT, F16_LAYOUT,
-		)[0];
-	}
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, kv_type_k, n_head_kv, kv_head, 128);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, kv_type_v, n_head_kv, kv_head, 128);
+	return attn_core::grouped_partition(
+		1, pairs_per_lane, lanes_per_key, attn_core::KvSpec.Key, attn_core::KvSpec.Value,
+		query, keys, values, token_list, scratch,
+		lane, query_base, 128, kv_ring_mask, false, 0, first, end, SCALE,
+		k_layout, v_layout,
+	)[0];
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -977,10 +911,10 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 		let per_split = (window + cs.pc.splits - 1) / cs.pc.splits;
 		let first = visible - window + wg.id.y * per_split;
 		let end = std::min(first + per_split, visible);
-		// Q8_0 pairs waves at every split count: each lane then reads one whole
-		// code word of K and of V per key.
+		// Formats other than binary16 pair waves at every split count: each lane
+		// then decodes one whole KvChunk of K and of V per key.
 		let paired = cs.pc.splits <= PAIRED_WAVE_MAX_SPLITS;
-		const if KvSpec.Mode == .Q8_0 {
+		const if attn_core::KvSpec.Key != .F16 || attn_core::KvSpec.Value != .F16 {
 			paired = true;
 		}
 		const if subgroups::SubgroupSpec.Mode == .Native {
@@ -1000,18 +934,12 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 				let lo_next = std::fma(std::simdgroup_shuffle_xor(partial.lo_next, 32), scale_other, partial.lo_next * scale_self);
 				let hi_next = std::fma(std::simdgroup_shuffle_xor(partial.hi_next, 32), scale_other, partial.hi_next * scale_self);
 				let mass = std::fma(other_mass, scale_other, partial.mass * scale_self);
-				// grouped_partition's Q8_0 lanes own consecutive pairs.
-				let pair = lane;
-				let next_pair: u32 = 32;
-				const if KvSpec.Mode == .Q8_0 {
-					pair = lane * 2;
-					next_pair = 1;
-				}
+				// Paired lanes own the consecutive pairs `2 * lane` and `2 * lane + 1`.
 				thread if lane < 32 {
 					const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
 						let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
-						cs.partials[base + pair] = f32x2 { lo[head], hi[head] };
-						cs.partials[base + pair + next_pair] = f32x2 { lo_next[head], hi_next[head] };
+						cs.partials[base + 2 * lane] = f32x2 { lo[head], hi[head] };
+						cs.partials[base + 2 * lane + 1] = f32x2 { lo_next[head], hi_next[head] };
 						thread if lane == 0 {
 							cs.partials[base + PAIRS_PER_HEAD] = f32x2 { peak[head], mass[head] };
 						}
