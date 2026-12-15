@@ -473,7 +473,8 @@ LFM3_Vk_Pipelines :: struct {
 	// attn_prefill is the tiled Flash-Attention prefill kernel. It shares the
 	// attention kernel's descriptor set and push-constant ABI byte for byte, so
 	// one set serves both pipelines and a prefill only swaps the pipeline.
-	attn_prefill: vk.Compute_Pipeline,
+	attn_prefill:        vk.Compute_Pipeline,
+	attn_prefill_dim128: bool,
 	shortconv:    vk.Compute_Pipeline,
 	gate_up:      vk.Compute_Pipeline,
 	// in_proj_conv is the fused Q4_K ShortConv in_proj GEMV + conv of the
@@ -1111,6 +1112,22 @@ lfm3_vk_create_pool :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 }
 
 @(private)
+lfm3_vk_kv_feature_name :: proc(dtype: quant.KV_Cache_Type) -> string {
+	switch dtype {
+	case .Auto, .F16: return "F16"
+	case .F32:        return "F32"
+	case .BF16:       return "BF16"
+	case .Q8_0:       return "Q8_0"
+	case .Q4_0:       return "Q4_0"
+	case .Q4_1:       return "Q4_1"
+	case .Q5_0:       return "Q5_0"
+	case .Q5_1:       return "Q5_1"
+	case .IQ4_NL:     return "IQ4_NL"
+	}
+	return "Runtime"
+}
+
+@(private)
 lfm3_vk_load_pipeline :: proc(
 	ex: ^LFM3_Vk_Executor,
 	name: string,
@@ -1118,8 +1135,9 @@ lfm3_vk_load_pipeline :: proc(
 	push_size: u32,
 	out: ^vk.Compute_Pipeline,
 	allow_device_fallback := false,
+	extra_features: []vk.Bento_Feature = nil,
 ) -> LFM3_Vk_Error {
-	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx)
+	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx, extra_features)
 	if shader_err != .None {
 		if shader_err == .Device_Unsupported {
 			return allow_device_fallback ? .None : .Unsupported_Device
@@ -1130,6 +1148,56 @@ lfm3_vk_load_pipeline :: proc(
 	pipeline, pipeline_err := vk.create_compute_pipeline(&ex.ctx, shader, bindings, push_size)
 	if pipeline_err != .None {
 		if pipeline_err == .Device_Unsupported {
+			return allow_device_fallback ? .None : .Unsupported_Device
+		}
+		return .Pipeline_Failed
+	}
+	pipeline.profile_name = name
+	out^ = pipeline
+	return .None
+}
+
+// lfm3_vk_load_kv_pipeline specializes a modular KV shader at runtime for the
+// executor's `(cache_type_k, cache_type_v)` pair via Shokado feature overrides,
+// falling back to the precompiled `fallback_name` when running against a static
+// `TERNSHIFT_SHADER_DIR`.
+@(private)
+lfm3_vk_load_kv_pipeline :: proc(
+	ex: ^LFM3_Vk_Executor,
+	name: string,
+	fallback_name: string,
+	bindings: int,
+	push_size: u32,
+	out: ^vk.Compute_Pipeline,
+	allow_device_fallback := false,
+) -> LFM3_Vk_Error {
+	if !lfm3_vk_kv_typed(ex) {
+		return lfm3_vk_load_pipeline(ex, name, bindings, push_size, out, allow_device_fallback)
+	}
+	overrides := [2]vk.Bento_Feature{
+		{feature = "attn_core::KvSpec", field = "Key", value = lfm3_vk_kv_feature_name(ex.cache_type_k)},
+		{feature = "attn_core::KvSpec", field = "Value", value = lfm3_vk_kv_feature_name(ex.cache_type_v)},
+	}
+	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx, overrides[:])
+	if shader_err == .Shader_Features_Unsupported {
+		return lfm3_vk_load_pipeline(ex, fallback_name, bindings, push_size, out, allow_device_fallback)
+	}
+	if shader_err != .None {
+		if shader_err == .Device_Unsupported {
+			if allow_device_fallback && fallback_name != name {
+				return lfm3_vk_load_pipeline(ex, fallback_name, bindings, push_size, out, allow_device_fallback)
+			}
+			return allow_device_fallback ? .None : .Unsupported_Device
+		}
+		return .Shader_Missing
+	}
+	defer vk.destroy_shader(&shader, ex.allocator)
+	pipeline, pipeline_err := vk.create_compute_pipeline(&ex.ctx, shader, bindings, push_size)
+	if pipeline_err != .None {
+		if pipeline_err == .Device_Unsupported {
+			if allow_device_fallback && fallback_name != name {
+				return lfm3_vk_load_pipeline(ex, fallback_name, bindings, push_size, out, allow_device_fallback)
+			}
 			return allow_device_fallback ? .None : .Unsupported_Device
 		}
 		return .Pipeline_Failed
@@ -1192,16 +1260,13 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
 	lfm3_vk_load_pipeline(ex, "norm_residual.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
-	typed := lfm3_vk_kv_typed(ex)
-	qk_shader := "qk_norm_rope_typed.spv" if typed else "qk_norm_rope.spv"
-	attn_shader := "attn_gqa_decode_typed.spv" if typed else "attn_gqa_decode.spv"
-	attn_prefill_shader := "attn_gqa_prefill_dim128.spv" if weights.cfg.key_length == 128 else "attn_gqa_prefill_values.spv"
-	if typed {
-		attn_prefill_shader = "attn_gqa_prefill_typed.spv"
-	}
-	lfm3_vk_load_pipeline(ex, qk_shader, 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
-	lfm3_vk_load_pipeline(ex, attn_shader, 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
-	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill, true) or_return
+	prefill_base := "attn_gqa_prefill_dim128.spv" if (weights.cfg.key_length == 128 && ex.cache_type_k != .F32 && ex.cache_type_v != .F32) else (
+		"attn_gqa_prefill.spv" if (ex.cache_type_k == .F32 || ex.cache_type_v == .F32) else "attn_gqa_prefill_values.spv"
+	)
+	lfm3_vk_load_kv_pipeline(ex, "qk_norm_rope.spv", "qk_norm_rope_typed.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
+	lfm3_vk_load_kv_pipeline(ex, "attn_gqa_decode.spv", "attn_gqa_decode_typed.spv", 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
+	lfm3_vk_load_kv_pipeline(ex, prefill_base, "attn_gqa_prefill_typed.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill, true) or_return
+	pipes.attn_prefill_dim128 = pipes.attn_prefill.pipeline != 0 && pipes.attn_prefill.profile_name == "attn_gqa_prefill_dim128.spv"
 	lfm3_vk_load_pipeline(ex, "shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "argmax_partial.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	for &layer in weights.layers {
@@ -1711,7 +1776,14 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	acts.attn_gate = lfm3_vk_alloc_act(ex, &cursor, rows, cfg.head_count)
 	if cfg.key_length == 128 && cfg.value_length == 128 &&
 	   ex.ctx.caps.subgroup_size == 64 && ex.max_seq >= LFM3_VK_ATTN_SWA_MIN_KEYS {
-		lfm3_vk_load_pipeline(ex, lfm3_vk_attn_split_shader(ex.cache_type_k, ex.cache_type_v), 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_split) or_return
+		lfm3_vk_load_kv_pipeline(
+			ex,
+			"attn_gqa_split.spv",
+			lfm3_vk_attn_split_shader(ex.cache_type_k, ex.cache_type_v),
+			6,
+			size_of(Lfm3_Vk_Attn_Params),
+			&ex.pipes.attn_split,
+		) or_return
 		lfm3_vk_load_pipeline(ex, "attn_gqa_merge.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_merge) or_return
 		splits := lfm3_vk_attn_split_count(ex, ex.max_seq)
 		acts.attn_partials = lfm3_vk_alloc_act(ex, &cursor, splits * cfg.head_count, cfg.key_length + 2)
@@ -3048,11 +3120,15 @@ lfm3_vk_attn_prefill_ok :: proc(ex: ^LFM3_Vk_Executor, cfg: ^LFM3_Config) -> boo
 // Dim128 owns 64 queries. Pair adjacent heads only when every pair
 // shares a KV head, otherwise take two consecutive tiles of one head.
 @(private)
-lfm3_vk_attn_prefill_groups :: proc(params: Lfm3_Vk_Attn_Params) -> u32 {
+lfm3_vk_attn_prefill_groups :: proc(params: Lfm3_Vk_Attn_Params, dim128 := false) -> u32 {
 	heads := params.n_head
 	rows := u32(LFM3_VK_ATTN_PREFILL_TILE)
-	if params.head_dim == 128 && params.kv_type_k == u32(quant.KV_Cache_Type.F16) &&
-	   params.kv_type_v == u32(quant.KV_Cache_Type.F16) {
+	use_dim128 := dim128 || (
+		params.head_dim == 128 &&
+		params.kv_type_k == u32(quant.KV_Cache_Type.F16) &&
+		params.kv_type_v == u32(quant.KV_Cache_Type.F16)
+	)
+	if use_dim128 {
 		if heads % (2 * params.n_head_kv) == 0 {
 			heads /= 2
 		} else {
@@ -3081,7 +3157,7 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
 	lfm3_vk_bind_set(command, layer.ds_attn_prefill)
 	vk.cmd_push_constants(command, &ex.pipes.attn_prefill, &params, size_of(params))
-	vk.cmd_dispatch(command, lfm3_vk_attn_prefill_groups(params))
+	vk.cmd_dispatch(command, lfm3_vk_attn_prefill_groups(params, ex.pipes.attn_prefill_dim128))
 }
 
 @(private)
