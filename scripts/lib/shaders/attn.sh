@@ -32,6 +32,8 @@ link_attn_variants attn_gqa_split split_decode "$gqa_sbc" --feature=SplitGqa.Sta
 link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=KvSpec.Mode=Typed
 link_attn_variants attn_gqa_decode_typed decode "$gqa_sbc" --feature=KvSpec.Mode=Typed
 link_attn_variants attn_gqa_split_typed split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition --feature=KvSpec.Mode=Typed
+# q8_0 K and V: split decode without runtime format dispatch.
+link_attn_variants attn_gqa_split_q8_0 split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition --feature=KvSpec.Mode=Q8_0
 link_attn attn_gqa_merge split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge
 link_attn_variants attn_qsa main "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants attn_qsa_mask mask_attention "$SBC_DIR/attn_qsa.sbc"

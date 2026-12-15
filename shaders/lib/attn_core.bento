@@ -130,7 +130,7 @@ export struct KvLayout {
 
 fn kv_block_words(kind: u32) -> u32 {
 	if kind == KV_Q8_0 {
-		return 9;
+		return Q8_0_BLOCK_WORDS;
 	}
 	if kind == KV_Q5_0 || kind == KV_Q5_1 {
 		return 6;
@@ -161,6 +161,35 @@ export fn kv_head_word(layout: KvLayout, row: u32) -> u32 {
 	return row * layout.row_words + layout.head_base;
 }
 
+// Q8_0 blocks take 9 words: the f16 scale in the low half of word 0, then the
+// 32 signed codes, 4 per word.
+const Q8_0_BLOCK_WORDS: u32 = 9;
+
+// load_kv4_q8_0 decodes values `elem..elem+3` (`elem % 4 == 0`) of the Q8_0
+// head starting at word `base`: one code word and the block scale.
+export fn load_kv4_q8_0(cache: &storage [array; _]u32, base: u32, elem: u32) -> f32x4 {
+	let block = base + (elem >> 5) * Q8_0_BLOCK_WORDS;
+	return q8_0_codes4(cache, block, elem & 31) * std::unpack_half2x16(cache[block]).x;
+}
+
+// q8_0_codes4 is codes `within..within+3` (`within % 4 == 0`) of the Q8_0
+// block at word `block`, unscaled.
+fn q8_0_codes4(cache: &storage [array; _]u32, block: u32, within: u32) -> f32x4 {
+	return quant_decode::unpack_i8x4(cache[block + 1 + (within >> 2)]);
+}
+
+// load_kv2_q8_0 decodes values `elem` and `elem + 1` (`elem` even) of the Q8_0
+// head starting at word `base`.
+export fn load_kv2_q8_0(cache: &storage [array; _]u32, base: u32, elem: u32) -> f32x2 {
+	let block = base + (elem >> 5) * Q8_0_BLOCK_WORDS;
+	let scale = std::unpack_half2x16(cache[block]).x;
+	let codes = cache[block + 1 + ((elem & 31) >> 2)] >> ((elem & 2) << 3);
+	return f32x2 {
+		(((codes << 24) as i32) >> 24) as f32,
+		(((codes << 16) as i32) >> 24) as f32,
+	} * scale;
+}
+
 // load_kv4_typed decodes values `elem..elem+3` (`elem % 4 == 0`) of the head
 // starting at word `base`.
 export fn load_kv4_typed(cache: &storage [array; _]u32, base: u32, elem: u32, kind: u32) -> f32x4 {
@@ -187,7 +216,7 @@ export fn load_kv4_typed(cache: &storage [array; _]u32, base: u32, elem: u32, ki
 	let block = base + (elem >> 5) * kv_block_words(kind);
 	let header = std::unpack_half2x16(cache[block]);
 	if kind == KV_Q8_0 {
-		return quant_decode::unpack_i8x4(cache[block + 1 + (within >> 2)]) * header.x;
+		return q8_0_codes4(cache, block, within) * header.x;
 	}
 	// Byte j of the 16 nibble bytes holds value j in its low and value j + 16
 	// in its high nibble; Q5 keeps bit 4 of value i in bit i of `qh`.
@@ -415,16 +444,27 @@ fn grouped_score(
 	}
 }
 
+// grouped_partition cache modes. `GROUPED_KV_F16` reads the packed binary16
+// cache addressed by `kv_base` and `kv_stride` in pairs, `GROUPED_KV_TYPED`
+// reads `k_layout` and `v_layout` in their runtime formats, and
+// `GROUPED_KV_Q8_0` reads Q8_0 caches through those layouts with no format
+// dispatch.
+export const GROUPED_KV_F16: u32 = 0;
+export const GROUPED_KV_TYPED: u32 = 1;
+export const GROUPED_KV_Q8_0: u32 = 2;
+
 // GQA (Ainslie et al., arXiv:2305.13245) and Flash-Decoding
 // (Dao et al., PyTorch blog, October 2023). Each lane decodes its packed
 // cache words once and reuses them for all query heads in the partition.
-// With `kv_typed == 0` the cache is packed binary16 addressed by `kv_base` and
-// `kv_stride` in pairs; otherwise `k_layout` and `v_layout` address typed caches.
+// A lane owns the value pairs `column` and, with two pairs per lane,
+// `column + lanes_per_key`, except in `GROUPED_KV_Q8_0` mode with two pairs per
+// lane: there it owns the consecutive pairs `2 * column` and `2 * column + 1`,
+// so each lane reads exactly one Q8_0 code word of K and of V per key.
 export fn grouped_partition(
 	const groups: u32,
 	const pairs_per_lane: u32,
 	const lanes_per_key: u32,
-	const kv_typed: u32,
+	const kv_mode: u32,
 	query: &storage [array; _]f32,
 	keys: &storage [array; _]u32,
 	values: &storage [array; _]u32,
@@ -448,14 +488,23 @@ export fn grouped_partition(
 		key_offset = lane >> 5;
 		keys_per_wave = 2;
 	}
+	// First value of the lane's first pair and distance to its second pair.
+	let pair_elem = column * 2;
+	let next_elem = 2 * lanes_per_key;
+	const if kv_mode == GROUPED_KV_Q8_0 {
+		const if pairs_per_lane == 2 {
+			pair_elem = column * 4;
+			next_elem = 2;
+		}
+	}
 	const for let group: u32 = 0; group < groups; group += 1 {
 		const for let head: u32 = 0; head < 4; head += 1 {
-			let elem = query_base + (group * 4 + head) * query_stride + column * 2;
+			let elem = query_base + (group * 4 + head) * query_stride + pair_elem;
 			queries[group].lo[head] = query[elem];
 			queries[group].hi[head] = query[elem + 1];
 			const if pairs_per_lane == 2 {
-				queries[group].lo_next[head] = query[elem + 2 * lanes_per_key];
-				queries[group].hi_next[head] = query[elem + 2 * lanes_per_key + 1];
+				queries[group].lo_next[head] = query[elem + next_elem];
+				queries[group].hi_next[head] = query[elem + next_elem + 1];
 			}
 		}
 		partials[group] = GroupedPartial { f32x4 { neg_inf, neg_inf, neg_inf, neg_inf }, zero, zero, zero, zero, zero };
@@ -467,7 +516,7 @@ export fn grouped_partition(
 		let value = f32x2 { 0.0, 0.0 };
 		let key_next = f32x2 { 0.0, 0.0 };
 		let value_next = f32x2 { 0.0, 0.0 };
-		const if kv_typed == 0 {
+		const if kv_mode == GROUPED_KV_F16 {
 			let word = token * kv_stride + kv_base + column;
 			key = load_kv_pair(keys, word);
 			value = load_kv_pair(values, word);
@@ -475,14 +524,28 @@ export fn grouped_partition(
 				key_next = load_kv_pair(keys, word + lanes_per_key);
 				value_next = load_kv_pair(values, word + lanes_per_key);
 			}
+		} else const if kv_mode == GROUPED_KV_Q8_0 {
+			let key_word = kv_head_word(k_layout, token);
+			let value_word = kv_head_word(v_layout, token);
+			const if pairs_per_lane == 2 {
+				let key4 = load_kv4_q8_0(keys, key_word, pair_elem);
+				let value4 = load_kv4_q8_0(values, value_word, pair_elem);
+				key = key4.xy;
+				key_next = key4.zw;
+				value = value4.xy;
+				value_next = value4.zw;
+			} else {
+				key = load_kv2_q8_0(keys, key_word, pair_elem);
+				value = load_kv2_q8_0(values, value_word, pair_elem);
+			}
 		} else {
 			let key_word = kv_head_word(k_layout, token);
 			let value_word = kv_head_word(v_layout, token);
-			key = load_kv2_typed(keys, key_word, column * 2, k_layout.kind);
-			value = load_kv2_typed(values, value_word, column * 2, v_layout.kind);
+			key = load_kv2_typed(keys, key_word, pair_elem, k_layout.kind);
+			value = load_kv2_typed(values, value_word, pair_elem, v_layout.kind);
 			const if pairs_per_lane == 2 {
-				key_next = load_kv2_typed(keys, key_word, (column + lanes_per_key) * 2, k_layout.kind);
-				value_next = load_kv2_typed(values, value_word, (column + lanes_per_key) * 2, v_layout.kind);
+				key_next = load_kv2_typed(keys, key_word, pair_elem + next_elem, k_layout.kind);
+				value_next = load_kv2_typed(values, value_word, pair_elem + next_elem, v_layout.kind);
 			}
 		}
 		const for let group: u32 = 0; group < groups; group += 1 {

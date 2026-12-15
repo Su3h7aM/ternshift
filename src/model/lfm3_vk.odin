@@ -1713,8 +1713,7 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	acts.attn_gate = lfm3_vk_alloc_act(ex, &cursor, rows, cfg.head_count)
 	if cfg.key_length == 128 && cfg.value_length == 128 &&
 	   ex.ctx.caps.subgroup_size == 64 && ex.max_seq >= LFM3_VK_ATTN_SWA_MIN_KEYS {
-		split_shader := "attn_gqa_split_typed.spv" if lfm3_vk_kv_typed(ex) else "attn_gqa_split.spv"
-		lfm3_vk_load_pipeline(ex, split_shader, 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_split) or_return
+		lfm3_vk_load_pipeline(ex, lfm3_vk_attn_split_shader(ex.cache_type_k, ex.cache_type_v), 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_split) or_return
 		lfm3_vk_load_pipeline(ex, "attn_gqa_merge.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_merge) or_return
 		splits := lfm3_vk_attn_split_count(ex, ex.max_seq)
 		acts.attn_partials = lfm3_vk_alloc_act(ex, &cursor, splits * cfg.head_count, cfg.key_length + 2)
@@ -2944,6 +2943,20 @@ lfm3_vk_dispatch_attn :: proc(
 lfm3_vk_attn_split_layer :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer) -> bool {
 	return ex.acts.attn_partials.bytes > 0 &&
 	       ex.cfg.head_count == 4 * layer.n_head_kv
+}
+
+// lfm3_vk_attn_split_shader is the split decode variant for a K cache of
+// `key_type` and a V cache of `value_type`: binary16, Q8_0 with no format
+// dispatch, or the typed variant for every other pair.
+@(private)
+lfm3_vk_attn_split_shader :: proc(key_type, value_type: quant.KV_Cache_Type) -> string {
+	if key_type == .F16 && value_type == .F16 {
+		return "attn_gqa_split.spv"
+	}
+	if key_type == .Q8_0 && value_type == .Q8_0 {
+		return "attn_gqa_split_q8_0.spv"
+	}
+	return "attn_gqa_split_typed.spv"
 }
 
 @(private)

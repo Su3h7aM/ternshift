@@ -2453,6 +2453,18 @@ test_lfm3_vk_swa_wrap :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lfm3_vk_attn_split_shader_per_type :: proc(t: ^testing.T) {
+	// Q8_0 K and V get the variant with no format dispatch; every other
+	// non-F16 pair, mixed ones included, keeps the typed variant.
+	testing.expect_value(t, lfm3_vk_attn_split_shader(.F16, .F16), "attn_gqa_split.spv")
+	testing.expect_value(t, lfm3_vk_attn_split_shader(.Q8_0, .Q8_0), "attn_gqa_split_q8_0.spv")
+	testing.expect_value(t, lfm3_vk_attn_split_shader(.Q8_0, .F16), "attn_gqa_split_typed.spv")
+	testing.expect_value(t, lfm3_vk_attn_split_shader(.F16, .Q8_0), "attn_gqa_split_typed.spv")
+	testing.expect_value(t, lfm3_vk_attn_split_shader(.Q8_0, .Q4_0), "attn_gqa_split_typed.spv")
+	testing.expect_value(t, lfm3_vk_attn_split_shader(.Q4_0, .Q4_0), "attn_gqa_split_typed.spv")
+}
+
+@(test)
 test_lfm3_vk_kv_cache_bytes_per_type :: proc(t: ^testing.T) {
 	// Device bytes per 32 values: every block padded to whole words.
 	max_seq, dim := 4096, 512

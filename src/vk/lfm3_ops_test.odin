@@ -1036,9 +1036,14 @@ lfm3_run_attention_split :: proc(
 	rows, start_pos, swa_window, splits: int,
 	key_type, value_type: quant.KV_Cache_Type,
 	seed: u32,
+	split_name := "",
+	got: ^[]f32 = nil,
 ) {
-	typed := key_type != .F16 || value_type != .F16
-	split_name := typed ? "attn_gqa_split_typed.spv" : "attn_gqa_split.spv"
+	split_name := split_name
+	if split_name == "" {
+		typed := key_type != .F16 || value_type != .F16
+		split_name = typed ? "attn_gqa_split_typed.spv" : "attn_gqa_split.spv"
+	}
 	push_size := u32(size_of(Lfm3_Attn_Params))
 	gpu, ok := lfm3_gpu_begin(t, split_name, 6, push_size)
 	if !ok {
@@ -1117,8 +1122,11 @@ lfm3_run_attention_split :: proc(
 		return
 	}
 	defer delete(out_got)
-	label := fmt.tprintf("split attention out (%d splits, K %v, V %v)", splits, key_type, value_type)
+	label := fmt.tprintf("%s out (%d splits, K %v, V %v)", split_name, splits, key_type, value_type)
 	lfm3_expect_close(t, out_got, c.reference, 1e-4, label)
+	if got != nil {
+		got^ = slice.clone(out_got)
+	}
 }
 
 // Split decode reads the binary16 and every typed KV cache, for one decode row
@@ -1139,6 +1147,43 @@ lfm3_split_attention_types_match_cpu :: proc(t: ^testing.T) {
 	lfm3_run_attention_split(t, 4, 2047, 0, 32, .Q8_0, .Q4_0, 0x3432)
 	lfm3_run_attention_split(t, 1, 1541, 256, 16, .F16, .Q8_0, 0x3433)
 	lfm3_run_attention_split(t, 2, 1541, 256, 16, .Q5_1, .IQ4_NL, 0x3434)
+}
+
+// The Q8_0 split variant matches the CPU and the typed variant on the same
+// cache, in paired waves at every split count (32 and 80 splits), for a
+// decode row, verify rows and a wrapped SWA ring.
+@(test)
+lfm3_split_attention_q8_0_matches_typed :: proc(t: ^testing.T) {
+	Case :: struct {
+		rows, start_pos, swa_window, splits: int,
+		seed:                                u32,
+	}
+	cases := []Case {
+		{1, 2047, 0, 32, 0x3501},
+		{1, 4200, 0, 80, 0x3502},
+		{4, 2047, 0, 32, 0x3503},
+		{3, 4200, 0, 80, 0x3504},
+		{1, 1541, 256, 16, 0x3505},
+		{3, 1541, 256, 16, 0x3506},
+		{2, 5000, 256, 80, 0x3507},
+	}
+	for c in cases {
+		typed, fast: []f32
+		defer delete(typed)
+		defer delete(fast)
+		lfm3_run_attention_split(t, c.rows, c.start_pos, c.swa_window, c.splits, .Q8_0, .Q8_0, c.seed, "attn_gqa_split_typed.spv", &typed)
+		lfm3_run_attention_split(t, c.rows, c.start_pos, c.swa_window, c.splits, .Q8_0, .Q8_0, c.seed, "attn_gqa_split_q8_0.spv", &fast)
+		if len(typed) == 0 || len(fast) == 0 {
+			// Skipped on this device, or already reported.
+			continue
+		}
+		label := fmt.tprintf("attn_gqa_split_q8_0 vs typed (%d rows, %d splits, window %d)", c.rows, c.splits, c.swa_window)
+		lfm3_expect_close(t, fast, typed, 1e-5, label)
+	}
+	// The subgroup variant runs one key per wave and decodes two Q8_0 values
+	// per lane.
+	lfm3_run_attention_split(t, 3, 4200, 0, 80, .Q8_0, .Q8_0, 0x3510, "attn_gqa_split_q8_0_subgroup.spv")
+	lfm3_run_attention_split(t, 2, 1541, 256, 16, .Q8_0, .Q8_0, 0x3511, "attn_gqa_split_q8_0_subgroup.spv")
 }
 
 // ---------------------------------------------------------------------------
