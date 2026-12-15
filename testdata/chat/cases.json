@@ -1,0 +1,70 @@
+[
+	{
+		"name": "plain",
+		"request": {"messages": [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "Olá, tudo bem?"}]}
+	},
+	{
+		"name": "history",
+		"request": {"messages": [
+			{"role": "user", "content": "What is 2+2?"},
+			{"role": "assistant", "reasoning_content": "\nSimple arithmetic.\n", "content": "\n\n4"},
+			{"role": "user", "content": [{"type": "text", "text": "And "}, {"type": "text", "text": "3+3?"}]}
+		]}
+	},
+	{
+		"name": "tools",
+		"request": {
+			"messages": [
+				{"role": "developer", "content": "Use tools when useful."},
+				{"role": "user", "content": "Weather in Paris and \"Zürich\"?"},
+				{"role": "assistant", "content": "", "reasoning_content": "Two calls.", "tool_calls": [
+					{"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"days\": 2, \"metric\": true}"}},
+					{"id": "call_b", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Zürich", "opts": {"units": ["c"]}}}}
+				]},
+				{"role": "tool", "tool_call_id": "call_b", "content": "{\"temp\": 3}"},
+				{"role": "tool", "tool_call_id": "call_a", "content": [{"type": "text", "text": "sunny"}, {"type": "text", "text": "18C"}]}
+			],
+			"tools": [
+				{"type": "function", "function": {"name": "get_weather", "description": "Weather \"now\" — für alle", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}},
+				{"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}}}}
+			]
+		}
+	},
+	{
+		"name": "thinking_off",
+		"request": {
+			"messages": [
+				{"role": "user", "content": "Hi"},
+				{"role": "assistant", "content": "Hello!"},
+				{"role": "user", "content": "Bye"}
+			],
+			"chat_template_kwargs": {"enable_thinking": false}
+		}
+	},
+	{
+		"name": "preserve_thinking",
+		"request": {
+			"messages": [
+				{"role": "user", "content": "Q1"},
+				{"role": "assistant", "content": "<think>old</think>A1"},
+				{"role": "user", "content": "Q2"},
+				{"role": "assistant", "reasoning_content": "r2", "content": "A2"}
+			],
+			"preserve_thinking": true
+		}
+	},
+	{
+		"name": "default_thinking_history",
+		"request": {
+			"messages": [
+				{"role": "system", "content": [{"type": "text", "text": "sys"}]},
+				{"role": "user", "content": "Q1"},
+				{"role": "assistant", "content": "<think>old</think>  A1"},
+				{"role": "user", "content": "Q2"},
+				{"role": "assistant", "content": "A2", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "noop", "arguments": "{}"}}]},
+				{"role": "tool", "tool_call_id": "c1", "content": "done <tool_response>raw</tool_response>"},
+				{"role": "tool", "tool_call_id": "c2", "content": null}
+			]
+		}
+	}
+]

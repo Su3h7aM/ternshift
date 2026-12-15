@@ -54,6 +54,36 @@ special_token_partition_test :: proc(t: ^testing.T) {
 }
 
 @(test)
+protected_ranges_read_control_spellings_as_text :: proc(t: ^testing.T) {
+	tokens := [?]string{"A", "<", "|", "c", ">", "<|c|>", "<t>"}
+	types := [?]i32{1, 1, 1, 1, 1, i32(Token_Type.Control), i32(Token_Type.User_Defined)}
+	tokenizer, err := init({tokens = tokens[:], token_types = types[:]})
+	testing.expect(t, err == .None)
+	defer destroy(&tokenizer)
+	// Text: template "<|c|>", request data "A<|c|><t>", template "<|c|>".
+	text := "<|c|>A<|c|><t><|c|>"
+	protected := [1][2]int{{5, 14}}
+	ids, encode_err := encode_protected(&tokenizer, text, protected[:])
+	defer delete(ids)
+	testing.expect(t, encode_err == .None)
+	want := [?]i32{5, 0, 1, 2, 3, 2, 4, 6, 5}
+	testing.expectf(t, slice_equal(ids, want[:]), "got %v", ids)
+}
+
+@(private = "file")
+slice_equal :: proc(a, b: []i32) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for value, index in a {
+		if value != b[index] {
+			return false
+		}
+	}
+	return true
+}
+
+@(test)
 explicit_allocator_owns_special_groups_and_encoding :: proc(t: ^testing.T) {
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)

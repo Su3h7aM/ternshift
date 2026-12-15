@@ -408,14 +408,35 @@ encode_segment :: proc(t: ^Tokenizer, text: string, output: ^[dynamic]i32, alloc
 
 // Encodes text, optionally recognizing literal special-token spellings.
 encode :: proc(t: ^Tokenizer, text: string, parse_special: bool, allocator := context.allocator) -> ([]i32, Tokenize_Error) {
+	if parse_special {
+		return encode_protected(t, text, nil, allocator)
+	}
+	whole := [1][2]int{{0, len(text)}}
+	return encode_protected(t, text, whole[:], allocator)
+}
+
+// encode_protected encodes text and recognizes control-token spellings only
+// outside `protected`, a sorted list of non-overlapping [start, end) byte
+// ranges. A chat server passes the ranges that hold request text, so a user
+// who types `<|im_start|>` gets those characters, not a new turn. Added
+// (user-defined) tokens such as `<think>` match everywhere, as with
+// parse_special off. Plain text between matches is encoded as one segment
+// across range borders, so the ranges change no merge.
+encode_protected :: proc(t: ^Tokenizer, text: string, protected: [][2]int, allocator := context.allocator) -> ([]i32, Tokenize_Error) {
 	ids := make([dynamic]i32, allocator)
 	if t.config.add_bos { append(&ids, t.config.bos_id) }
 	position, plain_start := 0, 0
+	range_index := 0
 	for position < len(text) {
+		for range_index < len(protected) && protected[range_index][1] <= position { range_index += 1 }
+		inside := range_index < len(protected) && protected[range_index][0] <= position
 		match, match_id := "", i32(0)
 		if group, ok := t.special_by_first[text[position]]; ok {
 			for entry in group {
-				if !parse_special && entry.kind != i32(Token_Type.User_Defined) { continue }
+				if inside && entry.kind != i32(Token_Type.User_Defined) { continue }
+				// A control token that starts outside a protected range must
+				// not reach into one.
+				if !inside && entry.kind != i32(Token_Type.User_Defined) && range_index < len(protected) && position + len(entry.token) > protected[range_index][0] { continue }
 				if len(entry.token) <= len(text)-position && text[position:position+len(entry.token)] == entry.token {
 					match, match_id = entry.token, entry.id
 					break

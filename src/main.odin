@@ -56,6 +56,8 @@ main :: proc() {
 		command_tokenize(rest)
 	case "run":
 		command_run(rest)
+	case "serve":
+		command_serve(rest)
 	case "infer-batch":
 		command_infer_batch(rest)
 	case "dump-logits":
@@ -95,6 +97,12 @@ usage:
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
+  ternshift serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 8192]
+      [--alias <name>] [--api-key <key>] [--ngram <file.gguf>]
+      [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
+      [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
+      [--slab-limit N]
+      Serve the OpenAI chat and completion APIs over HTTP (see serve below).
   ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
       [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--draft N]
@@ -183,6 +191,15 @@ options:
       --system <text> adds a system turn before it. Generation stops at
       <|im_end|> or EOS. The template is hardcoded: one turn, no history, no
       Jinja, and no control over Qwen4 thinking blocks.
+  serve answers POST /v1/chat/completions and /v1/completions (streaming
+      with "stream": true), GET /v1/models, /health and /props, as llama.cpp's
+      server does. The chat template is the model family's own (Qwen4 or
+      LFM3), rendered natively; thinking is returned as reasoning_content and
+      <tool_call> blocks as tool_calls. Requests run one at a time; a prompt
+      that extends the previous one reuses its cached state. --temp, --top-k,
+      --top-p, --repeat-penalty and --seed are defaults a request can
+      override. --api-key (or TERNSHIFT_API_KEY) requires
+      "Authorization: Bearer <key>". --alias names the model in responses.
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
@@ -221,7 +238,7 @@ GLOBAL_OPTIONS :: []string{ACCURACY_OPTION}
 @(private)
 command_accepts_accuracy :: proc(command: string) -> bool {
 	switch command {
-	case "run", "infer-batch", "dump-logits", "perplexity", "bench":
+	case "run", "serve", "infer-batch", "dump-logits", "perplexity", "bench":
 		return true
 	}
 	return false

@@ -1,0 +1,1055 @@
+package main
+
+import "base:runtime"
+import "core:fmt"
+import "core:math/rand"
+import "core:mem"
+import "core:mem/virtual"
+import "core:nbio"
+import "core:net"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import "core:time"
+import chat "./chat"
+import http "./http"
+import model "./model"
+import sse "./sse"
+import tokenizer "./tokenizer"
+
+// SERVE_BODY_LIMIT bounds a request body. Long agent conversations with many
+// tools reach a few MiB; anything far larger is refused before it is parsed.
+SERVE_BODY_LIMIT :: 64 * mem.Megabyte
+
+// SERVE_HTTP_THREADS is the number of server threads. Generation runs on its
+// own worker, so the server threads only parse, tokenize and send.
+SERVE_HTTP_THREADS :: 4
+
+// Serve_Kind names the API a job answers.
+Serve_Kind :: enum u8 {
+	Chat,
+	Completion,
+}
+
+// Serve_Finish is why a generation ended, in OpenAI's `finish_reason` terms.
+Serve_Finish :: enum u8 {
+	Stop,
+	Length,
+	Tool_Calls,
+	Cancelled,
+}
+
+// Serve_Job is one accepted request. The server thread that handled it fills
+// it in its own arena, the generation worker runs it, and then either the
+// server thread (a whole response) or the worker (a stream) frees it.
+Serve_Job :: struct {
+	arena:       virtual.Arena,
+	allocator:   mem.Allocator,
+	kind:        Serve_Kind,
+	request:     chat.Request,
+	prompt:      []i32,
+	thinking:    bool,
+	params:      model.Sampler_Params,
+	max_tokens:  int,
+	id:          string,
+	created:     i64,
+	model_name:  string,
+	// Set on the server thread; the worker only posts back to `loop`.
+	response:    ^http.Response,
+	loop:        ^nbio.Event_Loop,
+	stream:      ^http.Stream,
+	// The finished non-streaming response.
+	status:      http.Status,
+	body:        string,
+}
+
+// Serve_Config holds what the command line set for every request.
+Serve_Config :: struct {
+	model_name: string,
+	api_key:    string,
+	template:   chat.Template,
+	bos:        string,
+	defaults:   model.Sampler_Params,
+	seed_set:   bool,
+}
+
+// Serve_State is the server: the open session, the job queue and the prefix
+// cache. Only the worker touches the session and the cache.
+Serve_State :: struct {
+	session:    ^Session,
+	config:     Serve_Config,
+	server:     http.Server,
+	mutex:      sync.Mutex,
+	cond:       sync.Cond,
+	queue:      [dynamic]^Serve_Job,
+	stopping:   bool,
+	// cached holds the tokens whose state the engine holds now, from
+	// position 0. A prompt that extends it only runs the new tokens.
+	cached:     [dynamic]i32,
+	checkpoint: Serve_Checkpoint,
+	stop_ids:   [dynamic]i32,
+	// tag_text maps the control tokens that carry chat syntax to their
+	// spelling. Qwen4 marks `</think>` and `<tool_call>` as control tokens,
+	// which decoding leaves out, but the output parser needs to see them.
+	tag_text:   map[i32]string,
+}
+
+// SERVE_OUTPUT_TAGS are the template tags the output parser reads.
+SERVE_OUTPUT_TAGS :: [?]string{chat.THINK_OPEN, chat.THINK_CLOSE, chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE}
+
+serve_options :: proc(args: []string) -> Options {
+	return options_parse(
+		args,
+		[]string{
+			NGRAM_OPTION,
+			"host",
+			"port",
+			"ctx",
+			"threads",
+			"device",
+			"profile",
+			"slab-limit",
+			"alias",
+			"api-key",
+			"temp",
+			"top-k",
+			"top-p",
+			"repeat-penalty",
+			"seed",
+		},
+	)
+}
+
+// command_serve loads a model and answers the OpenAI chat and completion APIs
+// over HTTP until SIGINT.
+command_serve :: proc(args: []string) {
+	options := serve_options(args)
+	defer options_destroy(&options)
+	path := model_path(&options)
+	host := option_string(&options, "host", "127.0.0.1")
+	port := option_int(&options, "port", 8080)
+	if port <= 0 || port > 65535 {
+		fail("--port needs a number from 1 to 65535")
+	}
+	ctx := option_int(&options, "ctx", 8192)
+	if ctx <= 0 {
+		fail("--ctx must be positive")
+	}
+	address, address_ok := serve_parse_host(host)
+	if !address_ok {
+		fail(fmt.tprintf("--host needs an IP address or localhost, got %q", host))
+	}
+	state := new(Serve_State)
+	defer free(state)
+	state.config = {
+		api_key  = option_string(&options, "api-key", os.get_env("TERNSHIFT_API_KEY", context.temp_allocator)),
+		defaults = {
+			temp           = option_f32(&options, "temp", 0.8),
+			top_k          = i32(option_int(&options, "top-k", 40)),
+			top_p          = option_f32(&options, "top-p", 0.95),
+			repeat_penalty = option_f32(&options, "repeat-penalty", 1.0),
+			repeat_last_n  = 64,
+			seed           = option_u64(&options, "seed", 0),
+		},
+		seed_set = "seed" in options.named,
+	}
+
+	session, opened := open_session(
+		path, ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
+		qwen4_slab_limit = option_slab_limit(&options),
+		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+	)
+	if !opened {
+		os.exit(1)
+	}
+	defer destroy_session(session)
+	state.session = session
+	state.config.model_name = option_string(&options, "alias", file_stem(path))
+	switch session.arch {
+	case .Qwen4:
+		state.config.template = .Qwen4
+	case .Lfm3:
+		state.config.template = .Lfm3
+	}
+	config := &session.tokenizer.config
+	if config.bos_id >= 0 && int(config.bos_id) < len(config.tokens) {
+		state.config.bos = config.tokens[config.bos_id]
+	}
+	append(&state.stop_ids, config.eos_id)
+	for name in ([]string{CHAT_IM_END, "<|endoftext|>"}) {
+		if id, found := session.tokenizer.special_ids[name]; found && id != config.eos_id {
+			append(&state.stop_ids, id)
+		}
+	}
+	// The worker runs each job with the job's arena as context.allocator, so
+	// everything that outlives a job gets the heap allocator here, up front.
+	state.cached = make([dynamic]i32, 0, ctx)
+	state.queue = make([dynamic]^Serve_Job)
+	state.checkpoint.tokens = make([dynamic]i32, 0, ctx)
+	state.checkpoint.logits = make([dynamic]f32)
+	state.tag_text = make(map[i32]string)
+	for tag in SERVE_OUTPUT_TAGS {
+		if id, found := session.tokenizer.special_ids[tag]; found {
+			state.tag_text[id] = tag
+		}
+	}
+	defer delete(state.tag_text)
+	defer delete(state.stop_ids)
+	defer delete(state.cached)
+	defer delete(state.queue)
+	serve_checkpoint_init(&state.checkpoint, session)
+	defer serve_checkpoint_destroy(&state.checkpoint, session)
+
+	worker := thread.create_and_start_with_poly_data(state, serve_worker)
+	if worker == nil {
+		fail("cannot start the generation worker")
+	}
+	defer {
+		if sync.mutex_guard(&state.mutex) {
+			state.stopping = true
+		}
+		sync.cond_broadcast(&state.cond)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+
+	opts := http.Default_Server_Opts
+	opts.thread_count = SERVE_HTTP_THREADS
+	if err := http.listen(&state.server, {address = address, port = port}, opts); err != nil {
+		fail(fmt.tprintf("cannot listen on %s:%d: %v", host, port, err))
+	}
+	if err := http.server_shutdown_on_interrupt(&state.server); err != nil {
+		fail(fmt.tprintf("cannot watch for SIGINT: %v", err))
+	}
+	fmt.eprintfln(
+		"ternshift: serving %s at http://%s:%d/v1 (%s, %s profile, ctx %d)",
+		state.config.model_name, host, port, session_device_name(session), session_profile_name(session), session.ctx,
+	)
+	handler := http.Handler {
+		user_data = state,
+		handle    = serve_handle,
+	}
+	if err := http.serve(&state.server, handler); err != nil {
+		fmt.eprintfln("ternshift: server stopped: %v", err)
+	}
+}
+
+// serve_parse_host reads --host as an IPv4 or IPv6 address; `localhost`
+// means the IPv4 loopback.
+@(private)
+serve_parse_host :: proc(host: string) -> (address: net.Address, ok: bool) {
+	if host == "localhost" {
+		return net.IP4_Loopback, true
+	}
+	address = net.parse_address(host)
+	return address, address != nil
+}
+
+// serve_handle routes one request on a server thread.
+@(private)
+serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^http.Response) {
+	state := (^Serve_State)(handler.user_data)
+	serve_cors(response)
+	line := request.line.(http.Requestline)
+	path := strings.trim_suffix(request.url.path, "/")
+	if line.method == .Options {
+		_, _ = http.headers_set(&response.headers, "access-control-allow-methods", "GET, POST, OPTIONS")
+		_, _ = http.headers_set(&response.headers, "access-control-allow-headers", "authorization, content-type, x-api-key")
+		http.respond(response, http.Status.No_Content)
+		return
+	}
+	if path == "/health" || path == "/v1/health" {
+		serve_respond_json(response, .OK, `{"status":"ok"}`)
+		return
+	}
+	if !serve_authorized(state, request) {
+		serve_respond_error(response, .Unauthorized, "invalid or missing API key", "authentication_error")
+		return
+	}
+	switch path {
+	case "/v1/models", "/models":
+		if line.method != .Get {
+			serve_respond_error(response, .Method_Not_Allowed, "use GET", "invalid_request_error")
+			return
+		}
+		serve_respond_json(response, .OK, serve_models_json(state, context.temp_allocator))
+	case "/props":
+		serve_respond_json(response, .OK, serve_props_json(state, context.temp_allocator))
+	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions":
+		if line.method != .Post {
+			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
+			return
+		}
+		kind := strings.has_suffix(path, "chat/completions") ? Serve_Kind.Chat : Serve_Kind.Completion
+		context_data := new(Serve_Body_Context, context.temp_allocator)
+		context_data^ = {state, response, kind}
+		http.body(request, SERVE_BODY_LIMIT, context_data, serve_on_body)
+	case:
+		serve_respond_error(response, .Not_Found, fmt.tprintf("no route for %s", request.url.path), "invalid_request_error")
+	}
+}
+
+@(private)
+Serve_Body_Context :: struct {
+	state:    ^Serve_State,
+	response: ^http.Response,
+	kind:     Serve_Kind,
+}
+
+// serve_on_body validates a completion request, tokenizes its prompt and
+// queues it. It runs on the server thread, so errors become a plain 4xx
+// response and the stream, when asked for, starts here.
+@(private)
+serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) {
+	context_data := (^Serve_Body_Context)(user_data)
+	state := context_data.state
+	response := context_data.response
+	if err != nil {
+		serve_respond_error(response, http.body_error_status(err), "cannot read the request body", "invalid_request_error")
+		return
+	}
+	job := new(Serve_Job, runtime.heap_allocator())
+	if arena_err := virtual.arena_init_growing(&job.arena); arena_err != nil {
+		free(job, runtime.heap_allocator())
+		serve_respond_error(response, .Internal_Server_Error, "out of memory", "server_error")
+		return
+	}
+	job.allocator = virtual.arena_allocator(&job.arena)
+	job.kind = context_data.kind
+	failure := serve_prepare(state, job, string(body))
+	if failure != "" {
+		// The message lives in the job's arena; the response copies it.
+		serve_respond_error(response, .Bad_Request, failure, "invalid_request_error")
+		serve_job_free(job)
+		return
+	}
+	job.response = response
+	job.loop = nbio.current_thread_event_loop()
+	if job.request.stream {
+		_, _ = http.headers_set(&response.headers, "content-type", "text/event-stream")
+		_, _ = http.headers_set(&response.headers, "cache-control", "no-cache")
+		response.status = .OK
+		job.stream = http.stream_begin(response, runtime.heap_allocator())
+		if job.stream == nil {
+			serve_job_free(job)
+			return
+		}
+	}
+	if sync.mutex_guard(&state.mutex) {
+		append(&state.queue, job)
+	}
+	sync.cond_signal(&state.cond)
+}
+
+// serve_prepare parses the body into the job's arena and turns it into
+// prompt tokens and sampling settings.
+@(private)
+serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (failure: string) {
+	context.allocator = job.allocator
+	session := state.session
+	request: chat.Request
+	request, failure = chat.request_parse(body, job.kind == .Chat)
+	if failure != "" {
+		return failure
+	}
+	job.request = request
+	prompt_ids: []i32
+	encode_err: tokenizer.Tokenize_Error
+	if job.kind == .Chat {
+		prompt, render_failure := chat.render(
+			state.config.template,
+			request.messages,
+			request.tools,
+			{
+				enable_thinking = request.enable_thinking,
+				reasoning_effort = request.reasoning_effort,
+				preserve_thinking = request.preserve_thinking,
+				bos = state.config.bos,
+			},
+		)
+		if render_failure != "" {
+			return render_failure
+		}
+		job.thinking = prompt.thinking
+		protected := make([][2]int, len(prompt.data))
+		for span, index in prompt.data {
+			protected[index] = {span.start, span.end}
+		}
+		prompt_ids, encode_err = tokenizer.encode_protected(&session.tokenizer, prompt.text, protected)
+	} else {
+		prompt_ids, encode_err = tokenizer.encode(&session.tokenizer, request.prompt, true)
+	}
+	if encode_err != .None {
+		return "cannot tokenize the prompt"
+	}
+	if len(prompt_ids) == 0 {
+		return "the prompt is empty"
+	}
+	if len(prompt_ids) >= session.ctx {
+		return fmt.aprintf("the prompt needs %d tokens but the context holds %d; start the server with a larger --ctx", len(prompt_ids), session.ctx)
+	}
+	job.prompt = prompt_ids
+	room := session.ctx - len(prompt_ids)
+	job.max_tokens = request.max_tokens < 0 ? room : min(request.max_tokens, room)
+
+	params := state.config.defaults
+	sampling := request.sampling
+	params.temp = sampling.temperature.? or_else params.temp
+	params.top_p = sampling.top_p.? or_else params.top_p
+	params.top_k = sampling.top_k.? or_else params.top_k
+	params.repeat_penalty = sampling.repeat_penalty.? or_else params.repeat_penalty
+	if seed, has_seed := sampling.seed.?; has_seed {
+		params.seed = seed
+	} else if !state.config.seed_set {
+		params.seed = rand.uint64()
+	}
+	job.params = params
+	job.created = time.to_unix_seconds(time.now())
+	job.model_name = request.model != "" ? request.model : state.config.model_name
+	job.id = fmt.aprintf("%s%x", job.kind == .Chat ? "chatcmpl-" : "cmpl-", rand.uint64())
+	return ""
+}
+
+@(private)
+serve_job_free :: proc(job: ^Serve_Job) {
+	virtual.arena_destroy(&job.arena)
+	free(job, runtime.heap_allocator())
+}
+
+@(private)
+serve_authorized :: proc(state: ^Serve_State, request: ^http.Request) -> bool {
+	key := state.config.api_key
+	if key == "" {
+		return true
+	}
+	if value, found := http.headers_get_unsafe(request.headers, "authorization"); found {
+		if strings.trim_space(strings.trim_prefix(value, "Bearer ")) == key {
+			return true
+		}
+	}
+	if value, found := http.headers_get_unsafe(request.headers, "x-api-key"); found && value == key {
+		return true
+	}
+	return false
+}
+
+@(private)
+serve_cors :: proc(response: ^http.Response) {
+	_, _ = http.headers_set(&response.headers, "access-control-allow-origin", "*")
+}
+
+@(private)
+serve_respond_json :: proc(response: ^http.Response, status: http.Status, body: string) {
+	_, _ = http.headers_set(&response.headers, "content-type", "application/json")
+	response.status = status
+	_ = http.body_set(response, body)
+	http.respond(response)
+}
+
+@(private)
+serve_error_json :: proc(status: http.Status, message, kind: string, allocator := context.temp_allocator) -> string {
+	builder := strings.builder_make(allocator)
+	fmt.sbprintf(&builder, `{{"error":{{"code":%d,"message":`, int(status))
+	chat.json_write_string(&builder, message)
+	strings.write_string(&builder, `,"type":`)
+	chat.json_write_string(&builder, kind)
+	strings.write_string(&builder, "}}")
+	return strings.to_string(builder)
+}
+
+@(private)
+serve_respond_error :: proc(response: ^http.Response, status: http.Status, message, kind: string) {
+	serve_respond_json(response, status, serve_error_json(status, message, kind))
+}
+
+@(private)
+serve_models_json :: proc(state: ^Serve_State, allocator := context.allocator) -> string {
+	builder := strings.builder_make(allocator)
+	strings.write_string(&builder, `{"object":"list","data":[{"id":`)
+	chat.json_write_string(&builder, state.config.model_name)
+	fmt.sbprintf(&builder, `,"object":"model","created":%d,"owned_by":"ternshift","meta":{{"n_ctx":%d,"n_vocab":%d}}}}]}}`,
+		time.to_unix_seconds(time.now()), state.session.ctx, session_vocab_size(state.session))
+	return strings.to_string(builder)
+}
+
+@(private)
+serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) -> string {
+	builder := strings.builder_make(allocator)
+	strings.write_string(&builder, `{"model_alias":`)
+	chat.json_write_string(&builder, state.config.model_name)
+	fmt.sbprintf(&builder, `,"total_slots":1,"default_generation_settings":{{"n_ctx":%d,"params":{{"temperature":%v,"top_k":%d,"top_p":%v,"repeat_penalty":%v}}}}}}`,
+		state.session.ctx, state.config.defaults.temp, state.config.defaults.top_k, state.config.defaults.top_p, state.config.defaults.repeat_penalty)
+	return strings.to_string(builder)
+}
+
+// serve_worker runs queued jobs one at a time until the server stops. It owns
+// the session.
+@(private)
+serve_worker :: proc(state: ^Serve_State) {
+	for {
+		job: ^Serve_Job
+		if sync.mutex_guard(&state.mutex) {
+			for len(state.queue) == 0 && !state.stopping {
+				sync.cond_wait(&state.cond, &state.mutex)
+			}
+			if len(state.queue) == 0 {
+				return
+			}
+			job = pop_front(&state.queue)
+		}
+		serve_run(state, job)
+		free_all(context.temp_allocator)
+	}
+}
+
+// Serve_Output carries a running job's output toward the client: deltas go
+// out as stream events, or gather into the whole response.
+@(private)
+Serve_Output :: struct {
+	job:        ^Serve_Job,
+	parser:     chat.Output_Parser,
+	text:       strings.Builder,
+	reasoning:  strings.Builder,
+	event:      [dynamic]u8,
+	sent_role:  bool,
+}
+
+// serve_run generates one job's answer.
+@(private)
+serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	context.allocator = job.allocator
+	session := state.session
+	if job.stream != nil && http.stream_failed(job.stream) || http.server_closing(&state.server) {
+		serve_finish(job, .Service_Unavailable, "the server is shutting down or the client left")
+		return
+	}
+
+	started := time.tick_now()
+	logits, reused := serve_prefill(state, job.prompt)
+	prompt_seconds := time.duration_seconds(time.tick_since(started))
+
+	sampler, sampler_err := model.sampler_init(job.params, session_vocab_size(session))
+	if sampler_err != .None {
+		serve_finish(job, .Internal_Server_Error, "cannot allocate the sampler")
+		return
+	}
+	defer model.sampler_destroy(&sampler)
+
+	output := Serve_Output {
+		job       = job,
+		text      = strings.builder_make(),
+		reasoning = strings.builder_make(),
+		event     = make([dynamic]u8),
+	}
+	if job.kind == .Chat {
+		chat.output_parser_init(
+			&output.parser, job.thinking, job.request.reasoning_raw, job.request.tools,
+			job.request.tool_choice != .None,
+		)
+	}
+	stops := Serve_Stops {
+		texts   = job.request.stop,
+		pending = strings.builder_make(),
+		bytes   = make([dynamic]u8),
+	}
+
+	history := make([dynamic]i32, 0, len(job.prompt) + job.max_tokens + 1)
+	append(&history, ..job.prompt)
+	device_greedy := greedy_on_device(session, job.params)
+	position := len(job.prompt)
+	pending: i32 = -1
+	generated := 0
+	finish := Serve_Finish.Length
+	decode_started := time.tick_now()
+	for generated < job.max_tokens {
+		next := pending
+		if next < 0 {
+			next = model.sample(&sampler, logits, history[:])
+		}
+		pending = -1
+		if next < 0 {
+			finish = .Stop
+			break
+		}
+		generated += 1
+		if serve_is_stop_id(state, next) {
+			finish = .Stop
+			break
+		}
+		append(&history, next)
+		if serve_stops_feed(&stops, state, next, &output) {
+			finish = .Stop
+			break
+		}
+		if job.stream != nil && http.stream_failed(job.stream) || http.server_closing(&state.server) {
+			finish = .Cancelled
+			break
+		}
+		if generated >= job.max_tokens || position >= session.ctx {
+			finish = .Length
+			break
+		}
+		if device_greedy {
+			pending = session_greedy_token(session, next, position)
+		} else {
+			logits = session_forward_token(session, next, position)
+		}
+		append(&state.cached, next)
+		position += 1
+		free_all(context.temp_allocator)
+	}
+	decode_seconds := time.duration_seconds(time.tick_since(decode_started))
+	serve_stops_flush(&stops, &output)
+	if job.kind == .Chat {
+		serve_output_delta(&output, chat.output_parser_finish(&output.parser))
+		if finish != .Cancelled && len(chat.output_parser_calls(&output.parser)) > 0 {
+			finish = .Tool_Calls
+		}
+	}
+	usage := Serve_Usage {
+		prompt_tokens     = len(job.prompt),
+		cached_tokens     = reused,
+		completion_tokens = generated,
+		prompt_seconds    = prompt_seconds,
+		decode_seconds    = decode_seconds,
+	}
+	serve_complete(&output, finish, usage)
+}
+
+// serve_prefill brings the engine to the end of `prompt` and returns the
+// logits of its last token and how many leading tokens were reused. A prompt
+// that extends what the engine holds runs only its new tokens; otherwise the
+// prompt checkpoint (on engines that have one) restores the previous prompt's
+// state, and failing both the engine starts over.
+@(private)
+serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reused: int) {
+	session := state.session
+	start := 0
+	if len(state.cached) < len(prompt) && serve_has_prefix(prompt, state.cached[:]) {
+		start = len(state.cached)
+	} else if serve_checkpoint_usable(&state.checkpoint, prompt) {
+		if len(state.checkpoint.tokens) == len(prompt) && serve_checkpoint_restore(&state.checkpoint, session) {
+			clear(&state.cached)
+			append(&state.cached, ..prompt)
+			return state.checkpoint.logits[:], len(prompt)
+		}
+		if len(state.checkpoint.tokens) < len(prompt) && serve_checkpoint_restore(&state.checkpoint, session) {
+			start = len(state.checkpoint.tokens)
+		}
+	}
+	if start == 0 {
+		session_reset(session)
+	}
+	clear(&state.cached)
+	logits = prefill_tokens(session, prompt[start:], start)
+	append(&state.cached, ..prompt)
+	serve_checkpoint_save(&state.checkpoint, session, prompt, logits)
+	return logits, start
+}
+
+@(private)
+serve_has_prefix :: proc(tokens, prefix: []i32) -> bool {
+	if len(prefix) == 0 || len(prefix) > len(tokens) {
+		return false
+	}
+	for token, index in prefix {
+		if tokens[index] != token {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+serve_is_stop_id :: proc(state: ^Serve_State, token: i32) -> bool {
+	for id in state.stop_ids {
+		if id == token {
+			return true
+		}
+	}
+	return false
+}
+
+// Serve_Stops turns token bytes into whole UTF-8 text and cuts it at the
+// first stop string. Text that may still begin a stop string is held back.
+@(private)
+Serve_Stops :: struct {
+	texts:   []string,
+	bytes:   [dynamic]u8,
+	pending: strings.Builder,
+}
+
+// serve_stops_feed adds one token's text and passes what is final to the
+// output. It reports true when a stop string ended the answer.
+@(private)
+serve_stops_feed :: proc(stops: ^Serve_Stops, state: ^Serve_State, token: i32, output: ^Serve_Output) -> bool {
+	piece, has_tag := state.tag_text[token]
+	if !has_tag {
+		piece_err: tokenizer.Tokenize_Error
+		piece, piece_err = tokenizer.decode_token(&state.session.tokenizer, token, context.temp_allocator)
+		if piece_err != .None {
+			return false
+		}
+	}
+	append(&stops.bytes, piece)
+	complete := chat.utf8_complete_prefix(stops.bytes[:])
+	strings.write_bytes(&stops.pending, stops.bytes[:complete])
+	remove_range(&stops.bytes, 0, complete)
+	text := strings.to_string(stops.pending)
+	cut := -1
+	for stop in stops.texts {
+		if at := strings.index(text, stop); at >= 0 && (cut < 0 || at < cut) {
+			cut = at
+		}
+	}
+	if cut >= 0 {
+		serve_output_text(output, text[:cut])
+		strings.builder_reset(&stops.pending)
+		clear(&stops.bytes)
+		return true
+	}
+	keep := 0
+	for stop in stops.texts {
+		keep = max(keep, chat.partial_suffix(text, stop))
+	}
+	serve_output_text(output, text[:len(text) - keep])
+	rest := strings.clone(text[len(text) - keep:], context.temp_allocator)
+	strings.builder_reset(&stops.pending)
+	strings.write_string(&stops.pending, rest)
+	return false
+}
+
+@(private)
+serve_stops_flush :: proc(stops: ^Serve_Stops, output: ^Serve_Output) {
+	strings.write_bytes(&stops.pending, stops.bytes[:])
+	clear(&stops.bytes)
+	serve_output_text(output, chat.valid_utf8(strings.to_string(stops.pending)))
+	strings.builder_reset(&stops.pending)
+}
+
+// serve_output_text passes final generated text on: through the chat parser,
+// or straight into a text completion.
+@(private)
+serve_output_text :: proc(output: ^Serve_Output, text: string) {
+	if text == "" {
+		return
+	}
+	if output.job.kind == .Chat {
+		serve_output_delta(output, chat.output_parser_feed(&output.parser, text))
+		return
+	}
+	strings.write_string(&output.text, text)
+	if output.job.stream != nil {
+		builder := strings.builder_make(context.temp_allocator)
+		serve_completion_chunk_head(&builder, output.job)
+		strings.write_string(&builder, `"choices":[{"index":0,"text":`)
+		chat.json_write_string(&builder, text)
+		strings.write_string(&builder, `,"logprobs":null,"finish_reason":null}]}`)
+		serve_send_event(output, strings.to_string(builder))
+	}
+}
+
+@(private)
+serve_output_delta :: proc(output: ^Serve_Output, delta: chat.Delta) {
+	strings.write_string(&output.reasoning, delta.reasoning)
+	strings.write_string(&output.text, delta.content)
+	if output.job.stream == nil {
+		return
+	}
+	calls := chat.output_parser_calls(&output.parser)
+	first_call := len(calls) - len(delta.tool_calls)
+	if delta.reasoning == "" && delta.content == "" && len(delta.tool_calls) == 0 {
+		return
+	}
+	builder := strings.builder_make(context.temp_allocator)
+	serve_chat_chunk_head(&builder, output.job)
+	strings.write_string(&builder, `"choices":[{"index":0,"delta":{`)
+	fields := 0
+	if !output.sent_role {
+		output.sent_role = true
+		strings.write_string(&builder, `"role":"assistant"`)
+		fields += 1
+	}
+	if delta.reasoning != "" {
+		strings.write_string(&builder, fields > 0 ? `,"reasoning_content":` : `"reasoning_content":`)
+		chat.json_write_string(&builder, delta.reasoning)
+		fields += 1
+	}
+	if delta.content != "" {
+		strings.write_string(&builder, fields > 0 ? `,"content":` : `"content":`)
+		chat.json_write_string(&builder, delta.content)
+		fields += 1
+	}
+	if len(delta.tool_calls) > 0 {
+		strings.write_string(&builder, fields > 0 ? `,"tool_calls":` : `"tool_calls":`)
+		serve_write_tool_calls(&builder, delta.tool_calls, first_call)
+	}
+	strings.write_string(&builder, `},"logprobs":null,"finish_reason":null}]}`)
+	serve_send_event(output, strings.to_string(builder))
+}
+
+@(private)
+serve_write_tool_calls :: proc(builder: ^strings.Builder, calls: []chat.Output_Call, first_index: int) {
+	strings.write_byte(builder, '[')
+	for call, index in calls {
+		if index > 0 {
+			strings.write_byte(builder, ',')
+		}
+		fmt.sbprintf(builder, `{{"index":%d,"id":`, first_index + index)
+		chat.json_write_string(builder, call.id)
+		strings.write_string(builder, `,"type":"function","function":{"name":`)
+		chat.json_write_string(builder, call.name)
+		strings.write_string(builder, `,"arguments":`)
+		chat.json_write_string(builder, call.arguments)
+		strings.write_string(builder, "}}")
+	}
+	strings.write_byte(builder, ']')
+}
+
+@(private)
+serve_chat_chunk_head :: proc(builder: ^strings.Builder, job: ^Serve_Job) {
+	strings.write_string(builder, `{"id":`)
+	chat.json_write_string(builder, job.id)
+	fmt.sbprintf(builder, `,"object":"chat.completion.chunk","created":%d,"model":`, job.created)
+	chat.json_write_string(builder, serve_model_name(job))
+	strings.write_byte(builder, ',')
+}
+
+@(private)
+serve_completion_chunk_head :: proc(builder: ^strings.Builder, job: ^Serve_Job) {
+	strings.write_string(builder, `{"id":`)
+	chat.json_write_string(builder, job.id)
+	fmt.sbprintf(builder, `,"object":"text_completion","created":%d,"model":`, job.created)
+	chat.json_write_string(builder, serve_model_name(job))
+	strings.write_byte(builder, ',')
+}
+
+// serve_model_name echoes the model the client asked for, as llama.cpp does,
+// so a client that checks the field finds its own name.
+@(private)
+serve_model_name :: proc(job: ^Serve_Job) -> string {
+	return job.model_name
+}
+
+@(private)
+serve_send_event :: proc(output: ^Serve_Output, data: string) {
+	clear(&output.event)
+	if sse.write_event(&output.event, data) != .None {
+		return
+	}
+	http.stream_write(output.job.stream, output.event[:])
+}
+
+@(private)
+Serve_Usage :: struct {
+	prompt_tokens:     int,
+	cached_tokens:     int,
+	completion_tokens: int,
+	prompt_seconds:    f64,
+	decode_seconds:    f64,
+}
+
+@(private)
+serve_write_usage :: proc(builder: ^strings.Builder, usage: Serve_Usage) {
+	fmt.sbprintf(builder,
+		`"usage":{{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d,"prompt_tokens_details":{{"cached_tokens":%d}}}}`,
+		usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens + usage.completion_tokens, usage.cached_tokens)
+	processed := usage.prompt_tokens - usage.cached_tokens
+	fmt.sbprintf(builder,
+		`,"timings":{{"cache_n":%d,"prompt_n":%d,"prompt_ms":%.3f,"prompt_per_second":%.3f,"predicted_n":%d,"predicted_ms":%.3f,"predicted_per_second":%.3f}}`,
+		usage.cached_tokens, processed, usage.prompt_seconds * 1000, f64(processed) / max(usage.prompt_seconds, 1e-9),
+		usage.completion_tokens, usage.decode_seconds * 1000, f64(usage.completion_tokens) / max(usage.decode_seconds, 1e-9))
+}
+
+@(private)
+serve_finish_reason :: proc(finish: Serve_Finish) -> string {
+	switch finish {
+	case .Stop, .Cancelled:
+		return "stop"
+	case .Length:
+		return "length"
+	case .Tool_Calls:
+		return "tool_calls"
+	}
+	return "stop"
+}
+
+// serve_complete ends a job: the last stream events, or the whole response.
+@(private)
+serve_complete :: proc(output: ^Serve_Output, finish: Serve_Finish, usage: Serve_Usage) {
+	job := output.job
+	builder := strings.builder_make()
+	reason := serve_finish_reason(finish)
+	if job.stream != nil {
+		if job.kind == .Chat {
+			serve_chat_chunk_head(&builder, job)
+			fmt.sbprintf(&builder, `"choices":[{{"index":0,"delta":{{}},"logprobs":null,"finish_reason":"%s"}}]`, reason)
+		} else {
+			serve_completion_chunk_head(&builder, job)
+			fmt.sbprintf(&builder, `"choices":[{{"index":0,"text":"","logprobs":null,"finish_reason":"%s"}}]`, reason)
+		}
+		if !job.request.include_usage {
+			strings.write_byte(&builder, ',')
+			serve_write_usage(&builder, usage)
+		}
+		strings.write_byte(&builder, '}')
+		serve_send_event(output, strings.to_string(builder))
+		if job.request.include_usage {
+			strings.builder_reset(&builder)
+			if job.kind == .Chat {
+				serve_chat_chunk_head(&builder, job)
+			} else {
+				serve_completion_chunk_head(&builder, job)
+			}
+			strings.write_string(&builder, `"choices":[],`)
+			serve_write_usage(&builder, usage)
+			strings.write_byte(&builder, '}')
+			serve_send_event(output, strings.to_string(builder))
+		}
+		serve_send_event(output, "[DONE]")
+		serve_finish(job, .OK, "")
+		return
+	}
+	strings.write_string(&builder, `{"id":`)
+	chat.json_write_string(&builder, job.id)
+	if job.kind == .Chat {
+		fmt.sbprintf(&builder, `,"object":"chat.completion","created":%d,"model":`, job.created)
+		chat.json_write_string(&builder, serve_model_name(job))
+		strings.write_string(&builder, `,"choices":[{"index":0,"message":{"role":"assistant","content":`)
+		content := strings.to_string(output.text)
+		calls := chat.output_parser_calls(&output.parser)
+		if content == "" && len(calls) > 0 {
+			strings.write_string(&builder, "null")
+		} else {
+			chat.json_write_string(&builder, content)
+		}
+		if reasoning := strings.to_string(output.reasoning); reasoning != "" {
+			strings.write_string(&builder, `,"reasoning_content":`)
+			chat.json_write_string(&builder, reasoning)
+		}
+		if len(calls) > 0 {
+			strings.write_string(&builder, `,"tool_calls":`)
+			serve_write_tool_calls(&builder, calls, 0)
+		}
+		fmt.sbprintf(&builder, `}},"logprobs":null,"finish_reason":"%s"}}],`, reason)
+	} else {
+		fmt.sbprintf(&builder, `,"object":"text_completion","created":%d,"model":`, job.created)
+		chat.json_write_string(&builder, serve_model_name(job))
+		strings.write_string(&builder, `,"choices":[{"index":0,"text":`)
+		chat.json_write_string(&builder, strings.to_string(output.text))
+		fmt.sbprintf(&builder, `,"logprobs":null,"finish_reason":"%s"}}],`, reason)
+	}
+	serve_write_usage(&builder, usage)
+	strings.write_byte(&builder, '}')
+	serve_finish(job, .OK, strings.to_string(builder))
+}
+
+// serve_finish hands a job back. A stream ends here and the worker frees the
+// job; a whole response is sent by the job's server thread, which frees it.
+// A status other than OK means the job failed and `body_or_message` says why.
+@(private)
+serve_finish :: proc(job: ^Serve_Job, status: http.Status, body_or_message: string) {
+	if job.stream != nil {
+		if status != .OK {
+			event := make([dynamic]u8, context.temp_allocator)
+			if sse.write_event(&event, serve_error_json(status, body_or_message, "server_error")) == .None {
+				http.stream_write(job.stream, event[:])
+			}
+		}
+		http.stream_finish(job.stream)
+		serve_job_free(job)
+		return
+	}
+	job.status = status
+	if status == .OK {
+		job.body = body_or_message
+	} else {
+		job.body = serve_error_json(status, body_or_message, "server_error", job.allocator)
+	}
+	nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
+		serve_respond_json(job.response, job.status, job.body)
+		serve_job_free(job)
+	}, job.loop)
+}
+
+// Serve_Checkpoint keeps the engine state at the end of the last prompt, so
+// the next request of the same conversation resumes there even when the
+// re-rendered history differs from the generated tokens (Qwen4 trims and
+// re-tags thinking, for example). Recurrent layers cannot rewind, so without a
+// checkpoint such a request runs from the start. Only the Qwen4 Vulkan engine
+// has a snapshot today; on every other engine the checkpoint stays unready
+// and prefix reuse falls back to extending the cached tokens.
+@(private)
+Serve_Checkpoint :: struct {
+	snap:   model.Qwen4_Vk_Hybrid_Snapshot,
+	ready:  bool,
+	valid:  bool,
+	tokens: [dynamic]i32,
+	logits: [dynamic]f32,
+}
+
+@(private)
+serve_checkpoint_init :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) {
+	engine, is_qwen4_vk := session.engine.(^Qwen4_Vk_Engine)
+	if !is_qwen4_vk {
+		return
+	}
+	if err := model.qwen4_vk_hybrid_snapshot_init(&checkpoint.snap, &engine.exec, &engine.state); err != .None {
+		fmt.eprintfln("note: prompt checkpoints unavailable (%s); only prompts that extend the cache reuse it",
+			model.qwen4_vk_hybrid_error_string(err))
+		return
+	}
+	checkpoint.ready = true
+}
+
+@(private)
+serve_checkpoint_destroy :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) {
+	if checkpoint.ready {
+		_ = model.qwen4_vk_hybrid_snapshot_destroy(&checkpoint.snap)
+	}
+	delete(checkpoint.tokens)
+	delete(checkpoint.logits)
+	checkpoint.ready = false
+	checkpoint.valid = false
+}
+
+// serve_checkpoint_usable reports whether `prompt` starts with the
+// checkpointed prompt.
+@(private)
+serve_checkpoint_usable :: proc(checkpoint: ^Serve_Checkpoint, prompt: []i32) -> bool {
+	return checkpoint.valid && serve_has_prefix(prompt, checkpoint.tokens[:])
+}
+
+@(private)
+serve_checkpoint_save :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session, prompt: []i32, logits: []f32) {
+	if !checkpoint.ready {
+		return
+	}
+	checkpoint.valid = false
+	engine := session.engine.(^Qwen4_Vk_Engine)
+	if err := model.qwen4_vk_hybrid_snapshot_save(&engine.exec, &engine.state, &checkpoint.snap); err != .None {
+		return
+	}
+	clear(&checkpoint.tokens)
+	append(&checkpoint.tokens, ..prompt)
+	resize(&checkpoint.logits, len(logits))
+	copy(checkpoint.logits[:], logits)
+	checkpoint.valid = true
+}
+
+// serve_checkpoint_restore puts the engine back at the checkpointed prompt's
+// end. A failed restore leaves the checkpoint invalid and the caller starts
+// over.
+@(private)
+serve_checkpoint_restore :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) -> bool {
+	engine := session.engine.(^Qwen4_Vk_Engine)
+	err := model.qwen4_vk_hybrid_commit_or_rollback(
+		&engine.exec, &engine.state, &checkpoint.snap, checkpoint.snap.pos, 0, nil, &engine.scratch, &engine.pool,
+	)
+	if err != .None {
+		checkpoint.valid = false
+		return false
+	}
+	return true
+}

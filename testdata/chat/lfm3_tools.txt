@@ -1,0 +1,45 @@
+<|startoftext|><|im_start|>system
+<tools>
+{"name": "get_weather", "description": "Weather \"now\" — für alle", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}
+{"name": "noop", "parameters": {"type": "object", "properties": {}}}
+</tools><|im_end|>
+<|im_start|>developer
+Use tools when useful.<|im_end|>
+<|im_start|>user
+Weather in Paris and "Zürich"?<|im_end|>
+<|im_start|>assistant
+<think>Two calls.</think><tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+<parameter=days>
+2
+</parameter>
+<parameter=metric>
+true
+</parameter>
+</function>
+</tool_call>
+
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Zürich
+</parameter>
+<parameter=opts>
+{"units": ["c"]}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+{"temp": 3}
+</tool_response><|im_end|>
+<|im_start|>tool
+<tool_response>
+sunny
+18C
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>

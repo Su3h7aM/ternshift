@@ -26,6 +26,9 @@ Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run
 - `src/vk`: Vulkan integration
 - `src/model`: model loading and execution
 - `src/modeldir`: model file lookup for integration tests (`TERNSHIFT_MODEL_DIR`)
+- `src/http`: HTTP/1.1 server with cross-thread streaming responses (from nabla)
+- `src/sse`: Server-Sent Events framing (from nabla)
+- `src/chat`: OpenAI request parsing, chat templates and output parsing for `serve`
 
 ## Future portability direction
 

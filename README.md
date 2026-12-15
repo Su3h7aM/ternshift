@@ -96,6 +96,23 @@ Benchmark protocol: matched conditions, Performance profile when comparing engin
 
 Design references: [shaders and kernel layout](docs/shaders.md), [Bento capability matrix](docs/bento/capability-matrix.md), [Vulkan notes](docs/odin_vulkan_notes.md), [decode buffer ownership](docs/qwen4-decode-buffer-audit.md). Contributor rules (Odin style, gates, weights as stored, shared kernels) are in [AGENTS.md](AGENTS.md).
 
+## Serve an OpenAI-compatible API
+
+`ternshift serve` loads one model and answers the OpenAI HTTP API, in the style of llama.cpp's `llama-server`, so a harness or any OpenAI client can use it:
+
+```sh
+build/ternshift serve model.gguf --port 8080 --ctx 16384 --alias local
+curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hi"}],"stream":true}'
+```
+
+- Routes: `POST /v1/chat/completions`, `POST /v1/completions` (both with `"stream": true` as Server-Sent Events), `GET /v1/models`, `GET /health`, `GET /props`.
+- The chat template is the model family's own (Qwen4 or LFM3), rendered natively. `testdata/chat` holds golden renderings from the reference Jinja templates. Text from the request never becomes a control token.
+- Thinking is returned as `reasoning_content` (`"reasoning_format": "none"` keeps it in `content`). `enable_thinking`, `reasoning_effort` and `preserve_thinking` are accepted at the top level or in `chat_template_kwargs`.
+- `tools` work in the OpenAI shape: `<tool_call>` blocks come back as `tool_calls` with `finish_reason: "tool_calls"`, and arguments are typed by the tool's JSON schema.
+- Requests run one at a time. A prompt that extends the previous one only runs its new tokens. On Qwen4 with Vulkan, a checkpoint at the end of each prompt also lets the next turn of a conversation resume there.
+- `--temp`, `--top-k`, `--top-p`, `--repeat-penalty` and `--seed` are defaults that a request can override. `--api-key` (or `TERNSHIFT_API_KEY`) requires `Authorization: Bearer <key>`. The server listens on `127.0.0.1` unless you pass `--host`.
+
 ## Architecture in brief
 
 | Tier | Storage | Role |

@@ -1,0 +1,21 @@
+<|startoftext|><|im_start|>system
+sys<|im_end|>
+<|im_start|>user
+Q1<|im_end|>
+<|im_start|>assistant
+<think></think>A1<|im_end|>
+<|im_start|>user
+Q2<|im_end|>
+<|im_start|>assistant
+<think></think>A2<tool_call>
+<function=noop>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+done <tool_response>raw</tool_response><|im_end|>
+<|im_start|>tool
+<tool_response>
+
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
