@@ -311,17 +311,6 @@ lfm3_vk_spec_gate_summary :: proc(spec: ^LFM3_Vk_Spec_State, allocator := contex
 	return strings.to_string(b)
 }
 
-@(private)
-LFM3_VK_SPEC_PROJECTIONS :: #partial [Lfm3_Vk_Kernel][4]string{
-	.F32 = {"gemv_f32_m2.spv", "gemv_f32_m3.spv", "gemv_f32_m4.spv", "gemv_f32_m5.spv"},
-	.BF16 = {"gemv_bf16_m2.spv", "gemv_bf16_m3.spv", "gemv_bf16_m4.spv", "gemv_bf16_m5.spv"},
-	.Q8_0 = {"gemv_q8_0_m2.spv", "gemv_q8_0_m3.spv", "gemv_q8_0_m4.spv", "gemv_q8_0_m5.spv"},
-	.IQ4_XS = {"gemv_iq4_xs_m2.spv", "gemv_iq4_xs_m3.spv", "gemv_iq4_xs_m4.spv", "gemv_iq4_xs_m5.spv"},
-	.Q4_K = {"gemv_q4_k_m2.spv", "gemv_q4_k_m3.spv", "gemv_q4_k_m4.spv", "gemv_q4_k_m5.spv"},
-	.Q5_K = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
-	.Q6_K = {"gemv_q6_k_m2.spv", "gemv_q6_k_m3.spv", "gemv_q6_k_m4.spv", "gemv_q6_k_m5.spv"},
-}
-
 // lfm3_vk_spec_init prepares a spec state for `exec`: a drafter over a window
 // of `max_tokens` tokens drafting up to `max_draft` tokens (at most
 // LFM3_VK_SPEC_MAX_M - 1, the multi-vector shaders' column bound), the
@@ -373,18 +362,18 @@ lfm3_vk_spec_init :: proc(
 	}
 
 	push_size := u32(size_of(Lfm3_Vk_Gemv_M_Params))
-	q6_lds_names := [4]string{"gemv_q6_k_lds_m2.spv", "gemv_q6_k_lds_m3.spv", "gemv_q6_k_lds_m4.spv", "gemv_q6_k_lds_m5.spv"}
 	gate_names := [4]string{"gemv_gate_up_q4_k_m2.spv", "gemv_gate_up_q4_k_m3.spv", "gemv_gate_up_q4_k_m4.spv", "gemv_gate_up_q4_k_m5.spv"}
 	conv_names := [4]string{"gemv_conv_q4_k_m2.spv", "gemv_conv_q4_k_m3.spv", "gemv_conv_q4_k_m4.spv", "gemv_conv_q4_k_m5.spv"}
 	for width in 2 ..= steps {
-		for names, kernel in LFM3_VK_SPEC_PROJECTIONS {
-			if names[width - 2] == "" || exec.pipes.gemv[kernel].pipeline == 0 {
+		for names, kernel in VK_GEMV_M_SHADERS {
+			if names.fixed[width - 2] == "" || exec.pipes.gemv[kernel].pipeline == 0 {
 				continue
 			}
-			lfm3_vk_load_pipeline(exec, names[width - 2], 3, push_size, &s.gemv_m_fixed[kernel][width]) or_return
+			name := names.fixed[width - 2]
+			lfm3_vk_load_pipeline(exec, name, 3, push_size, &s.gemv_m_fixed[kernel][width]) or_return
 		}
 		if exec.pipes.gemv[.Q6_K].pipeline != 0 {
-			lfm3_vk_load_pipeline(exec, q6_lds_names[width - 2], 3, push_size, &s.gemv_q6_lds[width]) or_return
+			lfm3_vk_load_pipeline(exec, VK_GEMV_M_Q6_LDS[width - 2], 3, push_size, &s.gemv_q6_lds[width]) or_return
 		}
 		if exec.pipes.gate_up.pipeline != 0 {
 			lfm3_vk_load_pipeline(exec, gate_names[width - 2], 4, push_size, &s.gemv_gate_up[width]) or_return

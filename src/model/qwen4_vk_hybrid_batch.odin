@@ -915,50 +915,19 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 ) {
-	names := #partial [Qwen4_Vk_Hybrid_Gemv]string{
-		.F32    = "qwen4_gemv_m_f32.spv",
-		.BF16   = "qwen4_gemv_m_bf16.spv",
-		.Q8_0   = "qwen4_gemv_m_q8_0.spv",
-		.Q4_K   = "lfm3_gemv_m_q4_k.spv",
-		.Q5_K   = "lfm3_gemv_m_q5_k.spv",
-		.Q6_K   = "lfm3_gemv_m_q6_k.spv",
-		.IQ4_XS = "qwen4_gemv_m_iq4_xs.spv",
-		.IQ3_XXS = "qwen4_gemv_m_iq3_xxs.spv",
-		.IQ3_S  = "qwen4_gemv_m_iq3_s.spv",
-		.IQ2_XXS = "qwen4_gemv_m_iq2_xxs.spv",
-		.IQ2_XS  = "qwen4_gemv_m_iq2_xs.spv",
-		.IQ2_S   = "qwen4_gemv_m_iq2_s.spv",
-		.IQ1_S   = "qwen4_gemv_m_iq1_s.spv",
-		.IQ1_M   = "qwen4_gemv_m_iq1_m.spv",
-	}
 	last_vk_error := executor.last_vk_error
-	for name, kernel in names {
-		if name != "" {
-			_ = qwen4_vk_hybrid_create_pipeline(
-				executor, &batch.gemv_m_pipes[kernel], name, 3, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
-			)
+	for names, kernel in VK_GEMV_M_SHADERS {
+		if names.variable == "" || executor.pipelines.gemv[int(kernel)].pipeline == 0 {
+			continue
 		}
-	}
-	fixed_names := #partial [Qwen4_Vk_Hybrid_Gemv][4]string{
-		.F32    = {"gemv_f32_m2.spv", "gemv_f32_m3.spv", "gemv_f32_m4.spv", "gemv_f32_m5.spv"},
-		.BF16   = {"gemv_bf16_m2.spv", "gemv_bf16_m3.spv", "gemv_bf16_m4.spv", "gemv_bf16_m5.spv"},
-		.Q8_0   = {"gemv_q8_0_m2.spv", "gemv_q8_0_m3.spv", "gemv_q8_0_m4.spv", "gemv_q8_0_m5.spv"},
-		.Q4_K   = {"gemv_q4_k_m2.spv", "gemv_q4_k_m3.spv", "gemv_q4_k_m4.spv", "gemv_q4_k_m5.spv"},
-		.Q5_K   = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
-		.Q6_K   = {"gemv_q6_k_lds_m2.spv", "gemv_q6_k_lds_m3.spv", "gemv_q6_k_lds_m4.spv", "gemv_q6_k_lds_m5.spv"},
-		.IQ4_XS = {"gemv_iq4_xs_m2.spv", "gemv_iq4_xs_m3.spv", "gemv_iq4_xs_m4.spv", "gemv_iq4_xs_m5.spv"},
-		.IQ3_XXS = {"gemv_iq3_xxs_m2.spv", "gemv_iq3_xxs_m3.spv", "gemv_iq3_xxs_m4.spv", "gemv_iq3_xxs_m5.spv"},
-		.IQ3_S  = {"gemv_iq3_s_m2.spv", "gemv_iq3_s_m3.spv", "gemv_iq3_s_m4.spv", "gemv_iq3_s_m5.spv"},
-		.IQ2_XXS = {"gemv_iq2_xxs_m2.spv", "gemv_iq2_xxs_m3.spv", "gemv_iq2_xxs_m4.spv", "gemv_iq2_xxs_m5.spv"},
-		.IQ2_XS  = {"gemv_iq2_xs_m2.spv", "gemv_iq2_xs_m3.spv", "gemv_iq2_xs_m4.spv", "gemv_iq2_xs_m5.spv"},
-		.IQ2_S   = {"gemv_iq2_s_m2.spv", "gemv_iq2_s_m3.spv", "gemv_iq2_s_m4.spv", "gemv_iq2_s_m5.spv"},
-		.IQ1_S   = {"gemv_iq1_s_m2.spv", "gemv_iq1_s_m3.spv", "gemv_iq1_s_m4.spv", "gemv_iq1_s_m5.spv"},
-		.IQ1_M   = {"gemv_iq1_m_m2.spv", "gemv_iq1_m_m3.spv", "gemv_iq1_m_m4.spv", "gemv_iq1_m_m5.spv"},
-	}
-	for kernel in ([14]Qwen4_Vk_Hybrid_Gemv{.F32, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ3_XXS, .IQ3_S, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ1_S, .IQ1_M}) {
+		_ = qwen4_vk_hybrid_create_pipeline(
+			executor, &batch.gemv_m_pipes[kernel], names.variable, 3,
+			u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+		)
 		for width in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+			name := kernel == .Q6_K ? VK_GEMV_M_Q6_LDS[width - 2] : names.fixed[width - 2]
 			_ = qwen4_vk_hybrid_create_pipeline(
-				executor, &batch.gemv_m_fixed[kernel][width], fixed_names[kernel][width - 2], 3,
+				executor, &batch.gemv_m_fixed[kernel][width], name, 3,
 				u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
 			)
 		}
@@ -2102,17 +2071,13 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 		return tokens > 1 && cols > 0 && cols%4 == 0
 	case .BF16:
 		return tokens > 1 && cols > 0 && cols%8 == 0
-	case .Q8_0, .IQ4_XS:
-		return tokens > 1 && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .Q4_K, .Q5_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
 		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .Q6_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
-	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
-		return tokens > 1 && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	}
-	return false
+	return tokens > 1 && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 }
 
 @(private)

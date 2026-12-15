@@ -142,9 +142,9 @@ test_lfm3_vk_dense_formats :: proc(t: ^testing.T) {
 	testing.expect_value(t, lfm3_vk_embed_values_per_block(.Q2_0), 64)
 	testing.expect_value(t, lfm3_vk_embed_values_per_block(.Q1_0), 128)
 	testing.expect_value(t, lfm3_vk_embed_values_per_block(.Q2_K), 256)
-	projections := LFM3_VK_SPEC_PROJECTIONS
-	testing.expect_value(t, projections[.Q8_0][4 - 2], "gemv_q8_0_m4.spv")
-	testing.expect_value(t, projections[.TQ1_0][4 - 2], "")
+	testing.expect_value(t, VK_GEMV_M_SHADERS[.Q8_0].fixed[4 - 2], "gemv_q8_0_m4.spv")
+	testing.expect_value(t, VK_GEMV_M_SHADERS[.TQ1_0].fixed[4 - 2], "")
+	testing.expect_value(t, VK_GEMV_M_SHADERS[.Q6_K].variable, "lfm3_gemv_m_q6_k.spv")
 	params, groups := lfm3_vk_dense_plan({dtype = .F32, rows = 16, cols = 1536})
 	testing.expect_value(t, groups, u32(16))
 	testing.expect_value(t, params.lanes_per_row_log2, u32(0))

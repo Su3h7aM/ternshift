@@ -39,7 +39,9 @@ link_gemv gemv_conv_q4_k Q4_K Conv
 for format in Q4_K Q5_K Q6_K; do
   link_gemv "lfm3_gemv_m_${format,,}" "$format" Dense Dynamic
 done
-for format in F32 BF16 Q8_0 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+multi_formats=(F32 BF16 Q8_0 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M
+               Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K IQ4_NL F16)
+for format in "${multi_formats[@]}"; do
   link_gemv "qwen4_gemv_m_${format,,}" "$format" Dense Dynamic
 done
 link_gemv qwen4_gemv_m_q8_0_small Q8_0 Dense Dynamic Rows1
@@ -48,7 +50,7 @@ link_gemv qwen4_gemv_m_bf16_lds BF16 Dense Dynamic Rows16
 link_gemv qwen4_gemv_m_q6_k_lds Q6_K Dense Dynamic Rows16
 
 for columns in 2 3 4 5; do
-  for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M; do
+  for format in Q4_K Q5_K Q6_K "${multi_formats[@]}"; do
     link_gemv "gemv_${format,,}_m${columns}" "$format" Dense "M${columns}"
   done
   link_gemv "gemv_q6_k_lds_m${columns}" Q6_K Dense "M${columns}" Rows16

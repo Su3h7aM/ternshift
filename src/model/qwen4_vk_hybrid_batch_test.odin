@@ -2481,9 +2481,15 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 			}
 		}
 	}
-	testing.expect_value(t, built, 14)
+	expected := 0
+	for names, kernel in VK_GEMV_M_SHADERS {
+		if names.variable != "" && executor.pipelines.gemv[int(kernel)].pipeline != 0 {
+			expected += 1
+		}
+	}
+	testing.expect_value(t, built, expected)
 	testing.expect_value(t, spec_built, 5)
-	testing.expect_value(t, fixed_built, 56)
+	testing.expect_value(t, fixed_built, expected * 4)
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.Q8_0][4].profile_name, "gemv_q8_0_m4.spv")
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.IQ4_XS][3].profile_name, "gemv_iq4_xs_m3.spv")
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.Q6_K][4].profile_name, "gemv_q6_k_lds_m4.spv")
@@ -2513,9 +2519,11 @@ test_qwen4_verify_iq4_xs_fixed_width :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_batch_quantized_mat_dispatch :: proc(t: ^testing.T) {
 	batch: Qwen4_Vk_Hybrid_Batch
-	kernels := [3]Qwen4_Vk_Hybrid_Gemv{.Q8_0, .BF16, .IQ4_XS}
+	kernels := [?]Qwen4_Vk_Hybrid_Gemv{.Q8_0, .BF16, .IQ4_XS, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_K, .Q3_K, .IQ4_NL, .F16}
 	for kernel in kernels {
+		testing.expect_value(t, VK_GEMV_M_SHADERS[kernel].variable, qwen4_matrix_shader("qwen4_gemv_m", kernel))
 		batch.gemv_m_pipes[kernel].pipeline = 1
+		testing.expect(t, !qwen4_vk_hybrid_batch_gemv_m_capable(&batch, kernel, 2047, 2))
 		testing.expect_value(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, kernel, 2048, 1), false)
 		for tokens in 2 ..= 8 {
 			testing.expect_value(t, qwen4_vk_hybrid_batch_gemv_m_capable(&batch, kernel, 2048, tokens), true)

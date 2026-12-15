@@ -1780,6 +1780,9 @@ export fn stage_iq1_s_32(
 
 export struct GridUnit {
 	scales: f32x2,
+	base: u32,
+	high: u32,
+	bias: f32x2,
 	iq3_xxs: Iq3XxsSub,
 	iq3_s: Iq3SSub,
 	iq2_xxs: Iq2XxsSub,
@@ -1823,12 +1826,38 @@ export fn load_grid_unit(
 	} else const if FMT == .IQ1_M {
 		unit.iq1_m = load_iq1_m_sub(weights, block, sub);
 		unit.scales = f32x2 { unit.iq1_m.dl1, unit.iq1_m.dl2 };
+	} else const if FMT == .F16 {
+		unit.base = block >> 2;
+		unit.scales = f32x2 { 1.0, 1.0 };
+	} else const if FMT == .Q2_K {
+		let dm = std::unpack_half2x16(weights[(block + 80) >> 2]);
+		let codes = read_u16(weights, block + sub * 2);
+		unit.scales = f32x2 { (codes & 15) as f32, ((codes >> 8) & 15) as f32 } * dm.x;
+		unit.bias = f32x2 { ((codes >> 4) & 15) as f32, (codes >> 12) as f32 } * (-dm.y);
+		unit.base = block + 16 + (sub >> 2) * 32;
+	} else const if FMT == .Q3_K {
+		unit.scales = f32x2 { q3_k_scale(weights, block, sub * 2), q3_k_scale(weights, block, sub * 2 + 1) };
+		unit.base = block + 32 + (sub >> 2) * 32;
+		unit.high = block;
+	} else {
+		let d = std::unpack_half2x16(read_u16(weights, block)).x;
+		unit.scales = f32x2 { d, d };
+		unit.base = block + 2;
+		const if FMT == .Q4_1 || FMT == .Q5_1 {
+			unit.bias.x = std::unpack_half2x16(read_u16(weights, block + 2)).x;
+			unit.base += 2;
+		}
+		const if FMT == .Q5_0 || FMT == .Q5_1 {
+			unit.high = read_u32(weights, unit.base);
+			unit.base += 4;
+		}
 	}
 	return unit;
 }
 
 export fn decode_grid_fragment(
-	unit: GridUnit, grid: &workgroup [array; const N]u32, const fragment: u32, const FMT: Format,
+	weights: &storage [array; _]u32, unit: GridUnit, sub: u32,
+	grid: &workgroup [array; const N]u32, const fragment: u32, const FMT: Format,
 ) -> Pair4 {
 	const if FMT == .IQ3_XXS {
 		return decode_iq3_xxs_8(unit.iq3_xxs, grid, fragment);
@@ -1844,9 +1873,52 @@ export fn decode_grid_fragment(
 		return decode_iq1_s_8(unit.iq1_s, grid, fragment);
 	} else const if FMT == .IQ1_M {
 		return decode_iq1_m_8(unit.iq1_m, grid, fragment);
+	} else const if FMT == .F16 {
+		let words = load_u32x4(weights, unit.base + fragment * 4);
+		let first = std::unpack_half2x16(words.x);
+		let second = std::unpack_half2x16(words.y);
+		let third = std::unpack_half2x16(words.z);
+		let fourth = std::unpack_half2x16(words.w);
+		return Pair4 {
+			.v0 = f32x4 { first.x, first.y, second.x, second.y },
+			.v1 = f32x4 { third.x, third.y, fourth.x, fourth.y },
+		};
+	} else const if FMT == .Q2_K || FMT == .Q3_K {
+		let shift = (sub & 3) * 2;
+		let off = fragment * 8;
+		const if FMT == .Q2_K {
+			let bias = unit.bias[fragment >> 1];
+			let scale = unit.scales[fragment >> 1];
+			let base = (unit.base + off) >> 2;
+			return Pair4 {
+				.v0 = unpack_q2_field(weights[base], shift) * scale + f32x4 { bias, bias, bias, bias },
+				.v1 = unpack_q2_field(weights[base + 1], shift) * scale + f32x4 { bias, bias, bias, bias },
+			};
+		} else {
+			return Pair4 {
+				.v0 = q3_k_value4(read_u32(weights, unit.base + off), read_u32(weights, unit.high + off), shift, sub),
+				.v1 = q3_k_value4(read_u32(weights, unit.base + off + 4), read_u32(weights, unit.high + off + 4), shift, sub),
+			};
+		}
+	} else {
+		let packed = read_u32(weights, unit.base + fragment * 4);
+		let lo = packed & 0x0f0f0f0f;
+		let hi = (packed >> 4) & 0x0f0f0f0f;
+		const if FMT == .IQ4_NL {
+			return unpack_iq4_word_grid(packed, grid);
+		} else const if FMT == .Q4_0 {
+			return Pair4 { .v0 = q4_0_value4(lo), .v1 = q4_0_value4(hi) };
+		} else const if FMT == .Q4_1 {
+			return Pair4 { .v0 = q4_1_value4(lo, unit.scales.x, unit.bias.x), .v1 = q4_1_value4(hi, unit.scales.x, unit.bias.x) };
+		} else const if FMT == .Q5_0 {
+			return Pair4 { .v0 = q5_0_value4(lo, unit.high, fragment * 4), .v1 = q5_0_value4(hi, unit.high, fragment * 4 + 16) };
+		} else {
+			return Pair4 {
+				.v0 = q5_1_value4(lo, unit.high, fragment * 4, unit.scales.x, unit.bias.x),
+				.v1 = q5_1_value4(hi, unit.high, fragment * 4 + 16, unit.scales.x, unit.bias.x),
+			};
+		}
 	}
-	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	return Pair4 { .v0 = zero, .v1 = zero };
 }
 
 // --- Unified 32-element activation loader, dot32, and LDS stage_slice ---
@@ -2895,7 +2967,7 @@ export fn load_grid(
 	stride: u32,
 	const FMT: Format,
 ) {
-	const if FMT == .IQ4_XS {
+	const if FMT == .IQ4_XS || (FMT == .IQ4_NL && GRID_LEN >= 16) {
 		for let i: u32 = tid; i < 16; i += stride {
 			grid[i] = std::float_bits_to_uint(IQ4_NL_KVALUES[i]);
 		}

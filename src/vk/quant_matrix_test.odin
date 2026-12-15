@@ -195,6 +195,14 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 		gemv := Gemv_Params{n = rows, k = cols, lanes_per_row_log2 = dtype == .F32 ? 0 : 6}
 		matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s.spv", name), &weight_buffer, &input,
 			&gemv, size_of(gemv), (rows+3)/4, products[:rows])
+		#partial switch dtype {
+		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_K, .Q3_K, .IQ4_NL, .F16:
+			gemv.reserved[0] = tokens
+			matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s_m%d.spv", name, tokens), &weight_buffer, &input,
+				&gemv, size_of(gemv), (rows+3)/4, products[:])
+			matrix_test_dispatch(t, &ctx, fmt.tprintf("qwen4_gemv_m_%s.spv", name), &weight_buffer, &input,
+				&gemv, size_of(gemv), (rows+3)/4, products[:])
+		}
 		gemm := Gemm_Params{rows = rows, cols = cols, tokens = tokens}
 		matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm_%s.spv", name), &weight_buffer, &input,
 			&gemm, size_of(gemm), 1, products[:])
