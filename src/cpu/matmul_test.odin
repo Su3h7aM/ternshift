@@ -294,8 +294,8 @@ iq3_xxs_prepared_partial_tiles :: proc(t: ^testing.T) {
 			for row in 0..<Rows {
 				want := dot_iq3_xxs_q8_k(blocks[row*2:][:2], acts_k)
 				index := token*Rows+row
-				testing.expect_value(t, output[index], want)
-				testing.expect_value(t, output_a[index], want)
+				testing.expectf(t, abs(output[index]-want) <= 2e-4 + 1e-6*abs(want), "got %v, want %v", output[index], want)
+				testing.expect_value(t, output_a[index], output[index])
 				testing.expect_value(t, output_b[index], want_b[index])
 			}
 		}
@@ -497,7 +497,7 @@ iq_lowbit_multi_activation_dot :: proc(t: ^testing.T) {
 		for &row, lane in activations {
 			act_ptrs[lane] = &row[0]
 			for &block, bi in row {
-				block.d = f32(lane+bi+1)*0.03125
+				block.d = f32(u32(1) << u32(lane))*0.03125
 				for &value, index in block.qs {
 					value = i8((index*37+lane*11+bi*5)%256 - 128)
 				}

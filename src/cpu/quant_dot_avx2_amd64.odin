@@ -774,7 +774,7 @@ when AVX2_KERNELS {
 		#assert(TL % Lanes == 0)
 		for row in 0..<Rows {
 			for start := 0; start < TL; start += Lanes {
-				sums: [Lanes]f32
+				sums: [Lanes]x86.__m256
 				for bi in 0..<nb {
 					block := &weights[row][bi]
 					d := quant.f16_to_f32(block.d)
@@ -787,16 +787,12 @@ when AVX2_KERNELS {
 						}
 					}
 					#unroll for lane in 0..<Lanes {
-						halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc[lane]), x86._mm256_extracti128_si256(acc[lane], 1))
-						sums[lane] += d*acts[start+lane][bi].d*f32(hsum_i32x4(halves))
+						scale := x86._mm256_set1_ps(d*acts[start+lane][bi].d)
+						sums[lane] = x86._mm256_fmadd_ps(x86._mm256_cvtepi32_ps(acc[lane]), scale, sums[lane])
 					}
 				}
 				#unroll for lane in 0..<Lanes {
-					when W == quant.Block_IQ3_S {
-						out[row*TL+start+lane] = sums[lane]
-					} else {
-						out[row*TL+start+lane] = iq_row_scale(W)*sums[lane]
-					}
+					out[row*TL+start+lane] = iq_row_scale(W)*hsum_f32x8(sums[lane])
 				}
 			}
 		}
