@@ -53,7 +53,11 @@ for columns in 2 3 4 5; do
   for format in Q4_K Q5_K Q6_K "${multi_formats[@]}"; do
     link_gemv "gemv_${format,,}_m${columns}" "$format" Dense "M${columns}"
   done
-  link_gemv "gemv_q6_k_lds_m${columns}" Q6_K Dense "M${columns}" Rows16
+  # LDS-staged activations (Rows16, K a multiple of 256).
+  for format in Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ3_XXS; do
+    link_gemv "gemv_${format,,}_lds_m${columns}" "$format" Dense "M${columns}" Rows16
+  done
   link_gemv "gemv_gate_up_q4_k_m${columns}" Q4_K GateUp "M${columns}"
+  link_gemv "gemv_gate_up_q4_k_lds_m${columns}" Q4_K GateUp "M${columns}" Rows16
   link_gemv "gemv_conv_q4_k_m${columns}" Q4_K Conv "M${columns}"
 done
