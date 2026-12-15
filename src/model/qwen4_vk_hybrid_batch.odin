@@ -910,6 +910,15 @@ qwen4_vk_hybrid_batch_iq_tiled_supported :: proc(caps: ^vk.Device_Caps, grid_wor
 	       caps.max_compute_shared_memory_size >= u32(tile_bytes) + grid_words * size_of(u32)
 }
 
+// K-quant fixed-width GEMV-M kernels gain 17–27% bandwidth from LDS activation
+// staging on RX 580 (Q4_K 106->125 GB/s, Q5_K 106->135 GB/s, Q6_K 150 GB/s),
+// whereas Q8_0 (94->46 GB/s) and IQ4_XS (95->76 GB/s) are faster on the 4-row
+// kernel (especially on smaller Qwen4 matrices).
+@(private)
+qwen4_vk_hybrid_batch_uses_lds_gemv_m :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
+	return kernel == .Q4_K || kernel == .Q5_K || kernel == .Q6_K
+}
+
 @(private)
 qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -925,7 +934,10 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 			u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
 		)
 		for width in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-			name := kernel == .Q6_K ? VK_GEMV_M_Q6_LDS[width - 2] : names.fixed[width - 2]
+			// K-quant formats use their LDS-staged fixed-width kernel (16-row grid
+			// when K is a multiple of 256); other formats keep the 4-row kernel.
+			use_lds := qwen4_vk_hybrid_batch_uses_lds_gemv_m(kernel) && VK_GEMV_M_LDS[kernel][width - 2] != ""
+			name := use_lds ? VK_GEMV_M_LDS[kernel][width - 2] : names.fixed[width - 2]
 			_ = qwen4_vk_hybrid_create_pipeline(
 				executor, &batch.gemv_m_fixed[kernel][width], name, 3,
 				u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
@@ -2155,13 +2167,14 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 		return .Unsupported_Weights
 	}
 	pipeline := &batch.gemv_m_pipes[kernel]
-	if kernel == .Q6_K && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[.Q6_K][tokens].pipeline != 0 {
-		spec_grid, grid_err := vk.gemv_plan_for_device(&executor.ctx, plan.n, 16)
+	lds := qwen4_vk_hybrid_batch_uses_lds_gemv_m(kernel) && VK_GEMV_M_LDS[kernel][0] != ""
+	if lds && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+		spec_grid, grid_err := vk.gemv_plan_for_device(&executor.ctx, plan.n, VK_GEMV_M_LDS_ROWS)
 		if grid_err == .None {
 			grid = spec_grid
-			pipeline = &batch.gemv_m_fixed[.Q6_K][tokens]
+			pipeline = &batch.gemv_m_fixed[kernel][tokens]
 		}
-	} else if kernel != .Q6_K && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+	} else if !lds && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
 		pipeline = &batch.gemv_m_fixed[kernel][tokens]
 	} else if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
 		spec_pipeline := &batch.gemv_m_spec[kernel]

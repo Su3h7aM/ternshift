@@ -116,8 +116,9 @@ LFM3_Vk_Spec_State :: struct {
 	max_draft:           int,
 
 	gemv_m_fixed:        [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
-	gemv_q6_lds:         [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_lds:            [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_gate_up:        [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_gate_up_lds:    [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_proj_conv:      [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	layer_sets:          []Lfm3_Vk_Spec_Layer_Sets,
 	lm_in_buffer:        vk.Buffer,
@@ -371,12 +372,13 @@ lfm3_vk_spec_init :: proc(
 			}
 			name := names.fixed[width - 2]
 			lfm3_vk_load_pipeline(exec, name, 3, push_size, &s.gemv_m_fixed[kernel][width]) or_return
-		}
-		if exec.pipes.gemv[.Q6_K].pipeline != 0 {
-			lfm3_vk_load_pipeline(exec, VK_GEMV_M_Q6_LDS[width - 2], 3, push_size, &s.gemv_q6_lds[width]) or_return
+			if VK_GEMV_M_LDS[kernel][width - 2] != "" {
+				lfm3_vk_load_pipeline(exec, VK_GEMV_M_LDS[kernel][width - 2], 3, push_size, &s.gemv_lds[kernel][width]) or_return
+			}
 		}
 		if exec.pipes.gate_up.pipeline != 0 {
 			lfm3_vk_load_pipeline(exec, gate_names[width - 2], 4, push_size, &s.gemv_gate_up[width]) or_return
+			lfm3_vk_load_pipeline(exec, VK_GEMV_M_GATE_UP_Q4_K_LDS[width - 2], 4, push_size, &s.gemv_gate_up_lds[width]) or_return
 		}
 		if exec.pipes.in_proj_conv.pipeline != 0 {
 			lfm3_vk_load_pipeline(exec, conv_names[width - 2], 7, size_of(Lfm3_Vk_In_Proj_Conv_Params), &s.gemv_proj_conv[width]) or_return
@@ -564,10 +566,15 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 				vk.destroy_compute_pipeline(ctx, &pipeline)
 			}
 		}
-		for &pipeline in s.gemv_q6_lds {
-			vk.destroy_compute_pipeline(ctx, &pipeline)
+		for &widths in s.gemv_lds {
+			for &pipeline in widths {
+				vk.destroy_compute_pipeline(ctx, &pipeline)
+			}
 		}
 		for &pipeline in s.gemv_gate_up {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
+		for &pipeline in s.gemv_gate_up_lds {
 			vk.destroy_compute_pipeline(ctx, &pipeline)
 		}
 		for &pipeline in s.gemv_proj_conv {
@@ -685,9 +692,9 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 		return
 	}
 	plan, groups := lfm3_vk_dense_plan(weight)
-	if kernel == .Q6_K && weight.cols % 256 == 0 && weight.rows >= 1024 && s.gemv_q6_lds[m].pipeline != 0 {
-		pipeline = &s.gemv_q6_lds[m]
-		groups = u32((weight.rows + 15) / 16)
+	if weight.cols % 256 == 0 && weight.rows >= 1024 && s.gemv_lds[kernel][m].pipeline != 0 {
+		pipeline = &s.gemv_lds[kernel][m]
+		groups = u32((weight.rows + VK_GEMV_M_LDS_ROWS - 1) / VK_GEMV_M_LDS_ROWS)
 	}
 	params := Lfm3_Vk_Gemv_M_Params {
 		n                  = plan.n,
@@ -816,6 +823,10 @@ lfm3_vk_spec_record_verify :: proc(
 		if m >= 2 && layer.ds_gate_up != 0 {
 			pipeline := &spec.gemv_gate_up[m]
 			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
+			if layer.ffn_gate.cols % 256 == 0 && spec.gemv_gate_up_lds[m].pipeline != 0 {
+				pipeline = &spec.gemv_gate_up_lds[m]
+				groups = u32((ff + VK_GEMV_M_LDS_GATE_UP_ROWS - 1) / VK_GEMV_M_LDS_GATE_UP_ROWS)
+			}
 			params := Lfm3_Vk_Gemv_M_Params{n = plan.n, k = plan.k, lanes_per_row_log2 = plan.lanes_per_row_log2, m = u32(m)}
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, layer.ds_gate_up)
