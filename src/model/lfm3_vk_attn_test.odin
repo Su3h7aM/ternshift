@@ -220,11 +220,22 @@ vk_attn_test_record :: proc(
 	return true
 }
 
-// vk_attn_test_groups is the workgroup count: one per (query head, 32-row tile).
-@(private)
-vk_attn_test_groups :: proc(n_head, tokens: int) -> u32 {
-	BQ :: 32
-	return u32(n_head * ((tokens + BQ - 1) / BQ))
+@(test)
+test_lfm3_vk_attn_prefill_groups :: proc(t: ^testing.T) {
+	params := Lfm3_Vk_Attn_Params{
+		n_tokens = 65, n_head = 16, n_head_kv = 4, head_dim = 128,
+		kv_type_k = u32(quant.KV_Cache_Type.F16), kv_type_v = u32(quant.KV_Cache_Type.F16),
+	}
+	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(24))
+	params.n_head_kv = 8
+	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(24))
+	params.n_head_kv = 16
+	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(32))
+	params.n_head_kv = 3
+	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(32))
+	params.n_head_kv = 4
+	params.kv_type_v = u32(quant.KV_Cache_Type.Q8_0)
+	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(48))
 }
 
 // vk_attn_test_compare returns the worst absolute deviation and the worst
@@ -380,7 +391,7 @@ vk_attn_test_case :: proc(
 		kv_type_v  = u32(quant.KV_Cache_Type.F32),
 		scale      = 1.0 / math.sqrt_f32(f32(head_dim)),
 	}
-	if !vk_attn_test_record(t, h, params, vk_attn_test_groups(n_head, tokens)) {
+	if !vk_attn_test_record(t, h, params, lfm3_vk_attn_prefill_groups(params)) {
 		return false
 	}
 	if err := vk.download_bytes(&h.ctx, &h.out, slice.to_bytes(actual)); err != .None {
@@ -416,6 +427,8 @@ vk_attn_test_case :: proc(
 @(test)
 test_lfm3_vk_attn_prefill_parity :: proc(t: ^testing.T) {
 	cases := []Vk_Attn_Case {
+		{1, 1, 128, 0, 65, 7},
+		{16, 4, 128, 17, 65, 63},
 		// Shipped geometry: 16 query heads over 4 KV heads at head_dim 128.
 		{16, 4, 128, 0, 17, 0},
 		{16, 4, 128, 0, 17, 33},
@@ -543,7 +556,7 @@ test_lfm3_vk_attn_prefill_bench :: proc(t: ^testing.T) {
 			scale      = 1.0 / math.sqrt_f32(f32(head_dim)),
 		}
 		vk.cmd_push_constants(&command, &harness.pipeline, &params, size_of(params))
-		vk.cmd_dispatch(&command, vk_attn_test_groups(n_head, tokens))
+		vk.cmd_dispatch(&command, lfm3_vk_attn_prefill_groups(params))
 		vk.cmd_write_timestamp(&command, &queries, u32(layer + 1))
 		if layer + 1 < LFM3_VK_ATTN_LAYERS {
 			vk.cmd_barrier_compute(&command)

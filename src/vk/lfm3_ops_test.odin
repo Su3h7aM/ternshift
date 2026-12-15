@@ -787,9 +787,11 @@ lfm3_attn_case_make :: proc(
 	key_type, value_type: quant.KV_Cache_Type,
 	seed: u32,
 	head_dim: int,
+	n_head := LFM3_N_HEAD,
+	n_head_kv := LFM3_N_HEAD_KV,
 ) -> (c: Lfm3_Attn_Case) {
-	kv_dim := LFM3_N_HEAD_KV*head_dim
-	q_dim := LFM3_N_HEAD*head_dim
+	kv_dim := n_head_kv*head_dim
+	q_dim := n_head*head_dim
 	max_seq := start_pos+n_tokens
 
 	// Every key and value row, prior positions first, quantized to the cache
@@ -810,7 +812,7 @@ lfm3_attn_case_make :: proc(
 	defer delete(v_decoded)
 
 	cache: cpu.KV_Cache
-	ensure(cpu.kv_cache_init(&cache, max_seq, LFM3_N_HEAD_KV, head_dim, .F32) == nil)
+	ensure(cpu.kv_cache_init(&cache, max_seq, n_head_kv, head_dim, .F32) == nil)
 	defer cpu.kv_cache_destroy(&cache)
 	for pos in 0 ..< start_pos {
 		cpu.kv_cache_store(&cache, pos, k_decoded[pos*kv_dim:][:kv_dim], v_decoded[pos*kv_dim:][:kv_dim])
@@ -818,7 +820,7 @@ lfm3_attn_case_make :: proc(
 
 	c.q = make([]f32, n_tokens*q_dim)
 	lfm3_fill_random(c.q, seed+4)
-	cfg := cpu.attention_config(LFM3_N_HEAD, LFM3_N_HEAD_KV, head_dim, swa_window)
+	cfg := cpu.attention_config(n_head, n_head_kv, head_dim, swa_window)
 	c.scale = cfg.scale
 	c.reference = make([]f32, n_tokens*q_dim)
 	new_k := k_decoded[start_pos*kv_dim:]
@@ -828,14 +830,14 @@ lfm3_attn_case_make :: proc(
 	} else {
 		cpu.gqa_attention_prefill(c.reference, c.q, new_k, new_v, &cache, start_pos, n_tokens, cfg)
 	}
-	c.gate = make([]f32, n_tokens*LFM3_N_HEAD)
+	c.gate = make([]f32, n_tokens*n_head)
 	lfm3_fill_random(c.gate, seed+5)
 	if has_gate != 0 {
 		for token in 0 ..< n_tokens {
 			cpu.sigmoid_mul_heads(
 				c.reference[token*q_dim:(token+1)*q_dim],
-				c.gate[token*LFM3_N_HEAD:(token+1)*LFM3_N_HEAD],
-				LFM3_N_HEAD,
+				c.gate[token*n_head:(token+1)*n_head],
+				n_head,
 				head_dim,
 			)
 		}
@@ -868,16 +870,25 @@ lfm3_run_attention :: proc(
 	seed: u32,
 	prefill_shader := "",
 	head_dim := LFM3_HEAD_DIM,
+	n_head := LFM3_N_HEAD,
+	n_head_kv := LFM3_N_HEAD_KV,
 ) {
 	typed := key_type != .F16 || value_type != .F16
 	shader_name := typed ? "attn_gqa_decode_typed.spv" : "attn_gqa_decode.spv"
 	bindings := 10
 	push_size := u32(size_of(Lfm3_Attn_Params))
-	groups := u32(n_tokens * LFM3_N_HEAD)
+	groups := u32(n_tokens * n_head)
 	if prefill_shader != "" {
 		shader_name = prefill_shader
 		bindings = 5
-		groups = u32(((n_tokens + 31) / 32) * LFM3_N_HEAD)
+		groups = u32(((n_tokens + 31) / 32) * n_head)
+		if prefill_shader == "attn_gqa_prefill_dim128.spv" || prefill_shader == "attn_gqa_prefill_dim128_portable.spv" {
+			if n_head % (2 * n_head_kv) == 0 {
+				groups /= 2
+			} else {
+				groups = u32(((n_tokens + 63) / 64) * n_head)
+			}
+		}
 	}
 	gpu, ok := lfm3_gpu_begin(t, shader_name, bindings, push_size)
 	if !ok {
@@ -885,7 +896,7 @@ lfm3_run_attention :: proc(
 	}
 	defer lfm3_gpu_destroy(&gpu)
 
-	c := lfm3_attn_case_make(n_tokens, start_pos, swa_window, has_gate, key_type, value_type, seed, head_dim)
+	c := lfm3_attn_case_make(n_tokens, start_pos, swa_window, has_gate, key_type, value_type, seed, head_dim, n_head, n_head_kv)
 	defer lfm3_attn_case_destroy(&c)
 
 	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, c.q)
@@ -925,8 +936,8 @@ lfm3_run_attention :: proc(
 
 	params := Lfm3_Attn_Params {
 		n_tokens     = u32(n_tokens),
-		n_head       = LFM3_N_HEAD,
-		n_head_kv    = LFM3_N_HEAD_KV,
+		n_head       = u32(n_head),
+		n_head_kv    = u32(n_head_kv),
 		head_dim     = u32(head_dim),
 		start_pos    = u32(start_pos),
 		swa_window   = u32(swa_window),
@@ -951,6 +962,12 @@ lfm3_run_attention :: proc(
 	}
 	defer delete(out_got)
 	label := fmt.tprintf("gqa attention out (%s, K %v, V %v)", shader_name, key_type, value_type)
+	for value, index in out_got {
+		if math.is_nan(value) {
+			testing.expectf(t, false, "%s: NaN at %d", label, index)
+			return
+		}
+	}
 	lfm3_expect_close(t, out_got, c.reference, 1e-4, label)
 }
 
@@ -1007,6 +1024,12 @@ lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
 		lfm3_run_attention(t, 37, 1519, 256, 1, .F16, .F16, 0x3105, shader)
 	}
 	lfm3_run_attention(t, 37, 47, 17, 1, .F16, .F16, 0x3104, shaders[0], 64)
+	lfm3_run_attention(t, 65, 0, 0, 0, .F16, .F16, 0x3106, shaders[1], 128, 1, 1)
+	lfm3_run_attention(t, 65, 247, 17, 1, .F16, .F16, 0x3107, shaders[1], 128, 5, 2)
+	lfm3_run_attention(t, 33, 247, 17, 1, .F16, .F16, 0x3108, shaders[1], 128, 4, 2)
+	lfm3_run_attention(t, 65, 247, 17, 1, .F16, .F16, 0x3109, shaders[1], 128, 16, 4)
+	lfm3_run_attention(t, 33, 247, 17, 1, .F16, .F16, 0x3110, "attn_gqa_prefill_dim128_portable.spv")
+	lfm3_run_attention(t, 512, 0, 0, 1, .F16, .F16, 0x3111, shaders[1])
 }
 
 // The typed prefill kernel reads every KV cache type, mixed K and V types and

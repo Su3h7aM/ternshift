@@ -459,9 +459,8 @@ feature PrefillSpec {
 
 // Gated grouped-query prefill tiled by query rows and keys
 // (FlashAttention-2, Dao, arXiv:2307.08691).
-// Uses 36.6 KiB LDS (reuses tile_kv for K then V), fitting within both 48 KiB (T4)
-// and 64 KiB (Polaris) shared memory limits, and uses explicit 32-lane key reductions
-// so it is 100% Wave32-safe and Wave64-native.
+// The runtime-width path reuses tile_kv for K then V. Dim128 keeps the
+// cache packed in LDS to fit twice as many full-precision queries.
 
 struct PrefillBindings {
 	[[immediate(0)]] pc:        DecodeParams,
@@ -540,8 +539,132 @@ fn reduce32_sum(v: f32, tid: u32, key: u32, scratch: &workgroup [array; 512]f32)
 	}
 }
 
+fn reduce_prefill4(value: f32x4, const maximum: b32, tid: u32, scratch: &workgroup [array; 512]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	let result = value;
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		scratch[tid] = value;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 5; shift += 1 {
+			let step: u32 = 16 >> shift;
+			thread if (tid & 31) < step {
+				let other = scratch[tid + step];
+				result = maximum ? std::max(result, other) : result + other;
+				scratch[tid] = result;
+			}
+			subgroups::wg_barrier();
+		}
+		result = scratch[tid & ~31];
+		subgroups::wg_barrier();
+	} else {
+		const for let shift: u32 = 0; shift < 5; shift += 1 {
+			let other = std::simdgroup_shuffle_xor(result, 1 << shift);
+			result = maximum ? std::max(result, other) : result + other;
+		}
+	}
+	return result;
+}
+
 [[stage(.Compute), workgroup_size(512)]]
 fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	const if PrefillSpec.Width == .Dim128 {
+		// 32 KiB Q + 8 KiB packed K/V + 8 KiB weights (also reduction scratch).
+		let queries: workgroup [array; 2048]f32x4;
+		let cache: workgroup [array; 1024]u32x2;
+		let weights: workgroup [array; 512]f32x4;
+		let tid = wg.thread.id.x;
+		let lane = tid & 31;
+		let group = tid >> 5;
+		let paired = cs.pc.n_head % (2 * cs.pc.n_head_kv) == 0;
+		let heads = paired ? cs.pc.n_head / 2 : cs.pc.n_head;
+		let rows = paired ? BQ : 2 * BQ;
+		let base = (wg.id.x / heads) * rows;
+		let first_head = (wg.id.x % heads) * (paired ? 2 : 1);
+		let kv_head = first_head * cs.pc.n_head_kv / cs.pc.n_head;
+		let head = first_head + (group * 4) / rows;
+		let row = base + (group * 4) % rows;
+		let last = cs.pc.start_pos + std::min(base + rows, cs.pc.n_tokens) - 1;
+		let window = cs.pc.swa_window;
+		let first = cs.pc.start_pos + base + 1;
+		let begin = window > 0 && first > window ? first - window : 0;
+		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
+			let query = zero;
+			thread if row + offset < cs.pc.n_tokens {
+				query = cs.q_data[((row + offset) * cs.pc.n_head + head) * 32 + lane];
+			}
+			queries[(group * 4 + offset) * 32 + lane] = query;
+		}
+		let peak = f32x4 { attn_core::NEG_INF, attn_core::NEG_INF, attn_core::NEG_INF, attn_core::NEG_INF };
+		let mass = zero;
+		let acc0 = zero;
+		let acc1 = zero;
+		let acc2 = zero;
+		let acc3 = zero;
+		workgroup for let start = begin & ~(BK - 1); start <= last; start += BK {
+			subgroups::wg_barrier();
+			let key0 = attn_core::kv_row(std::min(start + group, last), cs.pc.kv_ring_mask);
+			let key1 = attn_core::kv_row(std::min(start + group + 16, last), cs.pc.kv_ring_mask);
+			let idx0 = (key0 * cs.pc.n_head_kv + kv_head) * 32 + lane;
+			let idx1 = (key1 * cs.pc.n_head_kv + kv_head) * 32 + lane;
+			// XOR the column with the key to spread strided K reads across banks.
+			cache[tid ^ group] = attn_core::load_kv_half(&cs.k_data, idx0);
+			cache[(tid + 512) ^ (group + 16)] = attn_core::load_kv_half(&cs.k_data, idx1);
+			subgroups::wg_barrier();
+			let val0 = attn_core::load_kv_half(&cs.v_data, idx0);
+			let val1 = attn_core::load_kv_half(&cs.v_data, idx1);
+			let scores = zero;
+			for let chunk: u32 = 0; chunk < 32; chunk += 1 {
+				let key = attn_core::unpack_kv_vec4(cache[lane * 32 + (chunk ^ lane)]);
+				const for let offset: u32 = 0; offset < 4; offset += 1 {
+					let query = queries[(group * 4 + offset) * 32 + chunk];
+					let score = std::fma(query.x, key.x, scores[offset]);
+					score = std::fma(query.y, key.y, score);
+					score = std::fma(query.z, key.z, score);
+					scores[offset] = std::fma(query.w, key.w, score);
+				}
+			}
+			const for let offset: u32 = 0; offset < 4; offset += 1 {
+				let pos = cs.pc.start_pos + row + offset;
+				let visible = pos <= last && start + lane <= pos && (window == 0 || pos - (start + lane) < window);
+				scores[offset] = visible ? scores[offset] * cs.pc.scale : attn_core::NEG_INF;
+			}
+			let next = std::max(peak, reduce_prefill4(scores, true, tid, &weights));
+			let corr = std::exp2((peak - next) * attn_core::LOG2E);
+			peak = next;
+			let prob = std::exp2((scores - peak) * attn_core::LOG2E);
+			mass = std::fma(mass, corr, reduce_prefill4(prob, false, tid, &weights));
+			acc0 *= corr;
+			acc1 *= corr;
+			acc2 *= corr;
+			acc3 *= corr;
+			subgroups::wg_barrier();
+			weights[tid] = prob;
+			cache[tid] = val0;
+			cache[tid + 512] = val1;
+			subgroups::wg_barrier();
+			for let sk: u32 = 0; sk < BK; sk += 1 {
+				let val = attn_core::unpack_kv_vec4(cache[sk * 32 + lane]);
+				let prob4 = weights[group * 32 + sk];
+				acc0 = std::fma(prob4, val.xxxx, acc0);
+				acc1 = std::fma(prob4, val.yyyy, acc1);
+				acc2 = std::fma(prob4, val.zzzz, acc2);
+				acc3 = std::fma(prob4, val.wwww, acc3);
+			}
+		}
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
+			thread if row + offset < cs.pc.n_tokens {
+				let index = (row + offset) * cs.pc.n_head + head;
+				let gate: f32 = 1.0;
+				if cs.pc.has_gate != 0 {
+					gate = 1.0 / (1.0 + std::exp(-cs.gate_data[index]));
+				}
+				let scale = gate / mass[offset];
+				cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * scale;
+				cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * scale;
+			}
+		}
+		return;
+	}
 	let tile_q: workgroup [array; 1024]f32x4;
 	let tile_kv: workgroup [array; 1056]f32x4;
 	let tile_w: workgroup [array; 256]f32x4;
@@ -560,9 +683,6 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 
 	let n_tokens = cs.pc.n_tokens;
 	let head_dim = cs.pc.head_dim;
-	const if PrefillSpec.Width == .Dim128 {
-		head_dim = 128;
-	}
 	let chunks = head_dim >> 2;
 	let kv_dim = cs.pc.n_head_kv * head_dim;
 	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;

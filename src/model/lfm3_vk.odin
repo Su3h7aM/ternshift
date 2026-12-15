@@ -172,9 +172,7 @@ LFM3_VK_STAGING_BYTES :: 16 << 20
 LFM3_VK_ARGMAX_LANES :: 256
 LFM3_VK_ARGMAX_PER_THREAD :: 4
 
-// LFM3_VK_ATTN_PREFILL_TILE mirrors BQ in attn_gqa.bento:
-// one prefill attention workgroup owns this many consecutive query rows of one
-// query head.
+// LFM3_VK_ATTN_PREFILL_TILE mirrors BQ in attn_gqa.bento.
 LFM3_VK_ATTN_PREFILL_TILE :: 32
 
 @(private)
@@ -3047,11 +3045,23 @@ lfm3_vk_attn_prefill_ok :: proc(ex: ^LFM3_Vk_Executor, cfg: ^LFM3_Config) -> boo
 	)
 }
 
-// lfm3_vk_dispatch_attn_prefill issues the tiled Flash-Attention prefill kernel:
-// one 512-invocation workgroup per (query head, 32-row query tile) walking the
-// visible keys in 32-key tiles with a streaming online softmax. The push
-// constants and descriptor set are the decode kernel's, so only the pipeline and
-// the dispatch geometry differ.
+// Dim128 owns 64 queries. Pair adjacent heads only when every pair
+// shares a KV head, otherwise take two consecutive tiles of one head.
+@(private)
+lfm3_vk_attn_prefill_groups :: proc(params: Lfm3_Vk_Attn_Params) -> u32 {
+	heads := params.n_head
+	rows := u32(LFM3_VK_ATTN_PREFILL_TILE)
+	if params.head_dim == 128 && params.kv_type_k == u32(quant.KV_Cache_Type.F16) &&
+	   params.kv_type_v == u32(quant.KV_Cache_Type.F16) {
+		if heads % (2 * params.n_head_kv) == 0 {
+			heads /= 2
+		} else {
+			rows *= 2
+		}
+	}
+	return heads * ((params.n_tokens + rows - 1) / rows)
+}
+
 @(private)
 lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
 	cfg := &ex.cfg
@@ -3071,10 +3081,7 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
 	lfm3_vk_bind_set(command, layer.ds_attn_prefill)
 	vk.cmd_push_constants(command, &ex.pipes.attn_prefill, &params, size_of(params))
-	vk.cmd_dispatch(
-		command,
-		u32(cfg.head_count * ((tokens + LFM3_VK_ATTN_PREFILL_TILE - 1) / LFM3_VK_ATTN_PREFILL_TILE)),
-	)
+	vk.cmd_dispatch(command, lfm3_vk_attn_prefill_groups(params))
 }
 
 @(private)
