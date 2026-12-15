@@ -7,8 +7,6 @@ import tensor "../tensor"
 import vk "../vk"
 
 QWEN4_MTP_GPU_DEFAULT_RESIDENT :: 64
-QWEN4_MTP_GPU_DEFAULT_ACTIVE :: 2
-QWEN4_MTP_GPU_DEFAULT_SHORTLIST :: 8192
 
 Qwen4_Mtp_Gpu_Options :: struct {
 	resident_experts: int,
@@ -28,6 +26,8 @@ Qwen4_Mtp_Gpu_Bank :: struct {
 Qwen4_Mtp_Gpu_State :: struct {
 	bank:        Qwen4_Mtp_Gpu_Bank,
 	active:      int,
+	slots:       [QWEN4_MTP_VK_MAX_EXPERTS]u32,
+	hits:        int,
 	heat_count:  int,
 	persist:     bool,
 	heat:        Residency_Profile,
@@ -138,10 +138,53 @@ qwen4_mtp_gpu_configure :: proc(state: ^Qwen4_Mtp_Vk_State, options: Qwen4_Mtp_G
 	if gpu.bank.count == 0 {
 		return .Unsupported_Device
 	}
-	active := options.active_experts if options.active_experts > 0 else QWEN4_MTP_GPU_DEFAULT_ACTIVE
-	gpu.active = min(active, gpu.bank.count, dims.top_k_experts)
+	gpu.active = dims.top_k_experts
+	if 0 < options.active_experts && options.active_experts < dims.top_k_experts {
+		gpu.active = min(options.active_experts, gpu.bank.count)
+	}
 	gpu.persist = options.persist_heat
 	return .None
+}
+
+@(private)
+qwen4_mtp_hybrid :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
+	return state.gpu.active > 0 && state.gpu.active == state.dims.top_k_experts &&
+	       state.gpu.bank.count < state.dims.experts
+}
+
+@(private)
+qwen4_mtp_split_routes :: proc(state: ^Qwen4_Mtp_Vk_State) -> int {
+	gpu := &state.gpu
+	bank := gpu.bank
+	heat := mtp_host_u32(gpu.heat_buffer, state.dims.experts)
+	weights := mtp_host_f32(gpu.weights, min(gpu.active, bank.count))
+	slots: [QWEN4_MTP_VK_MAX_TOP_K]u32
+	gpu.hits = 0
+	misses := 0
+	for expert, rank in state.route_ids[:gpu.active] {
+		if rank < gpu.heat_count {
+			heat[expert] += 1
+		}
+		slot := gpu.slots[expert]
+		weight := state.route_weights[rank]
+		if slot == max(u32) {
+			state.route_refs[misses] = {expert_id = int(expert), weight = weight}
+			misses += 1
+		} else {
+			weights[gpu.hits] = weight
+			slots[gpu.hits] = slot
+			gpu.hits += 1
+		}
+	}
+	entries := (cast([^]Qwen4_Vk_Hybrid_Batched_Entry)gpu.entries.mapped)[:3*gpu.hits]
+	for slot, rank in slots[:gpu.hits] {
+		offset := u64(slot)*bank.stride
+		for size, projection in bank.matrix_bytes {
+			entries[projection*gpu.hits+rank] = {down = u32(offset/16), slot = u32(rank)}
+			offset += size
+		}
+	}
+	return misses
 }
 
 @(private)
@@ -226,8 +269,7 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 	if len(top) != bank.count {
 		return .Unsupported_Weights
 	}
-	slots: [QWEN4_MTP_VK_MAX_EXPERTS]u32
-	for &slot in slots {
+	for &slot in gpu.slots {
 		slot = max(u32)
 	}
 	mtp_alloc(state, &gpu.experts, bank.bytes, .Device_Local)
@@ -244,7 +286,7 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 	for first := 0; first < len(top); first += per_copy {
 		group := top[first:min(first+per_copy, len(top))]
 		for selected, index in group {
-			slots[selected.expert] = u32(first+index)
+			gpu.slots[selected.expert] = u32(first+index)
 			offset := u64(index)*stride
 			for view, projection in ([3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}) {
 				data := expert_slice(view, selected.expert)
@@ -266,7 +308,7 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 			return qwen4_mtp_vk_fail(state, err)
 		}
 	}
-	mtp_upload(state, &gpu.resident, mem.slice_to_bytes(slots[:dims.experts]))
+	mtp_upload(state, &gpu.resident, mem.slice_to_bytes(gpu.slots[:dims.experts]))
 	mtp_upload(state, &gpu.hidden_norm, block.nextn_hnorm.data)
 	mtp_upload(state, &gpu.embed_norm, block.nextn_enorm.data)
 	if block.ffn_gate_inp.dtype != .F32 {
@@ -295,8 +337,9 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	raw_floats := max(QWEN4_MTP_KV_BATCH_MAX*(dims.hidden+dims.width), QWEN4_MTP_KV_PREFILL_ROWS*dims.width)
 	mtp_alloc(state, &gpu.raw_input, u64(raw_floats)*size_of(f32), .Staging)
 	mtp_alloc(state, &state.bufs.router_logits, u64(dims.experts+1)*size_of(f32), .Device_Local)
-	mtp_alloc(state, &gpu.entries, u64(3*active)*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Device_Local)
-	mtp_alloc(state, &gpu.weights, u64(active)*size_of(f32), .Device_Local)
+	hybrid := qwen4_mtp_hybrid(state)
+	mtp_alloc(state, &gpu.entries, u64(3*active)*size_of(Qwen4_Vk_Hybrid_Batched_Entry), .Staging if hybrid else .Device_Local)
+	mtp_alloc(state, &gpu.weights, u64(active)*size_of(f32), .Staging if hybrid else .Device_Local)
 	mtp_alloc(state, &gpu.heat_buffer, u64(dims.experts+1)*size_of(u32), .Readback)
 	mtp_alloc(state, &gpu.gate, u64(active*dims.ff)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.up, u64(active*dims.ff)*size_of(f32), .Device_Local)
@@ -304,7 +347,7 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	mtp_alloc(state, &gpu.outputs, u64(active*dims.width)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &gpu.winner, 4*size_of(u32), .Readback)
 	if state.err == .None {
-		mem.zero_slice(mtp_host_u32(gpu.heat_buffer, dims.experts))
+		mem.zero_slice(mtp_host_u32(gpu.heat_buffer, dims.experts+1))
 	}
 }
 
@@ -363,10 +406,10 @@ qwen4_mtp_gpu_project_plan :: proc(
 }
 
 @(private)
-qwen4_mtp_gpu_project :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, input, output: vk.Buffer, rows, cols, projection: int) {
+qwen4_mtp_gpu_project :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, input, output: vk.Buffer, rows, cols, projection: int, active := 0) {
 	gpu := &state.gpu
 	kernel := gpu.project_dtypes[projection]
-	project, plan, ok := qwen4_mtp_gpu_project_plan(kernel, rows, cols, projection, gpu.active, state.ctx.caps.max_compute_workgroup_count)
+	project, plan, ok := qwen4_mtp_gpu_project_plan(kernel, rows, cols, projection, active if active > 0 else gpu.active, state.ctx.caps.max_compute_workgroup_count)
 	if !ok {
 		state.err = .Unsupported_Weights
 		return
@@ -406,15 +449,14 @@ qwen4_mtp_gpu_record_route :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command)
 }
 
 @(private)
-qwen4_mtp_gpu_record_experts :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) {
+qwen4_mtp_gpu_record_experts :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, active: int) {
 	gpu := &state.gpu
 	b := &state.bufs
 	dims := state.dims
-	qwen4_mtp_gpu_record_route(state, cmd)
-	qwen4_mtp_gpu_project(state, cmd, b.mixed_ffn, gpu.gate, dims.ff, dims.width, 0)
-	qwen4_mtp_gpu_project(state, cmd, b.mixed_ffn, gpu.up, dims.ff, dims.width, 1)
+	qwen4_mtp_gpu_project(state, cmd, b.mixed_ffn, gpu.gate, dims.ff, dims.width, 0, active)
+	qwen4_mtp_gpu_project(state, cmd, b.mixed_ffn, gpu.up, dims.ff, dims.width, 1, active)
 	mtp_barrier(cmd)
-	mtp_swiglu(state, cmd, mtp_whole(gpu.gate), mtp_whole(gpu.up), mtp_whole(gpu.act), gpu.active*dims.ff)
+	mtp_swiglu(state, cmd, mtp_whole(gpu.gate), mtp_whole(gpu.up), mtp_whole(gpu.act), active*dims.ff)
 	mtp_barrier(cmd)
-	qwen4_mtp_gpu_project(state, cmd, gpu.act, gpu.outputs, dims.width, dims.ff, 2)
+	qwen4_mtp_gpu_project(state, cmd, gpu.act, gpu.outputs, dims.width, dims.ff, 2, active)
 }

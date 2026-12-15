@@ -190,8 +190,9 @@ options:
   --reserve-mtp reserves the MTP drafter's VRAM in bench so plain or n-gram
       runs use the same Qwen4 expert slab budget as --mtp.
   --mtp-resident N and --mtp-active N (bench, experimental) size the Qwen4
-      drafter's resident expert bank and drawing count (default 64 and 2, max
-      active 8). Pass the same --mtp-resident to plain/ngram runs when comparing.
+      drafter's GPU bank (default 64) and active count (default model top-k,
+      normally 8). Lower active counts approximate routing using only the bank.
+      Pass the same --mtp-resident to plain/ngram runs when comparing.
   --metrics reports per-phase inference and GPU responsiveness metrics.
   --metrics-json <path> also writes per-step measurements and a Perfetto timeline.
   --metrics-window N sets the target tokens per throughput window (default 1000).

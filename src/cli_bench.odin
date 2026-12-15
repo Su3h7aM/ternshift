@@ -294,7 +294,7 @@ command_bench :: proc(args: []string) {
 				}
 				mtp_weights = weights
 				mtp_arg = &mtp_weights
-				opts = qwen4_mtp_options(&mtp_weights, mtp_drafts)
+				opts = model.qwen4_mtp_options(mtp_drafts)
 				if mtp_resident > 0 {
 					opts.mtp_gpu.resident_experts = mtp_resident
 				}

@@ -33,6 +33,71 @@ import modeldir "../modeldir"
 import "core:time"
 
 @(test)
+test_qwen4_spec_mtp_defaults :: proc(t: ^testing.T) {
+	options := qwen4_mtp_options(2)
+	testing.expect_value(t, options.mtp_shortlist_capacity, 0)
+	state := Qwen4_Mtp_Vk_State{dims = {width = 2048, ff = 512, experts = 256, top_k_experts = 8}}
+	state.block.ffn_gate_exps.dtype = .Q4_K
+	state.block.ffn_up_exps.dtype = .Q4_K
+	state.block.ffn_down_exps.dtype = .Q4_K
+	for count in ([?]int{options.mtp_gpu.resident_experts, 1, 256}) {
+		options.mtp_gpu.resident_experts = count
+		testing.expect_value(t, qwen4_mtp_gpu_configure(&state, options.mtp_gpu), Qwen4_Mtp_Vk_Error.None)
+		testing.expect_value(t, state.gpu.active, 8)
+		testing.expect_value(t, qwen4_mtp_hybrid(&state), count < 256)
+	}
+	testing.expect_value(t, qwen4_mtp_gpu_configure(&state, {resident_experts = 64, active_experts = 2}), Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, state.gpu.active, 2)
+	testing.expect(t, !qwen4_mtp_hybrid(&state))
+}
+
+@(test)
+test_qwen4_spec_mtp_split_routes :: proc(t: ^testing.T) {
+	state := Qwen4_Mtp_Vk_State{dims = {experts = 256, top_k_experts = 8}}
+	gpu := &state.gpu
+	gpu.active = 8
+	gpu.bank = {count = 64, matrix_bytes = {16, 32, 48}, stride = 96}
+	entries: [24]Qwen4_Vk_Hybrid_Batched_Entry
+	weights: [8]f32
+	heat: [256]u32
+	gpu.entries.mapped = &entries[0]
+	gpu.weights.mapped = &weights[0]
+	gpu.heat_buffer.mapped = &heat[0]
+	gpu.heat_count = 4
+	for &value, index in state.route_logits[:256] {
+		value = f32(index)
+	}
+	non_finite: bool
+	testing.expect(t, qwen4_router_cpu_select_batch(
+		state.route_logits[:256], state.route_ids[:8], state.route_weights[:8], 1, 256, 8, nil, &non_finite,
+	))
+	for &slot in gpu.slots {
+		slot = max(u32)
+	}
+	testing.expect_value(t, qwen4_mtp_split_routes(&state), 8)
+	testing.expect_value(t, gpu.hits, 0)
+	gpu.slots[254] = 3
+	gpu.slots[249] = 1
+	testing.expect_value(t, qwen4_mtp_split_routes(&state), 6)
+	testing.expect_value(t, gpu.hits, 2)
+	testing.expect_value(t, state.route_refs[0].expert_id, 255)
+	testing.expect_value(t, state.route_refs[0].weight, state.route_weights[0])
+	testing.expect_value(t, state.route_refs[5].expert_id, 248)
+	testing.expect_value(t, weights[0], state.route_weights[1])
+	testing.expect_value(t, weights[1], state.route_weights[6])
+	testing.expect_value(t, entries[0].down, u32(18))
+	testing.expect_value(t, entries[2].down, u32(19))
+	testing.expect_value(t, entries[5].down, u32(9))
+	testing.expect_value(t, entries[5].slot, u32(1))
+	testing.expect_value(t, heat[255], u32(2))
+	for expert, rank in state.route_ids[:8] {
+		gpu.slots[expert] = u32(rank)
+	}
+	testing.expect_value(t, qwen4_mtp_split_routes(&state), 0)
+	testing.expect_value(t, gpu.hits, 8)
+}
+
+@(test)
 test_qwen4_vk_spec_invalid_arguments :: proc(t: ^testing.T) {
 	spec: Qwen4_Vk_Spec_State
 	state: Qwen4_State

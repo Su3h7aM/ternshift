@@ -11,12 +11,7 @@ import vk "./vk"
 
 @(test)
 qwen4_mtp_output_selection :: proc(t: ^testing.T) {
-	weights: model.Qwen4_Mtp_Weights
-	weights.output.dtype = .Q6_K
-	fast := qwen4_mtp_options(&weights, 2)
-	testing.expect(t, fast.mtp_shortlist_capacity == model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST)
-	weights.output.dtype = .Q8_0
-	full := qwen4_mtp_options(&weights, 2)
+	full := model.qwen4_mtp_options(2)
 	testing.expect(t, full.enable_mtp && full.max_draft_mtp == 2)
 	testing.expect(t, full.mtp_shortlist_capacity == 0)
 }

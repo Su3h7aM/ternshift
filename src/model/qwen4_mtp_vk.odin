@@ -14,8 +14,8 @@ import tensor "../tensor"
 import vk "../vk"
 
 // Qwen4 MTP drafter on Vulkan: the single trained block 40 runs one draft token
-// per call. The resident expert bank runs the entire draft in one submission.
-// The host expert path uses two submissions and retains all routed experts.
+// per call. Fully resident and approximate routing use one submission.
+// Hybrid and host routing use two submissions and retain all routed experts.
 //
 // Residency. The block's stored projections, the shared expert, the nextn
 // fusion, the three HC mixers and f32 copies of the RMS norms live in device
@@ -921,11 +921,14 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_hc_premix(state, &cmd, {block.hc_ffn_down_inject.dtype, block.hc_ffn_up.dtype}, b.norm_hc_ffn, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
 	mtp_barrier(&cmd)
-	if gpu_moe {
-		qwen4_mtp_gpu_record_experts(state, &cmd)
+	hybrid := qwen4_mtp_hybrid(state)
+	gpu_count := gpu.active
+	if gpu_moe && !hybrid {
+		qwen4_mtp_gpu_record_route(state, &cmd)
 	} else {
-		if state.router_mode == .Q8_0_GPU {
-			mtp_gemv(state, &cmd, .Q8_0, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts, width, 0)
+		if hybrid || state.router_mode == .Q8_0_GPU {
+			router_dtype := block.ffn_gate_inp.dtype if hybrid else tensor.DType.Q8_0
+			mtp_gemv(state, &cmd, router_dtype, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts, width, 0)
 			mtp_barrier(&cmd)
 			params := Qwen4_Vk_Hybrid_Route_Params{
 				experts = u32(dims.experts),
@@ -942,10 +945,14 @@ qwen4_mtp_vk_run_step :: proc(
 		if routed_err := qwen4_mtp_vk_host_experts(state, pool); routed_err != .None {
 			return {}, routed_err
 		}
+		gpu_count = gpu.hits
 		cmd, cmd_err = vk.cmd_begin_reuse(&state.ctx, &state.submit)
 		if cmd_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, cmd_err)
 		}
+	}
+	if gpu_count > 0 {
+		qwen4_mtp_gpu_record_experts(state, &cmd, gpu_count)
 	}
 
 	mtp_gemv(state, &cmd, block.ffn_gate_shexp.dtype, mtp_whole(b.sh_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_gate_out), dims.shared_ff, width, 0)
@@ -955,12 +962,14 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_gemv(state, &cmd, block.ffn_down_shexp.dtype, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
 	mtp_barrier(&cmd)
-	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu.active), has_cpu_partial = u32(!gpu_moe)}
+	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu_count), has_cpu_partial = u32(!gpu_moe || hybrid)}
 	combine_binds := [6]Qwen4_Mtp_Vk_Bind{mtp_whole(b.dummy), mtp_whole(b.dummy), mtp_whole(b.sh_out), mtp_whole(b.gate_scalar), mtp_whole(b.cpu_partial), mtp_whole(b.ffn_layer)}
 	if gpu_moe {
 		combine_binds[0] = mtp_whole(gpu.outputs)
 		combine_binds[1] = mtp_whole(gpu.weights)
-		combine_binds[4] = mtp_whole(b.dummy)
+		if !hybrid {
+			combine_binds[4] = mtp_whole(b.dummy)
+		}
 	}
 	mtp_dispatch(
 		state,
@@ -1271,8 +1280,8 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 	top := dims.top_k_experts
 	route_start := time.tick_now()
 	non_finite: bool
-	switch state.router_mode {
-	case .Q8_0_GPU:
+	hybrid := qwen4_mtp_hybrid(state)
+	if hybrid || state.router_mode == .Q8_0_GPU {
 		mem.copy(&state.route_ids[0], b.router_ids.mapped, top*size_of(i32))
 		for expert in state.route_ids[:top] {
 			if expert == -1 {
@@ -1283,14 +1292,14 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 			}
 		}
 		mem.copy(&state.route_weights[0], b.router_weights.mapped, top*size_of(f32))
-	case .Q8_0_Host:
+	} else if state.router_mode == .Q8_0_Host {
 		if !qwen4_router_cpu_quantized_route_batch(
 			&state.router_quantized, mixed_ffn, 1, top, state.route_ids[:top],
 			state.route_weights[:top], state.route_logits[:dims.experts], &state.router_scratch, pool, &non_finite,
 		) {
 			return .Non_Finite_Logits if non_finite else .Invalid_Argument
 		}
-	case .F32_Host, .F32_GPU:
+	} else {
 		if !qwen4_router_route_stored(
 			state.block.ffn_gate_inp, mixed_ffn, 1, top,
 			state.route_ids[:top], state.route_weights[:top], state.route_logits[:dims.experts], pool, &non_finite,
@@ -1306,8 +1315,12 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 		return .Non_Finite_Logits
 	}
 	mtp_host_f32(b.gate_scalar, 1)[0] = gate_dot
-	for slot in 0 ..< top {
-		state.route_refs[slot] = {expert_id = int(state.route_ids[slot]), weight = state.route_weights[slot]}
+	if hybrid {
+		top = qwen4_mtp_split_routes(state)
+	} else {
+		for slot in 0 ..< top {
+			state.route_refs[slot] = {expert_id = int(state.route_ids[slot]), weight = state.route_weights[slot]}
+		}
 	}
 	state.profile.route_ns += mtp_elapsed(route_start)
 
@@ -1383,7 +1396,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 	for name, index in names {
 		pipe_target := pipes[index]
 		if (pipe_target == &state.pipes.shortlist && state.output_dtype != .Q6_K) ||
-		   (pipe_target == &state.pipes.route && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
+		   (pipe_target == &state.pipes.route && !qwen4_mtp_hybrid(state) && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
 		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.route_pipe ||
 		    pipe_target == &state.gpu.finish_pipe)) {
 			continue
@@ -1731,6 +1744,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	// Only the activations the host crosses between the two submissions are
 	// host-visible; everything else is device-local scratch.
 	gpu_moe := state.gpu.active > 0
+	host_experts := !gpu_moe || qwen4_mtp_hybrid(state)
 	host_f32 := [?]struct {
 		buffer: ^vk.Buffer,
 		count:  int,
@@ -1739,8 +1753,8 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		{&b.x_in, d.streams * 2 * d.width, .Device_Local if gpu_moe else .Staging},
 		{&b.res, d.hidden, .Readback},
 		{&b.ones, d.low_rank, .Staging},
-		{&b.mixed_ffn, d.width, .Device_Local if gpu_moe else .Readback},
-		{&b.gate_scalar, 4, .Device_Local if gpu_moe else .Staging},
+		{&b.mixed_ffn, d.width, .Readback if host_experts else .Device_Local},
+		{&b.gate_scalar, 4, .Staging if host_experts else .Device_Local},
 		{&b.dummy, int(QWEN4_MTP_VK_DUMMY_BYTES)/size_of(f32), .Staging},
 	}
 	for entry in host_f32 {
@@ -1783,11 +1797,14 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	if gpu_moe {
 		qwen4_mtp_gpu_allocate(state)
 		mtp_kv_batch_allocate(state)
-	} else {
+	}
+	if host_experts {
 		mtp_alloc(state, &b.cpu_partial, u64(d.width)*size_of(f32), .Staging)
 	}
 	if !gpu_moe && state.router_mode == .Q8_0_GPU {
 		mtp_alloc(state, &b.router_logits, u64(d.experts*size_of(f32)), .Device_Local)
+	}
+	if host_experts && (gpu_moe || state.router_mode == .Q8_0_GPU) {
 		mtp_alloc(state, &b.router_ids, u64(d.top_k_experts*size_of(i32)), .Readback)
 		mtp_alloc(state, &b.router_weights, u64(d.top_k_experts*size_of(f32)), .Readback)
 	}
@@ -1811,7 +1828,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	if pool != nil && pool.num_threads > 0 {
 		pool_threads = pool.num_threads
 	}
-	if !gpu_moe && !qwen4_moe_cpu_scratch_init(
+	if host_experts && !qwen4_moe_cpu_scratch_init(
 		&state.moe,
 		d.width,
 		d.ff,

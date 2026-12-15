@@ -414,8 +414,9 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				continue
 			}
 			for config in configs {
+				top := spec.mtp.dims.top_k_experts
 				if (variant != "" && !slice.contains(variants, config.label)) ||
-				   (config.depth > 0 && (config.active > spec.mtp.gpu.bank.count || config.active > spec.mtp.dims.top_k_experts)) {
+				   config.active > top || (config.active < top && config.active > spec.mtp.gpu.bank.count) {
 					continue
 				}
 				spec.enable_ngram = config.ngram
@@ -462,8 +463,10 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				if !testing.expectf(t, generation_err == .None && count == DECODE, "decode: %v (hybrid=%v mtp=%v), emitted %d", generation_err, spec.last_hybrid_err, spec.last_mtp_err, count) {
 					return
 				}
+				hybrid := qwen4_mtp_hybrid(&spec.mtp)
+				expected_fences := u64(stats.mtp_drafted) * (2 if hybrid else 1)
 				if !testing.expectf(t, (!spec.enable_mtp || stats.mtp_drafted > 0) &&
-					spec.mtp.profile.fences == u64(stats.mtp_drafted) && spec.mtp.profile.routed_ns == 0,
+					spec.mtp.profile.fences == expected_fences && (hybrid || spec.mtp.profile.routed_ns == 0),
 					"%s ran %d fences and %d ns of CPU experts for %d MTP drafts",
 					config.label, spec.mtp.profile.fences, spec.mtp.profile.routed_ns, stats.mtp_drafted) {
 					return

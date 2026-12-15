@@ -13,15 +13,6 @@ import gguf "./gguf"
 import model "./model"
 import tokenizer "./tokenizer"
 
-qwen4_mtp_options :: proc(weights: ^model.Qwen4_Mtp_Weights, drafts: int) -> model.Qwen4_Vk_Spec_Options {
-	return {
-		enable_mtp = true,
-		max_draft_mtp = drafts,
-		mtp_shortlist_capacity = model.QWEN4_MTP_GPU_DEFAULT_SHORTLIST if weights.output.dtype == .Q6_K else 0,
-		mtp_gpu = {resident_experts = model.QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
-	}
-}
-
 // command_inspect prints the model's tensor inventory and tokenizer facts
 // without allocating an inference state.
 command_inspect :: proc(args: []string) {
@@ -416,7 +407,7 @@ command_run :: proc(args: []string) {
 			fail(fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err)))
 		}
 		mtp_weights = weights
-		mtp_spec_options := qwen4_mtp_options(&mtp_weights, mtp_drafts)
+		mtp_spec_options := model.qwen4_mtp_options(mtp_drafts)
 		mtp_spec_options.disable_adaptive_gate = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
 		mtp_spec_options.adaptive_depth = option_flag(&options, ADAPTIVE_DEPTH_OPTION)
 		if init_err := model.qwen4_vk_spec_init(

@@ -116,6 +116,14 @@ Qwen4_Vk_Spec_Options :: struct {
 	adaptive_depth:         bool,
 }
 
+qwen4_mtp_options :: proc(drafts: int) -> Qwen4_Vk_Spec_Options {
+	return {
+		enable_mtp = true,
+		max_draft_mtp = drafts,
+		mtp_gpu = {resident_experts = QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
+	}
+}
+
 // Qwen4_Vk_Spec_Source names which drafter proposed a step's drafts.
 Qwen4_Vk_Spec_Source :: enum {
 	None,
