@@ -1080,14 +1080,12 @@ export fn stage_q2_k_32(
 	let n = (unit & 7) >> 2;
 	let j = unit & 3;
 	let shift = j * 2;
-	let d = std::unpack_half2x16(read_u16(weights, bbase + 80)).x;
-	let dmin = std::unpack_half2x16(read_u16(weights, bbase + 82)).x;
-	let sc0 = read_u8(weights, bbase + n * 8 + 2 * j);
-	let sc1 = read_u8(weights, bbase + n * 8 + 2 * j + 1);
-	let dl0 = d * ((sc0 & 0x0f) as f32);
-	let dl1 = d * ((sc1 & 0x0f) as f32);
-	let mn0 = dmin * ((sc0 >> 4) as f32);
-	let mn1 = dmin * ((sc1 >> 4) as f32);
+	let dm = std::unpack_half2x16(read_u32(weights, bbase + 80));
+	let scales = read_u16(weights, bbase + 2 * unit);
+	let dl0 = dm.x * ((scales & 15) as f32);
+	let dl1 = dm.x * (((scales >> 8) & 15) as f32);
+	let mn0 = dm.y * (((scales >> 4) & 15) as f32);
+	let mn1 = dm.y * ((scales >> 12) as f32);
 	let qb = bbase + 16 + n * 32;
 	const for let w: u32 = 0; w < 4; w += 1 {
 		let lo = std::fma(f32x4 { dl0, dl0, dl0, dl0 }, unpack_q2_field(read_u32(weights, qb + w * 4), shift), f32x4 { -mn0, -mn0, -mn0, -mn0 });
@@ -1787,6 +1785,66 @@ export fn stage_iq1_s_32(
 	}
 }
 
+export struct GridUnit {
+	scales: f32x2,
+	iq3_xxs: Iq3XxsSub,
+	iq3_s: Iq3SSub,
+	iq2_xxs: Iq2XxsSub,
+	iq2_s: Iq2SSub,
+	iq1_s: Iq1SSub,
+	iq1_m: Iq1MSub,
+}
+
+export fn load_grid_unit(
+	weights: &storage [array; _]u32, block: u32, sub: u32, const FMT: Format,
+) -> GridUnit {
+	let unit: GridUnit;
+	const if FMT == .IQ3_XXS {
+		unit.iq3_xxs = load_iq3_xxs_sub(weights, block, sub);
+		unit.scales = f32x2 { unit.iq3_xxs.db, unit.iq3_xxs.db };
+	} else const if FMT == .IQ3_S {
+		unit.iq3_s = load_iq3_s_sub(weights, block, sub);
+		unit.scales = f32x2 { unit.iq3_s.db, unit.iq3_s.db };
+	} else const if FMT == .IQ2_XXS {
+		unit.iq2_xxs = load_iq2_xxs_sub(weights, block, sub);
+		unit.scales = f32x2 { unit.iq2_xxs.db, unit.iq2_xxs.db };
+	} else const if FMT == .IQ2_XS {
+		let scales = load_iq2_xs_scales(weights, block, sub);
+		unit.scales = f32x2 { scales.db0, scales.db1 };
+	} else const if FMT == .IQ2_S {
+		unit.iq2_s = load_iq2_s_sub(weights, block, sub);
+		unit.scales = f32x2 { unit.iq2_s.db0, unit.iq2_s.db1 };
+	} else const if FMT == .IQ1_S {
+		unit.iq1_s = load_iq1_s_sub(weights, block, sub);
+		unit.scales = f32x2 { unit.iq1_s.dl, unit.iq1_s.dl };
+	} else {
+		unit.iq1_m = load_iq1_m_sub(weights, block, sub);
+		unit.scales = f32x2 { unit.iq1_m.dl1, unit.iq1_m.dl2 };
+	}
+	return unit;
+}
+
+export fn decode_grid_fragment(
+	unit: GridUnit, weights: &storage [array; _]u32, block: u32, sub: u32,
+	grid: &workgroup [array; const N]u32, fragment: u32, const FMT: Format,
+) -> Pair4 {
+	const if FMT == .IQ3_XXS {
+		return decode_iq3_xxs_8(unit.iq3_xxs, grid, fragment);
+	} else const if FMT == .IQ3_S {
+		return decode_iq3_s_8(unit.iq3_s, grid, fragment);
+	} else const if FMT == .IQ2_XXS {
+		return decode_iq2_xxs_8(unit.iq2_xxs, grid, fragment);
+	} else const if FMT == .IQ2_XS {
+		return decode_iq2_xs_8(weights, grid, block, sub, fragment);
+	} else const if FMT == .IQ2_S {
+		return decode_iq2_s_8(unit.iq2_s, grid, fragment);
+	} else const if FMT == .IQ1_S {
+		return decode_iq1_s_8(unit.iq1_s, grid, fragment);
+	} else {
+		return decode_iq1_m_8(unit.iq1_m, grid, fragment);
+	}
+}
+
 // --- Unified 32-element activation loader, dot32, and LDS stage_slice ---
 
 // Load the 8 f32x4 activations (32 elements) matching unit `unit` for format `FMT`.
@@ -2114,6 +2172,11 @@ export fn stage_slice(
 	} else const if FMT == .IQ1_S {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
 		stage_iq1_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
+	} else const if FMT == .F16 {
+		let base = row_base_bytes + slice * BLOCK_BYTES;
+		for let word: u32 = first * 4; word < (first + count) * 4; word += 1 {
+			tile[slot + word] = std::unpack_half2x16(read_u32(weights, base + word * 4));
+		}
 	} else {
 		for let word: u32 = first * 2; word < (first + count) * 2; word += 1 {
 			let values = decode_four(weights, row_base_bytes, slice, word, FMT, BLOCK_BYTES);
