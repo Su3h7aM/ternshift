@@ -116,6 +116,8 @@ usage:
       [--file <corpus.txt>] [--slab-limit N] [--prefetch-router-q8]
       [--device auto] [--profile performance] [--accuracy exact|fast]
       [--profile-vk] [--metrics] [--metrics-json <path>] [--metrics-window 1000]
+      [--mtp N] [--draft N] [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
+      [--freeze-residency] [--mtp-resident N] [--mtp-active N]
   ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
       [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
       [--profile balanced] [--json]
@@ -158,9 +160,19 @@ options:
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
       runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
   --mtp N opts into experimental speculative decoding predicting N draft tokens
-      per step (1..%d, 0 disables) for greedy Qwen4 Vulkan run.
+      per step (1..%d, 0 disables) for greedy Qwen4 Vulkan run and bench.
   --draft N verifies up to N prompt-lookup draft tokens per step
-      (1..%d, 0 disables) for greedy LFM3 Vulkan run.
+      (1..%d, 0 disables) for greedy LFM3 Vulkan run and bench; on Qwen4 bench
+      it enables the block's n-gram drafter (1..4, combine with --mtp).
+  --spec-gate=off disables the adaptive speculative depth governor in bench,
+      fixing each round at the requested --mtp/--draft depth.
+  --adaptive-depth opts into a simpler MTP depth controller driven by the last
+      verification's rejection position (1..max, grows on a full accept).
+  --reserve-mtp reserves the MTP drafter's VRAM in bench so plain or n-gram
+      runs use the same Qwen4 expert slab budget as --mtp.
+  --mtp-resident N and --mtp-active N (bench, experimental) size the Qwen4
+      drafter's resident expert bank and drawing count (default 64 and 2, max
+      active 8). Pass the same --mtp-resident to plain/ngram runs when comparing.
   --metrics reports per-phase inference and GPU responsiveness metrics.
   --metrics-json <path> also writes per-step measurements and a Perfetto timeline.
   --metrics-window N sets the target tokens per throughput window (default 1000).
@@ -188,9 +200,12 @@ PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
 
 NGRAM_OPTION :: "ngram"
+SPEC_GATE_OPTION :: "spec-gate"
+ADAPTIVE_DEPTH_OPTION :: "adaptive-depth"
+RESERVE_MTP_OPTION :: "reserve-mtp"
 
 // ACCURACY_OPTION is the process-wide accuracy switch. It selects engine
 // behaviour rather than a command argument, so `options_parse` accepts it for

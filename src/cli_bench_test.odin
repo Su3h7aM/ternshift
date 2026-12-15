@@ -37,6 +37,33 @@ bench_commands_default_to_performance :: proc(t: ^testing.T) {
 }
 
 @(test)
+bench_spec_options_default_on_and_off :: proc(t: ^testing.T) {
+	allowed := []string{SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, "mtp", "draft"}
+	plain := options_parse([]string{"model.gguf"}, allowed)
+	defer options_destroy(&plain)
+	testing.expect(t, option_flag_enabled_by_default(&plain, SPEC_GATE_OPTION))
+	testing.expect(t, !option_flag(&plain, ADAPTIVE_DEPTH_OPTION))
+	testing.expect(t, !option_flag(&plain, RESERVE_MTP_OPTION))
+
+	disabled := options_parse(
+		[]string{"model.gguf", "--spec-gate=off", "--adaptive-depth", "--reserve-mtp", "--mtp=2", "--draft=3"},
+		allowed,
+	)
+	defer options_destroy(&disabled)
+	testing.expect(t, !option_flag_enabled_by_default(&disabled, SPEC_GATE_OPTION))
+	testing.expect(t, option_flag(&disabled, ADAPTIVE_DEPTH_OPTION))
+	testing.expect(t, option_flag(&disabled, RESERVE_MTP_OPTION))
+	drafts, mtp_failure := parse_draft_count(&disabled, "mtp", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
+	testing.expect_value(t, mtp_failure, "")
+	testing.expect_value(t, drafts, 2)
+	draft_count, draft_failure := parse_draft_count(
+		&disabled, "draft", max(model.LFM3_VK_SPEC_MAX_M-1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM),
+	)
+	testing.expect_value(t, draft_failure, "")
+	testing.expect_value(t, draft_count, 3)
+}
+
+@(test)
 bench_prompt_preserves_text_tokens_without_an_early_eos :: proc(t: ^testing.T) {
 	tok, err := tokenizer.init({
 		tokens = {"A", "b", "<s>", "</s>"},

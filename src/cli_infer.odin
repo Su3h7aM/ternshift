@@ -256,6 +256,8 @@ run_options :: proc(args: []string) -> Options {
 			"slab-limit",
 			"mtp",
 			"draft",
+			SPEC_GATE_OPTION,
+			ADAPTIVE_DEPTH_OPTION,
 			"metrics",
 			"metrics-json",
 			"metrics-window",
@@ -411,9 +413,12 @@ command_run :: proc(args: []string) {
 			fail(fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err)))
 		}
 		mtp_weights = weights
+		mtp_spec_options := qwen4_mtp_options(&mtp_weights, mtp_drafts)
+		mtp_spec_options.disable_adaptive_gate = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
+		mtp_spec_options.adaptive_depth = option_flag(&options, ADAPTIVE_DEPTH_OPTION)
 		if init_err := model.qwen4_vk_spec_init(
 			&spec, &engine.exec, &engine.state, &mtp_weights,
-			qwen4_mtp_options(&mtp_weights, mtp_drafts), &engine.pool,
+			mtp_spec_options, &engine.pool,
 		); init_err != .None {
 			fail(fmt.tprintf("cannot initialize Qwen4 MTP: %s (%s)",
 				model.qwen4_vk_spec_error_string(init_err), model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))

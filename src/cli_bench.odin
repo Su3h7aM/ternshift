@@ -193,7 +193,13 @@ perplexity_eval :: proc(
 command_bench :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION, PREFETCH_ROUTER_Q8_OPTION},
+		[]string{
+			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
+			"profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION,
+			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
+			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
+			"mtp-active", "mtp-resident",
+		},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -207,6 +213,20 @@ command_bench :: proc(args: []string) {
 	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
 	profile := option_flag(&options, "profile-vk")
 	metrics := metrics_options(&options, profile)
+	mtp_drafts := option_mtp_drafts(&options)
+	draft_max := max(model.LFM3_VK_SPEC_MAX_M - 1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM)
+	drafts, draft_failure := parse_draft_count(&options, "draft", draft_max)
+	if draft_failure != "" {
+		fail(draft_failure)
+	}
+	spec_gate := option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
+	adaptive_depth := option_flag(&options, ADAPTIVE_DEPTH_OPTION)
+	reserve_mtp := option_flag(&options, RESERVE_MTP_OPTION)
+	mtp_active := option_int(&options, "mtp-active", 0)
+	mtp_resident := option_int(&options, "mtp-resident", 0)
+	if mtp_active < 0 || mtp_active > 16 || mtp_resident < 0 || mtp_resident > 256 {
+		fail("--mtp-active must be 0..16 and --mtp-resident 0..256")
+	}
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
 	}
@@ -221,6 +241,9 @@ command_bench :: proc(args: []string) {
 	session, opened := open_session(
 		path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
+		qwen4_mtp = mtp_drafts > 0,
+		qwen4_mtp_reserve = reserve_mtp || drafts > 0,
+		qwen4_mtp_resident = mtp_resident,
 		qwen4_slab_limit = slab_limit,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 	)
@@ -237,6 +260,76 @@ command_bench :: proc(args: []string) {
 	}
 	if option_flag(&options, PREFETCH_ROUTER_Q8_OPTION) && prefetch == nil {
 		fmt.eprintln("bench: router Q8 prefetch is inactive for this configuration")
+	}
+
+	// Speculative drafting is opt-in. Qwen4 uses blk.40 MTP and/or its
+	// n-gram drafter through the shared verifier; LFM3 --draft uses the
+	// prompt-lookup drafter. Bind the chosen state before the first prefill so
+	// the MTP drafter's KV prefill hook sees the prompt too.
+	spec_ctx: Bench_Spec
+	qwen_spec: model.Qwen4_Vk_Spec_State
+	defer model.qwen4_vk_spec_destroy(&qwen_spec)
+	mtp_weights: model.Qwen4_Mtp_Weights
+	defer model.qwen4_mtp_weights_destroy(&mtp_weights)
+	lfm_spec: model.LFM3_Vk_Spec_State
+	defer model.lfm3_vk_spec_destroy(&lfm_spec)
+	lfm_stats: model.Spec_Stats
+	spec_active := false
+	switch session.arch {
+	case .Qwen4:
+		if mtp_drafts > 0 || drafts > 0 {
+			engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
+			if !on_gpu || !engine.exec.trunk_enabled {
+				fail("--mtp and Qwen4 --draft need the Qwen4 Vulkan trunk")
+			}
+			opts: model.Qwen4_Vk_Spec_Options
+			mtp_arg: ^model.Qwen4_Mtp_Weights = nil
+			if mtp_drafts > 0 {
+				weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg)
+				if load_err != .None {
+					fail(fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err)))
+				}
+				mtp_weights = weights
+				mtp_arg = &mtp_weights
+				opts = qwen4_mtp_options(&mtp_weights, mtp_drafts)
+				if mtp_resident > 0 {
+					opts.mtp_gpu.resident_experts = mtp_resident
+				}
+				if mtp_active > 0 {
+					opts.mtp_gpu.active_experts = mtp_active
+				}
+			}
+			if drafts > 0 {
+				opts.enable_ngram = true
+				opts.max_draft_ngram = drafts
+			}
+			opts.disable_adaptive_gate = !spec_gate
+			opts.adaptive_depth = adaptive_depth
+			if init_err := model.qwen4_vk_spec_init(
+				&qwen_spec, &engine.exec, &engine.state, mtp_arg, opts, &engine.pool,
+			); init_err != .None {
+				fail(fmt.tprintf("cannot initialize Qwen4 speculative decode: %s (%s)",
+					model.qwen4_vk_spec_error_string(init_err),
+					model.qwen4_mtp_vk_error_string(qwen_spec.last_mtp_err)))
+			}
+			spec_ctx.qwen = &qwen_spec
+			spec_ctx.qwen_engine = engine
+			spec_active = true
+		}
+	case .Lfm3:
+		if drafts > 0 {
+			engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+			if !on_gpu {
+				fail("--draft requires the LFM3 Vulkan backend")
+			}
+			window := max(model.NGRAM_MIN_WINDOW, prompt_tokens + gen_tokens)
+			vk_check(model.lfm3_vk_spec_init(&lfm_spec, &engine.exec, window, drafts), "initialize prompt lookup")
+			lfm_spec.gate.enabled = spec_gate
+			spec_ctx.lfm = &lfm_spec
+			spec_ctx.lfm_engine = engine
+			spec_ctx.lfm_stats = &lfm_stats
+			spec_active = true
+		}
 	}
 
 	// The benchmark sizes its engine to `--pp` plus `--tg`, clamped to the model
@@ -297,12 +390,16 @@ command_bench :: proc(args: []string) {
 	// Timestamps drain the queue, so the timed reps run with them off. The GPU
 	// profile comes from one extra pass after the reps.
 	session_profile_set(session, false)
-	bench_pass(session, prompt, gen_tokens, &chain, chain_out)
+	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
+	bench_pass(
+		session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+		freeze_after_prefill = freeze_residency_requested(&options),
+	)
 	for rep in 0 ..< reps {
 		if prefetch != nil {
 			prefetch^ = {}
 		}
-		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out)
+		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
@@ -333,6 +430,9 @@ command_bench :: proc(args: []string) {
 				f64(prefetch.predict_ns)/1e6, f64(prefetch.stage_submit_ns)/1e6, f64(prefetch.poll_ns)/1e6,
 			)
 		}
+		if spec_ptr != nil {
+			bench_report_spec(spec_ptr)
+		}
 	}
 	if metrics.enabled {
 		if metrics.json_path != "" {
@@ -341,10 +441,14 @@ command_bench :: proc(args: []string) {
 		metrics_attach(&capture, session, metrics)
 		if profile && session_on_gpu(session) {
 			session_profile_set(session, true)
-			bench_pass(session, prompt, gen_tokens, nil, nil)
+			if spec_active {
+				bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
+			} else {
+				bench_pass(session, prompt, gen_tokens, nil, nil)
+			}
 			session_print_profile(session)
 		} else {
-			bench_pass(session, prompt, gen_tokens, &chain, chain_out)
+			bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
 		}
 		metrics_finish(session, "bench", prompt_tokens, cache_before, cache_at_capture,
 			Benchmark_Rates{pp_rates, tg_rates, ttfts, hit_rates, assignment_rates})
@@ -378,6 +482,61 @@ command_bench :: proc(args: []string) {
 		bench_format_rate(metrics_expert_rate(hits, misses)),
 		bench_format_rate(metrics_expert_rate(gpu, host)),
 	)
+}
+
+// option_flag_enabled_by_default reads a boolean flag whose absence means on.
+@(private)
+option_flag_enabled_by_default :: proc(options: ^Options, name: string) -> bool {
+	if _, found := options.named[name]; !found {
+		return true
+	}
+	return option_flag(options, name)
+}
+
+// Bench_Spec binds the speculative state a benchmark pass drives. At most one
+// backend entry is set: `qwen` for Qwen4 MTP/ngram or `lfm` for LFM3 prompt
+// lookup.
+@(private)
+Bench_Spec :: struct {
+	qwen:        ^model.Qwen4_Vk_Spec_State,
+	qwen_engine: ^Qwen4_Vk_Engine,
+	lfm:         ^model.LFM3_Vk_Spec_State,
+	lfm_engine:  ^Lfm3_Vk_Engine,
+	lfm_stats:   ^model.Spec_Stats,
+}
+
+// bench_report_spec prints the same acceptance/round lines as `run`, plus the
+// combined Qwen4 source breakdown the benchmark comparisons parse.
+@(private)
+bench_report_spec :: proc(spec: ^Bench_Spec) {
+	if spec == nil {
+		return
+	}
+	if spec.qwen != nil && spec.qwen.ready {
+		st := &spec.qwen.stats
+		if spec.qwen.enable_mtp {
+			fmt.eprintln(mtp_acceptance_summary(st, model.qwen4_vk_spec_vram_delta_bytes(spec.qwen)))
+			fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(spec.qwen, context.temp_allocator))
+			fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(spec.qwen, context.temp_allocator))
+		}
+		fmt.eprintfln(
+			"Qwen4 spec: %d/%d drafts accepted, %d rounds, %.2f tokens/round (ngram %d/%d in %d rounds, mtp %d/%d verified in %d rounds)",
+			st.core.accepted, st.core.drafted, st.core.steps, st.core.avg_tokens_per_step,
+			st.ngram_accepted, st.ngram_drafted, st.ngram_steps,
+			st.mtp_accepted, model.qwen4_vk_spec_mtp_verified(st), st.mtp_steps,
+		)
+		if !spec.qwen.enable_mtp {
+			fmt.eprintfln("Ngram rounds: %s", model.qwen4_vk_spec_round_summary(spec.qwen, context.temp_allocator))
+		}
+	}
+	if spec.lfm != nil && spec.lfm_stats != nil {
+		st := spec.lfm_stats
+		fmt.eprintfln(
+			"Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",
+			st.accepted, st.drafted, 100*st.acceptance_rate, st.steps, st.avg_tokens_per_step,
+		)
+		fmt.eprintfln("Prompt lookup gate: %s", model.lfm3_vk_spec_gate_summary(spec.lfm, context.temp_allocator))
+	}
 }
 
 @(private)
@@ -424,12 +583,17 @@ bench_pass :: proc(
 	gen_tokens: int,
 	chain: ^Greedy_Chain,
 	chain_out: []i32,
+	spec: ^Bench_Spec = nil,
+	freeze_after_prefill := false,
 ) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Metrics) {
 	session_reset(session)
 
 	started := time.tick_now()
 	logits := prefill_tokens(session, prompt, 0)
 	pp_seconds = seconds_since(started)
+	if freeze_after_prefill {
+		freeze_residency(session)
+	}
 	token := argmax_token(logits)
 	// The first output token now exists, so this is the request's TTFT.
 	ttft_seconds = seconds_since(started)
@@ -437,7 +601,54 @@ bench_pass :: proc(
 	decode_start := len(prompt)
 	experts_before := metrics_experts(session)
 	tg_started := time.tick_now()
-	if chain != nil && chain.ready && gen_tokens > 0 {
+	if spec != nil && spec.qwen != nil && gen_tokens > 0 {
+		if begin_err := model.qwen4_vk_spec_begin(spec.qwen, prompt, token); begin_err != .None {
+			fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
+		}
+		generated := 0
+		for generated < gen_tokens {
+			limit := gen_tokens-generated
+			step := metrics_step_begin(session, .Decode)
+			written, round_err := model.qwen4_vk_spec_round(
+				spec.qwen, &spec.qwen_engine.scratch, &spec.qwen_engine.pool,
+				token, chain_out[generated:][:limit], nil,
+			)
+			metrics_step_end(session, .Decode, step, decode_start+generated, written)
+			if round_err != .None {
+				qwen4_vk_check(spec.qwen.last_hybrid_err, "speculative decode")
+				if spec.qwen.last_mtp_err != .None {
+					fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err)))
+				}
+				fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(round_err)))
+			}
+			if written <= 0 {
+				fail("Qwen4 speculative decode produced no token")
+			}
+			generated += written
+			token = chain_out[generated-1]
+		}
+	} else if spec != nil && spec.lfm != nil && gen_tokens > 0 {
+		if spec.lfm_stats != nil {
+			spec.lfm_stats^ = {}
+		}
+		vk_check(model.lfm3_vk_spec_begin(&spec.lfm_engine.exec, spec.lfm, prompt, token), "start prompt lookup")
+		generated := 0
+		for generated < gen_tokens {
+			limit := gen_tokens-generated
+			step := metrics_step_begin(session, .Decode)
+			written, _, round_err := model.lfm3_vk_spec_round(
+				&spec.lfm_engine.exec, spec.lfm, token, decode_start+generated,
+				chain_out[generated:][:limit], nil, spec.lfm_stats,
+			)
+			metrics_step_end(session, .Decode, step, decode_start+generated, written)
+			vk_check(round_err, "verify prompt lookup")
+			if written <= 0 {
+				fail("prompt-lookup decode produced no token")
+			}
+			generated += written
+			token = chain_out[generated-1]
+		}
+	} else if chain != nil && chain.ready && gen_tokens > 0 {
 		if session.metrics == nil {
 			greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
 		} else {

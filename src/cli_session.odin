@@ -259,6 +259,8 @@ open_session :: proc(
 	score_batch: int = 0,
 	cache_before_load: ^Maybe(u64) = nil,
 	qwen4_mtp: bool = false,
+	qwen4_mtp_reserve: bool = false,
+	qwen4_mtp_resident: int = 0,
 	qwen4_slab_limit: int = 0,
 	ngram_path: string = "",
 ) -> (
@@ -365,13 +367,14 @@ open_session :: proc(
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
 		session.ctx = positions
 		mtp_reserve: u64
-		if qwen4_mtp {
+		if qwen4_mtp || qwen4_mtp_reserve {
 			mtp_weights, mtp_err := model.qwen4_mtp_weights_load(file, session.qwen4.cfg)
 			if mtp_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot map the drafter: %s", model.qwen4_error_string(mtp_err))
 				return session, false
 			}
-			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, model.QWEN4_MTP_GPU_DEFAULT_RESIDENT)
+			resident := qwen4_mtp_resident > 0 ? qwen4_mtp_resident : model.QWEN4_MTP_GPU_DEFAULT_RESIDENT
+			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, resident)
 			if reserve_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot size the drafter: %s", model.qwen4_mtp_vk_error_string(reserve_err))
 				return session, false
