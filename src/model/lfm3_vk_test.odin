@@ -2453,6 +2453,23 @@ test_lfm3_vk_swa_wrap :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lfm3_vk_attn_split_count :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	ex.ctx.caps.max_compute_workgroup_count = {65535, 65535, 65535}
+	// One split per LFM3_VK_ATTN_SPLIT_TARGET_KEYS keys while every partition stays resident.
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 1024, 4), 16)
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 8192, 4), 128)
+	// Longer contexts lengthen the splits instead of exceeding LFM3_VK_ATTN_SPLIT_GROUPS.
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 16_384, 4), LFM3_VK_ATTN_SPLIT_GROUPS / 4)
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 16_384, 8), LFM3_VK_ATTN_SPLIT_GROUPS / 8)
+	// The scratch sizing (one KV head) still covers the largest count of any layer.
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 32_768), LFM3_VK_ATTN_SPLIT_MAX)
+	testing.expect(t, lfm3_vk_attn_split_count(&ex, 32_768) >= lfm3_vk_attn_split_count(&ex, 32_768, 4))
+	ex.ctx.caps.max_compute_workgroup_count[1] = 32
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 16_384, 4), 32)
+}
+
+@(test)
 test_lfm3_vk_attn_split_shader_per_type :: proc(t: ^testing.T) {
 	// Q8_0 K and V get the variant with no format dispatch; every other
 	// non-F16 pair, mixed ones included, keeps the typed variant.

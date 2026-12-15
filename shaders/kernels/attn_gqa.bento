@@ -8,8 +8,11 @@ import rope;
 // Uses 256 threads = 4 logical 64-lane groups (Wave32-safe on T4 and Wave64-native on RX 580).
 
 // K and V are read in the formats attn_core::KvSpec picks (`kv_type_k` and
-// `kv_type_v` for `Runtime`). The fused decode store writes binary16, so only
-// the F16 K and V variant runs it.
+// `kv_type_v` for `Runtime`). With `fused` set, the workgroup of each KV
+// head's first query head stores the new K and V in those formats, and every
+// workgroup takes the new key from its own registers instead of the cache
+// row that store fills: rounded to binary16 like the stored value for the
+// F16 cache, unrounded for the other formats.
 
 [[layout(.Std430)]]
 struct DecodeParams {
@@ -107,6 +110,8 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let wave_acc: workgroup [array; 512]f32;
 	let qk_rows: workgroup [array; 384]f32;
 	let red: workgroup [array; 256]f32;
+	let key_store: workgroup [array; 256]f32;
+	let value_store: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
 	let lwave = tid >> 6;
@@ -132,8 +137,9 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	let fused = cs.pc.fused != 0;
-	const if attn_core::KvSpec.Key != .F16 || attn_core::KvSpec.Value != .F16 {
-		fused = false;
+	let round_f16: u32 = 0;
+	const if attn_core::KvSpec.Key == .F16 && attn_core::KvSpec.Value == .F16 {
+		round_f16 = 1;
 	}
 	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, hd);
 	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, hd);
@@ -197,10 +203,23 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		subgroups::wg_barrier();
 
 		workgroup if head == first_head {
-			let cache_base = attn_core::kv_row(pos, cs.pc.kv_ring_mask) * kv_dim + cache_head;
-			thread if tid < (hd >> 1) {
-				cs.k_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { qk_rows[256 + 2 * tid], qk_rows[256 + 2 * tid + 1] });
-				cs.v_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { cs.v[cache_head + 2 * tid], cs.v[cache_head + 2 * tid + 1] });
+			const if attn_core::KvSpec.Key == .F16 && attn_core::KvSpec.Value == .F16 {
+				let cache_base = attn_core::kv_row(pos, cs.pc.kv_ring_mask) * kv_dim + cache_head;
+				thread if tid < (hd >> 1) {
+					cs.k_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { qk_rows[256 + 2 * tid], qk_rows[256 + 2 * tid + 1] });
+					cs.v_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { cs.v[cache_head + 2 * tid], cs.v[cache_head + 2 * tid + 1] });
+				}
+			} else {
+				// The first 64 lanes store the head; the others only pass the
+				// barriers of the shared-memory store path.
+				thread if tid < hd {
+					key_store[tid] = qk_rows[256 + tid];
+					value_store[tid] = cs.v[cache_head + tid];
+				}
+				subgroups::wg_barrier();
+				let cache_row = attn_core::kv_row(pos, cs.pc.kv_ring_mask);
+				attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &key_store, attn_core::kv_head_word(k_layout, cache_row), hd, lane, cs.pc.kv_type_k, lwave == 0);
+				attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_store, attn_core::kv_head_word(v_layout, cache_row), hd, lane, cs.pc.kv_type_v, lwave == 0);
 			}
 		}
 	}
@@ -233,8 +252,8 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let key = zero;
 				let value = zero;
 				const for let d: u32 = 0; d < 4; d += 1 {
-					key[d] = attn_core::round_kv(qk_rows[256 + dims[d]], 1);
-					value[d] = attn_core::round_kv(cs.v[cache_head + dims[d]], 1);
+					key[d] = attn_core::round_kv(qk_rows[256 + dims[d]], round_f16);
+					value[d] = attn_core::round_kv(cs.v[cache_head + dims[d]], round_f16);
 				}
 				let score = reduce32_pair(f32x2 { std::dot(query, key), std::dot(next_query, key) }) * cs.pc.scale;
 				thread if part == 0 {
@@ -323,12 +342,12 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let v0: f32 = 0.0;
 		let v1: f32 = 0.0;
 		thread if has_dim0 {
-			k0 = attn_core::round_kv(qk_rows[256 + lane], 1);
-			v0 = attn_core::round_kv(cs.v[cache_head + lane], 1);
+			k0 = attn_core::round_kv(qk_rows[256 + lane], round_f16);
+			v0 = attn_core::round_kv(cs.v[cache_head + lane], round_f16);
 		}
 		thread if has_dim1 {
-			k1 = attn_core::round_kv(qk_rows[256 + lane + 64], 1);
-			v1 = attn_core::round_kv(cs.v[cache_head + lane + 64], 1);
+			k1 = attn_core::round_kv(qk_rows[256 + lane + 64], round_f16);
+			v1 = attn_core::round_kv(cs.v[cache_head + lane + 64], round_f16);
 		}
 		let cur_score = reduce64_f32(q0 * k0 + q1 * k1, tid, lane, lwave, &red) * cs.pc.scale;
 		thread if lwave == 0 {
@@ -855,6 +874,13 @@ feature SplitGqa {
 	Stage: Stage,
 }
 
+// The partition stage of a single-token decode with `pc.fused` set also does
+// the work of qk_norm_rope: every split normalizes and rotates its 4 query
+// heads from the raw projection into shared memory, and the one split that
+// owns the newest key (`pc.start_pos`) normalizes and rotates it, stores K
+// and V in the cache formats, and reads them back like every other key. No
+// other split reads that cache row, so the store needs only a workgroup
+// barrier. The raw `query` is left untouched for the other splits.
 struct SplitBindings {
 	[[immediate(0)]] pc: DecodeParams,
 	[[storage(0)]] query: [array; _]f32,
@@ -863,37 +889,44 @@ struct SplitBindings {
 	[[storage(3)]] values: [array; _]u32,
 	[[storage(4)]] gate: [array; _]u32,
 	[[storage(5)]] partials: [array; _]f32x2,
+	[[storage(6)]] raw_key: [array; _]f32,
+	[[storage(7)]] raw_value: [array; _]f32,
+	[[storage(8)]] query_norm: [array; _]f32,
+	[[storage(9)]] key_norm: [array; _]f32,
+	[[storage(10)]] rope_factors: [array; _]f32,
 }
 
 const HEADS_PER_KV: u32 = 4;
+const HEAD_DIM: u32 = 128;
 const PAIRS_PER_HEAD: u32 = 64;
 const ROW_STRIDE: u32 = PAIRS_PER_HEAD + 1;
 const SCALE: f32 = 0.08838834764831845;
-const PAIRED_WAVE_MAX_SPLITS: u32 = 64;
-const MERGE_PARTS: u32 = 4;
+const LN2: f32 = 0.6931471805599453;
+const MERGE_PARTS: u32 = 8;
 const MERGE_COLUMNS: u32 = PAIRS_PER_HEAD / MERGE_PARTS;
 
-// split_partition runs one Flash-Decoding partition of the 128-wide KV head
-// `kv_head` in the K and V formats of attn_core::KvSpec.
-fn split_partition(
-	const pairs_per_lane: u32,
-	const lanes_per_key: u32,
-	query: &storage [array; _]f32,
-	keys: &storage [array; _]u32,
-	values: &storage [array; _]u32,
-	token_list: &storage [array; _]u32,
-	scratch: &workgroup [array; 64]f32x4,
-	lane: u32, query_base: u32, kv_head: u32, n_head_kv: u32, kv_ring_mask: u32,
-	kv_type_k: u32, kv_type_v: u32, first: u32, end: u32,
-) -> attn_core::GroupedPartial with (simd: std::SimdGroup) {
-	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, kv_type_k, n_head_kv, kv_head, 128);
-	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, kv_type_v, n_head_kv, kv_head, 128);
-	return attn_core::grouped_partition(
-		1, pairs_per_lane, lanes_per_key, attn_core::KvSpec.Key, attn_core::KvSpec.Value,
-		query, keys, values, token_list, scratch,
-		lane, query_base, 128, kv_ring_mask, false, 0, first, end, SCALE,
-		k_layout, v_layout,
-	)[0];
+// reduce64_vec4 sums `value` over the 64-lane workgroup; every lane gets the total.
+fn reduce64_vec4(value: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(value, .Reduce);
+	} else {
+		scratch[lane] = value;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if lane < step {
+				scratch[lane] += scratch[lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		let total = scratch[0];
+		subgroups::wg_barrier();
+		return total;
+	}
+}
+
+fn storage_barrier() {
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY);
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -905,54 +938,166 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 	let row_head = row * heads;
 	const if SplitGqa.Stage == .Partition {
 		let scratch: workgroup [array; 64]f32x4;
-		let first_head = wg.id.x * HEADS_PER_KV;
-		let visible = cs.pc.start_pos + row + 1;
+		let query_rows: workgroup [array; 512]f32;
+		let key_row: workgroup [array; 256]f32;
+		let value_row: workgroup [array; 256]f32;
+		let kv_head = wg.id.x;
+		let first_head = kv_head * HEADS_PER_KV;
+		let query_base = (row_head + first_head) * HEAD_DIM;
+		let pos = cs.pc.start_pos + row;
+		let visible = pos + 1;
 		let window = cs.pc.swa_window > 0 ? std::min(visible, cs.pc.swa_window) : visible;
 		let per_split = (window + cs.pc.splits - 1) / cs.pc.splits;
 		let first = visible - window + wg.id.y * per_split;
 		let end = std::min(first + per_split, visible);
-		// Formats other than binary16 pair waves at every split count: each lane
-		// then decodes one whole KvChunk of K and of V per key.
-		let paired = cs.pc.splits <= PAIRED_WAVE_MAX_SPLITS;
-		const if attn_core::KvSpec.Key != .F16 || attn_core::KvSpec.Value != .F16 {
-			paired = true;
-		}
-		const if subgroups::SubgroupSpec.Mode == .Native {
-			workgroup if paired {
-				let partial = split_partition(
-					2, 32, &cs.query, &cs.keys, &cs.values, &cs.gate, &scratch,
-					lane, (row_head + first_head) * 128, wg.id.x, cs.pc.n_head_kv, cs.pc.kv_ring_mask,
-					cs.pc.kv_type_k, cs.pc.kv_type_v, first, end,
-				);
-				let other_peak = std::simdgroup_shuffle_xor(partial.peak, 32);
-				let other_mass = std::simdgroup_shuffle_xor(partial.mass, 32);
-				let peak = std::max(partial.peak, other_peak);
-				let scale_self = end > first ? std::exp(partial.peak - peak) : f32x4 { 0.0, 0.0, 0.0, 0.0 };
-				let scale_other = end > first ? std::exp(other_peak - peak) : f32x4 { 0.0, 0.0, 0.0, 0.0 };
-				let lo = std::fma(std::simdgroup_shuffle_xor(partial.lo, 32), scale_other, partial.lo * scale_self);
-				let hi = std::fma(std::simdgroup_shuffle_xor(partial.hi, 32), scale_other, partial.hi * scale_self);
-				let lo_next = std::fma(std::simdgroup_shuffle_xor(partial.lo_next, 32), scale_other, partial.lo_next * scale_self);
-				let hi_next = std::fma(std::simdgroup_shuffle_xor(partial.hi_next, 32), scale_other, partial.hi_next * scale_self);
-				let mass = std::fma(other_mass, scale_other, partial.mass * scale_self);
-				// Paired lanes own the consecutive pairs `2 * lane` and `2 * lane + 1`.
-				thread if lane < 32 {
-					const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-						let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
-						cs.partials[base + 2 * lane] = f32x2 { lo[head], hi[head] };
-						cs.partials[base + 2 * lane + 1] = f32x2 { lo_next[head], hi_next[head] };
-						thread if lane == 0 {
-							cs.partials[base + PAIRS_PER_HEAD] = f32x2 { peak[head], mass[head] };
-						}
-					}
+		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, HEAD_DIM);
+		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, HEAD_DIM);
+		let fused = cs.pc.fused != 0;
+
+		workgroup if fused {
+			// The split whose range ends at the newest key owns it.
+			let owner = first < end && end == visible;
+			let kv_base = kv_head * HEAD_DIM;
+			let x0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let x1 = x0;
+			const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+				x0[head] = cs.query[query_base + head * HEAD_DIM + lane];
+				x1[head] = cs.query[query_base + head * HEAD_DIM + lane + 64];
+			}
+			let k0: f32 = 0.0;
+			let k1: f32 = 0.0;
+			thread if owner {
+				k0 = cs.raw_key[kv_base + lane];
+				k1 = cs.raw_key[kv_base + lane + 64];
+			}
+			let width = HEAD_DIM as f32;
+			let query_rms = std::inverse_sqrt(reduce64_vec4(std::fma(x0, x0, x1 * x1), lane, &scratch) / width + cs.pc.eps);
+			let q_lo = cs.query_norm[lane];
+			let q_hi = cs.query_norm[lane + 64];
+			const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+				query_rows[head * HEAD_DIM + lane] = x0[head] * query_rms[head] * q_lo;
+				query_rows[head * HEAD_DIM + lane + 64] = x1[head] * query_rms[head] * q_hi;
+			}
+			workgroup if owner {
+				let key_rms = std::inverse_sqrt(reduce64_vec4(f32x4 { std::fma(k0, k0, k1 * k1), 0.0, 0.0, 0.0 }, lane, &scratch).x / width + cs.pc.eps);
+				key_row[lane] = k0 * key_rms * cs.key_norm[lane];
+				key_row[lane + 64] = k1 * key_rms * cs.key_norm[lane + 64];
+				value_row[lane] = cs.raw_value[kv_base + lane];
+				value_row[lane + 64] = cs.raw_value[kv_base + lane + 64];
+			}
+			subgroups::wg_barrier();
+
+			let half_rot = cs.pc.n_rot >> 1;
+			for let j: u32 = lane; j < half_rot; j += 64 {
+				let theta = rope::angle(pos, j, cs.pc.n_rot, cs.pc.freq_base);
+				if cs.pc.has_factors != 0 {
+					theta = theta / cs.rope_factors[j];
 				}
-				return;
+				const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+					let at = head * HEAD_DIM + j;
+					let rotated = rope::rotate_pair(query_rows[at], query_rows[at + half_rot], theta);
+					query_rows[at] = rotated.x;
+					query_rows[at + half_rot] = rotated.y;
+				}
+				thread if owner {
+					let rotated = rope::rotate_pair(key_row[j], key_row[j + half_rot], theta);
+					key_row[j] = rotated.x;
+					key_row[j + half_rot] = rotated.y;
+				}
+			}
+			subgroups::wg_barrier();
+
+			workgroup if owner {
+				let cache_row = attn_core::kv_row(pos, cs.pc.kv_ring_mask);
+				attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.keys, &key_row, attn_core::kv_head_word(k_layout, cache_row), HEAD_DIM, lane, cs.pc.kv_type_k, true);
+				attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.values, &value_row, attn_core::kv_head_word(v_layout, cache_row), HEAD_DIM, lane, cs.pc.kv_type_v, true);
+				storage_barrier();
 			}
 		}
-		let partial = split_partition(
-			1, 64, &cs.query, &cs.keys, &cs.values, &cs.gate, &scratch,
-			lane, (row_head + first_head) * 128, wg.id.x, cs.pc.n_head_kv, cs.pc.kv_ring_mask,
-			cs.pc.kv_type_k, cs.pc.kv_type_v, first, end,
-		);
+
+		// Wave64 subgroups pair their halves on two keys: each lane decodes one
+		// whole KvChunk of K and of V per key and the score reduction spans 32
+		// lanes. For binary16 that is 74 instead of 165 instructions per key
+		// (RADV/ACO, Polaris10) compared with one key per subgroup.
+		const if subgroups::SubgroupSpec.Mode == .Native {
+			// Base-2 scores: fold log2(e) into the query.
+			let query_scale = SCALE * attn_core::LOG2E;
+			let elem = (lane & 31) * 4;
+			let query = attn_core::GroupedQuery {};
+			const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+				let at = head * HEAD_DIM + elem;
+				let q = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+				if fused {
+					q = f32x4 { query_rows[at], query_rows[at + 1], query_rows[at + 2], query_rows[at + 3] };
+				} else {
+					let base = query_base + at;
+					q = f32x4 { cs.query[base], cs.query[base + 1], cs.query[base + 2], cs.query[base + 3] };
+				}
+				q *= query_scale;
+				query.lo[head] = q.x;
+				query.hi[head] = q.y;
+				query.lo_next[head] = q.z;
+				query.hi_next[head] = q.w;
+			}
+			// Two keys per subgroup half and step where the K and V decode
+			// still fits 64 VGPRs (4 waves per SIMD on Wave64 GCN, measured
+			// with RADV/ACO for Polaris10); one for the formats whose decode
+			// needs more registers.
+			let partial: attn_core::GroupedPartial;
+			const if (attn_core::KvSpec.Key == .F16 || attn_core::KvSpec.Key == .BF16 || attn_core::KvSpec.Key == .Q8_0 || attn_core::KvSpec.Key == .Q4_0 || attn_core::KvSpec.Key == .Q4_1) &&
+				(attn_core::KvSpec.Value == .F16 || attn_core::KvSpec.Value == .BF16 || attn_core::KvSpec.Value == .Q8_0 || attn_core::KvSpec.Value == .Q4_0 || attn_core::KvSpec.Value == .Q4_1) {
+				partial = attn_core::paired_partition(
+					2, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
+					&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
+				);
+			} else {
+				partial = attn_core::paired_partition(
+					1, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
+					&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
+				);
+			}
+			// Merge the two halves. An empty half keeps the finite NEG_INF
+			// peak and no mass, so it gets weight 0.
+			let other_peak = std::simdgroup_shuffle_xor(partial.peak, 32);
+			let peak = std::max(partial.peak, other_peak);
+			let scale_self = std::exp2(partial.peak - peak);
+			let scale_other = std::exp2(other_peak - peak);
+			let lo = std::fma(std::simdgroup_shuffle_xor(partial.lo, 32), scale_other, partial.lo * scale_self);
+			let hi = std::fma(std::simdgroup_shuffle_xor(partial.hi, 32), scale_other, partial.hi * scale_self);
+			let lo_next = std::fma(std::simdgroup_shuffle_xor(partial.lo_next, 32), scale_other, partial.lo_next * scale_self);
+			let hi_next = std::fma(std::simdgroup_shuffle_xor(partial.hi_next, 32), scale_other, partial.hi_next * scale_self);
+			let mass = std::fma(std::simdgroup_shuffle_xor(partial.mass, 32), scale_other, partial.mass * scale_self);
+			// The merge stage takes natural-log peaks.
+			let natural_peak = peak * LN2;
+			// Paired lanes own the consecutive pairs `2 * lane` and `2 * lane + 1`.
+			thread if lane < 32 {
+				const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+					let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+					cs.partials[base + 2 * lane] = f32x2 { lo[head], hi[head] };
+					cs.partials[base + 2 * lane + 1] = f32x2 { lo_next[head], hi_next[head] };
+					thread if lane == 0 {
+						cs.partials[base + PAIRS_PER_HEAD] = f32x2 { natural_peak[head], mass[head] };
+					}
+				}
+			}
+			return;
+		}
+		let queries: [array; 2]attn_core::GroupedQuery;
+		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
+			let at = head * HEAD_DIM + 2 * lane;
+			if fused {
+				queries[0].lo[head] = query_rows[at];
+				queries[0].hi[head] = query_rows[at + 1];
+			} else {
+				queries[0].lo[head] = cs.query[query_base + at];
+				queries[0].hi[head] = cs.query[query_base + at + 1];
+			}
+		}
+		let partial = attn_core::grouped_partition_with(
+			1, 1, 64, attn_core::KvSpec.Key, attn_core::KvSpec.Value, queries,
+			&cs.keys, &cs.values, &cs.gate, &scratch,
+			lane, cs.pc.kv_ring_mask, false, 0, first, end, SCALE, k_layout, v_layout,
+		)[0];
 		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
 			let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
 			cs.partials[base + lane] = f32x2 { partial.lo[head], partial.hi[head] };

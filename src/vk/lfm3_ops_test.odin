@@ -1068,7 +1068,7 @@ lfm3_run_attention_split :: proc(
 		split_name = typed ? "attn_gqa_split_typed.spv" : "attn_gqa_split.spv"
 	}
 	push_size := u32(size_of(Lfm3_Attn_Params))
-	gpu, ok := lfm3_gpu_begin(t, split_name, 6, push_size)
+	gpu, ok := lfm3_gpu_begin(t, split_name, 11, push_size)
 	if !ok {
 		return
 	}
@@ -1132,11 +1132,15 @@ lfm3_run_attention_split :: proc(
 		kv_type_v    = u32(value_type),
 		splits       = u32(splits),
 	}
-	buffers := []^Buffer{&buffer_q, &buffer_out, &buffer_k_cache, &buffer_v_cache, &buffer_gate, &buffer_partials}
-	if !lfm3_dispatch(t, &gpu, buffers, &params, push_size, LFM3_N_HEAD_KV, u32(splits), u32(rows)) {
+	split_buffers := []^Buffer{
+		&buffer_q, &buffer_out, &buffer_k_cache, &buffer_v_cache, &buffer_gate, &buffer_partials,
+		&buffer_q, &buffer_q, &buffer_q, &buffer_q, &buffer_q,
+	}
+	merge_buffers := []^Buffer{&buffer_q, &buffer_out, &buffer_k_cache, &buffer_v_cache, &buffer_gate, &buffer_partials}
+	if !lfm3_dispatch(t, &gpu, split_buffers, &params, push_size, LFM3_N_HEAD_KV, u32(splits), u32(rows)) {
 		return
 	}
-	if !lfm3_dispatch_pipeline(t, &gpu.ctx, &merge.pipeline, merge.set, buffers, &params, push_size, LFM3_N_HEAD, 4, u32(rows)) {
+	if !lfm3_dispatch_pipeline(t, &gpu.ctx, &merge.pipeline, merge.set, merge_buffers, &params, push_size, LFM3_N_HEAD, 8, u32(rows)) {
 		return
 	}
 
@@ -1153,8 +1157,7 @@ lfm3_run_attention_split :: proc(
 }
 
 // Split decode reads the binary16 and every typed KV cache, for one decode row
-// and for a verify window, in both partition layouts (paired waves up to 64
-// splits, one wave per key above), mixed K and V types and a wrapped ring.
+// and for a verify window, with mixed K and V types and a wrapped ring.
 @(test)
 lfm3_split_attention_types_match_cpu :: proc(t: ^testing.T) {
 	lfm3_run_attention_split(t, 1, 2047, 0, 32, .F16, .F16, 0x3401)

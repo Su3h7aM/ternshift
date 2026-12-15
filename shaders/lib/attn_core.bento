@@ -447,11 +447,11 @@ fn kv_header(const fmt: KvFormat, low: f32, high: f32) -> f32x2 {
 fn store_kv_block(
 	const fmt: KvFormat, const shuffle: b32,
 	cache: &storage [array; _]u32, row: &workgroup [array; 256]f32,
-	first: u32, word: u32, j: u32, active: b32,
+	first: u32, word: u32, j: u32, active: b32, writer: b32,
 ) {
 	let a: f32 = 0.0;
 	let b: f32 = 0.0;
-	thread if active {
+	thread if active && writer {
 		a = row[first + j];
 		b = row[first + j + 16];
 	}
@@ -466,12 +466,14 @@ fn store_kv_block(
 		thread if j == 0 { header = kv_header(fmt, low, high); }
 		header = std::simdgroup_shuffle_xor(header, j);
 	} else {
-		row[first + j] = low;
-		row[first + j + 16] = high;
+		thread if writer {
+			row[first + j] = low;
+			row[first + j + 16] = high;
+		}
 		subgroups::wg_barrier();
 		const for let bit: u32 = 0; bit < 4; bit += 1 {
 			let step: u32 = 8 >> bit;
-			thread if j < step {
+			thread if writer && j < step {
 				low = std::min(low, row[first + j + step]);
 				high = std::max(high, row[first + j + 16 + step]);
 				row[first + j] = low;
@@ -479,7 +481,7 @@ fn store_kv_block(
 			}
 			subgroups::wg_barrier();
 		}
-		thread if j == 0 {
+		thread if writer && j == 0 {
 			header = kv_header(fmt, low, high);
 			row[first] = header.x;
 			row[first + 16] = header.y;
@@ -488,7 +490,7 @@ fn store_kv_block(
 		header = f32x2 { row[first], row[first + 16] };
 		subgroups::wg_barrier();
 	}
-	thread if active && j == 0 { cache[word] = std::pack_half2x16(header); }
+	thread if active && writer && j == 0 { cache[word] = std::pack_half2x16(header); }
 	let lo = kv_code(fmt, a, header.x, header.y);
 	let hi = kv_code(fmt, b, header.x, header.y);
 	let shift = (j & 3) * 8;
@@ -512,8 +514,10 @@ fn store_kv_block(
 			second = second | std::simdgroup_shuffle_xor(second, 8);
 		}
 	} else {
-		row[first + j] = std::uint_bits_to_float(packed);
-		row[first + j + 16] = std::uint_bits_to_float(second);
+		thread if writer {
+			row[first + j] = std::uint_bits_to_float(packed);
+			row[first + j + 16] = std::uint_bits_to_float(second);
+		}
 		subgroups::wg_barrier();
 		thread if (j & 3) == 0 {
 			const for let off: u32 = 1; off < 4; off += 1 {
@@ -531,7 +535,7 @@ fn store_kv_block(
 			}
 		}
 	}
-	thread if active && (j & 3) == 0 {
+	thread if active && writer && (j & 3) == 0 {
 		const if fmt == .Q5_0 || fmt == .Q5_1 {
 			cache[word + 2 + (j >> 2)] = packed;
 			if j == 0 { cache[word + 1] = second; }
@@ -546,14 +550,14 @@ fn store_kv_fixed(
 	const fmt: KvFormat,
 	cache: &storage [array; _]u32,
 	row: &workgroup [array; 256]f32,
-	base: u32, width: u32, lane: u32,
+	base: u32, width: u32, lane: u32, writer: b32,
 ) with (simd: std::SimdGroup) {
 	const if fmt == .F32 {
-		for let i = lane; i < width; i += 64 {
+		for let i = lane; writer && i < width; i += 64 {
 			cache[base + i] = std::float_bits_to_uint(row[i]);
 		}
 	} else const if fmt == .F16 || fmt == .BF16 {
-		for let i = lane; i < (width >> 1); i += 64 {
+		for let i = lane; writer && i < (width >> 1); i += 64 {
 			let pair = f32x2 { row[2 * i], row[2 * i + 1] };
 			const if fmt == .F16 {
 				cache[base + i] = std::pack_half2x16(pair);
@@ -567,15 +571,15 @@ fn store_kv_fixed(
 			let word = base + block * block_words(fmt);
 			let active = block < (width >> 5);
 			const if subgroups::SubgroupSpec.Mode == .Native {
-				store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active);
+				store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active, writer);
 			} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
 				workgroup if simd.size >= 16 {
-					store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active);
+					store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active, writer);
 				} else {
-					store_kv_block(fmt, false, cache, row, block * 32, word, lane & 15, active);
+					store_kv_block(fmt, false, cache, row, block * 32, word, lane & 15, active, writer);
 				}
 			} else {
-				store_kv_block(fmt, false, cache, row, block * 32, word, lane & 15, active);
+				store_kv_block(fmt, false, cache, row, block * 32, word, lane & 15, active, writer);
 			}
 		}
 	}
@@ -583,35 +587,38 @@ fn store_kv_fixed(
 
 // store_kv_format stores the `width` values of `row` as the head at word
 // `base` in format `fmt` (`runtime_type` for `Runtime`). Every lane of the
-// 64-lane group calls it. The shared-memory path consumes row as scratch.
+// workgroup calls it with `lane` its index in a 64-lane group; only the
+// group whose lanes pass `writer` touches `row` or the cache, so a workgroup
+// wider than 64 lanes stores the head once. The shared-memory path consumes
+// row as scratch.
 export fn store_kv_format(
 	const fmt: KvFormat,
 	cache: &storage [array; _]u32,
 	row: &workgroup [array; 256]f32,
-	base: u32, width: u32, lane: u32, runtime_type: u32,
+	base: u32, width: u32, lane: u32, runtime_type: u32, writer: b32,
 ) with (simd: std::SimdGroup) {
 	const if fmt == .Runtime {
 		workgroup if runtime_type == KV_F32 {
-			store_kv_fixed(.F32, cache, row, base, width, lane);
+			store_kv_fixed(.F32, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_F16 {
-			store_kv_fixed(.F16, cache, row, base, width, lane);
+			store_kv_fixed(.F16, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_BF16 {
-			store_kv_fixed(.BF16, cache, row, base, width, lane);
+			store_kv_fixed(.BF16, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_Q8_0 {
-			store_kv_fixed(.Q8_0, cache, row, base, width, lane);
+			store_kv_fixed(.Q8_0, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_Q4_0 {
-			store_kv_fixed(.Q4_0, cache, row, base, width, lane);
+			store_kv_fixed(.Q4_0, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_Q4_1 {
-			store_kv_fixed(.Q4_1, cache, row, base, width, lane);
+			store_kv_fixed(.Q4_1, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_Q5_0 {
-			store_kv_fixed(.Q5_0, cache, row, base, width, lane);
+			store_kv_fixed(.Q5_0, cache, row, base, width, lane, writer);
 		} else if runtime_type == KV_Q5_1 {
-			store_kv_fixed(.Q5_1, cache, row, base, width, lane);
+			store_kv_fixed(.Q5_1, cache, row, base, width, lane, writer);
 		} else {
-			store_kv_fixed(.IQ4_NL, cache, row, base, width, lane);
+			store_kv_fixed(.IQ4_NL, cache, row, base, width, lane, writer);
 		}
 	} else {
-		store_kv_fixed(fmt, cache, row, base, width, lane);
+		store_kv_fixed(fmt, cache, row, base, width, lane, writer);
 	}
 }
 
@@ -666,7 +673,9 @@ export struct GroupedPartial {
 	hi_next: f32x4,
 }
 
-struct GroupedQuery {
+// GroupedQuery holds a lane's query values for the 4 heads of a group, one
+// head per component: see grouped_partition_with for which values a lane owns.
+export struct GroupedQuery {
 	lo: f32x4,
 	hi: f32x4,
 	lo_next: f32x4,
@@ -710,24 +719,8 @@ export fn grouped_partition(
 	k_layout: KvLayout, v_layout: KvLayout,
 ) -> [array; 2]GroupedPartial with (simd: std::SimdGroup) requires groups <= 2 {
 	let queries: [array; 2]GroupedQuery;
-	let partials: [array; 2]GroupedPartial;
-	let neg_inf = std::uint_bits_to_float(0xff800000);
-	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	let column = lane;
-	let key_offset: u32 = 0;
-	let keys_per_wave: u32 = 1;
-	const if lanes_per_key == 32 {
-		column = lane & 31;
-		key_offset = lane >> 5;
-		keys_per_wave = 2;
-	}
-	// First value of the lane's first pair and distance to its second pair.
-	let pair_elem = column * 2;
-	let next_elem = 2 * lanes_per_key;
-	const if pairs_per_lane == 2 && lanes_per_key == 32 {
-		pair_elem = column * 4;
-		next_elem = 2;
-	}
+	let pair_elem = grouped_query_elem(pairs_per_lane, lanes_per_key, lane);
+	let next_elem = grouped_query_next(pairs_per_lane, lanes_per_key);
 	const for let group: u32 = 0; group < groups; group += 1 {
 		const for let head: u32 = 0; head < 4; head += 1 {
 			let elem = query_base + (group * 4 + head) * query_stride + pair_elem;
@@ -738,6 +731,67 @@ export fn grouped_partition(
 				queries[group].hi_next[head] = query[elem + next_elem + 1];
 			}
 		}
+	}
+	return grouped_partition_with(
+		groups, pairs_per_lane, lanes_per_key, key_fmt, value_fmt, queries,
+		keys, values, token_list, scratch, lane, kv_ring_mask, sparse, list_base,
+		first, end, scale, k_layout, v_layout,
+	);
+}
+
+// grouped_query_elem is the first value of the lane's first query pair: with
+// 32 lanes per key and two pairs per lane, `4 * column`, else `2 * column`.
+export fn grouped_query_elem(const pairs_per_lane: u32, const lanes_per_key: u32, lane: u32) -> u32 {
+	const if lanes_per_key == 32 {
+		const if pairs_per_lane == 2 {
+			return (lane & 31) * 4;
+		} else {
+			return (lane & 31) * 2;
+		}
+	} else {
+		return lane * 2;
+	}
+}
+
+// grouped_query_next is the distance from a lane's first query pair to its second.
+export fn grouped_query_next(const pairs_per_lane: u32, const lanes_per_key: u32) -> u32 {
+	const if pairs_per_lane == 2 && lanes_per_key == 32 {
+		return 2;
+	} else {
+		return 2 * lanes_per_key;
+	}
+}
+
+// grouped_partition_with is grouped_partition with the lanes' query values
+// already loaded (from a normalized row in shared memory, for example).
+export fn grouped_partition_with(
+	const groups: u32,
+	const pairs_per_lane: u32,
+	const lanes_per_key: u32,
+	const key_fmt: KvFormat,
+	const value_fmt: KvFormat,
+	queries: [array; 2]GroupedQuery,
+	keys: &storage [array; _]u32,
+	values: &storage [array; _]u32,
+	token_list: &storage [array; _]u32,
+	scratch: &workgroup [array; 64]f32x4,
+	lane: u32, kv_ring_mask: u32,
+	sparse: b32, list_base: u32,
+	first: u32, end: u32, scale: f32,
+	k_layout: KvLayout, v_layout: KvLayout,
+) -> [array; 2]GroupedPartial with (simd: std::SimdGroup) requires groups <= 2 {
+	let partials: [array; 2]GroupedPartial;
+	let neg_inf = std::uint_bits_to_float(0xff800000);
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let key_offset: u32 = 0;
+	let keys_per_wave: u32 = 1;
+	const if lanes_per_key == 32 {
+		key_offset = lane >> 5;
+		keys_per_wave = 2;
+	}
+	let pair_elem = grouped_query_elem(pairs_per_lane, lanes_per_key, lane);
+	let next_elem = grouped_query_next(pairs_per_lane, lanes_per_key);
+	const for let group: u32 = 0; group < groups; group += 1 {
 		partials[group] = GroupedPartial { f32x4 { neg_inf, neg_inf, neg_inf, neg_inf }, zero, zero, zero, zero, zero };
 	}
 	workgroup for let item: u32 = first; item < end; item += keys_per_wave {
@@ -793,4 +847,72 @@ export fn grouped_partition(
 		}
 	}
 	return partials;
+}
+
+// paired_partition runs one Flash-Decoding partition of a 128-wide KV head
+// for a 64-lane subgroup. Lanes 0..31 take the even keys of each step and
+// lanes 32..63 the odd ones; lane `column = lane & 31` owns the 4 consecutive
+// values `4 * column..4 * column + 3`, one KvChunk of K and of V per key,
+// and query.lo/hi/lo_next/hi_next hold its 4 query values for each of the 4
+// heads. Each step loads `2 * unroll` keys before using any of them and
+// rescales the running output once per step instead of once per key
+// (the block update of FlashAttention-2, Dao, arXiv:2307.08691); keys past
+// `end` get no weight instead of being selected out of the state. The query
+// must be pre-multiplied by `scale * LOG2E`: scores and the returned peak are
+// in base 2. Each half of the subgroup returns its own partial state.
+export fn paired_partition(
+	const unroll: u32,
+	const key_fmt: KvFormat,
+	const value_fmt: KvFormat,
+	query: GroupedQuery,
+	keys: &storage [array; _]u32,
+	values: &storage [array; _]u32,
+	lane: u32, kv_ring_mask: u32, first: u32, end: u32,
+	k_layout: KvLayout, v_layout: KvLayout,
+) -> GroupedPartial with (simd: std::SimdGroup) requires unroll >= 1 && unroll <= 4 {
+	let neg_inf = std::uint_bits_to_float(0xff800000);
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let elem = (lane & 31) * 4;
+	let half = lane >> 5;
+	let state = GroupedPartial { f32x4 { NEG_INF, NEG_INF, NEG_INF, NEG_INF }, zero, zero, zero, zero, zero };
+	workgroup for let item: u32 = first; item < end; item += 2 * unroll {
+		let key: [array; 4]f32x4;
+		let value: [array; 4]f32x4;
+		// 0 for a key in the partition, -inf (no weight) past its end.
+		let penalty: [array; 4]f32;
+		const for let u: u32 = 0; u < unroll; u += 1 {
+			let index = item + 2 * u + half;
+			penalty[u] = index < end ? 0.0 : neg_inf;
+			let row = kv_row(std::min(index, end - 1), kv_ring_mask);
+			key[u] = load_kv4(key_fmt, keys, kv_head_word(k_layout, row), elem, k_layout.kind);
+			value[u] = load_kv4(value_fmt, values, kv_head_word(v_layout, row), elem, v_layout.kind);
+		}
+		let score: [array; 4]f32x4;
+		let peak = state.peak;
+		const for let u: u32 = 0; u < unroll; u += 1 {
+			let k = key[u];
+			let dot = std::fma(query.lo, k.xxxx, std::fma(query.hi, k.yyyy, std::fma(query.lo_next, k.zzzz, query.hi_next * k.wwww)));
+			let reduced = std::simdgroup_add(dot, .Reduce, 32);
+			let p = penalty[u];
+			score[u] = reduced + f32x4 { p, p, p, p };
+			peak = std::max(peak, score[u]);
+		}
+		let correction = std::exp2(state.peak - peak);
+		let mass = state.mass * correction;
+		let lo = state.lo * correction;
+		let hi = state.hi * correction;
+		let lo_next = state.lo_next * correction;
+		let hi_next = state.hi_next * correction;
+		const for let u: u32 = 0; u < unroll; u += 1 {
+			let weight = std::exp2(score[u] - peak);
+			let v = value[u];
+			mass += weight;
+			lo = std::fma(weight, v.xxxx, lo);
+			hi = std::fma(weight, v.yyyy, hi);
+			lo_next = std::fma(weight, v.zzzz, lo_next);
+			hi_next = std::fma(weight, v.wwww, hi_next);
+		}
+		state = GroupedPartial { peak, mass, lo, hi, lo_next, hi_next };
+	}
+	return state;
 }

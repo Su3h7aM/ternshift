@@ -682,6 +682,22 @@ LFM3_VK_ATTN_SWA_MIN_KEYS :: 128
 LFM3_VK_ATTN_SWA_TARGET_KEYS :: 16
 @(private)
 LFM3_VK_ATTN_SPLIT_MAX :: 256
+// LFM3_VK_ATTN_SPLIT_GROUPS caps the partition workgroups of one split
+// attention dispatch across its KV heads. Past it, longer splits keep every
+// partition resident at once on a 36-CU GCN GPU at 4 waves per SIMD and cut
+// the partials the merge reads, instead of queueing a second partial wave.
+@(private)
+LFM3_VK_ATTN_SPLIT_GROUPS :: 512
+// The split partition binds query, output, K/V caches, gate, partials, then
+// the raw K/V rows, Q/K norms and RoPE factors; the merge binds the first six.
+@(private)
+LFM3_VK_ATTN_SPLIT_BINDINGS :: 11
+@(private)
+LFM3_VK_ATTN_MERGE_BINDINGS :: 6
+// LFM3_VK_ATTN_MERGE_GROUPS is the merge's workgroups per head: 64 value
+// pairs at 8 columns per workgroup (attn_gqa MERGE_COLUMNS).
+@(private)
+LFM3_VK_ATTN_MERGE_GROUPS :: 8
 
 // Lfm3_Vk_In_Proj_Conv_Params is the push-constant block of
 // shaders/lfm3_fused_in_proj_conv_q4_k.comp.
@@ -1787,11 +1803,11 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 			ex,
 			"attn_gqa_split.spv",
 			lfm3_vk_attn_split_shader(ex.cache_type_k, ex.cache_type_v),
-			6,
+			LFM3_VK_ATTN_SPLIT_BINDINGS,
 			size_of(Lfm3_Vk_Attn_Params),
 			&ex.pipes.attn_split,
 		) or_return
-		lfm3_vk_load_pipeline(ex, "attn_gqa_merge.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_merge) or_return
+		lfm3_vk_load_pipeline(ex, "attn_gqa_merge.spv", LFM3_VK_ATTN_MERGE_BINDINGS, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_merge) or_return
 		splits := lfm3_vk_attn_split_count(ex, ex.max_seq)
 		acts.attn_partials = lfm3_vk_alloc_act(ex, &cursor, splits * cfg.head_count, cfg.key_length + 2)
 	}
@@ -1959,12 +1975,15 @@ lfm3_vk_write_kv_sets :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer) -> L
 	}
 	write(ex, layer.ds_attn, attn[:]) or_return
 	if layer.ds_attn_split != 0 {
-		split := [?]Gpu_Slice{
+		// The partition binds the raw K/V rows, norms and RoPE factors after the
+		// merge's six buffers for the fused QK norm, RoPE and KV store.
+		split := [LFM3_VK_ATTN_SPLIT_BINDINGS]Gpu_Slice{
 			s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache),
 			s(ex, layer.v_cache), s(ex, acts.attn_gate), s(ex, acts.attn_partials),
+			s(ex, acts.k), s(ex, acts.v), s(ex, layer.attn_q_norm), s(ex, layer.attn_k_norm), s(ex, ex.rope_freqs),
 		}
 		write(ex, layer.ds_attn_split, split[:]) or_return
-		write(ex, layer.ds_attn_merge, split[:]) or_return
+		write(ex, layer.ds_attn_merge, split[:LFM3_VK_ATTN_MERGE_BINDINGS]) or_return
 	}
 	if layer.ds_attn_prefill != 0 {
 		prefill := [?]Gpu_Slice{
@@ -3036,10 +3055,14 @@ lfm3_vk_attn_split_shader :: proc(key_type, value_type: quant.KV_Cache_Type) -> 
 	return "attn_gqa_split_typed.spv"
 }
 
+// lfm3_vk_attn_split_count is the split count of a full-attention layer with
+// `n_head_kv` KV heads over `visible` keys. The default of one KV head gives
+// the most splits any layer takes, which sizes the partials scratch.
 @(private)
-lfm3_vk_attn_split_count :: proc(ex: ^LFM3_Vk_Executor, visible: int) -> int {
+lfm3_vk_attn_split_count :: proc(ex: ^LFM3_Vk_Executor, visible: int, n_head_kv := 1) -> int {
 	requested := (visible + LFM3_VK_ATTN_SPLIT_TARGET_KEYS - 1) / LFM3_VK_ATTN_SPLIT_TARGET_KEYS
-	return min(requested, LFM3_VK_ATTN_SPLIT_MAX, int(ex.ctx.caps.max_compute_workgroup_count[1]))
+	resident := max(LFM3_VK_ATTN_SPLIT_GROUPS / max(n_head_kv, 1), 1)
+	return min(requested, resident, LFM3_VK_ATTN_SPLIT_MAX, int(ex.ctx.caps.max_compute_workgroup_count[1]))
 }
 
 @(private)
@@ -3049,11 +3072,14 @@ lfm3_vk_dispatch_attn_split :: proc(
 	layer: ^LFM3_Vk_Layer,
 	pos: int,
 	tokens := 1,
+	fused := false,
 ) {
+	assert(!fused || tokens == 1, "the fused split partition stores one token's K and V")
+	cfg := &ex.cfg
 	scratch_splits := ex.acts.attn_partials.rows / (ex.cfg.head_count * tokens)
 	visible := pos + tokens
 	window := 0
-	requested := lfm3_vk_attn_split_count(ex, visible)
+	requested := lfm3_vk_attn_split_count(ex, visible, layer.n_head_kv)
 	if layer.kind == .SWA_Attn {
 		window = ex.cfg.sliding_window
 		if window > 0 {
@@ -3073,6 +3099,11 @@ lfm3_vk_dispatch_attn_split :: proc(
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
 		kv_type_k    = u32(ex.cache_type_k),
 		kv_type_v    = u32(ex.cache_type_v),
+		n_rot        = u32(cfg.rope_dim),
+		fused        = fused ? 1 : 0,
+		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
+		freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
+		eps          = cfg.rms_epsilon,
 		splits       = splits,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
@@ -3093,7 +3124,7 @@ lfm3_vk_dispatch_attn_split :: proc(
 	lfm3_vk_bind_set(command, layer.ds_attn_merge)
 	vk.cmd_push_constants(command, &ex.pipes.attn_merge, &params, size_of(params))
 	partial_bytes := u64(splits) * u64(tokens * ex.cfg.head_count) * (128 + 2) * size_of(f32)
-	vk.cmd_dispatch(command, u32(ex.cfg.head_count), 4, u32(tokens), read_bytes = partial_bytes)
+	vk.cmd_dispatch(command, u32(ex.cfg.head_count), LFM3_VK_ATTN_MERGE_GROUPS, u32(tokens), read_bytes = partial_bytes)
 }
 
 // lfm3_vk_attn_fused_ok reports whether a forward of `tokens` rows can run QK
@@ -3344,10 +3375,11 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			vk.cmd_barrier_compute(command)
 
 			// Single-token decode folds QK norm, RoPE and the KV store into the
-			// attention dispatch: one dispatch and one barrier fewer per layer.
+			// attention dispatch, split or not and in every KV cache format: one
+			// dispatch and one barrier fewer per layer.
 			split_min := LFM3_VK_ATTN_SWA_MIN_KEYS if layer.kind == .SWA_Attn else LFM3_VK_ATTN_SPLIT_MIN_KEYS
 			split_attn := tokens == 1 && pos + 1 >= split_min && lfm3_vk_attn_split_layer(ex, layer)
-			fused_attn := !split_attn && !ex.unfused_qk_attn && !lfm3_vk_kv_typed(ex) && lfm3_vk_attn_fused_ok(cfg, tokens)
+			fused_attn := !ex.unfused_qk_attn && lfm3_vk_attn_fused_ok(cfg, tokens)
 			if !fused_attn {
 				lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
 				lfm3_vk_dispatch_qk_norm(ex, command, layer, tokens, pos)
@@ -3361,7 +3393,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			if tokens > 1 && lfm3_vk_attn_prefill_ok(ex, cfg) {
 				lfm3_vk_dispatch_attn_prefill(ex, command, layer, tokens, pos)
 			} else if split_attn {
-				lfm3_vk_dispatch_attn_split(ex, command, layer, pos)
+				lfm3_vk_dispatch_attn_split(ex, command, layer, pos, fused = fused_attn)
 			} else {
 				lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos, fused_attn)
 			}

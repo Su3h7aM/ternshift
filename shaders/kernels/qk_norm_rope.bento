@@ -98,7 +98,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		subgroups::wg_barrier();
 		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
 		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, head_dim);
-		attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &row, attn_core::kv_head_word(k_layout, cache_row), head_dim, lane, cs.pc.kv_type_k);
-		attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), head_dim, lane, cs.pc.kv_type_v);
+		attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &row, attn_core::kv_head_word(k_layout, cache_row), head_dim, lane, cs.pc.kv_type_k, true);
+		attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), head_dim, lane, cs.pc.kv_type_v, true);
 	}
 }
