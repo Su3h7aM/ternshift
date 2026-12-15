@@ -386,10 +386,11 @@ LFM3_Vk_Layer :: struct {
 	// which lets the decode path run in_proj and the conv as one dispatch.
 	has_fused_in_proj_conv: bool,
 
-	n_head_kv:  int,
-	k_cache:    Gpu_Tensor,
-	v_cache:    Gpu_Tensor,
-	conv_state: Gpu_Tensor,
+	n_head_kv:    int,
+	k_cache:      Gpu_Tensor,
+	v_cache:      Gpu_Tensor,
+	conv_state:   Gpu_Tensor,
+	kv_ring_mask: u32,
 
 	// Decode and prefill descriptor sets use the `_g` and `_m` suffixes.
 	// ds_norm is only built for layer 0: every later layer takes its attention
@@ -500,14 +501,15 @@ LFM3_Vk_Executor :: struct {
 	max_batch:         int,
 	binding_alignment: u64,
 
-	weight_buffer: vk.Buffer,
-	weight_bytes:  u64,
-	act_buffer:    vk.Buffer,
-	act_bytes:     u64,
-	state_buffer:  vk.Buffer,
-	state_bytes:   u64,
-	logits_buffer:  vk.Buffer,
-	logits_staging: vk.Buffer,
+	weight_buffer:    vk.Buffer,
+	weight_bytes:     u64,
+	act_buffer:       vk.Buffer,
+	act_bytes:        u64,
+	state_buffer:     vk.Buffer,
+	state_bytes:      u64,
+	conv_state_bytes: u64,
+	logits_buffer:    vk.Buffer,
+	logits_staging:   vk.Buffer,
 
 	// All-rows scorer: `score_batch` logit rows, their final-norm staging, and the
 	// two descriptor sets. Present only when `options.score_batch > 0`.
@@ -603,6 +605,7 @@ Lfm3_Vk_Qk_Params :: struct #packed {
 	pos_base:     u32,
 	has_factors:  u32,
 	kv_cache_f16: u32,
+	kv_ring_mask: u32,
 	freq_base:    f32,
 	eps:          f32,
 }
@@ -617,6 +620,7 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 	swa_window:   u32,
 	has_gate:     u32,
 	kv_cache_f16: u32,
+	kv_ring_mask: u32,
 	scale:        f32,
 	n_rot:        u32,
 	fused:        u32,
@@ -684,8 +688,8 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 24)
-#assert(size_of(Lfm3_Vk_Qk_Params) == 40)
-#assert(size_of(Lfm3_Vk_Attn_Params) == 60)
+#assert(size_of(Lfm3_Vk_Qk_Params) == 44)
+#assert(size_of(Lfm3_Vk_Attn_Params) == 64)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
 #assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 24)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
@@ -1598,6 +1602,56 @@ lfm3_vk_alloc_act :: proc(
 	}
 }
 
+@(private)
+lfm3_vk_layout_state :: proc(ex: ^LFM3_Vk_Executor) {
+	cfg := &ex.cfg
+	cursor: u64
+	for &layer in ex.layers {
+		if layer.kind != .ShortConv {
+			continue
+		}
+		taps := max(cfg.shortconv_l_cache - 1, 0)
+		bytes := u64(taps) * u64(cfg.embedding_length) * size_of(f32)
+		cursor = lfm3_vk_align_up(cursor, 256)
+		layer.conv_state = Gpu_Tensor {
+			offset = cursor,
+			bytes  = max(bytes, 4),
+			rows   = taps,
+			cols   = cfg.embedding_length,
+			dtype  = .F32,
+			space  = .State,
+		}
+		cursor += max(bytes, 16)
+	}
+	ex.conv_state_bytes = cursor
+	for &layer in ex.layers {
+		if layer.kind == .ShortConv {
+			continue
+		}
+		slots := ex.max_seq
+		if layer.kind == .SWA_Attn && cfg.sliding_window > 0 && cfg.sliding_window < ex.max_seq - ex.max_batch {
+			slots = min(slots, math.next_power_of_two(cfg.sliding_window + ex.max_batch))
+		}
+		layer.kv_ring_mask = slots < ex.max_seq ? u32(slots - 1) : 0
+		dim := layer.n_head_kv * cfg.value_length
+		bytes := lfm3_vk_kv_cache_bytes(slots, dim)
+		caches := [2]^Gpu_Tensor{&layer.k_cache, &layer.v_cache}
+		for cache in caches {
+			cursor = lfm3_vk_align_up(cursor, 256)
+			cache^ = Gpu_Tensor {
+				offset = cursor,
+				bytes  = bytes,
+				rows   = slots,
+				cols   = dim,
+				dtype  = .F16,
+				space  = .State,
+			}
+			cursor += bytes
+		}
+	}
+	ex.state_bytes = lfm3_vk_align_up(cursor, 16)
+}
+
 // lfm3_vk_build_graph lays out the activation and state arenas, creates their
 // buffers and allocates every descriptor set of the graph.
 @(private)
@@ -1650,50 +1704,7 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	}
 	ex.act_buffer = act_buffer
 
-	// State arena: KV cache and ShortConv history of every layer.
-	state_cursor := u64(0)
-	for layer_index in 0 ..< cfg.block_count {
-		layer := &ex.layers[layer_index]
-		switch layer.kind {
-		case .Full_Attn, .SWA_Attn:
-			dim := layer.n_head_kv * cfg.value_length
-			slots_bytes := lfm3_vk_kv_cache_bytes(ex.max_seq, dim)
-			state_cursor = lfm3_vk_align_up(state_cursor, 256)
-			layer.k_cache = Gpu_Tensor {
-				offset = state_cursor,
-				bytes  = slots_bytes,
-				rows   = ex.max_seq,
-				cols   = dim,
-				dtype  = .F16,
-				space  = .State,
-			}
-			state_cursor += slots_bytes
-			state_cursor = lfm3_vk_align_up(state_cursor, 256)
-			layer.v_cache = Gpu_Tensor {
-				offset = state_cursor,
-				bytes  = slots_bytes,
-				rows   = ex.max_seq,
-				cols   = dim,
-				dtype  = .F16,
-				space  = .State,
-			}
-			state_cursor += slots_bytes
-		case .ShortConv:
-			taps := max(cfg.shortconv_l_cache - 1, 0)
-			state_bytes := u64(taps) * u64(emb) * u64(size_of(f32))
-			state_cursor = lfm3_vk_align_up(state_cursor, 256)
-			layer.conv_state = Gpu_Tensor {
-				offset = state_cursor,
-				bytes  = max(state_bytes, 4),
-				rows   = taps,
-				cols   = emb,
-				dtype  = .F32,
-				space  = .State,
-			}
-			state_cursor += max(state_bytes, u64(16))
-		}
-	}
-	ex.state_bytes = lfm3_vk_align_up(state_cursor, 16)
+	lfm3_vk_layout_state(ex)
 	if ex.state_bytes > 0 {
 		state_buffer, state_err := vk.create_buffer(&ex.ctx, ex.state_bytes, .Device_Local)
 		if state_err != .None {
@@ -2591,6 +2602,7 @@ lfm3_vk_dispatch_qk_norm :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, la
 		pos_base     = u32(pos),
 		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
 		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		kv_ring_mask = layer.kv_ring_mask,
 		freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
 		eps          = cfg.rms_epsilon,
 	}
@@ -2618,6 +2630,7 @@ lfm3_vk_dispatch_attn :: proc(
 		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
 		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		kv_ring_mask = layer.kv_ring_mask,
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 		n_rot        = u32(cfg.rope_dim),
 		fused        = fused ? 1 : 0,
@@ -2673,11 +2686,12 @@ lfm3_vk_dispatch_attn_split :: proc(
 	}
 	splits := u32(min(scratch_splits, requested))
 	params := Lfm3_Vk_Attn_Params {
-		n_head_kv  = u32(layer.n_head_kv),
-		start_pos  = u32(pos),
-		swa_window = u32(window),
-		has_gate   = layer.attn_gate.rows > 0 ? 1 : 0,
-		splits     = splits,
+		n_head_kv    = u32(layer.n_head_kv),
+		start_pos    = u32(pos),
+		swa_window   = u32(window),
+		kv_ring_mask = layer.kv_ring_mask,
+		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
+		splits       = splits,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
 	lfm3_vk_bind_set(command, layer.ds_attn_split)
@@ -2745,6 +2759,7 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
 		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		kv_ring_mask = layer.kv_ring_mask,
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
@@ -3168,8 +3183,8 @@ lfm3_vk_record :: proc(
 // Forward
 // ---------------------------------------------------------------------------
 
-// lfm3_vk_reset clears every KV cache and ShortConv history so the executor can
-// serve a fresh sequence from position zero.
+// lfm3_vk_reset clears ShortConv history. A fresh sequence writes every
+// visible KV row before reading it.
 //
 // A pre-recorded step belongs to the old sequence's positions, so the prediction
 // is dropped here; `lfm3_vk_cmd_begin` discards the abandoned recording
@@ -3184,11 +3199,10 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	ex.recorded_slot = -1
 	ex.recorded_pos = 0
 	ex.prefill_budgets = {}
-	if ex.state_bytes == 0 {
+	if ex.conv_state_bytes == 0 {
 		return .None
 	}
-	// One fill submission clears the whole state arena; no staging copies.
-	if vk.zero_buffer(&ex.ctx, &ex.state_buffer) != .None {
+	if vk.zero_buffer(&ex.ctx, &ex.state_buffer, 0, ex.conv_state_bytes) != .None {
 		return .Transfer_Failed
 	}
 	return .None

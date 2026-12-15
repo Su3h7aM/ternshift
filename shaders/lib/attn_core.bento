@@ -59,6 +59,10 @@ export fn merge_value4(value: f32x4, part_value: f32x4, weights: SoftmaxWeights)
 	return std::fma(part_value, f32x4 { weight, weight, weight, weight }, value * weights.correction);
 }
 
+export fn kv_row(pos: u32, mask: u32) -> u32 {
+	return mask == 0 ? pos : (pos & mask);
+}
+
 export fn load_kv_elem(cache: &storage [array; _]u32, elem: u32, is_f16: u32) -> f32 {
 	if is_f16 != 0 {
 		let packed = std::unpack_half2x16(cache[elem >> 1]);
@@ -183,7 +187,7 @@ export fn grouped_partition(
 	token_list: &storage [array; _]u32,
 	scratch: &workgroup [array; 64]f32x4,
 	lane: u32, query_base: u32, query_stride: u32,
-	kv_base: u32, kv_stride: u32,
+	kv_base: u32, kv_stride: u32, kv_ring_mask: u32,
 	sparse: b32, list_base: u32,
 	first: u32, end: u32, scale: f32,
 ) -> [array; 2]GroupedPartial with (simd: std::SimdGroup) requires groups <= 2 {
@@ -213,7 +217,7 @@ export fn grouped_partition(
 	}
 	workgroup for let item: u32 = first; item < end; item += keys_per_wave {
 		let key_index = std::min(item + key_offset, end - 1);
-		let token = sparse ? token_list[list_base + key_index] : key_index;
+		let token = sparse ? token_list[list_base + key_index] : kv_row(key_index, kv_ring_mask);
 		let word = token * kv_stride + kv_base + column;
 		let key = load_kv_pair(keys, word);
 		let value = load_kv_pair(values, word);

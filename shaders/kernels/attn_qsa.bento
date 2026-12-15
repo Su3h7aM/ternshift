@@ -690,12 +690,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		workgroup if groups == 2 {
 			partials = attn_core::grouped_partition(
 				2, 2, 64, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
-				lane, q_base, q_stride, kv_base, kv_dim >> 1, sparse, list_base + 1, first, end, cs.pc.scale,
+				lane, q_base, q_stride, kv_base, kv_dim >> 1, 0, sparse, list_base + 1, first, end, cs.pc.scale,
 			);
 		} else {
 			partials = attn_core::grouped_partition(
 				1, 2, 64, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
-				lane, q_base, q_stride, kv_base, kv_dim >> 1, sparse, list_base + 1, first, end, cs.pc.scale,
+				lane, q_base, q_stride, kv_base, kv_dim >> 1, 0, sparse, list_base + 1, first, end, cs.pc.scale,
 			);
 		}
 		let dim = lane * 2;

@@ -16,6 +16,7 @@ struct Params {
 	pos_base:     u32,
 	has_factors:  u32,
 	kv_cache_f16: u32,
+	kv_ring_mask: u32,
 	freq_base:    f32,
 	eps:          f32,
 }
@@ -81,6 +82,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	let kv_head = slot - cs.pc.n_head;
-	let cache_base = pos * (cs.pc.n_head_kv * head_dim) + kv_head * head_dim;
+	let cache_base = attn_core::kv_row(pos, cs.pc.kv_ring_mask) * (cs.pc.n_head_kv * head_dim) + kv_head * head_dim;
 	attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row, &cs.v, cache_base, row_base, head_dim, lane, cs.pc.kv_cache_f16 != 0);
 }

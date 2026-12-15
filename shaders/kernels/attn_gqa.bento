@@ -17,6 +17,7 @@ struct DecodeParams {
 	swa_window:   u32,
 	has_gate:     u32,
 	kv_cache_f16: u32,
+	kv_ring_mask: u32,
 	scale:        f32,
 	n_rot:        u32,
 	fused:        u32,
@@ -190,7 +191,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		subgroups::wg_barrier();
 
 		workgroup if head == first_head {
-			let cache_base = pos * kv_dim + cache_head;
+			let cache_base = attn_core::kv_row(pos, cs.pc.kv_ring_mask) * kv_dim + cache_head;
 			if cs.pc.kv_cache_f16 != 0 {
 				thread if tid < (hd >> 1) {
 					cs.k_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { qk_rows[256 + 2 * tid], qk_rows[256 + 2 * tid + 1] });
@@ -249,7 +250,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let key = zero;
 				let value = zero;
 				thread if pos_key < end {
-					let base = pos_key * kv_dim + cache_head + dim;
+					let base = attn_core::kv_row(pos_key, cs.pc.kv_ring_mask) * kv_dim + cache_head + dim;
 					key = load_kv4(&cs.k_cache, base, cs.pc.kv_cache_f16);
 					value = load_kv4(&cs.v_cache, base, cs.pc.kv_cache_f16);
 				}
@@ -345,7 +346,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let key = key_begin + step;
 		let live = key < key_end;
 		let partial: f32 = 0.0;
-		let k_base = live ? (key * kv_dim + cache_head) : 0;
+		let k_base = live ? (attn_core::kv_row(key, cs.pc.kv_ring_mask) * kv_dim + cache_head) : 0;
 		thread if live && has_dim0 {
 			partial = std::fma(q0, attn_core::load_kv_elem(&cs.k_cache, k_base + lane, cs.pc.kv_cache_f16), partial);
 		}
@@ -554,7 +555,7 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			let sk = idx / chunks;
 			let ch = idx - sk * chunks;
 			let k_abs = std::min(tile_start + sk, last_key);
-			let src = (k_abs * kv_dim + cache_head) >> 2;
+			let src = (attn_core::kv_row(k_abs, cs.pc.kv_ring_mask) * kv_dim + cache_head) >> 2;
 			tile_kv[sk * K_VEC_STRIDE + ch] = attn_core::load_kv_vec4(&cs.k_data, src + ch, cs.pc.kv_cache_f16);
 		}
 		subgroups::wg_barrier();
@@ -564,8 +565,8 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		workgroup if prefetch_values {
 			let key_a = std::min(tile_start + stage_key, last_key);
 			let key_b = std::min(tile_start + stage_key + BK / 2, last_key);
-			let vec_a = ((key_a * kv_dim + cache_head) >> 2) + stage_vec;
-			let vec_b = ((key_b * kv_dim + cache_head) >> 2) + stage_vec;
+			let vec_a = ((attn_core::kv_row(key_a, cs.pc.kv_ring_mask) * kv_dim + cache_head) >> 2) + stage_vec;
+			let vec_b = ((attn_core::kv_row(key_b, cs.pc.kv_ring_mask) * kv_dim + cache_head) >> 2) + stage_vec;
 			values_a = attn_core::load_kv_half(&cs.v_data, vec_a);
 			values_b = attn_core::load_kv_half(&cs.v_data, vec_b);
 		}
@@ -674,7 +675,7 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 				let sk = idx / chunks;
 				let ch = idx - sk * chunks;
 				let k_abs = std::min(tile_start + sk, last_key);
-				let src = (k_abs * kv_dim + cache_head) >> 2;
+				let src = (attn_core::kv_row(k_abs, cs.pc.kv_ring_mask) * kv_dim + cache_head) >> 2;
 				tile_kv[sk * K_VEC_STRIDE + ch] = attn_core::load_kv_vec4(&cs.v_data, src + ch, cs.pc.kv_cache_f16);
 			}
 		}
@@ -763,7 +764,7 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 				let partial = attn_core::grouped_partition(
 					1, 2, 32, &cs.query, &cs.keys, &cs.values, &cs.gate, &scratch,
 					lane, (row_head + first_head) * 128, 128, wg.id.x * PAIRS_PER_HEAD,
-					cs.pc.n_head_kv * PAIRS_PER_HEAD, false, 0, first, end, SCALE,
+					cs.pc.n_head_kv * PAIRS_PER_HEAD, cs.pc.kv_ring_mask, false, 0, first, end, SCALE,
 				)[0];
 				let other_peak = std::simdgroup_shuffle_xor(partial.peak, 32);
 				let other_mass = std::simdgroup_shuffle_xor(partial.mass, 32);
@@ -791,7 +792,7 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 		let partial = attn_core::grouped_partition(
 			1, 1, 64, &cs.query, &cs.keys, &cs.values, &cs.gate, &scratch,
 			lane, (row_head + first_head) * 128, 128, wg.id.x * PAIRS_PER_HEAD,
-			cs.pc.n_head_kv * PAIRS_PER_HEAD, false, 0, first, end, SCALE,
+			cs.pc.n_head_kv * PAIRS_PER_HEAD, cs.pc.kv_ring_mask, false, 0, first, end, SCALE,
 		)[0];
 		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
 			let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;

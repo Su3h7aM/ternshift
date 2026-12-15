@@ -2333,6 +2333,119 @@ test_lfm3_vk_attn_split_parity :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lfm3_vk_swa_layout :: proc(t: ^testing.T) {
+	layers: [13]LFM3_Vk_Layer
+	for &layer, index in layers {
+		layer.kind = index < 5 ? .SWA_Attn : .Full_Attn
+		layer.n_head_kv = 4
+	}
+	layers[5].kind = .ShortConv
+	layers[12].kind = .ShortConv
+	ex := LFM3_Vk_Executor {
+		layers = layers[:],
+		max_seq = 256_000,
+		max_batch = 512,
+		cfg = {sliding_window = 256, value_length = 128, embedding_length = 2048, shortconv_l_cache = 3},
+	}
+	lfm3_vk_layout_state(&ex)
+	testing.expect_value(t, ex.conv_state_bytes, u64(32_768))
+	testing.expect_value(t, layers[5].conv_state.offset, u64(0))
+	testing.expect_value(t, layers[12].conv_state.offset, u64(16_384))
+	testing.expect_value(t, layers[0].k_cache.offset, ex.conv_state_bytes)
+	testing.expect_value(t, layers[0].k_cache.rows, 1024)
+	testing.expect_value(t, layers[0].v_cache.rows, 1024)
+	testing.expect_value(t, layers[0].kv_ring_mask, u32(1023))
+	testing.expect_value(t, layers[6].kv_ring_mask, u32(0))
+	testing.expect_value(t, layers[6].k_cache.rows, ex.max_seq)
+	testing.expect_value(t, ex.state_bytes, ex.conv_state_bytes + (5 * 1024 + 6 * 256_000) * 2048)
+
+	limits := [?]int{768, 900, 1024}
+	for limit in limits {
+		ex.max_seq = limit
+		lfm3_vk_layout_state(&ex)
+		testing.expect_value(t, layers[0].k_cache.rows, limit)
+		testing.expect_value(t, layers[0].kv_ring_mask, u32(0))
+	}
+	ex.cfg.sliding_window = 0
+	lfm3_vk_layout_state(&ex)
+	testing.expect_value(t, layers[0].k_cache.rows, ex.max_seq)
+	testing.expect_value(t, layers[0].kv_ring_mask, u32(0))
+}
+
+@(test)
+test_lfm3_vk_reset_range :: proc(t: ^testing.T) {
+	state := [4]u32{1, 2, 3, 4}
+	ex := LFM3_Vk_Executor {
+		kernels_ready = true,
+		state_buffer = {mapped = &state, size = size_of(state)},
+		state_bytes = size_of(state),
+		conv_state_bytes = 8,
+	}
+	testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None)
+	testing.expect_value(t, state, [4]u32{0, 0, 3, 4})
+	ex.conv_state_bytes = 0
+	testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None)
+	testing.expect_value(t, state, [4]u32{0, 0, 3, 4})
+}
+
+@(test)
+test_lfm3_vk_swa_wrap :: proc(t: ^testing.T) {
+	path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if path == "" {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init(t, &ex, path, 512, 64, false) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	ex.cfg.sliding_window = 64
+	partials := ex.acts.attn_partials
+	prompt: [389]u32
+	for &token, index in prompt {
+		token = u32((index * 71 + 17) % ex.cfg.vocab_size)
+	}
+	reference := make([]f32, 5 * ex.cfg.vocab_size)
+	defer delete(reference)
+	masks := [?]u32{0, 127, 127}
+	for mask in masks {
+		for &layer in ex.layers {
+			if layer.kind == .SWA_Attn {
+				layer.kv_ring_mask = mask
+			}
+		}
+		if !testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None) {
+			return
+		}
+		ex.acts.attn_partials = {}
+		ex.unfused_qk_attn = false
+		for start := 0; start < 384; start += 64 {
+			if _, err := lfm3_vk_forward_batch(&ex, prompt[start:][:64], start, false); !testing.expect_value(t, err, LFM3_Vk_Error.None) {
+				return
+			}
+		}
+		for step in 0 ..< 5 {
+			ex.recorded_slot = -1
+			ex.unfused_qk_attn = step >= 2
+			if step == 3 {
+				ex.acts.attn_partials = partials
+			}
+			pos := 384 + step
+			logits, err := lfm3_vk_forward_batch(&ex, prompt[pos:][:1], pos, true)
+			if !testing.expect_value(t, err, LFM3_Vk_Error.None) {
+				return
+			}
+			expected := reference[step * len(logits):][:len(logits)]
+			if mask == 0 {
+				copy(expected, logits)
+			} else {
+				testing.expectf(t, slice.equal(logits, expected), "SWA wrap differs at position %d", pos)
+			}
+		}
+	}
+}
+
+@(test)
 test_lfm3_vk_kv_cache_bytes_packed_f16 :: proc(t: ^testing.T) {
 	// Two bytes per element: half of the F32 layout.
 	max_seq, dim := 4096, 512
