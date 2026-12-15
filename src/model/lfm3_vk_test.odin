@@ -2346,7 +2346,9 @@ test_lfm3_vk_swa_layout :: proc(t: ^testing.T) {
 		max_seq = 256_000,
 		kv_capacity = 256_000,
 		max_batch = 512,
-		cfg = {sliding_window = 256, value_length = 128, embedding_length = 2048, shortconv_l_cache = 3},
+		cfg = {sliding_window = 256, key_length = 128, value_length = 128, embedding_length = 2048, shortconv_l_cache = 3},
+		cache_type_k = .F16,
+		cache_type_v = .F16,
 	}
 	lfm3_vk_layout_state(&ex)
 	testing.expect_value(t, ex.conv_bytes, u64(32_768))
@@ -2451,13 +2453,36 @@ test_lfm3_vk_swa_wrap :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_lfm3_vk_kv_cache_bytes_packed_f16 :: proc(t: ^testing.T) {
-	// Two bytes per element: half of the F32 layout.
+test_lfm3_vk_kv_cache_bytes_per_type :: proc(t: ^testing.T) {
+	// Device bytes per 32 values: every block padded to whole words.
 	max_seq, dim := 4096, 512
-	f32_bytes := u64(max_seq) * u64(dim) * u64(size_of(f32))
-	testing.expect_value(t, lfm3_vk_kv_cache_bytes(max_seq, dim), f32_bytes / 2)
-	testing.expect_value(t, lfm3_vk_kv_cache_bytes(max_seq, dim) % 4, u64(0))
-	testing.expect_value(t, LFM3_VK_KV_CACHE_F16, u32(1))
+	block_bytes := [quant.KV_Cache_Type]u64{
+		.Auto = 0, .F32 = 128, .F16 = 64, .BF16 = 64, .Q8_0 = 36,
+		.Q4_0 = 20, .Q4_1 = 20, .Q5_0 = 24, .Q5_1 = 24, .IQ4_NL = 20,
+	}
+	for bytes, dtype in block_bytes {
+		if dtype == .Auto {
+			continue
+		}
+		got := lfm3_vk_kv_cache_bytes(max_seq, dim, dtype)
+		testing.expect_value(t, got, u64(max_seq) * u64(dim / 32) * bytes)
+		testing.expect_value(t, got % 4, u64(0))
+	}
+	// Q8_0 saves 43.75% and Q4_0 68.75% of the F16 cache.
+	f16 := lfm3_vk_kv_cache_bytes(max_seq, dim, .F16)
+	testing.expect_value(t, f16 - lfm3_vk_kv_cache_bytes(max_seq, dim, .Q8_0), f16 * 7 / 16)
+	testing.expect_value(t, f16 - lfm3_vk_kv_cache_bytes(max_seq, dim, .Q4_0), f16 * 11 / 16)
+
+	cfg := LFM3_Config{key_length = 128, value_length = 128}
+	for dtype in quant.KV_Cache_Type {
+		testing.expect_value(t, lfm3_vk_kv_types_ok(&cfg, dtype, .F16), dtype != .Auto)
+	}
+	testing.expect(t, lfm3_vk_kv_types_ok(&cfg, .Q8_0, .Q4_0))
+	odd := LFM3_Config{key_length = 80, value_length = 80}
+	testing.expect(t, lfm3_vk_kv_types_ok(&odd, .F16, .BF16))
+	testing.expect(t, lfm3_vk_kv_types_ok(&odd, .F32, .F16))
+	testing.expect(t, !lfm3_vk_kv_types_ok(&odd, .Q8_0, .F16))
+	testing.expect(t, !lfm3_vk_kv_types_ok(&odd, .F16, .IQ4_NL))
 }
 
 // ---------------------------------------------------------------------------
@@ -2498,6 +2523,8 @@ vk_test_executor_init_kv :: proc(
 	ex: ^LFM3_Vk_Executor,
 	path: string,
 	max_seq, kv_initial_rows: int,
+	cache_type_k: quant.KV_Cache_Type = .Auto,
+	cache_type_v: quant.KV_Cache_Type = .Auto,
 ) -> bool {
 	file, open_err := gguf.open(path, .Auto)
 	if open_err != .None {
@@ -2515,6 +2542,8 @@ vk_test_executor_init_kv :: proc(
 		max_seq         = max_seq,
 		max_batch       = LFM3_VK_GEMM_TILE,
 		kv_initial_rows = kv_initial_rows,
+		cache_type_k    = cache_type_k,
+		cache_type_v    = cache_type_v,
 	}
 	if err := lfm3_vk_init(ex, &weights, options); err != .None {
 		fmt.printfln("skipping device test: %s", lfm3_vk_error_string(err))
@@ -2635,4 +2664,73 @@ test_lfm3_vk_kv_growth_matches_reference :: proc(t: ^testing.T) {
 	testing.expect_value(t, ex.kv_capacity, 128)
 	_, grown_state := lfm3_vk_arena_bytes(&ex)
 	testing.expect(t, grown_state > initial_state, "arena bytes do not reflect the grown cache")
+}
+
+// test_lfm3_vk_kv_types_track_f16 decodes the reference F16 run's tokens with
+// every KV cache type, alone and mixed between K and V, through a growing cache
+// and the SWA split decode, and checks the next-token choice against F16.
+@(test)
+test_lfm3_vk_kv_types_track_f16 :: proc(t: ^testing.T) {
+	path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if path == "" {
+		return
+	}
+	MAX_SEQ :: 512
+	STEPS :: 128
+	prompt := LFM3_VK_PROMPT_C2[:]
+
+	reference: [STEPS]u32
+	{
+		ex: LFM3_Vk_Executor
+		if !vk_test_executor_init_kv(t, &ex, path, MAX_SEQ, 16) {
+			return
+		}
+		defer lfm3_vk_destroy(&ex)
+		last := make([]f32, ex.cfg.vocab_size)
+		defer delete(last)
+		if !vk_test_kv_run(t, &ex, prompt, reference[:], last) {
+			return
+		}
+	}
+
+	Pair :: struct {
+		k, v:    quant.KV_Cache_Type,
+		min_top1: f32,
+	}
+	pairs := [?]Pair{
+		{.F32, .F32, 0.95}, {.BF16, .BF16, 0.9}, {.Q8_0, .Q8_0, 0.9},
+		{.Q5_1, .Q5_1, 0.8}, {.Q5_0, .Q5_0, 0.8}, {.Q4_1, .Q4_1, 0.7},
+		{.Q4_0, .Q4_0, 0.7}, {.IQ4_NL, .IQ4_NL, 0.7},
+		{.Q8_0, .Q4_0, 0.7}, {.F16, .Q8_0, 0.9},
+	}
+	for pair in pairs {
+		ex: LFM3_Vk_Executor
+		if !vk_test_executor_init_kv(t, &ex, path, MAX_SEQ, 16, pair.k, pair.v) {
+			return
+		}
+		defer lfm3_vk_destroy(&ex)
+		if !testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None) {
+			return
+		}
+		logits, err := lfm3_vk_forward_batch(&ex, prompt, 0, true)
+		if !testing.expectf(t, err == .None, "K %v V %v prefill: %s", pair.k, pair.v, lfm3_vk_error_string(err)) {
+			return
+		}
+		agree := u32(argmax(logits)) == reference[0] ? 1 : 0
+		pos := len(prompt)
+		for step in 0 ..< STEPS - 1 {
+			next: u32
+			next, err = lfm3_vk_forward_token_argmax(&ex, reference[step], pos)
+			if !testing.expectf(t, err == .None, "K %v V %v decode at %d: %s", pair.k, pair.v, pos, lfm3_vk_error_string(err)) {
+				return
+			}
+			if next == reference[step + 1] {
+				agree += 1
+			}
+			pos += 1
+		}
+		top1 := f32(agree) / STEPS
+		fmt.printfln("KV cache K %v V %v: top-1 agreement with F16 %.3f over %d steps", pair.k, pair.v, top1, STEPS)
+		testing.expectf(t, top1 >= pair.min_top1, "K %v V %v: top-1 agreement %.3f below %.2f", pair.k, pair.v, top1, pair.min_top1)
+	}
 }

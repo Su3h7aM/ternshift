@@ -27,7 +27,7 @@ An explicit `--vulkan-version` on `build` precompiles all variants into `build/s
 | `shaders/lib/quant_decode.bento` | one set of weight decoders for all supported GPU quant formats (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32 and the IQ family); every GEMV and GEMM links against it |
 | `shaders/lib/matvec_core.bento` | the shared matrix-vector core: dense, split, expert gate/up and down, indexed and multi-column variants |
 | `shaders/lib/gemm_core.bento` | the shared tiled GEMM core for prefill, including routed and grouped expert GEMMs |
-| `shaders/lib/attn_core.bento` | shared attention loops (decode and prefill, sliding window clamp) |
+| `shaders/lib/attn_core.bento` | shared attention loops (decode and prefill, sliding window clamp) and the typed KV cache store and load helpers for every `--cache-type-k/-v` format |
 | `shaders/lib/{norm_core,reduce,rope,subgroups,topk}.bento` | RMSNorm, reductions, RoPE, subgroup abstraction (`Native`/`Subgroup`/`Portable`) and top-k selection |
 | `shaders/kernels/gemv.bento`, `gemv_split.bento` | decode matrix-vector kernels, instantiated per format and geometry (single-token decode, multi-token verify windows, expert and indexed forms); the split variant serves short-N matrices |
 | `shaders/kernels/gemm.bento` | prefill GEMM, instantiated per format |

@@ -47,10 +47,21 @@ session_options :: proc(options: ^Options) -> Session_Options {
 	return result
 }
 
+// cache_types_error names why `arch` cannot run the requested KV cache types, or
+// returns "" when it can. LFM3 runs every type on the CPU and on Vulkan; Qwen4
+// keeps the f16 cache.
 @(private)
-cache_requires_lfm3_cpu :: proc(options: Session_Options) -> bool {
-	return (options.cache_type_k != .Auto && options.cache_type_k != .F16) ||
-		(options.cache_type_v != .Auto && options.cache_type_v != .F16)
+cache_types_error :: proc(arch: Model_Arch, options: Session_Options) -> string {
+	f16 :: proc(dtype: quant.KV_Cache_Type) -> bool {
+		return dtype == .Auto || dtype == .F16
+	}
+	if arch == .Qwen4 && (!f16(options.cache_type_k) || !f16(options.cache_type_v)) {
+		return fmt.tprintf(
+			"Qwen4 supports only the f16 KV cache (requested K=%v, V=%v); other formats require an LFM3 model",
+			options.cache_type_k, options.cache_type_v,
+		)
+	}
+	return ""
 }
 
 // Accuracy selects how a Qwen4 session runs its MoE router. `Exact` keeps the
@@ -341,12 +352,8 @@ open_session :: proc(
 		return session, false
 	}
 	session.arch = arch
-	cpu_cache := cache_requires_lfm3_cpu(options)
-	if cpu_cache && (arch == .Qwen4 || device == .Vk) {
-		fmt.eprintfln(
-			"ternshift: Vulkan and Qwen4 support only f16 KV cache (requested K=%v, V=%v). Other formats require LFM3 on CPU",
-			options.cache_type_k, options.cache_type_v,
-		)
+	if message := cache_types_error(arch, options); message != "" {
+		fmt.eprintfln("ternshift: %s", message)
 		return session, false
 	}
 	if qwen4_slab_limit > 0 && (arch != .Qwen4 || device == .Cpu) {
@@ -372,7 +379,7 @@ open_session :: proc(
 		// Check the stored weights against both backends before committing any GPU
 		// memory, so a quantization without a Vulkan kernel is named and runs on
 		// the CPU unchanged instead of failing deep inside the upload.
-		request := backend_request(.Cpu if cpu_cache else device)
+		request := backend_request(device)
 		decision := model.lfm3_backend_select(&session.weights, request)
 		note := model.backend_decision_string(decision, request)
 		if decision.backend == .None {
@@ -387,7 +394,7 @@ open_session :: proc(
 			if !open_cpu_engine(session, positions, resources.threads, options) {
 				return session, false
 			}
-		} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority); vk_err != .None {
+		} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority, options); vk_err != .None {
 			if device == .Vk {
 				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", model.lfm3_vk_error_string(vk_err))
 				return session, false
@@ -576,6 +583,7 @@ open_vk_engine :: proc(
 	profile: bool,
 	score_batch: int,
 	low_priority: bool,
+	options: Session_Options,
 ) -> model.LFM3_Vk_Error {
 	engine, allocation_err := new(Lfm3_Vk_Engine)
 	if allocation_err != nil {
@@ -590,6 +598,8 @@ open_vk_engine :: proc(
 			profile      = profile,
 			low_priority = low_priority,
 			score_batch  = score_batch,
+			cache_type_k = options.cache_type_k,
+			cache_type_v = options.cache_type_v,
 			on_submit_timeout = fail_gpu_watchdog,
 		},
 	)

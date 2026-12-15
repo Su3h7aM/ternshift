@@ -33,7 +33,8 @@ Lfm3_QK_Params :: struct #packed {
 	n_rot:        u32,
 	pos_base:     u32,
 	has_factors:  u32,
-	kv_cache_f16: u32,
+	kv_type_k:    u32,
+	kv_type_v:    u32,
 	kv_ring_mask: u32,
 	freq_base:    f32,
 	eps:          f32,
@@ -48,7 +49,8 @@ Lfm3_Attn_Params :: struct #packed {
 	start_pos:    u32,
 	swa_window:   u32,
 	has_gate:     u32,
-	kv_cache_f16: u32,
+	kv_type_k:    u32,
+	kv_type_v:    u32,
 	kv_ring_mask: u32,
 	scale:        f32,
 	n_rot:        u32,
@@ -78,8 +80,8 @@ Lfm3_Embed_Params :: struct #packed {
 }
 
 #assert(size_of(Lfm3_RMS_Norm_Params) == 16)
-#assert(size_of(Lfm3_QK_Params) == 44)
-#assert(size_of(Lfm3_Attn_Params) == 64)
+#assert(size_of(Lfm3_QK_Params) == 48)
+#assert(size_of(Lfm3_Attn_Params) == 68)
 #assert(size_of(Lfm3_Shortconv_Params) == 12)
 #assert(size_of(Lfm3_Count_Params) == 4)
 #assert(size_of(Lfm3_Embed_Params) == 8)
@@ -242,18 +244,33 @@ lfm3_dispatch :: proc(
 	push_size: u32,
 	groups_x, groups_y, groups_z: u32,
 ) -> bool {
-	command, command_err := cmd_begin(&gpu.ctx)
+	return lfm3_dispatch_pipeline(t, &gpu.ctx, &gpu.pipeline, gpu.set, buffers, push, push_size, groups_x, groups_y, groups_z)
+}
+
+// lfm3_dispatch_pipeline records, submits and waits for one dispatch of `pipeline`.
+@(private)
+lfm3_dispatch_pipeline :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	pipeline: ^Compute_Pipeline,
+	set: vulkan.DescriptorSet,
+	buffers: []^Buffer,
+	push: rawptr,
+	push_size: u32,
+	groups_x, groups_y, groups_z: u32,
+) -> bool {
+	command, command_err := cmd_begin(ctx)
 	if command_err != .None {
 		testing.expectf(t, false, "cmd_begin: %s", vk_error_string(command_err))
 		return false
 	}
-	cmd_bind_pipeline(&command, &gpu.pipeline)
-	if bind_err := cmd_bind_buffers(&command, gpu.set, buffers); bind_err != .None {
+	cmd_bind_pipeline(&command, pipeline)
+	if bind_err := cmd_bind_buffers(&command, set, buffers); bind_err != .None {
 		cmd_cancel(&command)
 		testing.expectf(t, false, "cmd_bind_buffers: %s", vk_error_string(bind_err))
 		return false
 	}
-	cmd_push_constants(&command, &gpu.pipeline, push, push_size)
+	cmd_push_constants(&command, pipeline, push, push_size)
 	cmd_dispatch(&command, groups_x, groups_y, groups_z)
 	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
 		testing.expectf(t, false, "submit: %s", vk_error_string(submit_err))
@@ -326,20 +343,78 @@ lfm3_expect_close :: proc(
 	)
 }
 
-// Expands an F32 or packed-F16 KV cache byte image into floats for comparison.
+// lfm3_kv_device_rows quantizes rows of `dim` values to the device KV layout of
+// `dtype` (quant.kv_device_row_bytes per row), as the typed shaders store them.
 @(private)
-lfm3_decode_cache :: proc(bytes: []u8, f16_cache: u32) -> []f32 {
-	element_bytes := f16_cache != 0 ? 2 : 4
-	values := make([]f32, len(bytes)/element_bytes)
-	if f16_cache != 0 {
-		packed := slice.reinterpret([]u16, bytes)
-		for value, i in packed {
-			values[i] = quant.f16_to_f32(value)
-		}
-	} else {
-		copy(values, slice.reinterpret([]f32, bytes))
+lfm3_kv_device_rows :: proc(dtype: quant.KV_Cache_Type, values: []f32, dim: int) -> []u8 {
+	rows := len(values)/dim
+	stride := quant.kv_device_row_bytes(dtype, dim)
+	ggml := make([]u8, quant.kv_row_bytes(dtype, dim))
+	defer delete(ggml)
+	out := make([]u8, rows*stride)
+	for row in 0 ..< rows {
+		quant.quantize_kv_row(dtype, values[row*dim:][:dim], ggml)
+		quant.kv_row_to_device(dtype, ggml, out[row*stride:][:stride])
+	}
+	return out
+}
+
+// lfm3_kv_device_decode expands a device KV image of `dtype` with rows of `dim`
+// values into floats.
+@(private)
+lfm3_kv_device_decode :: proc(dtype: quant.KV_Cache_Type, bytes: []u8, dim: int) -> []f32 {
+	stride := quant.kv_device_row_bytes(dtype, dim)
+	rows := len(bytes)/stride
+	ggml := make([]u8, quant.kv_row_bytes(dtype, dim))
+	defer delete(ggml)
+	values := make([]f32, rows*dim)
+	for row in 0 ..< rows {
+		quant.kv_row_from_device(dtype, bytes[row*stride:][:stride], ggml)
+		quant.dequantize_kv_row(dtype, ggml, values[row*dim:][:dim])
 	}
 	return values
+}
+
+// LFM3_KV_ERROR bounds the quantization error of one value relative to the
+// largest magnitude of its 32-value block (see quant.kv_row_round_trip).
+@(private)
+LFM3_KV_ERROR := [quant.KV_Cache_Type]f32{
+	.Auto = 0, .F32 = 0, .F16 = 0.001, .BF16 = 0.008, .Q8_0 = 0.005,
+	.Q4_0 = 0.126, .Q4_1 = 0.068, .Q5_0 = 0.064, .Q5_1 = 0.034, .IQ4_NL = 0.112,
+}
+
+// lfm3_expect_kv_store checks a GPU-stored KV image against the exact values
+// `want`: every value lies within the format's quantization error, and nearly
+// every value decodes to what quant.quantize_kv_row picks (rounding ties and
+// f16 scale rounding may move a few codes by one step).
+@(private)
+lfm3_expect_kv_store :: proc(t: ^testing.T, dtype: quant.KV_Cache_Type, got_bytes: []u8, want: []f32, dim: int, label: string) {
+	got := lfm3_kv_device_decode(dtype, got_bytes, dim)
+	defer delete(got)
+	cpu_bytes := lfm3_kv_device_rows(dtype, want, dim)
+	defer delete(cpu_bytes)
+	cpu_values := lfm3_kv_device_decode(dtype, cpu_bytes, dim)
+	defer delete(cpu_values)
+	if !testing.expectf(t, len(got) == len(want), "%s %v: %d values, want %d", label, dtype, len(got), len(want)) {
+		return
+	}
+	differing := 0
+	for block := 0; block < len(want); block += 32 {
+		peak: f32
+		for value in want[block:][:32] {
+			peak = max(peak, abs(value))
+		}
+		for index in block ..< block+32 {
+			error := abs(got[index]-want[index])
+			if !testing.expectf(t, error <= LFM3_KV_ERROR[dtype]*peak + 1e-4, "%s %v[%d]: got %v want %v", label, dtype, index, got[index], want[index]) {
+				return
+			}
+			if abs(got[index]-cpu_values[index]) > 1e-3*peak + 1e-6 {
+				differing += 1
+			}
+		}
+	}
+	testing.expectf(t, differing*100 <= len(want), "%s %v: %d of %d values differ from the CPU quantization", label, dtype, differing, len(want))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,13 +553,15 @@ lfm3_rms_norm_matches_cpu :: proc(t: ^testing.T) {
 lfm3_run_qk_rope_kv :: proc(
 	t: ^testing.T,
 	n_tokens, position_base: int,
-	has_factors, f16_cache: u32,
+	has_factors: u32,
+	key_type, value_type: quant.KV_Cache_Type,
 	seed: u32,
 	ring_slots := 0,
 ) {
+	typed := key_type != .F16 || value_type != .F16
 	gpu, ok := lfm3_gpu_begin(
 		t,
-		"qk_norm_rope.spv",
+		typed ? "qk_norm_rope_typed.spv" : "qk_norm_rope.spv",
 		8,
 		u32(size_of(Lfm3_QK_Params)),
 	)
@@ -525,64 +602,28 @@ lfm3_run_qk_rope_kv :: proc(
 	q_reference := make([]f32, len(q))
 	defer delete(q_reference)
 	copy(q_reference, q)
-	k_reference := make([]f32, len(k))
-	defer delete(k_reference)
-	copy(k_reference, k)
 
-	cache: cpu.KV_Cache
+	// The cache rows the shader must store, in exact floats.
 	max_seq := position_base+n_tokens
 	if ring_slots > 0 {
 		max_seq = ring_slots
 	}
-	if err := cpu.kv_cache_init(
-		&cache,
-		max_seq,
-		LFM3_N_HEAD_KV,
-		LFM3_HEAD_DIM,
-		f16_cache != 0 ? .F16 : .F32,
-	); err != nil {
-		testing.expectf(t, false, "kv_cache_init failed: %v", err)
-		return
-	}
-	defer cpu.kv_cache_destroy(&cache)
-
+	k_want := make([]f32, max_seq*kv_dim)
+	defer delete(k_want)
+	v_want := make([]f32, max_seq*kv_dim)
+	defer delete(v_want)
 	for token in 0 ..< n_tokens {
 		pos := position_base+token
 		q_row := q_reference[token*q_dim:(token+1)*q_dim]
 		cpu.rms_norm_heads(q_row, q_norm, LFM3_N_HEAD, LFM3_HEAD_DIM, LFM3_RMS_EPS)
-		cpu.rope_neox_heads(
-			q_row,
-			pos,
-			LFM3_N_HEAD,
-			LFM3_HEAD_DIM,
-			LFM3_ROPE_DIMS,
-			freq_base,
-			active_factors,
-		)
+		cpu.rope_neox_heads(q_row, pos, LFM3_N_HEAD, LFM3_HEAD_DIM, LFM3_ROPE_DIMS, freq_base, active_factors)
 
-		k_row := k_reference[token*kv_dim:(token+1)*kv_dim]
-		cpu.rms_norm_heads(
-			k_row,
-			k_norm,
-			LFM3_N_HEAD_KV,
-			LFM3_HEAD_DIM,
-			LFM3_RMS_EPS,
-		)
-		cpu.rope_neox_heads(
-			k_row,
-			pos,
-			LFM3_N_HEAD_KV,
-			LFM3_HEAD_DIM,
-			LFM3_ROPE_DIMS,
-			freq_base,
-			active_factors,
-		)
-		cpu.kv_cache_store(
-			&cache,
-			pos % max_seq,
-			k_row,
-			v[token*kv_dim:(token+1)*kv_dim],
-		)
+		slot := pos % max_seq
+		k_row := k_want[slot*kv_dim:][:kv_dim]
+		copy(k_row, k[token*kv_dim:][:kv_dim])
+		cpu.rms_norm_heads(k_row, k_norm, LFM3_N_HEAD_KV, LFM3_HEAD_DIM, LFM3_RMS_EPS)
+		cpu.rope_neox_heads(k_row, pos, LFM3_N_HEAD_KV, LFM3_HEAD_DIM, LFM3_ROPE_DIMS, freq_base, active_factors)
+		copy(v_want[slot*kv_dim:][:kv_dim], v[token*kv_dim:][:kv_dim])
 	}
 
 	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, q)
@@ -615,12 +656,16 @@ lfm3_run_qk_rope_kv :: proc(
 		return
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_factors)
-	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, cache.k_data)
+	k_cache := make([]u8, max_seq*quant.kv_device_row_bytes(key_type, kv_dim))
+	defer delete(k_cache)
+	v_cache := make([]u8, max_seq*quant.kv_device_row_bytes(value_type, kv_dim))
+	defer delete(v_cache)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, k_cache)
 	if !k_cache_ok {
 		return
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
-	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, cache.v_data)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, v_cache)
 	if !v_cache_ok {
 		return
 	}
@@ -635,7 +680,8 @@ lfm3_run_qk_rope_kv :: proc(
 		pos_base     = u32(position_base),
 		kv_ring_mask = ring_slots > 0 ? u32(ring_slots - 1) : 0,
 		has_factors  = has_factors,
-		kv_cache_f16 = f16_cache,
+		kv_type_k    = u32(key_type),
+		kv_type_v    = u32(value_type),
 		freq_base    = freq_base,
 		eps          = LFM3_RMS_EPS,
 	}
@@ -669,67 +715,162 @@ lfm3_run_qk_rope_kv :: proc(
 	defer delete(q_got)
 	lfm3_expect_close(t, q_got, q_reference, 1e-4, "qk norm+rope q")
 
-	k_cache_got, k_got_ok := lfm3_download_raw(
-		t,
-		&gpu.ctx,
-		&buffer_k_cache,
-		len(cache.k_data),
-	)
+	k_cache_got, k_got_ok := lfm3_download_raw(t, &gpu.ctx, &buffer_k_cache, len(k_cache))
 	if !k_got_ok {
 		return
 	}
 	defer delete(k_cache_got)
-	v_cache_got, v_got_ok := lfm3_download_raw(
-		t,
-		&gpu.ctx,
-		&buffer_v_cache,
-		len(cache.v_data),
-	)
+	v_cache_got, v_got_ok := lfm3_download_raw(t, &gpu.ctx, &buffer_v_cache, len(v_cache))
 	if !v_got_ok {
 		return
 	}
 	defer delete(v_cache_got)
-
-	k_got := lfm3_decode_cache(k_cache_got, f16_cache)
-	defer delete(k_got)
-	k_want := lfm3_decode_cache(cache.k_data, f16_cache)
-	defer delete(k_want)
-	v_got := lfm3_decode_cache(v_cache_got, f16_cache)
-	defer delete(v_got)
-	v_want := lfm3_decode_cache(cache.v_data, f16_cache)
-	defer delete(v_want)
-
-	// F32 is the parity path. Binary16 cache writes are supported by the shader,
-	// but their quantization step (~5e-4) is larger than the 1e-4 test bound, so
-	// F16 cache parity is exercised through the attention read path instead.
-	tolerance := f32(1e-4)
-	lfm3_expect_close(t, k_got, k_want, tolerance, "qk norm+rope k cache")
-	lfm3_expect_close(t, v_got, v_want, tolerance, "qk norm+rope v cache")
+	lfm3_expect_kv_store(t, key_type, k_cache_got, k_want, kv_dim, "qk norm+rope k cache")
+	lfm3_expect_kv_store(t, value_type, v_cache_got, v_want, kv_dim, "qk norm+rope v cache")
 }
 
 @(test)
 lfm3_qk_norm_rope_kv_matches_cpu :: proc(t: ^testing.T) {
-	lfm3_run_qk_rope_kv(t, 1, 300, 1, 0, 0x2001)
-	lfm3_run_qk_rope_kv(t, 5, 300, 1, 0, 0x2002)
-	lfm3_run_qk_rope_kv(t, 5, 300, 0, 0, 0x2003)
-	lfm3_run_qk_rope_kv(t, 1, 7, 0, 0, 0x2004)
-	lfm3_run_qk_rope_kv(t, 5, 382, 0, 0, 0x2005, 128)
+	lfm3_run_qk_rope_kv(t, 1, 300, 1, .F32, .F32, 0x2001)
+	lfm3_run_qk_rope_kv(t, 5, 300, 1, .F32, .F32, 0x2002)
+	lfm3_run_qk_rope_kv(t, 5, 300, 0, .F32, .F32, 0x2003)
+	lfm3_run_qk_rope_kv(t, 1, 7, 0, .F32, .F32, 0x2004)
+	lfm3_run_qk_rope_kv(t, 5, 382, 0, .F32, .F32, 0x2005, 128)
+	lfm3_run_qk_rope_kv(t, 5, 300, 1, .F16, .F16, 0x2006)
+	lfm3_run_qk_rope_kv(t, 5, 382, 0, .F16, .F16, 0x2007, 128)
+}
+
+// Every KV cache type, alone, mixed between K and V, and wrapping a ring.
+@(test)
+lfm3_qk_norm_rope_kv_types_match_cpu :: proc(t: ^testing.T) {
+	for dtype in quant.KV_Cache_Type {
+		if dtype == .Auto {
+			continue
+		}
+		lfm3_run_qk_rope_kv(t, 5, 300, 1, dtype, dtype, 0x2100 + u32(dtype))
+	}
+	lfm3_run_qk_rope_kv(t, 5, 300, 0, .Q8_0, .Q4_0, 0x2111)
+	lfm3_run_qk_rope_kv(t, 3, 40, 1, .F16, .Q8_0, 0x2112)
+	lfm3_run_qk_rope_kv(t, 3, 40, 1, .Q5_1, .IQ4_NL, 0x2113)
+	lfm3_run_qk_rope_kv(t, 5, 382, 0, .Q4_1, .Q5_0, 0x2114, 128)
+	lfm3_run_qk_rope_kv(t, 5, 382, 0, .BF16, .Q8_0, 0x2115, 128)
 }
 
 // ---------------------------------------------------------------------------
 // GQA attention
 // ---------------------------------------------------------------------------
 
+// Lfm3_Attn_Case holds one attention case's inputs and its CPU reference: the
+// device KV images of every row (ring-folded when the window is shorter than
+// the sequence) and the output computed from exactly the values they decode to.
+@(private)
+Lfm3_Attn_Case :: struct {
+	q, gate, reference: []f32,
+	k_cache, v_cache:   []u8,
+	ring_mask:          u32,
+	scale:              f32,
+}
+
+@(private)
+lfm3_attn_case_destroy :: proc(c: ^Lfm3_Attn_Case) {
+	delete(c.q)
+	delete(c.gate)
+	delete(c.reference)
+	delete(c.k_cache)
+	delete(c.v_cache)
+}
+
+@(private)
+lfm3_attn_case_make :: proc(
+	n_tokens, start_pos, swa_window: int,
+	has_gate: u32,
+	key_type, value_type: quant.KV_Cache_Type,
+	seed: u32,
+	head_dim: int,
+) -> (c: Lfm3_Attn_Case) {
+	kv_dim := LFM3_N_HEAD_KV*head_dim
+	q_dim := LFM3_N_HEAD*head_dim
+	max_seq := start_pos+n_tokens
+
+	// Every key and value row, prior positions first, quantized to the cache
+	// types; the CPU reference attends over the values they decode to.
+	keys := make([]f32, max_seq*kv_dim)
+	defer delete(keys)
+	values := make([]f32, max_seq*kv_dim)
+	defer delete(values)
+	lfm3_fill_random(keys[:start_pos*kv_dim], seed)
+	lfm3_fill_random(values[:start_pos*kv_dim], seed+1)
+	lfm3_fill_random(keys[start_pos*kv_dim:], seed+2)
+	lfm3_fill_random(values[start_pos*kv_dim:], seed+3)
+	c.k_cache = lfm3_kv_device_rows(key_type, keys, kv_dim)
+	c.v_cache = lfm3_kv_device_rows(value_type, values, kv_dim)
+	k_decoded := lfm3_kv_device_decode(key_type, c.k_cache, kv_dim)
+	defer delete(k_decoded)
+	v_decoded := lfm3_kv_device_decode(value_type, c.v_cache, kv_dim)
+	defer delete(v_decoded)
+
+	cache: cpu.KV_Cache
+	ensure(cpu.kv_cache_init(&cache, max_seq, LFM3_N_HEAD_KV, head_dim, .F32) == nil)
+	defer cpu.kv_cache_destroy(&cache)
+	for pos in 0 ..< start_pos {
+		cpu.kv_cache_store(&cache, pos, k_decoded[pos*kv_dim:][:kv_dim], v_decoded[pos*kv_dim:][:kv_dim])
+	}
+
+	c.q = make([]f32, n_tokens*q_dim)
+	lfm3_fill_random(c.q, seed+4)
+	cfg := cpu.attention_config(LFM3_N_HEAD, LFM3_N_HEAD_KV, head_dim, swa_window)
+	c.scale = cfg.scale
+	c.reference = make([]f32, n_tokens*q_dim)
+	new_k := k_decoded[start_pos*kv_dim:]
+	new_v := v_decoded[start_pos*kv_dim:]
+	if n_tokens == 1 {
+		cpu.gqa_attention_step(c.reference, c.q, new_k, new_v, &cache, start_pos, cfg)
+	} else {
+		cpu.gqa_attention_prefill(c.reference, c.q, new_k, new_v, &cache, start_pos, n_tokens, cfg)
+	}
+	c.gate = make([]f32, n_tokens*LFM3_N_HEAD)
+	lfm3_fill_random(c.gate, seed+5)
+	if has_gate != 0 {
+		for token in 0 ..< n_tokens {
+			cpu.sigmoid_mul_heads(
+				c.reference[token*q_dim:(token+1)*q_dim],
+				c.gate[token*LFM3_N_HEAD:(token+1)*LFM3_N_HEAD],
+				LFM3_N_HEAD,
+				head_dim,
+			)
+		}
+	}
+
+	// Fold the rows into a power-of-two ring as the engine does for SWA layers.
+	slots := math.next_power_of_two(swa_window + n_tokens)
+	if swa_window > 0 && slots < max_seq {
+		c.ring_mask = u32(slots - 1)
+		caches := [2]^[]u8{&c.k_cache, &c.v_cache}
+		for cache_bytes in caches {
+			stride := len(cache_bytes^) / max_seq
+			ring := make([]u8, slots * stride)
+			for pos in max_seq - slots ..< max_seq {
+				copy(ring[(pos % slots) * stride:][:stride], cache_bytes[pos * stride:][:stride])
+			}
+			delete(cache_bytes^)
+			cache_bytes^ = ring
+		}
+	}
+	return
+}
+
 @(private)
 lfm3_run_attention :: proc(
 	t: ^testing.T,
 	n_tokens, start_pos, swa_window: int,
-	has_gate, f16_cache: u32,
+	has_gate: u32,
+	key_type, value_type: quant.KV_Cache_Type,
 	seed: u32,
 	prefill_shader := "",
 	head_dim := LFM3_HEAD_DIM,
 ) {
-	shader_name := "attn_gqa_decode.spv"
+	typed := key_type != .F16 || value_type != .F16
+	shader_name := typed ? "attn_gqa_decode_typed.spv" : "attn_gqa_decode.spv"
 	bindings := 10
 	push_size := u32(size_of(Lfm3_Attn_Params))
 	groups := u32(n_tokens * LFM3_N_HEAD)
@@ -738,132 +879,38 @@ lfm3_run_attention :: proc(
 		bindings = 5
 		groups = u32(((n_tokens + 31) / 32) * LFM3_N_HEAD)
 	}
-	gpu, ok := lfm3_gpu_begin(
-		t,
-		shader_name,
-		bindings,
-		push_size,
-	)
+	gpu, ok := lfm3_gpu_begin(t, shader_name, bindings, push_size)
 	if !ok {
 		return
 	}
 	defer lfm3_gpu_destroy(&gpu)
 
-	kv_dim := LFM3_N_HEAD_KV*head_dim
-	q_dim := LFM3_N_HEAD*head_dim
-	max_seq := start_pos+n_tokens
-	cache: cpu.KV_Cache
-	if err := cpu.kv_cache_init(
-		&cache,
-		max_seq,
-		LFM3_N_HEAD_KV,
-		head_dim,
-		f16_cache != 0 ? .F16 : .F32,
-	); err != nil {
-		testing.expectf(t, false, "kv_cache_init failed: %v", err)
-		return
-	}
-	defer cpu.kv_cache_destroy(&cache)
+	c := lfm3_attn_case_make(n_tokens, start_pos, swa_window, has_gate, key_type, value_type, seed, head_dim)
+	defer lfm3_attn_case_destroy(&c)
 
-	prior_k := make([]f32, start_pos*kv_dim)
-	defer delete(prior_k)
-	prior_v := make([]f32, start_pos*kv_dim)
-	defer delete(prior_v)
-	lfm3_fill_random(prior_k, seed)
-	lfm3_fill_random(prior_v, seed+1)
-	for pos in 0 ..< start_pos {
-		cpu.kv_cache_store(
-			&cache,
-			pos,
-			prior_k[pos*kv_dim:(pos+1)*kv_dim],
-			prior_v[pos*kv_dim:(pos+1)*kv_dim],
-		)
-	}
-
-	k := make([]f32, n_tokens*kv_dim)
-	defer delete(k)
-	v := make([]f32, n_tokens*kv_dim)
-	defer delete(v)
-	q := make([]f32, n_tokens*q_dim)
-	defer delete(q)
-	lfm3_fill_random(k, seed+2)
-	lfm3_fill_random(v, seed+3)
-	lfm3_fill_random(q, seed+4)
-
-	cfg := cpu.attention_config(
-		LFM3_N_HEAD,
-		LFM3_N_HEAD_KV,
-		head_dim,
-		swa_window,
-	)
-	out_reference := make([]f32, n_tokens*q_dim)
-	defer delete(out_reference)
-	if n_tokens == 1 {
-		cpu.gqa_attention_step(out_reference, q, k, v, &cache, start_pos, cfg)
-	} else {
-		cpu.gqa_attention_prefill(
-			out_reference,
-			q,
-			k,
-			v,
-			&cache,
-			start_pos,
-			n_tokens,
-			cfg,
-		)
-	}
-
-	gate := make([]f32, n_tokens*LFM3_N_HEAD)
-	defer delete(gate)
-	lfm3_fill_random(gate, seed+5)
-	if has_gate != 0 {
-		for token in 0 ..< n_tokens {
-			cpu.sigmoid_mul_heads(
-				out_reference[token*q_dim:(token+1)*q_dim],
-				gate[token*LFM3_N_HEAD:(token+1)*LFM3_N_HEAD],
-				LFM3_N_HEAD,
-				head_dim,
-			)
-		}
-	}
-
-	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, q)
+	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, c.q)
 	if !q_ok {
 		return
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_q)
-	out_host := make([]f32, n_tokens*q_dim)
+	out_host := make([]f32, len(c.reference))
 	defer delete(out_host)
 	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, out_host)
 	if !out_ok {
 		return
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_out)
-	keys, values := cache.k_data, cache.v_data
-	mask: u32
-	slots := math.next_power_of_two(swa_window + n_tokens)
-	if swa_window > 0 && slots < max_seq {
-		mask = u32(slots - 1)
-		stride := len(keys) / max_seq
-		for pos in max_seq - slots ..< max_seq {
-			dest := (pos % slots) * stride
-			copy(keys[dest:][:stride], keys[pos * stride:][:stride])
-			copy(values[dest:][:stride], values[pos * stride:][:stride])
-		}
-		keys = keys[:slots * stride]
-		values = values[:slots * stride]
-	}
-	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, keys)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.k_cache)
 	if !k_cache_ok {
 		return
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
-	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, values)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.v_cache)
 	if !v_cache_ok {
 		return
 	}
 	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
-	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, gate)
+	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, c.gate)
 	if !gate_ok {
 		return
 	}
@@ -883,10 +930,11 @@ lfm3_run_attention :: proc(
 		head_dim     = u32(head_dim),
 		start_pos    = u32(start_pos),
 		swa_window   = u32(swa_window),
-		kv_ring_mask = mask,
+		kv_ring_mask = c.ring_mask,
 		has_gate     = has_gate,
-		kv_cache_f16 = f16_cache,
-		scale        = cfg.scale,
+		kv_type_k    = u32(key_type),
+		kv_type_v    = u32(value_type),
+		scale        = c.scale,
 	}
 	buffers := [?]^Buffer{
 		&buffer_q, &buffer_out, &buffer_k_cache, &buffer_v_cache, &buffer_gate,
@@ -897,52 +945,200 @@ lfm3_run_attention :: proc(
 		return
 	}
 
-	out_got, out_got_ok := lfm3_download_f32(
-		t,
-		&gpu.ctx,
-		&buffer_out,
-		n_tokens*q_dim,
-	)
+	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, len(c.reference))
 	if !out_got_ok {
 		return
 	}
 	defer delete(out_got)
-	lfm3_expect_close(t, out_got, out_reference, 1e-4, "gqa attention out")
+	label := fmt.tprintf("gqa attention out (%s, K %v, V %v)", shader_name, key_type, value_type)
+	lfm3_expect_close(t, out_got, c.reference, 1e-4, label)
 }
 
 @(test)
 lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 	// Decode: one query token against a full 256-key sliding window.
-	lfm3_run_attention(t, 1, 300, 256, 0, 0, 0x3001)
+	lfm3_run_attention(t, 1, 300, 256, 0, .F32, .F32, 0x3001)
 	// Prefill: five query tokens, sliding window and the attention gate.
-	lfm3_run_attention(t, 5, 300, 256, 1, 0, 0x3002)
+	lfm3_run_attention(t, 5, 300, 256, 1, .F32, .F32, 0x3002)
 	// Full causal attention, gated decode.
-	lfm3_run_attention(t, 1, 17, 0, 1, 0, 0x3003)
+	lfm3_run_attention(t, 1, 17, 0, 1, .F32, .F32, 0x3003)
 	// Full causal prefill reading a packed F16 KV cache.
-	lfm3_run_attention(t, 5, 64, 0, 0, 1, 0x3004)
-	lfm3_run_attention(t, 1, 4098, 0, 1, 1, 0x3005)
-	lfm3_run_attention(t, 1, 1541, 256, 1, 1, 0x3006)
-	lfm3_run_attention(t, 1, 387, 64, 1, 1, 0x3007, "", 64)
+	lfm3_run_attention(t, 5, 64, 0, 0, .F16, .F16, 0x3004)
+	lfm3_run_attention(t, 1, 4098, 0, 1, .F16, .F16, 0x3005)
+	lfm3_run_attention(t, 1, 1541, 256, 1, .F16, .F16, 0x3006)
+	lfm3_run_attention(t, 1, 387, 64, 1, .F16, .F16, 0x3007, "", 64)
+}
+
+// The typed decode kernel reads every KV cache type, mixed K and V types, a
+// wrapped SWA ring, and the paired-head path of long full-attention decode.
+@(test)
+lfm3_gqa_attention_types_match_cpu :: proc(t: ^testing.T) {
+	for dtype in quant.KV_Cache_Type {
+		if dtype == .Auto {
+			continue
+		}
+		lfm3_run_attention(t, 1, 300, 0, 1, dtype, dtype, 0x3200 + u32(dtype))
+		lfm3_run_attention(t, 1, 1541, 256, 1, dtype, dtype, 0x3210 + u32(dtype))
+	}
+	lfm3_run_attention(t, 1, 4098, 0, 1, .Q8_0, .Q8_0, 0x3221)
+	lfm3_run_attention(t, 1, 4098, 0, 1, .Q8_0, .Q4_0, 0x3222)
+	lfm3_run_attention(t, 1, 1541, 256, 0, .F16, .Q8_0, 0x3223)
+	lfm3_run_attention(t, 1, 300, 0, 1, .Q5_1, .IQ4_NL, 0x3224)
+	lfm3_run_attention(t, 1, 300, 0, 1, .BF16, .Q5_0, 0x3225)
+	lfm3_run_attention(t, 1, 387, 64, 1, .Q4_1, .Q8_0, 0x3226, "", 64)
 }
 
 @(test)
 lfm3_prefill_decode_fallback_matches_cpu :: proc(t: ^testing.T) {
-	lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101)
-	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102)
-	lfm3_run_attention(t, 37, 47, 17, 0, 0, 0x3103)
-	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3104, "", 64)
+	lfm3_run_attention(t, 37, 47, 0, 1, .F16, .F16, 0x3101)
+	lfm3_run_attention(t, 37, 47, 17, 1, .F16, .F16, 0x3102)
+	lfm3_run_attention(t, 37, 47, 17, 0, .F32, .F32, 0x3103)
+	lfm3_run_attention(t, 37, 47, 17, 1, .F16, .F16, 0x3104, "", 64)
+	lfm3_run_attention(t, 37, 47, 17, 1, .Q8_0, .Q4_0, 0x3105)
+	lfm3_run_attention(t, 37, 47, 0, 1, .IQ4_NL, .Q5_1, 0x3106, "", 64)
 }
 
 @(test)
 lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
 	shaders := [?]string{"attn_gqa_prefill_values.spv", "attn_gqa_prefill_dim128.spv"}
 	for shader in shaders {
-		lfm3_run_attention(t, 37, 47, 0, 1, 1, 0x3101, shader)
-		lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3102, shader)
-		lfm3_run_attention(t, 37, 47, 17, 0, 0, 0x3103, shader)
-		lfm3_run_attention(t, 37, 1519, 256, 1, 1, 0x3105, shader)
+		lfm3_run_attention(t, 37, 47, 0, 1, .F16, .F16, 0x3101, shader)
+		lfm3_run_attention(t, 37, 47, 17, 1, .F16, .F16, 0x3102, shader)
+		lfm3_run_attention(t, 37, 1519, 256, 1, .F16, .F16, 0x3105, shader)
 	}
-	lfm3_run_attention(t, 37, 47, 17, 1, 1, 0x3104, shaders[0], 64)
+	lfm3_run_attention(t, 37, 47, 17, 1, .F16, .F16, 0x3104, shaders[0], 64)
+}
+
+// The typed prefill kernel reads every KV cache type, mixed K and V types and
+// a wrapped SWA ring.
+@(test)
+lfm3_prefill_types_match_cpu :: proc(t: ^testing.T) {
+	shader :: "attn_gqa_prefill_typed.spv"
+	for dtype in quant.KV_Cache_Type {
+		if dtype == .Auto {
+			continue
+		}
+		lfm3_run_attention(t, 37, 47, 0, 1, dtype, dtype, 0x3300 + u32(dtype), shader)
+		lfm3_run_attention(t, 37, 1519, 256, 1, dtype, dtype, 0x3310 + u32(dtype), shader)
+	}
+	lfm3_run_attention(t, 37, 47, 17, 0, .Q8_0, .Q4_0, 0x3321, shader)
+	lfm3_run_attention(t, 37, 47, 17, 1, .F16, .Q8_0, 0x3322, shader)
+	lfm3_run_attention(t, 37, 47, 17, 1, .Q5_0, .BF16, 0x3323, shader, 64)
+}
+
+// ---------------------------------------------------------------------------
+// Flash-Decoding split attention
+// ---------------------------------------------------------------------------
+
+@(private)
+lfm3_run_attention_split :: proc(
+	t: ^testing.T,
+	rows, start_pos, swa_window, splits: int,
+	key_type, value_type: quant.KV_Cache_Type,
+	seed: u32,
+) {
+	typed := key_type != .F16 || value_type != .F16
+	split_name := typed ? "attn_gqa_split_typed.spv" : "attn_gqa_split.spv"
+	push_size := u32(size_of(Lfm3_Attn_Params))
+	gpu, ok := lfm3_gpu_begin(t, split_name, 6, push_size)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+	if gpu.ctx.caps.subgroup_size != 64 {
+		// The engine runs split decode only on 64-wide subgroups.
+		fmt.printfln("skipping split attention test: subgroup size %d", gpu.ctx.caps.subgroup_size)
+		return
+	}
+	merge, merge_ok := qwen4_pipeline_create(t, &gpu.ctx, "attn_gqa_merge.spv", 6, push_size)
+	if !merge_ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&gpu.ctx, &merge)
+
+	c := lfm3_attn_case_make(rows, start_pos, swa_window, 1, key_type, value_type, seed, LFM3_HEAD_DIM)
+	defer lfm3_attn_case_destroy(&c)
+
+	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, c.q)
+	if !q_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_q)
+	out_host := make([]f32, len(c.reference))
+	defer delete(out_host)
+	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, out_host)
+	if !out_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_out)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.k_cache)
+	if !k_cache_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.v_cache)
+	if !v_cache_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
+	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, c.gate)
+	if !gate_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_gate)
+	partials := make([]f32, rows*LFM3_N_HEAD*splits*(LFM3_HEAD_DIM+2))
+	defer delete(partials)
+	buffer_partials, partials_ok := lfm3_upload_f32(t, &gpu.ctx, partials)
+	if !partials_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_partials)
+
+	params := Lfm3_Attn_Params {
+		n_head_kv    = LFM3_N_HEAD_KV,
+		start_pos    = u32(start_pos),
+		swa_window   = u32(swa_window),
+		kv_ring_mask = c.ring_mask,
+		has_gate     = 1,
+		kv_type_k    = u32(key_type),
+		kv_type_v    = u32(value_type),
+		splits       = u32(splits),
+	}
+	buffers := []^Buffer{&buffer_q, &buffer_out, &buffer_k_cache, &buffer_v_cache, &buffer_gate, &buffer_partials}
+	if !lfm3_dispatch(t, &gpu, buffers, &params, push_size, LFM3_N_HEAD_KV, u32(splits), u32(rows)) {
+		return
+	}
+	if !lfm3_dispatch_pipeline(t, &gpu.ctx, &merge.pipeline, merge.set, buffers, &params, push_size, LFM3_N_HEAD, 4, u32(rows)) {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, len(c.reference))
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+	label := fmt.tprintf("split attention out (%d splits, K %v, V %v)", splits, key_type, value_type)
+	lfm3_expect_close(t, out_got, c.reference, 1e-4, label)
+}
+
+// Split decode reads the binary16 and every typed KV cache, for one decode row
+// and for a verify window, in both partition layouts (paired waves up to 64
+// splits, one wave per key above), mixed K and V types and a wrapped ring.
+@(test)
+lfm3_split_attention_types_match_cpu :: proc(t: ^testing.T) {
+	lfm3_run_attention_split(t, 1, 2047, 0, 32, .F16, .F16, 0x3401)
+	lfm3_run_attention_split(t, 3, 1541, 256, 16, .F16, .F16, 0x3402)
+	for dtype in quant.KV_Cache_Type {
+		if dtype == .Auto || dtype == .F16 {
+			continue
+		}
+		lfm3_run_attention_split(t, 1, 2047, 0, 32, dtype, dtype, 0x3410 + u32(dtype))
+		lfm3_run_attention_split(t, 1, 1541, 256, 16, dtype, dtype, 0x3420 + u32(dtype))
+	}
+	lfm3_run_attention_split(t, 1, 4200, 0, 80, .Q8_0, .Q8_0, 0x3431)
+	lfm3_run_attention_split(t, 4, 2047, 0, 32, .Q8_0, .Q4_0, 0x3432)
+	lfm3_run_attention_split(t, 1, 1541, 256, 16, .F16, .Q8_0, 0x3433)
+	lfm3_run_attention_split(t, 2, 1541, 256, 16, .Q5_1, .IQ4_NL, 0x3434)
 }
 
 // ---------------------------------------------------------------------------

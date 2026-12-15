@@ -165,9 +165,9 @@ options:
   --cache-type-k <type> and --cache-type-v <type> set key and value cache
       precision independently for run (including chat), serve, infer-batch,
       dump-logits, perplexity and bench. Types are case-insensitive.
-      LFM3 CPU supports f32 (default), f16, bf16, q8_0, q4_0, q4_1, q5_0,
-      q5_1 and iq4_nl. Vulkan and Qwen4 support only f16 (default).
-      With --device auto, other formats select the CPU for LFM3.
+      LFM3 supports f32, f16, bf16, q8_0, q4_0, q4_1, q5_0, q5_1 and iq4_nl
+      on both backends (defaults: f32 on the CPU, f16 on Vulkan); block types
+      need a head size that is a multiple of 32. Qwen4 supports only f16.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
   --prefetch-router-q8 is experimental and off by default. For Qwen4 Vulkan

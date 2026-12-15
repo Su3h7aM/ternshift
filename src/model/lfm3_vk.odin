@@ -309,6 +309,11 @@ lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
 // `lfm3_vk_forward_batch_logits` call accepts. It costs `score_batch * vocab_size`
 // floats of VRAM and the same again of mapped host memory, which is why a
 // perplexity run asks for it explicitly and every other caller leaves it at zero.
+//
+// `cache_type_k` and `cache_type_v` choose the KV cache formats (`.Auto` is F16).
+// F16 for both keeps the binary16 kernels and the fused decode; any other pair
+// runs the typed attention variants. Block formats need a head size that is a
+// multiple of 32.
 LFM3_Vk_Options :: struct {
 	max_seq:      int,
 	max_batch:    int,
@@ -316,6 +321,8 @@ LFM3_Vk_Options :: struct {
 	low_priority: bool,
 	score_batch:  int,
 	kv_initial_rows: int,
+	cache_type_k:    quant.KV_Cache_Type,
+	cache_type_v:    quant.KV_Cache_Type,
 	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
@@ -530,6 +537,9 @@ LFM3_Vk_Executor :: struct {
 	state_buffer:   vk.Buffer,
 	state_bytes:    u64,
 	kv_capacity:    int,
+	// cache_type_k and cache_type_v are the KV cache formats, never `.Auto`.
+	cache_type_k:   quant.KV_Cache_Type,
+	cache_type_v:   quant.KV_Cache_Type,
 	conv_buffer:    vk.Buffer,
 	conv_bytes:     u64,
 	logits_buffer:  vk.Buffer,
@@ -628,7 +638,8 @@ Lfm3_Vk_Qk_Params :: struct #packed {
 	n_rot:        u32,
 	pos_base:     u32,
 	has_factors:  u32,
-	kv_cache_f16: u32,
+	kv_type_k:    u32,
+	kv_type_v:    u32,
 	kv_ring_mask: u32,
 	freq_base:    f32,
 	eps:          f32,
@@ -643,7 +654,8 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 	start_pos:    u32,
 	swa_window:   u32,
 	has_gate:     u32,
-	kv_cache_f16: u32,
+	kv_type_k:    u32,
+	kv_type_v:    u32,
 	kv_ring_mask: u32,
 	scale:        f32,
 	n_rot:        u32,
@@ -712,8 +724,8 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 24)
-#assert(size_of(Lfm3_Vk_Qk_Params) == 44)
-#assert(size_of(Lfm3_Vk_Attn_Params) == 64)
+#assert(size_of(Lfm3_Vk_Qk_Params) == 48)
+#assert(size_of(Lfm3_Vk_Attn_Params) == 68)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
 #assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 24)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
@@ -979,6 +991,12 @@ lfm3_vk_init :: proc(
 		lfm3_vk_destroy(ex)
 	}
 
+	ex.cache_type_k = options.cache_type_k == .Auto ? .F16 : options.cache_type_k
+	ex.cache_type_v = options.cache_type_v == .Auto ? .F16 : options.cache_type_v
+	if !lfm3_vk_kv_types_ok(&weights.cfg, ex.cache_type_k, ex.cache_type_v) {
+		return .Invalid_Argument
+	}
+
 	if pool_err := lfm3_vk_create_pool(ex); pool_err != .None {
 		return pool_err
 	}
@@ -1176,9 +1194,15 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
 	lfm3_vk_load_pipeline(ex, "norm_residual.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
-	lfm3_vk_load_pipeline(ex, "qk_norm_rope.spv", 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
-	lfm3_vk_load_pipeline(ex, "attn_gqa_decode.spv", 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
+	typed := lfm3_vk_kv_typed(ex)
+	qk_shader := "qk_norm_rope_typed.spv" if typed else "qk_norm_rope.spv"
+	attn_shader := "attn_gqa_decode_typed.spv" if typed else "attn_gqa_decode.spv"
 	attn_prefill_shader := "attn_gqa_prefill_dim128.spv" if weights.cfg.key_length == 128 else "attn_gqa_prefill_values.spv"
+	if typed {
+		attn_prefill_shader = "attn_gqa_prefill_typed.spv"
+	}
+	lfm3_vk_load_pipeline(ex, qk_shader, 8, size_of(Lfm3_Vk_Qk_Params), &pipes.qk_norm_rope) or_return
+	lfm3_vk_load_pipeline(ex, attn_shader, 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
 	lfm3_vk_load_pipeline(ex, attn_prefill_shader, 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill, true) or_return
 	lfm3_vk_load_pipeline(ex, "shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "argmax_partial.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
@@ -1687,9 +1711,10 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	acts.v = lfm3_vk_alloc_act(ex, &cursor, rows, kv_dim_max)
 	acts.attn_out = lfm3_vk_alloc_act(ex, &cursor, rows, out_dim)
 	acts.attn_gate = lfm3_vk_alloc_act(ex, &cursor, rows, cfg.head_count)
-	if cfg.key_length == 128 && cfg.value_length == 128 && LFM3_VK_KV_CACHE_F16 != 0 &&
+	if cfg.key_length == 128 && cfg.value_length == 128 &&
 	   ex.ctx.caps.subgroup_size == 64 && ex.max_seq >= LFM3_VK_ATTN_SWA_MIN_KEYS {
-		lfm3_vk_load_pipeline(ex, "attn_gqa_split.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_split) or_return
+		split_shader := "attn_gqa_split_typed.spv" if lfm3_vk_kv_typed(ex) else "attn_gqa_split.spv"
+		lfm3_vk_load_pipeline(ex, split_shader, 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_split) or_return
 		lfm3_vk_load_pipeline(ex, "attn_gqa_merge.spv", 6, size_of(Lfm3_Vk_Attn_Params), &ex.pipes.attn_merge) or_return
 		splits := lfm3_vk_attn_split_count(ex, ex.max_seq)
 		acts.attn_partials = lfm3_vk_alloc_act(ex, &cursor, splits * cfg.head_count, cfg.key_length + 2)
@@ -2620,16 +2645,45 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * weight.bytes)
 }
 
-// LFM3_VK_KV_CACHE_F16 selects the packed binary16 device KV cache (two values
-// per uint, packHalf2x16) in every LFM3 kernel that touches it.
+// lfm3_vk_kv_typed reports whether the KV cache needs the typed attention
+// variants: any format other than binary16 for K or V.
 @(private)
-LFM3_VK_KV_CACHE_F16 :: u32(1)
+lfm3_vk_kv_typed :: proc(ex: ^LFM3_Vk_Executor) -> bool {
+	return ex.cache_type_k != .F16 || ex.cache_type_v != .F16
+}
 
-// lfm3_vk_kv_cache_bytes is the size of one K or V cache of a layer: two bytes
-// per element, `max_seq * dim` elements. `dim` is even, so packing is whole words.
+// lfm3_vk_kv_types_ok reports whether a K cache of `key_type` and a V cache of
+// `value_type` can hold the model's heads: block formats need a head size that
+// is a multiple of 32.
+lfm3_vk_kv_types_ok :: proc(cfg: ^LFM3_Config, key_type, value_type: quant.KV_Cache_Type) -> bool {
+	return(
+		quant.kv_device_row_bytes(key_type, cfg.key_length) > 0 &&
+		quant.kv_device_row_bytes(value_type, cfg.value_length) > 0 \
+	)
+}
+
+// lfm3_vk_kv_cache_bytes is the size of `rows` rows of `dim` values of a K or V
+// cache in `dtype`, in the word-aligned device layout (quant.kv_device_row_bytes).
 @(private)
-lfm3_vk_kv_cache_bytes :: proc(max_seq, dim: int) -> u64 {
-	return u64(max_seq) * u64(dim) * 2
+lfm3_vk_kv_cache_bytes :: proc(rows, dim: int, dtype: quant.KV_Cache_Type) -> u64 {
+	return u64(rows) * u64(quant.kv_device_row_bytes(dtype, dim))
+}
+
+// lfm3_vk_kv_tensor_dtype names a KV cache format as a tensor dtype.
+@(private)
+lfm3_vk_kv_tensor_dtype :: proc(dtype: quant.KV_Cache_Type) -> tensor.DType {
+	switch dtype {
+	case .Auto, .F16: return .F16
+	case .F32:        return .F32
+	case .BF16:       return .BF16
+	case .Q8_0:       return .Q8_0
+	case .Q4_0:       return .Q4_0
+	case .Q4_1:       return .Q4_1
+	case .Q5_0:       return .Q5_0
+	case .Q5_1:       return .Q5_1
+	case .IQ4_NL:     return .IQ4_NL
+	}
+	unreachable()
 }
 
 // lfm3_vk_kv_initial_rows is the KV capacity allocated at init: `requested` when
@@ -2682,14 +2736,16 @@ lfm3_vk_layer_kv_rows :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer, capa
 lfm3_vk_kv_tensors :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer, cursor: ^u64, capacity: int) -> (k, v: Gpu_Tensor) {
 	rows, ring_mask := lfm3_vk_layer_kv_rows(ex, layer, capacity)
 	layer.kv_ring_mask = ring_mask
-	dim := layer.n_head_kv * ex.cfg.value_length
-	bytes := lfm3_vk_kv_cache_bytes(rows, dim)
+	k_dim := layer.n_head_kv * ex.cfg.key_length
+	v_dim := layer.n_head_kv * ex.cfg.value_length
+	k_bytes := lfm3_vk_kv_cache_bytes(rows, k_dim, ex.cache_type_k)
+	v_bytes := lfm3_vk_kv_cache_bytes(rows, v_dim, ex.cache_type_v)
 	cursor^ = lfm3_vk_align_up(cursor^, 256)
-	k = Gpu_Tensor{offset = cursor^, bytes = bytes, rows = rows, cols = dim, dtype = .F16, space = .State}
-	cursor^ += bytes
+	k = Gpu_Tensor{offset = cursor^, bytes = k_bytes, rows = rows, cols = k_dim, dtype = lfm3_vk_kv_tensor_dtype(ex.cache_type_k), space = .State}
+	cursor^ += k_bytes
 	cursor^ = lfm3_vk_align_up(cursor^, 256)
-	v = Gpu_Tensor{offset = cursor^, bytes = bytes, rows = rows, cols = dim, dtype = .F16, space = .State}
-	cursor^ += bytes
+	v = Gpu_Tensor{offset = cursor^, bytes = v_bytes, rows = rows, cols = v_dim, dtype = lfm3_vk_kv_tensor_dtype(ex.cache_type_v), space = .State}
+	cursor^ += v_bytes
 	return
 }
 
@@ -2705,8 +2761,8 @@ lfm3_vk_kv_row_bytes :: proc(ex: ^LFM3_Vk_Executor) -> u64 {
 		if ring_mask != 0 {
 			continue
 		}
-		dim := layer.n_head_kv * ex.cfg.value_length
-		total += 2 * lfm3_vk_kv_cache_bytes(1, dim)
+		total += lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * ex.cfg.key_length, ex.cache_type_k)
+		total += lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * ex.cfg.value_length, ex.cache_type_v)
 	}
 	return total
 }
@@ -2833,7 +2889,8 @@ lfm3_vk_dispatch_qk_norm :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, la
 		n_rot        = u32(cfg.rope_dim),
 		pos_base     = u32(pos),
 		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
-		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		kv_type_k    = u32(ex.cache_type_k),
+		kv_type_v    = u32(ex.cache_type_v),
 		kv_ring_mask = layer.kv_ring_mask,
 		freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
 		eps          = cfg.rms_epsilon,
@@ -2861,7 +2918,8 @@ lfm3_vk_dispatch_attn :: proc(
 		start_pos    = u32(pos),
 		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
-		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		kv_type_k    = u32(ex.cache_type_k),
+		kv_type_v    = u32(ex.cache_type_v),
 		kv_ring_mask = layer.kv_ring_mask,
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 		n_rot        = u32(cfg.rope_dim),
@@ -2878,7 +2936,7 @@ lfm3_vk_dispatch_attn :: proc(
 		visible = min(visible, int(params.swa_window))
 		command.profile_name = "attn_gqa_decode.spv (SWA)"
 	}
-	kv_bytes := u64(visible) * u64(layer.n_head_kv) * u64(cfg.key_length + cfg.value_length) * size_of(u16)
+	kv_bytes := u64(visible) * (layer.k_cache.bytes + layer.v_cache.bytes) / u64(max(layer.k_cache.rows, 1))
 	vk.cmd_dispatch(command, u32(tokens * cfg.head_count), read_bytes = kv_bytes)
 }
 
@@ -2923,6 +2981,8 @@ lfm3_vk_dispatch_attn_split :: proc(
 		swa_window   = u32(window),
 		kv_ring_mask = layer.kv_ring_mask,
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
+		kv_type_k    = u32(ex.cache_type_k),
+		kv_type_v    = u32(ex.cache_type_v),
 		splits       = splits,
 	}
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
@@ -2936,7 +2996,7 @@ lfm3_vk_dispatch_attn_split :: proc(
 		}
 		visible_sum += u64(keys)
 	}
-	kv_bytes := visible_sum * u64(params.n_head_kv) * 128 * 2 * size_of(u16)
+	kv_bytes := visible_sum * (layer.k_cache.bytes + layer.v_cache.bytes) / u64(max(layer.k_cache.rows, 1))
 	vk.cmd_dispatch(command, params.n_head_kv, splits, u32(tokens), read_bytes = kv_bytes)
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_merge)
@@ -2990,7 +3050,8 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 		start_pos    = u32(pos),
 		swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
-		kv_cache_f16 = LFM3_VK_KV_CACHE_F16,
+		kv_type_k    = u32(ex.cache_type_k),
+		kv_type_v    = u32(ex.cache_type_v),
 		kv_ring_mask = layer.kv_ring_mask,
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 	}
@@ -3183,7 +3244,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			// attention dispatch: one dispatch and one barrier fewer per layer.
 			split_min := LFM3_VK_ATTN_SWA_MIN_KEYS if layer.kind == .SWA_Attn else LFM3_VK_ATTN_SPLIT_MIN_KEYS
 			split_attn := tokens == 1 && pos + 1 >= split_min && lfm3_vk_attn_split_layer(ex, layer)
-			fused_attn := !split_attn && !ex.unfused_qk_attn && lfm3_vk_attn_fused_ok(cfg, tokens)
+			fused_attn := !split_attn && !ex.unfused_qk_attn && !lfm3_vk_kv_typed(ex) && lfm3_vk_attn_fused_ok(cfg, tokens)
 			if !fused_attn {
 				lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
 				lfm3_vk_dispatch_qk_norm(ex, command, layer, tokens, pos)

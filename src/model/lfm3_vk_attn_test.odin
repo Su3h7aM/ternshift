@@ -26,6 +26,7 @@ import "core:slice"
 import "core:testing"
 import "vendor:vulkan"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -79,7 +80,7 @@ vk_attn_harness_begin :: proc(t: ^testing.T, h: ^Vk_Attn_Harness) -> bool {
 		fmt.printfln("skipping device test: %s", vk.vk_error_string(err))
 		return false
 	}
-	shader, shader_err := vk.load_shader("attn_gqa_prefill.spv", ctx = &h.ctx)
+	shader, shader_err := vk.load_shader("attn_gqa_prefill_typed.spv", ctx = &h.ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping device test: %s; run `mise run shaders` first",
@@ -99,7 +100,7 @@ vk_attn_harness_begin :: proc(t: ^testing.T, h: ^Vk_Attn_Harness) -> bool {
 		testing.expectf(
 			t,
 			false,
-			"attn_gqa_prefill.spv: %s",
+			"attn_gqa_prefill_typed.spv: %s",
 			vk.vk_error_string(pipeline_err),
 		)
 		vk_attn_harness_destroy(h)
@@ -375,6 +376,8 @@ vk_attn_test_case :: proc(
 		start_pos  = u32(start_pos),
 		swa_window = u32(test_case.swa),
 		has_gate   = 1,
+		kv_type_k  = u32(quant.KV_Cache_Type.F32),
+		kv_type_v  = u32(quant.KV_Cache_Type.F32),
 		scale      = 1.0 / math.sqrt_f32(f32(head_dim)),
 	}
 	if !vk_attn_test_record(t, h, params, vk_attn_test_groups(n_head, tokens)) {
@@ -535,6 +538,8 @@ test_lfm3_vk_attn_prefill_bench :: proc(t: ^testing.T) {
 			start_pos  = 0,
 			swa_window = u32(swa),
 			has_gate   = 1,
+			kv_type_k  = u32(quant.KV_Cache_Type.F32),
+			kv_type_v  = u32(quant.KV_Cache_Type.F32),
 			scale      = 1.0 / math.sqrt_f32(f32(head_dim)),
 		}
 		vk.cmd_push_constants(&command, &harness.pipeline, &params, size_of(params))

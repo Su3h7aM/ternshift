@@ -51,6 +51,74 @@ kv_row_bytes :: proc(dtype: KV_Cache_Type, dim: int) -> int {
 	unreachable()
 }
 
+// Device KV cache layout.
+//
+// The Vulkan KV cache stores each row as the GGML type does, except that every
+// 32-value block is padded to whole u32 words: Q8_0, Q4_0, Q5_0 and IQ4_NL put
+// two zero bytes after the 16-bit scale (36, 20, 24 and 20 bytes per block),
+// while Q4_1 and Q5_1 (20 and 24 bytes) and the float types are already aligned.
+// Shader threads that store adjacent blocks then never write the same word. The
+// values decode to exactly the GGML ones. The shaders in shaders/lib/attn_core.bento
+// read and write this layout; it never leaves the device.
+
+// kv_device_padded reports whether `dtype` pads its 16-bit block scale to a word.
+kv_device_padded :: proc(dtype: KV_Cache_Type) -> bool {
+	#partial switch dtype {
+	case .Q8_0, .Q4_0, .Q5_0, .IQ4_NL:
+		return true
+	}
+	return false
+}
+
+// kv_device_row_bytes is the device size of `dim` values of `dtype`, or 0 when
+// `dim` cannot be stored in `dtype` (a block type needs `dim % 32 == 0`).
+kv_device_row_bytes :: proc(dtype: KV_Cache_Type, dim: int) -> int {
+	bytes := kv_row_bytes(dtype, dim)
+	if bytes > 0 && kv_device_padded(dtype) {
+		bytes += 2*(dim/QK8_0)
+	}
+	return bytes
+}
+
+// kv_row_to_device converts one GGML row `src` of `dtype` to the device layout in
+// `dst`, which is kv_device_row_bytes long.
+kv_row_to_device :: proc(dtype: KV_Cache_Type, src, dst: []u8) {
+	if !kv_device_padded(dtype) {
+		assert(len(src) == len(dst))
+		copy(dst, src)
+		return
+	}
+	stride := kv_row_bytes(dtype, QK8_0)
+	blocks := len(src)/stride
+	assert(len(src) == blocks*stride && len(dst) == blocks*(stride+2))
+	for block in 0 ..< blocks {
+		from := src[block*stride:][:stride]
+		to := dst[block*(stride+2):][:stride+2]
+		copy(to[:2], from[:2])
+		to[2], to[3] = 0, 0
+		copy(to[4:], from[2:])
+	}
+}
+
+// kv_row_from_device converts one device row `src` of `dtype` back to the GGML
+// layout in `dst`, which is kv_row_bytes long.
+kv_row_from_device :: proc(dtype: KV_Cache_Type, src, dst: []u8) {
+	if !kv_device_padded(dtype) {
+		assert(len(src) == len(dst))
+		copy(dst, src)
+		return
+	}
+	stride := kv_row_bytes(dtype, QK8_0)
+	blocks := len(dst)/stride
+	assert(len(dst) == blocks*stride && len(src) == blocks*(stride+2))
+	for block in 0 ..< blocks {
+		from := src[block*(stride+2):][:stride+2]
+		to := dst[block*stride:][:stride]
+		copy(to[:2], from[:2])
+		copy(to[2:], from[4:])
+	}
+}
+
 @(private)
 iq4_code :: proc(value: f32) -> int {
 	low, high := 0, 15
