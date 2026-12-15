@@ -103,6 +103,11 @@ usage:
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
       [--slab-limit N]
       Serve the OpenAI chat and completion APIs over HTTP (see serve below).
+  ternshift serve --models-dir <dir> [--models-preset <file.ini>] [--models-max 1]
+      [--no-models-autoload] [--host 127.0.0.1] [--port 8080] [--api-key <key>]
+      Router: list the models of a directory, start each on demand as its own
+      instance and forward requests to the model they name (see serve below).
+      Every other serve option is passed on to the instances.
   ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
       [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--draft N]
@@ -200,6 +205,17 @@ options:
       --top-p, --repeat-penalty and --seed are defaults a request can
       override. --api-key (or TERNSHIFT_API_KEY) requires
       "Authorization: Bearer <key>". --alias names the model in responses.
+  serve without a model file is llama.cpp's router mode. GET /models lists
+      the models and their status (unloaded, loading, loaded); POST
+      /models/load and /models/unload (?wait=1) take {"model": "<id>"}; GET
+      /models/sse streams status changes. A chat or completion request names
+      its model in "model" and loads it when needed (?autoload=false refuses
+      instead); GET /props?model=<id> reaches an instance. --models-max
+      (default 1) is how many models stay loaded: the least recently used
+      idle one is unloaded to make room. A model is a .gguf file or a
+      subdirectory of --models-dir, or a [section] of --models-preset (an INI
+      file whose keys are serve options, [*] for all models, plus
+      load-on-startup, stop-timeout and model).
   --temp 0 selects greedy sampling and disables every other filter.
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
@@ -217,7 +233,7 @@ PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "no-models-autoload", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"

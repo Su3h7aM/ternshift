@@ -113,6 +113,23 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 - Requests run one at a time. A prompt that extends the previous one only runs its new tokens. On Qwen4 with Vulkan, a checkpoint at the end of each prompt also lets the next turn of a conversation resume there.
 - `--temp`, `--top-k`, `--top-p`, `--repeat-penalty` and `--seed` are defaults that a request can override. `--api-key` (or `TERNSHIFT_API_KEY`) requires `Authorization: Bearer <key>`. The server listens on `127.0.0.1` unless you pass `--host`.
 
+### Several models: router mode
+
+Started without a model file, `ternshift serve` is a router like `llama-server`'s router mode. It starts one `ternshift serve` instance per model, on demand, and forwards each request to the instance named by its `"model"` field, so a client that works with `llama-server` only needs another URL:
+
+```sh
+build/ternshift serve --models-dir ~/models --models-preset models.ini --models-max 1 --port 8080
+curl -X POST http://127.0.0.1:8080/models/load -d '{"model":"my-model"}'
+curl http://127.0.0.1:8080/models
+```
+
+- A model is a `.gguf` file in `--models-dir` (named after the file), a subdirectory of it (named after the directory; the first shard is the model, `mmproj*` files are skipped) or a section of the `--models-preset` INI file. Keys are `serve` options without the dashes (`c` and `t` are short for `ctx` and `threads`), `[*]` applies to every model, and `model`, `load-on-startup` and `stop-timeout` steer the router. Options on the router's own command line win over the preset and reach every instance.
+- `GET /models` (also `/v1/models`) lists each model with its `status` (`unloaded`, `loading` or `loaded`, plus `failed` and `exit_code` after a crash). `POST /models/load` and `POST /models/unload` (`?wait=1` waits for the exit) take `{"model": "<id>"}`. `GET /models/sse` streams status changes. `GET /models?reload=1` picks up new files.
+- A chat or completion request without a loaded model starts it and waits (`?autoload=false` or `--no-models-autoload` answers 400 instead). `GET /props?model=<id>` reaches an instance.
+- `--models-max` (default 1) bounds the loaded models. A ternshift instance claims the device, so the default is lower than llama.cpp's 4. The least recently used idle model is unloaded to make room. A model that is serving a request is never unloaded.
+- Each instance is a separate process on a loopback port, protected by a key only the router knows, so a crash or a GPU failure in one model leaves the router and the other models up. Stopping the router with SIGINT stops them too.
+- Not provided: the Hugging Face cache and downloads (`POST /models`, `DELETE /models`), the memory-based unloading of `--models-memory-margin`, and the `llama service` socket.
+
 ## Architecture in brief
 
 | Tier | Storage | Role |

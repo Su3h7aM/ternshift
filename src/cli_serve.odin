@@ -67,6 +67,8 @@ Serve_Job :: struct {
 // Serve_Config holds what the command line set for every request.
 Serve_Config :: struct {
 	model_name: string,
+	model_path: string,
+	eos:        string,
 	api_key:    string,
 	template:   chat.Template,
 	bos:        string,
@@ -117,6 +119,10 @@ serve_options :: proc(args: []string) -> Options {
 			"top-p",
 			"repeat-penalty",
 			"seed",
+			"models-dir",
+			"models-preset",
+			"models-max",
+			"no-models-autoload",
 		},
 	)
 }
@@ -126,6 +132,10 @@ serve_options :: proc(args: []string) -> Options {
 command_serve :: proc(args: []string) {
 	options := serve_options(args)
 	defer options_destroy(&options)
+	if len(options.positional) == 0 {
+		command_router(&options)
+		return
+	}
 	path := model_path(&options)
 	host := option_string(&options, "host", "127.0.0.1")
 	port := option_int(&options, "port", 8080)
@@ -166,6 +176,7 @@ command_serve :: proc(args: []string) {
 	defer destroy_session(session)
 	state.session = session
 	state.config.model_name = option_string(&options, "alias", file_stem(path))
+	state.config.model_path = path
 	switch session.arch {
 	case .Qwen4:
 		state.config.template = .Qwen4
@@ -175,6 +186,9 @@ command_serve :: proc(args: []string) {
 	config := &session.tokenizer.config
 	if config.bos_id >= 0 && int(config.bos_id) < len(config.tokens) {
 		state.config.bos = config.tokens[config.bos_id]
+	}
+	if config.eos_id >= 0 && int(config.eos_id) < len(config.tokens) {
+		state.config.eos = config.tokens[config.eos_id]
 	}
 	append(&state.stop_ids, config.eos_id)
 	for name in ([]string{CHAT_IM_END, "<|endoftext|>"}) {
@@ -463,23 +477,54 @@ serve_respond_error :: proc(response: ^http.Response, status: http.Status, messa
 	serve_respond_json(response, status, serve_error_json(status, message, kind))
 }
 
+// serve_models_json answers GET /v1/models in llama-server's shape: the
+// `data` list the OpenAI clients read, and the `models` list the Ollama style
+// clients read.
 @(private)
 serve_models_json :: proc(state: ^Serve_State, allocator := context.allocator) -> string {
 	builder := strings.builder_make(allocator)
-	strings.write_string(&builder, `{"object":"list","data":[{"id":`)
+	strings.write_string(&builder, `{"models":[{"name":`)
 	chat.json_write_string(&builder, state.config.model_name)
-	fmt.sbprintf(&builder, `,"object":"model","created":%d,"owned_by":"ternshift","meta":{{"n_ctx":%d,"n_vocab":%d}}}}]}}`,
-		time.to_unix_seconds(time.now()), state.session.ctx, session_vocab_size(state.session))
+	strings.write_string(&builder, `,"model":`)
+	chat.json_write_string(&builder, state.config.model_name)
+	strings.write_string(
+		&builder,
+		`,"modified_at":"","size":"","digest":"","type":"model","description":"","tags":[""],"capabilities":["completion"],"parameters":"","details":{"parent_model":"","format":"gguf","family":"","families":[""],"parameter_size":"","quantization_level":""}}],"object":"list","data":[{"id":`,
+	)
+	chat.json_write_string(&builder, state.config.model_name)
+	fmt.sbprintf(
+		&builder,
+		`,"aliases":[],"tags":[],"object":"model","architecture":{{"input_modalities":["text"],"output_modalities":["text"]}},"created":%d,"owned_by":"ternshift","meta":{{"n_vocab":%d,"n_ctx":%d}}}}]}}`,
+		i64(time.to_unix_seconds(time.now())),
+		session_vocab_size(state.session),
+		state.session.ctx,
+	)
 	return strings.to_string(builder)
 }
 
+// serve_props_json answers GET /props with the fields llama-server reports
+// for a single model.
 @(private)
 serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) -> string {
 	builder := strings.builder_make(allocator)
 	strings.write_string(&builder, `{"model_alias":`)
 	chat.json_write_string(&builder, state.config.model_name)
-	fmt.sbprintf(&builder, `,"total_slots":1,"default_generation_settings":{{"n_ctx":%d,"params":{{"temperature":%v,"top_k":%d,"top_p":%v,"repeat_penalty":%v}}}}}}`,
-		state.session.ctx, state.config.defaults.temp, state.config.defaults.top_k, state.config.defaults.top_p, state.config.defaults.repeat_penalty)
+	strings.write_string(&builder, `,"model_path":`)
+	chat.json_write_string(&builder, state.config.model_path)
+	fmt.sbprintf(
+		&builder,
+		`,"total_slots":1,"default_generation_settings":{{"n_ctx":%d,"params":{{"temperature":%v,"top_k":%d,"top_p":%v,"repeat_penalty":%v}}}}`,
+		state.session.ctx,
+		state.config.defaults.temp,
+		state.config.defaults.top_k,
+		state.config.defaults.top_p,
+		state.config.defaults.repeat_penalty,
+	)
+	strings.write_string(&builder, `,"modalities":{"vision":false,"video":false,"audio":false},"endpoint_slots":false,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
+	chat.json_write_string(&builder, state.config.bos)
+	strings.write_string(&builder, `,"eos_token":`)
+	chat.json_write_string(&builder, state.config.eos)
+	strings.write_string(&builder, `,"build_info":"ternshift","is_sleeping":false}`)
 	return strings.to_string(builder)
 }
 

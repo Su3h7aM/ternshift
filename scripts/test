@@ -46,7 +46,7 @@ if [ "$models" = 1 ]; then
 fi
 # shellcheck disable=SC2086
 odin test src $flags
-for package in src/* src/shokado/ir src/shokado/sbc src/shokado/bento src/shokado/link src/shokado/spirv; do
+for package in src/* src/http/client src/shokado/ir src/shokado/sbc src/shokado/bento src/shokado/link src/shokado/spirv; do
 	[ -d "$package" ] || continue
 	set -- "$package"/*_test.odin
 	[ -f "$1" ] || continue
