@@ -39,11 +39,13 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 		if .SROA in flags && opt_sroa(mod, function, scratch) && .Mem2Reg in flags {
 			opt_mem2reg(mod, function, cfg, scratch)
 		}
-		if .Fold in flags { opt_scalar(mod, function, cfg, scratch, opt_fold) }
-		if .Algebra in flags { opt_scalar(mod, function, cfg, scratch, opt_algebra) }
-		if .CSE in flags { opt_cse(function, cfg, scratch) }
-		if .Local_Memory in flags { opt_local_memory(mod, function, scratch) }
-		if .Fold in flags { opt_scalar(mod, function, cfg, scratch, opt_fold) }
+		for pass in 0..<2 {
+			if pass == 1 && .Local_Memory in flags { opt_local_memory(mod, function, scratch) }
+			if .Fold in flags { opt_scalar(mod, function, cfg, scratch, opt_fold) }
+			if .Algebra in flags { opt_scalar(mod, function, cfg, scratch, opt_algebra) }
+			if .CSE in flags { opt_cse(function, cfg, scratch) }
+		}
+		if .Fold in flags { opt_fold_selections(mod, function, scratch) }
 		if .DCE in flags { opt_dce(function, scratch) }
 		ir.function_compact(function, scratch)
 	}

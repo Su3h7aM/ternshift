@@ -277,6 +277,78 @@ test_opt_mem2reg_loop_and_sroa :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_opt_post_memory_algebra_cse :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	ref := ir.type_intern(&mod.types, ir.Ref{word, .Thread, .Read_Write})
+	entry, builder := opt_test_function(&mod, word, {word})
+	input := ir.block_get(builder.function, builder.block).params[0].value
+	local := opt_test_emit(&builder, .ALLOCA, ref, {word})
+	ir.builder_emit(&builder, .STORE, 0, {local, intern_lane(&mod, word, 0)})
+	loaded := opt_test_emit(&builder, .LOAD, word, {local})
+	shift := opt_test_emit(&builder, .ISHL, word, {input, loaded})
+	mask := intern_lane(&mod, word, 15)
+	first := opt_test_emit(&builder, .BAND, word, {input, mask})
+	second := opt_test_emit(&builder, .BAND, word, {shift, mask})
+	sum := opt_test_emit(&builder, .IADD, word, {first, second})
+	ir.builder_terminate(&builder, .RETURN, {sum})
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Local_Memory, .Fold, .Algebra, .CSE, .DCE}))
+	testing.expect_value(t, opt_test_count(builder.function, .ISHL), 0)
+	testing.expect_value(t, opt_test_count(builder.function, .BAND), 1)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_fold_selection_in_loop :: proc(t: ^testing.T) {
+	for condition in 0..<2 {
+		mod: ir.Module
+		ir.module_init(&mod)
+		defer ir.module_destroy(&mod)
+		word := ir.type_intern(&mod.types, ir.Scalar.U32)
+		boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+		entry, builder := opt_test_function(&mod, word)
+		header := ir.builder_block(&builder)
+		body := ir.builder_block(&builder)
+		left := ir.builder_block(&builder)
+		right := ir.builder_block(&builder)
+		merge := ir.builder_block(&builder)
+		latch := ir.builder_block(&builder)
+		exit := ir.builder_block(&builder)
+		ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+		ir.builder_position(&builder, header)
+		ir.builder_loop(&builder, {target = body}, exit, latch)
+		ir.builder_position(&builder, body)
+		one := intern_lane(&mod, word, 1)
+		two := intern_lane(&mod, word, 2)
+		ir.builder_if(&builder, intern_lane(&mod, boolean, u64(condition)), {left, {one}}, {right, {two}}, merge)
+		for arm in ([2]ir.Block_Id{left, right}) {
+			ir.builder_position(&builder, arm)
+			value := ir.builder_param(&builder, word)
+			ir.builder_terminate(&builder, .YIELD, edges = {{merge, {value}}})
+		}
+		ir.builder_position(&builder, merge)
+		result := ir.builder_param(&builder, word)
+		ir.builder_terminate(&builder, .BREAK, edges = {{exit, {result}}})
+		ir.builder_position(&builder, latch)
+		ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+		ir.builder_position(&builder, exit)
+		output := ir.builder_param(&builder, word)
+		ir.builder_terminate(&builder, .RETURN, {output})
+		opt_test_verify(t, &mod)
+		testing.expect(t, optimize(&mod, entry, {.Fold, .DCE}))
+		testing.expect_value(t, len(builder.function.blocks), 7)
+		testing.expect_value(t, opt_test_count(builder.function, .IF), 0)
+		testing.expect_value(t, opt_test_count(builder.function, .YIELD), 0)
+		selected := ir.block_get(builder.function, body).edges[0]
+		testing.expect_value(t, selected.arguments[0], ir.Operand(one if condition == 1 else two))
+		opt_test_verify(t, &mod)
+	}
+}
+
+@(test)
 test_opt_local_memory_respects_escaping_refs :: proc(t: ^testing.T) {
 	mod: ir.Module
 	ir.module_init(&mod)

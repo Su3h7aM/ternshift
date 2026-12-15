@@ -391,14 +391,13 @@ export fn load_kv1(const fmt: KvFormat, cache: &storage [array; _]u32, base: u32
 	}
 }
 
-// kv_code is the quantized code of `value` in a block with step `scale`, minimum
-// `offset` and code bias `bias`, as quant.quantize_kv_row picks it.
-fn kv_code(value: f32, scale: f32, offset: f32, bias: f32, levels: f32, kind: u32) -> u32 {
+// kv_code rounds halfway values away from zero like quant.quantize_kv_row.
+fn kv_code(const fmt: KvFormat, value: f32, scale: f32, offset: f32) -> u32 {
 	if scale == 0.0 {
 		return 0;
 	}
 	let scaled = (value - offset) / scale;
-	if kind == KV_IQ4_NL {
+	const if fmt == .IQ4_NL {
 		let low: u32 = 0;
 		let high: u32 = 15;
 		for let step: u32 = 0; step < 4; step += 1 {
@@ -413,102 +412,207 @@ fn kv_code(value: f32, scale: f32, offset: f32, bias: f32, levels: f32, kind: u3
 		}
 		return low;
 	}
-	return std::clamp(std::round(scaled) + bias, 0.0, levels - 1.0) as u32;
+	let whole = std::trunc(scaled);
+	let rounded = std::abs(scaled - whole) >= 0.5 ? whole + (scaled < 0.0 ? -1.0 : 1.0) : whole;
+	const if fmt == .Q8_0 {
+		return (rounded as i32 as u32) & 255;
+	} else const if fmt == .Q5_0 {
+		return std::clamp(rounded + 16.0, 0.0, 31.0) as u32;
+	} else const if fmt == .Q5_1 {
+		return std::clamp(rounded, 0.0, 31.0) as u32;
+	} else const if fmt == .Q4_0 {
+		return std::clamp(rounded + 8.0, 0.0, 15.0) as u32;
+	} else {
+		return std::clamp(rounded, 0.0, 15.0) as u32;
+	}
 }
 
-// store_kv_block quantizes the 32 values `row[first..first+32]` into the block
-// at word `word`, choosing scales and codes as quant.quantize_kv_row does.
-fn store_kv_block(cache: &storage [array; _]u32, row: &workgroup [array; 256]f32, first: u32, word: u32, kind: u32) {
-	let low = row[first];
-	let high = low;
-	for let i: u32 = 1; i < 32; i += 1 {
-		low = std::min(low, row[first + i]);
-		high = std::max(high, row[first + i]);
-	}
-	if kind == KV_Q8_0 {
-		let step = std::max(std::abs(low), std::abs(high)) / 127.0;
-		cache[word] = std::pack_half2x16(f32x2 { step, 0.0 });
-		for let w: u32 = 0; w < 8; w += 1 {
-			let packed: u32 = 0;
-			for let b: u32 = 0; b < 4; b += 1 {
-				let q: i32 = 0;
-				if step != 0.0 {
-					q = std::round(row[first + w * 4 + b] / step) as i32;
-				}
-				packed = packed | (((q as u32) & 0xff) << (b * 8));
-			}
-			cache[word + 1 + w] = packed;
-		}
-		return;
-	}
-	let wide = kind == KV_Q5_0 || kind == KV_Q5_1;
-	let levels: f32 = wide ? 32.0 : 16.0;
+fn kv_header(const fmt: KvFormat, low: f32, high: f32) -> f32x2 {
 	let peak = std::abs(low) > std::abs(high) ? low : high;
-	let bias = levels * 0.5;
-	let scale = -peak / bias;
-	let offset: f32 = 0.0;
-	if kind == KV_Q4_1 || kind == KV_Q5_1 {
-		bias = 0.0;
-		offset = low;
-		scale = (high - low) / (levels - 1.0);
-	} else if kind == KV_IQ4_NL {
-		scale = -peak / 127.0;
-	}
-	let minimum = (kind == KV_Q4_1 || kind == KV_Q5_1) ? offset : 0.0;
-	cache[word] = std::pack_half2x16(f32x2 { scale, minimum });
-	let first_code: u32 = wide ? 2 : 1;
-	let upper: u32 = 0;
-	for let w: u32 = 0; w < 4; w += 1 {
-		let packed: u32 = 0;
-		for let b: u32 = 0; b < 4; b += 1 {
-			let j = w * 4 + b;
-			let lo = kv_code(row[first + j], scale, offset, bias, levels, kind);
-			let hi = kv_code(row[first + j + 16], scale, offset, bias, levels, kind);
-			packed = packed | (((lo & 15) | ((hi & 15) << 4)) << (b * 8));
-			upper = upper | (((lo >> 4) & 1) << j) | (((hi >> 4) & 1) << (j + 16));
-		}
-		cache[word + first_code + w] = packed;
-	}
-	if wide {
-		cache[word + 1] = upper;
+	const if fmt == .Q8_0 {
+		return f32x2 { std::abs(peak) / 127.0, 0.0 };
+	} else const if fmt == .Q4_1 {
+		return f32x2 { (high - low) / 15.0, low };
+	} else const if fmt == .Q5_1 {
+		return f32x2 { (high - low) / 31.0, low };
+	} else const if fmt == .IQ4_NL {
+		return f32x2 { -peak / 127.0, 0.0 };
+	} else const if fmt == .Q5_0 {
+		return f32x2 { -peak / 16.0, 0.0 };
+	} else {
+		return f32x2 { -peak / 8.0, 0.0 };
 	}
 }
 
-// store_kv_typed stores the `width` values of `row` as the head at word `base`
-// in format `kind`. Every lane of the 64-lane group calls it.
-export fn store_kv_typed(
+fn store_kv_block(
+	const fmt: KvFormat, const shuffle: b32,
+	cache: &storage [array; _]u32, row: &workgroup [array; 256]f32,
+	first: u32, word: u32, j: u32, active: b32,
+) {
+	let a: f32 = 0.0;
+	let b: f32 = 0.0;
+	thread if active {
+		a = row[first + j];
+		b = row[first + j + 16];
+	}
+	let low = std::min(a, b);
+	let high = std::max(a, b);
+	let header = f32x2 { 0.0, 0.0 };
+	const if shuffle {
+		const for let bit: u32 = 0; bit < 4; bit += 1 {
+			low = std::min(low, std::simdgroup_shuffle_xor(low, 1 << bit));
+			high = std::max(high, std::simdgroup_shuffle_xor(high, 1 << bit));
+		}
+		thread if j == 0 { header = kv_header(fmt, low, high); }
+		header = std::simdgroup_shuffle_xor(header, j);
+	} else {
+		row[first + j] = low;
+		row[first + j + 16] = high;
+		subgroups::wg_barrier();
+		const for let bit: u32 = 0; bit < 4; bit += 1 {
+			let step: u32 = 8 >> bit;
+			thread if j < step {
+				low = std::min(low, row[first + j + step]);
+				high = std::max(high, row[first + j + 16 + step]);
+				row[first + j] = low;
+				row[first + j + 16] = high;
+			}
+			subgroups::wg_barrier();
+		}
+		thread if j == 0 {
+			header = kv_header(fmt, low, high);
+			row[first] = header.x;
+			row[first + 16] = header.y;
+		}
+		subgroups::wg_barrier();
+		header = f32x2 { row[first], row[first + 16] };
+		subgroups::wg_barrier();
+	}
+	thread if active && j == 0 { cache[word] = std::pack_half2x16(header); }
+	let lo = kv_code(fmt, a, header.x, header.y);
+	let hi = kv_code(fmt, b, header.x, header.y);
+	let shift = (j & 3) * 8;
+	let packed = ((lo & 15) | ((hi & 15) << 4)) << shift;
+	let second: u32 = 0;
+	const if fmt == .Q8_0 {
+		packed = lo << shift;
+		second = hi << shift;
+	} else const if fmt == .Q5_0 || fmt == .Q5_1 {
+		second = ((lo >> 4) | ((hi >> 4) << 16)) << j;
+	}
+	const if shuffle {
+		const for let bit: u32 = 0; bit < 2; bit += 1 {
+			packed = packed | std::simdgroup_shuffle_xor(packed, 1 << bit);
+			const if fmt == .Q8_0 || fmt == .Q5_0 || fmt == .Q5_1 {
+				second = second | std::simdgroup_shuffle_xor(second, 1 << bit);
+			}
+		}
+		const if fmt == .Q5_0 || fmt == .Q5_1 {
+			second = second | std::simdgroup_shuffle_xor(second, 4);
+			second = second | std::simdgroup_shuffle_xor(second, 8);
+		}
+	} else {
+		row[first + j] = std::uint_bits_to_float(packed);
+		row[first + j + 16] = std::uint_bits_to_float(second);
+		subgroups::wg_barrier();
+		thread if (j & 3) == 0 {
+			const for let off: u32 = 1; off < 4; off += 1 {
+				packed = packed | std::float_bits_to_uint(row[first + j + off]);
+				const if fmt == .Q8_0 {
+					second = second | std::float_bits_to_uint(row[first + j + 16 + off]);
+				}
+			}
+		}
+		const if fmt == .Q5_0 || fmt == .Q5_1 {
+			thread if j == 0 {
+				const for let off: u32 = 1; off < 16; off += 1 {
+					second = second | std::float_bits_to_uint(row[first + 16 + off]);
+				}
+			}
+		}
+	}
+	thread if active && (j & 3) == 0 {
+		const if fmt == .Q5_0 || fmt == .Q5_1 {
+			cache[word + 2 + (j >> 2)] = packed;
+			if j == 0 { cache[word + 1] = second; }
+		} else {
+			cache[word + 1 + (j >> 2)] = packed;
+			const if fmt == .Q8_0 { cache[word + 5 + (j >> 2)] = second; }
+		}
+	}
+}
+
+fn store_kv_fixed(
+	const fmt: KvFormat,
 	cache: &storage [array; _]u32,
 	row: &workgroup [array; 256]f32,
-	base: u32, width: u32, lane: u32, kind: u32,
-) {
-	if kind == KV_F32 {
+	base: u32, width: u32, lane: u32,
+) with (simd: std::SimdGroup) {
+	const if fmt == .F32 {
 		for let i = lane; i < width; i += 64 {
 			cache[base + i] = std::float_bits_to_uint(row[i]);
 		}
-	} else if kind == KV_F16 || kind == KV_BF16 {
+	} else const if fmt == .F16 || fmt == .BF16 {
 		for let i = lane; i < (width >> 1); i += 64 {
 			let pair = f32x2 { row[2 * i], row[2 * i + 1] };
-			let bf16 = (std::float_bits_to_uint(pair.x) >> 16) | (std::float_bits_to_uint(pair.y) & 0xffff0000);
-			cache[base + i] = kind == KV_F16 ? std::pack_half2x16(pair) : bf16;
+			const if fmt == .F16 {
+				cache[base + i] = std::pack_half2x16(pair);
+			} else {
+				cache[base + i] = (std::float_bits_to_uint(pair.x) >> 16) | (std::float_bits_to_uint(pair.y) & 0xffff0000);
+			}
 		}
 	} else {
-		let block_words = kv_block_words(kind);
-		for let block = lane; block < (width >> 5); block += 64 {
-			store_kv_block(cache, row, block * 32, base + block * block_words, kind);
+		workgroup for let batch: u32 = 0; batch < (width >> 5); batch += 4 {
+			let block = batch + (lane >> 4);
+			let word = base + block * block_words(fmt);
+			let active = block < (width >> 5);
+			const if subgroups::SubgroupSpec.Mode == .Native {
+				store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active);
+			} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+				workgroup if simd.size >= 16 {
+					store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active);
+				} else {
+					store_kv_block(fmt, false, cache, row, block * 32, word, lane & 15, active);
+				}
+			} else {
+				store_kv_block(fmt, false, cache, row, block * 32, word, lane & 15, active);
+			}
 		}
 	}
 }
 
 // store_kv_format stores the `width` values of `row` as the head at word
 // `base` in format `fmt` (`runtime_type` for `Runtime`). Every lane of the
-// 64-lane group calls it.
+// 64-lane group calls it. The shared-memory path consumes row as scratch.
 export fn store_kv_format(
 	const fmt: KvFormat,
 	cache: &storage [array; _]u32,
 	row: &workgroup [array; 256]f32,
 	base: u32, width: u32, lane: u32, runtime_type: u32,
-) {
-	store_kv_typed(cache, row, base, width, lane, kv_type(fmt, runtime_type));
+) with (simd: std::SimdGroup) {
+	const if fmt == .Runtime {
+		workgroup if runtime_type == KV_F32 {
+			store_kv_fixed(.F32, cache, row, base, width, lane);
+		} else if runtime_type == KV_F16 {
+			store_kv_fixed(.F16, cache, row, base, width, lane);
+		} else if runtime_type == KV_BF16 {
+			store_kv_fixed(.BF16, cache, row, base, width, lane);
+		} else if runtime_type == KV_Q8_0 {
+			store_kv_fixed(.Q8_0, cache, row, base, width, lane);
+		} else if runtime_type == KV_Q4_0 {
+			store_kv_fixed(.Q4_0, cache, row, base, width, lane);
+		} else if runtime_type == KV_Q4_1 {
+			store_kv_fixed(.Q4_1, cache, row, base, width, lane);
+		} else if runtime_type == KV_Q5_0 {
+			store_kv_fixed(.Q5_0, cache, row, base, width, lane);
+		} else if runtime_type == KV_Q5_1 {
+			store_kv_fixed(.Q5_1, cache, row, base, width, lane);
+		} else {
+			store_kv_fixed(.IQ4_NL, cache, row, base, width, lane);
+		}
+	} else {
+		store_kv_fixed(fmt, cache, row, base, width, lane);
+	}
 }
 
 

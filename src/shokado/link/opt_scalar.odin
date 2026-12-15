@@ -25,6 +25,62 @@ opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratc
 }
 
 @(private)
+opt_fold_selections :: proc(mod: ^ir.Module, function: ^ir.Function, scratch: mem.Allocator) {
+	folded := make([]bool, len(function.blocks)+1, scratch)
+	changed := false
+	for &block in function.blocks {
+		if block.region.kind != .Selection { continue }
+		term := ir.inst_get(function, block.terminator)
+		args, _ := ir.inst_operands(function, term^)
+		condition := opt_literal(mod, args[0])
+		if len(condition) != 1 { continue }
+		folded[block.region.merge] = true
+		changed = true
+		if condition[0] == 0 { block.edges[0] = block.edges[1] }
+		block.edges = block.edges[:1]
+		block.region = {}
+		term.op = .BR
+		term.operands.count = 0
+	}
+	if !changed { return }
+
+	remap := make([]ir.Block_Id, len(folded), scratch)
+	work := make([dynamic]ir.Block_Id, scratch)
+	append(&work, function.entry)
+	for at := 0; at < len(work); at += 1 {
+		id := work[at]
+		if id == 0 || remap[id] != 0 { continue }
+		remap[id] = id
+		block := ir.block_get(function, id)
+		append(&work, block.region.merge, block.region.continue_block)
+		for edge in block.edges { append(&work, edge.target) }
+	}
+	count := 0
+	for block, index in function.blocks {
+		if remap[index+1] == 0 {
+			for id in block.instructions { function.instructions[id-1].tombstone = true }
+			continue
+		}
+		function.blocks[count] = block
+		count += 1
+		remap[index+1] = ir.Block_Id(count)
+	}
+	resize(&function.blocks, count)
+	function.entry = remap[function.entry]
+	for &value in function.values {
+		value.block = remap[value.block]
+		if value.block == 0 { value = {} }
+	}
+	for &block in function.blocks {
+		term := ir.inst_get(function, block.terminator)
+		if term.op == .YIELD && folded[block.edges[0].target] { term.op = .BR }
+		block.region.merge = remap[block.region.merge]
+		block.region.continue_block = remap[block.region.continue_block]
+		for &edge in block.edges { edge.target = remap[edge.target] }
+	}
+}
+
+@(private)
 opt_shape :: proc(mod: ^ir.Module, type: ir.Type_Id) -> (ir.Scalar, int) {
 	#partial switch shape in ir.type_get(&mod.types, type) {
 	case ir.Scalar: return shape, 1
