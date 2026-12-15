@@ -30,6 +30,7 @@ Vk_Error :: enum u8 {
 	Query_Read_Failed,
 	Shader_Not_Found,
 	Shader_Read_Failed,
+	Shader_Features_Unsupported,
 	Shader_Empty,
 	Shader_Not_Word_Aligned,
 	API_Version_Unsupported,
@@ -91,6 +92,8 @@ vk_error_string :: proc(err: Vk_Error) -> string {
 		return "shader file not found"
 	case .Shader_Read_Failed:
 		return "shader file unreadable"
+	case .Shader_Features_Unsupported:
+		return "Bento feature overrides require embedded runtime shaders, a compute context and an unset TERNSHIFT_SHADER_DIR"
 	case .Shader_Empty:
 		return "shader file is empty"
 	case .Shader_Not_Word_Aligned:

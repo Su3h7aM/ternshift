@@ -78,17 +78,23 @@ precompiled_shader_directory :: proc(name, override: string) -> string {
 	})
 }
 
+// Precompiled shaders reject extra_features with Shader_Features_Unsupported.
+// To use a precompiled specialization, pass its filename without overrides.
 load_shader :: proc(
 	name: string,
 	allocator := context.allocator,
 	ctx: ^Compute_Context = nil,
+	extra_features: []Bento_Feature = nil,
 ) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	override := os.get_env("TERNSHIFT_SHADER_DIR", context.temp_allocator)
 	runtime_shaders := RUNTIME_SHADERS && override == "" && ctx != nil
 	directory := ""
 	if runtime_shaders {
-		shader = runtime_shader(name, ctx, allocator) or_return
+		shader = runtime_shader(name, ctx, allocator, extra_features) or_return
 	} else {
+		if len(extra_features) > 0 {
+			return {}, .Shader_Features_Unsupported
+		}
 		directory = precompiled_shader_directory(name, override)
 		if target, read_err := os.read_entire_file(shader_path_for(directory, ".stamp"), context.temp_allocator); ctx != nil && read_err == nil {
 			required := strings.trim_space(string(target))
@@ -109,7 +115,7 @@ load_shader :: proc(
 		suffix := variant.native_reductions ? "subgroup" : "portable"
 		portable_name := fmt.tprintf("%s_%s.spv", strings.trim_suffix(name, ".spv"), suffix)
 		if runtime_shaders {
-			shader = runtime_shader(portable_name, ctx, allocator) or_return
+			shader = runtime_shader(portable_name, ctx, allocator, extra_features) or_return
 		} else {
 			shader = read_shader_file(shader_path_for(directory, portable_name), allocator) or_return
 		}
@@ -180,8 +186,23 @@ Compute_Pipeline :: struct {
 // declared as single storage buffers; `push_const_size` bytes of push constants
 // are available to the shader when non-zero.
 create_compute_pipeline :: proc {
+	create_named_compute_pipeline,
 	create_loaded_compute_pipeline,
 	create_spirv_compute_pipeline,
+}
+
+@(private)
+create_named_compute_pipeline :: proc(
+	ctx: ^Compute_Context,
+	name: string,
+	bindings_count: int,
+	push_const_size: u32 = 0,
+	push_descriptors: bool = false,
+	extra_features: []Bento_Feature = nil,
+) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(name, ctx = ctx, extra_features = extra_features) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, bindings_count, push_const_size, push_descriptors)
 }
 
 @(private)
