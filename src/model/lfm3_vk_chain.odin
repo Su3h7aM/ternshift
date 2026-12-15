@@ -213,9 +213,9 @@ lfm3_vk_chain_copy_conv :: proc(
 		}
 		state := layer.conv_state
 		if restore {
-			lfm3_vk_spec_copy(command, ex.state_buffer.handle, chain.conv_checkpoints.handle, state.bytes, state.offset, offset)
+			lfm3_vk_spec_copy(command, ex.conv_buffer.handle, chain.conv_checkpoints.handle, state.bytes, state.offset, offset)
 		} else {
-			lfm3_vk_spec_copy(command, chain.conv_checkpoints.handle, ex.state_buffer.handle, state.bytes, offset, state.offset)
+			lfm3_vk_spec_copy(command, chain.conv_checkpoints.handle, ex.conv_buffer.handle, state.bytes, offset, state.offset)
 		}
 		offset += state.bytes
 	}
@@ -397,6 +397,11 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		}
 		if start_pos + chunk_start + chunk > ex.max_seq {
 			break
+		}
+		// The chunk writes K/V rows for every step it records, not just the
+		// first one `lfm3_vk_prepare` validates.
+		if grow_err := lfm3_vk_ensure_kv_capacity(ex, start_pos + chunk_start + chunk); grow_err != .None {
+			return generated, grow_err
 		}
 
 		if prepare_err := lfm3_vk_prepare(ex, []u32{u32(feed)}, start_pos + chunk_start); prepare_err != .None {

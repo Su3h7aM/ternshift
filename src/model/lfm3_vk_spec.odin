@@ -802,7 +802,7 @@ lfm3_vk_spec_record_verify :: proc(
 						lfm3_vk_spec_copy(
 							command,
 							spec.conv_snapshots.handle,
-							ex.state_buffer.handle,
+							ex.conv_buffer.handle,
 							state_size,
 							spec.conv_offsets[layer_index],
 							layer.conv_state.offset,
@@ -995,7 +995,7 @@ lfm3_vk_spec_restore_conv :: proc(
 		}
 		lfm3_vk_spec_copy(
 			&command,
-			ex.state_buffer.handle,
+			ex.conv_buffer.handle,
 			spec.conv_snapshots.handle,
 			size,
 			layer.conv_state.offset,

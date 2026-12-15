@@ -2344,24 +2344,26 @@ test_lfm3_vk_swa_layout :: proc(t: ^testing.T) {
 	ex := LFM3_Vk_Executor {
 		layers = layers[:],
 		max_seq = 256_000,
+		kv_capacity = 256_000,
 		max_batch = 512,
 		cfg = {sliding_window = 256, value_length = 128, embedding_length = 2048, shortconv_l_cache = 3},
 	}
 	lfm3_vk_layout_state(&ex)
-	testing.expect_value(t, ex.conv_state_bytes, u64(32_768))
+	testing.expect_value(t, ex.conv_bytes, u64(32_768))
 	testing.expect_value(t, layers[5].conv_state.offset, u64(0))
 	testing.expect_value(t, layers[12].conv_state.offset, u64(16_384))
-	testing.expect_value(t, layers[0].k_cache.offset, ex.conv_state_bytes)
+	testing.expect_value(t, layers[0].k_cache.offset, u64(0))
 	testing.expect_value(t, layers[0].k_cache.rows, 1024)
 	testing.expect_value(t, layers[0].v_cache.rows, 1024)
 	testing.expect_value(t, layers[0].kv_ring_mask, u32(1023))
 	testing.expect_value(t, layers[6].kv_ring_mask, u32(0))
 	testing.expect_value(t, layers[6].k_cache.rows, ex.max_seq)
-	testing.expect_value(t, ex.state_bytes, ex.conv_state_bytes + (5 * 1024 + 6 * 256_000) * 2048)
+	testing.expect_value(t, ex.state_bytes, u64(5 * 1024 + 6 * 256_000) * 2048)
 
 	limits := [?]int{768, 900, 1024}
 	for limit in limits {
 		ex.max_seq = limit
+		ex.kv_capacity = limit
 		lfm3_vk_layout_state(&ex)
 		testing.expect_value(t, layers[0].k_cache.rows, limit)
 		testing.expect_value(t, layers[0].kv_ring_mask, u32(0))
@@ -2374,18 +2376,21 @@ test_lfm3_vk_swa_layout :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_vk_reset_range :: proc(t: ^testing.T) {
-	state := [4]u32{1, 2, 3, 4}
+	kv := [2]u32{3, 4}
+	conv := [2]u32{1, 2}
 	ex := LFM3_Vk_Executor {
 		kernels_ready = true,
-		state_buffer = {mapped = &state, size = size_of(state)},
-		state_bytes = size_of(state),
-		conv_state_bytes = 8,
+		state_buffer = {mapped = &kv, size = size_of(kv)},
+		state_bytes = size_of(kv),
+		conv_buffer = {mapped = &conv, size = size_of(conv)},
+		conv_bytes = size_of(conv),
 	}
 	testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None)
-	testing.expect_value(t, state, [4]u32{0, 0, 3, 4})
-	ex.conv_state_bytes = 0
+	testing.expect_value(t, conv, [2]u32{0, 0})
+	testing.expect_value(t, kv, [2]u32{3, 4})
+	ex.conv_bytes = 0
 	testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None)
-	testing.expect_value(t, state, [4]u32{0, 0, 3, 4})
+	testing.expect_value(t, kv, [2]u32{3, 4})
 }
 
 @(test)
@@ -2453,4 +2458,181 @@ test_lfm3_vk_kv_cache_bytes_packed_f16 :: proc(t: ^testing.T) {
 	testing.expect_value(t, lfm3_vk_kv_cache_bytes(max_seq, dim), f32_bytes / 2)
 	testing.expect_value(t, lfm3_vk_kv_cache_bytes(max_seq, dim) % 4, u64(0))
 	testing.expect_value(t, LFM3_VK_KV_CACHE_F16, u32(1))
+}
+
+// ---------------------------------------------------------------------------
+// Growable KV cache
+// ---------------------------------------------------------------------------
+
+@(test)
+test_lfm3_vk_kv_initial_rows :: proc(t: ^testing.T) {
+	// A context at or below the default allocates exactly max_seq rows.
+	testing.expect_value(t, lfm3_vk_kv_initial_rows(1024, 512, 0), 1024)
+	testing.expect_value(t, lfm3_vk_kv_initial_rows(4096, 512, 0), 4096)
+	// A long context starts small instead of reserving every row.
+	testing.expect_value(t, lfm3_vk_kv_initial_rows(256000, 512, 0), LFM3_VK_KV_INITIAL_ROWS)
+	testing.expect_value(t, lfm3_vk_kv_initial_rows(256000, 4096, 0), 8192)
+	// An explicit request is honored but clamped to max_seq.
+	testing.expect_value(t, lfm3_vk_kv_initial_rows(256000, 512, 16), 16)
+	testing.expect_value(t, lfm3_vk_kv_initial_rows(64, 512, 128), 64)
+}
+
+@(test)
+test_lfm3_vk_kv_grow_rows :: proc(t: ^testing.T) {
+	ROW :: u64(1024)
+	// Enough room: no growth, then doubling, then whatever the batch needs.
+	testing.expect_value(t, lfm3_vk_kv_grow_rows(4096, 4096, 256000, ROW, 0, false), 4096)
+	testing.expect_value(t, lfm3_vk_kv_grow_rows(4096, 4097, 256000, ROW, 0, false), 8192)
+	testing.expect_value(t, lfm3_vk_kv_grow_rows(16, 40, 256000, ROW, 0, false), 40)
+	// Doubling never passes max_seq.
+	testing.expect_value(t, lfm3_vk_kv_grow_rows(196608, 196609, 256000, ROW, 0, false), 256000)
+	// A doubled cache over the free budget grows only to the aligned need.
+	testing.expect_value(t, lfm3_vk_kv_grow_rows(65536, 65537, 256000, ROW, 100 * ROW * 1024, true), 66560)
+	// ... and a doubled cache that fits takes the doubling.
+	testing.expect_value(t, lfm3_vk_kv_grow_rows(65536, 65537, 256000, ROW, 200 * ROW * 1024, true), 131072)
+}
+
+@(private)
+vk_test_executor_init_kv :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	path: string,
+	max_seq, kv_initial_rows: int,
+) -> bool {
+	file, open_err := gguf.open(path, .Auto)
+	if open_err != .None {
+		fmt.printfln("skipping device test: could not open the model file")
+		return false
+	}
+	defer gguf.close(file)
+	weights, load_err := lfm3_weights_load(file)
+	if load_err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_error_string(load_err))
+		return false
+	}
+	defer lfm3_weights_destroy(&weights)
+	options := LFM3_Vk_Options {
+		max_seq         = max_seq,
+		max_batch       = LFM3_VK_GEMM_TILE,
+		kv_initial_rows = kv_initial_rows,
+	}
+	if err := lfm3_vk_init(ex, &weights, options); err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_vk_error_string(err))
+		return false
+	}
+	return true
+}
+
+// test_lfm3_vk_kv_starts_small pins that a long context does not reserve its
+// whole KV cache at init.
+@(test)
+test_lfm3_vk_kv_starts_small :: proc(t: ^testing.T) {
+	path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if path == "" {
+		return
+	}
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init_kv(t, &ex, path, 65536, 0) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	testing.expect_value(t, ex.kv_capacity, LFM3_VK_KV_INITIAL_ROWS)
+	_, state := lfm3_vk_arena_bytes(&ex)
+	full := lfm3_vk_kv_arena_bytes(&ex, ex.max_seq)
+	testing.expectf(t, state * 8 < full, "state arena %d bytes is not far below the full cache of %d bytes", state, full)
+}
+
+// vk_test_kv_run prefills `prompt`, decodes `steps` greedy tokens into `out`,
+// and returns the full logits of the last step in `last`.
+@(private)
+vk_test_kv_run :: proc(t: ^testing.T, ex: ^LFM3_Vk_Executor, prompt: []u32, out: []u32, last: []f32) -> bool {
+	if err := lfm3_vk_reset(ex); err != .None {
+		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
+		return false
+	}
+	logits, err := lfm3_vk_forward_batch(ex, prompt, 0, true)
+	if err != .None {
+		testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(err))
+		return false
+	}
+	token := u32(argmax(logits))
+	pos := len(prompt)
+	for step in 0 ..< len(out) - 1 {
+		out[step] = token
+		token, err = lfm3_vk_forward_token_argmax(ex, token, pos)
+		if err != .None {
+			testing.expectf(t, false, "decode at %d: %s", pos, lfm3_vk_error_string(err))
+			return false
+		}
+		pos += 1
+	}
+	out[len(out) - 1] = token
+	logits, err = lfm3_vk_forward_batch(ex, []u32{token}, pos, true)
+	if err != .None {
+		testing.expectf(t, false, "final step: %s", lfm3_vk_error_string(err))
+		return false
+	}
+	copy(last, logits)
+	return true
+}
+
+// test_lfm3_vk_kv_growth_matches_reference grows the KV cache inside a prefill
+// and several times during decode, and checks the result against an executor
+// whose cache never grows; a reset then reuses the grown cache.
+@(test)
+test_lfm3_vk_kv_growth_matches_reference :: proc(t: ^testing.T) {
+	path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	if path == "" {
+		return
+	}
+	MAX_SEQ :: 512
+	STEPS :: 90
+	prompt := LFM3_VK_PROMPT_C2[:]
+
+	ref_tokens: [STEPS]u32
+	ref_logits: []f32
+	{
+		ex: LFM3_Vk_Executor
+		if !vk_test_executor_init_kv(t, &ex, path, MAX_SEQ, MAX_SEQ) {
+			return
+		}
+		defer lfm3_vk_destroy(&ex)
+		ref_logits = make([]f32, ex.cfg.vocab_size)
+		if !vk_test_kv_run(t, &ex, prompt, ref_tokens[:], ref_logits) {
+			delete(ref_logits)
+			return
+		}
+	}
+	defer delete(ref_logits)
+
+	ex: LFM3_Vk_Executor
+	if !vk_test_executor_init_kv(t, &ex, path, MAX_SEQ, 16) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	testing.expect_value(t, ex.kv_capacity, 16)
+	_, initial_state := lfm3_vk_arena_bytes(&ex)
+
+	tokens: [STEPS]u32
+	logits := make([]f32, ex.cfg.vocab_size)
+	defer delete(logits)
+	for round in 0 ..< 2 {
+		if !vk_test_kv_run(t, &ex, prompt, tokens[:], logits) {
+			return
+		}
+		testing.expectf(t, tokens == ref_tokens, "round %d: greedy tokens diverge from the non-growing cache", round)
+		worst: f32
+		for value, index in logits {
+			if math.is_nan(value) || math.is_inf(value) {
+				testing.expectf(t, false, "round %d: non-finite logit at %d", round, index)
+				return
+			}
+			worst = max(worst, abs(value - ref_logits[index]))
+		}
+		testing.expectf(t, worst <= 1e-3, "round %d: logits differ by %f", round, worst)
+	}
+	// 24 prompt rows grow 16 -> 32 in the prefill, then decode doubles to 128.
+	testing.expect_value(t, ex.kv_capacity, 128)
+	_, grown_state := lfm3_vk_arena_bytes(&ex)
+	testing.expect(t, grown_state > initial_state, "arena bytes do not reflect the grown cache")
 }

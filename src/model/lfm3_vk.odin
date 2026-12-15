@@ -149,6 +149,15 @@ LFM3_VK_MAX_BATCH :: 512
 // would not fit in VRAM.
 LFM3_VK_MAX_SEQ :: 4096
 
+// LFM3_VK_KV_INITIAL_ROWS is the default first KV cache capacity. The cache
+// grows on demand up to `max_seq`, so a 256K-token `--ctx` does not reserve
+// gigabytes of VRAM for a session that only ever uses a few thousand tokens.
+LFM3_VK_KV_INITIAL_ROWS :: 4096
+
+// LFM3_VK_KV_GROW_ALIGN_ROWS rounds a budget-limited growth step, so a cache
+// that cannot double still grows in whole steps instead of one row at a time.
+LFM3_VK_KV_GROW_ALIGN_ROWS :: 1024
+
 // LFM3_VK_PROFILE_MAX_OPS bounds the per-forward timestamp count: one op per
 // layer stage (four norms, five projections, mixer, SwiGLU).
 LFM3_VK_PROFILE_MAX_OPS :: 512
@@ -283,9 +292,14 @@ lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
 
 // LFM3_Vk_Options configures a device executor.
 //
-// `max_seq` is the KV cache length (0 selects min(context_length, 4096)),
-// `max_batch` the deepest prefill (0 selects 512), and `profile` enables the GPU
-// timestamp pass. Larger values cost VRAM, never correctness.
+// `max_seq` is the longest sequence the executor accepts (0 selects
+// min(context_length, 4096)), `max_batch` the deepest prefill (0 selects 512), and
+// `profile` enables the GPU timestamp pass. Larger values cost VRAM, never
+// correctness.
+//
+// The KV cache does not reserve `max_seq` rows up front: it starts at
+// `kv_initial_rows` (0 selects min(max_seq, max(4096, 2 * max_batch))) and grows
+// on demand, keeping its cached prefix, until it reaches `max_seq`.
 //
 // `low_priority` asks the driver for a low global queue priority, the Balanced
 // policy on a machine that also runs a compositor. It is ignored when the driver
@@ -301,15 +315,20 @@ LFM3_Vk_Options :: struct {
 	profile:      bool,
 	low_priority: bool,
 	score_batch:  int,
+	kv_initial_rows: int,
 	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
 // Arena_Space names the device buffer a tensor lives in.
 @(private)
+//
+// `State` is the growable KV cache arena; `Conv` holds the fixed-size ShortConv
+// histories, kept apart so growing the KV cache never moves them.
 Arena_Space :: enum u8 {
 	Weights,
 	Acts,
 	State,
+	Conv,
 }
 
 // Gpu_Tensor is one tensor's slice of an arena: a byte range plus the geometry
@@ -501,15 +520,20 @@ LFM3_Vk_Executor :: struct {
 	max_batch:         int,
 	binding_alignment: u64,
 
-	weight_buffer:    vk.Buffer,
-	weight_bytes:     u64,
-	act_buffer:       vk.Buffer,
-	act_bytes:        u64,
-	state_buffer:     vk.Buffer,
-	state_bytes:      u64,
-	conv_state_bytes: u64,
-	logits_buffer:    vk.Buffer,
-	logits_staging:   vk.Buffer,
+	weight_buffer:  vk.Buffer,
+	weight_bytes:   u64,
+	act_buffer:     vk.Buffer,
+	act_bytes:      u64,
+	// state_buffer is the KV cache arena. Full-attention layers hold
+	// `kv_capacity` rows and grow on demand (`lfm3_vk_ensure_kv_capacity`);
+	// SWA layers use a fixed power-of-two ring when smaller than `max_seq`.
+	state_buffer:   vk.Buffer,
+	state_bytes:    u64,
+	kv_capacity:    int,
+	conv_buffer:    vk.Buffer,
+	conv_bytes:     u64,
+	logits_buffer:  vk.Buffer,
+	logits_staging: vk.Buffer,
 
 	// All-rows scorer: `score_batch` logit rows, their final-norm staging, and the
 	// two descriptor sets. Present only when `options.score_batch > 0`.
@@ -847,6 +871,8 @@ lfm3_vk_gpu_slice :: proc(ex: ^LFM3_Vk_Executor, gpu: Gpu_Tensor) -> Gpu_Slice {
 		buffer = &ex.act_buffer
 	case .State:
 		buffer = &ex.state_buffer
+	case .Conv:
+		buffer = &ex.conv_buffer
 	}
 	return Gpu_Slice{buffer = buffer, offset = gpu.offset, size = gpu.bytes}
 }
@@ -1035,6 +1061,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.weight_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.act_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.conv_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.logits_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.logits_staging)
 		vk.destroy_buffer(&ex.ctx, &ex.score_staging)
@@ -1426,6 +1453,7 @@ lfm3_vk_upload_weights :: proc(
 	if ex.max_seq <= 0 {
 		return .Invalid_Argument
 	}
+	ex.kv_capacity = lfm3_vk_kv_initial_rows(ex.max_seq, ex.max_batch, options.kv_initial_rows)
 
 	slots := make([dynamic]Tensor_Slot, 0, 320, ex.allocator, loc)
 	defer delete(slots)
@@ -1605,51 +1633,29 @@ lfm3_vk_alloc_act :: proc(
 @(private)
 lfm3_vk_layout_state :: proc(ex: ^LFM3_Vk_Executor) {
 	cfg := &ex.cfg
-	cursor: u64
+	kv_cursor := u64(0)
+	conv_cursor := u64(0)
 	for &layer in ex.layers {
-		if layer.kind != .ShortConv {
-			continue
-		}
-		taps := max(cfg.shortconv_l_cache - 1, 0)
-		bytes := u64(taps) * u64(cfg.embedding_length) * size_of(f32)
-		cursor = lfm3_vk_align_up(cursor, 256)
-		layer.conv_state = Gpu_Tensor {
-			offset = cursor,
-			bytes  = max(bytes, 4),
-			rows   = taps,
-			cols   = cfg.embedding_length,
-			dtype  = .F32,
-			space  = .State,
-		}
-		cursor += max(bytes, 16)
-	}
-	ex.conv_state_bytes = cursor
-	for &layer in ex.layers {
-		if layer.kind == .ShortConv {
-			continue
-		}
-		slots := ex.max_seq
-		if layer.kind == .SWA_Attn && cfg.sliding_window > 0 && cfg.sliding_window < ex.max_seq - ex.max_batch {
-			slots = min(slots, math.next_power_of_two(cfg.sliding_window + ex.max_batch))
-		}
-		layer.kv_ring_mask = slots < ex.max_seq ? u32(slots - 1) : 0
-		dim := layer.n_head_kv * cfg.value_length
-		bytes := lfm3_vk_kv_cache_bytes(slots, dim)
-		caches := [2]^Gpu_Tensor{&layer.k_cache, &layer.v_cache}
-		for cache in caches {
-			cursor = lfm3_vk_align_up(cursor, 256)
-			cache^ = Gpu_Tensor {
-				offset = cursor,
-				bytes  = bytes,
-				rows   = slots,
-				cols   = dim,
-				dtype  = .F16,
-				space  = .State,
+		switch layer.kind {
+		case .Full_Attn, .SWA_Attn:
+			layer.k_cache, layer.v_cache = lfm3_vk_kv_tensors(ex, &layer, &kv_cursor, ex.kv_capacity)
+		case .ShortConv:
+			taps := max(cfg.shortconv_l_cache - 1, 0)
+			conv_bytes := u64(taps) * u64(cfg.embedding_length) * u64(size_of(f32))
+			conv_cursor = lfm3_vk_align_up(conv_cursor, 256)
+			layer.conv_state = Gpu_Tensor {
+				offset = conv_cursor,
+				bytes  = max(conv_bytes, 4),
+				rows   = taps,
+				cols   = cfg.embedding_length,
+				dtype  = .F32,
+				space  = .Conv,
 			}
-			cursor += bytes
+			conv_cursor += max(conv_bytes, u64(16))
 		}
 	}
-	ex.state_bytes = lfm3_vk_align_up(cursor, 16)
+	ex.state_bytes = lfm3_vk_align_up(kv_cursor, 16)
+	ex.conv_bytes = lfm3_vk_align_up(conv_cursor, 16)
 }
 
 // lfm3_vk_build_graph lays out the activation and state arenas, creates their
@@ -1704,13 +1710,22 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	}
 	ex.act_buffer = act_buffer
 
+	// KV arena at the initial capacity; ShortConv histories in their own buffer.
 	lfm3_vk_layout_state(ex)
 	if ex.state_bytes > 0 {
+		lfm3_vk_kv_budget_warn(ex, ex.state_bytes, ex.kv_capacity)
 		state_buffer, state_err := vk.create_buffer(&ex.ctx, ex.state_bytes, .Device_Local)
 		if state_err != .None {
 			return .Buffer_Failed
 		}
 		ex.state_buffer = state_buffer
+	}
+	if ex.conv_bytes > 0 {
+		conv_buffer, conv_err := vk.create_buffer(&ex.ctx, ex.conv_bytes, .Device_Local)
+		if conv_err != .None {
+			return .Buffer_Failed
+		}
+		ex.conv_buffer = conv_buffer
 	}
 
 	logits_buffer, logits_err := vk.create_buffer(
@@ -1775,6 +1790,11 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 			return .Transfer_Failed
 		}
 	}
+	if ex.conv_bytes > 0 {
+		if zero_err := vk.zero_buffer(&ex.ctx, &ex.conv_buffer); zero_err != .None {
+			return .Transfer_Failed
+		}
+	}
 
 	if command_err := lfm3_vk_create_command(ex); command_err != .None {
 		return command_err
@@ -1796,6 +1816,61 @@ lfm3_vk_make_set_into :: proc(
 		return set_err
 	}
 	out^ = set
+	return .None
+}
+
+// lfm3_vk_alloc_set allocates one descriptor set without writing it.
+@(private)
+lfm3_vk_alloc_set :: proc(
+	ex: ^LFM3_Vk_Executor,
+	pipeline: ^vk.Compute_Pipeline,
+	out: ^vulkan.DescriptorSet,
+) -> LFM3_Vk_Error {
+	set, err := vk.descriptor_arena_allocate(&ex.ctx, &ex.descriptors, pipeline)
+	if err != .None {
+		return .Descriptor_Failed
+	}
+	out^ = set
+	return .None
+}
+
+// lfm3_vk_write_kv_sets points every descriptor set of an attention layer that
+// binds its K/V cache at the current cache tensors. It writes the sets in place,
+// so a KV cache growth rewrites them without taking new sets from the pool.
+@(private)
+lfm3_vk_write_kv_sets :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer) -> LFM3_Vk_Error {
+	acts := &ex.acts
+	s := lfm3_vk_gpu_slice
+	write :: proc(ex: ^LFM3_Vk_Executor, set: vulkan.DescriptorSet, parts: []Gpu_Slice) -> LFM3_Vk_Error {
+		if vk.update_descriptor_ranges(&ex.ctx, set, parts) != .None {
+			return .Descriptor_Failed
+		}
+		return .None
+	}
+	qk_norm := [?]Gpu_Slice{
+		s(ex, acts.q), s(ex, acts.k), s(ex, acts.v), s(ex, layer.attn_q_norm), s(ex, layer.attn_k_norm),
+		s(ex, ex.rope_freqs), s(ex, layer.k_cache), s(ex, layer.v_cache),
+	}
+	write(ex, layer.ds_qk_norm, qk_norm[:]) or_return
+	attn := [?]Gpu_Slice{
+		s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache), s(ex, layer.v_cache), s(ex, acts.attn_gate),
+		s(ex, acts.k), s(ex, acts.v), s(ex, layer.attn_q_norm), s(ex, layer.attn_k_norm), s(ex, ex.rope_freqs),
+	}
+	write(ex, layer.ds_attn, attn[:]) or_return
+	if layer.ds_attn_split != 0 {
+		split := [?]Gpu_Slice{
+			s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache),
+			s(ex, layer.v_cache), s(ex, acts.attn_gate), s(ex, acts.attn_partials),
+		}
+		write(ex, layer.ds_attn_split, split[:]) or_return
+		write(ex, layer.ds_attn_merge, split[:]) or_return
+	}
+	if layer.ds_attn_prefill != 0 {
+		prefill := [?]Gpu_Slice{
+			s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache), s(ex, layer.v_cache), s(ex, acts.attn_gate),
+		}
+		write(ex, layer.ds_attn_prefill, prefill[:]) or_return
+	}
 	return .None
 }
 
@@ -1979,60 +2054,18 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, g_kernel), &layer.ds_gate_m,
 				s(ex, layer.attn_gate), s(ex, acts.h), s(ex, acts.attn_gate)); err != .None { return err }
 
-			if err := lfm3_vk_make_set_into(
-				ex,
-				&pipes.qk_norm_rope,
-				&layer.ds_qk_norm,
-				s(ex, acts.q),
-				s(ex, acts.k),
-				s(ex, acts.v),
-				s(ex, layer.attn_q_norm),
-				s(ex, layer.attn_k_norm),
-				s(ex, ex.rope_freqs),
-				s(ex, layer.k_cache),
-				s(ex, layer.v_cache),
-			); err != .None {
-				return err
-			}
-			if err := lfm3_vk_make_set_into(
-				ex,
-				&pipes.attn,
-				&layer.ds_attn,
-				s(ex, acts.q),
-				s(ex, acts.attn_out),
-				s(ex, layer.k_cache),
-				s(ex, layer.v_cache),
-				s(ex, acts.attn_gate),
-				s(ex, acts.k),
-				s(ex, acts.v),
-				s(ex, layer.attn_q_norm),
-				s(ex, layer.attn_k_norm),
-				s(ex, ex.rope_freqs),
-			); err != .None {
-				return err
-			}
+			// The KV sets are allocated here and written by the same procedure that
+			// rewrites them when the KV cache grows.
+			lfm3_vk_alloc_set(ex, &pipes.qk_norm_rope, &layer.ds_qk_norm) or_return
+			lfm3_vk_alloc_set(ex, &pipes.attn, &layer.ds_attn) or_return
 			if lfm3_vk_attn_split_layer(ex, layer) {
-				bindings := [?]vk.Buffer_Range{
-					s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache),
-					s(ex, layer.v_cache), s(ex, acts.attn_gate), s(ex, acts.attn_partials),
-				}
-				lfm3_vk_make_set_into(ex, &pipes.attn_split, &layer.ds_attn_split, ..bindings[:]) or_return
-				lfm3_vk_make_set_into(ex, &pipes.attn_merge, &layer.ds_attn_merge, ..bindings[:]) or_return
+				lfm3_vk_alloc_set(ex, &pipes.attn_split, &layer.ds_attn_split) or_return
+				lfm3_vk_alloc_set(ex, &pipes.attn_merge, &layer.ds_attn_merge) or_return
 			}
 			if pipes.attn_prefill.pipeline != 0 {
-				if err := lfm3_vk_make_set_into(
-					ex,
-					&pipes.attn_prefill,
-					&layer.ds_attn_prefill,
-					s(ex, acts.q),
-					s(ex, acts.attn_out),
-					s(ex, layer.k_cache),
-					s(ex, layer.v_cache),
-					s(ex, acts.attn_gate),
-				); err != .None {
-					return err
-				}
+				lfm3_vk_alloc_set(ex, &pipes.attn_prefill, &layer.ds_attn_prefill) or_return
 			}
+			lfm3_vk_write_kv_sets(ex, layer) or_return
 			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, o_kernel), &layer.ds_attn_out_g,
 				s(ex, layer.attn_output), s(ex, acts.attn_out), s(ex, acts.m)); err != .None { return err }
 			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemm_pipeline(ex, o_kernel), &layer.ds_attn_out_m,
@@ -2388,17 +2421,7 @@ lfm3_vk_cmd_begin :: proc(
 		return {}, .Submit_Failed
 	}
 	use_slot := slot >= 0 ? slot : ex.active_slot
-	if ex.recording_slot >= 0 {
-		abandoned := ex.command_buffers[ex.recording_slot]
-		result := vulkan.ResetCommandBuffer(abandoned, {})
-		ex.ctx.last_result = result
-		if result != .SUCCESS {
-			return {}, .Submit_Failed
-		}
-		vk.metrics_cmd_discard(&ex.ctx, abandoned)
-		ex.recording_slot = -1
-		ex.recorded_slot = -1
-	}
+	lfm3_vk_discard_recording(ex) or_return
 	// No ONE_TIME_SUBMIT: the buffer is re-recorded for every token, so telling
 	// the driver it is a one-shot makes it drop the state it could have reused.
 	begin_info := vulkan.CommandBufferBeginInfo {
@@ -2412,6 +2435,25 @@ lfm3_vk_cmd_begin :: proc(
 	ex.recording_slot = use_slot
 	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot], phase = phase)
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
+}
+
+// lfm3_vk_discard_recording resets a command buffer that was left recording, a
+// prediction the caller never used, and drops the prediction.
+@(private)
+lfm3_vk_discard_recording :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	ex.recorded_slot = -1
+	if ex.recording_slot < 0 {
+		return .None
+	}
+	abandoned := ex.command_buffers[ex.recording_slot]
+	result := vulkan.ResetCommandBuffer(abandoned, {})
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	vk.metrics_cmd_discard(&ex.ctx, abandoned)
+	ex.recording_slot = -1
+	return .None
 }
 
 // lfm3_vk_submit_async ends one submission slot and queues it behind its fence.
@@ -2588,6 +2630,196 @@ LFM3_VK_KV_CACHE_F16 :: u32(1)
 @(private)
 lfm3_vk_kv_cache_bytes :: proc(max_seq, dim: int) -> u64 {
 	return u64(max_seq) * u64(dim) * 2
+}
+
+// lfm3_vk_kv_initial_rows is the KV capacity allocated at init: `requested` when
+// positive, otherwise LFM3_VK_KV_INITIAL_ROWS or two full prefill batches,
+// whichever is larger, never more than `max_seq`. A `max_seq` at or below the
+// default allocates exactly `max_seq` rows and never grows.
+@(private)
+lfm3_vk_kv_initial_rows :: proc(max_seq, max_batch, requested: int) -> int {
+	rows := requested > 0 ? requested : max(LFM3_VK_KV_INITIAL_ROWS, 2 * max_batch)
+	return clamp(rows, 1, max(max_seq, 1))
+}
+
+// lfm3_vk_kv_grow_rows picks the KV capacity that holds `needed` rows. It
+// doubles the capacity, so a long generation reallocates O(log n) times, unless
+// the doubled cache does not fit in `free_bytes` of VRAM budget; then it takes
+// only the rows needed, rounded up to LFM3_VK_KV_GROW_ALIGN_ROWS. The result
+// never exceeds `max_seq`.
+@(private)
+lfm3_vk_kv_grow_rows :: proc(capacity, needed, max_seq: int, row_bytes, free_bytes: u64, budget_known: bool) -> int {
+	if needed <= capacity {
+		return capacity
+	}
+	doubled := min(max_seq, max(needed, capacity * 2))
+	if budget_known && u64(doubled) * row_bytes > free_bytes {
+		align := LFM3_VK_KV_GROW_ALIGN_ROWS
+		return min(doubled, (needed + align - 1) / align * align)
+	}
+	return doubled
+}
+
+// lfm3_vk_layer_kv_rows returns the allocated KV row count and ring mask for
+// `layer` at full-attention capacity `capacity`. SWA layers use a fixed
+// power-of-two ring of at least `sliding_window + max_batch` rows whenever
+// that is smaller than `max_seq`, keeping prefill/verify safe from overwrite.
+@(private)
+lfm3_vk_layer_kv_rows :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer, capacity: int) -> (rows: int, ring_mask: u32) {
+	cfg := &ex.cfg
+	if layer.kind == .SWA_Attn && cfg.sliding_window > 0 && cfg.sliding_window < ex.max_seq - ex.max_batch {
+		ring := min(ex.max_seq, math.next_power_of_two(cfg.sliding_window + ex.max_batch))
+		if ring < ex.max_seq {
+			return ring, u32(ring - 1)
+		}
+	}
+	return capacity, 0
+}
+
+// lfm3_vk_kv_tensors lays out one attention layer's K and V caches for
+// `capacity` rows at `cursor` in the KV arena and advances the cursor.
+@(private)
+lfm3_vk_kv_tensors :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer, cursor: ^u64, capacity: int) -> (k, v: Gpu_Tensor) {
+	rows, ring_mask := lfm3_vk_layer_kv_rows(ex, layer, capacity)
+	layer.kv_ring_mask = ring_mask
+	dim := layer.n_head_kv * ex.cfg.value_length
+	bytes := lfm3_vk_kv_cache_bytes(rows, dim)
+	cursor^ = lfm3_vk_align_up(cursor^, 256)
+	k = Gpu_Tensor{offset = cursor^, bytes = bytes, rows = rows, cols = dim, dtype = .F16, space = .State}
+	cursor^ += bytes
+	cursor^ = lfm3_vk_align_up(cursor^, 256)
+	v = Gpu_Tensor{offset = cursor^, bytes = bytes, rows = rows, cols = dim, dtype = .F16, space = .State}
+	cursor^ += bytes
+	return
+}
+
+// lfm3_vk_kv_row_bytes is the per-row KV cache footprint across growing layers.
+@(private)
+lfm3_vk_kv_row_bytes :: proc(ex: ^LFM3_Vk_Executor) -> u64 {
+	total := u64(0)
+	for &layer in ex.layers {
+		if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+			continue
+		}
+		_, ring_mask := lfm3_vk_layer_kv_rows(ex, &layer, ex.kv_capacity)
+		if ring_mask != 0 {
+			continue
+		}
+		dim := layer.n_head_kv * ex.cfg.value_length
+		total += 2 * lfm3_vk_kv_cache_bytes(1, dim)
+	}
+	return total
+}
+
+// lfm3_vk_kv_arena_bytes is the KV arena size for `capacity` rows per layer.
+@(private)
+lfm3_vk_kv_arena_bytes :: proc(ex: ^LFM3_Vk_Executor, capacity: int) -> u64 {
+	cursor := u64(0)
+	for &layer in ex.layers {
+		if layer.kind == .Full_Attn || layer.kind == .SWA_Attn {
+			_, _ = lfm3_vk_kv_tensors(ex, &layer, &cursor, capacity)
+		}
+	}
+	return lfm3_vk_align_up(cursor, 16)
+}
+
+// lfm3_vk_vram_free reports the device-local VRAM budget still free, when the
+// driver reports it through VK_EXT_memory_budget.
+@(private)
+lfm3_vk_vram_free :: proc(ex: ^LFM3_Vk_Executor) -> (free: u64, known: bool) {
+	if !ex.ctx.caps.memory_budget_supported {
+		return 0, false
+	}
+	budget := vk.query_memory_budget(&ex.ctx)
+	if budget.device_local_budget_bytes == 0 {
+		return 0, false
+	}
+	if budget.device_local_budget_bytes > budget.device_local_usage_bytes {
+		free = budget.device_local_budget_bytes - budget.device_local_usage_bytes
+	}
+	return free, true
+}
+
+// lfm3_vk_kv_budget_warn tells the user when a KV cache allocation of `bytes`
+// does not fit in the free VRAM budget. The driver then places it, or evicts
+// other memory, in system memory (GTT) behind PCIe, and decode slows by several
+// times without any error; the warning keeps that from being silent.
+@(private)
+lfm3_vk_kv_budget_warn :: proc(ex: ^LFM3_Vk_Executor, bytes: u64, rows: int) {
+	free, known := lfm3_vk_vram_free(ex)
+	if !known || bytes <= free {
+		return
+	}
+	mib :: 1024.0 * 1024.0
+	fmt.eprintfln(
+		"ternshift: warning: the KV cache for %d tokens needs %.0f MiB but only %.0f MiB of VRAM budget is free; " +
+		"it may spill to system memory and slow decode. Use a smaller --ctx (now %d) or free VRAM.",
+		rows,
+		f64(bytes) / mib,
+		f64(free) / mib,
+		ex.max_seq,
+	)
+}
+
+// lfm3_vk_ensure_kv_capacity grows the KV cache so it holds `needed` rows.
+//
+// The new arena is allocated and cleared first, every layer's cached rows are
+// copied into it on the GPU, and only then is the old arena released, so a
+// failed growth leaves the executor and its cached prefix untouched. The
+// attention descriptor sets are rewritten in place and any pre-recorded step,
+// which binds the old buffer, is dropped. No GPU work is in flight between
+// forwards, so the old buffer is idle when it is copied and destroyed.
+@(private)
+lfm3_vk_ensure_kv_capacity :: proc(ex: ^LFM3_Vk_Executor, needed: int) -> LFM3_Vk_Error {
+	if needed <= ex.kv_capacity || ex.state_bytes == 0 {
+		return .None
+	}
+	if needed > ex.max_seq {
+		return .Sequence_Too_Long
+	}
+	// Bytes per row across growing attention layers, for the budget heuristic.
+	row_bytes := lfm3_vk_kv_row_bytes(ex)
+	free, known := lfm3_vk_vram_free(ex)
+	capacity := lfm3_vk_kv_grow_rows(ex.kv_capacity, needed, ex.max_seq, row_bytes, free, known)
+	bytes := lfm3_vk_kv_arena_bytes(ex, capacity)
+	lfm3_vk_kv_budget_warn(ex, bytes, capacity)
+
+	lfm3_vk_discard_recording(ex) or_return
+	grown, create_err := vk.create_buffer(&ex.ctx, bytes, .Device_Local)
+	if create_err != .None {
+		return .Buffer_Failed
+	}
+	if vk.zero_buffer(&ex.ctx, &grown) != .None {
+		vk.destroy_buffer(&ex.ctx, &grown)
+		return .Transfer_Failed
+	}
+	cursor := u64(0)
+	for &layer in ex.layers {
+		if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+			continue
+		}
+		k, v := lfm3_vk_kv_tensors(ex, &layer, &cursor, capacity)
+		k_err := vk.copy_buffer(&ex.ctx, &grown, &ex.state_buffer, min(layer.k_cache.bytes, k.bytes), k.offset, layer.k_cache.offset)
+		v_err := vk.copy_buffer(&ex.ctx, &grown, &ex.state_buffer, min(layer.v_cache.bytes, v.bytes), v.offset, layer.v_cache.offset)
+		if k_err != .None || v_err != .None {
+			vk.destroy_buffer(&ex.ctx, &grown)
+			return .Transfer_Failed
+		}
+	}
+
+	vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
+	ex.state_buffer = grown
+	ex.state_bytes = bytes
+	ex.kv_capacity = capacity
+	cursor = 0
+	for &layer in ex.layers {
+		if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+			continue
+		}
+		layer.k_cache, layer.v_cache = lfm3_vk_kv_tensors(ex, &layer, &cursor, capacity)
+		lfm3_vk_write_kv_sets(ex, &layer) or_return
+	}
+	return .None
 }
 
 @(private)
@@ -3199,10 +3431,10 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	ex.recorded_slot = -1
 	ex.recorded_pos = 0
 	ex.prefill_budgets = {}
-	if ex.conv_state_bytes == 0 {
-		return .None
-	}
-	if vk.zero_buffer(&ex.ctx, &ex.state_buffer, 0, ex.conv_state_bytes) != .None {
+	// Only ShortConv histories need zeroing; every visible KV row of a new
+	// sequence is written before attention reads it, and the KV cache keeps its
+	// grown capacity.
+	if ex.conv_bytes > 0 && vk.zero_buffer(&ex.ctx, &ex.conv_buffer) != .None {
 		return .Transfer_Failed
 	}
 	return .None
@@ -3222,7 +3454,7 @@ lfm3_vk_validate_forward :: proc(ex: ^LFM3_Vk_Executor, token_count, pos: int) -
 	if pos < 0 || pos > ex.max_seq - token_count {
 		return .Sequence_Too_Long
 	}
-	return .None
+	return lfm3_vk_ensure_kv_capacity(ex, pos + token_count)
 }
 
 @(private)
@@ -3413,7 +3645,7 @@ lfm3_vk_run_step :: proc(
 	// Timestamps live in one query pool, so the profiled path records inline. A
 	// scoring step carries a batch-shaped tail, so only a plain decode step is
 	// worth predicting.
-	if !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.max_seq {
+	if !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
@@ -3574,11 +3806,12 @@ lfm3_vk_weights_bytes :: proc(ex: ^LFM3_Vk_Executor) -> u64 {
 	return ex == nil ? 0 : ex.weight_bytes
 }
 
-// lfm3_vk_arena_bytes reports the activation and state arena sizes, which the
-// benchmark uses to account for VRAM.
+// lfm3_vk_arena_bytes reports the live activation and state arena sizes, which
+// the benchmark uses to account for VRAM. `state` is the KV cache at its current
+// capacity plus the ShortConv histories, so it grows with the KV cache.
 lfm3_vk_arena_bytes :: proc(ex: ^LFM3_Vk_Executor) -> (acts, state: u64) {
 	if ex == nil {
 		return 0, 0
 	}
-	return ex.act_bytes, ex.state_bytes
+	return ex.act_bytes, ex.state_bytes + ex.conv_bytes
 }
