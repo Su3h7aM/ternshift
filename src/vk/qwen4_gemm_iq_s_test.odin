@@ -371,7 +371,7 @@ qwen4_gemm_k_is_deterministic :: proc(t: ^testing.T) {
 		{"gemm_q4_k.spv", 144, 256, .Kquant_Front},
 		{"gemm_q5_k.spv", 176, 256, .Kquant_Front},
 		{"gemm_q6_k.spv", 210, 256, .Q6_K},
-		{"gemm_q8_0.spv", 34, 32, .Q8_0},
+		{"gemm_q8_0.spv", 36, 32, .Q8_0},
 		{"gemm_bf16.spv", 2, 1, .BF16},
 	}
 	shapes := [2][2]int{{512, 2048}, {2048, 512}}

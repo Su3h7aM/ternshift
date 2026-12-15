@@ -46,7 +46,10 @@ export const Q5K_BLOCK_VECTORS: u32 = 11;
 export const Q4K_BLOCK_BYTES: u32 = 144;
 export const Q5K_BLOCK_BYTES: u32 = 176;
 export const Q6K_BLOCK_BYTES: u32 = 210;
-export const Q8_0_BLOCK_BYTES: u32 = 34;
+// GPU Q8_0 layout: 36-byte word-aligned blocks (fp16 scale, 2 pad bytes,
+// 32 payload bytes). This differs from the 34-byte GGUF block; the host
+// upload paths repack. See src/quant/gpu_layout.odin.
+export const Q8_0_BLOCK_BYTES: u32 = 36;
 export const Q4_0_BLOCK_BYTES: u32 = 18;
 export const Q4_1_BLOCK_BYTES: u32 = 20;
 export const Q5_0_BLOCK_BYTES: u32 = 22;
@@ -629,6 +632,15 @@ fn iq3_s_signed_grid(grid: u32, signs: u32) -> f32x4 {
 	return unpack_i8x4((grid ^ (bits * 255)) + bits);
 }
 
+fn signed_pair_xor(g0: u32, g1: u32, signs: u32) -> Pair4 {
+	let lo_bits = ((signs & 15) * 0x204081) & 0x01010101;
+	let hi_bits = (((signs >> 4) & 15) * 0x204081) & 0x01010101;
+	return Pair4 {
+		.v0 = unpack_i8x4((g0 ^ (lo_bits * 255)) + lo_bits),
+		.v1 = unpack_i8x4((g1 ^ (hi_bits * 255)) + hi_bits),
+	};
+}
+
 export fn dot_iq3_s_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
@@ -685,28 +697,19 @@ export struct Q8Block {
 }
 
 export struct Q8Carry {
-	d:             f32,
-	prev:          u32,
-	word_base:     u32,
-	payload_shift: u32,
-	carry_mask:    u32,
+	d:         f32,
+	word_base: u32,
 }
 
+// One GPU Q8_0 block sits at `block_byte`, a multiple of 36: word 0 holds
+// the fp16 scale in its low half (high half is pad) and words 1..8 are the
+// payload, so the header and every payload word load directly.
 export fn load_q8_0_header(weights: &storage [array; _]u32, block_byte: u32) -> Q8Carry {
 	let word_base = block_byte >> 2;
-	let scale_shift = (block_byte & 2) * 8;
-	let prev = weights[word_base];
 	return Q8Carry {
-		.d             = std::unpack_half2x16(prev >> scale_shift).x,
-		.prev          = prev,
-		.word_base     = word_base,
-		.payload_shift = 16 - scale_shift,
-		.carry_mask    = 0xffff >> scale_shift,
+		.d         = std::unpack_half2x16(weights[word_base]).x,
+		.word_base = word_base,
 	};
-}
-
-export fn q8_0_carry_word(prev: u32, next: u32, payload_shift: u32, carry_mask: u32) -> u32 {
-	return ((prev >> 16) & carry_mask) | (next << payload_shift);
 }
 
 export fn decode_q8_0_block_into(
@@ -715,11 +718,8 @@ export fn decode_q8_0_block_into(
 	out_q: &thread [array; 8]u32,
 ) -> f32 {
 	let hdr = load_q8_0_header(weights, block_byte);
-	let prev = hdr.prev;
 	for let c: u32 = 0; c < 8; c += 1 {
-		let next = weights[hdr.word_base + c + 1];
-		out_q[c] = q8_0_carry_word(prev, next, hdr.payload_shift, hdr.carry_mask);
-		prev = next;
+		out_q[c] = weights[hdr.word_base + c + 1];
 	}
 	return hdr.d;
 }
@@ -737,29 +737,23 @@ export fn dot_q8_0_32(
 	acc: f32,
 ) -> f32 {
 	let hdr = load_q8_0_header(weights, block_byte);
-	let prev = hdr.prev;
 	let bdot: f32 = 0.0;
 	const for let c: u32 = 0; c < 8; c += 1 {
-		let next = weights[hdr.word_base + c + 1];
-		let packed = q8_0_carry_word(prev, next, hdr.payload_shift, hdr.carry_mask);
+		let packed = weights[hdr.word_base + c + 1];
 		bdot += std::dot(unpack_i8x4(packed), x[c]);
-		prev = next;
 	}
 	return std::fma(hdr.d, bdot, acc);
 }
 
+// `w_q8[0]` is the block's header word and `w_q8[1..8]` its payload words.
 export fn stage_q8_0_words(
 	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	w_q8: &thread [array; 9]u32,
-	scale_shift: u32,
 ) {
-	let payload_shift = 16 - scale_shift;
-	let carry_mask = 0xffff >> scale_shift;
-	let d = std::unpack_half2x16(w_q8[0] >> scale_shift).x;
+	let d = std::unpack_half2x16(w_q8[0]).x;
 	const for let w: u32 = 0; w < 8; w += 1 {
-		let packed = q8_0_carry_word(w_q8[w], w_q8[w + 1], payload_shift, carry_mask);
-		let q = unpack_i8x4(packed) * d;
+		let q = unpack_i8x4(w_q8[w + 1]) * d;
 		tile_w[slot + w * 2] = q.xy;
 		tile_w[slot + w * 2 + 1] = q.zw;
 	}
@@ -1222,9 +1216,17 @@ struct Iq2SSub {
 }
 
 fn load_iq2_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2SSub {
-	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
-	let qs4 = read_u32(weights, bbase + 2 + ib32 * 4);
-	let sg4 = read_u32(weights, bbase + 34 + ib32 * 4);
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let payload = (bbase + 2) >> 2;
+	let base = payload + ib32;
+	let first = weights[base];
+	let second = weights[base + 1];
+	let aligned = (bbase & 2) != 0;
+	let signs = payload + 8 + ib32;
+	let s_first = weights[signs];
+	let s_second = weights[signs + 1];
+	let qs4 = aligned ? first : (first >> 16) | (second << 16);
+	let sg4 = aligned ? s_first : (s_first >> 16) | (s_second << 16);
 	let qh = read_u8(weights, bbase + 66 + ib32);
 	let sc = read_u8(weights, bbase + 74 + ib32);
 	return Iq2SSub {
@@ -1240,7 +1242,7 @@ fn decode_iq2_s_8(sub: Iq2SSub, iq_grid: &workgroup [array; const N]u32, l: u32)
 	let ql = (sub.qs4 >> (8 * l)) & 0xff;
 	let gi = (ql | ((sub.qh << (8 - 2 * l)) & 0x300)) * 2;
 	let signs = (sub.sg4 >> (8 * l)) & 0xff;
-	return unpack_signed8(iq_grid[gi], iq_grid[gi + 1], signs);
+	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
 }
 
 export fn dot_iq2_s_32(
@@ -1283,14 +1285,18 @@ struct Iq3XxsSub {
 }
 
 fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3XxsSub {
-	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
-	let q0 = read_u32(weights, bbase + 2 + ib32 * 8);
-	let q1 = read_u32(weights, bbase + 6 + ib32 * 8);
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let payload = (bbase + 2) >> 2;
+	let base = payload + ib32 * 2;
+	let first = weights[base];
+	let middle = weights[base + 1];
+	let last = weights[base + 2];
+	let aligned = (bbase & 2) != 0;
 	let aux32 = read_u32(weights, bbase + 66 + ib32 * 4);
 	return Iq3XxsSub {
 		.db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5,
-		.q0 = q0,
-		.q1 = q1,
+		.q0 = aligned ? first : (first >> 16) | (middle << 16),
+		.q1 = aligned ? middle : (middle >> 16) | (last << 16),
 		.aux32 = aux32,
 	};
 }
@@ -1301,7 +1307,7 @@ fn decode_iq3_xxs_8(sub: Iq3XxsSub, iq_grid: &workgroup [array; const N]u32, l: 
 	let g0 = iq_grid[(qw >> sh) & 0xff];
 	let g1 = iq_grid[(qw >> (sh + 8)) & 0xff];
 	let signs = ksigns_from_7bit((sub.aux32 >> (7 * l)) & 127);
-	return unpack_signed8(g0, g1, signs);
+	return signed_pair_xor(g0, g1, signs);
 }
 
 export fn dot_iq3_xxs_32(
@@ -1341,9 +1347,15 @@ struct Iq2XxsSub {
 }
 
 fn load_iq2_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XxsSub {
-	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
-	let aux0 = read_u32(weights, bbase + 2 + ib32 * 8);
-	let aux1 = read_u32(weights, bbase + 6 + ib32 * 8);
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let payload = (bbase + 2) >> 2;
+	let base = payload + ib32 * 2;
+	let first = weights[base];
+	let middle = weights[base + 1];
+	let last = weights[base + 2];
+	let aligned = (bbase & 2) != 0;
+	let aux0 = aligned ? first : (first >> 16) | (middle << 16);
+	let aux1 = aligned ? middle : (middle >> 16) | (last << 16);
 	return Iq2XxsSub {
 		.db = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25,
 		.aux0 = aux0,
@@ -1354,7 +1366,7 @@ fn load_iq2_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> I
 fn decode_iq2_xxs_8(sub: Iq2XxsSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
 	let gi = ((sub.aux0 >> (8 * l)) & 0xff) * 2;
 	let signs = ksigns_from_7bit((sub.aux1 >> (7 * l)) & 127);
-	return unpack_signed8(iq_grid[gi], iq_grid[gi + 1], signs);
+	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
 }
 
 export fn dot_iq2_xxs_32(
@@ -1393,7 +1405,7 @@ struct Iq2XsScales {
 }
 
 fn load_iq2_xs_scales(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XsScales {
-	let d = std::unpack_half2x16(read_u16(weights, bbase)).x;
+	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
 	let sc = read_u8(weights, bbase + 66 + ib32);
 	return Iq2XsScales {
 		.db0 = d * (0.5 + ((sc & 0x0f) as f32)) * 0.25,
@@ -1406,10 +1418,11 @@ fn decode_iq2_xs_8(
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32, l: u32,
 ) -> Pair4 {
-	let q = read_u16(weights, bbase + 2 + (ib32 * 4 + l) * 2);
+	let offset = bbase + 2 + (ib32 * 4 + l) * 2;
+	let q = weights[offset >> 2] >> ((offset & 2) * 8);
 	let gi = (q & 511) * 2;
-	let signs = ksigns_from_7bit(q >> 9);
-	return unpack_signed8(iq_grid[gi], iq_grid[gi + 1], signs);
+	let signs = ksigns_from_7bit((q >> 9) & 127);
+	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
 }
 
 export fn dot_iq2_xs_32(
@@ -2044,7 +2057,7 @@ export fn stage_slice(
 		for let i: u32 = 0; i < 9; i += 1 {
 			w_q8[i] = weights[word_base + i];
 		}
-		stage_q8_0_words(tile, slot, &w_q8, (bbase & 2) * 8);
+		stage_q8_0_words(tile, slot, &w_q8);
 	} else const if FMT == .Q5_K {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
 		let base_w = bbase >> 2;

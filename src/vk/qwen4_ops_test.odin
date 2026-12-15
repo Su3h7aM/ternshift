@@ -418,6 +418,14 @@ qwen4_fill_q8_weights :: proc(weights: []quant.Block_Q8_0) {
 	}
 }
 
+// qwen4_gpu_q8_bytes repacks 34-byte host Q8_0 blocks into the 36-byte GPU
+// layout the device kernels read. The caller owns the result.
+qwen4_gpu_q8_bytes :: proc(t: ^testing.T, weights: []quant.Block_Q8_0) -> []u8 {
+	gpu, ok := quant.repack_q8_0_blocks_for_gpu(weights)
+	testing.expect(t, ok, "Q8_0 GPU repack needs whole blocks")
+	return gpu
+}
+
 qwen4_fill_iq4_xs_weights :: proc(weights: []quant.Block_IQ4_XS) {
 	for &block, block_index in weights {
 		block.d = quant.f32_to_f16(0.0009765625)
@@ -457,7 +465,9 @@ qwen4_run_gemv_correctness :: proc(
 	defer delete(q8)
 	qwen4_fill_q8_weights(q8)
 	qwen4_reference_gemv_q8_0(q8, x, expected, n, k)
-	qwen4_gemv_case(t, ctx, q8_pipeline, slice.to_bytes(q8), x, expected, n, k, 32, "Q8_0 GEMV")
+	q8_gpu := qwen4_gpu_q8_bytes(t, q8)
+	defer delete(q8_gpu)
+	qwen4_gemv_case(t, ctx, q8_pipeline, q8_gpu, x, expected, n, k, 32, "Q8_0 GEMV")
 
 	iq4 := make([]quant.Block_IQ4_XS, n*k/quant.QK_K)
 	defer delete(iq4)
@@ -484,7 +494,9 @@ qwen4_benchmark_q8_shape :: proc(t: ^testing.T, ctx: ^Compute_Context, pipeline:
 	x := make([]f32, shape.k)
 	defer delete(x)
 	qwen4_fill_activations(x)
-	return qwen4_benchmark_gemv(t, ctx, pipeline, slice.to_bytes(weights), x, shape.n, shape.k, 32, "Q8_0 GEMV")
+	gpu_weights := qwen4_gpu_q8_bytes(t, weights)
+	defer delete(gpu_weights)
+	return qwen4_benchmark_gemv(t, ctx, pipeline, gpu_weights, x, shape.n, shape.k, 32, "Q8_0 GEMV")
 }
 
 qwen4_benchmark_iq4_shape :: proc(t: ^testing.T, ctx: ^Compute_Context, pipeline: ^Qwen4_Test_Pipeline, shape: Gemv_Shape) -> f64 {
@@ -540,7 +552,9 @@ qwen4_gemv_q8_0_half_blocks_match_cpu :: proc(t: ^testing.T) {
 		}
 		expected: [ROWS]f32
 		qwen4_reference_gemv_q8_0(weights, input, expected[:], ROWS, cols)
-		qwen4_gemv_case(t, &ctx, &pipeline, slice.to_bytes(weights), input, expected[:], ROWS, cols, quant.QK8_0, "Q8_0 half blocks")
+		gpu_weights := qwen4_gpu_q8_bytes(t, weights)
+		defer delete(gpu_weights)
+		qwen4_gemv_case(t, &ctx, &pipeline, gpu_weights, input, expected[:], ROWS, cols, quant.QK8_0, "Q8_0 half blocks")
 	}
 }
 

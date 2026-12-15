@@ -149,6 +149,44 @@ gemv_dispatch :: proc(
 	cmd_dispatch(command, groups)
 }
 
+// gemv_dispatch_lanes dispatches with an explicit lanes-per-row choice
+// (log2_lanes < 0 keeps the automatic waste-based plan). For F32,
+// single_arg4 != 0 selects the one-workgroup-per-row kernel path
+// (shader arg4), which ignores lanes_per_row_log2.
+gemv_dispatch_lanes :: proc(
+	command: ^Command,
+	ctx: ^Compute_Context,
+	pipeline: ^Compute_Pipeline,
+	n, k, unit, rows_per_lane, output_offset: int,
+	log2_lanes: int,
+	single_arg4: int = 0,
+) {
+	if log2_lanes < 0 {
+		gemv_dispatch(command, ctx, pipeline, n, k, unit, rows_per_lane, output_offset)
+		return
+	}
+	lanes_per_row := 1 << uint(log2_lanes)
+	rows_per_group := GEMV_WORKGROUP_INVOCATIONS / lanes_per_row * rows_per_lane
+	groups := (n + rows_per_group - 1) / rows_per_group
+	if unit == 4 {
+		// The F32 M1 shader fixes 64 lanes/row and reads arg3 as a silu row
+		// count, so an explicit log2 of 0 keeps silu off at 4 rows/lane.
+		groups = (n + rows_per_lane - 1) / rows_per_lane
+	}
+	if single_arg4 != 0 {
+		groups = n
+	}
+	params := Gemv_Params {
+		n                  = u32(n),
+		k                  = u32(k),
+		output_offset      = u32(output_offset),
+		lanes_per_row_log2 = u32(log2_lanes),
+		reserved           = {u32(single_arg4), 0},
+	}
+	cmd_push_constants(command, pipeline, &params, size_of(params))
+	cmd_dispatch(command, u32(groups))
+}
+
 run_gemv_case :: proc(
 	t: ^testing.T,
 	ctx: ^Compute_Context,
@@ -161,6 +199,8 @@ run_gemv_case :: proc(
 	k: int,
 	unit: int,
 	label: string,
+	log2_lanes: int = -1,
+	single_arg4: int = 0,
 ) {
 	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights) + GEMV_WEIGHT_TAIL_BYTES), .Device_Local)
 	testing.expectf(t, weight_err == .None, "%s weight buffer: %s", label, vk_error_string(weight_err))
@@ -203,7 +243,7 @@ run_gemv_case :: proc(
 		testing.expectf(t, false, "%s descriptor bind: %s", label, vk_error_string(bind_err))
 		return
 	}
-	gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, 0)
+	gemv_dispatch_lanes(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, 0, log2_lanes, single_arg4)
 	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
 		testing.expectf(t, false, "%s submit: %s", label, vk_error_string(submit_err))
 		return
@@ -446,6 +486,8 @@ benchmark_gemv :: proc(
 	k: int,
 	unit: int,
 	label: string,
+	log2_lanes: int = -1,
+	single_arg4: int = 0,
 ) {
 	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights) + GEMV_WEIGHT_TAIL_BYTES), .Device_Local)
 	testing.expectf(t, weight_err == .None, "%s benchmark weight buffer: %s", label, vk_error_string(weight_err))
@@ -504,7 +546,7 @@ benchmark_gemv :: proc(
 			return
 		}
 		for index in 0..<warmup_dispatches {
-			gemv_dispatch(&warmup_cmd, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n)
+			gemv_dispatch_lanes(&warmup_cmd, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, index*n, log2_lanes, single_arg4)
 		}
 		if submit_err := cmd_end_and_submit(&warmup_cmd); submit_err != .None {
 			testing.expectf(t, false, "%s benchmark warmup submit: %s", label, vk_error_string(submit_err))
@@ -526,7 +568,7 @@ benchmark_gemv :: proc(
 		cmd_write_timestamp(&command, &queries, u32(2*pass))
 		for index in 0..<bench_dispatches {
 			output_offset := (warmup_dispatches + index) * n
-			gemv_dispatch(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, output_offset)
+			gemv_dispatch_lanes(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, output_offset, log2_lanes, single_arg4)
 		}
 		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
 		if submit_err := cmd_end_and_submit(&command); submit_err != .None {
@@ -544,7 +586,7 @@ benchmark_gemv :: proc(
 		}
 		// A cold DPM state can still be settling during the first pass, so report
 		// the fastest pass: it is the one that ran at the steady-state clock.
-		if pass_ns > best_ns {
+		if best_ns == 0 || pass_ns < best_ns {
 			best_ns = pass_ns
 		}
 	}
@@ -655,4 +697,195 @@ gemv_q6_k_bandwidth_lm_head :: proc(t: ^testing.T) {
 	x := make_gemv_activations(k, 11)
 	defer delete(x)
 	benchmark_gemv(t, &ctx, &q6_pipeline, q6_set, slice.to_bytes(weights), x, n, k, GEMV_UNIT_Q6_K, "Q6_K")
+}
+
+// Trimmed push-constant block of the K-split GEMV kernels.
+Gemv_Split_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+}
+
+// Dense Q8_0 / F32 GEMV at the small row counts the Qwen4 trunk dispatches
+// per layer (HC projections 260x8192, shared expert 512x2048, router
+// F32 256x2048), sweeping lanes-per-row. Correctness runs against the CPU
+// dequantized reference; the timed half only prints bandwidth.
+@(test)
+gemv_q8_f32_small_shapes_bandwidth :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping small-shape GEMV bench: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	fmt.printfln("small-shape GEMV bench device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
+
+	q8_pipeline, q8_set := create_gemv_pipeline(t, &ctx, "gemv_q8_0.spv")
+	if q8_pipeline.pipeline == 0 {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &q8_pipeline)
+
+	for shape in ([2]Gemv_Shape{{n = 260, k = 8192}, {n = 512, k = 2048}}) {
+		n, k := shape.n, shape.k
+		weights := make([]quant.Block_Q8_0, n*k/quant.QK8_0)
+		defer delete(weights)
+		qwen4_fill_q8_weights(weights)
+		for &block, block_index in weights {
+			for &value, offset in block.qs {
+				value = i8((block_index*17 + offset*31)%256 - 128)
+			}
+		}
+		x := make_gemv_activations(k, 3)
+		defer delete(x)
+		expected := make([]f32, n)
+		defer delete(expected)
+		qwen4_reference_gemv_q8_0(weights, x, expected, n, k)
+		gpu_weights := qwen4_gpu_q8_bytes(t, weights)
+		defer delete(gpu_weights)
+		for log2_lanes in ([4]int{3, 4, 5, 6}) {
+			run_gemv_case(t, &ctx, &q8_pipeline, q8_set, gpu_weights, x, expected, n, k, 32, "Q8_0 small", log2_lanes)
+		}
+		for log2_lanes in ([4]int{3, 4, 5, 6}) {
+			benchmark_gemv(t, &ctx, &q8_pipeline, q8_set, gpu_weights, x, n, k, 32, fmt.tprintf("Q8_0 small lanes=%v", log2_lanes), log2_lanes)
+		}
+	}
+
+	// K-split variant on the same small shapes: 256-thread workgroups,
+	// six rows each, K quartered across the four waves.
+	{
+		sp_shader, sp_err := load_shader("gemv_split_q8_0.spv", ctx = &ctx)
+		testing.expect(t, sp_err == .None, "gemv_split_q8_0 shader load")
+		if sp_err == .None {
+			defer destroy_shader(&sp_shader)
+			sp_pipe, sp_pipe_err := create_compute_pipeline(&ctx, sp_shader, 4, size_of(Gemv_Split_Params))
+			testing.expect(t, sp_pipe_err == .None, "gemv_split_q8_0 pipeline")
+			if sp_pipe_err == .None {
+				defer destroy_compute_pipeline(&ctx, &sp_pipe)
+				sp_set, sp_set_err := allocate_descriptor_set(&ctx, &sp_pipe)
+				testing.expect(t, sp_set_err == .None, "gemv_split_q8_0 set")
+				for shape in ([2]Gemv_Shape{{n = 260, k = 8192}, {n = 512, k = 2048}}) {
+					n, k := shape.n, shape.k
+					weights := make([]quant.Block_Q8_0, n*k/quant.QK8_0)
+					defer delete(weights)
+					qwen4_fill_q8_weights(weights)
+					for &block, block_index in weights {
+						for &value, offset in block.qs {
+							value = i8((block_index*17 + offset*31)%256 - 128)
+						}
+					}
+					x := make_gemv_activations(k, 3)
+					defer delete(x)
+					expected := make([]f32, n)
+					defer delete(expected)
+					qwen4_reference_gemv_q8_0(weights, x, expected, n, k)
+					gpu_weights := qwen4_gpu_q8_bytes(t, weights)
+					defer delete(gpu_weights)
+					wbuf, wok := qwen4_upload_raw(t, &ctx, gpu_weights, GEMV_WEIGHT_TAIL_BYTES)
+					if !wok {
+						continue
+					}
+					defer destroy_buffer(&ctx, &wbuf)
+					xbuf, xok := qwen4_upload_f32(t, &ctx, x)
+					if !xok {
+						continue
+					}
+					defer destroy_buffer(&ctx, &xbuf)
+					aux_bytes := make([]u8, 64)
+					defer delete(aux_bytes)
+					abuf, aok := qwen4_upload_raw(t, &ctx, aux_bytes, 0)
+					if !aok {
+						continue
+					}
+					defer destroy_buffer(&ctx, &abuf)
+					groups := u32((n + 5) / 6)
+					bench_count := (n * (k / 32) * quant.Q8_0_GPU_BLOCK_BYTES) / 1048576
+					if bench_count < 20 {
+						bench_count = 20
+					}
+					ybuf, yok := qwen4_buffer_create(t, &ctx, u64(n*int(bench_count+4)*size_of(f32)), .Device_Local)
+					if !yok {
+						continue
+					}
+					defer destroy_buffer(&ctx, &ybuf)
+					queries, qerr := create_timestamp_queries(&ctx, 2)
+					if qerr != .None {
+						continue
+					}
+					defer destroy_timestamp_queries(&ctx, &queries)
+					sp_cmd, cmd_err := cmd_begin(&ctx)
+					if cmd_err != .None {
+						continue
+					}
+					cmd_bind_pipeline(&sp_cmd, &sp_pipe)
+					if bind_err := cmd_bind_buffers(&sp_cmd, sp_set, []^Buffer{&wbuf, &xbuf, &ybuf, &abuf}); bind_err != .None {
+						cmd_cancel(&sp_cmd)
+						continue
+					}
+					for _ in 0 ..< 4 {
+						p := Gemv_Split_Params{n = u32(n), k = u32(k)}
+						cmd_push_constants(&sp_cmd, &sp_pipe, &p, size_of(p))
+						cmd_dispatch(&sp_cmd, groups)
+					}
+					cmd_reset_timestamps(&sp_cmd, &queries)
+					cmd_write_timestamp(&sp_cmd, &queries, 0)
+					for d in 0 ..< bench_count {
+						p := Gemv_Split_Params{n = u32(n), k = u32(k), output_offset = u32((4+d)*n)}
+						cmd_push_constants(&sp_cmd, &sp_pipe, &p, size_of(p))
+						cmd_dispatch(&sp_cmd, groups)
+					}
+					cmd_write_timestamp(&sp_cmd, &queries, 1)
+					if cmd_end_and_submit(&sp_cmd) != .None {
+						continue
+					}
+					ns, ns_err := elapsed_ns(&ctx, queries, 0, 1)
+					testing.expect(t, ns_err == .None, "Q8_0 split timestamps")
+					if ns > 0 {
+						gbps := f64(len(gpu_weights)*int(bench_count)) / f64(ns)
+						fmt.printfln("Q8_0 split %dx%d: %v GB/s (%v ms total)", n, k, gbps, f64(ns)/1_000_000.0)
+					}
+					actual, dok := qwen4_download_f32(t, &ctx, &ybuf, n)
+					if dok {
+						defer delete(actual)
+						max_err: f32
+						for value, row in actual {
+							max_err = math.max(max_err, math.abs(value-expected[row]))
+						}
+						fmt.printfln("Q8_0 split %dx%d correctness max abs error %v", n, k, max_err)
+						testing.expectf(t, max_err < 1e-2, "Q8_0 split %dx%d max abs error %v", n, k, max_err)
+					}
+				}
+			}
+		}
+	}
+
+	f32_pipeline, f32_set := create_gemv_pipeline(t, &ctx, "qwen4_gemv_f32.spv")
+	if f32_pipeline.pipeline == 0 {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &f32_pipeline)
+	{
+		n, k := 256, 2048
+		weights32 := make([]f32, n*k)
+		defer delete(weights32)
+		for &value, index in weights32 {
+			value = f32((index*37)%251 - 125) / 4096.0
+		}
+		x32 := make_gemv_activations(k, 5)
+		defer delete(x32)
+		expected32 := make([]f32, n)
+		defer delete(expected32)
+		for row in 0 ..< n {
+			sum: f32
+			for col in 0 ..< k {
+				sum += weights32[row*k+col] * x32[col]
+			}
+			expected32[row] = sum
+		}
+		run_gemv_case(t, &ctx, &f32_pipeline, f32_set, slice.to_bytes(weights32), x32, expected32, n, k, 4, "F32 router 4row", 0)
+		run_gemv_case(t, &ctx, &f32_pipeline, f32_set, slice.to_bytes(weights32), x32, expected32, n, k, 4, "F32 router single", 0, 1)
+		benchmark_gemv(t, &ctx, &f32_pipeline, f32_set, slice.to_bytes(weights32), x32, n, k, 4, "F32 router 4row", 0)
+		benchmark_gemv(t, &ctx, &f32_pipeline, f32_set, slice.to_bytes(weights32), x32, n, k, 4, "F32 router single", 0, 1)
+	}
 }

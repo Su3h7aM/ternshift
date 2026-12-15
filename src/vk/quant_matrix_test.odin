@@ -155,7 +155,17 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 		weights := make([]u8, tensor.dtype_byte_size(dtype, rows*cols))
 		defer delete(weights)
 		matrix_test_weights(dtype, weights)
-		weight_buffer, uploaded := qwen4_upload_raw(t, &ctx, weights, GEMV_WEIGHT_TAIL_BYTES)
+		// GPU Q8_0 kernels read the 36-byte block layout; CPU expectations
+		// below decode the raw 34-byte weights, so this also proves the
+		// repack is exact.
+		upload_weights := weights
+		if dtype == .Q8_0 {
+			repacked, repacked_ok := quant.repack_q8_0_for_gpu(weights)
+			testing.expect(t, repacked_ok, "Q8_0 matrix weights must repack")
+			defer delete(repacked)
+			upload_weights = repacked
+		}
+		weight_buffer, uploaded := qwen4_upload_raw(t, &ctx, upload_weights, GEMV_WEIGHT_TAIL_BYTES)
 		if !uploaded {
 			return
 		}

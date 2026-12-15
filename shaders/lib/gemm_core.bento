@@ -69,7 +69,7 @@ fn prefetch_weight(
 		const for let i: u32 = 0; i < 9; i += 1 {
 			carry.q8[i] = weights[(base >> 2) + i];
 		}
-		carry.shift = (base & 2) * 8;
+		carry.shift = 0;
 	} else const if FMT == .BF16 {
 		let base = (row_bytes + slice * BLOCK_BYTES) >> 2;
 		const for let i: u32 = 0; i < 16; i += 1 {
@@ -95,7 +95,7 @@ fn stage_weight(
 	} else const if FMT == .Q6_K {
 		quant_decode::stage_q6_k_words(tile, slot, &carry.ql, &carry.qh, &carry.scales, carry.d, carry.shift, slice & 3);
 	} else const if FMT == .Q8_0 {
-		quant_decode::stage_q8_0_words(tile, slot, &carry.q8, carry.shift);
+		quant_decode::stage_q8_0_words(tile, slot, &carry.q8);
 	} else const if FMT == .BF16 {
 		quant_decode::stage_bf16_words(tile, slot, &carry.bf16);
 	} else const if FMT == .IQ3_S && TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {

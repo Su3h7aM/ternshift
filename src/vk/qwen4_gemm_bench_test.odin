@@ -218,7 +218,7 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 	for shape in shapes {
 		blocks := make([]quant.Block_Q8_0, shape.rows*shape.cols/quant.QK8_0)
 		qwen4_fill_q8_weights(blocks)
-		weight_bytes := slice.to_bytes(blocks)
+		weight_bytes := qwen4_gpu_q8_bytes(t, blocks)
 		decoded := make([]f32, shape.rows*shape.cols)
 		quant.dequantize_row_q8_0(blocks, decoded)
 		weight := cpu.Mat_Weight{
@@ -237,6 +237,7 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 				delete(x)
 				delete(want)
 				delete(decoded)
+				delete(weight_bytes)
 				delete(blocks)
 				return
 			}
@@ -257,6 +258,7 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 			delete(x)
 		}
 		delete(decoded)
+		delete(weight_bytes)
 		delete(blocks)
 	}
 }
@@ -290,7 +292,7 @@ qwen4_gemm_q8_0_timestamp_benchmark :: proc(t: ^testing.T) {
 	for shape in benchmark_shapes {
 		blocks := make([]quant.Block_Q8_0, shape.rows*shape.cols/quant.QK8_0)
 		qwen4_fill_q8_weights(blocks)
-		weight_bytes := slice.to_bytes(blocks)
+		weight_bytes := qwen4_gpu_q8_bytes(t, blocks)
 		for tokens in benchmark_tokens {
 			qwen4_gemm_q8_0_benchmark(
 				t,
@@ -302,6 +304,7 @@ qwen4_gemm_q8_0_timestamp_benchmark :: proc(t: ^testing.T) {
 				tokens,
 			)
 		}
+		delete(weight_bytes)
 		delete(blocks)
 	}
 }

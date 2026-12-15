@@ -21,7 +21,7 @@ QUANT_DECODE_FORMATS :: [14]Quant_Decode_Format_Spec{
 	{"Q4_K",    144,    1, "gemv_q4_k.spv",     "gemm_q4_k.spv"},
 	{"Q6_K",    210,    1, "gemv_q6_k.spv",     "gemm_q6_k.spv"},
 	{"IQ3_S",   110,  512, "gemv_iq3_s.spv",    "gemm_iq3_s.spv"},
-	{"Q8_0",     34,    1, "gemv_q8_0.spv",     "gemm_q8_0.spv"},
+	{"Q8_0",     36,    1, "gemv_q8_0.spv",     "gemm_q8_0.spv"},
 	{"Q5_K",    176,    1, "gemv_q5_k.spv",     "gemm_q5_k.spv"},
 	{"IQ2_S",    82, 2048, "gemv_iq2_s.spv",    "gemm_iq2_s.spv"},
 	{"IQ3_XXS",  98,  256, "gemv_iq3_xxs.spv",  "gemm_iq3_xxs.spv"},
@@ -405,9 +405,14 @@ quant_decode_build_weights :: proc(
 			for &q, i in blk.qs { q = i8(i32((bi * 23 + i * 19) % 127) - 63) }
 		}
 		quant.dequantize_row_q8_0(blocks, decoded)
-		raw = slice.clone(slice.to_bytes(blocks))
+		// The GPU kernels read the 36-byte block layout; CPU dequant above
+		// stays on the raw 34-byte blocks, so both decodings are checked
+		// against the same values.
+		repacked_ok: bool
+		raw, repacked_ok = quant.repack_q8_0_blocks_for_gpu(blocks)
+		ensure(repacked_ok, "Q8_0 test weights must repack")
 		delete(blocks)
-		row_bytes = u32((cols / quant.QK8_0) * size_of(quant.Block_Q8_0))
+		row_bytes = u32((cols / quant.QK8_0) * quant.Q8_0_GPU_BLOCK_BYTES)
 	case "BF16":
 		vals := make([]u16, rows * cols)
 		for &v, i in vals {

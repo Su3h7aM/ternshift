@@ -39,8 +39,8 @@ fn activation_strip(x: &storage [array; _]f32x4, base: u32, unit: u32, const FMT
 		strip[0] = x[base + unit * 2];
 		strip[1] = x[base + unit * 2 + 1];
 	} else const if FMT == .Q8_0 {
-		const for let word: u32 = 0; word < 4; word += 1 {
-			strip[word] = x[base + unit * 4 + word];
+		const for let word: u32 = 0; word < 8; word += 1 {
+			strip[word] = x[base + unit * 8 + word];
 		}
 	} else const if FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K {
 		let index = base + quant_decode::slice_xbase_q45(unit);
@@ -63,26 +63,23 @@ fn activation_strip(x: &storage [array; _]f32x4, base: u32, unit: u32, const FMT
 
 struct Q8Strip {
 	scale: f32,
-	values: [array; 4]f32x4,
+	values: [array; 8]f32x4,
 }
 
+// One whole Q8_0 block (32 values): the header is folded once and both
+// 16-value halves share it, so a lane pays one header load per block.
 fn load_q8_strip(weights: &storage [array; _]u32, base: u32, unit: u32) -> Q8Strip {
-	let header = quant_decode::load_q8_0_header(weights, base + (unit >> 1) * quant_decode::Q8_0_BLOCK_BYTES);
-	let first = header.word_base + (unit & 1) * 4;
-	let prev = weights[first];
-	let values: [array; 4]f32x4;
-	const for let word: u32 = 0; word < 4; word += 1 {
-		let next = weights[first + word + 1];
-		let packed = quant_decode::q8_0_carry_word(prev, next, header.payload_shift, header.carry_mask);
-		values[word] = quant_decode::unpack_i8x4(packed);
-		prev = next;
+	let header = quant_decode::load_q8_0_header(weights, base + unit * quant_decode::Q8_0_BLOCK_BYTES);
+	let values: [array; 8]f32x4;
+	const for let word: u32 = 0; word < 8; word += 1 {
+		values[word] = quant_decode::unpack_i8x4(weights[header.word_base + word + 1]);
 	}
 	return Q8Strip { .scale = header.d, .values = values };
 }
 
 fn dot_q8_strip(strip: Q8Strip, x: [array; 8]f32x4, acc: f32) -> f32 {
 	let partial = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	const for let word: u32 = 0; word < 4; word += 1 {
+	const for let word: u32 = 0; word < 8; word += 1 {
 		partial = std::fma(strip.values[word], x[word], partial);
 	}
 	return std::fma(strip.scale, partial.x + partial.y + partial.z + partial.w, acc);
@@ -151,9 +148,6 @@ export fn strip(
 		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	}
 	let strip_count = limit;
-	const if FMT == .Q8_0 {
-		strip_count = limit * 2;
-	}
 	for let unit: u32 = start; unit < strip_count; unit += step {
 		let input = activation_strip(x, x_base, unit, FMT);
 		const for let row: u32 = 0; row < ROWS; row += 1 {
@@ -174,6 +168,116 @@ export fn strip(
 		}
 	}
 	return result;
+}
+
+// Activation strip for the fused HC pre-mix: reconstructs the normalized
+// residual row `(residual * inv_rms[stream]) * norm` per vector on the fly.
+// `width4` is the per-stream row length in f32x4 units; callers keep each
+// format unit inside one stream (width divisible by the format's unit values).
+export fn normalized_activation_strip(
+	residual: &storage [array; _]f32x4,
+	norm: &storage [array; _]f32x4,
+	inv_rms: &storage [array; _]f32,
+	x_base: u32, inv_base: u32, norm_base: u32, width4: u32,
+	unit: u32,
+	const FMT: quant_decode::Format,
+) -> [array; 8]f32x4 {
+	let strip: [array; 8]f32x4;
+	const if FMT == .F32 {
+		let local = unit;
+		let stream = local / width4;
+		let ir = inv_rms[inv_base + stream];
+		strip[0] = (residual[x_base + local] * ir) * norm[norm_base + local];
+	} else const if FMT == .BF16 {
+		let local = unit * 2;
+		let stream = local / width4;
+		let ir = inv_rms[inv_base + stream];
+		let xb = x_base + local;
+		let nb = norm_base + local;
+		strip[0] = (residual[xb] * ir) * norm[nb];
+		strip[1] = (residual[xb + 1] * ir) * norm[nb + 1];
+	} else const if FMT == .Q8_0 {
+		let local = unit * 8;
+		let stream = local / width4;
+		let ir = inv_rms[inv_base + stream];
+		let xb = x_base + local;
+		let nb = norm_base + local;
+		const for let word: u32 = 0; word < 8; word += 1 {
+			strip[word] = (residual[xb + word] * ir) * norm[nb + word];
+		}
+	} else {
+		let local = unit * 4;
+		let stream = local / width4;
+		let ir = inv_rms[inv_base + stream];
+		let xb = x_base + local;
+		let nb = norm_base + local;
+		const for let word: u32 = 0; word < 4; word += 1 {
+			strip[word] = (residual[xb + word] * ir) * norm[nb + word];
+		}
+	}
+	return strip;
+}
+
+// Mirrors `strip` with the normalized row reconstructed per unit instead of
+// reading a precomputed activation buffer.
+export fn strip_normalized(
+	weights: &storage [array; _]u32,
+	residual: &storage [array; _]f32x4,
+	norm: &storage [array; _]f32x4,
+	inv_rms: &storage [array; _]f32,
+	x_base: u32, inv_base: u32, norm_base: u32, width4: u32,
+	rows: [array; const ROWS]u32, start: u32, limit: u32, step: u32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const VECTOR_K: b32,
+) -> [array; ROWS]f32 {
+	let accum: [array; ROWS]f32x4;
+	const for let row: u32 = 0; row < ROWS; row += 1 {
+		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	let strip_count = limit;
+	for let unit: u32 = start; unit < strip_count; unit += step {
+		let input = normalized_activation_strip(residual, norm, inv_rms, x_base, inv_base, norm_base, width4, unit, FMT);
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			accum[row] = dot_unit(weights, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES, VECTOR_K);
+		}
+	}
+	let result: [array; ROWS]f32;
+	const for let row: u32 = 0; row < ROWS; row += 1 {
+		let sum = accum[row];
+		const if VECTOR_K || FMT == .F32 || FMT == .BF16 {
+			result[row] = sum.x + sum.y + sum.z + sum.w;
+		} else {
+			result[row] = sum.x;
+		}
+	}
+	return result;
+}
+
+// F32 single-row variant of `strip_f32_row` over the normalized row.
+export fn strip_f32_row_normalized(
+	weights: &storage [array; _]u32,
+	residual: &storage [array; _]f32x4,
+	norm: &storage [array; _]f32x4,
+	inv_rms: &storage [array; _]f32,
+	weight_base: u32, x_base: u32, inv_base: u32, norm_base: u32, width4: u32,
+	start: u32, limit: u32, step: u32,
+) -> f32 {
+	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let first = start;
+	for ; first + 3 * step < limit; first += 4 * step {
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
+			let unit = first + offset * step;
+			let weight = quant_decode::load_f32x4(weights, weight_base + unit * 4);
+			let input = normalized_activation_strip(residual, norm, inv_rms, x_base, inv_base, norm_base, width4, unit, .F32);
+			sum = std::fma(weight, input[0], sum);
+		}
+	}
+	for ; first < limit; first += step {
+		let weight = quant_decode::load_f32x4(weights, weight_base + first * 4);
+		let input = normalized_activation_strip(residual, norm, inv_rms, x_base, inv_base, norm_base, width4, first, .F32);
+		sum = std::fma(weight, input[0], sum);
+	}
+	return sum.x + sum.y + sum.z + sum.w;
 }
 
 export const MAX_COLUMNS: u32 = 5;
@@ -627,7 +731,7 @@ export fn strip_fixed_q8_0(
 	const for let column: u32 = 0; column < COLS; column += 1 {
 		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	}
-	for let unit: u32 = first; unit < limit * 2; unit += step {
+	for let unit: u32 = first; unit < limit; unit += step {
 		let inputs: [array; COLS][array; 8]f32x4;
 		const for let column: u32 = 0; column < COLS; column += 1 {
 			inputs[column] = activation_strip(x, x_base + column * x_stride, unit, .Q8_0);
@@ -657,20 +761,13 @@ export fn strip_multi_q8_0(
 	for let unit: u32 = first; unit < limit; unit += step {
 		let off = unit * quant_decode::Q8_0_BLOCK_BYTES;
 		let h0 = quant_decode::load_q8_0_header(weights, rows.x + off);
-		let p0 = h0.prev;
 		let h1 = h0;
 		let h2 = h0;
 		let h3 = h0;
-		let p1 = p0;
-		let p2 = p0;
-		let p3 = p0;
 		const if ROWS > 1 {
 			h1 = quant_decode::load_q8_0_header(weights, rows.y + off);
 			h2 = quant_decode::load_q8_0_header(weights, rows.z + off);
 			h3 = quant_decode::load_q8_0_header(weights, rows.w + off);
-			p1 = h1.prev;
-			p2 = h2.prev;
-			p3 = h3.prev;
 		}
 		let s0 = zero;
 		let s1 = zero;
@@ -678,22 +775,14 @@ export fn strip_multi_q8_0(
 		let s3 = zero;
 		let s4 = zero;
 		const for let word: u32 = 0; word < 8; word += 1 {
-			let n0 = weights[h0.word_base + word + 1];
-			let w0 = quant_decode::unpack_i8x4(quant_decode::q8_0_carry_word(p0, n0, h0.payload_shift, h0.carry_mask));
-			p0 = n0;
+			let w0 = quant_decode::unpack_i8x4(weights[h0.word_base + word + 1]);
 			let w1 = w0;
 			let w2 = w0;
 			let w3 = w0;
 			const if ROWS > 1 {
-				let n1 = weights[h1.word_base + word + 1];
-				let n2 = weights[h2.word_base + word + 1];
-				let n3 = weights[h3.word_base + word + 1];
-				w1 = quant_decode::unpack_i8x4(quant_decode::q8_0_carry_word(p1, n1, h1.payload_shift, h1.carry_mask));
-				w2 = quant_decode::unpack_i8x4(quant_decode::q8_0_carry_word(p2, n2, h2.payload_shift, h2.carry_mask));
-				w3 = quant_decode::unpack_i8x4(quant_decode::q8_0_carry_word(p3, n3, h3.payload_shift, h3.carry_mask));
-				p1 = n1;
-				p2 = n2;
-				p3 = n3;
+				w1 = quant_decode::unpack_i8x4(weights[h1.word_base + word + 1]);
+				w2 = quant_decode::unpack_i8x4(weights[h2.word_base + word + 1]);
+				w3 = quant_decode::unpack_i8x4(weights[h3.word_base + word + 1]);
 			}
 			let xb = x_base + unit * 8 + word;
 			s0 += dot_quad_vec4(w0, w1, w2, w3, x[xb], ROWS);

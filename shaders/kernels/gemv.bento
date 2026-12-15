@@ -331,6 +331,46 @@ fn run_multi_iq4_xs(
 	}
 }
 
+fn run_multi_generic(
+	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const COLS: u32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+	let grid: workgroup [array; FORMAT_GRID]u32;
+	let lane = wg.thread.id.x;
+	let n = pc.n;
+	let k = pc.k;
+	workgroup if n == 0 {
+		return;
+	}
+	matvec_core::init_grid(&grid, lane, 64, FMT);
+	let lanes_log2 = pc.arg3 & 31;
+	let lanes: u32 = 1 << lanes_log2;
+	let group = wg.id.x + wg.id.y * wg.count.x;
+	let row_base = (group * (64 >> lanes_log2) + (lane >> lanes_log2)) * 4;
+	let lane_unit = lane & (lanes - 1);
+	let row_stride = matvec_core::row_bytes(k, FMT, BLOCK_BYTES);
+	let x_stride = k >> 2;
+	let limit = matvec_core::units(k, FMT);
+	let rows = u32x4 {
+		std::min(row_base, n - 1), std::min(row_base + 1, n - 1),
+		std::min(row_base + 2, n - 1), std::min(row_base + 3, n - 1),
+	} * row_stride;
+	const if COLS == 0 {
+		workgroup for let token: u32 = 0; token < pc.arg4; token += matvec_core::MAX_COLUMNS {
+			let live = std::min(pc.arg4 - token, matvec_core::MAX_COLUMNS);
+			let sums = matvec_core::strip_multi_generic(weights, input_data, rows, pc.arg5 + token * x_stride, x_stride, live,
+				lane_unit, limit, lanes, &grid, FMT, BLOCK_BYTES, 0);
+			store_dense_cols(output_data, &scratch, sums, n, pc.arg2 + token * n, row_base, 4, lane, lane_unit, lanes, live, 0);
+		}
+	} else {
+		let sums = matvec_core::strip_multi_generic(weights, input_data, rows, pc.arg5, x_stride, COLS,
+			lane_unit, limit, lanes, &grid, FMT, BLOCK_BYTES, COLS);
+		store_dense_cols(output_data, &scratch, sums, n, pc.arg2, row_base, 4, lane, lane_unit, lanes, COLS, COLS);
+	}
+}
+
 fn run_multi_float(
 	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32,
@@ -669,6 +709,18 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 5);
 		} else {
 			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0);
+		}
+	} else const if FORMAT == .IQ3_XXS || FORMAT == .IQ3_S || FORMAT == .IQ2_XXS || FORMAT == .IQ2_XS || FORMAT == .IQ2_S || FORMAT == .IQ1_S || FORMAT == .IQ1_M {
+		const if GemvSpec.Columns == .M2 {
+			run_multi_generic(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 2);
+		} else const if GemvSpec.Columns == .M3 {
+			run_multi_generic(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 3);
+		} else const if GemvSpec.Columns == .M4 {
+			run_multi_generic(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 4);
+		} else const if GemvSpec.Columns == .M5 {
+			run_multi_generic(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 5);
+		} else {
+			run_multi_generic(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 0);
 		}
 	} else const if FORMAT == .BF16 {
 		const if GemvSpec.Columns == .M2 {
