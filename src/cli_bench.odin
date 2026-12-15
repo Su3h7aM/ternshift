@@ -226,8 +226,10 @@ command_bench :: proc(args: []string) {
 	reserve_mtp := option_flag(&options, RESERVE_MTP_OPTION)
 	mtp_active := option_int(&options, "mtp-active", 0)
 	mtp_resident := option_int(&options, "mtp-resident", 0)
-	if mtp_active < 0 || mtp_active > 16 || mtp_resident < 0 || mtp_resident > 256 {
-		fail("--mtp-active must be 0..16 and --mtp-resident 0..256")
+	// Qwen4 routes its top-8 experts; the drafter cannot send more than that
+	// to the bank (`qwen4_mtp_gpu_configure` checks the loaded model's top-k).
+	if mtp_active < 0 || mtp_active > 8 || mtp_resident < 0 || mtp_resident > 256 {
+		fail("--mtp-active must be 0..8 and --mtp-resident 0..256")
 	}
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
@@ -299,6 +301,11 @@ command_bench :: proc(args: []string) {
 					opts.mtp_gpu.resident_experts = mtp_resident
 				}
 				if mtp_active > 0 {
+					// The drafter routes at most the model's top-k (8 for Qwen4).
+					top_k := session.qwen4.cfg.expert_used_count
+					if mtp_active > top_k {
+						fail(fmt.tprintf("--mtp-active must be 0..%d for this model (its routed top-k)", top_k))
+					}
 					opts.mtp_gpu.active_experts = mtp_active
 				}
 			}

@@ -15,6 +15,60 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(test)
+test_qwen4_mtp_host_mixed_prefers_readback_mirror :: proc(t: ^testing.T) {
+	device_side := [2]f32{1, 2}
+	mirror := [2]f32{3, 4}
+	state := Qwen4_Mtp_Vk_State{dims = {width = 2}}
+	state.bufs.mixed_ffn.mapped = &device_side[0]
+	testing.expect_value(t, qwen4_mtp_vk_host_mixed(&state)[0], f32(1))
+	state.bufs.mixed_ffn.mapped = nil
+	state.bufs.mixed_ffn_readback.mapped = &mirror[0]
+	testing.expect_value(t, qwen4_mtp_vk_host_mixed(&state)[1], f32(4))
+}
+
+@(test)
+test_qwen4_mtp_hybrid_without_misses_skips_cpu_partial :: proc(t: ^testing.T) {
+	partial := [2]f32{7, 7}
+	state := Qwen4_Mtp_Vk_State{dims = {width = 2, experts = 256, top_k_experts = 8}}
+	state.gpu.active = 8
+	state.gpu.bank.count = 64
+	state.bufs.cpu_partial.mapped = &partial[0]
+	testing.expect(t, qwen4_mtp_hybrid(&state))
+	testing.expect_value(t, qwen4_mtp_vk_host_routed(&state, nil, 0), Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, partial, [2]f32{7, 7})
+	testing.expect_value(t, state.profile.routed_ns, u64(0))
+}
+
+@(test)
+test_qwen4_mtp_gpu_set_active :: proc(t: ^testing.T) {
+	state := Qwen4_Mtp_Vk_State{dims = {experts = 256, top_k_experts = 8}}
+	testing.expect_value(t, qwen4_mtp_gpu_set_active(&state, 8), Qwen4_Mtp_Vk_Error.Invalid_Argument)
+	state.gpu.active = 2
+	state.gpu.bank.count = 64
+	// The resident router is already loaded, so no pipeline is created here.
+	state.gpu.route_pipe.pipeline = vk_test_fake_pipeline()
+	for bad in ([3]int{0, 9, -1}) {
+		testing.expect_value(t, qwen4_mtp_gpu_set_active(&state, bad), Qwen4_Mtp_Vk_Error.Invalid_Argument)
+		testing.expect_value(t, state.gpu.active, 2)
+	}
+	testing.expect_value(t, qwen4_mtp_gpu_set_active(&state, 4), Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, state.gpu.active, 4)
+	// Hybrid needs the host-expert buffers a resident-only init never made.
+	testing.expect_value(t, qwen4_mtp_gpu_set_active(&state, 8), Qwen4_Mtp_Vk_Error.Invalid_Argument)
+	testing.expect_value(t, state.gpu.active, 4)
+	state.bufs.mixed_ffn_readback.handle = transmute(type_of(state.bufs.mixed_ffn_readback.handle))u64(1)
+	testing.expect_value(t, qwen4_mtp_gpu_set_active(&state, 8), Qwen4_Mtp_Vk_Error.None)
+	testing.expect(t, qwen4_mtp_hybrid(&state))
+	state.gpu.bank.count = 3
+	testing.expect_value(t, qwen4_mtp_gpu_set_active(&state, 4), Qwen4_Mtp_Vk_Error.Invalid_Argument)
+}
+
+@(private = "file")
+vk_test_fake_pipeline :: proc() -> type_of(Qwen4_Mtp_Gpu_State{}.route_pipe.pipeline) {
+	return transmute(type_of(Qwen4_Mtp_Gpu_State{}.route_pipe.pipeline))u64(1)
+}
+
+@(test)
 test_qwen4_mtp_matrix_views :: proc(t: ^testing.T) {
 	bytes: [2048]u8
 	for dtype in QWEN4_PROJECTION_DTYPES {
@@ -767,7 +821,7 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 		if !testing.expectf(t, gpu_err == .None, "step %d: GPU forward failed: %s", step, qwen4_mtp_vk_error_string(gpu_err)) {
 			return
 		}
-		mixed_cos := qwen4_mtp_vk_cosine(cpu_state.inner.scratch.mixed[:width], mtp_host_f32(gpu.bufs.mixed_ffn, width))
+		mixed_cos := qwen4_mtp_vk_cosine(cpu_state.inner.scratch.mixed[:width], qwen4_mtp_vk_host_mixed(&gpu))
 		logit_cos := qwen4_mtp_vk_cosine(cpu_logits_copy, gpu_result.logits)
 		h_cos := qwen4_mtp_vk_cosine(cpu_h_copy, gpu_result.h_nextn)
 		flips := qwen4_mtp_vk_route_flips(cpu_state.inner.scratch.experts[:top_k], gpu.route_ids[:top_k])

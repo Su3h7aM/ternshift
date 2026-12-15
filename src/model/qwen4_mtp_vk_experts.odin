@@ -152,6 +152,35 @@ qwen4_mtp_hybrid :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
 	       state.gpu.bank.count < state.dims.experts
 }
 
+// qwen4_mtp_gpu_set_active changes how many routed experts a draft sends to the
+// resident bank after init (benchmark matrices sweep it). Leaving hybrid mode
+// loads the resident router on first use; entering it needs the host-expert
+// buffers, which exist only when init itself was hybrid.
+@(private)
+qwen4_mtp_gpu_set_active :: proc(state: ^Qwen4_Mtp_Vk_State, active: int) -> Qwen4_Mtp_Vk_Error {
+	gpu := &state.gpu
+	top := state.dims.top_k_experts
+	if gpu.active == 0 || active <= 0 || active > top || (active < top && active > gpu.bank.count) {
+		return .Invalid_Argument
+	}
+	previous := gpu.active
+	gpu.active = active
+	if qwen4_mtp_hybrid(state) {
+		if state.bufs.mixed_ffn_readback.handle == 0 {
+			gpu.active = previous
+			return .Invalid_Argument
+		}
+		return .None
+	}
+	if gpu.route_pipe.pipeline == 0 {
+		if err := mtp_load_matrix(state, &gpu.route_pipe, "moe_route_resident.spv", 6, size_of(Qwen4_Mtp_Gpu_Route_Params)); err != .None {
+			gpu.active = previous
+			return err
+		}
+	}
+	return .None
+}
+
 @(private)
 qwen4_mtp_split_routes :: proc(state: ^Qwen4_Mtp_Vk_State) -> int {
 	gpu := &state.gpu

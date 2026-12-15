@@ -294,8 +294,10 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	staging:      vk.Buffer,
 	// Host-visible activations: the host writes `x_in`, `gate_scalar`,
 	// `cpu_partial` and `shortlist_ids`, and reads `mixed_ffn` between the two
-	// submissions. `res`, `logits` and `argmax_partials` are read after the
-	// second submission only as described on `qwen4_mtp_vk_step`. Every other
+	// submissions (its `mixed_ffn_readback` mirror in hybrid mode, where
+	// `mixed_ffn` itself stays device-local for the GPU experts). `res`,
+	// `logits` and `argmax_partials` are read after the second submission
+	// only as described on `qwen4_mtp_vk_step`. Every other
 	// activation is device-local and never crosses to the host.
 	x_in:         vk.Buffer,
 	res:          vk.Buffer,
@@ -316,6 +318,7 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	gate_head:    vk.Buffer,
 	mixed_attn:   vk.Buffer,
 	mixed_ffn:    vk.Buffer,
+	mixed_ffn_readback: vk.Buffer,
 	head_vec:     vk.Buffer,
 	query:        vk.Buffer,
 	key:          vk.Buffer,
@@ -342,8 +345,10 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 // Qwen4_Mtp_Vk_Profile accumulates wall-clock nanoseconds over every draft since
 // init. `pre_ns` and `post_ns` cover the two blocking submissions, GPU time
 // included, and `fences` counts them (two per draft). `route_ns` is the host
-// router time and `routed_ns` the host routed-expert time; both run between
-// the submissions.
+// router time and `routed_ns` the host routed-expert time. Without a resident
+// bank both run between the submissions; in hybrid mode `post_ns` spans the
+// asynchronous GPU-hit submission through the combine submission, and the
+// CPU misses (`routed_ns`) run inside it while the GPU works.
 Qwen4_Mtp_Vk_Profile :: struct {
 	drafts:   u64,
 	fences:   u64,
@@ -380,6 +385,9 @@ Qwen4_Mtp_Vk_State :: struct {
 	bufs:               Qwen4_Mtp_Vk_Buffers,
 	owned:              [dynamic]vk.Buffer,
 	submit:             vk.Command_Resources,
+	// Second slot for hybrid drafts: combine, LM head and argmax are recorded
+	// here while `submit` still runs the resident hits and shared expert.
+	submit_post:        vk.Command_Resources,
 	kv_prefill_budget:  vk.Submit_Budget,
 	kv_prefill_timing:  vk.Submission_Sample,
 	arena:              vk.Descriptor_Arena,
@@ -588,6 +596,7 @@ qwen4_mtp_vk_init :: proc(
 		return alloc_err
 	}
 	built.submit.phase = .MTP
+	built.submit_post.phase = .MTP
 	last_result := built.ctx.last_result
 	built.kv_prefill_timing.queries, _ = vk.create_timestamp_queries(&built.ctx, 2)
 	built.ctx.last_result = last_result
@@ -604,6 +613,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 	}
 	if state.ctx.device != nil {
 		qwen4_mtp_gpu_save_heat(state)
+		_ = vk.destroy_command_resources(&state.ctx, &state.submit_post)
 		_ = vk.destroy_command_resources(&state.ctx, &state.submit)
 		vk.destroy_timestamp_queries(&state.ctx, &state.kv_prefill_timing.queries)
 		vk.descriptor_arena_destroy(&state.ctx, &state.arena)
@@ -923,9 +933,13 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	hybrid := qwen4_mtp_hybrid(state)
 	gpu_count := gpu.active
+	cpu_experts := 0
 	if gpu_moe && !hybrid {
 		qwen4_mtp_gpu_record_route(state, &cmd)
 	} else {
+		if hybrid {
+			mtp_copy_for_host(&cmd, b.mixed_ffn, b.mixed_ffn_readback, u64(width*size_of(f32)))
+		}
 		if hybrid || state.router_mode == .Q8_0_GPU {
 			router_dtype := block.ffn_gate_inp.dtype if hybrid else tensor.DType.Q8_0
 			mtp_gemv(state, &cmd, router_dtype, mtp_whole(b.router), mtp_whole(b.mixed_ffn), mtp_whole(b.router_logits), dims.experts, width, 0)
@@ -942,8 +956,16 @@ qwen4_mtp_vk_run_step :: proc(
 		if submit_err := mtp_submit(state, &cmd, &state.profile.pre_ns); submit_err != .None {
 			return {}, submit_err
 		}
-		if routed_err := qwen4_mtp_vk_host_experts(state, pool); routed_err != .None {
-			return {}, routed_err
+		route_err: Qwen4_Mtp_Vk_Error
+		cpu_experts, route_err = qwen4_mtp_vk_host_route(state, pool)
+		if route_err != .None {
+			return {}, route_err
+		}
+		if !hybrid {
+			// Without a resident bank the GPU has nothing to overlap with.
+			if routed_err := qwen4_mtp_vk_host_routed(state, pool, cpu_experts); routed_err != .None {
+				return {}, routed_err
+			}
 		}
 		gpu_count = gpu.hits
 		cmd, cmd_err = vk.cmd_begin_reuse(&state.ctx, &state.submit)
@@ -961,13 +983,32 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
 	mtp_barrier(&cmd)
 	mtp_gemv(state, &cmd, block.ffn_down_shexp.dtype, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
+	if hybrid {
+		// Queue the resident hits and the shared expert now, without waiting:
+		// the CPU misses run while the GPU computes them, and the rest of the
+		// draft goes into the second slot, ordered behind this one on the queue.
+		post_start := time.tick_now()
+		if state.err != .None {
+			vk.cmd_abandon_reuse(&cmd)
+			return {}, state.err
+		}
+		if submit_err := vk.cmd_end_and_submit_reuse(&state.ctx, &cmd, &state.submit); submit_err != .None {
+			return {}, qwen4_mtp_vk_fail(state, submit_err)
+		}
+		state.profile.post_ns += mtp_elapsed(post_start)
+		cmd, cmd_err = vk.cmd_begin_reuse(&state.ctx, &state.submit_post)
+		if cmd_err != .None {
+			return {}, qwen4_mtp_vk_fail(state, cmd_err)
+		}
+	}
 	mtp_barrier(&cmd)
-	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu_count), has_cpu_partial = u32(!gpu_moe || hybrid)}
+	has_cpu_partial := !gpu_moe || (hybrid && cpu_experts > 0)
+	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu_count), has_cpu_partial = u32(has_cpu_partial)}
 	combine_binds := [6]Qwen4_Mtp_Vk_Bind{mtp_whole(b.dummy), mtp_whole(b.dummy), mtp_whole(b.sh_out), mtp_whole(b.gate_scalar), mtp_whole(b.cpu_partial), mtp_whole(b.ffn_layer)}
 	if gpu_moe {
 		combine_binds[0] = mtp_whole(gpu.outputs)
 		combine_binds[1] = mtp_whole(gpu.weights)
-		if !hybrid {
+		if !has_cpu_partial {
 			combine_binds[4] = mtp_whole(b.dummy)
 		}
 	}
@@ -1018,7 +1059,11 @@ qwen4_mtp_vk_run_step :: proc(
 		mtp_dispatch(state, &cmd, &gpu.finish_pipe, binds[:], &finish, size_of(finish), 1, 1)
 	}
 	vk.cmd_barrier_host_read(&cmd)
-	if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
+	if hybrid {
+		if submit_err := mtp_submit_hybrid_post(state, &cmd, pool, cpu_experts); submit_err != .None {
+			return {}, submit_err
+		}
+	} else if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
 		return {}, submit_err
 	}
 
@@ -1271,24 +1316,49 @@ qwen4_mtp_projection_ok :: proc(view: Tensor_View) -> bool {
 		len(view.data) == view.rows*tensor_view_row_bytes(view)
 }
 
+// qwen4_mtp_vk_host_mixed is the host view of `mixed_ffn`: the readback
+// mirror in hybrid mode, where `mixed_ffn` itself is device-local.
+@(private)
+qwen4_mtp_vk_host_mixed :: proc(state: ^Qwen4_Mtp_Vk_State) -> []f32 {
+	if state.bufs.mixed_ffn_readback.mapped != nil {
+		return mtp_host_f32(state.bufs.mixed_ffn_readback, state.dims.width)
+	}
+	return mtp_host_f32(state.bufs.mixed_ffn, state.dims.width)
+}
+
+// qwen4_mtp_vk_host_experts routes on the host and runs every CPU expert
+// before returning; hybrid drafts call its two halves around the GPU work.
 @(private)
 qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool) -> Qwen4_Mtp_Vk_Error {
+	count, err := qwen4_mtp_vk_host_route(state, pool)
+	if err != .None {
+		return err
+	}
+	return qwen4_mtp_vk_host_routed(state, pool, count)
+}
+
+// qwen4_mtp_vk_host_route reads or computes the top-k route and the shared
+// gate scalar, fills `route_refs` with the experts the CPU must run (the bank
+// misses in hybrid mode, which also stages the GPU hits) and returns their count.
+@(private)
+qwen4_mtp_vk_host_route :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool) -> (int, Qwen4_Mtp_Vk_Error) {
 	b := &state.bufs
 	dims := state.dims
 	width := dims.width
-	mixed_ffn := mtp_host_f32(b.mixed_ffn, width)
+	mixed_ffn := qwen4_mtp_vk_host_mixed(state)
 	top := dims.top_k_experts
 	route_start := time.tick_now()
+	defer state.profile.route_ns += mtp_elapsed(route_start)
 	non_finite: bool
 	hybrid := qwen4_mtp_hybrid(state)
 	if hybrid || state.router_mode == .Q8_0_GPU {
 		mem.copy(&state.route_ids[0], b.router_ids.mapped, top*size_of(i32))
 		for expert in state.route_ids[:top] {
 			if expert == -1 {
-				return .Non_Finite_Logits
+				return 0, .Non_Finite_Logits
 			}
 			if expert < 0 || int(expert) >= dims.experts {
-				return .Invalid_Argument
+				return 0, .Invalid_Argument
 			}
 		}
 		mem.copy(&state.route_weights[0], b.router_weights.mapped, top*size_of(f32))
@@ -1297,14 +1367,14 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 			&state.router_quantized, mixed_ffn, 1, top, state.route_ids[:top],
 			state.route_weights[:top], state.route_logits[:dims.experts], &state.router_scratch, pool, &non_finite,
 		) {
-			return .Non_Finite_Logits if non_finite else .Invalid_Argument
+			return 0, .Non_Finite_Logits if non_finite else .Invalid_Argument
 		}
 	} else {
 		if !qwen4_router_route_stored(
 			state.block.ffn_gate_inp, mixed_ffn, 1, top,
 			state.route_ids[:top], state.route_weights[:top], state.route_logits[:dims.experts], pool, &non_finite,
 		) {
-			return .Non_Finite_Logits if non_finite else .Invalid_Argument
+			return 0, .Non_Finite_Logits if non_finite else .Invalid_Argument
 		}
 	}
 	gate_dot: f32
@@ -1312,22 +1382,34 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 		gate_dot += value * mixed_ffn[index]
 	}
 	if (transmute(u32)gate_dot & 0x7f80_0000) == 0x7f80_0000 {
-		return .Non_Finite_Logits
+		return 0, .Non_Finite_Logits
 	}
 	mtp_host_f32(b.gate_scalar, 1)[0] = gate_dot
 	if hybrid {
-		top = qwen4_mtp_split_routes(state)
-	} else {
-		for slot in 0 ..< top {
-			state.route_refs[slot] = {expert_id = int(state.route_ids[slot]), weight = state.route_weights[slot]}
-		}
+		return qwen4_mtp_split_routes(state), .None
 	}
-	state.profile.route_ns += mtp_elapsed(route_start)
+	for slot in 0 ..< top {
+		state.route_refs[slot] = {expert_id = int(state.route_ids[slot]), weight = state.route_weights[slot]}
+	}
+	return top, .None
+}
 
-	cpu_partial := mtp_host_f32(b.cpu_partial, width)
+// qwen4_mtp_vk_host_routed runs the first `count` experts of `route_refs` on
+// the CPU into `cpu_partial`. A zero count leaves the partial untouched: the
+// combine then skips it.
+@(private)
+qwen4_mtp_vk_host_routed :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool, count: int) -> Qwen4_Mtp_Vk_Error {
+	if count == 0 && qwen4_mtp_hybrid(state) {
+		return .None
+	}
+	width := state.dims.width
+	cpu_partial := mtp_host_f32(state.bufs.cpu_partial, width)
 	mem.zero_slice(cpu_partial)
 	routed_start := time.tick_now()
-	routed_ok := qwen4_moe_cpu_run_decode(&state.moe, &state.block, dims.layer, mixed_ffn, state.route_refs[:top], cpu_partial, pool)
+	routed_ok := qwen4_moe_cpu_run_decode(
+		&state.moe, &state.block, state.dims.layer, qwen4_mtp_vk_host_mixed(state),
+		state.route_refs[:count], cpu_partial, pool,
+	)
 	state.profile.routed_ns += mtp_elapsed(routed_start)
 	return .None if routed_ok else .Invalid_Argument
 }
@@ -1397,8 +1479,8 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		pipe_target := pipes[index]
 		if (pipe_target == &state.pipes.shortlist && state.output_dtype != .Q6_K) ||
 		   (pipe_target == &state.pipes.route && !qwen4_mtp_hybrid(state) && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
-		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.route_pipe ||
-		    pipe_target == &state.gpu.finish_pipe)) {
+		   (pipe_target == &state.gpu.route_pipe && (!gpu_moe || qwen4_mtp_hybrid(state))) ||
+		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.finish_pipe)) {
 			continue
 		}
 		mtp_load_matrix(state, pipe_target, name, bindings[index], push[index]) or_return
@@ -1753,7 +1835,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		{&b.x_in, d.streams * 2 * d.width, .Device_Local if gpu_moe else .Staging},
 		{&b.res, d.hidden, .Readback},
 		{&b.ones, d.low_rank, .Staging},
-		{&b.mixed_ffn, d.width, .Readback if host_experts else .Device_Local},
+		{&b.mixed_ffn, d.width, .Readback if !gpu_moe else .Device_Local},
 		{&b.gate_scalar, 4, .Staging if host_experts else .Device_Local},
 		{&b.dummy, int(QWEN4_MTP_VK_DUMMY_BYTES)/size_of(f32), .Staging},
 	}
@@ -1800,6 +1882,10 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	}
 	if host_experts {
 		mtp_alloc(state, &b.cpu_partial, u64(d.width)*size_of(f32), .Staging)
+	}
+	if host_experts && gpu_moe {
+		// Hybrid: the host reads this mirror of the device-local `mixed_ffn`.
+		mtp_alloc(state, &b.mixed_ffn_readback, u64(d.width)*size_of(f32), .Readback)
 	}
 	if !gpu_moe && state.router_mode == .Q8_0_GPU {
 		mtp_alloc(state, &b.router_logits, u64(d.experts*size_of(f32)), .Device_Local)
@@ -1903,6 +1989,57 @@ mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, bucket: ^u64) -
 		return qwen4_mtp_vk_fail(state, err)
 	}
 	return .None
+}
+
+// mtp_submit_hybrid_post ends the recorded combine/head buffer in the second
+// slot, runs the CPU misses while the GPU-hit submission in `submit` is still
+// executing, then submits the combine and blocks on both slots. The pair counts
+// as one fence, so a hybrid draft still reports two.
+@(private)
+mtp_submit_hybrid_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, pool: ^tensor.Thread_Pool, cpu_experts: int) -> Qwen4_Mtp_Vk_Error {
+	if state.err != .None {
+		vk.cmd_abandon_reuse(cmd)
+		return state.err
+	}
+	start := time.tick_now()
+	defer state.profile.post_ns += mtp_elapsed(start)
+	if err := vk.cmd_end_reuse(&state.ctx, cmd, &state.submit_post); err != .None {
+		return qwen4_mtp_vk_fail(state, err)
+	}
+	if routed_err := qwen4_mtp_vk_host_routed(state, pool, cpu_experts); routed_err != .None {
+		// The ended buffer is never submitted; the next `cmd_begin_reuse` resets it.
+		vk.metrics_cmd_discard(&state.ctx, state.submit_post.buffer)
+		return routed_err
+	}
+	// Host writes to `cpu_partial` and `gate_scalar` happen before this submit,
+	// which makes them visible to it; the queue orders it after `submit`.
+	err := vk.cmd_submit_reuse(&state.ctx, &state.submit_post)
+	if err == .None {
+		err = vk.cmd_wait_reuse(&state.ctx, &state.submit_post)
+	}
+	if err == .None {
+		err = vk.cmd_wait_reuse(&state.ctx, &state.submit)
+	}
+	state.profile.fences += 1
+	if err != .None {
+		return qwen4_mtp_vk_fail(state, err)
+	}
+	return .None
+}
+
+// mtp_copy_for_host records a copy of the first `size` bytes of the
+// device-local `src` (written by earlier dispatches) into the host-visible
+// `dst`. The caller's `cmd_barrier_host_read` makes it readable on the host.
+@(private)
+mtp_copy_for_host :: proc(cmd: ^vk.Command, src, dst: vk.Buffer, size: u64) {
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE},
+		dstAccessMask = {.TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(cmd.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+	region := vulkan.BufferCopy{size = vulkan.DeviceSize(size)}
+	vulkan.CmdCopyBuffer(cmd.buffer, src.handle, dst.handle, 1, &region)
 }
 
 // mtp_bind_set returns the descriptor set for `pipe` over exactly `binds`.

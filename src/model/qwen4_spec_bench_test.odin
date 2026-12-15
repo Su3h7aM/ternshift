@@ -424,7 +424,10 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 				spec.max_draft_mtp = max(1, config.depth)
 				spec.mtp_min_p = config.min_p
 				if spec.enable_mtp {
-					spec.mtp.gpu.active = config.active
+					if active_err := qwen4_mtp_gpu_set_active(&spec.mtp, config.active); active_err != .None {
+						fmt.printf("[qwen4-spec] %s skipped: --mtp-active %d needs a different MTP init (%v)\n", config.label, config.active, active_err)
+						continue
+					}
 				}
 				spec.shortlist = shortlist[:min(config.shortlist, len(shortlist))]
 				spec.shortlist_dirty = true
