@@ -275,6 +275,19 @@ test_qwen4_vk_decode_graph_predicated_last_layer_miss :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+qwen4_vk_decode_graph_randomize_experts :: proc(fixture: ^Qwen4_Vk_Hybrid_Fixture) {
+	shape := fixture.shape
+	rng := Qwen4_Vk_Hybrid_Rng{state = 0x1245ab13}
+	for &block, layer in fixture.weights.blocks {
+		gate_dtype := tensor.DType.IQ4_XS if layer == 0 else tensor.DType.Q4_K
+		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
+		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(fixture, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
+		mem.zero(raw_data(block.ffn_gate_inp.data), len(block.ffn_gate_inp.data))
+	}
+}
+
+@(private = "file")
 run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool, last_layer_miss := false) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {
@@ -282,16 +295,9 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fixture)
 	shape := fixture.shape
-	rng := Qwen4_Vk_Hybrid_Rng{state = 0x1245ab13}
-	for &block, layer in fixture.weights.blocks {
-		gate_dtype := tensor.DType.IQ4_XS if layer == 0 else tensor.DType.Q4_K
-		block.ffn_gate_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
-		block.ffn_up_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.ff*shape.experts, shape.width, shape.ff, shape.experts, gate_dtype)
-		block.ffn_down_exps = qwen4_vk_hybrid_fixture_random_expert(&fixture, &rng, shape.width*shape.experts, shape.ff, shape.width, shape.experts, .Q5_K)
-		mem.zero(raw_data(block.ffn_gate_inp.data), len(block.ffn_gate_inp.data))
-	}
+	qwen4_vk_decode_graph_randomize_experts(&fixture)
 	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_test_init(t, &executor, &fixture, {vram_total_bytes = 1 << 30, slab_limit = 3}) {
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fixture, {vram_total_bytes = 1 << 30, slab_limit = 3, stream_decode_misses = per_layer}) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
@@ -319,6 +325,28 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		return
 	}
 	executor.decode_graph.predicated_opt_in = !per_layer
+	// The per-layer schedule streams misses to the GPU, so compare it with an
+	// all-resident GPU run instead of the CPU-miss host path.
+	all_gpu: Qwen4_Vk_Hybrid_Executor
+	if per_layer {
+		all_experts := len(fixture.weights.blocks)*shape.experts
+		if !qwen4_vk_hybrid_test_init(t, &all_gpu, &fixture, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+			return
+		}
+		for layer in 0 ..< len(fixture.weights.blocks) {
+			for expert in 0 ..< shape.experts {
+				slab := layer*shape.experts+expert
+				if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&all_gpu, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
+					return
+				}
+				residency_place_expert(&all_gpu.residency, slab, layer, expert)
+			}
+		}
+		qwen4_vk_hybrid_set_freeze_promotions(&all_gpu, true)
+	}
+	defer if per_layer {
+		qwen4_vk_hybrid_destroy(&all_gpu)
+	}
 
 	reference, state_err := qwen4_state_init(&fixture.weights, shape.seq)
 	if !testing.expect_value(t, state_err, Qwen4_Error.None) {
@@ -349,8 +377,9 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		testing.expect_value(t, executor.decode_graph.ready_value, u64(0))
 		testing.expect_value(t, executor.decode_graph.resumes, 1)
 	}
-	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(len(tokens)*len(placements)))
-	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(len(tokens)))
+	expected_gpu := len(tokens)*(len(placements)+(per_layer ? 1 : 0))
+	testing.expect_value(t, executor.counters.gpu_experts-before.gpu_experts, u64(expected_gpu))
+	testing.expect_value(t, executor.counters.cpu_experts-before.cpu_experts, u64(per_layer ? 0 : len(tokens)))
 	testing.expect_value(t, executor.decode_graph.layers[0].route.reuse_count, u64(1))
 	testing.expect_value(t, executor.decode_graph.tail.reuse_count, u64(1))
 	if last_layer_miss {
@@ -361,18 +390,26 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		testing.expect_value(t, layer.experts.reuse_count, u64(1))
 	}
 
-	executor.ctx.caps.timeline_semaphore = false
+	if !per_layer {
+		executor.ctx.caps.timeline_semaphore = false
+	}
+	ref_executor := &executor
+	if per_layer {
+		ref_executor = &all_gpu
+	}
 	for token, pos in tokens {
 		want, want_err := qwen4_vk_hybrid_forward_token_gpu(
-			&fixture.weights, &reference, &fixture.scratch, &fixture.pool, &executor, token, pos, true,
+			&fixture.weights, &reference, &fixture.scratch, &fixture.pool, ref_executor, token, pos, true,
 		)
-		if !testing.expectf(t, want_err == .None, "host-planned forward: %v (%v)", want_err, executor.last_vk_error) {
+		if !testing.expectf(t, want_err == .None, "reference forward: %v (%v)", want_err, ref_executor.last_vk_error) {
 			return
 		}
 		testing.expectf(t, qwen4_vk_hybrid_max_error(device_logits[pos][:], want) <= 1e-6, "logits differ at token %d", pos)
 		testing.expectf(t, qwen4_vk_hybrid_max_error(device_residual[pos][:], reference.res_hc) <= 1e-6, "residual differs at token %d", pos)
 	}
-	executor.ctx.caps.timeline_semaphore = true
+	if !per_layer {
+		executor.ctx.caps.timeline_semaphore = true
+	}
 	testing.expect_value(t, executor.last_vk_error, vk.Vk_Error.None)
 	if executor.promotion_ring.timeline == 0 {
 		fmt.println("skipping decode graph promotion stress: promotion ring unavailable")
@@ -456,6 +493,113 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 			}
 		}
 	}
+}
+
+
+@(test)
+test_qwen4_vk_decode_graph_streams_multiple_misses :: proc(t: ^testing.T) {
+	fixture: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fixture)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fixture)
+	shape := fixture.shape
+	qwen4_vk_decode_graph_randomize_experts(&fixture)
+	all_experts := len(fixture.weights.blocks)*shape.experts
+	token := i32(5)
+	hidden := shape.width*shape.streams
+	want_logits: [QWEN4_VK_HYBRID_BATCH_SHAPE.vocab]f32
+	want_residual: [QWEN4_VK_HYBRID_BATCH_SHAPE.width*QWEN4_VK_HYBRID_BATCH_SHAPE.streams]f32
+
+	all_gpu: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &all_gpu, &fixture, {vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return
+	}
+	for layer in 0 ..< len(fixture.weights.blocks) {
+		for expert in 0 ..< shape.experts {
+			slab := layer*shape.experts+expert
+			if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&all_gpu, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
+				qwen4_vk_hybrid_destroy(&all_gpu)
+				return
+			}
+			residency_place_expert(&all_gpu.residency, slab, layer, expert)
+		}
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&all_gpu, true)
+	qwen4_state_reset(&fixture.state)
+	reference_logits, reference_err := qwen4_vk_hybrid_forward_token_gpu(
+		&fixture.weights, &fixture.state, &fixture.scratch, &fixture.pool, &all_gpu, token, 0, true,
+	)
+	if !testing.expectf(t, reference_err == .None, "all-GPU reference: %v (%v)", reference_err, all_gpu.last_vk_error) {
+		qwen4_vk_hybrid_destroy(&all_gpu)
+		return
+	}
+	copy(want_logits[:], reference_logits)
+	copy(want_residual[:], fixture.state.res_hc[:hidden])
+	qwen4_vk_hybrid_destroy(&all_gpu)
+
+	scratch: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &scratch, &fixture, {vram_total_bytes = 1 << 30, slab_limit = 4, stream_decode_misses = true}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&scratch)
+	if !scratch.ctx.caps.timeline_semaphore {
+		fmt.println("skipping device decode graph streaming test: timeline semaphores unavailable")
+		return
+	}
+	if !testing.expect(t, qwen4_vk_decode_graph_supported(&scratch), "fixture must exercise the device planner") {
+		return
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&scratch, true)
+	qwen4_state_reset(&fixture.state)
+	before := scratch.counters
+	got, err := qwen4_vk_hybrid_forward_token_gpu(
+		&fixture.weights, &fixture.state, &fixture.scratch, &fixture.pool, &scratch, token, 0, true,
+	)
+	if !testing.expectf(t, err == .None, "scratch stream forward: %v (%v)", err, scratch.last_vk_error) {
+		return
+	}
+	testing.expect_value(t, scratch.counters.gpu_experts-before.gpu_experts, u64(shape.top_k*len(fixture.weights.blocks)))
+	testing.expect_value(t, scratch.counters.cpu_experts-before.cpu_experts, u64(0))
+	testing.expect(t, scratch.decode_graph.stream_used, "two misses per layer must take the stream path")
+	testing.expect_value(t, scratch.decode_graph.layers[0].stream_promoted, 0)
+	testing.expect_value(t, scratch.decode_graph.layers[1].stream_promoted, 0)
+	testing.expectf(t, qwen4_vk_hybrid_max_error(got, want_logits[:]) <= 1e-6, "scratch stream logits differ")
+	testing.expectf(t, qwen4_vk_hybrid_max_error(fixture.state.res_hc[:hidden], want_residual[:]) <= 1e-6, "scratch stream residual differs")
+
+	direct: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &direct, &fixture, {vram_total_bytes = 1 << 30, slab_limit = 4, stream_decode_misses = true}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&direct)
+	if !testing.expect(t, qwen4_vk_decode_graph_supported(&direct), "direct stream fixture must exercise the device planner") {
+		return
+	}
+	qwen4_vk_hybrid_set_freeze_promotions(&direct, false)
+	qwen4_state_reset(&fixture.state)
+	direct_before := direct.counters
+	promotions_before := direct.residency.promotions
+	got_direct, direct_err := qwen4_vk_hybrid_forward_token_gpu(
+		&fixture.weights, &fixture.state, &fixture.scratch, &fixture.pool, &direct, token, 0, true,
+	)
+	if !testing.expectf(t, direct_err == .None, "direct stream forward: %v (%v)", direct_err, direct.last_vk_error) {
+		return
+	}
+	testing.expect_value(t, direct.counters.gpu_experts-direct_before.gpu_experts, u64(shape.top_k*len(fixture.weights.blocks)))
+	testing.expect_value(t, direct.counters.cpu_experts-direct_before.cpu_experts, u64(0))
+	testing.expect_value(t, direct.residency.promotions-promotions_before, u64(shape.top_k*len(fixture.weights.blocks)))
+	testing.expect_value(t, direct.counters.uploads-direct_before.uploads, u64(shape.top_k*len(fixture.weights.blocks)))
+	testing.expect(t, direct.decode_graph.predicated == false)
+	testing.expect(t, direct.decode_graph.stream_used, "direct promos must stream and publish slabs")
+	testing.expect_value(t, direct.decode_graph.layers[0].stream_promoted, shape.top_k)
+	testing.expect_value(t, direct.decode_graph.layers[1].stream_promoted, shape.top_k)
+	testing.expect_value(t, direct.residency.used_slabs, shape.top_k*len(fixture.weights.blocks))
+	placement := slice.from_ptr((^i32)(direct.decode_graph.residency.mapped), len(direct.residency.slab_for_expert))
+	for slab, index in direct.residency.slab_for_expert {
+		testing.expect_value(t, placement[index], slab)
+	}
+	testing.expectf(t, qwen4_vk_hybrid_max_error(got_direct, want_logits[:]) <= 1e-6, "direct stream logits differ")
+	testing.expectf(t, qwen4_vk_hybrid_max_error(fixture.state.res_hc[:hidden], want_residual[:]) <= 1e-6, "direct stream residual differs")
 }
 
 // Lane overrides parse per scope and kernel; malformed or out-of-range

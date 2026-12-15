@@ -4,10 +4,12 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:sys/linux"
 import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -109,7 +111,7 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(block), resident_experts, 0)
 	dense_bytes: u64
 	for view in qwen4_mtp_projections(block) {
-		dense_bytes += u64(len(view.data)) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+		dense_bytes += mtp_gpu_view_bytes(view) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
 	}
 	router_bytes := u64(dims.experts+1)*u64(dims.width)*size_of(f32)
 	return SCRATCH_BYTES + dense_bytes + router_bytes + cache_words*size_of(f32) + bank.bytes, .None
@@ -1467,6 +1469,75 @@ mtp_upload :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, bytes: []u8) {
 	}
 }
 
+// mtp_gpu_view_bytes is the device size of one MTP weight view: the raw
+// size for every dtype except Q8_0, whose device buffers hold the
+// 36-byte-block GPU layout.
+@(private)
+mtp_gpu_view_bytes :: proc(view: Tensor_View) -> u64 {
+	if view.dtype == .Q8_0 {
+		if gpu, ok := quant.q8_0_gpu_byte_size(len(view.data)); ok {
+			return u64(gpu)
+		}
+		return 0
+	}
+	return u64(len(view.data))
+}
+
+// mtp_upload_q8_raw uploads a raw 34-byte Q8_0 payload into a new
+// device-local buffer in the 36-byte GPU layout, repacking whole blocks
+// through the staging chunk, then zeroes the quantized tail word.
+@(private)
+mtp_upload_q8_raw :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, raw: []u8) {
+	if state.err != .None {
+		return
+	}
+	gpu, ok := quant.q8_0_gpu_byte_size(len(raw))
+	if !ok {
+		state.err = .Unsupported_Weights
+		return
+	}
+	mtp_alloc(state, dst, u64(gpu) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES, .Device_Local)
+	if state.err != .None {
+		return
+	}
+	staging := &state.bufs.staging
+	per_chunk := int(staging.size) / quant.Q8_0_GPU_BLOCK_BYTES
+	if per_chunk <= 0 {
+		state.err = .Unsupported_Weights
+		return
+	}
+	blocks := len(raw) / size_of(quant.Block_Q8_0)
+	raw_stride := size_of(quant.Block_Q8_0)
+	for first := 0; first < blocks; first += per_chunk {
+		count := min(per_chunk, blocks - first)
+		chunk := raw[first * raw_stride:(first + count) * raw_stride]
+		dst_bytes := slice.from_ptr((^u8)(staging.mapped), count * quant.Q8_0_GPU_BLOCK_BYTES)
+		if !quant.repack_q8_0_for_gpu_into(dst_bytes, chunk) {
+			state.err = .Unsupported_Weights
+			return
+		}
+		if err := vk.copy_buffer(&state.ctx, dst, staging, u64(count * quant.Q8_0_GPU_BLOCK_BYTES), u64(first * quant.Q8_0_GPU_BLOCK_BYTES)); err != .None {
+			qwen4_mtp_vk_fail(state, err)
+			return
+		}
+	}
+	mem.zero(staging.mapped, QWEN4_MTP_VK_WEIGHT_TAIL_BYTES)
+	if err := vk.copy_buffer(&state.ctx, dst, staging, QWEN4_MTP_VK_WEIGHT_TAIL_BYTES, u64(gpu)); err != .None {
+		qwen4_mtp_vk_fail(state, err)
+	}
+}
+
+// mtp_upload_view uploads one weight view, repacking Q8_0 views into the
+// GPU layout and copying every other dtype unchanged.
+@(private)
+mtp_upload_view :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, view: Tensor_View) {
+	if view.dtype == .Q8_0 {
+		mtp_upload_q8_raw(state, dst, view.data)
+		return
+	}
+	mtp_upload(state, dst, view.data)
+}
+
 @(private)
 qwen4_mtp_vk_upload :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
@@ -1476,22 +1547,22 @@ qwen4_mtp_vk_upload :: proc(
 	b := &state.bufs
 	block := &state.block
 	mtp_alloc(state, &b.staging, QWEN4_MTP_VK_STAGING_CHUNK_BYTES, .Staging)
-	mtp_upload(state, &b.eh_proj, block.nextn_eh_proj.data)
-	mtp_upload(state, &b.attn_q, block.attn_q.data)
-	mtp_upload(state, &b.attn_k, block.attn_k.data)
-	mtp_upload(state, &b.attn_v, block.attn_v.data)
-	mtp_upload(state, &b.attn_out, block.attn_output.data)
-	mtp_upload(state, &b.idx_q, block.indexer_q_proj.data)
-	mtp_upload(state, &b.idx_k, block.indexer_k_proj.data)
-	mtp_upload(state, &b.hc_attn_down, block.hc_attn_down_inject.data)
-	mtp_upload(state, &b.hc_attn_up, block.hc_attn_up.data)
-	mtp_upload(state, &b.hc_ffn_down, block.hc_ffn_down_inject.data)
-	mtp_upload(state, &b.hc_ffn_up, block.hc_ffn_up.data)
-	mtp_upload(state, &b.hc_head_down, block.nextn_hc_head_down.data)
-	mtp_upload(state, &b.hc_head_up, block.nextn_hc_head_up.data)
-	mtp_upload(state, &b.sh_gate, block.ffn_gate_shexp.data)
-	mtp_upload(state, &b.sh_up, block.ffn_up_shexp.data)
-	mtp_upload(state, &b.sh_down, block.ffn_down_shexp.data)
+	mtp_upload_view(state, &b.eh_proj, block.nextn_eh_proj)
+	mtp_upload_view(state, &b.attn_q, block.attn_q)
+	mtp_upload_view(state, &b.attn_k, block.attn_k)
+	mtp_upload_view(state, &b.attn_v, block.attn_v)
+	mtp_upload_view(state, &b.attn_out, block.attn_output)
+	mtp_upload_view(state, &b.idx_q, block.indexer_q_proj)
+	mtp_upload_view(state, &b.idx_k, block.indexer_k_proj)
+	mtp_upload_view(state, &b.hc_attn_down, block.hc_attn_down_inject)
+	mtp_upload_view(state, &b.hc_attn_up, block.hc_attn_up)
+	mtp_upload_view(state, &b.hc_ffn_down, block.hc_ffn_down_inject)
+	mtp_upload_view(state, &b.hc_ffn_up, block.hc_ffn_up)
+	mtp_upload_view(state, &b.hc_head_down, block.nextn_hc_head_down)
+	mtp_upload_view(state, &b.hc_head_up, block.nextn_hc_head_up)
+	mtp_upload_view(state, &b.sh_gate, block.ffn_gate_shexp)
+	mtp_upload_view(state, &b.sh_up, block.ffn_up_shexp)
+	mtp_upload_view(state, &b.sh_down, block.ffn_down_shexp)
 	if options.shared_output != nil {
 		expected := u64(len(weights.output.data))
 		if options.shared_output.size < expected {
@@ -1499,7 +1570,7 @@ qwen4_mtp_vk_upload :: proc(
 		}
 		b.output = options.shared_output^
 	} else {
-		mtp_upload(state, &b.output, weights.output.data)
+		mtp_upload_view(state, &b.output, weights.output)
 		state.output_owned = true
 	}
 
@@ -1537,7 +1608,7 @@ qwen4_mtp_vk_upload :: proc(
 			return .Out_Of_Memory
 		}
 		if state.router_mode == .Q8_0_GPU {
-			mtp_upload(state, &b.router, mem.slice_to_bytes(table.blocks))
+			mtp_upload_q8_raw(state, &b.router, mem.slice_to_bytes(table.blocks))
 			qwen4_router_cpu_quantized_destroy(&table)
 			mtp_drop_tensor_pages(block.ffn_gate_inp)
 		} else {

@@ -10,7 +10,6 @@ import vk "../vk"
 @(private)
 Qwen4_Vk_Verify_Plan_Params :: struct #packed {
 	base:             Qwen4_Vk_Decode_Plan_Params,
-	tokens:           u32,
 	readback_stride:  u32,
 	top_k_reciprocal: u32,
 }
@@ -199,8 +198,8 @@ qwen4_vk_verify_graph_record_plan :: proc(
 			gate_groups = gate.groups[0],
 			down_groups = down.groups[0],
 			slab_reciprocal = qwen4_vk_plan_reciprocal(slabs_per_chunk),
+			stream_chunk = u32(tokens),
 		},
-		tokens = u32(tokens),
 		readback_stride = u32(graph.readback_stride),
 		top_k_reciprocal = qwen4_vk_plan_reciprocal(top_k),
 	}

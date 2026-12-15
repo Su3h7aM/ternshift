@@ -8,6 +8,7 @@ import "core:thread"
 import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -167,6 +168,14 @@ QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS :: 8
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES :: 32
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_IQ_MIN_ENTRIES :: 6
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_SDMA_DENSE_MIN_ENTRIES :: 8
+
+// Prefill CPU/GPU balance: the feedback controller moves the CPU share by this
+// many rows per thousand per layer, within these bounds. The seed lives beside
+// the executor option it initializes (`QWEN4_VK_HYBRID_PREFILL_CPU_PERMILLE_SEED`).
+@(private)
+QWEN4_VK_HYBRID_BATCH_PREFILL_CPU_STEP :: 25
+@(private)
+QWEN4_VK_HYBRID_BATCH_PREFILL_CPU_MAX :: 500
 
 // QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES bounds the host staging ring the
 // offload tier keeps. Prefill streams through the ring without a hard 8-miss
@@ -454,6 +463,13 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	offload_indexed_ready: bool,
 	offload_slots:         int,
 	offload_scratch_slots: int,
+	// Feedback for the prefill CPU/GPU balance: exponential averages of the
+	// per-layer CPU expert job and GPU expert phase wall times, and the split
+	// counts of the last layer for diagnostics.
+	prefill_cpu_ns_ewma:    u64,
+	prefill_expert_ns_ewma: u64,
+	prefill_cpu_policy_rows: i32,
+	prefill_offload_rows:   i32,
 	offload_gate:          [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]vulkan.DescriptorSet,
 	offload_up:            [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]vulkan.DescriptorSet,
 	offload_down:          [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]vulkan.DescriptorSet,
@@ -907,6 +923,13 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		.Q5_K   = "lfm3_gemv_m_q5_k.spv",
 		.Q6_K   = "lfm3_gemv_m_q6_k.spv",
 		.IQ4_XS = "qwen4_gemv_m_iq4_xs.spv",
+		.IQ3_XXS = "qwen4_gemv_m_iq3_xxs.spv",
+		.IQ3_S  = "qwen4_gemv_m_iq3_s.spv",
+		.IQ2_XXS = "qwen4_gemv_m_iq2_xxs.spv",
+		.IQ2_XS  = "qwen4_gemv_m_iq2_xs.spv",
+		.IQ2_S   = "qwen4_gemv_m_iq2_s.spv",
+		.IQ1_S   = "qwen4_gemv_m_iq1_s.spv",
+		.IQ1_M   = "qwen4_gemv_m_iq1_m.spv",
 	}
 	last_vk_error := executor.last_vk_error
 	for name, kernel in names {
@@ -924,8 +947,15 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		.Q5_K   = {"gemv_q5_k_m2.spv", "gemv_q5_k_m3.spv", "gemv_q5_k_m4.spv", "gemv_q5_k_m5.spv"},
 		.Q6_K   = {"gemv_q6_k_lds_m2.spv", "gemv_q6_k_lds_m3.spv", "gemv_q6_k_lds_m4.spv", "gemv_q6_k_lds_m5.spv"},
 		.IQ4_XS = {"gemv_iq4_xs_m2.spv", "gemv_iq4_xs_m3.spv", "gemv_iq4_xs_m4.spv", "gemv_iq4_xs_m5.spv"},
+		.IQ3_XXS = {"gemv_iq3_xxs_m2.spv", "gemv_iq3_xxs_m3.spv", "gemv_iq3_xxs_m4.spv", "gemv_iq3_xxs_m5.spv"},
+		.IQ3_S  = {"gemv_iq3_s_m2.spv", "gemv_iq3_s_m3.spv", "gemv_iq3_s_m4.spv", "gemv_iq3_s_m5.spv"},
+		.IQ2_XXS = {"gemv_iq2_xxs_m2.spv", "gemv_iq2_xxs_m3.spv", "gemv_iq2_xxs_m4.spv", "gemv_iq2_xxs_m5.spv"},
+		.IQ2_XS  = {"gemv_iq2_xs_m2.spv", "gemv_iq2_xs_m3.spv", "gemv_iq2_xs_m4.spv", "gemv_iq2_xs_m5.spv"},
+		.IQ2_S   = {"gemv_iq2_s_m2.spv", "gemv_iq2_s_m3.spv", "gemv_iq2_s_m4.spv", "gemv_iq2_s_m5.spv"},
+		.IQ1_S   = {"gemv_iq1_s_m2.spv", "gemv_iq1_s_m3.spv", "gemv_iq1_s_m4.spv", "gemv_iq1_s_m5.spv"},
+		.IQ1_M   = {"gemv_iq1_m_m2.spv", "gemv_iq1_m_m3.spv", "gemv_iq1_m_m4.spv", "gemv_iq1_m_m5.spv"},
 	}
-	for kernel in ([7]Qwen4_Vk_Hybrid_Gemv{.F32, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS}) {
+	for kernel in ([14]Qwen4_Vk_Hybrid_Gemv{.F32, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ3_XXS, .IQ3_S, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ1_S, .IQ1_M}) {
 		for width in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
 			_ = qwen4_vk_hybrid_create_pipeline(
 				executor, &batch.gemv_m_fixed[kernel][width], fixed_names[kernel][width - 2], 3,
@@ -1589,7 +1619,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 		for mixer, mixer_index in mixers {
 			set_index := layer*2+mixer_index
-			row_bytes := u64(tensor.dtype_byte_size(mixer.down_v.dtype, mixer.down_v.cols))
+			row_bytes := qwen4_vk_hybrid_weight_row_bytes(mixer.down_v.dtype, mixer.down_v.cols)
 			low_set, low_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.down_k, mixer.down_w, 0, &batch.normed_down_b, &batch.proj_low_b)
 			if low_err != .None {
 				return low_err
@@ -1807,7 +1837,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	// Head mixer sets.
 	{
 		set_index := layers*2
-		row_bytes := u64(tensor.dtype_byte_size(executor.weights.output_hc_down.dtype, executor.weights.output_hc_down.cols))
+		row_bytes := qwen4_vk_hybrid_weight_row_bytes(executor.weights.output_hc_down.dtype, executor.weights.output_hc_down.cols)
 		_ = row_bytes
 		low_set, low_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, executor.head_down_kernel, &executor.head_down, 0, &batch.normed_down_b, &batch.proj_low_b)
 		if low_err != .None {
@@ -2080,7 +2110,7 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 	case .Q6_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
-		return false
+		return tokens > 1 && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	}
 	return false
 }
@@ -3095,6 +3125,39 @@ qwen4_vk_hybrid_batch_plan_buckets :: proc(
 	}
 }
 
+// qwen4_vk_hybrid_batch_prefill_offload_rows is the row budget that stays on
+// the GPU offload tier for `eligible_rows` non-resident rows and a CPU share in
+// per mille. The rest runs on the CPU, smallest buckets first.
+@(private)
+qwen4_vk_hybrid_batch_prefill_offload_rows :: proc(eligible_rows: int, cpu_permille: int) -> int {
+	if eligible_rows <= 0 {
+		return 0
+	}
+	share := clamp(cpu_permille, 0, 1000)
+	return eligible_rows * (1000-share) / 1000
+}
+
+// qwen4_vk_hybrid_batch_adapt_prefill_cpu moves the CPU share toward the point
+// where its expert job fills the GPU expert window. The samples are the previous
+// layer's, so the step is applied before the next split. A pinned share skips
+// the loop for A/B measurement.
+@(private)
+qwen4_vk_hybrid_batch_adapt_prefill_cpu :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch) {
+	if executor.prefill_cpu_fixed {
+		return
+	}
+	cpu_ns := batch.prefill_cpu_ns_ewma
+	expert_ns := batch.prefill_expert_ns_ewma
+	if cpu_ns == 0 || expert_ns == 0 {
+		return
+	}
+	if cpu_ns*4 < expert_ns*3 {
+		executor.prefill_cpu_permille = min(executor.prefill_cpu_permille+QWEN4_VK_HYBRID_BATCH_PREFILL_CPU_STEP, QWEN4_VK_HYBRID_BATCH_PREFILL_CPU_MAX)
+	} else if cpu_ns*10 > expert_ns*9 {
+		executor.prefill_cpu_permille = max(executor.prefill_cpu_permille-QWEN4_VK_HYBRID_BATCH_PREFILL_CPU_STEP, 0)
+	}
+}
+
 @(private)
 qwen4_vk_hybrid_batch_moe_split :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -3130,12 +3193,19 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	ff := executor.weights.cfg.expert_ff_len
 	offload_limit := 0
 	offload_min := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
+	sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
 	if gate_ok && up_ok && down_ok && qwen4_vk_hybrid_batch_offload_capable(
 		batch, gate_kernel, up_kernel, down_kernel, width, ff,
 	) {
-		sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
 		offload_min = qwen4_vk_hybrid_batch_offload_min_entries(gate_kernel, up_kernel, down_kernel, sdma_active, promote)
 		offload_limit = (promote && sdma_active) ? len(routes.offload_storage) : batch.offload_slots
+	}
+	// The prefill balance only applies to the streaming tier: a bucket that
+	// cannot offload is already on the CPU, and verify keeps its fixed split.
+	cpu_permille := 0
+	if promote && sdma_active && offload_limit > 0 {
+		qwen4_vk_hybrid_batch_adapt_prefill_cpu(executor, batch)
+		cpu_permille = executor.prefill_cpu_permille
 	}
 	gpu_count := 0
 	cpu_count := 0
@@ -3181,6 +3251,8 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		cpu_entries += int(bucket.count)
 	}
 	offload_count := 0
+	batch.prefill_cpu_policy_rows = 0
+	batch.prefill_offload_rows = 0
 	if candidate_count > 0 {
 		// Prioritize the largest non-resident buckets for GPU streaming so
 		// small tail buckets stay on CPU and overlap inside GPU compute time.
@@ -3191,22 +3263,43 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 			}
 			return left.count > right.count
 		})
+		eligible_rows := 0
 		for bucket in candidates {
 			count := int(bucket.count)
-			if offload_count < offload_limit && count >= offload_min &&
-			   (qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) ||
-			    (qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
-			     qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
-			     qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count))) {
+			if count >= offload_min {
+				eligible_rows += count
+			}
+		}
+		gpu_row_budget := qwen4_vk_hybrid_batch_prefill_offload_rows(eligible_rows, cpu_permille)
+		gpu_offload_rows := 0
+		policy_cpu_rows := 0
+		for bucket in candidates {
+			count := int(bucket.count)
+			usable := count >= offload_min &&
+				(qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) ||
+				 (qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
+				  qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
+				  qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count)))
+			// Keep the first eligible bucket on the GPU even when it alone
+			// exceeds the row budget: a bucket is indivisible, and the CPU
+			// controller corrects the share on the next layer.
+			fits := gpu_row_budget > 0 && (gpu_offload_rows == 0 || gpu_offload_rows+count <= gpu_row_budget)
+			if offload_count < offload_limit && usable && fits {
 				routes.offload_storage[offload_count] = bucket
 				offload_count += 1
 				gpu_entries += count
+				gpu_offload_rows += count
 				continue
 			}
 			routes.cpu_storage[cpu_count] = bucket
 			cpu_count += 1
 			cpu_entries += count
+			if usable {
+				policy_cpu_rows += count
+			}
 		}
+		batch.prefill_cpu_policy_rows = i32(policy_cpu_rows)
+		batch.prefill_offload_rows = i32(gpu_offload_rows)
 	}
 	routes.gpu_buckets = routes.gpu_storage[:gpu_count]
 	routes.offload_buckets = routes.offload_storage[:offload_count]
@@ -3401,11 +3494,24 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	}
 	offsets := [3]u64{0, executor.up_offset, executor.down_offset}
 	capacities := [3]u64{executor.gate_capacity, executor.up_capacity, executor.down_capacity}
+	block := &executor.weights.blocks[layer]
+	expert_views := [3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}
 	for data, index in payload {
 		start := uintptr(staging)+uintptr(base+offsets[index])
-		mem.copy(rawptr(start), raw_data(data), len(data))
+		used := len(data)
+		if expert_views[index].dtype == .Q8_0 {
+			// Offload staging holds the 36-byte GPU layout for Q8_0 experts.
+			gpu := qwen4_vk_hybrid_gpu_expert_slice_bytes(expert_views[index])
+			if gpu == 0 || u64(gpu) > capacities[index] ||
+			   !quant.repack_q8_0_for_gpu_into(slice.from_ptr((^u8)(rawptr(start)), gpu), data) {
+				return .Unsupported_Weights
+			}
+			used = gpu
+		} else {
+			mem.copy(rawptr(start), raw_data(data), len(data))
+		}
 		if clear_padding {
-			mem.set(rawptr(start+uintptr(len(data))), 0, int(capacities[index])-len(data))
+			mem.set(rawptr(start+uintptr(used)), 0, int(capacities[index])-used)
 		}
 	}
 	if executor.ctx.metrics != nil {
@@ -4464,7 +4570,7 @@ Qwen4_Vk_Hybrid_Batch_Cpu_Job :: struct {
 qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 	executor := job.executor
 	batch := job.batch
-	job.start = qwen4_vk_hybrid_cpu_tick(executor)
+	job.start = time.tick_now()
 	out := batch.cpu_partial[:len(job.x)]
 	for &value in out {
 		value = 0
@@ -4473,7 +4579,7 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 		&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool,
 		job.route_partials, sparse_routes = job.sparse_routes,
 	)
-	job.end = qwen4_vk_hybrid_cpu_tick(executor)
+	job.end = time.tick_now()
 }
 
 @(private)
@@ -4676,7 +4782,9 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 	defer if cpu_thread != nil {
 		thread.destroy(cpu_thread)
 	}
+	expert_start: time.Tick
 	if mode == .Prefill {
+		expert_start = time.tick_now()
 		if gpu_entries > 0 && cpu_entries > 0 {
 			cpu_thread = thread.create_and_start_with_poly_data(&cpu_job, qwen4_vk_hybrid_batch_cpu_job)
 		}
@@ -4769,6 +4877,28 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		qwen4_vk_hybrid_batch_wait_experts(executor, batch) or_return
 		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 		qwen4_vk_hybrid_elapsed(executor, moe.gpu_start, &executor.profile.gpu_experts_ns)
+	}
+	if mode == .Prefill && expert_start != {} {
+		expert_ns := u64(time.tick_since(expert_start))
+		cpu_ns: u64
+		if cpu_entries > 0 && cpu_job.end != {} && time.tick_diff(cpu_job.start, cpu_job.end) > 0 {
+			cpu_ns = u64(time.tick_diff(cpu_job.start, cpu_job.end))
+		}
+		if batch.prefill_cpu_ns_ewma == 0 {
+			batch.prefill_cpu_ns_ewma = cpu_ns
+		} else {
+			batch.prefill_cpu_ns_ewma = (3*batch.prefill_cpu_ns_ewma+cpu_ns)/4
+		}
+		if batch.prefill_expert_ns_ewma == 0 {
+			batch.prefill_expert_ns_ewma = expert_ns
+		} else {
+			batch.prefill_expert_ns_ewma = (3*batch.prefill_expert_ns_ewma+expert_ns)/4
+		}
+		if executor.prefill_debug {
+			fmt.eprintfln("prefill moe L%d: cpu %d rows, offload %d rows, permille %d, cpu %.2f ms, experts %.2f ms",
+				layer, cpu_entries, batch.prefill_offload_rows, executor.prefill_cpu_permille,
+				f64(cpu_ns)/1e6, f64(expert_ns)/1e6)
+		}
 	}
 	qwen4_vk_hybrid_elapsed(executor, moe.start, &executor.profile.moe_ns)
 	executor.counters.gpu_experts += u64(gpu_entries)

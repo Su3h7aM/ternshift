@@ -80,6 +80,7 @@ import "core:strings"
 import "core:sys/linux"
 import "core:time"
 import "vendor:vulkan"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -902,6 +903,9 @@ Tensor_Slot :: struct {
 	// the only memory the upload may hand back to the kernel. Host-side scratch
 	// (the transposed ShortConv kernels) must never be released.
 	mapped: bool,
+	// dtype selects the upload transform: Q8_0 slots are repacked into the
+	// 36-byte GPU block layout on their way through staging.
+	dtype:  tensor.DType,
 }
 
 // lfm3_vk_init builds a device-resident copy of the LFM3 model at `path`.
@@ -1289,6 +1293,9 @@ lfm3_vk_upload_slot :: proc(
 	if staging.mapped == nil {
 		return .Transfer_Failed
 	}
+	if slot.dtype == .Q8_0 {
+		return lfm3_vk_upload_q8_slot(ex, staging, slot)
+	}
 	src := slot.data
 	written := u64(0)
 	for len(src) > 0 {
@@ -1302,6 +1309,42 @@ lfm3_vk_upload_slot :: proc(
 		}
 		src = src[size:]
 		written += u64(size)
+	}
+	return .None
+}
+
+// lfm3_vk_upload_q8_slot streams one Q8_0 slot into the weight arena in
+// the 36-byte GPU block layout, repacking whole blocks through staging
+// and handing mapped pages back as their raw bytes are consumed.
+@(private)
+lfm3_vk_upload_q8_slot :: proc(
+	ex: ^LFM3_Vk_Executor,
+	staging: ^vk.Buffer,
+	slot: Tensor_Slot,
+) -> LFM3_Vk_Error {
+	_, ok := quant.q8_0_gpu_byte_size(len(slot.data))
+	if !ok {
+		return .Transfer_Failed
+	}
+	per_chunk := int(staging.size) / quant.Q8_0_GPU_BLOCK_BYTES
+	if per_chunk <= 0 {
+		return .Transfer_Failed
+	}
+	blocks := len(slot.data) / size_of(quant.Block_Q8_0)
+	raw_stride := size_of(quant.Block_Q8_0)
+	for first := 0; first < blocks; first += per_chunk {
+		count := min(per_chunk, blocks - first)
+		src := slot.data[first * raw_stride:(first + count) * raw_stride]
+		dst := slice.from_ptr((^u8)(staging.mapped), count * quant.Q8_0_GPU_BLOCK_BYTES)
+		if !quant.repack_q8_0_for_gpu_into(dst, src) {
+			return .Transfer_Failed
+		}
+		if vk.copy_buffer(&ex.ctx, &ex.weight_buffer, staging, u64(count * quant.Q8_0_GPU_BLOCK_BYTES), slot.offset + u64(first * quant.Q8_0_GPU_BLOCK_BYTES), 0) != .None {
+			return .Transfer_Failed
+		}
+		if slot.mapped {
+			lfm3_vk_release_pages(src)
+		}
 	}
 	return .None
 }
@@ -1320,8 +1363,13 @@ lfm3_vk_assign_slot :: proc(
 	cursor^ = lfm3_vk_align_up(cursor^, LFM3_VK_WEIGHT_ALIGN)
 	offset := cursor^
 	padded := lfm3_vk_align_up(u64(len(data)) + LFM3_VK_WEIGHT_TAIL_BYTES, 16)
+	if dtype == .Q8_0 {
+		if gpu, gpu_ok := quant.q8_0_gpu_byte_size(len(data)); gpu_ok {
+			padded = lfm3_vk_align_up(u64(gpu) + LFM3_VK_WEIGHT_TAIL_BYTES, 16)
+		}
+	}
 	cursor^ += padded
-	append(slots, Tensor_Slot{offset = offset, bytes = padded, data = data, mapped = true})
+	append(slots, Tensor_Slot{offset = offset, bytes = padded, data = data, mapped = true, dtype = dtype})
 	if out != nil {
 		out^ = Gpu_Tensor {
 			offset = offset,

@@ -16,6 +16,7 @@ import modeldir "../modeldir"
 import "core:time"
 import gguf "../gguf"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -352,10 +353,10 @@ test_qwen4_vk_hybrid_batch_expert_rows_preserve_router_slots :: proc(t: ^testing
 	testing.expect_value(t, combine[5].output_index, u32(2))
 }
 
-// Grouped expert GEMM waves compute each expert row exactly as the
-// per-bucket GEMM does (same tile, same K order), so prefill logits must match
-// bit for bit, across IQ formats and with the down rows landing at each
-// bucket's own output slot.
+// Grouped expert GEMM waves compute each expert row as the per-bucket GEMM
+// does (same tile, same K order), so prefill logits must match closely across
+// IQ formats, with the down rows landing at each bucket's own output slot.
+// Small buckets take GEMV-M instead, whose FMA association differs slightly.
 @(test)
 test_qwen4_vk_hybrid_grouped_expert_gemm_matches_per_bucket :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
@@ -400,7 +401,9 @@ test_qwen4_vk_hybrid_grouped_expert_gemm_matches_per_bucket :: proc(t: ^testing.
 		rows := executor.counters.prefill_grouped_gemm_rows-before
 		if grouped {
 			testing.expectf(t, rows > 0, "grouped path must run, got %d rows", rows)
-			testing.expectf(t, qwen4_vk_hybrid_max_error(logits, want) == 0, "grouped logits differ by %v", qwen4_vk_hybrid_max_error(logits, want))
+			// Small IQ buckets now run through GEMV-M, whose per-lane FMA
+			// association differs from the grouped GEMM tile order.
+			testing.expectf(t, qwen4_vk_hybrid_max_error(logits, want) < 1.0e-5, "grouped logits differ by %v", qwen4_vk_hybrid_max_error(logits, want))
 		} else {
 			testing.expect_value(t, rows, u64(0))
 			copy(want, logits)
@@ -670,6 +673,10 @@ qwen4_vk_hybrid_batch_test_executor :: proc(
 	if !testing.expectf(t, executor.trunk_enabled, "synthetic batch fixture must enable the GPU trunk") {
 		return false
 	}
+	// Exact-parity fixtures keep every expert row on the GPU; the prefill CPU
+	// share is covered by the dedicated split-policy test.
+	executor.prefill_cpu_fixed = true
+	executor.prefill_cpu_permille = 0
 	return true
 }
 
@@ -1277,7 +1284,6 @@ test_qwen4_vk_verify_graph_mixed_rows_m2_m5 :: proc(t: ^testing.T) {
 	verify_tokens := tokens[4:9]
 	next_token: i32 = 27
 	vocab := shape.vocab
-	hidden := fx.state.hidden
 	snap: Qwen4_Vk_Hybrid_Snapshot
 	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
 		return
@@ -1489,6 +1495,10 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 	// Frozen and cold: no expert owns a slab, so every bucket is a miss and the
 	// split alone decides where it runs.
 	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+	// The original split contract is the pinned all-offload policy; the CPU
+	// balance is covered separately below.
+	executor.prefill_cpu_fixed = true
+	executor.prefill_cpu_permille = 0
 	// One short chunk builds the batch workspace and binds the trunk; the
 	// routes below replace its routing, and a frozen cold executor leaves every
 	// slab empty either way.
@@ -1618,6 +1628,28 @@ test_qwen4_vk_hybrid_batch_offload_split_accounts :: proc(t: ^testing.T) {
 				label, c.rows, batch.offload_slots,
 				len(batch.routes.offload_buckets), gpu, cpu,
 				c.offloaded, c.rows*c.offloaded, c.rows*(2-c.offloaded))
+		}
+	}
+
+	// A pinned half share keeps the largest bucket on the offload tier (a bucket
+	// is indivisible, so the first one may overshoot the row budget) and moves
+	// the next one to the CPU. This exercises the split decision without relying
+	// on the timing feedback.
+	if stream_active {
+		batch.offload_stream.dedicated = true
+		executor.prefill_cpu_permille = 500
+		rows := cutoff_rows
+		if !testing.expect(t, build(batch, rows, top_k, wide_ids, wide_weights), "half-share routes must build") {
+			return
+		}
+		half_gpu, half_cpu, half_err := qwen4_vk_hybrid_batch_moe_split(&executor, batch, 0, true)
+		if testing.expectf(t, half_err == .None, "half-share split: %s", qwen4_vk_hybrid_error_string(half_err)) {
+			testing.expect_value(t, len(batch.routes.offload_buckets), 1)
+			testing.expect_value(t, len(batch.routes.cpu_buckets), 1)
+			testing.expect_value(t, half_gpu, rows)
+			testing.expect_value(t, half_cpu, rows)
+			testing.expect_value(t, int(batch.prefill_offload_rows), rows)
+			testing.expect_value(t, int(batch.prefill_cpu_policy_rows), rows)
 		}
 	}
 }
@@ -2449,9 +2481,9 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 			}
 		}
 	}
-	testing.expect_value(t, built, 7)
+	testing.expect_value(t, built, 14)
 	testing.expect_value(t, spec_built, 5)
-	testing.expect_value(t, fixed_built, 28)
+	testing.expect_value(t, fixed_built, 56)
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.Q8_0][4].profile_name, "gemv_q8_0_m4.spv")
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.IQ4_XS][3].profile_name, "gemv_iq4_xs_m3.spv")
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.Q6_K][4].profile_name, "gemv_q6_k_lds_m4.spv")
@@ -2542,7 +2574,7 @@ test_qwen4_vk_hybrid_batch_defers_staging_promoted_experts :: proc(t: ^testing.T
 	capacities: [3]u64
 	for weights, index in tensors {
 		offsets[index] = executor.slab_stride
-		capacities[index] = u64(len(expert_slice(weights, 0)))+4
+		capacities[index] = u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(weights))+4
 		executor.slab_stride += capacities[index]
 	}
 	executor.gate_capacity = capacities[0]
@@ -2581,7 +2613,18 @@ test_qwen4_vk_hybrid_batch_defers_staging_promoted_experts :: proc(t: ^testing.T
 		testing.expect_value(t, staging[slab_base], 0xff)
 		testing.expect_value(t, qwen4_vk_hybrid_batch_stage_expert(&executor, 0, expert, batch.offload_staging.mapped, u64(slab_base)), Qwen4_Vk_Hybrid_Error.None)
 		for weights, index in tensors {
-			want := expert_slice(weights, expert)
+			raw := expert_slice(weights, expert)
+			want := raw
+			want_gpu: []u8
+			if weights.dtype == .Q8_0 {
+				gpu_len := qwen4_vk_hybrid_gpu_expert_slice_bytes(weights)
+				want_gpu = make([]u8, gpu_len)
+				defer delete(want_gpu)
+				if !testing.expect(t, quant.repack_q8_0_for_gpu_into(want_gpu, raw), "repack fixture Q8_0 expert") {
+					return
+				}
+				want = want_gpu
+			}
 			start := slab_base+int(offsets[index])
 			testing.expect_value(t, mem.compare(staging[start:][:len(want)], want), 0)
 			testing.expect_value(t, mem.compare(staging[start+len(want):][:4], []u8{0, 0, 0, 0}), 0)

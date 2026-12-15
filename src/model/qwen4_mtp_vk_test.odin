@@ -133,7 +133,7 @@ test_qwen4_mtp_gpu_bank_and_heat :: proc(t: ^testing.T) {
 	for dtype, index in formats {
 		cols := dims.ff if index == 2 else dims.width
 		rows := dims.width if index == 2 else dims.ff
-		testing.expect_value(t, other.matrix_bytes[index], u64(tensor.dtype_byte_size(dtype, cols)*rows))
+		testing.expect_value(t, other.matrix_bytes[index], u64(qwen4_vk_hybrid_weight_row_bytes(dtype, cols))*u64(rows))
 	}
 
 	router := [?]f32{1, 1, 2, 2, 3, 3}

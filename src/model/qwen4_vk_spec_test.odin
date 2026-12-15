@@ -128,6 +128,17 @@ test_qwen4_vk_spec_invalid_arguments :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_spec_adaptive_depth_follows_rejection :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(0, 4), 1)
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(1, 4), 2)
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(2, 4), 3)
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(3, 4), 4)
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(4, 4), 4)
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(0, 1), 1)
+	testing.expect_value(t, qwen4_vk_spec_adaptive_depth_next(0, 0), 0)
+}
+
+@(test)
 test_qwen4_mtp_chain_acceptance :: proc(t: ^testing.T) {
 	stats: Qwen4_Vk_Spec_Stats
 	for accepted in ([3]int{4, 2, 0}) {

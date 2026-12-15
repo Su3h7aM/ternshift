@@ -35,8 +35,10 @@
 //     keeps its physical slab. The free or evicted slot becomes the spare.
 //     Late hits use the CPU. Wrong guesses never change residency.
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
-//     residency shared with the verify graph. An admitted expert stays on the
-//     CPU until its queued slab upload completes.
+//     residency shared with the verify graph. The unpredicated schedule streams
+//     missing routed experts to the GPU; with promotions enabled the transfer
+//     fills a victim L1 slab, and frozen residency uses transient scratch
+//     slabs. The predicated schedule keeps its host CPU-miss path.
 //
 // Qwen4 CPU state
 // `qwen4_forward_tokens` runs up to 512 prompt rows at a time in layer order.

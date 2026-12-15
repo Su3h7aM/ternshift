@@ -1,5 +1,8 @@
 package vk
 
+// Runtime shader recipes are embedded from build/shader-recipes; rebuild this
+// package when the bundle changes (embedded recipes hash).
+
 import "core:fmt"
 import "core:mem"
 import "core:path/filepath"

@@ -200,6 +200,73 @@ cmd_barrier_compute :: proc(command: ^Command) {
 	)
 }
 
+// Orders shader writes before the next dispatch's reads, scoped to the
+// listed buffers. A barrier over buffers the next dispatch does not touch
+// only forces the hardware through a full execution/memory fence for them;
+// callers that know the producer/consumer pair should name the buffers
+// instead of using the global form. Windows (a `Buffer_Range` into a buffer)
+// are covered by naming the whole buffer. Nil and zero buffers are skipped;
+// an empty list records no barrier.
+cmd_barrier_compute_buffers :: proc(command: ^Command, buffers: []^Buffer) {
+	cmd_barrier_buffers(
+		command, buffers,
+		{.SHADER_WRITE}, {.SHADER_READ, .SHADER_WRITE},
+		{.COMPUTE_SHADER}, {.COMPUTE_SHADER},
+	)
+}
+
+// Orders shader/transfer writes to the listed buffers before an indirect
+// dispatch (or a shader read) of them, scoped like
+// `cmd_barrier_compute_buffers`.
+cmd_barrier_compute_to_indirect_buffers :: proc(command: ^Command, buffers: []^Buffer) {
+	cmd_barrier_buffers(
+		command, buffers,
+		{.SHADER_WRITE, .TRANSFER_WRITE}, {.INDIRECT_COMMAND_READ, .SHADER_READ},
+		{.COMPUTE_SHADER, .TRANSFER}, {.DRAW_INDIRECT, .COMPUTE_SHADER},
+	)
+}
+
+// Records one pipeline barrier restricted to `buffers` (whole-buffer ranges).
+cmd_barrier_buffers :: proc(
+	command: ^Command,
+	buffers: []^Buffer,
+	src_access: vulkan.AccessFlags,
+	dst_access: vulkan.AccessFlags,
+	src_stage: vulkan.PipelineStageFlags,
+	dst_stage: vulkan.PipelineStageFlags,
+) {
+	barriers: [16]vulkan.BufferMemoryBarrier
+	count := 0
+	flush := proc(command: ^Command, barriers: []vulkan.BufferMemoryBarrier, count: ^int, src_access, dst_access: vulkan.AccessFlags, src_stage, dst_stage: vulkan.PipelineStageFlags) {
+		if count^ == 0 {
+			return
+		}
+		vulkan.CmdPipelineBarrier(
+			command.buffer, src_stage, dst_stage,
+			{}, 0, nil, u32(count^), raw_data(barriers), 0, nil,
+		)
+		count^ = 0
+	}
+	for buffer in buffers {
+		if buffer == nil || buffer.handle == 0 {
+			continue
+		}
+		if count == len(barriers) {
+			flush(command, barriers[:], &count, src_access, dst_access, src_stage, dst_stage)
+		}
+		barriers[count] = vulkan.BufferMemoryBarrier{
+			sType           = .BUFFER_MEMORY_BARRIER,
+			srcAccessMask   = src_access,
+			dstAccessMask   = dst_access,
+			buffer          = buffer.handle,
+			offset          = 0,
+			size            = vulkan.DeviceSize(vulkan.WHOLE_SIZE),
+		}
+		count += 1
+	}
+	flush(command, barriers[:], &count, src_access, dst_access, src_stage, dst_stage)
+}
+
 // Records a fill of `size` bytes at `offset` with the 32-bit pattern `value`.
 // Offset and size must be multiples of four; a size of zero fills through the
 // end of the buffer. The fill executes at the transfer stage, so callers order

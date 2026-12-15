@@ -1165,3 +1165,96 @@ descriptor_arena_binds_and_resets_on_gpu :: proc(t: ^testing.T) {
 	_, bind_err = descriptor_arena_bind(&ctx, &arena, &pipeline, pointers[:])
 	testing.expect_value(t, bind_err, Vk_Error.None)
 }
+
+// A buffer-scoped barrier must publish the named buffers exactly like the
+// global one: dispatch into C, scoped-barrier on C, then dispatch C+C into C.
+@(test)
+scoped_compute_barrier_publishes_named_buffers :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	shader, shader_err := load_shader("vec_add.spv")
+	if shader_err != .None {
+		fmt.printfln("skipping GPU test: %s; run `mise run shaders` first", vk_error_string(shader_err))
+		return
+	}
+	defer destroy_shader(&shader)
+	pipeline, pipeline_err := create_compute_pipeline(&ctx, shader.words, 3, 4)
+	if !testing.expect_value(t, pipeline_err, Vk_Error.None) {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &pipeline)
+	if !pipeline.push_descriptors {
+		fmt.println("skipping scoped barrier test: push descriptors unavailable")
+		return
+	}
+
+	buffers: [3]Buffer
+	for &buffer in buffers {
+		buffer_err: Vk_Error
+		buffer, buffer_err = create_buffer(&ctx, 256, .Device_Local)
+		if !testing.expect_value(t, buffer_err, Vk_Error.None) {
+			return
+		}
+	}
+	defer for &buffer in buffers {
+		destroy_buffer(&ctx, &buffer)
+	}
+	ones := [64]f32{}
+	for &value in ones {
+		value = 1
+	}
+	for &buf in buffers[:2] {
+		if err := upload_bytes(&ctx, &buf, slice.to_bytes(ones[:])); err != .None {
+			testing.expectf(t, false, "upload: %s", vk_error_string(err))
+			return
+		}
+	}
+	zeros := [64]f32{}
+	if err := upload_bytes(&ctx, &buffers[2], slice.to_bytes(zeros[:])); err != .None {
+		testing.expectf(t, false, "upload: %s", vk_error_string(err))
+		return
+	}
+
+	command, command_err := cmd_begin(&ctx)
+	if !testing.expect_value(t, command_err, Vk_Error.None) {
+		return
+	}
+	defer cmd_cancel(&command)
+	count := u32(64)
+	cmd_bind_pipeline(&command, &pipeline)
+	ranges := [3]Buffer_Range{{buffer = &buffers[0]}, {buffer = &buffers[1]}, {buffer = &buffers[2]}}
+	if err := cmd_push_descriptor_ranges(&command, &pipeline, ranges[:]); err != .None {
+		testing.expectf(t, false, "push descriptors: %s", vk_error_string(err))
+		return
+	}
+	cmd_push_constants(&command, &pipeline, &count, size_of(count))
+	cmd_dispatch(&command, 1)
+	cmd_barrier_compute_buffers(&command, {&buffers[2]})
+	ranges = {{buffer = &buffers[2]}, {buffer = &buffers[2]}, {buffer = &buffers[2]}}
+	if err := cmd_push_descriptor_ranges(&command, &pipeline, ranges[:]); err != .None {
+		testing.expectf(t, false, "push descriptors: %s", vk_error_string(err))
+		return
+	}
+	cmd_push_constants(&command, &pipeline, &count, size_of(count))
+	cmd_dispatch(&command, 1)
+	if err := cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "submit: %s", vk_error_string(err))
+		return
+	}
+	result: [64]f32
+	if err := download_bytes(&ctx, &buffers[2], slice.to_bytes(result[:])); err != .None {
+		testing.expectf(t, false, "download: %s", vk_error_string(err))
+		return
+	}
+	for value in result {
+		if value != 4 {
+			testing.expectf(t, false, "scoped barrier chain: got %v, want 4", value)
+			return
+		}
+	}
+}

@@ -2,6 +2,7 @@ package model
 
 import "core:mem"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -99,6 +100,10 @@ qwen4_mtp_gpu_bank_layout :: proc(dims: Qwen4_Mtp_Vk_Dims, dtypes: [3]tensor.DTy
 			cols, rows = dims.ff, dims.width
 		}
 		row_bytes := u64(tensor.dtype_byte_size(dtype, cols))
+		if dtype == .Q8_0 {
+			// The bank holds Q8_0 experts in the 36-byte GPU block layout.
+			row_bytes = u64(cols / quant.QK8_0) * quant.Q8_0_GPU_BLOCK_BYTES
+		}
 		if row_bytes == 0 || u64(rows) > u64(max(u32))/row_bytes {
 			return {}
 		}
@@ -244,10 +249,16 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 			for view, projection in ([3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}) {
 				data := expert_slice(view, selected.expert)
 				matrix_bytes := bank.matrix_bytes[projection]
-				if u64(len(data)) != matrix_bytes {
-					return .Unsupported_Weights
+				if view.dtype == .Q8_0 {
+					if !quant.repack_q8_0_for_gpu_into(([^]u8)(staging.mapped)[offset:offset + matrix_bytes], data) {
+						return .Unsupported_Weights
+					}
+				} else {
+					if u64(len(data)) != matrix_bytes {
+						return .Unsupported_Weights
+					}
+					copy(([^]u8)(staging.mapped)[offset:offset+matrix_bytes], data)
 				}
-				copy(([^]u8)(staging.mapped)[offset:offset+matrix_bytes], data)
 				offset += matrix_bytes
 			}
 		}
@@ -259,8 +270,8 @@ qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Wei
 	mtp_upload(state, &gpu.hidden_norm, block.nextn_hnorm.data)
 	mtp_upload(state, &gpu.embed_norm, block.nextn_enorm.data)
 	if block.ffn_gate_inp.dtype != .F32 {
-		mtp_upload(state, &state.bufs.router, block.ffn_gate_inp.data)
-		mtp_upload(state, &gpu.shared_gate, block.ffn_gate_inp_shexp.data)
+		mtp_upload_view(state, &state.bufs.router, block.ffn_gate_inp)
+		mtp_upload_view(state, &gpu.shared_gate, block.ffn_gate_inp_shexp)
 		return state.err
 	}
 	router_and_gate, alloc_err := make([]f32, (dims.experts+1)*dims.width, state.allocator)

@@ -198,6 +198,11 @@ qwen4_vk_hybrid_encode_row :: proc(dst: []u8, dtype: tensor.DType, values: []f32
 		for value, index in values {
 			words[index] = quant.f32_to_f16(value)
 		}
+	case .BF16:
+		words := slice.reinterpret([]u16, dst)
+		for value, index in values {
+			words[index] = u16(transmute(u32)value >> 16)
+		}
 	case .Q4_K:
 		blocks := slice.reinterpret([]quant.Block_Q4_K, dst)
 		for &block, block_index in blocks {
@@ -226,7 +231,7 @@ qwen4_vk_hybrid_encode_row :: proc(dst: []u8, dtype: tensor.DType, values: []f32
 				block.qs[index] = i8(q)
 			}
 		}
-	case .BF16, .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .I32, .U32:
+	case .Q5_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .I32, .U32:
 		panic("test fixture does not encode this dtype")
 	}
 }
@@ -554,6 +559,8 @@ qwen4_vk_hybrid_test_init :: proc(
 	executor.residency.max_promotions_per_step = fx.shape.experts
 	executor.decode_max_promotions_per_token = fx.shape.experts
 	executor.promote_hysteresis_margin = 0
+	executor.prefill_cpu_fixed = true
+	executor.prefill_cpu_permille = 0
 	return true
 }
 
@@ -2397,7 +2404,11 @@ test_qwen4_matrix_dispatch :: proc(t: ^testing.T) {
 		testing.expect_value(t, planned, weight)
 		if weight {
 			testing.expect_value(t, kernel, dtype)
-			testing.expect_value(t, qwen4_vk_hybrid_gemv_read_bytes(kernel, 128, 256, 1, 1), u64(128*tensor.dtype_byte_size(dtype, 256)+1024))
+			expected_row := tensor.dtype_byte_size(dtype, 256)
+			if dtype == .Q8_0 {
+				expected_row = 256 / quant.QK8_0 * quant.Q8_0_GPU_BLOCK_BYTES
+			}
+			testing.expect_value(t, qwen4_vk_hybrid_gemv_read_bytes(kernel, 128, 256, 1, 1), u64(128*expected_row+1024))
 			_, _, partial := qwen4_vk_hybrid_gemv_plan(kernel, 128, 255, 0)
 			testing.expect(t, !partial)
 		}
@@ -2645,10 +2656,12 @@ qwen4_vk_hybrid_batched_parity :: proc(t: ^testing.T, gate_dtype: tensor.DType, 
 			testing.expect_value(t, executor.counters.last_cpu_experts, 0)
 			testing.expect_value(t, executor.counters.batched_blocks-before.batched_blocks, u64(1))
 			batched_dispatches := executor.counters.expert_dispatches-before.expert_dispatches
-			// Per-expert: 3 per routed expert + 1 SwiGLU + 5 shared. Batched: 2 per
-			// slab chunk + 5 shared, and every test slab shares one chunk.
-			testing.expect_value(t, per_expert_dispatches, u64(3*shape.top_k+1+5))
-			testing.expect_value(t, batched_dispatches, u64(2+5))
+			// Per-expert: 3 per routed expert + 1 SwiGLU + 4 or 5 shared depending
+			// on whether the Q8_0 shared fusion is active. Batched: 2 per slab chunk
+			// + 5 shared, and every test slab shares one chunk.
+			shared_dispatches := u64(4 if executor.layers[layer].shared_fused_q8 else 5)
+			testing.expect_value(t, per_expert_dispatches, u64(3*shape.top_k+1)+shared_dispatches)
+			testing.expect_value(t, batched_dispatches, u64(5 if executor.layers[layer].shared_fused_q8 else 7))
 
 			scale: f32 = 1
 			for value in want {
@@ -2791,7 +2804,7 @@ test_qwen4_vk_hybrid_router_mode_selection :: proc(t: ^testing.T) {
 	LAYERS :: 40
 	q8_bytes := u64(LAYERS)*qwen4_vk_hybrid_q8_router_bytes(EXPERTS, WIDTH)
 	f32_bytes := u64(LAYERS)*(u64(EXPERTS*WIDTH)*size_of(f32)+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES)
-	testing.expect_value(t, q8_bytes, u64(LAYERS)*(u64(EXPERTS*WIDTH/quant.QK8_0)*size_of(quant.Block_Q8_0)+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES))
+	testing.expect_value(t, q8_bytes, u64(LAYERS)*(u64(EXPERTS*WIDTH/quant.QK8_0)*quant.Q8_0_GPU_BLOCK_BYTES+QWEN4_VK_HYBRID_WEIGHT_TAIL_BYTES))
 	testing.expect(t, q8_bytes < f32_bytes)
 	budget := q8_bytes+RESIDENCY_HEADROOM_BYTES
 	fast_fits := qwen4_vk_hybrid_gpu_router_fits(true, EXPERTS, WIDTH, q8_bytes, 0, 0, budget)
@@ -3311,7 +3324,11 @@ test_qwen4_vk_gemv_fused_silu_parity :: proc(t: ^testing.T) {
 		}
 		defer vk.destroy_compute_pipeline(&ctx, &pipe)
 
-		weight_bytes := make([]u8, tensor.dtype_byte_size(tc.dtype, COLS)*ROWS)
+		row_bytes := tensor.dtype_byte_size(tc.dtype, COLS)
+		if tc.dtype == .Q8_0 {
+			row_bytes = COLS / quant.QK8_0 * quant.Q8_0_GPU_BLOCK_BYTES
+		}
+		weight_bytes := make([]u8, row_bytes*ROWS)
 		defer delete(weight_bytes)
 		#partial switch tc.dtype {
 		case .F32:
@@ -3324,16 +3341,18 @@ test_qwen4_vk_gemv_fused_silu_parity :: proc(t: ^testing.T) {
 		case .Q8_0:
 			// Each weight is an integer multiple of 1/16, so f16 scale = 1/16 (0x2c00)
 			// encodes every entry losslessly into Q8_0.
-			row_bytes := tensor.dtype_byte_size(.Q8_0, COLS)
 			blocks_per_row := COLS / quant.QK8_0
 			for row in 0 ..< ROWS {
 				for blk in 0 ..< blocks_per_row {
-					dst := weight_bytes[row*row_bytes + blk*34:][:34]
+					dst := weight_bytes[row*row_bytes + blk*quant.Q8_0_GPU_BLOCK_BYTES:][:quant.Q8_0_GPU_BLOCK_BYTES]
 					dst[0] = 0x00
 					dst[1] = 0x2c
+					// Pad sentinel: the kernel must ignore bytes 2..4.
+					dst[2] = 0xee
+					dst[3] = 0xee
 					for k in 0 ..< quant.QK8_0 {
 						q := i8(math.round_f32(w_f32[row*COLS + blk*quant.QK8_0 + k] * 16.0))
-						dst[2 + k] = u8(q)
+						dst[4 + k] = u8(q)
 					}
 				}
 			}

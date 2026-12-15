@@ -108,6 +108,12 @@ Qwen4_Vk_Spec_Options :: struct {
 	// default): drafting is never paused or shrunk no matter how the
 	// measured draft, verification, and rollback cost compares to an M=1 step.
 	disable_adaptive_gate:  bool,
+	// adaptive_depth replaces the cost-model gate with an immediate depth
+	// controller driven by the last verification's rejection position: a full
+	// accept grows the draft by one (up to max_draft_mtp), while rejecting after
+	// `accepted` drafts retries at `accepted + 1`. It is opt-in and leaves greedy
+	// verification exact.
+	adaptive_depth:         bool,
 }
 
 // Qwen4_Vk_Spec_Source names which drafter proposed a step's drafts.
@@ -465,6 +471,8 @@ Qwen4_Vk_Spec_State :: struct {
 	enable_mtp:      bool,
 	max_draft_ngram: int,
 	max_draft_mtp:   int,
+	adaptive_depth:  bool,
+	adaptive_mtp_depth: int,
 	mtp_min_p:       f32,
 	mtp_first_prob:  f32,
 	width:           int,
@@ -582,9 +590,11 @@ qwen4_vk_spec_init :: proc(
 	built.mtp_weights = mtp_weights
 	built.enable_ngram = options.enable_ngram
 	built.enable_mtp = options.enable_mtp
-	built.gate = Qwen4_Vk_Spec_Gate{enabled = !options.disable_adaptive_gate, backoff = 1}
+	built.adaptive_depth = options.adaptive_depth
+	built.gate = Qwen4_Vk_Spec_Gate{enabled = !options.disable_adaptive_gate && !options.adaptive_depth, backoff = 1}
 	built.max_draft_ngram = max_ngram
 	built.max_draft_mtp = max_mtp
+	built.adaptive_mtp_depth = max_mtp
 	built.mtp_min_p = options.mtp_min_p
 	built.width = cfg.embedding_length
 	built.hidden = cfg.hc_count * cfg.embedding_length
@@ -741,6 +751,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	spec.shortlist_len = 0
 	spec.shortlist_dirty = true
 	spec.stats = {}
+	spec.adaptive_mtp_depth = spec.max_draft_mtp
 	gate_enabled := spec.gate.enabled
 	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, backoff = 1}
 }
@@ -1073,7 +1084,11 @@ qwen4_vk_spec_round :: proc(
 	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT, len(out) - 1, state.max_seq - pos - 1)
 	if !gate_paused && draft_cap > 0 {
 		ngram_cap := spec.enable_ngram ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Ngram, min(draft_cap, spec.max_draft_ngram)) : 0
-		mtp_cap := spec.enable_mtp && spec.mtp_ready && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, min(draft_cap, spec.max_draft_mtp)) : 0
+		mtp_limit := min(draft_cap, spec.max_draft_mtp)
+		if spec.adaptive_depth {
+			mtp_limit = min(mtp_limit, spec.adaptive_mtp_depth)
+		}
+		mtp_cap := spec.enable_mtp && spec.mtp_ready && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
 		if ngram_cap > 0 {
 			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:ngram_cap])
 			if draft_len > 0 {
@@ -1206,6 +1221,9 @@ qwen4_vk_spec_round :: proc(
 	spec.seed_valid = true
 
 	qwen4_vk_spec_record(&spec.stats, source, draft_len, result)
+	if spec.adaptive_depth && source == .Mtp && draft_len > 0 {
+		spec.adaptive_mtp_depth = qwen4_vk_spec_adaptive_depth_next(result.accepted_count, spec.max_draft_mtp)
+	}
 	copy(out, drafts[:result.accepted_count])
 	if result.committed_len > result.accepted_count {
 		out[result.accepted_count] = result.bonus_token
@@ -1216,6 +1234,18 @@ qwen4_vk_spec_round :: proc(
 	spec.stats.round_ns += u64(round_ns)
 	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, round_ns)
 	return result.committed_len, .None
+}
+
+// qwen4_vk_spec_adaptive_depth_next chooses the next MTP draft length from
+// the number of drafts the last verify accepted. Every accepted draft extends
+// the useful prefix; the rejected position caps the next attempt at
+// `accepted + 1`, and a full accept grows by one toward `maximum`.
+@(private)
+qwen4_vk_spec_adaptive_depth_next :: proc(accepted, maximum: int) -> int {
+	if maximum <= 0 {
+		return 0
+	}
+	return clamp(accepted+1, 1, maximum)
 }
 
 @(private)
