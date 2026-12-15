@@ -582,6 +582,13 @@ LFM3_Vk_Executor :: struct {
 	recorded_pos:    int,
 	recorded_logits: bool,
 	recorded_argmax: bool,
+	// recorded_verify_width is 0 for a predicted single-token decode step and
+	// the window width M for a predicted speculative verify pass, so neither
+	// path ever submits the other's recording. recorded_spec_owner binds a
+	// verify recording to the spec state whose descriptors and pipelines it
+	// references.
+	recorded_verify_width: int,
+	recorded_spec_owner:   ^LFM3_Vk_Spec_State,
 	recording_slot:  int,
 	submission_failed: bool,
 	prefill_budgets: [2]vk.Submit_Budget,
@@ -3689,6 +3696,7 @@ lfm3_vk_recorded_matches :: proc(
 		tokens == 1 &&
 		score_rows == 0 &&
 		ex.recorded_slot >= 0 &&
+		ex.recorded_verify_width == 0 &&
 		ex.recorded_pos == pos &&
 		ex.recorded_logits == compute_last_logits &&
 		ex.recorded_argmax == run_argmax
@@ -3808,6 +3816,8 @@ lfm3_vk_run_step :: proc(
 			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
 			ex.recorded_slot = next_slot
 			ex.recorded_pos = pos + 1
+			ex.recorded_verify_width = 0
+			ex.recorded_spec_owner = nil
 			ex.recorded_logits = compute_last_logits
 			ex.recorded_argmax = run_argmax
 		}

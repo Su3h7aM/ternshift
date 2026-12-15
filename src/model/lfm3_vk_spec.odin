@@ -552,6 +552,11 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 		allocator = context.allocator
 	}
 	lfm3_vk_chain_destroy(s.exec, &s.plain_chain)
+	if s.exec != nil && s.exec.recorded_spec_owner == s {
+		s.exec.recorded_slot = -1
+		s.exec.recorded_verify_width = 0
+		s.exec.recorded_spec_owner = nil
+	}
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
 		for &widths in s.gemv_m_fixed {
@@ -878,10 +883,37 @@ lfm3_vk_spec_finish_slot :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_Stat
 	return i32(best_index)
 }
 
+// lfm3_vk_spec_prediction_matches reports whether the other submission slot
+// already holds a verify pass recorded for this spec state, window width and
+// position. Plain decode predictions (width 0), other spec states and profiled
+// runs never match.
+@(private)
+lfm3_vk_spec_prediction_matches :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_State, m, pos: int) -> bool {
+	return(
+		!ex.profile.enabled &&
+		spec != nil &&
+		ex.recorded_slot >= 0 &&
+		ex.recorded_spec_owner == spec &&
+		m >= 1 &&
+		ex.recorded_verify_width == m &&
+		ex.recorded_pos == pos
+	)
+}
+
 // lfm3_vk_spec_verify feeds `inputs` at positions `pos ..< pos + len(inputs)`
 // as one M-row forward in a single submission and writes each row's greedy
 // argmax into `out_targets`. `out_targets[i]` is the target's token after the
 // first i inputs beyond the first — the layout `spec_verify_greedy` expects.
+//
+// While the window runs on the GPU, the host records the next window into the
+// other slot, guessing that every draft is accepted and the next draft has the
+// same length: position `pos + M`, width M. The recording depends only on
+// (M, pos) — token ids come from the mapped token buffer and every per-position
+// value is a push constant — so a round that matches submits it as is and the
+// ~200-command recording leaves the gap between fence wait and submit. A miss
+// (a rejection, a different draft length, a plain round or any other forward)
+// resets the open buffer in `lfm3_vk_cmd_begin`, as for a plain-decode
+// prediction; KV growth and descriptor rewrites drop it the same way.
 @(private)
 lfm3_vk_spec_verify :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -892,11 +924,13 @@ lfm3_vk_spec_verify :: proc(
 ) -> LFM3_Vk_Error {
 	ensure(len(out_targets) == len(inputs), "one target per verify input")
 	ensure(len(inputs) >= 1 && len(inputs) <= spec.max_draft + 1, "verify width exceeds allocated draft columns")
-	lfm3_vk_validate_forward(ex, len(inputs), pos) or_return
+	m := len(inputs)
+	// Validate first: growing the KV arena discards any prediction.
+	lfm3_vk_validate_forward(ex, m, pos) or_return
 	if ex.token_buffer.mapped == nil {
 		return .Transfer_Failed
 	}
-	ids := (cast([^]u32)ex.token_buffer.mapped)[:len(inputs)]
+	ids := (cast([^]u32)ex.token_buffer.mapped)[:m]
 	for token, step in inputs {
 		ids[step] = u32(token)
 	}
@@ -907,22 +941,49 @@ lfm3_vk_spec_verify :: proc(
 	// chain amortizes its host gap over eight tokens; a speculative round
 	// cannot, so the round must reach the GPU as one unit.
 	slot := ex.active_slot
-	command, command_err := lfm3_vk_cmd_begin(ex, slot)
-	if command_err != .None {
-		return command_err
+	if lfm3_vk_spec_prediction_matches(ex, spec, m, pos) {
+		slot = ex.recorded_slot
+		ex.recorded_slot = -1
+		ex.recorded_spec_owner = nil
+	} else {
+		ex.recorded_slot = -1
+		ex.recorded_spec_owner = nil
+		command, command_err := lfm3_vk_cmd_begin(ex, slot)
+		if command_err != .None {
+			return command_err
+		}
+		lfm3_vk_spec_record_verify(ex, spec, &command, m, pos, 0, ex.cfg.block_count)
+		lfm3_vk_spec_record_head(ex, spec, &command, m)
 	}
-	lfm3_vk_spec_record_verify(ex, spec, &command, len(inputs), pos, 0, ex.cfg.block_count)
-	lfm3_vk_spec_record_head(ex, spec, &command, len(inputs))
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
+	}
+	// Timestamps live in one query pool, so a profiled run records inline. The
+	// guess must fit the KV arena as it is: growth would discard it anyway.
+	next_pos := pos + m
+	next_slot := slot ~ 1
+	recorded_next := false
+	if !ex.profile.enabled && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
+		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
+			lfm3_vk_spec_record_verify(ex, spec, &command, m, next_pos, 0, ex.cfg.block_count)
+			lfm3_vk_spec_record_head(ex, spec, &command, m)
+			recorded_next = true
+		}
 	}
 	if wait_err := lfm3_vk_wait(ex, slot, label = "LFM3 draft verify"); wait_err != .None {
 		return wait_err
 	}
-	ex.recorded_slot = -1
-	ex.active_slot = slot ~ 1
+	if recorded_next {
+		ex.recorded_slot = next_slot
+		ex.recorded_pos = next_pos
+		ex.recorded_verify_width = m
+		ex.recorded_spec_owner = spec
+		ex.recorded_logits = false
+		ex.recorded_argmax = false
+	}
+	ex.active_slot = next_slot
 
-	for step in 0 ..< len(inputs) {
+	for step in 0 ..< m {
 		out_targets[step] = lfm3_vk_spec_finish_slot(ex, spec, step)
 	}
 	return .None

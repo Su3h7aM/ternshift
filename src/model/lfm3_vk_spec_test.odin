@@ -407,3 +407,45 @@ test_lfm3_vk_spec_eos_inside_accepted_draft_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, accepted, 3)
 	testing.expect(t, !stop)
 }
+
+// A predicted verify window is keyed on its spec owner, width and position,
+// and a plain single-token decode step never submits it (nor the reverse).
+@(test)
+test_lfm3_vk_spec_prediction_keys_on_width :: proc(t: ^testing.T) {
+	ex: LFM3_Vk_Executor
+	spec_a, spec_b: LFM3_Vk_Spec_State
+	ex.recorded_slot = 1
+	ex.recorded_pos = 7
+	ex.recorded_verify_width = 3
+	ex.recorded_spec_owner = &spec_a
+	testing.expect(t, lfm3_vk_spec_prediction_matches(&ex, &spec_a, 3, 7))
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_b, 3, 7))
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, nil, 3, 7))
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_a, 2, 7))
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_a, 3, 8))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, false, false, 0))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 3, 7, false, false, 0))
+
+	// Width-1 verify prediction must not match plain single-token decode.
+	ex.recorded_verify_width = 1
+	testing.expect(t, lfm3_vk_spec_prediction_matches(&ex, &spec_a, 1, 7))
+	testing.expect(t, !lfm3_vk_recorded_matches(&ex, 1, 7, false, false, 0))
+
+	// Profiling must not consume a pre-recorded verify buffer.
+	ex.profile.enabled = true
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_a, 1, 7))
+	ex.profile.enabled = false
+
+	ex.recorded_verify_width = 0
+	ex.recorded_spec_owner = nil
+	ex.recorded_logits = true
+	ex.recorded_argmax = true
+	testing.expect(t, lfm3_vk_recorded_matches(&ex, 1, 7, true, true, 0))
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_a, 1, 7))
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_a, 0, 7))
+
+	ex.recorded_verify_width = 3
+	ex.recorded_spec_owner = &spec_a
+	ex.recorded_slot = -1
+	testing.expect(t, !lfm3_vk_spec_prediction_matches(&ex, &spec_a, 3, 7))
+}
