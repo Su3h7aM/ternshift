@@ -333,7 +333,7 @@ test_qwen4_vk_spec_pair_keeps_exact_draft_cell :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_spec_settle_m1(&spec, 17, 23, true, 32_000_000, 30_000_000), Qwen4_Vk_Spec_Error.None)
 	testing.expect_value(t, spec.catchup_count, 0)
 	testing.expect_value(t, spec.mtp.pos, 7)
-	testing.expect_value(t, spec.gate.mtp_confidence[0].matches, 1)
+	testing.expect_value(t, spec.gate.mtp_confidence[0][0].matches, 1)
 	testing.expect_value(t, spec.gate.sources[.Mtp].accepted[0], 1)
 	testing.expect_value(t, spec.gate.sources[.Mtp].proposed[1], 0)
 	testing.expect_value(t, spec.gate.mtp_pair_extras, 0)
@@ -1565,8 +1565,8 @@ test_qwen4_spec_gate_waits_for_m1_warmup :: proc(t: ^testing.T) {
 }
 
 // The MTP shortlist follows the stream: once the recent-token ring is full,
-// each new distinct token evicts the oldest, and evicted ids fall back to the
-// ascending filler only.
+// each new distinct token above the base evicts the oldest, and evicted ids
+// leave the shortlist.
 @(test)
 test_qwen4_spec_shortlist_ring_follows_recent_tokens :: proc(t: ^testing.T) {
 	vocab :: 64
@@ -1575,32 +1575,175 @@ test_qwen4_spec_shortlist_ring_follows_recent_tokens :: proc(t: ^testing.T) {
 	ring: [4]u32
 	spec := Qwen4_Vk_Spec_State{
 		vocab = vocab, shortlist = shortlist[:], shortlist_seen = seen[:], shortlist_hist = ring[:],
-		shortlist_dirty = true,
+		shortlist_base = 4, shortlist_dirty = true,
 	}
-	in_list :: proc(list: []u32, token: u32) -> bool {
-		return slice.contains(list, token)
-	}
-	qwen4_vk_spec_ingest(&spec, []i32{40, 41, 40, 42, 43})
+	qwen4_vk_spec_shortlist_fill_base(spec.shortlist, spec.shortlist_base)
+	qwen4_vk_spec_ingest(&spec, []i32{40, 41, 40, 2, 42, 43})
 	ids := qwen4_vk_spec_shortlist_ids(&spec, 44)
 	testing.expect_value(t, len(ids), 8)
-	// Ring holds 41 42 43 44 (40 was evicted by 44); the rest is 0, 1, 2, 3.
+	// Ring holds 41 42 43 44 (40 was evicted by 44); the base is 0, 1, 2, 3.
 	for token in ([]u32{41, 42, 43, 44, 0, 1, 2, 3}) {
-		testing.expectf(t, in_list(ids, token), "token %d missing from %v", token, ids)
+		testing.expectf(t, slice.contains(ids, token), "token %d missing from %v", token, ids)
 	}
-	testing.expect(t, !in_list(ids, 40))
+	testing.expect(t, !slice.contains(ids, 40))
 	// Far past the ring capacity the newest tokens still enter.
 	for token in 50 ..< 60 {
 		qwen4_vk_spec_ingest(&spec, []i32{i32(token)})
 	}
 	ids = qwen4_vk_spec_shortlist_ids(&spec, -1)
 	for token in ([]u32{56, 57, 58, 59}) {
-		testing.expectf(t, in_list(ids, token), "token %d missing from %v", token, ids)
+		testing.expectf(t, slice.contains(ids, token), "token %d missing from %v", token, ids)
 	}
-	testing.expect(t, !in_list(ids, 44) && !in_list(ids, 55))
+	testing.expect(t, !slice.contains(ids, 44) && !slice.contains(ids, 55))
 	testing.expect_value(t, spec.shortlist_hist_n, 4)
 	set := 0
 	for word in seen {
 		set += int(intrinsics.count_ones(word))
 	}
 	testing.expect_value(t, set, 4)
+}
+
+@(test)
+test_qwen4_spec_shortlist_layout_and_env :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_spec_shortlist_layout(32768), Qwen4_Vk_Spec_Shortlist_Layout{24576, 4096, 4096})
+	testing.expect_value(t, qwen4_vk_spec_shortlist_layout(16384), Qwen4_Vk_Spec_Shortlist_Layout{12288, 2048, 2048})
+	testing.expect_value(t, qwen4_vk_spec_shortlist_layout(65536), Qwen4_Vk_Spec_Shortlist_Layout{57344, 4096, 4096})
+	testing.expect_value(t, qwen4_vk_spec_shortlist_layout(4), Qwen4_Vk_Spec_Shortlist_Layout{4, 0, 0})
+	testing.expect_value(t, qwen4_vk_spec_shortlist_layout(0), Qwen4_Vk_Spec_Shortlist_Layout{})
+	vocab :: 248320
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist("24576", vocab), 24576)
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist(" 16384\n", vocab), 16384)
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist("", vocab), 0)
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist("0", vocab), 0)
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist("-8", vocab), 0)
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist("16k", vocab), 0)
+	testing.expect_value(t, qwen4_vk_spec_parse_shortlist("248320", vocab), 0)
+}
+
+// Prompt tokens above the low-id base are pinned for the whole stream: a long
+// generation cycling through new rare tokens evicts only ring entries, never
+// the pinned prompt tokens, and the shortlist never repeats an id.
+@(test)
+test_qwen4_spec_shortlist_pins_prompt_tokens :: proc(t: ^testing.T) {
+	vocab :: 256
+	layout := qwen4_vk_spec_shortlist_layout(32)
+	testing.expect_value(t, layout, Qwen4_Vk_Spec_Shortlist_Layout{24, 4, 4})
+	shortlist: [32]u32
+	seen: [(vocab+63)/64]u64
+	ring: [4]u32
+	spec := Qwen4_Vk_Spec_State{
+		vocab = vocab, shortlist = shortlist[:], shortlist_seen = seen[:], shortlist_hist = ring[:],
+		shortlist_base = layout.base, shortlist_pin_cap = layout.pins, shortlist_dirty = true,
+	}
+	qwen4_vk_spec_shortlist_fill_base(spec.shortlist, layout.base)
+	// 5 is in the base; 200 repeats; 204 overflows the four pinned slots.
+	qwen4_vk_spec_ingest(&spec, []i32{200, 5, 201, 200, 202, 203, 204}, pin = true)
+	testing.expect_value(t, spec.shortlist_pin_n, 4)
+	for token in 210 ..< 230 {
+		qwen4_vk_spec_ingest(&spec, []i32{i32(token)})
+	}
+	ids := qwen4_vk_spec_shortlist_ids(&spec, 250)
+	testing.expect_value(t, len(ids), 32)
+	for id in 0 ..< 24 {
+		testing.expectf(t, slice.contains(ids, u32(id)), "base id %d missing", id)
+	}
+	for token in ([]u32{200, 201, 202, 203, 227, 228, 229, 250}) {
+		testing.expectf(t, slice.contains(ids, token), "token %d missing from %v", token, ids)
+	}
+	testing.expect(t, !slice.contains(ids, 204) && !slice.contains(ids, 226))
+	sorted: [32]u32
+	copy(sorted[:], ids)
+	slice.sort(sorted[:])
+	for index in 1 ..< len(sorted) {
+		testing.expectf(t, sorted[index] != sorted[index-1], "duplicate id %d", sorted[index])
+	}
+	// A new stream drops the pins but keeps the base.
+	qwen4_vk_spec_reset(&spec)
+	ids = qwen4_vk_spec_shortlist_ids(&spec, 3)
+	testing.expect_value(t, len(ids), 24)
+	testing.expect(t, !slice.contains(ids, 200))
+}
+
+// qwen4_vk_spec_test_conf_gate builds a warm gate with M=1 30 ms, M=2 34 ms,
+// M=3 42 ms, position acceptance 0.7 and 0.8, and a position-0 calibration
+// where top-1 probabilities near 1 match 90% of the time and those near 0
+// match 20% of the time.
+@(private = "file")
+qwen4_vk_spec_test_conf_gate :: proc() -> Qwen4_Vk_Spec_Gate {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_test_gate_warm(&gate, 30.0e6)
+	source := &gate.sources[.Mtp]
+	source.cost_ns[2] = 34.0e6
+	source.cost_ns[3] = 42.0e6
+	source.proposed[0], source.accepted[0] = 100, 70
+	source.proposed[1], source.accepted[1] = 100, 80
+	gate.mtp_confidence[0][QWEN4_VK_SPEC_CONFIDENCE_BINS-1] = {trials = 100, matches = 90}
+	gate.mtp_confidence[0][0] = {trials = 100, matches = 20}
+	return gate
+}
+
+@(test)
+test_qwen4_spec_confidence_gates_chain_depth :: proc(t: ^testing.T) {
+	gate := qwen4_vk_spec_test_conf_gate()
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 2), 2)
+	// Confident first draft: 2.62 tokens / 42 ms beats 1.90 / 34 ms.
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&gate, []f32{0.95}))
+	// Uncertain first draft: 1.36 / 42 ms loses to 1.20 / 34 ms, stop at M=2.
+	testing.expect(t, !qwen4_vk_spec_gate_extend_chain(&gate, []f32{0.1}))
+	// No calibration samples: the head probability is its own prior.
+	empty := qwen4_vk_spec_test_conf_gate()
+	empty.mtp_confidence = {}
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&empty, []f32{0.9}))
+	testing.expect(t, !qwen4_vk_spec_gate_extend_chain(&empty, []f32{0.05}))
+	// A disabled, cold or already full chain never stops early.
+	off := gate
+	off.enabled = false
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&off, []f32{0.1}))
+	cold := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&cold, []f32{0.1}))
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&gate, nil))
+	full: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]f32
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&gate, full[:]))
+}
+
+@(test)
+test_qwen4_spec_confidence_calibrates_chain_positions :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	probs := []f32{0.9, 0.3, 0.8}
+	// Draft 1 rejected: position 1 is observed as a miss, position 2 never ran.
+	qwen4_vk_spec_observe_mtp_chain(&gate, probs, 1)
+	testing.expect_value(t, gate.mtp_confidence[0][3].trials, 0)
+	testing.expect_value(t, gate.mtp_confidence[1][1].trials, 1)
+	testing.expect_value(t, gate.mtp_confidence[1][1].matches, 0)
+	testing.expect_value(t, gate.mtp_confidence[2][3].trials, 0)
+	// All accepted: both chained positions count as matches.
+	qwen4_vk_spec_observe_mtp_chain(&gate, probs, 3)
+	testing.expect_value(t, gate.mtp_confidence[1][1].matches, 1)
+	testing.expect_value(t, gate.mtp_confidence[2][3].matches, 1)
+	testing.expect_value(t, qwen4_vk_spec_mtp_match(&gate, 2, 0.8), f32((1+0.8)/(1+1)))
+	// An out-of-range probability falls back to the position's acceptance.
+	testing.expect_value(t, qwen4_vk_spec_mtp_match(&gate, 0, -1), f32(0.5))
+}
+
+@(test)
+test_qwen4_spec_summary_reports_mtp_windows :: proc(t: ^testing.T) {
+	spec: Qwen4_Vk_Spec_State
+	st := &spec.stats
+	st.rounds = 3
+	st.draft_ns = 9_000_000
+	st.mtp_draft_calls = 3
+	st.mtp_conf_stops = 1
+	st.mtp_window_rounds[2] = 1
+	st.mtp_window_ns[2] = 30_000_000
+	st.mtp_window_verify_ns[2] = 25_000_000
+	st.mtp_window_rounds[3] = 1
+	st.mtp_window_ns[3] = 45_000_000
+	st.mtp_window_verify_ns[3] = 36_000_000
+	st.mtp_proposed_at = {2, 1, 0, 0}
+	st.mtp_accepted_at = {1, 1, 0, 0}
+	summary := qwen4_vk_spec_round_summary(&spec, context.temp_allocator)
+	testing.expectf(t, strings.contains(summary, "MTP 3 draft calls, 3.00 ms/draft, 1 confidence stops"), "%s", summary)
+	testing.expectf(t, strings.contains(summary, "M=2 1 rounds 30.00 ms (verify 25.00)"), "%s", summary)
+	testing.expectf(t, strings.contains(summary, "M=3 1 rounds 45.00 ms (verify 36.00)"), "%s", summary)
+	testing.expectf(t, strings.contains(summary, "accepted by position 1/2 1/1"), "%s", summary)
 }

@@ -4,7 +4,9 @@ import cpu "../cpu"
 import tensor "../tensor"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -26,8 +28,13 @@ import "core:time"
 //      previous verification (`h_trunk` row of the last fed token) plus the
 //      embedding of the token about to be fed; a chained draft consumes the
 //      previous draft's `h_nextn`. Either the exact full-vocabulary head or a
-//      caller-sized shortlist (`mtp_shortlist_capacity`, seeded from recent
-//      committed tokens). The resident GPU path shares it across a round.
+//      caller-sized shortlist (`mtp_shortlist_capacity` or
+//      TERNSHIFT_QWEN4_MTP_SHORTLIST): the lowest vocabulary ids (the earliest,
+//      most frequent BPE merges) plus pinned prompt tokens and a ring of recent
+//      committed tokens above that base. The resident GPU path shares it across
+//      a round. Chains longer than one draft stop early when the calibrated
+//      confidence of the drafts so far says the next one will not pay for its
+//      draft and verify column (`qwen4_vk_spec_gate_extend_chain`).
 //
 // Verification is exact greedy speculative decoding: verify
 // `[cur, drafts...]` with `qwen4_vk_hybrid_verify_batch`, accept the
@@ -76,6 +83,23 @@ QWEN4_VK_SPEC_DEFAULT_NGRAM_WINDOW :: 4096
 
 QWEN4_VK_SPEC_RECENT_TOKENS :: 32
 
+// QWEN4_VK_SPEC_SHORTLIST_ENV sets the MTP shortlist capacity, in tokens, when
+// the options leave it at zero. It is an experiment switch: the shortlist only
+// changes which tokens MTP can propose, never the verified target tokens.
+// Unset, 0, a value at or above the vocabulary or a non-Q6_K head keeps the
+// exact full-vocabulary head.
+QWEN4_VK_SPEC_SHORTLIST_ENV :: "TERNSHIFT_QWEN4_MTP_SHORTLIST"
+
+// QWEN4_VK_SPEC_CONF_DEPTH_ENV set to "0" turns off the confidence-gated MTP
+// chain depth, for A/B runs against the fixed depth the SpecGate picked.
+QWEN4_VK_SPEC_CONF_DEPTH_ENV :: "TERNSHIFT_QWEN4_MTP_CONF_DEPTH"
+
+// The shortlist reserves capacity/QWEN4_VK_SPEC_SHORTLIST_EXTRA_DIV slots for
+// pinned prompt tokens and as many for the recent-token ring, each capped at
+// QWEN4_VK_SPEC_SHORTLIST_EXTRA_MAX. The rest is the low-id base.
+QWEN4_VK_SPEC_SHORTLIST_EXTRA_DIV :: 8
+QWEN4_VK_SPEC_SHORTLIST_EXTRA_MAX :: 4096
+
 // Qwen4_Vk_Spec_Error is the closed set of speculative-loop failures. The
 // underlying hybrid/MTP error is kept on the state for diagnosis.
 Qwen4_Vk_Spec_Error :: enum {
@@ -90,9 +114,10 @@ Qwen4_Vk_Spec_Error :: enum {
 //
 // Zero `max_draft_ngram` means 4 and zero `max_draft_mtp` means 1 when the
 // corresponding drafter is enabled; zero `ngram_window` means 4096 tokens.
-// Zero `mtp_shortlist_capacity` selects the exact full-vocabulary MTP head;
-// a positive value bounds the shortlist the GPU head computes (larger values
-// are clamped to the vocabulary). Disabling both drafters is legal and
+// Zero `mtp_shortlist_capacity` selects the exact full-vocabulary MTP head
+// unless QWEN4_VK_SPEC_SHORTLIST_ENV names a capacity; a positive value bounds
+// the shortlist the GPU head computes (values at or above the vocabulary keep
+// the full head). Disabling both drafters is legal and
 // reduces the loop to the verified `M=1` fallback, which is how the tests
 // pin the baseline.
 Qwen4_Vk_Spec_Options :: struct {
@@ -114,6 +139,11 @@ Qwen4_Vk_Spec_Options :: struct {
 	// `accepted` drafts retries at `accepted + 1`. It is opt-in and leaves greedy
 	// verification exact.
 	adaptive_depth:         bool,
+	// disable_mtp_confidence_depth keeps every MTP chain at the length the
+	// SpecGate picked. By default a chain stops after a draft whose calibrated
+	// confidence makes the next draft a loss (QWEN4_VK_SPEC_CONF_DEPTH_ENV=0
+	// also turns it off). Only active with the SpecGate.
+	disable_mtp_confidence_depth: bool,
 }
 
 qwen4_mtp_options :: proc(drafts: int) -> Qwen4_Vk_Spec_Options {
@@ -164,6 +194,16 @@ Qwen4_Vk_Spec_Stats :: struct {
 	// paused_steps counts steps where the SpecGate suppressed drafting and
 	// the loop took the plain M=1 fallback instead.
 	paused_steps:   int,
+	// mtp_draft_calls counts MTP head runs (one per drafted token), so
+	// `draft_ns / mtp_draft_calls` is the mean cost of one draft.
+	mtp_draft_calls: int,
+	// mtp_conf_stops counts chains cut short by the confidence-gated depth.
+	mtp_conf_stops:  int,
+	// MTP rounds by verify window M = drafts + 1, with their round and verify
+	// wall time. M=1 holds drafted pairs the gate routed to a plain step.
+	mtp_window_rounds:    [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
+	mtp_window_ns:        [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]u64,
+	mtp_window_verify_ns: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]u64,
 }
 
 qwen4_vk_spec_mtp_verified :: proc(stats: ^Qwen4_Vk_Spec_Stats) -> int {
@@ -231,7 +271,10 @@ Qwen4_Vk_Spec_Gate :: struct {
 	ema_m1_ns:  f64,
 	mtp_verify_pair_ns: f64,
 	mtp_pair_trials, mtp_pair_extras: f32,
-	mtp_confidence: [QWEN4_VK_SPEC_CONFIDENCE_BINS]struct {
+	// Decayed match counts per draft position and draft-probability bin: the
+	// calibration of the head's top-1 probability against verification.
+	// Position i is only counted when every earlier draft was accepted.
+	mtp_confidence: [QWEN4_VK_SPEC_MAX_DRAFT_MTP][QWEN4_VK_SPEC_CONFIDENCE_BINS]struct {
 		trials, matches: f32,
 	},
 	// M=1 samples folded so far; the first QWEN4_VK_SPEC_GATE_M1_WARMUP keep
@@ -252,8 +295,8 @@ qwen4_vk_spec_confidence_bin :: proc(probability: f32) -> int {
 }
 
 @(private)
-qwen4_vk_spec_observe_mtp :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32, matched: bool, pair_ns: f64) {
-	if !gate.enabled {
+qwen4_vk_spec_observe_mtp :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32, matched: bool, pair_ns: f64, position := 0) {
+	if !gate.enabled || position < 0 || position >= QWEN4_VK_SPEC_MAX_DRAFT_MTP {
 		return
 	}
 	if pair_ns > 0 {
@@ -264,7 +307,7 @@ qwen4_vk_spec_observe_mtp :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32, m
 		}
 	}
 	if index := qwen4_vk_spec_confidence_bin(probability); index >= 0 {
-		bin := &gate.mtp_confidence[index]
+		bin := &gate.mtp_confidence[position][index]
 		bin.trials = bin.trials*QWEN4_VK_SPEC_GATE_DECAY + 1
 		bin.matches = bin.matches*QWEN4_VK_SPEC_GATE_DECAY + (1 if matched else 0)
 	}
@@ -275,13 +318,53 @@ qwen4_vk_spec_skip_pair :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32) -> 
 	if !gate.enabled || gate.probe || gate.ema_m1_ns <= 0 || gate.mtp_verify_pair_ns <= gate.ema_m1_ns {
 		return false
 	}
-	index := qwen4_vk_spec_confidence_bin(probability)
-	if index < 0 {
+	if qwen4_vk_spec_confidence_bin(probability) < 0 {
 		return false
 	}
-	bin := gate.mtp_confidence[index]
-	match := (bin.matches + probability)/(bin.trials + 1)
+	match := qwen4_vk_spec_mtp_match(gate, 0, probability)
 	return (1 + f64(match))*gate.ema_m1_ns < gate.mtp_verify_pair_ns
+}
+
+// qwen4_vk_spec_mtp_match is the calibrated probability that the MTP draft at
+// `position` matches the target, given its head probability and that every
+// earlier draft matched. The bin's one-sample prior is the head probability
+// itself; a probability outside [0, 1] falls back to the position's mean
+// acceptance.
+@(private)
+qwen4_vk_spec_mtp_match :: proc(gate: ^Qwen4_Vk_Spec_Gate, position: int, probability: f32) -> f32 {
+	index := qwen4_vk_spec_confidence_bin(probability)
+	if index < 0 || position < 0 || position >= QWEN4_VK_SPEC_MAX_DRAFT_MTP {
+		return qwen4_vk_spec_gate_acceptance(&gate.sources[.Mtp], clamp(position, 0, QWEN4_VK_SPEC_MAX_DRAFT-1))
+	}
+	bin := gate.mtp_confidence[position][index]
+	return (bin.matches + probability)/(bin.trials + 1)
+}
+
+// qwen4_vk_spec_gate_extend_chain decides, after the MTP head produced the
+// drafts whose probabilities are `probs`, whether drafting one more token
+// raises the round's expected throughput. With c_i the calibrated match
+// probability of draft i, the round so far is worth
+// E_s = 1 + sum_{j=1..s} prod_{i<j} c_i tokens; one more draft adds
+// prod_{i<s} c_i * alpha_s (alpha_s the gate's acceptance at position s, the
+// draft's own probability being unknown before it runs). It pays when
+// E_{s+1}/C[s+1] > E_s/C[s], with C the measured round cost per window, the
+// criterion `qwen4_vk_spec_gate_draft_len` uses before drafting (EAGLE-2 style
+// confidence-driven depth). A disabled or cold gate always extends.
+@(private)
+qwen4_vk_spec_gate_extend_chain :: proc(gate: ^Qwen4_Vk_Spec_Gate, probs: []f32) -> bool {
+	s := len(probs)
+	if gate == nil || !gate.enabled || gate.ema_m1_ns <= 0 || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP ||
+	   s == 0 || s >= QWEN4_VK_SPEC_MAX_DRAFT_MTP {
+		return true
+	}
+	source := &gate.sources[.Mtp]
+	expected, reach: f32 = 1, 1
+	for probability, position in probs {
+		reach *= qwen4_vk_spec_mtp_match(gate, position, probability)
+		expected += reach
+	}
+	longer := expected + reach*qwen4_vk_spec_gate_acceptance(source, s)
+	return f64(longer)*qwen4_vk_spec_gate_cost(gate, source, s) > f64(expected)*qwen4_vk_spec_gate_cost(gate, source, s+1)
 }
 
 // qwen4_vk_spec_gate_acceptance is the conditional acceptance estimate at
@@ -483,6 +566,9 @@ Qwen4_Vk_Spec_State :: struct {
 	adaptive_mtp_depth: int,
 	mtp_min_p:       f32,
 	mtp_first_prob:  f32,
+	// Head probability of each draft of the current MTP chain.
+	mtp_probs:       [QWEN4_VK_SPEC_MAX_DRAFT_MTP]f32,
+	mtp_conf_depth:  bool,
 	width:           int,
 	hidden:          int,
 	vocab:           int,
@@ -492,10 +578,17 @@ Qwen4_Vk_Spec_State :: struct {
 	h_seed:          []f32,
 	seed_valid:      bool,
 	embed_buf:       []f32,
+	// Shortlist layout: ids `0 ..< shortlist_base` (fixed), then up to
+	// `shortlist_pin_cap` distinct prompt tokens at or above the base (never
+	// evicted within a stream), then the recent-token ring.
 	shortlist:       []u32,
+	shortlist_base:  int,
+	shortlist_pin_cap: int,
+	shortlist_pin_n: int,
 	shortlist_seen:  []u64,
-	// Ring of the most recent distinct committed tokens (first-seen order);
-	// `shortlist_seen` marks exactly the tokens in it.
+	// Ring of the most recent distinct committed tokens at or above the base
+	// that are not pinned; `shortlist_seen` marks exactly the pinned and ring
+	// tokens.
 	shortlist_hist:  []u32,
 	shortlist_hist_n: int,
 	shortlist_hist_head: int,
@@ -604,6 +697,8 @@ qwen4_vk_spec_init :: proc(
 	built.max_draft_mtp = max_mtp
 	built.adaptive_mtp_depth = max_mtp
 	built.mtp_min_p = options.mtp_min_p
+	built.mtp_conf_depth = !options.disable_mtp_confidence_depth &&
+		os.get_env(QWEN4_VK_SPEC_CONF_DEPTH_ENV, context.temp_allocator) != "0"
 	built.width = cfg.embedding_length
 	built.hidden = cfg.hc_count * cfg.embedding_length
 	built.vocab = cfg.vocab_size
@@ -645,6 +740,10 @@ qwen4_vk_spec_init :: proc(
 		}
 		if options.mtp_shortlist_capacity > 0 {
 			mtp_options.shortlist_capacity = min(options.mtp_shortlist_capacity, built.vocab)
+		} else if mtp_weights.output.dtype == .Q6_K {
+			mtp_options.shortlist_capacity = qwen4_vk_spec_parse_shortlist(
+				os.get_env(QWEN4_VK_SPEC_SHORTLIST_ENV, context.temp_allocator), built.vocab,
+			)
 		}
 		if executor.trunk_enabled &&
 		   executor.output_weight.handle != 0 &&
@@ -677,12 +776,15 @@ qwen4_vk_spec_init :: proc(
 				return .Out_Of_Memory
 			}
 			built.shortlist_seen = seen
-			hist_cap := min(mtp_options.shortlist_capacity/2, 8192)
-			hist, hist_err := make([]u32, max(hist_cap, 1), allocator, loc)
+			layout := qwen4_vk_spec_shortlist_layout(mtp_options.shortlist_capacity)
+			hist, hist_err := make([]u32, max(layout.ring, 1), allocator, loc)
 			if hist_err != nil {
 				return .Out_Of_Memory
 			}
 			built.shortlist_hist = hist
+			built.shortlist_base = layout.base
+			built.shortlist_pin_cap = layout.pins
+			qwen4_vk_spec_shortlist_fill_base(built.shortlist, layout.base)
 			built.shortlist_dirty = true
 		}
 		if built.mtp.gpu.active > 0 {
@@ -756,6 +858,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	}
 	spec.shortlist_hist_n = 0
 	spec.shortlist_hist_head = 0
+	spec.shortlist_pin_n = 0
 	spec.shortlist_len = 0
 	spec.shortlist_dirty = true
 	spec.stats = {}
@@ -821,9 +924,11 @@ qwen4_vk_spec_record :: proc(
 }
 
 // qwen4_vk_spec_ingest feeds committed tokens to the n-gram drafter, the
-// recent-token ring, and the O(1) prompt/history shortlist tracker.
+// recent-token ring, and the O(1) prompt/history shortlist tracker. `pin`
+// marks prompt tokens: they are kept in the shortlist for the whole stream
+// while its pinned slots last, and go to the ring after that.
 @(private)
-qwen4_vk_spec_ingest :: proc(spec: ^Qwen4_Vk_Spec_State, tokens: []i32) {
+qwen4_vk_spec_ingest :: proc(spec: ^Qwen4_Vk_Spec_State, tokens: []i32, pin := false) {
 	if spec.enable_ngram {
 		ngram_drafter_ingest(&spec.drafter, tokens)
 	}
@@ -837,24 +942,35 @@ qwen4_vk_spec_ingest :: proc(spec: ^Qwen4_Vk_Spec_State, tokens: []i32) {
 			spec.recent_buf[QWEN4_VK_SPEC_RECENT_TOKENS - 1] = token
 		}
 		if has_seen {
-			qwen4_vk_spec_shortlist_note(spec, token)
+			qwen4_vk_spec_shortlist_note(spec, token, pin)
 		}
 	}
 }
 
-// qwen4_vk_spec_shortlist_note records `token` in the recent-token ring when
-// it is not already there. A full ring evicts its oldest entry, so the
-// shortlist keeps following the stream instead of freezing once the ring
-// fills.
+// qwen4_vk_spec_shortlist_note adds `token` to the shortlist when it is at or
+// above the low-id base and not already there: into a free pinned slot when
+// `pin` is set, otherwise into the recent-token ring. A full ring evicts its
+// oldest entry, so the shortlist keeps following the stream instead of
+// freezing once the ring fills.
 @(private)
-qwen4_vk_spec_shortlist_note :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32) {
+qwen4_vk_spec_shortlist_note :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32, pin := false) {
 	ring := spec.shortlist_hist
-	if token < 0 || int(token) >= spec.vocab || len(ring) == 0 {
+	if token < 0 || int(token) >= spec.vocab || int(token) < spec.shortlist_base {
 		return
 	}
 	idx := int(token)
 	bit := u64(1) << u64(idx&63)
 	if spec.shortlist_seen[idx>>6]&bit != 0 {
+		return
+	}
+	if pin && spec.shortlist_pin_n < spec.shortlist_pin_cap {
+		spec.shortlist[spec.shortlist_base+spec.shortlist_pin_n] = u32(token)
+		spec.shortlist_pin_n += 1
+		spec.shortlist_seen[idx>>6] |= bit
+		spec.shortlist_dirty = true
+		return
+	}
+	if len(ring) == 0 {
 		return
 	}
 	if spec.shortlist_hist_n == len(ring) {
@@ -882,23 +998,54 @@ qwen4_vk_spec_shortlist_ids :: proc(spec: ^Qwen4_Vk_Spec_State, extra_token: i32
 		return spec.shortlist[:n]
 	}
 	qwen4_vk_spec_shortlist_note(spec, extra_token)
-	if spec.shortlist_dirty || spec.shortlist_len != len(spec.shortlist) {
-		cap_len := min(len(spec.shortlist), spec.vocab)
-		count := min(spec.shortlist_hist_n, cap_len)
-		copy(spec.shortlist[:count], spec.shortlist_hist[:count])
-		for id in 0 ..< spec.vocab {
-			if count >= cap_len {
-				break
-			}
-			if spec.shortlist_seen[id>>6]&(u64(1)<<u64(id&63)) == 0 {
-				spec.shortlist[count] = u32(id)
-				count += 1
-			}
-		}
-		spec.shortlist_len = count
+	if spec.shortlist_dirty {
+		// The base and pinned prefix are already in place; only the ring
+		// tail moves. Its order does not matter, only its members.
+		start := spec.shortlist_base + spec.shortlist_pin_n
+		count := min(spec.shortlist_hist_n, len(spec.shortlist)-start)
+		copy(spec.shortlist[start:][:count], spec.shortlist_hist[:count])
+		spec.shortlist_len = start + count
 		spec.shortlist_dirty = false
 	}
 	return spec.shortlist[:spec.shortlist_len]
+}
+
+// Qwen4_Vk_Spec_Shortlist_Layout splits a shortlist capacity into the low-id
+// base and the pinned-prompt and recent-ring slots above it.
+Qwen4_Vk_Spec_Shortlist_Layout :: struct {
+	base, pins, ring: int,
+}
+
+// qwen4_vk_spec_shortlist_layout sizes the shortlist regions for `capacity`:
+// capacity/8 (at most 4096) slots each for pinned prompt tokens and the recent
+// ring, the rest for the base ids `0 ..< base`. Low ids are the earliest BPE
+// merges and so the most frequent tokens; the pinned and ring slots carry the
+// rare, domain or non-ASCII tokens this stream actually uses.
+qwen4_vk_spec_shortlist_layout :: proc(capacity: int) -> Qwen4_Vk_Spec_Shortlist_Layout {
+	if capacity <= 0 {
+		return {}
+	}
+	extra := min(capacity/QWEN4_VK_SPEC_SHORTLIST_EXTRA_DIV, QWEN4_VK_SPEC_SHORTLIST_EXTRA_MAX)
+	return {base = capacity - 2*extra, pins = extra, ring = extra}
+}
+
+// qwen4_vk_spec_shortlist_fill_base writes the fixed base ids `0 ..< base`.
+@(private)
+qwen4_vk_spec_shortlist_fill_base :: proc(shortlist: []u32, base: int) {
+	for id in 0 ..< min(base, len(shortlist)) {
+		shortlist[id] = u32(id)
+	}
+}
+
+// qwen4_vk_spec_parse_shortlist reads a shortlist capacity in tokens from
+// QWEN4_VK_SPEC_SHORTLIST_ENV. Empty, malformed, non-positive values and
+// values at or above `vocab` select the full head (0).
+qwen4_vk_spec_parse_shortlist :: proc(value: string, vocab: int) -> int {
+	capacity, ok := strconv.parse_int(strings.trim_space(value), 10)
+	if !ok || capacity <= 0 || capacity >= vocab {
+		return 0
+	}
+	return capacity
 }
 
 @(private)
@@ -931,8 +1078,10 @@ qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, to
 // blk.40 head, starting from the committed trunk seed and the embedding of
 // `cur_token`. Any pending exact target KV catch-up cells are fused into step 0.
 // When `mtp_min_p > 0`, chaining stops once a draft token's probability falls
-// below `mtp_min_p`. Returns how many drafts were produced and the MTP cell
-// index written by step 0.
+// below `mtp_min_p`; with `mtp_conf_depth` it also stops once the calibrated
+// SpecGate says the next draft would not pay (`qwen4_vk_spec_gate_extend_chain`).
+// Returns how many drafts were produced and the MTP cell index written by
+// step 0.
 @(private)
 qwen4_vk_spec_draft_mtp :: proc(
 	spec: ^Qwen4_Vk_Spec_State,
@@ -981,10 +1130,17 @@ qwen4_vk_spec_draft_mtp :: proc(
 			spec.mtp_first_prob = result.draft_prob
 		}
 		spec.draft[step] = result.draft_token
+		spec.mtp_probs[step] = result.draft_prob
+		spec.stats.mtp_draft_calls += 1
 		produced = step + 1
 		h_in = h_out
 		token_in = result.draft_token
 		if spec.mtp_min_p > 0 && result.draft_prob < spec.mtp_min_p {
+			break
+		}
+		if produced < count && spec.mtp_conf_depth &&
+		   !qwen4_vk_spec_gate_extend_chain(&spec.gate, spec.mtp_probs[:produced]) {
+			spec.stats.mtp_conf_stops += 1
 			break
 		}
 	}
@@ -1018,7 +1174,7 @@ qwen4_vk_spec_begin :: proc(
 		spec.mtp.pos = spec.state.pos - 1
 	}
 	spec.mtp_origin = max(0, spec.state.pos-1-spec.mtp.pos)
-	qwen4_vk_spec_ingest(spec, prompt)
+	qwen4_vk_spec_ingest(spec, prompt, pin = true)
 	qwen4_vk_spec_ingest(spec, []i32{first_token})
 	if spec.state.pos > 0 {
 		copy(spec.h_seed, spec.state.res_hc[:spec.hidden])
@@ -1041,6 +1197,8 @@ qwen4_vk_spec_settle_m1 :: proc(
 		stats.mtp_skipped_trunk_ns += m1_ns
 		stats.rounds += 1
 		stats.round_ns += round_ns
+		stats.mtp_window_rounds[1] += 1
+		stats.mtp_window_ns[1] += round_ns
 	} else {
 		if spec.seed_valid {
 			qwen4_vk_spec_queue_catchup(spec, spec.h_seed, current) or_return
@@ -1180,7 +1338,8 @@ qwen4_vk_spec_round :: proc(
 		return 0, .Hybrid
 	}
 	stats := &spec.stats
-	stats.verify_ns += u64(time.tick_since(verify_start))
+	verify_ns := u64(time.tick_since(verify_start))
+	stats.verify_ns += verify_ns
 	drafts := spec.draft[:draft_len]
 	result := spec_verify_greedy(drafts, verify.tokens[:len(inputs)])
 	result = qwen4_vk_spec_truncate(result, drafts, stop_tokens)
@@ -1197,6 +1356,7 @@ qwen4_vk_spec_round :: proc(
 		if spec.mtp.gpu.active > 0 {
 			pair_ns := f64(time.tick_since(verify_start)) if draft_len == 1 else 0
 			qwen4_vk_spec_observe_mtp(&spec.gate, spec.mtp_first_prob, result.accepted_count > 0, pair_ns)
+			qwen4_vk_spec_observe_mtp_chain(&spec.gate, spec.mtp_probs[:draft_len], result.accepted_count)
 			// Draft step 0 wrote exact cell `mtp_step0_pos` using (h_seed, inputs[0]).
 			// Keep that cell and queue exact target catch-up for any accepted drafts.
 			if !qwen4_mtp_vk_rewind(&spec.mtp, mtp_step0_pos + 1) {
@@ -1240,8 +1400,25 @@ qwen4_vk_spec_round :: proc(
 	round_ns := f64(time.tick_since(round_start))
 	spec.stats.rounds += 1
 	spec.stats.round_ns += u64(round_ns)
+	if source == .Mtp {
+		window := draft_len + 1
+		spec.stats.mtp_window_rounds[window] += 1
+		spec.stats.mtp_window_ns[window] += u64(round_ns)
+		spec.stats.mtp_window_verify_ns[window] += verify_ns
+	}
 	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, round_ns)
 	return result.committed_len, .None
+}
+
+// qwen4_vk_spec_observe_mtp_chain folds the chained drafts (position 1 on)
+// of one verified MTP round into the per-position confidence calibration.
+// Position 0 goes through `qwen4_vk_spec_observe_mtp` with the pair cost.
+// A position is observed only when every earlier draft was accepted.
+@(private)
+qwen4_vk_spec_observe_mtp_chain :: proc(gate: ^Qwen4_Vk_Spec_Gate, probs: []f32, accepted: int) {
+	for position in 1 ..< min(len(probs), accepted+1, QWEN4_VK_SPEC_MAX_DRAFT_MTP) {
+		qwen4_vk_spec_observe_mtp(gate, probs[position], position < accepted, 0, position)
+	}
 }
 
 // qwen4_vk_spec_adaptive_depth_next chooses the next MTP draft length from
@@ -1367,6 +1544,25 @@ qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := con
 	if st.mtp_skipped > 0 {
 		fmt.sbprintf(&b, "; %d drafts routed to M=1 (%.2f ms trunk per skipped pair)",
 			st.mtp_skipped, f64(st.mtp_skipped_trunk_ns)/f64(st.mtp_skipped)/1e6)
+	}
+	if st.mtp_draft_calls > 0 {
+		fmt.sbprintf(&b, "; MTP %d draft calls, %.2f ms/draft, %d confidence stops",
+			st.mtp_draft_calls, f64(st.draft_ns)/f64(st.mtp_draft_calls)/1e6, st.mtp_conf_stops)
+		for count, window in st.mtp_window_rounds {
+			if count == 0 {
+				continue
+			}
+			fmt.sbprintf(&b, ", M=%d %d rounds %.2f ms", window, count, f64(st.mtp_window_ns[window])/f64(count)/1e6)
+			if window > 1 {
+				fmt.sbprintf(&b, " (verify %.2f)", f64(st.mtp_window_verify_ns[window])/f64(count)/1e6)
+			}
+		}
+		strings.write_string(&b, ", accepted by position")
+		for proposed, index in st.mtp_proposed_at {
+			if proposed > 0 {
+				fmt.sbprintf(&b, " %d/%d", st.mtp_accepted_at[index], proposed)
+			}
+		}
 	}
 	p := &st.verify_profile
 	if p.trunk_ns+p.wait_ns+p.moe_ns > 0 {
