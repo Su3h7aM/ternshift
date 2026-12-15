@@ -1277,14 +1277,14 @@ export fn stage_iq2_s_32(
 
 // --- 7. IQ3_XXS ---
 
-struct Iq3XxsSub {
+export struct Iq3XxsSub {
 	db:    f32,
 	q0:    u32,
 	q1:    u32,
 	aux32: u32,
 }
 
-fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3XxsSub {
+export fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3XxsSub {
 	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
 	let payload = (bbase + 2) >> 2;
 	let base = payload + ib32 * 2;
@@ -1301,7 +1301,7 @@ fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> I
 	};
 }
 
-fn decode_iq3_xxs_8(sub: Iq3XxsSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
+export fn decode_iq3_xxs_8(sub: Iq3XxsSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
 	let qw = l < 2 ? sub.q0 : sub.q1;
 	let sh = (l & 1) * 16;
 	let g0 = iq_grid[(qw >> sh) & 0xff];

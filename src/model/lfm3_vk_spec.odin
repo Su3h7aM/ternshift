@@ -105,7 +105,7 @@ Lfm3_Vk_Spec_Gate :: struct {
 // LFM3_Vk_Spec_State is the pre-allocated speculative decoding state: the
 // n-gram drafter, fixed-width GEMV pipelines, a tiny `steps x embedding` final-norm staging buffer and
 // a `steps x vocab` verify-logits buffer (about 3 MiB together, and no extra
-// copy of any weight), the per-row argmax sets and candidate slots, the
+// copy of any weight), the argmax set and packed candidate slots, the
 // ShortConv rollback snapshots and the host scratch the loop reuses. The M
 // rows themselves live in the executor's batch activation arena, which is
 // already sized for `max_batch` rows. Nothing allocates after init.
@@ -124,9 +124,8 @@ LFM3_Vk_Spec_State :: struct {
 	verify_logits:       vk.Buffer,
 	ds_final_norm:       vulkan.DescriptorSet,
 	ds_lm_head:          vulkan.DescriptorSet,
-	ds_argmax:           []vulkan.DescriptorSet,
+	ds_argmax:           vulkan.DescriptorSet,
 	argmax_slots:        vk.Buffer,
-	argmax_stride_bytes: u64,
 	conv_snapshots:      vk.Buffer,
 	conv_offsets:        []u64,
 	conv_slot_bytes:     u64,
@@ -409,11 +408,8 @@ lfm3_vk_spec_init :: proc(
 	}
 	s.verify_logits = logits
 
-	// One argmax candidate slot per verify row, padded to the descriptor
-	// offset alignment so each row's partials slice starts legally.
 	partials_bytes := u64(exec.argmax_groups) * 2 * u64(size_of(u32))
-	s.argmax_stride_bytes = lfm3_vk_align_up(partials_bytes, max(exec.binding_alignment, 16))
-	partials, partials_err := lfm3_vk_create_cached_buffer(exec, s.argmax_stride_bytes * u64(steps))
+	partials, partials_err := lfm3_vk_create_cached_buffer(exec, partials_bytes * u64(steps))
 	if partials_err != .None {
 		return .Buffer_Failed
 	}
@@ -533,27 +529,14 @@ lfm3_vk_spec_init :: proc(
 		return make_err
 	}
 
-	// One argmax set per verify row: logits row `step` into candidate slot
-	// `step`. The verify buffer is device-local, exactly like the executor's
-	// own logits buffer, so the argmax reads it at VRAM speed.
-	s.ds_argmax = make([]vulkan.DescriptorSet, steps, s.allocator)
-	if s.ds_argmax == nil {
-		return .Out_Of_Memory
-	}
-	for step in 0 ..< steps {
-		logits_slice := Gpu_Slice {
-			buffer = &s.verify_logits,
-			offset = u64(step * cfg.vocab_size) * u64(size_of(f32)),
-			size   = u64(cfg.vocab_size) * u64(size_of(f32)),
-		}
-		partials_slice := Gpu_Slice {
-			buffer = &s.argmax_slots,
-			offset = u64(step) * s.argmax_stride_bytes,
-			size   = partials_bytes,
-		}
-		if make_err := lfm3_vk_make_set_into(exec, &exec.pipes.argmax, &s.ds_argmax[step], logits_slice, partials_slice); make_err != .None {
-			return make_err
-		}
+	if make_err := lfm3_vk_make_set_into(
+		exec,
+		&exec.pipes.argmax,
+		&s.ds_argmax,
+		lfm3_vk_host_slice(&s.verify_logits),
+		lfm3_vk_host_slice(&s.argmax_slots),
+	); make_err != .None {
+		return make_err
 	}
 
 	s.draft = make([]i32, max_draft, s.allocator)
@@ -605,9 +588,6 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 	ngram_drafter_destroy(&s.drafter)
 	if len(s.layer_sets) > 0 {
 		delete(s.layer_sets, allocator)
-	}
-	if len(s.ds_argmax) > 0 {
-		delete(s.ds_argmax, allocator)
 	}
 	if len(s.conv_offsets) > 0 {
 		delete(s.conv_offsets, allocator)
@@ -729,13 +709,12 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	vk.cmd_dispatch(command, groups, read_bytes = weight.bytes)
 }
 
-// lfm3_vk_spec_dispatch_argmax_row reduces verify logits row `step` with that
-// row's own descriptor set, leaving its candidates in slot `step`.
 @(private)
-lfm3_vk_spec_dispatch_argmax_row :: proc(
+lfm3_vk_spec_dispatch_argmax :: proc(
 	ex: ^LFM3_Vk_Executor,
 	command: ^vk.Command,
 	set: vulkan.DescriptorSet,
+	tokens: int,
 ) {
 	params := Lfm3_Vk_Argmax_Params {
 		count  = u32(ex.cfg.vocab_size),
@@ -745,7 +724,7 @@ lfm3_vk_spec_dispatch_argmax_row :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.argmax)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, &ex.pipes.argmax, &params, size_of(params))
-	vk.cmd_dispatch(command, u32(ex.argmax_groups))
+	vk.cmd_dispatch(command, params.groups, u32(tokens), 1)
 }
 
 // lfm3_vk_spec_record_verify records a slice of the M-row verifier trunk.
@@ -885,9 +864,7 @@ lfm3_vk_spec_record_head :: proc(
 	lfm3_vk_spec_dispatch_gemv_m(spec, command, spec.ds_lm_head, ex.output, m)
 	vk.cmd_barrier_compute(command)
 
-	for step in 0 ..< m {
-		lfm3_vk_spec_dispatch_argmax_row(ex, command, spec.ds_argmax[step])
-	}
+	lfm3_vk_spec_dispatch_argmax(ex, command, spec.ds_argmax, m)
 	vk.cmd_barrier_host_read(command)
 }
 
@@ -898,7 +875,7 @@ lfm3_vk_spec_record_head :: proc(
 @(private)
 lfm3_vk_spec_finish_slot :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_State, step: int) -> i32 {
 	groups := ex.argmax_groups
-	base := step * int(spec.argmax_stride_bytes) / size_of(u32)
+	base := step * groups * 2
 	partials := (cast([^]u32)spec.argmax_slots.mapped)[base:base + groups * 2]
 	best_key := u32(0)
 	best_index := u32(0)

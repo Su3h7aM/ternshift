@@ -980,6 +980,48 @@ export fn strip_multi_f32(
 	return MultiCols { .c0 = c0, .c1 = c1, .c2 = c2, .c3 = c3, .c4 = c4 };
 }
 
+fn strip_multi_iq3_xxs(
+	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
+	rows: u32x4, x_base: u32, x_stride: u32, columns: u32,
+	first: u32, limit: u32, step: u32,
+	grid: &workgroup [array; const GRID_LEN]u32, const COLS: u32,
+) -> MultiCols {
+	let sums: [array; MAX_COLUMNS]f32x4;
+	const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	for let unit: u32 = first; unit < limit; unit += step {
+		let block_off = (unit >> 3) * quant_decode::IQ3_XXS_BLOCK_BYTES;
+		const for let row: u32 = 0; row < 4; row += 1 {
+			let sub = quant_decode::load_iq3_xxs_sub(weights, rows[row] + block_off, unit & 7);
+			let dots: [array; MAX_COLUMNS]f32;
+			const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+				dots[column] = 0.0;
+			}
+			for let fragment: u32 = 0; fragment < 4; fragment += 1 {
+				let pair = quant_decode::decode_iq3_xxs_8(sub, grid, fragment);
+				let base = x_base + unit * 8 + fragment * 2;
+				const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+					const if COLS == 0 || column < COLS {
+						workgroup if COLS != 0 || columns > column {
+							let offset = base + column * x_stride;
+							dots[column] += std::dot(pair.v0, x[offset]) + std::dot(pair.v1, x[offset + 1]);
+						}
+					}
+				}
+			}
+			const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+				const if COLS == 0 || column < COLS {
+					workgroup if COLS != 0 || columns > column {
+						sums[column][row] = std::fma(sub.db, dots[column], sums[column][row]);
+					}
+				}
+			}
+		}
+	}
+	return MultiCols { .c0 = sums[0], .c1 = sums[1], .c2 = sums[2], .c3 = sums[3], .c4 = sums[4] };
+}
+
 export fn strip_multi_generic(
 	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	rows: u32x4, x_base: u32, x_stride: u32, columns: u32,
@@ -987,6 +1029,9 @@ export fn strip_multi_generic(
 	grid: &workgroup [array; const GRID_LEN]u32,
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const COLS: u32,
 ) -> MultiCols {
+	const if FMT == .IQ3_XXS && COLS != 1 {
+		return strip_multi_iq3_xxs(weights, x, rows, x_base, x_stride, columns, first, limit, step, grid, COLS);
+	}
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let c0 = zero;
 	let c1 = zero;

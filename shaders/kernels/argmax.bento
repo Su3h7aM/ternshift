@@ -85,7 +85,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	} else {
 		let base = wg.id.x * 1024;
 		let count = cs.pc.count;
-		let row_base = cs.pc.row * count;
+		let row = cs.pc.row + wg.id.y;
+		let row_base = row * count;
 		const for let slot: u32 = 0; slot < 4; slot += 1 {
 			let idx = base + slot * 256 + tid;
 			thread if idx < count {
@@ -95,7 +96,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 		let winner = reduce_best(best, tid, &wave_best);
 		thread if tid == 0 {
-			cs.partials[cs.pc.row * cs.pc.groups + wg.id.x] = winner;
+			cs.partials[row * cs.pc.groups + wg.id.x] = winner;
 		}
 	}
 }
