@@ -250,6 +250,30 @@ attention_group_begin :: proc(kv_head: int, cfg: Attention_Config) -> int {
 	return (kv_head*cfg.n_head + cfg.n_head_kv - 1)/cfg.n_head_kv
 }
 
+KV_Rows :: struct {
+	dtype: quant.KV_Cache_Type,
+	data:  []u8,
+	rows:  []f32,
+}
+
+@(private)
+attention_slice :: #force_inline proc(cache: []$T, row, width: int) -> []T {
+	return cache[row:][:width]
+}
+
+kv_decode_row :: proc(cache: KV_Rows, row, width: int) -> []f32 {
+	if cache.data == nil {
+		return cache.rows[row:][:width]
+	}
+	stride := quant.kv_row_bytes(cache.dtype, width)
+	dst := cache.rows[row%len(cache.rows):][:width]
+	quant.dequantize_kv_row(cache.dtype, cache.data[row/width*stride:][:stride], dst)
+	return dst
+}
+
+@(private)
+attention_row :: proc{attention_slice, kv_decode_row}
+
 // Attention for query heads `h_begin..<h_end` of one token against keys
 // `first_key...last_key`. `out` and `q` are the full `n_head*head_dim` rows of
 // that token, and heads of the range all read kv head `kv_head`.
@@ -263,7 +287,7 @@ attention_group_begin :: proc(kv_head: int, cfg: Attention_Config) -> int {
 @(private)
 attention_group_typed :: proc(
 	out, q: []f32,
-	k_cache, v_cache: []$T,
+	k_cache, v_cache: $Cache,
 	kv_dim, head_dim, kv_head, h_begin, h_end, first_key, last_key: int,
 	scale: f32,
 ) {
@@ -282,8 +306,8 @@ attention_group_typed :: proc(
 
 		for key_pos in first_key..=last_key {
 			row := key_pos*kv_dim + k_off
-			k_row := k_cache[row:row+head_dim]
-			v_row := v_cache[row:row+head_dim]
+			k_row := attention_row(k_cache, row, head_dim)
+			v_row := attention_row(v_cache, row, head_dim)
 			scores: [ATTENTION_GROUP_MAX]f32
 			for i in 0..<n {
 				h := g0 + i
@@ -317,6 +341,40 @@ attention_group_typed :: proc(
 			}
 		}
 	}
+}
+
+@(private)
+Packed_Attention_Job :: struct {
+	out, query: []f32,
+	keys, values: KV_Rows,
+	first, count: int,
+	cfg: Attention_Config,
+}
+
+@(private)
+packed_attention_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Packed_Attention_Job)(user_data)
+	cfg := job.cfg
+	width := cfg.n_head*cfg.head_dim
+	for head in start..<end {
+		for token in 0..<job.count {
+			pos := job.first + token
+			attention_group_typed(
+				job.out[token*width:][:width], job.query[token*width:][:width],
+				job.keys, job.values, cfg.n_head_kv*cfg.head_dim, cfg.head_dim, head,
+				attention_group_begin(head, cfg), attention_group_begin(head+1, cfg),
+				attention_window_start(pos, cfg.swa_window), pos, cfg.scale,
+			)
+		}
+	}
+}
+
+gqa_attention_packed :: proc(
+	out, query: []f32, keys, values: KV_Rows, first, count: int,
+	cfg: Attention_Config, pool: ^tensor.Thread_Pool,
+) {
+	job := Packed_Attention_Job{out, query, keys, values, first, count, cfg}
+	tensor.parallel_for(pool, cfg.n_head_kv, rawptr(&job), packed_attention_body)
 }
 
 @(private)

@@ -169,7 +169,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", "profile-vk", NGRAM_OPTION})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", "profile-vk", NGRAM_OPTION, "cache-type-k", "cache-type-v"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -195,6 +195,7 @@ command_dump_logits :: proc(args: []string) {
 	session, opened := open_session(
 		path, len(ids), threads, device, exec_profile, profile,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+		options = session_options(&options),
 	)
 	if !opened {
 		os.exit(1)
@@ -241,6 +242,7 @@ run_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			NGRAM_OPTION,
+			"cache-type-k", "cache-type-v",
 			"prompt",
 			"max-tokens",
 			"temp",
@@ -330,6 +332,7 @@ command_run :: proc(args: []string) {
 		qwen4_mtp = mtp_drafts > 0,
 		qwen4_slab_limit = slab_limit,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+		options = session_options(&options),
 	)
 	if !opened {
 		os.exit(1)

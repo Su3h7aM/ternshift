@@ -162,6 +162,12 @@ options:
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
+  --cache-type-k <type> and --cache-type-v <type> set key and value cache
+      precision independently for run (including chat), serve, infer-batch,
+      dump-logits, perplexity and bench. Types are case-insensitive.
+      LFM3 CPU supports f32 (default), f16, bf16, q8_0, q4_0, q4_1, q5_0,
+      q5_1 and iq4_nl. Vulkan and Qwen4 support only f16 (default).
+      With --device auto, other formats select the CPU for LFM3.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
   --prefetch-router-q8 is experimental and off by default. For Qwen4 Vulkan

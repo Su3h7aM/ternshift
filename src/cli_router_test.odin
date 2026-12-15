@@ -7,6 +7,25 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
+@(test)
+router_forwards_cache_types :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	options := serve_options([]string{"--cache-type-k=Q8_0", "--cache-type-v", "iq4_nl"})
+	defer options_destroy(&options)
+	router := Router{cli = options.named}
+	model := Router_Model{options = make(map[string]string, context.temp_allocator)}
+	model.options["cache-type-v"] = "f16"
+	merged := router_merged_options(&router, &model, context.temp_allocator)
+	router_validate_options(merged)
+	args := router_option_args(merged, context.temp_allocator)
+	testing.expect_value(t, len(args), 2)
+	testing.expect_value(t, args[0], "--cache-type-k=Q8_0")
+	testing.expect_value(t, args[1], "--cache-type-v=iq4_nl")
+	child := serve_options(args)
+	defer options_destroy(&child)
+	testing.expect_value(t, session_options(&child), Session_Options{cache_type_k = .Q8_0, cache_type_v = .IQ4_NL})
+}
+
 router_test_destroy :: proc(router: ^Router) {
 	for model in router.models {
 		for name, value in model.options {

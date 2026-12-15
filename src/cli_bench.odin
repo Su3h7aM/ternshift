@@ -25,7 +25,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v"},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -59,6 +59,7 @@ command_perplexity :: proc(args: []string) {
 		path, ctx, threads, device, exec_profile, profile,
 		score_batch = ctx - ctx / 2,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+		options = session_options(&options),
 	)
 	if !opened {
 		os.exit(1)
@@ -196,6 +197,7 @@ command_bench :: proc(args: []string) {
 		[]string{
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
 			"profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION,
+			"cache-type-k", "cache-type-v",
 			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",
@@ -246,6 +248,7 @@ command_bench :: proc(args: []string) {
 		qwen4_mtp_resident = mtp_resident,
 		qwen4_slab_limit = slab_limit,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+		options = session_options(&options),
 	)
 	if !opened {
 		os.exit(1)

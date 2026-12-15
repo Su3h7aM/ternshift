@@ -190,6 +190,7 @@ router_watch_shutdown :: proc(router: ^Router) {
 router_validate_options :: proc(merged: map[string]string) {
 	args := router_option_args(merged, context.temp_allocator)
 	probe := serve_options(args)
+	_ = session_options(&probe)
 	options_destroy(&probe)
 }
 

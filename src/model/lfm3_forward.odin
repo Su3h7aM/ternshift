@@ -492,6 +492,24 @@ attention_rows :: proc(
 ) {
 	cfg := cpu.attention_config(heads, kv_heads, head_dim, sliding_window)
 	kv_dim := cache.dim
+	if cache.k_data != nil || cache.v_data != nil {
+		keys := cpu.KV_Rows{cache.k_type, cache.k_data, cache.k}
+		values := cpu.KV_Rows{cache.v_type, cache.v_data, cache.v}
+		width := heads*head_dim
+		for token in 0..<count {
+			lfm3_kv_store(cache, start_pos + token, k[token*kv_dim:][:kv_dim], v[token*kv_dim:][:kv_dim])
+			if cache.ring {
+				cpu.gqa_attention_packed(
+					out[token*width:][:width], q[token*width:][:width], keys, values,
+					min(start_pos+token, cache.slots-1), 1, cfg, pool,
+				)
+			}
+		}
+		if !cache.ring {
+			cpu.gqa_attention_packed(out, q, keys, values, start_pos, count, cfg, pool)
+		}
+		return
+	}
 	if !cache.ring || count == 1 {
 		for token in 0..<count {
 			lfm3_kv_store(cache, start_pos + token, k[token*kv_dim:][:kv_dim], v[token*kv_dim:][:kv_dim])

@@ -488,6 +488,69 @@ lfm3_prefill_matches_mat_vec :: proc(t: ^testing.T) {
 }
 
 @(test)
+lfm3_packed_attention :: proc(t: ^testing.T) {
+	cfg := small_lfm3_config()
+	_, invalid := lfm3_state_init(&cfg, 8, .Q4_0)
+	testing.expect_value(t, invalid, mem.Allocator_Error.Invalid_Argument)
+	cfg.key_length, cfg.value_length = 32, 32
+	cfg.head_count = 4
+	reference, ref_err := lfm3_state_init(&cfg, 8)
+	testing.expect_value(t, ref_err, mem.Allocator_Error.None)
+	defer lfm3_state_destroy(&reference)
+	query: [8*128]f32
+	keys, values: [8*64]f32
+	for &value, index in query {
+		value = f32(index*19%71-35)/70
+	}
+	for &key, index in keys {
+		key = f32(index*13%47-23)/23
+		values[index] = f32(index*31%101-50)/50
+	}
+	for dtype in quant.KV_Cache_Type {
+		if dtype == .Auto {
+			continue
+		}
+		value_type := dtype
+		#partial switch dtype {
+		case .F32: value_type = .Q8_0
+		case .Q8_0: value_type = .F32
+		case .Q4_0: value_type = .Q5_1
+		case .Q5_1: value_type = .Q4_0
+		}
+		state, err := lfm3_state_init(&cfg, 8, dtype, value_type)
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		defer lfm3_state_destroy(&state)
+		for layer in 1..=2 {
+			cache := &state.kv[layer]
+			baseline := &reference.kv[layer]
+			bytes := len(cache.k_data)+len(cache.v_data)+4*(len(cache.k)+len(cache.v))
+			testing.expect(t, bytes < 4*(len(baseline.k)+len(baseline.v)))
+			window := cfg.sliding_window if cache.ring else 0
+			got, want: [8*128]f32
+			staging_k, staging_v: [12*64]f32
+			for start in ([]int{0, 7}) {
+				count := 7 if start == 0 else 1
+				attention_rows(baseline, query[start*128:], keys[start*64:], values[start*64:], want[start*128:],
+					count, start, 4, 2, 32, window, staging_k[:], staging_v[:], nil)
+				attention_rows(cache, query[start*128:], keys[start*64:], values[start*64:], got[start*128:],
+					count, start, 4, 2, 32, window, nil, nil, nil)
+			}
+			tolerance := f32(0.13)
+			if dtype <= .Q8_0 {
+				tolerance = 0.01
+			}
+			expect_slices_close(t, "packed attention", got[:], want[:], tolerance)
+			key, value := lfm3_kv_rows(cache, lfm3_kv_slot(cache, 7))
+			expect_slices_close(t, "stored key", key, keys[7*64:], 0.13)
+			expect_slices_close(t, "stored value", value, values[7*64:], 0.13)
+		}
+		lfm3_state_reset(&state)
+		key, value := lfm3_kv_rows(&state.kv[1], 7)
+		testing.expect(t, is_zero_f32(key) && is_zero_f32(value))
+	}
+}
+
+@(test)
 lfm3_attention_accepts_unaligned_output :: proc(t: ^testing.T) {
 	backing: [4]#simd[8]f32
 	values := slice.reinterpret([]f32, backing[:])

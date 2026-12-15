@@ -10,6 +10,7 @@ import "core:time"
 import cpu "./cpu"
 import gguf "./gguf"
 import model "./model"
+import quant "./quant"
 import tensor "./tensor"
 import tokenizer "./tokenizer"
 import vk "./vk"
@@ -21,6 +22,35 @@ Device :: enum u8 {
 	Auto,
 	Vk,
 	Cpu,
+}
+
+Session_Options :: struct {
+	cache_type_k, cache_type_v: quant.KV_Cache_Type,
+}
+
+@(private)
+session_options :: proc(options: ^Options) -> Session_Options {
+	result: Session_Options
+	for name in ([]string{"cache-type-k", "cache-type-v"}) {
+		if value, given := options.named[name]; given {
+			dtype, ok := quant.parse_kv_cache_type(value)
+			if !ok {
+				fail(fmt.tprintf("option --%s got %q, supported types are %s", name, value, quant.KV_CACHE_TYPES))
+			}
+			if name == "cache-type-k" {
+				result.cache_type_k = dtype
+			} else {
+				result.cache_type_v = dtype
+			}
+		}
+	}
+	return result
+}
+
+@(private)
+cache_requires_lfm3_cpu :: proc(options: Session_Options) -> bool {
+	return (options.cache_type_k != .Auto && options.cache_type_k != .F16) ||
+		(options.cache_type_v != .Auto && options.cache_type_v != .F16)
 }
 
 // Accuracy selects how a Qwen4 session runs its MoE router. `Exact` keeps the
@@ -263,6 +293,7 @@ open_session :: proc(
 	qwen4_mtp_resident: int = 0,
 	qwen4_slab_limit: int = 0,
 	ngram_path: string = "",
+	options: Session_Options = {},
 ) -> (
 	session: ^Session,
 	ok: bool,
@@ -310,6 +341,14 @@ open_session :: proc(
 		return session, false
 	}
 	session.arch = arch
+	cpu_cache := cache_requires_lfm3_cpu(options)
+	if cpu_cache && (arch == .Qwen4 || device == .Vk) {
+		fmt.eprintfln(
+			"ternshift: Vulkan and Qwen4 support only f16 KV cache (requested K=%v, V=%v). Other formats require LFM3 on CPU",
+			options.cache_type_k, options.cache_type_v,
+		)
+		return session, false
+	}
 	if qwen4_slab_limit > 0 && (arch != .Qwen4 || device == .Cpu) {
 		fmt.eprintfln("ternshift: --slab-limit requires Qwen4 on Vulkan")
 		return session, false
@@ -333,8 +372,9 @@ open_session :: proc(
 		// Check the stored weights against both backends before committing any GPU
 		// memory, so a quantization without a Vulkan kernel is named and runs on
 		// the CPU unchanged instead of failing deep inside the upload.
-		decision := model.lfm3_backend_select(&session.weights, backend_request(device))
-		note := model.backend_decision_string(decision, backend_request(device))
+		request := backend_request(.Cpu if cpu_cache else device)
+		decision := model.lfm3_backend_select(&session.weights, request)
+		note := model.backend_decision_string(decision, request)
 		if decision.backend == .None {
 			hint := "; --device auto or --device cpu runs it on the CPU" if device == .Vk && decision.cpu.count == 0 else ""
 			fmt.eprintfln("ternshift: %s: %s%s", device_option_name(device), note, hint)
@@ -344,7 +384,7 @@ open_session :: proc(
 			fmt.eprintfln("ternshift: Vulkan skipped: %s", note)
 		}
 		if decision.backend == .Cpu {
-			if !open_cpu_engine(session, positions, resources.threads) {
+			if !open_cpu_engine(session, positions, resources.threads, options) {
 				return session, false
 			}
 		} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority); vk_err != .None {
@@ -353,7 +393,7 @@ open_session :: proc(
 				return session, false
 			}
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU", model.lfm3_vk_error_string(vk_err))
-			if !open_cpu_engine(session, positions, resources.threads) {
+			if !open_cpu_engine(session, positions, resources.threads, options) {
 				return session, false
 			}
 		}
@@ -485,7 +525,7 @@ qwen4_vk_vram_budget_for :: proc(resources: model.Resource_Budget) -> u64 {
 // positions. The engine is attached to the session first, so a failure part way
 // through is cleaned up by `close_session`.
 @(private)
-open_cpu_engine :: proc(session: ^Session, budget, threads: int) -> bool {
+open_cpu_engine :: proc(session: ^Session, budget, threads: int, options: Session_Options) -> bool {
 	engine, allocation_err := new(Lfm3_Cpu_Engine)
 	if allocation_err != nil {
 		fmt.eprintfln("ternshift: cannot allocate the CPU engine: %v", allocation_err)
@@ -494,7 +534,11 @@ open_cpu_engine :: proc(session: ^Session, budget, threads: int) -> bool {
 	session.engine = engine
 
 	cfg := &session.weights.cfg
-	state, state_err := model.lfm3_state_init(cfg, budget)
+	state, state_err := model.lfm3_state_init(cfg, budget, options.cache_type_k, options.cache_type_v)
+	if state_err == .Invalid_Argument {
+		fmt.eprintfln("ternshift: block KV cache formats require head dimensions divisible by 32")
+		return false
+	}
 	if state_err != .None {
 		fmt.eprintfln("ternshift: cannot allocate the inference state: %v", state_err)
 		return false

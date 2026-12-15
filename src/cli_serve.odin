@@ -105,6 +105,7 @@ serve_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			NGRAM_OPTION,
+			"cache-type-k", "cache-type-v",
 			"host",
 			"port",
 			"ctx",
@@ -169,6 +170,7 @@ command_serve :: proc(args: []string) {
 		path, ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
 		qwen4_slab_limit = option_slab_limit(&options),
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
+		options = session_options(&options),
 	)
 	if !opened {
 		os.exit(1)

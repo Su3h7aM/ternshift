@@ -32,7 +32,7 @@ Batch_Result :: struct {
 }
 
 command_infer_batch :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "threads", "device", "profile", "draft", NGRAM_OPTION})
+	options := options_parse(args, []string{"file", "ctx", "threads", "device", "profile", "draft", NGRAM_OPTION, "cache-type-k", "cache-type-v"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 	request_path := option_string(&options, "file", "")
@@ -59,6 +59,7 @@ command_infer_batch :: proc(args: []string) {
 	session, opened := open_session(
 		path, requested_ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
 		cache_before_load = &cache_before, ngram_path = option_string(&options, NGRAM_OPTION, ""),
+		options = session_options(&options),
 	)
 	if !opened {
 		os.exit(1)

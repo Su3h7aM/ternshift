@@ -2,7 +2,7 @@
 // and matrix-matrix products (matmul.odin, quant_dot.odin), RMSNorm and
 // activation kernels (vec.odin), NEOX RoPE, the LFM3 short convolution
 // (shortconv.odin), grouped-query attention with an optional sliding window and
-// a configurable F32/F16 KV cache (attention.odin), and a reusable zero-alloc
+// independently configurable key and value formats (attention.odin), and a reusable zero-alloc
 // per-token workspace (scratch.odin).
 //
 // Kernels borrow every buffer they read or write; none allocates on the hot

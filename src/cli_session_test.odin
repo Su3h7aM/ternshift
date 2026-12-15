@@ -3,6 +3,33 @@ package main
 import "core:testing"
 import gguf "./gguf"
 import model "./model"
+import quant "./quant"
+
+@(test)
+cache_options_are_independent :: proc(t: ^testing.T) {
+	defaults := run_options(nil)
+	defer options_destroy(&defaults)
+	testing.expect_value(t, session_options(&defaults), Session_Options{})
+	names := [quant.KV_Cache_Type]string{
+		.Auto = "", .F32 = "F32", .F16 = "F16", .BF16 = "bF16", .Q8_0 = "Q8_0",
+		.Q4_0 = "Q4_0", .Q4_1 = "q4_1", .Q5_0 = "Q5_0", .Q5_1 = "q5_1", .IQ4_NL = "iQ4_nL",
+	}
+	for name, dtype in names {
+		if dtype == .Auto {
+			continue
+		}
+		options := run_options([]string{"--chat", "--cache-type-k", name})
+		defer options_destroy(&options)
+		selected := session_options(&options)
+		testing.expect_value(t, selected.cache_type_k, dtype)
+		testing.expect_value(t, selected.cache_type_v, quant.KV_Cache_Type.Auto)
+		testing.expect_value(t, cache_requires_lfm3_cpu(selected), selected.cache_type_k != .F16)
+	}
+	for invalid in ([]string{"", "auto", "q4_k", "q8", "f32x"}) {
+		_, ok := quant.parse_kv_cache_type(invalid)
+		testing.expect(t, !ok)
+	}
+}
 
 @(test)
 backend_request_mixed_lfm3 :: proc(t: ^testing.T) {

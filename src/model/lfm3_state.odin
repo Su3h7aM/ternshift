@@ -2,11 +2,13 @@ package model
 
 import "core:mem"
 import "core:slice"
+import "../cpu"
+import "../quant"
 
 // LFM3_KV_Cache is the key and value history of one attention layer.
 //
-// `k` and `v` are `slots` rows of `dim` floats, stored as plain F32 so a decode
-// step never pays a conversion. A full-attention layer keeps `max_seq` slots and
+// Each of `k` and `v` holds all F32 rows or one scratch row when its history
+// is packed. A full-attention layer keeps `max_seq` slots and
 // `ring` is false, so position `p` lives at slot `p`. An SWA layer only ever
 // reads the last `sliding_window` positions, so it keeps exactly that many slots
 // and `ring` is true, making position `p` live at slot `p % slots` and letting
@@ -17,6 +19,8 @@ LFM3_KV_Cache :: struct {
 	ring:  bool,
 	k:     []f32,
 	v:     []f32,
+	k_type, v_type: quant.KV_Cache_Type,
+	k_data, v_data: []u8,
 }
 
 // LFM3_Conv_State is the ShortConv history of one ShortConv layer.
@@ -84,6 +88,8 @@ LFM3_State :: struct {
 lfm3_state_init :: proc(
 	cfg: ^LFM3_Config,
 	max_seq: int,
+	cache_type_k: quant.KV_Cache_Type = .Auto,
+	cache_type_v: quant.KV_Cache_Type = .Auto,
 	allocator := context.allocator,
 	loc := #caller_location,
 ) -> (
@@ -99,6 +105,11 @@ lfm3_state_init :: proc(
 		ensure(max_seq <= cfg.context_length, "max_seq exceeds the model context length")
 	}
 
+	key_type := quant.KV_Cache_Type.F32 if cache_type_k == .Auto else cache_type_k
+	value_type := quant.KV_Cache_Type.F32 if cache_type_v == .Auto else cache_type_v
+	if quant.kv_row_bytes(key_type, cfg.key_length) == 0 || quant.kv_row_bytes(value_type, cfg.value_length) == 0 {
+		return {}, .Invalid_Argument
+	}
 	state.allocator = allocator
 	state.cfg = cfg^
 	state.max_seq = max_seq
@@ -128,14 +139,21 @@ lfm3_state_init :: proc(
 				ring = true
 			}
 			dim := lfm3_kv_dim(cfg, layer)
-			keys := make([]f32, slots * dim, allocator, loc) or_return
-			values := make([]f32, slots * dim, allocator, loc) or_return
-			state.kv[layer] = LFM3_KV_Cache {
+			cache := &state.kv[layer]
+			cache^ = LFM3_KV_Cache {
 				slots = slots,
 				dim   = dim,
 				ring  = ring,
-				k     = keys,
-				v     = values,
+				k_type = key_type,
+				v_type = value_type,
+			}
+			cache.k = make([]f32, dim * (slots if key_type == .F32 else 1), allocator, loc) or_return
+			cache.v = make([]f32, dim * (slots if value_type == .F32 else 1), allocator, loc) or_return
+			if key_type != .F32 {
+				cache.k_data = make([]u8, slots*quant.kv_row_bytes(key_type, dim), allocator, loc) or_return
+			}
+			if value_type != .F32 {
+				cache.v_data = make([]u8, slots*quant.kv_row_bytes(value_type, dim), allocator, loc) or_return
 			}
 		}
 	}
@@ -172,6 +190,8 @@ lfm3_state_reset :: proc(state: ^LFM3_State) {
 	for &cache in state.kv {
 		slice.zero(cache.k)
 		slice.zero(cache.v)
+		slice.zero(cache.k_data)
+		slice.zero(cache.v_data)
 	}
 	for &conv in state.conv {
 		slice.zero(conv.state)
@@ -189,6 +209,8 @@ lfm3_state_destroy :: proc(state: ^LFM3_State) {
 	for &cache in state.kv {
 		delete(cache.k, allocator)
 		delete(cache.v, allocator)
+		delete(cache.k_data, allocator)
+		delete(cache.v_data, allocator)
 	}
 	delete(state.kv, allocator)
 	for &conv in state.conv {
@@ -231,18 +253,28 @@ lfm3_kv_slot :: proc(cache: ^LFM3_KV_Cache, pos: int) -> int {
 lfm3_kv_store :: proc(cache: ^LFM3_KV_Cache, pos: int, k, v: []f32) {
 	ensure(len(k) == cache.dim && len(v) == cache.dim, "key and value width must match the cache")
 	slot := lfm3_kv_slot(cache, pos)
-	start := slot * cache.dim
-	copy(cache.k[start:start + cache.dim], k)
-	copy(cache.v[start:start + cache.dim], v)
+	lfm3_store_row(cache.k_type, cache.k_data, cache.k, slot, k)
+	lfm3_store_row(cache.v_type, cache.v_data, cache.v, slot, v)
+}
+
+@(private)
+lfm3_store_row :: proc(dtype: quant.KV_Cache_Type, data: []u8, rows: []f32, slot: int, src: []f32) {
+	if data == nil {
+		copy(rows[slot*len(src):], src)
+		return
+	}
+	stride := quant.kv_row_bytes(dtype, len(src))
+	quant.quantize_kv_row(dtype, src, data[slot*stride:][:stride])
 }
 
 // lfm3_kv_rows returns the key and value rows stored in one slot. The rows
-// borrow the cache.
+// borrow the cache until the next read or write.
 lfm3_kv_rows :: proc(cache: ^LFM3_KV_Cache, slot: int) -> (k, v: []f32) {
 	ensure(cache != nil, "cache must not be nil")
 	ensure(slot >= 0 && slot < cache.slots, "slot out of range")
-	start := slot * cache.dim
-	return cache.k[start:start + cache.dim], cache.v[start:start + cache.dim]
+	start := slot*cache.dim
+	return cpu.kv_decode_row({cache.k_type, cache.k_data, cache.k}, start, cache.dim),
+		cpu.kv_decode_row({cache.v_type, cache.v_data, cache.v}, start, cache.dim)
 }
 
 // lfm3_conv_history returns the `taps - 1` retained input columns of a ShortConv
