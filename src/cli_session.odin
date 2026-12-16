@@ -52,6 +52,13 @@ session_options :: proc(options: ^Options) -> Session_Options {
 // keeps the f16 cache.
 @(private)
 cache_types_error :: proc(arch: Model_Arch, options: Session_Options) -> string {
+	if arch == .Inkling2 {
+		for dtype in ([2]quant.KV_Cache_Type{options.cache_type_k, options.cache_type_v}) {
+			if dtype != .Auto && dtype != .F32 {
+				return "Inkling2 supports only the f32 KV cache"
+			}
+		}
+	}
 	f16 :: proc(dtype: quant.KV_Cache_Type) -> bool {
 		return dtype == .Auto || dtype == .F16
 	}
@@ -126,6 +133,7 @@ option_profile :: proc(options: ^Options, fallback := "balanced") -> model.Execu
 Model_Arch :: enum u8 {
 	Lfm3,
 	Qwen4,
+	Inkling2,
 }
 
 // model_arch_from_architecture maps `general.architecture` to the engine
@@ -133,6 +141,8 @@ Model_Arch :: enum u8 {
 // dispatcher does the same; anything else is rejected before a weight is read.
 model_arch_from_architecture :: proc(architecture: string) -> (arch: Model_Arch, ok: bool) {
 	switch {
+	case architecture == model.INKLING2_ARCHITECTURE || architecture == model.INKLING2_LOOP_ARCHITECTURE:
+		return .Inkling2, true
 	case architecture == model.LFM3_ARCHITECTURE:
 		return .Lfm3, true
 	case strings.has_prefix(architecture, model.QWEN4_ARCHITECTURE_PREFIX):
@@ -239,6 +249,7 @@ Qwen4_Vk_Engine :: struct {
 // Each variant is heap allocated so the thread pool and the executor keep one
 // address for their whole life.
 Engine :: union {
+	^model.Inkling2_State,
 	^Lfm3_Cpu_Engine,
 	^Lfm3_Vk_Engine,
 	^Qwen4_Cpu_Engine,
@@ -263,6 +274,7 @@ Session :: struct {
 	arch:              Model_Arch,
 	weights:           model.LFM3_Weights,
 	qwen4:             model.Qwen4_Weights,
+	inkling2:          model.Inkling2_Weights,
 	tokenizer:         tokenizer.Tokenizer,
 	engine:            Engine,
 	exec_profile:      model.Execution_Profile,
@@ -366,6 +378,26 @@ open_session :: proc(
 	}
 
 	switch arch {
+	case .Inkling2:
+		decision := model.inkling2_backend_select(backend_request(device))
+		if decision.backend == .None {
+			fmt.eprintfln("ternshift: Inkling2 requires --device cpu or --device auto")
+			return session, false
+		}
+		weights, failure := model.inkling2_weights_load(file)
+		if failure != "" {
+			fmt.eprintfln("ternshift: %s: %s", path, failure)
+			return session, false
+		}
+		session.inkling2 = weights
+		session.ctx = clamp_positions(max_seq, weights.cfg.context_length)
+		state, err := new(model.Inkling2_State)
+		if err != nil || !model.inkling2_state_init(state, &session.inkling2, session.ctx, resources.threads) {
+			free(state)
+			fmt.eprintfln("ternshift: cannot allocate Inkling2 CPU state")
+			return session, false
+		}
+		session.engine = state
 	case .Lfm3:
 		weights, weights_err := model.lfm3_weights_load(file)
 		if weights_err != .None {
@@ -774,6 +806,9 @@ close_session :: proc(session: ^Session) {
 	}
 	tokenizer.destroy(&session.tokenizer)
 	switch engine in session.engine {
+	case ^model.Inkling2_State:
+		model.inkling2_state_destroy(engine)
+		free(engine)
 	case ^Lfm3_Cpu_Engine:
 		tensor.thread_pool_destroy(&engine.pool)
 		cpu.scratch_destroy(&engine.scratch)
@@ -798,6 +833,8 @@ close_session :: proc(session: ^Session) {
 	}
 	session.engine = nil
 	switch session.arch {
+	case .Inkling2:
+		model.inkling2_weights_destroy(&session.inkling2)
 	case .Qwen4:
 		model.qwen4_weights_destroy(&session.qwen4)
 	case .Lfm3:
@@ -810,7 +847,7 @@ close_session :: proc(session: ^Session) {
 // session_on_gpu reports whether the session runs any stage on the Vulkan device.
 session_on_gpu :: proc(session: ^Session) -> bool {
 	switch engine in session.engine {
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
 		return false
 	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine:
 		return true
@@ -851,6 +888,8 @@ session_prefill_chunk :: proc(session: ^Session) -> int {
 // sequence.
 session_reset :: proc(session: ^Session) {
 	switch engine in session.engine {
+	case ^model.Inkling2_State:
+		model.inkling2_state_reset(engine)
 	case ^Lfm3_Cpu_Engine:
 		model.lfm3_state_reset(&engine.state)
 	case ^Lfm3_Vk_Engine:
@@ -873,6 +912,12 @@ session_forward_tokens :: proc(
 	compute_last_logits: bool,
 ) -> []f32 {
 	switch engine in session.engine {
+	case ^model.Inkling2_State:
+		logits, ok := model.inkling2_forward(&session.inkling2, engine, tokens, start_pos, compute_last_logits)
+		if !ok {
+			fail("Inkling2 token or position outside the session bounds")
+		}
+		return logits
 	case ^Lfm3_Cpu_Engine:
 		return model.lfm3_forward_batch(
 			w = &session.weights,
@@ -940,6 +985,8 @@ session_forward_tokens :: proc(
 // session_forward_token runs one token at `position` and returns its full logits.
 session_forward_token :: proc(session: ^Session, token: i32, position: int) -> []f32 {
 	switch engine in session.engine {
+	case ^model.Inkling2_State:
+		return session_forward_tokens(session, []i32{token}, position, true)
 	case ^Lfm3_Cpu_Engine:
 		return model.lfm3_forward_token(
 			&session.weights,
@@ -1018,6 +1065,10 @@ session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i3
 // its batch logits buffer.
 session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: int, out: []f32) {
 	switch engine in session.engine {
+	case ^model.Inkling2_State:
+		if _, ok := model.inkling2_forward(&session.inkling2, engine, tokens, start_pos, all = out); !ok {
+			fail("invalid Inkling2 scoring batch")
+		}
 	case ^Lfm3_Cpu_Engine:
 		_ = model.lfm3_forward_batch_logits(
 			w = &session.weights,
@@ -1102,7 +1153,7 @@ session_profile_set :: proc(session: ^Session, enabled: bool) {
 			model.qwen4_vk_hybrid_profile_reset(&engine.exec)
 		}
 		engine.exec.profile_enabled = enabled
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
 		// The CPU has no device timings to toggle.
 	}
 }
@@ -1115,7 +1166,7 @@ session_print_profile :: proc(session: ^Session) {
 		lfm3_print_profile(engine)
 	case ^Qwen4_Vk_Engine:
 		qwen4_print_profile(engine)
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
 		// Timings need the Vulkan backend.
 	}
 }
@@ -1221,6 +1272,8 @@ qwen4_print_profile :: proc(engine: ^Qwen4_Vk_Engine) {
 // buffers of a command must size themselves to.
 session_vocab_size :: proc(session: ^Session) -> int {
 	switch session.arch {
+	case .Inkling2:
+		return session.inkling2.cfg.n_vocab_unpadded
 	case .Lfm3:
 		return session.weights.cfg.vocab_size
 	case .Qwen4:
@@ -1374,6 +1427,11 @@ model_arch_follows_the_gguf_architecture :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "lfm3 must be a known architecture")
 	testing.expect_value(t, arch, Model_Arch.Lfm3)
 
+	for name in ([]string{"inkling2", "inkling2_loop"}) {
+		arch, ok = model_arch_from_architecture(name)
+		testing.expect(t, ok && arch == .Inkling2)
+	}
+
 	arch, ok = model_arch_from_architecture("qwen4")
 	testing.expect(t, ok, "qwen4 must be a known architecture")
 	testing.expect_value(t, arch, Model_Arch.Qwen4)
@@ -1385,6 +1443,18 @@ model_arch_follows_the_gguf_architecture :: proc(t: ^testing.T) {
 
 	_, ok = model_arch_from_architecture("llama")
 	testing.expect(t, !ok, "an unknown architecture must be rejected")
+}
+
+@(test)
+inkling2_cpu_session_vocabulary :: proc(t: ^testing.T) {
+	session := Session{arch = .Inkling2}
+	session.inkling2.cfg.n_vocab_padded = 201024
+	session.inkling2.cfg.n_vocab_unpadded = 200058
+	testing.expect_value(t, session_vocab_size(&session), 200058)
+	testing.expect(t, model.inkling2_backend_select(.Auto).backend == .Cpu)
+	testing.expect(t, model.inkling2_backend_select(.Cpu).backend == .Cpu)
+	testing.expect(t, model.inkling2_backend_select(.Vulkan).backend == .None)
+	testing.expect(t, cache_types_error(.Inkling2, {cache_type_k = .F16}) != "")
 }
 
 @(test)

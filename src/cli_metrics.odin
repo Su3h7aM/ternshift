@@ -8,6 +8,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import gguf "./gguf"
+import model "./model"
 import vk "./vk"
 
 METRICS_DEFAULT_WINDOW :: 1000
@@ -204,7 +205,7 @@ metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metric
 		capture.ctx = &engine.exec.ctx
 	case ^Qwen4_Vk_Engine:
 		capture.ctx = &engine.exec.ctx
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
 	}
 	if capture.ctx != nil {
 		if options.profile_shaders {

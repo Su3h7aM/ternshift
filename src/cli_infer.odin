@@ -59,6 +59,15 @@ command_inspect :: proc(args: []string) {
 	fmt.printfln("architecture: %s", architecture)
 	if arch == .Lfm3 {
 		inspect_lfm3_geometry(&lfm3)
+	} else if arch == .Inkling2 {
+		weights, failure := model.inkling2_weights_load(file)
+		if failure != "" {
+			fail(failure)
+		}
+		defer model.inkling2_weights_destroy(&weights)
+		cfg := &weights.cfg
+		fmt.printfln("layers:       %d physical, %d visits", len(weights.layers), len(weights.layers)+(cfg.passes-1)*(cfg.core_end-cfg.core_start))
+		fmt.printfln("vocabulary:   %d tokens, %d padded rows", cfg.n_vocab_unpadded, cfg.n_vocab_padded)
 	} else if table, found := gguf.find_tensor(file, model.QWEN4_PLE_TABLE_NAME); found {
 		fmt.printfln("ngram table:  %v %v (shard %d)", table.type, gguf.tensor_dims(table), table.shard)
 	}
@@ -330,19 +339,23 @@ command_run :: proc(args: []string) {
 	}
 	defer destroy_session(session)
 
+	template, template_ok := chat_template_of(session)
 	prompt_text := strings.clone(prompt)
 	if chat {
+		if !template_ok {
+			fail("--chat does not know the chat template of this model")
+		}
 		delete(prompt_text)
-		prompt_text = chat_format_prompt(prompt, system)
+		prompt_text = chat_format_template_prompt(template, prompt, system)
 	}
 	defer delete(prompt_text)
 
-	// Under --chat the assistant turn ends at <|im_end|>; EOS stops a run in both
-	// modes. The template is ChatML only, so a vocabulary without the delimiter
-	// cannot be driven this way.
-	im_end, has_im_end := session.tokenizer.special_ids[CHAT_IM_END]
+	// Under --chat the assistant turn ends at the template's turn-end token;
+	// EOS stops a run in both modes.
+	end_token := chat_end_token(template) if template_ok else CHAT_IM_END
+	im_end, has_im_end := session.tokenizer.special_ids[end_token]
 	if chat && !has_im_end {
-		fail("--chat needs the <|im_end|> token in this model's vocabulary")
+		fail(fmt.tprintf("--chat needs the %s token in this model's vocabulary", end_token))
 	}
 
 	prompt_ids, encode_err := tokenizer.encode(&session.tokenizer, prompt_text, true)

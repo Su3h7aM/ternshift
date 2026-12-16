@@ -83,7 +83,7 @@ main :: proc() {
 usage :: proc(stream: ^os.File) {
 	fmt.fprintf(
 		stream,
-		`ternshift %s - LFM3 and Qwen4 inference on the CPU or Vulkan
+		`ternshift %s - LFM3, Qwen4 and Inkling2 inference
 
 usage:
   ternshift devices
@@ -140,6 +140,7 @@ models:
   whole-model Vulkan executor. Qwen4 (35B-A3B) runs through the hybrid CPU+Vulkan
   MoE executor in run, bench, dump-logits and perplexity; pass the first shard of a split
   model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
+  Inkling2 and Inkling2 Loop run on the CPU with --device auto or --device cpu.
 
 options:
   --ngram <file.gguf> supplies the second shard of a two-shard Qwen4 model
@@ -168,6 +169,7 @@ options:
       LFM3 supports f32, f16, bf16, q8_0, q4_0, q4_1, q5_0, q5_1 and iq4_nl
       on both backends (defaults: f32 on the CPU, f16 on Vulkan); block types
       need a head size that is a multiple of 32. Qwen4 supports only f16.
+      Inkling2 supports only f32.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
   --prefetch-router-q8 is experimental and off by default. For Qwen4 Vulkan

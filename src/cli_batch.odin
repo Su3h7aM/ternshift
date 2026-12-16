@@ -77,7 +77,9 @@ command_infer_batch :: proc(args: []string) {
 	}
 	architecture, _ := gguf.get_string(session.file, "general.architecture")
 	name, _ := gguf.get_string(session.file, "general.name")
-	im_end, has_im_end := session.tokenizer.special_ids[CHAT_IM_END]
+	template, template_ok := chat_template_of(session)
+	end_token := chat_end_token(template) if template_ok else CHAT_IM_END
+	im_end, has_im_end := session.tokenizer.special_ids[end_token]
 	if !has_im_end {
 		im_end = -1
 	}

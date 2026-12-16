@@ -281,6 +281,10 @@ command_bench :: proc(args: []string) {
 	lfm_stats: model.Spec_Stats
 	spec_active := false
 	switch session.arch {
+	case .Inkling2:
+		if mtp_drafts > 0 || drafts > 0 {
+			fail("Inkling2 supports plain CPU decode only")
+		}
 	case .Qwen4:
 		if mtp_drafts > 0 || drafts > 0 {
 			engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)

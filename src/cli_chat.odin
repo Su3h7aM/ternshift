@@ -46,11 +46,13 @@ chat_template_of :: proc(session: ^Session) -> (template: chat.Template, ok: boo
 			return detected, true
 		}
 	}
-	#partial switch session.arch {
+	switch session.arch {
 	case .Qwen4:
 		return .Qwen4, true
 	case .Lfm3:
 		return .Lfm3, true
+	case .Inkling2:
+		return .Inkling2, true
 	}
 	return {}, false
 }

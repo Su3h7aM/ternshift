@@ -59,6 +59,11 @@ Backend_Decision :: struct {
 
 weight_dtype_cpu_supported :: cpu.weight_dtype_supported
 
+inkling2_backend_select :: proc(request: Backend_Request) -> Backend_Decision {
+	gap := Backend_Check{count = 1, first = {reason = .No_Kernel, layer = -1, role = "Inkling2 attention"}}
+	return backend_select_from_checks(request, gap, {})
+}
+
 @(private = "file")
 Lfm3_Matrix_Visitor :: proc(user: rawptr, layer: int, name: string, view: Tensor_View)
 
