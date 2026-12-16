@@ -9,6 +9,7 @@ import "core:testing"
 import "core:time"
 import cpu "./cpu"
 import gguf "./gguf"
+import mmproj "./mmproj"
 import model "./model"
 import quant "./quant"
 import tensor "./tensor"
@@ -28,6 +29,7 @@ Device :: enum u8 {
 // `draft_steps` (--draft-steps, 1 ..< DFLASH_BLOCK) caps the DSpark draft of
 // each round; zero drafts the whole block (DFLASH_BLOCK-1 tokens).
 Session_Options :: struct {
+	mmproj_path: string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
 	draft_steps: int,
 }
@@ -38,6 +40,7 @@ DRAFT_STEPS_OPTION :: "draft-steps"
 @(private)
 session_options :: proc(options: ^Options) -> Session_Options {
 	result: Session_Options
+	result.mmproj_path = option_string(options, "mmproj", "")
 	for name in ([]string{"cache-type-k", "cache-type-v"}) {
 		if value, given := options.named[name]; given {
 			dtype, ok := quant.parse_kv_cache_type(value)
@@ -298,6 +301,8 @@ Session :: struct {
 	draft_file:        ^gguf.File,
 	draft_weights:     model.DFlash_Weights,
 	dflash:            model.DFlash_State,
+	has_projector:     bool,
+	projector:         mmproj.Projector,
 	tokenizer:         tokenizer.Tokenizer,
 	engine:            Engine,
 	exec_profile:      model.Execution_Profile,
@@ -391,6 +396,10 @@ open_session :: proc(
 	session.arch = arch
 	if draft_path != "" && arch != .Inkling2 {
 		fmt.eprintln("ternshift: --draft-model requires an Inkling2 target")
+		return session, false
+	}
+	if options.mmproj_path != "" && arch != .Qwen4 {
+		fmt.eprintln("ternshift: --mmproj requires a Qwen4 model")
 		return session, false
 	}
 	if message := cache_types_error(arch, options); message != "" {
@@ -527,6 +536,25 @@ open_session :: proc(
 			return session, false
 		}
 		session.qwen4 = weights
+		if options.mmproj_path != "" {
+			projector, err := mmproj.open(options.mmproj_path)
+			if err != .None {
+				fmt.eprintfln("ternshift: cannot open --mmproj %s: %v", options.mmproj_path, err)
+				return session, false
+			}
+			session.projector = projector
+			session.has_projector = true
+			if .Vision not_in projector.modalities || projector.vision.projector_type != .Qwen3VL_Merger ||
+			   projector.vision.deepstack_layers != 0 || projector.qwen3vl.blocks == nil {
+				fmt.eprintln("ternshift: --mmproj needs a supported Qwen3-VL vision encoder")
+				return session, false
+			}
+			if projector.vision.projection_dim != weights.cfg.embedding_length {
+				fmt.eprintfln("ternshift: --mmproj projection dimension %d differs from model embedding width %d",
+					projector.vision.projection_dim, weights.cfg.embedding_length)
+				return session, false
+			}
+		}
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
 		session.ctx = positions
 		mtp_reserve: u64
@@ -582,6 +610,13 @@ open_session :: proc(
 		return session, false
 	}
 	session.tokenizer = loaded
+	if session.has_projector {
+		if engine, cpu_backend := session.engine.(^Qwen4_Cpu_Engine); cpu_backend {
+			session.projector.pool = &engine.pool
+		} else {
+			session.projector.pool = &session.engine.(^Qwen4_Vk_Engine).pool
+		}
+	}
 	return session, true
 }
 
@@ -896,6 +931,9 @@ close_session :: proc(session: ^Session) {
 		model.dflash_weights_destroy(&session.draft_weights)
 		gguf.close(session.draft_file)
 	}
+	if session.has_projector {
+		mmproj.close(&session.projector)
+	}
 	switch engine in session.engine {
 	case ^Inkling2_Vk_Engine:
 		model.inkling2_vk_destroy(engine)
@@ -1019,6 +1057,19 @@ session_dflash_round :: proc(session: ^Session, anchor: i32, output, stops: []i3
 		return written
 	}
 	return model.dflash_round(&session.inkling2, &session.dflash, anchor, capped, stops)
+}
+
+session_forward_multimodal :: proc(session: ^Session, input: model.Multimodal_Input, compute_logits := true) -> ([]f32, bool) {
+	#partial switch engine in session.engine {
+	case ^Qwen4_Cpu_Engine:
+		return model.qwen4_forward_multimodal(&session.qwen4, &engine.state, &engine.scratch, &engine.pool, input, compute_logits)
+	case ^Qwen4_Vk_Engine:
+		logits, err := model.qwen4_vk_hybrid_forward_multimodal(
+			&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, input, compute_logits,
+		)
+		return logits, err == .None
+	}
+	return nil, false
 }
 
 // session_forward_tokens runs `tokens` starting at `start_pos`, optionally

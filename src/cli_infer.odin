@@ -242,6 +242,7 @@ run_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			NGRAM_OPTION,
+			"image", "mmproj",
 			"cache-type-k", "cache-type-v",
 			"prompt",
 			"max-tokens",
@@ -348,6 +349,10 @@ command_run :: proc(args: []string) {
 	defer destroy_session(session)
 
 	template, template_ok := chat_template_of(session)
+	if len(options.images) > 0 && !strings.contains(prompt, "<|image_pad|>") {
+		markers := strings.repeat("<|vision_start|><|image_pad|><|vision_end|>", len(options.images), context.temp_allocator)
+		prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
+	}
 	prompt_text := strings.clone(prompt)
 	if chat {
 		if !template_ok {
@@ -366,11 +371,20 @@ command_run :: proc(args: []string) {
 		fail(fmt.tprintf("--chat needs the %s token in this model's vocabulary", end_token))
 	}
 
-	prompt_ids, encode_err := tokenizer.encode(&session.tokenizer, prompt_text, true)
+	raw_ids, encode_err := tokenizer.encode(&session.tokenizer, prompt_text, true)
 	if encode_err != .None {
 		fail("cannot tokenize the prompt")
 	}
-	defer delete(prompt_ids)
+	defer delete(raw_ids)
+	prompt_ids := raw_ids
+	vision: Image_Prompt
+	defer image_prompt_destroy(&vision)
+	if len(options.images) > 0 {
+		if failure := prepare_image_prompt(&vision, session, raw_ids, options.images[:], .File); failure != "" {
+			fail(failure)
+		}
+		prompt_ids = slice.reinterpret([]i32, vision.input.tokens)
+	}
 	if len(prompt_ids) == 0 {
 		fail("the prompt tokenizes to nothing")
 	}
@@ -441,7 +455,18 @@ command_run :: proc(args: []string) {
 		spec_engine = engine
 	}
 	started := time.tick_now()
-	logits := prefill_tokens(session, prompt_ids, 0)
+	logits: []f32
+	if len(options.images) > 0 {
+		step := metrics_step_begin(session, .Prefill)
+		prefilled: bool
+		logits, prefilled = session_forward_multimodal(session, vision.input)
+		if !prefilled {
+			fail("cannot prefill the image prompt")
+		}
+		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
+	} else {
+		logits = prefill_tokens(session, prompt_ids, 0)
+	}
 	if freeze_residency_requested(&options) {
 		freeze_residency(session)
 	}
@@ -511,7 +536,7 @@ command_run :: proc(args: []string) {
 							fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 						}
 					}
-					queue_len = greedy_mtp_round(&spec, session, spec_engine, history[:], position, queue[:limit], stop_tokens[:], &recovery_used)
+					queue_len = greedy_mtp_round(&spec, session, spec_engine, history[:], position, queue[:limit], stop_tokens[:], &recovery_used, vision.input)
 				} else if prompt_lookup.ready {
 					if generated == 1 {
 						vk_check(model.lfm3_vk_spec_begin(&draft_engine.exec, &prompt_lookup, prompt_ids, next), "start prompt lookup")
@@ -533,7 +558,7 @@ command_run :: proc(args: []string) {
 		} else if device_greedy {
 			step := metrics_step_begin(session, .Decode)
 			if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
-				pending = greedy_qwen4_step(session, engine, history[:], position, &recovery_used)
+				pending = greedy_qwen4_step(session, engine, history[:], position, &recovery_used, vision.input)
 			} else {
 				pending = session_greedy_token(session, next, position)
 			}
@@ -746,23 +771,30 @@ begin_qwen4_recovery :: proc(
 }
 
 @(private)
-replay_qwen4_step :: proc(session: ^Session, prefix: []i32, token: i32) -> i32 {
+replay_qwen4_step :: proc(session: ^Session, prefix: []i32, token: i32, vision: model.Multimodal_Input) -> i32 {
+	if len(vision.tokens) > 0 {
+		if _, ok := session_forward_multimodal(session, vision, false); !ok {
+			fail("cannot replay the image prompt")
+		}
+	}
 	chunk := session_prefill_chunk(session)
-	for start := 0; start < len(prefix); start += chunk {
+	for start := len(vision.tokens); start < len(prefix); start += chunk {
 		session_forward_tokens(session, prefix[start:min(start+chunk, len(prefix))], start, false)
 	}
 	return session_greedy_token(session, token, len(prefix))
 }
 
 @(private)
-greedy_qwen4_step :: proc(session: ^Session, engine: ^Qwen4_Vk_Engine, history: []i32, position: int, used: ^bool) -> i32 {
+greedy_qwen4_step :: proc(
+	session: ^Session, engine: ^Qwen4_Vk_Engine, history: []i32, position: int, used: ^bool, vision: model.Multimodal_Input = {},
+) -> i32 {
 	token := history[position]
 	next, err := model.qwen4_vk_hybrid_forward_token_argmax(
 		&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, token, position,
 	)
 	if err != .None {
 		if prefix, recover := begin_qwen4_recovery(session, history, position, used, err); recover {
-			return replay_qwen4_step(session, prefix, token)
+			return replay_qwen4_step(session, prefix, token, vision)
 		}
 		qwen4_vk_check(err, "decode", &engine.exec)
 	}
@@ -778,6 +810,7 @@ greedy_mtp_round :: proc(
 	position: int,
 	out, stop_tokens: []i32,
 	used: ^bool,
+	vision: model.Multimodal_Input = {},
 ) -> int {
 	step := metrics_step_begin(session, .Decode)
 	drafted := spec.stats.mtp_drafted
@@ -787,7 +820,7 @@ greedy_mtp_round :: proc(
 	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens)
 	if err != .None {
 		if prefix, recover := begin_qwen4_recovery(session, history, position, used, spec.last_hybrid_err, spec, err); recover {
-			out[0] = replay_qwen4_step(session, prefix, token)
+			out[0] = replay_qwen4_step(session, prefix, token, vision)
 			metrics_step_end(session, .Decode, step, position, 1)
 			return 1
 		}

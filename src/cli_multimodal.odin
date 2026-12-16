@@ -1,0 +1,120 @@
+package main
+
+import "base:runtime"
+import "core:fmt"
+import "core:slice"
+import mmproj "./mmproj"
+import model "./model"
+
+Image_Source :: enum {
+	File,
+	Data_URI,
+}
+
+encode_prompt_image :: proc(projector: ^mmproj.Projector, value: string, source: Image_Source) -> (mmproj.Encoded_Image, mmproj.Error) {
+	context.allocator = runtime.heap_allocator()
+	image: mmproj.Image_RGB
+	err: mmproj.Error
+	switch source {
+	case .File:
+		image, err = mmproj.decode_image_file(value)
+	case .Data_URI:
+		image, err = mmproj.decode_data_uri(value)
+	}
+	if err != .None {
+		return {}, err
+	}
+	defer mmproj.image_destroy(&image)
+	return mmproj.encode_image(projector, image)
+}
+
+Image_Prompt :: struct {
+	encoded: []mmproj.Encoded_Image,
+	input:   model.Multimodal_Input,
+}
+
+image_prompt_destroy :: proc(prompt: ^Image_Prompt) {
+	for &image in prompt.encoded {
+		mmproj.encoded_image_destroy(&image)
+	}
+	delete(prompt.encoded)
+	multimodal_input_destroy(&prompt.input)
+	prompt^ = {}
+}
+
+prepare_image_prompt :: proc(
+	prompt: ^Image_Prompt, session: ^Session, tokens: []i32, images: []string, source: Image_Source,
+) -> string {
+	pad := i32(session.qwen4.cfg.ple.image_token_id)
+	if slice.count(tokens, pad) != len(images) {
+		return "the number of <|image_pad|> tokens must match the number of images"
+	}
+	prompt.encoded = make([]mmproj.Encoded_Image, len(images))
+	total := len(tokens)
+	for value, index in images {
+		image, err := encode_prompt_image(&session.projector, value, source)
+		if err != .None {
+			return fmt.tprintf("cannot decode or encode image %d: %v", index+1, err)
+		}
+		prompt.encoded[index] = image
+		total += image.n_tokens - 1
+		if total > session.ctx {
+			return fmt.tprintf("the image prompt needs at least %d positions but the context holds %d", total, session.ctx)
+		}
+	}
+	input, failure := expand_image_prompt(tokens, pad, prompt.encoded, 0)
+	prompt.input = input
+	return failure
+}
+
+multimodal_input_destroy :: proc(input: ^model.Multimodal_Input) {
+	delete(input.tokens)
+	delete(input.positions)
+	delete(input.embed_spans)
+	input^ = {}
+}
+
+expand_image_prompt :: proc(
+	tokens: []i32, pad: i32, images: []mmproj.Encoded_Image, p0: int,
+) -> (model.Multimodal_Input, string) {
+	if slice.count(tokens, pad) != len(images) {
+		return {}, "the number of <|image_pad|> tokens must match the number of images"
+	}
+	total := len(tokens) - len(images)
+	for image in images {
+		if image.grid_h <= 0 || image.grid_w <= 0 || image.n_tokens <= 0 ||
+		   image.n_tokens / image.grid_w != image.grid_h || image.n_tokens % image.grid_w != 0 ||
+		   image.n_tokens > max(int) - total {
+			return {}, "invalid image token grid"
+		}
+		total += image.n_tokens
+	}
+	input := model.Multimodal_Input {
+		tokens = make([]u32, total),
+		positions = make([][4]int, total),
+		embed_spans = make([]model.Embedding_Span, len(images)),
+	}
+	grids := make([]model.Image_Grid, len(images))
+	defer delete(grids)
+	cursor, index := 0, 0
+	for token in tokens {
+		if token != pad {
+			input.tokens[cursor] = u32(token)
+			cursor += 1
+			continue
+		}
+		image := images[index]
+		input.embed_spans[index] = {cursor, image.n_tokens, image.embeddings}
+		grids[index] = {cursor, image.grid_h, image.grid_w}
+		slice.fill(input.tokens[cursor:][:image.n_tokens], u32(pad))
+		cursor += image.n_tokens
+		index += 1
+	}
+	next, ok := model.build_mrope_positions(input.positions, input.tokens, grids, p0)
+	if !ok {
+		multimodal_input_destroy(&input)
+		return {}, "invalid image rotary positions"
+	}
+	input.next_rope_pos = next
+	return input, ""
+}

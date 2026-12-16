@@ -8,6 +8,7 @@ import "core:mem/virtual"
 import "core:nbio"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -49,6 +50,7 @@ Serve_Job :: struct {
 	kind:        Serve_Kind,
 	request:     chat.Request,
 	prompt:      []i32,
+	images:      []string,
 	thinking:    bool,
 	params:      model.Sampler_Params,
 	max_tokens:  int,
@@ -59,6 +61,7 @@ Serve_Job :: struct {
 	response:    ^http.Response,
 	loop:        ^nbio.Event_Loop,
 	stream:      ^http.Stream,
+	stream_ready: sync.Wait_Group,
 	// The finished non-streaming response.
 	status:      http.Status,
 	body:        string,
@@ -106,6 +109,7 @@ serve_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			NGRAM_OPTION,
+			"mmproj",
 			"cache-type-k", "cache-type-v",
 			"host",
 			"port",
@@ -340,8 +344,7 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	}
 	job.allocator = virtual.arena_allocator(&job.arena)
 	job.kind = context_data.kind
-	failure := serve_prepare(state, job, string(body))
-	if failure != "" {
+	if failure := serve_prepare(state, job, string(body)); failure != "" {
 		// The message lives in the job's arena; the response copies it.
 		serve_respond_error(response, .Bad_Request, failure, "invalid_request_error")
 		serve_job_free(job)
@@ -349,11 +352,8 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	}
 	job.response = response
 	job.loop = nbio.current_thread_event_loop()
-	if job.request.stream {
-		_, _ = http.headers_set(&response.headers, "content-type", "text/event-stream")
-		_, _ = http.headers_set(&response.headers, "cache-control", "no-cache")
-		response.status = .OK
-		job.stream = http.stream_begin(response, runtime.heap_allocator())
+	if job.request.stream && len(job.images) == 0 {
+		serve_begin_stream(job)
 		if job.stream == nil {
 			serve_job_free(job)
 			return
@@ -363,6 +363,15 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 		append(&state.queue, job)
 	}
 	sync.cond_signal(&state.cond)
+}
+
+@(private)
+serve_begin_stream :: proc(job: ^Serve_Job) {
+	response := job.response
+	_, _ = http.headers_set(&response.headers, "content-type", "text/event-stream")
+	_, _ = http.headers_set(&response.headers, "cache-control", "no-cache")
+	response.status = .OK
+	job.stream = http.stream_begin(response, runtime.heap_allocator())
 }
 
 // serve_prepare parses the body into the job's arena and turns it into
@@ -380,6 +389,15 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 	prompt_ids: []i32
 	encode_err: tokenizer.Tokenize_Error
 	if job.kind == .Chat {
+		if !session.has_projector || session.arch != .Qwen4 {
+			for message in request.messages {
+				for part in message.parts {
+					if part.kind == .Image_Data_URI {
+						return "image input requires --mmproj with a vision-capable model"
+					}
+				}
+			}
+		}
 		prompt, render_failure := chat.render(
 			state.config.template,
 			request.messages,
@@ -395,6 +413,7 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 			return render_failure
 		}
 		job.thinking = prompt.thinking
+		job.images = prompt.images
 		protected := make([][2]int, len(prompt.data))
 		for span, index in prompt.data {
 			protected[index] = {span.start, span.end}
@@ -529,7 +548,9 @@ serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) ->
 		state.config.defaults.top_p,
 		state.config.defaults.repeat_penalty,
 	)
-	strings.write_string(&builder, `,"modalities":{"vision":false,"video":false,"audio":false},"endpoint_slots":false,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
+	strings.write_string(&builder, `,"modalities":{"vision":`)
+	strings.write_string(&builder, state.session.has_projector ? "true" : "false")
+	strings.write_string(&builder, `,"video":false,"audio":false},"endpoint_slots":false,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
 	chat.json_write_string(&builder, state.config.bos)
 	strings.write_string(&builder, `,"eos_token":`)
 	chat.json_write_string(&builder, state.config.eos)
@@ -569,6 +590,30 @@ Serve_Output :: struct {
 	sent_role:  bool,
 }
 
+@(private)
+serve_image_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> ([]f32, http.Status, string) {
+	session := state.session
+	vision: Image_Prompt
+	defer image_prompt_destroy(&vision)
+	if failure := prepare_image_prompt(&vision, session, job.prompt, job.images, .Data_URI); failure != "" {
+		return nil, .Bad_Request, failure
+	}
+	room := session.ctx - len(vision.input.tokens)
+	if room <= 0 {
+		return nil, .Bad_Request, "the image prompt leaves no context for generation; raise --ctx"
+	}
+	clear(&state.cached)
+	session_reset(session)
+	logits, ok := session_forward_multimodal(session, vision.input)
+	if !ok {
+		return nil, .Internal_Server_Error, "cannot prefill the image prompt"
+	}
+	job.prompt = slice.reinterpret([]i32, vision.input.tokens)
+	vision.input.tokens = nil
+	job.max_tokens = min(job.max_tokens, room)
+	return logits, .OK, ""
+}
+
 // serve_run generates one job's answer.
 @(private)
 serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
@@ -580,7 +625,31 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	}
 
 	started := time.tick_now()
-	logits, reused := serve_prefill(state, job.prompt)
+	logits: []f32
+	reused := 0
+	if len(job.images) > 0 {
+		status: http.Status
+		failure: string
+		logits, status, failure = serve_image_prefill(state, job)
+		if status != .OK {
+			serve_finish(job, status, failure)
+			return
+		}
+		if job.request.stream {
+			sync.wait_group_add(&job.stream_ready, 1)
+			nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
+				serve_begin_stream(job)
+				sync.wait_group_done(&job.stream_ready)
+			}, job.loop)
+			sync.wait_group_wait(&job.stream_ready)
+			if job.stream == nil {
+				serve_job_free(job)
+				return
+			}
+		}
+	} else {
+		logits, reused = serve_prefill(state, job.prompt)
+	}
 	prompt_seconds := time.duration_seconds(time.tick_since(started))
 
 	sampler, sampler_err := model.sampler_init(job.params, session_vocab_size(session))
@@ -650,7 +719,9 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		} else {
 			logits = session_forward_token(session, next, position)
 		}
-		append(&state.cached, next)
+		if len(job.images) == 0 {
+			append(&state.cached, next)
+		}
 		position += 1
 		free_all(context.temp_allocator)
 	}
@@ -1049,7 +1120,8 @@ serve_finish :: proc(job: ^Serve_Job, status: http.Status, body_or_message: stri
 	if status == .OK {
 		job.body = body_or_message
 	} else {
-		job.body = serve_error_json(status, body_or_message, "server_error", job.allocator)
+		kind := status == .Bad_Request ? "invalid_request_error" : "server_error"
+		job.body = serve_error_json(status, body_or_message, kind, job.allocator)
 	}
 	nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
 		serve_respond_json(job.response, job.status, job.body)
