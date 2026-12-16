@@ -591,28 +591,35 @@ Serve_Output :: struct {
 }
 
 @(private)
-serve_image_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> ([]f32, http.Status, string) {
+serve_image_prefill :: proc(
+	state: ^Serve_State, job: ^Serve_Job,
+) -> (logits: []f32, decode_seconds: f64, encode_seconds: f64, prefill_seconds: f64, status: http.Status, failure: string) {
 	session := state.session
 	vision: Image_Prompt
 	defer image_prompt_destroy(&vision)
-	if failure := prepare_image_prompt(&vision, session, job.prompt, job.images, .Data_URI); failure != "" {
-		return nil, .Bad_Request, failure
+	if err_msg := prepare_image_prompt(&vision, session, job.prompt, job.images, .Data_URI); err_msg != "" {
+		return nil, vision.decode_seconds, vision.encode_seconds, 0, .Bad_Request, err_msg
 	}
+	decode_seconds = vision.decode_seconds
+	encode_seconds = vision.encode_seconds
 	room := session.ctx - len(vision.input.tokens)
 	if room <= 0 {
-		return nil, .Bad_Request, "the image prompt leaves no context for generation; raise --ctx"
+		return nil, decode_seconds, encode_seconds, 0, .Bad_Request, "the image prompt leaves no context for generation; raise --ctx"
 	}
 	clear(&state.cached)
 	state.checkpoint.valid = false
 	session_reset(session)
-	logits, ok := session_forward_multimodal(session, vision.input)
+	prefill_started := time.tick_now()
+	ok: bool
+	logits, ok = session_forward_multimodal(session, vision.input)
+	prefill_seconds = seconds_since(prefill_started)
 	if !ok {
-		return nil, .Internal_Server_Error, "cannot prefill the image prompt"
+		return nil, decode_seconds, encode_seconds, prefill_seconds, .Internal_Server_Error, "cannot prefill the image prompt"
 	}
 	job.prompt = slice.reinterpret([]i32, vision.input.tokens)
 	vision.input.tokens = nil
 	job.max_tokens = min(job.max_tokens, room)
-	return logits, .OK, ""
+	return logits, decode_seconds, encode_seconds, prefill_seconds, .OK, ""
 }
 
 // serve_run generates one job's answer.
@@ -625,13 +632,13 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		return
 	}
 
-	started := time.tick_now()
 	logits: []f32
 	reused := 0
+	image_decode_seconds, image_encode_seconds, prompt_seconds: f64
 	if len(job.images) > 0 {
 		status: http.Status
 		failure: string
-		logits, status, failure = serve_image_prefill(state, job)
+		logits, image_decode_seconds, image_encode_seconds, prompt_seconds, status, failure = serve_image_prefill(state, job)
 		if status != .OK {
 			serve_finish(job, status, failure)
 			return
@@ -653,9 +660,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 			}
 		}
 	} else {
+		started := time.tick_now()
 		logits, reused = serve_prefill(state, job.prompt)
+		prompt_seconds = time.duration_seconds(time.tick_since(started))
 	}
-	prompt_seconds := time.duration_seconds(time.tick_since(started))
 
 	sampler, sampler_err := model.sampler_init(job.params, session_vocab_size(session))
 	if sampler_err != .None {
@@ -739,11 +747,14 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		}
 	}
 	usage := Serve_Usage {
-		prompt_tokens     = len(job.prompt),
-		cached_tokens     = reused,
-		completion_tokens = generated,
-		prompt_seconds    = prompt_seconds,
-		decode_seconds    = decode_seconds,
+		prompt_tokens        = len(job.prompt),
+		cached_tokens        = reused,
+		completion_tokens    = generated,
+		prompt_seconds       = prompt_seconds,
+		decode_seconds       = decode_seconds,
+		image_count          = len(job.images),
+		image_decode_seconds = image_decode_seconds,
+		image_encode_seconds = image_encode_seconds,
 	}
 	serve_log_usage(state, job, finish, usage)
 	serve_complete(&output, finish, usage)
@@ -754,6 +765,26 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 @(private)
 serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Finish, usage: Serve_Usage) {
 	processed := usage.prompt_tokens - usage.cached_tokens
+	if usage.image_count > 0 {
+		fmt.eprintfln(
+			"ternshift: [%s] %s %s: vision %d img (decode %.0f ms, encode %.0f ms) | prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
+			state.config.model_name,
+			job.id,
+			job.kind == .Chat ? "chat" : "completion",
+			usage.image_count,
+			usage.image_decode_seconds * 1000,
+			usage.image_encode_seconds * 1000,
+			usage.prompt_tokens,
+			usage.cached_tokens,
+			usage.prompt_seconds * 1000,
+			f64(processed) / max(usage.prompt_seconds, 1e-9),
+			usage.completion_tokens,
+			usage.decode_seconds * 1000,
+			f64(usage.completion_tokens) / max(usage.decode_seconds, 1e-9),
+			finish == .Cancelled ? "client left" : serve_finish_reason(finish),
+		)
+		return
+	}
 	fmt.eprintfln(
 		"ternshift: [%s] %s %s: prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
 		state.config.model_name,
@@ -1003,11 +1034,14 @@ serve_send_event :: proc(output: ^Serve_Output, data: string) {
 
 @(private)
 Serve_Usage :: struct {
-	prompt_tokens:     int,
-	cached_tokens:     int,
-	completion_tokens: int,
-	prompt_seconds:    f64,
-	decode_seconds:    f64,
+	prompt_tokens:        int,
+	cached_tokens:        int,
+	completion_tokens:    int,
+	prompt_seconds:       f64,
+	decode_seconds:       f64,
+	image_count:          int,
+	image_decode_seconds: f64,
+	image_encode_seconds: f64,
 }
 
 @(private)
@@ -1016,6 +1050,14 @@ serve_write_usage :: proc(builder: ^strings.Builder, usage: Serve_Usage) {
 		`"usage":{{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d,"prompt_tokens_details":{{"cached_tokens":%d}}}}`,
 		usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens + usage.completion_tokens, usage.cached_tokens)
 	processed := usage.prompt_tokens - usage.cached_tokens
+	if usage.image_count > 0 {
+		fmt.sbprintf(builder,
+			`,"timings":{{"cache_n":%d,"prompt_n":%d,"prompt_ms":%.3f,"prompt_per_second":%.3f,"predicted_n":%d,"predicted_ms":%.3f,"predicted_per_second":%.3f,"image_n":%d,"image_decode_ms":%.3f,"image_encode_ms":%.3f}}`,
+			usage.cached_tokens, processed, usage.prompt_seconds * 1000, f64(processed) / max(usage.prompt_seconds, 1e-9),
+			usage.completion_tokens, usage.decode_seconds * 1000, f64(usage.completion_tokens) / max(usage.decode_seconds, 1e-9),
+			usage.image_count, usage.image_decode_seconds * 1000, usage.image_encode_seconds * 1000)
+		return
+	}
 	fmt.sbprintf(builder,
 		`,"timings":{{"cache_n":%d,"prompt_n":%d,"prompt_ms":%.3f,"prompt_per_second":%.3f,"predicted_n":%d,"predicted_ms":%.3f,"predicted_per_second":%.3f}}`,
 		usage.cached_tokens, processed, usage.prompt_seconds * 1000, f64(processed) / max(usage.prompt_seconds, 1e-9),

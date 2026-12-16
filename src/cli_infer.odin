@@ -609,6 +609,29 @@ command_run :: proc(args: []string) {
 		fmt.eprintfln("Prompt lookup gate: %s", model.lfm3_vk_spec_gate_summary(&prompt_lookup, context.temp_allocator))
 	}
 	metrics_finish(session, "run", len(prompt_ids), cache_before, cache_at_capture)
+	if session.has_projector {
+		model_load_ms := max(session.load_seconds - session.mmproj_load_seconds, 0) * 1000.0
+		fmt.eprintfln(
+			"load: model %.1f ms | mmproj %.1f ms | total %.1f ms",
+			model_load_ms,
+			session.mmproj_load_seconds * 1000.0,
+			session.load_seconds * 1000.0,
+		)
+	} else {
+		fmt.eprintfln("load: %.1f ms", session.load_seconds * 1000.0)
+	}
+	if len(vision.encoded) > 0 {
+		noun := len(vision.encoded) == 1 ? "image" : "images"
+		fmt.eprintfln(
+			"vision: %d %s (%d tok) | decode %.1f ms | encode %.1f ms | total %.1f ms",
+			len(vision.encoded),
+			noun,
+			vision.image_tokens,
+			vision.decode_seconds * 1000.0,
+			vision.encode_seconds * 1000.0,
+			(vision.decode_seconds + vision.encode_seconds) * 1000.0,
+		)
+	}
 	report_stats(
 		fmt.tprintf("run [%s]", session_device_name(session)),
 		len(prompt_ids),

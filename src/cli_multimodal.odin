@@ -3,6 +3,7 @@ package main
 import "base:runtime"
 import "core:fmt"
 import "core:slice"
+import "core:time"
 import mmproj "./mmproj"
 import model "./model"
 
@@ -11,26 +12,35 @@ Image_Source :: enum {
 	Data_URI,
 }
 
-encode_prompt_image :: proc(projector: ^mmproj.Projector, value: string, source: Image_Source) -> (mmproj.Encoded_Image, mmproj.Error) {
+encode_prompt_image :: proc(
+	projector: ^mmproj.Projector, value: string, source: Image_Source,
+) -> (encoded: mmproj.Encoded_Image, decode_seconds: f64, encode_seconds: f64, err: mmproj.Error) {
 	context.allocator = runtime.heap_allocator()
 	image: mmproj.Image_RGB
-	err: mmproj.Error
+	decode_started := time.tick_now()
 	switch source {
 	case .File:
 		image, err = mmproj.decode_image_file(value)
 	case .Data_URI:
 		image, err = mmproj.decode_data_uri(value)
 	}
+	decode_seconds = seconds_since(decode_started)
 	if err != .None {
-		return {}, err
+		return {}, decode_seconds, 0, err
 	}
 	defer mmproj.image_destroy(&image)
-	return mmproj.encode_image(projector, image)
+	encode_started := time.tick_now()
+	encoded, err = mmproj.encode_image(projector, image)
+	encode_seconds = seconds_since(encode_started)
+	return encoded, decode_seconds, encode_seconds, err
 }
 
 Image_Prompt :: struct {
-	encoded: []mmproj.Encoded_Image,
-	input:   model.Multimodal_Input,
+	encoded:        []mmproj.Encoded_Image,
+	input:          model.Multimodal_Input,
+	image_tokens:   int,
+	decode_seconds: f64,
+	encode_seconds: f64,
 }
 
 image_prompt_destroy :: proc(prompt: ^Image_Prompt) {
@@ -52,11 +62,14 @@ prepare_image_prompt :: proc(
 	prompt.encoded = make([]mmproj.Encoded_Image, len(images))
 	total := len(tokens)
 	for value, index in images {
-		image, err := encode_prompt_image(&session.projector, value, source)
+		image, dec_s, enc_s, err := encode_prompt_image(&session.projector, value, source)
+		prompt.decode_seconds += dec_s
+		prompt.encode_seconds += enc_s
 		if err != .None {
 			return fmt.tprintf("cannot decode or encode image %d: %v", index+1, err)
 		}
 		prompt.encoded[index] = image
+		prompt.image_tokens += image.n_tokens
 		total += image.n_tokens - 1
 		if total > session.ctx {
 			return fmt.tprintf("the image prompt needs at least %d positions but the context holds %d", total, session.ctx)

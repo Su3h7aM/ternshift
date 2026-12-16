@@ -107,3 +107,33 @@ serve_rejects_images_without_projector :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.status, 400)
 	testing.expect(t, strings.contains(string(result.body[:]), "image input requires --mmproj with a vision-capable model"))
 }
+
+@(test)
+serve_timings_report_vision_breakdown :: proc(t: ^testing.T) {
+	text_builder := strings.builder_make()
+	defer strings.builder_destroy(&text_builder)
+	serve_write_usage(&text_builder, {
+		prompt_tokens     = 10,
+		completion_tokens = 5,
+		prompt_seconds    = 0.1,
+		decode_seconds    = 0.2,
+	})
+	text_json := strings.to_string(text_builder)
+	testing.expect(t, !strings.contains(text_json, "image_encode_ms"))
+
+	vision_builder := strings.builder_make()
+	defer strings.builder_destroy(&vision_builder)
+	serve_write_usage(&vision_builder, {
+		prompt_tokens        = 74,
+		completion_tokens    = 5,
+		prompt_seconds       = 0.1,
+		decode_seconds       = 0.2,
+		image_count          = 1,
+		image_decode_seconds = 0.012,
+		image_encode_seconds = 0.345,
+	})
+	vision_json := strings.to_string(vision_builder)
+	testing.expect(t, strings.contains(vision_json, `"image_n":1`))
+	testing.expect(t, strings.contains(vision_json, `"image_decode_ms":12.000`))
+	testing.expect(t, strings.contains(vision_json, `"image_encode_ms":345.000`))
+}

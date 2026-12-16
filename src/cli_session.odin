@@ -307,9 +307,11 @@ Session :: struct {
 	engine:            Engine,
 	exec_profile:      model.Execution_Profile,
 	cpu_threads:       int,
-	ctx:               int,
-	draft_steps:       int,
-	metrics:           ^Run_Metrics,
+	ctx:                 int,
+	draft_steps:         int,
+	load_seconds:        f64,
+	mmproj_load_seconds: f64,
+	metrics:             ^Run_Metrics,
 }
 
 // open_session loads `path` and sizes the decode budget to `max_seq` positions
@@ -351,6 +353,7 @@ open_session :: proc(
 	session: ^Session,
 	ok: bool,
 ) {
+	load_started := time.tick_now()
 	created, allocation_err := new(Session)
 	if allocation_err != nil {
 		fmt.eprintfln("ternshift: cannot allocate the session: %v", allocation_err)
@@ -537,11 +540,13 @@ open_session :: proc(
 		}
 		session.qwen4 = weights
 		if options.mmproj_path != "" {
+			mmproj_started := time.tick_now()
 			projector, err := mmproj.open(options.mmproj_path)
 			if err != .None {
 				fmt.eprintfln("ternshift: cannot open --mmproj %s: %v", options.mmproj_path, err)
 				return session, false
 			}
+			session.mmproj_load_seconds = seconds_since(mmproj_started)
 			session.projector = projector
 			session.has_projector = true
 			if .Vision not_in projector.modalities || projector.vision.projector_type != .Qwen3VL_Merger ||
@@ -617,6 +622,7 @@ open_session :: proc(
 			session.projector.pool = &session.engine.(^Qwen4_Vk_Engine).pool
 		}
 	}
+	session.load_seconds = seconds_since(load_started)
 	return session, true
 }
 
