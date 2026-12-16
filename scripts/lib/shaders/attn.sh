@@ -38,24 +38,26 @@ ext() {
 mapfile -t ext_none < <(ext None None Head)
 mapfile -t ext_rel < <(ext Table Logit Element)
 split4=(--feature=SplitGqa.Stage=Partition --feature=SplitGqa.Heads=Four)
-link_attn_variants attn_gqa_prefill prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}" "${ext_none[@]}"
-link_attn_variants attn_gqa_prefill_values prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}" "${ext_none[@]}"
-link_attn_variants attn_gqa_prefill_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_values prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_decode decode "$gqa_sbc" "${kv_f16[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_split split_decode "$gqa_sbc" "${split4[@]}" "${kv_f16[@]}" "${ext_none[@]}"
 # Other KV cache formats (--cache-type-k/-v): one variant per kernel reads every
 # format through attn_core's runtime format dispatch. Linking with another
 # KvSpec specializes a kernel to one K/V format pair with no dispatch.
-link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_runtime[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Causal "${kv_runtime[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_decode_typed decode "$gqa_sbc" "${kv_runtime[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_split_typed split_decode "$gqa_sbc" "${split4[@]}" "${kv_runtime[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_split_q8_0 split_decode "$gqa_sbc" "${split4[@]}" "${kv_q8_0[@]}" "${ext_none[@]}"
 link_attn attn_gqa_merge split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge --feature=SplitGqa.Heads=Four "${ext_none[@]}"
 # Inkling2: relative-bias table, sink and per-element gate on the shared kernels.
 # Split decode needs 128-wide heads and 3 query heads per KV head.
-link_attn_variants attn_gqa_prefill_rel prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}" "${ext_rel[@]}"
-link_attn_variants attn_gqa_prefill_rel_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "${kv_f16[@]}" "${ext_rel[@]}"
-link_attn_variants attn_gqa_prefill_rel_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_runtime[@]}" "${ext_rel[@]}"
+link_attn_variants attn_gqa_prefill_rel prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_rel[@]}"
+link_attn_variants attn_gqa_prefill_rel_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_rel[@]}"
+# DFlash block diffusion: bidirectional attention of the block over the causal context.
+link_attn_variants attn_gqa_prefill_block prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Block "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_rel_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Causal "${kv_runtime[@]}" "${ext_rel[@]}"
 split3=(--feature=SplitGqa.Stage=Partition --feature=SplitGqa.Heads=Three)
 link_attn_variants attn_gqa_split_rel_gqa3 split_decode "$gqa_sbc" "${split3[@]}" "${kv_f16[@]}" "${ext_rel[@]}"
 link_attn_variants attn_gqa_split_rel_gqa3_typed split_decode "$gqa_sbc" "${split3[@]}" "${kv_runtime[@]}" "${ext_rel[@]}"

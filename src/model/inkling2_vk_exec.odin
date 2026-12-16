@@ -283,6 +283,9 @@ inkling2_vk_reset :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	}
 	ink_vk_barrier(engine)
 	ink_vk_submit(engine) or_return
+	if engine.dflash_ready {
+		dflash_vk_reset(&engine.dflash) or_return
+	}
 	engine.host.position = 0
 	engine.host.oldest_snapshot = 0
 	return .None
@@ -373,7 +376,7 @@ ink_vk_chunk :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, gr
 	ink_vk_dispatch(engine, "norm_rms.spv",
 		{engine.embedding, engine.zero, ink_vk_weight(engine, weights.embedding_norm), engine.cur},
 		{u32(cfg.width), 0, 0, transmute(u32)cfg.epsilon}, len(tokens)) or_return
-	capture := engine.host.tap != nil || engine.host.draft != nil
+	capture := engine.host.tap != nil || engine.host.draft != nil || engine.dflash_ready
 	for visit := 0; visit < engine.visits; {
 		if engine.tokens == 1 {
 			completed := ink_vk_decode_layers(engine, visit, capture, score, greedy) or_return
@@ -390,7 +393,12 @@ ink_vk_chunk :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, gr
 		ink_vk_submit(engine) or_return
 	}
 	if capture {
-		ink_vk_read_taps(engine)
+		if engine.dflash_ready {
+			dflash_vk_inject(&engine.dflash, engine.captures, engine.host.position, len(tokens)) or_return
+		}
+		if engine.host.tap != nil || (engine.host.draft != nil && !engine.dflash_ready) {
+			ink_vk_read_taps(engine)
+		}
 	}
 	host := &engine.host
 	copy(host.tokens[host.position:], tokens)

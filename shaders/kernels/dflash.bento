@@ -1,0 +1,121 @@
+import std;
+import subgroups;
+import reduce;
+import norm_core;
+
+// DFlash block-diffusion draft helpers. The layers themselves run on the
+// shared gemm, norm_rms, qk_norm_rope, attn_gqa (Mask Block) and swiglu
+// kernels; these entries cover what is left:
+//   tap_mix:     a learned mix of the trunk's tapped hidden rows, then RMSNorm
+//   markov_gate: the GRU-like state update of the Markov head
+//   logit_mix:   draft logits = softcap(lm_head + Markov logits + bias)
+
+[[layout(.Std430)]]
+struct MixParams {
+	width:  u32,
+	tokens: u32,
+	taps:   u32,
+	row:    u32,
+	eps:    f32,
+}
+
+struct MixBindings {
+	[[immediate(0)]] pc:   MixParams,
+	[[storage(0)]]   taps: [array; _]f32x4,
+	[[storage(1)]]   mix:  [array; _]f32,
+	[[storage(2)]]   norm: [array; _]f32x4,
+	[[storage(3)]]   out:  [array; _]f32x4,
+}
+
+// tap_mix: for token t (workgroup x), with taps laid out [taps][tokens][width]:
+//   out[t] = RMSNorm(sum_i mix[row][i] * taps[i][t]) * norm[row]
+// `mix` holds `taps` weights per row and `norm` `width` weights per row.
+// The width is a multiple of 4.
+[[stage(.Compute), workgroup_size(256)]]
+fn tap_mix(cs: MixBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let lane = wg.thread.id.x;
+	let token = wg.id.x;
+	let n4 = cs.pc.width >> 2;
+	let out_base = token * n4;
+	let squares: f32 = 0.0;
+	for let i: u32 = lane; i < n4; i += 256 {
+		let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		for let tap: u32 = 0; tap < cs.pc.taps; tap += 1 {
+			let scale = cs.mix[cs.pc.row * cs.pc.taps + tap];
+			value += cs.taps[(tap * cs.pc.tokens + token) * n4 + i] * scale;
+		}
+		cs.out[out_base + i] = value;
+		squares += std::dot(value, value);
+	}
+	let scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.eps);
+	let norm_base = cs.pc.row * n4;
+	for let i: u32 = lane; i < n4; i += 256 {
+		cs.out[out_base + i] = cs.out[out_base + i] * scale * cs.norm[norm_base + i];
+	}
+}
+
+[[layout(.Std430)]]
+struct GateParams {
+	rank: u32,
+}
+
+struct GateBindings {
+	[[immediate(0)]] pc:     GateParams,
+	[[storage(0)]]   chunks: [array; _]f32,
+	[[storage(1)]]   bias:   [array; _]f32,
+	[[storage(2)]]   state:  [array; _]f32,
+	[[storage(3)]]   markov: [array; _]f32,
+}
+
+// markov_gate: with c = chunks + bias split into three `rank` rows,
+//   g = sigmoid(c0), candidate = tanh(c1)
+//   state[i] = candidate + g * (state[i] - candidate)   (state[0 ..< rank])
+//   markov[i] = tanh(c2)
+[[stage(.Compute), workgroup_size(64)]]
+fn markov_gate(cs: GateBindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let rank = cs.pc.rank;
+	thread if index >= rank {
+		return;
+	}
+	let gate = norm_core::sigmoid(cs.chunks[index] + cs.bias[index]);
+	let candidate = norm_core::tanh(cs.chunks[rank + index] + cs.bias[rank + index]);
+	cs.state[index] = candidate + gate * (cs.state[index] - candidate);
+	cs.markov[index] = norm_core::tanh(cs.chunks[2 * rank + index] + cs.bias[2 * rank + index]);
+}
+
+[[layout(.Std430)]]
+struct LogitParams {
+	count:    u32,
+	row:      u32,
+	has_bias: u32,
+	cap:      f32,
+}
+
+struct LogitBindings {
+	[[immediate(0)]] pc:     LogitParams,
+	[[storage(0)]]   base:   [array; _]f32,
+	[[storage(1)]]   bias:   [array; _]f32,
+	[[storage(2)]]   values: [array; _]f32,
+}
+
+// logit_mix: values[i] = softcap(base[row][i] + (values[i] + bias[i]), cap)
+// for i < count, in place; no bias without has_bias, no cap when cap <= 0.
+[[stage(.Compute), workgroup_size(64)]]
+fn logit_mix(cs: LogitBindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	thread if index >= cs.pc.count {
+		return;
+	}
+	let extra = cs.values[index];
+	if cs.pc.has_bias != 0 {
+		extra += cs.bias[index];
+	}
+	let value = cs.base[cs.pc.row * cs.pc.count + index] + extra;
+	let cap = cs.pc.cap;
+	if cap > 0.0 {
+		value = cap * norm_core::tanh(value / cap);
+	}
+	cs.values[index] = value;
+}

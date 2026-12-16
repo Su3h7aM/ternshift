@@ -402,11 +402,24 @@ open_session :: proc(
 			fmt.eprintln("ternshift: unsupported Inkling2 geometry or KV types (CPU requires f32, block caches need head sizes divisible by 32)")
 			return session, false
 		}
+		draft_weights: ^model.DFlash_Weights
+		if draft_path != "" {
+			session.draft_file, failure = open_cli_model(draft_path, "")
+			if failure == "" {
+				target_tokens, _ := gguf.get_string_array(file, "tokenizer.ggml.tokens")
+				session.draft_weights, failure = model.dflash_weights_load(session.draft_file, &session.inkling2, target_tokens)
+			}
+			if failure != "" {
+				fmt.eprintfln("ternshift: --draft-model: %s", failure)
+				return session, false
+			}
+			draft_weights = &session.draft_weights
+		}
 		state: ^model.Inkling2_State
 		if decision.backend == .Vulkan {
 			engine := new(Inkling2_Vk_Engine)
 			err := model.inkling2_vk_init(engine, &session.inkling2, session.ctx, qwen4_vk_vram_budget_for(resources),
-				resources.gpu.low_priority, resources.threads, fail_gpu_watchdog, options.cache_type_k, options.cache_type_v)
+				resources.gpu.low_priority, resources.threads, fail_gpu_watchdog, options.cache_type_k, options.cache_type_v, draft_weights)
 			if err == .None {
 				session.engine = engine
 				state = &engine.host
@@ -427,29 +440,27 @@ open_session :: proc(
 			}
 			session.engine = state
 		}
-		if draft_path != "" {
-			session.draft_file, failure = open_cli_model(draft_path, "")
-			if failure == "" {
-				target_tokens, _ := gguf.get_string_array(file, "tokenizer.ggml.tokens")
-				session.draft_weights, failure = model.dflash_weights_load(session.draft_file, &session.inkling2, target_tokens)
-			}
-			if failure != "" {
-				fmt.eprintfln("ternshift: --draft-model: %s", failure)
-				return session, false
-			}
-			if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
-				taps := session.draft_weights.target_layers
-				if len(taps) > len(engine.tap_visits) {
-					fmt.eprintln("ternshift: Inkling2 Vulkan supports up to four DFlash taps")
+		if draft_weights != nil {
+			vk_engine, on_gpu := session.engine.(^Inkling2_Vk_Engine)
+			if on_gpu && vk_engine.dflash_ready {
+				session.dflash.weights = draft_weights
+				session.dflash.target = state
+				state.draft = &session.dflash
+			} else {
+				if on_gpu {
+					taps := session.draft_weights.target_layers
+					if len(taps) > len(vk_engine.tap_visits) {
+						fmt.eprintln("ternshift: Inkling2 Vulkan supports up to four DFlash taps")
+						return session, false
+					}
+					for &visit, index in vk_engine.tap_visits {
+						visit = index < len(taps) ? int(taps[index]) : -1
+					}
+				}
+				if !model.dflash_state_init(&session.dflash, &session.draft_weights, state) {
+					fmt.eprintln("ternshift: cannot allocate DFlash state, check --ctx")
 					return session, false
 				}
-				for &visit, index in engine.tap_visits {
-					visit = index < len(taps) ? int(taps[index]) : -1
-				}
-			}
-			if !model.dflash_state_init(&session.dflash, &session.draft_weights, state) {
-				fmt.eprintln("ternshift: cannot allocate DFlash state, check --ctx")
-				return session, false
 			}
 		}
 	case .Lfm3:

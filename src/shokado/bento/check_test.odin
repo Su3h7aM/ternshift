@@ -338,7 +338,7 @@ const GRID_LEN: u32 = 1;
 @(test)
 test_kernel_corpus_checks :: proc(t: ^testing.T) {
 	kernels := [?]string {
-		"argmax", "attn_gqa", "attn_qsa", "gather", "gdn", "gdn_verify", "gemm", "gemv", "gemv_split", "hc", "hc_rows",
+		"argmax", "attn_gqa", "attn_qsa", "dflash", "gather", "gdn", "gdn_verify", "gemm", "gemv", "gemv_split", "hc", "hc_rows",
 		"moe_bucket", "moe_combine", "moe_plan", "moe_route", "norm", "norm_scalar", "ple", "qk_norm_rope",
 	}
 	for name in kernels {

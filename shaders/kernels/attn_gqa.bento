@@ -430,9 +430,20 @@ enum HeadWidth {
 	Dim128,
 }
 
+// Causal: query row r (position start_pos + r) sees keys up to its own
+// position, and the sliding window ends at that position. Block: every row
+// sees every key up to the last row (start_pos + n_tokens - 1), and the
+// window ends at start_pos for all rows; a bidirectional block appended to a
+// causal context (DFlash block diffusion). Block takes no relative bias.
+enum KeyMask {
+	Causal,
+	Block,
+}
+
 feature PrefillSpec {
 	Values: ValueLoad,
 	Width: HeadWidth,
+	Mask: KeyMask,
 }
 
 // Gated grouped-query prefill tiled by query rows and keys
@@ -557,6 +568,10 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let last = cs.pc.start_pos + std::min(base + rows, cs.pc.n_tokens) - 1;
 		let window = cs.pc.swa_window;
 		let first = cs.pc.start_pos + base + 1;
+		const if PrefillSpec.Mask == .Block {
+			last = cs.pc.start_pos + cs.pc.n_tokens - 1;
+			first = cs.pc.start_pos + 1;
+		}
 		let begin = window > 0 && first > window ? first - window : 0;
 		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, 128);
 		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, 128);
@@ -607,6 +622,9 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			const for let offset: u32 = 0; offset < 4; offset += 1 {
 				let pos = cs.pc.start_pos + row + offset;
 				let visible = pos <= last && start + lane <= pos && (window == 0 || pos - (start + lane) < window);
+				const if PrefillSpec.Mask == .Block {
+					visible = row + offset < cs.pc.n_tokens && start + lane <= last && (window == 0 || start + lane + window > cs.pc.start_pos);
+				}
 				const if attn_core::AttnExt.Bias == .Table {
 					let score = attn_core::NEG_INF;
 					thread if visible {
@@ -689,6 +707,9 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	let chunks = head_dim >> 2;
 	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
 	let last_key = cs.pc.start_pos + std::min(n_tokens, row_base + BQ) - 1;
+	const if PrefillSpec.Mask == .Block {
+		last_key = cs.pc.start_pos + n_tokens - 1;
+	}
 	// Prefetched values are held as KvChunks, which every format but F32 and `Runtime` has.
 	let prefetch_values = PrefillSpec.Values == .BeforeScore && attn_core::KvSpec.Value != .F32 && attn_core::KvSpec.Value != .Runtime && chunks == MAX_DIM_VEC;
 	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
@@ -731,6 +752,9 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	}
 
 	let pos_first = cs.pc.start_pos + row_base;
+	const if PrefillSpec.Mask == .Block {
+		pos_first = cs.pc.start_pos;
+	}
 	let first_key: u32 = 0;
 	if cs.pc.swa_window > 0 && pos_first + 1 > cs.pc.swa_window {
 		first_key = pos_first + 1 - cs.pc.swa_window;
@@ -784,6 +808,11 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let pos1 = cs.pc.start_pos + row1;
 		let vis0 = row0 < n_tokens && key_abs <= pos0 && (cs.pc.swa_window == 0 || pos0 - key_abs < cs.pc.swa_window);
 		let vis1 = row1 < n_tokens && key_abs <= pos1 && (cs.pc.swa_window == 0 || pos1 - key_abs < cs.pc.swa_window);
+		const if PrefillSpec.Mask == .Block {
+			let open = key_abs <= last_key && (cs.pc.swa_window == 0 || key_abs + cs.pc.swa_window > cs.pc.start_pos);
+			vis0 = row0 < n_tokens && open;
+			vis1 = row1 < n_tokens && open;
+		}
 		let score0: f32;
 		let score1: f32;
 		const if attn_core::AttnExt.Bias == .Table {

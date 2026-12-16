@@ -14,14 +14,18 @@ inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, outpu
 	tokens: [DFLASH_BLOCK]i32
 	tokens[0] = anchor
 	if count > 1 {
-		dflash_block(state, anchor, start)
-		width := state.weights.width
-		mem.zero_slice(state.joint[:state.weights.rank])
-		copy(state.joint[len(state.joint)-width:], dflash_context(state, start-1))
-		for slot in 1..<count {
-			tokens[slot] = dflash_markov(state, tokens[slot-1], state.block[slot*width:][:width])
-			if tokens[slot] < 0 {
-				return 0, .Invalid_Buffer_Size
+		if engine.dflash_ready {
+			dflash_vk_draft(&engine.dflash, anchor, start, tokens[1:count]) or_return
+		} else {
+			dflash_block(state, anchor, start)
+			width := state.weights.width
+			mem.zero_slice(state.joint[:state.weights.rank])
+			copy(state.joint[len(state.joint)-width:], dflash_context(state, start-1))
+			for slot in 1..<count {
+				tokens[slot] = dflash_markov(state, tokens[slot-1], state.block[slot*width:][:width])
+				if tokens[slot] < 0 {
+					return 0, .Invalid_Buffer_Size
+				}
 			}
 		}
 	}

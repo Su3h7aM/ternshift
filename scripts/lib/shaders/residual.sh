@@ -16,3 +16,11 @@ link_spv conv_causal.spv "$SBC_DIR/conv_causal.sbc"
 compile_kernel activation
 link_spv situ.spv --entry=situ "$SBC_DIR/activation.sbc" "$SBC_DIR/norm_core.sbc"
 link_spv softcap.spv --entry=softcap "$SBC_DIR/activation.sbc" "$SBC_DIR/norm_core.sbc"
+
+# DFlash draft head: tap mix, Markov gate and draft logits.
+compile_kernel dflash
+link_spv_variants dflash_tap_mix --entry=tap_mix "$SBC_DIR/dflash.sbc" "${NORM_LIBS[@]}"
+for entry in markov_gate logit_mix; do
+  link_spv "dflash_${entry}.spv" --entry="$entry" --feature=subgroups::SubgroupSpec.Mode=Portable \
+    "$SBC_DIR/dflash.sbc" "${NORM_LIBS[@]}"
+done

@@ -861,7 +861,7 @@ test_shader_corpus_parses :: proc(t: ^testing.T) {
 		delete(files)
 	}
 	testing.expectf(t, collect_bento_files(root, &files), "cannot read directory %s", root)
-	testing.expect_value(t, len(files), 39)
+	testing.expect_value(t, len(files), 40)
 	for file in files { parse_file(t, file) }
 }
 

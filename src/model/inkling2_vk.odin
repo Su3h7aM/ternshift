@@ -55,10 +55,16 @@ Inkling2_Vk_Engine :: struct {
 	resident_hits, total_routes: u64,
 	logits, readback, partials, captures, single: ^vk.Buffer,
 	tap_visits: [4]int,
+	dflash: DFlash_Vk_Engine,
+	dflash_ready: bool,
 	tokens, block_rows, visits: int,
 }
 
 inkling2_vk_destroy :: proc(engine: ^Inkling2_Vk_Engine) {
+	if engine.dflash_ready {
+		dflash_vk_destroy(&engine.dflash)
+		engine.dflash_ready = false
+	}
 	vk.cmd_abandon_reuse(&engine.command)
 	vk.destroy_command_resources(&engine.ctx, &engine.resources)
 	vk.transfer_ring_destroy(&engine.ctx, &engine.ring)
@@ -392,7 +398,8 @@ ink_vk_residency :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 
 inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights, capacity: int,
 	budget: u64 = 0, low_priority := false, threads := 1, on_submit_timeout: proc(timeout_ns: u64) -> ! = nil,
-	cache_type_k: quant.KV_Cache_Type = .Auto, cache_type_v: quant.KV_Cache_Type = .Auto) -> (err: vk.Vk_Error) {
+	cache_type_k: quant.KV_Cache_Type = .Auto, cache_type_v: quant.KV_Cache_Type = .Auto,
+	draft: ^DFlash_Weights = nil) -> (err: vk.Vk_Error) {
 	if capacity < 1 || capacity > weights.cfg.context_length ||
 	   inkling2_backend_select(.Vulkan, weights, nil, cache_type_k, cache_type_v).backend != .Vulkan {
 		return .Device_Unsupported
@@ -449,6 +456,18 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 	}
 	ink_vk_weights(engine) or_return
 	ink_vk_state(engine, capacity) or_return
+	if draft != nil {
+		if len(draft.target_layers) > len(engine.tap_visits) {
+			return .Device_Unsupported
+		}
+		for &visit, index in engine.tap_visits {
+			visit = index < len(draft.target_layers) ? int(draft.target_layers[index]) : -1
+		}
+		dflash_vram := dflash_vk_init(&engine.dflash, &engine.ctx, draft, ink_vk_weight(engine, weights.output), capacity) or_return
+		engine.dflash_ready = true
+		engine.allocated += dflash_vram
+		engine.state_bytes += dflash_vram
+	}
 	ink_vk_residency(engine) or_return
 	return inkling2_vk_reset(engine)
 }
