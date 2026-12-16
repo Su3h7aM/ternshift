@@ -1,0 +1,251 @@
+import std;
+import route_plan;
+
+// Prefill MoE plan for gemm_grouped: one 256-thread workgroup per layer sorts
+// the `tokens * top_k` routes by expert (counting sort, stable in route
+// order) and writes everything the grouped expert GEMMs, the activation and
+// moe_combine_batch need, with no host round trip for resident experts.
+//
+// Thread e owns expert e (experts <= 256). Resident experts are bucketed
+// chunk by chunk (route_plan::locate), so each slab chunk's tiles form one
+// range; experts without a slab are misses (class CPU), and ids out of range
+// or slabs past the chunks make the plan invalid.
+//
+// Outputs (u32 words), for a GPU route r of token t = r / top_k at sorted
+// position p (rows of one bucket are consecutive, buckets ordered by chunk
+// then expert):
+//   row_ids[p] = t, row_ids[routes + i] = i (identity run for the down GEMM)
+//   sorted_ids[p] = r, sorted_ids[routes + p] = expert for SiTU scales
+//   combine[2r] = weight bits, combine[2r + 1] = p, or INVALID for a miss or
+//     an invalid route (the moe_combine_batch routed_meta pairs)
+//   tiles: 8-word gemm_grouped entries (weight base, row tile, first sorted
+//     row, end sorted row, output offset 0, row_ids base, 0, 0). Gate/up
+//     tiles of chunk c start at entry c * tile_stride, down tiles at
+//     down_table + c * tile_stride; a bucket of n rows has ceil(n / 64)
+//     token tiles times gate_row_tiles (down_row_tiles) row tiles.
+//     Gate/up reads token rows through row_ids, down reads the activated
+//     sorted rows through the identity run; both write sorted rows.
+//   dispatches[6c..6c+5] = (2 * gate tiles, 1, 1, 2 * down tiles, 1, 1):
+//     vkCmdDispatchIndirect arguments for chunk c, pushed `tokens` = the
+//     table start above; dispatches[6 * chunks] = GPU rows.
+//   readback[base = layer * readback_stride]: miss count, valid (0 when a
+//     route is invalid or a chunk overflows tile_stride, then no tiles run),
+//     then (route, expert, weight bits) per miss ordered by expert then route,
+//     then the expert id of every route at base + 2 + 3 * routes.
+// Waves: only resident experts get tiles and rows, so the GEMMs run on the
+// resident subset while the host serves the misses (CPU partial in
+// moe_combine_batch, or staged into slabs for a later bucket pass).
+
+const MAX_EXPERTS: u32 = 256;
+const TILE_TOKENS: u32 = 64;
+const INVALID: u32 = route_plan::INVALID;
+const CPU: u32 = route_plan::CPU;
+
+[[layout(.Std430)]]
+struct Params {
+	layer:            u32,
+	experts:          u32,
+	top_k:            u32,
+	tokens:           u32,
+	chunks:           u32,
+	slabs_per_chunk:  u32,
+	slab_reciprocal:  u32,
+	// Slab stride and projection offsets, in the weight units gemm_grouped reads.
+	stride:           u32,
+	gate_offset:      u32,
+	down_offset:      u32,
+	gate_row_tiles:   u32,
+	down_row_tiles:   u32,
+	tile_stride:      u32,
+	down_table:       u32,
+	readback_stride:  u32,
+	top_k_reciprocal: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:               Params,
+	[[storage(0)]]   selected_ids:     [array; _]u32,
+	[[storage(1)]]   selected_weights: [array; _]f32,
+	[[storage(2)]]   residency:        [array; _]i32,
+	[[storage(3)]]   tiles:            [array; _]u32,
+	[[storage(4)]]   row_ids:          [array; _]u32,
+	[[storage(5)]]   sorted_ids:       [array; _]u32,
+	[[storage(6)]]   combine:          [array; _]u32,
+	[[storage(7)]]   dispatches:       [array; _]u32,
+	[[storage(8)]]   readback:         [array; _]u32,
+}
+
+fn tile_barrier() {
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY);
+}
+
+fn write_tile(tiles: &storage [array; _]u32, entry: u32, weight_base: u32, row_tile: u32, first: u32, end: u32, row_base: u32) {
+	let at = 8 * entry;
+	tiles[at] = weight_base;
+	tiles[at + 1] = row_tile;
+	tiles[at + 2] = first;
+	tiles[at + 3] = end;
+	tiles[at + 4] = 0;
+	tiles[at + 5] = row_base;
+	tiles[at + 6] = 0;
+	tiles[at + 7] = 0;
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let counts: workgroup [array; MAX_EXPERTS]u32;
+	let classes: workgroup [array; MAX_EXPERTS]u32;
+	let starts: workgroup [array; MAX_EXPERTS]u32;
+	let first_tiles: workgroup [array; MAX_EXPERTS]u32;
+	let bad_ids: workgroup [array; MAX_EXPERTS]u32;
+	// 0: GPU rows, 1: misses, 2: valid, 3: unused.
+	let state: workgroup [array; 4]u32;
+
+	let lane = wg.thread.id.x;
+	let pc = cs.pc;
+	let routes = pc.tokens * pc.top_k;
+	let base = pc.layer * pc.readback_stride;
+	let ids_base = base + 2 + 3 * routes;
+
+	// 1. Each expert's class, slab offset and route count; out-of-range ids.
+	let bad: u32 = 0;
+	for let route = lane; route < routes; route += MAX_EXPERTS {
+		if cs.selected_ids[route] >= pc.experts {
+			bad = 1;
+		}
+	}
+	bad_ids[lane] = bad;
+	starts[lane] = 0;
+	let expert = lane;
+	let class = INVALID;
+	let offset: u32 = 0;
+	let count: u32 = 0;
+	thread if expert < pc.experts {
+		let location = route_plan::locate(&cs.residency, pc.layer, pc.experts, expert,
+			pc.chunks, pc.slabs_per_chunk, pc.slab_reciprocal, pc.stride, CPU);
+		class = location.class;
+		offset = location.offset;
+		for let route: u32 = 0; route < routes; route += 1 {
+			count += cs.selected_ids[route] == expert ? 1 : 0;
+		}
+	}
+	counts[lane] = count;
+	classes[lane] = class;
+	tile_barrier();
+
+	// 2. Bucket starts, chunk by chunk, then the misses; dispatch arguments.
+	thread if lane == 0 {
+		let valid: u32 = pc.experts <= MAX_EXPERTS ? 1 : 0;
+		for let i: u32 = 0; i < MAX_EXPERTS; i += 1 {
+			if bad_ids[i] != 0 {
+				valid = 0;
+			}
+		}
+		let expert_limit = pc.experts <= MAX_EXPERTS ? pc.experts : MAX_EXPERTS;
+		let row: u32 = 0;
+		for let chunk: u32 = 0; chunk < pc.chunks; chunk += 1 {
+			let token_tiles: u32 = 0;
+			for let e: u32 = 0; e < expert_limit; e += 1 {
+				if classes[e] == chunk {
+					starts[e] = row;
+					first_tiles[e] = token_tiles;
+					row += counts[e];
+					token_tiles += (counts[e] + TILE_TOKENS - 1) / TILE_TOKENS;
+				}
+			}
+			let gate_tiles = token_tiles * pc.gate_row_tiles;
+			let down_tiles = token_tiles * pc.down_row_tiles;
+			if gate_tiles > pc.tile_stride || down_tiles > pc.tile_stride {
+				valid = 0;
+			}
+			let args = 6 * chunk;
+			cs.dispatches[args] = 2 * gate_tiles;
+			cs.dispatches[args + 1] = 1;
+			cs.dispatches[args + 2] = 1;
+			cs.dispatches[args + 3] = 2 * down_tiles;
+			cs.dispatches[args + 4] = 1;
+			cs.dispatches[args + 5] = 1;
+		}
+		let misses: u32 = 0;
+		for let e: u32 = 0; e < expert_limit; e += 1 {
+			if classes[e] == CPU {
+				starts[e] = misses;
+				misses += counts[e];
+			} else if classes[e] == INVALID && counts[e] != 0 {
+				valid = 0;
+			}
+		}
+		if valid == 0 {
+			// No tiles or GPU rows run on an invalid plan: the host replans or falls back.
+			row = 0;
+			for let chunk: u32 = 0; chunk < pc.chunks; chunk += 1 {
+				cs.dispatches[6 * chunk] = 0;
+				cs.dispatches[6 * chunk + 3] = 0;
+			}
+		}
+		cs.dispatches[6 * pc.chunks] = row;
+		state[0] = row;
+		state[1] = misses;
+		state[2] = valid;
+	}
+	tile_barrier();
+
+	// 3. Scatter each expert's routes in route order, and its tiles.
+	thread if expert < pc.experts && count != 0 {
+		let start = starts[lane];
+		let rank: u32 = 0;
+		for let route: u32 = 0; route < routes; route += 1 {
+			if cs.selected_ids[route] == expert {
+				let weight = std::float_bits_to_uint(cs.selected_weights[route]);
+				cs.combine[2 * route] = weight;
+				if class < CPU && state[2] != 0 {
+					let position = start + rank;
+					cs.row_ids[position] = route_plan::quotient(route, pc.top_k, pc.top_k_reciprocal);
+					cs.sorted_ids[position] = route;
+					cs.sorted_ids[routes + position] = expert;
+					cs.combine[2 * route + 1] = position;
+				} else {
+					cs.combine[2 * route + 1] = INVALID;
+					if class == CPU && state[2] != 0 {
+						let miss = base + 2 + 3 * (start + rank);
+						cs.readback[miss] = route;
+						cs.readback[miss + 1] = expert;
+						cs.readback[miss + 2] = weight;
+					}
+				}
+				rank += 1;
+			}
+		}
+		if class < CPU && state[2] != 0 {
+			let end = start + count;
+			let token_tiles = (count + TILE_TOKENS - 1) / TILE_TOKENS;
+			for let tile: u32 = 0; tile < token_tiles; tile += 1 {
+				let first = start + tile * TILE_TOKENS;
+				let token_tile = first_tiles[lane] + tile;
+				for let row_tile: u32 = 0; row_tile < pc.gate_row_tiles; row_tile += 1 {
+					let entry = class * pc.tile_stride + token_tile * pc.gate_row_tiles + row_tile;
+					write_tile(&cs.tiles, entry, offset + pc.gate_offset, row_tile, first, end, 0);
+				}
+				for let row_tile: u32 = 0; row_tile < pc.down_row_tiles; row_tile += 1 {
+					let entry = pc.down_table + class * pc.tile_stride + token_tile * pc.down_row_tiles + row_tile;
+					write_tile(&cs.tiles, entry, offset + pc.down_offset, row_tile, first, end, routes);
+				}
+			}
+		}
+	}
+
+	// 4. Identity run, route ids, and routes no expert owns (id out of range).
+	for let route = lane; route < routes; route += MAX_EXPERTS {
+		let id = cs.selected_ids[route];
+		cs.row_ids[routes + route] = route;
+		cs.readback[ids_base + route] = id;
+		if id >= pc.experts {
+			cs.combine[2 * route] = std::float_bits_to_uint(cs.selected_weights[route]);
+			cs.combine[2 * route + 1] = INVALID;
+		}
+	}
+	thread if lane == 0 {
+		cs.readback[base] = state[1];
+		cs.readback[base + 1] = state[2];
+	}
+}

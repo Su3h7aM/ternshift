@@ -2,7 +2,9 @@ package model
 
 import "core:fmt"
 import cpu "../cpu"
+import "../quant"
 import tensor "../tensor"
+import "../vk"
 
 // Backend_Request is the backend a caller asks for. `Auto` takes Vulkan when
 // every weight has a Vulkan kernel and falls back to the CPU otherwise; `Vulkan`
@@ -59,9 +61,56 @@ Backend_Decision :: struct {
 
 weight_dtype_cpu_supported :: cpu.weight_dtype_supported
 
-inkling2_backend_select :: proc(request: Backend_Request) -> Backend_Decision {
-	gap := Backend_Check{count = 1, first = {reason = .No_Kernel, layer = -1, role = "Inkling2 attention"}}
-	return backend_select_from_checks(request, gap, {})
+inkling2_vk_cache_type :: proc(dtype: quant.KV_Cache_Type) -> quant.KV_Cache_Type {
+	#partial switch dtype {
+	case .Auto: return .F16
+	case .F16, .F32, .Q8_0, .Q4_0: return dtype
+	}
+	return .Auto
+}
+
+inkling2_backend_select :: proc(request: Backend_Request, weights: ^Inkling2_Weights = nil, caps: ^vk.Device_Caps = nil,
+	cache_type_k: quant.KV_Cache_Type = .Auto, cache_type_v: quant.KV_Cache_Type = .Auto) -> Backend_Decision {
+	gap := Backend_Check{count = 1, first = {reason = .No_Kernel, layer = -1, role = "Inkling2 geometry"}}
+	cpu_gap: Backend_Check
+	for dtype in ([2]quant.KV_Cache_Type{cache_type_k, cache_type_v}) {
+		if dtype != .Auto && dtype != .F32 {
+			cpu_gap = {count = 1, first = {reason = .No_Kernel, layer = -1, role = "Inkling2 CPU cache requires f32"}}
+		}
+	}
+	if weights != nil {
+		cfg := &weights.cfg
+		valid := len(weights.layers) > 0 && cfg.block_size > 0 && (len(weights.layers)+cfg.block_size-1)/cfg.block_size < 128 &&
+		         cfg.conv >= 2 && cfg.conv <= 8 && cfg.experts > 0 && cfg.experts <= 256 && cfg.width > 0 &&
+		         cfg.width%4 == 0 && cfg.rank%4 == 0 && cfg.relative > 0 && cfg.relative <= 256 && cfg.relative%4 == 0
+		max_rows := max(cfg.n_vocab_unpadded, cfg.width, cfg.rank)
+		max_slots, max_routes := 0, 0
+		for &layer in weights.layers {
+			valid = valid && layer.heads > 0 && layer.kv_heads > 0 && layer.heads%layer.kv_heads == 0 &&
+			        layer.used > 0 && layer.used <= min(64, cfg.experts) && layer.dim > 0 &&
+			        layer.dim <= 128 && layer.dim%4 == 0 && layer.hidden > 0 && layer.hidden%4 == 0 &&
+			        quant.kv_device_row_bytes(inkling2_vk_cache_type(cache_type_k), layer.dim) > 0 &&
+			        quant.kv_device_row_bytes(inkling2_vk_cache_type(cache_type_v), layer.dim) > 0
+			max_rows = max(max_rows, 2*layer.hidden, layer.heads*max(layer.dim, cfg.relative), layer.kv_heads*cfg.conv)
+			max_slots = max(max_slots, 2*layer.heads+layer.kv_heads)
+			max_routes = max(max_routes, layer.used)
+			if caps != nil {
+				valid = valid && 2*ink_vk_tile_stride(&layer, cfg) <= int(caps.max_compute_workgroup_count[0])
+			}
+		}
+		if caps != nil {
+			valid = valid && caps.timeline_semaphore && caps.max_push_constants_size >= 72 &&
+			        min(caps.max_compute_workgroup_invocations, caps.max_compute_workgroup_size[0]) >= 512 &&
+			        caps.max_compute_shared_memory_size >= 49152 &&
+			        max((max_rows+3)/4, INKLING2_VK_PREFILL_CHUNK*max_slots) <= int(caps.max_compute_workgroup_count[0]) &&
+			        INKLING2_VK_PREFILL_CHUNK*max_routes <= int(caps.max_compute_workgroup_count[1]) &&
+			        vk.inference_device_issue(caps, u64(len(weights.output.data))+16) == ""
+		}
+		if valid {
+			gap = {}
+		}
+	}
+	return backend_select_from_checks(request, gap, cpu_gap)
 }
 
 @(private = "file")

@@ -1,0 +1,454 @@
+package model
+
+import "core:math"
+import "core:slice"
+import "core:strings"
+import "vendor:vulkan"
+import "../cpu"
+import "../quant"
+import "../tensor"
+import "../vk"
+
+INKLING2_VK_PREFILL_CHUNK :: 256
+INKLING2_VK_DECODE_CHAIN :: 48
+#assert(DFLASH_BLOCK <= INKLING2_ROLLBACK_DEPTH)
+
+Inkling2_Vk_Slot :: struct {
+	keys, values: ^vk.Buffer,
+	history: [4]^vk.Buffer,
+	capacity: int,
+	physical: int,
+	repeat: bool,
+}
+
+Inkling2_Vk_Cache :: struct {
+	buffer: ^vk.Buffer,
+	stride, down_offset: int,
+	owners: []int,
+	hits: []u32,
+}
+
+Inkling2_Vk_Engine :: struct {
+	ctx: vk.Compute_Context,
+	weights: ^Inkling2_Weights,
+	host: Inkling2_State,
+	command: vk.Command,
+	resources: vk.Command_Resources,
+	bucket_pending: bool,
+	arena: vk.Descriptor_Arena,
+	ring: vk.Transfer_Ring,
+	buffers: [dynamic]^vk.Buffer,
+	uploaded: map[rawptr]^vk.Buffer,
+	pipes: map[string]vk.Compute_Pipeline,
+	gemv, gemv_split, gemm, expert, expert_rows, grouped: [tensor.DType]string,
+	cache_type_k, cache_type_v: quant.KV_Cache_Type,
+	prep, prefill, split: string,
+	rel_input, rel_table, split_partials: ^vk.Buffer,
+	budget, allocated, dense_bytes, state_bytes, stream_bytes, expert_bytes: u64,
+	slots: []Inkling2_Vk_Slot,
+	cache: []Inkling2_Vk_Cache,
+	stream, zero, embedding, cur, prelude, blocks, bank, tail: ^vk.Buffer,
+	branch, mixed, message, pair, rank, gain, forget, result: ^vk.Buffer,
+	query, key, value, relative, sinks, gate, taps, attended: ^vk.Buffer,
+	router, ids, probs, meta, plans, gate_up, activated, down: ^vk.Buffer,
+	residency, wave, indirect, ready, routes, bucket, tiles, sorted, row_ids: ^vk.Buffer,
+	resident_hits, total_routes: u64,
+	logits, readback, partials, captures, single: ^vk.Buffer,
+	tap_visits: [4]int,
+	tokens, block_rows, visits: int,
+}
+
+inkling2_vk_destroy :: proc(engine: ^Inkling2_Vk_Engine) {
+	vk.cmd_abandon_reuse(&engine.command)
+	vk.destroy_command_resources(&engine.ctx, &engine.resources)
+	vk.transfer_ring_destroy(&engine.ctx, &engine.ring)
+	vk.descriptor_arena_destroy(&engine.ctx, &engine.arena)
+	for name, pipeline in engine.pipes {
+		local := pipeline
+		vk.destroy_compute_pipeline(&engine.ctx, &local)
+		delete(name)
+	}
+	delete(engine.pipes)
+	for buffer in engine.buffers {
+		vk.destroy_buffer(&engine.ctx, buffer)
+		free(buffer)
+	}
+	delete(engine.buffers)
+	delete(engine.uploaded)
+	for cache in engine.cache {
+		delete(cache.owners)
+		delete(cache.hits)
+	}
+	delete(engine.cache)
+	delete(engine.slots)
+	delete(engine.host.tokens)
+	delete(engine.host.cur)
+	delete(engine.host.logits)
+	tensor.thread_pool_destroy(&engine.host.pool)
+	vk.vk_destroy(&engine.ctx)
+	engine^ = {}
+}
+
+@(private)
+ink_vk_buffer :: proc(engine: ^Inkling2_Vk_Engine, size: int, kind: vk.Buffer_Kind = .Device_Local,
+	usage: vulkan.BufferUsageFlags = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}) -> (^vk.Buffer, vk.Vk_Error) {
+	bytes := u64((size+3)&~3)
+	if size <= 0 || bytes > u64(engine.ctx.caps.max_storage_buffer_range) {
+		return nil, .Invalid_Buffer_Size
+	}
+	if bytes > engine.budget-engine.allocated {
+		return nil, .Memory_Allocate_Failed
+	}
+	buffer := new(vk.Buffer)
+	err: vk.Vk_Error
+	buffer^, err = vk.create_buffer(&engine.ctx, bytes, kind, usage)
+	if err != .None {
+		free(buffer)
+		return nil, err
+	}
+	append(&engine.buffers, buffer)
+	engine.allocated += bytes
+	return buffer, .None
+}
+
+@(private)
+ink_vk_pipeline :: proc(engine: ^Inkling2_Vk_Engine, name: string, bindings, words: int) -> (key: string, err: vk.Vk_Error) {
+	pipeline := vk.create_compute_pipeline(&engine.ctx, name, bindings, u32(words*4)) or_return
+	key = strings.clone(name)
+	pipeline.profile_name = key
+	engine.pipes[key] = pipeline
+	return key, .None
+}
+
+@(private)
+ink_vk_payload_size :: proc(view: Tensor_View, parts: int) -> (int, vk.Vk_Error) {
+	if parts <= 0 || len(view.data)%parts != 0 {
+		return 0, .Invalid_Buffer_Size
+	}
+	size := len(view.data)/parts
+	if view.dtype == .Q8_0 {
+		padded, ok := quant.q8_0_gpu_byte_size(size)
+		if !ok {
+			return 0, .Invalid_Buffer_Size
+		}
+		return padded, .None
+	}
+	return size, .None
+}
+
+@(private)
+ink_vk_pack :: proc(dst: []u8, view: Tensor_View, parts, index: int) -> vk.Vk_Error {
+	size := ink_vk_payload_size(view, parts) or_return
+	if len(dst) < size {
+		return .Buffer_Too_Small
+	}
+	raw := len(view.data)/parts
+	src := view.data[index*raw:][:raw]
+	if view.dtype == .Q8_0 {
+		if !quant.repack_q8_0_for_gpu_into(dst[:size], src) {
+			return .Invalid_Buffer_Size
+		}
+	} else {
+		copy(dst, src)
+	}
+	return .None
+}
+
+@(private)
+ink_vk_upload :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View, dense := false, expert := false, relative := false) -> vk.Vk_Error {
+	if len(view.data) == 0 {
+		return .None
+	}
+	dtype := view.dtype
+	name: [96]u8
+	if dense && view.cols%(dtype == .F32 ? 4 : dtype == .BF16 ? 8 : 32) != 0 {
+		return .Device_Unsupported
+	}
+	if expert {
+		if engine.expert[dtype] == "" {
+			engine.expert[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, "_down"), 4, 6) or_return
+			engine.expert_rows[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, "_rows"), 4, 6) or_return
+			engine.grouped[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm_grouped", dtype), 5, 5) or_return
+		}
+		return .None
+	}
+	if dense && engine.gemv[dtype] == "" {
+		engine.gemv[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
+		engine.gemm[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
+	}
+	split_formats :: bit_set[tensor.DType]{.Q4_K, .Q5_K, .Q6_K, .Q8_0, .BF16, .F32, .IQ4_XS}
+	if dense && engine.gemv_split[dtype] == "" && dtype in split_formats &&
+	   lfm3_vk_gemv_wants_split(view.rows, view.cols) {
+		engine.gemv_split[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_split", dtype), 3, 6) or_return
+	}
+	key := rawptr(raw_data(view.data))
+	if key in engine.uploaded {
+		return .None
+	}
+	data := view.data
+	expanded: []f32
+	defer delete(expanded)
+	packed: []u8
+	defer delete(packed)
+	if dense && dtype == .Q8_0 {
+		size := ink_vk_payload_size(view, 1) or_return
+		packed = make([]u8, size)
+		ink_vk_pack(packed, view, 1, 0) or_return
+		data = packed
+	} else if !dense && (dtype != .F32 || relative && view.cols%32 != 0) {
+		if dtype != .BF16 && dtype != .F16 && dtype != .F32 {
+			return .Device_Unsupported
+		}
+		stride := relative ? (view.cols+31)&~31 : view.cols
+		expanded = make([]f32, view.rows*stride)
+		for row in 0..<view.rows {
+			cpu.embed_row(data, dtype, row, view.cols, expanded[row*stride:][:view.cols])
+		}
+		data = slice.to_bytes(expanded)
+	}
+	buffer := ink_vk_buffer(engine, len(data)+16) or_return
+	engine.uploaded[key] = buffer
+	return vk.upload_bytes(&engine.ctx, buffer, data)
+}
+
+@(private)
+ink_vk_weights :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
+	weights := engine.weights
+	for view in ([3]Tensor_View{weights.embedding_norm, weights.output_norm, weights.output_query}) {
+		ink_vk_upload(engine, view) or_return
+	}
+	ink_vk_upload(engine, weights.output, true) or_return
+	for &layer in weights.layers {
+		for view in layer.norm {
+			ink_vk_upload(engine, view) or_return
+		}
+		for view in layer.conv {
+			ink_vk_upload(engine, view) or_return
+		}
+		ink_vk_upload(engine, layer.rel_bias, relative = true) or_return
+		for view in ([?]Tensor_View{layer.q_clip, layer.rel_clip, layer.attn_query, layer.ffn_query,
+			layer.ffn_norm, layer.msg_query, layer.bias, layer.gate_up_scale, layer.down_scale}) {
+			ink_vk_upload(engine, view) or_return
+		}
+		for view in ([?]Tensor_View{layer.qkv[0], layer.qkv[1], layer.qkv[2], layer.conv_proj[0], layer.conv_proj[1],
+			layer.gate, layer.output, layer.sink, layer.rel, layer.router}) {
+			ink_vk_upload(engine, view, true) or_return
+		}
+		for ctrl in layer.ctrl {
+			for view in ([3]Tensor_View{ctrl.down, ctrl.gain, ctrl.forget}) {
+				ink_vk_upload(engine, view, true) or_return
+			}
+		}
+		ink_vk_upload(engine, layer.gate_up, true, true) or_return
+		ink_vk_upload(engine, layer.down, true, true) or_return
+	}
+	if engine.gemm[.F32] == "" {
+		engine.gemm[.F32] = ink_vk_pipeline(engine, "gemm_f32.spv", 3, 5) or_return
+	}
+	engine.dense_bytes = engine.allocated
+	return .None
+}
+
+@(private)
+ink_vk_visit :: proc(cfg: ^Inkling2_Config, visit: int) -> (physical: int, repeat: bool) {
+	core := cfg.core_end-cfg.core_start
+	if core == 0 || visit < cfg.core_end {
+		return visit, false
+	}
+	if visit < cfg.core_start+core*cfg.passes {
+		return cfg.core_start+(visit-cfg.core_start)%core, true
+	}
+	return visit-core*(cfg.passes-1), false
+}
+
+@(private)
+ink_vk_swa_capacity :: proc(capacity, window: int) -> int {
+	return math.next_power_of_two(min(capacity, window+max(INKLING2_VK_PREFILL_CHUNK-1, INKLING2_ROLLBACK_DEPTH)))
+}
+
+@(private)
+ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error {
+	weights := engine.weights
+	cfg := &weights.cfg
+	width := cfg.width
+	physical := len(weights.layers)
+	core := cfg.core_end-cfg.core_start
+	engine.visits = physical+(cfg.passes-1)*core
+	engine.block_rows = (physical+cfg.block_size-1)/cfg.block_size
+	engine.slots = make([]Inkling2_Vk_Slot, engine.visits)
+	max_query, max_heads, max_kv, hidden, used := 0, 0, 0, 0, 0
+	table, split_words, tile_stride := 0, 1, 0
+	for &slot, index in engine.slots {
+		slot.physical, slot.repeat = ink_vk_visit(cfg, index)
+		layer := &weights.layers[slot.physical]
+		kv := layer.kv_heads*layer.dim
+		max_query = max(max_query, layer.heads*layer.dim)
+		max_heads = max(max_heads, layer.heads)
+		max_kv = max(max_kv, kv)
+		hidden = max(hidden, layer.hidden)
+		used = max(used, layer.used)
+		table = max(table, layer.heads*layer.rel_bias.rows)
+		tile_stride = max(tile_stride, ink_vk_tile_stride(layer, cfg))
+		slot.capacity = capacity
+		if layer.swa {
+			slot.capacity = ink_vk_swa_capacity(capacity, cfg.window)
+		}
+		if layer.dim == 128 && layer.heads == 3*layer.kv_heads {
+			splits := vk_attn_split_count(&engine.ctx.caps, capacity, layer.kv_heads)
+			split_words = max(split_words, layer.heads*splits*130)
+		}
+		slot.keys = ink_vk_buffer(engine, slot.capacity*quant.kv_device_row_bytes(engine.cache_type_k, kv)) or_return
+		slot.values = ink_vk_buffer(engine, slot.capacity*quant.kv_device_row_bytes(engine.cache_type_v, kv)) or_return
+		for &history, branch in slot.history {
+			channels := branch < 2 ? kv : width
+			history = ink_vk_buffer(engine, 4*channels*(cfg.conv-1)*(1+INKLING2_ROLLBACK_DEPTH)) or_return
+		}
+	}
+	Buffer :: struct {dst: ^^vk.Buffer, count: int}
+	buffers := [?]Buffer{
+		{&engine.rel_input, max_heads*cfg.relative}, {&engine.rel_table, table},
+		{&engine.zero, max(width, cfg.experts)}, {&engine.cur, width}, {&engine.prelude, width},
+		{&engine.blocks, width*engine.block_rows}, {&engine.bank, width*engine.block_rows}, {&engine.tail, width},
+		{&engine.branch, width}, {&engine.mixed, width}, {&engine.message, width}, {&engine.pair, 2*width},
+		{&engine.rank, max(1, cfg.rank)}, {&engine.gain, width}, {&engine.forget, width}, {&engine.result, width},
+		{&engine.query, max_query}, {&engine.key, max_kv}, {&engine.value, max_kv}, {&engine.relative, max_heads*((cfg.relative+31)&~31)},
+		{&engine.sinks, max_heads}, {&engine.gate, max_query}, {&engine.taps, max_heads*cfg.conv}, {&engine.attended, max_query},
+		{&engine.router, cfg.experts}, {&engine.gate_up, used*hidden*2},
+		{&engine.activated, used*hidden}, {&engine.down, used*width},
+		{&engine.row_ids, 2*used}, {&engine.sorted, 2*used}, {&engine.meta, 2*used},
+		{&engine.probs, used},
+	}
+	for buffer in buffers {
+		buffer.dst^ = ink_vk_buffer(engine, 4*INKLING2_VK_PREFILL_CHUNK*buffer.count) or_return
+	}
+	logit_count := DFLASH_BLOCK*cfg.n_vocab_unpadded
+	if engine.gate_up.size >= u64(4*logit_count) {
+		engine.logits = engine.gate_up
+	} else {
+		engine.logits = ink_vk_buffer(engine, 4*logit_count) or_return
+	}
+	for buffer in ([?]Buffer{{&engine.single, max(2*width, cfg.rank, max_query)},
+		{&engine.split_partials, split_words}, {&engine.tiles, 16*tile_stride}}) {
+		buffer.dst^ = ink_vk_buffer(engine, 4*buffer.count) or_return
+	}
+	engine.indirect = ink_vk_buffer(engine, 7*4, .Device_Local, {.STORAGE_BUFFER, .INDIRECT_BUFFER}) or_return
+	usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER}
+	if engine.ctx.caps.conditional_rendering {
+		usage += {.CONDITIONAL_RENDERING_EXT}
+	}
+	engine.ready = ink_vk_buffer(engine, 4*(engine.visits+1), .Host_Visible, usage) or_return
+	engine.plans = ink_vk_buffer(engine, 4*5*used*INKLING2_VK_PREFILL_CHUNK, .Device_Mapped) or_return
+	for buffer in ([?]Buffer{{&engine.embedding, width*INKLING2_VK_PREFILL_CHUNK}, {&engine.ids, used*INKLING2_VK_PREFILL_CHUNK},
+		{&engine.residency, engine.visits*cfg.experts}, {&engine.wave, cfg.experts},
+		{&engine.routes, engine.visits*(2+3*used)}, {&engine.bucket, 2+4*used*INKLING2_VK_PREFILL_CHUNK},
+		{&engine.readback, logit_count}, {&engine.partials, DFLASH_BLOCK*2*((cfg.n_vocab_unpadded+1023)/1024)},
+		{&engine.captures, 4*width*INKLING2_VK_PREFILL_CHUNK}}) {
+		buffer.dst^ = ink_vk_buffer(engine, 4*buffer.count, .Readback) or_return
+	}
+	slice.fill(slice.from_ptr((^i32)(engine.residency.mapped), engine.visits*cfg.experts), -1)
+	vk.zero_buffer(&engine.ctx, engine.zero) or_return
+	engine.state_bytes = engine.allocated-engine.dense_bytes
+	return .None
+}
+
+@(private)
+ink_vk_residency :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
+	weights := engine.weights
+	experts := weights.cfg.experts
+	engine.cache = make([]Inkling2_Vk_Cache, len(weights.layers))
+	max_stride, stream_size, per_layer := 0, 0, 0
+	for &cache, index in engine.cache {
+		layer := &weights.layers[index]
+		gate_up := ink_vk_payload_size(layer.gate_up, experts) or_return
+		down := ink_vk_payload_size(layer.down, experts) or_return
+		cache.down_offset = (gate_up+15)&~15
+		cache.stride = (cache.down_offset+down+31)&~15
+		max_stride = max(max_stride, cache.stride)
+		stream_size = max(stream_size, min(experts, 32)*cache.stride)
+		per_layer += cache.stride
+		cache.hits = make([]u32, experts)
+	}
+	stream_size = min(stream_size, int(engine.ctx.caps.max_storage_buffer_range), int(engine.budget-engine.allocated)&~15)
+	if stream_size < max_stride {
+		return .Invalid_Buffer_Size
+	}
+	engine.stream = ink_vk_buffer(engine, stream_size) or_return
+	engine.stream_bytes = u64(stream_size)
+	vk.transfer_ring_init(&engine.ctx, &engine.ring, u64(max_stride)) or_return
+	layout := residency_layout_for({
+		dense_vram_bytes = engine.dense_bytes, kv_ssm_vram_bytes = engine.state_bytes+engine.stream_bytes,
+		expert_slab_bytes = u64(per_layer), total_experts = experts, vram_budget_bytes = engine.budget+RESIDENCY_HEADROOM_BYTES,
+	})
+	for &cache in engine.cache {
+		slots := min(layout.total_slabs, int(engine.ctx.caps.max_storage_buffer_range)/cache.stride)
+		if slots > 0 {
+			cache.buffer = ink_vk_buffer(engine, slots*cache.stride) or_return
+			cache.owners = make([]int, slots)
+			engine.expert_bytes += cache.buffer.size
+		}
+	}
+	return .None
+}
+
+inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights, capacity: int,
+	budget: u64 = 0, low_priority := false, threads := 1, on_submit_timeout: proc(timeout_ns: u64) -> ! = nil,
+	cache_type_k: quant.KV_Cache_Type = .Auto, cache_type_v: quant.KV_Cache_Type = .Auto) -> (err: vk.Vk_Error) {
+	if capacity < 1 || capacity > weights.cfg.context_length ||
+	   inkling2_backend_select(.Vulkan, weights, nil, cache_type_k, cache_type_v).backend != .Vulkan {
+		return .Device_Unsupported
+	}
+	vk.vk_init_with_options(&engine.ctx, {low_priority = low_priority, on_submit_timeout = on_submit_timeout}) or_return
+	defer if err != .None {
+		inkling2_vk_destroy(engine)
+	}
+	if inkling2_backend_select(.Vulkan, weights, &engine.ctx.caps, cache_type_k, cache_type_v).backend != .Vulkan {
+		return .Device_Unsupported
+	}
+	memory := vk.query_memory_budget(&engine.ctx)
+	available := memory.device_local_budget_bytes-min(memory.device_local_usage_bytes, memory.device_local_budget_bytes)
+	limit := min(available, budget)
+	if budget == 0 {
+		snapshot := Linux_Resource_Snapshot{vram_total_bytes = memory.device_local_size_bytes, vram_used_bytes = memory.device_local_usage_bytes}
+		profile: Execution_Profile = low_priority ? .Balanced : .Performance
+		limit = min(available, os_profile_compute_budget(profile, snapshot).vram_budget_bytes)
+	}
+	if limit <= RESIDENCY_HEADROOM_BYTES {
+		return .Memory_Allocate_Failed
+	}
+	engine.budget = limit-RESIDENCY_HEADROOM_BYTES
+	engine.weights = weights
+	engine.pipes = make(map[string]vk.Compute_Pipeline)
+	engine.uploaded = make(map[rawptr]^vk.Buffer)
+	engine.tap_visits = {-1, -1, -1, -1}
+	engine.host.tokens = make([]i32, capacity)
+	engine.host.cur = make([]f32, weights.cfg.width)
+	engine.host.logits = make([]f32, weights.cfg.n_vocab_unpadded)
+	if tensor.thread_pool_init(&engine.host.pool, threads) != .None {
+		return .Memory_Allocate_Failed
+	}
+	engine.cache_type_k = inkling2_vk_cache_type(cache_type_k)
+	engine.cache_type_v = inkling2_vk_cache_type(cache_type_v)
+	engine.prep, engine.prefill, engine.split = "attn_rel_prep.spv", "attn_gqa_prefill_rel.spv", "attn_gqa_split_rel_gqa3.spv"
+	if engine.cache_type_k != .F16 || engine.cache_type_v != .F16 {
+		engine.prep, engine.prefill, engine.split = "attn_rel_prep_typed.spv", "attn_gqa_prefill_rel_typed.spv", "attn_gqa_split_rel_gqa3_typed.spv"
+	}
+	decode_sets :: 64*(INKLING2_VK_DECODE_CHAIN+1)
+	prefill_sets :: (4*3+10)*INKLING2_VK_PREFILL_CHUNK+64
+	sets :: max(decode_sets, prefill_sets)
+	engine.arena = vk.descriptor_arena_create(&engine.ctx, sets, 13*sets) or_return
+	Spec :: struct {name: string, bindings, words: int}
+	for spec in ([?]Spec{
+		{"block_mix.spv", 5, 16}, {"loop_ctrl_concat.spv", 7, 10}, {"loop_ctrl_apply.spv", 7, 10},
+		{"conv_causal.spv", 5, 13}, {engine.prep, 9, 18}, {engine.prefill, 7, 18}, {"attn_gqa_prefill_rel_dim128.spv", 7, 18},
+		{engine.split, 13, 18}, {"attn_gqa_merge_rel.spv", 13, 18},
+		{"moe_bucket.spv", 9, 16}, {"moe_route_sigmoid_fused.spv", 13, 16}, {"moe_combine_no_shared.spv", 6, 4},
+		{"moe_route_sigmoid_batch.spv", 13, 16}, {"situ.spv", 5, 7}, {"moe_combine_batch_no_shared.spv", 6, 4},
+		{"softcap.spv", 1, 3}, {"norm_rms.spv", 4, 4}, {"argmax_partial.spv", 2, 4},
+	}) {
+		_ = ink_vk_pipeline(engine, spec.name, spec.bindings, spec.words) or_return
+	}
+	ink_vk_weights(engine) or_return
+	ink_vk_state(engine, capacity) or_return
+	ink_vk_residency(engine) or_return
+	return inkling2_vk_reset(engine)
+}

@@ -1,4 +1,5 @@
 import std;
+import route_plan;
 
 feature PlanSpec {
 	Batch: b8,
@@ -45,13 +46,8 @@ struct Bindings {
 	[[storage(7)]]   layer_ready:      [array; _]u32,
 }
 
-const INVALID: u32 = 0xffffffff;
-const CPU: u32 = 0xfffffffe;
-
-fn quotient(value: u32, divisor: u32, reciprocal: u32) -> u32 {
-	let (_, estimate) = std::mul_extended(value, reciprocal);
-	return estimate + ((value - estimate * divisor) >= divisor ? 1 : 0);
-}
+const INVALID: u32 = route_plan::INVALID;
+const CPU: u32 = route_plan::CPU;
 
 fn tile_barrier() {
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY);
@@ -70,10 +66,14 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		base = cs.pc.layer * cs.pc.readback_stride;
 	}
 	let ids_base = base + 2 + miss_stride * route_count;
-	let gpu_count: u32 = 0;
-	let cpu_count: u32 = 0;
-	let stream_count: u32 = 0;
-	let valid: u32 = 1;
+	// Single-token plan: missing experts go to the stream chunk `tokens`, or the CPU.
+	let miss_class = CPU;
+	let stream_class = INVALID;
+	const if !PlanSpec.Batch {
+		miss_class = cs.pc.tokens < CPU ? cs.pc.tokens : CPU;
+		stream_class = cs.pc.tokens;
+	}
+	let totals = route_plan::Totals { 0, 0, 0, 1 };
 
 	workgroup for let tile: u32 = 0; tile < route_count; tile += 64 {
 		let live = std::min(route_count - tile, 64);
@@ -83,43 +83,19 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		let offset: u32 = 0;
 		thread if lane < live {
 			expert = cs.selected_ids[index];
-			thread if expert < cs.pc.experts {
-				let slab = cs.residency[cs.pc.layer * cs.pc.experts + expert];
-				thread if slab < 0 {
-					const if PlanSpec.Batch {
-						class = CPU;
-					} else {
-						class = cs.pc.tokens < CPU ? cs.pc.tokens : CPU;
-					}
-				} else {
-					let slab_id = slab as u32;
-					let chunk = quotient(slab_id, cs.pc.slabs_per_chunk, cs.pc.slab_reciprocal);
-					thread if chunk < cs.pc.chunks {
-						class = chunk;
-						offset = (slab_id - chunk * cs.pc.slabs_per_chunk) * cs.pc.stride;
-					}
-				}
-			}
+			let location = route_plan::locate(&cs.residency, cs.pc.layer, cs.pc.experts, expert,
+				cs.pc.chunks, cs.pc.slabs_per_chunk, cs.pc.slab_reciprocal, cs.pc.stride, miss_class);
+			class = location.class;
+			offset = location.offset;
 		}
 		classes[lane] = class;
 		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
-		let chunk_rank: u32 = 0;
-		let gpu_rank = gpu_count;
-		let cpu_rank = cpu_count;
-		workgroup for let rank: u32 = 0; rank < live; rank += 1 {
-			let previous = classes[rank];
-			let before = rank < lane;
-			chunk_rank += before && previous == class ? 1 : 0;
-			gpu_rank += before && previous < CPU ? 1 : 0;
-			cpu_rank += before && previous == CPU ? 1 : 0;
-			gpu_count += previous < CPU ? 1 : 0;
-			cpu_count += previous == CPU ? 1 : 0;
-			const if !PlanSpec.Batch {
-				stream_count += cs.pc.tokens < CPU && previous == cs.pc.tokens ? 1 : 0;
-			}
-			valid &= previous == INVALID ? 0 : 1;
-		}
+		let ranks = route_plan::prefix_ranks(&classes, live, lane, class, stream_class, totals);
+		totals = ranks.totals;
+		let chunk_rank = ranks.chunk;
+		let gpu_rank = ranks.gpu;
+		let cpu_rank = ranks.cpu;
 
 		thread if lane < live {
 			let weight = std::float_bits_to_uint(cs.selected_weights[index]);
@@ -135,7 +111,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 				}
 				let row: u32 = 0;
 				const if PlanSpec.Batch {
-					row = quotient(index, cs.pc.top_k, cs.pc.top_k_reciprocal);
+					row = route_plan::quotient(index, cs.pc.top_k, cs.pc.top_k_reciprocal);
 				} else {
 					cs.combine[gpu_rank] = weight;
 				}
@@ -166,10 +142,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			tile_barrier();
 		}
 		for let chunk: u32 = lane; chunk < cs.pc.chunks; chunk += 64 {
-			let count: u32 = 0;
-			for let rank: u32 = 0; rank < live; rank += 1 {
-				count += classes[rank] == chunk ? 1 : 0;
-			}
+			let count = route_plan::class_count(&classes, live, chunk);
 			let args = chunk * 6;
 			if tile == 0 {
 				cs.dispatches[args] = cs.pc.gate_groups;
@@ -188,12 +161,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	}
 
 	thread if lane == 0 {
-		cs.readback[base] = cpu_count + stream_count;
-		cs.readback[base + 1] = valid;
+		cs.readback[base] = totals.cpu + totals.stream;
+		cs.readback[base + 1] = totals.valid;
 		const if !PlanSpec.Batch {
-			cs.combine[cs.pc.top_k] = std::float_bits_to_uint(gpu_count as f32);
-			cs.combine[cs.pc.top_k + 1] = std::float_bits_to_uint(cpu_count as f32);
-			cs.layer_ready[cs.pc.layer + 1] = cpu_count == 0 && stream_count == 0 && valid == 1 ? 1 : 0;
+			cs.combine[cs.pc.top_k] = std::float_bits_to_uint(totals.gpu as f32);
+			cs.combine[cs.pc.top_k + 1] = std::float_bits_to_uint(totals.cpu as f32);
+			cs.layer_ready[cs.pc.layer + 1] = totals.cpu == 0 && totals.stream == 0 && totals.valid == 1 ? 1 : 0;
 		}
 	}
 }

@@ -257,6 +257,10 @@ command_bench :: proc(args: []string) {
 	}
 	defer destroy_session(session)
 	prefetch: ^model.Qwen4_Router_Prefetch_Stats
+	if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
+		fmt.eprintfln("bench: Inkling2 budget %d MiB, dense %d MiB, state and staging %d MiB, stream %d MiB, experts %d MiB",
+			engine.budget>>20, engine.dense_bytes>>20, engine.state_bytes>>20, engine.stream_bytes>>20, engine.expert_bytes>>20)
+	}
 	if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
 		fmt.eprintfln("bench: Qwen4 expert slabs %d, preloaded %d", len(engine.exec.slabs), model.residency_stats(&engine.exec.residency).used_slabs)
 		if engine.exec.router_prefetch.enabled {
@@ -283,7 +287,7 @@ command_bench :: proc(args: []string) {
 	switch session.arch {
 	case .Inkling2:
 		if mtp_drafts > 0 || drafts > 0 {
-			fail("Inkling2 supports plain CPU decode only")
+			fail("Inkling2 benchmarks support plain decode only")
 		}
 	case .Qwen4:
 		if mtp_drafts > 0 || drafts > 0 {

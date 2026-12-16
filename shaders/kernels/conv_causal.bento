@@ -11,8 +11,14 @@ import std;
 // The result is (x + y) / sqrt(1 + L * (tap_dim > 0 ? 2 : 1)), written as set by
 // `out_mode`: back into `values`, into `dst`, or added to `dst`. The history
 // shifts in place by the tokens of the dispatch.
-// Layouts (f32): weight [channels][L], history [L-1][channels],
-// taps [token][channels / tap_dim][L] from `taps_offset` by `taps_stride`.
+// Rollback snapshots: with `rollback_depth` D > 0, the token at position p
+// (= position + token) first saves the history it convolves with (before p
+// shifts in) to history slot 1 + p % D, so a rejected draft rolls back by
+// copying one slot to slot 0. Only the last min(tokens, D) tokens of the
+// dispatch save: earlier ones would land in slots those overwrite.
+// Layouts (f32): weight [channels][L], history [1 + D][L-1][channels] (slot 0
+// the live history), taps [token][channels / tap_dim][L] from `taps_offset`
+// by `taps_stride`.
 
 const OUT_VALUES: u32 = 0;
 const OUT_DST: u32 = 1;
@@ -34,6 +40,8 @@ struct Params {
 	taps_stride:   u32,
 	dst_offset:    u32,
 	dst_stride:    u32,
+	position:       u32,
+	rollback_depth: u32,
 }
 
 struct Bindings {
@@ -68,7 +76,15 @@ fn main(cs: Bindings) with (d: std::Dispatch) {
 	if dynamic {
 		tap_head = (channel / cs.pc.tap_dim) * length;
 	}
+	let depth = cs.pc.rollback_depth;
+	let first_snapshot = cs.pc.tokens > depth ? cs.pc.tokens - depth : 0;
 	for let token: u32 = 0; token < cs.pc.tokens; token += 1 {
+		if depth != 0 && token >= first_snapshot {
+			let snapshot = (1 + (cs.pc.position + token) % depth) * past * channels + channel;
+			for let j: u32 = 0; j < past; j += 1 {
+				cs.history[snapshot + j * channels] = window[j];
+			}
+		}
 		let at = cs.pc.value_offset + token * cs.pc.value_stride + channel;
 		let value = cs.values[at];
 		let sum = value * kernel[past];

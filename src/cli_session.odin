@@ -54,8 +54,8 @@ session_options :: proc(options: ^Options) -> Session_Options {
 cache_types_error :: proc(arch: Model_Arch, options: Session_Options) -> string {
 	if arch == .Inkling2 {
 		for dtype in ([2]quant.KV_Cache_Type{options.cache_type_k, options.cache_type_v}) {
-			if dtype != .Auto && dtype != .F32 {
-				return "Inkling2 supports only the f32 KV cache"
+			if model.inkling2_vk_cache_type(dtype) == .Auto {
+				return "Inkling2 supports f16, f32, q8_0 and q4_0 KV caches on Vulkan and f32 on CPU"
 			}
 		}
 	}
@@ -64,7 +64,7 @@ cache_types_error :: proc(arch: Model_Arch, options: Session_Options) -> string 
 	}
 	if arch == .Qwen4 && (!f16(options.cache_type_k) || !f16(options.cache_type_v)) {
 		return fmt.tprintf(
-			"Qwen4 supports only the f16 KV cache (requested K=%v, V=%v); other formats require an LFM3 model",
+			"Qwen4 supports only the f16 KV cache (requested K=%v, V=%v)",
 			options.cache_type_k, options.cache_type_v,
 		)
 	}
@@ -245,11 +245,14 @@ Qwen4_Vk_Engine :: struct {
 	profile_path: string,
 }
 
+Inkling2_Vk_Engine :: model.Inkling2_Vk_Engine
+
 // Engine is the backend a session runs on. A nil engine means nothing is open.
 // Each variant is heap allocated so the thread pool and the executor keep one
 // address for their whole life.
 Engine :: union {
 	^model.Inkling2_State,
+	^Inkling2_Vk_Engine,
 	^Lfm3_Cpu_Engine,
 	^Lfm3_Vk_Engine,
 	^Qwen4_Cpu_Engine,
@@ -387,11 +390,6 @@ open_session :: proc(
 
 	switch arch {
 	case .Inkling2:
-		decision := model.inkling2_backend_select(backend_request(device))
-		if decision.backend == .None {
-			fmt.eprintfln("ternshift: Inkling2 requires --device cpu or --device auto")
-			return session, false
-		}
 		weights, failure := model.inkling2_weights_load(file)
 		if failure != "" {
 			fmt.eprintfln("ternshift: %s: %s", path, failure)
@@ -399,13 +397,36 @@ open_session :: proc(
 		}
 		session.inkling2 = weights
 		session.ctx = clamp_positions(max_seq, weights.cfg.context_length)
-		state, err := new(model.Inkling2_State)
-		if err != nil || !model.inkling2_state_init(state, &session.inkling2, session.ctx, resources.threads) {
-			free(state)
-			fmt.eprintfln("ternshift: cannot allocate Inkling2 CPU state, reduce --ctx (8 GiB cache limit)")
+		decision := model.inkling2_backend_select(backend_request(device), &session.inkling2, nil, options.cache_type_k, options.cache_type_v)
+		if decision.backend == .None {
+			fmt.eprintln("ternshift: unsupported Inkling2 geometry or KV types (CPU requires f32, block caches need head sizes divisible by 32)")
 			return session, false
 		}
-		session.engine = state
+		state: ^model.Inkling2_State
+		if decision.backend == .Vulkan {
+			engine := new(Inkling2_Vk_Engine)
+			err := model.inkling2_vk_init(engine, &session.inkling2, session.ctx, qwen4_vk_vram_budget_for(resources),
+				resources.gpu.low_priority, resources.threads, fail_gpu_watchdog, options.cache_type_k, options.cache_type_v)
+			if err == .None {
+				session.engine = engine
+				state = &engine.host
+			} else {
+				free(engine)
+				fmt.eprintfln("ternshift: Inkling2 Vulkan unavailable (%s)", vk.vk_error_string(err))
+				if device == .Vk || decision.cpu.count != 0 {
+					return session, false
+				}
+			}
+		}
+		if state == nil {
+			state = new(model.Inkling2_State)
+			if state == nil || !model.inkling2_state_init(state, &session.inkling2, session.ctx, resources.threads) {
+				free(state)
+				fmt.eprintfln("ternshift: cannot allocate Inkling2 CPU state, reduce --ctx (8 GiB cache limit)")
+				return session, false
+			}
+			session.engine = state
+		}
 		if draft_path != "" {
 			session.draft_file, failure = open_cli_model(draft_path, "")
 			if failure == "" {
@@ -415,6 +436,16 @@ open_session :: proc(
 			if failure != "" {
 				fmt.eprintfln("ternshift: --draft-model: %s", failure)
 				return session, false
+			}
+			if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
+				taps := session.draft_weights.target_layers
+				if len(taps) > len(engine.tap_visits) {
+					fmt.eprintln("ternshift: Inkling2 Vulkan supports up to four DFlash taps")
+					return session, false
+				}
+				for &visit, index in engine.tap_visits {
+					visit = index < len(taps) ? int(taps[index]) : -1
+				}
 			}
 			if !model.dflash_state_init(&session.dflash, &session.draft_weights, state) {
 				fmt.eprintln("ternshift: cannot allocate DFlash state, check --ctx")
@@ -828,13 +859,18 @@ close_session :: proc(session: ^Session) {
 		return
 	}
 	tokenizer.destroy(&session.tokenizer)
-	switch engine in session.engine {
-	case ^model.Inkling2_State:
+	if session.arch == .Inkling2 {
 		if session.dflash.target != nil {
 			model.dflash_state_destroy(&session.dflash)
 		}
 		model.dflash_weights_destroy(&session.draft_weights)
 		gguf.close(session.draft_file)
+	}
+	switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		model.inkling2_vk_destroy(engine)
+		free(engine)
+	case ^model.Inkling2_State:
 		model.inkling2_state_destroy(engine)
 		free(engine)
 	case ^Lfm3_Cpu_Engine:
@@ -877,7 +913,7 @@ session_on_gpu :: proc(session: ^Session) -> bool {
 	switch engine in session.engine {
 	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
 		return false
-	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine:
+	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine, ^Inkling2_Vk_Engine:
 		return true
 	}
 	return false
@@ -905,6 +941,9 @@ session_prefill_chunk :: proc(session: ^Session) -> int {
 	// The Qwen4 Vulkan executor sizes its own chunks; a larger batch lets each
 	// routed expert see more rows per grouped GEMM.
 	if session != nil {
+		if _, ok := session.engine.(^Inkling2_Vk_Engine); ok {
+			return model.INKLING2_VK_PREFILL_CHUNK
+		}
 		if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
 			return model.qwen4_vk_hybrid_prefill_chunk(&engine.exec)
 		}
@@ -916,6 +955,8 @@ session_prefill_chunk :: proc(session: ^Session) -> int {
 // sequence.
 session_reset :: proc(session: ^Session) {
 	switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		inkling2_vk_check(model.inkling2_vk_reset(engine))
 	case ^model.Inkling2_State:
 		model.inkling2_state_reset(engine)
 	case ^Lfm3_Cpu_Engine:
@@ -930,6 +971,21 @@ session_reset :: proc(session: ^Session) {
 	}
 }
 
+inkling2_vk_check :: proc(err: vk.Vk_Error) {
+	if err != .None {
+		fail(fmt.tprintf("Inkling2 Vulkan execution failed (%s)", vk.vk_error_string(err)))
+	}
+}
+
+session_dflash_round :: proc(session: ^Session, anchor: i32, output, stops: []i32) -> int {
+	if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
+		written, err := model.inkling2_vk_dflash_round(engine, anchor, output, stops)
+		inkling2_vk_check(err)
+		return written
+	}
+	return model.dflash_round(&session.inkling2, &session.dflash, anchor, output, stops)
+}
+
 // session_forward_tokens runs `tokens` starting at `start_pos`, optionally
 // returning the logits of the last token. The result borrows engine storage and
 // stays valid until the next forward call.
@@ -940,6 +996,10 @@ session_forward_tokens :: proc(
 	compute_last_logits: bool,
 ) -> []f32 {
 	switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		logits, err := model.inkling2_vk_forward(engine, tokens, start_pos, compute_last_logits)
+		inkling2_vk_check(err)
+		return logits
 	case ^model.Inkling2_State:
 		logits, ok := model.inkling2_forward(&session.inkling2, engine, tokens, start_pos, compute_last_logits)
 		if !ok {
@@ -1013,7 +1073,7 @@ session_forward_tokens :: proc(
 // session_forward_token runs one token at `position` and returns its full logits.
 session_forward_token :: proc(session: ^Session, token: i32, position: int) -> []f32 {
 	switch engine in session.engine {
-	case ^model.Inkling2_State:
+	case ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 		return session_forward_tokens(session, []i32{token}, position, true)
 	case ^Lfm3_Cpu_Engine:
 		return model.lfm3_forward_token(
@@ -1066,6 +1126,11 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 // device and download only the per-workgroup candidates; every other engine takes the
 // argmax of the returned logits.
 session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i32 {
+	if engine, on_gpu := session.engine.(^Inkling2_Vk_Engine); on_gpu {
+		next, err := model.inkling2_vk_greedy(engine, token, position)
+		inkling2_vk_check(err)
+		return next
+	}
 	if engine, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
 		index, err := model.lfm3_vk_forward_token_argmax(&engine.exec, u32(token), position)
 		vk_check(err, "decode")
@@ -1093,6 +1158,9 @@ session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i3
 // its batch logits buffer.
 session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: int, out: []f32) {
 	switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		_, err := model.inkling2_vk_forward(engine, tokens, start_pos, all = out)
+		inkling2_vk_check(err)
 	case ^model.Inkling2_State:
 		if _, ok := model.inkling2_forward(&session.inkling2, engine, tokens, start_pos, all = out); !ok {
 			fail("invalid Inkling2 scoring batch")
@@ -1181,8 +1249,7 @@ session_profile_set :: proc(session: ^Session, enabled: bool) {
 			model.qwen4_vk_hybrid_profile_reset(&engine.exec)
 		}
 		engine.exec.profile_enabled = enabled
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
-		// The CPU has no device timings to toggle.
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 	}
 }
 
@@ -1194,8 +1261,7 @@ session_print_profile :: proc(session: ^Session) {
 		lfm3_print_profile(engine)
 	case ^Qwen4_Vk_Engine:
 		qwen4_print_profile(engine)
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
-		// Timings need the Vulkan backend.
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 	}
 }
 
@@ -1482,7 +1548,8 @@ inkling2_cpu_session_vocabulary :: proc(t: ^testing.T) {
 	testing.expect(t, model.inkling2_backend_select(.Auto).backend == .Cpu)
 	testing.expect(t, model.inkling2_backend_select(.Cpu).backend == .Cpu)
 	testing.expect(t, model.inkling2_backend_select(.Vulkan).backend == .None)
-	testing.expect(t, cache_types_error(.Inkling2, {cache_type_k = .F16}) != "")
+	testing.expect(t, cache_types_error(.Inkling2, {cache_type_k = .F16, cache_type_v = .Q4_0}) == "")
+	testing.expect(t, cache_types_error(.Inkling2, {cache_type_v = .BF16}) != "")
 }
 
 @(test)

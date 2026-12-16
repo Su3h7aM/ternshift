@@ -3,7 +3,11 @@ import quant_decode;
 import matvec_core;
 import subgroups;
 
-enum Mode { Dense, Indexed, ExpertDown, ExpertGateUp, GateUp, Conv }
+// ExpertRows is ExpertDown for a plan whose input rows differ per entry: the
+// weights start at the entry's `gate` offset and the input row is its
+// `input_row` (rows of `arg3` values), so a fused gate_up matrix reads each
+// token's row in place instead of a copy per route.
+enum Mode { Dense, Indexed, ExpertDown, ExpertGateUp, GateUp, Conv, ExpertRows }
 enum Width { Dynamic, M1, M2, M3, M4, M5 }
 enum Layout { Row4, Rows1, Rows4, Rows16 }
 
@@ -509,6 +513,10 @@ fn run_m1(
 			log2 = pc.arg3 & 31;
 		}
 	}
+	// ExpertRows is decided at link time, so the other variants compile as before.
+	const if GemvSpec.Op == .ExpertRows {
+		log2 = pc.arg4;
+	}
 	let lanes: u32 = 1 << log2;
 	let group_row = wg.id.x * (64 >> log2) + (lane >> log2);
 	let lane_unit = lane & (lanes - 1);
@@ -582,6 +590,12 @@ fn run_m1(
 			} else const if FMT == .Q8_0 || FMT == .BF16 {
 				silu_rows = pc.arg3 >> 8;
 			}
+		}
+		const if GemvSpec.Op == .ExpertRows {
+			let entry = (pc.arg2 + wg.id.y) * 5;
+			weight_base = aux[entry] * 16;
+			input_base = (aux[entry + 4] * pc.arg3) >> 2;
+			output_base = aux[entry + 3] * pc.arg5;
 		}
 
 		let bases: [array; 4]u32;
@@ -804,6 +818,12 @@ fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup
 		weight_base = cs.aux[entry + 2];
 		input_base = (slot * pc.arg3) >> 2;
 		output_base = slot * pc.arg5;
+	} else const if GemvSpec.Op == .ExpertRows {
+		log2 = pc.arg4;
+		let entry = (pc.arg2 + wg.id.y) * 5;
+		weight_base = cs.aux[entry];
+		input_base = (cs.aux[entry + 4] * pc.arg3) >> 2;
+		output_base = cs.aux[entry + 3] * pc.arg5;
 	}
 	let lane = wg.thread.id.x;
 	let lanes: u32 = 1 << log2;

@@ -137,7 +137,7 @@ test_std_checks :: proc(t: ^testing.T) {
 
 @(test)
 test_library_modules_check :: proc(t: ^testing.T) {
-	for name in ([?]string{"subgroups", "norm_core", "reduce", "rope", "topk", "quant_decode", "gemm_core", "gemm_dense", "gemm_expert"}) {
+	for name in ([?]string{"subgroups", "norm_core", "reduce", "rope", "topk", "quant_decode", "gemm_core", "gemm_dense", "gemm_expert", "route_plan"}) {
 		world, ok := load_unit(t, name)
 		defer free_world(world)
 		testing.expectf(t, ok, "module '%s' did not check", name)
@@ -339,7 +339,7 @@ const GRID_LEN: u32 = 1;
 test_kernel_corpus_checks :: proc(t: ^testing.T) {
 	kernels := [?]string {
 		"argmax", "attn_gqa", "attn_qsa", "gather", "gdn", "gdn_verify", "gemm", "gemv", "gemv_split", "hc", "hc_rows",
-		"moe_combine", "moe_plan", "moe_route", "norm", "norm_scalar", "ple", "qk_norm_rope",
+		"moe_bucket", "moe_combine", "moe_plan", "moe_route", "norm", "norm_scalar", "ple", "qk_norm_rope",
 	}
 	for name in kernels {
 		world: World

@@ -30,26 +30,41 @@ kv() {
 mapfile -t kv_f16 < <(kv F16)
 mapfile -t kv_runtime < <(kv Runtime)
 mapfile -t kv_q8_0 < <(kv Q8_0)
-link_attn_variants attn_gqa_prefill prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}"
-link_attn_variants attn_gqa_prefill_values prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}"
-link_attn_variants attn_gqa_prefill_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "${kv_f16[@]}"
-link_attn_variants attn_gqa_decode decode "$gqa_sbc" "${kv_f16[@]}"
-link_attn_variants attn_gqa_split split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition "${kv_f16[@]}"
+# ext BIAS SINK GATE: the attn_core::AttnExt hooks. LFM3 and Qwen4 link
+# ext_none; Inkling2 links ext_rel (relative-bias table, sink logit, per-element gate).
+ext() {
+  printf '%s\n' "--feature=attn_core::AttnExt.Bias=$1" "--feature=attn_core::AttnExt.Sink=$2" "--feature=attn_core::AttnExt.Gate=$3"
+}
+mapfile -t ext_none < <(ext None None Head)
+mapfile -t ext_rel < <(ext Table Logit Element)
+split4=(--feature=SplitGqa.Stage=Partition --feature=SplitGqa.Heads=Four)
+link_attn_variants attn_gqa_prefill prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_values prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_decode decode "$gqa_sbc" "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_split split_decode "$gqa_sbc" "${split4[@]}" "${kv_f16[@]}" "${ext_none[@]}"
 # Other KV cache formats (--cache-type-k/-v): one variant per kernel reads every
 # format through attn_core's runtime format dispatch. Linking with another
 # KvSpec specializes a kernel to one K/V format pair with no dispatch.
-link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_runtime[@]}"
-link_attn_variants attn_gqa_decode_typed decode "$gqa_sbc" "${kv_runtime[@]}"
-link_attn_variants attn_gqa_split_typed split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition "${kv_runtime[@]}"
-link_attn_variants attn_gqa_split_q8_0 split_decode "$gqa_sbc" --feature=SplitGqa.Stage=Partition "${kv_q8_0[@]}"
-link_attn attn_gqa_merge split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge
+link_attn_variants attn_gqa_prefill_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_runtime[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_decode_typed decode "$gqa_sbc" "${kv_runtime[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_split_typed split_decode "$gqa_sbc" "${split4[@]}" "${kv_runtime[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_split_q8_0 split_decode "$gqa_sbc" "${split4[@]}" "${kv_q8_0[@]}" "${ext_none[@]}"
+link_attn attn_gqa_merge split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge --feature=SplitGqa.Heads=Four "${ext_none[@]}"
+# Inkling2: relative-bias table, sink and per-element gate on the shared kernels.
+# Split decode needs 128-wide heads and 3 query heads per KV head.
+link_attn_variants attn_gqa_prefill_rel prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_f16[@]}" "${ext_rel[@]}"
+link_attn_variants attn_gqa_prefill_rel_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 "${kv_f16[@]}" "${ext_rel[@]}"
+link_attn_variants attn_gqa_prefill_rel_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime "${kv_runtime[@]}" "${ext_rel[@]}"
+split3=(--feature=SplitGqa.Stage=Partition --feature=SplitGqa.Heads=Three)
+link_attn_variants attn_gqa_split_rel_gqa3 split_decode "$gqa_sbc" "${split3[@]}" "${kv_f16[@]}" "${ext_rel[@]}"
+link_attn_variants attn_gqa_split_rel_gqa3_typed split_decode "$gqa_sbc" "${split3[@]}" "${kv_runtime[@]}" "${ext_rel[@]}"
+link_attn attn_gqa_merge_rel split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge --feature=SplitGqa.Heads=Three "${ext_rel[@]}"
 link_attn_variants attn_qsa main "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants attn_qsa_mask mask_attention "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants qk_norm_rope main "$SBC_DIR/qk_norm_rope.sbc" "${kv_f16[@]}"
 link_attn_variants qk_norm_rope_typed main "$SBC_DIR/qk_norm_rope.sbc" "${kv_runtime[@]}"
 # Relative-bias GQA with sinks and clipped queries (Inkling2): prep clips Q and R
-# and stores K/V, attend runs decode and prefill (one workgroup per token and head).
+# and stores K/V for the attn_gqa *_rel variants.
 link_attn_variants attn_rel_prep prep "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"
 link_attn_variants attn_rel_prep_typed prep "$SBC_DIR/attn_rel.sbc" "${kv_runtime[@]}"
-link_attn_variants attn_rel attend "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"
-link_attn_variants attn_rel_typed attend "$SBC_DIR/attn_rel.sbc" "${kv_runtime[@]}"

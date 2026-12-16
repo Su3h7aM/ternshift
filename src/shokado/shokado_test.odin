@@ -174,6 +174,7 @@ test_sbc_only_imports :: proc(t: ^testing.T) {
 		"third_party/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/quant_decode.bento",
 		"shaders/lib/norm_core.bento", "shaders/lib/reduce.bento", "shaders/lib/rope.bento",
 		"shaders/lib/attn_core.bento", "shaders/lib/matvec_core.bento", "shaders/lib/gemm_core.bento",
+		"shaders/lib/route_plan.bento",
 		"shaders/kernels/gdn.bento", "shaders/kernels/hc_rows.bento", "shaders/kernels/moe_plan.bento",
 		"shaders/kernels/norm.bento", "shaders/kernels/attn_qsa.bento",
 	}

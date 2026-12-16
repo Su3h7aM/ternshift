@@ -705,6 +705,13 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 	start := 0
 	if len(state.cached) < len(prompt) && serve_has_prefix(prompt, state.cached[:]) {
 		start = len(state.cached)
+	} else if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
+		for start < min(len(prompt)-1, len(state.cached)) && prompt[start] == state.cached[start] {
+			start += 1
+		}
+		if start < engine.host.oldest_snapshot {
+			start = 0
+		}
 	} else if serve_checkpoint_usable(&state.checkpoint, prompt) {
 		if len(state.checkpoint.tokens) == len(prompt) && serve_checkpoint_restore(&state.checkpoint, session) {
 			clear(&state.cached)

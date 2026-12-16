@@ -33,6 +33,8 @@ struct DecodeParams {
 	freq_base:    f32,
 	eps:          f32,
 	splits:       u32,
+	// AttnExt Bias Table: values per (token, head) row of `rel_table`.
+	rel_rows:     u32,
 }
 
 struct DecodeBindings {
@@ -438,7 +440,9 @@ feature PrefillSpec {
 // The runtime-width path reuses tile_kv for K then V. Dim128 keeps the
 // cache in LDS as KvChunks (two words per 4 values) to fit twice as many
 // full-precision queries; it serves every K and V format with a chunk form
-// and the others take the runtime-width path.
+// and the others take the runtime-width path. Both paths take the
+// attn_core::AttnExt hooks: `sinks` and `rel_table` are read only by the
+// Sink Logit and Bias Table variants.
 
 struct PrefillBindings {
 	[[immediate(0)]] pc:        DecodeParams,
@@ -447,6 +451,8 @@ struct PrefillBindings {
 	[[storage(2)]]   k_data:    [array; _]u32,
 	[[storage(3)]]   v_data:    [array; _]u32,
 	[[storage(4)]]   gate_data: [array; _]f32,
+	[[storage(5)]]   sinks:     [array; _]f32,
+	[[storage(6)]]   rel_table: [array; _]f32,
 }
 
 const BQ: u32 = 32;
@@ -564,6 +570,14 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		}
 		let peak = f32x4 { attn_core::NEG_INF, attn_core::NEG_INF, attn_core::NEG_INF, attn_core::NEG_INF };
 		let mass = zero;
+		const if attn_core::AttnExt.Sink == .Logit {
+			const for let offset: u32 = 0; offset < 4; offset += 1 {
+				thread if row + offset < cs.pc.n_tokens {
+					peak[offset] = attn_core::sink_logit(.Logit, &cs.sinks, (row + offset) * cs.pc.n_head + head);
+					mass[offset] = 1.0;
+				}
+			}
+		}
 		let acc0 = zero;
 		let acc1 = zero;
 		let acc2 = zero;
@@ -593,7 +607,16 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			const for let offset: u32 = 0; offset < 4; offset += 1 {
 				let pos = cs.pc.start_pos + row + offset;
 				let visible = pos <= last && start + lane <= pos && (window == 0 || pos - (start + lane) < window);
-				scores[offset] = visible ? scores[offset] * cs.pc.scale : attn_core::NEG_INF;
+				const if attn_core::AttnExt.Bias == .Table {
+					let score = attn_core::NEG_INF;
+					thread if visible {
+						let table_row = ((row + offset) * cs.pc.n_head + head) * cs.pc.rel_rows;
+						score = std::fma(scores[offset], cs.pc.scale, attn_core::score_bias(.Table, &cs.rel_table, table_row, pos - (start + lane), cs.pc.rel_rows));
+					}
+					scores[offset] = score;
+				} else {
+					scores[offset] = visible ? scores[offset] * cs.pc.scale : attn_core::NEG_INF;
+				}
 			}
 			let next = std::max(peak, reduce_prefill4(scores, true, tid, &weights));
 			let corr = std::exp2((peak - next) * attn_core::LOG2E);
@@ -621,13 +644,26 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		const for let offset: u32 = 0; offset < 4; offset += 1 {
 			thread if row + offset < cs.pc.n_tokens {
 				let index = (row + offset) * cs.pc.n_head + head;
-				let gate: f32 = 1.0;
-				if cs.pc.has_gate != 0 {
-					gate = 1.0 / (1.0 + std::exp(-cs.gate_data[index]));
+				const if attn_core::AttnExt.Gate == .Element {
+					let inv_mass = 1.0 / mass[offset];
+					let elem = index * 128 + lane * 4;
+					let gate = f32x4 {
+						attn_core::out_gate(.Element, 1, cs.gate_data[elem]),
+						attn_core::out_gate(.Element, 1, cs.gate_data[elem + 1]),
+						attn_core::out_gate(.Element, 1, cs.gate_data[elem + 2]),
+						attn_core::out_gate(.Element, 1, cs.gate_data[elem + 3]),
+					} * inv_mass;
+					cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * gate.xy;
+					cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * gate.zw;
+				} else {
+					let gate: f32 = 1.0;
+					if cs.pc.has_gate != 0 {
+						gate = 1.0 / (1.0 + std::exp(-cs.gate_data[index]));
+					}
+					let scale = gate / mass[offset];
+					cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * scale;
+					cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * scale;
 				}
-				let scale = gate / mass[offset];
-				cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * scale;
-				cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * scale;
 			}
 		}
 		return;
@@ -684,6 +720,15 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	let rsum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let acc_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let acc_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	const if attn_core::AttnExt.Sink == .Logit {
+		const for let r: u32 = 0; r < 4; r += 1 {
+			let sink_row = row_base + lwave * 4 + r;
+			thread if sink_row < n_tokens {
+				rmax[r] = attn_core::sink_logit(.Logit, &cs.sinks, sink_row * cs.pc.n_head + head);
+				rsum[r] = 1.0;
+			}
+		}
+	}
 
 	let pos_first = cs.pc.start_pos + row_base;
 	let first_key: u32 = 0;
@@ -739,8 +784,21 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let pos1 = cs.pc.start_pos + row1;
 		let vis0 = row0 < n_tokens && key_abs <= pos0 && (cs.pc.swa_window == 0 || pos0 - key_abs < cs.pc.swa_window);
 		let vis1 = row1 < n_tokens && key_abs <= pos1 && (cs.pc.swa_window == 0 || pos1 - key_abs < cs.pc.swa_window);
-		let score0 = vis0 ? s0 * cs.pc.scale : attn_core::NEG_INF;
-		let score1 = vis1 ? s1 * cs.pc.scale : attn_core::NEG_INF;
+		let score0: f32;
+		let score1: f32;
+		const if attn_core::AttnExt.Bias == .Table {
+			score0 = attn_core::NEG_INF;
+			score1 = attn_core::NEG_INF;
+			thread if vis0 {
+				score0 = std::fma(s0, cs.pc.scale, attn_core::score_bias(.Table, &cs.rel_table, (row0 * cs.pc.n_head + head) * cs.pc.rel_rows, pos0 - key_abs, cs.pc.rel_rows));
+			}
+			thread if vis1 {
+				score1 = std::fma(s1, cs.pc.scale, attn_core::score_bias(.Table, &cs.rel_table, (row1 * cs.pc.n_head + head) * cs.pc.rel_rows, pos1 - key_abs, cs.pc.rel_rows));
+			}
+		} else {
+			score0 = vis0 ? s0 * cs.pc.scale : attn_core::NEG_INF;
+			score1 = vis1 ? s1 * cs.pc.scale : attn_core::NEG_INF;
+		}
 
 		// Row max over the 32 keys of the tile, exchanged across the two halves of the 64-lane group.
 		let tmax0 = reduce32_max(score0, tid, key, &red_scratch);
@@ -850,8 +908,10 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let out_row = row_base + lwave * 4 + r;
 		thread if out_row < n_tokens {
 			let gate_scale: f32 = 1.0;
-			if cs.pc.has_gate != 0 {
-				gate_scale = 1.0 / (1.0 + std::exp(-cs.gate_data[out_row * cs.pc.n_head + head]));
+			const if attn_core::AttnExt.Gate == .Head {
+				if cs.pc.has_gate != 0 {
+					gate_scale = 1.0 / (1.0 + std::exp(-cs.gate_data[out_row * cs.pc.n_head + head]));
+				}
 			}
 			let rs = rsum.w;
 			let aa = acc_a.w;
@@ -862,7 +922,14 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			let inv_sum = gate_scale / rs;
 			let out_base = (out_row * cs.pc.n_head + head) * head_dim;
 			thread if dim_a < head_dim {
-				cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * inv_sum, ab * inv_sum };
+				const if attn_core::AttnExt.Gate == .Element {
+					let inv_mass = 1.0 / rs;
+					let gate_a = attn_core::out_gate(.Element, 1, cs.gate_data[out_base + dim_a]) * inv_mass;
+					let gate_b = attn_core::out_gate(.Element, 1, cs.gate_data[out_base + dim_a + 1]) * inv_mass;
+					cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * gate_a, ab * gate_b };
+				} else {
+					cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * inv_sum, ab * inv_sum };
+				}
 			}
 		}
 	}
@@ -870,8 +937,14 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 
 enum Stage { Partition, Merge }
 
+// Query heads per KV head: Four (LFM3, Qwen4) or Three (Inkling2). Every
+// lane keeps 4 head components; with Three the fourth stays zero and is
+// never stored.
+enum GroupHeads { Four, Three }
+
 feature SplitGqa {
 	Stage: Stage,
+	Heads: GroupHeads,
 }
 
 // The partition stage of a single-token decode with `pc.fused` set also does
@@ -894,9 +967,13 @@ struct SplitBindings {
 	[[storage(8)]] query_norm: [array; _]f32,
 	[[storage(9)]] key_norm: [array; _]f32,
 	[[storage(10)]] rope_factors: [array; _]f32,
+	[[storage(11)]] sinks: [array; _]f32,
+	[[storage(12)]] rel_table: [array; _]f32,
 }
 
+// Head components per lane; `group_heads` of them are live.
 const HEADS_PER_KV: u32 = 4;
+
 const HEAD_DIM: u32 = 128;
 const PAIRS_PER_HEAD: u32 = 64;
 const ROW_STRIDE: u32 = PAIRS_PER_HEAD + 1;
@@ -934,7 +1011,11 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 	let lane = wg.thread.id.x;
 	let neg_inf = std::uint_bits_to_float(0xff800000);
 	let row = wg.id.z;
-	let heads = cs.pc.n_head_kv * HEADS_PER_KV;
+	let group_heads = HEADS_PER_KV;
+	const if SplitGqa.Heads == .Three {
+		group_heads = 3;
+	}
+	let heads = cs.pc.n_head_kv * group_heads;
 	let row_head = row * heads;
 	const if SplitGqa.Stage == .Partition {
 		let scratch: workgroup [array; 64]f32x4;
@@ -942,7 +1023,7 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 		let key_row: workgroup [array; 256]f32;
 		let value_row: workgroup [array; 256]f32;
 		let kv_head = wg.id.x;
-		let first_head = kv_head * HEADS_PER_KV;
+		let first_head = kv_head * group_heads;
 		let query_base = (row_head + first_head) * HEAD_DIM;
 		let pos = cs.pc.start_pos + row;
 		let visible = pos + 1;
@@ -953,6 +1034,8 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, HEAD_DIM);
 		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, HEAD_DIM);
 		let fused = cs.pc.fused != 0;
+		// Bias Table row of the group's first query head.
+		let table_row = (row_head + first_head) * cs.pc.rel_rows;
 
 		workgroup if fused {
 			// The split whose range ends at the newest key owns it.
@@ -961,8 +1044,10 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 			let x0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 			let x1 = x0;
 			const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-				x0[head] = cs.query[query_base + head * HEAD_DIM + lane];
-				x1[head] = cs.query[query_base + head * HEAD_DIM + lane + 64];
+				const if SplitGqa.Heads == .Four || head < 3 {
+					x0[head] = cs.query[query_base + head * HEAD_DIM + lane];
+					x1[head] = cs.query[query_base + head * HEAD_DIM + lane + 64];
+				}
 			}
 			let k0: f32 = 0.0;
 			let k1: f32 = 0.0;
@@ -1025,19 +1110,27 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 			let elem = (lane & 31) * 4;
 			let query = attn_core::GroupedQuery {};
 			const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-				let at = head * HEAD_DIM + elem;
-				let q = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-				if fused {
-					q = f32x4 { query_rows[at], query_rows[at + 1], query_rows[at + 2], query_rows[at + 3] };
+				const if SplitGqa.Heads == .Four || head < 3 {
+					let at = head * HEAD_DIM + elem;
+					let q = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+					if fused {
+						q = f32x4 { query_rows[at], query_rows[at + 1], query_rows[at + 2], query_rows[at + 3] };
+					} else {
+						let base = query_base + at;
+						q = f32x4 { cs.query[base], cs.query[base + 1], cs.query[base + 2], cs.query[base + 3] };
+					}
+					q *= query_scale;
+					query.lo[head] = q.x;
+					query.hi[head] = q.y;
+					query.lo_next[head] = q.z;
+					query.hi_next[head] = q.w;
 				} else {
-					let base = query_base + at;
-					q = f32x4 { cs.query[base], cs.query[base + 1], cs.query[base + 2], cs.query[base + 3] };
+					// The dead fourth head of a 3-head group: zero, not undefined.
+					query.lo[head] = 0.0;
+					query.hi[head] = 0.0;
+					query.lo_next[head] = 0.0;
+					query.hi_next[head] = 0.0;
 				}
-				q *= query_scale;
-				query.lo[head] = q.x;
-				query.hi[head] = q.y;
-				query.lo_next[head] = q.z;
-				query.hi_next[head] = q.w;
 			}
 			// Two keys per subgroup half and step where the K and V decode
 			// still fits 64 VGPRs (4 waves per SIMD on Wave64 GCN, measured
@@ -1046,15 +1139,35 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 			let partial: attn_core::GroupedPartial;
 			const if (attn_core::KvSpec.Key == .F16 || attn_core::KvSpec.Key == .BF16 || attn_core::KvSpec.Key == .Q8_0 || attn_core::KvSpec.Key == .Q4_0 || attn_core::KvSpec.Key == .Q4_1) &&
 				(attn_core::KvSpec.Value == .F16 || attn_core::KvSpec.Value == .BF16 || attn_core::KvSpec.Value == .Q8_0 || attn_core::KvSpec.Value == .Q4_0 || attn_core::KvSpec.Value == .Q4_1) {
-				partial = attn_core::paired_partition(
-					2, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
-					&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
-				);
+				const if attn_core::AttnExt.Bias == .Table {
+					partial = attn_core::paired_partition(
+						2, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
+						&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
+						.Table, group_heads, &cs.rel_table, table_row, cs.pc.rel_rows, pos,
+					);
+				} else {
+					// No table: pass a bound buffer so the variant keeps its 11 bindings.
+					partial = attn_core::paired_partition(
+						2, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
+						&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
+						.None, group_heads, &cs.query, 0, 0, 0,
+					);
+				}
 			} else {
-				partial = attn_core::paired_partition(
-					1, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
-					&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
-				);
+				const if attn_core::AttnExt.Bias == .Table {
+					partial = attn_core::paired_partition(
+						1, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
+						&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
+						.Table, group_heads, &cs.rel_table, table_row, cs.pc.rel_rows, pos,
+					);
+				} else {
+					// No table: pass a bound buffer so the variant keeps its 11 bindings.
+					partial = attn_core::paired_partition(
+						1, attn_core::KvSpec.Key, attn_core::KvSpec.Value, query,
+						&cs.keys, &cs.values, lane, cs.pc.kv_ring_mask, first, end, k_layout, v_layout,
+						.None, group_heads, &cs.query, 0, 0, 0,
+					);
+				}
 			}
 			// Merge the two halves. An empty half keeps the finite NEG_INF
 			// peak and no mass, so it gets weight 0.
@@ -1072,11 +1185,13 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 			// Paired lanes own the consecutive pairs `2 * lane` and `2 * lane + 1`.
 			thread if lane < 32 {
 				const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-					let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
-					cs.partials[base + 2 * lane] = f32x2 { lo[head], hi[head] };
-					cs.partials[base + 2 * lane + 1] = f32x2 { lo_next[head], hi_next[head] };
-					thread if lane == 0 {
-						cs.partials[base + PAIRS_PER_HEAD] = f32x2 { natural_peak[head], mass[head] };
+					const if SplitGqa.Heads == .Four || head < 3 {
+						let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+						cs.partials[base + 2 * lane] = f32x2 { lo[head], hi[head] };
+						cs.partials[base + 2 * lane + 1] = f32x2 { lo_next[head], hi_next[head] };
+						thread if lane == 0 {
+							cs.partials[base + PAIRS_PER_HEAD] = f32x2 { natural_peak[head], mass[head] };
+						}
 					}
 				}
 			}
@@ -1084,25 +1199,43 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 		}
 		let queries: [array; 2]attn_core::GroupedQuery;
 		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-			let at = head * HEAD_DIM + 2 * lane;
-			if fused {
-				queries[0].lo[head] = query_rows[at];
-				queries[0].hi[head] = query_rows[at + 1];
+			const if SplitGqa.Heads == .Four || head < 3 {
+				let at = head * HEAD_DIM + 2 * lane;
+				if fused {
+					queries[0].lo[head] = query_rows[at];
+					queries[0].hi[head] = query_rows[at + 1];
+				} else {
+					queries[0].lo[head] = cs.query[query_base + at];
+					queries[0].hi[head] = cs.query[query_base + at + 1];
+				}
 			} else {
-				queries[0].lo[head] = cs.query[query_base + at];
-				queries[0].hi[head] = cs.query[query_base + at + 1];
+				queries[0].lo[head] = 0.0;
+				queries[0].hi[head] = 0.0;
 			}
 		}
-		let partial = attn_core::grouped_partition_with(
-			1, 1, 64, attn_core::KvSpec.Key, attn_core::KvSpec.Value, queries,
-			&cs.keys, &cs.values, &cs.gate, &scratch,
-			lane, cs.pc.kv_ring_mask, false, 0, first, end, SCALE, k_layout, v_layout,
-		)[0];
+		let partial: attn_core::GroupedPartial;
+		const if attn_core::AttnExt.Bias == .Table {
+			partial = attn_core::grouped_partition_with(
+				1, 1, 64, attn_core::KvSpec.Key, attn_core::KvSpec.Value, queries,
+				&cs.keys, &cs.values, &cs.gate, &scratch,
+				lane, cs.pc.kv_ring_mask, false, 0, first, end, SCALE, k_layout, v_layout,
+				.Table, group_heads, &cs.rel_table, table_row, cs.pc.rel_rows, pos,
+			)[0];
+		} else {
+			partial = attn_core::grouped_partition_with(
+				1, 1, 64, attn_core::KvSpec.Key, attn_core::KvSpec.Value, queries,
+				&cs.keys, &cs.values, &cs.gate, &scratch,
+				lane, cs.pc.kv_ring_mask, false, 0, first, end, SCALE, k_layout, v_layout,
+				.None, group_heads, &cs.query, 0, 0, 0,
+			)[0];
+		}
 		const for let head: u32 = 0; head < HEADS_PER_KV; head += 1 {
-			let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
-			cs.partials[base + lane] = f32x2 { partial.lo[head], partial.hi[head] };
-			thread if lane == 0 {
-				cs.partials[base + PAIRS_PER_HEAD] = f32x2 { partial.peak[head], partial.mass[head] };
+			const if SplitGqa.Heads == .Four || head < 3 {
+				let base = ((row_head + first_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+				cs.partials[base + lane] = f32x2 { partial.lo[head], partial.hi[head] };
+				thread if lane == 0 {
+					cs.partials[base + PAIRS_PER_HEAD] = f32x2 { partial.peak[head], partial.mass[head] };
+				}
 			}
 		}
 	} else {
@@ -1134,6 +1267,12 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 				peak = std::max(peak, merged_stats[column + part * MERGE_COLUMNS].x);
 			}
 			mass = 0.0;
+			// The sink joins the softmax once, here: mass but no value.
+			const if attn_core::AttnExt.Sink == .Logit {
+				let sink = attn_core::sink_logit(.Logit, &cs.sinks, row_head + head);
+				peak = std::max(peak, sink);
+				mass = attn_core::sink_mass(.Logit, sink, peak);
+			}
 			output = f32x2 { 0.0, 0.0 };
 			const for let part: u32 = 0; part < MERGE_PARTS; part += 1 {
 				let index = column + part * MERGE_COLUMNS;
@@ -1143,10 +1282,19 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 				output = std::fma(merged_values[index], f32x2 { weight, weight }, output);
 			}
 			let scale = 1.0 / mass;
-			if cs.pc.has_gate != 0 {
-				scale /= 1.0 + std::exp(-std::uint_bits_to_float(cs.gate[row_head + head]));
+			let out_index = (row_head + head) * PAIRS_PER_HEAD + pair;
+			const if attn_core::AttnExt.Gate == .Element {
+				let gate = f32x2 {
+					attn_core::out_gate(.Element, 1, std::uint_bits_to_float(cs.gate[2 * out_index])),
+					attn_core::out_gate(.Element, 1, std::uint_bits_to_float(cs.gate[2 * out_index + 1])),
+				};
+				cs.output[out_index] = output * gate * scale;
+			} else {
+				if cs.pc.has_gate != 0 {
+					scale /= 1.0 + std::exp(-std::uint_bits_to_float(cs.gate[row_head + head]));
+				}
+				cs.output[(row_head + head) * PAIRS_PER_HEAD + pair] = output * scale;
 			}
-			cs.output[(row_head + head) * PAIRS_PER_HEAD + pair] = output * scale;
 		}
 	}
 }

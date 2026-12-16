@@ -1,6 +1,7 @@
 import std;
 import subgroups;
 import topk;
+import route_plan;
 
 feature RouteSpec {
 	Mode: RouteMode,
@@ -310,70 +311,51 @@ fn route_resident(
 	}
 }
 
-fn plan_quotient(value: u32, divisor: u32, reciprocal: u32) -> u32 {
-	let (_, estimate) = std::mul_extended(value, reciprocal);
-	return estimate + ((value - estimate * divisor) >= divisor ? 1 : 0);
-}
-
-const INVALID: u32 = 0xffffffff;
-const CPU_CLASS: u32 = 0xfffffffe;
+const INVALID: u32 = route_plan::INVALID;
+const CPU_CLASS: u32 = route_plan::CPU;
 
 // plan_tail folds the decode-graph residency plan (moe_plan single mode)
-// into the route workgroup. Lane arithmetic mirrors moe_plan exactly:
-// classes are packed per workgroup tile of 64, ranks are prefix counts over
-// the tile, and chunk dispatch counts accumulate across tiles (top_k <= 64
-// here, so a single tile covers every route and the accumulation branch of
-// the original never runs).
+// into the route workgroup through the same route_plan helpers: classes are
+// packed per workgroup tile of 64, ranks are prefix counts over the tile
+// (top_k <= 64 here, so a single tile covers every route).
+//
+// Single-token GPU-resident decode (Inkling2, `moe_route_sigmoid_fused`,
+// one workgroup): `chunks` = 1 with every resident slab in chunk 0, `stride_words`,
+// `up_offset_words` (0 for a fused gate_up matrix) and `down_offset_words`
+// in 16-byte units, `stream_chunk` >= `chunks` to send misses to the CPU
+// list. Each GPU route gets one PlanEntry (gate, up, down, slot = GPU rank,
+// input_row = 0) for gemv ExpertGateUp/ExpertRows and ExpertDown,
+// `gpu_weights` its weight and the GPU and CPU counts after `top_k`,
+// `readback` the miss count, validity and (expert, weight) misses, and
+// `layer_ready[layer + 1]` 1 only when every route is resident and valid.
 fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _]u32, residency: &storage [array; _]i32, expert_table: &storage [array; _]PlanEntry, indirect: &storage [array; _]u32, gpu_weights: &storage [array; _]u32, readback: &storage [array; _]u32, layer_ready: &storage [array; _]u32, lane: u32) {
 	let classes: workgroup [array; 64]u32;
 	let route_count = pc.top_k;
 	let base = pc.layer * (2 + 3 * route_count);
 	let ids_base = base + 2 + 2 * route_count;
 	let stream_chunk: u32 = pc.stream_chunk < pc.chunks ? pc.stream_chunk : INVALID;
-	let gpu_count: u32 = 0;
-	let cpu_count: u32 = 0;
-	let stream_count: u32 = 0;
-	let valid: u32 = 1;
+	let miss_class = stream_chunk < CPU_CLASS ? stream_chunk : CPU_CLASS;
 	// One 64-wide tile: route_count experts are within the workgroup.
 	let class = INVALID;
 	let expert = INVALID;
 	let offset: u32 = 0;
 	thread if lane < route_count {
 		expert = ids[lane];
-		thread if expert < pc.experts {
-			let slab = residency[pc.layer * pc.experts + expert];
-			thread if slab < 0 {
-				if stream_chunk < CPU_CLASS {
-					class = stream_chunk;
-				} else {
-					class = CPU_CLASS;
-				}
-			} else {
-				let slab_id = slab as u32;
-				let chunk = plan_quotient(slab_id, pc.slabs_per_chunk, pc.slab_reciprocal);
-				thread if chunk < pc.chunks {
-					class = chunk;
-					offset = (slab_id - chunk * pc.slabs_per_chunk) * pc.stride_words;
-				}
-			}
-		}
+		let location = route_plan::locate(residency, pc.layer, pc.experts, expert,
+			pc.chunks, pc.slabs_per_chunk, pc.slab_reciprocal, pc.stride_words, miss_class);
+		class = location.class;
+		offset = location.offset;
 	}
 	classes[lane] = class;
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-	let chunk_rank: u32 = 0;
-	let gpu_rank = gpu_count;
-	let cpu_rank = cpu_count;
-	workgroup for let rank: u32 = 0; rank < route_count; rank += 1 {
-		let previous = classes[rank];
-		let before = rank < lane;
-		chunk_rank += before && previous == class ? 1 : 0;
-		gpu_rank += before && previous < CPU_CLASS ? 1 : 0;
-		cpu_rank += before && previous == CPU_CLASS ? 1 : 0;
-		gpu_count += previous < CPU_CLASS ? 1 : 0;
-		cpu_count += previous == CPU_CLASS ? 1 : 0;
-		stream_count += stream_chunk < CPU_CLASS && previous == stream_chunk ? 1 : 0;
-		valid &= previous == INVALID ? 0 : 1;
-	}
+	let ranks = route_plan::prefix_ranks(&classes, route_count, lane, class, stream_chunk, route_plan::Totals { 0, 0, 0, 1 });
+	let chunk_rank = ranks.chunk;
+	let gpu_rank = ranks.gpu;
+	let cpu_rank = ranks.cpu;
+	let gpu_count = ranks.totals.gpu;
+	let cpu_count = ranks.totals.cpu;
+	let stream_count = ranks.totals.stream;
+	let valid = ranks.totals.valid;
 	thread if lane < route_count {
 		let weight = result[lane];
 		readback[ids_base + lane] = expert;
@@ -400,10 +382,7 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 		}
 	}
 	for let chunk: u32 = lane; chunk < pc.chunks; chunk += 64 {
-		let count: u32 = 0;
-		for let rank: u32 = 0; rank < route_count; rank += 1 {
-			count += classes[rank] == chunk ? 1 : 0;
-		}
+		let count = route_plan::class_count(&classes, route_count, chunk);
 		let args = chunk * 6;
 		indirect[args] = pc.gate_groups;
 		indirect[args + 1] = count;

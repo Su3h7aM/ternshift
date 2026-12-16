@@ -59,6 +59,8 @@ Lfm3_Attn_Params :: struct #packed {
 	freq_base:    f32,
 	eps:          f32,
 	splits:       u32,
+	// attn_gqa AttnExt Bias Table row length; 0 for LFM3.
+	rel_rows:     u32,
 }
 
 @(private)
@@ -81,7 +83,7 @@ Lfm3_Embed_Params :: struct #packed {
 
 #assert(size_of(Lfm3_RMS_Norm_Params) == 16)
 #assert(size_of(Lfm3_QK_Params) == 48)
-#assert(size_of(Lfm3_Attn_Params) == 68)
+#assert(size_of(Lfm3_Attn_Params) == 72)
 #assert(size_of(Lfm3_Shortconv_Params) == 12)
 #assert(size_of(Lfm3_Count_Params) == 4)
 #assert(size_of(Lfm3_Embed_Params) == 8)

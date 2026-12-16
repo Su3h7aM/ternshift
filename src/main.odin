@@ -172,7 +172,8 @@ options:
       LFM3 supports f32, f16, bf16, q8_0, q4_0, q4_1, q5_0, q5_1 and iq4_nl
       on both backends (defaults: f32 on the CPU, f16 on Vulkan); block types
       need a head size that is a multiple of 32. Qwen4 supports only f16.
-      Inkling2 supports only f32.
+      Inkling2 supports f16 (default), f32, q8_0 and q4_0 on Vulkan and
+      only f32 on CPU. Block types require head sizes divisible by 32.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
   --prefetch-router-q8 is experimental and off by default. For Qwen4 Vulkan

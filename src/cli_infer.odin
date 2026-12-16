@@ -314,9 +314,9 @@ command_run :: proc(args: []string) {
 	}
 	mtp_drafts := option_mtp_drafts(&options)
 	draft_path, use_dflash := options.named["draft-model"]
-	if use_dflash && (draft_path == "" || device == .Vk || !greedy_decode_params(params) ||
+	if use_dflash && (draft_path == "" || !greedy_decode_params(params) ||
 	   mtp_drafts > 0 || "draft" in options.named) {
-		fail("--draft-model requires a path and greedy Inkling2 CPU decoding without --draft or --mtp")
+		fail("--draft-model requires a path and greedy Inkling2 decoding without --draft or --mtp")
 	}
 	drafts, draft_failure := parse_draft_count(&options, "draft", model.LFM3_VK_SPEC_MAX_M - 1)
 	if draft_failure != "" {
@@ -499,7 +499,7 @@ command_run :: proc(args: []string) {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
 				if use_dflash {
 					step := metrics_step_begin(session, .Decode)
-					queue_len = model.dflash_round(&session.inkling2, &session.dflash, next, queue[:limit], stop_tokens[:])
+					queue_len = session_dflash_round(session, next, queue[:limit], stop_tokens[:])
 					if queue_len == 0 {
 						fail("DFlash verification failed")
 					}
@@ -640,12 +640,12 @@ greedy_decode_params :: proc(params: model.Sampler_Params) -> bool {
 }
 
 // greedy_on_device reports whether decode can take the device argmax path: an
-// LFM3 or Qwen4 Vulkan session with greedy sampling settings.
+// LFM3, Inkling2 or Qwen4 Vulkan session with greedy sampling settings.
 @(private)
 greedy_on_device :: proc(session: ^Session, params: model.Sampler_Params) -> bool {
 	on_gpu := false
 	#partial switch engine in session.engine {
-	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine:
+	case ^Lfm3_Vk_Engine, ^Qwen4_Vk_Engine, ^Inkling2_Vk_Engine:
 		on_gpu = true
 	}
 	return on_gpu && greedy_decode_params(params)

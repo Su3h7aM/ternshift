@@ -103,6 +103,72 @@ export feature KvSpec {
 	Value: KvFormat,
 }
 
+// Score and output extensions of the attention kernels, picked at link time.
+// The LFM3 and Qwen4 variants link None/None/Head and compile as before.
+//   Bias Table: score(q, key at distance d) += table[row + d] for d < rows,
+//     where `table` holds the relative-position logits of every (token,
+//     query head) as rows of `rel_rows` values: [token][head][rel_rows]
+//     (Inkling2 computes it with one GEMM of the clipped relative queries
+//     against the relative bias table).
+//   Sink Logit: the softmax also runs over one extra logit per (token, query
+//     head), `sinks[token * heads + head]`, that adds mass but no value.
+//   Gate Head: out *= sigmoid(gate[token * heads + head]) when `has_gate`;
+//     Element: out *= sigmoid(gate[(token * heads + head) * dim + d]).
+export enum ScoreBias { None, Table }
+export enum SinkMode { None, Logit }
+export enum OutGate { Head, Element }
+
+export feature AttnExt {
+	Bias: ScoreBias,
+	Sink: SinkMode,
+	Gate: OutGate,
+}
+
+// score_bias is the Bias hook: the natural-log bias of the key at `distance`
+// from the query, read from the query head's table row at `row`.
+export fn score_bias(const bias: ScoreBias, table: &storage [array; _]f32, row: u32, distance: u32, rows: u32) -> f32 {
+	let value: f32 = 0.0;
+	const if bias == .Table {
+		thread if distance < rows {
+			value = table[row + distance];
+		}
+	}
+	return value;
+}
+
+// sink_logit is the Sink hook: the query head's sink logit, or NEG_INF
+// (no mass) without one.
+export fn sink_logit(const sink: SinkMode, sinks: &storage [array; _]f32, index: u32) -> f32 {
+	let value = NEG_INF;
+	const if sink == .Logit {
+		value = sinks[index];
+	}
+	return value;
+}
+
+// sink_mass is the softmax mass of the sink logit relative to `peak`.
+export fn sink_mass(const sink: SinkMode, logit: f32, peak: f32) -> f32 {
+	let value: f32 = 0.0;
+	const if sink == .Logit {
+		value = std::exp(logit - peak);
+	}
+	return value;
+}
+
+// out_gate is the Gate hook: the output scale for the gate logit the mode
+// reads (`has_gate` only matters for Head).
+export fn out_gate(const gate: OutGate, has_gate: u32, logit: f32) -> f32 {
+	let value: f32 = 1.0;
+	const if gate == .Element {
+		value = 1.0 / (1.0 + std::exp(-logit));
+	} else {
+		if has_gate != 0 {
+			value = 1.0 / (1.0 + std::exp(-logit));
+		}
+	}
+	return value;
+}
+
 // Format codes passed by the host for `Runtime`: the quant.KV_Cache_Type
 // ordinals. A head's values are stored as in the GGML type, except that every
 // 32-value block is padded to whole u32 words (the 16-bit scale takes a full
@@ -735,7 +801,7 @@ export fn grouped_partition(
 	return grouped_partition_with(
 		groups, pairs_per_lane, lanes_per_key, key_fmt, value_fmt, queries,
 		keys, values, token_list, scratch, lane, kv_ring_mask, sparse, list_base,
-		first, end, scale, k_layout, v_layout,
+		first, end, scale, k_layout, v_layout, .None, 4, query, 0, 0, 0,
 	);
 }
 
@@ -763,7 +829,9 @@ export fn grouped_query_next(const pairs_per_lane: u32, const lanes_per_key: u32
 }
 
 // grouped_partition_with is grouped_partition with the lanes' query values
-// already loaded (from a normalized row in shared memory, for example).
+// already loaded (from a normalized row in shared memory, for example). With
+// `bias` Table, head h < group_heads (at most 4) of the group adds the score_bias of its
+// table row `table_row + h * table_rows` at distance `newest - key`.
 export fn grouped_partition_with(
 	const groups: u32,
 	const pairs_per_lane: u32,
@@ -779,7 +847,9 @@ export fn grouped_partition_with(
 	sparse: b32, list_base: u32,
 	first: u32, end: u32, scale: f32,
 	k_layout: KvLayout, v_layout: KvLayout,
-) -> [array; 2]GroupedPartial with (simd: std::SimdGroup) requires groups <= 2 {
+	const bias: ScoreBias, group_heads: u32,
+	table: &storage [array; _]f32, table_row: u32, table_rows: u32, newest: u32,
+) -> [array; 2]GroupedPartial with (simd: std::SimdGroup) requires groups <= 2 && (bias == .None || groups == 1) {
 	let partials: [array; 2]GroupedPartial;
 	let neg_inf = std::uint_bits_to_float(0xff800000);
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -832,6 +902,13 @@ export fn grouped_partition_with(
 			} else {
 				score = grouped_score(dot, lane, scratch) * scale;
 			}
+			const if bias == .Table {
+				const for let head: u32 = 0; head < 4; head += 1 {
+					thread if head < group_heads {
+						score[head] += score_bias(bias, table, table_row + head * table_rows, newest - key_index, table_rows);
+					}
+				}
+			}
 			let weights = softmax_weights4(state.peak, score);
 			state.peak = weights.peak;
 			state.mass = std::fma(state.mass, weights.correction, weights.weight);
@@ -859,7 +936,9 @@ export fn grouped_partition_with(
 // (the block update of FlashAttention-2, Dao, arXiv:2307.08691); keys past
 // `end` get no weight instead of being selected out of the state. The query
 // must be pre-multiplied by `scale * LOG2E`: scores and the returned peak are
-// in base 2. Each half of the subgroup returns its own partial state.
+// in base 2. Each half of the subgroup returns its own partial state. With
+// `bias` Table, head h < group_heads adds the score_bias of its table row
+// `table_row + h * table_rows` at distance `newest - key`, in base 2.
 export fn paired_partition(
 	const unroll: u32,
 	const key_fmt: KvFormat,
@@ -869,6 +948,8 @@ export fn paired_partition(
 	values: &storage [array; _]u32,
 	lane: u32, kv_ring_mask: u32, first: u32, end: u32,
 	k_layout: KvLayout, v_layout: KvLayout,
+	const bias: ScoreBias, group_heads: u32,
+	table: &storage [array; _]f32, table_row: u32, table_rows: u32, newest: u32,
 ) -> GroupedPartial with (simd: std::SimdGroup) requires unroll >= 1 && unroll <= 4 {
 	let neg_inf = std::uint_bits_to_float(0xff800000);
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -894,6 +975,14 @@ export fn paired_partition(
 			let dot = std::fma(query.lo, k.xxxx, std::fma(query.hi, k.yyyy, std::fma(query.lo_next, k.zzzz, query.hi_next * k.wwww)));
 			let reduced = std::simdgroup_add(dot, .Reduce, 32);
 			let p = penalty[u];
+			const if bias == .Table {
+				let distance = newest - std::min(item + 2 * u + half, end - 1);
+				const for let head: u32 = 0; head < 4; head += 1 {
+					thread if head < group_heads {
+						reduced[head] = std::fma(score_bias(bias, table, table_row + head * table_rows, distance, table_rows), LOG2E, reduced[head]);
+					}
+				}
+			}
 			score[u] = reduced + f32x4 { p, p, p, p };
 			peak = std::max(peak, score[u]);
 		}

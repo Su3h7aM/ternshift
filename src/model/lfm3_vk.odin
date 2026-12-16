@@ -670,6 +670,8 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 	freq_base:    f32,
 	eps:          f32,
 	splits:       u32,
+	// attn_gqa AttnExt Bias Table row length; 0 for LFM3.
+	rel_rows:     u32,
 }
 
 @(private)
@@ -747,7 +749,7 @@ Lfm3_Vk_Argmax_Params :: struct #packed {
 #assert(size_of(Lfm3_Vk_Rms_Params) == 16)
 #assert(size_of(Lfm3_Vk_Gemv_Params) == 24)
 #assert(size_of(Lfm3_Vk_Qk_Params) == 48)
-#assert(size_of(Lfm3_Vk_Attn_Params) == 68)
+#assert(size_of(Lfm3_Vk_Attn_Params) == 72)
 #assert(size_of(Lfm3_Vk_Conv_Params) == 12)
 #assert(size_of(Lfm3_Vk_In_Proj_Conv_Params) == 24)
 #assert(size_of(Lfm3_Vk_Count_Params) == 4)
@@ -3060,9 +3062,14 @@ lfm3_vk_attn_split_shader :: proc(key_type, value_type: quant.KV_Cache_Type) -> 
 // the most splits any layer takes, which sizes the partials scratch.
 @(private)
 lfm3_vk_attn_split_count :: proc(ex: ^LFM3_Vk_Executor, visible: int, n_head_kv := 1) -> int {
+	return vk_attn_split_count(&ex.ctx.caps, visible, n_head_kv)
+}
+
+@(private)
+vk_attn_split_count :: proc(caps: ^vk.Device_Caps, visible, n_head_kv: int) -> int {
 	requested := (visible + LFM3_VK_ATTN_SPLIT_TARGET_KEYS - 1) / LFM3_VK_ATTN_SPLIT_TARGET_KEYS
 	resident := max(LFM3_VK_ATTN_SPLIT_GROUPS / max(n_head_kv, 1), 1)
-	return min(requested, resident, LFM3_VK_ATTN_SPLIT_MAX, int(ex.ctx.caps.max_compute_workgroup_count[1]))
+	return min(requested, resident, LFM3_VK_ATTN_SPLIT_MAX, int(caps.max_compute_workgroup_count[1]))
 }
 
 @(private)

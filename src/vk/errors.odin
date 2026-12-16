@@ -37,6 +37,8 @@ Vk_Error :: enum u8 {
 	Device_Lost,
 	Submit_Timed_Out,
 	Misaligned_Buffer_Offset,
+	Missing_Expert_Route,
+	Invalid_Expert_Index,
 }
 
 // Returns a stable, human-readable name for `err`.
@@ -62,6 +64,10 @@ vk_error_string :: proc(err: Vk_Error) -> string {
 		return "vkCreateDescriptorPool failed"
 	case .Invalid_Buffer_Size:
 		return "buffer size must be positive"
+	case .Missing_Expert_Route:
+		return "MoE router found no valid expert, check for non-finite router logits"
+	case .Invalid_Expert_Index:
+		return "MoE router returned an out-of-range expert index"
 	case .Buffer_Too_Small:
 		return "buffer is smaller than the transfer"
 	case .Buffer_Create_Failed:

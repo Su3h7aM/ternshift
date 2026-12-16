@@ -32,7 +32,7 @@ Batch_Result :: struct {
 }
 
 command_infer_batch :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "threads", "device", "profile", "draft", NGRAM_OPTION, "cache-type-k", "cache-type-v"})
+	options := options_parse(args, []string{"file", "ctx", "threads", "device", "profile", "draft", "draft-model", NGRAM_OPTION, "cache-type-k", "cache-type-v"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 	request_path := option_string(&options, "file", "")
@@ -43,6 +43,10 @@ command_infer_batch :: proc(args: []string) {
 	drafts, draft_failure := parse_draft_count(&options, "draft", model.LFM3_VK_SPEC_MAX_M - 1)
 	if draft_failure != "" {
 		fail(draft_failure)
+	}
+	draft_path, use_dflash := options.named["draft-model"]
+	if use_dflash && (draft_path == "" || drafts > 0) {
+		fail("--draft-model requires a path and cannot be combined with --draft")
 	}
 	input, read_err := os.read_entire_file(request_path, context.allocator)
 	if read_err != nil {
@@ -59,7 +63,7 @@ command_infer_batch :: proc(args: []string) {
 	session, opened := open_session(
 		path, requested_ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
 		cache_before_load = &cache_before, ngram_path = option_string(&options, NGRAM_OPTION, ""),
-		options = session_options(&options),
+		options = session_options(&options), draft_path = draft_path,
 	)
 	if !opened {
 		os.exit(1)
@@ -166,7 +170,24 @@ run_batch_request :: proc(session: ^Session, request: Batch_Request, im_end: i32
 		logits := prefill_tokens(session, ids, 0)
 		next := argmax_token(logits)
 		eos := session.tokenizer.config.eos_id
-		if spec.ready {
+		if session.dflash.target != nil {
+			drafted, accepted := session.dflash.drafted, session.dflash.accepted
+			if next < 0 || int(next) >= session_vocab_size(session) {
+				fail(fmt.tprintf("%s: invalid greedy token at step 0", request.id))
+			}
+			generated[0] = next
+			result.generated_tokens = 1
+			for next != eos && next != im_end && result.generated_tokens < len(generated) {
+				written := session_dflash_round(session, next, generated[result.generated_tokens:], []i32{eos, im_end})
+				if written == 0 {
+					fail("DFlash verification failed")
+				}
+				result.generated_tokens += written
+				next = generated[result.generated_tokens-1]
+			}
+			result.drafted_tokens = session.dflash.drafted-drafted
+			result.accepted_drafts = session.dflash.accepted-accepted
+		} else if spec.ready {
 			engine := session.engine.(^Lfm3_Vk_Engine)
 			if next < 0 || int(next) >= session_vocab_size(session) {
 				fail(fmt.tprintf("%s: invalid greedy token at step 0", request.id))

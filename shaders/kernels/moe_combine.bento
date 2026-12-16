@@ -1,7 +1,10 @@
 import std;
 
+// Shared: add the gated shared expert (Qwen4). Without it (Inkling2) the
+// shared_expert and shared_gates bindings are never read.
 feature CombineSpec {
 	Batch: b8,
+	Shared: b8,
 }
 
 [[layout(.Std430)]]
@@ -58,8 +61,10 @@ fn main(cs: Bindings) with (d: std::Dispatch, wg: std::WorkGroup) {
 		}
 	}
 	let output_index = token * cs.pc.width + channel;
-	let shared_gate = 1.0 / (1.0 + std::exp(-cs.shared_gates[token]));
-	sum = std::fma(shared_gate, cs.shared_expert[output_index], sum);
+	const if CombineSpec.Shared {
+		let shared_gate = 1.0 / (1.0 + std::exp(-cs.shared_gates[token]));
+		sum = std::fma(shared_gate, cs.shared_expert[output_index], sum);
+	}
 	if has_cpu {
 		sum += cs.cpu_partial[output_index];
 	}

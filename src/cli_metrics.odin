@@ -201,6 +201,8 @@ metrics_attach :: proc(capture: ^Run_Metrics, session: ^Session, options: Metric
 	}
 	capture.options = options
 	switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		capture.ctx = &engine.ctx
 	case ^Lfm3_Vk_Engine:
 		capture.ctx = &engine.exec.ctx
 	case ^Qwen4_Vk_Engine:
@@ -232,6 +234,12 @@ metrics_phase_name :: proc(phase: Metrics_Phase) -> string {
 }
 
 metrics_experts :: proc(session: ^Session) -> Expert_Metrics {
+	if engine, ok := session.engine.(^Inkling2_Vk_Engine); ok {
+		return {
+			resident_hits = engine.resident_hits, resident_misses = engine.total_routes-engine.resident_hits,
+			gpu_assignments = engine.total_routes,
+		}
+	}
 	if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
 		exec := &engine.exec
 		return {

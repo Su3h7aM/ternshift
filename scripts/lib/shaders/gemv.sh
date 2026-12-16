@@ -4,7 +4,7 @@ compile_kernel gemv_split
 link_gemv() {
   local name="$1" format="$2" op="$3" columns="${4:-M1}" geometry="${5:-Row4}"
   local entry=main
-  if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown)$ ]]; then
+  if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown|ExpertRows)$ ]]; then
     entry=aligned_k
   fi
   link_spv_variants "$name" --entry="$entry" \
@@ -19,6 +19,7 @@ for format in "${QUANT_FORMATS[@]}"; do
   link_gemv "$name" "$format" Dense
   link_gemv "gemv_expert_${format,,}_gate_up" "$format" ExpertGateUp
   link_gemv "gemv_expert_${format,,}_down" "$format" ExpertDown
+  link_gemv "gemv_expert_${format,,}_rows" "$format" ExpertRows
   link_gemv "gemv_indexed_${format,,}" "$format" Indexed
   [[ "$format" != F32 ]] || link_gemv qwen4_gemv_f32 "$format" Dense
 done

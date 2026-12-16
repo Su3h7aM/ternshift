@@ -1,0 +1,100 @@
+module route_plan;
+
+import std;
+
+// Shared parts of the MoE dispatch planners (moe_plan, the fused moe_route
+// tail and moe_bucket): where a selected expert lives and the rank of each
+// route among the routes before it.
+//
+// A route's class is the slab chunk that holds its expert (< chunks), the
+// miss class the caller picks for an expert with no slab (a stream chunk, or
+// CPU), or INVALID for an expert id out of range or a slab past the chunks.
+
+export const INVALID: u32 = 0xffffffff;
+export const CPU: u32 = 0xfffffffe;
+
+// quotient is value / divisor with the host's 32-bit reciprocal
+// (floor(2^32 / divisor)) and one correction step.
+export fn quotient(value: u32, divisor: u32, reciprocal: u32) -> u32 {
+	let (_, estimate) = std::mul_extended(value, reciprocal);
+	return estimate + ((value - estimate * divisor) >= divisor ? 1 : 0);
+}
+
+export struct Location {
+	class:  u32,
+	// Offset of the expert's slab in its chunk, in units of `stride`.
+	offset: u32,
+}
+
+// locate looks up `expert` of `layer` in the residency table (slab index per
+// [layer][expert], negative for none). Slabs are grouped `slabs_per_chunk`
+// to a chunk buffer, `stride` apart.
+export fn locate(
+	residency: &storage [array; _]i32, layer: u32, experts: u32, expert: u32,
+	chunks: u32, slabs_per_chunk: u32, slab_reciprocal: u32, stride: u32, miss_class: u32,
+) -> Location {
+	let location = Location { INVALID, 0 };
+	thread if expert < experts {
+		let slab = residency[layer * experts + expert];
+		thread if slab < 0 {
+			location.class = miss_class;
+		} else {
+			let slab_id = slab as u32;
+			let chunk = quotient(slab_id, slabs_per_chunk, slab_reciprocal);
+			thread if chunk < chunks {
+				location.class = chunk;
+				location.offset = (slab_id - chunk * slabs_per_chunk) * stride;
+			}
+		}
+	}
+	return location;
+}
+
+// Totals counts the routes ranked so far: on the GPU (class < CPU), on the
+// CPU, in the stream chunk, and whether every class was valid (1) or not (0).
+export struct Totals {
+	gpu:    u32,
+	cpu:    u32,
+	stream: u32,
+	valid:  u32,
+}
+
+export struct Ranks {
+	// Routes before this lane in the same class, on the GPU and on the CPU,
+	// counting the earlier tiles' `totals` for the last two.
+	chunk:  u32,
+	gpu:    u32,
+	cpu:    u32,
+	totals: Totals,
+}
+
+// prefix_ranks ranks the lane's `class` among the `live` classes of a
+// 64-route tile in `classes` and adds the tile to `totals`. `stream_class`
+// is the class counted as streamed, or a value >= CPU for none. Every lane of
+// the workgroup must call it (`live` is uniform).
+export fn prefix_ranks(
+	classes: &workgroup [array; 64]u32, live: u32, lane: u32, class: u32, stream_class: u32, totals: Totals,
+) -> Ranks {
+	let ranks = Ranks { 0, totals.gpu, totals.cpu, totals };
+	workgroup for let rank: u32 = 0; rank < live; rank += 1 {
+		let previous = classes[rank];
+		let before = rank < lane;
+		ranks.chunk += before && previous == class ? 1 : 0;
+		ranks.gpu += before && previous < CPU ? 1 : 0;
+		ranks.cpu += before && previous == CPU ? 1 : 0;
+		ranks.totals.gpu += previous < CPU ? 1 : 0;
+		ranks.totals.cpu += previous == CPU ? 1 : 0;
+		ranks.totals.stream += stream_class < CPU && previous == stream_class ? 1 : 0;
+		ranks.totals.valid &= previous == INVALID ? 0 : 1;
+	}
+	return ranks;
+}
+
+// class_count counts the `live` routes of a tile in class `class`.
+export fn class_count(classes: &workgroup [array; 64]u32, live: u32, class: u32) -> u32 {
+	let count: u32 = 0;
+	for let rank: u32 = 0; rank < live; rank += 1 {
+		count += classes[rank] == class ? 1 : 0;
+	}
+	return count;
+}

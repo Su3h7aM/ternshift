@@ -9,7 +9,7 @@ import modeldir "../modeldir"
 import tokenizer "../tokenizer"
 
 // Integration tests on the real Inkling-2-Mini GSQ-RCO IQ3_XXS trunk and its
-// DSpark Q8_0 draft. They run on the CPU only and skip unless `mise run test
+// DSpark Q8_0 draft. They skip unless `mise run test
 // --models` is used with TERNSHIFT_MODEL_DIR holding the
 // `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` tree.
 
@@ -75,9 +75,13 @@ inkling2_real_load_and_tokenize :: proc(t: ^testing.T) {
 	testing.expect_value(t, tok.config.eos_id, INKLING2_REAL_EOS)
 	testing.expect_value(t, len(tok.config.tokens), INKLING2_REAL_VOCAB)
 
-	for text in ([]string{INKLING2_REAL_PROMPT, INKLING2_REAL_CHAT}) {
-		ids, encode_err := tokenizer.encode(&tok, text, true)
-		if !testing.expectf(t, encode_err == .None && len(ids) > 0, "encode %q: %v", text, encode_err) {
+	// Plain decode omits control tokens (type 3), so chat markers strip cleanly.
+	Case :: struct {
+		text, decoded: string,
+	}
+	for tc in ([]Case{{INKLING2_REAL_PROMPT, INKLING2_REAL_PROMPT}, {INKLING2_REAL_CHAT, "What is 2+2?"}}) {
+		ids, encode_err := tokenizer.encode(&tok, tc.text, true)
+		if !testing.expectf(t, encode_err == .None && len(ids) > 0, "encode %q: %v", tc.text, encode_err) {
 			continue
 		}
 		defer delete(ids)
@@ -85,7 +89,7 @@ inkling2_real_load_and_tokenize :: proc(t: ^testing.T) {
 			testing.expectf(t, id >= 0 && int(id) < INKLING2_REAL_VOCAB, "id %d outside the vocabulary", id)
 		}
 		decoded, decode_err := tokenizer.decode(&tok, ids, context.temp_allocator)
-		testing.expectf(t, decode_err == .None && decoded == text, "roundtrip %q -> %q (%v)", text, decoded, decode_err)
+		testing.expectf(t, decode_err == .None && decoded == tc.decoded, "roundtrip %q -> %q, want %q (%v)", tc.text, decoded, tc.decoded, decode_err)
 	}
 
 	// Each chat marker is one special token, not split into pieces.
@@ -149,6 +153,18 @@ inkling2_real_dspark_load :: proc(t: ^testing.T) {
 
 @(test)
 inkling2_real_cpu_prefill_decode_smoke :: proc(t: ^testing.T) {
+	inkling2_real_prefill_decode(t, false)
+}
+
+@(test)
+inkling2_real_vk_cpu_parity :: proc(t: ^testing.T) {
+	if modeldir.ENABLED {
+		inkling2_real_prefill_decode(t, true)
+	}
+}
+
+@(private)
+inkling2_real_prefill_decode :: proc(t: ^testing.T, compare_vk: bool) {
 	real: Inkling2_Real
 	if !inkling2_real_open(t, &real) {
 		return
@@ -171,6 +187,16 @@ inkling2_real_cpu_prefill_decode_smoke :: proc(t: ^testing.T) {
 		return
 	}
 	defer inkling2_state_destroy(&state)
+	engine: Inkling2_Vk_Engine
+	if compare_vk {
+		err := inkling2_vk_init(&engine, &real.weights, 8)
+		if !testing.expectf(t, err == .None, "Vulkan setup failed (%v)", err) {
+			return
+		}
+	}
+	defer if compare_vk {
+		inkling2_vk_destroy(&engine)
+	}
 	vocab := real.weights.cfg.n_vocab_unpadded
 	check :: proc(t: ^testing.T, logits: []f32, vocab: int, label: string) -> i32 {
 		testing.expectf(t, len(logits) == vocab, "%s: %d logits, want %d", label, len(logits), vocab)
@@ -186,19 +212,29 @@ inkling2_real_cpu_prefill_decode_smoke :: proc(t: ^testing.T) {
 		return token
 	}
 
-	logits, ok := inkling2_forward(&real.weights, &state, prompt, 0)
-	if !testing.expect(t, ok, "prefill") {
-		return
-	}
-	next := check(t, logits, vocab, "prefill")
-	testing.expect_value(t, state.position, len(prompt))
-	if next < 0 {
-		return
-	}
-	logits, ok = inkling2_forward(&real.weights, &state, []i32{next}, state.position)
-	if testing.expect(t, ok, "decode") {
-		_ = check(t, logits, vocab, "decode")
-		testing.expect_value(t, state.position, len(prompt)+1)
+	next: i32
+	for label in ([2]string{"prefill", "decode"}) {
+		start := state.position
+		input := start == 0 ? prompt : []i32{next}
+		logits, ok := inkling2_forward(&real.weights, &state, input, start)
+		if !testing.expect(t, ok, label) {
+			return
+		}
+		winner := check(t, logits, vocab, label)
+		testing.expect_value(t, state.position, start+len(input))
+		if winner < 0 {
+			return
+		}
+		if compare_vk {
+			actual, err := inkling2_vk_forward(&engine, input, start)
+			if !testing.expectf(t, err == .None, "Vulkan %s failed (%v)", label, err) {
+				return
+			}
+			testing.expect_value(t, check(t, actual, vocab, label), winner)
+		}
+		if start == 0 {
+			next = winner
+		}
 	}
 	piece, _ := tokenizer.decode_token(&tok, next, context.temp_allocator)
 	testing.expectf(t, !strings.contains(piece, "\x00"), "first token %d decodes to %q", next, piece)
