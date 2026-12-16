@@ -35,7 +35,7 @@ import "core:time"
 @(test)
 test_qwen4_spec_mtp_defaults :: proc(t: ^testing.T) {
 	options := qwen4_mtp_options(2)
-	testing.expect_value(t, options.mtp_shortlist_capacity, 0)
+	testing.expect_value(t, options.mtp_shortlist_capacity, QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY)
 	state := Qwen4_Mtp_Vk_State{dims = {width = 2048, ff = 512, experts = 256, top_k_experts = 8}}
 	state.block.ffn_gate_exps.dtype = .Q4_K
 	state.block.ffn_up_exps.dtype = .Q4_K

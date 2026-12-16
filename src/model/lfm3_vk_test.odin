@@ -2301,6 +2301,11 @@ test_lfm3_vk_attn_split_parity :: proc(t: ^testing.T) {
 	vocab := ex.cfg.vocab_size
 	reference := make([]f32, len(positions) * vocab)
 	defer delete(reference)
+	// Pre-grow the KV arena before temporarily zeroing attn_partials below so
+	// KV growth does not rewrite ds_attn_split with a dummy partials binding.
+	if !testing.expect_value(t, lfm3_vk_ensure_kv_capacity(&ex, LONG_POS + 1), LFM3_Vk_Error.None) {
+		return
+	}
 	partials := ex.acts.attn_partials
 	ex.unfused_qk_attn = true
 	split_modes := [2]bool{false, true}
