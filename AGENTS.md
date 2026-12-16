@@ -29,6 +29,7 @@ Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run
 - `src/http`: HTTP/1.1 server with cross-thread streaming responses (from nabla)
 - `src/http/client`: small blocking HTTP/1.1 client for loopback instances, used by the serve router
 - `src/sse`: Server-Sent Events framing (from nabla)
+- `src/mmproj`: external `mmproj*.gguf` projectors, image decoding/preprocessing and the CPU Qwen3-VL ViT encoder
 - `src/chat`: OpenAI request parsing, chat templates and output parsing for `serve`
 
 ## Future portability direction

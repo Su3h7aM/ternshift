@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 flags="-vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
 # shellcheck disable=SC2086
 odin check src $flags
-for package in src/http src/http/client src/sse src/chat src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model src/modeldir src/shokado src/shokado/ir src/shokado/sbc src/shokado/bento src/shokado/link src/shokado/spirv src/shokado/cli; do
+for package in src/http src/http/client src/sse src/chat src/mmproj src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model src/modeldir src/shokado src/shokado/ir src/shokado/sbc src/shokado/bento src/shokado/link src/shokado/spirv src/shokado/cli; do
 	# shellcheck disable=SC2086
 	odin check "$package" $flags -no-entry-point
 done
