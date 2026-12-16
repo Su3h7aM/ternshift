@@ -14,6 +14,7 @@ legacy_row_dot :: proc(t: ^testing.T) {
 		large[index].d = f32(index+1)*0.03125
 		for &code, lane in large[index].qs {
 			code = i8((lane*37+index*11)%256-128)
+			large[index].bsums[lane/16] += i16(code)
 		}
 		copy(small[index].qs[:], large[index].qs[:])
 	}
@@ -34,6 +35,14 @@ legacy_row_dot :: proc(t: ^testing.T) {
 		}
 		weight := Mat_Weight{data = data, dtype = dtype, rows = 1, cols = cols}
 		got := row_dot(weight, len(data), 0, nil, large[:], small[:])
+		if AVX2_KERNELS && (dtype == .Q2_K || dtype == .Q3_K) {
+			want: f64
+			for lane in 0..<cols {
+				want += f64(weights[lane])*f64(acts[lane])
+			}
+			testing.expectf(t, abs(f64(got)-want) <= 1e-6*abs(want), "%v got %v want %v", dtype, got, want)
+			continue
+		}
 		testing.expect_value(t, got, quant.vec_dot_f32_ref(weights[:cols], acts[:cols]))
 	}
 }

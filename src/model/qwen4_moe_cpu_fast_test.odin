@@ -45,6 +45,25 @@ Moe_Cpu_Fixture :: struct {
 @(private)
 moe_cpu_fixture_blocks :: proc(data: []u8, dtype: tensor.DType, salt: int) {
 	#partial switch dtype {
+	case .Q2_K, .Q3_K, .Q2_0:
+		for &value, index in data {
+			value = u8((index*37 + index/11*19 + salt*29)%256)
+		}
+		#partial switch dtype {
+		case .Q2_K:
+			for &block in slice.reinterpret([]quant.Block_Q2_K, data) {
+				block.d = quant.f32_to_f16(0.001)
+				block.dmin = quant.f32_to_f16(0.002)
+			}
+		case .Q3_K:
+			for &block in slice.reinterpret([]quant.Block_Q3_K, data) {
+				block.d = quant.f32_to_f16(0.0005)
+			}
+		case .Q2_0:
+			for &block in slice.reinterpret([]quant.Block_Q2_0, data) {
+				block.d = quant.f32_to_f16(0.01)
+			}
+		}
 	case .Q4_K:
 		for &block, index in slice.reinterpret([]quant.Block_Q4_K, data) {
 			block.d = quant.f32_to_f16(0.0002)
@@ -174,6 +193,12 @@ moe_cpu_fixture_ggml_type :: proc(dtype: tensor.DType) -> gguf.GGML_Type {
 		return .BF16
 	case .Q8_0:
 		return .Q8_0
+	case .Q2_K:
+		return .Q2_K
+	case .Q3_K:
+		return .Q3_K
+	case .Q2_0:
+		return .Q2_0
 	case .Q4_K:
 		return .Q4_K
 	case .Q5_K:
@@ -528,6 +553,14 @@ qwen4_moe_cpu_buckets_match_reference :: proc(t: ^testing.T) {
 	top_k :: 4
 	for dtype in ([]tensor.DType{.Q4_K, .IQ4_XS, .Q5_K}) {
 		qwen4_moe_cpu_check_buckets(t, dtype, dim, ff, experts, top_k)
+	}
+}
+
+@(test)
+qwen4_moe_cpu_low_bit_routes :: proc(t: ^testing.T) {
+	for dtype in ([]tensor.DType{.Q2_K, .Q3_K, .Q2_0}) {
+		qwen4_moe_cpu_check_decode(t, dtype, 256, 256, 4, []int{3, 1}, []f32{0.3, 0.7}, share_down_encoding = true, threads = 4)
+		qwen4_moe_cpu_check_buckets(t, dtype, 256, 256, 4, 2)
 	}
 }
 

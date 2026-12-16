@@ -663,6 +663,8 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	ff := ws.ff
 	blocks_k := tensor.dtype_block_count(.Q8_K, dim)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, dim)
+	gate_kind, _ := cpu.activation_kind(job.block.ffn_gate_exps.dtype)
+	up_kind, _ := cpu.activation_kind(job.block.ffn_up_exps.dtype)
 	for slot in start ..< end {
 		worker := &ws.workers[slot]
 		for {
@@ -717,10 +719,10 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 					}
 					copy(worker.tile_x[valid*dim:][:dim], job.x[token*dim:][:dim])
 					if job.prepared {
-						if blocks_k > 0 {
+						if gate_kind == .Q8_K || up_kind == .Q8_K {
 							copy(worker.scratch.q8_k[valid*blocks_k:][:blocks_k], ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k])
 						}
-						if blocks_q8_0 > 0 {
+						if gate_kind == .Q8_0 || up_kind == .Q8_0 {
 							copy(worker.scratch.q8_0[valid*blocks_q8_0:][:blocks_q8_0], ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0])
 						}
 					}
@@ -812,8 +814,9 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 	tensor.parallel_for(pool, slots, rawptr(&gate_job), qwen4_moe_cpu_gate_body)
 
 	down_dtype := block.ffn_down_exps.dtype
+	down_kind, _ := cpu.activation_kind(down_dtype)
 	prepared := share_down_encoding && len(refs) <= ws.threads &&
-		ws.threads > 1 && tensor.dtype_block_elements(down_dtype) > 1
+		ws.threads > 1 && down_kind != .None
 	if prepared {
 		for expert_slot in 0..<len(refs) {
 			source := ws.expert_swiglu[expert_slot*ws.ff:][:ws.ff]

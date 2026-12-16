@@ -13,10 +13,11 @@ import "../quant"
 // activation block hot across every output row that shares it.
 //
 // These portable kernels are the fallback and the reference the AVX2 tile
-// kernels in quant_dot_avx2_amd64.odin are checked against. The two agree on
-// every intermediate: a block's integer sum is computed exactly and folded into
-// the f32 accumulator once per block, in block order, so a row produces the
-// same bits whether it is computed alone or as part of a four-row tile.
+// kernels in quant_dot_avx2_amd64.odin are checked against. Most kernels fold
+// per-block integer sums in block order; low-bit AVX2 tiles (Q2_K, Q3_K, Q2_0)
+// accumulate across 8 f32 lanes and sum at the end, matching the reference
+// within f32 rounding tolerance while staying bit-identical between single-row
+// and four-row tiles.
 @(private)
 AVX2_KERNELS :: ODIN_ARCH == .amd64 &&
 	intrinsics.has_target_feature("avx2") &&
@@ -46,6 +47,23 @@ dot_decoded_q8 :: proc(
 		}
 	}
 	return sum
+}
+
+@(private)
+dot_low_bit :: proc(data: []u8, acts: []$Activation, $decode: proc(block: $Weight) -> [$Width]f32) -> f32 {
+	weights := slice.reinterpret([]Weight, data)
+	when Activation == f32 {
+		assert(len(weights)*Width == len(acts))
+	} else {
+		assert(len(weights) == len(acts))
+	}
+	when AVX2_KERNELS {
+		result: f32
+		low_bit_tile([1][^]Weight{raw_data(weights)}, len(weights), [1][^]Activation{raw_data(acts)}, &result)
+		return result
+	} else {
+		return dot_decoded_q8(data, acts, decode)
+	}
 }
 
 // Q4_K · Q8_K. Value formula:

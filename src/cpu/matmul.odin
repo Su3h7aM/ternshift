@@ -40,7 +40,6 @@ MAT_TOKENS_PER_TILE :: 8
 MIN_PARALLEL_BYTES :: 1 << 18
 
 // Which activation format a weight type consumes.
-@(private)
 Activation_Kind :: enum u8 {
 	None,
 	Q8_0,
@@ -53,7 +52,6 @@ Matmul_Error :: enum u8 {
 	Unsupported_Dtype,
 }
 
-@(private)
 activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
 	switch dtype {
 	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
@@ -129,9 +127,9 @@ row_dot :: proc(
 	case .Q8_1:
 		return dot_decoded_q8(data, q8_0, quant.dequantize_q8_1)
 	case .Q2_K:
-		return dot_decoded_q8(data, q8_k, quant.dequantize_q2_k)
+		return dot_low_bit(data, q8_k, quant.dequantize_q2_k)
 	case .Q3_K:
-		return dot_decoded_q8(data, q8_k, quant.dequantize_q3_k)
+		return dot_low_bit(data, q8_k, quant.dequantize_q3_k)
 	case .Q4_K:
 		blocks := slice.reinterpret([]quant.Block_Q4_K, data)
 		return dot_q4_k_q8_k(blocks, q8_k)
@@ -190,6 +188,11 @@ row_dot :: proc(
 		}
 		return dot_iq1_m_q8_k(blocks, q8_k)
 	case .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+		when AVX2_KERNELS {
+			if weight.dtype == .Q2_0 {
+				return dot_low_bit(data, act, quant.dequantize_q2_0)
+			}
+		}
 		values: [quant.QK_K]f32
 		sum := f32(0)
 		for start := 0; start < weight.cols; start += len(values) {
@@ -259,6 +262,13 @@ dot_row_group :: proc(
 			dot_bf16_avx2(mat_tile_weight_rows(base, offsets, u16), weight.cols, act_ptrs, dst)
 		case .Q8_0:
 			dot_q8_0_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q8_0), len(q8_0[0]), q8_ptrs, dst)
+		case .Q2_0:
+			assert(weight.cols%64 == 0)
+			dot_low_bit_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q2_0), weight.cols/64, act_ptrs, dst)
+		case .Q2_K:
+			dot_low_bit_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q2_K), len(q8_k[0]), k_ptrs, dst)
+		case .Q3_K:
+			dot_low_bit_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q3_K), len(q8_k[0]), k_ptrs, dst)
 		case .Q4_K:
 			dot_q4_k_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q4_K), len(q8_k[0]), k_ptrs, dst)
 		case .Q5_K:
@@ -292,8 +302,8 @@ dot_row_group :: proc(
 					dot_iq1_m_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_M), len(q8_k[0]), k_ptrs, dst)
 				}
 			}
-		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1, .Q2_K, .Q3_K,
-		     .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1,
+		     .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q8_K:
 			for lane in 0..<TL {
 				for row in 0..<MAT_ROWS_PER_TILE {
 					out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])
