@@ -91,6 +91,18 @@ inkling2_tensor :: proc(loader: ^Inkling2_Loader, role: string, cols: int, rows 
 		return {}
 	}
 	name := fmt.tprintf("%s%s.%s", loader.prefix, role, suffix)
+	if suffix == "weight" {
+		for kind in ([]string{"scale", "input_scale"}) {
+			if kind == "scale" && (role == "ffn_gate_up_exps" || role == "ffn_down_exps") {
+				continue
+			}
+			scale := fmt.tprintf("%s%s.%s", loader.prefix, role, kind)
+			if _, present := gguf.find_tensor(loader.file, scale); present {
+				loader.failure = fmt.tprintf("unsupported weight scaling tensor %s", scale)
+				return {}
+			}
+		}
+	}
 	info, found := gguf.find_tensor(loader.file, name)
 	if !found {
 		if suffix == "weight" {

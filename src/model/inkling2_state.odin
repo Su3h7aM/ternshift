@@ -4,9 +4,13 @@ import "core:mem"
 import "../cpu"
 import "../tensor"
 
+INKLING2_ROLLBACK_DEPTH :: 8
+INKLING2_CACHE_LIMIT :: 8 << 30
+
 Inkling2_Slot :: struct {
 	keys, values: []f32,
 	history: [4][]f32,
+	snapshots, evicted: []f32,
 	capacity: int,
 }
 
@@ -17,6 +21,8 @@ Inkling2_State :: struct {
 	slots: []Inkling2_Slot,
 	tokens: []i32,
 	position: int,
+	oldest_snapshot: int,
+	draft: ^DFlash_State,
 	tap: proc(user: rawptr, position, visit: int, input: []f32),
 	tap_user: rawptr,
 	cur, prelude, blocks, bank, mixed, message, branch, result, expert: []f32,
@@ -46,6 +52,18 @@ inkling2_state_init :: proc(state: ^Inkling2_State, weights: ^Inkling2_Weights, 
 	physical := len(weights.layers)
 	core := cfg.core_end-cfg.core_start
 	count := physical+(cfg.passes-1)*core
+	remaining := INKLING2_CACHE_LIMIT/size_of(f32)
+	for index in 0..<count {
+		layer_id := index < physical ? index : cfg.core_start+(index-physical)%core
+		layer := &weights.layers[layer_id]
+		kv := layer.kv_heads*layer.dim
+		rows := layer.swa ? min(capacity, cfg.window)+INKLING2_ROLLBACK_DEPTH : capacity
+		remaining -= 2*(kv+cfg.width)*(cfg.conv-1)*(1+INKLING2_ROLLBACK_DEPTH)
+		if kv <= 0 || rows > remaining/(2*kv) {
+			return false
+		}
+		remaining -= rows*2*kv
+	}
 	err: mem.Allocator_Error
 	state.slots, err = make([]Inkling2_Slot, count, allocator)
 	if err != nil {
@@ -71,6 +89,16 @@ inkling2_state_init :: proc(state: ^Inkling2_State, weights: ^Inkling2_Weights, 
 		dim = max(dim, layer.dim)
 		kv := layer.kv_heads*layer.dim
 		slot.capacity = layer.swa ? min(capacity, cfg.window) : capacity
+		if slot.capacity < capacity {
+			slot.evicted, err = make([]f32, 2*kv*INKLING2_ROLLBACK_DEPTH, allocator)
+			if err != nil {
+				return false
+			}
+		}
+		slot.snapshots, err = make([]f32, 2*(kv+width)*(cfg.conv-1)*INKLING2_ROLLBACK_DEPTH, allocator)
+		if err != nil {
+			return false
+		}
 		if slot.capacity > max(int)/size_of(f32)/kv {
 			return false
 		}
@@ -119,9 +147,41 @@ inkling2_state_init :: proc(state: ^Inkling2_State, weights: ^Inkling2_Weights, 
 
 inkling2_state_reset :: proc(state: ^Inkling2_State) {
 	state.position = 0
+	state.oldest_snapshot = 0
 	for &slot in state.slots {
 		for history in slot.history {
 			mem.zero_slice(history)
+		}
+	}
+}
+
+@(private)
+inkling2_checkpoint :: proc(slot: ^Inkling2_Slot, position: int, restore_from := -1) {
+	index := position%INKLING2_ROLLBACK_DEPTH
+	offset := index*(len(slot.snapshots)/INKLING2_ROLLBACK_DEPTH)
+	for history in slot.history {
+		saved := slot.snapshots[offset:][:len(history)]
+		if restore_from >= 0 {
+			copy(history, saved)
+		} else {
+			copy(saved, history)
+		}
+		offset += len(history)
+	}
+	if slot.evicted == nil {
+		return
+	}
+	kv := len(slot.keys)/slot.capacity
+	end := restore_from < 0 ? position+1 : min(restore_from, position+slot.capacity)
+	for token in max(slot.capacity, position)..<end {
+		for cache, channel in ([2][]f32{slot.keys, slot.values}) {
+			row := cache[token%slot.capacity*kv:][:kv]
+			saved := slot.evicted[(2*(token%INKLING2_ROLLBACK_DEPTH)+channel)*kv:][:kv]
+			if restore_from >= 0 {
+				copy(row, saved)
+			} else {
+				copy(saved, row)
+			}
 		}
 	}
 }
@@ -130,7 +190,15 @@ inkling2_rollback :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, po
 	if position < 0 || position > state.position {
 		return false
 	}
-	if position != state.position {
+	if position == state.position {
+		return true
+	}
+	if position >= state.oldest_snapshot {
+		for &slot in state.slots {
+			inkling2_checkpoint(&slot, position, state.position)
+		}
+		state.position = position
+	} else {
 		tap := state.tap
 		state.tap = nil
 		defer state.tap = tap

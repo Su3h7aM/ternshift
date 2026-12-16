@@ -115,12 +115,16 @@ inkling2_visit :: proc(
 ) {
 	cfg := &weights.cfg
 	layer := &weights.layers[physical]
+	if state.draft != nil {
+		dflash_capture(state.draft, visit, state.cur)
+	}
 	if state.tap != nil {
 		state.tap(state.tap_user, state.position, visit, state.cur)
 	}
 	offset := ((physical+cfg.block_size-1)/cfg.block_size)*cfg.width
 	inkling2_rms(state.mixed, state.cur)
 	cache := &state.slots[slot]
+	inkling2_checkpoint(cache, state.position)
 	inkling2_attention(state, cfg, layer, cache, state.blocks[:offset], bank)
 	if physical%cfg.block_size == 0 {
 		copy(state.blocks[offset:], state.mixed)
@@ -180,10 +184,14 @@ inkling2_step :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, token:
 		inkling2_visit(weights, state, index, index, visit, nil)
 		visit += 1
 	}
-	if len(logits) > 0 || state.tap != nil {
+	if len(logits) > 0 || state.tap != nil || state.draft != nil {
 		inkling2_rms(state.mixed, state.cur)
 		inkling2_mix(state.branch, state.blocks, state.mixed, inkling2_row(state, weights.output_query), state.scores)
 		cpu.rms_norm(state.branch, state.branch, inkling2_row(state, weights.output_norm), cfg.epsilon)
+		if state.draft != nil {
+			dflash_capture(state.draft, visit, state.branch)
+			dflash_inject(state.draft, state.position)
+		}
 		if state.tap != nil {
 			state.tap(state.tap_user, state.position, visit, state.branch)
 		}
@@ -195,6 +203,7 @@ inkling2_step :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, token:
 		}
 	}
 	state.position += 1
+	state.oldest_snapshot = max(state.oldest_snapshot, state.position-INKLING2_ROLLBACK_DEPTH)
 }
 
 inkling2_forward :: proc(

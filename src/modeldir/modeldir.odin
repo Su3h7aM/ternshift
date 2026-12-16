@@ -45,3 +45,48 @@ resolve :: proc(relative: string) -> string {
 	}
 	return path
 }
+
+// INKLING2_RELS lists where an Inkling-2-Mini trunk may sit under
+// TERNSHIFT_MODEL_DIR: the Hugging Face `owner/repo` tree first, then the bare
+// repo directory.
+INKLING2_RELS :: [2]string{
+	"ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+	"Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+}
+
+// INKLING2_DSPARK_RELS lists where the Inkling-2-Mini DSpark (DFlash) draft
+// may sit, in the same order as INKLING2_RELS.
+INKLING2_DSPARK_RELS :: [2]string{
+	"ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
+	"Inkling-2-Mini-GSQ-RCO-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
+}
+
+// resolve_first returns the first of `candidates` present under
+// TERNSHIFT_MODEL_DIR, or "" after one SKIPPED line naming the first
+// candidate, like `resolve`.
+resolve_first :: proc(candidates: []string) -> string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	if ENABLED {
+		root := os.get_env(ENV, context.temp_allocator)
+		for relative in candidates {
+			if path := join(root, relative); path != "" && os.exists(path) {
+				return path
+			}
+		}
+	}
+	return resolve(candidates[0])
+}
+
+// inkling2_path resolves the Inkling-2-Mini GSQ-RCO IQ3_XXS trunk, or "" to skip.
+inkling2_path :: proc() -> string {
+	rels := INKLING2_RELS
+	return resolve_first(rels[:])
+}
+
+// inkling2_dspark_path resolves the Inkling-2-Mini DSpark Q8_0 draft, or "" to skip.
+inkling2_dspark_path :: proc() -> string {
+	rels := INKLING2_DSPARK_RELS
+	return resolve_first(rels[:])
+}

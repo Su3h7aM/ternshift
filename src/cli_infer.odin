@@ -258,6 +258,7 @@ run_options :: proc(args: []string) -> Options {
 			"slab-limit",
 			"mtp",
 			"draft",
+			"draft-model",
 			SPEC_GATE_OPTION,
 			ADAPTIVE_DEPTH_OPTION,
 			"metrics",
@@ -312,6 +313,11 @@ command_run :: proc(args: []string) {
 		seed           = option_u64(&options, "seed", 1),
 	}
 	mtp_drafts := option_mtp_drafts(&options)
+	draft_path, use_dflash := options.named["draft-model"]
+	if use_dflash && (draft_path == "" || device == .Vk || !greedy_decode_params(params) ||
+	   mtp_drafts > 0 || "draft" in options.named) {
+		fail("--draft-model requires a path and greedy Inkling2 CPU decoding without --draft or --mtp")
+	}
 	drafts, draft_failure := parse_draft_count(&options, "draft", model.LFM3_VK_SPEC_MAX_M - 1)
 	if draft_failure != "" {
 		fail(draft_failure)
@@ -330,6 +336,7 @@ command_run :: proc(args: []string) {
 		path, ctx, threads, device, exec_profile, profile,
 		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
 		qwen4_mtp = mtp_drafts > 0,
+		draft_path = draft_path,
 		qwen4_slab_limit = slab_limit,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
@@ -453,7 +460,7 @@ command_run :: proc(args: []string) {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
-	queue: [max(model.LFM3_VK_CHAIN_MAX_STEPS, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)]i32
+	queue: [max(model.DFLASH_BLOCK, model.LFM3_VK_CHAIN_MAX_STEPS, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)]i32
 	queue_len, queue_head := 0, 0
 	stop_tokens := [2]i32{session.tokenizer.config.eos_id, im_end if chat else -1}
 	pending: i32 = -1
@@ -487,10 +494,17 @@ command_run :: proc(args: []string) {
 		if position >= session.ctx || generated >= max_tokens {
 			break
 		}
-		if spec.ready || chain.ready || prompt_lookup.ready {
+		if spec.ready || chain.ready || prompt_lookup.ready || use_dflash {
 			if queue_head >= queue_len {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
-				if spec.ready {
+				if use_dflash {
+					step := metrics_step_begin(session, .Decode)
+					queue_len = model.dflash_round(&session.inkling2, &session.dflash, next, queue[:limit], stop_tokens[:])
+					if queue_len == 0 {
+						fail("DFlash verification failed")
+					}
+					metrics_step_end(session, .Decode, step, position, queue_len)
+				} else if spec.ready {
 					if generated == 1 {
 						if begin_err := model.qwen4_vk_spec_begin(&spec, prompt_ids, next); begin_err != .None {
 							fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
@@ -558,6 +572,10 @@ command_run :: proc(args: []string) {
 		fmt.eprintln(mtp_acceptance_summary(&spec.stats, model.qwen4_vk_spec_vram_delta_bytes(&spec)))
 		fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(&spec, context.temp_allocator))
 		fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(&spec, context.temp_allocator))
+	}
+	if use_dflash {
+		fmt.eprintfln("DSpark: %d/%d drafts accepted (%.1f%%)", session.dflash.accepted, session.dflash.drafted,
+			100*f64(session.dflash.accepted)/f64(max(1, session.dflash.drafted)))
 	}
 	if prompt_lookup.ready {
 		fmt.eprintfln("Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",

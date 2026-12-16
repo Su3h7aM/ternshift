@@ -275,6 +275,9 @@ Session :: struct {
 	weights:           model.LFM3_Weights,
 	qwen4:             model.Qwen4_Weights,
 	inkling2:          model.Inkling2_Weights,
+	draft_file:        ^gguf.File,
+	draft_weights:     model.DFlash_Weights,
+	dflash:            model.DFlash_State,
 	tokenizer:         tokenizer.Tokenizer,
 	engine:            Engine,
 	exec_profile:      model.Execution_Profile,
@@ -317,6 +320,7 @@ open_session :: proc(
 	qwen4_slab_limit: int = 0,
 	ngram_path: string = "",
 	options: Session_Options = {},
+	draft_path: string = "",
 ) -> (
 	session: ^Session,
 	ok: bool,
@@ -364,6 +368,10 @@ open_session :: proc(
 		return session, false
 	}
 	session.arch = arch
+	if draft_path != "" && arch != .Inkling2 {
+		fmt.eprintln("ternshift: --draft-model requires an Inkling2 target")
+		return session, false
+	}
 	if message := cache_types_error(arch, options); message != "" {
 		fmt.eprintfln("ternshift: %s", message)
 		return session, false
@@ -394,10 +402,25 @@ open_session :: proc(
 		state, err := new(model.Inkling2_State)
 		if err != nil || !model.inkling2_state_init(state, &session.inkling2, session.ctx, resources.threads) {
 			free(state)
-			fmt.eprintfln("ternshift: cannot allocate Inkling2 CPU state")
+			fmt.eprintfln("ternshift: cannot allocate Inkling2 CPU state, reduce --ctx (8 GiB cache limit)")
 			return session, false
 		}
 		session.engine = state
+		if draft_path != "" {
+			session.draft_file, failure = open_cli_model(draft_path, "")
+			if failure == "" {
+				target_tokens, _ := gguf.get_string_array(file, "tokenizer.ggml.tokens")
+				session.draft_weights, failure = model.dflash_weights_load(session.draft_file, &session.inkling2, target_tokens)
+			}
+			if failure != "" {
+				fmt.eprintfln("ternshift: --draft-model: %s", failure)
+				return session, false
+			}
+			if !model.dflash_state_init(&session.dflash, &session.draft_weights, state) {
+				fmt.eprintln("ternshift: cannot allocate DFlash state, check --ctx")
+				return session, false
+			}
+		}
 	case .Lfm3:
 		weights, weights_err := model.lfm3_weights_load(file)
 		if weights_err != .None {
@@ -807,6 +830,11 @@ close_session :: proc(session: ^Session) {
 	tokenizer.destroy(&session.tokenizer)
 	switch engine in session.engine {
 	case ^model.Inkling2_State:
+		if session.dflash.target != nil {
+			model.dflash_state_destroy(&session.dflash)
+		}
+		model.dflash_weights_destroy(&session.draft_weights)
+		gguf.close(session.draft_file)
 		model.inkling2_state_destroy(engine)
 		free(engine)
 	case ^Lfm3_Cpu_Engine:

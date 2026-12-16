@@ -93,7 +93,7 @@ usage:
       [--ngram <file.gguf>]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N] [--chat [--system <text>]]
+      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path>] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
@@ -141,6 +141,9 @@ models:
   MoE executor in run, bench, dump-logits and perplexity; pass the first shard of a split
   model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
   Inkling2 and Inkling2 Loop run on the CPU with --device auto or --device cpu.
+      The CPU cache and rollback buffers are limited to 8 GiB per model.
+  --draft-model <path> uses an Inkling2 DSpark DFlash GGUF for greedy CPU
+      generation in run (seven proposals per block, incompatible with --draft and --mtp).
 
 options:
   --ngram <file.gguf> supplies the second shard of a two-shard Qwen4 model
