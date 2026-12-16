@@ -603,6 +603,7 @@ serve_image_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> ([]f32, htt
 		return nil, .Bad_Request, "the image prompt leaves no context for generation; raise --ctx"
 	}
 	clear(&state.cached)
+	state.checkpoint.valid = false
 	session_reset(session)
 	logits, ok := session_forward_multimodal(session, vision.input)
 	if !ok {
@@ -633,6 +634,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		logits, status, failure = serve_image_prefill(state, job)
 		if status != .OK {
 			serve_finish(job, status, failure)
+			return
+		}
+		if http.server_closing(&state.server) {
+			serve_finish(job, .Service_Unavailable, "the server is shutting down or the client left")
 			return
 		}
 		if job.request.stream {

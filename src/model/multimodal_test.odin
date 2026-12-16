@@ -46,7 +46,8 @@ multimodal_failure_resets_partial_state :: proc(t: ^testing.T) {
 	coords := [][4]int{{4, 4, 4, 4}, {5, 5, 6, 0}, {7, 7, 7, 7}}
 	tokens := []u32{1, 2, 3}
 
-	// Nothing committed: the earlier text state stays as it was.
+	// Execution started and failed even before state.pos advanced: GDN/Vulkan
+	// may already have mutated recurrent state, so the whole state is reset.
 	state: Qwen4_State
 	state.pos = 4
 	state.rope_pos_delta = 3
@@ -54,14 +55,16 @@ multimodal_failure_resets_partial_state :: proc(t: ^testing.T) {
 	state.multimodal = {tokens = tokens, positions = coords, next_rope_pos = 8}
 	state.multimodal_start = 4
 	qwen4_end_multimodal(&state, false)
-	testing.expect_value(t, state.pos, 4)
-	testing.expect_value(t, state.rope_pos_delta, 3)
-	testing.expect(t, state.rope_pool.valid)
+	testing.expect_value(t, state.pos, 0)
+	testing.expect_value(t, state.rope_pos_delta, 0)
+	testing.expect(t, !state.rope_pool.valid)
 	testing.expect_value(t, len(state.multimodal.tokens), 0)
+	testing.expect_value(t, state.multimodal_start, 0)
 
-	// A chunk was committed before the failure: the state is reset so the
-	// rotary offset and pool coordinates cannot drift from the cache.
+	// A chunk was committed before the failure: also resets cleanly.
 	state.pos = 6
+	state.rope_pos_delta = 3
+	state.rope_pool = {4, {1, 2, 3, 0}, true}
 	state.multimodal = {tokens = tokens, positions = coords, next_rope_pos = 8}
 	state.multimodal_start = 4
 	qwen4_end_multimodal(&state, false)

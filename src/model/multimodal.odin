@@ -177,14 +177,15 @@ qwen4_begin_multimodal :: proc(weights: ^Qwen4_Weights, state: ^Qwen4_State, inp
 
 // qwen4_end_multimodal closes a multimodal forward. On success it carries the
 // rotary offset and any partial QSA pool coordinates over to the text that
-// follows. On failure after some chunks were committed, the cache holds rows
-// whose rotary coordinates no later call can reproduce, so the whole state is
-// reset; a failure before any commit leaves the previous state untouched.
+// follows. On failure after execution started, recurrent or KV state may have
+// already been mutated even before state.pos advances, so the whole state is
+// reset. Pre-execution validation failures return before this is called and
+// leave the previous state untouched.
 @(private)
 qwen4_end_multimodal :: proc(state: ^Qwen4_State, success: bool) {
 	if !success {
 		multimodal := len(state.multimodal.positions) > 0 || len(state.multimodal.embed_spans) > 0
-		if multimodal && state.pos != state.multimodal_start {
+		if multimodal {
 			qwen4_state_reset(state)
 			return
 		}
