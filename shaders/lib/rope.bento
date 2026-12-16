@@ -55,12 +55,24 @@ export fn rotate_reduced_row(
 	subgroups::wg_barrier();
 }
 
+// IMROPE (ggml `GGML_ROPE_TYPE_IMROPE`): pair `i` belongs to sector
+// `i % sections`; sector `s` takes height when `s % 3 == 1 && s < h_limit`,
+// width when `s % 3 == 2 && s < w_limit`, time when `s % 3 == 0 && s < t_limit`
+// and the extra axis otherwise. The limits are three times the section sizes.
+export fn imrope_axis(pair: u32, t_limit: u32, h_limit: u32, w_limit: u32, sections: u32) -> u32 {
+	let sector = sections == 0 ? pair : pair % sections;
+	let lane3 = sector % 3;
+	return lane3 == 1 && sector < h_limit ? 1
+		: (lane3 == 2 && sector < w_limit ? 2
+		: (lane3 == 0 && sector < t_limit ? 0 : 3));
+}
+
 export fn rotate_interleaved_row(
 	row: &workgroup [array; 256]f32, lane: u32, coords: &storage [array; _]f32,
-	base: u32, h_limit: u32, w_limit: u32, n_rot: u32, freq_base: f32,
+	base: u32, t_limit: u32, h_limit: u32, w_limit: u32, sections: u32, n_rot: u32, freq_base: f32,
 ) {
 	for let pair: u32 = lane; pair < (n_rot >> 1); pair += 64 {
-		let axis: u32 = pair % 3 == 1 && pair < h_limit ? 1 : (pair % 3 == 2 && pair < w_limit ? 2 : 0);
+		let axis = imrope_axis(pair, t_limit, h_limit, w_limit, sections);
 		rotate_reduced_pair(row, pair, std::float_bits_to_uint(coords[base + axis]), n_rot, freq_base);
 	}
 	subgroups::wg_barrier();

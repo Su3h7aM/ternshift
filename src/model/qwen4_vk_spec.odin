@@ -1056,7 +1056,8 @@ qwen4_vk_spec_parse_shortlist :: proc(value: string, vocab: int) -> int {
 
 @(private)
 qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, token: i32) -> Qwen4_Vk_Spec_Error {
-	if !spec.mtp_ready || spec.mtp.gpu.active == 0 || len(spec.catchup_h) == 0 {
+	if !spec.mtp_ready || spec.mtp.gpu.active == 0 || len(spec.catchup_h) == 0 ||
+	   (spec.state != nil && !qwen4_vk_hybrid_mtp_aligned(&spec.mtp, spec.state)) {
 		return .None
 	}
 	weights := spec.executor.weights
@@ -1175,7 +1176,13 @@ qwen4_vk_spec_begin :: proc(
 		spec.last_mtp_err = .Invalid_Argument
 		return .Mtp
 	}
+	// An image prefill skipped the MTP cache; the reset below must not hide
+	// that, or drafting would run on a cache that misses those rows.
+	prefill_skipped := spec.mtp_ready && spec.mtp.prefill_skipped
 	qwen4_vk_spec_reset(spec)
+	if prefill_skipped {
+		spec.mtp.prefill_skipped = true
+	}
 	if spec.mtp_ready && spec.mtp.gpu.active > 0 && spec.state.pos > 0 && prefilled_pos >= spec.state.pos-1 {
 		spec.mtp.pos = spec.state.pos - 1
 	}
@@ -1242,7 +1249,8 @@ qwen4_vk_spec_round :: proc(
 		return 0, .Invalid_Argument
 	}
 	executor := spec.executor
-	if spec.mtp_ready && spec.mtp.gpu.active > 0 && executor.trunk_enabled && spec.seed_valid &&
+	mtp_live := spec.mtp_ready && qwen4_vk_hybrid_mtp_aligned(&spec.mtp, state)
+	if mtp_live && spec.mtp.gpu.active > 0 && executor.trunk_enabled && spec.seed_valid &&
 	   spec.mtp_origin+spec.mtp.pos+spec.catchup_count != pos-1 {
 		spec.last_mtp_err = .Invalid_Argument
 		return 0, .Mtp
@@ -1260,7 +1268,7 @@ qwen4_vk_spec_round :: proc(
 		if spec.adaptive_depth {
 			mtp_limit = min(mtp_limit, spec.adaptive_mtp_depth)
 		}
-		mtp_cap := spec.enable_mtp && spec.mtp_ready && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
+		mtp_cap := spec.enable_mtp && mtp_live && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
 		if ngram_cap > 0 {
 			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:ngram_cap])
 			if draft_len > 0 {
@@ -1382,7 +1390,7 @@ qwen4_vk_spec_round :: proc(
 				return 0, .Mtp
 			}
 		}
-	} else if source == .Ngram && spec.mtp_ready && spec.mtp.gpu.active > 0 && spec.seed_valid {
+	} else if source == .Ngram && mtp_live && spec.mtp.gpu.active > 0 && spec.seed_valid {
 		qwen4_vk_spec_queue_catchup(spec, spec.h_seed, inputs[0]) or_return
 		if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil {
 			rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)

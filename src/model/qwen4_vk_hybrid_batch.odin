@@ -5414,8 +5414,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}
-	use_mtp := executor.mtp_prefill != nil && !executor.mtp_prefill.prefill_skipped &&
-	           len(state.multimodal.tokens) == 0 && state.rope_pos_delta == 0
+	use_mtp := qwen4_vk_hybrid_mtp_aligned(executor.mtp_prefill, state)
 	if use_mtp && start_pos > 0 && len(tokens) > 0 {
 		hidden := weights.cfg.hc_count * weights.cfg.embedding_length
 		if err := qwen4_mtp_vk_append_kv_host(
@@ -5508,6 +5507,17 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		return nil, .None
 	}
 	return state.scratch.logits, .None
+}
+
+// qwen4_vk_hybrid_mtp_aligned reports whether the MTP head's cache can follow
+// the trunk at this point. It cannot while image rows are being prefilled,
+// after an image prefill skipped it (`prefill_skipped`), or while an image
+// has left a rotary offset (`rope_pos_delta`), because its cache then misses
+// rows and its positions no longer match the trunk's rotary coordinates.
+// Prefill and speculative drafting both use MTP only when this holds.
+qwen4_vk_hybrid_mtp_aligned :: proc(mtp: ^Qwen4_Mtp_Vk_State, state: ^Qwen4_State) -> bool {
+	return mtp != nil && state != nil && !mtp.prefill_skipped &&
+		len(state.multimodal.tokens) == 0 && state.rope_pos_delta == 0
 }
 
 // qwen4_vk_hybrid_verify_batch runs `M = 1..5` speculative tokens at

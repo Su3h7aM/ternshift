@@ -456,12 +456,36 @@ qwen4_gdn_recurrent_update_and_norm_gate_match_reference :: proc(t: ^testing.T) 
 
 @(test)
 qwen4_imrope_section_limits :: proc(t: ^testing.T) {
+	// ggml IMROPE with sections {4,1,1,0}: sectors 0 and 3 are time, 1 height,
+	// 2 width, and 4 and 5 fall past the height/width limits to the extra axis.
 	values := [12]f32{1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0}
-	qwen4_rope_imrope(values[:], {2, 5, 9, 0}, 1, 12, 12, {4, 1, 1, 0}, 1)
-	for angle, pair in ([6]f32{2, 5, 9, 2, 2, 2}) {
+	qwen4_rope_imrope(values[:], {2, 5, 9, 7}, 1, 12, 12, {4, 1, 1, 0}, 1)
+	for angle, pair in ([6]f32{2, 5, 9, 2, 7, 7}) {
 		testing.expect_value(t, values[pair], math.cos_f32(angle))
 		testing.expect_value(t, values[pair+6], math.sin_f32(angle))
 	}
+
+	// Sections {1,2,2,1} total 6, so pairs 6 and 7 wrap to sectors 0 and 1, and
+	// sector 3 is past the time limit 3*1 and takes the extra axis.
+	wrapped: [16]f32
+	for i in 0..<8 {
+		wrapped[i] = 1
+	}
+	qwen4_rope_imrope(wrapped[:], {2, 5, 9, 7}, 1, 16, 16, {1, 2, 2, 1}, 1)
+	for angle, pair in ([8]f32{2, 5, 9, 7, 5, 9, 2, 5}) {
+		testing.expect_value(t, wrapped[pair], math.cos_f32(angle))
+		testing.expect_value(t, wrapped[pair+8], math.sin_f32(angle))
+	}
+
+	axes := [8]int{0, 1, 2, 3, 1, 2, 0, 1}
+	for want, pair in axes {
+		testing.expect_value(t, qwen4_imrope_axis(pair, {1, 2, 2, 1}), want)
+	}
+	// Text positions are equal on every axis and reduce to NEOX; an extra-axis
+	// position that some pair reads breaks the reduction.
+	testing.expect(t, qwen4_imrope_is_neox({4, 4, 4, 4}, 16, {1, 2, 2, 1}))
+	testing.expect(t, !qwen4_imrope_is_neox({4, 4, 4, 0}, 16, {1, 2, 2, 1}))
+	testing.expect(t, qwen4_imrope_is_neox({4, 4, 4, 0}, 64, {11, 11, 10, 0}))
 }
 
 @(test)

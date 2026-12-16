@@ -393,9 +393,43 @@ qwen4_gdn_prepare_ssm_out :: proc(dst, recurrent_output: []f32, n_v_heads, state
 	copy(dst[:n], recurrent_output[:n])
 }
 
-// Applies partial IMRoPE with the Qwen4exp [11,11,10,0] sections. Positions
-// are time/height/width/extra; text positions use equal first three values and
-// therefore reduce exactly to NEOX over the first 64 channels.
+// qwen4_imrope_axis returns the position axis (0 time, 1 height, 2 width,
+// 3 extra) that rotates `pair` under ggml's IMROPE: the pair's sector is
+// `pair % sum(sections)`, and a sector goes to height when `s%3 == 1 &&
+// s < 3*sections[1]`, width when `s%3 == 2 && s < 3*sections[2]`, time when
+// `s%3 == 0 && s < 3*sections[0]`, and to the extra axis otherwise.
+qwen4_imrope_axis :: proc(pair: int, sections: [4]int) -> int {
+	total := sections[0]+sections[1]+sections[2]+sections[3]
+	sector := total > 0 ? pair%total : pair
+	switch {
+	case sector%3 == 1 && sector < 3*sections[1]:
+		return 1
+	case sector%3 == 2 && sector < 3*sections[2]:
+		return 2
+	case sector%3 == 0 && sector < 3*sections[0]:
+		return 0
+	}
+	return 3
+}
+
+// qwen4_imrope_is_neox reports whether every rotated pair reads the same
+// position as the time axis, so IMROPE reduces exactly to NEOX at positions[0].
+// Text tokens carry the same position on all four axes, as in ggml.
+qwen4_imrope_is_neox :: proc(positions: [4]int, n_rot: int, sections: [4]int) -> bool {
+	if positions[0] == positions[1] && positions[0] == positions[2] && positions[0] == positions[3] {
+		return true
+	}
+	for pair in 0..<n_rot/2 {
+		if positions[qwen4_imrope_axis(pair, sections)] != positions[0] {
+			return false
+		}
+	}
+	return true
+}
+
+// Applies partial IMRoPE (ggml `GGML_ROPE_TYPE_IMROPE`) with the model's
+// sections. Positions are time/height/width/extra; text positions are equal
+// on every axis and therefore reduce exactly to NEOX over the rotated channels.
 qwen4_rope_imrope :: proc(
 	x: []f32,
 	positions: [4]int,
@@ -407,18 +441,13 @@ qwen4_rope_imrope :: proc(
 	assert(len(x) >= n_heads*head_dim, "IMRoPE tensor is too short")
 	section_total := sections[0]+sections[1]+sections[2]+sections[3]
 	assert(section_total > 0 && section_total <= n_rot/2, "invalid IMRoPE section sizes")
-	if positions[0] == positions[1] && positions[0] == positions[2] {
+	if qwen4_imrope_is_neox(positions, n_rot, sections) {
 		rope_neox_heads(x, positions[0], n_heads, head_dim, n_rot, freq_base)
 		return
 	}
 	half := n_rot/2
 	for pair in 0..<half {
-		axis := 0
-		if pair%3 == 1 && pair < 3*sections[1] {
-			axis = 1
-		} else if pair%3 == 2 && pair < 3*sections[2] {
-			axis = 2
-		}
+		axis := qwen4_imrope_axis(pair, sections)
 		theta := f32(positions[axis])*math.pow_f32(freq_base, -2.0*f32(pair)/f32(n_rot))
 		cos_theta := math.cos_f32(theta)
 		sin_theta := math.sin_f32(theta)
@@ -454,7 +483,7 @@ qwen4_full_attention_prepare_qk :: proc(
 ) {
 	rms_norm_heads(q, q_weight, n_heads, head_dim, eps)
 	rms_norm_heads(k, k_weight, n_kv_heads, head_dim, eps)
-	if coords[0] != coords[1] || coords[0] != coords[2] {
+	if !qwen4_imrope_is_neox(coords, n_rot, sections) {
 		qwen4_rope_imrope(q, coords, n_heads, head_dim, n_rot, sections, freq_base)
 		qwen4_rope_imrope(k, coords, n_kv_heads, head_dim, n_rot, sections, freq_base)
 		return
@@ -521,7 +550,7 @@ qwen4_qsa_pool_keys :: proc(
 		}
 		rms_norm(pooled[out_base:out_base+head_dim], pooled[out_base:out_base+head_dim], norm_weight[:head_dim], eps)
 		first := positions[pool*kpool]
-		coords := [4]int{first, first, first, 0}
+		coords := [4]int{first, first, first, first}
 		if len(pool_coords) > 0 {
 			coords = pool_coords[pool]
 		}

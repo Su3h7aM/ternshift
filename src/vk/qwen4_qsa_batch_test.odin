@@ -37,9 +37,11 @@ Qwen4_QSA_Batch_Params :: struct #packed {
 	rope_base:   u32,
 	rope_h:      u32,
 	rope_w:      u32,
+	rope_t:      u32,
+	rope_sections: u32,
 }
 
-#assert(size_of(Qwen4_QSA_Batch_Params) == 92)
+#assert(size_of(Qwen4_QSA_Batch_Params) == 100)
 
 QWEN4_QSA_BATCH_TOLERANCE :: f32(1.0e-5)
 QWEN4_QSA_BATCH_LAYERS :: 10

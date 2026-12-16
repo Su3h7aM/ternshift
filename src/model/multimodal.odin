@@ -44,7 +44,7 @@ build_mrope_positions :: proc(dst: [][4]int, tokens: []u32, grids: []Image_Grid,
 			return 0, false
 		}
 		for cursor < grid.start {
-			dst[cursor] = {next, next, next, 0}
+			dst[cursor] = {next, next, next, next}
 			cursor += 1
 			next += 1
 		}
@@ -57,7 +57,7 @@ build_mrope_positions :: proc(dst: [][4]int, tokens: []u32, grids: []Image_Grid,
 		next += max(grid.grid_h, grid.grid_w)
 	}
 	for cursor < len(dst) {
-		dst[cursor] = {next, next, next, 0}
+		dst[cursor] = {next, next, next, next}
 		cursor += 1
 		next += 1
 	}
@@ -121,8 +121,9 @@ qwen4_rope_coords :: proc(state: ^Qwen4_State, pos: int) -> [4]int {
 	if state.rope_pool.valid && state.rope_pool.start == pos {
 		return state.rope_pool.coords
 	}
+	// Text tokens carry the same position on every axis, as ggml broadcasts it.
 	rotary := pos+state.rope_pos_delta
-	return {rotary, rotary, rotary, 0}
+	return {rotary, rotary, rotary, rotary}
 }
 
 @(private)
@@ -174,8 +175,20 @@ qwen4_begin_multimodal :: proc(weights: ^Qwen4_Weights, state: ^Qwen4_State, inp
 	return slice.reinterpret([]i32, input.tokens), true
 }
 
+// qwen4_end_multimodal closes a multimodal forward. On success it carries the
+// rotary offset and any partial QSA pool coordinates over to the text that
+// follows. On failure after some chunks were committed, the cache holds rows
+// whose rotary coordinates no later call can reproduce, so the whole state is
+// reset; a failure before any commit leaves the previous state untouched.
 @(private)
 qwen4_end_multimodal :: proc(state: ^Qwen4_State, success: bool) {
+	if !success {
+		multimodal := len(state.multimodal.positions) > 0 || len(state.multimodal.embed_spans) > 0
+		if multimodal && state.pos != state.multimodal_start {
+			qwen4_state_reset(state)
+			return
+		}
+	}
 	if success && len(state.multimodal.positions) > 0 {
 		ratio := qwen4_state_compress_ratio(&state.cfg)
 		if ratio > 1 && state.pos%ratio != 0 {

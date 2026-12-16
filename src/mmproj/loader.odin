@@ -359,6 +359,11 @@ load_qwen3vl :: proc(p: ^Projector) -> Error {
 	w.pos_grid = v.image_size / v.patch_size
 	w.pos_embd = matrix_view(file, "v.position_embd.weight", w.pos_grid*w.pos_grid, n) or_return
 
+	// Each block needs a dozen tensors, so a block count beyond the tensor
+	// count is a corrupt header; reject it before sizing the allocation.
+	if v.n_layer > len(file.tensors) {
+		return .Bad_Metadata
+	}
 	blocks, alloc_err := make([]Qwen3VL_Block, v.n_layer, a)
 	if alloc_err != nil {
 		return .Out_Of_Memory

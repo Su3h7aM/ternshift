@@ -10,9 +10,9 @@ multimodal_coordinates_and_slices :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, next, 18)
 	expected := [11][4]int{
-		{10, 10, 10, 0}, {11, 11, 11, 0}, {11, 11, 12, 0}, {11, 11, 13, 0},
-		{11, 12, 11, 0}, {11, 12, 12, 0}, {11, 12, 13, 0}, {14, 14, 14, 0},
-		{15, 15, 15, 0}, {15, 16, 15, 0}, {17, 17, 17, 0},
+		{10, 10, 10, 10}, {11, 11, 11, 0}, {11, 11, 12, 0}, {11, 11, 13, 0},
+		{11, 12, 11, 0}, {11, 12, 12, 0}, {11, 12, 13, 0}, {14, 14, 14, 14},
+		{15, 15, 15, 0}, {15, 16, 15, 0}, {17, 17, 17, 17},
 	}
 	testing.expect_value(t, coords, expected)
 	rows: [16]f32
@@ -39,4 +39,51 @@ multimodal_coordinates_and_slices :: proc(t: ^testing.T) {
 	testing.expect(t, !overlap)
 	_, outside := slice_multimodal_input(input, 10, 2)
 	testing.expect(t, !outside)
+}
+
+@(test)
+multimodal_failure_resets_partial_state :: proc(t: ^testing.T) {
+	coords := [][4]int{{4, 4, 4, 4}, {5, 5, 6, 0}, {7, 7, 7, 7}}
+	tokens := []u32{1, 2, 3}
+
+	// Nothing committed: the earlier text state stays as it was.
+	state: Qwen4_State
+	state.pos = 4
+	state.rope_pos_delta = 3
+	state.rope_pool = {4, {1, 2, 3, 0}, true}
+	state.multimodal = {tokens = tokens, positions = coords, next_rope_pos = 8}
+	state.multimodal_start = 4
+	qwen4_end_multimodal(&state, false)
+	testing.expect_value(t, state.pos, 4)
+	testing.expect_value(t, state.rope_pos_delta, 3)
+	testing.expect(t, state.rope_pool.valid)
+	testing.expect_value(t, len(state.multimodal.tokens), 0)
+
+	// A chunk was committed before the failure: the state is reset so the
+	// rotary offset and pool coordinates cannot drift from the cache.
+	state.pos = 6
+	state.multimodal = {tokens = tokens, positions = coords, next_rope_pos = 8}
+	state.multimodal_start = 4
+	qwen4_end_multimodal(&state, false)
+	testing.expect_value(t, state.pos, 0)
+	testing.expect_value(t, state.rope_pos_delta, 0)
+	testing.expect(t, !state.rope_pool.valid)
+	testing.expect_value(t, len(state.multimodal.tokens), 0)
+	testing.expect_value(t, state.multimodal_start, 0)
+}
+
+@(test)
+multimodal_mtp_alignment_gate :: proc(t: ^testing.T) {
+	state: Qwen4_State
+	mtp: Qwen4_Mtp_Vk_State
+	testing.expect(t, qwen4_vk_hybrid_mtp_aligned(&mtp, &state))
+	testing.expect(t, !qwen4_vk_hybrid_mtp_aligned(nil, &state))
+	state.rope_pos_delta = -2
+	testing.expect(t, !qwen4_vk_hybrid_mtp_aligned(&mtp, &state), "image rotary offset")
+	state.rope_pos_delta = 0
+	mtp.prefill_skipped = true
+	testing.expect(t, !qwen4_vk_hybrid_mtp_aligned(&mtp, &state), "skipped MTP prefill")
+	mtp.prefill_skipped = false
+	state.multimodal.tokens = []u32{1}
+	testing.expect(t, !qwen4_vk_hybrid_mtp_aligned(&mtp, &state), "image rows in flight")
 }

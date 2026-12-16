@@ -313,12 +313,15 @@ encode_qwen3vl :: proc(
 	w := &p.qwen3vl
 	work := context.allocator
 	patch, merge, n := cfg.patch_size, cfg.spatial_merge_size, cfg.n_embd
-	if img.width <= 0 || img.height <= 0 || len(img.pixels) < img.width*img.height*3 {
+	if !rgb_buffer_fits(img.width, img.height, img.pixels) {
 		return {}, .Bad_Image
 	}
 
 	factor := patch*merge
-	out_w, out_h := smart_resize_dims(img.width, img.height, factor, cfg.min_pixels, cfg.max_pixels)
+	out_w, out_h, size_ok := smart_resize_dims(img.width, img.height, factor, cfg.min_pixels, cfg.max_pixels)
+	if !size_ok {
+		return {}, .Bad_Image
+	}
 	resized := resize_bicubic_rgb(img, out_w, out_h, work) or_return
 	defer image_destroy(&resized)
 
@@ -356,7 +359,10 @@ encode_qwen3vl :: proc(
 	}
 	take :: proc(list: ^[dynamic][]f32, count: int, allocator: mem.Allocator) -> (buf: []f32, err: Error) {
 		buf = alloc_f32(count, allocator) or_return
-		append(list, buf)
+		if _, append_err := append(list, buf); append_err != nil {
+			delete(buf, allocator)
+			return nil, .Out_Of_Memory
+		}
 		return buf, .None
 	}
 

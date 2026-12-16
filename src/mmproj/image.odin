@@ -18,9 +18,24 @@ MAX_IMAGE_PIXELS :: 1 << 28
 // DEFAULT_MAX_URI_BYTES bounds the decoded payload of a data URI.
 DEFAULT_MAX_URI_BYTES :: 32 * 1024 * 1024
 
+// pixels_fit reports whether `w x h` is a positive size with at most
+// `max_pixels` pixels, checked by division so `w*h` cannot overflow.
+pixels_fit :: proc(w, h, max_pixels: int) -> bool {
+	return w > 0 && h > 0 && max_pixels > 0 && w <= max_pixels / h
+}
+
+// rgb_buffer_fits reports whether `pixels` holds a `w x h` RGB image, checking
+// the size by division before computing `w*h*3`.
+rgb_buffer_fits :: proc(w, h: int, pixels: []u8) -> bool {
+	if w <= 0 || h <= 0 || w > max(int) / 3 / h {
+		return false
+	}
+	return len(pixels) >= w*h*3
+}
+
 // image_make allocates a zeroed `w x h` RGB image.
 image_make :: proc(w, h: int, allocator := context.allocator) -> (Image_RGB, Error) {
-	if w <= 0 || h <= 0 || w > MAX_IMAGE_PIXELS / h {
+	if !pixels_fit(w, h, MAX_IMAGE_PIXELS) {
 		return {}, .Bad_Image
 	}
 	pixels, err := make([]u8, w*h*3, allocator)
@@ -59,6 +74,26 @@ decode_image_bytes :: proc(data: []u8, allocator := context.allocator) -> (out: 
 	if len(data) == 0 {
 		return {}, .Image_Decode_Failed
 	}
+	// Probe the header first so a hostile size is rejected before the decoder
+	// allocates the full pixel buffer.
+	info, info_err := image.load_from_bytes(data, {.info}, context.temp_allocator)
+	if info_err != nil || info == nil {
+		if info != nil {
+			image.destroy(info, context.temp_allocator)
+		}
+		// core:image applies its own MAX_DIMENSIONS cap while reading headers.
+		if general, is_general := info_err.(image.General_Image_Error); is_general &&
+		   general == .Image_Dimensions_Too_Large {
+			return {}, .Image_Too_Large
+		}
+		return {}, .Image_Decode_Failed
+	}
+	info_w, info_h := info.width, info.height
+	image.destroy(info, context.temp_allocator)
+	if !pixels_fit(info_w, info_h, MAX_IMAGE_PIXELS) {
+		return {}, .Image_Too_Large
+	}
+
 	decoded, load_err := image.load_from_bytes(data, {}, context.temp_allocator)
 	if load_err != nil || decoded == nil {
 		if decoded != nil {
@@ -73,9 +108,10 @@ decode_image_bytes :: proc(data: []u8, allocator := context.allocator) -> (out: 
 		return {}, .Image_Decode_Failed
 	}
 	bytes_per_sample := depth / 8
-	if w <= 0 || h <= 0 || w > MAX_IMAGE_PIXELS / h {
+	if w != info_w || h != info_h || !pixels_fit(w, h, MAX_IMAGE_PIXELS) {
 		return {}, .Image_Too_Large
 	}
+	// w*h <= MAX_IMAGE_PIXELS, so w*h*channels*bytes_per_sample (at most 8x) fits.
 	if len(decoded.pixels) < w*h*channels*bytes_per_sample {
 		return {}, .Image_Decode_Failed
 	}
@@ -165,11 +201,23 @@ round_half_even :: proc(x: f64) -> f64 {
 	return r
 }
 
+// MAX_ASPECT_RATIO is the largest long:short side ratio smart_resize accepts,
+// as in the Qwen2/3-VL processor.
+MAX_ASPECT_RATIO :: 200
+
 // smart_resize_dims is Qwen2/3-VL `smart_resize`: the closest size whose sides
 // are multiples of `factor`, keeping the aspect ratio, with the pixel count
-// inside `[min_pixels, max_pixels]`. Each side is at least `factor`.
-smart_resize_dims :: proc(w, h, factor, min_pixels, max_pixels: int) -> (out_w, out_h: int) {
-	assert(w > 0 && h > 0 && factor > 0)
+// inside `[min_pixels, max_pixels]`. Each side is at least `factor`. It fails
+// on invalid inputs, an aspect ratio above MAX_ASPECT_RATIO, or a result
+// outside `max_pixels`.
+smart_resize_dims :: proc(w, h, factor, min_pixels, max_pixels: int) -> (out_w, out_h: int, ok: bool) {
+	if w <= 0 || h <= 0 || factor <= 0 || max_pixels <= 0 {
+		return 0, 0, false
+	}
+	if max(w, h) / min(w, h) > MAX_ASPECT_RATIO ||
+	   (max(w, h) % min(w, h) != 0 && max(w, h) / min(w, h) == MAX_ASPECT_RATIO) {
+		return 0, 0, false
+	}
 	fw, fh, ff := f64(w), f64(h), f64(factor)
 	h_bar := max(ff, round_half_even(fh/ff)*ff)
 	w_bar := max(ff, round_half_even(fw/ff)*ff)
@@ -182,7 +230,14 @@ smart_resize_dims :: proc(w, h, factor, min_pixels, max_pixels: int) -> (out_w, 
 		h_bar = math.ceil(fh*beta/ff)*ff
 		w_bar = math.ceil(fw*beta/ff)*ff
 	}
-	return int(w_bar), int(h_bar)
+	if w_bar > f64(max(int)/2) || h_bar > f64(max(int)/2) {
+		return 0, 0, false
+	}
+	out_w, out_h = int(w_bar), int(h_bar)
+	if !pixels_fit(out_w, out_h, max_pixels) {
+		return 0, 0, false
+	}
+	return out_w, out_h, true
 }
 
 // bicubic_weight is the Keys cubic with a = -0.5, PIL's BICUBIC kernel.
@@ -272,7 +327,7 @@ resize_bicubic_rgb :: proc(
 	out_w, out_h: int,
 	allocator := context.allocator,
 ) -> (out: Image_RGB, err: Error) {
-	if img.width <= 0 || img.height <= 0 || len(img.pixels) < img.width*img.height*3 {
+	if !rgb_buffer_fits(img.width, img.height, img.pixels) {
 		return {}, .Bad_Image
 	}
 	out = image_make(out_w, out_h, allocator) or_return

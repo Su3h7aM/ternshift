@@ -279,22 +279,59 @@ test_image :: proc() -> Image_RGB {
 
 @(test)
 test_smart_resize_dims :: proc(t: ^testing.T) {
-	w, h := smart_resize_dims(1000, 500, 32, 65536, 16777216)
+	w, h, ok := smart_resize_dims(1000, 500, 32, 65536, 16777216)
+	testing.expect(t, ok)
 	testing.expect_value(t, w, 992)
 	testing.expect_value(t, h, 512)
-	w, h = smart_resize_dims(32, 32, 32, 65536, 16777216)
+	w, h, ok = smart_resize_dims(32, 32, 32, 65536, 16777216)
+	testing.expect(t, ok)
 	testing.expect_value(t, w, 256)
 	testing.expect_value(t, h, 256)
-	w, h = smart_resize_dims(8192, 8192, 32, 65536, 16777216)
+	w, h, ok = smart_resize_dims(8192, 8192, 32, 65536, 16777216)
+	testing.expect(t, ok)
 	testing.expect_value(t, w, 4096)
 	testing.expect_value(t, h, 4096)
 	// Python's round: 1.5 -> 2 and 2.5 -> 2.
-	w, h = smart_resize_dims(48, 80, 32, 1, 1 << 30)
+	w, h, ok = smart_resize_dims(48, 80, 32, 1, 1 << 30)
+	testing.expect(t, ok)
 	testing.expect_value(t, w, 64)
 	testing.expect_value(t, h, 64)
-	w, h = smart_resize_dims(3, 2000, 32, 1, 1 << 30)
+	// 200:1 is the widest accepted ratio.
+	w, h, ok = smart_resize_dims(10, 2000, 32, 1, 1 << 30)
+	testing.expect(t, ok)
 	testing.expect_value(t, w, 32)
 	testing.expect(t, h % 32 == 0 && h >= 1984)
+}
+
+@(test)
+test_smart_resize_dims_rejects :: proc(t: ^testing.T) {
+	_, _, ok := smart_resize_dims(3, 2000, 32, 1, 1 << 30)
+	testing.expect(t, !ok, "aspect ratio above 200:1 must fail")
+	_, _, ok = smart_resize_dims(2001, 10, 32, 1, 1 << 30)
+	testing.expect(t, !ok, "200.1:1 must fail")
+	_, _, ok = smart_resize_dims(0, 10, 32, 1, 1 << 30)
+	testing.expect(t, !ok)
+	_, _, ok = smart_resize_dims(10, 10, 0, 1, 1 << 30)
+	testing.expect(t, !ok)
+	// The result must stay inside max_pixels: a 1x200 image cannot shrink
+	// below one 32x32 tile per side, which exceeds a 1024-pixel budget.
+	_, _, ok = smart_resize_dims(1, 200, 32, 1, 1024)
+	testing.expect(t, !ok)
+}
+
+@(test)
+test_pixel_bounds_checks :: proc(t: ^testing.T) {
+	testing.expect(t, pixels_fit(16384, 16384, MAX_IMAGE_PIXELS))
+	testing.expect(t, !pixels_fit(16385, 16384, MAX_IMAGE_PIXELS))
+	testing.expect(t, !pixels_fit(max(int), max(int), MAX_IMAGE_PIXELS))
+	testing.expect(t, !pixels_fit(0, 1, MAX_IMAGE_PIXELS))
+	buf: [12]u8
+	testing.expect(t, rgb_buffer_fits(2, 2, buf[:]))
+	testing.expect(t, !rgb_buffer_fits(2, 3, buf[:]))
+	testing.expect(t, !rgb_buffer_fits(max(int), max(int), buf[:]))
+	img := Image_RGB{width = max(int)/2, height = 4, pixels = buf[:]}
+	_, err := resize_bicubic_rgb(img, 32, 32)
+	testing.expect_value(t, err, Error.Bad_Image)
 }
 
 // Builds a bottom-up 24-bit BMP of a 2x2 image.
@@ -322,6 +359,21 @@ tiny_bmp :: proc() -> [dynamic]u8 {
 	append(&w, 255, 0, 0, 255, 255, 255, 0, 0)
 	append(&w, 0, 0, 255, 0, 255, 0, 0, 0)
 	return w
+}
+
+@(test)
+test_decode_rejects_huge_header :: proc(t: ^testing.T) {
+	// A 2x2 file whose header claims 20000x20000 (4e8 pixels): the header
+	// probe must reject it before the decoder sizes a pixel buffer.
+	bmp := tiny_bmp()
+	defer delete(bmp)
+	for i in 0..<4 {
+		v := u32(20000)
+		bmp[18+i] = u8(v >> uint(8*i))
+		bmp[22+i] = u8(v >> uint(8*i))
+	}
+	_, err := decode_image_bytes(bmp[:])
+	testing.expect_value(t, err, Error.Image_Too_Large)
 }
 
 @(test)

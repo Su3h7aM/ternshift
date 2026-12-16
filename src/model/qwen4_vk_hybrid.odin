@@ -597,9 +597,12 @@ Qwen4_Vk_Hybrid_Qsa_Params :: struct #packed {
 	rope_base:   u32,
 	rope_h:      u32,
 	rope_w:      u32,
+	// IMROPE time limit (3 * sections[0]) and the section total.
+	rope_t:      u32,
+	rope_sections: u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 92)
+#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 100)
 
 @(private)
 Qwen4_Vk_Hybrid_Ple_Params :: struct #packed {
@@ -6828,6 +6831,9 @@ qwen4_vk_qsa_rope :: proc(
 	params.rope_base = u32(capacity)*params.idx_dim
 	params.rope_h = u32(3*state.cfg.rope_sections[1])
 	params.rope_w = u32(3*state.cfg.rope_sections[2])
+	params.rope_t = u32(3*state.cfg.rope_sections[0])
+	sections := state.cfg.rope_sections
+	params.rope_sections = u32(sections[0]+sections[1]+sections[2]+sections[3])
 	if slot == 0 {
 		qwen4_vk_upload_rope(command, state, projection, params.rope_base, first, pos, count)
 	}
@@ -6839,7 +6845,7 @@ qwen4_vk_upload_rope :: proc(command: ^vk.Command, state: ^Qwen4_State, projecti
 	coords: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS+1][4]u32
 	for index in 0 ..< count+1 {
 		row := qwen4_rope_coords(state, index == 0 ? first : pos+index-1)
-		coords[index] = {u32(row[0]), u32(row[1]), u32(row[2]), 0}
+		coords[index] = {u32(row[0]), u32(row[1]), u32(row[2]), u32(row[3])}
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	vulkan.CmdUpdateBuffer(command.buffer, projection.handle, vulkan.DeviceSize(base)*4, vulkan.DeviceSize(count+1)*16, &coords)

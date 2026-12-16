@@ -35,6 +35,9 @@ struct Params {
 	rope_base:   u32,
 	rope_h:      u32,
 	rope_w:      u32,
+	// IMROPE time limit (3 * sections[0]) and the section total.
+	rope_t:      u32,
+	rope_sections: u32,
 }
 
 fn rotate_qsa(
@@ -44,7 +47,7 @@ fn rotate_qsa(
 		rope::rotate_reduced_row(row, lane, pos + pc.rope_delta, pc.n_rot, pc.freq_base);
 	} else {
 		let index = pos < pc.pos_offset ? 0 : pos - pc.pos_offset + 1;
-		rope::rotate_interleaved_row(row, lane, coords, pc.rope_base + 4 * index, pc.rope_h, pc.rope_w, pc.n_rot, pc.freq_base);
+		rope::rotate_interleaved_row(row, lane, coords, pc.rope_base + 4 * index, pc.rope_t, pc.rope_h, pc.rope_w, pc.rope_sections, pc.n_rot, pc.freq_base);
 	}
 }
 
@@ -1007,7 +1010,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 			row_values[d] = v * inv_rms * w;
 		}
 		subgroups::wg_barrier();
-		rotate_qsa(&row_values, lane, &cs.attention_gate, cs.pc.pos_offset, cs.pc);
+		rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset + cs.pc.rope_delta, cs.pc.n_rot, cs.pc.freq_base);
 		workgroup if is_q {
 			for let d: u32 = lane; d < dim; d += 64 {
 				cs.query_data[base + d] = row_values[d];
@@ -1037,7 +1040,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
 			}
 			subgroups::wg_barrier();
-			rotate_qsa(&row_values, lane, &cs.attention_gate, cs.pc.pos_offset, cs.pc);
+			rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset + cs.pc.rope_delta, cs.pc.n_rot, cs.pc.freq_base);
 			for let d: u32 = lane; d < idx_dim; d += 64 {
 				cs.index_query[base + d] = row_values[d];
 			}
@@ -1063,7 +1066,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
 		}
 		subgroups::wg_barrier();
-		rotate_qsa(&row_values, lane, &cs.attention_gate, pool * cs.pc.kpool, cs.pc);
+		rope::rotate_reduced_row(&row_values, lane, pool * cs.pc.kpool + cs.pc.rope_delta, cs.pc.n_rot, cs.pc.freq_base);
 		let out_base = pool * idx_dim;
 		for let d: u32 = lane; d < idx_dim; d += 64 {
 			cs.pool_keys[out_base + d] = row_values[d];
