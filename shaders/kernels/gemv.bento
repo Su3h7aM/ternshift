@@ -741,7 +741,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0);
 		}
 	} else const if FORMAT == .IQ3_XXS || FORMAT == .IQ3_S || FORMAT == .IQ2_XXS || FORMAT == .IQ2_XS || FORMAT == .IQ2_S || FORMAT == .IQ1_S || FORMAT == .IQ1_M ||
-	                FORMAT == .Q4_0 || FORMAT == .Q4_1 || FORMAT == .Q5_0 || FORMAT == .Q5_1 || FORMAT == .Q2_K || FORMAT == .Q3_K || FORMAT == .IQ4_NL || FORMAT == .F16 {
+	                FORMAT == .Q4_0 || FORMAT == .Q4_1 || FORMAT == .Q5_0 || FORMAT == .Q5_1 || FORMAT == .Q2_K || FORMAT == .Q3_K || FORMAT == .IQ4_NL || FORMAT == .F16 ||
+	                FORMAT == .Q2_0 {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_grid(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {

@@ -108,6 +108,22 @@ export fn load_unaligned4(words: &storage [array; _]u32, base: u32, shift: u32) 
 	};
 }
 
+// Two words at a 2-byte-aligned byte offset: three word loads and a funnel
+// (`shift` is 0 or 16), no branch.
+export fn load_unaligned2(words: &storage [array; _]u32, base: u32, shift: u32) -> u32x2 {
+	let first = words[base];
+	let middle = words[base + 1];
+	// The third word is only needed when the field is not word aligned; an
+	// aligned load re-reads `base + 1` so it never runs past the block.
+	let last = words[base + 1 + (shift >> 4)];
+	return u32x2 { funnel_u32(first, middle, shift), funnel_u32(middle, last, shift) };
+}
+
+// An aligned 16-bit field at an even byte offset, without a branch.
+export fn read_u16_even(words: &storage [array; _]u32, byte_off: u32) -> u32 {
+	return (words[byte_off >> 2] >> ((byte_off & 2) * 8)) & 0xffff;
+}
+
 export fn read_u32(words: &storage [array; _]u32, byte_off: u32) -> u32 {
 	let w = byte_off >> 2;
 	let s = (byte_off & 3) * 8;
@@ -978,6 +994,75 @@ export fn stage_q8_1_32(
 	}
 }
 
+// --- 4b'. Q2_0 ---
+
+// Q2_0 blocks are 18 bytes (f16 d, then 64 codes, four per byte, low bits
+// first); the value is d * (code - 1). A 32-value unit is half a block: 8
+// quant bytes at `bbase + 2 + half * 8`. Blocks are only 2-byte aligned, so
+// both words come from a branch-free three-word funnel.
+struct Q2_0Unit {
+	d: f32,
+	q: u32x2,
+}
+
+fn load_q2_0_unit(weights: &storage [array; _]u32, bbase: u32, half: u32) -> Q2_0Unit {
+	let start = bbase + 2 + half * 8;
+	return Q2_0Unit {
+		.d = std::unpack_half2x16(read_u16_even(weights, bbase)).x,
+		.q = load_unaligned2(weights, start >> 2, (start & 2) * 8),
+	};
+}
+
+// Codes `code - 1` for the eight values in the low 16 bits of `bits`.
+fn q2_0_pair(bits: u32) -> Pair4 {
+	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
+	return Pair4 {
+		.v0 = f32x4 { (bits & 3) as f32, ((bits >> 2) & 3) as f32, ((bits >> 4) & 3) as f32, ((bits >> 6) & 3) as f32 } - one,
+		.v1 = f32x4 { ((bits >> 8) & 3) as f32, ((bits >> 10) & 3) as f32, ((bits >> 12) & 3) as f32, ((bits >> 14) & 3) as f32 } - one,
+	};
+}
+
+// `d * (sum(code * x) - sum(x))` over one unit. Field `f` of the four bytes
+// of a word holds values 4b + f, so each field unpacks as one byte vector
+// against the transposed activations.
+export fn dot_q2_0_32(
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	half: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let unit = load_q2_0_unit(weights, bbase, half);
+	let q_sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let x_sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	const for let w: u32 = 0; w < 2; w += 1 {
+		let packed = unit.q[w];
+		const for let field: u32 = 0; field < 4; field += 1 {
+			let column = f32x4 { x[w * 4][field], x[w * 4 + 1][field], x[w * 4 + 2][field], x[w * 4 + 3][field] };
+			q_sum = std::fma(unpack_u8x4((packed >> (field * 2)) & 0x03030303), column, q_sum);
+		}
+		const for let c: u32 = 0; c < 4; c += 1 {
+			x_sum += x[w * 4 + c];
+		}
+	}
+	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
+	return std::fma(unit.d, std::dot(q_sum, one) - std::dot(x_sum, one), acc);
+}
+
+export fn stage_q2_0_32(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	half: u32,
+	first: u32, count: u32,
+) {
+	let unit = load_q2_0_unit(weights, bbase, half);
+	for let l: u32 = first; l < first + count; l += 1 {
+		stage_pair(tile, slot + l * 4, unit.d, q2_0_pair(unit.q[l >> 1] >> ((l & 1) * 16)));
+	}
+}
+
 // --- 4c. Q2_K and Q3_K ---
 
 fn unpack_q2_field(packed: u32, shift: u32) -> f32x4 {
@@ -989,14 +1074,45 @@ fn unpack_q2_field(packed: u32, shift: u32) -> f32x4 {
 	};
 }
 
-fn q3_k_scale(weights: &storage [array; _]u32, bbase: u32, ib: u32) -> f32 {
-	let d = std::unpack_half2x16(read_u16(weights, bbase + 108)).x;
-	let low_byte = read_u8(weights, bbase + 96 + (ib & 7));
+// Q3_K block header after the quants: the 12 packed 6-bit scale bytes as three
+// words and the f16 super-scale. Blocks are 110 bytes, so `bbase` is only
+// 2-byte aligned: four word loads and a funnel fetch all 14 bytes at once.
+struct Q3KScales {
+	packed: u32x3,
+	d: f32,
+}
+
+fn load_q3_k_scales(weights: &storage [array; _]u32, bbase: u32) -> Q3KScales {
+	let base = (bbase + 96) >> 2;
+	let shift = (bbase & 2) * 8;
+	let w = load_u32x4(weights, base);
+	return Q3KScales {
+		.packed = u32x3 { funnel_u32(w.x, w.y, shift), funnel_u32(w.y, w.z, shift), funnel_u32(w.z, w.w, shift) },
+		.d = std::unpack_half2x16(w.w >> shift).x,
+	};
+}
+
+fn q3_k_scale_of(scales: Q3KScales, ib: u32) -> f32 {
+	let low_word = (ib & 4) != 0 ? scales.packed.y : scales.packed.x;
+	let low_byte = (low_word >> ((ib & 3) * 8)) & 0xff;
 	let low = ib < 8 ? (low_byte & 0x0f) : (low_byte >> 4);
-	let extra = read_u8(weights, bbase + 96 + 8 + (ib & 3));
-	let shift = (ib & 12) >> 1;
-	let six = low | (((extra >> shift) & 3) << 4);
-	return d * (((six as i32) - 32) as f32);
+	let extra = (scales.packed.z >> ((ib & 3) * 8)) & 0xff;
+	let six = low | (((extra >> ((ib & 12) >> 1)) & 3) << 4);
+	return scales.d * (((six as i32) - 32) as f32);
+}
+
+// Scales 2u and 2u + 1 of unit `u`: both low nibbles come from one 16-bit
+// pair of the first eight bytes, both high-bit pairs from byte 8 + (u & 1).
+fn q3_k_scale_pair(scales: Q3KScales, u: u32) -> f32x2 {
+	let i = 2 * u;
+	let low_word = (i & 4) != 0 ? scales.packed.y : scales.packed.x;
+	let pair = (low_word >> ((i & 3) * 8)) & 0xffff;
+	let nib = u < 4 ? pair & 0x0f0f : (pair >> 4) & 0x0f0f;
+	let extra = scales.packed.z >> ((i & 3) * 8);
+	let hs = (i & 12) >> 1;
+	let six0 = (nib & 0xff) | (((extra >> hs) & 3) << 4);
+	let six1 = (nib >> 8) | (((extra >> (hs + 8)) & 3) << 4);
+	return f32x2 { ((six0 as i32) - 32) as f32, ((six1 as i32) - 32) as f32 } * scales.d;
 }
 
 fn q3_k_value4(packed: u32, hmask: u32, shift: u32, bit: u32) -> f32x4 {
@@ -1006,6 +1122,10 @@ fn q3_k_value4(packed: u32, hmask: u32, shift: u32, bit: u32) -> f32x4 {
 	return f32x4 { q.x - h.x, q.y - h.y, q.z - h.z, q.w - h.w };
 }
 
+// Q2_K blocks are 84 bytes, so every field is word aligned: the 16 quant bytes
+// of each half load as one u32x4, d and dmin as one word, and the two 4-bit
+// scale/min pairs as one u16. The min folds as `dl * sum(q * x) - mn * sum(x)`
+// per 16 values, as in llama.cpp.
 export fn dot_q2_k_32(
 	weights: &storage [array; _]u32,
 	bbase: u32,
@@ -1014,27 +1134,34 @@ export fn dot_q2_k_32(
 	acc: f32,
 ) -> f32 {
 	let n = (unit & 7) >> 2;
-	let j = unit & 3;
-	let shift = j * 2;
-	let d = std::unpack_half2x16(read_u16(weights, bbase + 80)).x;
-	let dmin = std::unpack_half2x16(read_u16(weights, bbase + 82)).x;
-	let sc0 = read_u8(weights, bbase + n * 8 + 2 * j);
-	let sc1 = read_u8(weights, bbase + n * 8 + 2 * j + 1);
-	let dl0 = d * ((sc0 & 0x0f) as f32);
-	let dl1 = d * ((sc1 & 0x0f) as f32);
-	let mn0 = dmin * ((sc0 >> 4) as f32);
-	let mn1 = dmin * ((sc1 >> 4) as f32);
-	let qb = bbase + 16 + n * 32;
-	let s: f32 = 0.0;
+	let shift = (unit & 3) * 2;
+	let base = bbase >> 2;
+	let dm = std::unpack_half2x16(weights[base + 20]);
+	let scales = read_u16_even(weights, bbase + 2 * (unit & 7));
+	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
+	let lo_q = load_u32x4(weights, base + 4 + n * 8);
+	let lo: f32 = 0.0;
+	let lo_x: f32 = 0.0;
 	const for let w: u32 = 0; w < 4; w += 1 {
-		let lo = std::fma(f32x4 { dl0, dl0, dl0, dl0 }, unpack_q2_field(read_u32(weights, qb + w * 4), shift), f32x4 { -mn0, -mn0, -mn0, -mn0 });
-		let hi = std::fma(f32x4 { dl1, dl1, dl1, dl1 }, unpack_q2_field(read_u32(weights, qb + 16 + w * 4), shift), f32x4 { -mn1, -mn1, -mn1, -mn1 });
-		s += std::dot(lo, x[w]);
-		s += std::dot(hi, x[w + 4]);
+		lo += std::dot(unpack_u8x4((lo_q[w] >> shift) & 0x03030303), x[w]);
+		lo_x += std::dot(x[w], one);
 	}
-	return acc + s;
+	let hi_q = load_u32x4(weights, base + 8 + n * 8);
+	let hi: f32 = 0.0;
+	let hi_x: f32 = 0.0;
+	const for let w: u32 = 0; w < 4; w += 1 {
+		hi += std::dot(unpack_u8x4((hi_q[w] >> shift) & 0x03030303), x[w + 4]);
+		hi_x += std::dot(x[w + 4], one);
+	}
+	let dl = f32x2 { (scales & 15) as f32, ((scales >> 8) & 15) as f32 } * dm.x;
+	let mn = f32x2 { ((scales >> 4) & 15) as f32, (scales >> 12) as f32 } * dm.y;
+	let folded = dl * f32x2 { lo, hi } - mn * f32x2 { lo_x, hi_x };
+	return acc + folded.x + folded.y;
 }
 
+// Q3_K blocks are 110 bytes, so a block is only 2-byte aligned. The quants and
+// the high-bit mask load as funnelled u32x4 (`(bbase & 2) * 8` shift, no
+// branch) and the scales as one 14-byte header per unit.
 export fn dot_q3_k_32(
 	weights: &storage [array; _]u32,
 	bbase: u32,
@@ -1043,20 +1170,27 @@ export fn dot_q3_k_32(
 	acc: f32,
 ) -> f32 {
 	let n = (unit & 7) >> 2;
-	let j = unit & 3;
-	let shift = j * 2;
+	let shift = (unit & 3) * 2;
 	let bit = unit & 7;
-	let sc0 = n * 8 + 2 * j;
-	let dl0 = q3_k_scale(weights, bbase, sc0);
-	let dl1 = q3_k_scale(weights, bbase, sc0 + 1);
-	let qb = bbase + 32 + n * 32;
-	let s: f32 = 0.0;
-	const for let w: u32 = 0; w < 4; w += 1 {
-		let lo = q3_k_value4(read_u32(weights, qb + w * 4), read_u32(weights, bbase + w * 4), shift, bit);
-		let hi = q3_k_value4(read_u32(weights, qb + 16 + w * 4), read_u32(weights, bbase + 16 + w * 4), shift, bit);
-		s += std::fma(dl0, std::dot(lo, x[w]), dl1 * std::dot(hi, x[w + 4]));
+	let funnel = (bbase & 2) * 8;
+	let word = bbase >> 2;
+	let lo: f32 = 0.0;
+	let hi: f32 = 0.0;
+	const for let w: u32 = 0; w < 4; w += 2 {
+		let q = load_unaligned2(weights, word + 8 + n * 8 + w, funnel);
+		let h = load_unaligned2(weights, word + w, funnel);
+		lo += std::dot(q3_k_value4(q.x, h.x, shift, bit), x[w]) + std::dot(q3_k_value4(q.y, h.y, shift, bit), x[w + 1]);
 	}
-	return acc + s;
+	const for let w: u32 = 0; w < 4; w += 2 {
+		let q = load_unaligned2(weights, word + 12 + n * 8 + w, funnel);
+		let h = load_unaligned2(weights, word + 4 + w, funnel);
+		hi += std::dot(q3_k_value4(q.x, h.x, shift, bit), x[w + 4]) + std::dot(q3_k_value4(q.y, h.y, shift, bit), x[w + 5]);
+	}
+	// The unit's two scales share one low-nibble byte pair and one high-bit
+	// byte; the f16 d sits in the same last word.
+	let header = load_q3_k_scales(weights, bbase);
+	let sc = q3_k_scale_pair(header, bit);
+	return acc + std::fma(sc.x, lo, sc.y * hi);
 }
 
 export fn stage_q2_k_32(
@@ -1069,16 +1203,17 @@ export fn stage_q2_k_32(
 	let n = (unit & 7) >> 2;
 	let j = unit & 3;
 	let shift = j * 2;
-	let dm = std::unpack_half2x16(read_u32(weights, bbase + 80));
-	let scales = read_u16(weights, bbase + 2 * unit);
+	let dm = std::unpack_half2x16(weights[(bbase >> 2) + 20]);
+	let scales = read_u16_even(weights, bbase + 2 * unit);
 	let dl0 = dm.x * ((scales & 15) as f32);
 	let dl1 = dm.x * (((scales >> 8) & 15) as f32);
 	let mn0 = dm.y * (((scales >> 4) & 15) as f32);
 	let mn1 = dm.y * ((scales >> 12) as f32);
-	let qb = bbase + 16 + n * 32;
+	let lo_q = load_u32x4(weights, (bbase >> 2) + 4 + n * 8);
+	let hi_q = load_u32x4(weights, (bbase >> 2) + 8 + n * 8);
 	const for let w: u32 = 0; w < 4; w += 1 {
-		let lo = std::fma(f32x4 { dl0, dl0, dl0, dl0 }, unpack_q2_field(read_u32(weights, qb + w * 4), shift), f32x4 { -mn0, -mn0, -mn0, -mn0 });
-		let hi = std::fma(f32x4 { dl1, dl1, dl1, dl1 }, unpack_q2_field(read_u32(weights, qb + 16 + w * 4), shift), f32x4 { -mn1, -mn1, -mn1, -mn1 });
+		let lo = std::fma(f32x4 { dl0, dl0, dl0, dl0 }, unpack_q2_field(lo_q[w], shift), f32x4 { -mn0, -mn0, -mn0, -mn0 });
+		let hi = std::fma(f32x4 { dl1, dl1, dl1, dl1 }, unpack_q2_field(hi_q[w], shift), f32x4 { -mn1, -mn1, -mn1, -mn1 });
 		tile[slot + w * 2] = lo.xy;
 		tile[slot + w * 2 + 1] = lo.zw;
 		tile[slot + 8 + w * 2] = hi.xy;
@@ -1097,15 +1232,20 @@ export fn stage_q3_k_32(
 	let j = unit & 3;
 	let shift = j * 2;
 	let bit = unit & 7;
-	let sc0 = n * 8 + 2 * j;
-	let dl0 = q3_k_scale(weights, bbase, sc0);
-	let dl1 = q3_k_scale(weights, bbase, sc0 + 1);
-	let qb = bbase + 32 + n * 32;
+	let header = load_q3_k_scales(weights, bbase);
+	let dl0 = q3_k_scale_of(header, n * 8 + 2 * j);
+	let dl1 = q3_k_scale_of(header, n * 8 + 2 * j + 1);
+	let funnel = (bbase & 2) * 8;
+	let word = bbase >> 2;
+	let lo_q = load_unaligned4(weights, word + 8 + n * 8, funnel);
+	let hi_q = load_unaligned4(weights, word + 12 + n * 8, funnel);
+	let lo_h = load_unaligned4(weights, word, funnel);
+	let hi_h = load_unaligned4(weights, word + 4, funnel);
 	let scale0 = f32x4 { dl0, dl0, dl0, dl0 };
 	let scale1 = f32x4 { dl1, dl1, dl1, dl1 };
 	const for let w: u32 = 0; w < 4; w += 1 {
-		let lo = q3_k_value4(read_u32(weights, qb + w * 4), read_u32(weights, bbase + w * 4), shift, bit) * scale0;
-		let hi = q3_k_value4(read_u32(weights, qb + 16 + w * 4), read_u32(weights, bbase + 16 + w * 4), shift, bit) * scale1;
+		let lo = q3_k_value4(lo_q[w], lo_h[w], shift, bit) * scale0;
+		let hi = q3_k_value4(hi_q[w], hi_h[w], shift, bit) * scale1;
 		tile[slot + w * 2] = lo.xy;
 		tile[slot + w * 2 + 1] = lo.zw;
 		tile[slot + 8 + w * 2] = hi.xy;
@@ -1787,6 +1927,7 @@ export struct GridUnit {
 	iq3_s: Iq3SSub,
 	iq2_xxs: Iq2XxsSub,
 	iq2_xs: u32x2,
+	q2_0: u32x2,
 	iq2_s: Iq2SSub,
 	iq1_s: Iq1SSub,
 	iq1_m: Iq1MSub,
@@ -1835,8 +1976,13 @@ export fn load_grid_unit(
 		unit.scales = f32x2 { (codes & 15) as f32, ((codes >> 8) & 15) as f32 } * dm.x;
 		unit.bias = f32x2 { ((codes >> 4) & 15) as f32, (codes >> 12) as f32 } * (-dm.y);
 		unit.base = block + 16 + (sub >> 2) * 32;
+	} else const if FMT == .Q2_0 {
+		let q2 = load_q2_0_unit(weights, block, sub & 1);
+		unit.q2_0 = q2.q;
+		unit.scales = f32x2 { q2.d, q2.d };
 	} else const if FMT == .Q3_K {
-		unit.scales = f32x2 { q3_k_scale(weights, block, sub * 2), q3_k_scale(weights, block, sub * 2 + 1) };
+		let header = load_q3_k_scales(weights, block);
+		unit.scales = f32x2 { q3_k_scale_of(header, sub * 2), q3_k_scale_of(header, sub * 2 + 1) };
 		unit.base = block + 32 + (sub >> 2) * 32;
 		unit.high = block;
 	} else {
@@ -1883,6 +2029,8 @@ export fn decode_grid_fragment(
 			.v0 = f32x4 { first.x, first.y, second.x, second.y },
 			.v1 = f32x4 { third.x, third.y, fourth.x, fourth.y },
 		};
+	} else const if FMT == .Q2_0 {
+		return q2_0_pair(unit.q2_0[fragment >> 1] >> ((fragment & 1) * 16));
 	} else const if FMT == .Q2_K || FMT == .Q3_K {
 		let shift = (sub & 3) * 2;
 		let off = fragment * 8;
@@ -2131,6 +2279,8 @@ export fn dot32(
 	} else const if FMT == .IQ1_S {
 		let bbase = base + (unit >> 3) * BLOCK_BYTES;
 		return dot_iq1_s_32(weights, grid, bbase, unit & 7, x, acc);
+	} else const if FMT == .Q2_0 {
+		return dot_q2_0_32(weights, base + (unit >> 1) * BLOCK_BYTES, unit & 1, x, acc);
 	} else {
 		let sum = acc;
 		for let word: u32 = 0; word < 8; word += 1 {
@@ -2248,6 +2398,8 @@ export fn stage_slice(
 	} else const if FMT == .IQ1_S {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
 		stage_iq1_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
+	} else const if FMT == .Q2_0 {
+		stage_q2_0_32(tile, slot, weights, row_base_bytes + (slice >> 1) * BLOCK_BYTES, slice & 1, first, count);
 	} else const if FMT == .F16 {
 		let base = row_base_bytes + slice * BLOCK_BYTES;
 		for let word: u32 = first * 4; word < (first + count) * 4; word += 1 {

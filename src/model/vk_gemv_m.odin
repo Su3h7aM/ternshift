@@ -33,6 +33,7 @@ VK_GEMV_M_SHADERS := #partial [tensor.DType]Vk_Gemv_M_Shaders{
 	.Q4_1    = vk_gemv_m_shaders("q4_1"),
 	.Q5_0    = vk_gemv_m_shaders("q5_0"),
 	.Q5_1    = vk_gemv_m_shaders("q5_1"),
+	.Q2_0    = vk_gemv_m_shaders("q2_0"),
 	.Q2_K    = vk_gemv_m_shaders("q2_k"),
 	.Q3_K    = vk_gemv_m_shaders("q3_k"),
 	.Q4_K    = vk_gemv_m_shaders("q4_k"),
@@ -68,6 +69,7 @@ VK_GEMV_M_LDS := #partial [tensor.DType][4]string{
 	.Q8_0    = vk_gemv_m_lds_shaders("q8_0"),
 	.IQ4_XS  = vk_gemv_m_lds_shaders("iq4_xs"),
 	.IQ3_XXS = vk_gemv_m_lds_shaders("iq3_xxs"),
+	.Q2_0    = vk_gemv_m_lds_shaders("q2_0"),
 }
 
 @(private, rodata)

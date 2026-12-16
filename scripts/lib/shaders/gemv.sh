@@ -40,7 +40,7 @@ for format in Q4_K Q5_K Q6_K; do
   link_gemv "lfm3_gemv_m_${format,,}" "$format" Dense Dynamic
 done
 multi_formats=(F32 BF16 Q8_0 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M
-               Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K IQ4_NL F16)
+               Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K IQ4_NL F16 Q2_0)
 for format in "${multi_formats[@]}"; do
   link_gemv "qwen4_gemv_m_${format,,}" "$format" Dense Dynamic
 done
@@ -54,7 +54,7 @@ for columns in 2 3 4 5; do
     link_gemv "gemv_${format,,}_m${columns}" "$format" Dense "M${columns}"
   done
   # LDS-staged activations (Rows16, K a multiple of 256).
-  for format in Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ3_XXS; do
+  for format in Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ3_XXS Q2_0; do
     link_gemv "gemv_${format,,}_lds_m${columns}" "$format" Dense "M${columns}" Rows16
   done
   link_gemv "gemv_gate_up_q4_k_m${columns}" Q4_K GateUp "M${columns}"

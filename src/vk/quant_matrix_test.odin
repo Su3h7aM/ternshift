@@ -196,12 +196,17 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 		matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s.spv", name), &weight_buffer, &input,
 			&gemv, size_of(gemv), (rows+3)/4, products[:rows])
 		#partial switch dtype {
-		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_K, .Q3_K, .IQ4_NL, .F16:
+		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_0, .Q2_K, .Q3_K, .IQ4_NL, .F16:
 			gemv.reserved[0] = tokens
 			matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s_m%d.spv", name, tokens), &weight_buffer, &input,
 				&gemv, size_of(gemv), (rows+3)/4, products[:])
 			matrix_test_dispatch(t, &ctx, fmt.tprintf("qwen4_gemv_m_%s.spv", name), &weight_buffer, &input,
 				&gemv, size_of(gemv), (rows+3)/4, products[:])
+			if dtype == .Q2_0 {
+				// LDS-staged activations: 16 rows per workgroup, K a multiple of 256.
+				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s_lds_m%d.spv", name, tokens), &weight_buffer, &input,
+					&gemv, size_of(gemv), (rows+15)/16, products[:])
+			}
 		}
 		gemm := Gemm_Params{rows = rows, cols = cols, tokens = tokens}
 		matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm_%s.spv", name), &weight_buffer, &input,
