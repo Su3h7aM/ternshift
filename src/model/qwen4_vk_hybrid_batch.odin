@@ -1366,12 +1366,13 @@ qwen4_vk_hybrid_batch_create_grouped_sets :: proc(executor: ^Qwen4_Vk_Hybrid_Exe
 qwen4_vk_hybrid_batch_make_expert_sets :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layout: ^Qwen4_Slab_Layout,
 	buffer: ^vk.Buffer,
 	offset: u64,
 	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
 ) -> (sets: Qwen4_Vk_Hybrid_Batch_Expert_Sets, err: Qwen4_Vk_Hybrid_Error) {
 	gate_ranges := [3]vk.Buffer_Range{
-		qwen4_vk_hybrid_batch_range(buffer, offset, executor.gate_capacity),
+		qwen4_vk_hybrid_batch_range(buffer, offset, layout.gate_capacity),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
 	}
@@ -1380,7 +1381,7 @@ qwen4_vk_hybrid_batch_make_expert_sets :: proc(
 		return sets, err
 	}
 	up_ranges := [3]vk.Buffer_Range{
-		qwen4_vk_hybrid_batch_range(buffer, offset+executor.up_offset, executor.up_capacity),
+		qwen4_vk_hybrid_batch_range(buffer, offset+layout.up_offset, layout.up_capacity),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_in_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
 	}
@@ -1389,7 +1390,7 @@ qwen4_vk_hybrid_batch_make_expert_sets :: proc(
 		return sets, err
 	}
 	down_ranges := [3]vk.Buffer_Range{
-		qwen4_vk_hybrid_batch_range(buffer, offset+executor.down_offset, executor.down_capacity),
+		qwen4_vk_hybrid_batch_range(buffer, offset+layout.down_offset, layout.down_capacity),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
 		qwen4_vk_hybrid_batch_whole(&batch.moe_bucket_b),
 	}
@@ -1528,12 +1529,10 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		_ = gate_ok
 		_ = up_ok
 		_ = down_ok
-		slabs_per_chunk := qwen4_vk_hybrid_slabs_per_chunk(executor)
-		for slab_index in 0 ..< len(executor.slabs) {
-			chunk := slab_index/slabs_per_chunk
-			offset := u64(slab_index%slabs_per_chunk)*executor.slab_stride
+		for &slab, slab_index in executor.slabs {
+			class := qwen4_slab_pool(executor, slab_index)
 			slab_sets, slab_sets_err := qwen4_vk_hybrid_batch_make_expert_sets(
-				executor, batch, &executor.slab_pool[chunk], offset,
+				executor, batch, &class.layout, &executor.slab_pool[slab.chunk], slab.offset,
 				gate_kernel, up_kernel, down_kernel,
 			)
 			if slab_sets_err != .None {
@@ -1546,7 +1545,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		if batch.offload_slots > 0 && batch.offload_scratch_slots > 0 {
 			for scratch_slot in 0 ..< batch.offload_scratch_slots {
 				offload_sets, offload_err := qwen4_vk_hybrid_batch_make_expert_sets(
-					executor, batch, &batch.offload_scratch, u64(scratch_slot)*executor.slab_stride,
+					executor, batch, &executor.scratch_layout, &batch.offload_scratch, u64(scratch_slot)*executor.slab_stride,
 					gate_kernel, up_kernel, down_kernel,
 				)
 				if offload_err != .None {
@@ -3778,11 +3777,16 @@ qwen4_vk_hybrid_batch_record_promoted :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	base := u64(slot)*executor.slab_stride
 	staging_buf := qwen4_vk_hybrid_batch_offload_staging_buf(batch)
-	qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(bucket.expert_id), staging_buf.mapped, base) or_return
+	staging := mem.ptr_offset((^u8)(staging_buf.mapped), int(base))
+	qwen4_vk_hybrid_stage_expert(executor, layer, int(bucket.expert_id), staging) or_return
+	bytes := qwen4_layer_slab(executor, layer).slab_stride
+	if executor.ctx.metrics != nil {
+		executor.ctx.metrics.step.expert_stream_bytes += bytes
+	}
 	slab := &executor.slabs[int(bucket.slab_index)]
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_batch_host_to_transfer(command)
-	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &executor.slab_pool[slab.chunk], slab.offset, executor.slab_stride)
+	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &executor.slab_pool[slab.chunk], slab.offset, bytes)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 	return .None
 }
@@ -3861,11 +3865,21 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 	if acquire_err != .None {
 		return 0, qwen4_vk_hybrid_vk_failure(executor, acquire_err)
 	}
-	clear_padding := executor.ctx.low_priority || !seed.padding_ready[slot]
-	qwen4_vk_hybrid_batch_stage_expert(executor, layer, expert, mapped, 0, clear_padding) or_return
-	seed.padding_ready[slot] = true
+	bytes := executor.slab_stride
+	if phase == .Promotion && len(executor.residency.pools) > 0 {
+		bytes = qwen4_layer_slab(executor, layer).slab_stride
+		qwen4_vk_hybrid_stage_expert(executor, layer, expert, mapped) or_return
+		seed.padding_ready[slot] = false
+		if executor.ctx.metrics != nil {
+			executor.ctx.metrics.step.expert_stream_bytes += bytes
+		}
+	} else {
+		clear_padding := executor.ctx.low_priority || !seed.padding_ready[slot]
+		qwen4_vk_hybrid_batch_stage_expert(executor, layer, expert, mapped, 0, clear_padding) or_return
+		seed.padding_ready[slot] = true
+	}
 	submitted_value, submit_err := vk.transfer_stream_submit(
-		&executor.ctx, stream, slot, dst, dst_offset, executor.slab_stride, wait_compute, phase, layer,
+		&executor.ctx, stream, slot, dst, dst_offset, bytes, wait_compute, phase, layer,
 	)
 	if submit_err != .None {
 		return 0, qwen4_vk_hybrid_vk_failure(executor, submit_err)
@@ -3922,7 +3936,7 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 	top_k := executor.weights.cfg.expert_used_count
 	route_count := tokens*top_k
 	resident_groups := qwen4_vk_hybrid_prepare_batched_experts(
-		executor, batch.batched_slabs[:route_count], batch.batched_slots[:route_count], top_k,
+		executor, layer, batch.batched_slabs[:route_count], batch.batched_slots[:route_count], top_k,
 	) or_return
 	row_limit := min(int(executor.ctx.caps.max_compute_workgroup_count[1]), QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS)
 	if balanced {
@@ -4020,6 +4034,7 @@ Qwen4_Vk_Hybrid_Grouped_Entry :: struct {
 qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layout: ^Qwen4_Slab_Layout,
 	command: ^vk.Command,
 	slot: int,
 	wave: []Qwen4_Vk_Hybrid_Grouped_Entry,
@@ -4039,7 +4054,7 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 
 	// Tile tables, ordered by slab chunk so each chunk's dispatch reads one range.
 	chunks := len(sets)
-	projection_offsets := [3]u64{0, executor.up_offset, executor.down_offset}
+	projection_offsets := [3]u64{0, layout.up_offset, layout.down_offset}
 	projection_rows := [3]int{ff, ff, width}
 	chunk_ranges: [3][]int
 	single_chunk: [3][2]int
@@ -4231,7 +4246,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 				command := qwen4_vk_hybrid_batch_wait_and_begin_expert(executor, slot, layer) or_return
 				defer vk.cmd_abandon_reuse(&command)
 				qwen4_vk_hybrid_barrier_all(&command)
-				qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, &command, slot_index, wave[:], grouped_kernels, batch.grouped_sets[:len(executor.slab_pool)]) or_return
+				qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, qwen4_layer_slab(executor, layer), &command, slot_index, wave[:], grouped_kernels, batch.grouped_sets[:len(executor.slab_pool)]) or_return
 				if err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); err != .None {
 					return qwen4_vk_hybrid_vk_failure(executor, err)
 				}
@@ -4396,7 +4411,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		qwen4_vk_hybrid_barrier_all(&command)
 		if wave_count >= 2 {
 			qwen4_vk_hybrid_batch_record_grouped_wave(
-				executor, batch, &command, slot_index, wave[:wave_count], grouped_kernels, batch.grouped_sets[len(executor.slab_pool):],
+				executor, batch, &executor.scratch_layout, &command, slot_index, wave[:wave_count], grouped_kernels, batch.grouped_sets[len(executor.slab_pool):],
 			) or_return
 			gpu_offset += wave_rows
 		}
@@ -4707,7 +4722,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		}
 		gpu_offset := 0
 		if moe.batched_resident && moe.resident_entries > 0 {
-			groups := qwen4_vk_hybrid_prepare_batched_experts(executor, batched_slabs, batched_slots, cfg.expert_used_count) or_return
+			groups := qwen4_vk_hybrid_prepare_batched_experts(executor, layer, batched_slabs, batched_slots, cfg.expert_used_count) or_return
 			qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, groups) or_return
 			vk.cmd_barrier_compute(&command)
 			qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, groups) or_return

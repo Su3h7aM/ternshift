@@ -25,6 +25,11 @@
 //     the resource policy below.
 //   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
 //     resident-expert planning and timeline readback for CPU misses.
+//   - `qwen4_slab.odin` groups mixed expert layouts by aligned gate, up and
+//     down sizes. Each class gets one slot per layer per budget round and
+//     owns whole buffer chunks. Host slab indices are contiguous. The device
+//     table adds a class bias to skip unused indices in partial chunks.
+//     Uniform layouts share one pool and copy the host table directly.
 //   - `qwen4_router_prefetch.odin` uses a CPU Q8 copy of the next gate to
 //     stage at most one expert per token during decode. Start at a different
 //     layer each token. Try up to three layers with CPU work to cover the
@@ -33,6 +38,7 @@
 //     The exact next router can use the spare slab once the upload retires.
 //     After the graph finishes, a ready hit that passes decode admission
 //     keeps its physical slab. The free or evicted slot becomes the spare.
+//     Mixed layouts restrict prefetch to the largest pool by slot count.
 //     Late hits use the CPU. Wrong guesses never change residency.
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
 //     residency shared with the verify graph. The unpredicated schedule streams

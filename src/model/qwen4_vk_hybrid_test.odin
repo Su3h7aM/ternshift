@@ -572,7 +572,7 @@ qwen4_vk_hybrid_test_make_resident :: proc(t: ^testing.T, executor: ^Qwen4_Vk_Hy
 	}
 	for layer in 0 ..< manager.layer_count {
 		for expert in 0 ..< manager.expert_count {
-			slab := manager.used_slabs
+			slab := residency_next_slab(manager, layer)
 			err := qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab)
 			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 				return false

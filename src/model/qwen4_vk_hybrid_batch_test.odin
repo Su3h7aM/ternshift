@@ -3447,7 +3447,7 @@ test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
 		testing.expect(t, device.batch.offload_stream.submitted >= u64(len(lengths)*experts*blocks))
 
 		for layer in 0 ..< blocks {
-			slab := residency_next_slab(&device.residency)
+			slab := residency_next_slab(&device.residency, layer)
 			if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&device, layer, 0, slab), Qwen4_Vk_Hybrid_Error.None) {
 				return
 			}

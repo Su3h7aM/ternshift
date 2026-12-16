@@ -93,9 +93,11 @@ transfer_ring_submit :: proc(
 	offset: u64,
 	tag: int,
 	layer: Maybe(int) = nil,
+	copy_bytes: u64 = 0,
 ) -> Vk_Error {
+	bytes := copy_bytes == 0 ? ring.slot_bytes : copy_bytes
 	if transfer_ring_available(ring) == 0 || dst.handle == 0 || offset > dst.size ||
-	   ring.slot_bytes > dst.size-offset || (offset|ring.slot_bytes)%4 != 0 {
+	   bytes > ring.slot_bytes || bytes > dst.size-offset || (offset|bytes)%4 != 0 {
 		return .Invalid_Buffer_Size
 	}
 	if err := submission_status(ctx); err != .None {
@@ -116,7 +118,7 @@ transfer_ring_submit :: proc(
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(slot*ring.slot_bytes),
 		dstOffset = vulkan.DeviceSize(offset),
-		size = vulkan.DeviceSize(ring.slot_bytes),
+		size = vulkan.DeviceSize(bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
 	metrics_cmd_end(ctx, command^)

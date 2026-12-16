@@ -185,6 +185,7 @@ qwen4_vk_verify_graph_record_plan :: proc(
 	}
 	slabs_per_chunk := u32(qwen4_vk_hybrid_slabs_per_chunk(executor))
 	top_k := u32(cfg.expert_used_count)
+	layout := qwen4_layer_slab(executor, layer)
 	params := Qwen4_Vk_Verify_Plan_Params{
 		base = {
 			layer = u32(layer),
@@ -192,9 +193,9 @@ qwen4_vk_verify_graph_record_plan :: proc(
 			top_k = top_k,
 			chunks = u32(len(graph.groups)),
 			slabs_per_chunk = slabs_per_chunk,
-			stride = u32(executor.slab_stride / 16),
-			up_offset = u32(executor.up_offset / 16),
-			down_offset = u32(executor.down_offset / 16),
+			stride = u32(layout.slab_stride / 16),
+			up_offset = u32(layout.up_offset / 16),
+			down_offset = u32(layout.down_offset / 16),
 			gate_groups = gate.groups[0],
 			down_groups = down.groups[0],
 			slab_reciprocal = qwen4_vk_plan_reciprocal(slabs_per_chunk),
@@ -500,8 +501,7 @@ qwen4_vk_verify_graph_run :: proc(
 	for &group, chunk in graph.groups {
 		group = {chunk = chunk, first = chunk*tokens*top_k, count = tokens*top_k}
 	}
-	slabs := executor.residency.slab_for_expert
-	mem.copy(graph.residency.mapped, raw_data(slabs), len(slabs)*size_of(i32))
+	qwen4_slab_snapshot(&executor.residency, graph.residency.mapped)
 	combine := Qwen4_Vk_Hybrid_Batch_Combine_Params{
 		width = u32(cfg.embedding_length), tokens = u32(tokens), top_k = u32(top_k), has_cpu_partial = 1,
 	}

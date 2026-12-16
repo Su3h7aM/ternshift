@@ -235,7 +235,7 @@ metrics_experts :: proc(session: ^Session) -> Expert_Metrics {
 		exec := &engine.exec
 		return {
 			cpu_ns = exec.profile.cpu_experts_ns,
-			promotion_bytes = exec.counters.uploads*exec.slab_stride,
+			promotion_bytes = exec.counters.upload_bytes,
 			gpu_assignments = exec.counters.gpu_experts,
 			cpu_assignments = exec.counters.cpu_experts,
 			resident_hits = exec.residency.expert_hits,

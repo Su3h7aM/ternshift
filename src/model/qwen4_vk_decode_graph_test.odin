@@ -297,7 +297,8 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	shape := fixture.shape
 	qwen4_vk_decode_graph_randomize_experts(&fixture)
 	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_test_init(t, &executor, &fixture, {vram_total_bytes = 1 << 30, slab_limit = 3, stream_decode_misses = per_layer}) {
+	SLAB_LIMIT :: 4
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fixture, {vram_total_bytes = 1 << 30, slab_limit = SLAB_LIMIT, stream_decode_misses = per_layer}) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&executor)
@@ -309,8 +310,11 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	if last_layer_miss {
 		placements = {{0, 0}, {0, 1}, {1, 0}}
 	}
-	for placement, slab in placements {
+	miss_layer := last_layer_miss ? 1 : 0
+	executor.residency.spare_plus_one = executor.residency.layer_pools[miss_layer].first+1
+	for placement in placements {
 		layer, expert := placement[0], placement[1]
+		slab := residency_next_slab(&executor.residency, layer)
 		if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&executor, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
 			return
 		}
@@ -335,7 +339,7 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		}
 		for layer in 0 ..< len(fixture.weights.blocks) {
 			for expert in 0 ..< shape.experts {
-				slab := layer*shape.experts+expert
+				slab := residency_next_slab(&all_gpu.residency, layer)
 				if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&all_gpu, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
 					return
 				}
@@ -419,7 +423,7 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	qwen4_vk_hybrid_set_freeze_promotions(&executor, false)
 	initial_evictions := executor.residency.evictions
 	initial_uploads := executor.counters.uploads
-	promoted_placements: [len(tokens)][len(placements)][2]int
+	promoted_placements: [len(tokens)][SLAB_LIMIT][2]int
 	qwen4_state_reset(&fixture.state)
 	for token, pos in tokens {
 		winner: i32
@@ -445,9 +449,11 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 			placement = {-1, -1}
 		}
 		snapshot := slice.from_ptr((^i32)(executor.decode_graph.residency.mapped), len(executor.residency.slab_for_expert))
-		for slab, index in snapshot {
-			if slab >= 0 {
-				promoted_placements[pos][slab] = {index/shape.experts, index%shape.experts}
+		for device_slab, index in snapshot {
+			if device_slab >= 0 {
+				layer := index/shape.experts
+				slab := int(device_slab)-qwen4_slab_bias(&executor.residency, layer)
+				promoted_placements[pos][slab] = {layer, index%shape.experts}
 			}
 		}
 		if pos%2 == 0 && !testing.expect_value(t, vk.transfer_ring_wait(&executor.ctx, &executor.promotion_ring), vk.Vk_Error.None) {
@@ -517,7 +523,7 @@ test_qwen4_vk_decode_graph_streams_multiple_misses :: proc(t: ^testing.T) {
 	}
 	for layer in 0 ..< len(fixture.weights.blocks) {
 		for expert in 0 ..< shape.experts {
-			slab := layer*shape.experts+expert
+			slab := residency_next_slab(&all_gpu.residency, layer)
 			if !testing.expect_value(t, qwen4_vk_hybrid_upload_expert(&all_gpu, layer, expert, slab), Qwen4_Vk_Hybrid_Error.None) {
 				qwen4_vk_hybrid_destroy(&all_gpu)
 				return
@@ -596,7 +602,8 @@ test_qwen4_vk_decode_graph_streams_multiple_misses :: proc(t: ^testing.T) {
 	testing.expect_value(t, direct.residency.used_slabs, shape.top_k*len(fixture.weights.blocks))
 	placement := slice.from_ptr((^i32)(direct.decode_graph.residency.mapped), len(direct.residency.slab_for_expert))
 	for slab, index in direct.residency.slab_for_expert {
-		testing.expect_value(t, placement[index], slab)
+		expected := slab < 0 ? slab : slab+i32(qwen4_slab_bias(&direct.residency, index/shape.experts))
+		testing.expect_value(t, placement[index], expected)
 	}
 	testing.expectf(t, qwen4_vk_hybrid_max_error(got_direct, want_logits[:]) <= 1e-6, "direct stream logits differ")
 	testing.expectf(t, qwen4_vk_hybrid_max_error(fixture.state.res_hc[:hidden], want_residual[:]) <= 1e-6, "direct stream residual differs")

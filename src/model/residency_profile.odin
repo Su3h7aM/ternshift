@@ -477,12 +477,13 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 		}
 	}
 	filled := 0
-	for residency_next_slab(manager) < min(manager.total_slabs, len(manager.slabs)) {
+	for {
 		best := residency_preload_candidate(manager, scores)
 		if best < 0 {
 			break
 		}
-		residency_place_expert(manager, residency_next_slab(manager), best/manager.expert_count, best%manager.expert_count)
+		layer := best/manager.expert_count
+		residency_place_expert(manager, residency_next_slab(manager, layer), layer, best%manager.expert_count)
 		stat := &manager.access[best]
 		stat.hits = max(stat.hits, profile_hits_from_f32(scores[best]))
 		stat.last_step = manager.step
@@ -494,6 +495,10 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 
 @(private)
 residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) -> int {
+	capacity := min(manager.total_slabs, len(manager.slabs))
+	if len(manager.pools) == 0 && residency_next_slab(manager, 0) >= capacity {
+		return -1
+	}
 	floor := residency_decode_floor(manager)
 	shared_space := residency_shared_space(manager, floor)
 	best := -1
@@ -504,6 +509,9 @@ residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) 
 			continue
 		}
 		layer := index / manager.expert_count
+		if len(manager.pools) > 0 && residency_next_slab(manager, layer) >= capacity {
+			continue
+		}
 		below_floor := manager.decode_layers[layer].protected_slabs < floor
 		if !below_floor && !shared_space {
 			continue

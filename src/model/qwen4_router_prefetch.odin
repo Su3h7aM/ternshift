@@ -133,6 +133,13 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	if state.ticket != 0 || target < state.first || target >= len(executor.decode_graph.layers) || state.attempts >= 2 {
 		return .None
 	}
+	manager := &executor.residency
+	if len(manager.pools) > 0 {
+		pool := manager.layer_pools[target]
+		if manager.spare_plus_one <= pool.first || manager.spare_plus_one > pool.first+pool.count {
+			return .None
+		}
+	}
 	layer := &executor.decode_graph.layers[target]
 	if executor.decode_tokens < layer.prefetch_retry {
 		return .None
@@ -180,8 +187,9 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 		return .None
 	}
 	slab := &executor.slabs[executor.residency.spare_plus_one-1]
+	bytes := qwen4_layer_slab(executor, target).slab_stride
 	if err := vk.transfer_ring_submit(
-		&executor.ctx, ring, &executor.slab_pool[slab.chunk], slab.offset, QWEN4_PREFETCH_TAG, target,
+		&executor.ctx, ring, &executor.slab_pool[slab.chunk], slab.offset, QWEN4_PREFETCH_TAG, target, bytes,
 	); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
@@ -190,7 +198,7 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	state.ticket = ring.submitted
 	state.spare_plus_one = executor.residency.spare_plus_one
 	state.stats.admitted += 1
-	state.stats.bytes += executor.slab_stride
+	state.stats.bytes += bytes
 	return .None
 }
 
@@ -203,7 +211,7 @@ qwen4_prefetch_publish :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_
 		index := state.target*manager.expert_count + state.expert
 		placement := slice.from_ptr((^i32)(executor.decode_graph.residency.mapped), len(manager.slab_for_expert))
 		if placement[index] == -1 {
-			placement[index] = i32(manager.spare_plus_one-1)
+			placement[index] = i32(manager.spare_plus_one-1+qwen4_slab_bias(manager, state.target))
 			state.published = true
 			state.stats.published += 1
 		}
