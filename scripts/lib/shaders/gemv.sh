@@ -19,6 +19,7 @@ for format in "${QUANT_FORMATS[@]}"; do
   link_gemv "$name" "$format" Dense
   link_gemv "gemv_expert_${format,,}_gate_up" "$format" ExpertGateUp
   link_gemv "gemv_expert_${format,,}_down" "$format" ExpertDown
+  link_gemv "gemv_indexed_${format,,}" "$format" Indexed
   [[ "$format" != F32 ]] || link_gemv qwen4_gemv_f32 "$format" Dense
 done
 
@@ -31,7 +32,6 @@ for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS; do
     "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
-link_gemv gemv_indexed_q6_k Q6_K Indexed
 link_gemv gemv_gate_up_q4_k Q4_K GateUp
 link_gemv gemv_shared_gate_up_q8_0 Q8_0 GateUp
 link_gemv gemv_conv_q4_k Q4_K Conv

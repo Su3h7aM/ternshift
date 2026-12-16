@@ -676,6 +676,29 @@ qwen4_mtp_vk_shortlist_builder :: proc(t: ^testing.T) {
 	testing.expect_value(t, short[1], u32(1))
 }
 
+// The MTP shortlist runs the indexed GEMV of the output.weight format, so every
+// LM-head format the full head accepts, not just Q6_K, must have one built.
+@(test)
+qwen4_mtp_vk_shortlist_shader_per_format :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		dtype: tensor.DType,
+		name:  string,
+	}{
+		{.Q6_K, "gemv_indexed_q6_k.spv"},
+		{.Q5_K, "gemv_indexed_q5_k.spv"},
+		{.Q8_0, "gemv_indexed_q8_0.spv"},
+		{.Q4_K, "gemv_indexed_q4_k.spv"},
+		{.BF16, "gemv_indexed_bf16.spv"},
+	}
+	for c in cases {
+		name := qwen4_mtp_vk_shortlist_shader(c.dtype)
+		testing.expect_value(t, name, c.name)
+		shader, err := vk.load_shader(name)
+		testing.expectf(t, err == .None && len(shader.words) > 0, "%s: %v", name, err)
+		vk.destroy_shader(&shader)
+	}
+}
+
 @(test)
 qwen4_mtp_vk_init_rejects_nil_arguments :: proc(t: ^testing.T) {
 	state: Qwen4_Mtp_Vk_State

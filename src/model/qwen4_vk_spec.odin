@@ -86,8 +86,8 @@ QWEN4_VK_SPEC_RECENT_TOKENS :: 32
 // QWEN4_VK_SPEC_SHORTLIST_ENV sets the MTP shortlist capacity, in tokens, when
 // the options leave it at zero. It is an experiment switch: the shortlist only
 // changes which tokens MTP can propose, never the verified target tokens.
-// Unset, 0, a value at or above the vocabulary or a non-Q6_K head keeps the
-// exact full-vocabulary head.
+// Unset, 0 or a value at or above the vocabulary keeps the exact
+// full-vocabulary head.
 QWEN4_VK_SPEC_SHORTLIST_ENV :: "TERNSHIFT_QWEN4_MTP_SHORTLIST"
 
 // QWEN4_VK_SPEC_CONF_DEPTH_ENV set to "0" turns off the confidence-gated MTP
@@ -146,7 +146,7 @@ Qwen4_Vk_Spec_Options :: struct {
 	disable_mtp_confidence_depth: bool,
 }
 
-// QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY is the default prompt-aware Q6_K
+// QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY is the default prompt-aware
 // shortlist size for CLI `--mtp` runs. On Qwen4-35B-A3B IQ3_XXS (RX 580),
 // 24K cuts draft latency from 6.18 to 3.05 ms/draft and lifts `--mtp 1` to
 // 48.49 tok/s (+9.4% over plain 44.33 tok/s at 70.4% acceptance) while verify
@@ -746,12 +746,10 @@ qwen4_vk_spec_init :: proc(
 			router_mode = executor.router_mode,
 			gpu         = options.mtp_gpu,
 		}
-		if mtp_weights.output.dtype == .Q6_K {
-			if env_shortlist := strings.trim_space(os.get_env(QWEN4_VK_SPEC_SHORTLIST_ENV, context.temp_allocator)); len(env_shortlist) > 0 {
-				mtp_options.shortlist_capacity = qwen4_vk_spec_parse_shortlist(env_shortlist, built.vocab)
-			} else if options.mtp_shortlist_capacity > 0 && options.mtp_shortlist_capacity < built.vocab {
-				mtp_options.shortlist_capacity = options.mtp_shortlist_capacity
-			}
+		if env_shortlist := strings.trim_space(os.get_env(QWEN4_VK_SPEC_SHORTLIST_ENV, context.temp_allocator)); len(env_shortlist) > 0 {
+			mtp_options.shortlist_capacity = qwen4_vk_spec_parse_shortlist(env_shortlist, built.vocab)
+		} else if options.mtp_shortlist_capacity > 0 && options.mtp_shortlist_capacity < built.vocab {
+			mtp_options.shortlist_capacity = options.mtp_shortlist_capacity
 		}
 		if executor.trunk_enabled &&
 		   executor.output_weight.handle != 0 &&

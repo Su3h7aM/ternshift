@@ -38,7 +38,7 @@ import vk "../vk"
 //       host: shared-gate scalar, routed experts on the thread pool
 //       router: GPU Q8_0 if resident, otherwise host
 //   S2  shared expert, MoE combine, FFN HC inject, head HC pre-mix, LM head
-//       (full GEMV or the Q6_K shortlist kernel), GPU argmax over the logits
+//       (full GEMV or the indexed shortlist GEMV), GPU argmax over the logits
 //       into the mapped partials buffer                          -> wait
 //
 // The HC down and up projections run on
@@ -576,7 +576,6 @@ qwen4_mtp_vk_init :: proc(
 		return .Unsupported_Device
 	}
 	if !qwen4_mtp_vk_block_supported(&built.block, dims) || !qwen4_mtp_projection_ok(weights.output) ||
-		(built.shortlist_capacity < dims.vocab && built.output_dtype != .Q6_K) ||
 		weights.output.rows != dims.vocab || weights.output.cols != dims.width {
 		return .Unsupported_Weights
 	}
@@ -806,7 +805,7 @@ qwen4_mtp_vk_run_step :: proc(
 	if state.pos+catchup_count >= state.max_seq {
 		return {}, .Position_Overflow
 	}
-	if len(shortlist_ids) > state.shortlist_capacity || (len(shortlist_ids) > 0 && state.output_dtype != .Q6_K) {
+	if len(shortlist_ids) > state.shortlist_capacity {
 		return {}, .Shortlist_Invalid
 	}
 	for id in shortlist_ids {
@@ -1414,6 +1413,14 @@ qwen4_mtp_vk_host_routed :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Threa
 	return .None if routed_ok else .Invalid_Argument
 }
 
+// qwen4_mtp_vk_shortlist_shader names the indexed GEMV that computes only the
+// shortlisted LM-head rows. Every GEMV format has one, so the shortlist works
+// for any output.weight format the full head supports.
+@(private)
+qwen4_mtp_vk_shortlist_shader :: proc(dtype: tensor.DType) -> string {
+	return qwen4_matrix_shader("gemv_indexed", dtype)
+}
+
 @(private)
 qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
 	names := [?]string{
@@ -1423,7 +1430,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"attn_qsa.spv",
 		"swiglu.spv",
 		"moe_combine.spv",
-		"gemv_indexed_q6_k.spv",
+		qwen4_mtp_vk_shortlist_shader(state.output_dtype),
 		"argmax_partial.spv",
 		"moe_route_batch.spv",
 		"norm_dual_embedding.spv",
@@ -1477,8 +1484,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 	}
 	for name, index in names {
 		pipe_target := pipes[index]
-		if (pipe_target == &state.pipes.shortlist && state.output_dtype != .Q6_K) ||
-		   (pipe_target == &state.pipes.route && !qwen4_mtp_hybrid(state) && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
+		if (pipe_target == &state.pipes.route && !qwen4_mtp_hybrid(state) && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
 		   (pipe_target == &state.gpu.route_pipe && (!gpu_moe || qwen4_mtp_hybrid(state))) ||
 		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.finish_pipe)) {
 			continue
@@ -1659,7 +1665,7 @@ qwen4_mtp_vk_upload :: proc(
 	mtp_upload_view(state, &b.sh_up, block.ffn_up_shexp)
 	mtp_upload_view(state, &b.sh_down, block.ffn_down_shexp)
 	if options.shared_output != nil {
-		expected := u64(len(weights.output.data))
+		expected := mtp_gpu_view_bytes(weights.output) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
 		if options.shared_output.size < expected {
 			return .Unsupported_Weights
 		}
