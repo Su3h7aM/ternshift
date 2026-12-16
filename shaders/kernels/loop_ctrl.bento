@@ -1,0 +1,98 @@
+import std;
+import subgroups;
+import reduce;
+import norm_core;
+
+// Loop controller around a low-rank gate (looped-depth models). One workgroup
+// per row (workgroup x); each binding advances by its stride per row.
+//   concat: pair = [branch * rms(branch), message * rms(message)] with input_eps
+//   (rank = down(pair), gain = up_g(rank) and forget = up_f(rank) run as dense gemv)
+//   apply:  v = branch - tanh(forget) * branch + tanh(gain) * message
+//           out = v, or RMSNorm(v) * norm[row] with CTRL_OUTPUT_NORM
+// `out` must not alias the inputs.
+// Widths and strides count f32 values and are multiples of 4.
+
+const CTRL_OUTPUT_NORM: u32 = 1;
+
+[[layout(.Std430)]]
+struct Params {
+	width:          u32,
+	flags:          u32,
+	eps:            f32,
+	input_eps:      f32,
+	branch_stride:  u32,
+	message_stride: u32,
+	pair_stride:    u32,
+	gate_stride:    u32,
+	out_stride:     u32,
+	norm_stride:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:      Params,
+	[[storage(0)]]   branch:  [array; _]f32x4,
+	[[storage(1)]]   message: [array; _]f32x4,
+	[[storage(2)]]   pair:    [array; _]f32x4,
+	[[storage(3)]]   gain:    [array; _]f32x4,
+	[[storage(4)]]   forget:  [array; _]f32x4,
+	[[storage(5)]]   norm:    [array; _]f32x4,
+	[[storage(6)]]   out:     [array; _]f32x4,
+}
+
+fn rms_of(source: &storage [array; _]f32x4, base: u32, n4: u32, width: u32, eps: f32, lane: u32, scratch: &workgroup [array; 256]f32) -> f32 with (simd: std::SimdGroup) {
+	let squares: f32 = 0.0;
+	for let i: u32 = lane; i < n4; i += 256 {
+		let value = source[base + i];
+		squares += std::dot(value, value);
+	}
+	let scale = norm_core::rms_scale(reduce::sum_256(squares, lane, scratch), width, eps);
+	subgroups::wg_barrier();
+	return scale;
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn concat(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let lane = wg.thread.id.x;
+	let row = wg.id.x;
+	let n4 = cs.pc.width >> 2;
+	let branch_base = (row * cs.pc.branch_stride) >> 2;
+	let message_base = (row * cs.pc.message_stride) >> 2;
+	let pair_base = (row * cs.pc.pair_stride) >> 2;
+	let branch_scale = rms_of(&cs.branch, branch_base, n4, cs.pc.width, cs.pc.input_eps, lane, &scratch);
+	let message_scale = rms_of(&cs.message, message_base, n4, cs.pc.width, cs.pc.input_eps, lane, &scratch);
+	for let i: u32 = lane; i < n4; i += 256 {
+		cs.pair[pair_base + i] = cs.branch[branch_base + i] * branch_scale;
+		cs.pair[pair_base + n4 + i] = cs.message[message_base + i] * message_scale;
+	}
+}
+
+fn tanh4(value: f32x4) -> f32x4 {
+	return f32x4 { norm_core::tanh(value.x), norm_core::tanh(value.y), norm_core::tanh(value.z), norm_core::tanh(value.w) };
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn apply(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let lane = wg.thread.id.x;
+	let row = wg.id.x;
+	let n4 = cs.pc.width >> 2;
+	let branch_base = (row * cs.pc.branch_stride) >> 2;
+	let message_base = (row * cs.pc.message_stride) >> 2;
+	let gate_base = (row * cs.pc.gate_stride) >> 2;
+	let out_base = (row * cs.pc.out_stride) >> 2;
+	let squares: f32 = 0.0;
+	for let i: u32 = lane; i < n4; i += 256 {
+		let current = cs.branch[branch_base + i];
+		let value = current - tanh4(cs.forget[gate_base + i]) * current + tanh4(cs.gain[gate_base + i]) * cs.message[message_base + i];
+		cs.out[out_base + i] = value;
+		squares += std::dot(value, value);
+	}
+	workgroup if (cs.pc.flags & CTRL_OUTPUT_NORM) != 0 {
+		let scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.eps);
+		let norm_base = (row * cs.pc.norm_stride) >> 2;
+		for let i: u32 = lane; i < n4; i += 256 {
+			cs.out[out_base + i] = cs.out[out_base + i] * scale * cs.norm[norm_base + i];
+		}
+	}
+}

@@ -3,6 +3,7 @@ compile_lib rope
 compile_kernel attn_gqa
 compile_kernel attn_qsa
 compile_kernel qk_norm_rope
+compile_kernel attn_rel
 
 attn_libs=("$SBC_DIR/attn_core.sbc" "$SBC_DIR/rope.sbc" "$SBC_DIR/subgroups.sbc" "$QUANT_SBC")
 
@@ -46,3 +47,9 @@ link_attn_variants attn_qsa main "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants attn_qsa_mask mask_attention "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants qk_norm_rope main "$SBC_DIR/qk_norm_rope.sbc" "${kv_f16[@]}"
 link_attn_variants qk_norm_rope_typed main "$SBC_DIR/qk_norm_rope.sbc" "${kv_runtime[@]}"
+# Relative-bias GQA with sinks and clipped queries (Inkling2): prep clips Q and R
+# and stores K/V, attend runs decode and prefill (one workgroup per token and head).
+link_attn_variants attn_rel_prep prep "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"
+link_attn_variants attn_rel_prep_typed prep "$SBC_DIR/attn_rel.sbc" "${kv_runtime[@]}"
+link_attn_variants attn_rel attend "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"
+link_attn_variants attn_rel_typed attend "$SBC_DIR/attn_rel.sbc" "${kv_runtime[@]}"

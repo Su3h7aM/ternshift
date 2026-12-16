@@ -5,9 +5,17 @@ import topk;
 feature RouteSpec {
 	Mode: RouteMode,
 	Fused: b8,
+	Gating: RouteGating,
 }
 
 enum RouteMode { Single, Batch, Resident }
+
+// Softmax: weights are the softmax probabilities of the selected experts,
+// renormalized by max(sum, floor). Sigmoid (Single and Batch): probabilities are
+// sigmoid(logit), experts are selected by probability + bias[expert], and the
+// selected probabilities are divided by (sum + 1e-20) and multiplied by the
+// weight scale in `floor_bits`.
+enum RouteGating { Softmax, Sigmoid }
 
 [[layout(.Std430)]]
 struct Params {
@@ -52,6 +60,8 @@ struct Bindings {
 	[[storage(9)]]   gpu_weights: [array; _]u32,
 	[[storage(10)]]  readback:    [array; _]u32,
 	[[storage(11)]]  layer_ready: [array; _]u32,
+	// Sigmoid gating: selection bias per expert (zeros when the model has none).
+	[[storage(12)]]  bias:        [array; _]f32,
 }
 
 fn clear_winner(mask: u32, winner: u32, lane: u32) -> u32 {
@@ -131,6 +141,67 @@ fn route(
 		for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
 			let at = top_base + rank;
 			result[at] = std::float_bits_to_uint(std::uint_bits_to_float(result[at]) / denom);
+		}
+	}
+}
+
+fn route_sigmoid(
+	pc: Params,
+	logits: &storage [array; _]f32,
+	bias: &storage [array; _]f32,
+	ids: &storage [array; _]u32,
+	result: &storage [array; _]u32,
+	row: u32,
+	lane: u32,
+	score_scratch: &workgroup [array; 64]f32,
+	index_scratch: &workgroup [array; 64]u32,
+	probs: &workgroup [array; 256]f32,
+) with (simd: std::SimdGroup) {
+	let logits_base = row * pc.experts;
+	let top_base = row * pc.top_k;
+	let selection = f32x4 { topk::LOWEST, topk::LOWEST, topk::LOWEST, topk::LOWEST };
+	let mask: u32 = 0;
+	let invalid: f32 = 0.0;
+	const for let part: u32 = 0; part < 4; part += 1 {
+		let expert = lane + part * 64;
+		thread if expert < pc.experts {
+			let score = logits[logits_base + expert];
+			thread if (std::float_bits_to_uint(score) & 0x7f800000) == 0x7f800000 {
+				invalid = 1.0;
+				score = 0.0;
+			}
+			let prob = 1.0 / (1.0 + std::exp(-score));
+			probs[expert] = prob;
+			selection[part] = prob + bias[expert];
+			mask |= 1 << part;
+		}
+	}
+	// One non-finite logit drops the whole row, as with softmax gating.
+	thread if subgroups::reduce_sum_64(invalid, lane, score_scratch) > 0.0 {
+		mask = 0;
+	}
+	subgroups::wg_barrier();
+
+	let selected_sum: f32 = 0.0;
+	workgroup for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
+		let best = topk::select_64(selection, mask, lane, topk::LOWEST, score_scratch, index_scratch);
+		thread if best.index != topk::MISSING {
+			mask = clear_winner(mask, best.index, lane);
+		}
+		thread if lane == 0 {
+			let weight = best.index == topk::MISSING ? 0.0 : probs[best.index & 255];
+			ids[top_base + rank] = best.index;
+			result[top_base + rank] = std::float_bits_to_uint(weight);
+			selected_sum += weight;
+		}
+	}
+	thread if lane == 0 {
+		let raw_scale = std::uint_bits_to_float(pc.floor_bits);
+		let scale = raw_scale == 0.0 ? 1.0 : raw_scale;
+		let factor = scale / (selected_sum + 1e-20);
+		for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
+			let at = top_base + rank;
+			result[at] = std::float_bits_to_uint(std::uint_bits_to_float(result[at]) * factor);
 		}
 	}
 }
@@ -354,7 +425,14 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let score_scratch: workgroup [array; 64]f32;
 	let index_scratch: workgroup [array; 64]u32;
-	const if RouteSpec.Mode == .Resident {
+	const if RouteSpec.Gating == .Sigmoid {
+		let probs: workgroup [array; 256]f32;
+		let row: u32 = 0;
+		const if RouteSpec.Mode == .Batch {
+			row = wg.id.x;
+		}
+		route_sigmoid(cs.pc, &cs.logits, &cs.bias, &cs.ids, &cs.result, row, wg.thread.id.x, &score_scratch, &index_scratch, &probs);
+	} else const if RouteSpec.Mode == .Resident {
 		route_resident(cs.pc, &cs.logits, &cs.ids, &cs.result, &cs.weights, &cs.shared_gate, &cs.heat,
 			wg.thread.id.x, &score_scratch, &index_scratch);
 	} else const if RouteSpec.Mode == .Batch {

@@ -18,3 +18,10 @@ export fn conv4(history: f32x4, weight: f32x4) -> f32 {
 	return std::fma(history.w, weight.w,
 		std::fma(history.z, weight.z, std::fma(history.y, weight.y, history.x * weight.x)));
 }
+
+// tanh that stays finite for every input: exp only sees non-positive arguments.
+export fn tanh(value: f32) -> f32 {
+	let decay = std::exp(-2.0 * std::abs(value));
+	let magnitude = (1.0 - decay) / (1.0 + decay);
+	return value < 0.0 ? -magnitude : magnitude;
+}

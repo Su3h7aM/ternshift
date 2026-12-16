@@ -4,10 +4,17 @@ compile_kernel moe_route
 for mode in Single Batch Resident; do
   name="moe_route_${mode,,}"
   link_spv_variants "$name" --feature="RouteSpec.Mode=$mode" --feature="RouteSpec.Fused=false" \
-    "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
+    --feature=RouteSpec.Gating=Softmax "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
 done
 link_spv_variants "moe_route_fused" --feature="RouteSpec.Mode=Batch" --feature="RouteSpec.Fused=true" \
-  "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
+  --feature=RouteSpec.Gating=Softmax "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
+# Sigmoid gating with selection bias (Inkling2); the weight scale goes in floor_bits.
+for mode in Single Batch; do
+  link_spv_variants "moe_route_sigmoid_${mode,,}" --feature="RouteSpec.Mode=$mode" --feature="RouteSpec.Fused=false" \
+    --feature=RouteSpec.Gating=Sigmoid "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
+done
+link_spv_variants "moe_route_sigmoid_fused" --feature="RouteSpec.Mode=Batch" --feature="RouteSpec.Fused=true" \
+  --feature=RouteSpec.Gating=Sigmoid "$SBC_DIR/moe_route.sbc" "$SBC_DIR/topk.sbc" "$SBC_DIR/subgroups.sbc"
 
 compile_kernel moe_plan
 link_spv moe_plan.spv --feature=PlanSpec.Batch=false "$SBC_DIR/moe_plan.sbc"

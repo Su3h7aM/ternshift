@@ -102,3 +102,16 @@ export fn reduce_vec4_subrow(
 		return scratch[lane];
 	}
 }
+
+// Reduce a f32x4 across all 64 lanes of a workgroup; every lane gets the sum.
+// The scratch may be reused right after the call.
+export fn reduce_vec4_64(val: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	let total = reduce_vec4_subrow(val, lane, 64, scratch);
+	const if SubgroupSpec.Mode == .Portable {
+		total = scratch[0];
+	}
+	const if SubgroupSpec.Mode != .Native {
+		wg_barrier();
+	}
+	return total;
+}

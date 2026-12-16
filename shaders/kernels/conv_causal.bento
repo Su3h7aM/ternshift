@@ -1,0 +1,105 @@
+import std;
+
+// Causal depthwise convolution over tokens with a residual post-scale, one
+// thread per channel looping over the tokens of the dispatch in order.
+// With L = length, h = history (oldest first, the last L - 1 inputs) and x the
+// current input of channel c:
+//   y = sum_{j < L-1} h[j] * weight[c][j] + x * weight[c][L-1]
+// With dynamic taps (`tap_dim` > 0), each group of `tap_dim` channels has a
+// per-token tap row t of L values, applied newest first:
+//   y += x * t[0] + sum_{lag = 1}^{L-1} h[L-1-lag] * t[lag]
+// The result is (x + y) / sqrt(1 + L * (tap_dim > 0 ? 2 : 1)), written as set by
+// `out_mode`: back into `values`, into `dst`, or added to `dst`. The history
+// shifts in place by the tokens of the dispatch.
+// Layouts (f32): weight [channels][L], history [L-1][channels],
+// taps [token][channels / tap_dim][L] from `taps_offset` by `taps_stride`.
+
+const OUT_VALUES: u32 = 0;
+const OUT_DST: u32 = 1;
+const OUT_DST_ADD: u32 = 2;
+
+// Longest supported kernel (the host checks length <= MAX_LENGTH).
+const MAX_LENGTH: u32 = 8;
+
+[[layout(.Std430)]]
+struct Params {
+	channels:      u32,
+	tokens:        u32,
+	length:        u32,
+	tap_dim:       u32,
+	out_mode:      u32,
+	value_offset:  u32,
+	value_stride:  u32,
+	taps_offset:   u32,
+	taps_stride:   u32,
+	dst_offset:    u32,
+	dst_stride:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:      Params,
+	[[storage(0)]]   values:  [array; _]f32,
+	[[storage(1)]]   weight:  [array; _]f32,
+	[[storage(2)]]   taps:    [array; _]f32,
+	[[storage(3)]]   history: [array; _]f32,
+	[[storage(4)]]   dst:     [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (d: std::Dispatch) {
+	let channel = d.thread.id.x;
+	let channels = cs.pc.channels;
+	thread if channel >= channels {
+		return;
+	}
+	let length = cs.pc.length;
+	let past = length - 1;
+	let dynamic = cs.pc.tap_dim != 0;
+	let factor = std::inverse_sqrt(1.0 + ((length * (dynamic ? 2 : 1)) as f32));
+	let kernel: [array; MAX_LENGTH]f32;
+	let window: [array; MAX_LENGTH]f32;
+	for let j: u32 = 0; j < length; j += 1 {
+		kernel[j] = cs.weight[channel * length + j];
+	}
+	for let j: u32 = 0; j < past; j += 1 {
+		window[j] = cs.history[j * channels + channel];
+	}
+	let tap_head: u32 = 0;
+	if dynamic {
+		tap_head = (channel / cs.pc.tap_dim) * length;
+	}
+	for let token: u32 = 0; token < cs.pc.tokens; token += 1 {
+		let at = cs.pc.value_offset + token * cs.pc.value_stride + channel;
+		let value = cs.values[at];
+		let sum = value * kernel[past];
+		for let j: u32 = 0; j < past; j += 1 {
+			sum = std::fma(window[j], kernel[j], sum);
+		}
+		if dynamic {
+			let taps = cs.pc.taps_offset + token * cs.pc.taps_stride + tap_head;
+			sum = std::fma(value, cs.taps[taps], sum);
+			for let lag: u32 = 1; lag < length; lag += 1 {
+				sum = std::fma(window[past - lag], cs.taps[taps + lag], sum);
+			}
+		}
+		for let j: u32 = 0; j + 1 < past; j += 1 {
+			window[j] = window[j + 1];
+		}
+		if past > 0 {
+			window[past - 1] = value;
+		}
+		let result = (value + sum) * factor;
+		if cs.pc.out_mode == OUT_VALUES {
+			cs.values[at] = result;
+		} else {
+			let out = cs.pc.dst_offset + token * cs.pc.dst_stride + channel;
+			if cs.pc.out_mode == OUT_DST_ADD {
+				result += cs.dst[out];
+			}
+			cs.dst[out] = result;
+		}
+	}
+	for let j: u32 = 0; j < past; j += 1 {
+		cs.history[j * channels + channel] = window[j];
+	}
+}

@@ -1,0 +1,92 @@
+import std;
+import norm_core;
+
+// Elementwise activations on f32 rows. Workgroup x covers a row, y picks it.
+
+const MISSING: u32 = 0xffffffff;
+const SITU_UP_SCALE: u32 = 1;
+const SITU_DOWN_SCALE: u32 = 2;
+
+[[layout(.Std430)]]
+struct SituParams {
+	hidden:      u32,
+	in_stride:   u32,
+	out_stride:  u32,
+	ids_offset:  u32,
+	flags:       u32,
+	beta:        f32,
+	linear_beta: f32,
+}
+
+struct SituBindings {
+	[[immediate(0)]] pc:         SituParams,
+	[[storage(0)]]   gate_up:    [array; _]f32,
+	[[storage(1)]]   out:        [array; _]f32,
+	[[storage(2)]]   ids:        [array; _]u32,
+	[[storage(3)]]   up_scale:   [array; _]f32,
+	[[storage(4)]]   down_scale: [array; _]f32,
+}
+
+// situ: per expert row r with gate g = gate_up[r][i] and up u = gate_up[r][hidden + i]
+// (both scaled by up_scale[e] with SITU_SCALES, e = ids[ids_offset + r]):
+//   out[r][i] = beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)
+// times down_scale[e] with SITU_SCALES (the down projection is linear, so
+// scaling its input equals scaling its output). Rows with a missing id are zero.
+[[stage(.Compute), workgroup_size(64)]]
+fn situ(cs: SituBindings) with (d: std::Dispatch, wg: std::WorkGroup) {
+	let index = d.thread.id.x;
+	let row = wg.id.y;
+	let hidden = cs.pc.hidden;
+	thread if index >= hidden {
+		return;
+	}
+	let out = row * cs.pc.out_stride + index;
+	let expert = cs.ids[cs.pc.ids_offset + row];
+	thread if expert == MISSING {
+		cs.out[out] = 0.0;
+		return;
+	}
+	let base = row * cs.pc.in_stride + index;
+	let gate = cs.gate_up[base];
+	let up = cs.gate_up[base + hidden];
+	let down: f32 = 1.0;
+	if (cs.pc.flags & SITU_UP_SCALE) != 0 {
+		let scale = cs.up_scale[expert];
+		gate *= scale;
+		up *= scale;
+	}
+	if (cs.pc.flags & SITU_DOWN_SCALE) != 0 {
+		down = cs.down_scale[expert];
+	}
+	let beta = cs.pc.beta;
+	let linear_beta = cs.pc.linear_beta;
+	let activated = beta * norm_core::tanh(gate / beta) * norm_core::sigmoid(gate);
+	cs.out[out] = activated * (linear_beta * norm_core::tanh(up / linear_beta)) * down;
+}
+
+[[layout(.Std430)]]
+struct SoftcapParams {
+	count:  u32,
+	stride: u32,
+	cap:    f32,
+}
+
+struct SoftcapBindings {
+	[[immediate(0)]] pc:     SoftcapParams,
+	[[storage(0)]]   values: [array; _]f32,
+}
+
+// softcap: values[r][i] = cap * tanh(values[r][i] / cap) for i < count, in place.
+[[stage(.Compute), workgroup_size(64)]]
+fn softcap(cs: SoftcapBindings) with (d: std::Dispatch, wg: std::WorkGroup) {
+	let index = d.thread.id.x;
+	thread if index >= cs.pc.count {
+		return;
+	}
+	let at = wg.id.y * cs.pc.stride + index;
+	let cap = cs.pc.cap;
+	thread if cap <= 0.0 {
+		return;
+	}
+	cs.values[at] = cap * norm_core::tanh(cs.values[at] / cap);
+}

@@ -1,0 +1,235 @@
+import std;
+import subgroups;
+import attn_core;
+
+// Grouped-query attention without RoPE: positions enter through a learned
+// relative-position bias, a per-head sink logit and norm-clipped queries
+// (Inkling2). Tokens of a dispatch sit at positions position + token; their
+// K and V must be in the cache before `attend` runs.
+//
+// prep: one 64-lane workgroup per (token, slot), slot < heads a query head,
+// heads <= slot < 2 * heads a relative head, the rest a KV head.
+//   clip(x, s, t, tau) = x * s * tau * t / max(t, |x * s|)   (L2 norm)
+//   q = clip(q, q_clip[h], qk_clip, tau), r = clip(r, rel_clip[h], rel_clip, tau)
+//   k = clip(k, 1, qk_clip, 1), v = v * rsqrt(mean(v^2) + eps), both stored at
+//   cache row (position + token) % capacity
+//   tau = 1 + alpha * ln(max(1, (pos + 1) / floor)) with PREP_LOG_SCALE, else 1.
+// attend: one 64-lane workgroup per (token, head). For the n = min(window, pos + 1)
+// newest keys at distance d = 0..n-1:
+//   s_d = dot(q, k_d) / sqrt(dim) + (d < rel_rows ? dot(r, rel_bias[d]) : 0)
+//   p   = softmax over {sink, s_0..s_{n-1}}, the sink adds mass but no value
+//   out = sum_d p_d * v_d * sigmoid(gate)
+// With a sliding window the ring needs capacity >= window + tokens - 1 so a
+// dispatch does not overwrite keys its earlier tokens attend.
+// Layouts (f32 rows per token): q and gate [heads * dim], relative
+// [heads * rel_width], k and v [kv_heads * dim], sinks [heads], out
+// [heads * dim]; q_clip [heads][dim], rel_clip [heads][rel_width],
+// rel_bias [rel_rows][rel_width]. dim and rel_width are multiples of 4 and
+// at most 256; block KV formats need dim % 32 == 0.
+
+const PREP_LOG_SCALE: u32 = 1;
+const LANES: u32 = 64;
+
+[[layout(.Std430)]]
+struct Params {
+	tokens:    u32,
+	heads:     u32,
+	kv_heads:  u32,
+	dim:       u32,
+	rel_width: u32,
+	rel_rows:  u32,
+	position:  u32,
+	capacity:  u32,
+	window:    u32,
+	kv_type_k: u32,
+	kv_type_v: u32,
+	flags:     u32,
+	qk_clip:   f32,
+	rel_clip:  f32,
+	eps:       f32,
+	alpha:     f32,
+	floor:     f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:       Params,
+	[[storage(0)]]   q:        [array; _]f32,
+	[[storage(1)]]   k:        [array; _]f32,
+	[[storage(2)]]   v:        [array; _]f32,
+	[[storage(3)]]   relative: [array; _]f32,
+	[[storage(4)]]   q_clip:   [array; _]f32,
+	[[storage(5)]]   rel_clip: [array; _]f32,
+	[[storage(6)]]   k_cache:  [array; _]u32,
+	[[storage(7)]]   v_cache:  [array; _]u32,
+	[[storage(8)]]   rel_bias: [array; _]f32,
+	[[storage(9)]]   sinks:    [array; _]f32,
+	[[storage(10)]]  gate:     [array; _]f32,
+	[[storage(11)]]  out:      [array; _]f32,
+}
+
+// clip_row scales `source[base..base+width]` by `scale` (when given) and clips
+// its L2 norm to `threshold` times `tau`, into `row`.
+fn clip_row(
+	source: &storage [array; _]f32, scale: &storage [array; _]f32, row: &workgroup [array; 256]f32,
+	scratch: &workgroup [array; 64]f32, base: u32, scale_base: u32, width: u32, lane: u32,
+	scaled: b32, threshold: f32, tau: f32,
+) with (simd: std::SimdGroup) {
+	let squares: f32 = 0.0;
+	for let i = lane; i < width; i += LANES {
+		let value = source[base + i];
+		if scaled {
+			value *= scale[scale_base + i];
+		}
+		row[i] = value;
+		squares = std::fma(value, value, squares);
+	}
+	let norm = std::sqrt(subgroups::reduce_sum_64(squares, lane, scratch));
+	let factor = tau * threshold / std::max(threshold, norm);
+	for let i = lane; i < width; i += LANES {
+		row[i] *= factor;
+	}
+	subgroups::wg_barrier();
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn prep(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32;
+	let row: workgroup [array; 256]f32;
+	let value_row: workgroup [array; 256]f32;
+
+	let lane = wg.thread.id.x;
+	let heads = cs.pc.heads;
+	let slots = 2 * heads + cs.pc.kv_heads;
+	let token = wg.id.x / slots;
+	let slot = wg.id.x % slots;
+	workgroup if token >= cs.pc.tokens {
+		return;
+	}
+	let pos = cs.pc.position + token;
+	let dim = cs.pc.dim;
+	let tau: f32 = 1.0;
+	if (cs.pc.flags & PREP_LOG_SCALE) != 0 {
+		tau = 1.0 + cs.pc.alpha * std::log(std::max(1.0, ((pos + 1) as f32) / cs.pc.floor));
+	}
+
+	workgroup if slot < heads {
+		let base = (token * heads + slot) * dim;
+		clip_row(&cs.q, &cs.q_clip, &row, &scratch, base, slot * dim, dim, lane, true, cs.pc.qk_clip, tau);
+		for let i = lane; i < dim; i += LANES {
+			cs.q[base + i] = row[i];
+		}
+		return;
+	}
+	workgroup if slot < 2 * heads {
+		let head = slot - heads;
+		let width = cs.pc.rel_width;
+		let base = (token * heads + head) * width;
+		clip_row(&cs.relative, &cs.rel_clip, &row, &scratch, base, head * width, width, lane, true, cs.pc.rel_clip, tau);
+		for let i = lane; i < width; i += LANES {
+			cs.relative[base + i] = row[i];
+		}
+		return;
+	}
+
+	let kv_head = slot - 2 * heads;
+	let base = (token * cs.pc.kv_heads + kv_head) * dim;
+	clip_row(&cs.k, &cs.q_clip, &row, &scratch, base, 0, dim, lane, false, cs.pc.qk_clip, 1.0);
+	let squares: f32 = 0.0;
+	for let i = lane; i < dim; i += LANES {
+		let value = cs.v[base + i];
+		value_row[i] = value;
+		squares = std::fma(value, value, squares);
+	}
+	let scale = std::inverse_sqrt(subgroups::reduce_sum_64(squares, lane, &scratch) / (dim as f32) + cs.pc.eps);
+	for let i = lane; i < dim; i += LANES {
+		value_row[i] *= scale;
+	}
+	subgroups::wg_barrier();
+
+	let cache_row = pos % cs.pc.capacity;
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.kv_heads, kv_head, dim);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.kv_heads, kv_head, dim);
+	attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &row, attn_core::kv_head_word(k_layout, cache_row), dim, lane, cs.pc.kv_type_k, true);
+	attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), dim, lane, cs.pc.kv_type_v, true);
+}
+
+fn load4(source: &storage [array; _]f32, base: u32, elem: u32, width: u32) -> f32x4 {
+	let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	thread if elem < width {
+		value = f32x4 { source[base + elem], source[base + elem + 1], source[base + elem + 2], source[base + elem + 3] };
+	}
+	return value;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn attend(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+
+	let lane = wg.thread.id.x;
+	let heads = cs.pc.heads;
+	let token = wg.id.x / heads;
+	let head = wg.id.x % heads;
+	workgroup if token >= cs.pc.tokens {
+		return;
+	}
+	let dim = cs.pc.dim;
+	let rel_width = cs.pc.rel_width;
+	let pos = cs.pc.position + token;
+	let count = std::min(cs.pc.window, pos + 1);
+	let kv_head = head / (heads / cs.pc.kv_heads);
+	let elem = lane * 4;
+	let active = elem < dim;
+
+	let query = load4(&cs.q, (token * heads + head) * dim, elem, dim) * std::inverse_sqrt(dim as f32);
+	let relative = load4(&cs.relative, (token * heads + head) * rel_width, elem, rel_width);
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.kv_heads, kv_head, dim);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.kv_heads, kv_head, dim);
+
+	// Online softmax seeded with the sink: mass exp(sink - peak) = 1, no value.
+	let peak = cs.sinks[token * heads + head];
+	let mass: f32 = 1.0;
+	let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	workgroup for let first: u32 = 0; first < count; first += 4 {
+		let partial = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const for let j: u32 = 0; j < 4; j += 1 {
+			let distance = first + j;
+			thread if distance < count {
+				thread if active {
+					let cache_row = (pos - distance) % cs.pc.capacity;
+					let key = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, cache_row), elem, k_layout.kind);
+					partial[j] = std::dot(query, key);
+				}
+				thread if distance < cs.pc.rel_rows {
+					partial[j] += std::dot(relative, load4(&cs.rel_bias, distance * rel_width, elem, rel_width));
+				}
+			}
+		}
+		let scores = subgroups::reduce_vec4_64(partial, lane, &scratch);
+		const for let j: u32 = 0; j < 4; j += 1 {
+			let distance = first + j;
+			thread if distance < count {
+				let score = scores[j];
+				let next = std::max(peak, score);
+				let correction = std::exp(peak - next);
+				let weight = std::exp(score - next);
+				mass = std::fma(mass, correction, weight);
+				acc *= correction;
+				thread if active {
+					let cache_row = (pos - distance) % cs.pc.capacity;
+					let value = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, cache_row), elem, v_layout.kind);
+					acc = std::fma(value, f32x4 { weight, weight, weight, weight }, acc);
+				}
+				peak = next;
+			}
+		}
+	}
+
+	thread if active {
+		let base = (token * heads + head) * dim + elem;
+		let result = acc / mass;
+		const for let j: u32 = 0; j < 4; j += 1 {
+			let gate = cs.gate[base + j];
+			cs.out[base + j] = result[j] / (1.0 + std::exp(-gate));
+		}
+	}
+}

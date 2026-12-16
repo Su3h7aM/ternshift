@@ -1,0 +1,145 @@
+import std;
+import subgroups;
+import reduce;
+import norm_core;
+
+// Block attention residual mix (depth attention over earlier block outputs).
+// For each token (workgroup y) and query row (workgroup x):
+//   current = cur, or cur * rsqrt(mean(cur^2) + current_eps) with MIX_NORM_CURRENT
+//   score_r = dot(row_r, query) / sqrt(width) over the `rows` stored rows and current
+//   out     = sum_r softmax(score)_r * row_r
+// MIX_PASSTHROUGH skips the mix (out = cur), MIX_OUTPUT_NORM applies an RMSNorm
+// with a weight row per query to out, and MIX_STORE_CURRENT appends current as
+// stored row `rows` (written by query row 0 only, never read by this dispatch).
+// Every width, offset and stride counts f32 values and is a multiple of 4.
+
+const MIX_NORM_CURRENT: u32 = 1;
+const MIX_STORE_CURRENT: u32 = 2;
+const MIX_PASSTHROUGH: u32 = 4;
+const MIX_OUTPUT_NORM: u32 = 8;
+
+// Stored rows plus the current row.
+const MAX_SCORES: u32 = 128;
+
+[[layout(.Std430)]]
+struct Params {
+	width:          u32,
+	rows:           u32,
+	flags:          u32,
+	eps:            f32,
+	current_eps:    f32,
+	blocks_offset:  u32,
+	blocks_stride:  u32,
+	current_offset: u32,
+	current_stride: u32,
+	query_offset:   u32,
+	query_stride:   u32,
+	norm_offset:    u32,
+	norm_stride:    u32,
+	out_offset:     u32,
+	out_stride:     u32,
+	out_row_stride: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:      Params,
+	[[storage(0)]]   blocks:  [array; _]f32x4,
+	[[storage(1)]]   current: [array; _]f32x4,
+	[[storage(2)]]   query:   [array; _]f32x4,
+	[[storage(3)]]   norm:    [array; _]f32x4,
+	[[storage(4)]]   out:     [array; _]f32x4,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let scores: workgroup [array; MAX_SCORES]f32;
+
+	let lane = wg.thread.id.x;
+	let query_row = wg.id.x;
+	let token = wg.id.y;
+	let flags = cs.pc.flags;
+	let n4 = cs.pc.width >> 2;
+	let rows = cs.pc.rows;
+	let blocks_base = (cs.pc.blocks_offset + token * cs.pc.blocks_stride) >> 2;
+	let current_base = (cs.pc.current_offset + token * cs.pc.current_stride) >> 2;
+	let query_base = (cs.pc.query_offset + query_row * cs.pc.query_stride) >> 2;
+	let out_base = (cs.pc.out_offset + token * cs.pc.out_stride + query_row * cs.pc.out_row_stride) >> 2;
+
+	let current_scale: f32 = 1.0;
+	workgroup if (flags & MIX_NORM_CURRENT) != 0 {
+		let squares: f32 = 0.0;
+		for let i: u32 = lane; i < n4; i += 256 {
+			let value = cs.current[current_base + i];
+			squares += std::dot(value, value);
+		}
+		current_scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.current_eps);
+		subgroups::wg_barrier();
+	}
+	workgroup if (flags & MIX_STORE_CURRENT) != 0 && query_row == 0 {
+		let stored = blocks_base + rows * n4;
+		for let i: u32 = lane; i < n4; i += 256 {
+			cs.blocks[stored + i] = cs.current[current_base + i] * current_scale;
+		}
+	}
+
+	let squares: f32 = 0.0;
+	workgroup if (flags & MIX_PASSTHROUGH) != 0 {
+		for let i: u32 = lane; i < n4; i += 256 {
+			let value = cs.current[current_base + i];
+			cs.out[out_base + i] = value;
+			squares += std::dot(value, value);
+		}
+	} else {
+		let scale = std::inverse_sqrt(cs.pc.width as f32);
+		workgroup for let row: u32 = 0; row <= rows; row += 1 {
+			let partial: f32 = 0.0;
+			for let i: u32 = lane; i < n4; i += 256 {
+				let value: f32x4;
+				if row == rows {
+					value = cs.current[current_base + i] * current_scale;
+				} else {
+					value = cs.blocks[blocks_base + row * n4 + i];
+				}
+				partial += std::dot(value, cs.query[query_base + i]);
+			}
+			let score = reduce::sum_256(partial, lane, &scratch) * scale;
+			thread if lane == 0 {
+				scores[row] = score;
+			}
+			subgroups::wg_barrier();
+		}
+		thread if lane == 0 {
+			let peak = scores[0];
+			for let row: u32 = 1; row <= rows; row += 1 {
+				peak = std::max(peak, scores[row]);
+			}
+			let mass: f32 = 0.0;
+			for let row: u32 = 0; row <= rows; row += 1 {
+				let weight = std::exp(scores[row] - peak);
+				scores[row] = weight;
+				mass += weight;
+			}
+			for let row: u32 = 0; row <= rows; row += 1 {
+				scores[row] /= mass;
+			}
+		}
+		subgroups::wg_barrier();
+		for let i: u32 = lane; i < n4; i += 256 {
+			let value = cs.current[current_base + i] * (current_scale * scores[rows]);
+			for let row: u32 = 0; row < rows; row += 1 {
+				value += cs.blocks[blocks_base + row * n4 + i] * scores[row];
+			}
+			cs.out[out_base + i] = value;
+			squares += std::dot(value, value);
+		}
+	}
+
+	workgroup if (flags & MIX_OUTPUT_NORM) != 0 {
+		let norm_scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.eps);
+		let norm_base = (cs.pc.norm_offset + query_row * cs.pc.norm_stride) >> 2;
+		for let i: u32 = lane; i < n4; i += 256 {
+			cs.out[out_base + i] = cs.out[out_base + i] * norm_scale * cs.norm[norm_base + i];
+		}
+	}
+}
