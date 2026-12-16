@@ -31,6 +31,21 @@ struct Params {
 	// grows with context length.
 	token_base:  u32,
 	slice_rows:  u32,
+	rope_delta:  u32,
+	rope_base:   u32,
+	rope_h:      u32,
+	rope_w:      u32,
+}
+
+fn rotate_qsa(
+	row: &workgroup [array; 256]f32, lane: u32, coords: &storage [array; _]f32, pos: u32, pc: Params,
+) {
+	workgroup if pc.rope_base == 0 {
+		rope::rotate_reduced_row(row, lane, pos + pc.rope_delta, pc.n_rot, pc.freq_base);
+	} else {
+		let index = pos < pc.pos_offset ? 0 : pos - pc.pos_offset + 1;
+		rope::rotate_interleaved_row(row, lane, coords, pc.rope_base + 4 * index, pc.rope_h, pc.rope_w, pc.n_rot, pc.freq_base);
+	}
 }
 
 struct Bindings {
@@ -412,7 +427,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			attn_core::normalize_qk(&cs.key_data, &cs.key_norm, &row_values, &red, base, dim, lane, cs.pc.eps);
 		}
-		rope::rotate_reduced_row(&row_values, lane, pos, cs.pc.n_rot, cs.pc.freq_base);
+		rotate_qsa(&row_values, lane, &cs.gate_or_index_projection, pos, cs.pc);
 		workgroup if is_q {
 			for let d: u32 = lane; d < dim; d += 64 {
 				cs.query_data[q_row + d] = row_values[d];
@@ -439,7 +454,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
 			}
 			subgroups::wg_barrier();
-			rope::rotate_reduced_row(&row_values, lane, pos, cs.pc.n_rot, cs.pc.freq_base);
+			rotate_qsa(&row_values, lane, &cs.gate_or_index_projection, pos, cs.pc);
 			for let d: u32 = lane; d < idx_dim; d += 64 {
 				cs.index_query[base + d] = row_values[d];
 			}
@@ -471,7 +486,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
 		}
 		subgroups::wg_barrier();
-		rope::rotate_reduced_row(&row_values, lane, pool * cs.pc.kpool, cs.pc.n_rot, cs.pc.freq_base);
+		rotate_qsa(&row_values, lane, &cs.gate_or_index_projection, pool * cs.pc.kpool, cs.pc);
 		let out_base = pool * idx_dim;
 		if index_f16 != 0 {
 			for let p: u32 = lane; p < (idx_dim >> 1); p += 64 {
@@ -992,7 +1007,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 			row_values[d] = v * inv_rms * w;
 		}
 		subgroups::wg_barrier();
-		rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset, cs.pc.n_rot, cs.pc.freq_base);
+		rotate_qsa(&row_values, lane, &cs.attention_gate, cs.pc.pos_offset, cs.pc);
 		workgroup if is_q {
 			for let d: u32 = lane; d < dim; d += 64 {
 				cs.query_data[base + d] = row_values[d];
@@ -1022,7 +1037,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
 			}
 			subgroups::wg_barrier();
-			rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset, cs.pc.n_rot, cs.pc.freq_base);
+			rotate_qsa(&row_values, lane, &cs.attention_gate, cs.pc.pos_offset, cs.pc);
 			for let d: u32 = lane; d < idx_dim; d += 64 {
 				cs.index_query[base + d] = row_values[d];
 			}
@@ -1048,7 +1063,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
 		}
 		subgroups::wg_barrier();
-		rope::rotate_reduced_row(&row_values, lane, pool * cs.pc.kpool, cs.pc.n_rot, cs.pc.freq_base);
+		rotate_qsa(&row_values, lane, &cs.attention_gate, pool * cs.pc.kpool, cs.pc);
 		let out_base = pool * idx_dim;
 		for let d: u32 = lane; d < idx_dim; d += 64 {
 			cs.pool_keys[out_base + d] = row_values[d];

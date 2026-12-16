@@ -127,7 +127,8 @@ requests_are_validated :: proc(t: ^testing.T) {
 		`[]`,
 		`{"messages":[]}`,
 		`{"messages":[{"role":"robot","content":"x"}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/image.png"}}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"file:///image.png"}]}]}`,
 		`{"messages":[{"role":"user","content":"x"}],"temperature":"hot"}`,
 		`{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"[1]"}}]}]}`,
 	}) {
@@ -137,4 +138,34 @@ requests_are_validated :: proc(t: ^testing.T) {
 	completion, completion_failure := request_parse(`{"prompt":"Once"}`, false)
 	testing.expect_value(t, completion_failure, "")
 	testing.expect_value(t, completion.prompt, "Once")
+}
+
+@(test)
+ordered_image_parts :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	request, failure := request_parse(`{"messages":[{"role":"user","content":[
+		{"type":"text","text":"<|image_pad|>"},
+		{"type":"image_url","image_url":{"url":"data:image/png;base64,QQ==","detail":"low"}},
+		"then",{"type":"image_url","image_url":"data:image/jpeg;base64,Qg=="},
+		{"type":"image_url","url":"data:image/png;base64,Qw=="}]}]}`, true)
+	if !testing.expect_value(t, failure, "") {
+		return
+	}
+	message := request.messages[0]
+	testing.expect_value(t, message.text, "<|image_pad|>then")
+	testing.expect_value(t, message.parts[1].kind, .Image_Data_URI)
+	prompt, render_failure := render(.Qwen4, request.messages, nil, {})
+	testing.expect_value(t, render_failure, "")
+	marker :: "<|vision_start|><|image_pad|><|vision_end|>"
+	testing.expect(t, strings.contains(prompt.text, "<|image_pad|>"+marker+"then"+marker+marker))
+	testing.expect_value(t, len(prompt.images), 3)
+	testing.expect_value(t, prompt.images[0], "data:image/png;base64,QQ==")
+	testing.expect_value(t, prompt.images[1], "data:image/jpeg;base64,Qg==")
+	testing.expect_value(t, prompt.images[2], "data:image/png;base64,Qw==")
+	testing.expect_value(t, len(prompt.data), 2)
+	for span, index in prompt.data {
+		testing.expect_value(t, prompt.text[span.start:span.end], message.parts[index*2].text)
+	}
+	_, refused := render(.Lfm3, request.messages, nil, {})
+	testing.expect(t, refused != "")
 }

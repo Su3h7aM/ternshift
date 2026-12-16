@@ -27,6 +27,7 @@ Span :: struct {
 Prompt :: struct {
 	text:      string,
 	data:      []Span,
+	images:    []string,
 	// thinking reports that the prompt ends inside an open `<think>` block,
 	// so the model's output starts with reasoning.
 	thinking:  bool,
@@ -45,6 +46,7 @@ Template_Options :: struct {
 Renderer :: struct {
 	builder: strings.Builder,
 	data:    [dynamic]Span,
+	images:  [dynamic]string,
 }
 
 @(private)
@@ -89,6 +91,13 @@ render :: proc(
 	case .Qwen4:
 		prompt.thinking, failure = render_qwen4(&renderer, messages, tools, options)
 	case .Lfm3:
+		for message in messages {
+			for part in message.parts {
+				if part.kind == .Image_Data_URI {
+					return {}, "image_url requires the Qwen4 template"
+				}
+			}
+		}
 		prompt.thinking, failure = render_lfm3(&renderer, messages, tools, options)
 	case .Inkling2:
 		prompt.thinking, failure = render_inkling2(&renderer, messages, tools, options)
@@ -98,7 +107,49 @@ render :: proc(
 	}
 	prompt.text = strings.to_string(renderer.builder)
 	prompt.data = renderer.data[:]
+	prompt.images = renderer.images[:]
 	return prompt, ""
+}
+
+@(private)
+qwen4_content :: proc(renderer: ^Renderer, message: Message) {
+	trim := message.role == "assistant"
+	has_image := false
+	for part in message.parts {
+		if part.kind == .Image_Data_URI {
+			has_image = true
+			break
+		}
+	}
+	if !has_image {
+		data(renderer, trim ? strings.trim_space(message.text) : message.text)
+		return
+	}
+	parts := message.parts
+	if trim {
+		for parts[0].kind == .Text && strings.trim_space(parts[0].text) == "" {
+			parts = parts[1:]
+		}
+		for parts[len(parts)-1].kind == .Text && strings.trim_space(parts[len(parts)-1].text) == "" {
+			parts = parts[:len(parts)-1]
+		}
+	}
+	for part, index in parts {
+		switch part.kind {
+		case .Text:
+			text := part.text
+			if trim && index == 0 {
+				text = strings.trim_left_space(text)
+			}
+			if trim && index+1 == len(parts) {
+				text = strings.trim_right_space(text)
+			}
+			data(renderer, text)
+		case .Image_Data_URI:
+			literal(renderer, "<|vision_start|><|image_pad|><|vision_end|>")
+			append(&renderer.images, part.image_url)
+		}
+	}
 }
 
 // render_qwen4 follows the Qwen4 template: a fixed system turn that states the
@@ -166,7 +217,7 @@ render_qwen4 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, o
 			literal(renderer, "<|im_start|>")
 			literal(renderer, message.role == "developer" ? "system" : message.role)
 			literal(renderer, "\n")
-			data(renderer, message.text)
+			qwen4_content(renderer, message)
 			literal(renderer, "<|im_end|>\n")
 		case "assistant":
 			reasoning := ""
@@ -177,7 +228,6 @@ render_qwen4 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, o
 				}
 				reasoning = strings.trim_space(text)
 			}
-			content := strings.trim_space(message.text)
 			literal(renderer, "<|im_start|>assistant\n<think>")
 			if effort == "off" && reasoning == "" {
 				literal(renderer, "</think>")
@@ -185,7 +235,7 @@ render_qwen4 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, o
 				data(renderer, reasoning)
 				literal(renderer, "</think>")
 			}
-			data(renderer, content)
+			qwen4_content(renderer, message)
 			for call in message.tool_calls {
 				literal(renderer, "<tool_call>\n<function=")
 				data(renderer, call.name)
@@ -208,7 +258,7 @@ render_qwen4 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, o
 			literal(renderer, "<|im_end|>\n")
 		case "tool":
 			literal(renderer, "<|im_start|>tool\n")
-			data(renderer, message.text)
+			qwen4_content(renderer, message)
 			literal(renderer, "\n<|im_end|>\n")
 		}
 	}
@@ -357,7 +407,7 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 				lfm3_tool_response_items(renderer, pending[:])
 				clear(&pending)
 			} else if message.content_kind == .Parts {
-				lfm3_tool_response_items(renderer, message.parts)
+				lfm3_tool_response_items(renderer, items)
 			} else if strings.contains(message.text, "<tool_response>") {
 				data(renderer, message.text)
 			} else {
@@ -471,7 +521,11 @@ lfm3_tool_items :: proc(message: Message) -> []string {
 		items[0] = message.text
 		return items
 	case .Parts:
-		return message.parts
+		items := make([]string, len(message.parts), context.temp_allocator)
+		for part, index in message.parts {
+			items[index] = part.text
+		}
+		return items
 	case .None:
 	}
 	return nil

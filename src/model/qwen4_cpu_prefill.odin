@@ -131,7 +131,7 @@ qwen4_cpu_prefill_run :: proc(
 		batch.rows = count
 		for token, index in chunk {
 			residual := qwen4_cpu_prefill_row(batch.residual, index, state.hidden)
-			cpu.embed_row(weights.token_embd.data, weights.token_embd.dtype, int(token), state.width, residual[:state.width])
+			qwen4_embed_token(weights, state, token, start_pos+offset+index, residual[:state.width])
 			for stream in 1 ..< state.streams {
 				copy(qwen4_cpu_prefill_row(residual, stream, state.width), residual[:state.width])
 			}

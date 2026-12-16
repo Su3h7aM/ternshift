@@ -593,9 +593,13 @@ Qwen4_Vk_Hybrid_Qsa_Params :: struct #packed {
 	// Token slice; zero means the whole batch (see attn_qsa.bento).
 	token_base:  u32,
 	slice_rows:  u32,
+	rope_delta:  u32,
+	rope_base:   u32,
+	rope_h:      u32,
+	rope_w:      u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 76)
+#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 92)
 
 @(private)
 Qwen4_Vk_Hybrid_Ple_Params :: struct #packed {
@@ -2686,13 +2690,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	defer if err != .None && trunk_submitted {
 		executor.trunk_bind.poisoned = true
 	}
-	cpu.embed_row(
-		weights.token_embd.data,
-		weights.token_embd.dtype,
-		int(token_id),
-		state.width,
-		state.scratch.embd,
-	)
+	qwen4_embed_token(weights, state, token_id, pos, state.scratch.embd)
 	mem.copy(tb.embd_buf.mapped, raw_data(state.scratch.embd[:width]), width*size_of(f32))
 	if qwen4_vk_decode_graph_supported(executor) {
 		for &block in weights.blocks {
@@ -3028,13 +3026,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
 		state.ple.history = {-1, -1}
 	}
-	cpu.embed_row(
-		weights.token_embd.data,
-		weights.token_embd.dtype,
-		int(token_id),
-		state.width,
-		state.scratch.embd,
-	)
+	qwen4_embed_token(weights, state, token_id, pos, state.scratch.embd)
 	for stream in 0 ..< state.streams {
 		copy(state.res_hc[stream*state.width:(stream+1)*state.width], state.scratch.embd)
 	}
@@ -3594,6 +3586,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		scratch_slots := max(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride), 1)
 		batch_reserve := saturating_add(qwen4_vk_hybrid_batch_reserve_bytes(chunk), u64(scratch_slots)*executor.slab_stride)
 		batch_reserve = saturating_add(batch_reserve, u64(score_words)*size_of(f32) + u64(list_words)*size_of(u32))
+		batch_reserve = saturating_add(batch_reserve, u64(chunk+3)*size_of([4]u32))
 		reserved = saturating_add(reserved, batch_reserve)
 	}
 	router_env, router_env_found := os.lookup_env("TERNSHIFT_QWEN4_GPU_ROUTER", context.temp_allocator)
@@ -5606,7 +5599,7 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 		{&executor.trunk_buffers.v_buf, dev, kv_dim},
 		{&executor.trunk_buffers.attn_out_buf, dev, q_dim},
 		{&executor.trunk_buffers.idx_q_buf, dev, idx_q_dim},
-		{&executor.trunk_buffers.idx_k_buf, dev, cfg.indexer_key_length},
+		{&executor.trunk_buffers.idx_k_buf, dev, cfg.indexer_key_length+8},
 		{&executor.trunk_buffers.ple_key_buf, dev, hidden},
 		{&executor.trunk_buffers.ple_val_buf, dev, width},
 		{&executor.trunk_buffers.ple_gated, dev, hidden},
@@ -6821,6 +6814,38 @@ qwen4_vk_hybrid_qsa_index_bytes :: proc(idx_dim: int) -> u64 {
 	return size_of(u16) if idx_dim%2 == 0 else size_of(f32)
 }
 
+@(private)
+qwen4_vk_qsa_rope :: proc(
+	command: ^vk.Command, state: ^Qwen4_State, projection: ^vk.Buffer, params: ^Qwen4_Vk_Hybrid_Qsa_Params,
+	capacity, slot: int,
+) {
+	pos, count := int(params.pos_offset), int(params.token_count)
+	first := pos-pos%int(params.kpool)
+	params.rope_delta = u32(state.rope_pos_delta)
+	if len(state.multimodal.positions) == 0 && !(state.rope_pool.valid && state.rope_pool.start == first) {
+		return
+	}
+	params.rope_base = u32(capacity)*params.idx_dim
+	params.rope_h = u32(3*state.cfg.rope_sections[1])
+	params.rope_w = u32(3*state.cfg.rope_sections[2])
+	if slot == 0 {
+		qwen4_vk_upload_rope(command, state, projection, params.rope_base, first, pos, count)
+	}
+}
+
+@(private)
+qwen4_vk_upload_rope :: proc(command: ^vk.Command, state: ^Qwen4_State, projection: ^vk.Buffer, base: u32, first, pos, count: int) {
+	#assert((QWEN4_VK_HYBRID_BATCH_MAX_TOKENS+1)*size_of([4]u32) <= 65536)
+	coords: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS+1][4]u32
+	for index in 0 ..< count+1 {
+		row := qwen4_rope_coords(state, index == 0 ? first : pos+index-1)
+		coords[index] = {u32(row[0]), u32(row[1]), u32(row[2]), 0}
+	}
+	qwen4_vk_hybrid_cmd_copy_begin(command)
+	vulkan.CmdUpdateBuffer(command.buffer, projection.handle, vulkan.DeviceSize(base)*4, vulkan.DeviceSize(count+1)*16, &coords)
+	qwen4_vk_hybrid_cmd_copy_end(command, false)
+}
+
 // qwen4_vk_hybrid_record_qsa records one full-attention mixer at `pos`: the
 // Q/K/V and indexer projections, the indexer-key append, QSA cache preparation,
 // sparse selection when needed, and attention followed by the output projection.
@@ -6895,6 +6920,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		eps         = cfg.rms_epsilon,
 		scale       = 1.0/math.sqrt_f32(f32(key_length)),
 	}
+	qwen4_vk_qsa_rope(command, bind.state, &tb.idx_k_buf, &params, 1, layer_data.attn_slot)
 	sparse := pos+1 > cpu.QWEN4_QSA_TOP_K
 	attention_count := pos+1
 	if sparse {

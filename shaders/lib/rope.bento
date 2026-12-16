@@ -25,26 +25,43 @@ export fn rotate_pair(lo: f32, hi: f32, theta: f32) -> f32x2 {
 	return f32x2 { lo * c - hi * s, lo * s + hi * c };
 }
 
-export fn rotate_reduced_row(
+fn rotate_reduced_pair(
 	row: &workgroup [array; 256]f32,
-	lane: u32,
+	pair: u32,
 	position: u32,
 	n_rot: u32,
 	freq_base: f32,
 ) {
 	let half_rot = n_rot >> 1;
-	for let pair: u32 = lane; pair < half_rot; pair += 64 {
-		let freq = (freq_base == 10000000.0 && n_rot == 64)
-			? ROPE_FREQ[pair]
-			: std::pow(freq_base, -2.0 * (pair as f32) / (n_rot as f32));
-		let theta = (position as f32) * freq;
-		let turns = std::round(theta * 0.15915494309189535);
-		let rem_hi = std::fma(-turns, 6.25, theta);
-		let rem_mid = std::fma(-turns, 0.033203125, rem_hi);
-		let reduced = std::fma(turns, 0.000017817820413523, rem_mid);
-		let rotated = rotate_pair(row[pair], row[half_rot + pair], reduced);
-		row[pair] = rotated.x;
-		row[half_rot + pair] = rotated.y;
+	let freq = (freq_base == 10000000.0 && n_rot == 64)
+		? ROPE_FREQ[pair]
+		: std::pow(freq_base, -2.0 * (pair as f32) / (n_rot as f32));
+	let theta = (position as f32) * freq;
+	let turns = std::round(theta * 0.15915494309189535);
+	let rem_hi = std::fma(-turns, 6.25, theta);
+	let rem_mid = std::fma(-turns, 0.033203125, rem_hi);
+	let reduced = std::fma(turns, 0.000017817820413523, rem_mid);
+	let rotated = rotate_pair(row[pair], row[half_rot + pair], reduced);
+	row[pair] = rotated.x;
+	row[half_rot + pair] = rotated.y;
+}
+
+export fn rotate_reduced_row(
+	row: &workgroup [array; 256]f32, lane: u32, position: u32, n_rot: u32, freq_base: f32,
+) {
+	for let pair: u32 = lane; pair < (n_rot >> 1); pair += 64 {
+		rotate_reduced_pair(row, pair, position, n_rot, freq_base);
+	}
+	subgroups::wg_barrier();
+}
+
+export fn rotate_interleaved_row(
+	row: &workgroup [array; 256]f32, lane: u32, coords: &storage [array; _]f32,
+	base: u32, h_limit: u32, w_limit: u32, n_rot: u32, freq_base: f32,
+) {
+	for let pair: u32 = lane; pair < (n_rot >> 1); pair += 64 {
+		let axis: u32 = pair % 3 == 1 && pair < h_limit ? 1 : (pair % 3 == 2 && pair < w_limit ? 2 : 0);
+		rotate_reduced_pair(row, pair, std::float_bits_to_uint(coords[base + axis]), n_rot, freq_base);
 	}
 	subgroups::wg_barrier();
 }

@@ -33,9 +33,13 @@ Qwen4_QSA_Batch_Params :: struct #packed {
 	// Token slice; zero means the whole batch (see attn_qsa.bento).
 	token_base:  u32,
 	slice_rows:  u32,
+	rope_delta:  u32,
+	rope_base:   u32,
+	rope_h:      u32,
+	rope_w:      u32,
 }
 
-#assert(size_of(Qwen4_QSA_Batch_Params) == 76)
+#assert(size_of(Qwen4_QSA_Batch_Params) == 92)
 
 QWEN4_QSA_BATCH_TOLERANCE :: f32(1.0e-5)
 QWEN4_QSA_BATCH_LAYERS :: 10

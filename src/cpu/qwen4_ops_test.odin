@@ -455,6 +455,16 @@ qwen4_gdn_recurrent_update_and_norm_gate_match_reference :: proc(t: ^testing.T) 
 }
 
 @(test)
+qwen4_imrope_section_limits :: proc(t: ^testing.T) {
+	values := [12]f32{1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0}
+	qwen4_rope_imrope(values[:], {2, 5, 9, 0}, 1, 12, 12, {4, 1, 1, 0}, 1)
+	for angle, pair in ([6]f32{2, 5, 9, 2, 2, 2}) {
+		testing.expect_value(t, values[pair], math.cos_f32(angle))
+		testing.expect_value(t, values[pair+6], math.sin_f32(angle))
+	}
+}
+
+@(test)
 qwen4_partial_imrope_and_full_attention_gating :: proc(t: ^testing.T) {
 	original := make([]f32, 2*256)
 	defer delete(original)
@@ -470,7 +480,7 @@ qwen4_partial_imrope_and_full_attention_gating :: proc(t: ^testing.T) {
 	sections := [4]int{11, 11, 10, 0}
 	qwen4_rope_imrope(imrope, {7, 7, 7, 0}, 2, 256, 64, sections, 1e7)
 	rope_neox_heads(neox, 7, 2, 256, 64, 1e7)
-	qwen4_expect_close(t, imrope, neox, 1e-6, "Qwen4 text IMRoPE vs partial NEOX")
+	qwen4_expect_close(t, imrope, neox, 0, "Qwen4 text IMRoPE vs partial NEOX")
 	for head in 0..<2 {
 		for d in 64..<256 {
 			testing.expect_value(t, imrope[head*256+d], original[head*256+d])
@@ -489,12 +499,7 @@ qwen4_partial_imrope_and_full_attention_gating :: proc(t: ^testing.T) {
 	qwen4_rope_imrope(axis_got, {2, 5, 9, 0}, 1, 256, 64, sections, 1e7)
 	axis_positions := [3]f32{2, 5, 9}
 	for pair in 0..<32 {
-		axis := 0
-		if pair%32 >= 11 && pair%32 < 22 {
-			axis = 1
-		} else if pair%32 >= 22 && pair%32 < 32 {
-			axis = 2
-		}
+		axis := pair%3
 		position := axis_positions[axis]
 		theta := position*math.pow_f32(1e7, -2.0*f32(pair)/64.0)
 		want0 := axis_input[pair]*math.cos_f32(theta)-axis_input[32+pair]*math.sin_f32(theta)

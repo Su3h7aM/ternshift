@@ -295,6 +295,8 @@ Qwen4_Vk_Hybrid_Snapshot :: struct {
 	ready:           bool,
 	valid:           bool,
 	pos:             int,
+	rope_pos_delta:  int,
+	rope_pool:       Qwen4_Rope_Pool,
 	ple_history:     [2]i32,
 	verified_count:  int,
 	verify_epoch:    u64,
@@ -1070,7 +1072,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.k_buf_b, dev, kv_dim*max_tok},
 		{&batch.v_buf_b, dev, kv_dim*max_tok},
 		{&batch.idx_q_b, dev, idx_q_dim*max_tok},
-		{&batch.idx_k_b, dev, cfg.indexer_key_length*max_tok},
+		{&batch.idx_k_b, dev, cfg.indexer_key_length*max_tok+4*(max_tok+1)},
 		{&batch.ple_gates_b, dev, streams*max_tok},
 		{&batch.moe_out_b, dev, moe_out_elems},
 		{&batch.moe_gate_b, dev, moe_ff*max_tok},
@@ -2854,6 +2856,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		eps         = cfg.rms_epsilon,
 		scale       = 1.0/math.sqrt_f32(f32(key_length)),
 	}
+	qwen4_vk_qsa_rope(command, bind.state, &batch.idx_k_b, &params, batch.max_tokens, layer_data.attn_slot)
 	pipeline := &executor.pipelines.qsa
 	sparse_needed := seq_len > cpu.QWEN4_QSA_TOP_K
 	max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool - 1))
@@ -5114,7 +5117,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	hidden := cfg.hc_count*width
 	embd := slice.from_ptr((^f32)(batch.embd_b.mapped), tokens_count*width)
 	for token, index in tokens {
-		cpu.embed_row(weights.token_embd.data, weights.token_embd.dtype, int(token), width, embd[index*width:][:width])
+		qwen4_embed_token(weights, state, token, start_pos+index, embd[index*width:][:width])
 	}
 	if batch.has_ple {
 		roll := batch.ple_hist_roll
@@ -5411,7 +5414,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}
-	if executor.mtp_prefill != nil && start_pos > 0 && len(tokens) > 0 {
+	use_mtp := executor.mtp_prefill != nil && !executor.mtp_prefill.prefill_skipped &&
+	           len(state.multimodal.tokens) == 0 && state.rope_pos_delta == 0
+	if use_mtp && start_pos > 0 && len(tokens) > 0 {
 		hidden := weights.cfg.hc_count * weights.cfg.embedding_length
 		if err := qwen4_mtp_vk_append_kv_host(
 			executor.mtp_prefill, state.res_hc[:hidden], tokens[:1], weights.token_embd, start_pos-1,
@@ -5462,7 +5467,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		); chunk_err != .None {
 			return nil, chunk_err
 		}
-		if executor.mtp_prefill != nil {
+		if use_mtp {
 			pair_count := min(count, len(tokens)-offset-1)
 			if pair_count > 0 {
 				if err := qwen4_mtp_vk_prefill_kv_gpu(
@@ -5649,6 +5654,8 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	}
 	if snap_live {
 		snap_after_first.pos = base_pos+1
+		snap_after_first.rope_pos_delta = state.rope_pos_delta
+		snap_after_first.rope_pool = state.rope_pool
 		snap_after_first.ple_history = {initial_history[1], tokens[0]}
 		snap_after_first.verified_count = count
 		snap_after_first.verify_epoch = executor.verify_epoch
@@ -5912,6 +5919,8 @@ qwen4_vk_hybrid_snapshot_save :: proc(
 		}
 	}
 	snap.pos = state.pos
+	snap.rope_pos_delta = state.rope_pos_delta
+	snap.rope_pool = state.rope_pool
 	snap.ple_history = state.ple.history
 	snap.verified_count = 0
 	snap.verify_epoch = 0
@@ -5968,6 +5977,8 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	}
 	state.ple.history = snap.ple_history
 	state.pos = snap.pos
+	state.rope_pos_delta = snap.rope_pos_delta
+	state.rope_pool = snap.rope_pool
 	if executor.trunk_enabled && executor.trunk_bind.bound && executor.trunk_bind.state == state {
 		executor.verify_epoch += 1
 		bind := &executor.trunk_bind

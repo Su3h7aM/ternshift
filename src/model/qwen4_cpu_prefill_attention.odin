@@ -14,6 +14,7 @@ qwen4_cpu_prefill_attention_dense_eligible :: proc(cfg: ^Qwen4_Config, cells: in
 
 @(private)
 Qwen4_Cpu_Prefill_Attention_Job :: struct {
+	state:                                ^Qwen4_State,
 	cfg:                                  ^Qwen4_Config,
 	start_pos, rows, kpool:                int,
 	out, query_gate, keys, values:         []f32,
@@ -77,7 +78,7 @@ qwen4_cpu_prefill_attention_dense :: proc(
 		packed := qwen4_cpu_prefill_row(projected.q_packed, row, 2*out_width)
 		key := qwen4_cpu_prefill_row(projected.k, row, kv_width)
 		value := qwen4_cpu_prefill_row(projected.v, row, kv_width)
-		qwen4_attention_prepare_qk(cfg, block, pos, s.attn_q, s.attn_gate, packed, key)
+		qwen4_attention_prepare_qk(cfg, block, qwen4_rope_coords(state, pos), s.attn_q, s.attn_gate, packed, key)
 		copy(packed[:out_width], s.attn_q)
 		copy(packed[out_width:], s.attn_gate)
 		qwen4_store_f16(attention.k[pos*kv_width:][:kv_width], key)
@@ -99,6 +100,7 @@ qwen4_cpu_prefill_attention_dense :: proc(
 	}
 	defer delete(packed_keys, state.allocator)
 	job := Qwen4_Cpu_Prefill_Attention_Job{
+		state            = state,
 		cfg              = cfg,
 		start_pos        = start_pos,
 		rows             = batch.rows,
@@ -135,7 +137,7 @@ qwen4_cpu_prefill_attention_rows :: proc(start, end, _: int, data: rawptr) {
 		mask: []bool
 		if pools > 0 {
 			query := qwen4_cpu_prefill_row(job.index_query, row, idx_query_width)
-			qwen4_attention_prepare_index_query(cfg, job.index_query_norm, pos, query)
+			qwen4_attention_prepare_index_query(cfg, job.index_query_norm, qwen4_rope_coords(job.state, pos), query)
 			cpu.qwen4_qsa_scores(
 				scores[:pools], query, job.pooled, nil, pools, cfg.indexer_head_count, cfg.indexer_key_length,
 			)

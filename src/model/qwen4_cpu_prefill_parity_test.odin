@@ -20,6 +20,60 @@ Prefill_Fixture :: struct {
 	scratch: cpu.Scratch,
 }
 
+@(test)
+qwen4_multimodal_prefill :: proc(t: ^testing.T) {
+	batch, single: Prefill_Fixture
+	batch.state = prefill_fixture_init(&batch.model, &batch.scratch) or_else {}
+	defer prefill_fixture_destroy(&batch.model, &batch.state, &batch.scratch)
+	single.state = prefill_fixture_init(&single.model, &single.scratch) or_else {}
+	defer prefill_fixture_destroy(&single.model, &single.state, &single.scratch)
+	tokens := []u32{1, 2, 2, 2, 2, 2, 2, 3, 4}
+	rows: [6*TINY_W]f32
+	for &value, index in rows {
+		value = f32(index%13-6)*0.05
+	}
+	coords: [9][4]int
+	next, valid := build_mrope_positions(coords[:], tokens, {{1, 2, 3}}, 0)
+	testing.expect(t, valid)
+	input := Multimodal_Input{tokens, {{1, 6, rows[:]}}, coords[:], next}
+	logits, ok := qwen4_forward_multimodal(&batch.model.weights, &batch.state, &batch.scratch, nil, input)
+	testing.expect(t, ok)
+	for index in 0 ..< 7 {
+		chunk, sliced := slice_multimodal_input(input, index, 1)
+		defer delete(chunk.embed_spans)
+		testing.expect(t, sliced)
+		_, step_ok := qwen4_forward_multimodal(&single.model.weights, &single.state, &single.scratch, nil, chunk, false)
+		testing.expect(t, step_ok)
+		if index == 4 {
+			expect_slice_equal(t, "injected row", single.state.scratch.embd, rows[3*TINY_W:][:TINY_W])
+		}
+	}
+	testing.expect_value(t, single.state.rope_pos_delta, -3)
+	testing.expect_value(t, single.state.rope_pool.coords, coords[4])
+	testing.expect_value(t, single.state.pos, 7)
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &single.model.weights}
+	snapshot: Qwen4_Vk_Hybrid_Snapshot
+	testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snapshot, &executor, &single.state), .None)
+	defer qwen4_vk_hybrid_snapshot_destroy(&snapshot)
+	testing.expect_value(t, qwen4_vk_hybrid_snapshot_save(&executor, &single.state, &snapshot), .None)
+	single.state.rope_pos_delta = 0
+	single.state.rope_pool = {}
+	testing.expect_value(t, qwen4_vk_hybrid_snapshot_restore(&executor, &single.state, &snapshot), .None)
+	testing.expect_value(t, single.state.rope_pos_delta, -3)
+	testing.expect_value(t, qwen4_rope_coords(&single.state, 4), coords[4])
+	for index in 7 ..< len(tokens) {
+		result, decoded := qwen4_forward_token(&single.model.weights, &single.state, &single.scratch, nil, i32(tokens[index]), index)
+		testing.expect(t, decoded)
+		if index+1 == len(tokens) {
+			expect_slice_equal(t, "multimodal logits", result, logits)
+		}
+	}
+	expect_state_equal(t, &batch.state, &single.state)
+	qwen4_state_reset(&single.state)
+	testing.expect_value(t, single.state.rope_pos_delta, 0)
+	testing.expect(t, !single.state.rope_pool.valid)
+}
+
 @(private = "file")
 prefill_fixture_init :: proc(model: ^Tiny_Qwen4, scratch: ^cpu.Scratch) -> (state: Qwen4_State, ok: bool) {
 	if !tiny_init(model) {

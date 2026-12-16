@@ -8,7 +8,9 @@
 // order; core:encoding/json stores objects in maps. request.odin turns a body
 // into a Request. template.odin renders a conversation into a Prompt whose
 // `data` ranges mark request text, so the tokenizer can refuse control tokens
-// there. output.odin parses the output as it streams. inkling2.odin holds the
+// there. Qwen4 image markers are trusted template literals. Prompt.images
+// borrows the request's inline image URIs in marker order.
+// output.odin parses the output as it streams. inkling2.odin holds the
 // Inkling-2 template, whose syntax is a set of control tokens, and its parser.
 //
 // Every procedure allocates with the allocator it is given, or the context

@@ -242,6 +242,8 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 		state.ple.history = {snap.verified_tokens[accepted-2], snap.verified_tokens[accepted-1]}
 	}
 	state.pos = snap.pos+accepted-1
+	state.rope_pos_delta = snap.rope_pos_delta
+	state.rope_pool = snap.rope_pool
 	executor.verify_epoch += 1
 	return .None
 }

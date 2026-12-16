@@ -11,16 +11,25 @@ Content_Kind :: enum u8 {
 	Parts,
 }
 
-// Message is one chat message after validation. `parts` holds the text of each
-// part when the client sent a list; `text` is always the parts joined with no
-// separator, which is what both templates print outside tool results.
+Content_Part_Kind :: enum u8 {
+	Text,
+	Image_Data_URI,
+}
+
+Content_Part :: struct {
+	kind:      Content_Part_Kind,
+	text:      string,
+	image_url: string,
+}
+
+// Message preserves ordered parts and joins just the text for text-only callers.
 Message :: struct {
 	role:          string,
 	// name is the message's `name`: Inkling-2 prints it after the role.
 	name:          string,
 	content_kind:  Content_Kind,
 	text:          string,
-	parts:         []string,
+	parts:         []Content_Part,
 	// reasoning holds an earlier turn's thinking from each field the client
 	// set; a null field is present and empty. The templates differ in which
 	// field they prefer.
@@ -356,14 +365,29 @@ message_parse :: proc(item: Value, index: int) -> (message: Message, failure: st
 		message.text = value
 	case Array:
 		message.content_kind = .Parts
-		parts := make([]string, len(value))
+		parts := make([]Content_Part, len(value))
 		joined := strings.builder_make()
 		for part, part_index in value {
+			if kind, _ := json_get_string(part, "type"); kind == "image_url" {
+				image, present := json_get(part, "image_url")
+				url, direct := image.(string)
+				if !present {
+					url, _ = json_get_string(part, "url")
+				} else if !direct {
+					url, _ = json_get_string(image, "url")
+				}
+				comma := strings.index(url, ",")
+				if !strings.has_prefix(url, "data:image/") || comma <= len("data:image/") || comma+1 == len(url) {
+					return {}, fmt.aprintf("messages[%d].content[%d].image_url must be an inline data:image/ URI", index, part_index)
+				}
+				parts[part_index] = {kind = .Image_Data_URI, image_url = url}
+				continue
+			}
 			text, part_failure := content_part_text(part, index, part_index)
 			if part_failure != "" {
 				return {}, part_failure
 			}
-			parts[part_index] = text
+			parts[part_index] = {text = text}
 			strings.write_string(&joined, text)
 		}
 		message.parts = parts
@@ -452,8 +476,6 @@ message_parse :: proc(item: Value, index: int) -> (message: Message, failure: st
 	return message, ""
 }
 
-// content_part_text returns the text of one content part. This server reads
-// text only, so image, audio and video parts are refused.
 @(private)
 content_part_text :: proc(part: Value, index, part_index: int) -> (text: string, failure: string) {
 	#partial switch value in part {
@@ -466,7 +488,7 @@ content_part_text :: proc(part: Value, index, part_index: int) -> (text: string,
 			text, _ = json_get_string(part, "text")
 			return text, ""
 		}
-		return "", fmt.aprintf("messages[%d].content[%d] has type %q; this server accepts text only", index, part_index, kind)
+		return "", fmt.aprintf("messages[%d].content[%d] has unsupported type %q", index, part_index, kind)
 	}
 	return "", fmt.aprintf("messages[%d].content[%d] must be a text part", index, part_index)
 }

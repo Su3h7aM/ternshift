@@ -407,16 +407,17 @@ qwen4_rope_imrope :: proc(
 	assert(len(x) >= n_heads*head_dim, "IMRoPE tensor is too short")
 	section_total := sections[0]+sections[1]+sections[2]+sections[3]
 	assert(section_total > 0 && section_total <= n_rot/2, "invalid IMRoPE section sizes")
+	if positions[0] == positions[1] && positions[0] == positions[2] {
+		rope_neox_heads(x, positions[0], n_heads, head_dim, n_rot, freq_base)
+		return
+	}
 	half := n_rot/2
 	for pair in 0..<half {
-		sector := pair%section_total
 		axis := 0
-		if sector >= sections[0] && sector < sections[0]+sections[1] {
+		if pair%3 == 1 && pair < 3*sections[1] {
 			axis = 1
-		} else if sector >= sections[0]+sections[1] && sector < sections[0]+sections[1]+sections[2] {
+		} else if pair%3 == 2 && pair < 3*sections[2] {
 			axis = 2
-		} else if sector >= sections[0]+sections[1]+sections[2] {
-			axis = 3
 		}
 		theta := f32(positions[axis])*math.pow_f32(freq_base, -2.0*f32(pair)/f32(n_rot))
 		cos_theta := math.cos_f32(theta)
@@ -444,14 +445,20 @@ qwen4_full_attention_split_q_gate :: proc(q, gate, packed: []f32, n_heads, head_
 	}
 }
 
-// Applies Q/K per-head RMSNorm and text-position partial NEOX rotation.
+// Applies Q/K per-head RMSNorm and partial rotary position encoding.
 qwen4_full_attention_prepare_qk :: proc(
 	q, k, q_weight, k_weight: []f32,
 	position, n_heads, n_kv_heads, head_dim, n_rot: int,
 	freq_base, eps: f32,
+	coords: [4]int = {}, sections: [4]int = {},
 ) {
 	rms_norm_heads(q, q_weight, n_heads, head_dim, eps)
 	rms_norm_heads(k, k_weight, n_kv_heads, head_dim, eps)
+	if coords[0] != coords[1] || coords[0] != coords[2] {
+		qwen4_rope_imrope(q, coords, n_heads, head_dim, n_rot, sections, freq_base)
+		qwen4_rope_imrope(k, coords, n_kv_heads, head_dim, n_rot, sections, freq_base)
+		return
+	}
 	rope_neox_heads(q, position, n_heads, head_dim, n_rot, freq_base)
 	rope_neox_heads(k, position, n_kv_heads, head_dim, n_rot, freq_base)
 }
@@ -496,6 +503,7 @@ qwen4_qsa_pool_keys :: proc(
 	n_pool, kpool, head_dim, n_rot: int,
 	sections: [4]int,
 	freq_base, eps: f32,
+	pool_coords: [][4]int = nil,
 ) {
 	assert(n_pool >= 0 && kpool > 0 && head_dim > 0, "invalid QSA pool dimensions")
 	assert(len(raw_keys) >= n_pool*kpool*head_dim, "raw QSA keys are too short")
@@ -512,9 +520,14 @@ qwen4_qsa_pool_keys :: proc(
 			pooled[out_base+d] = acc/f32(kpool)
 		}
 		rms_norm(pooled[out_base:out_base+head_dim], pooled[out_base:out_base+head_dim], norm_weight[:head_dim], eps)
+		first := positions[pool*kpool]
+		coords := [4]int{first, first, first, 0}
+		if len(pool_coords) > 0 {
+			coords = pool_coords[pool]
+		}
 		qwen4_rope_imrope(
 			pooled[out_base:out_base+head_dim],
-			{positions[pool*kpool], positions[pool*kpool], positions[pool*kpool], 0},
+			coords,
 			1,
 			head_dim,
 			n_rot,

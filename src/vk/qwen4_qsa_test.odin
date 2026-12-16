@@ -29,6 +29,10 @@ Qwen4_QSA_Params :: struct #packed {
 	scale:      f32,
 	token_base: u32,
 	slice_rows: u32,
+	rope_delta: u32,
+	rope_base:  u32,
+	rope_h:     u32,
+	rope_w:     u32,
 }
 
 Qwen4_GEMV_F32_Params :: struct #packed {
@@ -46,7 +50,7 @@ Qwen4_Moe_Combine_Params :: struct #packed {
 	has_cpu_partial: u32,
 }
 
-#assert(size_of(Qwen4_QSA_Params) == 76)
+#assert(size_of(Qwen4_QSA_Params) == 92)
 #assert(size_of(Qwen4_GEMV_F32_Params) == 24)
 #assert(size_of(Qwen4_Moe_Combine_Params) == 12)
 

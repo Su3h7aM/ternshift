@@ -178,7 +178,12 @@ render_inkling2 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value
 			}
 		case .Parts:
 			for part in message.parts {
-				inkling2_part(renderer, role_token, name, INKLING2_CONTENT_TEXT, part)
+				switch part.kind {
+				case .Text:
+					inkling2_part(renderer, role_token, name, INKLING2_CONTENT_TEXT, part.text)
+				case .Image_Data_URI:
+					return false, "image input is not supported for Inkling-2 templates"
+				}
 			}
 		case .None:
 		}

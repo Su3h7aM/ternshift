@@ -389,6 +389,7 @@ Qwen4_Mtp_Vk_State :: struct {
 	// here while `submit` still runs the resident hits and shared expert.
 	submit_post:        vk.Command_Resources,
 	kv_prefill_budget:  vk.Submit_Budget,
+	prefill_skipped:    bool,
 	kv_prefill_timing:  vk.Submission_Sample,
 	arena:              vk.Descriptor_Arena,
 	sets:               [dynamic]Qwen4_Mtp_Vk_Set,
@@ -418,28 +419,7 @@ Qwen4_Mtp_Vk_HC_Params :: struct #packed {
 }
 
 @(private)
-Qwen4_Mtp_Vk_QSA_Params :: struct #packed {
-	operation:   u32,
-	seq_len:     u32,
-	pos_offset:  u32,
-	token_count: u32,
-	max_seq:     u32,
-	n_head:      u32,
-	n_head_kv:   u32,
-	head_dim:    u32,
-	idx_heads:   u32,
-	idx_dim:     u32,
-	kpool:       u32,
-	top_k:       u32,
-	pool_top_k:  u32,
-	n_rot:       u32,
-	freq_base:   f32,
-	eps:         f32,
-	scale:       f32,
-	// Token slice; zero means the whole batch (see attn_qsa.bento).
-	token_base:  u32,
-	slice_rows:  u32,
-}
+Qwen4_Mtp_Vk_QSA_Params :: Qwen4_Vk_Hybrid_Qsa_Params
 
 @(private)
 Qwen4_Mtp_Vk_Swiglu_Params :: struct #packed {
@@ -470,7 +450,6 @@ Qwen4_Mtp_Vk_Argmax_Params :: struct #packed {
 }
 
 #assert(size_of(Qwen4_Mtp_Vk_HC_Params) == 20)
-#assert(size_of(Qwen4_Mtp_Vk_QSA_Params) == 76)
 #assert(size_of(Qwen4_Mtp_Vk_Combine_Params) == 12)
 #assert(size_of(Qwen4_Mtp_Vk_Shortlist_Params) == 24)
 #assert(size_of(Qwen4_Mtp_Vk_Argmax_Params) == 16)
@@ -669,6 +648,7 @@ qwen4_mtp_vk_reset :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	if state != nil {
 		state.pos = 0
 		state.kv_prefill_budget = {}
+		state.prefill_skipped = false
 	}
 }
 

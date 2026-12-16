@@ -191,13 +191,7 @@ qwen4_forward_token :: proc(
 	if pos == 0 {
 		state.ple.history = {-1, -1}
 	}
-	cpu.embed_row(
-		weights.token_embd.data,
-		weights.token_embd.dtype,
-		int(token_id),
-		state.width,
-		state.scratch.embd,
-	)
+	qwen4_embed_token(weights, state, token_id, pos, state.scratch.embd)
 	for stream in 0 ..< state.streams {
 		copy(state.res_hc[stream*state.width:(stream+1)*state.width], state.scratch.embd)
 	}
@@ -588,14 +582,15 @@ qwen4_attention_step :: proc(
 	kpool := qwen4_state_compress_ratio(cfg)
 	ensure(kpool > 1, "Qwen4 full attention needs a QSA pool size")
 
-	qwen4_attention_prepare_qk(cfg, block, pos, s.attn_q, s.attn_gate, projected.q_packed, projected.k)
+	coords := qwen4_rope_coords(state, pos)
+	qwen4_attention_prepare_qk(cfg, block, coords, s.attn_q, s.attn_gate, projected.q_packed, projected.k)
 
 	// The current cell is written before the indexer and the attention read the
 	// cache, exactly like the reference's copy-then-read order.
 	qwen4_store_f16(attention.k[pos*kv_dim:][:kv_dim], projected.k)
 	qwen4_store_f16(attention.v[pos*kv_dim:][:kv_dim], projected.v)
 
-	qwen4_attention_prepare_index_query(cfg, qwen4_f32_tensor(block.indexer_q_norm), pos, projected.idx_q)
+	qwen4_attention_prepare_index_query(cfg, qwen4_f32_tensor(block.indexer_q_norm), coords, projected.idx_q)
 	qwen4_attention_store_index_key(state, block, attention, pos, kpool, projected.idx_k, pooled_prefix_ready)
 
 	n_cells := pos+1
@@ -648,19 +643,19 @@ qwen4_attention_step :: proc(
 qwen4_attention_prepare_qk :: proc(
 	cfg: ^Qwen4_Config,
 	block: ^Qwen4_Block_Weights,
-	pos: int,
+	coords: [4]int,
 	query, gate, packed, key: []f32,
 ) {
 	cpu.qwen4_full_attention_split_q_gate(query, gate, packed, cfg.head_count, cfg.key_length)
 	cpu.qwen4_full_attention_prepare_qk(
 		query, key, qwen4_f32_tensor(block.attn_q_norm), qwen4_f32_tensor(block.attn_k_norm),
-		pos, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, cfg.rms_epsilon,
+		coords[0], cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, cfg.rms_epsilon,
+		coords, cfg.rope_sections,
 	)
 }
 
 @(private)
-qwen4_attention_prepare_index_query :: proc(cfg: ^Qwen4_Config, norm: []f32, pos: int, query: []f32) {
-	position := [4]int{pos, pos, pos, 0}
+qwen4_attention_prepare_index_query :: proc(cfg: ^Qwen4_Config, norm: []f32, position: [4]int, query: []f32) {
 	cpu.rms_norm_heads(query, norm, cfg.indexer_head_count, cfg.indexer_key_length, cfg.rms_epsilon)
 	cpu.qwen4_rope_imrope(
 		query, position, cfg.indexer_head_count, cfg.indexer_key_length, cfg.rope_dim, cfg.rope_sections, cfg.rope_freq_base,
@@ -691,9 +686,11 @@ qwen4_attention_store_index_key :: proc(
 	pooled := s.idx_pooled_f32[pool_index*indexer_dim:][:indexer_dim]
 	stored := attention.idx_pooled[pool_index*indexer_dim:][:indexer_dim]
 	qwen4_load_f16(s.idx_raw_f32[:kpool*indexer_dim], raw)
+	coords := [1][4]int{qwen4_rope_coords(state, first_member)}
 	cpu.qwen4_qsa_pool_keys(
 		pooled, s.idx_raw_f32[:kpool*indexer_dim], qwen4_f32_tensor(block.indexer_k_norm), members,
 		1, kpool, cfg.indexer_key_length, cfg.rope_dim, cfg.rope_sections, cfg.rope_freq_base, cfg.rms_epsilon,
+		coords[:],
 	)
 	qwen4_store_f16(stored, pooled)
 	if pooled_prefix_ready {

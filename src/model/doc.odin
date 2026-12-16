@@ -9,6 +9,11 @@
 // own dtype requirements.
 //
 // Files
+//   - `multimodal.odin` builds Qwen4 image coordinates and injects borrowed
+//     embedding rows. A sliced input owns only its `embed_spans` array.
+//     Forward calls append at `state.pos` and borrow the input for the call.
+//     The first row after the Vulkan index projection holds the first pool's
+//     coordinates, followed by one coordinate row per physical token.
 //   - `sampler.odin`: `Sampler_Params`, a splitmix64 `Sampler` with greedy,
 //     top-k and nucleus sampling, `cross_entropy_loss` and `Perplexity_Acc`.
 //   - `lfm3_weights.odin`: `LFM3_Config` parsed from GGUF metadata,

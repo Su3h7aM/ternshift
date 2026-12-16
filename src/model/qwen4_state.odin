@@ -147,6 +147,10 @@ Qwen4_State :: struct {
 	max_seq:   int,
 	// pos is the position the next decode step is expected to write.
 	pos:       int,
+	rope_pos_delta: int,
+	rope_pool: Qwen4_Rope_Pool,
+	multimodal: Multimodal_Input,
+	multimodal_start: int,
 	width:     int,
 	streams:   int,
 	hidden:    int,
@@ -699,6 +703,10 @@ qwen4_state_reset :: proc(state: ^Qwen4_State) {
 	ple.cache.disk_bytes_read = 0
 	ple.cache.evictions = 0
 	state.pos = 0
+	state.rope_pos_delta = 0
+	state.rope_pool = {}
+	state.multimodal = {}
+	state.multimodal_start = 0
 }
 
 // qwen4_state_destroy releases every buffer the state owns, including the cold
