@@ -40,8 +40,9 @@ templates_match_the_reference_jinja_renderings :: proc(t: ^testing.T) {
 			continue
 		}
 		FAMILIES :: [Template]string {
-			.Qwen4 = "qwen4",
-			.Lfm3  = "lfm3",
+			.Qwen4    = "qwen4",
+			.Lfm3     = "lfm3",
+			.Inkling2 = "inkling2",
 		}
 		for family, template in FAMILIES {
 			expected, has_expected := golden_file(fmt.tprintf("%s_%s.txt", family, name))
@@ -60,7 +61,7 @@ templates_match_the_reference_jinja_renderings :: proc(t: ^testing.T) {
 			checked += 1
 		}
 	}
-	testing.expect(t, checked >= 12, "every case renders for both families")
+	testing.expect(t, checked >= 18, "every case renders for every family")
 }
 
 @(test)

@@ -93,7 +93,8 @@ Serve_State :: struct {
 	stop_ids:   [dynamic]i32,
 	// tag_text maps the control tokens that carry chat syntax to their
 	// spelling. Qwen4 marks `</think>` and `<tool_call>` as control tokens,
-	// which decoding leaves out, but the output parser needs to see them.
+	// and Inkling-2 writes all its message syntax in control tokens; decoding
+	// leaves those out, but the output parser needs to see them.
 	tag_text:   map[i32]string,
 }
 
@@ -179,12 +180,11 @@ command_serve :: proc(args: []string) {
 	state.session = session
 	state.config.model_name = option_string(&options, "alias", file_stem(path))
 	state.config.model_path = path
-	switch session.arch {
-	case .Qwen4:
-		state.config.template = .Qwen4
-	case .Lfm3:
-		state.config.template = .Lfm3
+	template, template_ok := chat_template_of(session)
+	if !template_ok {
+		fail("serve does not know the chat template of this model")
 	}
+	state.config.template = template
 	config := &session.tokenizer.config
 	if config.bos_id >= 0 && int(config.bos_id) < len(config.tokens) {
 		state.config.bos = config.tokens[config.bos_id]
@@ -193,8 +193,8 @@ command_serve :: proc(args: []string) {
 		state.config.eos = config.tokens[config.eos_id]
 	}
 	append(&state.stop_ids, config.eos_id)
-	for name in ([]string{CHAT_IM_END, "<|endoftext|>"}) {
-		if id, found := session.tokenizer.special_ids[name]; found && id != config.eos_id {
+	for name in ([]string{CHAT_IM_END, "<|endoftext|>", chat_end_token(template)}) {
+		if id, found := session.tokenizer.special_ids[name]; found && !serve_is_stop_id(state, id) {
 			append(&state.stop_ids, id)
 		}
 	}
@@ -208,6 +208,13 @@ command_serve :: proc(args: []string) {
 	for tag in SERVE_OUTPUT_TAGS {
 		if id, found := session.tokenizer.special_ids[tag]; found {
 			state.tag_text[id] = tag
+		}
+	}
+	if template == .Inkling2 {
+		for tag in chat.INKLING2_TAGS {
+			if id, found := session.tokenizer.special_ids[tag]; found {
+				state.tag_text[id] = tag
+			}
 		}
 	}
 	defer delete(state.tag_text)
@@ -593,6 +600,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		chat.output_parser_init(
 			&output.parser, job.thinking, job.request.reasoning_raw, job.request.tools,
 			job.request.tool_choice != .None,
+			format = chat.output_format(state.config.template),
 		)
 	}
 	stops := Serve_Stops {

@@ -3,7 +3,9 @@ package tokenizer
 import "core:unicode"
 import "core:unicode/utf8"
 
-Pre_Type :: enum {Default, Lfm2, Qwen4}
+// Pre_Type selects the pre-tokenizer: Lfm2 and Qwen4 are Llama-3 style
+// regexes, Inkling2 is the GPT-4o regex (split_gpt4o.odin).
+Pre_Type :: enum {Default, Lfm2, Qwen4, Inkling2}
 Token_Type :: enum i32 {Normal = 1, Unknown = 2, Control = 3, User_Defined = 4, Unused = 5}
 
 Config :: struct {
@@ -203,7 +205,13 @@ split_pieces :: proc(t: ^Tokenizer, text: string, allocator := context.allocator
 		append(&runes, r); append(&starts, i); i += n
 	}
 	append(&starts, len(text))
-	is_space := proc(r: rune) -> bool { return unicode.is_space(r) }
+	if t.config.pre_type == .Inkling2 {
+		split_pieces_gpt4o(text, runes[:], starts[:], &pieces)
+		delete(runes)
+		delete(starts)
+		return pieces[:], .None
+	}
+	is_space :=proc(r: rune) -> bool { return unicode.is_space(r) }
 	is_num := proc(r: rune) -> bool { return unicode.is_number(r) }
 	for i := 0; i < len(runes); {
 		start := i

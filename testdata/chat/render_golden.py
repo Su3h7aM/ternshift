@@ -1,7 +1,7 @@
 """Render testdata/chat/cases.json with the reference Jinja templates.
 
 The server renders chat templates natively; these files are what the Jinja
-sources shipped in the LFM3 and Qwen4 GGUFs produce, and the Odin tests in
+sources shipped in the LFM3, Qwen4 and Inkling-2 GGUFs produce, and the Odin tests in
 src/chat compare against them. Regenerate after changing a case:
 
     uv run --with jinja2 python testdata/chat/render_golden.py
@@ -20,7 +20,7 @@ from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 HERE = pathlib.Path(__file__).parent
-BOS = {"lfm3": "<|startoftext|>", "qwen4": ""}
+BOS = {"lfm3": "<|startoftext|>", "qwen4": "", "inkling2": ""}
 
 
 class Generation(Extension):
@@ -61,10 +61,23 @@ def normalize(messages):
     return messages
 
 
+def inkling2_request(messages, kwargs):
+    # The Inkling-2 template knows no developer role and no enable_thinking;
+    # the server reads developer as system and enable_thinking false as
+    # reasoning_effort none, so the reference input does the same.
+    for message in messages:
+        if message["role"] == "developer":
+            message["role"] = "system"
+    if kwargs.pop("enable_thinking", None) is False and "reasoning_effort" not in kwargs:
+        kwargs["reasoning_effort"] = "none"
+    kwargs.pop("preserve_thinking", None)
+    return messages, kwargs
+
+
 def main():
     cases = json.loads((HERE / "cases.json").read_text())
     env = environment()
-    for family in ("qwen4", "lfm3"):
+    for family in ("qwen4", "lfm3", "inkling2"):
         template = env.from_string((HERE / f"{family}.jinja").read_text())
         for case in cases:
             request = case["request"]
@@ -72,8 +85,11 @@ def main():
             for key in ("enable_thinking", "preserve_thinking", "reasoning_effort"):
                 if key in request:
                     kwargs[key] = request[key]
+            messages = normalize(json.loads(json.dumps(request["messages"])))
+            if family == "inkling2":
+                messages, kwargs = inkling2_request(messages, kwargs)
             text = template.render(
-                messages=normalize(json.loads(json.dumps(request["messages"]))),
+                messages=messages,
                 tools=request.get("tools"),
                 add_generation_prompt=True,
                 bos_token=BOS[family],

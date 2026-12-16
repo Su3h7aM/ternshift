@@ -26,6 +26,25 @@ Delta :: struct {
 	tool_calls: []Output_Call,
 }
 
+// Output_Format names the output syntax a parser reads: `Tags` is the
+// `<think>` and `<tool_call>` syntax of Qwen4 and LFM3, `Inkling2` the
+// message tokens of Inkling-2 (inkling2.odin).
+Output_Format :: enum u8 {
+	Tags,
+	Inkling2,
+}
+
+// output_format returns the output syntax of the model that `template` serves.
+output_format :: proc(template: Template) -> Output_Format {
+	switch template {
+	case .Qwen4, .Lfm3:
+		return .Tags
+	case .Inkling2:
+		return .Inkling2
+	}
+	return .Tags
+}
+
 @(private)
 Output_State :: enum u8 {
 	Reasoning,
@@ -61,11 +80,19 @@ Output_Parser :: struct {
 	// seen_content reports that content other than whitespace was produced,
 	// after which a `<think>` tag is content too.
 	seen_content: bool,
+	format:       Output_Format,
+	// raw_reasoning keeps Inkling-2 thinking in the content.
+	raw_reasoning: bool,
+	inkling:      Inkling2_State,
+	// inkling_name is the name after `<|message_model|>`, which names the
+	// tool of a call.
+	inkling_name: string,
 }
 
-// output_parser_init prepares a parser. `thinking` says the prompt ended inside
-// `<think>`. `raw_reasoning` keeps thinking in the content, tags included, as
-// llama.cpp's reasoning_format none does.
+// output_parser_init prepares a parser for the output syntax `format`.
+// `thinking` says the prompt ended inside `<think>`. `raw_reasoning` keeps
+// thinking in the content, tags included, as llama.cpp's reasoning_format none
+// does.
 output_parser_init :: proc(
 	parser: ^Output_Parser,
 	thinking: bool,
@@ -73,12 +100,15 @@ output_parser_init :: proc(
 	tools: []Value,
 	parse_tools: bool,
 	allocator := context.allocator,
+	format := Output_Format.Tags,
 ) {
 	parser^ = {
-		allocator   = allocator,
-		state       = thinking && !raw_reasoning ? .Reasoning : .Content,
-		parse_tools = parse_tools && len(tools) > 0,
-		tools       = tools,
+		allocator     = allocator,
+		state         = thinking && !raw_reasoning ? .Reasoning : .Content,
+		parse_tools   = parse_tools && len(tools) > 0,
+		tools         = tools,
+		format        = format,
+		raw_reasoning = raw_reasoning,
 	}
 	parser.pending = strings.builder_make(allocator)
 	parser.reasoning.whitespace = strings.builder_make(allocator)
@@ -125,6 +155,14 @@ output_parser_step :: proc(parser: ^Output_Parser, final: bool) -> Delta {
 		reasoning = strings.builder_make(),
 		content   = strings.builder_make(),
 		calls     = make([dynamic]Output_Call),
+	}
+	if parser.format == .Inkling2 {
+		inkling2_step(parser, &out, final)
+		return {
+			reasoning = strings.to_string(out.reasoning),
+			content = strings.to_string(out.content),
+			tool_calls = out.calls[:],
+		}
 	}
 	for {
 		text := strings.to_string(parser.pending)

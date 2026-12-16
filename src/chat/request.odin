@@ -16,6 +16,8 @@ Content_Kind :: enum u8 {
 // separator, which is what both templates print outside tool results.
 Message :: struct {
 	role:          string,
+	// name is the message's `name`: Inkling-2 prints it after the role.
+	name:          string,
 	content_kind:  Content_Kind,
 	text:          string,
 	parts:         []string,
@@ -343,6 +345,9 @@ message_parse :: proc(item: Value, index: int) -> (message: Message, failure: st
 		return {}, fmt.aprintf("messages[%d] has unsupported role %q", index, role)
 	}
 	message.role = role
+	if name, has_name := json_get_string(item, "name"); has_name {
+		message.name = name
+	}
 
 	content, has_content := json_get(item, "content")
 	#partial switch value in content {

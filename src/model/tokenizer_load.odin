@@ -21,9 +21,9 @@ NONE_TOKEN_ID :: i32(-1)
 // GGUF file carries: the vocabulary, the ranked merges, the per-token types, the
 // special-token ids and the three boolean switches.
 //
-// `pre` selects the pre-tokenizer family (`lfm2` or `qwen4`); both are the
-// Llama-3 regex with `ignore_merges` set, matching llama.cpp's pre-tokenizer
-// table. A file that names any other family, or any other `tokenizer.ggml.model`
+// `pre` selects the pre-tokenizer family: `lfm2` and `qwen4` are the Llama-3
+// regex and `inkling2` the GPT-4o regex, all with `ignore_merges` set,
+// matching llama.cpp's pre-tokenizer table. A file that names any other family, or any other `tokenizer.ggml.model`
 // than `gpt2`, is rejected instead of silently mis-tokenized.
 //
 // The result borrows `file` for the token and merge strings, so the file must
@@ -109,6 +109,8 @@ tokenizer_pre_settings :: proc(pre: string) -> (kind: tokenizer.Pre_Type, ignore
 		return .Lfm2, true, true
 	case "qwen4":
 		return .Qwen4, true, true
+	case "inkling2":
+		return .Inkling2, true, true
 	}
 	return .Default, false, false
 }

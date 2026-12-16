@@ -140,6 +140,8 @@ pre_settings :: proc(pre: string) -> (kind: Pre_Type, ignore_merges: bool, ok: b
 		return .Lfm2, true, true
 	case "qwen4":
 		return .Qwen4, true, true
+	case "inkling2":
+		return .Inkling2, true, true
 	}
 	return .Default, false, false
 }

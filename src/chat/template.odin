@@ -4,14 +4,15 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 
-// Template names the chat template a model family ships. The engine runs two
-// families, so the server renders their templates natively instead of running
+// Template names the chat template a model family ships. The engine runs a
+// few families, so the server renders their templates natively instead of running
 // the Jinja source from the GGUF. Each renderer follows the template shipped
 // in the family's reference GGUF, and the golden tests in template_test.odin
 // hold renderings that Python Jinja produced from that source.
 Template :: enum u8 {
 	Qwen4,
 	Lfm3,
+	Inkling2,
 }
 
 // Span is a byte range of a rendered prompt.
@@ -67,7 +68,7 @@ data_json :: proc(renderer: ^Renderer, value: Value) {
 }
 
 // render renders `messages` and `tools` with `template` and opens the
-// assistant turn. Everything is allocated with `allocator`. A conversation
+// assistant turn, for templates that have one. Everything is allocated with `allocator`. A conversation
 // the template refuses returns a failure for a 400 response.
 render :: proc(
 	template: Template,
@@ -89,6 +90,8 @@ render :: proc(
 		prompt.thinking, failure = render_qwen4(&renderer, messages, tools, options)
 	case .Lfm3:
 		prompt.thinking, failure = render_lfm3(&renderer, messages, tools, options)
+	case .Inkling2:
+		prompt.thinking, failure = render_inkling2(&renderer, messages, tools, options)
 	}
 	if failure != "" {
 		return {}, failure

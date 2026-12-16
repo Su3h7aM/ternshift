@@ -1,0 +1,5 @@
+<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_thinking|>
+Simple arithmetic.
+<|end_message|><|message_model|><|content_text|>
+
+4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And <|end_message|><|message_user|><|content_text|>3+3?<|end_message|>
