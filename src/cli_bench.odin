@@ -178,6 +178,21 @@ perplexity_eval :: proc(
 	return acc, squared, wanted
 }
 
+@(private)
+bench_options :: proc(args: []string) -> Options {
+	return options_parse(
+		args,
+		[]string{
+			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
+			"profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION,
+			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION,
+			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
+			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
+			"mtp-active", "mtp-resident",
+		},
+	)
+}
+
 // command_bench measures prompt processing and continuation throughput over
 // `--reps` timed runs. The prompt is a token prefix of the bundled text corpus.
 //
@@ -192,17 +207,7 @@ perplexity_eval :: proc(
 // timed reps see the GPU's warm clocks. `VRAM Δ` is the device memory the model
 // load adds, read from the amdgpu counter in sysfs when it exists.
 command_bench :: proc(args: []string) {
-	options := options_parse(
-		args,
-		[]string{
-			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
-			"profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION,
-			"cache-type-k", "cache-type-v",
-			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
-			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
-			"mtp-active", "mtp-resident",
-		},
-	)
+	options := bench_options(args)
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -216,6 +221,10 @@ command_bench :: proc(args: []string) {
 	profile := option_flag(&options, "profile-vk")
 	metrics := metrics_options(&options, profile)
 	mtp_drafts := option_mtp_drafts(&options)
+	draft_path, use_dflash := options.named["draft-model"]
+	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
+		fail("--draft-model requires a path and cannot be combined with --draft or --mtp")
+	}
 	draft_max := max(model.LFM3_VK_SPEC_MAX_M - 1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM)
 	drafts, draft_failure := parse_draft_count(&options, "draft", draft_max)
 	if draft_failure != "" {
@@ -249,6 +258,7 @@ command_bench :: proc(args: []string) {
 		qwen4_mtp_reserve = reserve_mtp || drafts > 0,
 		qwen4_mtp_resident = mtp_resident,
 		qwen4_slab_limit = slab_limit,
+		draft_path = draft_path,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
 	)
@@ -260,6 +270,11 @@ command_bench :: proc(args: []string) {
 	if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
 		fmt.eprintfln("bench: Inkling2 budget %d MiB, dense %d MiB, state and staging %d MiB, stream %d MiB, experts %d MiB",
 			engine.budget>>20, engine.dense_bytes>>20, engine.state_bytes>>20, engine.stream_bytes>>20, engine.expert_bytes>>20)
+		if engine.dflash_ready {
+			draft := &engine.dflash
+			fmt.eprintfln("bench: DSpark ctx %d, %d bytes included in state (weights %d, KV %d, contexts and scratch %d)",
+				draft.capacity, draft.vram_bytes, draft.weight_bytes, draft.kv_bytes, draft.vram_bytes-draft.weight_bytes-draft.kv_bytes)
+		}
 	}
 	if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
 		fmt.eprintfln("bench: Qwen4 expert slabs %d, preloaded %d", len(engine.exec.slabs), model.residency_stats(&engine.exec.residency).used_slabs)
@@ -287,7 +302,7 @@ command_bench :: proc(args: []string) {
 	switch session.arch {
 	case .Inkling2:
 		if mtp_drafts > 0 || drafts > 0 {
-			fail("Inkling2 benchmarks support plain decode only")
+			fail("Inkling2 benchmarks support plain decode or --draft-model")
 		}
 	case .Qwen4:
 		if mtp_drafts > 0 || drafts > 0 {
@@ -414,6 +429,7 @@ command_bench :: proc(args: []string) {
 		freeze_after_prefill = freeze_residency_requested(&options),
 	)
 	for rep in 0 ..< reps {
+		drafted, accepted := session.dflash.drafted, session.dflash.accepted
 		if prefetch != nil {
 			prefetch^ = {}
 		}
@@ -448,7 +464,11 @@ command_bench :: proc(args: []string) {
 				f64(prefetch.predict_ns)/1e6, f64(prefetch.stage_submit_ns)/1e6, f64(prefetch.poll_ns)/1e6,
 			)
 		}
-		if spec_ptr != nil {
+		if use_dflash {
+			drafted = session.dflash.drafted-drafted
+			accepted = session.dflash.accepted-accepted
+			fmt.eprintfln("DSpark: %d/%d drafts accepted (%.1f%%)", accepted, drafted, 100*f64(accepted)/f64(max(1, drafted)))
+		} else if spec_ptr != nil {
 			bench_report_spec(spec_ptr)
 		}
 	}
@@ -459,7 +479,7 @@ command_bench :: proc(args: []string) {
 		metrics_attach(&capture, session, metrics)
 		if profile && session_on_gpu(session) {
 			session_profile_set(session, true)
-			if spec_active {
+			if spec_active || use_dflash {
 				bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
 			} else {
 				bench_pass(session, prompt, gen_tokens, nil, nil)
@@ -619,7 +639,19 @@ bench_pass :: proc(
 	decode_start := len(prompt)
 	experts_before := metrics_experts(session)
 	tg_started := time.tick_now()
-	if spec != nil && spec.qwen != nil && gen_tokens > 0 {
+	if session.dflash.target != nil && gen_tokens > 0 {
+		generated := 0
+		for generated < gen_tokens {
+			step := metrics_step_begin(session, .Decode)
+			written := session_dflash_round(session, token, chain_out[generated:gen_tokens], nil)
+			metrics_step_end(session, .Decode, step, decode_start+generated, written)
+			if written <= 0 {
+				fail("DSpark decode produced no token")
+			}
+			generated += written
+			token = chain_out[generated-1]
+		}
+	} else if spec != nil && spec.qwen != nil && gen_tokens > 0 {
 		if begin_err := model.qwen4_vk_spec_begin(spec.qwen, prompt, token); begin_err != .None {
 			fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 		}

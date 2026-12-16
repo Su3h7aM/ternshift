@@ -1,9 +1,12 @@
 package model
 
-import "core:mem"
 import "core:slice"
 import "../vk"
 
+// inkling2_vk_dflash_round drafts up to len(output)-1 tokens after `anchor`
+// (on the GPU when the DFlash Vulkan engine is ready, else on the CPU) and
+// verifies anchor and drafts in one trunk chunk. A shorter `output` caps the
+// draft length: fewer verified tokens route fewer unique experts per layer.
 inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, output, stops: []i32) -> (written: int, err: vk.Vk_Error) {
 	state := engine.host.draft
 	start := engine.host.position
@@ -16,17 +19,8 @@ inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, outpu
 	if count > 1 {
 		if engine.dflash_ready {
 			dflash_vk_draft(&engine.dflash, anchor, start, tokens[1:count]) or_return
-		} else {
-			dflash_block(state, anchor, start)
-			width := state.weights.width
-			mem.zero_slice(state.joint[:state.weights.rank])
-			copy(state.joint[len(state.joint)-width:], dflash_context(state, start-1))
-			for slot in 1..<count {
-				tokens[slot] = dflash_markov(state, tokens[slot-1], state.block[slot*width:][:width])
-				if tokens[slot] < 0 {
-					return 0, .Invalid_Buffer_Size
-				}
-			}
+		} else if !dflash_draft(state, anchor, start, tokens[1:count]) {
+			return 0, .Invalid_Buffer_Size
 		}
 	}
 	ink_vk_chunk(engine, tokens[:count], true, true) or_return

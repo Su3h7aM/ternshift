@@ -54,6 +54,13 @@ INKLING2_RELS :: [2]string{
 	"Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
 }
 
+// INKLING2_IQ2_S_RELS lists where the smaller IQ2_S Inkling-2-Mini trunk may
+// sit, in the same order as INKLING2_RELS.
+INKLING2_IQ2_S_RELS :: [2]string{
+	"ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+	"Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+}
+
 // INKLING2_DSPARK_RELS lists where the Inkling-2-Mini DSpark (DFlash) draft
 // may sit, in the same order as INKLING2_RELS.
 INKLING2_DSPARK_RELS :: [2]string{
@@ -82,6 +89,12 @@ resolve_first :: proc(candidates: []string) -> string {
 // inkling2_path resolves the Inkling-2-Mini GSQ-RCO IQ3_XXS trunk, or "" to skip.
 inkling2_path :: proc() -> string {
 	rels := INKLING2_RELS
+	return resolve_first(rels[:])
+}
+
+// inkling2_iq2_s_path resolves the Inkling-2-Mini GSQ-RCO IQ2_S trunk, or "" to skip.
+inkling2_iq2_s_path :: proc() -> string {
+	rels := INKLING2_IQ2_S_RELS
 	return resolve_first(rels[:])
 }
 

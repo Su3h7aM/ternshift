@@ -8,6 +8,232 @@ import "../quant"
 import "../vk"
 
 @(test)
+inkling2_vk_expert_slots :: proc(t: ^testing.T) {
+	cfg := Inkling2_Config{experts = 128, core_start = 6, core_end = 18, passes = 3}
+	caches: [24]Inkling2_Vk_Cache
+	slots: [24]int
+	budget :: u64(62)*(1<<30)/10
+	for stride in ([2]int{2523568, 3061840}) {
+		for &cache in caches {
+			cache.stride = stride
+		}
+		ink_vk_expert_slots(&cfg, caches[:], budget, max(int), slots[:])
+		total := 0
+		outer := (int(budget)/stride-12*cfg.experts)/12
+		for count, index in slots {
+			if cfg.core_start <= index && index < cfg.core_end {
+				testing.expect_value(t, count, cfg.experts)
+			} else {
+				testing.expect(t, count == outer || count == outer+1)
+			}
+			total += count
+		}
+		testing.expect_value(t, total, int(budget)/stride)
+	}
+	for &cache in caches {
+		cache.stride = 16
+	}
+	ink_vk_expert_slots(&cfg, caches[:], 48*16, max(int), slots[:])
+	for count, index in slots {
+		testing.expect_value(t, count, (index >= 6 && index < 18) ? 3 : 1)
+	}
+	ink_vk_expert_slots(&cfg, caches[:], 15, max(int), slots[:])
+	for count in slots {
+		testing.expect_value(t, count, 0)
+	}
+	ink_vk_expert_slots(&cfg, caches[:], max(u64), max(int), slots[:])
+	for count in slots {
+		testing.expect_value(t, count, 128)
+	}
+	caches[6].stride = 32
+	ink_vk_expert_slots(&cfg, caches[:], 24*128*16, 128*16, slots[:])
+	testing.expect_value(t, slots[6], 64)
+	testing.expect_value(t, slots[7], 128)
+	caches[6].stride = 16
+	cfg.passes = 1
+	ink_vk_expert_slots(&cfg, caches[:], 48*16, max(int), slots[:])
+	for count in slots {
+		testing.expect_value(t, count, 2)
+	}
+	caches[0].stride = 32
+	ink_vk_expert_slots(&cfg, caches[:], max(u64), 64, slots[:])
+	testing.expect_value(t, slots[0], 2)
+	testing.expect_value(t, slots[1], 4)
+}
+
+@(test)
+inkling2_vk_gsq_rco_budgets :: proc(t: ^testing.T) {
+	cfg := Inkling2_Config{experts = 128, core_start = 6, core_end = 18, passes = 3}
+	iq2 := [24]int{
+		1783312, 1783312, 1783312, 1783312, 1783312, 1783312,
+		1783312, 2115088, 3027472, 2861584, 3193360, 3027472,
+		1907728, 2115088, 2861584, 3027472, 3027472, 3193360,
+		2115088, 2446864, 1907728, 1907728, 3027472, 2280976,
+	}
+	iq3 := [24]int{
+		1783312, 1783312, 1783312, 2115088, 2115088, 2115088,
+		2861584, 3027472, 3027472, 3773968, 3193360, 3027472,
+		3525136, 2861584, 3193360, 3193360, 3525136, 3193360,
+		2861584, 3027472, 3027472, 3193360, 3027472, 3193360,
+	}
+	Case :: struct {
+		strides: [24]int,
+		mib, core, outer, full: int,
+	}
+	for regime in ([?]Case{
+		{iq2, 5205, 1536, 661, 12},
+		{iq2, 4493, 1403, 469, 0},
+		{iq3, 5085, 1319, 444, 0},
+		{iq3, 4351, 1128, 381, 0},
+	}) {
+		caches: [24]Inkling2_Vk_Cache
+		slots: [24]int
+		for &cache, index in caches {
+			cache.stride = regime.strides[index]
+		}
+		ink_vk_expert_slots(&cfg, caches[:], u64(regime.mib)<<20, max(int), slots[:])
+		core, outer, full, bytes := 0, 0, 0, 0
+		for count, index in slots {
+			bytes += count*caches[index].stride
+			if cfg.core_start <= index && index < cfg.core_end {
+				core += count
+				full += int(count == cfg.experts)
+			} else {
+				outer += count
+				testing.expect(t, count == regime.outer/12 || count == regime.outer/12+1)
+			}
+		}
+		testing.expect(t, bytes <= regime.mib<<20)
+		testing.expect_value(t, core, regime.core)
+		testing.expect_value(t, outer, regime.outer)
+		testing.expect_value(t, full, regime.full)
+	}
+}
+
+@(test)
+inkling2_vk_batch_residency :: proc(t: ^testing.T) {
+	weights: Inkling2_Weights
+	weights.cfg = {width = 2048, experts = 128, core_start = 6, core_end = 18, passes = 3}
+	engine := Inkling2_Vk_Engine{weights = &weights, visits = 48}
+	layer := Inkling2_Layer{hidden = 512}
+	owners: [128]int
+	hits: [128]u32
+	caches: [24]Inkling2_Vk_Cache
+	slots: [24]int
+	testing.expect(t, !ink_vk_layer_full_resident(&caches[0]))
+	for &cache in caches {
+		cache.stride = 3061840
+		cache.hits = hits[:]
+	}
+	ink_vk_expert_slots(&weights.cfg, caches[:], u64(62)*(1<<30)/10, max(int), slots[:])
+	for &cache, index in caches {
+		cache.owners = owners[:slots[index]]
+	}
+	for tokens in ([3]int{2, DFLASH_BLOCK, INKLING2_VK_PREFILL_CHUNK}) {
+		engine.tokens = tokens
+		testing.expect_value(t, ink_vk_grouped_batch(&engine, &layer), tokens > DFLASH_BLOCK)
+		resident := 0
+		for visit in 0..<48 {
+			physical, _ := ink_vk_visit(&weights.cfg, visit)
+			if ink_vk_layer_full_resident(&caches[physical]) {
+				resident += 1
+			}
+		}
+		testing.expect_value(t, resident, 36)
+		testing.expect(t, ink_vk_batch_limit(&engine) >= 1)
+		testing.expect(t, ink_vk_batch_limit(&engine) <= INKLING2_VK_PREFILL_CHAIN)
+	}
+	engine.prefill_budget.work = 1
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 1)
+}
+
+@(test)
+inkling2_vk_batch_budgets :: proc(t: ^testing.T) {
+	engine := Inkling2_Vk_Engine{visits = 48, tokens = 5}
+	// First verify submission starts conservative (never full-model 48 visits).
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 2)
+	vk.submit_budget_observe(ink_vk_batch_budget(&engine), 5, 12,
+		{gpu_ns = engine.verify_budget.policy.target_ns*12, submissions = 1})
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 1)
+	engine.tokens = 256
+	// First 256-token prefill submission starts at 1 visit and never exceeds hard cap.
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 1)
+	engine.prefill_budget.work = 8*256
+	testing.expect_value(t, ink_vk_batch_limit(&engine), INKLING2_VK_PREFILL_CHAIN)
+	engine.tokens = DFLASH_BLOCK
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 1)
+	// Reset preserves learned conservative verify timing and clamps grown prefill work.
+	ink_vk_reset_batch_budgets(&engine)
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 1)
+	engine.tokens = 256
+	testing.expect_value(t, ink_vk_batch_limit(&engine), 1)
+}
+
+@(test)
+inkling2_vk_small_projections :: proc(t: ^testing.T) {
+	engine: Inkling2_Vk_Engine
+	view := Tensor_View{dtype = .Q8_0, cols = 2048}
+	engine.gemv_m[.Q8_0] = VK_GEMV_M_SHADERS[.Q8_0].fixed
+	for tokens in 2..=5 {
+		engine.tokens = tokens
+		testing.expect_value(t, ink_vk_gemv_m(&engine, view), fmt.tprintf("gemv_q8_0_m%d.spv", tokens))
+	}
+	for tokens in ([4]int{1, 6, 8, 256}) {
+		engine.tokens = tokens
+		testing.expect_value(t, ink_vk_gemv_m(&engine, view), "")
+	}
+	engine.tokens = 5
+	engine.gemv_m[.F32] = VK_GEMV_M_SHADERS[.F32].fixed
+	testing.expect_value(t, ink_vk_gemv_m(&engine, {dtype = .F32, cols = 32}), "")
+	testing.expect_value(t, ink_vk_gemv_m(&engine, {dtype = .BF16, cols = 32}), "")
+	testing.expect_value(t, ink_vk_gemv_m(&engine, {dtype = .Q8_0, cols = 33}), "")
+}
+
+@(test)
+inkling2_vk_split_attention :: proc(t: ^testing.T) {
+	layer := Inkling2_Layer{dim = 128, heads = 24, kv_heads = 8}
+	testing.expect(t, ink_vk_split_attention(&layer, 1, 1))
+	for tokens in 2..=DFLASH_BLOCK {
+		testing.expect(t, !ink_vk_split_attention(&layer, tokens, 511))
+		testing.expect(t, ink_vk_split_attention(&layer, tokens, 512))
+	}
+	testing.expect(t, !ink_vk_split_attention(&layer, DFLASH_BLOCK+1, 8192))
+	layer.kv_heads = 6
+	testing.expect(t, !ink_vk_split_attention(&layer, 5, 8192))
+}
+
+@(test)
+inkling2_vk_decode_chain_follows_submit_budget :: proc(t: ^testing.T) {
+	for balanced in ([2]bool{true, false}) {
+		engine: Inkling2_Vk_Engine
+		engine.ctx.low_priority = balanced
+		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN)
+		target := engine.decode_budget.policy.target_ns
+		// A full chain that ran four times over the target shrinks to a
+		// quarter of it.
+		vk.submit_budget_observe(&engine.decode_budget, 1, INKLING2_VK_DECODE_CHAIN,
+			{4*target, 1, 4*target})
+		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN/4)
+		// Far over the target it stops at the floor rather than one visit.
+		vk.submit_budget_observe(&engine.decode_budget, 1, INKLING2_VK_DECODE_CHAIN/4,
+			{100*target, 1, 100*target})
+		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN_MIN)
+		// Switching profile resets the budget to the full chain.
+		engine.ctx.low_priority = !balanced
+		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN)
+	}
+}
+
+@(test)
+inkling2_vk_chunk_rejects_oversized_batches :: proc(t: ^testing.T) {
+	engine: Inkling2_Vk_Engine
+	tokens: [INKLING2_VK_PREFILL_CHUNK+1]i32
+	testing.expect_value(t, ink_vk_chunk(&engine, tokens[:], false), vk.Vk_Error.Invalid_Buffer_Size)
+	testing.expect_value(t, ink_vk_chunk(&engine, tokens[:0], false), vk.Vk_Error.Invalid_Buffer_Size)
+	testing.expect_value(t, engine.tokens, 0)
+}
+
+@(test)
 inkling2_vk_weight_layout :: proc(t: ^testing.T) {
 	raw: [68]u8
 	for &value, index in raw {
@@ -134,7 +360,7 @@ inkling2_vk_prefill_decode_rollback :: proc(t: ^testing.T) {
 	weights := inkling2_vk_fixture()
 	engine: Inkling2_Vk_Engine
 	err := inkling2_vk_init(&engine, &weights, 24)
-	if err == .Loader_Unavailable || err == .No_Physical_Device || err == .Device_Unsupported {
+	if err == .Loader_Unavailable || err == .Instance_Create_Failed || err == .No_Physical_Device || err == .Device_Unsupported {
 		fmt.printfln("skipping Inkling2 Vulkan parity, device unavailable (%v)", err)
 		return
 	}
@@ -160,6 +386,7 @@ inkling2_vk_prefill_decode_rollback :: proc(t: ^testing.T) {
 	engine.host.tap, engine.host.tap_user = reference.tap, &actual_taps
 	owners := engine.cache[0].owners
 	engine.cache[0].owners = owners[:1]
+	slice.fill(slice.from_ptr((^i32)(engine.residency.mapped), weights.cfg.experts)[1:], -1)
 	defer engine.cache[0].owners = owners
 	tokens := []i32{2, 1, 0, 1, 2, 3, 4, 6, 5, 1, 2, 4, 0, 6, 2, 4}
 	expected, actual: [16*7]f32
@@ -247,7 +474,7 @@ inkling2_vk_split_ring_and_waves :: proc(t: ^testing.T) {
 	weights := inkling2_vk_fixture(true)
 	engine: Inkling2_Vk_Engine
 	err := inkling2_vk_init(&engine, &weights, weights.cfg.context_length)
-	if err == .Loader_Unavailable || err == .No_Physical_Device || err == .Device_Unsupported {
+	if err == .Loader_Unavailable || err == .Instance_Create_Failed || err == .No_Physical_Device || err == .Device_Unsupported {
 		fmt.printfln("skipping Inkling2 split parity, device unavailable (%v)", err)
 		return
 	}
@@ -259,6 +486,7 @@ inkling2_vk_split_ring_and_waves :: proc(t: ^testing.T) {
 	testing.expect_value(t, engine.slots[0].keys.size, u64(512*128*2))
 	owners := engine.cache[0].owners
 	engine.cache[0].owners = owners[:0]
+	slice.fill(slice.from_ptr((^i32)(engine.residency.mapped), weights.cfg.experts), -1)
 	defer engine.cache[0].owners = owners
 	stream := engine.stream^
 	stream.size = u64(engine.cache[0].stride)

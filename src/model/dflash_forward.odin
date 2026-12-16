@@ -191,6 +191,38 @@ dflash_verify :: proc(target: ^Inkling2_Weights, state: ^DFlash_State, tokens, o
 	return len(tokens)
 }
 
+// dflash_draft drafts len(out_tokens) (1 ..< DFLASH_BLOCK) tokens after
+// `anchor`, the token at trunk position `position`, on the CPU: one block pass,
+// then that many Markov steps, each sampling one mask row through the LM head
+// (the anchor row is never sampled). The block attends bidirectionally, so the
+// pass always runs all DFLASH_BLOCK rows and a shorter draft is exactly the
+// prefix of a longer one; only the LM head, the Markov head and the trunk's
+// verify shrink with it. It returns false when the Markov head yields no token.
+dflash_draft :: proc(state: ^DFlash_State, anchor: i32, position: int, out_tokens: []i32) -> bool {
+	weights := state.weights
+	steps := len(out_tokens)
+	if steps < 1 || steps >= DFLASH_BLOCK || position < 1 || anchor < 0 || int(anchor) >= weights.vocab {
+		return false
+	}
+	dflash_block(state, anchor, position)
+	width := weights.width
+	mem.zero_slice(state.joint[:weights.rank])
+	copy(state.joint[len(state.joint)-width:], dflash_context(state, position-1))
+	previous := anchor
+	for &token, index in out_tokens {
+		token = dflash_markov(state, previous, state.block[(index+1)*width:][:width])
+		if token < 0 {
+			return false
+		}
+		previous = token
+	}
+	return true
+}
+
+// dflash_round drafts up to len(output)-1 tokens after `anchor` and verifies
+// them with the trunk, writing the accepted tokens and the trunk's next token
+// to `output`. A caller caps the draft length (DSpark's gamma) by passing a
+// shorter `output`: fewer verified tokens route fewer unique experts.
 dflash_round :: proc(target: ^Inkling2_Weights, state: ^DFlash_State, anchor: i32, output, stops: []i32) -> int {
 	position := state.target.position
 	count := min(DFLASH_BLOCK, len(output), len(state.target.tokens)-position)
@@ -199,17 +231,8 @@ dflash_round :: proc(target: ^Inkling2_Weights, state: ^DFlash_State, anchor: i3
 	}
 	tokens: [DFLASH_BLOCK]i32
 	tokens[0] = anchor
-	if count > 1 {
-		dflash_block(state, anchor, position)
-		width := state.weights.width
-		mem.zero_slice(state.joint[:state.weights.rank])
-		copy(state.joint[len(state.joint)-width:], dflash_context(state, position-1))
-		for slot in 1..<count {
-			tokens[slot] = dflash_markov(state, tokens[slot-1], state.block[slot*width:][:width])
-			if tokens[slot] < 0 {
-				return 0
-			}
-		}
+	if count > 1 && !dflash_draft(state, anchor, position, tokens[1:count]) {
+		return 0
 	}
 	return dflash_verify(target, state, tokens[:count], output, stops)
 }

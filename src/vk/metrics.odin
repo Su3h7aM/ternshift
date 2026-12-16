@@ -163,7 +163,7 @@ Submission_Timing :: struct {
 	buffer: vulkan.CommandBuffer,
 	queries: Timestamp_Queries,
 	dispatches: u32,
-	unprofiled_indirect_dispatches: u64,
+	unprofiled_dispatches: u64,
 	transfer: bool,
 	phase: Submission_Phase,
 	submitted_at: time.Tick,
@@ -328,10 +328,28 @@ metrics_cmd_begin :: proc(
 	metrics_timestamp(buffer, slot, 0, {.TOP_OF_PIPE})
 }
 
+// metrics_dispatch_slot returns the timing slot a dispatch records its
+// timestamps into, or nil when it must not be timed. Inside a conditional
+// block, and for indirect dispatches the caller marked, it counts the dispatch
+// as untimed instead: timestamps, query resets and the serializing barrier
+// there hang RADV on GFX8.
+@(private)
+metrics_dispatch_slot :: proc(command: ^Command, indirect: bool) -> ^Submission_Timing {
+	if command.ctx == nil || command.ctx.metrics == nil {
+		return nil
+	}
+	slot := metrics_slot(command.ctx.metrics, command.buffer)
+	if slot != nil && (command.conditional_depth > 0 || indirect && command.skip_indirect_timestamps) {
+		slot.unprofiled_dispatches += 1
+		return nil
+	}
+	return slot
+}
+
 @(private)
 metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read_bytes: u64) {
 	index := 2 + slot.dispatches*2
-	if index >= slot.queries.count || metrics_timestamp_bits(command.ctx, slot) == 0 {
+	if index >= slot.queries.count || command.conditional_depth > 0 || metrics_timestamp_bits(command.ctx, slot) == 0 {
 		return
 	}
 	if command.ctx.metrics.profile_shaders {
@@ -346,6 +364,9 @@ metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read
 
 @(private)
 metrics_dispatch_end :: proc(command: ^Command, slot: ^Submission_Timing) {
+	if command.conditional_depth > 0 {
+		return
+	}
 	index := 3 + slot.dispatches*2
 	if index < slot.queries.count && metrics_timestamp_bits(command.ctx, slot) > 0 {
 		metrics_timestamp(command.buffer, slot, index, {.COMPUTE_SHADER})
@@ -437,7 +458,7 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 	defer if slot.cpu_ended && !slot.cpu_end_valid {
 		metrics.step.gpu_idle_cpu_missing += 1
 	}
-	metrics.step.untimed_dispatches += u64(slot.dispatches) + slot.unprofiled_indirect_dispatches
+	metrics.step.untimed_dispatches += u64(slot.dispatches) + slot.unprofiled_dispatches
 	valid_bits := metrics_timestamp_bits(ctx, slot)
 	if slot.queries.pool == 0 || valid_bits == 0 {
 		slot.cpu_end_valid = false

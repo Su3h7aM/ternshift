@@ -13,6 +13,7 @@ ink_vk_begin :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	vk.descriptor_arena_reset(&engine.ctx, &engine.arena) or_return
 	engine.command = vk.cmd_begin_reuse(&engine.ctx, &engine.resources) or_return
 	engine.bucket_pending = false
+	engine.batch_first, engine.batch_end = 0, 0
 	return .None
 }
 
@@ -21,15 +22,40 @@ ink_vk_wait :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	if !engine.resources.in_flight {
 		return .None
 	}
-	vk.cmd_wait_reuse(&engine.ctx, &engine.resources) or_return
+	ink_vk_wait_labeled(&engine.ctx, &engine.resources, "inkling2") or_return
 	if engine.bucket_pending && slice.from_ptr((^u32)(engine.bucket.mapped), 2)[1] != 1 {
 		return .Missing_Expert_Route
+	}
+	if engine.batch_end > 0 {
+		headers := slice.from_ptr((^[2]u32)(engine.bucket.mapped), engine.batch_end)
+		for header in headers[engine.batch_first:] {
+			if header[0] != 0 || header[1] != 1 {
+				return .Missing_Expert_Route
+			}
+		}
+		vk.submit_budget_observe(ink_vk_batch_budget(engine), u64(engine.tokens),
+			engine.batch_end-engine.batch_first, engine.decode_timing.duration)
 	}
 	return .None
 }
 
 @(private)
+ink_vk_wait_labeled :: proc(ctx: ^vk.Compute_Context, resources: ^vk.Command_Resources, label: string) -> vk.Vk_Error {
+	err := vk.wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing)
+	if err == .None {
+		vk.metrics_cmd_retire(ctx, resources.buffer)
+	}
+	if err == .None || err == .Device_Lost {
+		resources.in_flight = false
+	}
+	return err
+}
+
+@(private)
 ink_vk_submit :: proc(engine: ^Inkling2_Vk_Engine, wait := true) -> vk.Vk_Error {
+	if engine.batch_end > 0 {
+		engine.decode_timing.duration = {}
+	}
 	vk.cmd_barrier_host_read(&engine.command)
 	vk.cmd_end_and_submit_reuse(&engine.ctx, &engine.command, &engine.resources) or_return
 	if wait {
@@ -39,22 +65,32 @@ ink_vk_submit :: proc(engine: ^Inkling2_Vk_Engine, wait := true) -> vk.Vk_Error 
 }
 
 @(private)
-ink_vk_barrier :: proc(engine: ^Inkling2_Vk_Engine) {
+ink_vk_cmd_barrier :: proc(command: ^vk.Command) {
 	barrier := vulkan.MemoryBarrier{
 		sType = .MEMORY_BARRIER, srcAccessMask = {.MEMORY_WRITE}, dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
 	}
 	stages := vulkan.PipelineStageFlags{.COMPUTE_SHADER, .TRANSFER}
-	vulkan.CmdPipelineBarrier(engine.command.buffer, stages, stages, {}, 1, &barrier, 0, nil, 0, nil)
+	vulkan.CmdPipelineBarrier(command.buffer, stages, stages, {}, 1, &barrier, 0, nil, 0, nil)
 }
 
 @(private)
-ink_vk_copy :: proc(engine: ^Inkling2_Vk_Engine, dst, src: ^vk.Buffer, count: int, to := 0, from := 0) {
+ink_vk_barrier :: proc(engine: ^Inkling2_Vk_Engine) {
+	ink_vk_cmd_barrier(&engine.command)
+}
+
+@(private)
+ink_vk_cmd_copy :: proc(command: ^vk.Command, dst, src: ^vk.Buffer, count: int, to := 0, from := 0) {
 	if count > 0 {
 		region := vulkan.BufferCopy{
 			srcOffset = vulkan.DeviceSize(4*from), dstOffset = vulkan.DeviceSize(4*to), size = vulkan.DeviceSize(4*count),
 		}
-		vulkan.CmdCopyBuffer(engine.command.buffer, src.handle, dst.handle, 1, &region)
+		vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
 	}
+}
+
+@(private)
+ink_vk_copy :: proc(engine: ^Inkling2_Vk_Engine, dst, src: ^vk.Buffer, count: int, to := 0, from := 0) {
+	ink_vk_cmd_copy(&engine.command, dst, src, count, to, from)
 }
 
 @(private)
@@ -66,47 +102,72 @@ ink_vk_weight :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View) -> ^vk.Buf
 }
 
 @(private)
-ink_vk_dispatch :: proc(engine: ^Inkling2_Vk_Engine, name: string, buffers: []^vk.Buffer, params: []u32,
-	groups: int, rows := 1, indirect_offset := -1) -> vk.Vk_Error {
-	pipeline := &engine.pipes[name]
-	limits := engine.ctx.caps.max_compute_workgroup_count
-	if groups > int(limits[0]) || rows > int(limits[1]) {
+ink_vk_cmd_dispatch :: proc(ctx: ^vk.Compute_Context, arena: ^vk.Descriptor_Arena, command: ^vk.Command,
+	pipeline: ^vk.Compute_Pipeline, buffers: []^vk.Buffer, params: []u32, groups: int, rows := 1,
+	indirect: ^vk.Buffer = nil, indirect_offset := -1, barrier := true, depth := 1) -> vk.Vk_Error {
+	limits := ctx.caps.max_compute_workgroup_count
+	if groups < 1 || rows < 1 || depth < 1 || groups > int(limits[0]) || rows > int(limits[1]) || depth > int(limits[2]) {
 		return .Device_Unsupported
 	}
-	set, err := vk.descriptor_arena_bind(&engine.ctx, &engine.arena, pipeline, buffers)
-	if err != .None {
-		fmt.eprintfln("Inkling2: binding %s at position %d failed (%v)", name, engine.host.position, err)
-		return err
-	}
-	command := &engine.command
+	set := vk.descriptor_arena_bind(ctx, arena, pipeline, buffers) or_return
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, raw_data(params), u32(4*len(params)))
 	if indirect_offset >= 0 {
-		vk.cmd_dispatch_indirect(command, engine.indirect, u64(indirect_offset))
+		vk.cmd_dispatch_indirect(command, indirect, u64(indirect_offset))
 	} else {
-		vk.cmd_dispatch(command, u32(groups), u32(rows))
+		vk.cmd_dispatch(command, u32(groups), u32(rows), u32(depth))
 	}
-	vk.cmd_barrier_compute(command)
+	if barrier {
+		vk.cmd_barrier_compute(command)
+	}
 	return .None
 }
 
 @(private)
+ink_vk_dispatch :: proc(engine: ^Inkling2_Vk_Engine, name: string, buffers: []^vk.Buffer, params: []u32,
+	groups: int, rows := 1, indirect_offset := -1, barrier := true, depth := 1) -> vk.Vk_Error {
+	err := ink_vk_cmd_dispatch(&engine.ctx, &engine.arena, &engine.command, &engine.pipes[name],
+		buffers, params, groups, rows, engine.indirect, indirect_offset, barrier, depth)
+	if err != .None && err != .Device_Unsupported {
+		fmt.eprintfln("Inkling2: binding %s at position %d failed (%v)", name, engine.host.position, err)
+	}
+	return err
+}
+
+@(private)
+ink_vk_gemv_m :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View) -> string {
+	if engine.tokens < 2 || engine.tokens > DFLASH_VK_GEMV_M_MAX || view.dtype == .F32 || view.cols%32 != 0 {
+		return ""
+	}
+	return engine.gemv_m[view.dtype][engine.tokens-2]
+}
+
+@(private)
 ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tensor_View, src: ^vk.Buffer,
-	output_rows := 0) -> vk.Vk_Error {
+	output_rows := 0, barrier := true) -> vk.Vk_Error {
 	rows := output_rows > 0 ? output_rows : view.rows
 	cols := view.cols
 	buffers := []^vk.Buffer{ink_vk_weight(engine, view), src, dst}
 	if engine.tokens > 1 && cols%32 == 0 {
+		if shader := ink_vk_gemv_m(engine, view); shader != "" {
+			params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = cols})
+			return ink_vk_dispatch(engine, shader, buffers,
+				{u32(rows), u32(cols), 0, params.lanes_per_row_log2, u32(engine.tokens), 0}, int(groups), barrier = barrier)
+		}
 		groups, tiles := lfm3_vk_gemm_groups(rows, engine.tokens)
 		return ink_vk_dispatch(engine, engine.gemm[view.dtype], buffers,
-			{u32(rows), u32(cols), u32(engine.tokens), 0, 0}, int(groups), int(tiles))
+			{u32(rows), u32(cols), u32(engine.tokens), 0, 0}, int(groups), int(tiles), barrier = barrier)
 	}
 	params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = max(32, cols)})
 	name := engine.gemv[view.dtype]
 	if engine.tokens == 1 && engine.gemv_split[view.dtype] != "" && lfm3_vk_gemv_wants_split(rows, cols) {
 		params, groups = lfm3_vk_gemv_split_plan(rows, cols)
 		name = engine.gemv_split[view.dtype]
+	}
+	if engine.tokens == 1 {
+		return ink_vk_dispatch(engine, name, buffers,
+			{u32(rows), u32(cols), 0, params.lanes_per_row_log2, params.reserved[0], 0}, int(groups), barrier = barrier)
 	}
 	for token in 0..<engine.tokens {
 		if token > 0 {
@@ -153,14 +214,14 @@ ink_vk_input :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, rows, 
 	ink_vk_dispatch(engine, "loop_ctrl_concat.spv", buffers, params, engine.tokens) or_return
 	ctrl := &layer.ctrl[branch]
 	ink_vk_project(engine, engine.rank, ctrl.down, engine.pair) or_return
-	ink_vk_project(engine, engine.gain, ctrl.gain, engine.rank) or_return
+	ink_vk_project(engine, engine.gain, ctrl.gain, engine.rank, barrier = false) or_return
 	ink_vk_project(engine, engine.forget, ctrl.forget, engine.rank) or_return
 	return ink_vk_dispatch(engine, "loop_ctrl_apply.spv", buffers, params, engine.tokens)
 }
 
 @(private)
 ink_vk_conv :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, slot: ^Inkling2_Vk_Slot,
-	branch: int, values: ^vk.Buffer, mode: int) -> vk.Vk_Error {
+	branch: int, values: ^vk.Buffer, mode: int, barrier := true) -> vk.Vk_Error {
 	length := engine.weights.cfg.conv
 	history := slot.history[branch]
 	weight := layer.conv[branch]
@@ -171,7 +232,13 @@ ink_vk_conv :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, slot: ^
 		{values, ink_vk_weight(engine, weight), engine.taps, history, engine.cur},
 		{width, u32(engine.tokens), u32(length), u32(dim), u32(mode), 0, width, 0, u32(length*layer.kv_heads), 0, width,
 			u32(engine.host.position), INKLING2_ROLLBACK_DEPTH},
-		(channels+63)/64)
+		(channels+63)/64, barrier = barrier)
+}
+
+@(private)
+ink_vk_split_attention :: proc(layer: ^Inkling2_Layer, tokens, visible: int) -> bool {
+	return layer.dim == 128 && layer.heads == 3*layer.kv_heads &&
+	       (tokens == 1 || tokens <= DFLASH_BLOCK && visible >= 512)
 }
 
 @(private)
@@ -179,19 +246,25 @@ ink_vk_attention :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, sl
 	rows: int, repeat, store: bool) -> vk.Vk_Error {
 	cfg := &engine.weights.cfg
 	ink_vk_input(engine, layer, rows, 0, repeat, store) or_return
-	ink_vk_project(engine, engine.query, layer.qkv[0], engine.branch) or_return
-	ink_vk_project(engine, engine.rel_input, layer.rel, engine.branch) or_return
-	ink_vk_project(engine, engine.sinks, layer.sink, engine.branch) or_return
-	ink_vk_project(engine, engine.gate, layer.gate, engine.branch) or_return
-	for dst, index in ([2]^vk.Buffer{engine.key, engine.value}) {
-		if !layer.swa || repeat {
+	shared_kv := layer.swa && !repeat
+	ink_vk_project(engine, engine.query, layer.qkv[0], engine.branch, barrier = false) or_return
+	ink_vk_project(engine, engine.rel_input, layer.rel, engine.branch, barrier = false) or_return
+	ink_vk_project(engine, engine.sinks, layer.sink, engine.branch, barrier = false) or_return
+	ink_vk_project(engine, engine.gate, layer.gate, engine.branch, barrier = !shared_kv) or_return
+	if shared_kv {
+		ink_vk_project(engine, engine.key, layer.qkv[1], engine.branch, barrier = false) or_return
+		ink_vk_project(engine, engine.value, layer.qkv[2], engine.branch) or_return
+		ink_vk_conv(engine, layer, slot, 0, engine.key, 0, barrier = false) or_return
+		ink_vk_conv(engine, layer, slot, 1, engine.value, 0) or_return
+	} else {
+		for dst, index in ([2]^vk.Buffer{engine.key, engine.value}) {
 			ink_vk_input(engine, layer, rows, index+1, repeat, false) or_return
+			ink_vk_project(engine, dst, layer.qkv[index+1], engine.branch, barrier = layer.swa) or_return
+			if !layer.swa {
+				ink_vk_project(engine, engine.taps, layer.conv_proj[index], engine.branch) or_return
+			}
+			ink_vk_conv(engine, layer, slot, index, dst, 0) or_return
 		}
-		ink_vk_project(engine, dst, layer.qkv[index+1], engine.branch) or_return
-		if !layer.swa {
-			ink_vk_project(engine, engine.taps, layer.conv_proj[index], engine.branch) or_return
-		}
-		ink_vk_conv(engine, layer, slot, index, dst, 0) or_return
 	}
 	buffers := []^vk.Buffer{engine.query, engine.key, engine.value, engine.rel_input, ink_vk_weight(engine, layer.q_clip),
 		ink_vk_weight(engine, layer.rel_clip), slot.keys, slot.values, engine.relative}
@@ -212,15 +285,15 @@ ink_vk_attention :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, sl
 		scale = 1/math.sqrt(f32(layer.dim)), rel_rows = u32(layer.rel_bias.rows),
 	}
 	words := slice.from_ptr((^u32)(&attn), 18)
-	if engine.tokens == 1 && layer.dim == 128 && layer.heads == 3*layer.kv_heads {
-		visible := min(engine.host.position+1, layer.swa ? window : slot.capacity)
+	visible := min(engine.host.position+engine.tokens, layer.swa ? window : slot.capacity)
+	if ink_vk_split_attention(layer, engine.tokens, visible) {
 		splits := vk_attn_split_count(&engine.ctx.caps, visible, layer.kv_heads)
 		attn.splits = u32(splits)
 		zero := engine.zero
 		bindings := []^vk.Buffer{engine.query, engine.attended, slot.keys, slot.values, engine.gate, engine.split_partials,
 			zero, zero, zero, zero, zero, engine.sinks, engine.rel_table}
-		ink_vk_dispatch(engine, engine.split, bindings, words, layer.kv_heads, splits) or_return
-		ink_vk_dispatch(engine, "attn_gqa_merge_rel.spv", bindings, words, layer.heads, 8) or_return
+		ink_vk_dispatch(engine, engine.split, bindings, words, layer.kv_heads, splits, depth = engine.tokens) or_return
+		ink_vk_dispatch(engine, "attn_gqa_merge_rel.spv", bindings, words, layer.heads, 8, depth = engine.tokens) or_return
 	} else {
 		name := engine.prefill
 		if layer.dim == 128 && engine.cache_type_k == .F16 && engine.cache_type_v == .F16 {
@@ -286,6 +359,8 @@ inkling2_vk_reset :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	if engine.dflash_ready {
 		dflash_vk_reset(&engine.dflash) or_return
 	}
+	ink_vk_reset_batch_budgets(engine)
+	engine.decode_chain = min(INKLING2_VK_DECODE_CHAIN_INIT, engine.visits)
 	engine.host.position = 0
 	engine.host.oldest_snapshot = 0
 	return .None
@@ -317,14 +392,14 @@ inkling2_vk_rollback :: proc(engine: ^Inkling2_Vk_Engine, position: int) -> vk.V
 		}
 	}
 	ink_vk_barrier(engine)
-	ink_vk_submit(engine) or_return
+	ink_vk_submit(engine, wait = false) or_return
 	host.position = position
 	return .None
 }
 
 @(private)
 ink_vk_capture :: proc(engine: ^Inkling2_Vk_Engine, visit: int, src: ^vk.Buffer) {
-	if engine.host.tap == nil && engine.host.draft == nil {
+	if engine.host.tap == nil && engine.host.draft == nil && !engine.dflash_ready {
 		return
 	}
 	for target, index in engine.tap_visits {
@@ -362,7 +437,74 @@ ink_vk_read_taps :: proc(engine: ^Inkling2_Vk_Engine) {
 }
 
 @(private)
+ink_vk_reset_batch_budgets :: proc(engine: ^Inkling2_Vk_Engine) {
+	// Keep learned conservative GPU timings across session/bench resets; only
+	// clamp work back down to the safe initial seed if it had grown above it.
+	if engine.verify_budget.class_max > 0 {
+		engine.verify_budget.work = min(engine.verify_budget.work, u64(2*DFLASH_BLOCK))
+	}
+	if engine.prefill_budget.class_max > 0 {
+		engine.prefill_budget.work = min(engine.prefill_budget.work, u64(INKLING2_VK_PREFILL_CHUNK))
+	}
+}
+
+@(private)
+ink_vk_batch_budget :: proc(engine: ^Inkling2_Vk_Engine) -> ^vk.Submit_Budget {
+	return engine.tokens <= DFLASH_BLOCK ? &engine.verify_budget : &engine.prefill_budget
+}
+
+@(private)
+ink_vk_batch_limit :: proc(engine: ^Inkling2_Vk_Engine) -> int {
+	verify := engine.tokens <= DFLASH_BLOCK
+	budget := ink_vk_batch_budget(engine)
+	policy := vk.submit_policy(engine.ctx.low_priority)
+	max_visits := min(engine.visits, verify ? INKLING2_VK_VERIFY_CHAIN : INKLING2_VK_PREFILL_CHAIN)
+	if budget.class_max == 0 || budget.policy != policy {
+		width := verify ? DFLASH_BLOCK : INKLING2_VK_PREFILL_CHUNK
+		seed := verify ? u64(2*DFLASH_BLOCK) : u64(INKLING2_VK_PREFILL_CHUNK)
+		budget^ = vk.submit_budget_init(policy, seed, u64(max_visits*width))
+	}
+	if budget.work < 2*u64(engine.tokens) {
+		return 1
+	}
+	return min(max_visits, vk.submit_budget_rows(budget^, max_visits, 0, u64(engine.tokens)))
+}
+
+@(private)
+ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Error {
+	slot := &engine.slots[visit]
+	cache := &engine.cache[slot.physical]
+	layer := &engine.weights.layers[slot.physical]
+	cfg := &engine.weights.cfg
+	sets := ink_vk_batch_sets(engine.tokens, cfg.width%32 == 0, !slot.repeat || cfg.rank%32 == 0, layer.output.cols%32 == 0)
+	limit := ink_vk_batch_limit(engine)
+	resident := ink_vk_layer_full_resident(cache)
+	if engine.batch_end > 0 && (!resident || engine.batch_end-engine.batch_first >= limit ||
+	   engine.arena.max_sets-engine.arena.sets_used < u32(sets)) {
+		ink_vk_submit(engine) or_return
+		ink_vk_begin(engine) or_return
+	}
+	ink_vk_layer_route(engine, visit) or_return
+	if !resident {
+		ink_vk_submit(engine) or_return
+		return ink_vk_stage_routes(engine, visit)
+	}
+	if engine.batch_end == 0 {
+		engine.batch_first = visit
+	}
+	engine.batch_end = visit+1
+	ink_vk_batch_experts(engine, slot.physical, cache.buffer, engine.tokens*layer.used,
+		ink_vk_grouped_batch(engine, layer), engine.zero, engine.result, visit) or_return
+	return ink_vk_conv(engine, layer, slot, 3, engine.result, 2)
+}
+
+@(private)
 ink_vk_chunk :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, greedy := false, last_only := false) -> vk.Vk_Error {
+	// Every token-sized buffer, the expert tile table and the indirect
+	// dispatch counts the GPU writes are sized for one prefill chunk.
+	if len(tokens) < 1 || len(tokens) > INKLING2_VK_PREFILL_CHUNK {
+		return .Invalid_Buffer_Size
+	}
 	weights := engine.weights
 	cfg := &weights.cfg
 	engine.tokens = len(tokens)
@@ -382,18 +524,21 @@ ink_vk_chunk :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, gr
 			completed := ink_vk_decode_layers(engine, visit, capture, score, greedy) or_return
 			visit += completed
 		} else {
-			ink_vk_layer_route(engine, visit) or_return
-			ink_vk_submit(engine) or_return
-			ink_vk_stage_routes(engine, visit) or_return
+			ink_vk_batch_layer(engine, visit) or_return
 			visit += 1
 		}
 	}
+	injected := false
 	if engine.command.active {
 		ink_vk_output(engine, score, greedy, last_only, capture) or_return
+		if capture && engine.dflash_ready {
+			dflash_vk_inject_cmd(&engine.dflash, &engine.command, engine.captures, engine.host.position, len(tokens)) or_return
+			injected = true
+		}
 		ink_vk_submit(engine) or_return
 	}
 	if capture {
-		if engine.dflash_ready {
+		if engine.dflash_ready && !injected {
 			dflash_vk_inject(&engine.dflash, engine.captures, engine.host.position, len(tokens)) or_return
 		}
 		if engine.host.tap != nil || (engine.host.draft != nil && !engine.dflash_ready) {

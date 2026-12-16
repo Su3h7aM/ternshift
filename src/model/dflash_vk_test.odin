@@ -116,27 +116,24 @@ dflash_vk_rejects_unsupported_geometry :: proc(t: ^testing.T) {
 }
 
 // dflash_vk_round drafts from `anchor` at `position` on the CPU reference and
-// on the GPU and compares the output-normed block rows and, when
-// `exact_tokens`, the drafted tokens.
+// on the GPU and compares the output-normed block rows, the LM head rows of
+// the sampled mask rows (the anchor row is skipped) and, when `exact_tokens`,
+// the drafted tokens. A three-token GPU draft must be the prefix of the full
+// one.
 @(private)
 dflash_vk_round :: proc(t: ^testing.T, state: ^DFlash_State, engine: ^DFlash_Vk_Engine, anchor: i32, position: int,
 	tolerance: f32, exact_tokens: bool) -> bool {
 	weights := state.weights
-	width, rank := weights.width, weights.rank
+	width, vocab :: DFLASH_VK_TEST_WIDTH, DFLASH_VK_TEST_VOCAB
 	expected: [DFLASH_BLOCK-1]i32
-	dflash_block(state, anchor, position)
-	slice.zero(state.joint[:rank])
-	copy(state.joint[len(state.joint)-width:], dflash_context(state, position-1))
-	previous := anchor
-	for &token, index in expected {
-		token = dflash_markov(state, previous, state.block[(index+1)*width:][:width])
-		previous = token
+	if !testing.expect(t, dflash_draft(state, anchor, position, expected[:])) {
+		return false
 	}
 	actual: [DFLASH_BLOCK-1]i32
 	if !testing.expect_value(t, dflash_vk_draft(engine, anchor, position, actual[:]), vk.Vk_Error.None) {
 		return false
 	}
-	rows: [DFLASH_BLOCK*DFLASH_VK_TEST_WIDTH]f32
+	rows: [DFLASH_BLOCK*width]f32
 	if !testing.expect_value(t, vk.download_bytes(engine.ctx, engine.normed, slice.to_bytes(rows[:])), vk.Vk_Error.None) {
 		return false
 	}
@@ -145,24 +142,106 @@ dflash_vk_round :: proc(t: ^testing.T, state: ^DFlash_State, engine: ^DFlash_Vk_
 		worst = max(worst, math.abs(value-state.block[index]))
 	}
 	ok := testing.expectf(t, worst < tolerance, "position %d: block rows differ by %v", position, worst)
+	// engine.logits row r is the LM head of block row r+1.
+	logits: [(DFLASH_BLOCK-1)*vocab]f32
+	if !testing.expect_value(t, vk.download_bytes(engine.ctx, engine.logits, slice.to_bytes(logits[:])), vk.Vk_Error.None) {
+		return false
+	}
+	worst = 0
+	for row in 0..<DFLASH_BLOCK-1 {
+		dflash_project(state, state.logits, weights.output, state.block[(row+1)*width:][:width])
+		for value, index in state.logits {
+			worst = max(worst, math.abs(logits[row*vocab+index]-value))
+		}
+	}
+	ok &= testing.expectf(t, worst < 8*tolerance, "position %d: LM head rows differ by %v", position, worst)
 	for token in actual {
 		ok &= testing.expect(t, token >= 0 && int(token) < weights.vocab)
 	}
 	if exact_tokens {
 		ok &= testing.expectf(t, actual == expected, "position %d: drafted %v, want %v", position, actual, expected)
 	}
+	short: [3]i32
+	if !testing.expect_value(t, dflash_vk_draft(engine, anchor, position, short[:]), vk.Vk_Error.None) {
+		return false
+	}
+	ok &= testing.expectf(t, slice.equal(short[:], actual[:3]), "position %d: short draft %v, full %v", position, short, actual)
 	return ok
+}
+
+// dflash_vk_trunk is the smallest trunk state a DFlash_State accepts.
+@(private)
+dflash_vk_trunk :: proc() -> Inkling2_State {
+	return {
+		tokens = make([]i32, DFLASH_VK_TEST_CAPACITY, context.temp_allocator),
+		cur = make([]f32, DFLASH_VK_TEST_WIDTH, context.temp_allocator),
+		logits = make([]f32, DFLASH_VK_TEST_VOCAB, context.temp_allocator),
+	}
+}
+
+// dflash_vk_feed fills the taps of `position` with deterministic rows, writes
+// them to `rows` (taps blocks of `count` rows, as the trunk's capture buffer)
+// and injects them into the CPU draft.
+@(private)
+dflash_vk_feed :: proc(state: ^DFlash_State, rows: []f32, position, first, count: int) {
+	width :: DFLASH_VK_TEST_WIDTH
+	for tap in 0..<DFLASH_VK_TEST_TAPS {
+		feature := state.features[tap*width:][:width]
+		for &value, channel in feature {
+			value = dflash_vk_value(1000+tap, position*width+channel, 2)
+		}
+		if len(rows) > 0 {
+			copy(rows[(tap*count+position-first)*width:][:width], feature)
+		}
+	}
+	dflash_inject(state, position)
+}
+
+// A capped draft is the prefix of the full block's draft on the CPU: the block
+// pass runs whole, only the sampled rows shrink. No device needed.
+@(test)
+dflash_draft_steps_prefix :: proc(t: ^testing.T) {
+	weights := dflash_vk_fixture(false)
+	trunk := dflash_vk_trunk()
+	testing.expect_value(t, tensor.thread_pool_init(&trunk.pool, 1), tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&trunk.pool)
+	state: DFlash_State
+	if !testing.expect(t, dflash_state_init(&state, &weights, &trunk)) {
+		return
+	}
+	defer dflash_state_destroy(&state)
+	for position in 0..<21 {
+		dflash_vk_feed(&state, nil, position, position, 1)
+	}
+	for position in ([?]int{21, 12}) {
+		full: [DFLASH_BLOCK-1]i32
+		if !testing.expect(t, dflash_draft(&state, 5, position, full[:])) {
+			return
+		}
+		for token in full {
+			testing.expect(t, token >= 0 && int(token) < weights.vocab)
+		}
+		for steps in 1..<DFLASH_BLOCK-1 {
+			short: [DFLASH_BLOCK-1]i32
+			if !testing.expect(t, dflash_draft(&state, 5, position, short[:steps])) {
+				return
+			}
+			testing.expectf(t, slice.equal(short[:steps], full[:steps]), "position %d, %d steps: drafted %v, full %v",
+				position, steps, short[:steps], full)
+		}
+	}
+	out: [DFLASH_BLOCK]i32
+	testing.expect(t, !dflash_draft(&state, 5, 12, out[:0]))
+	testing.expect(t, !dflash_draft(&state, 5, 12, out[:]))
+	testing.expect(t, !dflash_draft(&state, 5, 0, out[:3]))
+	testing.expect(t, !dflash_draft(&state, i32(weights.vocab), 12, out[:3]))
 }
 
 @(private)
 dflash_vk_parity :: proc(t: ^testing.T, ctx: ^vk.Compute_Context, quantized: bool) {
 	weights := dflash_vk_fixture(quantized)
 	width, taps :: DFLASH_VK_TEST_WIDTH, DFLASH_VK_TEST_TAPS
-	trunk := Inkling2_State{
-		tokens = make([]i32, DFLASH_VK_TEST_CAPACITY, context.temp_allocator),
-		cur = make([]f32, width, context.temp_allocator),
-		logits = make([]f32, DFLASH_VK_TEST_VOCAB, context.temp_allocator),
-	}
+	trunk := dflash_vk_trunk()
 	testing.expect_value(t, tensor.thread_pool_init(&trunk.pool, 1), tensor.Pool_Error.None)
 	defer tensor.thread_pool_destroy(&trunk.pool)
 	state: DFlash_State
@@ -191,14 +270,7 @@ dflash_vk_parity :: proc(t: ^testing.T, ctx: ^vk.Compute_Context, quantized: boo
 		width :: DFLASH_VK_TEST_WIDTH
 		rows := slice.from_ptr((^f32)(buffer.mapped), DFLASH_VK_TEST_TAPS*count*width)
 		for position in first..<first+count {
-			for tap in 0..<DFLASH_VK_TEST_TAPS {
-				feature := state.features[tap*width:][:width]
-				for &value, channel in feature {
-					value = dflash_vk_value(1000+tap, position*width+channel, 2)
-				}
-				copy(rows[(tap*count+position-first)*width:][:width], feature)
-			}
-			dflash_inject(state, position)
+			dflash_vk_feed(state, rows, position, first, count)
 		}
 		return testing.expect_value(t, dflash_vk_inject(engine, buffer, first, count), vk.Vk_Error.None)
 	}

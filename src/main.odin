@@ -93,7 +93,7 @@ usage:
       [--ngram <file.gguf>]
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path>] [--chat [--system <text>]]
+      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
@@ -129,7 +129,8 @@ usage:
       [--file <corpus.txt>] [--slab-limit N] [--prefetch-router-q8]
       [--device auto] [--profile performance] [--accuracy exact|fast]
       [--profile-vk] [--metrics] [--metrics-json <path>] [--metrics-window 1000]
-      [--mtp N] [--draft N] [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
+      [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]]
+      [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
       [--freeze-residency] [--mtp-resident N] [--mtp-active N]
   ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
       [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
@@ -140,10 +141,15 @@ models:
   whole-model Vulkan executor. Qwen4 (35B-A3B) runs through the hybrid CPU+Vulkan
   MoE executor in run, bench, dump-logits and perplexity; pass the first shard of a split
   model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
-  Inkling2 and Inkling2 Loop run on the CPU with --device auto or --device cpu.
+  Inkling2 and Inkling2 Loop support --device auto, --device vk and --device cpu.
       The CPU cache and rollback buffers are limited to 8 GiB per model.
-  --draft-model <path> uses an Inkling2 DSpark DFlash GGUF for greedy CPU
-      generation in run (seven proposals per block, incompatible with --draft and --mtp).
+  --draft-model <path> uses an Inkling2 DSpark DFlash GGUF for greedy CPU or
+      Vulkan generation in run and bench. Incompatible with --draft and --mtp.
+      Bench reports accepted/drafted tokens and acceptance per timed repetition.
+  --draft-steps N caps each --draft-model round at N drafted tokens (1..7,
+      default 7). The draft block still runs whole, so the N tokens are the
+      first N of the full draft; the trunk verifies N+1 tokens, which routes
+      fewer unique MoE experts per layer.
 
 options:
   --ngram <file.gguf> supplies the second shard of a two-shard Qwen4 model

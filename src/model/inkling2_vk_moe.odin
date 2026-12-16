@@ -40,7 +40,8 @@ ink_vk_decode_layers :: proc(engine: ^Inkling2_Vk_Engine, first: int, capture, s
 	used := engine.weights.layers[engine.slots[first].physical].used
 	stride := 2+3*used
 	ready := slice.from_ptr((^u32)(engine.ready.mapped), engine.visits+1)
-	stop := min(first+INKLING2_VK_DECODE_CHAIN, engine.visits)
+	chain := clamp(engine.decode_chain, INKLING2_VK_DECODE_CHAIN_MIN, ink_vk_decode_chain_limit(engine))
+	stop := min(first+chain, engine.visits)
 	slice.fill(ready[first+1:stop+1], 0)
 	recorded := first
 	host_check := -1
@@ -60,8 +61,7 @@ ink_vk_decode_layers :: proc(engine: ^Inkling2_Vk_Engine, first: int, capture, s
 		}
 		recorded += 1
 		cache := &engine.cache[physical]
-		full := len(cache.owners) == len(cache.hits) && cache.owners[len(cache.owners)-1] != 0
-		if cache.buffer == nil || !conditional && !full {
+		if cache.buffer == nil || !conditional && !ink_vk_layer_full_resident(cache) {
 			host_check = visit
 			break
 		}
@@ -77,7 +77,9 @@ ink_vk_decode_layers :: proc(engine: ^Inkling2_Vk_Engine, first: int, capture, s
 			vk.cmd_end_conditional(&engine.command)
 		}
 	}
+	engine.decode_timing.duration = {}
 	ink_vk_submit(engine) or_return
+	vk.submit_budget_observe(&engine.decode_budget, 1, recorded-first, engine.decode_timing.duration)
 	results := slice.from_ptr((^u32)(engine.routes.mapped), recorded*stride)
 	for visit in first..<recorded {
 		target := &engine.slots[visit]
@@ -102,7 +104,8 @@ ink_vk_decode_layers :: proc(engine: ^Inkling2_Vk_Engine, first: int, capture, s
 		engine.resident_hits += u64(used)-u64(result[0])
 		completed += 1
 		if result[0] > 0 {
-			ink_vk_stage_routes(engine, visit) or_return
+			engine.decode_chain = clamp((chain+completed+2)/2, INKLING2_VK_DECODE_CHAIN_MIN, INKLING2_VK_DECODE_CHAIN)
+			ink_vk_stage_routes(engine, visit, update_heat = false) or_return
 			return
 		}
 		if visit == host_check {
@@ -111,10 +114,32 @@ ink_vk_decode_layers :: proc(engine: ^Inkling2_Vk_Engine, first: int, capture, s
 			return
 		}
 	}
+	if host_check < 0 && completed == chain {
+		engine.decode_chain = min(chain*2, INKLING2_VK_DECODE_CHAIN)
+	}
 	if recorded < engine.visits {
 		ink_vk_begin(engine) or_return
 	}
 	return
+}
+
+// ink_vk_decode_chain_limit is the most visits one decode submission may chain
+// under the profile's submit policy (Balanced when the context runs at low
+// priority). The budget counts work in layer visits and starts at the full
+// chain; GPU timings above the target shrink it.
+@(private)
+ink_vk_decode_chain_limit :: proc(engine: ^Inkling2_Vk_Engine) -> int {
+	budget := &engine.decode_budget
+	policy := vk.submit_policy(engine.ctx.low_priority)
+	if budget.class_max == 0 || budget.policy != policy {
+		budget^ = vk.submit_budget_init(policy, INKLING2_VK_DECODE_CHAIN, INKLING2_VK_DECODE_CHAIN)
+	}
+	return ink_vk_chain_from_budget(budget^)
+}
+
+@(private)
+ink_vk_chain_from_budget :: proc(budget: vk.Submit_Budget) -> int {
+	return max(INKLING2_VK_DECODE_CHAIN_MIN, vk.submit_budget_rows(budget, INKLING2_VK_DECODE_CHAIN, 0, 1))
 }
 
 @(private)
@@ -196,7 +221,9 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 	}
 	ink_vk_drain(engine) or_return
 	ink_vk_begin(engine) or_return
-	grouped := engine.tokens > 1 && cfg.width%32 == 0 && layer.hidden%32 == 0
+	// Small batches (e.g. DSpark 8-token verify) average 1-2 tokens per active
+	// expert; 64-token gemm_grouped tiles waste >95% compute vs gemv_expert.
+	grouped := ink_vk_grouped_batch(engine, layer)
 	if !grouped {
 		plans := slice.from_ptr((^[5]u32)(engine.plans.mapped), rows)
 		position := 0
@@ -214,18 +241,46 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 		}
 	}
 	copy(slice.from_ptr((^i32)(engine.wave.mapped), cfg.experts), locations)
+	engine.bucket_pending = true
+	return ink_vk_batch_experts(engine, physical, buffer, rows, grouped, previous, output_buffer)
+}
+
+@(private)
+ink_vk_grouped_batch :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer) -> bool {
+	return engine.tokens > DFLASH_BLOCK && engine.weights.cfg.width%32 == 0 && layer.hidden%32 == 0
+}
+
+@(private)
+ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buffer, rows: int,
+	grouped: bool, previous, output_buffer: ^vk.Buffer, visit := -1) -> vk.Vk_Error {
+	cfg := &engine.weights.cfg
+	layer := &engine.weights.layers[physical]
+	cache := &engine.cache[physical]
+	residency := visit >= 0 ? engine.residency : engine.wave
+	index := u32(max(0, visit))
 	stride := u32(ink_vk_tile_stride(layer, cfg))
 	slabs := u32(max(2, int(buffer.size)/cache.stride))
-	ink_vk_dispatch(engine, "moe_bucket.spv",
-		{engine.ids, engine.probs, engine.wave, engine.tiles, engine.row_ids, engine.sorted, engine.meta, engine.indirect, engine.bucket},
-		{0, u32(cfg.experts), u32(layer.used), u32(engine.tokens), 1, slabs, qwen4_vk_plan_reciprocal(slabs),
-		 u32(cache.stride), 0, u32(cache.down_offset), u32((2*layer.hidden+127)/128), u32((cfg.width+127)/128),
-		 stride, stride, 0, qwen4_vk_plan_reciprocal(u32(layer.used))}, 1) or_return
-	engine.bucket_pending = true
-	vk.cmd_barrier_compute_to_indirect(&engine.command)
+	ids, offset := engine.sorted, engine.tokens*layer.used
+	if visit >= 0 && !grouped {
+		ink_vk_dispatch(engine, "moe_plan_batch.spv",
+			{engine.ids, engine.probs, residency, engine.plans, engine.indirect, engine.meta, engine.bucket},
+			{index, u32(cfg.experts), u32(layer.used), 1, slabs, u32(cache.stride/16), 0, u32(cache.down_offset/16),
+			 u32((2*layer.hidden+3)/4), u32((cfg.width+3)/4), qwen4_vk_plan_reciprocal(slabs),
+			 u32(engine.tokens), 2, qwen4_vk_plan_reciprocal(u32(layer.used))}, 1) or_return
+		ids, offset = engine.ids, 0
+	} else {
+		ink_vk_dispatch(engine, "moe_bucket.spv",
+			{engine.ids, engine.probs, residency, engine.tiles, engine.row_ids, engine.sorted, engine.meta, engine.indirect, engine.bucket},
+			{index, u32(cfg.experts), u32(layer.used), u32(engine.tokens), 1, slabs, qwen4_vk_plan_reciprocal(slabs),
+			 u32(cache.stride), 0, u32(cache.down_offset), u32((2*layer.hidden+127)/128), u32((cfg.width+127)/128),
+			 stride, stride, 2, qwen4_vk_plan_reciprocal(u32(layer.used))}, 1) or_return
+	}
+	if grouped || visit >= 0 {
+		vk.cmd_barrier_compute_to_indirect(&engine.command)
+	}
 	for view, stage in ([2]Tensor_View{layer.gate_up, layer.down}) {
 		if stage == 1 {
-			ink_vk_situ(engine, layer, engine.sorted, len(ids), rows) or_return
+			ink_vk_situ(engine, layer, ids, offset, rows) or_return
 		}
 		if grouped {
 			input := stage == 0 ? engine.branch : engine.activated
@@ -234,7 +289,7 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 			ink_vk_dispatch(engine, engine.grouped[view.dtype], {buffer, input, output, engine.tiles, engine.row_ids},
 				{u32(width), u32(view.cols), u32(stage)*stride, 0, 0}, 1, indirect_offset = 12*stage) or_return
 		} else {
-			ink_vk_expert_rows(engine, layer, buffer, rows, stage == 1, false) or_return
+			ink_vk_expert_rows(engine, layer, buffer, rows, stage == 1, visit >= 0) or_return
 		}
 	}
 	zero := engine.zero
@@ -244,7 +299,7 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 }
 
 @(private)
-ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Error {
+ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int, update_heat := true) -> vk.Vk_Error {
 	slot := &engine.slots[visit]
 	physical := slot.physical
 	cache := &engine.cache[physical]
@@ -260,9 +315,11 @@ ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Er
 			return .Invalid_Expert_Index
 		}
 		counts[id] += 1
-		cache.hits[id] += 1
+		if update_heat {
+			cache.hits[id] += 1
+		}
 	}
-	if engine.host.position%int(RESIDENCY_DECAY_INTERVAL) < engine.tokens {
+	if update_heat && engine.host.position%int(RESIDENCY_DECAY_INTERVAL) < engine.tokens {
 		for &hits in cache.hits {
 			hits = (hits+1)/2
 		}

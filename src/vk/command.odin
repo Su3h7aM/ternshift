@@ -14,6 +14,10 @@ Command :: struct {
 	active: bool,
 	profile_name: string,
 	skip_indirect_timestamps: bool,
+	// Open `cmd_begin_conditional` blocks. Metrics record no timestamps, query
+	// resets or barriers while it is positive: RADV on GFX8 hangs when those
+	// sit inside conditional rendering.
+	conditional_depth: int,
 }
 
 // Allocates a one-shot command buffer and starts recording.
@@ -107,32 +111,25 @@ cmd_dispatch :: proc(
 	group_count_z: u32 = 1,
 	read_bytes: u64 = 0,
 ) {
-	if command.ctx != nil && command.ctx.metrics != nil {
-		if slot := metrics_slot(command.ctx.metrics, command.buffer); slot != nil {
-			metrics_dispatch_start(command, slot, read_bytes)
-			vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
-			metrics_dispatch_end(command, slot)
-			return
-		}
+	slot := metrics_dispatch_slot(command, false)
+	if slot != nil {
+		metrics_dispatch_start(command, slot, read_bytes)
 	}
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
+	if slot != nil {
+		metrics_dispatch_end(command, slot)
+	}
 }
 
 cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64) {
-	if command.ctx != nil && command.ctx.metrics != nil {
-		if slot := metrics_slot(command.ctx.metrics, command.buffer); slot != nil {
-			if command.skip_indirect_timestamps {
-				slot.unprofiled_indirect_dispatches += 1
-				vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
-				return
-			}
-			metrics_dispatch_start(command, slot, 0)
-			vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
-			metrics_dispatch_end(command, slot)
-			return
-		}
+	slot := metrics_dispatch_slot(command, true)
+	if slot != nil {
+		metrics_dispatch_start(command, slot, 0)
 	}
 	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
+	if slot != nil {
+		metrics_dispatch_end(command, slot)
+	}
 }
 
 cmd_barrier_compute_to_indirect :: proc(command: ^Command) {
@@ -165,8 +162,11 @@ cmd_barrier_to_conditional :: proc(command: ^Command) {
 // cmd_begin_conditional predicates every following dispatch in this command
 // buffer on the 32-bit word at `offset`: a zero word skips them. Transfers and
 // barriers still execute. Requires `caps.conditional_rendering` and a buffer
-// created with the CONDITIONAL_RENDERING_EXT usage.
+// created with the CONDITIONAL_RENDERING_EXT usage. Vulkan forbids nesting,
+// so every begin needs its `cmd_end_conditional` before the next one.
 cmd_begin_conditional :: proc(command: ^Command, predicate: ^Buffer, offset: u64) {
+	ensure(command.conditional_depth == 0, "conditional rendering is already active")
+	command.conditional_depth += 1
 	info := vulkan.ConditionalRenderingBeginInfoEXT {
 		sType  = .CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 		buffer = predicate.handle,
@@ -176,6 +176,8 @@ cmd_begin_conditional :: proc(command: ^Command, predicate: ^Buffer, offset: u64
 }
 
 cmd_end_conditional :: proc(command: ^Command) {
+	ensure(command.conditional_depth > 0, "no conditional rendering to end")
+	command.conditional_depth -= 1
 	vulkan.CmdEndConditionalRenderingEXT(command.buffer)
 }
 
@@ -296,7 +298,7 @@ cmd_fill_buffer :: proc(
 // Ends recording, submits to the compute queue and releases the command buffer
 // once the submission is safe to retire.
 cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
-	if !command.active {
+	if !command.active || command.conditional_depth != 0 {
 		return .Command_Record_Failed
 	}
 	ctx := command.ctx
@@ -441,6 +443,7 @@ cmd_begin_reuse :: proc(
 	command.ctx = ctx
 	command.buffer = resources.buffer
 	command.active = true
+	command.conditional_depth = 0
 	if ctx.submission_owner != nil {
 		ctx.metrics = ctx.submission_owner.metrics
 	}
@@ -483,7 +486,7 @@ cmd_end_and_submit_reuse_sync :: proc(
 }
 
 cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Command_Resources) -> Vk_Error {
-	if ctx == nil || command == nil || resources == nil || !command.active ||
+	if ctx == nil || command == nil || resources == nil || !command.active || command.conditional_depth != 0 ||
 	   resources.fence == 0 || resources.in_flight || command.buffer != resources.buffer {
 		return .Command_Record_Failed
 	}
@@ -738,8 +741,19 @@ cmd_abandon_reuse :: proc(command: ^Command) {
 		return
 	}
 	metrics_cmd_discard(command.ctx, command.buffer)
+	cmd_close_conditional(command)
 	vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
+}
+
+// cmd_close_conditional ends a conditional block an error path left open, so
+// the buffer can be ended validly.
+@(private)
+cmd_close_conditional :: proc(command: ^Command) {
+	if command.conditional_depth > 0 {
+		vulkan.CmdEndConditionalRenderingEXT(command.buffer)
+		command.conditional_depth = 0
+	}
 }
 
 // GPU timestamp query pool used to time kernels.
@@ -758,7 +772,7 @@ Submission_Sample :: struct {
 }
 
 cmd_begin_submission_sample :: proc(command: ^Command, sample: ^Submission_Sample) {
-	if sample.queries.valid {
+	if sample.queries.valid && command.conditional_depth == 0 {
 		cmd_reset_timestamps(command, &sample.queries)
 		vulkan.CmdWriteTimestamp(command.buffer, {.TOP_OF_PIPE}, sample.queries.pool, 0)
 	}
@@ -830,16 +844,17 @@ destroy_timestamp_queries :: proc(ctx: ^Compute_Context, queries: ^Timestamp_Que
 
 // Resets every slot so the pool can be recorded into again.
 cmd_reset_timestamps :: proc(command: ^Command, queries: ^Timestamp_Queries) {
-	if queries.valid {
+	if queries.valid && command.conditional_depth == 0 {
 		vulkan.CmdResetQueryPool(command.buffer, queries.pool, 0, queries.count)
 	}
 }
 
 // Writes timestamp `index`, measuring when everything recorded so far has
 // completed. Call once before and once after a dispatch for a kernel timing.
+// Inside a conditional block it records nothing and the query stays unwritten.
 cmd_write_timestamp :: proc(command: ^Command, queries: ^Timestamp_Queries, index: u32) {
 	ensure(index < queries.count, "timestamp index out of range")
-	if queries.valid {
+	if queries.valid && command.conditional_depth == 0 {
 		vulkan.CmdWriteTimestamp(command.buffer, {.BOTTOM_OF_PIPE}, queries.pool, index)
 	}
 }

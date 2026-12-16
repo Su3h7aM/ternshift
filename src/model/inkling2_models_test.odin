@@ -8,8 +8,8 @@ import "../gguf"
 import modeldir "../modeldir"
 import tokenizer "../tokenizer"
 
-// Integration tests on the real Inkling-2-Mini GSQ-RCO IQ3_XXS trunk and its
-// DSpark Q8_0 draft. They skip unless `mise run test
+// Integration tests on the real Inkling-2-Mini GSQ-RCO IQ3_XXS and IQ2_S
+// trunks and the DSpark Q8_0 draft. They skip unless `mise run test
 // --models` is used with TERNSHIFT_MODEL_DIR holding the
 // `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` tree.
 
@@ -26,11 +26,14 @@ Inkling2_Real :: struct {
 	weights: Inkling2_Weights,
 }
 
-// inkling2_real_open loads the trunk, or returns false after a SKIPPED line
-// or a test failure.
+// inkling2_real_open loads the trunk at `path` (the IQ3_XXS one by default),
+// or returns false after a SKIPPED line or a test failure.
 @(private)
-inkling2_real_open :: proc(t: ^testing.T, real: ^Inkling2_Real) -> bool {
-	path := modeldir.inkling2_path()
+inkling2_real_open :: proc(t: ^testing.T, real: ^Inkling2_Real, path := "") -> bool {
+	path := path
+	if path == "" {
+		path = modeldir.inkling2_path()
+	}
 	if path == "" {
 		return false
 	}
@@ -163,13 +166,28 @@ inkling2_real_vk_cpu_parity :: proc(t: ^testing.T) {
 	}
 }
 
+// The IQ2_S trunk shares the IQ3_XXS geometry and tokenizer; only the expert
+// and dense formats differ, so it runs the same CPU checks and Vulkan parity.
+@(test)
+inkling2_real_iq2_s_vk_cpu_parity :: proc(t: ^testing.T) {
+	path := modeldir.inkling2_iq2_s_path()
+	if path == "" {
+		return
+	}
+	inkling2_real_prefill_decode(t, true, path)
+}
+
 @(private)
-inkling2_real_prefill_decode :: proc(t: ^testing.T, compare_vk: bool) {
+inkling2_real_prefill_decode :: proc(t: ^testing.T, compare_vk: bool, path := "") {
 	real: Inkling2_Real
-	if !inkling2_real_open(t, &real) {
+	if !inkling2_real_open(t, &real, path) {
 		return
 	}
 	defer inkling2_real_close(&real)
+	cfg := &real.weights.cfg
+	testing.expect_value(t, len(real.weights.layers), INKLING2_REAL_PHYSICAL)
+	testing.expect_value(t, len(real.weights.layers)+(cfg.passes-1)*(cfg.core_end-cfg.core_start), INKLING2_REAL_VISITS)
+	testing.expect_value(t, cfg.n_vocab_unpadded, INKLING2_REAL_VOCAB)
 	tok, tok_err := load_tokenizer(real.file)
 	if !testing.expectf(t, tok_err == .None, "tokenizer: %v", tok_err) {
 		return

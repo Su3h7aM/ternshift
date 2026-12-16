@@ -24,9 +24,16 @@ Device :: enum u8 {
 	Cpu,
 }
 
+// Session_Options holds the session-wide options of `run` and `batch`.
+// `draft_steps` (--draft-steps, 1 ..< DFLASH_BLOCK) caps the DSpark draft of
+// each round; zero drafts the whole block (DFLASH_BLOCK-1 tokens).
 Session_Options :: struct {
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
+	draft_steps: int,
 }
+
+// DRAFT_STEPS_OPTION caps the DSpark (--draft-model) draft length per round.
+DRAFT_STEPS_OPTION :: "draft-steps"
 
 @(private)
 session_options :: proc(options: ^Options) -> Session_Options {
@@ -43,6 +50,16 @@ session_options :: proc(options: ^Options) -> Session_Options {
 				result.cache_type_v = dtype
 			}
 		}
+	}
+	if value, given := options.named[DRAFT_STEPS_OPTION]; given {
+		steps, ok := strconv.parse_int(value)
+		if !ok || steps < 1 || steps >= model.DFLASH_BLOCK {
+			fail(fmt.tprintf("option --%s must be between 1 and %d, got %q", DRAFT_STEPS_OPTION, model.DFLASH_BLOCK-1, value))
+		}
+		if "draft-model" not_in options.named {
+			fail(fmt.tprintf("--%s needs --draft-model", DRAFT_STEPS_OPTION))
+		}
+		result.draft_steps = steps
 	}
 	return result
 }
@@ -286,6 +303,7 @@ Session :: struct {
 	exec_profile:      model.Execution_Profile,
 	cpu_threads:       int,
 	ctx:               int,
+	draft_steps:       int,
 	metrics:           ^Run_Metrics,
 }
 
@@ -414,6 +432,7 @@ open_session :: proc(
 				return session, false
 			}
 			draft_weights = &session.draft_weights
+			session.draft_steps = options.draft_steps
 		}
 		state: ^model.Inkling2_State
 		if decision.backend == .Vulkan {
@@ -988,13 +1007,18 @@ inkling2_vk_check :: proc(err: vk.Vk_Error) {
 	}
 }
 
+// session_dflash_round runs one DSpark round: it drafts at most
+// session.draft_steps tokens after `anchor` and writes the accepted ones and
+// the trunk's next token to `output`.
 session_dflash_round :: proc(session: ^Session, anchor: i32, output, stops: []i32) -> int {
+	steps := session.draft_steps > 0 ? session.draft_steps : model.DFLASH_BLOCK-1
+	capped := output[:min(len(output), steps+1)]
 	if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
-		written, err := model.inkling2_vk_dflash_round(engine, anchor, output, stops)
+		written, err := model.inkling2_vk_dflash_round(engine, anchor, capped, stops)
 		inkling2_vk_check(err)
 		return written
 	}
-	return model.dflash_round(&session.inkling2, &session.dflash, anchor, output, stops)
+	return model.dflash_round(&session.inkling2, &session.dflash, anchor, capped, stops)
 }
 
 // session_forward_tokens runs `tokens` starting at `start_pos`, optionally

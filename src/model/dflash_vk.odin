@@ -2,8 +2,6 @@ package model
 
 import "core:math"
 import "core:slice"
-import "core:strings"
-import "vendor:vulkan"
 import "../cpu"
 import "../quant"
 import "../tensor"
@@ -17,6 +15,12 @@ DFLASH_VK_CHUNK :: INKLING2_VK_PREFILL_CHUNK
 // Markov head of a round at position p reads the context of p-1, and the trunk
 // rolls back at most INKLING2_ROLLBACK_DEPTH positions.
 DFLASH_VK_CONTEXTS :: INKLING2_ROLLBACK_DEPTH+1
+
+// DFLASH_VK_GEMV_M_MAX is the widest projection that takes a fixed-width
+// multi-column GEMV (gemv_<format>_m2 .. _m5) instead of the 64-column GEMM:
+// the same bound the LFM3 and Qwen4 verify passes use.
+@(private)
+DFLASH_VK_GEMV_M_MAX :: 5
 
 // DFlash_Vk_Cache is the F16 key and value cache of one draft layer. A sliding
 // window layer keeps a power-of-two ring of `rows` (mask rows-1) when that is
@@ -37,21 +41,20 @@ DFlash_Vk_Engine :: struct {
 	ctx: ^vk.Compute_Context,
 	weights: ^DFlash_Weights,
 	command: vk.Command,
+	resources: vk.Command_Resources,
 	arena: vk.Descriptor_Arena,
 	buffers: [dynamic]^vk.Buffer,
 	uploaded: map[rawptr]^vk.Buffer,
 	pipes: map[string]vk.Compute_Pipeline,
 	gemv, gemm: [tensor.DType]string,
+	gemv_m: [tensor.DType][DFLASH_VK_GEMV_M_MAX+1]string,
 	gather: string,
 	caches: []DFlash_Vk_Cache,
-	// mixed holds one tap mix per row of `mixes`: row 0 is the Markov context,
-	// row 1+i the context keys and values of layer i.
-	mixed: []^vk.Buffer,
-	output, zero, stage, masks, mixes, mix_norms, contexts: ^vk.Buffer,
+	output, zero, stage, masks, mixes, mix_norms, contexts, mixed: ^vk.Buffer,
 	hidden, sum, normed, query, key, value, attended, gate, up, logits: ^vk.Buffer,
 	joint, chunks, markov, prev, scores, partials, tokens: ^vk.Buffer,
 	capacity, groups: int,
-	vram_bytes: u64,
+	vram_bytes, weight_bytes, kv_bytes: u64,
 }
 
 dflash_vk_destroy :: proc(engine: ^DFlash_Vk_Engine) {
@@ -59,103 +62,65 @@ dflash_vk_destroy :: proc(engine: ^DFlash_Vk_Engine) {
 		engine^ = {}
 		return
 	}
-	vk.cmd_cancel(&engine.command)
+	if engine.resources.in_flight {
+		_ = ink_vk_wait_labeled(engine.ctx, &engine.resources, "dflash")
+	}
+	vk.cmd_abandon_reuse(&engine.command)
+	vk.destroy_command_resources(engine.ctx, &engine.resources)
 	vk.descriptor_arena_destroy(engine.ctx, &engine.arena)
-	for name, pipeline in engine.pipes {
-		local := pipeline
-		vk.destroy_compute_pipeline(engine.ctx, &local)
-		delete(name)
-	}
-	delete(engine.pipes)
-	for buffer in engine.buffers {
-		vk.destroy_buffer(engine.ctx, buffer)
-		free(buffer)
-	}
-	delete(engine.buffers)
-	delete(engine.uploaded)
+	ink_vk_destroy_pipes_and_buffers(engine.ctx, &engine.pipes, &engine.buffers, &engine.uploaded)
 	delete(engine.caches)
-	delete(engine.mixed)
 	engine^ = {}
 }
 
 @(private)
 dfv_buffer :: proc(engine: ^DFlash_Vk_Engine, size: int, kind: vk.Buffer_Kind = .Device_Local) -> (^vk.Buffer, vk.Vk_Error) {
-	bytes := u64((size+3)&~3)
-	if size <= 0 || bytes > u64(engine.ctx.caps.max_storage_buffer_range) {
-		return nil, .Invalid_Buffer_Size
-	}
-	buffer := new(vk.Buffer)
-	err: vk.Vk_Error
-	buffer^, err = vk.create_buffer(engine.ctx, bytes, kind)
-	if err != .None {
-		free(buffer)
-		return nil, err
-	}
-	append(&engine.buffers, buffer)
-	engine.vram_bytes += bytes
-	return buffer, .None
+	return ink_vk_alloc_buffer(engine.ctx, &engine.buffers, &engine.vram_bytes, 0, size, kind)
 }
 
 @(private)
 dfv_pipeline :: proc(engine: ^DFlash_Vk_Engine, name: string, bindings, words: int) -> (key: string, err: vk.Vk_Error) {
-	for existing in engine.pipes {
-		if existing == name {
-			return existing, .None
+	return ink_vk_ensure_pipeline(engine.ctx, &engine.pipes, name, bindings, words)
+}
+
+// dfv_kernels registers the projection pipelines of a matrix format: gemv for
+// one row, the fixed-width multi-column gemv for 2 ..= DFLASH_VK_GEMV_M_MAX
+// rows where the format has one (F32 keeps its own gemv plan and uses the
+// GEMM), and the GEMM for wider batches.
+@(private)
+dfv_kernels :: proc(engine: ^DFlash_Vk_Engine, dtype: tensor.DType) -> vk.Vk_Error {
+	if engine.gemm[dtype] != "" {
+		return .None
+	}
+	name: [96]u8
+	engine.gemv[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
+	engine.gemm[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
+	if dtype == .F32 {
+		return .None
+	}
+	for shader, index in VK_GEMV_M_SHADERS[dtype].fixed {
+		if shader != "" {
+			engine.gemv_m[dtype][index+2] = dfv_pipeline(engine, shader, 3, 6) or_return
 		}
 	}
-	pipeline := vk.create_compute_pipeline(engine.ctx, name, bindings, u32(words*4)) or_return
-	key = strings.clone(name)
-	pipeline.profile_name = key
-	engine.pipes[key] = pipeline
-	return key, .None
+	return .None
 }
 
 // dfv_upload stores a matrix in the layout the gemv, gemm and gather kernels
 // read (Q8_0 repacked to 36-byte blocks, other formats as stored) and a vector
-// as f32. It registers the gemv and gemm pipelines of a matrix format.
+// as f32. It registers the projection pipelines of a matrix format.
 @(private)
 dfv_upload :: proc(engine: ^DFlash_Vk_Engine, view: Tensor_View, dense: bool) -> vk.Vk_Error {
 	if len(view.data) == 0 {
 		return dense ? .Device_Unsupported : .None
 	}
-	dtype := view.dtype
-	name: [96]u8
 	if dense {
 		if view.cols%32 != 0 {
 			return .Device_Unsupported
 		}
-		if engine.gemv[dtype] == "" {
-			engine.gemv[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
-			engine.gemm[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
-		}
+		dfv_kernels(engine, view.dtype) or_return
 	}
-	key := rawptr(raw_data(view.data))
-	if key in engine.uploaded {
-		return .None
-	}
-	data := view.data
-	packed: []u8
-	defer delete(packed)
-	expanded: []f32
-	defer delete(expanded)
-	if dense && dtype == .Q8_0 {
-		size := ink_vk_payload_size(view, 1) or_return
-		packed = make([]u8, size)
-		ink_vk_pack(packed, view, 1, 0) or_return
-		data = packed
-	} else if !dense && dtype != .F32 {
-		if dtype != .BF16 && dtype != .F16 {
-			return .Device_Unsupported
-		}
-		expanded = make([]f32, view.rows*view.cols)
-		for row in 0..<view.rows {
-			cpu.embed_row(view.data, dtype, row, view.cols, expanded[row*view.cols:][:view.cols])
-		}
-		data = slice.to_bytes(expanded)
-	}
-	buffer := dfv_buffer(engine, len(data)+16) or_return
-	engine.uploaded[key] = buffer
-	return vk.upload_bytes(engine.ctx, buffer, data)
+	return ink_vk_upload_view(engine.ctx, &engine.buffers, &engine.vram_bytes, 0, &engine.uploaded, view, dense, false)
 }
 
 @(private)
@@ -206,12 +171,7 @@ dfv_weights :: proc(engine: ^DFlash_Vk_Engine, output: ^vk.Buffer) -> vk.Vk_Erro
 		dfv_upload(engine, weights.output, true) or_return
 		engine.output = dfv_weight(engine, weights.output)
 	} else {
-		name: [96]u8
-		dtype := weights.output.dtype
-		if engine.gemm[dtype] == "" {
-			engine.gemv[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
-			engine.gemm[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
-		}
+		dfv_kernels(engine, weights.output.dtype) or_return
 	}
 	name: [96]u8
 	engine.gather = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gather", weights.w1.dtype, "_indirect"), 4, 3) or_return
@@ -236,7 +196,7 @@ dfv_weights :: proc(engine: ^DFlash_Vk_Engine, output: ^vk.Buffer) -> vk.Vk_Erro
 }
 
 @(private)
-dfv_state :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
+dfv_state :: proc(engine: ^DFlash_Vk_Engine, trunk_logits: ^vk.Buffer) -> vk.Vk_Error {
 	weights := engine.weights
 	width, rank, vocab := weights.width, weights.rank, weights.vocab
 	query, kv := weights.heads*weights.dim, weights.kv_heads*weights.dim
@@ -253,9 +213,17 @@ dfv_state :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 		cache.keys = dfv_buffer(engine, cache.rows*quant.kv_device_row_bytes(.F16, kv)) or_return
 		cache.values = dfv_buffer(engine, cache.rows*quant.kv_device_row_bytes(.F16, kv)) or_return
 	}
-	engine.mixed = make([]^vk.Buffer, len(weights.layers)+1)
-	for &mixed in engine.mixed {
-		mixed = dfv_buffer(engine, 4*DFLASH_VK_CHUNK*width) or_return
+	engine.kv_bytes = engine.vram_bytes-engine.weight_bytes
+	engine.mixed = dfv_buffer(engine, 4*DFLASH_VK_CHUNK*width) or_return
+	logit_bytes := 4*(DFLASH_BLOCK-1)*vocab
+	if trunk_logits != nil && trunk_logits.size >= u64(logit_bytes) {
+		engine.logits = trunk_logits
+	} else {
+		engine.logits = dfv_buffer(engine, logit_bytes) or_return
+	}
+	engine.scores = engine.mixed
+	if engine.scores.size < u64(4*vocab) {
+		engine.scores = dfv_buffer(engine, 4*vocab) or_return
 	}
 	engine.groups = (vocab+1023)/1024
 	Buffer :: struct {dst: ^^vk.Buffer, count: int}
@@ -264,8 +232,8 @@ dfv_state :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 		{&engine.hidden, DFLASH_BLOCK*width}, {&engine.sum, DFLASH_BLOCK*width}, {&engine.normed, DFLASH_BLOCK*width},
 		{&engine.query, DFLASH_BLOCK*query}, {&engine.key, DFLASH_VK_CHUNK*kv}, {&engine.value, DFLASH_VK_CHUNK*kv},
 		{&engine.attended, DFLASH_BLOCK*query}, {&engine.gate, DFLASH_BLOCK*weights.hidden}, {&engine.up, DFLASH_BLOCK*weights.hidden},
-		{&engine.logits, DFLASH_BLOCK*vocab}, {&engine.joint, 2*(rank+width)}, {&engine.chunks, 3*rank},
-		{&engine.markov, rank}, {&engine.prev, rank}, {&engine.scores, vocab}, {&engine.partials, 2*engine.groups},
+		{&engine.joint, 2*(rank+width)}, {&engine.chunks, 3*rank},
+		{&engine.markov, rank}, {&engine.prev, rank}, {&engine.partials, 2*engine.groups},
 	}) {
 		buffer.dst^ = dfv_buffer(engine, 4*buffer.count) or_return
 	}
@@ -279,9 +247,10 @@ dfv_state :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 // loads its kernels on `ctx`, the trunk's device. `output` is the trunk's
 // uploaded LM head (weights.output in the trunk's dense layout); with nil the
 // engine uploads its own copy. `capacity` is the trunk's context capacity.
-// It returns the VRAM the draft allocated, without the shared LM head.
+// The Markov pass runs between trunk submissions and can borrow trunk_logits
+// and the inject-only mixed rows. Only buffers owned by the draft are counted.
 dflash_vk_init :: proc(engine: ^DFlash_Vk_Engine, ctx: ^vk.Compute_Context, weights: ^DFlash_Weights,
-	output: ^vk.Buffer, capacity: int) -> (vram_bytes: u64, err: vk.Vk_Error) {
+	output: ^vk.Buffer, capacity: int, trunk_logits: ^vk.Buffer = nil) -> (vram_bytes: u64, err: vk.Vk_Error) {
 	width, dim := weights.width, weights.dim
 	if ctx == nil || capacity < 1 || capacity > weights.context_length || len(weights.layers) == 0 ||
 	   len(weights.target_layers) == 0 || width%4 != 0 || dim%4 != 0 || dim > 128 || weights.output.cols != width ||
@@ -305,84 +274,57 @@ dflash_vk_init :: proc(engine: ^DFlash_Vk_Engine, ctx: ^vk.Compute_Context, weig
 		_ = dfv_pipeline(engine, spec.name, spec.bindings, spec.words) or_return
 	}
 	dfv_weights(engine, output) or_return
-	dfv_state(engine) or_return
+	engine.weight_bytes = engine.vram_bytes
+	dfv_state(engine, trunk_logits) or_return
 	dflash_vk_reset(engine) or_return
 	return engine.vram_bytes, .None
 }
 
 @(private)
 dfv_begin :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
+	if engine.resources.in_flight {
+		ink_vk_wait_labeled(engine.ctx, &engine.resources, "dflash") or_return
+	}
 	vk.descriptor_arena_reset(engine.ctx, &engine.arena) or_return
-	engine.command = vk.cmd_begin(engine.ctx) or_return
+	engine.command = vk.cmd_begin_reuse(engine.ctx, &engine.resources) or_return
 	return .None
 }
 
 @(private)
 dfv_submit :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 	vk.cmd_barrier_host_read(&engine.command)
-	return vk.cmd_end_and_submit(&engine.command)
+	vk.cmd_end_and_submit_reuse(engine.ctx, &engine.command, &engine.resources) or_return
+	return ink_vk_wait_labeled(engine.ctx, &engine.resources, "dflash")
 }
 
 @(private)
-dfv_barrier :: proc(engine: ^DFlash_Vk_Engine) {
-	barrier := vulkan.MemoryBarrier{
-		sType = .MEMORY_BARRIER, srcAccessMask = {.MEMORY_WRITE}, dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
-	}
-	vulkan.CmdPipelineBarrier(engine.command.buffer, {.ALL_COMMANDS}, {.ALL_COMMANDS}, {}, 1, &barrier, 0, nil, 0, nil)
-}
-
-// dfv_copy copies `count` f32 values; offsets count f32 values too. The caller
-// places barriers around a group of copies.
-@(private)
-dfv_copy :: proc(engine: ^DFlash_Vk_Engine, dst, src: ^vk.Buffer, count: int, to := 0, from := 0) {
-	region := vulkan.BufferCopy{
-		srcOffset = vulkan.DeviceSize(4*from), dstOffset = vulkan.DeviceSize(4*to), size = vulkan.DeviceSize(4*count),
-	}
-	vulkan.CmdCopyBuffer(engine.command.buffer, src.handle, dst.handle, 1, &region)
-}
-
-@(private)
-dfv_dispatch :: proc(engine: ^DFlash_Vk_Engine, name: string, buffers: []^vk.Buffer, params: []u32, groups: int) -> vk.Vk_Error {
-	pipeline := &engine.pipes[name]
-	if groups < 1 || groups > int(engine.ctx.caps.max_compute_workgroup_count[0]) {
-		return .Device_Unsupported
-	}
-	set := vk.descriptor_arena_bind(engine.ctx, &engine.arena, pipeline, buffers) or_return
-	command := &engine.command
-	vk.cmd_bind_pipeline(command, pipeline)
-	lfm3_vk_bind_set(command, set)
-	vk.cmd_push_constants(command, pipeline, raw_data(params), u32(4*len(params)))
-	vk.cmd_dispatch(command, u32(groups), 1)
-	vk.cmd_barrier_compute(command)
-	return .None
+dfv_dispatch :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, name: string, buffers: []^vk.Buffer,
+	params: []u32, groups: int, rows := 1, barrier := true) -> vk.Vk_Error {
+	return ink_vk_cmd_dispatch(engine.ctx, &engine.arena, command, &engine.pipes[name],
+		buffers, params, groups, rows, barrier = barrier)
 }
 
 // dfv_project runs dst[token] = view[:rows] . src[token] for `tokens` rows:
-// one gemv for a single row, else one gemm.
+// one gemv for a single row, one fixed-width multi-column gemv (which reads
+// the weights once for every row) up to DFLASH_VK_GEMV_M_MAX rows where the
+// format has one, else one gemm.
 @(private)
-dfv_project :: proc(engine: ^DFlash_Vk_Engine, dst: ^vk.Buffer, view: Tensor_View, src: ^vk.Buffer,
-	tokens: int, rows := 0, weight: ^vk.Buffer = nil) -> vk.Vk_Error {
+dfv_project :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, dst: ^vk.Buffer, view: Tensor_View, src: ^vk.Buffer,
+	tokens: int, rows := 0, weight: ^vk.Buffer = nil, barrier := true) -> vk.Vk_Error {
 	rows := rows > 0 ? rows : view.rows
 	buffers := []^vk.Buffer{weight != nil ? weight : dfv_weight(engine, view), src, dst}
-	if tokens > 1 {
+	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && engine.gemv_m[view.dtype][tokens] == "") {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
-		if int(tiles) > int(engine.ctx.caps.max_compute_workgroup_count[1]) {
-			return .Device_Unsupported
-		}
-		pipeline := &engine.pipes[engine.gemm[view.dtype]]
-		set := vk.descriptor_arena_bind(engine.ctx, &engine.arena, pipeline, buffers) or_return
-		params := [5]u32{u32(rows), u32(view.cols), u32(tokens), 0, 0}
-		command := &engine.command
-		vk.cmd_bind_pipeline(command, pipeline)
-		lfm3_vk_bind_set(command, set)
-		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-		vk.cmd_dispatch(command, groups, tiles)
-		vk.cmd_barrier_compute(command)
-		return .None
+		return dfv_dispatch(engine, command, engine.gemm[view.dtype], buffers,
+			{u32(rows), u32(view.cols), u32(tokens), 0, 0}, int(groups), int(tiles), barrier = barrier)
 	}
 	params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = view.cols})
-	return dfv_dispatch(engine, engine.gemv[view.dtype], buffers,
-		{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, params.reserved[0], 0}, int(groups))
+	if tokens > 1 {
+		return dfv_dispatch(engine, command, engine.gemv_m[view.dtype][tokens], buffers,
+			{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, u32(tokens), 0}, int(groups), barrier = barrier)
+	}
+	return dfv_dispatch(engine, command, engine.gemv[view.dtype], buffers,
+		{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, params.reserved[0], 0}, int(groups), barrier = barrier)
 }
 
 // dfv_norm runs norm_rms over `rows` rows of the width: out = RMSNorm(sub) *
@@ -391,7 +333,7 @@ dfv_project :: proc(engine: ^DFlash_Vk_Engine, dst: ^vk.Buffer, view: Tensor_Vie
 dfv_norm :: proc(engine: ^DFlash_Vk_Engine, sub, residual, out: ^vk.Buffer, weight: Tensor_View, rows: int) -> vk.Vk_Error {
 	weights := engine.weights
 	add := u32(residual != nil)
-	return dfv_dispatch(engine, "norm_rms.spv",
+	return dfv_dispatch(engine, &engine.command, "norm_rms.spv",
 		{sub, residual != nil ? residual : engine.zero, dfv_weight(engine, weight), out},
 		{u32(weights.width), add, add, transmute(u32)weights.epsilon}, rows)
 }
@@ -400,13 +342,13 @@ dfv_norm :: proc(engine: ^DFlash_Vk_Engine, sub, residual, out: ^vk.Buffer, weig
 // engine.query (none with heads 0) and of the KV heads in engine.key, and
 // stores the keys and engine.value in layer `index`'s cache at `position`.
 @(private)
-dfv_store :: proc(engine: ^DFlash_Vk_Engine, index, position, tokens, heads: int, query_norm, key_norm: Tensor_View) -> vk.Vk_Error {
+dfv_store :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, index, position, tokens, heads: int, query_norm, key_norm: Tensor_View) -> vk.Vk_Error {
 	weights := engine.weights
 	cache := &engine.caches[index]
 	query := heads > 0 ? engine.query : engine.zero
 	dim := u32(weights.dim)
 	f16 := u32(quant.KV_Cache_Type.F16)
-	return dfv_dispatch(engine, "qk_norm_rope.spv",
+	return dfv_dispatch(engine, command, "qk_norm_rope.spv",
 		{query, engine.key, engine.value, dfv_weight(engine, query_norm), dfv_weight(engine, key_norm), engine.zero,
 		 cache.keys, cache.values},
 		{u32(tokens), u32(heads), u32(weights.kv_heads), dim, dim, u32(position), 0, f16, f16, u32(cache.mask),
@@ -416,14 +358,46 @@ dfv_store :: proc(engine: ^DFlash_Vk_Engine, index, position, tokens, heads: int
 
 dflash_vk_reset :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 	dfv_begin(engine) or_return
-	defer vk.cmd_cancel(&engine.command)
+	defer vk.cmd_abandon_reuse(&engine.command)
 	for cache in engine.caches {
 		vk.cmd_fill_buffer(&engine.command, cache.keys) or_return
 		vk.cmd_fill_buffer(&engine.command, cache.values) or_return
 	}
 	vk.cmd_fill_buffer(&engine.command, engine.contexts) or_return
-	dfv_barrier(engine)
+	ink_vk_cmd_barrier(&engine.command)
 	return dfv_submit(engine)
+}
+
+// dflash_vk_inject_cmd records the tap mix and context K/V projections into an
+// open command buffer (used by Inkling2 to fuse inject into the trunk's final
+// submission). The caller must submit and wait before the next draft or inject.
+@(private)
+dflash_vk_inject_cmd :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, taps: ^vk.Buffer, position: int, tokens := 1) -> vk.Vk_Error {
+	weights := engine.weights
+	width := weights.width
+	count := len(weights.target_layers)
+	if taps == nil || tokens < 1 || tokens > DFLASH_VK_CHUNK || position < 0 || position+tokens > engine.capacity ||
+	   taps.size < u64(4*count*tokens*width) {
+		return .Invalid_Buffer_Size
+	}
+	if command != &engine.command {
+		vk.descriptor_arena_reset(engine.ctx, &engine.arena) or_return
+	}
+	dfv_dispatch(engine, command, "dflash_tap_mix.spv", {taps, engine.mixes, engine.mix_norms, engine.mixed},
+		{u32(width), u32(tokens), u32(count), 0, transmute(u32)weights.epsilon}, tokens) or_return
+	ink_vk_cmd_barrier(command)
+	for token in max(0, tokens-DFLASH_VK_CONTEXTS)..<tokens {
+		ink_vk_cmd_copy(command, engine.contexts, engine.mixed, width, (position+token)%DFLASH_VK_CONTEXTS*width, token*width)
+	}
+	ink_vk_cmd_barrier(command)
+	for &layer, index in weights.layers {
+		dfv_dispatch(engine, command, "dflash_tap_mix.spv", {taps, engine.mixes, engine.mix_norms, engine.mixed},
+			{u32(width), u32(tokens), u32(count), u32(index+1), transmute(u32)weights.epsilon}, tokens) or_return
+		dfv_project(engine, command, engine.key, layer.ctx_key, engine.mixed, tokens, barrier = false) or_return
+		dfv_project(engine, command, engine.value, layer.ctx_value, engine.mixed, tokens) or_return
+		dfv_store(engine, command, index, position, tokens, 0, {}, layer.ctx_key_norm) or_return
+	}
+	return .None
 }
 
 // dflash_vk_inject feeds the draft the trunk's taps for positions position ..<
@@ -432,29 +406,10 @@ dflash_vk_reset :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 // buffer). It stores each position's context keys and values in every layer
 // and keeps the mixed contexts of the last DFLASH_VK_CONTEXTS positions.
 dflash_vk_inject :: proc(engine: ^DFlash_Vk_Engine, taps: ^vk.Buffer, position: int, tokens := 1) -> vk.Vk_Error {
-	weights := engine.weights
-	width := weights.width
-	count := len(weights.target_layers)
-	if taps == nil || tokens < 1 || tokens > DFLASH_VK_CHUNK || position < 0 || position+tokens > engine.capacity ||
-	   taps.size < u64(4*count*tokens*width) {
-		return .Invalid_Buffer_Size
-	}
 	dfv_begin(engine) or_return
-	defer vk.cmd_cancel(&engine.command)
-	for mixed, row in engine.mixed {
-		dfv_dispatch(engine, "dflash_tap_mix.spv", {taps, engine.mixes, engine.mix_norms, mixed},
-			{u32(width), u32(tokens), u32(count), u32(row), transmute(u32)weights.epsilon}, tokens) or_return
-	}
-	dfv_barrier(engine)
-	for token in max(0, tokens-DFLASH_VK_CONTEXTS)..<tokens {
-		dfv_copy(engine, engine.contexts, engine.mixed[0], width, (position+token)%DFLASH_VK_CONTEXTS*width, token*width)
-	}
-	for &layer, index in weights.layers {
-		dfv_project(engine, engine.key, layer.ctx_key, engine.mixed[index+1], tokens) or_return
-		dfv_project(engine, engine.value, layer.ctx_value, engine.mixed[index+1], tokens) or_return
-		dfv_store(engine, index, position, tokens, 0, {}, layer.ctx_key_norm) or_return
-	}
-	dfv_barrier(engine)
+	defer vk.cmd_abandon_reuse(&engine.command)
+	dflash_vk_inject_cmd(engine, &engine.command, taps, position, tokens) or_return
+	ink_vk_cmd_barrier(&engine.command)
 	return dfv_submit(engine)
 }
 
@@ -465,18 +420,19 @@ dflash_vk_inject :: proc(engine: ^DFlash_Vk_Engine, taps: ^vk.Buffer, position: 
 dfv_block :: proc(engine: ^DFlash_Vk_Engine, position: int) -> vk.Vk_Error {
 	weights := engine.weights
 	width := weights.width
+	command := &engine.command
 	hidden, sum := engine.hidden, engine.sum
 	dfv_norm(engine, engine.stage, nil, hidden, weights.embedding_norm, 1) or_return
-	dfv_barrier(engine)
-	dfv_copy(engine, hidden, engine.masks, (DFLASH_BLOCK-1)*width, width)
-	dfv_barrier(engine)
+	ink_vk_cmd_barrier(command)
+	ink_vk_cmd_copy(command, hidden, engine.masks, (DFLASH_BLOCK-1)*width, width)
+	ink_vk_cmd_barrier(command)
 	dfv_norm(engine, hidden, nil, engine.normed, weights.layers[0].norm, DFLASH_BLOCK) or_return
 	f16 := u32(quant.KV_Cache_Type.F16)
 	for &layer, index in weights.layers {
-		dfv_project(engine, engine.query, layer.query, engine.normed, DFLASH_BLOCK) or_return
-		dfv_project(engine, engine.key, layer.key, engine.normed, DFLASH_BLOCK) or_return
-		dfv_project(engine, engine.value, layer.value, engine.normed, DFLASH_BLOCK) or_return
-		dfv_store(engine, index, position, DFLASH_BLOCK, weights.heads, layer.query_norm, layer.key_norm) or_return
+		dfv_project(engine, command, engine.query, layer.query, engine.normed, DFLASH_BLOCK, barrier = false) or_return
+		dfv_project(engine, command, engine.key, layer.key, engine.normed, DFLASH_BLOCK, barrier = false) or_return
+		dfv_project(engine, command, engine.value, layer.value, engine.normed, DFLASH_BLOCK) or_return
+		dfv_store(engine, command, index, position, DFLASH_BLOCK, weights.heads, layer.query_norm, layer.key_norm) or_return
 		cache := &engine.caches[index]
 		attn := Lfm3_Vk_Attn_Params{
 			n_tokens = DFLASH_BLOCK, n_head = u32(weights.heads), n_head_kv = u32(weights.kv_heads), head_dim = u32(weights.dim),
@@ -484,16 +440,16 @@ dfv_block :: proc(engine: ^DFlash_Vk_Engine, position: int) -> vk.Vk_Error {
 			kv_ring_mask = u32(cache.mask), scale = 1/math.sqrt(f32(weights.dim)),
 		}
 		zero := engine.zero
-		dfv_dispatch(engine, "attn_gqa_prefill_block.spv",
+		dfv_dispatch(engine, command, "attn_gqa_prefill_block.spv",
 			{engine.query, engine.attended, cache.keys, cache.values, zero, zero, zero},
 			slice.from_ptr((^u32)(&attn), size_of(attn)/4), weights.heads*((DFLASH_BLOCK+31)/32)) or_return
-		dfv_project(engine, sum, layer.output, engine.attended, DFLASH_BLOCK) or_return
+		dfv_project(engine, command, sum, layer.output, engine.attended, DFLASH_BLOCK) or_return
 		dfv_norm(engine, sum, hidden, engine.normed, layer.ffn_norm, DFLASH_BLOCK) or_return
-		dfv_project(engine, engine.gate, layer.gate, engine.normed, DFLASH_BLOCK) or_return
-		dfv_project(engine, engine.up, layer.up, engine.normed, DFLASH_BLOCK) or_return
+		dfv_project(engine, command, engine.gate, layer.gate, engine.normed, DFLASH_BLOCK, barrier = false) or_return
+		dfv_project(engine, command, engine.up, layer.up, engine.normed, DFLASH_BLOCK) or_return
 		count := DFLASH_BLOCK*weights.hidden
-		dfv_dispatch(engine, "swiglu.spv", {engine.gate, engine.up, engine.gate}, {u32(count)}, (count+63)/64) or_return
-		dfv_project(engine, hidden, layer.down, engine.gate, DFLASH_BLOCK) or_return
+		dfv_dispatch(engine, command, "swiglu.spv", {engine.gate, engine.up, engine.gate}, {u32(count)}, (count+63)/64) or_return
+		dfv_project(engine, command, hidden, layer.down, engine.gate, DFLASH_BLOCK) or_return
 		next := index+1 < len(weights.layers) ? weights.layers[index+1].norm : weights.output_norm
 		dfv_norm(engine, hidden, sum, engine.normed, next, DFLASH_BLOCK) or_return
 	}
@@ -503,42 +459,52 @@ dfv_block :: proc(engine: ^DFlash_Vk_Engine, position: int) -> vk.Vk_Error {
 // dfv_markov records `steps` Markov head steps. Step s reads block row s, the
 // previous token's markov_w1 row in engine.prev (the anchor's for step 1) and
 // the recurrent state, and writes its greedy token to engine.tokens[s] and
-// that token's markov_w1 row to engine.prev.
+// that token's markov_w1 row to engine.prev. Only block rows 1 ..= steps go
+// through the LM head: the anchor row's logits are never sampled (DFlash
+// weights load only without dflash.sample_from_anchor) and a shorter draft
+// samples fewer rows. engine.logits row s-1 holds block row s.
 @(private)
 dfv_markov :: proc(engine: ^DFlash_Vk_Engine, position, steps: int) -> vk.Vk_Error {
 	weights := engine.weights
 	width, rank, vocab := weights.width, weights.rank, weights.vocab
-	dfv_project(engine, engine.logits, weights.output, engine.normed, DFLASH_BLOCK, vocab, engine.output) or_return
-	dfv_barrier(engine)
-	vk.cmd_fill_buffer(&engine.command, engine.joint, 0, u64(4*rank)) or_return
-	dfv_copy(engine, engine.joint, engine.stage, rank, rank, width)
-	dfv_copy(engine, engine.joint, engine.contexts, width, 2*rank+width, (position-1)%DFLASH_VK_CONTEXTS*width)
+	command := &engine.command
+	// engine.sum is free after the block pass; it packs the sampled rows.
+	// Flush dfv_block's final compute norm before the transfer copy reads normed and overwrites sum.
+	ink_vk_cmd_barrier(command)
+	ink_vk_cmd_copy(command, engine.sum, engine.normed, steps*width, 0, width)
+	ink_vk_cmd_barrier(command)
+	dfv_project(engine, command, engine.logits, weights.output, engine.sum, steps, vocab, engine.output) or_return
+	ink_vk_cmd_barrier(command)
+	vk.cmd_fill_buffer(command, engine.joint, 0, u64(4*rank)) or_return
+	ink_vk_cmd_copy(command, engine.joint, engine.stage, rank, rank, width)
+	ink_vk_cmd_copy(command, engine.joint, engine.contexts, width, 2*rank+width, (position-1)%DFLASH_VK_CONTEXTS*width)
 	has_bias := u32(weights.bias.rows > 0)
 	for step in 1..=steps {
-		dfv_barrier(engine)
-		dfv_copy(engine, engine.joint, engine.normed, width, 2*rank, step*width)
-		dfv_barrier(engine)
-		dfv_project(engine, engine.chunks, weights.joint, engine.joint, 1) or_return
-		dfv_dispatch(engine, "dflash_markov_gate.spv",
+		ink_vk_cmd_barrier(command)
+		ink_vk_cmd_copy(command, engine.joint, engine.normed, width, 2*rank, step*width)
+		ink_vk_cmd_barrier(command)
+		dfv_project(engine, command, engine.chunks, weights.joint, engine.joint, 1) or_return
+		dfv_dispatch(engine, command, "dflash_markov_gate.spv",
 			{engine.chunks, dfv_weight(engine, weights.joint_bias), engine.joint, engine.markov}, {u32(rank)}, (rank+63)/64) or_return
-		dfv_project(engine, engine.scores, weights.w2, engine.markov, 1, vocab) or_return
-		dfv_dispatch(engine, "dflash_logit_mix.spv", {engine.logits, dfv_weight(engine, weights.bias), engine.scores},
-			{u32(vocab), u32(step), has_bias, transmute(u32)weights.cap}, (vocab+63)/64) or_return
-		dfv_dispatch(engine, "argmax_partial.spv", {engine.scores, engine.partials},
+		dfv_project(engine, command, engine.scores, weights.w2, engine.markov, 1, vocab) or_return
+		dfv_dispatch(engine, command, "dflash_logit_mix.spv", {engine.logits, dfv_weight(engine, weights.bias), engine.scores},
+			{u32(vocab), u32(step-1), has_bias, transmute(u32)weights.cap}, (vocab+63)/64) or_return
+		dfv_dispatch(engine, command, "argmax_partial.spv", {engine.scores, engine.partials},
 			{u32(vocab), u32(engine.groups), 0, 0}, engine.groups) or_return
-		dfv_dispatch(engine, engine.gather, {dfv_weight(engine, weights.w1), engine.partials, engine.prev, engine.tokens},
+		dfv_dispatch(engine, command, engine.gather, {dfv_weight(engine, weights.w1), engine.partials, engine.prev, engine.tokens},
 			{u32(rank), u32(engine.groups), u32(step)}, rank/lfm3_vk_embed_values_per_block(weights.w1.dtype)) or_return
-		dfv_barrier(engine)
-		dfv_copy(engine, engine.joint, engine.prev, rank, rank)
+		ink_vk_cmd_barrier(command)
+		ink_vk_cmd_copy(command, engine.joint, engine.prev, rank, rank)
 	}
 	return .None
 }
 
 // dflash_vk_draft drafts len(out_tokens) (1 ..< DFLASH_BLOCK) tokens after
 // `anchor`, the token at trunk position `position`: one block pass over the
-// draft layers, then that many Markov steps, in one submission. The trunk
-// positions before `position` must be injected. It reads back only the
-// drafted token ids.
+// draft layers, then that many LM head rows and Markov steps, in one
+// submission. The block pass always runs all DFLASH_BLOCK rows, so a shorter
+// draft is the prefix of a longer one (see dflash_draft). The trunk positions
+// before `position` must be injected. It reads back only the drafted token ids.
 dflash_vk_draft :: proc(engine: ^DFlash_Vk_Engine, anchor: i32, position: int, out_tokens: []i32) -> vk.Vk_Error {
 	weights := engine.weights
 	steps := len(out_tokens)
@@ -550,7 +516,7 @@ dflash_vk_draft :: proc(engine: ^DFlash_Vk_Engine, anchor: i32, position: int, o
 	cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(anchor), width, stage[:width])
 	cpu.embed_row(weights.w1.data, weights.w1.dtype, int(anchor), rank, stage[width:])
 	dfv_begin(engine) or_return
-	defer vk.cmd_cancel(&engine.command)
+	defer vk.cmd_abandon_reuse(&engine.command)
 	dfv_block(engine, position) or_return
 	dfv_markov(engine, position, steps) or_return
 	dfv_submit(engine) or_return

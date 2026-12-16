@@ -259,6 +259,7 @@ run_options :: proc(args: []string) -> Options {
 			"mtp",
 			"draft",
 			"draft-model",
+			DRAFT_STEPS_OPTION,
 			SPEC_GATE_OPTION,
 			ADAPTIVE_DEPTH_OPTION,
 			"metrics",

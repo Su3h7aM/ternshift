@@ -18,6 +18,15 @@ import tokenizer "./tokenizer"
 // is missing. Nothing here hardcodes one machine's home directory.
 
 @(test)
+bench_dflash_options :: proc(t: ^testing.T) {
+	options := bench_options([]string{"model.gguf", "--draft-model", "draft.gguf", "--draft-steps", "3"})
+	defer options_destroy(&options)
+	testing.expect_value(t, model_path(&options), "model.gguf")
+	testing.expect_value(t, options.named["draft-model"], "draft.gguf")
+	testing.expect_value(t, session_options(&options).draft_steps, 3)
+}
+
+@(test)
 bench_commands_default_to_performance :: proc(t: ^testing.T) {
 	options := options_parse([]string{"model.gguf"}, []string{"profile"})
 	defer options_destroy(&options)
