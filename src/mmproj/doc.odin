@@ -11,6 +11,11 @@ Files
   - vit_qwen3vl.odin: the `qwen3vl_merger` ViT (patch embed, interpolated
     learned position embedding, 2D NeoX RoPE, pre-norm blocks with full
     bidirectional attention) and its 2x2 spatial merger.
+  - vit_inkling2v.odin: the `inkling2v` ViT: pad-to-`patch*merge`
+    preprocessing (resize only above `max_pixels`), patch embed, CLS token,
+    half-pixel bilinear position embedding, pre-LN, axial 2D RoPE (adjacent
+    pairs), LayerScale blocks, 2x2 patch merge and a GELU MLP projector, as
+    llama.cpp `tools/mtmd/models/inkling2v.cpp`.
 
 Metadata
 The projector type is read from `clip.projector_type`, falling back to

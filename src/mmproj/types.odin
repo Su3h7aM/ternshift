@@ -53,6 +53,10 @@ DEFAULT_IMAGE_STD :: [3]f32{0.5, 0.5, 0.5}
 DEFAULT_LAYER_NORM_EPS :: f32(1e-6)
 DEFAULT_SPATIAL_MERGE :: 2
 DEFAULT_ROPE_THETA :: f32(10000.0)
+// INKLING2V_DEFAULT_MAX_TOKENS caps an `inkling2v` image at 32x32 merged
+// tokens when the file has no `clip.vision.image_max_pixels`, as llama.cpp
+// does.
+INKLING2V_DEFAULT_MAX_TOKENS :: 1024
 
 // Vision_Config is the parsed `clip.vision.*` metadata. `projector_name`
 // borrows the file.
@@ -105,8 +109,8 @@ Image_RGB :: struct {
 // Encoded_Image is the projected embedding sequence of one image: `n_tokens`
 // rows of `n_embd` floats in merged-grid row-major order. `grid_h` and
 // `grid_w` count merged tokens (patch grid divided by the merge size) and
-// `n_pos = max(grid_h, grid_w)` is the number of positions the image spans
-// for the language model's M-RoPE.
+// `n_pos` is the number of positions the image spans in the language model:
+// `max(grid_h, grid_w)` for Qwen3-VL's M-RoPE, `n_tokens` for `inkling2v`.
 Encoded_Image :: struct {
 	embeddings: []f32,
 	n_tokens:   int,
@@ -154,6 +158,46 @@ Qwen3VL_Weights :: struct {
 	mm2_b:        []f32,
 }
 
+// Inkling2V_Block is one pre-norm ViT block with LayerScale. Matrices borrow
+// the GGUF mapping; norm, scale and bias vectors are owned f32 copies. Biases
+// and LayerScale vectors are optional (nil when absent).
+Inkling2V_Block :: struct {
+	ln1_w, ln1_b: []f32,
+	ln2_w, ln2_b: []f32,
+	ls1_w, ls2_w: []f32,
+	attn_q:       cpu.Mat_Weight,
+	attn_q_b:     []f32,
+	attn_k:       cpu.Mat_Weight,
+	attn_k_b:     []f32,
+	attn_v:       cpu.Mat_Weight,
+	attn_v_b:     []f32,
+	attn_out:     cpu.Mat_Weight,
+	attn_out_b:   []f32,
+	ffn_up:       cpu.Mat_Weight,
+	ffn_up_b:     []f32,
+	ffn_down:     cpu.Mat_Weight,
+	ffn_down_b:   []f32,
+}
+
+// Inkling2V_Weights are the `inkling2v` encoder weights: a CLS-token ViT with
+// a learned `[pos_grid*pos_grid, n_embd]` position table (stored dtype),
+// axial 2D RoPE and a 2x2 patch merge feeding a two-layer GELU projector.
+Inkling2V_Weights :: struct {
+	class_embd:     []f32,
+	class_pos_embd: []f32,
+	patch_embd_w:   cpu.Mat_Weight,
+	patch_b:        []f32,
+	pos_embd:       cpu.Mat_Weight,
+	pos_grid:       int,
+	pre_ln_w:       []f32,
+	pre_ln_b:       []f32,
+	blocks:         []Inkling2V_Block,
+	mm1_w:          cpu.Mat_Weight,
+	mm1_b:          []f32,
+	mm2_w:          cpu.Mat_Weight,
+	mm2_b:          []f32,
+}
+
 // Projector is an opened `mmproj` file: its parsed configs and the encoder
 // weights for the projector family it carries.
 //
@@ -165,6 +209,7 @@ Projector :: struct {
 	vision:     Vision_Config,
 	audio:      Audio_Config,
 	qwen3vl:    Qwen3VL_Weights,
+	inkling2v:  Inkling2V_Weights,
 	pool:       ^tensor.Thread_Pool,
 	allocator:  mem.Allocator,
 }

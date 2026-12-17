@@ -33,6 +33,9 @@ open_file :: proc(file: ^gguf.File, allocator := context.allocator) -> (p: Proje
 	if .Vision in p.modalities && p.vision.projector_type == .Qwen3VL_Merger {
 		load_qwen3vl(&p) or_return
 	}
+	if .Vision in p.modalities && p.vision.projector_type == .Inkling2V {
+		load_inkling2v(&p) or_return
+	}
 	return p, .None
 }
 
@@ -43,6 +46,7 @@ close :: proc(p: ^Projector) {
 		return
 	}
 	qwen3vl_weights_destroy(&p.qwen3vl, p.allocator)
+	inkling2v_weights_destroy(&p.inkling2v, p.allocator)
 	if p.file != nil {
 		gguf.close(p.file)
 	}
@@ -431,6 +435,123 @@ qwen3vl_weights_destroy :: proc(w: ^Qwen3VL_Weights, allocator: mem.Allocator) {
 	delete(w.post_ln_w, allocator)
 	delete(w.post_ln_b, allocator)
 	delete(w.mm0_b, allocator)
+	delete(w.mm2_b, allocator)
+	w^ = {}
+}
+
+// load_inkling2v validates the `inkling2v` config and builds its weight
+// views. Matrices stay as stored; vectors are decoded exactly to f32.
+@(private)
+load_inkling2v :: proc(p: ^Projector) -> Error {
+	file := p.file
+	v := &p.vision
+	a := p.allocator
+	w := &p.inkling2v
+	if v.patch_size <= 0 || v.image_size <= 0 || v.image_size % v.patch_size != 0 ||
+	   v.n_embd <= 0 || v.n_ff <= 0 || v.n_layer <= 0 || v.n_head <= 0 ||
+	   v.n_embd % v.n_head != 0 || (v.n_embd / v.n_head) % 4 != 0 ||
+	   v.spatial_merge_size <= 0 || v.patch_size > 4096 || v.spatial_merge_size > 64 {
+		return .Bad_Metadata
+	}
+	if _, found := gguf.get_value(file, "clip.vision.image_max_pixels"); !found {
+		align := v.patch_size*v.spatial_merge_size
+		v.max_pixels = INKLING2V_DEFAULT_MAX_TOKENS*align*align
+		v.min_pixels = min(v.min_pixels, v.max_pixels)
+	}
+	n := v.n_embd
+	w.class_embd = vector_f32(file, "v.class_embd", n, a) or_return
+	w.class_pos_embd = vector_f32(file, "v.class_position_embd.weight", n, a) or_return
+	w.patch_embd_w = matrix_view(file, "v.patch_embd.weight", n, 3*v.patch_size*v.patch_size) or_return
+	w.patch_b = optional_vector_f32(file, "v.patch_embd.bias", n, a) or_return
+	w.pos_grid = v.image_size / v.patch_size
+	w.pos_embd = matrix_view(file, "v.position_embd.weight", w.pos_grid*w.pos_grid, n) or_return
+	w.pre_ln_w = vector_f32(file, "v.pre_ln.weight", n, a) or_return
+	w.pre_ln_b = vector_f32(file, "v.pre_ln.bias", n, a) or_return
+
+	// Each block needs several tensors, so a block count beyond the tensor
+	// count is a corrupt header; reject it before sizing the allocation.
+	if v.n_layer > len(file.tensors) {
+		return .Bad_Metadata
+	}
+	blocks, alloc_err := make([]Inkling2V_Block, v.n_layer, a)
+	if alloc_err != nil {
+		return .Out_Of_Memory
+	}
+	w.blocks = blocks
+	for &b, i in w.blocks {
+		name :: proc(buf: []u8, layer: int, suffix: string) -> string {
+			return fmt.bprintf(buf, "v.blk.%d.%s", layer, suffix)
+		}
+		buf: [64]u8
+		b.ln1_w = vector_f32(file, name(buf[:], i, "ln1.weight"), n, a) or_return
+		b.ln1_b = vector_f32(file, name(buf[:], i, "ln1.bias"), n, a) or_return
+		b.ln2_w = vector_f32(file, name(buf[:], i, "ln2.weight"), n, a) or_return
+		b.ln2_b = vector_f32(file, name(buf[:], i, "ln2.bias"), n, a) or_return
+		b.ls1_w = optional_vector_f32(file, name(buf[:], i, "ls1.weight"), n, a) or_return
+		b.ls2_w = optional_vector_f32(file, name(buf[:], i, "ls2.weight"), n, a) or_return
+		b.attn_q = matrix_view(file, name(buf[:], i, "attn_q.weight"), n, n) or_return
+		b.attn_q_b = optional_vector_f32(file, name(buf[:], i, "attn_q.bias"), n, a) or_return
+		b.attn_k = matrix_view(file, name(buf[:], i, "attn_k.weight"), n, n) or_return
+		b.attn_k_b = optional_vector_f32(file, name(buf[:], i, "attn_k.bias"), n, a) or_return
+		b.attn_v = matrix_view(file, name(buf[:], i, "attn_v.weight"), n, n) or_return
+		b.attn_v_b = optional_vector_f32(file, name(buf[:], i, "attn_v.bias"), n, a) or_return
+		b.attn_out = matrix_view(file, name(buf[:], i, "attn_out.weight"), n, n) or_return
+		b.attn_out_b = optional_vector_f32(file, name(buf[:], i, "attn_out.bias"), n, a) or_return
+		b.ffn_up = matrix_view(file, name(buf[:], i, "ffn_up.weight"), v.n_ff, n) or_return
+		b.ffn_up_b = optional_vector_f32(file, name(buf[:], i, "ffn_up.bias"), v.n_ff, a) or_return
+		b.ffn_down = matrix_view(file, name(buf[:], i, "ffn_down.weight"), n, v.n_ff) or_return
+		b.ffn_down_b = optional_vector_f32(file, name(buf[:], i, "ffn_down.bias"), n, a) or_return
+	}
+
+	merged := n*v.spatial_merge_size*v.spatial_merge_size
+	mm1_info, mm1_found := gguf.find_tensor(file, "mm.1.weight")
+	mm2_info, mm2_found := gguf.find_tensor(file, "mm.2.weight")
+	if !mm1_found || !mm2_found {
+		return .Missing_Tensor
+	}
+	if mm1_info.n_dims != 2 || mm2_info.n_dims != 2 ||
+	   mm1_info.dims[1] == 0 || mm1_info.dims[1] > u64(max(i32)) ||
+	   mm2_info.dims[1] == 0 || mm2_info.dims[1] > u64(max(i32)) {
+		return .Bad_Tensor_Shape
+	}
+	hidden := int(mm1_info.dims[1])
+	proj := int(mm2_info.dims[1])
+	if v.projection_dim != 0 && proj != v.projection_dim {
+		return .Bad_Tensor_Shape
+	}
+	w.mm1_w = matrix_view(file, "mm.1.weight", hidden, merged) or_return
+	w.mm1_b = optional_vector_f32(file, "mm.1.bias", hidden, a) or_return
+	w.mm2_w = matrix_view(file, "mm.2.weight", proj, hidden) or_return
+	w.mm2_b = optional_vector_f32(file, "mm.2.bias", proj, a) or_return
+	if v.projection_dim == 0 {
+		v.projection_dim = proj
+	}
+	return .None
+}
+
+@(private)
+inkling2v_weights_destroy :: proc(w: ^Inkling2V_Weights, allocator: mem.Allocator) {
+	for &b in w.blocks {
+		delete(b.ln1_w, allocator)
+		delete(b.ln1_b, allocator)
+		delete(b.ln2_w, allocator)
+		delete(b.ln2_b, allocator)
+		delete(b.ls1_w, allocator)
+		delete(b.ls2_w, allocator)
+		delete(b.attn_q_b, allocator)
+		delete(b.attn_k_b, allocator)
+		delete(b.attn_v_b, allocator)
+		delete(b.attn_out_b, allocator)
+		delete(b.ffn_up_b, allocator)
+		delete(b.ffn_down_b, allocator)
+	}
+	delete(w.blocks, allocator)
+	delete(w.class_embd, allocator)
+	delete(w.class_pos_embd, allocator)
+	delete(w.patch_b, allocator)
+	delete(w.pre_ln_w, allocator)
+	delete(w.pre_ln_b, allocator)
+	delete(w.mm1_b, allocator)
 	delete(w.mm2_b, allocator)
 	w^ = {}
 }

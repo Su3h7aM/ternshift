@@ -1,6 +1,7 @@
 package mmproj
 
 import "core:encoding/base64"
+import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
@@ -769,5 +770,528 @@ test_encode_random_f16_matches_f32 :: proc(t: ^testing.T) {
 	testing.expect_value(t, ec, Error.None)
 	for v, i in a.embeddings {
 		testing.expect_value(t, c.embeddings[i], v)
+	}
+}
+
+// ---- inkling2v ----
+
+@(test)
+test_inkling2v_sizes :: proc(t: ^testing.T) {
+	MAX :: 1024*40*40
+	// Small images are only padded to multiples of 40.
+	rw, rh, pw, ph, resize, ok := inkling2v_sizes(50, 30, 40, MAX)
+	testing.expect(t, ok && !resize)
+	testing.expect_value(t, rw, 50)
+	testing.expect_value(t, rh, 30)
+	testing.expect_value(t, pw, 80)
+	testing.expect_value(t, ph, 40)
+	// Exactly max_pixels after padding: still no resize.
+	_, _, pw, ph, resize, ok = inkling2v_sizes(1280, 1271, 40, MAX)
+	testing.expect(t, ok && !resize)
+	testing.expect_value(t, pw*ph, MAX)
+	// One column more pads to 1320x1280 > max: resized to the rounded size.
+	rw, rh, pw, ph, resize, ok = inkling2v_sizes(1281, 1280, 40, MAX)
+	testing.expect(t, ok && resize)
+	testing.expect_value(t, rw, 1280)
+	testing.expect_value(t, rh, 1280)
+	testing.expect_value(t, pw, 1280)
+	// Large images shrink by beta = sqrt(h*w/max) with floor rounding.
+	rw, rh, pw, ph, resize, ok = inkling2v_sizes(4000, 3000, 40, MAX)
+	testing.expect(t, ok && resize)
+	testing.expect_value(t, rw, 1440)
+	testing.expect_value(t, rh, 1080)
+	// A thin image keeps a 40-pixel short edge and has its long edge cut.
+	rw, rh, _, _, resize, ok = inkling2v_sizes(10, 100000, 40, MAX)
+	testing.expect(t, ok && resize)
+	testing.expect_value(t, rw, 40)
+	testing.expect_value(t, rh, 40960)
+	_, _, _, _, _, ok = inkling2v_sizes(0, 10, 40, MAX)
+	testing.expect(t, !ok)
+}
+
+@(test)
+test_inkling2v_patchify_pad :: proc(t: ^testing.T) {
+	pad := inkling2v_pad_value(0.5, 0.5)
+	testing.expect(t, abs(pad - (-128.5/127.5)) < 1e-6)
+	// A 3x2 image padded to 4x4 with 2x2 patches.
+	img, _ := image_make(3, 2)
+	defer image_destroy(&img)
+	for &v, i in img.pixels {
+		v = u8(i*13)
+	}
+	patches: [4*12]f32
+	inkling2v_patchify(patches[:], img, 4, 4, 2, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD)
+	norm :: proc(v: u8) -> f32 {
+		return (f32(v) - 127.5)/127.5
+	}
+	for c in 0..<3 {
+		for ky in 0..<2 {
+			for kx in 0..<2 {
+				col := (c*2 + ky)*2 + kx
+				// Patch 0 covers pixels (0..1, 0..1), all inside the image.
+				testing.expect_value(t, patches[col], norm(img.pixels[(ky*3 + kx)*3 + c]))
+				// Patch 1 covers x 2..3: column 2 is the image, column 3 padding.
+				want1 := kx == 0 ? norm(img.pixels[(ky*3 + 2)*3 + c]) : pad
+				testing.expect_value(t, patches[12 + col], want1)
+				// Patches 2 and 3 are the padded bottom rows.
+				testing.expect_value(t, patches[24 + col], pad)
+				testing.expect_value(t, patches[36 + col], pad)
+			}
+		}
+	}
+}
+
+@(test)
+test_inkling2v_pos_embd_half_pixel :: proc(t: ^testing.T) {
+	// 2x2 table with value gy*2 + gx, resampled to 4x4.
+	table := []f32{0, 1, 2, 3}
+	dst: [16]f32
+	inkling2v_interpolate_pos_embd(dst[:], table, 2, 1, 4, 4)
+	// Source coords (i + 0.5)/2 - 0.5 = -0.25, 0.25, 0.75, 1.25, clamped.
+	along := [4]f32{0, 0.25, 0.75, 1}
+	for y in 0..<4 {
+		for x in 0..<4 {
+			want := 2*along[y] + along[x]
+			testing.expectf(t, abs(dst[y*4 + x] - want) < 1e-6, "(%d,%d): %v != %v", y, x, dst[y*4 + x], want)
+		}
+	}
+	// Same size is the identity, and the result is added to dst.
+	same := [4]f32{10, 10, 10, 10}
+	inkling2v_interpolate_pos_embd(same[:], table, 2, 1, 2, 2)
+	for v, i in same {
+		testing.expect_value(t, v, 10 + table[i])
+	}
+	// Non-square target: 1 row of 3.
+	row: [3]f32
+	inkling2v_interpolate_pos_embd(row[:], table, 2, 1, 1, 3)
+	// y = (0.5)*2/1 - 0.5 = 0.5; x = (i + 0.5)*2/3 - 0.5.
+	for x in 0..<3 {
+		sx := clamp((f32(x) + 0.5)*2/3 - 0.5, 0, 1)
+		want := 2*0.5 + sx
+		testing.expectf(t, abs(row[x] - want) < 1e-6, "x %d: %v != %v", x, row[x], want)
+	}
+}
+
+@(test)
+test_inkling2v_rope_axial :: proc(t: ^testing.T) {
+	HD :: 8
+	gh, gw := 2, 3
+	n := gh*gw + 1
+	cos_t := make([]f32, n*HD/2)
+	sin_t := make([]f32, n*HD/2)
+	defer delete(cos_t)
+	defer delete(sin_t)
+	inkling2v_rope_angles(cos_t, sin_t, gh, gw, HD, 10000)
+	// CLS (row 0) is position (0, 0): identity.
+	for d in 0..<HD/2 {
+		testing.expect_value(t, cos_t[d], 1)
+		testing.expect_value(t, sin_t[d], 0)
+	}
+	// Patch (y=1, x=2) is token 1 + 1*3 + 2 = 6 at (pos_w, pos_h) = (3, 2).
+	// Pairs 0..1 use pos_w, pairs 2..3 pos_h, with freq 10000^(-2k/4).
+	freqs := [2]f64{1, 0.01}
+	for d in 0..<HD/2 {
+		pos := d < 2 ? 3.0 : 2.0
+		angle := pos*freqs[d%2]
+		testing.expect(t, abs(f64(cos_t[6*HD/2 + d]) - math.cos(angle)) < 1e-6)
+		testing.expect(t, abs(f64(sin_t[6*HD/2 + d]) - math.sin(angle)) < 1e-6)
+	}
+	// Adjacent pairs: e0 rotates within dims (0, 1) and pair norms hold.
+	v := [HD]f32{1, 0, 0, 0, 0, 0, 0, 0}
+	rope_adjacent_apply(v[:], cos_t[6*HD/2:][:HD/2], sin_t[6*HD/2:][:HD/2])
+	testing.expect(t, abs(v[0] - f32(math.cos(3.0))) < 1e-6)
+	testing.expect(t, abs(v[1] - f32(math.sin(3.0))) < 1e-6)
+	for d in 2..<HD {
+		testing.expect_value(t, v[d], 0)
+	}
+	state := u32(7)
+	u: [HD]f32
+	for &x in u {
+		x = pseudo(&state)
+	}
+	r := u
+	rope_adjacent_apply(r[:], cos_t[5*HD/2:][:HD/2], sin_t[5*HD/2:][:HD/2])
+	for d in 0..<HD/2 {
+		before := u[2*d]*u[2*d] + u[2*d + 1]*u[2*d + 1]
+		after := r[2*d]*r[2*d] + r[2*d + 1]*r[2*d + 1]
+		testing.expect(t, abs(before - after) < 1e-6)
+	}
+	cls := u
+	rope_adjacent_apply(cls[:], cos_t[:HD/2], sin_t[:HD/2])
+	testing.expect_value(t, cls, u)
+}
+
+// Tiny inkling2v encoder: patch 2, merge 2, image 4 (2x2 position grid),
+// width 8, 2 heads of 4, two blocks, ffn 16, projector 32 -> 12 -> 6.
+@(private = "file")
+INK_N :: 8
+@(private = "file")
+INK_HEADS :: 2
+@(private = "file")
+INK_FF :: 16
+@(private = "file")
+INK_HIDDEN :: 12
+@(private = "file")
+INK_PROJ :: 6
+@(private = "file")
+INK_LAYERS :: 2
+
+@(private = "file")
+Ink_Block :: struct {
+	ln1_w, ln1_b, ln2_w, ln2_b, ls1, ls2: []f32,
+	q, q_b, k, k_b, v, v_b, o, o_b:       []f32,
+	up, up_b, down, down_b:               []f32,
+}
+
+@(private = "file")
+Ink_Weights :: struct {
+	cls, cls_pos, patch, pos, pre_w, pre_b: []f32,
+	blocks:                                 [INK_LAYERS]Ink_Block,
+	mm1, mm2:                               []f32,
+}
+
+@(private = "file")
+ink_weights :: proc() -> (w: Ink_Weights) {
+	state := u32(4242)
+	fill :: proc(count: int, state: ^u32, offset: f32 = 0) -> []f32 {
+		out := make([]f32, count, context.temp_allocator)
+		for &v in out {
+			v = pseudo(state) + offset
+		}
+		return out
+	}
+	n := INK_N
+	w.cls = fill(n, &state)
+	w.cls_pos = fill(n, &state)
+	w.patch = fill(n*12, &state)
+	w.pos = fill(4*n, &state)
+	w.pre_w = fill(n, &state, 1)
+	w.pre_b = fill(n, &state)
+	for &b in w.blocks {
+		b.ln1_w = fill(n, &state, 1)
+		b.ln1_b = fill(n, &state)
+		b.ln2_w = fill(n, &state, 1)
+		b.ln2_b = fill(n, &state)
+		b.ls1 = fill(n, &state)
+		b.ls2 = fill(n, &state)
+		b.q = fill(n*n, &state)
+		b.q_b = fill(n, &state)
+		b.k = fill(n*n, &state)
+		b.k_b = fill(n, &state)
+		b.v = fill(n*n, &state)
+		b.v_b = fill(n, &state)
+		b.o = fill(n*n, &state)
+		b.o_b = fill(n, &state)
+		b.up = fill(INK_FF*n, &state)
+		b.up_b = fill(INK_FF, &state)
+		b.down = fill(n*INK_FF, &state)
+		b.down_b = fill(n, &state)
+	}
+	w.mm1 = fill(INK_HIDDEN*4*n, &state)
+	w.mm2 = fill(INK_PROJ*INK_HIDDEN, &state)
+	return w
+}
+
+@(private = "file")
+ink_projector_bytes :: proc(w: Ink_Weights, kind: gguf.GGML_Type) -> [dynamic]u8 {
+	n := u64(INK_N)
+	tensors: [dynamic]Test_Tensor
+	tensors.allocator = context.temp_allocator
+	append(&tensors,
+		Test_Tensor{"v.class_embd", {n}, .F32, w.cls},
+		Test_Tensor{"v.class_position_embd.weight", {n}, .F32, w.cls_pos},
+		Test_Tensor{"v.patch_embd.weight", {2, 2, 3, n}, kind, w.patch},
+		Test_Tensor{"v.position_embd.weight", {n, 4}, .F32, w.pos},
+		Test_Tensor{"v.pre_ln.weight", {n}, .F32, w.pre_w},
+		Test_Tensor{"v.pre_ln.bias", {n}, .F32, w.pre_b},
+	)
+	for b, i in w.blocks {
+		name :: proc(i: int, s: string) -> string {
+			return fmt.tprintf("v.blk.%d.%s", i, s)
+		}
+		append(&tensors,
+			Test_Tensor{name(i, "ln1.weight"), {n}, .F32, b.ln1_w},
+			Test_Tensor{name(i, "ln1.bias"), {n}, .F32, b.ln1_b},
+			Test_Tensor{name(i, "ln2.weight"), {n}, .F32, b.ln2_w},
+			Test_Tensor{name(i, "ln2.bias"), {n}, .F32, b.ln2_b},
+			Test_Tensor{name(i, "ls1.weight"), {n}, .F32, b.ls1},
+			Test_Tensor{name(i, "ls2.weight"), {n}, .F32, b.ls2},
+			Test_Tensor{name(i, "attn_q.weight"), {n, n}, kind, b.q},
+			Test_Tensor{name(i, "attn_q.bias"), {n}, .F32, b.q_b},
+			Test_Tensor{name(i, "attn_k.weight"), {n, n}, kind, b.k},
+			Test_Tensor{name(i, "attn_k.bias"), {n}, .F32, b.k_b},
+			Test_Tensor{name(i, "attn_v.weight"), {n, n}, kind, b.v},
+			Test_Tensor{name(i, "attn_v.bias"), {n}, .F32, b.v_b},
+			Test_Tensor{name(i, "attn_out.weight"), {n, n}, kind, b.o},
+			Test_Tensor{name(i, "attn_out.bias"), {n}, .F32, b.o_b},
+			Test_Tensor{name(i, "ffn_up.weight"), {n, INK_FF}, kind, b.up},
+			Test_Tensor{name(i, "ffn_up.bias"), {INK_FF}, .F32, b.up_b},
+			Test_Tensor{name(i, "ffn_down.weight"), {INK_FF, n}, kind, b.down},
+			Test_Tensor{name(i, "ffn_down.bias"), {n}, .F32, b.down_b},
+		)
+	}
+	append(&tensors,
+		Test_Tensor{"mm.1.weight", {4*n, INK_HIDDEN}, kind, w.mm1},
+		Test_Tensor{"mm.2.weight", {INK_HIDDEN, INK_PROJ}, kind, w.mm2},
+	)
+	kvs := []Test_KV{
+		{"general.architecture", "clip"},
+		{"clip.projector_type", "inkling2v"},
+		{"clip.has_vision_encoder", true},
+		{"clip.vision.image_size", u32(4)},
+		{"clip.vision.patch_size", u32(2)},
+		{"clip.vision.embedding_length", u32(INK_N)},
+		{"clip.vision.feed_forward_length", u32(INK_FF)},
+		{"clip.vision.block_count", u32(INK_LAYERS)},
+		{"clip.vision.attention.head_count", u32(INK_HEADS)},
+		{"clip.vision.attention.layernorm_epsilon", f32(1e-5)},
+		{"clip.vision.spatial_merge_size", u32(2)},
+	}
+	return build_gguf(kvs, tensors[:])
+}
+
+@(private = "file")
+open_ink :: proc(t: ^testing.T, name: string, w: Ink_Weights, kind: gguf.GGML_Type) -> (Projector, bool) {
+	bytes := ink_projector_bytes(w, kind)
+	defer delete(bytes)
+	path, ok := write_temp(t, name, bytes[:])
+	if !ok {
+		return {}, false
+	}
+	defer {
+		_ = os.remove(path)
+		delete(path)
+	}
+	p, err := open(path)
+	if !testing.expectf(t, err == .None, "open %s: %v", name, err) {
+		return {}, false
+	}
+	return p, true
+}
+
+// ink_reference is a direct, unoptimized inkling2v forward in f64 for a
+// `gh x gw` patch grid of normalized patch rows.
+@(private = "file")
+ink_reference :: proc(w: Ink_Weights, patches: []f32, gh, gw: int) -> []f64 {
+	n := INK_N
+	hd := n/INK_HEADS
+	n_pos := gh*gw + 1
+	ta := context.temp_allocator
+	matvec :: proc(dst: []f64, m: []f32, bias: []f32, x: []f64, rows, cols: int) {
+		for r in 0..<rows {
+			acc := bias != nil ? f64(bias[r]) : 0
+			for c in 0..<cols {
+				acc += f64(m[r*cols + c])*x[c]
+			}
+			dst[r] = acc
+		}
+	}
+	ln :: proc(dst, src: []f64, wt, b: []f32) {
+		mean, var_ := 0.0, 0.0
+		for v in src {
+			mean += v
+		}
+		mean /= f64(len(src))
+		for v in src {
+			var_ += (v - mean)*(v - mean)
+		}
+		var_ /= f64(len(src))
+		for i in 0..<len(src) {
+			dst[i] = (src[i] - mean)/math.sqrt(var_ + 1e-5)*f64(wt[i]) + f64(b[i])
+		}
+	}
+	gelu :: proc(x: f64) -> f64 {
+		return 0.5*x*(1 + math.erf(x/math.SQRT_TWO))
+	}
+	x := make([]f64, n_pos*n, ta)
+	for d in 0..<n {
+		x[d] = f64(w.cls[d]) + f64(w.cls_pos[d])
+	}
+	pin := make([]f64, 12, ta)
+	for py in 0..<gh {
+		for px in 0..<gw {
+			t := 1 + py*gw + px
+			for i in 0..<12 {
+				pin[i] = f64(patches[(py*gw + px)*12 + i])
+			}
+			matvec(x[t*n:][:n], w.patch, nil, pin, n, 12)
+			// Half-pixel bilinear from the 2x2 grid.
+			src :: proc(i, target: int) -> (int, int, f64) {
+				s := (f64(i) + 0.5)*2/f64(target) - 0.5
+				lo := int(math.floor(s))
+				hi := lo + 1
+				lo = clamp(lo, 0, 1)
+				hi = clamp(hi, 0, 1)
+				return lo, hi, clamp(s - f64(lo), 0, 1)
+			}
+			y0, y1, fy := src(py, gh)
+			x0, x1, fx := src(px, gw)
+			for d in 0..<n {
+				at :: proc(pos: []f32, gy, gx, d: int) -> f64 {
+					return f64(pos[(gy*2 + gx)*INK_N + d])
+				}
+				x[t*n + d] += at(w.pos, y0, x0, d)*(1 - fx)*(1 - fy) + at(w.pos, y0, x1, d)*fx*(1 - fy) +
+					at(w.pos, y1, x0, d)*(1 - fx)*fy + at(w.pos, y1, x1, d)*fx*fy
+			}
+		}
+	}
+	for tk in 0..<n_pos {
+		ln(x[tk*n:][:n], x[tk*n:][:n], w.pre_w, w.pre_b)
+	}
+	rope :: proc(v: []f64, pw, ph: int) {
+		hd := len(v)
+		for d in 0..<hd/2 {
+			k := d < hd/4 ? d : d - hd/4
+			pos := d < hd/4 ? pw : ph
+			angle := f64(pos)*math.pow(10000.0, -f64(2*k)/f64(hd/2))
+			a, b := v[2*d], v[2*d + 1]
+			v[2*d] = a*math.cos(angle) - b*math.sin(angle)
+			v[2*d + 1] = a*math.sin(angle) + b*math.cos(angle)
+		}
+	}
+	h := make([]f64, n, ta)
+	q := make([]f64, n_pos*n, ta)
+	k := make([]f64, n_pos*n, ta)
+	v := make([]f64, n_pos*n, ta)
+	att := make([]f64, n, ta)
+	tmp := make([]f64, n, ta)
+	ffn := make([]f64, INK_FF, ta)
+	for b in w.blocks {
+		for tk in 0..<n_pos {
+			ln(h, x[tk*n:][:n], b.ln1_w, b.ln1_b)
+			matvec(q[tk*n:][:n], b.q, b.q_b, h, n, n)
+			matvec(k[tk*n:][:n], b.k, b.k_b, h, n, n)
+			matvec(v[tk*n:][:n], b.v, b.v_b, h, n, n)
+			pw, ph := 0, 0
+			if tk > 0 {
+				pw, ph = (tk - 1)%gw + 1, (tk - 1)/gw + 1
+			}
+			for head in 0..<INK_HEADS {
+				rope(q[tk*n + head*hd:][:hd], pw, ph)
+				rope(k[tk*n + head*hd:][:hd], pw, ph)
+			}
+		}
+		attn_out := make([]f64, n_pos*n, ta)
+		for tk in 0..<n_pos {
+			for head in 0..<INK_HEADS {
+				scores := make([]f64, n_pos, ta)
+				peak := -math.F64_MAX
+				for j in 0..<n_pos {
+					dot := 0.0
+					for d in 0..<hd {
+						dot += q[tk*n + head*hd + d]*k[j*n + head*hd + d]
+					}
+					scores[j] = dot/math.sqrt(f64(hd))
+					peak = max(peak, scores[j])
+				}
+				total := 0.0
+				for &s in scores {
+					s = math.exp(s - peak)
+					total += s
+				}
+				for d in 0..<hd {
+					acc := 0.0
+					for j in 0..<n_pos {
+						acc += scores[j]/total*v[j*n + head*hd + d]
+					}
+					att[head*hd + d] = acc
+				}
+			}
+			copy(attn_out[tk*n:][:n], att)
+		}
+		for tk in 0..<n_pos {
+			matvec(tmp, b.o, b.o_b, attn_out[tk*n:][:n], n, n)
+			for d in 0..<n {
+				x[tk*n + d] += tmp[d]*f64(b.ls1[d])
+			}
+			ln(h, x[tk*n:][:n], b.ln2_w, b.ln2_b)
+			matvec(ffn, b.up, b.up_b, h, INK_FF, n)
+			for &f in ffn {
+				f = gelu(f)
+			}
+			matvec(tmp, b.down, b.down_b, ffn, n, INK_FF)
+			for d in 0..<n {
+				x[tk*n + d] += tmp[d]*f64(b.ls2[d])
+			}
+		}
+	}
+	mgh, mgw := gh/2, gw/2
+	out := make([]f64, mgh*mgw*INK_PROJ, ta)
+	merged := make([]f64, 4*n, ta)
+	mid := make([]f64, INK_HIDDEN, ta)
+	for i in 0..<mgh {
+		for j in 0..<mgw {
+			order := [4][2]int{{2*i, 2*j}, {2*i, 2*j + 1}, {2*i + 1, 2*j}, {2*i + 1, 2*j + 1}}
+			for yx, s in order {
+				tk := 1 + yx[0]*gw + yx[1]
+				copy(merged[s*n:][:n], x[tk*n:][:n])
+			}
+			matvec(mid, w.mm1, nil, merged, INK_HIDDEN, 4*n)
+			for &m in mid {
+				m = gelu(m)
+			}
+			matvec(out[(i*mgw + j)*INK_PROJ:][:INK_PROJ], w.mm2, nil, mid, INK_PROJ, INK_HIDDEN)
+		}
+	}
+	return out
+}
+
+@(test)
+test_inkling2v_encode_matches_reference :: proc(t: ^testing.T) {
+	w := ink_weights()
+	defer free_all(context.temp_allocator)
+	p, ok := open_ink(t, "ternshift_mmproj_inkling2v.gguf", w, .F32)
+	if !ok {
+		return
+	}
+	defer close(&p)
+	testing.expect_value(t, p.vision.projector_type, Projector_Type.Inkling2V)
+	// No image_max_pixels in the file: 1024 merged tokens of 4x4 pixels.
+	testing.expect_value(t, p.vision.max_pixels, 1024*4*4)
+	testing.expect_value(t, p.vision.projection_dim, INK_PROJ)
+	testing.expect_value(t, p.inkling2v.pos_grid, 2)
+	testing.expect(t, p.inkling2v.mm1_b == nil && p.inkling2v.mm2_b == nil)
+
+	// 5x3 pads to 8x4: a 2x4 patch grid, 1x2 merged tokens.
+	img, _ := image_make(5, 3)
+	defer image_destroy(&img)
+	for &v, i in img.pixels {
+		v = u8((i*53 + 7) % 256)
+	}
+	enc, err := encode_image(&p, img)
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	defer encoded_image_destroy(&enc)
+	testing.expect_value(t, enc.n_tokens, 2)
+	testing.expect_value(t, enc.n_embd, INK_PROJ)
+	testing.expect_value(t, enc.grid_h, 1)
+	testing.expect_value(t, enc.grid_w, 2)
+	testing.expect_value(t, enc.n_pos, 2)
+
+	patches := make([]f32, 8*12, context.temp_allocator)
+	inkling2v_patchify(patches, img, 8, 4, 2, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD)
+	want := ink_reference(w, patches, 2, 4)
+	max_abs: f64
+	for v, i in enc.embeddings {
+		max_abs = max(max_abs, abs(want[i]))
+		testing.expectf(t, abs(f64(v) - want[i]) < 1e-4, "[%d] %v != %v", i, v, want[i])
+	}
+	testing.expect(t, max_abs > 1e-2)
+
+	// F16 matrices load as stored and give the same result.
+	p16, ok16 := open_ink(t, "ternshift_mmproj_inkling2v_f16.gguf", w, .F16)
+	if !ok16 {
+		return
+	}
+	defer close(&p16)
+	testing.expect_value(t, p16.inkling2v.blocks[0].attn_q.dtype, tensor.DType.F16)
+	enc16, err16 := encode_image(&p16, img)
+	if !testing.expect_value(t, err16, Error.None) {
+		return
+	}
+	defer encoded_image_destroy(&enc16)
+	for v, i in enc16.embeddings {
+		testing.expectf(t, abs(f64(v) - want[i]) < 1e-2, "f16 [%d] %v != %v", i, v, want[i])
 	}
 }
