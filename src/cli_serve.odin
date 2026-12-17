@@ -389,7 +389,7 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 	prompt_ids: []i32
 	encode_err: tokenizer.Tokenize_Error
 	if job.kind == .Chat {
-		if !session.has_projector || session.arch != .Qwen4 {
+		if !session.has_projector {
 			for message in request.messages {
 				for part in message.parts {
 					if part.kind == .Image_Data_URI {

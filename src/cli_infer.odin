@@ -9,6 +9,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
+import templates "./chat"
 import gguf "./gguf"
 import model "./model"
 import tokenizer "./tokenizer"
@@ -349,7 +350,12 @@ command_run :: proc(args: []string) {
 	defer destroy_session(session)
 
 	template, template_ok := chat_template_of(session)
-	if len(options.images) > 0 && !strings.contains(prompt, "<|image_pad|>") {
+	if len(options.images) > 0 && session.arch == .Inkling2 {
+		if !chat && !strings.contains(prompt, templates.INKLING2_IMAGE_PAD) {
+			markers := strings.repeat(templates.INKLING2_CONTENT_IMAGE + templates.INKLING2_IMAGE_PAD, len(options.images), context.temp_allocator)
+			prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
+		}
+	} else if len(options.images) > 0 && !strings.contains(prompt, "<|image_pad|>") {
 		markers := strings.repeat("<|vision_start|><|image_pad|><|vision_end|>", len(options.images), context.temp_allocator)
 		prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
 	}
@@ -359,7 +365,7 @@ command_run :: proc(args: []string) {
 			fail("--chat does not know the chat template of this model")
 		}
 		delete(prompt_text)
-		prompt_text = chat_format_template_prompt(template, prompt, system)
+		prompt_text = chat_format_template_prompt(template, prompt, system, images = options.images[:])
 	}
 	defer delete(prompt_text)
 

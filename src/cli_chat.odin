@@ -75,7 +75,7 @@ chat_end_token :: proc(template: chat.Template) -> string {
 // chat_format_prompt; Inkling-2 gets its native template with the default
 // thinking effort and no generation prompt, because the model opens its own
 // turn. The caller owns the returned string.
-chat_format_template_prompt :: proc(template: chat.Template, user: string, system := "", allocator := context.allocator) -> string {
+chat_format_template_prompt :: proc(template: chat.Template, user: string, system := "", allocator := context.allocator, images: []string = nil) -> string {
 	switch template {
 	case .Qwen4, .Lfm3:
 		return chat_format_prompt(user, system, allocator)
@@ -85,7 +85,16 @@ chat_format_template_prompt :: proc(template: chat.Template, user: string, syste
 	if system != "" {
 		append(&messages, chat.Message{role = "system", content_kind = .Text, text = system})
 	}
-	append(&messages, chat.Message{role = "user", content_kind = .Text, text = user})
+	message := chat.Message{role = "user", content_kind = .Text, text = user}
+	if len(images) > 0 && !strings.contains(user, chat.INKLING2_IMAGE_PAD) {
+		message.content_kind = .Parts
+		message.parts = make([]chat.Content_Part, len(images)+1, context.temp_allocator)
+		for image, index in images {
+			message.parts[index] = {kind = .Image_Data_URI, image_url = image}
+		}
+		message.parts[len(images)] = {kind = .Text, text = user}
+	}
+	append(&messages, message)
 	prompt, _ := chat.render(template, messages[:], nil, {}, context.temp_allocator)
 	return strings.clone(prompt.text, allocator)
 }

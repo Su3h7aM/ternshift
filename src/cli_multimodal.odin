@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:slice"
 import "core:time"
+import chat "./chat"
 import mmproj "./mmproj"
 import model "./model"
 
@@ -55,9 +56,21 @@ image_prompt_destroy :: proc(prompt: ^Image_Prompt) {
 prepare_image_prompt :: proc(
 	prompt: ^Image_Prompt, session: ^Session, tokens: []i32, images: []string, source: Image_Source,
 ) -> string {
-	pad := i32(session.qwen4.cfg.ple.image_token_id)
+	pad: i32
+	switch session.arch {
+	case .Inkling2:
+		id, found := session.tokenizer.special_ids[chat.INKLING2_IMAGE_PAD]
+		if !found {
+			return "Inkling-2 images require the " + chat.INKLING2_IMAGE_PAD + " special token"
+		}
+		pad = id
+	case .Qwen4:
+		pad = i32(session.qwen4.cfg.ple.image_token_id)
+	case .Lfm3:
+		return "LFM3 does not support images"
+	}
 	if slice.count(tokens, pad) != len(images) {
-		return "the number of <|image_pad|> tokens must match the number of images"
+		return "the number of image placeholders must match the number of images"
 	}
 	prompt.encoded = make([]mmproj.Encoded_Image, len(images))
 	total := len(tokens)
@@ -75,7 +88,7 @@ prepare_image_prompt :: proc(
 			return fmt.tprintf("the image prompt needs at least %d positions but the context holds %d", total, session.ctx)
 		}
 	}
-	input, failure := expand_image_prompt(tokens, pad, prompt.encoded, 0)
+	input, failure := expand_image_prompt(tokens, pad, prompt.encoded, 0, session.arch)
 	prompt.input = input
 	return failure
 }
@@ -88,26 +101,29 @@ multimodal_input_destroy :: proc(input: ^model.Multimodal_Input) {
 }
 
 expand_image_prompt :: proc(
-	tokens: []i32, pad: i32, images: []mmproj.Encoded_Image, p0: int,
+	tokens: []i32, pad: i32, images: []mmproj.Encoded_Image, p0: int, arch: Model_Arch = .Qwen4,
 ) -> (model.Multimodal_Input, string) {
 	if slice.count(tokens, pad) != len(images) {
-		return {}, "the number of <|image_pad|> tokens must match the number of images"
+		return {}, "the number of image placeholders must match the number of images"
 	}
 	total := len(tokens) - len(images)
 	for image in images {
-		if image.grid_h <= 0 || image.grid_w <= 0 || image.n_tokens <= 0 ||
-		   image.n_tokens / image.grid_w != image.grid_h || image.n_tokens % image.grid_w != 0 ||
-		   image.n_tokens > max(int) - total {
+		if image.n_tokens <= 0 || image.n_tokens > max(int) - total ||
+		   (arch == .Qwen4 && (image.grid_h <= 0 || image.grid_w <= 0 ||
+		    image.n_tokens / image.grid_w != image.grid_h || image.n_tokens % image.grid_w != 0)) {
 			return {}, "invalid image token grid"
 		}
 		total += image.n_tokens
 	}
 	input := model.Multimodal_Input {
 		tokens = make([]u32, total),
-		positions = make([][4]int, total),
 		embed_spans = make([]model.Embedding_Span, len(images)),
 	}
-	grids := make([]model.Image_Grid, len(images))
+	grids: []model.Image_Grid
+	if arch == .Qwen4 {
+		input.positions = make([][4]int, total)
+		grids = make([]model.Image_Grid, len(images))
+	}
 	defer delete(grids)
 	cursor, index := 0, 0
 	for token in tokens {
@@ -118,10 +134,15 @@ expand_image_prompt :: proc(
 		}
 		image := images[index]
 		input.embed_spans[index] = {cursor, image.n_tokens, image.embeddings}
-		grids[index] = {cursor, image.grid_h, image.grid_w}
+		if arch == .Qwen4 {
+			grids[index] = {cursor, image.grid_h, image.grid_w}
+		}
 		slice.fill(input.tokens[cursor:][:image.n_tokens], u32(pad))
 		cursor += image.n_tokens
 		index += 1
+	}
+	if arch != .Qwen4 {
+		return input, ""
 	}
 	next, ok := model.build_mrope_positions(input.positions, input.tokens, grids, p0)
 	if !ok {

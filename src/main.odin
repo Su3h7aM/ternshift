@@ -91,7 +91,7 @@ usage:
   ternshift tokenize <model.gguf> <text> [--ngram <file.gguf>]
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
-      Repeat --image in prompt order. Images require a Qwen4 model and --mmproj.
+      Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]] [--chat [--system <text>]]
@@ -100,7 +100,7 @@ usage:
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 8192]
       [--alias <name>] [--api-key <key>] [--ngram <file.gguf>] [--mmproj <path>]
-      --mmproj enables Qwen4 chat images from inline data:image/ URLs.
+      --mmproj enables Qwen4 or Inkling-2 chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
       [--slab-limit N]

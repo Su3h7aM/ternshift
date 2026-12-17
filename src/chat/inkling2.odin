@@ -13,6 +13,8 @@ INKLING2_MESSAGE_MODEL :: "<|message_model|>"
 INKLING2_MESSAGE_SYSTEM :: "<|message_system|>"
 INKLING2_MESSAGE_TOOL :: "<|message_tool|>"
 INKLING2_CONTENT_TEXT :: "<|content_text|>"
+INKLING2_CONTENT_IMAGE :: "<|content_image|>"
+INKLING2_IMAGE_PAD :: "<|unused_200054|>"
 INKLING2_CONTENT_THINKING :: "<|content_thinking|>"
 INKLING2_CONTENT_XML :: "<|content_xml|>"
 INKLING2_CONTENT_TOOL_JSON :: "<|content_invoke_tool_json|>"
@@ -182,7 +184,13 @@ render_inkling2 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value
 				case .Text:
 					inkling2_part(renderer, role_token, name, INKLING2_CONTENT_TEXT, part.text)
 				case .Image_Data_URI:
-					return false, "image input is not supported for Inkling-2 templates"
+					if role != "user" && role != "tool" {
+						return false, "Inkling-2 accepts image_url only in user and tool messages"
+					}
+					literal(renderer, role_token)
+					data(renderer, name)
+					literal(renderer, INKLING2_CONTENT_IMAGE + INKLING2_IMAGE_PAD + INKLING2_END_MESSAGE)
+					append(&renderer.images, part.image_url)
 				}
 			}
 		case .None:

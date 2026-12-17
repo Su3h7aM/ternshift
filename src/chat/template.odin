@@ -94,7 +94,7 @@ render :: proc(
 		for message in messages {
 			for part in message.parts {
 				if part.kind == .Image_Data_URI {
-					return {}, "image_url requires the Qwen4 template"
+					return {}, "image_url requires the Qwen4 or Inkling-2 template"
 				}
 			}
 		}

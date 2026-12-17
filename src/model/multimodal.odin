@@ -20,6 +20,33 @@ Image_Grid :: struct {
 	start, grid_h, grid_w: int,
 }
 
+@(private)
+valid_embedding_spans :: proc(input: Multimodal_Input, width: int) -> bool {
+	end := 0
+	for span in input.embed_spans {
+		if width <= 0 || span.start < end || span.count <= 0 || span.start > len(input.tokens)-span.count ||
+		   len(span.rows)%width != 0 || len(span.rows)/width != span.count {
+			return false
+		}
+		end = span.start+span.count
+	}
+	return true
+}
+
+@(private)
+inkling2_multimodal_tokens :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, input: Multimodal_Input) -> ([]i32, bool) {
+	if weights == nil || state == nil || input.positions != nil || input.next_rope_pos != 0 ||
+	   state.position < 0 || len(input.tokens) > len(state.tokens)-state.position || !valid_embedding_spans(input, weights.cfg.width) {
+		return nil, false
+	}
+	for token in input.tokens {
+		if int(token) >= weights.cfg.n_vocab_unpadded {
+			return nil, false
+		}
+	}
+	return slice.reinterpret([]i32, input.tokens), true
+}
+
 resolve_embed_row :: proc(spans: []Embedding_Span, token_idx, n_embd: int) -> ([]f32, bool) {
 	for span in spans {
 		if token_idx < span.start {
@@ -148,13 +175,8 @@ qwen4_begin_multimodal :: proc(weights: ^Qwen4_Weights, state: ^Qwen4_State, inp
 			return nil, false
 		}
 	}
-	end := 0
-	for span in input.embed_spans {
-		if span.start < end || span.count <= 0 || span.start > len(input.tokens)-span.count ||
-		   len(span.rows)%state.width != 0 || len(span.rows)/state.width != span.count {
-			return nil, false
-		}
-		end = span.start+span.count
+	if !valid_embedding_spans(input, state.width) {
+		return nil, false
 	}
 	if len(input.positions) > 0 {
 		if input.next_rope_pos < 0 || input.next_rope_pos > int(max(i32)) {

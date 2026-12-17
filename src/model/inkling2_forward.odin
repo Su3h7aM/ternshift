@@ -150,12 +150,24 @@ inkling2_softcap :: proc(value, cap: f32) -> f32 {
 }
 
 @(private)
-inkling2_step :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, token: i32, logits: []f32) {
+inkling2_step :: #force_inline proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, token: i32, logits: []f32, image: []f32 = nil) {
 	cfg := &weights.cfg
 	width := cfg.width
 	state.tokens[state.position] = token
-	cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(token), width, state.cur)
-	cpu.rms_norm(state.cur, state.cur, inkling2_row(state, weights.embedding_norm), cfg.epsilon)
+	if image != nil {
+		copy(state.cur, image)
+		state.image_end_pos = state.position+1
+	} else {
+		cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(token), width, state.cur)
+		cpu.rms_norm(state.cur, state.cur, inkling2_row(state, weights.embedding_norm), cfg.epsilon)
+	}
+	inkling2_step_embedded(weights, state, logits)
+}
+
+@(private)
+inkling2_step_embedded :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, logits: []f32) {
+	cfg := &weights.cfg
+	width := cfg.width
 	for index in 0..<cfg.core_start {
 		inkling2_visit(weights, state, index, index, index, nil)
 	}
@@ -204,6 +216,20 @@ inkling2_step :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, token:
 	}
 	state.position += 1
 	state.oldest_snapshot = max(state.oldest_snapshot, state.position-INKLING2_ROLLBACK_DEPTH)
+}
+
+inkling2_forward_multimodal :: proc(
+	weights: ^Inkling2_Weights, state: ^Inkling2_State, input: Multimodal_Input, compute_logits := true,
+) -> (logits: []f32, ok: bool) {
+	tokens := inkling2_multimodal_tokens(weights, state, input) or_return
+	for token, index in tokens {
+		if compute_logits && index == len(tokens)-1 {
+			logits = state.logits
+		}
+		row, _ := resolve_embed_row(input.embed_spans, index, weights.cfg.width)
+		inkling2_step(weights, state, token, logits, row)
+	}
+	return logits, true
 }
 
 inkling2_forward :: proc(

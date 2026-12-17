@@ -23,6 +23,24 @@ image_options_preserve_order :: proc(t: ^testing.T) {
 }
 
 @(test)
+inkling2_image_prompt_physical_positions :: proc(t: ^testing.T) {
+	images := []mmproj.Encoded_Image{{n_tokens = 3, n_embd = 1, embeddings = []f32{1, 2, 3}}}
+	input, failure := expand_image_prompt([]i32{1, 9, 2}, 9, images, 0, .Inkling2)
+	defer multimodal_input_destroy(&input)
+	testing.expect_value(t, failure, "")
+	testing.expect(t, slice.equal(input.tokens, []u32{1, 9, 9, 9, 2}))
+	testing.expect(t, input.positions == nil && input.next_rope_pos == 0)
+	if testing.expect_value(t, len(input.embed_spans), 1) {
+		testing.expect_value(t, input.embed_spans[0].start, 1)
+		testing.expect_value(t, input.embed_spans[0].count, 3)
+	}
+	text := chat_format_template_prompt(.Inkling2, "describe", images = []string{"photo.png"})
+	defer delete(text)
+	testing.expect(t, strings.has_suffix(text, "<|message_user|><|content_image|><|unused_200054|><|end_message|>"+
+		"<|message_user|><|content_text|>describe<|end_message|>"))
+}
+
+@(test)
 image_prompt_expands_rows_and_rotary_positions :: proc(t: ^testing.T) {
 	images := []mmproj.Encoded_Image {
 		{grid_h = 2, grid_w = 2, n_tokens = 4, n_embd = 1, embeddings = []f32{1, 2, 3, 4}},

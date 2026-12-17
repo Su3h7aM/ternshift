@@ -11,6 +11,39 @@ inkling2_test_view :: proc(values: []f32, cols: int) -> Tensor_View {
 }
 
 @(test)
+inkling2_image_rows_bypass_norm_and_guard_replay :: proc(t: ^testing.T) {
+	weights := inkling2_vk_fixture()
+	state: Inkling2_State
+	if !testing.expect(t, inkling2_state_init(&state, &weights, 24)) {
+		return
+	}
+	defer inkling2_state_destroy(&state)
+	text, ok := inkling2_forward(&weights, &state, []i32{1, 2, 3}, 0)
+	testing.expect(t, ok)
+	expected := slice.clone(text, context.temp_allocator)
+	inkling2_state_reset(&state)
+	row: [32]f32
+	cpu.rms_norm(row[:], inkling2_row(&state, weights.embedding, 2), inkling2_row(&state, weights.embedding_norm), weights.cfg.epsilon)
+	input := Multimodal_Input{tokens = []u32{1, 0, 3}, embed_spans = []Embedding_Span{{1, 1, row[:]}}}
+	actual, injected := inkling2_forward_multimodal(&weights, &state, input)
+	testing.expect(t, injected && slice.equal(actual, expected))
+	testing.expect_value(t, state.image_end_pos, 2)
+	testing.expect(t, !inkling2_rollback(&weights, &state, 1))
+	testing.expect(t, inkling2_rollback(&weights, &state, 2))
+	block: [INKLING2_ROLLBACK_DEPTH]i32
+	_, verified := inkling2_forward(&weights, &state, block[:], 2, false)
+	testing.expect(t, verified && inkling2_rollback(&weights, &state, 2))
+	_, advanced := inkling2_forward(&weights, &state, []i32{1, 2, 3, 4, 5, 6, 1, 2, 3, 4}, 2, false)
+	testing.expect(t, advanced && !inkling2_rollback(&weights, &state, 3))
+	testing.expect_value(t, state.position, 12)
+	inkling2_state_reset(&state)
+	testing.expect_value(t, state.image_end_pos, 0)
+	input.embed_spans[0].rows = row[:31]
+	_, invalid := inkling2_forward_multimodal(&weights, &state, input)
+	testing.expect(t, !invalid && state.position == 0)
+}
+
+@(test)
 inkling2_routing_situ_and_cap :: proc(t: ^testing.T) {
 	testing.expect(t, abs(inkling2_situ(-2, 10, 4, 25)+2.092976) < 1e-5)
 	testing.expect(t, abs(inkling2_softcap(60, 30)-28.920827) < 1e-5)

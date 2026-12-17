@@ -363,18 +363,22 @@ inkling2_vk_reset :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	engine.decode_chain = min(INKLING2_VK_DECODE_CHAIN_INIT, engine.visits)
 	engine.host.position = 0
 	engine.host.oldest_snapshot = 0
+	engine.host.image_end_pos = 0
 	return .None
 }
 
 inkling2_vk_rollback :: proc(engine: ^Inkling2_Vk_Engine, position: int) -> vk.Vk_Error {
 	host := &engine.host
-	if position < 0 || position > host.position {
+	if position < host.image_end_pos || position > host.position {
 		return .Invalid_Buffer_Size
 	}
 	if position == host.position {
 		return .None
 	}
 	if position < host.oldest_snapshot {
+		if host.image_end_pos > 0 {
+			return .Invalid_Buffer_Size
+		}
 		tap := host.tap
 		host.tap = nil
 		defer host.tap = tap
@@ -499,7 +503,7 @@ ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 }
 
 @(private)
-ink_vk_chunk :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, greedy := false, last_only := false) -> vk.Vk_Error {
+ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, greedy := false, last_only := false, images: []f32 = nil) -> vk.Vk_Error {
 	// Every token-sized buffer, the expert tile table and the indirect
 	// dispatch counts the GPU writes are sized for one prefill chunk.
 	if len(tokens) < 1 || len(tokens) > INKLING2_VK_PREFILL_CHUNK {
@@ -510,14 +514,28 @@ ink_vk_chunk :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, gr
 	engine.tokens = len(tokens)
 	count := len(tokens)*cfg.width
 	embedding := slice.from_ptr((^f32)(engine.embedding.mapped), count)
-	for token, index in tokens {
-		cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(token), cfg.width, embedding[index*cfg.width:][:cfg.width])
+	if images != nil {
+		copy(embedding, images)
+	} else {
+		for token, index in tokens {
+			cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(token), cfg.width, embedding[index*cfg.width:][:cfg.width])
+		}
 	}
 	ink_vk_begin(engine) or_return
 	defer vk.cmd_abandon_reuse(&engine.command)
-	ink_vk_dispatch(engine, "norm_rms.spv",
-		{engine.embedding, engine.zero, ink_vk_weight(engine, weights.embedding_norm), engine.cur},
-		{u32(cfg.width), 0, 0, transmute(u32)cfg.epsilon}, len(tokens)) or_return
+	if images != nil {
+		ink_vk_copy(engine, engine.cur, engine.embedding, count)
+		ink_vk_barrier(engine)
+	} else {
+		ink_vk_dispatch(engine, "norm_rms.spv",
+			{engine.embedding, engine.zero, ink_vk_weight(engine, weights.embedding_norm), engine.cur},
+			{u32(cfg.width), 0, 0, transmute(u32)cfg.epsilon}, len(tokens)) or_return
+	}
+	return ink_vk_chunk_embedded(engine, tokens, score, greedy, last_only)
+}
+
+@(private)
+ink_vk_chunk_embedded :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score, greedy, last_only: bool) -> vk.Vk_Error {
 	capture := engine.host.tap != nil || engine.host.draft != nil || engine.dflash_ready
 	for visit := 0; visit < engine.visits; {
 		if engine.tokens == 1 {
@@ -587,6 +605,43 @@ ink_vk_output :: proc(engine: ^Inkling2_Vk_Engine, score, greedy, last_only, cap
 		engine.tokens = tokens
 	}
 	return .None
+}
+
+inkling2_vk_forward_multimodal :: proc(engine: ^Inkling2_Vk_Engine, input: Multimodal_Input, compute_logits := true) -> (logits: []f32, err: vk.Vk_Error) {
+	if engine == nil {
+		return nil, .Invalid_Buffer_Size
+	}
+	host := &engine.host
+	tokens, valid := inkling2_multimodal_tokens(engine.weights, host, input)
+	if !valid {
+		return nil, .Invalid_Buffer_Size
+	}
+	width := engine.weights.cfg.width
+	cursor := 0
+	for span in input.embed_spans {
+		if cursor < span.start {
+			_, err = inkling2_vk_forward(engine, tokens[cursor:span.start], host.position, false)
+			if err != .None {
+				return nil, err
+			}
+		}
+		cursor = span.start
+		for cursor < span.start+span.count {
+			end := min(cursor+INKLING2_VK_PREFILL_CHUNK, span.start+span.count)
+			rows := span.rows[(cursor-span.start)*width:(end-span.start)*width]
+			score := compute_logits && end == len(tokens)
+			ink_vk_chunk(engine, tokens[cursor:end], score, last_only = true, images = rows) or_return
+			host.image_end_pos = host.position
+			if score {
+				logits = slice.from_ptr((^f32)(engine.readback.mapped), engine.weights.cfg.n_vocab_unpadded)
+			}
+			cursor = end
+		}
+	}
+	if cursor < len(tokens) {
+		return inkling2_vk_forward(engine, tokens[cursor:], host.position, compute_logits)
+	}
+	return
 }
 
 inkling2_vk_forward :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, start: int, last := true, all: []f32 = nil) -> (logits: []f32, err: vk.Vk_Error) {

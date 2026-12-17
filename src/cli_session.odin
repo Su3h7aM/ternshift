@@ -401,8 +401,8 @@ open_session :: proc(
 		fmt.eprintln("ternshift: --draft-model requires an Inkling2 target")
 		return session, false
 	}
-	if options.mmproj_path != "" && arch != .Qwen4 {
-		fmt.eprintln("ternshift: --mmproj requires a Qwen4 model")
+	if options.mmproj_path != "" && arch != .Qwen4 && arch != .Inkling2 {
+		fmt.eprintln("ternshift: --mmproj requires a Qwen4 or Inkling-2 model")
 		return session, false
 	}
 	if message := cache_types_error(arch, options); message != "" {
@@ -426,6 +426,9 @@ open_session :: proc(
 			return session, false
 		}
 		session.inkling2 = weights
+		if !open_session_projector(session, options.mmproj_path, weights.cfg.width) {
+			return session, false
+		}
 		session.ctx = clamp_positions(max_seq, weights.cfg.context_length)
 		decision := model.inkling2_backend_select(backend_request(device), &session.inkling2, nil, options.cache_type_k, options.cache_type_v)
 		if decision.backend == .None {
@@ -539,26 +542,8 @@ open_session :: proc(
 			return session, false
 		}
 		session.qwen4 = weights
-		if options.mmproj_path != "" {
-			mmproj_started := time.tick_now()
-			projector, err := mmproj.open(options.mmproj_path)
-			if err != .None {
-				fmt.eprintfln("ternshift: cannot open --mmproj %s: %v", options.mmproj_path, err)
-				return session, false
-			}
-			session.mmproj_load_seconds = seconds_since(mmproj_started)
-			session.projector = projector
-			session.has_projector = true
-			if .Vision not_in projector.modalities || projector.vision.projector_type != .Qwen3VL_Merger ||
-			   projector.vision.deepstack_layers != 0 || projector.qwen3vl.blocks == nil {
-				fmt.eprintln("ternshift: --mmproj needs a supported Qwen3-VL vision encoder")
-				return session, false
-			}
-			if projector.vision.projection_dim != weights.cfg.embedding_length {
-				fmt.eprintfln("ternshift: --mmproj projection dimension %d differs from model embedding width %d",
-					projector.vision.projection_dim, weights.cfg.embedding_length)
-				return session, false
-			}
+		if !open_session_projector(session, options.mmproj_path, weights.cfg.embedding_length) {
+			return session, false
 		}
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
 		session.ctx = positions
@@ -616,14 +601,48 @@ open_session :: proc(
 	}
 	session.tokenizer = loaded
 	if session.has_projector {
-		if engine, cpu_backend := session.engine.(^Qwen4_Cpu_Engine); cpu_backend {
+		#partial switch engine in session.engine {
+		case ^Qwen4_Cpu_Engine:
 			session.projector.pool = &engine.pool
-		} else {
-			session.projector.pool = &session.engine.(^Qwen4_Vk_Engine).pool
+		case ^Qwen4_Vk_Engine:
+			session.projector.pool = &engine.pool
+		case ^model.Inkling2_State:
+			session.projector.pool = &engine.pool
+		case ^Inkling2_Vk_Engine:
+			session.projector.pool = &engine.host.pool
 		}
 	}
 	session.load_seconds = seconds_since(load_started)
 	return session, true
+}
+
+@(private)
+open_session_projector :: proc(session: ^Session, path: string, width: int) -> bool {
+	if path == "" {
+		return true
+	}
+	started := time.tick_now()
+	projector, err := mmproj.open(path)
+	if err != .None {
+		fmt.eprintfln("ternshift: cannot open --mmproj %s: %v", path, err)
+		return false
+	}
+	session.mmproj_load_seconds = seconds_since(started)
+	session.projector = projector
+	session.has_projector = true
+	vision := projector.vision
+	if .Vision not_in projector.modalities ||
+	   (session.arch == .Inkling2 && vision.projector_type != .Inkling2V) ||
+	   (session.arch == .Qwen4 && (vision.projector_type != .Qwen3VL_Merger ||
+	    vision.deepstack_layers != 0 || projector.qwen3vl.blocks == nil)) {
+		fmt.eprintfln("ternshift: --mmproj needs a compatible vision encoder for %v", session.arch)
+		return false
+	}
+	if vision.projection_dim != width {
+		fmt.eprintfln("ternshift: --mmproj projection dimension %d differs from model embedding width %d", vision.projection_dim, width)
+		return false
+	}
+	return true
 }
 
 // backend_request maps the CLI device choice onto the backend selection request.
@@ -1067,6 +1086,11 @@ session_dflash_round :: proc(session: ^Session, anchor: i32, output, stops: []i3
 
 session_forward_multimodal :: proc(session: ^Session, input: model.Multimodal_Input, compute_logits := true) -> ([]f32, bool) {
 	#partial switch engine in session.engine {
+	case ^model.Inkling2_State:
+		return model.inkling2_forward_multimodal(&session.inkling2, engine, input, compute_logits)
+	case ^Inkling2_Vk_Engine:
+		logits, err := model.inkling2_vk_forward_multimodal(engine, input, compute_logits)
+		return logits, err == .None
 	case ^Qwen4_Cpu_Engine:
 		return model.qwen4_forward_multimodal(&session.qwen4, &engine.state, &engine.scratch, &engine.pool, input, compute_logits)
 	case ^Qwen4_Vk_Engine:

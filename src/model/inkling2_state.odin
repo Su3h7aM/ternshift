@@ -22,6 +22,7 @@ Inkling2_State :: struct {
 	tokens: []i32,
 	position: int,
 	oldest_snapshot: int,
+	image_end_pos: int,
 	draft: ^DFlash_State,
 	tap: proc(user: rawptr, position, visit: int, input: []f32),
 	tap_user: rawptr,
@@ -148,6 +149,7 @@ inkling2_state_init :: proc(state: ^Inkling2_State, weights: ^Inkling2_Weights, 
 inkling2_state_reset :: proc(state: ^Inkling2_State) {
 	state.position = 0
 	state.oldest_snapshot = 0
+	state.image_end_pos = 0
 	for &slot in state.slots {
 		for history in slot.history {
 			mem.zero_slice(history)
@@ -187,7 +189,7 @@ inkling2_checkpoint :: proc(slot: ^Inkling2_Slot, position: int, restore_from :=
 }
 
 inkling2_rollback :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, position: int) -> bool {
-	if position < 0 || position > state.position {
+	if position < state.image_end_pos || position > state.position {
 		return false
 	}
 	if position == state.position {
@@ -199,6 +201,9 @@ inkling2_rollback :: proc(weights: ^Inkling2_Weights, state: ^Inkling2_State, po
 		}
 		state.position = position
 	} else {
+		if state.image_end_pos > 0 {
+			return false
+		}
 		tap := state.tap
 		state.tap = nil
 		defer state.tap = tap

@@ -141,6 +141,42 @@ requests_are_validated :: proc(t: ^testing.T) {
 }
 
 @(test)
+inkling2_image_parts :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	request, failure := request_parse(`{"messages":[
+		{"role":"user","content":["<|unused_200054|>",{"type":"image_url","image_url":"data:image/png;base64,QQ=="},"after"]},
+		{"role":"tool","name":"camera","content":[{"type":"image_url","image_url":"data:image/png;base64,Qg=="}]}]}`, true)
+	if !testing.expect_value(t, failure, "") {
+		return
+	}
+	prompt, err := render(.Inkling2, request.messages, nil, {})
+	if !testing.expect_value(t, err, "") {
+		return
+	}
+	testing.expect(t, strings.has_suffix(prompt.text,
+		"<|message_user|><|content_text|><|unused_200054|><|end_message|>"+
+		"<|message_user|><|content_image|><|unused_200054|><|end_message|>"+
+		"<|message_user|><|content_text|>after<|end_message|>"+
+		"<|message_tool|>camera<|content_image|><|unused_200054|><|end_message|>"))
+	if testing.expect_value(t, len(prompt.images), 2) {
+		testing.expect_value(t, prompt.images[0], "data:image/png;base64,QQ==")
+		testing.expect_value(t, prompt.images[1], "data:image/png;base64,Qg==")
+	}
+	protected := 0
+	for span in prompt.data {
+		if prompt.text[span.start:span.end] == INKLING2_IMAGE_PAD {
+			protected += 1
+		}
+	}
+	testing.expect_value(t, protected, 1)
+	for role in ([]string{"system", "assistant"}) {
+		request.messages[0].role = role
+		_, refused := render(.Inkling2, request.messages[:1], nil, {})
+		testing.expect(t, refused != "")
+	}
+}
+
+@(test)
 ordered_image_parts :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	request, failure := request_parse(`{"messages":[{"role":"user","content":[
