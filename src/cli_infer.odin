@@ -352,7 +352,8 @@ command_run :: proc(args: []string) {
 	template, template_ok := chat_template_of(session)
 	if len(options.images) > 0 && session.arch == .Inkling2 {
 		if !chat && !strings.contains(prompt, templates.INKLING2_IMAGE_PAD) {
-			markers := strings.repeat(templates.INKLING2_CONTENT_IMAGE + templates.INKLING2_IMAGE_PAD, len(options.images), context.temp_allocator)
+			marker := templates.INKLING2_MESSAGE_USER + templates.INKLING2_CONTENT_IMAGE + templates.INKLING2_IMAGE_PAD + templates.INKLING2_END_MESSAGE
+			markers := strings.repeat(marker, len(options.images), context.temp_allocator)
 			prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
 		}
 	} else if len(options.images) > 0 && !strings.contains(prompt, "<|image_pad|>") {

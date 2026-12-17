@@ -453,11 +453,11 @@ load_inkling2v :: proc(p: ^Projector) -> Error {
 	   v.spatial_merge_size <= 0 || v.patch_size > 4096 || v.spatial_merge_size > 64 {
 		return .Bad_Metadata
 	}
-	if _, found := gguf.get_value(file, "clip.vision.image_max_pixels"); !found {
-		align := v.patch_size*v.spatial_merge_size
-		v.max_pixels = INKLING2V_DEFAULT_MAX_TOKENS*align*align
-		v.min_pixels = min(v.min_pixels, v.max_pixels)
-	}
+	// Match llama.cpp inkling2v: always cap default token budget at 1024 merged
+	// tokens regardless of clip.vision.image_max_pixels metadata.
+	align := v.patch_size*v.spatial_merge_size
+	v.max_pixels = INKLING2V_DEFAULT_MAX_TOKENS*align*align
+	v.min_pixels = min(v.min_pixels, v.max_pixels)
 	n := v.n_embd
 	w.class_embd = vector_f32(file, "v.class_embd", n, a) or_return
 	w.class_pos_embd = vector_f32(file, "v.class_position_embd.weight", n, a) or_return

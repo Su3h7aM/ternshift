@@ -86,7 +86,7 @@ chat_format_template_prompt :: proc(template: chat.Template, user: string, syste
 		append(&messages, chat.Message{role = "system", content_kind = .Text, text = system})
 	}
 	message := chat.Message{role = "user", content_kind = .Text, text = user}
-	if len(images) > 0 && !strings.contains(user, chat.INKLING2_IMAGE_PAD) {
+	if len(images) > 0 {
 		message.content_kind = .Parts
 		message.parts = make([]chat.Content_Part, len(images)+1, context.temp_allocator)
 		for image, index in images {

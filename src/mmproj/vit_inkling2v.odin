@@ -23,6 +23,9 @@ inkling2v_sizes :: proc(
 	}
 	aw, ah := align_up(w, align), align_up(h, align)
 	if pixels_fit(aw, ah, max_pixels) {
+		if !pixels_fit(aw, ah, MAX_IMAGE_PIXELS) {
+			return
+		}
 		return w, h, aw, ah, false, true
 	}
 	fa := f32(align)
