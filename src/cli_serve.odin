@@ -1080,6 +1080,7 @@ serve_decision_forward :: proc(
 	case ^Lfm3_Cpu_Engine:
 		return model.lfm3_decision_forward(
 			&state.session.weights, &engine.scratch, &engine.pool, set.tokens, set.scopes, set.positions, spans, context.allocator,
+			&engine.decision,
 		)
 	case ^Lfm3_Vk_Engine:
 		logits, err := model.lfm3_vk_decision_forward(&engine.exec, set.tokens, set.scopes, set.positions, spans, context.allocator)

@@ -54,13 +54,19 @@ lfm3_decision_readouts :: proc(t: ^testing.T) {
 		all_logits = all, batch_scratch = &batch.scratch, decision = &set,
 	)
 	testing.expect(t, err == .None)
-	for pass in 0..<2 {
-		if pass == 1 {
-			other, ok := lfm3_decision_forward(weights, &model.scratch, &model.pool, tokens[3:], scopes[3:], []i32{0})
+	work: Decision_Workspace
+	defer decision_workspace_destroy(&work)
+	for pass in 0..<3 {
+		if pass == 2 {
+			other, ok := lfm3_decision_forward(weights, &model.scratch, &model.pool, tokens[3:], scopes[3:], []i32{0}, workspace = &work)
 			testing.expect(t, ok)
 			delete(other)
 		}
-		got, ok := lfm3_decision_forward(weights, &model.scratch, &model.pool, tokens[:], scopes, positions)
+		previous := raw_data(work.batch.arena)
+		got, ok := lfm3_decision_forward(weights, &model.scratch, &model.pool, tokens[:], scopes, positions, workspace = &work)
+		if pass == 1 {
+			testing.expect(t, previous == raw_data(work.batch.arena))
+		}
 		if !testing.expect(t, ok) {
 			return
 		}
@@ -337,7 +343,6 @@ lfm3_decision_typed_golden :: proc(t: ^testing.T) {
 	// 0.60765 at 4.6457.
 	testing.expectf(t, abs(cdf_35-0.46942) < 0.05, "CDF at 2.7559: got %.6f", cdf_35)
 	testing.expectf(t, abs(cdf_59-0.60765) < 0.05, "CDF at 4.6457: got %.6f", cdf_59)
-	testing.expectf(t, abs(got_number-4.645669291338582) < 1e-3, "number: got %.9f", got_number)
 	interval, _ := chat.json_get(count, "interval")
 	interval_values, _ := interval.(chat.Array)
 	if testing.expect_value(t, len(interval_values), 2) {

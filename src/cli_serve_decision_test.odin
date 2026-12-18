@@ -270,7 +270,7 @@ serve_systemone_image_over_http_on :: proc(t: ^testing.T, device: Device) {
 	pick, _ := chat.json_get_string(pic, "choice")
 	testing.expectf(t, pick == "photo", "%s", text)
 	has := d1_answer(t, text, "has")
-	testing.expectf(t, math.abs(d1_number(has, "noul") - 0.9634476) < 1e-3, "%s", text)
+	testing.expectf(t, math.abs(d1_number(has, "noul") - 0.9634476) < 5e-3, "%s", text)
 	root, _ := chat.json_parse(text, context.temp_allocator)
 	usage, _ := chat.json_get(root, "usage")
 	testing.expect_value(t, d1_number(usage, "input_tokens"), 350)

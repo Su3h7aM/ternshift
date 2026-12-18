@@ -1096,6 +1096,113 @@ mat_mul_matches_row_by_row_mat_vec :: proc(t: ^testing.T) {
 }
 
 @(test)
+mat_mul_paired_maximum_codes_do_not_overflow :: proc(t: ^testing.T) {
+	rows :: 16
+	cols :: quant.QK_K
+	tokens :: 129
+	low: [rows]quant.Block_Q4_K
+	high: [rows]quant.Block_Q5_K
+	for row in 0..<rows {
+		low[row].d = quant.f32_to_f16(1)
+		high[row].d = low[row].d
+		low[row].scales = {0 = 63}
+		high[row].scales = low[row].scales
+		for &value in low[row].qs {
+			value = 255
+		}
+		high[row].qs = low[row].qs
+		for &value in high[row].qh {
+			value = 255
+		}
+	}
+	weight := Mat_Weight{slice.reinterpret([]u8, low[:]), .Q4_K, rows, cols}
+	pair := Mat_Weight{slice.reinterpret([]u8, high[:]), .Q5_K, rows, cols}
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, cols, tokens), nil)
+	defer scratch_destroy(&scratch)
+	input: [tokens*cols]f32
+	for &block in scratch.q8_k[:tokens] {
+		block.d = 1
+		for &value in block.qs {
+			value = -128
+		}
+		for &value in block.bsums {
+			value = -2048
+		}
+	}
+	first, second: [rows*tokens]f32
+	mat_mul_pair_prepared(first[:], second[:], weight, pair, input[:], tokens, &scratch)
+	for index in 0..<len(first) {
+		testing.expect_value(t, first[index], -128*32*15*63)
+		testing.expect_value(t, second[index], -128*32*31*63)
+	}
+}
+
+@(test)
+mat_mul_q6_k_signed_scales_at_panel_threshold :: proc(t: ^testing.T) {
+	rows :: 8
+	tokens :: 16
+	blocks: [rows]quant.Block_Q6_K
+	for &block, row in blocks {
+		block.d = quant.f32_to_f16(1)
+		for &scale, group in block.scales {
+			scale = -128 if (group+row)%2 == 0 else 127
+		}
+		for &value in block.ql {
+			value = 255
+		}
+		for &value in block.qh {
+			value = 255
+		}
+	}
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, quant.QK_K, tokens), nil)
+	defer scratch_destroy(&scratch)
+	input: [tokens*quant.QK_K]f32
+	for &value, index in input {
+		value = 128 if index/16%2 == 0 else -64
+	}
+	weight := Mat_Weight{slice.reinterpret([]u8, blocks[:]), .Q6_K, rows, quant.QK_K}
+	got: [rows*tokens]f32
+	want: [rows]f32
+	testing.expect_value(t, mat_mul(got[:], weight, input[:], tokens, &scratch), nil)
+	testing.expect_value(t, mat_vec(want[:], weight, input[:quant.QK_K], &scratch), nil)
+	for value, index in got {
+		testing.expect_value(t, value, want[index%rows])
+	}
+}
+
+@(test)
+mat_mul_full_panel_and_tail_match_mat_vec :: proc(t: ^testing.T) {
+	rows :: 136
+	cols :: 512
+	tokens :: 131
+	input := make([]f32, tokens*cols)
+	defer delete(input)
+	fill_random(input, 221)
+	output := make([]f32, tokens*rows)
+	defer delete(output)
+	expected: [rows]f32
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, cols, tokens), nil)
+	defer scratch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	testing.expect_value(t, tensor.thread_pool_init(&pool, 3), tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&pool)
+	formats := []tensor.DType{.Q4_K, .Q5_K, .Q6_K, .Q8_0}
+	for dtype in formats {
+		weight, reference := make_test_weight(dtype, rows, cols)
+		defer delete(reference)
+		defer delete(weight.data)
+		testing.expect_value(t, mat_mul(output, weight, input, tokens, &scratch, &pool), nil)
+		for token in 0..<tokens {
+			testing.expect_value(t, mat_vec(expected[:], weight, input[token*cols:][:cols], &scratch), nil)
+			expect_close(t, output[token*rows:][:rows], expected[:], 2e-4, tensor.dtype_name(dtype))
+		}
+	}
+}
+
+@(test)
 mat_mul_threaded_matches_inline :: proc(t: ^testing.T) {
 	rows :: 7
 	cols :: 512

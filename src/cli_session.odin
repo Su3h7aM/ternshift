@@ -235,6 +235,7 @@ open_cli_model :: proc(path, ngram_path: string) -> (file: ^gguf.File, failure: 
 // Lfm3_Cpu_Engine is the host forward pass: KV caches and convolution histories,
 // the quantized activation workspace and the worker pool.
 Lfm3_Cpu_Engine :: struct {
+	decision: model.Decision_Workspace,
 	state:   model.LFM3_State,
 	scratch: cpu.Scratch,
 	pool:    tensor.Thread_Pool,
@@ -1068,6 +1069,7 @@ close_session :: proc(session: ^Session) {
 		free(engine)
 	case ^Lfm3_Cpu_Engine:
 		tensor.thread_pool_destroy(&engine.pool)
+		model.decision_workspace_destroy(&engine.decision)
 		cpu.scratch_destroy(&engine.scratch)
 		model.lfm3_state_destroy(&engine.state)
 		free(engine)

@@ -10,6 +10,18 @@ Decision_Set :: struct {
 	taps:    []f32,
 }
 
+Decision_Workspace :: struct {
+	batch: Batch,
+	conv:  []f32,
+	count: int,
+}
+
+decision_workspace_destroy :: proc(work: ^Decision_Workspace) {
+	delete(work.conv, work.batch.allocator)
+	batch_destroy(&work.batch)
+	work^ = {}
+}
+
 lfm3_decision_forward :: proc(
 	weights: ^LFM3_Weights,
 	scratch: ^cpu.Scratch,
@@ -17,6 +29,7 @@ lfm3_decision_forward :: proc(
 	tokens, scopes, readout_positions: []i32,
 	embed_spans: []Embedding_Span = nil,
 	allocator := context.allocator,
+	workspace: ^Decision_Workspace = nil,
 ) -> (logits: []f32, ok: bool) {
 	cfg := &weights.cfg
 	count := len(tokens)
@@ -45,18 +58,31 @@ lfm3_decision_forward :: proc(
 		}
 		span_end = span.start+span.count
 	}
-	batch, batch_err := batch_make(cfg, count, allocator)
-	if batch_err != nil {
-		return nil, false
+	local: Decision_Workspace
+	work := workspace
+	if work == nil {
+		work = &local
 	}
-	defer batch_destroy(&batch)
+	defer if workspace == nil {
+		decision_workspace_destroy(work)
+	}
 	width := cfg.embedding_length
 	tap_count := width*cfg.shortconv_l_cache
-	conv, conv_err := make([]f32, 2*tap_count-width, allocator)
-	if conv_err != nil {
-		return nil, false
+	if work.count != count {
+		decision_workspace_destroy(work)
+		owner := scratch.allocator if workspace != nil else allocator
+		batch, batch_err := batch_make(cfg, count, owner)
+		if batch_err != nil {
+			return nil, false
+		}
+		conv, conv_err := make([]f32, 2*tap_count-width, owner)
+		if conv_err != nil {
+			batch_destroy(&batch)
+			return nil, false
+		}
+		work^ = {batch, conv, count}
 	}
-	defer delete(conv, allocator)
+	batch, conv := &work.batch, work.conv
 	set := Decision_Set{scopes, conv[tap_count:], conv[:tap_count]}
 	_, err := forward_pass(
 		weights, nil, scratch, pool, tokens, 0, &batch.rows, .None,

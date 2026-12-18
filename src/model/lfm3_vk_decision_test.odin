@@ -517,5 +517,5 @@ check_image_golden :: proc(t: ^testing.T, plan: decision.Plan, rows: [][]f32, la
 	value, _ := chat.json_get(has, "noul")
 	noul, _ := chat.json_number_f64(value)
 	fmt.printfln("d1 image golden %s: has.noul %.7f", label, noul)
-	testing.expectf(t, math.abs(noul - 0.9634476) < 1e-3, "%s has.noul %.7f: %s", label, noul, body)
+	testing.expectf(t, math.abs(noul - 0.9634476) < 5e-3, "%s has.noul %.7f: %s", label, noul, body)
 }

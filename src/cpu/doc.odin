@@ -14,6 +14,17 @@
 // rows/tiles (matmul) and over heads (attention), and every worker writes a
 // disjoint region.
 //
+// On AVX2, packed_k_amd64.odin interleaves eight Q4_K, Q5_K or Q6_K rows in
+// worker-local storage for at least 16 tokens, whole eight-row tiles and
+// up to 8192 columns. Short or ragged jobs retain the original reduction. The
+// integer codes, scales and minima retain their stored values.
+// Four Q8_K activations share each load. Each signed 16-bit partial sum
+// covers at most 16 Q4_K, 8 Q5_K or 4 Q6_K products before widening, so
+// even the largest codes times -128 fit. Products and minimum corrections
+// accumulate separately. Changing the reduction order can affect rounding.
+// Causal attention pairs early and late queries within each KV head to
+// spread long histories over the workers.
+//
 // Qwen4's `qwen4_gdn_recurrent_batch` takes packed token-major Q, K, V, decay
 // and beta buffers and writes packed token-major outputs. The recurrent
 // matrix is value-head-major and persists across batches. Output and state

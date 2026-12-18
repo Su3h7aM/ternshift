@@ -27,7 +27,7 @@ import "../quant"
 // loads are unaligned: GGUF blocks are packed and the activation buffers only
 // guarantee element alignment.
 
-@(private = "file")
+@(private)
 VEC_FEATURES :: "sse2,ssse3,sse4.1,avx,avx2,fma,f16c"
 
 when AVX2_KERNELS {
@@ -111,7 +111,7 @@ when AVX2_KERNELS {
 	}
 
 	// The 32-value activation sub block sums of one q8_K block, as 8 i16 lanes.
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	q8_k_sub_sums :: #force_inline proc "c" (y: ^quant.Block_Q8_K) -> x86.__m128i {
 		sums := load_u8x32(&y.bsums[0])
 		return x86._mm_hadd_epi16(

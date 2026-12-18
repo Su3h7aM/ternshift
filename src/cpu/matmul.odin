@@ -1,5 +1,6 @@
 package cpu
 
+import "base:intrinsics"
 import "core:slice"
 import "../quant"
 import "../tensor"
@@ -396,8 +397,53 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 	}
 }
 
+when AVX2_KERNELS {
+	@(private = "file")
+	Packed_Job :: struct {
+		mat: ^Mat_Mul_Job,
+		next: int,
+	}
+
+	@(private = "file")
+	packed_k_body :: proc(_: int, _: int, _: int, data: rawptr) {
+		work := cast(^Packed_Job)data
+		job := work.mat
+		for {
+			row := intrinsics.atomic_add_explicit(&work.next, 8, .Relaxed)
+			if row >= job.weight.rows {
+				return
+			}
+			for side in 0..<(2 if job.dst_pair != nil else 1) {
+				weight := job.weight if side == 0 else job.weight_pair
+				dst := job.dst if side == 0 else job.dst_pair
+				if weight.dtype == .Q4_K {
+					packed_k_rows(job, weight, dst, row, quant.Block_Q4_K)
+				} else if weight.dtype == .Q5_K {
+					packed_k_rows(job, weight, dst, row, quant.Block_Q5_K)
+				} else {
+					packed_k_rows(job, weight, dst, row, quant.Block_Q6_K)
+				}
+			}
+		}
+	}
+
+	@(private = "file")
+	packed_k_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
+		work := Packed_Job{mat = job}
+		tensor.parallel_for(pool, job.weight.rows/8, rawptr(&work), packed_k_body)
+	}
+}
+
 @(private)
 mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
+	when AVX2_KERNELS {
+		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_k <= PACKED_K_BLOCKS &&
+		   (job.weight.dtype == .Q4_K || job.weight.dtype == .Q5_K || job.weight.dtype == .Q6_K) &&
+		   (job.dst_pair == nil || job.weight_pair.dtype == .Q4_K || job.weight_pair.dtype == .Q5_K || job.weight_pair.dtype == .Q6_K) {
+			packed_k_dispatch(job, pool)
+			return
+		}
+	}
 	token_tiles := (job.n_tokens + MAT_TOKENS_PER_TILE - 1)/MAT_TOKENS_PER_TILE
 	tiles := job.row_tiles*token_tiles
 	streamed := job.weight.rows*(job.row_bytes + job.row_bytes_pair)*token_tiles

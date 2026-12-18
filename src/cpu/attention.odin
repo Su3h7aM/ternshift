@@ -507,7 +507,8 @@ attention_prefill_typed :: proc(
 	q_dim := cfg.n_head*head_dim
 	for item in start..<end {
 		kv_head := item/job.n_tokens
-		t := item%job.n_tokens
+		slot := item%job.n_tokens
+		t := slot/2 if slot%2 == 0 else job.n_tokens-1-slot/2
 		pos := job.start_pos + t
 		if len(job.scopes) > 0 {
 			attention_group_typed(

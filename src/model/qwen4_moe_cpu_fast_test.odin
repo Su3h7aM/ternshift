@@ -1,6 +1,7 @@
 package model
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:testing"
@@ -699,6 +700,37 @@ qwen4_moe_cpu_check_buckets :: proc(
 	}
 }
 
+@(private)
+moe_tile_scalar_projection :: proc(weights: Tensor_View, expert: int, input: []f32) -> (output: [quant.QK_K]f64) {
+	assert(weights.dtype == .Q4_K && len(input) == quant.QK_K)
+	blocks := slice.reinterpret([]quant.Block_Q4_K, expert_slice(weights, expert))
+	assert(len(blocks) == len(output))
+	activation: [1]quant.Block_Q8_K
+	quant.quantize_row_q8_k(input, activation[:])
+	values := quant.dequantize_q8_k(activation[0])
+	for block, row in blocks {
+		decoded := quant.dequantize_q4_k(block)
+		for value, channel in decoded {
+			output[row] += f64(value)*f64(values[channel])
+		}
+	}
+	return
+}
+
+@(private)
+moe_tile_scalar_expert :: proc(block: ^Qwen4_Block_Weights, expert: int, weight: f32, input, output: []f32) {
+	gate := moe_tile_scalar_projection(block.ffn_gate_exps, expert, input)
+	up := moe_tile_scalar_projection(block.ffn_up_exps, expert, input)
+	hidden: [quant.QK_K]f32
+	for value, channel in gate {
+		hidden[channel] = f32(value*up[channel]/(1+math.exp(-value)))
+	}
+	down := moe_tile_scalar_projection(block.ffn_down_exps, expert, hidden[:])
+	for value, channel in down {
+		output[channel] = f32(f64(weight)*value)
+	}
+}
+
 @(test)
 qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
 	dim :: 256
@@ -787,11 +819,6 @@ qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
 		testing.expectf(t, rel_err <= 2e-4, "tiled buckets tc=%d rel_err=%v", tc, rel_err)
 	}
 
-	// Tile-boundary parity. One bucket per expert, each bucket holding exactly
-	// `count` entries, so the tiled parallel body gathers `count` rows per
-	// expert and every count below, at and past the tile must reproduce the
-	// per-token `mat_vec` pass byte for byte: raising the tile may only change
-	// how many entries share one expert entry, never one token's arithmetic.
 	testing.expect_value(t, workspace.worker_tile_cap, QWEN4_MOE_CPU_BUCKET_TILE)
 
 	tile_experts :: 8
@@ -851,31 +878,16 @@ qwen4_moe_cpu_buckets_parallel_tiling :: proc(t: ^testing.T) {
 			count,
 		) {
 			for token in 0..<tokens {
-				moe_cpu_reference_expert(
-					&reference,
+				moe_tile_scalar_expert(
 					&fixture.blocks[0],
 					int(tile_ids[token]),
 					tile_weights[token],
 					x[token*dim:(token+1)*dim],
 					tile_want[token*dim:(token+1)*dim],
-					dim,
-					ff,
 				)
 			}
-			differing := 0
-			for value, index in tile_got {
-				if value != tile_want[index] {
-					differing += 1
-				}
-			}
-			testing.expectf(
-				t,
-				differing == 0,
-				"count=%d tile: %d of %d values differ from per-token mat_vec",
-				count,
-				differing,
-				len(tile_got),
-			)
+			_, rel_err := moe_cpu_error(tile_got, tile_want)
+			testing.expectf(t, rel_err <= 2e-4, "count=%d tile vs scalar rel_err=%v", count, rel_err)
 		}
 		delete(tile_got)
 		delete(tile_want)
