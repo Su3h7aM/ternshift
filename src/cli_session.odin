@@ -418,8 +418,8 @@ open_session :: proc(
 		fmt.eprintln("ternshift: --draft-model requires an Inkling2 target")
 		return session, false
 	}
-	if options.mmproj_path != "" && arch != .Qwen4 && arch != .Inkling2 {
-		fmt.eprintln("ternshift: --mmproj requires a Qwen4 or Inkling-2 model")
+	if options.mmproj_path != "" && arch != .Qwen4 && arch != .Inkling2 && arch != .Lfm3 {
+		fmt.eprintln("ternshift: --mmproj requires a Qwen4, Inkling-2 or LFM3 model")
 		return session, false
 	}
 	if message := cache_types_error(arch, options); message != "" {
@@ -527,11 +527,22 @@ open_session :: proc(
 		}
 		positions := clamp_positions(max_seq, session.weights.cfg.context_length)
 		session.ctx = positions
+		if !open_session_projector(session, options.mmproj_path, session.weights.cfg.embedding_length) {
+			return session, false
+		}
 
 		// Check the stored weights against both backends before committing any GPU
 		// memory, so a quantization without a Vulkan kernel is named and runs on
 		// the CPU unchanged instead of failing deep inside the upload.
 		request := backend_request(device)
+		// Embedding-span injection exists only in the LFM3 CPU forward pass.
+		if session.has_projector {
+			if device == .Vk {
+				fmt.eprintln("ternshift: --mmproj with LFM3 runs on the CPU only; use --device cpu or --device auto")
+				return session, false
+			}
+			request = .Cpu
+		}
 		decision := model.lfm3_backend_select(&session.weights, request)
 		note := model.backend_decision_string(decision, request)
 		if decision.backend == .None {
@@ -625,6 +636,8 @@ open_session :: proc(
 		#partial switch engine in session.engine {
 		case ^Qwen4_Cpu_Engine:
 			session.projector.pool = &engine.pool
+		case ^Lfm3_Cpu_Engine:
+			session.projector.pool = &engine.pool
 		case ^Qwen4_Vk_Engine:
 			session.projector.pool = &engine.pool
 		case ^model.Inkling2_State:
@@ -652,6 +665,25 @@ open_session_projector :: proc(session: ^Session, path: string, width: int) -> b
 	session.projector = projector
 	session.has_projector = true
 	vision := projector.vision
+	if session.arch == .Lfm3 {
+		// LFM3 takes an audio encoder (LFM3-Audio) or a vision encoder (LFM3-VL);
+		// every encoder the file carries must project to the model width.
+		has_audio := .Audio in projector.modalities && projector.audio.projector_type == .LFM3A
+		has_vision := .Vision in projector.modalities && vision.projector_type == .LFM3VL
+		if !has_audio && !has_vision {
+			fmt.eprintln("ternshift: --mmproj needs an lfm3a audio or lfm3vl vision encoder for Lfm3")
+			return false
+		}
+		if has_audio && projector.audio.projection_dim != width {
+			fmt.eprintfln("ternshift: --mmproj audio projection dimension %d differs from model embedding width %d", projector.audio.projection_dim, width)
+			return false
+		}
+		if has_vision && vision.projection_dim != width {
+			fmt.eprintfln("ternshift: --mmproj projection dimension %d differs from model embedding width %d", vision.projection_dim, width)
+			return false
+		}
+		return true
+	}
 	if .Vision not_in projector.modalities ||
 	   (session.arch == .Inkling2 && vision.projector_type != .Inkling2V) ||
 	   (session.arch == .Qwen4 && (vision.projector_type != .Qwen3VL_Merger ||
@@ -1112,6 +1144,8 @@ session_forward_multimodal :: proc(session: ^Session, input: model.Multimodal_In
 	case ^Inkling2_Vk_Engine:
 		logits, err := model.inkling2_vk_forward_multimodal(engine, input, compute_logits)
 		return logits, err == .None
+	case ^Lfm3_Cpu_Engine:
+		return model.lfm3_forward_multimodal(&session.weights, &engine.state, &engine.scratch, &engine.pool, input, compute_logits)
 	case ^Qwen4_Cpu_Engine:
 		return model.qwen4_forward_multimodal(&session.qwen4, &engine.state, &engine.scratch, &engine.pool, input, compute_logits)
 	case ^Qwen4_Vk_Engine:

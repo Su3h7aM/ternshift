@@ -182,6 +182,8 @@ lfm3_forward_token :: proc(
 	token_id: i32,
 	pos: int,
 	compute_logits := true,
+	embed_spans: []Embedding_Span = nil,
+	last_hidden: []f32 = nil,
 ) -> []f32 {
 	ensure(w != nil && state != nil && scratch != nil, "forward needs a model, a state and a scratch")
 	tokens := [1]i32{token_id}
@@ -196,6 +198,8 @@ lfm3_forward_token :: proc(
 		start_pos = pos,
 		rows = &rows,
 		mode = mode,
+		embed_spans = embed_spans,
+		last_hidden = last_hidden,
 	)
 	ensure(err == .None, "LFM3 forward: unsupported matrix weight dtype")
 	return logits
@@ -221,6 +225,8 @@ lfm3_forward_batch :: proc(
 	token_ids: []i32,
 	start_pos: int,
 	compute_last_logits := true,
+	embed_spans: []Embedding_Span = nil,
+	last_hidden: []f32 = nil,
 ) -> []f32 {
 	ensure(w != nil && state != nil && scratch != nil, "forward needs a model, a state and a scratch")
 	ensure(len(token_ids) > 0, "a batch needs at least one token")
@@ -240,6 +246,8 @@ lfm3_forward_batch :: proc(
 		rows = &batch.rows,
 		mode = mode,
 		batch_scratch = &batch.scratch,
+		embed_spans = embed_spans,
+		last_hidden = last_hidden,
 		swa_k = batch.swa_k,
 		swa_v = batch.swa_v,
 	)
@@ -315,6 +323,8 @@ forward_pass :: proc(
 	batch_scratch: ^cpu.Scratch = nil,
 	swa_k: []f32 = nil,
 	swa_v: []f32 = nil,
+	embed_spans: []Embedding_Span = nil,
+	last_hidden: []f32 = nil,
 ) -> (logits: []f32, err: cpu.Matmul_Error) {
 	cfg := &w.cfg
 	count := len(tokens)
@@ -333,10 +343,17 @@ forward_pass :: proc(
 		kernels.scratch = batch_scratch
 	}
 
-	// Embedding lookup for every token of the pass.
+	ensure(last_hidden == nil || len(last_hidden) == embedding, "last_hidden must hold one embedding row")
+
+	// Embedding lookup for every token of the pass; `embed_spans` rows (indexed
+	// from the first token of the pass) replace the token embedding.
 	for token, t in tokens {
 		ensure(int(token) >= 0 && int(token) < w.token_embd.rows, "token id is outside the vocabulary")
 		row := rows.x[t*embedding:(t+1)*embedding]
+		if span_row, found := resolve_embed_row(embed_spans, t, embedding); found {
+			copy(row, span_row)
+			continue
+		}
 		cpu.embed_row(w.token_embd.data, w.token_embd.dtype, int(token), w.token_embd.cols, row)
 	}
 
@@ -459,10 +476,16 @@ forward_pass :: proc(
 
 	switch mode {
 	case .None:
+		if last_hidden != nil {
+			rows_norm(pool, last_hidden, rows.x[(count - 1)*embedding:][:embedding], output_norm, epsilon, 1, embedding)
+		}
 	case .Last:
 		dst := state.scratch.logits
 		last := rows.x[(count - 1)*embedding:][:embedding]
 		rows_norm(pool, last, last, output_norm, epsilon, 1, embedding)
+		if last_hidden != nil {
+			copy(last_hidden, last)
+		}
 		kernels.count = 1
 		kernels.scratch = scratch
 		project(&kernels, dst, last, w.output) or_return
@@ -471,6 +494,9 @@ forward_pass :: proc(
 		vocab := w.output.rows
 		ensure(len(all_logits) >= count*vocab, "the logits buffer must cover every token")
 		rows_norm(pool, rows.x, rows.x, output_norm, epsilon, count, embedding)
+		if last_hidden != nil {
+			copy(last_hidden, rows.x[(count - 1)*embedding:][:embedding])
+		}
 		dst := all_logits[:count*vocab]
 		project(&kernels, dst, rows.x, w.output) or_return
 		logits = dst
