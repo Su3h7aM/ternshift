@@ -253,3 +253,241 @@ d1_llama_tokenize_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, scope, i32(want))
 	}
 }
+
+@(private)
+typed_stub :: proc() -> tokenizer.Tokenizer {
+	tokens := make([dynamic]string)
+	for index in 0 ..< 256 {
+		data := [1]byte{byte(index)}
+		token, _ := tokenizer.encode_bytes(string(data[:]))
+		append(&tokens, token)
+	}
+	append(&tokens, "yes", "Yes", "YES", "no", "No", "NO", "<|startoftext|>", "<|im_start|>", "<|im_end|>", "<think>")
+	for index in 10 ..= 999 {
+		append(&tokens, fmt.aprintf("%d", index))
+	}
+	for a in 'A' ..= 'Z' {
+		for b in 'A' ..= 'Z' {
+			append(&tokens, fmt.aprintf("%c%c", a, b))
+		}
+	}
+	types := make([]i32, len(tokens))
+	for &kind in types {
+		kind = i32(tokenizer.Token_Type.Normal)
+	}
+	// The six words are normal tokens; the four template tokens follow them.
+	for index in 256 ..< 262 {
+		types[index] = i32(tokenizer.Token_Type.Normal)
+	}
+	for index in 262 ..< 265 {
+		types[index] = i32(tokenizer.Token_Type.Control)
+	}
+	types[265] = i32(tokenizer.Token_Type.User_Defined)
+	tok, err := tokenizer.init({tokens = tokens[:], token_types = types, pre_type = .Lfm2, ignore_merges = true})
+	assert(err == .None)
+	return tok
+}
+
+@(test)
+calibration_through_knots :: proc(t: ^testing.T) {
+	testing.expect_value(t, through(nil, 0.37), 0.37)
+	knots := []Calibration_Pair{{0, 0.05}, {0.25, 0.5}, {1, 0.95}}
+	testing.expect_value(t, through(knots, -1.0), 0.05)
+	testing.expect_value(t, through(knots, 0.0), 0.05)
+	testing.expect_value(t, through(knots, 0.625), 0.725)
+	testing.expect_value(t, through(knots, 1.0), 0.95)
+	testing.expect_value(t, through(knots, 2.0), 0.95)
+}
+
+@(test)
+typed_request_validation :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for body in ([]string{
+		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q"}}}`,
+		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q","range":[0,10],"step":3}}}`,
+		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q","range":[5,5]}}}`,
+		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q","range":[0,10],"unit":1}}}`,
+		`{"state":null,"questions":{"a":{"type":"noul","instructions":"Q","multiple":true}}}`,
+		`{"state":null,"questions":{"a":{"type":"choice","instructions":"Q","criteria":{"a":null},"range":[0,1]}}}`,
+		`{"state":null,"questions":{"a":{"type":"boxes","instructions":"Q","max":17}}}`,
+		`{"state":null,"questions":{"a":{"type":"boxes","instructions":"Q","max":2.5}}}`,
+		`{"state":null,"questions":{"a":{"type":"box","instructions":"Q","max":2}}}`,
+		`{"state":null,"questions":{"a":{"type":"choice","instructions":"Q","criteria":{"a":null},"step":1}}}`,
+	}) {
+		_, err := parse(body)
+		testing.expectf(t, err == .Invalid_Request, "%s", body)
+	}
+	request, err := parse(`{"state":null,"questions":{
+		"items":{"type":"number","instructions":"How many?","range":[0,20],"step":2,"unit":"items"},
+		"few":{"type":"number","instructions":"How many?","range":[0,1]},
+		"dozen":{"type":"number","instructions":"How many?","range":[0,10],"step":1},
+		"many":{"type":"boxes","instructions":"Every one.","max":3}}}`)
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	testing.expect_value(t, request.questions[0].n_values, 11)
+	unit_text, unit_is_text := request.questions[0].unit.(string)
+	testing.expect(t, unit_is_text && unit_text == "items")
+	testing.expect_value(t, request.questions[1].n_values, 128)
+	testing.expect_value(t, request.questions[2].n_values, 11)
+	testing.expect_value(t, request.questions[3].n_blocks, 3)
+}
+
+@(test)
+typed_prompts_and_slots :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	tok := typed_stub()
+	plan, err := build(&tok, `{"state":"The ticket has 3 items and is about billing and delivery.","questions":{
+		"topics":{"type":"choice","multiple":true,"instructions":"Which topics?","criteria":{"billing":"Payments","delivery":"Shipping","login":"Sign-in"}},
+		"count":{"type":"number","instructions":"How many items?","range":[0,10]},
+		"dozen":{"type":"number","instructions":"How many?","range":[0,10],"step":1,"unit":"items"},
+		"where":{"type":"box","instructions":"Where?"},
+		"every":{"type":"boxes","instructions":"Every one.","max":2}}}`)
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	questions := plan.request.questions
+	testing.expect_value(t, render_suffix(&tok, questions[0]),
+		`Which topics?` + "\n\nOptions:\n" + `"billing": Payments` + "\n" + `"delivery": Shipping` + "\n" + `"login": Sign-in` +
+		"\n\nReply with yes or no for each option." + ASSISTANT + `"billing":` + "\n" + `"delivery":` + "\n" + `"login":`)
+	count := render_suffix(&tok, questions[1])
+	testing.expect_value(t, count,
+		`How many items?` + "\n\nEstimate from 0 to 10 on 128 equally spaced values, step 0.0787402: A is 0, DX is 10. Reply with the code only." + ASSISTANT)
+	dozen := render_suffix(&tok, questions[2])
+	testing.expect_value(t, dozen,
+		`How many?` + "\n\nEstimate from 0 to 10 items, in steps of 1. Reply with the number only." + ASSISTANT)
+	box := render_suffix(&tok, questions[3])
+	testing.expect_value(t, box,
+		`Where?` + "\n\nPresence is yes or no. Each edge is a number from 0 to 999, in thousandths of the picture: top and bottom from its top edge, left and right from its left edge. Reply with yes or no at present, then one number at top, bottom, left and right." +
+		ASSISTANT + "present:\ntop:\nbottom:\nleft:\nright:")
+	boxes := render_suffix(&tok, questions[4])
+	testing.expect_value(t, boxes,
+		`Every one.` + "\n\nEvery one of them, 16 at most, in reading order (left edge, then top). Present k is yes when there are at least k. Each edge is a number from 0 to 999, in thousandths of the picture: top and bottom from its top edge, left and right from its left edge. Reply with yes or no at each present, then its top, bottom, left and right." +
+		ASSISTANT + "present 1:\ntop 1:\nbottom 1:\nleft 1:\nright 1:\npresent 2:\ntop 2:\nbottom 2:\nleft 2:\nright 2:")
+	// Three slots for multiple, one for number, five for box, ten for boxes.
+	counts := []int{3, 1, 1, 5, 10}
+	for _, index in questions {
+		testing.expect_value(t, len(plan.readouts[index]), counts[index])
+	}
+	testing.expect_value(t, len(plan.sets[0].positions), 20)
+	testing.expect_value(t, plan.sets[0].tokens[plan.sets[0].positions[0]], i32(':'))
+	testing.expect_value(t, plan.sets[0].tokens[plan.sets[0].positions[2]], i32(':'))
+}
+
+@(test)
+typed_answers_and_calibration :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	tok := typed_stub()
+	plan, err := build(&tok, `{"state":"The ticket has 3 items and is about billing and delivery.","questions":{
+		"topics":{"type":"choice","multiple":true,"instructions":"Which topics?","criteria":{"billing":"Payments","delivery":"Shipping"}},
+		"count":{"type":"number","instructions":"How many?","range":[0,20],"step":1},
+		"where":{"type":"box","instructions":"Where?"},
+		"every":{"type":"boxes","instructions":"Every one.","max":2}}}`)
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	vocab := len(tok.config.tokens)
+	rows := make([dynamic][]f32)
+	// topics: billing yes, delivery no.
+	r1 := make([]f32, vocab)
+	r1[tok.vocab["yes"]] = 2
+	r2 := make([]f32, vocab)
+	r2[tok.vocab["no"]] = 2
+	append(&rows, r1, r2)
+	// count: peak at grid value 12.
+	rc := make([]f32, vocab)
+	rc[tok.vocab["12"]] = 100
+	append(&rows, rc)
+	// box: present, edges top .1 bottom .7 left .2 right .8.
+	rb := make([][]f32, 5)
+	for &r in rb {
+		r = make([]f32, vocab)
+	}
+	rb[0][tok.vocab["yes"]] = 10
+	peaks := [4]int{100, 700, 200, 800}
+	for k in 0 ..< 4 {
+		id, ok := tok.vocab[fmt.aprintf("%d", peaks[k])]
+		testing.expect(t, ok)
+		rb[1+k][id] = 100
+	}
+	append(&rows, ..rb)
+	// boxes: two instances, left .8 (top .3) and left .2 (top .6), both present.
+	for block in 0 ..< 2 {
+		b := make([][]f32, 5)
+		for &r in b {
+			r = make([]f32, vocab)
+		}
+		b[0][tok.vocab["yes"]] = 10
+		edge_peaks := [4]int{300, 600, 800, 900} if block == 0 else [4]int{600, 700, 200, 400}
+		for k in 0 ..< 4 {
+			b[1+k][tok.vocab[fmt.aprintf("%d", edge_peaks[k])]] = 100
+		}
+		append(&rows, ..b)
+	}
+	calibration := []Calibration{
+		{"multiple", []Calibration_Pair{{0, 0.1}, {1, 0.9}}},
+		{"box", []Calibration_Pair{{0, 0.2}, {1, 0.8}}},
+	}
+	body, response_err := response(plan, rows[:], "d1", 1, calibration)
+	if !testing.expect_value(t, response_err, Error.None) {
+		return
+	}
+	root, valid := chat.json_parse(body)
+	answers, _ := chat.json_get(root, "answers")
+	if !testing.expect(t, valid) {
+		return
+	}
+	// raw p = 1/(1+exp(-2)); calibrated = 0.1 + 0.8*p.
+	topics, _ := chat.json_get(answers, "topics")
+	probs, _ := chat.json_get(topics, "probabilities")
+	billing, _ := chat.json_get(probs, "billing")
+	got_billing, _ := chat.json_number_f64(billing)
+	want_billing := 0.1 + 0.8/(1+math.exp(f64(-2)))
+	testing.expect(t, math.abs(got_billing-want_billing) < 1e-12)
+	delivery, _ := chat.json_get(probs, "delivery")
+	got_delivery, _ := chat.json_number_f64(delivery)
+	testing.expect(t, math.abs(got_delivery-(0.1+0.8/(1+math.exp(f64(2))))) < 1e-12)
+	count, _ := chat.json_get(answers, "count")
+	number_value, _ := chat.json_get(count, "number")
+	got_number, _ := chat.json_number_f64(number_value)
+	testing.expect_value(t, got_number, 12.0)
+	where_answer, _ := chat.json_get(answers, "where")
+	found, _ := chat.json_get(where_answer, "found")
+	got_found, _ := chat.json_number_f64(found)
+	testing.expect(t, math.abs(got_found-1/(1+math.exp(f64(-10)))) < 1e-9)
+	box_obj, _ := chat.json_get(where_answer, "box")
+	for entry in ([]struct{key: string, want: f64}{
+		{"top", 0.1}, {"bottom", 0.7}, {"left", 0.2}, {"right", 0.8}}) {
+		value, _ := chat.json_get(box_obj, entry.key)
+		got, _ := chat.json_number_f64(value)
+		testing.expectf(t, math.abs(got-entry.want) < 1e-6, "%s: %.6f", entry.key, got)
+	}
+	box_conf, _ := chat.json_get(where_answer, "confidence")
+	box_conf_value, _ := chat.json_number_f64(box_conf)
+	testing.expect(t, math.abs(box_conf_value-0.8) < 1e-9)
+	every, _ := chat.json_get(answers, "every")
+	boxes, _ := chat.json_get(every, "boxes")
+	box_list, _ := boxes.(chat.Array)
+	testing.expect_value(t, len(box_list), 2)
+	first_box, _ := chat.json_get(box_list[0], "box")
+	first_left, _ := chat.json_get(first_box, "left")
+	first_left_value, _ := chat.json_number_f64(first_left)
+	testing.expect(t, math.abs(first_left_value-0.2) < 1e-6)
+	at_least, _ := chat.json_get(every, "at_least")
+	at_least_bool, at_least_ok := at_least.(bool)
+	testing.expect(t, at_least_ok && at_least_bool)
+
+	// A box with found < 0.5 returns null.
+	rows[3][tok.vocab["yes"]] = 0
+	rows[3][tok.vocab["no"]] = 10
+	body, response_err = response(plan, rows[:], "d1", 1, nil)
+	root, _ = chat.json_parse(body)
+	answers, _ = chat.json_get(root, "answers")
+	where_answer, _ = chat.json_get(answers, "where")
+	box_obj, _ = chat.json_get(where_answer, "box")
+	testing.expect(t, response_err == .None && chat.json_is_null(box_obj))
+
+	// Crossed edges become one bin around their midpoint.
+	top, bottom := box_ordered(0.8, 0.2, 0.001)
+	testing.expect(t, math.abs(top-0.4995) < 1e-12 && math.abs(bottom-0.5005) < 1e-12)
+}

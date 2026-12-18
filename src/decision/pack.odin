@@ -20,11 +20,18 @@ Image_Span :: struct {
 	start, count: int,
 }
 
+Readout_Spec :: struct {
+	offset: int,
+	groups: [][]i32,
+}
+
 Plan :: struct {
 	request:      Request,
 	sets:         []Set,
 	image_spans:  []Image_Span,
 	input_tokens: int,
+	readouts:     [][]Readout_Spec,
+	edge:         Edge_Grid,
 }
 
 MAX_IMAGE_TOKENS :: 4096
@@ -91,6 +98,7 @@ labels :: proc(tok: ^tokenizer.Tokenizer, question: Question) -> Error {
 			used[option.group[0]] = true
 			option.label = code
 			add_form(tok, &option, strings.concatenate({" ", code}))
+		case .Number, .Box, .Boxes:
 		}
 		if len(option.group) == 0 {
 			return .Tokenization
@@ -99,16 +107,159 @@ labels :: proc(tok: ^tokenizer.Tokenizer, question: Question) -> Error {
 	return .None
 }
 
+is_whitespace_byte :: proc(c: byte) -> bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// slot_offsets mirrors upstream d1_readout: tokenize the tail starting at the
+// assistant header, then locate each slot colon token and its distance from
+// the last token of the tail.
+slot_offsets :: proc(
+	tok: ^tokenizer.Tokenizer,
+	question_text: string,
+	slot_ends: []int,
+) -> (offsets: []int, err: Error) {
+	pos_tail := strings.last_index(question_text, ASSISTANT)
+	if pos_tail < 0 {
+		return nil, .Tokenization
+	}
+	tail := question_text[pos_tail:]
+	ids, encode_err := tokenizer.encode(tok, tail, true)
+	if encode_err != .None || len(ids) == 0 {
+		return nil, .Tokenization
+	}
+	ends := make([]int, len(ids))
+	pieces: strings.Builder
+	for id, index in ids {
+		piece, piece_ok := token_piece(tok, id)
+		if !piece_ok {
+			return nil, .Tokenization
+		}
+		strings.write_string(&pieces, piece)
+		ends[index] = strings.builder_len(pieces)
+	}
+	if strings.to_string(pieces) != tail {
+		return nil, .Tokenization
+	}
+	offsets = make([]int, len(slot_ends))
+	for slot_end, index in slot_ends {
+		pos := slot_end - pos_tail
+		if pos < 1 || pos > len(tail) || tail[pos-1] != ':' {
+			return nil, .Tokenization
+		}
+		j := len(ids)
+		for end, token_index in ends {
+			if end >= pos {
+				j = token_index
+				break
+			}
+		}
+		if j >= len(ids) {
+			return nil, .Tokenization
+		}
+		end := min(ends[j], len(tail))
+		for i in pos ..< end {
+			if !is_whitespace_byte(tail[i]) {
+				return nil, .Tokenization
+			}
+		}
+		offsets[index] = j - (len(ids) - 1)
+	}
+	return offsets, .None
+}
+
+build_readouts :: proc(
+	tok: ^tokenizer.Tokenizer,
+	question: ^Question,
+	edge: Edge_Grid,
+	body: string,
+	slot_ends: []int,
+) -> (readouts: []Readout_Spec, err: Error) {
+	switch question.kind {
+	case .Noul, .Score:
+		readout: Readout_Spec
+		readout.groups = make([][]i32, len(question.options))
+		for option, index in question.options {
+			readout.groups[index] = option.group[:]
+		}
+		readouts = make([]Readout_Spec, 1)
+		readouts[0] = readout
+	case .Choice:
+		if !question.multiple {
+			readout: Readout_Spec
+			readout.groups = make([][]i32, len(question.options))
+			for option, index in question.options {
+				readout.groups[index] = option.group[:]
+			}
+			readouts = make([]Readout_Spec, 1)
+			readouts[0] = readout
+			break
+		}
+		yes, no, ok := yes_no_groups(tok)
+		if !ok {
+			return nil, .Tokenization
+		}
+		offsets, offset_err := slot_offsets(tok, body, slot_ends)
+		if offset_err != .None || len(offsets) != len(question.options) {
+			return nil, .Tokenization
+		}
+		groups := make([][]i32, 2)
+		groups[0], groups[1] = yes, no
+		readouts = make([]Readout_Spec, len(question.options))
+		for i in 0 ..< len(question.options) {
+			readouts[i] = Readout_Spec{offset = offsets[i], groups = groups}
+		}
+	case .Number:
+		grid := Grid{question.low, question.high, question.n_values}
+		groups, ok := number_groups(tok, grid, 1)
+		if !ok {
+			_, groups, ok = grid_labels(tok, question.n_values)
+		}
+		if !ok {
+			return nil, .Tokenization
+		}
+		readouts = make([]Readout_Spec, 1)
+		readouts[0] = Readout_Spec{groups = groups}
+	case .Box, .Boxes:
+		yes, no, ok := yes_no_groups(tok)
+		if !ok || len(edge.groups) == 0 {
+			return nil, .Tokenization
+		}
+		offsets, offset_err := slot_offsets(tok, body, slot_ends)
+		blocks := 1 if question.kind == .Box else question.n_blocks
+		if offset_err != .None || len(offsets) != blocks*5 {
+			return nil, .Tokenization
+		}
+		presence := make([][]i32, 2)
+		presence[0], presence[1] = yes, no
+		readouts = make([]Readout_Spec, blocks*5)
+		for slot in 0 ..< blocks*5 {
+			groups := presence if slot % 5 == 0 else edge.groups
+			readouts[slot] = Readout_Spec{offset = offsets[slot], groups = groups}
+		}
+	}
+	return readouts, .None
+}
+
 Segment :: struct {
-	text:   string,
-	lone:   []i32,
-	packed: []i32,
+	text:     string,
+	lone:     []i32,
+	packed:   []i32,
+	readouts: []Readout_Spec,
 }
 
 set_length :: proc(prefix: []i32, segments: []Segment) -> int {
 	count := len(prefix) + len(segments[0].lone)
 	for segment in segments[1:] {
 		count += len(segment.packed)
+	}
+	return count
+}
+
+set_positions :: proc(segments: []Segment) -> int {
+	count := 0
+	for segment in segments {
+		count += len(segment.readouts)
 	}
 	return count
 }
@@ -129,6 +280,14 @@ build_request :: proc(
 	if size > MAX_POSITIONS {
 		return {}, .Too_Many_Positions
 	}
+	edge := Edge_Grid{}
+	for question in request.questions {
+		if question.kind == .Box || question.kind == .Boxes {
+			edge = edge_grid_init(tok)
+			break
+		}
+	}
+	plan.edge = edge
 	has_images := len(request.images) > 0
 	if has_images {
 		if len(image_counts) != len(request.images) {
@@ -189,10 +348,25 @@ build_request :: proc(
 		}
 	}
 	segments := make([]Segment, count)
+	plan.readouts = make([][]Readout_Spec, count)
 	for &segment, index in segments {
-		question := request.questions[index]
-		labels(tok, question) or_return
-		segment.text = render_suffix(tok, question)
+		question := &plan.request.questions[index]
+		slot_ends: [dynamic]int
+		if !typed(question^) {
+			labels(tok, question^) or_return
+		}
+		typed_body := ""
+		render_err: Error
+		segment.text, render_err = render_suffix_parts(tok, question^, edge, &slot_ends, &typed_body)
+		if render_err != .None {
+			return {}, render_err
+		}
+		readouts, readout_err := build_readouts(tok, question, edge, typed_body, slot_ends[:])
+		if readout_err != .None {
+			return {}, readout_err
+		}
+		segment.readouts = readouts
+		plan.readouts[index] = readouts
 		segment.lone, failure = tokenizer.encode(tok, segment.text, true)
 		if failure != .None || len(segment.lone) == 0 {
 			return {}, .Tokenization
@@ -208,7 +382,8 @@ build_request :: proc(
 	for max_tokens > 0 {
 		fits := true
 		for start := 0; start < count; start += size {
-			if set_length(prefix, segments[start:min(start+size, count)]) > max_tokens {
+			part := segments[start:min(start+size, count)]
+			if set_length(prefix, part) > max_tokens || set_positions(part) > MAX_POSITIONS {
 				fits = false
 				break
 			}
@@ -221,6 +396,22 @@ build_request :: proc(
 		}
 		size -= 1
 	}
+	for {
+		fits := true
+		for start := 0; start < count; start += size {
+			if set_positions(segments[start:min(start+size, count)]) > MAX_POSITIONS {
+				fits = false
+				break
+			}
+		}
+		if fits {
+			break
+		}
+		if request.set_size > 0 || size == 1 {
+			return {}, .Too_Many_Positions
+		}
+		size -= 1
+	}
 	plan.sets = make([]Set, (count+size-1)/size)
 	for &set, index in plan.sets {
 		start := index*size
@@ -228,7 +419,7 @@ build_request :: proc(
 		length := set_length(prefix, part)
 		set.tokens = make([]i32, length)
 		set.scopes = make([]i32, length)
-		set.positions = make([]i32, len(part))
+		set.positions = make([]i32, set_positions(part))
 		if !has_images {
 			first, token_err := tokenizer.encode(tok, strings.concatenate({head, part[0].text}), true)
 			if token_err != .None || len(first) != len(prefix)+len(part[0].lone) ||
@@ -241,6 +432,7 @@ build_request :: proc(
 			copy(set.tokens[len(prefix):], part[0].lone)
 		}
 		offset := len(prefix)
+		position_index := 0
 		for segment, position in part {
 			ids := segment.lone if position == 0 else segment.packed
 			copy(set.tokens[offset:], ids)
@@ -248,7 +440,10 @@ build_request :: proc(
 				scope = i32(position+1)
 			}
 			offset += len(ids)
-			set.positions[position] = i32(offset-1)
+			for readout in segment.readouts {
+				set.positions[position_index] = i32(offset-1+readout.offset)
+				position_index += 1
+			}
 		}
 		plan.input_tokens += length
 	}

@@ -6,3 +6,8 @@
 // plan.image_spans (scope 0), collecting one row per zero-based position.
 // Pass those rows in order across all sets to response.
 package decision
+
+// Typed d1 questions (multiple, number, box, boxes) read at several prompt
+// positions. plan.readouts holds one entry per readout position in question
+// order; pass one logit row per entry to response. Typed answers use the
+// optional calibration tables passed to response (identity when empty).
