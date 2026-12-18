@@ -1,7 +1,9 @@
 package main
 
+import "core:encoding/base64"
 import "core:fmt"
 import "core:math"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -9,6 +11,7 @@ import "core:thread"
 import chat "./chat"
 import client "./http/client"
 import http "./http"
+import mmproj "./mmproj"
 import modeldir "./modeldir"
 
 @(private = "file")
@@ -62,7 +65,10 @@ serve_decision_prepare_rejects_bad_requests :: proc(t: ^testing.T) {
 	status, failure := serve_prepare_decision(&state, &job, "not json")
 	testing.expect_value(t, status, http.Status.Bad_Request)
 	testing.expect(t, failure != "")
-	status, failure = serve_prepare_decision(&state, &job, `{"state":"x","images":["data:image/png;base64,AAAA"],"questions":{}}`)
+	status, failure = serve_prepare_decision(&state, &job, `{"state":"x","images":["data:image/png;base64,AAAA"],"questions":{"q":{"type":"noul","instructions":"ok?"}}}`)
+	testing.expect_value(t, status, http.Status.Bad_Request)
+	testing.expect(t, failure != "")
+	status, failure = serve_prepare_decision(&state, &job, `{"state":"x","audio":["data:audio/wav;base64,AAAA"],"questions":{"q":{"type":"noul","instructions":"ok?"}}}`)
 	testing.expect_value(t, status, http.Status.Not_Implemented)
 	testing.expect(t, failure != "")
 }
@@ -183,8 +189,87 @@ serve_systemone_over_http_on :: proc(t: ^testing.T, device: Device) {
 	testing.expect_value(t, huge.status, 400)
 	image: Test_Response
 	d1_post(t, ts.port, "/v1/systemone", `{"state":"x","images":["data:image/png;base64,AAAA"],"questions":{"q":{"type":"noul","instructions":"ok?"}}}`, &image)
-	testing.expect_value(t, image.status, 501)
+	testing.expect_value(t, image.status, 400)
 	invalid: Test_Response
 	d1_post(t, ts.port, "/v1/systemone", `{"questions":{}}`, &invalid)
 	testing.expect_value(t, invalid.status, 400)
+}
+
+@(private = "file")
+D1_IMAGE_QUESTIONS :: `"questions":{"pic":{"type":"choice","instructions":"What is this image?","criteria":{"photo":null}},"has":{"type":"noul","instructions":"Does the image contain text?"}}`
+
+@(test)
+serve_systemone_image_over_http :: proc(t: ^testing.T) {
+	serve_systemone_image_over_http_on(t, .Cpu)
+}
+
+@(test)
+serve_systemone_image_over_http_vk :: proc(t: ^testing.T) {
+	serve_systemone_image_over_http_on(t, .Vk)
+}
+
+// serve_systemone_image_over_http_on runs the §5 picture golden through
+// /v1/systemone on one engine with the lfm3vl projector.
+serve_systemone_image_over_http_on :: proc(t: ^testing.T, device: Device) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	path := modeldir.d1_path()
+	mmproj_path := modeldir.d1_mmproj_path()
+	if path == "" || mmproj_path == "" {
+		return
+	}
+	photo, read_err := os.read_entire_file("testdata/vision/test-1.jpeg", context.temp_allocator)
+	if !testing.expect(t, read_err == nil, "testdata/vision/test-1.jpeg is missing") {
+		return
+	}
+	encoded, _ := base64.encode(photo, allocator = context.temp_allocator)
+	body := fmt.aprintf(`{{"state":null,"images":["data:image/jpeg;base64,%s"],%s}}`, encoded, D1_IMAGE_QUESTIONS)
+	session, opened := open_session(
+		path, 1024, 8, device, .Performance, false,
+		options = {allow_decision = true, mmproj_path = mmproj_path},
+	)
+	if !testing.expect(t, opened) {
+		return
+	}
+	defer destroy_session(session)
+	testing.expect_value(t, session.projector.vision.projector_type, mmproj.Projector_Type.LFM3VL)
+	state := new(Serve_State, context.allocator)
+	state.config.defaults = {temp = 0.8, top_k = 40, top_p = 0.95, repeat_penalty = 1, repeat_last_n = 64}
+	if !testing.expect(t, serve_state_setup(state, session, "d1", path)) {
+		return
+	}
+	defer serve_state_teardown(state)
+	worker := thread.create_and_start_with_poly_data(state, serve_worker)
+	defer {
+		if sync.mutex_guard(&state.mutex) {
+			state.stopping = true
+		}
+		sync.cond_broadcast(&state.cond)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	ts := new(Test_Server, context.allocator)
+	ts.state = state
+	server_thread := thread.create_and_start_with_poly_data(ts, test_server_run)
+	defer {
+		http.server_shutdown(&ts.server)
+		thread.join(server_thread)
+		thread.destroy(server_thread)
+	}
+	sync.sema_wait(&ts.ready)
+	if !testing.expect(t, !ts.failed, "cannot listen") {
+		return
+	}
+	out: Test_Response
+	d1_post(t, ts.port, "/v1/systemone", body, &out)
+	testing.expect_value(t, out.status, 200)
+	text := string(out.body[:])
+	pic := d1_answer(t, text, "pic")
+	pick, _ := chat.json_get_string(pic, "choice")
+	testing.expectf(t, pick == "photo", "%s", text)
+	has := d1_answer(t, text, "has")
+	testing.expectf(t, math.abs(d1_number(has, "noul") - 0.9859742) < 1e-3, "%s", text)
+	root, _ := chat.json_parse(text, context.temp_allocator)
+	usage, _ := chat.json_get(root, "usage")
+	testing.expect_value(t, d1_number(usage, "input_tokens"), 350)
 }

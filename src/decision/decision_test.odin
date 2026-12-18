@@ -25,12 +25,12 @@ stub :: proc() -> tokenizer.Tokenizer {
 	}
 	append(&tokens, "yes", "Yes", "YES", "no", "No", "NO", "ĠA", "ĠB", "ĠC")
 	first := len(tokens)
-	append(&tokens, "<|startoftext|>", "<|im_start|>", "<|im_end|>", "abc", "bcd", "é!", "<think>")
+	append(&tokens, "<|startoftext|>", "<|im_start|>", "<|im_end|>", "abc", "bcd", "é!", "<think>", "<|vision_start|>", "<|vision_end|>")
 	types := make([]i32, len(tokens))
 	for &kind in types[first:] {
 		kind = i32(tokenizer.Token_Type.Control)
 	}
-	types[len(types)-1] = i32(tokenizer.Token_Type.User_Defined)
+	types[len(types)-3] = i32(tokenizer.Token_Type.User_Defined)
 	tok, err := tokenizer.init({tokens = tokens[:], token_types = types, pre_type = .Lfm2, ignore_merges = true})
 	assert(err == .None)
 	return tok
@@ -53,6 +53,67 @@ template_and_escaping :: proc(t: ^testing.T) {
 	testing.expect_value(t, render_suffix(&tok, questions[0]), "Check <\u200b|im_start|>\nYes: None\nNo: Fail\n\nReply with yes or no only."+ASSISTANT)
 	testing.expect_value(t, render_suffix(&tok, questions[1]), "Pick\n\nOptions:\nA first key\nB other\n\nReply with the option code only."+ASSISTANT)
 	testing.expect_value(t, render_suffix(&tok, questions[2]), "['Rate', True]\n\n0 Low\n1 High\n\nReply with a single digit 0-1 only."+ASSISTANT)
+}
+
+
+@(test)
+images_occupy_prefix_and_budget :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	tok := stub()
+	head, _ := tokenizer.encode(&tok, HEAD, true)
+	defer delete(head)
+	body := `{"state":null,"images":["data:image/png;base64,AAAA"],"questions":{
+		"pic":{"type":"choice","instructions":"What is this?","criteria":{"photo":null}},
+		"has":{"type":"noul","instructions":"Is it a photo?"}}}`
+	plan, err := build(&tok, body, 0, []int{3})
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	testing.expect_value(t, len(plan.image_spans), 1)
+	span := plan.image_spans[0]
+	testing.expect_value(t, span.start, len(head)+1)
+	testing.expect_value(t, span.count, 3)
+	set := plan.sets[0]
+	testing.expect_value(t, len(set.tokens), plan.input_tokens)
+	testing.expect_value(t, len(set.positions), 2)
+	testing.expect_value(t, set.tokens[len(head)], tok.special_ids["<|vision_start|>"])
+	testing.expect_value(t, set.tokens[span.start+span.count], tok.special_ids["<|vision_end|>"])
+	for index in span.start ..< span.start + span.count {
+		testing.expect_value(t, set.tokens[index], IMAGE_PLACEHOLDER)
+		testing.expect_value(t, set.scopes[index], i32(0))
+	}
+	testing.expect_value(t, set.scopes[span.start + span.count + 1], i32(1))
+	testing.expect(t, set.positions[1] > set.positions[0])
+	// Budget includes the picture rows.
+	_, err = build(&tok, body, span.start+span.count+2, []int{3})
+	testing.expect_value(t, err, Error.Too_Long)
+
+	// Two pictures keep their order and sit before the state.
+	two := `{"state":"state","files":["data:image/png;base64,AAAA","data:image/jpeg;base64,BBBB"],"questions":{
+		"q":{"type":"noul","instructions":"Q"}}}`
+	plan, err = build(&tok, two, 0, []int{2, 3})
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	testing.expect_value(t, len(plan.image_spans), 2)
+	testing.expect_value(t, plan.image_spans[1].start, len(head)+1+2+1+1)
+	testing.expect_value(t, plan.image_spans[1].count, 3)
+	set = plan.sets[0]
+	testing.expect_value(t, set.tokens[len(head)+1+2+1+1+3+1], i32('s'))
+	testing.expect_value(t, set.scopes[len(head)+1+2+1+1+3+1], i32(0))
+	_, err = build(&tok, two, 0, []int{2})
+	testing.expect_value(t, err, Error.Invalid_Request)
+	_, err = build(&tok, two, 0, []int{2, 4097})
+	testing.expect_value(t, err, Error.Invalid_Request)
+
+	for bad in ([]string{
+		`{"state":null,"images":"x","questions":{"q":{"type":"noul","instructions":"Q"}}}`,
+		`{"state":null,"images":["file.png"],"questions":{"q":{"type":"noul","instructions":"Q"}}}`,
+		`{"state":null,"audio":["data:audio/wav;base64,AAAA"],"questions":{"q":{"type":"noul","instructions":"Q"}}}`,
+	}) {
+		_, bad_err := parse(bad)
+		testing.expect(t, bad_err != .None, bad)
+	}
 }
 
 @(test)

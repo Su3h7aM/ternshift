@@ -3,6 +3,7 @@ package decision
 import "../chat"
 import "core:fmt"
 import "core:strconv"
+import "core:strings"
 
 Kind :: enum {Noul, Choice, Score}
 Error :: enum {None, Invalid_Request, Unsupported, Too_Many_Positions, Too_Long, Tokenization, Invalid_Logits}
@@ -23,10 +24,17 @@ Question :: struct {
 
 Request :: struct {
 	state:         chat.Value,
+	images:        []string,
 	questions:     []Question,
 	set_size:      int,
 	score_readout: string,
 	abstain_below: f64,
+}
+
+MAX_IMAGES :: 16
+
+parse_request :: proc(body: string) -> (request: Request, err: Error) {
+	return parse(body)
 }
 
 parse :: proc(body: string) -> (request: Request, err: Error) {
@@ -34,15 +42,35 @@ parse :: proc(body: string) -> (request: Request, err: Error) {
 	if !ok {
 		return {}, .Invalid_Request
 	}
-	for key in ([]string{"images", "files", "audio"}) {
+	images := make([dynamic]string)
+	for key in ([]string{"files", "images"}) {
 		media, _ := chat.json_get(root, key)
-		if !chat.json_is_null(media) {
-			items, array := media.(chat.Array)
-			if !array || len(items) > 0 {
-				return {}, .Unsupported
+		if chat.json_is_null(media) {
+			continue
+		}
+		items, array := media.(chat.Array)
+		if !array {
+			return {}, .Invalid_Request
+		}
+		for item in items {
+			url, is_string := item.(string)
+			if !is_string || !strings.has_prefix(url, "data:") || len(images) >= MAX_IMAGES {
+				return {}, .Invalid_Request
 			}
+			append(&images, url)
 		}
 	}
+	audio, _ := chat.json_get(root, "audio")
+	if !chat.json_is_null(audio) {
+		items, array := audio.(chat.Array)
+		if !array {
+			return {}, .Invalid_Request
+		}
+		if len(items) > 0 {
+			return {}, .Unsupported
+		}
+	}
+	request.images = images[:]
 	request.state, ok = chat.json_get(root, "state")
 	if !ok {
 		return {}, .Invalid_Request

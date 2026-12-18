@@ -17,6 +17,7 @@ import "core:time"
 import chat "./chat"
 import decision "./decision"
 import http "./http"
+import mmproj "./mmproj"
 import model "./model"
 import sse "./sse"
 import tokenizer "./tokenizer"
@@ -66,6 +67,8 @@ Serve_Job :: struct {
 	transcription: Serve_Transcription,
 	// plan is the packed d1 request of a Decision job.
 	plan:        decision.Plan,
+	// decision_images are the encoded d1 pictures injected at plan.image_spans.
+	decision_images: []mmproj.Encoded_Image,
 	thinking:    bool,
 	params:      model.Sampler_Params,
 	max_tokens:  int,
@@ -586,30 +589,72 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 }
 
 // serve_prepare_decision packs a /v1/systemone body into the job's plan. The
-// status says how a failure is reported: 400 for a bad or over-budget request,
-// 501 for what d1 supports upstream but this build does not (images).
+// status says how a failure is reported: 400 for a bad, over-budget or
+// unencodable request, 501 for what d1 supports upstream but this build does
+// not (audio and multiple choice).
 @(private)
 serve_prepare_decision :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (status: http.Status, failure: string) {
 	context.allocator = job.allocator
-	plan, err := decision.build(&state.session.tokenizer, body, state.session.ctx)
-	switch err {
-	case .None:
-	case .Unsupported:
-		return .Not_Implemented, "images, files, audio and multiple choice are not supported yet"
-	case .Invalid_Request:
-		return .Bad_Request, "invalid systemone request"
-	case .Too_Many_Positions:
-		return .Bad_Request, fmt.aprintf("a set holds at most %d questions", decision.MAX_POSITIONS)
-	case .Too_Long:
-		return .Bad_Request, fmt.aprintf("the prompt does not fit the context of %d tokens; start the server with a larger --ctx or send fewer questions", state.session.ctx)
-	case .Tokenization, .Invalid_Logits:
-		return .Bad_Request, "cannot tokenize the request"
+	session := state.session
+	request, parse_err := decision.parse_request(body)
+	if parse_err != .None {
+		return serve_decision_error(session, parse_err)
+	}
+	image_counts: []int
+	if len(request.images) > 0 {
+		projector := &session.projector
+		if !session.has_projector || projector.vision.projector_type != .LFM3VL || projector.lfm3vl.blocks == nil {
+			return .Bad_Request, "image input requires --mmproj with an lfm3vl vision projector"
+		}
+		images := make([]mmproj.Encoded_Image, len(request.images))
+		counts := make([]int, len(request.images))
+		for url, index in request.images {
+			image, decode_err := mmproj.decode_data_uri(url, mmproj.DEFAULT_MAX_URI_BYTES, job.allocator)
+			if decode_err != .None {
+				return .Bad_Request, fmt.aprintf("cannot decode image %d: %v", index+1, decode_err)
+			}
+			encoded, encode_err := mmproj.encode_image(projector, image, job.allocator)
+			mmproj.image_destroy(&image)
+			if encode_err != .None {
+				return .Bad_Request, fmt.aprintf("cannot encode image %d: %v", index+1, encode_err)
+			}
+			if encoded.n_tokens <= 0 || encoded.n_tokens > decision.MAX_IMAGE_TOKENS {
+				return .Bad_Request, fmt.aprintf("image %d has %d tokens; the limit is %d", index+1, encoded.n_tokens, decision.MAX_IMAGE_TOKENS)
+			}
+			images[index] = encoded
+			counts[index] = encoded.n_tokens
+		}
+		job.decision_images = images
+		image_counts = counts
+	}
+	plan, err := decision.build_request(&session.tokenizer, request, session.ctx, image_counts)
+	if err != .None {
+		return serve_decision_error(session, err)
 	}
 	job.plan = plan
 	job.created = time.to_unix_seconds(time.now())
 	job.model_name = state.config.model_name
 	job.id = fmt.aprintf("sysone-%x", rand.uint64())
 	return .OK, ""
+}
+
+@(private)
+serve_decision_error :: proc(session: ^Session, err: decision.Error) -> (http.Status, string) {
+	switch err {
+	case .None:
+		return .OK, ""
+	case .Unsupported:
+		return .Not_Implemented, "audio and multiple choice are not supported yet"
+	case .Invalid_Request:
+		return .Bad_Request, "invalid systemone request"
+	case .Too_Many_Positions:
+		return .Bad_Request, fmt.aprintf("a set holds at most %d questions", decision.MAX_POSITIONS)
+	case .Too_Long:
+		return .Bad_Request, fmt.aprintf("the prompt does not fit the context of %d tokens; start the server with a larger --ctx or send fewer questions", session.ctx)
+	case .Tokenization, .Invalid_Logits:
+		return .Bad_Request, "cannot tokenize the request"
+	}
+	return .Bad_Request, "invalid systemone request"
 }
 
 // serve_transcription_form reads a transcription request's multipart body. The
@@ -860,9 +905,18 @@ serve_image_prefill :: proc(
 serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	context.allocator = job.allocator
 	width := session_vocab_size(state.session)
+	spans := make([]model.Embedding_Span, len(job.decision_images))
+	for image, index in job.decision_images {
+		if index >= len(job.plan.image_spans) {
+			serve_finish(job, .Internal_Server_Error, "the decision image spans are missing")
+			return
+		}
+		span := job.plan.image_spans[index]
+		spans[index] = model.Embedding_Span{span.start, span.count, image.embeddings}
+	}
 	rows := make([dynamic][]f32, 0, len(job.plan.request.questions))
 	for set in job.plan.sets {
-		flat, ok := serve_decision_forward(state, set)
+		flat, ok := serve_decision_forward(state, set, spans)
 		if !ok || len(flat) != len(set.positions)*width {
 			serve_finish(job, .Internal_Server_Error, "the decision forward pass failed")
 			return
@@ -884,14 +938,16 @@ serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 // packed set on the CPU or Vulkan LFM3 engine and returns one vocabulary row
 // per readout position.
 @(private)
-serve_decision_forward :: proc(state: ^Serve_State, set: decision.Set) -> (rows: []f32, ok: bool) {
+serve_decision_forward :: proc(
+	state: ^Serve_State, set: decision.Set, spans: []model.Embedding_Span,
+) -> (rows: []f32, ok: bool) {
 	switch engine in state.session.engine {
 	case ^Lfm3_Cpu_Engine:
 		return model.lfm3_decision_forward(
-			&state.session.weights, &engine.scratch, &engine.pool, set.tokens, set.scopes, set.positions, context.allocator,
+			&state.session.weights, &engine.scratch, &engine.pool, set.tokens, set.scopes, set.positions, spans, context.allocator,
 		)
 	case ^Lfm3_Vk_Engine:
-		logits, err := model.lfm3_vk_decision_forward(&engine.exec, set.tokens, set.scopes, set.positions, context.allocator)
+		logits, err := model.lfm3_vk_decision_forward(&engine.exec, set.tokens, set.scopes, set.positions, spans, context.allocator)
 		return logits, err == .None
 	case ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 	}

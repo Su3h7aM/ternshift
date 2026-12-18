@@ -3,10 +3,14 @@ package model
 import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 import "core:time"
+import "../chat"
 import "../cpu"
+import "../decision"
 import "../gguf"
+import "../mmproj"
 import "../modeldir"
 import "../quant"
 import "../tensor"
@@ -366,4 +370,125 @@ vk_attn_scope_case :: proc(
 	}
 	_, open_rel := vk_attn_test_compare(actual, expected, n_head, head_dim)
 	testing.expectf(t, open_rel > 1e-2, "%s: scopes did not change the output (%v)", shader_name, open_rel)
+}
+
+// IMAGE_QUESTIONS is the §5 picture request: one choice level with key
+// "photo" and a noul about the picture.
+@(private)
+D1_IMAGE_QUESTIONS :: `"questions":{"pic":{"type":"choice","instructions":"What is this image?","criteria":{"photo":null}},"has":{"type":"noul","instructions":"Does the image contain text?"}}`
+
+@(private)
+d1_image_body :: proc() -> string {
+	return strings.concatenate({`{"state":null,"images":["data:image/jpeg;base64,AAAA"],`, D1_IMAGE_QUESTIONS, "}"})
+}
+
+// test_lfm3_decision_image_golden runs the §5 picture request on the CPU and
+// the device: the lfm3vl encoder's rows are injected at the media positions and
+// both backends match the llama.cpp answer.
+@(test)
+test_lfm3_decision_image_golden :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	path := modeldir.d1_path()
+	mmproj_path := modeldir.d1_mmproj_path()
+	if path == "" || mmproj_path == "" {
+		return
+	}
+	file, open_err := gguf.open(path, .Mmap)
+	if !testing.expect(t, open_err == .None) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := lfm3_weights_load(file)
+	if !testing.expect(t, load_err == .None) {
+		return
+	}
+	defer lfm3_weights_destroy(&weights)
+	tok, tok_err := load_tokenizer(file)
+	if !testing.expect(t, tok_err == .None) {
+		return
+	}
+	defer tokenizer.destroy(&tok)
+	projector, proj_err := mmproj.open(mmproj_path)
+	if !testing.expect(t, proj_err == .None) {
+		return
+	}
+	defer mmproj.close(&projector)
+	image, image_err := mmproj.decode_image_file("testdata/vision/test-1.jpeg", context.allocator)
+	if !testing.expect(t, image_err == .None) {
+		return
+	}
+	defer mmproj.image_destroy(&image)
+	encoded, encode_err := mmproj.encode_image(&projector, image, context.allocator)
+	if !testing.expect(t, encode_err == .None) {
+		return
+	}
+	defer mmproj.encoded_image_destroy(&encoded)
+	testing.expect_value(t, encoded.n_tokens, 300)
+
+	body := d1_image_body()
+	plan, plan_err := decision.build(&tok, body, 0, []int{encoded.n_tokens})
+	if !testing.expect_value(t, plan_err, decision.Error.None) {
+		return
+	}
+	testing.expect_value(t, plan.input_tokens, 350)
+	testing.expect_value(t, len(plan.sets), 1)
+	set := plan.sets[0]
+	spans := []Embedding_Span{{plan.image_spans[0].start, plan.image_spans[0].count, encoded.embeddings}}
+	cfg := &weights.cfg
+
+	pool: tensor.Thread_Pool
+	if !testing.expect(t, tensor.thread_pool_init(&pool, 8) == .None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	scratch: cpu.Scratch
+	if !testing.expect(t, cpu.scratch_init(&scratch, max(cfg.feed_forward_length, 3*cfg.embedding_length), 1) == nil) {
+		return
+	}
+	defer cpu.scratch_destroy(&scratch)
+	cpu_rows, ok := lfm3_decision_forward(&weights, &scratch, &pool, set.tokens, set.scopes, set.positions, spans)
+	if !testing.expect(t, ok) {
+		return
+	}
+	defer delete(cpu_rows)
+	vocab := cfg.vocab_size
+	cpu_answer := [][]f32{cpu_rows[:vocab], cpu_rows[vocab:]}
+	check_image_golden(t, plan, cpu_answer, "cpu", cfg)
+
+	ex: LFM3_Vk_Executor
+	options := LFM3_Vk_Options{max_seq = 1024, max_batch = 512, score_batch = 256, profile = false}
+	if !testing.expect_value(t, lfm3_vk_init(&ex, &weights, options), LFM3_Vk_Error.None) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	vk_rows, vk_err := lfm3_vk_decision_forward(&ex, set.tokens, set.scopes, set.positions, spans)
+	if !testing.expect_value(t, vk_err, LFM3_Vk_Error.None) {
+		return
+	}
+	defer delete(vk_rows)
+	vk_decision_expect_rows(t, "image", vk_rows, cpu_rows, vocab)
+	vk_answer := [][]f32{vk_rows[:vocab], vk_rows[vocab:]}
+	check_image_golden(t, plan, vk_answer, "vk", cfg)
+}
+
+@(private)
+check_image_golden :: proc(t: ^testing.T, plan: decision.Plan, rows: [][]f32, label: string, cfg: ^LFM3_Config) {
+	body, err := decision.response(plan, rows, "d1", f64(cfg.decision_temperature_choice))
+	if !testing.expect_value(t, err, decision.Error.None) {
+		return
+	}
+	root, valid := chat.json_parse(body)
+	if !testing.expectf(t, valid, "%s: %s", label, body) {
+		return
+	}
+	answers, _ := chat.json_get(root, "answers")
+	pic, _ := chat.json_get(answers, "pic")
+	pick, _ := chat.json_get_string(pic, "choice")
+	testing.expectf(t, pick == "photo", "%s pic: %s", label, body)
+	has, _ := chat.json_get(answers, "has")
+	value, _ := chat.json_get(has, "noul")
+	noul, _ := chat.json_number_f64(value)
+	fmt.printfln("d1 image golden %s: has.noul %.7f", label, noul)
+	testing.expectf(t, math.abs(noul - 0.9859742) < 1e-3, "%s has.noul %.7f: %s", label, noul, body)
 }

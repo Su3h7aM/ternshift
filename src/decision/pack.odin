@@ -16,11 +16,19 @@ Set :: struct {
 	positions: []i32,
 }
 
+Image_Span :: struct {
+	start, count: int,
+}
+
 Plan :: struct {
 	request:      Request,
 	sets:         []Set,
+	image_spans:  []Image_Span,
 	input_tokens: int,
 }
+
+MAX_IMAGE_TOKENS :: 4096
+IMAGE_PLACEHOLDER :: 0
 
 add_form :: proc(tok: ^tokenizer.Tokenizer, option: ^Option, form: string) -> bool {
 	ids, err := tokenizer.encode(tok, form, false)
@@ -105,22 +113,80 @@ set_length :: proc(prefix: []i32, segments: []Segment) -> int {
 	return count
 }
 
-build :: proc(tok: ^tokenizer.Tokenizer, body: string, max_tokens := 0) -> (plan: Plan, err: Error) {
+build :: proc(
+	tok: ^tokenizer.Tokenizer, body: string, max_tokens := 0, image_counts: []int = nil,
+) -> (plan: Plan, err: Error) {
 	request := parse(body) or_return
+	return build_request(tok, request, max_tokens, image_counts)
+}
+
+build_request :: proc(
+	tok: ^tokenizer.Tokenizer, request: Request, max_tokens := 0, image_counts: []int = nil,
+) -> (plan: Plan, err: Error) {
 	plan.request = request
 	count := len(request.questions)
 	size := min(count, request.set_size if request.set_size > 0 else DEFAULT_SET_SIZE)
 	if size > MAX_POSITIONS {
 		return {}, .Too_Many_Positions
 	}
-	head, header := HEAD, ""
+	has_images := len(request.images) > 0
+	if has_images {
+		if len(image_counts) != len(request.images) {
+			return {}, .Invalid_Request
+		}
+		for amount in image_counts {
+			if amount <= 0 || amount > MAX_IMAGE_TOKENS {
+				return {}, .Invalid_Request
+			}
+		}
+	}
+	header := ""
 	if !chat.json_is_null(request.state) {
 		header = HEADER
+	}
+	head := HEAD
+	if !chat.json_is_null(request.state) {
 		head = strings.concatenate({HEAD, d1_break(tok, text_of(request.state, false)), "\n\n\n", header})
 	}
-	prefix, failure := tokenizer.encode(tok, head, true)
-	if failure != .None || len(prefix) == 0 {
-		return {}, .Tokenization
+	prefix: []i32
+	failure: tokenizer.Tokenize_Error
+	if has_images {
+		vision_start, has_start := tok.special_ids["<|vision_start|>"]
+		vision_end, has_end := tok.special_ids["<|vision_end|>"]
+		if !has_start || !has_end {
+			return {}, .Tokenization
+		}
+		prefix_dyn := make([dynamic]i32)
+		base, base_err := tokenizer.encode(tok, HEAD, true)
+		if base_err != .None {
+			return {}, .Tokenization
+		}
+		append(&prefix_dyn, ..base)
+		image_spans := make([]Image_Span, len(image_counts))
+		for amount, index in image_counts {
+			append(&prefix_dyn, vision_start)
+			image_spans[index] = {len(prefix_dyn), amount}
+			for _ in 0 ..< amount {
+				append(&prefix_dyn, IMAGE_PLACEHOLDER)
+			}
+			append(&prefix_dyn, vision_end)
+		}
+		plan.image_spans = image_spans
+		if !chat.json_is_null(request.state) {
+			rest, rest_err := tokenizer.encode(tok, strings.concatenate({
+				d1_break(tok, text_of(request.state, false)), "\n\n\n", header,
+			}), true)
+			if rest_err != .None {
+				return {}, .Tokenization
+			}
+			append(&prefix_dyn, ..rest)
+		}
+		prefix = prefix_dyn[:]
+	} else {
+		prefix, failure = tokenizer.encode(tok, head, true)
+		if failure != .None || len(prefix) == 0 {
+			return {}, .Tokenization
+		}
 	}
 	segments := make([]Segment, count)
 	for &segment, index in segments {
@@ -163,12 +229,17 @@ build :: proc(tok: ^tokenizer.Tokenizer, body: string, max_tokens := 0) -> (plan
 		set.tokens = make([]i32, length)
 		set.scopes = make([]i32, length)
 		set.positions = make([]i32, len(part))
-		first, token_err := tokenizer.encode(tok, strings.concatenate({head, part[0].text}), true)
-		if token_err != .None || len(first) != len(prefix)+len(part[0].lone) ||
-		   !slice.equal(first[len(prefix):], part[0].lone) {
-			return {}, .Tokenization
+		if !has_images {
+			first, token_err := tokenizer.encode(tok, strings.concatenate({head, part[0].text}), true)
+			if token_err != .None || len(first) != len(prefix)+len(part[0].lone) ||
+			   !slice.equal(first[len(prefix):], part[0].lone) {
+				return {}, .Tokenization
+			}
+			copy(set.tokens, first)
+		} else {
+			copy(set.tokens, prefix)
+			copy(set.tokens[len(prefix):], part[0].lone)
 		}
-		copy(set.tokens, first)
 		offset := len(prefix)
 		for segment, position in part {
 			ids := segment.lone if position == 0 else segment.packed

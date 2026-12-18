@@ -17,6 +17,7 @@ import vulkan "vendor:vulkan"
 lfm3_vk_decision_forward :: proc(
 	ex: ^LFM3_Vk_Executor,
 	tokens, scopes, readout_positions: []i32,
+	embed_spans: []Embedding_Span = nil,
 	allocator := context.allocator,
 ) -> (logits: []f32, err: LFM3_Vk_Error) {
 	if ex == nil || !ex.kernels_ready || ex.cfg.causal || ex.scope_buffer.mapped == nil {
@@ -45,10 +46,27 @@ lfm3_vk_decision_forward :: proc(
 			return nil, .Invalid_Argument
 		}
 	}
+	width := ex.cfg.embedding_length
+	span_end := 0
+	for span in embed_spans {
+		if width <= 0 || span.start < span_end || span.count <= 0 || span.start > count-span.count ||
+		   len(span.rows)%width != 0 || len(span.rows)/width != span.count {
+			return nil, .Invalid_Argument
+		}
+		span_end = span.start+span.count
+	}
+	if len(embed_spans) > 0 && ex.overlay_buffer.handle == 0 {
+		ex.overlay_buffer = lfm3_vk_create_cached_buffer(ex, u64(ex.max_batch) * u64(width) * size_of(f32)) or_return
+	}
 
 	lfm3_vk_reset(ex) or_return
 	lfm3_vk_prepare(ex, ids, 0) or_return
 	copy((cast([^]i32)ex.scope_buffer.mapped)[:count], scopes)
+	lfm3_vk_stage_overlay(ex, Multimodal_Input{tokens = ids, embed_spans = embed_spans}, 0, count, 0) or_return
+	defer {
+		clear(&ex.overlay_regions)
+		ex.overlay_tokens = 0
+	}
 	ex.decision_pass = true
 	defer ex.decision_pass = false
 	lfm3_vk_run_step(ex, count, 0, false, false, prefill = true) or_return

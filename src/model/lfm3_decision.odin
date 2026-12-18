@@ -15,6 +15,7 @@ lfm3_decision_forward :: proc(
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool,
 	tokens, scopes, readout_positions: []i32,
+	embed_spans: []Embedding_Span = nil,
 	allocator := context.allocator,
 ) -> (logits: []f32, ok: bool) {
 	cfg := &weights.cfg
@@ -34,6 +35,15 @@ lfm3_decision_forward :: proc(
 			return nil, false
 		}
 	}
+	span_end := 0
+	for span in embed_spans {
+		if cfg.embedding_length <= 0 || span.start < span_end || span.count <= 0 ||
+		   span.start > count-span.count || len(span.rows)%cfg.embedding_length != 0 ||
+		   len(span.rows)/cfg.embedding_length != span.count {
+			return nil, false
+		}
+		span_end = span.start+span.count
+	}
 	batch, batch_err := batch_make(cfg, count, allocator)
 	if batch_err != nil {
 		return nil, false
@@ -49,7 +59,7 @@ lfm3_decision_forward :: proc(
 	set := Decision_Set{scopes, conv[tap_count:], conv[:tap_count]}
 	_, err := forward_pass(
 		weights, nil, scratch, pool, tokens, 0, &batch.rows, .None,
-		batch_scratch = &batch.scratch, decision = &set,
+		batch_scratch = &batch.scratch, embed_spans = embed_spans, decision = &set,
 	)
 	if err != .None {
 		return nil, false
