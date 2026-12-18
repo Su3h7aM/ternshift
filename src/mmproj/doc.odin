@@ -14,6 +14,12 @@ Files
     complex half-spectrum, `Istft` streams the centered Hann overlap-add
     inverse STFT (n_fft 1280, hop 320, head padding, tail flush), and
     `lfm3a_istft` decodes frame-major polar frames to 24 kHz mono `Pcm`.
+  - lfm3a_codec.odin: the `lfm3a_gen` LiquidCodec speech decoder: loads its
+    100 tensors from the mmproj generation part, decodes 12 FSQ codes per
+    80 ms frame frame-major through the 8-block 512-wide transformer
+    (ShortConv 7-tap or sliding-window 30 gated GQA, sandwich post-norms,
+    persistent per-layer state) to 1282-bin polar STFT frames, and runs
+    `lfm3a_istft` for 24 kHz PCM or PCM16 WAV.
   - types.odin: configs, projector, image and result types, and `Error`.
   - loader.odin: `open`/`close`, `clip.*` metadata parsing and checked tensor
     views for the encoder weights.

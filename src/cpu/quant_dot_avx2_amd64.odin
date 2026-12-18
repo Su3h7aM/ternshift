@@ -35,12 +35,13 @@ when AVX2_KERNELS {
 	// Shared helpers
 	// -----------------------------------------------------------------------
 
-	// Lane-wise sums. The add tree is fixed so every kernel that reduces a
-	// block accumulator produces the same bits, whatever its row/token tile.
+	// Lane-wise sums matching ggml's hsum_float_8 order. The add tree is fixed
+	// so every kernel that reduces a block accumulator produces the same bits,
+	// whatever its row/token tile.
 	@(private = "file", enable_target_feature = VEC_FEATURES)
 	hsum_f32x8 :: #force_inline proc "c" (v: x86.__m256) -> f32 {
 		a := transmute([8]f32)v
-		return ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))
+		return ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)

@@ -295,6 +295,43 @@ LFM3A_Weights :: struct {
 	mm3_b:     []f32,
 }
 
+// LFM3A_Codec_Block is one LiquidCodec decoder block: a ShortConv or a
+// sliding-window gated GQA mixer with sandwich norms, then a SwiGLU FFN.
+// Matrices borrow the GGUF mapping; norms, biases and the transposed 7-tap
+// ShortConv kernel are owned f32 copies.
+LFM3A_Codec_Block :: struct {
+	ln1, attn_post_norm: []f32,
+	ln2, ffn_post_norm:  []f32,
+	is_conv:             bool,
+	conv_pw1:            cpu.Mat_Weight,
+	conv_dw:             []f32,
+	conv_pw2:            cpu.Mat_Weight,
+	attn_q:              cpu.Mat_Weight,
+	attn_k:              cpu.Mat_Weight,
+	attn_v:              cpu.Mat_Weight,
+	attn_out:            cpu.Mat_Weight,
+	attn_gate:           cpu.Mat_Weight,
+	q_norm, k_norm:      []f32,
+	ffn_gate:            cpu.Mat_Weight,
+	ffn_up:              cpu.Mat_Weight,
+	ffn_down:            cpu.Mat_Weight,
+}
+
+// LFM3A_Codec_Weights are the 100 LiquidCodec speech-decoder tensors of a
+// `lfm3a_gen` mmproj: the shared FSQ level table, the 48->256->512 frame
+// projection, eight LFM blocks and the 512->1282 polar-STFT output head.
+LFM3A_Codec_Weights :: struct {
+	fsq_codebook: []f32,
+	quant_out:    cpu.Mat_Weight,
+	quant_out_b:  []f32,
+	in_proj:      cpu.Mat_Weight,
+	in_proj_b:    []f32,
+	blocks:       []LFM3A_Codec_Block,
+	output_norm:  []f32,
+	out_proj:     cpu.Mat_Weight,
+	out_proj_b:   []f32,
+}
+
 // Encoded_Audio is the projected embedding sequence of one clip: `n_tokens`
 // rows of `n_embd` floats, one per 80 ms. It owns `embeddings`; release it
 // with `encoded_audio_destroy`.
@@ -319,6 +356,7 @@ Projector :: struct {
 	inkling2v:  Inkling2V_Weights,
 	lfm3vl:     LFM3VL_Weights,
 	lfm3a:      LFM3A_Weights,
+	lfm3a_codec: LFM3A_Codec_Weights,
 	pool:       ^tensor.Thread_Pool,
 	allocator:  mem.Allocator,
 }

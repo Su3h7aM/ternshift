@@ -44,6 +44,15 @@ open_file :: proc(file: ^gguf.File, allocator := context.allocator) -> (p: Proje
 	if .Audio in p.modalities && p.audio.projector_name == "lfm3a" {
 		load_lfm3a(&p) or_return
 	}
+	if .Gen_Audio in p.modalities {
+		gen_name := meta_string(p.file, "clip.gen.audio.projector_type") or_return
+		if gen_name == "" {
+			gen_name = meta_string(p.file, "clip.projector_type") or_return
+		}
+		if gen_name == "lfm3a_gen" {
+			load_lfm3a_codec(&p) or_return
+		}
+	}
 	return p, .None
 }
 
@@ -57,6 +66,7 @@ close :: proc(p: ^Projector) {
 	inkling2v_weights_destroy(&p.inkling2v, p.allocator)
 	lfm3vl_weights_destroy(&p.lfm3vl, p.allocator)
 	lfm3a_weights_destroy(&p.lfm3a, p.allocator)
+	lfm3a_codec_weights_destroy(&p.lfm3a_codec, p.allocator)
 	if p.file != nil {
 		gguf.close(p.file)
 	}

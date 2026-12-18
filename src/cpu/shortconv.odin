@@ -61,12 +61,15 @@ shortconv_step :: proc(
 		c := simd.from_slice(simd.f32x4, bcx[d_inner+ch:])
 		x := simd.from_slice(simd.f32x4, bcx[2*d_inner+ch:])
 		bx := b*x
-		acc := bx*simd.from_slice(simd.f32x4, conv_weight[d_conv*d_inner+ch:])
+		// Sum oldest tap first like ggml_ssm_conv, current tap last, so the
+		// rounding matches llama.cpp for the same weights and state.
+		acc := simd.f32x4(0)
 		for tap in 0..<d_conv {
 			state := simd.from_slice(simd.f32x4, conv_state[tap*d_inner+ch:])
 			weight := simd.from_slice(simd.f32x4, conv_weight[tap*d_inner+ch:])
 			acc += state*weight
 		}
+		acc += bx*simd.from_slice(simd.f32x4, conv_weight[d_conv*d_inner+ch:])
 		result := simd.to_array(acc*c)
 		out[ch+0] = result[0]
 		out[ch+1] = result[1]
@@ -75,10 +78,11 @@ shortconv_step :: proc(
 	}
 	for ; ch < d_inner; ch += 1 {
 		bx := bcx[ch]*bcx[2*d_inner+ch]
-		acc := bx*conv_weight[d_conv*d_inner+ch]
+		acc := f32(0)
 		for tap in 0..<d_conv {
 			acc += conv_state[tap*d_inner+ch]*conv_weight[tap*d_inner+ch]
 		}
+		acc += bx*conv_weight[d_conv*d_inner+ch]
 		out[ch] = acc*bcx[d_inner+ch]
 	}
 
