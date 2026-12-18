@@ -105,7 +105,7 @@ test_lfm3_vk_multimodal_cpu_parity :: proc(t: ^testing.T) {
 	}
 	rows := lfm3_mm_test_embed(&m, plain[3:7])
 	defer delete(rows)
-	input := Multimodal_Input{tokens = masked, embed_spans = []Embedding_Span{{3, 4, rows}}}
+	input := Multimodal_Input{tokens = masked, embed_spans = []Embedding_Span{{3, 4, rows, nil, 0}}}
 
 	want_hidden, got_hidden: [SYNTHETIC_EMBEDDING]f32
 	want_logits: [SYNTHETIC_VOCAB]f32
@@ -122,7 +122,7 @@ test_lfm3_vk_multimodal_cpu_parity :: proc(t: ^testing.T) {
 	row := lfm3_mm_test_embed(&m, next[:])
 	defer delete(row)
 	copy(want_logits[:], lfm3_forward_token(&m.weights, &m.state_a, &m.scratch, &m.pool, next[0], len(plain), true, last_hidden = want_hidden[:]))
-	got, err = lfm3_vk_forward_multimodal(&ex, {tokens = []u32{5}, embed_spans = []Embedding_Span{{0, 1, row}}}, len(plain), false, got_hidden[:])
+	got, err = lfm3_vk_forward_multimodal(&ex, {tokens = []u32{5}, embed_spans = []Embedding_Span{{0, 1, row, nil, 0}}}, len(plain), false, got_hidden[:])
 	testing.expect(t, err == .None && got == nil)
 	lfm3_vk_mm_test_expect_cosine(t, "token hidden", got_hidden[:], want_hidden[:])
 }
@@ -162,7 +162,7 @@ test_lfm3_vk_multimodal_span_crosses_chunk :: proc(t: ^testing.T) {
 	}
 	copy(want_logits[:], want)
 	testing.expect(t, lfm3_vk_reset(&ex) == .None)
-	got, err := lfm3_vk_forward_multimodal(&ex, {tokens = masked[:], embed_spans = []Embedding_Span{{FIRST, COUNT, rows}}}, 0, true, got_hidden[:])
+	got, err := lfm3_vk_forward_multimodal(&ex, {tokens = masked[:], embed_spans = []Embedding_Span{{FIRST, COUNT, rows, nil, 0}}}, 0, true, got_hidden[:])
 	if !testing.expectf(t, err == .None, "span: %s", lfm3_vk_error_string(err)) {
 		return
 	}
@@ -197,7 +197,7 @@ test_lfm3_vk_multimodal_rejects_invalid :: proc(t: ^testing.T) {
 	tokens := []u32{1, 2, 3}
 	bad := []Multimodal_Input {
 		{},
-		{tokens = tokens, embed_spans = []Embedding_Span{{2, 2, row[:]}}},
+		{tokens = tokens, embed_spans = []Embedding_Span{{2, 2, row[:], nil, 0}}},
 		{tokens = []u32{SYNTHETIC_VOCAB}},
 	}
 	for input in bad {

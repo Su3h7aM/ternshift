@@ -1,0 +1,54 @@
+import std;
+
+// Generic depthwise 2D convolution with zero padding. Input and output are
+// token-major `[gh * gw][channels]`, kernel is channel-major
+// `[channels][ksize][ksize]`. One thread handles one channel of one pixel.
+
+[[layout(.Std430)]]
+struct Params {
+	channels: u32,
+	gh:       u32,
+	gw:       u32,
+	ksize:    u32,
+	pad:      u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:     Params,
+	[[storage(0)]]   src:    [array; _]f32,
+	[[storage(1)]]   dst:    [array; _]f32,
+	[[storage(2)]]   kernel: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let channel = wg.id.x * 64 + wg.thread.id.x;
+	let token = wg.id.y;
+	let channels = cs.pc.channels;
+	let gh = cs.pc.gh;
+	let gw = cs.pc.gw;
+	thread if channel >= channels || token >= gh * gw {
+		return;
+	}
+	let y = token / gw;
+	let x = token % gw;
+	let ksize = cs.pc.ksize;
+	let pad = cs.pc.pad;
+	let kernel_base = channel * ksize * ksize;
+	let acc: f32 = 0.0;
+	for let ky: u32 = 0; ky < ksize; ky += 1 {
+		let sy = (y as i32) + (ky as i32) - (pad as i32);
+		if sy < 0 || sy >= (gh as i32) {
+			continue;
+		}
+		for let kx: u32 = 0; kx < ksize; kx += 1 {
+			let sx = (x as i32) + (kx as i32) - (pad as i32);
+			if sx < 0 || sx >= (gw as i32) {
+				continue;
+			}
+			let src_index = ((sy as u32) * gw + (sx as u32)) * channels + channel;
+			acc = std::fma(cs.src[src_index], cs.kernel[kernel_base + ky * ksize + kx], acc);
+		}
+	}
+	cs.dst[token * channels + channel] = acc;
+}

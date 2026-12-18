@@ -434,7 +434,7 @@ test_lfm3_decision_image_golden :: proc(t: ^testing.T) {
 	testing.expect_value(t, plan.input_tokens, 350)
 	testing.expect_value(t, len(plan.sets), 1)
 	set := plan.sets[0]
-	spans := []Embedding_Span{{plan.image_spans[0].start, plan.image_spans[0].count, encoded.embeddings}}
+	spans := []Embedding_Span{{plan.image_spans[0].start, plan.image_spans[0].count, encoded.embeddings, nil, 0}}
 	cfg := &weights.cfg
 
 	pool: tensor.Thread_Pool
@@ -462,7 +462,34 @@ test_lfm3_decision_image_golden :: proc(t: ^testing.T) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
-	vk_rows, vk_err := lfm3_vk_decision_forward(&ex, set.tokens, set.scopes, set.positions, spans)
+
+	// The Vulkan ViT encodes the same picture on the device and its projected
+	// rows feed the device decision pass without a host readback (the download
+	// below only checks parity against the CPU encoder).
+	vision: Vision_Vk
+	if !testing.expect_value(t, vision_vk_init(&vision, &ex.ctx, &projector), LFM3_Vk_Error.None) {
+		return
+	}
+	defer vision_vk_destroy(&vision)
+	vk_out, vk_encode_err := vision_vk_encode(&vision, &projector, image)
+	if !testing.expect_value(t, vk_encode_err, LFM3_Vk_Error.None) {
+		return
+	}
+	defer vision_vk_output_destroy(&vision, &vk_out)
+	testing.expect_value(t, vk_out.n_tokens, encoded.n_tokens)
+	testing.expect_value(t, vk_out.n_embd, encoded.n_embd)
+	host_vk := make([]f32, vk_out.n_tokens*vk_out.n_embd, context.temp_allocator)
+	if !testing.expect_value(t, vk.download_bytes(&ex.ctx, &vk_out.buffer, slice.to_bytes(host_vk)), vk.Vk_Error.None) {
+		return
+	}
+	embed_cosine := forward_test_cosine(host_vk, encoded.embeddings)
+	fmt.printfln("lfm3vl VK vs CPU embedding cosine: %.7f", embed_cosine)
+	testing.expectf(t, embed_cosine >= 0.999, "viT cosine %v below 0.999", embed_cosine)
+
+	device_spans := []Embedding_Span{
+		vision_vk_output_span(&vk_out, plan.image_spans[0].start, plan.image_spans[0].count),
+	}
+	vk_rows, vk_err := lfm3_vk_decision_forward(&ex, set.tokens, set.scopes, set.positions, device_spans)
 	if !testing.expect_value(t, vk_err, LFM3_Vk_Error.None) {
 		return
 	}

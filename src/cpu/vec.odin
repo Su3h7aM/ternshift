@@ -73,14 +73,191 @@ sigmoid :: proc "contextless" (x: f32) -> f32 {
 	return 1.0/(1.0 + math.exp_f32(-x))
 }
 
+// Fast SIMD exp for four f32 lanes. Range reduction to r in [-ln2/2, ln2/2]
+// with a degree-6 polynomial and an exponent built from the rounded power of
+// two; max relative error is below 2e-7 over the clamped domain.
+@(private)
+exp4 :: proc(x: simd.f32x4) -> simd.f32x4 {
+	LOG2E :: 1.4426950408889634
+	LN2 :: 0.6931471805599453
+	MAGIC :: 12582912.0 // 1.5 * 2^23
+	MAGIC_BITS :: u32(0x4B400000)
+	xc := simd.clamp(x, simd.f32x4(-80.0), simd.f32x4(80.0))
+	n := simd.nearest(xc * simd.f32x4(LOG2E))
+	r := xc - n * simd.f32x4(LN2)
+	p := (((((simd.f32x4(1.0 / 720.0) * r + simd.f32x4(1.0 / 120.0)) * r +
+		simd.f32x4(1.0 / 24.0)) * r + simd.f32x4(1.0 / 6.0)) * r +
+		simd.f32x4(0.5)) * r + simd.f32x4(1.0)) * r + simd.f32x4(1.0)
+	bits := simd.to_bits(n + simd.f32x4(MAGIC))
+	shift := simd.u32x4{23, 23, 23, 23}
+	exp_bits := simd.shl(
+		bits - simd.u32x4{MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS} + simd.u32x4{127, 127, 127, 127},
+		shift,
+	)
+	return transmute(simd.f32x4)exp_bits * p
+}
+
+// Dot product of two f32 slices.
+vec_dot :: proc(a, b: []f32) -> f32 {
+	n := min(len(a), len(b))
+	acc := simd.f32x4(0)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		av := simd.from_slice(simd.f32x4, a[i:])
+		bv := simd.from_slice(simd.f32x4, b[i:])
+		acc += av * bv
+	}
+	sum := simd.reduce_add_bisect(acc)
+	for ; i < n; i += 1 {
+		sum += a[i] * b[i]
+	}
+	return sum
+}
+
+// dst[i] += scale * src[i].
+vec_axpy :: proc(dst, src: []f32, scale: f32) {
+	n := min(len(dst), len(src))
+	sv := simd.f32x4(scale)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		dv := simd.from_slice(simd.f32x4, dst[i:])
+		xv := simd.from_slice(simd.f32x4, src[i:])
+		out := simd.to_array(dv + xv * sv)
+		dst[i+0] = out[0]
+		dst[i+1] = out[1]
+		dst[i+2] = out[2]
+		dst[i+3] = out[3]
+	}
+	for ; i < n; i += 1 {
+		dst[i] += src[i] * scale
+	}
+}
+
+// v[i] = exp(v[i] - max(v)) in place, returning the sum of the exponentials.
+exp_max_inplace :: proc(v: []f32) -> f32 {
+	n := len(v)
+	if n == 0 {
+		return 0
+	}
+	peak := v[0]
+	for value in v[1:] {
+		peak = max(peak, value)
+	}
+	total := f32(0)
+	peakv := simd.f32x4(peak)
+	acc := simd.f32x4(0)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		e := exp4(simd.from_slice(simd.f32x4, v[i:]) - peakv)
+		acc += e
+		out := simd.to_array(e)
+		v[i+0] = out[0]
+		v[i+1] = out[1]
+		v[i+2] = out[2]
+		v[i+3] = out[3]
+	}
+	total = simd.reduce_add_bisect(acc)
+	for ; i < n; i += 1 {
+		e := math.exp_f32(v[i] - peak)
+		v[i] = e
+		total += e
+	}
+	return total
+}
+
 // SwiGLU: `dst[i] = silu(gate[i]) * up[i]`.
 //
 // `dst` may alias `gate` or `up` because each destination element is written
-// only after its inputs were read.
+// only after its inputs were read. This exact scalar path is what the golden
+// CPU model and speech codec depend on; `swiglu_simd` is the vectorized form
+// for vision encoders and other latency-sensitive callers.
 swiglu :: proc(dst, gate, up: []f32) {
 	n := min(len(dst), min(len(gate), len(up)))
 	for i in 0..<n {
 		dst[i] = silu(gate[i])*up[i]
+	}
+}
+
+// swiglu_simd is the vectorized SwiGLU with a fast exp approximation; its
+// maximum relative error is below 1e-6. `dst` may alias `gate` or `up`.
+swiglu_simd :: proc(dst, gate, up: []f32) {
+	n := min(len(dst), min(len(gate), len(up)))
+	one := simd.f32x4(1.0)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		g := simd.from_slice(simd.f32x4, gate[i:])
+		u := simd.from_slice(simd.f32x4, up[i:])
+		sig := one / (one + exp4(-g))
+		out := simd.to_array(g * sig * u)
+		dst[i+0] = out[0]
+		dst[i+1] = out[1]
+		dst[i+2] = out[2]
+		dst[i+3] = out[3]
+	}
+	for ; i < n; i += 1 {
+		dst[i] = silu(gate[i]) * up[i]
+	}
+}
+
+// Depthwise 3x3 cross-correlation with zero padding over a `gh x gw` grid of
+// `n`-channel pixels. `kernel` is channel-major `[n][3][3]`.
+depthwise_conv3x3 :: proc(dst, src, kernel: []f32, gh, gw, n: int) {
+	assert(len(dst) >= gh*gw*n && len(src) >= gh*gw*n && len(kernel) >= 9*n)
+	zero := simd.f32x4(0)
+	c := 0
+	for ; c+4 <= n; c += 4 {
+		for y in 0..<gh {
+			for x in 0..<gw {
+				acc := zero
+				for ky in 0..<3 {
+					sy := y + ky - 1
+					if sy < 0 || sy >= gh {
+						continue
+					}
+					for kx in 0..<3 {
+						sx := x + kx - 1
+						if sx < 0 || sx >= gw {
+							continue
+						}
+						tap := ky*3 + kx
+						row := simd.from_slice(simd.f32x4, src[(sy*gw + sx)*n + c:])
+						w := simd.f32x4 {
+							kernel[(c+0)*9 + tap], kernel[(c+1)*9 + tap],
+							kernel[(c+2)*9 + tap], kernel[(c+3)*9 + tap],
+						}
+						acc += w * row
+					}
+				}
+				out := simd.to_array(acc)
+				base := (y*gw + x)*n + c
+				dst[base+0] = out[0]
+				dst[base+1] = out[1]
+				dst[base+2] = out[2]
+				dst[base+3] = out[3]
+			}
+		}
+	}
+	for ; c < n; c += 1 {
+		for y in 0..<gh {
+			for x in 0..<gw {
+				acc := f32(0)
+				for ky in 0..<3 {
+					sy := y + ky - 1
+					if sy < 0 || sy >= gh {
+						continue
+					}
+					for kx in 0..<3 {
+						sx := x + kx - 1
+						if sx < 0 || sx >= gw {
+							continue
+						}
+						tap := ky*3 + kx
+						acc += kernel[c*9 + tap] * src[(sy*gw + sx)*n + c]
+					}
+				}
+				dst[(y*gw + x)*n + c] = acc
+			}
+		}
 	}
 }
 

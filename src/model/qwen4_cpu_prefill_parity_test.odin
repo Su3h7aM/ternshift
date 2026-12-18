@@ -35,7 +35,7 @@ qwen4_multimodal_prefill :: proc(t: ^testing.T) {
 	coords: [9][4]int
 	next, valid := build_mrope_positions(coords[:], tokens, {{1, 2, 3}}, 0)
 	testing.expect(t, valid)
-	input := Multimodal_Input{tokens, {{1, 6, rows[:]}}, coords[:], next}
+	input := Multimodal_Input{tokens, {{1, 6, rows[:], nil, 0}}, coords[:], next}
 	logits, ok := qwen4_forward_multimodal(&batch.model.weights, &batch.state, &batch.scratch, nil, input)
 	testing.expect(t, ok)
 	for index in 0 ..< 7 {

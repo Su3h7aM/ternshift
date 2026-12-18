@@ -32,7 +32,7 @@ lfm3_multimodal_span_matches_token_forward :: proc(t: ^testing.T) {
 	}
 	rows := lfm3_mm_test_embed(&m, plain[3:7])
 	defer delete(rows)
-	input := Multimodal_Input{tokens = masked, embed_spans = []Embedding_Span{{3, 4, rows}}}
+	input := Multimodal_Input{tokens = masked, embed_spans = []Embedding_Span{{3, 4, rows, nil, 0}}}
 
 	want_hidden: [SYNTHETIC_EMBEDDING]f32
 	got_hidden: [SYNTHETIC_EMBEDDING]f32
@@ -53,7 +53,7 @@ lfm3_multimodal_span_matches_token_forward :: proc(t: ^testing.T) {
 	defer delete(row)
 	want = lfm3_forward_token(&m.weights, &m.state_a, &m.scratch, &m.pool, next[0], len(plain), true, last_hidden = want_hidden[:])
 	copy(want_copy, want)
-	got, ok = lfm3_forward_multimodal(&m.weights, &m.state_b, &m.scratch, &m.pool, {tokens = []u32{5}, embed_spans = []Embedding_Span{{0, 1, row}}}, true, got_hidden[:])
+	got, ok = lfm3_forward_multimodal(&m.weights, &m.state_b, &m.scratch, &m.pool, {tokens = []u32{5}, embed_spans = []Embedding_Span{{0, 1, row, nil, 0}}}, true, got_hidden[:])
 	testing.expect(t, ok)
 	expect_slices_close(t, "span token logits", got, want_copy, 0)
 	expect_slices_close(t, "span token hidden", got_hidden[:], want_hidden[:], 0)
@@ -97,8 +97,8 @@ lfm3_multimodal_rejects_invalid_input :: proc(t: ^testing.T) {
 	tokens := []u32{1, 2, 3}
 	bad := []Multimodal_Input {
 		{},
-		{tokens = tokens, embed_spans = []Embedding_Span{{2, 2, row}}},
-		{tokens = tokens, embed_spans = []Embedding_Span{{0, 1, row[:10]}}},
+		{tokens = tokens, embed_spans = []Embedding_Span{{2, 2, row, nil, 0}}},
+		{tokens = tokens, embed_spans = []Embedding_Span{{0, 1, row[:10], nil, 0}}},
 		{tokens = []u32{SYNTHETIC_VOCAB}},
 		{tokens = tokens, positions = make([][4]int, 3, context.temp_allocator)},
 	}

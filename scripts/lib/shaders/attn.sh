@@ -28,6 +28,7 @@ kv() {
   printf '%s\n' "--feature=attn_core::KvSpec.Key=$1" "--feature=attn_core::KvSpec.Value=${2:-$1}"
 }
 mapfile -t kv_f16 < <(kv F16)
+mapfile -t kv_f32 < <(kv F32)
 mapfile -t kv_runtime < <(kv Runtime)
 mapfile -t kv_q8_0 < <(kv Q8_0)
 # ext BIAS SINK GATE: the attn_core::AttnExt hooks. LFM3 and Qwen4 link
@@ -57,6 +58,7 @@ link_attn_variants attn_gqa_prefill_rel prefill "$gqa_sbc" --feature=PrefillSpec
 link_attn_variants attn_gqa_prefill_rel_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_rel[@]}"
 # DFlash block diffusion: bidirectional attention of the block over the causal context.
 link_attn_variants attn_gqa_prefill_block prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Block "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_block_f32 prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Block "${kv_f32[@]}" "${ext_none[@]}"
 # Packed bidirectional sets with attention scopes (LFM3 d1 decision models).
 link_attn_variants attn_gqa_prefill_scope prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Scope "${kv_f16[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_prefill_scope_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Scope "${kv_f16[@]}" "${ext_none[@]}"

@@ -32,6 +32,11 @@ lfm3_forward_multimodal :: proc(
 			return nil, false
 		}
 	}
+	for span in input.embed_spans {
+		if span.device_buffer != nil {
+			return nil, false
+		}
+	}
 	tokens := slice.reinterpret([]i32, input.tokens)
 	if len(tokens) == 1 {
 		return lfm3_forward_token(w, state, scratch, pool, tokens[0], state.pos, compute_logits, input.embed_spans, last_hidden), true

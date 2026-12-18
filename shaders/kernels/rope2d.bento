@@ -1,0 +1,76 @@
+import std;
+import reduce;
+import norm_core;
+
+// Generic axial 2D vision RoPE with optional per-head RMSNorm.
+// One workgroup handles one token: it computes the token's `head_dim/2`
+// cos/sin pairs once and rotates every head of that token (token-major layout
+// `[token][head][dim]`). Pairs are NEOX style `(d, d + head_dim/2)`; the first
+// `head_dim/4` pairs rotate by y and the rest by x, with the same rotary
+// frequency schedule as Qwen3-VL/LFM3-VL. With `has_norm` every head is also
+// RMS-normalized and multiplied by the shared `weight[head_dim]`.
+
+[[layout(.Std430)]]
+struct Params {
+	tokens:     u32,
+	heads:      u32,
+	head_dim:   u32,
+	grid_w:     u32,
+	has_norm:   u32,
+	reserved:   u32,
+	eps:        f32,
+	freq_base:  f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:     Params,
+	[[storage(0)]]   data:   [array; _]f32,
+	[[storage(1)]]   weight: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let scratch: workgroup [array; 64]f32;
+	let cos_vals: workgroup [array; 128]f32;
+	let sin_vals: workgroup [array; 128]f32;
+	let lane = wg.thread.id.x;
+	let token = wg.id.x;
+	workgroup if token >= cs.pc.tokens {
+		return;
+	}
+	let dim = cs.pc.head_dim;
+	let half = dim >> 1;
+	let quarter = dim >> 2;
+	let py = token / cs.pc.grid_w;
+	let px = token % cs.pc.grid_w;
+	for let d: u32 = lane; d < half; d += 64 {
+		let k = d < quarter ? d : d - quarter;
+		let pos = d < quarter ? py : px;
+		let theta = (pos as f32) * std::pow(cs.pc.freq_base, -2.0 * (k as f32) / (half as f32));
+		cos_vals[d] = std::cos(theta);
+		sin_vals[d] = std::sin(theta);
+	}
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+
+	for let head: u32 = 0; head < cs.pc.heads; head += 1 {
+		let base = (token * cs.pc.heads + head) * dim;
+		let scale: f32 = 1.0;
+		if cs.pc.has_norm != 0 {
+			let sq: f32 = 0.0;
+			for let i: u32 = lane; i < dim; i += 64 {
+				let v = cs.data[base + i];
+				sq = std::fma(v, v, sq);
+			}
+			scale = norm_core::rms_scale(reduce::sum_64(sq, lane, &scratch), dim, cs.pc.eps);
+			std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+		}
+		for let d: u32 = lane; d < half; d += 64 {
+			let a = cs.data[base + d] * scale * (cs.pc.has_norm != 0 ? cs.weight[d] : 1.0);
+			let b = cs.data[base + d + half] * scale * (cs.pc.has_norm != 0 ? cs.weight[d + half] : 1.0);
+			let c = cos_vals[d];
+			let s = sin_vals[d];
+			cs.data[base + d] = a * c - b * s;
+			cs.data[base + d + half] = b * c + a * s;
+		}
+	}
+}

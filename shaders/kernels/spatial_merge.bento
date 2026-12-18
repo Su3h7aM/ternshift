@@ -1,0 +1,40 @@
+import std;
+
+// Generic merge of each `merge x merge` window of a `gh x gw` grid into one
+// row of `n_embd * merge * merge` values. Windows are row-major, and patches
+// are row-major inside each window. Input rows are `[gh * gw][n_embd]`,
+// output rows are `[(gh/merge) * (gw/merge)][n_embd * merge * merge]`.
+
+[[layout(.Std430)]]
+struct Params {
+	gh:     u32,
+	gw:     u32,
+	merge:  u32,
+	n_embd: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   src: [array; _]f32,
+	[[storage(1)]]   dst: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let lane = wg.thread.id.x;
+	let window = wg.id.x;
+	let merge = cs.pc.merge;
+	let gw = cs.pc.gw;
+	let windows_w = gw / merge;
+	let cols = cs.pc.n_embd * merge * merge;
+	for let idx: u32 = lane; idx < cols; idx += 256 {
+		let inner = idx / cs.pc.n_embd;
+		let d = idx % cs.pc.n_embd;
+		let dy = inner / merge;
+		let dx = inner % merge;
+		let by = window / windows_w;
+		let bx = window % windows_w;
+		let token = (by * merge + dy) * gw + bx * merge + dx;
+		cs.dst[window * cols + idx] = cs.src[token * cs.pc.n_embd + d];
+	}
+}

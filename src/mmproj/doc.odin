@@ -44,7 +44,10 @@ Files
     tokens), raster-order patch embed, embedding RMSNorm, gated 3x3 depthwise
     conv blocks and GQA attention blocks with per-head RMSNorm and 2D vision
     RoPE (theta 1e6), SwiGLU MLPs, then a LayerNorm + 2x2 merge + GELU
-    projector, as llama.cpp `tools/mtmd/models/lfm3vl.cpp`.
+    projector, as llama.cpp `tools/mtmd/models/lfm3vl.cpp`. Its shared
+    preprocessing (`lfm3vl_prepare_patches`) also feeds the Vulkan encoder in
+    `src/model/lfm3_vl_vk.odin`; the depthwise conv and attention bodies use
+    the shared SIMD helpers in `src/cpu/vec.odin`.
 
 Metadata
 The projector type is read from `clip.projector_type`, falling back to

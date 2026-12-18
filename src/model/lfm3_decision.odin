@@ -38,7 +38,8 @@ lfm3_decision_forward :: proc(
 	span_end := 0
 	for span in embed_spans {
 		if cfg.embedding_length <= 0 || span.start < span_end || span.count <= 0 ||
-		   span.start > count-span.count || len(span.rows)%cfg.embedding_length != 0 ||
+		   span.start > count-span.count || span.device_buffer != nil ||
+		   len(span.rows)%cfg.embedding_length != 0 ||
 		   len(span.rows)/cfg.embedding_length != span.count {
 			return nil, false
 		}

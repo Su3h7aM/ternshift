@@ -7,6 +7,10 @@ import tensor "../tensor"
 Embedding_Span :: struct {
 	start, count: int,
 	rows:         []f32,
+	// When device_buffer is non-nil the rows are a device-local f32 buffer
+	// (cast from ^vk.Buffer) at device_offset bytes; rows is then empty.
+	device_buffer: rawptr,
+	device_offset: u64,
 }
 
 Multimodal_Input :: struct {
@@ -24,9 +28,13 @@ Image_Grid :: struct {
 valid_embedding_spans :: proc(input: Multimodal_Input, width: int) -> bool {
 	end := 0
 	for span in input.embed_spans {
-		if width <= 0 || span.start < end || span.count <= 0 || span.start > len(input.tokens)-span.count ||
-		   len(span.rows)%width != 0 || len(span.rows)/width != span.count {
+		if width <= 0 || span.start < end || span.count <= 0 || span.start > len(input.tokens)-span.count {
 			return false
+		}
+		if span.device_buffer == nil {
+			if len(span.rows)%width != 0 || len(span.rows)/width != span.count {
+				return false
+			}
 		}
 		end = span.start+span.count
 	}
@@ -125,7 +133,7 @@ slice_multimodal_input :: proc(input: Multimodal_Input, start, count: int, alloc
 			first, last := max(start, span.start), min(end, span.start+span.count)
 			if first < last {
 				width := len(span.rows)/span.count
-				spans[index] = {first-start, last-first, span.rows[(first-span.start)*width:(last-span.start)*width]}
+				spans[index] = {first-start, last-first, span.rows[(first-span.start)*width:(last-span.start)*width], nil, 0}
 				index += 1
 			}
 		}

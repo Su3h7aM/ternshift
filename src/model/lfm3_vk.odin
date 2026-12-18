@@ -576,6 +576,7 @@ LFM3_Vk_Executor :: struct {
 	// created on first use; see lfm3_vk_multimodal.odin.
 	overlay_buffer:  vk.Buffer,
 	overlay_regions: [dynamic]vulkan.BufferCopy,
+	overlay_sources: [dynamic]vulkan.Buffer,
 	overlay_tokens:  int,
 	overlay_pos:     int,
 	hidden_buffer:   vk.Buffer,
@@ -1143,6 +1144,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.overlay_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.hidden_buffer)
 		delete(ex.overlay_regions)
+		delete(ex.overlay_sources)
 		vk.destroy_buffer(&ex.ctx, &ex.scope_buffer)
 		for fence in ex.fences {
 			if fence != 0 {

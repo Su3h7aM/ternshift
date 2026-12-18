@@ -238,6 +238,8 @@ swiglu_matches_silu_times_up :: proc(t: ^testing.T) {
 	swiglu(got, gate, up)
 	expect_exact(t, gate, gate_copy, "swiglu does not mutate gate")
 	expect_exact(t, got, want, "swiglu")
+	swiglu_simd(got, gate, up)
+	expect_close(t, got, want, 1e-6, "swiglu_simd")
 }
 
 @(test)
@@ -300,4 +302,96 @@ sigmoid_mul_heads_matches_reference :: proc(t: ^testing.T) {
 			)
 		}
 	}
+}
+
+@(test)
+vec_dot_and_axpy_match_scalar :: proc(t: ^testing.T) {
+	n :: 37
+	a := make([]f32, n)
+	defer delete(a)
+	b := make([]f32, n)
+	defer delete(b)
+	fill_random(a, 71)
+	fill_random(b, 73)
+	want_dot := f32(0)
+	want_out := make([]f32, n)
+	defer delete(want_out)
+	for i in 0..<n {
+		want_dot += a[i] * b[i]
+		want_out[i] = a[i] - 0.5*b[i]
+	}
+	testing.expectf(t, math.abs(vec_dot(a, b)-want_dot) < 1e-5, "vec_dot got %v want %v", vec_dot(a, b), want_dot)
+	got := make([]f32, n)
+	defer delete(got)
+	copy(got, a)
+	vec_axpy(got, b, -0.5)
+	expect_close(t, got, want_out, 1e-6, "vec_axpy")
+}
+
+@(test)
+exp_max_inplace_matches_math_exp :: proc(t: ^testing.T) {
+	n :: 37
+	src := make([]f32, n)
+	defer delete(src)
+	fill_random(src, 79)
+	for i in 0..<n {
+		src[i] *= 8
+	}
+	values := make([]f32, n)
+	defer delete(values)
+	copy(values, src)
+	peak := src[0]
+	for v in src[1:] {
+		peak = max(peak, v)
+	}
+	want_sum := f32(0)
+	want := make([]f32, n)
+	defer delete(want)
+	for i in 0..<n {
+		want[i] = math.exp_f32(src[i]-peak)
+		want_sum += want[i]
+	}
+	got_sum := exp_max_inplace(values)
+	testing.expectf(t, math.abs(got_sum - want_sum) < 1e-4*want_sum, "exp_max sum %v want %v", got_sum, want_sum)
+	expect_close(t, values, want, 1e-5, "exp_max values")
+}
+
+@(test)
+depthwise_conv3x3_matches_scalar :: proc(t: ^testing.T) {
+	gh, gw, channels :: 4, 5, 9
+	count := gh * gw * channels
+	src := make([]f32, count)
+	defer delete(src)
+	kernel := make([]f32, 9*channels)
+	defer delete(kernel)
+	fill_random(src, 83)
+	fill_random(kernel, 89)
+	want := make([]f32, count)
+	defer delete(want)
+	for y in 0..<gh {
+		for x in 0..<gw {
+			for c in 0..<channels {
+				acc := f32(0)
+				for ky in 0..<3 {
+					sy := y + ky - 1
+					if sy < 0 || sy >= gh {
+						continue
+					}
+					for kx in 0..<3 {
+						sx := x + kx - 1
+						if sx < 0 || sx >= gw {
+							continue
+						}
+						tap := ky*3 + kx
+						acc += kernel[c*9+tap] * src[(sy*gw+sx)*channels+c]
+					}
+				}
+				want[(y*gw+x)*channels+c] = acc
+			}
+		}
+	}
+	got := make([]f32, count)
+	defer delete(got)
+	depthwise_conv3x3(got, src, kernel, gh, gw, channels)
+	expect_close(t, got, want, 1e-5, "depthwise_conv3x3")
 }

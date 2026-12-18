@@ -140,7 +140,7 @@ expand_image_prompt :: proc(
 			continue
 		}
 		image := images[index]
-		input.embed_spans[index] = {cursor, image.n_tokens, image.embeddings}
+		input.embed_spans[index] = {cursor, image.n_tokens, image.embeddings, nil, 0}
 		if arch == .Qwen4 {
 			grids[index] = {cursor, image.grid_h, image.grid_w}
 		}

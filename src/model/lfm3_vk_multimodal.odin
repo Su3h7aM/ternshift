@@ -12,16 +12,18 @@ lfm3_vk_record_overlay :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	to_transfer := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
 		srcAccessMask = {.SHADER_WRITE},
-		dstAccessMask = {.TRANSFER_WRITE},
+		dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
 	}
 	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
-	vulkan.CmdCopyBuffer(
-		command.buffer,
-		ex.overlay_buffer.handle,
-		ex.act_buffer.handle,
-		u32(len(ex.overlay_regions)),
-		raw_data(ex.overlay_regions),
-	)
+	for &region, index in ex.overlay_regions {
+		vulkan.CmdCopyBuffer(
+			command.buffer,
+			ex.overlay_sources[index],
+			ex.act_buffer.handle,
+			1,
+			&region,
+		)
+	}
 	to_compute := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
 		srcAccessMask = {.TRANSFER_WRITE},
@@ -36,6 +38,7 @@ lfm3_vk_record_overlay :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 @(private)
 lfm3_vk_stage_overlay :: proc(ex: ^LFM3_Vk_Executor, input: Multimodal_Input, first, count, pos: int) -> LFM3_Vk_Error {
 	clear(&ex.overlay_regions)
+	clear(&ex.overlay_sources)
 	width := ex.cfg.embedding_length
 	row_bytes := u64(width) * size_of(f32)
 	staged := 0
@@ -45,17 +48,42 @@ lfm3_vk_stage_overlay :: proc(ex: ^LFM3_Vk_Executor, input: Multimodal_Input, fi
 		if lo >= hi {
 			continue
 		}
-		rows := span.rows[(lo-span.start)*width:(hi-span.start)*width]
-		mem.copy(rawptr(uintptr(ex.overlay_buffer.mapped) + uintptr(u64(staged)*row_bytes)), raw_data(rows), len(rows)*size_of(f32))
-		region := vulkan.BufferCopy {
-			srcOffset = vulkan.DeviceSize(u64(staged) * row_bytes),
-			dstOffset = vulkan.DeviceSize(ex.acts.x_a.offset + u64(lo-first)*row_bytes),
-			size      = vulkan.DeviceSize(u64(hi-lo) * row_bytes),
+		dst_offset := vulkan.DeviceSize(ex.acts.x_a.offset + u64(lo-first)*row_bytes)
+		size := vulkan.DeviceSize(u64(hi-lo) * row_bytes)
+		region: vulkan.BufferCopy
+		source: vulkan.Buffer
+		if span.device_buffer != nil {
+			buf := (^vk.Buffer)(span.device_buffer)
+			if buf == nil || buf.handle == 0 {
+				return .Invalid_Argument
+			}
+			src_offset := span.device_offset + u64(lo-span.start)*row_bytes
+			if src_offset > buf.size || u64(size) > buf.size-src_offset {
+				return .Invalid_Argument
+			}
+			region = vulkan.BufferCopy {
+				srcOffset = vulkan.DeviceSize(src_offset),
+				dstOffset = dst_offset,
+				size      = size,
+			}
+			source = buf.handle
+		} else {
+			rows := span.rows[(lo-span.start)*width:(hi-span.start)*width]
+			mem.copy(rawptr(uintptr(ex.overlay_buffer.mapped) + uintptr(u64(staged)*row_bytes)), raw_data(rows), len(rows)*size_of(f32))
+			region = vulkan.BufferCopy {
+				srcOffset = vulkan.DeviceSize(u64(staged) * row_bytes),
+				dstOffset = dst_offset,
+				size      = size,
+			}
+			source = ex.overlay_buffer.handle
+			staged += hi-lo
 		}
 		if _, err := append(&ex.overlay_regions, region); err != nil {
 			return .Out_Of_Memory
 		}
-		staged += hi-lo
+		if _, err := append(&ex.overlay_sources, source); err != nil {
+			return .Out_Of_Memory
+		}
 	}
 	ex.overlay_tokens = count
 	ex.overlay_pos = pos
@@ -106,6 +134,7 @@ lfm3_vk_forward_multimodal :: proc(
 	ex.recorded_slot = -1
 	defer {
 		clear(&ex.overlay_regions)
+		clear(&ex.overlay_sources)
 		ex.copy_hidden = false
 		// The predicted next decode step may carry this call's hidden copy.
 		ex.recorded_slot = -1

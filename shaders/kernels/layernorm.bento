@@ -1,0 +1,56 @@
+import std;
+import reduce;
+import norm_core;
+
+// LayerNorm over rows of `n` f32 values (n a multiple of 4): zero mean,
+// biased variance, then `y = (x - mean) / sqrt(var + eps) * weight + bias`.
+// `out` may alias `x`.
+
+[[layout(.Std430)]]
+struct Params {
+	n:        u32,
+	has_bias: u32,
+	eps:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:     Params,
+	[[storage(0)]]   x:      [array; _]f32x4,
+	[[storage(1)]]   weight: [array; _]f32x4,
+	[[storage(2)]]   bias:   [array; _]f32x4,
+	[[storage(3)]]   out:    [array; _]f32x4,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let scratch: workgroup [array; 256]f32;
+	let tid = wg.thread.id.x;
+	let n4 = cs.pc.n >> 2;
+	let base = wg.id.x * n4;
+	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
+
+	let total: f32 = 0.0;
+	for let i: u32 = tid; i < n4; i += 256 {
+		let v = cs.x[base + i];
+		total += v.x + v.y + v.z + v.w;
+	}
+	let mean = reduce::sum_256(total, tid, &scratch) / (cs.pc.n as f32);
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+
+	let sq: f32 = 0.0;
+	for let i: u32 = tid; i < n4; i += 256 {
+		let d = cs.x[base + i] - f32x4 { mean, mean, mean, mean };
+		sq += std::dot(d, d);
+	}
+	let inv = std::inverse_sqrt(reduce::sum_256(sq, tid, &scratch) / (cs.pc.n as f32) + cs.pc.eps);
+	let mean4 = f32x4 { mean, mean, mean, mean };
+	let inv4 = f32x4 { inv, inv, inv, inv };
+	for let i: u32 = tid; i < n4; i += 256 {
+		let value = (cs.x[base + i] - mean4) * inv4 * cs.weight[i];
+		if cs.pc.has_bias != 0 {
+			cs.out[base + i] = value + cs.bias[i];
+		} else {
+			cs.out[base + i] = value;
+		}
+	}
+}

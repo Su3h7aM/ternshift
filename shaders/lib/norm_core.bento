@@ -25,3 +25,22 @@ export fn tanh(value: f32) -> f32 {
 	let magnitude = (1.0 - decay) / (1.0 + decay);
 	return value < 0.0 ? -magnitude : magnitude;
 }
+
+// Gauss error function (Abramowitz and Stegun 7.1.26, |error| < 1.5e-7).
+export fn erf(value: f32) -> f32 {
+	let x = std::abs(value);
+	let t = 1.0 / (1.0 + 0.3275911 * x);
+	let poly = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t) - 0.284496736) * t + 0.254829592) * t;
+	let y = 1.0 - poly * std::exp(-x * x);
+	return value < 0.0 ? -y : y;
+}
+
+// Exact GELU, 0.5 * x * (1 + erf(x / sqrt(2))).
+export fn gelu_erf(value: f32) -> f32 {
+	return 0.5 * value * (1.0 + erf(value * 0.7071067811865476));
+}
+
+// PyTorch GELU with the tanh approximation.
+export fn gelu_tanh(value: f32) -> f32 {
+	return 0.5 * value * (1.0 + tanh(0.7978845608028654 * (value + 0.044715 * value * value * value)));
+}

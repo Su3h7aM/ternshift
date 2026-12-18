@@ -49,8 +49,11 @@ lfm3_vk_decision_forward :: proc(
 	width := ex.cfg.embedding_length
 	span_end := 0
 	for span in embed_spans {
-		if width <= 0 || span.start < span_end || span.count <= 0 || span.start > count-span.count ||
-		   len(span.rows)%width != 0 || len(span.rows)/width != span.count {
+		if width <= 0 || span.start < span_end || span.count <= 0 || span.start > count-span.count {
+			return nil, .Invalid_Argument
+		}
+		if span.device_buffer == nil &&
+		   (len(span.rows)%width != 0 || len(span.rows)/width != span.count) {
 			return nil, .Invalid_Argument
 		}
 		span_end = span.start+span.count
@@ -65,6 +68,7 @@ lfm3_vk_decision_forward :: proc(
 	lfm3_vk_stage_overlay(ex, Multimodal_Input{tokens = ids, embed_spans = embed_spans}, 0, count, 0) or_return
 	defer {
 		clear(&ex.overlay_regions)
+		clear(&ex.overlay_sources)
 		ex.overlay_tokens = 0
 	}
 	ex.decision_pass = true

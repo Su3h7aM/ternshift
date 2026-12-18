@@ -257,7 +257,8 @@ lfm3_generative_gate_error :: proc(cfg: ^model.LFM3_Config, path: string) -> str
 // Lfm3_Vk_Engine is the device-resident LFM3 executor. Weights, activations and
 // the KV cache live in VRAM; the host keeps only the logits mirror.
 Lfm3_Vk_Engine :: struct {
-	exec:     model.LFM3_Vk_Executor,
+	exec:   model.LFM3_Vk_Executor,
+	vision: model.Vision_Vk,
 	// CPU workers for the --mmproj encoder; started only with a projector.
 	pool:     tensor.Thread_Pool,
 	has_pool: bool,
@@ -561,6 +562,12 @@ open_session :: proc(
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU", model.lfm3_vk_error_string(vk_err))
 			if !open_cpu_engine(session, positions, resources.threads, options) {
 				return session, false
+			}
+		} else if vk_engine, on_vk := session.engine.(^Lfm3_Vk_Engine);
+		   on_vk && session.has_projector && session.projector.vision.projector_type == .LFM3VL &&
+		   session.projector.lfm3vl.blocks != nil {
+			if vision_err := model.vision_vk_init(&vk_engine.vision, &vk_engine.exec.ctx, &session.projector); vision_err != .None {
+				fmt.eprintfln("ternshift: Vulkan vision encoder unavailable (%s), using the CPU", model.vision_vk_error_string(vision_err))
 			}
 		}
 	case .Qwen4:
@@ -1044,6 +1051,7 @@ close_session :: proc(session: ^Session) {
 		if engine.has_pool {
 			tensor.thread_pool_destroy(&engine.pool)
 		}
+		model.vision_vk_destroy(&engine.vision)
 		model.lfm3_vk_destroy(&engine.exec)
 		free(engine)
 	case ^Qwen4_Cpu_Engine:

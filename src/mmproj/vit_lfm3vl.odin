@@ -69,32 +69,46 @@ lfm3vl_rope_angles :: proc(cos_out, sin_out: []f32, gh, gw, head_dim: int, theta
 // `[n][3][3]` (`kernel[(c*3 + ky)*3 + kx]`), the GGUF `[3, 3, 1, n]` layout.
 @(private)
 lfm3vl_depthwise_conv3 :: proc(dst, src, kernel: []f32, gh, gw, n: int) {
-	assert(len(dst) >= gh*gw*n && len(src) >= gh*gw*n && len(kernel) >= 9*n)
-	for y in 0..<gh {
-		for x in 0..<gw {
-			out := dst[(y*gw + x)*n:][:n]
-			for &v in out {
-				v = 0
-			}
-			for ky in 0..<3 {
-				sy := y + ky - 1
-				if sy < 0 || sy >= gh {
-					continue
-				}
-				for kx in 0..<3 {
-					sx := x + kx - 1
-					if sx < 0 || sx >= gw {
-						continue
-					}
-					row := src[(sy*gw + sx)*n:][:n]
-					tap := ky*3 + kx
-					for c in 0..<n {
-						out[c] += kernel[c*9 + tap]*row[c]
-					}
-				}
-			}
-		}
+	cpu.depthwise_conv3x3(dst, src, kernel, gh, gw, n)
+}
+
+// lfm3vl_prepare_patches plans the resize, resizes the picture and writes the
+// raster-order normalized patch matrix (`3*patch*patch` values per patch). It
+// is shared by the CPU and Vulkan encoders.
+lfm3vl_prepare_patches :: proc(
+	p: ^Projector,
+	img: Image_RGB,
+	allocator := context.allocator,
+) -> (patches: []f32, gh, gw: int, err: Error) {
+	cfg := p.vision
+	patch, merge := cfg.patch_size, cfg.spatial_merge_size
+	if !rgb_buffer_fits(img.width, img.height, img.pixels) {
+		return nil, 0, 0, .Bad_Image
 	}
+	cap_w, cap_h, out_w, out_h, capped, size_ok := lfm3vl_sizes(
+		img.width, img.height, patch*merge, cfg.min_pixels, cfg.max_pixels, cfg.input_max_pixels,
+	)
+	if !size_ok {
+		return nil, 0, 0, .Bad_Image
+	}
+	work := context.allocator
+	src := img
+	capped_img: Image_RGB
+	defer image_destroy(&capped_img)
+	if capped {
+		capped_img = resize_bicubic_rgb(img, cap_w, cap_h, work) or_return
+		src = capped_img
+	}
+	resized := resize_bicubic_rgb(src, out_w, out_h, work) or_return
+	defer image_destroy(&resized)
+	gh, gw = out_h/patch, out_w/patch
+	cols := 3*patch*patch
+	buf, alloc_err := make([]f32, gh*gw*cols, allocator)
+	if alloc_err != nil {
+		return nil, 0, 0, .Out_Of_Memory
+	}
+	inkling2v_patchify(buf, resized, out_w, out_h, patch, cfg.image_mean, cfg.image_std)
+	return buf, gh, gw, .None
 }
 
 @(private)
@@ -273,10 +287,7 @@ encode_lfm3vl :: proc(
 		ffn := wide[:n_tok*cfg.n_ff]
 		linear(&enc, gate, b.ffn_gate, h, n_tok, nil) or_return
 		linear(&enc, ffn, b.ffn_up, h, n_tok, nil) or_return
-		for i in 0..<len(ffn) {
-			g := gate[i]
-			ffn[i] *= g/(1 + math.exp(-g))
-		}
+		cpu.swiglu_simd(ffn, gate, ffn)
 		linear(&enc, tmp, b.ffn_down, ffn, n_tok, nil) or_return
 		for i in 0..<len(x) {
 			x[i] += tmp[i]

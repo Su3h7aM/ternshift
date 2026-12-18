@@ -24,7 +24,7 @@ inkling2_image_rows_bypass_norm_and_guard_replay :: proc(t: ^testing.T) {
 	inkling2_state_reset(&state)
 	row: [32]f32
 	cpu.rms_norm(row[:], inkling2_row(&state, weights.embedding, 2), inkling2_row(&state, weights.embedding_norm), weights.cfg.epsilon)
-	input := Multimodal_Input{tokens = []u32{1, 0, 3}, embed_spans = []Embedding_Span{{1, 1, row[:]}}}
+	input := Multimodal_Input{tokens = []u32{1, 0, 3}, embed_spans = []Embedding_Span{{1, 1, row[:], nil, 0}}}
 	actual, injected := inkling2_forward_multimodal(&weights, &state, input)
 	testing.expect(t, injected && slice.equal(actual, expected))
 	testing.expect_value(t, state.image_end_pos, 2)

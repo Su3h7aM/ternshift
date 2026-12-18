@@ -198,32 +198,19 @@ attention_body :: proc(start, end, thread_idx: int, user_data: rawptr) {
 		q := job.q[(h*n + i)*hd:][:hd]
 		keys := job.k[h*n*hd:]
 		values := job.v[h*n*hd:]
-		peak := min(f32)
 		for j in 0..<n {
 			key := keys[j*hd:][:hd]
-			dot: f32
-			for d in 0..<hd {
-				dot += q[d]*key[d]
-			}
-			scores[j] = dot*job.scale
-			peak = max(peak, scores[j])
+			scores[j] = cpu.vec_dot(q, key)*job.scale
 		}
-		total: f32
-		for j in 0..<n {
-			scores[j] = math.exp(scores[j] - peak)
-			total += scores[j]
-		}
+		total := cpu.exp_max_inplace(scores[:n])
 		out := job.out[i*job.n_head*hd + h*hd:][:hd]
 		for d in 0..<hd {
 			out[d] = 0
 		}
 		inv := 1/total
 		for j in 0..<n {
-			w := scores[j]*inv
 			value := values[j*hd:][:hd]
-			for d in 0..<hd {
-				out[d] += w*value[d]
-			}
+			cpu.vec_axpy(out, value, scores[j]*inv)
 		}
 	}
 }

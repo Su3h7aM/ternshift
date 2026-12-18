@@ -77,6 +77,8 @@ Serve_Job :: struct {
 	realtime:    ^Realtime_Connection,
 	// decision_images are the encoded d1 pictures injected at plan.image_spans.
 	decision_images: []mmproj.Encoded_Image,
+	// decision_device are the Vulkan encoder outputs (empty on the CPU path).
+	decision_device: []model.Vision_Vk_Output,
 	thinking:    bool,
 	params:      model.Sampler_Params,
 	max_tokens:  int,
@@ -635,22 +637,60 @@ serve_prepare_decision :: proc(state: ^Serve_State, job: ^Serve_Job, body: strin
 		return serve_decision_error(session, parse_err)
 	}
 	image_counts: []int
+	images: []mmproj.Encoded_Image
+	device_outputs: []model.Vision_Vk_Output
+	vk_vision: ^model.Vision_Vk
+	prepared := false
+	defer if !prepared {
+		for &image in images {
+			mmproj.encoded_image_destroy(&image)
+		}
+		if vk_vision != nil {
+			for &out in device_outputs {
+				model.vision_vk_output_destroy(vk_vision, &out)
+			}
+		}
+	}
 	if len(request.images) > 0 {
 		projector := &session.projector
 		if !session.has_projector || projector.vision.projector_type != .LFM3VL || projector.lfm3vl.blocks == nil {
 			return .Bad_Request, "image input requires --mmproj with an lfm3vl vision projector"
 		}
-		images := make([]mmproj.Encoded_Image, len(request.images))
+		images = make([]mmproj.Encoded_Image, len(request.images))
 		counts := make([]int, len(request.images))
+		if vk_engine, on_vk := session.engine.(^Lfm3_Vk_Engine); on_vk && vk_engine.vision.ready {
+			vk_vision = &vk_engine.vision
+		}
+		if vk_vision != nil {
+			device_outputs = make([]model.Vision_Vk_Output, len(request.images))
+		}
 		for url, index in request.images {
 			image, decode_err := mmproj.decode_data_uri(url, mmproj.DEFAULT_MAX_URI_BYTES, job.allocator)
 			if decode_err != .None {
 				return .Bad_Request, fmt.aprintf("cannot decode image %d: %v", index+1, decode_err)
 			}
-			encoded, encode_err := mmproj.encode_image(projector, image, job.allocator)
-			mmproj.image_destroy(&image)
-			if encode_err != .None {
-				return .Bad_Request, fmt.aprintf("cannot encode image %d: %v", index+1, encode_err)
+			encoded: mmproj.Encoded_Image
+			if vk_vision != nil {
+				out, vk_err := model.vision_vk_encode(vk_vision, projector, image)
+				mmproj.image_destroy(&image)
+				if vk_err != .None {
+					return .Bad_Request, fmt.aprintf("cannot encode image %d: %s", index+1, model.vision_vk_error_string(vk_err))
+				}
+				device_outputs[index] = out
+				encoded = mmproj.Encoded_Image {
+					n_tokens = out.n_tokens,
+					n_embd   = out.n_embd,
+					grid_h   = out.grid_h,
+					grid_w   = out.grid_w,
+					n_pos    = out.n_tokens,
+				}
+			} else {
+				encode_err: mmproj.Error
+				encoded, encode_err = mmproj.encode_image(projector, image, job.allocator)
+				mmproj.image_destroy(&image)
+				if encode_err != .None {
+					return .Bad_Request, fmt.aprintf("cannot encode image %d: %v", index+1, encode_err)
+				}
 			}
 			if encoded.n_tokens <= 0 || encoded.n_tokens > decision.MAX_IMAGE_TOKENS {
 				return .Bad_Request, fmt.aprintf("image %d has %d tokens; the limit is %d", index+1, encoded.n_tokens, decision.MAX_IMAGE_TOKENS)
@@ -658,13 +698,15 @@ serve_prepare_decision :: proc(state: ^Serve_State, job: ^Serve_Job, body: strin
 			images[index] = encoded
 			counts[index] = encoded.n_tokens
 		}
-		job.decision_images = images
 		image_counts = counts
 	}
 	plan, err := decision.build_request(&session.tokenizer, request, session.ctx, image_counts)
 	if err != .None {
 		return serve_decision_error(session, err)
 	}
+	job.decision_images = images
+	job.decision_device = device_outputs
+	prepared = true
 	job.plan = plan
 	job.created = time.to_unix_seconds(time.now())
 	job.model_name = state.config.model_name
@@ -984,6 +1026,16 @@ serve_image_prefill :: proc(
 serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	context.allocator = job.allocator
 	width := session_vocab_size(state.session)
+	vk_vision: ^model.Vision_Vk
+	if vk_engine, on_vk := state.session.engine.(^Lfm3_Vk_Engine); on_vk {
+		vk_vision = &vk_engine.vision
+	}
+	defer if vk_vision != nil {
+		for &out in job.decision_device {
+			model.vision_vk_output_destroy(vk_vision, &out)
+		}
+		job.decision_device = nil
+	}
 	spans := make([]model.Embedding_Span, len(job.decision_images))
 	for image, index in job.decision_images {
 		if index >= len(job.plan.image_spans) {
@@ -991,7 +1043,11 @@ serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 			return
 		}
 		span := job.plan.image_spans[index]
-		spans[index] = model.Embedding_Span{span.start, span.count, image.embeddings}
+		if index < len(job.decision_device) && job.decision_device[index].buffer.handle != 0 {
+			spans[index] = model.vision_vk_output_span(&job.decision_device[index], span.start, span.count)
+		} else {
+			spans[index] = model.Embedding_Span{span.start, span.count, image.embeddings, nil, 0}
+		}
 	}
 	rows := make([dynamic][]f32, 0, len(job.plan.request.questions))
 	for set in job.plan.sets {

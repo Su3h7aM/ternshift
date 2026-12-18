@@ -1,0 +1,64 @@
+import std;
+import norm_core;
+
+// Generic elementwise operations on f32 arrays with optional row strides.
+// Logical output element i maps to row r = i / width, col c = i % width when
+// width > 0 (else r = 0, c = i). The three indices are
+// r * stride + c + offset for a, b and out, so the same kernel covers flat
+// ops, broadcast bias (b_stride = 0), gated slices (offsets into 3*n) and
+// in-place updates (out aliases an input).
+
+enum Op {
+	Add,
+	Mul,
+	SwiGLU,
+	GeluErf,
+	GeluTanh,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	count:      u32,
+	width:      u32,
+	op:         u32,
+	a_stride:   u32,
+	b_stride:   u32,
+	out_stride: u32,
+	a_offset:   u32,
+	b_offset:   u32,
+	out_offset: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   a:   [array; _]f32,
+	[[storage(1)]]   b:   [array; _]f32,
+	[[storage(2)]]   out: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (d: std::Dispatch) {
+	let i = d.thread.id.x;
+	thread if i >= cs.pc.count {
+		return;
+	}
+	let row = cs.pc.width != 0 ? i / cs.pc.width : 0;
+	let col = cs.pc.width != 0 ? i % cs.pc.width : i;
+	let ai = row * cs.pc.a_stride + col + cs.pc.a_offset;
+	let bi = row * cs.pc.b_stride + col + cs.pc.b_offset;
+	let oi = row * cs.pc.out_stride + col + cs.pc.out_offset;
+	let a = cs.a[ai];
+	let b = cs.b[bi];
+	let op = cs.pc.op;
+	if op == 0 {
+		cs.out[oi] = a + b;
+	} else if op == 1 {
+		cs.out[oi] = a * b;
+	} else if op == 2 {
+		cs.out[oi] = norm_core::silu(a) * b;
+	} else if op == 3 {
+		cs.out[oi] = norm_core::gelu_erf(a);
+	} else {
+		cs.out[oi] = norm_core::gelu_tanh(a);
+	}
+}

@@ -23,6 +23,12 @@
 //     driver, and the codec sink that feeds codes to the LiquidCodec decoder.
 //   - `lfm3_decision.odin` runs a stateless set and returns caller-owned
 //     logits in readout order, with one vocabulary row per position.
+//   - `lfm3_vl_vk.odin`: the `lfm3vl` vision encoder on Vulkan. It shares the
+//     LFM3 executor's device context, uploads projector weights in their stored
+//     format and records the encoder with the shared gemm, norm, attention,
+//     conv2d, 2D RoPE, elementwise and spatial-merge kernels. Its projected
+//     rows stay in a device-local buffer that feeds the multimodal overlay as
+//     a device span without a host readback.
 //   - `lfm3_state.odin`: `LFM3_State`, the KV caches, ShortConv histories and
 //     activation scratch sized once for a maximum sequence length, plus the
 //     cache and history helpers a forward pass uses.

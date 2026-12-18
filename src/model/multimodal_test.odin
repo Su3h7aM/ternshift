@@ -19,7 +19,7 @@ multimodal_coordinates_and_slices :: proc(t: ^testing.T) {
 	for &value, index in rows {
 		value = f32(index)
 	}
-	input := Multimodal_Input{tokens, {{1, 6, rows[:12]}, {8, 2, rows[12:]}}, coords[:], next}
+	input := Multimodal_Input{tokens, {{1, 6, rows[:12], nil, 0}, {8, 2, rows[12:], nil, 0}}, coords[:], next}
 	chunk, sliced := slice_multimodal_input(input, 4, 5)
 	defer delete(chunk.embed_spans)
 	testing.expect(t, sliced)
