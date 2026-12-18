@@ -68,8 +68,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	let sum_sq: f32 = 0.0;
 	for let i: u32 = tid; i < n4; i += 256 {
-		let scaled = cs.sub[base + i] * (cs.post_w[i] * post_scale);
-		cs.sub[base + i] = scaled;
+		// Without a post norm `post_w` is only a placeholder binding: the mixer
+		// output enters the residual unscaled.
+		let scaled = cs.sub[base + i];
+		if cs.pc.has_post != 0 {
+			scaled = scaled * (cs.post_w[i] * post_scale);
+			cs.sub[base + i] = scaled;
+		}
 		let total = scaled + cs.x_in[base + i];
 		cs.sum_out[base + i] = total;
 		sum_sq += std::dot(total, total);
