@@ -291,3 +291,57 @@ test_lfm3a_codec_decoder_matches_llama_cpp :: proc(t: ^testing.T) {
 			"wav sample[%d] = %v, llama.cpp %v", point.index, decoded.samples[point.index], point.value)
 	}
 }
+
+@(test)
+test_lfm3a_codec_stream_matches_batch_decode :: proc(t: ^testing.T) {
+	path := modeldir.lfm3_audio_mmproj_path()
+	if path == "" {
+		return
+	}
+	p, err := open(path)
+	if !testing.expect_value(t, err, Error.None) {
+		return
+	}
+	defer close(&p)
+	codes := make([]i32, LFM3A_CODEC_GOLDEN_FRAMES*LFM3A_CODEC_CODEBOOKS, context.temp_allocator)
+	for frame in 0..<LFM3A_CODEC_GOLDEN_FRAMES {
+		for cb in 0..<LFM3A_CODEC_CODEBOOKS {
+			codes[frame*LFM3A_CODEC_CODEBOOKS + cb] = i32((frame*131 + cb*47 + 11) % 2016)
+		}
+	}
+	batch, berr := lfm3a_codec_decode(&p, codes, context.temp_allocator)
+	if !testing.expect_value(t, berr, Error.None) {
+		return
+	}
+	defer pcm_destroy(&batch)
+	stream: LFM3A_Codec_Stream
+	serr := lfm3a_codec_stream_init(&stream, &p, LFM3A_CODEC_GOLDEN_FRAMES*LFM3A_CODEC_FRAME_STACK, context.temp_allocator)
+	if !testing.expect_value(t, serr, Error.None) {
+		return
+	}
+	defer lfm3a_codec_stream_destroy(&stream)
+	out: [dynamic]f32
+	defer delete(out)
+	frame_out: [ISTFT_HOP*LFM3A_CODEC_FRAME_STACK]f32
+	for frame in 0..<LFM3A_CODEC_GOLDEN_FRAMES {
+		written, ferr := lfm3a_codec_stream_frame(&stream, codes[frame*LFM3A_CODEC_CODEBOOKS:][:LFM3A_CODEC_CODEBOOKS], frame_out[:])
+		if !testing.expect_value(t, ferr, Error.None) {
+			return
+		}
+		append(&out, ..frame_out[:written])
+	}
+	tail: [ISTFT_N_FFT - ISTFT_HOP]f32
+	tail_written, tail_ok := lfm3a_codec_stream_finish(&stream, tail[:])
+	if !testing.expect(t, tail_ok) {
+		return
+	}
+	append(&out, ..tail[:tail_written])
+	if !testing.expect_value(t, len(out), len(batch.samples)) {
+		return
+	}
+	worst: f32
+	for index in 0..<len(out) {
+		worst = max(worst, abs(out[index] - batch.samples[index]))
+	}
+	testing.expectf(t, worst < 1e-5, "streaming codec differs from batch decode by %v", worst)
+}

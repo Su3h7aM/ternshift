@@ -19,7 +19,9 @@ Files
     80 ms frame frame-major through the 8-block 512-wide transformer
     (ShortConv 7-tap or sliding-window 30 gated GQA, sandwich post-norms,
     persistent per-layer state) to 1282-bin polar STFT frames, and runs
-    `lfm3a_istft` for 24 kHz PCM or PCM16 WAV.
+    `lfm3a_istft` for 24 kHz PCM or PCM16 WAV. `LFM3A_Codec_Stream`
+    decodes one 80 ms frame at a time with persistent state, so streaming
+    responses emit PCM as each frame is sampled.
   - types.odin: configs, projector, image and result types, and `Error`.
   - loader.odin: `open`/`close`, `clip.*` metadata parsing and checked tensor
     views for the encoder weights.

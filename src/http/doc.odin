@@ -13,6 +13,11 @@
 // each write as soon as the connection's server thread runs, as Server-Sent
 // Events need; see stream.odin.
 //
+// websocket_upgrade (websocket.odin) answers an RFC 6455 opening handshake and
+// takes the connection over as a WebSocket: text/binary frames, client
+// masking, fragmentation, ping/pong and close, with thread-safe sends. The
+// callback handlers run on the connection's server thread.
+//
 // A Server is bound with listen and run with serve. serve starts one thread per
 // Server_Opts.thread_count, or one per core by default, and serves each connection
 // on the thread that accepted it. A handler runs on that thread and is given a

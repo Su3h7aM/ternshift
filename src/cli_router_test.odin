@@ -386,3 +386,48 @@ router_forwards_audio_speech :: proc(t: ^testing.T) {
 	testing.expect_value(t, child.body, body)
 	testing.expect_value(t, child.authorization, "Bearer router-child-key")
 }
+
+@(test)
+router_refuses_realtime_websocket :: proc(t: ^testing.T) {
+	router := Router{max_models = 1, cli = make(map[string]string)}
+	defer router_test_destroy(&router)
+	ts := new(Router_Test_Server)
+	defer free(ts)
+	ts.router = &router
+	server_thread := thread.create_and_start_with_poly_data(ts, router_test_server_run)
+	defer {
+		http.server_shutdown(&ts.server)
+		thread.join(server_thread)
+		thread.destroy(server_thread)
+	}
+	sync.sema_wait(&ts.ready)
+	if !testing.expect(t, !ts.failed, "cannot listen router") {
+		return
+	}
+	out: Test_Response
+	defer delete(out.body)
+	defer delete(out.content_type)
+	headers := []client.Header{{"Upgrade", "websocket"}, {"Connection", "Upgrade"}}
+	handler := client.Handler {
+		user_data = &out,
+		head = proc(user_data: rawptr, status: int, headers: []client.Header) -> bool {
+			out := (^Test_Response)(user_data)
+			out.status = status
+			for header in headers {
+				if strings.equal_fold(header.name, "content-type") {
+					out.content_type = strings.clone(header.value)
+				}
+			}
+			return true
+		},
+		body = proc(user_data: rawptr, chunk: []u8) -> bool {
+			out := (^Test_Response)(user_data)
+			append(&out.body, ..chunk)
+			return true
+		},
+	}
+	err := client.request({net.IP4_Loopback, ts.port}, "GET", "/v1/realtime", headers, nil, handler)
+	testing.expect_value(t, err, client.Error.None)
+	testing.expect_value(t, out.status, 501)
+	testing.expect(t, strings.contains(string(out.body[:]), "/v1/realtime"), string(out.body[:]))
+}

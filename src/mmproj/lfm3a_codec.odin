@@ -345,3 +345,272 @@ lfm3a_codec_decode_wav :: proc(
 	}
 	return data, .None
 }
+
+// LFM3A_Codec_Stream decodes codec frames one 80 ms frame at a time, keeping
+// the ShortConv taps, the growing causal K/V history, the position counter and
+// the ISTFT overlap state between calls. It produces the same PCM as
+// `lfm3a_codec_decode` for the same frame sequence, so a streaming response can
+// send each frame's audio as soon as the depthformer samples it.
+LFM3A_Codec_Stream :: struct {
+	p:            ^Projector,
+	allocator:    mem.Allocator,
+	enc:          Encoder,
+	conv_states:  []f32,
+	k_hist:       []^[dynamic]f32,
+	v_hist:       []^[dynamic]f32,
+	positions:    int,
+	max_positions: int,
+	// Scratch rows for one codec frame (6 STFT positions).
+	qv:           []f32,
+	z:            []f32,
+	proj:         []f32,
+	x:            []f32,
+	h:            []f32,
+	mix:          []f32,
+	bcx:          []f32,
+	gate:         []f32,
+	up:           []f32,
+	q_buf:        []f32,
+	k_buf:        []f32,
+	v_buf:        []f32,
+	gate_logits:  []f32,
+	polar:        []f32,
+	istft:        Istft,
+}
+
+lfm3a_codec_stream_init :: proc(
+	s: ^LFM3A_Codec_Stream,
+	p: ^Projector,
+	max_positions: int,
+	allocator := context.allocator,
+) -> Error {
+	if p == nil || .Gen_Audio not_in p.modalities || p.lfm3a_codec.blocks == nil {
+		return .Unsupported_Encoder
+	}
+	n := LFM3A_CODEC_EMBD
+	frame_pos := LFM3A_CODEC_FRAME_STACK
+	positions := max(max_positions, LFM3A_CODEC_FRAME_STACK)
+	s.p = p
+	s.allocator = allocator
+	s.max_positions = positions
+	s.positions = 0
+	s.enc = Encoder{pool = p.pool}
+	ok := false
+	defer if !ok {
+		lfm3a_codec_stream_destroy(s)
+	}
+	if cpu.scratch_init(&s.enc.scratch, max(3*n, LFM3A_CODEC_FF), LINEAR_CHUNK, allocator) != nil {
+		return .Out_Of_Memory
+	}
+	s.conv_states = alloc_f32(LFM3A_CODEC_LAYER*(LFM3A_CODEC_L_CACHE - 1)*n, allocator) or_return
+	ks, kerr := make([]^[dynamic]f32, LFM3A_CODEC_LAYER, allocator)
+	if kerr != nil {
+		return .Out_Of_Memory
+	}
+	s.k_hist = ks
+	vs, verr := make([]^[dynamic]f32, LFM3A_CODEC_LAYER, allocator)
+	if verr != nil {
+		return .Out_Of_Memory
+	}
+	s.v_hist = vs
+	for layer in 0..<LFM3A_CODEC_LAYER {
+		kh, kh_err := new([dynamic]f32, allocator)
+		if kh_err != nil {
+			return .Out_Of_Memory
+		}
+		kh^ = make([dynamic]f32, 0, positions*LFM3A_CODEC_KV_DIM, allocator)
+		s.k_hist[layer] = kh
+		vh, vh_err := new([dynamic]f32, allocator)
+		if vh_err != nil {
+			return .Out_Of_Memory
+		}
+		vh^ = make([dynamic]f32, 0, positions*LFM3A_CODEC_KV_DIM, allocator)
+		s.v_hist[layer] = vh
+	}
+	buffers := [?]struct {
+		dst: ^[]f32,
+		n:   int,
+	}{
+		{&s.qv, LFM3A_CODEC_CODEBOOKS*FSQ_LEVELS},
+		{&s.z, 256},
+		{&s.proj, n},
+		{&s.x, frame_pos*n},
+		{&s.h, frame_pos*n},
+		{&s.mix, frame_pos*n},
+		{&s.bcx, frame_pos*3*n},
+		{&s.gate, frame_pos*LFM3A_CODEC_FF},
+		{&s.up, frame_pos*LFM3A_CODEC_FF},
+		{&s.q_buf, frame_pos*n},
+		{&s.k_buf, frame_pos*LFM3A_CODEC_KV_DIM},
+		{&s.v_buf, frame_pos*LFM3A_CODEC_KV_DIM},
+		{&s.gate_logits, frame_pos*LFM3A_CODEC_N_HEAD},
+		{&s.polar, frame_pos*2*ISTFT_BINS},
+	}
+	for entry in buffers {
+		buf, err := make([]f32, entry.n, allocator)
+		if err != nil {
+			return .Out_Of_Memory
+		}
+		entry.dst^ = buf
+	}
+	ok = true
+	istft_init(&s.istft)
+	return .None
+}
+
+lfm3a_codec_stream_destroy :: proc(s: ^LFM3A_Codec_Stream) {
+	if s == nil {
+		return
+	}
+	allocator := s.allocator
+	cpu.scratch_destroy(&s.enc.scratch)
+	delete(s.conv_states, allocator)
+	for layer in 0..<len(s.k_hist) {
+		if s.k_hist[layer] != nil {
+			delete(s.k_hist[layer]^)
+			free(s.k_hist[layer], allocator)
+		}
+		if s.v_hist[layer] != nil {
+			delete(s.v_hist[layer]^)
+			free(s.v_hist[layer], allocator)
+		}
+	}
+	delete(s.k_hist, allocator)
+	delete(s.v_hist, allocator)
+	for field in ([]^[]f32{
+		&s.qv, &s.z, &s.proj, &s.x, &s.h, &s.mix, &s.bcx, &s.gate, &s.up,
+		&s.q_buf, &s.k_buf, &s.v_buf, &s.gate_logits, &s.polar,
+	}) {
+		if field^ != nil {
+			delete(field^, allocator)
+		}
+	}
+	s^ = {}
+}
+
+// lfm3a_codec_stream_frame decodes one 12-code frame, writing up to
+// ISTFT_HOP * LFM3A_CODEC_FRAME_STACK samples into `out`.
+lfm3a_codec_stream_frame :: proc(
+	s: ^LFM3A_Codec_Stream,
+	codes: []i32,
+	out: []f32,
+) -> (written: int, err: Error) {
+	if s == nil || s.p == nil || s.p.lfm3a_codec.blocks == nil {
+		return 0, .Unsupported_Encoder
+	}
+	if len(codes) != LFM3A_CODEC_CODEBOOKS {
+		return 0, .Bad_Audio
+	}
+	for code in codes {
+		if code < 0 || code >= FSQ_N_CODES {
+			return 0, .Bad_Audio
+		}
+	}
+	frame_pos := LFM3A_CODEC_FRAME_STACK
+	if s.positions + frame_pos > s.max_positions {
+		return 0, .Out_Of_Memory
+	}
+	if len(out) < frame_pos*ISTFT_HOP {
+		return 0, .Out_Of_Memory
+	}
+	w := &s.p.lfm3a_codec
+	n := LFM3A_CODEC_EMBD
+	enc := &s.enc
+	base := s.positions
+
+	for cb in 0..<LFM3A_CODEC_CODEBOOKS {
+		code := int(codes[cb])
+		copy(s.qv[cb*FSQ_LEVELS:][:FSQ_LEVELS], w.fsq_codebook[code*FSQ_LEVELS:][:FSQ_LEVELS])
+	}
+	linear(enc, s.z, w.quant_out, s.qv, 1, w.quant_out_b) or_return
+	linear(enc, s.proj, w.in_proj, s.z, 1, w.in_proj_b) or_return
+	for t in 0..<frame_pos {
+		copy(s.x[t*n:][:n], s.proj[:n])
+	}
+	attn_cfg := cpu.attention_config(LFM3A_CODEC_N_HEAD, LFM3A_CODEC_N_HEAD_KV,
+		LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_SWA)
+	for &b, il in w.blocks {
+		for t in 0..<frame_pos {
+			cpu.rms_norm(s.h[t*n:][:n], s.x[t*n:][:n], b.ln1, LFM3A_CODEC_EPS)
+		}
+		if b.is_conv {
+			linear(enc, s.bcx, b.conv_pw1, s.h, frame_pos, nil) or_return
+			state := s.conv_states[il*(LFM3A_CODEC_L_CACHE - 1)*n:][:(LFM3A_CODEC_L_CACHE - 1)*n]
+			cpu.shortconv_prefill(state, b.conv_dw, s.bcx, s.mix, frame_pos, n, LFM3A_CODEC_L_CACHE)
+			linear(enc, s.h, b.conv_pw2, s.mix, frame_pos, nil) or_return
+		} else {
+			linear(enc, s.q_buf, b.attn_q, s.h, frame_pos, nil) or_return
+			linear(enc, s.k_buf, b.attn_k, s.h, frame_pos, nil) or_return
+			linear(enc, s.v_buf, b.attn_v, s.h, frame_pos, nil) or_return
+			linear(enc, s.gate_logits, b.attn_gate, s.h, frame_pos, nil) or_return
+			for t in 0..<frame_pos {
+				pos := base + t
+				qt := s.q_buf[t*n:][:n]
+				kt := s.k_buf[t*LFM3A_CODEC_KV_DIM:][:LFM3A_CODEC_KV_DIM]
+				cpu.rms_norm_heads(qt, b.q_norm, LFM3A_CODEC_N_HEAD, LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_EPS)
+				cpu.rms_norm_heads(kt, b.k_norm, LFM3A_CODEC_N_HEAD_KV, LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_EPS)
+				cpu.rope_neox_heads(qt, pos, LFM3A_CODEC_N_HEAD, LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_ROPE_THETA)
+				cpu.rope_neox_heads(kt, pos, LFM3A_CODEC_N_HEAD_KV, LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_HEAD_DIM, LFM3A_CODEC_ROPE_THETA)
+			}
+			kh := s.k_hist[il]
+			vh := s.v_hist[il]
+			append(kh, ..s.k_buf[:frame_pos*LFM3A_CODEC_KV_DIM])
+			append(vh, ..s.v_buf[:frame_pos*LFM3A_CODEC_KV_DIM])
+			cpu.gqa_attention_cached_f32(s.mix, s.q_buf, kh[:], vh[:],
+				LFM3A_CODEC_KV_DIM, base, frame_pos, attn_cfg, s.p.pool)
+			for t in 0..<frame_pos {
+				cpu.sigmoid_mul_heads(s.mix[t*n:][:n],
+					s.gate_logits[t*LFM3A_CODEC_N_HEAD:][:LFM3A_CODEC_N_HEAD],
+					LFM3A_CODEC_N_HEAD, LFM3A_CODEC_HEAD_DIM)
+			}
+			linear(enc, s.h, b.attn_out, s.mix, frame_pos, nil) or_return
+		}
+		for t in 0..<frame_pos {
+			cpu.rms_norm(s.h[t*n:][:n], s.h[t*n:][:n], b.attn_post_norm, LFM3A_CODEC_EPS)
+		}
+		for i in 0..<frame_pos*n {
+			s.x[i] += s.h[i]
+		}
+		for t in 0..<frame_pos {
+			cpu.rms_norm(s.h[t*n:][:n], s.x[t*n:][:n], b.ln2, LFM3A_CODEC_EPS)
+		}
+		linear(enc, s.gate, b.ffn_gate, s.h, frame_pos, nil) or_return
+		linear(enc, s.up, b.ffn_up, s.h, frame_pos, nil) or_return
+		cpu.swiglu(s.gate, s.gate, s.up)
+		linear(enc, s.h, b.ffn_down, s.gate, frame_pos, nil) or_return
+		for t in 0..<frame_pos {
+			cpu.rms_norm(s.h[t*n:][:n], s.h[t*n:][:n], b.ffn_post_norm, LFM3A_CODEC_EPS)
+		}
+		for i in 0..<frame_pos*n {
+			s.x[i] += s.h[i]
+		}
+	}
+	for t in 0..<frame_pos {
+		cpu.rms_norm(s.x[t*n:][:n], s.x[t*n:][:n], w.output_norm, LFM3A_CODEC_EPS)
+	}
+	linear(enc, s.polar, w.out_proj, s.x, frame_pos, w.out_proj_b) or_return
+	s.positions += frame_pos
+	frame_values := 2*ISTFT_BINS
+	for frame in 0..<frame_pos {
+		count, processed := istft_process_polar_frame(&s.istft, s.polar[frame*frame_values:][:frame_values], out[written:])
+		if !processed {
+			return written, .Bad_Audio
+		}
+		written += count
+	}
+	return written, .None
+}
+
+// lfm3a_codec_stream_finish drains the ISTFT tail and writes the final
+// `ISTFT_N_FFT - ISTFT_HOP - ISTFT_TRIM` samples into `out`.
+lfm3a_codec_stream_finish :: proc(s: ^LFM3A_Codec_Stream, out: []f32) -> (written: int, ok: bool) {
+	tail := ISTFT_N_FFT - ISTFT_HOP
+	if s == nil || len(out) < tail {
+		return 0, false
+	}
+	flushed, flush_ok := istft_flush(&s.istft, out)
+	if !flush_ok {
+		return 0, false
+	}
+	return max(flushed - ISTFT_TRIM, 0), true
+}

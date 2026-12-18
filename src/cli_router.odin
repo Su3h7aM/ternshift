@@ -994,6 +994,14 @@ router_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: 
 		// same endpoint.
 		context_data.target = strings.clone(request.url.path, context.temp_allocator)
 		http.body(request, SERVE_BODY_LIMIT, context_data, router_on_completion_body)
+	case "/v1/realtime":
+		// The router's HTTP client forwards ordinary request/response pairs;
+		// a WebSocket is a bidirectional upgraded socket and is refused here.
+		serve_respond_error(
+			response, .Not_Implemented,
+			"the router does not proxy WebSocket /v1/realtime; connect to the model instance directly",
+			"invalid_request_error",
+		)
 	case "/v1/audio/transcriptions", "/audio/transcriptions":
 		if line.method != .Post {
 			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")

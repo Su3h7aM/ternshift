@@ -40,6 +40,8 @@ Serve_Kind :: enum u8 {
 	Speech,
 	// Decision is POST /v1/systemone: one stateless packed d1 pass.
 	Decision,
+	// Realtime is GET /v1/realtime: a WebSocket speech-to-speech session.
+	Realtime,
 }
 
 // SERVE_DECISION_TYPE is the `lfm3.decision.type` of the d1 models serve runs.
@@ -71,6 +73,8 @@ Serve_Job :: struct {
 	speech: chat.Speech_Request,
 	// plan is the packed d1 request of a Decision job.
 	plan:        decision.Plan,
+	// realtime is the WebSocket session of a Realtime job.
+	realtime:    ^Realtime_Connection,
 	// decision_images are the encoded d1 pictures injected at plan.image_spans.
 	decision_images: []mmproj.Encoded_Image,
 	thinking:    bool,
@@ -358,6 +362,20 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 		return
 	}
 	switch path {
+	case "/v1/realtime":
+		if line.method != .Get {
+			serve_respond_error(response, .Method_Not_Allowed, "use GET with a WebSocket upgrade", "invalid_request_error")
+			return
+		}
+		if refusal := serve_kind_refusal(state, .Realtime); refusal != "" {
+			serve_respond_error(response, .Bad_Request, refusal, "invalid_request_error")
+			return
+		}
+		if !state.config.speech {
+			serve_respond_error(response, .Bad_Request, "realtime speech requires --mmproj with an LFM3-Audio projector that carries the speech generator", "invalid_request_error")
+			return
+		}
+		serve_realtime_upgrade(state, request, response)
 	case "/v1/models", "/models":
 		if line.method != .Get {
 			serve_respond_error(response, .Method_Not_Allowed, "use GET", "invalid_request_error")
@@ -395,6 +413,8 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 @(private)
 serve_kind_of_path :: proc(path: string) -> Serve_Kind {
 	switch {
+	case path == "/v1/realtime":
+		return .Realtime
 	case strings.has_suffix(path, "systemone"):
 		return .Decision
 	case strings.has_suffix(path, "audio/transcriptions"):
@@ -1063,6 +1083,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		return
 	}
 
+	if job.kind == .Realtime {
+		realtime_run_job(state, job)
+		return
+	}
 	if job.kind == .Decision {
 		serve_run_decision(state, job)
 		return
@@ -1215,6 +1239,8 @@ serve_kind_name :: proc(kind: Serve_Kind) -> string {
 		return "speech"
 	case .Decision:
 		return "decision"
+	case .Realtime:
+		return "realtime"
 	}
 	return ""
 }

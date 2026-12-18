@@ -106,7 +106,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
   -d '{"messages":[{"role":"user","content":"Hi"}],"stream":true}'
 ```
 
-- Routes: `POST /v1/chat/completions`, `POST /v1/completions` (both with `"stream": true` as Server-Sent Events), `GET /v1/models`, `GET /health`, `GET /props`.
+- Routes: `POST /v1/chat/completions`, `POST /v1/completions` (both with `"stream": true` as Server-Sent Events), `GET /v1/models`, `GET /health`, `GET /props`. With an LFM3-Audio `--mmproj`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech` and the WebSocket `GET /v1/realtime` (OpenAI Realtime-shaped speech-to-speech session; the router refuses `/v1/realtime` with 501, so connect to the model instance directly).
 - The chat template is the model family's own (Qwen4 or LFM3), rendered natively. `testdata/chat` holds golden renderings from the reference Jinja templates. Text from the request never becomes a control token.
 - Thinking is returned as `reasoning_content` (`"reasoning_format": "none"` keeps it in `content`). `enable_thinking`, `reasoning_effort` and `preserve_thinking` are accepted at the top level or in `chat_template_kwargs`.
 - `tools` work in the OpenAI shape: `<tool_call>` blocks come back as `tool_calls` with `finish_reason: "tool_calls"`, and arguments are typed by the tool's JSON schema.
