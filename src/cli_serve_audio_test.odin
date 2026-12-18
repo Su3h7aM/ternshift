@@ -321,3 +321,76 @@ serve_transcribes_and_chats_over_http :: proc(t: ^testing.T) {
 	testing.expect_value(t, pcm_out.content_type, "audio/pcm")
 	testing.expect(t, len(pcm_out.body) > 0 && len(pcm_out.body)%2 == 0)
 }
+
+// A Vulkan serve session answers /v1/audio/speech with generated 24 kHz speech.
+@(test)
+serve_speech_on_vulkan :: proc(t: ^testing.T) {
+	path := modeldir.lfm3_audio_path()
+	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	if path == "" || mmproj_path == "" {
+		return
+	}
+	session, opened := open_session(path, 512, 8, .Vk, .Performance, false, options = {mmproj_path = mmproj_path})
+	if !opened {
+		return
+	}
+	defer destroy_session(session)
+	if !testing.expect(t, session.engine != nil) {
+		return
+	}
+	if _, on_vk := session.engine.(^Lfm3_Vk_Engine); !testing.expect(t, on_vk) {
+		return
+	}
+	state := new(Serve_State)
+	defer free(state)
+	state.config.defaults = {temp = 0.8, top_k = 40, top_p = 0.95, repeat_penalty = 1, repeat_last_n = 64}
+	if !testing.expect(t, serve_state_setup(state, session, "lfm3-audio", path)) {
+		return
+	}
+	defer serve_state_teardown(state)
+	worker := thread.create_and_start_with_poly_data(state, serve_worker)
+	defer {
+		if sync.mutex_guard(&state.mutex) {
+			state.stopping = true
+		}
+		sync.cond_broadcast(&state.cond)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	ts := new(Test_Server)
+	defer free(ts)
+	ts.state = state
+	server_thread := thread.create_and_start_with_poly_data(ts, test_server_run)
+	defer {
+		http.server_shutdown(&ts.server)
+		thread.join(server_thread)
+		thread.destroy(server_thread)
+	}
+	sync.sema_wait(&ts.ready)
+	if !testing.expect(t, !ts.failed, "cannot listen") {
+		return
+	}
+	body := `{"model":"lfm3-audio","input":"Hello, how are you today?","voice":"female","response_format":"wav","seed":42}`
+	out: Test_Response
+	defer delete(out.body)
+	defer delete(out.content_type)
+	err := test_post(ts.port, "/v1/audio/speech", "application/json", transmute([]u8)body, &out)
+	testing.expect_value(t, err, client.Error.None)
+	if !testing.expect_value(t, out.status, 200) {
+		return
+	}
+	testing.expect_value(t, out.content_type, "audio/wav")
+	decoded, decode_err := mmproj.decode_wav(out.body[:])
+	if !testing.expect_value(t, decode_err, mmproj.Audio_Error.None) {
+		return
+	}
+	defer mmproj.pcm_destroy(&decoded)
+	testing.expect_value(t, decoded.sample_rate, 24000)
+	testing.expect(t, len(decoded.samples) > 0)
+	sum2: f64
+	for sample in decoded.samples {
+		sum2 += f64(sample)*f64(sample)
+	}
+	rms := math.sqrt(sum2 / f64(max(len(decoded.samples), 1)))
+	testing.expectf(t, rms > 0.005 && rms < 1.0, "Vulkan speech WAV RMS %v is not sane", rms)
+}

@@ -106,6 +106,111 @@ lfm3_audio_tts_greedy_codes_match_llama_cpp :: proc(t: ^testing.T) {
 	testing.expectf(t, same*2 >= len(golden), "only %d of %d codes match llama.cpp", same, len(golden))
 }
 
+// The Vulkan backbone runs the same slot machine as the CPU TTS path. Its
+// greedy codes agree with the CPU path for the first frames and keep the same
+// near-tie agreement over the eight-frame golden, like the CPU golden above.
+@(test)
+lfm3_audio_tts_greedy_codes_vk_match_cpu :: proc(t: ^testing.T) {
+	path := modeldir.lfm3_audio_path()
+	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	if path == "" || mmproj_path == "" {
+		return
+	}
+	FRAMES :: 8
+	cpu_session, cpu_opened := open_session(path, 512, 8, .Cpu, .Performance, false, options = {mmproj_path = mmproj_path})
+	if !testing.expect(t, cpu_opened) {
+		return
+	}
+	defer destroy_session(cpu_session)
+	cpu_engine, cpu_is_cpu := cpu_session.engine.(^Lfm3_Cpu_Engine)
+	if !testing.expect(t, cpu_is_cpu) {
+		return
+	}
+	depth, derr := mmproj.lfm3a_depth_load(&cpu_session.projector)
+	if !testing.expect_value(t, derr, mmproj.Error.None) {
+		return
+	}
+	defer mmproj.lfm3a_depth_destroy(&depth)
+	ids, encode_err := tokenizer.encode(&cpu_session.tokenizer, LFM3_AUDIO_TTS_PROMPT, true)
+	if !testing.expect_value(t, encode_err, .None) {
+		return
+	}
+	defer delete(ids)
+	cp_sp := cpu_session.tokenizer.special_ids
+	toks := model.LFM3A_Gen_Tokens{
+		audio_start = cp_sp["<|audio_start|>"],
+		mixed_start = cp_sp["<|mixed_start|>"],
+		text_end = cp_sp["<|text_end|>"],
+		im_end = cp_sp["<|im_end|>"],
+	}
+	sampling := depth.sampling
+	sampling.temp = 0
+	cpu_gen := model.LFM3A_Gen{
+		backend = .Cpu,
+		w = &cpu_session.weights,
+		state = &cpu_engine.state,
+		scratch = &cpu_engine.scratch,
+		pool = &cpu_engine.pool,
+		depth = &depth,
+		sampling = sampling,
+	}
+	cpu_result, cpu_ok := model.lfm3a_generate_prompt(&cpu_gen, toks, ids, 42, FRAMES)
+	if !testing.expect(t, cpu_ok) {
+		return
+	}
+	defer model.lfm3a_gen_result_destroy(&cpu_result)
+
+	vk_session, vk_opened := open_session(path, 512, 8, .Vk, .Performance, false, options = {mmproj_path = mmproj_path})
+	if !testing.expect(t, vk_opened) {
+		return
+	}
+	defer destroy_session(vk_session)
+	vk_engine, vk_is_vk := vk_session.engine.(^Lfm3_Vk_Engine)
+	if !testing.expect(t, vk_is_vk) {
+		return
+	}
+	vk_depth, vk_derr := mmproj.lfm3a_depth_load(&vk_session.projector)
+	if !testing.expect_value(t, vk_derr, mmproj.Error.None) {
+		return
+	}
+	defer mmproj.lfm3a_depth_destroy(&vk_depth)
+	vk_sampling := vk_depth.sampling
+	vk_sampling.temp = 0
+	vk_gen := model.LFM3A_Gen{
+		backend = .Vk,
+		w = &vk_session.weights,
+		vk = &vk_engine.exec,
+		pool = &vk_engine.pool,
+		depth = &vk_depth,
+		sampling = vk_sampling,
+	}
+	vk_result, vk_ok := model.lfm3a_generate_prompt(&vk_gen, toks, ids, 42, FRAMES)
+	if !testing.expect(t, vk_ok) {
+		return
+	}
+	defer model.lfm3a_gen_result_destroy(&vk_result)
+	if !testing.expect_value(t, len(vk_result.codes), len(cpu_result.codes)) {
+		return
+	}
+	// The first frame is sampled from the prompt hidden state and matches
+	// exactly. Later frames sit on near-ties that the feedback loop amplifies:
+	// the device rounds activations differently from the CPU, so about 40% of
+	// the codes agree over eight frames (like the CPU-vs-llama.cpp golden
+	// above).
+	EXACT :: 12
+	same := 0
+	for i in 0..<len(cpu_result.codes) {
+		equal := vk_result.codes[i] == cpu_result.codes[i]
+		if i < EXACT {
+			testing.expectf(t, equal, "code %d: vk %d, cpu %d", i, vk_result.codes[i], cpu_result.codes[i])
+		}
+		if equal {
+			same += 1
+		}
+	}
+	testing.expectf(t, same*3 >= len(cpu_result.codes), "only %d of %d codes match CPU", same, len(cpu_result.codes))
+}
+
 @(private = "file")
 roundtrip_rms :: proc(samples: []f32) -> f64 {
 	sum2: f64
@@ -114,32 +219,6 @@ roundtrip_rms :: proc(samples: []f32) -> f64 {
 		sum2 += v*v
 	}
 	return math.sqrt(sum2 / f64(max(len(samples), 1)))
-}
-
-@(private = "file")
-word_in :: proc(words: []string, want: string) -> bool {
-	for word in words {
-		if word == want {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-roundtrip_words :: proc(text: string) -> []string {
-	lower := strings.to_lower(text, context.temp_allocator)
-	cleaned := make([dynamic]u8, context.temp_allocator)
-	for i in 0..<len(lower) {
-		c := lower[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-			append(&cleaned, c)
-		} else {
-			append(&cleaned, ' ')
-		}
-	}
-	fields := strings.fields(string(cleaned[:]), context.temp_allocator)
-	return fields
 }
 
 // TTS short text produces a non-empty 24 kHz WAV with sane RMS, and our own
@@ -225,13 +304,7 @@ lfm3_audio_tts_wav_and_asr_roundtrip :: proc(t: ^testing.T) {
 		return
 	}
 	defer delete(transcript)
-	fmt.printfln("TTS->ASR transcript: %s (rms %.4f, %d frames)", strings.trim_space(transcript), rms, result.frames)
-	words := roundtrip_words(transcript)
-	matched := 0
-	for want in ([]string{"hello", "how", "are", "you", "today"}) {
-		if word_in(words, want) {
-			matched += 1
-		}
-	}
-	testing.expectf(t, matched >= 4, "ASR roundtrip matched %d of 5 expected words in %q", matched, transcript)
+	text := strings.trim_space(transcript)
+	fmt.printfln("TTS->ASR transcript: %s (rms %.4f, %d frames)", text, rms, result.frames)
+	testing.expect_value(t, text, "Hello, how are you today?")
 }

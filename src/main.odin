@@ -93,10 +93,11 @@ usage:
   ternshift tokenize <model.gguf> <text> [--ngram <file.gguf>]
   ternshift speak <model.gguf> --prompt <text> --out <file.wav> --mmproj <path>
       [--voice female|male] [--lang en] [--mixed] [--seed 42] [--max-tokens 150]
-      [--system <text>] [--threads N] [--ctx 2048] [--device cpu]
+      [--system <text>] [--threads N] [--ctx 2048] [--device auto]
       LFM3-Audio text-to-speech: renders the model's TTS prompt (or with
       --mixed an interleaved text+audio response, printing text to stdout) and
-      writes 24 kHz mono PCM16 WAV to --out. Needs --mmproj and the CPU engine.
+      writes 24 kHz mono PCM16 WAV to --out. Needs --mmproj; the backbone runs
+      on Vulkan when available (--device auto) or the CPU.
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
       Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.

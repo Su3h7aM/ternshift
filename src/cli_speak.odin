@@ -55,10 +55,6 @@ speak_run :: proc(
 	if !session_has_speech(session) {
 		return {}, "speech generation requires an LFM3 model with an LFM3-Audio --mmproj"
 	}
-	engine, is_cpu := session.engine.(^Lfm3_Cpu_Engine)
-	if !is_cpu {
-		return {}, "speech generation requires the LFM3 CPU engine (--device cpu)"
-	}
 	heap := runtime.heap_allocator()
 	depth, depth_err := mmproj.lfm3a_depth_load(&session.projector, heap)
 	if depth_err != .None {
@@ -91,17 +87,27 @@ speak_run :: proc(
 	defer model.lfm3a_codec_sink_destroy(&sink)
 
 	session_reset(session)
-	g := model.LFM3A_Cpu_Gen {
+	g := model.LFM3A_Gen {
 		w         = &session.weights,
-		state     = &engine.state,
-		scratch   = &engine.scratch,
-		pool      = &engine.pool,
 		depth     = &depth,
 		sampling  = depth.sampling,
 		sink      = model.lfm3a_codec_sink_handle,
 		sink_user = &sink,
 	}
-	generated, gen_ok := model.lfm3a_cpu_generate(&g, tokens, prompt, seed, max_slots, continuing, out_mode, heap)
+	#partial switch engine in session.engine {
+	case ^Lfm3_Cpu_Engine:
+		g.backend = .Cpu
+		g.state = &engine.state
+		g.scratch = &engine.scratch
+		g.pool = &engine.pool
+	case ^Lfm3_Vk_Engine:
+		g.backend = .Vk
+		g.vk = &engine.exec
+		g.pool = &engine.pool
+	case:
+		return {}, "speech generation requires the LFM3 CPU or Vulkan engine"
+	}
+	generated, gen_ok := model.lfm3a_generate_prompt(&g, tokens, prompt, seed, max_slots, continuing, out_mode, heap)
 	if !gen_ok {
 		if sink.failed && sink.err != .None {
 			return {}, fmt.tprintf("cannot decode the generated speech: %v", sink.err)
@@ -207,9 +213,6 @@ command_speak :: proc(args: []string) {
 	}
 	threads := option_threads(&options)
 	device := option_device(&options)
-	if "device" not_in options.named {
-		device = .Cpu
-	}
 	profile := option_profile(&options)
 	seed := u32(option_u64(&options, "seed", 42))
 	max_slots := option_int(&options, "max-tokens", SPEECH_MAX_FRAMES)

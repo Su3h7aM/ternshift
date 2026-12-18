@@ -246,13 +246,25 @@ lfm3a_generate :: proc(
 	return true
 }
 
-// LFM3A_Cpu_Gen runs `lfm3a_generate` on the CPU LFM3 forward and the CPU
-// depthformer. Text slots use `text_sampler` (greedy when nil).
-LFM3A_Cpu_Gen :: struct {
+// LFM3A_Gen_Backend selects which LFM3 backbone runs the generation slots.
+// The depthformer and codec stay on the CPU either way.
+LFM3A_Gen_Backend :: enum {
+	Cpu,
+	Vk,
+}
+
+// LFM3A_Gen runs `lfm3a_generate` on the CPU or Vulkan LFM3 backbone and the
+// CPU depthformer. Text slots use `text_sampler` (greedy when nil). Both
+// backends share the same slot state machine through `LFM3A_Gen_IO`.
+LFM3A_Gen :: struct {
+	backend:      LFM3A_Gen_Backend,
 	w:            ^LFM3_Weights,
 	state:        ^LFM3_State,
 	scratch:      ^cpu.Scratch,
 	pool:         ^tensor.Thread_Pool,
+	vk:           ^LFM3_Vk_Executor,
+	// Absolute next position of the backbone; advanced by every forward.
+	pos:          int,
 	depth:        ^mmproj.LFM3A_Depth,
 	rng:          mmproj.MT19937,
 	sampling:     mmproj.LFM3A_Depth_Sampling,
@@ -263,28 +275,86 @@ LFM3A_Cpu_Gen :: struct {
 	sink_user:    rawptr,
 }
 
-// lfm3a_cpu_gen_io binds `g` to the machine's IO.
-lfm3a_cpu_gen_io :: proc(g: ^LFM3A_Cpu_Gen) -> LFM3A_Gen_IO {
-	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
-		g := (^LFM3A_Cpu_Gen)(user)
-		if g.state.pos >= g.state.max_seq {
-			return nil, false
+// LFM3A_Cpu_Gen is the former CPU-only name of `LFM3A_Gen`.
+LFM3A_Cpu_Gen :: LFM3A_Gen
+
+@(private)
+lfm3a_gen_max_seq :: proc(g: ^LFM3A_Gen) -> int {
+	if g.backend == .Vk {
+		return g.vk != nil ? g.vk.max_seq : 0
+	}
+	return g.state != nil ? g.state.max_seq : 0
+}
+
+// lfm3a_gen_prefill runs the prompt from position 0, writes the last hidden
+// state and returns its logits.
+@(private)
+lfm3a_gen_prefill :: proc(g: ^LFM3A_Gen, tokens: []i32, hidden: []f32) -> (logits: []f32, ok: bool) {
+	switch g.backend {
+	case .Cpu:
+		return lfm3_forward_batch(g.w, g.state, g.scratch, g.pool, tokens, 0, true, nil, hidden), true
+	case .Vk:
+		ids := make([]u32, len(tokens), context.temp_allocator)
+		defer delete(ids, context.temp_allocator)
+		for token, index in tokens {
+			ids[index] = u32(token)
 		}
+		input := Multimodal_Input{tokens = ids}
+		vk_logits, err := lfm3_vk_forward_multimodal(g.vk, input, 0, true, hidden)
+		return vk_logits, err == .None
+	}
+	return nil, false
+}
+
+// lfm3a_gen_forward runs one backbone position: `token`, or the embedding
+// `row` when it is non-nil. It advances `g.pos` and writes the post-norm
+// hidden state.
+@(private)
+lfm3a_gen_forward :: proc(g: ^LFM3A_Gen, token: i32, row: []f32, hidden: []f32) -> (logits: []f32, ok: bool) {
+	if g.pos < 0 || g.pos >= lfm3a_gen_max_seq(g) {
+		return nil, false
+	}
+	switch g.backend {
+	case .Cpu:
 		spans: [1]Embedding_Span
 		embed: []Embedding_Span
 		if row != nil {
 			spans[0] = {start = 0, count = 1, rows = row}
 			embed = spans[:]
 		}
-		return lfm3_forward_token(g.w, g.state, g.scratch, g.pool, token, g.state.pos, true, embed, hidden), true
+		logits = lfm3_forward_token(g.w, g.state, g.scratch, g.pool, token, g.pos, true, embed, hidden)
+		g.pos += 1
+		return logits, true
+	case .Vk:
+		ids := [1]u32{row != nil ? 0 : u32(token)}
+		input := Multimodal_Input{tokens = ids[:]}
+		spans: [1]Embedding_Span
+		if row != nil {
+			spans[0] = {start = 0, count = 1, rows = row}
+			input.embed_spans = spans[:]
+		}
+		step_logits, err := lfm3_vk_forward_multimodal(g.vk, input, g.pos, true, hidden)
+		if err != .None {
+			return nil, false
+		}
+		g.pos += 1
+		return step_logits, true
+	}
+	return nil, false
+}
+
+// lfm3a_gen_io binds `g` to the machine's IO.
+lfm3a_gen_io :: proc(g: ^LFM3A_Gen) -> LFM3A_Gen_IO {
+	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
+		return lfm3a_gen_forward((^LFM3A_Gen)(user), token, row, hidden)
 	}
 	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
-		g := (^LFM3A_Cpu_Gen)(user)
+		g := (^LFM3A_Gen)(user)
 		is_eos, err := mmproj.lfm3a_depth_sample_frame(g.depth, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing)
 		return is_eos, err == .None
 	}
 	sample_text :: proc(user: rawptr, logits: []f32) -> i32 {
-		g := (^LFM3A_Cpu_Gen)(user)
+		g := (^LFM3A_Gen)(user)
 		token: i32
 		if g.text_sampler == nil {
 			token = argmax(logits)
@@ -295,18 +365,18 @@ lfm3a_cpu_gen_io :: proc(g: ^LFM3A_Cpu_Gen) -> LFM3A_Gen_IO {
 		return token
 	}
 	codes :: proc(user: rawptr, codes: []i32, flush: bool) -> bool {
-		g := (^LFM3A_Cpu_Gen)(user)
+		g := (^LFM3A_Gen)(user)
 		return g.sink == nil || g.sink(g.sink_user, codes, flush)
 	}
 	return {user = g, forward = forward, frame = frame_impl, sample_text = sample_text, codes = codes}
 }
 
-// lfm3a_cpu_generate prefills `prompt` from position 0 and generates. When
+// lfm3a_generate_prompt prefills `prompt` from position 0 and generates. When
 // `continuing` is true, `lfm3a_gen_mode_token` appends the switching token for
 // `out_mode` to the prompt as llama.cpp does. `seed` seeds the depthformer
 // stream as llama.cpp's `std::mt19937`. The result's buffers use `allocator`.
-lfm3a_cpu_generate :: proc(
-	g: ^LFM3A_Cpu_Gen,
+lfm3a_generate_prompt :: proc(
+	g: ^LFM3A_Gen,
 	tokens: LFM3A_Gen_Tokens,
 	prompt: []i32,
 	seed: u32,
@@ -315,7 +385,12 @@ lfm3a_cpu_generate :: proc(
 	out_mode := LFM3A_Gen_Out_Mode.Auto,
 	allocator := context.allocator,
 ) -> (result: LFM3A_Gen_Result, ok: bool) {
-	if g == nil || g.depth == nil || len(prompt) == 0 || len(prompt) > g.state.max_seq {
+	if g == nil {
+		return {}, false
+	}
+	max_seq := lfm3a_gen_max_seq(g)
+	valid_backend := g.w != nil && g.depth != nil && (g.backend == .Cpu ? g.state != nil && g.scratch != nil : g.vk != nil)
+	if !valid_backend || max_seq <= 0 || len(prompt) == 0 || len(prompt) > max_seq {
 		return {}, false
 	}
 	effective := prompt
@@ -323,7 +398,7 @@ lfm3a_cpu_generate :: proc(
 	defer delete(appended, context.temp_allocator)
 	if continuing {
 		if token, has_token := lfm3a_gen_mode_token(tokens, out_mode); has_token {
-			if len(prompt) >= g.state.max_seq {
+			if len(prompt) >= max_seq {
 				return {}, false
 			}
 			appended = make([]i32, len(prompt) + 1, context.temp_allocator)
@@ -336,17 +411,36 @@ lfm3a_cpu_generate :: proc(
 	mmproj.mt19937_seed(&g.rng, seed)
 	hidden := make([]f32, g.w.cfg.embedding_length, allocator)
 	defer delete(hidden, allocator)
-	logits := lfm3_forward_batch(g.w, g.state, g.scratch, g.pool, effective, 0, true, nil, hidden)
+	g.pos = 0
+	logits, prefill_ok := lfm3a_gen_prefill(g, effective, hidden)
+	if !prefill_ok {
+		return {}, false
+	}
+	g.pos = len(effective)
 	clear(&g.text_recent)
 	g.text_recent = make([dynamic]i32, context.temp_allocator)
 	defer delete(g.text_recent)
 	result.codes = make([dynamic]i32, allocator)
 	result.text = make([dynamic]i32, allocator)
-	if !lfm3a_generate(&m, lfm3a_cpu_gen_io(g), hidden, logits, g.depth.n_cb, max_slots, &result, allocator) {
+	if !lfm3a_generate(&m, lfm3a_gen_io(g), hidden, logits, g.depth.n_cb, max_slots, &result, allocator) {
 		lfm3a_gen_result_destroy(&result)
 		return {}, false
 	}
 	return result, true
+}
+
+// lfm3a_cpu_generate prefills `prompt` from position 0 and generates on the CPU.
+lfm3a_cpu_generate :: proc(
+	g: ^LFM3A_Cpu_Gen,
+	tokens: LFM3A_Gen_Tokens,
+	prompt: []i32,
+	seed: u32,
+	max_slots: int,
+	continuing := false,
+	out_mode := LFM3A_Gen_Out_Mode.Auto,
+	allocator := context.allocator,
+) -> (result: LFM3A_Gen_Result, ok: bool) {
+	return lfm3a_generate_prompt(g, tokens, prompt, seed, max_slots, continuing, out_mode, allocator)
 }
 
 // lfm3a_cpu_speak prefills `prompt` (a fresh TTS prompt ending in
@@ -360,7 +454,7 @@ lfm3a_cpu_speak :: proc(
 	max_slots: int,
 	allocator := context.allocator,
 ) -> (result: LFM3A_Gen_Result, ok: bool) {
-	return lfm3a_cpu_generate(g, tokens, prompt, seed, max_slots, false, .Auto, allocator)
+	return lfm3a_generate_prompt(g, tokens, prompt, seed, max_slots, false, .Auto, allocator)
 }
 
 // LFM3A_Codec_Sink is the generation sink that turns each audio segment's
