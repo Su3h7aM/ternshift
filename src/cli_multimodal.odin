@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import "core:slice"
 import "core:time"
 import chat "./chat"
@@ -151,4 +152,89 @@ expand_image_prompt :: proc(
 	}
 	input.next_rope_pos = next
 	return input, ""
+}
+
+// LFM3A_SAMPLE_RATE is the rate the LFM3-Audio mel frontend expects.
+LFM3A_SAMPLE_RATE :: 16000
+
+// encode_prompt_audio decodes a WAV file, resamples it to 16 kHz and runs the
+// projector's audio encoder. The rows come back as an `Encoded_Image` with a
+// `1 x n` grid so the prompt expansion treats a clip like an image span.
+encode_prompt_audio :: proc(
+	projector: ^mmproj.Projector, path: string,
+) -> (encoded: mmproj.Encoded_Image, decode_seconds: f64, encode_seconds: f64, failure: string) {
+	context.allocator = runtime.heap_allocator()
+	decode_started := time.tick_now()
+	data, read_err := os.read_entire_file_from_path(path, context.allocator)
+	if read_err != nil {
+		return {}, 0, 0, "cannot read the file"
+	}
+	defer delete(data)
+	pcm, wav_err := mmproj.decode_wav(data)
+	if wav_err != .None {
+		return {}, seconds_since(decode_started), 0, fmt.tprintf("cannot decode the WAV: %v", wav_err)
+	}
+	defer mmproj.pcm_destroy(&pcm)
+	samples := pcm.samples
+	resampled: []f32
+	defer delete(resampled)
+	if pcm.sample_rate != LFM3A_SAMPLE_RATE {
+		out, rs_err := mmproj.resample_sinc(pcm.samples, pcm.sample_rate, LFM3A_SAMPLE_RATE)
+		if rs_err != .None {
+			return {}, seconds_since(decode_started), 0, fmt.tprintf("cannot resample the audio: %v", rs_err)
+		}
+		resampled = out
+		samples = out
+	}
+	decode_seconds = seconds_since(decode_started)
+	encode_started := time.tick_now()
+	audio, err := mmproj.encode_audio(projector, samples)
+	encode_seconds = seconds_since(encode_started)
+	if err != .None {
+		return {}, decode_seconds, encode_seconds, fmt.tprintf("cannot encode the audio: %v", err)
+	}
+	return mmproj.Encoded_Image{
+		embeddings = audio.embeddings,
+		n_tokens = audio.n_tokens,
+		n_embd = audio.n_embd,
+		grid_h = 1,
+		grid_w = audio.n_tokens,
+		n_pos = audio.n_tokens,
+		allocator = audio.allocator,
+	}, decode_seconds, encode_seconds, ""
+}
+
+// prepare_audio_prompt replaces each `<|audio|>` token with the encoder rows
+// of the matching clip. LFM3-Audio uses a bare span: no start or end markers,
+// and the rows take ordinary consecutive positions.
+prepare_audio_prompt :: proc(prompt: ^Image_Prompt, session: ^Session, tokens: []i32, paths: []string) -> string {
+	if session.arch != .Lfm3 || !session.has_projector || session.projector.lfm3a.blocks == nil {
+		return "--audio needs an LFM3 model with an lfm3a --mmproj"
+	}
+	pad, found := session.tokenizer.special_ids[chat.LFM3_AUDIO_MARKER]
+	if !found {
+		return "LFM3 audio requires the " + chat.LFM3_AUDIO_MARKER + " special token"
+	}
+	if slice.count(tokens, pad) != len(paths) {
+		return "the number of audio placeholders must match the number of --audio clips"
+	}
+	prompt.encoded = make([]mmproj.Encoded_Image, len(paths))
+	total := len(tokens)
+	for path, index in paths {
+		clip, dec_s, enc_s, failure := encode_prompt_audio(&session.projector, path)
+		prompt.decode_seconds += dec_s
+		prompt.encode_seconds += enc_s
+		if failure != "" {
+			return fmt.tprintf("audio %d (%s): %s", index+1, path, failure)
+		}
+		prompt.encoded[index] = clip
+		prompt.image_tokens += clip.n_tokens
+		total += clip.n_tokens - 1
+		if total > session.ctx {
+			return fmt.tprintf("the audio prompt needs at least %d positions but the context holds %d", total, session.ctx)
+		}
+	}
+	input, failure := expand_image_prompt(tokens, pad, prompt.encoded, 0, .Lfm3)
+	prompt.input = input
+	return failure
 }

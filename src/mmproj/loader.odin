@@ -39,6 +39,11 @@ open_file :: proc(file: ^gguf.File, allocator := context.allocator) -> (p: Proje
 	if .Vision in p.modalities && p.vision.projector_type == .LFM3VL {
 		load_lfm3vl(&p) or_return
 	}
+	// `lfm2a` (LFM2-Audio, a conformer) shares the type but not the encoder;
+	// it opens for inspection only.
+	if .Audio in p.modalities && p.audio.projector_name == "lfm3a" {
+		load_lfm3a(&p) or_return
+	}
 	return p, .None
 }
 
@@ -51,6 +56,7 @@ close :: proc(p: ^Projector) {
 	qwen3vl_weights_destroy(&p.qwen3vl, p.allocator)
 	inkling2v_weights_destroy(&p.inkling2v, p.allocator)
 	lfm3vl_weights_destroy(&p.lfm3vl, p.allocator)
+	lfm3a_weights_destroy(&p.lfm3a, p.allocator)
 	if p.file != nil {
 		gguf.close(p.file)
 	}
@@ -214,7 +220,11 @@ parse_metadata :: proc(p: ^Projector) -> Error {
 		a.projection_dim = meta_int(file, "clip.audio.projection_dim", 0) or_return
 		a.n_layer = meta_int(file, "clip.audio.block_count", 0) or_return
 		a.n_head = meta_int(file, "clip.audio.attention.head_count", 0) or_return
+		a.n_head_kv = meta_int(file, "clip.audio.attention.head_count_kv", a.n_head) or_return
+		a.window_size = meta_int(file, "clip.audio.window_size", 0) or_return
 		a.stack_factor = meta_int(file, "clip.audio.projector.stack_factor", 0) or_return
+		// llama.cpp writes `layer_norm_epsilon` for audio and `layernorm_epsilon`
+		// for vision; accept either.
 		a.eps = meta_f32(file, "clip.audio.attention.layernorm_epsilon", DEFAULT_LAYER_NORM_EPS) or_return
 		a.eps = meta_f32(file, "clip.audio.attention.layer_norm_epsilon", a.eps) or_return
 	}

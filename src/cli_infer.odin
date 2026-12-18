@@ -243,7 +243,7 @@ run_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			NGRAM_OPTION,
-			"image", "mmproj",
+			"image", "audio", "mmproj",
 			"cache-type-k", "cache-type-v",
 			"prompt",
 			"max-tokens",
@@ -356,6 +356,14 @@ command_run :: proc(args: []string) {
 			markers := strings.repeat(marker, len(options.images), context.temp_allocator)
 			prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
 		}
+	} else if len(options.audios) > 0 {
+		if session.arch != .Lfm3 {
+			fail("--audio requires an LFM3-Audio model")
+		}
+		if !strings.contains(prompt, templates.LFM3_AUDIO_MARKER) {
+			markers := strings.repeat(templates.LFM3_AUDIO_MARKER, len(options.audios), context.temp_allocator)
+			prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
+		}
 	} else if len(options.images) > 0 && !strings.contains(prompt, "<|image_pad|>") {
 		markers := strings.repeat("<|vision_start|><|image_pad|><|vision_end|>", len(options.images), context.temp_allocator)
 		prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
@@ -388,6 +396,12 @@ command_run :: proc(args: []string) {
 	defer image_prompt_destroy(&vision)
 	if len(options.images) > 0 {
 		if failure := prepare_image_prompt(&vision, session, raw_ids, options.images[:], .File); failure != "" {
+			fail(failure)
+		}
+		prompt_ids = slice.reinterpret([]i32, vision.input.tokens)
+	}
+	if len(options.audios) > 0 {
+		if failure := prepare_audio_prompt(&vision, session, raw_ids, options.audios[:]); failure != "" {
 			fail(failure)
 		}
 		prompt_ids = slice.reinterpret([]i32, vision.input.tokens)
@@ -463,11 +477,14 @@ command_run :: proc(args: []string) {
 	}
 	started := time.tick_now()
 	logits: []f32
-	if len(options.images) > 0 {
+	if len(options.images) > 0 || len(options.audios) > 0 {
 		step := metrics_step_begin(session, .Prefill)
 		prefilled: bool
 		logits, prefilled = session_forward_multimodal(session, vision.input)
 		if !prefilled {
+			if len(options.audios) > 0 {
+				fail("cannot prefill the audio prompt (LFM3 audio runs on --device cpu)")
+			}
 			fail("cannot prefill the image prompt")
 		}
 		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
@@ -628,9 +645,13 @@ command_run :: proc(args: []string) {
 		fmt.eprintfln("load: %.1f ms", session.load_seconds * 1000.0)
 	}
 	if len(vision.encoded) > 0 {
-		noun := len(vision.encoded) == 1 ? "image" : "images"
+		label, noun := "vision", len(vision.encoded) == 1 ? "image" : "images"
+		if len(options.audios) > 0 {
+			label, noun = "audio", len(vision.encoded) == 1 ? "clip" : "clips"
+		}
 		fmt.eprintfln(
-			"vision: %d %s (%d tok) | decode %.1f ms | encode %.1f ms | total %.1f ms",
+			"%s: %d %s (%d tok) | decode %.1f ms | encode %.1f ms | total %.1f ms",
+			label,
 			len(vision.encoded),
 			noun,
 			vision.image_tokens,

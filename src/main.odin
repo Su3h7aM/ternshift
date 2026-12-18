@@ -92,6 +92,8 @@ usage:
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
       Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.
+      [--audio <file.wav>]...  LFM3-Audio clips (needs --mmproj and --device cpu);
+      each <|audio|> in the prompt takes one clip, else they go in front.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]] [--chat [--system <text>]]
@@ -302,6 +304,7 @@ accuracy_argument_given :: proc(args: []string) -> bool {
 Options :: struct {
 	positional: [dynamic]string,
 	images:     [dynamic]string,
+	audios:     [dynamic]string,
 	named:      map[string]string,
 	allocator:  mem.Allocator,
 }
@@ -342,7 +345,7 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 				value = option_bool_value(name, value)
 			}
 		} else if !has_value {
-			path_option := name == NGRAM_OPTION || name == "mmproj" || name == "image"
+			path_option := name == NGRAM_OPTION || name == "mmproj" || name == "image" || name == "audio"
 			if index >= len(args) || (path_option && strings.has_prefix(args[index], "--")) {
 				fail(fmt.tprintf("option --%s needs a value", name))
 			}
@@ -354,6 +357,13 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 				fail("option --image needs a path")
 			}
 			append(&options.images, value)
+			continue
+		}
+		if name == "audio" {
+			if value == "" {
+				fail("option --audio needs a path")
+			}
+			append(&options.audios, value)
 			continue
 		}
 		if name == NGRAM_OPTION || name == "mmproj" {
@@ -368,6 +378,12 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 	}
 	if len(options.images) > 0 && "mmproj" not_in options.named {
 		fail("--image requires --mmproj <path>")
+	}
+	if len(options.audios) > 0 && "mmproj" not_in options.named {
+		fail("--audio requires --mmproj <path>")
+	}
+	if len(options.audios) > 0 && len(options.images) > 0 {
+		fail("--audio and --image cannot be combined")
 	}
 	// The CLI runs one command per process, so the accuracy selection is applied
 	// here once instead of being threaded through every subcommand and session
@@ -389,6 +405,7 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 options_destroy :: proc(options: ^Options) {
 	delete(options.positional)
 	delete(options.images)
+	delete(options.audios)
 	delete(options.named)
 	options^ = {}
 }

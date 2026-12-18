@@ -21,6 +21,7 @@ Error :: enum {
 	Read_Failed,
 	Bad_Data_URI,
 	Image_Too_Large,
+	Bad_Audio,
 	Image_Decode_Failed,
 	Bad_Image,
 	Out_Of_Memory,
@@ -106,6 +107,10 @@ Audio_Config :: struct {
 	projection_dim: int,
 	n_layer:        int,
 	n_head:         int,
+	n_head_kv:      int,
+	// Sliding attention window of the encoder (`clip.audio.window_size`),
+	// counting the current position; 0 when absent.
+	window_size:    int,
 	stack_factor:   int,
 	eps:            f32,
 }
@@ -250,6 +255,56 @@ LFM3VL_Weights :: struct {
 	mm2_b:        []f32,
 }
 
+// LFM3A_Block is one pre-norm encoder block of `lfm3a`: a ShortConv or a
+// sliding-window GQA mixer, then a SwiGLU FFN. Matrices borrow the GGUF
+// mapping; norms and the transposed ShortConv kernel are owned f32 copies.
+LFM3A_Block :: struct {
+	ln1, ln2:         []f32,
+	is_conv:          bool,
+	conv_pw1:         cpu.Mat_Weight,
+	// conv_dw is tap-major `[l_cache][n_embd]` (see `cpu.shortconv_step`).
+	conv_dw:          []f32,
+	conv_pw2:         cpu.Mat_Weight,
+	attn_q:           cpu.Mat_Weight,
+	attn_k:           cpu.Mat_Weight,
+	attn_v:           cpu.Mat_Weight,
+	attn_out:         cpu.Mat_Weight,
+	q_norm, k_norm:   []f32,
+	ffn_gate:         cpu.Mat_Weight,
+	ffn_up:           cpu.Mat_Weight,
+	ffn_down:         cpu.Mat_Weight,
+}
+
+// LFM3A_Weights are the `lfm3a` audio encoder weights: an 8x conv
+// downsampler (`a.conv1d.{0,2,3,5,6}`, all F32, kept in GGML layout), the
+// causal LFM block stack and the LayerNorm/GELU projector.
+LFM3A_Weights :: struct {
+	conv_w:    [7][]f32,
+	conv_b:    [7][]f32,
+	n_ch:      int,
+	l_cache:   int,
+	pre_out:   cpu.Mat_Weight,
+	pre_out_b: []f32,
+	blocks:    []LFM3A_Block,
+	post_ln:   []f32,
+	mm0_w:     []f32,
+	mm0_b:     []f32,
+	mm1:       cpu.Mat_Weight,
+	mm1_b:     []f32,
+	mm3:       cpu.Mat_Weight,
+	mm3_b:     []f32,
+}
+
+// Encoded_Audio is the projected embedding sequence of one clip: `n_tokens`
+// rows of `n_embd` floats, one per 80 ms. It owns `embeddings`; release it
+// with `encoded_audio_destroy`.
+Encoded_Audio :: struct {
+	embeddings: []f32,
+	n_tokens:   int,
+	n_embd:     int,
+	allocator:  mem.Allocator,
+}
+
 // Projector is an opened `mmproj` file: its parsed configs and the encoder
 // weights for the projector family it carries.
 //
@@ -263,6 +318,7 @@ Projector :: struct {
 	qwen3vl:    Qwen3VL_Weights,
 	inkling2v:  Inkling2V_Weights,
 	lfm3vl:     LFM3VL_Weights,
+	lfm3a:      LFM3A_Weights,
 	pool:       ^tensor.Thread_Pool,
 	allocator:  mem.Allocator,
 }
