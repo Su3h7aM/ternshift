@@ -134,18 +134,34 @@ EOF
 	ab_read_clocks "$(ab_find_edge_temp "$tmpdir")"
 	expect "maximum clocks in GHz" "0.9/2" "$AB_SET_SCLK/$AB_SET_MCLK"
 	local topline='1700000000.5: bus 05, gpu 93.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 100.00% 2.000ghz, sclk 100.00% 0.900ghz'
-	clock_summary() { ab_parse_radeontop "$errfile" "$AB_SET_SCLK" "$AB_SET_MCLK"; }
+	local lowline='1700000000.5: bus 05, gpu 10.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 100.00% 2.000ghz, sclk 100.00% 0.300ghz'
+	local dropline='1700000000.5: bus 05, gpu 95.00%, ee 0.00%, vram 90.00% 7200.00mb, gtt 1.00% 10.00mb, mclk 100.00% 2.000ghz, sclk 100.00% 0.800ghz'
+	local max_temp=46 cool_target=60
+	clock_summary() { ab_parse_radeontop "$errfile" "$AB_SET_SCLK" "$AB_SET_MCLK" "$max_temp" "$cool_target"; }
 	echo "$topline" >"$errfile"
 	expect "clocks at target" false "$(clock_summary | jq .throttled)"
 	expect "radeontop peak vram" 7200.00 "$(clock_summary | jq .peak_vram_mib)"
 	echo "${topline/0.900/0.899}" >>"$errfile"
 	echo "$topline" >>"$errfile"
-	expect "single 1 MHz shader drop" true "$(clock_summary | jq .throttled)"
+	expect "single 1 MHz shader dip is not throttling" false "$(clock_summary | jq .throttled)"
+	echo "$lowline" >"$errfile"
+	expect "low-load DPM dip is not throttling" false "$(clock_summary | jq .throttled)"
+	expect "low-load dip is recorded" true "$(clock_summary | jq '.dip_reason != null')"
+	printf '%s\n' "$dropline" "$dropline" "$dropline" "$dropline" "$dropline" >"$errfile"
+	expect "sustained drop under high busy throttles" true "$(clock_summary | jq .throttled)"
+	printf '%s\n' "$dropline" "$topline" "$topline" "$topline" "$topline" >"$errfile"
+	expect "minority drop under high busy is not throttling" false "$(clock_summary | jq .throttled)"
+	printf '%s\n' "$lowline" >"$errfile"
+	max_temp=80
+	expect "drop at hot edge temperature throttles" true "$(clock_summary | jq .throttled)"
+	max_temp=46
 	rm "$device/pp_dpm_sclk"
 	ab_read_clocks "$hwmon/temp1_input"
 	expect "missing shader levels" null "$(clock_summary | jq .throttled)"
 	echo "${topline/2.000/1.999}" >"$errfile"
-	expect "1 MHz memory drop without shader levels" true "$(clock_summary | jq .throttled)"
+	expect "1 MHz memory dip without shader levels is unverified" null "$(clock_summary | jq .throttled)"
+	printf '%s\n' "${dropline/2.000/1.900}" "${dropline/2.000/1.900}" "${dropline/2.000/1.900}" >"$errfile"
+	expect "sustained memory drop without shader levels throttles" true "$(clock_summary | jq .throttled)"
 	expect "radeontop empty" null "$(ab_parse_radeontop /dev/null)"
 	local AB_OUT=$tmpdir ARM_NAMES=(reference candidate) AB_FAULT=
 	local AB_CACHE_ROOT

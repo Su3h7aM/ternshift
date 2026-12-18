@@ -54,17 +54,36 @@ def ab_acceptance($records; $case; $arm):
      accepted_per_round: ([$vals[].accepted_per_round | select(. != null)] | ab_median),
      accepted: ($vals[0].accepted // null), drafted: ($vals[0].drafted // null)};
 
-# radeontop summary over parsed samples [{gpu_busy_pct, vram_mb, mclk_ghz, sclk_ghz}]:
+# radeontop summary over parsed samples [{gpu_busy_pct, vram_mb, mclk_ghz, sclk_ghz}].
+# A clock more than 2% below the set maximum is a dip. A dip alone is not
+# throttling: radeontop also logs startup and idle gaps, where DPM drops the
+# clock at low load even in a fixed inference power mode. A dip counts as
+# throttling only when the edge temperature is hot (above the cool target
+# by more than 15 C) or the drop persists under sustained high busy (at
+# least 3 samples at >=80% busy, a majority of the loaded samples).
 def ab_clock_low($target):
-  $target != null and ((. * 1000 | round) < ($target * 1000 | round));
+  $target != null and ((. * 1000 | round) < (($target * 0.98) * 1000 | round));
 
-def ab_radeontop_summary($set_sclk; $set_mclk):
+def ab_sustained_low($clock; $target; $loaded_n):
+  (map(select(.gpu_busy_pct >= 80 and ($target != null)
+               and (.[$clock] | ab_clock_low($target)))) | length) as $low
+  | $loaded_n >= 3 and $low >= 3 and $low * 2 >= $loaded_n;
+
+def ab_radeontop_summary($set_sclk; $set_mclk; $max_temp_c; $cool_target_c):
   if length == 0 then null
   else
     (map(.sclk_ghz) | min) as $sclk
     | (map(.mclk_ghz) | min) as $mclk
+    | ($max_temp_c != null and $cool_target_c != null and $max_temp_c > $cool_target_c + 15) as $hot
+    | (map(select(.gpu_busy_pct >= 80)) | length) as $loaded_n
+    | (ab_sustained_low("sclk_ghz"; $set_sclk; $loaded_n)) as $sustained_sclk
+    | (ab_sustained_low("mclk_ghz"; $set_mclk; $loaded_n)) as $sustained_mclk
     | [if ($sclk | ab_clock_low($set_sclk)) then "sclk \($sclk) below \($set_sclk) GHz" else empty end,
-       if ($mclk | ab_clock_low($set_mclk)) then "mclk \($mclk) below \($set_mclk) GHz" else empty end] as $drops
+       if ($mclk | ab_clock_low($set_mclk)) then "mclk \($mclk) below \($set_mclk) GHz" else empty end] as $dips
+    | [if ($sclk | ab_clock_low($set_sclk)) and ($hot or $sustained_sclk)
+       then "sclk \($sclk) below \($set_sclk) GHz" else empty end,
+       if ($mclk | ab_clock_low($set_mclk)) and ($hot or $sustained_mclk)
+       then "mclk \($mclk) below \($set_mclk) GHz" else empty end] as $drops
     | {samples: length,
        mean_busy_pct: (map(.gpu_busy_pct) | add / length),
        peak_vram_mib: (map(.vram_mb) | max),
@@ -73,7 +92,8 @@ def ab_radeontop_summary($set_sclk; $set_mclk):
        mclk_mean_ghz: (map(.mclk_ghz) | add / length),
        mclk_min_ghz: $mclk,
        throttled: (if $drops != [] then true elif $set_sclk and $set_mclk then false else null end),
-       throttle_reason: (if $drops != [] then $drops | join("; ") else null end)}
+       throttle_reason: (if $drops != [] then $drops | join("; ") else null end),
+       dip_reason: (if $dips != [] then $dips | join("; ") else null end)}
   end;
 
 # kernel maps {name: ms_per_token} -> diff rows sorted by |delta| descending.

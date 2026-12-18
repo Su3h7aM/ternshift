@@ -232,15 +232,16 @@ ab_parse_residency() { # TEXTFILE -> {slabs,map} or null
 		| if . == null then null else {slabs: (.s | tonumber), map: .m} end' 2>/dev/null || echo null
 }
 
-ab_parse_radeontop() { # LOGFILE SET_SCLK SET_MCLK -> summary json or null
+ab_parse_radeontop() { # LOGFILE SET_SCLK SET_MCLK [MAX_TEMP_C COOL_TARGET_C] -> summary json or null
 	local f=$1
 	[ -s "$f" ] || { echo null; return 0; }
 	local samples
 	samples=$(sed -nE 's/.*gpu ([0-9.]+)%.*vram [0-9.]+% ([0-9.]+)mb.*mclk [0-9.]+% ([0-9.]+)ghz, sclk [0-9.]+% ([0-9.]+)ghz.*/\1 \2 \3 \4/p' "$f" |
 		jq -Rn '[inputs | select(length > 0) | split(" ") | {gpu_busy_pct: (.[0] | tonumber), vram_mb: (.[1] | tonumber), mclk_ghz: (.[2] | tonumber), sclk_ghz: (.[3] | tonumber)}]')
-	jq -cn -L "$AB_LIB" --argjson samples "$samples" --argjson sclk "${2:-null}" --argjson mclk "${3:-null}" '
+	jq -cn -L "$AB_LIB" --argjson samples "$samples" --argjson sclk "${2:-null}" --argjson mclk "${3:-null}" \
+		--argjson max_temp "${4:-null}" --argjson cool_target "${5:-null}" '
 		include "ab";
-		$samples | ab_radeontop_summary($sclk; $mclk)' 2>/dev/null || echo null
+		$samples | ab_radeontop_summary($sclk; $mclk; $max_temp; $cool_target)' 2>/dev/null || echo null
 }
 
 # ---- watchdog ----------------------------------------------------------------
@@ -419,10 +420,14 @@ ab_run_once() {
 	wait "$child" 2>/dev/null; rc=$?
 	[ -n "$top_pid" ] && { kill "$top_pid" 2>/dev/null; wait "$top_pid" 2>/dev/null; }
 	local temp_end; temp_end=$(ab_temp_c "$AB_TEMP_PATH")
+	local max_temp=$temp_start
+	if [ -n "$temp_end" ]; then
+		if [ -z "$max_temp" ] || [ "$temp_end" -gt "$max_temp" ]; then max_temp=$temp_end; fi
+	fi
 	local accepted=true throttled=false
 	local gpu_json=null
 	if [ -s "$radeontop_log" ]; then
-		gpu_json=$(ab_parse_radeontop "$radeontop_log" "$AB_SET_SCLK" "$AB_SET_MCLK")
+		gpu_json=$(ab_parse_radeontop "$radeontop_log" "$AB_SET_SCLK" "$AB_SET_MCLK" "$max_temp" "$AB_COOL_TARGET_C")
 		throttled=$(jq -r '.throttled // false' <<<"$gpu_json")
 	fi
 	local kernels_json=null
