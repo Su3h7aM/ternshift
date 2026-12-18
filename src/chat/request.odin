@@ -14,12 +14,18 @@ Content_Kind :: enum u8 {
 Content_Part_Kind :: enum u8 {
 	Text,
 	Image_Data_URI,
+	// Audio_Data is an `input_audio` part: base64 bytes and their format.
+	Audio_Data,
 }
 
 Content_Part :: struct {
-	kind:      Content_Part_Kind,
-	text:      string,
-	image_url: string,
+	kind:         Content_Part_Kind,
+	text:         string,
+	image_url:    string,
+	// audio_data is the base64 payload of an Audio_Data part, audio_format its
+	// lower-case container name. Only "wav" is accepted today.
+	audio_data:   string,
+	audio_format: string,
 }
 
 // Message preserves ordered parts and joins just the text for text-only callers.
@@ -383,6 +389,14 @@ message_parse :: proc(item: Value, index: int) -> (message: Message, failure: st
 				parts[part_index] = {kind = .Image_Data_URI, image_url = url}
 				continue
 			}
+			if kind, _ := json_get_string(part, "type"); kind == "input_audio" {
+				audio, audio_failure := audio_part_parse(part, index, part_index)
+				if audio_failure != "" {
+					return {}, audio_failure
+				}
+				parts[part_index] = audio
+				continue
+			}
 			text, part_failure := content_part_text(part, index, part_index)
 			if part_failure != "" {
 				return {}, part_failure
@@ -491,4 +505,63 @@ content_part_text :: proc(part: Value, index, part_index: int) -> (text: string,
 		return "", fmt.aprintf("messages[%d].content[%d] has unsupported type %q", index, part_index, kind)
 	}
 	return "", fmt.aprintf("messages[%d].content[%d] must be a text part", index, part_index)
+}
+
+// MAX_AUDIO_BASE64 bounds one `input_audio` payload (about 48 MB of audio).
+MAX_AUDIO_BASE64 :: 64 << 20
+
+// audio_part_parse reads `{"type":"input_audio","input_audio":{"data","format"}}`.
+// The payload must be plain base64; the format must be "wav" (case-insensitive),
+// because no other decoder exists yet.
+@(private)
+audio_part_parse :: proc(part: Value, index, part_index: int) -> (result: Content_Part, failure: string) {
+	audio, present := json_get(part, "input_audio")
+	if _, is_object := audio.(Object); !present || !is_object {
+		return {}, fmt.aprintf("messages[%d].content[%d].input_audio must be an object with `data` and `format`", index, part_index)
+	}
+	data, has_data := json_get_string(audio, "data")
+	if !has_data || data == "" {
+		return {}, fmt.aprintf("messages[%d].content[%d].input_audio.data must be a non-empty base64 string", index, part_index)
+	}
+	if len(data) > MAX_AUDIO_BASE64 {
+		return {}, fmt.aprintf("messages[%d].content[%d].input_audio.data is larger than %d bytes", index, part_index, MAX_AUDIO_BASE64)
+	}
+	if !is_base64(data) {
+		return {}, fmt.aprintf("messages[%d].content[%d].input_audio.data is not valid base64", index, part_index)
+	}
+	format, has_format := json_get_string(audio, "format")
+	if !has_format {
+		return {}, fmt.aprintf("messages[%d].content[%d].input_audio.format is required", index, part_index)
+	}
+	format = strings.to_lower(format)
+	if format != "wav" {
+		return {}, fmt.aprintf("messages[%d].content[%d].input_audio.format %q is not supported; only \"wav\" is", index, part_index, format)
+	}
+	return {kind = .Audio_Data, audio_data = data, audio_format = format}, ""
+}
+
+// is_base64 checks the standard alphabet with at most two trailing `=`, and a
+// length that padding makes a multiple of four. It does not decode.
+@(private)
+is_base64 :: proc(text: string) -> bool {
+	if len(text) % 4 != 0 {
+		return false
+	}
+	pad := 0
+	for char, index in text {
+		switch {
+		case char >= 'A' && char <= 'Z', char >= 'a' && char <= 'z', char >= '0' && char <= '9', char == '+', char == '/':
+			if pad > 0 {
+				return false
+			}
+		case char == '=':
+			if index < len(text) - 2 {
+				return false
+			}
+			pad += 1
+		case:
+			return false
+		}
+	}
+	return true
 }

@@ -191,6 +191,8 @@ render_inkling2 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value
 					data(renderer, name)
 					literal(renderer, INKLING2_CONTENT_IMAGE + INKLING2_IMAGE_PAD + INKLING2_END_MESSAGE)
 					append(&renderer.images, part.image_url)
+				case .Audio_Data:
+					return false, "input_audio requires the LFM3 template"
 				}
 			}
 		case .None:

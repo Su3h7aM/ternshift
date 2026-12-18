@@ -28,6 +28,8 @@ Prompt :: struct {
 	text:      string,
 	data:      []Span,
 	images:    []string,
+	// audios borrows the base64 payload of each `<|audio|>` marker, in order.
+	audios:    []string,
 	// thinking reports that the prompt ends inside an open `<think>` block,
 	// so the model's output starts with reasoning.
 	thinking:  bool,
@@ -47,6 +49,7 @@ Renderer :: struct {
 	builder: strings.Builder,
 	data:    [dynamic]Span,
 	images:  [dynamic]string,
+	audios:  [dynamic]string,
 }
 
 @(private)
@@ -83,6 +86,15 @@ render :: proc(
 	failure: string,
 ) {
 	context.allocator = allocator
+	if template != .Lfm3 {
+		for message in messages {
+			for part in message.parts {
+				if part.kind == .Audio_Data {
+					return {}, "input_audio requires the LFM3 template"
+				}
+			}
+		}
+	}
 	renderer := Renderer {
 		builder = strings.builder_make(),
 		data    = make([dynamic]Span),
@@ -108,6 +120,7 @@ render :: proc(
 	prompt.text = strings.to_string(renderer.builder)
 	prompt.data = renderer.data[:]
 	prompt.images = renderer.images[:]
+	prompt.audios = renderer.audios[:]
 	return prompt, ""
 }
 
@@ -148,6 +161,7 @@ qwen4_content :: proc(renderer: ^Renderer, message: Message) {
 		case .Image_Data_URI:
 			literal(renderer, "<|vision_start|><|image_pad|><|vision_end|>")
 			append(&renderer.images, part.image_url)
+		case .Audio_Data:
 		}
 	}
 }
@@ -357,7 +371,7 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 	if has_system_text || tool_lines > 0 {
 		literal(renderer, "<|im_start|>system\n")
 		if has_system_text {
-			data(renderer, system_message.text)
+			lfm3_content(renderer, system_message^)
 		}
 		if tool_lines > 0 {
 			literal(renderer, has_system_text ? "\n\n<tools>\n" : "<tools>\n")
@@ -422,7 +436,7 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 		literal(renderer, message.role)
 		literal(renderer, "\n")
 		if message.role != "assistant" {
-			data(renderer, message.text)
+			lfm3_content(renderer, message)
 			literal(renderer, "<|im_end|>\n")
 			continue
 		}
@@ -484,6 +498,34 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 	}
 	literal(renderer, "<think></think>")
 	return false, ""
+}
+
+// lfm3_content prints a message's content. Text-only content is one data
+// range, as before. With audio parts, each prints the template's literal
+// `<|audio|>` and records its payload; text parts stay data.
+@(private)
+lfm3_content :: proc(renderer: ^Renderer, message: Message) {
+	has_audio := false
+	for part in message.parts {
+		if part.kind == .Audio_Data {
+			has_audio = true
+			break
+		}
+	}
+	if !has_audio {
+		data(renderer, message.text)
+		return
+	}
+	for part in message.parts {
+		switch part.kind {
+		case .Text:
+			data(renderer, part.text)
+		case .Audio_Data:
+			literal(renderer, LFM3_AUDIO_MARKER)
+			append(&renderer.audios, part.audio_data)
+		case .Image_Data_URI:
+		}
+	}
 }
 
 @(private)
@@ -559,4 +601,90 @@ lfm3_render_value :: proc(renderer: ^Renderer, value: Value) {
 	case Array, Object:
 		data_json(renderer, value)
 	}
+}
+
+// LFM3_AUDIO_MARKER is the placeholder token the multimodal layer expands into
+// the encoder's rows.
+LFM3_AUDIO_MARKER :: "<|audio|>"
+
+// Asr_Style picks which ASR prompt render_lfm3_asr builds.
+Asr_Style :: enum u8 {
+	// Transcription is what llama.cpp's `/v1/audio/transcriptions` sends: the
+	// regular chat template with system "Perform ASR[ in <Language>]." and a
+	// user turn holding the optional prompt text and then `<|audio|>`.
+	Transcription,
+	// Live is the GGUF's `chat_template.asr`: BOS, system "Perform live ASR.",
+	// and the assistant header. It carries no audio marker; the streaming
+	// caller appends the audio rows after the header.
+	Live,
+}
+
+// render_lfm3_asr renders an ASR prompt for LFM3-Audio. `language` is an
+// optional code or name and `context` optional user text placed before the
+// audio; both are request data. Transcription fills Prompt.audios with
+// `audio`. The generation prompt has no `<think>` opener: the audio GGUF's
+// template has none.
+render_lfm3_asr :: proc(
+	style: Asr_Style,
+	bos: string,
+	audio: string,
+	language := "",
+	context_text := "",
+	allocator := context.allocator,
+) -> Prompt {
+	context.allocator = allocator
+	renderer := Renderer {
+		builder = strings.builder_make(),
+		data    = make([dynamic]Span),
+	}
+	literal(&renderer, bos)
+	switch style {
+	case .Live:
+		literal(&renderer, "<|im_start|>system\nPerform live ASR.<|im_end|>\n<|im_start|>assistant\n")
+	case .Transcription:
+		literal(&renderer, "<|im_start|>system\nPerform ASR")
+		if language != "" {
+			literal(&renderer, " in ")
+			name := lfm3_language_name(language)
+			if name != "" {
+				literal(&renderer, name)
+			} else {
+				data(&renderer, language)
+			}
+		}
+		literal(&renderer, ".<|im_end|>\n<|im_start|>user\n")
+		data(&renderer, context_text)
+		literal(&renderer, LFM3_AUDIO_MARKER)
+		append(&renderer.audios, audio)
+		literal(&renderer, "<|im_end|>\n<|im_start|>assistant\n")
+	}
+	return Prompt{text = strings.to_string(renderer.builder), data = renderer.data[:], audios = renderer.audios[:]}
+}
+
+// lfm3_language_name maps an ISO code to the name the LFM3-Audio prompts use,
+// or "" for an unknown code.
+@(private)
+lfm3_language_name :: proc(code: string) -> string {
+	lower := strings.to_lower(code, context.temp_allocator)
+	switch lower {
+	case "ar": return "Arabic"
+	case "da": return "Danish"
+	case "de": return "German"
+	case "el": return "Greek"
+	case "en": return "English"
+	case "es": return "Spanish"
+	case "fi": return "Finnish"
+	case "fr": return "French"
+	case "he": return "Hebrew"
+	case "it": return "Italian"
+	case "ja": return "Japanese"
+	case "ko": return "Korean"
+	case "nl": return "Dutch"
+	case "pl": return "Polish"
+	case "pt": return "Portuguese"
+	case "sv": return "Swedish"
+	case "tr": return "Turkish"
+	case "zh": return "Chinese"
+	}
+	return ""
 }
