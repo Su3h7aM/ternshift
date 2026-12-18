@@ -859,6 +859,14 @@ open_vk_engine :: proc(
 		free(engine)
 		return err
 	}
+	if session.has_projector && .Audio in session.projector.modalities &&
+	   session.projector.audio.projector_type == .LFM3A {
+		if audio_err := model.lfm3a_vk_init_audio(&engine.exec, &session.projector); audio_err != .None {
+			model.lfm3_vk_destroy(&engine.exec)
+			free(engine)
+			return audio_err
+		}
+	}
 	session.engine = engine
 	return .None
 }

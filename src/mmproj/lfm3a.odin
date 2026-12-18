@@ -2,6 +2,7 @@ package mmproj
 
 import "core:fmt"
 import "core:mem"
+import "core:simd"
 import gguf "../gguf"
 import cpu "../cpu"
 
@@ -80,6 +81,15 @@ load_lfm3a :: proc(p: ^Projector) -> Error {
 		count := index == 3 || index == 6 ? ch*ch : 9*ch
 		w.conv_w[index] = vector_f32(file, fmt.bprintf(buf[:], "a.conv1d.%d.weight", index), count, a) or_return
 		w.conv_b[index] = vector_f32(file, fmt.bprintf(buf[:], "a.conv1d.%d.bias", index), ch, a) or_return
+		if index == 0 || index == 2 || index == 5 {
+			opt := alloc_f32(count, a) or_return
+			for co in 0 ..< ch {
+				for tap in 0 ..< 9 {
+					opt[tap*ch + co] = w.conv_w[index][co*9 + tap]
+				}
+			}
+			w.conv_w_t[index] = opt
+		}
 	}
 	w.pre_out = matrix_view(file, "a.pre_encode.out.weight", n, ch*(MEL_BINS/8)) or_return
 	w.pre_out_b = vector_f32(file, "a.pre_encode.out.bias", n, a) or_return
@@ -159,6 +169,7 @@ lfm3a_weights_destroy :: proc(w: ^LFM3A_Weights, allocator: mem.Allocator) {
 	delete(w.blocks, allocator)
 	for i in 0..<len(w.conv_w) {
 		delete(w.conv_w[i], allocator)
+		delete(w.conv_w_t[i], allocator)
 		delete(w.conv_b[i], allocator)
 	}
 	delete(w.pre_out_b, allocator)
@@ -240,12 +251,73 @@ lfm3a_conv_down :: proc(
 	}
 }
 
+// lfm3a_conv_down_t is the SIMD path for the downsampler's 3x3 stages: it
+// takes the tap-major kernel `w_t[tap*ch + co]` and covers both the cin=1
+// 1->ch projection and the ch->ch depthwise stages, vectorizing over channels.
 @(private)
-silu_inplace :: proc(x: []f32) {
-	for &v in x {
-		v = cpu.silu(v)
+lfm3a_conv_down_t :: proc(
+	dst, src, left, w_t, b: []f32,
+	frames, freq, cin, ch: int,
+	depthwise: bool,
+) {
+	fo := (freq - 1)/2 + 1
+	to := (frames + 1)/2
+	col := freq*cin
+	assert(!depthwise || cin == ch)
+	assert(len(src) >= frames*col && len(left) == col && len(dst) >= to*fo*ch)
+	assert(len(w_t) >= 9*ch && len(b) >= ch)
+	SIMD :: 8
+	for t in 0..<to {
+		for f in 0..<fo {
+			out := dst[(t*fo + f)*ch:][:ch]
+			for i in 0..<ch {
+				out[i] = b[i]
+			}
+			for kt in 0..<3 {
+				j := 2*t + kt - 1
+				in_col: []f32
+				if j == -1 {
+					in_col = left
+				} else if j >= 0 && j < frames {
+					in_col = src[j*col:][:col]
+				} else {
+					continue
+				}
+				for kf in 0..<3 {
+					fi := 2*f + kf - 1
+					if fi < 0 || fi >= freq {
+						continue
+					}
+					px := in_col[fi*cin:][:ch if depthwise else 1]
+					tap := kf*3 + kt
+					wt := w_t[tap*ch:][:ch]
+					if depthwise {
+						for c := 0; c < ch; c += SIMD {
+							xv := simd.from_slice(simd.f32x8, px[c:])
+							wv := simd.from_slice(simd.f32x8, wt[c:])
+							ov := simd.from_slice(simd.f32x8, out[c:])
+							res := simd.to_array(simd.fma(xv, wv, ov))
+							for k in 0..<SIMD { out[c+k] = res[k] }
+						}
+					} else {
+						x := px[0]
+						xv := simd.f32x8(x)
+						for c := 0; c < ch; c += SIMD {
+							wv := simd.from_slice(simd.f32x8, wt[c:])
+							ov := simd.from_slice(simd.f32x8, out[c:])
+							res := simd.to_array(simd.fma(xv, wv, ov))
+							for k in 0..<SIMD { out[c+k] = res[k] }
+						}
+					}
+				}
+			}
+		}
+	}
+	if frames > 0 {
+		copy(left, src[(frames - 1)*col:][:col])
 	}
 }
+
 
 // lfm3a_encode_mel runs the encoder on a log-mel spectrogram laid out
 // `mel[band*frames + frame]` (as `lfm3_audio_mel` writes it) and returns
@@ -324,16 +396,16 @@ lfm3a_encode_mel :: proc(
 					in0[t*MEL_BINS + f] = mel[f*frames + off + t]
 				}
 			}
-			lfm3a_conv_down(s0, in0, left0, w.conv_w[0], w.conv_b[0], cur, MEL_BINS, 1, ch, false)
-			silu_inplace(s0[:c1*(MEL_BINS/2)*ch])
-			lfm3a_conv_down(d1, s0, left1, w.conv_w[2], w.conv_b[2], c1, MEL_BINS/2, ch, ch, true)
+			lfm3a_conv_down_t(s0, in0, left0, w.conv_w_t[0], w.conv_b[0], cur, MEL_BINS, 1, ch, false)
+			cpu.silu_inplace(s0[:c1*(MEL_BINS/2)*ch])
+			lfm3a_conv_down_t(d1, s0, left1, w.conv_w_t[2], w.conv_b[2], c1, MEL_BINS/2, ch, ch, true)
 			pw3 := cpu.Mat_Weight{data = mem.slice_to_bytes(w.conv_w[3]), dtype = .F32, rows = ch, cols = ch}
 			linear(&enc, s1, pw3, d1, c2*(MEL_BINS/4), w.conv_b[3]) or_return
-			silu_inplace(s1[:c2*(MEL_BINS/4)*ch])
-			lfm3a_conv_down(d2, s1, left2, w.conv_w[5], w.conv_b[5], c2, MEL_BINS/4, ch, ch, true)
+			cpu.silu_inplace(s1[:c2*(MEL_BINS/4)*ch])
+			lfm3a_conv_down_t(d2, s1, left2, w.conv_w_t[5], w.conv_b[5], c2, MEL_BINS/4, ch, ch, true)
 			pw6 := cpu.Mat_Weight{data = mem.slice_to_bytes(w.conv_w[6]), dtype = .F32, rows = ch, cols = ch}
 			linear(&enc, s2, pw6, d2, c3*(MEL_BINS/8), w.conv_b[6]) or_return
-			silu_inplace(s2[:c3*(MEL_BINS/8)*ch])
+			cpu.silu_inplace(s2[:c3*(MEL_BINS/8)*ch])
 			// Flatten each time step channel-major: feature `c*16 + f`.
 			F :: MEL_BINS/8
 			for t in 0..<c3 {
@@ -386,9 +458,7 @@ lfm3a_encode_mel :: proc(
 			cpu.gqa_attention_cached_f32(mix, q, k, v, kv_dim, 0, n_rows, attn_cfg, p.pool)
 			linear(&enc, h, b.attn_out, mix, n_rows, nil) or_return
 		}
-		for i in 0..<n_rows*n {
-			x[i] += h[i]
-		}
+		cpu.vec_add_inplace(x, h)
 
 		for t in 0..<n_rows {
 			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2, cfg.eps)
@@ -398,9 +468,7 @@ lfm3a_encode_mel :: proc(
 		linear(&enc, up, b.ffn_up, h, n_rows, nil) or_return
 		cpu.swiglu(gate, gate, up)
 		linear(&enc, h, b.ffn_down, gate, n_rows, nil) or_return
-		for i in 0..<n_rows*n {
-			x[i] += h[i]
-		}
+		cpu.vec_add_inplace(x, h)
 	}
 
 	LFM3A_PROJECTOR_EPS :: f32(1e-5)
@@ -411,9 +479,7 @@ lfm3a_encode_mel :: proc(
 	}
 	mid := take(&buffers, n_rows*hidden, work) or_return
 	linear(&enc, mid, w.mm1, x, n_rows, w.mm1_b) or_return
-	for &value in mid {
-		value = gelu_erf(value)
-	}
+	cpu.gelu_erf_inplace(mid)
 	embeddings := alloc_f32(n_rows*proj, allocator) or_return
 	if lerr := linear(&enc, embeddings, w.mm3, mid, n_rows, w.mm3_b); lerr != .None {
 		delete(embeddings, allocator)
@@ -438,8 +504,9 @@ encode_audio :: proc(
 	}
 	mel := alloc_f32(frames*MEL_BINS, context.allocator) or_return
 	defer delete(mel, context.allocator)
-	if !lfm3_audio_mel(samples, mel) {
+	if !lfm3_audio_mel_pooled(samples, mel, p.pool) {
 		return {}, .Bad_Audio
 	}
 	return lfm3a_encode_mel(p, mel, frames, allocator)
 }
+

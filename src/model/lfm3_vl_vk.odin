@@ -29,11 +29,6 @@ VISION_VK_STAGING_BYTES :: 16 << 20
 VISION_VK_DESCRIPTOR_SETS :: 2048
 VISION_VK_DESCRIPTOR_BUFFERS :: 8192
 
-Vision_Layernorm_Params :: struct #packed {
-	n:        u32,
-	has_bias: u32,
-	eps:      f32,
-}
 Vision_Rope2d_Params :: struct #packed {
 	tokens:    u32,
 	heads:     u32,
@@ -44,24 +39,6 @@ Vision_Rope2d_Params :: struct #packed {
 	eps:       f32,
 	freq_base: f32,
 }
-Vision_Conv2d_Params :: struct #packed {
-	channels: u32,
-	gh:       u32,
-	gw:       u32,
-	ksize:    u32,
-	pad:      u32,
-}
-Vision_Elementwise_Params :: struct #packed {
-	count:      u32,
-	width:      u32,
-	op:         u32,
-	a_stride:   u32,
-	b_stride:   u32,
-	out_stride: u32,
-	a_offset:   u32,
-	b_offset:   u32,
-	out_offset: u32,
-}
 Vision_SpatialMerge_Params :: struct #packed {
 	gh:     u32,
 	gw:     u32,
@@ -69,19 +46,8 @@ Vision_SpatialMerge_Params :: struct #packed {
 	n_embd: u32,
 }
 
-#assert(size_of(Vision_Layernorm_Params) == 12)
 #assert(size_of(Vision_Rope2d_Params) == 32)
-#assert(size_of(Vision_Conv2d_Params) == 20)
-#assert(size_of(Vision_Elementwise_Params) == 36)
 #assert(size_of(Vision_SpatialMerge_Params) == 16)
-
-Vision_Op :: enum u32 {
-	Add,
-	Mul,
-	SwiGLU,
-	GeluErf,
-	GeluTanh,
-}
 
 Vision_Vk_Pipelines :: struct {
 	rms_norm:      vk.Compute_Pipeline,
@@ -425,10 +391,10 @@ vision_vk_init :: proc(
 
 	// Pipelines: all shared kernels.
 	vision_vk_load_pipeline(v, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &v.pipes.rms_norm) or_return
-	vision_vk_load_pipeline(v, "layernorm.spv", 4, size_of(Vision_Layernorm_Params), &v.pipes.layernorm) or_return
+	vision_vk_load_pipeline(v, "layernorm.spv", 4, size_of(Layernorm_Vk_Params), &v.pipes.layernorm) or_return
 	vision_vk_load_pipeline(v, "rope2d.spv", 2, size_of(Vision_Rope2d_Params), &v.pipes.rope2d) or_return
-	vision_vk_load_pipeline(v, "conv2d.spv", 3, size_of(Vision_Conv2d_Params), &v.pipes.conv2d) or_return
-	vision_vk_load_pipeline(v, "elementwise.spv", 3, size_of(Vision_Elementwise_Params), &v.pipes.elementwise) or_return
+	vision_vk_load_pipeline(v, "conv2d.spv", 5, size_of(Conv2d_Vk_Params), &v.pipes.conv2d) or_return
+	vision_vk_load_pipeline(v, "elementwise.spv", 3, size_of(Elementwise_Vk_Params), &v.pipes.elementwise) or_return
 	vision_vk_load_pipeline(v, "spatial_merge.spv", 2, size_of(Vision_SpatialMerge_Params), &v.pipes.spatial_merge) or_return
 	vision_vk_load_pipeline(v, "attn_gqa_prefill_block_f32.spv", 5, size_of(Lfm3_Vk_Attn_Params), &v.pipes.attn) or_return
 
@@ -669,7 +635,7 @@ vision_vk_layernorm :: proc(
 		vision_vk_range(v, x), vision_vk_range(v, weight), bias_range, vision_vk_range(v, out),
 	}
 	vision_vk_bind(v, command, &v.pipes.layernorm, parts[:]) or_return
-	params := Vision_Layernorm_Params{n = u32(cols), has_bias = has_bias ? 1 : 0, eps = eps}
+	params := Layernorm_Vk_Params{n = u32(cols), has_bias = has_bias ? 1 : 0, eps = eps}
 	vk.cmd_push_constants(command, &v.pipes.layernorm, &params, size_of(params))
 	vk.cmd_dispatch(command, u32(rows))
 	return .None
@@ -711,15 +677,19 @@ vision_vk_conv2d :: proc(
 	src, dst, kernel: Gpu_Tensor,
 	channels, gh, gw: int,
 ) -> LFM3_Vk_Error {
-	parts := [3]vk.Buffer_Range{
-		vision_vk_range(v, src), vision_vk_range(v, dst), vision_vk_range(v, kernel),
+	parts := [5]vk.Buffer_Range{
+		vision_vk_range(v, src), vision_vk_range(v, kernel), vision_vk_range(v, src),
+		vision_vk_range(v, dst), vision_vk_range(v, src),
 	}
 	vision_vk_bind(v, command, &v.pipes.conv2d, parts[:]) or_return
-	params := Vision_Conv2d_Params {
-		channels = u32(channels), gh = u32(gh), gw = u32(gw), ksize = 3, pad = 1,
+	params := Conv2d_Vk_Params {
+		in_h = u32(gh), in_w = u32(gw), cin = u32(channels), cout = u32(channels),
+		groups = u32(channels), kh = 3, kw = 3, stride_h = 1, stride_w = 1,
+		pad_top = 1, pad_left = 1, out_h = u32(gh), out_w = u32(gw),
+		has_prev = 0, has_bias = 0, weight_col_major = 1,
 	}
 	vk.cmd_push_constants(command, &v.pipes.conv2d, &params, size_of(params))
-	vk.cmd_dispatch(command, u32((channels + 63) / 64), u32(gh*gw))
+	vk.cmd_dispatch(command, u32((gh*gw*channels + 63) / 64))
 	return .None
 }
 
@@ -729,7 +699,7 @@ vision_vk_elementwise :: proc(
 	command: ^vk.Command,
 	a, b, out: Gpu_Tensor,
 	count: int,
-	params: Vision_Elementwise_Params,
+	params: Elementwise_Vk_Params,
 ) -> LFM3_Vk_Error {
 	parts := [3]vk.Buffer_Range{
 		vision_vk_range(v, a), vision_vk_range(v, b), vision_vk_range(v, out),
@@ -786,20 +756,20 @@ vision_vk_attn :: proc(
 
 @(private)
 vision_vk_flat :: proc(
-	op: Vision_Op,
+	op: Elementwise_Op,
 	count: int,
-) -> Vision_Elementwise_Params {
-	return Vision_Elementwise_Params{op = u32(op), count = u32(count)}
+) -> Elementwise_Vk_Params {
+	return Elementwise_Vk_Params{op = u32(op), count = u32(count)}
 }
 
 @(private)
 vision_vk_strided :: proc(
-	op: Vision_Op,
+	op: Elementwise_Op,
 	count, width: int,
 	a_stride, b_stride, out_stride: int,
 	a_offset, b_offset, out_offset: int,
-) -> Vision_Elementwise_Params {
-	return Vision_Elementwise_Params {
+) -> Elementwise_Vk_Params {
+	return Elementwise_Vk_Params {
 		count      = u32(count),
 		width      = u32(width),
 		op         = u32(op),

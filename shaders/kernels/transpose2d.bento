@@ -1,0 +1,32 @@
+import std;
+
+// Flat batched 2-D transpose: src[batch][rows][cols] -> dst[batch][cols][rows].
+// Generic layout conversion for flattening/permuting activations.
+
+[[layout(.Std430)]]
+struct Params {
+	batch: u32,
+	rows:  u32,
+	cols:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   src: [array; _]f32,
+	[[storage(1)]]   dst: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.batch * cs.pc.rows * cs.pc.cols;
+	thread if index >= total {
+		return;
+	}
+	let row_cols = cs.pc.rows * cs.pc.cols;
+	let b = index / row_cols;
+	let rem = index - b * row_cols;
+	let r = rem / cs.pc.cols;
+	let c = rem - r * cs.pc.cols;
+	cs.dst[(b * cs.pc.cols + c) * cs.pc.rows + r] = cs.src[index];
+}

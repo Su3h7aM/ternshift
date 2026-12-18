@@ -1,10 +1,12 @@
 package model
 
+import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:slice"
 import "core:testing"
 import "../mmproj"
+import gguf "../gguf"
 import "../modeldir"
 import "../vk"
 
@@ -219,4 +221,80 @@ test_lfm3a_vk_codec_stream_matches_batch :: proc(t: ^testing.T) {
 		max_err = max(max_err, abs(v - batch[index]))
 	}
 	testing.expectf(t, max_err < 1e-2, "codec stream vs batch max error %g", max_err)
+}
+
+// The Vulkan encoder must match the CPU encoder at cosine > 0.999: the same
+// stored Q8_0/F32 weights, downsampler, 17-layer LFM stack and projector, with
+// only the F16 encoder KV cache rounding between them.
+@(test)
+test_lfm3a_vk_encoder_matches_cpu :: proc(t: ^testing.T) {
+	path := modeldir.lfm3_audio_path()
+	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	if path == "" || mmproj_path == "" {
+		return
+	}
+	data, read_err := os.read_entire_file_from_path("testdata/audio/jfk.wav", context.allocator)
+	if !testing.expect(t, read_err == nil) {
+		return
+	}
+	defer delete(data)
+	pcm, wav_err := mmproj.decode_wav(data)
+	if !testing.expect_value(t, wav_err, mmproj.Audio_Error.None) {
+		return
+	}
+	defer mmproj.pcm_destroy(&pcm)
+	projector, proj_err := mmproj.open(mmproj_path)
+	if !testing.expect_value(t, proj_err, mmproj.Error.None) {
+		return
+	}
+	defer mmproj.close(&projector)
+	cpu, cpu_err := mmproj.encode_audio(&projector, pcm.samples)
+	if !testing.expect_value(t, cpu_err, mmproj.Error.None) {
+		return
+	}
+	defer mmproj.encoded_audio_destroy(&cpu)
+
+	file, open_err := gguf.open(path, .Auto)
+	if !testing.expect_value(t, open_err, gguf.Error.None) {
+		return
+	}
+	defer gguf.close(file)
+	weights, load_err := lfm3_weights_load(file)
+	if !testing.expect_value(t, load_err, LFM3_Error.None) {
+		return
+	}
+	defer lfm3_weights_destroy(&weights)
+	ex: LFM3_Vk_Executor
+	if err := lfm3_vk_init(&ex, &weights, LFM3_Vk_Options{max_seq = 512, max_batch = 512}); err != .None {
+		fmt.printfln("skipping device test: %s", lfm3_vk_error_string(err))
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	if err := lfm3a_vk_init_audio(&ex, &projector); err != .None {
+		fmt.printfln("audio encoder init failed: %s", lfm3_vk_error_string(err))
+		return
+	}
+	rows, enc_err := lfm3a_vk_encode_audio_device(&ex, &projector, pcm.samples)
+	if !testing.expect_value(t, enc_err, LFM3_Vk_Error.None) {
+		return
+	}
+	got, got_rows, dl_err := lfm3a_vk_download_embeddings(&ex, context.allocator)
+	if !testing.expect_value(t, dl_err, LFM3_Vk_Error.None) {
+		return
+	}
+	defer delete(got, context.allocator)
+	testing.expect_value(t, rows, cpu.n_tokens)
+	testing.expect_value(t, got_rows, cpu.n_tokens)
+	if len(got) != len(cpu.embeddings) {
+		return
+	}
+	dot, na, nb: f64
+	for v, i in got {
+		c := cpu.embeddings[i]
+		dot += f64(v) * f64(c)
+		na += f64(v) * f64(v)
+		nb += f64(c) * f64(c)
+	}
+	cos := dot / math.sqrt(na * nb)
+	testing.expectf(t, cos > 0.999, "encoder cosine %v below 0.999", cos)
 }

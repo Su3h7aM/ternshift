@@ -280,6 +280,9 @@ LFM3A_Block :: struct {
 // causal LFM block stack and the LayerNorm/GELU projector.
 LFM3A_Weights :: struct {
 	conv_w:    [7][]f32,
+	// Tap-major copies of the 3x3 kernels (`conv_w_t[tap*cout + co]`) for the
+	// SIMD CPU downsampler; the GPU upload uses the stored GGML layout above.
+	conv_w_t:  [7][]f32,
 	conv_b:    [7][]f32,
 	n_ch:      int,
 	l_cache:   int,

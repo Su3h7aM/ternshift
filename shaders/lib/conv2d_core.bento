@@ -1,0 +1,75 @@
+module conv2d_core;
+
+import std;
+
+// Generic 2-D cross-correlation over a channel-last tensor.
+//
+// Input rows are the outer (time or picture height) axis, columns the inner
+// (frequency or picture width) axis:
+//   src[in_h][in_w][cin]
+// Output:
+//   dst[out_h][out_w][cout]
+// Weights are `[cout][cin / groups][kernel]` with `weight_col_major` selecting
+// the kernel order: 0 = `[kw][kh]` (GGML 2-D conv memory order: frequency/column
+// outer, row/time inner, used by the audio downsampler), 1 = `[kh][kw]`
+// (row/picture-height outer, column/width inner, used by the ViT depthwise 3x3).
+// `bias` has `cout` values when `has_bias` is set. `pad_left` and `pad_top` are
+// zero padding at the start; `has_prev` substitutes the previous input row from
+// `prev[in_w][cin]` for input row -1 (the causal streaming left column). Rows
+// past `in_h` and columns past `in_w` read zero.
+export struct Conv2d_Params {
+	in_h:            u32,
+	in_w:            u32,
+	cin:             u32,
+	cout:            u32,
+	groups:          u32,
+	kh:              u32,
+	kw:              u32,
+	stride_h:        u32,
+	stride_w:        u32,
+	pad_top:         u32,
+	pad_left:        u32,
+	out_h:           u32,
+	out_w:           u32,
+	has_prev:        u32,
+	has_bias:        u32,
+	weight_col_major: u32,
+}
+
+export fn conv2d_at(
+	pc: Conv2d_Params,
+	src: &storage [array; _]f32,
+	weight: &storage [array; _]f32,
+	bias: &storage [array; _]f32,
+	prev: &storage [array; _]f32,
+	oh: u32, ow: u32, co: u32,
+) -> f32 {
+	let cin_g = pc.cin / pc.groups;
+	let cout_g = pc.cout / pc.groups;
+	let group = co / cout_g;
+	let ci_base = group * cin_g;
+	let acc = pc.has_bias != 0 ? bias[co] : 0.0;
+	for let kh_i: u32 = 0; kh_i < pc.kh; kh_i += 1 {
+		let ih = (oh * pc.stride_h + kh_i) as i32 - (pc.pad_top as i32);
+		let from_prev = ih == -1 && pc.has_prev != 0;
+		if from_prev || (ih >= 0 && ih < (pc.in_h as i32)) {
+			for let kw_i: u32 = 0; kw_i < pc.kw; kw_i += 1 {
+				let iw = (ow * pc.stride_w + kw_i) as i32 - (pc.pad_left as i32);
+				if iw >= 0 && iw < (pc.in_w as i32) {
+					let iw_u = iw as u32;
+					for let ci_l: u32 = 0; ci_l < cin_g; ci_l += 1 {
+						let ci = ci_base + ci_l;
+						let x = from_prev
+							? prev[iw_u * pc.cin + ci]
+							: src[((ih as u32) * pc.in_w + iw_u) * pc.cin + ci];
+						let w = pc.weight_col_major != 0
+							? weight[((co * cin_g + ci_l) * pc.kh + kh_i) * pc.kw + kw_i]
+							: weight[((co * cin_g + ci_l) * pc.kw + kw_i) * pc.kh + kh_i];
+						acc = std::fma(x, w, acc);
+					}
+				}
+			}
+		}
+	}
+	return acc;
+}

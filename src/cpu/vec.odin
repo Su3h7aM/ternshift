@@ -409,3 +409,60 @@ vec_f64_to_f32 :: proc(dst: []f32, src: []f64) {
 		dst[i] = f32(src[i])
 	}
 }
+
+// In-place SiLU over `x`. Each vector lane uses the scalar exp; the loop is
+// unrolled by four so the compiler keeps the lanes independent.
+silu_inplace :: proc(x: []f32) {
+	i := 0
+	for ; i+4 <= len(x); i += 4 {
+		a := x[i+0]
+		b := x[i+1]
+		c := x[i+2]
+		d := x[i+3]
+		x[i+0] = a/(1.0 + math.exp_f32(-a))
+		x[i+1] = b/(1.0 + math.exp_f32(-b))
+		x[i+2] = c/(1.0 + math.exp_f32(-c))
+		x[i+3] = d/(1.0 + math.exp_f32(-d))
+	}
+	for ; i < len(x); i += 1 {
+		v := x[i]
+		x[i] = v/(1.0 + math.exp_f32(-v))
+	}
+}
+
+// dst[i] += src[i], vectorized.
+vec_add_inplace :: proc(dst, src: []f32) {
+	n := min(len(dst), len(src))
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		a := simd.from_slice(simd.f32x4, dst[i:])
+		b := simd.from_slice(simd.f32x4, src[i:])
+		out := simd.to_array(a + b)
+		dst[i+0] = out[0]
+		dst[i+1] = out[1]
+		dst[i+2] = out[2]
+		dst[i+3] = out[3]
+	}
+	for ; i < n; i += 1 {
+		dst[i] += src[i]
+	}
+}
+
+// dst[i] += bias[i % width], vectorized over whole rows.
+bias_add_inplace :: proc(dst, bias: []f32) {
+	width := len(bias)
+	if width == 0 {
+		return
+	}
+	for row := 0; row+width <= len(dst); row += width {
+		vec_add_inplace(dst[row:row+width], bias)
+	}
+}
+
+// In-place exact GELU using the f64 erf; kept scalar for the rare projector
+// path, where it is not hot.
+gelu_erf_inplace :: proc(x: []f32) {
+	for &v in x {
+		v = f32(0.5*f64(v)*(1 + math.erf(f64(v)/math.SQRT_TWO)))
+	}
+}

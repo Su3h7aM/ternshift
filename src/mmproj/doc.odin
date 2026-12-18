@@ -3,11 +3,11 @@ Package mmproj loads external multimodal projector files (`mmproj*.gguf`) and
 runs their encoders on the CPU.
 
 Files
-  - mel.odin: `lfm3_audio_mel` converts nonempty 16 kHz mono PCM to
-    128 Slaney log-mel bands in caller storage indexed by
-    `band * mel_frame_count(len(samples)) + frame`. Its mixed-radix complex
-    FFT (`fft_complex`) is shared with the speech ISTFT (sizes 400 = 16*25
-    and 1280 = 256*5).
+  - mel.odin: `lfm3_audio_mel_pooled` / `lfm3_audio_mel` convert nonempty
+    16 kHz mono PCM to 128 Slaney log-mel bands in caller storage indexed by
+    `band * mel_frame_count(len(samples)) + frame`, using a precomputed SIMD
+    real DFT and spreading frames over the projector pool. `fft_complex`
+    (mixed radix, 1280 = 256*5) remains shared with the speech ISTFT.
   - istft.odin: LFM3-Audio speech-output math: `lfm3a_fsq_dequant` /
     `lfm3a_fsq_frame` read the shared `[4, 2016]` FSQ level table,
     `lfm3a_polar_to_spectrum` converts codec log-magnitude/phase frames to a

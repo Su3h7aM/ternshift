@@ -483,7 +483,7 @@ command_run :: proc(args: []string) {
 		logits, prefilled = session_forward_multimodal(session, vision.input)
 		if !prefilled {
 			if len(options.audios) > 0 {
-				fail("cannot prefill the audio prompt (LFM3 audio runs on --device cpu)")
+				fail("cannot prefill the audio prompt")
 			}
 			fail("cannot prefill the image prompt")
 		}

@@ -19,6 +19,10 @@
 //   - `lfm3_weights.odin`: `LFM3_Config` parsed from GGUF metadata,
 //     `LFM3_Layer_Kind`, zero-copy `Tensor_View`, and `LFM3_Weights`, which
 //     validates every one of the 287 LFM3 tensors before returning.
+//   - `lfm3a_vk.odin`: LFM3-Audio input encoder attached to the LFM3 Vulkan
+//     executor: shared conv2d/F32 GEMM downsampler, the 17-layer LFM stack
+//     through the existing LFM3 shaders, and a projector whose 2048-wide rows
+//     stay in VRAM for the multimodal embedding overlay.
 //   - `lfm3a_gen.odin`: LFM3-Audio text/audio generation state machine, the CPU
 //     driver, and the codec sink that feeds codes to the LiquidCodec decoder.
 //   - `lfm3a_vk.odin`: the LFM3-Audio speech-output Vulkan engine, running the

@@ -224,6 +224,60 @@ encode_prompt_audio :: proc(
 	}, decode_seconds, encode_seconds, duration_seconds, ""
 }
 
+// encode_prompt_audio_device runs the Vulkan audio encoder on a clip and
+// leaves its projected rows in device memory. The returned token count expands
+// the prompt span; `prompt.input.embed_spans[].rows` stays nil so the LFM3 VK
+// multimodal overlay copies directly from the encoder's VRAM buffer.
+encode_prompt_audio_device :: proc(
+	session: ^Session, value: string, source := Image_Source.File,
+) -> (n_tokens: int, decode_seconds: f64, encode_seconds: f64, duration_seconds: f64, failure: string) {
+	context.allocator = runtime.heap_allocator()
+	engine, is_vk := session.engine.(^Lfm3_Vk_Engine)
+	if !is_vk || !model.lfm3a_vk_ready(&engine.exec) {
+		return 0, 0, 0, 0, "audio device encoder is not initialized"
+	}
+	decode_started := time.tick_now()
+	data := transmute([]u8)value
+	if source == .File {
+		read, read_err := os.read_entire_file_from_path(value, context.allocator)
+		if read_err != nil {
+			return 0, 0, 0, 0, "cannot read the file"
+		}
+		data = read
+	}
+	defer if source == .File {
+		delete(data)
+	}
+	pcm, wav_err := mmproj.decode_wav(data)
+	if wav_err != .None {
+		return 0, seconds_since(decode_started), 0, 0, fmt.tprintf("cannot decode the WAV: %v", wav_err)
+	}
+	defer mmproj.pcm_destroy(&pcm)
+	duration_seconds = f64(len(pcm.samples)) / f64(max(pcm.sample_rate, 1))
+	if duration_seconds > MAX_PROMPT_AUDIO_SECONDS {
+		return 0, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("the audio is longer than %d seconds", MAX_PROMPT_AUDIO_SECONDS)
+	}
+	samples := pcm.samples
+	resampled: []f32
+	defer delete(resampled)
+	if pcm.sample_rate != LFM3A_SAMPLE_RATE {
+		out, rs_err := mmproj.resample_sinc(pcm.samples, pcm.sample_rate, LFM3A_SAMPLE_RATE)
+		if rs_err != .None {
+			return 0, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("cannot resample the audio: %v", rs_err)
+		}
+		resampled = out
+		samples = out
+	}
+	decode_seconds = seconds_since(decode_started)
+	encode_started := time.tick_now()
+	rows, err := model.lfm3a_vk_encode_audio_device(&engine.exec, &session.projector, samples)
+	encode_seconds = seconds_since(encode_started)
+	if err != .None {
+		return 0, decode_seconds, encode_seconds, duration_seconds, fmt.tprintf("cannot encode the audio on Vulkan: %s", model.lfm3_vk_error_string(err))
+	}
+	return rows, decode_seconds, encode_seconds, duration_seconds, ""
+}
+
 // session_has_audio reports whether the session runs an LFM3 model with an
 // LFM3-Audio projector.
 session_has_audio :: proc(session: ^Session) -> bool {
@@ -246,8 +300,32 @@ prepare_audio_prompt :: proc(prompt: ^Image_Prompt, session: ^Session, tokens: [
 	}
 	prompt.encoded = make([]mmproj.Encoded_Image, len(paths))
 	total := len(tokens)
+	device_encode := session.engine != nil && len(paths) == 1
+	if device_encode {
+		if engine, is_vk := session.engine.(^Lfm3_Vk_Engine); !is_vk || !model.lfm3a_vk_ready(&engine.exec) {
+			device_encode = false
+		}
+	}
 	for path, index in paths {
-		clip, dec_s, enc_s, duration, failure := encode_prompt_audio(&session.projector, path, source)
+		clip: mmproj.Encoded_Image
+		dec_s, enc_s, duration: f64
+		failure: string
+		if device_encode {
+			rows, d_s, e_s, dur, fail := encode_prompt_audio_device(session, path, source)
+			dec_s, enc_s, duration, failure = d_s, e_s, dur, fail
+			if failure == "" {
+				clip = mmproj.Encoded_Image{
+					n_tokens = rows,
+					n_embd   = session.projector.audio.projection_dim,
+					grid_h   = 1,
+					grid_w   = rows,
+					n_pos    = rows,
+					allocator = context.allocator,
+				}
+			}
+		} else {
+			clip, dec_s, enc_s, duration, failure = encode_prompt_audio(&session.projector, path, source)
+		}
 		prompt.audio_seconds += duration
 		prompt.decode_seconds += dec_s
 		prompt.encode_seconds += enc_s
@@ -265,6 +343,14 @@ prepare_audio_prompt :: proc(prompt: ^Image_Prompt, session: ^Session, tokens: [
 		}
 	}
 	input, failure := expand_image_prompt(tokens, pad, prompt.encoded, 0, .Lfm3)
+	if failure == "" && device_encode && len(input.embed_spans) == 1 {
+		if engine, is_vk := session.engine.(^Lfm3_Vk_Engine); is_vk {
+			if buffer := model.lfm3a_vk_embedding_buffer(&engine.exec); buffer != nil {
+				input.embed_spans[0].device_buffer = buffer
+				input.embed_spans[0].device_offset = 0
+			}
+		}
+	}
 	prompt.input = input
 	return failure
 }

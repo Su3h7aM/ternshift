@@ -1,6 +1,9 @@
 package mmproj
 
 import "core:math"
+import "base:runtime"
+import "core:simd"
+import tensor "../tensor"
 
 MEL_BINS :: 128
 MEL_WINDOW :: 400
@@ -59,26 +62,38 @@ mel_edges :: proc() -> (edges: [MEL_BINS + 2]f64) {
 	return
 }
 
-lfm3_audio_mel :: proc(samples, dst: []f32) -> bool {
-	frames := mel_frame_count(len(samples))
-	if frames == 0 || len(dst) != MEL_BINS * frames {
-		return false
-	}
-	window: [MEL_WINDOW]f64
-	roots: [MEL_WINDOW]complex128
-	for &weight, index in window {
+@(private = "file")
+Mel_Filter :: struct {
+	first:   int,
+	count:   int,
+	weights: [10]f64,
+}
+
+@(private = "file")
+MEL_COS: [MEL_FREQS][MEL_WINDOW]f64
+@(private = "file")
+MEL_SIN: [MEL_FREQS][MEL_WINDOW]f64
+@(private = "file")
+MEL_WINDOW_F64: [MEL_WINDOW]f64
+@(private = "file")
+MEL_FILTERS: [MEL_BINS]Mel_Filter
+
+@(init)
+mel_tables_init :: proc "contextless" () {
+	context = runtime.default_context()
+	for index in 0 ..< MEL_WINDOW {
 		angle := 2 * math.PI * f64(index) / MEL_WINDOW
-		weight = 0.5 * (1 - f64(math.cos(f32(angle))))
+		MEL_WINDOW_F64[index] = 0.5 * (1 - math.cos(angle))
 	}
-	fft_roots(roots[:])
+	for bin in 0 ..< MEL_FREQS {
+		for sample in 0 ..< MEL_WINDOW {
+			angle := 2 * math.PI * f64(bin * sample) / MEL_WINDOW
+			MEL_COS[bin][sample] = math.cos(angle)
+			MEL_SIN[bin][sample] = -math.sin(angle)
+		}
+	}
 	edges := mel_edges()
-	Filter :: struct {
-		first: int,
-		count: int,
-		weights: [10]f64,
-	}
-	filters: [MEL_BINS]Filter
-	for &row, band in filters {
+	for &row, band in MEL_FILTERS {
 		left, center, right := edges[band], edges[band + 1], edges[band + 2]
 		BIN_HZ :: 16000 / MEL_WINDOW
 		row.first = int(left / BIN_HZ) + 1
@@ -90,26 +105,66 @@ lfm3_audio_mel :: proc(samples, dst: []f32) -> bool {
 			weight = max(0, min(rise, fall)) * 2 / (right - left)
 		}
 	}
-	for frame in 0 ..< frames {
-		start := frame * MEL_HOP
-		input: [MEL_WINDOW]complex128
-		for sample, index in samples[start:][:min(MEL_WINDOW, len(samples) - start)] {
-			input[index] = complex(f64(sample) * window[index], 0)
+}
+
+@(private = "file")
+Mel_Job :: struct {
+	samples: []f32,
+	dst:     []f32,
+	frames:  int,
+}
+
+@(private = "file")
+mel_frames_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Mel_Job)(user_data)
+	frames := job.frames
+	for frame in start ..< end {
+		sample_start := frame * MEL_HOP
+		x: [MEL_WINDOW]f64
+		for n in 0 ..< MEL_WINDOW {
+			index := sample_start + n
+			value := f64(job.samples[index]) if index < len(job.samples) else f64(0)
+			x[n] = value * MEL_WINDOW_F64[n]
 		}
-		spectrum: [MEL_WINDOW]complex128
-		fft_complex(input[:], spectrum[:], roots[:], 1)
 		power: [MEL_FREQS]f64
-		for &value, bin in power {
-			coef := spectrum[bin]
-			value = real(coef) * real(coef) + imag(coef) * imag(coef)
+		for bin in 0 ..< MEL_FREQS {
+			re_acc := simd.f64x4(0)
+			im_acc := simd.f64x4(0)
+			for n := 0; n < MEL_WINDOW; n += 4 {
+				xv := simd.from_slice(simd.f64x4, x[n:])
+				cv := simd.from_slice(simd.f64x4, MEL_COS[bin][n:])
+				sv := simd.from_slice(simd.f64x4, MEL_SIN[bin][n:])
+				re_acc = simd.fma(xv, cv, re_acc)
+				im_acc = simd.fma(xv, sv, im_acc)
+			}
+			re := simd.reduce_add_bisect(re_acc)
+			im := simd.reduce_add_bisect(im_acc)
+			power[bin] = re*re + im*im
 		}
-		for &row, band in filters {
+		for &row, band in MEL_FILTERS {
 			energy: f64
 			for weight, offset in row.weights[:row.count] {
 				energy += weight * power[row.first + offset]
 			}
-			dst[band * frames + frame] = f32((math.log10(max(energy, 1e-12)) + 4) / 4)
+			job.dst[band*frames + frame] = f32((math.log10(max(energy, 1e-12)) + 4) / 4)
 		}
 	}
+}
+
+// lfm3_audio_mel computes the 128-bin Slaney log-mel spectrogram of 16 kHz
+// mono samples into `dst[band*frames + frame]`. It uses a SIMD real DFT
+// (201 bins against the 400-point periodic Hann window) and spreads frames
+// over `pool` when one is given.
+lfm3_audio_mel_pooled :: proc(samples, dst: []f32, pool: ^tensor.Thread_Pool) -> bool {
+	frames := mel_frame_count(len(samples))
+	if frames == 0 || len(dst) != MEL_BINS * frames {
+		return false
+	}
+	job := Mel_Job{samples = samples, dst = dst, frames = frames}
+	tensor.parallel_for(pool, frames, rawptr(&job), mel_frames_body)
 	return true
+}
+
+lfm3_audio_mel :: proc(samples, dst: []f32) -> bool {
+	return lfm3_audio_mel_pooled(samples, dst, nil)
 }

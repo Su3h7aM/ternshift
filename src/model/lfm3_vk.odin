@@ -639,6 +639,8 @@ LFM3_Vk_Executor :: struct {
 
 	kernels_ready: bool,
 	profile:       LFM3_Vk_Profile,
+	// Optional LFM3-Audio encoder attached by `lfm3a_vk_init_audio`.
+	audio: LFM3A_Vk_State,
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +1132,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
 
+		lfm3a_enc_vk_destroy(ex)
 		vk.descriptor_arena_destroy(&ex.ctx, &ex.descriptors)
 		vk.destroy_buffer(&ex.ctx, &ex.weight_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.act_buffer)

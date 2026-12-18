@@ -101,7 +101,7 @@ usage:
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
       Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.
-      [--audio <file.wav>]...  LFM3-Audio clips (needs --mmproj and --device cpu);
+      [--audio <file.wav>]...  LFM3-Audio clips (needs --mmproj; Vulkan or CPU);
       each <|audio|> in the prompt takes one clip, else they go in front.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]

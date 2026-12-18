@@ -1,54 +1,56 @@
 import std;
+import conv2d_core;
 
-// Generic depthwise 2D convolution with zero padding. Input and output are
-// token-major `[gh * gw][channels]`, kernel is channel-major
-// `[channels][ksize][ksize]`. One thread handles one channel of one pixel.
+// Generic 2-D convolution / depthwise convolution, one invocation per output
+// element. Shared by the ViT depthwise 3x3 and the audio strided downsampler.
+// Weight layout, padding and streaming previous-row support are in conv2d_core.
 
 [[layout(.Std430)]]
 struct Params {
-	channels: u32,
-	gh:       u32,
-	gw:       u32,
-	ksize:    u32,
-	pad:      u32,
+	in_h:            u32,
+	in_w:            u32,
+	cin:             u32,
+	cout:            u32,
+	groups:          u32,
+	kh:              u32,
+	kw:              u32,
+	stride_h:        u32,
+	stride_w:        u32,
+	pad_top:         u32,
+	pad_left:        u32,
+	out_h:           u32,
+	out_w:           u32,
+	has_prev:        u32,
+	has_bias:        u32,
+	weight_col_major: u32,
 }
 
 struct Bindings {
 	[[immediate(0)]] pc:     Params,
 	[[storage(0)]]   src:    [array; _]f32,
-	[[storage(1)]]   dst:    [array; _]f32,
-	[[storage(2)]]   kernel: [array; _]f32,
+	[[storage(1)]]   weight: [array; _]f32,
+	[[storage(2)]]   bias:   [array; _]f32,
+	[[storage(3)]]   dst:    [array; _]f32,
+	[[storage(4)]]   prev:   [array; _]f32,
 }
 
 [[stage(.Compute), workgroup_size(64)]]
-fn main(cs: Bindings) with (wg: std::WorkGroup) {
-	let channel = wg.id.x * 64 + wg.thread.id.x;
-	let token = wg.id.y;
-	let channels = cs.pc.channels;
-	let gh = cs.pc.gh;
-	let gw = cs.pc.gw;
-	thread if channel >= channels || token >= gh * gw {
+fn main(cs: Bindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.out_h * cs.pc.out_w * cs.pc.cout;
+	thread if index >= total {
 		return;
 	}
-	let y = token / gw;
-	let x = token % gw;
-	let ksize = cs.pc.ksize;
-	let pad = cs.pc.pad;
-	let kernel_base = channel * ksize * ksize;
-	let acc: f32 = 0.0;
-	for let ky: u32 = 0; ky < ksize; ky += 1 {
-		let sy = (y as i32) + (ky as i32) - (pad as i32);
-		if sy < 0 || sy >= (gh as i32) {
-			continue;
-		}
-		for let kx: u32 = 0; kx < ksize; kx += 1 {
-			let sx = (x as i32) + (kx as i32) - (pad as i32);
-			if sx < 0 || sx >= (gw as i32) {
-				continue;
-			}
-			let src_index = ((sy as u32) * gw + (sx as u32)) * channels + channel;
-			acc = std::fma(cs.src[src_index], cs.kernel[kernel_base + ky * ksize + kx], acc);
-		}
-	}
-	cs.dst[token * channels + channel] = acc;
+	let co = index % cs.pc.cout;
+	let pixel = index / cs.pc.cout;
+	let ow = pixel % cs.pc.out_w;
+	let oh = pixel / cs.pc.out_w;
+	let pc = conv2d_core::Conv2d_Params {
+		.in_h = cs.pc.in_h, .in_w = cs.pc.in_w, .cin = cs.pc.cin, .cout = cs.pc.cout,
+		.groups = cs.pc.groups, .kh = cs.pc.kh, .kw = cs.pc.kw, .stride_h = cs.pc.stride_h,
+		.stride_w = cs.pc.stride_w, .pad_top = cs.pc.pad_top, .pad_left = cs.pc.pad_left,
+		.out_h = cs.pc.out_h, .out_w = cs.pc.out_w, .has_prev = cs.pc.has_prev,
+		.has_bias = cs.pc.has_bias, .weight_col_major = cs.pc.weight_col_major,
+	};
+	cs.dst[index] = conv2d_core::conv2d_at(pc, &cs.src, &cs.weight, &cs.bias, &cs.prev, oh, ow, co);
 }
