@@ -8,6 +8,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import cpu "./cpu"
+import decision "./decision"
 import gguf "./gguf"
 import mmproj "./mmproj"
 import model "./model"
@@ -801,6 +802,10 @@ open_cpu_engine :: proc(session: ^Session, budget, threads: int, options: Sessio
 	return true
 }
 
+// DECISION_MAX_READOUTS is the upstream cap on readout positions per decision
+// set (llama.cpp keeps logits for at most 256 positions).
+DECISION_MAX_READOUTS :: decision.MAX_POSITIONS
+
 // open_vk_engine uploads the model to a Vulkan device sized for `budget`
 // positions. `score_batch` enables the all-rows scorer used by perplexity; the
 // prefill depth is lifted to at least `score_batch` so a scored batch is never
@@ -812,20 +817,29 @@ open_vk_engine :: proc(
 	session: ^Session,
 	budget: int,
 	profile: bool,
-	score_batch: int,
+	score_batch_in: int,
 	low_priority: bool,
 	options: Session_Options,
 ) -> model.LFM3_Vk_Error {
+	score_batch := score_batch_in
 	engine, allocation_err := new(Lfm3_Vk_Engine)
 	if allocation_err != nil {
 		return .Out_Of_Memory
+	}
+	// A non-causal decision set runs in one prefill pass of up to `budget`
+	// positions (serve caps sets at the context) and reads at most
+	// DECISION_MAX_READOUTS rows through the scorer.
+	max_batch := max(model.LFM3_VK_MAX_BATCH, score_batch)
+	if !session.weights.cfg.causal {
+		score_batch = max(score_batch, DECISION_MAX_READOUTS)
+		max_batch = max(max_batch, budget, score_batch)
 	}
 	err := model.lfm3_vk_init(
 		&engine.exec,
 		&session.weights,
 		model.LFM3_Vk_Options{
 			max_seq      = budget,
-			max_batch    = max(model.LFM3_VK_MAX_BATCH, score_batch),
+			max_batch    = max_batch,
 			profile      = profile,
 			low_priority = low_priority,
 			score_batch  = score_batch,

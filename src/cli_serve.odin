@@ -881,8 +881,8 @@ serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 }
 
 // serve_decision_forward is the engine seam of decision jobs: it runs one
-// packed set and returns one vocabulary row per readout position. A Vulkan
-// variant adds its engine case here.
+// packed set on the CPU or Vulkan LFM3 engine and returns one vocabulary row
+// per readout position.
 @(private)
 serve_decision_forward :: proc(state: ^Serve_State, set: decision.Set) -> (rows: []f32, ok: bool) {
 	switch engine in state.session.engine {
@@ -890,7 +890,10 @@ serve_decision_forward :: proc(state: ^Serve_State, set: decision.Set) -> (rows:
 		return model.lfm3_decision_forward(
 			&state.session.weights, &engine.scratch, &engine.pool, set.tokens, set.scopes, set.positions, context.allocator,
 		)
-	case ^Lfm3_Vk_Engine, ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
+	case ^Lfm3_Vk_Engine:
+		logits, err := model.lfm3_vk_decision_forward(&engine.exec, set.tokens, set.scopes, set.positions, context.allocator)
+		return logits, err == .None
+	case ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 	}
 	return nil, false
 }

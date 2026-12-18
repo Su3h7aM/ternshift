@@ -91,13 +91,23 @@ d1_number :: proc(value: chat.Value, key: string) -> f64 {
 
 @(test)
 serve_systemone_over_http :: proc(t: ^testing.T) {
+	serve_systemone_over_http_on(t, .Cpu)
+}
+
+@(test)
+serve_systemone_over_http_vk :: proc(t: ^testing.T) {
+	serve_systemone_over_http_on(t, .Vk)
+}
+
+// serve_systemone_over_http_on runs the /v1/systemone goldens on one engine.
+serve_systemone_over_http_on :: proc(t: ^testing.T, device: Device) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
 	path := modeldir.d1_path()
 	if path == "" {
 		return
 	}
-	session, opened := open_session(path, 1024, 8, .Cpu, .Performance, false, options = {allow_decision = true})
+	session, opened := open_session(path, 1024, 8, device, .Performance, false, options = {allow_decision = true})
 	if !testing.expect(t, opened) {
 		return
 	}
