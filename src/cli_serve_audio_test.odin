@@ -117,7 +117,7 @@ chat_audio_template_omits_think :: proc(t: ^testing.T) {
 	testing.expect(t, !prompt.thinking)
 }
 
-@(private = "file")
+@(private)
 Test_Server :: struct {
 	server:  http.Server,
 	state:   ^Serve_State,
@@ -126,7 +126,7 @@ Test_Server :: struct {
 	failed:  bool,
 }
 
-@(private = "file")
+@(private)
 test_server_run :: proc(ts: ^Test_Server) {
 	opts := http.Default_Server_Opts
 	opts.thread_count = 2
@@ -141,14 +141,14 @@ test_server_run :: proc(ts: ^Test_Server) {
 	_ = http.serve(&ts.server, http.Handler{user_data = ts.state, handle = serve_handle})
 }
 
-@(private = "file")
+@(private)
 Test_Response :: struct {
 	status:       int,
 	content_type: string,
 	body:         [dynamic]u8,
 }
 
-@(private = "file")
+@(private)
 test_post :: proc(port: int, path, content_type: string, body: []u8, out: ^Test_Response) -> client.Error {
 	headers := []client.Header{{"Content-Type", content_type}}
 	handler := client.Handler {

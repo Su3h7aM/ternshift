@@ -982,7 +982,7 @@ router_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: 
 			return
 		}
 		router_forward(router, response, request, name, "GET", nil)
-	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions":
+	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/systemone", "/systemone":
 		if line.method != .Post {
 			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
 			return

@@ -15,6 +15,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import chat "./chat"
+import decision "./decision"
 import http "./http"
 import model "./model"
 import sse "./sse"
@@ -34,7 +35,12 @@ Serve_Kind :: enum u8 {
 	Completion,
 	// Transcription is POST /v1/audio/transcriptions.
 	Transcription,
+	// Decision is POST /v1/systemone: one stateless packed d1 pass.
+	Decision,
 }
+
+// SERVE_DECISION_TYPE is the `lfm3.decision.type` of the d1 models serve runs.
+SERVE_DECISION_TYPE :: "lfm3-d1"
 
 // Serve_Finish is why a generation ended, in OpenAI's `finish_reason` terms.
 Serve_Finish :: enum u8 {
@@ -58,6 +64,8 @@ Serve_Job :: struct {
 	audios:      []string,
 	// transcription holds what the transcription response needs.
 	transcription: Serve_Transcription,
+	// plan is the packed d1 request of a Decision job.
+	plan:        decision.Plan,
 	thinking:    bool,
 	params:      model.Sampler_Params,
 	max_tokens:  int,
@@ -93,6 +101,8 @@ Serve_Config :: struct {
 	template:   chat.Template,
 	// audio is set for an LFM3 model with an LFM3-Audio projector.
 	audio:      bool,
+	// decision_type is `lfm3.decision.type` of a non-causal d1 model, else "".
+	decision_type: string,
 	bos:        string,
 	defaults:   model.Sampler_Params,
 	seed_set:   bool,
@@ -194,12 +204,15 @@ command_serve :: proc(args: []string) {
 		path, ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
 		qwen4_slab_limit = option_slab_limit(&options),
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
-		options = session_options(&options),
+		options = serve_session_options(&options),
 	)
 	if !opened {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	if session.arch == .Lfm3 && !session.weights.cfg.causal && session.weights.cfg.decision_type != SERVE_DECISION_TYPE {
+		fail(lfm3_generative_gate_error(&session.weights.cfg, path))
+	}
 	if !serve_state_setup(state, session, option_string(&options, "alias", file_stem(path)), path) {
 		fail("serve does not know the chat template of this model")
 	}
@@ -253,6 +266,9 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 	}
 	state.config.template = template
 	state.config.audio = session_has_audio(session)
+	if session.arch == .Lfm3 && !session.weights.cfg.causal {
+		state.config.decision_type = session.weights.cfg.decision_type
+	}
 	config := &session.tokenizer.config
 	if config.bos_id >= 0 && int(config.bos_id) < len(config.tokens) {
 		state.config.bos = config.tokens[config.bos_id]
@@ -340,12 +356,16 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 	case "/props":
 		serve_respond_json(response, .OK, serve_props_json(state, context.temp_allocator))
 	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions",
-	     "/v1/audio/transcriptions", "/audio/transcriptions":
+	     "/v1/audio/transcriptions", "/audio/transcriptions", "/v1/systemone", "/systemone":
 		if line.method != .Post {
 			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
 			return
 		}
 		kind := serve_kind_of_path(path)
+		if refusal := serve_kind_refusal(state, kind); refusal != "" {
+			serve_respond_error(response, .Bad_Request, refusal, "invalid_request_error")
+			return
+		}
 		context_data := new(Serve_Body_Context, context.temp_allocator)
 		context_data^ = {state = state, response = response, kind = kind}
 		if kind == .Transcription {
@@ -362,12 +382,38 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 @(private)
 serve_kind_of_path :: proc(path: string) -> Serve_Kind {
 	switch {
+	case strings.has_suffix(path, "systemone"):
+		return .Decision
 	case strings.has_suffix(path, "audio/transcriptions"):
 		return .Transcription
 	case strings.has_suffix(path, "chat/completions"):
 		return .Chat
 	}
 	return .Completion
+}
+
+// serve_kind_refusal says why the loaded model cannot answer a `kind` request,
+// or returns "". A d1 decision model only answers /v1/systemone and every
+// other model only the generative endpoints.
+@(private)
+serve_kind_refusal :: proc(state: ^Serve_State, kind: Serve_Kind) -> string {
+	decision := state.config.decision_type != ""
+	if kind == .Decision && !decision {
+		return "this model is not a decision model; /v1/systemone needs a d1 model (lfm3.decision.type=lfm3-d1)"
+	}
+	if kind != .Decision && decision {
+		return "this is a d1 decision model; use /v1/systemone"
+	}
+	return ""
+}
+
+// serve_session_options adds what serve needs to the shared session options:
+// non-causal d1 decision models are opened rather than rejected.
+@(private)
+serve_session_options :: proc(options: ^Options) -> Session_Options {
+	result := session_options(options)
+	result.allow_decision = true
+	return result
 }
 
 @(private)
@@ -401,7 +447,15 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	job.allocator = virtual.arena_allocator(&job.arena)
 	job.kind = context_data.kind
 	failure: string
-	if job.kind == .Transcription {
+	if job.kind == .Decision {
+		status: http.Status
+		status, failure = serve_prepare_decision(state, job, string(body))
+		if failure != "" {
+			serve_respond_error(response, status, failure, status == .Not_Implemented ? "server_error" : "invalid_request_error")
+			serve_job_free(job)
+			return
+		}
+	} else if job.kind == .Transcription {
 		failure = serve_prepare_transcription(state, job, string(body), context_data.content_type)
 	} else {
 		failure = serve_prepare(state, job, string(body))
@@ -529,6 +583,33 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 	job.model_name = request.model != "" ? request.model : state.config.model_name
 	job.id = fmt.aprintf("%s%x", job.kind == .Chat ? "chatcmpl-" : "cmpl-", rand.uint64())
 	return ""
+}
+
+// serve_prepare_decision packs a /v1/systemone body into the job's plan. The
+// status says how a failure is reported: 400 for a bad or over-budget request,
+// 501 for what d1 supports upstream but this build does not (images).
+@(private)
+serve_prepare_decision :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (status: http.Status, failure: string) {
+	context.allocator = job.allocator
+	plan, err := decision.build(&state.session.tokenizer, body, state.session.ctx)
+	switch err {
+	case .None:
+	case .Unsupported:
+		return .Not_Implemented, "images, files, audio and multiple choice are not supported yet"
+	case .Invalid_Request:
+		return .Bad_Request, "invalid systemone request"
+	case .Too_Many_Positions:
+		return .Bad_Request, fmt.aprintf("a set holds at most %d questions", decision.MAX_POSITIONS)
+	case .Too_Long:
+		return .Bad_Request, fmt.aprintf("the prompt does not fit the context of %d tokens; start the server with a larger --ctx or send fewer questions", state.session.ctx)
+	case .Tokenization, .Invalid_Logits:
+		return .Bad_Request, "cannot tokenize the request"
+	}
+	job.plan = plan
+	job.created = time.to_unix_seconds(time.now())
+	job.model_name = state.config.model_name
+	job.id = fmt.aprintf("sysone-%x", rand.uint64())
+	return .OK, ""
 }
 
 // serve_transcription_form reads a transcription request's multipart body. The
@@ -688,7 +769,14 @@ serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) ->
 	strings.write_string(&builder, state.session.has_projector && !state.config.audio ? "true" : "false")
 	strings.write_string(&builder, `,"video":false,"audio":`)
 	strings.write_string(&builder, state.config.audio ? "true" : "false")
-	strings.write_string(&builder, `},"endpoint_slots":false,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
+	strings.write_string(&builder, `}`)
+	if state.config.decision_type != "" {
+		strings.write_string(&builder, `,"decision":{"type":`)
+		chat.json_write_string(&builder, state.config.decision_type)
+		strings.write_string(&builder, `}`)
+	}
+	strings.write_string(&builder, `,"endpoint_slots":false`)
+	strings.write_string(&builder, `,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
 	chat.json_write_string(&builder, state.config.bos)
 	strings.write_string(&builder, `,"eos_token":`)
 	chat.json_write_string(&builder, state.config.eos)
@@ -765,6 +853,48 @@ serve_image_prefill :: proc(
 	return logits, decode_seconds, encode_seconds, prefill_seconds, .OK, ""
 }
 
+// serve_run_decision answers a /v1/systemone job: one stateless forward pass
+// per packed set, then the answers. It never touches state.cached or the
+// prefix checkpoint, which belong to generative prompts.
+@(private)
+serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	context.allocator = job.allocator
+	width := session_vocab_size(state.session)
+	rows := make([dynamic][]f32, 0, len(job.plan.request.questions))
+	for set in job.plan.sets {
+		flat, ok := serve_decision_forward(state, set)
+		if !ok || len(flat) != len(set.positions)*width {
+			serve_finish(job, .Internal_Server_Error, "the decision forward pass failed")
+			return
+		}
+		for index in 0 ..< len(set.positions) {
+			append(&rows, flat[index*width:][:width])
+		}
+	}
+	temperature := f64(state.session.weights.cfg.decision_temperature_choice)
+	body, err := decision.response(job.plan, rows[:], job.model_name, temperature)
+	if err != .None {
+		serve_finish(job, .Internal_Server_Error, "the decision logits are not usable")
+		return
+	}
+	serve_finish(job, .OK, body)
+}
+
+// serve_decision_forward is the engine seam of decision jobs: it runs one
+// packed set and returns one vocabulary row per readout position. A Vulkan
+// variant adds its engine case here.
+@(private)
+serve_decision_forward :: proc(state: ^Serve_State, set: decision.Set) -> (rows: []f32, ok: bool) {
+	switch engine in state.session.engine {
+	case ^Lfm3_Cpu_Engine:
+		return model.lfm3_decision_forward(
+			&state.session.weights, &engine.scratch, &engine.pool, set.tokens, set.scopes, set.positions, context.allocator,
+		)
+	case ^Lfm3_Vk_Engine, ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
+	}
+	return nil, false
+}
+
 // serve_run generates one job's answer.
 @(private)
 serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
@@ -772,6 +902,11 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	session := state.session
 	if job.stream != nil && http.stream_failed(job.stream) || http.server_closing(&state.server) {
 		serve_finish(job, .Service_Unavailable, "the server is shutting down or the client left")
+		return
+	}
+
+	if job.kind == .Decision {
+		serve_run_decision(state, job)
 		return
 	}
 
@@ -914,6 +1049,8 @@ serve_kind_name :: proc(kind: Serve_Kind) -> string {
 		return "completion"
 	case .Transcription:
 		return "transcription"
+	case .Decision:
+		return "decision"
 	}
 	return ""
 }
