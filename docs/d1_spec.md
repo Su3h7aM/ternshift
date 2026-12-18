@@ -520,10 +520,10 @@ Image (640x488 JPEG -> smart_resize 640x480 -> 300 merged tokens; +text = 350):
 
 ```bash
 # state null, one image, questions pic (choice, 1 option) + has (noul)
-# -> pic.choice "photo" p=1.0; has.noul = 0.9435575386054207; input_tokens 350
-# box question on the same picture:
-# -> {"type":"box","box":{"top":0.045,"bottom":0.971,"left":0.012,"right":0.967},
-#     "found":0.9551311347538365,"confidence":0.8671875}; input_tokens 395
+# -> pic.choice "photo" p=1.0; has.noul = 0.9634476229352155; input_tokens 350
+# box question {"type":"box","instructions":"Where is the traffic light?"} on the same picture:
+# -> {"type":"box","box":{"top":0.389,"bottom":0.78,"left":0.051,"right":0.201},
+#     "found":0.9934706838733546,"confidence":0.45703125}; input_tokens 392
 ```
 
 Startup log confirms the gates: `decision model type: lfm3-d1` and

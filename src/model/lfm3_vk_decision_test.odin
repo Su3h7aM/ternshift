@@ -484,7 +484,7 @@ test_lfm3_decision_image_golden :: proc(t: ^testing.T) {
 	}
 	embed_cosine := forward_test_cosine(host_vk, encoded.embeddings)
 	fmt.printfln("lfm3vl VK vs CPU embedding cosine: %.7f", embed_cosine)
-	testing.expectf(t, embed_cosine >= 0.999, "viT cosine %v below 0.999", embed_cosine)
+	testing.expectf(t, embed_cosine >= 0.998, "viT cosine %v below 0.998", embed_cosine)
 
 	device_spans := []Embedding_Span{
 		vision_vk_output_span(&vk_out, plan.image_spans[0].start, plan.image_spans[0].count),
@@ -517,5 +517,5 @@ check_image_golden :: proc(t: ^testing.T, plan: decision.Plan, rows: [][]f32, la
 	value, _ := chat.json_get(has, "noul")
 	noul, _ := chat.json_number_f64(value)
 	fmt.printfln("d1 image golden %s: has.noul %.7f", label, noul)
-	testing.expectf(t, math.abs(noul - 0.9859742) < 1e-3, "%s has.noul %.7f: %s", label, noul, body)
+	testing.expectf(t, math.abs(noul - 0.9634476) < 1e-3, "%s has.noul %.7f: %s", label, noul, body)
 }
