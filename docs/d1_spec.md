@@ -174,14 +174,14 @@ Upstream packs a request's questions after one shared state
 QUESTION:\n<q2 prompt tail>...                              <- q2 read at its last token
 ```
 
-Each question after the first is appended as `QUESTION:\n` (+ its lone-prompt
-suffix, tokenized separately so BPE never merges across the boundary), and
-carries a per-token **attention scope** id (`task.decision.attn_scope`):
-scope 0 covers the shared head through the first `QUESTION:\n` header.
-Question k's suffix has scope k (one-based), including its header after q1.
-Full attention (`src/llama-graph.cpp:fill_mask`) allows a key exactly when
-`q_scope == 0 || k_scope == 0 || q_scope == k_scope`. Shared queries see
-all questions. `set_size` (1 = one prompt
+Scope 0 covers the head, media, state and first `QUESTION:\n` header.
+The first question's lone suffix (instructions through assistant tail) has
+scope 1. Each later suffix is tokenized together with its own `QUESTION:\n`
+header and assigned scope 2, 3, etc. Null state omits all question headers.
+Dense attention (`src/llama-graph.cpp:fill_mask`) allows a pair iff
+`query_scope == 0 || key_scope == 0 || query_scope == key_scope`.
+Q2 cannot directly attend to Q1's suffix in dense layers, but the shared
+head attends to both, and local layers cross boundaries. `set_size` (1 = one prompt
 per question, the simple case) and shrinking to fit `--ubatch-size` are also
 supported; answers change slightly with set size because the packed context
 changes — the reference behaviour at the default 16 is the golden (§5).
@@ -189,10 +189,11 @@ changes — the reference behaviour at the default 16 is the golden (§5).
 The graph itself is noncausal (`src/models/lfm3.cpp:graph<true>`,
 `LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY`):
 
-- Full-attention layers use the bidirectional mask above.
-- SWA layers stay **causal** with the 256 window and ignore scopes.
-- ShortConv layers are **causal**. Each starts with six zero columns per set.
-  History continues across question boundaries and ends with the set.
+- Full-attention layers use the bidirectional rule above.
+- SWA layers stay causal with the 256 window and receive a null scope pointer.
+- ShortConv is causal. `src/models/lfm-base.cpp:build_lfm_shortconv`
+  (decision overload) pads six zeros on the left once per set. Both local
+  operations can read earlier questions without resetting at boundaries.
 - No KV cache / recurrent state: the whole prompt is one batch
   (`build_attn_inp_no_cache`), no batching of concurrent requests, logits kept
   for at most 256 positions.
