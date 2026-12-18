@@ -290,6 +290,9 @@ attention_group_typed :: proc(
 	k_cache, v_cache: $Cache,
 	kv_dim, head_dim, kv_head, h_begin, h_end, first_key, last_key: int,
 	scale: f32,
+	$scoped: bool,
+	scopes: []i32 = nil,
+	query_scope: i32 = 0,
 ) {
 	k_off := kv_head*head_dim
 	for g0 := h_begin; g0 < h_end; g0 += ATTENTION_GROUP_MAX {
@@ -305,6 +308,11 @@ attention_group_typed :: proc(
 		}
 
 		for key_pos in first_key..=last_key {
+			when scoped {
+				if query_scope != 0 && scopes[key_pos] != 0 && scopes[key_pos] != query_scope {
+					continue
+				}
+			}
 			row := key_pos*kv_dim + k_off
 			k_row := attention_row(k_cache, row, head_dim)
 			v_row := attention_row(v_cache, row, head_dim)
@@ -363,7 +371,7 @@ packed_attention_body :: proc(start, end, _: int, user_data: rawptr) {
 				job.out[token*width:][:width], job.query[token*width:][:width],
 				job.keys, job.values, cfg.n_head_kv*cfg.head_dim, cfg.head_dim, head,
 				attention_group_begin(head, cfg), attention_group_begin(head+1, cfg),
-				attention_window_start(pos, cfg.swa_window), pos, cfg.scale,
+				attention_window_start(pos, cfg.swa_window), pos, cfg.scale, false,
 			)
 		}
 	}
@@ -409,6 +417,7 @@ attention_step_typed :: proc(
 			job.first_key,
 			job.pos,
 			cfg.scale,
+			false,
 		)
 	}
 }
@@ -475,6 +484,7 @@ gqa_attention_step :: proc(
 
 @(private)
 Attention_Prefill_Job :: struct {
+	scopes:    []i32,
 	out:       []f32,
 	q:         []f32,
 	cache:     ^KV_Cache,
@@ -499,6 +509,15 @@ attention_prefill_typed :: proc(
 		kv_head := item/job.n_tokens
 		t := item%job.n_tokens
 		pos := job.start_pos + t
+		if len(job.scopes) > 0 {
+			attention_group_typed(
+				job.out[t*q_dim:][:q_dim], job.q[t*q_dim:][:q_dim],
+				k_cache, v_cache, job.cache.kv_dim, head_dim, kv_head,
+				attention_group_begin(kv_head, cfg), attention_group_begin(kv_head+1, cfg),
+				0, job.n_tokens-1, cfg.scale, true, job.scopes, job.scopes[t],
+			)
+			continue
+		}
 		attention_group_typed(
 			job.out[t*q_dim:(t+1)*q_dim],
 			job.q[t*q_dim:(t+1)*q_dim],
@@ -512,6 +531,7 @@ attention_prefill_typed :: proc(
 			attention_window_start(pos, cfg.swa_window),
 			pos,
 			cfg.scale,
+			false,
 		)
 	}
 }
@@ -594,7 +614,9 @@ gqa_attention_cached_f32 :: proc(
 	kv_dim, start_row, n_tokens: int,
 	cfg: Attention_Config,
 	pool: ^tensor.Thread_Pool = nil,
+	bidirectional_scopes: []i32 = nil,
 ) {
+	assert(len(bidirectional_scopes) == 0 || (start_row == 0 && len(bidirectional_scopes) == n_tokens))
 	assert(kv_dim >= cfg.n_head_kv*cfg.head_dim, "cache row is too short")
 	assert(start_row >= 0 && n_tokens >= 0, "invalid query range")
 	assert(len(q) >= n_tokens*cfg.n_head*cfg.head_dim, "q is too short")
@@ -611,7 +633,7 @@ gqa_attention_cached_f32 :: proc(
 		k_data  = slice.reinterpret([]u8, k),
 		v_data  = slice.reinterpret([]u8, v),
 	}
-	attention_cached(out, q, &cache, start_row, n_tokens, cfg, pool)
+	attention_cached(out, q, &cache, start_row, n_tokens, cfg, pool, bidirectional_scopes)
 }
 
 @(private)
@@ -621,8 +643,10 @@ attention_cached :: proc(
 	start_pos, n_tokens: int,
 	cfg: Attention_Config,
 	pool: ^tensor.Thread_Pool,
+	scopes: []i32 = nil,
 ) {
 	job := Attention_Prefill_Job {
+		scopes    = cfg.swa_window == 0 ? scopes : nil,
 		out       = out,
 		q         = q,
 		cache     = cache,

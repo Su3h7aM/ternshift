@@ -1,6 +1,6 @@
 # d1-2B decision model: implementation spec
 
-Status: research only, no engine code yet. Sources: the d1-2B-GGUF model card
+Status: CPU decision forward implemented. Sources: the d1-2B-GGUF model card
 (<https://huggingface.co/LiquidAI/d1-2B-GGUF>), <https://huggingface.co/LiquidAI/d1-2B>,
 llama.cpp at commit `2d69dd657` (post b13415; GGUF support since b11960),
 <https://github.com/spelabs-ai/tstt> (checked: it is a speech-to-text engine, no d1 code;
@@ -33,11 +33,11 @@ New keys versus a generative LFM3 file, and what ternshift's loader does today:
 
 | Key | Value | ternshift today |
 |---|---|---|
-| `lfm3.attention.causal` | `false` | **ignored — wrong.** Must be read (`LFM3_Config` has no such field). |
-| `lfm3.decision.type` | `"lfm3-d1"` | ignored. This is the on/off switch for the endpoint. |
-| `lfm3.decision.temperature.choice` | `1.3373984098434448` | ignored. |
-| `lfm3.decision.temperature.noul` | `1.3373984098434448` | ignored. |
-| `lfm3.decision.temperature.score` | `1.3373984098434448` | ignored. |
+| `lfm3.attention.causal` | `false` | `LFM3_Config.causal` |
+| `lfm3.decision.type` | `"lfm3-d1"` | `decision_type` |
+| `lfm3.decision.temperature.choice` | `1.3373984098434448` | `decision_temperature_choice` |
+| `lfm3.decision.temperature.noul` | `1.3373984098434448` | `decision_temperature_noul` |
+| `lfm3.decision.temperature.score` | `1.3373984098434448` | `decision_temperature_score` |
 | `tokenizer.chat_template.systemone` | see §2.1 | ignored (ternshift renders LFM3 prompts in `src/chat/template.odin`, no Jinja). |
 | `tokenizer.chat_templates` | `["systemone"]` | ignored. |
 
@@ -76,8 +76,7 @@ for it (dtypes come from the tensor table):
 - `ffn_down.weight` is Q6_K in layers `0,1,2,5,8,11,14,17,20,21,22,23`, else Q4_K.
 - `attn_v.weight` is Q6_K in layers `2,8,14,20,22`, else Q4_K.
 
-`general.file_type=15` (Q4_K_M). Conclusion: `lfm3_weights_load` accepts this
-file today except that it silently ignores the decision/causal keys.
+`general.file_type=15` (Q4_K_M). `lfm3_weights_load` accepts this file.
 
 ### 1.3 mmproj metadata and tensors
 
@@ -178,10 +177,11 @@ QUESTION:\n<q2 prompt tail>...                              <- q2 read at its la
 Each question after the first is appended as `QUESTION:\n` (+ its lone-prompt
 suffix, tokenized separately so BPE never merges across the boundary), and
 carries a per-token **attention scope** id (`task.decision.attn_scope`):
-scope 0 is the shared head (media + state + q1), scope `k+1` is question k.
-In the graph (`src/llama-graph.cpp:fill_mask`) tokens only attend within the
-same scope (scope 0 attends to everything from scope 0), so questions cannot
-see each other but every question sees the state. `set_size` (1 = one prompt
+scope 0 covers the shared head through the first `QUESTION:\n` header.
+Question k's suffix has scope k (one-based), including its header after q1.
+Full attention (`src/llama-graph.cpp:fill_mask`) allows a key exactly when
+`q_scope == 0 || k_scope == 0 || q_scope == k_scope`. Shared queries see
+all questions. `set_size` (1 = one prompt
 per question, the simple case) and shrinking to fit `--ubatch-size` are also
 supported; answers change slightly with set size because the packed context
 changes — the reference behaviour at the default 16 is the golden (§5).
@@ -189,11 +189,10 @@ changes — the reference behaviour at the default 16 is the golden (§5).
 The graph itself is noncausal (`src/models/lfm3.cpp:graph<true>`,
 `LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY`):
 
-- Full-attention layers: bidirectional within the scope (no future mask).
-- SWA layers: stay **causal** with the 256 window.
-- ShortConv layers: **centered** — `src/models/lfm-base.cpp:build_lfm_shortconv`
-  (decision overload) pads 3 columns left and 3 right instead of prepending
-  state, so each position also reads 3 future positions.
+- Full-attention layers use the bidirectional mask above.
+- SWA layers stay **causal** with the 256 window and ignore scopes.
+- ShortConv layers are **causal**. Each starts with six zero columns per set.
+  History continues across question boundaries and ends with the set.
 - No KV cache / recurrent state: the whole prompt is one batch
   (`build_attn_inp_no_cache`), no batching of concurrent requests, logits kept
   for at most 256 positions.
@@ -407,24 +406,11 @@ flat `[raw,cal,...]` arrays if present). Validate: decision type without
 keep working). Tests: synthetic-header config parse via existing GGUF test
 helpers; real-file load in `--models` mode.
 
-**P1 — CPU noncausal forward + readout (text only, one question per prompt).**
-New `src/model/lfm3_decision.odin`; touch `src/model/lfm3_forward.odin`,
-`src/cpu/attention.odin`, `src/cpu/shortconv.odin`:
-
-- Stateless batch entry `lfm3_decision_forward` (no `LFM3_State` advance):
-  whole prompt tokenized, zero ShortConv history, KV built in-arena.
-- ShortConv centered: new `shortconv_centered_prefill` — window = 3 zero/tap
-  columns left + sequence + 3 zero columns right (l_cache 7), `y_t` uses taps
-  `t-3..t+3`. Must equal the causal kernel fed with explicit padding.
-- Full attention bidirectional within scope: new attention mode (flag on
-  `cpu.attention_config` or a separate packed kernel) where every query row
-  attends to all keys in its scope; SWA layers reuse the existing causal
-  windowed kernel unchanged.
-- Logits only at requested positions: extend the `.All` mode with a position
-  list (or compute `.All` and slice — simpler first cut, 256 positions max
-  upstream but simpler to materialize all logits for one prompt).
-- Readout helper: given token groups (`[][]i32`) and positions, `scores[i] =
-  max logit in group i` — the exact upstream extraction.
+**P1 — CPU noncausal forward + readout (packed text sets).**
+`src/model/lfm3_decision.odin` runs one set with the masks in §2.3 and
+uses the current layer's K/V rows directly. It gathers requested hidden
+rows before output normalization and vocabulary projection. The caller
+owns the returned row-major logits and releases them with `delete`.
 
 **P2 — prompt + answer semantics.** New package `src/decision/`
 (`doc.odin`, `request.odin`, `prompt.odin`, `answer.odin`, tests):
@@ -450,7 +436,7 @@ rejected until P5. Also gate `serve_prefill` checkpoint reuse off for decision
 prompts (packed scopes make prefix caching unsound in general).
 
 **P4 — Vulkan.** `src/model/lfm3_vk*.odin`: noncausal variant of the LFM3
-prefill graph — bidirectional full-attention masks within scopes, centered
+prefill graph — bidirectional full-attention masks within scopes, causal
 ShortConv taps, logits at readout positions only. Reuse the shared-kernel
 parts per `AGENTS.md` (extend, don't fork, wherever the mask/padding is the
 only difference). CPU-native first; Vulkan lands when CPU matches goldens.
@@ -473,7 +459,7 @@ Tests to write:
   noul, underscore keys, JSON instructions, `d1_break` on a fake special token);
   label-group selection with a stub tokenizer; softmax/temperature, median/
   mean/argmax readouts, abstain rule, confidence = max-prob, calibration
-  interpolation incl. flat ends; centered-ShortConv vs naive reference;
+  interpolation incl. flat ends; causal ShortConv isolation across sets;
   bidirectional attention vs naive reference; request validation errors.
 - Model tests (`--models`, gated, `src/modeldir`): add
   `D1_RELS`/`D1_MMPROJ_RELS` (`LiquidAI/d1-2B-GGUF/d1-2B-Q4_K_M.gguf` style
@@ -564,6 +550,6 @@ Startup log confirms the gates: `decision model type: lfm3-d1` and
    behaviour, not for numerics. Ternshift should pick one budget rule and
    document it.
 6. Vulkan: whether the existing LFM3 VK prefill can express scope-masked
-   bidirectional attention and centered ShortConv by parameterization, or
+   bidirectional attention and causal ShortConv by parameterization, or
    needs a separate graph — to settle in P4 with a measurement, per
    `AGENTS.md` shared-kernel rules.

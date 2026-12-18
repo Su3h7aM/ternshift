@@ -19,6 +19,8 @@
 //   - `lfm3_weights.odin`: `LFM3_Config` parsed from GGUF metadata,
 //     `LFM3_Layer_Kind`, zero-copy `Tensor_View`, and `LFM3_Weights`, which
 //     validates every one of the 287 LFM3 tensors before returning.
+//   - `lfm3_decision.odin` runs a stateless set and returns caller-owned
+//     logits in readout order, with one vocabulary row per position.
 //   - `lfm3_state.odin`: `LFM3_State`, the KV caches, ShortConv histories and
 //     activation scratch sized once for a maximum sequence length, plus the
 //     cache and history helpers a forward pass uses.

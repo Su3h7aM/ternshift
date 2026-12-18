@@ -325,6 +325,7 @@ forward_pass :: proc(
 	swa_v: []f32 = nil,
 	embed_spans: []Embedding_Span = nil,
 	last_hidden: []f32 = nil,
+	decision: ^Decision_Set = nil,
 ) -> (logits: []f32, err: cpu.Matmul_Error) {
 	cfg := &w.cfg
 	count := len(tokens)
@@ -335,8 +336,10 @@ forward_pass :: proc(
 	rope_rot := cfg.rope_dim
 
 	ensure(rows.count == count, "the activation rows must cover every token")
-	ensure(start_pos + count <= state.max_seq, "the pass exceeds the state sequence budget")
-	ensure(len(state.kv) == cfg.block_count, "the state does not match the model")
+	if decision == nil {
+		ensure(start_pos + count <= state.max_seq, "the pass exceeds the state sequence budget")
+		ensure(len(state.kv) == cfg.block_count, "the state does not match the model")
+	}
 
 	kernels := Kernels{scratch = scratch, pool = pool, count = count}
 	if count > 1 {
@@ -378,10 +381,17 @@ forward_pass :: proc(
 			project(&kernels, rows.bcx, rows.h, layer.shortconv_in_proj) or_return
 			kernel, kernel_ok := float_vector(layer.shortconv_conv)
 			ensure(kernel_ok, "the ShortConv kernel must be F32")
+			history, taps: []f32
+			if decision != nil {
+				history, taps = decision.history, decision.taps
+				mem.zero_slice(history)
+			} else {
+				history, taps = state.conv[layer_index].state, state.scratch.conv_weight
+			}
 			shortconv_rows(
-				state.conv[layer_index].state,
+				history,
 				kernel,
-				state.scratch.conv_weight,
+				taps,
 				rows.bcx,
 				rows.conv_out,
 				count,
@@ -423,8 +433,16 @@ forward_pass :: proc(
 				count,
 			)
 
+			cache: ^LFM3_KV_Cache
+			scopes: []i32
+			if decision != nil {
+				scopes = decision.scopes
+			} else {
+				cache = &state.kv[layer_index]
+			}
 			attention_rows(
-				cache = &state.kv[layer_index],
+				cache = cache,
+				scopes = scopes,
 				q = rows.q,
 				k = rows.k[:count*kv_dim],
 				v = rows.v[:count*kv_dim],
@@ -501,7 +519,9 @@ forward_pass :: proc(
 		project(&kernels, dst, rows.x, w.output) or_return
 		logits = dst
 	}
-	state.pos = start_pos + count
+	if state != nil {
+		state.pos = start_pos + count
+	}
 	return logits, .None
 }
 
@@ -515,8 +535,13 @@ attention_rows :: proc(
 	sliding_window: int,
 	staging_k, staging_v: []f32,
 	pool: ^tensor.Thread_Pool,
+	scopes: []i32 = nil,
 ) {
 	cfg := cpu.attention_config(heads, kv_heads, head_dim, sliding_window)
+	if len(scopes) > 0 {
+		cpu.gqa_attention_cached_f32(out, q, k, v, kv_heads*head_dim, 0, count, cfg, pool, scopes)
+		return
+	}
 	kv_dim := cache.dim
 	if cache.k_data != nil || cache.v_data != nil {
 		keys := cpu.KV_Rows{cache.k_type, cache.k_data, cache.k}
