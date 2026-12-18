@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/base64"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -230,6 +231,41 @@ realtime_jfk_speech_to_speech :: proc(t: ^testing.T, device: Device) {
 	if _, ok := rt_wait_for(&client, "session.created", 10 * time.Second); !testing.expectf(t, ok, "session.created: last_type=%q last_error=%q", client.last_type, client.last_error) {
 		return
 	}
+	// An idle WebSocket session must not hold the generation worker: a second
+	// connection and its request have to complete while the first one is idle.
+	concurrent: Realtime_Test_Client
+	if !testing.expect(t, rt_connect(ts.port, &concurrent), "second websocket connects") {
+		return
+	}
+	defer {
+		net.close(concurrent.socket)
+		delete(concurrent.buffer)
+	}
+	if _, ok := rt_wait_for(&concurrent, "session.created", 10 * time.Second); !testing.expect(t, ok, "concurrent session.created") {
+		return
+	}
+	testing.expect(t, rt_client_send_event(&concurrent, `{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"text","text":"Hi."}]}}`))
+	if _, ok := rt_wait_for(&concurrent, "conversation.item.created", 10 * time.Second); !testing.expect(t, ok, "concurrent item") {
+		return
+	}
+	testing.expect(t, rt_client_send_event(&concurrent, `{"type":"response.create","response":{"max_output_tokens":1}}`))
+	concurrent_done := false
+	for {
+		event, event_ok := rt_client_read_event(&concurrent, 120 * time.Second)
+		if !event_ok {
+			break
+		}
+		type_name, _ := rt_event_type(event)
+		if type_name == "response.done" {
+			concurrent_done = true
+			break
+		}
+		if type_name == "error" {
+			concurrent.last_error = event
+			break
+		}
+	}
+	testing.expectf(t, concurrent_done, "concurrent response.done (error %q)", concurrent.last_error)
 	update := `{"type":"session.update","session":{"instructions":"Respond with interleaved text and audio.","audio":{"input":{"format":{"type":"audio/pcm","rate":16000}},"output":{"voice":"female","language":"en"}}}}`
 	testing.expect(t, rt_client_send_event(&client, update))
 	if _, ok := rt_wait_for(&client, "session.updated", 10 * time.Second); !testing.expect(t, ok, "session.updated") {
@@ -371,4 +407,38 @@ serve_routes_realtime :: proc(t: ^testing.T) {
 	testing.expect_value(t, serve_kind_refusal(&state, .Realtime), "")
 	state.config.decision_type = SERVE_DECISION_TYPE
 	testing.expect(t, strings.contains(serve_kind_refusal(&state, .Realtime), "/v1/systemone"))
+}
+
+@(test)
+realtime_release_frees_and_commit_returns_count :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	rt := new(Realtime_Connection, alloc)
+	rt.allocator = alloc
+	rt.refs = 1
+	rt.input_rate = 16000
+	rt.session_id = strings.clone("sess_test", alloc)
+	rt.instructions = strings.clone("inst", alloc)
+	rt.voice = strings.clone("v", alloc)
+	rt.language = strings.clone("en", alloc)
+	rt.session_instructions = strings.clone("inst", alloc)
+	rt.pcm = make([dynamic]u8, alloc)
+	rt.items = make([dynamic]Realtime_Item, alloc)
+
+	append(&rt.pcm, 0, 0, 1, 0)
+	count, failure := realtime_commit_pcm(rt)
+	testing.expect_value(t, failure, "")
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, len(rt.items), 1)
+
+	realtime_retain(rt)
+	realtime_release(rt)
+	testing.expect(t, len(track.allocation_map) > 0, "still retained after first release")
+
+	realtime_release(rt)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

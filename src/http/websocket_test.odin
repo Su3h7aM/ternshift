@@ -2,6 +2,7 @@
 package http
 
 import "base:runtime"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -307,4 +308,84 @@ websocket_server_echoes_fragments_ping_and_closes :: proc(t: ^testing.T) {
 	testing.expect_value(t, fixture.user.messages[0], "hello")
 	testing.expect_value(t, fixture.user.messages[1], "fragment")
 	testing.expect(t, fixture.user.closed)
+}
+
+@(test)
+websocket_pipelined_close_with_handshake_ends_cleanly :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	fixture: WebSocket_Fixture
+	if !ws_fixture_start(t, &fixture) {
+		return
+	}
+	defer ws_fixture_stop(&fixture)
+	socket, dial_err := net.dial_tcp_from_endpoint(fixture.endpoint)
+	if !testing.expect(t, dial_err == nil, "dial") {
+		return
+	}
+	defer net.close(socket)
+	net.set_option(socket, .Receive_Timeout, 5 * time.Second)
+	net.set_option(socket, .Send_Timeout, 5 * time.Second)
+
+	handshake := "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	key := [4]u8{0x12, 0x34, 0x56, 0x78}
+	close_frame, _ := websocket_frame_encode([]u8{0x03, 0xE8}, .Close, true, key, context.temp_allocator)
+	combined := make([]u8, len(handshake) + len(close_frame))
+	copy(combined, transmute([]u8)handshake)
+	copy(combined[len(handshake):], close_frame)
+	testing.expect(t, ws_client_send(socket, combined))
+
+	head: [2048]u8
+	head_len := 0
+	for {
+		count, recv_err := net.recv_tcp(socket, head[head_len:])
+		if recv_err != nil || count <= 0 {
+			break
+		}
+		head_len += count
+		if strings.contains(string(head[:head_len]), "\r\n\r\n") {
+			break
+		}
+	}
+	head_text := string(head[:head_len])
+	testing.expectf(t, strings.has_prefix(head_text, "HTTP/1.1 101 "), "upgrade response: %q", head_text)
+	buffer: [dynamic]u8
+	defer delete(buffer)
+	head_end := strings.index(head_text, "\r\n\r\n")
+	if head_end >= 0 && head_end + 4 < head_len {
+		append(&buffer, ..head[head_end + 4:head_len])
+	}
+	closed, closed_ok := ws_client_read_frame(socket, &buffer)
+	testing.expect(t, closed_ok)
+	testing.expect_value(t, closed.opcode, WebSocket_Opcode.Close)
+	ws_fixture_stop(&fixture)
+	testing.expect(t, fixture.user.closed)
+}
+
+@(test)
+websocket_release_frees_on_last_ref :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	ws := new(WebSocket, alloc)
+	ws.allocator = alloc
+	ws.refs.raw = 1
+	ws.pending = make([dynamic]u8, alloc)
+	append(&ws.pending, 1, 2, 3)
+	ws.sending = make([dynamic]u8, alloc)
+	append(&ws.sending, 4, 5)
+	ws.input = make([dynamic]u8, alloc)
+	append(&ws.input, 6)
+	ws.fragments = make([dynamic]u8, alloc)
+	append(&ws.fragments, 7)
+
+	websocket_retain(ws)
+	websocket_release(ws)
+	testing.expect(t, len(track.allocation_map) > 0, "still retained after first release")
+
+	websocket_release(ws)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

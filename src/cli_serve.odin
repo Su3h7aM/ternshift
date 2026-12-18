@@ -144,6 +144,9 @@ Serve_State :: struct {
 	// and Inkling-2 writes all its message syntax in control tokens; decoding
 	// leaves those out, but the output parser needs to see them.
 	tag_text:   map[i32]string,
+	// session_serial changes whenever a job mutates the engine session, so a
+	// realtime session cache can tell whether its KV state is still current.
+	session_serial: u64,
 }
 
 // SERVE_OUTPUT_TAGS are the template tags the output parser reads.
@@ -1144,6 +1147,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		realtime_run_job(state, job)
 		return
 	}
+	state.session_serial += 1
 	if job.kind == .Decision {
 		serve_run_decision(state, job)
 		return

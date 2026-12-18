@@ -277,6 +277,9 @@ LFM3A_Gen :: struct {
 	// sink is the codec seam (codes -> PCM); nil collects codes only.
 	sink:         proc(user: rawptr, codes: []i32, flush: bool) -> bool,
 	sink_user:    rawptr,
+	// on_text receives every sampled text token, including control tokens.
+	on_text:      proc(user: rawptr, token: i32),
+	on_text_user: rawptr,
 }
 
 // LFM3A_Cpu_Gen is the former CPU-only name of `LFM3A_Gen`.
@@ -370,6 +373,9 @@ lfm3a_gen_io :: proc(g: ^LFM3A_Gen) -> LFM3A_Gen_IO {
 			token = sample(g.text_sampler, logits, g.text_recent[:])
 		}
 		append(&g.text_recent, token)
+		if g.on_text != nil {
+			g.on_text(g.on_text_user, token)
+		}
 		return token
 	}
 	codes :: proc(user: rawptr, codes: []i32, flush: bool) -> bool {

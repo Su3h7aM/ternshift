@@ -6,16 +6,13 @@ import "core:fmt"
 import "core:math/rand"
 import "core:mem"
 import "core:mem/virtual"
-import "core:nbio"
 import "core:strings"
 import "core:sync"
 import "core:time"
 import chat "./chat"
-import cpu "./cpu"
 import http "./http"
 import mmproj "./mmproj"
 import model "./model"
-import tensor "./tensor"
 import tokenizer "./tokenizer"
 
 // Realtime speech-to-speech over the OpenAI Realtime event shape: one WebSocket
@@ -29,16 +26,6 @@ REALTIME_DEFAULT_INSTRUCTIONS :: "Respond with interleaved text and audio."
 REALTIME_MAX_AUDIO_BYTES :: 32 * mem.Megabyte
 REALTIME_MAX_ITEMS :: 256
 
-Realtime_Command_Kind :: enum u8 {
-	Message,
-	Closed,
-}
-
-Realtime_Command :: struct {
-	kind: Realtime_Command_Kind,
-	data: []u8,
-}
-
 Realtime_Item :: struct {
 	role:      string,
 	text:      string,
@@ -50,12 +37,10 @@ Realtime_Connection :: struct {
 	ws:           ^http.WebSocket,
 	state:        ^Serve_State,
 	mutex:        sync.Mutex,
-	cond:         sync.Cond,
-	queue:        [dynamic]Realtime_Command,
+	id_mutex:     sync.Mutex,
 	closed:       bool,
 	refs:         int,
-	owns_ws:      bool,
-	// Session fields (worker thread writes; callbacks only read closed).
+	// Session fields (server thread writes under mutex; worker snapshots).
 	session_id:   string,
 	instructions: string,
 	voice:        string,
@@ -66,24 +51,33 @@ Realtime_Connection :: struct {
 	response_seq: u64,
 	event_seq:    u64,
 	max_output_tokens: int,
+	// Worker-owned incremental LFM3 session cache. The engine keeps the
+	// generated slots; the next turn only appends the closing boundary and
+	// the new items.
+	session_valid:        bool,
+	session_serial:       u64,
+	session_pos:          int,
+	session_items:        int,
+	session_instructions: string,
 }
 
-@(private = "file")
+@(private)
 realtime_retain :: proc(rt: ^Realtime_Connection) {
 	sync.atomic_add(&rt.refs, 1)
 }
 
-@(private = "file")
+@(private)
 realtime_release :: proc(rt: ^Realtime_Connection) {
-	remaining := sync.atomic_sub(&rt.refs, 1)
-	if remaining != 0 {
+	previous := sync.atomic_sub(&rt.refs, 1)
+	if previous != 1 {
 		return
 	}
 	allocator := rt.allocator
-	for cmd in rt.queue {
-		delete(cmd.data, allocator)
+	if rt.ws != nil {
+		http.websocket_release(rt.ws)
+		rt.ws = nil
 	}
-	delete(rt.queue)
+	delete(rt.session_instructions, allocator)
 	for item in rt.items {
 		delete(item.role, allocator)
 		delete(item.text, allocator)
@@ -101,23 +95,16 @@ realtime_release :: proc(rt: ^Realtime_Connection) {
 @(private = "file")
 realtime_on_message :: proc(user_data: rawptr, opcode: http.WebSocket_Opcode, payload: []u8) {
 	rt := (^Realtime_Connection)(user_data)
-	if opcode != .Text {
+	if opcode != .Text || rt.state == nil {
 		return
 	}
-	data := make([]u8, len(payload), rt.allocator)
-	if data == nil && len(payload) > 0 {
-		return
-	}
-	copy(data, payload)
 	sync.mutex_lock(&rt.mutex)
-	if rt.closed {
-		sync.mutex_unlock(&rt.mutex)
-		delete(data, rt.allocator)
+	closed := rt.closed
+	sync.mutex_unlock(&rt.mutex)
+	if closed {
 		return
 	}
-	append(&rt.queue, Realtime_Command{kind = .Message, data = data})
-	sync.cond_signal(&rt.cond)
-	sync.mutex_unlock(&rt.mutex)
+	realtime_process_event(rt.state, rt, string(payload))
 }
 
 @(private = "file")
@@ -125,31 +112,18 @@ realtime_on_close :: proc(user_data: rawptr) {
 	rt := (^Realtime_Connection)(user_data)
 	sync.mutex_lock(&rt.mutex)
 	rt.closed = true
-	sync.cond_broadcast(&rt.cond)
 	sync.mutex_unlock(&rt.mutex)
 	realtime_release(rt)
 }
 
 @(private = "file")
-realtime_next_command :: proc(rt: ^Realtime_Connection) -> (cmd: Realtime_Command, ok: bool) {
-	sync.mutex_lock(&rt.mutex)
-	defer sync.mutex_unlock(&rt.mutex)
-	for {
-		if rt.closed {
-			return {}, false
-		}
-		if len(rt.queue) > 0 {
-			cmd = pop_front(&rt.queue)
-			return cmd, true
-		}
-		sync.cond_wait(&rt.cond, &rt.mutex)
-	}
-}
-
-@(private = "file")
 realtime_event_id :: proc(rt: ^Realtime_Connection, allocator := context.temp_allocator) -> string {
+	sync.mutex_lock(&rt.id_mutex)
 	rt.event_seq += 1
-	return fmt.aprintf("event_%d_%d", rt.response_seq, rt.event_seq, allocator = allocator)
+	seq := rt.event_seq
+	response_seq := rt.response_seq
+	sync.mutex_unlock(&rt.id_mutex)
+	return fmt.aprintf("event_%d_%d", response_seq, seq, allocator = allocator)
 }
 
 @(private = "file")
@@ -350,22 +324,6 @@ realtime_sink_codes :: proc(user_data: rawptr, codes: []i32, flush: bool) -> boo
 	return realtime_sink_emit(s, out[:written])
 }
 
-Realtime_Gen :: struct {
-	backend:  model.LFM3A_Gen_Backend,
-	w:        ^model.LFM3_Weights,
-	state:    ^model.LFM3_State,
-	scratch:  ^cpu.Scratch,
-	pool:     ^tensor.Thread_Pool,
-	vk:       ^model.LFM3_Vk_Executor,
-	vk_gen:   ^model.LFM3A_Vk_Engine,
-	pos:      int,
-	depth:    ^mmproj.LFM3A_Depth,
-	rng:      mmproj.MT19937,
-	sampling: mmproj.LFM3A_Depth_Sampling,
-	sink:     ^Realtime_Sink,
-	text:     ^Realtime_Text_State,
-}
-
 Realtime_Text_State :: struct {
 	rt:          ^Realtime_Connection,
 	tokenizer:   ^tokenizer.Tokenizer,
@@ -375,72 +333,6 @@ Realtime_Text_State :: struct {
 	transcript:  strings.Builder,
 	failed:      bool,
 	started:     time.Tick,
-}
-
-@(private = "file")
-realtime_gen_io :: proc(g: ^Realtime_Gen) -> model.LFM3A_Gen_IO {
-	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32, compute_logits: bool) -> ([]f32, bool) {
-		g := (^Realtime_Gen)(user)
-		if g.backend == .Vk {
-			if g.vk == nil || g.pos < 0 || g.pos >= g.vk.max_seq {
-				return nil, false
-			}
-			ids := [1]u32{row != nil ? 0 : u32(token)}
-			input := model.Multimodal_Input{tokens = ids[:]}
-			spans: [1]model.Embedding_Span
-			if row != nil {
-				spans[0] = {start = 0, count = 1, rows = row}
-				input.embed_spans = spans[:]
-			}
-			step_logits, err := model.lfm3_vk_forward_multimodal(g.vk, input, g.pos, compute_logits, hidden)
-			if err != .None {
-				return nil, false
-			}
-			g.pos += 1
-			return step_logits, true
-		}
-		if g.state.pos >= g.state.max_seq {
-			return nil, false
-		}
-		spans: [1]model.Embedding_Span
-		embed: []model.Embedding_Span
-		if row != nil {
-			spans[0] = {start = 0, count = 1, rows = row}
-			embed = spans[:]
-		}
-		return model.lfm3_forward_token(
-			g.w, g.state, g.scratch, g.pool, token, g.state.pos, compute_logits, embed, hidden,
-		), true
-	}
-	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
-		g := (^Realtime_Gen)(user)
-		if g.vk_gen != nil {
-			is_eos, err := model.lfm3a_vk_depth_sample_frame(g.vk_gen, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing)
-			return is_eos, err == .None
-		}
-		is_eos, err := mmproj.lfm3a_depth_sample_frame(
-			g.depth, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing,
-		)
-		return is_eos, err == .None
-	}
-	sample_text :: proc(user: rawptr, logits: []f32) -> i32 {
-		g := (^Realtime_Gen)(user)
-		token: i32 = -1
-		best := f32(-max(f32))
-		for value, index in logits {
-			if value > best {
-				best = value
-				token = i32(index)
-			}
-		}
-		realtime_text_delta(g.text, token)
-		return token
-	}
-	codes :: proc(user: rawptr, codes: []i32, flush: bool) -> bool {
-		g := (^Realtime_Gen)(user)
-		return realtime_sink_codes(g.sink, codes, flush)
-	}
-	return {user = g, forward = forward, frame = frame_impl, sample_text = sample_text, codes = codes}
 }
 
 @(private = "file")
@@ -466,14 +358,20 @@ realtime_text_delta :: proc(ts: ^Realtime_Text_State, token: i32) {
 	}
 }
 
+@(private = "file")
+realtime_state_on_text :: proc(user: rawptr, token: i32) {
+	realtime_text_delta((^Realtime_Text_State)(user), token)
+}
+
 @(private)
-realtime_commit_pcm :: proc(rt: ^Realtime_Connection) -> string {
+realtime_commit_pcm :: proc(rt: ^Realtime_Connection) -> (item_count: int, failure: string) {
+	sync.guard(&rt.mutex)
 	if len(rt.pcm) == 0 {
-		return ""
+		return len(rt.items), ""
 	}
 	if len(rt.pcm) % 2 != 0 {
 		clear(&rt.pcm)
-		return "input audio is not whole PCM16 samples"
+		return len(rt.items), "input audio is not whole PCM16 samples"
 	}
 	count := len(rt.pcm) / 2
 	samples := make([]f32, count, context.temp_allocator)
@@ -485,26 +383,26 @@ realtime_commit_pcm :: proc(rt: ^Realtime_Connection) -> string {
 	if rt.input_rate != 16000 {
 		out, err := mmproj.resample_sinc(samples, rt.input_rate, 16000, context.temp_allocator)
 		if err != .None {
-			return fmt.tprintf("cannot resample input audio at %d Hz: %v", rt.input_rate, err)
+			return len(rt.items), fmt.tprintf("cannot resample input audio at %d Hz: %v", rt.input_rate, err)
 		}
 		samples = out
 	}
 	if len(samples) == 0 {
-		return "the input audio buffer is empty"
+		return len(rt.items), "the input audio buffer is empty"
 	}
 	wav, wav_err := mmproj.encode_wav_pcm16(samples, 16000, context.temp_allocator)
 	if wav_err != .None {
-		return fmt.tprintf("cannot encode input audio: %v", wav_err)
+		return len(rt.items), fmt.tprintf("cannot encode input audio: %v", wav_err)
 	}
 	if len(rt.items) >= REALTIME_MAX_ITEMS {
-		return "the conversation has too many items"
+		return len(rt.items), "the conversation has too many items"
 	}
 	append(&rt.items, Realtime_Item{
 		role = strings.clone("user", rt.allocator),
 		text = strings.clone("", rt.allocator),
 		audio_wav = strings.clone(string(wav), rt.allocator),
 	})
-	return ""
+	return len(rt.items), ""
 }
 
 @(private = "file")
@@ -516,8 +414,9 @@ realtime_next_mixed_slots :: proc(rt: ^Realtime_Connection, requested: int) -> i
 }
 
 // realtime_generate_response runs one assistant turn: build the conversation
-// prompt, prefill the audio encoder and LLM, then stream the mixed text/audio
-// generation as Realtime events.
+// prompt (or only the new suffix on the incremental session path), prefill the
+// audio encoder and LLM, then stream the mixed text/audio generation as
+// Realtime events.
 @(private)
 realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection, requested_slots: int) {
 	session := state.session
@@ -531,7 +430,17 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		realtime_send_error(rt, "realtime speech requires an LFM3 CPU or Vulkan engine")
 		return
 	}
-	if len(rt.items) == 0 {
+	sync.mutex_lock(&rt.mutex)
+	if rt.closed {
+		sync.mutex_unlock(&rt.mutex)
+		return
+	}
+	instructions := strings.clone(rt.instructions, context.temp_allocator)
+	items_copy := make([]Realtime_Item, len(rt.items), context.temp_allocator)
+	copy(items_copy, rt.items[:])
+	base_items := len(items_copy)
+	sync.mutex_unlock(&rt.mutex)
+	if base_items == 0 {
 		realtime_send_error(rt, "response.create needs a conversation item or committed audio")
 		return
 	}
@@ -560,20 +469,16 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		return
 	}
 
-	rt.response_seq += 1
-	response_id := fmt.aprintf("resp_%d", rt.response_seq, allocator = rt.allocator)
-	defer delete(response_id, rt.allocator)
-	item_id := fmt.aprintf("item_%d", rt.response_seq, allocator = rt.allocator)
-	defer delete(item_id, rt.allocator)
-
-	// Build the chat messages from the stored conversation. Audio items keep
-	// their 16 kHz WAV for `prepare_audio_prompt`; render only needs a marker.
-	messages := make([dynamic]chat.Message, context.temp_allocator)
-	audio_wavs := make([dynamic]string, context.temp_allocator)
-	if rt.instructions != "" {
-		append(&messages, chat.Message{role = "system", content_kind = .Text, text = rt.instructions})
+	serial_now := state.session_serial
+	fresh := !rt.session_valid || rt.session_serial != serial_now ||
+		rt.session_items > base_items || rt.session_instructions != instructions
+	if fresh {
+		rt.session_valid = false
 	}
-	for item in rt.items {
+
+	append_item_messages :: proc(
+		messages: ^[dynamic]chat.Message, audio_wavs: ^[dynamic]string, item: Realtime_Item,
+	) {
 		if item.audio_wav != "" {
 			parts := make([dynamic]chat.Content_Part, context.temp_allocator)
 			if item.text != "" {
@@ -588,59 +493,104 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 			if text != "" {
 				text = strings.concatenate({text, " "}, context.temp_allocator)
 			}
-			append(&messages, chat.Message{
+			append(messages, chat.Message{
 				role = item.role,
 				content_kind = .Parts,
 				text = text,
 				parts = parts[:],
 			})
-			append(&audio_wavs, item.audio_wav)
+			append(audio_wavs, item.audio_wav)
 		} else {
-			append(&messages, chat.Message{role = item.role, content_kind = .Text, text = item.text})
+			append(messages, chat.Message{role = item.role, content_kind = .Text, text = item.text})
 		}
 	}
-	prompt, render_failure := chat.render(
-		.Lfm3, messages[:], nil,
-		{bos = state.config.bos, omit_think = true},
-		context.temp_allocator,
-	)
-	if render_failure != "" {
-		realtime_send_error(rt, render_failure)
-		return
+
+	messages := make([dynamic]chat.Message, context.temp_allocator)
+	audio_wavs := make([dynamic]string, context.temp_allocator)
+	prompt_text: string
+	protected := make([][2]int, 0, context.temp_allocator)
+	start_pos := 0
+	if fresh {
+		if instructions != "" {
+			append(&messages, chat.Message{role = "system", content_kind = .Text, text = instructions})
+		}
+		for item in items_copy {
+			append_item_messages(&messages, &audio_wavs, item)
+		}
+		prompt, render_failure := chat.render(
+			.Lfm3, messages[:], nil,
+			{bos = state.config.bos, omit_think = true},
+			context.temp_allocator,
+		)
+		if render_failure != "" {
+			realtime_send_error(rt, render_failure)
+			return
+		}
+		prompt_text = prompt.text
+		protected = make([][2]int, len(prompt.data), context.temp_allocator)
+		for span, index in prompt.data {
+			protected[index] = {span.start, span.end}
+		}
+	} else {
+		for item in items_copy[rt.session_items:base_items] {
+			append_item_messages(&messages, &audio_wavs, item)
+		}
+		suffix, render_failure := chat.render(
+			.Lfm3, messages[:], nil,
+			{bos = "", omit_think = true},
+			context.temp_allocator,
+		)
+		if render_failure != "" {
+			realtime_send_error(rt, render_failure)
+			return
+		}
+		close_text := "<|im_end|>\n"
+		prompt_text = strings.concatenate({close_text, suffix.text}, context.temp_allocator)
+		protected = make([][2]int, len(suffix.data), context.temp_allocator)
+		for span, index in suffix.data {
+			protected[index] = {len(close_text) + span.start, len(close_text) + span.end}
+		}
+		start_pos = rt.session_pos
 	}
-	protected := make([][2]int, len(prompt.data), context.temp_allocator)
-	for span, index in prompt.data {
-		protected[index] = {span.start, span.end}
-	}
-	ids, encode_err := tokenizer.encode_protected(&session.tokenizer, prompt.text, protected)
+	ids, encode_err := tokenizer.encode_protected(&session.tokenizer, prompt_text, protected)
 	if encode_err != .None {
 		realtime_send_error(rt, "cannot tokenize the conversation")
 		return
 	}
+	defer delete(ids, context.allocator)
 	if len(ids) == 0 {
 		realtime_send_error(rt, "the conversation tokenizes to nothing")
 		return
 	}
 	vision: Image_Prompt
 	defer image_prompt_destroy(&vision)
-	total_positions := len(ids)
+	end_pos := start_pos + len(ids)
 	if len(audio_wavs) > 0 {
 		if failure := prepare_audio_prompt(&vision, session, ids, audio_wavs[:], .Raw); failure != "" {
 			realtime_send_error(rt, failure)
 			return
 		}
-		total_positions = len(vision.input.tokens)
+		end_pos = start_pos + len(vision.input.tokens)
 	}
-	if total_positions + 2 >= session.ctx {
-		realtime_send_error(rt, fmt.tprintf("the conversation needs %d positions but the context holds %d; raise --ctx", total_positions + 2, session.ctx))
+	if end_pos + 2 >= session.ctx {
+		realtime_send_error(rt, fmt.tprintf("the conversation needs %d positions but the context holds %d; raise --ctx", end_pos + 2, session.ctx))
 		return
 	}
 
-	max_slots := min(realtime_next_mixed_slots(rt, requested_slots), session.ctx - total_positions - 2)
+	max_slots := min(realtime_next_mixed_slots(rt, requested_slots), session.ctx - end_pos - 2)
 	if max_slots <= 0 {
 		realtime_send_error(rt, "no context room for a response")
 		return
 	}
+
+	sync.mutex_lock(&rt.id_mutex)
+	rt.response_seq += 1
+	response_num := rt.response_seq
+	sync.mutex_unlock(&rt.id_mutex)
+	response_id := fmt.aprintf("resp_%d", response_num, allocator = rt.allocator)
+	defer delete(response_id, rt.allocator)
+	item_id := fmt.aprintf("item_%d", response_num, allocator = rt.allocator)
+	defer delete(item_id, rt.allocator)
 
 	depth_local: mmproj.LFM3A_Depth
 	depth: ^mmproj.LFM3A_Depth
@@ -693,35 +643,40 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 
 	hidden := make([]f32, session.weights.cfg.embedding_length, context.temp_allocator)
 	logits: []f32
-	session_reset(session)
+	if fresh {
+		session_reset(session)
+	}
 	g_pos := 0
 	if is_cpu {
+		cpu_engine.state.pos = start_pos
 		if len(audio_wavs) > 0 {
 			logits, ok = model.lfm3_forward_multimodal(
 				&session.weights, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool,
 				vision.input, true, hidden,
 			)
 			if !ok {
+				rt.session_valid = false
 				realtime_send_error(rt, "cannot prefill the audio conversation")
 				return
 			}
 		} else {
 			logits = model.lfm3_forward_batch(
 				&session.weights, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool,
-				ids, 0, true, nil, hidden,
+				ids, start_pos, true, nil, hidden,
 			)
 		}
 		logits = model.lfm3_forward_token(
 			&session.weights, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool,
-			tokens.mixed_start, total_positions, true, nil, hidden,
+			tokens.mixed_start, end_pos, true, nil, hidden,
 		)
-		g_pos = total_positions + 1
+		g_pos = end_pos + 1
 	} else {
 		if len(audio_wavs) > 0 {
 			prefill_logits, prefill_err := model.lfm3_vk_forward_multimodal(
-				&vk_engine.exec, vision.input, 0, true, hidden,
+				&vk_engine.exec, vision.input, start_pos, true, hidden,
 			)
 			if prefill_err != .None {
+				rt.session_valid = false
 				realtime_send_error(rt, "cannot prefill the audio conversation")
 				return
 			}
@@ -732,9 +687,10 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 				ids_u32[index] = u32(token)
 			}
 			prefill_logits, prefill_err := model.lfm3_vk_forward_multimodal(
-				&vk_engine.exec, {tokens = ids_u32}, 0, true, hidden,
+				&vk_engine.exec, {tokens = ids_u32}, start_pos, true, hidden,
 			)
 			if prefill_err != .None {
+				rt.session_valid = false
 				realtime_send_error(rt, "cannot prefill the conversation")
 				return
 			}
@@ -742,54 +698,75 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		}
 		mixed_input := model.Multimodal_Input{tokens = []u32{u32(tokens.mixed_start)}}
 		step_logits, step_err := model.lfm3_vk_forward_multimodal(
-			&vk_engine.exec, mixed_input, total_positions, true, hidden,
+			&vk_engine.exec, mixed_input, end_pos, true, hidden,
 		)
 		if step_err != .None {
+			rt.session_valid = false
 			realtime_send_error(rt, "cannot start the mixed generation")
 			return
 		}
 		logits = step_logits
-		g_pos = total_positions + 1
+		g_pos = end_pos + 1
 	}
 
 	machine, machine_ok := model.lfm3a_gen_machine_init(tokens, tokens.mixed_start, true, .Mixed)
 	if !machine_ok {
+		rt.session_valid = false
 		realtime_send_error(rt, "cannot start the mixed generation state machine")
 		return
 	}
-	g := Realtime_Gen{
-		backend  = is_vk ? .Vk : .Cpu,
-		w        = &session.weights,
-		state    = is_cpu ? &cpu_engine.state : nil,
-		scratch  = is_cpu ? &cpu_engine.scratch : nil,
-		pool     = is_cpu ? &cpu_engine.pool : &vk_engine.pool,
-		vk       = is_vk ? &vk_engine.exec : nil,
-		vk_gen   = speech_vk,
-		pos      = g_pos,
-		depth    = depth,
-		sampling = depth.sampling,
-		sink     = &sink,
-		text     = &text_state,
+	g := model.LFM3A_Gen{
+		backend      = is_vk ? .Vk : .Cpu,
+		w            = &session.weights,
+		state        = is_cpu ? &cpu_engine.state : nil,
+		scratch      = is_cpu ? &cpu_engine.scratch : nil,
+		pool         = is_cpu ? &cpu_engine.pool : &vk_engine.pool,
+		vk           = is_vk ? &vk_engine.exec : nil,
+		vk_gen       = speech_vk,
+		pos          = g_pos,
+		depth        = depth,
+		sampling     = depth.sampling,
+		sink         = realtime_sink_codes,
+		sink_user    = &sink,
+		on_text      = realtime_state_on_text,
+		on_text_user = &text_state,
 	}
-	mmproj.mt19937_seed(&g.rng, u32(40 + rt.response_seq))
-	io := realtime_gen_io(&g)
+	mmproj.mt19937_seed(&g.rng, u32(40 + response_num))
+	io := model.lfm3a_gen_io(&g)
 	result: model.LFM3A_Gen_Result
 	result_ok := model.lfm3a_generate(&machine, io, hidden, logits, depth.n_cb, max_slots, &result, context.temp_allocator)
 	defer model.lfm3a_gen_result_destroy(&result)
 	if !result_ok || sink.failed {
+		rt.session_valid = false
 		realtime_send_error(rt, "the response generation did not finish")
 		return
 	}
 	if !realtime_sink_finish_segment(&sink) {
+		rt.session_valid = false
 		realtime_send_error(rt, "cannot decode the generated speech")
 		return
 	}
 	transcript := strings.to_string(text_state.transcript)
+	sync.mutex_lock(&rt.mutex)
+	concurrent_items := len(rt.items) != base_items
 	if transcript != "" {
 		append(&rt.items, Realtime_Item{
 			role = strings.clone("assistant", rt.allocator),
 			text = strings.clone(transcript, rt.allocator),
 		})
+	}
+	sync.mutex_unlock(&rt.mutex)
+	if concurrent_items {
+		rt.session_valid = false
+	} else {
+		rt.session_pos = g.pos
+		rt.session_items = base_items + (transcript != "" ? 1 : 0)
+		rt.session_valid = true
+		rt.session_serial = serial_now + 1
+		if rt.session_instructions != instructions {
+			delete(rt.session_instructions, rt.allocator)
+			rt.session_instructions = strings.clone(instructions, rt.allocator)
+		}
 	}
 	elapsed_ms := time.duration_seconds(time.tick_since(text_state.started)) * 1000
 	builder := strings.builder_make(context.temp_allocator)
@@ -801,7 +778,7 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 	realtime_send_json(rt, "response.done", strings.to_string(builder))
 	fmt.eprintfln(
 		"ternshift: realtime response %s finished in %.0f ms, transcript %d bytes, %d items",
-		response_id, elapsed_ms, len(transcript), len(rt.items),
+		response_id, elapsed_ms, len(transcript), base_items + (transcript != "" ? 1 : 0),
 	)
 }
 
@@ -829,6 +806,7 @@ realtime_rate_value :: proc(value: chat.Value) -> (rate: int, ok: bool) {
 
 @(private)
 realtime_handle_session_update :: proc(rt: ^Realtime_Connection, root: chat.Value) -> string {
+	sync.guard(&rt.mutex)
 	target := root
 	if nested, has_nested := chat.json_get(root, "session"); has_nested {
 		target = nested
@@ -895,13 +873,13 @@ realtime_handle_session_update :: proc(rt: ^Realtime_Connection, root: chat.Valu
 
 @(private)
 realtime_commit_with_event :: proc(rt: ^Realtime_Connection) -> bool {
-	failure := realtime_commit_pcm(rt)
+	item_count, failure := realtime_commit_pcm(rt)
 	if failure != "" {
 		realtime_send_error(rt, failure)
 		return false
 	}
 	builder := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&builder, `"item_id":"item_%d","status":"committed"`, len(rt.items))
+	fmt.sbprintf(&builder, `"item_id":"item_%d","status":"committed"`, item_count)
 	realtime_send_json(rt, "input_audio_buffer.committed", strings.to_string(builder))
 	return true
 }
@@ -944,7 +922,9 @@ realtime_handle_item_create :: proc(rt: ^Realtime_Connection, root: chat.Value) 
 	if text == "" {
 		return "`item.content` has no text"
 	}
+	sync.mutex_lock(&rt.mutex)
 	if len(rt.items) >= REALTIME_MAX_ITEMS {
+		sync.mutex_unlock(&rt.mutex)
 		return "the conversation has too many items"
 	}
 	append(&rt.items, Realtime_Item{
@@ -957,6 +937,7 @@ realtime_handle_item_create :: proc(rt: ^Realtime_Connection, root: chat.Value) 
 	strings.write_string(&created, `,"content":[{"type":"text","text":`)
 	chat.json_write_string(&created, text)
 	strings.write_string(&created, `}]}`)
+	sync.mutex_unlock(&rt.mutex)
 	realtime_send_json(rt, "conversation.item.created", strings.to_string(created))
 	return ""
 }
@@ -1024,17 +1005,23 @@ realtime_process_event :: proc(state: ^Serve_State, rt: ^Realtime_Connection, te
 			realtime_send_error(rt, "`audio` is not valid base64")
 			return
 		}
+		sync.mutex_lock(&rt.mutex)
 		if len(rt.pcm) + len(decoded) > REALTIME_MAX_AUDIO_BYTES {
+			sync.mutex_unlock(&rt.mutex)
 			realtime_send_error(rt, "the input audio buffer is too large")
 			return
 		}
-		if _, append_err := append(&rt.pcm, ..decoded); append_err != nil {
+		_, append_err := append(&rt.pcm, ..decoded)
+		sync.mutex_unlock(&rt.mutex)
+		if append_err != nil {
 			realtime_send_error(rt, "out of memory")
 		}
 	case "input_audio_buffer.commit":
 		_ = realtime_commit_with_event(rt)
 	case "input_audio_buffer.clear":
+		sync.mutex_lock(&rt.mutex)
 		clear(&rt.pcm)
+		sync.mutex_unlock(&rt.mutex)
 		realtime_send_json(rt, "input_audio_buffer.cleared", `"status":"cleared"`)
 	case "conversation.item.create":
 		if failure := realtime_handle_item_create(rt, root); failure != "" {
@@ -1047,13 +1034,13 @@ realtime_process_event :: proc(state: ^Serve_State, rt: ^Realtime_Connection, te
 			return
 		}
 		if len(rt.pcm) > 0 {
-			failure := realtime_commit_pcm(rt)
+			_, failure := realtime_commit_pcm(rt)
 			if failure != "" {
 				realtime_send_error(rt, failure)
 				return
 			}
 		}
-		realtime_generate_response(state, rt, slots)
+		realtime_enqueue_response(rt, slots)
 	case "response.cancel":
 		realtime_send_json(rt, "response.done", `"response":{"object":"realtime.response","status":"cancelled","output":[]}`)
 	case:
@@ -1062,38 +1049,17 @@ realtime_process_event :: proc(state: ^Serve_State, rt: ^Realtime_Connection, te
 }
 
 @(private)
-realtime_run_job :: proc(state: ^Serve_State, job: ^Serve_Job) {
-	rt := job.realtime
-	realtime_send_session(rt, "session.created")
-	for {
-		cmd, ok := realtime_next_command(rt)
-		if !ok {
-			break
-		}
-		if cmd.kind == .Message {
-			realtime_process_event(state, rt, string(cmd.data))
-			delete(cmd.data, rt.allocator)
-		}
-		free_all(context.temp_allocator)
+realtime_enqueue_response :: proc(rt: ^Realtime_Connection, slots: int) {
+	state := rt.state
+	if state == nil {
+		return
 	}
-	http.websocket_close(rt.ws, .Normal)
-	if rt.owns_ws && rt.ws != nil {
-		http.websocket_release(rt.ws)
-		rt.owns_ws = false
-	}
-	realtime_release(rt)
-	serve_job_free(job)
-}
-
-// serve_realtime_upgrade creates the realtime session for a GET /v1/realtime
-// upgrade, starts the WebSocket and queues a job for the generation worker.
-@(private)
-serve_realtime_upgrade :: proc(state: ^Serve_State, request: ^http.Request, response: ^http.Response) {
-	context.allocator = runtime.heap_allocator()
+	realtime_retain(rt)
 	job := new(Serve_Job, runtime.heap_allocator())
 	if arena_err := virtual.arena_init_growing(&job.arena); arena_err != nil {
 		free(job, runtime.heap_allocator())
-		serve_respond_error(response, .Internal_Server_Error, "out of memory", "server_error")
+		realtime_release(rt)
+		realtime_send_error(rt, "out of memory")
 		return
 	}
 	job.kind = .Realtime
@@ -1101,6 +1067,39 @@ serve_realtime_upgrade :: proc(state: ^Serve_State, request: ^http.Request, resp
 	job.created = time.to_unix_seconds(time.now())
 	job.model_name = state.config.model_name
 	job.id = fmt.aprintf("rt-%x", rand.uint64(), allocator = job.allocator)
+	job.realtime = rt
+	job.max_tokens = slots
+	sync.mutex_lock(&state.mutex)
+	if state.stopping {
+		sync.mutex_unlock(&state.mutex)
+		serve_job_free(job)
+		realtime_release(rt)
+		realtime_send_error(rt, "the server is shutting down")
+		return
+	}
+	append(&state.queue, job)
+	sync.cond_signal(&state.cond)
+	sync.mutex_unlock(&state.mutex)
+}
+
+@(private)
+realtime_run_job :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	rt := job.realtime
+	if rt != nil {
+		realtime_generate_response(state, rt, job.max_tokens)
+		state.session_serial += 1
+		realtime_release(rt)
+	}
+	serve_job_free(job)
+}
+
+// serve_realtime_upgrade creates the realtime session for a GET /v1/realtime
+// upgrade, sends the initial session event and starts the WebSocket. Response
+// generation is queued as a separate job per response.create so an idle
+// WebSocket never occupies the generation worker.
+@(private)
+serve_realtime_upgrade :: proc(state: ^Serve_State, request: ^http.Request, response: ^http.Response) {
+	context.allocator = runtime.heap_allocator()
 	rt := new(Realtime_Connection, runtime.heap_allocator())
 	rt.allocator = runtime.heap_allocator()
 	rt.state = state
@@ -1110,10 +1109,8 @@ serve_realtime_upgrade :: proc(state: ^Serve_State, request: ^http.Request, resp
 	rt.voice = strings.clone("female", rt.allocator)
 	rt.language = strings.clone("en", rt.allocator)
 	rt.input_rate = REALTIME_DEFAULT_RATE
-	rt.queue = make([dynamic]Realtime_Command, 0, 8, rt.allocator)
 	rt.pcm = make([dynamic]u8, rt.allocator)
 	rt.items = make([dynamic]Realtime_Item, 0, 8, rt.allocator)
-	job.realtime = rt
 	ws := http.websocket_upgrade(
 		request, response,
 		{
@@ -1125,17 +1122,9 @@ serve_realtime_upgrade :: proc(state: ^Serve_State, request: ^http.Request, resp
 	)
 	if ws == nil {
 		realtime_release(rt)
-		serve_job_free(job)
 		return
 	}
-	rt.ws = ws
-	rt.owns_ws = true
 	http.websocket_retain(ws)
-	realtime_retain(rt)
-	job.response = response
-	job.loop = nbio.current_thread_event_loop()
-	if sync.mutex_guard(&state.mutex) {
-		append(&state.queue, job)
-	}
-	sync.cond_signal(&state.cond)
+	rt.ws = ws
+	realtime_send_session(rt, "session.created")
 }

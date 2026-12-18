@@ -15,6 +15,9 @@ import "core:sync"
 WS_GUID :: "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_VERSION :: "13"
 WS_DEFAULT_MAX_MESSAGE :: 8 * mem.Megabyte
+// WS_DEFAULT_MAX_PENDING bounds frames queued from other threads while a send
+// is in flight. Overflow drops queued data and closes with 1009.
+WS_DEFAULT_MAX_PENDING :: 8 * mem.Megabyte
 
 WebSocket_Opcode :: enum u8 {
 	Continuation = 0,
@@ -287,7 +290,28 @@ WebSocket :: struct {
 	fragment_op:  WebSocket_Opcode,
 	fragmented:   bool,
 	max_message:  int,
+	max_pending:  int,
 	refs:         Atomic(int),
+}
+
+@(private)
+ws_pending_limit :: proc(ws: ^WebSocket) -> int {
+	return ws.max_pending > 0 ? ws.max_pending : WS_DEFAULT_MAX_PENDING
+}
+
+// ws_append_control_locked queues a control frame under ws.mutex, discarding
+// queued data first when the pending cap would overflow.
+@(private)
+ws_append_control_locked :: proc(ws: ^WebSocket, frame: []u8) -> bool {
+	if len(ws.pending) + len(frame) > ws_pending_limit(ws) {
+		clear(&ws.pending)
+	}
+	if _, err := append(&ws.pending, ..frame); err != nil {
+		atomic_store(&ws.failed, true)
+		return false
+	}
+	ws_schedule_locked(ws)
+	return true
 }
 
 @(private)
@@ -299,7 +323,7 @@ ws_abort_close :: proc(ws: ^WebSocket, code: WebSocket_Close_Code) {
 	}
 	sync.guard(&ws.mutex)
 	if !ws.close_sent && !ws.ended {
-		_, _ = append(&ws.pending, ..frame)
+		_ = ws_append_control_locked(ws, frame)
 		ws.close_sent = true
 		ws.closing = true
 	}
@@ -310,6 +334,27 @@ ws_abort_close :: proc(ws: ^WebSocket, code: WebSocket_Close_Code) {
 ws_queue_frame :: proc(ws: ^WebSocket, frame: []u8) -> bool {
 	sync.guard(&ws.mutex)
 	if ws.ended || ws.closing || ws.remote_close || atomic_load(&ws.failed) {
+		return false
+	}
+	if len(ws.pending) + len(frame) > ws_pending_limit(ws) {
+		if !ws.close_sent {
+			clear(&ws.pending)
+			too_big := u16(WebSocket_Close_Code.Too_Big)
+			payload := [2]u8{u8(too_big >> 8), u8(too_big)}
+			reply, err := websocket_frame_encode(payload[:], .Close, true, nil, ws.allocator)
+			if err == nil {
+				if _, aerr := append(&ws.pending, ..reply); aerr == nil {
+					ws.close_sent = true
+					ws.closing = true
+					ws_schedule_locked(ws)
+				} else {
+					atomic_store(&ws.failed, true)
+				}
+				delete(reply, ws.allocator)
+			} else {
+				atomic_store(&ws.failed, true)
+			}
+		}
 		return false
 	}
 	if _, err := append(&ws.pending, ..frame); err != nil {
@@ -335,6 +380,7 @@ on_ws_tick :: proc(_: ^nbio.Operation, ws: ^WebSocket) {
 	ws.scheduled = false
 	ws.tick = nil
 	sync.mutex_unlock(&ws.mutex)
+	ws_process_input(ws)
 	if !ws.in_flight {
 		ws_send(ws)
 	}
@@ -342,19 +388,21 @@ on_ws_tick :: proc(_: ^nbio.Operation, ws: ^WebSocket) {
 
 @(private)
 ws_send :: proc(ws: ^WebSocket) {
+	sync.mutex_lock(&ws.mutex)
 	if ws.ended {
+		sync.mutex_unlock(&ws.mutex)
 		return
 	}
 	should_end := false
-	if sync.mutex_guard(&ws.mutex) {
-		if len(ws.sending) == 0 {
-			ws.sending, ws.pending = ws.pending, ws.sending
-		}
-		finished := ws.closing && len(ws.pending) == 0
-		should_end = finished || ws.closing || ws.remote_close
+	if len(ws.sending) == 0 {
+		ws.sending, ws.pending = ws.pending, ws.sending
 	}
+	should_end = ws.closing || ws.remote_close
+	sync.mutex_unlock(&ws.mutex)
 	if atomic_load(&ws.failed) {
+		sync.mutex_lock(&ws.mutex)
 		clear(&ws.sending)
+		sync.mutex_unlock(&ws.mutex)
 		ws_end(ws)
 		return
 	}
@@ -374,7 +422,9 @@ on_ws_sent :: proc(op: ^nbio.Operation, ws: ^WebSocket) {
 	if op.send.err != nil {
 		atomic_store(&ws.failed, true)
 	}
+	sync.mutex_lock(&ws.mutex)
 	clear(&ws.sending)
+	sync.mutex_unlock(&ws.mutex)
 	ws_send(ws)
 }
 
@@ -430,8 +480,8 @@ websocket_release :: proc(ws: ^WebSocket) {
 	if ws == nil {
 		return
 	}
-	remaining := sync.atomic_sub(&ws.refs.raw, 1)
-	if remaining == 0 {
+	previous := sync.atomic_sub(&ws.refs.raw, 1)
+	if previous == 1 {
 		ws_release_memory(ws)
 	}
 }
@@ -492,6 +542,7 @@ websocket_upgrade :: proc(
 		connection  = response._conn,
 		callbacks   = callbacks,
 		max_message = WS_DEFAULT_MAX_MESSAGE,
+		max_pending = WS_DEFAULT_MAX_PENDING,
 	}
 	ws.loop = nbio.current_thread_event_loop()
 	atomic_store(&ws.refs, 1)
@@ -535,14 +586,23 @@ websocket_upgrade :: proc(
 	ws_send(ws)
 	ws_start_read(ws)
 	if len(ws.input) > 0 {
-		ws_process_input(ws)
+		sync.mutex_lock(&ws.mutex)
+		// Process bytes that arrived with the handshake on the next event-loop
+		// turn, never synchronously before the caller can retain `ws` and its
+		// callbacks' user data.
+		ws_schedule_locked(ws)
+		sync.mutex_unlock(&ws.mutex)
 	}
 	return ws
 }
 
 @(private)
 ws_start_read :: proc(ws: ^WebSocket) {
-	if ws.ended || ws.closing || ws.remote_close || atomic_load(&ws.failed) {
+	blocked: bool
+	sync.mutex_lock(&ws.mutex)
+	blocked = ws.ended || ws.closing || ws.remote_close
+	sync.mutex_unlock(&ws.mutex)
+	if blocked || atomic_load(&ws.failed) {
 		return
 	}
 	if ws.recv != nil {
@@ -554,7 +614,10 @@ ws_start_read :: proc(ws: ^WebSocket) {
 @(private)
 on_ws_read :: proc(op: ^nbio.Operation, ws: ^WebSocket) {
 	ws.recv = nil
-	if ws.ended {
+	sync.mutex_lock(&ws.mutex)
+	ended := ws.ended
+	sync.mutex_unlock(&ws.mutex)
+	if ended {
 		return
 	}
 	if op.recv.err != nil || op.recv.received == 0 {
@@ -579,7 +642,13 @@ on_ws_read :: proc(op: ^nbio.Operation, ws: ^WebSocket) {
 
 @(private)
 ws_process_input :: proc(ws: ^WebSocket) {
-	for !ws.ended && !ws.closing && !ws.remote_close {
+	for {
+		sync.mutex_lock(&ws.mutex)
+		stop := ws.ended || ws.closing || ws.remote_close
+		sync.mutex_unlock(&ws.mutex)
+		if stop {
+			return
+		}
 		frame, consumed, result := websocket_frame_parse(ws.input[:], true, ws.max_message, context.temp_allocator)
 		switch result {
 		case .Incomplete:
@@ -619,22 +688,26 @@ ws_handle_frame :: proc(ws: ^WebSocket, frame: WebSocket_Frame) {
 			value := u16(frame.payload[0]) << 8 | u16(frame.payload[1])
 			code = WebSocket_Close_Code(value)
 		}
-		ws.remote_close = true
-		if !ws.close_sent {
-			payload := [2]u8{u8(u16(code) >> 8), u8(u16(code))}
-			reply, err := websocket_frame_encode(payload[:], .Close, true, nil, ws.allocator)
-			if err == nil {
-				sync.mutex_lock(&ws.mutex)
-				if !ws.close_sent && !ws.ended {
-					_, _ = append(&ws.pending, ..reply)
+		sync.mutex_lock(&ws.mutex)
+		if !ws.ended {
+			ws.remote_close = true
+			if !ws.close_sent {
+				payload := [2]u8{u8(u16(code) >> 8), u8(u16(code))}
+				reply, err := websocket_frame_encode(payload[:], .Close, true, nil, ws.allocator)
+				if err == nil {
+					_ = ws_append_control_locked(ws, reply)
 					ws.close_sent = true
 					ws.closing = true
-					ws_schedule_locked(ws)
+					delete(reply, ws.allocator)
 				}
-				sync.mutex_unlock(&ws.mutex)
-				delete(reply, ws.allocator)
 			}
+			ws.closing = true
+			// Even when a close was already sent, schedule a turn so an idle
+			// socket with nothing in flight runs ws_end and releases the
+			// connection.
+			ws_schedule_locked(ws)
 		}
+		sync.mutex_unlock(&ws.mutex)
 		if ws.recv != nil {
 			nbio.remove(ws.recv)
 			ws.recv = nil
@@ -721,10 +794,9 @@ websocket_close :: proc(ws: ^WebSocket, code: WebSocket_Close_Code = .Normal) {
 	}
 	sync.mutex_lock(&ws.mutex)
 	if !ws.close_sent && !ws.ended {
-		_, _ = append(&ws.pending, ..frame)
+		_ = ws_append_control_locked(ws, frame)
 		ws.close_sent = true
 		ws.closing = true
-		ws_schedule_locked(ws)
 	}
 	sync.mutex_unlock(&ws.mutex)
 	delete(frame, ws.allocator)

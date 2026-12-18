@@ -229,7 +229,7 @@ encode_prompt_audio :: proc(
 // the prompt span; `prompt.input.embed_spans[].rows` stays nil so the LFM3 VK
 // multimodal overlay copies directly from the encoder's VRAM buffer.
 encode_prompt_audio_device :: proc(
-	session: ^Session, value: string, source := Image_Source.File,
+	session: ^Session, value: string, source := Image_Source.File, row_offset := 0,
 ) -> (n_tokens: int, decode_seconds: f64, encode_seconds: f64, duration_seconds: f64, failure: string) {
 	context.allocator = runtime.heap_allocator()
 	engine, is_vk := session.engine.(^Lfm3_Vk_Engine)
@@ -270,7 +270,7 @@ encode_prompt_audio_device :: proc(
 	}
 	decode_seconds = seconds_since(decode_started)
 	encode_started := time.tick_now()
-	rows, err := model.lfm3a_vk_encode_audio_device(&engine.exec, &session.projector, samples)
+	rows, err := model.lfm3a_vk_encode_audio_device(&engine.exec, &session.projector, samples, row_offset)
 	encode_seconds = seconds_since(encode_started)
 	if err != .None {
 		return 0, decode_seconds, encode_seconds, duration_seconds, fmt.tprintf("cannot encode the audio on Vulkan: %s", model.lfm3_vk_error_string(err))
@@ -299,21 +299,25 @@ prepare_audio_prompt :: proc(prompt: ^Image_Prompt, session: ^Session, tokens: [
 		return "the number of audio placeholders must match the number of --audio clips"
 	}
 	prompt.encoded = make([]mmproj.Encoded_Image, len(paths))
+	device_offsets := make([]int, len(paths), context.temp_allocator)
 	total := len(tokens)
-	device_encode := session.engine != nil && len(paths) == 1
+	device_encode := session.engine != nil && len(paths) > 0
 	if device_encode {
 		if engine, is_vk := session.engine.(^Lfm3_Vk_Engine); !is_vk || !model.lfm3a_vk_ready(&engine.exec) {
 			device_encode = false
 		}
 	}
+	device_row_offset := 0
 	for path, index in paths {
 		clip: mmproj.Encoded_Image
 		dec_s, enc_s, duration: f64
 		failure: string
 		if device_encode {
-			rows, d_s, e_s, dur, fail := encode_prompt_audio_device(session, path, source)
+			rows, d_s, e_s, dur, fail := encode_prompt_audio_device(session, path, source, device_row_offset)
 			dec_s, enc_s, duration, failure = d_s, e_s, dur, fail
 			if failure == "" {
+				device_offsets[index] = device_row_offset
+				device_row_offset += rows
 				clip = mmproj.Encoded_Image{
 					n_tokens = rows,
 					n_embd   = session.projector.audio.projection_dim,
@@ -343,11 +347,14 @@ prepare_audio_prompt :: proc(prompt: ^Image_Prompt, session: ^Session, tokens: [
 		}
 	}
 	input, failure := expand_image_prompt(tokens, pad, prompt.encoded, 0, .Lfm3)
-	if failure == "" && device_encode && len(input.embed_spans) == 1 {
+	if failure == "" && device_encode && len(input.embed_spans) == len(paths) {
 		if engine, is_vk := session.engine.(^Lfm3_Vk_Engine); is_vk {
 			if buffer := model.lfm3a_vk_embedding_buffer(&engine.exec); buffer != nil {
-				input.embed_spans[0].device_buffer = buffer
-				input.embed_spans[0].device_offset = 0
+				row_bytes := u64(session.projector.audio.projection_dim) * u64(size_of(f32))
+				for &span, index in input.embed_spans {
+					span.device_buffer = buffer
+					span.device_offset = u64(device_offsets[index]) * row_bytes
+				}
 			}
 		}
 	}
