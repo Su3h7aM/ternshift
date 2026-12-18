@@ -238,8 +238,7 @@ hop **160** (10 ms → 100 mel fps), `n_mel=128` (from
    last frame. No centering/reflection padding (`no_padding=true`).
 2. Per frame: periodic Hann window
    `w[i] = 0.5(1 − cos(2πi/400))`, FFT-400 (400 = 2⁴·5², non-power-of-2;
-   llama.cpp uses its own radix FFT with a sin/cos table — a new Odin
-   FFT must handle 400, or use a direct DFT at this size),
+   llama.cpp folds the window into a DFT matrix),
    power spectrum `|X|²` over 201 bins.
 3. Mel filterbank: Slaney scale (librosa default), `fmin=0`,
    `fmax=8000`, Slaney area normalization, triangular filters
@@ -248,7 +247,10 @@ hop **160** (10 ms → 100 mel fps), `n_mel=128` (from
    then **`(v + 4) / 4`** applied to every value. No per-feature
    normalization, no clamping (the Whisper-style branch is skipped
    because `no_padding` is set).
-5. Frame count: `n_len = (n_padded − 400)/160 + 1`.
+5. Frame count: `n_len = (n_padded − 400)/160 + 1`. Empty input is rejected.
+   `mtmd_log_mel_build` clamps to the configured floor before taking the
+   log, so silence maps to −2. The separate `mtmd_audio_log_mel_frame`
+   helper with a `1e-10` floor is unused by LFM3-Audio.
 
 Input to the graph is `[n_frames, 128, 1]` (time × mel). Offline
 clips longer than 3000 mel frames (30 s, `mtmd_graph_lfm3a::max_frames`)
@@ -725,24 +727,20 @@ llama.cpp commit next to each golden.
 
 ## 7. Open questions
 
-1. **Mel floor**: config sets `mel_floor=1e-12` ("log10 floor of -12")
-   but the per-frame helper hardcodes `log10(max(sum, 1e-10))` in one
-   path — verify which the parallel `mtmd_audio_log_mel` uses for
-   `lfm3a` before freezing goldens; silence-heavy stubs may expose it.
-2. **Resampler parity**: llama.cpp's sinc resampler
+1. **Resampler parity**: llama.cpp's sinc resampler
    (`audio_resample_sinc`, default?) vs a ternshift windowed-sinc —
    goldens at non-16 kHz rates will differ slightly; decide tolerance
    vs bit-parity requirement at implementation time.
-3. **Context**: GGUF says 128000, model card says 32K usable. Audio is
+2. **Context**: GGUF says 128000, model card says 32K usable. Audio is
    cheap (12.5 rows/s → 1 h ≈ 45k rows); cap by session ctx as today
    and let overflow surface as the existing context error.
-4. **Realtime over HTTP/1.1**: ternshift's server has no websocket
+3. **Realtime over HTTP/1.1**: ternshift's server has no websocket
    upgrade today; scoping that (framing, per-connection task) may
    reorder phase 3b after 3a more than the audio work itself.
-5. **Vulkan embed spans for LFM3**: CPU-first is fine for correctness;
+4. **Vulkan embed spans for LFM3**: CPU-first is fine for correctness;
    whether `lfm3_vk` gets span support in phase 1b or phase 4 depends
    on measured prefill share of encoder+embedding on the target GPU.
-6. **Sampling seed semantics** for speech codes: llama.cpp seeds a
+5. **Sampling seed semantics** for speech codes: llama.cpp seeds a
    private `mt19937` from the request seed; reproducing exact codes
    requires matching shuffle+sampling draw order, or accepting
    statistical (duration/RMS) goldens for TTS instead of code equality.

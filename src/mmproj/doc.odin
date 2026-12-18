@@ -3,6 +3,9 @@ Package mmproj loads external multimodal projector files (`mmproj*.gguf`) and
 runs their encoders on the CPU.
 
 Files
+  - mel.odin: `lfm3_audio_mel` converts nonempty 16 kHz mono PCM to
+    128 Slaney log-mel bands in caller storage indexed by
+    `band * mel_frame_count(len(samples)) + frame`.
   - types.odin: configs, projector, image and result types, and `Error`.
   - loader.odin: `open`/`close`, `clip.*` metadata parsing and checked tensor
     views for the encoder weights.
