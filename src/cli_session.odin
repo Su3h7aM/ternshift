@@ -259,6 +259,12 @@ lfm3_generative_gate_error :: proc(cfg: ^model.LFM3_Config, path: string) -> str
 Lfm3_Vk_Engine :: struct {
 	exec:   model.LFM3_Vk_Executor,
 	vision: model.Vision_Vk,
+	// LFM3-Audio speech generator and codec, initialized once per session so
+	// requests do not re-upload the ~150 MB of weights and rebuild pipelines.
+	speech:       model.LFM3A_Vk_Engine,
+	speech_ready: bool,
+	depth:        mmproj.LFM3A_Depth,
+	depth_ready:  bool,
 	// CPU workers for the --mmproj encoder; started only with a projector.
 	pool:     tensor.Thread_Pool,
 	has_pool: bool,
@@ -1039,6 +1045,16 @@ close_session :: proc(session: ^Session) {
 		}
 		model.dflash_weights_destroy(&session.draft_weights)
 		gguf.close(session.draft_file)
+	}
+	// The speech engine borrows the projector and the Vulkan context, so it
+	// must be torn down before either.
+	if engine, on_vk := session.engine.(^Lfm3_Vk_Engine); on_vk {
+		if engine.speech_ready {
+			model.lfm3a_vk_destroy(&engine.speech)
+		}
+		if engine.depth_ready {
+			mmproj.lfm3a_depth_destroy(&engine.depth)
+		}
 	}
 	if session.has_projector {
 		mmproj.close(&session.projector)

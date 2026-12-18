@@ -609,6 +609,7 @@ LFM3_Vk_Executor :: struct {
 	recorded_pos:    int,
 	recorded_logits: bool,
 	recorded_argmax: bool,
+	recorded_hidden: bool,
 	// recorded_verify_width is 0 for a predicted single-token decode step and
 	// the window width M for a predicted speculative verify pass, so neither
 	// path ever submits the other's recording. recorded_spec_owner binds a
@@ -3617,6 +3618,7 @@ lfm3_vk_record :: proc(
 	score_rows: int = 0,
 	first_layer: int = 0,
 	end_layer: int = -1,
+	compute_last_hidden: bool = false,
 ) {
 	cfg := &ex.cfg
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
@@ -3653,6 +3655,26 @@ lfm3_vk_record :: proc(
 	}
 
 	if !compute_last_logits {
+		// Audio slots need only the post-norm hidden row; skip the 128k-token
+		// LM head GEMV and its readback.
+		if compute_last_hidden && ex.copy_hidden && ex.hidden_buffer.handle != 0 {
+			lfm3_vk_profile_begin(ex, command, .Norm)
+			lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
+			lfm3_vk_profile_end(ex, command)
+			vk.cmd_barrier_compute(command)
+			barrier := vulkan.MemoryBarrier {
+				sType         = .MEMORY_BARRIER,
+				srcAccessMask = {.SHADER_WRITE},
+				dstAccessMask = {.TRANSFER_READ},
+			}
+			vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+			hidden := vulkan.BufferCopy {
+				srcOffset = vulkan.DeviceSize(ex.acts.lm_in.offset),
+				size      = vulkan.DeviceSize(ex.cfg.embedding_length) * vulkan.DeviceSize(size_of(f32)),
+			}
+			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
+			vk.cmd_barrier_host_read(command)
+		}
 		return
 	}
 
@@ -3818,6 +3840,7 @@ lfm3_vk_recorded_matches :: proc(
 	tokens, pos: int,
 	compute_last_logits, run_argmax: bool,
 	score_rows: int,
+	compute_last_hidden := false,
 ) -> bool {
 	return(
 		tokens == 1 &&
@@ -3826,7 +3849,8 @@ lfm3_vk_recorded_matches :: proc(
 		ex.recorded_verify_width == 0 &&
 		ex.recorded_pos == pos &&
 		ex.recorded_logits == compute_last_logits &&
-		ex.recorded_argmax == run_argmax
+		ex.recorded_argmax == run_argmax &&
+		ex.recorded_hidden == compute_last_hidden
 	)
 }
 
@@ -3850,6 +3874,7 @@ lfm3_vk_run_step :: proc(
 	compute_last_logits, run_argmax: bool,
 	score_rows: int = 0,
 	prefill: bool = false,
+	compute_last_hidden: bool = false,
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
@@ -3878,7 +3903,7 @@ lfm3_vk_run_step :: proc(
 				return command_err
 			}
 			vk.cmd_begin_submission_sample(&command, cur_sample)
-			lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, first_layer, end_layer)
+			lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, first_layer, end_layer, compute_last_hidden)
 			vk.cmd_end_submission_sample(&command, cur_sample)
 			if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 				if prev_slot >= 0 {
@@ -3911,7 +3936,7 @@ lfm3_vk_run_step :: proc(
 		return .None
 	}
 	sample: ^vk.Submission_Sample = nil
-	if !prefill && lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows) {
+	if !prefill && lfm3_vk_recorded_matches(ex, tokens, pos, compute_last_logits, run_argmax, score_rows, compute_last_hidden) {
 		slot = ex.recorded_slot
 		ex.recorded_slot = -1
 	} else {
@@ -3923,7 +3948,7 @@ lfm3_vk_run_step :: proc(
 		if sample != nil {
 			vk.cmd_begin_submission_sample(&command, sample)
 		}
-		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows)
+		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, 0, -1, compute_last_hidden)
 		if sample != nil {
 			vk.cmd_end_submission_sample(&command, sample)
 		}
@@ -3940,13 +3965,14 @@ lfm3_vk_run_step :: proc(
 	if !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
-			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax)
+			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax, 0, 0, -1, compute_last_hidden)
 			ex.recorded_slot = next_slot
 			ex.recorded_pos = pos + 1
 			ex.recorded_verify_width = 0
 			ex.recorded_spec_owner = nil
 			ex.recorded_logits = compute_last_logits
 			ex.recorded_argmax = run_argmax
+			ex.recorded_hidden = compute_last_hidden
 		}
 	}
 	if wait_err := lfm3_vk_wait(ex, slot, sample = sample); wait_err != .None {

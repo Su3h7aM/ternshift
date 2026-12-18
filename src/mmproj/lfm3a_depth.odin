@@ -70,6 +70,7 @@ LFM3A_Depth :: struct {
 	head_norm:                                 []f32,
 
 	enc:                                       Encoder,
+	proj:                                      []f32,
 	x, h, q, k, v, mix, ffn_a, ffn_b, gate:    []f32,
 	row:                                       []f32,
 	scopes:                                    []i32,
@@ -176,6 +177,7 @@ lfm3a_depth_load :: proc(p: ^Projector, allocator := context.allocator) -> (d: L
 	if cpu.scratch_init(&d.enc.scratch, max(d.n_llm, wide), LINEAR_CHUNK, a) != nil {
 		return d, .Out_Of_Memory
 	}
+	d.proj = alloc_f32(cb*n, a) or_return
 	d.x = alloc_f32(cb*n, a) or_return
 	d.h = alloc_f32(cb*n, a) or_return
 	d.q = alloc_f32(cb*n, a) or_return
@@ -216,7 +218,7 @@ lfm3a_depth_destroy :: proc(d: ^LFM3A_Depth) {
 	if d.enc.scratch.max_cols != 0 {
 		cpu.scratch_destroy(&d.enc.scratch)
 	}
-	for buf in ([]([]f32){d.x, d.h, d.q, d.k, d.v, d.mix, d.ffn_a, d.ffn_b, d.gate, d.row}) {
+	for buf in ([]([]f32){d.proj, d.x, d.h, d.q, d.k, d.v, d.mix, d.ffn_a, d.ffn_b, d.gate, d.row}) {
 		delete(buf, a)
 	}
 	delete(d.scopes, a)
@@ -228,25 +230,32 @@ lfm3a_depth_eos :: proc(d: ^LFM3A_Depth) -> i32 {
 	return i32(d.n_vocab - 1)
 }
 
-// lfm3a_depth_logits runs one depthformer pass. `hidden` is the LLM's
-// post-norm hidden state (`n_llm`), `codes` has one entry per codebook with -1
-// for a masked one, and `logits` receives `n_cb*n_vocab` scores,
-// codebook-major.
-lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits: []f32) -> Error {
-	if d == nil || d.blocks == nil || len(hidden) != d.n_llm || len(codes) != d.n_cb ||
-	   len(logits) != d.n_cb*d.n_vocab {
+// lfm3a_depth_project computes the per-frame `proj_in(hidden) + bias` once;
+// the three MaskGIT passes reuse it.
+@(private)
+lfm3a_depth_project :: proc(d: ^LFM3A_Depth, hidden: []f32) -> Error {
+	if d == nil || d.blocks == nil || len(hidden) != d.n_llm {
 		return .Bad_Metadata
 	}
+	return linear(&d.enc, d.proj, d.proj_in, hidden, 1, d.proj_in_b)
+}
+
+// lfm3a_depth_pass runs the depthformer blocks and the logit heads of
+// `selected` codebooks (all when `selected` is empty). `d.proj` must already
+// hold the frame's projection.
+@(private)
+lfm3a_depth_pass :: proc(d: ^LFM3A_Depth, codes: []i32, logits: []f32, selected: []int) -> Error {
 	n := d.n_embd
 	cb := d.n_cb
 	hd := d.head_dim
 	kv_dim := hd*d.n_head_kv
 	enc := &d.enc
 
-	// proj_in(h) + bias, then + code embedding or mask embedding per position.
-	linear(enc, d.x, d.proj_in, hidden, 1, d.proj_in_b) or_return
+	// proj_in(h) + bias, already cached, then + code embedding or mask
+	// embedding per position.
 	for i in 0..<cb {
 		x := d.x[i*n:][:n]
+		copy(x, d.proj[i*n:][:n])
 		code := codes[i]
 		if code >= 0 {
 			if int(code) >= d.n_vocab {
@@ -297,6 +306,18 @@ lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits:
 
 	row_bytes := len(d.embd.data)/(cb*d.n_vocab)
 	for i in 0..<cb {
+		if len(selected) > 0 {
+			found := false
+			for s in selected {
+				if s == i {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
 		x := d.x[i*n:][:n]
 		cpu.rms_norm(x, x, d.output_norm, d.eps)
 		cpu.rms_norm(x, x, d.head_norm[i*n:][:n], d.eps)
@@ -306,6 +327,19 @@ lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits:
 		linear(enc, logits[i*d.n_vocab:][:d.n_vocab], head, x, 1, nil) or_return
 	}
 	return .None
+}
+
+// lfm3a_depth_logits runs one depthformer pass. `hidden` is the LLM's
+// post-norm hidden state (`n_llm`), `codes` has one entry per codebook with -1
+// for a masked one, and `logits` receives `n_cb*n_vocab` scores,
+// codebook-major.
+lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits: []f32) -> Error {
+	if d == nil || d.blocks == nil || len(hidden) != d.n_llm || len(codes) != d.n_cb ||
+	   len(logits) != d.n_cb*d.n_vocab {
+		return .Bad_Metadata
+	}
+	lfm3a_depth_project(d, hidden) or_return
+	return lfm3a_depth_pass(d, codes, logits, nil)
 }
 
 // lfm3a_depth_feedback writes the LLM input row of a frame: the sum over
@@ -419,16 +453,17 @@ lfm3a_depth_sample_frame :: proc(
 
 	logits := alloc_f32(d.n_cb*d.n_vocab, context.temp_allocator) or_return
 	defer delete(logits, context.temp_allocator)
+	lfm3a_depth_project(d, hidden) or_return
 	k := 0
 	for n_pick in LFM3A_DEPTH_SCHEDULE {
-		lfm3a_depth_logits(d, hidden, codes, logits) or_return
-		for _ in 0..<n_pick {
-			i := order[k]
-			k += 1
+		selected := order[k:][:n_pick]
+		lfm3a_depth_pass(d, codes, logits, selected) or_return
+		for i in selected {
 			l := logits[i*d.n_vocab:][:d.n_vocab]
 			lfm3a_depth_rep_penalty(l, hist, d.n_cb, i, sampling.penalty_repeat, sampling.penalty_last_n)
 			codes[i] = lfm3a_depth_sample(rng, l, sampling.temp, sampling.top_k)
 		}
+		k += n_pick
 	}
 
 	eos := lfm3a_depth_eos(d)

@@ -23,13 +23,18 @@ import "../mmproj"
 import "../quant"
 import "../tensor"
 import "../vk"
+import vulkan "vendor:vulkan"
 
 // LFM3A_VK_CODEC_CHUNK_FRAMES is the most codec frames one submission decodes.
-// Eight frames are 48 STFT positions, inside a single 64-token GEMM tile.
-LFM3A_VK_CODEC_CHUNK_FRAMES :: 8
-// LFM3A_VK_CODEC_MAX_POS is the attention position capacity of one decoder
-// stream (6 STFT positions per 80 ms codec frame; 2048 covers 340 frames).
-LFM3A_VK_CODEC_MAX_POS :: 2048
+// Five frames are 30 STFT positions, inside a single 64-token GEMM tile and
+// small enough that the 30-position sliding window plus the chunk stays inside
+// the 64-row attention ring.
+LFM3A_VK_CODEC_CHUNK_FRAMES :: 5
+// LFM3A_VK_CODEC_KV_RING is the power-of-two K/V ring of each attention layer:
+// the 30-position sliding window only needs the newest rows, so the stream runs
+// without a position limit.
+LFM3A_VK_CODEC_KV_RING :: 64
+LFM3A_VK_CODEC_KV_RING_MASK :: LFM3A_VK_CODEC_KV_RING - 1
 
 // LFM3A_Vk_Depth_Block is the device copy of one depthformer block's weight
 // pointers. Matrices are looked up in the engine weight map; the vectors are
@@ -52,6 +57,35 @@ LFM3A_Vk_Codec_Block :: struct {
 	attn_out, attn_gate:           ^vk.Buffer,
 	q_norm, k_norm:                ^vk.Buffer,
 	ffn_gate, ffn_up, ffn_down:    ^vk.Buffer,
+}
+
+LFM3A_Vk_Depth_Block_Sets :: struct {
+	mid, tail:                                    vulkan.DescriptorSet,
+	q, k, v, gate, attn_out:                      vulkan.DescriptorSet,
+	qk, attn:                                     vulkan.DescriptorSet,
+	ffn_gate, ffn_up, ffn_down:                   vulkan.DescriptorSet,
+}
+
+LFM3A_Vk_Depth_Sets :: struct {
+	proj, bias_add, gather, emb_add, ln1_first:   vulkan.DescriptorSet,
+	quant_hidden, quant_h, quant_mix, quant_ffn:  vulkan.DescriptorSet,
+	quant_x:                                      vulkan.DescriptorSet,
+	swiglu:                                       vulkan.DescriptorSet,
+	head_norm, logits:                            [mmproj.LFM3A_DEPTH_CODEBOOKS]vulkan.DescriptorSet,
+	blocks:                                       []LFM3A_Vk_Depth_Block_Sets,
+}
+
+LFM3A_Vk_Codec_Block_Sets :: struct {
+	mid, tail:                                    vulkan.DescriptorSet,
+	conv, conv_pw1, conv_pw2:                     vulkan.DescriptorSet,
+	q, k, v, gate, attn_out, qk, attn:            vulkan.DescriptorSet,
+	ffn_gate, ffn_up, ffn_down:                   vulkan.DescriptorSet,
+}
+
+LFM3A_Vk_Codec_Sets :: struct {
+	ln1_first, swiglu, out_proj, out_bias:        vulkan.DescriptorSet,
+	quant_h, quant_mix, quant_gate, quant_x:      vulkan.DescriptorSet,
+	blocks:                                       []LFM3A_Vk_Codec_Block_Sets,
 }
 
 // LFM3A_Vk_Engine owns the device buffers, pipelines and stream state of the
@@ -90,6 +124,8 @@ LFM3A_Vk_Engine :: struct {
 	d_q, d_k, d_v:    ^vk.Buffer,
 	d_mix, d_gate:    ^vk.Buffer,
 	d_emb:            ^vk.Buffer,
+	d_proj:           ^vk.Buffer,
+	d_res:            ^vk.Buffer,
 	d_logits:         ^vk.Buffer,
 	d_hidden:         ^vk.Buffer,
 	d_indices:        ^vk.Buffer,
@@ -107,6 +143,7 @@ LFM3A_Vk_Engine :: struct {
 
 	// Codec scratch and stream state.
 	c_x, c_h, c_mix, c_bcx:         ^vk.Buffer,
+	c_res:                          ^vk.Buffer,
 	c_gate, c_up:                   ^vk.Buffer,
 	c_q, c_k, c_v, c_gate_logits:   ^vk.Buffer,
 	c_polar:                        ^vk.Buffer,
@@ -120,6 +157,9 @@ LFM3A_Vk_Engine :: struct {
 	codec_polar_capacity:           int,
 	codec_tokens_capacity:          int,
 	codec_frames_capacity:          int,
+	// Prebuilt descriptor sets; static bindings never change after init.
+	depth_sets:                     LFM3A_Vk_Depth_Sets,
+	codec_sets:                     LFM3A_Vk_Codec_Sets,
 }
 
 @(private)
@@ -209,14 +249,51 @@ lfm3a_vk_range :: proc(buf: ^vk.Buffer, offset := u64(0), size := u64(0)) -> vk.
 }
 
 @(private)
-lfm3a_vk_dispatch :: proc(
+lfm3a_vk_begin :: proc(ex: ^LFM3A_Vk_Engine) -> vk.Vk_Error {
+	if ex.resources.in_flight {
+		ink_vk_wait_labeled(ex.ctx, &ex.resources, "lfm3a") or_return
+	}
+	ex.command = vk.cmd_begin_reuse(ex.ctx, &ex.resources) or_return
+	return .None
+}
+
+@(private)
+lfm3a_vk_submit :: proc(ex: ^LFM3A_Vk_Engine) -> vk.Vk_Error {
+	vk.cmd_barrier_host_read(&ex.command)
+	vk.cmd_end_and_submit_reuse(ex.ctx, &ex.command, &ex.resources) or_return
+	return ink_vk_wait_labeled(ex.ctx, &ex.resources, "lfm3a")
+}
+
+@(private)
+lfm3a_vk_static_set :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	name: string,
+	ranges: []vk.Buffer_Range,
+) -> (set: vulkan.DescriptorSet, err: vk.Vk_Error) {
+	pipeline := &ex.pipes[name]
+	if pipeline == nil || pipeline.pipeline == 0 {
+		return {}, .Pipeline_Create_Failed
+	}
+	set, err = vk.descriptor_arena_allocate(ex.ctx, &ex.arena, pipeline)
+	if err != .None {
+		return {}, err
+	}
+	if err = vk.update_descriptor_ranges(ex.ctx, set, ranges); err != .None {
+		return {}, err
+	}
+	return set, .None
+}
+
+@(private)
+lfm3a_vk_dispatch_set :: proc(
 	ex: ^LFM3A_Vk_Engine,
 	command: ^vk.Command,
 	name: string,
-	ranges: []vk.Buffer_Range,
+	set: vulkan.DescriptorSet,
 	params: rawptr,
 	params_size: u32,
-	groups_x: int, groups_y := 1,
+	groups_x: int,
+	groups_y := 1,
 	barrier := true,
 ) -> vk.Vk_Error {
 	pipeline := &ex.pipes[name]
@@ -230,10 +307,6 @@ lfm3a_vk_dispatch :: proc(
 	if u32(groups_x) > limits[0] || u32(groups_y) > limits[1] {
 		return .Device_Unsupported
 	}
-	set, bind_err := vk.descriptor_arena_bind_ranges(ex.ctx, &ex.arena, pipeline, ranges)
-	if bind_err != .None {
-		return bind_err
-	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, params, params_size)
@@ -245,181 +318,160 @@ lfm3a_vk_dispatch :: proc(
 }
 
 @(private)
-lfm3a_vk_begin :: proc(ex: ^LFM3A_Vk_Engine) -> vk.Vk_Error {
-	if ex.resources.in_flight {
-		ink_vk_wait_labeled(ex.ctx, &ex.resources, "lfm3a") or_return
-	}
-	vk.descriptor_arena_reset(ex.ctx, &ex.arena) or_return
-	ex.command = vk.cmd_begin_reuse(ex.ctx, &ex.resources) or_return
-	return .None
-}
-
-@(private)
-lfm3a_vk_submit :: proc(ex: ^LFM3A_Vk_Engine) -> vk.Vk_Error {
-	vk.cmd_barrier_host_read(&ex.command)
-	vk.cmd_end_and_submit_reuse(ex.ctx, &ex.command, &ex.resources) or_return
-	return ink_vk_wait_labeled(ex.ctx, &ex.resources, "lfm3a")
-}
-
-@(private)
-lfm3a_vk_norm :: proc(
+lfm3a_vk_norm_dispatch :: proc(
 	ex: ^LFM3A_Vk_Engine,
-	sub: vk.Buffer_Range,
-	weight: vk.Buffer_Range,
-	out: vk.Buffer_Range,
+	set: vulkan.DescriptorSet,
 	rows, width: int,
 	eps: f32,
 	barrier := true,
 ) -> vk.Vk_Error {
 	params := Lfm3_Vk_Rms_Params{n = u32(width), has_residual = 0, write_residual = 0, eps = eps}
-	ranges := [4]vk.Buffer_Range{sub, lfm3a_vk_range(ex.zero), weight, out}
-	return lfm3a_vk_dispatch(ex, &ex.command, "norm_rms.spv", ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "norm_rms.spv", set,
 		&params, size_of(params), rows, barrier = barrier)
 }
 
 @(private)
-lfm3a_vk_vec_add :: proc(
+lfm3a_vk_res_dispatch :: proc(
 	ex: ^LFM3A_Vk_Engine,
-	a, b, out: ^vk.Buffer,
+	set: vulkan.DescriptorSet,
+	rows, width: int,
+	has_post, has_next: bool,
+	eps: f32,
+	barrier := true,
+) -> vk.Vk_Error {
+	params := Lfm3_Vk_Res_Params{
+		n = u32(width), has_post = has_post ? 1 : 0, has_next = has_next ? 1 : 0, eps = eps,
+	}
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "norm_residual.spv", set,
+		&params, size_of(params), rows, barrier = barrier)
+}
+
+@(private)
+lfm3a_vk_vec_add_dispatch :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	set: vulkan.DescriptorSet,
 	count: int,
 	barrier := true,
 ) -> vk.Vk_Error {
 	params := Lfm3_Vk_Count_Params{count = u32(count)}
-	ranges := [3]vk.Buffer_Range{lfm3a_vk_range(a), lfm3a_vk_range(b), lfm3a_vk_range(out)}
-	return lfm3a_vk_dispatch(ex, &ex.command, "vec_add.spv", ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "vec_add.spv", set,
 		&params, size_of(params), (count + 63)/64, barrier = barrier)
 }
 
 @(private)
-lfm3a_vk_quant_act :: proc(ex: ^LFM3A_Vk_Engine, buf: ^vk.Buffer, count: int, barrier := true) -> vk.Vk_Error {
+lfm3a_vk_quant_dispatch :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	set: vulkan.DescriptorSet,
+	count: int,
+	barrier := true,
+) -> vk.Vk_Error {
 	if count <= 0 || count%32 != 0 {
 		return .Invalid_Buffer_Size
 	}
 	params := Lfm3_Vk_Count_Params{count = u32(count)}
-	ranges := [1]vk.Buffer_Range{lfm3a_vk_range(buf)}
-	return lfm3a_vk_dispatch(ex, &ex.command, "act_quant.spv", ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "act_quant.spv", set,
 		&params, size_of(params), (count + 31)/32, barrier = barrier)
 }
 
 @(private)
-lfm3a_vk_swiglu :: proc(ex: ^LFM3A_Vk_Engine, gate, up, out: ^vk.Buffer, count: int, barrier := true) -> vk.Vk_Error {
+lfm3a_vk_swiglu_dispatch :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	set: vulkan.DescriptorSet,
+	count: int,
+	barrier := true,
+) -> vk.Vk_Error {
 	params := Lfm3_Vk_Count_Params{count = u32(count)}
-	ranges := [3]vk.Buffer_Range{lfm3a_vk_range(gate), lfm3a_vk_range(up), lfm3a_vk_range(out)}
-	return lfm3a_vk_dispatch(ex, &ex.command, "swiglu.spv", ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "swiglu.spv", set,
 		&params, size_of(params), (count + 63)/64, barrier = barrier)
 }
 
 @(private)
-lfm3a_vk_shortconv :: proc(
+lfm3a_vk_shortconv_dispatch :: proc(
 	ex: ^LFM3A_Vk_Engine,
-	bcx: ^vk.Buffer,
-	state: vk.Buffer_Range,
-	weight: ^vk.Buffer,
-	out: ^vk.Buffer,
+	set: vulkan.DescriptorSet,
 	tokens, d_inner, l_cache: int,
 ) -> vk.Vk_Error {
 	params := Lfm3_Vk_Conv_Params{n_tokens = u32(tokens), d_inner = u32(d_inner), l_cache = u32(l_cache)}
-	ranges := [4]vk.Buffer_Range{lfm3a_vk_range(bcx), state, lfm3a_vk_range(weight), lfm3a_vk_range(out)}
-	return lfm3a_vk_dispatch(ex, &ex.command, "shortconv.spv", ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "shortconv.spv", set,
 		&params, size_of(params), (d_inner + 63)/64)
 }
 
 @(private)
-lfm3a_vk_project :: proc(
+lfm3a_vk_gemm_shader :: proc(buf: []u8, rows, cols, tokens: int, dtype: tensor.DType) -> string {
+	_ = rows
+	_ = cols
+	_ = tokens
+	return lfm3_vk_shader_name(buf, "gemm", dtype)
+}
+
+@(private)
+lfm3a_vk_gemv_shader :: proc(buf: []u8, dtype: tensor.DType) -> string {
+	return lfm3_vk_shader_name(buf, "gemv", dtype)
+}
+
+@(private)
+lfm3a_vk_gemm_dispatch :: proc(
 	ex: ^LFM3A_Vk_Engine,
-	dst: ^vk.Buffer,
-	weight: ^vk.Buffer,
-	src: ^vk.Buffer,
+	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
 	dtype: tensor.DType,
 	barrier := true,
 ) -> vk.Vk_Error {
 	name_buf: [96]u8
-	if tokens == 1 {
-		params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = dtype, rows = rows, cols = cols})
-		ranges := [3]vk.Buffer_Range{lfm3a_vk_range(weight), lfm3a_vk_range(src), lfm3a_vk_range(dst)}
-		name := lfm3_vk_shader_name(name_buf[:], "gemv", dtype)
-		return lfm3a_vk_dispatch(ex, &ex.command, name, ranges[:],
-			&params, size_of(params), int(groups), barrier = barrier)
-	}
+	name := lfm3a_vk_gemm_shader(name_buf[:], rows, cols, tokens, dtype)
 	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 	groups_x, groups_y := lfm3_vk_gemm_groups(rows, tokens)
-	ranges := [3]vk.Buffer_Range{lfm3a_vk_range(weight), lfm3a_vk_range(src), lfm3a_vk_range(dst)}
-	name := lfm3_vk_shader_name(name_buf[:], "gemm", dtype)
-	return lfm3a_vk_dispatch(ex, &ex.command, name, ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, name, set,
 		&params, size_of(params), int(groups_x), int(groups_y), barrier = barrier)
 }
 
 @(private)
-lfm3a_vk_qk_rope :: proc(
-	ex: ^LFM3A_Vk_Engine,
-	q, k, v: ^vk.Buffer,
-	q_norm, k_norm: ^vk.Buffer,
-	kcache, vcache: ^vk.Buffer,
+lfm3a_vk_qk_params :: proc(
 	tokens, n_head, n_head_kv, head_dim, rot, pos_base: int,
+	ring_mask: u32,
 	eps, base: f32,
-) -> vk.Vk_Error {
-	params := Lfm3_Vk_Qk_Params{
+) -> Lfm3_Vk_Qk_Params {
+	return Lfm3_Vk_Qk_Params{
 		n_tokens = u32(tokens), n_head = u32(n_head), n_head_kv = u32(n_head_kv),
 		head_dim = u32(head_dim), n_rot = u32(rot), pos_base = u32(pos_base),
 		has_factors = 0, kv_type_k = u32(quant.KV_Cache_Type.F32),
-		kv_type_v = u32(quant.KV_Cache_Type.F32), kv_ring_mask = 0,
+		kv_type_v = u32(quant.KV_Cache_Type.F32), kv_ring_mask = ring_mask,
 		freq_base = base, eps = eps,
 	}
-	ranges := [8]vk.Buffer_Range{
-		lfm3a_vk_range(q), lfm3a_vk_range(k), lfm3a_vk_range(v),
-		lfm3a_vk_range(q_norm), lfm3a_vk_range(k_norm), lfm3a_vk_range(ex.zero),
-		lfm3a_vk_range(kcache), lfm3a_vk_range(vcache),
-	}
-	return lfm3a_vk_dispatch(ex, &ex.command, "qk_norm_rope_typed.spv", ranges[:],
-		&params, size_of(params), tokens*(n_head + n_head_kv))
 }
 
 @(private)
-lfm3a_vk_attn_params :: proc(
+lfm3a_vk_qk_dispatch :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	set: vulkan.DescriptorSet,
+	tokens, n_head, n_head_kv, head_dim, rot, pos_base: int,
+	ring_mask: u32,
+	eps, base: f32,
+	barrier := true,
+) -> vk.Vk_Error {
+	params := lfm3a_vk_qk_params(tokens, n_head, n_head_kv, head_dim, rot, pos_base, ring_mask, eps, base)
+	return lfm3a_vk_dispatch_set(ex, &ex.command, "qk_norm_rope_typed.spv", set,
+		&params, size_of(params), tokens*(n_head + n_head_kv), barrier = barrier)
+}
+
+@(private)
+lfm3a_vk_attn_dispatch :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	set: vulkan.DescriptorSet,
+	scope: bool,
 	tokens, n_head, n_head_kv, head_dim, start_pos, swa_window: int,
-	gate: bool,
-) -> Lfm3_Vk_Attn_Params {
-	return Lfm3_Vk_Attn_Params{
+	ring_mask: u32,
+) -> vk.Vk_Error {
+	params := Lfm3_Vk_Attn_Params{
 		n_tokens = u32(tokens), n_head = u32(n_head), n_head_kv = u32(n_head_kv),
 		head_dim = u32(head_dim), start_pos = u32(start_pos), swa_window = u32(swa_window),
-		has_gate = gate ? 1 : 0, kv_type_k = u32(quant.KV_Cache_Type.F32),
-		kv_type_v = u32(quant.KV_Cache_Type.F32), kv_ring_mask = 0,
+		has_gate = 1, kv_type_k = u32(quant.KV_Cache_Type.F32),
+		kv_type_v = u32(quant.KV_Cache_Type.F32), kv_ring_mask = ring_mask,
 		scale = 1.0/math.sqrt_f32(f32(head_dim)),
 	}
-}
-
-@(private)
-lfm3a_vk_attn_prefill :: proc(
-	ex: ^LFM3A_Vk_Engine,
-	q, out, kcache, vcache, gate: ^vk.Buffer,
-	tokens, n_head, n_head_kv, head_dim, start_pos, swa_window: int,
-	use_gate: bool,
-) -> vk.Vk_Error {
-	params := lfm3a_vk_attn_params(tokens, n_head, n_head_kv, head_dim, start_pos, swa_window, use_gate)
-	ranges := [5]vk.Buffer_Range{
-		lfm3a_vk_range(q), lfm3a_vk_range(out), lfm3a_vk_range(kcache),
-		lfm3a_vk_range(vcache), lfm3a_vk_range(gate),
-	}
+	name := "attn_gqa_prefill_scope_typed.spv" if scope else "attn_gqa_prefill_typed.spv"
 	groups := n_head*((tokens + 31)/32)
-	return lfm3a_vk_dispatch(ex, &ex.command, "attn_gqa_prefill_typed.spv", ranges[:],
-		&params, size_of(params), groups)
-}
-
-@(private)
-lfm3a_vk_attn_block_scope :: proc(
-	ex: ^LFM3A_Vk_Engine,
-	q, out, kcache, vcache, gate, scopes: ^vk.Buffer,
-	tokens, n_head, n_head_kv, head_dim: int,
-) -> vk.Vk_Error {
-	params := lfm3a_vk_attn_params(tokens, n_head, n_head_kv, head_dim, 0, 0, true)
-	ranges := [8]vk.Buffer_Range{
-		lfm3a_vk_range(q), lfm3a_vk_range(out), lfm3a_vk_range(kcache),
-		lfm3a_vk_range(vcache), lfm3a_vk_range(gate), lfm3a_vk_range(ex.zero),
-		lfm3a_vk_range(ex.zero), lfm3a_vk_range(scopes),
-	}
-	groups := n_head*((tokens + 31)/32)
-	return lfm3a_vk_dispatch(ex, &ex.command, "attn_gqa_prefill_scope_typed.spv", ranges[:],
+	return lfm3a_vk_dispatch_set(ex, &ex.command, name, set,
 		&params, size_of(params), groups)
 }
 
@@ -559,6 +611,196 @@ lfm3a_vk_upload_codec :: proc(ex: ^LFM3A_Vk_Engine) -> vk.Vk_Error {
 	return .None
 }
 
+@(private)
+lfm3a_vk_build_sets :: proc(ex: ^LFM3A_Vk_Engine) -> (err: vk.Vk_Error) {
+	d := ex.depth
+	cb := d.n_cb
+	n := d.n_embd
+	zero := lfm3a_vk_range(ex.zero)
+	mk :: proc(ex: ^LFM3A_Vk_Engine, name: string, ranges: []vk.Buffer_Range) -> (vulkan.DescriptorSet, vk.Vk_Error) {
+		return lfm3a_vk_static_set(ex, name, ranges)
+	}
+	if err = lfm3a_vk_ensure_dtype(ex, d.embd.dtype); err != .None { return }
+	name_buf: [96]u8
+	ds := &ex.depth_sets
+	{
+		proj_name := lfm3_vk_shader_name(name_buf[:], "gemv", d.proj_in.dtype)
+		ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.proj_in), lfm3a_vk_range(ex.d_hidden), lfm3a_vk_range(ex.d_proj)}
+		ds.proj, err = mk(ex, proj_name, ranges[:]); if err != .None { return }
+		bias_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.d_proj), lfm3a_vk_range(ex.d_bias_mask), lfm3a_vk_range(ex.d_x)}
+		ds.bias_add, err = mk(ex, "vec_add.spv", bias_ranges[:]); if err != .None { return }
+		gather_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.embd_table), lfm3a_vk_range(ex.d_indices), lfm3a_vk_range(ex.d_emb)}
+		gather_name := lfm3_vk_shader_name(name_buf[:], "gather", d.embd.dtype)
+		ds.gather, err = mk(ex, gather_name, gather_ranges[:]); if err != .None { return }
+		emb_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.d_x), lfm3a_vk_range(ex.d_emb), lfm3a_vk_range(ex.d_x)}
+		ds.emb_add, err = mk(ex, "vec_add.spv", emb_ranges[:]); if err != .None { return }
+		ln_ranges := [4]vk.Buffer_Range{lfm3a_vk_range(ex.d_x), zero, lfm3a_vk_range(ex.depth_blocks[0].ln1), lfm3a_vk_range(ex.d_h)}
+		ds.ln1_first, err = mk(ex, "norm_rms.spv", ln_ranges[:]); if err != .None { return }
+		for pair in ([?]struct{buf: ^vk.Buffer, out: ^vulkan.DescriptorSet}{
+			{ex.d_hidden, &ds.quant_hidden}, {ex.d_h, &ds.quant_h}, {ex.d_mix, &ds.quant_mix},
+			{ex.d_ffn_a, &ds.quant_ffn}, {ex.d_x, &ds.quant_x},
+		}) {
+			ranges := [1]vk.Buffer_Range{lfm3a_vk_range(pair.buf)}
+			pair.out^, err = mk(ex, "act_quant.spv", ranges[:]); if err != .None { return }
+		}
+		sw_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.d_ffn_a), lfm3a_vk_range(ex.d_ffn_b), lfm3a_vk_range(ex.d_ffn_a)}
+		ds.swiglu, err = mk(ex, "swiglu.spv", sw_ranges[:]); if err != .None { return }
+	}
+	ds.blocks = make([]LFM3A_Vk_Depth_Block_Sets, len(ex.depth_blocks), ex.allocator)
+	if ds.blocks == nil { return .Memory_Allocate_Failed }
+	for &bs, i in ds.blocks {
+		db := &ex.depth_blocks[i]
+		sb := &d.blocks[i]
+		mid_ranges := [6]vk.Buffer_Range{
+			lfm3a_vk_range(ex.d_h), lfm3a_vk_range(ex.d_x), zero,
+			lfm3a_vk_range(db.ln2), lfm3a_vk_range(ex.d_res), lfm3a_vk_range(ex.d_h),
+		}
+		bs.mid, err = mk(ex, "norm_residual.spv", mid_ranges[:]); if err != .None { return }
+		next_norm := i + 1 < len(ex.depth_blocks) ? ex.depth_blocks[i + 1].ln1 : ex.output_norm
+		tail_ranges := [6]vk.Buffer_Range{
+			lfm3a_vk_range(ex.d_h), lfm3a_vk_range(ex.d_res), zero,
+			lfm3a_vk_range(next_norm), lfm3a_vk_range(ex.d_x), lfm3a_vk_range(ex.d_h),
+		}
+		bs.tail, err = mk(ex, "norm_residual.spv", tail_ranges[:]); if err != .None { return }
+		for pair in ([?]struct{mat: cpu.Mat_Weight, weight: ^vk.Buffer, src: ^vk.Buffer, dst: ^vk.Buffer, out: ^vulkan.DescriptorSet}{
+			{sb.attn_q, db.attn_q, ex.d_h, ex.d_q, &bs.q},
+			{sb.attn_k, db.attn_k, ex.d_h, ex.d_k, &bs.k},
+			{sb.attn_v, db.attn_v, ex.d_h, ex.d_v, &bs.v},
+			{sb.attn_gate, db.attn_gate, ex.d_h, ex.d_gate, &bs.gate},
+			{sb.attn_out, db.attn_out, ex.d_mix, ex.d_h, &bs.attn_out},
+			{sb.ffn_gate, db.ffn_gate, ex.d_h, ex.d_ffn_a, &bs.ffn_gate},
+			{sb.ffn_up, db.ffn_up, ex.d_h, ex.d_ffn_b, &bs.ffn_up},
+			{sb.ffn_down, db.ffn_down, ex.d_ffn_a, ex.d_h, &bs.ffn_down},
+		}) {
+			gemm_name := lfm3_vk_shader_name(name_buf[:], "gemm", pair.mat.dtype)
+			ranges := [3]vk.Buffer_Range{lfm3a_vk_range(pair.weight), lfm3a_vk_range(pair.src), lfm3a_vk_range(pair.dst)}
+			pair.out^, err = mk(ex, gemm_name, ranges[:]); if err != .None { return }
+		}
+		qk_ranges := [8]vk.Buffer_Range{
+			lfm3a_vk_range(ex.d_q), lfm3a_vk_range(ex.d_k), lfm3a_vk_range(ex.d_v),
+			lfm3a_vk_range(db.q_norm), lfm3a_vk_range(db.k_norm), zero,
+			lfm3a_vk_range(ex.d_kcache), lfm3a_vk_range(ex.d_vcache),
+		}
+		bs.qk, err = mk(ex, "qk_norm_rope_typed.spv", qk_ranges[:]); if err != .None { return }
+		attn_ranges := [8]vk.Buffer_Range{
+			lfm3a_vk_range(ex.d_q), lfm3a_vk_range(ex.d_mix),
+			lfm3a_vk_range(ex.d_kcache), lfm3a_vk_range(ex.d_vcache),
+			lfm3a_vk_range(ex.d_gate), zero, zero, lfm3a_vk_range(ex.d_scopes),
+		}
+		bs.attn, err = mk(ex, "attn_gqa_prefill_scope_typed.spv", attn_ranges[:]); if err != .None { return }
+	}
+	for i in 0 ..< cb {
+		xoff := u64(i)*u64(n)*size_of(f32)
+		nr := [4]vk.Buffer_Range{
+			lfm3a_vk_range(ex.d_h, xoff, u64(n)*size_of(f32)), zero,
+			lfm3a_vk_range(ex.head_norm, xoff, u64(n)*size_of(f32)),
+			lfm3a_vk_range(ex.d_x, xoff, u64(n)*size_of(f32)),
+		}
+		ds.head_norm[i], err = mk(ex, "norm_rms.spv", nr[:]); if err != .None { return }
+		woff := u64(i)*u64(ex.embd_stride)*u64(ex.embd_row_bytes)
+		lr := [3]vk.Buffer_Range{
+			lfm3a_vk_range(ex.embd_table, woff, u64(d.n_vocab)*u64(ex.embd_row_bytes)),
+			lfm3a_vk_range(ex.d_x, xoff, u64(n)*size_of(f32)),
+			lfm3a_vk_range(ex.d_logits),
+		}
+		logits_name := lfm3_vk_shader_name(name_buf[:], "gemv", d.embd.dtype)
+		ds.logits[i], err = mk(ex, logits_name, lr[:]); if err != .None { return }
+	}
+
+	// Codec sets.
+	w := &ex.projector.lfm3a_codec
+	cn := mmproj.LFM3A_CODEC_EMBD
+	cs := &ex.codec_sets
+	{
+		ln_ranges := [4]vk.Buffer_Range{
+			lfm3a_vk_range(ex.c_x), zero, lfm3a_vk_range(ex.codec_blocks[0].ln1), lfm3a_vk_range(ex.c_h),
+		}
+		cs.ln1_first, err = mk(ex, "norm_rms.spv", ln_ranges[:]); if err != .None { return }
+		for pair in ([?]struct{buf: ^vk.Buffer, out: ^vulkan.DescriptorSet}{
+			{ex.c_h, &cs.quant_h}, {ex.c_mix, &cs.quant_mix},
+			{ex.c_gate, &cs.quant_gate}, {ex.c_x, &cs.quant_x},
+		}) {
+			ranges := [1]vk.Buffer_Range{lfm3a_vk_range(pair.buf)}
+			pair.out^, err = mk(ex, "act_quant.spv", ranges[:]); if err != .None { return }
+		}
+		sw_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.c_gate), lfm3a_vk_range(ex.c_up), lfm3a_vk_range(ex.c_gate)}
+		cs.swiglu, err = mk(ex, "swiglu.spv", sw_ranges[:]); if err != .None { return }
+		op_name := lfm3_vk_shader_name(name_buf[:], "gemm", w.out_proj.dtype)
+		op_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.out_proj), lfm3a_vk_range(ex.c_x), lfm3a_vk_range(ex.c_polar)}
+		cs.out_proj, err = mk(ex, op_name, op_ranges[:]); if err != .None { return }
+		ob_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(ex.c_polar), lfm3a_vk_range(ex.out_proj_b), lfm3a_vk_range(ex.c_polar)}
+		cs.out_bias, err = mk(ex, "elementwise.spv", ob_ranges[:]); if err != .None { return }
+	}
+	cs.blocks = make([]LFM3A_Vk_Codec_Block_Sets, len(ex.codec_blocks), ex.allocator)
+	if cs.blocks == nil { return .Memory_Allocate_Failed }
+	for &bs, il in cs.blocks {
+		sb := &w.blocks[il]
+		db := &ex.codec_blocks[il]
+		mid_ranges := [6]vk.Buffer_Range{
+			lfm3a_vk_range(ex.c_h), lfm3a_vk_range(ex.c_x), lfm3a_vk_range(db.attn_post_norm),
+			lfm3a_vk_range(db.ln2), lfm3a_vk_range(ex.c_res), lfm3a_vk_range(ex.c_h),
+		}
+		bs.mid, err = mk(ex, "norm_residual.spv", mid_ranges[:]); if err != .None { return }
+		next_norm := il + 1 < len(ex.codec_blocks) ? ex.codec_blocks[il + 1].ln1 : ex.output_norm_codec
+		next_out := il + 1 < len(ex.codec_blocks) ? ex.c_h : ex.c_x
+		tail_ranges := [6]vk.Buffer_Range{
+			lfm3a_vk_range(ex.c_h), lfm3a_vk_range(ex.c_res), lfm3a_vk_range(db.ffn_post_norm),
+			lfm3a_vk_range(next_norm), lfm3a_vk_range(ex.c_x), lfm3a_vk_range(next_out),
+		}
+		bs.tail, err = mk(ex, "norm_residual.spv", tail_ranges[:]); if err != .None { return }
+		if sb.is_conv {
+			state_off := u64(il*(mmproj.LFM3A_CODEC_L_CACHE - 1)*cn)*size_of(f32)
+			state_bytes := u64((mmproj.LFM3A_CODEC_L_CACHE - 1)*cn)*size_of(f32)
+			conv_ranges := [4]vk.Buffer_Range{
+				lfm3a_vk_range(ex.c_bcx),
+				lfm3a_vk_range(ex.c_conv_state, state_off, state_bytes),
+				lfm3a_vk_range(db.conv_dw), lfm3a_vk_range(ex.c_mix),
+			}
+			bs.conv, err = mk(ex, "shortconv.spv", conv_ranges[:]); if err != .None { return }
+			pw1_name := lfm3_vk_shader_name(name_buf[:], "gemm", sb.conv_pw1.dtype)
+			pw1_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(db.conv_pw1), lfm3a_vk_range(ex.c_h), lfm3a_vk_range(ex.c_bcx)}
+			bs.conv_pw1, err = mk(ex, pw1_name, pw1_ranges[:]); if err != .None { return }
+			pw2_name := lfm3_vk_shader_name(name_buf[:], "gemm", sb.conv_pw2.dtype)
+			pw2_ranges := [3]vk.Buffer_Range{lfm3a_vk_range(db.conv_pw2), lfm3a_vk_range(ex.c_mix), lfm3a_vk_range(ex.c_h)}
+			bs.conv_pw2, err = mk(ex, pw2_name, pw2_ranges[:]); if err != .None { return }
+		} else {
+			for pair in ([?]struct{mat: cpu.Mat_Weight, weight: ^vk.Buffer, src: ^vk.Buffer, dst: ^vk.Buffer, out: ^vulkan.DescriptorSet}{
+				{sb.attn_q, db.attn_q, ex.c_h, ex.c_q, &bs.q},
+				{sb.attn_k, db.attn_k, ex.c_h, ex.c_k, &bs.k},
+				{sb.attn_v, db.attn_v, ex.c_h, ex.c_v, &bs.v},
+				{sb.attn_gate, db.attn_gate, ex.c_h, ex.c_gate_logits, &bs.gate},
+				{sb.attn_out, db.attn_out, ex.c_mix, ex.c_h, &bs.attn_out},
+			}) {
+				gemm_name := lfm3_vk_shader_name(name_buf[:], "gemm", pair.mat.dtype)
+				ranges := [3]vk.Buffer_Range{lfm3a_vk_range(pair.weight), lfm3a_vk_range(pair.src), lfm3a_vk_range(pair.dst)}
+				pair.out^, err = mk(ex, gemm_name, ranges[:]); if err != .None { return }
+			}
+			qk_ranges := [8]vk.Buffer_Range{
+				lfm3a_vk_range(ex.c_q), lfm3a_vk_range(ex.c_k), lfm3a_vk_range(ex.c_v),
+				lfm3a_vk_range(db.q_norm), lfm3a_vk_range(db.k_norm), zero,
+				lfm3a_vk_range(ex.c_k_cache[il]), lfm3a_vk_range(ex.c_v_cache[il]),
+			}
+			bs.qk, err = mk(ex, "qk_norm_rope_typed.spv", qk_ranges[:]); if err != .None { return }
+			attn_ranges := [5]vk.Buffer_Range{
+				lfm3a_vk_range(ex.c_q), lfm3a_vk_range(ex.c_mix),
+				lfm3a_vk_range(ex.c_k_cache[il]), lfm3a_vk_range(ex.c_v_cache[il]),
+				lfm3a_vk_range(ex.c_gate_logits),
+			}
+			bs.attn, err = mk(ex, "attn_gqa_prefill_typed.spv", attn_ranges[:]); if err != .None { return }
+		}
+		for pair in ([?]struct{mat: cpu.Mat_Weight, weight: ^vk.Buffer, src: ^vk.Buffer, dst: ^vk.Buffer, out: ^vulkan.DescriptorSet}{
+			{sb.ffn_gate, db.ffn_gate, ex.c_h, ex.c_gate, &bs.ffn_gate},
+			{sb.ffn_up, db.ffn_up, ex.c_h, ex.c_up, &bs.ffn_up},
+			{sb.ffn_down, db.ffn_down, ex.c_gate, ex.c_h, &bs.ffn_down},
+		}) {
+			gemm_name := lfm3_vk_shader_name(name_buf[:], "gemm", pair.mat.dtype)
+			ranges := [3]vk.Buffer_Range{lfm3a_vk_range(pair.weight), lfm3a_vk_range(pair.src), lfm3a_vk_range(pair.dst)}
+			pair.out^, err = mk(ex, gemm_name, ranges[:]); if err != .None { return }
+		}
+	}
+	return .None
+}
+
 // lfm3a_vk_init uploads the depthformer and codec weights into `ex` and
 // allocates every activation, cache and descriptor an execution needs. `ctx`
 // is borrowed; destroy the engine before the context.
@@ -573,6 +815,9 @@ lfm3a_vk_init :: proc(
 	   projector.lfm3a_codec.blocks == nil || depth.blocks == nil || depth.n_llm <= 0 {
 		return .Device_Unsupported
 	}
+	// Every buffer record and map made below belongs to this engine and must
+	// use its allocator, not a caller's short-lived arena.
+	context.allocator = allocator
 	ex^ = {
 		ctx = ctx,
 		allocator = allocator,
@@ -600,10 +845,12 @@ lfm3a_vk_init :: proc(
 	}
 	// Shared pipelines used by both stacks.
 	for spec in ([?]struct{name: string, bindings, words: int}{
-		{"norm_rms.spv", 4, 4}, {"swiglu.spv", 3, 1}, {"vec_add.spv", 3, 1},
+		{"norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params)},
+		{"norm_residual.spv", 6, size_of(Lfm3_Vk_Res_Params)/4},
+		{"swiglu.spv", 3, 1}, {"vec_add.spv", 3, 1},
 		{"shortconv.spv", 4, 3}, {"qk_norm_rope_typed.spv", 8, 12},
 		{"attn_gqa_prefill_typed.spv", 5, 18}, {"attn_gqa_prefill_scope_typed.spv", 8, 18},
-		{"act_quant.spv", 1, 1},
+		{"act_quant.spv", 1, 1}, {"elementwise.spv", 3, size_of(Elementwise_Vk_Params)/4},
 	}) {
 		if perr := lfm3a_vk_pipe(ex, spec.name, spec.bindings, spec.words); perr != .None {
 			return perr
@@ -623,7 +870,8 @@ lfm3a_vk_init :: proc(
 		{&ex.d_ffn_a, cb*depth.n_ff}, {&ex.d_ffn_b, cb*depth.n_ff}, {&ex.d_q, cb*depth.n_embd},
 		{&ex.d_k, cb*depth.n_head_kv*depth.head_dim}, {&ex.d_v, cb*depth.n_head_kv*depth.head_dim},
 		{&ex.d_mix, cb*depth.n_embd}, {&ex.d_gate, cb*depth.n_head},
-		{&ex.d_emb, cb*depth.n_embd}, {&ex.d_logits, cb*depth.n_vocab},
+		{&ex.d_emb, cb*depth.n_embd}, {&ex.d_proj, cb*depth.n_embd}, {&ex.d_res, cb*depth.n_embd},
+		{&ex.d_logits, cb*depth.n_vocab},
 	}) {
 		b, berr := lfm3a_vk_alloc_f32(ex, pair.count)
 		if berr != .None { return berr }
@@ -663,7 +911,7 @@ lfm3a_vk_init :: proc(
 	tokens := ex.codec_tokens_capacity
 	n := mmproj.LFM3A_CODEC_EMBD
 	for pair in ([?]struct{out: ^^vk.Buffer, count: int}{
-		{&ex.c_x, tokens*n}, {&ex.c_h, tokens*n}, {&ex.c_mix, tokens*n},
+		{&ex.c_x, tokens*n}, {&ex.c_h, tokens*n}, {&ex.c_mix, tokens*n}, {&ex.c_res, tokens*n},
 		{&ex.c_bcx, tokens*3*n}, {&ex.c_gate, tokens*mmproj.LFM3A_CODEC_FF},
 		{&ex.c_up, tokens*mmproj.LFM3A_CODEC_FF}, {&ex.c_q, tokens*n},
 		{&ex.c_k, tokens*mmproj.LFM3A_CODEC_KV_DIM}, {&ex.c_v, tokens*mmproj.LFM3A_CODEC_KV_DIM},
@@ -684,7 +932,7 @@ lfm3a_vk_init :: proc(
 		if block.is_conv {
 			continue
 		}
-		bytes := LFM3A_VK_CODEC_MAX_POS*quant.kv_device_row_bytes(.F32, mmproj.LFM3A_CODEC_KV_DIM)
+		bytes := LFM3A_VK_CODEC_KV_RING*quant.kv_device_row_bytes(.F32, mmproj.LFM3A_CODEC_KV_DIM)
 		kb, kerr := lfm3a_vk_alloc(ex, bytes)
 		if kerr != .None { return kerr }
 		vb, verr := lfm3a_vk_alloc(ex, bytes)
@@ -714,6 +962,9 @@ lfm3a_vk_init :: proc(
 	proj_buf, p_err := make([]f32, ex.codec_frames_capacity*n, ex.allocator)
 	if p_err != nil { return .Memory_Allocate_Failed }
 	ex.codec_proj = proj_buf
+	if serr := lfm3a_vk_build_sets(ex); serr != .None {
+		return serr
+	}
 	ex.ready = true
 	return .None
 }
@@ -724,6 +975,9 @@ lfm3a_vk_destroy :: proc(ex: ^LFM3A_Vk_Engine) {
 	if ex == nil {
 		return
 	}
+	// Records, maps and arenas were made with the engine allocator in init.
+	// (A context assignment is block scoped, so it cannot sit inside an if.)
+	context.allocator = ex.allocator.procedure != nil ? ex.allocator : context.allocator
 	if ex.ctx != nil && ex.ctx.device != nil {
 		if ex.resources.in_flight {
 			_ = ink_vk_wait_labeled(ex.ctx, &ex.resources, "lfm3a")
@@ -735,6 +989,8 @@ lfm3a_vk_destroy :: proc(ex: ^LFM3A_Vk_Engine) {
 	}
 	delete(ex.depth_blocks, ex.allocator)
 	delete(ex.codec_blocks, ex.allocator)
+	delete(ex.depth_sets.blocks, ex.allocator)
+	delete(ex.codec_sets.blocks, ex.allocator)
 	delete(ex.codec_q, ex.allocator)
 	delete(ex.codec_z, ex.allocator)
 	delete(ex.codec_proj, ex.allocator)
@@ -774,59 +1030,13 @@ lfm3a_vk_prepare_depth_inputs :: proc(ex: ^LFM3A_Vk_Engine, hidden: []f32, codes
 }
 
 @(private)
-lfm3a_vk_depth_gather_emb :: proc(ex: ^LFM3A_Vk_Engine) -> vk.Vk_Error {
-	d := ex.depth
-	name_buf: [96]u8
-	name := lfm3_vk_shader_name(name_buf[:], "gather", d.embd.dtype)
-	params := Lfm3_Vk_Embed_Params{n_tokens = u32(d.n_cb), n_embd = u32(d.n_embd)}
-	ranges := [3]vk.Buffer_Range{
-		lfm3a_vk_range(ex.embd_table), lfm3a_vk_range(ex.d_indices), lfm3a_vk_range(ex.d_emb),
-	}
-	values := lfm3_vk_embed_values_per_block(d.embd.dtype)
-	groups := d.n_cb*((d.n_embd + values - 1)/values)
-	return lfm3a_vk_dispatch(ex, &ex.command, name, ranges[:], &params, size_of(params), groups)
-}
-
-@(private)
-lfm3a_vk_depth_head_row :: proc(ex: ^LFM3A_Vk_Engine, codebook: int) -> vk.Vk_Error {
-	d := ex.depth
-	n := d.n_embd
-	off := u64(codebook)*u64(n)*size_of(f32)
-	params := Lfm3_Vk_Rms_Params{n = u32(n), has_residual = 0, write_residual = 0, eps = d.eps}
-	ranges := [4]vk.Buffer_Range{
-		lfm3a_vk_range(ex.d_x, off, u64(n)*size_of(f32)),
-		lfm3a_vk_range(ex.zero),
-		lfm3a_vk_range(ex.head_norm, off, u64(n)*size_of(f32)),
-		lfm3a_vk_range(ex.d_x, off, u64(n)*size_of(f32)),
-	}
-	return lfm3a_vk_dispatch(ex, &ex.command, "norm_rms.spv", ranges[:],
-		&params, size_of(params), 1, barrier = false)
-}
-
-@(private)
-lfm3a_vk_depth_logits_row :: proc(ex: ^LFM3A_Vk_Engine, codebook: int) -> vk.Vk_Error {
-	d := ex.depth
-	n, vocab := d.n_embd, d.n_vocab
-	woff := u64(codebook)*u64(ex.embd_stride)*u64(ex.embd_row_bytes)
-	xoff := u64(codebook)*u64(n)*size_of(f32)
-	params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = d.embd.dtype, rows = vocab, cols = n})
-	params.output_offset = u32(codebook*vocab)
-	ranges := [3]vk.Buffer_Range{
-		lfm3a_vk_range(ex.embd_table, woff, u64(vocab)*u64(ex.embd_row_bytes)),
-		lfm3a_vk_range(ex.d_x, xoff, u64(n)*size_of(f32)),
-		lfm3a_vk_range(ex.d_logits),
-	}
-	name_buf: [96]u8
-	name := lfm3_vk_shader_name(name_buf[:], "gemv", d.embd.dtype)
-	return lfm3a_vk_dispatch(ex, &ex.command, name, ranges[:],
-		&params, size_of(params), int(groups), barrier = false)
-}
-
-// lfm3a_vk_depth_pass_submit runs one teacher-forced depthformer pass on the
-// device and waits. The readback buffer `d_logits_host` then holds `[12][2017]`
-// logits, codebook-major. Called by `lfm3a_vk_depth_logits` and the MaskGIT
-// sampler.
-lfm3a_vk_depth_pass_submit :: proc(ex: ^LFM3A_Vk_Engine, hidden: []f32, codes: []i32, selected: []int = nil) -> (err: vk.Vk_Error) {
+lfm3a_vk_depth_pass_submit :: proc(
+	ex: ^LFM3A_Vk_Engine,
+	hidden: []f32,
+	codes: []i32,
+	selected: []int = nil,
+	project := true,
+) -> (err: vk.Vk_Error) {
 	if ex == nil || !ex.ready {
 		return .Device_Unsupported
 	}
@@ -837,69 +1047,99 @@ lfm3a_vk_depth_pass_submit :: proc(ex: ^LFM3A_Vk_Engine, hidden: []f32, codes: [
 	cb, n, n_ff := d.n_cb, d.n_embd, d.n_ff
 	n_head, n_head_kv, head_dim := d.n_head, d.n_head_kv, d.head_dim
 	kv_dim := n_head_kv*head_dim
+	ds := &ex.depth_sets
 	lfm3a_vk_begin(ex) or_return
 	defer if err != .None {
 		vk.cmd_abandon_reuse(&ex.command)
 	}
 
-	// proj_in(hidden) + bias_mask + selected embedding or mask row. The CPU
-	// reference quantizes each Q8_0 projection's activation rows to the Q8_0
-	// grid; rounding activations in place before the projection matches it.
-	if d.proj_in.dtype == .Q8_0 {
-		if qerr := lfm3a_vk_quant_act(ex, ex.d_hidden, d.n_llm); qerr != .None { return qerr }
+	if project {
+		if d.proj_in.dtype == .Q8_0 {
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_hidden, d.n_llm); qerr != .None { return qerr }
+		}
+		name_buf: [96]u8
+		name := lfm3_vk_shader_name(name_buf[:], "gemv", d.proj_in.dtype)
+		params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = d.proj_in.dtype, rows = cb*n, cols = d.n_llm})
+		if derr := lfm3a_vk_dispatch_set(ex, &ex.command, name, ds.proj,
+			&params, size_of(params), int(groups)); derr != .None { return derr }
 	}
-	if perr := lfm3a_vk_project(ex, ex.d_x, ex.proj_in, ex.d_hidden,
-		cb*n, d.n_llm, 1, d.proj_in.dtype, barrier = true); perr != .None { return perr }
-	if verr := lfm3a_vk_vec_add(ex, ex.d_x, ex.d_bias_mask, ex.d_x, cb*n); verr != .None { return verr }
-	if gerr := lfm3a_vk_depth_gather_emb(ex); gerr != .None { return gerr }
-	if verr := lfm3a_vk_vec_add(ex, ex.d_x, ex.d_emb, ex.d_x, cb*n); verr != .None { return verr }
+	if verr := lfm3a_vk_vec_add_dispatch(ex, ds.bias_add, cb*n); verr != .None { return verr }
+	{
+		gather_name_buf: [96]u8
+		gather_name := lfm3_vk_shader_name(gather_name_buf[:], "gather", d.embd.dtype)
+		params := Lfm3_Vk_Embed_Params{n_tokens = u32(cb), n_embd = u32(n)}
+		values := lfm3_vk_embed_values_per_block(d.embd.dtype)
+		groups := cb*((n + values - 1)/values)
+		if gerr := lfm3a_vk_dispatch_set(ex, &ex.command, gather_name, ds.gather,
+			&params, size_of(params), groups); gerr != .None { return gerr }
+	}
+	if verr := lfm3a_vk_vec_add_dispatch(ex, ds.emb_add, cb*n); verr != .None { return verr }
+	if nerr := lfm3a_vk_norm_dispatch(ex, ds.ln1_first, cb, n, d.eps); nerr != .None { return nerr }
 
-	for &db, i in ex.depth_blocks {
+	for &bs, i in ds.blocks {
 		sb := &d.blocks[i]
-		if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.d_x), lfm3a_vk_range(db.ln1),
-			lfm3a_vk_range(ex.d_h), cb, n, d.eps); nerr != .None { return nerr }
+		db := &ex.depth_blocks[i]
 		if sb.attn_q.dtype == .Q8_0 && sb.attn_k.dtype == .Q8_0 && sb.attn_v.dtype == .Q8_0 && sb.attn_gate.dtype == .Q8_0 {
-			if qerr := lfm3a_vk_quant_act(ex, ex.d_h, cb*n); qerr != .None { return qerr }
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, cb*n); qerr != .None { return qerr }
 		}
-		if perr := lfm3a_vk_project(ex, ex.d_q, db.attn_q, ex.d_h, n, n, cb, sb.attn_q.dtype, barrier = false); perr != .None { return perr }
-		if perr := lfm3a_vk_project(ex, ex.d_k, db.attn_k, ex.d_h, kv_dim, n, cb, sb.attn_k.dtype, barrier = false); perr != .None { return perr }
-		if perr := lfm3a_vk_project(ex, ex.d_v, db.attn_v, ex.d_h, kv_dim, n, cb, sb.attn_v.dtype, barrier = false); perr != .None { return perr }
-		if perr := lfm3a_vk_project(ex, ex.d_gate, db.attn_gate, ex.d_h, n_head, n, cb, sb.attn_gate.dtype, barrier = true); perr != .None { return perr }
-		if qerr := lfm3a_vk_qk_rope(ex, ex.d_q, ex.d_k, ex.d_v, db.q_norm, db.k_norm,
-			ex.d_kcache, ex.d_vcache, cb, n_head, n_head_kv, head_dim, head_dim, 0, d.eps, 1e6); qerr != .None { return qerr }
-		if aerr := lfm3a_vk_attn_block_scope(ex, ex.d_q, ex.d_mix, ex.d_kcache, ex.d_vcache,
-			ex.d_gate, ex.d_scopes, cb, n_head, n_head_kv, head_dim); aerr != .None { return aerr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.q, n, n, cb, sb.attn_q.dtype, barrier = false); perr != .None { return perr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.k, kv_dim, n, cb, sb.attn_k.dtype, barrier = false); perr != .None { return perr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.v, kv_dim, n, cb, sb.attn_v.dtype, barrier = false); perr != .None { return perr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.gate, n_head, n, cb, sb.attn_gate.dtype, barrier = true); perr != .None { return perr }
+		if qerr := lfm3a_vk_qk_dispatch(ex, bs.qk, cb, n_head, n_head_kv, head_dim, head_dim, 0, 0, d.eps, 1e6); qerr != .None { return qerr }
+		if aerr := lfm3a_vk_attn_dispatch(ex, bs.attn, true, cb, n_head, n_head_kv, head_dim, 0, 0, 0); aerr != .None { return aerr }
 		if sb.attn_out.dtype == .Q8_0 {
-			if qerr := lfm3a_vk_quant_act(ex, ex.d_mix, cb*n); qerr != .None { return qerr }
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_mix, cb*n); qerr != .None { return qerr }
 		}
-		if perr := lfm3a_vk_project(ex, ex.d_h, db.attn_out, ex.d_mix, n, n, cb, sb.attn_out.dtype, barrier = true); perr != .None { return perr }
-		if verr := lfm3a_vk_vec_add(ex, ex.d_x, ex.d_h, ex.d_x, cb*n); verr != .None { return verr }
-		if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.d_x), lfm3a_vk_range(db.ln2),
-			lfm3a_vk_range(ex.d_h), cb, n, d.eps); nerr != .None { return nerr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.attn_out, n, n, cb, sb.attn_out.dtype, barrier = true); perr != .None { return perr }
+		if rerr := lfm3a_vk_res_dispatch(ex, bs.mid, cb, n, false, true, d.eps); rerr != .None { return rerr }
+
 		if sb.ffn_gate.dtype == .Q8_0 && sb.ffn_up.dtype == .Q8_0 {
-			if qerr := lfm3a_vk_quant_act(ex, ex.d_h, cb*n); qerr != .None { return qerr }
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, cb*n); qerr != .None { return qerr }
 		}
-		if perr := lfm3a_vk_project(ex, ex.d_ffn_a, db.ffn_gate, ex.d_h, n_ff, n, cb, sb.ffn_gate.dtype, barrier = false); perr != .None { return perr }
-		if perr := lfm3a_vk_project(ex, ex.d_ffn_b, db.ffn_up, ex.d_h, n_ff, n, cb, sb.ffn_up.dtype, barrier = true); perr != .None { return perr }
-		if serr := lfm3a_vk_swiglu(ex, ex.d_ffn_a, ex.d_ffn_b, ex.d_ffn_a, cb*n_ff); serr != .None { return serr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_gate, n_ff, n, cb, sb.ffn_gate.dtype, barrier = false); perr != .None { return perr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_up, n_ff, n, cb, sb.ffn_up.dtype, barrier = true); perr != .None { return perr }
+		if serr := lfm3a_vk_swiglu_dispatch(ex, ds.swiglu, cb*n_ff); serr != .None { return serr }
 		if sb.ffn_down.dtype == .Q8_0 {
-			if qerr := lfm3a_vk_quant_act(ex, ex.d_ffn_a, cb*n_ff); qerr != .None { return qerr }
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_ffn, cb*n_ff); qerr != .None { return qerr }
 		}
-		if perr := lfm3a_vk_project(ex, ex.d_h, db.ffn_down, ex.d_ffn_a, n, n_ff, cb, sb.ffn_down.dtype, barrier = true); perr != .None { return perr }
-		if verr := lfm3a_vk_vec_add(ex, ex.d_x, ex.d_h, ex.d_x, cb*n); verr != .None { return verr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_down, n, n_ff, cb, sb.ffn_down.dtype, barrier = true); perr != .None { return perr }
+		if rerr := lfm3a_vk_res_dispatch(ex, bs.tail, cb, n, false, true, d.eps); rerr != .None { return rerr }
+		_ = db
 	}
 
-	if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.d_x), lfm3a_vk_range(ex.output_norm),
-		lfm3a_vk_range(ex.d_x), cb, n, d.eps); nerr != .None { return nerr }
+	picked: [mmproj.LFM3A_DEPTH_CODEBOOKS]bool
+	if len(selected) > 0 {
+		for s in selected {
+			if s >= 0 && s < cb {
+				picked[s] = true
+			}
+		}
+	} else {
+		for i in 0 ..< cb {
+			picked[i] = true
+		}
+	}
 	for i in 0 ..< cb {
-		if herr := lfm3a_vk_depth_head_row(ex, i); herr != .None { return herr }
+		if !picked[i] {
+			continue
+		}
+		if herr := lfm3a_vk_norm_dispatch(ex, ds.head_norm[i], 1, n, d.eps, barrier = false); herr != .None { return herr }
 	}
 	vk.cmd_barrier_compute(&ex.command)
 	if d.embd.dtype == .Q8_0 {
-		if qerr := lfm3a_vk_quant_act(ex, ex.d_x, cb*n); qerr != .None { return qerr }
+		if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_x, cb*n); qerr != .None { return qerr }
 	}
 	for i in 0 ..< cb {
-		if lerr := lfm3a_vk_depth_logits_row(ex, i); lerr != .None { return lerr }
+		if !picked[i] {
+			continue
+		}
+		name_buf: [96]u8
+		name := lfm3_vk_shader_name(name_buf[:], "gemv", d.embd.dtype)
+		params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = d.embd.dtype, rows = d.n_vocab, cols = n})
+		params.output_offset = u32(i*d.n_vocab)
+		if lerr := lfm3a_vk_dispatch_set(ex, &ex.command, name, ds.logits[i],
+			&params, size_of(params), int(groups), barrier = false); lerr != .None { return lerr }
 	}
 	vk.cmd_barrier_compute(&ex.command)
 	ink_vk_cmd_barrier(&ex.command)
@@ -966,9 +1206,9 @@ lfm3a_vk_depth_sample_frame :: proc(
 	// back to the host staging buffer, packed at slots 0 ..< 4.
 	logits := slice.from_ptr((^f32)(ex.d_logits_host.mapped), d.n_cb*d.n_vocab)
 	k := 0
-	for n_pick in mmproj.LFM3A_DEPTH_SCHEDULE {
+	for n_pick, pass_index in mmproj.LFM3A_DEPTH_SCHEDULE {
 		selected := order[k:][:n_pick]
-		if perr := lfm3a_vk_depth_pass_submit(ex, hidden, codes, selected); perr != .None {
+		if perr := lfm3a_vk_depth_pass_submit(ex, hidden, codes, selected, pass_index == 0); perr != .None {
 			return false, perr
 		}
 		for i, slot in selected {
@@ -1043,7 +1283,8 @@ lfm3a_vk_codec_prelude :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, n_frames: int
 
 // lfm3a_vk_codec_submit decodes one chunk of at most
 // `LFM3A_VK_CODEC_CHUNK_FRAMES` frames through all eight blocks in a single
-// submission, carrying ShortConv history and attention K/V state at `c_pos`.
+// submission, carrying ShortConv history and the ring-buffered attention state
+// at `c_pos`.
 @(private)
 lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f32) -> (err: vk.Vk_Error) {
 	w := &ex.projector.lfm3a_codec
@@ -1055,12 +1296,13 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	kv_dim := mmproj.LFM3A_CODEC_KV_DIM
 	frames := len(codes)/mmproj.LFM3A_CODEC_CODEBOOKS
 	tokens := frames*mmproj.LFM3A_CODEC_FRAME_STACK
-	if ex.c_pos < 0 || ex.c_pos + tokens > LFM3A_VK_CODEC_MAX_POS {
+	if ex.c_pos < 0 || u64(ex.c_pos) + u64(tokens) > u64(1 << 31) {
 		return .Buffer_Too_Small
 	}
 	if prelude_err := lfm3a_vk_codec_prelude(ex, codes, frames); prelude_err != .None {
 		return prelude_err
 	}
+	ds := &ex.codec_sets
 	lfm3a_vk_begin(ex) or_return
 	defer if err != .None {
 		vk.cmd_abandon_reuse(&ex.command)
@@ -1071,83 +1313,66 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	ink_vk_cmd_barrier(&ex.command)
 
 	base_pos := ex.c_pos
-	for &sb, il in w.blocks {
-		db := &ex.codec_blocks[il]
-		if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.c_x), lfm3a_vk_range(db.ln1),
-			lfm3a_vk_range(ex.c_h), tokens, n, mmproj.LFM3A_CODEC_EPS); nerr != .None { return nerr }
-		if db.is_conv {
+	if nerr := lfm3a_vk_norm_dispatch(ex, ds.ln1_first, tokens, n, mmproj.LFM3A_CODEC_EPS); nerr != .None { return nerr }
+	for &bs, il in ds.blocks {
+		sb := &w.blocks[il]
+		if sb.is_conv {
 			if sb.conv_pw1.dtype == .Q8_0 {
-				if qerr := lfm3a_vk_quant_act(ex, ex.c_h, tokens*n); qerr != .None { return qerr }
+				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, tokens*n); qerr != .None { return qerr }
 			}
-			if perr := lfm3a_vk_project(ex, ex.c_bcx, db.conv_pw1, ex.c_h, 3*n, n, tokens, sb.conv_pw1.dtype, barrier = true); perr != .None { return perr }
-			state_off := u64(il*(mmproj.LFM3A_CODEC_L_CACHE - 1)*n)*size_of(f32)
-			state_bytes := u64((mmproj.LFM3A_CODEC_L_CACHE - 1)*n)*size_of(f32)
-			if cerr := lfm3a_vk_shortconv(ex, ex.c_bcx,
-				lfm3a_vk_range(ex.c_conv_state, state_off, state_bytes), db.conv_dw,
-				ex.c_mix, tokens, n, mmproj.LFM3A_CODEC_L_CACHE); cerr != .None { return cerr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.conv_pw1, 3*n, n, tokens, sb.conv_pw1.dtype, barrier = true); perr != .None { return perr }
+			if cerr := lfm3a_vk_shortconv_dispatch(ex, bs.conv, tokens, n, mmproj.LFM3A_CODEC_L_CACHE); cerr != .None { return cerr }
 			if sb.conv_pw2.dtype == .Q8_0 {
-				if qerr := lfm3a_vk_quant_act(ex, ex.c_mix, tokens*n); qerr != .None { return qerr }
+				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_mix, tokens*n); qerr != .None { return qerr }
 			}
-			if perr := lfm3a_vk_project(ex, ex.c_h, db.conv_pw2, ex.c_mix, n, n, tokens, sb.conv_pw2.dtype, barrier = true); perr != .None { return perr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.conv_pw2, n, n, tokens, sb.conv_pw2.dtype, barrier = true); perr != .None { return perr }
 		} else {
 			if sb.attn_q.dtype == .Q8_0 && sb.attn_k.dtype == .Q8_0 && sb.attn_v.dtype == .Q8_0 && sb.attn_gate.dtype == .Q8_0 {
-				if qerr := lfm3a_vk_quant_act(ex, ex.c_h, tokens*n); qerr != .None { return qerr }
+				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, tokens*n); qerr != .None { return qerr }
 			}
-			if perr := lfm3a_vk_project(ex, ex.c_q, db.attn_q, ex.c_h, n, n, tokens, sb.attn_q.dtype, barrier = false); perr != .None { return perr }
-			if perr := lfm3a_vk_project(ex, ex.c_k, db.attn_k, ex.c_h, kv_dim, n, tokens, sb.attn_k.dtype, barrier = false); perr != .None { return perr }
-			if perr := lfm3a_vk_project(ex, ex.c_v, db.attn_v, ex.c_h, kv_dim, n, tokens, sb.attn_v.dtype, barrier = false); perr != .None { return perr }
-			if perr := lfm3a_vk_project(ex, ex.c_gate_logits, db.attn_gate, ex.c_h, n_head, n, tokens, sb.attn_gate.dtype, barrier = true); perr != .None { return perr }
-			if qerr := lfm3a_vk_qk_rope(ex, ex.c_q, ex.c_k, ex.c_v, db.q_norm, db.k_norm,
-				ex.c_k_cache[il], ex.c_v_cache[il], tokens, n_head, n_head_kv, head_dim, head_dim,
-				base_pos, mmproj.LFM3A_CODEC_EPS, 1e6); qerr != .None { return qerr }
-			if aerr := lfm3a_vk_attn_prefill(ex, ex.c_q, ex.c_mix, ex.c_k_cache[il], ex.c_v_cache[il],
-				ex.c_gate_logits, tokens, n_head, n_head_kv, head_dim, base_pos,
-				mmproj.LFM3A_CODEC_SWA, true); aerr != .None { return aerr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.q, n, n, tokens, sb.attn_q.dtype, barrier = false); perr != .None { return perr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.k, kv_dim, n, tokens, sb.attn_k.dtype, barrier = false); perr != .None { return perr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.v, kv_dim, n, tokens, sb.attn_v.dtype, barrier = false); perr != .None { return perr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.gate, n_head, n, tokens, sb.attn_gate.dtype, barrier = true); perr != .None { return perr }
+			if qerr := lfm3a_vk_qk_dispatch(ex, bs.qk, tokens, n_head, n_head_kv, head_dim, head_dim,
+				base_pos, LFM3A_VK_CODEC_KV_RING_MASK, mmproj.LFM3A_CODEC_EPS, 1e6); qerr != .None { return qerr }
+			if aerr := lfm3a_vk_attn_dispatch(ex, bs.attn, false, tokens, n_head, n_head_kv, head_dim,
+				base_pos, mmproj.LFM3A_CODEC_SWA, LFM3A_VK_CODEC_KV_RING_MASK); aerr != .None { return aerr }
 			if sb.attn_out.dtype == .Q8_0 {
-				if qerr := lfm3a_vk_quant_act(ex, ex.c_mix, tokens*n); qerr != .None { return qerr }
+				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_mix, tokens*n); qerr != .None { return qerr }
 			}
-			if perr := lfm3a_vk_project(ex, ex.c_h, db.attn_out, ex.c_mix, n, n, tokens, sb.attn_out.dtype, barrier = true); perr != .None { return perr }
+			if perr := lfm3a_vk_gemm_dispatch(ex, bs.attn_out, n, n, tokens, sb.attn_out.dtype, barrier = true); perr != .None { return perr }
 		}
-		if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.c_h), lfm3a_vk_range(db.attn_post_norm),
-			lfm3a_vk_range(ex.c_h), tokens, n, mmproj.LFM3A_CODEC_EPS); nerr != .None { return nerr }
-		if verr := lfm3a_vk_vec_add(ex, ex.c_x, ex.c_h, ex.c_x, tokens*n); verr != .None { return verr }
-		if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.c_x), lfm3a_vk_range(db.ln2),
-			lfm3a_vk_range(ex.c_h), tokens, n, mmproj.LFM3A_CODEC_EPS); nerr != .None { return nerr }
+		if rerr := lfm3a_vk_res_dispatch(ex, bs.mid, tokens, n, true, true, mmproj.LFM3A_CODEC_EPS); rerr != .None { return rerr }
 		if sb.ffn_gate.dtype == .Q8_0 && sb.ffn_up.dtype == .Q8_0 {
-			if qerr := lfm3a_vk_quant_act(ex, ex.c_h, tokens*n); qerr != .None { return qerr }
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, tokens*n); qerr != .None { return qerr }
 		}
-		if perr := lfm3a_vk_project(ex, ex.c_gate, db.ffn_gate, ex.c_h, n_ff, n, tokens, sb.ffn_gate.dtype, barrier = false); perr != .None { return perr }
-		if perr := lfm3a_vk_project(ex, ex.c_up, db.ffn_up, ex.c_h, n_ff, n, tokens, sb.ffn_up.dtype, barrier = true); perr != .None { return perr }
-		if serr := lfm3a_vk_swiglu(ex, ex.c_gate, ex.c_up, ex.c_gate, tokens*n_ff); serr != .None { return serr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_gate, n_ff, n, tokens, sb.ffn_gate.dtype, barrier = false); perr != .None { return perr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_up, n_ff, n, tokens, sb.ffn_up.dtype, barrier = true); perr != .None { return perr }
+		if serr := lfm3a_vk_swiglu_dispatch(ex, ds.swiglu, tokens*n_ff); serr != .None { return serr }
 		if sb.ffn_down.dtype == .Q8_0 {
-			if qerr := lfm3a_vk_quant_act(ex, ex.c_gate, tokens*n_ff); qerr != .None { return qerr }
+			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_gate, tokens*n_ff); qerr != .None { return qerr }
 		}
-		if perr := lfm3a_vk_project(ex, ex.c_h, db.ffn_down, ex.c_gate, n, n_ff, tokens, sb.ffn_down.dtype, barrier = true); perr != .None { return perr }
-		if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.c_h), lfm3a_vk_range(db.ffn_post_norm),
-			lfm3a_vk_range(ex.c_h), tokens, n, mmproj.LFM3A_CODEC_EPS); nerr != .None { return nerr }
-		if verr := lfm3a_vk_vec_add(ex, ex.c_x, ex.c_h, ex.c_x, tokens*n); verr != .None { return verr }
+		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_down, n, n_ff, tokens, sb.ffn_down.dtype, barrier = true); perr != .None { return perr }
+		if rerr := lfm3a_vk_res_dispatch(ex, bs.tail, tokens, n, true, true, mmproj.LFM3A_CODEC_EPS); rerr != .None { return rerr }
 	}
-	if nerr := lfm3a_vk_norm(ex, lfm3a_vk_range(ex.c_x), lfm3a_vk_range(ex.output_norm_codec),
-		lfm3a_vk_range(ex.c_x), tokens, n, mmproj.LFM3A_CODEC_EPS); nerr != .None { return nerr }
 	if w.out_proj.dtype == .Q8_0 {
-		if qerr := lfm3a_vk_quant_act(ex, ex.c_x, tokens*n); qerr != .None { return qerr }
+		if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_x, tokens*n); qerr != .None { return qerr }
 	}
-	if perr := lfm3a_vk_project(ex, ex.c_polar, ex.out_proj, ex.c_x,
-		2*mmproj.ISTFT_BINS, n, tokens, w.out_proj.dtype, barrier = true); perr != .None { return perr }
+	if perr := lfm3a_vk_gemm_dispatch(ex, ds.out_proj, 2*mmproj.ISTFT_BINS, n, tokens, w.out_proj.dtype, barrier = true); perr != .None { return perr }
+	width := 2*mmproj.ISTFT_BINS
+	bias_params := Elementwise_Vk_Params{
+		count = u32(tokens*width), width = u32(width), op = u32(Elementwise_Op.Add),
+		a_stride = u32(width), b_stride = 0, out_stride = u32(width),
+	}
+	if berr := lfm3a_vk_dispatch_set(ex, &ex.command, "elementwise.spv", ds.out_bias,
+		&bias_params, size_of(bias_params), (tokens*width + 255)/256); berr != .None { return berr }
 	ink_vk_cmd_barrier(&ex.command)
-	ink_vk_cmd_copy(&ex.command, ex.c_polar_host, ex.c_polar, tokens*2*mmproj.ISTFT_BINS)
+	ink_vk_cmd_copy(&ex.command, ex.c_polar_host, ex.c_polar, tokens*width)
 	if serr := lfm3a_vk_submit(ex); serr != .None {
 		return serr
 	}
-	// The codec's out_proj bias is added on the host copy out, preserving the
-	// CPU `row += bias` order. The host reads only this chunk's polar frames.
-	src := slice.from_ptr((^f32)(ex.c_polar_host.mapped), tokens*2*mmproj.ISTFT_BINS)
-	for t in 0 ..< tokens {
-		row := src[t*2*mmproj.ISTFT_BINS:][:2*mmproj.ISTFT_BINS]
-		dst := polar_out[t*2*mmproj.ISTFT_BINS:][:2*mmproj.ISTFT_BINS]
-		copy(dst, row)
-		cpu.vec_add(dst, dst, w.out_proj_b[:2*mmproj.ISTFT_BINS])
-	}
+	mem.copy(raw_data(polar_out), ex.c_polar_host.mapped, tokens*width*size_of(f32))
 	ex.c_pos += tokens
 	return .None
 }

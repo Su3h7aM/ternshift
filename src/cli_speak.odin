@@ -41,6 +41,35 @@ session_has_speech :: proc(session: ^Session) -> bool {
 		.Gen_Audio in session.projector.modalities && session.projector.lfm3a_codec.blocks != nil
 }
 
+// session_speech_vk_ensure lazily loads the depthformer and uploads the Vulkan
+// speech-output engine once per session. The pointers stay owned by the
+// session until `close_session`.
+session_speech_vk_ensure :: proc(session: ^Session) -> (gen: ^model.LFM3A_Vk_Engine, depth: ^mmproj.LFM3A_Depth, failure: string) {
+	engine, on_vk := session.engine.(^Lfm3_Vk_Engine)
+	if !on_vk {
+		return nil, nil, "speech generation requires the LFM3 Vulkan engine"
+	}
+	if !engine.depth_ready {
+		d, depth_err := mmproj.lfm3a_depth_load(&session.projector, runtime.heap_allocator())
+		if depth_err != .None {
+			return nil, nil, fmt.tprintf("cannot load the speech generator: %v", depth_err)
+		}
+		engine.depth = d
+		engine.depth_ready = true
+	}
+	if !engine.speech_ready {
+		// The speech engine outlives the request that initialised it, so its
+		// host maps and device structs must not use a per-job arena.
+		if verr := model.lfm3a_vk_init(
+			&engine.speech, &engine.exec.ctx, &session.projector, &engine.depth, runtime.heap_allocator(),
+		); verr != .None {
+			return nil, nil, fmt.tprintf("cannot initialise the Vulkan speech generator: %s", vk.vk_error_string(verr))
+		}
+		engine.speech_ready = true
+	}
+	return &engine.speech, &engine.depth, ""
+}
+
 // speak_run resets the session, prefills `prompt` from position 0 and runs the
 // LFM3-Audio generation state machine with the LiquidCodec sink, returning the
 // resulting 24 kHz PCM and text tokens. `allocator` owns the result buffers.
@@ -57,11 +86,12 @@ speak_run :: proc(
 		return {}, "speech generation requires an LFM3 model with an LFM3-Audio --mmproj"
 	}
 	heap := runtime.heap_allocator()
-	depth, depth_err := mmproj.lfm3a_depth_load(&session.projector, heap)
-	if depth_err != .None {
-		return {}, fmt.tprintf("cannot load the speech generator: %v", depth_err)
+	depth_local: mmproj.LFM3A_Depth
+	depth: ^mmproj.LFM3A_Depth
+	depth_owned := false
+	defer if depth_owned {
+		mmproj.lfm3a_depth_destroy(&depth_local)
 	}
-	defer mmproj.lfm3a_depth_destroy(&depth)
 
 	specials := session.tokenizer.special_ids
 	tokens: model.LFM3A_Gen_Tokens
@@ -87,37 +117,40 @@ speak_run :: proc(
 	model.lfm3a_codec_sink_init(&sink, &session.projector, heap)
 	defer model.lfm3a_codec_sink_destroy(&sink)
 
-	vk_gen: model.LFM3A_Vk_Engine
-	vk_ready := false
-	defer if vk_ready {
-		model.lfm3a_vk_destroy(&vk_gen)
-	}
 	g := model.LFM3A_Gen {
 		w         = &session.weights,
-		depth     = &depth,
-		sampling  = depth.sampling,
 		sink      = model.lfm3a_codec_sink_handle,
 		sink_user = &sink,
 	}
 	#partial switch engine in session.engine {
 	case ^Lfm3_Cpu_Engine:
+		d, depth_err := mmproj.lfm3a_depth_load(&session.projector, heap)
+		if depth_err != .None {
+			return {}, fmt.tprintf("cannot load the speech generator: %v", depth_err)
+		}
+		depth_local = d
+		depth_owned = true
+		depth = &depth_local
 		g.backend = .Cpu
 		g.state = &engine.state
 		g.scratch = &engine.scratch
 		g.pool = &engine.pool
 	case ^Lfm3_Vk_Engine:
+		vk_gen, vk_depth, init_failure := session_speech_vk_ensure(session)
+		if init_failure != "" {
+			return {}, init_failure
+		}
+		depth = vk_depth
 		g.backend = .Vk
 		g.vk = &engine.exec
 		g.pool = &engine.pool
-		if verr := model.lfm3a_vk_init(&vk_gen, &engine.exec.ctx, &session.projector, &depth); verr != .None {
-			return {}, fmt.tprintf("cannot initialise the Vulkan speech generator: %s", vk.vk_error_string(verr))
-		}
-		vk_ready = true
-		g.vk_gen = &vk_gen
-		sink.vk_engine = &vk_gen
+		g.vk_gen = vk_gen
+		sink.vk_engine = vk_gen
 	case:
 		return {}, "speech generation requires the LFM3 CPU or Vulkan engine"
 	}
+	g.depth = depth
+	g.sampling = depth.sampling
 	session_reset(session)
 	generated, gen_ok := model.lfm3a_generate_prompt(&g, tokens, prompt, seed, max_slots, continuing, out_mode, heap)
 	if !gen_ok {

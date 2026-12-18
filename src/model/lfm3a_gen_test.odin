@@ -22,7 +22,7 @@ Stub_Gen :: struct {
 
 @(private = "file")
 stub_io :: proc(s: ^Stub_Gen) -> LFM3A_Gen_IO {
-	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
+	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32, compute_logits: bool) -> ([]f32, bool) {
 		s := (^Stub_Gen)(user)
 		append(&s.trace, row == nil ? 't' : 'a')
 		hidden[0] += 1

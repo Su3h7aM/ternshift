@@ -156,7 +156,7 @@ LFM3A_Gen_IO :: struct {
 	// forward runs one LLM position: the token `token` when `row` is nil,
 	// else the embedding row `row`. It writes the post-norm hidden state into
 	// `hidden` and returns the logits of the position.
-	forward:     proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> (logits: []f32, ok: bool),
+	forward:     proc(user: rawptr, token: i32, row: []f32, hidden: []f32, compute_logits: bool) -> (logits: []f32, ok: bool),
 	// frame samples one audio frame from `hidden`; see
 	// `mmproj.lfm3a_depth_sample_frame` (`feedback` only when it returns
 	// non-EOS or `continuing`).
@@ -220,7 +220,8 @@ lfm3a_generate :: proc(
 				return true
 			}
 			append(&result.text, token)
-			logits = io.forward(io.user, token, nil, hidden) or_return
+			lfm3a_gen_end_slot(m, interleaving)
+			logits = io.forward(io.user, token, nil, hidden, lfm3a_gen_next_is_text(m)) or_return
 		} else {
 			is_eos := io.frame(io.user, hidden, result.codes[:], frame, feedback, m.continuing) or_return
 			stop, flush := lfm3a_gen_on_frame(m, is_eos)
@@ -239,9 +240,9 @@ lfm3a_generate :: proc(
 					io.codes(io.user, frame, false) or_return
 				}
 			}
-			logits = io.forward(io.user, 0, feedback, hidden) or_return
+			lfm3a_gen_end_slot(m, interleaving)
+			logits = io.forward(io.user, 0, feedback, hidden, lfm3a_gen_next_is_text(m)) or_return
 		}
-		lfm3a_gen_end_slot(m, interleaving)
 	}
 	return true
 }
@@ -313,7 +314,7 @@ lfm3a_gen_prefill :: proc(g: ^LFM3A_Gen, tokens: []i32, hidden: []f32) -> (logit
 // `row` when it is non-nil. It advances `g.pos` and writes the post-norm
 // hidden state.
 @(private)
-lfm3a_gen_forward :: proc(g: ^LFM3A_Gen, token: i32, row: []f32, hidden: []f32) -> (logits: []f32, ok: bool) {
+lfm3a_gen_forward :: proc(g: ^LFM3A_Gen, token: i32, row: []f32, hidden: []f32, compute_logits: bool) -> (logits: []f32, ok: bool) {
 	if g.pos < 0 || g.pos >= lfm3a_gen_max_seq(g) {
 		return nil, false
 	}
@@ -325,7 +326,7 @@ lfm3a_gen_forward :: proc(g: ^LFM3A_Gen, token: i32, row: []f32, hidden: []f32) 
 			spans[0] = {start = 0, count = 1, rows = row}
 			embed = spans[:]
 		}
-		logits = lfm3_forward_token(g.w, g.state, g.scratch, g.pool, token, g.pos, true, embed, hidden)
+		logits = lfm3_forward_token(g.w, g.state, g.scratch, g.pool, token, g.pos, compute_logits, embed, hidden)
 		g.pos += 1
 		return logits, true
 	case .Vk:
@@ -336,7 +337,7 @@ lfm3a_gen_forward :: proc(g: ^LFM3A_Gen, token: i32, row: []f32, hidden: []f32) 
 			spans[0] = {start = 0, count = 1, rows = row}
 			input.embed_spans = spans[:]
 		}
-		step_logits, err := lfm3_vk_forward_multimodal(g.vk, input, g.pos, true, hidden)
+		step_logits, err := lfm3_vk_forward_multimodal(g.vk, input, g.pos, compute_logits, hidden)
 		if err != .None {
 			return nil, false
 		}
@@ -348,8 +349,8 @@ lfm3a_gen_forward :: proc(g: ^LFM3A_Gen, token: i32, row: []f32, hidden: []f32) 
 
 // lfm3a_gen_io binds `g` to the machine's IO.
 lfm3a_gen_io :: proc(g: ^LFM3A_Gen) -> LFM3A_Gen_IO {
-	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
-		return lfm3a_gen_forward((^LFM3A_Gen)(user), token, row, hidden)
+	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32, compute_logits: bool) -> ([]f32, bool) {
+		return lfm3a_gen_forward((^LFM3A_Gen)(user), token, row, hidden, compute_logits)
 	}
 	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
 		g := (^LFM3A_Gen)(user)
@@ -424,9 +425,14 @@ lfm3a_generate_prompt :: proc(
 		return {}, false
 	}
 	g.pos = len(effective)
-	clear(&g.text_recent)
-	g.text_recent = make([dynamic]i32, context.temp_allocator)
-	defer delete(g.text_recent)
+	// Keep the caller's slice intact: the sampler's recent-token list is
+	// per-prompt scratch owned by this temp scope.
+	previous_recent := g.text_recent
+	g.text_recent = make([dynamic]i32, 0, 0, context.temp_allocator)
+	defer {
+		delete(g.text_recent)
+		g.text_recent = previous_recent
+	}
 	result.codes = make([dynamic]i32, allocator)
 	result.text = make([dynamic]i32, allocator)
 	if !lfm3a_generate(&m, lfm3a_gen_io(g), hidden, logits, g.depth.n_cb, max_slots, &result, allocator) {

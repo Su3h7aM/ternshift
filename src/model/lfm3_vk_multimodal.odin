@@ -141,7 +141,7 @@ lfm3_vk_forward_multimodal :: proc(
 	}
 
 	tokens := input.tokens
-	want_head := compute_logits || last_hidden != nil
+	want_head := compute_logits
 	prefill := len(tokens) > 1
 	for offset := 0; offset < len(tokens); {
 		count := prefill ? lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, false) : 1
@@ -149,11 +149,12 @@ lfm3_vk_forward_multimodal :: proc(
 		lfm3_vk_stage_overlay(ex, input, offset, count, pos + offset) or_return
 		last := offset + count == len(tokens)
 		head := want_head && last
-		if head {
+		want_hidden := last_hidden != nil && last
+		if head || want_hidden {
 			lfm3_vk_bind_final_row(ex, count - 1)
-			ex.copy_hidden = last_hidden != nil
+			ex.copy_hidden = want_hidden
 		}
-		lfm3_vk_run_step(ex, count, pos + offset, head, false, prefill = prefill) or_return
+		lfm3_vk_run_step(ex, count, pos + offset, head, false, prefill = prefill, compute_last_hidden = want_hidden) or_return
 		offset += count
 	}
 	if last_hidden != nil {

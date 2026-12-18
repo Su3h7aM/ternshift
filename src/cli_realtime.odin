@@ -17,7 +17,6 @@ import mmproj "./mmproj"
 import model "./model"
 import tensor "./tensor"
 import tokenizer "./tokenizer"
-import vk "./vk"
 
 // Realtime speech-to-speech over the OpenAI Realtime event shape: one WebSocket
 // per conversation. Incoming audio is buffered as base64 PCM16, committed into
@@ -380,7 +379,7 @@ Realtime_Text_State :: struct {
 
 @(private = "file")
 realtime_gen_io :: proc(g: ^Realtime_Gen) -> model.LFM3A_Gen_IO {
-	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
+	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32, compute_logits: bool) -> ([]f32, bool) {
 		g := (^Realtime_Gen)(user)
 		if g.backend == .Vk {
 			if g.vk == nil || g.pos < 0 || g.pos >= g.vk.max_seq {
@@ -393,7 +392,7 @@ realtime_gen_io :: proc(g: ^Realtime_Gen) -> model.LFM3A_Gen_IO {
 				spans[0] = {start = 0, count = 1, rows = row}
 				input.embed_spans = spans[:]
 			}
-			step_logits, err := model.lfm3_vk_forward_multimodal(g.vk, input, g.pos, true, hidden)
+			step_logits, err := model.lfm3_vk_forward_multimodal(g.vk, input, g.pos, compute_logits, hidden)
 			if err != .None {
 				return nil, false
 			}
@@ -410,7 +409,7 @@ realtime_gen_io :: proc(g: ^Realtime_Gen) -> model.LFM3A_Gen_IO {
 			embed = spans[:]
 		}
 		return model.lfm3_forward_token(
-			g.w, g.state, g.scratch, g.pool, token, g.state.pos, true, embed, hidden,
+			g.w, g.state, g.scratch, g.pool, token, g.state.pos, compute_logits, embed, hidden,
 		), true
 	}
 	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
@@ -643,24 +642,30 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		return
 	}
 
-	depth, depth_err := mmproj.lfm3a_depth_load(&session.projector, heap)
-	if depth_err != .None {
-		realtime_send_error(rt, fmt.tprintf("cannot load the speech generator: %v", depth_err))
-		return
+	depth_local: mmproj.LFM3A_Depth
+	depth: ^mmproj.LFM3A_Depth
+	depth_owned := false
+	defer if depth_owned {
+		mmproj.lfm3a_depth_destroy(&depth_local)
 	}
-	defer mmproj.lfm3a_depth_destroy(&depth)
-
-	vk_gen: model.LFM3A_Vk_Engine
-	vk_ready := false
-	defer if vk_ready {
-		model.lfm3a_vk_destroy(&vk_gen)
-	}
+	speech_vk: ^model.LFM3A_Vk_Engine
 	if is_vk {
-		if verr := model.lfm3a_vk_init(&vk_gen, &vk_engine.exec.ctx, &session.projector, &depth); verr != .None {
-			realtime_send_error(rt, fmt.tprintf("cannot initialise the Vulkan speech generator: %s", vk.vk_error_string(verr)))
+		vk_gen, vk_depth, init_failure := session_speech_vk_ensure(session)
+		if init_failure != "" {
+			realtime_send_error(rt, init_failure)
 			return
 		}
-		vk_ready = true
+		speech_vk = vk_gen
+		depth = vk_depth
+	} else {
+		d, depth_err := mmproj.lfm3a_depth_load(&session.projector, heap)
+		if depth_err != .None {
+			realtime_send_error(rt, fmt.tprintf("cannot load the speech generator: %v", depth_err))
+			return
+		}
+		depth_local = d
+		depth_owned = true
+		depth = &depth_local
 	}
 	sink := Realtime_Sink{
 		rt            = rt,
@@ -668,7 +673,7 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		allocator     = rt.allocator,
 		max_positions = (max_slots + 4) * mmproj.LFM3A_CODEC_FRAME_STACK,
 		use_vk        = is_vk,
-		vk_engine     = vk_ready ? &vk_gen : nil,
+		vk_engine     = speech_vk,
 		item_id       = item_id,
 		response_id   = response_id,
 	}
@@ -759,9 +764,9 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		scratch  = is_cpu ? &cpu_engine.scratch : nil,
 		pool     = is_cpu ? &cpu_engine.pool : &vk_engine.pool,
 		vk       = is_vk ? &vk_engine.exec : nil,
-		vk_gen   = vk_ready ? &vk_gen : nil,
+		vk_gen   = speech_vk,
 		pos      = g_pos,
-		depth    = &depth,
+		depth    = depth,
 		sampling = depth.sampling,
 		sink     = &sink,
 		text     = &text_state,

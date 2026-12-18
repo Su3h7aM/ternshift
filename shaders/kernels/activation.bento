@@ -128,13 +128,16 @@ fn quantize_q8_0(cs: QuantBindings) with (wg: std::WorkGroup) {
 	// instruction on some devices truncates, so round the bits explicitly.
 	let bits = std::float_bits_to_uint(d);
 	let sign = (bits >> 16) & 0x8000;
-	let exp = ((bits >> 23) & 0xff) - 127 + 15;
+	let biased = (bits >> 23) & 0xff;
+	// Guard d == 0 and f32 subnormals: exp would underflow in u32.
+	let exp_ok = biased > 112;
+	let exp = exp_ok ? biased - 112 : 0;
 	let mant = (bits >> 13) & 0x3ff;
 	let rem = bits & 0x1fff;
 	let round_up: u32 = (rem > 0x1000 || (rem == 0x1000 && (mant & 1) != 0)) ? 1 : 0;
 	let mant_r = mant + round_up;
 	let exp_r = exp + (mant_r == 0x400 ? 1 : 0);
-	let half_bits = sign | (exp_r << 10) | (mant_r & 0x3ff);
+	let half_bits = !exp_ok ? 0 : (exp_r >= 31 ? (sign | 0x7c00) : (sign | (exp_r << 10) | (mant_r & 0x3ff)));
 	let dh = std::unpack_half2x16(half_bits).x;
 	let scaled = d != 0.0 ? value / d : 0.0;
 	let whole = std::trunc(scaled);
