@@ -384,3 +384,142 @@ test_weights_load_rejects_cold_file :: proc(t: ^testing.T) {
 	}
 	lfm3_config_destroy(&cfg)
 }
+
+@(private)
+lfm3_test_kv_heads := [3]i32{0, 4, 4}
+
+@(private)
+lfm3_test_pattern := [3]bool{false, false, true}
+
+// lfm3_test_file builds an in-memory metadata table with the mandatory LFM3
+// geometry keys plus `extra`.
+@(private)
+lfm3_test_file :: proc(file: ^gguf.File, extra: []gguf.KV) {
+	file.kv_index = make(map[string]int, context.temp_allocator)
+	file.kvs = make([dynamic]gguf.KV, context.temp_allocator)
+	file.tensor_index = make(map[string]u32, context.temp_allocator)
+	file.tensors = make([dynamic]gguf.Tensor, context.temp_allocator)
+	base := []gguf.KV{
+		{"general.architecture", "lfm3"},
+		{"lfm3.block_count", i32(3)},
+		{"lfm3.context_length", i32(64)},
+		{"lfm3.embedding_length", i32(8)},
+		{"lfm3.feed_forward_length", i32(16)},
+		{"lfm3.attention.head_count", i32(4)},
+		{"lfm3.attention.key_length", i32(4)},
+		{"lfm3.attention.value_length", i32(4)},
+		{"lfm3.rope.dimension_count", i32(4)},
+		{"lfm3.attention.sliding_window", i32(4)},
+		{"lfm3.shortconv.l_cache", i32(7)},
+		{"lfm3.rope.freq_base", f32(1.0e6)},
+		{"lfm3.rope.freq_base_swa", f32(1.0e4)},
+		{"lfm3.attention.layer_norm_rms_epsilon", f32(1.0e-5)},
+		{"lfm3.attention.head_count_kv", gguf.Array{elem = .I32, count = 3, data = lfm3_test_kv_heads[:]}},
+		{"lfm3.attention.sliding_window_pattern", gguf.Array{elem = .Bool, count = 3, data = lfm3_test_pattern[:]}},
+	}
+	for kv in base {
+		file.kv_index[kv.key] = len(file.kvs)
+		append(&file.kvs, kv)
+	}
+	for kv in extra {
+		file.kv_index[kv.key] = len(file.kvs)
+		append(&file.kvs, kv)
+	}
+}
+
+@(test)
+test_lfm3_config_decision_metadata :: proc(t: ^testing.T) {
+	// A generative file omits the new keys: causal defaults to true, the decision
+	// type is empty, temperatures default to one and there are no tables.
+	file: gguf.File
+	lfm3_test_file(&file, nil)
+	plain, plain_err := lfm3_config_from_file(&file, context.temp_allocator)
+	if !testing.expect_value(t, plain_err, LFM3_Error.None) {
+		return
+	}
+	defer lfm3_config_destroy(&plain, context.temp_allocator)
+	testing.expect(t, plain.causal, "generative LFM3 must default to causal")
+	testing.expect_value(t, plain.decision_type, "")
+	testing.expect_value(t, plain.decision_temperature_noul, f32(1))
+	testing.expect_value(t, plain.decision_temperature_choice, f32(1))
+	testing.expect_value(t, plain.decision_temperature_score, f32(1))
+	testing.expect_value(t, len(plain.decision_calibration), 0)
+
+	// d1 metadata sets causal=false, the decision type, per-type temperatures
+	// and optional calibration tables.
+	table_values := make([]f32, 6, context.temp_allocator)
+	copy(table_values, []f32{0, 0.05, 0.25, 0.5, 1, 0.95})
+	extra := []gguf.KV{
+		{"lfm3.attention.causal", false},
+		{"lfm3.decision.type", "lfm3-d1"},
+		{"lfm3.decision.temperature.choice", f32(1.3373984)},
+		{"lfm3.decision.temperature.noul", f32(1.3373984)},
+		{"lfm3.decision.temperature.score", f32(1.3373984)},
+		{"lfm3.decision.calibration.multiple", gguf.Array{elem = .F32, count = 6, data = table_values}},
+	}
+	lfm3_test_file(&file, extra)
+	decoded, decoded_err := lfm3_config_from_file(&file, context.temp_allocator)
+	if !testing.expect_value(t, decoded_err, LFM3_Error.None) {
+		return
+	}
+	defer lfm3_config_destroy(&decoded, context.temp_allocator)
+	testing.expect(t, !decoded.causal, "d1 must be non-causal")
+	testing.expect_value(t, decoded.decision_type, "lfm3-d1")
+	testing.expect_value(t, decoded.decision_temperature_noul, f32(1.3373984))
+	testing.expect_value(t, decoded.decision_temperature_choice, f32(1.3373984))
+	testing.expect_value(t, decoded.decision_temperature_score, f32(1.3373984))
+	if !testing.expect_value(t, len(decoded.decision_calibration), 1) {
+		return
+	}
+	table := decoded.decision_calibration[0]
+	testing.expect_value(t, table.name, "multiple")
+	testing.expect_value(t, len(table.knots), 3)
+	testing.expect_value(t, table.knots[0], LFM3_Calibration_Pair{raw = 0, calibrated = 0.05})
+	testing.expect_value(t, table.knots[2], LFM3_Calibration_Pair{raw = 1, calibrated = 0.95})
+
+	// A calibration array with an odd count, a non-float array and a negative
+	// temperature are invalid metadata.
+	lfm3_test_file(&file, {{"lfm3.decision.calibration.bad", gguf.Array{elem = .F32, count = 3, data = make([]f32, 3, context.temp_allocator)}}})
+	bad, bad_err := lfm3_config_from_file(&file, context.temp_allocator)
+	lfm3_config_destroy(&bad, context.temp_allocator)
+	testing.expect_value(t, bad_err, LFM3_Error.Invalid_Metadata)
+
+	lfm3_test_file(&file, {{"lfm3.decision.calibration.bad", gguf.Array{elem = .I32, count = 2, data = make([]i32, 2, context.temp_allocator)}}})
+	bad, bad_err = lfm3_config_from_file(&file, context.temp_allocator)
+	lfm3_config_destroy(&bad, context.temp_allocator)
+	testing.expect_value(t, bad_err, LFM3_Error.Invalid_Metadata)
+
+	lfm3_test_file(&file, {{"lfm3.decision.temperature.noul", f32(-1)}})
+	bad, bad_err = lfm3_config_from_file(&file, context.temp_allocator)
+	lfm3_config_destroy(&bad, context.temp_allocator)
+	testing.expect_value(t, bad_err, LFM3_Error.Invalid_Metadata)
+
+	lfm3_test_file(&file, {{"lfm3.attention.causal", "no"}})
+	bad, bad_err = lfm3_config_from_file(&file, context.temp_allocator)
+	lfm3_config_destroy(&bad, context.temp_allocator)
+	testing.expect_value(t, bad_err, LFM3_Error.Invalid_Metadata)
+}
+
+@(test)
+test_lfm3_d1_config_from_model :: proc(t: ^testing.T) {
+	path := modeldir.d1_path()
+	if path == "" {
+		return
+	}
+	file, open_err := gguf.open(path, .Cold_Fd)
+	if !testing.expectf(t, open_err == .None, "open %s: %v", path, open_err) {
+		return
+	}
+	defer gguf.close(file)
+	cfg, cfg_err := lfm3_config_from_file(file)
+	if !testing.expectf(t, cfg_err == .None, "parse d1 config: %s", lfm3_error_string(cfg_err)) {
+		return
+	}
+	defer lfm3_config_destroy(&cfg)
+	testing.expect(t, !cfg.causal, "d1 must set lfm3.attention.causal=false")
+	testing.expect_value(t, cfg.decision_type, "lfm3-d1")
+	testing.expect(t, cfg.decision_temperature_noul == f32(1.3373984098434448), "noul temperature")
+	testing.expect(t, cfg.decision_temperature_choice == f32(1.3373984098434448), "choice temperature")
+	testing.expect(t, cfg.decision_temperature_score == f32(1.3373984098434448), "score temperature")
+	testing.expect_value(t, len(cfg.decision_calibration), 0)
+}

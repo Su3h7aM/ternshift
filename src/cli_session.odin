@@ -32,6 +32,9 @@ Session_Options :: struct {
 	mmproj_path: string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
 	draft_steps: int,
+	// allow_decision opens non-causal LFM3 decision models; generative commands
+	// leave it false and reject them.
+	allow_decision: bool,
 }
 
 // DRAFT_STEPS_OPTION caps the DSpark (--draft-model) draft length per round.
@@ -234,6 +237,20 @@ Lfm3_Cpu_Engine :: struct {
 	state:   model.LFM3_State,
 	scratch: cpu.Scratch,
 	pool:    tensor.Thread_Pool,
+}
+
+// lfm3_generative_gate_error names why a non-causal LFM3 decision model cannot
+// run through the generative commands, or returns "" for a causal model.
+lfm3_generative_gate_error :: proc(cfg: ^model.LFM3_Config, path: string) -> string {
+	if cfg == nil || cfg.causal {
+		return ""
+	}
+	kind := cfg.decision_type != "" ? cfg.decision_type : "causal=false"
+	return fmt.tprintf(
+		"%s is a non-causal LFM3 decision model (%s); generative inference commands only run causal LFM3 files",
+		path,
+		kind,
+	)
 }
 
 // Lfm3_Vk_Engine is the device-resident LFM3 executor. Weights, activations and
@@ -504,6 +521,10 @@ open_session :: proc(
 			return session, false
 		}
 		session.weights = weights
+		if gate_error := lfm3_generative_gate_error(&weights.cfg, path); gate_error != "" && !options.allow_decision {
+			fmt.eprintfln("ternshift: %s", gate_error)
+			return session, false
+		}
 		positions := clamp_positions(max_seq, session.weights.cfg.context_length)
 		session.ctx = positions
 

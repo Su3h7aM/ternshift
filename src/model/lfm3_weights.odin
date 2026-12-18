@@ -3,6 +3,7 @@ package model
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import gguf "../gguf"
 
 // LFM3_ARCHITECTURE is the `general.architecture` value these loaders accept.
@@ -66,6 +67,21 @@ LFM3_Layer_Kind :: enum {
 	SWA_Attn,
 }
 
+// LFM3_Calibration_Pair is one (raw, calibrated) knot of an optional decision
+// calibration table.
+LFM3_Calibration_Pair :: struct {
+	raw:        f32,
+	calibrated: f32,
+}
+
+// LFM3_Calibration_Table is one named piecewise-linear decision calibration
+// table. The name and knots are owned by the config and released by
+// `lfm3_config_destroy`.
+LFM3_Calibration_Table :: struct {
+	name:  string,
+	knots: []LFM3_Calibration_Pair,
+}
+
 // LFM3_Config is the model geometry read from GGUF metadata.
 //
 // `head_count_kv` and `sliding_window_pattern` are owned by whoever parsed the
@@ -92,6 +108,19 @@ LFM3_Config :: struct {
 	shortconv_l_cache:      int,
 	// vocab_size is the token_embd row count, cross-checked against the tokenizer array.
 	vocab_size:             int,
+	// causal is `lfm3.attention.causal`; it defaults to true when absent and is
+	// false for the d1 decision model.
+	causal:                 bool,
+	// decision_type is `lfm3.decision.type`, empty for a generative LFM3 file.
+	// The string stays owned by the GGUF metadata file.
+	decision_type:          string,
+	// Per-type decision temperatures, default 1.
+	decision_temperature_noul:   f32,
+	decision_temperature_choice: f32,
+	decision_temperature_score:  f32,
+	// decision_calibration holds any `lfm3.decision.calibration.<name>` flat
+	// [raw,cal,...] arrays. Owned by the config.
+	decision_calibration:        []LFM3_Calibration_Table,
 }
 
 // lfm3_config_from_file parses and validates every geometry key of an LFM3 GGUF.
@@ -118,6 +147,10 @@ lfm3_config_from_file :: proc(
 	}
 
 	built: LFM3_Config
+	built.causal = true
+	built.decision_temperature_noul = 1
+	built.decision_temperature_choice = 1
+	built.decision_temperature_score = 1
 	defer if err != .None {
 		lfm3_config_destroy(&built, allocator)
 	}
@@ -187,10 +220,124 @@ lfm3_config_from_file :: proc(
 		built.vocab_size = len(tokens)
 	}
 
+	if causal, causal_err := cfg_optional_bool(file, "lfm3.attention.causal", true); causal_err != .None {
+		return {}, causal_err
+	} else {
+		built.causal = causal
+	}
+	if decision_type, type_found := gguf.get_string(file, "lfm3.decision.type"); type_found {
+		built.decision_type = decision_type
+	} else if _, present := gguf.get_value(file, "lfm3.decision.type"); present {
+		return {}, .Invalid_Metadata
+	}
+	if value, temp_err := cfg_optional_f32(file, "lfm3.decision.temperature.noul", 1); temp_err != .None {
+		return {}, temp_err
+	} else {
+		built.decision_temperature_noul = value
+	}
+	if value, temp_err := cfg_optional_f32(file, "lfm3.decision.temperature.choice", 1); temp_err != .None {
+		return {}, temp_err
+	} else {
+		built.decision_temperature_choice = value
+	}
+	if value, temp_err := cfg_optional_f32(file, "lfm3.decision.temperature.score", 1); temp_err != .None {
+		return {}, temp_err
+	} else {
+		built.decision_temperature_score = value
+	}
+	if calibration_err := parse_decision_calibration(file, &built, allocator); calibration_err != .None {
+		return {}, calibration_err
+	}
+
 	if validate_err := lfm3_config_validate(&built); validate_err != .None {
 		return {}, validate_err
 	}
 	return built, .None
+}
+
+// parse_decision_calibration reads every optional
+// `lfm3.decision.calibration.<name>` flat float array into config tables.
+@(private)
+parse_decision_calibration :: proc(
+	file: ^gguf.File,
+	cfg: ^LFM3_Config,
+	allocator: mem.Allocator,
+) -> LFM3_Error {
+	CALIBRATION_PREFIX :: "lfm3.decision.calibration."
+	count := 0
+	for kv in file.kvs {
+		if !strings.has_prefix(kv.key, CALIBRATION_PREFIX) {
+			continue
+		}
+		if len(kv.key) == len(CALIBRATION_PREFIX) {
+			return .Invalid_Metadata
+		}
+		count += 1
+	}
+	if count == 0 {
+		return .None
+	}
+	tables, table_err := make([]LFM3_Calibration_Table, count, allocator)
+	if table_err != nil {
+		return .Out_Of_Memory
+	}
+	cfg.decision_calibration = tables
+	index := 0
+	for kv in file.kvs {
+		if !strings.has_prefix(kv.key, CALIBRATION_PREFIX) {
+			continue
+		}
+		name := kv.key[len(CALIBRATION_PREFIX):]
+		name_clone, name_err := strings.clone(name, allocator)
+		if name_err != nil {
+			return .Out_Of_Memory
+		}
+		table := &cfg.decision_calibration[index]
+		index += 1
+		table.name = name_clone
+		array, is_array := kv.value.(gguf.Array)
+		if !is_array {
+			return .Invalid_Metadata
+		}
+		values: []f32
+		converted := false
+		switch data in array.data {
+		case []f32:
+			values = data
+		case []f64:
+			values = make([]f32, len(data), allocator)
+			if values == nil && len(data) > 0 {
+				return .Out_Of_Memory
+			}
+			converted = true
+			for value, i in data {
+				values[i] = f32(value)
+			}
+		case []u8, []i8, []u16, []i16, []u32, []i32, []bool, []string, []u64, []i64, []gguf.Array:
+			return .Invalid_Metadata
+		}
+		if len(values) < 2 || len(values) % 2 != 0 {
+			if converted {
+				delete(values, allocator)
+			}
+			return .Invalid_Metadata
+		}
+		knots, knot_err := make([]LFM3_Calibration_Pair, len(values) / 2, allocator)
+		if knot_err != nil {
+			if converted {
+				delete(values, allocator)
+			}
+			return .Out_Of_Memory
+		}
+		table.knots = knots
+		for i in 0 ..< len(knots) {
+			knots[i] = {raw = values[2 * i], calibrated = values[2 * i + 1]}
+		}
+		if converted {
+			delete(values, allocator)
+		}
+	}
+	return .None
 }
 
 // lfm3_config_validate rejects geometry the loader cannot honour: empty
@@ -218,6 +365,15 @@ lfm3_config_validate :: proc(cfg: ^LFM3_Config) -> LFM3_Error {
 	if cfg.context_length <= 0 || cfg.vocab_size < 0 {
 		return .Invalid_Metadata
 	}
+	for temperature in ([]f32{
+		cfg.decision_temperature_noul,
+		cfg.decision_temperature_choice,
+		cfg.decision_temperature_score,
+	}) {
+		if temperature != 0 && (temperature < 0 || temperature != temperature) {
+			return .Invalid_Metadata
+		}
+	}
 	if len(cfg.head_count_kv) != cfg.block_count {
 		return .Invalid_Metadata
 	}
@@ -240,6 +396,11 @@ lfm3_config_destroy :: proc(cfg: ^LFM3_Config, allocator := context.allocator) {
 	}
 	delete(cfg.head_count_kv, allocator)
 	delete(cfg.sliding_window_pattern, allocator)
+	for table in cfg.decision_calibration {
+		delete(table.name, allocator)
+		delete(table.knots, allocator)
+	}
+	delete(cfg.decision_calibration, allocator)
 	cfg^ = {}
 }
 
@@ -696,6 +857,34 @@ cfg_into :: proc(file: ^gguf.File, key: string, dst: ^int) -> LFM3_Error {
 	}
 	dst^ = value
 	return .None
+}
+
+// cfg_optional_bool reads a boolean metadata key, returning `fallback` when it
+// is absent and failing when it is present with another type.
+@(private)
+cfg_optional_bool :: proc(file: ^gguf.File, key: string, fallback: bool) -> (bool, LFM3_Error) {
+	value, found := gguf.get_bool(file, key)
+	if !found {
+		if _, present := gguf.get_value(file, key); present {
+			return false, .Invalid_Metadata
+		}
+		return fallback, .None
+	}
+	return value, .None
+}
+
+// cfg_optional_f32 reads a floating point metadata key, returning `fallback`
+// when it is absent and failing when it is present with another type.
+@(private)
+cfg_optional_f32 :: proc(file: ^gguf.File, key: string, fallback: f32) -> (f32, LFM3_Error) {
+	value, found := gguf.get_f32(file, key)
+	if !found {
+		if _, present := gguf.get_value(file, key); present {
+			return 0, .Invalid_Metadata
+		}
+		return fallback, .None
+	}
+	return value, .None
 }
 
 // cfg_f32 reads one floating point metadata key, mapping absence and a type

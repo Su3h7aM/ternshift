@@ -68,6 +68,26 @@ INKLING2_DSPARK_RELS :: [2]string{
 	"Inkling-2-Mini-GSQ-RCO-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
 }
 
+// D1_RELS and D1_MMPROJ_RELS locate the d1-2B decision model and its LFM3-VL
+// projector under TERNSHIFT_MODEL_DIR.
+D1_RELS :: [1]string{
+	"d1-2B-GGUF/d1-2B-Q4_K_M.gguf",
+}
+
+D1_MMPROJ_RELS :: [1]string{
+	"d1-2B-GGUF/mmproj-d1-2B-Q8_0.gguf",
+}
+
+// LFM3_AUDIO_RELS and LFM3_AUDIO_MMPROJ_RELS locate the LFM3-Audio-2B model and
+// its audio projector under TERNSHIFT_MODEL_DIR.
+LFM3_AUDIO_RELS :: [1]string{
+	"LFM3-Audio-2B-GGUF/LFM3-Audio-2B-Q4_K_S.gguf",
+}
+
+LFM3_AUDIO_MMPROJ_RELS :: [1]string{
+	"LFM3-Audio-2B-GGUF/mmproj-LFM3-Audio-2B-Q8_0.gguf",
+}
+
 // resolve_first returns the first of `candidates` present under
 // TERNSHIFT_MODEL_DIR, or "" after one SKIPPED line naming the first
 // candidate, like `resolve`.
@@ -101,5 +121,30 @@ inkling2_iq2_s_path :: proc() -> string {
 // inkling2_dspark_path resolves the Inkling-2-Mini DSpark Q8_0 draft, or "" to skip.
 inkling2_dspark_path :: proc() -> string {
 	rels := INKLING2_DSPARK_RELS
+	return resolve_first(rels[:])
+}
+
+// d1_path resolves the d1-2B decision model, or "" to skip.
+d1_path :: proc() -> string {
+	rels := D1_RELS
+	return resolve_first(rels[:])
+}
+
+// d1_mmproj_path resolves the d1-2B mmproj projector, or "" to skip.
+d1_mmproj_path :: proc() -> string {
+	rels := D1_MMPROJ_RELS
+	return resolve_first(rels[:])
+}
+
+// lfm3_audio_path resolves the LFM3-Audio-2B model, or "" to skip.
+lfm3_audio_path :: proc() -> string {
+	rels := LFM3_AUDIO_RELS
+	return resolve_first(rels[:])
+}
+
+// lfm3_audio_mmproj_path resolves the LFM3-Audio-2B mmproj projector, or "" to
+// skip.
+lfm3_audio_mmproj_path :: proc() -> string {
+	rels := LFM3_AUDIO_MMPROJ_RELS
 	return resolve_first(rels[:])
 }
