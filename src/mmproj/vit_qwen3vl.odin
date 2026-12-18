@@ -286,7 +286,7 @@ alloc_f32 :: proc(n: int, allocator: mem.Allocator) -> ([]f32, Error) {
 // encode_image runs the projector's vision encoder on `img` and returns the
 // projected embeddings, one row per merged token.
 //
-// `qwen3vl_merger` without deepstack layers and `inkling2v` have encoders here; other
+// `qwen3vl_merger` without deepstack layers, `inkling2v` and `lfm3vl` have encoders here; other
 // families report `.Unsupported_Encoder`, and files without a vision encoder
 // `.No_Vision_Encoder`.
 encode_image :: proc(
@@ -305,6 +305,10 @@ encode_image :: proc(
 	case .Inkling2V:
 		if p.inkling2v.blocks != nil {
 			return encode_inkling2v(p, img, allocator)
+		}
+	case .LFM3VL:
+		if p.lfm3vl.blocks != nil {
+			return encode_lfm3vl(p, img, allocator)
 		}
 	}
 	return {}, .Unsupported_Encoder

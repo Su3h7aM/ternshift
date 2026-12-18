@@ -23,6 +23,12 @@ Files
     half-pixel bilinear position embedding, pre-LN, axial 2D RoPE (adjacent
     pairs), LayerScale blocks, 2x2 patch merge and a GELU MLP projector, as
     llama.cpp `tools/mtmd/models/inkling2v.cpp`.
+  - vit_lfm3vl.odin: the `lfm3vl` ViT: optional `image_input_max_pixels`
+    downscale, Qwen3-VL `smart_resize` (factor 32, at most 4096 merged
+    tokens), raster-order patch embed, embedding RMSNorm, gated 3x3 depthwise
+    conv blocks and GQA attention blocks with per-head RMSNorm and 2D vision
+    RoPE (theta 1e6), SwiGLU MLPs, then a LayerNorm + 2x2 merge + GELU
+    projector, as llama.cpp `tools/mtmd/models/lfm3vl.cpp`.
 
 Metadata
 The projector type is read from `clip.projector_type`, falling back to

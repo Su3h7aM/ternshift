@@ -36,6 +36,9 @@ open_file :: proc(file: ^gguf.File, allocator := context.allocator) -> (p: Proje
 	if .Vision in p.modalities && p.vision.projector_type == .Inkling2V {
 		load_inkling2v(&p) or_return
 	}
+	if .Vision in p.modalities && p.vision.projector_type == .LFM3VL {
+		load_lfm3vl(&p) or_return
+	}
 	return p, .None
 }
 
@@ -47,6 +50,7 @@ close :: proc(p: ^Projector) {
 	}
 	qwen3vl_weights_destroy(&p.qwen3vl, p.allocator)
 	inkling2v_weights_destroy(&p.inkling2v, p.allocator)
+	lfm3vl_weights_destroy(&p.lfm3vl, p.allocator)
 	if p.file != nil {
 		gguf.close(p.file)
 	}
@@ -172,12 +176,16 @@ parse_metadata :: proc(p: ^Projector) -> Error {
 		v.projection_dim = meta_int(file, "clip.vision.projection_dim", 0) or_return
 		v.n_layer = meta_int(file, "clip.vision.block_count", 0) or_return
 		v.n_head = meta_int(file, "clip.vision.attention.head_count", 0) or_return
+		v.n_head_kv = meta_int(file, "clip.vision.attention.head_count_kv", v.n_head) or_return
 		v.spatial_merge_size = meta_int(file, "clip.vision.spatial_merge_size", DEFAULT_SPATIAL_MERGE) or_return
+		// llama.cpp writes `layer_norm_epsilon`; older files used `layernorm_epsilon`.
 		v.eps = meta_f32(file, "clip.vision.attention.layernorm_epsilon", DEFAULT_LAYER_NORM_EPS) or_return
+		v.eps = meta_f32(file, "clip.vision.attention.layer_norm_epsilon", v.eps) or_return
 		v.image_mean = meta_rgb(file, "clip.vision.image_mean", DEFAULT_IMAGE_MEAN) or_return
 		v.image_std = meta_rgb(file, "clip.vision.image_std", DEFAULT_IMAGE_STD) or_return
 		v.min_pixels = meta_int(file, "clip.vision.image_min_pixels", DEFAULT_MIN_PIXELS) or_return
 		v.max_pixels = meta_int(file, "clip.vision.image_max_pixels", DEFAULT_MAX_PIXELS) or_return
+		v.input_max_pixels = meta_int(file, "clip.vision.image_input_max_pixels", 0) or_return
 		v.use_gelu = meta_bool(file, "clip.use_gelu", false) or_return
 		v.use_silu = meta_bool(file, "clip.use_silu", false) or_return
 		if flags, found := gguf.get_bool_array(file, "clip.vision.is_deepstack_layers"); found {
@@ -208,6 +216,7 @@ parse_metadata :: proc(p: ^Projector) -> Error {
 		a.n_head = meta_int(file, "clip.audio.attention.head_count", 0) or_return
 		a.stack_factor = meta_int(file, "clip.audio.projector.stack_factor", 0) or_return
 		a.eps = meta_f32(file, "clip.audio.attention.layernorm_epsilon", DEFAULT_LAYER_NORM_EPS) or_return
+		a.eps = meta_f32(file, "clip.audio.attention.layer_norm_epsilon", a.eps) or_return
 	}
 	return .None
 }
@@ -552,6 +561,116 @@ inkling2v_weights_destroy :: proc(w: ^Inkling2V_Weights, allocator: mem.Allocato
 	delete(w.pre_ln_w, allocator)
 	delete(w.pre_ln_b, allocator)
 	delete(w.mm1_b, allocator)
+	delete(w.mm2_b, allocator)
+	w^ = {}
+}
+
+// load_lfm3vl validates the `lfm3vl` config and builds its weight views. A
+// block is a conv block when it has `conv2d_in_proj`, otherwise an attention
+// block; both end in a SwiGLU MLP. The token budget is capped at
+// LFM3VL_MAX_TOKENS merged tokens.
+@(private)
+load_lfm3vl :: proc(p: ^Projector) -> Error {
+	file := p.file
+	v := &p.vision
+	a := p.allocator
+	w := &p.lfm3vl
+	if v.patch_size <= 0 || v.patch_size > 4096 || v.n_embd <= 0 || v.n_ff <= 0 ||
+	   v.n_layer <= 0 || v.n_head <= 0 || v.n_head_kv <= 0 ||
+	   v.n_embd % v.n_head != 0 || v.n_head % v.n_head_kv != 0 ||
+	   (v.n_embd / v.n_head) % 4 != 0 || v.spatial_merge_size != 2 ||
+	   v.input_max_pixels < 0 {
+		return .Bad_Metadata
+	}
+	align := v.patch_size*v.spatial_merge_size
+	v.max_pixels = min(v.max_pixels, LFM3VL_MAX_TOKENS*align*align)
+	v.min_pixels = min(v.min_pixels, v.max_pixels)
+	n := v.n_embd
+	hd := n/v.n_head
+	n_kv := v.n_head_kv*hd
+	patch_cols := 3*v.patch_size*v.patch_size
+	w.patch_w0 = matrix_view(file, "v.patch_embd.weight", n, patch_cols) or_return
+	if _, found := gguf.find_tensor(file, "v.patch_embd.weight.1"); found {
+		w.patch_w1 = matrix_view(file, "v.patch_embd.weight.1", n, patch_cols) or_return
+		w.has_patch_w1 = true
+	}
+	w.embd_norm_w = vector_f32(file, "v.embedding_norm.weight", n, a) or_return
+
+	if v.n_layer > len(file.tensors) {
+		return .Bad_Metadata
+	}
+	blocks, alloc_err := make([]LFM3VL_Block, v.n_layer, a)
+	if alloc_err != nil {
+		return .Out_Of_Memory
+	}
+	w.blocks = blocks
+	for &b, i in w.blocks {
+		name :: proc(buf: []u8, layer: int, suffix: string) -> string {
+			return fmt.bprintf(buf, "v.blk.%d.%s", layer, suffix)
+		}
+		buf: [64]u8
+		b.ln1_w = vector_f32(file, name(buf[:], i, "ln1.weight"), n, a) or_return
+		b.ln2_w = vector_f32(file, name(buf[:], i, "ln2.weight"), n, a) or_return
+		if _, found := gguf.find_tensor(file, name(buf[:], i, "conv2d_in_proj.weight")); found {
+			b.is_conv = true
+			b.conv_in = matrix_view(file, name(buf[:], i, "conv2d_in_proj.weight"), 3*n, n) or_return
+			b.conv_spatial = optional_vector_f32(file, name(buf[:], i, "conv2d_spatial.weight"), 9*n, a) or_return
+			b.conv_out = matrix_view(file, name(buf[:], i, "conv2d_out_proj.weight"), n, n) or_return
+		} else {
+			b.attn_q = matrix_view(file, name(buf[:], i, "attn_q.weight"), n, n) or_return
+			b.attn_k = matrix_view(file, name(buf[:], i, "attn_k.weight"), n_kv, n) or_return
+			b.attn_v = matrix_view(file, name(buf[:], i, "attn_v.weight"), n_kv, n) or_return
+			b.attn_out = matrix_view(file, name(buf[:], i, "attn_out.weight"), n, n) or_return
+			b.q_norm = optional_vector_f32(file, name(buf[:], i, "attn_q_norm.weight"), hd, a) or_return
+			b.k_norm = optional_vector_f32(file, name(buf[:], i, "attn_k_norm.weight"), hd, a) or_return
+		}
+		b.ffn_gate = matrix_view(file, name(buf[:], i, "ffn_gate.weight"), v.n_ff, n) or_return
+		b.ffn_up = matrix_view(file, name(buf[:], i, "ffn_up.weight"), v.n_ff, n) or_return
+		b.ffn_down = matrix_view(file, name(buf[:], i, "ffn_down.weight"), n, v.n_ff) or_return
+	}
+	w.mm_norm_w = vector_f32(file, "mm.input_norm.weight", n, a) or_return
+	w.mm_norm_b = vector_f32(file, "mm.input_norm.bias", n, a) or_return
+
+	merged := n*v.spatial_merge_size*v.spatial_merge_size
+	mm0_info, mm0_found := gguf.find_tensor(file, "mm.0.weight")
+	mm2_info, mm2_found := gguf.find_tensor(file, "mm.2.weight")
+	if !mm0_found || !mm2_found {
+		return .Missing_Tensor
+	}
+	if mm0_info.n_dims != 2 || mm2_info.n_dims != 2 ||
+	   mm0_info.dims[1] == 0 || mm0_info.dims[1] > u64(max(i32)) ||
+	   mm2_info.dims[1] == 0 || mm2_info.dims[1] > u64(max(i32)) {
+		return .Bad_Tensor_Shape
+	}
+	hidden := int(mm0_info.dims[1])
+	proj := int(mm2_info.dims[1])
+	if v.projection_dim != 0 && proj != v.projection_dim {
+		return .Bad_Tensor_Shape
+	}
+	w.mm0 = matrix_view(file, "mm.0.weight", hidden, merged) or_return
+	w.mm0_b = optional_vector_f32(file, "mm.0.bias", hidden, a) or_return
+	w.mm2 = matrix_view(file, "mm.2.weight", proj, hidden) or_return
+	w.mm2_b = optional_vector_f32(file, "mm.2.bias", proj, a) or_return
+	if v.projection_dim == 0 {
+		v.projection_dim = proj
+	}
+	return .None
+}
+
+@(private)
+lfm3vl_weights_destroy :: proc(w: ^LFM3VL_Weights, allocator: mem.Allocator) {
+	for &b in w.blocks {
+		delete(b.ln1_w, allocator)
+		delete(b.ln2_w, allocator)
+		delete(b.conv_spatial, allocator)
+		delete(b.q_norm, allocator)
+		delete(b.k_norm, allocator)
+	}
+	delete(w.blocks, allocator)
+	delete(w.embd_norm_w, allocator)
+	delete(w.mm_norm_w, allocator)
+	delete(w.mm_norm_b, allocator)
+	delete(w.mm0_b, allocator)
 	delete(w.mm2_b, allocator)
 	w^ = {}
 }

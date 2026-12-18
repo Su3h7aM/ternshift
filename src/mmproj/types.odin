@@ -57,6 +57,14 @@ DEFAULT_ROPE_THETA :: f32(10000.0)
 // tokens when the file has no `clip.vision.image_max_pixels`, as llama.cpp
 // does.
 INKLING2V_DEFAULT_MAX_TOKENS :: 1024
+// LFM3VL_MAX_TOKENS caps an `lfm3vl` picture at 4096 merged tokens, as
+// llama.cpp does whatever `clip.vision.image_max_pixels` says.
+LFM3VL_MAX_TOKENS :: 4096
+// LFM3VL_ROPE_THETA is the `lfm3vl` vision RoPE base (`vision_rope_theta`).
+LFM3VL_ROPE_THETA :: f32(1e6)
+// LFM3VL_PROJ_NORM_EPS is the projector input LayerNorm epsilon
+// (`projector_layer_norm_eps`), separate from the encoder epsilon.
+LFM3VL_PROJ_NORM_EPS :: f32(1e-6)
 
 // Vision_Config is the parsed `clip.vision.*` metadata. `projector_name`
 // borrows the file.
@@ -70,12 +78,17 @@ Vision_Config :: struct {
 	projection_dim:     int,
 	n_layer:            int,
 	n_head:             int,
+	// `clip.vision.attention.head_count_kv`, `n_head` when absent.
+	n_head_kv:          int,
 	spatial_merge_size: int,
 	eps:                f32,
 	image_mean:         [3]f32,
 	image_std:          [3]f32,
 	min_pixels:         int,
 	max_pixels:         int,
+	// `clip.vision.image_input_max_pixels`: `lfm3vl` downscales larger inputs
+	// to this many pixels before `smart_resize`. 0 when absent.
+	input_max_pixels:   int,
 	use_gelu:           bool,
 	use_silu:           bool,
 	// Number of layers flagged in `clip.vision.is_deepstack_layers`.
@@ -198,6 +211,45 @@ Inkling2V_Weights :: struct {
 	mm2_b:          []f32,
 }
 
+// LFM3VL_Block is one pre-norm `lfm3vl` block: a gated 2D depthwise conv
+// mixer (`conv_in` set) or a GQA attention mixer, then a SwiGLU MLP. Matrices
+// borrow the GGUF mapping; vectors are owned f32 copies. `conv_spatial` is the
+// `[n_embd][3*3]` depthwise kernel (nil when the block has none) and `q_norm`/
+// `k_norm` are optional per-head RMSNorm weights.
+LFM3VL_Block :: struct {
+	is_conv:      bool,
+	ln1_w, ln2_w: []f32,
+	conv_in:      cpu.Mat_Weight,
+	conv_spatial: []f32,
+	conv_out:     cpu.Mat_Weight,
+	attn_q:       cpu.Mat_Weight,
+	attn_k:       cpu.Mat_Weight,
+	attn_v:       cpu.Mat_Weight,
+	attn_out:     cpu.Mat_Weight,
+	q_norm:       []f32,
+	k_norm:       []f32,
+	ffn_gate:     cpu.Mat_Weight,
+	ffn_up:       cpu.Mat_Weight,
+	ffn_down:     cpu.Mat_Weight,
+}
+
+// LFM3VL_Weights are the `lfm3vl` encoder weights: two temporal patch kernels
+// (summed for a still image), an embedding RMSNorm, the blocks and a
+// LayerNorm + 2x2 merge + GELU MLP projector.
+LFM3VL_Weights :: struct {
+	patch_w0:     cpu.Mat_Weight,
+	patch_w1:     cpu.Mat_Weight,
+	has_patch_w1: bool,
+	embd_norm_w:  []f32,
+	blocks:       []LFM3VL_Block,
+	mm_norm_w:    []f32,
+	mm_norm_b:    []f32,
+	mm0:          cpu.Mat_Weight,
+	mm0_b:        []f32,
+	mm2:          cpu.Mat_Weight,
+	mm2_b:        []f32,
+}
+
 // Projector is an opened `mmproj` file: its parsed configs and the encoder
 // weights for the projector family it carries.
 //
@@ -210,6 +262,7 @@ Projector :: struct {
 	audio:      Audio_Config,
 	qwen3vl:    Qwen3VL_Weights,
 	inkling2v:  Inkling2V_Weights,
+	lfm3vl:     LFM3VL_Weights,
 	pool:       ^tensor.Thread_Pool,
 	allocator:  mem.Allocator,
 }
