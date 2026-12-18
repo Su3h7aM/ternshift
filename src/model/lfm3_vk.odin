@@ -555,6 +555,18 @@ LFM3_Vk_Executor :: struct {
 	argmax_partials: vk.Buffer,
 	token_buffer:   vk.Buffer,
 
+	// Embedding-span overlay (multimodal prefill): host-visible f32 rows copied
+	// over `x_a` after the token-embedding gather of the step recorded for
+	// exactly (`overlay_tokens`, `overlay_pos`). `hidden_buffer` receives the
+	// post-`output_norm` last row when `copy_hidden` is set. Both buffers are
+	// created on first use; see lfm3_vk_multimodal.odin.
+	overlay_buffer:  vk.Buffer,
+	overlay_regions: [dynamic]vulkan.BufferCopy,
+	overlay_tokens:  int,
+	overlay_pos:     int,
+	hidden_buffer:   vk.Buffer,
+	copy_hidden:     bool,
+
 	argmax_groups: int,
 
 	host_logits: []f32,
@@ -1110,6 +1122,9 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.score_logits)
 		vk.destroy_buffer(&ex.ctx, &ex.argmax_partials)
 		vk.destroy_buffer(&ex.ctx, &ex.token_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.overlay_buffer)
+		vk.destroy_buffer(&ex.ctx, &ex.hidden_buffer)
+		delete(ex.overlay_regions)
 		for fence in ex.fences {
 			if fence != 0 {
 				vulkan.DestroyFence(ex.ctx.device, fence, nil)
@@ -3520,6 +3535,9 @@ lfm3_vk_record :: proc(
 		lfm3_vk_profile_begin(ex, command, .Embed)
 		lfm3_vk_dispatch_embed(ex, command, tokens)
 		lfm3_vk_profile_end(ex, command)
+		if len(ex.overlay_regions) > 0 && ex.overlay_tokens == tokens && ex.overlay_pos == pos {
+			lfm3_vk_record_overlay(ex, command)
+		}
 		vk.cmd_barrier_compute(command)
 	} else {
 		// Order this prefill slice after the previous slice's compute writes
@@ -3611,6 +3629,13 @@ lfm3_vk_record :: proc(
 		size      = vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 	}
 	vulkan.CmdCopyBuffer(command.buffer, ex.logits_buffer.handle, ex.logits_staging.handle, 1, &copy)
+	if ex.copy_hidden && ex.hidden_buffer.handle != 0 {
+		hidden := vulkan.BufferCopy {
+			srcOffset = vulkan.DeviceSize(ex.acts.lm_in.offset),
+			size      = vulkan.DeviceSize(ex.cfg.embedding_length) * vulkan.DeviceSize(size_of(f32)),
+		}
+		vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
+	}
 	vk.cmd_barrier_host_read(command)
 }
 

@@ -256,7 +256,10 @@ lfm3_generative_gate_error :: proc(cfg: ^model.LFM3_Config, path: string) -> str
 // Lfm3_Vk_Engine is the device-resident LFM3 executor. Weights, activations and
 // the KV cache live in VRAM; the host keeps only the logits mirror.
 Lfm3_Vk_Engine :: struct {
-	exec: model.LFM3_Vk_Executor,
+	exec:     model.LFM3_Vk_Executor,
+	// CPU workers for the --mmproj encoder; started only with a projector.
+	pool:     tensor.Thread_Pool,
+	has_pool: bool,
 }
 
 // Qwen4_Cpu_Engine is the Qwen4 host forward pass: KV/GDN caches, the per-layer
@@ -535,14 +538,6 @@ open_session :: proc(
 		// memory, so a quantization without a Vulkan kernel is named and runs on
 		// the CPU unchanged instead of failing deep inside the upload.
 		request := backend_request(device)
-		// Embedding-span injection exists only in the LFM3 CPU forward pass.
-		if session.has_projector {
-			if device == .Vk {
-				fmt.eprintln("ternshift: --mmproj with LFM3 runs on the CPU only; use --device cpu or --device auto")
-				return session, false
-			}
-			request = .Cpu
-		}
 		decision := model.lfm3_backend_select(&session.weights, request)
 		note := model.backend_decision_string(decision, request)
 		if decision.backend == .None {
@@ -637,6 +632,13 @@ open_session :: proc(
 		case ^Qwen4_Cpu_Engine:
 			session.projector.pool = &engine.pool
 		case ^Lfm3_Cpu_Engine:
+			session.projector.pool = &engine.pool
+		case ^Lfm3_Vk_Engine:
+			if pool_err := tensor.thread_pool_init(&engine.pool, session.cpu_threads); pool_err != .None {
+				fmt.eprintfln("ternshift: cannot start %d encoder threads: %v", session.cpu_threads, pool_err)
+				return session, false
+			}
+			engine.has_pool = true
 			session.projector.pool = &engine.pool
 		case ^Qwen4_Vk_Engine:
 			session.projector.pool = &engine.pool
@@ -1025,6 +1027,9 @@ close_session :: proc(session: ^Session) {
 		model.lfm3_state_destroy(&engine.state)
 		free(engine)
 	case ^Lfm3_Vk_Engine:
+		if engine.has_pool {
+			tensor.thread_pool_destroy(&engine.pool)
+		}
 		model.lfm3_vk_destroy(&engine.exec)
 		free(engine)
 	case ^Qwen4_Cpu_Engine:
@@ -1146,6 +1151,10 @@ session_forward_multimodal :: proc(session: ^Session, input: model.Multimodal_In
 		return logits, err == .None
 	case ^Lfm3_Cpu_Engine:
 		return model.lfm3_forward_multimodal(&session.weights, &engine.state, &engine.scratch, &engine.pool, input, compute_logits)
+	case ^Lfm3_Vk_Engine:
+		// Every multimodal prompt follows a session reset, so it starts at 0.
+		logits, err := model.lfm3_vk_forward_multimodal(&engine.exec, input, 0, compute_logits)
+		return logits, err == .None
 	case ^Qwen4_Cpu_Engine:
 		return model.qwen4_forward_multimodal(&session.qwen4, &engine.state, &engine.scratch, &engine.pool, input, compute_logits)
 	case ^Qwen4_Vk_Engine:
