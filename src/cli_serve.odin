@@ -1,6 +1,7 @@
 package main
 
 import "base:runtime"
+import "core:encoding/base64"
 import "core:fmt"
 import "core:math/rand"
 import "core:mem"
@@ -31,6 +32,8 @@ SERVE_HTTP_THREADS :: 4
 Serve_Kind :: enum u8 {
 	Chat,
 	Completion,
+	// Transcription is POST /v1/audio/transcriptions.
+	Transcription,
 }
 
 // Serve_Finish is why a generation ended, in OpenAI's `finish_reason` terms.
@@ -51,6 +54,10 @@ Serve_Job :: struct {
 	request:     chat.Request,
 	prompt:      []i32,
 	images:      []string,
+	// audios are the raw WAV bytes of each clip, in prompt order.
+	audios:      []string,
+	// transcription holds what the transcription response needs.
+	transcription: Serve_Transcription,
 	thinking:    bool,
 	params:      model.Sampler_Params,
 	max_tokens:  int,
@@ -65,6 +72,16 @@ Serve_Job :: struct {
 	// The finished non-streaming response.
 	status:      http.Status,
 	body:        string,
+	// content_type overrides application/json for a whole response.
+	content_type: string,
+}
+
+// Serve_Transcription is the response shape of a transcription job and, once
+// the clip was encoded, its length.
+Serve_Transcription :: struct {
+	response_format: string,
+	language:        string,
+	duration:        f64,
 }
 
 // Serve_Config holds what the command line set for every request.
@@ -74,6 +91,8 @@ Serve_Config :: struct {
 	eos:        string,
 	api_key:    string,
 	template:   chat.Template,
+	// audio is set for an LFM3 model with an LFM3-Audio projector.
+	audio:      bool,
 	bos:        string,
 	defaults:   model.Sampler_Params,
 	seed_set:   bool,
@@ -181,52 +200,10 @@ command_serve :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
-	state.session = session
-	state.config.model_name = option_string(&options, "alias", file_stem(path))
-	state.config.model_path = path
-	template, template_ok := chat_template_of(session)
-	if !template_ok {
+	if !serve_state_setup(state, session, option_string(&options, "alias", file_stem(path)), path) {
 		fail("serve does not know the chat template of this model")
 	}
-	state.config.template = template
-	config := &session.tokenizer.config
-	if config.bos_id >= 0 && int(config.bos_id) < len(config.tokens) {
-		state.config.bos = config.tokens[config.bos_id]
-	}
-	if config.eos_id >= 0 && int(config.eos_id) < len(config.tokens) {
-		state.config.eos = config.tokens[config.eos_id]
-	}
-	append(&state.stop_ids, config.eos_id)
-	for name in ([]string{CHAT_IM_END, "<|endoftext|>", chat_end_token(template)}) {
-		if id, found := session.tokenizer.special_ids[name]; found && !serve_is_stop_id(state, id) {
-			append(&state.stop_ids, id)
-		}
-	}
-	// The worker runs each job with the job's arena as context.allocator, so
-	// everything that outlives a job gets the heap allocator here, up front.
-	state.cached = make([dynamic]i32, 0, ctx)
-	state.queue = make([dynamic]^Serve_Job)
-	state.checkpoint.tokens = make([dynamic]i32, 0, ctx)
-	state.checkpoint.logits = make([dynamic]f32)
-	state.tag_text = make(map[i32]string)
-	for tag in SERVE_OUTPUT_TAGS {
-		if id, found := session.tokenizer.special_ids[tag]; found {
-			state.tag_text[id] = tag
-		}
-	}
-	if template == .Inkling2 {
-		for tag in chat.INKLING2_TAGS {
-			if id, found := session.tokenizer.special_ids[tag]; found {
-				state.tag_text[id] = tag
-			}
-		}
-	}
-	defer delete(state.tag_text)
-	defer delete(state.stop_ids)
-	defer delete(state.cached)
-	defer delete(state.queue)
-	serve_checkpoint_init(&state.checkpoint, session)
-	defer serve_checkpoint_destroy(&state.checkpoint, session)
+	defer serve_state_teardown(state)
 
 	worker := thread.create_and_start_with_poly_data(state, serve_worker)
 	if worker == nil {
@@ -260,6 +237,65 @@ command_serve :: proc(args: []string) {
 	if err := http.serve(&state.server, handler); err != nil {
 		fmt.eprintfln("ternshift: server stopped: %v", err)
 	}
+}
+
+// serve_state_setup fills the parts of `state` that follow the open session:
+// the template, the stop tokens, the prefix cache and the output tags. It
+// fails when the model's chat template is unknown.
+@(private)
+serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, model_path: string) -> bool {
+	state.session = session
+	state.config.model_name = model_name
+	state.config.model_path = model_path
+	template, template_ok := chat_template_of(session)
+	if !template_ok {
+		return false
+	}
+	state.config.template = template
+	state.config.audio = session_has_audio(session)
+	config := &session.tokenizer.config
+	if config.bos_id >= 0 && int(config.bos_id) < len(config.tokens) {
+		state.config.bos = config.tokens[config.bos_id]
+	}
+	if config.eos_id >= 0 && int(config.eos_id) < len(config.tokens) {
+		state.config.eos = config.tokens[config.eos_id]
+	}
+	append(&state.stop_ids, config.eos_id)
+	for name in ([]string{CHAT_IM_END, "<|endoftext|>", chat_end_token(template)}) {
+		if id, found := session.tokenizer.special_ids[name]; found && !serve_is_stop_id(state, id) {
+			append(&state.stop_ids, id)
+		}
+	}
+	// The worker runs each job with the job's arena as context.allocator, so
+	// everything that outlives a job gets the heap allocator here, up front.
+	state.cached = make([dynamic]i32, 0, session.ctx)
+	state.queue = make([dynamic]^Serve_Job)
+	state.checkpoint.tokens = make([dynamic]i32, 0, session.ctx)
+	state.checkpoint.logits = make([dynamic]f32)
+	state.tag_text = make(map[i32]string)
+	for tag in SERVE_OUTPUT_TAGS {
+		if id, found := session.tokenizer.special_ids[tag]; found {
+			state.tag_text[id] = tag
+		}
+	}
+	if template == .Inkling2 {
+		for tag in chat.INKLING2_TAGS {
+			if id, found := session.tokenizer.special_ids[tag]; found {
+				state.tag_text[id] = tag
+			}
+		}
+	}
+	serve_checkpoint_init(&state.checkpoint, session)
+	return true
+}
+
+@(private)
+serve_state_teardown :: proc(state: ^Serve_State) {
+	serve_checkpoint_destroy(&state.checkpoint, state.session)
+	delete(state.tag_text)
+	delete(state.stop_ids)
+	delete(state.cached)
+	delete(state.queue)
 }
 
 // serve_parse_host reads --host as an IPv4 or IPv6 address; `localhost`
@@ -303,25 +339,45 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 		serve_respond_json(response, .OK, serve_models_json(state, context.temp_allocator))
 	case "/props":
 		serve_respond_json(response, .OK, serve_props_json(state, context.temp_allocator))
-	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions":
+	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions",
+	     "/v1/audio/transcriptions", "/audio/transcriptions":
 		if line.method != .Post {
 			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
 			return
 		}
-		kind := strings.has_suffix(path, "chat/completions") ? Serve_Kind.Chat : Serve_Kind.Completion
+		kind := serve_kind_of_path(path)
 		context_data := new(Serve_Body_Context, context.temp_allocator)
-		context_data^ = {state, response, kind}
+		context_data^ = {state = state, response = response, kind = kind}
+		if kind == .Transcription {
+			content_type, _ := http.headers_get_unsafe(request.headers, "content-type")
+			context_data.content_type = strings.clone(content_type, context.temp_allocator)
+		}
 		http.body(request, SERVE_BODY_LIMIT, context_data, serve_on_body)
 	case:
 		serve_respond_error(response, .Not_Found, fmt.tprintf("no route for %s", request.url.path), "invalid_request_error")
 	}
 }
 
+// serve_kind_of_path names the API a POST path belongs to.
+@(private)
+serve_kind_of_path :: proc(path: string) -> Serve_Kind {
+	switch {
+	case strings.has_suffix(path, "audio/transcriptions"):
+		return .Transcription
+	case strings.has_suffix(path, "chat/completions"):
+		return .Chat
+	}
+	return .Completion
+}
+
 @(private)
 Serve_Body_Context :: struct {
-	state:    ^Serve_State,
-	response: ^http.Response,
-	kind:     Serve_Kind,
+	state:        ^Serve_State,
+	response:     ^http.Response,
+	kind:         Serve_Kind,
+	// content_type is the request's Content-Type, which carries a multipart
+	// boundary.
+	content_type: string,
 }
 
 // serve_on_body validates a completion request, tokenizes its prompt and
@@ -344,7 +400,13 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	}
 	job.allocator = virtual.arena_allocator(&job.arena)
 	job.kind = context_data.kind
-	if failure := serve_prepare(state, job, string(body)); failure != "" {
+	failure: string
+	if job.kind == .Transcription {
+		failure = serve_prepare_transcription(state, job, string(body), context_data.content_type)
+	} else {
+		failure = serve_prepare(state, job, string(body))
+	}
+	if failure != "" {
 		// The message lives in the job's arena; the response copies it.
 		serve_respond_error(response, .Bad_Request, failure, "invalid_request_error")
 		serve_job_free(job)
@@ -352,7 +414,7 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	}
 	job.response = response
 	job.loop = nbio.current_thread_event_loop()
-	if job.request.stream && len(job.images) == 0 {
+	if job.request.stream && len(job.images) == 0 && len(job.audios) == 0 {
 		serve_begin_stream(job)
 		if job.stream == nil {
 			serve_job_free(job)
@@ -389,11 +451,16 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 	prompt_ids: []i32
 	encode_err: tokenizer.Tokenize_Error
 	if job.kind == .Chat {
-		if !session.has_projector {
-			for message in request.messages {
-				for part in message.parts {
-					if part.kind == .Image_Data_URI {
+		for message in request.messages {
+			for part in message.parts {
+				#partial switch part.kind {
+				case .Image_Data_URI:
+					if !session.has_projector || state.config.audio {
 						return "image input requires --mmproj with a vision-capable model"
+					}
+				case .Audio_Data:
+					if !state.config.audio {
+						return "audio input requires --mmproj with an LFM3-Audio projector"
 					}
 				}
 			}
@@ -407,6 +474,7 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 				reasoning_effort = request.reasoning_effort,
 				preserve_thinking = request.preserve_thinking,
 				bos = state.config.bos,
+				omit_think = state.config.audio,
 			},
 		)
 		if render_failure != "" {
@@ -414,6 +482,16 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 		}
 		job.thinking = prompt.thinking
 		job.images = prompt.images
+		if len(prompt.audios) > 0 {
+			job.audios = make([]string, len(prompt.audios))
+			for payload, index in prompt.audios {
+				bytes, base64_err := base64.decode(payload, base64.DEC_TABLE, job.allocator)
+				if base64_err != nil {
+					return fmt.aprintf("audio %d is not valid base64", index + 1)
+				}
+				job.audios[index] = string(bytes)
+			}
+		}
 		protected := make([][2]int, len(prompt.data))
 		for span, index in prompt.data {
 			protected[index] = {span.start, span.end}
@@ -450,6 +528,64 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 	job.created = time.to_unix_seconds(time.now())
 	job.model_name = request.model != "" ? request.model : state.config.model_name
 	job.id = fmt.aprintf("%s%x", job.kind == .Chat ? "chatcmpl-" : "cmpl-", rand.uint64())
+	return ""
+}
+
+// serve_transcription_form reads a transcription request's multipart body. The
+// result slices `body`.
+@(private)
+serve_transcription_form :: proc(body, content_type: string) -> (form: chat.Transcription_Form, failure: string) {
+	boundary, has_boundary := chat.multipart_boundary(content_type)
+	if !has_boundary {
+		return {}, "transcriptions need a multipart/form-data body with a boundary"
+	}
+	parts, parts_failure := chat.multipart_parse(body, boundary)
+	if parts_failure != "" {
+		return {}, parts_failure
+	}
+	return chat.transcription_form_parse(parts)
+}
+
+// serve_prepare_transcription turns a multipart transcription request into a
+// job: the LFM3-Audio ASR prompt with the uploaded clip, decoded greedily.
+@(private)
+serve_prepare_transcription :: proc(state: ^Serve_State, job: ^Serve_Job, body, content_type: string) -> (failure: string) {
+	context.allocator = job.allocator
+	session := state.session
+	if !state.config.audio {
+		return "transcription requires --mmproj with an LFM3-Audio projector"
+	}
+	form: chat.Transcription_Form
+	form, failure = serve_transcription_form(body, content_type)
+	if failure != "" {
+		return failure
+	}
+	prompt := chat.render_lfm3_asr(.Transcription, state.config.bos, form.file, form.language, form.prompt)
+	protected := make([][2]int, len(prompt.data))
+	for span, index in prompt.data {
+		protected[index] = {span.start, span.end}
+	}
+	ids, encode_err := tokenizer.encode_protected(&session.tokenizer, prompt.text, protected)
+	if encode_err != .None {
+		return "cannot tokenize the prompt"
+	}
+	if len(ids) >= session.ctx {
+		return fmt.aprintf("the prompt needs %d tokens but the context holds %d; start the server with a larger --ctx", len(ids), session.ctx)
+	}
+	job.prompt = ids
+	job.audios = prompt.audios
+	job.max_tokens = session.ctx - len(ids)
+	job.params = state.config.defaults
+	job.params.temp = 0
+	job.params.top_k = 1
+	job.params.repeat_penalty = 1
+	job.transcription = {
+		response_format = form.response_format,
+		language        = form.language,
+	}
+	job.created = time.to_unix_seconds(time.now())
+	job.model_name = form.model != "" ? form.model : state.config.model_name
+	job.id = fmt.aprintf("transcr-%x", rand.uint64())
 	return ""
 }
 
@@ -549,8 +685,10 @@ serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) ->
 		state.config.defaults.repeat_penalty,
 	)
 	strings.write_string(&builder, `,"modalities":{"vision":`)
-	strings.write_string(&builder, state.session.has_projector ? "true" : "false")
-	strings.write_string(&builder, `,"video":false,"audio":false},"endpoint_slots":false,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
+	strings.write_string(&builder, state.session.has_projector && !state.config.audio ? "true" : "false")
+	strings.write_string(&builder, `,"video":false,"audio":`)
+	strings.write_string(&builder, state.config.audio ? "true" : "false")
+	strings.write_string(&builder, `},"endpoint_slots":false,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
 	chat.json_write_string(&builder, state.config.bos)
 	strings.write_string(&builder, `,"eos_token":`)
 	chat.json_write_string(&builder, state.config.eos)
@@ -597,7 +735,12 @@ serve_image_prefill :: proc(
 	session := state.session
 	vision: Image_Prompt
 	defer image_prompt_destroy(&vision)
-	if err_msg := prepare_image_prompt(&vision, session, job.prompt, job.images, .Data_URI); err_msg != "" {
+	if len(job.audios) > 0 {
+		if err_msg := prepare_audio_prompt(&vision, session, job.prompt, job.audios, .Raw); err_msg != "" {
+			return nil, vision.decode_seconds, vision.encode_seconds, 0, .Bad_Request, err_msg
+		}
+		job.transcription.duration = vision.audio_seconds
+	} else if err_msg := prepare_image_prompt(&vision, session, job.prompt, job.images, .Data_URI); err_msg != "" {
 		return nil, vision.decode_seconds, vision.encode_seconds, 0, .Bad_Request, err_msg
 	}
 	decode_seconds = vision.decode_seconds
@@ -635,7 +778,8 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	logits: []f32
 	reused := 0
 	image_decode_seconds, image_encode_seconds, prompt_seconds: f64
-	if len(job.images) > 0 {
+	multimodal := len(job.images) > 0 || len(job.audios) > 0
+	if multimodal {
 		status: http.Status
 		failure: string
 		logits, image_decode_seconds, image_encode_seconds, prompt_seconds, status, failure = serve_image_prefill(state, job)
@@ -732,7 +876,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		} else {
 			logits = session_forward_token(session, next, position)
 		}
-		if len(job.images) == 0 {
+		if !multimodal {
 			append(&state.cached, next)
 		}
 		position += 1
@@ -753,6 +897,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		prompt_seconds       = prompt_seconds,
 		decode_seconds       = decode_seconds,
 		image_count          = len(job.images),
+		audio_count          = len(job.audios),
 		image_decode_seconds = image_decode_seconds,
 		image_encode_seconds = image_encode_seconds,
 	}
@@ -760,18 +905,31 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	serve_complete(&output, finish, usage)
 }
 
+@(private)
+serve_kind_name :: proc(kind: Serve_Kind) -> string {
+	switch kind {
+	case .Chat:
+		return "chat"
+	case .Completion:
+		return "completion"
+	case .Transcription:
+		return "transcription"
+	}
+	return ""
+}
+
 // serve_log_usage writes one line per finished request to stderr: how much of
 // the prompt ran or came from the cache and how fast, and the generation speed.
 @(private)
 serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Finish, usage: Serve_Usage) {
 	processed := usage.prompt_tokens - usage.cached_tokens
-	if usage.image_count > 0 {
+	if usage.image_count + usage.audio_count > 0 {
 		fmt.eprintfln(
-			"ternshift: [%s] %s %s: vision %d img (decode %.0f ms, encode %.0f ms) | prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
+			"ternshift: [%s] %s %s: media %d clip (decode %.0f ms, encode %.0f ms) | prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
 			state.config.model_name,
 			job.id,
-			job.kind == .Chat ? "chat" : "completion",
-			usage.image_count,
+			serve_kind_name(job.kind),
+			usage.image_count + usage.audio_count,
 			usage.image_decode_seconds * 1000,
 			usage.image_encode_seconds * 1000,
 			usage.prompt_tokens,
@@ -789,7 +947,7 @@ serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Fini
 		"ternshift: [%s] %s %s: prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
 		state.config.model_name,
 		job.id,
-		job.kind == .Chat ? "chat" : "completion",
+		serve_kind_name(job.kind),
 		usage.prompt_tokens,
 		usage.cached_tokens,
 		usage.prompt_seconds * 1000,
@@ -1040,6 +1198,7 @@ Serve_Usage :: struct {
 	prompt_seconds:       f64,
 	decode_seconds:       f64,
 	image_count:          int,
+	audio_count:          int,
 	image_decode_seconds: f64,
 	image_encode_seconds: f64,
 }
@@ -1050,12 +1209,12 @@ serve_write_usage :: proc(builder: ^strings.Builder, usage: Serve_Usage) {
 		`"usage":{{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d,"prompt_tokens_details":{{"cached_tokens":%d}}}}`,
 		usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens + usage.completion_tokens, usage.cached_tokens)
 	processed := usage.prompt_tokens - usage.cached_tokens
-	if usage.image_count > 0 {
+	if usage.image_count + usage.audio_count > 0 {
 		fmt.sbprintf(builder,
-			`,"timings":{{"cache_n":%d,"prompt_n":%d,"prompt_ms":%.3f,"prompt_per_second":%.3f,"predicted_n":%d,"predicted_ms":%.3f,"predicted_per_second":%.3f,"image_n":%d,"image_decode_ms":%.3f,"image_encode_ms":%.3f}}`,
+			`,"timings":{{"cache_n":%d,"prompt_n":%d,"prompt_ms":%.3f,"prompt_per_second":%.3f,"predicted_n":%d,"predicted_ms":%.3f,"predicted_per_second":%.3f,"image_n":%d,"audio_n":%d,"image_decode_ms":%.3f,"image_encode_ms":%.3f}}`,
 			usage.cached_tokens, processed, usage.prompt_seconds * 1000, f64(processed) / max(usage.prompt_seconds, 1e-9),
 			usage.completion_tokens, usage.decode_seconds * 1000, f64(usage.completion_tokens) / max(usage.decode_seconds, 1e-9),
-			usage.image_count, usage.image_decode_seconds * 1000, usage.image_encode_seconds * 1000)
+			usage.image_count, usage.audio_count, usage.image_decode_seconds * 1000, usage.image_encode_seconds * 1000)
 		return
 	}
 	fmt.sbprintf(builder,
@@ -1113,6 +1272,10 @@ serve_complete :: proc(output: ^Serve_Output, finish: Serve_Finish, usage: Serve
 		serve_finish(job, .OK, "")
 		return
 	}
+	if job.kind == .Transcription {
+		serve_finish_transcription(output, finish)
+		return
+	}
 	strings.write_string(&builder, `{"id":`)
 	chat.json_write_string(&builder, job.id)
 	if job.kind == .Chat {
@@ -1147,6 +1310,31 @@ serve_complete :: proc(output: ^Serve_Output, finish: Serve_Finish, usage: Serve
 	serve_finish(job, .OK, strings.to_string(builder))
 }
 
+// serve_finish_transcription answers a transcription job in the format the
+// form asked for. A generation cut by the context still returns its text.
+@(private)
+serve_finish_transcription :: proc(output: ^Serve_Output, finish: Serve_Finish) {
+	job := output.job
+	text := strings.trim_space(strings.to_string(output.text))
+	builder := strings.builder_make()
+	switch job.transcription.response_format {
+	case "text":
+		job.content_type = "text/plain; charset=utf-8"
+		strings.write_string(&builder, text)
+	case "verbose_json":
+		strings.write_string(&builder, `{"task":"transcribe","language":`)
+		chat.json_write_string(&builder, job.transcription.language)
+		fmt.sbprintf(&builder, `,"duration":%.3f,"text":`, job.transcription.duration)
+		chat.json_write_string(&builder, text)
+		strings.write_byte(&builder, '}')
+	case:
+		strings.write_string(&builder, `{"text":`)
+		chat.json_write_string(&builder, text)
+		strings.write_byte(&builder, '}')
+	}
+	serve_finish(job, .OK, strings.to_string(builder))
+}
+
 // serve_finish hands a job back. A stream ends here and the worker frees the
 // job; a whole response is sent by the job's server thread, which frees it.
 // A status other than OK means the job failed and `body_or_message` says why.
@@ -1171,7 +1359,14 @@ serve_finish :: proc(job: ^Serve_Job, status: http.Status, body_or_message: stri
 		job.body = serve_error_json(status, body_or_message, kind, job.allocator)
 	}
 	nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
-		serve_respond_json(job.response, job.status, job.body)
+		if job.content_type != "" {
+			_, _ = http.headers_set(&job.response.headers, "content-type", job.content_type)
+			job.response.status = job.status
+			_ = http.body_set(job.response, job.body)
+			http.respond(job.response)
+		} else {
+			serve_respond_json(job.response, job.status, job.body)
+		}
 		serve_job_free(job)
 	}, job.loop)
 }

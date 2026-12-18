@@ -42,6 +42,9 @@ Template_Options :: struct {
 	preserve_thinking: Maybe(bool),
 	// bos is the text of the BOS token for templates that print it.
 	bos:               string,
+	// omit_think leaves the `<think>` markers out of the LFM3 template, as the
+	// LFM3-Audio GGUF's own template does.
+	omit_think:        bool,
 }
 
 @(private)
@@ -454,13 +457,17 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 			data(renderer, thinking_text)
 			literal(renderer, "</think>")
 		} else if keep && !(message.content_kind == .Text && strings.contains(content, "</think>")) {
-			literal(renderer, "<think></think>")
+			if !options.omit_think {
+				literal(renderer, "<think></think>")
+			}
 		}
 		if !keep {
 			if at := strings.last_index(content, "</think>"); at >= 0 {
 				content = strings.trim_space(content[at + len("</think>"):])
 			}
-			literal(renderer, "<think></think>")
+			if !options.omit_think {
+				literal(renderer, "<think></think>")
+			}
 		}
 		CONTINUE_TAG :: "CONTINUE_FINAL_MESSAGE_TAG "
 		continued := strings.has_suffix(content, CONTINUE_TAG)
@@ -492,6 +499,9 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 		literal(renderer, "<|im_end|>\n")
 	}
 	literal(renderer, "<|im_start|>assistant\n")
+	if options.omit_think {
+		return false, ""
+	}
 	if enable {
 		literal(renderer, "<think>")
 		return true, ""

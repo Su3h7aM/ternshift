@@ -993,6 +993,17 @@ router_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: 
 		// same endpoint.
 		context_data.target = strings.clone(request.url.path, context.temp_allocator)
 		http.body(request, SERVE_BODY_LIMIT, context_data, router_on_completion_body)
+	case "/v1/audio/transcriptions", "/audio/transcriptions":
+		if line.method != .Post {
+			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
+			return
+		}
+		context_data := new(Router_Body_Context, context.temp_allocator)
+		context_data^ = {router = router, response = response, query = request.url.query}
+		context_data.target = strings.clone(request.url.path, context.temp_allocator)
+		content_type, _ := http.headers_get_unsafe(request.headers, "content-type")
+		context_data.content_type = strings.clone(content_type, context.temp_allocator)
+		http.body(request, SERVE_BODY_LIMIT, context_data, router_on_transcription_body)
 	case:
 		serve_respond_error(response, .Not_Found, fmt.tprintf("no route for %s", request.url.path), "invalid_request_error")
 	}
@@ -1000,6 +1011,7 @@ router_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: 
 
 @(private)
 Router_Body_Context :: struct {
+	content_type: string,
 	router:   ^Router,
 	response: ^http.Response,
 	query:    string,
@@ -1081,6 +1093,37 @@ router_wait_unloaded :: proc(job: ^Router_Wait_Job) {
 	}, job.loop)
 }
 
+// router_on_transcription_body routes a multipart transcription request by the
+// `model` form field and forwards the body untouched, boundary included.
+@(private)
+router_on_transcription_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) {
+	context_data := (^Router_Body_Context)(user_data)
+	router, response := context_data.router, context_data.response
+	if err != nil {
+		serve_respond_error(response, http.body_error_status(err), "cannot read the request body", "invalid_request_error")
+		return
+	}
+	form, failure := serve_transcription_form(string(body), context_data.content_type)
+	if failure != "" {
+		serve_respond_error(response, .Bad_Request, failure, "invalid_request_error")
+		return
+	}
+	if form.model == "" {
+		serve_respond_error(response, .Bad_Request, "model name is missing from the request", "invalid_request_error")
+		return
+	}
+	model := router_find_model(router, form.model)
+	if model == nil {
+		serve_respond_error(response, .Bad_Request, fmt.tprintf("model '%s' not found", form.model), "invalid_request_error")
+		return
+	}
+	autoload := router.autoload
+	if text, found := router_query_param(context_data.query, "autoload"); found {
+		autoload = text == "true" || text == "1"
+	}
+	router_proxy(router, model, response, "POST", context_data.target, context_data.query, transmute([]u8)string(body), autoload, context_data.content_type)
+}
+
 // router_on_completion_body routes a chat or completion request by the model
 // it names.
 @(private)
@@ -1136,6 +1179,8 @@ Router_Proxy_Job :: struct {
 	model:        ^Router_Model,
 	method:       string,
 	target:       string,
+	// request_type is the Content-Type sent to the instance.
+	request_type: string,
 	body:         []u8,
 	autoload:     bool,
 	response:     ^http.Response,
@@ -1152,9 +1197,10 @@ Router_Proxy_Job :: struct {
 // thread waits for the model to load, which can take a long time, so no
 // server thread does it.
 @(private)
-router_proxy :: proc(router: ^Router, model: ^Router_Model, response: ^http.Response, method, path, query: string, body: []u8, autoload: bool) {
+router_proxy :: proc(router: ^Router, model: ^Router_Model, response: ^http.Response, method, path, query: string, body: []u8, autoload: bool, content_type := "application/json") {
 	allocator := runtime.heap_allocator()
 	job := new(Router_Proxy_Job, allocator)
+	job.request_type = strings.clone(content_type, allocator)
 	job.router = router
 	job.model = model
 	job.method = method
@@ -1177,6 +1223,7 @@ router_proxy :: proc(router: ^Router, model: ^Router_Model, response: ^http.Resp
 router_proxy_free :: proc(job: ^Router_Proxy_Job) {
 	allocator := runtime.heap_allocator()
 	delete(job.target, allocator)
+	delete(job.request_type, allocator)
 	delete(job.body, allocator)
 	delete(job.content_type, allocator)
 	delete(job.message, allocator)
@@ -1212,7 +1259,7 @@ router_proxy_run :: proc(job: ^Router_Proxy_Job) {
 	}
 	defer router_release(router, job.model)
 
-	headers := []client.Header{{"Content-Type", "application/json"}, {"Authorization", strings.concatenate({"Bearer ", router.child_key}, context.temp_allocator)}}
+	headers := []client.Header{{"Content-Type", job.request_type}, {"Authorization", strings.concatenate({"Bearer ", router.child_key}, context.temp_allocator)}}
 	handler := client.Handler {
 		user_data = job,
 		head      = router_proxy_head,

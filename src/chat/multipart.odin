@@ -259,7 +259,7 @@ MAX_FORM_FIELD_BYTES :: 16 << 10
 
 // transcription_form_parse reads the OpenAI transcription fields from the
 // parts. `file` is required; a repeated known field, an oversize text field and
-// any response_format other than "json" fail. Unknown fields are ignored.
+// any response_format other than "json", "text" or "verbose_json" fail. Unknown fields are ignored.
 transcription_form_parse :: proc(parts: []Form_Part) -> (form: Transcription_Form, failure: string) {
 	form.response_format = "json"
 	seen: bit_set[0 ..< 8]
@@ -303,8 +303,10 @@ transcription_form_parse :: proc(parts: []Form_Part) -> (form: Transcription_For
 	if 0 not_in seen || form.file == "" {
 		return {}, "the form needs a non-empty `file` field"
 	}
-	if form.response_format != "json" {
-		return {}, "only response_format \"json\" is supported"
+	switch form.response_format {
+	case "json", "text", "verbose_json":
+	case:
+		return {}, "response_format must be \"json\", \"text\" or \"verbose_json\""
 	}
 	return form, ""
 }
