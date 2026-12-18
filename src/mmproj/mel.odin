@@ -14,25 +14,37 @@ mel_frame_count :: proc(samples: int) -> int {
 	return 1 + (max(samples - MEL_WINDOW, 0) + MEL_HOP - 1) / MEL_HOP
 }
 
+// fft_complex computes an unscaled forward DFT of `size` complex values read
+// with `stride` from `input`. `size` must factor as a power of two times 5 or
+// 25 (400 = 16*25 for the mel front-end, 1280 = 256*5 for the speech ISTFT);
+// `roots` holds exp(-2*pi*i*k/len(roots)).
 @(private)
-mel_fft :: proc(input: []f64, output: []complex128, roots: ^[MEL_WINDOW]complex128, stride: int) {
+fft_complex :: proc(input: []complex128, output: []complex128, roots: []complex128, stride: int) {
 	size := len(output)
-	if size == 25 {
+	if size == 5 || size == 25 {
 		for &value, bin in output {
 			value = 0
-			for sample in 0 ..< 25 {
-				value += complex(input[sample * stride], 0) * roots[(sample * bin % 25) * stride]
+			for sample in 0 ..< size {
+				value += input[sample * stride] * roots[(sample * bin % size) * stride]
 			}
 		}
 		return
 	}
 	half := size / 2
-	mel_fft(input, output[:half], roots, stride * 2)
-	mel_fft(input[stride:], output[half:], roots, stride * 2)
+	fft_complex(input, output[:half], roots, stride * 2)
+	fft_complex(input[stride:], output[half:], roots, stride * 2)
 	for bin in 0 ..< half {
 		even := output[bin]
 		odd := output[bin + half] * roots[bin * stride]
 		output[bin], output[bin + half] = even + odd, even - odd
+	}
+}
+
+@(private)
+fft_roots :: proc(roots: []complex128) {
+	for &root, index in roots {
+		angle := 2 * math.PI * f64(index) / f64(len(roots))
+		root = complex(math.cos(angle), -math.sin(angle))
 	}
 }
 
@@ -57,8 +69,8 @@ lfm3_audio_mel :: proc(samples, dst: []f32) -> bool {
 	for &weight, index in window {
 		angle := 2 * math.PI * f64(index) / MEL_WINDOW
 		weight = 0.5 * (1 - f64(math.cos(f32(angle))))
-		roots[index] = complex(math.cos(angle), -math.sin(angle))
 	}
+	fft_roots(roots[:])
 	edges := mel_edges()
 	Filter :: struct {
 		first: int,
@@ -80,12 +92,12 @@ lfm3_audio_mel :: proc(samples, dst: []f32) -> bool {
 	}
 	for frame in 0 ..< frames {
 		start := frame * MEL_HOP
-		input: [MEL_WINDOW]f64
+		input: [MEL_WINDOW]complex128
 		for sample, index in samples[start:][:min(MEL_WINDOW, len(samples) - start)] {
-			input[index] = f64(sample) * window[index]
+			input[index] = complex(f64(sample) * window[index], 0)
 		}
 		spectrum: [MEL_WINDOW]complex128
-		mel_fft(input[:], spectrum[:], &roots, 1)
+		fft_complex(input[:], spectrum[:], roots[:], 1)
 		power: [MEL_FREQS]f64
 		for &value, bin in power {
 			coef := spectrum[bin]

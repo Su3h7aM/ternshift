@@ -5,7 +5,15 @@ runs their encoders on the CPU.
 Files
   - mel.odin: `lfm3_audio_mel` converts nonempty 16 kHz mono PCM to
     128 Slaney log-mel bands in caller storage indexed by
-    `band * mel_frame_count(len(samples)) + frame`.
+    `band * mel_frame_count(len(samples)) + frame`. Its mixed-radix complex
+    FFT (`fft_complex`) is shared with the speech ISTFT (sizes 400 = 16*25
+    and 1280 = 256*5).
+  - istft.odin: LFM3-Audio speech-output math: `lfm3a_fsq_dequant` /
+    `lfm3a_fsq_frame` read the shared `[4, 2016]` FSQ level table,
+    `lfm3a_polar_to_spectrum` converts codec log-magnitude/phase frames to a
+    complex half-spectrum, `Istft` streams the centered Hann overlap-add
+    inverse STFT (n_fft 1280, hop 320, head padding, tail flush), and
+    `lfm3a_istft` decodes frame-major polar frames to 24 kHz mono `Pcm`.
   - types.odin: configs, projector, image and result types, and `Error`.
   - loader.odin: `open`/`close`, `clip.*` metadata parsing and checked tensor
     views for the encoder weights.
@@ -52,7 +60,7 @@ Ownership
 `close` releases both. Weight views borrow the file. `Image_RGB` and
 `Encoded_Image` own their buffers; release them with `image_destroy` and
 `encoded_image_destroy`. `Pcm` owns its sample buffer; release it with
-`pcm_destroy`; `decode_wav`, `resample_sinc` and `encode_wav_pcm16` take an
+`pcm_destroy`; `decode_wav`, `resample_sinc`, `encode_wav_pcm16` and `lfm3a_istft` take an
 explicit allocator and leave nothing allocated on error.
 */
 package mmproj
