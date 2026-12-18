@@ -435,9 +435,19 @@ enum HeadWidth {
 // sees every key up to the last row (start_pos + n_tokens - 1), and the
 // window ends at start_pos for all rows; a bidirectional block appended to a
 // causal context (DFlash block diffusion). Block takes no relative bias.
+// Scope: Block, further filtered by per-position attention scopes (`scopes`,
+// indexed by absolute position): a key is visible when the query or the key
+// has scope 0 or both share a scope (packed bidirectional sets, LFM3 d1).
 enum KeyMask {
 	Causal,
 	Block,
+	Scope,
+}
+
+fn scope_open(scopes: &storage [array; _]u32, query: u32, key: u32) -> b32 {
+	let q = scopes[query];
+	let k = scopes[key];
+	return q == 0 || k == 0 || q == k;
 }
 
 feature PrefillSpec {
@@ -464,6 +474,7 @@ struct PrefillBindings {
 	[[storage(4)]]   gate_data: [array; _]f32,
 	[[storage(5)]]   sinks:     [array; _]f32,
 	[[storage(6)]]   rel_table: [array; _]f32,
+	[[storage(7)]]   scopes:    [array; _]u32,
 }
 
 const BQ: u32 = 32;
@@ -568,7 +579,7 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let last = cs.pc.start_pos + std::min(base + rows, cs.pc.n_tokens) - 1;
 		let window = cs.pc.swa_window;
 		let first = cs.pc.start_pos + base + 1;
-		const if PrefillSpec.Mask == .Block {
+		const if PrefillSpec.Mask != .Causal {
 			last = cs.pc.start_pos + cs.pc.n_tokens - 1;
 			first = cs.pc.start_pos + 1;
 		}
@@ -622,8 +633,13 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 			const for let offset: u32 = 0; offset < 4; offset += 1 {
 				let pos = cs.pc.start_pos + row + offset;
 				let visible = pos <= last && start + lane <= pos && (window == 0 || pos - (start + lane) < window);
-				const if PrefillSpec.Mask == .Block {
+				const if PrefillSpec.Mask != .Causal {
 					visible = row + offset < cs.pc.n_tokens && start + lane <= last && (window == 0 || start + lane + window > cs.pc.start_pos);
+				}
+				const if PrefillSpec.Mask == .Scope {
+					thread if visible {
+						visible = scope_open(&cs.scopes, pos, start + lane);
+					}
 				}
 				const if attn_core::AttnExt.Bias == .Table {
 					let score = attn_core::NEG_INF;
@@ -707,7 +723,7 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	let chunks = head_dim >> 2;
 	let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
 	let last_key = cs.pc.start_pos + std::min(n_tokens, row_base + BQ) - 1;
-	const if PrefillSpec.Mask == .Block {
+	const if PrefillSpec.Mask != .Causal {
 		last_key = cs.pc.start_pos + n_tokens - 1;
 	}
 	// Prefetched values are held as KvChunks, which every format but F32 and `Runtime` has.
@@ -752,7 +768,7 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	}
 
 	let pos_first = cs.pc.start_pos + row_base;
-	const if PrefillSpec.Mask == .Block {
+	const if PrefillSpec.Mask != .Causal {
 		pos_first = cs.pc.start_pos;
 	}
 	let first_key: u32 = 0;
@@ -808,10 +824,18 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let pos1 = cs.pc.start_pos + row1;
 		let vis0 = row0 < n_tokens && key_abs <= pos0 && (cs.pc.swa_window == 0 || pos0 - key_abs < cs.pc.swa_window);
 		let vis1 = row1 < n_tokens && key_abs <= pos1 && (cs.pc.swa_window == 0 || pos1 - key_abs < cs.pc.swa_window);
-		const if PrefillSpec.Mask == .Block {
+		const if PrefillSpec.Mask != .Causal {
 			let open = key_abs <= last_key && (cs.pc.swa_window == 0 || key_abs + cs.pc.swa_window > cs.pc.start_pos);
 			vis0 = row0 < n_tokens && open;
 			vis1 = row1 < n_tokens && open;
+		}
+		const if PrefillSpec.Mask == .Scope {
+			thread if vis0 {
+				vis0 = scope_open(&cs.scopes, pos0, key_abs);
+			}
+			thread if vis1 {
+				vis1 = scope_open(&cs.scopes, pos1, key_abs);
+			}
 		}
 		let score0: f32;
 		let score1: f32;

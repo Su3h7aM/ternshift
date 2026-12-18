@@ -444,6 +444,9 @@ LFM3_Vk_Layer :: struct {
 	// kernel; ds_attn also carries the raw K/V rows, norms and RoPE factors the
 	// fused decode kernel consumes.
 	ds_attn_prefill: vulkan.DescriptorSet,
+	// ds_attn_scope is the eight-binding set of the scope-masked prefill of a
+	// full-attention layer of a decision model (`attn_prefill_scope`).
+	ds_attn_scope: vulkan.DescriptorSet,
 	ds_attn_out_g: vulkan.DescriptorSet,
 	ds_attn_out_m: vulkan.DescriptorSet,
 	ds_ffn_gate_g: vulkan.DescriptorSet,
@@ -475,6 +478,10 @@ LFM3_Vk_Pipelines :: struct {
 	// one set serves both pipelines and a prefill only swaps the pipeline.
 	attn_prefill:        vk.Compute_Pipeline,
 	attn_prefill_dim128: bool,
+	// attn_prefill_scope is the scope-masked bidirectional prefill of the
+	// full-attention layers of a decision model; loaded only for those.
+	attn_prefill_scope:        vk.Compute_Pipeline,
+	attn_prefill_scope_dim128: bool,
 	shortconv:    vk.Compute_Pipeline,
 	gate_up:      vk.Compute_Pipeline,
 	// in_proj_conv is the fused Q4_K ShortConv in_proj GEMV + conv of the
@@ -554,6 +561,13 @@ LFM3_Vk_Executor :: struct {
 	ds_score_head: vulkan.DescriptorSet,
 	argmax_partials: vk.Buffer,
 	token_buffer:   vk.Buffer,
+	// scope_buffer holds the attention scope of every position of a decision
+	// set (`lfm3_vk_decision_forward`); ds_decision_norm normalizes the gathered
+	// readout rows into the scorer's rows. Both exist only for decision models.
+	scope_buffer:     vk.Buffer,
+	ds_decision_norm: vulkan.DescriptorSet,
+	// decision_pass routes full-attention prefill through the scope mask.
+	decision_pass:    bool,
 
 	// Embedding-span overlay (multimodal prefill): host-visible f32 rows copied
 	// over `x_a` after the token-embedding gather of the step recorded for
@@ -708,6 +722,10 @@ LFM3_VK_ATTN_SPLIT_GROUPS :: 512
 LFM3_VK_ATTN_SPLIT_BINDINGS :: 11
 @(private)
 LFM3_VK_ATTN_MERGE_BINDINGS :: 6
+// The scope-masked prefill binds the five prefill buffers, the unused sink and
+// bias-table slots and the per-position scopes.
+@(private)
+LFM3_VK_ATTN_SCOPE_BINDINGS :: 8
 // LFM3_VK_ATTN_MERGE_GROUPS is the merge's workgroups per head: 64 value
 // pairs at 8 columns per workgroup (attn_gqa MERGE_COLUMNS).
 @(private)
@@ -1125,6 +1143,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_buffer(&ex.ctx, &ex.overlay_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.hidden_buffer)
 		delete(ex.overlay_regions)
+		vk.destroy_buffer(&ex.ctx, &ex.scope_buffer)
 		for fence in ex.fences {
 			if fence != 0 {
 				vulkan.DestroyFence(ex.ctx.device, fence, nil)
@@ -1256,7 +1275,7 @@ Lfm3_Vk_Formats :: struct {
 @(private)
 lfm3_vk_formats :: proc(weights: ^LFM3_Weights) -> (formats: Lfm3_Vk_Formats) {
 	lfm3_visit_matrices(weights, &formats, proc(user: rawptr, layer: int, name: string, view: Tensor_View) {
-		if view.info == nil || name == "token_embd" {
+		if (view.info == nil && len(view.data) == 0) || name == "token_embd" {
 			return
 		}
 		used := (^Lfm3_Vk_Formats)(user)
@@ -1307,6 +1326,11 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 	lfm3_vk_load_kv_pipeline(ex, "attn_gqa_decode.spv", "attn_gqa_decode_typed.spv", 10, size_of(Lfm3_Vk_Attn_Params), &pipes.attn) or_return
 	lfm3_vk_load_kv_pipeline(ex, prefill_base, "attn_gqa_prefill_typed.spv", 5, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill, true) or_return
 	pipes.attn_prefill_dim128 = pipes.attn_prefill.pipeline != 0 && pipes.attn_prefill.profile_name == "attn_gqa_prefill_dim128.spv"
+	if !weights.cfg.causal {
+		scope_base := "attn_gqa_prefill_scope_dim128.spv" if (weights.cfg.key_length == 128 && ex.cache_type_k != .F32 && ex.cache_type_v != .F32) else "attn_gqa_prefill_scope.spv"
+		lfm3_vk_load_kv_pipeline(ex, scope_base, "attn_gqa_prefill_scope_typed.spv", LFM3_VK_ATTN_SCOPE_BINDINGS, size_of(Lfm3_Vk_Attn_Params), &pipes.attn_prefill_scope, true) or_return
+		pipes.attn_prefill_scope_dim128 = pipes.attn_prefill_scope.pipeline != 0 && pipes.attn_prefill_scope.profile_name == "attn_gqa_prefill_scope_dim128.spv"
+	}
 	lfm3_vk_load_pipeline(ex, "shortconv.spv", 4, size_of(Lfm3_Vk_Conv_Params), &pipes.shortconv) or_return
 	lfm3_vk_load_pipeline(ex, "argmax_partial.spv", 2, size_of(Lfm3_Vk_Argmax_Params), &pipes.argmax) or_return
 	for &layer in weights.layers {
@@ -1517,6 +1541,7 @@ lfm3_vk_assign_slot :: proc(
 	rows, cols: int,
 	dtype: tensor.DType,
 	out: ^Gpu_Tensor,
+	mapped := true,
 ) {
 	cursor^ = lfm3_vk_align_up(cursor^, LFM3_VK_WEIGHT_ALIGN)
 	offset := cursor^
@@ -1527,7 +1552,7 @@ lfm3_vk_assign_slot :: proc(
 		}
 	}
 	cursor^ += padded
-	append(slots, Tensor_Slot{offset = offset, bytes = padded, data = data, mapped = true, dtype = dtype})
+	append(slots, Tensor_Slot{offset = offset, bytes = padded, data = data, mapped = mapped, dtype = dtype})
 	if out != nil {
 		out^ = Gpu_Tensor {
 			offset = offset,
@@ -1549,10 +1574,12 @@ lfm3_vk_assign_view :: proc(
 	view: Tensor_View,
 	out: ^Gpu_Tensor,
 ) {
-	if view.info == nil {
+	// Generated models (tests) carry data without GGUF tensor info.
+	if view.info == nil && len(view.data) == 0 {
 		return
 	}
-	lfm3_vk_assign_slot(slots, cursor, view.data, view.rows, view.cols, view.dtype, out)
+	// Only GGUF tensors (with info) live in the file mapping.
+	lfm3_vk_assign_slot(slots, cursor, view.data, view.rows, view.cols, view.dtype, out, view.info != nil)
 }
 
 // lfm3_vk_load_weights opens the GGUF, assigns every tensor a slice of the weight
@@ -1609,6 +1636,7 @@ lfm3_vk_upload_weights :: proc(
 		weights.token_embd.cols,
 		weights.token_embd.dtype,
 		&ex.token_embd,
+		weights.token_embd.info != nil,
 	)
 	if weights.output_tied {
 		ex.output = ex.token_embd
@@ -1623,6 +1651,7 @@ lfm3_vk_upload_weights :: proc(
 		weights.output_norm.cols,
 		weights.output_norm.dtype,
 		&ex.output_norm,
+		weights.output_norm.info != nil,
 	)
 	if weights.rope_freqs.info != nil {
 		lfm3_vk_assign_slot(
@@ -1907,6 +1936,13 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		return token_err
 	}
 	ex.token_buffer = token_buffer
+	if !cfg.causal {
+		scope_buffer, scope_err := lfm3_vk_create_cached_buffer(ex, u64(ex.max_batch) * u64(size_of(u32)))
+		if scope_err != .None {
+			return scope_err
+		}
+		ex.scope_buffer = scope_buffer
+	}
 
 	host_logits := make([]f32, cfg.vocab_size, ex.allocator)
 	if host_logits == nil {
@@ -2007,6 +2043,15 @@ lfm3_vk_write_kv_sets :: proc(ex: ^LFM3_Vk_Executor, layer: ^LFM3_Vk_Layer) -> L
 			s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache), s(ex, layer.v_cache), s(ex, acts.attn_gate),
 		}
 		write(ex, layer.ds_attn_prefill, prefill[:]) or_return
+	}
+	if layer.ds_attn_scope != 0 {
+		// Bindings 5 and 6 (sinks, relative-bias table) are never read by the
+		// ext_none variants; they alias the query rows.
+		scope := [LFM3_VK_ATTN_SCOPE_BINDINGS]Gpu_Slice{
+			s(ex, acts.q), s(ex, acts.attn_out), s(ex, layer.k_cache), s(ex, layer.v_cache), s(ex, acts.attn_gate),
+			s(ex, acts.q), s(ex, acts.q), lfm3_vk_host_slice(&ex.scope_buffer),
+		}
+		write(ex, layer.ds_attn_scope, scope[:]) or_return
 	}
 	return .None
 }
@@ -2202,6 +2247,9 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 			if pipes.attn_prefill.pipeline != 0 {
 				lfm3_vk_alloc_set(ex, &pipes.attn_prefill, &layer.ds_attn_prefill) or_return
 			}
+			if pipes.attn_prefill_scope.pipeline != 0 && layer.kind == .Full_Attn {
+				lfm3_vk_alloc_set(ex, &pipes.attn_prefill_scope, &layer.ds_attn_scope) or_return
+			}
 			lfm3_vk_write_kv_sets(ex, layer) or_return
 			if err := lfm3_vk_make_set_into(ex, lfm3_vk_gemv_pipeline(ex, o_kernel), &layer.ds_attn_out_g,
 				s(ex, layer.attn_output), s(ex, acts.attn_out), s(ex, acts.m)); err != .None { return err }
@@ -2362,6 +2410,16 @@ lfm3_vk_build_score :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		..norm_parts,
 	); err != .None {
 		return err
+	}
+	if !cfg.causal {
+		// Decision readouts are gathered into `h` before the final norm.
+		gathered := []Gpu_Slice {
+			{buffer = &ex.act_buffer, offset = ex.acts.h.offset, size = rows_bytes},
+			{buffer = &ex.act_buffer, offset = ex.acts.h.offset, size = rows_bytes},
+			lfm3_vk_gpu_slice(ex, ex.output_norm),
+			{buffer = &ex.act_buffer, offset = ex.score_rows.offset, size = rows_bytes},
+		}
+		lfm3_vk_make_set_into(ex, &ex.pipes.rms_norm, &ex.ds_decision_norm, ..gathered) or_return
 	}
 	kernel, supported := lfm3_vk_kernel(ex.output.dtype)
 	if !supported {
@@ -3200,6 +3258,12 @@ lfm3_vk_attn_prefill_groups :: proc(params: Lfm3_Vk_Attn_Params, dim128 := false
 
 @(private)
 lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, layer: ^LFM3_Vk_Layer, tokens, pos: int) {
+	// A decision set's full-attention layers see the whole set through the
+	// scope mask; SWA layers stay causal.
+	scoped := ex.decision_pass && layer.ds_attn_scope != 0
+	pipeline := scoped ? &ex.pipes.attn_prefill_scope : &ex.pipes.attn_prefill
+	set := scoped ? layer.ds_attn_scope : layer.ds_attn_prefill
+	dim128 := scoped ? ex.pipes.attn_prefill_scope_dim128 : ex.pipes.attn_prefill_dim128
 	cfg := &ex.cfg
 	params := Lfm3_Vk_Attn_Params {
 		n_tokens     = u32(tokens),
@@ -3214,10 +3278,10 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 		kv_ring_mask = layer.kv_ring_mask,
 		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 	}
-	vk.cmd_bind_pipeline(command, &ex.pipes.attn_prefill)
-	lfm3_vk_bind_set(command, layer.ds_attn_prefill)
-	vk.cmd_push_constants(command, &ex.pipes.attn_prefill, &params, size_of(params))
-	vk.cmd_dispatch(command, lfm3_vk_attn_prefill_groups(params, ex.pipes.attn_prefill_dim128))
+	vk.cmd_bind_pipeline(command, pipeline)
+	lfm3_vk_bind_set(command, set)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, lfm3_vk_attn_prefill_groups(params, dim128))
 }
 
 @(private)
@@ -3505,6 +3569,33 @@ lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	lfm3_vk_profile_end(ex, command)
 }
 
+// lfm3_vk_record_score norms `rows` hidden rows through `norm_set` into the
+// scorer's rows, projects them through the LM head and copies the logits to the
+// host-visible staging buffer.
+@(private)
+lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_set: vulkan.DescriptorSet, rows: int) {
+	lfm3_vk_profile_begin(ex, command, .Norm)
+	lfm3_vk_dispatch_norm(ex, command, norm_set, rows)
+	lfm3_vk_profile_end(ex, command)
+	vk.cmd_barrier_compute(command)
+
+	lfm3_vk_profile_begin(ex, command, .Lm_Head)
+	lfm3_vk_dispatch_matmul(ex, command, ex.ds_score_head, ex.ds_score_head, ex.output, rows)
+	lfm3_vk_profile_end(ex, command)
+
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE},
+		dstAccessMask = {.TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+	copy := vulkan.BufferCopy {
+		size = vulkan.DeviceSize(rows) * vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
+	}
+	vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
+	vk.cmd_barrier_host_read(command)
+}
+
 // lfm3_vk_record records the whole forward pass of one batch into `command`.
 //
 // `compute_last_logits` runs the final norm and the LM head for the last
@@ -3552,40 +3643,7 @@ lfm3_vk_record :: proc(
 
 	if score_rows > 0 {
 		// All-rows scoring: norm the whole batch, then project every row.
-		lfm3_vk_profile_begin(ex, command, .Norm)
-		lfm3_vk_dispatch_norm(ex, command, ex.ds_score_norm, score_rows)
-		lfm3_vk_profile_end(ex, command)
-		vk.cmd_barrier_compute(command)
-
-		lfm3_vk_profile_begin(ex, command, .Lm_Head)
-		lfm3_vk_dispatch_matmul(ex, command, ex.ds_score_head, ex.ds_score_head, ex.output, score_rows)
-		lfm3_vk_profile_end(ex, command)
-
-		barrier := vulkan.MemoryBarrier {
-			sType         = .MEMORY_BARRIER,
-			srcAccessMask = {.SHADER_WRITE},
-			dstAccessMask = {.TRANSFER_READ},
-		}
-		vulkan.CmdPipelineBarrier(
-			command.buffer,
-			{.COMPUTE_SHADER},
-			{.TRANSFER},
-			{},
-			1,
-			&barrier,
-			0,
-			nil,
-			0,
-			nil,
-		)
-		copy := vulkan.BufferCopy {
-			srcOffset = 0,
-			dstOffset = 0,
-			size      = vulkan.DeviceSize(score_rows) * vulkan.DeviceSize(cfg.vocab_size) *
-				vulkan.DeviceSize(size_of(f32)),
-		}
-		vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
-		vk.cmd_barrier_host_read(command)
+		lfm3_vk_record_score(ex, command, ex.ds_score_norm, score_rows)
 		return
 	}
 
