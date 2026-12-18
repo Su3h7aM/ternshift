@@ -353,6 +353,31 @@ resample_sinc :: proc(pcm: []f32, rate, target: int, allocator := context.alloca
 	return out, .None
 }
 
+// encode_pcm16 encodes mono f32 samples as raw little-endian signed 16-bit
+// PCM (the `pcm` response format of the speech endpoint). It owns the returned
+// bytes with `allocator`.
+encode_pcm16 :: proc(samples: []f32, allocator := context.allocator) -> (out: []u8, err: Audio_Error) {
+	if len(samples) > MAX_AUDIO_SAMPLES {
+		return nil, .Too_Large
+	}
+	made, oom := make([]u8, len(samples)*2, allocator)
+	if oom != nil {
+		return nil, .Out_Of_Memory
+	}
+	out = made
+	for i in 0..<len(samples) {
+		s := samples[i]
+		if math.is_nan(s) {
+			s = 0
+		}
+		s = max(-1.0, min(1.0, s))
+		v := i32(math.round_f64(f64(s) * 32767.0))
+		v = max(-32768, min(32767, v))
+		put_le16(out[2*i:2*i + 2], u16(i16(v)))
+	}
+	return out, .None
+}
+
 // encode_wav_pcm16 encodes mono f32 samples as a 16-bit PCM WAV in memory
 // (the format used for TTS output at 24 kHz). It owns the returned bytes with
 // `allocator`.

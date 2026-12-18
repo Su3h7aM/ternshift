@@ -25,7 +25,7 @@ Files
     views for the encoder weights.
   - audio.odin: WAV RIFF decoding (PCM 16/24/32, IEEE float 32 and
     WAVE_FORMAT_EXTENSIBLE, stereo averaged to mono), a torchaudio-compatible
-    Hann-windowed sinc resampler to 16 kHz and PCM16 WAV encoding for TTS
+    Hann-windowed sinc resampler to 16 kHz and PCM16 raw/WAV encoding for TTS
     output.
   - image.odin: PNG/JPEG/BMP decoding through `core:image`, base64 data URIs,
     Qwen3-VL `smart_resize_dims` and a PIL-compatible bicubic resize.
@@ -66,7 +66,7 @@ Ownership
 `close` releases both. Weight views borrow the file. `Image_RGB` and
 `Encoded_Image` own their buffers; release them with `image_destroy` and
 `encoded_image_destroy`. `Pcm` owns its sample buffer; release it with
-`pcm_destroy`; `decode_wav`, `resample_sinc`, `encode_wav_pcm16` and `lfm3a_istft` take an
+`pcm_destroy`; `decode_wav`, `resample_sinc`, `encode_pcm16`, `encode_wav_pcm16` and `lfm3a_istft` take an
 explicit allocator and leave nothing allocated on error.
 */
 package mmproj

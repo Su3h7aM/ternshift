@@ -56,6 +56,8 @@ main :: proc() {
 		command_tokenize(rest)
 	case "run":
 		command_run(rest)
+	case "speak":
+		command_speak(rest)
 	case "serve":
 		command_serve(rest)
 	case "infer-batch":
@@ -89,6 +91,12 @@ usage:
   ternshift devices
   ternshift inspect <model.gguf> [--ngram <file.gguf>]
   ternshift tokenize <model.gguf> <text> [--ngram <file.gguf>]
+  ternshift speak <model.gguf> --prompt <text> --out <file.wav> --mmproj <path>
+      [--voice female|male] [--lang en] [--mixed] [--seed 42] [--max-tokens 150]
+      [--system <text>] [--threads N] [--ctx 2048] [--device cpu]
+      LFM3-Audio text-to-speech: renders the model's TTS prompt (or with
+      --mixed an interleaved text+audio response, printing text to stdout) and
+      writes 24 kHz mono PCM16 WAV to --out. Needs --mmproj and the CPU engine.
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
       Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.
@@ -259,7 +267,7 @@ PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "no-models-autoload", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
+OPTION_FLAGS :: []string{"profile-vk", "chat", "mixed", "no-models-autoload", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"
@@ -280,7 +288,7 @@ GLOBAL_OPTIONS :: []string{ACCURACY_OPTION}
 @(private)
 command_accepts_accuracy :: proc(command: string) -> bool {
 	switch command {
-	case "run", "serve", "infer-batch", "dump-logits", "perplexity", "bench":
+	case "run", "speak", "serve", "infer-batch", "dump-logits", "perplexity", "bench":
 		return true
 	}
 	return false

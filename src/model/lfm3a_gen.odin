@@ -1,5 +1,6 @@
 package model
 
+import "core:mem"
 import cpu "../cpu"
 import mmproj "../mmproj"
 import tensor "../tensor"
@@ -300,25 +301,43 @@ lfm3a_cpu_gen_io :: proc(g: ^LFM3A_Cpu_Gen) -> LFM3A_Gen_IO {
 	return {user = g, forward = forward, frame = frame_impl, sample_text = sample_text, codes = codes}
 }
 
-// lfm3a_cpu_speak prefills `prompt` from position 0 and generates. `seed`
-// seeds the depthformer stream as llama.cpp's `std::mt19937`. The result's
-// buffers use `allocator`.
-lfm3a_cpu_speak :: proc(
+// lfm3a_cpu_generate prefills `prompt` from position 0 and generates. When
+// `continuing` is true, `lfm3a_gen_mode_token` appends the switching token for
+// `out_mode` to the prompt as llama.cpp does. `seed` seeds the depthformer
+// stream as llama.cpp's `std::mt19937`. The result's buffers use `allocator`.
+lfm3a_cpu_generate :: proc(
 	g: ^LFM3A_Cpu_Gen,
 	tokens: LFM3A_Gen_Tokens,
 	prompt: []i32,
 	seed: u32,
 	max_slots: int,
+	continuing := false,
+	out_mode := LFM3A_Gen_Out_Mode.Auto,
 	allocator := context.allocator,
 ) -> (result: LFM3A_Gen_Result, ok: bool) {
 	if g == nil || g.depth == nil || len(prompt) == 0 || len(prompt) > g.state.max_seq {
 		return {}, false
 	}
-	m := lfm3a_gen_machine_init(tokens, prompt[len(prompt) - 1], false) or_return
+	effective := prompt
+	appended: []i32
+	defer delete(appended, context.temp_allocator)
+	if continuing {
+		if token, has_token := lfm3a_gen_mode_token(tokens, out_mode); has_token {
+			if len(prompt) >= g.state.max_seq {
+				return {}, false
+			}
+			appended = make([]i32, len(prompt) + 1, context.temp_allocator)
+			copy(appended, prompt)
+			appended[len(prompt)] = token
+			effective = appended
+		}
+	}
+	m := lfm3a_gen_machine_init(tokens, effective[len(effective) - 1], continuing, out_mode) or_return
 	mmproj.mt19937_seed(&g.rng, seed)
 	hidden := make([]f32, g.w.cfg.embedding_length, allocator)
 	defer delete(hidden, allocator)
-	logits := lfm3_forward_batch(g.w, g.state, g.scratch, g.pool, prompt, 0, true, nil, hidden)
+	logits := lfm3_forward_batch(g.w, g.state, g.scratch, g.pool, effective, 0, true, nil, hidden)
+	clear(&g.text_recent)
 	g.text_recent = make([dynamic]i32, context.temp_allocator)
 	defer delete(g.text_recent)
 	result.codes = make([dynamic]i32, allocator)
@@ -328,4 +347,107 @@ lfm3a_cpu_speak :: proc(
 		return {}, false
 	}
 	return result, true
+}
+
+// lfm3a_cpu_speak prefills `prompt` (a fresh TTS prompt ending in
+// `<|audio_start|>`) from position 0 and generates until the end-of-audio
+// frame.
+lfm3a_cpu_speak :: proc(
+	g: ^LFM3A_Cpu_Gen,
+	tokens: LFM3A_Gen_Tokens,
+	prompt: []i32,
+	seed: u32,
+	max_slots: int,
+	allocator := context.allocator,
+) -> (result: LFM3A_Gen_Result, ok: bool) {
+	return lfm3a_cpu_generate(g, tokens, prompt, seed, max_slots, false, .Auto, allocator)
+}
+
+// LFM3A_Codec_Sink is the generation sink that turns each audio segment's
+// frames into PCM through the LiquidCodec decoder. It buffers one segment's
+// codes and decodes them on `flush` (a continued response returning to text)
+// or on `finish` (the end of a response).
+LFM3A_Codec_Sink :: struct {
+	projector:   ^mmproj.Projector,
+	codes:       [dynamic]i32,
+	samples:     [dynamic]f32,
+	sample_rate: int,
+	err:         mmproj.Error,
+	failed:      bool,
+	allocator:   mem.Allocator,
+}
+
+// lfm3a_codec_sink_init prepares an empty sink. `projector` must carry the
+// codec decoder weights.
+lfm3a_codec_sink_init :: proc(s: ^LFM3A_Codec_Sink, projector: ^mmproj.Projector, allocator := context.allocator) {
+	s^ = {
+		projector   = projector,
+		sample_rate = mmproj.AUDIO_OUT_SAMPLE_RATE,
+		allocator   = allocator,
+	}
+	s.codes = make([dynamic]i32, 0, LFM3A_GEN_AUDIO_BLOCK * mmproj.LFM3A_DEPTH_CODEBOOKS, allocator)
+	s.samples = make([dynamic]f32, allocator)
+}
+
+// lfm3a_codec_sink_destroy releases the sink's buffers.
+lfm3a_codec_sink_destroy :: proc(s: ^LFM3A_Codec_Sink) {
+	if s == nil {
+		return
+	}
+	delete(s.codes)
+	delete(s.samples)
+	s^ = {}
+}
+
+@(private)
+lfm3a_codec_sink_decode :: proc(s: ^LFM3A_Codec_Sink) -> bool {
+	if s.failed {
+		return false
+	}
+	if len(s.codes) == 0 {
+		return true
+	}
+	pcm, err := mmproj.lfm3a_codec_decode(s.projector, s.codes[:], s.allocator)
+	if err != .None {
+		s.err = err
+		s.failed = true
+		return false
+	}
+	defer mmproj.pcm_destroy(&pcm)
+	if len(pcm.samples) > 0 {
+		if _, aerr := append(&s.samples, ..pcm.samples); aerr != nil {
+			s.err = .Out_Of_Memory
+			s.failed = true
+			return false
+		}
+	}
+	s.sample_rate = pcm.sample_rate
+	clear(&s.codes)
+	return true
+}
+
+// lfm3a_codec_sink_handle is the `LFM3A_Gen_IO.codes` callback: frames append
+// to the current segment and `flush` decodes and appends its PCM.
+lfm3a_codec_sink_handle :: proc(user: rawptr, codes: []i32, flush: bool) -> bool {
+	s := (^LFM3A_Codec_Sink)(user)
+	if s.failed {
+		return false
+	}
+	if flush {
+		return lfm3a_codec_sink_decode(s)
+	}
+	if len(codes) > 0 {
+		if _, aerr := append(&s.codes, ..codes); aerr != nil {
+			s.err = .Out_Of_Memory
+			s.failed = true
+			return false
+		}
+	}
+	return true
+}
+
+// lfm3a_codec_sink_finish decodes the remaining frames of a response that
+// ended without a flush (a fresh TTS response).
+lfm3a_codec_sink_finish :: proc(s: ^LFM3A_Codec_Sink) -> bool {
+	return lfm3a_codec_sink_decode(s)
 }

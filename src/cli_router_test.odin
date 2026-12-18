@@ -1,11 +1,17 @@
 package main
 
+import "base:runtime"
+import "core:net"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import http "./http"
+import client "./http/client"
 
 @(test)
 router_forwards_cache_types :: proc(t: ^testing.T) {
@@ -220,4 +226,163 @@ router_model_list_reports_status_and_failures :: proc(t: ^testing.T) {
 	props := router_props_json(&router, context.temp_allocator)
 	testing.expect(t, strings.contains(props, `"role":"router"`))
 	testing.expect(t, strings.contains(props, `"max_instances":1`))
+}
+
+@(private = "file")
+Router_Fake_Child :: struct {
+	server:        http.Server,
+	port:          int,
+	ready:         sync.Sema,
+	failed:        bool,
+	allocator:     runtime.Allocator,
+	mutex:         sync.Mutex,
+	path:          string,
+	body:          string,
+	authorization: string,
+	calls:         int,
+}
+
+@(private = "file")
+Router_Fake_Body :: struct {
+	child:         ^Router_Fake_Child,
+	response:      ^http.Response,
+	path:          string,
+	authorization: string,
+}
+
+@(private = "file")
+router_fake_child_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) {
+	ctx := (^Router_Fake_Body)(user_data)
+	if err != nil {
+		serve_respond_error(ctx.response, http.body_error_status(err), "cannot read the body", "invalid_request_error")
+		return
+	}
+	child := ctx.child
+	sync.mutex_lock(&child.mutex)
+	delete(child.path, child.allocator)
+	delete(child.body, child.allocator)
+	delete(child.authorization, child.allocator)
+	child.path = strings.clone(ctx.path, child.allocator)
+	child.body = strings.clone(string(body), child.allocator)
+	child.authorization = strings.clone(ctx.authorization, child.allocator)
+	child.calls += 1
+	sync.mutex_unlock(&child.mutex)
+	serve_respond_json(ctx.response, .OK, `{"forwarded":true}`)
+}
+
+@(private = "file")
+router_fake_child_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^http.Response) {
+	child := (^Router_Fake_Child)(handler.user_data)
+	path := strings.trim_suffix(request.url.path, "/")
+	authorization, _ := http.headers_get_unsafe(request.headers, "authorization")
+	ctx := new(Router_Fake_Body, context.temp_allocator)
+	ctx^ = {child = child, response = response, path = path, authorization = authorization}
+	http.body(request, 1 << 20, ctx, router_fake_child_on_body)
+}
+
+@(private = "file")
+router_fake_child_run :: proc(child: ^Router_Fake_Child) {
+	opts := http.Default_Server_Opts
+	opts.thread_count = 2
+	if err := http.listen(&child.server, {address = net.IP4_Loopback, port = 0}, opts); err != nil {
+		child.failed = true
+		sync.sema_post(&child.ready)
+		return
+	}
+	endpoint, _ := net.bound_endpoint(child.server.tcp_socket)
+	child.port = endpoint.port
+	sync.sema_post(&child.ready)
+	_ = http.serve(&child.server, http.Handler{user_data = child, handle = router_fake_child_handle})
+}
+
+@(private = "file")
+router_fake_child_destroy :: proc(child: ^Router_Fake_Child) {
+	delete(child.path, child.allocator)
+	delete(child.body, child.allocator)
+	delete(child.authorization, child.allocator)
+}
+
+@(private = "file")
+Router_Test_Server :: struct {
+	server:  http.Server,
+	router:  ^Router,
+	port:    int,
+	ready:   sync.Sema,
+	failed:  bool,
+}
+
+@(private = "file")
+router_test_server_run :: proc(ts: ^Router_Test_Server) {
+	opts := http.Default_Server_Opts
+	opts.thread_count = 2
+	if err := http.listen(&ts.server, {address = net.IP4_Loopback, port = 0}, opts); err != nil {
+		ts.failed = true
+		sync.sema_post(&ts.ready)
+		return
+	}
+	endpoint, _ := net.bound_endpoint(ts.server.tcp_socket)
+	ts.port = endpoint.port
+	sync.sema_post(&ts.ready)
+	_ = http.serve(&ts.server, http.Handler{user_data = ts.router, handle = router_handle})
+}
+
+// The router forwards POST /v1/audio/speech to the instance named by `model`,
+// preserving the target path and body and authenticating with its child key.
+@(test)
+router_forwards_audio_speech :: proc(t: ^testing.T) {
+	child := new(Router_Fake_Child)
+	defer free(child)
+	child.allocator = runtime.heap_allocator()
+	child_thread := thread.create_and_start_with_poly_data(child, router_fake_child_run)
+	defer {
+		http.server_shutdown(&child.server)
+		thread.join(child_thread)
+		thread.destroy(child_thread)
+		router_fake_child_destroy(child)
+	}
+	sync.sema_wait(&child.ready)
+	if !testing.expect(t, !child.failed, "cannot listen fake child") {
+		return
+	}
+
+	router := Router {
+		max_models  = 1,
+		child_key   = "router-child-key",
+		cli         = make(map[string]string),
+		autoload    = true,
+	}
+	defer router_test_destroy(&router)
+	model := router_add_model(&router, "lfm", "/models/lfm.gguf", "models_dir")
+	model.status = .Loaded
+	model.port = child.port
+
+	ts := new(Router_Test_Server)
+	defer free(ts)
+	ts.router = &router
+	server_thread := thread.create_and_start_with_poly_data(ts, router_test_server_run)
+	defer {
+		http.server_shutdown(&ts.server)
+		thread.join(server_thread)
+		thread.destroy(server_thread)
+	}
+	sync.sema_wait(&ts.ready)
+	if !testing.expect(t, !ts.failed, "cannot listen router") {
+		return
+	}
+
+	body := `{"model":"lfm","input":"Hello world","voice":"male","response_format":"wav"}`
+	out: Test_Response
+	defer delete(out.body)
+	defer delete(out.content_type)
+	err := test_post(ts.port, "/v1/audio/speech", "application/json", transmute([]u8)body, &out)
+	testing.expect_value(t, err, client.Error.None)
+	testing.expect_value(t, out.status, 200)
+	testing.expect(t, strings.contains(string(out.body[:]), `"forwarded":true`), string(out.body[:]))
+
+	sync.mutex_lock(&child.mutex)
+	defer sync.mutex_unlock(&child.mutex)
+	testing.expect_value(t, child.calls, 1)
+	testing.expect_value(t, child.path, "/v1/audio/speech")
+	testing.expect_value(t, child.body, body)
+	testing.expect_value(t, child.authorization, "Bearer router-child-key")
 }

@@ -671,6 +671,56 @@ render_lfm3_asr :: proc(
 	return Prompt{text = strings.to_string(renderer.builder), data = renderer.data[:], audios = renderer.audios[:]}
 }
 
+// render_lfm3_tts renders the GGUF's `tokenizer.chat_template.tts` prompt for
+// LFM3-Audio: BOS, a system turn naming the language and voice, the user text
+// and the assistant turn ending with `<|audio_start|>`. `voice` is "male" or
+// "female" (anything else speaks as female); `language` is a code such as
+// "en", "en-gb" or "fr". The user text is data so it cannot inject control
+// tokens.
+render_lfm3_tts :: proc(
+	bos, text: string,
+	language := "en",
+	voice := "female",
+	allocator := context.allocator,
+) -> Prompt {
+	context.allocator = allocator
+	renderer := Renderer {
+		builder = strings.builder_make(),
+		data    = make([dynamic]Span),
+	}
+	literal(&renderer, bos)
+	literal(&renderer, "<|im_start|>system\nPerform TTS in ")
+	name := lfm3_tts_language_name(language)
+	if name != "" {
+		literal(&renderer, name)
+	} else if language != "" {
+		data(&renderer, language)
+	} else {
+		literal(&renderer, "American English")
+	}
+	literal(&renderer, " using a ")
+	literal(&renderer, strings.equal_fold(voice, "male") ? "male" : "female")
+	literal(&renderer, " voice.<|im_end|>\n<|im_start|>user\n")
+	data(&renderer, text)
+	literal(&renderer, "<|im_end|>\n<|im_start|>assistant\n<|audio_start|>")
+	return Prompt{text = strings.to_string(renderer.builder), data = renderer.data[:]}
+}
+
+// lfm3_tts_language_name maps a language code to the TTS prompt name, or ""
+// for an unknown code. English splits into its American and British locales.
+@(private)
+lfm3_tts_language_name :: proc(code: string) -> string {
+	lower := strings.to_lower(strings.trim_space(code), context.temp_allocator)
+	switch lower {
+	case "en", "en-us", "en_us":
+		return "American English"
+	case "en-gb", "en_gb":
+		return "British English"
+	case:
+		return lfm3_language_name(lower)
+	}
+}
+
 // lfm3_language_name maps an ISO code to the name the LFM3-Audio prompts use,
 // or "" for an unknown code.
 @(private)

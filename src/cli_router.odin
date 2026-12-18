@@ -982,7 +982,8 @@ router_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: 
 			return
 		}
 		router_forward(router, response, request, name, "GET", nil)
-	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/systemone", "/systemone":
+	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions",
+	     "/v1/audio/speech", "/audio/speech", "/tts", "/v1/systemone", "/systemone":
 		if line.method != .Post {
 			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
 			return
@@ -1257,7 +1258,10 @@ router_proxy_run :: proc(job: ^Router_Proxy_Job) {
 		router_proxy_fail(job, .Service_Unavailable, "the server is shutting down")
 		return
 	}
-	defer router_release(router, job.model)
+	// `job` is freed on the success paths below, so hold the model directly
+	// for the deferred release.
+	model := job.model
+	defer router_release(router, model)
 
 	headers := []client.Header{{"Content-Type", job.request_type}, {"Authorization", strings.concatenate({"Bearer ", router.child_key}, context.temp_allocator)}}
 	handler := client.Handler {

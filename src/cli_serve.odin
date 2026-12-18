@@ -36,6 +36,8 @@ Serve_Kind :: enum u8 {
 	Completion,
 	// Transcription is POST /v1/audio/transcriptions.
 	Transcription,
+	// Speech is POST /v1/audio/speech: LFM3-Audio text-to-speech.
+	Speech,
 	// Decision is POST /v1/systemone: one stateless packed d1 pass.
 	Decision,
 }
@@ -65,6 +67,8 @@ Serve_Job :: struct {
 	audios:      []string,
 	// transcription holds what the transcription response needs.
 	transcription: Serve_Transcription,
+	// speech holds the parsed speech request of a Speech job.
+	speech: chat.Speech_Request,
 	// plan is the packed d1 request of a Decision job.
 	plan:        decision.Plan,
 	// decision_images are the encoded d1 pictures injected at plan.image_spans.
@@ -104,6 +108,9 @@ Serve_Config :: struct {
 	template:   chat.Template,
 	// audio is set for an LFM3 model with an LFM3-Audio projector.
 	audio:      bool,
+	// speech is set for an LFM3 model whose projector carries the speech
+	// generator and codec.
+	speech:     bool,
 	// decision_type is `lfm3.decision.type` of a non-causal d1 model, else "".
 	decision_type: string,
 	bos:        string,
@@ -269,6 +276,7 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 	}
 	state.config.template = template
 	state.config.audio = session_has_audio(session)
+	state.config.speech = session_has_speech(session)
 	if session.arch == .Lfm3 && !session.weights.cfg.causal {
 		state.config.decision_type = session.weights.cfg.decision_type
 	}
@@ -359,7 +367,9 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 	case "/props":
 		serve_respond_json(response, .OK, serve_props_json(state, context.temp_allocator))
 	case "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions",
-	     "/v1/audio/transcriptions", "/audio/transcriptions", "/v1/systemone", "/systemone":
+	     "/v1/audio/transcriptions", "/audio/transcriptions",
+	     "/v1/audio/speech", "/audio/speech", "/tts",
+	     "/v1/systemone", "/systemone":
 		if line.method != .Post {
 			serve_respond_error(response, .Method_Not_Allowed, "use POST", "invalid_request_error")
 			return
@@ -389,6 +399,8 @@ serve_kind_of_path :: proc(path: string) -> Serve_Kind {
 		return .Decision
 	case strings.has_suffix(path, "audio/transcriptions"):
 		return .Transcription
+	case strings.has_suffix(path, "audio/speech"), path == "/tts":
+		return .Speech
 	case strings.has_suffix(path, "chat/completions"):
 		return .Chat
 	}
@@ -460,6 +472,8 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 		}
 	} else if job.kind == .Transcription {
 		failure = serve_prepare_transcription(state, job, string(body), context_data.content_type)
+	} else if job.kind == .Speech {
+		failure = serve_prepare_speech(state, job, string(body))
 	} else {
 		failure = serve_prepare(state, job, string(body))
 	}
@@ -715,6 +729,51 @@ serve_prepare_transcription :: proc(state: ^Serve_State, job: ^Serve_Job, body, 
 	return ""
 }
 
+// serve_prepare_speech turns an OpenAI `/v1/audio/speech` body into a fresh
+// TTS job: the model's TTS prompt tokenized and the requested voice, language
+// and response format.
+@(private)
+serve_prepare_speech :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (failure: string) {
+	context.allocator = job.allocator
+	session := state.session
+	if !state.config.speech {
+		return "speech requires --mmproj with an LFM3-Audio projector that carries the speech generator"
+	}
+	request, parse_failure := chat.speech_request_parse(body, job.allocator)
+	if parse_failure != "" {
+		return parse_failure
+	}
+	prompt := chat.render_lfm3_tts(state.config.bos, request.input, request.language, request.voice, job.allocator)
+	protected := make([][2]int, len(prompt.data), job.allocator)
+	for span, index in prompt.data {
+		protected[index] = {span.start, span.end}
+	}
+	ids, encode_err := tokenizer.encode_protected(&session.tokenizer, prompt.text, protected)
+	if encode_err != .None {
+		return "cannot tokenize the prompt"
+	}
+	if len(ids) == 0 {
+		return "the prompt is empty"
+	}
+	if len(ids) >= session.ctx {
+		return fmt.aprintf("the prompt needs %d tokens but the context holds %d; start the server with a larger --ctx", len(ids), session.ctx)
+	}
+	job.prompt = ids
+	job.speech = request
+	room := session.ctx - len(ids)
+	job.max_tokens = min(room, SPEECH_MAX_FRAMES)
+	job.params = state.config.defaults
+	if seed, has_seed := request.seed.?; has_seed {
+		job.params.seed = seed
+	} else if !state.config.seed_set {
+		job.params.seed = rand.uint64()
+	}
+	job.created = time.to_unix_seconds(time.now())
+	job.model_name = request.model != "" ? request.model : state.config.model_name
+	job.id = fmt.aprintf("speech-%x", rand.uint64())
+	return ""
+}
+
 @(private)
 serve_job_free :: proc(job: ^Serve_Job) {
 	virtual.arena_destroy(&job.arena)
@@ -954,6 +1013,46 @@ serve_decision_forward :: proc(
 	return nil, false
 }
 
+// serve_run_speech answers a `/v1/audio/speech` job: the TTS prompt runs the
+// generation state machine and the codec sink produces 24 kHz PCM, returned as
+// a WAV or raw PCM16.
+@(private)
+serve_run_speech :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	session := state.session
+	clear(&state.cached)
+	state.checkpoint.valid = false
+	result, failure := speak_run(
+		session,
+		job.prompt,
+		false,
+		.Auto,
+		u32(job.params.seed),
+		job.max_tokens,
+		job.allocator,
+	)
+	if failure != "" {
+		serve_finish(job, .Internal_Server_Error, failure)
+		return
+	}
+	if job.speech.response_format == "pcm" {
+		pcm, pcm_err := mmproj.encode_pcm16(result.samples, job.allocator)
+		if pcm_err != .None {
+			serve_finish(job, .Internal_Server_Error, "cannot encode the PCM output")
+			return
+		}
+		job.content_type = "audio/pcm"
+		serve_finish(job, .OK, string(pcm))
+		return
+	}
+	wav, wav_err := mmproj.encode_wav_pcm16(result.samples, result.sample_rate, job.allocator)
+	if wav_err != .None {
+		serve_finish(job, .Internal_Server_Error, "cannot encode the WAV output")
+		return
+	}
+	job.content_type = "audio/wav"
+	serve_finish(job, .OK, string(wav))
+}
+
 // serve_run generates one job's answer.
 @(private)
 serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
@@ -966,6 +1065,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 
 	if job.kind == .Decision {
 		serve_run_decision(state, job)
+		return
+	}
+	if job.kind == .Speech {
+		serve_run_speech(state, job)
 		return
 	}
 
@@ -1108,6 +1211,8 @@ serve_kind_name :: proc(kind: Serve_Kind) -> string {
 		return "completion"
 	case .Transcription:
 		return "transcription"
+	case .Speech:
+		return "speech"
 	case .Decision:
 		return "decision"
 	}

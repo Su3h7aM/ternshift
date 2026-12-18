@@ -19,6 +19,8 @@
 //   - `lfm3_weights.odin`: `LFM3_Config` parsed from GGUF metadata,
 //     `LFM3_Layer_Kind`, zero-copy `Tensor_View`, and `LFM3_Weights`, which
 //     validates every one of the 287 LFM3 tensors before returning.
+//   - `lfm3a_gen.odin`: LFM3-Audio text/audio generation state machine, the CPU
+//     driver, and the codec sink that feeds codes to the LiquidCodec decoder.
 //   - `lfm3_decision.odin` runs a stateless set and returns caller-owned
 //     logits in readout order, with one vocabulary row per position.
 //   - `lfm3_state.odin`: `LFM3_State`, the KV caches, ShortConv histories and

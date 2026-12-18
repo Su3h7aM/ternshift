@@ -11,7 +11,8 @@
 // there. Qwen4 image markers are trusted template literals. Prompt.images
 // borrows the request's inline image URIs in marker order.
 // multipart.odin splits a multipart/form-data body for the transcription
-// endpoint. output.odin parses the output as it streams. inkling2.odin holds the
+// endpoint. speech.odin validates `/v1/audio/speech` bodies and template.odin's
+// render_lfm3_tts renders the TTS prompt. output.odin parses the output as it streams. inkling2.odin holds the
 // Inkling-2 template, whose syntax is a set of control tokens, and its parser.
 //
 // Every procedure allocates with the allocator it is given, or the context

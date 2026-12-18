@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/base64"
 import "core:fmt"
+import "core:math"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -11,6 +12,7 @@ import "core:thread"
 import chat "./chat"
 import client "./http/client"
 import http "./http"
+import mmproj "./mmproj"
 import modeldir "./modeldir"
 
 @(private = "file")
@@ -33,6 +35,9 @@ multipart_body :: proc(boundary: string, fields: []chat.Form_Part, allocator := 
 serve_routes_transcriptions :: proc(t: ^testing.T) {
 	testing.expect_value(t, serve_kind_of_path("/v1/audio/transcriptions"), Serve_Kind.Transcription)
 	testing.expect_value(t, serve_kind_of_path("/audio/transcriptions"), Serve_Kind.Transcription)
+	testing.expect_value(t, serve_kind_of_path("/v1/audio/speech"), Serve_Kind.Speech)
+	testing.expect_value(t, serve_kind_of_path("/audio/speech"), Serve_Kind.Speech)
+	testing.expect_value(t, serve_kind_of_path("/tts"), Serve_Kind.Speech)
 	testing.expect_value(t, serve_kind_of_path("/v1/chat/completions"), Serve_Kind.Chat)
 	testing.expect_value(t, serve_kind_of_path("/v1/completions"), Serve_Kind.Completion)
 }
@@ -84,6 +89,11 @@ serve_audio_needs_projector :: proc(t: ^testing.T) {
 	chat_body := `{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}`
 	job.kind = .Chat
 	failure = serve_prepare(&state, &job, chat_body)
+	testing.expect(t, strings.contains(failure, "LFM3-Audio projector"))
+	speech_job: Serve_Job
+	speech_job.kind = .Speech
+	speech_job.allocator = context.temp_allocator
+	failure = serve_prepare_speech(&state, &speech_job, `{"input":"Hello"}`)
 	testing.expect(t, strings.contains(failure, "LFM3-Audio projector"))
 }
 
@@ -276,4 +286,38 @@ serve_transcribes_and_chats_over_http :: proc(t: ^testing.T) {
 		testing.expect_value(t, chat_out.status, 200)
 		testing.expect(t, strings.contains(string(chat_out.body[:]), "Americans"), string(chat_out.body[:]))
 	}
+
+	// POST /v1/audio/speech returns a 24 kHz WAV of generated speech.
+	speech_body := `{"model":"lfm3-audio","input":"Hello, how are you today?","voice":"male","response_format":"wav","seed":42}`
+	speech_out: Test_Response
+	defer delete(speech_out.body)
+	defer delete(speech_out.content_type)
+	err = test_post(ts.port, "/v1/audio/speech", "application/json", transmute([]u8)speech_body, &speech_out)
+	testing.expect_value(t, err, client.Error.None)
+	testing.expect_value(t, speech_out.status, 200)
+	testing.expect_value(t, speech_out.content_type, "audio/wav")
+	decoded, decode_err := mmproj.decode_wav(speech_out.body[:])
+	if !testing.expect_value(t, decode_err, mmproj.Audio_Error.None) {
+		return
+	}
+	defer mmproj.pcm_destroy(&decoded)
+	testing.expect_value(t, decoded.sample_rate, 24000)
+	testing.expect(t, len(decoded.samples) > 0)
+	sum2: f64
+	for sample in decoded.samples {
+		sum2 += f64(sample)*f64(sample)
+	}
+	rms := math.sqrt(sum2 / f64(max(len(decoded.samples), 1)))
+	testing.expectf(t, rms > 0.005 && rms < 1.0, "speech WAV RMS %v is not sane", rms)
+
+	// response_format pcm returns raw little-endian PCM16 bytes.
+	pcm_body := `{"model":"lfm3-audio","input":"Hi","voice":"female","response_format":"pcm","seed":42}`
+	pcm_out: Test_Response
+	defer delete(pcm_out.body)
+	defer delete(pcm_out.content_type)
+	err = test_post(ts.port, "/v1/audio/speech", "application/json", transmute([]u8)pcm_body, &pcm_out)
+	testing.expect_value(t, err, client.Error.None)
+	testing.expect_value(t, pcm_out.status, 200)
+	testing.expect_value(t, pcm_out.content_type, "audio/pcm")
+	testing.expect(t, len(pcm_out.body) > 0 && len(pcm_out.body)%2 == 0)
 }

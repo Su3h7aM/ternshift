@@ -1,5 +1,9 @@
 package main
 
+import "core:fmt"
+import "core:math"
+import "core:slice"
+import "core:strings"
 import "core:testing"
 import mmproj "./mmproj"
 import model "./model"
@@ -100,4 +104,134 @@ lfm3_audio_tts_greedy_codes_match_llama_cpp :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, same*2 >= len(golden), "only %d of %d codes match llama.cpp", same, len(golden))
+}
+
+@(private = "file")
+roundtrip_rms :: proc(samples: []f32) -> f64 {
+	sum2: f64
+	for sample in samples {
+		v := f64(sample)
+		sum2 += v*v
+	}
+	return math.sqrt(sum2 / f64(max(len(samples), 1)))
+}
+
+@(private = "file")
+word_in :: proc(words: []string, want: string) -> bool {
+	for word in words {
+		if word == want {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+roundtrip_words :: proc(text: string) -> []string {
+	lower := strings.to_lower(text, context.temp_allocator)
+	cleaned := make([dynamic]u8, context.temp_allocator)
+	for i in 0..<len(lower) {
+		c := lower[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			append(&cleaned, c)
+		} else {
+			append(&cleaned, ' ')
+		}
+	}
+	fields := strings.fields(string(cleaned[:]), context.temp_allocator)
+	return fields
+}
+
+// TTS short text produces a non-empty 24 kHz WAV with sane RMS, and our own
+// ASR transcribes the synthesized speech back to the expected words.
+@(test)
+lfm3_audio_tts_wav_and_asr_roundtrip :: proc(t: ^testing.T) {
+	path := modeldir.lfm3_audio_path()
+	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	if path == "" || mmproj_path == "" {
+		return
+	}
+	session, opened := open_session(path, 512, 8, .Cpu, .Performance, false, options = {mmproj_path = mmproj_path})
+	if !testing.expect(t, opened) {
+		return
+	}
+	defer destroy_session(session)
+	testing.expect(t, session_has_speech(session))
+
+	ids, encode_err := tokenizer.encode(&session.tokenizer, LFM3_AUDIO_TTS_PROMPT, true)
+	if !testing.expect_value(t, encode_err, .None) {
+		return
+	}
+	defer delete(ids)
+	result, failure := speak_run(session, ids, false, .Auto, 42, 128)
+	if !testing.expect_value(t, failure, "") {
+		return
+	}
+	defer speak_result_destroy(&result)
+	testing.expect(t, result.frames > 0)
+	testing.expect_value(t, result.sample_rate, 24000)
+	testing.expect(t, result.stopped)
+	testing.expect_value(t, len(result.samples), result.frames*1920)
+	rms := roundtrip_rms(result.samples)
+	testing.expectf(t, rms > 0.005 && rms < 1.0, "speech RMS %v is not sane", rms)
+
+	wav, wav_err := mmproj.encode_wav_pcm16(result.samples, result.sample_rate)
+	if !testing.expect_value(t, wav_err, mmproj.Audio_Error.None) {
+		return
+	}
+	defer delete(wav)
+	decoded, decode_err := mmproj.decode_wav(wav)
+	if !testing.expect_value(t, decode_err, mmproj.Audio_Error.None) {
+		return
+	}
+	defer mmproj.pcm_destroy(&decoded)
+	testing.expect_value(t, decoded.sample_rate, 24000)
+	testing.expect_value(t, len(decoded.samples), len(result.samples))
+
+	// ASR roundtrip: our synthesized WAV through the LFM3-Audio encoder and
+	// greedy decode.
+	asr_text := "<|startoftext|><|im_start|>system\nPerform ASR.<|im_end|>\n<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n"
+	asr_ids, asr_err := tokenizer.encode(&session.tokenizer, asr_text, true)
+	if !testing.expect_value(t, asr_err, .None) {
+		return
+	}
+	defer delete(asr_ids)
+	prompt: Image_Prompt
+	defer image_prompt_destroy(&prompt)
+	paths := []string{string(wav)}
+	if msg := prepare_audio_prompt(&prompt, session, asr_ids, paths, .Raw); !testing.expect_value(t, msg, "") {
+		return
+	}
+	session_reset(session)
+	logits, forward_ok := session_forward_multimodal(session, prompt.input)
+	if !testing.expect(t, forward_ok) {
+		return
+	}
+	im_end := session.tokenizer.special_ids["<|im_end|>"]
+	out: [dynamic]i32
+	defer delete(out)
+	position := len(prompt.input.tokens)
+	for _ in 0..<48 {
+		next := i32(slice.max_index(logits))
+		if next == im_end || next == session.tokenizer.config.eos_id {
+			break
+		}
+		append(&out, next)
+		logits = session_forward_token(session, next, position)
+		position += 1
+	}
+	transcript, text_err := tokenizer.decode(&session.tokenizer, out[:])
+	if !testing.expect_value(t, text_err, tokenizer.Tokenize_Error.None) {
+		return
+	}
+	defer delete(transcript)
+	fmt.printfln("TTS->ASR transcript: %s (rms %.4f, %d frames)", strings.trim_space(transcript), rms, result.frames)
+	words := roundtrip_words(transcript)
+	matched := 0
+	for want in ([]string{"hello", "how", "are", "you", "today"}) {
+		if word_in(words, want) {
+			matched += 1
+		}
+	}
+	testing.expectf(t, matched >= 4, "ASR roundtrip matched %d of 5 expected words in %q", matched, transcript)
 }

@@ -1,6 +1,7 @@
 package model
 
 import "core:testing"
+import mmproj "../mmproj"
 
 @(private = "file")
 TOKS :: LFM3A_Gen_Tokens{audio_start = 10, mixed_start = 11, text_end = 12, im_end = 13}
@@ -147,4 +148,26 @@ lfm3a_gen_text_mode_switches_and_bans :: proc(t: ^testing.T) {
 	testing.expect(t, lfm3a_generate(&m2, stub_io(&s2), hidden[:], s2.logits[:], 12, 5, &r2))
 	// audio_start fed as text, 2 frames, EOS row fed after the flush, then text.
 	testing.expect_value(t, string(s2.trace[:]), "taafat")
+}
+
+// The codec sink buffers one segment's frames and decodes them on finish or
+// flush. With no projector the decode reports the codec error instead of
+// silently dropping audio.
+@(test)
+lfm3a_gen_codec_sink_buffers_and_decodes :: proc(t: ^testing.T) {
+	s: LFM3A_Codec_Sink
+	lfm3a_codec_sink_init(&s, nil, context.temp_allocator)
+	defer lfm3a_codec_sink_destroy(&s)
+	frame: [12]i32
+	for &code, i in frame {
+		code = i32(i + 1)
+	}
+	testing.expect(t, lfm3a_codec_sink_handle(&s, frame[:], false))
+	testing.expect_value(t, len(s.codes), 12)
+	testing.expect(t, lfm3a_codec_sink_handle(&s, frame[:], false))
+	testing.expect_value(t, len(s.codes), 24)
+	testing.expect(t, !lfm3a_codec_sink_finish(&s))
+	testing.expect(t, s.failed)
+	testing.expect_value(t, s.err, mmproj.Error.Unsupported_Encoder)
+	testing.expect(t, !lfm3a_codec_sink_handle(&s, nil, true))
 }
