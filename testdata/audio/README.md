@@ -6,3 +6,10 @@ do for you, ask what you can do for your country."). A work of the U.S.
 federal government, in the public domain. The file is the `samples/jfk.wav`
 clip from https://github.com/ggml-org/whisper.cpp (SHA-256
 `59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`).
+
+`lfm3a_tts_hidden0.f32`: 2048 little-endian f32, the post-norm hidden state
+llama.cpp 2d69dd657e5e (`llama-tts --temp 0 --seed 42`, CPU, default settings)
+hands the LFM3-Audio depthformer for its first frame. The input is the "tts"
+template prompt for "Hello, how are you today?" (American English, female),
+with LFM3-Audio-2B-Q4_K_S and mmproj-LFM3-Audio-2B-Q8_0. Used by
+`src/mmproj/lfm3a_depth_test.odin`.

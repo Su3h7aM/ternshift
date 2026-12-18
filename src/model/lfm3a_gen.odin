@@ -1,0 +1,331 @@
+package model
+
+import cpu "../cpu"
+import mmproj "../mmproj"
+import tensor "../tensor"
+
+// LFM3-Audio speech generation: the text/audio slot state machine of llama.cpp
+// `lfm3a_gen_audio_pipeline` (`tools/mtmd/mtmd-helper-gen.cpp`, commit
+// 2d69dd657e5e). Every LLM position after the prompt is one slot: a sampled
+// text token, embedded normally, or one audio frame of 12 codes sampled by the
+// depthformer from the LLM hidden state and fed back as the sum of its
+// `out_embd` rows.
+//
+// Modes come from the last prompt token: `<|audio_start|>` speaks until the
+// end-of-audio frame (TTS), `<|mixed_start|>` alternates 6 text slots with 12
+// audio slots until `<|text_end|>`, then speaks to the end-of-audio frame;
+// anything else is text, which may switch with a sampled switching token.
+// Only a continued conversation may start outside the audio mode.
+
+LFM3A_GEN_TEXT_BLOCK :: 6
+LFM3A_GEN_AUDIO_BLOCK :: 12
+
+LFM3A_Gen_Mode :: enum {
+	Text,
+	Audio,
+	Mixed,
+}
+
+// LFM3A_Gen_Out_Mode is what a continued response may produce; it picks the
+// token appended to the prompt (see `lfm3a_gen_mode_token`).
+LFM3A_Gen_Out_Mode :: enum {
+	Auto,
+	Text,
+	Audio,
+	Mixed,
+}
+
+// LFM3A_Gen_Tokens are the control token ids of the vocabulary.
+LFM3A_Gen_Tokens :: struct {
+	audio_start, mixed_start, text_end, im_end: i32,
+}
+
+// LFM3A_Gen_Machine is the slot state. Build it with `lfm3a_gen_machine_init`.
+LFM3A_Gen_Machine :: struct {
+	tokens:      LFM3A_Gen_Tokens,
+	mode:        LFM3A_Gen_Mode,
+	// The prompt continues a conversation; an end-of-audio frame then returns
+	// to text instead of ending the response.
+	continuing:  bool,
+	slots_left:  int,
+	// Interleaving: the current block is audio.
+	speaking:    bool,
+	// Interleaving: `<|text_end|>` was emitted; audio runs to the end frame.
+	text_done:   bool,
+	// A text-only continued response: the switching tokens are banned.
+	ban_switch:  bool,
+}
+
+// lfm3a_gen_mode_token is the token a continued response appends to its
+// prompt for `out`, or false when none is appended.
+lfm3a_gen_mode_token :: proc(tokens: LFM3A_Gen_Tokens, out: LFM3A_Gen_Out_Mode) -> (i32, bool) {
+	#partial switch out {
+	case .Audio:
+		return tokens.audio_start, true
+	case .Mixed:
+		return tokens.mixed_start, true
+	}
+	return 0, false
+}
+
+// lfm3a_gen_machine_init picks the mode from the last prompt token. A fresh
+// (non-continued) prompt must end with `<|audio_start|>`, as rendered by the
+// model's "tts" chat template; otherwise it returns false.
+lfm3a_gen_machine_init :: proc(
+	tokens: LFM3A_Gen_Tokens,
+	last_prompt_token: i32,
+	continuing: bool,
+	out: LFM3A_Gen_Out_Mode = .Auto,
+) -> (m: LFM3A_Gen_Machine, ok: bool) {
+	m.tokens = tokens
+	m.continuing = continuing
+	m.ban_switch = continuing && out == .Text
+	switch last_prompt_token {
+	case tokens.audio_start:
+		m.mode = .Audio
+	case tokens.mixed_start:
+		m.mode = .Mixed
+	case:
+		m.mode = .Text
+	}
+	m.slots_left = LFM3A_GEN_TEXT_BLOCK
+	return m, continuing || m.mode == .Audio
+}
+
+// lfm3a_gen_next_is_text reports whether the next slot is a text token.
+lfm3a_gen_next_is_text :: proc(m: ^LFM3A_Gen_Machine) -> bool {
+	return m.mode == .Text || (m.mode == .Mixed && !m.speaking)
+}
+
+// lfm3a_gen_on_text takes the sampled token of a text slot. It returns true
+// when the token ends the response (it is then not fed); otherwise the token
+// is fed to the LLM and `lfm3a_gen_end_slot` follows.
+lfm3a_gen_on_text :: proc(m: ^LFM3A_Gen_Machine, token: i32) -> (stop: bool) {
+	interleaving := m.mode == .Mixed
+	if token == m.tokens.im_end || (!interleaving && token == m.tokens.text_end) {
+		return true
+	}
+	if !interleaving {
+		if token == m.tokens.audio_start {
+			m.mode = .Audio
+		} else if token == m.tokens.mixed_start {
+			m.mode = .Mixed
+			m.slots_left = LFM3A_GEN_TEXT_BLOCK
+			m.speaking = false
+			m.text_done = false
+		}
+	} else if token == m.tokens.text_end {
+		m.text_done = true
+		m.speaking = true
+	}
+	return false
+}
+
+// lfm3a_gen_on_frame takes the outcome of an audio slot. On an end-of-audio
+// frame a fresh TTS response stops (`stop`); a continued one flushes the codec
+// tail (`flush`) and returns to text, feeding the end frame's embedding.
+lfm3a_gen_on_frame :: proc(m: ^LFM3A_Gen_Machine, is_eos: bool) -> (stop, flush: bool) {
+	if !is_eos {
+		return false, false
+	}
+	if !m.continuing {
+		return true, false
+	}
+	m.mode = .Text
+	return false, true
+}
+
+// lfm3a_gen_end_slot counts a fed slot down. `interleaving` is whether the
+// slot started in mixed mode; the switching token itself does not count.
+lfm3a_gen_end_slot :: proc(m: ^LFM3A_Gen_Machine, interleaving: bool) {
+	if !interleaving || m.text_done {
+		return
+	}
+	m.slots_left -= 1
+	if m.slots_left == 0 {
+		m.speaking = !m.speaking
+		m.slots_left = m.speaking ? LFM3A_GEN_AUDIO_BLOCK : LFM3A_GEN_TEXT_BLOCK
+	}
+}
+
+// LFM3A_Gen_IO connects the machine to an LLM and a depthformer. `user` is
+// passed back to every proc.
+LFM3A_Gen_IO :: struct {
+	user:        rawptr,
+	// forward runs one LLM position: the token `token` when `row` is nil,
+	// else the embedding row `row`. It writes the post-norm hidden state into
+	// `hidden` and returns the logits of the position.
+	forward:     proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> (logits: []f32, ok: bool),
+	// frame samples one audio frame from `hidden`; see
+	// `mmproj.lfm3a_depth_sample_frame` (`feedback` only when it returns
+	// non-EOS or `continuing`).
+	frame:       proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (is_eos, ok: bool),
+	// sample_text picks a text token from `logits` (which it may modify).
+	sample_text: proc(user: rawptr, logits: []f32) -> i32,
+	// codes is the codec seam: it receives each non-EOS frame (`flush` false)
+	// and the flush of a finished segment (`flush` true, `codes` nil). May be
+	// nil when only the codes are wanted.
+	codes:       proc(user: rawptr, codes: []i32, flush: bool) -> bool,
+}
+
+// LFM3A_Gen_Result is what a generation produced. `codes` holds the non-EOS
+// frames, `n_cb` per frame, frame-major; `text` the fed text tokens.
+LFM3A_Gen_Result :: struct {
+	codes:  [dynamic]i32,
+	text:   [dynamic]i32,
+	frames: int,
+	// The response ended on its own (EOS frame or end token), not on the limit.
+	stopped: bool,
+}
+
+lfm3a_gen_result_destroy :: proc(r: ^LFM3A_Gen_Result) {
+	delete(r.codes)
+	delete(r.text)
+	r^ = {}
+}
+
+// lfm3a_generate runs slots from the prompt's last hidden state and logits
+// until the response stops or `max_slots` slots were fed. `hidden` (the LLM
+// width) is updated in place.
+lfm3a_generate :: proc(
+	m: ^LFM3A_Gen_Machine,
+	io: LFM3A_Gen_IO,
+	hidden: []f32,
+	logits: []f32,
+	n_cb: int,
+	max_slots: int,
+	result: ^LFM3A_Gen_Result,
+	allocator := context.allocator,
+) -> (ok: bool) {
+	frame := make([]i32, n_cb, context.temp_allocator)
+	defer delete(frame, context.temp_allocator)
+	feedback := make([]f32, len(hidden), context.temp_allocator)
+	defer delete(feedback, context.temp_allocator)
+	if result.codes == nil {
+		result.codes = make([dynamic]i32, allocator)
+		result.text = make([dynamic]i32, allocator)
+	}
+	logits := logits
+	for _ in 0..<max_slots {
+		interleaving := m.mode == .Mixed
+		if lfm3a_gen_next_is_text(m) {
+			if m.ban_switch {
+				logits[m.tokens.audio_start] = -max(f32)
+				logits[m.tokens.mixed_start] = -max(f32)
+			}
+			token := io.sample_text(io.user, logits)
+			if lfm3a_gen_on_text(m, token) {
+				result.stopped = true
+				return true
+			}
+			append(&result.text, token)
+			logits = io.forward(io.user, token, nil, hidden) or_return
+		} else {
+			is_eos := io.frame(io.user, hidden, result.codes[:], frame, feedback, m.continuing) or_return
+			stop, flush := lfm3a_gen_on_frame(m, is_eos)
+			if stop {
+				result.stopped = true
+				return true
+			}
+			if flush {
+				if io.codes != nil {
+					io.codes(io.user, nil, true) or_return
+				}
+			} else {
+				append(&result.codes, ..frame)
+				result.frames += 1
+				if io.codes != nil {
+					io.codes(io.user, frame, false) or_return
+				}
+			}
+			logits = io.forward(io.user, 0, feedback, hidden) or_return
+		}
+		lfm3a_gen_end_slot(m, interleaving)
+	}
+	return true
+}
+
+// LFM3A_Cpu_Gen runs `lfm3a_generate` on the CPU LFM3 forward and the CPU
+// depthformer. Text slots use `text_sampler` (greedy when nil).
+LFM3A_Cpu_Gen :: struct {
+	w:            ^LFM3_Weights,
+	state:        ^LFM3_State,
+	scratch:      ^cpu.Scratch,
+	pool:         ^tensor.Thread_Pool,
+	depth:        ^mmproj.LFM3A_Depth,
+	rng:          mmproj.MT19937,
+	sampling:     mmproj.LFM3A_Depth_Sampling,
+	text_sampler: ^Sampler,
+	text_recent:  [dynamic]i32,
+	// sink is the codec seam (codes -> PCM); nil collects codes only.
+	sink:         proc(user: rawptr, codes: []i32, flush: bool) -> bool,
+	sink_user:    rawptr,
+}
+
+// lfm3a_cpu_gen_io binds `g` to the machine's IO.
+lfm3a_cpu_gen_io :: proc(g: ^LFM3A_Cpu_Gen) -> LFM3A_Gen_IO {
+	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
+		g := (^LFM3A_Cpu_Gen)(user)
+		if g.state.pos >= g.state.max_seq {
+			return nil, false
+		}
+		spans: [1]Embedding_Span
+		embed: []Embedding_Span
+		if row != nil {
+			spans[0] = {start = 0, count = 1, rows = row}
+			embed = spans[:]
+		}
+		return lfm3_forward_token(g.w, g.state, g.scratch, g.pool, token, g.state.pos, true, embed, hidden), true
+	}
+	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
+		g := (^LFM3A_Cpu_Gen)(user)
+		is_eos, err := mmproj.lfm3a_depth_sample_frame(g.depth, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing)
+		return is_eos, err == .None
+	}
+	sample_text :: proc(user: rawptr, logits: []f32) -> i32 {
+		g := (^LFM3A_Cpu_Gen)(user)
+		token: i32
+		if g.text_sampler == nil {
+			token = argmax(logits)
+		} else {
+			token = sample(g.text_sampler, logits, g.text_recent[:])
+		}
+		append(&g.text_recent, token)
+		return token
+	}
+	codes :: proc(user: rawptr, codes: []i32, flush: bool) -> bool {
+		g := (^LFM3A_Cpu_Gen)(user)
+		return g.sink == nil || g.sink(g.sink_user, codes, flush)
+	}
+	return {user = g, forward = forward, frame = frame_impl, sample_text = sample_text, codes = codes}
+}
+
+// lfm3a_cpu_speak prefills `prompt` from position 0 and generates. `seed`
+// seeds the depthformer stream as llama.cpp's `std::mt19937`. The result's
+// buffers use `allocator`.
+lfm3a_cpu_speak :: proc(
+	g: ^LFM3A_Cpu_Gen,
+	tokens: LFM3A_Gen_Tokens,
+	prompt: []i32,
+	seed: u32,
+	max_slots: int,
+	allocator := context.allocator,
+) -> (result: LFM3A_Gen_Result, ok: bool) {
+	if g == nil || g.depth == nil || len(prompt) == 0 || len(prompt) > g.state.max_seq {
+		return {}, false
+	}
+	m := lfm3a_gen_machine_init(tokens, prompt[len(prompt) - 1], false) or_return
+	mmproj.mt19937_seed(&g.rng, seed)
+	hidden := make([]f32, g.w.cfg.embedding_length, allocator)
+	defer delete(hidden, allocator)
+	logits := lfm3_forward_batch(g.w, g.state, g.scratch, g.pool, prompt, 0, true, nil, hidden)
+	g.text_recent = make([dynamic]i32, context.temp_allocator)
+	defer delete(g.text_recent)
+	result.codes = make([dynamic]i32, allocator)
+	result.text = make([dynamic]i32, allocator)
+	if !lfm3a_generate(&m, lfm3a_cpu_gen_io(g), hidden, logits, g.depth.n_cb, max_slots, &result, allocator) {
+		lfm3a_gen_result_destroy(&result)
+		return {}, false
+	}
+	return result, true
+}
