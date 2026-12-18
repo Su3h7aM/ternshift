@@ -28,6 +28,7 @@ VISION_VK_WEIGHT_TAIL :: 16
 VISION_VK_STAGING_BYTES :: 16 << 20
 VISION_VK_DESCRIPTOR_SETS :: 2048
 VISION_VK_DESCRIPTOR_BUFFERS :: 8192
+VISION_VK_BALANCED_BLOCKS :: 4
 
 Vision_Rope2d_Params :: struct #packed {
 	tokens:    u32,
@@ -51,6 +52,7 @@ Vision_SpatialMerge_Params :: struct #packed {
 
 Vision_Vk_Pipelines :: struct {
 	rms_norm:      vk.Compute_Pipeline,
+	res_norm:      vk.Compute_Pipeline,
 	layernorm:     vk.Compute_Pipeline,
 	rope2d:        vk.Compute_Pipeline,
 	conv2d:        vk.Compute_Pipeline,
@@ -91,6 +93,25 @@ Vision_Vk_Block :: struct {
 	ffn_gate:         Gpu_Tensor,
 	ffn_up:           Gpu_Tensor,
 	ffn_down:         Gpu_Tensor,
+	ds_ln1:           vulkan.DescriptorSet,
+	ds_conv_in:       vulkan.DescriptorSet,
+	ds_mul1:          vulkan.DescriptorSet,
+	ds_conv_spatial:  vulkan.DescriptorSet,
+	ds_mul2:          vulkan.DescriptorSet,
+	ds_conv_out:      vulkan.DescriptorSet,
+	ds_q:             vulkan.DescriptorSet,
+	ds_k:             vulkan.DescriptorSet,
+	ds_v:             vulkan.DescriptorSet,
+	ds_rope_q:        vulkan.DescriptorSet,
+	ds_rope_k:        vulkan.DescriptorSet,
+	ds_attn:          vulkan.DescriptorSet,
+	ds_attn_out:      vulkan.DescriptorSet,
+	ds_res_mid:       vulkan.DescriptorSet,
+	ds_res_tail:      vulkan.DescriptorSet,
+	ds_gate:          vulkan.DescriptorSet,
+	ds_up:            vulkan.DescriptorSet,
+	ds_swiglu:        vulkan.DescriptorSet,
+	ds_down:          vulkan.DescriptorSet,
 }
 
 Vision_Vk_Layout :: struct {
@@ -106,6 +127,14 @@ Vision_Vk_Layout :: struct {
 	ffn:     Gpu_Tensor,
 	merged:  Gpu_Tensor,
 	mid:     Gpu_Tensor,
+}
+
+Vision_Vk_Out_Slot :: struct {
+	buffer:   vk.Buffer,
+	bytes:    u64,
+	in_use:   bool,
+	ds_mm2:   vulkan.DescriptorSet,
+	ds_bias:  vulkan.DescriptorSet,
 }
 
 Vision_Vk :: struct {
@@ -143,9 +172,19 @@ Vision_Vk :: struct {
 	gemm_pipes: [tensor.DType]vk.Compute_Pipeline,
 	descriptors: vk.Descriptor_Arena,
 	cmd:        vk.Command_Resources,
+	ds_patch0:   vulkan.DescriptorSet,
+	ds_patch1:   vulkan.DescriptorSet,
+	ds_patch_add: vulkan.DescriptorSet,
+	ds_embd_norm: vulkan.DescriptorSet,
+	ds_layernorm: vulkan.DescriptorSet,
+	ds_spatial_merge: vulkan.DescriptorSet,
+	ds_mm0: vulkan.DescriptorSet,
+	ds_mm0_bias_gelu: vulkan.DescriptorSet,
+	out_slots: [dynamic]^Vision_Vk_Out_Slot,
 }
 
 Vision_Vk_Output :: struct {
+	slot:     rawptr,
 	buffer:   vk.Buffer,
 	bytes:    u64,
 	n_tokens: int,
@@ -306,6 +345,195 @@ vision_vk_compute_layout :: proc(v: ^Vision_Vk, cap: int) -> Vision_Vk_Layout {
 }
 
 @(private)
+vision_vk_make_set :: proc(
+	v: ^Vision_Vk,
+	pipeline: ^vk.Compute_Pipeline,
+	parts: []vk.Buffer_Range,
+) -> (set: vulkan.DescriptorSet, err: LFM3_Vk_Error) {
+	if pipeline.pipeline == 0 {
+		return {}, .Shader_Missing
+	}
+	vk_err: vk.Vk_Error
+	set, vk_err = vk.descriptor_arena_allocate(v.ctx, &v.descriptors, pipeline)
+	if vk_err != .None {
+		return {}, .Descriptor_Failed
+	}
+	if vk_err = vk.update_descriptor_ranges(v.ctx, set, parts); vk_err != .None {
+		return {}, .Descriptor_Failed
+	}
+	return set, .None
+}
+
+@(private)
+vision_vk_build_out_slot :: proc(v: ^Vision_Vk, slot: ^Vision_Vk_Out_Slot) -> LFM3_Vk_Error {
+	out_range := vk.Buffer_Range{buffer = &slot.buffer, offset = 0, size = slot.bytes}
+	parts := [3]vk.Buffer_Range{
+		vision_vk_range(v, v.weights.mm2), vision_vk_range(v, v.layout.mid), out_range,
+	}
+	slot.ds_mm2 = vision_vk_make_set(v, &v.gemm_pipes[v.weights.mm2.dtype], parts[:]) or_return
+	bias_range := out_range
+	if v.weights.mm2_b.bytes > 0 {
+		bias_range = vision_vk_range(v, v.weights.mm2_b)
+	}
+	bparts := [3]vk.Buffer_Range{out_range, bias_range, out_range}
+	slot.ds_bias = vision_vk_make_set(v, &v.pipes.elementwise, bparts[:]) or_return
+	return .None
+}
+
+@(private)
+vision_vk_build_descriptors :: proc(v: ^Vision_Vk) -> LFM3_Vk_Error {
+	l := &v.layout
+	w := &v.weights
+
+	parts_patch0 := [3]vk.Buffer_Range{
+		vision_vk_range(v, w.patch_w0), vision_vk_range(v, l.patches), vision_vk_range(v, l.x),
+	}
+	v.ds_patch0 = vision_vk_make_set(v, &v.gemm_pipes[w.patch_w0.dtype], parts_patch0[:]) or_return
+	if w.has_w1 {
+		parts_patch1 := [3]vk.Buffer_Range{
+			vision_vk_range(v, w.patch_w1), vision_vk_range(v, l.patches), vision_vk_range(v, l.tmp),
+		}
+		v.ds_patch1 = vision_vk_make_set(v, &v.gemm_pipes[w.patch_w1.dtype], parts_patch1[:]) or_return
+	}
+	parts_patch_add := [3]vk.Buffer_Range{
+		vision_vk_range(v, l.x), vision_vk_range(v, l.tmp), vision_vk_range(v, l.x),
+	}
+	v.ds_patch_add = vision_vk_make_set(v, &v.pipes.elementwise, parts_patch_add[:]) or_return
+	parts_embd := [4]vk.Buffer_Range{
+		vision_vk_range(v, l.x), vision_vk_range(v, l.x),
+		vision_vk_range(v, w.embd_norm), vision_vk_range(v, l.x),
+	}
+	v.ds_embd_norm = vision_vk_make_set(v, &v.pipes.rms_norm, parts_embd[:]) or_return
+
+	parts_ln := [4]vk.Buffer_Range{
+		vision_vk_range(v, l.x), vision_vk_range(v, w.mm_norm_w),
+		vision_vk_range(v, w.mm_norm_b), vision_vk_range(v, l.x),
+	}
+	v.ds_layernorm = vision_vk_make_set(v, &v.pipes.layernorm, parts_ln[:]) or_return
+	parts_merge := [2]vk.Buffer_Range{vision_vk_range(v, l.x), vision_vk_range(v, l.merged)}
+	v.ds_spatial_merge = vision_vk_make_set(v, &v.pipes.spatial_merge, parts_merge[:]) or_return
+	parts_mm0 := [3]vk.Buffer_Range{
+		vision_vk_range(v, w.mm0), vision_vk_range(v, l.merged), vision_vk_range(v, l.mid),
+	}
+	v.ds_mm0 = vision_vk_make_set(v, &v.gemm_pipes[w.mm0.dtype], parts_mm0[:]) or_return
+	mm0_b := l.mid
+	if w.mm0_b.bytes > 0 {
+		mm0_b = w.mm0_b
+	}
+	parts_mm0_bias := [3]vk.Buffer_Range{
+		vision_vk_range(v, l.mid), vision_vk_range(v, mm0_b), vision_vk_range(v, l.mid),
+	}
+	v.ds_mm0_bias_gelu = vision_vk_make_set(v, &v.pipes.elementwise, parts_mm0_bias[:]) or_return
+
+	for &b, index in v.blocks {
+		if index == 0 {
+			ln1_parts := [4]vk.Buffer_Range{
+				vision_vk_range(v, l.x), vision_vk_range(v, l.x),
+				vision_vk_range(v, b.ln1), vision_vk_range(v, l.h),
+			}
+			b.ds_ln1 = vision_vk_make_set(v, &v.pipes.rms_norm, ln1_parts[:]) or_return
+		}
+		if b.is_conv {
+			p := [3]vk.Buffer_Range{
+				vision_vk_range(v, b.conv_in), vision_vk_range(v, l.h), vision_vk_range(v, l.wide),
+			}
+			b.ds_conv_in = vision_vk_make_set(v, &v.gemm_pipes[b.conv_in.dtype], p[:]) or_return
+			mul1 := [3]vk.Buffer_Range{
+				vision_vk_range(v, l.wide), vision_vk_range(v, l.wide), vision_vk_range(v, l.tmp),
+			}
+			b.ds_mul1 = vision_vk_make_set(v, &v.pipes.elementwise, mul1[:]) or_return
+			if b.has_conv_spatial {
+				sp := [5]vk.Buffer_Range{
+					vision_vk_range(v, l.tmp), vision_vk_range(v, b.conv_spatial),
+					vision_vk_range(v, l.tmp), vision_vk_range(v, l.q), vision_vk_range(v, l.tmp),
+				}
+				b.ds_conv_spatial = vision_vk_make_set(v, &v.pipes.conv2d, sp[:]) or_return
+			}
+			conv_src := l.tmp
+			if b.has_conv_spatial {
+				conv_src = l.q
+			}
+			mul2 := [3]vk.Buffer_Range{
+				vision_vk_range(v, l.wide), vision_vk_range(v, conv_src), vision_vk_range(v, l.tmp),
+			}
+			b.ds_mul2 = vision_vk_make_set(v, &v.pipes.elementwise, mul2[:]) or_return
+			outp := [3]vk.Buffer_Range{
+				vision_vk_range(v, b.conv_out), vision_vk_range(v, l.tmp), vision_vk_range(v, l.h),
+			}
+			b.ds_conv_out = vision_vk_make_set(v, &v.gemm_pipes[b.conv_out.dtype], outp[:]) or_return
+		} else {
+			qparts := [3]vk.Buffer_Range{
+				vision_vk_range(v, b.attn_q), vision_vk_range(v, l.h), vision_vk_range(v, l.q),
+			}
+			b.ds_q = vision_vk_make_set(v, &v.gemm_pipes[b.attn_q.dtype], qparts[:]) or_return
+			kparts := [3]vk.Buffer_Range{
+				vision_vk_range(v, b.attn_k), vision_vk_range(v, l.h), vision_vk_range(v, l.k),
+			}
+			b.ds_k = vision_vk_make_set(v, &v.gemm_pipes[b.attn_k.dtype], kparts[:]) or_return
+			vparts := [3]vk.Buffer_Range{
+				vision_vk_range(v, b.attn_v), vision_vk_range(v, l.h), vision_vk_range(v, l.v),
+			}
+			b.ds_v = vision_vk_make_set(v, &v.gemm_pipes[b.attn_v.dtype], vparts[:]) or_return
+			q_norm := l.q
+			if b.has_q_norm {
+				q_norm = b.q_norm
+			}
+			fq := [2]vk.Buffer_Range{vision_vk_range(v, l.q), vision_vk_range(v, q_norm)}
+			b.ds_rope_q = vision_vk_make_set(v, &v.pipes.rope2d, fq[:]) or_return
+			k_norm := l.k
+			if b.has_k_norm {
+				k_norm = b.k_norm
+			}
+			fk := [2]vk.Buffer_Range{vision_vk_range(v, l.k), vision_vk_range(v, k_norm)}
+			b.ds_rope_k = vision_vk_make_set(v, &v.pipes.rope2d, fk[:]) or_return
+			ap := [5]vk.Buffer_Range{
+				vision_vk_range(v, l.q), vision_vk_range(v, l.tmp), vision_vk_range(v, l.k),
+				vision_vk_range(v, l.v), vision_vk_range(v, l.q),
+			}
+			b.ds_attn = vision_vk_make_set(v, &v.pipes.attn, ap[:]) or_return
+			ao := [3]vk.Buffer_Range{
+				vision_vk_range(v, b.attn_out), vision_vk_range(v, l.tmp), vision_vk_range(v, l.h),
+			}
+			b.ds_attn_out = vision_vk_make_set(v, &v.gemm_pipes[b.attn_out.dtype], ao[:]) or_return
+		}
+		res_mid := [6]vk.Buffer_Range{
+			vision_vk_range(v, l.h), vision_vk_range(v, l.x), vision_vk_range(v, l.x),
+			vision_vk_range(v, b.ln2), vision_vk_range(v, l.tmp), vision_vk_range(v, l.h),
+		}
+		b.ds_res_mid = vision_vk_make_set(v, &v.pipes.res_norm, res_mid[:]) or_return
+		next_ln := b.ln1
+		if index + 1 < len(v.blocks) {
+			next_ln = v.blocks[index + 1].ln1
+		}
+		res_tail := [6]vk.Buffer_Range{
+			vision_vk_range(v, l.q), vision_vk_range(v, l.tmp), vision_vk_range(v, l.x),
+			vision_vk_range(v, next_ln), vision_vk_range(v, l.x), vision_vk_range(v, l.h),
+		}
+		b.ds_res_tail = vision_vk_make_set(v, &v.pipes.res_norm, res_tail[:]) or_return
+		gate := [3]vk.Buffer_Range{
+			vision_vk_range(v, b.ffn_gate), vision_vk_range(v, l.h), vision_vk_range(v, l.gate),
+		}
+		b.ds_gate = vision_vk_make_set(v, &v.gemm_pipes[b.ffn_gate.dtype], gate[:]) or_return
+		up := [3]vk.Buffer_Range{
+			vision_vk_range(v, b.ffn_up), vision_vk_range(v, l.h), vision_vk_range(v, l.ffn),
+		}
+		b.ds_up = vision_vk_make_set(v, &v.gemm_pipes[b.ffn_up.dtype], up[:]) or_return
+		sw := [3]vk.Buffer_Range{
+			vision_vk_range(v, l.gate), vision_vk_range(v, l.ffn), vision_vk_range(v, l.ffn),
+		}
+		b.ds_swiglu = vision_vk_make_set(v, &v.pipes.elementwise, sw[:]) or_return
+		down := [3]vk.Buffer_Range{
+			vision_vk_range(v, b.ffn_down), vision_vk_range(v, l.ffn), vision_vk_range(v, l.q),
+		}
+		b.ds_down = vision_vk_make_set(v, &v.gemm_pipes[b.ffn_down.dtype], down[:]) or_return
+	}
+	for slot in v.out_slots {
+		vision_vk_build_out_slot(v, slot) or_return
+	}
+	return .None
+}
+
+@(private)
 vision_vk_ensure_capacity :: proc(v: ^Vision_Vk, needed: int) -> LFM3_Vk_Error {
 	if needed <= v.cap_tokens && v.act_buffer.handle != 0 {
 		return .None
@@ -324,6 +552,11 @@ vision_vk_ensure_capacity :: proc(v: ^Vision_Vk, needed: int) -> LFM3_Vk_Error {
 		vk.destroy_buffer(v.ctx, &act)
 		return .Buffer_Failed
 	}
+	if reset_err := vk.descriptor_arena_reset(v.ctx, &v.descriptors); reset_err != .None {
+		vk.destroy_buffer(v.ctx, &act)
+		vk.destroy_buffer(v.ctx, &patch_staging)
+		return .Descriptor_Failed
+	}
 	vk.destroy_buffer(v.ctx, &v.act_buffer)
 	vk.destroy_buffer(v.ctx, &v.patches_staging)
 	v.act_buffer = act
@@ -331,6 +564,7 @@ vision_vk_ensure_capacity :: proc(v: ^Vision_Vk, needed: int) -> LFM3_Vk_Error {
 	v.layout = layout
 	v.patches_staging = patch_staging
 	v.cap_tokens = new_cap
+	vision_vk_build_descriptors(v) or_return
 	return .None
 }
 
@@ -391,6 +625,7 @@ vision_vk_init :: proc(
 
 	// Pipelines: all shared kernels.
 	vision_vk_load_pipeline(v, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &v.pipes.rms_norm) or_return
+	vision_vk_load_pipeline(v, "norm_residual.spv", 6, size_of(Lfm3_Vk_Res_Params), &v.pipes.res_norm) or_return
 	vision_vk_load_pipeline(v, "layernorm.spv", 4, size_of(Layernorm_Vk_Params), &v.pipes.layernorm) or_return
 	vision_vk_load_pipeline(v, "rope2d.spv", 2, size_of(Vision_Rope2d_Params), &v.pipes.rope2d) or_return
 	vision_vk_load_pipeline(v, "conv2d.spv", 5, size_of(Conv2d_Vk_Params), &v.pipes.conv2d) or_return
@@ -415,6 +650,7 @@ vision_vk_init :: proc(
 	vision_vk_assign_matrix(v, &slots, &cursor, w.mm2, &used, &v.weights.mm2)
 	vision_vk_assign_vector(&slots, &cursor, w.mm2_b, w.mm2.rows, &v.weights.mm2_b)
 
+	v.out_slots = make([dynamic]^Vision_Vk_Out_Slot, 0, 2, allocator)
 	blocks := make([]Vision_Vk_Block, len(w.blocks), allocator)
 	if blocks == nil {
 		vision_vk_destroy(v)
@@ -485,6 +721,7 @@ vision_vk_destroy :: proc(v: ^Vision_Vk) {
 	if v.ctx != nil {
 		ctx := v.ctx
 		vk.destroy_compute_pipeline(ctx, &v.pipes.rms_norm)
+		vk.destroy_compute_pipeline(ctx, &v.pipes.res_norm)
 		vk.destroy_compute_pipeline(ctx, &v.pipes.layernorm)
 		vk.destroy_compute_pipeline(ctx, &v.pipes.rope2d)
 		vk.destroy_compute_pipeline(ctx, &v.pipes.conv2d)
@@ -498,19 +735,26 @@ vision_vk_destroy :: proc(v: ^Vision_Vk) {
 		vk.destroy_buffer(ctx, &v.weight_buffer)
 		vk.destroy_buffer(ctx, &v.act_buffer)
 		vk.destroy_buffer(ctx, &v.patches_staging)
+		for slot in v.out_slots {
+			vk.destroy_buffer(ctx, &slot.buffer)
+			free(slot, v.allocator)
+		}
 		_ = vk.destroy_command_resources(ctx, &v.cmd)
 	}
+	delete(v.out_slots)
 	delete(v.blocks, v.allocator)
 	v^ = {}
 }
 
-// vision_vk_output_destroy releases the projected embedding device buffer.
+// vision_vk_output_destroy returns the projected embedding slot to the
+// encoder's reuse pool.
 vision_vk_output_destroy :: proc(v: ^Vision_Vk, out: ^Vision_Vk_Output) {
 	if out == nil {
 		return
 	}
-	if v != nil && v.ctx != nil && out.buffer.handle != 0 {
-		vk.destroy_buffer(v.ctx, &out.buffer)
+	if out.slot != nil {
+		slot := (^Vision_Vk_Out_Slot)(out.slot)
+		slot.in_use = false
 	}
 	out^ = {}
 }
@@ -539,21 +783,14 @@ vision_vk_range :: proc(v: ^Vision_Vk, t: Gpu_Tensor) -> vk.Buffer_Range {
 }
 
 @(private)
-vision_vk_bind :: proc(
+vision_vk_use :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
 	pipeline: ^vk.Compute_Pipeline,
-	parts: []vk.Buffer_Range,
+	set: vulkan.DescriptorSet,
 ) -> LFM3_Vk_Error {
 	if pipeline.pipeline == 0 {
 		return .Shader_Missing
-	}
-	set, set_err := vk.descriptor_arena_allocate(v.ctx, &v.descriptors, pipeline)
-	if set_err != .None {
-		return .Descriptor_Failed
-	}
-	if update_err := vk.update_descriptor_ranges(v.ctx, set, parts); update_err != .None {
-		return .Descriptor_Failed
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
@@ -561,18 +798,16 @@ vision_vk_bind :: proc(
 }
 
 @(private)
-vision_vk_gemm_ranges :: proc(
+vision_vk_gemm_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
 	weight: Gpu_Tensor,
-	input: vk.Buffer_Range,
-	output: vk.Buffer_Range,
+	set: vulkan.DescriptorSet,
 	tokens: int,
 ) -> LFM3_Vk_Error {
 	pipeline := &v.gemm_pipes[weight.dtype]
-	parts := [3]vk.Buffer_Range{vision_vk_range(v, weight), input, output}
-	vision_vk_bind(v, command, pipeline, parts[:]) or_return
-	params := vk.Gemm_Params {
+	vision_vk_use(v, command, pipeline, set) or_return
+	params := vk.Gemm_Params{
 		rows   = u32(weight.rows),
 		cols   = u32(weight.cols),
 		tokens = u32(tokens),
@@ -585,162 +820,143 @@ vision_vk_gemm_ranges :: proc(
 }
 
 @(private)
-vision_vk_gemm :: proc(
+vision_vk_norm_rms_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	weight: Gpu_Tensor,
-	input: Gpu_Tensor,
-	output: Gpu_Tensor,
-	tokens: int,
-) -> LFM3_Vk_Error {
-	return vision_vk_gemm_ranges(
-		v, command, weight, vision_vk_range(v, input), vision_vk_range(v, output), tokens,
-	)
-}
-
-@(private)
-vision_vk_norm_rms :: proc(
-	v: ^Vision_Vk,
-	command: ^vk.Command,
-	x: Gpu_Tensor,
-	weight: Gpu_Tensor,
-	out: Gpu_Tensor,
+	set: vulkan.DescriptorSet,
 	rows, cols: int,
 ) -> LFM3_Vk_Error {
-	xr := vision_vk_range(v, x)
-	wr := vision_vk_range(v, weight)
-	or := vision_vk_range(v, out)
-	parts := [4]vk.Buffer_Range{xr, xr, wr, or}
-	vision_vk_bind(v, command, &v.pipes.rms_norm, parts[:]) or_return
+	pipeline := &v.pipes.rms_norm
+	vision_vk_use(v, command, pipeline, set) or_return
 	params := Lfm3_Vk_Rms_Params{n = u32(cols), eps = v.eps}
-	vk.cmd_push_constants(command, &v.pipes.rms_norm, &params, size_of(params))
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, u32(rows))
 	return .None
 }
 
 @(private)
-vision_vk_layernorm :: proc(
+vision_vk_res_norm_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	x, weight, bias, out: Gpu_Tensor,
+	set: vulkan.DescriptorSet,
+	rows: int,
+	has_next: bool,
+) -> LFM3_Vk_Error {
+	pipeline := &v.pipes.res_norm
+	vision_vk_use(v, command, pipeline, set) or_return
+	params := Lfm3_Vk_Res_Params{
+		n        = u32(v.n_embd),
+		has_post = 0,
+		has_next = has_next ? 1 : 0,
+		eps      = v.eps,
+	}
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, u32(rows))
+	return .None
+}
+
+@(private)
+vision_vk_layernorm_set :: proc(
+	v: ^Vision_Vk,
+	command: ^vk.Command,
+	set: vulkan.DescriptorSet,
 	rows, cols: int,
 	has_bias: bool,
 	eps: f32,
 ) -> LFM3_Vk_Error {
-	bias_range := vision_vk_range(v, bias)
-	if !has_bias {
-		bias_range = vision_vk_range(v, x)
-	}
-	parts := [4]vk.Buffer_Range{
-		vision_vk_range(v, x), vision_vk_range(v, weight), bias_range, vision_vk_range(v, out),
-	}
-	vision_vk_bind(v, command, &v.pipes.layernorm, parts[:]) or_return
+	pipeline := &v.pipes.layernorm
+	vision_vk_use(v, command, pipeline, set) or_return
 	params := Layernorm_Vk_Params{n = u32(cols), has_bias = has_bias ? 1 : 0, eps = eps}
-	vk.cmd_push_constants(command, &v.pipes.layernorm, &params, size_of(params))
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, u32(rows))
 	return .None
 }
 
 @(private)
-vision_vk_rope2d :: proc(
+vision_vk_rope2d_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	data: Gpu_Tensor,
-	weight: Gpu_Tensor,
+	set: vulkan.DescriptorSet,
 	has_norm: bool,
 	tokens, heads, grid_w: int,
 ) -> LFM3_Vk_Error {
-	wr := vision_vk_range(v, weight)
-	if !has_norm {
-		wr = vision_vk_range(v, data)
-	}
-	parts := [2]vk.Buffer_Range{vision_vk_range(v, data), wr}
-	vision_vk_bind(v, command, &v.pipes.rope2d, parts[:]) or_return
+	pipeline := &v.pipes.rope2d
+	vision_vk_use(v, command, pipeline, set) or_return
 	params := Vision_Rope2d_Params {
-		tokens   = u32(tokens),
-		heads    = u32(heads),
-		head_dim = u32(v.head_dim),
-		grid_w   = u32(grid_w),
-		has_norm = has_norm ? 1 : 0,
-		eps      = v.eps,
+		tokens    = u32(tokens),
+		heads     = u32(heads),
+		head_dim  = u32(v.head_dim),
+		grid_w    = u32(grid_w),
+		has_norm  = has_norm ? 1 : 0,
+		eps       = v.eps,
 		freq_base = v.theta,
 	}
-	vk.cmd_push_constants(command, &v.pipes.rope2d, &params, size_of(params))
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, u32(tokens))
 	return .None
 }
 
 @(private)
-vision_vk_conv2d :: proc(
+vision_vk_conv2d_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	src, dst, kernel: Gpu_Tensor,
+	set: vulkan.DescriptorSet,
 	channels, gh, gw: int,
 ) -> LFM3_Vk_Error {
-	parts := [5]vk.Buffer_Range{
-		vision_vk_range(v, src), vision_vk_range(v, kernel), vision_vk_range(v, src),
-		vision_vk_range(v, dst), vision_vk_range(v, src),
-	}
-	vision_vk_bind(v, command, &v.pipes.conv2d, parts[:]) or_return
+	pipeline := &v.pipes.conv2d
+	vision_vk_use(v, command, pipeline, set) or_return
 	params := Conv2d_Vk_Params {
 		in_h = u32(gh), in_w = u32(gw), cin = u32(channels), cout = u32(channels),
 		groups = u32(channels), kh = 3, kw = 3, stride_h = 1, stride_w = 1,
 		pad_top = 1, pad_left = 1, out_h = u32(gh), out_w = u32(gw),
 		has_prev = 0, has_bias = 0, weight_col_major = 1,
 	}
-	vk.cmd_push_constants(command, &v.pipes.conv2d, &params, size_of(params))
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, u32((gh*gw*channels + 63) / 64))
 	return .None
 }
 
 @(private)
-vision_vk_elementwise :: proc(
+vision_vk_elementwise_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	a, b, out: Gpu_Tensor,
-	count: int,
+	set: vulkan.DescriptorSet,
 	params: Elementwise_Vk_Params,
 ) -> LFM3_Vk_Error {
-	parts := [3]vk.Buffer_Range{
-		vision_vk_range(v, a), vision_vk_range(v, b), vision_vk_range(v, out),
-	}
-	vision_vk_bind(v, command, &v.pipes.elementwise, parts[:]) or_return
+	pipeline := &v.pipes.elementwise
+	vision_vk_use(v, command, pipeline, set) or_return
 	p := params
-	p.count = u32(count)
-	vk.cmd_push_constants(command, &v.pipes.elementwise, &p, size_of(p))
-	vk.cmd_dispatch(command, u32((count + 255) / 256))
+	vk.cmd_push_constants(command, pipeline, &p, size_of(p))
+	vk.cmd_dispatch(command, u32((int(p.count) + 255) / 256))
 	return .None
 }
 
 @(private)
-vision_vk_spatial_merge :: proc(
+vision_vk_spatial_merge_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	src, dst: Gpu_Tensor,
+	set: vulkan.DescriptorSet,
 	gh, gw, n_embd: int,
 ) -> LFM3_Vk_Error {
-	parts := [2]vk.Buffer_Range{vision_vk_range(v, src), vision_vk_range(v, dst)}
-	vision_vk_bind(v, command, &v.pipes.spatial_merge, parts[:]) or_return
+	pipeline := &v.pipes.spatial_merge
+	vision_vk_use(v, command, pipeline, set) or_return
 	params := Vision_SpatialMerge_Params {
 		gh = u32(gh), gw = u32(gw), merge = u32(v.merge), n_embd = u32(n_embd),
 	}
-	vk.cmd_push_constants(command, &v.pipes.spatial_merge, &params, size_of(params))
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, u32((gh/v.merge)*(gw/v.merge)))
 	return .None
 }
 
 @(private)
-vision_vk_attn :: proc(
+vision_vk_attn_set :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	q, k, vv, out: Gpu_Tensor,
+	set: vulkan.DescriptorSet,
 	n_tokens: int,
 ) -> LFM3_Vk_Error {
-	parts := [5]vk.Buffer_Range{
-		vision_vk_range(v, q), vision_vk_range(v, out), vision_vk_range(v, k),
-		vision_vk_range(v, vv), vision_vk_range(v, q),
-	}
-	vision_vk_bind(v, command, &v.pipes.attn, parts[:]) or_return
+	pipeline := &v.pipes.attn
+	vision_vk_use(v, command, pipeline, set) or_return
 	params := Lfm3_Vk_Attn_Params {
 		n_tokens  = u32(n_tokens),
 		n_head    = u32(v.n_head),
@@ -748,7 +964,7 @@ vision_vk_attn :: proc(
 		head_dim  = u32(v.head_dim),
 		scale     = 1.0 / math.sqrt_f32(f32(v.head_dim)),
 	}
-	vk.cmd_push_constants(command, &v.pipes.attn, &params, size_of(params))
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	groups := u32(v.n_head * ((n_tokens + LFM3_VK_ATTN_PREFILL_TILE - 1) / LFM3_VK_ATTN_PREFILL_TILE))
 	vk.cmd_dispatch(command, groups, 1, 1)
 	return .None
@@ -783,125 +999,188 @@ vision_vk_strided :: proc(
 }
 
 @(private)
-vision_vk_record_encoder :: proc(
+vision_vk_record_patch :: proc(
 	v: ^Vision_Vk,
 	command: ^vk.Command,
-	out_range: vk.Buffer_Range,
-	n_tok, gh, gw: int,
+	n_tok: int,
 ) -> LFM3_Vk_Error {
-	l := &v.layout
+	n := v.n_embd
+	vision_vk_gemm_set(v, command, v.weights.patch_w0, v.ds_patch0, n_tok) or_return
+	if v.weights.has_w1 {
+		vision_vk_gemm_set(v, command, v.weights.patch_w1, v.ds_patch1, n_tok) or_return
+		vk.cmd_barrier_compute(command)
+		vision_vk_elementwise_set(
+			v, command, v.ds_patch_add, vision_vk_flat(.Add, n_tok*n),
+		) or_return
+	}
+	vk.cmd_barrier_compute(command)
+	vision_vk_norm_rms_set(v, command, v.ds_embd_norm, n_tok, n) or_return
+	vk.cmd_barrier_compute(command)
+	return .None
+}
+
+@(private)
+vision_vk_record_block :: proc(
+	v: ^Vision_Vk,
+	command: ^vk.Command,
+	block_index, n_tok, gh, gw: int,
+) -> LFM3_Vk_Error {
+	b := &v.blocks[block_index]
 	n := v.n_embd
 	ff := v.n_ff
-	merge := v.merge
-	n_merged := (gh/merge)*(gw/merge)
-	barrier := proc(command: ^vk.Command) {
+
+	if block_index == 0 {
+		vision_vk_norm_rms_set(v, command, b.ds_ln1, n_tok, n) or_return
 		vk.cmd_barrier_compute(command)
 	}
-
-	// Patch embed: both temporal slices when present, then embedding RMSNorm.
-	vision_vk_gemm(v, command, v.weights.patch_w0, l.patches, l.x, n_tok) or_return
-	if v.weights.has_w1 {
-		vision_vk_gemm(v, command, v.weights.patch_w1, l.patches, l.tmp, n_tok) or_return
-		barrier(command)
-		vision_vk_elementwise(v, command, l.x, l.tmp, l.x, n_tok*n, vision_vk_flat(.Add, n_tok*n)) or_return
-	}
-	barrier(command)
-	vision_vk_norm_rms(v, command, l.x, v.weights.embd_norm, l.x, n_tok, n) or_return
-	barrier(command)
-
-	for &b in v.blocks {
-		vision_vk_norm_rms(v, command, l.x, b.ln1, l.h, n_tok, n) or_return
-		barrier(command)
-		if b.is_conv {
-			vision_vk_gemm(v, command, b.conv_in, l.h, l.wide, n_tok) or_return
-			barrier(command)
-			// first * third -> tmp
-			vision_vk_elementwise(
-				v, command, l.wide, l.wide, l.tmp, n_tok*n,
-				vision_vk_strided(.Mul, n_tok*n, n, 3*n, 3*n, n, 0, 2*n, 0),
-			) or_return
-			barrier(command)
-			conv_src := l.tmp
-			if b.has_conv_spatial {
-				vision_vk_conv2d(v, command, l.tmp, l.q, b.conv_spatial, n, gh, gw) or_return
-				barrier(command)
-				conv_src = l.q
-			}
-			// middle * conv -> tmp
-			vision_vk_elementwise(
-				v, command, l.wide, conv_src, l.tmp, n_tok*n,
-				vision_vk_strided(.Mul, n_tok*n, n, 3*n, n, n, n, 0, 0),
-			) or_return
-			barrier(command)
-			vision_vk_gemm(v, command, b.conv_out, l.tmp, l.h, n_tok) or_return
-		} else {
-			vision_vk_gemm(v, command, b.attn_q, l.h, l.q, n_tok) or_return
-			vision_vk_gemm(v, command, b.attn_k, l.h, l.k, n_tok) or_return
-			vision_vk_gemm(v, command, b.attn_v, l.h, l.v, n_tok) or_return
-			barrier(command)
-			vision_vk_rope2d(v, command, l.q, b.q_norm, b.has_q_norm, n_tok, v.n_head, gw) or_return
-			vision_vk_rope2d(v, command, l.k, b.k_norm, b.has_k_norm, n_tok, v.n_head_kv, gw) or_return
-			barrier(command)
-			vision_vk_attn(v, command, l.q, l.k, l.v, l.tmp, n_tok) or_return
-			barrier(command)
-			vision_vk_gemm(v, command, b.attn_out, l.tmp, l.h, n_tok) or_return
-		}
-		barrier(command)
-		// x += mixer
-		vision_vk_elementwise(v, command, l.x, l.h, l.x, n_tok*n, vision_vk_flat(.Add, n_tok*n)) or_return
-		barrier(command)
-
-		vision_vk_norm_rms(v, command, l.x, b.ln2, l.h, n_tok, n) or_return
-		barrier(command)
-		vision_vk_gemm(v, command, b.ffn_gate, l.h, l.gate, n_tok) or_return
-		vision_vk_gemm(v, command, b.ffn_up, l.h, l.ffn, n_tok) or_return
-		barrier(command)
-		vision_vk_elementwise(v, command, l.gate, l.ffn, l.ffn, n_tok*ff, vision_vk_flat(.SwiGLU, n_tok*ff)) or_return
-		barrier(command)
-		vision_vk_gemm(v, command, b.ffn_down, l.ffn, l.h, n_tok) or_return
-		barrier(command)
-		vision_vk_elementwise(v, command, l.x, l.h, l.x, n_tok*n, vision_vk_flat(.Add, n_tok*n)) or_return
-		barrier(command)
-	}
-
-	// Projector: LayerNorm, 2x2 merge, mm.0, GELU, mm.2.
-	vision_vk_layernorm(
-		v, command, l.x, v.weights.mm_norm_w, v.weights.mm_norm_b, l.x,
-		n_tok, n, true, mmproj.LFM3VL_PROJ_NORM_EPS,
-	) or_return
-	barrier(command)
-	vision_vk_spatial_merge(v, command, l.x, l.merged, gh, gw, n) or_return
-	barrier(command)
-	vision_vk_gemm(v, command, v.weights.mm0, l.merged, l.mid, n_merged) or_return
-	barrier(command)
-	if v.weights.mm0_b.bytes > 0 {
-		hidden := v.weights.mm0.rows
-		vision_vk_elementwise(
-			v, command, l.mid, v.weights.mm0_b, l.mid, n_merged*hidden,
-			vision_vk_strided(.Add, n_merged*hidden, hidden, hidden, 0, hidden, 0, 0, 0),
+	if b.is_conv {
+		vision_vk_gemm_set(v, command, b.conv_in, b.ds_conv_in, n_tok) or_return
+		vk.cmd_barrier_compute(command)
+		vision_vk_elementwise_set(
+			v, command, b.ds_mul1,
+			vision_vk_strided(.Mul, n_tok*n, n, 3*n, 3*n, n, 0, 2*n, 0),
 		) or_return
-		barrier(command)
+		vk.cmd_barrier_compute(command)
+		if b.has_conv_spatial {
+			vision_vk_conv2d_set(v, command, b.ds_conv_spatial, n, gh, gw) or_return
+			vk.cmd_barrier_compute(command)
+		}
+		vision_vk_elementwise_set(
+			v, command, b.ds_mul2,
+			vision_vk_strided(.Mul, n_tok*n, n, 3*n, n, n, n, 0, 0),
+		) or_return
+		vk.cmd_barrier_compute(command)
+		vision_vk_gemm_set(v, command, b.conv_out, b.ds_conv_out, n_tok) or_return
+		vk.cmd_barrier_compute(command)
+	} else {
+		vision_vk_gemm_set(v, command, b.attn_q, b.ds_q, n_tok) or_return
+		vision_vk_gemm_set(v, command, b.attn_k, b.ds_k, n_tok) or_return
+		vision_vk_gemm_set(v, command, b.attn_v, b.ds_v, n_tok) or_return
+		vk.cmd_barrier_compute(command)
+		vision_vk_rope2d_set(v, command, b.ds_rope_q, b.has_q_norm, n_tok, v.n_head, gw) or_return
+		vision_vk_rope2d_set(v, command, b.ds_rope_k, b.has_k_norm, n_tok, v.n_head_kv, gw) or_return
+		vk.cmd_barrier_compute(command)
+		vision_vk_attn_set(v, command, b.ds_attn, n_tok) or_return
+		vk.cmd_barrier_compute(command)
+		vision_vk_gemm_set(v, command, b.attn_out, b.ds_attn_out, n_tok) or_return
+		vk.cmd_barrier_compute(command)
 	}
-	vision_vk_elementwise(v, command, l.mid, l.mid, l.mid, n_merged*v.hidden, vision_vk_flat(.GeluErf, n_merged*v.hidden)) or_return
-	barrier(command)
-	vision_vk_gemm_ranges(v, command, v.weights.mm2, vision_vk_range(v, l.mid), out_range, n_merged) or_return
+	vision_vk_res_norm_set(v, command, b.ds_res_mid, n_tok, true) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_gemm_set(v, command, b.ffn_gate, b.ds_gate, n_tok) or_return
+	vision_vk_gemm_set(v, command, b.ffn_up, b.ds_up, n_tok) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_elementwise_set(
+		v, command, b.ds_swiglu, vision_vk_flat(.SwiGLU, n_tok*ff),
+	) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_gemm_set(v, command, b.ffn_down, b.ds_down, n_tok) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_res_norm_set(
+		v, command, b.ds_res_tail, n_tok, block_index + 1 < len(v.blocks),
+	) or_return
+	vk.cmd_barrier_compute(command)
+	return .None
+}
+
+@(private)
+vision_vk_record_projector :: proc(
+	v: ^Vision_Vk,
+	command: ^vk.Command,
+	slot: ^Vision_Vk_Out_Slot,
+	n_tok, gh, gw: int,
+) -> LFM3_Vk_Error {
+	merge := v.merge
+	n_merged := (gh/merge)*(gw/merge)
+	vision_vk_layernorm_set(
+		v, command, v.ds_layernorm, n_tok, v.n_embd, true, mmproj.LFM3VL_PROJ_NORM_EPS,
+	) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_spatial_merge_set(v, command, v.ds_spatial_merge, gh, gw, v.n_embd) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_gemm_set(v, command, v.weights.mm0, v.ds_mm0, n_merged) or_return
+	vk.cmd_barrier_compute(command)
+	hidden := v.weights.mm0.rows
+	gelu := vision_vk_strided(.AddGeluErf, n_merged*hidden, hidden, hidden, 0, hidden, 0, 0, 0)
+	if v.weights.mm0_b.bytes == 0 {
+		gelu.op = u32(Elementwise_Op.GeluErf)
+	}
+	vision_vk_elementwise_set(v, command, v.ds_mm0_bias_gelu, gelu) or_return
+	vk.cmd_barrier_compute(command)
+	vision_vk_gemm_set(v, command, v.weights.mm2, slot.ds_mm2, n_merged) or_return
+	vk.cmd_barrier_compute(command)
 	if v.weights.mm2_b.bytes > 0 {
-		barrier(command)
-		// out buffer bias add
 		proj := v.proj
-		parts := [3]vk.Buffer_Range{out_range, vision_vk_range(v, v.weights.mm2_b), out_range}
-		vision_vk_bind(v, command, &v.pipes.elementwise, parts[:]) or_return
-		p := vision_vk_strided(.Add, n_merged*proj, proj, proj, 0, proj, 0, 0, 0)
-		vk.cmd_push_constants(command, &v.pipes.elementwise, &p, size_of(p))
-		vk.cmd_dispatch(command, u32((n_merged*proj + 255) / 256))
+		vision_vk_elementwise_set(
+			v, command, slot.ds_bias,
+			vision_vk_strided(.Add, n_merged*proj, proj, proj, 0, proj, 0, 0, 0),
+		) or_return
 	}
 	vk.cmd_barrier_compute(command)
 	return .None
 }
 
+@(private)
+vision_vk_acquire_out_slot :: proc(v: ^Vision_Vk, bytes: u64) -> (slot: ^Vision_Vk_Out_Slot, err: LFM3_Vk_Error) {
+	for slot_candidate in v.out_slots {
+		if slot_candidate.in_use {
+			continue
+		}
+		if slot_candidate.bytes >= bytes {
+			slot_candidate.in_use = true
+			return slot_candidate, .None
+		}
+		vk.destroy_buffer(v.ctx, &slot_candidate.buffer)
+		buf, buf_err := vk.create_buffer(v.ctx, bytes, .Device_Local)
+		if buf_err != .None {
+			return nil, .Buffer_Failed
+		}
+		slot_candidate.buffer = buf
+		slot_candidate.bytes = bytes
+		vision_vk_build_out_slot(v, slot_candidate) or_return
+		slot_candidate.in_use = true
+		return slot_candidate, .None
+	}
+	slot = new(Vision_Vk_Out_Slot, v.allocator)
+	if slot == nil {
+		return nil, .Out_Of_Memory
+	}
+	buf, buf_err := vk.create_buffer(v.ctx, bytes, .Device_Local)
+	if buf_err != .None {
+		free(slot, v.allocator)
+		return nil, .Buffer_Failed
+	}
+	slot.buffer = buf
+	slot.bytes = bytes
+	if _, append_err := append(&v.out_slots, slot); append_err != nil {
+		vk.destroy_buffer(v.ctx, &buf)
+		free(slot, v.allocator)
+		return nil, .Out_Of_Memory
+	}
+	if build_err := vision_vk_build_out_slot(v, slot); build_err != .None {
+		pop(&v.out_slots)
+		vk.destroy_buffer(v.ctx, &buf)
+		free(slot, v.allocator)
+		return nil, build_err
+	}
+	slot.in_use = true
+	return slot, .None
+}
+
+@(private)
+vision_vk_submit_wait :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Error {
+	if err := vk.cmd_end_and_submit_reuse(v.ctx, command, &v.cmd); err != .None {
+		return .Submit_Failed
+	}
+	if err := vk.cmd_wait_reuse(v.ctx, &v.cmd); err != .None {
+		return .Submit_Failed
+	}
+	return .None
+}
+
 // vision_vk_encode runs one picture through the Vulkan ViT and returns the
-// projected embeddings in a new device-local buffer. Release the result with
-// `vision_vk_output_destroy`.
+// projected embeddings in a pooled device-local buffer. Release the result with
+// `vision_vk_output_destroy` to return the buffer to the pool.
 vision_vk_encode :: proc(
 	v: ^Vision_Vk,
 	projector: ^mmproj.Projector,
@@ -920,16 +1199,14 @@ vision_vk_encode :: proc(
 	defer delete(patches)
 
 	vision_vk_ensure_capacity(v, n_tok) or_return
-	if arena_err := vk.descriptor_arena_reset(v.ctx, &v.descriptors); arena_err != .None {
-		return {}, .Descriptor_Failed
-	}
 	out_bytes := u64(n_merged) * u64(v.proj) * size_of(f32)
-	out_buffer, buffer_err := vk.create_buffer(v.ctx, out_bytes, .Device_Local)
-	if buffer_err != .None {
-		return {}, .Buffer_Failed
+	slot, slot_err := vision_vk_acquire_out_slot(v, out_bytes)
+	if slot_err != .None {
+		return {}, slot_err
 	}
 	out = Vision_Vk_Output {
-		buffer   = out_buffer,
+		slot     = rawptr(slot),
+		buffer   = slot.buffer,
 		bytes    = out_bytes,
 		n_tokens = n_merged,
 		n_embd   = v.proj,
@@ -970,20 +1247,73 @@ vision_vk_encode :: proc(
 	}
 	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &transfer_to_compute, 0, nil, 0, nil)
 
-	out_range := vk.Buffer_Range{buffer = &out.buffer, offset = 0, size = out_bytes}
-	rec_err := vision_vk_record_encoder(v, &command, out_range, n_tok, gh, gw)
+	if v.ctx.low_priority {
+		rec_err := vision_vk_record_patch(v, &command, n_tok)
+		if rec_err != .None {
+			vk.cmd_abandon_reuse(&command)
+			err = rec_err
+			return
+		}
+		submit_err := vision_vk_submit_wait(v, &command)
+		if submit_err != .None {
+			err = submit_err
+			return
+		}
+		start := 0
+		for start < len(v.blocks) {
+			command, cmd_err = vk.cmd_begin_reuse(v.ctx, &v.cmd)
+			if cmd_err != .None {
+				err = .Submit_Failed
+				return
+			}
+			end := min(start + VISION_VK_BALANCED_BLOCKS, len(v.blocks))
+			for block_index in start ..< end {
+				rec_err = vision_vk_record_block(v, &command, block_index, n_tok, gh, gw)
+				if rec_err != .None {
+					vk.cmd_abandon_reuse(&command)
+					err = rec_err
+					return
+				}
+			}
+			submit_err = vision_vk_submit_wait(v, &command)
+			if submit_err != .None {
+				err = submit_err
+				return
+			}
+			start = end
+		}
+		command, cmd_err = vk.cmd_begin_reuse(v.ctx, &v.cmd)
+		if cmd_err != .None {
+			err = .Submit_Failed
+			return
+		}
+		rec_err = vision_vk_record_projector(v, &command, slot, n_tok, gh, gw)
+		if rec_err != .None {
+			vk.cmd_abandon_reuse(&command)
+			err = rec_err
+			return
+		}
+		err = vision_vk_submit_wait(v, &command)
+		return
+	}
+
+	rec_err := vision_vk_record_patch(v, &command, n_tok)
+	if rec_err == .None {
+		for block_index in 0 ..< len(v.blocks) {
+			rec_err = vision_vk_record_block(v, &command, block_index, n_tok, gh, gw)
+			if rec_err != .None {
+				break
+			}
+		}
+	}
+	if rec_err == .None {
+		rec_err = vision_vk_record_projector(v, &command, slot, n_tok, gh, gw)
+	}
 	if rec_err != .None {
 		vk.cmd_abandon_reuse(&command)
 		err = rec_err
 		return
 	}
-	if end_err := vk.cmd_end_and_submit_reuse(v.ctx, &command, &v.cmd); end_err != .None {
-		err = .Submit_Failed
-		return
-	}
-	if wait_err := vk.cmd_wait_reuse(v.ctx, &v.cmd); wait_err != .None {
-		err = .Submit_Failed
-		return
-	}
-	return out, .None
+	err = vision_vk_submit_wait(v, &command)
+	return
 }

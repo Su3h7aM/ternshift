@@ -48,6 +48,36 @@ lfm3a_fsq_dequant_table :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+fft_complex :: proc(input: []complex128, output: []complex128, roots: []complex128, stride: int) {
+	size := len(output)
+	if size == 5 || size == 25 {
+		for &value, bin in output {
+			value = 0
+			for sample in 0 ..< size {
+				value += input[sample * stride] * roots[(sample * bin % size) * stride]
+			}
+		}
+		return
+	}
+	half := size / 2
+	fft_complex(input, output[:half], roots, stride * 2)
+	fft_complex(input[stride:], output[half:], roots, stride * 2)
+	for bin in 0 ..< half {
+		even := output[bin]
+		odd := output[bin + half] * roots[bin * stride]
+		output[bin], output[bin + half] = even + odd, even - odd
+	}
+}
+
+@(private = "file")
+fft_roots :: proc(roots: []complex128) {
+	for &root, index in roots {
+		angle := 2 * math.PI * f64(index) / f64(len(roots))
+		root = complex(math.cos(angle), -math.sin(angle))
+	}
+}
+
+@(private = "file")
 test_fft_roots :: proc() -> [ISTFT_N_FFT]complex128 {
 	roots: [ISTFT_N_FFT]complex128
 	fft_roots(roots[:])

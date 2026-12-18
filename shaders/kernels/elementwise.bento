@@ -15,6 +15,8 @@ enum Op {
 	GeluErf,
 	GeluTanh,
 	Silu,
+	AddSilu,
+	AddGeluErf,
 }
 
 [[layout(.Std430)]]
@@ -49,19 +51,25 @@ fn main(cs: Bindings) with (d: std::Dispatch) {
 	let bi = row * cs.pc.b_stride + col + cs.pc.b_offset;
 	let oi = row * cs.pc.out_stride + col + cs.pc.out_offset;
 	let a = cs.a[ai];
-	let b = cs.b[bi];
 	let op = cs.pc.op;
-	if op == 0 {
-		cs.out[oi] = a + b;
-	} else if op == 1 {
-		cs.out[oi] = a * b;
-	} else if op == 2 {
-		cs.out[oi] = norm_core::silu(a) * b;
-	} else if op == 3 {
+	if op == 3 {
 		cs.out[oi] = norm_core::gelu_erf(a);
 	} else if op == 4 {
 		cs.out[oi] = norm_core::gelu_tanh(a);
-	} else {
+	} else if op == 5 {
 		cs.out[oi] = norm_core::silu(a);
+	} else {
+		let b = cs.b[bi];
+		if op == 0 {
+			cs.out[oi] = a + b;
+		} else if op == 2 {
+			cs.out[oi] = norm_core::silu(a) * b;
+		} else if op == 6 {
+			cs.out[oi] = norm_core::silu(a + b);
+		} else if op == 7 {
+			cs.out[oi] = norm_core::gelu_erf(a + b);
+		} else {
+			cs.out[oi] = a * b;
+		}
 	}
 }

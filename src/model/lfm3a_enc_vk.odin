@@ -144,6 +144,7 @@ LFM3A_Vk_State :: struct {
 
 	// Activation arena views (offsets in act_buffer).
 	s0, d1, s1, d2, s2, flat: A_Tensor,
+	mel_t:                    A_Tensor,
 	x, x_tmp, h, m, h2, m2:  A_Tensor,
 	q, k, v, attn_out:       A_Tensor,
 	bcx, gate, up, buf, mid: A_Tensor,
@@ -151,11 +152,12 @@ LFM3A_Vk_State :: struct {
 	// Host-visible streaming states in conv_buffer.
 	left0, left1, left2: A_Tensor,
 
-	ds_conv0, ds_silu0, ds_conv2, ds_gemm3, ds_bias3, ds_silu2: vulkan.DescriptorSet,
-	ds_conv5, ds_gemm6, ds_bias6, ds_silu3, ds_transpose:        vulkan.DescriptorSet,
-	ds_pre_out, ds_bias_pre:                                     vulkan.DescriptorSet,
-	ds_post_ln, ds_proj_ln, ds_mm1, ds_mm1_bias, ds_mm1_gelu:    vulkan.DescriptorSet,
-	ds_mm3, ds_mm3_bias:                                         vulkan.DescriptorSet,
+	ds_conv0, ds_silu0, ds_conv2, ds_gemm3, ds_bias3: vulkan.DescriptorSet,
+	ds_conv5, ds_gemm6, ds_bias6, ds_transpose:       vulkan.DescriptorSet,
+	ds_transpose_mel:                                 vulkan.DescriptorSet,
+	ds_pre_out, ds_bias_pre:                          vulkan.DescriptorSet,
+	ds_post_ln, ds_proj_ln, ds_mm1, ds_mm1_bias:      vulkan.DescriptorSet,
+	ds_mm3, ds_mm3_bias:                              vulkan.DescriptorSet,
 }
 
 @(private)
@@ -451,12 +453,13 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	emb := a.n_embd
 	rms := &ex.pipes.rms_norm
 	res := &ex.pipes.res_norm
-	swiglu := &ex.pipes.swiglu
 	shortconv := &ex.pipes.shortconv
 
 	// Downsampler descriptors.
+	tparts_mel := [?]vk.Buffer_Range{lfm3a_vk_ms(a), lfm3a_vk_as(a, a.mel_t)}
+	lfm3a_vk_make_set(ex, &a.pipes.transpose, tparts_mel[:], &a.ds_transpose_mel) or_return
 	parts0 := [?]vk.Buffer_Range{
-		lfm3a_vk_ms(a), lfm3a_vk_ws(a, a.conv_w[0]), lfm3a_vk_ws(a, a.conv_b[0]),
+		lfm3a_vk_as(a, a.mel_t), lfm3a_vk_ws(a, a.conv_w[0]), lfm3a_vk_ws(a, a.conv_b[0]),
 		lfm3a_vk_as(a, a.s0), lfm3a_vk_cs(a, a.left0.offset, a.left0.bytes),
 	}
 	lfm3a_vk_make_set(ex, &a.pipes.conv2d, parts0[:], &a.ds_conv0) or_return
@@ -475,7 +478,6 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 
 	bparts3 := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.s1), lfm3a_vk_ws(a, a.conv_b[3]), lfm3a_vk_as(a, a.s1)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, bparts3[:], &a.ds_bias3) or_return
-	lfm3a_vk_make_set(ex, &a.pipes.elementwise, bparts3[:], &a.ds_silu2) or_return
 
 	parts5 := [?]vk.Buffer_Range{
 		lfm3a_vk_as(a, a.s1), lfm3a_vk_ws(a, a.conv_w[5]), lfm3a_vk_ws(a, a.conv_b[5]),
@@ -488,7 +490,6 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 
 	bparts6 := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.s2), lfm3a_vk_ws(a, a.conv_b[6]), lfm3a_vk_as(a, a.s2)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, bparts6[:], &a.ds_bias6) or_return
-	lfm3a_vk_make_set(ex, &a.pipes.elementwise, bparts6[:], &a.ds_silu3) or_return
 
 	tparts := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.s2), lfm3a_vk_as(a, a.flat)}
 	lfm3a_vk_make_set(ex, &a.pipes.transpose, tparts[:], &a.ds_transpose) or_return
@@ -515,7 +516,6 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 
 	mm1b_parts := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.mid), lfm3a_vk_ws(a, a.mm1_b), lfm3a_vk_as(a, a.mid)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, mm1b_parts[:], &a.ds_mm1_bias) or_return
-	lfm3a_vk_make_set(ex, &a.pipes.elementwise, mm1b_parts[:], &a.ds_mm1_gelu) or_return
 
 	mm3_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, a.mm3), lfm3a_vk_as(a, a.mid), lfm3a_vk_es(a)}
 	lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], mm3_parts[:], &a.ds_mm3) or_return
@@ -526,11 +526,13 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	// LFM stack.
 	for layer_index in 0 ..< a.n_layer {
 		b := &a.blocks[layer_index]
-		// h = rms_norm(x, ln1)
-		ln1_parts := [?]vk.Buffer_Range{
-			lfm3a_vk_as(a, a.x), lfm3a_vk_as(a, a.h), lfm3a_vk_ws(a, b.ln1), lfm3a_vk_as(a, a.h),
+		if layer_index == 0 {
+			// h = rms_norm(x, ln1); later layers get h from the previous res_tail.
+			ln1_parts := [?]vk.Buffer_Range{
+				lfm3a_vk_as(a, a.x), lfm3a_vk_as(a, a.h), lfm3a_vk_ws(a, b.ln1), lfm3a_vk_as(a, a.h),
+			}
+			lfm3a_vk_make_set(ex, rms, ln1_parts[:], &b.ds_ln1) or_return
 		}
-		lfm3a_vk_make_set(ex, rms, ln1_parts[:], &b.ds_ln1) or_return
 		// x = m + x; h2 = rms_norm(x, ln2)
 		res_mid := [?]vk.Buffer_Range{
 			lfm3a_vk_as(a, a.m), lfm3a_vk_as(a, a.x), lfm3a_vk_ws(a, b.ln1),
@@ -591,7 +593,7 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 		up_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.ffn_up), lfm3a_vk_as(a, a.h2), lfm3a_vk_as(a, a.up)}
 		lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], up_parts[:], &b.ds_up) or_return
 		sw_parts := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.gate), lfm3a_vk_as(a, a.up), lfm3a_vk_as(a, a.buf)}
-		lfm3a_vk_make_set(ex, swiglu, sw_parts[:], &b.ds_swiglu) or_return
+		lfm3a_vk_make_set(ex, &a.pipes.elementwise, sw_parts[:], &b.ds_swiglu) or_return
 		down_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.ffn_down), lfm3a_vk_as(a, a.buf), lfm3a_vk_as(a, a.m2)}
 		lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], down_parts[:], &b.ds_down) or_return
 	}
@@ -707,12 +709,15 @@ lfm3a_vk_alloc_activations :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	ff := a.n_ff
 	ch := a.ch
 	cursor := u64(0)
+	// Downsampler stages reuse two arenas: A holds s0, then s1, then s2;
+	// B holds the transposed mel, then d1, d2 and the flattened rows.
 	a.s0 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T1 * (mmproj.MEL_BINS/2), ch)
+	a.s1 = A_Tensor{offset = a.s0.offset, bytes = u64(LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4), cols = ch, dtype = .F32}
+	a.s2 = A_Tensor{offset = a.s0.offset, bytes = u64(LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), cols = ch, dtype = .F32}
 	a.d1 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4), ch)
-	a.s1 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4), ch)
-	a.d2 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), ch)
-	a.s2 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), ch)
-	a.flat = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T3, ch * (mmproj.MEL_BINS/8))
+	a.d2 = A_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), cols = ch, dtype = .F32}
+	a.flat = A_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_T3) * u64(ch * (mmproj.MEL_BINS/8)) * 4, rows = LFM3A_VK_MAX_T3, cols = ch * (mmproj.MEL_BINS/8), dtype = .F32}
+	a.mel_t = A_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_FRAMES) * u64(mmproj.MEL_BINS) * 4, rows = LFM3A_VK_MAX_FRAMES, cols = mmproj.MEL_BINS, dtype = .F32}
 	a.x = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_ROWS, em)
 	a.x_tmp = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_ROWS, em)
 	a.h = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_ROWS, em)
@@ -855,13 +860,15 @@ lfm3a_vk_layer_dispatch :: proc(
 ) -> LFM3_Vk_Error {
 	a := &ex.audio
 	b := &a.blocks[layer_index]
-	// h = rms_norm(x, ln1)
-	params_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
-	vk.cmd_bind_pipeline(command, &ex.pipes.rms_norm)
-	lfm3_vk_bind_set(command, b.ds_ln1)
-	vk.cmd_push_constants(command, &ex.pipes.rms_norm, &params_rms, size_of(params_rms))
-	vk.cmd_dispatch(command, u32(n_rows))
-	vk.cmd_barrier_compute(command)
+	if layer_index == 0 {
+		// h = rms_norm(x, ln1); later layers get h from the previous res_tail.
+		params_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
+		vk.cmd_bind_pipeline(command, &ex.pipes.rms_norm)
+		lfm3_vk_bind_set(command, b.ds_ln1)
+		vk.cmd_push_constants(command, &ex.pipes.rms_norm, &params_rms, size_of(params_rms))
+		vk.cmd_dispatch(command, u32(n_rows))
+		vk.cmd_barrier_compute(command)
+	}
 
 	if b.is_conv {
 		lfm3a_vk_matmul(ex, command, b.ds_in_proj, b.conv_pw1, n_rows)
@@ -927,11 +934,11 @@ lfm3a_vk_layer_dispatch :: proc(
 	lfm3a_vk_matmul(ex, command, b.ds_up, b.ffn_up, n_rows)
 	vk.cmd_barrier_compute(command)
 
-	sw_params := Lfm3_Vk_Count_Params{count = u32(n_rows * a.n_ff)}
-	vk.cmd_bind_pipeline(command, &ex.pipes.swiglu)
+	sw_params := Elementwise_Vk_Params{count = u32(n_rows * a.n_ff), op = u32(Elementwise_Op.SwiGLU)}
+	vk.cmd_bind_pipeline(command, &a.pipes.elementwise)
 	lfm3_vk_bind_set(command, b.ds_swiglu)
-	vk.cmd_push_constants(command, &ex.pipes.swiglu, &sw_params, size_of(sw_params))
-	vk.cmd_dispatch(command, (sw_params.count + 63)/64)
+	vk.cmd_push_constants(command, &a.pipes.elementwise, &sw_params, size_of(sw_params))
+	vk.cmd_dispatch(command, (sw_params.count + 255)/256)
 	vk.cmd_barrier_compute(command)
 
 	lfm3a_vk_matmul(ex, command, b.ds_down, b.ffn_down, n_rows)
@@ -969,16 +976,11 @@ lfm3a_vk_encode_mel_device :: proc(
 	if n_rows <= 0 || n_rows > LFM3A_VK_MAX_ROWS {
 		return 0, .Invalid_Argument
 	}
-	// Upload the mel rows transposed to time-major `[frame][band]`.
+	// Upload the band-major mel rows and transpose to time-major on the GPU.
 	if a.mel_buffer.mapped == nil || a.conv_buffer.mapped == nil {
 		return 0, .Transfer_Failed
 	}
-	mel_dev := slice.from_ptr((^f32)(a.mel_buffer.mapped), frames * mmproj.MEL_BINS)
-	for f in 0 ..< mmproj.MEL_BINS {
-		for t in 0 ..< frames {
-			mel_dev[t*mmproj.MEL_BINS + f] = mel[f*frames + t]
-		}
-	}
+	mem.copy(a.mel_buffer.mapped, raw_data(mel), len(mel)*size_of(f32))
 	mem.set(a.conv_buffer.mapped, 0, int(a.conv_bytes))
 
 	t1 := (frames + 1)/2
@@ -997,6 +999,13 @@ lfm3a_vk_encode_mel_device :: proc(
 	}
 	vulkan.CmdPipelineBarrier(command.buffer, {.HOST}, {.COMPUTE_SHADER}, {}, 1, &host_barrier, 0, nil, 0, nil)
 
+	tp_mel := LFM3A_Vk_Transpose_Params{batch = 1, rows = mmproj.MEL_BINS, cols = u32(frames)}
+	vk.cmd_bind_pipeline(&command, &a.pipes.transpose)
+	lfm3_vk_bind_set(&command, a.ds_transpose_mel)
+	vk.cmd_push_constants(&command, &a.pipes.transpose, &tp_mel, size_of(tp_mel))
+	vk.cmd_dispatch(&command, (u32(frames * mmproj.MEL_BINS) + 63)/64)
+	vk.cmd_barrier_compute(&command)
+
 	// Downsampler.
 	lfm3a_vk_dispatch_conv(ex, &command, a.ds_conv0,
 		lfm3a_vk_conv_params(frames, mmproj.MEL_BINS, 1, a.ch, 1, 3, 3, 2, 2, 1, 1, t1, mmproj.MEL_BINS/2))
@@ -1009,9 +1018,10 @@ lfm3a_vk_encode_mel_device :: proc(
 	vk.cmd_barrier_compute(&command)
 	lfm3a_vk_matmul(ex, &command, a.ds_gemm3, a.conv_w[3], t2*(mmproj.MEL_BINS/4))
 	vk.cmd_barrier_compute(&command)
-	lfm3a_vk_dispatch_bias(ex, &command, a.ds_bias3, t2*(mmproj.MEL_BINS/4)*a.ch, a.ch)
-	vk.cmd_barrier_compute(&command)
-	lfm3a_vk_dispatch_unary(ex, &command, a.ds_silu2, .Silu, t2*(mmproj.MEL_BINS/4)*a.ch)
+	lfm3a_vk_dispatch_elem(ex, &command, a.ds_bias3, Elementwise_Vk_Params{
+		count = u32(t2*(mmproj.MEL_BINS/4)*a.ch), width = u32(a.ch),
+		op = u32(Elementwise_Op.AddSilu), a_stride = u32(a.ch), out_stride = u32(a.ch),
+	})
 	vk.cmd_barrier_compute(&command)
 
 	lfm3a_vk_dispatch_conv(ex, &command, a.ds_conv5,
@@ -1019,9 +1029,10 @@ lfm3a_vk_encode_mel_device :: proc(
 	vk.cmd_barrier_compute(&command)
 	lfm3a_vk_matmul(ex, &command, a.ds_gemm6, a.conv_w[6], t3*(mmproj.MEL_BINS/8))
 	vk.cmd_barrier_compute(&command)
-	lfm3a_vk_dispatch_bias(ex, &command, a.ds_bias6, t3*(mmproj.MEL_BINS/8)*a.ch, a.ch)
-	vk.cmd_barrier_compute(&command)
-	lfm3a_vk_dispatch_unary(ex, &command, a.ds_silu3, .Silu, t3*(mmproj.MEL_BINS/8)*a.ch)
+	lfm3a_vk_dispatch_elem(ex, &command, a.ds_bias6, Elementwise_Vk_Params{
+		count = u32(t3*(mmproj.MEL_BINS/8)*a.ch), width = u32(a.ch),
+		op = u32(Elementwise_Op.AddSilu), a_stride = u32(a.ch), out_stride = u32(a.ch),
+	})
 	vk.cmd_barrier_compute(&command)
 
 	// Flatten [t][16][256] -> [t][4096] by transposing each time slice.
@@ -1058,9 +1069,10 @@ lfm3a_vk_encode_mel_device :: proc(
 
 	lfm3a_vk_matmul(ex, &command, a.ds_mm1, a.mm1, n_rows)
 	vk.cmd_barrier_compute(&command)
-	lfm3a_vk_dispatch_bias(ex, &command, a.ds_mm1_bias, n_rows*a.hidden, a.hidden)
-	vk.cmd_barrier_compute(&command)
-	lfm3a_vk_dispatch_unary(ex, &command, a.ds_mm1_gelu, .GeluErf, n_rows*a.hidden)
+	lfm3a_vk_dispatch_elem(ex, &command, a.ds_mm1_bias, Elementwise_Vk_Params{
+		count = u32(n_rows*a.hidden), width = u32(a.hidden),
+		op = u32(Elementwise_Op.AddGeluErf), a_stride = u32(a.hidden), out_stride = u32(a.hidden),
+	})
 	vk.cmd_barrier_compute(&command)
 	lfm3a_vk_matmul(ex, &command, a.ds_mm3, a.mm3, n_rows)
 	vk.cmd_barrier_compute(&command)

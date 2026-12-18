@@ -26,22 +26,6 @@ lfm3vl_sizes :: proc(
 	return
 }
 
-// rms_norm scales `src` by `1/sqrt(mean(src^2) + eps)` and by `weight`.
-// `dst` may alias `src`.
-@(private)
-rms_norm :: proc(dst, src, weight: []f32, eps: f32) {
-	n := len(src)
-	assert(len(dst) >= n && len(weight) >= n)
-	sum := 0.0
-	for v in src {
-		sum += f64(v)*f64(v)
-	}
-	inv := f32(1.0/math.sqrt(sum/f64(n) + f64(eps)))
-	for i in 0..<n {
-		dst[i] = src[i]*inv*weight[i]
-	}
-}
-
 // lfm3vl_rope_angles fills `cos_out`/`sin_out` (`gh*gw * head_dim/2` each)
 // for patches in raster order, as ggml's vision RoPE with sections
 // `[head_dim/4, head_dim/4]`: pair `d < head_dim/4` rotates by
@@ -121,27 +105,11 @@ encode_lfm3vl :: proc(
 	w := &p.lfm3vl
 	work := context.allocator
 	patch, merge, n := cfg.patch_size, cfg.spatial_merge_size, cfg.n_embd
-	if !rgb_buffer_fits(img.width, img.height, img.pixels) {
-		return {}, .Bad_Image
+	patches, gh, gw, prep_err := lfm3vl_prepare_patches(p, img, work)
+	if prep_err != .None {
+		return {}, prep_err
 	}
-
-	cap_w, cap_h, out_w, out_h, capped, size_ok := lfm3vl_sizes(
-		img.width, img.height, patch*merge, cfg.min_pixels, cfg.max_pixels, cfg.input_max_pixels,
-	)
-	if !size_ok {
-		return {}, .Bad_Image
-	}
-	src := img
-	capped_img: Image_RGB
-	defer image_destroy(&capped_img)
-	if capped {
-		capped_img = resize_bicubic_rgb(img, cap_w, cap_h, work) or_return
-		src = capped_img
-	}
-	resized := resize_bicubic_rgb(src, out_w, out_h, work) or_return
-	defer image_destroy(&resized)
-
-	gh, gw := out_h/patch, out_w/patch
+	defer delete(patches, work)
 	n_tok := gh*gw
 	n_head, n_head_kv := cfg.n_head, cfg.n_head_kv
 	group := n_head/n_head_kv
@@ -188,8 +156,6 @@ encode_lfm3vl :: proc(
 	x := take(&buffers, n_tok*n, work) or_return
 	h := take(&buffers, n_tok*n, work) or_return
 	{
-		patches := take(&buffers, n_tok*patch_cols, work) or_return
-		inkling2v_patchify(patches, resized, out_w, out_h, patch, cfg.image_mean, cfg.image_std)
 		linear(&enc, x, w.patch_w0, patches, n_tok, nil) or_return
 		if w.has_patch_w1 {
 			linear(&enc, h, w.patch_w1, patches, n_tok, nil) or_return
@@ -199,7 +165,7 @@ encode_lfm3vl :: proc(
 		}
 	}
 	for t in 0..<n_tok {
-		rms_norm(x[t*n:][:n], x[t*n:][:n], w.embd_norm_w, cfg.eps)
+		cpu.rms_norm(x[t*n:][:n], x[t*n:][:n], w.embd_norm_w, cfg.eps)
 	}
 
 	cos_t := take(&buffers, n_tok*half, work) or_return
@@ -216,7 +182,7 @@ encode_lfm3vl :: proc(
 
 	for &b in w.blocks {
 		for t in 0..<n_tok {
-			rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, cfg.eps)
+			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, cfg.eps)
 		}
 		if b.is_conv {
 			// in_proj splits into (first, middle, third): first*third goes
@@ -247,7 +213,7 @@ encode_lfm3vl :: proc(
 					out := q[(head*n_tok + t)*hd:][:hd]
 					copy(out, tmp[t*n + head*hd:][:hd])
 					if b.q_norm != nil {
-						rms_norm(out, out, b.q_norm, cfg.eps)
+						cpu.rms_norm(out, out, b.q_norm, cfg.eps)
 					}
 					rope_neox_apply(out, cos_t[t*half:][:half], sin_t[t*half:][:half])
 				}
@@ -260,7 +226,7 @@ encode_lfm3vl :: proc(
 					out := k[(head0*n_tok + t)*hd:][:hd]
 					copy(out, wide[t*n_kv + kvh*hd:][:hd])
 					if b.k_norm != nil {
-						rms_norm(out, out, b.k_norm, cfg.eps)
+						cpu.rms_norm(out, out, b.k_norm, cfg.eps)
 					}
 					rope_neox_apply(out, cos_t[t*half:][:half], sin_t[t*half:][:half])
 					for g in 1..<group {
@@ -282,7 +248,7 @@ encode_lfm3vl :: proc(
 		}
 
 		for t in 0..<n_tok {
-			rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, cfg.eps)
+			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, cfg.eps)
 		}
 		ffn := wide[:n_tok*cfg.n_ff]
 		linear(&enc, gate, b.ffn_gate, h, n_tok, nil) or_return

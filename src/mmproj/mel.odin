@@ -1,8 +1,8 @@
 package mmproj
 
 import "core:math"
-import "base:runtime"
 import "core:simd"
+import "core:sync"
 import tensor "../tensor"
 
 MEL_BINS :: 128
@@ -15,40 +15,6 @@ mel_frame_count :: proc(samples: int) -> int {
 		return 0
 	}
 	return 1 + (max(samples - MEL_WINDOW, 0) + MEL_HOP - 1) / MEL_HOP
-}
-
-// fft_complex computes an unscaled forward DFT of `size` complex values read
-// with `stride` from `input`. `size` must factor as a power of two times 5 or
-// 25 (400 = 16*25 for the mel front-end, 1280 = 256*5 for the speech ISTFT);
-// `roots` holds exp(-2*pi*i*k/len(roots)).
-@(private)
-fft_complex :: proc(input: []complex128, output: []complex128, roots: []complex128, stride: int) {
-	size := len(output)
-	if size == 5 || size == 25 {
-		for &value, bin in output {
-			value = 0
-			for sample in 0 ..< size {
-				value += input[sample * stride] * roots[(sample * bin % size) * stride]
-			}
-		}
-		return
-	}
-	half := size / 2
-	fft_complex(input, output[:half], roots, stride * 2)
-	fft_complex(input[stride:], output[half:], roots, stride * 2)
-	for bin in 0 ..< half {
-		even := output[bin]
-		odd := output[bin + half] * roots[bin * stride]
-		output[bin], output[bin + half] = even + odd, even - odd
-	}
-}
-
-@(private)
-fft_roots :: proc(roots: []complex128) {
-	for &root, index in roots {
-		angle := 2 * math.PI * f64(index) / f64(len(roots))
-		root = complex(math.cos(angle), -math.sin(angle))
-	}
 }
 
 @(private)
@@ -78,9 +44,21 @@ MEL_WINDOW_F64: [MEL_WINDOW]f64
 @(private = "file")
 MEL_FILTERS: [MEL_BINS]Mel_Filter
 
-@(init)
-mel_tables_init :: proc "contextless" () {
-	context = runtime.default_context()
+@(private = "file")
+MEL_TABLES_READY: u32
+@(private = "file")
+MEL_TABLES_MUTEX: sync.Mutex
+
+@(private = "file")
+mel_tables_init :: proc() {
+	if sync.atomic_load(&MEL_TABLES_READY) != 0 {
+		return
+	}
+	sync.mutex_lock(&MEL_TABLES_MUTEX)
+	defer sync.mutex_unlock(&MEL_TABLES_MUTEX)
+	if MEL_TABLES_READY != 0 {
+		return
+	}
 	for index in 0 ..< MEL_WINDOW {
 		angle := 2 * math.PI * f64(index) / MEL_WINDOW
 		MEL_WINDOW_F64[index] = 0.5 * (1 - math.cos(angle))
@@ -105,6 +83,7 @@ mel_tables_init :: proc "contextless" () {
 			weight = max(0, min(rise, fall)) * 2 / (right - left)
 		}
 	}
+	sync.atomic_store(&MEL_TABLES_READY, 1)
 }
 
 @(private = "file")
@@ -160,6 +139,7 @@ lfm3_audio_mel_pooled :: proc(samples, dst: []f32, pool: ^tensor.Thread_Pool) ->
 	if frames == 0 || len(dst) != MEL_BINS * frames {
 		return false
 	}
+	mel_tables_init()
 	job := Mel_Job{samples = samples, dst = dst, frames = frames}
 	tensor.parallel_for(pool, frames, rawptr(&job), mel_frames_body)
 	return true

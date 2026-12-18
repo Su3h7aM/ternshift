@@ -42,6 +42,8 @@ Elementwise_Op :: enum u32 {
 	GeluErf,
 	GeluTanh,
 	Silu,
+	AddSilu,
+	AddGeluErf,
 }
 
 Layernorm_Vk_Params :: struct #packed {
