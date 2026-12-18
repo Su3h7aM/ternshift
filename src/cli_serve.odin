@@ -1053,14 +1053,28 @@ serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		}
 	}
 	rows := make([dynamic][]f32, 0, len(job.plan.request.questions))
-	for set in job.plan.sets {
-		flat, ok := serve_decision_forward(state, set, spans)
+	if len(job.plan.sets) == 1 {
+		// A single packed set can read its logits straight from the mapped
+		// readback until the response is serialized.
+		set := job.plan.sets[0]
+		flat, ok := serve_decision_forward_borrow(state, set, spans)
 		if !ok || len(flat) != len(set.positions)*width {
 			serve_finish(job, .Internal_Server_Error, "the decision forward pass failed")
 			return
 		}
 		for index in 0 ..< len(set.positions) {
 			append(&rows, flat[index*width:][:width])
+		}
+	} else {
+		for set in job.plan.sets {
+			flat, ok := serve_decision_forward(state, set, spans)
+			if !ok || len(flat) != len(set.positions)*width {
+				serve_finish(job, .Internal_Server_Error, "the decision forward pass failed")
+				return
+			}
+			for index in 0 ..< len(set.positions) {
+				append(&rows, flat[index*width:][:width])
+			}
 		}
 	}
 	temperature := f64(state.session.weights.cfg.decision_temperature_choice)
@@ -1091,6 +1105,20 @@ serve_decision_forward :: proc(
 	case ^Qwen4_Cpu_Engine, ^Qwen4_Vk_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 	}
 	return nil, false
+}
+
+// serve_decision_forward_borrow is the zero-copy variant for one packed set:
+// Vulkan returns a view into the mapped readback buffer, other engines fall
+// back to the owned path.
+@(private)
+serve_decision_forward_borrow :: proc(
+	state: ^Serve_State, set: decision.Set, spans: []model.Embedding_Span,
+) -> (rows: []f32, ok: bool) {
+	if engine, on_vk := state.session.engine.(^Lfm3_Vk_Engine); on_vk {
+		logits, err := model.lfm3_vk_decision_forward_borrow(&engine.exec, set.tokens, set.scopes, set.positions, spans)
+		return logits, err == .None
+	}
+	return serve_decision_forward(state, set, spans)
 }
 
 // serve_run_speech answers a `/v1/audio/speech` job: the TTS prompt runs the

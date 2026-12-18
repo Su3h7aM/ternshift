@@ -597,6 +597,53 @@ cmd_submit_reuse_chain :: proc(
 	return .None
 }
 
+// cmd_submit_chain_wait queues `buffers` in order as one compute submission
+// behind `fence` and waits for the whole chain. The caller records and ends the
+// command buffers and owns `fence`; the fence is reset before submitting and
+// after a successful wait.
+cmd_submit_chain_wait :: proc(
+	ctx: ^Compute_Context,
+	buffers: []vulkan.CommandBuffer,
+	fence: ^vulkan.Fence,
+	label := "compute chain",
+) -> Vk_Error {
+	if ctx == nil || fence == nil || fence^ == 0 || len(buffers) == 0 {
+		return .Command_Record_Failed
+	}
+	if err := submission_status(ctx); err != .None {
+		return err
+	}
+	result := vulkan.ResetFences(ctx.device, 1, fence)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return submission_error(ctx, result)
+	}
+	// Queue each slice as its own short submission. The final slice carries the
+	// fence, so one wait covers the ordered chain while the GPU scheduler sees
+	// small jobs instead of one long submission.
+	for index in 0 ..< len(buffers) {
+		submitted := buffers[index]
+		submission := [1]vulkan.SubmitInfo {
+			{sType = .SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &submitted},
+		}
+		last := index == len(buffers) - 1
+		result = queue_submit_batch(ctx, ctx.queue, submission[:], last ? fence^ : 0)
+		ctx.last_result = result
+		if result != .SUCCESS {
+			return submission_error(ctx, result)
+		}
+	}
+	err := wait_for_submission(ctx, fence, label)
+	if err == .None {
+		result = vulkan.ResetFences(ctx.device, 1, fence)
+		ctx.last_result = result
+		if result != .SUCCESS {
+			return submission_error(ctx, result)
+		}
+	}
+	return err
+}
+
 // cmd_submit_reuse_sync submits a recorded command buffer on the compute queue
 // with optional timeline semaphore wait and signal points. Wait-stage covers
 // compute and transfer so cross-queue uploads become visible before shaders or

@@ -22,11 +22,13 @@ link_gemm() {
 for format in "${QUANT_FORMATS[@]}"; do
   lower="${format,,}"
   link_gemm "gemm_${lower}" "$format" Dense Slice
+  link_gemm "gemm64_${lower}" "$format" Dense64 Slice
   link_gemm "gemm_indexed_${lower}" "$format" Indexed Slice
   link_gemm "gemm_grouped_${lower}" "$format" Grouped Slice
   case "$format" in
     Q4_K|Q5_K)
       link_gemm "gemm_${lower}_reuse_header" "$format" Dense Block
+      link_gemm "gemm64_${lower}_reuse_header" "$format" Dense64 Block
       ;;
   esac
 done

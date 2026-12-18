@@ -92,6 +92,14 @@ LFM3_VK_GEMM_TILE :: 64
 // must match TILE_ROWS in shaders/gemm_q{4,5,6}_k.comp.
 LFM3_VK_GEMM_ROWS :: 128
 
+// LFM3_VK_GEMM_SMALL_ROWS is the row tile of the dense GEMM half-height variant
+// used when the 128-row tile leaves the device under-filled on short batches.
+LFM3_VK_GEMM_SMALL_ROWS :: 64
+
+// LFM3_VK_GEMM_SMALL_MAX_GROUPS is the dense workgroup count below which a
+// short-batch GEMM takes the 64-row tile, doubling the workgroup count.
+LFM3_VK_GEMM_SMALL_MAX_GROUPS :: 64
+
 // LFM3_VK_GEMV_ROWS_PER_LANE matches ROWS_PER_LANE in shaders/gemv_q{4,5,6}_k.comp.
 LFM3_VK_GEMV_ROWS_PER_LANE :: 4
 
@@ -182,6 +190,8 @@ LFM3_VK_BALANCED_PREFILL_LAYERS :: 4
 LFM3_VK_BALANCED_GENERATION_LAYERS :: 3
 LFM3_VK_BALANCED_GENERATION_TARGET_NS :: 15_000_000
 LFM3_VK_WIDE_PREFILL_LAYERS :: 2
+LFM3_VK_PASS_SLICE_MAX :: 16
+LFM3_VK_PERFORMANCE_PASS_LAYERS :: 4
 LFM3_VK_GENERATION_PREFILL_SEED_CONTEXT :: 2048
 LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
 
@@ -466,6 +476,7 @@ LFM3_Vk_Pipelines :: struct {
 	embed_name:   [64]u8,
 	gemv_names:   [tensor.DType][64]u8,
 	gemm_names:   [tensor.DType][64]u8,
+	gemm64_names: [tensor.DType][64]u8,
 	rms_norm:     vk.Compute_Pipeline,
 	swiglu:       vk.Compute_Pipeline,
 	res_norm:     vk.Compute_Pipeline,
@@ -494,6 +505,7 @@ LFM3_Vk_Pipelines :: struct {
 	gemv_split_q5: vk.Compute_Pipeline,
 	gemv_split_q6: vk.Compute_Pipeline,
 	gemm:         [tensor.DType]vk.Compute_Pipeline,
+	gemm64:       [tensor.DType]vk.Compute_Pipeline,
 }
 
 // LFM3_Vk_Profile is the optional GPU timestamp pass. `ns` holds the accumulated
@@ -601,6 +613,10 @@ LFM3_Vk_Executor :: struct {
 	// `lfm3_vk_cmd_begin` does before it starts a new one.
 	command_buffers: [2]vulkan.CommandBuffer,
 	fences:          [2]vulkan.Fence,
+	// Decision passes record several layer slices into their own persistent
+	// buffer chain and submit them together behind `pass_fence`.
+	pass_buffers:    [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer,
+	pass_fence:      vulkan.Fence,
 	active_slot:     int,
 	recorded_slot:   int,
 	// unfused_qk_attn forces the separate qk_norm_rope dispatch on single-token
@@ -1102,6 +1118,15 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
+		for &buffer in ex.pass_buffers {
+			if buffer != nil {
+				vk.metrics_cmd_discard(&ex.ctx, buffer)
+				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
+			}
+		}
+		if ex.pass_fence != 0 {
+			vulkan.DestroyFence(ex.ctx.device, ex.pass_fence, nil)
+		}
 		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[0].queries)
 		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[1].queries)
 		if ex.profile.queries.pool != 0 {
@@ -1130,6 +1155,9 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
 		for &pipeline in pipes.gemm {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
+		for &pipeline in pipes.gemm64 {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
 
@@ -1319,8 +1347,10 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 		gemv := lfm3_vk_shader_name(pipes.gemv_names[dtype][:], "gemv", dtype)
 		suffix := dtype == .Q4_K || dtype == .Q5_K ? "_reuse_header" : ""
 		gemm := lfm3_vk_shader_name(pipes.gemm_names[dtype][:], "gemm", dtype, suffix)
+		gemm64 := lfm3_vk_shader_name(pipes.gemm64_names[dtype][:], "gemm64", dtype, suffix)
 		lfm3_vk_load_pipeline(ex, gemv, 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv[dtype]) or_return
 		lfm3_vk_load_pipeline(ex, gemm, 3, size_of(vk.Gemm_Params), &pipes.gemm[dtype]) or_return
+		lfm3_vk_load_pipeline(ex, gemm64, 3, size_of(vk.Gemm_Params), &pipes.gemm64[dtype]) or_return
 	}
 	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
@@ -2605,6 +2635,21 @@ lfm3_vk_create_command :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 			return .Submit_Failed
 		}
 	}
+	for &buffer in ex.pass_buffers {
+		result := vulkan.AllocateCommandBuffers(ex.ctx.device, &allocate_info, &buffer)
+		ex.ctx.last_result = result
+		if result != .SUCCESS {
+			return .Submit_Failed
+		}
+	}
+	fence_info := vulkan.FenceCreateInfo {
+		sType = .FENCE_CREATE_INFO,
+	}
+	result := vulkan.CreateFence(ex.ctx.device, &fence_info, nil, &ex.pass_fence)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
 	return .None
 }
 
@@ -2636,6 +2681,44 @@ lfm3_vk_cmd_begin :: proc(
 	ex.recording_slot = use_slot
 	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot], phase = phase)
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
+}
+
+// lfm3_vk_pass_cmd_begin starts recording slice `index` of a decision pass
+// into its persistent command buffer.
+@(private)
+lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int) -> (command: vk.Command, err: LFM3_Vk_Error) {
+	if ex.submission_failed || index < 0 || index >= len(ex.pass_buffers) {
+		return {}, .Submit_Failed
+	}
+	buffer := ex.pass_buffers[index]
+	result := vulkan.ResetCommandBuffer(buffer, {})
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Submit_Failed
+	}
+	begin_info := vulkan.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+	}
+	result = vulkan.BeginCommandBuffer(buffer, &begin_info)
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return {}, .Submit_Failed
+	}
+	vk.metrics_cmd_begin(&ex.ctx, buffer, phase = .Split)
+	return vk.Command{ctx = &ex.ctx, buffer = buffer, active = true}, .None
+}
+
+// lfm3_vk_pass_cmd_end ends one recorded decision-pass slice.
+@(private)
+lfm3_vk_pass_cmd_end :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3_Vk_Error {
+	vk.metrics_cmd_end(&ex.ctx, command.buffer)
+	result := vulkan.EndCommandBuffer(command.buffer)
+	command.active = false
+	ex.ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	return .None
 }
 
 // lfm3_vk_discard_recording resets a command buffer that was left recording, a
@@ -2815,6 +2898,11 @@ lfm3_vk_dispatch_matmul :: proc(
 		tokens = u32(tokens),
 	}
 	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
+	if ex.decision_pass && ex.pipes.gemm64[kernel].pipeline != 0 &&
+	   u64(groups_x) * u64(groups_y) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
+		pipeline = &ex.pipes.gemm64[kernel]
+		groups_x = u32((weight.rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
+	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, gemm_set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
@@ -3735,6 +3823,19 @@ lfm3_vk_record :: proc(
 // is dropped here; `lfm3_vk_cmd_begin` discards the abandoned recording
 // before starting the next one.
 lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	lfm3_vk_reset_sequence(ex) or_return
+	// Only ShortConv histories need zeroing; every visible KV row of a new
+	// sequence is written before attention reads it, and the KV cache keeps its
+	// grown capacity.
+	if ex.conv_bytes > 0 && vk.zero_buffer(&ex.ctx, &ex.conv_buffer) != .None {
+		return .Transfer_Failed
+	}
+	return .None
+}
+
+// lfm3_vk_reset_sequence clears host-side sequence state without submitting the
+// device-side conv zero fill, for callers that record the fill in a pass chain.
+lfm3_vk_reset_sequence :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if ex == nil || !ex.kernels_ready {
 		return .Invalid_Argument
 	}
@@ -3744,12 +3845,6 @@ lfm3_vk_reset :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	ex.recorded_slot = -1
 	ex.recorded_pos = 0
 	ex.prefill_budgets = {}
-	// Only ShortConv histories need zeroing; every visible KV row of a new
-	// sequence is written before attention reads it, and the KV cache keeps its
-	// grown capacity.
-	if ex.conv_bytes > 0 && vk.zero_buffer(&ex.ctx, &ex.conv_buffer) != .None {
-		return .Transfer_Failed
-	}
 	return .None
 }
 
