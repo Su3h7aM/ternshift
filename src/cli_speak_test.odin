@@ -223,14 +223,14 @@ roundtrip_rms :: proc(samples: []f32) -> f64 {
 
 // TTS short text produces a non-empty 24 kHz WAV with sane RMS, and our own
 // ASR transcribes the synthesized speech back to the expected words.
-@(test)
-lfm3_audio_tts_wav_and_asr_roundtrip :: proc(t: ^testing.T) {
+@(private = "file")
+lfm3_audio_tts_wav_and_asr_roundtrip_device :: proc(t: ^testing.T, device: Device) {
 	path := modeldir.lfm3_audio_path()
 	mmproj_path := modeldir.lfm3_audio_mmproj_path()
 	if path == "" || mmproj_path == "" {
 		return
 	}
-	session, opened := open_session(path, 512, 8, .Cpu, .Performance, false, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, device, .Performance, false, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, opened) {
 		return
 	}
@@ -307,4 +307,16 @@ lfm3_audio_tts_wav_and_asr_roundtrip :: proc(t: ^testing.T) {
 	text := strings.trim_space(transcript)
 	fmt.printfln("TTS->ASR transcript: %s (rms %.4f, %d frames)", text, rms, result.frames)
 	testing.expect_value(t, text, "Hello, how are you today?")
+}
+
+@(test)
+lfm3_audio_tts_wav_and_asr_roundtrip :: proc(t: ^testing.T) {
+	lfm3_audio_tts_wav_and_asr_roundtrip_device(t, .Cpu)
+}
+
+// The Vulkan backbone + device depthformer and codec path produces speech that
+// our own ASR transcribes back to the exact prompt text.
+@(test)
+lfm3_audio_tts_vk_wav_and_asr_roundtrip :: proc(t: ^testing.T) {
+	lfm3_audio_tts_wav_and_asr_roundtrip_device(t, .Vk)
 }

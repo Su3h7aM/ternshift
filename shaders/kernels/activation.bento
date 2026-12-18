@@ -90,3 +90,55 @@ fn softcap(cs: SoftcapBindings) with (d: std::Dispatch, wg: std::WorkGroup) {
 	}
 	cs.values[at] = cap * norm_core::tanh(cs.values[at] / cap);
 }
+
+[[layout(.Std430)]]
+struct QuantParams {
+	count: u32,
+}
+
+struct QuantBindings {
+	[[immediate(0)]] pc:     QuantParams,
+	[[storage(0)]]   values: [array; _]f32,
+}
+
+// quantize_q8_0 rounds each 32-value block to the Q8_0 activation grid CPU
+// matmul uses (f16 block scale, 127 levels), in place. One 32-lane workgroup
+// owns each block.
+[[stage(.Compute), workgroup_size(32)]]
+fn quantize_q8_0(cs: QuantBindings) with (wg: std::WorkGroup) {
+	let lane = wg.thread.id.x;
+	let block = wg.id.x;
+	let base = block * 32;
+	let scratch: workgroup [array; 32]f32;
+	let index = base + lane;
+	let value = cs.values[index];
+	let magnitude = std::abs(value);
+	scratch[lane] = magnitude;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	const for let shift: u32 = 0; shift < 5; shift += 1 {
+		let step: u32 = 16 >> shift;
+		thread if lane < step {
+			scratch[lane] = std::max(scratch[lane], scratch[lane + step]);
+		}
+		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	}
+	let amax = scratch[0];
+	let d: f32 = amax != 0.0 ? amax / 127.0 : 0.0;
+	// The CPU f32 -> f16 cast rounds to nearest even; the hardware pack
+	// instruction on some devices truncates, so round the bits explicitly.
+	let bits = std::float_bits_to_uint(d);
+	let sign = (bits >> 16) & 0x8000;
+	let exp = ((bits >> 23) & 0xff) - 127 + 15;
+	let mant = (bits >> 13) & 0x3ff;
+	let rem = bits & 0x1fff;
+	let round_up: u32 = (rem > 0x1000 || (rem == 0x1000 && (mant & 1) != 0)) ? 1 : 0;
+	let mant_r = mant + round_up;
+	let exp_r = exp + (mant_r == 0x400 ? 1 : 0);
+	let half_bits = sign | (exp_r << 10) | (mant_r & 0x3ff);
+	let dh = std::unpack_half2x16(half_bits).x;
+	let scaled = d != 0.0 ? value / d : 0.0;
+	let whole = std::trunc(scaled);
+	let frac = scaled - whole;
+	let q: f32 = whole + (std::abs(frac) >= 0.5 ? (scaled < 0.0 ? -1.0 : 1.0) : 0.0);
+	cs.values[index] = dh * q;
+}

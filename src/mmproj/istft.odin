@@ -1,6 +1,7 @@
 package mmproj
 
 import "core:math"
+import "core:simd"
 
 // LFM3-Audio speech output math: FSQ table lookup, polar STFT decoding and
 // the host ISTFT of LiquidCodec, following llama.cpp
@@ -69,15 +70,34 @@ lfm3a_polar_to_spectrum :: proc(polar: []f32, spectrum: []complex128) -> bool {
 // llama.cpp's `mtmd_audio_streaming_istft`. Repeat `istft_process_polar_frame`
 // for each frame, then `istft_flush` for the tail; call `istft_reset` before
 // reusing it for a new utterance.
+//
+// The FFT is a real inverse DFT of 1280 = 5 * 256 points in f32, split into
+// five 256-point radix-2 transforms and a radix-5 combine. Twiddles,
+// bit-reversal and the Hann window are precomputed once in `istft_init`; the
+// spectral and spatial work arrays live in the state so a frame allocates
+// nothing.
 Istft :: struct {
 	initialized: bool,
 	overlap:     [ISTFT_N_FFT]f32,
 	window_sum:  [ISTFT_N_FFT]f32,
 	hann:        [ISTFT_N_FFT]f32,
-	roots:       [ISTFT_N_FFT]complex128,
-	fft_in:      [ISTFT_N_FFT]complex128,
-	fft_out:     [ISTFT_N_FFT]complex128,
-	spectrum:    [ISTFT_BINS]complex128,
+	// Positive-exponent twiddles W_1280^j for the combine stage.
+	twiddle_re:  [ISTFT_N_FFT]f32,
+	twiddle_im:  [ISTFT_N_FFT]f32,
+	// Positive-exponent W_256^j for the radix-2 transforms.
+	w256_re:     [128]f32,
+	w256_im:     [128]f32,
+	// Radix-5 DFT matrix W_5^(n*k).
+	w5_re:       [5][5]f32,
+	w5_im:       [5][5]f32,
+	bitrev:      [256]u16,
+	// Scratch: full half-spectrum expanded to N points, split into the five
+	// 256-point transforms, and the real time-domain frame.
+	spectrum_re: [ISTFT_N_FFT]f32,
+	spectrum_im: [ISTFT_N_FFT]f32,
+	part_re:     [5 * 256]f32,
+	part_im:     [5 * 256]f32,
+	time:        [ISTFT_N_FFT]f32,
 	padding:     int,
 }
 
@@ -88,8 +108,31 @@ istft_init :: proc(state: ^Istft) {
 	for index in 0 ..< ISTFT_N_FFT {
 		angle := 2 * math.PI * f64(index) / ISTFT_N_FFT
 		state.hann[index] = f32(0.5 * (1 - math.cos(angle)))
+		tw_angle := f32(2 * math.PI * f64(index) / ISTFT_N_FFT)
+		state.twiddle_re[index] = math.cos_f32(tw_angle)
+		state.twiddle_im[index] = math.sin_f32(tw_angle)
 	}
-	fft_roots(state.roots[:])
+	for index in 0 ..< 128 {
+		angle := f32(2 * math.PI * f64(index) / 256)
+		state.w256_re[index] = math.cos_f32(angle)
+		state.w256_im[index] = math.sin_f32(angle)
+	}
+	for n0 in 0 ..< 5 {
+		for k0 in 0 ..< 5 {
+			angle := f32(2 * math.PI * f64(n0 * k0) / 5)
+			state.w5_re[n0][k0] = math.cos_f32(angle)
+			state.w5_im[n0][k0] = math.sin_f32(angle)
+		}
+	}
+	for index in 0 ..< 256 {
+		value := index
+		reversed := 0
+		for _ in 0 ..< 8 {
+			reversed = (reversed << 1) | (value & 1)
+			value >>= 1
+		}
+		state.bitrev[index] = u16(reversed)
+	}
 	istft_reset(state)
 }
 
@@ -109,6 +152,91 @@ istft_normalize :: proc(state: ^Istft, index: int) -> f32 {
 	return state.overlap[index]
 }
 
+// istft_fft runs the inverse real DFT: expands the packed polar frame into the
+// full 1280-point conjugate-symmetric spectrum, performs five 256-point
+// radix-2 inverse transforms and a radix-5 combine, and writes the real time
+// samples scaled by 1/N into `state.time`.
+@(private = "file")
+istft_ifft :: proc(state: ^Istft, polar: []f32) {
+	// Polar frame -> full spectrum. Positive bins hold exp(mag) * e^(i phase);
+	// negative bins are their conjugates; the Nyquist bin is self-contained.
+	for bin in 0 ..< ISTFT_BINS {
+		mag := math.exp_f32(polar[bin])
+		phase := polar[ISTFT_BINS + bin]
+		re := mag * math.cos_f32(phase)
+		im := mag * math.sin_f32(phase)
+		state.spectrum_re[bin] = re
+		state.spectrum_im[bin] = im
+		if bin > 0 && bin < ISTFT_BINS - 1 {
+			state.spectrum_re[ISTFT_N_FFT - bin] = re
+			state.spectrum_im[ISTFT_N_FFT - bin] = -im
+		}
+	}
+
+	// Gather the five decimated sequences in bit-reversed order, then run a
+	// length-256 inverse FFT on each. Positive exponent only: the caller takes
+	// the real part.
+	for k0 in 0 ..< 5 {
+		base := k0 * 256
+		for k1 in 0 ..< 256 {
+			src := 5 * k1 + k0
+			dst := base + int(state.bitrev[k1])
+			state.part_re[dst] = state.spectrum_re[src]
+			state.part_im[dst] = state.spectrum_im[src]
+		}
+		length := 2
+		for length <= 256 {
+			half := length >> 1
+			step := 256 / length
+			for start in 0 ..< 256 {
+				if start & (length - 1) != 0 {
+					continue
+				}
+				for j in 0 ..< half {
+					a := base + start + j
+					b := a + half
+					wr := state.w256_re[j * step]
+					wi := state.w256_im[j * step]
+					vr, vi := state.part_re[b], state.part_im[b]
+					tr := vr * wr - vi * wi
+					ti := vr * wi + vi * wr
+					ur, ui := state.part_re[a], state.part_im[a]
+					state.part_re[a] = ur + tr
+					state.part_im[a] = ui + ti
+					state.part_re[b] = ur - tr
+					state.part_im[b] = ui - ti
+				}
+			}
+			length <<= 1
+		}
+	}
+
+	inv_n := f32(1.0 / f64(ISTFT_N_FFT))
+	// Combine stage: multiply each decimated spectrum by W_1280^(n1*k0),
+	// then evaluate the five-point inverse DFT across k0 for each n0.
+	for n1 in 0 ..< 256 {
+		t_re, t_im: [5]f32
+		t_re[0] = state.part_re[n1]
+		t_im[0] = state.part_im[n1]
+		for k0 in 1 ..< 5 {
+			idx := n1 * k0
+			wr, wi := state.twiddle_re[idx], state.twiddle_im[idx]
+			ar, ai := state.part_re[k0 * 256 + n1], state.part_im[k0 * 256 + n1]
+			t_re[k0] = ar * wr - ai * wi
+			t_im[k0] = ar * wi + ai * wr
+		}
+		for n0 in 0 ..< 5 {
+			yr: f32
+			for k0 in 0 ..< 5 {
+				c := state.w5_re[n0][k0]
+				s := state.w5_im[n0][k0]
+				yr += t_re[k0] * c - t_im[k0] * s
+			}
+			state.time[n1 + 256 * n0] = yr * inv_n
+		}
+	}
+}
+
 // istft_process_polar_frame consumes one `2 * ISTFT_BINS` polar frame and
 // writes up to `ISTFT_HOP` output samples to `out` (which must hold at least
 // `ISTFT_HOP`). The first frames return fewer samples while the centered-STFT
@@ -118,24 +246,24 @@ istft_process_polar_frame :: proc(state: ^Istft, polar: []f32, out: []f32) -> (w
 	if !state.initialized || len(polar) != 2 * ISTFT_BINS || len(out) < ISTFT_HOP {
 		return 0, false
 	}
-	if !lfm3a_polar_to_spectrum(polar, state.spectrum[:]) {
-		return 0, false
-	}
-	// IFFT(X) = conj(DFT(conj(X))) / N; only the real part is kept, so the
-	// final conjugation is unnecessary. Negative frequencies are the
-	// conjugates of the positive bins, as in mtmd_audio_streaming_istft.
-	for bin in 0 ..< ISTFT_BINS {
-		state.fft_in[bin] = complex(real(state.spectrum[bin]), -imag(state.spectrum[bin]))
-	}
-	for bin in 1 ..< ISTFT_BINS - 1 {
-		state.fft_in[ISTFT_N_FFT - bin] = state.spectrum[bin]
-	}
-	fft_complex(state.fft_in[:], state.fft_out[:], state.roots[:], 1)
+	istft_ifft(state, polar)
 
-	for index in 0 ..< ISTFT_N_FFT {
-		window := state.hann[index]
-		state.window_sum[index] += window * window
-		state.overlap[index] += f32(real(state.fft_out[index]) / f64(ISTFT_N_FFT)) * window
+	// Hann-windowed overlap-add and window-sum accumulation, four samples at
+	// a time.
+	i := 0
+	for ; i + 4 <= ISTFT_N_FFT; i += 4 {
+		h := simd.from_slice(simd.f32x4, state.hann[i:])
+		o := simd.from_slice(simd.f32x4, state.overlap[i:])
+		w := simd.from_slice(simd.f32x4, state.window_sum[i:])
+		s := simd.from_slice(simd.f32x4, state.time[i:])
+		w = w + h * h
+		o = o + s * h
+		wo := simd.to_array(o)
+		ww := simd.to_array(w)
+		for k in 0 ..< 4 {
+			state.overlap[i + k] = wo[k]
+			state.window_sum[i + k] = ww[k]
+		}
 	}
 
 	remove := min(state.padding, ISTFT_HOP)

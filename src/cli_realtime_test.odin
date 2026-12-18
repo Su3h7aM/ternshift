@@ -172,8 +172,8 @@ rt_wait_for :: proc(c: ^Realtime_Test_Client, wanted: string, timeout := 120 * t
 	}
 }
 
-@(test)
-realtime_jfk_speech_to_speech_streams_audio_and_transcript :: proc(t: ^testing.T) {
+@(private = "file")
+realtime_jfk_speech_to_speech :: proc(t: ^testing.T, device: Device) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
 	path := modeldir.lfm3_audio_path()
@@ -181,7 +181,7 @@ realtime_jfk_speech_to_speech_streams_audio_and_transcript :: proc(t: ^testing.T
 	if path == "" || mmproj_path == "" {
 		return
 	}
-	session, opened := open_session(path, 512, 8, .Cpu, .Performance, false, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, device, .Performance, false, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, opened) {
 		return
 	}
@@ -351,6 +351,16 @@ realtime_jfk_speech_to_speech_streams_audio_and_transcript :: proc(t: ^testing.T
 	close_frame, _ := http.websocket_frame_encode([]u8{0x03, 0xE8}, .Close, true, key, context.temp_allocator)
 	testing.expect(t, rt_client_send(&client, close_frame))
 	_, _ = rt_client_read_event(&client, 10 * time.Second)
+}
+
+@(test)
+realtime_jfk_speech_to_speech_streams_audio_and_transcript :: proc(t: ^testing.T) {
+	realtime_jfk_speech_to_speech(t, .Cpu)
+}
+
+@(test)
+realtime_jfk_vk_speech_to_speech_streams_audio_and_transcript :: proc(t: ^testing.T) {
+	realtime_jfk_speech_to_speech(t, .Vk)
 }
 
 @(test)

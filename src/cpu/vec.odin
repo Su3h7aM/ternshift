@@ -173,7 +173,25 @@ exp_max_inplace :: proc(v: []f32) -> f32 {
 // for vision encoders and other latency-sensitive callers.
 swiglu :: proc(dst, gate, up: []f32) {
 	n := min(len(dst), min(len(gate), len(up)))
-	for i in 0..<n {
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		g := simd.from_slice(simd.f32x4, gate[i:])
+		u := simd.from_slice(simd.f32x4, up[i:])
+		ga := simd.to_array(g)
+		ua := simd.to_array(u)
+		out := simd.f32x4{
+			silu(ga[0])*ua[0],
+			silu(ga[1])*ua[1],
+			silu(ga[2])*ua[2],
+			silu(ga[3])*ua[3],
+		}
+		oa := simd.to_array(out)
+		dst[i+0] = oa[0]
+		dst[i+1] = oa[1]
+		dst[i+2] = oa[2]
+		dst[i+3] = oa[3]
+	}
+	for ; i < n; i += 1 {
 		dst[i] = silu(gate[i])*up[i]
 	}
 }
@@ -352,5 +370,42 @@ rope_neox_heads :: proc(
 			x[base+j] = x0*c - x1*s
 			x[base+half+j] = x0*s + x1*c
 		}
+	}
+}
+
+// `acc[i] += f64(src[i])`, four lanes at a time, for a fixed-point-style
+// accumulation such as the speech feedback embedding sum. `acc` and `src` may
+// have different lengths; the shorter one bounds the update.
+vec_add_f64_from_f32 :: proc(acc: []f64, src: []f32) {
+	n := min(len(acc), len(src))
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		a := simd.f64x4{acc[i], acc[i+1], acc[i+2], acc[i+3]}
+		v := simd.f64x4{f64(src[i]), f64(src[i+1]), f64(src[i+2]), f64(src[i+3])}
+		out := simd.to_array(a + v)
+		acc[i+0] = out[0]
+		acc[i+1] = out[1]
+		acc[i+2] = out[2]
+		acc[i+3] = out[3]
+	}
+	for ; i < n; i += 1 {
+		acc[i] += f64(src[i])
+	}
+}
+
+// Converts `src` f64 values to f32 four at a time.
+vec_f64_to_f32 :: proc(dst: []f32, src: []f64) {
+	n := min(len(dst), len(src))
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		v := simd.f64x4{src[i], src[i+1], src[i+2], src[i+3]}
+		va := simd.to_array(v)
+		dst[i+0] = f32(va[0])
+		dst[i+1] = f32(va[1])
+		dst[i+2] = f32(va[2])
+		dst[i+3] = f32(va[3])
+	}
+	for ; i < n; i += 1 {
+		dst[i] = f32(src[i])
 	}
 }

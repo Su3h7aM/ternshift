@@ -280,9 +280,7 @@ lfm3a_codec_polar :: proc(
 			for t in 0..<frame_pos {
 				cpu.rms_norm(h[t*n:][:n], h[t*n:][:n], b.attn_post_norm, LFM3A_CODEC_EPS)
 			}
-			for i in 0..<frame_pos*n {
-				x[i] += h[i]
-			}
+			cpu.vec_add(x[:frame_pos*n], x[:frame_pos*n], h[:frame_pos*n])
 
 			for t in 0..<frame_pos {
 				cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2, LFM3A_CODEC_EPS)
@@ -294,9 +292,7 @@ lfm3a_codec_polar :: proc(
 			for t in 0..<frame_pos {
 				cpu.rms_norm(h[t*n:][:n], h[t*n:][:n], b.ffn_post_norm, LFM3A_CODEC_EPS)
 			}
-			for i in 0..<frame_pos*n {
-				x[i] += h[i]
-			}
+			cpu.vec_add(x[:frame_pos*n], x[:frame_pos*n], h[:frame_pos*n])
 		}
 
 		for t in 0..<frame_pos {
@@ -568,9 +564,7 @@ lfm3a_codec_stream_frame :: proc(
 		for t in 0..<frame_pos {
 			cpu.rms_norm(s.h[t*n:][:n], s.h[t*n:][:n], b.attn_post_norm, LFM3A_CODEC_EPS)
 		}
-		for i in 0..<frame_pos*n {
-			s.x[i] += s.h[i]
-		}
+		cpu.vec_add(s.x[:frame_pos*n], s.x[:frame_pos*n], s.h[:frame_pos*n])
 		for t in 0..<frame_pos {
 			cpu.rms_norm(s.h[t*n:][:n], s.x[t*n:][:n], b.ln2, LFM3A_CODEC_EPS)
 		}
@@ -581,9 +575,7 @@ lfm3a_codec_stream_frame :: proc(
 		for t in 0..<frame_pos {
 			cpu.rms_norm(s.h[t*n:][:n], s.h[t*n:][:n], b.ffn_post_norm, LFM3A_CODEC_EPS)
 		}
-		for i in 0..<frame_pos*n {
-			s.x[i] += s.h[i]
-		}
+		cpu.vec_add(s.x[:frame_pos*n], s.x[:frame_pos*n], s.h[:frame_pos*n])
 	}
 	for t in 0..<frame_pos {
 		cpu.rms_norm(s.x[t*n:][:n], s.x[t*n:][:n], w.output_norm, LFM3A_CODEC_EPS)

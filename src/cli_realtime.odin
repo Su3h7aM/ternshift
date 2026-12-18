@@ -17,6 +17,7 @@ import mmproj "./mmproj"
 import model "./model"
 import tensor "./tensor"
 import tokenizer "./tokenizer"
+import vk "./vk"
 
 // Realtime speech-to-speech over the OpenAI Realtime event shape: one WebSocket
 // per conversation. Incoming audio is buffered as base64 PCM16, committed into
@@ -215,6 +216,11 @@ Realtime_Sink :: struct {
 	max_positions: int,
 	stream:        mmproj.LFM3A_Codec_Stream,
 	stream_ready:  bool,
+	// use_vk decodes frames through the Vulkan codec and its streaming ISTFT.
+	use_vk:        bool,
+	vk_engine:     ^model.LFM3A_Vk_Engine,
+	vk_istft:      mmproj.Istft,
+	vk_active:     bool,
 	failed:        bool,
 	item_id:       string,
 	response_id:   string,
@@ -248,6 +254,17 @@ realtime_sink_emit :: proc(s: ^Realtime_Sink, samples: []f32) -> bool {
 
 @(private = "file")
 realtime_sink_finish_segment :: proc(s: ^Realtime_Sink) -> bool {
+	if s.vk_active {
+		out: [mmproj.ISTFT_N_FFT - mmproj.ISTFT_HOP]f32
+		flushed, ok := mmproj.istft_flush(&s.vk_istft, out[:])
+		s.vk_active = false
+		if !ok {
+			s.failed = true
+			return false
+		}
+		written := max(flushed - mmproj.ISTFT_TRIM, 0)
+		return realtime_sink_emit(s, out[:written])
+	}
 	if !s.stream_ready {
 		return true
 	}
@@ -282,6 +299,41 @@ realtime_sink_codes :: proc(user_data: rawptr, codes: []i32, flush: bool) -> boo
 		s.failed = true
 		return false
 	}
+	if s.use_vk {
+		if s.vk_engine == nil {
+			s.failed = true
+			return false
+		}
+		if !s.vk_active {
+			if err := model.lfm3a_vk_codec_reset(s.vk_engine); err != .None {
+				s.failed = true
+				return false
+			}
+			mmproj.istft_init(&s.vk_istft)
+			s.vk_active = true
+		}
+		polar: [mmproj.LFM3A_CODEC_FRAME_STACK * 2 * mmproj.ISTFT_BINS]f32
+		if err := model.lfm3a_vk_codec_chunk(s.vk_engine, codes, polar[:]); err != .None {
+			s.failed = true
+			return false
+		}
+		out: [mmproj.ISTFT_HOP * mmproj.LFM3A_CODEC_FRAME_STACK]f32
+		written := 0
+		frame_values := 2 * mmproj.ISTFT_BINS
+		for frame in 0 ..< mmproj.LFM3A_CODEC_FRAME_STACK {
+			count, ok := mmproj.istft_process_polar_frame(
+				&s.vk_istft,
+				polar[frame*frame_values:][:frame_values],
+				out[written:],
+			)
+			if !ok {
+				s.failed = true
+				return false
+			}
+			written += count
+		}
+		return realtime_sink_emit(s, out[:written])
+	}
 	if !s.stream_ready {
 		err := mmproj.lfm3a_codec_stream_init(&s.stream, s.projector, s.max_positions, s.allocator)
 		if err != .None {
@@ -300,10 +352,14 @@ realtime_sink_codes :: proc(user_data: rawptr, codes: []i32, flush: bool) -> boo
 }
 
 Realtime_Gen :: struct {
+	backend:  model.LFM3A_Gen_Backend,
 	w:        ^model.LFM3_Weights,
 	state:    ^model.LFM3_State,
 	scratch:  ^cpu.Scratch,
 	pool:     ^tensor.Thread_Pool,
+	vk:       ^model.LFM3_Vk_Executor,
+	vk_gen:   ^model.LFM3A_Vk_Engine,
+	pos:      int,
 	depth:    ^mmproj.LFM3A_Depth,
 	rng:      mmproj.MT19937,
 	sampling: mmproj.LFM3A_Depth_Sampling,
@@ -326,6 +382,24 @@ Realtime_Text_State :: struct {
 realtime_gen_io :: proc(g: ^Realtime_Gen) -> model.LFM3A_Gen_IO {
 	forward :: proc(user: rawptr, token: i32, row: []f32, hidden: []f32) -> ([]f32, bool) {
 		g := (^Realtime_Gen)(user)
+		if g.backend == .Vk {
+			if g.vk == nil || g.pos < 0 || g.pos >= g.vk.max_seq {
+				return nil, false
+			}
+			ids := [1]u32{row != nil ? 0 : u32(token)}
+			input := model.Multimodal_Input{tokens = ids[:]}
+			spans: [1]model.Embedding_Span
+			if row != nil {
+				spans[0] = {start = 0, count = 1, rows = row}
+				input.embed_spans = spans[:]
+			}
+			step_logits, err := model.lfm3_vk_forward_multimodal(g.vk, input, g.pos, true, hidden)
+			if err != .None {
+				return nil, false
+			}
+			g.pos += 1
+			return step_logits, true
+		}
 		if g.state.pos >= g.state.max_seq {
 			return nil, false
 		}
@@ -341,6 +415,10 @@ realtime_gen_io :: proc(g: ^Realtime_Gen) -> model.LFM3A_Gen_IO {
 	}
 	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
 		g := (^Realtime_Gen)(user)
+		if g.vk_gen != nil {
+			is_eos, err := model.lfm3a_vk_depth_sample_frame(g.vk_gen, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing)
+			return is_eos, err == .None
+		}
 		is_eos, err := mmproj.lfm3a_depth_sample_frame(
 			g.depth, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing,
 		)
@@ -448,9 +526,10 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		realtime_send_error(rt, "realtime speech requires an LFM3 model with an LFM3-Audio --mmproj")
 		return
 	}
-	engine, is_cpu := session.engine.(^Lfm3_Cpu_Engine)
-	if !is_cpu {
-		realtime_send_error(rt, "realtime speech requires the LFM3 CPU engine (--device cpu)")
+	cpu_engine, is_cpu := session.engine.(^Lfm3_Cpu_Engine)
+	vk_engine, is_vk := session.engine.(^Lfm3_Vk_Engine)
+	if !is_cpu && !is_vk {
+		realtime_send_error(rt, "realtime speech requires an LFM3 CPU or Vulkan engine")
 		return
 	}
 	if len(rt.items) == 0 {
@@ -571,11 +650,25 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 	}
 	defer mmproj.lfm3a_depth_destroy(&depth)
 
+	vk_gen: model.LFM3A_Vk_Engine
+	vk_ready := false
+	defer if vk_ready {
+		model.lfm3a_vk_destroy(&vk_gen)
+	}
+	if is_vk {
+		if verr := model.lfm3a_vk_init(&vk_gen, &vk_engine.exec.ctx, &session.projector, &depth); verr != .None {
+			realtime_send_error(rt, fmt.tprintf("cannot initialise the Vulkan speech generator: %s", vk.vk_error_string(verr)))
+			return
+		}
+		vk_ready = true
+	}
 	sink := Realtime_Sink{
 		rt            = rt,
 		projector     = &session.projector,
 		allocator     = rt.allocator,
 		max_positions = (max_slots + 4) * mmproj.LFM3A_CODEC_FRAME_STACK,
+		use_vk        = is_vk,
+		vk_engine     = vk_ready ? &vk_gen : nil,
 		item_id       = item_id,
 		response_id   = response_id,
 	}
@@ -596,25 +689,63 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 	hidden := make([]f32, session.weights.cfg.embedding_length, context.temp_allocator)
 	logits: []f32
 	session_reset(session)
-	if len(audio_wavs) > 0 {
-		logits, ok = model.lfm3_forward_multimodal(
-			&session.weights, &engine.state, &engine.scratch, &engine.pool,
-			vision.input, true, hidden,
+	g_pos := 0
+	if is_cpu {
+		if len(audio_wavs) > 0 {
+			logits, ok = model.lfm3_forward_multimodal(
+				&session.weights, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool,
+				vision.input, true, hidden,
+			)
+			if !ok {
+				realtime_send_error(rt, "cannot prefill the audio conversation")
+				return
+			}
+		} else {
+			logits = model.lfm3_forward_batch(
+				&session.weights, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool,
+				ids, 0, true, nil, hidden,
+			)
+		}
+		logits = model.lfm3_forward_token(
+			&session.weights, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool,
+			tokens.mixed_start, total_positions, true, nil, hidden,
 		)
-		if !ok {
-			realtime_send_error(rt, "cannot prefill the audio conversation")
+		g_pos = total_positions + 1
+	} else {
+		if len(audio_wavs) > 0 {
+			prefill_logits, prefill_err := model.lfm3_vk_forward_multimodal(
+				&vk_engine.exec, vision.input, 0, true, hidden,
+			)
+			if prefill_err != .None {
+				realtime_send_error(rt, "cannot prefill the audio conversation")
+				return
+			}
+			_ = prefill_logits
+		} else {
+			ids_u32 := make([]u32, len(ids), context.temp_allocator)
+			for token, index in ids {
+				ids_u32[index] = u32(token)
+			}
+			prefill_logits, prefill_err := model.lfm3_vk_forward_multimodal(
+				&vk_engine.exec, {tokens = ids_u32}, 0, true, hidden,
+			)
+			if prefill_err != .None {
+				realtime_send_error(rt, "cannot prefill the conversation")
+				return
+			}
+			_ = prefill_logits
+		}
+		mixed_input := model.Multimodal_Input{tokens = []u32{u32(tokens.mixed_start)}}
+		step_logits, step_err := model.lfm3_vk_forward_multimodal(
+			&vk_engine.exec, mixed_input, total_positions, true, hidden,
+		)
+		if step_err != .None {
+			realtime_send_error(rt, "cannot start the mixed generation")
 			return
 		}
-	} else {
-		logits = model.lfm3_forward_batch(
-			&session.weights, &engine.state, &engine.scratch, &engine.pool,
-			ids, 0, true, nil, hidden,
-		)
+		logits = step_logits
+		g_pos = total_positions + 1
 	}
-	logits = model.lfm3_forward_token(
-		&session.weights, &engine.state, &engine.scratch, &engine.pool,
-		tokens.mixed_start, total_positions, true, nil, hidden,
-	)
 
 	machine, machine_ok := model.lfm3a_gen_machine_init(tokens, tokens.mixed_start, true, .Mixed)
 	if !machine_ok {
@@ -622,10 +753,14 @@ realtime_generate_response :: proc(state: ^Serve_State, rt: ^Realtime_Connection
 		return
 	}
 	g := Realtime_Gen{
+		backend  = is_vk ? .Vk : .Cpu,
 		w        = &session.weights,
-		state    = &engine.state,
-		scratch  = &engine.scratch,
-		pool     = &engine.pool,
+		state    = is_cpu ? &cpu_engine.state : nil,
+		scratch  = is_cpu ? &cpu_engine.scratch : nil,
+		pool     = is_cpu ? &cpu_engine.pool : &vk_engine.pool,
+		vk       = is_vk ? &vk_engine.exec : nil,
+		vk_gen   = vk_ready ? &vk_gen : nil,
+		pos      = g_pos,
 		depth    = &depth,
 		sampling = depth.sampling,
 		sink     = &sink,

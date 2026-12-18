@@ -21,6 +21,11 @@
 //     validates every one of the 287 LFM3 tensors before returning.
 //   - `lfm3a_gen.odin`: LFM3-Audio text/audio generation state machine, the CPU
 //     driver, and the codec sink that feeds codes to the LiquidCodec decoder.
+//   - `lfm3a_vk.odin`: the LFM3-Audio speech-output Vulkan engine, running the
+//     depthformer code head and LiquidCodec decoder on device through the
+//     shared LFM3 matmul, norm, attention, ShortConv and activation kernels.
+//     Depthformer passes keep the 12 codebook logits rows on device; the codec
+//     streams chunks with persistent ShortConv history and F32 attention K/V.
 //   - `lfm3_decision.odin` runs a stateless set and returns caller-owned
 //     logits in readout order, with one vocabulary row per position.
 //   - `lfm3_vl_vk.odin`: the `lfm3vl` vision encoder on Vulkan. It shares the

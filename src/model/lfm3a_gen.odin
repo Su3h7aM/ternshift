@@ -247,14 +247,14 @@ lfm3a_generate :: proc(
 }
 
 // LFM3A_Gen_Backend selects which LFM3 backbone runs the generation slots.
-// The depthformer and codec stay on the CPU either way.
 LFM3A_Gen_Backend :: enum {
 	Cpu,
 	Vk,
 }
 
-// LFM3A_Gen runs `lfm3a_generate` on the CPU or Vulkan LFM3 backbone and the
-// CPU depthformer. Text slots use `text_sampler` (greedy when nil). Both
+// LFM3A_Gen runs `lfm3a_generate` on the CPU or Vulkan LFM3 backbone. The
+// depthformer and codec run on the CPU unless `vk_gen` supplies the Vulkan
+// speech-output engine. Text slots use `text_sampler` (greedy when nil). Both
 // backends share the same slot state machine through `LFM3A_Gen_IO`.
 LFM3A_Gen :: struct {
 	backend:      LFM3A_Gen_Backend,
@@ -263,6 +263,9 @@ LFM3A_Gen :: struct {
 	scratch:      ^cpu.Scratch,
 	pool:         ^tensor.Thread_Pool,
 	vk:           ^LFM3_Vk_Executor,
+	// Optional Vulkan depthformer/codec executor. When set on the Vulkan
+	// backend the depthformer and codec run on device too.
+	vk_gen:       ^LFM3A_Vk_Engine,
 	// Absolute next position of the backbone; advanced by every forward.
 	pos:          int,
 	depth:        ^mmproj.LFM3A_Depth,
@@ -350,6 +353,10 @@ lfm3a_gen_io :: proc(g: ^LFM3A_Gen) -> LFM3A_Gen_IO {
 	}
 	frame_impl :: proc(user: rawptr, hidden: []f32, hist: []i32, codes: []i32, feedback: []f32, continuing: bool) -> (bool, bool) {
 		g := (^LFM3A_Gen)(user)
+		if g.vk_gen != nil {
+			is_eos, err := lfm3a_vk_depth_sample_frame(g.vk_gen, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing)
+			return is_eos, err == .None
+		}
 		is_eos, err := mmproj.lfm3a_depth_sample_frame(g.depth, &g.rng, g.sampling, hidden, hist, codes, feedback, continuing)
 		return is_eos, err == .None
 	}
@@ -463,6 +470,8 @@ lfm3a_cpu_speak :: proc(
 // or on `finish` (the end of a response).
 LFM3A_Codec_Sink :: struct {
 	projector:   ^mmproj.Projector,
+	// vk_engine, when set, decodes the buffered segment with the Vulkan codec.
+	vk_engine:   ^LFM3A_Vk_Engine,
 	codes:       [dynamic]i32,
 	samples:     [dynamic]f32,
 	sample_rate: int,
@@ -501,11 +510,31 @@ lfm3a_codec_sink_decode :: proc(s: ^LFM3A_Codec_Sink) -> bool {
 	if len(s.codes) == 0 {
 		return true
 	}
-	pcm, err := mmproj.lfm3a_codec_decode(s.projector, s.codes[:], s.allocator)
-	if err != .None {
-		s.err = err
-		s.failed = true
-		return false
+	pcm: mmproj.Pcm
+	if s.vk_engine != nil {
+		polar, verr := lfm3a_vk_codec_polar(s.vk_engine, s.codes[:], s.allocator)
+		if verr != .None {
+			s.err = .Bad_Audio
+			s.failed = true
+			return false
+		}
+		decoded, ok := mmproj.lfm3a_istft(polar, s.allocator)
+		if !ok {
+			delete(polar, s.allocator)
+			s.err = .Out_Of_Memory
+			s.failed = true
+			return false
+		}
+		delete(polar, s.allocator)
+		pcm = decoded
+	} else {
+		err := mmproj.Error.None
+		pcm, err = mmproj.lfm3a_codec_decode(s.projector, s.codes[:], s.allocator)
+		if err != .None {
+			s.err = err
+			s.failed = true
+			return false
+		}
 	}
 	defer mmproj.pcm_destroy(&pcm)
 	if len(pcm.samples) > 0 {

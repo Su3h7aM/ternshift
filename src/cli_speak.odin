@@ -9,6 +9,7 @@ import chat "./chat"
 import mmproj "./mmproj"
 import model "./model"
 import tokenizer "./tokenizer"
+import vk "./vk"
 
 // SPEECH_MAX_FRAMES bounds one speech response to 12 seconds (150 frames at
 // 12.5 Hz); the request context is usually tighter.
@@ -86,7 +87,11 @@ speak_run :: proc(
 	model.lfm3a_codec_sink_init(&sink, &session.projector, heap)
 	defer model.lfm3a_codec_sink_destroy(&sink)
 
-	session_reset(session)
+	vk_gen: model.LFM3A_Vk_Engine
+	vk_ready := false
+	defer if vk_ready {
+		model.lfm3a_vk_destroy(&vk_gen)
+	}
 	g := model.LFM3A_Gen {
 		w         = &session.weights,
 		depth     = &depth,
@@ -104,9 +109,16 @@ speak_run :: proc(
 		g.backend = .Vk
 		g.vk = &engine.exec
 		g.pool = &engine.pool
+		if verr := model.lfm3a_vk_init(&vk_gen, &engine.exec.ctx, &session.projector, &depth); verr != .None {
+			return {}, fmt.tprintf("cannot initialise the Vulkan speech generator: %s", vk.vk_error_string(verr))
+		}
+		vk_ready = true
+		g.vk_gen = &vk_gen
+		sink.vk_engine = &vk_gen
 	case:
 		return {}, "speech generation requires the LFM3 CPU or Vulkan engine"
 	}
+	session_reset(session)
 	generated, gen_ok := model.lfm3a_generate_prompt(&g, tokens, prompt, seed, max_slots, continuing, out_mode, heap)
 	if !gen_ok {
 		if sink.failed && sink.err != .None {

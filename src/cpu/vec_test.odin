@@ -395,3 +395,31 @@ depthwise_conv3x3_matches_scalar :: proc(t: ^testing.T) {
 	depthwise_conv3x3(got, src, kernel, gh, gw, channels)
 	expect_close(t, got, want, 1e-5, "depthwise_conv3x3")
 }
+
+@(test)
+vec_f64_accumulation_matches_scalar :: proc(t: ^testing.T) {
+	n :: 19
+	src := make([]f32, n)
+	defer delete(src)
+	fill_random(src, 53)
+	acc := make([]f64, n)
+	defer delete(acc)
+	for _ in 0 ..< 5 {
+		vec_add_f64_from_f32(acc, src)
+	}
+	want: [n]f64
+	for _ in 0 ..< 5 {
+		for value, i in src {
+			want[i] += f64(value)
+		}
+	}
+	for value, i in acc {
+		testing.expect_value(t, value, want[i])
+	}
+	out := make([]f32, n)
+	defer delete(out)
+	vec_f64_to_f32(out, acc[:])
+	for value, i in out {
+		testing.expect_value(t, value, f32(want[i]))
+	}
+}

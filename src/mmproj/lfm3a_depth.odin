@@ -253,13 +253,9 @@ lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits:
 				return .Bad_Metadata
 			}
 			cpu.embed_row(d.embd.data, d.embd.dtype, i*d.n_vocab + int(code), n, d.h[:n])
-			for j in 0..<n {
-				x[j] += d.h[j]
-			}
+			cpu.vec_add(x, x, d.h[:n])
 		} else {
-			for j in 0..<n {
-				x[j] += d.mask_embd[j]
-			}
+			cpu.vec_add(x, x, d.mask_embd[:n])
 		}
 	}
 
@@ -285,9 +281,7 @@ lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits:
 			cpu.sigmoid_mul_heads(d.mix[t*n:][:n], d.gate[t*d.n_head:][:d.n_head], d.n_head, hd)
 		}
 		linear(enc, d.h, b.attn_out, d.mix, cb, nil) or_return
-		for i in 0..<cb*n {
-			d.x[i] += d.h[i]
-		}
+		cpu.vec_add(d.x[:cb*n], d.x[:cb*n], d.h[:cb*n])
 
 		for t in 0..<cb {
 			cpu.rms_norm(d.h[t*n:][:n], d.x[t*n:][:n], b.ln2, d.eps)
@@ -298,9 +292,7 @@ lfm3a_depth_logits :: proc(d: ^LFM3A_Depth, hidden: []f32, codes: []i32, logits:
 		linear(enc, up, b.ffn_up, d.h, cb, nil) or_return
 		cpu.swiglu(ga, ga, up)
 		linear(enc, d.h, b.ffn_down, ga, cb, nil) or_return
-		for i in 0..<cb*n {
-			d.x[i] += d.h[i]
-		}
+		cpu.vec_add(d.x[:cb*n], d.x[:cb*n], d.h[:cb*n])
 	}
 
 	row_bytes := len(d.embd.data)/(cb*d.n_vocab)
@@ -333,13 +325,9 @@ lfm3a_depth_feedback :: proc(d: ^LFM3A_Depth, codes: []i32, out: []f32) -> Error
 			return .Bad_Metadata
 		}
 		cpu.embed_row(d.out_embd.data, d.out_embd.dtype, i*d.n_vocab + int(code), d.n_llm, d.row)
-		for j in 0..<d.n_llm {
-			acc[j] += f64(d.row[j])
-		}
+		cpu.vec_add_f64_from_f32(acc, d.row)
 	}
-	for j in 0..<d.n_llm {
-		out[j] = f32(acc[j])
-	}
+	cpu.vec_f64_to_f32(out, acc)
 	return .None
 }
 

@@ -16,6 +16,7 @@ link_spv conv_causal.spv "$SBC_DIR/conv_causal.sbc"
 compile_kernel activation
 link_spv situ.spv --entry=situ "$SBC_DIR/activation.sbc" "$SBC_DIR/norm_core.sbc"
 link_spv softcap.spv --entry=softcap "$SBC_DIR/activation.sbc" "$SBC_DIR/norm_core.sbc"
+link_spv act_quant.spv --entry=quantize_q8_0 "$SBC_DIR/activation.sbc" "$SBC_DIR/norm_core.sbc"
 
 # DFlash draft head: tap mix, Markov gate and draft logits.
 compile_kernel dflash

@@ -252,9 +252,7 @@ linear :: proc(enc: ^Encoder, dst: []f32, weight: cpu.Mat_Weight, x: []f32, n_ro
 		if bias != nil {
 			for t in 0..<count {
 				row := out[t*weight.rows:][:weight.rows]
-				for i in 0..<weight.rows {
-					row[i] += bias[i]
-				}
+				cpu.vec_add(row, row, bias[:weight.rows])
 			}
 		}
 	}

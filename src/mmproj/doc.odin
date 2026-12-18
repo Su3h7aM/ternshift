@@ -12,8 +12,10 @@ Files
     `lfm3a_fsq_frame` read the shared `[4, 2016]` FSQ level table,
     `lfm3a_polar_to_spectrum` converts codec log-magnitude/phase frames to a
     complex half-spectrum, `Istft` streams the centered Hann overlap-add
-    inverse STFT (n_fft 1280, hop 320, head padding, tail flush), and
-    `lfm3a_istft` decodes frame-major polar frames to 24 kHz mono `Pcm`.
+    inverse STFT (n_fft 1280, hop 320, head padding, tail flush) with an f32
+    real inverse DFT (256-point radix-2 transforms and a radix-5 combine,
+    precomputed twiddles) and SIMD windowing, and `lfm3a_istft` decodes
+    frame-major polar frames to 24 kHz mono `Pcm`.
   - lfm3a_codec.odin: the `lfm3a_gen` LiquidCodec speech decoder: loads its
     100 tensors from the mmproj generation part, decodes 12 FSQ codes per
     80 ms frame frame-major through the 8-block 512-wide transformer
