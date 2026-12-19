@@ -320,7 +320,8 @@ encode_inkling2v :: proc(
 	v := take(&buffers, n_pos*n, work) or_return
 	attn := take(&buffers, n_pos*n, work) or_return
 	ffn := take(&buffers, n_pos*cfg.n_ff, work) or_return
-	scores := take(&buffers, threads*n_pos, work) or_return
+	scores := take(&buffers, threads*ATTENTION_QUERY_BLOCK*n_pos, work) or_return
+	k_t := take(&buffers, n_pos*n, work) or_return
 
 	// to_heads copies token-major `src` into head-major `dst`, rotating each
 	// head when `rope` is set.
@@ -348,7 +349,8 @@ encode_inkling2v :: proc(
 		to_heads(k, tmp, cos_t, sin_t, n_pos, n_head, hd, true)
 		linear(&enc, tmp, b.attn_v, h, n_pos, b.attn_v_b) or_return
 		to_heads(v, tmp, cos_t, sin_t, n_pos, n_head, hd, false)
-		attention_full(attn, q, k, v, scores, n_pos, n_head, hd, p.pool)
+		transpose_keys_heads(k_t, k, n_pos, n_head, hd)
+		attention_full(attn, q, k, v, k_t, scores, n_pos, n_head, hd, p.pool)
 		linear(&enc, h, b.attn_out, attn, n_pos, b.attn_out_b) or_return
 		add_scaled(x, h, b.ls1_w, n)
 

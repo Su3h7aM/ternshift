@@ -229,7 +229,7 @@ tiled_mat_mul_matches_mat_vec :: proc(t: ^testing.T) {
 				for token in 0..<tokens {
 					mat_vec(want, weight, x[token*cols:(token+1)*cols], &scratch)
 					if AVX2_KERNELS && rows%8 == 0 && tokens >= 16 &&
-					   (dtype == .Q4_K || dtype == .Q5_K || dtype == .Q6_K) {
+					   (dtype == .Q4_K || dtype == .Q5_K || dtype == .Q6_K || dtype == .Q8_0) {
 						expect_close(t, inline[token*rows:][:rows], want, 2e-4, "packed mat_mul vs mat_vec")
 						continue
 					}

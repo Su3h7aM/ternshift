@@ -2,6 +2,7 @@ package cpu
 
 import "core:math"
 import "core:simd"
+import tensor "../tensor"
 
 // ---------------------------------------------------------------------------
 // RMSNorm
@@ -19,6 +20,14 @@ rms_norm :: proc(dst, src, weight: []f32, eps: f32) {
 
 	sum := f32(0)
 	i := 0
+	when AVX2_KERNELS {
+		acc8: simd.f32x8
+		for ; i+8 <= n; i += 8 {
+			v := simd.from_slice(simd.f32x8, src[i:])
+			acc8 += v*v
+		}
+		sum += simd.reduce_add_bisect(acc8)
+	}
 	acc: simd.f32x4
 	for ; i+4 <= n; i += 4 {
 		v := simd.from_slice(simd.f32x4, src[i:])
@@ -32,6 +41,17 @@ rms_norm :: proc(dst, src, weight: []f32, eps: f32) {
 	scale := 1.0/math.sqrt_f32(sum/f32(n) + eps)
 
 	i = 0
+	when AVX2_KERNELS {
+		scale_vec8 := simd.f32x8(scale)
+		for ; i+8 <= n; i += 8 {
+			v := simd.from_slice(simd.f32x8, src[i:])
+			w := simd.from_slice(simd.f32x8, weight[i:])
+			out := simd.to_array(v*scale_vec8*w)
+			#unroll for lane in 0..<8 {
+				dst[i+lane] = out[lane]
+			}
+		}
+	}
 	scale_vec := simd.f32x4(scale)
 	for ; i+4 <= n; i += 4 {
 		v := simd.from_slice(simd.f32x4, src[i:])
@@ -100,14 +120,24 @@ exp4 :: proc(x: simd.f32x4) -> simd.f32x4 {
 // Dot product of two f32 slices.
 vec_dot :: proc(a, b: []f32) -> f32 {
 	n := min(len(a), len(b))
-	acc := simd.f32x4(0)
 	i := 0
+	sum := f32(0)
+	when AVX2_KERNELS {
+		acc8 := simd.f32x8(0)
+		for ; i+8 <= n; i += 8 {
+			av := simd.from_slice(simd.f32x8, a[i:])
+			bv := simd.from_slice(simd.f32x8, b[i:])
+			acc8 += av * bv
+		}
+		sum += simd.reduce_add_bisect(acc8)
+	}
+	acc := simd.f32x4(0)
 	for ; i+4 <= n; i += 4 {
 		av := simd.from_slice(simd.f32x4, a[i:])
 		bv := simd.from_slice(simd.f32x4, b[i:])
 		acc += av * bv
 	}
-	sum := simd.reduce_add_bisect(acc)
+	sum += simd.reduce_add_bisect(acc)
 	for ; i < n; i += 1 {
 		sum += a[i] * b[i]
 	}
@@ -117,8 +147,19 @@ vec_dot :: proc(a, b: []f32) -> f32 {
 // dst[i] += scale * src[i].
 vec_axpy :: proc(dst, src: []f32, scale: f32) {
 	n := min(len(dst), len(src))
-	sv := simd.f32x4(scale)
 	i := 0
+	when AVX2_KERNELS {
+		sv8 := simd.f32x8(scale)
+		for ; i+8 <= n; i += 8 {
+			dv := simd.from_slice(simd.f32x8, dst[i:])
+			xv := simd.from_slice(simd.f32x8, src[i:])
+			out := simd.to_array(dv + xv * sv8)
+			#unroll for lane in 0..<8 {
+				dst[i+lane] = out[lane]
+			}
+		}
+	}
+	sv := simd.f32x4(scale)
 	for ; i+4 <= n; i += 4 {
 		dv := simd.from_slice(simd.f32x4, dst[i:])
 		xv := simd.from_slice(simd.f32x4, src[i:])
@@ -221,64 +262,125 @@ swiglu_simd :: proc(dst, gate, up: []f32) {
 // `n`-channel pixels. `kernel` is channel-major `[n][3][3]`.
 depthwise_conv3x3 :: proc(dst, src, kernel: []f32, gh, gw, n: int) {
 	assert(len(dst) >= gh*gw*n && len(src) >= gh*gw*n && len(kernel) >= 9*n)
-	zero := simd.f32x4(0)
-	c := 0
-	for ; c+4 <= n; c += 4 {
-		for y in 0..<gh {
-			for x in 0..<gw {
-				acc := zero
-				for ky in 0..<3 {
-					sy := y + ky - 1
-					if sy < 0 || sy >= gh {
-						continue
-					}
-					for kx in 0..<3 {
-						sx := x + kx - 1
-						if sx < 0 || sx >= gw {
+	when AVX2_KERNELS {
+		zero := simd.f32x8(0)
+		c := 0
+		for ; c+8 <= n; c += 8 {
+			weights: [9]simd.f32x8
+			for tap in 0..<9 {
+				weights[tap] = simd.f32x8{
+					kernel[(c+0)*9 + tap], kernel[(c+1)*9 + tap],
+					kernel[(c+2)*9 + tap], kernel[(c+3)*9 + tap],
+					kernel[(c+4)*9 + tap], kernel[(c+5)*9 + tap],
+					kernel[(c+6)*9 + tap], kernel[(c+7)*9 + tap],
+				}
+			}
+			for y in 0..<gh {
+				for x in 0..<gw {
+					acc := zero
+					for ky in 0..<3 {
+						sy := y + ky - 1
+						if sy < 0 || sy >= gh {
 							continue
 						}
-						tap := ky*3 + kx
-						row := simd.from_slice(simd.f32x4, src[(sy*gw + sx)*n + c:])
-						w := simd.f32x4 {
-							kernel[(c+0)*9 + tap], kernel[(c+1)*9 + tap],
-							kernel[(c+2)*9 + tap], kernel[(c+3)*9 + tap],
+						for kx in 0..<3 {
+							sx := x + kx - 1
+							if sx < 0 || sx >= gw {
+								continue
+							}
+							row := simd.from_slice(simd.f32x8, src[(sy*gw + sx)*n + c:])
+							acc += weights[ky*3 + kx] * row
 						}
-						acc += w * row
+					}
+					out := simd.to_array(acc)
+					base := (y*gw + x)*n + c
+					#unroll for lane in 0..<8 {
+						dst[base+lane] = out[lane]
 					}
 				}
-				out := simd.to_array(acc)
-				base := (y*gw + x)*n + c
-				dst[base+0] = out[0]
-				dst[base+1] = out[1]
-				dst[base+2] = out[2]
-				dst[base+3] = out[3]
 			}
 		}
-	}
-	for ; c < n; c += 1 {
-		for y in 0..<gh {
-			for x in 0..<gw {
-				acc := f32(0)
-				for ky in 0..<3 {
-					sy := y + ky - 1
-					if sy < 0 || sy >= gh {
-						continue
-					}
-					for kx in 0..<3 {
-						sx := x + kx - 1
-						if sx < 0 || sx >= gw {
+		for ; c < n; c += 1 {
+			for y in 0..<gh {
+				for x in 0..<gw {
+					acc := f32(0)
+					for ky in 0..<3 {
+						sy := y + ky - 1
+						if sy < 0 || sy >= gh {
 							continue
 						}
-						tap := ky*3 + kx
-						acc += kernel[c*9 + tap] * src[(sy*gw + sx)*n + c]
+						for kx in 0..<3 {
+							sx := x + kx - 1
+							if sx < 0 || sx >= gw {
+								continue
+							}
+							tap := ky*3 + kx
+							acc += kernel[c*9 + tap]*src[(sy*gw + sx)*n + c]
+						}
 					}
+					dst[(y*gw + x)*n + c] = acc
 				}
-				dst[(y*gw + x)*n + c] = acc
+			}
+		}
+	} else {
+		zero := simd.f32x4(0)
+		c := 0
+		for ; c+4 <= n; c += 4 {
+			for y in 0..<gh {
+				for x in 0..<gw {
+					acc := zero
+					for ky in 0..<3 {
+						sy := y + ky - 1
+						if sy < 0 || sy >= gh {
+							continue
+						}
+						for kx in 0..<3 {
+							sx := x + kx - 1
+							if sx < 0 || sx >= gw {
+								continue
+							}
+							tap := ky*3 + kx
+							row := simd.from_slice(simd.f32x4, src[(sy*gw + sx)*n + c:])
+							w := simd.f32x4 {
+								kernel[(c+0)*9 + tap], kernel[(c+1)*9 + tap],
+								kernel[(c+2)*9 + tap], kernel[(c+3)*9 + tap],
+							}
+							acc += w * row
+						}
+					}
+					out := simd.to_array(acc)
+					base := (y*gw + x)*n + c
+					dst[base+0] = out[0]
+					dst[base+1] = out[1]
+					dst[base+2] = out[2]
+					dst[base+3] = out[3]
+				}
+			}
+		}
+		for ; c < n; c += 1 {
+			for y in 0..<gh {
+				for x in 0..<gw {
+					acc := f32(0)
+					for ky in 0..<3 {
+						sy := y + ky - 1
+						if sy < 0 || sy >= gh {
+							continue
+						}
+						for kx in 0..<3 {
+							sx := x + kx - 1
+							if sx < 0 || sx >= gw {
+								continue
+							}
+							tap := ky*3 + kx
+							acc += kernel[c*9 + tap]*src[(sy*gw + sx)*n + c]
+						}
+					}
+					dst[(y*gw + x)*n + c] = acc
+				}
 			}
 		}
 	}
 }
-
 // `dst[i] = a[i] + b[i]`; `dst` may alias `a` or `b`.
 vec_add :: proc(dst, a, b: []f32) {
 	n := min(len(dst), min(len(a), len(b)))
@@ -412,22 +514,52 @@ vec_f64_to_f32 :: proc(dst: []f32, src: []f64) {
 
 // In-place SiLU over `x`. Each vector lane uses the scalar exp; the loop is
 // unrolled by four so the compiler keeps the lanes independent.
-silu_inplace :: proc(x: []f32) {
+silu_inplace_range :: proc(x: []f32) {
+	one := simd.f32x4(1.0)
 	i := 0
 	for ; i+4 <= len(x); i += 4 {
-		a := x[i+0]
-		b := x[i+1]
-		c := x[i+2]
-		d := x[i+3]
-		x[i+0] = a/(1.0 + math.exp_f32(-a))
-		x[i+1] = b/(1.0 + math.exp_f32(-b))
-		x[i+2] = c/(1.0 + math.exp_f32(-c))
-		x[i+3] = d/(1.0 + math.exp_f32(-d))
+		v := simd.from_slice(simd.f32x4, x[i:])
+		out := simd.to_array(v/(one + exp4(-v)))
+		x[i+0] = out[0]
+		x[i+1] = out[1]
+		x[i+2] = out[2]
+		x[i+3] = out[3]
 	}
 	for ; i < len(x); i += 1 {
 		v := x[i]
-		x[i] = v/(1.0 + math.exp_f32(-v))
+		x[i] = silu(v)
 	}
+}
+
+silu_inplace :: proc(x: []f32) {
+	silu_inplace_range(x)
+}
+
+@(private)
+Silu_Job :: struct {
+	x:        []f32,
+	per_item: int,
+}
+
+@(private)
+silu_pool_body :: proc(start, end, _: int, data: rawptr) {
+	job := (^Silu_Job)(data)
+	for item in start..<end {
+		lo := item*job.per_item
+		hi := min(lo + job.per_item, len(job.x))
+		silu_inplace_range(job.x[lo:hi])
+	}
+}
+
+silu_inplace_pooled :: proc(x: []f32, pool: ^tensor.Thread_Pool) {
+	ITEM :: 1024
+	items := (len(x) + ITEM - 1)/ITEM
+	if pool == nil || pool.num_threads <= 1 || items < pool.num_threads*2 {
+		silu_inplace_range(x)
+		return
+	}
+	job := Silu_Job{x = x, per_item = ITEM}
+	tensor.parallel_for(pool, items, rawptr(&job), silu_pool_body)
 }
 
 // dst[i] += src[i], vectorized.
@@ -464,5 +596,34 @@ bias_add_inplace :: proc(dst, bias: []f32) {
 gelu_erf_inplace :: proc(x: []f32) {
 	for &v in x {
 		v = f32(0.5*f64(v)*(1 + math.erf(f64(v)/math.SQRT_TWO)))
+	}
+}
+
+// Vectorized GELU(erf) with the Abramowitz-Stegun 7.1.26 erf approximation
+// (max error about 1.5e-7 before the fast exp) for encoder projectors.
+gelu_erf_simd_inplace :: proc(x: []f32) {
+	one := simd.f32x4(1.0)
+	half := simd.f32x4(0.5)
+	inv_sqrt2 := simd.f32x4(0.7071067811865476)
+	i := 0
+	for ; i+4 <= len(x); i += 4 {
+		v := simd.from_slice(simd.f32x4, x[i:])
+		z := v * inv_sqrt2
+		az := simd.abs(z)
+		t := one / (one + simd.f32x4(0.3275911)*az)
+		poly := ((((simd.f32x4(1.061405429)*t + simd.f32x4(-1.453152027))*t +
+			simd.f32x4(1.421413741))*t + simd.f32x4(-0.284496736))*t +
+			simd.f32x4(0.254829592))*t
+		erf_abs := one - poly*exp4(-(az*az))
+		e := simd.copysign(erf_abs, z)
+		out := simd.to_array(half*v*(one + e))
+		x[i+0] = out[0]
+		x[i+1] = out[1]
+		x[i+2] = out[2]
+		x[i+3] = out[3]
+	}
+	for ; i < len(x); i += 1 {
+		v := x[i]
+		x[i] = f32(0.5*f64(v)*(1 + math.erf(f64(v)/math.SQRT_TWO)))
 	}
 }

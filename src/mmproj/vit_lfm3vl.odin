@@ -1,6 +1,8 @@
 package mmproj
 
+import "core:fmt"
 import "core:math"
+import "core:time"
 import "core:mem"
 import cpu "../cpu"
 
@@ -105,11 +107,13 @@ encode_lfm3vl :: proc(
 	w := &p.lfm3vl
 	work := context.allocator
 	patch, merge, n := cfg.patch_size, cfg.spatial_merge_size, cfg.n_embd
+	prof := encoder_profile_begin()
 	patches, gh, gw, prep_err := lfm3vl_prepare_patches(p, img, work)
 	if prep_err != .None {
 		return {}, prep_err
 	}
 	defer delete(patches, work)
+	encoder_profile_mark(&prof, "prepare")
 	n_tok := gh*gw
 	n_head, n_head_kv := cfg.n_head, cfg.n_head_kv
 	group := n_head/n_head_kv
@@ -168,6 +172,7 @@ encode_lfm3vl :: proc(
 		cpu.rms_norm(x[t*n:][:n], x[t*n:][:n], w.embd_norm_w, cfg.eps)
 	}
 
+	encoder_profile_mark(&prof, "patch")
 	cos_t := take(&buffers, n_tok*half, work) or_return
 	sin_t := take(&buffers, n_tok*half, work) or_return
 	lfm3vl_rope_angles(cos_t, sin_t, gh, gw, hd, LFM3VL_ROPE_THETA)
@@ -178,9 +183,13 @@ encode_lfm3vl :: proc(
 	q := take(&buffers, n_tok*n, work) or_return
 	k := take(&buffers, n_tok*n, work) or_return
 	v := take(&buffers, n_tok*n, work) or_return
-	scores := take(&buffers, threads*n_tok, work) or_return
+	scores := take(&buffers, threads*ATTENTION_QUERY_BLOCK*n_tok, work) or_return
+	k_t := take(&buffers, n_tok*n, work) or_return
 
+	mix_block_ms, mix_ffn_ms, qkv_ms, qk_norm_ms, attn_ms, conv_ms, conv_lin_ms: f64
 	for &b in w.blocks {
+		block_start := time.tick_now()
+		t0 := block_start
 		for t in 0..<n_tok {
 			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, cfg.eps)
 		}
@@ -188,6 +197,11 @@ encode_lfm3vl :: proc(
 			// in_proj splits into (first, middle, third): first*third goes
 			// through the depthwise conv, then gates middle.
 			linear(&enc, wide, b.conv_in, h, n_tok, nil) or_return
+			if prof.enabled {
+				now := time.tick_now()
+				conv_lin_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 			for t in 0..<n_tok {
 				row := wide[t*3*n:]
 				for c in 0..<n {
@@ -205,9 +219,22 @@ encode_lfm3vl :: proc(
 					h[t*n + c] = row[n + c]*conv[t*n + c]
 				}
 			}
+			if prof.enabled {
+				now := time.tick_now()
+				conv_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 			linear(&enc, tmp, b.conv_out, h, n_tok, nil) or_return
+			if prof.enabled {
+				conv_lin_ms += time.duration_seconds(time.tick_diff(t0, time.tick_now()))*1000
+			}
 		} else {
 			linear(&enc, tmp, b.attn_q, h, n_tok, nil) or_return
+			if prof.enabled {
+				now := time.tick_now()
+				qkv_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 			for t in 0..<n_tok {
 				for head in 0..<n_head {
 					out := q[(head*n_tok + t)*hd:][:hd]
@@ -220,6 +247,11 @@ encode_lfm3vl :: proc(
 			}
 			// K and V are expanded to every query head of their group.
 			linear(&enc, wide, b.attn_k, h, n_tok, nil) or_return
+			if prof.enabled {
+				now := time.tick_now()
+				qk_norm_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 			for t in 0..<n_tok {
 				for kvh in 0..<n_head_kv {
 					head0 := kvh*group
@@ -235,16 +267,42 @@ encode_lfm3vl :: proc(
 				}
 			}
 			linear(&enc, wide, b.attn_v, h, n_tok, nil) or_return
+			if prof.enabled {
+				now := time.tick_now()
+				qk_norm_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 			for t in 0..<n_tok {
 				for head in 0..<n_head {
 					copy(v[(head*n_tok + t)*hd:][:hd], wide[t*n_kv + (head/group)*hd:][:hd])
 				}
 			}
-			attention_full(h, q, k, v, scores, n_tok, n_head, hd, p.pool)
+			if prof.enabled {
+				now := time.tick_now()
+				qk_norm_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
+			transpose_keys_heads(k_t, k, n_tok, n_head, hd)
+			attention_full(h, q, k, v, k_t, scores, n_tok, n_head, hd, p.pool)
+			if prof.enabled {
+				now := time.tick_now()
+				attn_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 			linear(&enc, tmp, b.attn_out, h, n_tok, nil) or_return
+			if prof.enabled {
+				now := time.tick_now()
+				qkv_ms += time.duration_seconds(time.tick_diff(t0, now))*1000
+				t0 = now
+			}
 		}
 		for i in 0..<len(x) {
 			x[i] += tmp[i]
+		}
+		if prof.enabled {
+			now := time.tick_now()
+			mix_block_ms += time.duration_seconds(time.tick_diff(block_start, now))*1000
+			block_start = now
 		}
 
 		for t in 0..<n_tok {
@@ -258,24 +316,38 @@ encode_lfm3vl :: proc(
 		for i in 0..<len(x) {
 			x[i] += tmp[i]
 		}
+		if prof.enabled {
+			mix_ffn_ms += time.duration_seconds(time.tick_diff(block_start, time.tick_now()))*1000
+		}
+	}
+	if prof.enabled {
+		fmt.eprintfln("encoder %-12s %.1f ms", "blocks_mix", mix_block_ms)
+		fmt.eprintfln("encoder %-12s %.1f ms", "blocks_ffn", mix_ffn_ms)
+		fmt.eprintfln("encoder %-12s %.1f ms", "qkv_proj", qkv_ms)
+		fmt.eprintfln("encoder %-12s %.1f ms", "qk_norm", qk_norm_ms)
+		fmt.eprintfln("encoder %-12s %.1f ms", "attention", attn_ms)
+		fmt.eprintfln("encoder %-12s %.1f ms", "conv_mix", conv_ms)
+		fmt.eprintfln("encoder %-12s %.1f ms", "conv_lin", conv_lin_ms)
 	}
 
+	encoder_profile_mark(&prof, "blocks")
 	// No post norm: projector LayerNorm, 2x2 merge, MLP.
 	for t in 0..<n_tok {
 		layer_norm(x[t*n:][:n], x[t*n:][:n], w.mm_norm_w, w.mm_norm_b, LFM3VL_PROJ_NORM_EPS)
 	}
 	merged := take(&buffers, n_merged*merged_cols, work) or_return
 	inkling2v_merge(merged, x, gh, gw, merge, n)
+	encoder_profile_mark(&prof, "ln_merge")
 	mid := take(&buffers, n_merged*hidden, work) or_return
 	linear(&enc, mid, w.mm0, merged, n_merged, w.mm0_b) or_return
-	for &value in mid {
-		value = gelu_erf(value)
-	}
+	cpu.gelu_erf_simd_inplace(mid)
+	encoder_profile_mark(&prof, "mm0_gelu")
 	embeddings := alloc_f32(n_merged*proj, allocator) or_return
 	if lerr := linear(&enc, embeddings, w.mm2, mid, n_merged, w.mm2_b); lerr != .None {
 		delete(embeddings, allocator)
 		return {}, lerr
 	}
+	encoder_profile_mark(&prof, "mm2")
 	return Encoded_Image{
 		embeddings = embeddings,
 		n_tokens = n_merged,

@@ -340,12 +340,14 @@ Mat_Mul_Job :: struct {
 	blocks_q8_0:    int,
 	n_tokens:       int,
 	row_tiles:      int,
+	full_token_tiles: int,
+	full_tiles:       int,
 }
 
 @(private)
 mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Mat_Mul_Job)(user_data)
-	full_end := min(end, (job.n_tokens/MAT_TOKENS_PER_TILE)*job.row_tiles)
+	full_end := min(end, job.full_tiles)
 	if start < full_end {
 		mat_mul_tiles(job, start, full_end, MAT_TOKENS_PER_TILE)
 	}
@@ -366,8 +368,14 @@ mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 	rows := job.weight.rows
 	for tile in start..<end {
-		n0 := (tile%job.row_tiles)*MAT_ROWS_PER_TILE
-		m0 := (tile/job.row_tiles)*MAT_TOKENS_PER_TILE
+		n0, m0: int
+		if tile < job.full_tiles {
+			n0 = (tile/job.full_token_tiles)*MAT_ROWS_PER_TILE
+			m0 = (tile%job.full_token_tiles)*MAT_TOKENS_PER_TILE
+		} else {
+			n0 = (tile-job.full_tiles)*MAT_ROWS_PER_TILE
+			m0 = job.full_token_tiles*MAT_TOKENS_PER_TILE
+		}
 		count := min(MAT_ROWS_PER_TILE, rows-n0)
 		lane_count := min(TL, job.n_tokens-m0)
 		acts: [TL][]f32
@@ -432,6 +440,25 @@ when AVX2_KERNELS {
 		work := Packed_Job{mat = job}
 		tensor.parallel_for(pool, job.weight.rows/8, rawptr(&work), packed_k_body)
 	}
+
+	@(private = "file")
+	packed_q8_body :: proc(_: int, _: int, _: int, data: rawptr) {
+		work := cast(^Packed_Job)data
+		job := work.mat
+		for {
+			row := intrinsics.atomic_add_explicit(&work.next, 8, .Relaxed)
+			if row >= job.weight.rows {
+				return
+			}
+			packed_q8_rows(job, job.weight, job.dst, row)
+		}
+	}
+
+	@(private = "file")
+	packed_q8_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
+		work := Packed_Job{mat = job}
+		tensor.parallel_for(pool, job.weight.rows/8, rawptr(&work), packed_q8_body)
+	}
 }
 
 @(private)
@@ -441,6 +468,11 @@ mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 		   (job.weight.dtype == .Q4_K || job.weight.dtype == .Q5_K || job.weight.dtype == .Q6_K) &&
 		   (job.dst_pair == nil || job.weight_pair.dtype == .Q4_K || job.weight_pair.dtype == .Q5_K || job.weight_pair.dtype == .Q6_K) {
 			packed_k_dispatch(job, pool)
+			return
+		}
+		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_q8_0 <= PACKED_Q8_BLOCKS &&
+		   job.weight.dtype == .Q8_0 && job.dst_pair == nil {
+			packed_q8_dispatch(job, pool)
 			return
 		}
 	}
@@ -476,6 +508,8 @@ mat_mul_pair_prepared :: proc(
 		blocks_k = tensor.dtype_block_count(.Q8_K, cols),
 		blocks_q8_0 = tensor.dtype_block_count(.Q8_0, cols),
 		n_tokens = n_tokens, row_tiles = (weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE,
+		full_token_tiles = n_tokens/MAT_TOKENS_PER_TILE,
+		full_tiles = (n_tokens/MAT_TOKENS_PER_TILE)*((weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE),
 	}
 	mat_mul_dispatch(&job, pool)
 }
@@ -680,6 +714,8 @@ mat_mul_prepared :: proc(
 		blocks_q8_0 = blocks_q8_0,
 		n_tokens    = n_tokens,
 		row_tiles   = (weight.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE,
+		full_token_tiles = n_tokens/MAT_TOKENS_PER_TILE,
+		full_tiles = (n_tokens/MAT_TOKENS_PER_TILE)*((weight.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE),
 	}
 	mat_mul_dispatch(&job, pool)
 }

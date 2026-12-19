@@ -56,6 +56,12 @@ The projector type is read from `clip.projector_type`, falling back to
 a vision encoder, an audio encoder or both. Audio configs are parsed so audio
 projectors can be inspected; encoding audio returns `.Unsupported_Encoder`.
 
+Debug timing
+Setting `TERNSHIFT_ENCODER_PROFILE=1` makes `encode_image`/`encode_audio` print
+per-stage millisecond timings to stderr (prepare, blocks, projector; mel and
+downsampler stages for audio). The flag is off by default and does not change
+encoder output.
+
 Weights
 Matrices stay in their stored format (F32, F16, BF16, Q8_0 or any other dtype
 `cpu.mat_mul` supports) and are views into the GGUF mapping. Small vectors

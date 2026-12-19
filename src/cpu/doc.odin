@@ -17,8 +17,9 @@
 // On AVX2, packed_k_amd64.odin interleaves eight Q4_K, Q5_K or Q6_K rows in
 // worker-local storage for at least 16 tokens, whole eight-row tiles and
 // up to 8192 columns. Short or ragged jobs retain the original reduction. The
-// integer codes, scales and minima retain their stored values.
-// Four Q8_K activations share each load. Each signed 16-bit partial sum
+// integer codes, scales and minima retain their stored values. The same tile
+// interleaves eight Q8_0 rows against four Q8_0 activations without changing
+// any stored weight value. Four Q8_K activations share each load. Each signed 16-bit partial sum
 // covers at most 16 Q4_K, 8 Q5_K or 4 Q6_K products before widening, so
 // even the largest codes times -128 fit. Products and minimum corrections
 // accumulate separately. Changing the reduction order can affect rounding.

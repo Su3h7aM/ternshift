@@ -1,14 +1,50 @@
 package mmproj
 
+import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
+import "core:simd"
+import "core:slice"
+import "core:time"
 import cpu "../cpu"
 import tensor "../tensor"
 
 // LINEAR_CHUNK is the number of token rows one `cpu.mat_mul` call processes.
 // It bounds the activation scratch independently of the image size.
 @(private)
-LINEAR_CHUNK :: 256
+LINEAR_CHUNK :: 2048
+
+
+// Encoder_Profile is the opt-in per-stage timing hook enabled by
+// TERNSHIFT_ENCODER_PROFILE. It prints stage milliseconds to stderr when set;
+// when unset it costs one environment lookup per encode.
+@(private)
+Encoder_Profile :: struct {
+	enabled: bool,
+	last:    time.Tick,
+}
+
+@(private)
+encoder_profile_begin :: proc() -> Encoder_Profile {
+	p: Encoder_Profile
+	if os.get_env("TERNSHIFT_ENCODER_PROFILE", context.temp_allocator) != "" {
+		p.enabled = true
+		p.last = time.tick_now()
+	}
+	return p
+}
+
+@(private)
+encoder_profile_mark :: proc(p: ^Encoder_Profile, label: string) {
+	if !p.enabled {
+		return
+	}
+	now := time.tick_now()
+	ms := time.duration_seconds(time.tick_diff(p.last, now))*1000
+	p.last = now
+	fmt.eprintfln("encoder %-12s %.1f ms", label, ms)
+}
 
 // encoded_image_destroy releases the embeddings. Destroying a zero value is a
 // no-op.
@@ -174,11 +210,13 @@ rope_neox_apply :: proc(v, cos_row, sin_row: []f32) {
 	}
 }
 
-// Attention_Job holds the head-major Q, K and V (`[n_head][n_tokens][head_dim]`)
-// and one score row per pool thread.
+// Attention_Job holds the head-major Q, K and V (`[n_head][n_tokens][head_dim]`),
+// the dim-major transposed K (`[n_head][head_dim][n_tokens]`) and one score
+// block per pool thread.
 @(private)
 Attention_Job :: struct {
 	q, k, v:  []f32,
+	k_t:      []f32,
 	out:      []f32,
 	scores:   []f32,
 	n_tokens: int,
@@ -187,49 +225,145 @@ Attention_Job :: struct {
 	scale:    f32,
 }
 
+// ATTENTION_QUERY_BLOCK is the number of query tokens a work item attends
+// together for one head. Each K/V row is read once per block instead of once
+// per query, which keeps the working set in L1/L2.
+@(private)
+ATTENTION_QUERY_BLOCK :: 8
+
+@(private)
+attention_block_count :: proc(n_tokens: int) -> int {
+	return (n_tokens + ATTENTION_QUERY_BLOCK - 1)/ATTENTION_QUERY_BLOCK
+}
+
+// transpose_keys_heads converts head-major token-major K into
+// [head][head_dim][n_tokens], so attention can evaluate eight keys per FMA.
+@(private)
+transpose_keys_heads :: proc(dst, src: []f32, n_tokens, n_head, head_dim: int) {
+	assert(len(dst) >= n_tokens*n_head*head_dim && len(src) >= n_tokens*n_head*head_dim)
+	for h in 0..<n_head {
+		src_head := src[h*n_tokens*head_dim:]
+		dst_head := dst[h*head_dim*n_tokens:][:head_dim*n_tokens]
+		for t in 0..<n_tokens {
+			row := src_head[t*head_dim:][:head_dim]
+			for d in 0..<head_dim {
+				dst_head[d*n_tokens + t] = row[d]
+			}
+		}
+	}
+}
+
 @(private)
 attention_body :: proc(start, end, thread_idx: int, user_data: rawptr) {
 	job := (^Attention_Job)(user_data)
 	n, hd := job.n_tokens, job.head_dim
-	scores := job.scores[thread_idx*n:][:n]
+	blocks := attention_block_count(n)
+	scores := job.scores[thread_idx*ATTENTION_QUERY_BLOCK*n:][:ATTENTION_QUERY_BLOCK*n]
+	fast := hd%8 == 0
+	scale_vec := simd.f32x8(job.scale)
 	for item in start..<end {
-		h := item/n
-		i := item%n
-		q := job.q[(h*n + i)*hd:][:hd]
+		h := item/blocks
+		block := item%blocks
+		i0 := block*ATTENTION_QUERY_BLOCK
+		qb := min(ATTENTION_QUERY_BLOCK, n - i0)
 		keys := job.k[h*n*hd:]
 		values := job.v[h*n*hd:]
-		for j in 0..<n {
-			key := keys[j*hd:][:hd]
-			scores[j] = cpu.vec_dot(q, key)*job.scale
+		kt := job.k_t[h*hd*n:][:hd*n]
+		if fast {
+			for j := 0; j < n; j += 8 {
+				if j+8 <= n {
+					acc: [ATTENTION_QUERY_BLOCK]simd.f32x8
+					for d in 0..<hd {
+						kv := simd.from_slice(simd.f32x8, kt[d*n + j:])
+						for q in 0..<qb {
+							qrow := job.q[(h*n + i0 + q)*hd:]
+							acc[q] += kv * simd.f32x8(qrow[d])
+						}
+					}
+					for q in 0..<qb {
+						row := scores[q*n + j:][:8]
+						out := simd.to_array(acc[q]*scale_vec)
+						for lane in 0..<8 {
+							row[lane] = out[lane]
+						}
+					}
+				} else {
+					for q in 0..<qb {
+						qrow := job.q[(h*n + i0 + q)*hd:]
+						for jj in j..<n {
+							scores[q*n + jj] = cpu.vec_dot(qrow, keys[jj*hd:][:hd])*job.scale
+						}
+					}
+				}
+			}
+		} else {
+			for q in 0..<qb {
+				qrow := job.q[(h*n + i0 + q)*hd:]
+				srow := scores[q*n:][:n]
+				for j in 0..<n {
+					srow[j] = cpu.vec_dot(qrow, keys[j*hd:][:hd])*job.scale
+				}
+			}
 		}
-		total := cpu.exp_max_inplace(scores[:n])
-		out := job.out[i*job.n_head*hd + h*hd:][:hd]
-		for d in 0..<hd {
-			out[d] = 0
+		for q in 0..<qb {
+			srow := scores[q*n:][:n]
+			total := cpu.exp_max_inplace(srow)
+			inv := 1/total
+			for j in 0..<n {
+				srow[j] *= inv
+			}
 		}
-		inv := 1/total
-		for j in 0..<n {
-			value := values[j*hd:][:hd]
-			cpu.vec_axpy(out, value, scores[j]*inv)
+		for q in 0..<qb {
+			out := job.out[(i0+q)*job.n_head*hd + h*hd:][:hd]
+			for d in 0..<hd {
+				out[d] = 0
+			}
+		}
+		if fast {
+			for j in 0..<n {
+				value := values[j*hd:][:hd]
+				for q in 0..<qb {
+					out := job.out[(i0+q)*job.n_head*hd + h*hd:][:hd]
+					w := scores[q*n + j]
+					wv := simd.f32x8(w)
+					for d := 0; d < hd; d += 8 {
+						ov := simd.from_slice(simd.f32x8, out[d:])
+						vv := simd.from_slice(simd.f32x8, value[d:])
+						res := simd.to_array(simd.fma(vv, wv, ov))
+						for lane in 0..<8 {
+							out[d+lane] = res[lane]
+						}
+					}
+				}
+			}
+		} else {
+			for j in 0..<n {
+				value := values[j*hd:][:hd]
+				for q in 0..<qb {
+					out := job.out[(i0+q)*job.n_head*hd + h*hd:][:hd]
+					cpu.vec_axpy(out, value, scores[q*n + j])
+				}
+			}
 		}
 	}
 }
 
 // attention_full runs bidirectional multi-head attention over all tokens.
 // `q`, `k` and `v` are head-major; `out` is token-major `[n_tokens][n_head*head_dim]`.
-// `scores` must hold `n_tokens` floats per pool thread.
+// `k_t` holds head-dim-major transposed K from transpose_keys_heads.
+// `scores` must hold `ATTENTION_QUERY_BLOCK * n_tokens` floats per pool thread.
 @(private)
 attention_full :: proc(
-	out, q, k, v, scores: []f32,
+	out, q, k, v, k_t, scores: []f32,
 	n_tokens, n_head, head_dim: int,
 	pool: ^tensor.Thread_Pool,
 ) {
 	job := Attention_Job {
-		q = q, k = k, v = v, out = out, scores = scores,
+		q = q, k = k, v = v, k_t = k_t, out = out, scores = scores,
 		n_tokens = n_tokens, n_head = n_head, head_dim = head_dim,
 		scale = 1/math.sqrt(f32(head_dim)),
 	}
-	tensor.parallel_for(pool, n_head*n_tokens, rawptr(&job), attention_body)
+	tensor.parallel_for(pool, n_head*attention_block_count(n_tokens), rawptr(&job), attention_body)
 }
 
 // Encoder is the per-call workspace of one `encode_image`.
@@ -261,11 +395,14 @@ linear :: proc(enc: ^Encoder, dst: []f32, weight: cpu.Mat_Weight, x: []f32, n_ro
 
 @(private)
 alloc_f32 :: proc(n: int, allocator: mem.Allocator) -> ([]f32, Error) {
-	buf, err := make([]f32, n, allocator)
+	if n == 0 {
+		return nil, .None
+	}
+	raw, err := mem.alloc_bytes_non_zeroed(n*size_of(f32), align_of(f32), allocator)
 	if err != nil {
 		return nil, .Out_Of_Memory
 	}
-	return buf, .None
+	return slice.reinterpret([]f32, raw), .None
 }
 
 // encode_image runs the projector's vision encoder on `img` and returns the
@@ -395,7 +532,8 @@ encode_qwen3vl :: proc(
 	v := take(&buffers, n_tok*n, work) or_return
 	attn := take(&buffers, n_tok*n, work) or_return
 	ffn := take(&buffers, n_tok*cfg.n_ff, work) or_return
-	scores := take(&buffers, threads*n_tok, work) or_return
+	scores := take(&buffers, threads*ATTENTION_QUERY_BLOCK*n_tok, work) or_return
+	k_t := take(&buffers, n_tok*n, work) or_return
 
 	for &b in w.blocks {
 		for t in 0..<n_tok {
@@ -413,7 +551,8 @@ encode_qwen3vl :: proc(
 				rope_neox_apply(k[dst:][:hd], cos_t[t*half:][:half], sin_t[t*half:][:half])
 			}
 		}
-		attention_full(attn, q, k, v, scores, n_tok, n_head, hd, p.pool)
+		transpose_keys_heads(k_t, k, n_tok, n_head, hd)
+		attention_full(attn, q, k, v, k_t, scores, n_tok, n_head, hd, p.pool)
 		linear(&enc, h, b.attn_out, attn, n_tok, b.attn_out_b) or_return
 		for i in 0..<len(x) {
 			x[i] += h[i]

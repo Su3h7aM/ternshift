@@ -8,6 +8,10 @@ import "core:simd/x86"
 when AVX2_KERNELS {
 	@(private)
 	PACKED_K_BLOCKS :: 32
+	// Q8_0 blocks are 32 elements, so the same 8192-column ceiling gives 256
+	// blocks per packed panel.
+	@(private)
+	PACKED_Q8_BLOCKS :: 256
 
 	@(private = "file")
 	Packed_K :: struct {
@@ -15,6 +19,15 @@ when AVX2_KERNELS {
 		scales:         [16][8]i32,
 		mins:           [4][8][2]i16,
 		scale, minimum: [8]f32,
+	}
+
+	@(private = "file")
+	Packed_Q8 :: struct {
+		// codes[part] holds the 4-byte (part) slice of each of eight rows,
+		// one row per 32-bit lane, with signed codes biased by +128 so the
+		// first maddubs operand is unsigned.
+		codes: [8]x86.__m256i,
+		scale: [8]f32,
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
@@ -132,6 +145,87 @@ when AVX2_KERNELS {
 					}
 				}
 			}
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	pack_q8_rows :: proc(packed: []Packed_Q8, weights: [^]quant.Block_Q8_0) {
+		for &block, index in packed {
+			words: [8]x86.__m256i
+			scale: [8]f32
+			for lane in 0 ..< 8 {
+				source := &weights[lane * len(packed) + index]
+				words[lane] = x86._mm256_loadu_si256(cast(^x86.__m256i)&source.qs[0])
+				scale[lane] = quant.f16_to_f32(source.d)
+			}
+			block.codes = transpose_words(words)
+			block.scale = scale
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	packed_q8_tile :: proc(
+		packed: []Packed_Q8,
+		acts: [^]quant.Block_Q8_0,
+		dst: []f32,
+		rows: int,
+	) {
+		ones16 := x86._mm256_set1_epi16(1)
+		acc: [4]x86.__m256
+		zero := x86._mm256_setzero_ps()
+		#unroll for token in 0 ..< 4 {
+			acc[token] = zero
+		}
+		for &block, index in packed {
+			sums: [4]x86.__m256i
+			#unroll for token in 0 ..< 4 {
+				sums[token] = x86._mm256_setzero_si256()
+			}
+			#unroll for part in 0 ..< 8 {
+				codes := block.codes[part]
+				abs_codes := x86._mm256_sign_epi8(codes, codes)
+				#unroll for token in 0 ..< 4 {
+					word := intrinsics.unaligned_load(
+						cast(^i32)&acts[token * len(packed) + index].qs[part * 4],
+					)
+					signed_act := x86._mm256_sign_epi8(x86._mm256_set1_epi32(word), codes)
+					pairs := x86._mm256_maddubs_epi16(abs_codes, signed_act)
+					sums[token] = x86._mm256_add_epi32(
+						sums[token],
+						x86._mm256_madd_epi16(pairs, ones16),
+					)
+				}
+			}
+			scale_vec := x86._mm256_loadu_ps(&block.scale[0])
+			#unroll for token in 0 ..< 4 {
+				act := &acts[token * len(packed) + index]
+				d := quant.f16_to_f32(act.d)
+				scale := x86._mm256_mul_ps(scale_vec, x86._mm256_set1_ps(d))
+				acc[token] = x86._mm256_fmadd_ps(
+					scale,
+					x86._mm256_cvtepi32_ps(sums[token]),
+					acc[token],
+				)
+			}
+		}
+		#unroll for token in 0 ..< 4 {
+			x86._mm256_storeu_ps(&dst[token * rows], acc[token])
+		}
+	}
+
+	@(private)
+	packed_q8_rows :: proc(job: ^Mat_Mul_Job, weight: Mat_Weight, dst: []f32, row: int) {
+		buffer: [PACKED_Q8_BLOCKS]Packed_Q8 = ---
+		packed := buffer[:job.blocks_q8_0]
+		pack_q8_rows(packed, cast([^]quant.Block_Q8_0)&weight.data[row * job.blocks_q8_0 * size_of(quant.Block_Q8_0)])
+		for token := 0; token < job.n_tokens; token += 4 {
+			first := min(token, job.n_tokens - 4)
+			packed_q8_tile(
+				packed,
+				cast([^]quant.Block_Q8_0)&job.q8_0[first * job.blocks_q8_0],
+				dst[first * weight.rows + row:],
+				weight.rows,
+			)
 		}
 	}
 

@@ -587,13 +587,15 @@ test_attention_full :: proc(t: ^testing.T) {
 	k := make([]f32, n_tok*n_head*hd)
 	v := make([]f32, n_tok*n_head*hd)
 	out := make([]f32, n_tok*n_head*hd)
-	scores := make([]f32, n_tok)
+	scores := make([]f32, ATTENTION_QUERY_BLOCK*n_tok)
+	k_t := make([]f32, len(k))
 	defer {
 		delete(q)
 		delete(k)
 		delete(v)
 		delete(out)
 		delete(scores)
+		delete(k_t)
 	}
 	for &x, i in q {
 		x = f32(i % 5)
@@ -602,7 +604,8 @@ test_attention_full :: proc(t: ^testing.T) {
 		x = f32(i)
 	}
 	// Equal keys: every query averages the values of its head.
-	attention_full(out, q, k, v, scores, n_tok, n_head, hd, nil)
+	transpose_keys_heads(k_t, k, n_tok, n_head, hd)
+	attention_full(out, q, k, v, k_t, scores, n_tok, n_head, hd, nil)
 	for tok in 0..<n_tok {
 		for h in 0..<n_head {
 			for d in 0..<hd {
@@ -619,7 +622,8 @@ test_attention_full :: proc(t: ^testing.T) {
 		q[d] = 10
 		k[2*hd + d] = 10
 	}
-	attention_full(out, q, k, v, scores, n_tok, n_head, hd, nil)
+	transpose_keys_heads(k_t, k, n_tok, n_head, hd)
+	attention_full(out, q, k, v, k_t, scores, n_tok, n_head, hd, nil)
 	for d in 0..<hd {
 		testing.expect(t, abs(out[d] - v[2*hd + d]) < 1e-4)
 	}

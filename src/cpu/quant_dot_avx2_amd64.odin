@@ -741,7 +741,7 @@ when AVX2_KERNELS {
 
 	// Signed byte pairs through the sign trick, so the signed codebook entries
 	// multiply correctly; `maddubs` needs the first operand unsigned.
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	mul_add_i8 :: #force_inline proc "c" (a, b: x86.__m256i) -> x86.__m256i {
 		ax := x86._mm256_sign_epi8(a, a)
 		sb := x86._mm256_sign_epi8(b, a)
