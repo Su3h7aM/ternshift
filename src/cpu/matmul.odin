@@ -342,14 +342,47 @@ Mat_Mul_Job :: struct {
 	row_tiles:      int,
 	full_token_tiles: int,
 	full_tiles:       int,
+	// Pool width for this dispatch (1 when the caller runs it inline) and the
+	// shared tile cursors the workers advance to claim their next chunk.
+	threads:        int,
+	next_full:      i32,
+	next_tail:      i32,
 }
+
+@(private)
+TILE_CHUNK :: 4
 
 @(private)
 mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Mat_Mul_Job)(user_data)
-	full_end := min(end, job.full_tiles)
+	total_tiles := job.row_tiles*((job.n_tokens + MAT_TOKENS_PER_TILE - 1)/MAT_TOKENS_PER_TILE)
+	full_end := job.full_tiles
+	if job.threads > 1 {
+		for {
+			base := int(intrinsics.atomic_add_explicit(&job.next_full, TILE_CHUNK, .Relaxed))
+			if base >= full_end {
+				break
+			}
+			mat_mul_tiles(job, base, min(base+TILE_CHUNK, full_end), MAT_TOKENS_PER_TILE)
+		}
+		for {
+			base := int(intrinsics.atomic_add_explicit(&job.next_tail, TILE_CHUNK, .Relaxed))
+			if base >= total_tiles {
+				break
+			}
+			tail_end := min(base+TILE_CHUNK, total_tiles)
+			switch job.n_tokens%MAT_TOKENS_PER_TILE {
+			case 1: mat_mul_tiles(job, base, tail_end, 1)
+			case 2: mat_mul_tiles(job, base, tail_end, 2)
+			case 3, 4: mat_mul_tiles(job, base, tail_end, 4)
+			case 5, 6, 7: mat_mul_tiles(job, base, tail_end, MAT_TOKENS_PER_TILE)
+			case: unreachable()
+			}
+		}
+		return
+	}
 	if start < full_end {
-		mat_mul_tiles(job, start, full_end, MAT_TOKENS_PER_TILE)
+		mat_mul_tiles(job, start, min(end, full_end), MAT_TOKENS_PER_TILE)
 	}
 	if full_end == end {
 		return
@@ -480,8 +513,12 @@ mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 	tiles := job.row_tiles*token_tiles
 	streamed := job.weight.rows*(job.row_bytes + job.row_bytes_pair)*token_tiles
 	if pool_can_parallelize(pool, tiles, streamed) {
+		job.threads = pool.num_threads
+		job.next_full = 0
+		job.next_tail = i32(job.full_tiles)
 		tensor.parallel_for(pool, tiles, rawptr(job), mat_mul_body)
 	} else {
+		job.threads = 1
 		mat_mul_body(0, tiles, 0, rawptr(job))
 	}
 }
@@ -720,6 +757,164 @@ mat_mul_prepared :: proc(
 	mat_mul_dispatch(&job, pool)
 }
 
+@(private)
+MAT_VEC_GROUP_MAX :: 4
+
+@(private)
+Mat_Vec_Group_Job :: struct {
+	weights:   [MAT_VEC_GROUP_MAX]Mat_Weight,
+	dsts:      [MAT_VEC_GROUP_MAX][]f32,
+	row_bytes: [MAT_VEC_GROUP_MAX]int,
+	tiles:     [MAT_VEC_GROUP_MAX]int,
+	count:     int,
+	x:         []f32,
+	q8_k:      []quant.Block_Q8_K,
+	q8_0:      []quant.Block_Q8_0,
+	cols:      int,
+	threads:   int,
+	next:      i32,
+}
+
+@(private)
+mat_vec_group_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Mat_Vec_Group_Job)(user_data)
+	acts := [1][]f32{job.x[:job.cols]}
+	q8_k := [1][]quant.Block_Q8_K{job.q8_k}
+	q8_0 := [1][]quant.Block_Q8_0{job.q8_0}
+	if job.threads > 1 {
+		for {
+			base := int(intrinsics.atomic_add_explicit(&job.next, TILE_CHUNK, .Relaxed))
+			total := 0
+			for w in 0..<job.count {
+				total += job.tiles[w]
+			}
+			if base >= total {
+				break
+			}
+			stop := min(base+TILE_CHUNK, total)
+			for t in base..<stop {
+				g := t
+				seg := 0
+				for seg < job.count && g >= job.tiles[seg] {
+					g -= job.tiles[seg]
+					seg += 1
+				}
+				if seg >= job.count {
+					break
+				}
+				weight := job.weights[seg]
+				n0 := g*MAT_ROWS_PER_TILE
+				count := min(MAT_ROWS_PER_TILE, weight.rows-n0)
+				out: [MAT_ROWS_PER_TILE][1]f32
+				dot_row_group(weight, job.row_bytes[seg], n0, acts, q8_k, q8_0, &out)
+				for r in 0..<count {
+					job.dsts[seg][n0+r] = out[r][0]
+				}
+			}
+		}
+		return
+	}
+	for t in start..<end {
+		g := t
+		seg := 0
+		for seg < job.count && g >= job.tiles[seg] {
+			g -= job.tiles[seg]
+			seg += 1
+		}
+		if seg >= job.count {
+			break
+		}
+		weight := job.weights[seg]
+		n0 := g*MAT_ROWS_PER_TILE
+		count := min(MAT_ROWS_PER_TILE, weight.rows-n0)
+		out: [MAT_ROWS_PER_TILE][1]f32
+		dot_row_group(weight, job.row_bytes[seg], n0, acts, q8_k, q8_0, &out)
+		for r in 0..<count {
+			job.dsts[seg][n0+r] = out[r][0]
+		}
+	}
+}
+
+// Four matrix-vector products that share the same input vector. The
+// activation is quantized once and the tiles of all four projections share one
+// pool dispatch, which is the LFM3 attention q/k/v/gate shape.
+mat_vec4 :: proc(
+	dst0, dst1, dst2, dst3: []f32,
+	weight0, weight1, weight2, weight3: Mat_Weight,
+	x: []f32,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) -> Matmul_Error {
+	weights := [MAT_VEC_GROUP_MAX]Mat_Weight{weight0, weight1, weight2, weight3}
+	dsts := [MAT_VEC_GROUP_MAX][]f32{dst0, dst1, dst2, dst3}
+	validate_weight(weight0)
+	validate_weight(weight1)
+	validate_weight(weight2)
+	validate_weight(weight3)
+	assert(scratch != nil, "scratch must not be nil")
+	cols := weight0.cols
+	assert(len(x) >= cols, "x is too short")
+	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
+	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
+	assert(scratch.max_cols >= cols, "scratch was sized for fewer columns")
+	assert(scratch.max_rows >= 1, "scratch must have at least one row")
+	need_k := false
+	need_q8_0 := false
+	for w, i in weights {
+		assert(w.cols == cols, "grouped weights must share the input width")
+		assert(len(dsts[i]) >= w.rows, "destination is too small")
+		kind, err := activation_kind(w.dtype)
+		if err != .None {
+			return err
+		}
+		if kind == .Q8_K {
+			need_k = true
+		} else if kind == .Q8_0 {
+			need_q8_0 = true
+		}
+	}
+	if cols == 0 {
+		return .None
+	}
+	if need_k {
+		assert(blocks_k <= len(scratch.q8_k), "scratch Q8_K buffer is too small")
+		quantize_row_q8_k_fast(x, scratch.q8_k[:blocks_k])
+	}
+	if need_q8_0 {
+		assert(blocks_q8_0 <= len(scratch.q8_0), "scratch Q8_0 buffer is too small")
+		quantize_row_q8_0_fast(x, scratch.q8_0[:blocks_q8_0])
+	}
+	job := Mat_Vec_Group_Job {
+		weights = weights,
+		dsts = dsts,
+		count = MAT_VEC_GROUP_MAX,
+		x = x,
+		q8_k = scratch.q8_k[:blocks_k],
+		q8_0 = scratch.q8_0[:blocks_q8_0],
+		cols = cols,
+	}
+	total_tiles := 0
+	streamed := 0
+	for w, i in weights {
+		job.row_bytes[i] = weight_row_bytes(w)
+		job.tiles[i] = (w.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE
+		total_tiles += job.tiles[i]
+		streamed += w.rows*job.row_bytes[i]
+	}
+	if total_tiles == 0 {
+		return .None
+	}
+	if pool_can_parallelize(pool, total_tiles, streamed) {
+		job.threads = pool.num_threads
+		job.next = 0
+		tensor.parallel_for(pool, total_tiles, rawptr(&job), mat_vec_group_body)
+	} else {
+		job.threads = 1
+		mat_vec_group_body(0, total_tiles, 0, rawptr(&job))
+	}
+	return .None
+}
+
 // Quantized matrix-vector product: `dst[n] = dot(weight_row[n], x)`.
 //
 // Equivalent to mat_mul with one token, with the activation vector quantized
@@ -749,6 +944,9 @@ Mat_Pair_Job :: struct {
 	row_bytes_a: int,
 	row_bytes_b: int,
 	row_tiles:   int,
+	threads:     int,
+	next_a:      i32,
+	next_b:      i32,
 }
 
 @(private)
@@ -758,18 +956,41 @@ mat_pair_body :: proc(start, end, _: int, user_data: rawptr) {
 	acts := [1][]f32{job.x[:job.cols]}
 	q8_k := [1][]quant.Block_Q8_K{job.q8_k}
 	q8_0 := [1][]quant.Block_Q8_0{job.q8_0}
-	for tile in start..<end {
-		n0 := tile*MAT_ROWS_PER_TILE
-		count := min(MAT_ROWS_PER_TILE, rows-n0)
-		out_a: [MAT_ROWS_PER_TILE][1]f32
-		out_b: [MAT_ROWS_PER_TILE][1]f32
-		// Both projections read the same activation blocks, so running them back
-		// to back keeps the quantized input in L1 for the second matrix.
-		dot_row_group(job.weight_a, job.row_bytes_a, n0, acts, q8_k, q8_0, &out_a)
-		dot_row_group(job.weight_b, job.row_bytes_b, n0, acts, q8_k, q8_0, &out_b)
-		for r in 0..<count {
-			job.dst_a[n0+r] = out_a[r][0]
-			job.dst_b[n0+r] = out_b[r][0]
+	// Each matrix is swept in its own pass so every worker streams one weight
+	// buffer contiguously instead of jumping between the two payloads every
+	// four rows. The quantized activation stays in scratch and L1 either way.
+	for pass in 0..<2 {
+		weight := job.weight_a if pass == 0 else job.weight_b
+		dst := job.dst_a if pass == 0 else job.dst_b
+		row_bytes := job.row_bytes_a if pass == 0 else job.row_bytes_b
+		if job.threads > 1 {
+			cursor := &job.next_a if pass == 0 else &job.next_b
+			for {
+				base := int(intrinsics.atomic_add_explicit(cursor, TILE_CHUNK, .Relaxed))
+				if base >= job.row_tiles {
+					break
+				}
+				stop := min(base+TILE_CHUNK, job.row_tiles)
+				for tile in base..<stop {
+					n0 := tile*MAT_ROWS_PER_TILE
+					count := min(MAT_ROWS_PER_TILE, rows-n0)
+					out: [MAT_ROWS_PER_TILE][1]f32
+					dot_row_group(weight, row_bytes, n0, acts, q8_k, q8_0, &out)
+					for r in 0..<count {
+						dst[n0+r] = out[r][0]
+					}
+				}
+			}
+			continue
+		}
+		for tile in start..<end {
+			n0 := tile*MAT_ROWS_PER_TILE
+			count := min(MAT_ROWS_PER_TILE, rows-n0)
+			out: [MAT_ROWS_PER_TILE][1]f32
+			dot_row_group(weight, row_bytes, n0, acts, q8_k, q8_0, &out)
+			for r in 0..<count {
+				dst[n0+r] = out[r][0]
+			}
 		}
 	}
 }
@@ -870,8 +1091,12 @@ mat_vec_pair_prepared :: proc(
 	}
 	streamed := weight_a.rows*(job.row_bytes_a + job.row_bytes_b)
 	if pool_can_parallelize(pool, row_tiles, streamed) {
+		job.threads = pool.num_threads
+		job.next_a = 0
+		job.next_b = 0
 		tensor.parallel_for(pool, row_tiles, rawptr(&job), mat_pair_body)
 	} else {
+		job.threads = 1
 		mat_pair_body(0, row_tiles, 0, rawptr(&job))
 	}
 }

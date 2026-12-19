@@ -388,23 +388,44 @@ forward_pass :: proc(
 			} else {
 				history, taps = state.conv[layer_index].state, state.scratch.conv_weight
 			}
-			shortconv_rows(
-				history,
-				kernel,
-				taps,
-				rows.bcx,
-				rows.conv_out,
-				count,
-				embedding,
-				cfg.shortconv_l_cache,
-			)
+			if len(layer.shortconv_conv_t) > 0 {
+				cpu.shortconv_prefill(
+					history,
+					layer.shortconv_conv_t,
+					rows.bcx,
+					rows.conv_out,
+					count,
+					embedding,
+					cfg.shortconv_l_cache,
+				)
+			} else {
+				shortconv_rows(
+					history,
+					kernel,
+					taps,
+					rows.bcx,
+					rows.conv_out,
+					count,
+					embedding,
+					cfg.shortconv_l_cache,
+				)
+			}
 			project(&kernels, rows.h, rows.conv_out, layer.shortconv_out_proj) or_return
 		case .Full_Attn, .SWA_Attn:
 			kv_heads := int(cfg.head_count_kv[layer_index])
 			kv_dim := kv_heads*cfg.value_length
-			project(&kernels, rows.q, rows.h, layer.attn_q) or_return
-			project(&kernels, rows.k[:count*kv_dim], rows.h, layer.attn_k) or_return
-			project(&kernels, rows.v[:count*kv_dim], rows.h, layer.attn_v) or_return
+			if count == 1 {
+				cpu.mat_vec4(
+					rows.q, rows.k[:kv_dim], rows.v[:kv_dim], rows.attn_gate,
+					mat_weight(layer.attn_q), mat_weight(layer.attn_k),
+					mat_weight(layer.attn_v), mat_weight(layer.attn_gate),
+					rows.h, kernels.scratch, kernels.pool,
+				) or_return
+			} else {
+				project(&kernels, rows.q, rows.h, layer.attn_q) or_return
+				project(&kernels, rows.k[:count*kv_dim], rows.h, layer.attn_k) or_return
+				project(&kernels, rows.v[:count*kv_dim], rows.h, layer.attn_v) or_return
+			}
 
 			q_norm, q_norm_ok := float_vector(layer.attn_q_norm)
 			k_norm, k_norm_ok := float_vector(layer.attn_k_norm)
@@ -458,7 +479,9 @@ forward_pass :: proc(
 				pool = pool,
 			)
 
-			project(&kernels, rows.attn_gate, rows.h, layer.attn_gate) or_return
+			if count != 1 {
+				project(&kernels, rows.attn_gate, rows.h, layer.attn_gate) or_return
+			}
 			rows_attn_gate(pool, rows.attn_out, rows.attn_gate, heads, head_dim, count)
 			project(&kernels, rows.h, rows.attn_out, layer.attn_output) or_return
 		}
@@ -644,7 +667,7 @@ row_op_body :: proc(start, end, _: int, user_data: rawptr) {
 		case .Add:
 			cpu.vec_add(job.dst[row:row + width], job.src[row:row + width], job.aux[row:row + width])
 		case .SwiGLU:
-			cpu.swiglu(job.dst[row:row + width], job.src[row:row + width], job.aux[row:row + width])
+			cpu.swiglu_simd(job.dst[row:row + width], job.src[row:row + width], job.aux[row:row + width])
 		case .Rope:
 			cpu.rope_neox_heads(
 				job.dst[row:],
@@ -806,7 +829,7 @@ project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) -> 
 		gate_out := rows.ffn_gate[:gate.rows]
 		up_out := rows.ffn_up[:up.rows]
 		cpu.mat_vec_pair(gate_out, up_out, gate_weight, up_weight, rows.x, k.scratch, k.pool) or_return
-		cpu.swiglu(gate_out, gate_out, up_out)
+		cpu.swiglu_simd(gate_out, gate_out, up_out)
 		return .None
 	}
 
@@ -818,7 +841,7 @@ project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) -> 
 		up_out := rows.ffn_up[:count*up.rows]
 		cpu.mat_mul(gate_out, gate_weight, src, count, k.scratch, k.pool) or_return
 		cpu.mat_mul(up_out, up_weight, src, count, k.scratch, k.pool) or_return
-		cpu.swiglu(gate_out, gate_out, up_out)
+		cpu.swiglu_simd(gate_out, gate_out, up_out)
 	}
 	return .None
 }

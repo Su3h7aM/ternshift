@@ -54,6 +54,9 @@ Thread_Pool :: struct {
 	job: Pool_Job,
 	// Completions the current job still owes the calling thread.
 	pending: u32,
+	// Set while the calling thread is parked on `pending`, so the last worker
+	// only pays for a futex wake when someone is actually sleeping.
+	waiter: u32,
 }
 
 @(private)
@@ -112,6 +115,7 @@ thread_pool_init :: proc(
 	pool.num_threads = num_threads
 	pool.job = {}
 	pool.pending = 0
+	pool.waiter = 0
 
 	if helper_count > 0 {
 		workers := make([]Pool_Worker, helper_count, allocator, loc)
@@ -189,6 +193,7 @@ thread_pool_destroy :: proc(pool: ^Thread_Pool) {
 	pool.allocator = {}
 	pool.job = {}
 	pool.pending = 0
+	pool.waiter = 0
 	sync.unlock(&pool.dispatch)
 }
 
@@ -249,6 +254,27 @@ parallel_for :: proc(
 	start, end := chunk_bounds(0, total_items, chunks)
 	body(start, end, 0, user_data)
 
+	// Workers finish their last chunk within a few microseconds of the
+	// caller. Spin briefly before paying for futex sleep and wake on every
+	// projection; the waiter flag keeps the common path free of the wake
+	// syscall too.
+	spin_start := time.tick_now()
+	for {
+		remaining := sync.atomic_load_explicit(&pool.pending, .Acquire)
+		if remaining == 0 {
+			return
+		}
+		for _ in 0..<32 {
+			intrinsics.cpu_relax()
+			if sync.atomic_load_explicit(&pool.pending, .Acquire) == 0 {
+				return
+			}
+		}
+		if time.tick_since(spin_start) >= POOL_SPIN_US*time.Microsecond {
+			break
+		}
+	}
+	sync.atomic_store_explicit(&pool.waiter, 1, .Release)
 	for {
 		remaining := sync.atomic_load_explicit(&pool.pending, .Acquire)
 		if remaining == 0 {
@@ -256,6 +282,7 @@ parallel_for :: proc(
 		}
 		sync.futex_wait(cast(^sync.Futex)&pool.pending, remaining)
 	}
+	sync.atomic_store_explicit(&pool.waiter, 0, .Release)
 }
 
 // Returns the half-open range of chunk `chunk` when `total` items are split into
@@ -296,7 +323,9 @@ pool_worker_main :: proc(handle: ^thread.Thread) {
 		}
 		sync.atomic_store_explicit(&worker.state, .Idle, .Relaxed)
 		if sync.atomic_sub_explicit(&pool.pending, 1, .Acq_Rel) == 1 {
-			sync.futex_signal(cast(^sync.Futex)&pool.pending)
+			if sync.atomic_load_explicit(&pool.waiter, .Acquire) != 0 {
+				sync.futex_signal(cast(^sync.Futex)&pool.pending)
+			}
 		}
 		when POOL_SPIN_US > 0 {
 			if sync.atomic_load_explicit(&worker.state, .Relaxed) == .Idle {

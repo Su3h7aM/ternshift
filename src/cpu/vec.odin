@@ -20,17 +20,9 @@ rms_norm :: proc(dst, src, weight: []f32, eps: f32) {
 
 	sum := f32(0)
 	i := 0
-	when AVX2_KERNELS {
-		acc8: simd.f32x8
-		for ; i+8 <= n; i += 8 {
-			v := simd.from_slice(simd.f32x8, src[i:])
-			acc8 += v*v
-		}
-		sum += simd.reduce_add_bisect(acc8)
-	}
-	acc: simd.f32x4
-	for ; i+4 <= n; i += 4 {
-		v := simd.from_slice(simd.f32x4, src[i:])
+	acc: simd.f32x8
+	for ; i+8 <= n; i += 8 {
+		v := simd.from_slice(simd.f32x8, src[i:])
 		acc += v*v
 	}
 	sum += simd.reduce_add_bisect(acc)
@@ -41,26 +33,14 @@ rms_norm :: proc(dst, src, weight: []f32, eps: f32) {
 	scale := 1.0/math.sqrt_f32(sum/f32(n) + eps)
 
 	i = 0
-	when AVX2_KERNELS {
-		scale_vec8 := simd.f32x8(scale)
-		for ; i+8 <= n; i += 8 {
-			v := simd.from_slice(simd.f32x8, src[i:])
-			w := simd.from_slice(simd.f32x8, weight[i:])
-			out := simd.to_array(v*scale_vec8*w)
-			#unroll for lane in 0..<8 {
-				dst[i+lane] = out[lane]
-			}
-		}
-	}
-	scale_vec := simd.f32x4(scale)
-	for ; i+4 <= n; i += 4 {
-		v := simd.from_slice(simd.f32x4, src[i:])
-		w := simd.from_slice(simd.f32x4, weight[i:])
+	scale_vec := simd.f32x8(scale)
+	for ; i+8 <= n; i += 8 {
+		v := simd.from_slice(simd.f32x8, src[i:])
+		w := simd.from_slice(simd.f32x8, weight[i:])
 		out := simd.to_array(v*scale_vec*w)
-		dst[i+0] = out[0]
-		dst[i+1] = out[1]
-		dst[i+2] = out[2]
-		dst[i+3] = out[3]
+		for lane in 0..<8 {
+			dst[i+lane] = out[lane]
+		}
 	}
 	for ; i < n; i += 1 {
 		dst[i] = src[i]*scale*weight[i]
@@ -115,6 +95,29 @@ exp4 :: proc(x: simd.f32x4) -> simd.f32x4 {
 		shift,
 	)
 	return transmute(simd.f32x4)exp_bits * p
+}
+
+// Eight-lane form of exp4 for serial row kernels.
+@(private)
+exp8 :: proc(x: simd.f32x8) -> simd.f32x8 {
+	LOG2E :: 1.4426950408889634
+	LN2 :: 0.6931471805599453
+	MAGIC :: 12582912.0
+	MAGIC_BITS :: u32(0x4B400000)
+	xc := simd.clamp(x, simd.f32x8(-80.0), simd.f32x8(80.0))
+	n := simd.nearest(xc * simd.f32x8(LOG2E))
+	r := xc - n * simd.f32x8(LN2)
+	p := (((((simd.f32x8(1.0 / 720.0) * r + simd.f32x8(1.0 / 120.0)) * r +
+		simd.f32x8(1.0 / 24.0)) * r + simd.f32x8(1.0 / 6.0)) * r +
+		simd.f32x8(0.5)) * r + simd.f32x8(1.0)) * r + simd.f32x8(1.0)
+	bits := simd.to_bits(n + simd.f32x8(MAGIC))
+	shift := simd.u32x8{23, 23, 23, 23, 23, 23, 23, 23}
+	exp_bits := simd.shl(
+		bits - simd.u32x8{MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS} +
+			simd.u32x8{127, 127, 127, 127, 127, 127, 127, 127},
+		shift,
+	)
+	return transmute(simd.f32x8)exp_bits * p
 }
 
 // Dot product of two f32 slices.
@@ -241,17 +244,16 @@ swiglu :: proc(dst, gate, up: []f32) {
 // maximum relative error is below 1e-6. `dst` may alias `gate` or `up`.
 swiglu_simd :: proc(dst, gate, up: []f32) {
 	n := min(len(dst), min(len(gate), len(up)))
-	one := simd.f32x4(1.0)
+	one := simd.f32x8(1.0)
 	i := 0
-	for ; i+4 <= n; i += 4 {
-		g := simd.from_slice(simd.f32x4, gate[i:])
-		u := simd.from_slice(simd.f32x4, up[i:])
-		sig := one / (one + exp4(-g))
+	for ; i+8 <= n; i += 8 {
+		g := simd.from_slice(simd.f32x8, gate[i:])
+		u := simd.from_slice(simd.f32x8, up[i:])
+		sig := one / (one + exp8(-g))
 		out := simd.to_array(g * sig * u)
-		dst[i+0] = out[0]
-		dst[i+1] = out[1]
-		dst[i+2] = out[2]
-		dst[i+3] = out[3]
+		for lane in 0..<8 {
+			dst[i+lane] = out[lane]
+		}
 	}
 	for ; i < n; i += 1 {
 		dst[i] = silu(gate[i]) * up[i]
@@ -385,14 +387,13 @@ depthwise_conv3x3 :: proc(dst, src, kernel: []f32, gh, gw, n: int) {
 vec_add :: proc(dst, a, b: []f32) {
 	n := min(len(dst), min(len(a), len(b)))
 	i := 0
-	for ; i+4 <= n; i += 4 {
-		av := simd.from_slice(simd.f32x4, a[i:])
-		bv := simd.from_slice(simd.f32x4, b[i:])
+	for ; i+8 <= n; i += 8 {
+		av := simd.from_slice(simd.f32x8, a[i:])
+		bv := simd.from_slice(simd.f32x8, b[i:])
 		out := simd.to_array(av + bv)
-		dst[i+0] = out[0]
-		dst[i+1] = out[1]
-		dst[i+2] = out[2]
-		dst[i+3] = out[3]
+		for lane in 0..<8 {
+			dst[i+lane] = out[lane]
+		}
 	}
 	for ; i < n; i += 1 {
 		dst[i] = a[i] + b[i]
@@ -410,7 +411,15 @@ sigmoid_mul_heads :: proc(x, gate_logits: []f32, n_heads, head_dim: int) {
 		g_vec := simd.f32x4(g)
 		base := h*head_dim
 		d := 0
-		for ; d+4 <= head_dim; d += 4 {
+		g8 := simd.f32x8(g)
+		for ; d+8 <= head_dim; d += 8 {
+			v := simd.from_slice(simd.f32x8, x[base+d:])
+			out := simd.to_array(v*g8)
+			for lane in 0..<8 {
+				x[base+d+lane] = out[lane]
+			}
+		}
+		for ; d + 4 <= head_dim; d += 4 {
 			v := simd.from_slice(simd.f32x4, x[base+d:])
 			out := simd.to_array(v*g_vec)
 			x[base+d+0] = out[0]

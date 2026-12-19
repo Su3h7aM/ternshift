@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import cpu "../cpu"
 import gguf "../gguf"
 
 // LFM3_ARCHITECTURE is the `general.architecture` value these loaders accept.
@@ -440,6 +441,9 @@ LFM3_Layer_Weights :: struct {
 	ffn_up:                  Tensor_View,
 	ffn_down:                Tensor_View,
 	shortconv_conv:          Tensor_View,
+	// Tap-major copy of shortconv_conv, transposed once at load so a decode
+	// step does not redo the transpose for the current layer.
+	shortconv_conv_t:        []f32,
 	shortconv_in_proj:       Tensor_View,
 	shortconv_out_proj:      Tensor_View,
 	attn_q:                  Tensor_View,
@@ -459,8 +463,9 @@ LFM3_Layer_Weights :: struct {
 // Every `Tensor_View` borrows `file`, so the file must stay open for the whole
 // lifetime of the weights and must be opened in a mode that maps its payloads
 // (`.Mmap` or `.Auto`), because a cold descriptor has no view to hand out.
-// `layers` and the config slices are the only allocations owned here;
-// `lfm3_weights_destroy` releases them and never touches the file.
+// `layers`, the transposed ShortConv kernels and the config slices are the
+// only allocations owned here; `lfm3_weights_destroy` releases them and never
+// touches the file.
 LFM3_Weights :: struct {
 	allocator:   mem.Allocator,
 	cfg:         LFM3_Config,
@@ -563,7 +568,7 @@ lfm3_weights_load :: proc(
 	}
 	built.layers = layers
 	for layer in 0 ..< cfg.block_count {
-		layer_err := load_layer(file, &built.cfg, layer, &built.layers[layer])
+		layer_err := load_layer(file, &built.cfg, layer, &built.layers[layer], allocator)
 		if layer_err != .None {
 			return {}, layer_err
 		}
@@ -578,6 +583,9 @@ lfm3_weights_destroy :: proc(weights: ^LFM3_Weights) {
 		return
 	}
 	allocator := weights.allocator
+	for &layer in weights.layers {
+		delete(layer.shortconv_conv_t, allocator)
+	}
 	lfm3_config_destroy(&weights.cfg, allocator)
 	delete(weights.layers, allocator)
 	weights^ = {}
@@ -590,6 +598,7 @@ load_layer :: proc(
 	cfg: ^LFM3_Config,
 	layer: int,
 	out: ^LFM3_Layer_Weights,
+	allocator: mem.Allocator = context.allocator,
 ) -> (
 	err: LFM3_Error,
 ) {
@@ -645,6 +654,16 @@ load_layer :: proc(
 			return type_err
 		}
 		out.shortconv_conv = kernel
+		kernel_values, kernel_values_ok := tensor_view_f32(kernel)
+		if !kernel_values_ok {
+			return .Invalid_Tensor_Type
+		}
+		taps := make([]f32, cfg.shortconv_l_cache*emb, allocator)
+		if taps == nil {
+			return .Out_Of_Memory
+		}
+		out.shortconv_conv_t = taps
+		cpu.shortconv_transpose_weight(taps, kernel_values, emb, cfg.shortconv_l_cache)
 		out.shortconv_in_proj = layer_matrix(file, layer, "shortconv.in_proj.weight", 3 * emb, emb) or_return
 		out.shortconv_out_proj = layer_matrix(file, layer, "shortconv.out_proj.weight", emb, emb) or_return
 	case .Full_Attn, .SWA_Attn:

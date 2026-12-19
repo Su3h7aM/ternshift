@@ -56,13 +56,30 @@ shortconv_step :: proc(
 	assert(len(out) >= d_inner, "out is too short")
 
 	ch := 0
+	for ; ch+8 <= d_inner; ch += 8 {
+		b := simd.from_slice(simd.f32x8, bcx[ch:])
+		c := simd.from_slice(simd.f32x8, bcx[d_inner+ch:])
+		x := simd.from_slice(simd.f32x8, bcx[2*d_inner+ch:])
+		bx := b*x
+		// Sum oldest tap first like ggml_ssm_conv, current tap last, so the
+		// rounding matches llama.cpp for the same weights and state.
+		acc := simd.f32x8(0)
+		for tap in 0..<d_conv {
+			state := simd.from_slice(simd.f32x8, conv_state[tap*d_inner+ch:])
+			weight := simd.from_slice(simd.f32x8, conv_weight[tap*d_inner+ch:])
+			acc += state*weight
+		}
+		acc += bx*simd.from_slice(simd.f32x8, conv_weight[d_conv*d_inner+ch:])
+		result := simd.to_array(acc*c)
+		for lane in 0..<8 {
+			out[ch+lane] = result[lane]
+		}
+	}
 	for ; ch+4 <= d_inner; ch += 4 {
 		b := simd.from_slice(simd.f32x4, bcx[ch:])
 		c := simd.from_slice(simd.f32x4, bcx[d_inner+ch:])
 		x := simd.from_slice(simd.f32x4, bcx[2*d_inner+ch:])
 		bx := b*x
-		// Sum oldest tap first like ggml_ssm_conv, current tap last, so the
-		// rounding matches llama.cpp for the same weights and state.
 		acc := simd.f32x4(0)
 		for tap in 0..<d_conv {
 			state := simd.from_slice(simd.f32x4, conv_state[tap*d_inner+ch:])

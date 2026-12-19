@@ -28,7 +28,7 @@ import "../quant"
 // guarantee element alignment.
 
 @(private)
-VEC_FEATURES :: "sse2,ssse3,sse4.1,avx,avx2,fma,f16c"
+VEC_FEATURES :: "sse,sse2,ssse3,sse4.1,avx,avx2,fma,f16c"
 
 when AVX2_KERNELS {
 	// -----------------------------------------------------------------------
@@ -47,6 +47,12 @@ when AVX2_KERNELS {
 	@(private = "file", enable_target_feature = VEC_FEATURES)
 	hsum_i32x4 :: #force_inline proc "c" (v: x86.__m128i) -> i32 {
 		a := transmute([4]i32)v
+		return (a[0] + a[2]) + (a[1] + a[3])
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	hsum_f32x4 :: #force_inline proc "c" (v: x86.__m128) -> f32 {
+		a := transmute([4]f32)v
 		return (a[0] + a[2]) + (a[1] + a[3])
 	}
 
@@ -415,9 +421,8 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		m4 := x86._mm256_set1_epi8(0x0f)
 		acc: [NR]x86.__m256
-		mins: [NR]f32
+		min_acc: [NR]x86.__m128
 		for bi in 0..<nb {
-			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			decoded := decode_k_scales(&wb.scales[0])
 			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
@@ -428,7 +433,12 @@ when AVX2_KERNELS {
 			#unroll for t in 0..<NR {
 				y := &ys[t][bi]
 				q8s := q8_k_sub_sums(y)
-				mins[t] += dmin*y.d*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, q8s)))
+				prod := x86._mm_madd_epi16(mins16, q8s)
+				min_acc[t] = x86._mm_fmadd_ps(
+					x86._mm_set1_ps(dmin*y.d),
+					x86._mm_cvtepi32_ps(prod),
+					min_acc[t],
+				)
 			}
 			for j in 0..<nj {
 				q4bits := load_u8x32(&wb.qs[32*j])
@@ -452,7 +462,7 @@ when AVX2_KERNELS {
 			}
 		}
 		#unroll for t in 0..<NR {
-			out[t] = hsum_f32x8(acc[t]) + mins[t]
+			out[t] = hsum_f32x8(acc[t]) + hsum_f32x4(min_acc[t])
 		}
 	}
 
@@ -464,7 +474,9 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			q8k_decode_rows(w, nb, ys[0], out)
+			for r in 0..<4 {
+				q4k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r])
+			}
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q4k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
@@ -501,9 +513,8 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		m4 := x86._mm256_set1_epi8(0x0f)
 		acc: [NR]x86.__m256
-		mins: [NR]f32
+		min_acc: [NR]x86.__m128
 		for bi in 0..<nb {
-			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			decoded := decode_k_scales(&wb.scales[0])
 			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
@@ -515,7 +526,12 @@ when AVX2_KERNELS {
 			#unroll for t in 0..<NR {
 				y := &ys[t][bi]
 				q8s := q8_k_sub_sums(y)
-				mins[t] += dmin*y.d*f32(hsum_i32x4(x86._mm_madd_epi16(mins16, q8s)))
+				prod := x86._mm_madd_epi16(mins16, q8s)
+				min_acc[t] = x86._mm_fmadd_ps(
+					x86._mm_set1_ps(dmin*y.d),
+					x86._mm_cvtepi32_ps(prod),
+					min_acc[t],
+				)
 			}
 			for j in 0..<nj {
 				q5bits := load_u8x32(&wb.qs[32*j])
@@ -559,7 +575,7 @@ when AVX2_KERNELS {
 			}
 		}
 		#unroll for t in 0..<NR {
-			out[t] = hsum_f32x8(acc[t]) + mins[t]
+			out[t] = hsum_f32x8(acc[t]) + hsum_f32x4(min_acc[t])
 		}
 	}
 
@@ -571,7 +587,9 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			q8k_decode_rows(w, nb, ys[0], out)
+			for r in 0..<4 {
+				q5k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r])
+			}
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q5k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
@@ -622,7 +640,6 @@ when AVX2_KERNELS {
 		m15 := x86._mm256_set1_epi8(0x0f)
 		acc: [NR]x86.__m256
 		for bi in 0..<nb {
-			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			scales16 := x86._mm256_cvtepi8_epi16(load_u8x16(&wb.scales[0]))
 			sumi: [NR]x86.__m256i
@@ -699,7 +716,9 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			q8k_decode_rows(w, nb, ys[0], out)
+			for r in 0..<4 {
+				q6k_row_n(w[r], nb, quant.QK_K/128, ys, &out[r])
+			}
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q6k_row_n(w[r], nb, quant.QK_K/128, ys, &out[r*TL])
@@ -1143,7 +1162,6 @@ when AVX2_KERNELS {
 		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
 		acc: [NR]x86.__m256
 		for bi in 0..<nb {
-			prefetch_block(rawptr(&w[bi+4]))
 			wb := &w[bi]
 			d := quant.f16_to_f32(wb.d)
 			sumi: [NR]x86.__m256i
@@ -1225,8 +1243,7 @@ when AVX2_KERNELS {
 				// memory system busy while the kernel works on the current block.
 				prefetch_block(rawptr(&w[bi+16]))
 			} else {
-				prefetch_block(rawptr(&w[bi+4]))
-			}
+				}
 			wb := &w[bi]
 			q4b := iq4_nibbles(values, load_u8x16(&wb.qs[0]))
 			d := quant.f16_to_f32(wb.d)
@@ -1302,8 +1319,7 @@ when AVX2_KERNELS {
 				// memory system busy while the kernel works on the current block.
 				prefetch_block(rawptr(&w[bi+16]))
 			} else {
-				prefetch_block(rawptr(&w[bi+4]))
-			}
+				}
 			wb := &w[bi]
 			q := load_u8x32(&wb.qs[0])
 			d := quant.f16_to_f32(wb.d)
