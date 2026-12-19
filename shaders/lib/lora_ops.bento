@@ -1,0 +1,89 @@
+module lora_ops;
+
+import std;
+import quant_decode;
+import subgroups;
+
+// Adapter operand loads and small-group reductions shared by the LFM3 fused
+// LoRA kernels. `FMT` is the adapter's stored operand dtype.
+
+export fn load_b(
+	words: &storage [array; _]u32, byte_off: u32, const FMT: quant_decode::Format,
+) -> f32 {
+	const if FMT == .F32 {
+		return std::uint_bits_to_float(words[byte_off >> 2]);
+	} else const if FMT == .F16 {
+		return std::unpack_half2x16(quant_decode::read_u16_even(words, byte_off)).x;
+	} else {
+		return quant_decode::unpack_bf16x2(quant_decode::read_u16_even(words, byte_off)).x;
+	}
+}
+
+// Reduce across each contiguous 16-lane group of a 64-lane workgroup.
+export fn reduce_16(
+	value: f32, lane: u32, scratch: &workgroup [array; 64]f32,
+) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		let v = value;
+		v += std::simdgroup_shuffle_xor(v, 1);
+		v += std::simdgroup_shuffle_xor(v, 2);
+		v += std::simdgroup_shuffle_xor(v, 4);
+		v += std::simdgroup_shuffle_xor(v, 8);
+		return v;
+	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
+		workgroup if simd.size >= 16 {
+			let v = value;
+			v += std::simdgroup_shuffle_xor(v, 1);
+			v += std::simdgroup_shuffle_xor(v, 2);
+			v += std::simdgroup_shuffle_xor(v, 4);
+			v += std::simdgroup_shuffle_xor(v, 8);
+			return v;
+		}
+		scratch[lane] = value;
+		subgroups::wg_barrier();
+		let lane_unit = lane & 15;
+		const for let shift: u32 = 0; shift < 4; shift += 1 {
+			let step: u32 = 8 >> shift;
+			thread if lane_unit < step {
+				scratch[lane] += scratch[lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		return scratch[lane];
+	} else {
+		scratch[lane] = value;
+		subgroups::wg_barrier();
+		let lane_unit = lane & 15;
+		const for let shift: u32 = 0; shift < 4; shift += 1 {
+			let step: u32 = 8 >> shift;
+			thread if lane_unit < step {
+				scratch[lane] += scratch[lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		return scratch[lane];
+	}
+}
+
+// Compute one adapter B row dot product in a 16-lane group. All lanes of the
+// workgroup must call this so the portable fallback's barriers stay uniform.
+export fn b_dot(
+	lora_b: &storage [array; _]u32, tmp: &storage [array; _]u32,
+	rank: u32, b_stride: u32, active: u32, b_offset: u32, row: u32, rows: u32,
+	tmp_offset: u32, scale: f32, lane_unit: u32, lane: u32,
+	scratch: &workgroup [array; 64]f32, const FMT: quant_decode::Format,
+) -> f32 with (simd: std::SimdGroup) {
+	let sum: f32 = 0.0;
+	thread if active != 0 && row < rows {
+		let b_row = b_offset + row * b_stride;
+		let tmp_base = tmp_offset >> 2;
+		let elem_bytes: u32 = FMT == .F32 ? 4 : 2;
+		for let r: u32 = lane_unit; r < rank; r += 16 {
+			let weight = load_b(lora_b, b_row + r * elem_bytes, FMT);
+			let intermediate = std::uint_bits_to_float(tmp[tmp_base + r]);
+			sum = std::fma(weight, intermediate, sum);
+		}
+	}
+	let total = reduce_16(sum, lane, scratch);
+	return active != 0 ? total * scale : 0.0;
+}

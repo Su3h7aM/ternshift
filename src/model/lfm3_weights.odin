@@ -428,6 +428,37 @@ lfm3_kv_dim :: proc(cfg: ^LFM3_Config, layer: int) -> int {
 	return int(cfg.head_count_kv[layer]) * cfg.value_length
 }
 
+// LFM3_Fused_QKV_Plan is the row layout of one fused `blk.N.attn_qkv.weight`
+// tensor: Q, K and V output rows stacked in llama.cpp order, all sharing `cols`
+// input width.
+LFM3_Fused_QKV_Plan :: struct {
+	q_rows:  int,
+	kv_rows: int,
+	cols:    int,
+}
+
+// lfm3_fused_qkv_plan computes the slice geometry a fused QKV tensor must have
+// for an attention layer. ShortConv layers and malformed geometry report false.
+lfm3_fused_qkv_plan :: proc(cfg: ^LFM3_Config, layer: int) -> (plan: LFM3_Fused_QKV_Plan, ok: bool) {
+	if cfg == nil || layer < 0 || layer >= cfg.block_count || layer >= len(cfg.head_count_kv) {
+		return {}, false
+	}
+	kv_heads := int(cfg.head_count_kv[layer])
+	if kv_heads <= 0 || cfg.embedding_length <= 0 || cfg.head_count <= 0 ||
+	   cfg.key_length <= 0 || cfg.value_length <= 0 {
+		return {}, false
+	}
+	if cfg.head_count > max(int)/cfg.key_length || kv_heads > max(int)/cfg.value_length {
+		return {}, false
+	}
+	q_rows := cfg.head_count * cfg.key_length
+	kv_rows := kv_heads * cfg.value_length
+	if q_rows > max(int) - 2*kv_rows {
+		return {}, false
+	}
+	return {q_rows = q_rows, kv_rows = kv_rows, cols = cfg.embedding_length}, true
+}
+
 // LFM3_Layer_Weights holds every tensor of one layer. Views of the mixer kind
 // the layer does not use stay empty, and the two post norms are present only
 // when the file stores them.
@@ -446,6 +477,12 @@ LFM3_Layer_Weights :: struct {
 	shortconv_conv_t:        []f32,
 	shortconv_in_proj:       Tensor_View,
 	shortconv_out_proj:      Tensor_View,
+	// A fused `attn_qkv.weight` stores Q, K and V stacked by output row in
+	// llama.cpp order. `attn_q`, `attn_k` and `attn_v` are row slices of that
+	// tensor; the synthetic descriptors below keep the canonical per-slice
+	// target names for LoRA lookup without changing the GGUF tensor table.
+	attn_slice_info:         [3]gguf.Tensor,
+	attn_slice_names:        [3][64]u8,
 	attn_q:                  Tensor_View,
 	attn_k:                  Tensor_View,
 	attn_v:                  Tensor_View,
@@ -479,6 +516,8 @@ LFM3_Weights :: struct {
 	// without one, which then rotate every dimension instead.
 	rope_freqs:  Tensor_View,
 	output_tied: bool,
+	// lora is the active adapter borrowed by the session, never owned here.
+	lora:        ^LoRA_Adapter,
 }
 
 // lfm3_weights_load validates and maps all 287 tensors of an LFM3 model: the
@@ -672,15 +711,92 @@ load_layer :: proc(
 		if kv_dim <= 0 {
 			return .Invalid_Metadata
 		}
-		out.attn_q = layer_matrix(file, layer, "attn_q.weight", q_dim, emb) or_return
-		out.attn_k = layer_matrix(file, layer, "attn_k.weight", kv_dim, emb) or_return
-		out.attn_v = layer_matrix(file, layer, "attn_v.weight", kv_dim, emb) or_return
+		fused, fused_err := lfm3_load_fused_attn_qkv(file, cfg, layer, q_dim, kv_dim, emb, out)
+		if fused_err != .None {
+			return fused_err
+		}
+		if !fused {
+			out.attn_q = layer_matrix(file, layer, "attn_q.weight", q_dim, emb) or_return
+			out.attn_k = layer_matrix(file, layer, "attn_k.weight", kv_dim, emb) or_return
+			out.attn_v = layer_matrix(file, layer, "attn_v.weight", kv_dim, emb) or_return
+		}
 		out.attn_q_norm = layer_f32(file, layer, "attn_q_norm.weight", cfg.key_length) or_return
 		out.attn_k_norm = layer_f32(file, layer, "attn_k_norm.weight", cfg.key_length) or_return
 		out.attn_gate = layer_matrix(file, layer, "attn_gate.weight", cfg.head_count, emb) or_return
 		out.attn_output = layer_matrix(file, layer, "attn_output.weight", emb, q_dim) or_return
 	}
 	return .None
+}
+
+// lfm3_load_fused_attn_qkv maps an optional `blk.N.attn_qkv.weight` into Q, K
+// and V row slices. The fused tensor is laid out Q, K, V by row, matching
+// llama.cpp `create_tensor_qkv`; each slice gets the canonical per-projection
+// descriptor name so LoRA targets and diagnostics refer to `attn_q`, `attn_k`
+// and `attn_v`. Returns false when the layer has no fused tensor, leaving the
+// caller to load the separate matrices.
+@(private)
+lfm3_load_fused_attn_qkv :: proc(
+	file: ^gguf.File,
+	cfg: ^LFM3_Config,
+	layer, q_rows, kv_rows, cols: int,
+	out: ^LFM3_Layer_Weights,
+) -> (
+	fused: bool,
+	err: LFM3_Error,
+) {
+	view, view_err := optional_layer_view(file, layer, "attn_qkv.weight")
+	if view_err != .None {
+		return false, view_err
+	}
+	if view.info == nil {
+		return false, .None
+	}
+	total_rows := q_rows + 2*kv_rows
+	if shape_err := expect_matrix(view, total_rows, cols); shape_err != .None {
+		return false, shape_err
+	}
+	row_bytes := tensor_view_row_bytes(view)
+	if row_bytes <= 0 || total_rows > max(int)/row_bytes || len(view.data) != total_rows*row_bytes {
+		return false, .Invalid_Tensor_Shape
+	}
+	rows := [3]int{q_rows, kv_rows, kv_rows}
+	suffixes := [3]string{"attn_q.weight", "attn_k.weight", "attn_v.weight"}
+	cursor := 0
+	for index in 0 ..< 3 {
+		slice_rows := rows[index]
+		bytes := slice_rows*row_bytes
+		name := fmt.bprintf(
+			out.attn_slice_names[index][:],
+			"blk.%d.%s",
+			layer,
+			suffixes[index],
+		)
+		out.attn_slice_info[index] = gguf.Tensor {
+			name   = name,
+			dims   = {u64(cols), u64(slice_rows), 0, 0},
+			n_dims = 2,
+			type   = view.info.type,
+			shard  = view.info.shard,
+			nbytes = u64(bytes),
+		}
+		part := Tensor_View {
+			info  = &out.attn_slice_info[index],
+			data  = view.data[cursor:cursor + bytes],
+			dtype = view.dtype,
+			rows  = slice_rows,
+			cols  = cols,
+		}
+		switch index {
+		case 0:
+			out.attn_q = part
+		case 1:
+			out.attn_k = part
+		case 2:
+			out.attn_v = part
+		}
+		cursor += bytes
+	}
+	return true, .None
 }
 
 // optional_view resolves a global tensor the spec allows to be absent. A

@@ -1,0 +1,561 @@
+import std;
+import quant_decode;
+import subgroups;
+
+// LFM3 Vulkan LoRA delta in the adapter's stored operand dtype (F32, F16,
+// BF16). `a` computes `tmp[token, r] = A[r] . src[token]` with one workgroup
+// per (token, rank row), spreading the reduction across 64 coalesced lanes.
+// `b` accumulates `dst[token, row] += scale * B[row] . tmp[token]` with eight
+// lanes per row and up to eight tokens per workgroup so each B row is read
+// once per token tile. All offsets and row strides are bytes into the bound
+// buffers.
+
+[[layout(.Std430)]]
+struct Params {
+	tokens:     u32,
+	rows:       u32,
+	cols:       u32,
+	rank:       u32,
+	a_offset:   u32,
+	b_offset:   u32,
+	src_offset: u32,
+	dst_offset: u32,
+	tmp_offset: u32,
+	a_stride:   u32,
+	b_stride:   u32,
+	src_stride: u32,
+	dst_stride: u32,
+	tmp_stride: u32,
+	scale:      f32,
+	overwrite:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   a:   [array; _]u32,
+	[[storage(1)]]   b:   [array; _]u32,
+	[[storage(2)]]   src: [array; _]u32,
+	[[storage(3)]]   dst: [array; _]f32,
+	[[storage(4)]]   tmp: [array; _]u32,
+}
+
+struct MultiAParams {
+	tokens:     u32,
+	cols:       u32,
+	rank:       u32,
+	src_offset: u32,
+	src_stride: u32,
+	tmp_stride: u32,
+	count:      u32,
+	a_off0:     u32,
+	a_off1:     u32,
+	a_off2:     u32,
+	a_off3:     u32,
+	tmp_off0:   u32,
+	tmp_off1:   u32,
+	tmp_off2:   u32,
+	tmp_off3:   u32,
+}
+
+struct MultiBParams {
+	tokens:     u32,
+	rank:       u32,
+	tmp_stride: u32,
+	count:      u32,
+	overwrite:  u32,
+	rows0:      u32,
+	b_off0:     u32,
+	dst_off0:   u32,
+	dst_str0:   u32,
+	tmp_off0:   u32,
+	scale0:     f32,
+	rows1:      u32,
+	b_off1:     u32,
+	dst_off1:   u32,
+	dst_str1:   u32,
+	tmp_off1:   u32,
+	scale1:     f32,
+	rows2:      u32,
+	b_off2:     u32,
+	dst_off2:   u32,
+	dst_str2:   u32,
+	tmp_off2:   u32,
+	scale2:     f32,
+	rows3:      u32,
+	b_off3:     u32,
+	dst_off3:   u32,
+	dst_str3:   u32,
+	tmp_off3:   u32,
+	scale3:     f32,
+}
+
+struct MultiBBindings {
+	[[immediate(0)]] pc:  MultiBParams,
+	[[storage(0)]]   a:   [array; _]u32,
+	[[storage(1)]]   b:   [array; _]u32,
+	[[storage(2)]]   src: [array; _]u32,
+	[[storage(3)]]   dst: [array; _]f32,
+	[[storage(4)]]   tmp: [array; _]u32,
+}
+
+struct MultiABindings {
+	[[immediate(0)]] pc:  MultiAParams,
+	[[storage(0)]]   a:   [array; _]u32,
+	[[storage(1)]]   b:   [array; _]u32,
+	[[storage(2)]]   src: [array; _]u32,
+	[[storage(3)]]   dst: [array; _]f32,
+	[[storage(4)]]   tmp: [array; _]u32,
+}
+
+fn load_a(words: &storage [array; _]u32, byte_off: u32) -> f32 {
+	const if FORMAT == .F32 {
+		return std::uint_bits_to_float(words[byte_off >> 2]);
+	} else const if FORMAT == .F16 {
+		return std::unpack_half2x16(quant_decode::read_u16_even(words, byte_off)).x;
+	} else {
+		return quant_decode::unpack_bf16x2(quant_decode::read_u16_even(words, byte_off)).x;
+	}
+}
+
+fn load_b(words: &storage [array; _]u32, byte_off: u32) -> f32 {
+	const if FORMAT == .F32 {
+		return std::uint_bits_to_float(words[byte_off >> 2]);
+	} else const if FORMAT == .F16 {
+		return std::unpack_half2x16(quant_decode::read_u16_even(words, byte_off)).x;
+	} else {
+		return quant_decode::unpack_bf16x2(quant_decode::read_u16_even(words, byte_off)).x;
+	}
+}
+
+fn load_vec4(words: &storage [array; _]u32, byte_off: u32) -> f32x4 {
+	const if FORMAT == .F32 {
+		return quant_decode::load_f32x4(words, byte_off >> 2);
+	} else const if FORMAT == .F16 {
+		let p0 = std::unpack_half2x16(words[byte_off >> 2]);
+		let p1 = std::unpack_half2x16(words[(byte_off >> 2) + 1]);
+		return f32x4 { p0.x, p0.y, p1.x, p1.y };
+	} else {
+		let p0 = quant_decode::unpack_bf16x2(words[byte_off >> 2]);
+		let p1 = quant_decode::unpack_bf16x2(words[(byte_off >> 2) + 1]);
+		return f32x4 { p0.x, p0.y, p1.x, p1.y };
+	}
+}
+
+fn pick4(v0: u32, v1: u32, v2: u32, v3: u32, index: u32) -> u32 {
+	if index == 0 {
+		return v0;
+	} else if index == 1 {
+		return v1;
+	} else if index == 2 {
+		return v2;
+	}
+	return v3;
+}
+
+fn pick4_f32(v0: f32, v1: f32, v2: f32, v3: f32, index: u32) -> f32 {
+	if index == 0 {
+		return v0;
+	} else if index == 1 {
+		return v1;
+	} else if index == 2 {
+		return v2;
+	}
+	return v3;
+}
+
+fn dot_a_row(
+	a: &storage [array; _]u32, src: &storage [array; _]u32,
+	a_row: u32, src_row: u32, cols: u32, lane: u32,
+) -> f32 {
+	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
+	let chunks = cols / 4;
+	let tail_start = chunks * 4;
+	let sum: f32 = 0.0;
+	if (a_row & 3) == 0 {
+		let acc0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let acc1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let acc2 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let acc3 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let chunk: u32 = lane;
+		for ; chunk + 192 < chunks; chunk += 256 {
+			let c0 = chunk * 4;
+			let c1 = (chunk + 64) * 4;
+			let c2 = (chunk + 128) * 4;
+			let c3 = (chunk + 192) * 4;
+			let w0 = load_vec4(a, a_row + c0 * elem_bytes);
+			let i0 = quant_decode::load_f32x4(src, src_row + c0);
+			let w1 = load_vec4(a, a_row + c1 * elem_bytes);
+			let i1 = quant_decode::load_f32x4(src, src_row + c1);
+			let w2 = load_vec4(a, a_row + c2 * elem_bytes);
+			let i2 = quant_decode::load_f32x4(src, src_row + c2);
+			let w3 = load_vec4(a, a_row + c3 * elem_bytes);
+			let i3 = quant_decode::load_f32x4(src, src_row + c3);
+			acc0 = std::fma(w0, i0, acc0);
+			acc1 = std::fma(w1, i1, acc1);
+			acc2 = std::fma(w2, i2, acc2);
+			acc3 = std::fma(w3, i3, acc3);
+		}
+		for ; chunk < chunks; chunk += 64 {
+			let c = chunk * 4;
+			let weight = load_vec4(a, a_row + c * elem_bytes);
+			let input = quant_decode::load_f32x4(src, src_row + c);
+			acc0 = std::fma(weight, input, acc0);
+		}
+		let acc = (acc0 + acc1) + (acc2 + acc3);
+		sum = (acc.x + acc.y) + (acc.z + acc.w);
+	} else {
+		for let c: u32 = lane; c < chunks * 4; c += 64 {
+			let weight = load_a(a, a_row + c * elem_bytes);
+			sum = std::fma(weight, std::uint_bits_to_float(src[src_row + c]), sum);
+		}
+	}
+	let c = tail_start + lane;
+	thread if c < cols {
+		let weight = load_a(a, a_row + c * elem_bytes);
+		sum = std::fma(weight, std::uint_bits_to_float(src[src_row + c]), sum);
+	}
+	return sum;
+}
+
+fn reduce_b_acc(
+	acc: [array; 8]f32, lane: u32, lane_unit: u32, live: u32,
+	scratch: &workgroup [array; 8 * 64]f32,
+) -> [array; 8]f32 with (simd: std::SimdGroup) {
+	let out = acc;
+	const if subgroups::SubgroupSpec.Mode == .Native || subgroups::SubgroupSpec.Mode == .Subgroup {
+		const for let t: u32 = 0; t < 8; t += 1 {
+			if t < live {
+				let value = out[t];
+				value += std::simdgroup_shuffle_xor(value, 1);
+				value += std::simdgroup_shuffle_xor(value, 2);
+				value += std::simdgroup_shuffle_xor(value, 4);
+				out[t] = value;
+			}
+		}
+		return out;
+	} else {
+		const for let t: u32 = 0; t < 8; t += 1 {
+			scratch[t * 64 + lane] = acc[t];
+		}
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 3; shift += 1 {
+			let step: u32 = 4 >> shift;
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					thread if lane_unit < step {
+						scratch[t * 64 + lane] += scratch[t * 64 + lane + step];
+					}
+				}
+			}
+			subgroups::wg_barrier();
+		}
+		const for let t: u32 = 0; t < 8; t += 1 {
+			out[t] = scratch[t * 64 + lane];
+		}
+		return out;
+	}
+}
+
+fn reduce_b_scalar(
+	acc: f32, lane: u32, lane_unit: u32,
+	scratch: &workgroup [array; 64]f32,
+) -> f32 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native || subgroups::SubgroupSpec.Mode == .Subgroup {
+		let value = acc;
+		value += std::simdgroup_shuffle_xor(value, 1);
+		value += std::simdgroup_shuffle_xor(value, 2);
+		value += std::simdgroup_shuffle_xor(value, 4);
+		return value;
+	} else {
+		scratch[lane] = acc;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 3; shift += 1 {
+			let step: u32 = 4 >> shift;
+			thread if lane_unit < step {
+				scratch[lane] += scratch[lane + step];
+			}
+			subgroups::wg_barrier();
+		}
+		return scratch[lane];
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn a(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32;
+	let lane = wg.thread.id.x;
+	let group = wg.id.x;
+	let rank = cs.pc.rank;
+	let tokens = cs.pc.tokens;
+	thread if group >= tokens * rank {
+		return;
+	}
+	let token = group / rank;
+	let r = group - token * rank;
+	let cols = cs.pc.cols;
+	let a_row = cs.pc.a_offset + r * cs.pc.a_stride;
+	let src_row = (cs.pc.src_offset >> 2) + token * (cs.pc.src_stride >> 2);
+	let sum = dot_a_row(&cs.a, &cs.src, a_row, src_row, cols, lane);
+	let total = subgroups::reduce_sum_64(sum, lane, &scratch);
+	thread if lane == 0 {
+		let tmp_row = (cs.pc.tmp_offset >> 2) + token * (cs.pc.tmp_stride >> 2);
+		cs.tmp[tmp_row + r] = std::float_bits_to_uint(total);
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn a_multi(cs: MultiABindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32;
+	let lane = wg.thread.id.x;
+	let target = wg.id.y;
+	thread if target >= cs.pc.count {
+		return;
+	}
+	let group = wg.id.x;
+	let rank = cs.pc.rank;
+	let tokens = cs.pc.tokens;
+	thread if group >= tokens * rank {
+		return;
+	}
+	let token = group / rank;
+	let r = group - token * rank;
+	let cols = cs.pc.cols;
+	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
+	let a_offset = pick4(cs.pc.a_off0, cs.pc.a_off1, cs.pc.a_off2, cs.pc.a_off3, target);
+	let a_stride = cols * elem_bytes;
+	let tmp_offset = pick4(cs.pc.tmp_off0, cs.pc.tmp_off1, cs.pc.tmp_off2, cs.pc.tmp_off3, target);
+	let a_row = a_offset + r * a_stride;
+	let src_row = (cs.pc.src_offset >> 2) + token * (cs.pc.src_stride >> 2);
+	let sum = dot_a_row(&cs.a, &cs.src, a_row, src_row, cols, lane);
+	let total = subgroups::reduce_sum_64(sum, lane, &scratch);
+	thread if lane == 0 {
+		let tmp_row = (tmp_offset >> 2) + token * (cs.pc.tmp_stride >> 2);
+		cs.tmp[tmp_row + r] = std::float_bits_to_uint(total);
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn b(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 8 * 64]f32;
+	let scalar_scratch: workgroup [array; 64]f32;
+	let lane = wg.thread.id.x;
+	let lane_unit = lane & 7;
+	let row_base = wg.id.x * 8 + (lane >> 3);
+	let token_base = wg.id.y * 8;
+	let rows = cs.pc.rows;
+	let tokens = cs.pc.tokens;
+	let rank = cs.pc.rank;
+	let live = tokens - token_base > 8 ? 8 : tokens - token_base;
+	let row = std::min(row_base, rows - 1);
+	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
+	let b_row = cs.pc.b_offset + row * cs.pc.b_stride;
+	let tmp_base = (cs.pc.tmp_offset >> 2) + token_base * (cs.pc.tmp_stride >> 2);
+	let tmp_stride = cs.pc.tmp_stride >> 2;
+	if live == 1 {
+		let acc: f32 = 0.0;
+		let chunks = rank / 4;
+		if (b_row & 3) == 0 {
+			for let chunk: u32 = lane_unit; chunk < chunks; chunk += 8 {
+				let r = chunk * 4;
+				let weight = load_vec4(&cs.b, b_row + r * elem_bytes);
+				let intermediate = quant_decode::load_f32x4(&cs.tmp, tmp_base + r);
+				acc += std::dot(weight, intermediate);
+			}
+		} else {
+			for let r: u32 = lane_unit; r < chunks * 4; r += 8 {
+				let weight = load_b(&cs.b, b_row + r * elem_bytes);
+				let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + r]);
+				acc = std::fma(weight, intermediate, acc);
+			}
+		}
+		let tail_from = chunks * 4;
+		let tail = rank - tail_from;
+		thread if lane_unit < tail {
+			let r = tail_from + lane_unit;
+			let weight = load_b(&cs.b, b_row + r * elem_bytes);
+			let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + r]);
+			acc = std::fma(weight, intermediate, acc);
+		}
+		let reduced = reduce_b_scalar(acc, lane, lane_unit, &scalar_scratch);
+		thread if lane_unit == 0 && row_base < rows {
+			let dst_index = (cs.pc.dst_offset >> 2) + row_base;
+			if cs.pc.overwrite != 0 {
+				cs.dst[dst_index] = cs.pc.scale * reduced;
+			} else {
+				cs.dst[dst_index] += cs.pc.scale * reduced;
+			}
+		}
+		return;
+	}
+	let acc: [array; 8]f32;
+	const for let t: u32 = 0; t < 8; t += 1 {
+		acc[t] = 0.0;
+	}
+	let chunks = rank / 4;
+	if (b_row & 3) == 0 {
+		for let chunk: u32 = lane_unit; chunk < chunks; chunk += 8 {
+			let r = chunk * 4;
+			let weight = load_vec4(&cs.b, b_row + r * elem_bytes);
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					let intermediate = quant_decode::load_f32x4(&cs.tmp, tmp_base + t * tmp_stride + r);
+					acc[t] += std::dot(weight, intermediate);
+				}
+			}
+		}
+	} else {
+		for let r: u32 = lane_unit; r < chunks * 4; r += 8 {
+			let weight = load_b(&cs.b, b_row + r * elem_bytes);
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + t * tmp_stride + r]);
+					acc[t] = std::fma(weight, intermediate, acc[t]);
+				}
+			}
+		}
+	}
+	let tail_from = chunks * 4;
+	let tail = rank - tail_from;
+	thread if lane_unit < tail {
+		let r = tail_from + lane_unit;
+		let weight = load_b(&cs.b, b_row + r * elem_bytes);
+		const for let t: u32 = 0; t < 8; t += 1 {
+			if t < live {
+					let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + t * tmp_stride + r]);
+				acc[t] = std::fma(weight, intermediate, acc[t]);
+			}
+		}
+	}
+	let reduced = reduce_b_acc(acc, lane, lane_unit, live, &scratch);
+	thread if lane_unit == 0 && row_base < rows {
+		let dst_base = (cs.pc.dst_offset >> 2) + token_base * (cs.pc.dst_stride >> 2) + row_base;
+		let dst_stride = cs.pc.dst_stride >> 2;
+		const for let t: u32 = 0; t < 8; t += 1 {
+			if t < live {
+				if cs.pc.overwrite != 0 {
+					cs.dst[dst_base + t * dst_stride] = cs.pc.scale * reduced[t];
+				} else {
+					cs.dst[dst_base + t * dst_stride] += cs.pc.scale * reduced[t];
+				}
+			}
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn b_multi(cs: MultiBBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 8 * 64]f32;
+	let scalar_scratch: workgroup [array; 64]f32;
+	let lane = wg.thread.id.x;
+	let target = wg.id.z;
+	thread if target >= cs.pc.count {
+		return;
+	}
+	let lane_unit = lane & 7;
+	let row_base = wg.id.x * 8 + (lane >> 3);
+	let token_base = wg.id.y * 8;
+	let rows = pick4(cs.pc.rows0, cs.pc.rows1, cs.pc.rows2, cs.pc.rows3, target);
+	let b_offset = pick4(cs.pc.b_off0, cs.pc.b_off1, cs.pc.b_off2, cs.pc.b_off3, target);
+	let dst_offset = pick4(cs.pc.dst_off0, cs.pc.dst_off1, cs.pc.dst_off2, cs.pc.dst_off3, target);
+	let dst_stride = pick4(cs.pc.dst_str0, cs.pc.dst_str1, cs.pc.dst_str2, cs.pc.dst_str3, target);
+	let tmp_offset = pick4(cs.pc.tmp_off0, cs.pc.tmp_off1, cs.pc.tmp_off2, cs.pc.tmp_off3, target);
+	let scale = pick4_f32(cs.pc.scale0, cs.pc.scale1, cs.pc.scale2, cs.pc.scale3, target);
+	let tokens = cs.pc.tokens;
+	let rank = cs.pc.rank;
+	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
+	let b_stride = rank * elem_bytes;
+	let live = tokens - token_base > 8 ? 8 : tokens - token_base;
+	let row = std::min(row_base, rows - 1);
+	let b_row = b_offset + row * b_stride;
+	let tmp_base = (tmp_offset >> 2) + token_base * (cs.pc.tmp_stride >> 2);
+	let tmp_stride = cs.pc.tmp_stride >> 2;
+	if live == 1 {
+		let acc: f32 = 0.0;
+		let chunks = rank / 4;
+		if (b_row & 3) == 0 {
+			for let chunk: u32 = lane_unit; chunk < chunks; chunk += 8 {
+				let r = chunk * 4;
+				let weight = load_vec4(&cs.b, b_row + r * elem_bytes);
+				let intermediate = quant_decode::load_f32x4(&cs.tmp, tmp_base + r);
+				acc += std::dot(weight, intermediate);
+			}
+		} else {
+			for let r: u32 = lane_unit; r < chunks * 4; r += 8 {
+				let weight = load_b(&cs.b, b_row + r * elem_bytes);
+				let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + r]);
+				acc = std::fma(weight, intermediate, acc);
+			}
+		}
+		let tail_from = chunks * 4;
+		let tail = rank - tail_from;
+		thread if lane_unit < tail {
+			let r = tail_from + lane_unit;
+			let weight = load_b(&cs.b, b_row + r * elem_bytes);
+			let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + r]);
+			acc = std::fma(weight, intermediate, acc);
+		}
+		let reduced = reduce_b_scalar(acc, lane, lane_unit, &scalar_scratch);
+		thread if lane_unit == 0 && row_base < rows {
+			let dst_index = (dst_offset >> 2) + row_base;
+			if cs.pc.overwrite != 0 {
+				cs.dst[dst_index] = scale * reduced;
+			} else {
+				cs.dst[dst_index] += scale * reduced;
+			}
+		}
+		return;
+	}
+	let acc: [array; 8]f32;
+	const for let t: u32 = 0; t < 8; t += 1 {
+		acc[t] = 0.0;
+	}
+	let chunks = rank / 4;
+	if (b_row & 3) == 0 {
+		for let chunk: u32 = lane_unit; chunk < chunks; chunk += 8 {
+			let r = chunk * 4;
+			let weight = load_vec4(&cs.b, b_row + r * elem_bytes);
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					let intermediate = quant_decode::load_f32x4(&cs.tmp, tmp_base + t * tmp_stride + r);
+					acc[t] += std::dot(weight, intermediate);
+				}
+			}
+		}
+	} else {
+		for let r: u32 = lane_unit; r < chunks * 4; r += 8 {
+			let weight = load_b(&cs.b, b_row + r * elem_bytes);
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + t * tmp_stride + r]);
+					acc[t] = std::fma(weight, intermediate, acc[t]);
+				}
+			}
+		}
+	}
+	let tail_from = chunks * 4;
+	let tail = rank - tail_from;
+	thread if lane_unit < tail {
+		let r = tail_from + lane_unit;
+		let weight = load_b(&cs.b, b_row + r * elem_bytes);
+		const for let t: u32 = 0; t < 8; t += 1 {
+			if t < live {
+					let intermediate = std::uint_bits_to_float(cs.tmp[tmp_base + t * tmp_stride + r]);
+				acc[t] = std::fma(weight, intermediate, acc[t]);
+			}
+		}
+	}
+	let reduced = reduce_b_acc(acc, lane, lane_unit, live, &scratch);
+	thread if lane_unit == 0 && row_base < rows {
+		let dst_base = (dst_offset >> 2) + token_base * (dst_stride >> 2) + row_base;
+		let dst_stride_words = dst_stride >> 2;
+		const for let t: u32 = 0; t < 8; t += 1 {
+			if t < live {
+				if cs.pc.overwrite != 0 {
+					cs.dst[dst_base + t * dst_stride_words] = scale * reduced[t];
+				} else {
+					cs.dst[dst_base + t * dst_stride_words] += scale * reduced[t];
+				}
+			}
+		}
+	}
+}

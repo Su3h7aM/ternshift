@@ -22,6 +22,82 @@ qwen4_mat_weight :: proc(view: Tensor_View) -> cpu.Mat_Weight {
 	return {data = view.data, dtype = view.dtype, rows = view.rows, cols = view.cols}
 }
 
+// qwen4_project_vec runs one matrix-vector projection and adds any active LoRA
+// delta for that base tensor.
+@(private)
+qwen4_project_vec :: proc(
+	weights: ^Qwen4_Weights,
+	dst: []f32,
+	view: Tensor_View,
+	src: []f32,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+) {
+	cpu.mat_vec(dst, qwen4_mat_weight(view), src, scratch, pool)
+	lora_apply_view(weights.lora, dst, src, view, 1)
+}
+
+// qwen4_router_logits runs the MoE router projection for `tokens` rows and adds
+// any active router LoRA delta in FP32 before the caller's softmax/top-k. The
+// base router can use a stored quantized payload, but router LoRA always works
+// from the materialized F32 logits instead of a fused quantized router path.
+@(private)
+qwen4_router_logits :: proc(
+	weights: ^Qwen4_Weights,
+	logits: []f32,
+	block: ^Qwen4_Block_Weights,
+	input: []f32,
+	tokens: int,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+	mat_scratch: ^cpu.Scratch = nil,
+) -> bool {
+	gate := block.ffn_gate_inp
+	if tokens < 0 || gate.rows <= 0 || gate.cols <= 0 || gate.data == nil ||
+	   len(logits) < tokens*gate.rows || len(input) < tokens*gate.cols ||
+	   !qwen4_matrix_dtype(gate.dtype) || gate.cols%tensor.dtype_block_elements(gate.dtype) != 0 {
+		return false
+	}
+	row_bytes := tensor_view_row_bytes(gate)
+	if row_bytes <= 0 || gate.rows > max(int)/row_bytes || len(gate.data) != gate.rows*row_bytes {
+		return false
+	}
+	if tokens == 0 {
+		return true
+	}
+	if gate.dtype == .F32 {
+		if mat_scratch != nil && mat_scratch.max_cols >= gate.cols && mat_scratch.max_rows >= tokens {
+			if cpu.mat_mul(
+				logits[:tokens*gate.rows],
+				qwen4_mat_weight(gate),
+				input[:tokens*gate.cols],
+				tokens,
+				mat_scratch,
+				pool,
+			) != .None {
+				return false
+			}
+		} else {
+			for token in 0 ..< tokens {
+				if cpu.mat_mul(
+					logits[token*gate.rows:][:gate.rows],
+					qwen4_mat_weight(gate),
+					input[token*gate.cols:][:gate.cols],
+					1,
+					scratch,
+					pool,
+				) != .None {
+					return false
+				}
+			}
+		}
+	} else {
+		qwen4_router_project_stored(logits, gate, input, tokens)
+	}
+	lora_apply_view(weights.lora, logits[:tokens*gate.rows], input[:tokens*gate.cols], gate, tokens)
+	return true
+}
+
 // qwen4_expert_weight views one expert of a rank 3 routed-expert tensor as a
 // row-major weight matrix of `rows` output rows.
 @(private)
@@ -201,7 +277,7 @@ qwen4_forward_token :: proc(
 		if block.has_ple {
 			qwen4_ple_apply(weights, state, scratch, pool, token_id, layer, pos)
 		}
-		qwen4_hc_mix_layer(state, scratch, block, attn = true, pool = pool)
+		qwen4_hc_mix_layer(state, scratch, block, attn = true, pool = pool, lora = weights.lora, layer = layer)
 		switch block.kind {
 		case .Recurrent:
 			qwen4_gdn_layer(weights, state, scratch, pool, block, layer)
@@ -210,12 +286,12 @@ qwen4_forward_token :: proc(
 		}
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 
-		qwen4_hc_mix_layer(state, scratch, block, attn = false, pool = pool)
+		qwen4_hc_mix_layer(state, scratch, block, attn = false, pool = pool, lora = weights.lora, layer = layer)
 		qwen4_moe_layer(weights, state, scratch, pool, block, layer, pos, residency) or_return
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 	}
 
-	qwen4_hc_head(weights, state, scratch, pool)
+	qwen4_hc_head(weights, state, scratch, pool, lora = weights.lora)
 	if state.ple.has_table {
 		state.ple.history[0] = state.ple.history[1]
 		state.ple.history[1] = token_id
@@ -224,7 +300,7 @@ qwen4_forward_token :: proc(
 	if !compute_logits {
 		return nil, true
 	}
-	cpu.mat_vec(state.scratch.logits, qwen4_mat_weight(weights.output), state.scratch.head, scratch, pool)
+	qwen4_project_vec(weights, state.scratch.logits, weights.output, state.scratch.head, scratch, pool)
 	return state.scratch.logits, true
 }
 
@@ -269,11 +345,11 @@ qwen4_forward_tokens :: proc(
 		defer qwen4_cpu_prefill_destroy(&batch, state.allocator)
 		if qwen4_cpu_prefill_init(&batch, state, pool, min(len(tokens), QWEN4_CPU_PREFILL_ROWS)) {
 			qwen4_cpu_prefill_run(weights, state, &batch, tokens, start_pos) or_return
-			qwen4_hc_head(weights, state, scratch, pool)
+			qwen4_hc_head(weights, state, scratch, pool, lora = weights.lora)
 			if !compute_logits {
 				return nil, true
 			}
-			cpu.mat_vec(state.scratch.logits, qwen4_mat_weight(weights.output), state.scratch.head, scratch, pool)
+			qwen4_project_vec(weights, state.scratch.logits, weights.output, state.scratch.head, scratch, pool)
 			return state.scratch.logits, true
 		}
 	}
@@ -312,8 +388,8 @@ qwen4_ple_apply :: proc(
 	s := &state.scratch
 	block := &weights.blocks[layer]
 	qwen4_ple_embed(state, s.ple_emb, token_id, state.ple.history)
-	cpu.mat_vec(s.ple_key, qwen4_mat_weight(block.ple_key), s.ple_emb, scratch, pool)
-	cpu.mat_vec(s.ple_value, qwen4_mat_weight(block.ple_value), s.ple_emb, scratch, pool)
+	qwen4_project_vec(weights, s.ple_key, block.ple_key, s.ple_emb, scratch, pool)
+	qwen4_project_vec(weights, s.ple_value, block.ple_value, s.ple_emb, scratch, pool)
 	qwen4_ple_apply_projected(state, block, state.res_hc, s.ple_key, s.ple_value)
 }
 
@@ -393,16 +469,27 @@ qwen4_hc_mix_layer :: proc(
 	block: ^Qwen4_Block_Weights,
 	attn: bool,
 	pool: ^tensor.Thread_Pool = nil,
+	lora: ^LoRA_Adapter = nil,
+	layer := -1,
 ) {
 	cfg := &state.cfg
 	s := &state.scratch
 	norm := block.hc_ffn_norm
 	down_inject := block.hc_ffn_down_inject
 	up := block.hc_ffn_up
+	hc_mixer := Qwen4_HC_Mixer.Ffn
 	if attn {
 		norm = block.hc_attn_norm
 		down_inject = block.hc_attn_down_inject
 		up = block.hc_attn_up
+		hc_mixer = .Attn
+	}
+	delta_ctx := Qwen4_HC_LoRA_Context {
+		adapter  = lora,
+		layer    = layer,
+		mixer    = hc_mixer,
+		low_rank = cfg.hc_low_rank,
+		streams  = state.streams,
 	}
 	mixer := cpu.Qwen4_HC_Weights {
 		norm        = qwen4_f32_tensor(norm),
@@ -412,6 +499,12 @@ qwen4_hc_mix_layer :: proc(
 		streams     = state.streams,
 		low_rank    = cfg.hc_low_rank,
 		eps         = cfg.rms_epsilon,
+		delta       = qwen4_hc_lora_delta,
+		delta_ctx   = rawptr(&delta_ctx),
+	}
+	if lora == nil || !lora.hc_active {
+		mixer.delta = nil
+		mixer.delta_ctx = nil
 	}
 	work := cpu.Qwen4_HC_Scratch {
 		normed     = s.hc_normed,
@@ -429,9 +522,18 @@ qwen4_hc_head :: proc(
 	state: ^Qwen4_State,
 	scratch: ^cpu.Scratch,
 	pool: ^tensor.Thread_Pool = nil,
+	lora: ^LoRA_Adapter = nil,
 ) {
 	cfg := &state.cfg
 	s := &state.scratch
+	delta_ctx := Qwen4_HC_LoRA_Context {
+		adapter  = lora,
+		layer    = -1,
+		mixer    = .Attn,
+		low_rank = cfg.hc_low_rank,
+		streams  = state.streams,
+		head     = true,
+	}
 	mixer := cpu.Qwen4_HC_Weights {
 		norm     = qwen4_f32_tensor(weights.output_hc_norm),
 		down     = qwen4_mat_weight(weights.output_hc_down),
@@ -440,6 +542,12 @@ qwen4_hc_head :: proc(
 		streams  = state.streams,
 		low_rank = cfg.hc_low_rank,
 		eps      = cfg.rms_epsilon,
+		delta    = qwen4_hc_lora_delta,
+		delta_ctx = rawptr(&delta_ctx),
+	}
+	if lora == nil || !lora.hc_active {
+		mixer.delta = nil
+		mixer.delta_ctx = nil
 	}
 	work := cpu.Qwen4_HC_Scratch {
 		normed     = s.hc_normed,
@@ -461,8 +569,8 @@ qwen4_gdn_layer :: proc(
 	layer: int,
 ) {
 	s := &state.scratch
-	cpu.mat_vec(s.gdn_projected, qwen4_mat_weight(block.attn_qkv_gate), s.mixed, scratch, pool)
-	cpu.mat_vec(s.gdn_beta_alpha, qwen4_mat_weight(block.ssm_beta_alpha), s.mixed, scratch, pool)
+	qwen4_project_vec(weights, s.gdn_projected, block.attn_qkv_gate, s.mixed, scratch, pool)
+	qwen4_project_vec(weights, s.gdn_beta_alpha, block.ssm_beta_alpha, s.mixed, scratch, pool)
 	input := Qwen4_Gdn_Input{s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_z, s.gdn_beta, s.gdn_decay}
 	recurrent := &state.recurrent[layer]
 	cfg := &state.cfg
@@ -472,7 +580,7 @@ qwen4_gdn_layer :: proc(
 		cfg.head_count, cfg.ssm_time_step_rank, cfg.ssm_state_size, pool, .Interleaved,
 	)
 	qwen4_gdn_finish(cfg, block, s.gdn_gated, s.gdn_rec, input.z)
-	cpu.mat_vec(s.layer_out, qwen4_mat_weight(block.ssm_out), s.gdn_gated, scratch, pool)
+	qwen4_project_vec(weights, s.layer_out, block.ssm_out, s.gdn_gated, scratch, pool)
 }
 
 @(private)
@@ -552,13 +660,13 @@ qwen4_attention_layer :: proc(
 ) {
 	s := &state.scratch
 	projected := Qwen4_Attention_Projected{s.attn_q_packed, s.attn_k, s.attn_v, s.idx_q, s.idx_k_raw}
-	cpu.mat_vec(projected.q_packed, qwen4_mat_weight(block.attn_q), s.mixed, scratch, pool)
-	cpu.mat_vec(projected.k, qwen4_mat_weight(block.attn_k), s.mixed, scratch, pool)
-	cpu.mat_vec(projected.v, qwen4_mat_weight(block.attn_v), s.mixed, scratch, pool)
-	cpu.mat_vec(projected.idx_q, qwen4_mat_weight(block.indexer_q_proj), s.mixed, scratch, pool)
-	cpu.mat_vec(projected.idx_k, qwen4_mat_weight(block.indexer_k_proj), s.mixed, scratch, pool)
+	qwen4_project_vec(weights, projected.q_packed, block.attn_q, s.mixed, scratch, pool)
+	qwen4_project_vec(weights, projected.k, block.attn_k, s.mixed, scratch, pool)
+	qwen4_project_vec(weights, projected.v, block.attn_v, s.mixed, scratch, pool)
+	qwen4_project_vec(weights, projected.idx_q, block.indexer_q_proj, s.mixed, scratch, pool)
+	qwen4_project_vec(weights, projected.idx_k, block.indexer_k_proj, s.mixed, scratch, pool)
 	qwen4_attention_step(state, block, layer, pos, projected, s.attn_out)
-	cpu.mat_vec(s.layer_out, qwen4_mat_weight(block.attn_output), s.attn_out, scratch, pool)
+	qwen4_project_vec(weights, s.layer_out, block.attn_output, s.attn_out, scratch, pool)
 }
 
 @(private)
@@ -716,11 +824,7 @@ qwen4_moe_layer :: proc(
 	s := &state.scratch
 	width := state.width
 
-	if block.ffn_gate_inp.dtype == .F32 {
-		cpu.mat_vec(s.router_logits, qwen4_mat_weight(block.ffn_gate_inp), s.mixed, scratch, pool)
-	} else {
-		qwen4_router_project_stored(s.router_logits, block.ffn_gate_inp, s.mixed, 1)
-	}
+	qwen4_router_logits(weights, s.router_logits, block, s.mixed, 1, scratch, pool) or_return
 	if !qwen4_router_finite(s.router_logits) {
 		return false
 	}
@@ -731,19 +835,27 @@ qwen4_moe_layer :: proc(
 		up := qwen4_expert_weight(block.ffn_up_exps, expert, cfg.expert_ff_len)
 		cpu.mat_vec(s.expert_gate, gate, s.mixed, scratch, pool)
 		cpu.mat_vec(s.expert_up, up, s.mixed, scratch, pool)
+		if !lora_apply_expert_view(weights.lora, s.expert_gate, s.mixed, block.ffn_gate_exps, expert, 1) ||
+		   !lora_apply_expert_view(weights.lora, s.expert_up, s.mixed, block.ffn_up_exps, expert, 1) {
+			return false
+		}
 		cpu.swiglu(s.expert_buf, s.expert_gate, s.expert_up)
 		down := qwen4_expert_weight(block.ffn_down_exps, expert, width)
-		cpu.mat_vec(s.expert_outputs[slot*width:(slot+1)*width], down, s.expert_buf, scratch, pool)
+		expert_output := s.expert_outputs[slot*width:(slot+1)*width]
+		cpu.mat_vec(expert_output, down, s.expert_buf, scratch, pool)
+		if !lora_apply_expert_view(weights.lora, expert_output, s.expert_buf, block.ffn_down_exps, expert, 1) {
+			return false
+		}
 		if residency != nil {
 			_ = residency_record_access(residency, layer, expert, u64(pos))
 		}
 	}
 	cpu.qwen4_moe_accumulate(s.routed, s.expert_outputs, s.expert_weights, top, width)
 
-	cpu.mat_vec(s.shared_gate, qwen4_mat_weight(block.ffn_gate_shexp), s.mixed, scratch, pool)
-	cpu.mat_vec(s.shared_up, qwen4_mat_weight(block.ffn_up_shexp), s.mixed, scratch, pool)
+	qwen4_project_vec(weights, s.shared_gate, block.ffn_gate_shexp, s.mixed, scratch, pool)
+	qwen4_project_vec(weights, s.shared_up, block.ffn_up_shexp, s.mixed, scratch, pool)
 	cpu.swiglu(s.shared_buf, s.shared_gate, s.shared_up)
-	cpu.mat_vec(s.shared_out, qwen4_mat_weight(block.ffn_down_shexp), s.shared_buf, scratch, pool)
+	qwen4_project_vec(weights, s.shared_out, block.ffn_down_shexp, s.shared_buf, scratch, pool)
 	cpu.qwen4_moe_add_shared(
 		s.routed,
 		s.shared_out,

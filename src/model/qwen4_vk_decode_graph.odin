@@ -178,6 +178,12 @@ qwen4_vk_decode_spin_ns :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
 
 @(private)
 qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	// An active LoRA adapter needs per-projection delta dispatches, which the
+	// fused decode graph does not record; the legacy Vulkan decode path runs
+	// every projection through the shared LoRA hook instead.
+	if qwen4_vk_lora_trunk_active(&executor.lora) {
+		return false
+	}
 	if !executor.ctx.caps.timeline_semaphore || !qwen4_router_on_gpu(executor.router_mode) ||
 	   !executor.batched_experts || executor.residency_phase != .Decode {
 		return false

@@ -1024,6 +1024,14 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// recorded. Nil profile = off.
 	residency_profile: ^Residency_Profile,
 	profile_path:      string,
+	// lora is the active adapter's GPU runtime. Base GGUF weights stay immutable.
+	lora:              Qwen4_Vk_LoRA_Runtime,
+	// router_fast_suspended records a fast Q8_0/BF16 router mode disabled for
+	// an active router LoRA adapter; it is restored when the router target
+	// leaves the adapter.
+	router_fast_suspended: bool,
+	saved_router_mode:     Qwen4_Router_Mode,
+	saved_router_bf16:     bool,
 }
 
 // qwen4_vk_hybrid_error_string names an initialization or forward failure.
@@ -1369,6 +1377,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 			vk.destroy_command_resources(&executor.ctx, &slot)
 		}
 		qwen4_vk_decode_graph_destroy(executor, loc)
+		qwen4_vk_lora_runtime_destroy(&executor.lora)
 		vk.destroy_buffer(&executor.ctx, &executor.transfer_staging)
 		for &pipeline in executor.pipelines.gemv {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
@@ -1442,6 +1451,234 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	return .None
 }
 
+// qwen4_vk_hybrid_set_lora installs (or clears, with nil) the active adapter's
+// GPU runtime. Unsupported targets, executor modes and pipeline resources are
+// validated before queued work is drained; a failed upload leaves the previous
+// runtime intact. A router LoRA suspension of an incompatible fast router mode
+// is recorded only after the replacement runtime commits, and is restored when
+// the adapter stops targeting the router.
+qwen4_vk_hybrid_set_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	adapter: ^LoRA_Adapter,
+	allocator := context.allocator,
+) -> (failure: string) {
+	if executor == nil || executor.ctx.device == nil {
+		return fmt.aprintf("Qwen4 Vulkan executor is not initialized", allocator = allocator)
+	}
+	if adapter != nil && (len(adapter.pairs) > 0 || len(adapter.expert_pairs) > 0) {
+		if executor.weights == nil || !executor.trunk_enabled ||
+		   len(executor.layers) != executor.weights.cfg.trunk_block_count {
+			return fmt.aprintf(
+				"Qwen4 Vulkan LoRA requires the GPU dense trunk executor mode",
+				allocator = allocator,
+			)
+		}
+		max_buffer_bytes := u64(executor.ctx.caps.max_storage_buffer_range)
+		if validation := qwen4_vk_lora_validate_adapter(
+			executor.weights, adapter, QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, allocator,
+			max_buffer_bytes,
+		); validation != "" {
+			return validation
+		}
+		if !executor.ctx.caps.push_descriptor {
+			return fmt.aprintf(
+				"Vulkan device lacks push descriptors required for Qwen4 LoRA",
+				allocator = allocator,
+			)
+		}
+		for key, _ in adapter.pairs {
+			if key == "output.weight" || key == "output_hc_down.weight" || key == "output_hc_up.weight" {
+				continue
+			}
+			layer, target, parsed := qwen4_lora_parse_target_name(key)
+			if !parsed {
+				continue
+			}
+			switch target {
+			case .Ffn_Gate_Shexp, .Ffn_Up_Shexp, .Ffn_Down_Shexp:
+				if !executor.layers[layer].shared_gpu {
+					return fmt.aprintf(
+						"Qwen4 Vulkan LoRA target %q requires the GPU shared expert on block %d",
+						key, layer, allocator = allocator,
+					)
+			}
+			case .Attn_Qkv_Gate, .Ssm_Beta_Alpha, .Ssm_Out, .Attn_Q, .Attn_K, .Attn_V, .Attn_Output,
+			     .Hc_Attn_Down, .Hc_Attn_Inject, .Hc_Attn_Down_Inject, .Hc_Attn_Up,
+			     .Hc_Ffn_Down, .Hc_Ffn_Inject, .Hc_Ffn_Down_Inject, .Hc_Ffn_Up:
+			case .Indexer_Q, .Indexer_K, .Ple_Key, .Ple_Value, .Ffn_Gate_Inp:
+			}
+		}
+		if pipeline_failure := qwen4_vk_lora_runtime_prepare(&executor.ctx, &executor.lora, allocator); pipeline_failure != "" {
+			return pipeline_failure
+		}
+	}
+	has_router := adapter != nil && len(adapter.pairs) > 0 &&
+		qwen4_vk_lora_adapter_has_router_target(adapter)
+	fast_router_incompatible := has_router &&
+		(executor.router_mode == .Q8_0_GPU || executor.router_mode == .Q8_0_Host || executor.router_bf16)
+	if err := qwen4_vk_hybrid_wait_pending(executor); err != .None {
+		return fmt.aprintf("cannot drain Qwen4 work for the LoRA swap: %s", qwen4_vk_hybrid_error_string(err), allocator = allocator)
+	}
+	if err := vk.wait_queued_work(&executor.ctx, "LoRA swap", true); err != .None {
+		return fmt.aprintf("cannot drain Vulkan work for the LoRA swap: %s", vk.vk_error_string(err), allocator = allocator)
+	}
+	failure = qwen4_vk_lora_runtime_set(
+		&executor.ctx, &executor.lora, executor.weights, adapter,
+		QWEN4_VK_HYBRID_BATCH_MAX_TOKENS, allocator,
+	)
+	if failure == "" {
+		if executor.router_fast_suspended {
+			if !has_router {
+				executor.router_mode = executor.saved_router_mode
+				executor.router_bf16 = executor.saved_router_bf16
+				executor.router_fast_suspended = false
+				executor.saved_router_mode = .F32_Host
+				executor.saved_router_bf16 = false
+			}
+		} else if fast_router_incompatible {
+			executor.saved_router_mode = executor.router_mode
+			executor.saved_router_bf16 = executor.router_bf16
+			executor.router_mode = .F32_Host
+			executor.router_bf16 = false
+			executor.router_fast_suspended = true
+		}
+		qwen4_vk_hybrid_invalidate_recorded_slots(executor)
+	}
+	return failure
+}
+
+// qwen4_vk_hybrid_invalidate_recorded_slots drops every pre-recorded decode
+// and verify command slot, so a command cached under one adapter generation is
+// never submitted under another. Called after a successful adapter swap.
+@(private)
+qwen4_vk_hybrid_invalidate_recorded_slots :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	if executor == nil {
+		return
+	}
+	for &layer in executor.decode_graph.layers {
+		layer.route_cached = false
+		layer.experts_cached = false
+		layer.stream_cached = false
+	}
+	executor.decode_graph.tail_cached = false
+	if executor.batch != nil {
+		for &slots in executor.batch.verify_graph.layers {
+			slots.route_cached = false
+			slots.experts_cached = false
+		}
+		executor.batch.verify_graph.tokens = 0
+		executor.batch.verify_graph.snap_rec = {}
+		executor.batch.verify_graph.snap_conv = {}
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_lora_active :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	return executor != nil && qwen4_vk_lora_active(&executor.lora)
+}
+
+@(private)
+qwen4_vk_hybrid_lora_targets :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	target: Qwen4_LoRA_Target,
+) -> bool {
+	return executor != nil && qwen4_vk_lora_target_active(&executor.lora, layer, target)
+}
+
+@(private)
+qwen4_vk_hybrid_apply_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+	target: Qwen4_LoRA_Target,
+	src_buf: ^vk.Buffer,
+	src_offset_bytes: u64,
+	src_stride: int,
+	dst_buf: ^vk.Buffer,
+	dst_offset_bytes: u64,
+	dst_stride: int,
+	tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !qwen4_vk_hybrid_lora_active(executor) {
+		return .None
+	}
+	if err := qwen4_vk_lora_apply(
+		&executor.lora, command, layer, target,
+		src_buf, src_offset_bytes, src_stride,
+		dst_buf, dst_offset_bytes, dst_stride, tokens,
+	); err != .None {
+		return .Invalid_Argument
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_apply_expert_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	layer: int,
+	target: Qwen4_LoRA_Expert_Target,
+	expert: int,
+	src_buf: ^vk.Buffer,
+	src_offset_bytes: u64,
+	src_stride: int,
+	dst_buf: ^vk.Buffer,
+	dst_offset_bytes: u64,
+	dst_stride: int,
+	tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !qwen4_vk_hybrid_lora_active(executor) {
+		return .None
+	}
+	if err := qwen4_vk_lora_apply_expert(
+		&executor.lora, command, layer, target, expert,
+		src_buf, src_offset_bytes, src_stride,
+		dst_buf, dst_offset_bytes, dst_stride, tokens,
+	); err != .None {
+		return .Invalid_Argument
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_apply_output_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	src_buf: ^vk.Buffer,
+	src_offset_bytes: u64,
+	src_stride: int,
+	dst_buf: ^vk.Buffer,
+	dst_offset_bytes: u64,
+	dst_stride: int,
+	tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !qwen4_vk_hybrid_lora_active(executor) {
+		return .None
+	}
+	if err := qwen4_vk_lora_apply_output(
+		&executor.lora, command,
+		src_buf, src_offset_bytes, src_stride,
+		dst_buf, dst_offset_bytes, dst_stride, tokens,
+	); err != .None {
+		return .Invalid_Argument
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_apply_cpu_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst, src: []f32,
+	view: Tensor_View,
+	tokens: int,
+) {
+	if executor == nil || executor.weights == nil || executor.weights.lora == nil {
+		return
+	}
+	lora_apply_view(executor.weights.lora, dst, src, view, tokens)
+}
+
 @(private)
 qwen4_vk_hybrid_route_host :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -1454,19 +1691,40 @@ qwen4_vk_hybrid_route_host :: proc(
 	pool: ^tensor.Thread_Pool,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
-	ok, non_finite: bool
-	if executor.router_mode == .Q8_0_Host {
-		ok = qwen4_router_cpu_quantized_route_batch(
-			&executor.router_quantized[layer], mixed, tokens, cfg.expert_used_count,
-			ids, weights, logits, router_scratch, pool, &non_finite,
-		)
-	} else {
-		ok = qwen4_router_route_stored(
-			executor.weights.blocks[layer].ffn_gate_inp, mixed, tokens, cfg.expert_used_count,
-			ids, weights, logits, pool, &non_finite,
-		)
+	gate := executor.weights.blocks[layer].ffn_gate_inp
+	top := cfg.expert_used_count
+	if tokens < 0 || gate.cols <= 0 || gate.rows <= 0 ||
+	   !qwen4_router_cpu_valid_batch(tokens, gate.cols, gate.rows, top, len(mixed), len(ids), len(weights), len(logits)) {
+		return .Unsupported_Weights
 	}
-	if !ok {
+	if qwen4_vk_lora_router_active(&executor.lora, layer) &&
+	   (executor.router_mode == .Q8_0_Host || executor.router_mode == .Q8_0_GPU || executor.router_bf16) {
+		return .Unsupported_Weights
+	}
+	logits_slice := logits[:tokens*gate.rows]
+	non_finite := false
+	if tokens > 0 {
+		if executor.router_mode == .Q8_0_Host {
+			router := &executor.router_quantized[layer]
+			if router == nil || router.dim != gate.cols || router.n_experts != gate.rows ||
+			   !qwen4_router_finite(mixed[:tokens*gate.cols], &non_finite) ||
+			   !qwen4_router_cpu_quantized_project(router, mixed, tokens, logits_slice, router_scratch, pool) {
+				return .Non_Finite_Logits if non_finite else .Unsupported_Weights
+			}
+		} else {
+			if !qwen4_matrix_dtype(gate.dtype) || gate.cols%tensor.dtype_block_elements(gate.dtype) != 0 ||
+			   len(gate.data) != gate.rows*tensor_view_row_bytes(gate) {
+				return .Unsupported_Weights
+			}
+			qwen4_router_project_stored(logits_slice, gate, mixed, tokens)
+		}
+		if !qwen4_vk_lora_apply_host_router(
+			&executor.lora, layer, logits_slice, mixed[:tokens*gate.cols], tokens,
+		) {
+			return .Unsupported_Weights
+		}
+	}
+	if !qwen4_router_cpu_select_batch(logits_slice, ids, weights, tokens, gate.rows, top, pool, &non_finite) {
 		return .Non_Finite_Logits if non_finite else .Unsupported_Weights
 	}
 	return .None
@@ -1927,6 +2185,9 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	defer if !indirect {
 		executor.counters.expert_dispatches += u64(dispatches)
 	}
+	shared_gate_lora := qwen4_vk_hybrid_lora_targets(executor, layer, .Ffn_Gate_Shexp)
+	shared_up_lora := qwen4_vk_hybrid_lora_targets(executor, layer, .Ffn_Up_Shexp)
+	shared_fused := layer_data.shared_fused_q8 && !shared_gate_lora && !shared_up_lora
 
 	// Phase 1.
 	qwen4_vk_hybrid_record_batched_gate_up(executor, command, layer, 1, executor.batched_sets, groups, args) or_return
@@ -1936,7 +2197,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 			executor, command, Qwen4_Vk_Hybrid_Gemv.F32,
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)], 1, width, 0,
 		) or_return
-		if layer_data.shared_fused_q8 {
+		if shared_fused {
 			qwen4_vk_hybrid_dispatch_shared_gate_up(executor, command, layer) or_return
 			dispatches += 2 // shared bias + fused gate/up/SwiGLU
 		} else {
@@ -1944,9 +2205,17 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 				executor, command, layer_data.gate_kernel,
 				layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)], shared_ff, width, 0,
 			) or_return
+			qwen4_vk_hybrid_apply_lora(
+				executor, command, layer, .Ffn_Gate_Shexp,
+				&executor.buffers.input, 0, width, &executor.buffers.expert_gate, 0, shared_ff, 1,
+			) or_return
 			qwen4_vk_hybrid_dispatch_gemv(
 				executor, command, layer_data.up_kernel,
 				layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)], shared_ff, width, 0,
+			) or_return
+			qwen4_vk_hybrid_apply_lora(
+				executor, command, layer, .Ffn_Up_Shexp,
+				&executor.buffers.input, 0, width, &executor.buffers.expert_up, 0, shared_ff, 1,
 			) or_return
 			dispatches += 3
 		}
@@ -1962,7 +2231,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	if !layer_data.shared_gpu {
 		return .None
 	}
-	if !layer_data.shared_fused_q8 {
+	if !shared_fused {
 		qwen4_vk_hybrid_dispatch_swiglu(executor, command, layer_data.shared_ff_len)
 		dispatches += 1
 	}
@@ -1972,6 +2241,11 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.down_kernel,
 		layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Down)], width, layer_data.shared_ff_len, 0,
+	) or_return
+	qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Ffn_Down_Shexp,
+		&executor.buffers.expert_swiglu, 0, layer_data.shared_ff_len,
+		&executor.buffers.shared_out, 0, width, 1,
 	) or_return
 	dispatches += 1
 	return .None
@@ -1989,7 +2263,8 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 	command: ^vk.Command,
 	layer: int,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if executor.batched_experts && executor.layers[layer].routed_batch != .None {
+	if executor.batched_experts && executor.layers[layer].routed_batch != .None &&
+	   !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) {
 		return qwen4_vk_hybrid_record_gpu_experts_batched(executor, command, layer)
 	}
 	cfg := &executor.weights.cfg
@@ -2028,15 +2303,30 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		// Phase 1: every member's gate and up.
 		for slot, batch_slot in members[:count] {
 			slab := executor.slab_indices[slot]
+			expert := int(executor.selected_ids_host[slot])
 			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
 				executor, command, gate_kernel, executor.slabs[slab].gate, ff, width, batch_slot*stride,
 			); dispatch_err != .None {
 				return dispatch_err
 			}
+			if lora_err := qwen4_vk_hybrid_apply_expert_lora(
+				executor, command, layer, .Gate, expert,
+				&executor.buffers.input, 0, width,
+				&executor.buffers.expert_gate, u64(batch_slot*stride)*size_of(f32), ff, 1,
+			); lora_err != .None {
+				return lora_err
+			}
 			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
 				executor, command, up_kernel, executor.slabs[slab].up, ff, width, batch_slot*stride,
 			); dispatch_err != .None {
 				return dispatch_err
+			}
+			if lora_err := qwen4_vk_hybrid_apply_expert_lora(
+				executor, command, layer, .Up, expert,
+				&executor.buffers.input, 0, width,
+				&executor.buffers.expert_up, u64(batch_slot*stride)*size_of(f32), ff, 1,
+			); lora_err != .None {
+				return lora_err
 			}
 		}
 		vk.cmd_barrier_compute(command)
@@ -2046,6 +2336,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		// Phase 3: every down projection reads its slot and writes its own row.
 		for slot, batch_slot in members[:count] {
 			slab := executor.slab_indices[slot]
+			expert := int(executor.selected_ids_host[slot])
 			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
 				executor,
 				command,
@@ -2057,6 +2348,13 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			); dispatch_err != .None {
 				return dispatch_err
 			}
+			if lora_err := qwen4_vk_hybrid_apply_expert_lora(
+				executor, command, layer, .Down, expert,
+				&executor.buffers.expert_swiglu, u64(batch_slot*stride)*size_of(f32), ff,
+				&executor.buffers.expert_outputs, u64(executor.gpu_slots_host[slot]*width)*size_of(f32), width, 1,
+			); lora_err != .None {
+				return lora_err
+			}
 		}
 		if first < top_k {
 			vk.cmd_barrier_compute(command)
@@ -2064,9 +2362,12 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 	}
 
 	if layer_data.shared_gpu {
-		executor.counters.expert_dispatches += 4 if layer_data.shared_fused_q8 else 5
 		shared_ff := layer_data.shared_ff_len
-		if layer_data.shared_fused_q8 {
+		shared_gate_lora := qwen4_vk_hybrid_lora_targets(executor, layer, .Ffn_Gate_Shexp)
+		shared_up_lora := qwen4_vk_hybrid_lora_targets(executor, layer, .Ffn_Up_Shexp)
+		shared_fused := layer_data.shared_fused_q8 && !shared_gate_lora && !shared_up_lora
+		executor.counters.expert_dispatches += 4 if shared_fused else 5
+		if shared_fused {
 			if fused_err := qwen4_vk_hybrid_dispatch_shared_gate_up(executor, command, layer); fused_err != .None {
 				return fused_err
 			}
@@ -2080,6 +2381,11 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			0,
 		); gate_err != .None {
 			return gate_err
+		} else if gate_lora_err := qwen4_vk_hybrid_apply_lora(
+			executor, command, layer, .Ffn_Gate_Shexp,
+			&executor.buffers.input, 0, width, &executor.buffers.expert_gate, 0, shared_ff, 1,
+		); gate_lora_err != .None {
+			return gate_lora_err
 		} else if up_err := qwen4_vk_hybrid_dispatch_gemv(
 			executor,
 			command,
@@ -2090,6 +2396,11 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			0,
 		); up_err != .None {
 			return up_err
+		} else if up_lora_err := qwen4_vk_hybrid_apply_lora(
+			executor, command, layer, .Ffn_Up_Shexp,
+			&executor.buffers.input, 0, width, &executor.buffers.expert_up, 0, shared_ff, 1,
+		); up_lora_err != .None {
+			return up_lora_err
 		}
 		if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
 			executor,
@@ -2103,7 +2414,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			return dispatch_err
 		}
 		vk.cmd_barrier_compute(command)
-		if !layer_data.shared_fused_q8 {
+		if !shared_fused {
 			qwen4_vk_hybrid_dispatch_swiglu(executor, command, shared_ff)
 			vk.cmd_barrier_compute(command)
 		}
@@ -2117,6 +2428,13 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			0,
 		); dispatch_err != .None {
 			return dispatch_err
+		}
+		if apply_err := qwen4_vk_hybrid_apply_lora(
+			executor, command, layer, .Ffn_Down_Shexp,
+			&executor.buffers.expert_swiglu, 0, shared_ff,
+			&executor.buffers.shared_out, 0, width, 1,
+		); apply_err != .None {
+			return apply_err
 		}
 	}
 	return .None
@@ -2140,17 +2458,31 @@ qwen4_vk_hybrid_run_cpu_phase :: proc(
 	block := &executor.weights.blocks[layer]
 	layer_data := &executor.layers[layer]
 	if cpu_count > 0 {
-		if !qwen4_moe_cpu_decode(
-			&executor.moe_cpu,
-			block,
-			layer,
-			mixed[:width],
-			executor.cpu_refs[:cpu_count],
-			executor.cpu_partial_host,
-			pool,
-			share_down_encoding,
-		) {
-			return .Unsupported_Weights
+		if qwen4_vk_lora_layer_expert_active(&executor.lora, layer) {
+			if !qwen4_vk_lora_host_experts_decode(
+				&executor.lora,
+				block,
+				mixed[:width],
+				executor.cpu_refs[:cpu_count],
+				executor.cpu_partial_host,
+				scratch,
+				pool,
+			) {
+				return .Unsupported_Weights
+			}
+		} else {
+			if !qwen4_moe_cpu_decode(
+				&executor.moe_cpu,
+				block,
+				layer,
+				mixed[:width],
+				executor.cpu_refs[:cpu_count],
+				executor.cpu_partial_host,
+				pool,
+				share_down_encoding,
+			) {
+				return .Unsupported_Weights
+			}
 		}
 	}
 	if !layer_data.shared_gpu {
@@ -2885,12 +3217,18 @@ qwen4_vk_hybrid_record_decode_tail :: proc(
 	qwen4_vk_hybrid_record_hc_premix(
 		executor, command, executor.head_hc, executor.head_down_set, executor.head_up_set,
 		executor.head_down_kernel, executor.head_up_kernel, cfg.hc_low_rank,
+		kind = .Head,
 	) or_return
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.head_buf})
 	if stamp {
 		qwen4_vk_hybrid_stamp(executor, command, 2)
 	}
 	qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, executor.output_set, cfg.vocab_size, cfg.embedding_length, 0) or_return
+	qwen4_vk_hybrid_apply_output_lora(
+		executor, command,
+		&tb.head_buf, 0, cfg.embedding_length,
+		&tb.logits_buf, 0, cfg.vocab_size, 1,
+	) or_return
 	if argmax {
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.logits_buf})
 		qwen4_vk_hybrid_dispatch_argmax(executor, command)
@@ -3041,7 +3379,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 		if block.has_ple {
 			qwen4_ple_apply(weights, state, scratch, pool, token_id, layer, pos)
 		}
-		qwen4_hc_mix_layer(state, scratch, block, attn = true)
+		qwen4_hc_mix_layer(state, scratch, block, attn = true, lora = weights.lora, layer = layer)
 		switch block.kind {
 		case .Recurrent:
 			qwen4_gdn_layer(weights, state, scratch, pool, block, layer)
@@ -3049,7 +3387,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 			qwen4_attention_layer(weights, state, scratch, pool, block, layer, pos)
 		}
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
-		qwen4_hc_mix_layer(state, scratch, block, attn = false)
+		qwen4_hc_mix_layer(state, scratch, block, attn = false, lora = weights.lora, layer = layer)
 		qwen4_vk_hybrid_elapsed(executor, trunk_start, &executor.profile.trunk_ns)
 
 		moe_start := qwen4_vk_hybrid_tick(executor)
@@ -3069,7 +3407,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	}
 
 	head_start := qwen4_vk_hybrid_tick(executor)
-	qwen4_hc_head(weights, state, scratch)
+	qwen4_hc_head(weights, state, scratch, lora = weights.lora)
 	qwen4_vk_hybrid_elapsed(executor, head_start, &executor.profile.head_ns)
 	if state.ple.has_table {
 		state.ple.history[0] = state.ple.history[1]
@@ -3086,6 +3424,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	}
 	logits_start := qwen4_vk_hybrid_tick(executor)
 	cpu.mat_vec(state.scratch.logits, qwen4_mat_weight(weights.output), state.scratch.head, scratch, pool)
+	lora_apply_view(weights.lora, state.scratch.logits, state.scratch.head, weights.output, 1)
 	qwen4_vk_hybrid_elapsed(executor, logits_start, &executor.profile.logits_ns)
 	return state.scratch.logits, .None
 }
@@ -6043,6 +6382,9 @@ qwen4_vk_hybrid_verify_route :: proc(
 	} else {
 		qwen4_router_project_stored(logits, block.ffn_gate_inp, input, 1)
 	}
+	if !qwen4_vk_lora_apply_host_router(&executor.lora, layer, logits, input, 1) {
+		return
+	}
 	top := cpu.qwen4_moe_route(
 		executor.route_check_ids,
 		executor.route_check_weights,
@@ -6073,9 +6415,12 @@ qwen4_vk_hybrid_run_cpu_shared :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	cpu.mat_vec(executor.cpu_gate, qwen4_vk_hybrid_mat_weight(block.ffn_gate_shexp), input, scratch, pool)
+	qwen4_vk_hybrid_apply_cpu_lora(executor, executor.cpu_gate, input, block.ffn_gate_shexp, 1)
 	cpu.mat_vec(executor.cpu_up, qwen4_vk_hybrid_mat_weight(block.ffn_up_shexp), input, scratch, pool)
+	qwen4_vk_hybrid_apply_cpu_lora(executor, executor.cpu_up, input, block.ffn_up_shexp, 1)
 	cpu.swiglu(executor.cpu_swiglu, executor.cpu_gate, executor.cpu_up)
 	cpu.mat_vec(executor.cpu_down, qwen4_vk_hybrid_mat_weight(block.ffn_down_shexp), executor.cpu_swiglu, scratch, pool)
+	qwen4_vk_hybrid_apply_cpu_lora(executor, executor.cpu_down, executor.cpu_swiglu, block.ffn_down_shexp, 1)
 	cpu.mat_vec(executor.shared_gate_host[:], qwen4_vk_hybrid_mat_weight(block.ffn_gate_inp_shexp), input, scratch, pool)
 	mem.copy(executor.buffers.shared_out.mapped, raw_data(executor.cpu_down), cfg.embedding_length*size_of(f32))
 	mem.copy(executor.buffers.shared_gate.mapped, raw_data(executor.shared_gate_host[:]), size_of(f32))
@@ -6574,12 +6919,171 @@ qwen4_vk_hybrid_dispatch_hc_fused :: proc(
 	vk.cmd_dispatch(command, 1, (params.width+255)/256, read_bytes = read_elements*size_of(f32))
 }
 
+// Qwen4_Vk_Hybrid_Hc_Mixer identifies which HC mixer's linear projections a
+// LoRA delta targets: the attention or FFN mixer of a trunk block, or the
+// final output mixer whose projections are global tensors.
+@(private)
+Qwen4_Vk_Hybrid_Hc_Mixer :: enum u8 {
+	Attn,
+	Ffn,
+	Head,
+}
+
+@(private)
+Qwen4_Vk_Hybrid_Hc_LoRA_State :: struct {
+	active:     bool,
+	down:       bool,
+	inject:     bool,
+	fused_down: bool,
+	up:         bool,
+}
+
+@(private)
+qwen4_vk_hybrid_hc_lora_state :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	kind: Qwen4_Vk_Hybrid_Hc_Mixer,
+	layer: int,
+) -> Qwen4_Vk_Hybrid_Hc_LoRA_State {
+	if executor == nil || !qwen4_vk_hybrid_lora_active(executor) {
+		return {}
+	}
+	if kind == .Head {
+		down := qwen4_vk_lora_output_hc_down_active(&executor.lora)
+		up := qwen4_vk_lora_output_hc_up_active(&executor.lora)
+		return Qwen4_Vk_Hybrid_Hc_LoRA_State{active = down || up, down = down, up = up}
+	}
+	if layer < 0 || layer >= len(executor.layers) {
+		return {}
+	}
+	down_target := Qwen4_LoRA_Target.Hc_Attn_Down
+	inject_target := Qwen4_LoRA_Target.Hc_Attn_Inject
+	fused_target := Qwen4_LoRA_Target.Hc_Attn_Down_Inject
+	up_target := Qwen4_LoRA_Target.Hc_Attn_Up
+	if kind == .Ffn {
+		down_target = .Hc_Ffn_Down
+		inject_target = .Hc_Ffn_Inject
+		fused_target = .Hc_Ffn_Down_Inject
+		up_target = .Hc_Ffn_Up
+	}
+	state := Qwen4_Vk_Hybrid_Hc_LoRA_State{}
+	state.down = qwen4_vk_lora_target_active(&executor.lora, layer, down_target)
+	state.inject = qwen4_vk_lora_target_active(&executor.lora, layer, inject_target)
+	state.fused_down = qwen4_vk_lora_target_active(&executor.lora, layer, fused_target)
+	state.up = qwen4_vk_lora_target_active(&executor.lora, layer, up_target)
+	state.active = state.down || state.inject || state.fused_down || state.up
+	return state
+}
+
+@(private)
+qwen4_vk_hybrid_apply_hc_down_lora_decode :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	kind: Qwen4_Vk_Hybrid_Hc_Mixer,
+	layer: int,
+	state: Qwen4_Vk_Hybrid_Hc_LoRA_State,
+	low_rank, down_rows: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !state.down && !state.inject && !state.fused_down {
+		return .None
+	}
+	tb := &executor.trunk_buffers
+	hidden := executor.weights.cfg.hc_count*executor.weights.cfg.embedding_length
+	if kind == .Head {
+		if err := qwen4_vk_lora_apply_output_hc(
+			&executor.lora, command, .Down,
+			&tb.normed_down, 0, hidden,
+			&tb.proj, 0, down_rows, 1,
+		); err != .None {
+			return .Invalid_Argument
+		}
+		return .None
+	}
+	down_target := Qwen4_LoRA_Target.Hc_Attn_Down
+	inject_target := Qwen4_LoRA_Target.Hc_Attn_Inject
+	fused_target := Qwen4_LoRA_Target.Hc_Attn_Down_Inject
+	if kind == .Ffn {
+		down_target = .Hc_Ffn_Down
+		inject_target = .Hc_Ffn_Inject
+		fused_target = .Hc_Ffn_Down_Inject
+	}
+	if state.fused_down {
+		if err := qwen4_vk_lora_apply(
+			&executor.lora, command, layer, fused_target,
+			&tb.normed_down, 0, hidden,
+			&tb.proj, 0, down_rows, 1,
+		); err != .None {
+			return .Invalid_Argument
+		}
+		return .None
+	}
+	if state.down {
+		if err := qwen4_vk_lora_apply(
+			&executor.lora, command, layer, down_target,
+			&tb.normed_down, 0, hidden,
+			&tb.proj, 0, down_rows, 1,
+		); err != .None {
+			return .Invalid_Argument
+		}
+	}
+	if state.inject {
+		if err := qwen4_vk_lora_apply(
+			&executor.lora, command, layer, inject_target,
+			&tb.normed_down, 0, hidden,
+			&tb.proj, u64(low_rank)*size_of(f32), down_rows, 1,
+		); err != .None {
+			return .Invalid_Argument
+		}
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_apply_hc_up_lora_decode :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	kind: Qwen4_Vk_Hybrid_Hc_Mixer,
+	layer: int,
+	state: Qwen4_Vk_Hybrid_Hc_LoRA_State,
+	low_rank: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !state.up {
+		return .None
+	}
+	cfg := &executor.weights.cfg
+	tb := &executor.trunk_buffers
+	hidden := cfg.hc_count*cfg.embedding_length
+	if kind == .Head {
+		if err := qwen4_vk_lora_apply_output_hc(
+			&executor.lora, command, .Up,
+			&tb.proj, 0, low_rank,
+			&tb.gate, 0, hidden, 1,
+		); err != .None {
+			return .Invalid_Argument
+		}
+		return .None
+	}
+	target := Qwen4_LoRA_Target.Hc_Attn_Up
+	if kind == .Ffn {
+		target = .Hc_Ffn_Up
+	}
+	if err := qwen4_vk_lora_apply(
+		&executor.lora, command, layer, target,
+		&tb.proj, 0, low_rank,
+		&tb.gate, 0, hidden, 1,
+	); err != .None {
+		return .Invalid_Argument
+	}
+	return .None
+}
+
 // qwen4_vk_hybrid_record_hc_premix records one HC pre-mix into `mixed_out`
 // (bound into the sets). The fused path runs three dispatches: an inv-RMS
 // prologue (with optional residual injection), a normalized down projection
 // with the SiLU/inject epilogue, and an up projection fused with the gated
-// stream mix. When the stored weight format has no fused kernel, it falls
-// back to the dual RMSNorm, down GEMV, low-rank SiLU, up GEMV and mix.
+// stream mix. When the stored weight format has no fused kernel or an HC
+// linear LoRA target is active for this mixer, it falls back to the dual
+// RMSNorm, down GEMV, low-rank SiLU, up GEMV and mix so the delta can be added
+// before the stream-mixing activations.
 @(private)
 qwen4_vk_hybrid_record_hc_premix :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -6591,6 +7095,8 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	up_kernel: Qwen4_Vk_Hybrid_Gemv,
 	down_rows: int,
 	inject := false,
+	kind: Qwen4_Vk_Hybrid_Hc_Mixer = .Attn,
+	layer: int = 0,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	tb := &executor.trunk_buffers
@@ -6598,7 +7104,8 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	width := cfg.embedding_length
 	hidden := streams*width
 	low_rank := cfg.hc_low_rank
-	if sets.fused_prep != 0 && sets.fused_down != 0 && sets.fused_up != 0 {
+	lora_state := qwen4_vk_hybrid_hc_lora_state(executor, kind, layer)
+	if !lora_state.active && sets.fused_prep != 0 && sets.fused_down != 0 && sets.fused_up != 0 {
 		prep_params := Qwen4_Vk_Hybrid_Hc_Params{
 			operation = 1 if inject else 0,
 			streams   = u32(streams),
@@ -6676,7 +7183,8 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	// behind the up barrier below.
 	normed := [3]^vk.Buffer{&tb.normed_down, &tb.normed_mix, &tb.res_hc}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, normed[:(inject ? 3 : 2)])
-	fused_silu := qwen4_vk_hybrid_gemv_supports_fused_silu(down_kernel, low_rank)
+	low_rank_lora := lora_state.down || lora_state.fused_down
+	fused_silu := !low_rank_lora && qwen4_vk_hybrid_gemv_supports_fused_silu(down_kernel, low_rank)
 	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, down_kernel, down_set, down_rows, hidden, 0,
 		low_rank if fused_silu else 0,
@@ -6684,6 +7192,14 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		return err
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.proj})
+	if err := qwen4_vk_hybrid_apply_hc_down_lora_decode(
+		executor, command, kind, layer, lora_state, low_rank, down_rows,
+	); err != .None {
+		return err
+	}
+	if lora_state.down || lora_state.inject || lora_state.fused_down {
+		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.proj})
+	}
 	if !fused_silu {
 		pipeline := &executor.pipelines.swiglu
 		params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(low_rank)}
@@ -6694,6 +7210,9 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.proj})
 	}
 	if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, up_kernel, up_set, hidden, low_rank, 0); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_apply_hc_up_lora_decode(executor, command, kind, layer, lora_state, low_rank); err != .None {
 		return err
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.gate, &tb.normed_mix, &tb.proj, &tb.res_hc})
@@ -6724,10 +7243,22 @@ qwen4_vk_hybrid_record_gdn :: proc(
 	); err != .None {
 		return err
 	}
+	if err := qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Attn_Qkv_Gate,
+		&tb.attn_mixed, 0, width, &tb.gdn_conv_input, 0, 2*qk_dim+2*v_dim, 1,
+	); err != .None {
+		return err
+	}
 	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.gdn_beta_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
 		2*cfg.ssm_time_step_rank, width, 0,
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Ssm_Beta_Alpha,
+		&tb.attn_mixed, 0, width, &tb.gdn_beta_alpha, 0, 2*cfg.ssm_time_step_rank, 1,
 	); err != .None {
 		return err
 	}
@@ -6768,10 +7299,16 @@ qwen4_vk_hybrid_record_gdn :: proc(
 		vk.cmd_dispatch(command, grid.norm_groups, read_bytes = norm_elements*size_of(f32))
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.gdn_out})
-	return qwen4_vk_hybrid_dispatch_gemv(
+	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.gdn_out_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 		width, v_dim, 0,
+	); err != .None {
+		return err
+	}
+	return qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Ssm_Out,
+		&tb.gdn_out, 0, v_dim, &tb.layer_out, 0, width, 1,
 	)
 }
 
@@ -6880,16 +7417,27 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		set:    vulkan.DescriptorSet,
 		kernel: Qwen4_Vk_Hybrid_Gemv,
 		rows:   int,
+		dst:    ^vk.Buffer,
+		lora:   bool,
+		target: Qwen4_LoRA_Target,
 	} = {
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], layer_data.qsa_q_kernel, 2*q_dim},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], layer_data.qsa_k_kernel, kv_dim},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], layer_data.qsa_v_kernel, kv_dim},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], layer_data.qsa_idx_q_kernel, idx_heads*idx_dim},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, idx_dim},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], layer_data.qsa_q_kernel, 2*q_dim, &tb.q_packed, true, .Attn_Q},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], layer_data.qsa_k_kernel, kv_dim, &tb.k_buf, true, .Attn_K},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], layer_data.qsa_v_kernel, kv_dim, &tb.v_buf, true, .Attn_V},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], layer_data.qsa_idx_q_kernel, idx_heads*idx_dim, &tb.idx_q_buf, true, .Indexer_Q},
+		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, idx_dim, &tb.idx_k_buf, true, .Indexer_K},
 	}
 	for projection in projections {
 		if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, projection.kernel, projection.set, projection.rows, width, 0); err != .None {
 			return err
+		}
+		if projection.lora {
+			if err := qwen4_vk_hybrid_apply_lora(
+				executor, command, layer, projection.target,
+				&tb.attn_mixed, 0, width, projection.dst, 0, projection.rows, 1,
+			); err != .None {
+				return err
+			}
 		}
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.q_packed, &tb.k_buf, &tb.v_buf, &tb.idx_q_buf, &tb.idx_k_buf})
@@ -6991,10 +7539,16 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		// stages' outputs from any of them.
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.q_packed, &tb.k_buf, &tb.v_buf, &tb.idx_q_buf, &tb.idx_k_buf, &tb.attn_out_buf, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool, &bind.qsa_scratch, &bind.token_list})
 	}
-	return qwen4_vk_hybrid_dispatch_gemv(
+	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.qsa_out_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
 		width, q_dim, 0,
+	); err != .None {
+		return err
+	}
+	return qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Attn_Output,
+		&tb.attn_out_buf, 0, q_dim, &tb.layer_out, 0, width, 1,
 	)
 }
 
@@ -7019,10 +7573,24 @@ qwen4_vk_hybrid_record_ple :: proc(
 	); err != .None {
 		return err
 	}
+	if err := qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Ple_Key,
+		&executor.trunk_buffers.ple_emb_buf, 0, ple_in,
+		&executor.trunk_buffers.ple_key_buf, 0, hidden, 1,
+	); err != .None {
+		return err
+	}
 	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.ple_val_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)],
 		width, ple_in, 0,
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Ple_Value,
+		&executor.trunk_buffers.ple_emb_buf, 0, ple_in,
+		&executor.trunk_buffers.ple_val_buf, 0, width, 1,
 	); err != .None {
 		return err
 	}
@@ -7075,6 +7643,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)],
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)],
 		layer_data.hc_attn_down_kernel, layer_data.hc_attn_up_kernel, low_rows, inject = inject_attn,
+		kind = .Attn, layer = layer,
 	); err != .None {
 		return err
 	}
@@ -7095,6 +7664,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)],
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)],
 		layer_data.hc_ffn_down_kernel, layer_data.hc_ffn_up_kernel, low_rows, inject = true,
+		kind = .Ffn, layer = layer,
 	); err != .None {
 		return err
 	}
@@ -7109,6 +7679,13 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 			executor, command, qwen4_vk_hybrid_router_kernel(executor, layer),
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
 			cfg.expert_count, cfg.embedding_length, 0,
+		); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_apply_lora(
+			executor, command, layer, .Ffn_Gate_Inp,
+			&tb.ffn_mixed, 0, cfg.embedding_length,
+			&executor.buffers.router_logits, 0, cfg.expert_count, 1,
 		); err != .None {
 			return err
 		}

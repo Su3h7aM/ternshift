@@ -1,5 +1,7 @@
 package main
 
+import "core:os"
+import "core:strings"
 import "core:testing"
 import model "./model"
 
@@ -210,4 +212,32 @@ accuracy_is_limited_to_session_commands :: proc(t: ^testing.T) {
 	testing.expect(t, accuracy_argument_given([]string{"model.gguf", "--accuracy", "fast"}))
 	testing.expect(t, accuracy_argument_given([]string{"--accuracy=fast"}))
 	testing.expect(t, !accuracy_argument_given([]string{"model.gguf", "--profile", "performance"}))
+}
+
+@(test)
+usage_help_formats_json_examples_and_lora_limits :: proc(t: ^testing.T) {
+	file, file_err := os.create_temp_file("", "ternshift-help-*.txt")
+	if !testing.expectf(t, file_err == nil, "create temp help file: %v", file_err) {
+		return
+	}
+	path := strings.clone(os.name(file), context.temp_allocator)
+	defer os.remove(path)
+
+	usage(file)
+	close_err := os.close(file)
+	if !testing.expectf(t, close_err == nil, "close temp help file: %v", close_err) {
+		return
+	}
+	raw, read_err := os.read_entire_file(path, context.temp_allocator)
+	if !testing.expectf(t, read_err == nil, "read help: %v", read_err) {
+		return
+	}
+	text := string(raw)
+	testing.expect(t, !strings.contains(text, "%!("), "help contains a broken format marker")
+	testing.expect(t, !strings.contains(text, "MISSING"), "help contains a broken format marker")
+	testing.expect(t, strings.contains(text, `load/replace ({"path":"...","scale":1.0})`))
+	testing.expect(t, strings.contains(text, `take {"model": "<id>"}`))
+	testing.expect(t, strings.contains(text, "Vulkan Qwen4 supports 23 dense per-block targets"))
+	testing.expect(t, strings.contains(text, "canonical rank-3 routed"))
+	testing.expect(t, strings.contains(text, "nextn.hc_head_down/up"))
 }

@@ -1,5 +1,6 @@
 package model
 
+import "core:fmt"
 import "core:mem"
 import gguf "../gguf"
 import cpu "../cpu"
@@ -11,6 +12,8 @@ Qwen4_Mtp_Weights :: struct {
 	file:   ^gguf.File,
 	block:  Qwen4_Block_Weights,
 	output: Tensor_View,
+	// lora is the active adapter borrowed by the caller, never owned here.
+	lora:   ^LoRA_Adapter,
 }
 
 // qwen4_mtp_weights_load maps and validates all 30 blk.40 tensors and the
@@ -70,6 +73,11 @@ Qwen4_Mtp_State :: struct {
 	blocks:          []Qwen4_Block_Weights,
 	recurrent:       []bool,
 	compress_ratios: []i32,
+	// lora and lora_user_scale record the adapter that produced the cached KV.
+	// A step that sees a different adapter on a non-empty cache is rejected
+	// until the caller resets, so deltas never mix with an incompatible cache.
+	lora:            ^LoRA_Adapter,
+	lora_user_scale: f32,
 }
 
 // qwen4_mtp_state_init creates a one-block full-attention state with an
@@ -115,7 +123,11 @@ qwen4_mtp_state_init :: proc(
 }
 
 qwen4_mtp_state_reset :: proc(state: ^Qwen4_Mtp_State) {
-	if state != nil { qwen4_state_reset(&state.inner) }
+	if state != nil {
+		qwen4_state_reset(&state.inner)
+		state.lora = nil
+		state.lora_user_scale = 0
+	}
 }
 
 qwen4_mtp_state_destroy :: proc(state: ^Qwen4_Mtp_State, loc := #caller_location) {
@@ -136,6 +148,96 @@ Qwen4_Mtp_Result :: struct {
 	draft_token: i32,
 }
 
+// qwen4_mtp_hc_apply_down adds an HC down+inject delta to `dst` before the
+// 1/streams scaling. Fused `hc_*_down_inject.weight` pairs and split
+// `hc_*_down.weight` / `hc_*_inject.weight` row targets are both supported.
+@(private)
+qwen4_mtp_hc_apply_down :: proc(
+	adapter: ^LoRA_Adapter,
+	view: Tensor_View,
+	dst, src: []f32,
+	low_rank, streams: int,
+) {
+	if adapter == nil || view.info == nil {
+		return
+	}
+	if _, fused := adapter.pairs[view.info.name]; fused {
+		lora_apply_view(adapter, dst, src, view, 1)
+		return
+	}
+	layer, suffix_at, has_layer := lora_layer_parts(view.info.name)
+	if !has_layer {
+		return
+	}
+	prefix: string
+	switch view.info.name[suffix_at:] {
+	case "hc_attn_down_inject.weight":
+		prefix = "hc_attn"
+	case "hc_ffn_down_inject.weight":
+		prefix = "hc_ffn"
+	case:
+		return
+	}
+	total := low_rank + streams
+	down_buf: [64]u8
+	down_name := fmt.bprintf(down_buf[:], "blk.%d.%s_down.weight", layer, prefix)
+	if pair, found := adapter.pairs[down_name]; found {
+		lora_apply_pair_strided(adapter, pair, dst, 0, total, src, pair.cols, 1)
+	}
+	inject_buf: [64]u8
+	inject_name := fmt.bprintf(inject_buf[:], "blk.%d.%s_inject.weight", layer, prefix)
+	if pair, found := adapter.pairs[inject_name]; found {
+		lora_apply_pair_strided(adapter, pair, dst, low_rank, total, src, pair.cols, 1)
+	}
+}
+
+// qwen4_mtp_hc_mix mirrors cpu.qwen4_hc_mix for one MTP block mixer or the HC
+// head, applying the matching LoRA deltas at the same pre-activation points as
+// llama.cpp's build_lora_mm inside build_hc_mix.
+@(private)
+qwen4_mtp_hc_mix :: proc(
+	adapter: ^LoRA_Adapter,
+	mixed, inject, residual: []f32,
+	norm, down, up: Tensor_View,
+	streams, width, low_rank: int,
+	eps: f32,
+	normed, projection, gate: []f32,
+	scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+) {
+	flat_width := streams*width
+	identity := qwen4_f32_tensor(norm)
+	cpu.qwen4_rms_norm_streams(normed[:flat_width], residual[:flat_width], identity, streams, width, eps)
+	rows := down.rows
+	ensure(rows == low_rank || rows == low_rank+streams, "MTP HC projection row count mismatch")
+	ensure(down.cols == flat_width, "MTP HC projection input width mismatch")
+	cpu.mat_vec(projection[:rows], qwen4_mat_weight(down), normed[:flat_width], scratch, pool)
+	qwen4_mtp_hc_apply_down(adapter, down, projection[:rows], normed[:flat_width], low_rank, streams)
+	for i in 0 ..< rows {
+		projection[i] /= f32(streams)
+	}
+	for i in 0 ..< low_rank {
+		projection[i] = cpu.silu(projection[i])
+	}
+	if len(inject) > 0 {
+		ensure(rows == low_rank+streams, "MTP HC injection projection is missing rows")
+		for stream in 0 ..< streams {
+			inject[stream] = projection[low_rank+stream]
+		}
+	}
+	ensure(up.rows == flat_width && up.cols == low_rank, "MTP HC up projection shape mismatch")
+	cpu.mat_vec(gate[:flat_width], qwen4_mat_weight(up), projection[:low_rank], scratch, pool)
+	lora_apply_view(adapter, gate[:flat_width], projection[:low_rank], up, 1)
+	for channel in 0 ..< width {
+		acc := f32(0)
+		for stream in 0 ..< streams {
+			index := stream*width+channel
+			acc += normed[index]*cpu.sigmoid(gate[index])
+		}
+		mixed[channel] = acc/f32(streams)
+	}
+}
+
 // qwen4_mtp_forward_step applies nextn fusion, the blk.40 QSA and MoE layers,
 // the HC head mixer, and the shared vocabulary projection. It allocates nothing.
 qwen4_mtp_forward_step :: proc(
@@ -149,8 +251,16 @@ qwen4_mtp_forward_step :: proc(
 	base := &state.inner
 	block := &state.blocks[0]
 	w := base.width
+	lora_user_scale := f32(0)
+	if weights.lora != nil {
+		lora_user_scale = weights.lora.user_scale
+	}
 	ensure(len(h_trunk) == base.hidden && len(next_embedding) == w, "MTP input width mismatch")
 	ensure(base.pos < base.max_seq, "MTP position exceeds cache capacity")
+	ensure(scratch.max_cols >= base.hidden, "MTP matmul scratch is narrower than the hidden width")
+	if base.pos > 0 && (state.lora != weights.lora || state.lora_user_scale != lora_user_scale) {
+		return {}, false
+	}
 
 	hnorm, hnorm_ok := tensor_view_f32(block.nextn_hnorm)
 	enorm, enorm_ok := tensor_view_f32(block.nextn_enorm)
@@ -161,32 +271,46 @@ qwen4_mtp_forward_step :: proc(
 	for stream in 0 ..< base.streams {
 		copy(joined[:w], base.scratch.embd)
 		copy(joined[w:], base.res_hc[stream*w:(stream+1)*w])
-		cpu.mat_vec(base.res_hc[stream*w:(stream+1)*w], qwen4_mat_weight(block.nextn_eh_proj), joined, scratch, pool)
+		stream_out := base.res_hc[stream*w:(stream+1)*w]
+		cpu.mat_vec(stream_out, qwen4_mat_weight(block.nextn_eh_proj), joined, scratch, pool)
+		lora_apply_view(weights.lora, stream_out, joined, block.nextn_eh_proj, 1)
 	}
 
-	fake_weights := Qwen4_Weights{cfg = base.cfg}
-	qwen4_hc_mix_layer(base, scratch, block, attn = true)
+	fake_weights := Qwen4_Weights{cfg = base.cfg, lora = weights.lora}
+	qwen4_mtp_hc_mix(
+		weights.lora,
+		base.scratch.mixed, base.scratch.inject, base.res_hc,
+		block.hc_attn_norm, block.hc_attn_down_inject, block.hc_attn_up,
+		base.streams, w, base.cfg.hc_low_rank, base.cfg.rms_epsilon,
+		base.scratch.hc_normed, base.scratch.hc_projection, base.scratch.hc_gate,
+		scratch, pool,
+	)
 	qwen4_attention_layer(&fake_weights, base, scratch, pool, block, 0, base.pos)
 	cpu.qwen4_hc_inject(base.res_hc, base.scratch.layer_out, base.scratch.inject, base.streams, w)
-	qwen4_hc_mix_layer(base, scratch, block, attn = false)
+	qwen4_mtp_hc_mix(
+		weights.lora,
+		base.scratch.mixed, base.scratch.inject, base.res_hc,
+		block.hc_ffn_norm, block.hc_ffn_down_inject, block.hc_ffn_up,
+		base.streams, w, base.cfg.hc_low_rank, base.cfg.rms_epsilon,
+		base.scratch.hc_normed, base.scratch.hc_projection, base.scratch.hc_gate,
+		scratch, pool,
+	)
 	qwen4_moe_layer(&fake_weights, base, scratch, pool, block, 0, base.pos, nil) or_return
 	cpu.qwen4_hc_inject(base.res_hc, base.scratch.layer_out, base.scratch.inject, base.streams, w)
 
-	head_norm, ok := tensor_view_f32(block.nextn_hc_head_norm)
-	ensure(ok, "MTP HC head norm must be F32")
-	head_weights := cpu.Qwen4_HC_Weights{
-		norm = head_norm,
-		down = qwen4_mat_weight(block.nextn_hc_head_down),
-		up = qwen4_mat_weight(block.nextn_hc_head_up),
-		width = w,
-		streams = base.streams,
-		low_rank = base.cfg.hc_low_rank,
-		eps = base.cfg.rms_epsilon,
-	}
-	head_work := cpu.Qwen4_HC_Scratch{normed = base.scratch.hc_normed, projection = base.scratch.hc_projection, gate = base.scratch.hc_gate}
-	cpu.qwen4_hc_mix(base.scratch.head, base.scratch.inject[:0], base.res_hc, head_weights, head_work, scratch)
+	qwen4_mtp_hc_mix(
+		weights.lora,
+		base.scratch.head, base.scratch.inject[:0], base.res_hc,
+		block.nextn_hc_head_norm, block.nextn_hc_head_down, block.nextn_hc_head_up,
+		base.streams, w, base.cfg.hc_low_rank, base.cfg.rms_epsilon,
+		base.scratch.hc_normed, base.scratch.hc_projection, base.scratch.hc_gate,
+		scratch, pool,
+	)
 	cpu.mat_vec(base.scratch.logits, qwen4_mat_weight(weights.output), base.scratch.head, scratch, pool)
+	lora_apply_view(weights.lora, base.scratch.logits, base.scratch.head, weights.output, 1)
 	base.pos += 1
+	state.lora = weights.lora
+	state.lora_user_scale = lora_user_scale
 	return Qwen4_Mtp_Result{h_nextn = base.res_hc, logits = base.scratch.logits, draft_token = i32(qwen4_mtp_argmax(base.scratch.logits))}, true
 }
 

@@ -771,6 +771,10 @@ qwen4_vk_spec_init :: proc(
 			return .Mtp
 		}
 		built.mtp_ready = true
+		// The drafter resolves the executor's active LoRA runtime on every
+		// step, so a later validated swap is observed without changing this
+		// state pointer.
+		built.mtp.lora = &executor.lora
 		if mtp_options.shortlist_capacity > 0 && mtp_options.shortlist_capacity < built.vocab {
 			shortlist, shortlist_err := make([]u32, mtp_options.shortlist_capacity, allocator, loc)
 			if shortlist_err != nil {
@@ -1172,6 +1176,8 @@ qwen4_vk_spec_begin :: proc(
 	}
 
 	prefilled_pos := spec.mtp.pos
+	prefilled_lora_runtime := spec.mtp.lora_cache_runtime
+	prefilled_lora_generation := spec.mtp.lora_cache_generation
 	if spec.mtp_ready && spec.mtp.gpu.active > 0 && prefilled_pos > 0 && prefilled_pos < spec.state.pos-1 {
 		spec.last_mtp_err = .Invalid_Argument
 		return .Mtp
@@ -1185,6 +1191,14 @@ qwen4_vk_spec_begin :: proc(
 	}
 	if spec.mtp_ready && spec.mtp.gpu.active > 0 && spec.state.pos > 0 && prefilled_pos >= spec.state.pos-1 {
 		spec.mtp.pos = spec.state.pos - 1
+		// The executor prefilled these MTP cache rows before spec_begin ran;
+		// keep the identity that produced them so the first draft can reuse the
+		// cache without mistaking a reset for an adapter swap, and so a real
+		// swap still rejects it.
+		if prefilled_pos > 0 && !prefill_skipped {
+			spec.mtp.lora_cache_runtime = prefilled_lora_runtime
+			spec.mtp.lora_cache_generation = prefilled_lora_generation
+		}
 	}
 	spec.mtp_origin = max(0, spec.state.pos-1-spec.mtp.pos)
 	qwen4_vk_spec_ingest(spec, prompt, pin = true)

@@ -1,0 +1,138 @@
+import std;
+import quant_decode;
+import matvec_core;
+import subgroups;
+import lora_ops;
+
+// Fused ShortConv in_proj projection plus causal conv for single-token decode
+// when LoRA targets `shortconv.in_proj.weight`. The A stage writes its rank
+// vector to `tmp`; this kernel computes the three Q4_K base projections per
+// channel and adds the B deltas before applying `conv1d` in the same dispatch.
+
+[[layout(.Std430)]]
+struct Params {
+	d_inner:            u32,
+	k:                  u32,
+	lanes_per_row_log2: u32,
+	l_cache:            u32,
+	b_offset:           u32,
+	b_stride:           u32,
+	rank:               u32,
+	tmp_offset:         u32,
+	scale:              f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   input_data:  [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+	[[storage(3)]]   conv_state:  [array; _]u32,
+	[[storage(4)]]   conv_filter: [array; _]f32,
+	[[storage(5)]]   lora_b:      [array; _]u32,
+	[[storage(6)]]   tmp:         [array; _]u32,
+}
+
+fn reduce_subrow(
+	values: [array; 4]f32, lane: u32, lanes: u32,
+	scratch: &workgroup [array; 64]f32x4,
+) -> f32x4 with (simd: std::SimdGroup) {
+	let total = subgroups::reduce_vec4_subrow(
+		f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch,
+	);
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+	return total;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+	let b_scratch: workgroup [array; 64]f32;
+	let base_values: workgroup [array; 192]f32;
+	let deltas: workgroup [array; 192]f32;
+	let grid: workgroup [array; 1]u32;
+
+	let lane = wg.thread.id.x;
+	let n = cs.pc.d_inner;
+	let k = cs.pc.k;
+	workgroup if n == 0 || k == 0 {
+		return;
+	}
+	let lanes_log2 = cs.pc.lanes_per_row_log2 & 31;
+	let lanes: u32 = 1 << lanes_log2;
+	let channels: u32 = 64 >> lanes_log2;
+	let group_channel = lane >> lanes_log2;
+	let lane_unit = lane & (lanes - 1);
+	let wg_channel_base = wg.id.x * channels;
+	let channel = wg_channel_base + group_channel;
+	let row = std::min(channel, n - 1);
+
+	let row_stride = matvec_core::row_bytes(k, .Q4_K, quant_decode::Q4K_BLOCK_BYTES);
+	let limit = matvec_core::units(k, .Q4_K);
+	let bases = [array; 3]u32 {
+		row * row_stride,
+		(n + row) * row_stride,
+		(2 * n + row) * row_stride,
+	};
+	let sums = matvec_core::strip(
+		&cs.weights, &cs.weights, &cs.input_data, 0, bases, lane_unit, limit, lanes,
+		&grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, false, 3,
+	);
+	let total = reduce_subrow(
+		[array; 4]f32 { sums[0], sums[1], sums[2], 0.0 }, lane, lanes, &scratch,
+	);
+	thread if lane_unit == 0 {
+		let base = group_channel * 3;
+		base_values[base + 0] = total.x;
+		base_values[base + 1] = total.y;
+		base_values[base + 2] = total.z;
+	}
+	subgroups::wg_barrier();
+
+	let total_rows = channels * 3;
+	let rounds = (total_rows + 3) / 4;
+	let dot_group = lane >> 4;
+	let dot_lane = lane & 15;
+	let b_rows = 3 * n;
+	for let round: u32 = 0; round < rounds; round += 1 {
+		let index = round * 4 + dot_group;
+		let live = index < total_rows && wg_channel_base + index / 3 < n;
+		let channel_local = live ? index / 3 : 0;
+		let projection = live ? index % 3 : 0;
+		let channel_abs = wg_channel_base + channel_local;
+		let b_row = live ? (
+			projection == 0 ? channel_abs : (
+				projection == 1 ? n + channel_abs : 2 * n + channel_abs
+			)
+		) : 0;
+		let delta = lora_ops::b_dot(
+			&cs.lora_b, &cs.tmp, cs.pc.rank, cs.pc.b_stride,
+			live ? 1 : 0, cs.pc.b_offset, b_row, b_rows,
+			cs.pc.tmp_offset, cs.pc.scale,
+			dot_lane, lane, &b_scratch, FORMAT,
+		);
+		thread if live && dot_lane == 0 {
+			deltas[index] = delta;
+		}
+	}
+	subgroups::wg_barrier();
+
+	thread if lane < channels {
+		let channel_abs = wg_channel_base + lane;
+		if channel_abs < n {
+			let base = lane * 3;
+			let projections = f32x4 {
+				base_values[base + 0] + deltas[base + 0],
+				base_values[base + 1] + deltas[base + 1],
+				base_values[base + 2] + deltas[base + 2],
+				0.0,
+			};
+			cs.output_data[channel_abs] = matvec_core::conv1d(
+				&cs.conv_state, &cs.conv_filter, n, cs.pc.l_cache - 1,
+				channel_abs, projections,
+			);
+		}
+	}
+}

@@ -5,6 +5,7 @@ import "core:mem"
 import "core:slice"
 import "core:testing"
 import cpu "../cpu"
+import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
 
@@ -304,7 +305,7 @@ run_hc_tile_parity :: proc(t: ^testing.T, $count: int) {
 		return
 	}
 	defer cpu.scratch_destroy(&batch.mats)
-	if !testing.expect(t, qwen4_cpu_prefill_mix(&state, &batch, norm_weight, down, up, apply_inject = true)) {
+	if !testing.expect(t, qwen4_cpu_prefill_mix(&state, &batch, norm_weight, down, up, nil, 0, .Attn, apply_inject = true)) {
 		return
 	}
 
@@ -600,4 +601,150 @@ test_qwen4_cpu_prefill_repeatable_after_reset :: proc(t: ^testing.T) {
 	again, ok2 := qwen4_forward_tokens(&f.model.weights, &f.state, &f.scratch, nil, tokens, 0)
 	testing.expect(t, ok2)
 	expect_slice_equal(t, "logits after reset", saved, again)
+}
+
+@(private = "file")
+QWEN4_PREFILL_LORA_NAMES :: [?]string{
+	"blk.0.attn_qkv_gate.weight",
+	"blk.0.ssm_beta_alpha.weight",
+	"blk.0.ssm_out.weight",
+	"blk.0.ffn_gate_shexp.weight",
+	"blk.0.ffn_up_shexp.weight",
+	"blk.0.ffn_down_shexp.weight",
+	"blk.1.attn_q.weight",
+	"blk.1.attn_k.weight",
+	"blk.1.attn_v.weight",
+	"blk.1.attn_output.weight",
+	"blk.1.indexer.q_proj.weight",
+	"blk.1.indexer.k_proj.weight",
+	"blk.1.ffn_gate_shexp.weight",
+	"blk.1.ffn_up_shexp.weight",
+	"blk.1.ffn_down_shexp.weight",
+	"output.weight",
+}
+
+@(private = "file")
+qwen4_prefill_lora_name_views :: proc(model: ^Tiny_Qwen4, infos: ^[len(QWEN4_PREFILL_LORA_NAMES)]gguf.Tensor) {
+	recurrent := &model.weights.blocks[0]
+	full := &model.weights.blocks[1]
+	views := [?]^Tensor_View{
+		&recurrent.attn_qkv_gate,
+		&recurrent.ssm_beta_alpha,
+		&recurrent.ssm_out,
+		&recurrent.ffn_gate_shexp,
+		&recurrent.ffn_up_shexp,
+		&recurrent.ffn_down_shexp,
+		&full.attn_q,
+		&full.attn_k,
+		&full.attn_v,
+		&full.attn_output,
+		&full.indexer_q_proj,
+		&full.indexer_k_proj,
+		&full.ffn_gate_shexp,
+		&full.ffn_up_shexp,
+		&full.ffn_down_shexp,
+		&model.weights.output,
+	}
+	names := QWEN4_PREFILL_LORA_NAMES
+	for view, index in views {
+		infos[index].name = names[index]
+		view.info = &infos[index]
+	}
+}
+
+@(private = "file")
+run_qwen4_cpu_prefill_lora_parity :: proc(t: ^testing.T, scale: f32) {
+	sequential, batched: Prefill_Fixture
+	sequential.state = prefill_fixture_init(&sequential.model, &sequential.scratch) or_else {}
+	batched.state = prefill_fixture_init(&batched.model, &batched.scratch) or_else {}
+	if !testing.expectf(
+		t,
+		sequential.state.max_seq == TINY_SEQ && batched.state.max_seq == TINY_SEQ,
+		"tiny Qwen4 fixtures must initialize",
+	) {
+		return
+	}
+	defer prefill_fixture_destroy(&sequential.model, &sequential.state, &sequential.scratch)
+	defer prefill_fixture_destroy(&batched.model, &batched.state, &batched.scratch)
+
+	sequential_infos: [len(QWEN4_PREFILL_LORA_NAMES)]gguf.Tensor
+	batched_infos: [len(QWEN4_PREFILL_LORA_NAMES)]gguf.Tensor
+	qwen4_prefill_lora_name_views(&sequential.model, &sequential_infos)
+	qwen4_prefill_lora_name_views(&batched.model, &batched_infos)
+
+	adapter: LoRA_Adapter
+	defer qwen4_lora_test_adapter_destroy(&adapter)
+	adapter.user_scale = scale
+	if !testing.expectf(
+		t,
+		qwen4_lora_test_add_fixture_targets(&adapter, &sequential.model.weights),
+		"LoRA fixture adapter must cover the tiny Qwen4 projections",
+	) {
+		return
+	}
+	sequential.model.weights.lora = &adapter
+	batched.model.weights.lora = &adapter
+
+	tokens := PREFILL_TOKENS[:]
+	sequential_logits, sequential_ok := single_token_run(&sequential, nil, tokens, 0)
+	if !testing.expect(t, sequential_ok) {
+		return
+	}
+	defer delete(sequential_logits)
+
+	prefill: Qwen4_Cpu_Prefill
+	defer qwen4_cpu_prefill_destroy(&prefill, batched.state.allocator)
+	if !testing.expect(t, qwen4_cpu_prefill_init(&prefill, &batched.state, nil, len(tokens))) {
+		return
+	}
+	if !testing.expect(t, qwen4_cpu_prefill_run(&batched.model.weights, &batched.state, &prefill, tokens, 0)) {
+		return
+	}
+	qwen4_hc_head(&batched.model.weights, &batched.state, &batched.scratch, nil, lora = batched.model.weights.lora)
+	qwen4_project_vec(
+		&batched.model.weights,
+		batched.state.scratch.logits,
+		batched.model.weights.output,
+		batched.state.scratch.head,
+		&batched.scratch,
+		nil,
+	)
+	batched_logits := slice.clone(batched.state.scratch.logits)
+	defer delete(batched_logits)
+	expect_slice_equal(t, "batched CPU prefill LoRA logits", sequential_logits, batched_logits)
+	expect_state_equal(t, &sequential.state, &batched.state)
+
+	qwen4_state_reset(&batched.state)
+	forward_logits, forward_ok := qwen4_forward_tokens(
+		&batched.model.weights, &batched.state, &batched.scratch, nil, tokens, 0, true,
+	)
+	if !testing.expect(t, forward_ok) {
+		return
+	}
+	expect_slice_equal(t, "qwen4_forward_tokens LoRA prefill logits", batched_logits, forward_logits)
+	expect_state_equal(t, &sequential.state, &batched.state)
+
+	next_token := PREFILL_NEXT[0]
+	sequential_next_raw, sequential_next_ok := qwen4_forward_token(
+		&sequential.model.weights, &sequential.state, &sequential.scratch, nil, next_token, len(tokens), true,
+	)
+	batched_next_raw, batched_next_ok := qwen4_forward_token(
+		&batched.model.weights, &batched.state, &batched.scratch, nil, next_token, len(tokens), true,
+	)
+	if !testing.expect(t, sequential_next_ok && batched_next_ok) {
+		return
+	}
+	sequential_next := slice.clone(sequential_next_raw)
+	defer delete(sequential_next)
+	batched_next := slice.clone(batched_next_raw)
+	defer delete(batched_next)
+	expect_slice_equal(t, "CPU prefill LoRA decode logits", sequential_next, batched_next)
+	expect_state_equal(t, &sequential.state, &batched.state)
+}
+
+@(test)
+test_qwen4_cpu_prefill_matches_single_token_lora :: proc(t: ^testing.T) {
+	for scale in ([?]f32{1, 100}) {
+		run_qwen4_cpu_prefill_lora_parity(t, scale)
+	}
 }

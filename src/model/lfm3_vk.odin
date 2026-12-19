@@ -509,6 +509,164 @@ LFM3_Vk_Pipelines :: struct {
 	gemv_split_q6: vk.Compute_Pipeline,
 	gemm:         [tensor.DType]vk.Compute_Pipeline,
 	gemm64:       [tensor.DType]vk.Compute_Pipeline,
+	lora_a:       [3]vk.Compute_Pipeline,
+	lora_b:       [3]vk.Compute_Pipeline,
+	lora_a_multi: [3]vk.Compute_Pipeline,
+	lora_b_multi: [3]vk.Compute_Pipeline,
+	gate_up_lora: [3]vk.Compute_Pipeline,
+	in_proj_conv_lora:  [3]vk.Compute_Pipeline,
+}
+
+// LFM3_Vk_LoRA_Pair is one uploaded adapter operand pair in the device storage
+// buffer. All offsets and row strides are bytes, matching LoRA_Delta_Params.
+@(private)
+LFM3_Vk_LoRA_Pair :: struct {
+	rank:      int,
+	rows:      int,
+	cols:      int,
+	scale:     f32,
+	a_format:  vk.LoRA_Delta_Format,
+	b_format:  vk.LoRA_Delta_Format,
+	a_offset:  u32,
+	b_offset:  u32,
+	a_stride:  u32,
+	b_stride:  u32,
+}
+
+// LFM3_Vk_LoRA_Runtime owns the active adapter's device buffers and pair
+// metadata. The scratch buffer is sized once per adapter rank for every token
+// the executor can run in one forward, including GEMM tail rows, and holds
+// `LFM3_VK_LORA_TMP_SLOTS` independent slots so one submission can run the A
+// or B stage of a target group without a barrier between targets.
+LFM3_VK_LORA_TMP_SLOTS :: 4
+
+LFM3_VK_LORA_MULTI_MAX :: 4
+
+@(private)
+LFM3_Vk_LoRA_Params :: struct #packed {
+	tokens:     u32,
+	rows:       u32,
+	cols:       u32,
+	rank:       u32,
+	a_offset:   u32,
+	b_offset:   u32,
+	src_offset: u32,
+	dst_offset: u32,
+	tmp_offset: u32,
+	a_stride:   u32,
+	b_stride:   u32,
+	src_stride: u32,
+	dst_stride: u32,
+	tmp_stride: u32,
+	scale:      f32,
+	overwrite:  u32,
+}
+
+#assert(size_of(LFM3_Vk_LoRA_Params) == 64)
+
+@(private)
+LFM3_Vk_LoRA_Multi_A_Params :: struct #packed {
+	tokens:     u32,
+	cols:       u32,
+	rank:       u32,
+	src_offset: u32,
+	src_stride: u32,
+	tmp_stride: u32,
+	count:      u32,
+	a_off0:     u32,
+	a_off1:     u32,
+	a_off2:     u32,
+	a_off3:     u32,
+	tmp_off0:   u32,
+	tmp_off1:   u32,
+	tmp_off2:   u32,
+	tmp_off3:   u32,
+}
+
+#assert(size_of(LFM3_Vk_LoRA_Multi_A_Params) == 60)
+
+@(private)
+LFM3_Vk_LoRA_Multi_B_Params :: struct #packed {
+	tokens:     u32,
+	rank:       u32,
+	tmp_stride: u32,
+	count:      u32,
+	overwrite:  u32,
+	rows0:      u32,
+	b_off0:     u32,
+	dst_off0:   u32,
+	dst_str0:   u32,
+	tmp_off0:   u32,
+	scale0:     f32,
+	rows1:      u32,
+	b_off1:     u32,
+	dst_off1:   u32,
+	dst_str1:   u32,
+	tmp_off1:   u32,
+	scale1:     f32,
+	rows2:      u32,
+	b_off2:     u32,
+	dst_off2:   u32,
+	dst_str2:   u32,
+	tmp_off2:   u32,
+	scale2:     f32,
+	rows3:      u32,
+	b_off3:     u32,
+	dst_off3:   u32,
+	dst_str3:   u32,
+	tmp_off3:   u32,
+	scale3:     f32,
+}
+
+#assert(size_of(LFM3_Vk_LoRA_Multi_B_Params) == 116)
+
+@(private)
+LFM3_Vk_Gate_Up_LoRA_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+	gate_delta_offset:  u32,
+	up_delta_offset:    u32,
+	gate_active:        u32,
+	up_active:          u32,
+	gate_b_offset:      u32,
+	up_b_offset:        u32,
+	b_stride:           u32,
+	rank:               u32,
+	gate_tmp_offset:    u32,
+	up_tmp_offset:      u32,
+	gate_scale:         f32,
+	up_scale:           f32,
+	use_b_delta:        u32,
+}
+
+#assert(size_of(LFM3_Vk_Gate_Up_LoRA_Params) == 68)
+
+@(private)
+LFM3_Vk_In_Proj_Conv_LoRA_Params :: struct #packed {
+	d_inner:            u32,
+	k:                  u32,
+	lanes_per_row_log2: u32,
+	l_cache:            u32,
+	b_offset:           u32,
+	b_stride:           u32,
+	rank:               u32,
+	tmp_offset:         u32,
+	scale:              f32,
+}
+
+#assert(size_of(LFM3_Vk_In_Proj_Conv_LoRA_Params) == 36)
+
+@(private)
+LFM3_Vk_LoRA_Runtime :: struct {
+	storage:    vk.Buffer,
+	tmp:        vk.Buffer,
+	tmp_tokens: int,
+	tmp_rank:   int,
+	tmp_slots:  int,
+	user_scale: f32,
+	pairs:      map[string]LFM3_Vk_LoRA_Pair,
 }
 
 // LFM3_Vk_Profile is the optional GPU timestamp pass. `ns` holds the accumulated
@@ -661,6 +819,7 @@ LFM3_Vk_Executor :: struct {
 	profile:       LFM3_Vk_Profile,
 	// Optional LFM3-Audio encoder attached by `lfm3a_vk_init_audio`.
 	audio: LFM3A_Vk_State,
+	lora:  LFM3_Vk_LoRA_Runtime,
 }
 
 // ---------------------------------------------------------------------------
@@ -1154,6 +1313,24 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_split_q4)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_split_q5)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemv_split_q6)
+		for &pipeline in pipes.lora_a {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
+		for &pipeline in pipes.lora_b {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
+		for &pipeline in pipes.lora_a_multi {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
+		for &pipeline in pipes.lora_b_multi {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
+		for &pipeline in pipes.gate_up_lora {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
+		for &pipeline in pipes.in_proj_conv_lora {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
 		for &pipeline in pipes.gemv {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
@@ -1165,6 +1342,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		}
 
 		lfm3a_enc_vk_destroy(ex)
+		lfm3_vk_lora_destroy(ex)
 		vk.descriptor_arena_destroy(&ex.ctx, &ex.descriptors)
 		vk.destroy_buffer(&ex.ctx, &ex.weight_buffer)
 		vk.destroy_buffer(&ex.ctx, &ex.act_buffer)
@@ -3444,6 +3622,55 @@ lfm3_vk_dispatch_gate_up :: proc(
 	lfm3_vk_dispatch_gemv(ex, command, groups, layer.ffn_gate.bytes + layer.ffn_up.bytes)
 }
 
+// lfm3_vk_dispatch_gate_up_lora runs the fused Q4_K gate/up + SwiGLU decode
+// kernel. With `use_b_delta` the adapter B operands are applied in the same
+// dispatch; otherwise the deltas were already written to the `gate`/`up`
+// scratch rows by the B stage.
+@(private)
+lfm3_vk_dispatch_gate_up_lora :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer: ^LFM3_Vk_Layer,
+	params: LFM3_Vk_Gate_Up_LoRA_Params,
+	b_format: vk.LoRA_Delta_Format,
+) -> LFM3_Vk_Error {
+	pipeline := &ex.pipes.gate_up_lora[int(b_format)]
+	if pipeline.pipeline == 0 {
+		return .Unsupported_Device
+	}
+	cols := layer.ffn_gate.cols
+	n := layer.ffn_gate.rows
+	lanes_log2 := lfm3_vk_gemv_lanes_log2(cols)
+	rows_per_group := (64 >> lanes_log2) * LFM3_VK_GEMV_FUSED_ROWS_PER_LANE
+	groups := u32((n + rows_per_group - 1) / rows_per_group)
+	bindings := [7]vk.Buffer_Range{
+		lfm3_vk_gpu_slice(ex, layer.ffn_gate),
+		lfm3_vk_gpu_slice(ex, ex.acts.h2),
+		lfm3_vk_gpu_slice(ex, ex.acts.buf),
+		lfm3_vk_gpu_slice(ex, layer.ffn_up),
+		{buffer = &ex.act_buffer, offset = 0, size = ex.act_buffer.size},
+		{buffer = &ex.lora.storage, offset = 0, size = ex.lora.storage.size},
+		{buffer = &ex.lora.tmp, offset = 0, size = ex.lora.tmp.size},
+	}
+	if err := vk.cmd_push_descriptor_ranges(command, pipeline, bindings[:]); err != .None {
+		return lfm3_vk_lora_vk_error(err)
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	local_params := params
+	vk.cmd_push_constants(command, pipeline, &local_params, size_of(local_params))
+	read_bytes := layer.ffn_gate.bytes + layer.ffn_up.bytes
+	if params.use_b_delta != 0 {
+		if params.gate_active != 0 {
+			read_bytes += u64(params.n) * u64(params.b_stride)
+		}
+		if params.up_active != 0 {
+			read_bytes += u64(params.n) * u64(params.b_stride)
+		}
+	}
+	lfm3_vk_dispatch_gemv(ex, command, groups, read_bytes)
+	return .None
+}
+
 // lfm3_vk_in_proj_conv_plan is the dispatch plan of the fused in_proj + conv
 // kernel: the plain GEMV lane plan over k, with one lane group per channel, so a
 // workgroup covers 64 / lanes_per_row channels.
@@ -3498,6 +3725,1340 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	vk.cmd_dispatch(command, u32(ex.argmax_groups), read_bytes = u64(ex.cfg.vocab_size) * size_of(f32))
 }
 
+// lfm3_vk_lora_format maps an adapter operand dtype to the generic LoRA delta
+// shader format. Only F32/F16/BF16 operands are supported on the GPU; every
+// other GGUF dtype stays CPU-only and fails explicitly.
+@(private)
+lfm3_vk_lora_format :: proc(dtype: tensor.DType) -> (format: vk.LoRA_Delta_Format, ok: bool) {
+	switch dtype {
+	case .F32:
+		return .F32, true
+	case .F16:
+		return .F16, true
+	case .BF16:
+		return .BF16, true
+	case .Q8_0, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K,
+	     .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S,
+	     .IQ1_M, .I32, .U32, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .F8_E4M3:
+		return .F32, false
+	}
+	return .F32, false
+}
+
+@(private)
+lfm3_vk_lora_format_name :: proc(format: vk.LoRA_Delta_Format) -> string {
+	return vk.lora_delta_format_name(format)
+}
+
+@(private)
+lfm3_vk_lora_bytes :: proc(format: vk.LoRA_Delta_Format, elements: int) -> int {
+	bytes, ok := vk.lora_delta_operand_device_bytes(format, elements)
+	if !ok {
+		return 0
+	}
+	return bytes
+}
+
+@(private)
+lfm3_vk_lora_active :: proc(ex: ^LFM3_Vk_Executor) -> bool {
+	return ex != nil && len(ex.lora.pairs) > 0
+}
+
+@(private)
+lfm3_vk_lora_free_pairs :: proc(ex: ^LFM3_Vk_Executor) {
+	if ex == nil || ex.lora.pairs == nil {
+		return
+	}
+	for key in ex.lora.pairs {
+		delete(key, ex.allocator)
+	}
+	delete(ex.lora.pairs)
+	ex.lora.pairs = nil
+}
+
+@(private)
+lfm3_vk_lora_destroy :: proc(ex: ^LFM3_Vk_Executor) {
+	if ex == nil {
+		return
+	}
+	if ex.ctx.device != nil {
+		vk.destroy_buffer(&ex.ctx, &ex.lora.storage)
+		vk.destroy_buffer(&ex.ctx, &ex.lora.tmp)
+	}
+	lfm3_vk_lora_free_pairs(ex)
+	ex.lora = {}
+}
+
+@(private)
+lfm3_vk_load_lora_pipeline :: proc(
+	ex: ^LFM3_Vk_Executor,
+	name: string,
+	bindings: int,
+	push_size: u32,
+	out: ^vk.Compute_Pipeline,
+	allocator: mem.Allocator,
+) -> (failure: string) {
+	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx)
+	if shader_err != .None {
+		return fmt.aprintf("cannot load %s: %s", name, vk.vk_error_string(shader_err), allocator = allocator)
+	}
+	defer vk.destroy_shader(&shader, ex.allocator)
+	pipeline, pipeline_err := vk.create_compute_pipeline(
+		&ex.ctx, shader, bindings, push_size, true,
+	)
+	if pipeline_err != .None {
+		return fmt.aprintf("cannot create %s pipeline: %s", name, vk.vk_error_string(pipeline_err), allocator = allocator)
+	}
+	if !pipeline.push_descriptors {
+		vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		return strings.clone("Vulkan device lacks push descriptors required for LoRA adapters", allocator)
+	}
+	pipeline.profile_name = name
+	out^ = pipeline
+	return ""
+}
+
+@(private)
+lfm3_vk_lora_ensure_pipelines :: proc(
+	ex: ^LFM3_Vk_Executor,
+	need_a, need_b: []bool,
+	allocator: mem.Allocator,
+) -> (failure: string) {
+	next_a := ex.pipes.lora_a
+	next_b := ex.pipes.lora_b
+	next_a_multi := ex.pipes.lora_a_multi
+	next_b_multi := ex.pipes.lora_b_multi
+	next_gate_up := ex.pipes.gate_up_lora
+	next_in_proj := ex.pipes.in_proj_conv_lora
+	created_a, created_b: [3]bool
+	created_a_multi, created_b_multi: [3]bool
+	created_gate_up, created_in_proj: [3]bool
+	defer if failure != "" {
+		for index in 0 ..< 3 {
+			if created_a[index] {
+				vk.destroy_compute_pipeline(&ex.ctx, &next_a[index])
+			}
+			if created_b[index] {
+				vk.destroy_compute_pipeline(&ex.ctx, &next_b[index])
+			}
+			if created_a_multi[index] {
+				vk.destroy_compute_pipeline(&ex.ctx, &next_a_multi[index])
+			}
+			if created_b_multi[index] {
+				vk.destroy_compute_pipeline(&ex.ctx, &next_b_multi[index])
+			}
+			if created_gate_up[index] {
+				vk.destroy_compute_pipeline(&ex.ctx, &next_gate_up[index])
+			}
+			if created_in_proj[index] {
+				vk.destroy_compute_pipeline(&ex.ctx, &next_in_proj[index])
+			}
+		}
+	}
+	for format_index in 0 ..< 3 {
+		format := vk.LoRA_Delta_Format(format_index)
+		lower := lfm3_vk_lora_format_name(format)
+		if need_a[format_index] && next_a[format_index].pipeline == 0 {
+			name_buf, multi_buf: [64]u8
+			name := fmt.bprintf(name_buf[:], "lfm3_lora_a_%s.spv", lower)
+			multi_name := fmt.bprintf(multi_buf[:], "lfm3_lora_a_multi_%s.spv", lower)
+			failure = lfm3_vk_load_lora_pipeline(
+				ex, name, 5, u32(size_of(LFM3_Vk_LoRA_Params)),
+				&next_a[format_index], allocator,
+			)
+			if failure != "" {
+				return failure
+			}
+			created_a[format_index] = true
+			if next_a_multi[format_index].pipeline == 0 {
+				failure = lfm3_vk_load_lora_pipeline(
+					ex, multi_name, 5, u32(size_of(LFM3_Vk_LoRA_Multi_A_Params)),
+					&next_a_multi[format_index], allocator,
+				)
+				if failure != "" {
+					return failure
+				}
+				if next_a_multi[format_index].pipeline != 0 {
+					created_a_multi[format_index] = true
+				}
+			}
+		}
+		if need_b[format_index] && next_b[format_index].pipeline == 0 {
+			name_buf, multi_buf: [64]u8
+			name := fmt.bprintf(name_buf[:], "lfm3_lora_b_%s.spv", lower)
+			multi_name := fmt.bprintf(multi_buf[:], "lfm3_lora_b_multi_%s.spv", lower)
+			failure = lfm3_vk_load_lora_pipeline(
+				ex, name, 5, u32(size_of(LFM3_Vk_LoRA_Params)),
+				&next_b[format_index], allocator,
+			)
+			if failure != "" {
+				return failure
+			}
+			created_b[format_index] = true
+			if next_b_multi[format_index].pipeline == 0 {
+				failure = lfm3_vk_load_lora_pipeline(
+					ex, multi_name, 5, u32(size_of(LFM3_Vk_LoRA_Multi_B_Params)),
+					&next_b_multi[format_index], allocator,
+				)
+				if failure != "" {
+					return failure
+				}
+				if next_b_multi[format_index].pipeline != 0 {
+					created_b_multi[format_index] = true
+				}
+			}
+		}
+		if need_b[format_index] && next_gate_up[format_index].pipeline == 0 {
+			name_buf: [64]u8
+			name := fmt.bprintf(name_buf[:], "lfm3_gate_up_lora_%s.spv", lower)
+			failure = lfm3_vk_load_lora_pipeline(
+				ex, name, 7, u32(size_of(LFM3_Vk_Gate_Up_LoRA_Params)),
+				&next_gate_up[format_index], allocator,
+			)
+			if failure != "" {
+				return failure
+			}
+			if next_gate_up[format_index].pipeline != 0 {
+				created_gate_up[format_index] = true
+			}
+		}
+		if need_b[format_index] && next_in_proj[format_index].pipeline == 0 {
+			name_buf: [64]u8
+			name := fmt.bprintf(name_buf[:], "lfm3_in_proj_conv_lora_%s.spv", lower)
+			failure = lfm3_vk_load_lora_pipeline(
+				ex, name, 7, u32(size_of(LFM3_Vk_In_Proj_Conv_LoRA_Params)),
+				&next_in_proj[format_index], allocator,
+			)
+			if failure != "" {
+				return failure
+			}
+			if next_in_proj[format_index].pipeline != 0 {
+				created_in_proj[format_index] = true
+			}
+		}
+	}
+	ex.pipes.lora_a = next_a
+	ex.pipes.lora_b = next_b
+	ex.pipes.lora_a_multi = next_a_multi
+	ex.pipes.lora_b_multi = next_b_multi
+	ex.pipes.gate_up_lora = next_gate_up
+	ex.pipes.in_proj_conv_lora = next_in_proj
+	return ""
+}
+
+@(private)
+lfm3_vk_lora_validate_pair :: proc(
+	ex: ^LFM3_Vk_Executor,
+	name: string,
+	pair: LoRA_Pair,
+	allocator: mem.Allocator,
+) -> (failure: string) {
+	if pair.rank <= 0 || pair.rows <= 0 || pair.cols <= 0 ||
+	   pair.rank > int(max(u32)) || pair.rows > int(max(u32)) || pair.cols > int(max(u32)) {
+		return fmt.aprintf("LoRA tensor %q has invalid dimensions", name, allocator = allocator)
+	}
+	if pair.rank > max(int)/pair.cols || pair.rows > max(int)/pair.rank {
+		return fmt.aprintf("LoRA tensor %q dimensions overflow", name, allocator = allocator)
+	}
+	a_count := pair.rank * pair.cols
+	b_count := pair.rows * pair.rank
+	if len(pair.a) < a_count || len(pair.b) < b_count {
+		return fmt.aprintf("LoRA tensor %q operands are too short", name, allocator = allocator)
+	}
+	a_format, a_ok := lfm3_vk_lora_format(pair.a_dtype)
+	if !a_ok {
+		return fmt.aprintf("LoRA tensor %q has unsupported Vulkan dtype %v", name, pair.a_dtype, allocator = allocator)
+	}
+	b_format, b_ok := lfm3_vk_lora_format(pair.b_dtype)
+	if !b_ok {
+		return fmt.aprintf("LoRA tensor %q has unsupported Vulkan dtype %v", name, pair.b_dtype, allocator = allocator)
+	}
+	a_expected := lfm3_vk_lora_bytes(a_format, a_count)
+	b_expected := lfm3_vk_lora_bytes(b_format, b_count)
+	if a_expected <= 0 || b_expected <= 0 {
+		return fmt.aprintf("LoRA tensor %q has invalid operand geometry", name, allocator = allocator)
+	}
+	if len(pair.a_raw) != 0 && len(pair.a_raw) != a_expected {
+		return fmt.aprintf("LoRA tensor %q raw A bytes do not match its shape", name, allocator = allocator)
+	}
+	if len(pair.b_raw) != 0 && len(pair.b_raw) != b_expected {
+		return fmt.aprintf("LoRA tensor %q raw B bytes do not match its shape", name, allocator = allocator)
+	}
+
+	expected: Gpu_Tensor
+	if name == "output.weight" {
+		expected = ex.output
+	} else {
+		layer_index, suffix_at, has_layer := lora_layer_parts(name)
+		if !has_layer {
+			return fmt.aprintf("LoRA target %q is not a supported LFM3 Vulkan mapping", name, allocator = allocator)
+		}
+		if layer_index < 0 || layer_index >= len(ex.layers) {
+			return fmt.aprintf("LoRA target %q names layer %d outside the model", name, layer_index, allocator = allocator)
+		}
+		layer := &ex.layers[layer_index]
+		suffix := name[suffix_at:]
+		is_attn := layer.kind == .Full_Attn || layer.kind == .SWA_Attn
+		switch suffix {
+		case "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight":
+			if !is_attn {
+				return fmt.aprintf("LoRA target %q does not match an attention layer", name, allocator = allocator)
+			}
+			switch suffix {
+			case "attn_q.weight":     expected = layer.attn_q
+			case "attn_k.weight":     expected = layer.attn_k
+			case "attn_v.weight":     expected = layer.attn_v
+			case "attn_gate.weight":  expected = layer.attn_gate
+			case "attn_output.weight": expected = layer.attn_output
+			}
+		case "ffn_gate.weight":
+			expected = layer.ffn_gate
+		case "ffn_up.weight":
+			expected = layer.ffn_up
+		case "ffn_down.weight":
+			expected = layer.ffn_down
+		case "shortconv.in_proj.weight", "shortconv.out_proj.weight":
+			if layer.kind != .ShortConv {
+				return fmt.aprintf("LoRA target %q does not match a ShortConv layer", name, allocator = allocator)
+			}
+			expected = suffix == "shortconv.in_proj.weight" ? layer.shortconv_in_proj : layer.shortconv_out_proj
+		case:
+			return fmt.aprintf("LoRA target %q has an unsupported LFM3 projection mapping", name, allocator = allocator)
+		}
+	}
+	if expected.rows != pair.rows || expected.cols != pair.cols {
+		return fmt.aprintf(
+			"LoRA target %q has %dx%d shape, expected base %dx%d",
+			name, pair.rows, pair.cols, expected.rows, expected.cols, allocator = allocator,
+		)
+	}
+	return ""
+}
+
+@(private)
+lfm3_vk_lora_upload_operand :: proc(
+	ex: ^LFM3_Vk_Executor,
+	storage, staging: ^vk.Buffer,
+	dst_offset: u64,
+	raw: []u8,
+	values: []f32,
+	count: int,
+	format: vk.LoRA_Delta_Format,
+) -> vk.Vk_Error {
+	return vk.lora_delta_upload_operand(
+		&ex.ctx, storage, staging, dst_offset, format, raw, values, count,
+	)
+}
+
+// lfm3_vk_set_lora installs (or clears, with nil) the active LoRA adapter on
+// the device. It drains queued work and drops a prerecorded step first. The
+// replacement uploads stored F32/F16/BF16 operands in their original dtype and
+// swaps in only after every pipeline, buffer and byte is ready, so a failure
+// leaves the previous adapter untouched. The scratch buffer is reused across
+// swaps when it already covers the executor's max batch and the new rank.
+lfm3_vk_set_lora :: proc(
+	ex: ^LFM3_Vk_Executor,
+	adapter: ^LoRA_Adapter,
+	allocator := context.allocator,
+) -> (failure: string) {
+	if ex == nil || ex.ctx.device == nil {
+		return fmt.aprintf("LFM3 Vulkan executor is not initialized", allocator = allocator)
+	}
+	if adapter != nil && len(adapter.pairs) > 0 && !lora_scale_is_valid(adapter.user_scale) {
+		return strings.clone("LFM3 LoRA user scale must be finite and positive", allocator)
+	}
+	if adapter == nil || len(adapter.pairs) == 0 {
+		if err := vk.wait_queued_work(&ex.ctx, "LoRA swap", true); err != .None {
+			return fmt.aprintf("cannot drain Vulkan work for the LoRA swap: %s", vk.vk_error_string(err), allocator = allocator)
+		}
+		if err := lfm3_vk_discard_recording(ex); err != .None {
+			return fmt.aprintf("cannot discard the recorded LoRA step: %s", lfm3_vk_error_string(err), allocator = allocator)
+		}
+		ex.recorded_slot = -1
+		ex.recorded_pos = 0
+		ex.recorded_verify_width = 0
+		ex.recorded_spec_owner = nil
+		vk.destroy_buffer(&ex.ctx, &ex.lora.storage)
+		vk.destroy_buffer(&ex.ctx, &ex.lora.tmp)
+		lfm3_vk_lora_free_pairs(ex)
+		ex.lora = {}
+		return ""
+	}
+	if !ex.ctx.caps.push_descriptor {
+		return strings.clone("Vulkan device lacks push descriptors required for LoRA adapters", allocator)
+	}
+
+	total_bytes := u64(0)
+	max_rank := 0
+	need_a: [3]bool
+	need_b: [3]bool
+	pairs := make(map[string]LFM3_Vk_LoRA_Pair, allocator = ex.allocator)
+	committed := false
+	new_storage: vk.Buffer
+	new_tmp: vk.Buffer
+	defer if !committed {
+		if new_storage.handle != 0 {
+			vk.destroy_buffer(&ex.ctx, &new_storage)
+		}
+		if new_tmp.handle != 0 {
+			vk.destroy_buffer(&ex.ctx, &new_tmp)
+		}
+		if pairs != nil {
+			for key in pairs {
+				delete(key, ex.allocator)
+			}
+			delete(pairs)
+		}
+	}
+
+	for key, pair in adapter.pairs {
+		if validate_failure := lfm3_vk_lora_validate_pair(ex, key, pair, allocator); validate_failure != "" {
+			return validate_failure
+		}
+		a_format, _ := lfm3_vk_lora_format(pair.a_dtype)
+		b_format, _ := lfm3_vk_lora_format(pair.b_dtype)
+		if !lora_scale_is_valid(pair.scale * adapter.user_scale) {
+			return fmt.aprintf("LoRA tensor %q has a non-finite scale", key, allocator = allocator)
+		}
+		a_count := pair.rank * pair.cols
+		b_count := pair.rows * pair.rank
+		a_stride_int := lfm3_vk_lora_bytes(a_format, pair.cols)
+		b_stride_int := lfm3_vk_lora_bytes(b_format, pair.rank)
+		a_bytes_int := lfm3_vk_lora_bytes(a_format, a_count)
+		b_bytes_int := lfm3_vk_lora_bytes(b_format, b_count)
+		if a_stride_int <= 0 || b_stride_int <= 0 || a_bytes_int <= 0 || b_bytes_int <= 0 {
+			return fmt.aprintf(
+				"LoRA pair %q has invalid operand geometry",
+				key, allocator = allocator,
+			)
+		}
+		a_stride := u64(a_stride_int)
+		b_stride := u64(b_stride_int)
+		a_bytes := u64(a_bytes_int)
+		b_bytes := u64(b_bytes_int)
+		if a_stride > u64(max(u32)) || b_stride > u64(max(u32)) ||
+		   a_bytes > u64(max(u32)) || b_bytes > u64(max(u32)) {
+			return fmt.aprintf("LoRA pair %q exceeds the GPU byte offset range", key, allocator = allocator)
+		}
+		total_bytes = lfm3_vk_align_up(total_bytes, 16)
+		if total_bytes + a_bytes > u64(max(u32)) {
+			return fmt.aprintf("LoRA pair %q exceeds the GPU byte offset range", key, allocator = allocator)
+		}
+		a_offset := total_bytes
+		total_bytes += a_bytes
+		total_bytes = lfm3_vk_align_up(total_bytes, 16)
+		if total_bytes + b_bytes > u64(max(u32)) {
+			return fmt.aprintf("LoRA pair %q exceeds the GPU byte offset range", key, allocator = allocator)
+		}
+		b_offset := total_bytes
+		total_bytes += b_bytes
+		cloned_key, _ := strings.clone(key, ex.allocator)
+		pairs[cloned_key] = LFM3_Vk_LoRA_Pair{
+			rank     = pair.rank,
+			rows     = pair.rows,
+			cols     = pair.cols,
+			scale    = pair.scale,
+			a_format = a_format,
+			b_format = b_format,
+			a_offset = u32(a_offset),
+			b_offset = u32(b_offset),
+			a_stride = u32(a_stride),
+			b_stride = u32(b_stride),
+		}
+		need_a[int(a_format)] = true
+		need_b[int(b_format)] = true
+		max_rank = max(max_rank, pair.rank)
+	}
+	if total_bytes <= 0 || max_rank <= 0 {
+		return strings.clone("LoRA adapter has no usable tensor pairs", allocator)
+	}
+	if ensure_failure := lfm3_vk_lora_ensure_pipelines(ex, need_a[:], need_b[:], allocator); ensure_failure != "" {
+		return ensure_failure
+	}
+	max_tokens := ex.max_batch + LFM3_VK_GEMM_TILE
+	if ex.max_batch <= 0 || max_tokens <= 0 || max_tokens > int(max(u32)) ||
+	   max_rank > int(max(u32) / (size_of(f32) * LFM3_VK_LORA_TMP_SLOTS)) {
+		return strings.clone("LoRA temporary capacity overflows", allocator)
+	}
+	if u64(max_tokens) > u64(max(u32)) / (u64(max_rank) * u64(size_of(f32)) * u64(LFM3_VK_LORA_TMP_SLOTS)) {
+		return strings.clone("LoRA temporary capacity overflows", allocator)
+	}
+	if err := vk.wait_queued_work(&ex.ctx, "LoRA swap", true); err != .None {
+		return fmt.aprintf("cannot drain Vulkan work for the LoRA swap: %s", vk.vk_error_string(err), allocator = allocator)
+	}
+	reuse_tmp := ex.lora.tmp.handle != 0 &&
+		ex.lora.tmp_tokens >= max_tokens && ex.lora.tmp_rank >= max_rank &&
+		ex.lora.tmp_slots >= LFM3_VK_LORA_TMP_SLOTS
+	new_tmp_tokens := ex.lora.tmp_tokens
+	new_tmp_rank := ex.lora.tmp_rank
+	storage, storage_err := vk.create_buffer(
+		&ex.ctx, total_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST},
+	)
+	if storage_err != .None {
+		return fmt.aprintf("cannot allocate LoRA GPU weights: %s", vk.vk_error_string(storage_err), allocator = allocator)
+	}
+	new_storage = storage
+	if !reuse_tmp {
+		tmp_bytes := u64(max_tokens) * u64(max_rank) * u64(size_of(f32)) * u64(LFM3_VK_LORA_TMP_SLOTS)
+		tmp, tmp_err := vk.create_buffer(
+			&ex.ctx, tmp_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST},
+		)
+		if tmp_err != .None {
+			return fmt.aprintf("cannot allocate LoRA GPU scratch: %s", vk.vk_error_string(tmp_err), allocator = allocator)
+		}
+		new_tmp = tmp
+		new_tmp_tokens = max_tokens
+		new_tmp_rank = max_rank
+	}
+	staging_bytes := min(total_bytes, u64(LFM3_VK_STAGING_BYTES))
+	staging, staging_err := vk.create_buffer(&ex.ctx, staging_bytes, .Staging, {.TRANSFER_SRC})
+	if staging_err != .None {
+		return fmt.aprintf("cannot allocate LoRA upload staging: %s", vk.vk_error_string(staging_err), allocator = allocator)
+	}
+	defer vk.destroy_buffer(&ex.ctx, &staging)
+
+	for key, pair in adapter.pairs {
+		meta := pairs[key]
+		a_format, _ := lfm3_vk_lora_format(pair.a_dtype)
+		b_format, _ := lfm3_vk_lora_format(pair.b_dtype)
+		if err := lfm3_vk_lora_upload_operand(
+			ex, &new_storage, &staging, u64(meta.a_offset), pair.a_raw, pair.a,
+			pair.rank * pair.cols, a_format,
+		); err != .None {
+			return fmt.aprintf("cannot upload LoRA tensor %q: %s", key, vk.vk_error_string(err), allocator = allocator)
+		}
+		if err := lfm3_vk_lora_upload_operand(
+			ex, &new_storage, &staging, u64(meta.b_offset), pair.b_raw, pair.b,
+			pair.rows * pair.rank, b_format,
+		); err != .None {
+			return fmt.aprintf("cannot upload LoRA tensor %q: %s", key, vk.vk_error_string(err), allocator = allocator)
+		}
+	}
+	if err := lfm3_vk_discard_recording(ex); err != .None {
+		return fmt.aprintf("cannot discard the recorded LoRA step: %s", lfm3_vk_error_string(err), allocator = allocator)
+	}
+	ex.recorded_slot = -1
+	ex.recorded_pos = 0
+	ex.recorded_verify_width = 0
+	ex.recorded_spec_owner = nil
+
+	old_storage := ex.lora.storage
+	old_tmp := ex.lora.tmp
+	old_pairs := ex.lora.pairs
+	ex.lora.storage = new_storage
+	if !reuse_tmp {
+		ex.lora.tmp = new_tmp
+		ex.lora.tmp_tokens = new_tmp_tokens
+		ex.lora.tmp_rank = new_tmp_rank
+		ex.lora.tmp_slots = LFM3_VK_LORA_TMP_SLOTS
+	}
+	ex.lora.pairs = pairs
+	ex.lora.user_scale = adapter.user_scale
+	committed = true
+	new_storage = {}
+	new_tmp = {}
+	pairs = nil
+	vk.destroy_buffer(&ex.ctx, &old_storage)
+	if !reuse_tmp {
+		vk.destroy_buffer(&ex.ctx, &old_tmp)
+	}
+	if old_pairs != nil {
+		for key in old_pairs {
+			delete(key, ex.allocator)
+		}
+		delete(old_pairs)
+	}
+	return ""
+}
+
+@(private)
+lfm3_vk_lora_name :: proc(buf: []u8, layer_index: int, suffix: string) -> string {
+	return fmt.bprintf(buf, "blk.%d.%s", layer_index, suffix)
+}
+
+@(private)
+lfm3_vk_lora_targets :: proc(ex: ^LFM3_Vk_Executor, layer_index: int, suffix: string) -> bool {
+	if !lfm3_vk_lora_active(ex) {
+		return false
+	}
+	name_buf: [64]u8
+	_, found := ex.lora.pairs[lfm3_vk_lora_name(name_buf[:], layer_index, suffix)]
+	return found
+}
+
+@(private)
+lfm3_vk_lora_range_fits :: proc(offset: u64, stride: u64, count: int, row_bytes: u64, limit: u64) -> bool {
+	if count <= 0 || row_bytes <= 0 || offset > limit || row_bytes > limit - offset {
+		return false
+	}
+	if count == 1 {
+		return true
+	}
+	if stride == 0 {
+		return false
+	}
+	span := limit - offset - row_bytes
+	return u64(count - 1) <= span / stride
+}
+
+@(private)
+LFM3_Vk_LoRA_Item :: struct {
+	name:        string,
+	src_buf:     ^vk.Buffer,
+	src_offset:  u64,
+	src_stride:  int,
+	dst_buf:     ^vk.Buffer,
+	dst_offset:  u64,
+	dst_stride:  int,
+	tokens:      int,
+	overwrite:   bool,
+}
+
+@(private)
+LFM3_Vk_LoRA_Apply :: struct {
+	params:   LFM3_Vk_LoRA_Params,
+	a_format: vk.LoRA_Delta_Format,
+	b_format: vk.LoRA_Delta_Format,
+	bindings: [5]vk.Buffer_Range,
+	a_groups: u32,
+	b_x:      u32,
+	b_y:      u32,
+}
+
+@(private)
+lfm3_vk_lora_prepare :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	item: LFM3_Vk_LoRA_Item,
+	tmp_slot: int,
+) -> (
+	apply: LFM3_Vk_LoRA_Apply,
+	found: bool,
+	err: LFM3_Vk_Error,
+) {
+	if !lfm3_vk_lora_active(ex) {
+		return {}, false, .None
+	}
+	pair, ok := ex.lora.pairs[item.name]
+	if !ok {
+		return {}, false, .None
+	}
+	found = true
+	if command == nil || item.tokens <= 0 || item.tokens > int(max(u32)) ||
+	   item.src_buf == nil || item.dst_buf == nil ||
+	   item.src_buf.handle == 0 || item.dst_buf.handle == 0 ||
+	   ex.lora.storage.handle == 0 || ex.lora.tmp.handle == 0 ||
+	   pair.rank <= 0 || pair.rows <= 0 || pair.cols <= 0 ||
+	   item.tokens > ex.lora.tmp_tokens || pair.rank > ex.lora.tmp_rank ||
+	   tmp_slot < 0 || tmp_slot >= ex.lora.tmp_slots ||
+	   pair.rank > int(max(u32)) || pair.rows > int(max(u32)) || pair.cols > int(max(u32)) ||
+	   item.src_stride < pair.cols || item.dst_stride < pair.rows ||
+	   item.src_stride <= 0 || item.dst_stride <= 0 ||
+	   u64(item.src_stride) > u64(max(u32)) / size_of(f32) ||
+	   u64(item.dst_stride) > u64(max(u32)) / size_of(f32) ||
+	   item.src_offset % size_of(f32) != 0 || item.dst_offset % size_of(f32) != 0 ||
+	   item.src_offset > u64(max(u32)) || item.dst_offset > u64(max(u32)) {
+		return {}, true, .Invalid_Argument
+	}
+	a_row_bytes_int := lfm3_vk_lora_bytes(pair.a_format, pair.cols)
+	b_row_bytes_int := lfm3_vk_lora_bytes(pair.b_format, pair.rank)
+	if a_row_bytes_int <= 0 || b_row_bytes_int <= 0 {
+		return {}, true, .Invalid_Argument
+	}
+	src_stride_bytes := u64(item.src_stride) * size_of(f32)
+	dst_stride_bytes := u64(item.dst_stride) * size_of(f32)
+	tmp_stride_bytes := u64(pair.rank) * size_of(f32)
+	a_row_bytes := u64(a_row_bytes_int)
+	b_row_bytes := u64(b_row_bytes_int)
+	if a_row_bytes > u64(max(u32)) || b_row_bytes > u64(max(u32)) ||
+	   tmp_stride_bytes > u64(max(u32)) {
+		return {}, true, .Invalid_Argument
+	}
+	if u64(pair.a_stride) < a_row_bytes || u64(pair.b_stride) < b_row_bytes {
+		return {}, true, .Invalid_Argument
+	}
+	tmp_slot_bytes := u64(ex.lora.tmp_tokens) * u64(ex.lora.tmp_rank) * u64(size_of(f32))
+	tmp_offset := u64(tmp_slot) * tmp_slot_bytes
+	if tmp_offset > u64(max(u32)) {
+		return {}, true, .Invalid_Argument
+	}
+	limit := u64(max(u32))
+	if !lfm3_vk_lora_range_fits(
+		item.src_offset, src_stride_bytes, item.tokens, u64(pair.cols) * size_of(f32),
+		min(limit, item.src_buf.size),
+	) || !lfm3_vk_lora_range_fits(
+		item.dst_offset, dst_stride_bytes, item.tokens, u64(pair.rows) * size_of(f32),
+		min(limit, item.dst_buf.size),
+	) || !lfm3_vk_lora_range_fits(
+		tmp_offset, tmp_stride_bytes, item.tokens, tmp_stride_bytes,
+		min(limit, ex.lora.tmp.size),
+	) || !lfm3_vk_lora_range_fits(
+		u64(pair.a_offset), u64(pair.a_stride), pair.rank, a_row_bytes,
+		min(limit, ex.lora.storage.size),
+	) || !lfm3_vk_lora_range_fits(
+		u64(pair.b_offset), u64(pair.b_stride), pair.rows, b_row_bytes,
+		min(limit, ex.lora.storage.size),
+	) {
+		return {}, true, .Invalid_Argument
+	}
+	a_items := u64(item.tokens) * u64(pair.rank)
+	if a_items > u64(max(u32)) || u64(pair.rows) > u64(max(u32)) {
+		return {}, true, .Invalid_Argument
+	}
+	b_x := (u32(pair.rows) + 7) / 8
+	b_y := (u32(item.tokens) + 7) / 8
+	if b_x == 0 || b_y == 0 || b_y > ex.ctx.caps.max_compute_workgroup_count[1] {
+		return {}, true, .Invalid_Argument
+	}
+	params := LFM3_Vk_LoRA_Params{
+		tokens     = u32(item.tokens),
+		rows       = u32(pair.rows),
+		cols       = u32(pair.cols),
+		rank       = u32(pair.rank),
+		a_offset   = pair.a_offset,
+		b_offset   = pair.b_offset,
+		src_offset = u32(item.src_offset),
+		dst_offset = u32(item.dst_offset),
+		tmp_offset = u32(tmp_offset),
+		a_stride   = pair.a_stride,
+		b_stride   = pair.b_stride,
+		src_stride = u32(src_stride_bytes),
+		dst_stride = u32(dst_stride_bytes),
+		tmp_stride = u32(tmp_stride_bytes),
+		scale      = pair.scale * ex.lora.user_scale,
+		overwrite  = item.overwrite ? 1 : 0,
+	}
+	apply = LFM3_Vk_LoRA_Apply{
+		params   = params,
+		a_format = pair.a_format,
+		b_format = pair.b_format,
+		bindings = {
+			{buffer = &ex.lora.storage},
+			{buffer = &ex.lora.storage},
+			{buffer = item.src_buf},
+			{buffer = item.dst_buf},
+			{buffer = &ex.lora.tmp},
+		},
+		a_groups = u32(a_items),
+		b_x      = b_x,
+		b_y      = b_y,
+	}
+	return apply, true, .None
+}
+
+@(private)
+lfm3_vk_lora_vk_error :: proc(err: vk.Vk_Error) -> LFM3_Vk_Error {
+	#partial switch err {
+	case .Invalid_Buffer_Size, .Invalid_Binding_Count:
+		return .Invalid_Argument
+	case .Device_Unsupported:
+		return .Unsupported_Device
+	case:
+		return .Submit_Failed
+	}
+}
+
+// lfm3_vk_apply_lora_batch validates every item in `items` before recording
+// any command. The A stages only read already-published inputs and write their
+// private scratch slots, so they overlap the caller's base projections; one
+// scoped barrier orders A and the base outputs before the B stages, and a
+// second publishes the destinations. Each item uses its own scratch slot.
+// `applied` reports whether at least one item matched the active adapter.
+@(private)
+lfm3_vk_apply_lora_batch :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	items: []LFM3_Vk_LoRA_Item,
+	applied: ^bool = nil,
+) -> LFM3_Vk_Error {
+	if applied != nil {
+		applied^ = false
+	}
+	if len(items) == 0 {
+		return .None
+	}
+	if len(items) > LFM3_VK_LORA_TMP_SLOTS {
+		return .Invalid_Argument
+	}
+	if !lfm3_vk_lora_active(ex) {
+		return .None
+	}
+	prepared: [LFM3_VK_LORA_TMP_SLOTS]LFM3_Vk_LoRA_Apply
+	count := 0
+	for item, index in items {
+		apply, found, err := lfm3_vk_lora_prepare(ex, command, item, index)
+		if err != .None {
+			return err
+		}
+		if found {
+			prepared[count] = apply
+			count += 1
+		}
+	}
+	if count == 0 {
+		return .None
+	}
+	if applied != nil {
+		applied^ = true
+	}
+	// The A stage only reads `src`, which every caller publishes before its
+	// base projection, and writes its private scratch slot. It can therefore
+	// overlap the base projection; the barrier after A orders both the base
+	// destination write and the A scratch write before B.
+	multi_a := count > 1 &&
+		u64(prepared[0].params.a_stride) ==
+			u64(lfm3_vk_lora_bytes(prepared[0].a_format, int(prepared[0].params.cols)))
+	if multi_a {
+		first := &prepared[0]
+		for index in 1 ..< count {
+			other := &prepared[index]
+			if other.a_format != first.a_format ||
+			   other.params.tokens != first.params.tokens ||
+			   other.params.cols != first.params.cols ||
+			   other.params.rank != first.params.rank ||
+			   other.params.src_offset != first.params.src_offset ||
+			   other.params.src_stride != first.params.src_stride ||
+			   other.params.tmp_stride != first.params.tmp_stride ||
+			   u64(other.params.a_stride) !=
+				u64(lfm3_vk_lora_bytes(other.a_format, int(other.params.cols))) ||
+			   other.bindings[2].buffer != first.bindings[2].buffer {
+				multi_a = false
+				break
+			}
+		}
+		if ex.pipes.lora_a_multi[int(prepared[0].a_format)].pipeline == 0 {
+			multi_a = false
+		}
+	}
+	multi_b := count > 1 &&
+		u64(prepared[0].params.b_stride) ==
+			u64(lfm3_vk_lora_bytes(prepared[0].b_format, int(prepared[0].params.rank)))
+	if multi_b {
+		first := &prepared[0]
+		for index in 1 ..< count {
+			other := &prepared[index]
+			if other.b_format != first.b_format ||
+			   other.params.tokens != first.params.tokens ||
+			   other.params.rank != first.params.rank ||
+			   other.params.tmp_stride != first.params.tmp_stride ||
+			   other.params.overwrite != first.params.overwrite ||
+			   u64(other.params.b_stride) !=
+				u64(lfm3_vk_lora_bytes(other.b_format, int(other.params.rank))) ||
+			   other.bindings[3].buffer != first.bindings[3].buffer {
+				multi_b = false
+				break
+			}
+		}
+		if ex.pipes.lora_b_multi[int(prepared[0].b_format)].pipeline == 0 ||
+		   u32(count) > ex.ctx.caps.max_compute_workgroup_count[2] {
+			multi_b = false
+		}
+	}
+	if multi_a {
+		first := prepared[0].params
+		params := LFM3_Vk_LoRA_Multi_A_Params{
+			tokens     = first.tokens,
+			cols       = first.cols,
+			rank       = first.rank,
+			src_offset = first.src_offset,
+			src_stride = first.src_stride,
+			tmp_stride = first.tmp_stride,
+			count      = u32(count),
+		}
+		total_read := u64(0)
+		for index in 0 ..< count {
+			item := prepared[index]
+			switch index {
+			case 0:
+				params.a_off0 = item.params.a_offset
+				params.tmp_off0 = item.params.tmp_offset
+			case 1:
+				params.a_off1 = item.params.a_offset
+				params.tmp_off1 = item.params.tmp_offset
+			case 2:
+				params.a_off2 = item.params.a_offset
+				params.tmp_off2 = item.params.tmp_offset
+			case 3:
+				params.a_off3 = item.params.a_offset
+				params.tmp_off3 = item.params.tmp_offset
+			}
+			total_read += u64(item.params.cols) * u64(size_of(f32)) +
+				u64(item.params.rank) *
+					u64(lfm3_vk_lora_bytes(item.a_format, int(item.params.cols)))
+		}
+		pipeline := &ex.pipes.lora_a_multi[int(prepared[0].a_format)]
+		if err := vk.cmd_push_descriptor_ranges(command, pipeline, prepared[0].bindings[:]); err != .None {
+			return lfm3_vk_lora_vk_error(err)
+		}
+		vk.cmd_bind_pipeline(command, pipeline)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, prepared[0].a_groups, u32(count), read_bytes = total_read)
+	} else {
+		for index in 0 ..< count {
+			apply := &prepared[index]
+			pipeline := &ex.pipes.lora_a[int(apply.a_format)]
+			if err := vk.cmd_push_descriptor_ranges(command, pipeline, apply.bindings[:]); err != .None {
+				return lfm3_vk_lora_vk_error(err)
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			params := apply.params
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			read_bytes := u64(params.tokens) * u64(params.cols) * u64(size_of(f32)) +
+				u64(params.rank) *
+					u64(lfm3_vk_lora_bytes(apply.a_format, int(params.cols)))
+			vk.cmd_dispatch(command, apply.a_groups, read_bytes = read_bytes)
+		}
+	}
+	dst_buffers := [5]^vk.Buffer{}
+	dst_buffers[0] = &ex.lora.tmp
+	dst_count := 1
+	for index in 0 ..< count {
+		buffer := prepared[index].bindings[3].buffer
+		seen := false
+		for prev in 0 ..< dst_count {
+			if dst_buffers[prev] == buffer {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			dst_buffers[dst_count] = buffer
+			dst_count += 1
+		}
+	}
+	vk.cmd_barrier_compute_buffers(command, dst_buffers[:dst_count])
+	if multi_b {
+		first := prepared[0].params
+		params := LFM3_Vk_LoRA_Multi_B_Params{
+			tokens     = first.tokens,
+			rank       = first.rank,
+			tmp_stride = first.tmp_stride,
+			count      = u32(count),
+			overwrite  = first.overwrite,
+		}
+		total_read := u64(0)
+		group_x := u32(0)
+		for index in 0 ..< count {
+			item := prepared[index]
+			group_x = max(group_x, item.b_x)
+			switch index {
+			case 0:
+				params.rows0 = item.params.rows
+				params.b_off0 = item.params.b_offset
+				params.dst_off0 = item.params.dst_offset
+				params.dst_str0 = item.params.dst_stride
+				params.tmp_off0 = item.params.tmp_offset
+				params.scale0 = item.params.scale
+			case 1:
+				params.rows1 = item.params.rows
+				params.b_off1 = item.params.b_offset
+				params.dst_off1 = item.params.dst_offset
+				params.dst_str1 = item.params.dst_stride
+				params.tmp_off1 = item.params.tmp_offset
+				params.scale1 = item.params.scale
+			case 2:
+				params.rows2 = item.params.rows
+				params.b_off2 = item.params.b_offset
+				params.dst_off2 = item.params.dst_offset
+				params.dst_str2 = item.params.dst_stride
+				params.tmp_off2 = item.params.tmp_offset
+				params.scale2 = item.params.scale
+			case 3:
+				params.rows3 = item.params.rows
+				params.b_off3 = item.params.b_offset
+				params.dst_off3 = item.params.dst_offset
+				params.dst_str3 = item.params.dst_stride
+				params.tmp_off3 = item.params.tmp_offset
+				params.scale3 = item.params.scale
+			}
+			total_read += u64(item.params.tokens) * u64(item.params.rank) * u64(size_of(f32)) +
+				u64(item.params.rows) *
+					u64(lfm3_vk_lora_bytes(item.b_format, int(item.params.rank))) +
+				u64(item.params.tokens) * u64(item.params.rows) * u64(size_of(f32))
+		}
+		pipeline := &ex.pipes.lora_b_multi[int(prepared[0].b_format)]
+		if err := vk.cmd_push_descriptor_ranges(command, pipeline, prepared[0].bindings[:]); err != .None {
+			return lfm3_vk_lora_vk_error(err)
+		}
+		vk.cmd_bind_pipeline(command, pipeline)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, group_x, prepared[0].b_y, u32(count), read_bytes = total_read)
+	} else {
+		for index in 0 ..< count {
+			apply := &prepared[index]
+			pipeline := &ex.pipes.lora_b[int(apply.b_format)]
+			if err := vk.cmd_push_descriptor_ranges(command, pipeline, apply.bindings[:]); err != .None {
+				return lfm3_vk_lora_vk_error(err)
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			params := apply.params
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			read_bytes := u64(params.tokens) * u64(params.rank) * u64(size_of(f32)) +
+				u64(params.rows) *
+					u64(lfm3_vk_lora_bytes(apply.b_format, int(params.rank))) +
+				u64(params.tokens) * u64(params.rows) * u64(size_of(f32))
+			vk.cmd_dispatch(command, apply.b_x, apply.b_y, read_bytes = read_bytes)
+		}
+	}
+	vk.cmd_barrier_compute_buffers(command, dst_buffers[1:dst_count])
+	return .None
+}
+
+@(private)
+lfm3_vk_lora_record_a :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	apply: ^LFM3_Vk_LoRA_Apply,
+) -> LFM3_Vk_Error {
+	pipeline := &ex.pipes.lora_a[int(apply.a_format)]
+	if pipeline.pipeline == 0 {
+		return .Unsupported_Device
+	}
+	if err := vk.cmd_push_descriptor_ranges(command, pipeline, apply.bindings[:]); err != .None {
+		return lfm3_vk_lora_vk_error(err)
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	params := apply.params
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	read_bytes := u64(params.tokens) * u64(params.cols) * u64(size_of(f32)) +
+		u64(params.rank) * u64(lfm3_vk_lora_bytes(apply.a_format, int(params.cols)))
+	vk.cmd_dispatch(command, apply.a_groups, read_bytes = read_bytes)
+	return .None
+}
+
+// lfm3_vk_lora_prepare_fused_b prepares a single-token LoRA target whose B
+// delta will be consumed by a fused downstream kernel instead of a separate B
+// dispatch. It returns fused=false for missing adapters and unsupported
+// geometries so callers keep the general A/B path.
+@(private)
+lfm3_vk_lora_prepare_fused_b :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	item: LFM3_Vk_LoRA_Item,
+	pipelines: ^[3]vk.Compute_Pipeline,
+	max_rank: int,
+) -> (apply: LFM3_Vk_LoRA_Apply, fused: bool, err: LFM3_Vk_Error) {
+	if !lfm3_vk_lora_active(ex) || item.tokens != 1 {
+		return {}, false, .None
+	}
+	pair, found := ex.lora.pairs[item.name]
+	if !found || pair.rank <= 0 || pair.rank > max_rank ||
+	   pipelines[int(pair.b_format)].pipeline == 0 ||
+	   (pair.b_offset & 3) != 0 || (pair.b_stride & 3) != 0 {
+		return {}, false, .None
+	}
+	prepared, ok, prepare_err := lfm3_vk_lora_prepare(ex, command, item, 0)
+	if prepare_err != .None {
+		return {}, false, prepare_err
+	}
+	if !ok {
+		return {}, false, .None
+	}
+	return prepared, true, .None
+}
+
+// lfm3_vk_dispatch_in_proj_conv_lora runs the fused Q4_K ShortConv in_proj and
+// conv decode kernel with the adapter B delta folded before the conv.
+@(private)
+lfm3_vk_dispatch_in_proj_conv_lora :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer: ^LFM3_Vk_Layer,
+	apply: ^LFM3_Vk_LoRA_Apply,
+) -> LFM3_Vk_Error {
+	pipeline := &ex.pipes.in_proj_conv_lora[int(apply.b_format)]
+	if pipeline.pipeline == 0 {
+		return .Unsupported_Device
+	}
+	plan, groups := lfm3_vk_in_proj_conv_plan(
+		ex.cfg.embedding_length,
+		layer.shortconv_in_proj.cols,
+		ex.cfg.shortconv_l_cache,
+	)
+	params := LFM3_Vk_In_Proj_Conv_LoRA_Params{
+		d_inner            = plan.d_inner,
+		k                  = plan.k,
+		lanes_per_row_log2 = plan.lanes_per_row_log2,
+		l_cache            = plan.l_cache,
+		b_offset           = apply.params.b_offset,
+		b_stride           = apply.params.b_stride,
+		rank               = apply.params.rank,
+		tmp_offset         = apply.params.tmp_offset,
+		scale              = apply.params.scale,
+	}
+	bindings := [7]vk.Buffer_Range{
+		lfm3_vk_gpu_slice(ex, layer.shortconv_in_proj),
+		lfm3_vk_gpu_slice(ex, ex.acts.h),
+		lfm3_vk_gpu_slice(ex, ex.acts.q),
+		lfm3_vk_gpu_slice(ex, layer.conv_state),
+		lfm3_vk_gpu_slice(ex, layer.shortconv_conv),
+		{buffer = &ex.lora.storage, offset = 0, size = ex.lora.storage.size},
+		{buffer = &ex.lora.tmp, offset = 0, size = ex.lora.tmp.size},
+	}
+	if err := vk.cmd_push_descriptor_ranges(command, pipeline, bindings[:]); err != .None {
+		return lfm3_vk_lora_vk_error(err)
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	read_bytes := layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes +
+		u64(3) * u64(params.d_inner) * u64(params.b_stride)
+	lfm3_vk_dispatch_gemv(ex, command, groups, read_bytes)
+	return .None
+}
+
+// lfm3_vk_lora_gate_up_fused applies the gate/up LoRA A stage and folds the B
+// deltas into the fused Q4_K gate/up + SwiGLU decode dispatch. It returns false
+// when the adapter pair geometry cannot share that kernel, leaving the caller
+// to use the general A/B path.
+@(private)
+lfm3_vk_lora_gate_up_fused :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer: ^LFM3_Vk_Layer,
+	layer_index: int,
+	gate_lora, up_lora: bool,
+) -> (applied: bool, err: LFM3_Vk_Error) {
+	if !lfm3_vk_lora_active(ex) || (!gate_lora && !up_lora) {
+		return false, .None
+	}
+	names: [2][64]u8
+	gate_item := LFM3_Vk_LoRA_Item{
+		name       = lfm3_vk_lora_name(names[0][:], layer_index, "ffn_gate.weight"),
+		src_buf    = &ex.act_buffer,
+		src_offset = ex.acts.h2.offset,
+		src_stride = ex.acts.h2.cols,
+		dst_buf    = &ex.act_buffer,
+		dst_offset = ex.acts.gate.offset,
+		dst_stride = ex.acts.gate.cols,
+		tokens     = 1,
+		overwrite  = true,
+	}
+	up_item := LFM3_Vk_LoRA_Item{
+		name       = lfm3_vk_lora_name(names[1][:], layer_index, "ffn_up.weight"),
+		src_buf    = &ex.act_buffer,
+		src_offset = ex.acts.h2.offset,
+		src_stride = ex.acts.h2.cols,
+		dst_buf    = &ex.act_buffer,
+		dst_offset = ex.acts.up.offset,
+		dst_stride = ex.acts.up.cols,
+		tokens     = 1,
+		overwrite  = true,
+	}
+	gate_apply, gate_found, gate_err := lfm3_vk_lora_prepare(ex, command, gate_item, 0)
+	if gate_err != .None {
+		return false, gate_err
+	}
+	up_apply, up_found, up_err := lfm3_vk_lora_prepare(ex, command, up_item, 1)
+	if up_err != .None {
+		return false, up_err
+	}
+	if !gate_found && !up_found {
+		return false, .None
+	}
+	b_format := gate_found ? gate_apply.b_format : up_apply.b_format
+	rank := gate_found ? gate_apply.params.rank : up_apply.params.rank
+	if ex.pipes.gate_up_lora[int(b_format)].pipeline == 0 {
+		return false, .None
+	}
+	if gate_found {
+		p := gate_apply.params
+		if p.tokens != 1 || p.rows != u32(layer.ffn_gate.rows) || p.rank != rank ||
+		   gate_apply.b_format != b_format || (p.b_offset & 3) != 0 || (p.b_stride & 3) != 0 {
+			return false, .None
+		}
+	}
+	if up_found {
+		p := up_apply.params
+		if p.tokens != 1 || p.rows != u32(layer.ffn_up.rows) || p.rank != rank ||
+		   up_apply.b_format != b_format || (p.b_offset & 3) != 0 || (p.b_stride & 3) != 0 {
+			return false, .None
+		}
+	}
+	if gate_found && up_found && gate_apply.params.rows != up_apply.params.rows {
+		return false, .None
+	}
+	multi_a := false
+	if gate_found && up_found && gate_apply.a_format == up_apply.a_format &&
+	   ex.pipes.lora_a_multi[int(gate_apply.a_format)].pipeline != 0 {
+		a := gate_apply.params
+		b := up_apply.params
+		a_row_bytes := u64(lfm3_vk_lora_bytes(gate_apply.a_format, int(a.cols)))
+		multi_a = a_row_bytes > 0 && a.tokens == b.tokens && a.cols == b.cols && a.rank == b.rank &&
+			a.src_offset == b.src_offset && a.src_stride == b.src_stride &&
+			a.tmp_stride == b.tmp_stride &&
+			u64(a.a_stride) == a_row_bytes &&
+			u64(b.a_stride) == a_row_bytes &&
+			gate_apply.bindings[2].buffer == up_apply.bindings[2].buffer
+	}
+	if multi_a {
+		a := gate_apply.params
+		b := up_apply.params
+		params := LFM3_Vk_LoRA_Multi_A_Params{
+			tokens     = a.tokens,
+			cols       = a.cols,
+			rank       = a.rank,
+			src_offset = a.src_offset,
+			src_stride = a.src_stride,
+			tmp_stride = a.tmp_stride,
+			count      = 2,
+			a_off0     = a.a_offset,
+			a_off1     = b.a_offset,
+			tmp_off0   = a.tmp_offset,
+			tmp_off1   = b.tmp_offset,
+		}
+		pipeline := &ex.pipes.lora_a_multi[int(gate_apply.a_format)]
+		if push_err := vk.cmd_push_descriptor_ranges(command, pipeline, gate_apply.bindings[:]); push_err != .None {
+			return false, lfm3_vk_lora_vk_error(push_err)
+		}
+		vk.cmd_bind_pipeline(command, pipeline)
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		a_row_bytes := u64(lfm3_vk_lora_bytes(gate_apply.a_format, int(a.cols)))
+		read_bytes := u64(a.tokens) * u64(a.cols) * u64(size_of(f32)) +
+			u64(a.rank) * a_row_bytes +
+			u64(b.tokens) * u64(b.cols) * u64(size_of(f32)) +
+			u64(b.rank) * a_row_bytes
+		vk.cmd_dispatch(command, gate_apply.a_groups, 2, read_bytes = read_bytes)
+	} else {
+		if gate_found {
+			if record_err := lfm3_vk_lora_record_a(ex, command, &gate_apply); record_err != .None {
+				return false, record_err
+			}
+		}
+		if up_found {
+			if record_err := lfm3_vk_lora_record_a(ex, command, &up_apply); record_err != .None {
+				return false, record_err
+			}
+		}
+	}
+	tmp_buffers := [1]^vk.Buffer{&ex.lora.tmp}
+	vk.cmd_barrier_compute_buffers(command, tmp_buffers[:])
+	params := LFM3_Vk_Gate_Up_LoRA_Params{
+		n                  = u32(layer.ffn_gate.rows),
+		k                  = u32(layer.ffn_gate.cols),
+		output_offset      = 0,
+		lanes_per_row_log2 = u32(lfm3_vk_gemv_lanes_log2(layer.ffn_gate.cols)),
+		gate_active        = gate_found ? 1 : 0,
+		up_active          = up_found ? 1 : 0,
+		gate_b_offset      = gate_apply.params.b_offset,
+		up_b_offset        = up_apply.params.b_offset,
+		b_stride           = gate_found ? gate_apply.params.b_stride : up_apply.params.b_stride,
+		rank               = rank,
+		gate_tmp_offset    = gate_apply.params.tmp_offset,
+		up_tmp_offset      = up_apply.params.tmp_offset,
+		gate_scale         = gate_apply.params.scale,
+		up_scale           = up_apply.params.scale,
+		use_b_delta        = 1,
+	}
+	if dispatch_err := lfm3_vk_dispatch_gate_up_lora(ex, command, layer, params, b_format); dispatch_err != .None {
+		return false, dispatch_err
+	}
+	return true, .None
+}
+
+@(private)
+lfm3_vk_dispatch_gate_up_lora_fallback :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer: ^LFM3_Vk_Layer,
+	layer_index: int,
+	gate_lora, up_lora: bool,
+) -> LFM3_Vk_Error {
+	b_format := vk.LoRA_Delta_Format.F16
+	name_buf: [64]u8
+	if pair, found := ex.lora.pairs[lfm3_vk_lora_name(name_buf[:], layer_index, "ffn_gate.weight")]; found {
+		b_format = pair.b_format
+	} else if up_pair, up_found := ex.lora.pairs[lfm3_vk_lora_name(name_buf[:], layer_index, "ffn_up.weight")]; up_found {
+		b_format = up_pair.b_format
+	}
+	params := LFM3_Vk_Gate_Up_LoRA_Params{
+		n                  = u32(layer.ffn_gate.rows),
+		k                  = u32(layer.ffn_gate.cols),
+		output_offset      = 0,
+		lanes_per_row_log2 = u32(lfm3_vk_gemv_lanes_log2(layer.ffn_gate.cols)),
+		gate_delta_offset  = u32(ex.acts.gate.offset),
+		up_delta_offset    = u32(ex.acts.up.offset),
+		gate_active        = gate_lora ? 1 : 0,
+		up_active          = up_lora ? 1 : 0,
+		use_b_delta        = 0,
+	}
+	return lfm3_vk_dispatch_gate_up_lora(ex, command, layer, params, b_format)
+}
+
+@(private)
+lfm3_vk_apply_lora_buffers :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	name: string,
+	src_buf: ^vk.Buffer,
+	src_offset_bytes: u64,
+	src_stride: int,
+	dst_buf: ^vk.Buffer,
+	dst_offset_bytes: u64,
+	dst_stride: int,
+	tokens: int,
+) -> LFM3_Vk_Error {
+	items := [1]LFM3_Vk_LoRA_Item{
+		{
+			name        = name,
+			src_buf     = src_buf,
+			src_offset  = src_offset_bytes,
+			src_stride  = src_stride,
+			dst_buf     = dst_buf,
+			dst_offset  = dst_offset_bytes,
+			dst_stride  = dst_stride,
+			tokens      = tokens,
+		},
+	}
+	return lfm3_vk_apply_lora_batch(ex, command, items[:])
+}
+
+@(private)
+lfm3_vk_lora_item :: proc(
+	ex: ^LFM3_Vk_Executor,
+	name: string,
+	src, dst: Gpu_Tensor,
+	tokens: int,
+) -> LFM3_Vk_LoRA_Item {
+	return {
+		name       = name,
+		src_buf    = &ex.act_buffer,
+		src_offset = src.offset,
+		src_stride = src.cols,
+		dst_buf    = &ex.act_buffer,
+		dst_offset = dst.offset,
+		dst_stride = dst.cols,
+		tokens     = tokens,
+	}
+}
+
+@(private)
+lfm3_vk_apply_lora :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	name: string,
+	src, dst, weight: Gpu_Tensor,
+	tokens: int,
+) -> LFM3_Vk_Error {
+	_ = weight
+	return lfm3_vk_apply_lora_buffers(
+		ex, command, name,
+		&ex.act_buffer, src.offset, src.cols,
+		&ex.act_buffer, dst.offset, dst.cols,
+		tokens,
+	)
+}
+
+@(private)
+lfm3_vk_apply_lora_item :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	item: LFM3_Vk_LoRA_Item,
+	applied: ^bool = nil,
+) -> LFM3_Vk_Error {
+	items := [1]LFM3_Vk_LoRA_Item{item}
+	return lfm3_vk_apply_lora_batch(ex, command, items[:], applied)
+}
+
 // lfm3_vk_record_trunk records every layer of one batch, from the first
 // layer's attention norm to the last layer's fused residual tail, with the
 // barrier that publishes the tail's writes. The embedding output must already
@@ -3509,7 +5070,7 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 // path) already share a single barrier. `lfm3_vk_record` and the greedy chain
 // both record through here, so their dispatch streams cannot drift apart.
 @(private)
-lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, pos: int, first_layer := 0, end_layer := -1) {
+lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, pos: int, first_layer := 0, end_layer := -1) -> LFM3_Vk_Error {
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
 
@@ -3518,6 +5079,10 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 	for layer_index in first_layer ..< last_layer {
 		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3")
 		layer := &ex.layers[layer_index]
+		in_proj_lora := lfm3_vk_lora_targets(ex, layer_index, "shortconv.in_proj.weight")
+		gate_lora := lfm3_vk_lora_targets(ex, layer_index, "ffn_gate.weight")
+		up_lora := lfm3_vk_lora_targets(ex, layer_index, "ffn_up.weight")
+		name_buf: [64]u8
 
 		// h = rms_norm(x, attn_norm) of the first layer; the fused tail of every
 		// layer already produced the following layer's `h`.
@@ -3530,17 +5095,55 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 
 		switch layer.kind {
 		case .ShortConv:
-			if tokens == 1 && layer.has_fused_in_proj_conv {
+			in_proj_handled := false
+			if tokens == 1 && layer.has_fused_in_proj_conv && in_proj_lora {
+				in_item := lfm3_vk_lora_item(
+					ex,
+					lfm3_vk_lora_name(name_buf[:], layer_index, "shortconv.in_proj.weight"),
+					ex.acts.h, ex.acts.bcx, tokens,
+				)
+				apply, fused, err := lfm3_vk_lora_prepare_fused_b(
+					ex, command, in_item, &ex.pipes.in_proj_conv_lora, int(max(u32)),
+				)
+				err or_return
+				if fused &&
+				   int(apply.params.rows) == layer.shortconv_in_proj.rows &&
+				   int(apply.params.cols) == layer.shortconv_in_proj.cols {
+					lfm3_vk_profile_begin(ex, command, .Qkv)
+					lfm3_vk_lora_record_a(ex, command, &apply) or_return
+					lfm3_vk_profile_end(ex, command)
+					tmp_buffers := [1]^vk.Buffer{&ex.lora.tmp}
+					vk.cmd_barrier_compute_buffers(command, tmp_buffers[:])
+					lfm3_vk_profile_begin(ex, command, .Shortconv)
+					lfm3_vk_dispatch_in_proj_conv_lora(ex, command, layer, &apply) or_return
+					lfm3_vk_profile_end(ex, command)
+					vk.cmd_barrier_compute(command)
+					in_proj_handled = true
+				}
+			}
+			if !in_proj_handled && tokens == 1 && layer.has_fused_in_proj_conv && !in_proj_lora {
 				// in_proj and the per-channel conv in one dispatch.
 				lfm3_vk_profile_begin(ex, command, .Qkv)
 				lfm3_vk_dispatch_in_proj_conv(ex, command, layer)
 				lfm3_vk_profile_end(ex, command)
 				vk.cmd_barrier_compute(command)
-			} else {
+			} else if !in_proj_handled {
 				lfm3_vk_profile_begin(ex, command, .Qkv)
 				lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, tokens)
+				in_proj_lora_applied: bool
+				lfm3_vk_apply_lora_item(
+					ex, command,
+					lfm3_vk_lora_item(
+						ex,
+						lfm3_vk_lora_name(name_buf[:], layer_index, "shortconv.in_proj.weight"),
+						ex.acts.h, ex.acts.bcx, tokens,
+					),
+					&in_proj_lora_applied,
+				) or_return
 				lfm3_vk_profile_end(ex, command)
-				vk.cmd_barrier_compute(command)
+				if !in_proj_lora_applied {
+					vk.cmd_barrier_compute(command)
+				}
 
 				lfm3_vk_profile_begin(ex, command, .Shortconv)
 				lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, tokens)
@@ -3550,8 +5153,21 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 
 			lfm3_vk_profile_begin(ex, command, .Qkv)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, tokens)
+			out_proj_lora_applied: bool
+			lfm3_vk_apply_lora_item(
+				ex,
+				command,
+				lfm3_vk_lora_item(
+					ex,
+					lfm3_vk_lora_name(name_buf[:], layer_index, "shortconv.out_proj.weight"),
+					ex.acts.q, ex.acts.m, tokens,
+				),
+				&out_proj_lora_applied,
+			) or_return
 			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
+			if !out_proj_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 		case .Full_Attn, .SWA_Attn:
 			// q, k, v and the gate are independent: one barrier covers all four.
 			lfm3_vk_profile_begin(ex, command, .Qkv)
@@ -3559,8 +5175,31 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, tokens)
+			attn_names: [4][64]u8
+			attn_lora := [4]LFM3_Vk_LoRA_Item{
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[0][:], layer_index, "attn_q.weight"),
+					ex.acts.h, ex.acts.q, tokens,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[1][:], layer_index, "attn_k.weight"),
+					ex.acts.h, ex.acts.k, tokens,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[2][:], layer_index, "attn_v.weight"),
+					ex.acts.h, ex.acts.v, tokens,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[3][:], layer_index, "attn_gate.weight"),
+					ex.acts.h, ex.acts.attn_gate, tokens,
+				),
+			}
+			attn_lora_applied: bool
+			lfm3_vk_apply_lora_batch(ex, command, attn_lora[:], &attn_lora_applied) or_return
 			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
+			if !attn_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 
 			// Single-token decode folds QK norm, RoPE and the KV store into the
 			// attention dispatch, split or not and in every KV cache format: one
@@ -3590,8 +5229,21 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 
 			lfm3_vk_profile_begin(ex, command, .Qkv)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, tokens)
+			attn_out_lora_applied: bool
+			lfm3_vk_apply_lora_item(
+				ex,
+				command,
+				lfm3_vk_lora_item(
+					ex,
+					lfm3_vk_lora_name(name_buf[:], layer_index, "attn_output.weight"),
+					ex.acts.attn_out, ex.acts.m, tokens,
+				),
+				&attn_out_lora_applied,
+			) or_return
 			lfm3_vk_profile_end(ex, command)
-			vk.cmd_barrier_compute(command)
+			if !attn_out_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 		}
 
 		// Post attention norm, attention residual and FFN norm in one dispatch.
@@ -3610,12 +5262,59 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 		// One dispatch for gate, up and SwiGLU on the single-token path; the
 		// tiled GEMMs and the separate SwiGLU kernel otherwise.
 		lfm3_vk_profile_begin(ex, command, .Ffn_Gate_Up)
-		if tokens == 1 && layer.has_fused_gate_up {
+		if tokens == 1 && layer.has_fused_gate_up && !gate_lora && !up_lora {
 			lfm3_vk_dispatch_gate_up(ex, command, layer)
+		} else if tokens == 1 && layer.has_fused_gate_up && (gate_lora || up_lora) {
+			fused, fused_err := lfm3_vk_lora_gate_up_fused(
+				ex, command, layer, layer_index, gate_lora, up_lora,
+			)
+			fused_err or_return
+			if !fused {
+				ffn_names: [2][64]u8
+				ffn_lora := [2]LFM3_Vk_LoRA_Item{
+					lfm3_vk_lora_item(
+						ex, lfm3_vk_lora_name(ffn_names[0][:], layer_index, "ffn_gate.weight"),
+						ex.acts.h2, ex.acts.gate, tokens,
+					),
+					lfm3_vk_lora_item(
+						ex, lfm3_vk_lora_name(ffn_names[1][:], layer_index, "ffn_up.weight"),
+						ex.acts.h2, ex.acts.up, tokens,
+					),
+				}
+				ffn_lora[0].overwrite = true
+				ffn_lora[1].overwrite = true
+				ffn_lora_applied: bool
+				lfm3_vk_apply_lora_batch(ex, command, ffn_lora[:], &ffn_lora_applied) or_return
+				if ffn_lora_applied {
+					lfm3_vk_dispatch_gate_up_lora_fallback(
+						ex, command, layer, layer_index, gate_lora, up_lora,
+					) or_return
+				} else {
+					lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
+					lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
+					vk.cmd_barrier_compute(command)
+					lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, tokens * ff)
+				}
+			}
 		} else {
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
-			vk.cmd_barrier_compute(command)
+			ffn_names: [2][64]u8
+			ffn_lora := [2]LFM3_Vk_LoRA_Item{
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(ffn_names[0][:], layer_index, "ffn_gate.weight"),
+					ex.acts.h2, ex.acts.gate, tokens,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(ffn_names[1][:], layer_index, "ffn_up.weight"),
+					ex.acts.h2, ex.acts.up, tokens,
+				),
+			}
+			ffn_lora_applied: bool
+			lfm3_vk_apply_lora_batch(ex, command, ffn_lora[:], &ffn_lora_applied) or_return
+			if !ffn_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, tokens * ff)
 		}
 		lfm3_vk_profile_end(ex, command)
@@ -3631,8 +5330,21 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			tokens,
 			layer.ds_ffn_down_s,
 		)
+		ffn_down_lora_applied: bool
+		lfm3_vk_apply_lora_item(
+			ex,
+			command,
+			lfm3_vk_lora_item(
+				ex,
+				lfm3_vk_lora_name(name_buf[:], layer_index, "ffn_down.weight"),
+				ex.acts.buf, ex.acts.m2, tokens,
+			),
+			&ffn_down_lora_applied,
+		) or_return
 		lfm3_vk_profile_end(ex, command)
-		vk.cmd_barrier_compute(command)
+		if !ffn_down_lora_applied {
+			vk.cmd_barrier_compute(command)
+		}
 
 		// Post FFN norm, FFN residual and the next layer's attention norm.
 		lfm3_vk_profile_begin(ex, command, .Norm)
@@ -3647,13 +5359,13 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 	}
-
+	return .None
 }
 
 // lfm3_vk_record_head records the final RMSNorm of the bound hidden row and
 // the LM head into the device logits.
 @(private)
-lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3_Vk_Error {
 	lfm3_vk_profile_begin(ex, command, .Norm)
 	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
 	lfm3_vk_profile_end(ex, command)
@@ -3668,14 +5380,21 @@ lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	lfm3_vk_bind_set(command, ex.ds_lm_head)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	lfm3_vk_dispatch_gemv(ex, command, groups, ex.output.bytes)
+	lfm3_vk_apply_lora_buffers(
+		ex, command, "output.weight",
+		&ex.act_buffer, ex.acts.lm_in.offset, ex.cfg.embedding_length,
+		&ex.logits_buffer, 0, ex.cfg.vocab_size,
+		1,
+	) or_return
 	lfm3_vk_profile_end(ex, command)
+	return .None
 }
 
 // lfm3_vk_record_score norms `rows` hidden rows through `norm_set` into the
 // scorer's rows, projects them through the LM head and copies the logits to the
 // host-visible staging buffer.
 @(private)
-lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_set: vulkan.DescriptorSet, rows: int) {
+lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_set: vulkan.DescriptorSet, rows: int) -> LFM3_Vk_Error {
 	lfm3_vk_profile_begin(ex, command, .Norm)
 	lfm3_vk_dispatch_norm(ex, command, norm_set, rows)
 	lfm3_vk_profile_end(ex, command)
@@ -3683,6 +5402,12 @@ lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_s
 
 	lfm3_vk_profile_begin(ex, command, .Lm_Head)
 	lfm3_vk_dispatch_matmul(ex, command, ex.ds_score_head, ex.ds_score_head, ex.output, rows)
+	lfm3_vk_apply_lora_buffers(
+		ex, command, "output.weight",
+		&ex.act_buffer, ex.score_rows.offset, ex.cfg.embedding_length,
+		&ex.score_logits, 0, ex.cfg.vocab_size,
+		rows,
+	) or_return
 	lfm3_vk_profile_end(ex, command)
 
 	barrier := vulkan.MemoryBarrier {
@@ -3696,6 +5421,7 @@ lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_s
 	}
 	vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
 	vk.cmd_barrier_host_read(command)
+	return .None
 }
 
 // lfm3_vk_record records the whole forward pass of one batch into `command`.
@@ -3715,7 +5441,7 @@ lfm3_vk_record :: proc(
 	first_layer: int = 0,
 	end_layer: int = -1,
 	compute_last_hidden: bool = false,
-) {
+) -> LFM3_Vk_Error {
 	cfg := &ex.cfg
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
 
@@ -3739,15 +5465,14 @@ lfm3_vk_record :: proc(
 		vk.cmd_barrier_compute(command)
 	}
 
-	lfm3_vk_record_trunk(ex, command, tokens, pos, first_layer, last_layer)
+	lfm3_vk_record_trunk(ex, command, tokens, pos, first_layer, last_layer) or_return
 	if last_layer < cfg.block_count {
-		return
+		return .None
 	}
 
 	if score_rows > 0 {
 		// All-rows scoring: norm the whole batch, then project every row.
-		lfm3_vk_record_score(ex, command, ex.ds_score_norm, score_rows)
-		return
+		return lfm3_vk_record_score(ex, command, ex.ds_score_norm, score_rows)
 	}
 
 	if !compute_last_logits {
@@ -3771,10 +5496,10 @@ lfm3_vk_record :: proc(
 			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
 			vk.cmd_barrier_host_read(command)
 		}
-		return
+		return .None
 	}
 
-	lfm3_vk_record_head(ex, command)
+	lfm3_vk_record_head(ex, command) or_return
 
 	if run_argmax {
 		vk.cmd_barrier_compute(command)
@@ -3782,7 +5507,7 @@ lfm3_vk_record :: proc(
 		lfm3_vk_dispatch_argmax(ex, command)
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_host_read(command)
-		return
+		return .None
 	}
 
 	// Publish the logits for the host: one transfer inside the same submission,
@@ -3818,6 +5543,7 @@ lfm3_vk_record :: proc(
 		vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
 	}
 	vk.cmd_barrier_host_read(command)
+	return .None
 }
 
 // ---------------------------------------------------------------------------
@@ -4008,7 +5734,16 @@ lfm3_vk_run_step :: proc(
 				return command_err
 			}
 			vk.cmd_begin_submission_sample(&command, cur_sample)
-			lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, first_layer, end_layer, compute_last_hidden)
+			if record_err := lfm3_vk_record(
+				ex, &command, tokens, pos, compute_last_logits, run_argmax,
+				score_rows, first_layer, end_layer, compute_last_hidden,
+			); record_err != .None {
+				_ = lfm3_vk_discard_recording(ex)
+				if prev_slot >= 0 {
+					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer)
+				}
+				return record_err
+			}
 			vk.cmd_end_submission_sample(&command, cur_sample)
 			if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 				if prev_slot >= 0 {
@@ -4053,7 +5788,13 @@ lfm3_vk_run_step :: proc(
 		if sample != nil {
 			vk.cmd_begin_submission_sample(&command, sample)
 		}
-		lfm3_vk_record(ex, &command, tokens, pos, compute_last_logits, run_argmax, score_rows, 0, -1, compute_last_hidden)
+		if record_err := lfm3_vk_record(
+			ex, &command, tokens, pos, compute_last_logits, run_argmax,
+			score_rows, 0, -1, compute_last_hidden,
+		); record_err != .None {
+			_ = lfm3_vk_discard_recording(ex)
+			return record_err
+		}
 		if sample != nil {
 			vk.cmd_end_submission_sample(&command, sample)
 		}
@@ -4070,14 +5811,20 @@ lfm3_vk_run_step :: proc(
 	if prerecord && !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
-			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax, 0, 0, -1, compute_last_hidden)
-			ex.recorded_slot = next_slot
-			ex.recorded_pos = pos + 1
-			ex.recorded_verify_width = 0
-			ex.recorded_spec_owner = nil
-			ex.recorded_logits = compute_last_logits
-			ex.recorded_argmax = run_argmax
-			ex.recorded_hidden = compute_last_hidden
+			if record_err := lfm3_vk_record(
+				ex, &command, 1, pos + 1, compute_last_logits, run_argmax,
+				0, 0, -1, compute_last_hidden,
+			); record_err == .None {
+				ex.recorded_slot = next_slot
+				ex.recorded_pos = pos + 1
+				ex.recorded_verify_width = 0
+				ex.recorded_spec_owner = nil
+				ex.recorded_logits = compute_last_logits
+				ex.recorded_argmax = run_argmax
+				ex.recorded_hidden = compute_last_hidden
+			} else {
+				_ = lfm3_vk_discard_recording(ex)
+			}
 		}
 	}
 	if wait_err := lfm3_vk_wait(ex, slot, sample = sample); wait_err != .None {

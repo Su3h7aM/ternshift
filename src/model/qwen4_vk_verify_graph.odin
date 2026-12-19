@@ -53,6 +53,9 @@ Qwen4_Vk_Verify_Graph :: struct {
 
 @(private)
 qwen4_vk_verify_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) -> bool {
+	if qwen4_vk_lora_trunk_active(&executor.lora) {
+		return false
+	}
 	batch := executor.batch
 	entries := tokens*executor.weights.cfg.expert_used_count
 	if !executor.ctx.caps.timeline_semaphore || !executor.batched_experts || len(batch.batched_sets) == 0 ||

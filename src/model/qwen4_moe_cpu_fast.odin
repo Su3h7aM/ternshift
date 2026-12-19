@@ -467,6 +467,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 	route_partials: []f32 = nil,
 	all_routes_on_cpu := false,
 	sparse_routes := false,
+	lora: ^LoRA_Adapter = nil,
 ) -> bool {
 	if ws == nil || block == nil || routes == nil || layer < 0 {
 		return false
@@ -482,6 +483,9 @@ qwen4_moe_cpu_run_buckets :: proc(
 		return false
 	}
 	if !qwen4_moe_cpu_block_fits(ws, block) {
+		return false
+	}
+	if !qwen4_moe_cpu_lora_fits(block, lora) {
 		return false
 	}
 
@@ -510,7 +514,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 	job := Qwen4_Moe_Cpu_Buckets_Job {
 		ws = ws, block = block, routes = routes, x = x,
 		token_count = token_count, units = min(len(routes.cpu_buckets), workers),
-		route_partials = partials, prepared = prepared,
+		route_partials = partials, prepared = prepared, lora = lora,
 	}
 	pool_threads := pool.num_threads if job.units > 0 && pool != nil else 0
 	if len(routes.cpu_buckets) < pool_threads {
@@ -629,6 +633,7 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 	pool:           ^tensor.Thread_Pool,
 	next_bucket:    int,
 	prepared:       bool,
+	lora:           ^LoRA_Adapter,
 }
 
 @(private)
@@ -701,8 +706,15 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 					} else {
 						cpu.mat_vec_pair(worker.gate, worker.up, gate, up, row, &worker.scratch, job.pool)
 					}
+					if job.lora != nil {
+						_ = lora_apply_expert_view(job.lora, worker.gate[:ff], row, job.block.ffn_gate_exps, expert, 1)
+						_ = lora_apply_expert_view(job.lora, worker.up[:ff], row, job.block.ffn_up_exps, expert, 1)
+					}
 					cpu.swiglu(worker.swiglu, worker.gate, worker.up)
 					cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch, job.pool)
+					if job.lora != nil {
+						_ = lora_apply_expert_view(job.lora, worker.down[:dim], worker.swiglu[:ff], job.block.ffn_down_exps, expert, 1)
+					}
 					qwen4_moe_cpu_bucket_scatter(job, worker.down, entry)
 				}
 				continue
@@ -738,6 +750,16 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 					cpu.mat_mul_prepare_rows(worker.tile_x[:valid*dim], valid, dim, gate.dtype, up.dtype, &worker.scratch)
 					cpu.mat_mul_pair_prepared(worker.tile_gate[:valid*ff], worker.tile_up[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
 				}
+				if job.lora != nil {
+					_ = lora_apply_expert_view(
+						job.lora, worker.tile_gate[:valid*ff], worker.tile_x[:valid*dim],
+						job.block.ffn_gate_exps, expert, valid,
+					)
+					_ = lora_apply_expert_view(
+						job.lora, worker.tile_up[:valid*ff], worker.tile_x[:valid*dim],
+						job.block.ffn_up_exps, expert, valid,
+					)
+				}
 				for k in 0 ..< valid {
 					cpu.swiglu(
 						worker.tile_swiglu[k*ff:][:ff],
@@ -746,6 +768,12 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 					)
 				}
 				cpu.mat_mul(worker.tile_down[:valid*dim], down, worker.tile_swiglu[:valid*ff], valid, &worker.scratch, job.pool)
+				if job.lora != nil {
+					_ = lora_apply_expert_view(
+						job.lora, worker.tile_down[:valid*dim], worker.tile_swiglu[:valid*ff],
+						job.block.ffn_down_exps, expert, valid,
+					)
+				}
 				for k in 0 ..< valid {
 					src := worker.tile_down[k*dim:][:dim]
 					qwen4_moe_cpu_bucket_scatter(job, src, valid_entries[k])
@@ -1066,6 +1094,29 @@ qwen4_moe_cpu_block_fits :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, block: ^Qwen4_Block
 		return false
 	}
 	return expert_slice_count(gate) > 0 && expert_slice_count(up) > 0 && expert_slice_count(down) > 0
+}
+
+// qwen4_moe_cpu_lora_fits rejects any routed-expert adapter pair whose loaded
+// geometry disagrees with the block's rank-3 tensors before a worker reads it.
+@(private)
+qwen4_moe_cpu_lora_fits :: proc(block: ^Qwen4_Block_Weights, lora: ^LoRA_Adapter) -> bool {
+	if lora == nil {
+		return true
+	}
+	views := [3]Tensor_View{block.ffn_gate_exps, block.ffn_up_exps, block.ffn_down_exps}
+	for view in views {
+		if view.info == nil {
+			continue
+		}
+		pair, found := lora.expert_pairs[view.info.name]
+		if !found {
+			continue
+		}
+		if !lora_expert_pair_matches_view(&pair, view) {
+			return false
+		}
+	}
+	return true
 }
 
 // qwen4_moe_cpu_expert_count is the routed expert count all three expert

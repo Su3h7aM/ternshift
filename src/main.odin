@@ -99,6 +99,7 @@ usage:
       writes 24 kHz mono PCM16 WAV to --out. Needs --mmproj; the backbone runs
       on Vulkan when available (--device auto) or the CPU.
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
+      [--lora <adapter.gguf>]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
       Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.
       [--audio <file.wav>]...  LFM3-Audio clips (needs --mmproj; Vulkan or CPU);
@@ -110,7 +111,8 @@ usage:
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 8192]
-      [--alias <name>] [--api-key <key>] [--ngram <file.gguf>] [--mmproj <path>]
+      [--alias <name>] [--api-key <key>] [--lora <adapter.gguf>]
+      [--ngram <file.gguf>] [--mmproj <path>]
       --mmproj enables Qwen4 or Inkling-2 chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
@@ -165,6 +167,32 @@ models:
       fewer unique MoE experts per layer.
 
 options:
+  --lora <adapter.gguf> applies one GGUF LoRA adapter (general.type=adapter,
+      adapter.type=lora) to an LFM3 or Qwen4 model on the selected CPU or
+      Vulkan backend. CPU adapters accept F32, F16, BF16 and Q8_0 operands.
+      Vulkan adapters accept F32, F16 or BF16 and need VK_KHR_push_descriptor.
+      LFM3 supports output.weight and its attention, dense FFN and ShortConv
+      projection mappings. Vulkan Qwen4 supports 23 dense per-block targets
+      (attn_qkv_gate/ssm_beta_alpha/ssm_out on recurrent blocks; attn_q/k/v/
+      attn_output/indexer.q_proj/indexer.k_proj on attention blocks; ple_key/
+      ple_value; ffn_gate/up/down_shexp; router ffn_gate_inp; and HC
+      hc_attn/ffn_down, _inject, _down_inject and _up), canonical rank-3 routed
+      experts (ffn_gate/up/down_exps on trunk blocks), output.weight,
+      output_hc_down/up, and the three MTP head projections (nextn.eh_proj,
+      nextn.hc_head_down/up) when the base declares an MTP draft block. It
+      needs the GPU dense trunk (and the GPU shared expert on blocks with
+      shared-expert targets), and rejects the shared-expert gate, packed or
+      non-canonical routed-expert layouts, norms, convolutions, state
+      parameters, embeddings, conflicting split/fused HC targets and other
+      MTP-block targets. Invalid targets, executor modes or GPU operands fail
+      without falling back from Vulkan to the CPU. run keeps it for the
+      process lifetime. serve also exposes GET, POST and DELETE
+      /lora-adapters to list, load/replace ({{"path":"...","scale":1.0}}) or
+      unload the adapter on the current backend between prompts; scale must be
+      finite and positive, a failed load/replacement/unload keeps the old
+      adapter, backend and cached state, and a successful swap quiesces Vulkan,
+      drops pre-recorded decode/verify slots and invalidates KV/prefix/
+      checkpoint state.
   --ngram <file.gguf> supplies the second shard of a two-shard Qwen4 model
       explicitly. Pass the trunk as the model path. The two paths can have
       independent names and live in different directories.
@@ -239,7 +267,7 @@ options:
       "Authorization: Bearer <key>". --alias names the model in responses.
   serve without a model file is llama.cpp's router mode. GET /models lists
       the models and their status (unloaded, loading, loaded); POST
-      /models/load and /models/unload (?wait=1) take {"model": "<id>"}; GET
+      /models/load and /models/unload (?wait=1) take {{"model": "<id>"}}; GET
       /models/sse streams status changes. A chat or completion request names
       its model in "model" and loads it when needed (?autoload=false refuses
       instead); GET /props?model=<id> reaches an instance. --models-max
@@ -354,7 +382,7 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 				value = option_bool_value(name, value)
 			}
 		} else if !has_value {
-			path_option := name == NGRAM_OPTION || name == "mmproj" || name == "image" || name == "audio"
+			path_option := name == NGRAM_OPTION || name == "lora" || name == "mmproj" || name == "image" || name == "audio"
 			if index >= len(args) || (path_option && strings.has_prefix(args[index], "--")) {
 				fail(fmt.tprintf("option --%s needs a value", name))
 			}
@@ -375,7 +403,7 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 			append(&options.audios, value)
 			continue
 		}
-		if name == NGRAM_OPTION || name == "mmproj" {
+		if name == NGRAM_OPTION || name == "lora" || name == "mmproj" {
 			if value == "" {
 				fail(fmt.tprintf("option --%s needs a GGUF path", name))
 			}

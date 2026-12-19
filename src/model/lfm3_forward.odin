@@ -301,6 +301,7 @@ Kernels :: struct {
 	scratch: ^cpu.Scratch,
 	pool:    ^tensor.Thread_Pool,
 	count:   int,
+	lora:    ^LoRA_Adapter,
 }
 
 // forward_pass is the whole LFM3 graph for `len(tokens)` tokens: embedding,
@@ -341,7 +342,7 @@ forward_pass :: proc(
 		ensure(len(state.kv) == cfg.block_count, "the state does not match the model")
 	}
 
-	kernels := Kernels{scratch = scratch, pool = pool, count = count}
+	kernels := Kernels{scratch = scratch, pool = pool, count = count, lora = w.lora}
 	if count > 1 {
 		kernels.scratch = batch_scratch
 	}
@@ -421,6 +422,10 @@ forward_pass :: proc(
 					mat_weight(layer.attn_v), mat_weight(layer.attn_gate),
 					rows.h, kernels.scratch, kernels.pool,
 				) or_return
+				lora_apply_view(kernels.lora, rows.q, rows.h, layer.attn_q, 1)
+				lora_apply_view(kernels.lora, rows.k[:kv_dim], rows.h, layer.attn_k, 1)
+				lora_apply_view(kernels.lora, rows.v[:kv_dim], rows.h, layer.attn_v, 1)
+				lora_apply_view(kernels.lora, rows.attn_gate, rows.h, layer.attn_gate, 1)
 			} else {
 				project(&kernels, rows.q, rows.h, layer.attn_q) or_return
 				project(&kernels, rows.k[:count*kv_dim], rows.h, layer.attn_k) or_return
@@ -808,13 +813,21 @@ project :: proc(k: ^Kernels, dst, src: []f32, view: Tensor_View) -> cpu.Matmul_E
 	ensure(len(src) >= k.count*view.cols, "the projection source is too short")
 	weight := mat_weight(view)
 	if k.count == 1 {
-		return cpu.mat_vec(dst, weight, src, k.scratch, k.pool)
+		mat_err := cpu.mat_vec(dst, weight, src, k.scratch, k.pool)
+		if mat_err != .None {
+			return mat_err
+		}
+		lora_apply_view(k.lora, dst, src, view, 1)
+		return .None
 	}
 	block := k.scratch.max_rows
 	ensure(block > 0, "the prefill projection needs matmul scratch")
 	for first := 0; first < k.count; first += block {
 		count := min(block, k.count - first)
 		cpu.mat_mul(dst[first*view.rows:], weight, src[first*view.cols:], count, k.scratch, k.pool) or_return
+	}
+	if k.lora != nil {
+		lora_apply_view(k.lora, dst, src, view, k.count)
 	}
 	return .None
 }
@@ -829,6 +842,8 @@ project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) -> 
 		gate_out := rows.ffn_gate[:gate.rows]
 		up_out := rows.ffn_up[:up.rows]
 		cpu.mat_vec_pair(gate_out, up_out, gate_weight, up_weight, rows.x, k.scratch, k.pool) or_return
+		lora_apply_view(k.lora, gate_out, rows.x, gate, 1)
+		lora_apply_view(k.lora, up_out, rows.x, up, 1)
 		cpu.swiglu_simd(gate_out, gate_out, up_out)
 		return .None
 	}
@@ -841,6 +856,10 @@ project_pair_swiglu :: proc(k: ^Kernels, rows: ^Rows, gate, up: Tensor_View) -> 
 		up_out := rows.ffn_up[:count*up.rows]
 		cpu.mat_mul(gate_out, gate_weight, src, count, k.scratch, k.pool) or_return
 		cpu.mat_mul(up_out, up_weight, src, count, k.scratch, k.pool) or_return
+		if k.lora != nil {
+			lora_apply_view(k.lora, gate_out, src, gate, count)
+			lora_apply_view(k.lora, up_out, src, up, count)
+		}
 		cpu.swiglu_simd(gate_out, gate_out, up_out)
 	}
 	return .None

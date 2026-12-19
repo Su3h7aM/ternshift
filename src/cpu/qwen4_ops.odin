@@ -11,6 +11,15 @@ QWEN4_QSA_TOP_K :: 2048
 QWEN4_QSA_POOL_TOP_K :: 512
 QWEN4_MOE_RENORM_FLOOR :: 6.103515625e-5
 
+Qwen4_HC_Delta_Stage :: enum u8 {
+	Down,
+	Inject,
+	Down_Inject,
+	Up,
+}
+
+Qwen4_HC_Delta_Proc :: #type proc(ctx: rawptr, stage: Qwen4_HC_Delta_Stage, dst, src: []f32)
+
 Qwen4_HC_Weights :: struct {
 	norm:        []f32,
 	down_inject: Mat_Weight,
@@ -21,6 +30,8 @@ Qwen4_HC_Weights :: struct {
 	streams:     int,
 	low_rank:    int,
 	eps:         f32,
+	delta:       Qwen4_HC_Delta_Proc,
+	delta_ctx:   rawptr,
 }
 
 Qwen4_HC_Scratch :: struct {
@@ -72,6 +83,9 @@ qwen4_hc_mix :: proc(
 		assert(rows == low_rank || rows == low_rank+streams, "merged HC projection must have low_rank or low_rank+streams rows")
 		assert(weights.down_inject.cols == flat_width, "merged HC projection input width mismatch")
 		mat_vec(work.projection[:rows], weights.down_inject, work.normed[:flat_width], mat_scratch, pool)
+		if weights.delta != nil {
+			weights.delta(weights.delta_ctx, .Down_Inject, work.projection[:rows], work.normed[:flat_width])
+		}
 		for i in 0..<rows {
 			work.projection[i] /= f32(streams)
 		}
@@ -87,6 +101,9 @@ qwen4_hc_mix :: proc(
 	} else {
 		assert(weights.down.rows == low_rank && weights.down.cols == flat_width, "HC down projection shape mismatch")
 		mat_vec(work.projection[:low_rank], weights.down, work.normed[:flat_width], mat_scratch, pool)
+		if weights.delta != nil {
+			weights.delta(weights.delta_ctx, .Down, work.projection[:low_rank], work.normed[:flat_width])
+		}
 		for i in 0..<low_rank {
 			work.projection[i] /= f32(streams)
 			work.projection[i] = silu(work.projection[i])
@@ -95,6 +112,9 @@ qwen4_hc_mix :: proc(
 			assert(len(inject_logits) >= streams, "HC inject projection requires injection outputs")
 			assert(weights.inject.rows == streams && weights.inject.cols == flat_width, "HC inject projection shape mismatch")
 			mat_vec(inject_logits[:streams], weights.inject, work.normed[:flat_width], mat_scratch, pool)
+			if weights.delta != nil {
+				weights.delta(weights.delta_ctx, .Inject, inject_logits[:streams], work.normed[:flat_width])
+			}
 			for stream in 0..<streams {
 				inject_logits[stream] /= f32(streams)
 			}
@@ -105,6 +125,9 @@ qwen4_hc_mix :: proc(
 
 	assert(weights.up.rows == flat_width && weights.up.cols == low_rank, "HC up projection shape mismatch")
 	mat_vec(work.gate[:flat_width], weights.up, work.projection[:low_rank], mat_scratch, pool)
+	if weights.delta != nil {
+		weights.delta(weights.delta_ctx, .Up, work.gate[:flat_width], work.projection[:low_rank])
+	}
 	for channel in 0..<width {
 		acc := f32(0)
 		for stream in 0..<streams {

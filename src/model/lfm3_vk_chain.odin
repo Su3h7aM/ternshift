@@ -250,7 +250,7 @@ lfm3_vk_chain_record_step :: proc(
 	pos: int,
 	indirect: bool,
 	slot: int,
-) {
+) -> LFM3_Vk_Error {
 	cfg := &ex.cfg
 
 	if indirect {
@@ -272,10 +272,11 @@ lfm3_vk_chain_record_step :: proc(
 	// The layers and the logits head are recorded by the same procedures as
 	// `lfm3_vk_record`, so the two paths issue an
 	// identical dispatch stream.
-	lfm3_vk_record_trunk(ex, command, 1, pos)
-	lfm3_vk_record_head(ex, command)
+	lfm3_vk_record_trunk(ex, command, 1, pos) or_return
+	lfm3_vk_record_head(ex, command) or_return
 	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_argmax(ex, command)
+	return .None
 }
 
 // lfm3_vk_chain_finish_partials reduces the argmax candidates on the host,
@@ -420,7 +421,12 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		chain.timing.duration = {}
 		vk.cmd_begin_submission_sample(&command, &chain.timing)
 		checkpoint_conv := len(stop_tokens) > 0 && chain.conv_checkpoints.handle != 0
-		lfm3_vk_chain_record_step(ex, chain, &command, start_pos + chunk_start, false, 0)
+		if record_err := lfm3_vk_chain_record_step(
+			ex, chain, &command, start_pos + chunk_start, false, 0,
+		); record_err != .None {
+			_ = lfm3_vk_discard_recording(ex)
+			return generated, record_err
+		}
 		for step in 1 ..< chunk {
 			if checkpoint_conv {
 				lfm3_vk_chain_copy_conv(ex, chain, &command, step - 1, false)
@@ -428,7 +434,12 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 			// Publishes the previous step's argmax writes before the next
 			// step's indirect embed reads the candidate buffer.
 			vk.cmd_barrier_compute(&command)
-			lfm3_vk_chain_record_step(ex, chain, &command, start_pos + chunk_start + step, true, step)
+			if record_err := lfm3_vk_chain_record_step(
+				ex, chain, &command, start_pos + chunk_start + step, true, step,
+			); record_err != .None {
+				_ = lfm3_vk_discard_recording(ex)
+				return generated, record_err
+			}
 		}
 		// Make the sink and the final argmax partials visible to the host.
 		vk.cmd_barrier_host_read(&command)

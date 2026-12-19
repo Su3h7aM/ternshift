@@ -147,9 +147,17 @@ lfm3_vk_decision_run :: proc(
 		if slice == 0 {
 			lfm3_vk_record_conv_reset(ex, &command)
 		}
-		lfm3_vk_record(ex, &command, count, 0, false, false, 0, first_layer, end_layer)
+		if record_err := lfm3_vk_record(ex, &command, count, 0, false, false, 0, first_layer, end_layer); record_err != .None {
+			record_failed = record_err
+			break
+		}
 		if end_layer == ex.cfg.block_count {
-			lfm3_vk_record_decision_readout(ex, &command, readout_positions, readouts)
+			if readout_err := lfm3_vk_record_decision_readout(
+				ex, &command, readout_positions, readouts,
+			); readout_err != .None {
+				record_failed = readout_err
+				break
+			}
 		}
 		if end_err := lfm3_vk_pass_cmd_end(ex, &command); end_err != .None {
 			record_failed = end_err
@@ -240,7 +248,7 @@ lfm3_vk_record_decision_readout :: proc(
 	command: ^vk.Command,
 	readout_positions: []i32,
 	readouts: int,
-) {
+) -> LFM3_Vk_Error {
 	row_bytes := u64(ex.cfg.embedding_length) * size_of(f32)
 	regions := make([]vulkan.BufferCopy, readouts, context.temp_allocator)
 	for position, index in readout_positions {
@@ -291,5 +299,5 @@ lfm3_vk_record_decision_readout :: proc(
 		0,
 		nil,
 	)
-	lfm3_vk_record_score(ex, command, ex.ds_decision_norm, readouts)
+	return lfm3_vk_record_score(ex, command, ex.ds_decision_norm, readouts)
 }

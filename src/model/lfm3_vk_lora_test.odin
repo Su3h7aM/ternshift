@@ -1,0 +1,641 @@
+package model
+
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+import gguf "../gguf"
+import quant "../quant"
+import tensor "../tensor"
+
+// Synthetic Vulkan LoRA parity tests. The adapter is built directly instead of
+// from a GGUF fixture so every supported LFM3 projection, operand dtype and
+// batch shape can be exercised against the CPU LoRA path.
+
+@(private)
+LFM3_Vk_LoRA_Test_Names :: struct {
+	infos: [128]gguf.Tensor,
+	bufs:  [128][64]u8,
+	count: int,
+}
+
+@(private)
+lfm3_vk_lora_test_name :: proc(
+	names: ^LFM3_Vk_LoRA_Test_Names,
+	view: ^Tensor_View,
+	layer: int,
+	suffix: string,
+) {
+	index := names.count
+	names.count += 1
+	ensure(index < len(names.infos), "LoRA test name table is full")
+	name := fmt.bprintf(names.bufs[index][:], "%s", suffix) if layer < 0 else
+		fmt.bprintf(names.bufs[index][:], "blk.%d.%s", layer, suffix)
+	names.infos[index].name = name
+	view.info = &names.infos[index]
+}
+
+@(private)
+lfm3_vk_lora_test_bind_names :: proc(names: ^LFM3_Vk_LoRA_Test_Names, m: ^Synthetic_Model) {
+	names^ = {}
+	lfm3_vk_lora_test_name(names, &m.weights.output, -1, "output.weight")
+	for &layer, index in m.weights.layers {
+		lfm3_vk_lora_test_name(names, &layer.ffn_gate, index, "ffn_gate.weight")
+		lfm3_vk_lora_test_name(names, &layer.ffn_up, index, "ffn_up.weight")
+		lfm3_vk_lora_test_name(names, &layer.ffn_down, index, "ffn_down.weight")
+		switch layer.kind {
+		case .ShortConv:
+			lfm3_vk_lora_test_name(names, &layer.shortconv_in_proj, index, "shortconv.in_proj.weight")
+			lfm3_vk_lora_test_name(names, &layer.shortconv_out_proj, index, "shortconv.out_proj.weight")
+		case .Full_Attn, .SWA_Attn:
+			lfm3_vk_lora_test_name(names, &layer.attn_q, index, "attn_q.weight")
+			lfm3_vk_lora_test_name(names, &layer.attn_k, index, "attn_k.weight")
+			lfm3_vk_lora_test_name(names, &layer.attn_v, index, "attn_v.weight")
+			lfm3_vk_lora_test_name(names, &layer.attn_gate, index, "attn_gate.weight")
+			lfm3_vk_lora_test_name(names, &layer.attn_output, index, "attn_output.weight")
+		}
+	}
+}
+
+@(private)
+LFM3_Vk_LoRA_Test_Adapter :: struct {
+	adapter: LoRA_Adapter,
+	raws:    [dynamic][]u8,
+}
+
+@(private)
+lfm3_vk_lora_test_init_adapter :: proc(ta: ^LFM3_Vk_LoRA_Test_Adapter) {
+	ta^ = {}
+	ta.adapter = LoRA_Adapter{user_scale = 0.75}
+	ta.adapter.pairs = make(map[string]LoRA_Pair, allocator = context.allocator)
+	ta.raws = make([dynamic][]u8, 0, 16, context.allocator)
+}
+
+@(private)
+lfm3_vk_lora_test_encode :: proc(
+	ta: ^LFM3_Vk_LoRA_Test_Adapter,
+	values: []f32,
+	dtype: tensor.DType,
+) -> (
+	decoded: []f32,
+	raw: []u8,
+) {
+	decoded = make([]f32, len(values))
+	#partial switch dtype {
+	case .F32:
+		copy(decoded, values)
+		raw = make([]u8, len(values) * size_of(f32))
+		for value, index in decoded {
+			word := transmute(u32)value
+			raw[index * 4 + 0] = u8(word)
+			raw[index * 4 + 1] = u8(word >> 8)
+			raw[index * 4 + 2] = u8(word >> 16)
+			raw[index * 4 + 3] = u8(word >> 24)
+		}
+	case .F16:
+		raw = make([]u8, len(values) * size_of(u16))
+		for value, index in values {
+			word := quant.f32_to_f16(value)
+			raw[index * 2 + 0] = u8(word)
+			raw[index * 2 + 1] = u8(word >> 8)
+			decoded[index] = quant.f16_to_f32(word)
+		}
+	case .BF16:
+		raw = make([]u8, len(values) * size_of(u16))
+		for value, index in values {
+			word := quant.f32_to_bf16(value)
+			raw[index * 2 + 0] = u8(word)
+			raw[index * 2 + 1] = u8(word >> 8)
+			decoded[index] = quant.bf16_to_f32(word)
+		}
+	case:
+		panic("unsupported LoRA test dtype")
+	}
+	append(&ta.raws, raw)
+	return decoded, raw
+}
+
+@(private)
+lfm3_vk_lora_test_add_pair :: proc(
+	ta: ^LFM3_Vk_LoRA_Test_Adapter,
+	layer: int,
+	suffix: string,
+	rank, rows, cols: int,
+	scale: f32,
+	seed: u32,
+	a_dtype, b_dtype: tensor.DType,
+) {
+	a_values := make([]f32, rank * cols, context.temp_allocator)
+	b_values := make([]f32, rows * rank, context.temp_allocator)
+	forward_test_fill(a_values, seed)
+	forward_test_fill(b_values, seed + 97)
+	for &value in a_values {
+		value *= 0.08
+	}
+	for &value in b_values {
+		value *= 0.08
+	}
+	a, a_raw := lfm3_vk_lora_test_encode(ta, a_values, a_dtype)
+	b, b_raw := lfm3_vk_lora_test_encode(ta, b_values, b_dtype)
+	key := fmt.aprintf("%s", suffix, allocator = context.allocator) if layer < 0 else
+		fmt.aprintf("blk.%d.%s", layer, suffix, allocator = context.allocator)
+	ta.adapter.pairs[key] = LoRA_Pair{
+		name    = key,
+		rank    = rank,
+		cols    = cols,
+		rows    = rows,
+		scale   = scale,
+		a       = a,
+		b       = b,
+		a_dtype = a_dtype,
+		b_dtype = b_dtype,
+		a_raw   = a_raw,
+		b_raw   = b_raw,
+	}
+}
+
+@(private)
+lfm3_vk_lora_test_destroy_adapter :: proc(ta: ^LFM3_Vk_LoRA_Test_Adapter) {
+	for key, pair in ta.adapter.pairs {
+		delete(key, context.allocator)
+		delete(pair.a)
+		delete(pair.b)
+	}
+	delete(ta.adapter.pairs)
+	for raw in ta.raws {
+		delete(raw)
+	}
+	delete(ta.raws)
+	ta^ = {}
+}
+
+@(private)
+lfm3_vk_lora_test_build :: proc(
+	ta: ^LFM3_Vk_LoRA_Test_Adapter,
+	include_attn, include_ffn, include_shortconv, include_output: bool,
+	a_dtype, b_dtype: tensor.DType,
+	seed: u32,
+) {
+	lfm3_vk_lora_test_init_adapter(ta)
+	rank := 4
+	emb := SYNTHETIC_EMBEDDING
+	ff := SYNTHETIC_FF
+	heads := SYNTHETIC_HEADS
+	kv_heads := SYNTHETIC_KV_HEADS
+	head_dim := SYNTHETIC_HEAD_DIM
+	query_dim := heads * head_dim
+	kv_dim := kv_heads * head_dim
+	counter := seed
+	for layer in 0 ..< 3 {
+		if include_ffn {
+			lfm3_vk_lora_test_add_pair(ta, layer, "ffn_gate.weight", rank, ff, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "ffn_up.weight", rank, ff, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "ffn_down.weight", rank, emb, ff, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+		}
+		if include_shortconv && layer == 0 {
+			lfm3_vk_lora_test_add_pair(ta, layer, "shortconv.in_proj.weight", rank, 3 * emb, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "shortconv.out_proj.weight", rank, emb, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+		}
+		if include_attn && layer > 0 {
+			lfm3_vk_lora_test_add_pair(ta, layer, "attn_q.weight", rank, query_dim, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "attn_k.weight", rank, kv_dim, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "attn_v.weight", rank, kv_dim, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "attn_gate.weight", rank, heads, emb, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+			lfm3_vk_lora_test_add_pair(ta, layer, "attn_output.weight", rank, emb, query_dim, 1.5, counter, a_dtype, b_dtype)
+			counter += 3
+		}
+	}
+	if include_output {
+		lfm3_vk_lora_test_add_pair(ta, -1, "output.weight", rank, SYNTHETIC_VOCAB, emb, 1.5, counter, a_dtype, b_dtype)
+	}
+}
+
+@(private)
+lfm3_vk_lora_test_compare :: proc(
+	t: ^testing.T,
+	m: ^Synthetic_Model,
+	ex: ^LFM3_Vk_Executor,
+	adapter: ^LoRA_Adapter,
+	tokens: []i32,
+	label: string,
+) -> bool {
+	m.weights.lora = adapter
+	lfm3_state_reset(&m.state_a)
+	want := lfm3_forward_batch(&m.weights, &m.state_a, &m.scratch, &m.pool, tokens, 0, true)
+	ids := make([]u32, len(tokens), context.temp_allocator)
+	for token, index in tokens {
+		ids[index] = u32(token)
+	}
+	if err := lfm3_vk_reset(ex); err != .None {
+		testing.expectf(t, false, "%s: Vulkan reset: %s", label, lfm3_vk_error_string(err))
+		return false
+	}
+	got, err := lfm3_vk_forward_batch(ex, ids, 0, true)
+	if !testing.expectf(t, err == .None, "%s: Vulkan forward: %s", label, lfm3_vk_error_string(err)) {
+		return false
+	}
+	cosine := forward_test_cosine(got, want[:SYNTHETIC_VOCAB])
+	worst := lfm3_vk_parity_test_worst(got, want[:SYNTHETIC_VOCAB])
+	testing.expectf(
+		t,
+		cosine >= 0.99995 && worst <= 5e-3,
+		"%s: logits cosine %v worst %v",
+		label,
+		cosine,
+		worst,
+	)
+	return cosine >= 0.99995 && worst <= 5e-3
+}
+
+@(private)
+lfm3_vk_lora_test_set :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	adapter: ^LoRA_Adapter,
+	label: string,
+) -> bool {
+	failure := lfm3_vk_set_lora(ex, adapter, context.allocator)
+	if failure != "" {
+		testing.expectf(t, false, "%s: set LoRA: %s", label, failure)
+		delete(failure, context.allocator)
+		return false
+	}
+	return true
+}
+
+// Attention, FFN and ShortConv adapters are each checked on the single-token
+// decode path, using mixed F32/F16/BF16 operand dtypes so every linked LoRA
+// delta variant and both fused-shortcut disables are exercised.
+@(test)
+test_lfm3_vk_lora_decode_targets_parity :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+	tokens := SYNTHETIC_TOKENS[:1]
+
+	attention: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&attention, true, false, false, false, .F16, .BF16, 11)
+	defer lfm3_vk_lora_test_destroy_adapter(&attention)
+	if lfm3_vk_lora_test_set(t, &ex, &attention.adapter, "attention") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &attention.adapter, tokens, "attention decode")
+	}
+
+	ffn: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&ffn, false, true, false, false, .BF16, .F16, 29)
+	defer lfm3_vk_lora_test_destroy_adapter(&ffn)
+	if lfm3_vk_lora_test_set(t, &ex, &ffn.adapter, "ffn") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &ffn.adapter, tokens, "FFN decode")
+	}
+
+	shortconv: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&shortconv, false, false, true, false, .F32, .F32, 47)
+	defer lfm3_vk_lora_test_destroy_adapter(&shortconv)
+	if lfm3_vk_lora_test_set(t, &ex, &shortconv.adapter, "shortconv") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &shortconv.adapter, tokens, "ShortConv decode")
+	}
+}
+
+// A combined adapter over every supported LFM3 target, including the LM head,
+// is checked on the tiled multi-token prefill path against the CPU forward.
+@(test)
+test_lfm3_vk_lora_prefill_parity :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+
+	combined: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&combined, true, true, true, true, .BF16, .F32, 71)
+	defer lfm3_vk_lora_test_destroy_adapter(&combined)
+	if lfm3_vk_lora_test_set(t, &ex, &combined.adapter, "combined") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &combined.adapter, SYNTHETIC_TOKENS[:], "combined prefill")
+	}
+}
+
+@(test)
+test_lfm3_vk_lora_output_parity :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+
+	output_only: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&output_only, false, false, false, true, .BF16, .F32, 71)
+	defer lfm3_vk_lora_test_destroy_adapter(&output_only)
+	if lfm3_vk_lora_test_set(t, &ex, &output_only.adapter, "output") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &output_only.adapter, SYNTHETIC_TOKENS[:1], "output decode")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &output_only.adapter, SYNTHETIC_TOKENS[:], "output prefill")
+	}
+}
+
+// Unsupported target mappings and shape mismatches fail explicitly, keep the
+// previously active adapter intact, and unloading restores the base forward.
+@(test)
+test_lfm3_vk_lora_rejects_unsupported_and_clears :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+
+	active: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&active, true, false, false, false, .F16, .F16, 13)
+	defer lfm3_vk_lora_test_destroy_adapter(&active)
+	if !lfm3_vk_lora_test_set(t, &ex, &active.adapter, "active") {
+		return
+	}
+	tokens := SYNTHETIC_TOKENS[:1]
+	lfm3_vk_lora_test_compare(t, &m, &ex, &active.adapter, tokens, "active decode")
+
+	unsupported: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&unsupported)
+	defer lfm3_vk_lora_test_destroy_adapter(&unsupported)
+	lfm3_vk_lora_test_add_pair(
+		&unsupported, 0, "ffn_wut.weight", 1, SYNTHETIC_FF, SYNTHETIC_EMBEDDING, 1, 5, .F32, .F32,
+	)
+	ex.recorded_slot = 0
+	ex.recorded_verify_width = 2
+	failure := lfm3_vk_set_lora(&ex, &unsupported.adapter, context.allocator)
+	testing.expect(t, failure != "", "unsupported LFM3 target must be rejected")
+	if failure != "" {
+		testing.expect(t, strings.contains(failure, "unsupported"), failure)
+		delete(failure, context.allocator)
+	}
+	testing.expect_value(t, ex.recorded_slot, 0)
+	testing.expect_value(t, ex.recorded_verify_width, 2)
+
+	mismatch: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&mismatch)
+	defer lfm3_vk_lora_test_destroy_adapter(&mismatch)
+	lfm3_vk_lora_test_add_pair(
+		&mismatch, 1, "attn_q.weight", 1, SYNTHETIC_HEADS * SYNTHETIC_HEAD_DIM + 1, SYNTHETIC_EMBEDDING,
+		1, 5, .F32, .F32,
+	)
+	failure = lfm3_vk_set_lora(&ex, &mismatch.adapter, context.allocator)
+	testing.expect(t, failure != "", "mismatched LFM3 target shape must be rejected")
+	if failure != "" {
+		testing.expect(t, strings.contains(failure, "shape"), failure)
+		delete(failure, context.allocator)
+	}
+	testing.expect_value(t, ex.recorded_slot, 0)
+	testing.expect_value(t, ex.recorded_verify_width, 2)
+
+	// Failed swaps leave the old adapter installed.
+	lfm3_vk_lora_test_compare(t, &m, &ex, &active.adapter, tokens, "active decode after failed swaps")
+
+	// Clearing restores the untouched base model.
+	if !lfm3_vk_lora_test_set(t, &ex, nil, "clear") {
+		return
+	}
+	testing.expect(t, !lfm3_vk_lora_active(&ex), "clearing must drop the active adapter")
+	m.weights.lora = nil
+	lfm3_vk_lora_test_compare(t, &m, &ex, nil, tokens, "base decode after clear")
+}
+
+// Invalid activation views and high-rank/large-prefill adapters fail through
+// the executor error path instead of terminating the process, and leave the
+// previously active adapter runtime intact.
+@(test)
+test_lfm3_vk_lora_rejects_insufficient_views_and_high_rank_prefill :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+
+	active: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&active, true, false, false, false, .F16, .F16, 13)
+	defer lfm3_vk_lora_test_destroy_adapter(&active)
+	if !lfm3_vk_lora_test_set(t, &ex, &active.adapter, "active") {
+		return
+	}
+	tokens := SYNTHETIC_TOKENS[:1]
+	lfm3_vk_lora_test_compare(t, &m, &ex, &active.adapter, tokens, "active decode")
+
+	key := "blk.1.attn_q.weight"
+	pair, found := ex.lora.pairs[key]
+	testing.expect(t, found, "active adapter must contain the attention projection")
+	if !found {
+		return
+	}
+	command, cmd_err := lfm3_vk_cmd_begin(&ex)
+	if !testing.expectf(t, cmd_err == .None, "begin command: %s", lfm3_vk_error_string(cmd_err)) {
+		return
+	}
+	bad_stride := lfm3_vk_apply_lora_buffers(
+		&ex, &command, key,
+		&ex.act_buffer, ex.acts.h.offset, pair.cols - 1,
+		&ex.act_buffer, ex.acts.q.offset, pair.rows,
+		2,
+	)
+	testing.expect_value(t, bad_stride, LFM3_Vk_Error.Invalid_Argument)
+	bad_range := lfm3_vk_apply_lora_buffers(
+		&ex, &command, key,
+		&ex.act_buffer, ex.acts.h.offset, pair.cols,
+		&ex.act_buffer, ex.act_buffer.size - size_of(f32), pair.rows,
+		2,
+	)
+	testing.expect_value(t, bad_range, LFM3_Vk_Error.Invalid_Argument)
+	bad_offset := lfm3_vk_apply_lora_buffers(
+		&ex, &command, key,
+		&ex.act_buffer, u64(max(u32)) + size_of(f32), pair.cols,
+		&ex.act_buffer, ex.acts.q.offset, pair.rows,
+		2,
+	)
+	testing.expect_value(t, bad_offset, LFM3_Vk_Error.Invalid_Argument)
+	bad_tokens := lfm3_vk_apply_lora_buffers(
+		&ex, &command, key,
+		&ex.act_buffer, ex.acts.h.offset, pair.cols,
+		&ex.act_buffer, ex.acts.q.offset, pair.rows,
+		ex.lora.tmp_tokens + 1,
+	)
+	testing.expect_value(t, bad_tokens, LFM3_Vk_Error.Invalid_Argument)
+	if discard_err := lfm3_vk_discard_recording(&ex); discard_err != .None {
+		testing.expectf(t, false, "discard recording: %s", lfm3_vk_error_string(discard_err))
+	}
+	lfm3_vk_lora_test_compare(t, &m, &ex, &active.adapter, tokens, "active decode after invalid views")
+
+	high_rank: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&high_rank)
+	defer lfm3_vk_lora_test_destroy_adapter(&high_rank)
+	lfm3_vk_lora_test_add_pair(
+		&high_rank, 0, "ffn_gate.weight", 512, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1, 5, .F16, .F16,
+	)
+	saved_max_batch := ex.max_batch
+	ex.max_batch = 1 << 22
+	failure := lfm3_vk_set_lora(&ex, &high_rank.adapter, context.allocator)
+	ex.max_batch = saved_max_batch
+	testing.expect(t, failure != "", "high-rank large-prefill adapter must be rejected")
+	if failure != "" {
+		testing.expect(t, strings.contains(failure, "overflow"), failure)
+		delete(failure, context.allocator)
+	}
+	lfm3_vk_lora_test_compare(t, &m, &ex, &active.adapter, tokens, "active decode after rejected high-rank adapter")
+}
+
+// The fused gate/up B path covers rank-32 adapters, one-sided adapters, and
+// falls back to the general A/B path when the two projections disagree on
+// operand dtype.
+@(test)
+test_lfm3_vk_lora_gate_up_fused_variants :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+	tokens := SYNTHETIC_TOKENS[:1]
+
+	both: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&both)
+	defer lfm3_vk_lora_test_destroy_adapter(&both)
+	lfm3_vk_lora_test_add_pair(
+		&both, 0, "ffn_gate.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 71, .F16, .F16,
+	)
+	lfm3_vk_lora_test_add_pair(
+		&both, 0, "ffn_up.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 73, .F16, .F16,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &both.adapter, "gate/up rank 32") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &both.adapter, tokens, "gate/up rank 32 decode")
+	}
+
+	mixed: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&mixed)
+	defer lfm3_vk_lora_test_destroy_adapter(&mixed)
+	lfm3_vk_lora_test_add_pair(
+		&mixed, 0, "ffn_gate.weight", 8, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 79, .BF16, .F16,
+	)
+	lfm3_vk_lora_test_add_pair(
+		&mixed, 0, "ffn_up.weight", 8, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 83, .BF16, .BF16,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &mixed.adapter, "gate/up mixed dtype") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &mixed.adapter, tokens, "gate/up mixed dtype decode")
+	}
+
+	gate_only: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&gate_only)
+	defer lfm3_vk_lora_test_destroy_adapter(&gate_only)
+	lfm3_vk_lora_test_add_pair(
+		&gate_only, 0, "ffn_gate.weight", 8, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 89, .F16, .F16,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &gate_only.adapter, "gate only") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &gate_only.adapter, tokens, "gate only decode")
+	}
+
+	up_only: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&up_only)
+	defer lfm3_vk_lora_test_destroy_adapter(&up_only)
+	lfm3_vk_lora_test_add_pair(
+		&up_only, 0, "ffn_up.weight", 8, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 97, .F16, .BF16,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &up_only.adapter, "up only") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &up_only.adapter, tokens, "up only decode")
+	}
+}
+
+// The fused ShortConv in_proj-B path covers F32 and BF16 adapter operands,
+// while higher-rank adapters fall back to the general stage without changing
+// parity.
+@(test)
+test_lfm3_vk_lora_in_proj_fused :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+	tokens := SYNTHETIC_TOKENS[:1]
+
+	f32_shortconv: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&f32_shortconv, false, false, true, false, .F32, .F32, 41)
+	defer lfm3_vk_lora_test_destroy_adapter(&f32_shortconv)
+	if lfm3_vk_lora_test_set(t, &ex, &f32_shortconv.adapter, "shortconv f32") {
+		testing.expect(t, ex.pipes.in_proj_conv_lora[0].pipeline != 0, "missing F32 fused conv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &f32_shortconv.adapter, tokens, "shortconv f32 decode")
+	}
+
+	bf16_shortconv: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&bf16_shortconv, false, false, true, false, .BF16, .BF16, 43)
+	defer lfm3_vk_lora_test_destroy_adapter(&bf16_shortconv)
+	if lfm3_vk_lora_test_set(t, &ex, &bf16_shortconv.adapter, "shortconv bf16") {
+		testing.expect(t, ex.pipes.in_proj_conv_lora[2].pipeline != 0, "missing BF16 fused conv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &bf16_shortconv.adapter, tokens, "shortconv bf16 decode")
+	}
+
+	high_rank: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&high_rank)
+	defer lfm3_vk_lora_test_destroy_adapter(&high_rank)
+	lfm3_vk_lora_test_add_pair(
+		&high_rank, 0, "ffn_down.weight", 300, SYNTHETIC_EMBEDDING, SYNTHETIC_FF,
+		1.5, 47, .F16, .F16,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &high_rank.adapter, "high-rank ffn_down") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &high_rank.adapter, tokens, "high-rank ffn_down decode")
+	}
+}

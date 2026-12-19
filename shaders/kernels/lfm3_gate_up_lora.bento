@@ -1,0 +1,142 @@
+import std;
+import quant_decode;
+import matvec_core;
+import subgroups;
+import lora_ops;
+
+// Fused Q4_K gate/up GEMV plus SwiGLU for the LFM3 single-token decode path
+// when a LoRA adapter targets either projection. The base projection and the
+// adapter delta share one dispatch: the delta vectors were written to
+// `gate`/`up` scratch by the LoRA B stage and are added to the N=1 projections
+// before SwiGLU, preserving the fused path without changing its layout.
+
+[[layout(.Std430)]]
+struct Params {
+	n:                   u32,
+	k:                   u32,
+	output_offset:       u32,
+	lanes_per_row_log2:  u32,
+	gate_delta_offset:   u32,
+	up_delta_offset:     u32,
+	gate_active:         u32,
+	up_active:           u32,
+	gate_b_offset:       u32,
+	up_b_offset:         u32,
+	b_stride:            u32,
+	rank:                u32,
+	gate_tmp_offset:     u32,
+	up_tmp_offset:       u32,
+	gate_scale:          f32,
+	up_scale:            f32,
+	use_b_delta:         u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(0)]]   weights:     [array; _]u32,
+	[[storage(1)]]   input_data:  [array; _]f32x4,
+	[[storage(2)]]   output_data: [array; _]f32,
+	[[storage(3)]]   aux:         [array; _]u32,
+	[[storage(4)]]   delta:       [array; _]f32,
+	[[storage(5)]]   lora_b:      [array; _]u32,
+	[[storage(6)]]   tmp:         [array; _]u32,
+}
+
+fn reduce_subrow(
+	values: [array; 4]f32, lane: u32, lanes: u32,
+	scratch: &workgroup [array; 64]f32x4,
+) -> f32x4 with (simd: std::SimdGroup) {
+	let total = subgroups::reduce_vec4_subrow(
+		f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch,
+	);
+	const if subgroups::SubgroupSpec.Mode != .Native {
+		subgroups::wg_barrier();
+	}
+	return total;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let scratch: workgroup [array; 64]f32x4;
+	let b_scratch: workgroup [array; 64]f32;
+	let b_delta: workgroup [array; 4]f32;
+	let grid: workgroup [array; 1]u32;
+	let lane = wg.thread.id.x;
+	let n = cs.pc.n;
+	let k = cs.pc.k;
+	let lanes_log2 = cs.pc.lanes_per_row_log2 & 31;
+	workgroup if n == 0 {
+		return;
+	}
+	matvec_core::init_grid(&grid, lane, 64, .Q4_K);
+	let lanes: u32 = 1 << lanes_log2;
+	let group_row = wg.id.x * (64 >> lanes_log2) + (lane >> lanes_log2);
+	let lane_unit = lane & (lanes - 1);
+	let row_stride = matvec_core::row_bytes(k, .Q4_K, quant_decode::Q4K_BLOCK_BYTES);
+	let limit = matvec_core::units(k, .Q4_K);
+	let row = group_row * 2;
+	let first = std::min(row, n - 1) * row_stride;
+	let second = std::min(row + 1, n - 1) * row_stride;
+	let bases = [array; 4]u32 { first, second, first, second };
+	let sum = matvec_core::strip(
+		&cs.weights, &cs.aux, &cs.input_data, 0, bases, lane_unit, limit, lanes,
+		&grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, true, 2,
+	);
+	let total = reduce_subrow(sum, lane, lanes, &scratch);
+	workgroup if cs.pc.use_b_delta != 0 {
+		let dot_group = lane >> 4;
+		let lane_unit = lane & 15;
+		let dot_row = row + (dot_group & 1);
+		let is_up = dot_group >= 2;
+		let active = is_up ? cs.pc.up_active : cs.pc.gate_active;
+		let b_offset = is_up ? cs.pc.up_b_offset : cs.pc.gate_b_offset;
+		let tmp_offset = is_up ? cs.pc.up_tmp_offset : cs.pc.gate_tmp_offset;
+		let scale = is_up ? cs.pc.up_scale : cs.pc.gate_scale;
+		let delta = lora_ops::b_dot(
+			&cs.lora_b, &cs.tmp, cs.pc.rank, cs.pc.b_stride,
+			active, b_offset, dot_row, n, tmp_offset, scale,
+			lane_unit, lane, &b_scratch, FORMAT,
+		);
+		thread if lane_unit == 0 {
+			b_delta[dot_group] = delta;
+		}
+		subgroups::wg_barrier();
+		thread if lane == 0 {
+			thread if row < n {
+				let gate = total.x + b_delta[0];
+				let up = total.z + b_delta[2];
+				cs.output_data[cs.pc.output_offset + row] = matvec_core::silu(gate) * up;
+			}
+			thread if row + 1 < n {
+				let gate = total.y + b_delta[1];
+				let up = total.w + b_delta[3];
+				cs.output_data[cs.pc.output_offset + row + 1] = matvec_core::silu(gate) * up;
+			}
+		}
+		return;
+	}
+	thread if lane_unit == 0 {
+		thread if row < n {
+			let gate = total.x;
+			let up = total.z;
+			if cs.pc.gate_active != 0 {
+				gate += cs.delta[(cs.pc.gate_delta_offset >> 2) + row];
+			}
+			if cs.pc.up_active != 0 {
+				up += cs.delta[(cs.pc.up_delta_offset >> 2) + row];
+			}
+			cs.output_data[cs.pc.output_offset + row] = matvec_core::silu(gate) * up;
+		}
+		thread if row + 1 < n {
+			let gate = total.y;
+			let up = total.w;
+			if cs.pc.gate_active != 0 {
+				gate += cs.delta[(cs.pc.gate_delta_offset >> 2) + row + 1];
+			}
+			if cs.pc.up_active != 0 {
+				up += cs.delta[(cs.pc.up_delta_offset >> 2) + row + 1];
+			}
+			cs.output_data[cs.pc.output_offset + row + 1] = matvec_core::silu(gate) * up;
+		}
+	}
+}

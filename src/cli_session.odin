@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -31,6 +32,7 @@ Device :: enum u8 {
 // each round; zero drafts the whole block (DFLASH_BLOCK-1 tokens).
 Session_Options :: struct {
 	mmproj_path: string,
+	lora_path: string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
 	draft_steps: int,
 	// allow_decision opens non-causal LFM3 decision models; generative commands
@@ -45,6 +47,7 @@ DRAFT_STEPS_OPTION :: "draft-steps"
 session_options :: proc(options: ^Options) -> Session_Options {
 	result: Session_Options
 	result.mmproj_path = option_string(options, "mmproj", "")
+	result.lora_path = option_string(options, "lora", "")
 	for name in ([]string{"cache-type-k", "cache-type-v"}) {
 		if value, given := options.named[name]; given {
 			dtype, ok := quant.parse_kv_cache_type(value)
@@ -334,8 +337,12 @@ Session :: struct {
 	projector:         mmproj.Projector,
 	tokenizer:         tokenizer.Tokenizer,
 	engine:            Engine,
+	// lora is the active adapter owned by the session; the weight tables borrow it.
+	lora:              ^model.LoRA_Adapter,
 	exec_profile:      model.Execution_Profile,
 	cpu_threads:       int,
+	cache_type_k:      quant.KV_Cache_Type,
+	cache_type_v:      quant.KV_Cache_Type,
 	ctx:                 int,
 	draft_steps:         int,
 	load_seconds:        f64,
@@ -389,8 +396,9 @@ open_session :: proc(
 		return nil, false
 	}
 	session = created
-	defer if !ok {
-		destroy_session(session)
+	opened := false
+	defer if !opened {
+		destroy_session(created)
 		session = nil
 	}
 
@@ -404,11 +412,13 @@ open_session :: proc(
 	_ = model.os_profile_apply_scheduling(exec_profile)
 	session.exec_profile = exec_profile
 	session.cpu_threads = resources.threads
+	session.cache_type_k = options.cache_type_k
+	session.cache_type_v = options.cache_type_v
 
 	file, open_failure := open_cli_model(path, ngram_path)
 	if open_failure != "" {
 		fmt.eprintfln("ternshift: %s", open_failure)
-		return session, false
+		return nil, false
 	}
 	session.file = file
 	if cache_before_load != nil {
@@ -418,33 +428,38 @@ open_session :: proc(
 	architecture, architecture_found := gguf.get_string(file, "general.architecture")
 	if !architecture_found {
 		fmt.eprintfln("ternshift: %s has no general.architecture metadata", path)
-		return session, false
+		return nil, false
 	}
 	arch, known_arch := model_arch_from_architecture(architecture)
 	if !known_arch {
 		fmt.eprintfln("ternshift: %s uses the unsupported architecture %q", path, architecture)
-		return session, false
+		return nil, false
 	}
 	session.arch = arch
+	if options.lora_path != "" && arch != .Lfm3 && arch != .Qwen4 {
+		fmt.eprintfln("ternshift: --lora supports LFM3 and Qwen4 models only")
+		return nil, false
+	}
+	selected_device := device
 	if draft_path != "" && arch != .Inkling2 {
 		fmt.eprintln("ternshift: --draft-model requires an Inkling2 target")
-		return session, false
+		return nil, false
 	}
 	if options.mmproj_path != "" && arch != .Qwen4 && arch != .Inkling2 && arch != .Lfm3 {
 		fmt.eprintln("ternshift: --mmproj requires a Qwen4, Inkling-2 or LFM3 model")
-		return session, false
+		return nil, false
 	}
 	if message := cache_types_error(arch, options); message != "" {
 		fmt.eprintfln("ternshift: %s", message)
-		return session, false
+		return nil, false
 	}
-	if qwen4_slab_limit > 0 && (arch != .Qwen4 || device == .Cpu) {
+	if qwen4_slab_limit > 0 && (arch != .Qwen4 || selected_device == .Cpu) {
 		fmt.eprintfln("ternshift: --slab-limit requires Qwen4 on Vulkan")
-		return session, false
+		return nil, false
 	}
 	if qwen4_mtp && arch != .Qwen4 {
 		fmt.eprintfln("ternshift: --mtp requires a Qwen4 model")
-		return session, false
+		return nil, false
 	}
 
 	switch arch {
@@ -452,17 +467,17 @@ open_session :: proc(
 		weights, failure := model.inkling2_weights_load(file)
 		if failure != "" {
 			fmt.eprintfln("ternshift: %s: %s", path, failure)
-			return session, false
+			return nil, false
 		}
 		session.inkling2 = weights
 		if !open_session_projector(session, options.mmproj_path, weights.cfg.width) {
-			return session, false
+			return nil, false
 		}
 		session.ctx = clamp_positions(max_seq, weights.cfg.context_length)
-		decision := model.inkling2_backend_select(backend_request(device), &session.inkling2, nil, options.cache_type_k, options.cache_type_v)
+		decision := model.inkling2_backend_select(backend_request(selected_device), &session.inkling2, nil, options.cache_type_k, options.cache_type_v)
 		if decision.backend == .None {
 			fmt.eprintln("ternshift: unsupported Inkling2 geometry or KV types (CPU requires f32, block caches need head sizes divisible by 32)")
-			return session, false
+			return nil, false
 		}
 		draft_weights: ^model.DFlash_Weights
 		if draft_path != "" {
@@ -473,7 +488,7 @@ open_session :: proc(
 			}
 			if failure != "" {
 				fmt.eprintfln("ternshift: --draft-model: %s", failure)
-				return session, false
+				return nil, false
 			}
 			draft_weights = &session.draft_weights
 			session.draft_steps = options.draft_steps
@@ -489,8 +504,8 @@ open_session :: proc(
 			} else {
 				free(engine)
 				fmt.eprintfln("ternshift: Inkling2 Vulkan unavailable (%s)", vk.vk_error_string(err))
-				if device == .Vk || decision.cpu.count != 0 {
-					return session, false
+				if selected_device == .Vk || decision.cpu.count != 0 {
+					return nil, false
 				}
 			}
 		}
@@ -499,7 +514,7 @@ open_session :: proc(
 			if state == nil || !model.inkling2_state_init(state, &session.inkling2, session.ctx, resources.threads) {
 				free(state)
 				fmt.eprintfln("ternshift: cannot allocate Inkling2 CPU state, reduce --ctx (8 GiB cache limit)")
-				return session, false
+				return nil, false
 			}
 			session.engine = state
 		}
@@ -514,7 +529,7 @@ open_session :: proc(
 					taps := session.draft_weights.target_layers
 					if len(taps) > len(vk_engine.tap_visits) {
 						fmt.eprintln("ternshift: Inkling2 Vulkan supports up to four DFlash taps")
-						return session, false
+						return nil, false
 					}
 					for &visit, index in vk_engine.tap_visits {
 						visit = index < len(taps) ? int(taps[index]) : -1
@@ -522,7 +537,7 @@ open_session :: proc(
 				}
 				if !model.dflash_state_init(&session.dflash, &session.draft_weights, state) {
 					fmt.eprintln("ternshift: cannot allocate DFlash state, check --ctx")
-					return session, false
+					return nil, false
 				}
 			}
 		}
@@ -530,45 +545,45 @@ open_session :: proc(
 		weights, weights_err := model.lfm3_weights_load(file)
 		if weights_err != .None {
 			fmt.eprintfln("ternshift: %s is not a usable LFM3 file: %s", path, model.lfm3_error_string(weights_err))
-			return session, false
+			return nil, false
 		}
 		session.weights = weights
 		if gate_error := lfm3_generative_gate_error(&weights.cfg, path); gate_error != "" && !options.allow_decision {
 			fmt.eprintfln("ternshift: %s", gate_error)
-			return session, false
+			return nil, false
 		}
 		positions := clamp_positions(max_seq, session.weights.cfg.context_length)
 		session.ctx = positions
 		if !open_session_projector(session, options.mmproj_path, session.weights.cfg.embedding_length) {
-			return session, false
+			return nil, false
 		}
 
 		// Check the stored weights against both backends before committing any GPU
 		// memory, so a quantization without a Vulkan kernel is named and runs on
 		// the CPU unchanged instead of failing deep inside the upload.
-		request := backend_request(device)
+		request := backend_request(selected_device)
 		decision := model.lfm3_backend_select(&session.weights, request)
 		note := model.backend_decision_string(decision, request)
 		if decision.backend == .None {
-			hint := "; --device auto or --device cpu runs it on the CPU" if device == .Vk && decision.cpu.count == 0 else ""
-			fmt.eprintfln("ternshift: %s: %s%s", device_option_name(device), note, hint)
-			return session, false
+			hint := "; --device auto or --device cpu runs it on the CPU" if selected_device == .Vk && decision.cpu.count == 0 else ""
+			fmt.eprintfln("ternshift: %s: %s%s", device_option_name(selected_device), note, hint)
+			return nil, false
 		}
 		if decision.fallback {
 			fmt.eprintfln("ternshift: Vulkan skipped: %s", note)
 		}
 		if decision.backend == .Cpu {
 			if !open_cpu_engine(session, positions, resources.threads, options) {
-				return session, false
+				return nil, false
 			}
 		} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority, options); vk_err != .None {
-			if device == .Vk {
+			if selected_device == .Vk {
 				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", model.lfm3_vk_error_string(vk_err))
-				return session, false
+				return nil, false
 			}
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU", model.lfm3_vk_error_string(vk_err))
 			if !open_cpu_engine(session, positions, resources.threads, options) {
-				return session, false
+				return nil, false
 			}
 		} else if vk_engine, on_vk := session.engine.(^Lfm3_Vk_Engine);
 		   on_vk && session.has_projector && session.projector.vision.projector_type == .LFM3VL &&
@@ -581,11 +596,11 @@ open_session :: proc(
 		weights, weights_err := model.qwen4_weights_load(file, {mtp = .Skip})
 		if weights_err != .None {
 			fmt.eprintfln("ternshift: %s is not a usable Qwen4 file: %s", path, model.qwen4_error_string(weights_err))
-			return session, false
+			return nil, false
 		}
 		session.qwen4 = weights
 		if !open_session_projector(session, options.mmproj_path, weights.cfg.embedding_length) {
-			return session, false
+			return nil, false
 		}
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
 		session.ctx = positions
@@ -594,21 +609,21 @@ open_session :: proc(
 			mtp_weights, mtp_err := model.qwen4_mtp_weights_load(file, session.qwen4.cfg)
 			if mtp_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot map the drafter: %s", model.qwen4_error_string(mtp_err))
-				return session, false
+				return nil, false
 			}
 			resident := qwen4_mtp_resident > 0 ? qwen4_mtp_resident : model.QWEN4_MTP_GPU_DEFAULT_RESIDENT
 			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, resident)
 			if reserve_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot size the drafter: %s", model.qwen4_mtp_vk_error_string(reserve_err))
-				return session, false
+				return nil, false
 			}
 			mtp_reserve = reserve
 		}
 
-		if device == .Cpu {
+		if selected_device == .Cpu {
 			if failure := open_qwen4_cpu_engine(session, positions, resources.threads); failure != "" {
 				fmt.eprintfln("ternshift: %s", failure)
-				return session, false
+				return nil, false
 			}
 		} else if failure := open_qwen4_vk_engine(
 			session,
@@ -620,17 +635,37 @@ open_session :: proc(
 			mtp_reserve,
 			qwen4_slab_limit,
 		); failure != "" {
-			if device == .Vk || qwen4_mtp || qwen4_slab_limit > 0 {
+			if selected_device == .Vk || qwen4_mtp || qwen4_slab_limit > 0 {
 				route := "--slab-limit" if qwen4_slab_limit > 0 else "--device vk"
 				fmt.eprintfln("ternshift: %s needs a Vulkan compute device: %s", "--mtp" if qwen4_mtp else route, failure)
-				return session, false
+				return nil, false
 			}
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU for Qwen4", failure)
 			if fallback := open_qwen4_cpu_engine(session, positions, resources.threads); fallback != "" {
 				fmt.eprintfln("ternshift: %s", fallback)
-				return session, false
+				return nil, false
 			}
 		}
+	}
+	if options.lora_path != "" {
+		adapter, failure := model.lora_load(options.lora_path, session.file, runtime.heap_allocator())
+		if failure != "" {
+			fmt.eprintfln("ternshift: cannot load --lora %s: %s", options.lora_path, failure)
+			delete(failure, runtime.heap_allocator())
+			return nil, false
+		}
+		adapter.user_scale = 1
+		if upload_failure := session_upload_lora(session, adapter); upload_failure != "" {
+			fmt.eprintfln(
+				"ternshift: cannot apply --lora %s on the selected backend (%s): %s",
+				options.lora_path, session_device_name(session), upload_failure,
+			)
+			delete(upload_failure, runtime.heap_allocator())
+			model.lora_destroy(adapter)
+			return nil, false
+		}
+		session.lora = adapter
+		session_attach_lora(session, adapter)
 	}
 	if vk_profile && !session_on_gpu(session) {
 		fmt.eprintfln("ternshift: --profile-vk needs the Vulkan backend; ignored on the CPU")
@@ -639,7 +674,7 @@ open_session :: proc(
 	loaded, tokenizer_err := model.load_tokenizer(file)
 	if tokenizer_err != .None {
 		fmt.eprintfln("ternshift: cannot build the tokenizer: %v", tokenizer_err)
-		return session, false
+		return nil, false
 	}
 	session.tokenizer = loaded
 	if session.has_projector {
@@ -651,7 +686,7 @@ open_session :: proc(
 		case ^Lfm3_Vk_Engine:
 			if pool_err := tensor.thread_pool_init(&engine.pool, session.cpu_threads); pool_err != .None {
 				fmt.eprintfln("ternshift: cannot start %d encoder threads: %v", session.cpu_threads, pool_err)
-				return session, false
+				return nil, false
 			}
 			engine.has_pool = true
 			session.projector.pool = &engine.pool
@@ -664,6 +699,7 @@ open_session :: proc(
 		}
 	}
 	session.load_seconds = seconds_since(load_started)
+	opened = true
 	return session, true
 }
 
@@ -1047,19 +1083,32 @@ close_session :: proc(session: ^Session) {
 		model.dflash_weights_destroy(&session.draft_weights)
 		gguf.close(session.draft_file)
 	}
-	// The speech engine borrows the projector and the Vulkan context, so it
-	// must be torn down before either.
-	if engine, on_vk := session.engine.(^Lfm3_Vk_Engine); on_vk {
-		if engine.speech_ready {
-			model.lfm3a_vk_destroy(&engine.speech)
-		}
-		if engine.depth_ready {
-			mmproj.lfm3a_depth_destroy(&engine.depth)
-		}
-	}
+	// The speech engine borrows the projector and the Vulkan context, so engine
+	// teardown precedes closing the projector.
+	session_destroy_engine(session)
 	if session.has_projector {
 		mmproj.close(&session.projector)
 	}
+	session_attach_lora(session, nil)
+	model.lora_destroy(session.lora)
+	session.lora = nil
+	switch session.arch {
+	case .Inkling2:
+		model.inkling2_weights_destroy(&session.inkling2)
+	case .Qwen4:
+		model.qwen4_weights_destroy(&session.qwen4)
+	case .Lfm3:
+		model.lfm3_weights_destroy(&session.weights)
+	}
+	gguf.close(session.file)
+	session^ = {}
+}
+
+// session_destroy_engine releases whichever engine is attached and leaves
+// `session.engine` nil. Speech and depth engines that borrow the projector and
+// Vulkan context are torn down before the main executor.
+@(private)
+session_destroy_engine :: proc(session: ^Session) {
 	switch engine in session.engine {
 	case ^Inkling2_Vk_Engine:
 		model.inkling2_vk_destroy(engine)
@@ -1074,6 +1123,12 @@ close_session :: proc(session: ^Session) {
 		model.lfm3_state_destroy(&engine.state)
 		free(engine)
 	case ^Lfm3_Vk_Engine:
+		if engine.speech_ready {
+			model.lfm3a_vk_destroy(&engine.speech)
+		}
+		if engine.depth_ready {
+			mmproj.lfm3a_depth_destroy(&engine.depth)
+		}
 		if engine.has_pool {
 			tensor.thread_pool_destroy(&engine.pool)
 		}
@@ -1095,16 +1150,96 @@ close_session :: proc(session: ^Session) {
 		free(engine)
 	}
 	session.engine = nil
-	switch session.arch {
-	case .Inkling2:
-		model.inkling2_weights_destroy(&session.inkling2)
-	case .Qwen4:
-		model.qwen4_weights_destroy(&session.qwen4)
-	case .Lfm3:
-		model.lfm3_weights_destroy(&session.weights)
+}
+
+// session_upload_lora installs `adapter` on the active Vulkan engine when the
+// session runs on the GPU. CPU engines need only the borrowed weight pointer.
+// A failure leaves the previous GPU runtime untouched.
+@(private)
+session_upload_lora :: proc(session: ^Session, adapter: ^model.LoRA_Adapter) -> (failure: string) {
+	switch engine in session.engine {
+	case ^Lfm3_Vk_Engine:
+		return model.lfm3_vk_set_lora(&engine.exec, adapter, runtime.heap_allocator())
+	case ^Qwen4_Vk_Engine:
+		return model.qwen4_vk_hybrid_set_lora(&engine.exec, adapter, runtime.heap_allocator())
+	case ^Inkling2_Vk_Engine, ^model.Inkling2_State:
+		if adapter == nil {
+			return ""
+		}
+		return fmt.aprintf("LoRA adapters are not supported for Inkling2", allocator = runtime.heap_allocator())
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
+		return ""
 	}
-	gguf.close(session.file)
-	session^ = {}
+	if adapter == nil {
+		return ""
+	}
+	return fmt.aprintf("LoRA adapters need an active model engine", allocator = runtime.heap_allocator())
+}
+
+// session_attach_lora points the active weight table at `adapter` (or clears it
+// when `adapter` is nil). The session owns the adapter and keeps it alive.
+@(private)
+session_attach_lora :: proc(session: ^Session, adapter: ^model.LoRA_Adapter) {
+	switch session.arch {
+	case .Lfm3:
+		session.weights.lora = adapter
+	case .Qwen4:
+		session.qwen4.lora = adapter
+	case .Inkling2:
+	}
+}
+
+// session_lora_load loads and installs a replacement adapter on the current
+// backend (Vulkan or CPU), resets sequence state so cached KV entries computed
+// under the old adapter are never reused, and releases the old adapter. A
+// failed load or GPU upload leaves the old adapter, engine and state intact.
+session_lora_load :: proc(
+	session: ^Session,
+	path: string,
+	scale: f32 = 1.0,
+) -> (failure: string) {
+	if session == nil || session.file == nil || session.arch == .Inkling2 {
+		return fmt.aprintf("LoRA adapters require an LFM3 or Qwen4 session", allocator = runtime.heap_allocator())
+	}
+	if path == "" {
+		return fmt.aprintf("LoRA adapter path is empty", allocator = runtime.heap_allocator())
+	}
+	if !model.lora_scale_is_valid(scale) {
+		return fmt.aprintf("LoRA scale must be finite and positive", allocator = runtime.heap_allocator())
+	}
+	adapter, load_failure := model.lora_load(path, session.file, runtime.heap_allocator())
+	if load_failure != "" {
+		return load_failure
+	}
+	adapter.user_scale = scale
+	if upload_failure := session_upload_lora(session, adapter); upload_failure != "" {
+		model.lora_destroy(adapter)
+		return upload_failure
+	}
+	old := session.lora
+	session.lora = adapter
+	session_attach_lora(session, adapter)
+	session_reset(session)
+	model.lora_destroy(old)
+	return ""
+}
+
+// session_lora_unload detaches and releases the active adapter, clears the
+// GPU runtime when present, and resets cached sequence state. On a Vulkan drain
+// failure the old adapter stays attached and the failure is returned.
+session_lora_unload :: proc(session: ^Session) -> (failure: string) {
+	if session == nil {
+		return ""
+	}
+	if upload_failure := session_upload_lora(session, nil); upload_failure != "" {
+		return upload_failure
+	}
+	old := session.lora
+	session.lora = nil
+	session_attach_lora(session, nil)
+	session_reset(session)
+	model.lora_destroy(old)
+	return ""
 }
 
 // session_on_gpu reports whether the session runs any stage on the Vulkan device.

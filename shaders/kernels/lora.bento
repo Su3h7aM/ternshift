@@ -1,0 +1,75 @@
+import std;
+
+// Generic F32 GGUF LoRA delta application. A pair is a rank-2 update
+// `scale * B * (A * x)` for a base projection of `rows x cols`: A is
+// `rank x cols` row-major and B is `rows x rank` row-major, both decoded to
+// F32. Entry `a` computes `tmp[token, rank] = A * src[token]`; entry `b`
+// accumulates `dst[token, row] += scale * (B * tmp[token])[row]`. Offsets and
+// row strides are element counts into the whole bound buffers, so one pair of
+// bound buffers covers every activation layout the executors use.
+
+[[layout(.Std430)]]
+struct Params {
+	tokens:     u32,
+	rows:       u32,
+	cols:       u32,
+	rank:       u32,
+	src_offset: u32,
+	dst_offset: u32,
+	tmp_offset: u32,
+	src_stride: u32,
+	dst_stride: u32,
+	a_offset:   u32,
+	b_offset:   u32,
+	scale:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   a:   [array; _]f32,
+	[[storage(1)]]   b:   [array; _]f32,
+	[[storage(2)]]   src: [array; _]f32,
+	[[storage(3)]]   dst: [array; _]f32,
+	[[storage(4)]]   tmp: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn a(cs: Bindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.tokens * cs.pc.rank;
+	thread if index >= total {
+		return;
+	}
+	let rank = cs.pc.rank;
+	let token = index / rank;
+	let r = index - token * rank;
+	let cols = cs.pc.cols;
+	let src_row = cs.pc.src_offset + token * cs.pc.src_stride;
+	let a_row = cs.pc.a_offset + r * cols;
+	let sum: f32 = 0.0;
+	for let c: u32 = 0; c < cols; c += 1 {
+		sum = std::fma(cs.a[a_row + c], cs.src[src_row + c], sum);
+	}
+	cs.tmp[cs.pc.tmp_offset + token * rank + r] = sum;
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn b(cs: Bindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.tokens * cs.pc.rows;
+	thread if index >= total {
+		return;
+	}
+	let rows = cs.pc.rows;
+	let token = index / rows;
+	let row = index - token * rows;
+	let rank = cs.pc.rank;
+	let tmp_row = cs.pc.tmp_offset + token * rank;
+	let b_row = cs.pc.b_offset + row * rank;
+	let sum: f32 = 0.0;
+	for let r: u32 = 0; r < rank; r += 1 {
+		sum = std::fma(cs.b[b_row + r], cs.tmp[tmp_row + r], sum);
+	}
+	let dst_index = cs.pc.dst_offset + token * cs.pc.dst_stride + row;
+	cs.dst[dst_index] = cs.dst[dst_index] + cs.pc.scale * sum;
+}

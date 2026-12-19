@@ -16,6 +16,42 @@
 //     coordinates, followed by one coordinate row per physical token.
 //   - `sampler.odin`: `Sampler_Params`, a splitmix64 `Sampler` with greedy,
 //     top-k and nucleus sampling, `cross_entropy_loss` and `Perplexity_Acc`.
+//   - `lora.odin`: GGUF LoRA adapter loading, validation and CPU delta
+//     application. The adapter owns its mapping and decoded F32 operands; the
+//     base weights stay immutable and borrow the active adapter through a
+//     session-owned pointer. CPU Qwen4 also adapts the linear router
+//     (`ffn_gate_inp.weight`) in FP32 before softmax/top-k. The Qwen4 Vulkan
+//     executor applies the same router delta on the GPU before route dispatch
+//     in decode, prefill, batch and verify, keeps a host operand mirror for the
+//     exact F32 route fallback, and suspends incompatible fast Q8_0/BF16 router
+//     modes while a router target is active. `lora_vk.odin`, the LFM3 Vulkan
+//     executor and the Qwen4 Vulkan hybrid executor carry the GPU runtimes for the same
+//     validated adapter. Routed Qwen4 expert pairs (`ffn_gate/up/down_exps.weight`)
+//     are validated and indexed as rank-3 per-expert slices in `expert_pairs`;
+//     CPU and Vulkan Qwen4 apply a selected expert's A/B to gate/up before
+//     SwiGLU and to down before the router-weighted combine in token, prefill,
+//     batch and verify, keeping a host mirror for exact fallback routes. Qwen4
+//     HC linear targets (down, inject, up, down_inject and output HC down/up)
+//     map onto pre-activation projections in token, prefill, batch and verify;
+//     split down/inject targets use the row slices of a fused down_inject
+//     base, while HC norms, state parameters and convolutions are rejected.
+//     Vulkan Qwen4 also applies the three MTP head projections
+//     (`blk.<mtp>.nextn.eh_proj`, `nextn.hc_head_down/up`) when the base
+//     declares an MTP draft block, while CPU MTP additionally applies the
+//     block's dense, router, shared/routed-expert and HC projections. Packed
+//     rank-2 PEFT/Unsloth layouts are rejected because GGUF carries no
+//     `lora_B_layout` metadata.
+//   - `lora_mtp.odin`: validates canonical Qwen4 MTP/draft-block LoRA targets
+//     against `block_count - nextn_predict_layers`. CPU MTP applies the linear
+//     fusion (`nextn.eh_proj`), HC mixers and head (`nextn.hc_head_down/up`),
+//     attention, QSA indexer, router, shared and routed experts, and the
+//     shared output head; norms, recurrent state, convolutions, embeddings
+//     and separate MTP output heads are rejected. The MTP cache records the
+//     active adapter and scale so a non-empty KV/QSA cache is never reused
+//     across an incompatible adapter.
+//   - `lora_hc.odin`: Qwen4 HC LoRA target validation, fused/split slicing and
+//     the CPU pre-activation delta callbacks shared by decode, prefill and the
+//     output HC head.
 //   - `lfm3_weights.odin`: `LFM3_Config` parsed from GGUF metadata,
 //     `LFM3_Layer_Kind`, zero-copy `Tensor_View`, and `LFM3_Weights`, which
 //     validates every one of the 287 LFM3 tensors before returning.

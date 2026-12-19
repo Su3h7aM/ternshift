@@ -1,0 +1,160 @@
+import std;
+import quant_decode;
+
+// Generic LoRA delta application in the adapter's stored operand dtype.
+// A is logical `rank x cols` row-major and B is `rows x rank` row-major, so
+// `out += scale * B * (A * x)`. Entry `a` computes the F32 intermediate
+// `tmp[token, r] = A[r] . src[token]`, entry `b` accumulates
+// `dst[token, row] += scale * B[row] . tmp[token]`.
+//
+// All offsets and row strides are bytes into their bound storage buffers.
+// Adapter A/B variants are selected at compile time through FORMAT (F32, F16,
+// BF16) and bytes are read as-is; src is always F32 and dst/tmp are F32 with
+// 4-byte aligned offsets and row strides.
+
+[[layout(.Std430)]]
+struct Params {
+	tokens:     u32,
+	rows:       u32,
+	cols:       u32,
+	rank:       u32,
+	a_offset:   u32,
+	b_offset:   u32,
+	src_offset: u32,
+	dst_offset: u32,
+	tmp_offset: u32,
+	a_stride:   u32,
+	b_stride:   u32,
+	src_stride: u32,
+	dst_stride: u32,
+	tmp_stride: u32,
+	scale:      f32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:  Params,
+	[[storage(0)]]   a:   [array; _]u32,
+	[[storage(1)]]   b:   [array; _]u32,
+	[[storage(2)]]   src: [array; _]u32,
+	[[storage(3)]]   dst: [array; _]f32,
+	[[storage(4)]]   tmp: [array; _]f32,
+}
+
+struct IndexedBindings {
+	[[immediate(0)]] pc:      Params,
+	[[storage(0)]]   a:       [array; _]u32,
+	[[storage(1)]]   b:       [array; _]u32,
+	[[storage(2)]]   src:     [array; _]u32,
+	[[storage(3)]]   dst:     [array; _]f32,
+	[[storage(4)]]   tmp:     [array; _]f32,
+	[[storage(5)]]   indices: [array; _]u32,
+}
+
+fn load_a(words: &storage [array; _]u32, byte_off: u32) -> f32 {
+	const if FORMAT == .F32 {
+		return std::uint_bits_to_float(quant_decode::read_u32(words, byte_off));
+	} else const if FORMAT == .F16 {
+		return std::unpack_half2x16(quant_decode::read_u16(words, byte_off)).x;
+	} else {
+		return quant_decode::unpack_bf16x2(quant_decode::read_u16(words, byte_off)).x;
+	}
+}
+
+fn load_b(words: &storage [array; _]u32, byte_off: u32) -> f32 {
+	const if FORMAT == .F32 {
+		return std::uint_bits_to_float(quant_decode::read_u32(words, byte_off));
+	} else const if FORMAT == .F16 {
+		return std::unpack_half2x16(quant_decode::read_u16(words, byte_off)).x;
+	} else {
+		return quant_decode::unpack_bf16x2(quant_decode::read_u16(words, byte_off)).x;
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn a(cs: Bindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.tokens * cs.pc.rank;
+	thread if index >= total {
+		return;
+	}
+	let rank = cs.pc.rank;
+	let token = index / rank;
+	let r = index - token * rank;
+	let cols = cs.pc.cols;
+	let a_row = cs.pc.a_offset + r * cs.pc.a_stride;
+	let src_row = cs.pc.src_offset + token * cs.pc.src_stride;
+	let elem_bytes: u32 = 4;
+	const if FORMAT == .F16 || FORMAT == .BF16 {
+		elem_bytes = 2;
+	}
+	let sum: f32 = 0.0;
+	for let c: u32 = 0; c < cols; c += 1 {
+		let weight = load_a(&cs.a, a_row + c * elem_bytes);
+		let input = std::uint_bits_to_float(
+			quant_decode::read_u32(&cs.src, src_row + c * 4),
+		);
+		sum = std::fma(weight, input, sum);
+	}
+	let tmp_byte = cs.pc.tmp_offset + token * cs.pc.tmp_stride + r * 4;
+	cs.tmp[tmp_byte >> 2] = sum;
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn b(cs: Bindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.tokens * cs.pc.rows;
+	thread if index >= total {
+		return;
+	}
+	let rows = cs.pc.rows;
+	let token = index / rows;
+	let row = index - token * rows;
+	let rank = cs.pc.rank;
+	let b_row = cs.pc.b_offset + row * cs.pc.b_stride;
+	let tmp_row = cs.pc.tmp_offset + token * cs.pc.tmp_stride;
+	let elem_bytes: u32 = 4;
+	const if FORMAT == .F16 || FORMAT == .BF16 {
+		elem_bytes = 2;
+	}
+	let sum: f32 = 0.0;
+	for let r: u32 = 0; r < rank; r += 1 {
+		let weight = load_b(&cs.b, b_row + r * elem_bytes);
+		let intermediate = cs.tmp[(tmp_row + r * 4) >> 2];
+		sum = std::fma(weight, intermediate, sum);
+	}
+	let dst_byte = cs.pc.dst_offset + token * cs.pc.dst_stride + row * 4;
+	let dst_index = dst_byte >> 2;
+	cs.dst[dst_index] = cs.dst[dst_index] + cs.pc.scale * sum;
+}
+
+// Indexed B stage: writes output slots `0 ..< rows` using the vocabulary row
+// ids in `indices`, so a shortlist LM head can accumulate the shared output
+// delta without scanning the full vocabulary.
+[[stage(.Compute), workgroup_size(256)]]
+fn b_indexed(cs: IndexedBindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let total = cs.pc.tokens * cs.pc.rows;
+	thread if index >= total {
+		return;
+	}
+	let rows = cs.pc.rows;
+	let token = index / rows;
+	let slot = index - token * rows;
+	let row = cs.indices[slot];
+	let rank = cs.pc.rank;
+	let b_row = cs.pc.b_offset + row * cs.pc.b_stride;
+	let tmp_row = cs.pc.tmp_offset + token * cs.pc.tmp_stride;
+	let elem_bytes: u32 = 4;
+	const if FORMAT == .F16 || FORMAT == .BF16 {
+		elem_bytes = 2;
+	}
+	let sum: f32 = 0.0;
+	for let r: u32 = 0; r < rank; r += 1 {
+		let weight = load_b(&cs.b, b_row + r * elem_bytes);
+		let intermediate = cs.tmp[(tmp_row + r * 4) >> 2];
+		sum = std::fma(weight, intermediate, sum);
+	}
+	let dst_byte = cs.pc.dst_offset + token * cs.pc.dst_stride + slot * 4;
+	let dst_index = dst_byte >> 2;
+	cs.dst[dst_index] = cs.dst[dst_index] + cs.pc.scale * sum;
+}

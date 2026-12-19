@@ -243,6 +243,7 @@ run_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			NGRAM_OPTION,
+			"lora",
 			"image", "audio", "mmproj",
 			"cache-type-k", "cache-type-v",
 			"prompt",

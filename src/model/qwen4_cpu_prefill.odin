@@ -110,8 +110,18 @@ qwen4_cpu_prefill_row :: proc(data: []f32, row, width: int) -> []f32 {
 }
 
 @(private)
-qwen4_cpu_prefill_project :: proc(batch: ^Qwen4_Cpu_Prefill, dst: []f32, weight: Tensor_View, input: []f32) -> bool {
-	return cpu.mat_mul(dst, qwen4_mat_weight(weight), input, batch.rows, &batch.mats, batch.pool) == .None
+qwen4_cpu_prefill_project :: proc(
+	batch: ^Qwen4_Cpu_Prefill,
+	lora: ^LoRA_Adapter,
+	dst: []f32,
+	weight: Tensor_View,
+	input: []f32,
+) -> bool {
+	if cpu.mat_mul(dst, qwen4_mat_weight(weight), input, batch.rows, &batch.mats, batch.pool) != .None {
+		return false
+	}
+	lora_apply_view(lora, dst, input, weight, batch.rows)
+	return true
 }
 
 @(private)
@@ -138,16 +148,22 @@ qwen4_cpu_prefill_run :: proc(
 		}
 		for &block, layer in weights.blocks {
 			if block.has_ple {
-				qwen4_cpu_prefill_ple(state, batch, &block, chunk) or_return
+				qwen4_cpu_prefill_ple(state, batch, &block, chunk, weights.lora) or_return
 			}
-			qwen4_cpu_prefill_mix(state, batch, block.hc_attn_norm, block.hc_attn_down_inject, block.hc_attn_up) or_return
+			qwen4_cpu_prefill_mix(
+				state, batch, block.hc_attn_norm, block.hc_attn_down_inject, block.hc_attn_up,
+				weights.lora, layer, .Attn,
+			) or_return
 			switch block.kind {
 			case .Recurrent:
-				qwen4_cpu_prefill_gdn(state, batch, &block, layer) or_return
+				qwen4_cpu_prefill_gdn(state, batch, &block, layer, weights.lora) or_return
 			case .Full_Attention, .Mtp:
-				qwen4_cpu_prefill_attention(state, batch, &block, layer, start_pos+offset) or_return
+				qwen4_cpu_prefill_attention(state, batch, &block, layer, start_pos+offset, weights.lora) or_return
 			}
-			qwen4_cpu_prefill_mix(state, batch, block.hc_ffn_norm, block.hc_ffn_down_inject, block.hc_ffn_up, apply_inject = true) or_return
+			qwen4_cpu_prefill_mix(
+				state, batch, block.hc_ffn_norm, block.hc_ffn_down_inject, block.hc_ffn_up,
+				weights.lora, layer, .Ffn, apply_inject = true,
+			) or_return
 			qwen4_cpu_prefill_moe(weights, state, batch, &block, layer, start_pos+offset) or_return
 			qwen4_cpu_prefill_inject(state, batch)
 		}
@@ -171,6 +187,9 @@ Qwen4_Cpu_Prefill_Mix_Job :: struct {
 	state:      ^Qwen4_State,
 	norm:       []f32,
 	down, up:   cpu.Mat_Weight,
+	lora:       ^LoRA_Adapter,
+	layer:      int,
+	mixer:      Qwen4_HC_Mixer,
 	residual:   []f32,
 	layer_out:  []f32,
 	inject:     []f32,
@@ -186,6 +205,9 @@ qwen4_cpu_prefill_mix :: proc(
 	state: ^Qwen4_State,
 	batch: ^Qwen4_Cpu_Prefill,
 	norm_weight, down, up: Tensor_View,
+	lora: ^LoRA_Adapter,
+	layer: int,
+	mixer: Qwen4_HC_Mixer,
 	apply_inject := false,
 ) -> bool {
 	if !cpu.weight_dtype_supported(down.dtype) || !cpu.weight_dtype_supported(up.dtype) {
@@ -197,6 +219,9 @@ qwen4_cpu_prefill_mix :: proc(
 		norm      = qwen4_f32_tensor(norm_weight),
 		down      = qwen4_mat_weight(down),
 		up        = qwen4_mat_weight(up),
+		lora      = lora,
+		layer     = layer,
+		mixer     = mixer,
 		residual  = batch.residual,
 		layer_out = batch.layer_out if apply_inject else nil,
 		inject    = batch.inject,
@@ -267,8 +292,15 @@ qwen4_cpu_prefill_mix_tiles_body :: proc(start, end, worker: int, user_data: raw
 qwen4_cpu_prefill_mix_rows :: proc(job: ^Qwen4_Cpu_Prefill_Mix_Job, count: int, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool) {
 	tensor.parallel_for(pool, count, rawptr(job), qwen4_cpu_prefill_mix_norm_body)
 	_ = cpu.mat_mul(job.projection, job.down, job.normed, count, scratch, pool)
+	qwen4_hc_lora_down_inject(
+		job.lora, job.layer, job.mixer, job.projection, job.normed, count,
+		job.state.cfg.hc_low_rank, job.state.streams,
+	)
 	tensor.parallel_for(pool, count, rawptr(job), qwen4_cpu_prefill_mix_activate_body)
 	_ = cpu.mat_mul(job.gate, job.up, job.low_rank, count, scratch, pool)
+	qwen4_hc_lora_up(
+		job.lora, job.layer, job.mixer, job.gate, job.low_rank, count, job.state.hidden,
+	)
 	tensor.parallel_for(pool, count, rawptr(job), qwen4_cpu_prefill_mix_reduce_body)
 }
 
@@ -363,6 +395,7 @@ qwen4_cpu_prefill_ple :: proc(
 	batch: ^Qwen4_Cpu_Prefill,
 	block: ^Qwen4_Block_Weights,
 	tokens: []i32,
+	lora: ^LoRA_Adapter = nil,
 ) -> bool {
 	embedding_width := len(state.scratch.ple_emb)
 	work := Qwen4_Bump{data = batch.temporary}
@@ -374,8 +407,8 @@ qwen4_cpu_prefill_ple :: proc(
 		qwen4_ple_embed(state, qwen4_cpu_prefill_row(embedding, index, embedding_width), token, history)
 		history = {history[1], token}
 	}
-	qwen4_cpu_prefill_project(batch, key, block.ple_key, embedding) or_return
-	qwen4_cpu_prefill_project(batch, value, block.ple_value, embedding) or_return
+	qwen4_cpu_prefill_project(batch, lora, key, block.ple_key, embedding) or_return
+	qwen4_cpu_prefill_project(batch, lora, value, block.ple_value, embedding) or_return
 	for index in 0 ..< batch.rows {
 		qwen4_ple_apply_projected(
 			state, block,
@@ -388,7 +421,13 @@ qwen4_cpu_prefill_ple :: proc(
 }
 
 @(private)
-qwen4_cpu_prefill_gdn :: proc(state: ^Qwen4_State, batch: ^Qwen4_Cpu_Prefill, block: ^Qwen4_Block_Weights, layer: int) -> bool {
+qwen4_cpu_prefill_gdn :: proc(
+	state: ^Qwen4_State,
+	batch: ^Qwen4_Cpu_Prefill,
+	block: ^Qwen4_Block_Weights,
+	layer: int,
+	lora: ^LoRA_Adapter = nil,
+) -> bool {
 	cfg := &state.cfg
 	s := &state.scratch
 	recurrent := &state.recurrent[layer]
@@ -418,6 +457,8 @@ qwen4_cpu_prefill_gdn :: proc(state: ^Qwen4_State, batch: ^Qwen4_Cpu_Prefill, bl
 	}
 	cpu.mat_mul_prepared(projected, qkv_weight, batch.mixed, count, &batch.mats, batch.pool)
 	cpu.mat_mul_prepared(beta_alpha, gate_weight, batch.mixed, count, &batch.mats, batch.pool)
+	lora_apply_view(lora, projected, batch.mixed, block.attn_qkv_gate, count)
+	lora_apply_view(lora, beta_alpha, batch.mixed, block.ssm_beta_alpha, count)
 
 	ensure(recurrent.conv != nil && recurrent.state != nil, "Qwen4 recurrent layer has no cache")
 	channels := 2*qk_width+value_width
@@ -443,7 +484,7 @@ qwen4_cpu_prefill_gdn :: proc(state: ^Qwen4_State, batch: ^Qwen4_Cpu_Prefill, bl
 		cfg.head_count, cfg.ssm_time_step_rank, cfg.ssm_state_size, count, batch.pool, .Interleaved,
 	)
 	tensor.parallel_for(batch.pool, count, rawptr(&job), qwen4_cpu_prefill_gdn_finish_rows)
-	return qwen4_cpu_prefill_project(batch, batch.layer_out, block.ssm_out, output)
+	return qwen4_cpu_prefill_project(batch, lora, batch.layer_out, block.ssm_out, output)
 }
 
 @(private)
@@ -514,6 +555,7 @@ qwen4_cpu_prefill_attention :: proc(
 	batch: ^Qwen4_Cpu_Prefill,
 	block: ^Qwen4_Block_Weights,
 	layer, start_pos: int,
+	lora: ^LoRA_Adapter = nil,
 ) -> bool {
 	s := &state.scratch
 	q_width := len(s.attn_q_packed)
@@ -528,17 +570,17 @@ qwen4_cpu_prefill_attention :: proc(
 	idx_q := qwen4_bump_take(&work, batch.rows*idx_q_width)
 	idx_k := qwen4_bump_take(&work, batch.rows*idx_k_width)
 	out := qwen4_bump_take(&work, batch.rows*out_width)
-	qwen4_cpu_prefill_project(batch, q, block.attn_q, batch.mixed) or_return
-	qwen4_cpu_prefill_project(batch, k, block.attn_k, batch.mixed) or_return
-	qwen4_cpu_prefill_project(batch, v, block.attn_v, batch.mixed) or_return
-	qwen4_cpu_prefill_project(batch, idx_q, block.indexer_q_proj, batch.mixed) or_return
-	qwen4_cpu_prefill_project(batch, idx_k, block.indexer_k_proj, batch.mixed) or_return
+	qwen4_cpu_prefill_project(batch, lora, q, block.attn_q, batch.mixed) or_return
+	qwen4_cpu_prefill_project(batch, lora, k, block.attn_k, batch.mixed) or_return
+	qwen4_cpu_prefill_project(batch, lora, v, block.attn_v, batch.mixed) or_return
+	qwen4_cpu_prefill_project(batch, lora, idx_q, block.indexer_q_proj, batch.mixed) or_return
+	qwen4_cpu_prefill_project(batch, lora, idx_k, block.indexer_k_proj, batch.mixed) or_return
 
 	prefix := (start_pos/qwen4_state_compress_ratio(&state.cfg))*idx_k_width
 	qwen4_load_f16(s.idx_pooled_f32[:prefix], state.attention[layer].idx_pooled[:prefix])
 	if qwen4_cpu_prefill_attention_dense_eligible(&state.cfg, start_pos+batch.rows) &&
 	   qwen4_cpu_prefill_attention_dense(state, batch, block, layer, start_pos, {q, k, v, idx_q, idx_k}, out) {
-		return qwen4_cpu_prefill_project(batch, batch.layer_out, block.attn_output, out)
+		return qwen4_cpu_prefill_project(batch, lora, batch.layer_out, block.attn_output, out)
 	}
 	for index in 0 ..< batch.rows {
 		projected := Qwen4_Attention_Projected{
@@ -550,7 +592,7 @@ qwen4_cpu_prefill_attention :: proc(
 		}
 		qwen4_attention_step(state, block, layer, start_pos+index, projected, qwen4_cpu_prefill_row(out, index, out_width), pooled_prefix_ready = true)
 	}
-	return qwen4_cpu_prefill_project(batch, batch.layer_out, block.attn_output, out)
+	return qwen4_cpu_prefill_project(batch, lora, batch.layer_out, block.attn_output, out)
 }
 
 @(private)
@@ -567,11 +609,7 @@ qwen4_cpu_prefill_moe :: proc(
 	width := state.width
 	top := cfg.expert_used_count
 	logits := batch.temporary[:count*cfg.expert_count]
-	if block.ffn_gate_inp.dtype == .F32 {
-		qwen4_cpu_prefill_project(batch, logits, block.ffn_gate_inp, batch.mixed) or_return
-	} else {
-		qwen4_router_project_stored(logits, block.ffn_gate_inp, batch.mixed, count)
-	}
+	qwen4_router_logits(weights, logits, block, batch.mixed, count, &batch.mats, batch.pool, &batch.mats) or_return
 	for index in 0 ..< count {
 		row := qwen4_cpu_prefill_row(logits, index, cfg.expert_count)
 		if !qwen4_router_finite(row) {
@@ -591,6 +629,7 @@ qwen4_cpu_prefill_moe :: proc(
 	route_partials := batch.temporary[:count*top*width]
 	if !qwen4_moe_cpu_run_buckets(
 		&batch.moe, block, layer, &batch.routes, batch.mixed, out, batch.pool, route_partials, all_routes_on_cpu = true,
+		lora = weights.lora,
 	) {
 		for index in 0 ..< count {
 			copy(s.mixed, qwen4_cpu_prefill_row(batch.mixed, index, width))
@@ -611,11 +650,13 @@ qwen4_cpu_prefill_moe :: proc(
 		return false
 	}
 	cpu.mat_mul_pair_prepared(gate, up, gate_weight, up_weight, batch.mixed, count, &batch.mats, batch.pool)
+	lora_apply_view(weights.lora, gate, batch.mixed, block.ffn_gate_shexp, count)
+	lora_apply_view(weights.lora, up, batch.mixed, block.ffn_up_shexp, count)
 	for index in 0 ..< count {
 		gate_row := qwen4_cpu_prefill_row(gate, index, shared_width)
 		cpu.swiglu(gate_row, gate_row, qwen4_cpu_prefill_row(up, index, shared_width))
 	}
-	qwen4_cpu_prefill_project(batch, shared_out, block.ffn_down_shexp, gate) or_return
+	qwen4_cpu_prefill_project(batch, weights.lora, shared_out, block.ffn_down_shexp, gate) or_return
 	shared_bias := qwen4_f32_tensor(block.ffn_gate_inp_shexp)
 	for index in 0 ..< count {
 		cpu.qwen4_moe_add_shared(

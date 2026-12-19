@@ -282,6 +282,8 @@ Qwen4_Weights :: struct {
 	ple_table:      Cold_Tensor_Ref,
 	tensor_count:   int,
 	mtp_loaded:     bool,
+	// lora is the active adapter borrowed by the session, never owned here.
+	lora:           ^LoRA_Adapter,
 }
 
 // Dtype families a Qwen4 tensor may use. The observed UD-Q4_K_S file picks one

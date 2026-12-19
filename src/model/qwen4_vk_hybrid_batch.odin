@@ -515,6 +515,8 @@ Qwen4_Vk_Hybrid_Batch_Mixer :: struct {
 	down_dtype:   tensor.DType,
 	down_cols:    int,
 	down_rows:    int,
+	hc_mixer:     Qwen4_Vk_Hybrid_Hc_Mixer,
+	lora_layer:   int,
 }
 
 @(private)
@@ -2368,21 +2370,36 @@ qwen4_vk_hybrid_batch_project :: proc(
 	batch_act: ^vk.Buffer,
 	batch_out: ^vk.Buffer,
 	rows, cols, tokens: int,
+	lora_layer := -1,
+	lora_target := Qwen4_LoRA_Target.Attn_Q,
+	force_per_token := false,
 ) -> Qwen4_Vk_Hybrid_Error {
-	if qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) &&
+	if !force_per_token &&
+	   qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) &&
 	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens, batch) {
-		return qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens)
-	}
-	for token in 0 ..< tokens {
-		qwen4_vk_hybrid_cmd_copy_begin(command)
-		qwen4_vk_hybrid_cmd_copy_raw(command, batch_act, u64(token*cols)*size_of(f32), single_act, 0, u64(cols)*size_of(f32))
-		qwen4_vk_hybrid_cmd_copy_end(command, false)
-		if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, kernel, single_set, rows, cols, 0); err != .None {
+		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, kernel, gemm_set, rows, cols, tokens); err != .None {
 			return err
 		}
-		qwen4_vk_hybrid_cmd_copy_begin(command)
-		qwen4_vk_hybrid_cmd_copy_raw(command, single_out, 0, batch_out, u64(token*rows)*size_of(f32), u64(rows)*size_of(f32))
-		qwen4_vk_hybrid_cmd_copy_end(command, false)
+	} else {
+		for token in 0 ..< tokens {
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, batch_act, u64(token*cols)*size_of(f32), single_act, 0, u64(cols)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, kernel, single_set, rows, cols, 0); err != .None {
+				return err
+			}
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, single_out, 0, batch_out, u64(token*rows)*size_of(f32), u64(rows)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+		}
+	}
+	if lora_layer >= 0 {
+		if err := qwen4_vk_hybrid_apply_lora(
+			executor, command, lora_layer, lora_target,
+			batch_act, 0, cols, batch_out, 0, rows, tokens,
+		); err != .None {
+			return err
+		}
 	}
 	return .None
 }
@@ -2452,6 +2469,119 @@ qwen4_vk_hybrid_batch_dispatch_swiglu :: proc(
 }
 
 @(private)
+qwen4_vk_hybrid_batch_apply_hc_down_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	mixer: Qwen4_Vk_Hybrid_Batch_Mixer,
+	state: Qwen4_Vk_Hybrid_Hc_LoRA_State,
+	tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !state.down && !state.inject && !state.fused_down {
+		return .None
+	}
+	cfg := &executor.weights.cfg
+	hidden := cfg.hc_count*cfg.embedding_length
+	streams := cfg.hc_count
+	low := cfg.hc_low_rank
+	if mixer.hc_mixer == .Head {
+		if err := qwen4_vk_lora_apply_output_hc(
+			&executor.lora, command, .Down,
+			&batch.normed_down_b, 0, hidden,
+			&batch.proj_low_b, 0, low, tokens,
+		); err != .None {
+			return .Invalid_Argument
+		}
+		return .None
+	}
+	down_target := Qwen4_LoRA_Target.Hc_Attn_Down
+	inject_target := Qwen4_LoRA_Target.Hc_Attn_Inject
+	fused_target := Qwen4_LoRA_Target.Hc_Attn_Down_Inject
+	if mixer.hc_mixer == .Ffn {
+		down_target = .Hc_Ffn_Down
+		inject_target = .Hc_Ffn_Inject
+		fused_target = .Hc_Ffn_Down_Inject
+	}
+	if state.fused_down {
+		if err := qwen4_vk_lora_apply_rows(
+			&executor.lora, command, mixer.lora_layer, fused_target, 0, low,
+			&batch.normed_down_b, 0, hidden,
+			&batch.proj_low_b, 0, low, tokens,
+		); err != .None {
+			return .Invalid_Argument
+		}
+		if mixer.has_inject && streams > 0 {
+			if err := qwen4_vk_lora_apply_rows(
+				&executor.lora, command, mixer.lora_layer, fused_target, low, streams,
+				&batch.normed_down_b, 0, hidden,
+				&batch.inject_b, 0, streams, tokens,
+			); err != .None {
+				return .Invalid_Argument
+			}
+		}
+		return .None
+	}
+	if state.down {
+		if err := qwen4_vk_lora_apply(
+			&executor.lora, command, mixer.lora_layer, down_target,
+			&batch.normed_down_b, 0, hidden,
+			&batch.proj_low_b, 0, low, tokens,
+		); err != .None {
+			return .Invalid_Argument
+		}
+	}
+	if state.inject && mixer.has_inject {
+		if err := qwen4_vk_lora_apply(
+			&executor.lora, command, mixer.lora_layer, inject_target,
+			&batch.normed_down_b, 0, hidden,
+			&batch.inject_b, 0, streams, tokens,
+		); err != .None {
+			return .Invalid_Argument
+		}
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_apply_hc_up_lora :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	mixer: Qwen4_Vk_Hybrid_Batch_Mixer,
+	state: Qwen4_Vk_Hybrid_Hc_LoRA_State,
+	tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if !state.up {
+		return .None
+	}
+	cfg := &executor.weights.cfg
+	hidden := cfg.hc_count*cfg.embedding_length
+	low := cfg.hc_low_rank
+	if mixer.hc_mixer == .Head {
+		if err := qwen4_vk_lora_apply_output_hc(
+			&executor.lora, command, .Up,
+			&batch.proj_low_b, 0, low,
+			&batch.gate_b, 0, hidden, tokens,
+		); err != .None {
+			return .Invalid_Argument
+		}
+		return .None
+	}
+	target := Qwen4_LoRA_Target.Hc_Attn_Up
+	if mixer.hc_mixer == .Ffn {
+		target = .Hc_Ffn_Up
+	}
+	if err := qwen4_vk_lora_apply(
+		&executor.lora, command, mixer.lora_layer, target,
+		&batch.proj_low_b, 0, low,
+		&batch.gate_b, 0, hidden, tokens,
+	); err != .None {
+		return .Invalid_Argument
+	}
+	return .None
+}
+
+@(private)
 qwen4_vk_hybrid_batch_record_premix :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
@@ -2465,6 +2595,12 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	hidden := streams*width
 	low := cfg.hc_low_rank
 	tb := &executor.trunk_buffers
+	lora_state := qwen4_vk_hybrid_hc_lora_state(executor, mixer.hc_mixer, mixer.lora_layer)
+	// A batched GEMV-M sums in a different order from the single-token GEMV
+	// used during decode. With an active HC LoRA delta that small difference
+	// is amplified through the stream mixer, so keep verify/prefill on the
+	// single-token projections to match decode.
+	hc_per_token := lora_state.active && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	// Fused dual per-stream RMSNorm over all tokens (`gl_WorkGroupID.x` = stream,
 	// `gl_WorkGroupID.y` = token): reads the single-token scaled and plain norm
 	// weights directly and writes `normed_down_b` and `normed_mix_b` in one pass.
@@ -2473,7 +2609,8 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	vk.cmd_barrier_compute(command)
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
-	if qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
+	if !hc_per_token &&
+	   qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
 	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, batch) {
 		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
 			return err
@@ -2499,6 +2636,11 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
 	}
+	if err := qwen4_vk_hybrid_batch_apply_hc_down_lora(
+		executor, batch, command, mixer, lora_state, tokens,
+	); err != .None {
+		return err
+	}
 	vk.cmd_barrier_compute(command)
 	// Low-rank SiLU in place over the whole chunk: the ones row makes the
 	// SwiGLU kernel exactly silu.
@@ -2508,7 +2650,12 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	if err := qwen4_vk_hybrid_batch_project(
 		executor, batch, command, mixer.up_kernel, batch.hc_up[mixer.set_index],
 		mixer.up_single, &tb.proj, &tb.gate, &batch.proj_low_b, &batch.gate_b,
-		hidden, low, tokens,
+		hidden, low, tokens, force_per_token = hc_per_token,
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_batch_apply_hc_up_lora(
+		executor, batch, command, mixer, lora_state, tokens,
 	); err != .None {
 		return err
 	}
@@ -2548,7 +2695,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		executor, batch, command, layer_data.gdn_qkv_kernel,
 		batch.proj_qkv[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)],
 		&tb.attn_mixed, &tb.gdn_conv_input, &batch.attn_mixed_b, &batch.gdn_conv_in_b,
-		2*qk_dim+2*v_dim, width, tokens,
+		2*qk_dim+2*v_dim, width, tokens, layer, .Attn_Qkv_Gate,
 	); err != .None {
 		return err
 	}
@@ -2556,7 +2703,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		executor, batch, command, layer_data.gdn_beta_kernel,
 		batch.proj_beta[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
 		&tb.attn_mixed, &tb.gdn_beta_alpha, &batch.attn_mixed_b, &batch.gdn_beta_b,
-		2*cfg.ssm_time_step_rank, width, tokens,
+		2*cfg.ssm_time_step_rank, width, tokens, layer, .Ssm_Beta_Alpha,
 	); err != .None {
 		return err
 	}
@@ -2643,7 +2790,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			executor, batch, command, layer_data.gdn_out_kernel,
 			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 			&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
-			width, v_dim, tokens,
+			width, v_dim, tokens, layer, .Ssm_Out,
 		)
 	}
 	if snap != nil && tokens > 1 {
@@ -2697,7 +2844,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			executor, batch, command, layer_data.gdn_out_kernel,
 			batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 			&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
-			width, v_dim, tokens,
+			width, v_dim, tokens, layer, .Ssm_Out,
 		)
 	}
 	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
@@ -2752,7 +2899,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		executor, batch, command, layer_data.gdn_out_kernel,
 		batch.proj_gdn_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)],
 		&tb.gdn_out, &tb.layer_out, &batch.gdn_out_b, &batch.layer_out_b,
-		width, v_dim, tokens,
+		width, v_dim, tokens, layer, .Ssm_Out,
 	)
 }
 
@@ -2808,18 +2955,21 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		s_out:  ^vk.Buffer,
 		b_out:  ^vk.Buffer,
 		rows:   int,
+		lora:   bool,
+		target: Qwen4_LoRA_Target,
 	} = {
-		{layer_data.qsa_q_kernel, batch.proj_q[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], &tb.attn_mixed, &tb.q_packed, &batch.q_packed_b, 2*q_dim},
-		{layer_data.qsa_k_kernel, batch.proj_k[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], &tb.attn_mixed, &tb.k_buf, &batch.k_buf_b, kv_dim},
-		{layer_data.qsa_v_kernel, batch.proj_v[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], &tb.attn_mixed, &tb.v_buf, &batch.v_buf_b, kv_dim},
-		{layer_data.qsa_idx_q_kernel, batch.proj_idx_q[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], &tb.attn_mixed, &tb.idx_q_buf, &batch.idx_q_b, idx_heads*idx_dim},
-		{layer_data.qsa_idx_k_kernel, batch.proj_idx_k[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], &tb.attn_mixed, &tb.idx_k_buf, &batch.idx_k_b, idx_dim},
+		{layer_data.qsa_q_kernel, batch.proj_q[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], &tb.attn_mixed, &tb.q_packed, &batch.q_packed_b, 2*q_dim, true, .Attn_Q},
+		{layer_data.qsa_k_kernel, batch.proj_k[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], &tb.attn_mixed, &tb.k_buf, &batch.k_buf_b, kv_dim, true, .Attn_K},
+		{layer_data.qsa_v_kernel, batch.proj_v[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], &tb.attn_mixed, &tb.v_buf, &batch.v_buf_b, kv_dim, true, .Attn_V},
+		{layer_data.qsa_idx_q_kernel, batch.proj_idx_q[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], &tb.attn_mixed, &tb.idx_q_buf, &batch.idx_q_b, idx_heads*idx_dim, true, .Indexer_Q},
+		{layer_data.qsa_idx_k_kernel, batch.proj_idx_k[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], &tb.attn_mixed, &tb.idx_k_buf, &batch.idx_k_b, idx_dim, true, .Indexer_K},
 	}
 	for projection in projections {
 		if err := qwen4_vk_hybrid_batch_project(
 			executor, batch, command, projection.kernel, projection.gemm,
 			projection.single, projection.s_act, projection.s_out,
 			&batch.attn_mixed_b, projection.b_out, projection.rows, width, tokens,
+			layer if projection.lora else -1, projection.target,
 		); err != .None {
 			return err
 		}
@@ -2911,7 +3061,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		executor, batch, command, layer_data.qsa_out_kernel,
 		batch.proj_qsa_out[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
 		&tb.attn_out_buf, &tb.layer_out, &batch.attn_out_b, &batch.layer_out_b,
-		width, q_dim, tokens,
+		width, q_dim, tokens, layer, .Attn_Output,
 	)
 }
 
@@ -2962,7 +3112,7 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		executor, batch, command, layer_data.ple_key_kernel,
 		batch.proj_ple_key[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Key)],
 		&tb.ple_emb_buf, &tb.ple_key_buf, &batch.ple_emb_b, &batch.ple_key_b,
-		hidden, ple_in, tokens,
+		hidden, ple_in, tokens, layer, .Ple_Key,
 	); err != .None {
 		return err
 	}
@@ -2970,7 +3120,7 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		executor, batch, command, layer_data.ple_val_kernel,
 		batch.proj_ple_val[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)],
 		&tb.ple_emb_buf, &tb.ple_val_buf, &batch.ple_emb_b, &batch.ple_val_b,
-		width, ple_in, tokens,
+		width, ple_in, tokens, layer, .Ple_Value,
 	); err != .None {
 		return err
 	}
@@ -3009,6 +3159,8 @@ qwen4_vk_hybrid_batch_mixer_for :: proc(
 			down_dtype  = block.hc_attn_down_inject.dtype,
 			down_cols   = cfg.hc_count*cfg.embedding_length,
 			down_rows   = cfg.hc_low_rank+cfg.hc_count,
+			hc_mixer    = .Attn,
+			lora_layer  = layer,
 		}
 	}
 	return Qwen4_Vk_Hybrid_Batch_Mixer{
@@ -3024,6 +3176,8 @@ qwen4_vk_hybrid_batch_mixer_for :: proc(
 		down_dtype  = block.hc_ffn_down_inject.dtype,
 		down_cols   = cfg.hc_count*cfg.embedding_length,
 		down_rows   = cfg.hc_low_rank+cfg.hc_count,
+		hc_mixer    = .Ffn,
+		lora_layer  = layer,
 	}
 }
 
@@ -3046,6 +3200,8 @@ qwen4_vk_hybrid_batch_head_mixer :: proc(
 		down_dtype  = executor.weights.output_hc_down.dtype,
 		down_cols   = cfg.hc_count*cfg.embedding_length,
 		down_rows   = cfg.hc_low_rank,
+		hc_mixer    = .Head,
+		lora_layer  = -1,
 	}
 }
 
@@ -3174,7 +3330,9 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	offload_limit := 0
 	offload_min := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
 	sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
-	if gate_ok && up_ok && down_ok && qwen4_vk_hybrid_batch_offload_capable(
+	if gate_ok && up_ok && down_ok &&
+	   !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
+	   qwen4_vk_hybrid_batch_offload_capable(
 		batch, gate_kernel, up_kernel, down_kernel, width, ff,
 	) {
 		offload_min = qwen4_vk_hybrid_batch_offload_min_entries(gate_kernel, up_kernel, down_kernel, sdma_active, promote)
@@ -3256,10 +3414,11 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		for bucket in candidates {
 			count := int(bucket.count)
 			usable := count >= offload_min &&
-				(qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) ||
+				(!qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
+				 (qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) ||
 				 (qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
 				  qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
-				  qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count)))
+				  qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count))))
 			// Keep the first eligible bucket on the GPU even when it alone
 			// exceeds the row budget: a bucket is indivisible, and the CPU
 			// controller corrects the share on the next layer.
@@ -3325,7 +3484,7 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			down = batch.slab_down[slab],
 		}
 		qwen4_vk_hybrid_batch_record_expert_bucket(
-			executor, batch, command, bucket, gpu_offset,
+			executor, batch, command, layer, bucket, gpu_offset,
 			gate_kernel, up_kernel, down_kernel, sets,
 		) or_return
 		if executor.profile_enabled && count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
@@ -3340,6 +3499,7 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 		// runs sequentially in this submission, so the shared single-token
 		// buffers are safe.
 		slab_data := &executor.slabs[slab]
+		expert := int(bucket.expert_id)
 		for entry_index in 0 ..< count {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
 			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_in_b, u64(entry_index*width)*size_of(f32), &executor.buffers.input, 0, u64(width)*size_of(f32))
@@ -3347,13 +3507,34 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, gate_kernel, slab_data.gate, ff, width, 0); err != .None {
 				return err
 			}
+			if err := qwen4_vk_hybrid_apply_expert_lora(
+				executor, command, layer, .Gate, expert,
+				&executor.buffers.input, 0, width,
+				&executor.buffers.expert_gate, 0, ff, 1,
+			); err != .None {
+				return err
+			}
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, up_kernel, slab_data.up, ff, width, 0); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_apply_expert_lora(
+				executor, command, layer, .Up, expert,
+				&executor.buffers.input, 0, width,
+				&executor.buffers.expert_up, 0, ff, 1,
+			); err != .None {
 				return err
 			}
 			vk.cmd_barrier_compute(command)
 			qwen4_vk_hybrid_dispatch_swiglu(executor, command, ff)
 			vk.cmd_barrier_compute(command)
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, down_kernel, slab_data.down, width, ff, 0); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_apply_expert_lora(
+				executor, command, layer, .Down, expert,
+				&executor.buffers.expert_swiglu, 0, ff,
+				&executor.buffers.expert_outputs, 0, width, 1,
+			); err != .None {
 				return err
 			}
 			qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -3415,6 +3596,7 @@ qwen4_vk_hybrid_batch_record_expert_bucket :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	command: ^vk.Command,
+	layer: int,
 	bucket: Qwen4_Route_Bucket,
 	gpu_offset: int,
 	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
@@ -3424,16 +3606,35 @@ qwen4_vk_hybrid_batch_record_expert_bucket :: proc(
 	width := cfg.embedding_length
 	ff := cfg.expert_ff_len
 	count := int(bucket.count)
+	expert := int(bucket.expert_id)
 	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, gate_kernel, sets.gate, ff, width, count); err != .None {
 		return err
 	}
+	if err := qwen4_vk_hybrid_apply_expert_lora(
+		executor, command, layer, .Gate, expert,
+		&batch.moe_in_b, 0, width, &batch.moe_gate_b, 0, ff, count,
+	); err != .None {
+		return err
+	}
 	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, up_kernel, sets.up, ff, width, count); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_apply_expert_lora(
+		executor, command, layer, .Up, expert,
+		&batch.moe_in_b, 0, width, &batch.moe_up_b, 0, ff, count,
+	); err != .None {
 		return err
 	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
 	vk.cmd_barrier_compute(command)
 	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, down_kernel, sets.down, width, ff, count); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_apply_expert_lora(
+		executor, command, layer, .Down, expert,
+		&batch.moe_sw_b, 0, ff, &batch.moe_bucket_b, 0, width, count,
+	); err != .None {
 		return err
 	}
 	qwen4_vk_hybrid_batch_scatter_bucket_rows(batch, command, bucket, gpu_offset, width)
@@ -3536,7 +3737,8 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 	if !gate_ok || !up_ok || !down_ok {
 		return .Unsupported_Weights
 	}
-	indexed := qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count)
+	indexed := !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
+		qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count)
 	if !indexed && (!qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) ||
 	                !qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) ||
 	                !qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count)) {
@@ -3567,7 +3769,7 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 		down = batch.offload_down[0],
 	}
 	return qwen4_vk_hybrid_batch_record_expert_bucket(
-		executor, batch, command, bucket, gpu_offset,
+		executor, batch, command, layer, bucket, gpu_offset,
 		gate_kernel, up_kernel, down_kernel, sets,
 	)
 }
@@ -3601,6 +3803,11 @@ qwen4_vk_hybrid_batch_record_route :: proc(
 	} else {
 		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, router_kernel, set, experts, width, tokens) or_return
 	}
+	qwen4_vk_hybrid_apply_lora(
+		executor, command, layer, .Ffn_Gate_Inp,
+		&batch.ffn_mixed_b, 0, width,
+		&batch.router_logits_b, 0, experts, tokens,
+	) or_return
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_dispatch_route(executor, command, batch.router_set, tokens)
 	return .None
@@ -3668,13 +3875,13 @@ qwen4_vk_hybrid_batch_record_shared_gate_up :: proc(
 		executor, batch, command, layer_data.gate_kernel,
 		batch.proj_sh_gate[layer], layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)],
 		&executor.buffers.input, &executor.buffers.expert_gate, &batch.ffn_mixed_b, &batch.sh_gate_b,
-		shared_ff, width, tokens,
+		shared_ff, width, tokens, layer, .Ffn_Gate_Shexp,
 	) or_return
 	return qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.up_kernel,
 		batch.proj_sh_up[layer], layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)],
 		&executor.buffers.input, &executor.buffers.expert_up, &batch.ffn_mixed_b, &batch.sh_up_b,
-		shared_ff, width, tokens,
+		shared_ff, width, tokens, layer, .Ffn_Up_Shexp,
 	)
 }
 
@@ -3691,7 +3898,7 @@ qwen4_vk_hybrid_batch_record_shared_down :: proc(
 		executor, batch, command, layer_data.down_kernel,
 		batch.proj_sh_down[layer], layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Down)],
 		&executor.buffers.expert_swiglu, &executor.buffers.shared_out, &batch.sh_sw_b, &batch.combine_shared_b,
-		cfg.embedding_length, cfg.shared_ff_len, tokens,
+		cfg.embedding_length, cfg.shared_ff_len, tokens, layer, .Ffn_Down_Shexp,
 	)
 }
 
@@ -3983,7 +4190,8 @@ Qwen4_Vk_Hybrid_Grouped_Kernels :: struct {
 qwen4_vk_hybrid_batch_grouped_kernels :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer: int,
 ) -> (kernels: Qwen4_Vk_Hybrid_Grouped_Kernels, ok: bool) {
-	if batch.grouped_disabled || len(batch.grouped_sets) == 0 || batch.grouped_tiles.mapped == nil ||
+	if batch.grouped_disabled || qwen4_vk_lora_layer_expert_active(&executor.lora, layer) ||
+	   len(batch.grouped_sets) == 0 || batch.grouped_tiles.mapped == nil ||
 	   batch.row_ids_b.mapped == nil {
 		return
 	}
@@ -4422,7 +4630,8 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		for k in 0 ..< individual_count {
 			bucket := offload_buckets[idx+k]
 			s := (idx+k)%scratch_slots
-			if qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, int(bucket.count)) {
+			if !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
+			   qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, int(bucket.count)) {
 				qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
 					executor, batch, &command, bucket, gpu_offset,
 					gate_kernel, up_kernel, down_kernel, batch.offload_indexed[s],
@@ -4435,7 +4644,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 					down = batch.offload_down[s],
 				}
 				qwen4_vk_hybrid_batch_record_expert_bucket(
-					executor, batch, &command, bucket, gpu_offset,
+					executor, batch, &command, layer, bucket, gpu_offset,
 					gate_kernel, up_kernel, down_kernel, sets,
 				) or_return
 			}
@@ -4574,6 +4783,7 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 	job.ok = qwen4_moe_cpu_run_buckets(
 		&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool,
 		job.route_partials, sparse_routes = job.sparse_routes,
+		lora = &executor.lora.host_adapter if qwen4_vk_lora_layer_expert_active(&executor.lora, job.layer) else nil,
 	)
 	job.end = time.tick_now()
 }
@@ -4685,6 +4895,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	route_count := tokens*cfg.expert_used_count
 	moe.batched_resident = executor.batched_experts && len(batch.batched_sets) > 0 &&
+		!qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
 		route_count <= len(batch.batched_slabs) &&
 		((mode == .Verify && layer_data.routed_batch != .None) || layer_data.routed_batch == .IQ)
 	combine_start := qwen4_vk_hybrid_tick(executor)
@@ -4810,9 +5021,12 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		for token in 0 ..< tokens {
 			row := ffn_host[token*width:][:width]
 			cpu.mat_vec(executor.cpu_gate, qwen4_vk_hybrid_mat_weight(block.ffn_gate_shexp), row, work_scratch, pool)
+			qwen4_vk_hybrid_apply_cpu_lora(executor, executor.cpu_gate, row, block.ffn_gate_shexp, 1)
 			cpu.mat_vec(executor.cpu_up, qwen4_vk_hybrid_mat_weight(block.ffn_up_shexp), row, work_scratch, pool)
+			qwen4_vk_hybrid_apply_cpu_lora(executor, executor.cpu_up, row, block.ffn_up_shexp, 1)
 			cpu.swiglu(executor.cpu_swiglu, executor.cpu_gate, executor.cpu_up)
 			cpu.mat_vec(executor.cpu_down, qwen4_vk_hybrid_mat_weight(block.ffn_down_shexp), executor.cpu_swiglu, work_scratch, pool)
+			qwen4_vk_hybrid_apply_cpu_lora(executor, executor.cpu_down, executor.cpu_swiglu, block.ffn_down_shexp, 1)
 			copy(shared_out[token*width:][:width], executor.cpu_down[:width])
 		}
 	}
@@ -5051,6 +5265,11 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 		} else {
 			qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, executor.output_kernel, batch.output_gemm, cfg.vocab_size, width, tokens) or_return
 		}
+		qwen4_vk_hybrid_apply_output_lora(
+			executor, command,
+			&batch.head_b, 0, width,
+			&batch.logits_b, 0, cfg.vocab_size, tokens,
+		) or_return
 		if mode == .Verify {
 			vk.cmd_barrier_compute(command)
 			pipeline := &batch.argmax_pipe
@@ -5069,6 +5288,11 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 		}
 	} else if compute_logits {
 		qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, batch.output_gemv[tokens-1], cfg.vocab_size, width, 0) or_return
+		qwen4_vk_hybrid_apply_output_lora(
+			executor, command,
+			&batch.head_b, u64(tokens-1)*u64(width)*size_of(f32), width,
+			&executor.trunk_buffers.logits_buf, 0, cfg.vocab_size, 1,
+		) or_return
 	}
 	vk.cmd_barrier_host_read(command)
 	return .None

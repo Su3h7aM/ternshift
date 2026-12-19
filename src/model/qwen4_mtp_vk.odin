@@ -369,6 +369,14 @@ Qwen4_Mtp_Vk_State :: struct {
 	kv_batch_disabled:  bool,
 	ctx:                vk.Compute_Context,
 	ctx_owned:          bool,
+	// Borrowed executor LoRA runtime (or a test runtime). It is nil when no
+	// adapter is attached; the spec executor clears it on adapter swaps only
+	// after queues are drained.
+	lora:               ^Qwen4_Vk_LoRA_Runtime,
+	// Adapter identity that produced the MTP KV/indexer cache. A populated
+	// cache rejects a changed runtime or generation until `qwen4_mtp_vk_reset`.
+	lora_cache_runtime:    ^Qwen4_Vk_LoRA_Runtime,
+	lora_cache_generation: u64,
 	ready:              bool,
 	output_owned:       bool,
 	output_dtype:       tensor.DType,
@@ -649,6 +657,8 @@ qwen4_mtp_vk_reset :: proc(state: ^Qwen4_Mtp_Vk_State) {
 		state.pos = 0
 		state.kv_prefill_budget = {}
 		state.prefill_skipped = false
+		state.lora_cache_runtime = nil
+		state.lora_cache_generation = 0
 	}
 }
 
@@ -803,6 +813,11 @@ qwen4_mtp_vk_run_step :: proc(
 	if h_nextn_out != nil && len(h_nextn_out) != dims.hidden {
 		return {}, .Invalid_Argument
 	}
+	if !qwen4_mtp_vk_lora_cache_begin(state) ||
+	   !qwen4_mtp_vk_lora_eh_preflight(state, dims.streams) ||
+	   !qwen4_mtp_vk_lora_head_preflight(state, len(shortlist_ids)) {
+		return {}, .Invalid_Argument
+	}
 
 	state.err = .None
 	step_start := time.tick_now()
@@ -868,6 +883,7 @@ qwen4_mtp_vk_run_step :: proc(
 	}
 	block := &state.block
 	mtp_gemv_m(state, &cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
+	mtp_eh_proj_lora(state, &cmd, b.x_in, b.res, streams)
 	mtp_barrier(&cmd)
 	mtp_hc_premix(state, &cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(&cmd)
@@ -1004,7 +1020,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.ffn_layer), mtp_part(b.raw_ffn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
 	mtp_barrier(&cmd)
-	mtp_hc_premix(state, &cmd, {block.nextn_hc_head_down.dtype, block.nextn_hc_head_up.dtype}, b.norm_hc_head, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec)
+	mtp_hc_premix(state, &cmd, {block.nextn_hc_head_down.dtype, block.nextn_hc_head_up.dtype}, b.norm_hc_head, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec, head = true)
 	mtp_barrier(&cmd)
 
 	// The LM head, exact over the full vocabulary or over the shortlist.
@@ -1025,6 +1041,10 @@ qwen4_mtp_vk_run_step :: proc(
 			u32((shortlist_len+QWEN4_MTP_VK_ROWS_PER_LANE-1)/QWEN4_MTP_VK_ROWS_PER_LANE),
 			1,
 		)
+	}
+	if !qwen4_mtp_vk_lora_apply_output(state, &cmd, shortlist_len) {
+		vk.cmd_abandon_reuse(&cmd)
+		return {}, state.err
 	}
 	mtp_barrier(&cmd)
 	mtp_argmax_dispatch(state, &cmd, logit_count)
@@ -2239,6 +2259,7 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	mtp_barrier(cmd)
 	block := &state.block
 	mtp_gemv_m(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
+	mtp_eh_proj_lora(state, cmd, b.x_in, b.res, streams)
 	mtp_barrier(cmd)
 	mtp_hc_premix(state, cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(cmd)
@@ -2321,14 +2342,22 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	gpu := &state.gpu
 	embed_stride := dims.width
 	row_work := u64(dims.hidden) * u64(dims.width)
-	state.err = .None
-	state.submit.timing = &state.kv_prefill_timing
-	defer state.submit.timing = nil
 	// Batch the chunk when the batched KV pipelines are ready. Index-key cache
 	// rows are selected by the GEMM push constant, not by a binding offset, so
 	// no storage-buffer offset alignment is required.
 	batched := state.kv_batch.ready && !state.kv_batch_disabled
 	max_rows := batched ? QWEN4_MTP_KV_PREFILL_ROWS : QWEN4_MTP_KV_BATCH_MAX
+	prefill_tokens := dims.streams
+	if batched {
+		prefill_tokens = min(len(next_tokens), max_rows)*dims.streams
+	}
+	if !qwen4_mtp_vk_lora_cache_begin(state) ||
+	   !qwen4_mtp_vk_lora_eh_preflight(state, prefill_tokens) {
+		return .Invalid_Argument
+	}
+	state.err = .None
+	state.submit.timing = &state.kv_prefill_timing
+	defer state.submit.timing = nil
 	for offset := 0; offset < len(next_tokens); {
 		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work, max_rows)
 		raw := mtp_host_f32(gpu.raw_input, chunk*embed_stride)
@@ -2390,6 +2419,10 @@ qwen4_mtp_vk_append_kv_host :: proc(
 	gpu := &state.gpu
 	slot_stride := dims.hidden + dims.width
 	row_work := u64(dims.hidden) * u64(dims.width)
+	if !qwen4_mtp_vk_lora_cache_begin(state) ||
+	   !qwen4_mtp_vk_lora_eh_preflight(state, dims.streams) {
+		return .Invalid_Argument
+	}
 	state.err = .None
 	state.submit.timing = &state.kv_prefill_timing
 	defer state.submit.timing = nil
@@ -2497,12 +2530,23 @@ mtp_hc_premix :: proc(
 	norm, normed, down_w: vk.Buffer,
 	down_rows: int,
 	up_w, raw, proj, gate, mixed: vk.Buffer,
+	head := false,
 ) {
 	d := state.dims
 	mtp_hc_norm(state, cmd, state.bufs.res, norm, normed)
 	mtp_barrier(cmd)
-	fused_silu := qwen4_vk_hybrid_gemv_supports_fused_silu(dtypes[0], d.low_rank)
+	head_down_lora := head && qwen4_mtp_vk_lora_target_active(state, .Hc_Head_Down)
+	fused_silu := !head_down_lora && qwen4_vk_hybrid_gemv_supports_fused_silu(dtypes[0], d.low_rank)
 	mtp_gemv(state, cmd, dtypes[0], mtp_whole(down_w), mtp_whole(state.bufs.normed_down), mtp_whole(raw), down_rows, d.hidden, 0, d.low_rank if fused_silu else 0)
+	if head_down_lora {
+		raw_buf := raw
+		qwen4_mtp_vk_lora_apply(
+			state, cmd, .Hc_Head_Down,
+			&state.bufs.normed_down, 0, d.hidden,
+			&raw_buf, 0, d.low_rank,
+			1,
+		)
+	}
 	mtp_barrier(cmd)
 	up_input := mtp_part(raw, 0, u64(d.low_rank*size_of(f32)))
 	if !fused_silu {
@@ -2511,6 +2555,18 @@ mtp_hc_premix :: proc(
 		up_input = mtp_whole(proj)
 	}
 	mtp_gemv(state, cmd, dtypes[1], mtp_whole(up_w), up_input, mtp_whole(gate), d.hidden, d.low_rank, 0)
+	if head && qwen4_mtp_vk_lora_target_active(state, .Hc_Head_Up) {
+		raw_buf := raw
+		proj_buf := proj
+		gate_buf := gate
+		up_lora_src := &raw_buf if fused_silu else &proj_buf
+		qwen4_mtp_vk_lora_apply(
+			state, cmd, .Hc_Head_Up,
+			up_lora_src, 0, d.low_rank,
+			&gate_buf, 0, d.hidden,
+			1,
+		)
+	}
 	mtp_barrier(cmd)
 	mtp_hc_mix_gpu(state, cmd, gate, normed, mixed)
 	mtp_barrier(cmd)
@@ -2677,6 +2733,7 @@ qwen4_mtp_vk_record_kv_batch :: proc(
 	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, u32(count))
 	mtp_barrier(cmd)
 	mtp_gemm(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(kb.x_in), mtp_whole(kb.res), d.width, 2*d.width, count*d.streams)
+	mtp_eh_proj_lora(state, cmd, kb.x_in, kb.res, count*d.streams)
 	mtp_barrier(cmd)
 	norm_params := Qwen4_Mtp_Vk_HC_Params{op = 8, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
 	norm_binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(kb.res), mtp_whole(b.norm_hc_attn), dummy, dummy, mtp_whole(kb.normed), mtp_whole(kb.normed_down), dummy, dummy, dummy}

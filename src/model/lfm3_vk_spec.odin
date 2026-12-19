@@ -737,7 +737,7 @@ lfm3_vk_spec_record_verify :: proc(
 	m: int,
 	pos: int,
 	first_layer, end_layer: int,
-) {
+) -> LFM3_Vk_Error {
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
 
@@ -749,6 +749,10 @@ lfm3_vk_spec_record_verify :: proc(
 	for layer_index in first_layer ..< end_layer {
 		layer := &ex.layers[layer_index]
 		sets := &spec.layer_sets[layer_index]
+		name_buf: [64]u8
+		in_proj_lora := lfm3_vk_lora_targets(ex, layer_index, "shortconv.in_proj.weight")
+		gate_lora := lfm3_vk_lora_targets(ex, layer_index, "ffn_gate.weight")
+		up_lora := lfm3_vk_lora_targets(ex, layer_index, "ffn_up.weight")
 
 		if layer_index == 0 {
 			lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, m)
@@ -757,7 +761,7 @@ lfm3_vk_spec_record_verify :: proc(
 
 		switch layer.kind {
 		case .ShortConv:
-			if m >= 2 && sets.ds_proj_conv != 0 {
+			if m >= 2 && sets.ds_proj_conv != 0 && !in_proj_lora {
 				pipeline := &spec.gemv_proj_conv[m]
 				params, groups := lfm3_vk_in_proj_conv_plan(cfg.embedding_length, layer.shortconv_in_proj.cols, cfg.shortconv_l_cache)
 				vk.cmd_bind_pipeline(command, pipeline)
@@ -766,7 +770,19 @@ lfm3_vk_spec_record_verify :: proc(
 				vk.cmd_dispatch(command, groups, read_bytes = layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes)
 			} else {
 				lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_in_proj_g, layer.shortconv_in_proj, m)
-				vk.cmd_barrier_compute(command)
+				in_proj_lora_applied: bool
+				lfm3_vk_apply_lora_item(
+					ex, command,
+					lfm3_vk_lora_item(
+						ex,
+						lfm3_vk_lora_name(name_buf[:], layer_index, "shortconv.in_proj.weight"),
+						ex.acts.h, ex.acts.bcx, m,
+					),
+					&in_proj_lora_applied,
+				) or_return
+				if !in_proj_lora_applied {
+					vk.cmd_barrier_compute(command)
+				}
 				if spec.conv_snapshots.handle != 0 && spec.bcx_snapshots.handle != 0 {
 					lfm3_vk_spec_barrier_to_transfer(command)
 					lfm3_vk_spec_copy(
@@ -795,13 +811,48 @@ lfm3_vk_spec_record_verify :: proc(
 			}
 			vk.cmd_barrier_compute(command)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_out_proj_g, layer.shortconv_out_proj, m)
-			vk.cmd_barrier_compute(command)
+			out_proj_lora_applied: bool
+			lfm3_vk_apply_lora_item(
+				ex, command,
+				lfm3_vk_lora_item(
+					ex,
+					lfm3_vk_lora_name(name_buf[:], layer_index, "shortconv.out_proj.weight"),
+					ex.acts.q, ex.acts.m, m,
+				),
+				&out_proj_lora_applied,
+			) or_return
+			if !out_proj_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 		case .Full_Attn, .SWA_Attn:
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_q_g, layer.attn_q, m)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_k_g, layer.attn_k, m)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_v_g, layer.attn_v, m)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_gate_g, layer.attn_gate, m)
-			vk.cmd_barrier_compute(command)
+			attn_names: [4][64]u8
+			attn_lora := [4]LFM3_Vk_LoRA_Item{
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[0][:], layer_index, "attn_q.weight"),
+					ex.acts.h, ex.acts.q, m,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[1][:], layer_index, "attn_k.weight"),
+					ex.acts.h, ex.acts.k, m,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[2][:], layer_index, "attn_v.weight"),
+					ex.acts.h, ex.acts.v, m,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(attn_names[3][:], layer_index, "attn_gate.weight"),
+					ex.acts.h, ex.acts.attn_gate, m,
+				),
+			}
+			attn_lora_applied: bool
+			lfm3_vk_apply_lora_batch(ex, command, attn_lora[:], &attn_lora_applied) or_return
+			if !attn_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 
 			lfm3_vk_dispatch_qk_norm(ex, command, layer, m, pos)
 			vk.cmd_barrier_compute(command)
@@ -814,13 +865,25 @@ lfm3_vk_spec_record_verify :: proc(
 			}
 			vk.cmd_barrier_compute(command)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_attn_out_g, layer.attn_output, m)
-			vk.cmd_barrier_compute(command)
+			attn_out_lora_applied: bool
+			lfm3_vk_apply_lora_item(
+				ex, command,
+				lfm3_vk_lora_item(
+					ex,
+					lfm3_vk_lora_name(name_buf[:], layer_index, "attn_output.weight"),
+					ex.acts.attn_out, ex.acts.m, m,
+				),
+				&attn_out_lora_applied,
+			) or_return
+			if !attn_out_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 		}
 
 		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, m, layer.has_post_attention_norm, true)
 		vk.cmd_barrier_compute(command)
 
-		if m >= 2 && layer.ds_gate_up != 0 {
+		if m >= 2 && layer.ds_gate_up != 0 && !gate_lora && !up_lora {
 			pipeline := &spec.gemv_gate_up[m]
 			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
 			if layer.ffn_gate.cols % 256 == 0 && spec.gemv_gate_up_lds[m].pipeline != 0 {
@@ -835,13 +898,40 @@ lfm3_vk_spec_record_verify :: proc(
 		} else {
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_gate_g, layer.ffn_gate, m)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_up_g, layer.ffn_up, m)
-			vk.cmd_barrier_compute(command)
+			ffn_names: [2][64]u8
+			ffn_lora := [2]LFM3_Vk_LoRA_Item{
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(ffn_names[0][:], layer_index, "ffn_gate.weight"),
+					ex.acts.h2, ex.acts.gate, m,
+				),
+				lfm3_vk_lora_item(
+					ex, lfm3_vk_lora_name(ffn_names[1][:], layer_index, "ffn_up.weight"),
+					ex.acts.h2, ex.acts.up, m,
+				),
+			}
+			ffn_lora_applied: bool
+			lfm3_vk_apply_lora_batch(ex, command, ffn_lora[:], &ffn_lora_applied) or_return
+			if !ffn_lora_applied {
+				vk.cmd_barrier_compute(command)
+			}
 			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
 		}
 		vk.cmd_barrier_compute(command)
 
 		lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_down_g, layer.ffn_down, m)
-		vk.cmd_barrier_compute(command)
+		ffn_down_lora_applied: bool
+		lfm3_vk_apply_lora_item(
+			ex, command,
+			lfm3_vk_lora_item(
+				ex,
+				lfm3_vk_lora_name(name_buf[:], layer_index, "ffn_down.weight"),
+				ex.acts.buf, ex.acts.m2, m,
+			),
+			&ffn_down_lora_applied,
+		) or_return
+		if !ffn_down_lora_applied {
+			vk.cmd_barrier_compute(command)
+		}
 
 		lfm3_vk_dispatch_res_norm(
 			ex,
@@ -853,6 +943,7 @@ lfm3_vk_spec_record_verify :: proc(
 		)
 		vk.cmd_barrier_compute(command)
 	}
+	return .None
 }
 
 @(private)
@@ -861,16 +952,31 @@ lfm3_vk_spec_record_head :: proc(
 	spec: ^LFM3_Vk_Spec_State,
 	command: ^vk.Command,
 	m: int,
-) {
+) -> LFM3_Vk_Error {
 	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_norm(ex, command, spec.ds_final_norm, m)
 	vk.cmd_barrier_compute(command)
 
 	lfm3_vk_spec_dispatch_gemv_m(spec, command, spec.ds_lm_head, ex.output, m)
-	vk.cmd_barrier_compute(command)
+	output_lora := LFM3_Vk_LoRA_Item{
+		name       = "output.weight",
+		src_buf    = &spec.lm_in_buffer,
+		src_offset = 0,
+		src_stride = ex.cfg.embedding_length,
+		dst_buf    = &spec.verify_logits,
+		dst_offset = 0,
+		dst_stride = ex.cfg.vocab_size,
+		tokens     = m,
+	}
+	output_lora_applied: bool
+	lfm3_vk_apply_lora_item(ex, command, output_lora, &output_lora_applied) or_return
+	if !output_lora_applied {
+		vk.cmd_barrier_compute(command)
+	}
 
 	lfm3_vk_spec_dispatch_argmax(ex, command, spec.ds_argmax, m)
 	vk.cmd_barrier_host_read(command)
+	return .None
 }
 
 // lfm3_vk_spec_finish_slot reduces one verify row's argmax candidates on the
@@ -963,8 +1069,16 @@ lfm3_vk_spec_verify :: proc(
 		if command_err != .None {
 			return command_err
 		}
-		lfm3_vk_spec_record_verify(ex, spec, &command, m, pos, 0, ex.cfg.block_count)
-		lfm3_vk_spec_record_head(ex, spec, &command, m)
+		if record_err := lfm3_vk_spec_record_verify(
+			ex, spec, &command, m, pos, 0, ex.cfg.block_count,
+		); record_err != .None {
+			_ = lfm3_vk_discard_recording(ex)
+			return record_err
+		}
+		if record_err := lfm3_vk_spec_record_head(ex, spec, &command, m); record_err != .None {
+			_ = lfm3_vk_discard_recording(ex)
+			return record_err
+		}
 	}
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
@@ -976,9 +1090,15 @@ lfm3_vk_spec_verify :: proc(
 	recorded_next := false
 	if !ex.profile.enabled && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
-			lfm3_vk_spec_record_verify(ex, spec, &command, m, next_pos, 0, ex.cfg.block_count)
-			lfm3_vk_spec_record_head(ex, spec, &command, m)
-			recorded_next = true
+			verify_err := lfm3_vk_spec_record_verify(
+				ex, spec, &command, m, next_pos, 0, ex.cfg.block_count,
+			)
+			head_err := verify_err == .None ? lfm3_vk_spec_record_head(ex, spec, &command, m) : verify_err
+			if head_err == .None {
+				recorded_next = true
+			} else {
+				_ = lfm3_vk_discard_recording(ex)
+			}
 		}
 	}
 	if wait_err := lfm3_vk_wait(ex, slot, label = "LFM3 draft verify"); wait_err != .None {

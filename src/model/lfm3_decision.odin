@@ -104,7 +104,7 @@ lfm3_decision_forward :: proc(
 	if alloc_err != nil {
 		return nil, false
 	}
-	kernels := Kernels{readouts == 1 ? scratch : &batch.scratch, pool, readouts}
+	kernels := Kernels{readouts == 1 ? scratch : &batch.scratch, pool, readouts, weights.lora}
 	if project(&kernels, output, hidden, weights.output) != .None {
 		delete(output, allocator)
 		return nil, false
