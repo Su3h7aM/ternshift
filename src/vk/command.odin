@@ -5,6 +5,10 @@ import "core:fmt"
 import "core:time"
 import "vendor:vulkan"
 
+// MAX_LAYERS_PER_SUBMIT bounds how many transformer/encoder layers a batched,
+// prefill, or encoder command buffer should record before slicing.
+MAX_LAYERS_PER_SUBMIT :: 4
+
 // A primary command buffer being recorded. One Command is one submission: begin
 // it, record work, then either end_and_submit or cancel it.
 Command :: struct {
@@ -12,12 +16,88 @@ Command :: struct {
 	buffer: vulkan.CommandBuffer,
 	layout: vulkan.PipelineLayout,
 	active: bool,
+	layer_count: int,
 	profile_name: string,
 	skip_indirect_timestamps: bool,
 	// Open `cmd_begin_conditional` blocks. Metrics record no timestamps, query
 	// resets or barriers while it is positive: RADV on GFX8 hangs when those
 	// sit inside conditional rendering.
 	conditional_depth: int,
+}
+
+// cmd_slice_layers computes a layer-slice size bounded by `preferred` and
+// `MAX_LAYERS_PER_SUBMIT`, widening only when needed so `total_layers` fits
+// within `max_slices` command buffers.
+cmd_slice_layers :: proc(total_layers, preferred, max_slices: int) -> int {
+	if total_layers <= 0 || max_slices <= 0 {
+		return 1
+	}
+	cap := min(max(preferred, 1), MAX_LAYERS_PER_SUBMIT)
+	minimum := (total_layers + max_slices - 1) / max_slices
+	return max(cap, minimum)
+}
+
+// cmd_record_layer notes one layer recorded into `command`. In debug builds it
+// warns when a single submission exceeds `cap` (defaults to
+// MAX_LAYERS_PER_SUBMIT).
+cmd_record_layer :: proc(command: ^Command, cap := MAX_LAYERS_PER_SUBMIT, label := "") {
+	if command == nil {
+		return
+	}
+	command.layer_count += 1
+	when ODIN_DEBUG {
+		if cap > 0 && command.layer_count == cap + 1 {
+			fmt.eprintfln("vk: submit %q exceeded layer cap (%d > %d)", label, command.layer_count, cap)
+		}
+	}
+}
+
+// submit_guard_begin enables per-submission fence timing on `ctx`.
+submit_guard_begin :: proc(ctx: ^Compute_Context) -> Vk_Error {
+	if ctx == nil || ctx.device == nil {
+		return .Device_Unsupported
+	}
+	submit_guard_end(ctx)
+	fence_info := vulkan.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
+	fence: vulkan.Fence
+	result := vulkan.CreateFence(ctx.device, &fence_info, nil, &fence)
+	ctx.last_result = result
+	if result != .SUCCESS {
+		return .Submit_Failed
+	}
+	ctx.submit_guard = Submit_Guard{enabled = true, fence = fence}
+	return .None
+}
+
+// submit_guard_reset clears recorded counters while keeping the guard active.
+submit_guard_reset :: proc(ctx: ^Compute_Context) {
+	if ctx == nil {
+		return
+	}
+	ctx.submit_guard.submits = 0
+	ctx.submit_guard.max_ns = 0
+	ctx.submit_guard.max_label = ""
+	ctx.submit_guard.submit_start = {}
+}
+
+// submit_guard_end disables per-submission timing and frees its fence.
+submit_guard_end :: proc(ctx: ^Compute_Context) {
+	if ctx == nil {
+		return
+	}
+	if ctx.submit_guard.fence != 0 && ctx.device != nil {
+		vulkan.DestroyFence(ctx.device, ctx.submit_guard.fence, nil)
+	}
+	ctx.submit_guard = {}
+}
+
+@(private)
+submit_guard_note :: proc(ctx: ^Compute_Context, ns: u64, label: string) {
+	ctx.submit_guard.submits += 1
+	if ns > ctx.submit_guard.max_ns {
+		ctx.submit_guard.max_ns = ns
+		ctx.submit_guard.max_label = label
+	}
 }
 
 // Allocates a one-shot command buffer and starts recording.
@@ -620,7 +700,42 @@ cmd_submit_chain_wait :: proc(
 	}
 	// Queue each slice as its own short submission. The final slice carries the
 	// fence, so one wait covers the ordered chain while the GPU scheduler sees
-	// small jobs instead of one long submission.
+	// small jobs instead of one long submission. When submit_guard is enabled,
+	// each slice is waited and timed individually to measure its real GPU cost.
+	if ctx.submit_guard.enabled && ctx.submit_guard.fence != 0 {
+		ctx.submit_guard.in_chain = true
+		defer ctx.submit_guard.in_chain = false
+		guard_fence := ctx.submit_guard.fence
+		for index in 0 ..< len(buffers) {
+			submitted := buffers[index]
+			submission := [1]vulkan.SubmitInfo {
+				{sType = .SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &submitted},
+			}
+			result = vulkan.ResetFences(ctx.device, 1, &guard_fence)
+			ctx.last_result = result
+			if result != .SUCCESS {
+				return submission_error(ctx, result)
+			}
+			started := time.tick_now()
+			result = queue_submit_batch(ctx, ctx.queue, submission[:], guard_fence)
+			ctx.last_result = result
+			if result != .SUCCESS {
+				return submission_error(ctx, result)
+			}
+			err := wait_for_submission(ctx, &guard_fence, label)
+			elapsed := u64(time.duration_nanoseconds(time.tick_since(started)))
+			submit_guard_note(ctx, elapsed, label)
+			if err != .None {
+				return err
+			}
+			result = vulkan.ResetFences(ctx.device, 1, &guard_fence)
+			ctx.last_result = result
+			if result != .SUCCESS {
+				return submission_error(ctx, result)
+			}
+		}
+		return .None
+	}
 	for index in 0 ..< len(buffers) {
 		submitted := buffers[index]
 		submission := [1]vulkan.SubmitInfo {

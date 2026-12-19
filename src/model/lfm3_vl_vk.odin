@@ -18,7 +18,6 @@ import "core:strings"
 import "vendor:vulkan"
 import cpu "../cpu"
 import mmproj "../mmproj"
-import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -259,50 +258,7 @@ vision_vk_upload_weights :: proc(v: ^Vision_Vk, slots: []Tensor_Slot) -> LFM3_Vk
 	}
 	defer vk.destroy_buffer(v.ctx, &staging)
 	for slot in slots {
-		if len(slot.data) == 0 {
-			continue
-		}
-		if slot.dtype == .Q8_0 {
-			if _, ok := quant.q8_0_gpu_byte_size(len(slot.data)); !ok {
-				return .Transfer_Failed
-			}
-			per_chunk := int(staging.size) / quant.Q8_0_GPU_BLOCK_BYTES
-			if per_chunk <= 0 {
-				return .Transfer_Failed
-			}
-			blocks := len(slot.data) / size_of(quant.Block_Q8_0)
-			raw_stride := size_of(quant.Block_Q8_0)
-			for first := 0; first < blocks; first += per_chunk {
-				count := min(per_chunk, blocks - first)
-				src := slot.data[first*raw_stride:(first+count)*raw_stride]
-				dst := (cast([^]u8)staging.mapped)[:count*quant.Q8_0_GPU_BLOCK_BYTES]
-				if !quant.repack_q8_0_for_gpu_into(dst, src) {
-					return .Transfer_Failed
-				}
-				if vk.copy_buffer(
-					v.ctx,
-					&v.weight_buffer,
-					&staging,
-					u64(count*quant.Q8_0_GPU_BLOCK_BYTES),
-					slot.offset+u64(first*quant.Q8_0_GPU_BLOCK_BYTES),
-					0,
-				) != .None {
-					return .Transfer_Failed
-				}
-			}
-			continue
-		}
-		src := slot.data
-		written := u64(0)
-		for len(src) > 0 {
-			size := min(len(src), int(staging.size))
-			mem.copy(staging.mapped, raw_data(src), size)
-			if vk.copy_buffer(v.ctx, &v.weight_buffer, &staging, u64(size), slot.offset+written, 0) != .None {
-				return .Transfer_Failed
-			}
-			src = src[size:]
-			written += u64(size)
-		}
+		lfm3_vk_upload_slot_to(v.ctx, &v.weight_buffer, &staging, slot) or_return
 	}
 	return .None
 }
@@ -1047,6 +1003,7 @@ vision_vk_record_block :: proc(
 	b := &v.blocks[block_index]
 	n := v.n_embd
 	ff := v.n_ff
+	vk.cmd_record_layer(command, label = "vision")
 
 	if block_index == 0 {
 		vision_vk_norm_rms_set(v, command, b.ds_ln1, n_tok, n) or_return
@@ -1277,9 +1234,7 @@ vision_vk_encode :: proc(
 	// and submit the chain behind one final fence wait so neither Performance
 	// submits all blocks at once nor Balanced stalls on a fence per slice.
 	max_block_slices := LFM3_VK_PASS_SLICE_MAX - 2
-	slice_blocks := VISION_VK_BALANCED_BLOCKS
-	minimum := (len(v.blocks) + max_block_slices - 1) / max_block_slices
-	slice_blocks = max(slice_blocks, minimum)
+	slice_blocks := vk.cmd_slice_layers(len(v.blocks), VISION_VK_BALANCED_BLOCKS, max_block_slices)
 	submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
 	ended := 0
 

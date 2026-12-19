@@ -1502,11 +1502,17 @@ lfm3_vk_create_cached_buffer :: proc(
 	return buffer, .None
 }
 
+// lfm3_vk_upload_slot_to streams one tensor slot into `target` through
+// `staging`, repacking Q8_0 blocks into the 36-byte GPU layout (value-exact).
+// When `release_mapped` is true and the slot points at a file mapping, raw
+// pages are handed back as they are consumed.
 @(private)
-lfm3_vk_upload_slot :: proc(
-	ex: ^LFM3_Vk_Executor,
+lfm3_vk_upload_slot_to :: proc(
+	ctx: ^vk.Compute_Context,
+	target: ^vk.Buffer,
 	staging: ^vk.Buffer,
 	slot: Tensor_Slot,
+	release_mapped := false,
 ) -> LFM3_Vk_Error {
 	if len(slot.data) == 0 {
 		return .None
@@ -1515,17 +1521,41 @@ lfm3_vk_upload_slot :: proc(
 		return .Transfer_Failed
 	}
 	if slot.dtype == .Q8_0 {
-		return lfm3_vk_upload_q8_slot(ex, staging, slot)
+		_, ok := quant.q8_0_gpu_byte_size(len(slot.data))
+		if !ok {
+			return .Transfer_Failed
+		}
+		per_chunk := int(staging.size) / quant.Q8_0_GPU_BLOCK_BYTES
+		if per_chunk <= 0 {
+			return .Transfer_Failed
+		}
+		blocks := len(slot.data) / size_of(quant.Block_Q8_0)
+		raw_stride := size_of(quant.Block_Q8_0)
+		for first := 0; first < blocks; first += per_chunk {
+			count := min(per_chunk, blocks - first)
+			src := slot.data[first * raw_stride:(first + count) * raw_stride]
+			dst := slice.from_ptr((^u8)(staging.mapped), count * quant.Q8_0_GPU_BLOCK_BYTES)
+			if !quant.repack_q8_0_for_gpu_into(dst, src) {
+				return .Transfer_Failed
+			}
+			if vk.copy_buffer(ctx, target, staging, u64(count * quant.Q8_0_GPU_BLOCK_BYTES), slot.offset + u64(first * quant.Q8_0_GPU_BLOCK_BYTES), 0) != .None {
+				return .Transfer_Failed
+			}
+			if release_mapped && slot.mapped {
+				lfm3_vk_release_pages(src)
+			}
+		}
+		return .None
 	}
 	src := slot.data
 	written := u64(0)
 	for len(src) > 0 {
 		size := min(len(src), int(staging.size))
 		mem.copy(staging.mapped, raw_data(src), size)
-		if vk.copy_buffer(&ex.ctx, &ex.weight_buffer, staging, u64(size), slot.offset + written, 0) != .None {
+		if vk.copy_buffer(ctx, target, staging, u64(size), slot.offset + written, 0) != .None {
 			return .Transfer_Failed
 		}
-		if slot.mapped {
+		if release_mapped && slot.mapped {
 			lfm3_vk_release_pages(src[:size])
 		}
 		src = src[size:]
@@ -1534,40 +1564,13 @@ lfm3_vk_upload_slot :: proc(
 	return .None
 }
 
-// lfm3_vk_upload_q8_slot streams one Q8_0 slot into the weight arena in
-// the 36-byte GPU block layout, repacking whole blocks through staging
-// and handing mapped pages back as their raw bytes are consumed.
 @(private)
-lfm3_vk_upload_q8_slot :: proc(
+lfm3_vk_upload_slot :: proc(
 	ex: ^LFM3_Vk_Executor,
 	staging: ^vk.Buffer,
 	slot: Tensor_Slot,
 ) -> LFM3_Vk_Error {
-	_, ok := quant.q8_0_gpu_byte_size(len(slot.data))
-	if !ok {
-		return .Transfer_Failed
-	}
-	per_chunk := int(staging.size) / quant.Q8_0_GPU_BLOCK_BYTES
-	if per_chunk <= 0 {
-		return .Transfer_Failed
-	}
-	blocks := len(slot.data) / size_of(quant.Block_Q8_0)
-	raw_stride := size_of(quant.Block_Q8_0)
-	for first := 0; first < blocks; first += per_chunk {
-		count := min(per_chunk, blocks - first)
-		src := slot.data[first * raw_stride:(first + count) * raw_stride]
-		dst := slice.from_ptr((^u8)(staging.mapped), count * quant.Q8_0_GPU_BLOCK_BYTES)
-		if !quant.repack_q8_0_for_gpu_into(dst, src) {
-			return .Transfer_Failed
-		}
-		if vk.copy_buffer(&ex.ctx, &ex.weight_buffer, staging, u64(count * quant.Q8_0_GPU_BLOCK_BYTES), slot.offset + u64(first * quant.Q8_0_GPU_BLOCK_BYTES), 0) != .None {
-			return .Transfer_Failed
-		}
-		if slot.mapped {
-			lfm3_vk_release_pages(src)
-		}
-	}
-	return .None
+	return lfm3_vk_upload_slot_to(&ex.ctx, &ex.weight_buffer, staging, slot, release_mapped = true)
 }
 
 // lfm3_vk_assign_slot gives one tensor a 256-byte aligned range of the weight
@@ -3511,7 +3514,9 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 	ff := cfg.feed_forward_length
 
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
+	layer_cap := tokens > 1 ? vk.MAX_LAYERS_PER_SUBMIT : cfg.block_count
 	for layer_index in first_layer ..< last_layer {
+		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3")
 		layer := &ex.layers[layer_index]
 
 		// h = rms_norm(x, attn_norm) of the first layer; the fused tail of every
@@ -3991,6 +3996,7 @@ lfm3_vk_run_step :: proc(
 		if score_rows == 0 {
 			slice_layers = ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_WIDE_PREFILL_LAYERS
 		}
+		slice_layers = vk.cmd_slice_layers(ex.cfg.block_count, slice_layers, ex.cfg.block_count)
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count, slice_layers)
 			cur_sample := &ex.prefill_timing[slot]

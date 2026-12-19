@@ -130,9 +130,8 @@ lfm3_vk_decision_run :: proc(
 	// Record the whole pass, including the ShortConv reset and the readout
 	// gather/norm/LM head, as a chain of short layer-slice submissions.
 	balanced := ex.ctx.low_priority
-	slice_layers := balanced ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_PERFORMANCE_PASS_LAYERS
-	minimum := (ex.cfg.block_count + LFM3_VK_PASS_SLICE_MAX - 1) / LFM3_VK_PASS_SLICE_MAX
-	slice_layers = max(slice_layers, minimum)
+	preferred := balanced ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_PERFORMANCE_PASS_LAYERS
+	slice_layers := vk.cmd_slice_layers(ex.cfg.block_count, preferred, LFM3_VK_PASS_SLICE_MAX)
 	slice_count := (ex.cfg.block_count + slice_layers - 1) / slice_layers
 	submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
 	ended := 0

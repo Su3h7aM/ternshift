@@ -3,6 +3,7 @@ package vk
 import "core:dynlib"
 import "core:fmt"
 import "core:strings"
+import "core:time"
 import "vendor:vulkan"
 
 // Highest number of physical devices considered at init; a machine with more
@@ -150,6 +151,19 @@ Compute_Context :: struct {
 	pipeline_cache_path:         string,
 	pipelines_created:           int,
 	disk_cache_disabled:         bool,
+	submit_guard:                Submit_Guard,
+}
+
+// Submit_Guard records per-submission fence latency when enabled (used by
+// tests to catch overly long GPU submissions before they risk a ring timeout).
+Submit_Guard :: struct {
+	enabled:      bool,
+	in_chain:     bool,
+	fence:        vulkan.Fence,
+	submit_start: time.Tick,
+	submits:      u64,
+	max_ns:       u64,
+	max_label:    string,
 }
 
 // Init_Options is the optional policy a caller asks the context for. The zero

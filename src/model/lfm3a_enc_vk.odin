@@ -35,15 +35,6 @@ LFM3A_VK_KV_RING_MASK :: u32(LFM3A_VK_KV_ROWS - 1)
 LFM3A_VK_MIN_EMB_ROWS :: 2048
 
 @(private)
-A_Tensor :: struct {
-	offset: u64,
-	bytes:  u64,
-	rows:   int,
-	cols:   int,
-	dtype:  tensor.DType,
-}
-
-@(private)
 LFM3A_Vk_Transpose_Params :: struct #packed {
 	batch: u32,
 	rows:  u32,
@@ -65,23 +56,23 @@ LFM3A_Vk_Pipelines :: struct {
 @(private)
 LFM3A_Vk_Block :: struct {
 	is_conv:     bool,
-	ln1:         A_Tensor,
-	ln2:         A_Tensor,
-	conv_pw1:    A_Tensor,
-	conv_pw2:    A_Tensor,
-	conv_dw:     A_Tensor,
-	attn_q:      A_Tensor,
-	attn_k:      A_Tensor,
-	attn_v:      A_Tensor,
-	attn_out:    A_Tensor,
-	q_norm:      A_Tensor,
-	k_norm:      A_Tensor,
-	ffn_gate:    A_Tensor,
-	ffn_up:      A_Tensor,
-	ffn_down:    A_Tensor,
+	ln1:         Gpu_Tensor,
+	ln2:         Gpu_Tensor,
+	conv_pw1:    Gpu_Tensor,
+	conv_pw2:    Gpu_Tensor,
+	conv_dw:     Gpu_Tensor,
+	attn_q:      Gpu_Tensor,
+	attn_k:      Gpu_Tensor,
+	attn_v:      Gpu_Tensor,
+	attn_out:    Gpu_Tensor,
+	q_norm:      Gpu_Tensor,
+	k_norm:      Gpu_Tensor,
+	ffn_gate:    Gpu_Tensor,
+	ffn_up:      Gpu_Tensor,
+	ffn_down:    Gpu_Tensor,
 	conv_state:  u64,
-	k_cache:     A_Tensor,
-	v_cache:     A_Tensor,
+	k_cache:     Gpu_Tensor,
+	v_cache:     Gpu_Tensor,
 	n_head_kv:   int,
 	ds_ln1:      vulkan.DescriptorSet,
 	ds_res_mid:  vulkan.DescriptorSet,
@@ -138,27 +129,27 @@ LFM3A_Vk_State :: struct {
 	blocks: []LFM3A_Vk_Block,
 	pipes:  LFM3A_Vk_Pipelines,
 
-	conv_w: [7]A_Tensor,
-	conv_b: [7]A_Tensor,
-	pre_out:   A_Tensor,
-	pre_out_b: A_Tensor,
-	post_ln:   A_Tensor,
-	mm0_w:     A_Tensor,
-	mm0_b:     A_Tensor,
-	mm1:       A_Tensor,
-	mm1_b:     A_Tensor,
-	mm3:       A_Tensor,
-	mm3_b:     A_Tensor,
+	conv_w: [7]Gpu_Tensor,
+	conv_b: [7]Gpu_Tensor,
+	pre_out:   Gpu_Tensor,
+	pre_out_b: Gpu_Tensor,
+	post_ln:   Gpu_Tensor,
+	mm0_w:     Gpu_Tensor,
+	mm0_b:     Gpu_Tensor,
+	mm1:       Gpu_Tensor,
+	mm1_b:     Gpu_Tensor,
+	mm3:       Gpu_Tensor,
+	mm3_b:     Gpu_Tensor,
 
 	// Activation arena views (offsets in act_buffer).
-	s0, d1, s1, d2, s2, flat: A_Tensor,
-	mel_t:                    A_Tensor,
-	x, x_tmp, h, m, h2, m2:  A_Tensor,
-	q, k, v, attn_out:       A_Tensor,
-	bcx, gate, up, buf, mid: A_Tensor,
+	s0, d1, s1, d2, s2, flat: Gpu_Tensor,
+	mel_t:                    Gpu_Tensor,
+	x, x_tmp, h, m, h2, m2:   Gpu_Tensor,
+	q, k, v, attn_out:        Gpu_Tensor,
+	bcx, gate, up, buf, mid:  Gpu_Tensor,
 
 	// Host-visible streaming states in conv_buffer.
-	left0, left1, left2: A_Tensor,
+	left0, left1, left2: Gpu_Tensor,
 
 	ds_conv0, ds_silu0, ds_conv2, ds_gemm3, ds_bias3: vulkan.DescriptorSet,
 	ds_conv5, ds_gemm6, ds_bias6, ds_transpose:       vulkan.DescriptorSet,
@@ -169,12 +160,12 @@ LFM3A_Vk_State :: struct {
 }
 
 @(private)
-lfm3a_vk_ws :: proc(a: ^LFM3A_Vk_State, t: A_Tensor) -> vk.Buffer_Range {
+lfm3a_vk_ws :: proc(a: ^LFM3A_Vk_State, t: Gpu_Tensor) -> vk.Buffer_Range {
 	return {buffer = &a.weight_buffer, offset = t.offset, size = max(t.bytes, 4)}
 }
 
 @(private)
-lfm3a_vk_as :: proc(a: ^LFM3A_Vk_State, t: A_Tensor) -> vk.Buffer_Range {
+lfm3a_vk_as :: proc(a: ^LFM3A_Vk_State, t: Gpu_Tensor) -> vk.Buffer_Range {
 	return {buffer = &a.act_buffer, offset = t.offset, size = max(t.bytes, 4)}
 }
 
@@ -220,14 +211,12 @@ lfm3a_vk_weight_slot :: proc(
 	data: []u8,
 	rows, cols: int,
 	dtype: tensor.DType,
-	out: ^A_Tensor,
+	out: ^Gpu_Tensor,
 ) {
 	if len(data) == 0 {
 		return
 	}
-	gpu: Gpu_Tensor
-	lfm3_vk_assign_slot(slots, cursor, data, rows, cols, dtype, &gpu, false)
-	out^ = A_Tensor{offset = gpu.offset, bytes = gpu.bytes, rows = gpu.rows, cols = gpu.cols, dtype = gpu.dtype}
+	lfm3_vk_assign_slot(slots, cursor, data, rows, cols, dtype, out, false)
 }
 
 @(private)
@@ -235,7 +224,7 @@ lfm3a_vk_assign_vec :: proc(
 	slots: ^[dynamic]Tensor_Slot,
 	cursor: ^u64,
 	data: []f32,
-	out: ^A_Tensor,
+	out: ^Gpu_Tensor,
 ) {
 	if len(data) == 0 {
 		return
@@ -244,76 +233,16 @@ lfm3a_vk_assign_vec :: proc(
 }
 
 @(private)
-LFM3A_Mat :: struct {
-	data:  []u8,
-	dtype: tensor.DType,
-	rows:  int,
-	cols:  int,
-}
-
-@(private)
 lfm3a_vk_mat :: proc(
 	slots: ^[dynamic]Tensor_Slot,
 	cursor: ^u64,
-	m: LFM3A_Mat,
-	out: ^A_Tensor,
+	m: cpu.Mat_Weight,
+	out: ^Gpu_Tensor,
 ) -> bool {
 	if m.rows <= 0 || m.cols <= 0 || len(m.data) == 0 {
 		return false
 	}
 	lfm3a_vk_weight_slot(slots, cursor, m.data, m.rows, m.cols, m.dtype, out)
-	return true
-}
-
-@(private)
-lfm3a_vk_upload_slot :: proc(
-	ctx: ^vk.Compute_Context,
-	target: ^vk.Buffer,
-	staging: ^vk.Buffer,
-	slot: Tensor_Slot,
-) -> bool {
-	if len(slot.data) == 0 {
-		return true
-	}
-	if staging.mapped == nil {
-		return false
-	}
-	if slot.dtype == .Q8_0 {
-		_, ok := quant.q8_0_gpu_byte_size(len(slot.data))
-		if !ok {
-			return false
-		}
-		per_chunk := int(staging.size) / quant.Q8_0_GPU_BLOCK_BYTES
-		if per_chunk <= 0 {
-			return false
-		}
-		blocks := len(slot.data) / size_of(quant.Block_Q8_0)
-		raw_stride := size_of(quant.Block_Q8_0)
-		for first := 0; first < blocks; first += per_chunk {
-			count := min(per_chunk, blocks - first)
-			src := slot.data[first * raw_stride:(first + count) * raw_stride]
-			dst := slice.from_ptr((^u8)(staging.mapped), count * quant.Q8_0_GPU_BLOCK_BYTES)
-			if !quant.repack_q8_0_for_gpu_into(dst, src) {
-				return false
-			}
-			if vk.copy_buffer(ctx, target, staging, u64(count * quant.Q8_0_GPU_BLOCK_BYTES),
-				slot.offset + u64(first * quant.Q8_0_GPU_BLOCK_BYTES), 0) != .None {
-				return false
-			}
-		}
-		return true
-	}
-	src := slot.data
-	written := u64(0)
-	for len(src) > 0 {
-		size := min(len(src), int(staging.size))
-		mem.copy(staging.mapped, raw_data(src), size)
-		if vk.copy_buffer(ctx, target, staging, u64(size), slot.offset + written, 0) != .None {
-			return false
-		}
-		src = src[size:]
-		written += u64(size)
-	}
 	return true
 }
 
@@ -380,12 +309,12 @@ lfm3a_vk_gemm_pipe :: proc(ex: ^LFM3_Vk_Executor, dtype: tensor.DType) -> (pipel
 }
 
 @(private)
-lfm3a_vk_alloc_act :: proc(cursor: ^u64, rows, cols: int) -> A_Tensor {
+lfm3a_vk_alloc_act :: proc(cursor: ^u64, rows, cols: int) -> Gpu_Tensor {
 	bytes := u64(rows) * u64(cols) * u64(size_of(f32))
 	cursor^ = lfm3_vk_align_up(cursor^, 256)
 	offset := cursor^
 	cursor^ += lfm3_vk_align_up(bytes, 256)
-	return A_Tensor{offset = offset, bytes = bytes, rows = rows, cols = cols, dtype = .F32}
+	return Gpu_Tensor{offset = offset, bytes = bytes, rows = rows, cols = cols, dtype = .F32}
 }
 
 @(private)
@@ -417,7 +346,7 @@ lfm3a_vk_matmul :: proc(
 	ex: ^LFM3_Vk_Executor,
 	command: ^vk.Command,
 	set: vulkan.DescriptorSet,
-	weight: A_Tensor,
+	weight: Gpu_Tensor,
 	tokens: int,
 ) -> LFM3_Vk_Error {
 	pipeline := lfm3a_vk_gemm_pipe(ex, weight.dtype) or_return
@@ -659,7 +588,7 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 		}
 		lfm3a_vk_assign_vec(&slots, &cursor, w.conv_b[index], &a.conv_b[index])
 	}
-	if !lfm3a_vk_mat(&slots, &cursor, LFM3A_Mat{data = w.pre_out.data, dtype = w.pre_out.dtype, rows = w.pre_out.rows, cols = w.pre_out.cols}, &a.pre_out) {
+	if !lfm3a_vk_mat(&slots, &cursor, w.pre_out, &a.pre_out) {
 		return .Weights_Load
 	}
 	used[w.pre_out.dtype] = true
@@ -667,8 +596,8 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 	lfm3a_vk_assign_vec(&slots, &cursor, w.post_ln, &a.post_ln)
 	lfm3a_vk_assign_vec(&slots, &cursor, w.mm0_w, &a.mm0_w)
 	lfm3a_vk_assign_vec(&slots, &cursor, w.mm0_b, &a.mm0_b)
-	if !lfm3a_vk_mat(&slots, &cursor, LFM3A_Mat{data = w.mm1.data, dtype = w.mm1.dtype, rows = w.mm1.rows, cols = w.mm1.cols}, &a.mm1) ||
-	   !lfm3a_vk_mat(&slots, &cursor, LFM3A_Mat{data = w.mm3.data, dtype = w.mm3.dtype, rows = w.mm3.rows, cols = w.mm3.cols}, &a.mm3) {
+	if !lfm3a_vk_mat(&slots, &cursor, w.mm1, &a.mm1) ||
+	   !lfm3a_vk_mat(&slots, &cursor, w.mm3, &a.mm3) {
 		return .Weights_Load
 	}
 	used[w.mm1.dtype] = true
@@ -682,9 +611,9 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 	}
 	conv_cursor := u64(0)
 	// Left columns of the three stride-2 stages in the host-visible state buffer.
-	a.left0 = A_Tensor{offset = 0, bytes = u64(mmproj.MEL_BINS) * 4, dtype = .F32}
-	a.left1 = A_Tensor{offset = lfm3_vk_align_up(a.left0.bytes, 256), bytes = u64(mmproj.MEL_BINS/2) * u64(LFM3A_VK_CONV_CH) * 4, dtype = .F32}
-	a.left2 = A_Tensor{offset = lfm3_vk_align_up(a.left1.offset + a.left1.bytes, 256), bytes = u64(mmproj.MEL_BINS/4) * u64(LFM3A_VK_CONV_CH) * 4, dtype = .F32}
+	a.left0 = Gpu_Tensor{offset = 0, bytes = u64(mmproj.MEL_BINS) * 4, dtype = .F32}
+	a.left1 = Gpu_Tensor{offset = lfm3_vk_align_up(a.left0.bytes, 256), bytes = u64(mmproj.MEL_BINS/2) * u64(LFM3A_VK_CONV_CH) * 4, dtype = .F32}
+	a.left2 = Gpu_Tensor{offset = lfm3_vk_align_up(a.left1.offset + a.left1.bytes, 256), bytes = u64(mmproj.MEL_BINS/4) * u64(LFM3A_VK_CONV_CH) * 4, dtype = .F32}
 	conv_cursor = lfm3_vk_align_up(a.left2.offset + a.left2.bytes, 256)
 	kv_cursor := u64(0)
 	for i in 0 ..< a.n_layer {
@@ -693,20 +622,17 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 		b.is_conv = src.is_conv
 		lfm3a_vk_assign_vec(&slots, &cursor, src.ln1, &b.ln1)
 		lfm3a_vk_assign_vec(&slots, &cursor, src.ln2, &b.ln2)
-		mat_of :: proc(m: cpu.Mat_Weight) -> LFM3A_Mat {
-			return LFM3A_Mat{data = m.data, dtype = m.dtype, rows = m.rows, cols = m.cols}
-		}
-		if !lfm3a_vk_mat(&slots, &cursor, mat_of(src.ffn_gate), &b.ffn_gate) ||
-		   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.ffn_up), &b.ffn_up) ||
-		   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.ffn_down), &b.ffn_down) {
+		if !lfm3a_vk_mat(&slots, &cursor, src.ffn_gate, &b.ffn_gate) ||
+		   !lfm3a_vk_mat(&slots, &cursor, src.ffn_up, &b.ffn_up) ||
+		   !lfm3a_vk_mat(&slots, &cursor, src.ffn_down, &b.ffn_down) {
 			return .Weights_Load
 		}
 		used[src.ffn_gate.dtype] = true
 		used[src.ffn_up.dtype] = true
 		used[src.ffn_down.dtype] = true
 		if src.is_conv {
-			if !lfm3a_vk_mat(&slots, &cursor, mat_of(src.conv_pw1), &b.conv_pw1) ||
-			   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.conv_pw2), &b.conv_pw2) {
+			if !lfm3a_vk_mat(&slots, &cursor, src.conv_pw1, &b.conv_pw1) ||
+			   !lfm3a_vk_mat(&slots, &cursor, src.conv_pw2, &b.conv_pw2) {
 				return .Weights_Load
 			}
 			used[src.conv_pw1.dtype] = true
@@ -715,10 +641,10 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 			b.conv_state = conv_cursor
 			conv_cursor = lfm3_vk_align_up(conv_cursor + u64(a.l_cache - 1) * u64(a.n_embd) * u64(size_of(f32)), 256)
 		} else {
-			if !lfm3a_vk_mat(&slots, &cursor, mat_of(src.attn_q), &b.attn_q) ||
-			   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.attn_k), &b.attn_k) ||
-			   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.attn_v), &b.attn_v) ||
-			   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.attn_out), &b.attn_out) {
+			if !lfm3a_vk_mat(&slots, &cursor, src.attn_q, &b.attn_q) ||
+			   !lfm3a_vk_mat(&slots, &cursor, src.attn_k, &b.attn_k) ||
+			   !lfm3a_vk_mat(&slots, &cursor, src.attn_v, &b.attn_v) ||
+			   !lfm3a_vk_mat(&slots, &cursor, src.attn_out, &b.attn_out) {
 				return .Weights_Load
 			}
 			used[src.attn_q.dtype] = true
@@ -730,10 +656,10 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 			b.n_head_kv = a.n_head_kv
 			row_bytes := u64(a.kv_dim) * 2
 			kv_cursor = lfm3_vk_align_up(kv_cursor, 256)
-			b.k_cache = A_Tensor{offset = kv_cursor, bytes = u64(LFM3A_VK_KV_ROWS) * row_bytes, rows = LFM3A_VK_KV_ROWS, cols = a.kv_dim, dtype = .F16}
+			b.k_cache = Gpu_Tensor{offset = kv_cursor, bytes = u64(LFM3A_VK_KV_ROWS) * row_bytes, rows = LFM3A_VK_KV_ROWS, cols = a.kv_dim, dtype = .F16}
 			kv_cursor += b.k_cache.bytes
 			kv_cursor = lfm3_vk_align_up(kv_cursor, 256)
-			b.v_cache = A_Tensor{offset = kv_cursor, bytes = u64(LFM3A_VK_KV_ROWS) * row_bytes, rows = LFM3A_VK_KV_ROWS, cols = a.kv_dim, dtype = .F16}
+			b.v_cache = Gpu_Tensor{offset = kv_cursor, bytes = u64(LFM3A_VK_KV_ROWS) * row_bytes, rows = LFM3A_VK_KV_ROWS, cols = a.kv_dim, dtype = .F16}
 			kv_cursor += b.v_cache.bytes
 		}
 	}
@@ -754,9 +680,7 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 	}
 	defer vk.destroy_buffer(&ex.ctx, &staging)
 	for slot in slots {
-		if !lfm3a_vk_upload_slot(&ex.ctx, &a.weight_buffer, &staging, slot) {
-			return .Transfer_Failed
-		}
+		lfm3_vk_upload_slot_to(&ex.ctx, &a.weight_buffer, &staging, slot) or_return
 	}
 	return .None
 }
@@ -770,12 +694,12 @@ lfm3a_vk_alloc_activations :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	// Downsampler stages reuse two arenas: A holds s0, then s1, then s2;
 	// B holds the transposed mel, then d1, d2 and the flattened rows.
 	a.s0 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T1 * (mmproj.MEL_BINS/2), ch)
-	a.s1 = A_Tensor{offset = a.s0.offset, bytes = u64(LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4), cols = ch, dtype = .F32}
-	a.s2 = A_Tensor{offset = a.s0.offset, bytes = u64(LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), cols = ch, dtype = .F32}
+	a.s1 = Gpu_Tensor{offset = a.s0.offset, bytes = u64(LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4), cols = ch, dtype = .F32}
+	a.s2 = Gpu_Tensor{offset = a.s0.offset, bytes = u64(LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), cols = ch, dtype = .F32}
 	a.d1 = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_T2 * (mmproj.MEL_BINS/4), ch)
-	a.d2 = A_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), cols = ch, dtype = .F32}
-	a.flat = A_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_T3) * u64(ch * (mmproj.MEL_BINS/8)) * 4, rows = LFM3A_VK_MAX_T3, cols = ch * (mmproj.MEL_BINS/8), dtype = .F32}
-	a.mel_t = A_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_FRAMES) * u64(mmproj.MEL_BINS) * 4, rows = LFM3A_VK_MAX_FRAMES, cols = mmproj.MEL_BINS, dtype = .F32}
+	a.d2 = Gpu_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8)) * u64(ch) * 4, rows = LFM3A_VK_MAX_T3 * (mmproj.MEL_BINS/8), cols = ch, dtype = .F32}
+	a.flat = Gpu_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_T3) * u64(ch * (mmproj.MEL_BINS/8)) * 4, rows = LFM3A_VK_MAX_T3, cols = ch * (mmproj.MEL_BINS/8), dtype = .F32}
+	a.mel_t = Gpu_Tensor{offset = a.d1.offset, bytes = u64(LFM3A_VK_MAX_FRAMES) * u64(mmproj.MEL_BINS) * 4, rows = LFM3A_VK_MAX_FRAMES, cols = mmproj.MEL_BINS, dtype = .F32}
 	a.x = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_ROWS, em)
 	a.x_tmp = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_ROWS, em)
 	a.h = lfm3a_vk_alloc_act(&cursor, LFM3A_VK_MAX_ROWS, em)
@@ -920,6 +844,7 @@ lfm3a_vk_layer_dispatch :: proc(
 ) -> LFM3_Vk_Error {
 	a := &ex.audio
 	b := &a.blocks[layer_index]
+	vk.cmd_record_layer(command, label = "audio_enc")
 	if layer_index == 0 {
 		// h = rms_norm(x, ln1); later layers get h from the previous res_tail.
 		params_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
@@ -1043,7 +968,7 @@ lfm3a_vk_save_left_row :: proc(
 	command: ^vk.Command,
 	a: ^LFM3A_Vk_State,
 	src_offset: u64,
-	dst: A_Tensor,
+	dst: Gpu_Tensor,
 ) {
 	pre := vulkan.MemoryBarrier{
 		sType = .MEMORY_BARRIER,
@@ -1114,9 +1039,8 @@ lfm3a_vk_encode_mel_device :: proc(
 		// downsampler, bounded layer slices, and projector, chained behind one
 		// fence wait so the GPU scheduler sees short submissions.
 		max_layer_slices := LFM3_VK_PASS_SLICE_MAX - 2
-		slice_layers := ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_PERFORMANCE_PASS_LAYERS
-		minimum := (a.n_layer + max_layer_slices - 1) / max_layer_slices
-		slice_layers = max(slice_layers, minimum)
+		preferred := ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_PERFORMANCE_PASS_LAYERS
+		slice_layers := vk.cmd_slice_layers(a.n_layer, preferred, max_layer_slices)
 		submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
 		ended := 0
 		record_failed: LFM3_Vk_Error = .None

@@ -584,10 +584,14 @@ queue_submit_raw :: proc(
 		return .ERROR_UNKNOWN
 	}
 	metrics_active := ctx.metrics != nil && ctx.metrics.submissions != nil
-	started := metrics_active ? time.tick_now() : time.Tick{}
+	guard_active := ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && fence != 0
+	started := (metrics_active || guard_active) ? time.tick_now() : time.Tick{}
 	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
 	if result == .ERROR_DEVICE_LOST {
 		submission_owner(ctx).device_lost = true
+	}
+	if guard_active && result == .SUCCESS {
+		ctx.submit_guard.submit_start = started
 	}
 	if metrics_active {
 		ctx.metrics.step.submits += 1
@@ -606,11 +610,21 @@ queue_submit_raw :: proc(
 
 @(private)
 wait_fences :: proc(ctx: ^Compute_Context, count: u32, fences: [^]vulkan.Fence, timeout_ns: u64) -> vulkan.Result {
-	if ctx.metrics == nil || ctx.metrics.submissions == nil {
+	guard_active := ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && ctx.submit_guard.submit_start != {}
+	metrics_active := ctx.metrics != nil && ctx.metrics.submissions != nil
+	if !metrics_active && !guard_active {
 		return vulkan.WaitForFences(ctx.device, count, fences, true, timeout_ns)
 	}
 	start := time.tick_now()
 	result := vulkan.WaitForFences(ctx.device, count, fences, true, timeout_ns)
+	if guard_active {
+		total_ns := u64(time.duration_nanoseconds(time.tick_since(ctx.submit_guard.submit_start)))
+		ctx.submit_guard.submit_start = {}
+		submit_guard_note(ctx, total_ns, "submit")
+	}
+	if !metrics_active {
+		return result
+	}
 	ns := u64(time.tick_since(start))
 	step := &ctx.metrics.step
 	step.fence_wait_ns += ns
