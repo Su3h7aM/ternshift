@@ -170,9 +170,10 @@ Vision_Vk :: struct {
 
 	pipes:      Vision_Vk_Pipelines,
 	gemm_pipes: [tensor.DType]vk.Compute_Pipeline,
-	descriptors: vk.Descriptor_Arena,
-	cmd:        vk.Command_Resources,
-	ds_patch0:   vulkan.DescriptorSet,
+	descriptors:   vk.Descriptor_Arena,
+	chain_buffers: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer,
+	chain_fence:   vulkan.Fence,
+	ds_patch0:     vulkan.DescriptorSet,
 	ds_patch1:   vulkan.DescriptorSet,
 	ds_patch_add: vulkan.DescriptorSet,
 	ds_embd_norm: vulkan.DescriptorSet,
@@ -618,8 +619,21 @@ vision_vk_init :: proc(
 		return .Descriptor_Failed
 	}
 	v.descriptors = arena
-	if cmd_err := vk.create_command_resources(ctx, &v.cmd); cmd_err != .None {
-		vision_vk_destroy(v)
+	alloc_info := vulkan.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = ctx.command_pool,
+		level              = .PRIMARY,
+		commandBufferCount = u32(len(v.chain_buffers)),
+	}
+	if result := vulkan.AllocateCommandBuffers(ctx.device, &alloc_info, &v.chain_buffers[0]); result != .SUCCESS {
+		ctx.last_result = result
+		return .Submit_Failed
+	}
+	fence_info := vulkan.FenceCreateInfo {
+		sType = .FENCE_CREATE_INFO,
+	}
+	if result := vulkan.CreateFence(ctx.device, &fence_info, nil, &v.chain_fence); result != .SUCCESS {
+		ctx.last_result = result
 		return .Submit_Failed
 	}
 
@@ -739,7 +753,12 @@ vision_vk_destroy :: proc(v: ^Vision_Vk) {
 			vk.destroy_buffer(ctx, &slot.buffer)
 			free(slot, v.allocator)
 		}
-		_ = vk.destroy_command_resources(ctx, &v.cmd)
+		if v.chain_fence != 0 {
+			vulkan.DestroyFence(ctx.device, v.chain_fence, nil)
+		}
+		if v.chain_buffers[0] != nil {
+			vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, u32(len(v.chain_buffers)), &v.chain_buffers[0])
+		}
 	}
 	delete(v.out_slots)
 	delete(v.blocks, v.allocator)
@@ -1168,14 +1187,45 @@ vision_vk_acquire_out_slot :: proc(v: ^Vision_Vk, bytes: u64) -> (slot: ^Vision_
 }
 
 @(private)
-vision_vk_submit_wait :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Error {
-	if err := vk.cmd_end_and_submit_reuse(v.ctx, command, &v.cmd); err != .None {
-		return .Submit_Failed
+vision_vk_chain_begin :: proc(v: ^Vision_Vk, index: int) -> (command: vk.Command, err: LFM3_Vk_Error) {
+	if index < 0 || index >= len(v.chain_buffers) || v.chain_buffers[index] == nil {
+		return {}, .Submit_Failed
 	}
-	if err := vk.cmd_wait_reuse(v.ctx, &v.cmd); err != .None {
+	buffer := v.chain_buffers[index]
+	if result := vulkan.ResetCommandBuffer(buffer, {}); result != .SUCCESS {
+		v.ctx.last_result = result
+		return {}, .Submit_Failed
+	}
+	begin_info := vulkan.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+	}
+	if result := vulkan.BeginCommandBuffer(buffer, &begin_info); result != .SUCCESS {
+		v.ctx.last_result = result
+		return {}, .Submit_Failed
+	}
+	vk.metrics_cmd_begin(v.ctx, buffer, phase = .Split)
+	return vk.Command{ctx = v.ctx, buffer = buffer, active = true}, .None
+}
+
+@(private)
+vision_vk_chain_end :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Error {
+	vk.metrics_cmd_end(v.ctx, command.buffer)
+	result := vulkan.EndCommandBuffer(command.buffer)
+	command.active = false
+	v.ctx.last_result = result
+	if result != .SUCCESS {
 		return .Submit_Failed
 	}
 	return .None
+}
+
+@(private)
+vision_vk_chain_abort :: proc(v: ^Vision_Vk, command: ^vk.Command) {
+	if command.active {
+		vk.metrics_cmd_discard(v.ctx, command.buffer)
+		_ = vulkan.ResetCommandBuffer(command.buffer, {})
+		command.active = false
+	}
 }
 
 // vision_vk_encode runs one picture through the Vulkan ViT and returns the
@@ -1223,9 +1273,19 @@ vision_vk_encode :: proc(
 	}
 	mem.copy(v.patches_staging.mapped, raw_data(patches), patch_floats*size_of(f32))
 
-	command, cmd_err := vk.cmd_begin_reuse(v.ctx, &v.cmd)
+	// Always slice into short command buffers (patch, 4-block slices, projector)
+	// and submit the chain behind one final fence wait so neither Performance
+	// submits all blocks at once nor Balanced stalls on a fence per slice.
+	max_block_slices := LFM3_VK_PASS_SLICE_MAX - 2
+	slice_blocks := VISION_VK_BALANCED_BLOCKS
+	minimum := (len(v.blocks) + max_block_slices - 1) / max_block_slices
+	slice_blocks = max(slice_blocks, minimum)
+	submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
+	ended := 0
+
+	command, cmd_err := vision_vk_chain_begin(v, ended)
 	if cmd_err != .None {
-		err = .Submit_Failed
+		err = cmd_err
 		return
 	}
 	host_to_transfer := vulkan.MemoryBarrier {
@@ -1247,73 +1307,74 @@ vision_vk_encode :: proc(
 	}
 	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &transfer_to_compute, 0, nil, 0, nil)
 
-	if v.ctx.low_priority {
-		rec_err := vision_vk_record_patch(v, &command, n_tok)
-		if rec_err != .None {
-			vk.cmd_abandon_reuse(&command)
-			err = rec_err
-			return
-		}
-		submit_err := vision_vk_submit_wait(v, &command)
-		if submit_err != .None {
-			err = submit_err
-			return
-		}
-		start := 0
-		for start < len(v.blocks) {
-			command, cmd_err = vk.cmd_begin_reuse(v.ctx, &v.cmd)
-			if cmd_err != .None {
-				err = .Submit_Failed
-				return
-			}
-			end := min(start + VISION_VK_BALANCED_BLOCKS, len(v.blocks))
-			for block_index in start ..< end {
-				rec_err = vision_vk_record_block(v, &command, block_index, n_tok, gh, gw)
-				if rec_err != .None {
-					vk.cmd_abandon_reuse(&command)
-					err = rec_err
-					return
-				}
-			}
-			submit_err = vision_vk_submit_wait(v, &command)
-			if submit_err != .None {
-				err = submit_err
-				return
-			}
-			start = end
-		}
-		command, cmd_err = vk.cmd_begin_reuse(v.ctx, &v.cmd)
-		if cmd_err != .None {
-			err = .Submit_Failed
-			return
-		}
-		rec_err = vision_vk_record_projector(v, &command, slot, n_tok, gh, gw)
-		if rec_err != .None {
-			vk.cmd_abandon_reuse(&command)
-			err = rec_err
-			return
-		}
-		err = vision_vk_submit_wait(v, &command)
-		return
-	}
-
 	rec_err := vision_vk_record_patch(v, &command, n_tok)
-	if rec_err == .None {
-		for block_index in 0 ..< len(v.blocks) {
-			rec_err = vision_vk_record_block(v, &command, block_index, n_tok, gh, gw)
-			if rec_err != .None {
-				break
-			}
-		}
-	}
-	if rec_err == .None {
-		rec_err = vision_vk_record_projector(v, &command, slot, n_tok, gh, gw)
-	}
 	if rec_err != .None {
-		vk.cmd_abandon_reuse(&command)
+		vision_vk_chain_abort(v, &command)
 		err = rec_err
 		return
 	}
-	err = vision_vk_submit_wait(v, &command)
+	if end_err := vision_vk_chain_end(v, &command); end_err != .None {
+		err = end_err
+		return
+	}
+	submitted[ended] = command.buffer
+	ended += 1
+
+	for start := 0; start < len(v.blocks); start += slice_blocks {
+		command, cmd_err = vision_vk_chain_begin(v, ended)
+		if cmd_err != .None {
+			rec_err = cmd_err
+			break
+		}
+		end := min(start + slice_blocks, len(v.blocks))
+		for block_index in start ..< end {
+			rec_err = vision_vk_record_block(v, &command, block_index, n_tok, gh, gw)
+			if rec_err != .None {
+				vision_vk_chain_abort(v, &command)
+				break
+			}
+		}
+		if rec_err != .None {
+			break
+		}
+		if end_err := vision_vk_chain_end(v, &command); end_err != .None {
+			rec_err = end_err
+			break
+		}
+		submitted[ended] = command.buffer
+		ended += 1
+	}
+
+	if rec_err == .None {
+		command, cmd_err = vision_vk_chain_begin(v, ended)
+		if cmd_err != .None {
+			rec_err = cmd_err
+		} else {
+			rec_err = vision_vk_record_projector(v, &command, slot, n_tok, gh, gw)
+			if rec_err != .None {
+				vision_vk_chain_abort(v, &command)
+			} else if end_err := vision_vk_chain_end(v, &command); end_err != .None {
+				rec_err = end_err
+			} else {
+				submitted[ended] = command.buffer
+				ended += 1
+			}
+		}
+	}
+
+	if rec_err != .None {
+		for buffer in submitted[:ended] {
+			vk.metrics_cmd_discard(v.ctx, buffer)
+		}
+		err = rec_err
+		return
+	}
+	if submit_err := vk.cmd_submit_chain_wait(v.ctx, submitted[:ended], &v.chain_fence, "vision"); submit_err != .None {
+		err = .Submit_Failed
+		return
+	}
+	for buffer in submitted[:ended] {
+		vk.metrics_cmd_retire(v.ctx, buffer)
+	}
 	return
 }

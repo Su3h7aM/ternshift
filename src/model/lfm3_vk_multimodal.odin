@@ -154,7 +154,7 @@ lfm3_vk_forward_multimodal :: proc(
 			lfm3_vk_bind_final_row(ex, count - 1)
 			ex.copy_hidden = want_hidden
 		}
-		lfm3_vk_run_step(ex, count, pos + offset, head, false, prefill = prefill, compute_last_hidden = want_hidden) or_return
+		lfm3_vk_run_step(ex, count, pos + offset, head, false, prefill = prefill, compute_last_hidden = want_hidden, prerecord = false) or_return
 		offset += count
 	}
 	if last_hidden != nil {

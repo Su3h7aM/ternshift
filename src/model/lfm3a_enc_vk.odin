@@ -24,7 +24,6 @@ LFM3A_VK_MAX_T2 :: (LFM3A_VK_MAX_FRAMES + 3)/4
 LFM3A_VK_MAX_T3 :: (LFM3A_VK_MAX_FRAMES + 7)/8
 // Rounded up to the GEMM tile so tail reads stay inside the activation arena.
 LFM3A_VK_MAX_ROWS :: (LFM3A_VK_MAX_T3 + 63)/64*64
-LFM3A_VK_MEL_CHUNK :: 128
 LFM3A_VK_CONV_CH :: 256
 // Audio attention cache: a power-of-two ring large enough for a full
 // downsampler chunk plus the 32-row sliding window, so chunked encoding can
@@ -337,13 +336,47 @@ lfm3a_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) -> 
 	lfm3a_vk_load_pipe(ex, "transpose2d.spv", 2, size_of(LFM3A_Vk_Transpose_Params), &a.pipes.transpose) or_return
 	lfm3a_vk_load_pipe(ex, "qk_norm_rope.spv", 8, size_of(Lfm3_Vk_Qk_Params), &a.pipes.qk_norm) or_return
 	lfm3a_vk_load_pipe(ex, "attn_gqa_prefill.spv", 5, size_of(Lfm3_Vk_Attn_Params), &a.pipes.attn_prefill) or_return
-	if ex.pipes.gemm[.Q8_0].pipeline == 0 {
-		lfm3a_vk_load_pipe(ex, "gemm_q8_0.spv", 3, size_of(vk.Gemm_Params), &ex.pipes.gemm[.Q8_0]) or_return
-	}
-	if ex.pipes.gemm[.F32].pipeline == 0 {
-		lfm3a_vk_load_pipe(ex, "gemm_f32.spv", 3, size_of(vk.Gemm_Params), &ex.pipes.gemm[.F32]) or_return
+	return .None
+}
+
+@(private)
+lfm3a_vk_load_gemm_pipelines :: proc(ex: ^LFM3_Vk_Executor, used: ^[tensor.DType]bool) -> LFM3_Vk_Error {
+	for is_used, dtype in used {
+		if !is_used {
+			continue
+		}
+		kernel, supported := lfm3_vk_kernel(dtype)
+		if !supported {
+			return .Unsupported_Quant
+		}
+		if ex.pipes.gemm[kernel].pipeline != 0 {
+			continue
+		}
+		name_buf: [96]u8
+		suffix := dtype == .Q4_K || dtype == .Q5_K ? "_reuse_header" : ""
+		name := lfm3_vk_shader_name(name_buf[:], "gemm", dtype, suffix)
+		err := lfm3a_vk_load_pipe(ex, name, 3, size_of(vk.Gemm_Params), &ex.pipes.gemm[kernel])
+		if err == .Shader_Missing {
+			return .Unsupported_Quant
+		}
+		if err != .None {
+			return err
+		}
 	}
 	return .None
+}
+
+@(private)
+lfm3a_vk_gemm_pipe :: proc(ex: ^LFM3_Vk_Executor, dtype: tensor.DType) -> (pipeline: ^vk.Compute_Pipeline, err: LFM3_Vk_Error) {
+	kernel, supported := lfm3_vk_kernel(dtype)
+	if !supported {
+		return nil, .Unsupported_Quant
+	}
+	pipeline = lfm3_vk_gemm_pipeline(ex, kernel)
+	if pipeline == nil || pipeline.pipeline == 0 {
+		return nil, .Unsupported_Quant
+	}
+	return pipeline, .None
 }
 
 @(private)
@@ -386,15 +419,15 @@ lfm3a_vk_matmul :: proc(
 	set: vulkan.DescriptorSet,
 	weight: A_Tensor,
 	tokens: int,
-) {
-	kernel, _ := lfm3_vk_kernel(weight.dtype)
-	pipeline := lfm3_vk_gemm_pipeline(ex, kernel)
+) -> LFM3_Vk_Error {
+	pipeline := lfm3a_vk_gemm_pipe(ex, weight.dtype) or_return
 	params := vk.Gemm_Params{rows = u32(weight.rows), cols = u32(weight.cols), tokens = u32(tokens)}
 	gx, gy := lfm3_vk_gemm_groups(weight.rows, tokens)
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	vk.cmd_dispatch(command, gx, gy, read_bytes = u64(gy) * weight.bytes)
+	return .None
 }
 
 @(private)
@@ -483,7 +516,7 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	lfm3a_vk_make_set(ex, &a.pipes.conv2d, parts2[:], &a.ds_conv2) or_return
 
 	gparts3 := [?]vk.Buffer_Range{lfm3a_vk_ws(a, a.conv_w[3]), lfm3a_vk_as(a, a.d1), lfm3a_vk_as(a, a.s1)}
-	lfm3a_vk_make_set(ex, &ex.pipes.gemm[.F32], gparts3[:], &a.ds_gemm3) or_return
+	lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, a.conv_w[3].dtype) or_return, gparts3[:], &a.ds_gemm3) or_return
 
 	bparts3 := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.s1), lfm3a_vk_ws(a, a.conv_b[3]), lfm3a_vk_as(a, a.s1)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, bparts3[:], &a.ds_bias3) or_return
@@ -495,7 +528,7 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	lfm3a_vk_make_set(ex, &a.pipes.conv2d, parts5[:], &a.ds_conv5) or_return
 
 	gparts6 := [?]vk.Buffer_Range{lfm3a_vk_ws(a, a.conv_w[6]), lfm3a_vk_as(a, a.d2), lfm3a_vk_as(a, a.s2)}
-	lfm3a_vk_make_set(ex, &ex.pipes.gemm[.F32], gparts6[:], &a.ds_gemm6) or_return
+	lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, a.conv_w[6].dtype) or_return, gparts6[:], &a.ds_gemm6) or_return
 
 	bparts6 := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.s2), lfm3a_vk_ws(a, a.conv_b[6]), lfm3a_vk_as(a, a.s2)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, bparts6[:], &a.ds_bias6) or_return
@@ -504,7 +537,7 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	lfm3a_vk_make_set(ex, &a.pipes.transpose, tparts[:], &a.ds_transpose) or_return
 
 	pparts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, a.pre_out), lfm3a_vk_as(a, a.flat), lfm3a_vk_as(a, a.x)}
-	lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], pparts[:], &a.ds_pre_out) or_return
+	lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, a.pre_out.dtype) or_return, pparts[:], &a.ds_pre_out) or_return
 
 	pbparts := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.x), lfm3a_vk_ws(a, a.pre_out_b), lfm3a_vk_as(a, a.x)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, pbparts[:], &a.ds_bias_pre) or_return
@@ -521,13 +554,13 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 	lfm3a_vk_make_set(ex, &a.pipes.layernorm, ln_parts[:], &a.ds_proj_ln) or_return
 
 	mm1_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, a.mm1), lfm3a_vk_as(a, a.x), lfm3a_vk_as(a, a.mid)}
-	lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], mm1_parts[:], &a.ds_mm1) or_return
+	lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, a.mm1.dtype) or_return, mm1_parts[:], &a.ds_mm1) or_return
 
 	mm1b_parts := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.mid), lfm3a_vk_ws(a, a.mm1_b), lfm3a_vk_as(a, a.mid)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, mm1b_parts[:], &a.ds_mm1_bias) or_return
 
 	mm3_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, a.mm3), lfm3a_vk_as(a, a.mid), lfm3a_vk_es(a)}
-	lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], mm3_parts[:], &a.ds_mm3) or_return
+	lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, a.mm3.dtype) or_return, mm3_parts[:], &a.ds_mm3) or_return
 
 	mm3b_parts := [?]vk.Buffer_Range{lfm3a_vk_es(a), lfm3a_vk_ws(a, a.mm3_b), lfm3a_vk_es(a)}
 	lfm3a_vk_make_set(ex, &a.pipes.elementwise, mm3b_parts[:], &a.ds_mm3_bias) or_return
@@ -561,7 +594,7 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 
 		if b.is_conv {
 			in_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.conv_pw1), lfm3a_vk_as(a, a.h), lfm3a_vk_as(a, a.bcx)}
-			lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], in_parts[:], &b.ds_in_proj) or_return
+			lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.conv_pw1.dtype) or_return, in_parts[:], &b.ds_in_proj) or_return
 			conv_state_bytes := u64(a.l_cache - 1) * u64(emb) * u64(size_of(f32))
 			conv_parts := [?]vk.Buffer_Range{
 				lfm3a_vk_as(a, a.bcx), lfm3a_vk_cs(a, b.conv_state, conv_state_bytes),
@@ -569,14 +602,14 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 			}
 			lfm3a_vk_make_set(ex, shortconv, conv_parts[:], &b.ds_conv) or_return
 			out_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.conv_pw2), lfm3a_vk_as(a, a.q), lfm3a_vk_as(a, a.m)}
-			lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], out_parts[:], &b.ds_out_proj) or_return
+			lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.conv_pw2.dtype) or_return, out_parts[:], &b.ds_out_proj) or_return
 		} else {
 			q_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.attn_q), lfm3a_vk_as(a, a.h), lfm3a_vk_as(a, a.q)}
-			lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], q_parts[:], &b.ds_q) or_return
+			lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.attn_q.dtype) or_return, q_parts[:], &b.ds_q) or_return
 			k_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.attn_k), lfm3a_vk_as(a, a.h), lfm3a_vk_as(a, a.k)}
-			lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], k_parts[:], &b.ds_k) or_return
+			lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.attn_k.dtype) or_return, k_parts[:], &b.ds_k) or_return
 			v_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.attn_v), lfm3a_vk_as(a, a.h), lfm3a_vk_as(a, a.v)}
-			lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], v_parts[:], &b.ds_v) or_return
+			lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.attn_v.dtype) or_return, v_parts[:], &b.ds_v) or_return
 
 			qk_parts := [?]vk.Buffer_Range{
 				lfm3a_vk_as(a, a.q), lfm3a_vk_as(a, a.k), lfm3a_vk_as(a, a.v),
@@ -593,18 +626,18 @@ lfm3a_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 			lfm3a_vk_make_set(ex, &a.pipes.attn_prefill, attn_parts[:], &b.ds_attn) or_return
 
 			ao_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.attn_out), lfm3a_vk_as(a, a.attn_out), lfm3a_vk_as(a, a.m)}
-			lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], ao_parts[:], &b.ds_attn_out) or_return
+			lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.attn_out.dtype) or_return, ao_parts[:], &b.ds_attn_out) or_return
 		}
 
 		// FFN gate/up/down.
 		gate_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.ffn_gate), lfm3a_vk_as(a, a.h2), lfm3a_vk_as(a, a.gate)}
-		lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], gate_parts[:], &b.ds_gate) or_return
+		lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.ffn_gate.dtype) or_return, gate_parts[:], &b.ds_gate) or_return
 		up_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.ffn_up), lfm3a_vk_as(a, a.h2), lfm3a_vk_as(a, a.up)}
-		lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], up_parts[:], &b.ds_up) or_return
+		lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.ffn_up.dtype) or_return, up_parts[:], &b.ds_up) or_return
 		sw_parts := [?]vk.Buffer_Range{lfm3a_vk_as(a, a.gate), lfm3a_vk_as(a, a.up), lfm3a_vk_as(a, a.buf)}
 		lfm3a_vk_make_set(ex, &a.pipes.elementwise, sw_parts[:], &b.ds_swiglu) or_return
 		down_parts := [?]vk.Buffer_Range{lfm3a_vk_ws(a, b.ffn_down), lfm3a_vk_as(a, a.buf), lfm3a_vk_as(a, a.m2)}
-		lfm3a_vk_make_set(ex, &ex.pipes.gemm[.Q8_0], down_parts[:], &b.ds_down) or_return
+		lfm3a_vk_make_set(ex, lfm3a_vk_gemm_pipe(ex, b.ffn_down.dtype) or_return, down_parts[:], &b.ds_down) or_return
 	}
 	return .None
 }
@@ -614,10 +647,12 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 	w := &p.lfm3a
 	slots := make([dynamic]Tensor_Slot, 0, 160, ex.allocator)
 	defer delete(slots)
+	used: [tensor.DType]bool
 	cursor := u64(0)
 
 	for index in ([5]int{0, 2, 3, 5, 6}) {
 		if index == 3 || index == 6 {
+			used[.F32] = true
 			lfm3a_vk_weight_slot(&slots, &cursor, slice.to_bytes(w.conv_w[index]), a.ch, a.ch, .F32, &a.conv_w[index])
 		} else {
 			lfm3a_vk_assign_vec(&slots, &cursor, w.conv_w[index], &a.conv_w[index])
@@ -627,6 +662,7 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 	if !lfm3a_vk_mat(&slots, &cursor, LFM3A_Mat{data = w.pre_out.data, dtype = w.pre_out.dtype, rows = w.pre_out.rows, cols = w.pre_out.cols}, &a.pre_out) {
 		return .Weights_Load
 	}
+	used[w.pre_out.dtype] = true
 	lfm3a_vk_assign_vec(&slots, &cursor, w.pre_out_b, &a.pre_out_b)
 	lfm3a_vk_assign_vec(&slots, &cursor, w.post_ln, &a.post_ln)
 	lfm3a_vk_assign_vec(&slots, &cursor, w.mm0_w, &a.mm0_w)
@@ -635,6 +671,8 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 	   !lfm3a_vk_mat(&slots, &cursor, LFM3A_Mat{data = w.mm3.data, dtype = w.mm3.dtype, rows = w.mm3.rows, cols = w.mm3.cols}, &a.mm3) {
 		return .Weights_Load
 	}
+	used[w.mm1.dtype] = true
+	used[w.mm3.dtype] = true
 	lfm3a_vk_assign_vec(&slots, &cursor, w.mm1_b, &a.mm1_b)
 	lfm3a_vk_assign_vec(&slots, &cursor, w.mm3_b, &a.mm3_b)
 
@@ -663,11 +701,16 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 		   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.ffn_down), &b.ffn_down) {
 			return .Weights_Load
 		}
+		used[src.ffn_gate.dtype] = true
+		used[src.ffn_up.dtype] = true
+		used[src.ffn_down.dtype] = true
 		if src.is_conv {
 			if !lfm3a_vk_mat(&slots, &cursor, mat_of(src.conv_pw1), &b.conv_pw1) ||
 			   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.conv_pw2), &b.conv_pw2) {
 				return .Weights_Load
 			}
+			used[src.conv_pw1.dtype] = true
+			used[src.conv_pw2.dtype] = true
 			lfm3a_vk_assign_vec(&slots, &cursor, src.conv_dw, &b.conv_dw)
 			b.conv_state = conv_cursor
 			conv_cursor = lfm3_vk_align_up(conv_cursor + u64(a.l_cache - 1) * u64(a.n_embd) * u64(size_of(f32)), 256)
@@ -678,6 +721,10 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 			   !lfm3a_vk_mat(&slots, &cursor, mat_of(src.attn_out), &b.attn_out) {
 				return .Weights_Load
 			}
+			used[src.attn_q.dtype] = true
+			used[src.attn_k.dtype] = true
+			used[src.attn_v.dtype] = true
+			used[src.attn_out.dtype] = true
 			lfm3a_vk_assign_vec(&slots, &cursor, src.q_norm, &b.q_norm)
 			lfm3a_vk_assign_vec(&slots, &cursor, src.k_norm, &b.k_norm)
 			b.n_head_kv = a.n_head_kv
@@ -690,6 +737,8 @@ lfm3a_vk_upload_weights :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State, p: ^m
 			kv_cursor += b.v_cache.bytes
 		}
 	}
+
+	lfm3a_vk_load_gemm_pipelines(ex, &used) or_return
 
 	a.weight_bytes = lfm3_vk_align_up(cursor, 256)
 	a.conv_bytes = lfm3_vk_align_up(conv_cursor, 256)
@@ -882,7 +931,7 @@ lfm3a_vk_layer_dispatch :: proc(
 	}
 
 	if b.is_conv {
-		lfm3a_vk_matmul(ex, command, b.ds_in_proj, b.conv_pw1, n_rows)
+		lfm3a_vk_matmul(ex, command, b.ds_in_proj, b.conv_pw1, n_rows) or_return
 		vk.cmd_barrier_compute(command)
 		conv_params := Lfm3_Vk_Conv_Params{
 			n_tokens = u32(n_rows), d_inner = u32(a.n_embd), l_cache = u32(a.l_cache),
@@ -892,12 +941,12 @@ lfm3a_vk_layer_dispatch :: proc(
 		vk.cmd_push_constants(command, &ex.pipes.shortconv, &conv_params, size_of(conv_params))
 		vk.cmd_dispatch(command, u32((a.n_embd + 63)/64))
 		vk.cmd_barrier_compute(command)
-		lfm3a_vk_matmul(ex, command, b.ds_out_proj, b.conv_pw2, n_rows)
+		lfm3a_vk_matmul(ex, command, b.ds_out_proj, b.conv_pw2, n_rows) or_return
 		vk.cmd_barrier_compute(command)
 	} else {
-		lfm3a_vk_matmul(ex, command, b.ds_q, b.attn_q, n_rows)
-		lfm3a_vk_matmul(ex, command, b.ds_k, b.attn_k, n_rows)
-		lfm3a_vk_matmul(ex, command, b.ds_v, b.attn_v, n_rows)
+		lfm3a_vk_matmul(ex, command, b.ds_q, b.attn_q, n_rows) or_return
+		lfm3a_vk_matmul(ex, command, b.ds_k, b.attn_k, n_rows) or_return
+		lfm3a_vk_matmul(ex, command, b.ds_v, b.attn_v, n_rows) or_return
 		vk.cmd_barrier_compute(command)
 
 		qk_params := Lfm3_Vk_Qk_Params{
@@ -927,7 +976,7 @@ lfm3a_vk_layer_dispatch :: proc(
 		vk.cmd_dispatch(command, groups, 1, 1, read_bytes = 2 * kv_bytes)
 		vk.cmd_barrier_compute(command)
 
-		lfm3a_vk_matmul(ex, command, b.ds_attn_out, b.attn_out, n_rows)
+		lfm3a_vk_matmul(ex, command, b.ds_attn_out, b.attn_out, n_rows) or_return
 		vk.cmd_barrier_compute(command)
 	}
 
@@ -941,8 +990,8 @@ lfm3a_vk_layer_dispatch :: proc(
 	vk.cmd_dispatch(command, u32(n_rows))
 	vk.cmd_barrier_compute(command)
 
-	lfm3a_vk_matmul(ex, command, b.ds_gate, b.ffn_gate, n_rows)
-	lfm3a_vk_matmul(ex, command, b.ds_up, b.ffn_up, n_rows)
+	lfm3a_vk_matmul(ex, command, b.ds_gate, b.ffn_gate, n_rows) or_return
+	lfm3a_vk_matmul(ex, command, b.ds_up, b.ffn_up, n_rows) or_return
 	vk.cmd_barrier_compute(command)
 
 	sw_params := Elementwise_Vk_Params{count = u32(n_rows * a.n_ff), op = u32(Elementwise_Op.SwiGLU)}
@@ -952,7 +1001,7 @@ lfm3a_vk_layer_dispatch :: proc(
 	vk.cmd_dispatch(command, (sw_params.count + 255)/256)
 	vk.cmd_barrier_compute(command)
 
-	lfm3a_vk_matmul(ex, command, b.ds_down, b.ffn_down, n_rows)
+	lfm3a_vk_matmul(ex, command, b.ds_down, b.ffn_down, n_rows) or_return
 	vk.cmd_barrier_compute(command)
 
 	// x = down + x; h = rms_norm(x, next ln1) unless last layer.
@@ -1061,9 +1110,28 @@ lfm3a_vk_encode_mel_device :: proc(
 		if set_err := lfm3a_vk_set_output_row(ex, a, row_offset + rows_done); set_err != .None {
 			return 0, set_err
 		}
-		command, cmd_err := lfm3_vk_cmd_begin(ex)
-		if cmd_err != .None {
-			return 0, cmd_err
+		// Slice each 3000-frame chunk into short command buffers:
+		// downsampler, bounded layer slices, and projector, chained behind one
+		// fence wait so the GPU scheduler sees short submissions.
+		max_layer_slices := LFM3_VK_PASS_SLICE_MAX - 2
+		slice_layers := ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_PERFORMANCE_PASS_LAYERS
+		minimum := (a.n_layer + max_layer_slices - 1) / max_layer_slices
+		slice_layers = max(slice_layers, minimum)
+		submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
+		ended := 0
+		record_failed: LFM3_Vk_Error = .None
+		abort_cmd :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+			if command.active {
+				vk.metrics_cmd_discard(&ex.ctx, command.buffer)
+				_ = vulkan.ResetCommandBuffer(command.buffer, {})
+				command.active = false
+			}
+		}
+
+		// Slice 0: mel transpose + downsampler + pre_out.
+		down_cmd, down_err := lfm3_vk_pass_cmd_begin(ex, ended)
+		if down_err != .None {
+			return 0, down_err
 		}
 		// Host writes to the mel/left buffers must be visible before the first
 		// dispatch reads them.
@@ -1072,96 +1140,168 @@ lfm3a_vk_encode_mel_device :: proc(
 			srcAccessMask = {.HOST_WRITE},
 			dstAccessMask = {.SHADER_READ},
 		}
-		vulkan.CmdPipelineBarrier(command.buffer, {.HOST}, {.COMPUTE_SHADER}, {}, 1, &host_barrier, 0, nil, 0, nil)
+		vulkan.CmdPipelineBarrier(down_cmd.buffer, {.HOST}, {.COMPUTE_SHADER}, {}, 1, &host_barrier, 0, nil, 0, nil)
 
 		tp_mel := LFM3A_Vk_Transpose_Params{batch = 1, rows = mmproj.MEL_BINS, cols = u32(cur)}
-		vk.cmd_bind_pipeline(&command, &a.pipes.transpose)
-		lfm3_vk_bind_set(&command, a.ds_transpose_mel)
-		vk.cmd_push_constants(&command, &a.pipes.transpose, &tp_mel, size_of(tp_mel))
-		vk.cmd_dispatch(&command, (u32(cur * mmproj.MEL_BINS) + 63)/64)
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_bind_pipeline(&down_cmd, &a.pipes.transpose)
+		lfm3_vk_bind_set(&down_cmd, a.ds_transpose_mel)
+		vk.cmd_push_constants(&down_cmd, &a.pipes.transpose, &tp_mel, size_of(tp_mel))
+		vk.cmd_dispatch(&down_cmd, (u32(cur * mmproj.MEL_BINS) + 63)/64)
+		vk.cmd_barrier_compute(&down_cmd)
 
 		// Downsampler.
-		lfm3a_vk_dispatch_conv(ex, &command, a.ds_conv0,
+		lfm3a_vk_dispatch_conv(ex, &down_cmd, a.ds_conv0,
 			lfm3a_vk_conv_params(cur, mmproj.MEL_BINS, 1, a.ch, 1, 3, 3, 2, 2, 1, 1, t1, mmproj.MEL_BINS/2))
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_dispatch_unary(ex, &command, a.ds_silu0, .Silu, t1*(mmproj.MEL_BINS/2)*a.ch)
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_barrier_compute(&down_cmd)
+		lfm3a_vk_dispatch_unary(ex, &down_cmd, a.ds_silu0, .Silu, t1*(mmproj.MEL_BINS/2)*a.ch)
+		vk.cmd_barrier_compute(&down_cmd)
 
-		lfm3a_vk_dispatch_conv(ex, &command, a.ds_conv2,
+		lfm3a_vk_dispatch_conv(ex, &down_cmd, a.ds_conv2,
 			lfm3a_vk_conv_params(t1, mmproj.MEL_BINS/2, a.ch, a.ch, a.ch, 3, 3, 2, 2, 1, 1, t2, mmproj.MEL_BINS/4))
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_barrier_compute(&down_cmd)
 		if off + cur < frames {
-			lfm3a_vk_save_left_row(ex, &command, a, a.s0.offset + u64(t1 - 1)*u64(a.left1.bytes), a.left1)
+			lfm3a_vk_save_left_row(ex, &down_cmd, a, a.s0.offset + u64(t1 - 1)*u64(a.left1.bytes), a.left1)
 		}
-		lfm3a_vk_matmul(ex, &command, a.ds_gemm3, a.conv_w[3], t2*(mmproj.MEL_BINS/4))
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_dispatch_elem(ex, &command, a.ds_bias3, Elementwise_Vk_Params{
+		if merr := lfm3a_vk_matmul(ex, &down_cmd, a.ds_gemm3, a.conv_w[3], t2*(mmproj.MEL_BINS/4)); merr != .None {
+			abort_cmd(ex, &down_cmd)
+			return 0, merr
+		}
+		vk.cmd_barrier_compute(&down_cmd)
+		lfm3a_vk_dispatch_elem(ex, &down_cmd, a.ds_bias3, Elementwise_Vk_Params{
 			count = u32(t2*(mmproj.MEL_BINS/4)*a.ch), width = u32(a.ch),
 			op = u32(Elementwise_Op.AddSilu), a_stride = u32(a.ch), out_stride = u32(a.ch),
 		})
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_barrier_compute(&down_cmd)
 
-		lfm3a_vk_dispatch_conv(ex, &command, a.ds_conv5,
+		lfm3a_vk_dispatch_conv(ex, &down_cmd, a.ds_conv5,
 			lfm3a_vk_conv_params(t2, mmproj.MEL_BINS/4, a.ch, a.ch, a.ch, 3, 3, 2, 2, 1, 1, t3, mmproj.MEL_BINS/8))
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_barrier_compute(&down_cmd)
 		if off + cur < frames {
-			lfm3a_vk_save_left_row(ex, &command, a, a.s1.offset + u64(t2 - 1)*u64(a.left2.bytes), a.left2)
+			lfm3a_vk_save_left_row(ex, &down_cmd, a, a.s1.offset + u64(t2 - 1)*u64(a.left2.bytes), a.left2)
 		}
-		lfm3a_vk_matmul(ex, &command, a.ds_gemm6, a.conv_w[6], t3*(mmproj.MEL_BINS/8))
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_dispatch_elem(ex, &command, a.ds_bias6, Elementwise_Vk_Params{
+		if merr := lfm3a_vk_matmul(ex, &down_cmd, a.ds_gemm6, a.conv_w[6], t3*(mmproj.MEL_BINS/8)); merr != .None {
+			abort_cmd(ex, &down_cmd)
+			return 0, merr
+		}
+		vk.cmd_barrier_compute(&down_cmd)
+		lfm3a_vk_dispatch_elem(ex, &down_cmd, a.ds_bias6, Elementwise_Vk_Params{
 			count = u32(t3*(mmproj.MEL_BINS/8)*a.ch), width = u32(a.ch),
 			op = u32(Elementwise_Op.AddSilu), a_stride = u32(a.ch), out_stride = u32(a.ch),
 		})
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_barrier_compute(&down_cmd)
 
 		// Flatten [t][16][256] -> [t][4096] by transposing each time slice.
 		tp := LFM3A_Vk_Transpose_Params{batch = u32(t3), rows = mmproj.MEL_BINS/8, cols = u32(a.ch)}
-		vk.cmd_bind_pipeline(&command, &a.pipes.transpose)
-		lfm3_vk_bind_set(&command, a.ds_transpose)
-		vk.cmd_push_constants(&command, &a.pipes.transpose, &tp, size_of(tp))
-		vk.cmd_dispatch(&command, (u32(t3*(mmproj.MEL_BINS/8)*a.ch) + 63)/64)
-		vk.cmd_barrier_compute(&command)
+		vk.cmd_bind_pipeline(&down_cmd, &a.pipes.transpose)
+		lfm3_vk_bind_set(&down_cmd, a.ds_transpose)
+		vk.cmd_push_constants(&down_cmd, &a.pipes.transpose, &tp, size_of(tp))
+		vk.cmd_dispatch(&down_cmd, (u32(t3*(mmproj.MEL_BINS/8)*a.ch) + 63)/64)
+		vk.cmd_barrier_compute(&down_cmd)
 
-		lfm3a_vk_matmul(ex, &command, a.ds_pre_out, a.pre_out, t3)
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_dispatch_bias(ex, &command, a.ds_bias_pre, t3*a.n_embd, a.n_embd)
-		vk.cmd_barrier_compute(&command)
-		// LFM stack for this chunk, carrying position and KV state.
-		for layer in 0 ..< a.n_layer {
-			lfm3a_vk_layer_dispatch(ex, &command, layer, n_rows, rows_done) or_return
+		if merr := lfm3a_vk_matmul(ex, &down_cmd, a.ds_pre_out, a.pre_out, t3); merr != .None {
+			abort_cmd(ex, &down_cmd)
+			return 0, merr
+		}
+		vk.cmd_barrier_compute(&down_cmd)
+		lfm3a_vk_dispatch_bias(ex, &down_cmd, a.ds_bias_pre, t3*a.n_embd, a.n_embd)
+		vk.cmd_barrier_compute(&down_cmd)
+		if end_err := lfm3_vk_pass_cmd_end(ex, &down_cmd); end_err != .None {
+			return 0, end_err
+		}
+		submitted[ended] = down_cmd.buffer
+		ended += 1
+
+		// LFM stack slices, carrying position and KV state.
+		for first_layer := 0; first_layer < a.n_layer; first_layer += slice_layers {
+			end_layer := min(first_layer + slice_layers, a.n_layer)
+			layer_cmd, layer_cmd_err := lfm3_vk_pass_cmd_begin(ex, ended)
+			if layer_cmd_err != .None {
+				record_failed = layer_cmd_err
+				break
+			}
+			for layer in first_layer ..< end_layer {
+				if lerr := lfm3a_vk_layer_dispatch(ex, &layer_cmd, layer, n_rows, rows_done); lerr != .None {
+					abort_cmd(ex, &layer_cmd)
+					record_failed = lerr
+					break
+				}
+			}
+			if record_failed != .None {
+				break
+			}
+			if end_err := lfm3_vk_pass_cmd_end(ex, &layer_cmd); end_err != .None {
+				record_failed = end_err
+				break
+			}
+			submitted[ended] = layer_cmd.buffer
+			ended += 1
 		}
 
-		// Projector: post_ln RMSNorm -> LayerNorm -> Linear -> GELU -> Linear.
-		post_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
-		vk.cmd_bind_pipeline(&command, &ex.pipes.rms_norm)
-		lfm3_vk_bind_set(&command, a.ds_post_ln)
-		vk.cmd_push_constants(&command, &ex.pipes.rms_norm, &post_rms, size_of(post_rms))
-		vk.cmd_dispatch(&command, u32(n_rows))
-		vk.cmd_barrier_compute(&command)
+		// Final slice: projector (post_ln RMSNorm -> LayerNorm -> Linear -> GELU -> Linear).
+		if record_failed == .None {
+			proj_cmd, proj_cmd_err := lfm3_vk_pass_cmd_begin(ex, ended)
+			if proj_cmd_err != .None {
+				record_failed = proj_cmd_err
+			} else {
+				post_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
+				vk.cmd_bind_pipeline(&proj_cmd, &ex.pipes.rms_norm)
+				lfm3_vk_bind_set(&proj_cmd, a.ds_post_ln)
+				vk.cmd_push_constants(&proj_cmd, &ex.pipes.rms_norm, &post_rms, size_of(post_rms))
+				vk.cmd_dispatch(&proj_cmd, u32(n_rows))
+				vk.cmd_barrier_compute(&proj_cmd)
 
-		ln := Layernorm_Vk_Params{n = u32(a.n_embd), has_bias = 1, eps = a.proj_eps}
-		vk.cmd_bind_pipeline(&command, &a.pipes.layernorm)
-		lfm3_vk_bind_set(&command, a.ds_proj_ln)
-		vk.cmd_push_constants(&command, &a.pipes.layernorm, &ln, size_of(ln))
-		vk.cmd_dispatch(&command, u32(n_rows))
-		vk.cmd_barrier_compute(&command)
+				ln := Layernorm_Vk_Params{n = u32(a.n_embd), has_bias = 1, eps = a.proj_eps}
+				vk.cmd_bind_pipeline(&proj_cmd, &a.pipes.layernorm)
+				lfm3_vk_bind_set(&proj_cmd, a.ds_proj_ln)
+				vk.cmd_push_constants(&proj_cmd, &a.pipes.layernorm, &ln, size_of(ln))
+				vk.cmd_dispatch(&proj_cmd, u32(n_rows))
+				vk.cmd_barrier_compute(&proj_cmd)
 
-		lfm3a_vk_matmul(ex, &command, a.ds_mm1, a.mm1, n_rows)
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_dispatch_elem(ex, &command, a.ds_mm1_bias, Elementwise_Vk_Params{
-			count = u32(n_rows*a.hidden), width = u32(a.hidden),
-			op = u32(Elementwise_Op.AddGeluErf), a_stride = u32(a.hidden), out_stride = u32(a.hidden),
-		})
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_matmul(ex, &command, a.ds_mm3, a.mm3, n_rows)
-		vk.cmd_barrier_compute(&command)
-		lfm3a_vk_dispatch_bias(ex, &command, a.ds_mm3_bias, n_rows*a.proj_dim, a.proj_dim)
-		vk.cmd_barrier_compute(&command)
+				if merr := lfm3a_vk_matmul(ex, &proj_cmd, a.ds_mm1, a.mm1, n_rows); merr != .None {
+					abort_cmd(ex, &proj_cmd)
+					record_failed = merr
+				} else {
+					vk.cmd_barrier_compute(&proj_cmd)
+					lfm3a_vk_dispatch_elem(ex, &proj_cmd, a.ds_mm1_bias, Elementwise_Vk_Params{
+						count = u32(n_rows*a.hidden), width = u32(a.hidden),
+						op = u32(Elementwise_Op.AddGeluErf), a_stride = u32(a.hidden), out_stride = u32(a.hidden),
+					})
+					vk.cmd_barrier_compute(&proj_cmd)
+					if merr2 := lfm3a_vk_matmul(ex, &proj_cmd, a.ds_mm3, a.mm3, n_rows); merr2 != .None {
+						abort_cmd(ex, &proj_cmd)
+						record_failed = merr2
+					} else {
+						vk.cmd_barrier_compute(&proj_cmd)
+						lfm3a_vk_dispatch_bias(ex, &proj_cmd, a.ds_mm3_bias, n_rows*a.proj_dim, a.proj_dim)
+						vk.cmd_barrier_compute(&proj_cmd)
+						if end_err := lfm3_vk_pass_cmd_end(ex, &proj_cmd); end_err != .None {
+							record_failed = end_err
+						} else {
+							submitted[ended] = proj_cmd.buffer
+							ended += 1
+						}
+					}
+				}
+			}
+		}
 
-		if submit_err := lfm3_vk_submit(ex); submit_err != .None {
-			return 0, submit_err
+		if record_failed != .None {
+			for buffer in submitted[:ended] {
+				vk.metrics_cmd_discard(&ex.ctx, buffer)
+			}
+			return 0, record_failed
+		}
+		if submit_err := vk.cmd_submit_chain_wait(
+			&ex.ctx,
+			submitted[:ended],
+			&ex.pass_fence,
+			"LFM3 audio encoder",
+		); submit_err != .None {
+			ex.submission_failed = true
+			return 0, .Submit_Failed
+		}
+		for buffer in submitted[:ended] {
+			vk.metrics_cmd_retire(&ex.ctx, buffer)
 		}
 		rows_done += n_rows
 		if off + cur < frames {

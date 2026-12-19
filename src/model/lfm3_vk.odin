@@ -216,6 +216,7 @@ LFM3_Vk_Error :: enum {
 	Sequence_Too_Long,
 	Submit_Failed,
 	Transfer_Failed,
+	Unsupported_Quant,
 }
 
 // lfm3_vk_error_string names a failure for diagnostics and test output.
@@ -249,6 +250,8 @@ lfm3_vk_error_string :: proc(err: LFM3_Vk_Error) -> string {
 		return "command submission failed"
 	case .Transfer_Failed:
 		return "device transfer failed"
+	case .Unsupported_Quant:
+		return "unsupported weight quantization format"
 	}
 	return "unknown error"
 }
@@ -3970,6 +3973,7 @@ lfm3_vk_run_step :: proc(
 	score_rows: int = 0,
 	prefill: bool = false,
 	compute_last_hidden: bool = false,
+	prerecord: bool = true,
 ) -> LFM3_Vk_Error {
 	record_start := time.tick_now()
 	slot := ex.active_slot
@@ -4057,7 +4061,7 @@ lfm3_vk_run_step :: proc(
 	// Timestamps live in one query pool, so the profiled path records inline. A
 	// scoring step carries a batch-shaped tail, so only a plain decode step is
 	// worth predicting.
-	if !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity {
+	if prerecord && !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			lfm3_vk_record(ex, &command, 1, pos + 1, compute_last_logits, run_argmax, 0, 0, -1, compute_last_hidden)
