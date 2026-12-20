@@ -34,7 +34,7 @@ lora_audit_write_file :: proc(t: ^testing.T, dir, name: string, w: ^Lora_Test_Wr
 @(private = "file")
 lora_audit_write_base :: proc(
 	t: ^testing.T,
-	dir, name, target: string,
+	dir, name, arch, target: string,
 	cols, rows: int,
 ) -> string {
 	w := Lora_Test_Writer{}
@@ -43,7 +43,7 @@ lora_audit_write_base :: proc(
 	ltw_u32(&w, 3)
 	ltw_u64(&w, 1)
 	ltw_u64(&w, 1)
-	ltw_kv_string(&w, "general.architecture", "lfm3")
+	ltw_kv_string(&w, "general.architecture", arch)
 	ltw_tensor(&w, target, []u64{u64(cols), u64(rows)}, .F32, 0)
 	ltw_pad(&w, 32)
 	for index in 0 ..< cols*rows {
@@ -116,6 +116,106 @@ lora_audit_f16_payload :: proc(values: []f32) -> []u8 {
 }
 
 @(private = "file")
+lora_audit_pack_q4_k_scales :: proc(scales, mins: [8]u8) -> [quant.K_SCALE_SIZE]u8 {
+	packed: [quant.K_SCALE_SIZE]u8
+	for index in 0 ..< 4 {
+		packed[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
+		packed[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
+		packed[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
+	}
+	return packed
+}
+
+@(private = "file")
+lora_audit_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K) {
+	for &block, block_index in blocks {
+		block.d = quant.f32_to_f16(0.0015 + f32(block_index%5)*0.00025)
+		block.dmin = quant.f32_to_f16(0.0004 + f32(block_index%3)*0.0001)
+		scales: [8]u8
+		mins: [8]u8
+		for index in 0 ..< 8 {
+			scales[index] = u8(2 + (index*3 + block_index)%30)
+			mins[index] = u8(1 + (index*5 + block_index*2)%20)
+		}
+		block.scales = lora_audit_pack_q4_k_scales(scales, mins)
+		for &value, index in block.qs {
+			value = u8((index*37 + block_index*13 + 7) & 0xff)
+		}
+	}
+}
+
+@(private = "file")
+lora_audit_expect_q8_0_gpu_repack :: proc(t: ^testing.T, label: string, raw: []u8) {
+	raw_block := size_of(quant.Block_Q8_0)
+	gpu_block := quant.Q8_0_GPU_BLOCK_BYTES
+	if !testing.expectf(t, len(raw) > 0 && len(raw)%raw_block == 0, "%s raw Q8_0 bytes", label) {
+		return
+	}
+	block_count := len(raw) / raw_block
+	packed := make([]u8, block_count*gpu_block, context.temp_allocator)
+	if !testing.expectf(
+		t,
+		quant.repack_q8_0_for_gpu_into(packed, raw),
+		"%s Q8_0 repack must accept whole 34-byte blocks",
+		label,
+	) {
+		return
+	}
+	for block in 0 ..< block_count {
+		raw_slice := raw[block*raw_block:][:raw_block]
+		packed_slice := packed[block*gpu_block:][:gpu_block]
+		testing.expect_value(t, mem.compare(packed_slice[:2], raw_slice[:2]), 0)
+		testing.expect_value(t, mem.compare(packed_slice[2:4], []u8{0, 0}), 0)
+		testing.expect_value(t, mem.compare(packed_slice[4:], raw_slice[2:]), 0)
+	}
+}
+
+@(private = "file")
+lora_audit_expect_cpu_delta :: proc(
+	t: ^testing.T,
+	label: string,
+	adapter: ^LoRA_Adapter,
+	pair: LoRA_Pair,
+	token_count, rows, cols, rank: int,
+) {
+	source := make([]f32, token_count*cols, context.temp_allocator)
+	dst := make([]f32, token_count*rows, context.temp_allocator)
+	want := make([]f32, token_count*rows, context.temp_allocator)
+	intermediate := make([]f32, rank, context.temp_allocator)
+	for index in 0 ..< len(source) {
+		source[index] = f32((index*7 + 3)%19 - 9)*0.125
+	}
+	for index in 0 ..< len(dst) {
+		dst[index] = f32((index*5 + 1)%11 - 5)*0.25
+		want[index] = dst[index]
+	}
+	adapter.user_scale = 0.5
+	scale := pair.scale*adapter.user_scale
+	for token in 0 ..< token_count {
+		x := source[token*cols:][:cols]
+		for short_index in 0 ..< rank {
+			a_row := pair.a[short_index*cols:][:cols]
+			sum: f32
+			for value, col in a_row {
+				sum += value*x[col]
+			}
+			intermediate[short_index] = sum
+		}
+		y := want[token*rows:][:rows]
+		for row_index in 0 ..< rows {
+			b_row := pair.b[row_index*rank:][:rank]
+			sum: f32
+			for value, short_index in b_row {
+				sum += value*intermediate[short_index]
+			}
+			y[row_index] += scale*sum
+		}
+	}
+	lora_apply_pair(adapter, pair, dst, source, token_count)
+	expect_slices_close(t, label, dst, want, 1e-4)
+}
+
+@(private = "file")
 lora_audit_expect_failure :: proc(
 	t: ^testing.T,
 	base: ^gguf.File,
@@ -145,7 +245,7 @@ test_lora_q8_0_cpu_mixed_rank_matches_reference :: proc(t: ^testing.T) {
 	}
 	defer os.remove_all(dir)
 	target := "blk.0.attn_q.weight"
-	base_path := lora_audit_write_base(t, dir, "base-q8.gguf", target, 64, 5)
+	base_path := lora_audit_write_base(t, dir, "base-q8.gguf", "lfm3", target, 64, 5)
 	if !testing.expect(t, base_path != "", "base fixture must be written") {
 		return
 	}
@@ -272,7 +372,7 @@ test_lora_metadata_contract_rejects_bad_headers :: proc(t: ^testing.T) {
 	}
 	defer os.remove_all(dir)
 	target := "blk.0.attn_q.weight"
-	base_path := lora_audit_write_base(t, dir, "base-meta.gguf", target, 4, 3)
+	base_path := lora_audit_write_base(t, dir, "base-meta.gguf", "lfm3", target, 4, 3)
 	if !testing.expect(t, base_path != "", "base fixture must be written") {
 		return
 	}
@@ -326,7 +426,7 @@ test_lora_rejects_q8_0_operand_with_unaligned_rows :: proc(t: ^testing.T) {
 	}
 	defer os.remove_all(dir)
 	target := "blk.0.attn_q.weight"
-	base_path := lora_audit_write_base(t, dir, "base-q8-rows.gguf", target, 64, 32)
+	base_path := lora_audit_write_base(t, dir, "base-q8-rows.gguf", "lfm3", target, 64, 32)
 	if !testing.expect(t, base_path != "", "base fixture must be written") {
 		return
 	}
@@ -359,4 +459,226 @@ test_lora_rejects_q8_0_operand_with_unaligned_rows :: proc(t: ^testing.T) {
 		},
 	)
 	lora_audit_expect_failure(t, base, adapter_path, "cannot open LoRA adapter")
+}
+
+@(test)
+test_lora_muse_ember_q4_k_f16_rank32_contract :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "ternshift-lora-q4k-*", context.temp_allocator)
+	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
+		return
+	}
+	defer os.remove_all(dir)
+	target := "blk.0.attn_q.weight"
+	rank, rows, cols := 32, 32, 7680
+	base_path := lora_audit_write_base(t, dir, "base-q4k.gguf", "lfm3", target, cols, rows)
+	if !testing.expect(t, base_path != "", "base fixture must be written") {
+		return
+	}
+	base, open_err := gguf.open(base_path, .Mmap, context.temp_allocator)
+	if !testing.expectf(t, open_err == .None, "open base: %v", open_err) {
+		return
+	}
+	defer gguf.close(base)
+
+	a_blocks := make([]quant.Block_Q4_K, rank*(cols/quant.QK_K), context.temp_allocator)
+	lora_audit_fill_q4_k_blocks(a_blocks)
+	a_payload := mem.slice_to_bytes(a_blocks)
+	a_want := make([]f32, rank*cols, context.temp_allocator)
+	quant.dequantize_row_q4_k(a_blocks, a_want)
+
+	b_source := make([]f32, rows*rank, context.temp_allocator)
+	for index in 0 ..< len(b_source) {
+		b_source[index] = f32((index*13 + 5)%23 - 11)*0.0375
+	}
+	b_payload := lora_audit_f16_payload(b_source)
+	b_want := make([]f32, len(b_source), context.temp_allocator)
+	for value, index in b_source {
+		b_want[index] = quant.f16_to_f32(quant.f32_to_f16(value))
+	}
+
+	bad_b_payload := make(
+		[]u8,
+		(rows*rank/quant.QK_K)*size_of(quant.Block_Q4_K),
+		context.temp_allocator,
+	)
+	bad_path := lora_audit_write_adapter(
+		t, dir, "adapter-q4k-bad-b.gguf",
+		"lfm3", "adapter", "lora", 64,
+		true, true, true, true,
+		[]Lora_Audit_Tensor{
+			{
+				name = strings.concatenate({target, ".lora_a"}, context.temp_allocator),
+				dims = []u64{u64(cols), u64(rank)},
+				kind = .Q4_K,
+				payload = a_payload,
+			},
+			{
+				name = strings.concatenate({target, ".lora_b"}, context.temp_allocator),
+				dims = []u64{u64(rank), u64(rows)},
+				kind = .Q4_K,
+				payload = bad_b_payload,
+			},
+		},
+	)
+	lora_audit_expect_failure(t, base, bad_path, "cannot open LoRA adapter")
+
+	adapter_path := lora_audit_write_adapter(
+		t, dir, "adapter-q4k-f16.gguf",
+		"lfm3", "adapter", "lora", 64,
+		true, true, true, true,
+		[]Lora_Audit_Tensor{
+			{
+				name = strings.concatenate({target, ".lora_a"}, context.temp_allocator),
+				dims = []u64{u64(cols), u64(rank)},
+				kind = .Q4_K,
+				payload = a_payload,
+			},
+			{
+				name = strings.concatenate({target, ".lora_b"}, context.temp_allocator),
+				dims = []u64{u64(rank), u64(rows)},
+				kind = .F16,
+				payload = b_payload,
+			},
+		},
+	)
+	if !testing.expect(t, adapter_path != "", "Q4_K/F16 adapter fixture must be written") {
+		return
+	}
+	adapter, failure := lora_load(adapter_path, base, context.temp_allocator)
+	if !testing.expectf(t, failure == "", "load mixed Q4_K/F16 adapter: %s", failure) {
+		if failure != "" {
+			delete(failure, context.temp_allocator)
+		}
+		return
+	}
+	defer lora_destroy(adapter)
+	pair, found := adapter.pairs[target]
+	if !testing.expect(t, found, "loaded adapter must contain the target pair") {
+		return
+	}
+	a_host_row := (cols/quant.QK_K)*size_of(quant.Block_Q4_K)
+	b_host_row := rank*size_of(u16)
+	testing.expect_value(t, a_host_row, 4320)
+	testing.expect_value(t, b_host_row, 64)
+	testing.expect_value(t, pair.rank, rank)
+	testing.expect_value(t, pair.rows, rows)
+	testing.expect_value(t, pair.cols, cols)
+	testing.expect_value(t, pair.scale, f32(2))
+	testing.expect_value(t, pair.a_dtype, tensor.DType.Q4_K)
+	testing.expect_value(t, pair.b_dtype, tensor.DType.F16)
+	testing.expect_value(t, len(pair.a_raw), rank*a_host_row)
+	testing.expect_value(t, len(pair.b_raw), rows*b_host_row)
+	testing.expect_value(t, mem.compare(pair.a_raw, a_payload), 0)
+	testing.expect_value(t, mem.compare(pair.b_raw, b_payload), 0)
+	expect_slices_close(t, "decoded Q4_K A", pair.a, a_want, 0)
+	expect_slices_close(t, "decoded F16 B", pair.b, b_want, 0)
+	lora_audit_expect_cpu_delta(t, "mixed Q4_K/F16 CPU delta", adapter, pair, 2, rows, cols, rank)
+}
+
+@(test)
+test_lora_muse_ember_q8_0_a_b_rank32_contract :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "ternshift-lora-q8-ab-*", context.temp_allocator)
+	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
+		return
+	}
+	defer os.remove_all(dir)
+	target := "blk.0.attn_q.weight"
+	rank, rows, cols := 32, 32, 4096
+	base_path := lora_audit_write_base(t, dir, "base-q8-ab.gguf", "qwen4", target, cols, rows)
+	if !testing.expect(t, base_path != "", "base fixture must be written") {
+		return
+	}
+	base, open_err := gguf.open(base_path, .Mmap, context.temp_allocator)
+	if !testing.expectf(t, open_err == .None, "open base: %v", open_err) {
+		return
+	}
+	defer gguf.close(base)
+
+	a_source := make([]f32, rank*cols, context.temp_allocator)
+	for index in 0 ..< len(a_source) {
+		a_source[index] = f32((index*17 + 5)%29 - 14)*0.045
+	}
+	a_blocks := make([]quant.Block_Q8_0, len(a_source)/quant.QK8_0, context.temp_allocator)
+	quant.quantize_row_q8_0(a_source, a_blocks)
+	a_payload := mem.slice_to_bytes(a_blocks)
+	a_want := make([]f32, len(a_source), context.temp_allocator)
+	quant.dequantize_row_q8_0(a_blocks, a_want)
+
+	b_source := make([]f32, rows*rank, context.temp_allocator)
+	for index in 0 ..< len(b_source) {
+		b_source[index] = f32((index*11 + 7)%23 - 11)*0.07
+	}
+	b_blocks := make([]quant.Block_Q8_0, len(b_source)/quant.QK8_0, context.temp_allocator)
+	quant.quantize_row_q8_0(b_source, b_blocks)
+	b_payload := mem.slice_to_bytes(b_blocks)
+	b_want := make([]f32, len(b_source), context.temp_allocator)
+	quant.dequantize_row_q8_0(b_blocks, b_want)
+
+	adapter_path := lora_audit_write_adapter(
+		t, dir, "adapter-q8-ab.gguf",
+		"qwen4", "adapter", "lora", 64,
+		true, true, true, true,
+		[]Lora_Audit_Tensor{
+			{
+				name = strings.concatenate({target, ".lora_a"}, context.temp_allocator),
+				dims = []u64{u64(cols), u64(rank)},
+				kind = .Q8_0,
+				payload = a_payload,
+			},
+			{
+				name = strings.concatenate({target, ".lora_b"}, context.temp_allocator),
+				dims = []u64{u64(rank), u64(rows)},
+				kind = .Q8_0,
+				payload = b_payload,
+			},
+		},
+	)
+	if !testing.expect(t, adapter_path != "", "Q8_0 A/B adapter fixture must be written") {
+		return
+	}
+	adapter, failure := lora_load(adapter_path, base, context.temp_allocator)
+	if !testing.expectf(t, failure == "", "load Q8_0 A/B adapter: %s", failure) {
+		if failure != "" {
+			delete(failure, context.temp_allocator)
+		}
+		return
+	}
+	defer lora_destroy(adapter)
+	pair, found := adapter.pairs[target]
+	if !testing.expect(t, found, "loaded adapter must contain the target pair") {
+		return
+	}
+	a_host_row := (cols/quant.QK8_0)*size_of(quant.Block_Q8_0)
+	b_host_row := (rank/quant.QK8_0)*size_of(quant.Block_Q8_0)
+	a_device_row := (cols/quant.QK8_0)*quant.Q8_0_GPU_BLOCK_BYTES
+	b_device_row := (rank/quant.QK8_0)*quant.Q8_0_GPU_BLOCK_BYTES
+	testing.expect_value(t, a_host_row, 4352)
+	testing.expect_value(t, b_host_row, 34)
+	testing.expect_value(t, a_device_row, 4608)
+	testing.expect_value(t, b_device_row, 36)
+	testing.expect_value(t, pair.rank, rank)
+	testing.expect_value(t, pair.rows, rows)
+	testing.expect_value(t, pair.cols, cols)
+	testing.expect_value(t, pair.scale, f32(2))
+	testing.expect_value(t, pair.a_dtype, tensor.DType.Q8_0)
+	testing.expect_value(t, pair.b_dtype, tensor.DType.Q8_0)
+	testing.expect_value(t, len(pair.a_raw), rank*a_host_row)
+	testing.expect_value(t, len(pair.b_raw), rows*b_host_row)
+	testing.expect_value(
+		t,
+		(len(pair.a_raw)/size_of(quant.Block_Q8_0))*quant.Q8_0_GPU_BLOCK_BYTES,
+		rank*a_device_row,
+	)
+	testing.expect_value(
+		t,
+		(len(pair.b_raw)/size_of(quant.Block_Q8_0))*quant.Q8_0_GPU_BLOCK_BYTES,
+		rows*b_device_row,
+	)
+	testing.expect_value(t, mem.compare(pair.a_raw, a_payload), 0)
+	testing.expect_value(t, mem.compare(pair.b_raw, b_payload), 0)
+	expect_slices_close(t, "decoded Q8_0 A", pair.a, a_want, 0)
+	expect_slices_close(t, "decoded Q8_0 B", pair.b, b_want, 0)
+	lora_audit_expect_q8_0_gpu_repack(t, "Q8_0 A", pair.a_raw)
+	lora_audit_expect_q8_0_gpu_repack(t, "Q8_0 B", pair.b_raw)
+	lora_audit_expect_cpu_delta(t, "Q8_0/Q8_0 CPU delta", adapter, pair, 2, rows, cols, rank)
 }
