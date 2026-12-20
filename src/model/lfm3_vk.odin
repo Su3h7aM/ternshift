@@ -509,12 +509,12 @@ LFM3_Vk_Pipelines :: struct {
 	gemv_split_q6: vk.Compute_Pipeline,
 	gemm:         [tensor.DType]vk.Compute_Pipeline,
 	gemm64:       [tensor.DType]vk.Compute_Pipeline,
-	lora_a:       [3]vk.Compute_Pipeline,
-	lora_b:       [3]vk.Compute_Pipeline,
-	lora_a_multi: [3]vk.Compute_Pipeline,
-	lora_b_multi: [3]vk.Compute_Pipeline,
-	gate_up_lora: [3]vk.Compute_Pipeline,
-	in_proj_conv_lora:  [3]vk.Compute_Pipeline,
+	lora_a:       [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
+	lora_b:       [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
+	lora_a_multi: [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
+	lora_b_multi: [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
+	gate_up_lora: [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
+	in_proj_conv_lora:  [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
 }
 
 // LFM3_Vk_LoRA_Pair is one uploaded adapter operand pair in the device storage
@@ -3726,23 +3726,11 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 }
 
 // lfm3_vk_lora_format maps an adapter operand dtype to the generic LoRA delta
-// shader format. Only F32/F16/BF16 operands are supported on the GPU; every
-// other GGUF dtype stays CPU-only and fails explicitly.
+// shader format. F32/F16/BF16/Q4_K/Q8_0 share the model-wide operand mapping;
+// every other GGUF dtype stays CPU-only and fails explicitly.
 @(private)
 lfm3_vk_lora_format :: proc(dtype: tensor.DType) -> (format: vk.LoRA_Delta_Format, ok: bool) {
-	switch dtype {
-	case .F32:
-		return .F32, true
-	case .F16:
-		return .F16, true
-	case .BF16:
-		return .BF16, true
-	case .Q8_0, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K,
-	     .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S,
-	     .IQ1_M, .I32, .U32, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .F8_E4M3:
-		return .F32, false
-	}
-	return .F32, false
+	return lora_operand_format(dtype)
 }
 
 @(private)
@@ -3800,7 +3788,10 @@ lfm3_vk_load_lora_pipeline :: proc(
 ) -> (failure: string) {
 	shader, shader_err := vk.load_shader(name, ex.allocator, &ex.ctx)
 	if shader_err != .None {
-		return fmt.aprintf("cannot load %s: %s", name, vk.vk_error_string(shader_err), allocator = allocator)
+		return fmt.aprintf(
+			"cannot load Vulkan LoRA shader %s: %s",
+			name, vk.vk_error_string(shader_err), allocator = allocator,
+		)
 	}
 	defer vk.destroy_shader(&shader, ex.allocator)
 	pipeline, pipeline_err := vk.create_compute_pipeline(
@@ -3830,11 +3821,11 @@ lfm3_vk_lora_ensure_pipelines :: proc(
 	next_b_multi := ex.pipes.lora_b_multi
 	next_gate_up := ex.pipes.gate_up_lora
 	next_in_proj := ex.pipes.in_proj_conv_lora
-	created_a, created_b: [3]bool
-	created_a_multi, created_b_multi: [3]bool
-	created_gate_up, created_in_proj: [3]bool
+	created_a, created_b: [vk.LORA_DELTA_FORMAT_COUNT]bool
+	created_a_multi, created_b_multi: [vk.LORA_DELTA_FORMAT_COUNT]bool
+	created_gate_up, created_in_proj: [vk.LORA_DELTA_FORMAT_COUNT]bool
 	defer if failure != "" {
-		for index in 0 ..< 3 {
+		for index in 0 ..< vk.LORA_DELTA_FORMAT_COUNT {
 			if created_a[index] {
 				vk.destroy_compute_pipeline(&ex.ctx, &next_a[index])
 			}
@@ -3855,7 +3846,7 @@ lfm3_vk_lora_ensure_pipelines :: proc(
 			}
 		}
 	}
-	for format_index in 0 ..< 3 {
+	for format_index in 0 ..< vk.LORA_DELTA_FORMAT_COUNT {
 		format := vk.LoRA_Delta_Format(format_index)
 		lower := lfm3_vk_lora_format_name(format)
 		if need_a[format_index] && next_a[format_index].pipeline == 0 {
@@ -3967,22 +3958,37 @@ lfm3_vk_lora_validate_pair :: proc(
 	}
 	a_format, a_ok := lfm3_vk_lora_format(pair.a_dtype)
 	if !a_ok {
-		return fmt.aprintf("LoRA tensor %q has unsupported Vulkan dtype %v", name, pair.a_dtype, allocator = allocator)
+		return fmt.aprintf(
+			"LoRA tensor %q has unsupported Vulkan dtype %v (use F32, F16, BF16, Q4_K or Q8_0)",
+			name, pair.a_dtype, allocator = allocator,
+		)
 	}
 	b_format, b_ok := lfm3_vk_lora_format(pair.b_dtype)
 	if !b_ok {
-		return fmt.aprintf("LoRA tensor %q has unsupported Vulkan dtype %v", name, pair.b_dtype, allocator = allocator)
+		return fmt.aprintf(
+			"LoRA tensor %q has unsupported Vulkan dtype %v (use F32, F16, BF16, Q4_K or Q8_0)",
+			name, pair.b_dtype, allocator = allocator,
+		)
 	}
-	a_expected := lfm3_vk_lora_bytes(a_format, a_count)
-	b_expected := lfm3_vk_lora_bytes(b_format, b_count)
-	if a_expected <= 0 || b_expected <= 0 {
+	if a_count <= 0 || b_count <= 0 {
 		return fmt.aprintf("LoRA tensor %q has invalid operand geometry", name, allocator = allocator)
 	}
-	if len(pair.a_raw) != 0 && len(pair.a_raw) != a_expected {
-		return fmt.aprintf("LoRA tensor %q raw A bytes do not match its shape", name, allocator = allocator)
+	if !vk.lora_delta_operand_valid(a_format, a_count, len(pair.a_raw), len(pair.a)) {
+		return fmt.aprintf(
+			"LoRA tensor %q has malformed or undersized Vulkan A operands", name, allocator = allocator,
+		)
 	}
-	if len(pair.b_raw) != 0 && len(pair.b_raw) != b_expected {
-		return fmt.aprintf("LoRA tensor %q raw B bytes do not match its shape", name, allocator = allocator)
+	if !vk.lora_delta_operand_valid(b_format, b_count, len(pair.b_raw), len(pair.b)) {
+		return fmt.aprintf(
+			"LoRA tensor %q has malformed or undersized Vulkan B operands", name, allocator = allocator,
+		)
+	}
+	if lfm3_vk_lora_bytes(a_format, pair.cols) <= 0 ||
+	   lfm3_vk_lora_bytes(b_format, pair.rank) <= 0 {
+		return fmt.aprintf(
+			"LoRA tensor %q has Vulkan operand rows that are not whole blocks",
+			name, allocator = allocator,
+		)
 	}
 
 	expected: Gpu_Tensor
@@ -4052,7 +4058,7 @@ lfm3_vk_lora_upload_operand :: proc(
 
 // lfm3_vk_set_lora installs (or clears, with nil) the active LoRA adapter on
 // the device. It drains queued work and drops a prerecorded step first. The
-// replacement uploads stored F32/F16/BF16 operands in their original dtype and
+// replacement uploads stored F32/F16/BF16/Q4_K/Q8_0 operands in their original dtype and
 // swaps in only after every pipeline, buffer and byte is ready, so a failure
 // leaves the previous adapter untouched. The scratch buffer is reused across
 // swaps when it already covers the executor's max batch and the new rank.
@@ -4090,8 +4096,8 @@ lfm3_vk_set_lora :: proc(
 
 	total_bytes := u64(0)
 	max_rank := 0
-	need_a: [3]bool
-	need_b: [3]bool
+	need_a: [vk.LORA_DELTA_FORMAT_COUNT]bool
+	need_b: [vk.LORA_DELTA_FORMAT_COUNT]bool
 	pairs := make(map[string]LFM3_Vk_LoRA_Pair, allocator = ex.allocator)
 	committed := false
 	new_storage: vk.Buffer
@@ -4735,7 +4741,7 @@ lfm3_vk_lora_prepare_fused_b :: proc(
 	ex: ^LFM3_Vk_Executor,
 	command: ^vk.Command,
 	item: LFM3_Vk_LoRA_Item,
-	pipelines: ^[3]vk.Compute_Pipeline,
+	pipelines: ^[vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
 	max_rank: int,
 ) -> (apply: LFM3_Vk_LoRA_Apply, fused: bool, err: LFM3_Vk_Error) {
 	if !lfm3_vk_lora_active(ex) || item.tokens != 1 {

@@ -212,13 +212,13 @@ qwen4_mtp_vk_lora_entry_preflight :: proc(
 	   entry.rows <= 0 || entry.cols <= 0 {
 		return false
 	}
-	a_bytes := qwen4_lora_format_bytes(entry.a_format)
-	b_bytes := qwen4_lora_format_bytes(entry.b_format)
-	if a_bytes <= 0 || b_bytes <= 0 {
+	a_row_bytes, a_row_ok := lora_operand_row_bytes(entry.a_format, entry.cols)
+	b_row_bytes, b_row_ok := lora_operand_row_bytes(entry.b_format, entry.rank)
+	if !a_row_ok || !b_row_ok || a_row_bytes <= 0 || b_row_bytes <= 0 {
 		return false
 	}
-	a_span := u128(entry.a_offset)+u128(entry.rank)*u128(entry.cols)*u128(a_bytes)
-	b_span := u128(entry.b_offset)+u128(entry.rows)*u128(entry.rank)*u128(b_bytes)
+	a_span := u128(entry.a_offset)+u128(entry.rank)*u128(a_row_bytes)
+	b_span := u128(entry.b_offset)+u128(entry.rows)*u128(b_row_bytes)
 	return a_span <= u128(rt.storage.size) && b_span <= u128(rt.storage.size)
 }
 

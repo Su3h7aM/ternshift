@@ -10,6 +10,7 @@ import "core:sys/posix"
 import "core:testing"
 import "vendor:vulkan"
 import gguf "../gguf"
+import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -203,12 +204,22 @@ test_qwen4_vk_lora_mtp_targets_geometry_and_validation :: proc(t: ^testing.T) {
 		return
 	}
 	pair := bad_dtype.pairs[name_eh]
-	pair.a_dtype = .Q8_0
+	pair.a_dtype = .Q4_0
 	bad_dtype.pairs[name_eh] = pair
 	failure := qwen4_vk_lora_validate_adapter(&tiny.weights, &bad_dtype, 8, context.allocator)
 	testing.expectf(
 		t, failure != "" && strings.contains(failure, "unsupported dtype"),
-		"MTP Q8_0 A operand must fail with unsupported dtype, got %q", failure,
+		"MTP Q4_0 A operand must fail with unsupported dtype, got %q", failure,
+	)
+	if failure != "" {
+		delete(failure, context.allocator)
+	}
+	pair.a_dtype = .Q8_0
+	bad_dtype.pairs[name_eh] = pair
+	failure = qwen4_vk_lora_validate_adapter(&tiny.weights, &bad_dtype, 8, context.allocator)
+	testing.expectf(
+		t, failure != "" && strings.contains(failure, "whole number of blocks"),
+		"MTP Q8_0 A operand on unaligned cols must fail row-block validation, got %q", failure,
 	)
 	if failure != "" {
 		delete(failure, context.allocator)
@@ -379,6 +390,26 @@ test_qwen4_vk_lora_mtp_preflight_and_shortlist_bounds :: proc(t: ^testing.T) {
 	rt.mtp.entries[int(Qwen4_Mtp_LoRA_Target.Eh_Proj)].active = true
 	rt.output.active = false
 	testing.expect(t, qwen4_mtp_vk_lora_head_preflight(&state, 7))
+
+	// Quantized MTP entries size spans from device row bytes: Q4_K A uses
+	// 144-byte superblocks and Q8_0 B uses 36-byte GPU blocks at rank 32.
+	rt.tmp_tokens = 4
+	rt.tmp_rank = 32
+	rt.mtp.entries[int(Qwen4_Mtp_LoRA_Target.Eh_Proj)] = Qwen4_Vk_LoRA_Entry{
+		active = true, rank = 32, rows = 8, cols = 256, scale = 1,
+		a_offset = 0, b_offset = 8192,
+		a_format = .Q4_K, b_format = .Q8_0,
+	}
+	saved_storage_size := rt.storage.size
+	rt.storage.size = 8192 + 8*quant.Q8_0_GPU_BLOCK_BYTES
+	testing.expect(t, qwen4_mtp_vk_lora_entry_preflight(
+		&rt, &rt.mtp.entries[int(Qwen4_Mtp_LoRA_Target.Eh_Proj)], 4,
+	))
+	rt.storage.size = 8192 + 8*size_of(quant.Block_Q8_0)
+	testing.expect(t, !qwen4_mtp_vk_lora_entry_preflight(
+		&rt, &rt.mtp.entries[int(Qwen4_Mtp_LoRA_Target.Eh_Proj)], 4,
+	))
+	rt.storage.size = saved_storage_size
 }
 
 @(private)

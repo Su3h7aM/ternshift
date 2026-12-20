@@ -26,7 +26,9 @@
 //     exact F32 route fallback, and suspends incompatible fast Q8_0/BF16 router
 //     modes while a router target is active. `lora_vk.odin`, the LFM3 Vulkan
 //     executor and the Qwen4 Vulkan hybrid executor carry the GPU runtimes for the same
-//     validated adapter. Routed Qwen4 expert pairs (`ffn_gate/up/down_exps.weight`)
+//     validated adapter. Their shared Vulkan operand helpers support
+//     F32/F16/BF16/Q4_K/Q8_0, uploading Q4_K superblocks unchanged and
+//     repacking Q8_0 blocks to the 36-byte GPU layout. Routed Qwen4 expert pairs (`ffn_gate/up/down_exps.weight`)
 //     are validated and indexed as rank-3 per-expert slices in `expert_pairs`;
 //     CPU and Vulkan Qwen4 apply a selected expert's A/B to gate/up before
 //     SwiGLU and to down before the router-weighted combine in token, prefill,

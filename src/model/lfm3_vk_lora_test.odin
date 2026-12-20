@@ -107,11 +107,51 @@ lfm3_vk_lora_test_encode :: proc(
 			raw[index * 2 + 1] = u8(word >> 8)
 			decoded[index] = quant.bf16_to_f32(word)
 		}
+	case .Q8_0:
+		ensure(len(values)%quant.QK8_0 == 0, "Q8_0 LoRA test fixture needs whole blocks")
+		blocks := make([]quant.Block_Q8_0, len(values)/quant.QK8_0)
+		defer delete(blocks)
+		quant.quantize_row_q8_0(values, blocks)
+		raw = make([]u8, len(blocks)*size_of(quant.Block_Q8_0))
+		for block, index in blocks {
+			bytes := transmute([size_of(quant.Block_Q8_0)]u8)block
+			copy(raw[index*size_of(quant.Block_Q8_0):][:size_of(quant.Block_Q8_0)], bytes[:])
+		}
+		quant.dequantize_row_q8_0(blocks, decoded)
+	case .Q4_K:
+		ensure(len(values)%quant.QK_K == 0, "Q4_K LoRA test fixture needs whole blocks")
+		blocks := make([]quant.Block_Q4_K, len(values)/quant.QK_K)
+		defer delete(blocks)
+		lfm3_vk_lora_test_fill_q4_k_blocks(blocks)
+		raw = make([]u8, len(blocks)*size_of(quant.Block_Q4_K))
+		for block, index in blocks {
+			bytes := transmute([size_of(quant.Block_Q4_K)]u8)block
+			copy(raw[index*size_of(quant.Block_Q4_K):][:size_of(quant.Block_Q4_K)], bytes[:])
+		}
+		quant.dequantize_row_q4_k(blocks, decoded)
 	case:
 		panic("unsupported LoRA test dtype")
 	}
 	append(&ta.raws, raw)
 	return decoded, raw
+}
+
+@(private)
+lfm3_vk_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K) {
+	for &block, block_index in blocks {
+		block.d = quant.f32_to_f16(0.0015 + f32(block_index%5)*0.00025)
+		block.dmin = quant.f32_to_f16(0.0004 + f32(block_index%3)*0.0001)
+		scales := [8]u8{2, 5, 8, 11, 14, 17, 20, 23}
+		mins := [8]u8{1, 4, 7, 10, 13, 16, 19, 22}
+		for index in 0 ..< 4 {
+			block.scales[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
+			block.scales[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
+			block.scales[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
+		}
+		for &value, index in block.qs {
+			value = u8((index*37 + block_index*13 + 7) & 0xff)
+		}
+	}
 }
 
 @(private)
@@ -637,5 +677,72 @@ test_lfm3_vk_lora_in_proj_fused :: proc(t: ^testing.T) {
 	)
 	if lfm3_vk_lora_test_set(t, &ex, &high_rank.adapter, "high-rank ffn_down") {
 		lfm3_vk_lora_test_compare(t, &m, &ex, &high_rank.adapter, tokens, "high-rank ffn_down decode")
+	}
+}
+
+@(test)
+test_lfm3_vk_lora_quantized_operand_validation :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+
+	q4_format, q4_ok := lfm3_vk_lora_format(.Q4_K)
+	q8_format, q8_ok := lfm3_vk_lora_format(.Q8_0)
+	_, q4_0_ok := lfm3_vk_lora_format(.Q4_0)
+	testing.expect(t, q4_ok && q4_format == .Q4_K)
+	testing.expect(t, q8_ok && q8_format == .Q8_0)
+	testing.expect(t, !q4_0_ok)
+	testing.expect_value(t, lfm3_vk_lora_bytes(.Q4_K, quant.QK_K), size_of(quant.Block_Q4_K))
+	testing.expect_value(t, lfm3_vk_lora_bytes(.Q8_0, quant.QK8_0), quant.Q8_0_GPU_BLOCK_BYTES)
+
+	adapter: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&adapter)
+	defer lfm3_vk_lora_test_destroy_adapter(&adapter)
+	lfm3_vk_lora_test_add_pair(
+		&adapter, 0, "ffn_gate.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 71, .Q4_K, .Q8_0,
+	)
+	key := "blk.0.ffn_gate.weight"
+	pair, found := adapter.adapter.pairs[key]
+	if !testing.expect(t, found, "quantized LFM3 test pair must exist") {
+		return
+	}
+	if failure := lfm3_vk_lora_validate_pair(&ex, key, pair, context.allocator); failure != "" {
+		testing.expectf(t, false, "valid Q4_K/Q8_0 LFM3 pair rejected: %s", failure)
+		delete(failure)
+	}
+
+	missing_raw := pair
+	missing_raw.a_raw = nil
+	if failure := lfm3_vk_lora_validate_pair(
+		&ex, key, missing_raw, context.allocator,
+	); failure == "" {
+		testing.expect(t, false, "quantized LFM3 operand without raw bytes must fail")
+	} else {
+		testing.expect(t, strings.contains(failure, "Vulkan"), failure)
+		delete(failure)
+	}
+
+	bad_b_raw := make([]u8, (SYNTHETIC_FF*32/quant.QK_K)*size_of(quant.Block_Q4_K))
+	defer delete(bad_b_raw)
+	bad_b_values := make([]f32, SYNTHETIC_FF*32)
+	defer delete(bad_b_values)
+	bad_geometry := pair
+	bad_geometry.b_dtype = .Q4_K
+	bad_geometry.b_raw = bad_b_raw
+	bad_geometry.b = bad_b_values
+	if failure := lfm3_vk_lora_validate_pair(
+		&ex, key, bad_geometry, context.allocator,
+	); failure == "" {
+		testing.expect(t, false, "rank-32 Q4_K LFM3 B operand must fail row block validation")
+	} else {
+		delete(failure)
 	}
 }

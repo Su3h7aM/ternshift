@@ -25,7 +25,7 @@ import "../vk"
 // and the same decoded operands are kept on the host for the exact host-route
 // fallback.
 //
-// Adapter operands stay in their stored F32/F16/BF16 dtype. A/B bytes are kept
+// Adapter operands stay in their stored F32/F16/BF16/Q4_K/Q8_0 dtype. A/B bytes are kept
 // together in one immutable device storage buffer beside a rank scratch buffer;
 // each delta runs through the generic `lora_delta_dispatch` helper, which
 // supplies the two compute barriers and the whole-buffer push descriptors.
@@ -270,11 +270,6 @@ qwen4_lora_target_view :: proc(block: ^Qwen4_Block_Weights, target: Qwen4_LoRA_T
 @(private)
 qwen4_lora_dtype_format :: proc(dtype: tensor.DType) -> (format: vk.LoRA_Delta_Format, ok: bool) {
 	return lora_operand_format(dtype)
-}
-
-@(private)
-qwen4_lora_format_bytes :: proc(format: vk.LoRA_Delta_Format) -> int {
-	return vk.lora_delta_format_bytes(format)
 }
 
 @(private)
@@ -1266,7 +1261,7 @@ qwen4_vk_lora_validate_adapter :: proc(
 		b_format, b_format_ok := qwen4_lora_dtype_format(pair.b_dtype)
 		if !a_format_ok || !b_format_ok {
 			return fmt.aprintf(
-				"Qwen4 Vulkan LoRA target %q uses unsupported dtype A=%v B=%v (use F32, F16 or BF16)",
+				"Qwen4 Vulkan LoRA target %q uses unsupported dtype A=%v B=%v (use F32, F16, BF16, Q4_K or Q8_0)",
 				key, pair.a_dtype, pair.b_dtype, allocator = allocator,
 			)
 		}
@@ -1403,7 +1398,7 @@ qwen4_vk_lora_validate_adapter :: proc(
 		b_format, b_format_ok := qwen4_lora_dtype_format(pair.b_dtype)
 		if !a_format_ok || !b_format_ok {
 			return fmt.aprintf(
-				"LoRA routed expert target %q uses unsupported dtype A=%v B=%v (use F32, F16 or BF16)",
+				"LoRA routed expert target %q uses unsupported dtype A=%v B=%v (use F32, F16, BF16, Q4_K or Q8_0)",
 				key, pair.a_dtype, pair.b_dtype, allocator = allocator,
 			)
 		}
@@ -2364,8 +2359,8 @@ qwen4_vk_lora_apply_entry_rows :: proc(
 	   row_count > entry.rows-row_offset {
 		return .Invalid_Buffer_Size
 	}
-	row_bytes := qwen4_lora_format_bytes(entry.b_format)*entry.rank
-	if row_bytes <= 0 || row_offset > int(max(u32))/row_bytes {
+	row_bytes, row_ok := lora_operand_row_bytes(entry.b_format, entry.rank)
+	if !row_ok || row_bytes <= 0 || row_offset > int(max(u32))/row_bytes {
 		return .Invalid_Buffer_Size
 	}
 	b_offset := u64(entry.b_offset)+u64(row_offset)*u64(row_bytes)

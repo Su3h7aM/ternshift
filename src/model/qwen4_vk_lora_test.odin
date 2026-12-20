@@ -15,6 +15,7 @@ import vk "../vk"
 qwen4_lora_test_encode_operand :: proc(
 	values: []f32,
 	dtype: tensor.DType,
+	seed := 0,
 ) -> (raw: []u8, decoded: []f32, ok: bool) {
 	decoded = make([]f32, len(values))
 	#partial switch dtype {
@@ -36,11 +37,62 @@ qwen4_lora_test_encode_operand :: proc(
 			}
 			words[index] = word
 		}
+	case .Q8_0:
+		if len(values)%quant.QK8_0 != 0 {
+			delete(decoded)
+			return nil, nil, false
+		}
+		blocks := make([]quant.Block_Q8_0, len(values)/quant.QK8_0)
+		defer delete(blocks)
+		quant.quantize_row_q8_0(values, blocks)
+		raw = make([]u8, len(blocks)*size_of(quant.Block_Q8_0))
+		copy(raw, slice.to_bytes(blocks))
+		quant.dequantize_row_q8_0(blocks, decoded)
+	case .Q4_K:
+		if len(values)%quant.QK_K != 0 {
+			delete(decoded)
+			return nil, nil, false
+		}
+		blocks := make([]quant.Block_Q4_K, len(values)/quant.QK_K)
+		defer delete(blocks)
+		qwen4_lora_test_fill_q4_k_blocks(blocks, seed)
+		raw = make([]u8, len(blocks)*size_of(quant.Block_Q4_K))
+		copy(raw, slice.to_bytes(blocks))
+		quant.dequantize_row_q4_k(blocks, decoded)
 	case:
 		delete(decoded)
 		return nil, nil, false
 	}
 	return raw, decoded, true
+}
+
+@(private)
+qwen4_lora_test_pack_q4_k_scales :: proc(scales, mins: [8]u8) -> [quant.K_SCALE_SIZE]u8 {
+	packed: [quant.K_SCALE_SIZE]u8
+	for index in 0 ..< 4 {
+		packed[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
+		packed[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
+		packed[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
+	}
+	return packed
+}
+
+@(private)
+qwen4_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K, seed: int) {
+	for &block, block_index in blocks {
+		block.d = quant.f32_to_f16(0.0015 + f32((block_index + seed)%5)*0.00025)
+		block.dmin = quant.f32_to_f16(0.0004 + f32((block_index + seed)%3)*0.0001)
+		scales: [8]u8
+		mins: [8]u8
+		for index in 0 ..< 8 {
+			scales[index] = u8(2 + (index*3 + block_index + seed)%30)
+			mins[index] = u8(1 + (index*5 + block_index*2 + seed)%20)
+		}
+		block.scales = qwen4_lora_test_pack_q4_k_scales(scales, mins)
+		for &value, index in block.qs {
+			value = u8((index*37 + block_index*13 + seed*7 + 7) & 0xff)
+		}
+	}
 }
 
 @(private)
@@ -62,11 +114,11 @@ qwen4_lora_test_add_pair :: proc(
 	for index in 0 ..< len(b_values) {
 		b_values[index] = (f32(index%5)-2.0)*0.09-f32(seed)*0.02
 	}
-	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, a_dtype)
+	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, a_dtype, int(seed))
 	if !a_ok {
 		return false
 	}
-	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, b_dtype)
+	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, b_dtype, int(seed)+17)
 	if !b_ok {
 		delete(a_raw)
 		delete(a_decoded)
@@ -764,7 +816,7 @@ test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 		bad_dtype.pairs[key] = LoRA_Pair{
 			name = key, rank = 1, rows = view.rows, cols = view.cols, scale = 1,
 			a = make([]f32, view.cols), b = make([]f32, view.rows),
-			a_dtype = .Q8_0, b_dtype = .F32,
+			a_dtype = .Q4_0, b_dtype = .F32,
 		}
 	}
 	failure := qwen4_vk_hybrid_set_lora(&executor, &bad_dtype, context.allocator)
@@ -1906,8 +1958,8 @@ qwen4_vk_lora_test_add_expert_pair :: proc(
 			}
 		}
 	}
-	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, a_dtype)
-	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, b_dtype)
+	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, a_dtype, int(seed))
+	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, b_dtype, int(seed)+17)
 	delete(a_values)
 	delete(b_values)
 	if !a_ok || !b_ok {
@@ -3033,7 +3085,7 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 	}
 	defer qwen4_lora_test_adapter_destroy(&bad_dtype)
 	dtype_pair := &bad_dtype.expert_pairs["blk.0.ffn_gate_exps.weight"]
-	dtype_pair.a_dtype = .Q8_0
+	dtype_pair.a_dtype = .Q4_0
 	qwen4_vk_lora_test_expect_validation_failure(
 		t, &fx.weights, &bad_dtype, 8, 0, "unsupported dtype",
 	)
@@ -4280,4 +4332,501 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	testing.expect(t, !qwen4_vk_lora_output_hc_up_active(&executor.lora))
 	testing.expect(t, slice.equal(base_down, fx.weights.blocks[0].hc_attn_down_inject.data))
 	testing.expect(t, slice.equal(base_head, fx.weights.output_hc_down.data))
+}
+
+@(private)
+qwen4_lora_test_check_close :: proc(
+	t: ^testing.T,
+	label: string,
+	got, want: []f32,
+	tolerance := f32(1.0e-4),
+) -> bool {
+	if !testing.expect_value(t, len(got), len(want)) {
+		return false
+	}
+	worst: f32
+	for value, index in got {
+		worst = max(worst, math.abs(value-want[index]))
+	}
+	return testing.expectf(
+		t, worst <= tolerance*max(f32(1), math.abs(want[0])),
+		"%s max error %g", label, worst,
+	)
+}
+
+@(private)
+qwen4_lora_test_check_entry_upload :: proc(
+	t: ^testing.T,
+	storage: []u8,
+	entry: ^Qwen4_Vk_LoRA_Entry,
+	pair: LoRA_Pair,
+	label: string,
+) {
+	a_want, a_ok := lora_vk_test_expected_upload_bytes(entry.a_format, pair.a_raw)
+	b_want, b_ok := lora_vk_test_expected_upload_bytes(entry.b_format, pair.b_raw)
+	if !testing.expectf(t, a_ok && b_ok, "%s operand layout", label) {
+		delete(a_want)
+		delete(b_want)
+		return
+	}
+	defer delete(a_want)
+	defer delete(b_want)
+	a_at := int(entry.a_offset)
+	b_at := int(entry.b_offset)
+	testing.expectf(t, mem.compare(storage[a_at:][:len(a_want)], a_want) == 0, "%s A upload layout", label)
+	testing.expectf(t, mem.compare(storage[b_at:][:len(b_want)], b_want) == 0, "%s B upload layout", label)
+}
+
+@(private)
+qwen4_lora_test_gpu_dense_parity :: proc(
+	t: ^testing.T,
+	ctx: ^vk.Compute_Context,
+	rt: ^Qwen4_Vk_LoRA_Runtime,
+	adapter: ^LoRA_Adapter,
+	name: string,
+	layer: int,
+	target: Qwen4_LoRA_Target,
+	tokens: int,
+) -> bool {
+	pair, found := adapter.pairs[name]
+	if !testing.expectf(t, found, "dense adapter pair %q missing", name) {
+		return false
+	}
+	src_host := make([]f32, tokens*pair.cols)
+	defer delete(src_host)
+	dst_host := make([]f32, tokens*pair.rows)
+	defer delete(dst_host)
+	for &value, index in src_host {
+		value = f32((index*7 + 3)%19 - 9)*0.125
+	}
+	for &value, index in dst_host {
+		value = f32((index*5 + 1)%11 - 5)*0.25
+	}
+	want := make([]f32, len(dst_host))
+	defer delete(want)
+	copy(want, dst_host)
+	lora_apply_pair(adapter, pair, want, src_host, tokens)
+
+	src_buf, src_err := vk.create_buffer(ctx, u64(len(src_host))*size_of(f32), .Device_Local)
+	if !testing.expectf(t, src_err == .None, "create dense LoRA source: %s", vk.vk_error_string(src_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &src_buf)
+	dst_buf, dst_err := vk.create_buffer(ctx, u64(len(dst_host))*size_of(f32), .Device_Local)
+	if !testing.expectf(t, dst_err == .None, "create dense LoRA destination: %s", vk.vk_error_string(dst_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &dst_buf)
+	if err := vk.upload_bytes(ctx, &src_buf, slice.to_bytes(src_host)); err != .None {
+		testing.expectf(t, false, "upload dense LoRA source: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.upload_bytes(ctx, &dst_buf, slice.to_bytes(dst_host)); err != .None {
+		testing.expectf(t, false, "upload dense LoRA destination: %s", vk.vk_error_string(err))
+		return false
+	}
+	command, cmd_err := vk.cmd_begin(ctx)
+	if !testing.expectf(t, cmd_err == .None, "dense LoRA cmd_begin: %s", vk.vk_error_string(cmd_err)) {
+		return false
+	}
+	if err := qwen4_vk_lora_apply(
+		rt, &command, layer, target,
+		&src_buf, 0, pair.cols, &dst_buf, 0, pair.rows, tokens,
+	); err != .None {
+		vk.cmd_cancel(&command)
+		testing.expectf(t, false, "apply dense LoRA %s: %s", name, vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "submit dense LoRA %s: %s", name, vk.vk_error_string(err))
+		return false
+	}
+	got := make([]f32, len(dst_host))
+	defer delete(got)
+	if err := vk.download_bytes(ctx, &dst_buf, slice.to_bytes(got)); err != .None {
+		testing.expectf(t, false, "download dense LoRA %s: %s", name, vk.vk_error_string(err))
+		return false
+	}
+	return qwen4_lora_test_check_close(t, fmt.tprintf("Qwen4 GPU %s matches CPU", name), got, want, 2e-4)
+}
+
+@(private)
+qwen4_lora_test_gpu_rows_parity :: proc(
+	t: ^testing.T,
+	ctx: ^vk.Compute_Context,
+	rt: ^Qwen4_Vk_LoRA_Runtime,
+	adapter: ^LoRA_Adapter,
+	name: string,
+	layer: int,
+	target: Qwen4_LoRA_Target,
+	row_offset, row_count, tokens: int,
+) -> bool {
+	pair, found := adapter.pairs[name]
+	if !testing.expectf(t, found, "HC adapter pair %q missing", name) {
+		return false
+	}
+	if !testing.expect(t, row_offset >= 0 && row_count > 0 && row_offset+row_count <= pair.rows) {
+		return false
+	}
+	src_host := make([]f32, tokens*pair.cols)
+	defer delete(src_host)
+	dst_host := make([]f32, tokens*row_count)
+	defer delete(dst_host)
+	for &value, index in src_host {
+		value = f32((index*9 + 1)%17 - 8)*0.09375
+	}
+	for &value, index in dst_host {
+		value = f32((index*3 + 2)%13 - 6)*0.1875
+	}
+	sub_pair := pair
+	sub_pair.rows = row_count
+	sub_pair.b = pair.b[row_offset*pair.rank:][:row_count*pair.rank]
+	want := make([]f32, len(dst_host))
+	defer delete(want)
+	copy(want, dst_host)
+	lora_apply_pair(adapter, sub_pair, want, src_host, tokens)
+
+	src_buf, src_err := vk.create_buffer(ctx, u64(len(src_host))*size_of(f32), .Device_Local)
+	if !testing.expectf(t, src_err == .None, "create row-slice LoRA source: %s", vk.vk_error_string(src_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &src_buf)
+	dst_buf, dst_err := vk.create_buffer(ctx, u64(len(dst_host))*size_of(f32), .Device_Local)
+	if !testing.expectf(t, dst_err == .None, "create row-slice LoRA destination: %s", vk.vk_error_string(dst_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &dst_buf)
+	if err := vk.upload_bytes(ctx, &src_buf, slice.to_bytes(src_host)); err != .None {
+		testing.expectf(t, false, "upload row-slice LoRA source: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.upload_bytes(ctx, &dst_buf, slice.to_bytes(dst_host)); err != .None {
+		testing.expectf(t, false, "upload row-slice LoRA destination: %s", vk.vk_error_string(err))
+		return false
+	}
+	command, cmd_err := vk.cmd_begin(ctx)
+	if !testing.expectf(t, cmd_err == .None, "row-slice LoRA cmd_begin: %s", vk.vk_error_string(cmd_err)) {
+		return false
+	}
+	if err := qwen4_vk_lora_apply_rows(
+		rt, &command, layer, target, row_offset, row_count,
+		&src_buf, 0, pair.cols, &dst_buf, 0, row_count, tokens,
+	); err != .None {
+		vk.cmd_cancel(&command)
+		testing.expectf(t, false, "apply row-slice LoRA %s: %s", name, vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "submit row-slice LoRA %s: %s", name, vk.vk_error_string(err))
+		return false
+	}
+	got := make([]f32, len(dst_host))
+	defer delete(got)
+	if err := vk.download_bytes(ctx, &dst_buf, slice.to_bytes(got)); err != .None {
+		testing.expectf(t, false, "download row-slice LoRA %s: %s", name, vk.vk_error_string(err))
+		return false
+	}
+	return qwen4_lora_test_check_close(t, fmt.tprintf("Qwen4 GPU rows %s match CPU", name), got, want, 2e-4)
+}
+
+@(private)
+qwen4_lora_test_gpu_output_indexed_parity :: proc(
+	t: ^testing.T,
+	ctx: ^vk.Compute_Context,
+	rt: ^Qwen4_Vk_LoRA_Runtime,
+	adapter: ^LoRA_Adapter,
+	name: string,
+	indices: []u32,
+) -> bool {
+	pair, found := adapter.pairs[name]
+	if !testing.expectf(t, found, "output adapter pair %q missing", name) {
+		return false
+	}
+	src_host := make([]f32, pair.cols)
+	defer delete(src_host)
+	dst_host := make([]f32, len(indices))
+	defer delete(dst_host)
+	for &value, index in src_host {
+		value = f32((index*11 + 5)%23 - 11)*0.09375
+	}
+	for &value, index in dst_host {
+		value = f32((index*7 + 3)%17 - 8)*0.1875
+	}
+	selected_b := make([]f32, len(indices)*pair.rank)
+	defer delete(selected_b)
+	for id, slot in indices {
+		copy(selected_b[slot*pair.rank:][:pair.rank], pair.b[int(id)*pair.rank:][:pair.rank])
+	}
+	selected_pair := pair
+	selected_pair.rows = len(indices)
+	selected_pair.b = selected_b
+	want := make([]f32, len(dst_host))
+	defer delete(want)
+	copy(want, dst_host)
+	lora_apply_pair(adapter, selected_pair, want, src_host, 1)
+
+	src_buf, src_err := vk.create_buffer(ctx, u64(len(src_host))*size_of(f32), .Device_Local)
+	if !testing.expectf(t, src_err == .None, "create indexed output source: %s", vk.vk_error_string(src_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &src_buf)
+	dst_buf, dst_err := vk.create_buffer(ctx, u64(len(dst_host))*size_of(f32), .Device_Local)
+	if !testing.expectf(t, dst_err == .None, "create indexed output destination: %s", vk.vk_error_string(dst_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &dst_buf)
+	indices_bytes := make([]u8, len(indices)*size_of(u32))
+	defer delete(indices_bytes)
+	copy(indices_bytes, slice.to_bytes(indices))
+	indices_buf, indices_err := vk.create_buffer(ctx, u64(len(indices_bytes)), .Device_Local)
+	if !testing.expectf(t, indices_err == .None, "create indexed output indices: %s", vk.vk_error_string(indices_err)) {
+		return false
+	}
+	defer vk.destroy_buffer(ctx, &indices_buf)
+	if err := vk.upload_bytes(ctx, &src_buf, slice.to_bytes(src_host)); err != .None {
+		testing.expectf(t, false, "upload indexed output source: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.upload_bytes(ctx, &dst_buf, slice.to_bytes(dst_host)); err != .None {
+		testing.expectf(t, false, "upload indexed output destination: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.upload_bytes(ctx, &indices_buf, indices_bytes); err != .None {
+		testing.expectf(t, false, "upload indexed output indices: %s", vk.vk_error_string(err))
+		return false
+	}
+	command, cmd_err := vk.cmd_begin(ctx)
+	if !testing.expectf(t, cmd_err == .None, "indexed output cmd_begin: %s", vk.vk_error_string(cmd_err)) {
+		return false
+	}
+	if err := qwen4_vk_lora_apply_output_indexed(
+		rt, &command, &indices_buf, len(indices),
+		&src_buf, 0, pair.cols, &dst_buf, 0, len(indices), 1,
+	); err != .None {
+		vk.cmd_cancel(&command)
+		testing.expectf(t, false, "apply indexed output LoRA: %s", vk.vk_error_string(err))
+		return false
+	}
+	if err := vk.cmd_end_and_submit(&command); err != .None {
+		testing.expectf(t, false, "submit indexed output LoRA: %s", vk.vk_error_string(err))
+		return false
+	}
+	got := make([]f32, len(dst_host))
+	defer delete(got)
+	if err := vk.download_bytes(ctx, &dst_buf, slice.to_bytes(got)); err != .None {
+		testing.expectf(t, false, "download indexed output LoRA: %s", vk.vk_error_string(err))
+		return false
+	}
+	return qwen4_lora_test_check_close(t, "Qwen4 GPU indexed output matches CPU", got, want, 2e-4)
+}
+
+@(test)
+test_qwen4_vk_lora_quantized_runtime_upload_swap_and_rollback :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	qwen4_lora_test_name_fixture_views(&fx.weights)
+
+	block0 := &fx.weights.blocks[0]
+	block1 := &fx.weights.blocks[1]
+	qkv_view := qwen4_lora_target_view(block0, .Attn_Qkv_Gate)
+	q_view := qwen4_lora_target_view(block1, .Attn_Q)
+	hc_view := qwen4_lora_target_view(block1, .Hc_Attn_Down)
+	shared_view := qwen4_lora_target_view(block0, .Ffn_Gate_Shexp)
+
+	adapter := LoRA_Adapter{user_scale = 1}
+	defer qwen4_lora_test_adapter_destroy(&adapter)
+	if !testing.expect(
+		t, qwen4_lora_test_add_pair(&adapter, "blk.0.attn_qkv_gate.weight", 32, qkv_view.rows, qkv_view.cols, 0.5, .Q4_K, .F16, 1) &&
+		qwen4_lora_test_add_pair(&adapter, "blk.1.attn_q.weight", 32, q_view.rows, q_view.cols, 0.5, .Q8_0, .Q8_0, 2) &&
+		qwen4_lora_test_add_pair(&adapter, "blk.1.hc_attn_down.weight", 32, hc_view.rows, hc_view.cols, 0.5, .Q4_K, .Q8_0, 3) &&
+		qwen4_lora_test_add_pair(&adapter, "blk.0.ffn_gate_shexp.weight", 32, shared_view.rows, shared_view.cols, 0.5, .Q8_0, .F16, 4) &&
+		qwen4_lora_test_add_pair(&adapter, "output.weight", 32, fx.weights.output.rows, fx.weights.output.cols, 0.5, .Q4_K, .Q8_0, 5),
+		"quantized Qwen4 adapter pairs must build",
+	) {
+		return
+	}
+	adapter.hc_active = true
+	if !testing.expect(t, qwen4_vk_lora_test_add_expert_pair(
+		&adapter, "blk.0.ffn_gate_exps.weight", 256, 256, 4, 32, 0.5,
+		.Q4_K, .Q8_0, 0xf, 6,
+	)) {
+		return
+	}
+
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 quantized LoRA runtime test: %s", vk.vk_error_string(err))
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	if !ctx.caps.push_descriptor {
+		fmt.printfln("skipping Qwen4 quantized LoRA runtime test: device has no push descriptors")
+		return
+	}
+
+	rt: Qwen4_Vk_LoRA_Runtime
+	if failure := qwen4_vk_lora_runtime_set(&ctx, &rt, &fx.weights, &adapter, 8, context.allocator); failure != "" {
+		testing.expectf(t, false, "quantized Qwen4 runtime set: %s", failure)
+		delete(failure)
+		return
+	}
+	defer qwen4_vk_lora_runtime_destroy(&rt)
+
+	testing.expect(t, rt.pipeline_a[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0)
+	testing.expect(t, rt.pipeline_a[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0)
+	testing.expect(t, rt.pipeline_b[int(vk.LoRA_Delta_Format.F16)].pipeline != 0)
+	testing.expect(t, rt.pipeline_b[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0)
+	testing.expect(t, rt.pipeline_b_indexed[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0)
+	testing.expect_value(t, rt.pair_count, 6)
+
+	storage := make([]u8, int(rt.storage.size))
+	defer delete(storage)
+	if err := vk.download_bytes(&ctx, &rt.storage, storage); err != .None {
+		testing.expectf(t, false, "download Qwen4 LoRA storage: %s", vk.vk_error_string(err))
+		return
+	}
+	qwen4_lora_test_check_entry_upload(
+		t, storage, &rt.layers[0].targets[int(Qwen4_LoRA_Target.Attn_Qkv_Gate)],
+		adapter.pairs["blk.0.attn_qkv_gate.weight"], "Q4_K/F16",
+	)
+	qwen4_lora_test_check_entry_upload(
+		t, storage, &rt.layers[1].targets[int(Qwen4_LoRA_Target.Attn_Q)],
+		adapter.pairs["blk.1.attn_q.weight"], "Q8_0/Q8_0",
+	)
+	qwen4_lora_test_check_entry_upload(
+		t, storage, &rt.layers[1].targets[int(Qwen4_LoRA_Target.Hc_Attn_Down)],
+		adapter.pairs["blk.1.hc_attn_down.weight"], "HC Q4_K/Q8_0",
+	)
+	qwen4_lora_test_check_entry_upload(
+		t, storage, &rt.output, adapter.pairs["output.weight"], "indexed output Q4_K/Q8_0",
+	)
+
+	expert_pair := adapter.expert_pairs["blk.0.ffn_gate_exps.weight"]
+	expert_entry := &rt.layers[0].experts[int(Qwen4_LoRA_Expert_Target.Gate)].entries[0]
+	expert_storage := make([]u8, int(expert_entry.storage.size))
+	defer delete(expert_storage)
+	if err := vk.download_bytes(&ctx, &expert_entry.storage, expert_storage); err != .None {
+		testing.expectf(t, false, "download Qwen4 expert LoRA storage: %s", vk.vk_error_string(err))
+		return
+	}
+	expert_a_want, expert_a_ok := lora_vk_test_expected_upload_bytes(
+		expert_entry.a_format, expert_pair.expert_slices[0].a_raw,
+	)
+	expert_b_want, expert_b_ok := lora_vk_test_expected_upload_bytes(
+		expert_entry.b_format, expert_pair.expert_slices[0].b_raw,
+	)
+	if testing.expect(t, expert_a_ok && expert_b_ok, "expert expected upload layout") {
+		defer delete(expert_a_want)
+		defer delete(expert_b_want)
+		testing.expect(t, mem.compare(expert_storage[:len(expert_a_want)], expert_a_want) == 0)
+		b_at := int(expert_entry.b_offset)
+		testing.expect(t, mem.compare(expert_storage[b_at:][:len(expert_b_want)], expert_b_want) == 0)
+	}
+
+	testing.expect(t, qwen4_lora_test_gpu_dense_parity(
+		t, &ctx, &rt, &adapter, "blk.0.attn_qkv_gate.weight", 0, .Attn_Qkv_Gate, 2,
+	))
+	testing.expect(t, qwen4_lora_test_gpu_dense_parity(
+		t, &ctx, &rt, &adapter, "blk.1.attn_q.weight", 1, .Attn_Q, 2,
+	))
+	testing.expect(t, qwen4_lora_test_gpu_dense_parity(
+		t, &ctx, &rt, &adapter, "blk.0.ffn_gate_shexp.weight", 0, .Ffn_Gate_Shexp, 2,
+	))
+	testing.expect(t, qwen4_lora_test_gpu_rows_parity(
+		t, &ctx, &rt, &adapter, "blk.1.hc_attn_down.weight", 1, .Hc_Attn_Down, 32, 64, 2,
+	))
+	testing.expect(t, qwen4_lora_test_gpu_output_indexed_parity(
+		t, &ctx, &rt, &adapter, "output.weight", []u32{3, 0, 63},
+	))
+
+	expert_host_pair := rt.host_adapter.expert_pairs["blk.0.ffn_gate_exps.weight"]
+	src_tokens := 2
+	src_cols := expert_host_pair.cols
+	expert_rows := expert_host_pair.rows
+	expert_src := make([]f32, src_tokens*src_cols)
+	defer delete(expert_src)
+	expert_dst := make([]f32, src_tokens*expert_rows)
+	defer delete(expert_dst)
+	for &value, index in expert_src {
+		value = f32((index*5 + 1)%13 - 6)*0.0625
+	}
+	for &value, index in expert_dst {
+		value = f32((index*3 + 2)%11 - 5)*0.125
+	}
+	expert_want := qwen4_vk_lora_test_expert_expected(
+		&rt.host_adapter, &expert_host_pair, 0, src_tokens,
+		expert_src, expert_dst, 0, 0, src_cols, expert_rows,
+	)
+	defer delete(expert_want)
+	expert_got, expert_err := qwen4_vk_lora_test_apply_expert_device(
+		&ctx, &rt, 0, .Gate, 0,
+		expert_src, expert_dst, 0, 0, src_cols, expert_rows, src_tokens,
+	)
+	if testing.expectf(t, expert_err == .None, "apply quantized Qwen4 expert: %s", vk.vk_error_string(expert_err)) {
+		defer delete(expert_got)
+		qwen4_lora_test_check_close(t, "Qwen4 GPU quantized expert matches CPU", expert_got, expert_want, 2e-4)
+	}
+
+	// Swap to a float adapter while keeping quantized pipelines cached, then
+	// verify a malformed quantized replacement rolls back without changing the
+	// active float adapter.
+	q4_pipeline := rt.pipeline_a[int(vk.LoRA_Delta_Format.Q4_K)].pipeline
+	indexed_q8_pipeline := rt.pipeline_b_indexed[int(vk.LoRA_Delta_Format.Q8_0)].pipeline
+	swap := LoRA_Adapter{user_scale = 1}
+	defer qwen4_lora_test_adapter_destroy(&swap)
+	if !testing.expect(t, qwen4_lora_test_add_pair(
+		&swap, "blk.1.attn_q.weight", 2, q_view.rows, q_view.cols, 0.5, .F16, .F16, 9,
+	)) {
+		return
+	}
+	generation_before := rt.generation
+	if failure := qwen4_vk_lora_runtime_set(&ctx, &rt, &fx.weights, &swap, 8, context.allocator); failure != "" {
+		testing.expectf(t, false, "swap to float Qwen4 adapter: %s", failure)
+		delete(failure)
+		return
+	}
+	testing.expect_value(t, rt.pair_count, 1)
+	testing.expect(t, rt.generation > generation_before)
+	testing.expect_value(t, rt.pipeline_a[int(vk.LoRA_Delta_Format.Q4_K)].pipeline, q4_pipeline)
+	testing.expect_value(t, rt.pipeline_b_indexed[int(vk.LoRA_Delta_Format.Q8_0)].pipeline, indexed_q8_pipeline)
+	testing.expect(t, qwen4_lora_test_gpu_dense_parity(
+		t, &ctx, &rt, &swap, "blk.1.attn_q.weight", 1, .Attn_Q, 2,
+	))
+	float_generation := rt.generation
+
+	bad_quantized := LoRA_Adapter{user_scale = 1}
+	defer qwen4_lora_test_adapter_destroy(&bad_quantized)
+	if !testing.expect(t, qwen4_lora_test_add_pair(
+		&bad_quantized, "blk.1.attn_q.weight", 32, q_view.rows, q_view.cols, 0.5,
+		.Q4_K, .Q4_K, 10,
+	)) {
+		return
+	}
+	if failure := qwen4_vk_lora_runtime_set(
+		&ctx, &rt, &fx.weights, &bad_quantized, 8, context.allocator,
+	); failure == "" {
+		testing.expect(t, false, "rank-32 Q4_K B must fail Qwen4 runtime validation")
+	} else {
+		testing.expect(
+			t, strings.contains(failure, "whole number of blocks") ||
+				strings.contains(failure, "unsupported dtype"),
+			failure,
+		)
+		delete(failure)
+	}
+	testing.expect_value(t, rt.generation, float_generation)
+	testing.expect(t, qwen4_lora_test_gpu_dense_parity(
+		t, &ctx, &rt, &swap, "blk.1.attn_q.weight", 1, .Attn_Q, 2,
+	))
+
+	if failure := qwen4_vk_lora_runtime_set(&ctx, &rt, &fx.weights, nil, 8, context.allocator); failure != "" {
+		testing.expectf(t, false, "unload Qwen4 quantized runtime: %s", failure)
+		delete(failure)
+		return
+	}
+	testing.expect(t, !qwen4_vk_lora_active(&rt))
+	testing.expect_value(t, rt.pipeline_a[int(vk.LoRA_Delta_Format.Q4_K)].pipeline, q4_pipeline)
 }

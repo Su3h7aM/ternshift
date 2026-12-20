@@ -16,8 +16,8 @@ import "../vk"
 // never modified.
 //
 // The generic `lora_delta` pipelines take the adapter operand format as a
-// compile-time parameter, so F32/F16/BF16 operands share one descriptor layout
-// and one push-constant block.
+// compile-time parameter, so F32/F16/BF16/Q4_K/Q8_0 operands share one
+// descriptor layout and one push-constant block.
 //
 // Devices without VK_KHR_push_descriptor reject GPU adapters. If a quantized
 // operand is not supported, setup fails explicitly before any device buffer or
@@ -58,7 +58,9 @@ LoRA_Vk_Runtime :: struct {
 }
 
 // lora_operand_format maps a validated adapter tensor dtype to the GPU operand
-// format. Other quantized formats remain CPU-only and fail explicitly here.
+// format. Q4_K is uploaded as its stored 144-byte superblocks and Q8_0 is
+// repacked to the word-aligned 36-byte GPU block layout. Other quantized
+// formats remain CPU-only and fail explicitly here.
 lora_operand_format :: proc(dtype: tensor.DType) -> (format: vk.LoRA_Delta_Format, ok: bool) {
 	#partial switch dtype {
 	case .F32:
@@ -67,6 +69,10 @@ lora_operand_format :: proc(dtype: tensor.DType) -> (format: vk.LoRA_Delta_Forma
 		return .F16, true
 	case .BF16:
 		return .BF16, true
+	case .Q4_K:
+		return .Q4_K, true
+	case .Q8_0:
+		return .Q8_0, true
 	}
 	return .F32, false
 }

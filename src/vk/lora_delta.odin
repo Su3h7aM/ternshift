@@ -317,7 +317,7 @@ lora_delta_upload_operand :: proc(
 // one dispatch can target a strided window of an activation arena or adapter
 // buffer without descriptor rewrites. `dst` and `tmp` are F32 views whose
 // offsets and row strides are 4-byte aligned; adapter operands are read in
-// their stored F32/F16/BF16 dtype.
+// their stored F32/F16/BF16/Q4_K/Q8_0 dtype.
 LoRA_Delta_Params :: struct #packed {
 	tokens:     u32,
 	rows:       u32,
