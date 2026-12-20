@@ -8,9 +8,13 @@ import quant_decode;
 // `dst[token, row] += scale * B[row] . tmp[token]`.
 //
 // All offsets and row strides are bytes into their bound storage buffers.
-// Adapter A/B variants are selected at compile time through FORMAT (F32, F16,
-// BF16) and bytes are read as-is; src is always F32 and dst/tmp are F32 with
-// 4-byte aligned offsets and row strides.
+// Adapter A/B variants are selected at compile time through FORMAT: floating
+// operands are read as stored F32/F16/BF16 (any byte alignment); Q4_K and Q8_0
+// rows contain whole device blocks, decoded through quant_decode. Q4_K uses
+// the 144-byte GGML superblock; Q8_0 uses the 36-byte word-aligned GPU block
+// that quant_decode expects. src and tmp are F32 bit patterns, dst is F32;
+// src may be byte-unaligned, while tmp/dst offsets and row strides are
+// 4-byte aligned.
 
 [[layout(.Std430)]]
 struct Params {
@@ -37,7 +41,7 @@ struct Bindings {
 	[[storage(1)]]   b:   [array; _]u32,
 	[[storage(2)]]   src: [array; _]u32,
 	[[storage(3)]]   dst: [array; _]f32,
-	[[storage(4)]]   tmp: [array; _]f32,
+	[[storage(4)]]   tmp: [array; _]u32,
 }
 
 struct IndexedBindings {
@@ -46,11 +50,11 @@ struct IndexedBindings {
 	[[storage(1)]]   b:       [array; _]u32,
 	[[storage(2)]]   src:     [array; _]u32,
 	[[storage(3)]]   dst:     [array; _]f32,
-	[[storage(4)]]   tmp:     [array; _]f32,
+	[[storage(4)]]   tmp:     [array; _]u32,
 	[[storage(5)]]   indices: [array; _]u32,
 }
 
-fn load_a(words: &storage [array; _]u32, byte_off: u32) -> f32 {
+fn load_float(words: &storage [array; _]u32, byte_off: u32) -> f32 {
 	const if FORMAT == .F32 {
 		return std::uint_bits_to_float(quant_decode::read_u32(words, byte_off));
 	} else const if FORMAT == .F16 {
@@ -60,13 +64,125 @@ fn load_a(words: &storage [array; _]u32, byte_off: u32) -> f32 {
 	}
 }
 
-fn load_b(words: &storage [array; _]u32, byte_off: u32) -> f32 {
-	const if FORMAT == .F32 {
-		return std::uint_bits_to_float(quant_decode::read_u32(words, byte_off));
-	} else const if FORMAT == .F16 {
-		return std::unpack_half2x16(quant_decode::read_u16(words, byte_off)).x;
+fn load_u32x4_at(words: &storage [array; _]u32, byte_off: u32) -> u32x4 {
+	if (byte_off & 3) == 0 {
+		return quant_decode::load_u32x4(words, byte_off >> 2);
+	}
+	return u32x4 {
+		quant_decode::read_u32(words, byte_off),
+		quant_decode::read_u32(words, byte_off + 4),
+		quant_decode::read_u32(words, byte_off + 8),
+		quant_decode::read_u32(words, byte_off + 12),
+	};
+}
+
+fn load_f32x4_at(words: &storage [array; _]u32, byte_off: u32) -> f32x4 {
+	if (byte_off & 3) == 0 {
+		return quant_decode::load_f32x4(words, byte_off >> 2);
+	}
+	return f32x4 {
+		std::uint_bits_to_float(quant_decode::read_u32(words, byte_off)),
+		std::uint_bits_to_float(quant_decode::read_u32(words, byte_off + 4)),
+		std::uint_bits_to_float(quant_decode::read_u32(words, byte_off + 8)),
+		std::uint_bits_to_float(quant_decode::read_u32(words, byte_off + 12)),
+	};
+}
+
+// Q4_K row dot: each 256-value superblock has eight 32-value slices. Slice
+// `vec` covers low-nibble elements at `(vec>>1)*64 + (vec&1)*16` and the
+// matching high-nibble elements 32 values later.
+fn dot_q4_k_row(
+	weights: &storage [array; _]u32, row_byte: u32,
+	x: &storage [array; _]u32, x_byte: u32, count: u32,
+) -> f32 {
+	let sum: f32 = 0.0;
+	let blocks = count / 256;
+	for let block: u32 = 0; block < blocks; block += 1 {
+		let base = row_byte + block * quant_decode::Q4K_BLOCK_BYTES;
+		let header = load_u32x4_at(weights, base);
+		for let vec: u32 = 0; vec < 8; vec += 1 {
+			let ks = quant_decode::decode_k_scales(header, vec >> 1);
+			let packed = load_u32x4_at(
+				weights, base + 16 + vec * 16,
+			);
+			let col = block * 256 + (vec >> 1) * 64 + (vec & 1) * 16;
+			let lo = [array; 4]f32x4 {
+				load_f32x4_at(x, x_byte + col * 4),
+				load_f32x4_at(x, x_byte + (col + 4) * 4),
+				load_f32x4_at(x, x_byte + (col + 8) * 4),
+				load_f32x4_at(x, x_byte + (col + 12) * 4),
+			};
+			let hi = [array; 4]f32x4 {
+				load_f32x4_at(x, x_byte + (col + 32) * 4),
+				load_f32x4_at(x, x_byte + (col + 36) * 4),
+				load_f32x4_at(x, x_byte + (col + 40) * 4),
+				load_f32x4_at(x, x_byte + (col + 44) * 4),
+			};
+			sum = quant_decode::dot_q4_word(packed.x, ks, lo[0], hi[0], sum);
+			sum = quant_decode::dot_q4_word(packed.y, ks, lo[1], hi[1], sum);
+			sum = quant_decode::dot_q4_word(packed.z, ks, lo[2], hi[2], sum);
+			sum = quant_decode::dot_q4_word(packed.w, ks, lo[3], hi[3], sum);
+		}
+	}
+	return sum;
+}
+
+// Q8_0 row dot over whole 32-value GPU blocks (fp16 scale word + 32 payload
+// bytes). The aligned path calls quant_decode::dot_q8_0_32; arbitrary byte
+// offsets use the same block fields through read_u16/read_u32.
+fn dot_q8_0_row(
+	weights: &storage [array; _]u32, row_byte: u32,
+	x: &storage [array; _]u32, x_byte: u32, count: u32,
+) -> f32 {
+	let sum: f32 = 0.0;
+	let blocks = count / 32;
+	for let block: u32 = 0; block < blocks; block += 1 {
+		let base = row_byte + block * quant_decode::Q8_0_BLOCK_BYTES;
+		let xbase = x_byte + block * 128;
+		let values = [array; 8]f32x4 {
+			load_f32x4_at(x, xbase),
+			load_f32x4_at(x, xbase + 16),
+			load_f32x4_at(x, xbase + 32),
+			load_f32x4_at(x, xbase + 48),
+			load_f32x4_at(x, xbase + 64),
+			load_f32x4_at(x, xbase + 80),
+			load_f32x4_at(x, xbase + 96),
+			load_f32x4_at(x, xbase + 112),
+		};
+		if (base & 3) == 0 {
+			sum = quant_decode::dot_q8_0_32(weights, base, values, sum);
+		} else {
+			let d = std::unpack_half2x16(quant_decode::read_u16(weights, base)).x;
+			let bdot: f32 = 0.0;
+			for let c: u32 = 0; c < 8; c += 1 {
+				let packed = quant_decode::read_u32(weights, base + 4 + c * 4);
+				bdot += std::dot(quant_decode::unpack_i8x4(packed), values[c]);
+			}
+			sum = std::fma(d, bdot, sum);
+		}
+	}
+	return sum;
+}
+
+fn dot_operand_row(
+	weights: &storage [array; _]u32, row_byte: u32,
+	x: &storage [array; _]u32, x_byte: u32, count: u32,
+) -> f32 {
+	const if FORMAT == .Q4_K {
+		return dot_q4_k_row(weights, row_byte, x, x_byte, count);
+	} else const if FORMAT == .Q8_0 {
+		return dot_q8_0_row(weights, row_byte, x, x_byte, count);
 	} else {
-		return quant_decode::unpack_bf16x2(quant_decode::read_u16(words, byte_off)).x;
+		let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
+		let sum: f32 = 0.0;
+		for let c: u32 = 0; c < count; c += 1 {
+			let weight = load_float(weights, row_byte + c * elem_bytes);
+			let input = std::uint_bits_to_float(
+				quant_decode::read_u32(x, x_byte + c * 4),
+			);
+			sum = std::fma(weight, input, sum);
+		}
+		return sum;
 	}
 }
 
@@ -83,20 +199,9 @@ fn a(cs: Bindings) with (d: std::Dispatch) {
 	let cols = cs.pc.cols;
 	let a_row = cs.pc.a_offset + r * cs.pc.a_stride;
 	let src_row = cs.pc.src_offset + token * cs.pc.src_stride;
-	let elem_bytes: u32 = 4;
-	const if FORMAT == .F16 || FORMAT == .BF16 {
-		elem_bytes = 2;
-	}
-	let sum: f32 = 0.0;
-	for let c: u32 = 0; c < cols; c += 1 {
-		let weight = load_a(&cs.a, a_row + c * elem_bytes);
-		let input = std::uint_bits_to_float(
-			quant_decode::read_u32(&cs.src, src_row + c * 4),
-		);
-		sum = std::fma(weight, input, sum);
-	}
+	let sum = dot_operand_row(&cs.a, a_row, &cs.src, src_row, cols);
 	let tmp_byte = cs.pc.tmp_offset + token * cs.pc.tmp_stride + r * 4;
-	cs.tmp[tmp_byte >> 2] = sum;
+	cs.tmp[tmp_byte >> 2] = std::float_bits_to_uint(sum);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
@@ -112,16 +217,7 @@ fn b(cs: Bindings) with (d: std::Dispatch) {
 	let rank = cs.pc.rank;
 	let b_row = cs.pc.b_offset + row * cs.pc.b_stride;
 	let tmp_row = cs.pc.tmp_offset + token * cs.pc.tmp_stride;
-	let elem_bytes: u32 = 4;
-	const if FORMAT == .F16 || FORMAT == .BF16 {
-		elem_bytes = 2;
-	}
-	let sum: f32 = 0.0;
-	for let r: u32 = 0; r < rank; r += 1 {
-		let weight = load_b(&cs.b, b_row + r * elem_bytes);
-		let intermediate = cs.tmp[(tmp_row + r * 4) >> 2];
-		sum = std::fma(weight, intermediate, sum);
-	}
+	let sum = dot_operand_row(&cs.b, b_row, &cs.tmp, tmp_row, rank);
 	let dst_byte = cs.pc.dst_offset + token * cs.pc.dst_stride + row * 4;
 	let dst_index = dst_byte >> 2;
 	cs.dst[dst_index] = cs.dst[dst_index] + cs.pc.scale * sum;
@@ -144,16 +240,7 @@ fn b_indexed(cs: IndexedBindings) with (d: std::Dispatch) {
 	let rank = cs.pc.rank;
 	let b_row = cs.pc.b_offset + row * cs.pc.b_stride;
 	let tmp_row = cs.pc.tmp_offset + token * cs.pc.tmp_stride;
-	let elem_bytes: u32 = 4;
-	const if FORMAT == .F16 || FORMAT == .BF16 {
-		elem_bytes = 2;
-	}
-	let sum: f32 = 0.0;
-	for let r: u32 = 0; r < rank; r += 1 {
-		let weight = load_b(&cs.b, b_row + r * elem_bytes);
-		let intermediate = cs.tmp[(tmp_row + r * 4) >> 2];
-		sum = std::fma(weight, intermediate, sum);
-	}
+	let sum = dot_operand_row(&cs.b, b_row, &cs.tmp, tmp_row, rank);
 	let dst_byte = cs.pc.dst_offset + token * cs.pc.dst_stride + slot * 4;
 	let dst_index = dst_byte >> 2;
 	cs.dst[dst_index] = cs.dst[dst_index] + cs.pc.scale * sum;

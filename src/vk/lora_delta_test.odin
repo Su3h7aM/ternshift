@@ -13,10 +13,10 @@ import "../quant"
 
 @(private)
 LoRA_Delta_Test_Pipelines :: struct {
-	a:     [3]Compute_Pipeline,
-	b:     [3]Compute_Pipeline,
-	a_ok:  [3]bool,
-	b_ok:  [3]bool,
+	a:     [LORA_DELTA_FORMAT_COUNT]Compute_Pipeline,
+	b:     [LORA_DELTA_FORMAT_COUNT]Compute_Pipeline,
+	a_ok:  [LORA_DELTA_FORMAT_COUNT]bool,
+	b_ok:  [LORA_DELTA_FORMAT_COUNT]bool,
 }
 
 @(private)
@@ -69,7 +69,7 @@ lora_delta_test_pipelines_load :: proc(
 	t: ^testing.T,
 	ctx: ^Compute_Context,
 ) -> (pipelines: LoRA_Delta_Test_Pipelines, ok: bool) {
-	formats := [3]string{"f32", "f16", "bf16"}
+	formats := [LORA_DELTA_FORMAT_COUNT]string{"f32", "f16", "bf16", "q4_k", "q8_0"}
 	for format, index in formats {
 		a_pipeline, a_ok := lora_delta_test_pipeline_create(
 			t, ctx, fmt.tprintf("lora_delta_a_%s.spv", format),
@@ -100,6 +100,8 @@ lora_delta_test_elem_bytes :: proc(format: LoRA_Delta_Format) -> int {
 		return 4
 	case .F16, .BF16:
 		return 2
+	case .Q4_K, .Q8_0:
+		return 0
 	}
 	return 0
 }
@@ -140,6 +142,8 @@ lora_delta_test_read_f32 :: proc(bytes: []u8, offset: int, format: LoRA_Delta_Fo
 		return quant.f16_to_f32(lora_delta_test_get_u16(bytes, offset))
 	case .BF16:
 		return quant.bf16_to_f32(lora_delta_test_get_u16(bytes, offset))
+	case .Q4_K, .Q8_0:
+		return 0
 	}
 	return 0
 }
@@ -168,6 +172,8 @@ lora_delta_test_encode_matrix :: proc(
 				lora_delta_test_put_u16(bytes, at, quant.f32_to_f16(value))
 			case .BF16:
 				lora_delta_test_put_u16(bytes, at, quant.f32_to_bf16(value))
+			case .Q4_K, .Q8_0:
+				unreachable()
 			}
 		}
 	}
@@ -859,4 +865,557 @@ lora_delta_indexed_b_matches_cpu_and_leaves_other_slots :: proc(t: ^testing.T) {
 		lora_delta_dispatch_indexed_b(&command, &a_pipes[0], &generic_b, ranges[:], params),
 		Vk_Error.Invalid_Binding_Count,
 	)
+}
+
+@(private)
+lora_delta_test_fill_q4_k_row :: proc(row: []u8, seed: int) {
+	assert(len(row) > 0 && len(row) % LORA_DELTA_Q4_K_BLOCK_BYTES == 0)
+	for base := 0; base < len(row); base += LORA_DELTA_Q4_K_BLOCK_BYTES {
+		block := base / LORA_DELTA_Q4_K_BLOCK_BYTES
+		d := f32(1 + (seed + block)%5)/1024.0
+		dmin := f32(1 + (seed + 2*block)%3)/2048.0
+		lora_delta_test_put_u16(row, base, quant.f32_to_f16(d))
+		lora_delta_test_put_u16(row, base + 2, quant.f32_to_f16(dmin))
+		for index in 0 ..< 12 {
+			row[base + 4 + index] = u8((seed*13 + block*7 + index*11) % 64)
+		}
+		for index in 0 ..< 128 {
+			row[base + 16 + index] = u8((seed*17 + block*31 + index*29) % 256)
+		}
+	}
+}
+
+@(private)
+lora_delta_test_fill_q8_0_row :: proc(row: []u8, seed: int) {
+	assert(len(row) > 0 && len(row) % LORA_DELTA_Q8_0_HOST_BLOCK_BYTES == 0)
+	for base := 0; base < len(row); base += LORA_DELTA_Q8_0_HOST_BLOCK_BYTES {
+		block := base / LORA_DELTA_Q8_0_HOST_BLOCK_BYTES
+		d := f32(1 + (seed + block)%4)/512.0
+		lora_delta_test_put_u16(row, base, quant.f32_to_f16(d))
+		for index in 0 ..< 32 {
+			row[base + 2 + index] = u8((seed*5 + block*13 + index*7) % 256)
+		}
+	}
+}
+
+@(private)
+lora_delta_test_encode_quantized_matrix :: proc(
+	bytes: []u8,
+	rows, cols: int,
+	format: LoRA_Delta_Format,
+	seed: int,
+) -> bool {
+	host_row, host_ok := lora_delta_operand_host_bytes(format, cols)
+	if !host_ok || rows <= 0 || len(bytes) != rows*host_row {
+		return false
+	}
+	for row in 0 ..< rows {
+		row_bytes := bytes[row*host_row:][:host_row]
+		switch format {
+		case .Q4_K:
+			lora_delta_test_fill_q4_k_row(row_bytes, seed + row*17)
+		case .Q8_0:
+			lora_delta_test_fill_q8_0_row(row_bytes, seed + row*17)
+		case .F32, .F16, .BF16:
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+lora_delta_test_decode_quantized_matrix :: proc(
+	bytes: []u8,
+	rows, cols: int,
+	format: LoRA_Delta_Format,
+	values: []f32,
+) -> bool {
+	host_row, host_ok := lora_delta_operand_host_bytes(format, cols)
+	if !host_ok || rows <= 0 || cols <= 0 ||
+	   len(bytes) != rows*host_row || len(values) != rows*cols {
+		return false
+	}
+	for row in 0 ..< rows {
+		row_bytes := bytes[row*host_row:][:host_row]
+		dst := values[row*cols:][:cols]
+		switch format {
+		case .Q4_K:
+			quant.dequantize_row_q4_k(slice.reinterpret([]quant.Block_Q4_K, row_bytes), dst)
+		case .Q8_0:
+			quant.dequantize_row_q8_0(slice.reinterpret([]quant.Block_Q8_0, row_bytes), dst)
+		case .F32, .F16, .BF16:
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+LoRA_Delta_Test_Matrix :: struct {
+	host_bytes:   []u8,
+	device_bytes: []u8,
+	values:       []f32,
+	offset:       int,
+	stride:       int,
+}
+
+@(private)
+lora_delta_test_matrix_destroy :: proc(m: ^LoRA_Delta_Test_Matrix) {
+	delete(m.host_bytes)
+	delete(m.device_bytes)
+	delete(m.values)
+	m^ = {}
+}
+
+@(private)
+lora_delta_test_matrix_build :: proc(
+	rows, cols: int,
+	format: LoRA_Delta_Format,
+	seed: int,
+	offset_pad: int,
+	stride_pad: int,
+) -> (m: LoRA_Delta_Test_Matrix, ok: bool) {
+	if rows <= 0 || cols <= 0 || offset_pad < 0 || stride_pad < 0 {
+		return {}, false
+	}
+	host_row, host_ok := lora_delta_operand_host_bytes(format, cols)
+	device_row, device_ok := lora_delta_operand_device_bytes(format, cols)
+	if !host_ok || !device_ok || stride_pad > max(int)-device_row ||
+	   rows > max(int)/host_row || rows*cols > max(int)/size_of(f32) {
+		return {}, false
+	}
+	m.offset = offset_pad
+	m.stride = device_row + stride_pad
+	if rows-1 > (max(int)-offset_pad-device_row-64)/m.stride {
+		return {}, false
+	}
+	device_tail := offset_pad + (rows-1)*m.stride + device_row + 64
+	m.host_bytes = make([]u8, rows*host_row)
+	m.device_bytes = make([]u8, device_tail)
+	m.values = make([]f32, rows*cols)
+	committed := false
+	defer if !committed {
+		lora_delta_test_matrix_destroy(&m)
+	}
+	for &byte in m.device_bytes {
+		byte = 0x5A
+	}
+	switch format {
+	case .F32, .F16, .BF16:
+		for index in 0 ..< len(m.values) {
+			m.values[index] =
+				f32((index*7 + seed*3)%19 - 9)*0.125 +
+				f32((index + seed)%5)*0.0625
+		}
+		lora_delta_test_encode_matrix(
+			m.host_bytes, 0, host_row, rows, cols, format, m.values,
+		)
+		elem := lora_delta_test_elem_bytes(format)
+		for row in 0 ..< rows {
+			for col in 0 ..< cols {
+				m.values[row*cols + col] = lora_delta_test_read_f32(
+					m.host_bytes, row*host_row + col*elem, format,
+				)
+			}
+		}
+	case .Q4_K, .Q8_0:
+		if !lora_delta_test_encode_quantized_matrix(
+			m.host_bytes, rows, cols, format, seed,
+		) || !lora_delta_test_decode_quantized_matrix(
+			m.host_bytes, rows, cols, format, m.values,
+		) {
+			return {}, false
+		}
+	}
+	for row in 0 ..< rows {
+		raw_row := m.host_bytes[row*host_row:][:host_row]
+		dst_row := m.device_bytes[m.offset + row*m.stride:][:device_row]
+		if !lora_delta_prepare_operand(format, raw_row, nil, cols, dst_row) {
+			return {}, false
+		}
+	}
+	committed = true
+	return m, true
+}
+
+@(private)
+LoRA_Delta_Test_Quantized_Case :: struct {
+	a_format, b_format:        LoRA_Delta_Format,
+	a_seed, b_seed:            int,
+	tokens, rows, cols, rank:  int,
+	scale:                     f32,
+	rounds:                    int,
+}
+
+@(private)
+lora_delta_test_quantized_case :: proc(
+	t: ^testing.T,
+	ctx: ^Compute_Context,
+	pipeline_a, pipeline_b: ^Compute_Pipeline,
+	test_case: LoRA_Delta_Test_Quantized_Case,
+) -> bool {
+	a_matrix, a_ok := lora_delta_test_matrix_build(
+		test_case.rank, test_case.cols, test_case.a_format, test_case.a_seed,
+		4 + test_case.a_seed, 8 + test_case.a_seed*4,
+	)
+	if !testing.expectf(t, a_ok, "build quantized A %v", test_case.a_format) {
+		return false
+	}
+	defer lora_delta_test_matrix_destroy(&a_matrix)
+	b_matrix, b_ok := lora_delta_test_matrix_build(
+		test_case.rows, test_case.rank, test_case.b_format, test_case.b_seed,
+		8 + test_case.b_seed*4, 4 + test_case.b_seed,
+	)
+	if !testing.expectf(t, b_ok, "build quantized B %v", test_case.b_format) {
+		return false
+	}
+	defer lora_delta_test_matrix_destroy(&b_matrix)
+
+	tokens := test_case.tokens
+	rows := test_case.rows
+	cols := test_case.cols
+	rank := test_case.rank
+	src_offset := 3
+	src_stride := cols*4 + 5
+	dst_offset := 12
+	dst_stride := rows*4 + 16
+	tmp_offset := 8
+	tmp_stride := rank*4 + 8
+
+	src_values := make([]f32, tokens*cols)
+	defer delete(src_values)
+	dst_values := make([]f32, tokens*rows)
+	defer delete(dst_values)
+	for index in 0 ..< len(src_values) {
+		src_values[index] = f32((index*5)%13 - 6)*0.25 + f32(index%7)*0.03125
+	}
+	for index in 0 ..< len(dst_values) {
+		dst_values[index] = f32((index*3)%11 - 5)*0.375 + 1.25
+	}
+
+	src_size := src_offset + tokens*src_stride + 64
+	dst_size := dst_offset + tokens*dst_stride + 64
+	tmp_size := tmp_offset + tokens*tmp_stride + 64
+	src_bytes := make([]u8, src_size)
+	defer delete(src_bytes)
+	dst_bytes := make([]u8, dst_size)
+	defer delete(dst_bytes)
+	for &byte in src_bytes {
+		byte = 0x3F
+	}
+	for index in 0 ..< len(dst_bytes) {
+		dst_bytes[index] = u8((index*13 + 7) % 251)
+	}
+	for token in 0 ..< tokens {
+		for col in 0 ..< cols {
+			lora_delta_test_write_f32(
+				src_bytes, src_offset + token*src_stride + col*4,
+				src_values[token*cols + col],
+			)
+		}
+		for row in 0 ..< rows {
+			lora_delta_test_write_f32(
+				dst_bytes, dst_offset + token*dst_stride + row*4,
+				dst_values[token*rows + row],
+			)
+		}
+	}
+
+	expected := make([]u8, dst_size)
+	defer delete(expected)
+	copy(expected, dst_bytes)
+	lora_delta_test_cpu_reference(
+		a_matrix.values, b_matrix.values,
+		src_bytes, src_offset, src_stride,
+		expected, dst_offset, dst_stride,
+		tokens, rows, cols, rank, test_case.scale, test_case.rounds,
+	)
+
+	a_buffer, a_ok_upload := lora_delta_test_upload(t, ctx, a_matrix.device_bytes)
+	if !a_ok_upload {
+		return false
+	}
+	defer destroy_buffer(ctx, &a_buffer)
+	b_buffer, b_ok_upload := lora_delta_test_upload(t, ctx, b_matrix.device_bytes)
+	if !b_ok_upload {
+		return false
+	}
+	defer destroy_buffer(ctx, &b_buffer)
+	src_buffer, src_ok := lora_delta_test_upload(t, ctx, src_bytes)
+	if !src_ok {
+		return false
+	}
+	defer destroy_buffer(ctx, &src_buffer)
+	dst_buffer, dst_ok := lora_delta_test_upload(t, ctx, dst_bytes)
+	if !dst_ok {
+		return false
+	}
+	defer destroy_buffer(ctx, &dst_buffer)
+	tmp_init := make([]f32, tmp_size/size_of(f32))
+	defer delete(tmp_init)
+	for &value in tmp_init {
+		value = 1.75
+	}
+	tmp_buffer, tmp_ok := lora_delta_test_upload(t, ctx, slice.to_bytes(tmp_init))
+	if !tmp_ok {
+		return false
+	}
+	defer destroy_buffer(ctx, &tmp_buffer)
+
+	params := LoRA_Delta_Params{
+		tokens     = u32(tokens),
+		rows       = u32(rows),
+		cols       = u32(cols),
+		rank       = u32(rank),
+		a_offset   = u32(a_matrix.offset),
+		b_offset   = u32(b_matrix.offset),
+		src_offset = u32(src_offset),
+		dst_offset = u32(dst_offset),
+		tmp_offset = u32(tmp_offset),
+		a_stride   = u32(a_matrix.stride),
+		b_stride   = u32(b_matrix.stride),
+		src_stride = u32(src_stride),
+		dst_stride = u32(dst_stride),
+		tmp_stride = u32(tmp_stride),
+		scale      = test_case.scale,
+	}
+	bindings := [5]Buffer_Range{
+		{buffer = &a_buffer},
+		{buffer = &b_buffer},
+		{buffer = &src_buffer},
+		{buffer = &dst_buffer},
+		{buffer = &tmp_buffer},
+	}
+	command, command_err := cmd_begin(ctx)
+	if command_err != .None {
+		testing.expectf(t, false, "LoRA delta cmd_begin: %s", vk_error_string(command_err))
+		return false
+	}
+	for _ in 0 ..< test_case.rounds {
+		if dispatch_err := lora_delta_dispatch(
+			&command, pipeline_a, pipeline_b, bindings[:], params,
+		); dispatch_err != .None {
+			cmd_cancel(&command)
+			testing.expectf(t, false, "LoRA delta dispatch: %s", vk_error_string(dispatch_err))
+			return false
+		}
+	}
+	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
+		testing.expectf(t, false, "LoRA delta submit: %s", vk_error_string(submit_err))
+		return false
+	}
+
+	got := make([]u8, dst_size)
+	defer delete(got)
+	if download_err := download_bytes(ctx, &dst_buffer, got); download_err != .None {
+		testing.expectf(t, false, "LoRA delta download: %s", vk_error_string(download_err))
+		return false
+	}
+	written := make([]bool, dst_size)
+	defer delete(written)
+	for token in 0 ..< tokens {
+		for row in 0 ..< rows {
+			at := dst_offset + token*dst_stride + row*4
+			got_value := lora_delta_test_read_f32(got, at, .F32)
+			want_value := lora_delta_test_read_f32(expected, at, .F32)
+			tolerance := f32(1e-4) * max(f32(1), math.abs(want_value))
+			if !testing.expectf(
+				t, math.abs(got_value - want_value) <= tolerance,
+				"LoRA delta A=%v B=%v %dx%d rank %d tokens %d dst[%d,%d] = %v, want %v",
+				test_case.a_format, test_case.b_format, rows, cols, rank, tokens,
+				token, row, got_value, want_value,
+			) {
+				return false
+			}
+			for byte_index in 0 ..< 4 {
+				written[at + byte_index] = true
+			}
+		}
+	}
+	for index in 0 ..< len(got) {
+		if !written[index] && !testing.expectf(
+			t, got[index] == dst_bytes[index],
+			"LoRA delta A=%v B=%v wrote outside dst at byte %d: %d, want %d",
+			test_case.a_format, test_case.b_format, index, got[index], dst_bytes[index],
+		) {
+			return false
+		}
+	}
+	return true
+}
+
+@(test)
+lora_delta_quantized_matches_cpu_and_mixed_dtypes :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping quantized LoRA delta GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	if !ctx.caps.push_descriptor {
+		fmt.printfln("skipping quantized LoRA delta GPU test: device has no push descriptors")
+		return
+	}
+	pipelines, ok := lora_delta_test_pipelines_load(t, &ctx)
+	if !ok {
+		return
+	}
+	defer lora_delta_test_pipelines_destroy(&ctx, &pipelines)
+
+	cases := []LoRA_Delta_Test_Quantized_Case{
+		{.Q4_K, .F16, 1, 2, 3, 5, 512, 32, -0.375, 1},
+		{.Q8_0, .Q8_0, 3, 4, 3, 7, 96, 32, 0.625, 1},
+		{.Q4_K, .Q8_0, 4, 1, 2, 5, 256, 32, -0.5, 1},
+		{.F16, .Q8_0, 1, 3, 3, 5, 37, 32, -0.375, 1},
+		{.Q8_0, .F16, 4, 2, 3, 5, 64, 32, 0.25, 2},
+	}
+	for test_case in cases {
+		if !lora_delta_test_quantized_case(
+			t, &ctx,
+			&pipelines.a[int(test_case.a_format)],
+			&pipelines.b[int(test_case.b_format)],
+			test_case,
+		) {
+			return
+		}
+	}
+}
+
+@(test)
+lora_delta_quantized_layout_and_prepare :: proc(t: ^testing.T) {
+	sizes := []struct {
+		format: LoRA_Delta_Format,
+		elements, host, device: int,
+	}{
+		{.Q4_K, 256, 144, 144},
+		{.Q4_K, 512, 288, 288},
+		{.Q8_0, 32, 34, 36},
+		{.Q8_0, 64, 68, 72},
+	}
+	for entry in sizes {
+		host, host_ok := lora_delta_operand_host_bytes(entry.format, entry.elements)
+		device, device_ok := lora_delta_operand_device_bytes(entry.format, entry.elements)
+		if !testing.expectf(
+			t, host_ok && device_ok, "%v size helpers must accept %d elements",
+			entry.format, entry.elements,
+		) {
+			return
+		}
+		testing.expect_value(t, host, entry.host)
+		testing.expect_value(t, device, entry.device)
+	}
+	_, q4_ok := lora_delta_operand_host_bytes(.Q4_K, 255)
+	_, q8_ok := lora_delta_operand_host_bytes(.Q8_0, 33)
+	testing.expect(t, !q4_ok && !q8_ok, "partial quantized rows must be rejected")
+
+	testing.expect(t, lora_delta_operand_valid(.Q4_K, 256, 144, 256))
+	testing.expect(t, lora_delta_operand_valid(.Q8_0, 32, 34, 32))
+	testing.expect(t, !lora_delta_operand_valid(.Q8_0, 32, 36, 32))
+	testing.expect(t, !lora_delta_operand_valid(.Q8_0, 32, 0, 32))
+	testing.expect(t, !lora_delta_operand_valid(.Q4_K, 256, 0, 256))
+
+	q8_raw := make([]u8, 34)
+	defer delete(q8_raw)
+	lora_delta_test_fill_q8_0_row(q8_raw, 7)
+	q8_device := make([]u8, 36)
+	defer delete(q8_device)
+	testing.expect(t, lora_delta_prepare_operand(.Q8_0, q8_raw, nil, 32, q8_device))
+	q8_want, q8_want_ok := quant.repack_q8_0_for_gpu(q8_raw)
+	if !testing.expect(t, q8_want_ok, "Q8_0 GPU repack fixture must succeed") {
+		return
+	}
+	defer delete(q8_want)
+	testing.expect(t, slice.equal(q8_device, q8_want), "Q8_0 prepare must write the GPU block layout")
+	testing.expect(t, !lora_delta_prepare_operand(.Q8_0, q8_raw[:33], nil, 32, q8_device))
+	testing.expect(t, q8_device[2] == 0 && q8_device[3] == 0, "Q8_0 block padding must be zero")
+
+	q4_raw := make([]u8, 144)
+	defer delete(q4_raw)
+	lora_delta_test_fill_q4_k_row(q4_raw, 11)
+	q4_device := make([]u8, 144)
+	defer delete(q4_device)
+	testing.expect(t, lora_delta_prepare_operand(.Q4_K, q4_raw, nil, 256, q4_device))
+	testing.expect(t, slice.equal(q4_device, q4_raw), "Q4_K prepare must preserve the GGML superblock")
+}
+
+@(test)
+lora_delta_quantized_upload_repacks_q8_0 :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping quantized LoRA upload GPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	target, target_err := create_buffer(&ctx, 256, .Device_Local)
+	if !testing.expectf(t, target_err == .None, "create LoRA operand buffer: %s", vk_error_string(target_err)) {
+		return
+	}
+	defer destroy_buffer(&ctx, &target)
+	pattern := make([]u8, 256)
+	defer delete(pattern)
+	for &byte in pattern {
+		byte = 0xA5
+	}
+	if err := upload_bytes(&ctx, &target, pattern); err != .None {
+		testing.expectf(t, false, "seed LoRA operand buffer: %s", vk_error_string(err))
+		return
+	}
+
+	q8_raw := make([]u8, 68)
+	defer delete(q8_raw)
+	lora_delta_test_fill_q8_0_row(q8_raw, 5)
+	q8_want, q8_want_ok := quant.repack_q8_0_for_gpu(q8_raw)
+	if !testing.expect(t, q8_want_ok, "Q8_0 upload repack fixture must succeed") {
+		return
+	}
+	defer delete(q8_want)
+	q8_staging, q8_staging_err := create_buffer(&ctx, 36, .Staging, {.TRANSFER_SRC})
+	if !testing.expectf(
+		t, q8_staging_err == .None, "create Q8_0 staging: %s", vk_error_string(q8_staging_err),
+	) {
+		return
+	}
+	defer destroy_buffer(&ctx, &q8_staging)
+	if err := lora_delta_upload_operand(&ctx, &target, &q8_staging, 8, .Q8_0, q8_raw, nil, 64); err != .None {
+		testing.expectf(t, false, "Q8_0 chunked upload: %s", vk_error_string(err))
+		return
+	}
+	expected := make([]u8, 256)
+	defer delete(expected)
+	copy(expected, pattern)
+	copy(expected[8:], q8_want)
+	got := make([]u8, 256)
+	defer delete(got)
+	if err := download_bytes(&ctx, &target, got); err != .None {
+		testing.expectf(t, false, "download Q8_0 upload: %s", vk_error_string(err))
+		return
+	}
+	testing.expect(t, slice.equal(got, expected), "Q8_0 upload must repack blocks at the offset only")
+
+	q4_raw := make([]u8, 144)
+	defer delete(q4_raw)
+	lora_delta_test_fill_q4_k_row(q4_raw, 13)
+	q4_staging, q4_staging_err := create_buffer(&ctx, 144, .Staging, {.TRANSFER_SRC})
+	if !testing.expectf(
+		t, q4_staging_err == .None, "create Q4_K staging: %s", vk_error_string(q4_staging_err),
+	) {
+		return
+	}
+	defer destroy_buffer(&ctx, &q4_staging)
+	testing.expect_value(
+		t,
+		lora_delta_upload_operand(&ctx, &target, &q8_staging, 96, .Q4_K, q4_raw, nil, 256),
+		Vk_Error.Buffer_Too_Small,
+	)
+	if err := lora_delta_upload_operand(&ctx, &target, &q4_staging, 96, .Q4_K, q4_raw, nil, 256); err != .None {
+		testing.expectf(t, false, "Q4_K upload: %s", vk_error_string(err))
+		return
+	}
+	copy(expected[96:], q4_raw)
+	if err := download_bytes(&ctx, &target, got); err != .None {
+		testing.expectf(t, false, "download Q4_K upload: %s", vk_error_string(err))
+		return
+	}
+	testing.expect(t, slice.equal(got, expected), "Q4_K upload must copy stored blocks unchanged")
 }

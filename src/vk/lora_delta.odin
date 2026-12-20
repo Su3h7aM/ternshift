@@ -8,9 +8,23 @@ LoRA_Delta_Format :: enum u8 {
 	F32,
 	F16,
 	BF16,
+	Q4_K,
+	Q8_0,
 }
 
-LORA_DELTA_FORMAT_COUNT :: 3
+LORA_DELTA_FORMAT_COUNT :: 5
+
+LORA_DELTA_Q4_K_BLOCK_ELEMENTS :: quant.QK_K
+LORA_DELTA_Q4_K_BLOCK_BYTES :: size_of(quant.Block_Q4_K)
+LORA_DELTA_Q8_0_BLOCK_ELEMENTS :: quant.QK8_0
+LORA_DELTA_Q8_0_HOST_BLOCK_BYTES :: size_of(quant.Block_Q8_0)
+LORA_DELTA_Q8_0_DEVICE_BLOCK_BYTES :: quant.Q8_0_GPU_BLOCK_BYTES
+
+#assert(LORA_DELTA_Q4_K_BLOCK_ELEMENTS == 256)
+#assert(LORA_DELTA_Q4_K_BLOCK_BYTES == 144)
+#assert(LORA_DELTA_Q8_0_BLOCK_ELEMENTS == 32)
+#assert(LORA_DELTA_Q8_0_HOST_BLOCK_BYTES == 34)
+#assert(LORA_DELTA_Q8_0_DEVICE_BLOCK_BYTES == 36)
 
 lora_delta_format_name :: proc(format: LoRA_Delta_Format) -> string {
 	switch format {
@@ -20,29 +34,84 @@ lora_delta_format_name :: proc(format: LoRA_Delta_Format) -> string {
 		return "f16"
 	case .BF16:
 		return "bf16"
+	case .Q4_K:
+		return "q4_k"
+	case .Q8_0:
+		return "q8_0"
 	}
 	return ""
 }
 
+// lora_delta_format_bytes returns the per-element size of dense float operand
+// formats. Block-quantized formats have no integer element size and return 0;
+// use the operand byte-size helpers below instead.
 lora_delta_format_bytes :: proc(format: LoRA_Delta_Format) -> int {
 	switch format {
 	case .F32:
 		return 4
 	case .F16, .BF16:
 		return 2
+	case .Q4_K, .Q8_0:
+		return 0
 	}
 	return 0
 }
 
+@(private)
+lora_delta_quantized_block_layout :: proc(format: LoRA_Delta_Format) -> (
+	block_elements: int,
+	host_block_bytes: int,
+	device_block_bytes: int,
+	ok: bool,
+) {
+	switch format {
+	case .Q4_K:
+		return LORA_DELTA_Q4_K_BLOCK_ELEMENTS,
+			LORA_DELTA_Q4_K_BLOCK_BYTES,
+			LORA_DELTA_Q4_K_BLOCK_BYTES,
+			true
+	case .Q8_0:
+		return LORA_DELTA_Q8_0_BLOCK_ELEMENTS,
+			LORA_DELTA_Q8_0_HOST_BLOCK_BYTES,
+			LORA_DELTA_Q8_0_DEVICE_BLOCK_BYTES,
+			true
+	case .F32, .F16, .BF16:
+		return 0, 0, 0, false
+	}
+	return 0, 0, 0, false
+}
+
 lora_delta_operand_host_bytes :: proc(format: LoRA_Delta_Format, elements: int) -> (int, bool) {
+	if elements <= 0 {
+		return 0, false
+	}
+	block_elements, host_block, _, quantized := lora_delta_quantized_block_layout(format)
+	if quantized {
+		blocks := elements / block_elements
+		if blocks <= 0 || elements % block_elements != 0 || blocks > max(int)/host_block {
+			return 0, false
+		}
+		return blocks*host_block, true
+	}
 	elem_bytes := lora_delta_format_bytes(format)
-	if elements <= 0 || elem_bytes <= 0 || elements > max(int)/elem_bytes {
+	if elem_bytes <= 0 || elements > max(int)/elem_bytes {
 		return 0, false
 	}
 	return elements*elem_bytes, true
 }
 
 lora_delta_operand_device_bytes :: proc(format: LoRA_Delta_Format, elements: int) -> (int, bool) {
+	if elements <= 0 {
+		return 0, false
+	}
+	block_elements, _, device_block, quantized := lora_delta_quantized_block_layout(format)
+	if quantized {
+		blocks := elements / block_elements
+		if blocks <= 0 || elements % block_elements != 0 || blocks > max(int)/device_block {
+			return 0, false
+		}
+		return blocks*device_block, true
+	}
 	return lora_delta_operand_host_bytes(format, elements)
 }
 
@@ -52,6 +121,9 @@ lora_delta_operand_valid :: proc(
 	raw_len: int,
 	values_len: int,
 ) -> bool {
+	if elements <= 0 || raw_len < 0 || values_len < 0 {
+		return false
+	}
 	expected, ok := lora_delta_operand_host_bytes(format, elements)
 	if !ok {
 		return false
@@ -59,12 +131,18 @@ lora_delta_operand_valid :: proc(
 	if raw_len > 0 {
 		return raw_len == expected
 	}
+	_, _, _, quantized := lora_delta_quantized_block_layout(format)
+	if quantized {
+		return false
+	}
 	return values_len >= elements
 }
 
 // lora_delta_prepare_operand writes one operand into its complete Vulkan
-// storage layout. Stored raw bytes preserve the adapter dtype exactly; memory
-// adapters encode their F32 values on upload.
+// storage layout. Stored raw bytes preserve the adapter dtype exactly; Q8_0
+// raw GGUF blocks are repacked into the 36-byte GPU block layout, and Q4_K
+// blocks are copied unchanged. Memory adapters encode their F32 values on
+// upload for dense float formats only.
 lora_delta_prepare_operand :: proc(
 	format: LoRA_Delta_Format,
 	raw: []u8,
@@ -72,6 +150,27 @@ lora_delta_prepare_operand :: proc(
 	elements: int,
 	dst: []u8,
 ) -> bool {
+	device_expected, device_ok := lora_delta_operand_device_bytes(format, elements)
+	if !device_ok || len(dst) != device_expected {
+		return false
+	}
+	_, _, _, quantized := lora_delta_quantized_block_layout(format)
+	if quantized {
+		host_expected, host_ok := lora_delta_operand_host_bytes(format, elements)
+		if !host_ok || len(raw) != host_expected {
+			return false
+		}
+		switch format {
+		case .Q4_K:
+			mem.copy(raw_data(dst), raw_data(raw), len(dst))
+			return true
+		case .Q8_0:
+			return quant.repack_q8_0_for_gpu_into(dst, raw)
+		case .F32, .F16, .BF16:
+			return false
+		}
+		return false
+	}
 	expected, ok := lora_delta_operand_host_bytes(format, elements)
 	if !ok || len(dst) != expected {
 		return false
@@ -101,12 +200,16 @@ lora_delta_prepare_operand :: proc(
 			dst[index*2] = u8(word)
 			dst[index*2+1] = u8(word >> 8)
 		}
+	case .Q4_K, .Q8_0:
+		return false
 	}
 	return true
 }
 
 // lora_delta_upload_operand copies `elements` values into the device-local
-// buffer `dst` at `dst_offset`, converting through `staging`.
+// buffer `dst` at `dst_offset`, converting through `staging`. Quantized raw
+// blocks are copied in block-aligned chunks (Q8_0 repacked to the GPU layout);
+// dense float operands convert values when no raw bytes are supplied.
 lora_delta_upload_operand :: proc(
 	ctx: ^Compute_Context,
 	dst, staging: ^Buffer,
@@ -120,17 +223,52 @@ lora_delta_upload_operand :: proc(
 	   staging.handle == 0 || staging.mapped == nil || staging.size == 0 {
 		return .Invalid_Buffer_Size
 	}
-	expected, ok := lora_delta_operand_host_bytes(format, elements)
-	if !ok || dst_offset > dst.size || u64(expected) > dst.size-dst_offset {
+	device_expected, device_ok := lora_delta_operand_device_bytes(format, elements)
+	if !device_ok || dst_offset > dst.size || u64(device_expected) > dst.size-dst_offset {
 		return .Invalid_Buffer_Size
 	}
 	has_raw := len(raw) > 0
 	if has_raw {
-		if len(raw) != expected {
+		host_expected, host_ok := lora_delta_operand_host_bytes(format, elements)
+		if !host_ok || len(raw) != host_expected {
 			return .Invalid_Buffer_Size
 		}
-	} else if len(values) < elements {
+	} else if !lora_delta_operand_valid(format, elements, 0, len(values)) {
 		return .Invalid_Buffer_Size
+	}
+	stage := slice.from_ptr((^u8)(staging.mapped), int(staging.size))
+	block_elements, host_block, device_block, quantized := lora_delta_quantized_block_layout(format)
+	if quantized {
+		if !has_raw || dst_offset % 4 != 0 {
+			return .Invalid_Buffer_Size
+		}
+		blocks := elements / block_elements
+		blocks_per_chunk := int(staging.size) / device_block
+		if blocks_per_chunk <= 0 {
+			return .Buffer_Too_Small
+		}
+		for block_offset := 0; block_offset < blocks; block_offset += blocks_per_chunk {
+			count := min(blocks_per_chunk, blocks-block_offset)
+			stage_bytes := count*device_block
+			src_offset := block_offset*host_block
+			if format == .Q8_0 {
+				host_bytes := count*host_block
+				if !quant.repack_q8_0_for_gpu_into(
+					stage[:stage_bytes], raw[src_offset:][:host_bytes],
+				) {
+					return .Invalid_Buffer_Size
+				}
+			} else {
+				mem.copy(raw_data(stage[:stage_bytes]), raw_data(raw[src_offset:]), stage_bytes)
+			}
+			device_offset := dst_offset + u64(block_offset*device_block)
+			if err := copy_buffer(
+				ctx, dst, staging, u64(stage_bytes), device_offset, 0,
+			); err != .None {
+				return err
+			}
+		}
+		return .None
 	}
 	elem_bytes := lora_delta_format_bytes(format)
 	if elem_bytes <= 0 {
@@ -140,7 +278,6 @@ lora_delta_upload_operand :: proc(
 	if per_chunk <= 0 {
 		return .Buffer_Too_Small
 	}
-	stage := slice.from_ptr((^u8)(staging.mapped), int(staging.size))
 	for offset := 0; offset < elements; offset += per_chunk {
 		count := min(per_chunk, elements-offset)
 		stage_bytes := count*elem_bytes
@@ -163,6 +300,8 @@ lora_delta_upload_operand :: proc(
 					stage[index*2] = u8(word)
 					stage[index*2+1] = u8(word >> 8)
 				}
+			case .Q4_K, .Q8_0:
+				return .Invalid_Buffer_Size
 			}
 		}
 		device_offset := dst_offset + u64(offset*elem_bytes)

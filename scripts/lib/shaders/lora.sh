@@ -34,8 +34,8 @@ for format in F32 F16 BF16; do
 done
 
 # Generic LoRA delta in the adapter's stored operand dtype. Each stage links its
-# own format variant so A and B may differ.
-for format in F32 F16 BF16; do
+# own format variant so A and B may differ, including quantized operands.
+for format in F32 F16 BF16 Q4_K Q8_0; do
   lower="${format,,}"
   compile_quant_kernel lora_delta "$format"
   for entry in a b; do
