@@ -609,6 +609,14 @@ Qwen4_Vk_Spec_State :: struct {
 	recent_buf:      [QWEN4_VK_SPEC_RECENT_TOKENS]i32,
 	recent_count:    int,
 	chain_recent:    [QWEN4_VK_SPEC_RECENT_TOKENS + 1]i32,
+	// Lazily allocated only when a non-greedy sampler is passed to
+	// `qwen4_vk_spec_round`; zero in greedy mode.
+	draft_sampler:           Sampler,
+	draft_logits_scratch:    []f32,
+	draft_vocab_ids_scratch: []i32,
+	verify_logits_scratch:   []f32,
+	mtp_draft_stride:        int,
+	mtp_draft_vocab_ids_len: int,
 	stats:           Qwen4_Vk_Spec_Stats,
 	gate:            Qwen4_Vk_Spec_Gate,
 	last_hybrid_err: Qwen4_Vk_Hybrid_Error,
@@ -846,6 +854,10 @@ qwen4_vk_spec_destroy :: proc(spec: ^Qwen4_Vk_Spec_State, loc := #caller_locatio
 	delete(spec.shortlist_seen, allocator, loc)
 	delete(spec.shortlist_hist, allocator, loc)
 	delete(spec.catchup_h, allocator, loc)
+	sampler_destroy(&spec.draft_sampler)
+	delete(spec.draft_logits_scratch, allocator, loc)
+	delete(spec.draft_vocab_ids_scratch, allocator, loc)
+	delete(spec.verify_logits_scratch, allocator, loc)
 	spec^ = {}
 }
 
@@ -1094,12 +1106,69 @@ qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, to
 // SpecGate says the next draft would not pay (`qwen4_vk_spec_gate_extend_chain`).
 // Returns how many drafts were produced and the MTP cell index written by
 // step 0.
+// qwen4_vk_spec_ensure_sampling_scratch lazily allocates the draft sampler and
+// logit buffers needed for non-greedy speculative verification. Greedy runs
+// never call this, so greedy memory usage and allocation count stay unchanged.
+@(private)
+qwen4_vk_spec_ensure_sampling_scratch :: proc(
+	spec: ^Qwen4_Vk_Spec_State,
+	sampler: ^Sampler,
+) -> Qwen4_Vk_Spec_Error {
+	if spec.enable_mtp {
+		draft_cap := len(spec.shortlist) > 0 ? len(spec.shortlist) : spec.vocab
+		if spec.draft_sampler.vocab_size < draft_cap {
+			sampler_destroy(&spec.draft_sampler)
+			draft_params := sampler.params
+			draft_params.seed = sampler.params.seed ~ 0xD6E8_FEB8_6659_FD93
+			draft_sampler, init_err := sampler_init(draft_params, draft_cap, spec.allocator)
+			if init_err != nil {
+				return .Out_Of_Memory
+			}
+			spec.draft_sampler = draft_sampler
+		}
+		want_logits := spec.max_draft_mtp * draft_cap
+		if len(spec.draft_logits_scratch) < want_logits {
+			delete(spec.draft_logits_scratch, spec.allocator)
+			buf, alloc_err := make([]f32, want_logits, spec.allocator)
+			if alloc_err != nil {
+				spec.draft_logits_scratch = nil
+				return .Out_Of_Memory
+			}
+			spec.draft_logits_scratch = buf
+		}
+		if len(spec.shortlist) > 0 && len(spec.draft_vocab_ids_scratch) < draft_cap {
+			delete(spec.draft_vocab_ids_scratch, spec.allocator)
+			ids, alloc_err := make([]i32, draft_cap, spec.allocator)
+			if alloc_err != nil {
+				spec.draft_vocab_ids_scratch = nil
+				return .Out_Of_Memory
+			}
+			spec.draft_vocab_ids_scratch = ids
+		}
+	}
+	if !spec.executor.trunk_enabled {
+		want_verify := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * spec.vocab
+		if len(spec.verify_logits_scratch) < want_verify {
+			delete(spec.verify_logits_scratch, spec.allocator)
+			buf, alloc_err := make([]f32, want_verify, spec.allocator)
+			if alloc_err != nil {
+				spec.verify_logits_scratch = nil
+				return .Out_Of_Memory
+			}
+			spec.verify_logits_scratch = buf
+		}
+	}
+	return .None
+}
+
 @(private)
 qwen4_vk_spec_draft_mtp :: proc(
 	spec: ^Qwen4_Vk_Spec_State,
 	pool: ^tensor.Thread_Pool,
 	cur_token: i32,
 	count: int,
+	sampler: ^Sampler = nil,
+	history: []i32 = nil,
 ) -> (produced: int, step0_pos: int, err: Qwen4_Vk_Spec_Error) {
 	base := spec.mtp.pos
 	saved_catchup := spec.catchup_count
@@ -1107,8 +1176,12 @@ qwen4_vk_spec_draft_mtp :: proc(
 	h_in := spec.h_seed
 	token_in := cur_token
 	gpu_chain := spec.mtp.gpu.active > 0
+	sampling := sampler != nil && !sampler_is_greedy(sampler.params)
 	step0_pos = base + (saved_catchup if gpu_chain else 0)
+	spec.mtp_draft_stride = 0
+	spec.mtp_draft_vocab_ids_len = 0
 	shortlist_ids: []u32
+	draft_vocab_ids: []i32
 	for step in 0 ..< count {
 		packed_embedding: []u8
 		if gpu_chain && weights.token_embd.dtype == .IQ4_NL {
@@ -1117,8 +1190,15 @@ qwen4_vk_spec_draft_mtp :: proc(
 		} else {
 			cpu.embed_row(weights.token_embd.data, weights.token_embd.dtype, int(token_in), spec.width, spec.embed_buf)
 		}
-		if len(spec.shortlist) > 0 && (!gpu_chain || step == 0) {
+		if len(spec.shortlist) > 0 && ((!gpu_chain && !sampling) || step == 0) {
 			shortlist_ids = qwen4_vk_spec_shortlist_ids(spec, token_in)
+			if sampling {
+				for id, idx in shortlist_ids {
+					spec.draft_vocab_ids_scratch[idx] = i32(id)
+				}
+				draft_vocab_ids = spec.draft_vocab_ids_scratch[:len(shortlist_ids)]
+				spec.mtp_draft_vocab_ids_len = len(shortlist_ids)
+			}
 		}
 		h_out := spec.h_chain if !gpu_chain && step+1 < count else nil
 		catchup_h: []f32
@@ -1127,8 +1207,14 @@ qwen4_vk_spec_draft_mtp :: proc(
 			catchup_h = spec.catchup_h[:spec.catchup_count*spec.hidden]
 			catchup_tokens = spec.catchup_tokens[:spec.catchup_count]
 		}
+		logits_out: []f32
+		if sampling {
+			logit_count := len(shortlist_ids) > 0 ? len(shortlist_ids) : spec.vocab
+			spec.mtp_draft_stride = logit_count
+			logits_out = spec.draft_logits_scratch[step*logit_count:(step+1)*logit_count]
+		}
 		result, step_err := qwen4_mtp_vk_run_step(
-			&spec.mtp, pool, h_in, spec.embed_buf, shortlist_ids, nil, h_out,
+			&spec.mtp, pool, h_in, spec.embed_buf, shortlist_ids, logits_out, h_out,
 			gpu_chain && step > 0, packed_embedding, catchup_h, catchup_tokens, weights.token_embd,
 		)
 		if step_err != .None {
@@ -1137,17 +1223,37 @@ qwen4_vk_spec_draft_mtp :: proc(
 			_ = qwen4_mtp_vk_rewind(&spec.mtp, base)
 			return 0, base, .Mtp
 		}
+		draft_token := result.draft_token
+		draft_prob := result.draft_prob
+		if sampling {
+			q_dist := build_dist_with_params(
+				&spec.draft_sampler,
+				sampler.params,
+				logits_out,
+				history,
+				spec.draft[:step],
+				draft_vocab_ids,
+			)
+			if len(q_dist) == 0 {
+				spec.last_mtp_err = .Non_Finite_Logits
+				spec.catchup_count = saved_catchup
+				_ = qwen4_mtp_vk_rewind(&spec.mtp, base)
+				return 0, base, .Mtp
+			}
+			draft_token = sample_from_dist(&spec.draft_sampler, q_dist)
+			draft_prob = f32(dist_prob_linear(q_dist, draft_token))
+		}
 		if step == 0 {
 			spec.catchup_count = 0
-			spec.mtp_first_prob = result.draft_prob
+			spec.mtp_first_prob = draft_prob
 		}
-		spec.draft[step] = result.draft_token
-		spec.mtp_probs[step] = result.draft_prob
+		spec.draft[step] = draft_token
+		spec.mtp_probs[step] = draft_prob
 		spec.stats.mtp_draft_calls += 1
 		produced = step + 1
 		h_in = h_out
-		token_in = result.draft_token
-		if spec.mtp_min_p > 0 && result.draft_prob < spec.mtp_min_p {
+		token_in = draft_token
+		if spec.mtp_min_p > 0 && draft_prob < spec.mtp_min_p {
 			break
 		}
 		if produced < count && spec.mtp_conf_depth &&
@@ -1253,10 +1359,19 @@ qwen4_vk_spec_round :: proc(
 	current: i32,
 	out: []i32,
 	stop_tokens: []i32 = nil,
+	sampler: ^Sampler = nil,
+	history: []i32 = nil,
 ) -> (written: int, err: Qwen4_Vk_Spec_Error) {
 	if spec == nil || !spec.ready || scratch == nil || len(out) == 0 ||
 	   current < 0 || int(current) >= spec.vocab {
 		return 0, .Invalid_Argument
+	}
+	sampling := sampler != nil && !sampler_is_greedy(sampler.params)
+	if sampling {
+		if sampler.vocab_size < spec.vocab {
+			return 0, .Invalid_Argument
+		}
+		qwen4_vk_spec_ensure_sampling_scratch(spec, sampler) or_return
 	}
 	state := spec.state
 	pos := state.pos
@@ -1309,12 +1424,12 @@ qwen4_vk_spec_round :: proc(
 		if draft_len == 0 && mtp_cap > 0 {
 			req := mtp_cap
 			draft_start := time.tick_now()
-			produced, step0, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, current, req)
+			produced, step0, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, current, req, sampler, history)
 			if draft_err != .None {
 				return 0, draft_err
 			}
 			spec.stats.draft_ns += u64(time.tick_since(draft_start))
-			skipped_pair = produced == 1 && spec.mtp.gpu.active > 0 &&
+			skipped_pair = !sampling && produced == 1 && spec.mtp.gpu.active > 0 &&
 				qwen4_vk_spec_skip_pair(&spec.gate, spec.mtp_first_prob)
 			if !skipped_pair && produced > 0 {
 				draft_len = produced
@@ -1334,14 +1449,34 @@ qwen4_vk_spec_round :: proc(
 	if draft_len == 0 {
 		// The baseline times only the trunk step, the same call plain decode
 		// makes (`session_greedy_token`); MTP catch-up bookkeeping is excluded.
-		m1_start := time.tick_now()
-		next, step_err := qwen4_vk_hybrid_forward_token_argmax(
-			executor.weights, state, scratch, pool, executor, current, pos,
-		)
-		m1_ns := time.tick_since(m1_start)
-		if step_err != .None {
-			spec.last_hybrid_err = step_err
-			return 0, .Hybrid
+		next: i32
+		m1_ns: time.Duration
+		if sampling {
+			m1_start := time.tick_now()
+			logits, step_err := qwen4_vk_hybrid_forward_token(
+				executor.weights, state, scratch, pool, executor, current, pos,
+			)
+			m1_ns = time.tick_since(m1_start)
+			if step_err != .None {
+				spec.last_hybrid_err = step_err
+				return 0, .Hybrid
+			}
+			next = sample(sampler, logits, history)
+			if next < 0 {
+				spec.last_hybrid_err = .Non_Finite_Logits
+				return 0, .Hybrid
+			}
+		} else {
+			m1_start := time.tick_now()
+			step_err: Qwen4_Vk_Hybrid_Error
+			next, step_err = qwen4_vk_hybrid_forward_token_argmax(
+				executor.weights, state, scratch, pool, executor, current, pos,
+			)
+			m1_ns = time.tick_since(m1_start)
+			if step_err != .None {
+				spec.last_hybrid_err = step_err
+				return 0, .Hybrid
+			}
 		}
 		qwen4_vk_spec_settle_m1(spec, current, next, skipped_pair, u64(time.tick_since(round_start)), u64(m1_ns)) or_return
 		out[0] = next
@@ -1374,8 +1509,12 @@ qwen4_vk_spec_round :: proc(
 	}
 	verify_start := time.tick_now()
 	profile_before := executor.profile
+	logits_out: []f32
+	if sampling && !executor.trunk_enabled {
+		logits_out = spec.verify_logits_scratch[:len(inputs)*spec.vocab]
+	}
 	verify, verify_err := qwen4_vk_hybrid_verify_batch(
-		executor, state, inputs, nil, nil, scratch, pool, snap_arg,
+		executor, state, inputs, logits_out, nil, scratch, pool, snap_arg,
 	)
 	qwen4_vk_spec_add_profile(&spec.stats.verify_profile, profile_before, executor.profile)
 	if verify_err != .None {
@@ -1386,7 +1525,47 @@ qwen4_vk_spec_round :: proc(
 	verify_ns := u64(time.tick_since(verify_start))
 	stats.verify_ns += verify_ns
 	drafts := spec.draft[:draft_len]
-	result := spec_verify_greedy(drafts, verify.tokens[:len(inputs)])
+	result: Spec_Verify_Result
+	if sampling {
+		target_logits := verify.logits
+		if executor.trunk_enabled {
+			target_logits = slice.from_ptr((^f32)(executor.batch.logits_b.mapped), len(inputs)*spec.vocab)
+		}
+		if source == .Mtp {
+			draft_logits := spec.draft_logits_scratch[:draft_len*spec.mtp_draft_stride]
+			draft_vocab_ids: []i32
+			if spec.mtp_draft_vocab_ids_len > 0 {
+				draft_vocab_ids = spec.draft_vocab_ids_scratch[:spec.mtp_draft_vocab_ids_len]
+			}
+			result = spec_verify_sampled_logits(
+				sampler,
+				&spec.draft_sampler,
+				drafts,
+				target_logits,
+				draft_logits,
+				draft_vocab_ids,
+				spec.vocab,
+				history,
+			)
+		} else {
+			result = spec_verify_sampled_logits(
+				sampler,
+				nil,
+				drafts,
+				target_logits,
+				nil,
+				nil,
+				spec.vocab,
+				history,
+			)
+		}
+		if result.bonus_token < 0 {
+			spec.last_hybrid_err = .Non_Finite_Logits
+			return 0, .Hybrid
+		}
+	} else {
+		result = spec_verify_greedy(drafts, verify.tokens[:len(inputs)])
+	}
 	result = qwen4_vk_spec_truncate(result, drafts, stop_tokens)
 	commit_inputs := result.committed_len
 	rollback_start := time.tick_now()

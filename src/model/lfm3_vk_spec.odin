@@ -123,6 +123,9 @@ LFM3_Vk_Spec_State :: struct {
 	layer_sets:          []Lfm3_Vk_Spec_Layer_Sets,
 	lm_in_buffer:        vk.Buffer,
 	verify_logits:       vk.Buffer,
+	// Lazily allocated only when a non-greedy sampler is passed to
+	// `lfm3_vk_spec_round`; zero in greedy mode.
+	verify_logits_readback: vk.Buffer,
 	ds_final_norm:       vulkan.DescriptorSet,
 	ds_lm_head:          vulkan.DescriptorSet,
 	ds_argmax:           vulkan.DescriptorSet,
@@ -582,6 +585,7 @@ lfm3_vk_spec_destroy :: proc(s: ^LFM3_Vk_Spec_State) {
 		}
 		vk.destroy_buffer(ctx, &s.lm_in_buffer)
 		vk.destroy_buffer(ctx, &s.verify_logits)
+		vk.destroy_buffer(ctx, &s.verify_logits_readback)
 		vk.destroy_buffer(ctx, &s.argmax_slots)
 		vk.destroy_buffer(ctx, &s.conv_snapshots)
 		vk.destroy_buffer(ctx, &s.bcx_snapshots)
@@ -946,12 +950,30 @@ lfm3_vk_spec_record_verify :: proc(
 	return .None
 }
 
+// lfm3_vk_spec_ensure_logits_readback lazily allocates the host-visible
+// staging buffer for full-logit verify readback in sampling mode. Greedy runs
+// never call this, so they pay no extra buffer allocation.
+@(private)
+lfm3_vk_spec_ensure_logits_readback :: proc(s: ^LFM3_Vk_Spec_State) -> LFM3_Vk_Error {
+	if s.verify_logits_readback.handle != 0 {
+		return .None
+	}
+	bytes := u64(LFM3_VK_SPEC_MAX_M) * u64(s.exec.cfg.vocab_size) * u64(size_of(f32))
+	buf, err := vk.create_buffer(&s.exec.ctx, bytes, .Readback)
+	if err != .None {
+		return .Buffer_Failed
+	}
+	s.verify_logits_readback = buf
+	return .None
+}
+
 @(private)
 lfm3_vk_spec_record_head :: proc(
 	ex: ^LFM3_Vk_Executor,
 	spec: ^LFM3_Vk_Spec_State,
 	command: ^vk.Command,
 	m: int,
+	readback_logits := false,
 ) -> LFM3_Vk_Error {
 	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_norm(ex, command, spec.ds_final_norm, m)
@@ -970,11 +992,32 @@ lfm3_vk_spec_record_head :: proc(
 	}
 	output_lora_applied: bool
 	lfm3_vk_apply_lora_item(ex, command, output_lora, &output_lora_applied) or_return
-	if !output_lora_applied {
-		vk.cmd_barrier_compute(command)
+	if readback_logits {
+		barrier := vulkan.MemoryBarrier {
+			sType         = .MEMORY_BARRIER,
+			srcAccessMask = {.SHADER_WRITE},
+			dstAccessMask = {.TRANSFER_READ},
+		}
+		vulkan.CmdPipelineBarrier(
+			command.buffer,
+			{.COMPUTE_SHADER},
+			{.TRANSFER},
+			{},
+			1,
+			&barrier,
+			0,
+			nil,
+			0,
+			nil,
+		)
+		copy_bytes := u64(m * ex.cfg.vocab_size) * u64(size_of(f32))
+		lfm3_vk_spec_copy(command, spec.verify_logits_readback.handle, spec.verify_logits.handle, copy_bytes, 0, 0)
+	} else {
+		if !output_lora_applied {
+			vk.cmd_barrier_compute(command)
+		}
+		lfm3_vk_spec_dispatch_argmax(ex, command, spec.ds_argmax, m)
 	}
-
-	lfm3_vk_spec_dispatch_argmax(ex, command, spec.ds_argmax, m)
 	vk.cmd_barrier_host_read(command)
 	return .None
 }
@@ -1038,10 +1081,14 @@ lfm3_vk_spec_verify :: proc(
 	inputs: []i32,
 	pos: int,
 	out_targets: []i32,
+	readback_logits := false,
 ) -> LFM3_Vk_Error {
-	ensure(len(out_targets) == len(inputs), "one target per verify input")
+	ensure(readback_logits || len(out_targets) == len(inputs), "one target per verify input")
 	ensure(len(inputs) >= 1 && len(inputs) <= spec.max_draft + 1, "verify width exceeds allocated draft columns")
 	m := len(inputs)
+	if readback_logits {
+		lfm3_vk_spec_ensure_logits_readback(spec) or_return
+	}
 	// Validate first: growing the KV arena discards any prediction.
 	lfm3_vk_validate_forward(ex, m, pos) or_return
 	if ex.token_buffer.mapped == nil {
@@ -1058,13 +1105,14 @@ lfm3_vk_spec_verify :: proc(
 	// chain amortizes its host gap over eight tokens; a speculative round
 	// cannot, so the round must reach the GPU as one unit.
 	slot := ex.active_slot
-	if lfm3_vk_spec_prediction_matches(ex, spec, m, pos) {
+	if !readback_logits && lfm3_vk_spec_prediction_matches(ex, spec, m, pos) {
 		slot = ex.recorded_slot
 		ex.recorded_slot = -1
 		ex.recorded_spec_owner = nil
 	} else {
 		ex.recorded_slot = -1
 		ex.recorded_spec_owner = nil
+		ex.recorded_verify_width = 0
 		command, command_err := lfm3_vk_cmd_begin(ex, slot)
 		if command_err != .None {
 			return command_err
@@ -1075,7 +1123,7 @@ lfm3_vk_spec_verify :: proc(
 			_ = lfm3_vk_discard_recording(ex)
 			return record_err
 		}
-		if record_err := lfm3_vk_spec_record_head(ex, spec, &command, m); record_err != .None {
+		if record_err := lfm3_vk_spec_record_head(ex, spec, &command, m, readback_logits); record_err != .None {
 			_ = lfm3_vk_discard_recording(ex)
 			return record_err
 		}
@@ -1085,10 +1133,12 @@ lfm3_vk_spec_verify :: proc(
 	}
 	// Timestamps live in one query pool, so a profiled run records inline. The
 	// guess must fit the KV arena as it is: growth would discard it anyway.
+	// Sampling rounds omit pre-recording because greedy predictions do not copy
+	// full logits back to host memory.
 	next_pos := pos + m
 	next_slot := slot ~ 1
 	recorded_next := false
-	if !ex.profile.enabled && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
+	if !readback_logits && !ex.profile.enabled && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			verify_err := lfm3_vk_spec_record_verify(
 				ex, spec, &command, m, next_pos, 0, ex.cfg.block_count,
@@ -1114,8 +1164,10 @@ lfm3_vk_spec_verify :: proc(
 	}
 	ex.active_slot = next_slot
 
-	for step in 0 ..< m {
-		out_targets[step] = lfm3_vk_spec_finish_slot(ex, spec, step)
+	if !readback_logits {
+		for step in 0 ..< m {
+			out_targets[step] = lfm3_vk_spec_finish_slot(ex, spec, step)
+		}
 	}
 	return .None
 }
@@ -1281,11 +1333,22 @@ lfm3_vk_spec_round :: proc(
 	out_tokens: []i32,
 	stop_tokens: []i32,
 	stats: ^Spec_Stats,
+	sampler: ^Sampler = nil,
+	history: []i32 = nil,
 ) -> (written: int, stop: bool, err: LFM3_Vk_Error) {
 	if ex == nil || spec == nil || spec.exec != ex || !spec.ready ||
 	   len(out_tokens) == 0 || pos < 0 || pos >= ex.max_seq ||
 	   token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
 		return 0, false, .Invalid_Argument
+	}
+	sampling := sampler != nil && !sampler_is_greedy(sampler.params)
+	if sampling {
+		if sampler.vocab_size < ex.cfg.vocab_size {
+			return 0, false, .Invalid_Argument
+		}
+		if alloc_err := lfm3_vk_spec_ensure_logits_readback(spec); alloc_err != .None {
+			return 0, false, alloc_err
+		}
 	}
 	draft_limit := min(spec.max_draft, len(out_tokens) - 1, ex.max_seq - pos - 1)
 	round_start := time.tick_now()
@@ -1299,17 +1362,32 @@ lfm3_vk_spec_round :: proc(
 		}
 	}
 	if draft_len == 0 {
+		if sampling {
+			return lfm3_vk_spec_plain_sampled(ex, spec, token, pos, out_tokens, stop_tokens, stats, sampler, history)
+		}
 		return lfm3_vk_spec_plain(ex, spec, token, pos, out_tokens, stop_tokens, stats)
 	}
 	draft := spec.draft[:draft_len]
 	inputs := spec.inputs[:draft_len + 1]
 	inputs[0] = token
 	copy(inputs[1:], draft)
-	targets := spec.targets[:len(inputs)]
-	if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, targets); verify_err != .None {
-		return 0, false, verify_err
+	result: Spec_Verify_Result
+	if sampling {
+		if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, nil, readback_logits = true); verify_err != .None {
+			return 0, false, verify_err
+		}
+		target_logits := (cast([^]f32)spec.verify_logits_readback.mapped)[:len(inputs) * ex.cfg.vocab_size]
+		result = spec_verify_sampled_logits(sampler, nil, draft, target_logits, nil, nil, ex.cfg.vocab_size, history)
+		if result.bonus_token < 0 {
+			return 0, false, .Invalid_Argument
+		}
+	} else {
+		targets := spec.targets[:len(inputs)]
+		if verify_err := lfm3_vk_spec_verify(ex, spec, inputs, pos, targets); verify_err != .None {
+			return 0, false, verify_err
+		}
+		result = spec_verify_greedy(draft, targets)
 	}
-	result := spec_verify_greedy(draft, targets)
 	accepted: int
 	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, stop_tokens)
 	if written - 1 < draft_len {
@@ -1328,6 +1406,38 @@ lfm3_vk_spec_round :: proc(
 	if !stop {
 		lfm3_vk_spec_gate_record_round(&spec.gate, draft_len, result.accepted_count, f64(time.tick_since(round_start)))
 	}
+	return written, stop, .None
+}
+
+@(private)
+lfm3_vk_spec_plain_sampled :: proc(
+	ex: ^LFM3_Vk_Executor,
+	spec: ^LFM3_Vk_Spec_State,
+	token: i32,
+	pos: int,
+	out_tokens, stop_tokens: []i32,
+	stats: ^Spec_Stats,
+	sampler: ^Sampler,
+	history: []i32,
+) -> (written: int, stop: bool, err: LFM3_Vk_Error) {
+	started := time.tick_now()
+	logits, step_err := lfm3_vk_forward_batch(ex, []u32{u32(token)}, pos, true)
+	if step_err != .None {
+		return 0, false, step_err
+	}
+	next := sample(sampler, logits, history)
+	if next < 0 {
+		return 0, false, .Invalid_Argument
+	}
+	out_tokens[0] = next
+	written = 1
+	stop = lfm3_vk_is_stop_token(next, stop_tokens)
+	if !stop {
+		lfm3_vk_spec_gate_record_m1(&spec.gate, f64(time.tick_since(started)))
+		lfm3_vk_spec_gate_consume_pause(&spec.gate, 1)
+	}
+	spec_stats_record(stats, 0, {committed_len = 1})
+	ngram_drafter_ingest(&spec.drafter, out_tokens[:1])
 	return written, stop, .None
 }
 

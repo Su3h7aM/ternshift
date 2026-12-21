@@ -100,6 +100,18 @@ sampler_init :: proc(
 	return
 }
 
+// sampler_is_greedy reports whether `params` reduces to plain unpenalised
+// argmax decoding (non-positive or non-finite temperature, and repeat penalty
+// inactive). Speculative loops use this to stay on their zero-readback argmax
+// fast path.
+sampler_is_greedy :: proc(params: Sampler_Params) -> bool {
+	if !(params.temp <= 0 || math.is_nan(params.temp) || math.is_inf(params.temp)) {
+		return false
+	}
+	penalty := params.repeat_penalty
+	return penalty <= 0 || penalty == 1 || math.is_nan(penalty) || math.is_inf(penalty) || params.repeat_last_n == 0
+}
+
 // sampler_reset installs new params and restarts the random stream from
 // `params.seed`, so a seeded run repeats exactly.
 sampler_reset :: proc(sampler: ^Sampler, params: Sampler_Params) {
