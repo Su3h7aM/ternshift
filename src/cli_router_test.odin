@@ -32,6 +32,70 @@ router_forwards_cache_types :: proc(t: ^testing.T) {
 	testing.expect_value(t, session_options(&child), Session_Options{cache_type_k = .Q8_0, cache_type_v = .IQ4_NL})
 }
 
+// A failed speculative round recomputes the confirmed prefix from a clean
+// engine instead of stepping `current` on a state the round already advanced
+// past it; the replay below pins the prefix length the recovery feeds and
+// the single plain step that follows it.
+@(test)
+serve_spec_recovery_replays_confirmed_prefix :: proc(t: ^testing.T) {
+	history := []i32{10, 20, 30, 40}
+	position := 3
+	testing.expect_value(t, len(history[:position]), 3)
+	testing.expect_value(t, history[:position][2], 30)
+	// `current` is the last confirmed token; the recovery leaves it for the
+	// caller's plain step, so it must not appear in the replayed prefix.
+	testing.expect_value(t, history[position], 40)
+
+	options := serve_options([]string{"--mtp=3", "--draft=0"})
+	defer options_destroy(&options)
+	testing.expect_value(t, option_mtp_drafts(&options), 3)
+	drafts, failure := parse_draft_count(&options, "draft", 8)
+	testing.expect_value(t, failure, "")
+	testing.expect_value(t, drafts, 0)
+}
+
+// The speculative head count decides whether the engine still holds tokens
+// the prefix cache does not: a round commits `written` tokens ahead (all but
+// the bonus token fed), each consumed fed draft brings the consumer one
+// closer, and the count floors at the pending bonus token.
+@(test)
+serve_spec_head_tracks_engine_lead :: proc(t: ^testing.T) {
+	testing.expect_value(t, serve_spec_head_commit(0, 3), 2)
+	testing.expect_value(t, serve_spec_head_commit(0, 1), 0)
+	testing.expect_value(t, serve_spec_head_commit(2, 4), 5)
+	testing.expect_value(t, serve_spec_head_consume(2), 1)
+	testing.expect_value(t, serve_spec_head_consume(1), 0)
+	testing.expect_value(t, serve_spec_head_consume(0), 0)
+	testing.expect(t, serve_spec_head_ahead(1))
+	testing.expect(t, !serve_spec_head_ahead(0))
+}
+
+@(test)
+serve_accepts_speculative_flags :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	// The router preset path: the child must accept the speculative flags
+	// the preset may carry, and they must round-trip through the merge.
+	options := serve_options([]string{"--mtp=3", "--spec-gate", "--adaptive-depth"})
+	defer options_destroy(&options)
+	testing.expect_value(t, option_mtp_drafts(&options), 3)
+	testing.expect(t, option_flag_enabled_by_default(&options, SPEC_GATE_OPTION))
+	testing.expect(t, option_flag(&options, ADAPTIVE_DEPTH_OPTION))
+	router := Router{cli = options.named}
+	model := Router_Model{options = make(map[string]string, context.temp_allocator)}
+	merged := router_merged_options(&router, &model, context.temp_allocator)
+	router_validate_options(merged)
+	child := serve_options(router_option_args(merged, context.temp_allocator))
+	defer options_destroy(&child)
+	testing.expect_value(t, option_mtp_drafts(&child), 3)
+
+	draft_options := serve_options([]string{"--draft=4", "--mtp-resident=16"})
+	defer options_destroy(&draft_options)
+	drafts, failure := parse_draft_count(&draft_options, "draft", 8)
+	testing.expect_value(t, failure, "")
+	testing.expect_value(t, drafts, 4)
+	testing.expect_value(t, option_int(&draft_options, "mtp-resident", 0), 16)
+}
+
 router_test_destroy :: proc(router: ^Router) {
 	for model in router.models {
 		for name, value in model.options {

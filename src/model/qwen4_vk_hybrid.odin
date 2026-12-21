@@ -6830,11 +6830,11 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	// initial-capacity state bytes, so update them to the new footprint and
 	// pass the plan unchanged: available = plan - (dense + new state +
 	// headroom) drops by exactly the cache delta. An explicit slab limit pins
-	// the pool (its budget then carries the growth instead), and an attached
-	// MTP drafter sized its own caches for the logical ceiling, so neither is
-	// shrunk here; the dense trunk and the initial caches already fit, so this
-	// never fails the growth itself.
-	if delta > 0 && !executor.slab_limit_pinned && executor.mtp_prefill == nil {
+	// the pool (its budget then carries the growth instead). An attached MTP
+	// drafter grows its own caches on demand through the same plan, so the
+	// pool also absorbs that; the dense trunk and the initial caches already
+	// fit, so this never fails the growth itself.
+	if delta > 0 && !executor.slab_limit_pinned {
 		_, new_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment)
 		executor.residency.kv_ssm_bytes = new_state_bytes
 		_, shrink_err := qwen4_vk_hybrid_shrink_slab_pool(executor, executor.plan_budget_bytes)

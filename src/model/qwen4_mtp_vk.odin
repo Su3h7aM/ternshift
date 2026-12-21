@@ -105,9 +105,13 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	if !qwen4_mtp_vk_block_supported(block, dims) {
 		return 0, .Unsupported_Weights
 	}
-	cache_words := u64(max_seq)*(2*u64(dims.kv_dim) + u64(dims.idx_dim)) +
-		u64(max(1, max_seq/dims.kpool))*(u64(dims.idx_dim) + 1) +
-		u64(qwen4_vk_qsa_list_words(max_seq, dims.kpool))
+	// The drafter's physical caches start at the trunk's initial window
+	// and grow on demand, so the plan reserves only the first window; a
+	// full-ceiling reservation would reject every large context at init.
+	initial := min(max_seq, QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
+	cache_words := u64(initial)*(2*u64(dims.kv_dim) + u64(dims.idx_dim)) +
+		u64(max(1, initial/dims.kpool))*(u64(dims.idx_dim) + 1) +
+		u64(qwen4_vk_qsa_list_words(initial, dims.kpool))
 	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(block), resident_experts, 0)
 	dense_bytes: u64
 	for view in qwen4_mtp_projections(block) {
@@ -157,6 +161,9 @@ Qwen4_Mtp_Vk_Error :: enum {
 Qwen4_Mtp_Vk_Options :: struct {
 	ctx:                ^vk.Compute_Context,
 	shared_output:      ^vk.Buffer,
+	// initial_capacity bounds the first physical cache size; zero selects
+	// the trunk's initial window. The drafter grows to `max_seq` on demand.
+	initial_capacity:   int,
 	shortlist_capacity: int,
 	router_mode:        Qwen4_Router_Mode,
 	gpu:                Qwen4_Mtp_Gpu_Options,
@@ -406,7 +413,15 @@ Qwen4_Mtp_Vk_State :: struct {
 	route_weights:      [QWEN4_MTP_VK_MAX_TOP_K]f32,
 	route_logits:       [QWEN4_MTP_VK_MAX_EXPERTS]f32,
 	route_refs:         [QWEN4_MTP_VK_MAX_TOP_K]Qwen4_Moe_Cpu_Expert_Ref,
+	// max_seq is the logical ceiling (the largest position the drafter may
+	// address); capacity is the physical cache size, which starts at the
+	// trunk's initial window and doubles on demand like the trunk's.
 	max_seq:            int,
+	capacity:           int,
+	// owner_executor is the trunk that drives this drafter's prefill hook on
+	// the shared device; cache growth drains its pending work first. Set by
+	// qwen4_vk_spec_init; nil for a standalone drafter.
+	owner_executor:     ^Qwen4_Vk_Hybrid_Executor,
 	pos:                int,
 	shortlist_capacity: int,
 	profile:            Qwen4_Mtp_Vk_Profile,
@@ -537,6 +552,12 @@ qwen4_mtp_vk_init :: proc(
 	built.block = weights.block
 	built.output_dtype = weights.output.dtype
 	built.max_seq = max_seq
+	// Physical capacity starts at the trunk's initial window; the drafter
+	// grows on demand (`qwen4_mtp_vk_ensure_capacity`) up to the ceiling.
+	built.capacity = min(max_seq, options.initial_capacity > 0 ? options.initial_capacity : QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
+	if built.capacity <= 0 {
+		built.capacity = 1
+	}
 	if weights.block.ffn_gate_inp.dtype == .F32 && weights.block.nextn_eh_proj.dtype == .Q5_K &&
 	   (options.router_mode == .Q8_0_GPU || options.router_mode == .Q8_0_Host) {
 		built.router_mode = options.router_mode
@@ -792,7 +813,7 @@ qwen4_mtp_vk_run_step :: proc(
 	   len(catchup_h) < catchup_count*dims.hidden) {
 		return {}, .Invalid_Argument
 	}
-	if state.pos+catchup_count >= state.max_seq {
+	if state.pos+catchup_count >= state.capacity {
 		return {}, .Position_Overflow
 	}
 	if len(shortlist_ids) > state.shortlist_capacity {
@@ -1821,15 +1842,16 @@ mtp_drop_tensor_pages :: proc(view: Tensor_View) {
 qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool, loc := #caller_location) -> Qwen4_Mtp_Vk_Error {
 	d := state.dims
 	b := &state.bufs
-	pool_cap := max(1, state.max_seq/d.kpool)
-	mtp_alloc(state, &b.k_cache, u64(state.max_seq*d.kv_dim*size_of(f32)), .Device_Local)
-	mtp_alloc(state, &b.v_cache, u64(state.max_seq*d.kv_dim*size_of(f32)), .Device_Local)
-	mtp_alloc(state, &b.index_keys, u64(state.max_seq*d.idx_dim*size_of(f32)), .Device_Local)
+	pool_cap := max(1, state.capacity/d.kpool)
+	mtp_alloc(state, &b.k_cache, u64(state.capacity*d.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.v_cache, u64(state.capacity*d.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.index_keys, u64(state.capacity*d.idx_dim*size_of(f32)), .Device_Local)
 	mtp_alloc(state, &b.pool_keys, u64(pool_cap*d.idx_dim*size_of(f32)), .Device_Local)
 	mtp_alloc(state, &b.pool_scores, u64(pool_cap*size_of(f32)), .Device_Local)
-	mtp_alloc(state, &b.token_list, u64(qwen4_vk_qsa_list_words(state.max_seq, d.kpool)*size_of(u32)), .Device_Local)
+	mtp_alloc(state, &b.token_list, u64(qwen4_vk_qsa_list_words(state.capacity, d.kpool)*size_of(u32)), .Device_Local)
 
 	// Only the activations the host crosses between the two submissions are
+	// host-visible; everything else is device-local scratch.
 	// host-visible; everything else is device-local scratch.
 	gpu_moe := state.gpu.active > 0
 	host_experts := !gpu_moe || qwen4_mtp_hybrid(state)
@@ -1945,6 +1967,88 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 		return .Vulkan
 	}
 	state.arena = arena
+	return .None
+}
+
+// qwen4_mtp_vk_ensure_capacity grows the drafter's physical caches so they
+// hold `needed` positions, copying the live prefix (`state.pos` rows, pools
+// included) device-to-device, mirroring the trunk's on-demand KV growth.
+// The descriptor set cache is keyed by buffer handle, so it is cleared.
+// Callers must have drained the device first; on failure the state is left
+// untouched and `state.err` describes the failure.
+@(private)
+qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) -> Qwen4_Mtp_Vk_Error {
+	if state == nil || !state.ready || needed <= state.capacity {
+		return .None
+	}
+	d := state.dims
+	b := &state.bufs
+	capacity := min(state.max_seq, max(needed, state.capacity*2))
+	pool_cap := max(1, capacity/d.kpool)
+	new_k, new_v, new_idx, new_pool, new_scores, new_list: vk.Buffer
+	mtp_alloc(state, &new_k, u64(capacity*d.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &new_v, u64(capacity*d.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &new_idx, u64(capacity*d.idx_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &new_pool, u64(pool_cap*d.idx_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &new_scores, u64(pool_cap*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &new_list, u64(qwen4_vk_qsa_list_words(capacity, d.kpool)*size_of(u32)), .Device_Local)
+	mtp_forget :: proc(state: ^Qwen4_Mtp_Vk_State, buffer: ^vk.Buffer) {
+		handle := buffer.handle
+		vk.destroy_buffer(&state.ctx, buffer)
+		for owned, index in state.owned {
+			if owned.handle == handle {
+				state.owned[index] = state.owned[len(state.owned)-1]
+				pop(&state.owned)
+				break
+			}
+		}
+	}
+	if state.err != .None {
+		// mtp_alloc already appended the survivors to `owned`; release them.
+		for buffer in ([6]^vk.Buffer{&new_k, &new_v, &new_idx, &new_pool, &new_scores, &new_list}) {
+			if buffer.handle != 0 {
+				mtp_forget(state, buffer)
+			}
+		}
+		return state.err
+	}
+	filled := min(state.pos, state.capacity)
+	kv_elems := u64(filled*d.kv_dim*size_of(f32))
+	idx_elems := u64(filled*d.idx_dim*size_of(f32))
+	pool_elems := u64(max(1, filled/d.kpool)*d.idx_dim*size_of(f32))
+	pairs := [6]struct{dst, src: ^vk.Buffer, bytes: u64}{
+		{&new_k, &b.k_cache, kv_elems},
+		{&new_v, &b.v_cache, kv_elems},
+		{&new_idx, &b.index_keys, idx_elems},
+		{&new_pool, &b.pool_keys, pool_elems},
+		{&new_scores, &b.pool_scores, u64(max(1, filled/d.kpool)*size_of(f32))},
+		{&new_list, &b.token_list, u64(qwen4_vk_qsa_list_words(state.capacity, d.kpool)*size_of(u32))},
+	}
+	for pair in pairs {
+		if pair.bytes == 0 {
+			continue
+		}
+		if err := vk.copy_buffer(&state.ctx, pair.dst, pair.src, pair.bytes, 0, 0); err != .None {
+			state.vk_error = err
+			state.err = .Vulkan
+			for buffer in ([6]^vk.Buffer{&new_k, &new_v, &new_idx, &new_pool, &new_scores, &new_list}) {
+				if buffer.handle != 0 {
+					mtp_forget(state, buffer)
+				}
+			}
+			return state.err
+		}
+	}
+	mtp_forget(state, &b.k_cache)
+	mtp_forget(state, &b.v_cache)
+	mtp_forget(state, &b.index_keys)
+	mtp_forget(state, &b.pool_keys)
+	mtp_forget(state, &b.pool_scores)
+	mtp_forget(state, &b.token_list)
+	b.k_cache, b.v_cache, b.index_keys = new_k, new_v, new_idx
+	b.pool_keys, b.pool_scores, b.token_list = new_pool, new_scores, new_list
+	state.capacity = capacity
+	clear(&state.sets)
 	return .None
 }
 
@@ -2292,6 +2396,26 @@ mtp_stage_embedding :: proc(dst: []f32, view: Tensor_View, token: i32) -> bool {
 	return true
 }
 
+// mtp_prefill_grow grows the physical caches to `needed` rows before a
+// prefill write, draining the shared device first (the prefix copy reads the
+// old buffers). A no-op when the caches already hold the range; the caller's
+// bound check still guards writes past the logical ceiling.
+@(private)
+mtp_prefill_grow :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) -> Qwen4_Mtp_Vk_Error {
+	if needed <= state.capacity {
+		return .None
+	}
+	if executor := state.owner_executor; executor != nil {
+		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None {
+			return .Vulkan
+		}
+		if err := qwen4_vk_hybrid_drain_promotions(executor); err != .None {
+			return .Vulkan
+		}
+	}
+	return qwen4_mtp_vk_ensure_capacity(state, needed)
+}
+
 @(private)
 mtp_prefill_rows :: proc(state: ^Qwen4_Mtp_Vk_State, remaining: int, row_work: u64, max_rows := QWEN4_MTP_KV_BATCH_MAX) -> int {
 	budget := &state.kv_prefill_budget
@@ -2335,7 +2459,12 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
 	}
-	if h_buf == nil || start_pos != state.pos || start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
+	// A long prompt can outgrow the initial caches: grow (with the device
+	// idle) before validating the write range.
+	if grow_err := mtp_prefill_grow(state, start_pos+len(next_tokens)); grow_err != .None {
+		return grow_err
+	}
+	if h_buf == nil || start_pos != state.pos || start_pos < 0 || start_pos+len(next_tokens) > state.capacity {
 		return .Invalid_Argument
 	}
 	dims := state.dims
@@ -2411,9 +2540,14 @@ qwen4_mtp_vk_append_kv_host :: proc(
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
 	}
+	// A long prompt can outgrow the initial caches: grow (with the device
+	// idle) before validating the write range.
+	if grow_err := mtp_prefill_grow(state, start_pos+len(next_tokens)); grow_err != .None {
+		return grow_err
+	}
 	dims := state.dims
 	if len(h_rows) < len(next_tokens)*dims.hidden || start_pos != state.pos ||
-	   start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
+	   start_pos < 0 || start_pos+len(next_tokens) > state.capacity {
 		return .Invalid_Argument
 	}
 	gpu := &state.gpu

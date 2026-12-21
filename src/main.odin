@@ -116,7 +116,10 @@ usage:
       --mmproj enables Qwen4 or Inkling-2 chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
-      [--slab-limit N]
+      [--slab-limit N] [--mtp N] [--draft N] [--spec-gate / --no-spec-gate]
+      [--adaptive-depth] [--reserve-mtp] [--mtp-active N] [--mtp-resident N]
+      --mtp/--draft arm verified greedy speculation (Qwen4 MTP / n-gram);
+      sampling requests (temp > 0) always take the plain path.
       Serve the OpenAI chat and completion APIs over HTTP (see serve below).
   ternshift serve --models-dir <dir> [--models-preset <file.ini>] [--models-max 1]
       [--no-models-autoload] [--host 127.0.0.1] [--port 8080] [--api-key <key>]

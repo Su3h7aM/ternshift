@@ -184,6 +184,9 @@ serve_options :: proc(args: []string) -> Options {
 			"top-p",
 			"repeat-penalty",
 			"seed",
+			"mtp", "draft",
+			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
+			"mtp-active", "mtp-resident",
 			"models-dir",
 			"models-preset",
 			"models-max",
@@ -211,6 +214,25 @@ command_serve :: proc(args: []string) {
 	if ctx <= 0 {
 		fail("--ctx must be positive")
 	}
+	// Speculative decoding mirrors `run`: greedy-only, verified per round.
+	// Requests that sample keep the plain path; the flags only arm it.
+	mtp_drafts := option_mtp_drafts(&options)
+	draft_max := max(model.LFM3_VK_SPEC_MAX_M - 1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM)
+	ngram_drafts, ngram_failure := parse_draft_count(&options, "draft", draft_max)
+	if ngram_failure != "" {
+		fail(ngram_failure)
+	}
+	if mtp_drafts > 0 && ngram_drafts > 0 {
+		fail("--mtp and --draft cannot be combined")
+	}
+	mtp_active := option_int(&options, "mtp-active", 0)
+	mtp_resident := option_int(&options, "mtp-resident", 0)
+	if mtp_active < 0 || mtp_active > 8 || mtp_resident < 0 || mtp_resident > 256 {
+		fail("--mtp-active must be 0..8 and --mtp-resident 0..256")
+	}
+	spec_gate := option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
+	adaptive_depth := option_flag(&options, ADAPTIVE_DEPTH_OPTION)
+	reserve_mtp := option_flag(&options, RESERVE_MTP_OPTION)
 	address, address_ok := serve_parse_host(host)
 	if !address_ok {
 		fail(fmt.tprintf("--host needs an IP address or localhost, got %q", host))
@@ -232,6 +254,9 @@ command_serve :: proc(args: []string) {
 
 	session, opened := open_session(
 		path, ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
+		qwen4_mtp = mtp_drafts > 0,
+		qwen4_mtp_reserve = reserve_mtp || ngram_drafts > 0,
+		qwen4_mtp_resident = mtp_resident,
 		qwen4_slab_limit = option_slab_limit(&options),
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = serve_session_options(&options),
@@ -240,6 +265,11 @@ command_serve :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	if mtp_drafts > 0 || ngram_drafts > 0 {
+		if serve_setup_spec(session, mtp_drafts, ngram_drafts, mtp_active, mtp_resident, spec_gate, adaptive_depth) != "" {
+			os.exit(1)
+		}
+	}
 	if session.arch == .Lfm3 && !session.weights.cfg.causal && session.weights.cfg.decision_type != SERVE_DECISION_TYPE {
 		fail(lfm3_generative_gate_error(&session.weights.cfg, path))
 	}
@@ -280,6 +310,77 @@ command_serve :: proc(args: []string) {
 	if err := http.serve(&state.server, handler); err != nil {
 		fmt.eprintfln("ternshift: server stopped: %v", err)
 	}
+}
+
+// serve_setup_spec arms Qwen4 speculative decoding on an open session,
+// mirroring the bench wiring. It returns "" on success (the state then
+// lives on the session) or a diagnostic; the caller exits the process.
+@(private)
+serve_setup_spec :: proc(
+	session: ^Session,
+	mtp_drafts, ngram_drafts, mtp_active, mtp_resident: int,
+	spec_gate, adaptive_depth: bool,
+) -> string {
+	if session.arch == .Lfm3 {
+		if mtp_drafts > 0 {
+			return "--mtp needs a Qwen4 model"
+		}
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			return "--draft needs the LFM3 Vulkan backend"
+		}
+		window := max(model.NGRAM_MIN_WINDOW, session.ctx)
+		session.lfm_spec = new(model.LFM3_Vk_Spec_State)
+		if init_err := model.lfm3_vk_spec_init(session.lfm_spec, &engine.exec, window, ngram_drafts); init_err != .None {
+			return fmt.tprintf("cannot initialize LFM3 prompt lookup: %s", model.lfm3_vk_error_string(init_err))
+		}
+		session.lfm_spec.gate.enabled = spec_gate
+		return ""
+	}
+	if session.arch != .Qwen4 {
+		return "--mtp and Qwen4 --draft need a Qwen4 model"
+	}
+	engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
+	if !on_gpu || !engine.exec.trunk_enabled {
+		return "--mtp and Qwen4 --draft need the Qwen4 Vulkan trunk"
+	}
+	opts: model.Qwen4_Vk_Spec_Options
+	mtp_arg: ^model.Qwen4_Mtp_Weights
+	session.spec_weights = new(model.Qwen4_Mtp_Weights)
+	if mtp_drafts > 0 {
+		weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg)
+		if load_err != .None {
+			return fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err))
+		}
+		session.spec_weights^ = weights
+		mtp_arg = session.spec_weights
+		opts = model.qwen4_mtp_options(mtp_drafts)
+		if mtp_resident > 0 {
+			opts.mtp_gpu.resident_experts = mtp_resident
+		}
+		if mtp_active > 0 {
+			top_k := session.qwen4.cfg.expert_used_count
+			if mtp_active > top_k {
+				return fmt.tprintf("--mtp-active must be 0..%d for this model (its routed top-k)", top_k)
+			}
+			opts.mtp_gpu.active_experts = mtp_active
+		}
+	}
+	if ngram_drafts > 0 {
+		opts.enable_ngram = true
+		opts.max_draft_ngram = ngram_drafts
+	}
+	opts.disable_adaptive_gate = !spec_gate
+	opts.adaptive_depth = adaptive_depth
+	session.spec = new(model.Qwen4_Vk_Spec_State)
+	if init_err := model.qwen4_vk_spec_init(session.spec, &engine.exec, &engine.state, mtp_arg, opts, &engine.pool); init_err != .None {
+		return fmt.tprintf(
+			"cannot initialize Qwen4 speculative decode: %s (%s)",
+			model.qwen4_vk_spec_error_string(init_err),
+			model.qwen4_mtp_vk_error_string(session.spec.last_mtp_err),
+		)
+	}
+	return ""
 }
 
 // serve_state_setup fills the parts of `state` that follow the open session:
@@ -1281,6 +1382,19 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	history := make([dynamic]i32, 0, len(job.prompt) + job.max_tokens + 1)
 	append(&history, ..job.prompt)
 	device_greedy := greedy_on_device(session, job.params)
+	// Speculative rounds are greedy-only: arm them only when the sampler is
+	// a plain argmax. Sampling requests keep the plain path untouched. The
+	// rounds truncate at the server's stop ids, so a round never commits a
+	// token the consumer would not have emitted from the plain path.
+	spec_armed := device_greedy && (session.spec != nil || session.lfm_spec != nil) && !multimodal
+	spec_queue: [model.QWEN4_VK_SPEC_MAX_DRAFT + 1]i32
+	spec_queue_len, spec_queue_head := 0, 0
+	spec_begun := false
+	// A speculative round feeds a whole window of tokens to the engine
+	// before the loop consumes them one by one. `spec_fed` is the engine
+	// head minus `position`: while it is nonzero the engine holds tokens
+	// `cached` does not record yet.
+	spec_fed := 0
 	position := len(job.prompt)
 	pending: i32 = -1
 	generated := 0
@@ -1314,7 +1428,60 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 			finish = .Length
 			break
 		}
-		if device_greedy {
+		if spec_armed {
+			if spec_queue_head < spec_queue_len {
+				pending = spec_queue[spec_queue_head]
+				spec_queue_head += 1
+				// A queued draft was fed by its round; stepping it into
+				// `position` at the bottom of this iteration brings the
+				// consumer one closer to the engine head. The bonus token
+				// (last in the queue) was not fed, and consuming it runs a
+				// new round below instead.
+				if spec_queue_head < spec_queue_len {
+					spec_fed = serve_spec_head_consume(spec_fed)
+				}
+			} else {
+				if !spec_begun {
+					spec_begun = true
+					if !serve_spec_begin(session, job.prompt, next) {
+						spec_armed = false
+					}
+				}
+				if spec_armed {
+					limit := min(len(spec_queue), job.max_tokens - generated, session.ctx - position)
+					// state.stop_ids is stable for the job's duration (the
+					// worker never appends to it while running); share its
+					// backing storage instead of copying into the temp
+					// arena the loop frees every iteration.
+					written, ok := serve_spec_round(session, next, position, spec_queue[:limit], state.stop_ids[:])
+					if !ok || written <= 0 {
+						// A failed round leaves the engine mid-round: the
+						// round contracts say to abandon the stream. Reset
+						// and replay the confirmed prefix, then step `next`
+						// once on the plain path. Speculation stays off for
+						// the rest of this request.
+						spec_armed = false
+						spec_queue_len, spec_queue_head = 0, 0
+						serve_spec_recover(session, state, history[:], position, next)
+					} else {
+						spec_queue_len = written
+						spec_queue_head = 1
+						pending = spec_queue[0]
+						// The round committed `written` tokens into the
+						// engine; the one now pending will be consumed by
+						// the next iteration, the rest stay ahead.
+						spec_fed = serve_spec_head_commit(spec_fed, written)
+					}
+				}
+			}
+			if !spec_armed {
+				if device_greedy {
+					pending = session_greedy_token(session, next, position)
+				} else {
+					logits = session_forward_token(session, next, position)
+				}
+			}
+		} else if device_greedy {
 			pending = session_greedy_token(session, next, position)
 		} else {
 			logits = session_forward_token(session, next, position)
@@ -1326,6 +1493,15 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		free_all(context.temp_allocator)
 	}
 	decode_seconds := time.duration_seconds(time.tick_since(decode_started))
+	// A speculative round feeds several tokens before the consumer asks for
+	// them. If this job ended (stop, cancel or length) while the engine was
+	// still ahead of the consumer, it holds tokens `cached` does not, and
+	// the next job's prefix reuse would silently diverge. Drop the cached
+	// prefix and its checkpoint.
+	if !multimodal && serve_spec_head_ahead(spec_fed) {
+		clear(&state.cached)
+		state.checkpoint.valid = false
+	}
 	serve_stops_flush(&stops, &output)
 	if job.kind == .Chat {
 		serve_output_delta(&output, chat.output_parser_finish(&output.parser))
@@ -1346,6 +1522,125 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	}
 	serve_log_usage(state, job, finish, usage)
 	serve_complete(&output, finish, usage)
+}
+
+// serve_spec_head_commit folds a successful round into the consumer's lead
+// over the prefix cache: the round committed `written` tokens, all but the
+// bonus token (the queue's last entry) were fed to the engine.
+@(private)
+serve_spec_head_commit :: proc(spec_fed, written: int) -> int {
+	return spec_fed + max(written - 1, 0)
+}
+
+// serve_spec_head_consume records one fed draft token leaving the queue for
+// the consumer. The count never drops below the pending bonus token.
+@(private)
+serve_spec_head_consume :: proc(spec_fed: int) -> int {
+	return max(spec_fed - 1, 0)
+}
+
+// serve_spec_head_ahead reports whether the engine still holds tokens the
+// prefix cache does not record.
+@(private)
+serve_spec_head_ahead :: proc(spec_fed: int) -> bool {
+	return spec_fed > 0
+}
+
+// serve_spec_begin seeds the armed drafter with the prompt and the first
+// sampled token. It reports false when the drafter cannot start; the caller
+// then continues on the plain path.
+@(private)
+serve_spec_begin :: proc(session: ^Session, prompt: []i32, first_token: i32) -> bool {
+	if session.spec != nil {
+		return model.qwen4_vk_spec_begin(session.spec, prompt, first_token) == .None
+	}
+	if session.lfm_spec != nil {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			return false
+		}
+		return model.lfm3_vk_spec_begin(&engine.exec, session.lfm_spec, prompt, first_token) == .None
+	}
+	return false
+}
+
+// serve_spec_round runs one verified round consuming `current` at
+// `position`, writing the verified continuation into `out`, truncated at
+// the server's stop ids. It reports false on any failure; the round emits
+// nothing and the caller recovers with `serve_spec_recover` before stepping
+// `current` on the plain path.
+@(private)
+serve_spec_round :: proc(session: ^Session, current: i32, position: int, out: []i32, stop_ids: []i32) -> (written: int, ok: bool) {
+	if session.spec != nil {
+		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
+		if !on_gpu {
+			return 0, false
+		}
+		count, err := model.qwen4_vk_spec_round(session.spec, &engine.scratch, &engine.pool, current, out, stop_ids)
+		return count, err == .None
+	}
+	if session.lfm_spec != nil {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			return 0, false
+		}
+		count, _, err := model.lfm3_vk_spec_round(
+			&engine.exec, session.lfm_spec, current, position, out, stop_ids, &session.lfm_spec_stats,
+		)
+		return count, err == .None
+	}
+	return 0, false
+}
+
+// serve_spec_recover restores `history[:position]` into a clean engine after
+// a failed speculative round left it mid-round, mirroring the run command's
+// recovery: reset, replay the confirmed prefix, and let the caller step
+// `current` (already the last history token) once on the plain path. The
+// drafter state is reset so nothing armed survives into the next request.
+// `current` is part of the confirmed history and is not replayed here; the
+// caller feeds it exactly once.
+//
+// Qwen4's replay runs with the MTP prefill hook detached: the hook would
+// re-run the same prefill that may have just failed, and the replayed
+// prefix is already fully populated by the trunk. The hook is re-attached
+// for later requests.
+@(private)
+serve_spec_recover :: proc(session: ^Session, state: ^Serve_State, history: []i32, position: int, current: i32) {
+	_ = current
+	if session.spec != nil {
+		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
+		if !on_gpu {
+			return
+		}
+		hook := engine.exec.mtp_prefill
+		engine.exec.mtp_prefill = nil
+		session_reset(session)
+		chunk := session_prefill_chunk(session)
+		for start := 0; start < position; start += chunk {
+			session_forward_tokens(session, history[start:min(start+chunk, position)], start, false)
+		}
+		engine.exec.mtp_prefill = hook
+		model.qwen4_vk_spec_reset(session.spec)
+		// The replayed prefix is in `cached` already (the loop appended every
+		// confirmed token, `current` included, before the failed round);
+		// session_reset did not touch it, so it still matches the engine.
+		_ = state
+		return
+	}
+	if session.lfm_spec != nil {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			return
+		}
+		vk_check(model.lfm3_vk_reset(&engine.exec), "speculative recovery")
+		chunk := session_prefill_chunk(session)
+		if chunk <= 0 {
+			chunk = PREFILL_CHUNK
+		}
+		for start := 0; start < position; start += chunk {
+			session_forward_tokens(session, history[start:min(start+chunk, position)], start, false)
+		}
+	}
 }
 
 // serve_prepare_lora parses {"path":"...", "scale":1.0}. An absent or empty

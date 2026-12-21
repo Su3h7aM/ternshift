@@ -345,6 +345,15 @@ Session :: struct {
 	cache_type_v:      quant.KV_Cache_Type,
 	ctx:                 int,
 	draft_steps:         int,
+	// spec/spec_weights hold the Qwen4 speculative-decode state the serve
+	// path builds when asked for --mtp/--draft; nil elsewhere. The spec
+	// borrows the engine and must be destroyed before it.
+	spec:                ^model.Qwen4_Vk_Spec_State,
+	spec_weights:        ^model.Qwen4_Mtp_Weights,
+	// lfm_spec is the LFM3 prompt-lookup state the serve path builds for
+	// --draft; nil elsewhere. Same lifetime rule as `spec`.
+	lfm_spec:            ^model.LFM3_Vk_Spec_State,
+	lfm_spec_stats:      model.Spec_Stats,
 	load_seconds:        f64,
 	mmproj_load_seconds: f64,
 	metrics:             ^Run_Metrics,
@@ -1061,6 +1070,23 @@ destroy_session :: proc(session: ^Session) {
 close_session :: proc(session: ^Session) {
 	if session == nil {
 		return
+	}
+	// The spec state borrows the engine's executor and the MTP weights
+	// mapping, so it dies before both.
+	if session.spec != nil {
+		model.qwen4_vk_spec_destroy(session.spec)
+		free(session.spec)
+		session.spec = nil
+	}
+	if session.spec_weights != nil {
+		model.qwen4_mtp_weights_destroy(session.spec_weights)
+		free(session.spec_weights)
+		session.spec_weights = nil
+	}
+	if session.lfm_spec != nil {
+		model.lfm3_vk_spec_destroy(session.lfm_spec)
+		free(session.lfm_spec)
+		session.lfm_spec = nil
 	}
 	tokenizer.destroy(&session.tokenizer)
 	if session.arch == .Inkling2 {

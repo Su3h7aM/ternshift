@@ -809,6 +809,7 @@ qwen4_vk_spec_init :: proc(
 	built.ready = true
 	spec^ = built
 	if spec.mtp_ready && spec.mtp.gpu.active > 0 {
+		spec.mtp.owner_executor = executor
 		executor.mtp_prefill = &spec.mtp
 	}
 	return .None
@@ -1263,6 +1264,22 @@ qwen4_vk_spec_round :: proc(
 		return 0, .Invalid_Argument
 	}
 	executor := spec.executor
+	// Grow the drafter's physical caches to the trunk's current capacity
+	// before any draft touches them; the copy needs an idle device.
+	if spec.mtp_ready && spec.mtp.capacity < pos+QWEN4_VK_SPEC_MAX_DRAFT {
+		if drain_err := qwen4_vk_hybrid_wait_pending(executor); drain_err != .None {
+			spec.last_hybrid_err = drain_err
+			return 0, .Hybrid
+		}
+		if drain_err := qwen4_vk_hybrid_drain_promotions(executor); drain_err != .None {
+			spec.last_hybrid_err = drain_err
+			return 0, .Hybrid
+		}
+		if grow_err := qwen4_mtp_vk_ensure_capacity(&spec.mtp, pos+QWEN4_VK_SPEC_MAX_DRAFT); grow_err != .None {
+			spec.last_mtp_err = grow_err
+			return 0, .Mtp
+		}
+	}
 	mtp_live := spec.mtp_ready && qwen4_vk_hybrid_mtp_aligned(&spec.mtp, state)
 	if mtp_live && spec.mtp.gpu.active > 0 && executor.trunk_enabled && spec.seed_valid &&
 	   spec.mtp_origin+spec.mtp.pos+spec.catchup_count != pos-1 {
