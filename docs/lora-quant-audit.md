@@ -121,48 +121,47 @@ layout is already word-aligned and is read directly by
 ## CPU/Vulkan dtype matrix
 
 `CPU` is the LoRA loader's exact F32 decoder in `src/model/lora.odin`.
-`Vulkan now` is the current LoRA support in `src/vk/lora_delta.odin`,
+`Vulkan` is the current LoRA support in `src/vk/lora_delta.odin`,
 `src/model/lora_vk.odin`, `src/model/lfm3_vk.odin`, and
-`src/model/qwen4_vk_lora.odin`. `Vulkan target` is the contract after adding
-Q4_K and Q8_0 adapter operands; every other non-F32/F16/BF16 dtype remains
-CPU-only and must keep failing explicitly before any device buffer is
-allocated.
+`src/model/qwen4_vk_lora.odin`. Quantized operands are installed without
+falling back to the CPU; every other non-F32/F16/BF16 dtype remains CPU-only
+and fails explicitly before any device buffer is allocated.
 
-| `tensor.DType` | Host block/elements | CPU | Vulkan now | Vulkan target |
-| --- | --- | --- | --- | --- |
-| F32 | 1 / 4 B | Yes | Yes | Yes |
-| F16 | 1 / 2 B | Yes | Yes | Yes |
-| BF16 | 1 / 2 B | Yes | Yes | Yes |
-| Q4_K | 256 / 144 B | Yes | No | **Yes** (copy as stored) |
-| Q8_0 | 32 / 34 B | Yes | No | **Yes** (repack 34 -> 36 B) |
-| Q4_0 | 32 / 18 B | Yes | No | No (CPU-only) |
-| Q4_1 | 32 / 20 B | Yes | No | No |
-| Q5_0 | 32 / 22 B | Yes | No | No |
-| Q5_1 | 32 / 24 B | Yes | No | No |
-| Q8_1 | 32 / 36 B | Yes | No | No |
-| Q2_K | 256 / 84 B | Yes | No | No |
-| Q3_K | 256 / 110 B | Yes | No | No |
-| Q5_K | 256 / 176 B | Yes | No | No |
-| Q6_K | 256 / 210 B | Yes | No | No |
-| Q8_K | 256 / 292 B | Yes | No | No |
-| IQ4_XS | 256 / 136 B | Yes | No | No |
-| IQ4_NL | 32 / 18 B | Yes | No | No |
-| IQ2_XXS | 256 / 66 B | Yes | No | No |
-| IQ2_XS | 256 / 74 B | Yes | No | No |
-| IQ2_S | 256 / 82 B | Yes | No | No |
-| IQ3_XXS | 256 / 98 B | Yes | No | No |
-| IQ3_S | 256 / 110 B | Yes | No | No |
-| IQ1_S | 256 / 50 B | Yes | No | No |
-| IQ1_M | 256 / 56 B | Yes | No | No |
-| TQ1_0 | 256 / 54 B | Yes | No | No |
-| TQ2_0 | 256 / 66 B | Yes | No | No |
-| MXFP4 | 32 / 17 B | Yes | No | No |
-| NVFP4 | 64 / 36 B | Yes | No | No |
-| Q1_0 | 128 / 18 B | Yes | No | No |
-| Q2_0 | 64 / 18 B | Yes | No | No |
-| F8_E4M3 | 1 / 1 B | Yes | No | No |
-| I32 | 1 / 4 B | No | No | No |
-| U32 | 1 / 4 B | No | No | No |
+| `tensor.DType` | Host block/elements | CPU | Vulkan |
+| --- | --- | --- | --- |
+| F32 | 1 / 4 B | Yes | Yes |
+| F16 | 1 / 2 B | Yes | Yes |
+| BF16 | 1 / 2 B | Yes | Yes |
+| Q4_K | 256 / 144 B | Yes | **Yes** (copy as stored) |
+| Q8_0 | 32 / 34 B | Yes | **Yes** (repack 34 -> 36 B) |
+| Q4_0 | 32 / 18 B | Yes | No (CPU-only) |
+| Q4_1 | 32 / 20 B | Yes | No |
+| Q5_0 | 32 / 22 B | Yes | No |
+| Q5_1 | 32 / 24 B | Yes | No |
+| Q8_1 | 32 / 36 B | Yes | No |
+| Q2_K | 256 / 84 B | Yes | No |
+| Q3_K | 256 / 110 B | Yes | No |
+| Q5_K | 256 / 176 B | Yes | No |
+| Q6_K | 256 / 210 B | Yes | No |
+| Q8_K | 256 / 292 B | Yes | No |
+| IQ4_XS | 256 / 136 B | Yes | No |
+| IQ4_NL | 32 / 18 B | Yes | No |
+| IQ2_XXS | 256 / 66 B | Yes | No |
+| IQ2_XS | 256 / 74 B | Yes | No |
+| IQ2_S | 256 / 82 B | Yes | No |
+| IQ3_XXS | 256 / 98 B | Yes | No |
+| IQ3_S | 256 / 110 B | Yes | No |
+| IQ1_S | 256 / 50 B | Yes | No |
+| IQ1_M | 256 / 56 B | Yes | No |
+| TQ1_0 | 256 / 54 B | Yes | No |
+| TQ2_0 | 256 / 66 B | Yes | No |
+| MXFP4 | 32 / 17 B | Yes | No |
+| NVFP4 | 64 / 36 B | Yes | No |
+| Q1_0 | 128 / 18 B | Yes | No |
+| Q2_0 | 64 / 18 B | Yes | No |
+| F8_E4M3 | 1 / 1 B | Yes | No |
+| I32 | 1 / 4 B | No | No |
+| U32 | 1 / 4 B | No | No |
 
 GGUF's `I8`, `I16`, `I64`, and `F64` tensor types are not represented in
 `tensor.DType` and are rejected by `dtype_from_ggml`; they are not adapter
@@ -209,13 +208,13 @@ Two implementation details follow from these formulas:
 - Q4_K raw bytes can be copied directly, but the row stride is
   `(W / 256) * 144`, not `W * 4` or `W * 2`.
 
-## Current gaps and required changes
+## Quantized Vulkan implementation
 
-The current loader accepts Muse Ember Q4_K/F16 and Q8_0 adapters on the CPU.
-Both Vulkan adapters currently reject them at runtime setup because
-`lora_operand_format` and `lfm3_vk_lora_format` accept only F32, F16, and
-BF16. With `--device vk` or `--device auto`, startup fails in
-`session_upload_lora`; it does not silently migrate the adapter to the CPU.
+The loader accepts Muse Ember Q4_K/F16 and Q8_0 adapters on both the CPU and
+Vulkan backends. `--device vk` and `--device auto` install them on the GPU
+without silently migrating to the CPU; unsupported quantized operands fail
+explicitly before any device buffer or active adapter is replaced. The
+implementation follows this contract:
 
 ### 1. Shared Vulkan format and operand helpers
 
@@ -338,6 +337,7 @@ BF16. With `--device vk` or `--device auto`, startup fails in
   Add an explicit upload test checking Q8_0 raw 34-byte rows become 36-byte
   device blocks and Q4_K rows remain 144 bytes per superblock.
 
-No shader optimization or model integration should be changed as part of
-validating this contract; the changes above are limited to operand formats,
-upload byte layouts, dispatch selection, and their contract tests.
+The changes above are limited to operand formats, upload byte layouts, dispatch
+selection, LFM3's quantized LoRA shader variants, and their contract tests.
+Base weights and adapter operands keep their stored precision; nothing is
+requantized.
