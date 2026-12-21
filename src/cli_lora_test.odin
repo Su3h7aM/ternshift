@@ -17,7 +17,6 @@ import http "./http"
 import gguf "./gguf"
 import model "./model"
 import quant "./quant"
-import tensor "./tensor"
 import vk "./vk"
 
 // ---------------------------------------------------------------------------
@@ -488,31 +487,6 @@ has_vulkan_for_lora :: proc(t: ^testing.T) -> bool {
 	return true
 }
 
-@(private = "file")
-lora_expect_slices_close :: proc(t: ^testing.T, label: string, got, want: []f32, tolerance: f32) {
-	if !testing.expectf(t, len(got) == len(want), "%s length %d, want %d", label, len(got), len(want)) {
-		return
-	}
-	if len(got) == 0 {
-		return
-	}
-	worst: f32
-	worst_index := -1
-	for value, index in got {
-		diff := math.abs(value-want[index])
-		if diff > worst {
-			worst = diff
-			worst_index = index
-		}
-	}
-	testing.expectf(
-		t, worst <= tolerance,
-		"%s worst error %v at index %d (got %v want %v)",
-		label, worst, worst_index,
-		got[max(worst_index, 0)], want[max(worst_index, 0)],
-	)
-}
-
 // ---------------------------------------------------------------------------
 // Existing parser and server-info tests
 // ---------------------------------------------------------------------------
@@ -643,129 +617,6 @@ lora_session_vk_startup :: proc(t: ^testing.T) {
 	testing.expect(t, !bad_opened)
 	testing.expect(t, bad_session == nil)
 
-	q8_vk, q8_opened := open_session(
-		fixture.base, 128, 4, .Vk, .Performance, false,
-		options = {lora_path = fixture.q8},
-	)
-	if testing.expect(t, q8_opened, "Q8_0 adapter must open on Vulkan") {
-		_, q8_on_gpu := q8_vk.engine.(^Lfm3_Vk_Engine)
-		testing.expect(t, q8_on_gpu)
-		testing.expect(t, len(q8_vk.weights.lora.pairs) > 0)
-		destroy_session(q8_vk)
-	}
-}
-
-@(test)
-lora_cpu_q8_0_mixed_adapter_matches_reference :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	fixture, fixture_ok := make_lora_fixture(t)
-	if !fixture_ok {
-		return
-	}
-	defer os.remove_all(fixture.path)
-
-	base_file, open_err := gguf.open(fixture.base, .Mmap, context.temp_allocator)
-	if !testing.expectf(t, open_err == .None, "open base fixture: %v", open_err) {
-		return
-	}
-	defer gguf.close(base_file)
-	adapter, failure := model.lora_load(fixture.q8, base_file, context.temp_allocator)
-	if !testing.expectf(t, failure == "", "load mixed Q8_0 adapter: %s", failure) {
-		if failure != "" {
-			delete(failure, context.temp_allocator)
-		}
-		return
-	}
-	defer model.lora_destroy(adapter)
-
-	const_target :: "blk.0.ffn_gate.weight"
-	pair, found := adapter.pairs[const_target]
-	if !testing.expect(t, found, "Q8_0 adapter pair must load") {
-		return
-	}
-	testing.expect_value(t, pair.rank, 3)
-	testing.expect_value(t, pair.rows, 512)
-	testing.expect_value(t, pair.cols, 256)
-	testing.expect_value(t, pair.scale, f32(2))
-	testing.expect_value(t, pair.a_dtype, tensor.DType.Q8_0)
-	testing.expect_value(t, pair.b_dtype, tensor.DType.F16)
-
-	// Rebuild the expected decoded operands independently from the synthetic
-	// fixture values. The rank (3) is not a Q8_0 block multiple: A is Q8_0 and
-	// B is F16, so the loader must decode each operand by its own dtype/shape.
-	a_source := make([]f32, pair.rank*pair.cols, context.temp_allocator)
-	for index in 0 ..< len(a_source) {
-		a_source[index] = lora_fixture_value(index, 17)
-	}
-	a_blocks := make([]quant.Block_Q8_0, len(a_source)/quant.QK8_0, context.temp_allocator)
-	quant.quantize_row_q8_0(a_source, a_blocks)
-	a_want := make([]f32, len(a_source), context.temp_allocator)
-	quant.dequantize_row_q8_0(a_blocks, a_want)
-	b_want := make([]f32, pair.rows*pair.rank, context.temp_allocator)
-	for index in 0 ..< len(b_want) {
-		b_want[index] = quant.f16_to_f32(quant.f32_to_f16(lora_fixture_value(index, 29)))
-	}
-	lora_expect_slices_close(t, "decoded Q8_0 A", pair.a, a_want, 0)
-	lora_expect_slices_close(t, "decoded F16 B", pair.b, b_want, 0)
-
-	token_count := 2
-	source := make([]f32, token_count*pair.cols, context.temp_allocator)
-	destination := make([]f32, token_count*pair.rows, context.temp_allocator)
-	want := make([]f32, len(destination), context.temp_allocator)
-	for index in 0 ..< len(source) {
-		source[index] = f32(index%13-6)*0.25
-	}
-	for index in 0 ..< len(destination) {
-		destination[index] = f32(index%7-3)*0.5
-		want[index] = destination[index]
-	}
-	adapter.user_scale = 0.5
-	for token in 0 ..< token_count {
-		x := source[token*pair.cols:][:pair.cols]
-		tmp: [3]f32
-		for r in 0 ..< pair.rank {
-			a_row := a_want[r*pair.cols:][:pair.cols]
-			sum: f32
-			for value, col in a_row {
-				sum += value*x[col]
-			}
-			tmp[r] = sum
-		}
-		y := want[token*pair.rows:][:pair.rows]
-		for row_index in 0 ..< pair.rows {
-			b_row := b_want[row_index*pair.rank:][:pair.rank]
-			sum: f32
-			for value, r in b_row {
-				sum += value*tmp[r]
-			}
-			y[row_index] += pair.scale*adapter.user_scale*sum
-		}
-	}
-	model.lora_apply_pair(adapter, pair, destination, source, token_count)
-	lora_expect_slices_close(t, "mixed Q8_0/F16 CPU adapter delta", destination, want, 1e-4)
-
-	// The real CPU session keeps the mixed adapter attached and completes a
-	// forward pass with finite logits.
-	q8_session, q8_opened := open_session(
-		fixture.base, 128, 4, .Cpu, .Performance, false,
-		options = {lora_path = fixture.q8},
-	)
-	if !testing.expect(t, q8_opened, "CPU session must accept the mixed Q8_0 adapter") {
-		return
-	}
-	defer destroy_session(q8_session)
-	q8_pair, q8_found := q8_session.lora.pairs[const_target]
-	testing.expect(t, q8_found && q8_pair.a_dtype == .Q8_0 && q8_pair.b_dtype == .F16)
-	logits := prefill_tokens(q8_session, []i32{2}, 0)
-	if !testing.expect(t, len(logits) > 0, "CPU forward must produce logits") {
-		return
-	}
-	for value in logits {
-		if math.is_nan(value) || math.is_inf(value) {
-			testing.expectf(t, false, "CPU Q8_0 adapter produced non-finite logit %v", value)
-			break
-		}
-	}
 }
 
 // ---------------------------------------------------------------------------

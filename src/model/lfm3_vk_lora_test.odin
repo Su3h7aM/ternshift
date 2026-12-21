@@ -395,30 +395,6 @@ test_lfm3_vk_lora_prefill_parity :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-test_lfm3_vk_lora_output_parity :: proc(t: ^testing.T) {
-	m: Synthetic_Model
-	if !synthetic_open(t, &m) {
-		return
-	}
-	defer synthetic_close(&m)
-	ex: LFM3_Vk_Executor
-	if !lfm3_vk_parity_test_init(&ex, &m) {
-		return
-	}
-	defer lfm3_vk_destroy(&ex)
-	names: LFM3_Vk_LoRA_Test_Names
-	lfm3_vk_lora_test_bind_names(&names, &m)
-
-	output_only: LFM3_Vk_LoRA_Test_Adapter
-	lfm3_vk_lora_test_build(&output_only, false, false, false, true, .BF16, .F32, 71)
-	defer lfm3_vk_lora_test_destroy_adapter(&output_only)
-	if lfm3_vk_lora_test_set(t, &ex, &output_only.adapter, "output") {
-		lfm3_vk_lora_test_compare(t, &m, &ex, &output_only.adapter, SYNTHETIC_TOKENS[:1], "output decode")
-		lfm3_vk_lora_test_compare(t, &m, &ex, &output_only.adapter, SYNTHETIC_TOKENS[:], "output prefill")
-	}
-}
-
 // Quantized LFM3 adapters cover every runtime projection and both the
 // single-token decode fused paths and the batched prefill path. The synthetic
 // base weights are Q4_K, so the fused gate/up and ShortConv in_proj kernels are

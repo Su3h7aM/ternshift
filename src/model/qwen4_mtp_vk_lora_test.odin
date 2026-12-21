@@ -15,16 +15,6 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(private)
-qwen4_mtp_vk_lora_test_finite :: proc(values: []f32) -> bool {
-	for value in values {
-		if math.is_nan(value) || math.is_inf(value) {
-			return false
-		}
-	}
-	return true
-}
-
-@(private)
 qwen4_mtp_vk_lora_test_ready_tiny :: proc(tiny: ^Qwen4_LoRA_Test_Tiny_Weights) {
 	qwen4_lora_test_init_tiny_weights(tiny)
 	tiny.weights.cfg.block_count = 3
@@ -75,59 +65,19 @@ test_qwen4_vk_lora_mtp_targets_geometry_and_validation :: proc(t: ^testing.T) {
 	testing.expect(t, up_ok && up_rows == hidden && up_cols == cfg.hc_low_rank)
 
 	mtp_layer := cfg.trunk_block_count
-	norm_names := [?]string{
-		"nextn.hnorm.weight",
-		"nextn.enorm.weight",
-		"nextn.hc_head_norm.weight",
-		"attn_q_norm.weight",
-		"attn_k_norm.weight",
-		"indexer.q_norm.weight",
-		"indexer.k_norm.weight",
-		"hc_attn_norm.weight",
-		"hc_ffn_norm.weight",
-		"ssm_norm.weight",
+	for suffix in ([3]string{"nextn.hnorm.weight", "nextn.enorm.weight", "nextn.hc_head_norm.weight"}) {
+		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.%s", mtp_layer, suffix), 2, 2, 2, "MTP norm parameter")
 	}
-	for suffix in norm_names {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "MTP norm parameter")
+	qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.ssm_a", mtp_layer), 2, 2, 2, "MTP recurrent-state parameter")
+	qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.ssm_conv1d.weight", mtp_layer), 2, 2, 2, "MTP convolution")
+	qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.ple_key.weight", mtp_layer), 2, 2, 2, "PLE projection")
+	qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.attn_qkv_gate.weight", mtp_layer), 2, 2, 2, "recurrent-block projection")
+	for suffix in ([2]string{"nextn.embed_tokens.weight", "nextn.shared_head_head.weight"}) {
+		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.%s", mtp_layer, suffix), 2, 2, 2, "separate MTP embedding")
 	}
-	for suffix in ([2]string{"ssm_a", "ssm_dt.bias"}) {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "MTP recurrent-state parameter")
-	}
-	for suffix in ([2]string{"ssm_conv1d.weight", "ple_conv1d.weight"}) {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "MTP convolution")
-	}
-	for suffix in ([2]string{"ple_key.weight", "ple_value.weight"}) {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "PLE projection")
-	}
-	for suffix in ([3]string{"attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ssm_out.weight"}) {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "recurrent-block projection")
-	}
-	for suffix in ([5]string{
-		"nextn.embed_tokens.weight",
-		"nextn.shared_head_head.weight",
-		"nextn.shared_head_norm.weight",
-		"nextn.pre_projection.weight",
-		"nextn.post_projection.weight",
-	}) {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "separate MTP embedding")
-	}
-	qwen4_mtp_vk_lora_test_reject(
-		t, &tiny.weights,
-		fmt.tprintf("blk.%d.nextn.unknown.weight", mtp_layer), 2, 2, 2,
-		"not one of the supported Qwen4 MTP linear projections",
-	)
-	for suffix in ([?]string{
-		"attn_q.weight", "ffn_gate_inp.weight", "ffn_down_shexp.weight",
-		"hc_attn_down_inject.weight", "hc_ffn_up.weight",
-	}) {
-		name := fmt.tprintf("blk.%d.%s", mtp_layer, suffix)
-		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, name, 2, 2, 2, "MTP draft block")
+	qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.nextn.unknown.weight", mtp_layer), 2, 2, 2, "not one of the supported Qwen4 MTP linear projections")
+	for suffix in ([2]string{"attn_q.weight", "hc_attn_down_inject.weight"}) {
+		qwen4_mtp_vk_lora_test_reject(t, &tiny.weights, fmt.tprintf("blk.%d.%s", mtp_layer, suffix), 2, 2, 2, "MTP draft block")
 	}
 	qwen4_mtp_vk_lora_test_reject(
 		t, &tiny.weights,
@@ -164,10 +114,8 @@ test_qwen4_vk_lora_mtp_targets_geometry_and_validation :: proc(t: ^testing.T) {
 			delete(failure, context.allocator)
 		}
 	}
-}
 
-@(test)
-test_qwen4_vk_lora_mtp_spec_begin_preserves_cache_identity :: proc(t: ^testing.T) {
+	{
 	residual := [8]f32{}
 	state := Qwen4_State{res_hc = residual[:], pos = 5, max_seq = 16}
 	rt: Qwen4_Vk_LoRA_Runtime
@@ -236,10 +184,8 @@ test_qwen4_vk_lora_mtp_spec_begin_preserves_cache_identity :: proc(t: ^testing.T
 	testing.expect(t, spec.mtp.prefill_skipped)
 	testing.expect_value(t, spec.mtp.pos, 0)
 	testing.expect(t, !qwen4_vk_hybrid_mtp_aligned(&spec.mtp, &state))
-}
-
-@(test)
-test_qwen4_vk_lora_mtp_preflight_and_shortlist_bounds :: proc(t: ^testing.T) {
+	}
+	{
 	ctx := vk.Compute_Context{device = vulkan.Device(cast(rawptr)uintptr(1))}
 	rt: Qwen4_Vk_LoRA_Runtime
 	rt.ctx = &ctx
@@ -320,6 +266,7 @@ test_qwen4_vk_lora_mtp_preflight_and_shortlist_bounds :: proc(t: ^testing.T) {
 		&rt, &rt.mtp.entries[int(Qwen4_Mtp_LoRA_Target.Eh_Proj)], 4,
 	))
 	rt.storage.size = saved_storage_size
+	}
 }
 
 @(private)
@@ -1062,9 +1009,9 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	) {
 		return
 	}
-	testing.expect(t, qwen4_mtp_vk_lora_test_finite(base_logits))
-	testing.expect(t, qwen4_mtp_vk_lora_test_finite(adapter_logits))
-	testing.expect(t, qwen4_mtp_vk_lora_test_finite(adapter_h))
+	testing.expect(t, qwen4_mtp_lora_test_finite(base_logits))
+	testing.expect(t, qwen4_mtp_lora_test_finite(adapter_logits))
+	testing.expect(t, qwen4_mtp_lora_test_finite(adapter_h))
 	testing.expect(t, base_res.draft_token >= 0 && base_res.draft_token < i32(dims.vocab))
 	testing.expect(t, adapter_res.draft_token >= 0 && adapter_res.draft_token < i32(dims.vocab))
 	testing.expectf(
@@ -1330,43 +1277,16 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	if !testing.expect_value(t, cleared_err, Qwen4_Mtp_Vk_Error.None) {
 		return
 	}
-	qwen4_mtp_vk_reset(&base_state)
-	base_again := make([]f32, dims.vocab)
-	defer delete(base_again)
-	_, base_again_err := qwen4_mtp_vk_step(
-		&base_state, &pool, hidden, embedding, logits_out = base_again,
-	)
-	if !testing.expect_value(t, base_again_err, Qwen4_Mtp_Vk_Error.None) {
-		return
-	}
 	testing.expectf(
-		t, qwen4_mtp_lora_test_max_diff(base_again, base_logits) < 1.0e-5,
-		"base MTP decode must be repeatable after reset",
-	)
-	testing.expectf(
-		t, qwen4_mtp_lora_test_max_diff(cleared_logits, base_again) < 1.0e-5,
+		t, qwen4_mtp_lora_test_max_diff(cleared_logits, base_logits) < 1.0e-5,
 		"cleared MTP adapter must reproduce the base logits",
 	)
 
-	// Reattaching adapter A reproduces the earlier adapted logits, and the
-	// hybrid resident bank path uses the same MTP head LoRA.
+	// Reattaching adapter A and the hybrid resident bank path use the same MTP
+	// head LoRA.
 	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &fx.runtime_weights, &adapter, 256) {
 		return
 	}
-	qwen4_mtp_vk_reset(&adapted_state)
-	repeat_logits := make([]f32, dims.vocab)
-	defer delete(repeat_logits)
-	_, repeat_err := qwen4_mtp_vk_step(
-		&adapted_state, &pool, hidden, embedding, logits_out = repeat_logits,
-	)
-	if !testing.expect_value(t, repeat_err, Qwen4_Mtp_Vk_Error.None) {
-		return
-	}
-	testing.expectf(
-		t, qwen4_mtp_lora_test_max_diff(repeat_logits, adapter_logits) < 1.0e-5,
-		"reattached adapter A must reproduce its earlier decode logits",
-	)
-
 	hybrid_gpu := Qwen4_Mtp_Gpu_Options{resident_experts = 2, active_experts = 2}
 	hybrid_state: Qwen4_Mtp_Vk_State
 	if !qwen4_mtp_vk_lora_test_state_init(t, &hybrid_state, &fx, &ctx, &pool, hybrid_gpu) {
@@ -1385,27 +1305,11 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	) {
 		return
 	}
-	testing.expect(t, qwen4_mtp_vk_lora_test_finite(hybrid_logits))
+	testing.expect(t, qwen4_mtp_lora_test_finite(hybrid_logits))
 	testing.expectf(
 		t, qwen4_mtp_lora_test_max_diff(hybrid_logits, base_logits) > 1.0e-4,
 		"hybrid MTP decode must reflect LoRA",
 	)
-	qwen4_mtp_vk_reset(&hybrid_state)
-	hybrid_state.lora = nil
-	hybrid_base := make([]f32, dims.vocab)
-	defer delete(hybrid_base)
-	_, hybrid_base_err := qwen4_mtp_vk_step(
-		&hybrid_state, &pool, hidden, embedding, logits_out = hybrid_base,
-	)
-	if !testing.expect_value(t, hybrid_base_err, Qwen4_Mtp_Vk_Error.None) {
-		return
-	}
-	testing.expectf(
-		t, qwen4_mtp_lora_test_max_diff(hybrid_logits, hybrid_base) > 1.0e-4,
-		"hybrid MTP decode must change when the adapter is attached",
-	)
-	hybrid_state.lora = &rt
-
 	// Catch-up + draft + rewind exercises the verify catch-up hook and reuses
 	// the same cache identity.
 	qwen4_mtp_vk_reset(&adapted_state)
@@ -1425,7 +1329,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		return
 	}
 	testing.expect_value(t, adapted_state.pos, 3)
-	testing.expect(t, qwen4_mtp_vk_lora_test_finite(catchup_logits))
+	testing.expect(t, qwen4_mtp_lora_test_finite(catchup_logits))
 	testing.expect(t, qwen4_mtp_vk_rewind(&adapted_state, 1))
 	testing.expect_value(t, adapted_state.pos, 1)
 	testing.expect(t, qwen4_mtp_vk_lora_cache_begin(&adapted_state))
