@@ -53,15 +53,19 @@ Candidate :: struct {
 // stream state. Create it with `sampler_init` and release it with
 // `sampler_destroy`; a zero Sampler owns nothing and samples nothing.
 Sampler :: struct {
-	params:     Sampler_Params,
-	rng:        u64,
-	allocator:  mem.Allocator,
-	vocab_size: int,
+	params:      Sampler_Params,
+	rng:         u64,
+	allocator:   mem.Allocator,
+	vocab_size:  int,
 	// candidates holds one scratch entry per vocabulary token. `sample` only ever
 	// writes the entries it scores, so with `top_k` set the few selected entries
 	// stay in cache instead of the whole vocabulary being copied and sorted. It
 	// is private to `sample` and only exposed because Odin has no private fields.
-	candidates: []Candidate,
+	candidates:  []Candidate,
+	// repeat_bits tracks which token ids lie in the active repeat window during
+	// non-mutating distribution builds (`sampler_build_dist`). It is always
+	// cleared before returning so each call only touches O(window) words.
+	repeat_bits: []u64,
 }
 
 // sampler_init allocates the candidate workspace once, so every later `sample`
@@ -84,6 +88,14 @@ sampler_init :: proc(
 	sampler.rng = params.seed
 	if capacity > 0 {
 		sampler.candidates = make([]Candidate, capacity, allocator, loc) or_return
+		bit_words := (capacity + 63) / 64
+		bits, bits_err := make([]u64, bit_words, allocator, loc)
+		if bits_err != nil {
+			delete(sampler.candidates, allocator)
+			sampler.candidates = nil
+			return {}, bits_err
+		}
+		sampler.repeat_bits = bits
 	}
 	return
 }
@@ -104,6 +116,7 @@ sampler_destroy :: proc(sampler: ^Sampler) {
 	}
 	allocator := sampler.allocator
 	delete(sampler.candidates, allocator)
+	delete(sampler.repeat_bits, allocator)
 	sampler^ = {}
 }
 
@@ -147,31 +160,7 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 		return -1
 	}
 	candidates := workspace[:kept]
-	slice.sort_by(candidates, candidate_descending)
-
-	scaled := 1.0 / f64(sampler.params.temp)
-	peak := f64(candidates[0].logit)
-	total: f64 = 0
-	for &candidate in candidates[:kept] {
-		weight := math.exp((f64(candidate.logit) - peak) * scaled)
-		candidate.weight = weight
-		total += weight
-	}
-
-	cut := kept
-	kept_total := total
-	if sampler.params.top_p > 0 && sampler.params.top_p < 1 {
-		threshold := f64(sampler.params.top_p) * total
-		mass: f64 = 0
-		for candidate, index in candidates[:kept] {
-			mass += candidate.weight
-			if mass >= threshold {
-				cut = index + 1
-				kept_total = mass
-				break
-			}
-		}
-	}
+	cut, kept_total := score_and_truncate_candidates(sampler.params, candidates)
 
 	// `kept_total` is positive because the peak candidate always weighs 1.
 	draw := next_uniform(sampler) * kept_total
@@ -183,6 +172,160 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 		}
 	}
 	return candidates[cut - 1].index
+}
+
+// sampler_build_dist computes the exact probability distribution that `sample`
+// draws from for `logits`, without mutating `logits`. The returned slice aliases
+// `sampler.candidates` and is valid until the next call using `sampler`.
+//
+// When repeat penalty is active, the penalty window covers the last
+// `repeat_last_n` tokens of `history` followed by `extra_prefix` (or all of
+// them when `repeat_last_n < 0`), avoiding temporary slice concatenation.
+// When `vocab_ids` is non-nil, entry `j` of `logits` represents vocabulary
+// token id `vocab_ids[j]` instead of `j`.
+//
+// For greedy parameters (`temp <= 0`, NaN, or Inf) the result is a one-hot
+// entry on the penalised argmax. When there are no finite logits the result is
+// nil. Otherwise the returned entries are sorted descending (tie-break lower
+// token id) and their `weight` fields are normalised probabilities summing to 1.
+sampler_build_dist :: proc(
+	sampler: ^Sampler,
+	logits: []f32,
+	history: []i32,
+	extra_prefix: []i32 = nil,
+	vocab_ids: []i32 = nil,
+) -> []Candidate {
+	ensure(sampler != nil, "sampler must not be nil")
+	return build_dist_with_params(sampler, sampler.params, logits, history, extra_prefix, vocab_ids)
+}
+
+// build_dist_with_params is the shared non-mutating distribution builder that
+// accepts explicit `params` so speculative verification can score draft logits
+// under the target sampler's exact parameters without mutating either struct.
+@(private)
+build_dist_with_params :: proc(
+	sampler: ^Sampler,
+	params: Sampler_Params,
+	logits: []f32,
+	history: []i32,
+	extra_prefix: []i32,
+	vocab_ids: []i32,
+) -> []Candidate {
+	ensure(sampler != nil, "sampler must not be nil")
+	if len(logits) == 0 {
+		return nil
+	}
+	ensure(
+		len(logits) <= sampler.vocab_size,
+		"logits are longer than the sampler workspace; pass the vocabulary size to sampler_init",
+	)
+	ensure(vocab_ids == nil || len(vocab_ids) == len(logits), "vocab_ids length must match logits length")
+
+	workspace := sampler.candidates[:len(logits)]
+	hist_win, extra_win, repeat_active := repeat_window_slices(params, history, extra_prefix)
+	if repeat_active {
+		set_repeat_bits(sampler.repeat_bits, hist_win, extra_win)
+	}
+	defer if repeat_active {
+		clear_repeat_bits(sampler.repeat_bits, hist_win, extra_win)
+	}
+
+	if params.temp <= 0 || math.is_nan(params.temp) || math.is_inf(params.temp) {
+		best_logit: f32 = 0
+		best_id: i32 = -1
+		for raw_logit, index in logits {
+			id := i32(index) if vocab_ids == nil else vocab_ids[index]
+			logit := raw_logit
+			if repeat_active && is_repeated_token(id, sampler.repeat_bits, hist_win, extra_win) {
+				logit = penalize_logit(logit, params.repeat_penalty)
+			}
+			if math.is_nan(logit) || math.is_inf(logit) {
+				continue
+			}
+			if best_id < 0 || logit > best_logit || (logit == best_logit && id < best_id) {
+				best_logit = logit
+				best_id = id
+			}
+		}
+		if best_id < 0 {
+			return nil
+		}
+		workspace[0] = {logit = best_logit, index = best_id, weight = 1.0}
+		return workspace[:1]
+	}
+
+	kept := 0
+	if params.top_k > 0 {
+		limit := min(int(params.top_k), len(logits))
+		kept = collect_top_k_filtered(
+			logits,
+			workspace[:limit],
+			vocab_ids,
+			repeat_active,
+			params.repeat_penalty,
+			sampler.repeat_bits,
+			hist_win,
+			extra_win,
+		)
+	} else {
+		for raw_logit, index in logits {
+			id := i32(index) if vocab_ids == nil else vocab_ids[index]
+			logit := raw_logit
+			if repeat_active && is_repeated_token(id, sampler.repeat_bits, hist_win, extra_win) {
+				logit = penalize_logit(logit, params.repeat_penalty)
+			}
+			if math.is_nan(logit) || math.is_inf(logit) {
+				continue
+			}
+			workspace[kept] = {logit = logit, index = id}
+			kept += 1
+		}
+	}
+	if kept == 0 {
+		return nil
+	}
+
+	candidates := workspace[:kept]
+	cut, kept_total := score_and_truncate_candidates(params, candidates)
+	inv_total := 1.0 / kept_total
+	for &candidate in candidates[:cut] {
+		candidate.weight *= inv_total
+	}
+	return candidates[:cut]
+}
+
+// score_and_truncate_candidates sorts `candidates` descending, computes
+// temperature-scaled softmax weights in f64, and applies top-p nucleus
+// truncation. It returns the prefix length to keep and its unnormalised mass.
+@(private)
+score_and_truncate_candidates :: proc(params: Sampler_Params, candidates: []Candidate) -> (cut: int, kept_total: f64) {
+	kept := len(candidates)
+	slice.sort_by(candidates, candidate_descending)
+
+	scaled := 1.0 / f64(params.temp)
+	peak := f64(candidates[0].logit)
+	total: f64 = 0
+	for &candidate in candidates[:kept] {
+		weight := math.exp((f64(candidate.logit) - peak) * scaled)
+		candidate.weight = weight
+		total += weight
+	}
+
+	cut = kept
+	kept_total = total
+	if params.top_p > 0 && params.top_p < 1 {
+		threshold := f64(params.top_p) * total
+		mass: f64 = 0
+		for candidate, index in candidates[:kept] {
+			mass += candidate.weight
+			if mass >= threshold {
+				cut = index + 1
+				kept_total = mass
+				break
+			}
+		}
+	}
+	return cut, kept_total
 }
 
 // cross_entropy_loss returns the negative log probability of `target_id` under
@@ -255,12 +398,115 @@ apply_repeat_penalty :: proc(params: Sampler_Params, logits: []f32, recent: []i3
 			continue
 		}
 		workspace[id].weight = 1
-		if logits[id] > 0 {
-			logits[id] /= penalty
-		} else {
-			logits[id] *= penalty
+		logits[id] = penalize_logit(logits[id], penalty)
+	}
+}
+
+// penalize_logit applies the repeat penalty to one logit so repeated tokens are
+// always pushed downward regardless of sign.
+@(private)
+penalize_logit :: proc(logit, penalty: f32) -> f32 {
+	if logit > 0 {
+		return logit / penalty
+	}
+	return logit * penalty
+}
+
+// repeat_window_slices returns the tail slices of `history` and `extra_prefix`
+// that fall inside the active repeat-penalty window without allocating.
+@(private)
+repeat_window_slices :: proc(
+	params: Sampler_Params,
+	history, extra_prefix: []i32,
+) -> (
+	hist_win, extra_win: []i32,
+	active: bool,
+) {
+	penalty := params.repeat_penalty
+	if penalty <= 0 || penalty == 1 || math.is_nan(penalty) || math.is_inf(penalty) ||
+	   params.repeat_last_n == 0 || (len(history) == 0 && len(extra_prefix) == 0) {
+		return nil, nil, false
+	}
+	if params.repeat_last_n < 0 {
+		return history, extra_prefix, true
+	}
+	want := int(params.repeat_last_n)
+	if len(extra_prefix) >= want {
+		return nil, extra_prefix[len(extra_prefix) - want:], true
+	}
+	extra_win = extra_prefix
+	rem := want - len(extra_prefix)
+	if rem >= len(history) {
+		hist_win = history
+	} else {
+		hist_win = history[len(history) - rem:]
+	}
+	return hist_win, extra_win, true
+}
+
+@(private)
+set_repeat_bits :: proc(bits: []u64, hist_win, extra_win: []i32) {
+	for id in hist_win {
+		if id >= 0 {
+			word := int(id) >> 6
+			if word < len(bits) {
+				bits[word] |= u64(1) << u64(id & 63)
+			}
 		}
 	}
+	for id in extra_win {
+		if id >= 0 {
+			word := int(id) >> 6
+			if word < len(bits) {
+				bits[word] |= u64(1) << u64(id & 63)
+			}
+		}
+	}
+}
+
+@(private)
+clear_repeat_bits :: proc(bits: []u64, hist_win, extra_win: []i32) {
+	for id in hist_win {
+		if id >= 0 {
+			word := int(id) >> 6
+			if word < len(bits) {
+				bits[word] &= ~(u64(1) << u64(id & 63))
+			}
+		}
+	}
+	for id in extra_win {
+		if id >= 0 {
+			word := int(id) >> 6
+			if word < len(bits) {
+				bits[word] &= ~(u64(1) << u64(id & 63))
+			}
+		}
+	}
+}
+
+// is_repeated_token checks whether `id` is in the active repeat window. Ids
+// within `bits` are O(1); ids outside (e.g. a shortlist draft sampler sized to
+// shortlist length rather than full vocabulary) fall back to scanning the windows.
+@(private)
+is_repeated_token :: proc(id: i32, bits: []u64, hist_win, extra_win: []i32) -> bool {
+	if id < 0 {
+		return false
+	}
+	word := int(id) >> 6
+	if word < len(bits) {
+		return (bits[word] & (u64(1) << u64(id & 63))) != 0
+	}
+	for token in extra_win {
+		if token == id {
+			return true
+		}
+	}
+	for token in hist_win {
+		if token == id {
+			return true
+		}
+	}
+	return false
 }
 
 // argmax returns the first index holding the largest finite logit, or -1.
@@ -315,6 +561,48 @@ collect_top_k :: proc(logits: []f32, heap: []Candidate) -> int {
 			continue
 		}
 		candidate := Candidate{logit = logit, index = i32(index)}
+		if kept < len(heap) {
+			heap[kept] = candidate
+			candidate_sift_up(heap, kept)
+			kept += 1
+			continue
+		}
+		if !candidate_worse(heap[0], candidate) {
+			continue
+		}
+		heap[0] = candidate
+		candidate_sift_down(heap, 0, kept)
+	}
+	return kept
+}
+
+// collect_top_k_filtered is the non-mutating counterpart to `collect_top_k` used
+// by `sampler_build_dist`: it applies repeat penalty on the fly and maps logit
+// indices through `vocab_ids` when provided.
+@(private)
+collect_top_k_filtered :: proc(
+	logits: []f32,
+	heap: []Candidate,
+	vocab_ids: []i32,
+	repeat_active: bool,
+	repeat_penalty: f32,
+	repeat_bits: []u64,
+	hist_win, extra_win: []i32,
+) -> int {
+	if len(heap) == 0 {
+		return 0
+	}
+	kept := 0
+	for raw_logit, index in logits {
+		id := i32(index) if vocab_ids == nil else vocab_ids[index]
+		logit := raw_logit
+		if repeat_active && is_repeated_token(id, repeat_bits, hist_win, extra_win) {
+			logit = penalize_logit(logit, repeat_penalty)
+		}
+		if math.is_nan(logit) || math.is_inf(logit) {
+			continue
+		}
+		candidate := Candidate{logit = logit, index = id}
 		if kept < len(heap) {
 			heap[kept] = candidate
 			candidate_sift_up(heap, kept)

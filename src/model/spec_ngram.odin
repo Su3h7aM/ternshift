@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import "core:slice"
 
 // NGRAM_MIN_ORDER and NGRAM_MAX_ORDER bound the suffix lengths the drafter
 // matches. Longer suffixes are tried first because they predict better.
@@ -459,6 +460,263 @@ spec_verify_sampled :: proc(
 	bonus_row := target_probs[len(draft_tokens) * vocab:]
 	bonus := spec_sample_residual(sampler, bonus_row, nil, -1)
 	return spec_result(len(draft_tokens), bonus)
+}
+
+// SPEC_RESIDUAL_SCAN_LIMIT switches residual sampling from a direct linear scan
+// over `q_dist` to an in-place index sort + two-pointer merge when
+// len(p_dist) * len(q_dist) exceeds this threshold.
+@(private)
+SPEC_RESIDUAL_SCAN_LIMIT :: 16384
+
+// spec_verify_sampled_logits is exact Leviathan'22 / Chen'23 chain speculative
+// sampling directly from logits under `sampler.params` (temp, top_k, top_p,
+// repeat_penalty, repeat_last_n). Neither `target_logits` nor `draft_logits` is
+// mutated, and no heap allocation occurs.
+//
+//   - `sampler` supplies `Sampler_Params`, the RNG stream, and the candidate
+//     workspace for target distributions (capacity >= `vocab_size`).
+//   - `draft_sampler` supplies the separate candidate workspace for draft
+//     distributions when `draft_logits` is non-empty. It may be nil for
+//     deterministic drafts and must be distinct from `sampler` otherwise.
+//     Draft distributions are always built with `sampler.params`.
+//   - `draft_tokens` holds m drafted token ids.
+//   - `target_logits` holds `(m + 1) * vocab_size` floats; row `i` is the target
+//     logit vector after accepting `draft_tokens[:i]`.
+//   - `draft_logits` is nil/empty for a deterministic one-hot draft
+//     q_i = δ_{draft_tokens[i]}. Otherwise it holds `m * draft_stride` floats.
+//   - `draft_vocab_ids` is optional; when non-nil it maps draft logit index `j`
+//     to full vocabulary token id `draft_vocab_ids[j]` (for shortlisted drafters).
+//   - `history` is the committed token history before draft 0. Row `i` applies
+//     repeat penalty over the tail of `history ++ draft_tokens[:i]`.
+spec_verify_sampled_logits :: proc(
+	sampler: ^Sampler,
+	draft_sampler: ^Sampler,
+	draft_tokens: []i32,
+	target_logits: []f32,
+	draft_logits: []f32,
+	draft_vocab_ids: []i32,
+	vocab_size: int,
+	history: []i32,
+) -> Spec_Verify_Result {
+	ensure(sampler != nil, "sampler must not be nil")
+	ensure(vocab_size > 0, "vocab_size must be positive")
+	ensure(vocab_size <= sampler.vocab_size, "vocab_size exceeds sampler workspace")
+	rows := len(draft_tokens) + 1
+	ensure(
+		len(target_logits) == rows * vocab_size,
+		"target_logits must hold one row per draft token plus the bonus row",
+	)
+	has_proposal := len(draft_logits) > 0
+	draft_stride := 0
+	if has_proposal {
+		ensure(draft_sampler != nil, "draft_sampler must not be nil when draft_logits are provided")
+		ensure(draft_sampler != sampler, "draft_sampler must be distinct from sampler when draft_logits are provided")
+		ensure(
+			len(draft_tokens) > 0 && len(draft_logits) % len(draft_tokens) == 0,
+			"draft_logits must hold one row per draft token",
+		)
+		draft_stride = len(draft_logits) / len(draft_tokens)
+		ensure(draft_stride <= draft_sampler.vocab_size, "draft row stride exceeds draft_sampler workspace")
+		ensure(
+			draft_vocab_ids == nil || len(draft_vocab_ids) == draft_stride,
+			"draft_vocab_ids length must match draft row stride",
+		)
+	}
+
+	for token, i in draft_tokens {
+		ensure(token >= 0 && int(token) < vocab_size, "draft token lies outside the target vocabulary")
+		target_row := target_logits[i * vocab_size:(i + 1) * vocab_size]
+		p_dist := build_dist_with_params(sampler, sampler.params, target_row, history, draft_tokens[:i], nil)
+		if len(p_dist) == 0 {
+			return spec_result(i, -1)
+		}
+		p_d := dist_prob_linear(p_dist, token)
+		q_dist: []Candidate
+		q_d: f64 = 1.0
+		if has_proposal {
+			draft_row := draft_logits[i * draft_stride:(i + 1) * draft_stride]
+			q_dist = build_dist_with_params(
+				draft_sampler,
+				sampler.params,
+				draft_row,
+				history,
+				draft_tokens[:i],
+				draft_vocab_ids,
+			)
+			q_d = dist_prob_linear(q_dist, token)
+		}
+		if next_uniform(sampler) < spec_accept_probability(p_d, q_d) {
+			continue
+		}
+		bonus := sample_residual_dists(sampler, p_dist, q_dist, token)
+		return spec_result(i, bonus)
+	}
+
+	bonus_row := target_logits[len(draft_tokens) * vocab_size:]
+	p_bonus := build_dist_with_params(sampler, sampler.params, bonus_row, history, draft_tokens, nil)
+	if len(p_bonus) == 0 {
+		return spec_result(len(draft_tokens), -1)
+	}
+	bonus := sample_from_dist(sampler, p_bonus)
+	return spec_result(len(draft_tokens), bonus)
+}
+
+// dist_prob_linear returns the probability assigned to `token` by sparse
+// distribution `dist`. Summing matches handles duplicate ids defensively.
+@(private)
+dist_prob_linear :: proc(dist: []Candidate, token: i32) -> f64 {
+	prob: f64 = 0
+	for candidate in dist {
+		if candidate.index == token {
+			prob += candidate.weight
+		}
+	}
+	return prob
+}
+
+// candidate_by_index orders candidates by ascending token id for two-pointer
+// residual merging.
+@(private)
+candidate_by_index :: proc(a, b: Candidate) -> bool {
+	return a.index < b.index
+}
+
+// sample_from_dist draws one token id from a sparse non-negative distribution.
+@(private)
+sample_from_dist :: proc(sampler: ^Sampler, dist: []Candidate) -> i32 {
+	if len(dist) == 0 {
+		return -1
+	}
+	total: f64 = 0
+	for candidate in dist {
+		if candidate.weight > 0 {
+			total += candidate.weight
+		}
+	}
+	if total <= 0 {
+		return dist[0].index
+	}
+	draw := next_uniform(sampler) * total
+	mass: f64 = 0
+	last := dist[0].index
+	for candidate in dist {
+		if candidate.weight <= 0 {
+			continue
+		}
+		last = candidate.index
+		mass += candidate.weight
+		if draw < mass {
+			return candidate.index
+		}
+	}
+	return last
+}
+
+// sample_residual_dists draws one token from norm(max(0, p_dist - q_dist)).
+// When `q_dist` is empty it represents the deterministic one-hot draft on
+// `draft_token`. When the residual mass is non-positive (numerical edge case),
+// it falls back to drawing from `p_dist`.
+@(private)
+sample_residual_dists :: proc(
+	sampler: ^Sampler,
+	p_dist, q_dist: []Candidate,
+	draft_token: i32,
+) -> i32 {
+	if len(q_dist) == 0 {
+		total: f64 = 0
+		for pc in p_dist {
+			if pc.index != draft_token && pc.weight > 0 {
+				total += pc.weight
+			}
+		}
+		if total <= 0 {
+			return sample_from_dist(sampler, p_dist)
+		}
+		draw := next_uniform(sampler) * total
+		mass: f64 = 0
+		last := p_dist[0].index
+		for pc in p_dist {
+			if pc.index == draft_token || pc.weight <= 0 {
+				continue
+			}
+			last = pc.index
+			mass += pc.weight
+			if draw < mass {
+				return pc.index
+			}
+		}
+		return last
+	}
+
+	if len(p_dist) * len(q_dist) <= SPEC_RESIDUAL_SCAN_LIMIT {
+		total: f64 = 0
+		for pc in p_dist {
+			total += max(pc.weight - dist_prob_linear(q_dist, pc.index), 0)
+		}
+		if total <= 0 {
+			return sample_from_dist(sampler, p_dist)
+		}
+		draw := next_uniform(sampler) * total
+		mass: f64 = 0
+		last := p_dist[0].index
+		for pc in p_dist {
+			w := max(pc.weight - dist_prob_linear(q_dist, pc.index), 0)
+			if w <= 0 {
+				continue
+			}
+			last = pc.index
+			mass += w
+			if draw < mass {
+				return pc.index
+			}
+		}
+		return last
+	}
+
+	// Large support (e.g. top_k <= 0 on a full vocabulary): sort both slices by
+	// token id in place and merge in O(|p| + |q|) without allocating.
+	slice.sort_by(p_dist, candidate_by_index)
+	slice.sort_by(q_dist, candidate_by_index)
+	total: f64 = 0
+	qi := 0
+	for pc in p_dist {
+		q_prob: f64 = 0
+		for qi < len(q_dist) && q_dist[qi].index < pc.index {
+			qi += 1
+		}
+		for qi < len(q_dist) && q_dist[qi].index == pc.index {
+			q_prob += q_dist[qi].weight
+			qi += 1
+		}
+		total += max(pc.weight - q_prob, 0)
+	}
+	if total <= 0 {
+		return sample_from_dist(sampler, p_dist)
+	}
+	draw := next_uniform(sampler) * total
+	mass: f64 = 0
+	last := p_dist[0].index
+	qi = 0
+	for pc in p_dist {
+		q_prob: f64 = 0
+		for qi < len(q_dist) && q_dist[qi].index < pc.index {
+			qi += 1
+		}
+		for qi < len(q_dist) && q_dist[qi].index == pc.index {
+			q_prob += q_dist[qi].weight
+			qi += 1
+		}
+		w := max(pc.weight - q_prob, 0)
+		if w <= 0 {
+			continue
+		}
+		last = pc.index
+		mass += w
+		if draw < mass {
+			return pc.index
+		}
+	}
+	return last
 }
 
 // Spec_Stats tracks acceptance over a run. Feed it with `spec_stats_record`.
