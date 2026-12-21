@@ -151,7 +151,7 @@ lora_models_expect_changed :: proc(
 
 @(private = "file")
 lora_models_load :: proc(t: ^testing.T, session: ^Session, path: string, label: string) -> bool {
-	failure := session_lora_load(session, path, 1.0)
+	failure := session_set_lora(session, path)
 	if failure != "" {
 		testing.expectf(t, false, "%s: %s", label, failure)
 		delete(failure, runtime.heap_allocator())
@@ -172,7 +172,7 @@ lora_models_load_must_fail :: proc(
 	scale: f32,
 	label: string,
 ) -> bool {
-	failure := session_lora_load(session, path, scale)
+	failure := session_set_lora(session, path, scale)
 	if failure == "" {
 		testing.expectf(t, false, "%s: expected failure", label)
 		return false
@@ -553,7 +553,7 @@ lora_models_cpu_reference :: proc(
 		lora_models_expect_close(t, family + " CPU swap back to Q4_K_S", back_cpu, q4_cpu.prefill, 1e-4)
 		delete(back_cpu)
 	}
-	if unload_failure := session_lora_unload(cpu); unload_failure != "" {
+	if unload_failure := session_set_lora(cpu, ""); unload_failure != "" {
 		testing.expectf(t, false, family + " CPU unload: %s", unload_failure)
 		delete(unload_failure, runtime.heap_allocator())
 	}
@@ -669,7 +669,7 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 		lora_models_expect_close(t, "LFM3 Vulkan swap back to Q4_K_S", back_vk, q4_vk.prefill, 1e-4)
 		delete(back_vk)
 	}
-	if unload_failure := session_lora_unload(gpu); unload_failure != "" {
+	if unload_failure := session_set_lora(gpu, ""); unload_failure != "" {
 		testing.expectf(t, false, "LFM3 Vulkan unload: %s", unload_failure)
 		delete(unload_failure, runtime.heap_allocator())
 	}
@@ -805,7 +805,7 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 		lora_models_expect_close(t, "Qwen4 Vulkan swap back to Q4_K_S", back_vk, q4_vk.prefill, 1e-4)
 		delete(back_vk)
 	}
-	if unload_failure := session_lora_unload(gpu); unload_failure != "" {
+	if unload_failure := session_set_lora(gpu, ""); unload_failure != "" {
 		testing.expectf(t, false, "Qwen4 Vulkan unload: %s", unload_failure)
 		delete(unload_failure, runtime.heap_allocator())
 	}

@@ -1,11 +1,9 @@
 package model
 
 import "core:fmt"
-import "core:math"
 import "core:mem"
 import "core:strings"
 import "../gguf"
-import "../quant"
 import "../tensor"
 
 // Routed-expert LoRA follows llama.cpp's `build_lora_mm_id` contract. For a
@@ -289,36 +287,21 @@ lora_build_qwen4_expert_pair :: proc(
 		)
 	}
 
-	a_row_bytes := tensor.dtype_byte_size(a_valid.dtype, cols)
-	b_row_bytes := tensor.dtype_byte_size(b_valid.dtype, rank)
-	a_expert_bytes, a_bytes_ok := lora_mul_ok(rank, a_row_bytes)
-	b_expert_bytes, b_bytes_ok := lora_mul_ok(rows, b_row_bytes)
-	if !a_bytes_ok || !b_bytes_ok {
-		return {}, fmt.aprintf("LoRA routed expert %q overflows its byte size", name, allocator = allocator)
-	}
-	a_total_bytes, a_total_bytes_ok := lora_mul_ok(a_expert_bytes, experts)
-	b_total_bytes, b_total_bytes_ok := lora_mul_ok(b_expert_bytes, experts)
-	if !a_total_bytes_ok || !b_total_bytes_ok ||
-	   len(a_valid.bytes) != a_total_bytes || len(b_valid.bytes) != b_total_bytes {
-		return {}, fmt.aprintf(
-			"LoRA routed expert %q has inconsistent per-expert byte sizes", name, allocator = allocator,
-		)
-	}
+	a_expert_bytes := len(a_valid.bytes) / experts
+	b_expert_bytes := len(b_valid.bytes) / experts
 
 	a_values, a_values_err := make([]f32, a_total_elements, allocator)
 	if a_values_err != nil {
 		return {}, strings.clone("out of memory", allocator)
 	}
-	a_values_owned := true
-	defer if a_values_owned {
+	defer if pair.a_values == nil {
 		delete(a_values, allocator)
 	}
 	b_values, b_values_err := make([]f32, b_total_elements, allocator)
 	if b_values_err != nil {
 		return {}, strings.clone("out of memory", allocator)
 	}
-	b_values_owned := true
-	defer if b_values_owned {
+	defer if pair.b_values == nil {
 		delete(b_values, allocator)
 	}
 	if !lora_decode_dense_f32(a_valid.dtype, a_valid.bytes, a_values) ||
@@ -367,8 +350,6 @@ lora_build_qwen4_expert_pair :: proc(
 			b       = b_values[b_value_start:][:b_expert_elements],
 		}
 	}
-	a_values_owned = false
-	b_values_owned = false
 	return pair, ""
 }
 
@@ -402,8 +383,7 @@ lora_expert_pair_matches_view :: proc(pair: ^LoRA_Expert_Pair, view: Tensor_View
 	}
 	for expert in 0 ..< pair.experts {
 		slice := &pair.expert_slices[expert]
-		if slice.expert != expert || slice.rank != pair.rank || slice.cols != pair.cols ||
-		   slice.rows != pair.rows || slice.a_dtype != pair.a_dtype || slice.b_dtype != pair.b_dtype {
+		if !lora_expert_slice_matches(pair, slice, expert) {
 			return false
 		}
 		if len(slice.a) < pair.rank*pair.cols || len(slice.b) < pair.rows*pair.rank {
@@ -442,6 +422,12 @@ lora_expert_pair_matches_view_meta :: proc(pair: ^LoRA_Expert_Pair, view: Tensor
 	return true
 }
 
+@(private)
+lora_expert_slice_matches :: proc(pair: ^LoRA_Expert_Pair, slice: ^LoRA_Expert_Slice, expert: int) -> bool {
+	return slice.expert == expert && slice.rank == pair.rank && slice.cols == pair.cols &&
+		slice.rows == pair.rows && slice.a_dtype == pair.a_dtype && slice.b_dtype == pair.b_dtype
+}
+
 // lora_apply_expert_view adds the delta of one selected routed expert to
 // `dst`, where `dst` and `src` hold `count` token-major rows for that expert's
 // projection. It returns true when no pair targets `view` or when the delta was
@@ -466,9 +452,7 @@ lora_apply_expert_view :: proc(
 	if !slice_ok {
 		return false
 	}
-	if expert_slice.expert != expert || expert_slice.rank != pair.rank ||
-	   expert_slice.cols != pair.cols || expert_slice.rows != pair.rows ||
-	   expert_slice.a_dtype != pair.a_dtype || expert_slice.b_dtype != pair.b_dtype {
+	if !lora_expert_slice_matches(&pair, expert_slice, expert) {
 		return false
 	}
 	return lora_apply_expert_slice(adapter, expert_slice, dst, src, count)
@@ -497,33 +481,5 @@ lora_apply_expert_slice :: proc(
 	   len(dst) < count*slice.rows || len(src) < count*slice.cols {
 		return false
 	}
-	scale := slice.scale*adapter.user_scale
-	if scale == 0 || math.is_nan(scale) || math.is_inf(scale) {
-		return true
-	}
-	stack: [512]f32
-	tmp: []f32
-	if slice.rank <= len(stack) {
-		tmp = stack[:slice.rank]
-	} else {
-		allocated, alloc_err := make([]f32, slice.rank)
-		if alloc_err != nil {
-			return false
-		}
-		defer delete(allocated)
-		tmp = allocated
-	}
-	for token in 0 ..< count {
-		x := src[token*slice.cols:][:slice.cols]
-		y := dst[token*slice.rows:][:slice.rows]
-		for r in 0 ..< slice.rank {
-			row := slice.a[r*slice.cols:][:slice.cols]
-			tmp[r] = quant.vec_dot_f32(row, x)
-		}
-		for row_index in 0 ..< slice.rows {
-			row := slice.b[row_index*slice.rank:][:slice.rank]
-			y[row_index] += scale*quant.vec_dot_f32(row, tmp)
-		}
-	}
-	return true
+	return lora_apply_delta(adapter, slice^, dst, 0, slice.rows, src, slice.cols, count)
 }

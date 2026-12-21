@@ -447,14 +447,9 @@ lora_hc_apply_down_inject :: proc(
 	if lora_hc_apply_part(adapter, layer, prefix, "down_inject", dst, src, count, 0, total) {
 		return true
 	}
-	applied := false
-	if lora_hc_apply_part(adapter, layer, prefix, "down", dst, src, count, 0, total) {
-		applied = true
-	}
-	if lora_hc_apply_part(adapter, layer, prefix, "inject", dst, src, count, low_rank, total) {
-		applied = true
-	}
-	return applied
+	down := lora_hc_apply_part(adapter, layer, prefix, "down", dst, src, count, 0, total)
+	inject := lora_hc_apply_part(adapter, layer, prefix, "inject", dst, src, count, low_rank, total)
+	return down || inject
 }
 
 @(private)

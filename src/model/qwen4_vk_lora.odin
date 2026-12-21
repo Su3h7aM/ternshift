@@ -317,11 +317,14 @@ Qwen4_Vk_LoRA_Runtime :: struct {
 	// generation changes on every successful adapter swap or clear so caches
 	// built from these operands (the MTP KV cache) can reject stale reuse.
 	generation:       u64,
+	using data: Qwen4_Vk_LoRA_Data,
+}
+
+Qwen4_Vk_LoRA_Data :: struct {
 	storage:          vk.Buffer,
 	tmp:              vk.Buffer,
 	tmp_tokens:       int,
 	tmp_rank:         int,
-	user_scale:       f32,
 	layers:           []Qwen4_Vk_LoRA_Layer,
 	host_routers:     []Qwen4_Vk_LoRA_Host_Router,
 	output:           Qwen4_Vk_LoRA_Entry,
@@ -764,39 +767,17 @@ qwen4_vk_lora_clear_data :: proc(rt: ^Qwen4_Vk_LoRA_Runtime) {
 		vk.destroy_buffer(rt.ctx, &rt.storage)
 		vk.destroy_buffer(rt.ctx, &rt.tmp)
 	}
-	if rt.layers != nil {
-		qwen4_vk_lora_layers_destroy(rt.ctx, rt.layers, rt.allocator)
-		rt.layers = nil
-	}
+	qwen4_vk_lora_layers_destroy(rt.ctx, rt.layers, rt.allocator)
 	if rt.host_routers != nil {
 		qwen4_vk_lora_host_routers_destroy(rt.host_routers, rt.allocator)
-		rt.host_routers = nil
 	}
 	qwen4_vk_lora_host_adapter_destroy(&rt.host_adapter, rt.allocator)
-	if rt.host_gate != nil {
-		delete(rt.host_gate, rt.allocator)
+	for scratch in ([4][]f32{rt.host_gate, rt.host_up, rt.host_swiglu, rt.host_down}) {
+		if scratch != nil {
+			delete(scratch, rt.allocator)
+		}
 	}
-	if rt.host_up != nil {
-		delete(rt.host_up, rt.allocator)
-	}
-	if rt.host_swiglu != nil {
-		delete(rt.host_swiglu, rt.allocator)
-	}
-	if rt.host_down != nil {
-		delete(rt.host_down, rt.allocator)
-	}
-	rt.host_gate = nil
-	rt.host_up = nil
-	rt.host_swiglu = nil
-	rt.host_down = nil
-	rt.tmp_tokens = 0
-	rt.tmp_rank = 0
-	rt.user_scale = 0
-	rt.output = {}
-	rt.output_hc_down = {}
-	rt.output_hc_up = {}
-	rt.mtp = {}
-	rt.pair_count = 0
+	rt.data = {storage = rt.storage, tmp = rt.tmp}
 }
 
 // qwen4_vk_lora_runtime_destroy releases the pipelines, device buffers and
@@ -1717,45 +1698,13 @@ qwen4_vk_lora_runtime_set :: proc(
 		rt.allocator = allocator
 	}
 
-	new_layers := make([]Qwen4_Vk_LoRA_Layer, weights.cfg.trunk_block_count, rt.allocator)
-	new_host_routers := make([]Qwen4_Vk_LoRA_Host_Router, weights.cfg.trunk_block_count, rt.allocator)
-	new_host_adapter := LoRA_Adapter{user_scale = 1}
+	pending := Qwen4_Vk_LoRA_Runtime{ctx = ctx, allocator = rt.allocator}
+	defer qwen4_vk_lora_clear_data(&pending)
+	pending.layers = make([]Qwen4_Vk_LoRA_Layer, weights.cfg.trunk_block_count, rt.allocator)
+	pending.host_routers = make([]Qwen4_Vk_LoRA_Host_Router, weights.cfg.trunk_block_count, rt.allocator)
+	pending.host_adapter.user_scale = 1
 	packed := make([dynamic]u8, rt.allocator)
 	expert_packed := make([dynamic]u8, rt.allocator)
-	committed := false
-	new_storage: vk.Buffer
-	new_tmp: vk.Buffer
-	new_output: Qwen4_Vk_LoRA_Entry
-	new_output_hc_down: Qwen4_Vk_LoRA_Entry
-	new_output_hc_up: Qwen4_Vk_LoRA_Entry
-	new_mtp: Qwen4_Vk_LoRA_Mtp
-	new_host_gate: []f32
-	new_host_up: []f32
-	new_host_swiglu: []f32
-	new_host_down: []f32
-	defer if !committed {
-		if new_storage.handle != 0 {
-			vk.destroy_buffer(ctx, &new_storage)
-		}
-		if new_tmp.handle != 0 {
-			vk.destroy_buffer(ctx, &new_tmp)
-		}
-		qwen4_vk_lora_layers_destroy(ctx, new_layers, rt.allocator)
-		qwen4_vk_lora_host_routers_destroy(new_host_routers, rt.allocator)
-		qwen4_vk_lora_host_adapter_destroy(&new_host_adapter, rt.allocator)
-		if new_host_gate != nil {
-			delete(new_host_gate, rt.allocator)
-		}
-		if new_host_up != nil {
-			delete(new_host_up, rt.allocator)
-		}
-		if new_host_swiglu != nil {
-			delete(new_host_swiglu, rt.allocator)
-		}
-		if new_host_down != nil {
-			delete(new_host_down, rt.allocator)
-		}
-	}
 	defer delete(packed)
 	defer delete(expert_packed)
 
@@ -1765,11 +1714,11 @@ qwen4_vk_lora_runtime_set :: proc(
 		entry: ^Qwen4_Vk_LoRA_Entry
 		router_layer := -1
 		if key == "output.weight" {
-			entry = &new_output
+			entry = &pending.output
 		} else if key == "output_hc_down.weight" {
-			entry = &new_output_hc_down
+			entry = &pending.output_hc_down
 		} else if key == "output_hc_up.weight" {
-			entry = &new_output_hc_up
+			entry = &pending.output_hc_up
 		} else if mtp_layer, mtp_target, is_mtp := qwen4_mtp_lora_parse_target_name(key); is_mtp {
 			if !qwen4_mtp_lora_model_ready(&weights.cfg) ||
 			   mtp_layer != weights.cfg.trunk_block_count {
@@ -1777,16 +1726,16 @@ qwen4_vk_lora_runtime_set :: proc(
 					"Qwen4 Vulkan LoRA target %q failed validation", key, allocator = rt.allocator,
 				)
 			}
-			entry = &new_mtp.entries[int(mtp_target)]
-			new_mtp.active = true
+			entry = &pending.mtp.entries[int(mtp_target)]
+			pending.mtp.active = true
 		} else {
 			layer, target, parsed := qwen4_lora_parse_target_name(key)
-			if !parsed || layer < 0 || layer >= len(new_layers) {
+			if !parsed || layer < 0 || layer >= len(pending.layers) {
 				return fmt.aprintf(
 					"Qwen4 Vulkan LoRA target %q failed validation", key, allocator = rt.allocator,
 				)
 			}
-			entry = &new_layers[layer].targets[int(target)]
+			entry = &pending.layers[layer].targets[int(target)]
 			if target == .Ffn_Gate_Inp {
 				router_layer = layer
 			}
@@ -1840,7 +1789,7 @@ qwen4_vk_lora_runtime_set :: proc(
 				return strings.clone("out of memory mirroring the Qwen4 router LoRA B operand", rt.allocator)
 			}
 			copy(host_b, pair.b[:b_count])
-			new_host_routers[router_layer] = {
+			pending.host_routers[router_layer] = {
 				active = true,
 				rank   = pair.rank,
 				rows   = pair.rows,
@@ -1856,12 +1805,12 @@ qwen4_vk_lora_runtime_set :: proc(
 	for key, pair in adapter.expert_pairs {
 		layer, suffix, has_layer := qwen4_lora_split_layer_name(key)
 		target, target_ok := qwen4_lora_expert_target_from_suffix(suffix)
-		if !has_layer || !target_ok || layer < 0 || layer >= len(new_layers) {
+		if !has_layer || !target_ok || layer < 0 || layer >= len(pending.layers) {
 			return fmt.aprintf(
 				"Qwen4 Vulkan routed-expert LoRA target %q failed validation", key, allocator = rt.allocator,
 			)
 		}
-		table := &new_layers[layer].experts[int(target)]
+		table := &pending.layers[layer].experts[int(target)]
 		built, build_failure := qwen4_vk_lora_build_expert_pair(
 			ctx, table, key, pair, adapter.user_scale, max_buffer_bytes,
 			rt.allocator, &expert_packed,
@@ -1869,10 +1818,10 @@ qwen4_vk_lora_runtime_set :: proc(
 		if build_failure != "" {
 			return build_failure
 		}
-		if new_host_adapter.expert_pairs == nil {
-			new_host_adapter.expert_pairs = make(map[string]LoRA_Expert_Pair, rt.allocator)
+		if pending.host_adapter.expert_pairs == nil {
+			pending.host_adapter.expert_pairs = make(map[string]LoRA_Expert_Pair, rt.allocator)
 		}
-		new_host_adapter.expert_pairs[built.map_key] = built.host_pair
+		pending.host_adapter.expert_pairs[built.map_key] = built.host_pair
 		max_rank = max(max_rank, pair.rank)
 		pair_count += 1
 	}
@@ -1890,36 +1839,23 @@ qwen4_vk_lora_runtime_set :: proc(
 				vk.vk_error_string(storage_err), allocator = rt.allocator,
 			)
 		}
-		new_storage = storage
+		pending.storage = storage
 	}
-	if len(new_host_adapter.expert_pairs) > 0 {
+	if len(pending.host_adapter.expert_pairs) > 0 {
 		scratch_len := max(weights.cfg.embedding_length, weights.cfg.expert_ff_len)
-		for _, pair in new_host_adapter.expert_pairs {
+		for _, pair in pending.host_adapter.expert_pairs {
 			scratch_len = max(scratch_len, max(pair.rows, pair.cols))
 		}
 		if scratch_len <= 0 {
 			return strings.clone("Qwen4 routed-expert LoRA host scratch has invalid geometry", rt.allocator)
 		}
-		gate, gate_err := make([]f32, scratch_len, rt.allocator)
-		if gate_err != nil {
-			return strings.clone("out of memory allocating Qwen4 routed-expert LoRA host scratch", rt.allocator)
+		for slot in ([4]^[]f32{&pending.host_gate, &pending.host_up, &pending.host_swiglu, &pending.host_down}) {
+			scratch, err := make([]f32, scratch_len, rt.allocator)
+			if err != nil {
+				return strings.clone("out of memory allocating Qwen4 routed-expert LoRA host scratch", rt.allocator)
+			}
+			slot^ = scratch
 		}
-		new_host_gate = gate
-		up, up_err := make([]f32, scratch_len, rt.allocator)
-		if up_err != nil {
-			return strings.clone("out of memory allocating Qwen4 routed-expert LoRA host scratch", rt.allocator)
-		}
-		new_host_up = up
-		swiglu, swiglu_err := make([]f32, scratch_len, rt.allocator)
-		if swiglu_err != nil {
-			return strings.clone("out of memory allocating Qwen4 routed-expert LoRA host scratch", rt.allocator)
-		}
-		new_host_swiglu = swiglu
-		down, down_err := make([]f32, scratch_len, rt.allocator)
-		if down_err != nil {
-			return strings.clone("out of memory allocating Qwen4 routed-expert LoRA host scratch", rt.allocator)
-		}
-		new_host_down = down
 	}
 	tmp_bytes := u64(max_tokens)*u64(max_rank)*size_of(f32)
 	tmp, tmp_err := vk.create_buffer(
@@ -1931,9 +1867,9 @@ qwen4_vk_lora_runtime_set :: proc(
 			vk.vk_error_string(tmp_err), allocator = rt.allocator,
 		)
 	}
-	new_tmp = tmp
+	pending.tmp = tmp
 	if len(packed) > 0 {
-		if upload_err := qwen4_vk_lora_upload_storage(ctx, &new_storage, packed[:]); upload_err != .None {
+		if upload_err := qwen4_vk_lora_upload_storage(ctx, &pending.storage, packed[:]); upload_err != .None {
 			return fmt.aprintf(
 				"cannot upload Qwen4 LoRA weights: %s",
 				vk.vk_error_string(upload_err), allocator = rt.allocator,
@@ -1941,59 +1877,11 @@ qwen4_vk_lora_runtime_set :: proc(
 		}
 	}
 
-	old_storage := rt.storage
-	old_tmp := rt.tmp
-	old_layers := rt.layers
-	old_host_routers := rt.host_routers
-	old_host_adapter := rt.host_adapter
-	old_host_gate := rt.host_gate
-	old_host_up := rt.host_up
-	old_host_swiglu := rt.host_swiglu
-	old_host_down := rt.host_down
-	rt.storage = new_storage
-	rt.tmp = new_tmp
-	rt.layers = new_layers
-	rt.host_routers = new_host_routers
-	rt.host_adapter = new_host_adapter
-	rt.host_gate = new_host_gate
-	rt.host_up = new_host_up
-	rt.host_swiglu = new_host_swiglu
-	rt.host_down = new_host_down
-	rt.output = new_output
-	rt.output_hc_down = new_output_hc_down
-	rt.output_hc_up = new_output_hc_up
-	rt.mtp = new_mtp
-	rt.tmp_tokens = max_tokens
-	rt.tmp_rank = max_rank
-	rt.user_scale = adapter.user_scale
-	rt.pair_count = pair_count
+	pending.tmp_tokens = max_tokens
+	pending.tmp_rank = max_rank
+	pending.pair_count = pair_count
+	rt.data, pending.data = pending.data, rt.data
 	rt.generation += 1
-	committed = true
-	if old_storage.handle != 0 {
-		vk.destroy_buffer(ctx, &old_storage)
-	}
-	if old_tmp.handle != 0 {
-		vk.destroy_buffer(ctx, &old_tmp)
-	}
-	if old_layers != nil {
-		qwen4_vk_lora_layers_destroy(ctx, old_layers, rt.allocator)
-	}
-	if old_host_routers != nil {
-		qwen4_vk_lora_host_routers_destroy(old_host_routers, rt.allocator)
-	}
-	qwen4_vk_lora_host_adapter_destroy(&old_host_adapter, rt.allocator)
-	if old_host_gate != nil {
-		delete(old_host_gate, rt.allocator)
-	}
-	if old_host_up != nil {
-		delete(old_host_up, rt.allocator)
-	}
-	if old_host_swiglu != nil {
-		delete(old_host_swiglu, rt.allocator)
-	}
-	if old_host_down != nil {
-		delete(old_host_down, rt.allocator)
-	}
 	return ""
 }
 

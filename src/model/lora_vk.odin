@@ -49,6 +49,10 @@ LoRA_Vk_Runtime :: struct {
 	allocator:  mem.Allocator,
 	pipeline_a: [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
 	pipeline_b: [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
+	using data: LoRA_Vk_Data,
+}
+
+LoRA_Vk_Data :: struct {
 	storage:    vk.Buffer,
 	tmp:        vk.Buffer,
 	tmp_tokens: int,
@@ -113,11 +117,8 @@ lora_vk_clear_data :: proc(rt: ^LoRA_Vk_Runtime) {
 			delete(key, rt.allocator)
 		}
 		delete(rt.pairs)
-		rt.pairs = nil
 	}
-	rt.tmp_tokens = 0
-	rt.tmp_rank = 0
-	rt.user_scale = 0
+	rt.data = {storage = rt.storage, tmp = rt.tmp}
 }
 
 // lora_vk_runtime_destroy releases the pipelines, device buffers and pair
@@ -259,22 +260,9 @@ lora_vk_runtime_set :: proc(
 	max_rank := 0
 	need_a: [vk.LORA_DELTA_FORMAT_COUNT]bool
 	need_b: [vk.LORA_DELTA_FORMAT_COUNT]bool
-	pairs := make(map[string]LoRA_Vk_Pair, allocator = allocator)
-	committed := false
-	new_storage: vk.Buffer
-	new_tmp: vk.Buffer
-	defer if !committed {
-		if new_storage.handle != 0 {
-			vk.destroy_buffer(ctx, &new_storage)
-		}
-		if new_tmp.handle != 0 {
-			vk.destroy_buffer(ctx, &new_tmp)
-		}
-		for key in pairs {
-			delete(key, allocator)
-		}
-		delete(pairs)
-	}
+	pending := LoRA_Vk_Runtime{ctx = ctx, allocator = allocator}
+	defer lora_vk_clear_data(&pending)
+	pending.pairs = make(map[string]LoRA_Vk_Pair, allocator = allocator)
 	for key, pair in adapter.pairs {
 		if pair.rank <= 0 || pair.rows <= 0 || pair.cols <= 0 ||
 		   pair.rank > max(int)/pair.cols || pair.rows > max(int)/pair.rank {
@@ -337,7 +325,7 @@ lora_vk_runtime_set :: proc(
 		b_offset := total_bytes
 		total_bytes += b_bytes
 		cloned_key, _ := strings.clone(key, allocator)
-		pairs[cloned_key] = LoRA_Vk_Pair{
+		pending.pairs[cloned_key] = LoRA_Vk_Pair{
 			rank     = pair.rank,
 			rows     = pair.rows,
 			cols     = pair.cols,
@@ -367,12 +355,6 @@ lora_vk_runtime_set :: proc(
 		rt.ctx = ctx
 		rt.allocator = allocator
 	}
-	if u64(len(pairs)) > u64(max(int)) {
-		return strings.clone("LoRA pair count overflows", allocator)
-	}
-	if max_rank <= 0 {
-		return strings.clone("LoRA adapter has no usable tensor pairs", allocator)
-	}
 
 	tmp_bytes := u64(max_tokens) * u64(max_rank) * size_of(f32)
 	storage, storage_err := vk.create_buffer(
@@ -384,7 +366,7 @@ lora_vk_runtime_set :: proc(
 			allocator = allocator,
 		)
 	}
-	new_storage = storage
+	pending.storage = storage
 	tmp, tmp_err := vk.create_buffer(
 		ctx, tmp_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST},
 	)
@@ -394,7 +376,7 @@ lora_vk_runtime_set :: proc(
 			allocator = allocator,
 		)
 	}
-	new_tmp = tmp
+	pending.tmp = tmp
 	staging_bytes := min(total_bytes, u64(16 << 20))
 	staging, staging_err := vk.create_buffer(
 		ctx, staging_bytes, .Staging, {.TRANSFER_SRC},
@@ -407,9 +389,9 @@ lora_vk_runtime_set :: proc(
 	}
 	defer vk.destroy_buffer(ctx, &staging)
 	for key, pair in adapter.pairs {
-		meta := pairs[key]
+		meta := pending.pairs[key]
 		if err := vk.lora_delta_upload_operand(
-			ctx, &new_storage, &staging, u64(meta.a_offset), meta.a_format,
+			ctx, &pending.storage, &staging, u64(meta.a_offset), meta.a_format,
 			pair.a_raw, pair.a, pair.rank*pair.cols,
 		); err != .None {
 			return fmt.aprintf(
@@ -418,7 +400,7 @@ lora_vk_runtime_set :: proc(
 			)
 		}
 		if err := vk.lora_delta_upload_operand(
-			ctx, &new_storage, &staging, u64(meta.b_offset), meta.b_format,
+			ctx, &pending.storage, &staging, u64(meta.b_offset), meta.b_format,
 			pair.b_raw, pair.b, pair.rows*pair.rank,
 		); err != .None {
 			return fmt.aprintf(
@@ -427,31 +409,11 @@ lora_vk_runtime_set :: proc(
 			)
 		}
 	}
-	old_storage := rt.storage
-	old_tmp := rt.tmp
-	old_pairs := rt.pairs
-	rt.storage = new_storage
-	rt.tmp = new_tmp
-	rt.pairs = pairs
-	rt.tmp_tokens = max_tokens
-	rt.tmp_rank = max_rank
-	rt.user_scale = adapter.user_scale
-	committed = true
-	new_storage = {}
-	new_tmp = {}
-	pairs = nil
-	if old_storage.handle != 0 {
-		vk.destroy_buffer(ctx, &old_storage)
-	}
-	if old_tmp.handle != 0 {
-		vk.destroy_buffer(ctx, &old_tmp)
-	}
-	if old_pairs != nil {
-		for key in old_pairs {
-			delete(key, rt.allocator)
-		}
-		delete(old_pairs)
-	}
+	pending.tmp_tokens = max_tokens
+	pending.tmp_rank = max_rank
+	pending.user_scale = adapter.user_scale
+	rt.data, pending.data = pending.data, rt.data
+	rt.allocator, pending.allocator = pending.allocator, rt.allocator
 	return ""
 }
 

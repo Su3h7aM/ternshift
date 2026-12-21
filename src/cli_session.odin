@@ -648,24 +648,11 @@ open_session :: proc(
 		}
 	}
 	if options.lora_path != "" {
-		adapter, failure := model.lora_load(options.lora_path, session.file, runtime.heap_allocator())
-		if failure != "" {
+		if failure := session_set_lora(session, options.lora_path, startup = true); failure != "" {
 			fmt.eprintfln("ternshift: cannot load --lora %s: %s", options.lora_path, failure)
 			delete(failure, runtime.heap_allocator())
 			return nil, false
 		}
-		adapter.user_scale = 1
-		if upload_failure := session_upload_lora(session, adapter); upload_failure != "" {
-			fmt.eprintfln(
-				"ternshift: cannot apply --lora %s on the selected backend (%s): %s",
-				options.lora_path, session_device_name(session), upload_failure,
-			)
-			delete(upload_failure, runtime.heap_allocator())
-			model.lora_destroy(adapter)
-			return nil, false
-		}
-		session.lora = adapter
-		session_attach_lora(session, adapter)
 	}
 	if vk_profile && !session_on_gpu(session) {
 		fmt.eprintfln("ternshift: --profile-vk needs the Vulkan backend; ignored on the CPU")
@@ -1089,9 +1076,6 @@ close_session :: proc(session: ^Session) {
 	if session.has_projector {
 		mmproj.close(&session.projector)
 	}
-	session_attach_lora(session, nil)
-	model.lora_destroy(session.lora)
-	session.lora = nil
 	switch session.arch {
 	case .Inkling2:
 		model.inkling2_weights_destroy(&session.inkling2)
@@ -1100,6 +1084,7 @@ close_session :: proc(session: ^Session) {
 	case .Lfm3:
 		model.lfm3_weights_destroy(&session.weights)
 	}
+	model.lora_destroy(session.lora)
 	gguf.close(session.file)
 	session^ = {}
 }
@@ -1152,34 +1137,39 @@ session_destroy_engine :: proc(session: ^Session) {
 	session.engine = nil
 }
 
-// session_upload_lora installs `adapter` on the active Vulkan engine when the
-// session runs on the GPU. CPU engines need only the borrowed weight pointer.
-// A failure leaves the previous GPU runtime untouched.
-@(private)
-session_upload_lora :: proc(session: ^Session, adapter: ^model.LoRA_Adapter) -> (failure: string) {
+session_set_lora :: proc(session: ^Session, path: string, scale: f32 = 1, startup := false) -> (failure: string) {
+	heap := runtime.heap_allocator()
+	adapter: ^model.LoRA_Adapter
+	if path != "" {
+		if session.arch == .Inkling2 {
+			return strings.clone("LoRA adapters require an LFM3 or Qwen4 session", heap)
+		}
+		if !model.lora_scale_is_valid(scale) {
+			return strings.clone("LoRA scale must be finite and positive", heap)
+		}
+		adapter, failure = model.lora_load(path, session.file, heap)
+		if failure != "" {
+			return failure
+		}
+		adapter.user_scale = scale
+	}
 	switch engine in session.engine {
 	case ^Lfm3_Vk_Engine:
-		return model.lfm3_vk_set_lora(&engine.exec, adapter, runtime.heap_allocator())
+		failure = model.lfm3_vk_set_lora(&engine.exec, adapter, heap)
 	case ^Qwen4_Vk_Engine:
-		return model.qwen4_vk_hybrid_set_lora(&engine.exec, adapter, runtime.heap_allocator())
-	case ^Inkling2_Vk_Engine, ^model.Inkling2_State:
-		if adapter == nil {
-			return ""
-		}
-		return fmt.aprintf("LoRA adapters are not supported for Inkling2", allocator = runtime.heap_allocator())
+		failure = model.qwen4_vk_hybrid_set_lora(&engine.exec, adapter, heap)
 	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine:
-		return ""
+	case ^Inkling2_Vk_Engine, ^model.Inkling2_State, nil:
+		if adapter != nil {
+			failure = strings.clone("LoRA adapters need an active model engine", heap)
+		}
 	}
-	if adapter == nil {
-		return ""
+	if failure != "" {
+		model.lora_destroy(adapter)
+		return failure
 	}
-	return fmt.aprintf("LoRA adapters need an active model engine", allocator = runtime.heap_allocator())
-}
-
-// session_attach_lora points the active weight table at `adapter` (or clears it
-// when `adapter` is nil). The session owns the adapter and keeps it alive.
-@(private)
-session_attach_lora :: proc(session: ^Session, adapter: ^model.LoRA_Adapter) {
+	old := session.lora
+	session.lora = adapter
 	switch session.arch {
 	case .Lfm3:
 		session.weights.lora = adapter
@@ -1187,57 +1177,9 @@ session_attach_lora :: proc(session: ^Session, adapter: ^model.LoRA_Adapter) {
 		session.qwen4.lora = adapter
 	case .Inkling2:
 	}
-}
-
-// session_lora_load loads and installs a replacement adapter on the current
-// backend (Vulkan or CPU), resets sequence state so cached KV entries computed
-// under the old adapter are never reused, and releases the old adapter. A
-// failed load or GPU upload leaves the old adapter, engine and state intact.
-session_lora_load :: proc(
-	session: ^Session,
-	path: string,
-	scale: f32 = 1.0,
-) -> (failure: string) {
-	if session == nil || session.file == nil || session.arch == .Inkling2 {
-		return fmt.aprintf("LoRA adapters require an LFM3 or Qwen4 session", allocator = runtime.heap_allocator())
+	if !startup {
+		session_reset(session)
 	}
-	if path == "" {
-		return fmt.aprintf("LoRA adapter path is empty", allocator = runtime.heap_allocator())
-	}
-	if !model.lora_scale_is_valid(scale) {
-		return fmt.aprintf("LoRA scale must be finite and positive", allocator = runtime.heap_allocator())
-	}
-	adapter, load_failure := model.lora_load(path, session.file, runtime.heap_allocator())
-	if load_failure != "" {
-		return load_failure
-	}
-	adapter.user_scale = scale
-	if upload_failure := session_upload_lora(session, adapter); upload_failure != "" {
-		model.lora_destroy(adapter)
-		return upload_failure
-	}
-	old := session.lora
-	session.lora = adapter
-	session_attach_lora(session, adapter)
-	session_reset(session)
-	model.lora_destroy(old)
-	return ""
-}
-
-// session_lora_unload detaches and releases the active adapter, clears the
-// GPU runtime when present, and resets cached sequence state. On a Vulkan drain
-// failure the old adapter stays attached and the failure is returned.
-session_lora_unload :: proc(session: ^Session) -> (failure: string) {
-	if session == nil {
-		return ""
-	}
-	if upload_failure := session_upload_lora(session, nil); upload_failure != "" {
-		return upload_failure
-	}
-	old := session.lora
-	session.lora = nil
-	session_attach_lora(session, nil)
-	session_reset(session)
 	model.lora_destroy(old)
 	return ""
 }

@@ -3,8 +3,8 @@ package model
 import "core:fmt"
 import "core:math"
 import "core:mem"
-import "core:slice"
 import "core:strings"
+import "../cpu"
 import "../gguf"
 import "../quant"
 import "../tensor"
@@ -397,9 +397,9 @@ lora_load :: proc(
 			a_raw   = a_raw,
 			b_raw   = b_raw,
 		}
-			if lora_is_qwen4_hc_target(architecture, key) {
-				built.hc_active = true
-			}
+		if lora_is_qwen4_hc_target(architecture, key) {
+			built.hc_active = true
+		}
 	}
 	if strings.has_prefix(architecture, QWEN4_ARCHITECTURE_PREFIX) {
 		conflict_failure := lora_validate_qwen4_hc_conflicts(built.pairs, allocator)
@@ -452,12 +452,6 @@ lora_layer_parts :: proc(name: string) -> (layer: int, suffix_at: int, ok: bool)
 		return 0, 0, false
 	}
 	return layer, index+1, true
-}
-
-@(private)
-lora_layer_index :: proc(name: string) -> (layer: int, ok: bool) {
-	index, _, found := lora_layer_parts(name)
-	return index, found
 }
 
 @(private)
@@ -735,9 +729,6 @@ lora_validate_tensor_bytes :: proc(
 	   dims[0] % u64(block_elements) != 0 {
 		return {}, strings.clone("tensor row is not a whole number of blocks", allocator)
 	}
-	if elements % block_elements != 0 {
-		return {}, strings.clone("tensor element count is not a whole number of blocks", allocator)
-	}
 	expected_bytes, bytes_ok := lora_mul_ok(elements / block_elements, block_bytes)
 	if !bytes_ok {
 		return {}, strings.clone("tensor byte size overflows", allocator)
@@ -746,7 +737,7 @@ lora_validate_tensor_bytes :: proc(
 	if !mapped {
 		return {}, strings.clone("tensor is not memory mapped", allocator)
 	}
-	if elements <= 0 || len(bytes) != expected_bytes {
+	if len(bytes) != expected_bytes {
 		return {}, strings.clone("tensor byte size does not match its shape", allocator)
 	}
 	return LoRA_Tensor_Bytes{dtype = dtype, elements = elements, bytes = bytes}, ""
@@ -778,16 +769,7 @@ lora_decode_tensor :: proc(
 
 @(private)
 lora_dtype_has_exact_decoder :: proc(dtype: tensor.DType) -> bool {
-	switch dtype {
-	case .F32, .F16, .BF16, .Q8_0, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1, .Q2_K, .Q3_K,
-	     .Q4_K, .Q5_K, .Q6_K, .Q8_K, .IQ4_XS, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S,
-	     .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0,
-	     .Q2_0, .F8_E4M3:
-		return true
-	case .I32, .U32:
-		return false
-	}
-	return false
+	return int(dtype) < len(tensor.DTYPE_BLOCKS) && dtype != .I32 && dtype != .U32
 }
 
 // lora_decode_dense_f32 decodes one stored adapter operand into a dense F32
@@ -796,7 +778,7 @@ lora_dtype_has_exact_decoder :: proc(dtype: tensor.DType) -> bool {
 // approximated.
 @(private)
 lora_decode_dense_f32 :: proc(dtype: tensor.DType, src: []u8, dst: []f32) -> bool {
-	if int(dtype) >= len(tensor.DTYPE_BLOCKS) || !lora_dtype_has_exact_decoder(dtype) {
+	if !lora_dtype_has_exact_decoder(dtype) {
 		return false
 	}
 	block_elements := tensor.dtype_block_elements(dtype)
@@ -808,115 +790,7 @@ lora_decode_dense_f32 :: proc(dtype: tensor.DType, src: []u8, dst: []f32) -> boo
 	if block_count > max(int) / block_bytes || len(src) != block_count * block_bytes {
 		return false
 	}
-	switch dtype {
-	case .I32, .U32:
-		return false
-	case .F32:
-		quant.dequantize_row_f32(slice.reinterpret([]f32, src), dst)
-	case .F16:
-		quant.dequantize_row_f16(slice.reinterpret([]u16, src), dst)
-	case .BF16:
-		quant.dequantize_row_bf16(slice.reinterpret([]u16, src), dst)
-	case .Q8_0:
-		quant.dequantize_row_q8_0(slice.reinterpret([]quant.Block_Q8_0, src), dst)
-	case .Q4_0:
-		for block, index in slice.reinterpret([]quant.Block_Q4_0, src) {
-			values := quant.dequantize_q4_0(block)
-			copy(dst[index*quant.QK8_0:], values[:])
-		}
-	case .Q4_1:
-		for block, index in slice.reinterpret([]quant.Block_Q4_1, src) {
-			values := quant.dequantize_q4_1(block)
-			copy(dst[index*quant.QK8_0:], values[:])
-		}
-	case .Q5_0:
-		for block, index in slice.reinterpret([]quant.Block_Q5_0, src) {
-			values := quant.dequantize_q5_0(block)
-			copy(dst[index*quant.QK8_0:], values[:])
-		}
-	case .Q5_1:
-		for block, index in slice.reinterpret([]quant.Block_Q5_1, src) {
-			values := quant.dequantize_q5_1(block)
-			copy(dst[index*quant.QK8_0:], values[:])
-		}
-	case .Q8_1:
-		for block, index in slice.reinterpret([]quant.Block_Q8_1, src) {
-			values := quant.dequantize_q8_1(block)
-			copy(dst[index*quant.QK8_0:], values[:])
-		}
-	case .Q2_K:
-		for block, index in slice.reinterpret([]quant.Block_Q2_K, src) {
-			values := quant.dequantize_q2_k(block)
-			copy(dst[index*quant.QK_K:], values[:])
-		}
-	case .Q3_K:
-		for block, index in slice.reinterpret([]quant.Block_Q3_K, src) {
-			values := quant.dequantize_q3_k(block)
-			copy(dst[index*quant.QK_K:], values[:])
-		}
-	case .Q4_K:
-		quant.dequantize_row_q4_k(slice.reinterpret([]quant.Block_Q4_K, src), dst)
-	case .Q5_K:
-		quant.dequantize_row_q5_k(slice.reinterpret([]quant.Block_Q5_K, src), dst)
-	case .Q6_K:
-		quant.dequantize_row_q6_k(slice.reinterpret([]quant.Block_Q6_K, src), dst)
-	case .Q8_K:
-		quant.dequantize_row_q8_k(slice.reinterpret([]quant.Block_Q8_K, src), dst)
-	case .IQ4_XS:
-		quant.dequantize_row_iq4_xs(slice.reinterpret([]quant.Block_IQ4_XS, src), dst)
-	case .IQ4_NL:
-		quant.dequantize_row_iq4_nl(slice.reinterpret([]quant.Block_IQ4_NL, src), dst)
-	case .IQ2_XXS:
-		quant.dequantize_row_iq2_xxs(slice.reinterpret([]quant.Block_IQ2_XXS, src), dst)
-	case .IQ2_XS:
-		quant.dequantize_row_iq2_xs(slice.reinterpret([]quant.Block_IQ2_XS, src), dst)
-	case .IQ2_S:
-		quant.dequantize_row_iq2_s(slice.reinterpret([]quant.Block_IQ2_S, src), dst)
-	case .IQ3_XXS:
-		quant.dequantize_row_iq3_xxs(slice.reinterpret([]quant.Block_IQ3_XXS, src), dst)
-	case .IQ3_S:
-		quant.dequantize_row_iq3_s(slice.reinterpret([]quant.Block_IQ3_S, src), dst)
-	case .IQ1_S:
-		quant.dequantize_row_iq1_s(slice.reinterpret([]quant.Block_IQ1_S, src), dst)
-	case .IQ1_M:
-		quant.dequantize_row_iq1_m(slice.reinterpret([]quant.Block_IQ1_M, src), dst)
-	case .TQ1_0:
-		for block, index in slice.reinterpret([]quant.Block_TQ1_0, src) {
-			values := quant.dequantize_tq1_0(block)
-			copy(dst[index*quant.QK_K:], values[:])
-		}
-	case .TQ2_0:
-		for block, index in slice.reinterpret([]quant.Block_TQ2_0, src) {
-			values := quant.dequantize_tq2_0(block)
-			copy(dst[index*quant.QK_K:], values[:])
-		}
-	case .MXFP4:
-		for block, index in slice.reinterpret([]quant.Block_MXFP4, src) {
-			values := quant.dequantize_mxfp4(block)
-			copy(dst[index*32:], values[:])
-		}
-	case .NVFP4:
-		for block, index in slice.reinterpret([]quant.Block_NVFP4, src) {
-			values := quant.dequantize_nvfp4(block)
-			copy(dst[index*64:], values[:])
-		}
-	case .Q1_0:
-		for block, index in slice.reinterpret([]quant.Block_Q1_0, src) {
-			values := quant.dequantize_q1_0(block)
-			copy(dst[index*128:], values[:])
-		}
-	case .Q2_0:
-		for block, index in slice.reinterpret([]quant.Block_Q2_0, src) {
-			values := quant.dequantize_q2_0(block)
-			copy(dst[index*64:], values[:])
-		}
-	case .F8_E4M3:
-		for byte, index in src {
-			dst[index] = quant.f8_e4m3_to_f32(byte)
-		}
-	case:
-		return false
-	}
+	cpu.embed_row(src, dtype, 0, len(dst), dst)
 	return true
 }
 
@@ -982,22 +856,35 @@ lora_apply_pair_strided :: proc(
 	last_src := (count-1)*src_row_stride + pair.cols
 	ensure(len(dst) >= last_dst, "LoRA destination is too small")
 	ensure(len(src) >= last_src, "LoRA source is too short")
+	lora_apply_delta(adapter, pair, dst, dst_row_offset, dst_row_stride, src, src_row_stride, count)
+}
+
+@(private)
+lora_apply_delta :: proc(
+	adapter: ^LoRA_Adapter,
+	pair: $Pair,
+	dst: []f32,
+	dst_row_offset, dst_row_stride: int,
+	src: []f32,
+	src_row_stride, count: int,
+) -> bool {
 	scale := pair.scale * adapter.user_scale
 	if scale == 0 || math.is_nan(scale) || math.is_inf(scale) {
-		return
+		return true
 	}
 	stack: [512]f32
-	tmp: []f32
-	if pair.rank <= len(stack) {
-		tmp = stack[:pair.rank]
-	} else {
+	tmp := stack[:]
+	if pair.rank > len(stack) {
 		allocated, alloc_err := make([]f32, pair.rank)
 		if alloc_err != nil {
-			return
+			return false
 		}
-		defer delete(allocated)
 		tmp = allocated
 	}
+	defer if pair.rank > len(stack) {
+		delete(tmp)
+	}
+	tmp = tmp[:pair.rank]
 	for token in 0 ..< count {
 		x := src[token*src_row_stride:][:pair.cols]
 		y := dst[token*dst_row_stride+dst_row_offset:][:pair.rows]
@@ -1010,4 +897,5 @@ lora_apply_pair_strided :: proc(
 			y[row_index] += scale * quant.vec_dot_f32(row, tmp)
 		}
 	}
+	return true
 }

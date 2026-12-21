@@ -57,16 +57,13 @@ lora_qwen4_layer_scope :: proc(
 	}
 	nextn := 0
 	if nextn_value, nextn_ok := gguf.get_u64(base, nextn_key); nextn_ok {
-		if nextn_value > blocks_value || nextn_value > u64(max(int)) {
+		if nextn_value > blocks_value {
 			return .Trunk, fmt.aprintf(
 				"Qwen4 base has invalid nextn_predict_layers %d for block_count %d",
 				nextn_value, blocks_value, allocator = allocator,
 			)
 		}
 		nextn = int(nextn_value)
-	}
-	if nextn == 0 {
-		return .Trunk, ""
 	}
 	trunk := blocks - nextn
 	if layer < trunk {
@@ -138,22 +135,7 @@ lora_qwen4_dense_target_allowed :: proc(
 	allowed: bool,
 	failure: string,
 ) {
-	if name == "token_embd.weight" || name == "per_layer_token_embd.weight" {
-		reason, _ := lora_qwen4_target_rejection_reason(name)
-		return false, fmt.aprintf("LoRA target %q is not supported for Qwen4: %s", name, reason, allocator = allocator)
-	}
-	if name == "output.weight" || name == "output_hc_down.weight" || name == "output_hc_up.weight" {
-		return true, ""
-	}
-	if name == "output_hc_norm.weight" {
-		reason, _ := lora_qwen4_target_rejection_reason(name)
-		return false, fmt.aprintf("LoRA target %q is not supported for Qwen4: %s", name, reason, allocator = allocator)
-	}
 	if strings.has_prefix(name, "nextn.") {
-		reason, known := lora_qwen4_mtp_rejection_reason(name)
-		if known {
-			return false, fmt.aprintf("LoRA target %q is not supported for Qwen4: %s", name, reason, allocator = allocator)
-		}
 		return false, fmt.aprintf(
 			"LoRA target %q is not canonical; Qwen4 MTP tensors use the blk.<mtp-layer>.nextn.* layout",
 			name, allocator = allocator,
@@ -189,14 +171,9 @@ lora_qwen4_dense_target_allowed :: proc(
 		)
 	}
 	if strings.has_prefix(suffix, "nextn.") {
-		if reason, known := lora_qwen4_mtp_rejection_reason(name); known {
-			return false, fmt.aprintf(
-				"LoRA target %q is not supported for Qwen4 trunk: %s", name, reason, allocator = allocator,
-			)
-		}
+		reason, _ := lora_qwen4_mtp_rejection_reason(name)
 		return false, fmt.aprintf(
-			"LoRA target %q is an MTP head projection; target the Qwen4 MTP draft block",
-			name, allocator = allocator,
+			"LoRA target %q is not supported for Qwen4 trunk: %s", name, reason, allocator = allocator,
 		)
 	}
 	if lora_target_supported(architecture, name) {

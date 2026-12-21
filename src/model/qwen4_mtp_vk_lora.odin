@@ -225,8 +225,7 @@ qwen4_mtp_vk_lora_entry_preflight :: proc(
 // qwen4_mtp_vk_lora_eh_preflight checks the resources the nextn fusion delta
 // needs before any command buffer is begun or any chunk is submitted.
 qwen4_mtp_vk_lora_eh_preflight :: proc(state: ^Qwen4_Mtp_Vk_State, tokens: int) -> bool {
-	if state == nil || state.lora == nil || !qwen4_vk_lora_active(state.lora) ||
-	   !qwen4_vk_lora_mtp_target_active(state.lora, .Eh_Proj) {
+	if !qwen4_mtp_vk_lora_target_active(state, .Eh_Proj) {
 		return true
 	}
 	return qwen4_mtp_vk_lora_entry_preflight(
@@ -241,21 +240,16 @@ qwen4_mtp_vk_lora_head_preflight :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	shortlist_len: int,
 ) -> bool {
-	if state == nil || state.lora == nil || !qwen4_vk_lora_active(state.lora) {
+	if state == nil || !qwen4_vk_lora_active(state.lora) {
 		return true
 	}
 	rt := state.lora
-	if qwen4_vk_lora_mtp_target_active(rt, .Hc_Head_Down) &&
-	   !qwen4_mtp_vk_lora_entry_preflight(
-		rt, qwen4_vk_lora_mtp_entry(rt, .Hc_Head_Down), 1,
-	   ) {
-		return false
-	}
-	if qwen4_vk_lora_mtp_target_active(rt, .Hc_Head_Up) &&
-	   !qwen4_mtp_vk_lora_entry_preflight(
-		rt, qwen4_vk_lora_mtp_entry(rt, .Hc_Head_Up), 1,
-	   ) {
-		return false
+	if rt.mtp.active {
+		for target in ([2]Qwen4_Mtp_LoRA_Target{.Hc_Head_Down, .Hc_Head_Up}) {
+			if !qwen4_mtp_vk_lora_entry_preflight(rt, qwen4_vk_lora_mtp_entry(rt, target), 1) {
+				return false
+			}
+		}
 	}
 	if !rt.output.active {
 		return true

@@ -525,7 +525,6 @@ serve_lora_prepare_validates_path_and_scale :: proc(t: ^testing.T) {
 		context.allocator = previous
 		free_all(context.temp_allocator)
 	}
-	state := Serve_State{}
 	invalid_bodies := []string{
 		`not json`,
 		`[]`,
@@ -538,11 +537,11 @@ serve_lora_prepare_validates_path_and_scale :: proc(t: ^testing.T) {
 	}
 	for body in invalid_bodies {
 		job := Serve_Job{allocator = context.temp_allocator}
-		failure := serve_prepare_lora(&state, &job, body)
+		failure := serve_prepare_lora(&job, body)
 		testing.expectf(t, failure != "", "body %s must be rejected", body)
 	}
 	unload := Serve_Job{allocator = context.temp_allocator}
-	testing.expect_value(t, serve_prepare_lora(&state, &unload, `{}`), "")
+	testing.expect_value(t, serve_prepare_lora(&unload, `{}`), "")
 	testing.expect_value(t, unload.lora_path, "")
 	testing.expect_value(t, unload.lora_scale, f32(1))
 }
@@ -556,25 +555,22 @@ lora_session_rejects_bad_scale_and_keeps_old_adapter :: proc(t: ^testing.T) {
 	session := Session{file = file, arch = .Lfm3, lora = old}
 	session.weights.lora = old
 
-	for scale in ([]f32{0, -1, math.QNAN_F32, math.INF_F32, -math.INF_F32}) {
-		failure := session_lora_load(&session, "ignored.gguf", scale)
-		testing.expectf(t, strings.contains(failure, "scale"), "failure %q", failure)
+	for scale in ([]f32{0, -1, math.QNAN_F32, math.INF_F32, -math.INF_F32, 1}) {
+		failure := session_set_lora(&session, "missing-adapter.gguf", scale)
+		testing.expect(t, failure != "")
+		if scale != 1 {
+			testing.expectf(t, strings.contains(failure, "scale"), "failure %q", failure)
+		}
 		delete(failure, runtime.heap_allocator())
 		testing.expect(t, session.lora == old, "failed replacement must keep the old adapter")
 		testing.expect(t, session.weights.lora == old, "failed replacement must keep the old attachment")
 	}
-	// A missing file fails before any session mutation as well.
-	failure := session_lora_load(&session, "missing-adapter.gguf", 1)
-	testing.expect(t, failure != "")
-	delete(failure, runtime.heap_allocator())
-	testing.expect(t, session.lora == old)
-	testing.expect(t, session.weights.lora == old)
 
 	unload_old := new(model.LoRA_Adapter)
 	unload_old.allocator = context.allocator
 	unload_session := Session{arch = .Qwen4, lora = unload_old}
 	unload_session.qwen4.lora = unload_old
-	unload_failure := session_lora_unload(&unload_session)
+	unload_failure := session_set_lora(&unload_session, "")
 	testing.expect_value(t, unload_failure, "")
 	testing.expect(t, unload_session.lora == nil)
 	testing.expect(t, unload_session.qwen4.lora == nil)

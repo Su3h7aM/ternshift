@@ -333,23 +333,16 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 		}
 	}
 	serve_checkpoint_init(&state.checkpoint, session)
-	if session.lora != nil {
-		state.lora_path = strings.clone(session.lora.path, runtime.heap_allocator())
-		state.lora_scale = session.lora.user_scale
-	} else {
-		state.lora_scale = 1
-	}
+	serve_lora_update_info(state)
 	return true
 }
 
 @(private)
 serve_state_teardown :: proc(state: ^Serve_State) {
-	serve_checkpoint_destroy(&state.checkpoint, state.session)
+	serve_checkpoint_destroy(&state.checkpoint)
 	delete(state.tag_text)
 	delete(state.stop_ids)
-	if state.lora_path != "" {
-		delete(state.lora_path, runtime.heap_allocator())
-	}
+	delete(state.lora_path, runtime.heap_allocator())
 	delete(state.cached)
 	delete(state.queue)
 }
@@ -410,7 +403,8 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 			context_data^ = {state = state, response = response, kind = .Lora_Control}
 			http.body(request, SERVE_BODY_LIMIT, context_data, serve_on_body)
 		case .Delete:
-			serve_queue_lora_control(state, response, "", 1)
+			control := Serve_Body_Context{state = state, response = response, kind = .Lora_Control}
+			serve_on_body(&control, "{}", nil)
 		case:
 			serve_respond_error(response, .Method_Not_Allowed, "use GET, POST or DELETE", "invalid_request_error")
 		}
@@ -533,7 +527,7 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	} else if job.kind == .Speech {
 		failure = serve_prepare_speech(state, job, string(body))
 	} else if job.kind == .Lora_Control {
-		failure = serve_prepare_lora(state, job, string(body))
+		failure = serve_prepare_lora(job, string(body))
 	} else {
 		failure = serve_prepare(state, job, string(body))
 	}
@@ -1354,32 +1348,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	serve_complete(&output, finish, usage)
 }
 
-// serve_queue_lora_control enqueues a bodyless control request, used by DELETE.
-@(private)
-serve_queue_lora_control :: proc(state: ^Serve_State, response: ^http.Response, path: string, scale: f32) {
-	job := new(Serve_Job, runtime.heap_allocator())
-	if arena_err := virtual.arena_init_growing(&job.arena); arena_err != nil {
-		free(job, runtime.heap_allocator())
-		serve_respond_error(response, .Internal_Server_Error, "out of memory", "server_error")
-		return
-	}
-	job.allocator = virtual.arena_allocator(&job.arena)
-	job.kind = .Lora_Control
-	job.lora_path = path
-	job.lora_scale = scale
-	job.response = response
-	job.loop = nbio.current_thread_event_loop()
-	if sync.mutex_guard(&state.mutex) {
-		append(&state.queue, job)
-	}
-	sync.cond_signal(&state.cond)
-}
-
 // serve_prepare_lora parses {"path":"...", "scale":1.0}. An absent or empty
 // path unloads the active adapter.
 @(private)
-serve_prepare_lora :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> string {
-	_ = state
+serve_prepare_lora :: proc(job: ^Serve_Job, body: string) -> string {
 	context.allocator = job.allocator
 	root, ok := chat.json_parse(body, job.allocator)
 	if !ok {
@@ -1389,8 +1361,7 @@ serve_prepare_lora :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -
 	if !is_object {
 		return "LoRA request body must be a JSON object"
 	}
-	path := ""
-	scale := f32(1)
+	job.lora_scale = 1
 	for member in object {
 		switch member.key {
 		case "path", "adapter":
@@ -1398,22 +1369,19 @@ serve_prepare_lora :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -
 			if !is_string {
 				return "LoRA path must be a string"
 			}
-			path = value
+			job.lora_path = value
 		case "scale":
-			#partial switch number in member.value {
-			case chat.Number:
-				parsed, parsed_ok := strconv.parse_f32(string(number))
-				if !parsed_ok || !model.lora_scale_is_valid(parsed) {
-					return "LoRA scale must be a finite positive number"
-				}
-				scale = parsed
-			case:
+			number, is_number := member.value.(chat.Number)
+			if !is_number {
 				return "LoRA scale must be a number"
 			}
+			parsed, parsed_ok := strconv.parse_f32(string(number))
+			if !parsed_ok || !model.lora_scale_is_valid(parsed) {
+				return "LoRA scale must be a finite positive number"
+			}
+			job.lora_scale = parsed
 		}
 	}
-	job.lora_path = path
-	job.lora_scale = path == "" ? 1 : scale
 	return ""
 }
 
@@ -1421,19 +1389,17 @@ serve_prepare_lora :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -
 // one-adapter model uses id 0 when loaded and an empty list when unloaded.
 @(private)
 serve_lora_adapters_json :: proc(state: ^Serve_State, allocator := context.allocator) -> string {
-	builder := strings.builder_make(allocator)
 	if sync.mutex_guard(&state.mutex) {
 		if state.lora_path == "" {
-			strings.write_string(&builder, "[]")
-			return strings.to_string(builder)
+			return "[]"
 		}
+		builder := strings.builder_make(allocator)
 		strings.write_string(&builder, `[{"id":0,"path":`)
 		chat.json_write_string(&builder, state.lora_path)
 		fmt.sbprintf(&builder, `,"scale":%v}]`, state.lora_scale)
-	} else {
-		strings.write_string(&builder, "[]")
+		return strings.to_string(builder)
 	}
-	return strings.to_string(builder)
+	return "[]"
 }
 
 // serve_lora_apply performs load, replacement or unload on the worker thread,
@@ -1444,22 +1410,10 @@ serve_lora_adapters_json :: proc(state: ^Serve_State, allocator := context.alloc
 // owned by the caller.
 @(private)
 serve_lora_apply :: proc(state: ^Serve_State, path: string, scale: f32) -> (failure: string) {
-	session := state.session
-	if path == "" {
-		unload_failure := session_lora_unload(session)
-		if unload_failure != "" {
-			return unload_failure
-		}
-		serve_lora_update_info(state, "", 1)
-	} else {
-		load_failure := session_lora_load(session, path, scale)
-		if load_failure != "" {
-			return load_failure
-		}
-		serve_lora_update_info(state, path, scale)
+	if failure = session_set_lora(state.session, path, scale); failure != "" {
+		return failure
 	}
-	serve_checkpoint_reset_snapshot(&state.checkpoint, session)
-	serve_checkpoint_init(&state.checkpoint, session)
+	serve_lora_update_info(state)
 	state.checkpoint.valid = false
 	clear(&state.cached)
 	state.session_serial += 1
@@ -1479,19 +1433,15 @@ serve_run_lora :: proc(state: ^Serve_State, job: ^Serve_Job) {
 }
 
 @(private)
-serve_lora_update_info :: proc(state: ^Serve_State, path: string, scale: f32) {
-	new_path := ""
-	if path != "" {
-		new_path = strings.clone(path, runtime.heap_allocator())
-	}
+serve_lora_update_info :: proc(state: ^Serve_State) {
 	if sync.mutex_guard(&state.mutex) {
-		if state.lora_path != "" {
-			delete(state.lora_path, runtime.heap_allocator())
+		delete(state.lora_path, runtime.heap_allocator())
+		state.lora_path = ""
+		state.lora_scale = 1
+		if adapter := state.session.lora; adapter != nil {
+			state.lora_path = strings.clone(adapter.path, runtime.heap_allocator())
+			state.lora_scale = adapter.user_scale
 		}
-		state.lora_path = new_path
-		state.lora_scale = scale
-	} else {
-		delete(new_path, runtime.heap_allocator())
 	}
 }
 
@@ -2000,19 +1950,10 @@ serve_checkpoint_init :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) 
 }
 
 @(private)
-serve_checkpoint_reset_snapshot :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) {
-	_ = session
+serve_checkpoint_destroy :: proc(checkpoint: ^Serve_Checkpoint) {
 	if checkpoint.ready {
 		_ = model.qwen4_vk_hybrid_snapshot_destroy(&checkpoint.snap)
 	}
-	checkpoint.snap = {}
-	checkpoint.ready = false
-	checkpoint.valid = false
-}
-
-@(private)
-serve_checkpoint_destroy :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) {
-	serve_checkpoint_reset_snapshot(checkpoint, session)
 	delete(checkpoint.tokens)
 	delete(checkpoint.logits)
 }
