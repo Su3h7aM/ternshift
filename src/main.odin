@@ -169,8 +169,10 @@ models:
 options:
   --lora <adapter.gguf> applies one GGUF LoRA adapter (general.type=adapter,
       adapter.type=lora) to an LFM3 or Qwen4 model on the selected CPU or
-      Vulkan backend. CPU adapters accept F32, F16, BF16 and Q8_0 operands.
-      Vulkan adapters accept F32, F16 or BF16 and need VK_KHR_push_descriptor.
+      Vulkan backend. CPU adapters accept every operand dtype with an exact
+      dense F32 decoder, including F32, F16, BF16, Q4_K and Q8_0. Vulkan
+      adapters accept F32, F16, BF16, Q4_K and Q8_0 operands (quantized rows
+      must contain whole device blocks) and need VK_KHR_push_descriptor.
       LFM3 supports output.weight and its attention, dense FFN and ShortConv
       projection mappings. Vulkan Qwen4 supports 23 dense per-block targets
       (attn_qkv_gate/ssm_beta_alpha/ssm_out on recurrent blocks; attn_q/k/v/

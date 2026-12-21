@@ -3725,12 +3725,25 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	vk.cmd_dispatch(command, u32(ex.argmax_groups), read_bytes = u64(ex.cfg.vocab_size) * size_of(f32))
 }
 
-// lfm3_vk_lora_format maps an adapter operand dtype to the generic LoRA delta
-// shader format. F32/F16/BF16/Q4_K/Q8_0 share the model-wide operand mapping;
-// every other GGUF dtype stays CPU-only and fails explicitly.
+// lfm3_vk_lora_format maps an adapter operand dtype to the LFM3 LoRA shader
+// format. The specialized LFM3 LoRA kernels implement exactly these five
+// operand formats; every other GGUF dtype stays CPU-only and fails explicitly
+// before any device buffer or active adapter is replaced.
 @(private)
 lfm3_vk_lora_format :: proc(dtype: tensor.DType) -> (format: vk.LoRA_Delta_Format, ok: bool) {
-	return lora_operand_format(dtype)
+	#partial switch dtype {
+	case .F32:
+		return .F32, true
+	case .F16:
+		return .F16, true
+	case .BF16:
+		return .BF16, true
+	case .Q4_K:
+		return .Q4_K, true
+	case .Q8_0:
+		return .Q8_0, true
+	}
+	return .F32, false
 }
 
 @(private)
@@ -3973,6 +3986,18 @@ lfm3_vk_lora_validate_pair :: proc(
 	if a_count <= 0 || b_count <= 0 {
 		return fmt.aprintf("LoRA tensor %q has invalid operand geometry", name, allocator = allocator)
 	}
+	if lfm3_vk_lora_bytes(a_format, pair.cols) <= 0 {
+		return fmt.aprintf(
+			"LoRA tensor %q A operand rows must be whole %v blocks",
+			name, pair.a_dtype, allocator = allocator,
+		)
+	}
+	if lfm3_vk_lora_bytes(b_format, pair.rank) <= 0 {
+		return fmt.aprintf(
+			"LoRA tensor %q B operand rows must be whole %v blocks",
+			name, pair.b_dtype, allocator = allocator,
+		)
+	}
 	if !vk.lora_delta_operand_valid(a_format, a_count, len(pair.a_raw), len(pair.a)) {
 		return fmt.aprintf(
 			"LoRA tensor %q has malformed or undersized Vulkan A operands", name, allocator = allocator,
@@ -3983,14 +4008,6 @@ lfm3_vk_lora_validate_pair :: proc(
 			"LoRA tensor %q has malformed or undersized Vulkan B operands", name, allocator = allocator,
 		)
 	}
-	if lfm3_vk_lora_bytes(a_format, pair.cols) <= 0 ||
-	   lfm3_vk_lora_bytes(b_format, pair.rank) <= 0 {
-		return fmt.aprintf(
-			"LoRA tensor %q has Vulkan operand rows that are not whole blocks",
-			name, allocator = allocator,
-		)
-	}
-
 	expected: Gpu_Tensor
 	if name == "output.weight" {
 		expected = ex.output

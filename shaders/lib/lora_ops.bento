@@ -76,12 +76,39 @@ export fn b_dot(
 	let sum: f32 = 0.0;
 	thread if active != 0 && row < rows {
 		let b_row = b_offset + row * b_stride;
-		let tmp_base = tmp_offset >> 2;
-		let elem_bytes: u32 = FMT == .F32 ? 4 : 2;
-		for let r: u32 = lane_unit; r < rank; r += 16 {
-			let weight = load_b(lora_b, b_row + r * elem_bytes, FMT);
-			let intermediate = std::uint_bits_to_float(tmp[tmp_base + r]);
-			sum = std::fma(weight, intermediate, sum);
+		const if FMT == .Q4_K {
+			let slices = (rank / quant_decode::Q4K_BLOCK_ELEMENTS) * 8;
+			for let slice: u32 = lane_unit; slice < slices; slice += 16 {
+				let block = slice >> 3;
+				let vec = slice & 7;
+				sum += quant_decode::dot_q4_k_slice(
+					lora_b,
+					b_row + block * quant_decode::Q4K_BLOCK_BYTES,
+					vec, tmp,
+					tmp_offset + block * quant_decode::Q4K_BLOCK_ELEMENTS * 4,
+				);
+			}
+		} else const if FMT == .Q8_0 {
+			let chunks = (rank / quant_decode::Q8_0_BLOCK_ELEMENTS) * 8;
+			for let chunk: u32 = lane_unit; chunk < chunks; chunk += 16 {
+				let block = chunk >> 3;
+				let word = chunk & 7;
+				sum += quant_decode::dot_q8_0_block_word(
+					lora_b,
+					b_row + block * quant_decode::Q8_0_BLOCK_BYTES,
+					word, tmp,
+					tmp_offset +
+						(block * quant_decode::Q8_0_BLOCK_ELEMENTS + word * 4) * 4,
+				);
+			}
+		} else {
+			let tmp_base = tmp_offset >> 2;
+			let elem_bytes: u32 = FMT == .F32 ? 4 : 2;
+			for let r: u32 = lane_unit; r < rank; r += 16 {
+				let weight = load_b(lora_b, b_row + r * elem_bytes, FMT);
+				let intermediate = std::uint_bits_to_float(tmp[tmp_base + r]);
+				sum = std::fma(weight, intermediate, sum);
+			}
 		}
 	}
 	let total = reduce_16(sum, lane, scratch);

@@ -28,7 +28,9 @@
 //     executor and the Qwen4 Vulkan hybrid executor carry the GPU runtimes for the same
 //     validated adapter. Their shared Vulkan operand helpers support
 //     F32/F16/BF16/Q4_K/Q8_0, uploading Q4_K superblocks unchanged and
-//     repacking Q8_0 blocks to the 36-byte GPU layout. Routed Qwen4 expert pairs (`ffn_gate/up/down_exps.weight`)
+//     repacking Q8_0 blocks to the 36-byte GPU layout; the LFM3 specialized
+//     and fused LoRA kernels compile the same five operand formats. Routed
+//     Qwen4 expert pairs (`ffn_gate/up/down_exps.weight`)
 //     are validated and indexed as rank-3 per-expert slices in `expert_pairs`;
 //     CPU and Vulkan Qwen4 apply a selected expert's A/B to gate/up before
 //     SwiGLU and to down before the router-weighted combine in token, prefill,

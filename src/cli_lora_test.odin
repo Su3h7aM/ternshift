@@ -381,6 +381,16 @@ lora_fixture_adapter_payload :: proc(
 		blocks := make([]quant.Block_Q8_0, count/quant.QK8_0, allocator)
 		quant.quantize_row_q8_0(source, blocks)
 		return mem.slice_to_bytes(blocks)
+	case .Q4_0:
+		ensure(count % quant.QK8_0 == 0, "Q4_0 adapter fixture needs whole blocks")
+		blocks := make([]quant.Block_Q4_0, count/quant.QK8_0, allocator)
+		for &block, block_index in blocks {
+			block.d = quant.f32_to_f16(0.05)
+			for &packed, index in block.qs {
+				packed = u8((index*17 + block_index*29 + 3) & 0xff)
+			}
+		}
+		return mem.slice_to_bytes(blocks)
 	}
 	return nil
 }
@@ -430,6 +440,7 @@ Lora_Fixture_Dir :: struct {
 	first:  string,
 	second: string,
 	q8:     string,
+	unsupported: string,
 	bad:    string,
 }
 
@@ -461,11 +472,15 @@ make_lora_fixture_with_generation :: proc(
 		t, dir, "adapter-q8.gguf", "blk.0.ffn_gate.weight", 512, 256, 3, 6.0,
 		.Q8_0, .F16, 17, 29,
 	)
+	fixture.unsupported = write_lora_fixture_adapter_mixed(
+		t, dir, "adapter-unsupported.gguf", "blk.0.ffn_gate.weight", 512, 256, 4, 2.0,
+		.Q4_0, .F16, 1, 2,
+	)
 	fixture.bad = write_lora_fixture_adapter(
 		t, dir, "adapter-bad.gguf", "token_embd.weight", 320, 256, 4, 2.0, .F16,
 	)
 	ok = fixture.base != "" && fixture.first != "" && fixture.second != "" &&
-		fixture.q8 != "" && fixture.bad != ""
+		fixture.q8 != "" && fixture.unsupported != "" && fixture.bad != ""
 	return fixture, ok
 }
 
@@ -719,8 +734,8 @@ lora_session_vk_preserves_backend_and_rolls_back :: proc(t: ^testing.T) {
 	// touching the old adapter, its pre-recorded step or migrating to the CPU.
 	engine.exec.recorded_slot = 0
 	engine.exec.recorded_verify_width = 3
-	failure := session_lora_load(session, fixture.q8, 1)
-	testing.expect(t, failure != "", "Q8_0 adapter must fail on Vulkan")
+	failure := session_lora_load(session, fixture.unsupported, 1)
+	testing.expect(t, failure != "", "Q4_0 adapter must fail on Vulkan")
 	if failure != "" {
 		testing.expect(t, strings.contains(failure, "Vulkan"), failure)
 		delete(failure, runtime.heap_allocator())
@@ -732,6 +747,18 @@ lora_session_vk_preserves_backend_and_rolls_back :: proc(t: ^testing.T) {
 	testing.expect(t, session_on_gpu(session))
 	testing.expect_value(t, engine.exec.recorded_slot, 0)
 	testing.expect_value(t, engine.exec.recorded_verify_width, 3)
+
+	// Q8_0 adapter operands now swap on Vulkan without changing the selected
+	// backend.
+	failure = session_lora_load(session, fixture.q8, 1)
+	testing.expect_value(t, failure, "")
+	testing.expect(t, session.lora != nil && session.lora.path == fixture.q8)
+	testing.expect(t, session.weights.lora == session.lora)
+	testing.expect(t, session.engine.(^Lfm3_Vk_Engine) == engine)
+	testing.expect(t, session_on_gpu(session))
+	testing.expect(t, len(engine.exec.lora.pairs) > 0)
+	testing.expect_value(t, engine.exec.recorded_slot, -1)
+	testing.expect_value(t, engine.exec.recorded_verify_width, 0)
 
 	failure = session_lora_load(session, fixture.second, 0.75)
 	testing.expect_value(t, failure, "")
@@ -756,10 +783,21 @@ lora_session_vk_preserves_backend_and_rolls_back :: proc(t: ^testing.T) {
 	// back to a CPU session.
 	bad_session, bad_opened := open_session(
 		fixture.base, 128, 4, .Vk, .Performance, false,
-		options = {lora_path = fixture.q8},
+		options = {lora_path = fixture.unsupported},
 	)
 	testing.expect(t, !bad_opened)
 	testing.expect(t, bad_session == nil)
+
+	q8_vk, q8_opened := open_session(
+		fixture.base, 128, 4, .Vk, .Performance, false,
+		options = {lora_path = fixture.q8},
+	)
+	if testing.expect(t, q8_opened, "Q8_0 adapter must open on Vulkan") {
+		_, q8_on_gpu := q8_vk.engine.(^Lfm3_Vk_Engine)
+		testing.expect(t, q8_on_gpu)
+		testing.expect(t, len(q8_vk.weights.lora.pairs) > 0)
+		destroy_session(q8_vk)
+	}
 }
 
 @(test)
@@ -1291,8 +1329,10 @@ serve_lora_vk_swap_keeps_backend_and_rolls_back_gpu_failure :: proc(t: ^testing.
 	append(&state.checkpoint.tokens, 31, 32)
 	state.checkpoint.valid = true
 	serial_before := state.session_serial
-	failure := serve_lora_apply(state, fixture.q8, 1)
-	testing.expect(t, failure != "", "Q8_0 adapter must fail the Vulkan swap")
+	engine.exec.recorded_slot = 0
+	engine.exec.recorded_verify_width = 3
+	failure := serve_lora_apply(state, fixture.unsupported, 1)
+	testing.expect(t, failure != "", "Q4_0 adapter must fail the Vulkan swap")
 	if failure != "" {
 		testing.expect(t, strings.contains(failure, "Vulkan"), failure)
 		delete(failure, runtime.heap_allocator())
@@ -1307,9 +1347,24 @@ serve_lora_vk_swap_keeps_backend_and_rolls_back_gpu_failure :: proc(t: ^testing.
 	testing.expect_value(t, len(state.cached), 2)
 	testing.expect(t, state.checkpoint.valid)
 	testing.expect_value(t, state.session_serial, serial_before)
+	testing.expect_value(t, engine.exec.recorded_slot, 0)
+	testing.expect_value(t, engine.exec.recorded_verify_width, 3)
 
-	engine.exec.recorded_slot = 0
-	engine.exec.recorded_verify_width = 3
+	failure = serve_lora_apply(state, fixture.q8, 1)
+	testing.expect_value(t, failure, "")
+	testing.expect(t, session.lora != nil && session.lora.path == fixture.q8)
+	testing.expect(t, session.weights.lora == session.lora)
+	testing.expect(t, session.engine.(^Lfm3_Vk_Engine) == engine)
+	testing.expect(t, session_on_gpu(session))
+	testing.expect(t, len(engine.exec.lora.pairs) > 0)
+	testing.expect(t, state.lora_path == fixture.q8)
+	testing.expect_value(t, state.lora_scale, f32(1))
+	testing.expect_value(t, len(state.cached), 0)
+	testing.expect(t, !state.checkpoint.valid)
+	testing.expect(t, state.session_serial > serial_before)
+	testing.expect_value(t, engine.exec.recorded_slot, -1)
+	testing.expect_value(t, engine.exec.recorded_verify_width, 0)
+
 	failure = serve_lora_apply(state, fixture.second, 0.75)
 	testing.expect_value(t, failure, "")
 	testing.expect(t, session.lora != nil && session.lora.path == fixture.second)

@@ -1268,6 +1268,7 @@ lora_delta_quantized_matches_cpu_and_mixed_dtypes :: proc(t: ^testing.T) {
 		{.Q4_K, .Q8_0, 4, 1, 2, 5, 256, 32, -0.5, 1},
 		{.F16, .Q8_0, 1, 3, 3, 5, 37, 32, -0.375, 1},
 		{.Q8_0, .F16, 4, 2, 3, 5, 64, 32, 0.25, 2},
+		{.F16, .Q4_K, 1, 2, 3, 5, 512, 256, -0.375, 1},
 	}
 	for test_case in cases {
 		if !lora_delta_test_quantized_case(

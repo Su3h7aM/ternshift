@@ -8,6 +8,7 @@ import lora_ops;
 // when LoRA targets `shortconv.in_proj.weight`. The A stage writes its rank
 // vector to `tmp`; this kernel computes the three Q4_K base projections per
 // channel and adds the B deltas before applying `conv1d` in the same dispatch.
+// Adapter B operands may be F32, F16, BF16, Q4_K or Q8_0.
 
 [[layout(.Std430)]]
 struct Params {

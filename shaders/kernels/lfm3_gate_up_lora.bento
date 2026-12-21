@@ -9,6 +9,7 @@ import lora_ops;
 // adapter delta share one dispatch: the delta vectors were written to
 // `gate`/`up` scratch by the LoRA B stage and are added to the N=1 projections
 // before SwiGLU, preserving the fused path without changing its layout.
+// Adapter B operands may be F32, F16, BF16, Q4_K or Q8_0.
 
 [[layout(.Std430)]]
 struct Params {

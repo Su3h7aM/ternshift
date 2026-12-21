@@ -44,12 +44,14 @@ export enum HeaderLoad {
 export const Q4K_BLOCK_VECTORS: u32 = 9;
 export const Q5K_BLOCK_VECTORS: u32 = 11;
 export const Q4K_BLOCK_BYTES: u32 = 144;
+export const Q4K_BLOCK_ELEMENTS: u32 = 256;
 export const Q5K_BLOCK_BYTES: u32 = 176;
 export const Q6K_BLOCK_BYTES: u32 = 210;
 // GPU Q8_0 layout: 36-byte word-aligned blocks (fp16 scale, 2 pad bytes,
 // 32 payload bytes). This differs from the 34-byte GGUF block; the host
 // upload paths repack. See src/quant/gpu_layout.odin.
 export const Q8_0_BLOCK_BYTES: u32 = 36;
+export const Q8_0_BLOCK_ELEMENTS: u32 = 32;
 export const Q4_0_BLOCK_BYTES: u32 = 18;
 export const Q4_1_BLOCK_BYTES: u32 = 20;
 export const Q5_0_BLOCK_BYTES: u32 = 22;
@@ -90,6 +92,32 @@ export fn load_f32x4(words: &storage [array; _]u32, base: u32) -> f32x4 {
 		std::uint_bits_to_float(words[base + 1]),
 		std::uint_bits_to_float(words[base + 2]),
 		std::uint_bits_to_float(words[base + 3]),
+	};
+}
+
+// Alignment-safe storage loads for quantized LoRA rows whose byte offsets are
+// arbitrary host-provided offsets and strides.
+fn load_u32x4_at(words: &storage [array; _]u32, byte_off: u32) -> u32x4 {
+	if (byte_off & 3) == 0 {
+		return load_u32x4(words, byte_off >> 2);
+	}
+	return u32x4 {
+		read_u32(words, byte_off),
+		read_u32(words, byte_off + 4),
+		read_u32(words, byte_off + 8),
+		read_u32(words, byte_off + 12),
+	};
+}
+
+fn load_f32x4_at(words: &storage [array; _]u32, byte_off: u32) -> f32x4 {
+	if (byte_off & 3) == 0 {
+		return load_f32x4(words, byte_off >> 2);
+	}
+	return f32x4 {
+		std::uint_bits_to_float(read_u32(words, byte_off)),
+		std::uint_bits_to_float(read_u32(words, byte_off + 4)),
+		std::uint_bits_to_float(read_u32(words, byte_off + 8)),
+		std::uint_bits_to_float(read_u32(words, byte_off + 12)),
 	};
 }
 
@@ -336,6 +364,61 @@ fn expand_k_scales(dm: f32x2, sc_low: u32, sc_high: u32, mn_low: u32, mn_high: u
 export fn slice_xbase_q45(slice: u32) -> u32 {
 	let vec_in_block = slice & 7;
 	return (slice >> 3) * 64 + (vec_in_block >> 1) * 16 + (vec_in_block & 1) * 4;
+}
+
+fn dot_q4_k_slice_acc(
+	weights: &storage [array; _]u32, block_byte: u32, vec_in_block: u32,
+	x: &storage [array; _]u32, x_block_byte: u32, acc: f32,
+) -> f32 {
+	let header = load_u32x4_at(weights, block_byte);
+	let ks = decode_k_scales(header, vec_in_block >> 1);
+	let packed = load_u32x4_at(weights, block_byte + 16 + vec_in_block * 16);
+	let col = (vec_in_block >> 1) * 64 + (vec_in_block & 1) * 16;
+	let xbase = x_block_byte + col * 4;
+	let lo = [array; 4]f32x4 {
+		load_f32x4_at(x, xbase),
+		load_f32x4_at(x, xbase + 16),
+		load_f32x4_at(x, xbase + 32),
+		load_f32x4_at(x, xbase + 48),
+	};
+	let hi = [array; 4]f32x4 {
+		load_f32x4_at(x, xbase + 128),
+		load_f32x4_at(x, xbase + 144),
+		load_f32x4_at(x, xbase + 160),
+		load_f32x4_at(x, xbase + 176),
+	};
+	let sum = dot_q4_word(packed.x, ks, lo[0], hi[0], acc);
+	sum = dot_q4_word(packed.y, ks, lo[1], hi[1], sum);
+	sum = dot_q4_word(packed.z, ks, lo[2], hi[2], sum);
+	return dot_q4_word(packed.w, ks, lo[3], hi[3], sum);
+}
+
+// One 32-value Q4_K slice of a 256-value superblock. `x_block_byte` points to
+// the first of the 256 F32 activation values consumed by the block.
+export fn dot_q4_k_slice(
+	weights: &storage [array; _]u32, block_byte: u32, vec_in_block: u32,
+	x: &storage [array; _]u32, x_block_byte: u32,
+) -> f32 {
+	return dot_q4_k_slice_acc(weights, block_byte, vec_in_block, x, x_block_byte, 0.0);
+}
+
+// Complete Q4_K row dot. Slice `vec` covers low-nibble elements at
+// `(vec>>1)*64 + (vec&1)*16` and the matching high-nibble elements 32 values
+// later.
+export fn dot_q4_k_row(
+	weights: &storage [array; _]u32, row_byte: u32,
+	x: &storage [array; _]u32, x_byte: u32, count: u32,
+) -> f32 {
+	let sum: f32 = 0.0;
+	let blocks = count / Q4K_BLOCK_ELEMENTS;
+	for let block: u32 = 0; block < blocks; block += 1 {
+		let block_byte = row_byte + block * Q4K_BLOCK_BYTES;
+		let x_block_byte = x_byte + block * Q4K_BLOCK_ELEMENTS * 4;
+		for let vec: u32 = 0; vec < 8; vec += 1 {
+			sum = dot_q4_k_slice_acc(weights, block_byte, vec, x, x_block_byte, sum);
+		}
+	}
+	return sum;
 }
 
 // Elements of Q6_K slice start at block*256 + half*128 + 16*quarter (in vec4 units).
@@ -748,6 +831,64 @@ export fn dot_q8_0_32(
 		bdot += std::dot(unpack_i8x4(packed), x[c]);
 	}
 	return std::fma(hdr.d, bdot, acc);
+}
+
+// One 4-value payload word of a 32-value Q8_0 block. `x_word_byte` points to
+// the matching F32 activation chunk. Summing the eight words accumulates the
+// complete block dot with F32 accumulation.
+export fn dot_q8_0_block_word(
+	weights: &storage [array; _]u32, block_byte: u32, word_in_block: u32,
+	x: &storage [array; _]u32, x_word_byte: u32,
+) -> f32 {
+	let d: f32;
+	let packed: u32;
+	if (block_byte & 3) == 0 {
+		let word_base = block_byte >> 2;
+		d = std::unpack_half2x16(weights[word_base]).x;
+		packed = weights[word_base + 1 + word_in_block];
+	} else {
+		d = std::unpack_half2x16(read_u16(weights, block_byte)).x;
+		packed = read_u32(weights, block_byte + 4 + word_in_block * 4);
+	}
+	let values = load_f32x4_at(x, x_word_byte);
+	return d * std::dot(unpack_i8x4(packed), values);
+}
+
+// Complete Q8_0 row dot over whole 32-value GPU blocks (fp16 scale word + 32
+// payload bytes). The aligned path calls `dot_q8_0_32`; arbitrary byte offsets
+// use the same block fields through read_u16/read_u32.
+export fn dot_q8_0_row(
+	weights: &storage [array; _]u32, row_byte: u32,
+	x: &storage [array; _]u32, x_byte: u32, count: u32,
+) -> f32 {
+	let sum: f32 = 0.0;
+	let blocks = count / Q8_0_BLOCK_ELEMENTS;
+	for let block: u32 = 0; block < blocks; block += 1 {
+		let base = row_byte + block * Q8_0_BLOCK_BYTES;
+		let xbase = x_byte + block * Q8_0_BLOCK_ELEMENTS * 4;
+		let values = [array; 8]f32x4 {
+			load_f32x4_at(x, xbase),
+			load_f32x4_at(x, xbase + 16),
+			load_f32x4_at(x, xbase + 32),
+			load_f32x4_at(x, xbase + 48),
+			load_f32x4_at(x, xbase + 64),
+			load_f32x4_at(x, xbase + 80),
+			load_f32x4_at(x, xbase + 96),
+			load_f32x4_at(x, xbase + 112),
+		};
+		if (base & 3) == 0 {
+			sum = dot_q8_0_32(weights, base, values, sum);
+		} else {
+			let d = std::unpack_half2x16(read_u16(weights, base)).x;
+			let bdot: f32 = 0.0;
+			for let c: u32 = 0; c < 8; c += 1 {
+				let packed = read_u32(weights, base + 4 + c * 4);
+				bdot += std::dot(unpack_i8x4(packed), values[c]);
+			}
+			sum = std::fma(d, bdot, sum);
+		}
+	}
+	return sum;
 }
 
 // `w_q8[0]` is the block's header word and `w_q8[1..8]` its payload words.

@@ -1,11 +1,13 @@
 package model
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
+import vk "../vk"
 
 // Synthetic Vulkan LoRA parity tests. The adapter is built directly instead of
 // from a GGUF fixture so every supported LFM3 projection, operand dtype and
@@ -75,6 +77,7 @@ lfm3_vk_lora_test_encode :: proc(
 	ta: ^LFM3_Vk_LoRA_Test_Adapter,
 	values: []f32,
 	dtype: tensor.DType,
+	seed: u32,
 ) -> (
 	decoded: []f32,
 	raw: []u8,
@@ -122,7 +125,7 @@ lfm3_vk_lora_test_encode :: proc(
 		ensure(len(values)%quant.QK_K == 0, "Q4_K LoRA test fixture needs whole blocks")
 		blocks := make([]quant.Block_Q4_K, len(values)/quant.QK_K)
 		defer delete(blocks)
-		lfm3_vk_lora_test_fill_q4_k_blocks(blocks)
+		lfm3_vk_lora_test_fill_q4_k_blocks(blocks, seed)
 		raw = make([]u8, len(blocks)*size_of(quant.Block_Q4_K))
 		for block, index in blocks {
 			bytes := transmute([size_of(quant.Block_Q4_K)]u8)block
@@ -137,10 +140,13 @@ lfm3_vk_lora_test_encode :: proc(
 }
 
 @(private)
-lfm3_vk_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K) {
+lfm3_vk_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K, seed: u32) {
 	for &block, block_index in blocks {
-		block.d = quant.f32_to_f16(0.0015 + f32(block_index%5)*0.00025)
-		block.dmin = quant.f32_to_f16(0.0004 + f32(block_index%3)*0.0001)
+		d := f32(0.00025 + f32((block_index + int(seed))%5)*0.00004)
+		block.d = quant.f32_to_f16(d)
+		// Keep the mixed-scale blocks near zero mean so full-graph parity
+		// checks exercise the same update magnitude as the F16 fixtures.
+		block.dmin = quant.f32_to_f16(d * 8.15)
 		scales := [8]u8{2, 5, 8, 11, 14, 17, 20, 23}
 		mins := [8]u8{1, 4, 7, 10, 13, 16, 19, 22}
 		for index in 0 ..< 4 {
@@ -149,7 +155,7 @@ lfm3_vk_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K) {
 			block.scales[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
 		}
 		for &value, index in block.qs {
-			value = u8((index*37 + block_index*13 + 7) & 0xff)
+			value = u8((index*37 + block_index*13 + int(seed)*17 + 7) & 0xff)
 		}
 	}
 }
@@ -174,8 +180,8 @@ lfm3_vk_lora_test_add_pair :: proc(
 	for &value in b_values {
 		value *= 0.08
 	}
-	a, a_raw := lfm3_vk_lora_test_encode(ta, a_values, a_dtype)
-	b, b_raw := lfm3_vk_lora_test_encode(ta, b_values, b_dtype)
+	a, a_raw := lfm3_vk_lora_test_encode(ta, a_values, a_dtype, seed)
+	b, b_raw := lfm3_vk_lora_test_encode(ta, b_values, b_dtype, seed + 97)
 	key := fmt.aprintf("%s", suffix, allocator = context.allocator) if layer < 0 else
 		fmt.aprintf("blk.%d.%s", layer, suffix, allocator = context.allocator)
 	ta.adapter.pairs[key] = LoRA_Pair{
@@ -214,9 +220,9 @@ lfm3_vk_lora_test_build :: proc(
 	include_attn, include_ffn, include_shortconv, include_output: bool,
 	a_dtype, b_dtype: tensor.DType,
 	seed: u32,
+	rank := 4,
 ) {
 	lfm3_vk_lora_test_init_adapter(ta)
-	rank := 4
 	emb := SYNTHETIC_EMBEDDING
 	ff := SYNTHETIC_FF
 	heads := SYNTHETIC_HEADS
@@ -256,6 +262,21 @@ lfm3_vk_lora_test_build :: proc(
 	if include_output {
 		lfm3_vk_lora_test_add_pair(ta, -1, "output.weight", rank, SYNTHETIC_VOCAB, emb, 1.5, counter, a_dtype, b_dtype)
 	}
+}
+
+@(private)
+lfm3_vk_lora_test_download_weight_buffer :: proc(
+	t: ^testing.T,
+	ex: ^LFM3_Vk_Executor,
+	label: string,
+) -> (bytes: []u8, ok: bool) {
+	bytes = make([]u8, int(ex.weight_buffer.size))
+	if err := vk.download_bytes(&ex.ctx, &ex.weight_buffer, bytes); err != .None {
+		testing.expectf(t, false, "%s: download base weight buffer: %s", label, vk.vk_error_string(err))
+		delete(bytes)
+		return nil, false
+	}
+	return bytes, true
 }
 
 @(private)
@@ -398,6 +419,190 @@ test_lfm3_vk_lora_output_parity :: proc(t: ^testing.T) {
 	if lfm3_vk_lora_test_set(t, &ex, &output_only.adapter, "output") {
 		lfm3_vk_lora_test_compare(t, &m, &ex, &output_only.adapter, SYNTHETIC_TOKENS[:1], "output decode")
 		lfm3_vk_lora_test_compare(t, &m, &ex, &output_only.adapter, SYNTHETIC_TOKENS[:], "output prefill")
+	}
+}
+
+// Quantized LFM3 adapters cover every runtime projection and both the
+// single-token decode fused paths and the batched prefill path. The synthetic
+// base weights are Q4_K, so the fused gate/up and ShortConv in_proj kernels are
+// selected whenever their B pipeline is present.
+@(test)
+test_lfm3_vk_lora_quantized_decode_prefill_parity :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+	tokens := SYNTHETIC_TOKENS[:1]
+	testing.expect(
+		t,
+		ex.layers[0].has_fused_in_proj_conv && ex.layers[0].has_fused_gate_up,
+		"synthetic fixture must exercise the fused decode paths",
+	)
+
+	q4_f16: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&q4_f16, true, true, true, true, .Q4_K, .F16, 101, 32)
+	defer lfm3_vk_lora_test_destroy_adapter(&q4_f16)
+	if lfm3_vk_lora_test_set(t, &ex, &q4_f16.adapter, "Q4_K A / F16 B") {
+		testing.expect(t, ex.pipes.lora_a[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0, "missing Q4_K A pipeline")
+		testing.expect(t, ex.pipes.lora_a_multi[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0, "missing batched Q4_K A pipeline")
+		testing.expect(t, ex.pipes.lora_b[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 B pipeline")
+		testing.expect(t, ex.pipes.lora_b_multi[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing batched F16 B pipeline")
+		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 fused gate/up LoRA pipeline")
+		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 fused ShortConv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q4_f16.adapter, tokens, "Q4_K A / F16 B decode")
+		lfm3_vk_lora_test_compare(
+			t, &m, &ex, &q4_f16.adapter, SYNTHETIC_TOKENS[:], "Q4_K A / F16 B prefill",
+		)
+	}
+
+	f16_q4: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&f16_q4, true, true, true, true, .F16, .Q4_K, 103, 256)
+	defer lfm3_vk_lora_test_destroy_adapter(&f16_q4)
+	if lfm3_vk_lora_test_set(t, &ex, &f16_q4.adapter, "F16 A / Q4_K B") {
+		testing.expect(t, ex.pipes.lora_a[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 A pipeline")
+		testing.expect(t, ex.pipes.lora_b[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0, "missing Q4_K B pipeline")
+		testing.expect(t, ex.pipes.lora_b_multi[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0, "missing batched Q4_K B pipeline")
+		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0, "missing Q4_K fused gate/up LoRA pipeline")
+		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.Q4_K)].pipeline != 0, "missing Q4_K fused ShortConv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &f16_q4.adapter, tokens, "F16 A / Q4_K B decode")
+		lfm3_vk_lora_test_compare(
+			t, &m, &ex, &f16_q4.adapter, SYNTHETIC_TOKENS[:4], "F16 A / Q4_K B prefill",
+		)
+	}
+
+	q8_q8: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&q8_q8, true, true, true, true, .Q8_0, .Q8_0, 107, 32)
+	defer lfm3_vk_lora_test_destroy_adapter(&q8_q8)
+	if lfm3_vk_lora_test_set(t, &ex, &q8_q8.adapter, "Q8_0 A / Q8_0 B") {
+		testing.expect(t, ex.pipes.lora_a[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 A pipeline")
+		testing.expect(t, ex.pipes.lora_a_multi[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing batched Q8_0 A pipeline")
+		testing.expect(t, ex.pipes.lora_b[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 B pipeline")
+		testing.expect(t, ex.pipes.lora_b_multi[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing batched Q8_0 B pipeline")
+		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 fused gate/up LoRA pipeline")
+		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 fused ShortConv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q8_q8.adapter, tokens, "Q8_0 A / Q8_0 B decode")
+		lfm3_vk_lora_test_compare(
+			t, &m, &ex, &q8_q8.adapter, SYNTHETIC_TOKENS[:], "Q8_0 A / Q8_0 B prefill",
+		)
+	}
+}
+
+// Zero-scale quantized adapters are no-ops, failed swaps leave the active
+// quantized adapter intact, and swaps/unloads never touch the uploaded base
+// weight arena.
+@(test)
+test_lfm3_vk_lora_quantized_zero_scale_swap_and_base_bytes :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+	tokens := SYNTHETIC_TOKENS[:1]
+
+	base_bytes, base_ok := lfm3_vk_lora_test_download_weight_buffer(t, &ex, "initial")
+	defer delete(base_bytes)
+
+	q8: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&q8, true, true, true, true, .Q8_0, .Q8_0, 111, 32)
+	defer lfm3_vk_lora_test_destroy_adapter(&q8)
+	if lfm3_vk_lora_test_set(t, &ex, &q8.adapter, "Q8_0 active") {
+		ex.lora.user_scale = 0
+		lfm3_vk_lora_test_compare(t, &m, &ex, nil, tokens, "Q8_0 zero-scale decode")
+		ex.lora.user_scale = q8.adapter.user_scale
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q8.adapter, tokens, "Q8_0 active decode")
+
+		zero_scale := q8.adapter.user_scale
+		q8.adapter.user_scale = 0
+		failure := lfm3_vk_set_lora(&ex, &q8.adapter, context.allocator)
+		q8.adapter.user_scale = zero_scale
+		testing.expect(t, failure != "", "zero adapter user scale must be rejected")
+		if failure != "" {
+			testing.expect(t, strings.contains(failure, "positive"), failure)
+			delete(failure, context.allocator)
+		}
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q8.adapter, tokens, "Q8_0 after zero-scale rejection")
+	}
+
+	unsupported_dtype: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&unsupported_dtype)
+	defer lfm3_vk_lora_test_destroy_adapter(&unsupported_dtype)
+	lfm3_vk_lora_test_add_pair(
+		&unsupported_dtype, 1, "ffn_down.weight", 8, SYNTHETIC_EMBEDDING, SYNTHETIC_FF,
+		1.0, 113, .F16, .F16,
+	)
+	unsupported_key :: "blk.1.ffn_down.weight"
+	unsupported_pair := unsupported_dtype.adapter.pairs[unsupported_key]
+	unsupported_pair.a_dtype = .Q4_0
+	unsupported_dtype.adapter.pairs[unsupported_key] = unsupported_pair
+	ex.recorded_slot = 4
+	ex.recorded_verify_width = 2
+	failure := lfm3_vk_set_lora(&ex, &unsupported_dtype.adapter, context.allocator)
+	testing.expect(t, failure != "", "unsupported quantized operand dtype must be rejected")
+	if failure != "" {
+		testing.expect(t, strings.contains(failure, "unsupported"), failure)
+		testing.expect(t, strings.contains(failure, "Q4_0"), failure)
+		delete(failure, context.allocator)
+	}
+	testing.expect_value(t, ex.recorded_slot, 4)
+	testing.expect_value(t, ex.recorded_verify_width, 2)
+	lfm3_vk_lora_test_compare(t, &m, &ex, &q8.adapter, tokens, "Q8_0 after unsupported dtype swap")
+
+	bad_block: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&bad_block)
+	defer lfm3_vk_lora_test_destroy_adapter(&bad_block)
+	lfm3_vk_lora_test_add_pair(
+		&bad_block, 1, "ffn_down.weight", 4, SYNTHETIC_EMBEDDING, SYNTHETIC_FF,
+		1.0, 127, .F16, .Q8_0,
+	)
+	failure = lfm3_vk_set_lora(&ex, &bad_block.adapter, context.allocator)
+	testing.expect(t, failure != "", "non-block-aligned Q8_0 B rows must be rejected")
+	if failure != "" {
+		testing.expect(t, strings.contains(failure, "whole Q8_0 blocks"), failure)
+		delete(failure, context.allocator)
+	}
+	lfm3_vk_lora_test_compare(t, &m, &ex, &q8.adapter, tokens, "Q8_0 after bad-block swap")
+
+	q4_f16: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&q4_f16, true, true, true, true, .Q4_K, .F16, 129, 32)
+	defer lfm3_vk_lora_test_destroy_adapter(&q4_f16)
+	if lfm3_vk_lora_test_set(t, &ex, &q4_f16.adapter, "Q4_K/F16 after Q8_0") {
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q4_f16.adapter, tokens, "Q4_K/F16 after Q8_0 decode")
+		failure = lfm3_vk_set_lora(&ex, &unsupported_dtype.adapter, context.allocator)
+		testing.expect(t, failure != "", "second unsupported swap must be rejected")
+		if failure != "" {
+			delete(failure, context.allocator)
+		}
+		lfm3_vk_lora_test_compare(
+			t, &m, &ex, &q4_f16.adapter, tokens, "Q4_K/F16 after rejected swap",
+		)
+	}
+
+	if !lfm3_vk_lora_test_set(t, &ex, nil, "clear") {
+		return
+	}
+	lfm3_vk_lora_test_compare(t, &m, &ex, nil, tokens, "base after quantized clear")
+
+	if base_ok {
+		after_bytes, after_ok := lfm3_vk_lora_test_download_weight_buffer(t, &ex, "final")
+		if after_ok {
+			defer delete(after_bytes)
+			testing.expect(t, slice.equal(base_bytes, after_bytes), "LoRA swaps modified the uploaded base weight bytes")
+		}
 	}
 }
 
@@ -631,9 +836,41 @@ test_lfm3_vk_lora_gate_up_fused_variants :: proc(t: ^testing.T) {
 	if lfm3_vk_lora_test_set(t, &ex, &up_only.adapter, "up only") {
 		lfm3_vk_lora_test_compare(t, &m, &ex, &up_only.adapter, tokens, "up only decode")
 	}
+
+	q4_f16: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&q4_f16)
+	defer lfm3_vk_lora_test_destroy_adapter(&q4_f16)
+	lfm3_vk_lora_test_add_pair(
+		&q4_f16, 0, "ffn_gate.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 101, .Q4_K, .F16,
+	)
+	lfm3_vk_lora_test_add_pair(
+		&q4_f16, 0, "ffn_up.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 103, .Q4_K, .F16,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &q4_f16.adapter, "gate/up Q4_K/F16") {
+		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 fused gate/up LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q4_f16.adapter, tokens, "gate/up Q4_K/F16 decode")
+	}
+
+	q8: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&q8)
+	defer lfm3_vk_lora_test_destroy_adapter(&q8)
+	lfm3_vk_lora_test_add_pair(
+		&q8, 0, "ffn_gate.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 107, .Q8_0, .Q8_0,
+	)
+	lfm3_vk_lora_test_add_pair(
+		&q8, 0, "ffn_up.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
+		1.5, 109, .Q8_0, .Q8_0,
+	)
+	if lfm3_vk_lora_test_set(t, &ex, &q8.adapter, "gate/up Q8_0") {
+		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 fused gate/up LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q8.adapter, tokens, "gate/up Q8_0 decode")
+	}
 }
 
-// The fused ShortConv in_proj-B path covers F32 and BF16 adapter operands,
+// The fused ShortConv in_proj-B path covers dense and quantized adapter operands,
 // while higher-rank adapters fall back to the general stage without changing
 // parity.
 @(test)
@@ -668,6 +905,22 @@ test_lfm3_vk_lora_in_proj_fused :: proc(t: ^testing.T) {
 		lfm3_vk_lora_test_compare(t, &m, &ex, &bf16_shortconv.adapter, tokens, "shortconv bf16 decode")
 	}
 
+	q4_f16_shortconv: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&q4_f16_shortconv, false, false, true, false, .Q4_K, .F16, 45, 32)
+	defer lfm3_vk_lora_test_destroy_adapter(&q4_f16_shortconv)
+	if lfm3_vk_lora_test_set(t, &ex, &q4_f16_shortconv.adapter, "shortconv Q4_K/F16") {
+		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 fused conv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q4_f16_shortconv.adapter, tokens, "shortconv Q4_K/F16 decode")
+	}
+
+	q8_shortconv: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_build(&q8_shortconv, false, false, true, false, .Q8_0, .Q8_0, 49, 32)
+	defer lfm3_vk_lora_test_destroy_adapter(&q8_shortconv)
+	if lfm3_vk_lora_test_set(t, &ex, &q8_shortconv.adapter, "shortconv Q8_0") {
+		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 fused conv LoRA pipeline")
+		lfm3_vk_lora_test_compare(t, &m, &ex, &q8_shortconv.adapter, tokens, "shortconv Q8_0 decode")
+	}
+
 	high_rank: LFM3_Vk_LoRA_Test_Adapter
 	lfm3_vk_lora_test_init_adapter(&high_rank)
 	defer lfm3_vk_lora_test_destroy_adapter(&high_rank)
@@ -693,12 +946,19 @@ test_lfm3_vk_lora_quantized_operand_validation :: proc(t: ^testing.T) {
 	}
 	defer lfm3_vk_destroy(&ex)
 
+	supported := [?]tensor.DType{.F32, .F16, .BF16, .Q4_K, .Q8_0}
+	for dtype in supported {
+		_, ok := lfm3_vk_lora_format(dtype)
+		testing.expectf(t, ok, "LFM3 Vulkan must accept operand dtype %v", dtype)
+	}
+	for dtype in ([]tensor.DType{.Q4_0, .Q5_K, .Q6_K}) {
+		_, ok := lfm3_vk_lora_format(dtype)
+		testing.expectf(t, !ok, "LFM3 Vulkan must reject operand dtype %v", dtype)
+	}
 	q4_format, q4_ok := lfm3_vk_lora_format(.Q4_K)
 	q8_format, q8_ok := lfm3_vk_lora_format(.Q8_0)
-	_, q4_0_ok := lfm3_vk_lora_format(.Q4_0)
 	testing.expect(t, q4_ok && q4_format == .Q4_K)
 	testing.expect(t, q8_ok && q8_format == .Q8_0)
-	testing.expect(t, !q4_0_ok)
 	testing.expect_value(t, lfm3_vk_lora_bytes(.Q4_K, quant.QK_K), size_of(quant.Block_Q4_K))
 	testing.expect_value(t, lfm3_vk_lora_bytes(.Q8_0, quant.QK8_0), quant.Q8_0_GPU_BLOCK_BYTES)
 
@@ -743,6 +1003,35 @@ test_lfm3_vk_lora_quantized_operand_validation :: proc(t: ^testing.T) {
 	); failure == "" {
 		testing.expect(t, false, "rank-32 Q4_K LFM3 B operand must fail row block validation")
 	} else {
+		testing.expect(t, strings.contains(failure, "whole Q4_K blocks"), failure)
+		delete(failure)
+	}
+
+	unsupported_dtype := pair
+	unsupported_dtype.a_dtype = .Q4_0
+	if failure := lfm3_vk_lora_validate_pair(
+		&ex, key, unsupported_dtype, context.allocator,
+	); failure == "" {
+		testing.expect(t, false, "unsupported Q4_0 LFM3 operand must fail")
+	} else {
+		testing.expect(t, strings.contains(failure, "unsupported Vulkan dtype"), failure)
+		testing.expect(t, strings.contains(failure, "Q4_0"), failure)
+		delete(failure)
+	}
+
+	bad_q8_b := pair
+	bad_q8_b.b_dtype = .Q8_0
+	bad_q8_b.rank = 4
+	bad_q8_b.b_raw = make([]u8, (SYNTHETIC_FF*4/quant.QK8_0)*size_of(quant.Block_Q8_0))
+	defer delete(bad_q8_b.b_raw)
+	bad_q8_b.b = make([]f32, SYNTHETIC_FF*4)
+	defer delete(bad_q8_b.b)
+	if failure := lfm3_vk_lora_validate_pair(
+		&ex, key, bad_q8_b, context.allocator,
+	); failure == "" {
+		testing.expect(t, false, "rank-4 Q8_0 LFM3 B operand must fail row block validation")
+	} else {
+		testing.expect(t, strings.contains(failure, "whole Q8_0 blocks"), failure)
 		delete(failure)
 	}
 }

@@ -3,12 +3,13 @@ import quant_decode;
 import subgroups;
 
 // LFM3 Vulkan LoRA delta in the adapter's stored operand dtype (F32, F16,
-// BF16). `a` computes `tmp[token, r] = A[r] . src[token]` with one workgroup
+// BF16, Q4_K, Q8_0). `a` computes `tmp[token, r] = A[r] . src[token]` with one workgroup
 // per (token, rank row), spreading the reduction across 64 coalesced lanes.
 // `b` accumulates `dst[token, row] += scale * B[row] . tmp[token]` with eight
 // lanes per row and up to eight tokens per workgroup so each B row is read
 // once per token tile. All offsets and row strides are bytes into the bound
-// buffers.
+// buffers. Quantized rows contain whole GPU blocks and decode through
+// `quant_decode`; everything accumulates in F32.
 
 [[layout(.Std430)]]
 struct Params {
@@ -163,10 +164,53 @@ fn pick4_f32(v0: f32, v1: f32, v2: f32, v3: f32, index: u32) -> f32 {
 	return v3;
 }
 
+// Compact operand row stride for the multi-target kernels, whose host contract
+// only enables the batched path for unpadded rows.
+fn operand_row_bytes(elements: u32) -> u32 {
+	const if FORMAT == .F32 {
+		return elements * 4;
+	} else const if FORMAT == .F16 || FORMAT == .BF16 {
+		return elements * 2;
+	} else const if FORMAT == .Q4_K {
+		return (elements / quant_decode::Q4K_BLOCK_ELEMENTS) * quant_decode::Q4K_BLOCK_BYTES;
+	} else {
+		return (elements / quant_decode::Q8_0_BLOCK_ELEMENTS) * quant_decode::Q8_0_BLOCK_BYTES;
+	}
+}
+
 fn dot_a_row(
 	a: &storage [array; _]u32, src: &storage [array; _]u32,
 	a_row: u32, src_row: u32, cols: u32, lane: u32,
 ) -> f32 {
+	const if FORMAT == .Q4_K {
+		let sum: f32 = 0.0;
+		let slices = (cols / quant_decode::Q4K_BLOCK_ELEMENTS) * 8;
+		for let slice: u32 = lane; slice < slices; slice += 64 {
+			let block = slice >> 3;
+			let vec = slice & 7;
+			sum += quant_decode::dot_q4_k_slice(
+				a,
+				a_row + block * quant_decode::Q4K_BLOCK_BYTES,
+				vec, src,
+				(src_row + block * quant_decode::Q4K_BLOCK_ELEMENTS) * 4,
+			);
+		}
+		return sum;
+	} else const if FORMAT == .Q8_0 {
+		let sum: f32 = 0.0;
+		let chunks = (cols / quant_decode::Q8_0_BLOCK_ELEMENTS) * 8;
+		for let chunk: u32 = lane; chunk < chunks; chunk += 64 {
+			let block = chunk >> 3;
+			let word = chunk & 7;
+			sum += quant_decode::dot_q8_0_block_word(
+				a,
+				a_row + block * quant_decode::Q8_0_BLOCK_BYTES,
+				word, src,
+				(src_row + block * quant_decode::Q8_0_BLOCK_ELEMENTS + word * 4) * 4,
+			);
+		}
+		return sum;
+	}
 	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
 	let chunks = cols / 4;
 	let tail_start = chunks * 4;
@@ -215,6 +259,50 @@ fn dot_a_row(
 		sum = std::fma(weight, std::uint_bits_to_float(src[src_row + c]), sum);
 	}
 	return sum;
+}
+
+fn b_quant_acc(
+	weights: &storage [array; _]u32, tmp: &storage [array; _]u32,
+	b_row: u32, tmp_base: u32, tmp_stride: u32, rank: u32,
+	lane_unit: u32, live: u32,
+) -> [array; 8]f32 {
+	let acc: [array; 8]f32;
+	const for let t: u32 = 0; t < 8; t += 1 {
+		acc[t] = 0.0;
+	}
+	const if FORMAT == .Q4_K {
+		let slices = (rank / quant_decode::Q4K_BLOCK_ELEMENTS) * 8;
+		for let slice: u32 = lane_unit; slice < slices; slice += 8 {
+			let block = slice >> 3;
+			let vec = slice & 7;
+			let block_byte = b_row + block * quant_decode::Q4K_BLOCK_BYTES;
+			let x_block = tmp_base + block * quant_decode::Q4K_BLOCK_ELEMENTS * 4;
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					acc[t] += quant_decode::dot_q4_k_slice(
+						weights, block_byte, vec, tmp, x_block + t * tmp_stride,
+					);
+				}
+			}
+		}
+	} else const if FORMAT == .Q8_0 {
+		let chunks = (rank / quant_decode::Q8_0_BLOCK_ELEMENTS) * 8;
+		for let chunk: u32 = lane_unit; chunk < chunks; chunk += 8 {
+			let block = chunk >> 3;
+			let word = chunk & 7;
+			let block_byte = b_row + block * quant_decode::Q8_0_BLOCK_BYTES;
+			let x_word = tmp_base +
+				(block * quant_decode::Q8_0_BLOCK_ELEMENTS + word * 4) * 4;
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					acc[t] += quant_decode::dot_q8_0_block_word(
+						weights, block_byte, word, tmp, x_word + t * tmp_stride,
+					);
+				}
+			}
+		}
+	}
+	return acc;
 }
 
 fn reduce_b_acc(
@@ -320,9 +408,8 @@ fn a_multi(cs: MultiABindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let token = group / rank;
 	let r = group - token * rank;
 	let cols = cs.pc.cols;
-	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
 	let a_offset = pick4(cs.pc.a_off0, cs.pc.a_off1, cs.pc.a_off2, cs.pc.a_off3, target);
-	let a_stride = cols * elem_bytes;
+	let a_stride = operand_row_bytes(cols);
 	let tmp_offset = pick4(cs.pc.tmp_off0, cs.pc.tmp_off1, cs.pc.tmp_off2, cs.pc.tmp_off3, target);
 	let a_row = a_offset + r * a_stride;
 	let src_row = (cs.pc.src_offset >> 2) + token * (cs.pc.src_stride >> 2);
@@ -347,8 +434,30 @@ fn b(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let rank = cs.pc.rank;
 	let live = tokens - token_base > 8 ? 8 : tokens - token_base;
 	let row = std::min(row_base, rows - 1);
-	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
 	let b_row = cs.pc.b_offset + row * cs.pc.b_stride;
+	const if FORMAT == .Q4_K || FORMAT == .Q8_0 {
+		let tmp_base_bytes = cs.pc.tmp_offset + token_base * cs.pc.tmp_stride;
+		let acc = b_quant_acc(
+			&cs.b, &cs.tmp, b_row, tmp_base_bytes, cs.pc.tmp_stride,
+			rank, lane_unit, live,
+		);
+		let reduced = reduce_b_acc(acc, lane, lane_unit, live, &scratch);
+		thread if lane_unit == 0 && row_base < rows {
+			let dst_base = (cs.pc.dst_offset >> 2) + token_base * (cs.pc.dst_stride >> 2) + row_base;
+			let dst_stride_words = cs.pc.dst_stride >> 2;
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					if cs.pc.overwrite != 0 {
+						cs.dst[dst_base + t * dst_stride_words] = cs.pc.scale * reduced[t];
+					} else {
+						cs.dst[dst_base + t * dst_stride_words] += cs.pc.scale * reduced[t];
+					}
+				}
+			}
+		}
+		return;
+	}
+	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
 	let tmp_base = (cs.pc.tmp_offset >> 2) + token_base * (cs.pc.tmp_stride >> 2);
 	let tmp_stride = cs.pc.tmp_stride >> 2;
 	if live == 1 {
@@ -462,11 +571,33 @@ fn b_multi(cs: MultiBBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scale = pick4_f32(cs.pc.scale0, cs.pc.scale1, cs.pc.scale2, cs.pc.scale3, target);
 	let tokens = cs.pc.tokens;
 	let rank = cs.pc.rank;
-	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
-	let b_stride = rank * elem_bytes;
+	let b_stride = operand_row_bytes(rank);
 	let live = tokens - token_base > 8 ? 8 : tokens - token_base;
 	let row = std::min(row_base, rows - 1);
 	let b_row = b_offset + row * b_stride;
+	const if FORMAT == .Q4_K || FORMAT == .Q8_0 {
+		let tmp_base_bytes = tmp_offset + token_base * cs.pc.tmp_stride;
+		let acc = b_quant_acc(
+			&cs.b, &cs.tmp, b_row, tmp_base_bytes, cs.pc.tmp_stride,
+			rank, lane_unit, live,
+		);
+		let reduced = reduce_b_acc(acc, lane, lane_unit, live, &scratch);
+		thread if lane_unit == 0 && row_base < rows {
+			let dst_base = (dst_offset >> 2) + token_base * (dst_stride >> 2) + row_base;
+			let dst_stride_words = dst_stride >> 2;
+			const for let t: u32 = 0; t < 8; t += 1 {
+				if t < live {
+					if cs.pc.overwrite != 0 {
+						cs.dst[dst_base + t * dst_stride_words] = scale * reduced[t];
+					} else {
+						cs.dst[dst_base + t * dst_stride_words] += scale * reduced[t];
+					}
+				}
+			}
+		}
+		return;
+	}
+	let elem_bytes: u32 = FORMAT == .F32 ? 4 : 2;
 	let tmp_base = (tmp_offset >> 2) + token_base * (cs.pc.tmp_stride >> 2);
 	let tmp_stride = cs.pc.tmp_stride >> 2;
 	if live == 1 {
