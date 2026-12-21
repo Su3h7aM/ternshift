@@ -2765,10 +2765,6 @@ test_qwen4_vk_hybrid_kv_capacity_growth :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 5000, 256000, ROW, 6000*ROW, true), 8192)
 	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 4097, 256000, ROW, 2*ROW*1024, true), 8192)
 
-	// The QSA scratch capacity is capped: a 256k ceiling sizes the scratch
-	// for the cap, not for a quarter million rows.
-	testing.expect_value(t, qwen4_vk_hybrid_kv_scratch_capacity(256000), QWEN4_VK_HYBRID_KV_CAPACITY_MAX)
-	testing.expect_value(t, qwen4_vk_hybrid_kv_scratch_capacity(4096), 4096)
 }
 
 // test_qwen4_vk_hybrid_gpu_router_budget_and_fallback pins the VRAM budget

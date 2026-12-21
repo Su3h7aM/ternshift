@@ -1030,9 +1030,9 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	q_dim := cfg.head_count*cfg.key_length
 	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
-	// Sized for the physical capacity (capped): the logical ceiling may be
-	// far larger, and the selection only reads the attended window.
-	capacity := qwen4_vk_hybrid_kv_scratch_capacity(executor.trunk_bind.max_seq)
+	// Sized for the physical capacity: QSA scores every visible pool before
+	// selecting top-k, so the scratch must cover the whole bound capacity.
+	capacity := executor.trunk_bind.max_seq
 	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, capacity, max_tok)
 	verify_max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(capacity, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
 	verify_split_words := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * verify_max_splits * cfg.head_count * (cfg.key_length + 2)

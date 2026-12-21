@@ -186,12 +186,6 @@ QWEN4_VK_HYBRID_KV_INITIAL_ROWS :: 4096
 // doubled cache does not fit beside the resident experts.
 QWEN4_VK_HYBRID_KV_GROW_ALIGN_ROWS :: 4096
 
-// QWEN4_VK_HYBRID_KV_CAPACITY_MAX bounds the physical capacity the QSA scratch
-// (scores and token list) scales with. The selection reads only the attended
-// window (top-k plus one pool), so a scratch larger than this buys nothing;
-// KV/indexer storage itself still grows to the logical ceiling.
-QWEN4_VK_HYBRID_KV_CAPACITY_MAX :: 65536
-
 // QWEN4_VK_HYBRID_STAMP_COUNT is the GPU timestamp slots written into every
 // trunk command buffer: submission start, after combine + post-inject, after
 // the dense block (or head mixer) and at the end (after the LM head GEMV).
@@ -3840,14 +3834,6 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	return
 }
 
-// qwen4_vk_hybrid_kv_scratch_capacity is the capacity the QSA score/list
-// scratch scales with: the physical capacity, capped, because the selection
-// only ever reads the attended window.
-@(private)
-qwen4_vk_hybrid_kv_scratch_capacity :: proc(capacity: int) -> int {
-	return min(capacity, QWEN4_VK_HYBRID_KV_CAPACITY_MAX)
-}
-
 // qwen4_vk_hybrid_kv_initial_rows is the first physical KV capacity for a
 // logical ceiling of `max_seq` and an explicit request of `requested` rows
 // (zero selects the default), clamped into `1 .. max_seq`.
@@ -4070,7 +4056,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	if executor.trunk_enabled {
 		_, state_bytes = qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment)
 		chunk := qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
-		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, qwen4_vk_hybrid_kv_scratch_capacity(executor.kv_initial_rows), chunk)
+		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, executor.kv_initial_rows, chunk)
 		scratch_slots := max(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride), 1)
 		batch_reserve := saturating_add(qwen4_vk_hybrid_batch_reserve_bytes(chunk), u64(scratch_slots)*executor.slab_stride)
 		batch_reserve = saturating_add(batch_reserve, u64(score_words)*size_of(f32) + u64(list_words)*size_of(u32))
@@ -6857,44 +6843,48 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		}
 	}
 	// New packed buffers; old ones stay alive until the prefix is copied.
+	// Any failure below destroys every temporary and keeps the accounting
+	// balanced (sizes are captured before destruction zeroes the structs).
 	new_k, new_v, new_idx, new_pool: vk.Buffer
+	discard_new :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, buffers: ..^vk.Buffer) {
+		for buffer in buffers {
+			size := buffer.size
+			vk.destroy_buffer(&executor.ctx, buffer)
+			executor.vram_accounted_bytes -= size
+		}
+	}
 	usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &new_k, new_sizes[.K].bytes, .Device_Local, usage); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &new_v, new_sizes[.V].bytes, .Device_Local, usage); err != .None {
-		vk.destroy_buffer(&executor.ctx, &new_k)
-		executor.vram_accounted_bytes -= new_k.size
+		discard_new(executor, &new_k)
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &new_idx, new_sizes[.Index_Raw].bytes, .Device_Local, usage); err != .None {
-		vk.destroy_buffer(&executor.ctx, &new_k)
-		executor.vram_accounted_bytes -= new_k.size
-		vk.destroy_buffer(&executor.ctx, &new_v)
-		executor.vram_accounted_bytes -= new_v.size
+		discard_new(executor, &new_k, &new_v)
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &new_pool, new_sizes[.Index_Pool].bytes, .Device_Local, usage); err != .None {
-		vk.destroy_buffer(&executor.ctx, &new_k)
-		executor.vram_accounted_bytes -= new_k.size
-		vk.destroy_buffer(&executor.ctx, &new_v)
-		executor.vram_accounted_bytes -= new_v.size
-		vk.destroy_buffer(&executor.ctx, &new_idx)
-		executor.vram_accounted_bytes -= new_idx.size
+		discard_new(executor, &new_k, &new_v, &new_idx)
 		return err
 	}
 	// Zero the tails so unwritten rows read as empty caches; the live
 	// prefix (including the pooled indexer keys) is copied over them next.
 	if err := vk.zero_buffer(&executor.ctx, &new_k); err != .None {
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if err := vk.zero_buffer(&executor.ctx, &new_v); err != .None {
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if err := vk.zero_buffer(&executor.ctx, &new_idx); err != .None {
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if err := vk.zero_buffer(&executor.ctx, &new_pool); err != .None {
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if copy_err := qwen4_vk_hybrid_copy_kv_prefix(
@@ -6903,24 +6893,11 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		new_sizes[.K].stride, new_sizes[.Index_Raw].stride, new_sizes[.Index_Pool].stride,
 		old_capacity, filled,
 	); copy_err != .None {
-		vk.destroy_buffer(&executor.ctx, &new_k)
-		executor.vram_accounted_bytes -= new_k.size
-		vk.destroy_buffer(&executor.ctx, &new_v)
-		executor.vram_accounted_bytes -= new_v.size
-		vk.destroy_buffer(&executor.ctx, &new_idx)
-		executor.vram_accounted_bytes -= new_idx.size
-		vk.destroy_buffer(&executor.ctx, &new_pool)
-		executor.vram_accounted_bytes -= new_pool.size
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
 		return copy_err
 	}
-	vk.destroy_buffer(&executor.ctx, &bind.k_cache)
-	executor.vram_accounted_bytes -= bind.k_cache.size
-	vk.destroy_buffer(&executor.ctx, &bind.v_cache)
-	executor.vram_accounted_bytes -= bind.v_cache.size
-	vk.destroy_buffer(&executor.ctx, &bind.idx_raw)
-	executor.vram_accounted_bytes -= bind.idx_raw.size
-	vk.destroy_buffer(&executor.ctx, &bind.idx_pool)
-	executor.vram_accounted_bytes -= bind.idx_pool.size
+	// Capture sizes before destruction zeroes the handles' accounting.
+	discard_new(executor, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool)
 	bind.k_cache = new_k
 	bind.v_cache = new_v
 	bind.idx_raw = new_idx
@@ -6930,8 +6907,9 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	bind.idx_pool_stride = new_sizes[.Index_Pool].stride
 	bind.max_seq = capacity
 	// Rewrite the QSA descriptor ranges in place: the sets keep their
-	// allocation, only the K/V/indexer windows move. Bindings 5, 6 and 8
-	// are K, V and the raw indexer keys; 11 is the pooled indexer keys.
+	// allocation, only the K/V/indexer windows move. In the 16-binding
+	// set K is 5, V is 6, the raw indexer keys are 8 (7 is the indexer's
+	// query buffer, untouched), and the pooled keys are 11.
 	for layer in 0 ..< len(executor.layers) {
 		block := &executor.weights.blocks[layer]
 		if block.kind == .Recurrent {
@@ -6939,12 +6917,18 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		}
 		layer_data := &executor.layers[layer]
 		slot := u64(layer_data.attn_slot)
-		ranges := [3]vk.Buffer_Range{
+		kv_ranges := [2]vk.Buffer_Range{
 			{buffer = &bind.k_cache, offset = slot*bind.k_stride, size = new_sizes[.K].layer_bytes},
 			{buffer = &bind.v_cache, offset = slot*bind.k_stride, size = new_sizes[.K].layer_bytes},
+		}
+		if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, kv_ranges[:], 5); err != .None {
+			bind.poisoned = true
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		idx_ranges := [1]vk.Buffer_Range{
 			{buffer = &bind.idx_raw, offset = slot*bind.idx_raw_stride, size = new_sizes[.Index_Raw].layer_bytes},
 		}
-		if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, ranges[:], 5); err != .None {
+		if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, idx_ranges[:], 8); err != .None {
 			bind.poisoned = true
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
