@@ -15,15 +15,6 @@ import tensor "../tensor"
 import vk "../vk"
 
 @(private)
-qwen4_mtp_vk_lora_test_max_diff :: proc(a, b: []f32) -> f32 {
-	worst: f32
-	for value, index in a {
-		worst = max(worst, math.abs(value-b[index]))
-	}
-	return worst
-}
-
-@(private)
 qwen4_mtp_vk_lora_test_finite :: proc(values: []f32) -> bool {
 	for value in values {
 		if math.is_nan(value) || math.is_inf(value) {
@@ -52,12 +43,12 @@ qwen4_mtp_vk_lora_test_reject :: proc(
 	bad.user_scale = 1
 	if !testing.expectf(
 		t, qwen4_lora_test_add_pair(&bad, name, rank, rows, cols, 1, .F32, .F32, 0),
-		"add rejected adapter tin %s", name,
+		"add rejected adapter target %s", name,
 	) {
-		qwen4_lora_test_adapter_destroy(&bad)
+		lora_test_adapter_destroy(&bad)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&bad)
+	defer lora_test_adapter_destroy(&bad)
 	failure := qwen4_vk_lora_validate_adapter(weights, &bad, 8, context.allocator)
 	testing.expectf(
 		t, failure != "" && strings.contains(failure, want),
@@ -73,25 +64,7 @@ test_qwen4_vk_lora_mtp_targets_geometry_and_validation :: proc(t: ^testing.T) {
 	tiny: Qwen4_LoRA_Test_Tiny_Weights
 	qwen4_mtp_vk_lora_test_ready_tiny(&tiny)
 	cfg := &tiny.weights.cfg
-	if !testing.expect(t, qwen4_mtp_lora_model_ready(cfg), "MTP-ready tiny config must be accepted") {
-		return
-	}
-	for target in Qwen4_Mtp_LoRA_Target {
-		suffix := qwen4_mtp_lora_target_suffix(target)
-		parsed_suffix, suffix_ok := qwen4_mtp_lora_target_from_suffix(suffix)
-		testing.expect(t, suffix_ok && parsed_suffix == target)
-		name := fmt.tprintf("blk.%d.%s", cfg.trunk_block_count, suffix)
-		layer, parsed, ok := qwen4_mtp_lora_parse_target_name(name)
-		testing.expect(t, ok)
-		testing.expect_value(t, layer, cfg.trunk_block_count)
-		testing.expect_value(t, parsed, target)
-	}
 	testing.expect(t, !qwen4_mtp_lora_model_ready(nil))
-	saved_nextn := cfg.nextn_predict_layers
-	cfg.nextn_predict_layers = 0
-	testing.expect(t, !qwen4_mtp_lora_model_ready(cfg))
-	cfg.nextn_predict_layers = saved_nextn
-
 	width := cfg.embedding_length
 	hidden := cfg.hc_count*width
 	eh_rows, eh_cols, eh_ok := qwen4_mtp_lora_target_geometry(cfg, .Eh_Proj)
@@ -100,35 +73,6 @@ test_qwen4_vk_lora_mtp_targets_geometry_and_validation :: proc(t: ^testing.T) {
 	testing.expect(t, down_ok && down_rows == cfg.hc_low_rank && down_cols == hidden)
 	up_rows, up_cols, up_ok := qwen4_mtp_lora_target_geometry(cfg, .Hc_Head_Up)
 	testing.expect(t, up_ok && up_rows == hidden && up_cols == cfg.hc_low_rank)
-
-	adapter: LoRA_Adapter
-	adapter.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
-	formats := [3]tensor.DType{.F32, .F16, .BF16}
-	for target, index in ([3]Qwen4_Mtp_LoRA_Target{.Eh_Proj, .Hc_Head_Down, .Hc_Head_Up}) {
-		rows, cols, ok := qwen4_mtp_lora_target_geometry(cfg, target)
-		if !testing.expect(t, ok) {
-			return
-		}
-		name := fmt.tprintf("blk.%d.%s", cfg.trunk_block_count, qwen4_mtp_lora_target_suffix(target))
-		if !testing.expect(t, qwen4_lora_test_add_pair(
-			&adapter, name, 2, rows, cols, 0.5,
-			formats[index%3], formats[(index+1)%3], f32(index),
-		)) {
-			return
-		}
-	}
-	if !testing.expect(t, qwen4_lora_test_add_pair(
-		&adapter, "output.weight", 2,
-		tiny.weights.output.rows, tiny.weights.output.cols, 0.5, .BF16, .F32, 5,
-	)) {
-		return
-	}
-	if failure := qwen4_vk_lora_validate_adapter(&tiny.weights, &adapter, 8, context.allocator); failure != "" {
-		testing.expectf(t, false, "supported MTP adapter must validate: %s", failure)
-		delete(failure, context.allocator)
-		return
-	}
 
 	mtp_layer := cfg.trunk_block_count
 	norm_names := [?]string{
@@ -194,66 +138,30 @@ test_qwen4_vk_lora_mtp_targets_geometry_and_validation :: proc(t: ^testing.T) {
 		"does not match base",
 	)
 
-	bad_dtype: LoRA_Adapter
-	bad_dtype.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&bad_dtype)
 	name_eh := fmt.tprintf("blk.%d.nextn.eh_proj.weight", mtp_layer)
-	if !testing.expect(t, qwen4_lora_test_add_pair(
-		&bad_dtype, name_eh, 2, eh_rows, eh_cols, 0.5, .F32, .F32, 0,
-	)) {
-		return
-	}
-	pair := bad_dtype.pairs[name_eh]
-	pair.a_dtype = .Q4_0
-	bad_dtype.pairs[name_eh] = pair
-	failure := qwen4_vk_lora_validate_adapter(&tiny.weights, &bad_dtype, 8, context.allocator)
-	testing.expectf(
-		t, failure != "" && strings.contains(failure, "unsupported dtype"),
-		"MTP Q4_0 A operand must fail with unsupported dtype, got %q", failure,
-	)
-	if failure != "" {
-		delete(failure, context.allocator)
-	}
-	pair.a_dtype = .Q8_0
-	bad_dtype.pairs[name_eh] = pair
-	failure = qwen4_vk_lora_validate_adapter(&tiny.weights, &bad_dtype, 8, context.allocator)
-	testing.expectf(
-		t, failure != "" && strings.contains(failure, "whole number of blocks"),
-		"MTP Q8_0 A operand on unaligned cols must fail row-block validation, got %q", failure,
-	)
-	if failure != "" {
-		delete(failure, context.allocator)
-	}
-
-	bad_scale: LoRA_Adapter
-	bad_scale.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&bad_scale)
-	if qwen4_lora_test_add_pair(&bad_scale, name_eh, 2, eh_rows, eh_cols, 0, .F32, .F32, 0) {
-		failure = qwen4_vk_lora_validate_adapter(&tiny.weights, &bad_scale, 8, context.allocator)
-		testing.expectf(
-			t, failure != "" && strings.contains(failure, "invalid scale"),
-			"zero MTP pair scale must fail, got %q", failure,
-		)
+	for bad_case in ([]struct {dtype: tensor.DType, scale: f32, layers: int, want: string}{
+		{.Q4_0, 0.5, 1, "unsupported dtype"},
+		{.Q8_0, 0.5, 1, "whole number of blocks"},
+		{.F32, 0, 1, "invalid scale"},
+		{.F32, 0.5, 0, "declares no MTP draft block"},
+	}) {
+		cfg.nextn_predict_layers = bad_case.layers
+		bad := LoRA_Adapter{user_scale = 1}
+		defer lora_test_adapter_destroy(&bad)
+		if !testing.expect(t, qwen4_lora_test_add_pair(
+			&bad, name_eh, 2, eh_rows, eh_cols, bad_case.scale, .F32, .F32, 0,
+		)) {
+			return
+		}
+		pair := bad.pairs[name_eh]
+		pair.a_dtype = bad_case.dtype
+		bad.pairs[name_eh] = pair
+		failure := qwen4_vk_lora_validate_adapter(&tiny.weights, &bad, 8, context.allocator)
+		testing.expectf(t, strings.contains(failure, bad_case.want), "expected %q, got %q", bad_case.want, failure)
 		if failure != "" {
 			delete(failure, context.allocator)
 		}
 	}
-
-	bad_unready: LoRA_Adapter
-	bad_unready.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&bad_unready)
-	cfg.nextn_predict_layers = 0
-	if qwen4_lora_test_add_pair(&bad_unready, name_eh, 2, eh_rows, eh_cols, 0.5, .F32, .F32, 0) {
-		failure = qwen4_vk_lora_validate_adapter(&tiny.weights, &bad_unready, 8, context.allocator)
-		testing.expectf(
-			t, failure != "" && strings.contains(failure, "declares no MTP draft block"),
-			"unready MTP model must reject MTP target, got %q", failure,
-		)
-		if failure != "" {
-			delete(failure, context.allocator)
-		}
-	}
-	cfg.nextn_predict_layers = saved_nextn
 }
 
 @(test)
@@ -750,6 +658,79 @@ qwen4_mtp_vk_lora_test_output_full_parity :: proc(
 	return true
 }
 
+@(private)
+qwen4_mtp_vk_lora_test_set_runtime :: proc(
+	t: ^testing.T,
+	ctx: ^vk.Compute_Context,
+	rt: ^Qwen4_Vk_LoRA_Runtime,
+	weights: ^Qwen4_Weights,
+	adapter: ^LoRA_Adapter,
+	max_tokens: int,
+) -> bool {
+	failure := qwen4_vk_lora_runtime_set(ctx, rt, weights, adapter, max_tokens, context.allocator)
+	if failure != "" {
+		defer delete(failure, context.allocator)
+		return testing.expectf(t, false, "MTP runtime set: %s", failure)
+	}
+	return true
+}
+
+@(private)
+qwen4_mtp_vk_lora_test_rollback :: proc(
+	t: ^testing.T,
+	ctx: ^vk.Compute_Context,
+	rt: ^Qwen4_Vk_LoRA_Runtime,
+	weights: ^Qwen4_Weights,
+	pending: ^vk.Command_Resources,
+	cases: []struct {name: string, rows, cols: int},
+	executor: ^Qwen4_Vk_Hybrid_Executor = nil,
+) -> bool {
+	snapshot := rt^
+	command, err := vk.cmd_begin_reuse(ctx, pending)
+	if !testing.expect_value(t, err, vk.Vk_Error.None) ||
+	   !testing.expect_value(t, vk.cmd_end_and_submit_reuse(ctx, &command, pending), vk.Vk_Error.None) {
+		return false
+	}
+	testing.expect(t, pending.in_flight)
+	pending_reuse := pending.reuse_count
+	pipelines_created := ctx.pipelines_created
+	for bad_case in cases {
+		bad := LoRA_Adapter{user_scale = 1}
+		defer lora_test_adapter_destroy(&bad)
+		if !testing.expect(t, qwen4_lora_test_add_pair(
+			&bad, bad_case.name, 2, bad_case.rows, bad_case.cols, 0.5, .F32, .F32, 0,
+		)) {
+			return false
+		}
+		failure: string
+		if executor != nil {
+			failure = qwen4_vk_hybrid_set_lora(executor, &bad, context.allocator)
+		} else {
+			failure = qwen4_vk_lora_runtime_set(ctx, rt, weights, &bad, 8, context.allocator)
+		}
+		if !testing.expectf(t, failure != "", "bad MTP swap %s must fail", bad_case.name) {
+			return false
+		}
+		delete(failure, context.allocator)
+		testing.expect(t, qwen4_vk_lora_mtp_target_active(rt, .Eh_Proj))
+		testing.expect(t, qwen4_vk_lora_trunk_active(rt))
+		testing.expect_value(t, rt.storage.handle, snapshot.storage.handle)
+		testing.expect_value(t, rt.tmp.handle, snapshot.tmp.handle)
+		testing.expect_value(t, rt.pair_count, snapshot.pair_count)
+		testing.expect_value(t, rt.generation, snapshot.generation)
+		testing.expect_value(t, rt.pipelines_loaded, snapshot.pipelines_loaded)
+		testing.expect_value(t, rt.mtp.active, snapshot.mtp.active)
+		for index in 0 ..< QWEN4_MTP_LORA_TARGET_COUNT {
+			testing.expect_value(t, rt.mtp.entries[index], snapshot.mtp.entries[index])
+		}
+		testing.expect_value(t, rt.output, snapshot.output)
+		testing.expect(t, pending.in_flight)
+		testing.expect_value(t, pending.reuse_count, pending_reuse)
+		testing.expect_value(t, ctx.pipelines_created, pipelines_created)
+	}
+	return true
+}
+
 @(test)
 test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 	tiny: Qwen4_LoRA_Test_Tiny_Weights
@@ -766,36 +747,14 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 	}
 
 	adapter_a: LoRA_Adapter
-	adapter_a.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter_a)
-	formats := [3]tensor.DType{.F32, .F16, .BF16}
+	defer lora_test_adapter_destroy(&adapter_a)
 	cfg := &tiny.weights.cfg
-	for target, index in ([3]Qwen4_Mtp_LoRA_Target{.Eh_Proj, .Hc_Head_Down, .Hc_Head_Up}) {
-		rows, cols, geometry_ok := qwen4_mtp_lora_target_geometry(cfg, target)
-		if !testing.expect(t, geometry_ok) {
-			return
-		}
-		name := fmt.tprintf("blk.%d.%s", cfg.trunk_block_count, qwen4_mtp_lora_target_suffix(target))
-		if !testing.expect(t, qwen4_lora_test_add_pair(
-			&adapter_a, name, 2, rows, cols, 0.75,
-			formats[index%3], formats[(index+1)%3], f32(index),
-		)) {
-			return
-		}
-	}
-	if !testing.expect(t, qwen4_lora_test_add_pair(
-		&adapter_a, "output.weight", 2,
-		tiny.weights.output.rows, tiny.weights.output.cols, 0.75, .BF16, .F16, 7,
-	)) {
+	if !testing.expect(t, qwen4_mtp_vk_lora_test_add_pairs(&adapter_a, cfg, tiny.weights.output, 0.75, true)) {
 		return
 	}
 
 	rt: Qwen4_Vk_LoRA_Runtime
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &tiny.weights, &adapter_a, 8, context.allocator,
-	); failure != "" {
-		testing.expectf(t, false, "MTP runtime set: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &tiny.weights, &adapter_a, 8) {
 		return
 	}
 	defer qwen4_vk_lora_runtime_destroy(&rt)
@@ -828,7 +787,7 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 	// Output-only adapters do not activate MTP targets and do affect the trunk.
 	output_only: LoRA_Adapter
 	output_only.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&output_only)
+	defer lora_test_adapter_destroy(&output_only)
 	if !testing.expect(t, qwen4_lora_test_add_pair(
 		&output_only, "output.weight", 2,
 		tiny.weights.output.rows, tiny.weights.output.cols, 0.5, .F32, .F32, 0,
@@ -836,11 +795,7 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 		return
 	}
 	rt_output: Qwen4_Vk_LoRA_Runtime
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt_output, &tiny.weights, &output_only, 8, context.allocator,
-	); failure != "" {
-		delete(failure, context.allocator)
-		testing.expect(t, false, "output-only runtime set must succeed")
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt_output, &tiny.weights, &output_only, 8) {
 		return
 	} else {
 		defer qwen4_vk_lora_runtime_destroy(&rt_output)
@@ -851,61 +806,17 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 
 	// Failed swaps leave the runtime, generation, pipelines and pending queue
 	// untouched.
-	snapshot := rt
 	pending: vk.Command_Resources
-	pending_cmd, pending_begin_err := vk.cmd_begin_reuse(&ctx, &pending)
-	if !testing.expect_value(t, pending_begin_err, vk.Vk_Error.None) {
-		return
-	}
-	if !testing.expect_value(t, vk.cmd_end_and_submit_reuse(&ctx, &pending_cmd, &pending), vk.Vk_Error.None) {
-		return
-	}
-	testing.expect(t, pending.in_flight)
-	pending_reuse := pending.reuse_count
-	pipelines_created := ctx.pipelines_created
 	defer {
 		_ = vk.cmd_wait_reuse(&ctx, &pending)
 		_ = vk.destroy_command_resources(&ctx, &pending)
 	}
-	bad_cases := [3]struct {
-		name: string,
-		rank: int,
-		rows: int,
-		cols: int,
-	}{
-		{"blk.2.nextn.hnorm.weight", 2, 2, 2},
-		{"blk.2.ssm_conv1d.weight", 2, 2, 2},
-		{"blk.2.nextn.eh_proj.weight", 2, cfg.embedding_length, 2*cfg.embedding_length+1},
-	}
-	for test_case in bad_cases {
-		bad: LoRA_Adapter
-		bad.user_scale = 1
-		if !testing.expect(t, qwen4_lora_test_add_pair(
-			&bad, test_case.name, test_case.rank, test_case.rows, test_case.cols,
-			0.5, .F32, .F32, 0,
-		)) {
-			qwen4_lora_test_adapter_destroy(&bad)
-			return
-		}
-		failure := qwen4_vk_lora_runtime_set(&ctx, &rt, &tiny.weights, &bad, 8, context.allocator)
-		testing.expectf(t, failure != "", "bad MTP swap %s must fail", test_case.name)
-		if failure != "" {
-			delete(failure, context.allocator)
-		}
-		qwen4_lora_test_adapter_destroy(&bad)
-		testing.expect_value(t, rt.storage.handle, snapshot.storage.handle)
-		testing.expect_value(t, rt.tmp.handle, snapshot.tmp.handle)
-		testing.expect_value(t, rt.pair_count, snapshot.pair_count)
-		testing.expect_value(t, rt.generation, snapshot.generation)
-		testing.expect_value(t, rt.pipelines_loaded, snapshot.pipelines_loaded)
-		testing.expect_value(t, rt.mtp.active, snapshot.mtp.active)
-		for index in 0 ..< QWEN4_MTP_LORA_TARGET_COUNT {
-			testing.expect_value(t, rt.mtp.entries[index], snapshot.mtp.entries[index])
-		}
-		testing.expect_value(t, rt.output, snapshot.output)
-		testing.expect(t, pending.in_flight)
-		testing.expect_value(t, pending.reuse_count, pending_reuse)
-		testing.expect_value(t, ctx.pipelines_created, pipelines_created)
+	if !qwen4_mtp_vk_lora_test_rollback(t, &ctx, &rt, &tiny.weights, &pending, {
+		{"blk.2.nextn.hnorm.weight", 2, 2},
+		{"blk.2.ssm_conv1d.weight", 2, 2},
+		{"blk.2.nextn.eh_proj.weight", cfg.embedding_length, 2*cfg.embedding_length+1},
+	}) {
+		return
 	}
 	// The preserved runtime still applies adapter A's delta after a failed swap.
 	if !qwen4_mtp_vk_lora_test_apply_mtp_parity(t, &ctx, &rt, &adapter_a, cfg, .Eh_Proj) {
@@ -916,7 +827,7 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 	// when the new adapter only targets Eh_Proj.
 	adapter_b: LoRA_Adapter
 	adapter_b.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter_b)
+	defer lora_test_adapter_destroy(&adapter_b)
 	eh_rows, eh_cols, eh_ok := qwen4_mtp_lora_target_geometry(cfg, .Eh_Proj)
 	if !testing.expect(t, eh_ok) {
 		return
@@ -928,11 +839,7 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 	}
 	old_generation := rt.generation
 	old_storage := rt.storage.handle
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &tiny.weights, &adapter_b, 8, context.allocator,
-	); failure != "" {
-		testing.expectf(t, false, "valid MTP swap: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &tiny.weights, &adapter_b, 8) {
 		return
 	}
 	testing.expect_value(t, rt.generation, old_generation+1)
@@ -962,11 +869,7 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 
 	// Swap clears the old output target; cache identity changes until reset.
 	generation_before := rt.generation
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &tiny.weights, &adapter_a, 8, context.allocator,
-	); failure != "" {
-		delete(failure, context.allocator)
-		testing.expect(t, false, "swap back to MTP adapter A must succeed")
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &tiny.weights, &adapter_a, 8) {
 		return
 	}
 	testing.expect_value(t, rt.generation, generation_before+1)
@@ -982,11 +885,7 @@ test_qwen4_vk_lora_mtp_runtime_parity_and_rollback :: proc(t: ^testing.T) {
 
 	// Clearing the runtime invalidates a populated cache, but an empty cache
 	// adopts the cleared generation.
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &tiny.weights, nil, 8, context.allocator,
-	); failure != "" {
-		delete(failure, context.allocator)
-		testing.expect(t, false, "clearing MTP runtime must succeed")
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &tiny.weights, nil, 8) {
 		return
 	}
 	testing.expect(t, !qwen4_vk_lora_active(&rt))
@@ -1114,26 +1013,14 @@ qwen4_mtp_vk_lora_test_build_block :: proc(
 	token_embd = qwen4_mtp_vk_lora_test_view(data, offset, cfg.vocab_size, width, 1e-2, 0, 32, fill)
 
 	if infos != nil {
-		for index in 0 ..< 3 {
-			infos[index] = gguf.Tensor{}
-			infos[index].type = .F32
-			infos[index].n_dims = 3
+		for view, index in ([3]^Tensor_View{&block.ffn_gate_exps, &block.ffn_up_exps, &block.ffn_down_exps}) {
+			info := &infos[index]
+			info^ = gguf.Tensor{type = .F32, n_dims = 3, nbytes = u64(len(view.data))}
+			info.dims[0] = u64(view.cols)
+			info.dims[1] = u64(view.rows/experts)
+			info.dims[2] = u64(experts)
+			view.info = info
 		}
-		infos[0].dims[0] = u64(width)
-		infos[0].dims[1] = u64(ff)
-		infos[0].dims[2] = u64(experts)
-		infos[0].nbytes = u64(len(block.ffn_gate_exps.data))
-		infos[1].dims[0] = u64(width)
-		infos[1].dims[1] = u64(ff)
-		infos[1].dims[2] = u64(experts)
-		infos[1].nbytes = u64(len(block.ffn_up_exps.data))
-		infos[2].dims[0] = u64(ff)
-		infos[2].dims[1] = u64(width)
-		infos[2].dims[2] = u64(experts)
-		infos[2].nbytes = u64(len(block.ffn_down_exps.data))
-		block.ffn_gate_exps.info = &infos[0]
-		block.ffn_up_exps.info = &infos[1]
-		block.ffn_down_exps.info = &infos[2]
 	}
 	return
 }
@@ -1332,18 +1219,14 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	defer tensor.thread_pool_destroy(&pool)
 
 	adapter: LoRA_Adapter
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_mtp_vk_lora_test_add_pairs(
 		&adapter, &fx.cfg, fx.output, 1.0, true,
 	)) {
 		return
 	}
 	rt: Qwen4_Vk_LoRA_Runtime
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &fx.runtime_weights, &adapter, 256, context.allocator,
-	); failure != "" {
-		testing.expectf(t, false, "synthetic MTP LoRA runtime set: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &fx.runtime_weights, &adapter, 256) {
 		return
 	}
 	defer qwen4_vk_lora_runtime_destroy(&rt)
@@ -1406,11 +1289,11 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	testing.expect(t, base_res.draft_token >= 0 && base_res.draft_token < i32(dims.vocab))
 	testing.expect(t, adapter_res.draft_token >= 0 && adapter_res.draft_token < i32(dims.vocab))
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(base_logits, adapter_logits) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(base_logits, adapter_logits) > 1.0e-4,
 		"MTP LoRA must change decode logits",
 	)
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(base_h, adapter_h) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(base_h, adapter_h) > 1.0e-4,
 		"MTP LoRA must change the draft residual",
 	)
 
@@ -1439,7 +1322,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	testing.expectf(t, worst_short < 1.0e-4, "shortlist output LoRA parity max error %g", worst_short)
 	testing.expect_value(t, short_res.draft_token, i32(shortlist[best_slot]))
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(short_h, adapter_h) < 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(short_h, adapter_h) < 1.0e-4,
 		"shortlist residual must match full head residual",
 	)
 
@@ -1521,15 +1404,15 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	base_idx_f32 := slice.reinterpret([]f32, base_idx)
 	adapted_idx_f32 := slice.reinterpret([]f32, adapted_idx)
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(base_k_f32, adapted_k_f32) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(base_k_f32, adapted_k_f32) > 1.0e-4,
 		"MTP prefill key cache must reflect eh_proj LoRA",
 	)
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(base_v_f32, adapted_v_f32) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(base_v_f32, adapted_v_f32) > 1.0e-4,
 		"MTP prefill value cache must reflect eh_proj LoRA",
 	)
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(base_idx_f32, adapted_idx_f32) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(base_idx_f32, adapted_idx_f32) > 1.0e-4,
 		"MTP prefill indexer key cache must reflect eh_proj LoRA",
 	)
 
@@ -1555,14 +1438,14 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	defer delete(token_idx)
 	testing.expectf(
 		t,
-		qwen4_mtp_vk_lora_test_max_diff(
+		qwen4_mtp_lora_test_max_diff(
 			slice.reinterpret([]f32, token_k), adapted_k_f32,
 		) < 1.0e-2,
 		"batched and per-token MTP prefill must agree",
 	)
 	testing.expectf(
 		t,
-		qwen4_mtp_vk_lora_test_max_diff(
+		qwen4_mtp_lora_test_max_diff(
 			slice.reinterpret([]f32, token_idx), adapted_idx_f32,
 		) < 1.0e-2,
 		"batched and per-token MTP indexer keys must agree",
@@ -1584,7 +1467,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	defer delete(append_k)
 	testing.expectf(
 		t,
-		qwen4_mtp_vk_lora_test_max_diff(
+		qwen4_mtp_lora_test_max_diff(
 			slice.reinterpret([]f32, append_k), slice.reinterpret([]f32, token_k),
 		) < 1.0e-4,
 		"host append and per-token prefill must agree",
@@ -1592,18 +1475,14 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 
 	// A populated cache rejects an adapter generation change until reset.
 	adapter_b: LoRA_Adapter
-	defer qwen4_lora_test_adapter_destroy(&adapter_b)
+	defer lora_test_adapter_destroy(&adapter_b)
 	if !testing.expect(t, qwen4_mtp_vk_lora_test_add_pairs(
 		&adapter_b, &fx.cfg, fx.output, 0.5, true,
 	)) {
 		return
 	}
 	old_generation := rt.generation
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &fx.runtime_weights, &adapter_b, 256, context.allocator,
-	); failure != "" {
-		delete(failure, context.allocator)
-		testing.expect(t, false, "swap synthetic MTP runtime")
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &fx.runtime_weights, &adapter_b, 256) {
 		return
 	}
 	testing.expect_value(t, rt.generation, old_generation+1)
@@ -1648,7 +1527,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	defer delete(adapter_b_k)
 	testing.expectf(
 		t,
-		qwen4_mtp_vk_lora_test_max_diff(
+		qwen4_mtp_lora_test_max_diff(
 			slice.reinterpret([]f32, adapter_b_k), adapted_k_f32,
 		) > 1.0e-4,
 		"adapter B prefill cache must differ from adapter A",
@@ -1656,11 +1535,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 
 	// Clearing the adapter invalidates the populated cache, then reset restores
 	// the exact base output.
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &fx.runtime_weights, nil, 256, context.allocator,
-	); failure != "" {
-		delete(failure, context.allocator)
-		testing.expect(t, false, "clear synthetic MTP runtime")
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &fx.runtime_weights, nil, 256) {
 		return
 	}
 	_, cleared_rejected := qwen4_mtp_vk_step(
@@ -1686,21 +1561,17 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		return
 	}
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(base_again, base_logits) < 1.0e-5,
+		t, qwen4_mtp_lora_test_max_diff(base_again, base_logits) < 1.0e-5,
 		"base MTP decode must be repeatable after reset",
 	)
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(cleared_logits, base_again) < 1.0e-5,
+		t, qwen4_mtp_lora_test_max_diff(cleared_logits, base_again) < 1.0e-5,
 		"cleared MTP adapter must reproduce the base logits",
 	)
 
 	// Reattaching adapter A reproduces the earlier adapted logits, and the
 	// hybrid resident bank path uses the same MTP head LoRA.
-	if failure := qwen4_vk_lora_runtime_set(
-		&ctx, &rt, &fx.runtime_weights, &adapter, 256, context.allocator,
-	); failure != "" {
-		delete(failure, context.allocator)
-		testing.expect(t, false, "reattach synthetic MTP adapter A")
+	if !qwen4_mtp_vk_lora_test_set_runtime(t, &ctx, &rt, &fx.runtime_weights, &adapter, 256) {
 		return
 	}
 	qwen4_mtp_vk_reset(&adapted_state)
@@ -1713,7 +1584,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		return
 	}
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(repeat_logits, adapter_logits) < 1.0e-5,
+		t, qwen4_mtp_lora_test_max_diff(repeat_logits, adapter_logits) < 1.0e-5,
 		"reattached adapter A must reproduce its earlier decode logits",
 	)
 
@@ -1737,7 +1608,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	}
 	testing.expect(t, qwen4_mtp_vk_lora_test_finite(hybrid_logits))
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(hybrid_logits, base_logits) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(hybrid_logits, base_logits) > 1.0e-4,
 		"hybrid MTP decode must reflect LoRA",
 	)
 	qwen4_mtp_vk_reset(&hybrid_state)
@@ -1751,7 +1622,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		return
 	}
 	testing.expectf(
-		t, qwen4_mtp_vk_lora_test_max_diff(hybrid_logits, hybrid_base) > 1.0e-4,
+		t, qwen4_mtp_lora_test_max_diff(hybrid_logits, hybrid_base) > 1.0e-4,
 		"hybrid MTP decode must change when the adapter is attached",
 	)
 	hybrid_state.lora = &rt
@@ -1805,13 +1676,11 @@ test_qwen4_vk_lora_mtp_executor_graphs_and_rollback :: proc(t: ^testing.T) {
 	if !testing.expect(t, qwen4_mtp_vk_lora_test_add_pairs(
 		&mtp_only, cfg, executor.weights.output, 0.75, false,
 	)) {
-		qwen4_lora_test_adapter_destroy(&mtp_only)
+		lora_test_adapter_destroy(&mtp_only)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&mtp_only)
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &mtp_only, context.allocator); failure != "" {
-		testing.expectf(t, false, "MTP-only executor adapter: %s", failure)
-		delete(failure, context.allocator)
+	defer lora_test_adapter_destroy(&mtp_only)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &mtp_only, "MTP-only executor adapter") {
 		return
 	}
 	testing.expect(t, !qwen4_vk_lora_trunk_active(&executor.lora))
@@ -1826,13 +1695,11 @@ test_qwen4_vk_lora_mtp_executor_graphs_and_rollback :: proc(t: ^testing.T) {
 	if !testing.expect(t, qwen4_mtp_vk_lora_test_add_pairs(
 		&mtp_with_output, cfg, executor.weights.output, 0.5, true,
 	)) {
-		qwen4_lora_test_adapter_destroy(&mtp_with_output)
+		lora_test_adapter_destroy(&mtp_with_output)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&mtp_with_output)
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &mtp_with_output, context.allocator); failure != "" {
-		testing.expectf(t, false, "MTP+output executor adapter: %s", failure)
-		delete(failure, context.allocator)
+	defer lora_test_adapter_destroy(&mtp_with_output)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &mtp_with_output, "MTP+output executor adapter") {
 		return
 	}
 	testing.expect(t, qwen4_vk_lora_trunk_active(&executor.lora))
@@ -1843,60 +1710,19 @@ test_qwen4_vk_lora_mtp_executor_graphs_and_rollback :: proc(t: ^testing.T) {
 	// Failed MTP swaps leave pending work, pipelines and the active runtime
 	// untouched; the previous adapter remains active.
 	pending := &executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT]
-	command, begin_err := vk.cmd_begin_reuse(&executor.ctx, pending)
-	if !testing.expect_value(t, begin_err, vk.Vk_Error.None) {
+	if !qwen4_mtp_vk_lora_test_rollback(t, &executor.ctx, &executor.lora, executor.weights, pending, {
+		{"blk.2.nextn.hnorm.weight", 2, 2},
+		{"blk.2.nextn.hc_head_down.weight", cfg.hc_low_rank, cfg.hc_count*cfg.embedding_length+1},
+	}, &executor) {
 		return
-	}
-	if !testing.expect_value(
-		t, vk.cmd_end_and_submit_reuse(&executor.ctx, &command, pending), vk.Vk_Error.None,
-	) {
-		return
-	}
-	testing.expect(t, pending.in_flight)
-	pending_reuse := pending.reuse_count
-	pipelines_before := executor.ctx.pipelines_created
-	gen_before := executor.lora.generation
-	storage_before := executor.lora.storage.handle
-	pairs_before := executor.lora.pair_count
-	bad_names := [2]string{"blk.2.nextn.hnorm.weight", "blk.2.nextn.hc_head_down.weight"}
-	for name, index in bad_names {
-		bad: LoRA_Adapter
-		bad.user_scale = 1
-		rows, cols := 2, 2
-		if index == 1 {
-			rows = cfg.hc_low_rank
-			cols = cfg.hc_count*cfg.embedding_length+1
-		}
-		if !testing.expect(t, qwen4_lora_test_add_pair(&bad, name, 2, rows, cols, 0.5, .F32, .F32, 0)) {
-			qwen4_lora_test_adapter_destroy(&bad)
-			return
-		}
-		failure := qwen4_vk_hybrid_set_lora(&executor, &bad, context.allocator)
-		testing.expectf(t, failure != "", "bad MTP swap %s must fail", name)
-		if failure != "" {
-			delete(failure, context.allocator)
-		}
-		qwen4_lora_test_adapter_destroy(&bad)
-		testing.expect(t, pending.in_flight)
-		testing.expect_value(t, pending.reuse_count, pending_reuse)
-		testing.expect_value(t, executor.ctx.pipelines_created, pipelines_before)
-		testing.expect_value(t, executor.lora.generation, gen_before)
-		testing.expect_value(t, executor.lora.storage.handle, storage_before)
-		testing.expect_value(t, executor.lora.pair_count, pairs_before)
-		testing.expect(t, qwen4_vk_lora_mtp_target_active(&executor.lora, .Eh_Proj))
-		testing.expect(t, qwen4_vk_lora_trunk_active(&executor.lora))
 	}
 
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &mtp_only, context.allocator); failure != "" {
-		testing.expectf(t, false, "restore MTP-only adapter: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &mtp_only, "restore MTP-only adapter") {
 		return
 	}
 	testing.expect(t, !pending.in_flight)
 	testing.expect(t, !qwen4_vk_lora_trunk_active(&executor.lora))
-	if failure := qwen4_vk_hybrid_set_lora(&executor, nil, context.allocator); failure != "" {
-		testing.expectf(t, false, "clear MTP adapter: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, nil, "clear MTP adapter") {
 		return
 	}
 	testing.expect(t, !qwen4_vk_lora_active(&executor.lora))

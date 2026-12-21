@@ -673,7 +673,7 @@ run_qwen4_cpu_prefill_lora_parity :: proc(t: ^testing.T, scale: f32) {
 	qwen4_prefill_lora_name_views(&batched.model, &batched_infos)
 
 	adapter: LoRA_Adapter
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	adapter.user_scale = scale
 	if !testing.expectf(
 		t,

@@ -33,8 +33,8 @@ import "../vk"
 // (A followed by aligned B) so selecting one expert never binds or reads
 // another expert's operand tile.
 
-QWEN4_LORA_TARGET_COUNT :: 23
-QWEN4_LORA_EXPERT_TARGET_COUNT :: 3
+QWEN4_LORA_TARGET_COUNT :: len(QWEN4_LORA_SUFFIXES)
+QWEN4_LORA_EXPERT_TARGET_COUNT :: len(QWEN4_LORA_EXPERT_SUFFIXES)
 
 Qwen4_LoRA_Expert_Target :: enum u8 {
 	Gate,
@@ -42,21 +42,23 @@ Qwen4_LoRA_Expert_Target :: enum u8 {
 	Down,
 }
 
+@(private = "file", rodata)
+QWEN4_LORA_EXPERT_SUFFIXES := [Qwen4_LoRA_Expert_Target]string {
+	.Gate = "ffn_gate_exps.weight",
+	.Up   = "ffn_up_exps.weight",
+	.Down = "ffn_down_exps.weight",
+}
+
 qwen4_lora_expert_target_suffix :: proc(target: Qwen4_LoRA_Expert_Target) -> string {
-	switch target {
-	case .Gate:
-		return "ffn_gate_exps.weight"
-	case .Up:
-		return "ffn_up_exps.weight"
-	case .Down:
-		return "ffn_down_exps.weight"
+	if int(target) >= QWEN4_LORA_EXPERT_TARGET_COUNT {
+		return ""
 	}
-	return ""
+	return QWEN4_LORA_EXPERT_SUFFIXES[target]
 }
 
 qwen4_lora_expert_target_from_suffix :: proc(suffix: string) -> (target: Qwen4_LoRA_Expert_Target, ok: bool) {
-	for candidate in Qwen4_LoRA_Expert_Target {
-		if qwen4_lora_expert_target_suffix(candidate) == suffix {
+	for name, candidate in QWEN4_LORA_EXPERT_SUFFIXES {
+		if name == suffix {
 			return candidate, true
 		}
 	}
@@ -89,61 +91,43 @@ Qwen4_LoRA_Target :: enum u8 {
 	Hc_Ffn_Up,
 }
 
+@(private = "file", rodata)
+QWEN4_LORA_SUFFIXES := [Qwen4_LoRA_Target]string {
+	.Attn_Qkv_Gate       = "attn_qkv_gate.weight",
+	.Ssm_Beta_Alpha      = "ssm_beta_alpha.weight",
+	.Ssm_Out             = "ssm_out.weight",
+	.Attn_Q              = "attn_q.weight",
+	.Attn_K              = "attn_k.weight",
+	.Attn_V              = "attn_v.weight",
+	.Attn_Output         = "attn_output.weight",
+	.Indexer_Q           = "indexer.q_proj.weight",
+	.Indexer_K           = "indexer.k_proj.weight",
+	.Ple_Key             = "ple_key.weight",
+	.Ple_Value           = "ple_value.weight",
+	.Ffn_Gate_Shexp      = "ffn_gate_shexp.weight",
+	.Ffn_Up_Shexp        = "ffn_up_shexp.weight",
+	.Ffn_Down_Shexp      = "ffn_down_shexp.weight",
+	.Ffn_Gate_Inp        = "ffn_gate_inp.weight",
+	.Hc_Attn_Down        = "hc_attn_down.weight",
+	.Hc_Attn_Inject      = "hc_attn_inject.weight",
+	.Hc_Attn_Down_Inject = "hc_attn_down_inject.weight",
+	.Hc_Attn_Up          = "hc_attn_up.weight",
+	.Hc_Ffn_Down         = "hc_ffn_down.weight",
+	.Hc_Ffn_Inject       = "hc_ffn_inject.weight",
+	.Hc_Ffn_Down_Inject  = "hc_ffn_down_inject.weight",
+	.Hc_Ffn_Up           = "hc_ffn_up.weight",
+}
+
 qwen4_lora_target_suffix :: proc(target: Qwen4_LoRA_Target) -> string {
-	switch target {
-	case .Attn_Qkv_Gate:
-		return "attn_qkv_gate.weight"
-	case .Ssm_Beta_Alpha:
-		return "ssm_beta_alpha.weight"
-	case .Ssm_Out:
-		return "ssm_out.weight"
-	case .Attn_Q:
-		return "attn_q.weight"
-	case .Attn_K:
-		return "attn_k.weight"
-	case .Attn_V:
-		return "attn_v.weight"
-	case .Attn_Output:
-		return "attn_output.weight"
-	case .Indexer_Q:
-		return "indexer.q_proj.weight"
-	case .Indexer_K:
-		return "indexer.k_proj.weight"
-	case .Ple_Key:
-		return "ple_key.weight"
-	case .Ple_Value:
-		return "ple_value.weight"
-	case .Ffn_Gate_Shexp:
-		return "ffn_gate_shexp.weight"
-	case .Ffn_Up_Shexp:
-		return "ffn_up_shexp.weight"
-	case .Ffn_Down_Shexp:
-		return "ffn_down_shexp.weight"
-	case .Ffn_Gate_Inp:
-		return "ffn_gate_inp.weight"
-	case .Hc_Attn_Down:
-		return "hc_attn_down.weight"
-	case .Hc_Attn_Inject:
-		return "hc_attn_inject.weight"
-	case .Hc_Attn_Down_Inject:
-		return "hc_attn_down_inject.weight"
-	case .Hc_Attn_Up:
-		return "hc_attn_up.weight"
-	case .Hc_Ffn_Down:
-		return "hc_ffn_down.weight"
-	case .Hc_Ffn_Inject:
-		return "hc_ffn_inject.weight"
-	case .Hc_Ffn_Down_Inject:
-		return "hc_ffn_down_inject.weight"
-	case .Hc_Ffn_Up:
-		return "hc_ffn_up.weight"
+	if int(target) >= QWEN4_LORA_TARGET_COUNT {
+		return ""
 	}
-	return ""
+	return QWEN4_LORA_SUFFIXES[target]
 }
 
 qwen4_lora_target_from_suffix :: proc(suffix: string) -> (target: Qwen4_LoRA_Target, ok: bool) {
-	for candidate in Qwen4_LoRA_Target {
-		if qwen4_lora_target_suffix(candidate) == suffix {
+	for name, candidate in QWEN4_LORA_SUFFIXES {
+		if name == suffix {
 			return candidate, true
 		}
 	}
@@ -156,11 +140,8 @@ qwen4_lora_target_supported_for_kind :: proc(kind: Qwen4_Block_Kind, target: Qwe
 		return kind == .Recurrent
 	case .Attn_Q, .Attn_K, .Attn_V, .Attn_Output, .Indexer_Q, .Indexer_K:
 		return kind == .Full_Attention
-	case .Ple_Key, .Ple_Value, .Ffn_Gate_Shexp, .Ffn_Up_Shexp, .Ffn_Down_Shexp:
-		return kind == .Recurrent || kind == .Full_Attention
-	case .Ffn_Gate_Inp:
-		return kind == .Recurrent || kind == .Full_Attention
-	case .Hc_Attn_Down, .Hc_Attn_Inject, .Hc_Attn_Down_Inject, .Hc_Attn_Up,
+	case .Ple_Key, .Ple_Value, .Ffn_Gate_Shexp, .Ffn_Up_Shexp, .Ffn_Down_Shexp, .Ffn_Gate_Inp,
+	     .Hc_Attn_Down, .Hc_Attn_Inject, .Hc_Attn_Down_Inject, .Hc_Attn_Up,
 	     .Hc_Ffn_Down, .Hc_Ffn_Inject, .Hc_Ffn_Down_Inject, .Hc_Ffn_Up:
 		return kind == .Recurrent || kind == .Full_Attention
 	}

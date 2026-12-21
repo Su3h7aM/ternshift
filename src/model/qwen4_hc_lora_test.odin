@@ -59,27 +59,6 @@ hc_lora_test_add_seeded_pair :: proc(
 }
 
 @(private = "file")
-hc_lora_test_adapter_destroy :: proc(adapter: ^LoRA_Adapter) {
-	if adapter.pairs != nil {
-		for key, pair in adapter.pairs {
-			delete(key)
-			delete(pair.a)
-			delete(pair.b)
-		}
-		delete(adapter.pairs)
-	}
-	if adapter.expert_pairs != nil {
-		for key, pair in adapter.expert_pairs {
-			delete(key)
-			pair_copy := pair
-			lora_expert_pair_destroy(&pair_copy, context.allocator)
-		}
-		delete(adapter.expert_pairs)
-	}
-	adapter^ = {}
-}
-
-@(private = "file")
 hc_lora_test_add_block_pairs :: proc(
 	adapter: ^LoRA_Adapter,
 	layer: int,
@@ -303,10 +282,10 @@ test_qwen4_hc_lora_targets_and_shapes_validate :: proc(t: ^testing.T) {
 	// Wrong shapes, split targets that do not match the fused slice, zero rank,
 	// invalid alpha and conflicting fused/split layouts are rejected.
 	wrong_shape := hc_lora_test_pair_specs("blk.0.hc_ffn_up.weight", 2, 9, 2, .F32, .F32)
-	hc_lora_test_expect_failure(t, dir, base, wrong_shape[:], "have shapes")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, wrong_shape[:], "have shapes")
 
 	wrong_slice := hc_lora_test_pair_specs("blk.0.hc_attn_down.weight", 8, 3, 2, .F32, .F32)
-	hc_lora_test_expect_failure(t, dir, base, wrong_slice[:], "have shapes")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, wrong_slice[:], "have shapes")
 
 	zero_rank_a: [1]Lora_Test_Tensor
 	zero_rank_b: [1]Lora_Test_Tensor
@@ -323,10 +302,10 @@ test_qwen4_hc_lora_targets_and_shapes_validate :: proc(t: ^testing.T) {
 		payload = make([]u8, 0, context.temp_allocator),
 	}
 	zero_rank_specs := [2]Lora_Test_Tensor{zero_rank_a[0], zero_rank_b[0]}
-	hc_lora_test_expect_failure(t, dir, base, zero_rank_specs[:], "zero rank")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, zero_rank_specs[:], "zero rank")
 
 	bad_alpha_specs := hc_lora_test_pair_specs("blk.0.hc_attn_up.weight", 8, 2, 2, .F32, .F32)
-	hc_lora_test_expect_failure_with_alpha(t, dir, base, bad_alpha_specs[:], 0, "alpha")
+	lora_test_expect_load_failure(t, dir, "qwen4", 0, base, bad_alpha_specs[:], "alpha")
 
 	bad_dtype: [2]Lora_Test_Tensor
 	bad_dtype[0] = Lora_Test_Tensor{
@@ -341,7 +320,7 @@ test_qwen4_hc_lora_targets_and_shapes_validate :: proc(t: ^testing.T) {
 		kind = .F32,
 		payload = make([]u8, 64, context.temp_allocator),
 	}
-	hc_lora_test_expect_failure(t, dir, base, bad_dtype[:], "unsupported LoRA tensor dtype I32")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, bad_dtype[:], "unsupported LoRA tensor dtype I32")
 
 	conflict_fused_specs := hc_lora_test_pair_specs("blk.0.hc_attn_down_inject.weight", 8, 4, 2, .F32, .F32)
 	conflict_split_specs := hc_lora_test_pair_specs("blk.0.hc_attn_inject.weight", 8, 2, 2, .F32, .F32)
@@ -349,11 +328,11 @@ test_qwen4_hc_lora_targets_and_shapes_validate :: proc(t: ^testing.T) {
 		conflict_fused_specs[0], conflict_fused_specs[1],
 		conflict_split_specs[0], conflict_split_specs[1],
 	}
-	hc_lora_test_expect_failure(t, dir, base, conflict_specs[:], "both fused HC projection")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, conflict_specs[:], "both fused HC projection")
 
 	// A non-canonical layer name is rejected instead of silently missing the base.
 	noncanonical := hc_lora_test_pair_specs("blk.00.hc_attn_up.weight", 8, 2, 2, .F32, .F32)
-	hc_lora_test_expect_failure(t, dir, base, noncanonical[:], "not canonical")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, noncanonical[:], "not canonical")
 
 	// Meta-shape mismatch in a fused target is rejected with the expected shape.
 	bad_fused_specs := hc_lora_test_pair_specs("blk.0.hc_attn_down_inject.weight", 8, 5, 2, .F32, .F32)
@@ -402,13 +381,13 @@ test_qwen4_hc_lora_rejects_norms_states_and_convolutions :: proc(t: ^testing.T) 
 	}
 	for test_case in cases {
 		specs := hc_lora_test_pair_specs(test_case.name, 8, 2, 2, .F32, .F32)
-		hc_lora_test_expect_failure(t, dir, base, specs[:], test_case.want)
+		lora_test_expect_load_failure(t, dir, "qwen4", 4, base, specs[:], test_case.want)
 	}
 
 	// Noncanonical MTP layers are rejected; canonical blk.40 HC targets are
 	// validated and applied only by the MTP CPU forward path.
 	mtp_specs := hc_lora_test_pair_specs("blk.41.hc_attn_up.weight", 8, 2, 2, .F32, .F32)
-	hc_lora_test_expect_failure(t, dir, base, mtp_specs[:], "outside the model")
+	lora_test_expect_load_failure(t, dir, "qwen4", 4, base, mtp_specs[:], "outside the model")
 }
 
 @(test)
@@ -432,7 +411,7 @@ test_qwen4_hc_lora_cpu_token_prefill_batch_verify_parity :: proc(t: ^testing.T) 
 	defer hc_lora_test_fixture_destroy(&window)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	hc_lora_test_add_all_pairs(&adapter, 0.75)
 	for fixture in ([4]^Qwen4_HC_LoRA_Fixture{&sequential, &prefill, &batch, &window}) {
 		fixture.model.weights.lora = &adapter
@@ -498,9 +477,9 @@ test_qwen4_hc_lora_fused_and_split_slices_are_equivalent :: proc(t: ^testing.T) 
 	defer hc_lora_test_fixture_destroy(&split_fixture)
 
 	fused_adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&fused_adapter)
+	defer lora_test_adapter_destroy(&fused_adapter)
 	split_adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&split_adapter)
+	defer lora_test_adapter_destroy(&split_adapter)
 
 	rank := 2
 	scale: f32 = 1.25
@@ -558,7 +537,7 @@ test_qwen4_hc_lora_preactivation_point_matches_reference :: proc(t: ^testing.T) 
 	defer hc_lora_test_fixture_destroy(&f)
 
 	adapter := LoRA_Adapter{user_scale = 1.5}
-	defer hc_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	hc_lora_test_add_seeded_pair(
 		&adapter, "blk.0.hc_attn_down_inject.weight", 2,
 		TINY_LOW_RANK+TINY_STREAMS, TINY_HIDDEN, 2, 0.3,
@@ -591,7 +570,7 @@ test_qwen4_hc_lora_preactivation_point_matches_reference :: proc(t: ^testing.T) 
 
 	// The same delta expressed as split down/inject slices must match.
 	split_adapter := LoRA_Adapter{user_scale = 1.5}
-	defer hc_lora_test_adapter_destroy(&split_adapter)
+	defer lora_test_adapter_destroy(&split_adapter)
 	down_pair := adapter.pairs["blk.0.hc_attn_down_inject.weight"]
 	down_b := slice.clone(down_pair.b[:TINY_LOW_RANK*down_pair.rank])
 	inject_b := slice.clone(down_pair.b[TINY_LOW_RANK*down_pair.rank:])
@@ -608,7 +587,7 @@ test_qwen4_hc_lora_preactivation_point_matches_reference :: proc(t: ^testing.T) 
 }
 
 @(test)
-test_qwen4_hc_lora_scale_zero_high_and_quantized_base :: proc(t: ^testing.T) {
+test_qwen4_hc_lora_scale_zero_and_high :: proc(t: ^testing.T) {
 	f: Qwen4_HC_LoRA_Fixture
 	if !testing.expect(t, hc_lora_test_fixture_init(&f)) {
 		return
@@ -624,7 +603,7 @@ test_qwen4_hc_lora_scale_zero_high_and_quantized_base :: proc(t: ^testing.T) {
 	defer delete(base_res)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	hc_lora_test_add_all_pairs(&adapter, 1)
 	f.model.weights.lora = &adapter
 
@@ -640,7 +619,7 @@ test_qwen4_hc_lora_scale_zero_high_and_quantized_base :: proc(t: ^testing.T) {
 	hc_lora_test_expect_slice_equal(t, "user_scale zero residual", base_res, f.state.res_hc)
 
 	zero_pair_adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&zero_pair_adapter)
+	defer lora_test_adapter_destroy(&zero_pair_adapter)
 	hc_lora_test_add_all_pairs(&zero_pair_adapter, 0)
 	f.model.weights.lora = &zero_pair_adapter
 	qwen4_state_reset(&f.state)
@@ -653,7 +632,7 @@ test_qwen4_hc_lora_scale_zero_high_and_quantized_base :: proc(t: ^testing.T) {
 
 	// High scale stays finite and keeps token/prefill parity.
 	high_adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&high_adapter)
+	defer lora_test_adapter_destroy(&high_adapter)
 	hc_lora_test_add_all_pairs(&high_adapter, 100)
 	f.model.weights.lora = &high_adapter
 	qwen4_state_reset(&f.state)
@@ -689,7 +668,7 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 	defer hc_lora_test_quantized_fixture_destroy(&f)
 	tokens := [4]i32{3, 1, 4, 1}
 
-	base_logits, base_ok := hc_lora_test_quantized_tokenwise(&f, tokens[:])
+	base_logits, base_ok := hc_lora_test_tokenwise(&f.base, tokens[:])
 	if !testing.expect(t, base_ok) {
 		return
 	}
@@ -710,7 +689,7 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 	}
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	rank := 2
 	hidden := f.model.weights.cfg.hc_count * f.model.weights.cfg.embedding_length
 	low_rank := f.model.weights.cfg.hc_low_rank
@@ -725,7 +704,7 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 	adapter.user_scale = 0
 	f.model.weights.lora = &adapter
 	qwen4_state_reset(&f.state)
-	zero_logits, zero_ok := hc_lora_test_quantized_tokenwise(&f, tokens[:])
+	zero_logits, zero_ok := hc_lora_test_tokenwise(&f.base, tokens[:])
 	if !testing.expect(t, zero_ok) {
 		return
 	}
@@ -736,7 +715,7 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 	// keeps token/prefill parity.
 	adapter.user_scale = 1
 	qwen4_state_reset(&f.state)
-	adapted_logits, adapted_ok := hc_lora_test_quantized_tokenwise(&f, tokens[:])
+	adapted_logits, adapted_ok := hc_lora_test_tokenwise(&f.base, tokens[:])
 	if !testing.expect(t, adapted_ok) {
 		return
 	}
@@ -746,12 +725,12 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 
 	// Adapter swap and reset do not leak deltas between runs or into the base.
 	other := LoRA_Adapter{user_scale = 1}
-	defer hc_lora_test_adapter_destroy(&other)
+	defer lora_test_adapter_destroy(&other)
 	hc_lora_test_add_seeded_pair(&other, "blk.0.hc_attn_down_inject.weight", rank, low_rank+TINY_STREAMS, hidden, 1, 2.0)
 	hc_lora_test_add_seeded_pair(&other, "blk.0.hc_attn_up.weight", rank, hidden, low_rank, 1, 2.2)
 	qwen4_state_reset(&f.state)
 	f.model.weights.lora = &other
-	other_logits, other_ok := hc_lora_test_quantized_tokenwise(&f, tokens[:])
+	other_logits, other_ok := hc_lora_test_tokenwise(&f.base, tokens[:])
 	if !testing.expect(t, other_ok) {
 		return
 	}
@@ -760,7 +739,7 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 
 	qwen4_state_reset(&f.state)
 	f.model.weights.lora = &adapter
-	repeat_logits, repeat_ok := hc_lora_test_quantized_tokenwise(&f, tokens[:])
+	repeat_logits, repeat_ok := hc_lora_test_tokenwise(&f.base, tokens[:])
 	if !testing.expect(t, repeat_ok) {
 		return
 	}
@@ -769,7 +748,7 @@ test_qwen4_hc_lora_quantized_base_and_no_leakage :: proc(t: ^testing.T) {
 
 	f.model.weights.lora = nil
 	qwen4_state_reset(&f.state)
-	again_base, again_ok := hc_lora_test_quantized_tokenwise(&f, tokens[:])
+	again_base, again_ok := hc_lora_test_tokenwise(&f.base, tokens[:])
 	if !testing.expect(t, again_ok) {
 		return
 	}
@@ -905,47 +884,6 @@ hc_lora_test_operand_bytes :: proc(elements: int, kind: gguf.GGML_Type) -> int {
 }
 
 @(private = "file")
-hc_lora_test_expect_failure :: proc(
-	t: ^testing.T,
-	dir: string,
-	base: ^gguf.File,
-	specs: []Lora_Test_Tensor,
-	want: string,
-) {
-	path, ok := lora_test_write_adapter_specs(t, dir, "qwen4", 4, specs)
-	if !testing.expect(t, ok) {
-		return
-	}
-	adapter, failure := lora_load(path, base, context.temp_allocator)
-	testing.expect(t, adapter == nil)
-	testing.expectf(t, strings.contains(failure, want), "failure %q must contain %q", failure, want)
-	if failure != "" {
-		delete(failure, context.temp_allocator)
-	}
-}
-
-@(private = "file")
-hc_lora_test_expect_failure_with_alpha :: proc(
-	t: ^testing.T,
-	dir: string,
-	base: ^gguf.File,
-	specs: []Lora_Test_Tensor,
-	alpha: f32,
-	want: string,
-) {
-	path, ok := lora_test_write_adapter_specs(t, dir, "qwen4", alpha, specs)
-	if !testing.expect(t, ok) {
-		return
-	}
-	adapter, failure := lora_load(path, base, context.temp_allocator)
-	testing.expect(t, adapter == nil)
-	testing.expectf(t, strings.contains(failure, want), "failure %q must contain %q", failure, want)
-	if failure != "" {
-		delete(failure, context.temp_allocator)
-	}
-}
-
-@(private = "file")
 hc_lora_test_reference_mix :: proc(
 	residual: []f32,
 	norm_view, down_inject_view, up_view: Tensor_View,
@@ -1052,9 +990,7 @@ hc_lora_test_reference_mix :: proc(
 
 @(private = "file")
 Qwen4_HC_Quantized_Fixture :: struct {
-	model:      Tiny_Qwen4,
-	state:      Qwen4_State,
-	scratch:    cpu.Scratch,
+	using base: Qwen4_HC_LoRA_Fixture,
 	q8_blocks:  [dynamic][]quant.Block_Q8_0,
 }
 
@@ -1132,25 +1068,4 @@ hc_lora_test_quantized_views :: proc(f: ^Qwen4_HC_Quantized_Fixture) -> []Tensor
 	}
 	append(&views, f.model.weights.output_hc_down, f.model.weights.output_hc_up)
 	return views[:]
-}
-
-@(private = "file")
-hc_lora_test_quantized_tokenwise :: proc(
-	f: ^Qwen4_HC_Quantized_Fixture,
-	tokens: []i32,
-) -> ([]f32, bool) {
-	last: []f32
-	for token, index in tokens {
-		want_logits := index+1 == len(tokens)
-		out, ok := qwen4_forward_token(
-			&f.model.weights, &f.state, &f.scratch, nil, token, index, want_logits,
-		)
-		if !ok {
-			return nil, false
-		}
-		if want_logits {
-			last = out
-		}
-	}
-	return slice.clone(last), true
 }

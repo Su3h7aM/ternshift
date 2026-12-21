@@ -46,7 +46,6 @@ lora_models_capture :: proc(
 	t: ^testing.T,
 	session: ^Session,
 	prompt: []i32,
-	decode_token: i32 = LORA_MODELS_DECODE_TOKEN,
 ) -> (
 	cap: Lora_Models_Capture,
 	ok: bool,
@@ -57,7 +56,7 @@ lora_models_capture :: proc(
 		return
 	}
 	cap.prefill = slice.clone(logits)
-	decoded := session_forward_token(session, decode_token, len(prompt))
+	decoded := session_forward_token(session, LORA_MODELS_DECODE_TOKEN, len(prompt))
 	if !testing.expect(t, len(decoded) == len(logits), "decode logits width must match prefill") {
 		lora_models_capture_destroy(&cap)
 		return
@@ -487,6 +486,88 @@ lora_models_cross_backend :: proc(
 	testing.expectf(t, worst < maximum_diff, "%s: CPU/VK max diff %.3g", label, worst)
 }
 
+@(private = "file")
+lora_models_cpu_reference :: proc(
+	t: ^testing.T,
+	$family: string,
+	base, q4_path, q8_path, wrong_path: string,
+	prompt, window: []i32,
+) -> (base_cpu, q4_cpu, q8_cpu: Lora_Models_Capture, ok: bool) {
+	// --- CPU: base -> Q4_K_S -> zero scale -> Q8_0 -> rollback -> unload ---
+	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, false)
+	if !testing.expect(t, cpu_opened, family + " CPU base session must open") {
+		return
+	}
+	defer destroy_session(cpu)
+	base_cpu_ok: bool
+	base_cpu, base_cpu_ok = lora_models_capture(t, cpu, prompt)
+	if !testing.expect(t, base_cpu_ok) {
+		return
+	}
+	mapped_before, mapped_ok := lora_models_file_digest(cpu)
+
+	if !lora_models_load(t, cpu, q4_path, family + " CPU Q4_K_S") {
+		return
+	}
+	q4_cpu_ok: bool
+	q4_cpu, q4_cpu_ok = lora_models_capture(t, cpu, prompt)
+	if !testing.expect(t, q4_cpu_ok) {
+		return
+	}
+	lora_models_expect_finite(t, family + " CPU Q4_K_S prefill", q4_cpu.prefill)
+	lora_models_expect_changed(t, family + " CPU Q4_K_S prefill vs base", q4_cpu.prefill, base_cpu.prefill)
+	lora_models_expect_changed(t, family + " CPU Q4_K_S decode vs base", q4_cpu.decode, base_cpu.decode)
+
+	saved_user_scale := cpu.lora.user_scale
+	cpu.lora.user_scale = 0
+	zero_cpu := lora_models_prefill(cpu, prompt)
+	cpu.lora.user_scale = saved_user_scale
+	defer delete(zero_cpu)
+	lora_models_expect_close(t, family + " CPU zero scale", zero_cpu, base_cpu.prefill, 1e-4)
+
+	if !lora_models_load(t, cpu, q8_path, family + " CPU Q8_0") {
+		return
+	}
+	q8_cpu_ok: bool
+	q8_cpu, q8_cpu_ok = lora_models_capture(t, cpu, prompt)
+	if !testing.expect(t, q8_cpu_ok) {
+		return
+	}
+	lora_models_expect_finite(t, family + " CPU Q8_0 prefill", q8_cpu.prefill)
+	lora_models_expect_changed(t, family + " CPU Q8_0 prefill vs base", q8_cpu.prefill, base_cpu.prefill)
+	lora_models_expect_changed(t, family + " CPU Q8_0 decode vs Q4_K_S", q8_cpu.decode, q4_cpu.decode)
+	lora_models_load_must_fail(t, cpu, q4_path, 0, family + " CPU zero-scale swap")
+	if wrong_path != "" {
+		lora_models_load_must_fail(t, cpu, wrong_path, 1, family + " CPU wrong-arch swap")
+	}
+	rollback_cpu := lora_models_prefill(cpu, prompt)
+	lora_models_expect_close(t, family + " CPU rollback keeps Q8_0", rollback_cpu, q8_cpu.prefill, 1e-4)
+	delete(rollback_cpu)
+	verify_cpu, verify_cpu_ok := lora_models_verify_window(t, cpu, window)
+	if testing.expect(t, verify_cpu_ok, family + " CPU verify window") {
+		fmt.printfln(family + " CPU Q8_0 verify window max diff %.3g", verify_cpu)
+		testing.expectf(t, verify_cpu <= 5e-2, family + " CPU verify window max diff %.3g", verify_cpu)
+	}
+	if lora_models_load(t, cpu, q4_path, family + " CPU swap back to Q4_K_S") {
+		back_cpu := lora_models_prefill(cpu, prompt)
+		lora_models_expect_close(t, family + " CPU swap back to Q4_K_S", back_cpu, q4_cpu.prefill, 1e-4)
+		delete(back_cpu)
+	}
+	if unload_failure := session_lora_unload(cpu); unload_failure != "" {
+		testing.expectf(t, false, family + " CPU unload: %s", unload_failure)
+		delete(unload_failure, runtime.heap_allocator())
+	}
+	base_again_cpu := lora_models_prefill(cpu, prompt)
+	lora_models_expect_close(t, family + " CPU unload restores base", base_again_cpu, base_cpu.prefill, 1e-4)
+	delete(base_again_cpu)
+	if mapped_ok {
+		mapped_after, after_ok := lora_models_file_digest(cpu)
+		testing.expect(t, after_ok && mapped_after == mapped_before, family + " CPU base file bytes changed")
+	}
+	ok = true
+	return
+}
+
 @(test)
 lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	base := modeldir.resolve(LORA_MODELS_LFM3_BASE)
@@ -499,79 +580,15 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	prompt := []i32{100, 101, 102}
 	window := []i32{100, 101, 102, 103}
 
-	// --- CPU: base -> Q4_K_S -> zero scale -> Q8_0 -> rollback -> unload ---
-	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, false)
-	if !testing.expect(t, cpu_opened, "LFM3 CPU base session must open") {
-		return
-	}
-	defer destroy_session(cpu)
-	base_cpu, base_cpu_ok := lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, base_cpu_ok) {
-		return
-	}
+	base_cpu, q4_cpu, q8_cpu, cpu_ok := lora_models_cpu_reference(
+		t, "LFM3", base, q4_path, q8_path, wrong_path, prompt, window,
+	)
 	defer lora_models_capture_destroy(&base_cpu)
-	mapped_before, mapped_ok := lora_models_file_digest(cpu)
-
-	if !lora_models_load(t, cpu, q4_path, "LFM3 CPU Q4_K_S") {
-		return
-	}
-	q4_cpu, q4_cpu_ok := lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, q4_cpu_ok) {
-		return
-	}
 	defer lora_models_capture_destroy(&q4_cpu)
-	lora_models_expect_finite(t, "LFM3 CPU Q4_K_S prefill", q4_cpu.prefill)
-	lora_models_expect_changed(t, "LFM3 CPU Q4_K_S prefill vs base", q4_cpu.prefill, base_cpu.prefill)
-	lora_models_expect_changed(t, "LFM3 CPU Q4_K_S decode vs base", q4_cpu.decode, base_cpu.decode)
-
-	saved_user_scale := cpu.lora.user_scale
-	cpu.lora.user_scale = 0
-	zero_cpu := lora_models_prefill(cpu, prompt)
-	cpu.lora.user_scale = saved_user_scale
-	defer delete(zero_cpu)
-	lora_models_expect_close(t, "LFM3 CPU zero scale", zero_cpu, base_cpu.prefill, 1e-4)
-
-	if !lora_models_load(t, cpu, q8_path, "LFM3 CPU Q8_0") {
-		return
-	}
-	q8_cpu, q8_cpu_ok := lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, q8_cpu_ok) {
-		return
-	}
 	defer lora_models_capture_destroy(&q8_cpu)
-	lora_models_expect_finite(t, "LFM3 CPU Q8_0 prefill", q8_cpu.prefill)
-	lora_models_expect_changed(t, "LFM3 CPU Q8_0 prefill vs base", q8_cpu.prefill, base_cpu.prefill)
-	lora_models_expect_changed(t, "LFM3 CPU Q8_0 decode vs Q4_K_S", q8_cpu.decode, q4_cpu.decode)
-	lora_models_load_must_fail(t, cpu, q4_path, 0, "LFM3 CPU zero-scale swap")
-	if wrong_path != "" {
-		lora_models_load_must_fail(t, cpu, wrong_path, 1, "LFM3 CPU wrong-arch swap")
+	if !cpu_ok {
+		return
 	}
-	rollback_cpu := lora_models_prefill(cpu, prompt)
-	lora_models_expect_close(t, "LFM3 CPU rollback keeps Q8_0", rollback_cpu, q8_cpu.prefill, 1e-4)
-	delete(rollback_cpu)
-	verify_cpu, verify_cpu_ok := lora_models_verify_window(t, cpu, window)
-	if testing.expect(t, verify_cpu_ok, "LFM3 CPU verify window") {
-		fmt.printfln("LFM3 CPU Q8_0 verify window max diff %.3g", verify_cpu)
-		testing.expectf(t, verify_cpu <= 5e-2, "LFM3 CPU verify window max diff %.3g", verify_cpu)
-	}
-	if lora_models_load(t, cpu, q4_path, "LFM3 CPU swap back to Q4_K_S") {
-		back_cpu := lora_models_prefill(cpu, prompt)
-		lora_models_expect_close(t, "LFM3 CPU swap back to Q4_K_S", back_cpu, q4_cpu.prefill, 1e-4)
-		delete(back_cpu)
-	}
-	if unload_failure := session_lora_unload(cpu); unload_failure != "" {
-		testing.expectf(t, false, "LFM3 CPU unload: %s", unload_failure)
-		delete(unload_failure, runtime.heap_allocator())
-	}
-	base_again_cpu := lora_models_prefill(cpu, prompt)
-	lora_models_expect_close(t, "LFM3 CPU unload restores base", base_again_cpu, base_cpu.prefill, 1e-4)
-	delete(base_again_cpu)
-	if mapped_ok {
-		mapped_after, after_ok := lora_models_file_digest(cpu)
-		testing.expect(t, after_ok && mapped_after == mapped_before, "LFM3 CPU base file bytes changed")
-	}
-	destroy_session(cpu)
-	cpu = nil
 
 	// --- Vulkan: base -> Q4_K_S -> zero scale -> Q8_0 -> rollback -> unload ---
 	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false)
@@ -687,79 +704,15 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	verify_tokens := []i32{103, 104}
 	window := []i32{100, 101, 102, 103}
 
-	// --- CPU: base -> Q4_K_S -> zero scale -> Q8_0 -> rollback -> unload ---
-	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, false)
-	if !testing.expect(t, cpu_opened, "Qwen4 CPU base session must open") {
-		return
-	}
-	defer destroy_session(cpu)
-	base_cpu, base_cpu_ok := lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, base_cpu_ok) {
-		return
-	}
+	base_cpu, q4_cpu, q8_cpu, cpu_ok := lora_models_cpu_reference(
+		t, "Qwen4", base, q4_path, q8_path, wrong_path, prompt, window,
+	)
 	defer lora_models_capture_destroy(&base_cpu)
-	mapped_before, mapped_ok := lora_models_file_digest(cpu)
-
-	if !lora_models_load(t, cpu, q4_path, "Qwen4 CPU Q4_K_S") {
-		return
-	}
-	q4_cpu, q4_cpu_ok := lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, q4_cpu_ok) {
-		return
-	}
 	defer lora_models_capture_destroy(&q4_cpu)
-	lora_models_expect_finite(t, "Qwen4 CPU Q4_K_S prefill", q4_cpu.prefill)
-	lora_models_expect_changed(t, "Qwen4 CPU Q4_K_S prefill vs base", q4_cpu.prefill, base_cpu.prefill)
-	lora_models_expect_changed(t, "Qwen4 CPU Q4_K_S decode vs base", q4_cpu.decode, base_cpu.decode)
-
-	saved_user_scale := cpu.lora.user_scale
-	cpu.lora.user_scale = 0
-	zero_cpu := lora_models_prefill(cpu, prompt)
-	cpu.lora.user_scale = saved_user_scale
-	defer delete(zero_cpu)
-	lora_models_expect_close(t, "Qwen4 CPU zero scale", zero_cpu, base_cpu.prefill, 1e-4)
-
-	if !lora_models_load(t, cpu, q8_path, "Qwen4 CPU Q8_0") {
-		return
-	}
-	q8_cpu, q8_cpu_ok := lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, q8_cpu_ok) {
-		return
-	}
 	defer lora_models_capture_destroy(&q8_cpu)
-	lora_models_expect_finite(t, "Qwen4 CPU Q8_0 prefill", q8_cpu.prefill)
-	lora_models_expect_changed(t, "Qwen4 CPU Q8_0 prefill vs base", q8_cpu.prefill, base_cpu.prefill)
-	lora_models_expect_changed(t, "Qwen4 CPU Q8_0 decode vs Q4_K_S", q8_cpu.decode, q4_cpu.decode)
-	lora_models_load_must_fail(t, cpu, q4_path, 0, "Qwen4 CPU zero-scale swap")
-	if wrong_path != "" {
-		lora_models_load_must_fail(t, cpu, wrong_path, 1, "Qwen4 CPU wrong-arch swap")
+	if !cpu_ok {
+		return
 	}
-	rollback_cpu := lora_models_prefill(cpu, prompt)
-	lora_models_expect_close(t, "Qwen4 CPU rollback keeps Q8_0", rollback_cpu, q8_cpu.prefill, 1e-4)
-	delete(rollback_cpu)
-	verify_cpu, verify_cpu_ok := lora_models_verify_window(t, cpu, window)
-	if testing.expect(t, verify_cpu_ok, "Qwen4 CPU verify window") {
-		fmt.printfln("Qwen4 CPU Q8_0 verify window max diff %.3g", verify_cpu)
-		testing.expectf(t, verify_cpu <= 5e-2, "Qwen4 CPU verify window max diff %.3g", verify_cpu)
-	}
-	if lora_models_load(t, cpu, q4_path, "Qwen4 CPU swap back to Q4_K_S") {
-		back_cpu := lora_models_prefill(cpu, prompt)
-		lora_models_expect_close(t, "Qwen4 CPU swap back to Q4_K_S", back_cpu, q4_cpu.prefill, 1e-4)
-		delete(back_cpu)
-	}
-	if unload_failure := session_lora_unload(cpu); unload_failure != "" {
-		testing.expectf(t, false, "Qwen4 CPU unload: %s", unload_failure)
-		delete(unload_failure, runtime.heap_allocator())
-	}
-	base_again_cpu := lora_models_prefill(cpu, prompt)
-	lora_models_expect_close(t, "Qwen4 CPU unload restores base", base_again_cpu, base_cpu.prefill, 1e-4)
-	delete(base_again_cpu)
-	if mapped_ok {
-		mapped_after, after_ok := lora_models_file_digest(cpu)
-		testing.expect(t, after_ok && mapped_after == mapped_before, "Qwen4 CPU base file bytes changed")
-	}
-	destroy_session(cpu)
-	cpu = nil
 
 	// --- Vulkan: base -> Q4_K_S -> zero scale rejection -> Q8_0 -> verify/rollback -> unload ---
 	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false)

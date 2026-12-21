@@ -71,21 +71,8 @@ qwen4_router_lora_test_add_seeded_pair :: proc(
 	delete(b)
 }
 
-@(private = "file")
-qwen4_router_lora_test_adapter_destroy :: proc(adapter: ^LoRA_Adapter) {
-	if adapter.pairs != nil {
-		for key, pair in adapter.pairs {
-			delete(key)
-			delete(pair.a)
-			delete(pair.b)
-		}
-		delete(adapter.pairs)
-	}
-	adapter^ = {}
-}
-
 @(test)
-test_qwen4_router_lora_changes_logits_before_topk :: proc(t: ^testing.T) {
+test_qwen4_router_lora_logits_topk_and_zero_scale :: proc(t: ^testing.T) {
 	gate := [16]f32{
 		2, 0, 0, 0,
 		1, 0, 0, 0,
@@ -111,7 +98,7 @@ test_qwen4_router_lora_changes_logits_before_topk :: proc(t: ^testing.T) {
 	defer cpu.scratch_destroy(&scratch)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_router_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	qwen4_router_lora_test_set_pair(
 		&adapter, info.name, 1, 4, 4, 1,
 		[]f32{1, 0, 0, 0},
@@ -135,6 +122,25 @@ test_qwen4_router_lora_changes_logits_before_topk :: proc(t: ^testing.T) {
 	adapted_route := qwen4_router_lora_test_route_top2(logits[:])
 	testing.expect_value(t, adapted_route.ids, [2]i32{3, 2})
 	testing.expect(t, adapted_route.weights[0] != base_route.weights[0], "top-k weights must follow the adapted logits")
+
+	logits = {999, 999, 999, 999}
+	adapter.user_scale = 0
+	if !testing.expect(t, qwen4_router_logits(&weights, logits[:], &block, input[:], 1, &scratch, nil)) {
+		return
+	}
+	testing.expect_value(t, logits, base_logits)
+	testing.expect_value(t, qwen4_router_lora_test_route_top2(logits[:]), base_route)
+
+	pair := adapter.pairs[info.name]
+	pair.scale = 0
+	adapter.pairs[info.name] = pair
+	adapter.user_scale = 1
+	logits = {999, 999, 999, 999}
+	if !testing.expect(t, qwen4_router_logits(&weights, logits[:], &block, input[:], 1, &scratch, nil)) {
+		return
+	}
+	testing.expect_value(t, logits, base_logits)
+	testing.expect_value(t, qwen4_router_lora_test_route_top2(logits[:]), base_route)
 }
 
 @(test)
@@ -161,7 +167,7 @@ test_qwen4_router_lora_quantized_stored_base :: proc(t: ^testing.T) {
 		},
 	}
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_router_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	a := make([]f32, cols)
 	a[0] = 1
 	defer delete(a)
@@ -189,69 +195,6 @@ test_qwen4_router_lora_quantized_stored_base :: proc(t: ^testing.T) {
 		"quantized router delta %g, want 10",
 		logits[2]-base_logits[2],
 	)
-}
-
-@(test)
-test_qwen4_router_lora_scale_zero_equals_base :: proc(t: ^testing.T) {
-	gate := [16]f32{
-		2, 0, 0, 0,
-		1, 0, 0, 0,
-		0.5, 0, 0, 0,
-		0, 0, 0, 0,
-	}
-	input := [4]f32{1, 0, 0, 0}
-	info: gguf.Tensor
-	info.name = "blk.0.ffn_gate_inp.weight"
-	block := Qwen4_Block_Weights {
-		ffn_gate_inp = Tensor_View {
-			info  = &info,
-			data  = mem.slice_to_bytes(gate[:]),
-			dtype = .F32,
-			rows  = 4,
-			cols  = 4,
-		},
-	}
-	scratch: cpu.Scratch
-	if !testing.expect_value(t, cpu.scratch_init(&scratch, 4), mem.Allocator_Error.None) {
-		return
-	}
-	defer cpu.scratch_destroy(&scratch)
-	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_router_lora_test_adapter_destroy(&adapter)
-	qwen4_router_lora_test_set_pair(
-		&adapter, info.name, 1, 4, 4, 1,
-		[]f32{1, 0, 0, 0},
-		[]f32{0, 0, 5, 6},
-	)
-	weights := Qwen4_Weights{}
-	logits: [4]f32
-	if !testing.expect(t, qwen4_router_logits(&weights, logits[:], &block, input[:], 1, &scratch, nil)) {
-		return
-	}
-	base_logits := logits
-	base_route := qwen4_router_lora_test_route_top2(logits[:])
-
-	logits = {999, 999, 999, 999}
-	adapter.user_scale = 0
-	weights.lora = &adapter
-	if !testing.expect(t, qwen4_router_logits(&weights, logits[:], &block, input[:], 1, &scratch, nil)) {
-		return
-	}
-	testing.expect_value(t, logits, base_logits)
-	zero_user_route := qwen4_router_lora_test_route_top2(logits[:])
-	testing.expect_value(t, zero_user_route, base_route)
-
-	pair := adapter.pairs[info.name]
-	pair.scale = 0
-	adapter.pairs[info.name] = pair
-	adapter.user_scale = 1
-	logits = {999, 999, 999, 999}
-	if !testing.expect(t, qwen4_router_logits(&weights, logits[:], &block, input[:], 1, &scratch, nil)) {
-		return
-	}
-	testing.expect_value(t, logits, base_logits)
-	zero_pair_route := qwen4_router_lora_test_route_top2(logits[:])
-	testing.expect_value(t, zero_pair_route, base_route)
 }
 
 @(private = "file")
@@ -335,7 +278,7 @@ test_qwen4_router_lora_cpu_paths_same_semantics :: proc(t: ^testing.T) {
 	defer qwen4_router_lora_test_fixture_destroy(&window)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_router_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	qwen4_router_lora_test_add_seeded_pair(&adapter, "blk.0.ffn_gate_inp.weight", 2, TINY_EXPERTS, TINY_W, 1, 1)
 	qwen4_router_lora_test_add_seeded_pair(&adapter, "blk.1.ffn_gate_inp.weight", 2, TINY_EXPERTS, TINY_W, 1, 2)
 	sequential.model.weights.lora = &adapter
@@ -395,9 +338,9 @@ test_qwen4_router_lora_no_cross_request_leak :: proc(t: ^testing.T) {
 	}
 	defer qwen4_router_lora_test_fixture_destroy(&f)
 	adapter_a := LoRA_Adapter{user_scale = 1}
-	defer qwen4_router_lora_test_adapter_destroy(&adapter_a)
+	defer lora_test_adapter_destroy(&adapter_a)
 	adapter_b := LoRA_Adapter{user_scale = 1}
-	defer qwen4_router_lora_test_adapter_destroy(&adapter_b)
+	defer lora_test_adapter_destroy(&adapter_b)
 	qwen4_router_lora_test_add_seeded_pair(&adapter_a, "blk.0.ffn_gate_inp.weight", 2, TINY_EXPERTS, TINY_W, 1, 1)
 	qwen4_router_lora_test_add_seeded_pair(&adapter_a, "blk.1.ffn_gate_inp.weight", 2, TINY_EXPERTS, TINY_W, 1, 2)
 	qwen4_router_lora_test_add_seeded_pair(&adapter_b, "blk.0.ffn_gate_inp.weight", 2, TINY_EXPERTS, TINY_W, 1, 5)
@@ -454,37 +397,6 @@ test_qwen4_router_lora_no_cross_request_leak :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(router_before, f.model.weights.blocks[0].ffn_gate_inp.data), "router LoRA must not mutate base weights")
 }
 
-@(private = "file")
-qwen4_router_lora_test_f32_payload :: proc(values: []f32) -> []u8 {
-	out := make([]f32, len(values), context.temp_allocator)
-	copy(out, values)
-	return mem.slice_to_bytes(out)
-}
-
-@(private = "file")
-qwen4_router_lora_test_expect_load_failure :: proc(
-	t: ^testing.T,
-	dir: string,
-	base: ^gguf.File,
-	alpha: f32,
-	specs: []Lora_Test_Tensor,
-	want: string,
-) {
-	path, ok := lora_test_write_adapter_specs(t, dir, "qwen4", alpha, specs)
-	if !ok {
-		return
-	}
-	adapter, failure := lora_load(path, base, context.temp_allocator)
-	testing.expectf(t, adapter == nil, "adapter must be rejected (failure %q)", failure)
-	testing.expectf(t, strings.contains(failure, want), "failure %q must contain %q", failure, want)
-	if adapter != nil {
-		lora_destroy(adapter)
-	}
-	if failure != "" {
-		delete(failure, context.temp_allocator)
-	}
-}
-
 @(test)
 test_lora_load_qwen4_router_validates_layout_and_metadata :: proc(t: ^testing.T) {
 	dir, dir_err := os.make_directory_temp("", "ternshift-qwen4-router-lora-*", context.temp_allocator)
@@ -511,13 +423,13 @@ test_lora_load_qwen4_router_validates_layout_and_metadata :: proc(t: ^testing.T)
 		name    = a_name,
 		dims    = []u64{4, 2},
 		kind    = .F32,
-		payload = qwen4_router_lora_test_f32_payload(a_values),
+		payload = lora_test_f32_payload(a_values),
 	}
 	b := Lora_Test_Tensor{
 		name    = b_name,
 		dims    = []u64{2, 3},
 		kind    = .F32,
-		payload = qwen4_router_lora_test_f32_payload(b_values),
+		payload = lora_test_f32_payload(b_values),
 	}
 
 	valid_path, valid_ok := lora_test_write_adapter_specs(t, dir, "qwen4", 4, []Lora_Test_Tensor{a, b})
@@ -545,45 +457,45 @@ test_lora_load_qwen4_router_validates_layout_and_metadata :: proc(t: ^testing.T)
 	transposed_a.dims = []u64{2, 4}
 	transposed_b := b
 	transposed_b.dims = []u64{3, 2}
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{transposed_a, transposed_b}, "transposed A/B layout",
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{transposed_a, transposed_b}, "transposed A/B layout",
 	)
 
 	swapped_a := a
 	swapped_a.dims = []u64{2, 3}
-	swapped_a.payload = qwen4_router_lora_test_f32_payload(b_values)
+	swapped_a.payload = lora_test_f32_payload(b_values)
 	swapped_b := b
 	swapped_b.dims = []u64{4, 2}
-	swapped_b.payload = qwen4_router_lora_test_f32_payload(a_values)
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{swapped_a, swapped_b}, "swaps the A/B operands",
+	swapped_b.payload = lora_test_f32_payload(a_values)
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{swapped_a, swapped_b}, "swaps the A/B operands",
 	)
 
 	rank_three_a := a
 	rank_three_a.dims = []u64{4, 2, 1}
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{rank_three_a, b}, "rank-2",
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{rank_three_a, b}, "rank-2",
 	)
 
 	rank_mismatch_b := b
 	rank_mismatch_b.dims = []u64{3, 3}
-	rank_mismatch_b.payload = qwen4_router_lora_test_f32_payload([]f32{1, 2, 3, 4, 5, 6, 7, 8, 9})
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{a, rank_mismatch_b}, "incompatible layout",
+	rank_mismatch_b.payload = lora_test_f32_payload([]f32{1, 2, 3, 4, 5, 6, 7, 8, 9})
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{a, rank_mismatch_b}, "incompatible layout",
 	)
 
 	wrong_cols_a := a
 	wrong_cols_a.dims = []u64{3, 2}
-	wrong_cols_a.payload = qwen4_router_lora_test_f32_payload([]f32{1, 2, 3, 4, 5, 6})
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{wrong_cols_a, b}, "incompatible layout",
+	wrong_cols_a.payload = lora_test_f32_payload([]f32{1, 2, 3, 4, 5, 6})
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{wrong_cols_a, b}, "incompatible layout",
 	)
 
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{a}, "missing one component",
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{a}, "missing one component",
 	)
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 0, []Lora_Test_Tensor{a, b}, "alpha",
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 0, base, []Lora_Test_Tensor{a, b}, "alpha",
 	)
 	i32_a := Lora_Test_Tensor{
 		name    = a_name,
@@ -591,7 +503,7 @@ test_lora_load_qwen4_router_validates_layout_and_metadata :: proc(t: ^testing.T)
 		kind    = .I32,
 		payload = make([]u8, 32, context.temp_allocator),
 	}
-	qwen4_router_lora_test_expect_load_failure(
-		t, dir, base, 4, []Lora_Test_Tensor{i32_a, b}, "unsupported LoRA tensor dtype I32",
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 4, base, []Lora_Test_Tensor{i32_a, b}, "unsupported LoRA tensor dtype I32",
 	)
 }

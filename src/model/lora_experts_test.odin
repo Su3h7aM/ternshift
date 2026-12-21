@@ -141,29 +141,6 @@ lora_expert_test_tensor :: proc(
 }
 
 @(private = "file")
-lora_expert_test_expect_failure :: proc(
-	t: ^testing.T,
-	dir: string,
-	base: ^gguf.File,
-	specs: []Lora_Test_Tensor,
-	want: string,
-) {
-	path, ok := lora_test_write_adapter_specs(t, dir, "qwen4", 6, specs)
-	if !testing.expect(t, ok, "routed-expert adapter fixture must be written") {
-		return
-	}
-	adapter, failure := lora_load(path, base, context.temp_allocator)
-	testing.expectf(t, adapter == nil, "adapter must be rejected (failure %q)", failure)
-	testing.expectf(t, strings.contains(failure, want), "failure %q must contain %q", failure, want)
-	if adapter != nil {
-		lora_destroy(adapter)
-	}
-	if failure != "" {
-		delete(failure, context.temp_allocator)
-	}
-}
-
-@(private = "file")
 lora_expert_test_check_pair :: proc(
 	t: ^testing.T,
 	adapter: ^LoRA_Adapter,
@@ -340,8 +317,8 @@ test_lora_qwen4_routed_experts_loads_rank3_slices :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_lora_qwen4_routed_experts_rejects_expert_count :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-qwen4-expert-count-*", context.temp_allocator)
+test_lora_qwen4_routed_experts_rejects_invalid_adapters :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "ternshift-lora-qwen4-expert-reject-*", context.temp_allocator)
 	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
 		return
 	}
@@ -349,136 +326,65 @@ test_lora_qwen4_routed_experts_rejects_expert_count :: proc(t: ^testing.T) {
 	emb, ff, experts := 32, 64, 3
 	target := "blk.0.ffn_gate_exps.weight"
 	base := lora_expert_test_open_base(
-		t, dir, "base-count.gguf", emb, ff, experts, experts,
+		t, dir, "base.gguf", emb, ff, experts, experts,
 		[]Lora_Expert_Test_Base_Spec{lora_expert_test_base_spec(target, emb, ff, experts, 11)},
 	)
-	if !testing.expect(t, base != nil, "count base fixture must open") {
+	if !testing.expect(t, base != nil, "base fixture must open") {
 		return
 	}
 	defer gguf.close(base)
 
-	a := lora_expert_test_tensor(
+	good_a := lora_expert_test_tensor(
+		target, ".lora_a", []u64{u64(emb), 2, u64(experts)},
+		lora_expert_test_f16_sequence(2 * emb * experts, 1),
+	)
+	good_b := lora_expert_test_tensor(
+		target, ".lora_b", []u64{2, u64(ff), u64(experts)},
+		lora_expert_test_f16_sequence(ff * 2 * experts, 2),
+	)
+
+	// Expert count mismatch in adapter and in base metadata.
+	extra_a := lora_expert_test_tensor(
 		target, ".lora_a", []u64{u64(emb), 2, u64(experts + 1)},
 		lora_expert_test_f16_sequence(2 * emb * (experts + 1), 1),
 	)
-	b := lora_expert_test_tensor(
+	extra_b := lora_expert_test_tensor(
 		target, ".lora_b", []u64{2, u64(ff), u64(experts + 1)},
 		lora_expert_test_f16_sequence(ff * 2 * (experts + 1), 2),
 	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{a, b}, "expert count")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{extra_a, extra_b}, "expert count")
 
 	meta_base := lora_expert_test_open_base(
 		t, dir, "base-count-metadata.gguf", emb, ff, experts, experts + 1,
 		[]Lora_Expert_Test_Base_Spec{lora_expert_test_base_spec(target, emb, ff, experts, 13)},
 	)
-	if !testing.expect(t, meta_base != nil, "metadata count base fixture must open") {
-		return
+	if testing.expect(t, meta_base != nil, "metadata count base fixture must open") {
+		defer gguf.close(meta_base)
+		lora_test_expect_load_failure(t, dir, "qwen4", 6, meta_base, []Lora_Test_Tensor{good_a, good_b}, "expert count")
 	}
-	defer gguf.close(meta_base)
-	good_a := lora_expert_test_tensor(
-		target, ".lora_a", []u64{u64(emb), 2, u64(experts)},
-		lora_expert_test_f16_sequence(2 * emb * experts, 3),
-	)
-	good_b := lora_expert_test_tensor(
-		target, ".lora_b", []u64{2, u64(ff), u64(experts)},
-		lora_expert_test_f16_sequence(ff * 2 * experts, 4),
-	)
-	lora_expert_test_expect_failure(t, dir, meta_base, []Lora_Test_Tensor{good_a, good_b}, "expert count")
-}
 
-@(test)
-test_lora_qwen4_routed_experts_rejects_shape_and_rank :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-qwen4-expert-shape-*", context.temp_allocator)
-	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
-		return
-	}
-	defer os.remove_all(dir)
-	emb, ff, experts := 32, 64, 3
-	target := "blk.0.ffn_gate_exps.weight"
-	base := lora_expert_test_open_base(
-		t, dir, "base-shape.gguf", emb, ff, experts, experts,
-		[]Lora_Expert_Test_Base_Spec{lora_expert_test_base_spec(target, emb, ff, experts, 11)},
-	)
-	if !testing.expect(t, base != nil, "shape base fixture must open") {
-		return
-	}
-	defer gguf.close(base)
-
-	good_a := lora_expert_test_tensor(
-		target, ".lora_a", []u64{u64(emb), 2, u64(experts)},
-		lora_expert_test_f16_sequence(2 * emb * experts, 1),
-	)
+	// Shape and rank mismatches.
 	bad_rows_b := lora_expert_test_tensor(
 		target, ".lora_b", []u64{2, u64(ff + 16), u64(experts)},
 		lora_expert_test_f16_sequence((ff + 16) * 2 * experts, 2),
 	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{good_a, bad_rows_b}, "shape/layout")
-
 	bad_rank_b := lora_expert_test_tensor(
 		target, ".lora_b", []u64{3, u64(ff), u64(experts)},
 		lora_expert_test_f16_sequence(ff * 3 * experts, 3),
 	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{good_a, bad_rank_b}, "shape/layout")
-
 	bad_cols_a := lora_expert_test_tensor(
 		target, ".lora_a", []u64{u64(emb / 2), 2, u64(experts)},
 		lora_expert_test_f16_sequence(2 * (emb / 2) * experts, 4),
 	)
-	good_b := lora_expert_test_tensor(
-		target, ".lora_b", []u64{2, u64(ff), u64(experts)},
-		lora_expert_test_f16_sequence(ff * 2 * experts, 5),
-	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{bad_cols_a, good_b}, "shape/layout")
-}
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{good_a, bad_rows_b}, "shape/layout")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{good_a, bad_rank_b}, "shape/layout")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{bad_cols_a, good_b}, "shape/layout")
 
-@(test)
-test_lora_qwen4_routed_experts_rejects_missing_pair :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-qwen4-expert-pair-*", context.temp_allocator)
-	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
-		return
-	}
-	defer os.remove_all(dir)
-	emb, ff, experts := 32, 64, 3
-	target := "blk.0.ffn_gate_exps.weight"
-	base := lora_expert_test_open_base(
-		t, dir, "base-pair.gguf", emb, ff, experts, experts,
-		[]Lora_Expert_Test_Base_Spec{lora_expert_test_base_spec(target, emb, ff, experts, 11)},
-	)
-	if !testing.expect(t, base != nil, "pair base fixture must open") {
-		return
-	}
-	defer gguf.close(base)
+	// Missing pair component.
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{good_a}, "missing one component")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{good_b}, "missing one component")
 
-	a := lora_expert_test_tensor(
-		target, ".lora_a", []u64{u64(emb), 2, u64(experts)},
-		lora_expert_test_f16_sequence(2 * emb * experts, 1),
-	)
-	b := lora_expert_test_tensor(
-		target, ".lora_b", []u64{2, u64(ff), u64(experts)},
-		lora_expert_test_f16_sequence(ff * 2 * experts, 2),
-	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{a}, "missing one component")
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{b}, "missing one component")
-}
-
-@(test)
-test_lora_qwen4_routed_experts_rejects_unknown_layout_and_aliases :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-qwen4-expert-layout-*", context.temp_allocator)
-	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
-		return
-	}
-	defer os.remove_all(dir)
-	emb, ff, experts := 32, 64, 3
-	target := "blk.0.ffn_gate_exps.weight"
-	base := lora_expert_test_open_base(
-		t, dir, "base-layout.gguf", emb, ff, experts, experts,
-		[]Lora_Expert_Test_Base_Spec{lora_expert_test_base_spec(target, emb, ff, experts, 11)},
-	)
-	if !testing.expect(t, base != nil, "layout base fixture must open") {
-		return
-	}
-	defer gguf.close(base)
-
+	// Unknown layouts and non-canonical/fused aliases.
 	packed_a := lora_expert_test_tensor(
 		target, ".lora_a", []u64{u64(emb), 2 * u64(experts)},
 		lora_expert_test_f16_sequence(2 * experts * emb, 1),
@@ -487,7 +393,7 @@ test_lora_qwen4_routed_experts_rejects_unknown_layout_and_aliases :: proc(t: ^te
 		target, ".lora_b", []u64{2 * u64(experts), u64(ff)},
 		lora_expert_test_f16_sequence(ff * 2 * experts, 2),
 	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{packed_a, packed_b}, "unsupported layout")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{packed_a, packed_b}, "unsupported layout")
 
 	expert_major_a := lora_expert_test_tensor(
 		target, ".lora_a", []u64{u64(experts), u64(emb), 2},
@@ -497,8 +403,8 @@ test_lora_qwen4_routed_experts_rejects_unknown_layout_and_aliases :: proc(t: ^te
 		target, ".lora_b", []u64{u64(experts), u64(ff), 2},
 		lora_expert_test_f16_sequence(2 * ff * experts, 4),
 	)
-	lora_expert_test_expect_failure(
-		t, dir, base, []Lora_Test_Tensor{expert_major_a, expert_major_b}, "unknown expert-major layout",
+	lora_test_expect_load_failure(
+		t, dir, "qwen4", 6, base, []Lora_Test_Tensor{expert_major_a, expert_major_b}, "unknown expert-major layout",
 	)
 
 	noncanonical := "blk.00.ffn_gate_exps.weight"
@@ -510,7 +416,7 @@ test_lora_qwen4_routed_experts_rejects_unknown_layout_and_aliases :: proc(t: ^te
 		noncanonical, ".lora_b", []u64{2, u64(ff), u64(experts)},
 		lora_expert_test_f16_sequence(ff * 2 * experts, 6),
 	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{noncanonical_a, noncanonical_b}, "not canonical")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{noncanonical_a, noncanonical_b}, "not canonical")
 
 	fused_target := "blk.0.ffn_gate_up_exps.weight"
 	fused_a := lora_expert_test_tensor(
@@ -521,36 +427,14 @@ test_lora_qwen4_routed_experts_rejects_unknown_layout_and_aliases :: proc(t: ^te
 		fused_target, ".lora_b", []u64{2, u64(2 * ff), u64(experts)},
 		lora_expert_test_f16_sequence(2 * ff * 2 * experts, 8),
 	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{fused_a, fused_b}, "canonical ffn_gate_exps")
-}
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{fused_a, fused_b}, "canonical ffn_gate_exps")
 
-@(test)
-test_lora_qwen4_routed_experts_rejects_dtype :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-qwen4-expert-dtype-*", context.temp_allocator)
-	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
-		return
-	}
-	defer os.remove_all(dir)
-	emb, ff, experts := 32, 64, 3
-	target := "blk.0.ffn_gate_exps.weight"
-	base := lora_expert_test_open_base(
-		t, dir, "base-dtype.gguf", emb, ff, experts, experts,
-		[]Lora_Expert_Test_Base_Spec{lora_expert_test_base_spec(target, emb, ff, experts, 11)},
-	)
-	if !testing.expect(t, base != nil, "dtype base fixture must open") {
-		return
-	}
-	defer gguf.close(base)
-
+	// Unsupported dtype.
 	i32_a := Lora_Test_Tensor {
 		name    = strings.concatenate({target, ".lora_a"}, context.temp_allocator),
 		dims    = []u64{u64(emb), 2, u64(experts)},
 		kind    = .I32,
 		payload = make([]u8, 2 * emb * experts * 4, context.temp_allocator),
 	}
-	good_b := lora_expert_test_tensor(
-		target, ".lora_b", []u64{2, u64(ff), u64(experts)},
-		lora_expert_test_f16_sequence(ff * 2 * experts, 2),
-	)
-	lora_expert_test_expect_failure(t, dir, base, []Lora_Test_Tensor{i32_a, good_b}, "unsupported LoRA tensor dtype I32")
+	lora_test_expect_load_failure(t, dir, "qwen4", 6, base, []Lora_Test_Tensor{i32_a, good_b}, "unsupported LoRA tensor dtype I32")
 }

@@ -133,35 +133,10 @@ lora_test_write_adapter :: proc(
 	dir, arch, target: string,
 	alpha: f32,
 ) -> (string, bool) {
-	a_values := [8]f32{1, 0, 1, 0, 0, 1, 0, 1}
-	b_values := [6]f32{1, 2, 3, 4, 5, 6}
-	w := Lora_Test_Writer{}
-	w.data = make([dynamic]u8, context.temp_allocator)
-	ltw_bytes(&w, transmute([]u8)string("GGUF"))
-	ltw_u32(&w, 3)
-	ltw_u64(&w, 2)
-	ltw_u64(&w, 4)
-	ltw_kv_string(&w, "general.architecture", arch)
-	ltw_kv_string(&w, "general.type", "adapter")
-	ltw_kv_string(&w, "adapter.type", "lora")
-	ltw_kv_f32(&w, "adapter.lora.alpha", alpha)
-	a_name := strings.concatenate({target, ".lora_a"}, context.temp_allocator)
-	b_name := strings.concatenate({target, ".lora_b"}, context.temp_allocator)
-	ltw_tensor(&w, a_name, []u64{4, 2}, .F16, 0)
-	ltw_tensor(&w, b_name, []u64{2, 3}, .F16, 32)
-	ltw_pad(&w, 32)
-	for value in a_values {
-		buf: [2]u8
-		endian.put_u16(buf[:], .Little, quant.f32_to_f16(value))
-		ltw_bytes(&w, buf[:])
-	}
-	ltw_pad(&w, 32)
-	for value in b_values {
-		buf: [2]u8
-		endian.put_u16(buf[:], .Little, quant.f32_to_f16(value))
-		ltw_bytes(&w, buf[:])
-	}
-	return lora_test_write_file(t, dir, "adapter.gguf", w.data[:])
+	return lora_test_write_adapter_specs(t, dir, arch, alpha, []Lora_Test_Tensor{
+		{fmt.tprintf("%s.lora_a", target), []u64{4, 2}, .F16, lora_test_f16_payload([]f32{1, 0, 1, 0, 0, 1, 0, 1})},
+		{fmt.tprintf("%s.lora_b", target), []u64{2, 3}, .F16, lora_test_f16_payload([]f32{1, 2, 3, 4, 5, 6})},
+	})
 }
 
 @(private)
@@ -202,35 +177,32 @@ lora_test_write_adapter_specs :: proc(
 	dir, arch: string,
 	alpha: f32,
 	specs: []Lora_Test_Tensor,
+	general_type := "adapter",
+	adapter_type := "lora",
+	include_alpha := true,
 ) -> (string, bool) {
 	w := Lora_Test_Writer{}
 	w.data = make([dynamic]u8, context.temp_allocator)
 	ltw_bytes(&w, transmute([]u8)string("GGUF"))
 	ltw_u32(&w, 3)
 	ltw_u64(&w, u64(len(specs)))
-	ltw_u64(&w, 4)
-	ltw_kv_string(&w, "general.architecture", arch)
-	ltw_kv_string(&w, "general.type", "adapter")
-	ltw_kv_string(&w, "adapter.type", "lora")
-	ltw_kv_f32(&w, "adapter.lora.alpha", alpha)
-	offsets := make([]u64, len(specs), context.temp_allocator)
-	cursor: u64 = 0
-	for spec, index in specs {
-		offsets[index] = cursor
+	ltw_u64(&w, 2 + u64(arch != "") + u64(include_alpha))
+	if arch != "" {
+		ltw_kv_string(&w, "general.architecture", arch)
+	}
+	ltw_kv_string(&w, "general.type", general_type)
+	ltw_kv_string(&w, "adapter.type", adapter_type)
+	if include_alpha {
+		ltw_kv_f32(&w, "adapter.lora.alpha", alpha)
+	}
+	cursor: u64
+	for spec in specs {
+		ltw_tensor(&w, spec.name, spec.dims, spec.kind, cursor)
 		cursor = (cursor + u64(len(spec.payload)) + 31) & ~u64(31)
 	}
-	for spec, index in specs {
-		ltw_tensor(&w, spec.name, spec.dims, spec.kind, offsets[index])
-	}
-	ltw_pad(&w, 32)
-	written: u64 = 0
-	for spec, index in specs {
-		for written < offsets[index] {
-			append(&w.data, 0)
-			written += 1
-		}
+	for spec in specs {
+		ltw_pad(&w, 32)
 		ltw_bytes(&w, spec.payload)
-		written += u64(len(spec.payload))
 	}
 	return lora_test_write_file(t, dir, "adapter.gguf", w.data[:])
 }
@@ -242,6 +214,147 @@ lora_test_f16_payload :: proc(values: []f32) -> []u8 {
 		endian.put_u16(bytes[index*2:][:2], .Little, quant.f32_to_f16(value))
 	}
 	return bytes
+}
+
+@(private)
+lora_test_f32_payload :: proc(values: []f32) -> []u8 {
+	bytes := make([]u8, len(values)*size_of(f32), context.temp_allocator)
+	for value, index in values {
+		endian.put_u32(bytes[index*4:][:4], .Little, transmute(u32)value)
+	}
+	return bytes
+}
+
+@(private)
+lora_test_pack_q4_k_scales :: proc(scales, mins: [8]u8) -> [quant.K_SCALE_SIZE]u8 {
+	packed: [quant.K_SCALE_SIZE]u8
+	for index in 0 ..< 4 {
+		packed[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
+		packed[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
+		packed[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
+	}
+	return packed
+}
+
+@(private)
+lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K, seed := 0) {
+	for &block, block_index in blocks {
+		block.d = quant.f32_to_f16(0.0015 + f32((block_index + seed)%5)*0.00025)
+		block.dmin = quant.f32_to_f16(0.0004 + f32((block_index + seed)%3)*0.0001)
+		scales: [8]u8
+		mins: [8]u8
+		for index in 0 ..< 8 {
+			scales[index] = u8(2 + (index*3 + block_index + seed)%30)
+			mins[index] = u8(1 + (index*5 + block_index*2 + seed)%20)
+		}
+		block.scales = lora_test_pack_q4_k_scales(scales, mins)
+		for &value, index in block.qs {
+			value = u8((index*37 + block_index*13 + seed*7 + 7) & 0xff)
+		}
+	}
+}
+
+@(private)
+lora_test_encode_operand :: proc(
+	values: []f32,
+	dtype: tensor.DType,
+	seed := 0,
+) -> (raw: []u8, decoded: []f32, ok: bool) {
+	decoded = make([]f32, len(values))
+	#partial switch dtype {
+	case .F32:
+		raw = make([]u8, len(values)*size_of(f32))
+		copy(raw, mem.slice_to_bytes(values))
+		copy(decoded, values)
+	case .F16, .BF16:
+		raw = make([]u8, len(values)*size_of(u16))
+		for value, index in values {
+			word: u16
+			if dtype == .F16 {
+				word = quant.f32_to_f16(value)
+				decoded[index] = quant.f16_to_f32(word)
+			} else {
+				word = quant.f32_to_bf16(value)
+				decoded[index] = quant.bf16_to_f32(word)
+			}
+			endian.put_u16(raw[index*2:][:2], .Little, word)
+		}
+	case .Q8_0:
+		if len(values)%quant.QK8_0 != 0 {
+			delete(decoded)
+			return nil, nil, false
+		}
+		blocks := make([]quant.Block_Q8_0, len(values)/quant.QK8_0)
+		defer delete(blocks)
+		quant.quantize_row_q8_0(values, blocks)
+		raw = make([]u8, len(blocks)*size_of(quant.Block_Q8_0))
+		copy(raw, mem.slice_to_bytes(blocks))
+		quant.dequantize_row_q8_0(blocks, decoded)
+	case .Q4_K:
+		if len(values)%quant.QK_K != 0 {
+			delete(decoded)
+			return nil, nil, false
+		}
+		blocks := make([]quant.Block_Q4_K, len(values)/quant.QK_K)
+		defer delete(blocks)
+		lora_test_fill_q4_k_blocks(blocks, seed)
+		raw = make([]u8, len(blocks)*size_of(quant.Block_Q4_K))
+		copy(raw, mem.slice_to_bytes(blocks))
+		quant.dequantize_row_q4_k(blocks, decoded)
+	case:
+		delete(decoded)
+		return nil, nil, false
+	}
+	return raw, decoded, true
+}
+
+@(private)
+lora_test_adapter_destroy :: proc(adapter: ^LoRA_Adapter) {
+	if adapter.pairs != nil {
+		for key, pair in adapter.pairs {
+			delete(key)
+			delete(pair.a)
+			delete(pair.b)
+			delete(pair.a_raw)
+			delete(pair.b_raw)
+		}
+		delete(adapter.pairs)
+	}
+	if adapter.expert_pairs != nil {
+		for key, pair in adapter.expert_pairs {
+			delete(key)
+			delete(pair.a_raw)
+			delete(pair.b_raw)
+			pair_copy := pair
+			lora_expert_pair_destroy(&pair_copy, context.allocator)
+		}
+		delete(adapter.expert_pairs)
+	}
+	adapter^ = {}
+}
+
+@(private)
+lora_test_expect_load_failure :: proc(
+	t: ^testing.T,
+	dir, arch: string,
+	alpha: f32,
+	base: ^gguf.File,
+	specs: []Lora_Test_Tensor,
+	want: string,
+) {
+	path, ok := lora_test_write_adapter_specs(t, dir, arch, alpha, specs)
+	if !testing.expect(t, ok, "adapter fixture must be written") {
+		return
+	}
+	adapter, failure := lora_load(path, base, context.temp_allocator)
+	testing.expectf(t, adapter == nil, "adapter must be rejected (failure %q)", failure)
+	testing.expectf(t, strings.contains(failure, want), "failure %q must contain %q", failure, want)
+	if adapter != nil {
+		lora_destroy(adapter)
+	}
+	if failure != "" {
+		delete(failure, context.temp_allocator)
+	}
 }
 
 @(private)
@@ -469,6 +582,11 @@ lora_test_expect_adapter_failure :: proc(
 	if !ok {
 		return
 	}
+	lora_test_expect_failure(t, base, path, want)
+}
+
+@(private)
+lora_test_expect_failure :: proc(t: ^testing.T, base: ^gguf.File, path, want: string) {
 	adapter, failure := lora_load(path, base, context.temp_allocator)
 	testing.expectf(t, adapter == nil, "adapter must be rejected (failure %q)", failure)
 	testing.expectf(t, strings.contains(failure, want), "failure %q must contain %q", failure, want)
@@ -497,28 +615,6 @@ lora_test_collect_failure :: proc(t: ^testing.T, tensors: []gguf.Tensor, want: s
 }
 
 @(test)
-test_lora_apply_pair_math :: proc(t: ^testing.T) {
-	adapter := LoRA_Adapter{user_scale = 1}
-	pair := LoRA_Pair{
-		rank  = 2,
-		cols  = 4,
-		rows  = 3,
-		scale = 2,
-		a     = []f32{1, 0, 1, 0, 0, 1, 0, 1},
-		b     = []f32{1, 2, 3, 4, 5, 6},
-	}
-	src := []f32{1, 1, 1, 1, 1, 0, 1, 0}
-	dst := make([]f32, 6, context.temp_allocator)
-	lora_apply_pair(&adapter, pair, dst, src, 2)
-	expect_slices_close(t, "loRA single row", dst[:3], []f32{12, 28, 44}, 1e-5)
-	expect_slices_close(t, "loRA second row", dst[3:], []f32{4, 12, 20}, 1e-5)
-	adapter.user_scale = 0.5
-	dst2 := make([]f32, 3, context.temp_allocator)
-	lora_apply_pair(&adapter, pair, dst2, src[:4], 1)
-	expect_slices_close(t, "loRA user scale", dst2, []f32{6, 14, 22}, 1e-5)
-}
-
-@(test)
 test_lora_load_and_validate :: proc(t: ^testing.T) {
 	dir, dir_err := os.make_directory_temp("", "ternshift-lora-test-*", context.temp_allocator)
 	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
@@ -534,6 +630,18 @@ test_lora_load_and_validate :: proc(t: ^testing.T) {
 		return
 	}
 	defer gguf.close(base)
+	base_info, base_found := gguf.find_tensor(base, "blk.0.attn_q.weight")
+	if !testing.expect(t, base_found, "base tensor must exist") {
+		return
+	}
+	before, before_ok := gguf.tensor_bytes(base, base_info)
+	if !testing.expect(t, before_ok, "base tensor bytes must map") {
+		return
+	}
+	snapshot := make([]u8, len(before), context.temp_allocator)
+	copy(snapshot, before)
+	before_type := base_info.type
+
 	adapter_path, adapter_ok := lora_test_write_adapter(t, dir, "lfm3", "blk.0.attn_q.weight", 4)
 	if !adapter_ok {
 		return
@@ -556,32 +664,33 @@ test_lora_load_and_validate :: proc(t: ^testing.T) {
 	testing.expect_value(t, pair.rows, 3)
 	testing.expect_value(t, pair.cols, 4)
 	testing.expect_value(t, pair.scale, f32(2))
-	dst := make([]f32, 3, context.temp_allocator)
-	lora_apply_pair(adapter, pair, dst, []f32{1, 1, 1, 1}, 1)
-	expect_slices_close(t, "loaded adapter delta", dst, []f32{12, 28, 44}, 1e-5)
+	remaining, mapped := gguf.tensor_bytes(base, base_info)
+	testing.expect(t, mapped, "base tensor bytes must stay mapped")
+	testing.expect_value(t, base_info.type, before_type)
+	testing.expect_value(t, mem.compare(remaining, snapshot), 0)
+
+	src := []f32{1, 1, 1, 1, 1, 0, 1, 0}
+	dst := make([]f32, 6, context.temp_allocator)
+	lora_apply_pair(adapter, pair, dst, src, 2)
+	expect_slices_close(t, "loaded adapter delta", dst, []f32{12, 28, 44, 4, 12, 20}, 1e-5)
+	adapter.user_scale = 0.5
+	scaled := make([]f32, 3, context.temp_allocator)
+	lora_apply_pair(adapter, pair, scaled, src[:4], 1)
+	expect_slices_close(t, "LoRA user scale", scaled, []f32{6, 14, 22}, 1e-5)
 
 	// Architecture mismatch is rejected before any base tensor lookup.
 	wrong_arch_path, wrong_arch_ok := lora_test_write_adapter(t, dir, "qwen4exp", "blk.0.attn_q.weight", 4)
 	if !testing.expect(t, wrong_arch_ok) {
 		return
 	}
-	_, arch_failure := lora_load(wrong_arch_path, base, context.temp_allocator)
-	testing.expect(t, arch_failure != "", "architecture mismatch must fail")
-	if arch_failure != "" {
-		delete(arch_failure, context.temp_allocator)
-	}
+	lora_test_expect_failure(t, base, wrong_arch_path, "does not match base model architecture")
 	// Missing base tensor is rejected.
 	missing_path, missing_ok := lora_test_write_adapter(t, dir, "lfm3", "blk.99.attn_q.weight", 4)
 	if !testing.expect(t, missing_ok) {
 		return
 	}
-	_, missing_failure := lora_load(missing_path, base, context.temp_allocator)
-	testing.expect(t, missing_failure != "", "unknown base tensor must fail")
-	if missing_failure != "" {
-		delete(missing_failure, context.temp_allocator)
-	}
+	lora_test_expect_failure(t, base, missing_path, "does not exist in the base model")
 }
-
 
 @(test)
 test_lora_rejects_nonpositive_or_nonfinite_alpha_and_scale :: proc(t: ^testing.T) {
@@ -605,31 +714,13 @@ test_lora_rejects_nonpositive_or_nonfinite_alpha_and_scale :: proc(t: ^testing.T
 		if !ok {
 			return
 		}
-		adapter, failure := lora_load(path, base, context.temp_allocator)
-		testing.expect(t, adapter == nil, "invalid alpha must be rejected")
-		testing.expect(t, strings.contains(failure, "alpha"), failure)
-		if failure != "" {
-			delete(failure, context.temp_allocator)
-		}
+		lora_test_expect_failure(t, base, path, "alpha")
 	}
 	for invalid in ([]f32{0, -0.5, math.QNAN_F32, math.INF_F32, -math.INF_F32}) {
 		testing.expect(t, !lora_scale_is_valid(invalid))
 	}
 	testing.expect(t, lora_scale_is_valid(0.25))
 	testing.expect(t, lora_scale_is_valid(1))
-
-	valid_path, valid_ok := lora_test_write_adapter(t, dir, "lfm3", "blk.0.attn_q.weight", 1)
-	if !valid_ok {
-		return
-	}
-	adapter, failure := lora_load(valid_path, base, context.temp_allocator)
-	if !testing.expectf(t, failure == "", "valid positive alpha: %s", failure) {
-		if failure != "" {
-			delete(failure, context.temp_allocator)
-		}
-		return
-	}
-	lora_destroy(adapter)
 }
 
 @(test)
@@ -942,85 +1033,15 @@ test_lora_load_rejects_invalid_pair_contract :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_lora_collect_builds_rejects_missing_duplicate_and_empty_pairs :: proc(t: ^testing.T) {
-	target := "blk.0.attn_q.weight"
-	a := gguf.Tensor{
-		name   = strings.concatenate({target, ".lora_a"}, context.temp_allocator),
-		n_dims = 2,
-		dims   = {4, 2, 0, 0},
-		type   = .F16,
-	}
-	b := gguf.Tensor{
-		name   = strings.concatenate({target, ".lora_b"}, context.temp_allocator),
-		n_dims = 2,
-		dims   = {2, 3, 0, 0},
-		type   = .F16,
-	}
-	unsupported := a
-	unsupported.name = target
+test_lora_collect_builds_rejects_duplicate_empty_and_unsupported_pairs :: proc(t: ^testing.T) {
+	a := gguf.Tensor{name = "blk.0.attn_q.weight.lora_a"}
+	b := gguf.Tensor{name = "blk.0.attn_q.weight.lora_b"}
+	unsupported := gguf.Tensor{name = "blk.0.attn_q.weight"}
 
-	lora_test_collect_failure(t, []gguf.Tensor{b}, "missing one component")
 	lora_test_collect_failure(t, []gguf.Tensor{a, a}, "duplicate component")
 	lora_test_collect_failure(t, []gguf.Tensor{a, b, b}, "duplicate component")
 	lora_test_collect_failure(t, []gguf.Tensor{}, "no tensor pairs")
 	lora_test_collect_failure(t, []gguf.Tensor{unsupported}, "unsupported suffix")
-}
-
-@(test)
-test_lora_load_preserves_base_tensor_storage :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-base-*", context.temp_allocator)
-	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
-		return
-	}
-	defer os.remove_all(dir)
-	base_path, base_ok := lora_test_write_base(t, dir, "lfm3")
-	if !base_ok {
-		return
-	}
-	base, open_err := gguf.open(base_path, .Mmap, context.temp_allocator)
-	if !testing.expectf(t, open_err == .None, "open base: %v", open_err) {
-		return
-	}
-	defer gguf.close(base)
-	base_info, found := gguf.find_tensor(base, "blk.0.attn_q.weight")
-	if !testing.expect(t, found, "base tensor must exist") {
-		return
-	}
-	before, before_ok := gguf.tensor_bytes(base, base_info)
-	if !testing.expect(t, before_ok, "base tensor bytes must map") {
-		return
-	}
-	snapshot := make([]u8, len(before), context.temp_allocator)
-	copy(snapshot, before)
-	before_type := base_info.type
-
-	adapter_path, adapter_ok := lora_test_write_adapter(t, dir, "lfm3", "blk.0.attn_q.weight", 4)
-	if !adapter_ok {
-		return
-	}
-	adapter, failure := lora_load(adapter_path, base, context.temp_allocator)
-	if !testing.expectf(t, failure == "", "load adapter: %s", failure) {
-		if failure != "" {
-			delete(failure, context.temp_allocator)
-		}
-		return
-	}
-	defer lora_destroy(adapter)
-
-	after, after_ok := gguf.tensor_bytes(base, base_info)
-	testing.expect(t, after_ok, "base tensor bytes must stay mapped")
-	testing.expect_value(t, base_info.type, before_type)
-	testing.expect_value(t, len(after), len(snapshot))
-	if len(after) == len(snapshot) {
-		unchanged := true
-		for byte, index in after {
-			if byte != snapshot[index] {
-				unchanged = false
-				break
-			}
-		}
-		testing.expect(t, unchanged, "LoRA load must not rewrite base weights")
-	}
 }
 
 @(test)

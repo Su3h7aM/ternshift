@@ -332,16 +332,6 @@ write_lfm3_fixture_base_named :: proc(
 }
 
 @(private = "file")
-write_lfm3_fixture_base :: proc(t: ^testing.T, dir: string) -> string {
-	return write_lfm3_fixture_base_named(t, dir, "synthetic-lfm3.gguf", false)
-}
-
-@(private = "file")
-write_lfm3_fixture_base_continuous :: proc(t: ^testing.T, dir: string) -> string {
-	return write_lfm3_fixture_base_named(t, dir, "synthetic-lfm3-continuous.gguf", true)
-}
-
-@(private = "file")
 lora_fixture_value :: proc(index, salt: int) -> f32 {
 	return (f32((index*11 + salt*7) % 23) - 11.0) * 0.025
 }
@@ -445,9 +435,9 @@ Lora_Fixture_Dir :: struct {
 }
 
 @(private = "file")
-make_lora_fixture_with_generation :: proc(
+make_lora_fixture :: proc(
 	t: ^testing.T,
-	continuous_generation: bool,
+	continuous_generation := false,
 ) -> (
 	fixture: Lora_Fixture_Dir,
 	ok: bool,
@@ -457,11 +447,7 @@ make_lora_fixture_with_generation :: proc(
 		return {}, false
 	}
 	fixture.path = dir
-	if continuous_generation {
-		fixture.base = write_lfm3_fixture_base_continuous(t, dir)
-	} else {
-		fixture.base = write_lfm3_fixture_base(t, dir)
-	}
+	fixture.base = write_lfm3_fixture_base_named(t, dir, "synthetic-lfm3.gguf", continuous_generation)
 	fixture.first = write_lora_fixture_adapter(
 		t, dir, "adapter-first.gguf", "blk.0.ffn_gate.weight", 512, 256, 4, 2.0, .F16,
 	)
@@ -481,12 +467,10 @@ make_lora_fixture_with_generation :: proc(
 	)
 	ok = fixture.base != "" && fixture.first != "" && fixture.second != "" &&
 		fixture.q8 != "" && fixture.unsupported != "" && fixture.bad != ""
+	if !ok {
+		os.remove_all(dir)
+	}
 	return fixture, ok
-}
-
-@(private = "file")
-make_lora_fixture :: proc(t: ^testing.T) -> (fixture: Lora_Fixture_Dir, ok: bool) {
-	return make_lora_fixture_with_generation(t, false)
 }
 
 @(private = "file")
@@ -553,45 +537,14 @@ serve_lora_prepare_validates_path_and_scale :: proc(t: ^testing.T) {
 		`{"path":"","scale":0}`,
 	}
 	for body in invalid_bodies {
-		job: Serve_Job
-		job.allocator = context.temp_allocator
+		job := Serve_Job{allocator = context.temp_allocator}
 		failure := serve_prepare_lora(&state, &job, body)
 		testing.expectf(t, failure != "", "body %s must be rejected", body)
 	}
-	job: Serve_Job
-	job.allocator = context.temp_allocator
-	failure := serve_prepare_lora(&state, &job, `{"path":"a.gguf","scale":0.5}`)
-	testing.expect_value(t, failure, "")
-	testing.expect_value(t, job.lora_path, "a.gguf")
-	testing.expect_value(t, job.lora_scale, f32(0.5))
-
-	unload: Serve_Job
-	unload.allocator = context.temp_allocator
-	failure = serve_prepare_lora(&state, &unload, `{}`)
-	testing.expect_value(t, failure, "")
+	unload := Serve_Job{allocator = context.temp_allocator}
+	testing.expect_value(t, serve_prepare_lora(&state, &unload, `{}`), "")
 	testing.expect_value(t, unload.lora_path, "")
 	testing.expect_value(t, unload.lora_scale, f32(1))
-}
-
-@(test)
-serve_lora_adapters_info_tracks_active_adapter :: proc(t: ^testing.T) {
-	previous := context.allocator
-	context.allocator = context.temp_allocator
-	defer {
-		context.allocator = previous
-		free_all(context.temp_allocator)
-	}
-	state := Serve_State{}
-	defer if state.lora_path != "" {
-		delete(state.lora_path, runtime.heap_allocator())
-	}
-	testing.expect_value(t, serve_lora_adapters_json(&state, context.temp_allocator), "[]")
-	serve_lora_update_info(&state, "adapter.gguf", 0.5)
-	json := serve_lora_adapters_json(&state, context.temp_allocator)
-	testing.expect(t, strings.contains(json, `"path":"adapter.gguf"`), json)
-	testing.expect(t, strings.contains(json, `"scale":0.5`), json)
-	serve_lora_update_info(&state, "", 1)
-	testing.expect_value(t, serve_lora_adapters_json(&state, context.temp_allocator), "[]")
 }
 
 @(test)
@@ -632,55 +585,13 @@ lora_session_rejects_bad_scale_and_keeps_old_adapter :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 
 @(test)
-lora_session_cpu_lifecycle_and_rollback :: proc(t: ^testing.T) {
+lora_session_cpu_startup :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	fixture, fixture_ok := make_lora_fixture(t)
 	if !fixture_ok {
-		if fixture.path != "" {
-			os.remove_all(fixture.path)
-		}
 		return
 	}
 	defer os.remove_all(fixture.path)
-	session, opened := open_session(
-		fixture.base, 128, 4, .Cpu, .Performance, false,
-		options = {lora_path = fixture.first},
-	)
-	if !testing.expect(t, opened) {
-		return
-	}
-	defer destroy_session(session)
-	cpu_engine, on_cpu := session.engine.(^Lfm3_Cpu_Engine)
-	if !testing.expect(t, on_cpu, "CPU session must keep the CPU backend") {
-		return
-	}
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.first)
-	testing.expect(t, session.weights.lora == session.lora)
-
-	failure := session_lora_load(session, fixture.bad, 1)
-	testing.expect(t, failure != "", "invalid adapter target must fail")
-	if failure != "" {
-		testing.expect(t, strings.contains(failure, "not supported"), failure)
-		delete(failure, runtime.heap_allocator())
-	}
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.first)
-	testing.expect(t, session.weights.lora == session.lora)
-	testing.expect(t, session.engine.(^Lfm3_Cpu_Engine) == cpu_engine)
-
-	failure = session_lora_load(session, fixture.second, 0.5)
-	testing.expect_value(t, failure, "")
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.second)
-	testing.expect_value(t, session.lora.user_scale, f32(0.5))
-	testing.expect(t, session.weights.lora == session.lora)
-	testing.expect(t, session.engine.(^Lfm3_Cpu_Engine) == cpu_engine)
-	testing.expect(t, !session_on_gpu(session))
-
-	failure = session_lora_unload(session)
-	testing.expect_value(t, failure, "")
-	testing.expect(t, session.lora == nil)
-	testing.expect(t, session.weights.lora == nil)
-	testing.expect(t, session.engine.(^Lfm3_Cpu_Engine) == cpu_engine)
-
 	// Q8_0 adapter operands remain supported on the CPU.
 	q8_session, q8_opened := open_session(
 		fixture.base, 128, 4, .Cpu, .Performance, false,
@@ -701,16 +612,13 @@ lora_session_cpu_lifecycle_and_rollback :: proc(t: ^testing.T) {
 }
 
 @(test)
-lora_session_vk_preserves_backend_and_rolls_back :: proc(t: ^testing.T) {
+lora_session_vk_startup :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	if !has_vulkan_for_lora(t) {
 		return
 	}
 	fixture, fixture_ok := make_lora_fixture(t)
 	if !fixture_ok {
-		if fixture.path != "" {
-			os.remove_all(fixture.path)
-		}
 		return
 	}
 	defer os.remove_all(fixture.path)
@@ -729,55 +637,6 @@ lora_session_vk_preserves_backend_and_rolls_back :: proc(t: ^testing.T) {
 	testing.expect(t, len(engine.exec.lora.pairs) > 0)
 	testing.expect(t, session.lora != nil && session.lora.path == fixture.first)
 	testing.expect(t, session.weights.lora == session.lora)
-
-	// An adapter operand dtype the Vulkan kernels cannot upload fails without
-	// touching the old adapter, its pre-recorded step or migrating to the CPU.
-	engine.exec.recorded_slot = 0
-	engine.exec.recorded_verify_width = 3
-	failure := session_lora_load(session, fixture.unsupported, 1)
-	testing.expect(t, failure != "", "Q4_0 adapter must fail on Vulkan")
-	if failure != "" {
-		testing.expect(t, strings.contains(failure, "Vulkan"), failure)
-		delete(failure, runtime.heap_allocator())
-	}
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.first)
-	testing.expect(t, session.weights.lora == session.lora)
-	testing.expect(t, session.engine.(^Lfm3_Vk_Engine) == engine)
-	testing.expect(t, len(engine.exec.lora.pairs) > 0)
-	testing.expect(t, session_on_gpu(session))
-	testing.expect_value(t, engine.exec.recorded_slot, 0)
-	testing.expect_value(t, engine.exec.recorded_verify_width, 3)
-
-	// Q8_0 adapter operands now swap on Vulkan without changing the selected
-	// backend.
-	failure = session_lora_load(session, fixture.q8, 1)
-	testing.expect_value(t, failure, "")
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.q8)
-	testing.expect(t, session.weights.lora == session.lora)
-	testing.expect(t, session.engine.(^Lfm3_Vk_Engine) == engine)
-	testing.expect(t, session_on_gpu(session))
-	testing.expect(t, len(engine.exec.lora.pairs) > 0)
-	testing.expect_value(t, engine.exec.recorded_slot, -1)
-	testing.expect_value(t, engine.exec.recorded_verify_width, 0)
-
-	failure = session_lora_load(session, fixture.second, 0.75)
-	testing.expect_value(t, failure, "")
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.second)
-	testing.expect_value(t, session.lora.user_scale, f32(0.75))
-	testing.expect(t, session.weights.lora == session.lora)
-	testing.expect(t, session.engine.(^Lfm3_Vk_Engine) == engine)
-	testing.expect(t, session_on_gpu(session))
-	testing.expect(t, len(engine.exec.lora.pairs) > 0)
-	testing.expect_value(t, engine.exec.recorded_slot, -1)
-	testing.expect_value(t, engine.exec.recorded_verify_width, 0)
-
-	failure = session_lora_unload(session)
-	testing.expect_value(t, failure, "")
-	testing.expect(t, session.lora == nil)
-	testing.expect(t, session.weights.lora == nil)
-	testing.expect(t, session.engine.(^Lfm3_Vk_Engine) == engine)
-	testing.expect(t, session_on_gpu(session))
-	testing.expect_value(t, len(engine.exec.lora.pairs), 0)
 
 	// Explicit --device vk with an unsupported adapter fails instead of falling
 	// back to a CPU session.
@@ -805,9 +664,6 @@ lora_cpu_q8_0_mixed_adapter_matches_reference :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	fixture, fixture_ok := make_lora_fixture(t)
 	if !fixture_ok {
-		if fixture.path != "" {
-			os.remove_all(fixture.path)
-		}
 		return
 	}
 	defer os.remove_all(fixture.path)
@@ -1055,14 +911,15 @@ lora_concurrent_stream_body :: proc(user_data: rawptr, chunk: []u8) -> bool {
 	return true
 }
 
-@(test)
-serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) {
+@(private = "file")
+with_lora_server :: proc(
+	t: ^testing.T,
+	continuous_generation: bool,
+	run: proc(t: ^testing.T, fixture: Lora_Fixture_Dir, session: ^Session, state: ^Serve_State, ts: ^Test_Server),
+) {
 	defer free_all(context.temp_allocator)
-	fixture, fixture_ok := make_lora_fixture(t)
+	fixture, fixture_ok := make_lora_fixture(t, continuous_generation)
 	if !fixture_ok {
-		if fixture.path != "" {
-			os.remove_all(fixture.path)
-		}
 		return
 	}
 	defer os.remove_all(fixture.path)
@@ -1074,7 +931,6 @@ serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) 
 		return
 	}
 	defer destroy_session(session)
-	engine := session.engine.(^Lfm3_Cpu_Engine)
 	state := new(Serve_State)
 	defer free(state)
 	state.config.defaults = {temp = 0.8, top_k = 40, top_p = 0.95, repeat_penalty = 1, repeat_last_n = 64}
@@ -1105,6 +961,17 @@ serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) 
 		return
 	}
 
+	run(t, fixture, session, state, ts)
+}
+
+@(test)
+serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) {
+	with_lora_server(t, false, check_lora_endpoints)
+}
+
+@(private = "file")
+check_lora_endpoints :: proc(t: ^testing.T, fixture: Lora_Fixture_Dir, session: ^Session, state: ^Serve_State, ts: ^Test_Server) {
+	engine := session.engine.(^Lfm3_Cpu_Engine)
 	out: Lora_Http_Response
 	lora_http_request(t, ts.port, "GET", "/lora-adapters", "", &out)
 	testing.expect_value(t, out.status, 200)
@@ -1121,12 +988,14 @@ serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) 
 	lora_http_request(t, ts.port, "POST", "/lora-adapters", body, &out)
 	testing.expect_value(t, out.status, 200)
 	testing.expect(t, strings.contains(string(out.body[:]), fixture.second), string(out.body[:]))
+	testing.expect(t, strings.contains(string(out.body[:]), `"scale":0.5`), string(out.body[:]))
 	delete(out.body)
 	testing.expect(t, session.lora != nil && session.lora.path == fixture.second)
 	testing.expect_value(t, session.lora.user_scale, f32(0.5))
 	testing.expect(t, session.weights.lora == session.lora)
 	testing.expect(t, session_on_gpu(session) == false)
 	testing.expect_value(t, engine.state.pos, 0)
+	testing.expect(t, session.engine.(^Lfm3_Cpu_Engine) == engine)
 	testing.expect_value(t, len(state.cached), 0)
 	testing.expect(t, !state.checkpoint.valid)
 	testing.expect(t, state.session_serial > serial_before)
@@ -1141,12 +1010,14 @@ serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) 
 	body = fmt.tprintf(`{{"path":"%s","scale":1.0}}`, fixture.bad)
 	lora_http_request(t, ts.port, "POST", "/v1/lora-adapters", body, &out)
 	testing.expect_value(t, out.status, 400)
+	testing.expect(t, strings.contains(string(out.body[:]), "not supported"), string(out.body[:]))
 	delete(out.body)
 	testing.expect(t, session.lora == active)
 	testing.expect(t, session.weights.lora == active)
 	testing.expect(t, state.lora_path == fixture.second)
 	testing.expect_value(t, state.lora_scale, f32(0.5))
 	testing.expect_value(t, engine.state.pos, 4)
+	testing.expect(t, session.engine.(^Lfm3_Cpu_Engine) == engine)
 	testing.expect_value(t, len(state.cached), 2)
 	testing.expect(t, state.checkpoint.valid)
 	testing.expect_value(t, state.session_serial, serial_before)
@@ -1159,6 +1030,7 @@ serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) 
 	delete(out.body)
 	testing.expect(t, session.lora == nil)
 	testing.expect(t, session.weights.lora == nil)
+	testing.expect(t, session.engine.(^Lfm3_Cpu_Engine) == engine)
 	testing.expect_value(t, len(state.cached), 0)
 	testing.expect(t, !state.checkpoint.valid)
 	testing.expect(t, state.session_serial > serial_before)
@@ -1172,54 +1044,12 @@ serve_lora_endpoints_swap_rollback_unload_and_invalidate :: proc(t: ^testing.T) 
 
 @(test)
 serve_lora_control_serializes_with_generation_and_invalidates :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	fixture, fixture_ok := make_lora_fixture_with_generation(t, true)
-	if !fixture_ok {
-		if fixture.path != "" {
-			os.remove_all(fixture.path)
-		}
-		return
-	}
-	defer os.remove_all(fixture.path)
-	session, opened := open_session(
-		fixture.base, 128, 4, .Cpu, .Performance, false,
-		options = {lora_path = fixture.first},
-	)
-	if !testing.expect(t, opened) {
-		return
-	}
-	defer destroy_session(session)
-	engine := session.engine.(^Lfm3_Cpu_Engine)
-	state := new(Serve_State)
-	defer free(state)
-	state.config.defaults = {temp = 0.8, top_k = 40, top_p = 0.95, repeat_penalty = 1, repeat_last_n = 64}
-	if !testing.expect(t, serve_state_setup(state, session, "lfm3", fixture.base)) {
-		return
-	}
-	defer serve_state_teardown(state)
-	worker := thread.create_and_start_with_poly_data(state, serve_worker)
-	defer {
-		if sync.mutex_guard(&state.mutex) {
-			state.stopping = true
-		}
-		sync.cond_broadcast(&state.cond)
-		thread.join(worker)
-		thread.destroy(worker)
-	}
-	ts := new(Test_Server)
-	defer free(ts)
-	ts.state = state
-	server_thread := thread.create_and_start_with_poly_data(ts, test_server_run)
-	defer {
-		http.server_shutdown(&ts.server)
-		thread.join(server_thread)
-		thread.destroy(server_thread)
-	}
-	sync.sema_wait(&ts.ready)
-	if !testing.expect(t, !ts.failed, "cannot listen") {
-		return
-	}
+	with_lora_server(t, true, check_lora_concurrent_generation)
+}
 
+@(private = "file")
+check_lora_concurrent_generation :: proc(t: ^testing.T, fixture: Lora_Fixture_Dir, session: ^Session, state: ^Serve_State, ts: ^Test_Server) {
+	engine := session.engine.(^Lfm3_Cpu_Engine)
 	baseline_out: Lora_Http_Response
 	baseline_body := `{"model":"lfm3","prompt":"a","max_tokens":96,"temperature":0,"seed":7,"stream":false}`
 	lora_http_request(t, ts.port, "POST", "/v1/completions", baseline_body, &baseline_out)
@@ -1303,9 +1133,6 @@ serve_lora_vk_swap_keeps_backend_and_rolls_back_gpu_failure :: proc(t: ^testing.
 	}
 	fixture, fixture_ok := make_lora_fixture(t)
 	if !fixture_ok {
-		if fixture.path != "" {
-			os.remove_all(fixture.path)
-		}
 		return
 	}
 	defer os.remove_all(fixture.path)

@@ -35,109 +35,6 @@ lora_vk_test_adapter :: proc(rank, rows, cols: int, scale: f32, seed: f32) -> Lo
 }
 
 @(private)
-lora_vk_test_adapter_destroy :: proc(adapter: ^LoRA_Adapter) {
-	for key, pair in adapter.pairs {
-		delete(key)
-		delete(pair.a)
-		delete(pair.b)
-		delete(pair.a_raw)
-		delete(pair.b_raw)
-	}
-	delete(adapter.pairs)
-	adapter^ = {}
-}
-
-@(private)
-lora_vk_test_pack_q4_k_scales :: proc(scales, mins: [8]u8) -> [quant.K_SCALE_SIZE]u8 {
-	packed: [quant.K_SCALE_SIZE]u8
-	for index in 0 ..< 4 {
-		packed[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
-		packed[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
-		packed[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
-	}
-	return packed
-}
-
-@(private)
-lora_vk_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K, seed: int) {
-	for &block, block_index in blocks {
-		block.d = quant.f32_to_f16(0.0015 + f32((block_index + seed)%5)*0.00025)
-		block.dmin = quant.f32_to_f16(0.0004 + f32((block_index + seed)%3)*0.0001)
-		scales: [8]u8
-		mins: [8]u8
-		for index in 0 ..< 8 {
-			scales[index] = u8(2 + (index*3 + block_index + seed)%30)
-			mins[index] = u8(1 + (index*5 + block_index*2 + seed)%20)
-		}
-		block.scales = lora_vk_test_pack_q4_k_scales(scales, mins)
-		for &value, index in block.qs {
-			value = u8((index*37 + block_index*13 + seed*7) & 0xff)
-		}
-	}
-}
-
-@(private)
-lora_vk_test_encode_operand :: proc(
-	values: []f32,
-	dtype: tensor.DType,
-	seed: int,
-) -> (
-	decoded: []f32,
-	raw: []u8,
-	ok: bool,
-) {
-	decoded = make([]f32, len(values))
-	#partial switch dtype {
-	case .F32:
-		copy(decoded, values)
-		raw = make([]u8, len(values)*size_of(f32))
-		copy(raw, slice.to_bytes(decoded))
-	case .F16:
-		raw = make([]u8, len(values)*size_of(u16))
-		for value, index in values {
-			word := quant.f32_to_f16(value)
-			raw[index*2] = u8(word)
-			raw[index*2+1] = u8(word >> 8)
-			decoded[index] = quant.f16_to_f32(word)
-		}
-	case .BF16:
-		raw = make([]u8, len(values)*size_of(u16))
-		for value, index in values {
-			word := quant.f32_to_bf16(value)
-			raw[index*2] = u8(word)
-			raw[index*2+1] = u8(word >> 8)
-			decoded[index] = quant.bf16_to_f32(word)
-		}
-	case .Q8_0:
-		if len(values)%quant.QK8_0 != 0 {
-			delete(decoded)
-			return nil, nil, false
-		}
-		blocks := make([]quant.Block_Q8_0, len(values)/quant.QK8_0)
-		defer delete(blocks)
-		quant.quantize_row_q8_0(values, blocks)
-		raw = make([]u8, len(blocks)*size_of(quant.Block_Q8_0))
-		copy(raw, slice.to_bytes(blocks))
-		quant.dequantize_row_q8_0(blocks, decoded)
-	case .Q4_K:
-		if len(values)%quant.QK_K != 0 {
-			delete(decoded)
-			return nil, nil, false
-		}
-		blocks := make([]quant.Block_Q4_K, len(values)/quant.QK_K)
-		defer delete(blocks)
-		lora_vk_test_fill_q4_k_blocks(blocks, seed)
-		raw = make([]u8, len(blocks)*size_of(quant.Block_Q4_K))
-		copy(raw, slice.to_bytes(blocks))
-		quant.dequantize_row_q4_k(blocks, decoded)
-	case:
-		delete(decoded)
-		return nil, nil, false
-	}
-	return decoded, raw, true
-}
-
-@(private)
 LoRA_Vk_Test_Pair_Spec :: struct {
 	name:     string,
 	rank:     int,
@@ -162,8 +59,8 @@ lora_vk_test_build_adapter :: proc(user_scale: f32, specs: []LoRA_Vk_Test_Pair_S
 		for index in 0 ..< len(b_values) {
 			b_values[index] = f32((index*5 + spec.seed*2)%11 - 5.0)*0.02
 		}
-		a, a_raw, a_ok := lora_vk_test_encode_operand(a_values, spec.a_dtype, spec.seed)
-		b, b_raw, b_ok := lora_vk_test_encode_operand(b_values, spec.b_dtype, spec.seed + 17)
+		a_raw, a, a_ok := lora_test_encode_operand(a_values, spec.a_dtype, spec.seed)
+		b_raw, b, b_ok := lora_test_encode_operand(b_values, spec.b_dtype, spec.seed + 17)
 		delete(a_values)
 		delete(b_values)
 		if !a_ok || !b_ok {
@@ -262,7 +159,7 @@ test_lora_vk_numeric_and_runtime_replacement :: proc(t: ^testing.T) {
 		src_data[index] = f32(index%7-3)*0.25 + f32(index%5)*0.1
 	}
 	adapter := lora_vk_test_adapter(rank, rows, cols, 0.75, 0.4)
-	defer lora_vk_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	rt: LoRA_Vk_Runtime
 	if failure := lora_vk_runtime_set(&ctx, &rt, &adapter, 8, context.allocator); failure != "" {
 		testing.expectf(t, false, "runtime set: %s", failure)
@@ -283,7 +180,7 @@ test_lora_vk_numeric_and_runtime_replacement :: proc(t: ^testing.T) {
 
 	// Replacing the adapter swaps the complete GPU pair set and scale.
 	replacement := lora_vk_test_adapter(rank, rows, cols, 1.0, -0.7)
-	defer lora_vk_test_adapter_destroy(&replacement)
+	defer lora_test_adapter_destroy(&replacement)
 	if failure := lora_vk_runtime_set(&ctx, &rt, &replacement, 8, context.allocator); failure != "" {
 		testing.expectf(t, false, "replace runtime: %s", failure)
 		delete(failure)
@@ -411,7 +308,7 @@ test_lora_vk_quantized_upload_mixed_rank32_and_swap :: proc(t: ^testing.T) {
 		},
 	}
 	adapter := lora_vk_test_build_adapter(0.75, specs)
-	defer lora_vk_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	rt: LoRA_Vk_Runtime
 	if failure := lora_vk_runtime_set(&ctx, &rt, &adapter, 8, context.allocator); failure != "" {
 		testing.expectf(t, false, "quantized runtime set: %s", failure)
@@ -481,7 +378,7 @@ test_lora_vk_quantized_upload_mixed_rank32_and_swap :: proc(t: ^testing.T) {
 		},
 	}
 	replacement := lora_vk_test_build_adapter(1.0, replacement_specs)
-	defer lora_vk_test_adapter_destroy(&replacement)
+	defer lora_test_adapter_destroy(&replacement)
 	if failure := lora_vk_runtime_set(&ctx, &rt, &replacement, 8, context.allocator); failure != "" {
 		testing.expectf(t, false, "swap to replacement: %s", failure)
 		delete(failure)
@@ -505,7 +402,7 @@ test_lora_vk_quantized_upload_mixed_rank32_and_swap :: proc(t: ^testing.T) {
 		},
 	}
 	bad := lora_vk_test_build_adapter(1.0, bad_specs)
-	defer lora_vk_test_adapter_destroy(&bad)
+	defer lora_test_adapter_destroy(&bad)
 	if failure := lora_vk_runtime_set(&ctx, &rt, &bad, 8, context.allocator); failure == "" {
 		testing.expect(t, false, "rank-32 Q4_K B must fail runtime validation")
 	} else {
@@ -523,7 +420,7 @@ test_lora_vk_quantized_upload_mixed_rank32_and_swap :: proc(t: ^testing.T) {
 	// A quantized operand without stored raw bytes must fail instead of being
 	// requantized from decoded values.
 	missing_raw := lora_vk_test_build_adapter(1.0, replacement_specs)
-	defer lora_vk_test_adapter_destroy(&missing_raw)
+	defer lora_test_adapter_destroy(&missing_raw)
 	if pair, found := missing_raw.pairs["blk.0.attn_q.weight"]; found {
 		delete(pair.a_raw)
 		pair.a_raw = nil

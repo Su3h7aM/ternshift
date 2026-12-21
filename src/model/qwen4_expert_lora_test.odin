@@ -85,17 +85,6 @@ qwen4_expert_lora_test_set_pair :: proc(
 }
 
 @(private = "file")
-qwen4_expert_lora_test_adapter_destroy :: proc(adapter: ^LoRA_Adapter) {
-	for key, pair in adapter.expert_pairs {
-		delete(key)
-		pair_copy := pair
-		lora_expert_pair_destroy(&pair_copy, context.allocator)
-	}
-	delete(adapter.expert_pairs)
-	adapter^ = {}
-}
-
-@(private = "file")
 qwen4_expert_lora_test_set_all_scales :: proc(adapter: ^LoRA_Adapter, scale: f32) {
 	for _, &pair in adapter.expert_pairs {
 		pair.scale = scale
@@ -245,7 +234,7 @@ test_qwen4_expert_lora_cpu_paths_match :: proc(t: ^testing.T) {
 	defer qwen4_expert_lora_test_fixture_destroy(&window)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	qwen4_expert_lora_test_add_tiny_adapter(&adapter, 0xf, 1)
 
 	tokens := [8]i32{3, 1, 4, 1, 5, 9, 2, 6}
@@ -342,7 +331,7 @@ test_qwen4_expert_lora_selection_scale_zero_and_no_leakage :: proc(t: ^testing.T
 	qwen4_state_reset(&two.state)
 
 	adapter_unselected := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter_unselected)
+	defer lora_test_adapter_destroy(&adapter_unselected)
 	qwen4_expert_lora_test_add_tiny_adapter(&adapter_unselected, 0xc, 9)
 	two.model.weights.lora = &adapter_unselected
 	unselected_logits, unselected_ok := qwen4_expert_lora_test_tokenwise(&two, tokens[:])
@@ -362,7 +351,7 @@ test_qwen4_expert_lora_selection_scale_zero_and_no_leakage :: proc(t: ^testing.T
 	qwen4_state_reset(&two.state)
 
 	adapter_zero := LoRA_Adapter{user_scale = 0}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter_zero)
+	defer lora_test_adapter_destroy(&adapter_zero)
 	qwen4_expert_lora_test_add_tiny_adapter(&adapter_zero, 0x3, 3)
 	two.model.weights.lora = &adapter_zero
 	zero_scale_logits, zero_ok := qwen4_expert_lora_test_tokenwise(&two, tokens[:])
@@ -388,7 +377,7 @@ test_qwen4_expert_lora_selection_scale_zero_and_no_leakage :: proc(t: ^testing.T
 	qwen4_state_reset(&two.state)
 
 	adapter_expert0 := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter_expert0)
+	defer lora_test_adapter_destroy(&adapter_expert0)
 	qwen4_expert_lora_test_add_tiny_adapter(&adapter_expert0, 0x1, 5)
 	two.model.weights.lora = &adapter_expert0
 	expert0_logits, expert0_ok := qwen4_expert_lora_test_tokenwise(&two, tokens[:])
@@ -400,7 +389,7 @@ test_qwen4_expert_lora_selection_scale_zero_and_no_leakage :: proc(t: ^testing.T
 	qwen4_state_reset(&two.state)
 
 	adapter_expert1 := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter_expert1)
+	defer lora_test_adapter_destroy(&adapter_expert1)
 	qwen4_expert_lora_test_add_tiny_adapter(&adapter_expert1, 0x2, 7)
 	two.model.weights.lora = &adapter_expert1
 	expert1_logits, expert1_ok := qwen4_expert_lora_test_tokenwise(&two, tokens[:])
@@ -413,7 +402,7 @@ test_qwen4_expert_lora_selection_scale_zero_and_no_leakage :: proc(t: ^testing.T
 	qwen4_state_reset(&two.state)
 
 	adapter_both := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter_both)
+	defer lora_test_adapter_destroy(&adapter_both)
 	qwen4_expert_lora_test_add_tiny_adapter(&adapter_both, 0x3, 11)
 	two.model.weights.lora = &adapter_both
 	both_logits, both_ok := qwen4_expert_lora_test_tokenwise(&two, tokens[:])
@@ -722,7 +711,7 @@ test_qwen4_expert_lora_quantized_base_token_and_buckets :: proc(t: ^testing.T) {
 	qwen4_expert_lora_test_expect_slice_equal(t, "routed experts select 0 and 1", base_experts, []int{0, 1})
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	qwen4_expert_lora_test_set_pair(&adapter, "blk.0.ffn_gate_exps.weight", dim, ff, experts, 3, 0x7, 1)
 	qwen4_expert_lora_test_set_pair(&adapter, "blk.0.ffn_up_exps.weight", dim, ff, experts, 3, 0x7, 2)
 	qwen4_expert_lora_test_set_pair(&adapter, "blk.0.ffn_down_exps.weight", ff, dim, experts, 3, 0x7, 3)
@@ -757,7 +746,7 @@ test_qwen4_expert_lora_quantized_base_token_and_buckets :: proc(t: ^testing.T) {
 
 	// Unselected expert deltas must not leak into the output.
 	unselected := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&unselected)
+	defer lora_test_adapter_destroy(&unselected)
 	qwen4_expert_lora_test_set_pair(&unselected, "blk.0.ffn_gate_exps.weight", dim, ff, experts, 3, 0x8, 11)
 	qwen4_expert_lora_test_set_pair(&unselected, "blk.0.ffn_up_exps.weight", dim, ff, experts, 3, 0x8, 12)
 	qwen4_expert_lora_test_set_pair(&unselected, "blk.0.ffn_down_exps.weight", ff, dim, experts, 3, 0x8, 13)
@@ -802,7 +791,7 @@ test_qwen4_expert_lora_quantized_base_token_and_buckets :: proc(t: ^testing.T) {
 
 	// Incompatible runtime pair geometry is rejected explicitly.
 	bad := LoRA_Adapter{user_scale = 1}
-	defer qwen4_expert_lora_test_adapter_destroy(&bad)
+	defer lora_test_adapter_destroy(&bad)
 	qwen4_expert_lora_test_set_pair(&bad, "blk.0.ffn_gate_exps.weight", dim, ff+1, experts, 2, 0x3, 21)
 	weights.lora = &bad
 	copy(moe_state.state.scratch.mixed, x)

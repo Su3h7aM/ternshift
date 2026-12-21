@@ -367,21 +367,19 @@ qwen4_mtp_lora_test_mutate_matrix :: proc(
 	view: Tensor_View,
 	pair: LoRA_Pair,
 	user_scale: f32,
-	row_offset := 0,
 ) {
 	values, ok := tensor_view_f32(view)
 	ensure(ok, "MTP reference requires F32 base weights")
-	ensure(view.cols == pair.cols && row_offset >= 0 && row_offset+pair.rows <= view.rows, "MTP reference matrix slice mismatch")
+	ensure(view.cols == pair.cols && pair.rows == view.rows, "MTP reference matrix shape mismatch")
 	scale := pair.scale*user_scale
 	if scale == 0 || math.is_nan(scale) || math.is_inf(scale) {
 		return
 	}
 	for row in 0 ..< pair.rows {
-		dst_row := row_offset+row
 		for r in 0 ..< pair.rank {
 			coeff := scale*pair.b[row*pair.rank+r]
 			for col in 0 ..< pair.cols {
-				values[dst_row*pair.cols+col] += coeff*pair.a[r*pair.cols+col]
+				values[row*pair.cols+col] += coeff*pair.a[r*pair.cols+col]
 			}
 		}
 	}
@@ -416,32 +414,12 @@ qwen4_mtp_lora_test_mutate_experts :: proc(
 
 @(private = "file")
 qwen4_mtp_lora_test_mutate_reference :: proc(f: ^Qwen4_Mtp_LoRA_Fixture, adapter: ^LoRA_Adapter) {
-	low_rank := f.weights.cfg.hc_low_rank
 	for target in qwen4_mtp_lora_test_dense_targets(f) {
-		switch target.name {
-		case "blk.40.hc_attn_down_inject.weight", "blk.40.hc_ffn_down_inject.weight":
-			prefix := "hc_attn" if target.name == "blk.40.hc_attn_down_inject.weight" else "hc_ffn"
-			down_name := fmt.tprintf("blk.40.%s_down.weight", prefix)
-			inject_name := fmt.tprintf("blk.40.%s_inject.weight", prefix)
-			if pair, found := adapter.pairs[down_name]; found {
-				qwen4_mtp_lora_test_mutate_matrix(target.view^, pair, adapter.user_scale, 0)
-			}
-			if pair, found := adapter.pairs[inject_name]; found {
-				qwen4_mtp_lora_test_mutate_matrix(
-					target.view^, pair, adapter.user_scale, low_rank,
-				)
-			}
-			if pair, found := adapter.pairs[target.name]; found {
-				qwen4_mtp_lora_test_mutate_matrix(target.view^, pair, adapter.user_scale, 0)
-			}
-		case:
-			if pair, found := adapter.pairs[target.name]; found {
-				qwen4_mtp_lora_test_mutate_matrix(target.view^, pair, adapter.user_scale, 0)
-			}
-		}
+		pair := adapter.pairs[target.name]
+		qwen4_mtp_lora_test_mutate_matrix(target.view^, pair, adapter.user_scale)
 	}
 	if pair, found := adapter.pairs["output.weight"]; found {
-		qwen4_mtp_lora_test_mutate_matrix(f.weights.output, pair, adapter.user_scale, 0)
+		qwen4_mtp_lora_test_mutate_matrix(f.weights.output, pair, adapter.user_scale)
 	}
 	for target in qwen4_mtp_lora_test_expert_targets(f) {
 		if pair, found := adapter.expert_pairs[target.name]; found {
@@ -458,16 +436,15 @@ qwen4_mtp_lora_test_run_step :: proc(
 ) -> (
 	logits: []f32,
 	h_nextn: []f32,
-	draft_token: i32,
 	ok: bool,
 ) {
 	result, valid := qwen4_mtp_forward_step(
 		&f.weights, state, &f.scratch, &f.pool, hidden, embedding,
 	)
 	if !valid {
-		return nil, nil, -1, false
+		return nil, nil, false
 	}
-	return slice.clone(result.logits), slice.clone(result.h_nextn), result.draft_token, true
+	return slice.clone(result.logits, context.temp_allocator), slice.clone(result.h_nextn, context.temp_allocator), true
 }
 
 @(private = "file")
@@ -519,7 +496,7 @@ qwen4_mtp_lora_test_expect_slice_equal :: proc(t: ^testing.T, what: string, a, b
 	testing.expectf(t, slice.equal(a, b), "%s differs", what)
 }
 
-@(private = "file")
+@(private)
 qwen4_mtp_lora_test_max_diff :: proc(a, b: []f32) -> f32 {
 	worst := f32(0)
 	for value, index in a {
@@ -676,8 +653,8 @@ qwen4_mtp_lora_test_expect_load_failure :: proc(
 }
 
 @(test)
-test_lora_mtp_loader_accepts_canonical_targets_and_alpha_rank :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-mtp-accept-*", context.temp_allocator)
+test_lora_mtp_loader_targets_and_alpha_rank :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "ternshift-lora-mtp-*", context.temp_allocator)
 	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
 		return
 	}
@@ -803,24 +780,6 @@ test_lora_mtp_loader_accepts_canonical_targets_and_alpha_rank :: proc(t: ^testin
 		testing.expect_value(t, len(adapter.pairs), 0)
 		lora_destroy(adapter)
 	}
-}
-
-@(test)
-test_lora_mtp_loader_rejects_non_linear_and_noncanonical_targets :: proc(t: ^testing.T) {
-	dir, dir_err := os.make_directory_temp("", "ternshift-lora-mtp-reject-*", context.temp_allocator)
-	if !testing.expectf(t, dir_err == nil, "temp directory: %v", dir_err) {
-		return
-	}
-	defer os.remove_all(dir)
-	base_path, base_ok := qwen4_mtp_lora_test_write_base(t, dir)
-	if !base_ok {
-		return
-	}
-	base, open_err := gguf.open(base_path, .Mmap, context.temp_allocator)
-	if !testing.expectf(t, open_err == .None, "open base: %v", open_err) {
-		return
-	}
-	defer gguf.close(base)
 
 	cases := []struct {
 		name: string,
@@ -861,6 +820,23 @@ test_lora_mtp_loader_rejects_non_linear_and_noncanonical_targets :: proc(t: ^tes
 	}
 }
 
+@(private = "file")
+qwen4_mtp_lora_test_two_steps :: proc(
+	f: ^Qwen4_Mtp_LoRA_Fixture,
+	alt_hidden, alt_embedding: []f32,
+) -> (logits0, residual0, logits1, residual1: []f32, ok: bool) {
+	state, ready := qwen4_mtp_lora_test_state_init(f)
+	if !ready {
+		return
+	}
+	defer qwen4_mtp_state_destroy(&state)
+	logits0, residual0, ok = qwen4_mtp_lora_test_run_step(f, &state, f.hidden, f.embedding)
+	if ok {
+		logits1, residual1, ok = qwen4_mtp_lora_test_run_step(f, &state, alt_hidden, alt_embedding)
+	}
+	return
+}
+
 @(test)
 test_lora_mtp_cpu_forward_matches_weight_reference_and_hc_split :: proc(t: ^testing.T) {
 	adapted, reference: Qwen4_Mtp_LoRA_Fixture
@@ -899,64 +875,32 @@ test_lora_mtp_cpu_forward_matches_weight_reference_and_hc_split :: proc(t: ^test
 		return
 	}
 	defer qwen4_mtp_state_destroy(&base_state)
-	base_logits0, base_h0, _, valid0 := qwen4_mtp_lora_test_run_step(
+	base_logits0, base_h0, valid0 := qwen4_mtp_lora_test_run_step(
 		&adapted, &base_state, adapted.hidden, adapted.embedding,
 	)
 	if !testing.expect(t, valid0) {
 		return
 	}
-	defer delete(base_logits0)
-	defer delete(base_h0)
 
 	// Adapted run through all MTP linear targets.
 	adapted.weights.lora = &adapter
-	adapted_state, adapted_ok := qwen4_mtp_lora_test_state_init(&adapted)
+	adapted_logits0, adapted_h0, adapted_logits1, adapted_h1, adapted_ok := qwen4_mtp_lora_test_two_steps(
+		&adapted, alt_hidden, alt_embedding,
+	)
 	if !testing.expect(t, adapted_ok) {
 		return
 	}
-	defer qwen4_mtp_state_destroy(&adapted_state)
-	adapted_logits0, adapted_h0, _, adapted_valid0 := qwen4_mtp_lora_test_run_step(
-		&adapted, &adapted_state, adapted.hidden, adapted.embedding,
-	)
-	if !testing.expect(t, adapted_valid0) {
-		return
-	}
-	defer delete(adapted_logits0)
-	defer delete(adapted_h0)
-	adapted_logits1, adapted_h1, _, adapted_valid1 := qwen4_mtp_lora_test_run_step(
-		&adapted, &adapted_state, alt_hidden, alt_embedding,
-	)
-	if !testing.expect(t, adapted_valid1) {
-		return
-	}
-	defer delete(adapted_logits1)
-	defer delete(adapted_h1)
 
 	// Reference: mutate the base tensors by the exact LoRA delta and run with
 	// no adapter. This checks every projection's placement and scale.
 	adapted.weights.lora = nil
 	qwen4_mtp_lora_test_mutate_reference(&reference, &adapter)
-	ref_state, ref_ok := qwen4_mtp_lora_test_state_init(&reference)
+	ref_logits0, ref_h0, ref_logits1, ref_h1, ref_ok := qwen4_mtp_lora_test_two_steps(
+		&reference, alt_hidden, alt_embedding,
+	)
 	if !testing.expect(t, ref_ok) {
 		return
 	}
-	defer qwen4_mtp_state_destroy(&ref_state)
-	ref_logits0, ref_h0, _, ref_valid0 := qwen4_mtp_lora_test_run_step(
-		&reference, &ref_state, reference.hidden, reference.embedding,
-	)
-	if !testing.expect(t, ref_valid0) {
-		return
-	}
-	defer delete(ref_logits0)
-	defer delete(ref_h0)
-	ref_logits1, ref_h1, _, ref_valid1 := qwen4_mtp_lora_test_run_step(
-		&reference, &ref_state, alt_hidden, alt_embedding,
-	)
-	if !testing.expect(t, ref_valid1) {
-		return
-	}
-	defer delete(ref_logits1)
-	defer delete(ref_h1)
 
 	qwen4_mtp_lora_test_expect_close(t, "MTP step 0 reference logits", adapted_logits0, ref_logits0)
 	qwen4_mtp_lora_test_expect_close(t, "MTP step 0 reference residual", adapted_h0, ref_h0)
@@ -973,27 +917,12 @@ test_lora_mtp_cpu_forward_matches_weight_reference_and_hc_split :: proc(t: ^test
 
 	// Fused and split HC targets produce the same projection deltas.
 	adapted.weights.lora = &split_adapter
-	split_state, split_ok := qwen4_mtp_lora_test_state_init(&adapted)
+	split_logits0, split_h0, split_logits1, split_h1, split_ok := qwen4_mtp_lora_test_two_steps(
+		&adapted, alt_hidden, alt_embedding,
+	)
 	if !testing.expect(t, split_ok) {
 		return
 	}
-	defer qwen4_mtp_state_destroy(&split_state)
-	split_logits0, split_h0, _, split_valid0 := qwen4_mtp_lora_test_run_step(
-		&adapted, &split_state, adapted.hidden, adapted.embedding,
-	)
-	if !testing.expect(t, split_valid0) {
-		return
-	}
-	defer delete(split_logits0)
-	defer delete(split_h0)
-	split_logits1, split_h1, _, split_valid1 := qwen4_mtp_lora_test_run_step(
-		&adapted, &split_state, alt_hidden, alt_embedding,
-	)
-	if !testing.expect(t, split_valid1) {
-		return
-	}
-	defer delete(split_logits1)
-	defer delete(split_h1)
 	qwen4_mtp_lora_test_expect_close(t, "split HC step 0 logits", split_logits0, adapted_logits0)
 	qwen4_mtp_lora_test_expect_close(t, "split HC step 0 residual", split_h0, adapted_h0)
 	qwen4_mtp_lora_test_expect_close(t, "split HC step 1 logits", split_logits1, adapted_logits1)
@@ -1038,14 +967,12 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 		return
 	}
 	defer qwen4_mtp_state_destroy(&base_state)
-	base_logits, base_h, _, base_valid := qwen4_mtp_lora_test_run_step(
+	base_logits, base_h, base_valid := qwen4_mtp_lora_test_run_step(
 		&f, &base_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, base_valid) {
 		return
 	}
-	defer delete(base_logits)
-	defer delete(base_h)
 
 	// user_scale zero and pair scale zero both reproduce the base exactly.
 	f.weights.lora = &adapter_a
@@ -1055,7 +982,7 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 		return
 	}
 	defer qwen4_mtp_state_destroy(&zero_user_state)
-	zero_user_logits, zero_user_h, _, zero_user_valid := qwen4_mtp_lora_test_run_step(
+	zero_user_logits, zero_user_h, zero_user_valid := qwen4_mtp_lora_test_run_step(
 		&f, &zero_user_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, zero_user_valid) {
@@ -1063,8 +990,6 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 	}
 	qwen4_mtp_lora_test_expect_slice_equal(t, "user_scale zero logits", base_logits, zero_user_logits)
 	qwen4_mtp_lora_test_expect_slice_equal(t, "user_scale zero residual", base_h, zero_user_h)
-	delete(zero_user_logits)
-	delete(zero_user_h)
 
 	qwen4_mtp_lora_test_set_all_scales(&adapter_a, 0)
 	adapter_a.user_scale = 1
@@ -1073,7 +998,7 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 		return
 	}
 	defer qwen4_mtp_state_destroy(&zero_pair_state)
-	zero_pair_logits, zero_pair_h, _, zero_pair_valid := qwen4_mtp_lora_test_run_step(
+	zero_pair_logits, zero_pair_h, zero_pair_valid := qwen4_mtp_lora_test_run_step(
 		&f, &zero_pair_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, zero_pair_valid) {
@@ -1081,32 +1006,22 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 	}
 	qwen4_mtp_lora_test_expect_slice_equal(t, "pair scale zero logits", base_logits, zero_pair_logits)
 	qwen4_mtp_lora_test_expect_slice_equal(t, "pair scale zero residual", base_h, zero_pair_h)
-	delete(zero_pair_logits)
-	delete(zero_pair_h)
 
 	// Restore adapter A's scale and run a two-position sequence.
-	for _, &pair in adapter_a.pairs {
-		pair.scale = 0.9
-	}
-	for _, &pair in adapter_a.expert_pairs {
-		pair.scale = 0.9
-		for &expert_slice in pair.expert_slices {
-			expert_slice.scale = 0.9
-		}
-	}
+	qwen4_mtp_lora_test_set_all_scales(&adapter_a, 0.9)
 	f.weights.lora = &adapter_a
 	a_state, a_ok := qwen4_mtp_lora_test_state_init(&f)
 	if !testing.expect(t, a_ok) {
 		return
 	}
 	defer qwen4_mtp_state_destroy(&a_state)
-	a_logits0, a_h0, _, a_valid0 := qwen4_mtp_lora_test_run_step(
+	a_logits0, a_h0, a_valid0 := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, a_valid0) {
 		return
 	}
-	a_logits1, a_h1, _, a_valid1 := qwen4_mtp_lora_test_run_step(
+	_, a_h1, a_valid1 := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, alt_hidden, alt_embedding,
 	)
 	if !testing.expect(t, a_valid1) {
@@ -1117,19 +1032,19 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 	// Swapping adapters or changing user_scale while the MTP cache is populated
 	// must fail until the caller resets the cache.
 	f.weights.lora = &adapter_b
-	_, _, _, swapped_valid := qwen4_mtp_lora_test_run_step(
+	_, _, swapped_valid := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, f.hidden, f.embedding,
 	)
 	testing.expect(t, !swapped_valid, "adapter swap with a populated MTP cache must be invalidated")
 	testing.expect_value(t, a_state.inner.pos, 2)
 	qwen4_mtp_state_reset(&a_state)
-	b_logits0, b_h0, _, b_valid0 := qwen4_mtp_lora_test_run_step(
+	b_logits0, _, b_valid0 := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, b_valid0) {
 		return
 	}
-	b_logits1, b_h1, _, b_valid1 := qwen4_mtp_lora_test_run_step(
+	_, b_h1, b_valid1 := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, alt_hidden, alt_embedding,
 	)
 	if !testing.expect(t, b_valid1) {
@@ -1143,24 +1058,18 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 		t, qwen4_mtp_lora_test_max_diff(a_h1, b_h1) > 1e-3,
 		"adapter B residual must differ from adapter A",
 	)
-	defer delete(b_logits0)
-	defer delete(b_h0)
-	defer delete(b_logits1)
-	defer delete(b_h1)
 
 	// User-scale mutation invalidates the cached deltas until reset.
 	qwen4_mtp_state_reset(&a_state)
 	f.weights.lora = &adapter_a
-	scale_mut_logits, scale_mut_h, _, scale_mut_valid := qwen4_mtp_lora_test_run_step(
+	_, _, scale_mut_valid := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, scale_mut_valid) {
 		return
 	}
-	delete(scale_mut_logits)
-	delete(scale_mut_h)
 	adapter_a.user_scale = 0.5
-	_, _, _, mutated_scale_valid := qwen4_mtp_lora_test_run_step(
+	_, _, mutated_scale_valid := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, alt_hidden, alt_embedding,
 	)
 	testing.expect(t, !mutated_scale_valid, "user_scale change with a populated cache must be invalidated")
@@ -1169,40 +1078,31 @@ test_lora_mtp_cpu_scale_zero_swap_invalidation_and_missing_adapter :: proc(t: ^t
 
 	// Resetting and reselecting adapter A reproduces its earlier output.
 	f.weights.lora = &adapter_a
-	again_logits0, again_h0, _, again_valid0 := qwen4_mtp_lora_test_run_step(
+	again_logits0, again_h0, again_valid0 := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, again_valid0) {
 		return
 	}
-	defer delete(again_logits0)
-	defer delete(again_h0)
 	qwen4_mtp_lora_test_expect_slice_equal(t, "adapter A repeat logits", a_logits0, again_logits0)
 	qwen4_mtp_lora_test_expect_slice_equal(t, "adapter A repeat residual", a_h0, again_h0)
 
 	// Removing the adapter with a populated cache also requires a reset, after
 	// which the missing-adapter run equals the base again.
 	f.weights.lora = nil
-	_, _, _, removed_valid := qwen4_mtp_lora_test_run_step(
+	_, _, removed_valid := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, alt_hidden, alt_embedding,
 	)
 	testing.expect(t, !removed_valid, "removing the adapter with a populated cache must be invalidated")
 	qwen4_mtp_state_reset(&a_state)
-	cleared_logits, cleared_h, _, cleared_valid := qwen4_mtp_lora_test_run_step(
+	cleared_logits, cleared_h, cleared_valid := qwen4_mtp_lora_test_run_step(
 		&f, &a_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, cleared_valid) {
 		return
 	}
-	defer delete(cleared_logits)
-	defer delete(cleared_h)
 	qwen4_mtp_lora_test_expect_slice_equal(t, "missing adapter logits", base_logits, cleared_logits)
 	qwen4_mtp_lora_test_expect_slice_equal(t, "missing adapter residual", base_h, cleared_h)
-
-	delete(a_logits0)
-	delete(a_h0)
-	delete(a_logits1)
-	delete(a_h1)
 }
 
 @(private = "file")
@@ -1412,14 +1312,12 @@ test_lora_mtp_cpu_trunk_isolation_and_shared_output_semantics :: proc(t: ^testin
 		return
 	}
 	defer qwen4_mtp_state_destroy(&mtp_state)
-	mtp_logits, mtp_h, _, mtp_valid := qwen4_mtp_lora_test_run_step(
+	_, _, mtp_valid := qwen4_mtp_lora_test_run_step(
 		&f, &mtp_state, trunk_state.res_hc, trunk_state.scratch.embd,
 	)
 	if !testing.expect(t, mtp_valid) {
 		return
 	}
-	defer delete(mtp_logits)
-	defer delete(mtp_h)
 	testing.expect(
 		t, qwen4_mtp_lora_test_trunk_state_unchanged(trunk_before, &trunk_state),
 		"MTP step changed the trunk state",
@@ -1465,26 +1363,22 @@ test_lora_mtp_cpu_trunk_isolation_and_shared_output_semantics :: proc(t: ^testin
 	defer qwen4_mtp_state_destroy(&base_mtp_state)
 
 	f.weights.lora = nil
-	mtp_base_logits, mtp_base_h, _, mtp_base_valid := qwen4_mtp_lora_test_run_step(
+	mtp_base_logits, mtp_base_h, mtp_base_valid := qwen4_mtp_lora_test_run_step(
 		&f, &base_mtp_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, mtp_base_valid) {
 		return
 	}
-	defer delete(mtp_base_logits)
-	defer delete(mtp_base_h)
 	mtp_base_head := slice.clone(base_mtp_state.inner.scratch.head)
 	defer delete(mtp_base_head)
 
 	f.weights.lora = &output_adapter
-	mtp_output_logits, mtp_output_h, _, mtp_output_valid := qwen4_mtp_lora_test_run_step(
+	mtp_output_logits, mtp_output_h, mtp_output_valid := qwen4_mtp_lora_test_run_step(
 		&f, &output_state, f.hidden, f.embedding,
 	)
 	if !testing.expect(t, mtp_output_valid) {
 		return
 	}
-	defer delete(mtp_output_logits)
-	defer delete(mtp_output_h)
 	mtp_output_want := qwen4_mtp_lora_test_expected_output_logits(
 		mtp_base_logits, mtp_base_head, output_pair, 1,
 	)

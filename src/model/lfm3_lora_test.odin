@@ -1,6 +1,5 @@
 package model
 
-import "core:encoding/endian"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -99,11 +98,7 @@ lfm3_lora_f32_payload :: proc(count: int, salt: f32 = 0) -> []u8 {
 	for index in 0 ..< count {
 		values[index] = salt + f32(index%13)*0.25
 	}
-	bytes := make([]u8, count*size_of(f32), context.temp_allocator)
-	for value, index in values {
-		endian.put_u32(bytes[index*4:][:4], .Little, transmute(u32)value)
-	}
-	return bytes
+	return lora_test_f32_payload(values)
 }
 
 @(private)
@@ -185,11 +180,6 @@ lfm3_lora_matrix_spec :: proc(name: string, cols, rows: int, salt: f32 = 0, n_di
 	}
 }
 
-@(private)
-lfm3_lora_append :: proc(specs: ^[dynamic]LFM3_LoRA_Tensor_Spec, spec: LFM3_LoRA_Tensor_Spec) {
-	append(specs, spec)
-}
-
 // lfm3_lora_tiny_model_specs builds a loadable two-layer LFM3 model: layer 0
 // attention and layer 1 ShortConv. With `fused_qkv` it stores one
 // `blk.0.attn_qkv.weight`; otherwise it stores separate Q/K/V matrices.
@@ -201,64 +191,64 @@ lfm3_lora_tiny_model_specs :: proc(
 	specs := make([dynamic]LFM3_LoRA_Tensor_Spec, 0, 32, context.temp_allocator)
 	emb := LFM3_LORA_EMB
 	ff := LFM3_LORA_FF
-	lfm3_lora_append(&specs, lfm3_lora_matrix_spec("token_embd.weight", emb, LFM3_LORA_VOCAB, 1))
-	lfm3_lora_append(&specs, lfm3_lora_matrix_spec("output_norm.weight", emb, 1, 2, 1))
+	append(&specs, lfm3_lora_matrix_spec("token_embd.weight", emb, LFM3_LORA_VOCAB, 1))
+	append(&specs, lfm3_lora_matrix_spec("output_norm.weight", emb, 1, 2, 1))
 	if explicit_output {
-		lfm3_lora_append(&specs, lfm3_lora_matrix_spec("output.weight", emb, LFM3_LORA_VOCAB, 3))
+		append(&specs, lfm3_lora_matrix_spec("output.weight", emb, LFM3_LORA_VOCAB, 3))
 	}
 	for layer in 0 ..< LFM3_LORA_LAYERS {
 		prefix := fmt.tprintf("blk.%d.", layer)
-		lfm3_lora_append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "attn_norm.weight"}, context.temp_allocator), emb, 1, 4, 1))
-		lfm3_lora_append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_norm.weight"}, context.temp_allocator), emb, 1, 5, 1))
-		lfm3_lora_append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_gate.weight"}, context.temp_allocator), emb, ff, 6))
-		lfm3_lora_append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_up.weight"}, context.temp_allocator), emb, ff, 7))
-		lfm3_lora_append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_down.weight"}, context.temp_allocator), ff, emb, 8))
+		append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "attn_norm.weight"}, context.temp_allocator), emb, 1, 4, 1))
+		append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_norm.weight"}, context.temp_allocator), emb, 1, 5, 1))
+		append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_gate.weight"}, context.temp_allocator), emb, ff, 6))
+		append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_up.weight"}, context.temp_allocator), emb, ff, 7))
+		append(&specs, lfm3_lora_matrix_spec(strings.concatenate({prefix, "ffn_down.weight"}, context.temp_allocator), ff, emb, 8))
 		if layer == 0 {
 			if fused_qkv {
-				lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+				append(&specs, lfm3_lora_matrix_spec(
 					strings.concatenate({prefix, "attn_qkv.weight"}, context.temp_allocator),
 					emb, LFM3_LORA_FUSED_ROWS, 9,
 				))
 			} else {
-				lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+				append(&specs, lfm3_lora_matrix_spec(
 					strings.concatenate({prefix, "attn_q.weight"}, context.temp_allocator),
 					emb, LFM3_LORA_Q_ROWS, 9,
 				))
-				lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+				append(&specs, lfm3_lora_matrix_spec(
 					strings.concatenate({prefix, "attn_k.weight"}, context.temp_allocator),
 					emb, LFM3_LORA_KV_ROWS, 10,
 				))
-				lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+				append(&specs, lfm3_lora_matrix_spec(
 					strings.concatenate({prefix, "attn_v.weight"}, context.temp_allocator),
 					emb, LFM3_LORA_KV_ROWS, 11,
 				))
 			}
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "attn_q_norm.weight"}, context.temp_allocator),
 				LFM3_LORA_HEAD_DIM, 1, 12, 1,
 			))
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "attn_k_norm.weight"}, context.temp_allocator),
 				LFM3_LORA_HEAD_DIM, 1, 13, 1,
 			))
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "attn_gate.weight"}, context.temp_allocator),
 				emb, LFM3_LORA_HEADS, 14,
 			))
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "attn_output.weight"}, context.temp_allocator),
 				LFM3_LORA_Q_ROWS, emb, 15,
 			))
 		} else {
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "shortconv.conv.weight"}, context.temp_allocator),
 				LFM3_LORA_L_CACHE, emb, 16,
 			))
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "shortconv.in_proj.weight"}, context.temp_allocator),
 				emb, 3*emb, 17,
 			))
-			lfm3_lora_append(&specs, lfm3_lora_matrix_spec(
+			append(&specs, lfm3_lora_matrix_spec(
 				strings.concatenate({prefix, "shortconv.out_proj.weight"}, context.temp_allocator),
 				emb, emb, 18,
 			))
@@ -282,14 +272,8 @@ lfm3_lora_pair_specs :: proc(
 	for index in 0 ..< len(b_values) {
 		b_values[index] = len(b_head) > 0 ? b_head[index%len(b_head)] : f32(index + 1)
 	}
-	a_payload := make([]u8, len(a_values)*size_of(f32), context.temp_allocator)
-	for value, index in a_values {
-		endian.put_u32(a_payload[index*4:][:4], .Little, transmute(u32)value)
-	}
-	b_payload := make([]u8, len(b_values)*size_of(f32), context.temp_allocator)
-	for value, index in b_values {
-		endian.put_u32(b_payload[index*4:][:4], .Little, transmute(u32)value)
-	}
+	a_payload := lora_test_f32_payload(a_values)
+	b_payload := lora_test_f32_payload(b_values)
 	a_dims := make([]u64, 2, context.temp_allocator)
 	a_dims[0], a_dims[1] = u64(cols), u64(rank)
 	b_dims := make([]u64, 2, context.temp_allocator)
@@ -657,9 +641,9 @@ test_lfm3_lora_rejects_invalid_fused_geometry_and_layer_kind :: proc(t: ^testing
 	// Stray tensors on the wrong layer kind or outside the block count must
 	// fail instead of loading a pair that no forward view matches.
 	stray_specs := lfm3_lora_tiny_model_specs(true, false)
-	lfm3_lora_append(&stray_specs, lfm3_lora_matrix_spec("blk.1.attn_q.weight", LFM3_LORA_EMB, LFM3_LORA_Q_ROWS, 20))
-	lfm3_lora_append(&stray_specs, lfm3_lora_matrix_spec("blk.0.shortconv.in_proj.weight", LFM3_LORA_EMB, 3*LFM3_LORA_EMB, 21))
-	lfm3_lora_append(&stray_specs, lfm3_lora_matrix_spec("blk.7.attn_q.weight", LFM3_LORA_EMB, LFM3_LORA_Q_ROWS, 22))
+	append(&stray_specs, lfm3_lora_matrix_spec("blk.1.attn_q.weight", LFM3_LORA_EMB, LFM3_LORA_Q_ROWS, 20))
+	append(&stray_specs, lfm3_lora_matrix_spec("blk.0.shortconv.in_proj.weight", LFM3_LORA_EMB, 3*LFM3_LORA_EMB, 21))
+	append(&stray_specs, lfm3_lora_matrix_spec("blk.7.attn_q.weight", LFM3_LORA_EMB, LFM3_LORA_Q_ROWS, 22))
 	stray_path := lfm3_lora_write_base_file(t, dir, "lfm3-stray.gguf", stray_specs[:])
 	if testing.expect(t, stray_path != "", "stray-layer fixture must be written") {
 		stray_base, open_err := gguf.open(stray_path, .Mmap, context.temp_allocator)

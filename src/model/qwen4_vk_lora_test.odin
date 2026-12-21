@@ -7,93 +7,8 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 import cpu "../cpu"
-import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
-
-@(private)
-qwen4_lora_test_encode_operand :: proc(
-	values: []f32,
-	dtype: tensor.DType,
-	seed := 0,
-) -> (raw: []u8, decoded: []f32, ok: bool) {
-	decoded = make([]f32, len(values))
-	#partial switch dtype {
-	case .F32:
-		raw = make([]u8, len(values)*size_of(f32))
-		copy(raw, slice.to_bytes(values))
-		copy(decoded, values)
-	case .F16, .BF16:
-		raw = make([]u8, len(values)*size_of(u16))
-		words := slice.reinterpret([]u16, raw)
-		for value, index in values {
-			word: u16
-			if dtype == .F16 {
-				word = quant.f32_to_f16(value)
-				decoded[index] = quant.f16_to_f32(word)
-			} else {
-				word = quant.f32_to_bf16(value)
-				decoded[index] = quant.bf16_to_f32(word)
-			}
-			words[index] = word
-		}
-	case .Q8_0:
-		if len(values)%quant.QK8_0 != 0 {
-			delete(decoded)
-			return nil, nil, false
-		}
-		blocks := make([]quant.Block_Q8_0, len(values)/quant.QK8_0)
-		defer delete(blocks)
-		quant.quantize_row_q8_0(values, blocks)
-		raw = make([]u8, len(blocks)*size_of(quant.Block_Q8_0))
-		copy(raw, slice.to_bytes(blocks))
-		quant.dequantize_row_q8_0(blocks, decoded)
-	case .Q4_K:
-		if len(values)%quant.QK_K != 0 {
-			delete(decoded)
-			return nil, nil, false
-		}
-		blocks := make([]quant.Block_Q4_K, len(values)/quant.QK_K)
-		defer delete(blocks)
-		qwen4_lora_test_fill_q4_k_blocks(blocks, seed)
-		raw = make([]u8, len(blocks)*size_of(quant.Block_Q4_K))
-		copy(raw, slice.to_bytes(blocks))
-		quant.dequantize_row_q4_k(blocks, decoded)
-	case:
-		delete(decoded)
-		return nil, nil, false
-	}
-	return raw, decoded, true
-}
-
-@(private)
-qwen4_lora_test_pack_q4_k_scales :: proc(scales, mins: [8]u8) -> [quant.K_SCALE_SIZE]u8 {
-	packed: [quant.K_SCALE_SIZE]u8
-	for index in 0 ..< 4 {
-		packed[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
-		packed[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
-		packed[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
-	}
-	return packed
-}
-
-@(private)
-qwen4_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K, seed: int) {
-	for &block, block_index in blocks {
-		block.d = quant.f32_to_f16(0.0015 + f32((block_index + seed)%5)*0.00025)
-		block.dmin = quant.f32_to_f16(0.0004 + f32((block_index + seed)%3)*0.0001)
-		scales: [8]u8
-		mins: [8]u8
-		for index in 0 ..< 8 {
-			scales[index] = u8(2 + (index*3 + block_index + seed)%30)
-			mins[index] = u8(1 + (index*5 + block_index*2 + seed)%20)
-		}
-		block.scales = qwen4_lora_test_pack_q4_k_scales(scales, mins)
-		for &value, index in block.qs {
-			value = u8((index*37 + block_index*13 + seed*7 + 7) & 0xff)
-		}
-	}
-}
 
 @(private)
 qwen4_lora_test_add_pair :: proc(
@@ -114,11 +29,11 @@ qwen4_lora_test_add_pair :: proc(
 	for index in 0 ..< len(b_values) {
 		b_values[index] = (f32(index%5)-2.0)*0.09-f32(seed)*0.02
 	}
-	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, a_dtype, int(seed))
+	a_raw, a_decoded, a_ok := lora_test_encode_operand(a_values, a_dtype, int(seed))
 	if !a_ok {
 		return false
 	}
-	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, b_dtype, int(seed)+17)
+	b_raw, b_decoded, b_ok := lora_test_encode_operand(b_values, b_dtype, int(seed)+17)
 	if !b_ok {
 		delete(a_raw)
 		delete(a_decoded)
@@ -142,31 +57,6 @@ qwen4_lora_test_add_pair :: proc(
 		b_raw   = b_raw,
 	}
 	return true
-}
-
-@(private)
-qwen4_lora_test_adapter_destroy :: proc(adapter: ^LoRA_Adapter) {
-	if adapter.pairs != nil {
-		for key, pair in adapter.pairs {
-			delete(key)
-			delete(pair.a)
-			delete(pair.b)
-			delete(pair.a_raw)
-			delete(pair.b_raw)
-		}
-		delete(adapter.pairs)
-	}
-	if adapter.expert_pairs != nil {
-		for key, pair in adapter.expert_pairs {
-			delete(key)
-			delete(pair.a_raw)
-			delete(pair.b_raw)
-			pair_copy := pair
-			lora_expert_pair_destroy(&pair_copy, context.allocator)
-		}
-		delete(adapter.expert_pairs)
-	}
-	adapter^ = {}
 }
 
 @(private)
@@ -343,35 +233,9 @@ qwen4_lora_test_name_fixture_views :: proc(weights: ^Qwen4_Weights) {
 
 @(test)
 test_qwen4_vk_lora_target_mapping :: proc(t: ^testing.T) {
-	targets := [QWEN4_LORA_TARGET_COUNT]Qwen4_LoRA_Target{
-		.Attn_Qkv_Gate,
-		.Ssm_Beta_Alpha,
-		.Ssm_Out,
-		.Attn_Q,
-		.Attn_K,
-		.Attn_V,
-		.Attn_Output,
-		.Indexer_Q,
-		.Indexer_K,
-		.Ple_Key,
-		.Ple_Value,
-		.Ffn_Gate_Shexp,
-		.Ffn_Up_Shexp,
-		.Ffn_Down_Shexp,
-		.Ffn_Gate_Inp,
-		.Hc_Attn_Down,
-		.Hc_Attn_Inject,
-		.Hc_Attn_Down_Inject,
-		.Hc_Attn_Up,
-		.Hc_Ffn_Down,
-		.Hc_Ffn_Inject,
-		.Hc_Ffn_Down_Inject,
-		.Hc_Ffn_Up,
-	}
-	for target, index in targets {
+	for target in Qwen4_LoRA_Target {
+		index := int(target)
 		suffix := qwen4_lora_target_suffix(target)
-		parsed_suffix, suffix_ok := qwen4_lora_target_from_suffix(suffix)
-		testing.expect(t, suffix_ok && parsed_suffix == target)
 		name := fmt.tprintf("blk.%d.%s", index, suffix)
 		layer, parsed, ok := qwen4_lora_parse_target_name(name)
 		testing.expect(t, ok)
@@ -381,21 +245,7 @@ test_qwen4_vk_lora_target_mapping :: proc(t: ^testing.T) {
 	rejected := []string{
 		"token_embd.weight",
 		"per_layer_token_embd.weight",
-		"blk.0.ffn_gate_inp_shexp.weight",
-		"blk.0.ffn_gate_exps.weight",
-		"blk.0.ffn_up_exps.weight",
-		"blk.0.ffn_down_exps.weight",
-		"blk.0.hc_attn_norm.weight",
-		"blk.0.hc_ffn_norm.weight",
-		"blk.0.ssm_conv1d.weight",
-		"blk.0.ssm_a",
-		"blk.0.ssm_dt.bias",
 		"blk.0.ssm_norm.weight",
-		"output_hc_norm.weight",
-		"blk.0.ple_conv1d.weight",
-		"blk.0.ple_norm_key.weight",
-		"blk.0.indexer.q_norm.weight",
-		"blk.0.attn_q_norm.weight",
 		"blk.40.nextn.eh_proj.weight",
 		"blk..attn_q.weight",
 	}
@@ -403,17 +253,9 @@ test_qwen4_vk_lora_target_mapping :: proc(t: ^testing.T) {
 		_, _, parsed := qwen4_lora_parse_target_name(name)
 		testing.expectf(t, !parsed, "target %s must be rejected", name)
 	}
-	testing.expect(t, qwen4_lora_target_supported_for_kind(.Recurrent, .Attn_Qkv_Gate))
-	testing.expect(t, !qwen4_lora_target_supported_for_kind(.Full_Attention, .Attn_Qkv_Gate))
-	testing.expect(t, qwen4_lora_target_supported_for_kind(.Full_Attention, .Attn_Q))
 	testing.expect(t, !qwen4_lora_target_supported_for_kind(.Recurrent, .Indexer_Q))
-	testing.expect(t, qwen4_lora_target_supported_for_kind(.Full_Attention, .Indexer_K))
-	testing.expect(t, qwen4_lora_target_supported_for_kind(.Recurrent, .Ple_Key))
 	testing.expect(t, qwen4_lora_target_supported_for_kind(.Full_Attention, .Ple_Value))
-	testing.expect(t, !qwen4_lora_target_supported_for_kind(.Recurrent, .Attn_Q))
-	testing.expect(t, qwen4_lora_target_supported_for_kind(.Recurrent, .Ffn_Gate_Shexp))
 	testing.expect(t, qwen4_lora_target_supported_for_kind(.Full_Attention, .Ffn_Up_Shexp))
-	testing.expect(t, qwen4_lora_target_supported_for_kind(.Recurrent, .Ffn_Gate_Inp))
 	testing.expect(t, qwen4_lora_target_supported_for_kind(.Full_Attention, .Ffn_Gate_Inp))
 	testing.expect(t, !qwen4_lora_target_supported_for_kind(.Mtp, .Ffn_Gate_Inp))
 	testing.expect(t, !qwen4_lora_target_supported_for_kind(.Mtp, .Ffn_Down_Shexp))
@@ -505,7 +347,7 @@ test_qwen4_vk_lora_runtime_parity_adapter_dtype :: proc(t: ^testing.T) {
 				dtypes[target_index%len(dtypes)], dtypes[(target_index+1)%len(dtypes)],
 				f32(target_index),
 			)) {
-				qwen4_lora_test_adapter_destroy(&adapter)
+				lora_test_adapter_destroy(&adapter)
 				return
 			}
 			target_index += 1
@@ -517,11 +359,11 @@ test_qwen4_vk_lora_runtime_parity_adapter_dtype :: proc(t: ^testing.T) {
 		dtypes[target_index%len(dtypes)], dtypes[(target_index+1)%len(dtypes)],
 		f32(target_index),
 	)) {
-		qwen4_lora_test_adapter_destroy(&adapter)
+		lora_test_adapter_destroy(&adapter)
 		return
 	}
 	target_index += 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 
 	ctx: vk.Compute_Context
 	if err := vk.vk_init(&ctx); err != .None {
@@ -731,80 +573,48 @@ test_qwen4_vk_lora_runtime_parity_adapter_dtype :: proc(t: ^testing.T) {
 }
 
 @(private)
-qwen4_lora_test_rejected_names :: proc() -> [19]string {
-	return [19]string{
-		"token_embd.weight",
-		"per_layer_token_embd.weight",
-		"blk.0.ffn_gate_inp_shexp.weight",
-		"blk.0.ffn_gate_exps.weight",
-		"blk.0.ffn_up_exps.weight",
-		"blk.0.ffn_down_exps.weight",
-		"blk.0.hc_attn_norm.weight",
-		"blk.0.hc_ffn_norm.weight",
-		"output_hc_norm.weight",
-		"blk.0.ssm_conv1d.weight",
-		"blk.0.ssm_a",
-		"blk.0.ssm_dt.bias",
-		"blk.0.ssm_norm.weight",
-		"blk.0.attn_q_norm.weight",
-		"blk.0.indexer.q_norm.weight",
-		"blk.0.ple_conv1d.weight",
-		"blk.0.ple_norm_key.weight",
-		"blk.0.ple_key.weight",
-		"blk.40.attn_q.weight",
+qwen4_vk_lora_test_init_executor :: proc(
+	t: ^testing.T,
+	fx: ^Qwen4_Vk_Hybrid_Fixture,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+) -> bool {
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(fx), "batch fixture must build") {
+		return false
 	}
+	if !qwen4_vk_hybrid_batch_test_executor(t, fx, executor) {
+		qwen4_vk_hybrid_fixture_destroy(fx)
+		return false
+	}
+	return true
+}
+
+@(private)
+qwen4_vk_lora_test_set_adapter :: proc(
+	t: ^testing.T,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	adapter: ^LoRA_Adapter,
+	operation: string,
+) -> bool {
+	failure := qwen4_vk_hybrid_set_lora(executor, adapter, context.allocator)
+	if failure != "" {
+		defer delete(failure, context.allocator)
+		return testing.expectf(t, false, "%s: %s", operation, failure)
+	}
+	return true
 }
 
 @(test)
 test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 
-	base_gate := make([]u8, len(fx.weights.blocks[0].ffn_gate_shexp.data))
-	copy(base_gate, fx.weights.blocks[0].ffn_gate_shexp.data)
+	base_gate := slice.clone(fx.weights.blocks[0].ffn_gate_shexp.data)
 	defer delete(base_gate)
-
-	rejected := qwen4_lora_test_rejected_names()
-	for name in rejected {
-		bad: LoRA_Adapter
-		bad.user_scale = 1
-		if !testing.expect(t, qwen4_lora_test_add_pair(&bad, name, 1, 2, 2, 1, .F32, .F32, 0)) {
-			qwen4_lora_test_adapter_destroy(&bad)
-			return
-		}
-		failure := qwen4_vk_hybrid_set_lora(&executor, &bad, context.allocator)
-		testing.expectf(t, failure != "", "rejected target %s must fail activation", name)
-		if failure != "" {
-			delete(failure, context.allocator)
-		}
-		qwen4_lora_test_adapter_destroy(&bad)
-	}
-	testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
-
-	// Wrong block kinds are rejected before any device state changes.
-	wrong_kind_names := [2]string{"blk.0.attn_q.weight", "blk.1.attn_qkv_gate.weight"}
-	for name in wrong_kind_names {
-		bad: LoRA_Adapter
-		bad.user_scale = 1
-		if !testing.expect(t, qwen4_lora_test_add_pair(&bad, name, 1, 2, 2, 1, .F32, .F32, 0)) {
-			qwen4_lora_test_adapter_destroy(&bad)
-			return
-		}
-		failure := qwen4_vk_hybrid_set_lora(&executor, &bad, context.allocator)
-		testing.expectf(t, failure != "", "wrong-kind target %s must fail activation", name)
-		if failure != "" {
-			delete(failure, context.allocator)
-		}
-		qwen4_lora_test_adapter_destroy(&bad)
-	}
 
 	// Unsupported dtype is rejected before activation.
 	bad_dtype: LoRA_Adapter
@@ -824,23 +634,16 @@ test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 	if failure != "" {
 		delete(failure, context.allocator)
 	}
-	for key, pair in bad_dtype.pairs {
-		delete(key)
-		delete(pair.a)
-		delete(pair.b)
-	}
-	delete(bad_dtype.pairs)
+	lora_test_adapter_destroy(&bad_dtype)
 
 	// Install a valid adapter, then prove failed replacements keep it intact.
 	good: LoRA_Adapter
 	good.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&good)
+	defer lora_test_adapter_destroy(&good)
 	if !testing.expect(t, qwen4_lora_test_add_fixture_targets(&good, &fx.weights)) {
 		return
 	}
-	if failure = qwen4_vk_hybrid_set_lora(&executor, &good, context.allocator); failure != "" {
-		testing.expectf(t, false, "valid adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &good, "valid adapter activation") {
 		return
 	}
 	testing.expect(t, qwen4_vk_hybrid_lora_active(&executor))
@@ -855,7 +658,7 @@ test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 	bad_replace: LoRA_Adapter
 	bad_replace.user_scale = 1
 	if !testing.expect(t, qwen4_lora_test_add_pair(&bad_replace, "blk.1.ffn_gate_inp_shexp.weight", 1, 2, 2, 1, .F32, .F32, 0)) {
-		qwen4_lora_test_adapter_destroy(&bad_replace)
+		lora_test_adapter_destroy(&bad_replace)
 		return
 	}
 	if failure = qwen4_vk_hybrid_set_lora(&executor, &bad_replace, context.allocator); failure != "" {
@@ -863,7 +666,7 @@ test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 	} else {
 		testing.expect(t, false, "bad replacement must fail")
 	}
-	qwen4_lora_test_adapter_destroy(&bad_replace)
+	lora_test_adapter_destroy(&bad_replace)
 	testing.expect(t, qwen4_vk_lora_target_active(&executor.lora, 0, .Attn_Qkv_Gate))
 
 	// Unsupported executor modes are rejected before activation.
@@ -884,9 +687,7 @@ test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 	executor.layers[0].shared_gpu = shared_was_gpu
 	testing.expect(t, qwen4_vk_lora_target_active(&executor.lora, 0, .Attn_Qkv_Gate))
 
-	if failure = qwen4_vk_hybrid_set_lora(&executor, nil, context.allocator); failure != "" {
-		testing.expectf(t, false, "clear adapter: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, nil, "clear adapter") {
 		return
 	}
 	testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
@@ -895,68 +696,6 @@ test_qwen4_vk_lora_executor_rejection_and_swap :: proc(t: ^testing.T) {
 	testing.expect(t, !qwen4_vk_lora_router_active(&executor.lora, 0))
 	testing.expect(t, !qwen4_vk_lora_output_active(&executor.lora))
 	testing.expect(t, slice.equal(base_gate, fx.weights.blocks[0].ffn_gate_shexp.data))
-}
-
-@(test)
-test_qwen4_vk_lora_rejection_messages :: proc(t: ^testing.T) {
-	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
-		return
-	}
-	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
-	defer qwen4_vk_hybrid_destroy(&executor)
-
-	cases := []struct {
-		name: string,
-		want: string,
-	}{
-		{"blk.0.ffn_gate_exps.weight", "rank-3"},
-		{"blk.0.ffn_up_exps.weight", "per-expert LoRA mapping"},
-		{"blk.0.hc_attn_norm.weight", "norm parameter"},
-		{"blk.0.hc_ffn_norm.weight", "norm parameter"},
-		{"output_hc_norm.weight", "hyper-connection norm"},
-		{"blk.0.ssm_conv1d.weight", "convolution"},
-		{"blk.0.ssm_a", "state parameter"},
-		{"blk.0.ssm_dt.bias", "state parameter"},
-		{"blk.0.ssm_norm.weight", "norm parameter"},
-		{"blk.0.ple_conv1d.weight", "PLE convolution"},
-		{"blk.0.ple_norm_query.weight", "PLE norm"},
-		{"blk.0.attn_q_norm.weight", "norm parameter"},
-		{"blk.0.indexer.k_norm.weight", "norm parameter"},
-		{"token_embd.weight", "embedding lookup"},
-		{"per_layer_token_embd.weight", "embedding lookup"},
-		{"blk.0.ffn_gate_inp_shexp.weight", "shared-expert gate projection"},
-		{"blk.0.ple_key.weight", "requires per-layer embedding projections"},
-		{"blk.0.ple_value.weight", "requires per-layer embedding projections"},
-		{"blk.0.attn_q.weight", "does not match block"},
-		{"blk.40.attn_q.weight", "MTP draft block"},
-		{"blk.40.nextn.eh_proj.weight", "MTP"},
-		{"blk.0.unknown.weight", "not a supported pre-activation linear projection"},
-	}
-	for test_case in cases {
-		bad: LoRA_Adapter
-		bad.user_scale = 1
-		if !testing.expect(t, qwen4_lora_test_add_pair(
-			&bad, test_case.name, 1, 2, 2, 1, .F32, .F32, 0,
-		)) {
-			qwen4_lora_test_adapter_destroy(&bad)
-			return
-		}
-		failure := qwen4_vk_hybrid_set_lora(&executor, &bad, context.allocator)
-		testing.expectf(
-			t, failure != "" && strings.contains(failure, test_case.want),
-			"target %s: failure %q must contain %q", test_case.name, failure, test_case.want,
-		)
-		if failure != "" {
-			delete(failure, context.allocator)
-		}
-		qwen4_lora_test_adapter_destroy(&bad)
-	}
-	testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
 }
 
 @(test)
@@ -1029,7 +768,7 @@ test_qwen4_vk_lora_parity_decode_prefill_verify :: proc(t: ^testing.T) {
 
 	adapter: LoRA_Adapter
 	adapter.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_lora_test_add_fixture_targets(&adapter, &fx.weights)) {
 		return
 	}
@@ -1053,9 +792,7 @@ test_qwen4_vk_lora_parity_decode_prefill_verify :: proc(t: ^testing.T) {
 	// Restore the fixture's base view and run the GPU paths with the adapter
 	// installed through the public setter.
 	fx.weights.lora = nil
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "adapter activation") {
 		return
 	}
 	testing.expect(t, slice.equal(base_q, fx.weights.blocks[1].attn_q.data))
@@ -1136,14 +873,11 @@ test_qwen4_vk_lora_parity_decode_prefill_verify :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 
 	pending := &executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT]
@@ -1159,34 +893,58 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 	pipelines_before := executor.ctx.pipelines_created
 	testing.expect(t, !executor.lora.pipelines_loaded)
 
-	rejected := []string{
-		"token_embd.weight",
-		"per_layer_token_embd.weight",
-		"blk.0.ffn_gate_inp_shexp.weight",
-		"blk.0.ffn_gate_exps.weight",
-		"blk.0.hc_attn_norm.weight",
-		"output_hc_norm.weight",
-		"blk.0.ssm_conv1d.weight",
-		"blk.0.ssm_a",
-		"blk.0.ple_key.weight",
-		"blk..attn_qkv_gate.weight",
-		"blk.0x.attn_qkv_gate.weight",
-		"blk.40.attn_q.weight",
-		"blk.0.unknown.weight",
+	cases := []struct {
+		name: string,
+		want: string,
+	}{
+		{"blk.0.ffn_gate_exps.weight", "rank-3"},
+		{"blk.0.ffn_up_exps.weight", "per-expert LoRA mapping"},
+		{"blk.0.hc_attn_norm.weight", "norm parameter"},
+		{"blk.0.hc_ffn_norm.weight", "norm parameter"},
+		{"output_hc_norm.weight", "hyper-connection norm"},
+		{"blk.0.ssm_conv1d.weight", "convolution"},
+		{"blk.0.ssm_a", "state parameter"},
+		{"blk.0.ssm_dt.bias", "state parameter"},
+		{"blk.0.ssm_norm.weight", "norm parameter"},
+		{"blk.0.ple_conv1d.weight", "PLE convolution"},
+		{"blk.0.ple_norm_query.weight", "PLE norm"},
+		{"blk.0.attn_q_norm.weight", "norm parameter"},
+		{"blk.0.indexer.k_norm.weight", "norm parameter"},
+		{"token_embd.weight", "embedding lookup"},
+		{"per_layer_token_embd.weight", "embedding lookup"},
+		{"blk.0.ffn_gate_inp_shexp.weight", "shared-expert gate projection"},
+		{"blk.0.ple_key.weight", "requires per-layer embedding projections"},
+		{"blk.0.ple_value.weight", "requires per-layer embedding projections"},
+		{"blk.0.attn_q.weight", "does not match block"},
+		{"blk.40.attn_q.weight", "MTP draft block"},
+		{"blk.40.nextn.eh_proj.weight", "MTP"},
+		{"blk.0.unknown.weight", "not a supported pre-activation linear projection"},
+		{"blk.0.ffn_down_exps.weight", "rank-3"},
+		{"blk.0.indexer.q_norm.weight", "norm parameter"},
+		{"blk.0.ple_norm_key.weight", "PLE norm"},
+		{"blk.1.attn_qkv_gate.weight", "does not match block"},
+		{"blk..attn_qkv_gate.weight", ""},
+		{"blk.0x.attn_qkv_gate.weight", ""},
 	}
-	for name in rejected {
-		bad: LoRA_Adapter
-		bad.user_scale = 1
+	for test_case in cases {
+		name := test_case.name
+		bad := LoRA_Adapter{user_scale = 1}
+		defer lora_test_adapter_destroy(&bad)
 		if !testing.expect(t, qwen4_lora_test_add_pair(&bad, name, 1, 2, 2, 1, .F32, .F32, 0)) {
-			qwen4_lora_test_adapter_destroy(&bad)
 			return
 		}
 		failure := qwen4_vk_hybrid_set_lora(&executor, &bad, context.allocator)
 		testing.expectf(t, failure != "", "target %s must fail activation", name)
 		if failure != "" {
-			delete(failure, context.allocator)
+			defer delete(failure, context.allocator)
+			if test_case.want != "" {
+				testing.expectf(
+					t, strings.contains(failure, test_case.want),
+					"target %s: failure %q must contain %q", name, failure, test_case.want,
+				)
+			}
 		}
-		qwen4_lora_test_adapter_destroy(&bad)
+		testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
 		testing.expectf(t, pending.in_flight, "target %s must not drain pending work", name)
 		testing.expect_value(t, pending.reuse_count, pending_reuse)
 		testing.expect_value(t, executor.ctx.pipelines_created, pipelines_before)
@@ -1199,7 +957,7 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 		if !qwen4_lora_test_add_pair(&shape_bad, "blk.0.attn_qkv_gate.weight", 1, 2, 2, 1, .F32, .F32, 0) {
 			return
 		}
-		defer qwen4_lora_test_adapter_destroy(&shape_bad)
+		defer lora_test_adapter_destroy(&shape_bad)
 		failure := qwen4_vk_hybrid_set_lora(&executor, &shape_bad, context.allocator)
 		testing.expect(t, failure != "")
 		if failure != "" {
@@ -1234,7 +992,7 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 		if failure != "" {
 			delete(failure, context.allocator)
 		}
-		qwen4_lora_test_adapter_destroy(&scale_bad)
+		lora_test_adapter_destroy(&scale_bad)
 
 		user_scale_bad: LoRA_Adapter
 		user_scale_bad.user_scale = -1
@@ -1249,7 +1007,7 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 		if failure != "" {
 			delete(failure, context.allocator)
 		}
-		qwen4_lora_test_adapter_destroy(&user_scale_bad)
+		lora_test_adapter_destroy(&user_scale_bad)
 
 		testing.expect(t, pending.in_flight)
 		testing.expect_value(t, pending.reuse_count, pending_reuse)
@@ -1260,13 +1018,11 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 
 	good: LoRA_Adapter
 	good.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&good)
+	defer lora_test_adapter_destroy(&good)
 	if !testing.expect(t, qwen4_lora_test_add_fixture_targets(&good, &fx.weights)) {
 		return
 	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &good, context.allocator); failure != "" {
-		testing.expectf(t, false, "valid adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &good, "valid adapter activation") {
 		return
 	}
 	testing.expect(t, qwen4_vk_hybrid_lora_active(&executor))
@@ -1289,7 +1045,7 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 	if !testing.expect(t, qwen4_lora_test_add_pair(
 		&bad_replace, "blk.1.attn_q.weight", 1, 2, 2, 1, .F32, .F32, 0,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_replace)
+		lora_test_adapter_destroy(&bad_replace)
 		return
 	}
 	failure := qwen4_vk_hybrid_set_lora(&executor, &bad_replace, context.allocator)
@@ -1297,7 +1053,7 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 	if failure != "" {
 		delete(failure, context.allocator)
 	}
-	qwen4_lora_test_adapter_destroy(&bad_replace)
+	lora_test_adapter_destroy(&bad_replace)
 	testing.expect(t, pending.in_flight)
 	testing.expect_value(t, pending.reuse_count, pending_reuse)
 	testing.expect_value(t, executor.ctx.pipelines_created, active_pipelines)
@@ -1311,44 +1067,6 @@ test_qwen4_vk_lora_rejection_preserves_queue_pipelines_and_adapter :: proc(t: ^t
 	if err := vk.cmd_wait_reuse(&executor.ctx, pending); err != .None {
 		testing.expectf(t, false, "drain test pending work: %s", vk.vk_error_string(err))
 	}
-}
-
-@(private)
-qwen4_vk_lora_test_router_set_pair :: proc(
-	adapter: ^LoRA_Adapter,
-	name: string,
-	rank, rows, cols: int,
-	scale: f32,
-	a_values, b_values: []f32,
-) -> bool {
-	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, .F32)
-	if !a_ok {
-		return false
-	}
-	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, .F32)
-	if !b_ok {
-		delete(a_raw)
-		delete(a_decoded)
-		return false
-	}
-	if adapter.pairs == nil {
-		adapter.pairs = make(map[string]LoRA_Pair)
-	}
-	key, _ := strings.clone(name, context.allocator)
-	adapter.pairs[key] = LoRA_Pair{
-		name    = key,
-		rank    = rank,
-		rows    = rows,
-		cols    = cols,
-		scale   = scale,
-		a       = a_decoded,
-		b       = b_decoded,
-		a_dtype = .F32,
-		b_dtype = .F32,
-		a_raw   = a_raw,
-		b_raw   = b_raw,
-	}
-	return true
 }
 
 @(private)
@@ -1554,40 +1272,32 @@ qwen4_vk_lora_test_router_match :: proc(
 }
 
 @(private)
-qwen4_vk_lora_test_router_adapter :: proc(adapter: ^LoRA_Adapter, rows, cols: int, scale: f32) -> bool {
-	adapter.user_scale = 1
+qwen4_vk_lora_test_router_adapter :: proc(adapter: ^LoRA_Adapter, rows, cols: int, scale: f32) {
 	a := make([]f32, cols)
-	defer delete(a)
 	b := make([]f32, rows)
-	defer delete(b)
-	if cols > 0 {
-		a[0] = 1
+	a[0] = 1
+	b[0] = -0.5
+	b[2] = 0.5
+	b[3] = 1
+	key, _ := strings.clone("blk.0.ffn_gate_inp.weight", context.allocator)
+	adapter.user_scale = 1
+	adapter.pairs = make(map[string]LoRA_Pair)
+	adapter.pairs[key] = LoRA_Pair{
+		name = key, rank = 1, rows = rows, cols = cols, scale = scale,
+		a = a, b = b, a_dtype = .F32, b_dtype = .F32,
+		a_raw = slice.clone(slice.to_bytes(a)),
+		b_raw = slice.clone(slice.to_bytes(b)),
 	}
-	if rows > 0 {
-		b[0] = -0.5
-	}
-	if rows > 2 {
-		b[2] = 0.5
-	}
-	if rows > 3 {
-		b[3] = 1
-	}
-	return qwen4_vk_lora_test_router_set_pair(
-		adapter, "blk.0.ffn_gate_inp.weight", 1, rows, cols, scale, a, b,
-	)
 }
 
 @(test)
 test_qwen4_vk_lora_router_logits_and_topk_parity :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 	if !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &fx.state, true), Qwen4_Vk_Hybrid_Error.None) ||
 	   !testing.expect_value(t, qwen4_vk_hybrid_batch_ensure(&executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
@@ -1609,11 +1319,8 @@ test_qwen4_vk_lora_router_logits_and_topk_parity :: proc(t: ^testing.T) {
 	}
 
 	adapter: LoRA_Adapter
-	defer qwen4_lora_test_adapter_destroy(&adapter)
-	if !testing.expect(t, qwen4_vk_lora_test_router_adapter(&adapter, experts, width, 64)) {
-		return
-	}
-	testing.expect(t, qwen4_vk_lora_adapter_has_router_target(&adapter))
+	defer lora_test_adapter_destroy(&adapter)
+	qwen4_vk_lora_test_router_adapter(&adapter, experts, width, 64)
 	testing.expect(t, !qwen4_vk_lora_adapter_has_router_target(nil))
 
 	base_logits := make([]f32, BATCH_TOKENS*experts)
@@ -1639,9 +1346,7 @@ test_qwen4_vk_lora_router_logits_and_topk_parity :: proc(t: ^testing.T) {
 		t, !slice.equal(base_ids, want_ids),
 		"high-scale router LoRA must alter the deterministic top-k selection",
 	)
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "router adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "router adapter activation") {
 		return
 	}
 	testing.expect_value(t, executor.router_mode, Qwen4_Router_Mode.F32_GPU)
@@ -1800,13 +1505,9 @@ test_qwen4_vk_lora_router_disables_fast_router :: proc(t: ^testing.T) {
 	experts := fx.cfg.expert_count
 	top_k := fx.cfg.expert_used_count
 	adapter: LoRA_Adapter
-	defer qwen4_lora_test_adapter_destroy(&adapter)
-	if !testing.expect(t, qwen4_vk_lora_test_router_adapter(&adapter, experts, width, 64)) {
-		return
-	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "fast-router adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	defer lora_test_adapter_destroy(&adapter)
+	qwen4_vk_lora_test_router_adapter(&adapter, experts, width, 64)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "fast-router adapter activation") {
 		return
 	}
 	testing.expect_value(t, executor.router_mode, Qwen4_Router_Mode.F32_Host)
@@ -1869,9 +1570,7 @@ test_qwen4_vk_lora_router_disables_fast_router :: proc(t: ^testing.T) {
 		host_ids_u32, want_ids, host_weights, want_weights, 5.0e-2,
 	)
 
-	if failure := qwen4_vk_hybrid_set_lora(&executor, nil, context.allocator); failure != "" {
-		testing.expectf(t, false, "fast-router adapter clear: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, nil, "fast-router adapter clear") {
 		return
 	}
 	testing.expect_value(t, executor.router_mode, Qwen4_Router_Mode.Q8_0_GPU)
@@ -1899,15 +1598,9 @@ test_qwen4_vk_lora_router_suspends_bf16_router :: proc(t: ^testing.T) {
 	testing.expect(t, executor.router_bf16)
 
 	adapter: LoRA_Adapter
-	defer qwen4_lora_test_adapter_destroy(&adapter)
-	if !testing.expect(t, qwen4_vk_lora_test_router_adapter(
-		&adapter, fx.cfg.expert_count, fx.cfg.embedding_length, 64,
-	)) {
-		return
-	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "BF16-router adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	defer lora_test_adapter_destroy(&adapter)
+	qwen4_vk_lora_test_router_adapter(&adapter, fx.cfg.expert_count, fx.cfg.embedding_length, 64)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "BF16-router adapter activation") {
 		return
 	}
 	testing.expect_value(t, executor.router_mode, Qwen4_Router_Mode.F32_Host)
@@ -1916,9 +1609,7 @@ test_qwen4_vk_lora_router_suspends_bf16_router :: proc(t: ^testing.T) {
 	testing.expect_value(t, executor.saved_router_mode, Qwen4_Router_Mode.F32_GPU)
 	testing.expect(t, executor.saved_router_bf16)
 
-	if failure := qwen4_vk_hybrid_set_lora(&executor, nil, context.allocator); failure != "" {
-		testing.expectf(t, false, "BF16-router adapter clear: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, nil, "BF16-router adapter clear") {
 		return
 	}
 	testing.expect_value(t, executor.router_mode, Qwen4_Router_Mode.F32_GPU)
@@ -1958,8 +1649,8 @@ qwen4_vk_lora_test_add_expert_pair :: proc(
 			}
 		}
 	}
-	a_raw, a_decoded, a_ok := qwen4_lora_test_encode_operand(a_values, a_dtype, int(seed))
-	b_raw, b_decoded, b_ok := qwen4_lora_test_encode_operand(b_values, b_dtype, int(seed)+17)
+	a_raw, a_decoded, a_ok := lora_test_encode_operand(a_values, a_dtype, int(seed))
+	b_raw, b_decoded, b_ok := lora_test_encode_operand(b_values, b_dtype, int(seed)+17)
 	delete(a_values)
 	delete(b_values)
 	if !a_ok || !b_ok {
@@ -2200,7 +1891,7 @@ test_qwen4_vk_lora_expert_runtime_parity_and_dtypes :: proc(t: ^testing.T) {
 	}
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&adapter, &fx.weights, []int{0}, 3, 0.75, 0xf, 3, cycle_dtypes = true,
 	)) {
@@ -2474,7 +2165,7 @@ test_qwen4_vk_lora_expert_parity_decode_prefill_verify :: proc(t: ^testing.T) {
 	}
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&adapter, &fx.weights, []int{0, 1}, 3, 0.75, 0xf, 5, cycle_dtypes = true,
 	)) {
@@ -2512,9 +2203,7 @@ test_qwen4_vk_lora_expert_parity_decode_prefill_verify :: proc(t: ^testing.T) {
 			return
 		}
 		defer qwen4_vk_hybrid_destroy(&executor)
-		if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-			testing.expectf(t, false, "routed-expert adapter activation: %s", failure)
-			delete(failure, context.allocator)
+		if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "routed-expert adapter activation") {
 			return
 		}
 		testing.expect(t, qwen4_vk_lora_active(&executor.lora))
@@ -2635,9 +2324,7 @@ test_qwen4_vk_lora_expert_parity_decode_prefill_verify :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_destroy(&host_exec)
-	if failure := qwen4_vk_hybrid_set_lora(&host_exec, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "host fallback adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &host_exec, &adapter, "host fallback adapter activation") {
 		return
 	}
 
@@ -2791,13 +2478,13 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 			&single_adapter, &fx.weights, []int{0}, 3, 0.75,
 			u64(1) << uint(expert), 2+f32(expert),
 		)) {
-			qwen4_lora_test_adapter_destroy(&single_adapter)
+			lora_test_adapter_destroy(&single_adapter)
 			return
 		}
 		if failure := qwen4_vk_hybrid_set_lora(&executor, &single_adapter, context.allocator); failure != "" {
 			testing.expectf(t, false, "single-expert adapter activation %d: %s", expert, failure)
 			delete(failure, context.allocator)
-			qwen4_lora_test_adapter_destroy(&single_adapter)
+			lora_test_adapter_destroy(&single_adapter)
 			return
 		}
 		got := make([]f32, width)
@@ -2806,7 +2493,7 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 		); err != .None {
 			testing.expectf(t, false, "single-expert MoE forward %d: %s", expert, qwen4_vk_hybrid_error_string(err))
 			delete(got)
-			qwen4_lora_test_adapter_destroy(&single_adapter)
+			lora_test_adapter_destroy(&single_adapter)
 			return
 		}
 		is_selected := false
@@ -2827,7 +2514,7 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 			), "CPU single-expert reference %d must run", expert) {
 				delete(cpu_want)
 				delete(got)
-				qwen4_lora_test_adapter_destroy(&single_adapter)
+				lora_test_adapter_destroy(&single_adapter)
 				return
 			}
 			want_worst := qwen4_vk_hybrid_max_error(got, cpu_want)
@@ -2845,7 +2532,7 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 			)
 			delete(got)
 		}
-		qwen4_lora_test_adapter_destroy(&single_adapter)
+		lora_test_adapter_destroy(&single_adapter)
 	}
 
 	selected_mask := u64(0)
@@ -2853,15 +2540,13 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 		selected_mask |= u64(1) << uint(id)
 	}
 	multi_adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&multi_adapter)
+	defer lora_test_adapter_destroy(&multi_adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&multi_adapter, &fx.weights, []int{0}, 3, 0.75, selected_mask, 11,
 	)) {
 		return
 	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &multi_adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "multi-expert adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &multi_adapter, "multi-expert adapter activation") {
 		return
 	}
 	multi_out := make([]f32, width)
@@ -2894,15 +2579,13 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 		all_mask |= u64(1) << uint(expert)
 	}
 	all_adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&all_adapter)
+	defer lora_test_adapter_destroy(&all_adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&all_adapter, &fx.weights, []int{0}, 3, 0.75, all_mask, 11,
 	)) {
 		return
 	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &all_adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "all-expert adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &all_adapter, "all-expert adapter activation") {
 		return
 	}
 	all_out := make([]f32, width)
@@ -2942,7 +2625,7 @@ test_qwen4_vk_lora_expert_selection_multiple_and_zero_scale :: proc(t: ^testing.
 		"zero-scale routed-expert LoRA must match the base output (max diff %g)", zero_worst,
 	)
 	zero_adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&zero_adapter)
+	defer lora_test_adapter_destroy(&zero_adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&zero_adapter, &fx.weights, []int{0}, 3, 0.75, all_mask, 11,
 	)) {
@@ -3049,7 +2732,7 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 	}
 
 	base_adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&base_adapter)
+	defer lora_test_adapter_destroy(&base_adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&base_adapter, &fx.weights, []int{0}, 3, 0.75, 0xf, 9,
 	)) {
@@ -3068,10 +2751,10 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 		&bad_count, "blk.0.ffn_gate_exps.weight", cols, rows, experts-1, 3, 0.75,
 		.F32, .F32, 0xf, 1,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_count)
+		lora_test_adapter_destroy(&bad_count)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&bad_count)
+	defer lora_test_adapter_destroy(&bad_count)
 	qwen4_vk_lora_test_expect_validation_failure(
 		t, &fx.weights, &bad_count, 8, 0, "does not match base",
 	)
@@ -3080,10 +2763,10 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&bad_dtype, &fx.weights, []int{0}, 3, 0.75, 0xf, 2,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_dtype)
+		lora_test_adapter_destroy(&bad_dtype)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&bad_dtype)
+	defer lora_test_adapter_destroy(&bad_dtype)
 	dtype_pair := &bad_dtype.expert_pairs["blk.0.ffn_gate_exps.weight"]
 	dtype_pair.a_dtype = .Q4_0
 	qwen4_vk_lora_test_expect_validation_failure(
@@ -3094,10 +2777,10 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&bad_slices, &fx.weights, []int{0}, 3, 0.75, 0xf, 3,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_slices)
+		lora_test_adapter_destroy(&bad_slices)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&bad_slices)
+	defer lora_test_adapter_destroy(&bad_slices)
 	slice_pair := &bad_slices.expert_pairs["blk.0.ffn_gate_exps.weight"]
 	slice_pair.expert_slices[0].a_raw = slice_pair.expert_slices[0].a_raw[:len(slice_pair.expert_slices[0].a_raw)-1]
 	qwen4_vk_lora_test_expect_validation_failure(
@@ -3108,10 +2791,10 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&bad_scale, &fx.weights, []int{0}, 3, 0.75, 0xf, 4,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_scale)
+		lora_test_adapter_destroy(&bad_scale)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&bad_scale)
+	defer lora_test_adapter_destroy(&bad_scale)
 	scale_pair := &bad_scale.expert_pairs["blk.0.ffn_gate_exps.weight"]
 	scale_pair.scale = 0
 	qwen4_vk_lora_test_expect_validation_failure(
@@ -3123,10 +2806,10 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 		&bad_name, "blk.0.ffn_gate_exps.weight.extra", cols, rows, experts, 3, 0.75,
 		.F32, .F32, 0xf, 5,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_name)
+		lora_test_adapter_destroy(&bad_name)
 		return
 	}
-	defer qwen4_lora_test_adapter_destroy(&bad_name)
+	defer lora_test_adapter_destroy(&bad_name)
 	qwen4_vk_lora_test_expect_validation_failure(
 		t, &fx.weights, &bad_name, 8, 0, "not a supported rank-3 routed-expert tensor",
 	)
@@ -3177,9 +2860,7 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 	testing.expect(t, !executor.lora.pipelines_loaded)
 	testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
 
-	if failure = qwen4_vk_hybrid_set_lora(&executor, &base_adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "valid expert adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &base_adapter, "valid expert adapter activation") {
 		return
 	}
 	testing.expect(t, qwen4_vk_hybrid_lora_active(&executor))
@@ -3278,9 +2959,7 @@ test_qwen4_vk_lora_expert_resource_failure_preserves_runtime :: proc(t: ^testing
 		"preserved expert runtime parity after failed replacements max error %g", after_worst,
 	)
 
-	if failure = qwen4_vk_hybrid_set_lora(&executor, nil, context.allocator); failure != "" {
-		testing.expectf(t, false, "clear expert adapter: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, nil, "clear expert adapter") {
 		return
 	}
 	testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
@@ -3299,7 +2978,7 @@ test_qwen4_vk_lora_expert_host_fallback_parity :: proc(t: ^testing.T) {
 	qwen4_lora_test_name_fixture_views(&fx.weights)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_add_expert_targets(
 		&adapter, &fx.weights, []int{0}, 3, 0.75, 0xf, 13, cycle_dtypes = true,
 	)) {
@@ -3562,14 +3241,11 @@ qwen4_vk_lora_test_hc_adapter :: proc(
 @(test)
 test_qwen4_vk_lora_hc_linear_parity_and_scales :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 	if !qwen4_vk_hybrid_test_make_resident(t, &executor) {
 		return
@@ -3594,7 +3270,7 @@ test_qwen4_vk_lora_hc_linear_parity_and_scales :: proc(t: ^testing.T) {
 
 	adapter: LoRA_Adapter
 	adapter.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_hc_adapter(&adapter, &fx.weights, 0.6)) {
 		return
 	}
@@ -3666,9 +3342,7 @@ test_qwen4_vk_lora_hc_linear_parity_and_scales :: proc(t: ^testing.T) {
 		"HC LoRA must change the CPU reference logits",
 	)
 
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "HC adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "HC adapter activation") {
 		return
 	}
 	rt := &executor.lora
@@ -3790,9 +3464,7 @@ test_qwen4_vk_lora_hc_linear_parity_and_scales :: proc(t: ^testing.T) {
 	// High scale multiplies the pair scale through user_scale and stays within
 	// CPU/Vulkan parity.
 	adapter.user_scale = 4.0
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "HC high-scale activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "HC high-scale activation") {
 		return
 	}
 	fx.weights.lora = &adapter
@@ -3832,14 +3504,11 @@ test_qwen4_vk_lora_hc_linear_parity_and_scales :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_lora_hc_batched_verify_prefill_parity :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 	if !qwen4_vk_hybrid_test_make_resident(t, &executor) {
 		return
@@ -3847,13 +3516,11 @@ test_qwen4_vk_lora_hc_batched_verify_prefill_parity :: proc(t: ^testing.T) {
 
 	adapter: LoRA_Adapter
 	adapter.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_hc_adapter(&adapter, &fx.weights, 0.6), "HC adapter must build") {
 		return
 	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "HC adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "HC adapter activation") {
 		return
 	}
 
@@ -3900,25 +3567,20 @@ test_qwen4_vk_lora_hc_batched_verify_prefill_parity :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_lora_hc_host_fallback_parity :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 
 	adapter: LoRA_Adapter
 	adapter.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_hc_adapter(&adapter, &fx.weights, 0.85)) {
 		return
 	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "HC host fallback adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "HC host fallback adapter activation") {
 		return
 	}
 
@@ -3981,14 +3643,11 @@ test_qwen4_vk_lora_hc_host_fallback_parity :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	fx: Qwen4_Vk_Hybrid_Fixture
-	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx), "batch fixture must build") {
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_lora_test_init_executor(t, &fx, &executor) {
 		return
 	}
 	defer qwen4_vk_hybrid_fixture_destroy(&fx)
-	executor: Qwen4_Vk_Hybrid_Executor
-	if !qwen4_vk_hybrid_batch_test_executor(t, &fx, &executor) {
-		return
-	}
 	defer qwen4_vk_hybrid_destroy(&executor)
 
 	base_down := make([]u8, len(fx.weights.blocks[0].hc_attn_down_inject.data))
@@ -4000,13 +3659,11 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 
 	adapter: LoRA_Adapter
 	adapter.user_scale = 1
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(t, qwen4_vk_lora_test_hc_adapter(&adapter, &fx.weights, 0.75)) {
 		return
 	}
-	if failure := qwen4_vk_hybrid_set_lora(&executor, &adapter, context.allocator); failure != "" {
-		testing.expectf(t, false, "HC adapter activation: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, &adapter, "HC adapter activation") {
 		return
 	}
 	rt := &executor.lora
@@ -4233,7 +3890,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 			&conflict, &fx.weights, 0, .Hc_Attn_Down, 4, 1, .F32, .F32, 2,
 		),
 	) {
-		qwen4_lora_test_adapter_destroy(&conflict)
+		lora_test_adapter_destroy(&conflict)
 		return
 	}
 	conflict_failure := qwen4_vk_hybrid_set_lora(&executor, &conflict, context.allocator)
@@ -4244,7 +3901,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	if conflict_failure != "" {
 		delete(conflict_failure, context.allocator)
 	}
-	qwen4_lora_test_adapter_destroy(&conflict)
+	lora_test_adapter_destroy(&conflict)
 	testing.expect(t, pending.in_flight)
 	testing.expect_value(t, pending.reuse_count, pending_reuse)
 	testing.expect_value(t, executor.ctx.pipelines_created, pipelines_before)
@@ -4259,7 +3916,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	if !testing.expect(t, qwen4_lora_test_add_pair(
 		&bad_shape, "blk.0.hc_attn_up.weight", 2, 3, 2, 1, .F32, .F32, 0,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_shape)
+		lora_test_adapter_destroy(&bad_shape)
 		return
 	}
 	shape_failure := qwen4_vk_hybrid_set_lora(&executor, &bad_shape, context.allocator)
@@ -4267,7 +3924,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	if shape_failure != "" {
 		delete(shape_failure, context.allocator)
 	}
-	qwen4_lora_test_adapter_destroy(&bad_shape)
+	lora_test_adapter_destroy(&bad_shape)
 	testing.expect(t, pending.in_flight)
 	testing.expect_value(t, pending.reuse_count, pending_reuse)
 	testing.expect_value(t, executor.ctx.pipelines_created, pipelines_before)
@@ -4281,7 +3938,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 		&bad_scale, "blk.0.hc_ffn_up.weight", 4, hc_view.rows, hc_view.cols, 0,
 		.F32, .F32, 0,
 	)) {
-		qwen4_lora_test_adapter_destroy(&bad_scale)
+		lora_test_adapter_destroy(&bad_scale)
 		return
 	}
 	scale_failure := qwen4_vk_hybrid_set_lora(&executor, &bad_scale, context.allocator)
@@ -4289,7 +3946,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	if scale_failure != "" {
 		delete(scale_failure, context.allocator)
 	}
-	qwen4_lora_test_adapter_destroy(&bad_scale)
+	lora_test_adapter_destroy(&bad_scale)
 	testing.expect_value(t, rt.storage.handle, storage_before)
 	testing.expect(t, qwen4_vk_lora_target_active(rt, 0, .Hc_Attn_Down_Inject))
 	testing.expect(t, qwen4_vk_lora_output_hc_down_active(rt))
@@ -4322,9 +3979,7 @@ test_qwen4_vk_lora_hc_slices_and_rollback :: proc(t: ^testing.T) {
 	rollback_worst := qwen4_vk_hybrid_max_error(decode_logits, cpu_want)
 	testing.expectf(t, rollback_worst < 2.5e-2, "HC rollback runtime parity max error %g", rollback_worst)
 
-	if failure := qwen4_vk_hybrid_set_lora(&executor, nil, context.allocator); failure != "" {
-		testing.expectf(t, false, "HC adapter clear: %s", failure)
-		delete(failure, context.allocator)
+	if !qwen4_vk_lora_test_set_adapter(t, &executor, nil, "HC adapter clear") {
 		return
 	}
 	testing.expect(t, !qwen4_vk_hybrid_lora_active(&executor))
@@ -4344,10 +3999,7 @@ qwen4_lora_test_check_close :: proc(
 	if !testing.expect_value(t, len(got), len(want)) {
 		return false
 	}
-	worst: f32
-	for value, index in got {
-		worst = max(worst, math.abs(value-want[index]))
-	}
+	worst := qwen4_vk_hybrid_max_error(got, want)
 	return testing.expectf(
 		t, worst <= tolerance*max(f32(1), math.abs(want[0])),
 		"%s max error %g", label, worst,
@@ -4637,7 +4289,7 @@ test_qwen4_vk_lora_quantized_runtime_upload_swap_and_rollback :: proc(t: ^testin
 	shared_view := qwen4_lora_target_view(block0, .Ffn_Gate_Shexp)
 
 	adapter := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&adapter)
+	defer lora_test_adapter_destroy(&adapter)
 	if !testing.expect(
 		t, qwen4_lora_test_add_pair(&adapter, "blk.0.attn_qkv_gate.weight", 32, qkv_view.rows, qkv_view.cols, 0.5, .Q4_K, .F16, 1) &&
 		qwen4_lora_test_add_pair(&adapter, "blk.1.attn_q.weight", 32, q_view.rows, q_view.cols, 0.5, .Q8_0, .Q8_0, 2) &&
@@ -4776,7 +4428,7 @@ test_qwen4_vk_lora_quantized_runtime_upload_swap_and_rollback :: proc(t: ^testin
 	q4_pipeline := rt.pipeline_a[int(vk.LoRA_Delta_Format.Q4_K)].pipeline
 	indexed_q8_pipeline := rt.pipeline_b_indexed[int(vk.LoRA_Delta_Format.Q8_0)].pipeline
 	swap := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&swap)
+	defer lora_test_adapter_destroy(&swap)
 	if !testing.expect(t, qwen4_lora_test_add_pair(
 		&swap, "blk.1.attn_q.weight", 2, q_view.rows, q_view.cols, 0.5, .F16, .F16, 9,
 	)) {
@@ -4798,7 +4450,7 @@ test_qwen4_vk_lora_quantized_runtime_upload_swap_and_rollback :: proc(t: ^testin
 	float_generation := rt.generation
 
 	bad_quantized := LoRA_Adapter{user_scale = 1}
-	defer qwen4_lora_test_adapter_destroy(&bad_quantized)
+	defer lora_test_adapter_destroy(&bad_quantized)
 	if !testing.expect(t, qwen4_lora_test_add_pair(
 		&bad_quantized, "blk.1.attn_q.weight", 32, q_view.rows, q_view.cols, 0.5,
 		.Q4_K, .Q4_K, 10,

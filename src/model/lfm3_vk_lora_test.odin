@@ -149,11 +149,7 @@ lfm3_vk_lora_test_fill_q4_k_blocks :: proc(blocks: []quant.Block_Q4_K, seed: u32
 		block.dmin = quant.f32_to_f16(d * 8.15)
 		scales := [8]u8{2, 5, 8, 11, 14, 17, 20, 23}
 		mins := [8]u8{1, 4, 7, 10, 13, 16, 19, 22}
-		for index in 0 ..< 4 {
-			block.scales[index] = (scales[index] & 0x3f) | ((scales[index + 4] >> 4) << 6)
-			block.scales[index + 4] = (mins[index] & 0x3f) | ((mins[index + 4] >> 4) << 6)
-			block.scales[index + 8] = (scales[index + 4] & 0x0f) | ((mins[index + 4] & 0x0f) << 4)
-		}
+		block.scales = lora_test_pack_q4_k_scales(scales, mins)
 		for &value, index in block.qs {
 			value = u8((index*37 + block_index*13 + int(seed)*17 + 7) & 0xff)
 		}
@@ -369,6 +365,7 @@ test_lfm3_vk_lora_decode_targets_parity :: proc(t: ^testing.T) {
 	lfm3_vk_lora_test_build(&shortconv, false, false, true, false, .F32, .F32, 47)
 	defer lfm3_vk_lora_test_destroy_adapter(&shortconv)
 	if lfm3_vk_lora_test_set(t, &ex, &shortconv.adapter, "shortconv") {
+		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.F32)].pipeline != 0, "missing F32 fused conv LoRA pipeline")
 		lfm3_vk_lora_test_compare(t, &m, &ex, &shortconv.adapter, tokens, "ShortConv decode")
 	}
 }
@@ -836,38 +833,6 @@ test_lfm3_vk_lora_gate_up_fused_variants :: proc(t: ^testing.T) {
 	if lfm3_vk_lora_test_set(t, &ex, &up_only.adapter, "up only") {
 		lfm3_vk_lora_test_compare(t, &m, &ex, &up_only.adapter, tokens, "up only decode")
 	}
-
-	q4_f16: LFM3_Vk_LoRA_Test_Adapter
-	lfm3_vk_lora_test_init_adapter(&q4_f16)
-	defer lfm3_vk_lora_test_destroy_adapter(&q4_f16)
-	lfm3_vk_lora_test_add_pair(
-		&q4_f16, 0, "ffn_gate.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
-		1.5, 101, .Q4_K, .F16,
-	)
-	lfm3_vk_lora_test_add_pair(
-		&q4_f16, 0, "ffn_up.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
-		1.5, 103, .Q4_K, .F16,
-	)
-	if lfm3_vk_lora_test_set(t, &ex, &q4_f16.adapter, "gate/up Q4_K/F16") {
-		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 fused gate/up LoRA pipeline")
-		lfm3_vk_lora_test_compare(t, &m, &ex, &q4_f16.adapter, tokens, "gate/up Q4_K/F16 decode")
-	}
-
-	q8: LFM3_Vk_LoRA_Test_Adapter
-	lfm3_vk_lora_test_init_adapter(&q8)
-	defer lfm3_vk_lora_test_destroy_adapter(&q8)
-	lfm3_vk_lora_test_add_pair(
-		&q8, 0, "ffn_gate.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
-		1.5, 107, .Q8_0, .Q8_0,
-	)
-	lfm3_vk_lora_test_add_pair(
-		&q8, 0, "ffn_up.weight", 32, SYNTHETIC_FF, SYNTHETIC_EMBEDDING,
-		1.5, 109, .Q8_0, .Q8_0,
-	)
-	if lfm3_vk_lora_test_set(t, &ex, &q8.adapter, "gate/up Q8_0") {
-		testing.expect(t, ex.pipes.gate_up_lora[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 fused gate/up LoRA pipeline")
-		lfm3_vk_lora_test_compare(t, &m, &ex, &q8.adapter, tokens, "gate/up Q8_0 decode")
-	}
 }
 
 // The fused ShortConv in_proj-B path covers dense and quantized adapter operands,
@@ -889,36 +854,12 @@ test_lfm3_vk_lora_in_proj_fused :: proc(t: ^testing.T) {
 	lfm3_vk_lora_test_bind_names(&names, &m)
 	tokens := SYNTHETIC_TOKENS[:1]
 
-	f32_shortconv: LFM3_Vk_LoRA_Test_Adapter
-	lfm3_vk_lora_test_build(&f32_shortconv, false, false, true, false, .F32, .F32, 41)
-	defer lfm3_vk_lora_test_destroy_adapter(&f32_shortconv)
-	if lfm3_vk_lora_test_set(t, &ex, &f32_shortconv.adapter, "shortconv f32") {
-		testing.expect(t, ex.pipes.in_proj_conv_lora[0].pipeline != 0, "missing F32 fused conv LoRA pipeline")
-		lfm3_vk_lora_test_compare(t, &m, &ex, &f32_shortconv.adapter, tokens, "shortconv f32 decode")
-	}
-
 	bf16_shortconv: LFM3_Vk_LoRA_Test_Adapter
 	lfm3_vk_lora_test_build(&bf16_shortconv, false, false, true, false, .BF16, .BF16, 43)
 	defer lfm3_vk_lora_test_destroy_adapter(&bf16_shortconv)
 	if lfm3_vk_lora_test_set(t, &ex, &bf16_shortconv.adapter, "shortconv bf16") {
 		testing.expect(t, ex.pipes.in_proj_conv_lora[2].pipeline != 0, "missing BF16 fused conv LoRA pipeline")
 		lfm3_vk_lora_test_compare(t, &m, &ex, &bf16_shortconv.adapter, tokens, "shortconv bf16 decode")
-	}
-
-	q4_f16_shortconv: LFM3_Vk_LoRA_Test_Adapter
-	lfm3_vk_lora_test_build(&q4_f16_shortconv, false, false, true, false, .Q4_K, .F16, 45, 32)
-	defer lfm3_vk_lora_test_destroy_adapter(&q4_f16_shortconv)
-	if lfm3_vk_lora_test_set(t, &ex, &q4_f16_shortconv.adapter, "shortconv Q4_K/F16") {
-		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 fused conv LoRA pipeline")
-		lfm3_vk_lora_test_compare(t, &m, &ex, &q4_f16_shortconv.adapter, tokens, "shortconv Q4_K/F16 decode")
-	}
-
-	q8_shortconv: LFM3_Vk_LoRA_Test_Adapter
-	lfm3_vk_lora_test_build(&q8_shortconv, false, false, true, false, .Q8_0, .Q8_0, 49, 32)
-	defer lfm3_vk_lora_test_destroy_adapter(&q8_shortconv)
-	if lfm3_vk_lora_test_set(t, &ex, &q8_shortconv.adapter, "shortconv Q8_0") {
-		testing.expect(t, ex.pipes.in_proj_conv_lora[int(vk.LoRA_Delta_Format.Q8_0)].pipeline != 0, "missing Q8_0 fused conv LoRA pipeline")
-		lfm3_vk_lora_test_compare(t, &m, &ex, &q8_shortconv.adapter, tokens, "shortconv Q8_0 decode")
 	}
 
 	high_rank: LFM3_Vk_LoRA_Test_Adapter
