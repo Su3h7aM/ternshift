@@ -1030,8 +1030,11 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	q_dim := cfg.head_count*cfg.key_length
 	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
-	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, state.max_seq, max_tok)
-	verify_max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(state.max_seq, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
+	// Sized for the physical capacity (capped): the logical ceiling may be
+	// far larger, and the selection only reads the attended window.
+	capacity := qwen4_vk_hybrid_kv_scratch_capacity(executor.trunk_bind.max_seq)
+	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, capacity, max_tok)
+	verify_max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(capacity, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
 	verify_split_words := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * verify_max_splits * cfg.head_count * (cfg.key_length + 2)
 	score_words = max(score_words, verify_split_words)
 	ple_in := max(2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length, 1)
@@ -1565,10 +1568,13 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 	}
 	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_dim := cfg.indexer_key_length
-	pools := max(qwen4_state_pool_count(cfg, state.max_seq), 1)
-	k_layer := u64(state.max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+	// Windows into the physical caches: the bound capacity, not the state's
+	// logical ceiling (which may be far larger than what is allocated).
+	capacity := bind.max_seq
+	pools := max(qwen4_state_pool_count(cfg, capacity), 1)
+	k_layer := u64(capacity*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
-	idx_raw_layer := u64(state.max_seq*idx_dim)*idx_bytes
+	idx_raw_layer := u64(capacity*idx_dim)*idx_bytes
 	idx_pool_layer := u64(pools*idx_dim)*idx_bytes
 	if qwen4_router_on_gpu(executor.router_mode) {
 		ranges := [3]vk.Buffer_Range{
@@ -1881,8 +1887,11 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		return .Invalid_Argument
 	}
 	bind := &executor.trunk_bind
+	// The workspace is sized for the physical KV capacity, not the logical
+	// ceiling: a growth that replaces the caches (and with it the scratch
+	// windows) rebuilds it, exactly like a fresh bind.
 	if executor.batch != nil && executor.batch.ready && executor.batch.state == state &&
-	   executor.batch.max_seq == state.max_seq && executor.batch.bind_rec == bind.recurrent.handle &&
+	   executor.batch.max_seq == bind.max_seq && executor.batch.bind_rec == bind.recurrent.handle &&
 	   executor.batch.bind_conv == bind.conv.handle && executor.batch.bind_k == bind.k_cache.handle {
 		return .None
 	}
@@ -1893,7 +1902,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	}
 	batch.allocator = executor.allocator
 	batch.state = state
-	batch.max_seq = state.max_seq
+	batch.max_seq = bind.max_seq
 	executor.batch = batch
 	built_err: Qwen4_Vk_Hybrid_Error
 	defer if built_err != .None {
@@ -5627,6 +5636,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, start_pos == 0); bind_err != .None {
 		return nil, bind_err
 	}
+	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, start_pos+len(tokens), start_pos); grow_err != .None {
+		return nil, grow_err
+	}
 	if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state); ensure_err != .None {
 		return nil, ensure_err
 	}
@@ -5848,6 +5860,9 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	}
 	if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, base_pos == 0); bind_err != .None {
 		return {}, bind_err
+	}
+	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, base_pos+count, base_pos); grow_err != .None {
+		return {}, grow_err
 	}
 	if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state); ensure_err != .None {
 		return {}, ensure_err

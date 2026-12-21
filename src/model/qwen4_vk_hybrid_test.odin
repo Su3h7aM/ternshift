@@ -2738,6 +2738,39 @@ test_qwen4_vk_hybrid_gdn_decode_grid :: proc(t: ^testing.T) {
 	testing.expect(t, !bad_v, "zero v heads must reject")
 }
 
+// test_qwen4_vk_hybrid_kv_capacity_growth pins the physical KV capacity
+// rules: the requested context is only a ceiling, the first allocation is the
+// small initial window, and growth doubles (or aligns to the needed rows
+// when the doubled cache exceeds the free VRAM).
+@(test)
+test_qwen4_vk_hybrid_kv_capacity_growth :: proc(t: ^testing.T) {
+	// Initial rows: default window, clamped to the ceiling; an explicit
+	// request wins; a ceiling below the window allocates exactly the ceiling.
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 0), QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 512), 512)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(512, 0), 512)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 999999), 256000)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(0, 0), 1)
+
+	// Growth with no known budget doubles, never above the ceiling.
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 4096, 256000, 100, 0, false), 4096)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 4097, 256000, 100, 0, false), 8192)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(200000, 200001, 256000, 100, 0, false), 256000)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 100000, 256000, 100, 0, false), 100000)
+
+	// With a budget that cannot hold the doubled cache, growth takes only
+	// the needed rows rounded up to the alignment.
+	ROW :: u64(1024)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 4097, 256000, ROW, 5000*ROW, true), 8192)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 5000, 256000, ROW, 6000*ROW, true), 8192)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 4097, 256000, ROW, 2*ROW*1024, true), 8192)
+
+	// The QSA scratch capacity is capped: a 256k ceiling sizes the scratch
+	// for the cap, not for a quarter million rows.
+	testing.expect_value(t, qwen4_vk_hybrid_kv_scratch_capacity(256000), QWEN4_VK_HYBRID_KV_CAPACITY_MAX)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_scratch_capacity(4096), 4096)
+}
+
 // test_qwen4_vk_hybrid_gpu_router_budget_and_fallback pins the VRAM budget
 // gate and CPU fallback rules for the exact F32 GPU router (~80 MiB across 40
 // Qwen4 layers).
