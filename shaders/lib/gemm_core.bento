@@ -274,6 +274,24 @@ export fn run_gemm(
 	}
 }
 
+fn stage_gate_up_weight(
+	tile: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
+	slot: u32, slice: u32, row_bytes: u32,
+	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+	carry: &thread WeightSlice,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+) {
+	// `stage_weight` routes IQ3_S at EXPERT_TILE_ROWS to the 8-element expert
+	// helper assuming count == 1; gate_up always stages the full 32-element row.
+	const if FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K || FMT == .Q8_0 || FMT == .BF16 {
+		stage_weight(tile, slot, slice, row_bytes, 0, 4, weights, grid, carry, FMT, BLOCK_BYTES);
+	} else {
+		quant_decode::stage_slice(tile, slot, weights, row_bytes, slice, 0, 4, grid, FMT, BLOCK_BYTES, .Slice);
+	}
+}
+
 fn accumulate_gate_up(
 	acc_gate: &thread [array; 4]f32x4,
 	acc_up: &thread [array; 4]f32x4,
@@ -317,9 +335,8 @@ fn accumulate_gate_up(
 // accumulator register count (4x f32x4 gate + 4x f32x4 up = 32 VGPRs),
 // single `WeightSlice` prefetch per thread (lanes 0..63 load gate,
 // lanes 64..127 load up, wave-uniform on Wave64/Wave32), LDS footprint
-// (3 x 64 x 17 f32x2 = 26,112 B), and 2 barriers per 32-element K-slice.
-// Reuses the staged `tile_x` tile across both matrices and keeps 1x weight
-// traffic (ceil(tokens / 64) passes).
+// (3 x 64 x 17 f32x2 = 26,112 B, plus optional IQ grid), and 2 barriers per
+// 32-element K-slice. Reuses the staged `tile_x` tile across both matrices.
 export fn run_gemm_gate_up(
 	rows: u32, cols: u32, row_base: u32,
 	token_base: u32, token_end: u32, x_row: u32,
@@ -384,9 +401,9 @@ export fn run_gemm_gate_up(
 			let slot = weight_lane * ROW_SLOTS;
 			if stages_weight {
 				if is_up {
-					stage_weight(tile_w_up, slot, slice, row_bytes, 0, 4, weights_up, grid, &carry, FMT, BLOCK_BYTES);
+					stage_gate_up_weight(tile_w_up, slot, slice, row_bytes, weights_up, grid, &carry, FMT, BLOCK_BYTES);
 				} else {
-					stage_weight(tile_w_gate, slot, slice, row_bytes, 0, 4, weights, grid, &carry, FMT, BLOCK_BYTES);
+					stage_gate_up_weight(tile_w_gate, slot, slice, row_bytes, weights, grid, &carry, FMT, BLOCK_BYTES);
 				}
 			} else {
 				if is_up {

@@ -2504,6 +2504,21 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 			small_gemm_built += 1
 		}
 	}
+	for pipeline in executor.batch.gemm8_gate_up_pipes {
+		if pipeline.pipeline != 0 {
+			small_gemm_built += 1
+		}
+	}
+	for pipeline in executor.batch.gemm16_gate_up_pipes {
+		if pipeline.pipeline != 0 {
+			small_gemm_built += 1
+		}
+	}
+	for pipeline in executor.batch.gemm_gate_up_pipes {
+		if pipeline.pipeline != 0 {
+			small_gemm_built += 1
+		}
+	}
 	// Six GEMM pipelines, argmax, GDN prefill and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
 	total := 9+built+spec_built+fixed_built+small_gemm_built

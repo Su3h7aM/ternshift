@@ -334,6 +334,9 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	gemm_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	gemm8_pipes: [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	gemm16_pipes: [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	gemm8_gate_up_pipes:  [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	gemm16_gate_up_pipes: [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	gemm_gate_up_pipes:   [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	// Grouped IQ expert GEMMs (`gemm.bento`): one dispatch per
 	// projection and slab chunk covers every resident bucket of a wave.
 	// `grouped_tiles` holds one tile table region per expert submit slot and
@@ -439,6 +442,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	proj_sh_gate:   []vulkan.DescriptorSet,
 	proj_sh_up:     []vulkan.DescriptorSet,
 	proj_sh_down:   []vulkan.DescriptorSet,
+	sh_gate_up_set: []vulkan.DescriptorSet,
 	shared_bias:       [][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]vulkan.DescriptorSet,
 	shared_bias_batch: []vulkan.DescriptorSet,
 	gdn_sets:       []vulkan.DescriptorSet,
@@ -736,6 +740,15 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemm16_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		for &pipeline in batch.gemm8_gate_up_pipes {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
+		for &pipeline in batch.gemm16_gate_up_pipes {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
+		for &pipeline in batch.gemm_gate_up_pipes {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
 		for &pipeline in batch.grouped_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -784,6 +797,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.proj_sh_gate, allocator, loc)
 	delete(batch.proj_sh_up, allocator, loc)
 	delete(batch.proj_sh_down, allocator, loc)
+	delete(batch.sh_gate_up_set, allocator, loc)
 	delete(batch.shared_bias, allocator, loc)
 	delete(batch.shared_bias_batch, allocator, loc)
 	delete(batch.gdn_sets, allocator, loc)
@@ -839,6 +853,15 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
 	for &pipeline in scratch.gemm16_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	for &pipeline in scratch.gemm8_gate_up_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	for &pipeline in scratch.gemm16_gate_up_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
+	for &pipeline in scratch.gemm_gate_up_pipes {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
 	for &pipeline in scratch.grouped_pipes {
@@ -910,6 +933,40 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 			}
 			if executor.ctx.caps.max_compute_shared_memory_size >= 16*64*16+grid_bytes {
 				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm16_pipes[index], qwen4_matrix_shader("gemm16", kernel), 3, size_of(vk.Gemm_Params))
+			}
+		}
+		executor.ctx.last_result = last_result
+		executor.last_vk_error = last_vk_error
+	}
+	shared_gate_up_used: [QWEN4_VK_HYBRID_GEMV_COUNT]bool
+	if executor.weights.cfg.embedding_length%256 == 0 {
+		for &layer_data, layer in executor.layers {
+			block := &executor.weights.blocks[layer]
+			if layer_data.shared_gpu &&
+			   layer_data.gate_kernel == layer_data.up_kernel &&
+			   block.ffn_gate_shexp.dtype == block.ffn_up_shexp.dtype {
+				shared_gate_up_used[int(layer_data.gate_kernel)] = true
+			}
+		}
+	}
+	if executor.ctx.caps.max_compute_workgroup_invocations >= 256 &&
+	   executor.ctx.caps.max_compute_workgroup_size[0] >= 256 {
+		last_result := executor.ctx.last_result
+		last_vk_error := executor.last_vk_error
+		for kernel in QWEN4_PROJECTION_DTYPES {
+			index := int(kernel)
+			if !shared_gate_up_used[index] {
+				continue
+			}
+			grid_bytes := grid_sizes[kernel] * size_of(u32)
+			if executor.ctx.caps.max_compute_shared_memory_size >= 8*64*16+grid_bytes {
+				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm8_gate_up_pipes[index], qwen4_matrix_shader("gemm8_gate_up", kernel), 4, size_of(vk.Gemm_Params))
+			}
+			if executor.ctx.caps.max_compute_shared_memory_size >= 16*64*16+grid_bytes {
+				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm16_gate_up_pipes[index], qwen4_matrix_shader("gemm16_gate_up", kernel), 4, size_of(vk.Gemm_Params))
+			}
+			if executor.ctx.caps.max_compute_shared_memory_size >= 3*64*17*8+grid_bytes {
+				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_gate_up_pipes[index], qwen4_matrix_shader("gemm_gate_up", kernel), 4, size_of(vk.Gemm_Params))
 			}
 		}
 		executor.ctx.last_result = last_result
@@ -1283,6 +1340,7 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_gate, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_up, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.proj_sh_down, layers, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.sh_gate_up_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_sets, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.qsa_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set, layers, allocator, loc)
@@ -1809,6 +1867,32 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return down_err
 			}
 			batch.proj_sh_down[layer] = down_set
+			if block.ffn_gate_shexp.dtype == block.ffn_up_shexp.dtype &&
+			   layer_data.gate_kernel == layer_data.up_kernel &&
+			   width%256 == 0 {
+				k := int(layer_data.gate_kernel)
+				gate_up_pipe: ^vk.Compute_Pipeline
+				if batch.gemm_gate_up_pipes[k].pipeline != 0 {
+					gate_up_pipe = &batch.gemm_gate_up_pipes[k]
+				} else if batch.gemm16_gate_up_pipes[k].pipeline != 0 {
+					gate_up_pipe = &batch.gemm16_gate_up_pipes[k]
+				} else if batch.gemm8_gate_up_pipes[k].pipeline != 0 {
+					gate_up_pipe = &batch.gemm8_gate_up_pipes[k]
+				}
+				if gate_up_pipe != nil {
+					gu_ranges := [4]vk.Buffer_Range{
+						qwen4_vk_hybrid_batch_whole(&layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)]),
+						qwen4_vk_hybrid_batch_whole(&layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)]),
+						qwen4_vk_hybrid_batch_whole(&batch.ffn_mixed_b),
+						qwen4_vk_hybrid_batch_whole(&batch.sh_sw_b),
+					}
+					gu_set, gu_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, gate_up_pipe, gu_ranges[:])
+					if gu_err != .None {
+						return gu_err
+					}
+					batch.sh_gate_up_set[layer] = gu_set
+				}
+			}
 		}
 		switch block.kind {
 		case .Recurrent:
@@ -3955,13 +4039,104 @@ qwen4_vk_hybrid_batch_record_shared :: proc(
 	layer, tokens: int,
 	verify_bias: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
-	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, command, layer, tokens, verify_bias) or_return
-	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
+	if verify_bias {
+		qwen4_vk_hybrid_batch_record_shared_bias(executor, batch, command, layer, tokens) or_return
+	}
+	if !qwen4_vk_hybrid_batch_dispatch_shared_gate_up(executor, batch, command, layer, tokens) {
+		qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, command, layer, tokens, false) or_return
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
+	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, command, layer, tokens) or_return
 	vk.cmd_barrier_compute(command)
 	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_record_shared_bias :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	width := executor.weights.cfg.embedding_length
+	if qwen4_vk_hybrid_batch_gemv_m_capable(batch, .F32, width, tokens) {
+		return qwen4_vk_hybrid_batch_dispatch_gemv_m(
+			executor, batch, command, .F32, batch.shared_bias_batch[layer], 1, width, tokens,
+		)
+	} else if qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens) {
+		pipeline := &batch.gemv_m_pipes[.F32]
+		params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
+			n = 1,
+			k = u32(width),
+			m = u32(tokens),
+		}
+		vk.cmd_bind_pipeline(command, pipeline)
+		qwen4_vk_hybrid_bind_set(command, pipeline, batch.shared_bias_batch[layer])
+		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_dispatch(command, u32((tokens + 3) / 4))
+		return .None
+	}
+	for token in 0 ..< tokens {
+		qwen4_vk_hybrid_dispatch_gemv(
+			executor, command, .F32, batch.shared_bias[layer][token], 1, width, token,
+		) or_return
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_batch_dispatch_shared_gate_up :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, tokens: int,
+) -> bool {
+	if tokens < 6 || batch.sh_gate_up_set[layer] == 0 {
+		return false
+	}
+	if qwen4_vk_lora_target_active(&executor.lora, layer, .Ffn_Gate_Shexp) ||
+	   qwen4_vk_lora_target_active(&executor.lora, layer, .Ffn_Up_Shexp) {
+		return false
+	}
+	cfg := &executor.weights.cfg
+	width := cfg.embedding_length
+	shared_ff := cfg.shared_ff_len
+	layer_data := &executor.layers[layer]
+	if !layer_data.shared_gpu || layer_data.gate_kernel != layer_data.up_kernel || width%256 != 0 {
+		return false
+	}
+	k := int(layer_data.gate_kernel)
+	pipeline: ^vk.Compute_Pipeline
+	groups_x: u32
+	groups_y: u32
+	if tokens <= 8 {
+		pipeline = &batch.gemm8_gate_up_pipes[k]
+		groups_x = u32(qwen4_vk_hybrid_batch_ceil(shared_ff, 32))
+		groups_y = 1
+	} else if tokens <= 32 {
+		pipeline = &batch.gemm16_gate_up_pipes[k]
+		groups_x = u32(qwen4_vk_hybrid_batch_ceil(shared_ff, 32))
+		groups_y = u32(qwen4_vk_hybrid_batch_ceil(tokens, 16))
+	} else {
+		pipeline = &batch.gemm_gate_up_pipes[k]
+		groups_x = u32(qwen4_vk_hybrid_batch_ceil(shared_ff, 64))
+		groups_y = u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS))
+	}
+	if pipeline.pipeline == 0 {
+		return false
+	}
+	params := vk.Gemm_Params{
+		rows   = u32(shared_ff),
+		cols   = u32(width),
+		tokens = u32(tokens),
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	qwen4_vk_hybrid_bind_set(command, pipeline, batch.sh_gate_up_set[layer])
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, groups_x, groups_y)
+	return true
 }
 
 @(private)
@@ -3982,28 +4157,7 @@ qwen4_vk_hybrid_batch_record_shared_gate_up :: proc(
 	shared_ff := cfg.shared_ff_len
 	layer_data := &executor.layers[layer]
 	if verify_bias {
-		if qwen4_vk_hybrid_batch_gemv_m_capable(batch, .F32, width, tokens) {
-			qwen4_vk_hybrid_batch_dispatch_gemv_m(
-				executor, batch, command, .F32, batch.shared_bias_batch[layer], 1, width, tokens,
-			) or_return
-		} else if qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens) {
-			pipeline := &batch.gemv_m_pipes[.F32]
-			params := Qwen4_Vk_Hybrid_Batch_Gemv_M_Params{
-				n = 1,
-				k = u32(width),
-				m = u32(tokens),
-			}
-			vk.cmd_bind_pipeline(command, pipeline)
-			qwen4_vk_hybrid_bind_set(command, pipeline, batch.shared_bias_batch[layer])
-			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-			vk.cmd_dispatch(command, u32((tokens + 3) / 4))
-		} else {
-			for token in 0 ..< tokens {
-				qwen4_vk_hybrid_dispatch_gemv(
-					executor, command, .F32, batch.shared_bias[layer][token], 1, width, token,
-				) or_return
-			}
-		}
+		qwen4_vk_hybrid_batch_record_shared_bias(executor, batch, command, layer, tokens) or_return
 	}
 	qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.gate_kernel,

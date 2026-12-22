@@ -1572,15 +1572,12 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 		gemm16 := lfm3_vk_shader_name(pipes.gemm16_names[dtype][:], "gemm16", dtype)
 		lfm3_vk_load_pipeline(ex, gemm8, 3, size_of(vk.Gemm_Params), &pipes.gemm8[dtype], allow_device_fallback = true) or_return
 		lfm3_vk_load_pipeline(ex, gemm16, 3, size_of(vk.Gemm_Params), &pipes.gemm16[dtype], allow_device_fallback = true) or_return
-		#partial switch dtype {
-		case .Q4_K, .Q5_K, .Q6_K, .Q4_0, .Q8_0:
-			gemm8_gu := lfm3_vk_shader_name(pipes.gemm8_gate_up_names[dtype][:], "gemm8_gate_up", dtype)
-			gemm16_gu := lfm3_vk_shader_name(pipes.gemm16_gate_up_names[dtype][:], "gemm16_gate_up", dtype)
-			gemm_gu := lfm3_vk_shader_name(pipes.gemm_gate_up_names[dtype][:], "gemm_gate_up", dtype)
-			lfm3_vk_load_pipeline(ex, gemm8_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm8_gate_up[dtype]) or_return
-			lfm3_vk_load_pipeline(ex, gemm16_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm16_gate_up[dtype]) or_return
-			lfm3_vk_load_pipeline(ex, gemm_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm_gate_up[dtype]) or_return
-		}
+		gemm8_gu := lfm3_vk_shader_name(pipes.gemm8_gate_up_names[dtype][:], "gemm8_gate_up", dtype)
+		gemm16_gu := lfm3_vk_shader_name(pipes.gemm16_gate_up_names[dtype][:], "gemm16_gate_up", dtype)
+		gemm_gu := lfm3_vk_shader_name(pipes.gemm_gate_up_names[dtype][:], "gemm_gate_up", dtype)
+		lfm3_vk_load_pipeline(ex, gemm8_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm8_gate_up[dtype], allow_device_fallback = true) or_return
+		lfm3_vk_load_pipeline(ex, gemm16_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm16_gate_up[dtype], allow_device_fallback = true) or_return
+		lfm3_vk_load_pipeline(ex, gemm_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm_gate_up[dtype], allow_device_fallback = true) or_return
 	}
 	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
@@ -5539,7 +5536,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 				}
 			}
 		} else if !gate_lora && !up_lora && lfm3_vk_dispatch_gemm_gate_up(ex, command, layer, tokens) {
-			// Fused gate + up + SwiGLU directly into acts.buf.
+			// Fused small-M gate + up + SwiGLU directly into acts.buf.
 		} else {
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
