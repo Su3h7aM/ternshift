@@ -28,6 +28,19 @@ const_int :: proc(value: i128) -> Const_Val { return {kind = .Int, i = value} }
 const_float :: proc(value: f64) -> Const_Val { return {kind = .Float, f = value} }
 const_bool :: proc(value: bool) -> Const_Val { return {kind = .Bool, i = i128(value)} }
 
+workgroup_size_value :: proc(size: ir.Local_Size) -> (value: Const_Val, known: bool) {
+	value = {kind = .Agg, items = make([]Const_Val, len(size))}
+	known = true
+	for dimension, index in size {
+		if literal, ok := dimension.(u32); ok {
+			value.items[index] = const_int(i128(literal))
+		} else {
+			known = false
+		}
+	}
+	return
+}
+
 Fold_Error :: enum u8 {None, Div_Zero, Shift_Range, Invalid}
 
 // Shape of the scalar an operation folds in. Bits is zero for an untyped

@@ -3,7 +3,8 @@ package sbc
 import "../ir"
 
 MAGIC :: [4]u8{'S', 'K', 'D', 'O'}
-SCHEMA_VERSION :: u32(3)
+BASE_SCHEMA_VERSION :: u32(3)
+SCHEMA_VERSION :: u32(4)
 HEADER_SIZE :: 16
 SECTION_ENTRY_SIZE :: 16
 
@@ -97,6 +98,11 @@ Export_Target_Tag :: enum u8 {
 	Func_Id = 0,
 	Global_Id = 1,
 	Type_Id = 2,
+}
+
+Requirement_Target_Tag :: enum u8 {
+	Feature = 0,
+	Function = 1,
 }
 
 Local_Size_Tag :: enum u8 {

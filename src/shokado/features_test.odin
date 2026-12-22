@@ -127,6 +127,66 @@ features_locator :: proc(data: rawptr, global_name: string, kind: ir.Address_Spa
 	return 0, 0, false
 }
 
+@(test)
+test_features_requires :: proc(t: ^testing.T) {
+	library, compiled := features_compile(t, "lighting.bento", `
+module lighting;
+enum Model { Lambert, Toon }
+feature Quality { Shading: Model }
+feature Lighting {
+	Cascades: b32 requires Shadows,
+	Shadows: b32,
+	Specular: b32,
+}
+fn shade() -> u32 requires Quality.Shading != .Toon || !Lighting.Specular {
+	return 7;
+}
+export fn render() -> u32 {
+	const if Lighting.Cascades { return shade(); }
+	return 1;
+}
+`)
+	if !compiled { return }
+	defer delete(library)
+	entry, entry_ok := features_compile(t, "entry.bento", `
+import lighting;
+feature Pass { Enabled: b8 }
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) requires Pass.Enabled == true {
+	cs.out[0] = lighting::render();
+}
+`, {library})
+	if !entry_ok { return }
+	defer delete(entry)
+	for variant in ([?]struct {
+		cascades, shadows, specular, enabled, target, clause: string,
+	}{
+		{"true", "true", "false", "true", "", ""},
+		{"false", "false", "true", "true", "", ""},
+		{"true", "false", "false", "true", "Lighting.Cascades", "requires Shadows"},
+		{"true", "true", "true", "true", "shade", "requires Quality.Shading != .Toon || !Lighting.Specular"},
+		{"false", "false", "false", "false", "main", "requires Pass.Enabled == true"},
+	}) {
+		overrides := []Feature_Override{
+			{"", "Lighting", "Cascades", variant.cascades},
+			{"", "Lighting", "Shadows", variant.shadows},
+			{"", "Lighting", "Specular", variant.specular},
+			{"", "Quality", "Shading", "Toon"},
+			{"", "Pass", "Enabled", variant.enabled},
+		}
+		bytes, diagnostics, err := link_spirv({entry, library}, {entry = "main", features = overrides})
+		defer delete(bytes)
+		defer delete(diagnostics)
+		if variant.target == "" {
+			testing.expectf(t, err == .None && len(bytes) > 0, "link %v failed: %v %s", variant, err, diagnostics)
+		} else {
+			testing.expectf(t, err == .Specialize_Failed && strings.contains(diagnostics, variant.target) &&
+				strings.contains(diagnostics, variant.clause), "link %v: %v %s", variant, err, diagnostics)
+		}
+	}
+}
+
 // 1. Independent compute entry point interfaces: two entries in one module
 // with different immediate layouts at offset 0, linked separately and both
 // exported as "main".

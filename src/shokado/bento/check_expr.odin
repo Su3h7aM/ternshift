@@ -13,6 +13,10 @@ max_uniformity :: proc(a, b: ir.Uniformity) -> ir.Uniformity { return max(a, b) 
 
 check_expr :: proc(c: ^Checker, id: Node_Id, ctx := Expr_Ctx{}) -> Ty {
 	ty := check_expr_node(c, id, ctx)
+	if c.requirement != nil {
+		c.requirement.feature ||= ty.val.kind == .Sym
+		c.requirement.spec ||= ty.val.kind == .Spec
+	}
 	record(c, id, ty)
 	return ty
 }
@@ -114,6 +118,7 @@ check_ident :: proc(c: ^Checker, id: Node_Id, data: Ident) -> Ty {
 			}
 			return ty
 		case .Const_Param:
+			if c.requirement != nil { c.requirement.parameter = true }
 			ty := Ty{type = local.type, comptime = true, uniformity = .Const}
 			if local.known { ty.val = local.val }
 			return ty
@@ -396,7 +401,9 @@ check_binary :: proc(c: ^Checker, id: Node_Id, data: Binary) -> Ty {
 	left, right, result_type, ok := harmonize(c, id, data, lhs, rhs, op)
 	if !ok { return poison_ty(c) }
 	both_lit := left.lit != .None && right.lit != .None
-	// Feature expressions and enums only compare for equality.
+	if (op == .Eq || op == .Ne) && left.type == right.type && (left.val.kind == .Sym || right.val.kind == .Sym) {
+		return compare_values(c, id, op, left, right, result_type, uniformity)
+	}
 	if enum_type, is_enum := ir.type_get(c.types, result_type).(ir.Enum); is_enum {
 		_ = enum_type
 		if op != .Eq && op != .Ne {
@@ -581,9 +588,9 @@ check_logic :: proc(c: ^Checker, id: Node_Id, data: Binary, lhs, rhs: Ty, unifor
 			error_at(c, id, "cannot apply '%s' to %s and %s", token_name(data.op), type_string(c, left.type), type_string(c, right.type))
 			return poison_ty(c)
 		}
-		left.type, right.type = c.b32_type, c.b32_type
 	}
 	result := Ty{type = left.type if left.lit == .None else c.b32_type, comptime = left.comptime && right.comptime, uniformity = uniformity}
+	if left.type != right.type { result.type = c.b32_type }
 	if left.lit != .None { result.lit, result.type = .Bool, c.b32_type }
 	if left.val.kind == .Sym || right.val.kind == .Sym {
 		known, other := left, right
@@ -591,7 +598,13 @@ check_logic :: proc(c: ^Checker, id: Node_Id, data: Binary, lhs, rhs: Ty, unifor
 		if known.val.kind == .Bool {
 			// A known operand either decides the result or leaves the other.
 			decides := (known.val.i != 0) == (data.op == .LOr)
-			if decides { result.val = known.val } else { result.val = other.val }
+			if decides {
+				result.val = known.val
+			} else if other.type == result.type {
+				result.val = other.val
+			} else {
+				result.val = make_symbolic(c, .And if data.op == .LAnd else .Or, left, right, result.type)
+			}
 		} else if known.val.kind == .Sym || known.val.kind == .None {
 			result.val = make_symbolic(c, .And if data.op == .LAnd else .Or, left, right, result.type)
 		}
@@ -774,8 +787,10 @@ check_index :: proc(c: ^Checker, id: Node_Id, data: Index) -> Ty {
 	result := base
 	result.type, result.lit, result.comptime, result.val = element, .None, false, {}
 	result.uniformity = max(base.uniformity, index.uniformity)
-	if base.comptime && base.val.kind == .Agg && index.comptime && index.val.kind == .Int && int(index.val.i) < len(base.val.items) {
-		result.comptime, result.val = true, base.val.items[index.val.i]
+	if base.val.kind == .Agg && index.comptime && index.val.kind == .Int && int(index.val.i) < len(base.val.items) {
+		result.val = base.val.items[index.val.i]
+		result.comptime = result.val.kind != .None
+		if result.comptime { result.uniformity = .Const }
 	}
 	return result
 }
@@ -821,8 +836,20 @@ check_field :: proc(c: ^Checker, id: Node_Id, data: Field_Expr) -> Ty {
 			if kind, ok := field.context_kind.?; ok {
 				result.uniformity = ir.context_info(kind).uniformity
 				result.read_only = true
+				if kind == .Workgroup_Size && base.local != nil && base.local.kind == .Context && c.fn != nil && c.fn.stage == ir.Stage.Compute {
+					result.val, result.comptime = workgroup_size_value(c.fn.decl.attrs.size)
+					if result.comptime { result.uniformity = .Const }
+				}
 			}
 			return result
+		}
+		if data.name == "workgroup" && base.local != nil && base.local.kind == .Context {
+			dispatch := lookup(c, "std::Dispatch")
+			group := lookup(c, "std::WorkGroup")
+			if dispatch.kind == .Decls && group.kind == .Decls && base.type == decl_type(c, dispatch.decls[0]) {
+				base.type = decl_type(c, group.decls[0])
+				return base
+			}
 		}
 		error_at(c, id, "%s has no field '%s'", type_string(c, base.type), data.name)
 		return poison_ty(c)
@@ -846,13 +873,20 @@ check_field :: proc(c: ^Checker, id: Node_Id, data: Field_Expr) -> Ty {
 				if indices[i] == indices[j] { result.read_only = true }
 			}
 		}
-		if base.comptime && base.val.kind == .Agg {
+		if base.val.kind == .Agg {
 			result.comptime = true
-			if count == 1 { result.val = base.val.items[indices[0]] } else {
+			if count == 1 {
+				result.val = base.val.items[indices[0]]
+				result.comptime = result.val.kind != .None
+			} else {
 				items := make([]Const_Val, count)
-				for i in 0 ..< count { items[i] = base.val.items[indices[i]] }
+				for i in 0 ..< count {
+					items[i] = base.val.items[indices[i]]
+					result.comptime &&= items[i].kind != .None
+				}
 				result.val = {kind = .Agg, items = items}
 			}
+			if result.comptime { result.uniformity = .Const }
 		}
 		return result
 	}
@@ -869,11 +903,15 @@ check_feature_field :: proc(c: ^Checker, id: Node_Id, decl: ^Decl, name: string)
 	for field, i in data.fields {
 		if ir.name_get(c.module, field.name) != name { continue }
 		feature := feature_id(c, decl, i, field.type, name)
-		expr := ir.feature_expr_intern(&c.module.constants, {op = .Feature, feature = feature})
-		return {type = field.type, comptime = true, val = {kind = .Sym, sym = expr}, uniformity = .Const}
+		return {type = field.type, comptime = true, val = feature_value(c, feature), uniformity = .Const}
 	}
 	error_at(c, id, "feature '%s' has no field '%s'", decl.name, name)
 	return poison_ty(c)
+}
+
+feature_value :: proc(c: ^Checker, feature: ir.Feature_Id) -> Const_Val {
+	expr := ir.feature_expr_intern(&c.module.constants, {op = .Feature, feature = feature})
+	return {kind = .Sym, sym = expr}
 }
 
 // ---- compound literals ----

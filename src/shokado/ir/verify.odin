@@ -146,6 +146,11 @@ verify_globals :: proc(state: ^Verify_State) {
 			verify_error(state, 0, "expression refers to an undeclared feature")
 		}
 	}
+	for requirement in module.requirements {
+		if state.specialized || !valid_requirement(module, requirement) {
+			verify_error(state, requirement.span, "unresolved or invalid 'requires' clause")
+		}
+	}
 	for item in module.exports {
 		valid := name_get(module, item.name) != ""
 		switch target in item.target {

@@ -1340,11 +1340,8 @@ context_struct :: proc(e: ^Emitter, id: Node_Id) -> (structure: ir.Struct, ok: b
 		if !found || var.kind != .Context { return }
 		return tget(e, var.type).(ir.Struct)
 	case Field_Expr:
-		outer := context_struct(e, data.base) or_return
-		for field in outer.fields {
-			if ir.name_get(e.mod, field.name) != data.name || field.context_kind != nil { continue }
-			return tget(e, field.type).(ir.Struct)
-		}
+		_ = context_struct(e, data.base) or_return
+		return tget(e, type_at(e, id)).(ir.Struct)
 	}
 	return
 }

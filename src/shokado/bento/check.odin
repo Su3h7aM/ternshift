@@ -53,6 +53,10 @@ Feature_Key :: struct {
 	field: int,
 }
 
+Requirement_Inputs :: struct {
+	parameter, feature, spec: bool,
+}
+
 Checker :: struct {
 	r: ^Sema_Result,
 	options: Options,
@@ -69,6 +73,7 @@ Checker :: struct {
 	owned_envs: [dynamic]^Module_Env,
 	xlated: map[Xlate_Key]ir.Type_Id,
 	features: map[Feature_Key]ir.Feature_Id,
+	requirement: ^Requirement_Inputs,
 	quiet_depth: int,
 	signature_shapes: bool, // a const or space generic makes a Generic_Vector, Generic_Matrix or Generic_Ref
 	void_type, poison_type, u32_type, b32_type, i32_type, f32_type: ir.Type_Id,
@@ -126,6 +131,7 @@ check :: proc(ast: ^AST, diagnostics: ^ir.Diagnostics, options: Options = {}, al
 	register_decls(&c)
 	for decl in result.env.decls { resolve_decl(&c, decl) }
 	for decl in result.env.decls {
+		if decl.kind == .Feature { check_feature_requirements(&c, decl) }
 		if decl.kind == .Fn { check_fn_body(&c, decl) }
 	}
 	validate_entries(&c)
@@ -919,7 +925,7 @@ build_struct :: proc(c: ^Checker, id: Node_Id, data: Struct, identity: ir.Nomina
 		case Field:
 			attrs := parse_attrs(c, field.info.attrs, .Field)
 			type := resolve_type(c, field.type)
-			if field.requires != NIL {
+			if field.requires != NIL && !data.is_feature {
 				requires := check_expr(c, field.requires, {want = c.b32_type})
 				if !is_poison(c, requires.type) && !is_bool_type(c, requires.type) && requires.lit != .Bool {
 					error_at(c, field.requires, "a 'requires' clause is a boolean")
@@ -1131,6 +1137,56 @@ feature_id :: proc(c: ^Checker, decl: ^Decl, field: int, type: ir.Type_Id, field
 	id := ir.feature_add(c.module, {name = ir.name_intern(c.module, qualified), type = type})
 	c.features[key] = id
 	return id
+}
+
+check_feature_requirements :: proc(c: ^Checker, decl: ^Decl) {
+	data := c.ast.nodes[decl.node].data.(Struct)
+	structure, ok := ir.type_get(c.types, decl.type).(ir.Struct)
+	if !ok { return }
+	scope_push(c)
+	defer scope_pop(c)
+	for node in ast_list(c.ast, data.fields) {
+		field := c.ast.nodes[node].data.(Field) or_continue
+		if field.requires == NIL { continue }
+		if len(c.scopes[len(c.scopes) - 1].locals) == 0 {
+			for member in structure.fields {
+				if member.feature == 0 { continue }
+				scope_add(c, {
+					kind = .Var, name = ir.name_get(c.module, member.name), type = member.type,
+					comptime = true, known = true, val = feature_value(c, member.feature), uniformity = .Const,
+				})
+			}
+		}
+		for member in structure.fields {
+			if ir.name_get(c.module, member.name) != field.name { continue }
+			check_requirement(c, field.requires, member.feature)
+			break
+		}
+	}
+}
+
+check_requirement :: proc(c: ^Checker, id: Node_Id, target: ir.Requirement_Target) {
+	inputs: Requirement_Inputs
+	c.requirement = &inputs
+	condition := check_expr(c, id, {want = c.b32_type})
+	c.requirement = nil
+	if is_poison(c, condition.type) { return }
+	if !is_bool_type(c, condition.type) {
+		error_at(c, id, "a 'requires' clause must be a single boolean")
+		return
+	}
+	if inputs.parameter && !inputs.feature && !inputs.spec && condition.comptime { return }
+	if !condition.comptime || inputs.spec || inputs.parameter || (condition.val.kind != .Sym && condition.val.kind != .Bool) {
+		error_at(c, id, "a 'requires' clause must be a constant boolean expression over features")
+		return
+	}
+	node := c.ast.nodes[id]
+	append(&c.module.requirements, ir.Requirement{
+		target = target,
+		condition = const_id(c, condition.val, condition.type),
+		clause = ir.name_intern(c.module, c.ast.source[node.start:node.end]),
+		span = ir.span_add(c.module, ast_span(c.ast, id)),
+	})
 }
 
 // ---- functions ----

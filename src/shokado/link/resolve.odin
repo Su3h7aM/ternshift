@@ -699,6 +699,20 @@ resolve_modules :: proc(inputs: []^ir.Module, options: Link_Options, output: ^ir
 			if function.definition == .External && import_alias(input, function.name) != nil { continue }
 			copy_function(&remap, function, ir.function_get(output, remap.functions[index+1]))
 		}
+		for requirement in input.requirements {
+			item := requirement
+			switch target in requirement.target {
+			case nil:
+				remap_error(&remap, requirement.span, "missing 'requires' target")
+				return false
+			case ir.Feature_Id: item.target = lookup(remap.features, target)
+			case ir.Func_Id: item.target = lookup(remap.functions, target)
+			}
+			item.condition = remap_constant(&remap, requirement.condition)
+			item.clause = remap_name(&remap, requirement.clause)
+			item.span = remap_span(&remap, requirement.span)
+			append(&output.requirements, item)
+		}
 		for item in input.exports {
 			item := item
 			item.name = remap_name(&remap, item.name)

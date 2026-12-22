@@ -48,7 +48,7 @@ encode :: proc(mod: ^ir.Module, allocator := context.allocator) -> ([]u8, Error)
 	defer if len(out) == 0 { delete(out) }
 	magic := MAGIC
 	append_bytes(&out, magic[:])
-	put_u32(&out, SCHEMA_VERSION)
+	put_u32(&out, SCHEMA_VERSION if len(mod.requirements) > 0 else BASE_SCHEMA_VERSION)
 	put_u32(&out, u32(SECTION_COUNT))
 	put_u32(&out, 0)
 	offset := HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE
@@ -242,6 +242,22 @@ enc_exports :: proc(buf: ^[dynamic]u8, mod: ^ir.Module) {
 			case ir.Spec_Const_Id: put_u8(buf, u8(Local_Size_Tag.Spec_Const_Id)); put_u32(buf, u32(d))
 			}
 		}
+	}
+	if len(mod.requirements) == 0 { return }
+	put_u32(buf, u32(len(mod.requirements)))
+	for requirement in mod.requirements {
+		switch target in requirement.target {
+		case nil: put_u8(buf, 255)
+		case ir.Feature_Id:
+			put_u8(buf, u8(Requirement_Target_Tag.Feature))
+			put_u32(buf, u32(target))
+		case ir.Func_Id:
+			put_u8(buf, u8(Requirement_Target_Tag.Function))
+			put_u32(buf, u32(target))
+		}
+		put_u32(buf, u32(requirement.condition))
+		put_u32(buf, u32(requirement.clause))
+		put_u32(buf, u32(requirement.span))
 	}
 }
 

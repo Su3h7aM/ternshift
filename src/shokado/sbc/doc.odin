@@ -4,7 +4,8 @@ ir.Module. It is the on-disk form of a shokado module: encode writes it,
 decode reads it back, and neither exposes Odin struct layout, padding or
 pointers.
 
-Binary format, schema version 2, little-endian throughout:
+Binary format, little-endian throughout. Modules without requirements use
+schema 3. Schema 4 adds requirements to the end of the exports section.
 
 Header (16 bytes): magic "SKDO", u32 schema version, u32 section count,
 u32 reserved (zero).
@@ -30,7 +31,10 @@ Sections (tag numbers are stable):
   7  functions  u32 count, then per function its header, values, operands,
 				instructions, blocks, block parameters and edges.
 				The block region's u8 uniformity scope follows its continue block id.
-  8  exports    u32 count, then exports and entry points records.
+  8  exports    u32 count, then exports and entry point records.
+				Schema 4 appends a u32 count and one record per requirement.
+				Each record holds a u8 target tag and four u32 ids for the
+				target, boolean constant, clause text and source span.
 
 Handles are 1-based and preserved exactly: the nth record in a section is
 handle n, and 0 means "none". Decoding rebuilds the module by interning

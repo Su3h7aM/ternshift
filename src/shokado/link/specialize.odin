@@ -2,6 +2,7 @@ package link
 
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import "../ir"
 
 @(private)
@@ -112,6 +113,7 @@ specialize_module :: proc(input: ^ir.Module, options: Link_Options, output: ^ir.
 		return false
 	}
 	entry.function = instantiate(&state, entry.function, nil, nil, entry.span) or_return
+	if !check_requirements(&state) { return false }
 	entry.span = remap_span(&state.base, entry.span)
 	if options.export_name != "" {
 		entry.export_name = ir.name_intern(output, options.export_name)
@@ -146,6 +148,39 @@ specialize_module :: proc(input: ^ir.Module, options: Link_Options, output: ^ir.
 		}
 	}
 	return ir.verify_module(&verification, diagnostics, .Specialized, allocator)
+}
+
+@(private)
+check_requirements :: proc(state: ^Specializer) -> bool {
+	remap := &state.base
+	module := remap.source
+	for requirement in module.requirements {
+		if !ir.valid_requirement(module, requirement) {
+			remap_error(remap, requirement.span, "invalid 'requires' clause")
+			return false
+		}
+		name: ir.Name_Id
+		switch target in requirement.target {
+		case nil: return false
+		case ir.Feature_Id:
+			feature := module.features[int(target) - 1]
+			if feature.default_value == 0 { continue }
+			if enabled, boolean := boolean_literal(module, feature.default_value); boolean && !enabled { continue }
+			name = feature.name
+		case ir.Func_Id:
+			if len(state.instances[target]) == 0 { continue }
+			name = ir.function_get(module, target).name
+		}
+		satisfied, known := boolean_literal(remap.target, remap_constant(remap, requirement.condition))
+		if !known || !satisfied {
+			reason := "cannot evaluate" if !known else "unsatisfied"
+			owner := strings.trim_prefix(ir.name_get(module, name), "::")
+			ir.diagnostic_addf(remap.diagnostics, .Error, ir.span_get(module, requirement.span),
+				"%s constraint on %s: requires %s", reason, owner, ir.name_get(module, requirement.clause))
+			return false
+		}
+	}
+	return true
 }
 
 @(private)

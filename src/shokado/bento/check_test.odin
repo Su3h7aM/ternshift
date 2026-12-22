@@ -259,6 +259,9 @@ fn pick[T: FloatingLike](x: T) -> T {
 	}
 }
 `)
+	expect_error(t, "feature Flags { Active: b32 requires 1 }", "a single boolean")
+	expect_error(t, "fn f(active: b32) requires active {}", "constant boolean expression over features")
+	expect_error(t, "[[spec_id(0)]] const FLAG: b32 = true; fn f() requires FLAG {}", "constant boolean expression over features")
 }
 
 @(test)

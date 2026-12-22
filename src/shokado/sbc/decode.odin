@@ -15,7 +15,7 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (ir.Module, Error)
 	r.pos = 4
 	version := rd_u32(&r)
 	if r.err != .None { return {}, r.err }
-	if version != SCHEMA_VERSION { return {}, .Unsupported_Version }
+	if version != BASE_SCHEMA_VERSION && version != SCHEMA_VERSION { return {}, .Unsupported_Version }
 	section_count := rd_u32(&r)
 	reserved := rd_u32(&r)
 	if r.err != .None { return {}, r.err }
@@ -37,7 +37,7 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (ir.Module, Error)
 	if expected != len(data) { return {}, .Invalid_Section }
 	mod_ptr := new(ir.Module, allocator)
 	ir.module_init(mod_ptr, 0, allocator)
-	err := decode_sections(mod_ptr, &sections)
+	err := decode_sections(mod_ptr, &sections, version)
 	if err != .None { ir.module_destroy(mod_ptr); free(mod_ptr, allocator); return {}, err }
 	return mod_ptr^, .None
 }
@@ -48,7 +48,7 @@ data_u32 :: proc(data: []u8, at: int) -> u32 {
 	return u32(data[at]) | u32(data[at + 1]) << 8 | u32(data[at + 2]) << 16 | u32(data[at + 3]) << 24
 }
 
-decode_sections :: proc(mod: ^ir.Module, sections: ^[SECTION_COUNT][]u8) -> Error {
+decode_sections :: proc(mod: ^ir.Module, sections: ^[SECTION_COUNT][]u8, version: u32) -> Error {
 	meta := make_reader(sections[(int(Section_Tag.Meta) - 1)])
 	mod.id = ir.Module_Id(rd_u32(&meta))
 	if meta.err != .None { return meta.err }
@@ -68,7 +68,7 @@ decode_sections :: proc(mod: ^ir.Module, sections: ^[SECTION_COUNT][]u8) -> Erro
 	functions := make_reader(sections[(int(Section_Tag.Functions) - 1)])
 	if err := dec_functions(mod, &functions); err != .None { return err }
 	exports := make_reader(sections[(int(Section_Tag.Exports) - 1)])
-	if err := dec_exports(mod, &exports); err != .None { return err }
+	if err := dec_exports(mod, &exports, version); err != .None { return err }
 	return validate_module(mod)
 }
 
@@ -605,7 +605,7 @@ dec_blocks :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 	return .None
 }
 
-dec_exports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
+dec_exports :: proc(mod: ^ir.Module, r: ^Reader, version: u32) -> Error {
 	count := rd_u32(r)
 	if !need(r, count, 13) { return r.err }
 	_ = reserve(&mod.exports, int(count))
@@ -636,6 +636,23 @@ dec_exports :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 		if r.err != .None { return r.err }
 		if !check_id(func_id, len(mod.functions)) || !check_id(export_name, len(mod.names)) || !check_id(span, len(mod.spans)) { return .Invalid_Reference }
 		append(&mod.entry_points, ir.Entry_Point{function = ir.Func_Id(func_id), export_name = ir.Name_Id(export_name), stage = ir.Stage(stage), workgroup_size = size, workgroup_limit = limit, span = ir.Span_Id(span)})
+	}
+	if version == BASE_SCHEMA_VERSION { return done(r) }
+	requirement_count := rd_u32(r)
+	if !need(r, requirement_count, 17) { return r.err }
+	_ = reserve(&mod.requirements, int(requirement_count))
+	for _ in 0 ..< int(requirement_count) {
+		requirement: ir.Requirement
+		switch Requirement_Target_Tag(rd_tag(r, 1)) {
+		case .Feature: requirement.target = ir.Feature_Id(rd_u32(r))
+		case .Function: requirement.target = ir.Func_Id(rd_u32(r))
+		}
+		requirement.condition = ir.Const_Id(rd_u32(r))
+		requirement.clause = ir.Name_Id(rd_u32(r))
+		requirement.span = ir.Span_Id(rd_u32(r))
+		if r.err != .None { return r.err }
+		if !ir.valid_requirement(mod, requirement) { return .Invalid_Reference }
+		append(&mod.requirements, requirement)
 	}
 	return done(r)
 }

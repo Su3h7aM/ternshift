@@ -21,7 +21,7 @@ push_generics :: proc(c: ^Checker, decl: ^Decl, data: Fn) {
 
 check_fn_body :: proc(c: ^Checker, decl: ^Decl) {
 	data := c.ast.nodes[decl.node].data.(Fn)
-	if data.body == NIL { return }
+	if data.body == NIL && data.requires == NIL { return }
 	state := Fn_State{decl = decl, stage = decl.attrs.stage}
 	c.fn = &state
 	defer c.fn = nil
@@ -49,11 +49,9 @@ check_fn_body :: proc(c: ^Checker, decl: ^Decl) {
 		if stage, ok := state.stage.?; ok { check_stage_contexts(c, id, type, stage) }
 	}
 	if data.requires != NIL {
-		requires := check_expr(c, data.requires, {want = c.b32_type})
-		if !is_poison(c, requires.type) && !(requires.lit == .Bool || is_bool_shape(c, requires.type)) {
-			error_at(c, data.requires, "a 'requires' clause is a boolean")
-		}
+		check_requirement(c, data.requires, decl.func)
 	}
+	if data.body == NIL { return }
 	if data.ret != NIL {
 		if tuple, ok := c.ast.nodes[data.ret].data.(Type_Tuple); ok {
 			elems := ast_list(c.ast, tuple.elems)
@@ -235,20 +233,20 @@ split_binding_type :: proc(c: ^Checker, id: Node_Id) -> (type: ir.Type_Id, space
 	return resolve_type(c, id), .Thread
 }
 
-check_let_binding :: proc(c: ^Checker, id: Node_Id, data: Let, binding: Binding) {
+check_let_binding :: proc(c: ^Checker, id: Node_Id, data: Let, binding: Binding) -> (value: Ty) {
 	local := Local{kind = .Var, name = binding.name, node = id, access = .Read_Write}
 	if binding.type != NIL {
 		local.type, local.space = split_binding_type(c, binding.type)
 		local.access = space_access(local.space)
 		if data.value != NIL {
-			value := check_expr(c, data.value, {want = local.type})
+			value = check_expr(c, data.value, {want = local.type})
 			value = coerce(c, data.value, value, local.type)
 			local.uniformity = value.uniformity
 		} else {
 			local.uniformity = .Thread
 		}
 	} else {
-		value := check_expr(c, data.value)
+		value = check_expr(c, data.value)
 		switch {
 		case is_poison(c, value.type): local.type = c.poison_type
 		case value.type == 0 || value.type == c.void_type:
@@ -265,6 +263,7 @@ check_let_binding :: proc(c: ^Checker, id: Node_Id, data: Let, binding: Binding)
 	}
 	if c.env == &c.r.env { c.r.types[id] = local.type }
 	if binding.name != "_" && binding.name != "" { add_local(c, id, local) }
+	return
 }
 
 add_local :: proc(c: ^Checker, id: Node_Id, local: Local) {
@@ -609,7 +608,16 @@ check_const_for :: proc(c: ^Checker, id: Node_Id, data: Const_For) {
 	scope_push(c)
 	defer scope_pop(c)
 	if data.init != NIL {
-		check_stmt(c, data.init)
+		init, is_let := c.ast.nodes[data.init].data.(Let)
+		binding, named := c.ast.nodes[init.binding].data.(Binding)
+		if is_let && named && !init.is_with {
+			value := check_let_binding(c, data.init, init, binding)
+			if !is_poison(c, value.type) && !value.comptime {
+				error_at(c, data.init, "the initializer of 'const for' must be known at compile time")
+			}
+		} else {
+			check_stmt(c, data.init)
+		}
 		// The variable of a `const for` is a constant of each unrolled copy.
 		frame := &c.scopes[len(c.scopes) - 1]
 		if len(frame.locals) > 0 {
@@ -641,6 +649,7 @@ check_const_step :: proc(c: ^Checker, id: Node_Id) {
 	target := check_expr(c, assign.target)
 	value := check_expr(c, assign.value, {want = target.type})
 	if is_poison(c, target.type) || is_poison(c, value.type) { return }
+	if !value.comptime { error_at(c, assign.value, "the step of 'const for' must be known at compile time") }
 	if value.lit != .None { coerce(c, assign.value, value, target.type) }
 }
 

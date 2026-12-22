@@ -37,6 +37,16 @@ signature. The Sema_Result gives the type of every node, folded constants, the
 overload each call chose, math flags per function and block, and the scope each
 region runs in. Feature conditions such as `Feature.Field == .Variant` stay
 symbolic, so a generic `const if` on a feature is checked in every branch.
+Feature fields and functions can use `requires` with boolean logic, equality
+and enum comparisons. Bare names inside a feature refer to its own members.
+Specialization checks the clauses of enabled boolean fields, bound nonboolean
+fields and functions instantiated for the selected entry point.
+
+In a compute entry point, `wg.size` for a `std::WorkGroup` context is a
+constant `u32x3` when all workgroup dimensions are literal. A `std::Dispatch`
+context exposes the same size through `d.workgroup.size`. A specialization
+constant dimension keeps its runtime value while literal lanes still fold.
+
 Overload choice follows the reference compiler: a generic candidate costs far
 more than a plain one, and a literal that does not land on its fallback type
 (`i32`, `f32` or `b32`) costs one, with one more for an integer literal that is

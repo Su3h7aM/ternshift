@@ -94,6 +94,59 @@ count_ops :: proc(function: ^ir.Function, op: ir.Op) -> (count: int) {
 }
 
 @(test)
+test_workgroup_size_constants :: proc(t: ^testing.T) {
+	world: World
+	world_init(&world)
+	defer world_destroy(&world)
+	unit := check_text(&world, "sizes", `
+import std;
+[[stage(.Compute), workgroup_size(64, 2, 3)]]
+fn fixed() with (wg: std::WorkGroup, d: std::Dispatch) {
+	const size: u32x3 = wg.size;
+	const if size.x == 64 && d.workgroup.size.z == 3 {
+		let scratch: workgroup [array; wg.size.x * size.y]u32;
+		const for let index: u32 = 0; index < wg.size.z; index += 1 {
+			scratch[index] = size.x;
+		}
+	} else {
+		wrong_size();
+	}
+}
+[[spec_id(0)]] const WIDTH: u32 = 32;
+[[stage(.Compute), workgroup_size(WIDTH, 4)]]
+fn mixed() with (d: std::Dispatch) {
+	const height = d.workgroup.size.y * d.workgroup.size.z;
+	let width = d.workgroup.size.x;
+}
+`)
+	if !expect_clean(t, &world) || !emit_and_verify(t, unit) { return }
+	module := &unit.result.module
+	fixed := ir.function_get(module, module.entry_points[0].function)
+	mixed := ir.function_get(module, module.entry_points[1].function)
+	testing.expect_value(t, count_ops(fixed, .INPUT), 0)
+	testing.expect_value(t, count_terminators(fixed, .LOOP_CONST), 1)
+	testing.expect_value(t, count_ops(mixed, .INPUT), 1)
+	found_scratch := false
+	for global in module.globals {
+		if _, shared := global.binding.(ir.Workgroup_Binding); !shared { continue }
+		array := ir.type_get(&module.types, global.type).(ir.Array)
+		testing.expect_value(t, array.count, ir.Array_Count(u64(128)))
+		found_scratch = true
+	}
+	testing.expect(t, found_scratch)
+	header :: `import std;
+[[spec_id(0)]] const WIDTH: u32 = 64;
+[[stage(.Compute), workgroup_size(WIDTH)]]
+fn main() with (wg: std::WorkGroup) { `
+	expect_error(t, header + "const width = wg.size.x; }", "known at compile time")
+	expect_error(t, header + "const if wg.size.x == 64 {} }", "known at compile time")
+	expect_error(t, header + "const for let i: u32 = 0; i < wg.size.x; i += 1 {} }", "known at compile time")
+	expect_error(t, header + "const for let i: u32 = wg.size.x; i < 64; i += 1 {} }", "known at compile time")
+	expect_error(t, header + "const for let i: u32 = 0; i < 64; i += wg.size.x {} }", "known at compile time")
+	expect_error(t, header + "let scratch: workgroup [array; wg.size.x]f32; }", "expected a constant expression")
+}
+
+@(test)
 test_emit_argmax_entry :: proc(t: ^testing.T) {
 	world: World
 	world_init(&world)

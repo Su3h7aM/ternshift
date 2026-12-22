@@ -22,6 +22,13 @@ Global :: struct {
 	span: Span_Id,
 }
 Feature :: struct {name: Name_Id, type: Type_Id, default_value: Const_Id, span: Span_Id}
+Requirement_Target :: union {Feature_Id, Func_Id}
+Requirement :: struct {
+	target: Requirement_Target,
+	condition: Const_Id,
+	clause: Name_Id,
+	span: Span_Id,
+}
 Import :: struct {module: Module_Id, name, alias: Name_Id, span: Span_Id}
 Export_Target :: union {Func_Id, Global_Id, Type_Id}
 Export :: struct {name: Name_Id, target: Export_Target, span: Span_Id}
@@ -47,6 +54,7 @@ Module :: struct {
 	constants: Const_Table,
 	globals: [dynamic]Global,
 	features: [dynamic]Feature,
+	requirements: [dynamic]Requirement,
 	imports: [dynamic]Import,
 	functions: [dynamic]^Function,
 	exports: [dynamic]Export,
@@ -64,6 +72,7 @@ module_init :: proc(module: ^Module, id: Module_Id = 0, allocator := context.all
 	module.spans = make([dynamic]Span, arena)
 	module.globals = make([dynamic]Global, arena)
 	module.features = make([dynamic]Feature, arena)
+	module.requirements = make([dynamic]Requirement, arena)
 	module.imports = make([dynamic]Import, arena)
 	module.functions = make([dynamic]^Function, arena)
 	module.exports = make([dynamic]Export, arena)
@@ -117,6 +126,21 @@ global_get :: proc(module: ^Module, id: Global_Id) -> (Global, bool) {
 feature_add :: proc(module: ^Module, feature: Feature) -> Feature_Id {
 	append(&module.features, feature)
 	return Feature_Id(len(module.features))
+}
+
+valid_requirement :: proc(module: ^Module, requirement: Requirement) -> bool {
+	switch target in requirement.target {
+	case nil: return false
+	case Feature_Id: if !valid_id(target, len(module.features)) { return false }
+	case Func_Id: if function_get(module, target) == nil { return false }
+	}
+	if name_get(module, requirement.clause) == "" || (requirement.span != 0 && !valid_id(requirement.span, len(module.spans))) {
+		return false
+	}
+	condition := const_get(&module.constants, requirement.condition)
+	scalar, ok := type_get(&module.types, condition.type).(Scalar)
+	_, spec := condition.value.(Spec_Const_Id)
+	return ok && scalar_info(scalar).class == .Bool && !spec
 }
 
 function_get :: proc(module: ^Module, id: Func_Id) -> ^Function {
