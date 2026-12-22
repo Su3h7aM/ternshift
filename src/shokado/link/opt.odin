@@ -18,6 +18,7 @@ Opt_Flag :: enum u8 {
 Opt_Flags :: bit_set[Opt_Flag; u16]
 
 OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE}
+OPT_POST_LOWER :: OPT_ALL - {.Inline}
 
 // Optimizes valid specialized IR in place. Global DCE renumbers functions and
 // globals. Use the updated entry point declaration to look up the new entry ID.
@@ -26,14 +27,22 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 	root := ir.function_get(mod, entry)
 	if root == nil || root.definition != .Body || root.mode != .Specialized { return false }
 	if flags == {} { return true }
-	if .Inline in flags { opt_inline(mod) }
-	if .Global_DCE in flags { opt_global_dce(mod, entry) }
-	for function in mod.functions {
+	module_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&module_arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&module_arena)
+	allocator := mem.dynamic_arena_allocator(&module_arena)
+	order, callers := opt_call_order(mod, allocator)
+	if len(order) != len(mod.functions) { return false }
+	if .Inline in flags { opt_inline(mod, order, callers) }
+	dead_args := make([][]bool, len(mod.functions)+1, allocator)
+	for id in order {
+		function := ir.function_get(mod, id)
 		if function.definition != .Body || function.mode != .Specialized { continue }
 		arena: mem.Dynamic_Arena
 		mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 		defer mem.dynamic_arena_destroy(&arena)
 		scratch := mem.dynamic_arena_allocator(&arena)
+		if .DCE in flags { opt_prune_calls(function, dead_args) }
 		cfg := opt_cfg(function, scratch)
 		if .Mem2Reg in flags { opt_mem2reg(mod, function, cfg, scratch) }
 		if .SROA in flags && opt_sroa(mod, function, scratch) && .Mem2Reg in flags {
@@ -46,9 +55,15 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 			if .CSE in flags { opt_cse(function, cfg, scratch) }
 		}
 		if .Fold in flags { opt_fold_selections(mod, function, scratch) }
-		if .DCE in flags { opt_dce(function, scratch) }
+		if .DCE in flags {
+			live := opt_dce(function, scratch)
+			if id != entry && len(callers[id]) != 0 {
+				dead_args[id] = opt_prune_params(mod, function, live, allocator)
+			}
+		}
 		ir.function_compact(function, scratch)
 	}
+	if .Global_DCE in flags { opt_global_dce(mod, entry) }
 	return true
 }
 

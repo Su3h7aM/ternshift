@@ -349,19 +349,15 @@ link_decoded :: proc(
 	}
 	apply_default_math(&linked, opts.flags)
 	if .Opt in opts.flags {
-		if !link.optimize(&linked, entry) {
-			ir.diagnostic_add(&collected, .Error, {}, "optimization failed")
-			return fail(&collected, allocator, .Specialize_Failed)
-		}
-		// Global DCE renumbers functions, so look the entry up again.
-		entry = selected_entry(&linked)
-		if entry == 0 {
-			ir.diagnostic_add(&collected, .Error, {}, "entry point lost during optimization")
-			return fail(&collected, allocator, .Specialize_Failed)
-		}
+		entry = optimize_entry(&linked, entry, link.OPT_ALL, &collected)
+		if entry == 0 { return fail(&collected, allocator, .Specialize_Failed) }
 	}
 	if !link.lower_for_target(&linked, entry, lowering_flags(target.options), &collected) {
 		return fail(&collected, allocator, .Lower_Failed)
+	}
+	if .Opt in opts.flags {
+		entry = optimize_entry(&linked, entry, link.OPT_POST_LOWER, &collected)
+		if entry == 0 { return fail(&collected, allocator, .Lower_Failed) }
 	}
 	iface, iface_ok := link.build_entry_interface(&linked, entry, opts.export_name, opts.locator, &collected, allocator)
 	if !iface_ok { return fail(&collected, allocator, .Interface_Failed) }
@@ -381,6 +377,17 @@ link_decoded :: proc(
 		return fail(&collected, allocator, .Invalid_SPIRV)
 	}
 	return bytes, format_diagnostics(&collected, allocator), .None
+}
+
+@(private)
+optimize_entry :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: link.Opt_Flags, diags: ^ir.Diagnostics) -> ir.Func_Id {
+	if !link.optimize(mod, entry, flags) {
+		ir.diagnostic_add(diags, .Error, {}, "optimization failed")
+		return 0
+	}
+	current := selected_entry(mod)
+	if current == 0 { ir.diagnostic_add(diags, .Error, {}, "entry point lost during optimization") }
+	return current
 }
 
 @(private)

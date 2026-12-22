@@ -333,6 +333,7 @@ opt_zero :: proc(mod: ^ir.Module, type: ir.Type_Id) -> ir.Operand {
 
 @(private)
 opt_algebra :: proc(mod: ^ir.Module, function: ^ir.Function, inst: ir.Inst, args: []ir.Operand) -> ir.Operand {
+	if inst.op == .SELECT && args[1] == args[2] { return args[1] }
 	if inst.op == .INEG || inst.op == .FNEG || inst.op == .BNOT {
 		if value, ok := args[0].(ir.Value_Id); ok {
 			inner := ir.inst_get(function, ir.value_get(function, value).inst)
@@ -430,38 +431,137 @@ opt_cse :: proc(function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator) {
 }
 
 @(private)
-opt_mark_def :: proc(function: ^ir.Function, operand: ir.Operand, live: []bool, work: ^[dynamic]ir.Inst_Id) {
-	value, ok := operand.(ir.Value_Id)
-	if !ok { return }
-	id := ir.value_get(function, value).inst
-	if id != 0 && !live[id] {
-		live[id] = true
-		append(work, id)
+opt_prune_calls :: proc(function: ^ir.Function, dead_args: [][]bool) {
+	for &inst in function.instructions {
+		if inst.tombstone || inst.op != .CALL { continue }
+		args, _ := ir.inst_operands(function, inst)
+		dead := dead_args[args[0].(ir.Func_Id)]
+		if len(dead) == 0 { continue }
+		count := 1
+		for arg, index in args[1:] {
+			if index < len(dead) && dead[index] { continue }
+			args[count] = arg
+			count += 1
+		}
+		inst.operands.count = count
 	}
 }
 
 @(private)
-opt_dce :: proc(function: ^ir.Function, scratch: mem.Allocator) {
+opt_prune_params :: proc(mod: ^ir.Module, function: ^ir.Function, live: []bool, allocator: mem.Allocator) -> []bool {
+	block := ir.block_get(function, function.entry)
+	signature := ir.type_get(&mod.types, function.signature).(ir.Signature)
+	dead := make([]bool, len(signature.params), allocator)
+	for param, index in block.params[:len(dead)] { dead[index] = !live[param.value] }
+	if !slice.contains(dead, true) { return nil }
+	params := make([]ir.Type_Id, len(dead), allocator)
+	const_params := signature.const_params
+	signature.const_params = {}
+	count := 0
+	for param, index in block.params {
+		if index < len(dead) {
+			if dead[index] {
+				function.values[param.value-1] = {}
+				continue
+			}
+			if index < ir.MAX_CONST_PARAMS && index in const_params { signature.const_params += {count} }
+			params[count] = param.type
+		}
+		function.values[param.value-1].param = count
+		block.params[count] = param
+		count += 1
+	}
+	resize(&block.params, count)
+	signature.params = params[:count-len(signature.contexts)]
+	function.signature = ir.type_intern(&mod.types, signature)
+	return dead
+}
+
+@(private)
+opt_local_root :: proc(function: ^ir.Function, operand: ir.Operand) -> ir.Value_Id {
+	pointer := operand
+	for {
+		value, ok := pointer.(ir.Value_Id)
+		if !ok { return 0 }
+		inst := ir.inst_get(function, ir.value_get(function, value).inst)
+		if inst == nil { return 0 }
+		if inst.op == .ALLOCA { return value }
+		if inst.op != .ACCESS { return 0 }
+		args, _ := ir.inst_operands(function, inst^)
+		pointer = args[0]
+	}
+}
+
+@(private)
+opt_dce :: proc(function: ^ir.Function, scratch: mem.Allocator) -> []bool {
 	live := make([]bool, len(function.instructions)+1, scratch)
-	work := make([dynamic]ir.Inst_Id, scratch)
+	values := make([]bool, len(function.values)+1, scratch)
+	work := make([dynamic]ir.Operand, scratch)
+	stores := make(map[ir.Value_Id][dynamic]ir.Inst_Id, scratch)
 	for inst, index in function.instructions {
 		if inst.tombstone || instruction_pure(inst) { continue }
 		id := ir.Inst_Id(index+1)
+		args, _ := ir.inst_operands(function, inst)
+		if inst.op == .STORE {
+			if local := opt_local_root(function, args[0]); local != 0 {
+				if local not_in stores { stores[local] = make([dynamic]ir.Inst_Id, scratch) }
+				append(&stores[local], id)
+				continue
+			}
+		}
 		live[id] = true
-		append(&work, id)
+		append(&work, ..args)
 	}
-	for block in function.blocks {
-		for edge in block.edges {
-			for arg in edge.arguments { opt_mark_def(function, arg, live, &work) }
+	incoming := make([][dynamic]^ir.Edge, len(function.blocks)+1, scratch)
+	for &block in function.blocks {
+		for &edge in block.edges {
+			if len(edge.arguments) == 0 { continue }
+			incoming[edge.target].allocator = scratch
+			append(&incoming[edge.target], &edge)
 		}
 	}
-	for at := 0; at < len(work); at += 1 {
-		args, _ := ir.inst_operands(function, ir.inst_get(function, work[at])^)
-		for arg in args { opt_mark_def(function, arg, live, &work) }
+	for len(work) != 0 {
+		value, ok := pop(&work).(ir.Value_Id)
+		if !ok || values[value] { continue }
+		values[value] = true
+		def := ir.value_get(function, value)
+		if def.inst == 0 {
+			for edge in incoming[def.block] { append(&work, edge.arguments[def.param]) }
+			continue
+		}
+		if live[def.inst] { continue }
+		live[def.inst] = true
+		inst := ir.inst_get(function, def.inst)
+		args, _ := ir.inst_operands(function, inst^)
+		append(&work, ..args)
+		if inst.op == .ALLOCA {
+			for store in stores[value] {
+				live[store] = true
+				operands, _ := ir.inst_operands(function, ir.inst_get(function, store)^)
+				append(&work, ..operands)
+			}
+		}
+	}
+	for &block, index in function.blocks {
+		if ir.Block_Id(index+1) == function.entry || len(block.params) == 0 { continue }
+		count := 0
+		for param, slot in block.params {
+			if !values[param.value] {
+				function.values[param.value-1] = {}
+				continue
+			}
+			function.values[param.value-1].param = count
+			block.params[count] = param
+			for edge in incoming[index+1] { edge.arguments[count] = edge.arguments[slot] }
+			count += 1
+		}
+		resize(&block.params, count)
+		for edge in incoming[index+1] { edge.arguments = edge.arguments[:count] }
 	}
 	for keep, index in live[1:] {
 		if !keep { ir.inst_erase(function, ir.Inst_Id(index+1)) }
 	}
+	return values
 }
 
 @(private)

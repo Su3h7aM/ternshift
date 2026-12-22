@@ -4,11 +4,7 @@ import "core:mem"
 import "../ir"
 
 @(private)
-opt_inline :: proc(mod: ^ir.Module) {
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
-	defer mem.dynamic_arena_destroy(&arena)
-	scratch := mem.dynamic_arena_allocator(&arena)
+opt_call_order :: proc(mod: ^ir.Module, scratch: mem.Allocator) -> ([]ir.Func_Id, [][dynamic]ir.Func_Id) {
 	count := len(mod.functions)+1
 	callers := make([][dynamic]ir.Func_Id, count, scratch)
 	pending := make([]int, count, scratch)
@@ -25,21 +21,31 @@ opt_inline :: proc(mod: ^ir.Module) {
 		}
 		if pending[caller] == 0 { append(&ready, caller) }
 	}
-	ready_body := make([]bool, count, scratch)
-	structured := make([]bool, count, scratch)
-	structured_loops := make([]bool, count, scratch)
 	for at := 0; at < len(ready); at += 1 {
-		caller := ready[at]
+		for user in callers[ready[at]] {
+			pending[user] -= 1
+			if pending[user] == 0 { append(&ready, user) }
+		}
+	}
+	return ready[:], callers
+}
+
+@(private)
+opt_inline :: proc(mod: ^ir.Module, order: []ir.Func_Id, callers: [][dynamic]ir.Func_Id) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+	ready_body := make([]bool, len(callers), scratch)
+	structured := make([]bool, len(callers), scratch)
+	structured_loops := make([]bool, len(callers), scratch)
+	for caller in order {
 		function := ir.function_get(mod, caller)
 		if function.definition == .Body && function.mode == .Specialized {
 			opt_inline_body(mod, function, callers, ready_body, structured, structured_loops, scratch)
 			ready_body[caller] = true
 			structured[caller] = opt_inline_structured(function, scratch)
 			structured_loops[caller] = opt_inline_structured(function, scratch, true)
-		}
-		for user in callers[caller] {
-			pending[user] -= 1
-			if pending[user] == 0 { append(&ready, user) }
 		}
 	}
 }

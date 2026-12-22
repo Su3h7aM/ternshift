@@ -187,6 +187,58 @@ test_entry_interface_escaped_immediate_and_local_size :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_lowered_dead_spill_and_binding_liveness :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	array := ir.type_intern(&mod.types, ir.Array{word, u64(2)})
+	ref := ir.type_intern(&mod.types, ir.Ref{word, .Storage, .Read_Write})
+	unused := ir.global_add(&mod, {type = word, binding = ir.Storage_Binding{0, 0}, access = .Read_Write})
+	input := ir.global_add(&mod, {type = array, binding = ir.Constant_Binding{0, 1}})
+	push := ir.global_add(&mod, {type = word, binding = ir.Immediate_Binding{}})
+	shared := ir.global_add(&mod, {type = word, binding = ir.Workgroup_Binding{}, access = .Read_Write})
+	output := ir.global_add(&mod, {type = word, binding = ir.Storage_Binding{0, 7}, access = .Read_Write})
+	helper, body := opt_test_function(&mod, 0, {ref, ref})
+	params := ir.block_get(body.function, body.block).params
+	one := intern_lane(&mod, word, 1)
+	ir.builder_emit(&body, .ATOMICIADD, word, {params[1].value, one, ir.Execution_Scope.Device, ir.Memory_Order.Relaxed})
+	ir.builder_terminate(&body, .RETURN)
+	entry, builder := interface_test_function(&mod, "kernel")
+	test_entry(&mod, entry)
+	src := interface_test_use(&mod, &builder, input, .Constant)
+	index := interface_test_use(&mod, &builder, push, .Immediate)
+	scratch := interface_test_use(&mod, &builder, shared, .Workgroup)
+	dead := interface_test_use(&mod, &builder, unused, .Storage)
+	live := interface_test_use(&mod, &builder, output, .Storage)
+	data := opt_test_emit(&builder, .LOAD, array, {src})
+	offset := opt_test_emit(&builder, .LOAD, word, {index})
+	item := opt_test_emit(&builder, .EXTRACT, word, {data, offset})
+	value := opt_test_emit(&builder, .LOAD, word, {scratch})
+	next := ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .BR, edges = {{next, {item, value}}})
+	ir.builder_position(&builder, next)
+	ir.builder_param(&builder, word)
+	ir.builder_param(&builder, word)
+	ir.builder_emit(&builder, .CALL, 0, {helper, dead, live})
+	ir.builder_terminate(&builder, .RETURN)
+
+	opt_test_verify(t, &mod)
+	if !testing.expect(t, lower_for_target(&mod, entry, {.Dynamic_Aggregate_Index})) { return }
+	testing.expect_value(t, opt_test_count(builder.function, .ALLOCA), 1)
+	if !testing.expect(t, optimize(&mod, entry, OPT_POST_LOWER)) { return }
+	opt_test_verify(t, &mod)
+	testing.expect_value(t, opt_test_count(builder.function, .ALLOCA), 0)
+	testing.expect_value(t, opt_test_count(body.function, .ATOMICIADD), 1)
+	testing.expect_value(t, len(mod.globals), 1)
+	iface, ok := build_entry_interface(&mod, mod.entry_points[0].function, "", allocator = mod.allocator)
+	if !testing.expect(t, ok && len(iface.resources) == 1) { return }
+	testing.expect_value(t, iface.resources[0].binding, u32(7))
+	testing.expect_value(t, len(iface.push_members), 0)
+	testing.expect_value(t, len(iface.workgroup_vars), 0)
+}
+
+@(test)
 test_compute_target_lowering :: proc(t: ^testing.T) {
 	mod: ir.Module
 	ir.module_init(&mod)
