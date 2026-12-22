@@ -27,6 +27,46 @@ struct Bindings {
 	[[storage(2)]] output_data: [array; _]f32,
 }
 
+fn store_split_rows(
+	pc: Params, output_data: &storage [array; _]f32,
+	sum: [array; 6]f32, row_base: u32, rows: u32,
+	tid: u32, wave: u32, lane: u32, waves: u32, portable: b32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let partials: workgroup [array; 8][array; 6]f32;
+	let scratch: workgroup [array; 256]f32;
+	workgroup if portable {
+		workgroup for let row: u32 = 0; row < rows; row += 1 {
+			scratch[tid] = sum[row];
+			subgroups::wg_barrier();
+			workgroup for let distance: u32 = 128; distance > 0; distance >>= 1 {
+				thread if tid < distance {
+					scratch[tid] += scratch[tid + distance];
+				}
+				subgroups::wg_barrier();
+			}
+			thread if tid == 0 && row_base + row < pc.n {
+				output_data[pc.output_offset + row_base + row] = scratch[0];
+			}
+			subgroups::wg_barrier();
+		}
+	} else {
+		workgroup for let row: u32 = 0; row < rows; row += 1 {
+			let sum_wave = std::simdgroup_add(sum[row], .Reduce);
+			thread if lane == 0 {
+				partials[wave][row] = sum_wave;
+			}
+		}
+		subgroups::wg_barrier();
+		thread if wave == 0 && lane < rows && row_base + lane < pc.n {
+			let total: f32 = 0.0;
+			for let other: u32 = 0; other < waves; other += 1 {
+				total += partials[other][lane];
+			}
+			output_data[pc.output_offset + row_base + lane] = total;
+		}
+	}
+}
+
 fn run(
 	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32,
@@ -35,8 +75,6 @@ fn run(
 	portable: b32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	matvec_core::init_grid(grid, wg.thread.id.x, 256, FMT);
-	let partials: workgroup [array; 8][array; 6]f32;
-	let scratch: workgroup [array; 256]f32;
 	let tid = wg.thread.id.x;
 	let wave = tid >> 6;
 	let lane = tid & 63;
@@ -87,36 +125,94 @@ fn run(
 			first + lane, last, step, grid, FMT, BLOCK_BYTES, VECTOR_K, 6);
 	}
 
-	workgroup if portable {
-		workgroup for let row: u32 = 0; row < rows; row += 1 {
-			scratch[tid] = sum[row];
-			subgroups::wg_barrier();
-			workgroup for let distance: u32 = 128; distance > 0; distance >>= 1 {
-				thread if tid < distance {
-					scratch[tid] += scratch[tid + distance];
-				}
-				subgroups::wg_barrier();
-			}
-			thread if tid == 0 && row_base + row < pc.n {
-				output_data[pc.output_offset + row_base + row] = scratch[0];
-			}
-			subgroups::wg_barrier();
-		}
+	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, portable);
+}
+
+struct AlignedBindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32x4,
+	[[storage(1)]] input_data: [array; _]f32x4,
+	[[storage(2)]] output_data: [array; _]f32,
+}
+
+fn run_aligned_k(
+	pc: Params, weights: &storage [array; _]u32x4, input_data: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	const FMT: quant_decode::Format, const BLOCK_VECTORS: u32,
+	portable: b32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	workgroup if pc.n == 0 { return; }
+	let tid = wg.thread.id.x;
+	let wave = tid >> 6;
+	let lane = tid & 63;
+	let waves: u32 = 4;
+	let step: u32 = 64;
+	workgroup if !portable {
+		wave = simd.id;
+		lane = simd.lane;
+		waves = simd.count;
+		step = simd.size;
+	}
+
+	let rows = pc.rows;
+	workgroup if rows == 0 || rows > 6 {
+		rows = 6;
+	}
+	let limit = pc.k >> 5;
+	let start = wave * step + lane;
+	let stride = waves * step;
+	let row_base = wg.id.x * rows;
+	let r0 = std::min(row_base, pc.n - 1);
+	let r1 = std::min(row_base + 1, pc.n - 1);
+	let r2 = std::min(row_base + 2, pc.n - 1);
+	let r3 = std::min(row_base + 3, pc.n - 1);
+	let r4 = std::min(row_base + 4, pc.n - 1);
+	let r5 = std::min(row_base + 5, pc.n - 1);
+	let sum: [array; 6]f32;
+	const if SplitGemvSpec.Rows == .R1 {
+		let first4 = matvec_core::strip_aligned_k(weights, input_data,
+			u32x4 { r0, r0, r0, r0 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+		sum[0] = first4.x;
+		sum[1] = 0.0;
+		sum[2] = 0.0;
+		sum[3] = 0.0;
+		sum[4] = 0.0;
+		sum[5] = 0.0;
+	} else const if SplitGemvSpec.Rows == .R2 {
+		let first4 = matvec_core::strip_aligned_k(weights, input_data,
+			u32x4 { r0, r1, r1, r1 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+		sum[0] = first4.x;
+		sum[1] = first4.y;
+		sum[2] = 0.0;
+		sum[3] = 0.0;
+		sum[4] = 0.0;
+		sum[5] = 0.0;
 	} else {
-		workgroup for let row: u32 = 0; row < rows; row += 1 {
-			let sum_wave = std::simdgroup_add(sum[row], .Reduce);
-			thread if lane == 0 {
-				partials[wave][row] = sum_wave;
-			}
+		let first4 = matvec_core::strip_aligned_k(weights, input_data,
+			u32x4 { r0, r1, r2, r3 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+		let next4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		workgroup if rows > 4 {
+			next4 = matvec_core::strip_aligned_k(weights, input_data,
+				u32x4 { r4, r5, r5, r5 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
 		}
-		subgroups::wg_barrier();
-		thread if wave == 0 && lane < rows && row_base + lane < pc.n {
-			let total: f32 = 0.0;
-			for let other: u32 = 0; other < waves; other += 1 {
-				total += partials[other][lane];
-			}
-			output_data[pc.output_offset + row_base + lane] = total;
-		}
+		sum[0] = first4.x;
+		sum[1] = first4.y;
+		sum[2] = first4.z;
+		sum[3] = first4.w;
+		sum[4] = next4.x;
+		sum[5] = next4.y;
+	}
+
+	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, portable);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let portable = subgroups::SubgroupSpec.Mode == .Portable;
+	const if SplitGemvSpec.Format == .Q5_K {
+		run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, portable);
+	} else {
+		run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, portable);
 	}
 }
 

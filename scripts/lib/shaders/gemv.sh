@@ -25,11 +25,13 @@ for format in "${QUANT_FORMATS[@]}"; do
 done
 
 for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS; do
-  link_spv_variants "gemv_split_${format,,}" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R6" \
+  split_entry=main
+  [[ $format =~ ^Q[45]_K$ ]] && split_entry=aligned_k
+  link_spv_variants "gemv_split_${format,,}" --entry="$split_entry" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R6" \
     "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-  link_spv_variants "gemv_split_${format,,}_r1" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R1" \
+  link_spv_variants "gemv_split_${format,,}_r1" --entry="$split_entry" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R1" \
     "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
-  link_spv_variants "gemv_split_${format,,}_r2" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R2" \
+  link_spv_variants "gemv_split_${format,,}_r2" --entry="$split_entry" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R2" \
     "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
 
@@ -55,7 +57,8 @@ for columns in 2 3 4 5; do
     link_gemv "gemv_${format,,}_m${columns}" "$format" Dense "M${columns}"
   done
   # LDS-staged activations (Rows16, K a multiple of 256).
-  for format in Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ3_XXS Q2_0; do
+  for format in Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M \
+                Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K IQ4_NL F16 Q2_0; do
     link_gemv "gemv_${format,,}_lds_m${columns}" "$format" Dense "M${columns}" Rows16
   done
   link_gemv "gemv_gate_up_q4_k_m${columns}" Q4_K GateUp "M${columns}"
