@@ -551,11 +551,12 @@ export fn decode_q6_word(
 export fn decode_q6_scales_words(
 	s0: u32, s1: u32, s2: u32, d_word: u32, shift: u32, quarter: u32,
 ) -> KScales {
-	let d = std::unpack_half2x16(funnel_u32(d_word, 0, shift) & 0xffff).x;
+	let d = std::unpack_half2x16((d_word >> shift) & 0xffff).x;
 	let sc_lo_b = (funnel_u32(s0, s1, shift) >> (quarter * 8)) & 0xff;
 	let sc_hi_b = (funnel_u32(s1, s2, shift) >> (quarter * 8)) & 0xff;
-	let sl_s = d * ((((sc_lo_b << 24) as i32) >> 24) as f32);
-	let sh_s = d * ((((sc_hi_b << 24) as i32) >> 24) as f32);
+	// Sign-extend bytes in f32 without signed bitcast / arithmetic shift.
+	let sl_s = d * (((sc_lo_b ^ 0x80) as f32) - 128.0);
+	let sh_s = d * (((sc_hi_b ^ 0x80) as f32) - 128.0);
 	let sl = f32x4 { sl_s, sl_s, sl_s, sl_s };
 	let sh = f32x4 { sh_s, sh_s, sh_s, sh_s };
 	return KScales {

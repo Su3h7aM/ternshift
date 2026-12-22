@@ -492,7 +492,7 @@ fn run_m1(
 	output_data: &storage [array; _]f32, aux: &storage [array; _]u32,
 	filter: &storage [array; _]f32,
 	grid: &workgroup [array; const GRID_LEN]u32,
-	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, op: Mode,
+	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const OP: Mode,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 64]f32x4;
 	let lane = wg.thread.id.x;
@@ -504,26 +504,20 @@ fn run_m1(
 	matvec_core::init_grid(grid, lane, 64, FMT);
 
 	let log2: u32 = 6;
-	workgroup if op == .ExpertDown || op == .ExpertGateUp {
+	const if OP == .ExpertDown || OP == .ExpertGateUp || OP == .ExpertRows {
 		log2 = pc.arg4;
-	} else if op == .Conv {
+	} else const if OP == .Conv {
 		log2 = pc.arg2 & 31;
-	} else if op != .Indexed {
-		const if FMT != .F32 {
-			log2 = pc.arg3 & 31;
-		}
-	}
-	// ExpertRows is decided at link time, so the other variants compile as before.
-	const if GemvSpec.Op == .ExpertRows {
-		log2 = pc.arg4;
+	} else const if OP != .Indexed && FMT != .F32 {
+		log2 = pc.arg3 & 31;
 	}
 	let lanes: u32 = 1 << log2;
 	let group_row = wg.id.x * (64 >> log2) + (lane >> log2);
 	let lane_unit = lane & (lanes - 1);
 	let stride = matvec_core::row_bytes(k, FMT, BLOCK_BYTES);
 	let limit = matvec_core::units(k, FMT);
-	const if FMT == .F32 {
-		workgroup if op == .Dense && pc.arg4 != 0 {
+	const if FMT == .F32 && OP == .Dense {
+		workgroup if pc.arg4 != 0 {
 			let row = wg.id.x + wg.id.y * wg.count.x;
 			workgroup if row >= n {
 				return;
@@ -542,7 +536,7 @@ fn run_m1(
 		}
 	}
 
-	workgroup if op == .GateUp {
+	const if OP == .GateUp {
 		let row = group_row * 2;
 		let first = std::min(row, n - 1) * stride;
 		let second = std::min(row + 1, n - 1) * stride;
@@ -554,7 +548,7 @@ fn run_m1(
 			thread if row < n { output_data[pc.arg2 + row] = matvec_core::silu(total.x) * total.z; }
 			thread if row + 1 < n { output_data[pc.arg2 + row + 1] = matvec_core::silu(total.y) * total.w; }
 		}
-	} else if op == .Conv {
+	} else const if OP == .Conv {
 		let row = std::min(group_row, n - 1);
 		let bases = [array; 3]u32 { row * stride, (n + row) * stride, (2 * n + row) * stride };
 		let sum = matvec_core::strip(weights, aux, input_data, 0,
@@ -570,10 +564,10 @@ fn run_m1(
 		let input_base: u32 = 0;
 		let output_base: u32 = 0;
 		let silu_rows: u32 = 0;
-		workgroup if op == .ExpertDown || op == .ExpertGateUp {
+		const if OP == .ExpertDown || OP == .ExpertGateUp {
 			let entry = (pc.arg2 + wg.id.y) * 5;
 			let slot = aux[entry + 3];
-			workgroup if op == .ExpertGateUp {
+			const if OP == .ExpertGateUp {
 				weight_base = aux[entry] * 16;
 				up_base = aux[entry + 1] * 16;
 				input_base = (aux[entry + 4] * k) >> 2;
@@ -583,7 +577,12 @@ fn run_m1(
 				input_base = (slot * pc.arg3) >> 2;
 				output_base = slot * pc.arg5;
 			}
-		} else if op == .Dense {
+		} else const if OP == .ExpertRows {
+			let entry = (pc.arg2 + wg.id.y) * 5;
+			weight_base = aux[entry] * 16;
+			input_base = (aux[entry + 4] * pc.arg3) >> 2;
+			output_base = aux[entry + 3] * pc.arg5;
+		} else const if OP == .Dense {
 			output_base = pc.arg2;
 			const if FMT == .F32 {
 				silu_rows = pc.arg3;
@@ -591,26 +590,20 @@ fn run_m1(
 				silu_rows = pc.arg3 >> 8;
 			}
 		}
-		const if GemvSpec.Op == .ExpertRows {
-			let entry = (pc.arg2 + wg.id.y) * 5;
-			weight_base = aux[entry] * 16;
-			input_base = (aux[entry + 4] * pc.arg3) >> 2;
-			output_base = aux[entry + 3] * pc.arg5;
-		}
 
 		let bases: [array; 4]u32;
-		for let offset: u32 = 0; offset < 4; offset += 1 {
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
 			let row = std::min(row_base + offset, n - 1);
-			if op == .Indexed {
+			const if OP == .Indexed {
 				row = aux[row];
 			}
 			bases[offset] = weight_base + row * stride;
 		}
 
 		let total: f32x4;
-		workgroup if op == .ExpertGateUp {
+		const if OP == .ExpertGateUp {
 			let both: [array; 8]u32;
-			for let row: u32 = 0; row < 4; row += 1 {
+			const for let row: u32 = 0; row < 4; row += 1 {
 				both[row] = bases[row];
 				both[4 + row] = up_base + bases[row] - weight_base;
 			}
@@ -621,21 +614,21 @@ fn run_m1(
 			total = f32x4 { matvec_core::silu(gate.x), matvec_core::silu(gate.y), matvec_core::silu(gate.z), matvec_core::silu(gate.w) } * up;
 		} else {
 			const if FMT == .Q5_K || FMT == .Q6_K {
-				let sum = matvec_core::strip(weights, aux, input_data, input_base,
+				let sum = matvec_core::strip(weights, weights, input_data, input_base,
 					bases, lane_unit, limit, lanes, grid, FMT, BLOCK_BYTES, true, 4);
 				total = reduce(sum, lane, lanes, &scratch);
 			} else {
-				let sum = matvec_core::strip(weights, aux, input_data, input_base,
+				let sum = matvec_core::strip(weights, weights, input_data, input_base,
 					bases, lane_unit, limit, lanes, grid, FMT, BLOCK_BYTES, false, 4);
 				total = reduce(sum, lane, lanes, &scratch);
 			}
 		}
 
 		thread if lane_unit == 0 {
-			for let offset: u32 = 0; offset < 4; offset += 1 {
+			const for let offset: u32 = 0; offset < 4; offset += 1 {
 				let row = row_base + offset;
 				thread if row < n {
-					if op == .Dense {
+					const if OP == .Dense {
 						let value = total[offset];
 						const if FMT == .F32 || FMT == .BF16 || FMT == .Q8_0 {
 							thread if row < silu_rows {
@@ -656,7 +649,13 @@ fn run_m1(
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if GemvSpec.Columns == .M1 {
 		let grid: workgroup [array; FORMAT_GRID]u32;
-		run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, FORMAT, FORMAT_BYTES, GemvSpec.Op);
+		const if GemvSpec.Op == .Dense {
+			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.weights, &cs.output_data, &grid, FORMAT, FORMAT_BYTES, .Dense);
+		} else const if GemvSpec.Op == .Conv {
+			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &grid, FORMAT, FORMAT_BYTES, .Conv);
+		} else {
+			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &grid, FORMAT, FORMAT_BYTES, GemvSpec.Op);
+		}
 	} else const if GemvSpec.Op == .GateUp && GemvSpec.Geometry != .Rows16 {
 		const if GemvSpec.Columns == .M2 {
 			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .GateUp, 2);
