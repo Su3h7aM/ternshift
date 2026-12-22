@@ -654,7 +654,8 @@ test_dflash2_weights_load_and_validation :: proc(t: ^testing.T) {
 	val_len :: 8
 	conv_k :: 2
 	conv_g :: 16
-	conv_dim :: conv_k * (emb / conv_g)
+	conv_proj_dim :: 2 * conv_k * (emb / conv_g)
+	conv_base_elems :: 2 * conv_k * emb
 	block_count :: 2
 	n_taps :: 2
 
@@ -747,10 +748,10 @@ test_dflash2_weights_load_and_validation :: proc(t: ^testing.T) {
 			dflash2_synthetic_tensor(&file, &backing, join(p, "ffn_gate.weight"), .Q8_0, {u64(emb), u64(ff), 0, 0}, 2, ff * 34)
 			dflash2_synthetic_tensor(&file, &backing, join(p, "ffn_up.weight"), .Q8_0, {u64(emb), u64(ff), 0, 0}, 2, ff * 34)
 			dflash2_synthetic_tensor(&file, &backing, join(p, "ffn_down.weight"), .Q8_0, {u64(ff), u64(emb), 0, 0}, 2, emb * 68)
-			dflash2_synthetic_tensor(&file, &backing, join(p, "attn_conv_proj.weight"), .F32, {u64(emb), u64(conv_dim), 0, 0}, 2, conv_dim * emb * 4)
-			dflash2_synthetic_tensor(&file, &backing, join(p, join("attn_conv_base", suffix)), .F32, {u64(conv_dim), 0, 0, 0}, 1, conv_dim * 4)
-			dflash2_synthetic_tensor(&file, &backing, join(p, "ffn_conv_proj.weight"), .F32, {u64(emb), u64(conv_dim), 0, 0}, 2, conv_dim * emb * 4)
-			dflash2_synthetic_tensor(&file, &backing, join(p, join("ffn_conv_base", suffix)), .F32, {u64(conv_k), u64(emb / conv_g), 0, 0}, 2, conv_dim * 4)
+			dflash2_synthetic_tensor(&file, &backing, join(p, "attn_conv_proj.weight"), .F32, {u64(emb), u64(conv_proj_dim), 0, 0}, 2, conv_proj_dim * emb * 4)
+			dflash2_synthetic_tensor(&file, &backing, join(p, join("attn_conv_base", suffix)), .F32, {u64(emb), u64(conv_k), 2, 0}, 3, conv_base_elems * 4)
+			dflash2_synthetic_tensor(&file, &backing, join(p, "ffn_conv_proj.weight"), .F32, {u64(emb), u64(conv_proj_dim), 0, 0}, 2, conv_proj_dim * emb * 4)
+			dflash2_synthetic_tensor(&file, &backing, join(p, join("ffn_conv_base", suffix)), .F32, {u64(emb), u64(conv_k), 2, 0}, 3, conv_base_elems * 4)
 		}
 
 		file.shards = make([dynamic]gguf.Shard, context.temp_allocator)

@@ -308,7 +308,8 @@ dflash2_weights_load :: proc(
 	kv_k_dim := cfg.head_count_kv * cfg.key_length
 	kv_v_dim := cfg.head_count_kv * cfg.value_length
 	attn_out_in := cfg.head_count * cfg.value_length
-	conv_dim := cfg.conv_kernel_size * (emb / cfg.conv_group_size)
+	conv_proj_dim := 2 * cfg.conv_kernel_size * (emb / cfg.conv_group_size)
+	conv_base_elems := 2 * cfg.conv_kernel_size * emb
 
 	built.fc, failure = dflash2_req_matrix(file, "fc.weight", emb, n_taps * emb)
 	if failure != "" {
@@ -386,19 +387,19 @@ dflash2_weights_load :: proc(
 		if failure != "" {
 			return {}, failure
 		}
-		layer.attn_conv_proj, failure = dflash2_req_layer_matrix(file, i, "attn_conv_proj.weight", conv_dim, emb)
+		layer.attn_conv_proj, failure = dflash2_req_layer_matrix(file, i, "attn_conv_proj.weight", conv_proj_dim, emb)
 		if failure != "" {
 			return {}, failure
 		}
-		layer.attn_conv_base, failure = dflash2_req_layer_conv_base(file, i, "attn_conv_base", conv_dim)
+		layer.attn_conv_base, failure = dflash2_req_layer_conv_base(file, i, "attn_conv_base", conv_base_elems)
 		if failure != "" {
 			return {}, failure
 		}
-		layer.ffn_conv_proj, failure = dflash2_req_layer_matrix(file, i, "ffn_conv_proj.weight", conv_dim, emb)
+		layer.ffn_conv_proj, failure = dflash2_req_layer_matrix(file, i, "ffn_conv_proj.weight", conv_proj_dim, emb)
 		if failure != "" {
 			return {}, failure
 		}
-		layer.ffn_conv_base, failure = dflash2_req_layer_conv_base(file, i, "ffn_conv_base", conv_dim)
+		layer.ffn_conv_base, failure = dflash2_req_layer_conv_base(file, i, "ffn_conv_base", conv_base_elems)
 		if failure != "" {
 			return {}, failure
 		}
@@ -514,9 +515,9 @@ dflash2_req_layer_conv_base :: proc(
 	if !found {
 		return {}, fmt.tprintf("missing DFlash2 tensor blk.%d.%s (or .weight)", layer, base_name)
 	}
-	view, err := tensor_view_of(file, info)
+	view, err := tensor_view_build(file, info, 3)
 	if err != .None {
-		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %s", chosen, lfm3_error_string(err))
+		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %v", chosen, err)
 	}
 	if tensor_view_element_count(view) != expected_elems {
 		return {}, fmt.tprintf(
