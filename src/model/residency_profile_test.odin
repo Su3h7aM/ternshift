@@ -376,6 +376,39 @@ residency_profile_flush_exports_table_and_skips_idle_runs :: proc(t: ^testing.T)
 }
 
 @(test)
+residency_profile_save_skips_when_frozen :: proc(t: ^testing.T) {
+	dir := profile_test_dir(t, "save_frozen")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/profile.tsprof", dir)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (4 << 20),
+	}
+	testing.expect(t, residency_manager_init(&executor.residency, layout, 2, 4) == .None, "manager init must succeed")
+	defer residency_manager_destroy(&executor.residency)
+
+	profile: Residency_Profile
+	testing.expect(t, residency_profile_init(&profile, 77, 2, 4) == .None, "profile init must succeed")
+	defer residency_profile_destroy(&profile)
+
+	residency_record_access(&executor.residency, 0, 1, 0)
+	executor.residency_profile = &profile
+	executor.profile_path = path
+	executor.decode_tokens = 4
+	executor.freeze_promotions = true
+
+	qwen4_vk_hybrid_save_residency_profile(&executor)
+	testing.expect(t, !os.exists(path), "frozen executor must not write residency profile")
+	testing.expect_value(t, profile.total_tokens, u64(0))
+
+	executor.freeze_promotions = false
+	qwen4_vk_hybrid_save_residency_profile(&executor)
+	testing.expect(t, os.exists(path), "unfrozen executor must write residency profile")
+}
+
+@(test)
 residency_preload_fills_expected_slabs_from_synthetic_profile :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {

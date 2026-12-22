@@ -947,7 +947,10 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 		executor.ctx.low_priority = low_priority
 		qwen4_state_reset(&fx.state)
 		recordings := executor.batch.submit.reuse_count
-		split_recordings := executor.batch.split_submit.reuse_count
+		split_recordings := u64(0)
+		for slot in executor.batch.split_submits {
+			split_recordings += slot.reuse_count
+		}
 		got_logits, prefill_err := qwen4_vk_hybrid_forward_batch(
 			&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0,
 			all_logits = batch_all_logits, max_chunk_tokens = 4,
@@ -958,7 +961,11 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 		testing.expect_value(t, executor.batch.submit.buffer, buffer)
 		testing.expect_value(t, executor.batch.submit.fence, fence)
 		prefill_recordings := executor.batch.submit.reuse_count - recordings
-		split_used := executor.batch.split_submit.reuse_count - split_recordings
+		split_used := u64(0)
+		for slot in executor.batch.split_submits {
+			split_used += slot.reuse_count
+		}
+		split_used -= split_recordings
 		// One submission per layer and head per chunk would be this many.
 		grouped_recordings = u64(2*(cfg.trunk_block_count+1))
 		if low_priority {
@@ -994,12 +1001,19 @@ test_qwen4_vk_hybrid_batch_matches_sequential :: proc(t: ^testing.T) {
 
 	executor.ctx.low_priority = false
 	qwen4_state_reset(&fx.state)
-	split_recordings := executor.batch.split_submit.reuse_count
+	split_recordings := u64(0)
+	for slot in executor.batch.split_submits {
+		split_recordings += slot.reuse_count
+	}
 	got_logits, prefill_err := qwen4_vk_hybrid_forward_batch(
 		&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:], 0, max_chunk_tokens = 4,
 	)
 	if testing.expect_value(t, prefill_err, Qwen4_Vk_Hybrid_Error.None) {
-		testing.expect(t, executor.batch.split_submit.reuse_count > split_recordings)
+		split_after := u64(0)
+		for slot in executor.batch.split_submits {
+			split_after += slot.reuse_count
+		}
+		testing.expect(t, split_after > split_recordings)
 		check := qwen4_check_logits(got_logits, want_logits)
 		testing.expectf(t, check.cosine >= 0.9999, "split prefill cosine %.9f", check.cosine)
 		testing.expect_value(t, check.argmax, check.want_argmax)

@@ -1354,11 +1354,12 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 
 // qwen4_vk_hybrid_save_residency_profile persists the live hit table on
 // clean close through the atomic writer. It writes only when tokens were
-// recorded for this run and again respects TERNSHIFT_NO_DISK_CACHE=1.
+// recorded for this run, promotions are not frozen, and again respects
+// TERNSHIFT_NO_DISK_CACHE=1.
 @(private)
 qwen4_vk_hybrid_save_residency_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	profile := executor.residency_profile
-	if profile == nil || executor.profile_path == "" || residency_profile_disk_cache_disabled() {
+	if profile == nil || executor.profile_path == "" || executor.freeze_promotions || residency_profile_disk_cache_disabled() {
 		return
 	}
 	residency_profile_record_tokens(profile, executor.decode_tokens)
@@ -1392,7 +1393,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		if executor.batch != nil {
 			executor.batch.submit.in_flight = false
-			executor.batch.split_submit.in_flight = false
+			for &slot in executor.batch.split_submits {
+				slot.in_flight = false
+			}
 			executor.batch.verify_experts.in_flight = false
 		}
 		for &slot in executor.decode_submits {
@@ -1470,7 +1473,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	}
 	delete(executor.hadamard_signs, executor.allocator, loc)
 	executor.hadamard_signs = nil
-	qwen4_vk_hybrid_save_residency_profile(executor)
+	if !executor.freeze_promotions {
+		qwen4_vk_hybrid_save_residency_profile(executor)
+	}
 	residency_manager_destroy(&executor.residency, loc)
 	qwen4_moe_cpu_scratch_destroy(&executor.moe_cpu, loc)
 	for &router in executor.router_quantized {

@@ -541,7 +541,8 @@ qwen4_moe_cpu_run_buckets :: proc(
 	partials := route_partials[:slot_count*ws.dim]
 	present := ws.route_present[:slot_count]
 	mem.zero_slice(present)
-	if !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes, present) {
+	valid_slots := 0
+	if !qwen4_moe_cpu_buckets_valid(ws, block, layer, routes, present, &valid_slots) {
 		return false
 	}
 	if !sparse_routes && !all_routes_on_cpu {
@@ -584,20 +585,25 @@ qwen4_moe_cpu_run_buckets :: proc(
 		had_down = had_down, down_block_size = down_block_size, down_signs = down_signs, down_signs_after = down_signs_after,
 	}
 	pool_threads := pool.num_threads if job.units > 0 && pool != nil else 0
-	if len(routes.cpu_buckets) < pool_threads {
+	bucket_count := len(routes.cpu_buckets)
+	if pool_threads > 1 && bucket_count > 0 && bucket_count < pool_threads && bucket_count*4 < pool_threads*3 {
 		job.units = 1
 		job.pool = pool
 		qwen4_moe_cpu_buckets_body(0, 1, 0, rawptr(&job))
 	} else {
 		tensor.parallel_for(pool, job.units, rawptr(&job), qwen4_moe_cpu_buckets_body)
 	}
+	if valid_slots == 0 && (all_routes_on_cpu || sparse_routes) {
+		return true
+	}
 	reduce_present: []u8
 	if sparse_routes {
 		reduce_present = present
 	}
 	reduce := Qwen4_Moe_Cpu_Reduce_Job{out_partials, partials, reduce_present, ws.dim, routes.top_k}
-	if all_routes_on_cpu && token_count >= 32 && pool_threads > 1 &&
-	   len(partials)/pool_threads >= 64*1024/size_of(f32) {
+	reduce_work := valid_slots*ws.dim if sparse_routes else len(partials)
+	if pool_threads > 1 && token_count >= pool_threads &&
+	   reduce_work/pool_threads >= 64*1024/size_of(f32) {
 		tensor.parallel_for(pool, token_count, rawptr(&reduce), qwen4_moe_cpu_reduce_rows)
 	} else {
 		qwen4_moe_cpu_reduce_rows(0, token_count, 0, rawptr(&reduce))
@@ -645,7 +651,9 @@ qwen4_moe_cpu_buckets_valid :: proc(
 	layer: int,
 	routes: ^Qwen4_Batch_Routes,
 	present: []u8,
+	valid_slots: ^int = nil,
 ) -> bool {
+	count_valid := 0
 	for &bucket in routes.cpu_buckets {
 		count := int(bucket.count)
 		if count <= 0 {
@@ -681,8 +689,12 @@ qwen4_moe_cpu_buckets_valid :: proc(
 				return false
 			}
 			present[index] = 1
+			count_valid += 1
 		}
 		qwen4_moe_cpu_touch(ws, block, layer, expert)
+	}
+	if valid_slots != nil {
+		valid_slots^ = count_valid
 	}
 	return true
 }
