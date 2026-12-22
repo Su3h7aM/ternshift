@@ -18,8 +18,8 @@ Qwen4_Ple_Batch_Pair :: struct {
 // Qwen4_Ple_Batch_Scratch is the reusable workspace of one
 // `qwen4_ple_batch_fetch` call, allocated once for `max_tokens` elements.
 //
-// Every array is sized `max_tokens` and reused in place, so a fetch allocates
-// nothing: `pairs` records each element's `(row_id, token_idx)`, `unique_rows`
+// The arrays are sized `max_tokens` and reused in place. The I/O window
+// grows lazily with row width. `pairs` records each element's `(row_id, token_idx)`, `unique_rows`
 // holds the deduplicated row ids in ascending order after a fetch,
 // `unique_resident` marks which of those rows were already in the cache when
 // the fetch started, and `miss_rows` records the unique missing rows in the
@@ -33,6 +33,7 @@ Qwen4_Ple_Batch_Scratch :: struct {
 	group_starts:    []int,
 	unique_resident: []bool,
 	miss_rows:       []i32,
+	io:              Ple_IO,
 }
 
 // qwen4_ple_batch_init allocates the scratch arrays for batches of at most
@@ -84,6 +85,11 @@ qwen4_ple_batch_init :: proc(
 		return .Out_Of_Memory
 	}
 	built.miss_rows = misses
+	raw, raw_err := make([]u8, min(max_tokens, PLE_IO_DEPTH) * QWEN4_PLE_ROW_BYTES, allocator, loc)
+	if raw_err != nil {
+		return .Out_Of_Memory
+	}
+	built.io.raw = raw
 
 	scratch^ = built
 	return .None
@@ -96,6 +102,7 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 		return
 	}
 	allocator := scratch.allocator
+	ple_io_destroy(&scratch.io, allocator)
 	delete(scratch.pairs, allocator, loc)
 	delete(scratch.unique_rows, allocator, loc)
 	delete(scratch.group_starts, allocator, loc)
@@ -108,7 +115,7 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 // deduplicated, offset-sorted pass over `cache`, writing element `t` to
 // `out_embeddings[t * ple_dim : (t + 1) * ple_dim]` in the caller's order,
 // where `ple_dim` is the table width (`cache.table.cols`, 128 for the observed
-// model). It allocates nothing: all bookkeeping reuses `scratch`.
+// model). All bookkeeping reuses `scratch`.
 //
 // Each element of `tokens` is a resolved PLE row index: the value
 // `ple_cold_cache_row` would take. Prefill callers hash each token and its
@@ -118,8 +125,7 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 // the whole fetch before any disk read happens.
 //
 // Resident rows are served first; the unique missing rows are then loaded
-// exactly once each, in strictly ascending row order, so the `pread`s walk
-// the cold shard monotonically instead of jumping with token order. Each
+// in ascending windows, with completions committed in row order. Each
 // row's embedding is copied into `out_embeddings` the moment it is resolved,
 // so when the unique rows outnumber the cache slots the already-served rows
 // may be evicted freely: the load proceeds in ascending order
@@ -182,31 +188,75 @@ qwen4_ple_batch_fetch :: proc(
 		}
 	}
 
-	residency_order := [2]bool{true, false}
-	for resident in residency_order {
-		for index in 0 ..< unique_rows {
-			if scratch.unique_resident[index] != resident {
-				continue
-			}
-			row := int(scratch.unique_rows[index])
-			data, load_ok := ple_cold_cache_row(cache, row)
-			if !load_ok {
-				return unique_rows, cache_hits, disk_reads, false
-			}
-			group_end := count
-			if index+1 < unique_rows {
-				group_end = scratch.group_starts[index+1]
-			}
-			qwen4_ple_batch_write_row(pairs[scratch.group_starts[index]:group_end], data, table_dtype, out_embeddings, ple_dim)
-			if resident {
-				cache_hits += 1
-			} else {
-				scratch.miss_rows[disk_reads] = i32(row)
-				disk_reads += 1
-			}
+	groups := scratch.group_starts[:unique_rows]
+	for index in 0 ..< unique_rows {
+		if !scratch.unique_resident[index] {
+			continue
 		}
+		data, hit := ple_cold_cache_row(cache, int(scratch.unique_rows[index]))
+		if !hit {
+			return unique_rows, cache_hits, 0, false
+		}
+		group := ple_batch_group(pairs, groups, index)
+		qwen4_ple_batch_write_row(group, data, table_dtype, out_embeddings, ple_dim)
+		cache_hits += 1
+	}
+
+	indices: [PLE_IO_DEPTH]int
+	cursor := 0
+	for disk_reads < unique_rows - cache_hits {
+		size := min(PLE_IO_DEPTH, unique_rows - cache_hits - disk_reads)
+		rows := scratch.miss_rows[disk_reads:disk_reads + size]
+		for &row, slot in rows {
+			for scratch.unique_resident[cursor] {
+				cursor += 1
+			}
+			indices[slot] = cursor
+			row = scratch.unique_rows[cursor]
+			cursor += 1
+		}
+		if !ple_io_read(scratch, cache.table, rows) {
+			return unique_rows, cache_hits, disk_reads, false
+		}
+		for row, slot in rows {
+			start := slot * cache.row_bytes
+			data := scratch.io.raw[start:start + cache.row_bytes]
+			ple_batch_insert(cache, row, data)
+			group := ple_batch_group(pairs, groups, indices[slot])
+			qwen4_ple_batch_write_row(group, data, table_dtype, out_embeddings, ple_dim)
+		}
+		disk_reads += size
 	}
 	return unique_rows, cache_hits, disk_reads, true
+}
+
+@(private)
+ple_batch_group :: proc(pairs: []Qwen4_Ple_Batch_Pair, starts: []int, index: int) -> []Qwen4_Ple_Batch_Pair {
+	end := index + 1 < len(starts) ? starts[index + 1] : len(pairs)
+	return pairs[starts[index]:end]
+}
+
+@(private)
+ple_batch_insert :: proc(cache: ^PLE_Cold_Cache, row: i32, data: []u8) {
+	index := cache.free_head
+	if index >= 0 {
+		cache.free_head = cache.slots[index].next
+		cache.used += 1
+	} else {
+		index = cache.lru_tail
+		ple_cold_cache_index_remove(cache, index)
+		ple_cold_cache_lru_remove(cache, index)
+		cache.evictions += 1
+	}
+	slot := &cache.slots[index]
+	copy(slot.data, data)
+	slot.row = i64(row)
+	bucket := u64(row) & cache.bucket_mask
+	slot.hash_next = cache.buckets[bucket]
+	cache.buckets[bucket] = index
+	ple_cold_cache_lru_push_front(cache, index)
+	cache.misses += 1
+	cache.disk_bytes_read += u64(len(data))
 }
 
 // qwen4_ple_batch_cache_resident reports whether `row` currently occupies a
