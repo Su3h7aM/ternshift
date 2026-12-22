@@ -232,3 +232,77 @@ fn shortconv_commit(cs: ShortconvCommitBindings) with (d: std::Dispatch) {
 		cs.conv_state[j * width + index] = val;
 	}
 }
+
+[[layout(.Std430)]]
+struct HadamardParams {
+	rows:       u32,
+	width:      u32,
+	block_size: u32,
+	sign_mode:  u32, // 0 = identity, 1 = pre-sign (explicit), 2 = post-sign (explicit-post)
+}
+
+struct HadamardBindings {
+	[[immediate(0)]] pc:    HadamardParams,
+	[[storage(0)]]   src:   [array; _]f32,
+	[[storage(1)]]   dst:   [array; _]f32,
+	[[storage(2)]]   signs: [array; _]f32,
+}
+
+// hadamard_block: normalized Sylvester-Walsh-Hadamard transform over each
+// contiguous `block_size` (power of 2, <= 512) slice along the last dimension.
+// `dst` may alias `src` for in-place execution.
+// Dispatch grid: (width / block_size, rows, 1).
+[[stage(.Compute), workgroup_size(256)]]
+fn hadamard_block(cs: HadamardBindings) with (wg: std::WorkGroup) {
+	let data: workgroup [array; 512]f32;
+	let tid = wg.thread.id.x;
+	let block_size = cs.pc.block_size;
+	let row = wg.id.y;
+	let block = wg.id.x;
+	let col_base = block * block_size;
+	let row_base = row * cs.pc.width + col_base;
+	let sign_mode = cs.pc.sign_mode;
+	let half = block_size >> 1;
+	let active = block_size >= 2 && block_size <= 512 && row < cs.pc.rows && col_base + block_size <= cs.pc.width;
+
+	thread if active && tid < half {
+		let idx0 = tid;
+		let idx1 = tid + half;
+		let v0 = cs.src[row_base + idx0];
+		let v1 = cs.src[row_base + idx1];
+		if sign_mode == 1 {
+			v0 = v0 * cs.signs[col_base + idx0];
+			v1 = v1 * cs.signs[col_base + idx1];
+		}
+		data[idx0] = v0;
+		data[idx1] = v1;
+	}
+	subgroups::wg_barrier();
+
+	for let span: u32 = 1; span < block_size; span = span << 1 {
+		thread if active && tid < half {
+			let lo_mask = span - 1;
+			let i0 = ((tid & ~lo_mask) << 1) | (tid & lo_mask);
+			let i1 = i0 | span;
+			let a = data[i0];
+			let b = data[i1];
+			data[i0] = a + b;
+			data[i1] = a - b;
+		}
+		subgroups::wg_barrier();
+	}
+
+	let scale = 1.0 / std::sqrt(block_size as f32);
+	thread if active && tid < half {
+		let idx0 = tid;
+		let idx1 = tid + half;
+		let o0 = data[idx0] * scale;
+		let o1 = data[idx1] * scale;
+		if sign_mode == 2 {
+			o0 = o0 * cs.signs[col_base + idx0];
+			o1 = o1 * cs.signs[col_base + idx1];
+		}
+		cs.dst[row_base + idx0] = o0;
+		cs.dst[row_base + idx1] = o1;
+	}
+}

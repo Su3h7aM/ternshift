@@ -77,7 +77,7 @@ qwen4_cpu_prefill_init :: proc(
 	if !qwen4_moe_cpu_scratch_init(
 		&batch.moe, state.width, cfg.expert_ff_len, cfg.expert_used_count, capacity, threads,
 		warm_experts = cfg.expert_count, warm_layers = cfg.trunk_block_count, allocator = allocator,
-		allocate_bucket_partials = false,
+		allocate_bucket_partials = false, enable_hadamard = cfg.hadamard.enabled,
 	) {
 		return false
 	}
@@ -629,7 +629,7 @@ qwen4_cpu_prefill_moe :: proc(
 	route_partials := batch.temporary[:count*top*width]
 	if !qwen4_moe_cpu_run_buckets(
 		&batch.moe, block, layer, &batch.routes, batch.mixed, out, batch.pool, route_partials, all_routes_on_cpu = true,
-		lora = weights.lora,
+		lora = weights.lora, hadamard = &weights.cfg.hadamard,
 	) {
 		for index in 0 ..< count {
 			copy(s.mixed, qwen4_cpu_prefill_row(batch.mixed, index, width))

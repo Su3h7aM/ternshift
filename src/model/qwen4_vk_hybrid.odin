@@ -388,6 +388,14 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	// argmax is shared with the batch verifier and produces one
 	// candidate per 1024 logits for the greedy decode fast path.
 	argmax:    vk.Compute_Pipeline,
+	// hadamard is loaded only when `cfg.hadamard.enabled` is true.
+	hadamard:  vk.Compute_Pipeline,
+}
+
+@(private)
+Qwen4_Vk_Hadamard_Sign_Buf :: struct {
+	width:  int,
+	buffer: vk.Buffer,
 }
 
 // Qwen4_Vk_Hybrid_Trunk_Weight indexes one always-resident dense trunk tensor
@@ -705,6 +713,9 @@ Qwen4_Vk_Hybrid_Buffers :: struct {
 	// expert's SwiGLU can run beside the batched down projection.
 	batched_swiglu:   vk.Buffer,
 	batched_table:    vk.Buffer,
+	// Routed-only Hadamard input scratch (unallocated when Hadamard is off).
+	moe_input:            vk.Buffer,
+	hadamard_dummy_signs: vk.Buffer,
 }
 
 // Qwen4_Vk_Hybrid_Layer is one block's device-resident MoE weights and the
@@ -1055,6 +1066,12 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	profile_path:      string,
 	// lora is the active adapter's GPU runtime. Base GGUF weights stay immutable.
 	lora:              Qwen4_Vk_LoRA_Runtime,
+	// Optional `prism.hadamard.*` runtime state (zero/unallocated when disabled).
+	hadamard_enabled:             bool,
+	hadamard_signs:               []Qwen4_Vk_Hadamard_Sign_Buf,
+	hadamard_input_set:           vulkan.DescriptorSet,
+	hadamard_batched_swiglu_set:  vulkan.DescriptorSet,
+	hadamard_expert_swiglu_set:   vulkan.DescriptorSet,
 	// router_fast_suspended records a fast Q8_0/BF16 router mode disabled for
 	// an active router LoRA adapter; it is restored when the router target
 	// leaves the adapter.
@@ -1139,6 +1156,7 @@ qwen4_vk_hybrid_init :: proc(
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
 	built.residency_profile = options.residency_profile
 	built.profile_path = options.profile_path
+	built.hadamard_enabled = weights.cfg.hadamard.enabled
 	defer if err != .None {
 		executor.last_vk_error = built.last_vk_error
 		qwen4_vk_hybrid_destroy(&built, loc)
@@ -1231,6 +1249,7 @@ qwen4_vk_hybrid_init :: proc(
 		weights.cfg.trunk_block_count,
 		allocator,
 		loc,
+		enable_hadamard = built.hadamard_enabled,
 	) {
 		return .Out_Of_Memory
 	}
@@ -1444,7 +1463,13 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.argmax)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hadamard)
+		for &entry in executor.hadamard_signs {
+			vk.destroy_buffer(&executor.ctx, &entry.buffer)
+		}
 	}
+	delete(executor.hadamard_signs, executor.allocator, loc)
+	executor.hadamard_signs = nil
 	qwen4_vk_hybrid_save_residency_profile(executor)
 	residency_manager_destroy(&executor.residency, loc)
 	qwen4_moe_cpu_scratch_destroy(&executor.moe_cpu, loc)
@@ -2219,6 +2244,19 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	shared_fused := layer_data.shared_fused_q8 && !shared_gate_lora && !shared_up_lora
 
 	// Phase 1.
+	if executor.hadamard_enabled {
+		if qwen4_hadamard_layer_gate_up(&cfg.hadamard, layer) {
+			qwen4_vk_hybrid_dispatch_hadamard(
+				executor, command, &executor.buffers.input, &executor.buffers.moe_input,
+				0, 0, 1, width, executor.hadamard_input_set,
+			) or_return
+		} else {
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, &executor.buffers.input, 0, &executor.buffers.moe_input, 0, u64(width)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+		}
+		qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.moe_input})
+	}
 	qwen4_vk_hybrid_record_batched_gate_up(executor, command, layer, 1, executor.batched_sets, groups, args) or_return
 	if layer_data.shared_gpu {
 		shared_ff := layer_data.shared_ff_len
@@ -2254,6 +2292,14 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	}
 	// Phase 2 reads phase 1's batched rows and the shared gate/up rows.
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.batched_swiglu, &executor.buffers.expert_gate, &executor.buffers.expert_up, &executor.buffers.shared_gate})
+
+	if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, command, &executor.buffers.batched_swiglu, &executor.buffers.batched_swiglu,
+			0, 0, top_k, cfg.expert_ff_len, executor.hadamard_batched_swiglu_set,
+		) or_return
+		qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.batched_swiglu})
+	}
 
 	// Phase 2.
 	qwen4_vk_hybrid_record_batched_down(executor, command, layer, executor.batched_sets, groups, args) or_return
@@ -2309,6 +2355,19 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 	// expert owns one scratch slot, so no dispatch overwrites another's output
 	// and one barrier separates each phase. A top_k wider than the slot table
 	// simply takes more than one group.
+	if executor.hadamard_enabled {
+		if qwen4_hadamard_layer_gate_up(&cfg.hadamard, layer) {
+			qwen4_vk_hybrid_dispatch_hadamard(
+				executor, command, &executor.buffers.input, &executor.buffers.moe_input,
+				0, 0, 1, width, executor.hadamard_input_set,
+			) or_return
+		} else {
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, &executor.buffers.input, 0, &executor.buffers.moe_input, 0, u64(width)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+		}
+		qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.moe_input})
+	}
 	stride := executor.slot_stride
 	for first := 0; first < top_k; {
 		members: [QWEN4_VK_HYBRID_BATCH_SLOTS]int
@@ -2362,6 +2421,13 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		// Phase 2: one SwiGLU over the slots (padding between them is dead data).
 		qwen4_vk_hybrid_dispatch_swiglu(executor, command, (count-1)*stride + ff)
 		vk.cmd_barrier_compute(command)
+		if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+			qwen4_vk_hybrid_dispatch_hadamard(
+				executor, command, &executor.buffers.expert_swiglu, &executor.buffers.expert_swiglu,
+				0, 0, count, ff, executor.hadamard_expert_swiglu_set,
+			) or_return
+			vk.cmd_barrier_compute(command)
+		}
 		// Phase 3: every down projection reads its slot and writes its own row.
 		for slot, batch_slot in members[:count] {
 			slab := executor.slab_indices[slot]
@@ -2509,6 +2575,7 @@ qwen4_vk_hybrid_run_cpu_phase :: proc(
 				executor.cpu_partial_host,
 				pool,
 				share_down_encoding,
+				hadamard = &executor.weights.cfg.hadamard,
 			) {
 				return .Unsupported_Weights
 			}
@@ -3515,6 +3582,15 @@ qwen4_vk_hybrid_weights_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -
 	if cfg.expert_count > 256 || width%4 != 0 {
 		return false
 	}
+	if cfg.hadamard.enabled {
+		if cfg.hadamard.block_size <= 0 || cfg.hadamard.block_size > 512 {
+			return false
+		}
+		if qwen4_hadamard_any_down(&cfg.hadamard) &&
+		   int(qwen4_vk_hybrid_align_up(u64(ff), QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS)) != ff {
+			return false
+		}
+	}
 	if _, _, ok := qwen4_vk_hybrid_gemv_plan(Qwen4_Vk_Hybrid_Gemv.F32, cfg.expert_count, width, 0); !ok {
 		return false
 	}
@@ -4454,6 +4530,18 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		return err
 	}
 	qwen4_vk_hybrid_load_batched_iq_pipelines(executor) or_return
+	if executor.hadamard_enabled {
+		if err := qwen4_vk_hybrid_create_pipeline(
+			executor,
+			&executor.pipelines.hadamard,
+			vk.HADAMARD_BLOCK_SHADER,
+			vk.HADAMARD_BLOCK_BINDINGS,
+			u32(size_of(vk.Hadamard_Params)),
+			push_descriptors = true,
+		); err != .None {
+			return err
+		}
+	}
 	if !executor.trunk_enabled {
 		return .None
 	}
@@ -4697,6 +4785,14 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.input, u64(cfg.embedding_length*size_of(f32)), .Device_Mapped); err != .None {
 		return err
 	}
+	if executor.hadamard_enabled {
+		if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.moe_input, u64(cfg.embedding_length*size_of(f32)), .Device_Local); err != .None {
+			return err
+		}
+		if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.hadamard_dummy_signs, u64(size_of(f32)), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}); err != .None {
+			return err
+		}
+	}
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.router_logits, u64(cfg.expert_count*size_of(f32)), .Device_Local); err != .None {
 		return err
 	}
@@ -4928,6 +5024,102 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			qwen4_vk_hybrid_dontneed(executor, view.data)
 		}
 	}
+	if executor.hadamard_enabled {
+		return qwen4_vk_hybrid_upload_hadamard_signs(executor)
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_upload_hadamard_signs :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	h := &executor.weights.cfg.hadamard
+	zero := [1]f32{1.0}
+	if err := qwen4_vk_hybrid_upload_chunked(executor, &executor.buffers.hadamard_dummy_signs, 0, mem.slice_to_bytes(zero[:]), u64(size_of(f32))); err != .None {
+		return err
+	}
+	if h.sign_mode == .Identity || len(h.signs) == 0 {
+		return .None
+	}
+	bufs, bufs_err := make([]Qwen4_Vk_Hadamard_Sign_Buf, len(h.signs), executor.allocator)
+	if bufs_err != nil {
+		return .Out_Of_Memory
+	}
+	executor.hadamard_signs = bufs
+	for entry, idx in h.signs {
+		byte_len := u64(len(entry.values)) * size_of(f32)
+		if byte_len == 0 {
+			return .Invalid_Argument
+		}
+		bufs[idx].width = entry.width
+		qwen4_vk_hybrid_create_buffer(executor, &bufs[idx].buffer, byte_len, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST}) or_return
+		qwen4_vk_hybrid_upload_chunked(executor, &bufs[idx].buffer, 0, mem.slice_to_bytes(entry.values), byte_len) or_return
+	}
+	return .None
+}
+
+@(private)
+qwen4_vk_hybrid_hadamard_sign_buffer :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, width: int) -> ^vk.Buffer {
+	h := &executor.weights.cfg.hadamard
+	if h.sign_mode == .Identity {
+		return &executor.buffers.hadamard_dummy_signs
+	}
+	for &entry in executor.hadamard_signs {
+		if entry.width == width {
+			return &entry.buffer
+		}
+	}
+	return nil
+}
+
+@(private)
+qwen4_vk_hybrid_dispatch_hadamard :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	src, dst: ^vk.Buffer,
+	src_offset, dst_offset: u64,
+	rows, width: int,
+	fallback_set: vulkan.DescriptorSet = 0,
+) -> Qwen4_Vk_Hybrid_Error {
+	if rows <= 0 || width <= 0 || !executor.hadamard_enabled {
+		return .None
+	}
+	h := &executor.weights.cfg.hadamard
+	if h.block_size <= 0 || h.block_size > 512 || width % h.block_size != 0 {
+		return .Unsupported_Weights
+	}
+	signs := qwen4_vk_hybrid_hadamard_sign_buffer(executor, width)
+	if signs == nil {
+		return .Unsupported_Weights
+	}
+	byte_len := u64(rows * width) * size_of(f32)
+	if src_offset + byte_len > src.size || dst_offset + byte_len > dst.size {
+		return .Invalid_Argument
+	}
+	pipeline := &executor.pipelines.hadamard
+	vk.cmd_bind_pipeline(command, pipeline)
+	if pipeline.push_descriptors {
+		ranges := [3]vk.Buffer_Range{
+			{buffer = src, offset = src_offset, size = byte_len},
+			{buffer = dst, offset = dst_offset, size = byte_len},
+			{buffer = signs},
+		}
+		if err := vk.cmd_push_descriptor_ranges(command, pipeline, ranges[:]); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	} else {
+		if fallback_set == 0 {
+			return .Unsupported_Device
+		}
+		qwen4_vk_hybrid_bind_set(command, pipeline, fallback_set)
+	}
+	params := vk.Hadamard_Params{
+		rows       = u32(rows),
+		width      = u32(width),
+		block_size = u32(h.block_size),
+		sign_mode  = qwen4_hadamard_sign_mode_u32(h),
+	}
+	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_dispatch(command, u32(width / h.block_size), u32(rows), 1)
 	return .None
 }
 
@@ -5295,6 +5487,9 @@ qwen4_vk_hybrid_create_descriptor_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 	if executor.trunk_enabled {
 		set_count += u64(len(executor.layers))*32 + 12
 	}
+	if executor.hadamard_enabled {
+		set_count += 4
+	}
 	// Descriptors are budgeted at the widest set (the 16-binding QSA set);
 	// over-provisioning the arena is cheaper than auditing every set shape.
 	if set_count == 0 || set_count > u64(max(u32)) || set_count*16 > u64(max(u32)) {
@@ -5401,6 +5596,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 	// same push range, so the set layouts are identically defined and one set is
 	// valid for whichever quantized pipeline the block's dtype selects.
 	layout_pipeline := &executor.pipelines.gemv[int(Qwen4_Vk_Hybrid_Gemv.Q4_K)]
+	routed_in := &executor.buffers.moe_input if executor.hadamard_enabled else &executor.buffers.input
 	for slab_index in 0 ..< len(executor.slabs) {
 		slab := &executor.slabs[slab_index]
 		class := qwen4_slab_pool(executor, slab_index)
@@ -5408,7 +5604,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 		buffer := &executor.slab_pool[slab.chunk]
 		gate_ranges := [3]vk.Buffer_Range{
 			{buffer = buffer, offset = offset, size = class.gate_capacity},
-			{buffer = &executor.buffers.input},
+			{buffer = routed_in},
 			{buffer = &executor.buffers.expert_gate},
 		}
 		gate_set, gate_err := qwen4_vk_hybrid_bind_ranges(executor, &executor.descriptors, layout_pipeline, gate_ranges[:])
@@ -5418,7 +5614,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 		slab.gate = gate_set
 		up_ranges := [3]vk.Buffer_Range{
 			{buffer = buffer, offset = offset+class.up_offset, size = class.up_capacity},
-			{buffer = &executor.buffers.input},
+			{buffer = routed_in},
 			{buffer = &executor.buffers.expert_up},
 		}
 		up_set, up_err := qwen4_vk_hybrid_bind_ranges(executor, &executor.descriptors, layout_pipeline, up_ranges[:])
@@ -5452,6 +5648,37 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 				return slot_err
 			}
 			slab.down_slots[batch_slot] = slot_set
+		}
+	}
+	if executor.hadamard_enabled && !executor.pipelines.hadamard.push_descriptors {
+		cfg := &executor.weights.cfg
+		in_signs := qwen4_vk_hybrid_hadamard_sign_buffer(executor, cfg.embedding_length)
+		if in_signs == nil {
+			return .Unsupported_Weights
+		}
+		in_ranges := [3]vk.Buffer_Range{
+			{buffer = &executor.buffers.input},
+			{buffer = &executor.buffers.moe_input},
+			{buffer = in_signs},
+		}
+		qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hadamard, &executor.hadamard_input_set, in_ranges[:]) or_return
+		if qwen4_hadamard_any_down(&cfg.hadamard) {
+			down_signs := qwen4_vk_hybrid_hadamard_sign_buffer(executor, cfg.expert_ff_len)
+			if down_signs == nil {
+				return .Unsupported_Weights
+			}
+			batched_ranges := [3]vk.Buffer_Range{
+				{buffer = &executor.buffers.batched_swiglu},
+				{buffer = &executor.buffers.batched_swiglu},
+				{buffer = down_signs},
+			}
+			qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hadamard, &executor.hadamard_batched_swiglu_set, batched_ranges[:]) or_return
+			exp_ranges := [3]vk.Buffer_Range{
+				{buffer = &executor.buffers.expert_swiglu},
+				{buffer = &executor.buffers.expert_swiglu},
+				{buffer = down_signs},
+			}
+			qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hadamard, &executor.hadamard_expert_swiglu_set, exp_ranges[:]) or_return
 		}
 	}
 	if err := qwen4_vk_hybrid_create_batched_descriptors(executor); err != .None {
@@ -5500,9 +5727,10 @@ qwen4_vk_hybrid_create_batched_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Ex
 	if !any_layer {
 		return .None
 	}
+	routed_in := &executor.buffers.moe_input if executor.hadamard_enabled else &executor.buffers.input
 	qwen4_vk_hybrid_bind_batched_sets(
 		executor, &executor.descriptors, executor.batched_sets,
-		&executor.buffers.input, &executor.buffers.expert_outputs,
+		routed_in, &executor.buffers.expert_outputs,
 	) or_return
 	executor.batched_experts = true
 	return .None
@@ -6006,7 +6234,7 @@ qwen4_vk_hybrid_create_buffer :: proc(
 
 @(private)
 qwen4_vk_hybrid_destroy_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
-	buffers := [15]^vk.Buffer{
+	buffers := [17]^vk.Buffer{
 		&executor.buffers.input,
 		&executor.buffers.router_logits,
 		&executor.buffers.selected_ids,
@@ -6022,6 +6250,8 @@ qwen4_vk_hybrid_destroy_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 		&executor.buffers.output,
 		&executor.buffers.batched_swiglu,
 		&executor.buffers.batched_table,
+		&executor.buffers.moe_input,
+		&executor.buffers.hadamard_dummy_signs,
 	}
 	for &buffer in buffers {
 		vk.destroy_buffer(&executor.ctx, buffer)

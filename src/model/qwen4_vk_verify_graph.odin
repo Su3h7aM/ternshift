@@ -276,6 +276,14 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, &command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
 	vk.cmd_barrier_compute(&command)
+	if qwen4_hadamard_layer_down(&executor.weights.cfg.hadamard, layer) {
+		cfg := &executor.weights.cfg
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, &command, &executor.buffers.batched_swiglu, &executor.buffers.batched_swiglu,
+			0, 0, tokens*cfg.expert_used_count, cfg.expert_ff_len, executor.hadamard_batched_swiglu_set,
+		) or_return
+		vk.cmd_barrier_compute(&command)
+	}
 	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, &command, layer, tokens) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return

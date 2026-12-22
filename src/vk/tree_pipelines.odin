@@ -13,6 +13,7 @@ ATTN_GQA_PREFILL_TREE_DIM128_SHADER :: "attn_gqa_prefill_tree_dim128.spv"
 ATTN_GQA_PREFILL_TREE_TYPED_SHADER :: "attn_gqa_prefill_tree_typed.spv"
 SHORTCONV_TREE_SHADER :: "shortconv_tree.spv"
 SHORTCONV_COMMIT_SHADER :: "shortconv_commit.spv"
+HADAMARD_BLOCK_SHADER :: "hadamard_block.spv"
 
 DFLASH2_DYN_CONV_BINDINGS :: 4
 DFLASH2_TOP16_LSE_BINDINGS :: 2
@@ -20,6 +21,7 @@ QK_NORM_ROPE_TREE_BINDINGS :: 9
 ATTN_GQA_TREE_BINDINGS :: 8
 SHORTCONV_TREE_BINDINGS :: 5
 SHORTCONV_COMMIT_BINDINGS :: 3
+HADAMARD_BLOCK_BINDINGS :: 3
 
 // DFlash2_Dyn_Conv_Params mirrors DynConvParams in shaders/kernels/dflash.bento.
 // Bindings: 0 x, 1 kc, 2 base, 3 out.
@@ -103,12 +105,23 @@ Shortconv_Commit_Params :: struct #packed {
 	l_cache:  u32,
 }
 
+// Hadamard_Params mirrors HadamardParams in shaders/kernels/norm_scalar.bento.
+// Bindings: 0 src, 1 dst (may alias src), 2 signs.
+// Dispatch: (width / block_size, rows, 1).
+Hadamard_Params :: struct #packed {
+	rows:       u32,
+	width:      u32,
+	block_size: u32,
+	sign_mode:  u32,
+}
+
 #assert(size_of(DFlash2_Dyn_Conv_Params) == 20)
 #assert(size_of(DFlash2_Top16_Lse_Params) == 16)
 #assert(size_of(Qk_Norm_Rope_Tree_Params) == 48)
 #assert(size_of(Attn_Gqa_Tree_Params) == 72)
 #assert(size_of(Shortconv_Tree_Params) == 12)
 #assert(size_of(Shortconv_Commit_Params) == 12)
+#assert(size_of(Hadamard_Params) == 16)
 
 // Tree_Pipelines groups the compute pipelines used by DFlash2 drafting and
 // LFM3 tree verification.
@@ -236,5 +249,15 @@ create_shortconv_commit_pipeline :: proc(ctx: ^Compute_Context) -> (Compute_Pipe
 		SHORTCONV_COMMIT_SHADER,
 		SHORTCONV_COMMIT_BINDINGS,
 		u32(size_of(Shortconv_Commit_Params)),
+	)
+}
+
+create_hadamard_block_pipeline :: proc(ctx: ^Compute_Context, push_descriptors := false) -> (Compute_Pipeline, Vk_Error) {
+	return create_compute_pipeline(
+		ctx,
+		HADAMARD_BLOCK_SHADER,
+		HADAMARD_BLOCK_BINDINGS,
+		u32(size_of(Hadamard_Params)),
+		push_descriptors = push_descriptors,
 	)
 }

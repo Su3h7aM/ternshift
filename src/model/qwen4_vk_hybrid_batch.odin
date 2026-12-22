@@ -372,6 +372,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	inject_b:       vk.Buffer,
 	attn_mixed_b:   vk.Buffer,
 	ffn_mixed_b:    vk.Buffer,
+	moe_mixed_rot_b: vk.Buffer,
 	layer_out_b:    vk.Buffer,
 	gdn_conv_in_b:  vk.Buffer,
 	gdn_beta_b:     vk.Buffer,
@@ -485,6 +486,8 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	hc_silu_set:    vulkan.DescriptorSet,
 	moe_swiglu_set: vulkan.DescriptorSet,
 	sh_swiglu_set:  vulkan.DescriptorSet,
+	hadamard_mixed_set: vulkan.DescriptorSet,
+	hadamard_sw_set:    vulkan.DescriptorSet,
 	argmax_groups:  int,
 	// Host scratch.
 	max_tokens:    int,
@@ -694,6 +697,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		buffers := [?]^vk.Buffer{
 			&batch.res_b, &batch.normed_down_b, &batch.normed_mix_b, &batch.gate_b,
 			&batch.proj_low_b, &batch.inject_b, &batch.attn_mixed_b, &batch.ffn_mixed_b,
+			&batch.moe_mixed_rot_b,
 			&batch.gdn_conv_in_b, &batch.gdn_beta_b, &batch.gdn_out_b, &batch.res_read_b,
 			&batch.k_buf_b, &batch.v_buf_b, &batch.idx_q_b, &batch.idx_k_b,
 			&batch.ple_gates_b, &batch.ple_emb_b, &batch.ffn_read_b, &batch.logits_b,
@@ -1150,6 +1154,11 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 			return err
 		}
 	}
+	if executor.hadamard_enabled {
+		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.moe_mixed_rot_b, u64(width*max_tok)*size_of(f32), dev); err != .None {
+			return err
+		}
+	}
 	// Phase aliases: PLE scratch rides the pre-mix scratch (the PLE block
 	// finishes before the attention pre-mix in the same submission), and the
 	// width row cycles through attn_mixed (PLE value, attention mix, core
@@ -1384,7 +1393,8 @@ qwen4_vk_hybrid_batch_create_grouped_sets :: proc(executor: ^Qwen4_Vk_Hybrid_Exe
 			weights = &executor.slab_pool[chunk]
 		}
 		for projection in 0 ..< 3 {
-			act := projection == 2 ? &batch.moe_sw_b : &batch.ffn_mixed_b
+			routed_in := &batch.moe_mixed_rot_b if executor.hadamard_enabled else &batch.ffn_mixed_b
+			act := projection == 2 ? &batch.moe_sw_b : routed_in
 			out := projection == 0 ? &batch.moe_gate_b : (projection == 1 ? &batch.moe_up_b : &batch.moe_out_b)
 			for slot in 0 ..< 2 {
 				ranges := [5]vk.Buffer_Range{
@@ -1982,6 +1992,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 		executor.allocator,
 		loc,
 		cfg.expert_used_count,
+		enable_hadamard = executor.hadamard_enabled,
 	) {
 		return .Out_Of_Memory
 	}
@@ -2062,9 +2073,42 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 			return .Out_Of_Memory
 		}
 		batch.batched_slots = batched_slots
+		routed_in := &batch.moe_mixed_rot_b if executor.hadamard_enabled else &batch.ffn_mixed_b
 		qwen4_vk_hybrid_bind_batched_sets(
-			executor, &batch.descriptors, batch.batched_sets, &batch.ffn_mixed_b, &batch.moe_out_b,
+			executor, &batch.descriptors, batch.batched_sets, routed_in, &batch.moe_out_b,
 		) or_return
+	}
+	if executor.hadamard_enabled && !executor.pipelines.hadamard.push_descriptors {
+		in_signs := qwen4_vk_hybrid_hadamard_sign_buffer(executor, cfg.embedding_length)
+		if in_signs == nil {
+			return .Unsupported_Weights
+		}
+		mixed_ranges := [3]vk.Buffer_Range{
+			qwen4_vk_hybrid_batch_whole(&batch.ffn_mixed_b),
+			qwen4_vk_hybrid_batch_whole(&batch.moe_mixed_rot_b),
+			qwen4_vk_hybrid_batch_whole(in_signs),
+		}
+		mixed_set, mixed_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hadamard, mixed_ranges[:])
+		if mixed_err != .None {
+			return mixed_err
+		}
+		batch.hadamard_mixed_set = mixed_set
+		if qwen4_hadamard_any_down(&cfg.hadamard) {
+			down_signs := qwen4_vk_hybrid_hadamard_sign_buffer(executor, cfg.expert_ff_len)
+			if down_signs == nil {
+				return .Unsupported_Weights
+			}
+			sw_ranges := [3]vk.Buffer_Range{
+				qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
+				qwen4_vk_hybrid_batch_whole(&batch.moe_sw_b),
+				qwen4_vk_hybrid_batch_whole(down_signs),
+			}
+			sw_set, sw_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.hadamard, sw_ranges[:])
+			if sw_err != .None {
+				return sw_err
+			}
+			batch.hadamard_sw_set = sw_set
+		}
 	}
 	if executor.ctx.compute_timestamp_bits > 0 {
 		last_result := executor.ctx.last_result
@@ -3572,7 +3616,11 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 		expert := int(bucket.expert_id)
 		for entry_index in 0 ..< count {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
-			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_in_b, u64(entry_index*width)*size_of(f32), &executor.buffers.input, 0, u64(width)*size_of(f32))
+			if executor.hadamard_enabled {
+				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_mixed_rot_b, u64(entry_index*width)*size_of(f32), &executor.buffers.moe_input, 0, u64(width)*size_of(f32))
+			} else {
+				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_in_b, u64(entry_index*width)*size_of(f32), &executor.buffers.input, 0, u64(width)*size_of(f32))
+			}
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, gate_kernel, slab_data.gate, ff, width, 0); err != .None {
 				return err
@@ -3597,6 +3645,13 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			vk.cmd_barrier_compute(command)
 			qwen4_vk_hybrid_dispatch_swiglu(executor, command, ff)
 			vk.cmd_barrier_compute(command)
+			if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+				qwen4_vk_hybrid_dispatch_hadamard(
+					executor, command, &executor.buffers.expert_swiglu, &executor.buffers.expert_swiglu,
+					0, 0, 1, ff, executor.hadamard_expert_swiglu_set,
+				) or_return
+				vk.cmd_barrier_compute(command)
+			}
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, down_kernel, slab_data.down, width, ff, 0); err != .None {
 				return err
 			}
@@ -3632,12 +3687,13 @@ qwen4_vk_hybrid_batch_gather_bucket_rows :: proc(
 	entries := batch.routes.entries[int(bucket.offset):][:int(bucket.count)]
 	row_bytes := vulkan.DeviceSize(width)*size_of(f32)
 	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
+	src_buf := &batch.moe_mixed_rot_b if batch.moe_mixed_rot_b.handle != 0 else &batch.ffn_mixed_b
 	for start := 0; start < len(entries); start += len(regions) {
 		part := entries[start:min(start+len(regions), len(entries))]
 		for entry, index in part {
 			regions[index] = {vulkan.DeviceSize(entry.token_idx)*row_bytes, vulkan.DeviceSize(start+index)*row_bytes, row_bytes}
 		}
-		vulkan.CmdCopyBuffer(command.buffer, batch.ffn_mixed_b.handle, batch.moe_in_b.handle, u32(len(part)), &regions[0])
+		vulkan.CmdCopyBuffer(command.buffer, src_buf.handle, batch.moe_in_b.handle, u32(len(part)), &regions[0])
 	}
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 }
@@ -3698,6 +3754,13 @@ qwen4_vk_hybrid_batch_record_expert_bucket :: proc(
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
 	vk.cmd_barrier_compute(command)
+	if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, command, &batch.moe_sw_b, &batch.moe_sw_b,
+			0, 0, count, ff, batch.hadamard_sw_set,
+		) or_return
+		vk.cmd_barrier_compute(command)
+	}
 	if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, down_kernel, sets.down, width, ff, count); err != .None {
 		return err
 	}
@@ -3829,7 +3892,7 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 	if indexed {
 		return qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
-			executor, batch, command, bucket, gpu_offset,
+			executor, batch, command, layer, bucket, gpu_offset,
 			gate_kernel, up_kernel, down_kernel, batch.offload_indexed[0],
 		)
 	}
@@ -4232,6 +4295,10 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 			part := [1]Qwen4_Vk_Hybrid_Batched_Group{{group.chunk, group.first+offset, min(row_limit, group.count-offset)}}
 			qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, part[:]) or_return
 			vk.cmd_barrier_compute(&command)
+			if qwen4_hadamard_layer_down(&executor.weights.cfg.hadamard, layer) {
+				qwen4_vk_hybrid_batch_hadamard_batched_slots(executor, &command, part[0].first, part[0].count) or_return
+				vk.cmd_barrier_compute(&command)
+			}
 			qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, part[:]) or_return
 			if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); submit_err != .None {
 				return qwen4_vk_hybrid_vk_failure(executor, submit_err)
@@ -4317,6 +4384,7 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	layout: ^Qwen4_Slab_Layout,
 	command: ^vk.Command,
+	slot_layer: int,
 	slot: int,
 	wave: []Qwen4_Vk_Hybrid_Grouped_Entry,
 	kernels: Qwen4_Vk_Hybrid_Grouped_Kernels,
@@ -4413,6 +4481,13 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, wave_rows*ff)
 	vk.cmd_barrier_compute(command)
+	if qwen4_hadamard_layer_down(&cfg.hadamard, slot_layer) {
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, command, &batch.moe_sw_b, &batch.moe_sw_b,
+			0, 0, wave_rows, ff, batch.hadamard_sw_set,
+		) or_return
+		vk.cmd_barrier_compute(command)
+	}
 	dispatch(executor, batch, command, slot, 2, kernels.down, width, ff, chunk_ranges[2], sets)
 	executor.counters.prefill_grouped_gemm_rows += u64(wave_rows)
 	if executor.profile_enabled {
@@ -4527,7 +4602,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 				command := qwen4_vk_hybrid_batch_wait_and_begin_expert(executor, slot, layer) or_return
 				defer vk.cmd_abandon_reuse(&command)
 				qwen4_vk_hybrid_barrier_all(&command)
-				qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, qwen4_layer_slab(executor, layer), &command, slot_index, wave[:], grouped_kernels, batch.grouped_sets[:len(executor.slab_pool)]) or_return
+				qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, qwen4_layer_slab(executor, layer), &command, layer, slot_index, wave[:], grouped_kernels, batch.grouped_sets[:len(executor.slab_pool)]) or_return
 				if err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); err != .None {
 					return qwen4_vk_hybrid_vk_failure(executor, err)
 				}
@@ -4692,7 +4767,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		qwen4_vk_hybrid_barrier_all(&command)
 		if wave_count >= 2 {
 			qwen4_vk_hybrid_batch_record_grouped_wave(
-				executor, batch, &executor.scratch_layout, &command, slot_index, wave[:wave_count], grouped_kernels, batch.grouped_sets[len(executor.slab_pool):],
+				executor, batch, &executor.scratch_layout, &command, layer, slot_index, wave[:wave_count], grouped_kernels, batch.grouped_sets[len(executor.slab_pool):],
 			) or_return
 			gpu_offset += wave_rows
 		}
@@ -4703,7 +4778,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 			if !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
 			   qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, int(bucket.count)) {
 				qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
-					executor, batch, &command, bucket, gpu_offset,
+					executor, batch, &command, layer, bucket, gpu_offset,
 					gate_kernel, up_kernel, down_kernel, batch.offload_indexed[s],
 				) or_return
 			} else {
@@ -4854,6 +4929,7 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 		&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool,
 		job.route_partials, sparse_routes = job.sparse_routes,
 		lora = &executor.lora.host_adapter if qwen4_vk_lora_layer_expert_active(&executor.lora, job.layer) else nil,
+		hadamard = &executor.weights.cfg.hadamard,
 	)
 	job.end = time.tick_now()
 }
@@ -5009,6 +5085,13 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 			groups := qwen4_vk_hybrid_prepare_batched_experts(executor, layer, batched_slabs, batched_slots, cfg.expert_used_count) or_return
 			qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, groups) or_return
 			vk.cmd_barrier_compute(&command)
+			if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+				qwen4_vk_hybrid_dispatch_hadamard(
+					executor, &command, &executor.buffers.batched_swiglu, &executor.buffers.batched_swiglu,
+					0, 0, moe.resident_entries, cfg.expert_ff_len, executor.hadamard_batched_swiglu_set,
+				) or_return
+				vk.cmd_barrier_compute(&command)
+			}
 			qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, groups) or_return
 			gpu_offset = moe.resident_entries
 		} else {
@@ -5290,6 +5373,21 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, ffn_mixer, tokens) or_return
 	if qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) {
 		qwen4_vk_hybrid_batch_record_route(executor, batch, command, layer, tokens) or_return
+	}
+	if executor.hadamard_enabled {
+		cfg := &executor.weights.cfg
+		vk.cmd_barrier_compute(command)
+		if qwen4_hadamard_layer_gate_up(&cfg.hadamard, layer) {
+			qwen4_vk_hybrid_dispatch_hadamard(
+				executor, command, &batch.ffn_mixed_b, &batch.moe_mixed_rot_b,
+				0, 0, tokens, cfg.embedding_length, batch.hadamard_mixed_set,
+			) or_return
+		} else {
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.ffn_mixed_b, 0, &batch.moe_mixed_rot_b, 0, u64(tokens*cfg.embedding_length)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+		}
+		vk.cmd_barrier_compute(command)
 	}
 	return .None
 }
@@ -6457,17 +6555,18 @@ qwen4_vk_hybrid_batch_make_offload_indexed_sets :: proc(
 	if layout == nil || batch.row_ids_b.handle == 0 {
 		return .None
 	}
+	routed_in := &batch.moe_mixed_rot_b if executor.hadamard_enabled else &batch.ffn_mixed_b
 	for scratch_slot in 0 ..< batch.offload_scratch_slots {
 		offset := u64(scratch_slot)*executor.slab_stride
 		gate := [4]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_range(&batch.offload_scratch, offset, executor.gate_capacity),
-			qwen4_vk_hybrid_batch_whole(&batch.ffn_mixed_b),
+			qwen4_vk_hybrid_batch_whole(routed_in),
 			qwen4_vk_hybrid_batch_whole(&batch.moe_gate_b),
 			qwen4_vk_hybrid_batch_whole(&batch.row_ids_b),
 		}
 		up := [4]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_range(&batch.offload_scratch, offset+executor.up_offset, executor.up_capacity),
-			qwen4_vk_hybrid_batch_whole(&batch.ffn_mixed_b),
+			qwen4_vk_hybrid_batch_whole(routed_in),
 			qwen4_vk_hybrid_batch_whole(&batch.moe_up_b),
 			qwen4_vk_hybrid_batch_whole(&batch.row_ids_b),
 		}
@@ -6526,11 +6625,62 @@ qwen4_vk_hybrid_batch_dispatch_gemm_indexed :: proc(
 // the indexed GEMMs: gate and up read the bucket's token rows from
 // `ffn_mixed_b` by route entry, and down writes its rows straight to
 // `moe_out_b` at `gpu_offset`. No transfer touches the bucket.
+// qwen4_vk_hybrid_batch_hadamard_batched_slots transforms the unique
+// `batched_swiglu` rows owned by `executor.batched_entries[first:][:count]`
+// in-place exactly once, coalesced into contiguous row runs.
+@(private)
+qwen4_vk_hybrid_batch_hadamard_batched_slots :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	command: ^vk.Command,
+	first, count: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if count <= 0 {
+		return .None
+	}
+	if count > QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS {
+		return .Invalid_Argument
+	}
+	slots: [QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS]int
+	for i in 0 ..< count {
+		slots[i] = int(executor.batched_entries[first+i].slot)
+	}
+	slice.sort(slots[:count])
+	ff := executor.weights.cfg.expert_ff_len
+	row_bytes := u64(executor.slot_stride) * size_of(f32)
+	run_start := slots[0]
+	run_end := run_start + 1
+	for i in 1 ..< count {
+		s := slots[i]
+		if s == run_end - 1 {
+			continue
+		}
+		if s == run_end {
+			run_end += 1
+			continue
+		}
+		off := u64(run_start) * row_bytes
+		fallback := executor.hadamard_batched_swiglu_set if run_start == 0 else 0
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, command, &executor.buffers.batched_swiglu, &executor.buffers.batched_swiglu,
+			off, off, run_end - run_start, ff, fallback,
+		) or_return
+		run_start = s
+		run_end = s + 1
+	}
+	off := u64(run_start) * row_bytes
+	fallback := executor.hadamard_batched_swiglu_set if run_start == 0 else 0
+	return qwen4_vk_hybrid_dispatch_hadamard(
+		executor, command, &executor.buffers.batched_swiglu, &executor.buffers.batched_swiglu,
+		off, off, run_end - run_start, ff, fallback,
+	)
+}
+
 @(private)
 qwen4_vk_hybrid_batch_record_expert_bucket_indexed :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	command: ^vk.Command,
+	layer: int,
 	bucket: Qwen4_Route_Bucket,
 	gpu_offset: int,
 	gate_kernel, up_kernel, down_kernel: Qwen4_Vk_Hybrid_Gemv,
@@ -6545,6 +6695,13 @@ qwen4_vk_hybrid_batch_record_expert_bucket_indexed :: proc(
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.moe_swiglu_set, count*ff)
 	vk.cmd_barrier_compute(command)
+	if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, command, &batch.moe_sw_b, &batch.moe_sw_b,
+			0, 0, count, ff, batch.hadamard_sw_set,
+		) or_return
+		vk.cmd_barrier_compute(command)
+	}
 	qwen4_vk_hybrid_batch_dispatch_gemm_indexed(batch, command, down_kernel, sets.down, width, ff, count, batch.row_ids_identity, gpu_offset)
 	vk.cmd_barrier_compute(command)
 	return .None

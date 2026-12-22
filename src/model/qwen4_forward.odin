@@ -828,18 +828,46 @@ qwen4_moe_layer :: proc(
 	if !qwen4_router_finite(s.router_logits) {
 		return false
 	}
+	had := &cfg.hadamard
+	had_gate := qwen4_hadamard_layer_gate(had, layer)
+	had_up := qwen4_hadamard_layer_up(had, layer)
+	had_down := qwen4_hadamard_layer_down(had, layer)
+	signs_after := had.sign_mode == .Explicit_Post
+	moe_mixed := s.mixed
+	if had_gate || had_up {
+		in_signs, signs_ok := qwen4_hadamard_signs(had, width)
+		if !signs_ok {
+			return false
+		}
+		// `s.layer_out` is unused until the final copy from `s.routed`.
+		cpu.hadamard_apply(s.layer_out, s.mixed, width, had.block_size, in_signs, signs_after)
+		moe_mixed = s.layer_out
+	}
+	gate_in := moe_mixed if had_gate else s.mixed
+	up_in := moe_mixed if had_up else s.mixed
+	down_signs: []f32
+	if had_down {
+		ok_down: bool
+		down_signs, ok_down = qwen4_hadamard_signs(had, cfg.expert_ff_len)
+		if !ok_down {
+			return false
+		}
+	}
 	top := cpu.qwen4_moe_route(s.experts, s.expert_weights, s.router_logits, s.router_probs)
 	for slot in 0 ..< top {
 		expert := s.experts[slot]
 		gate := qwen4_expert_weight(block.ffn_gate_exps, expert, cfg.expert_ff_len)
 		up := qwen4_expert_weight(block.ffn_up_exps, expert, cfg.expert_ff_len)
-		cpu.mat_vec(s.expert_gate, gate, s.mixed, scratch, pool)
-		cpu.mat_vec(s.expert_up, up, s.mixed, scratch, pool)
-		if !lora_apply_expert_view(weights.lora, s.expert_gate, s.mixed, block.ffn_gate_exps, expert, 1) ||
-		   !lora_apply_expert_view(weights.lora, s.expert_up, s.mixed, block.ffn_up_exps, expert, 1) {
+		cpu.mat_vec(s.expert_gate, gate, gate_in, scratch, pool)
+		cpu.mat_vec(s.expert_up, up, up_in, scratch, pool)
+		if !lora_apply_expert_view(weights.lora, s.expert_gate, gate_in, block.ffn_gate_exps, expert, 1) ||
+		   !lora_apply_expert_view(weights.lora, s.expert_up, up_in, block.ffn_up_exps, expert, 1) {
 			return false
 		}
 		cpu.swiglu(s.expert_buf, s.expert_gate, s.expert_up)
+		if had_down {
+			cpu.hadamard_apply(s.expert_buf, s.expert_buf, cfg.expert_ff_len, had.block_size, down_signs, signs_after)
+		}
 		down := qwen4_expert_weight(block.ffn_down_exps, expert, width)
 		expert_output := s.expert_outputs[slot*width:(slot+1)*width]
 		cpu.mat_vec(expert_output, down, s.expert_buf, scratch, pool)

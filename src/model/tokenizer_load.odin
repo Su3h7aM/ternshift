@@ -107,7 +107,7 @@ tokenizer_pre_settings :: proc(pre: string) -> (kind: tokenizer.Pre_Type, ignore
 	switch pre {
 	case "lfm2":
 		return .Lfm2, true, true
-	case "qwen4":
+	case "qwen4", "qwen35":
 		return .Qwen4, true, true
 	case "inkling2":
 		return .Inkling2, true, true

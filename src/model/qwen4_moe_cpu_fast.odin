@@ -124,6 +124,7 @@ Qwen4_Moe_Cpu_Scratch :: struct {
 	route_present:      []u8,
 	worker_tile_arena:  []f32,
 	worker_tile_cap:    int,
+	hadamard_x:         []f32,
 	warm:               []u64,
 }
 
@@ -147,6 +148,7 @@ qwen4_moe_cpu_scratch_init :: proc(
 	loc := #caller_location,
 	route_slots := 0,
 	allocate_bucket_partials := true,
+	enable_hadamard := false,
 ) -> bool {
 	route_slots := route_slots if route_slots > 0 else max_experts
 	if ws == nil {
@@ -257,6 +259,13 @@ qwen4_moe_cpu_scratch_init :: proc(
 		}
 		built.bucket_partials = bucket_partials
 	}
+	if enable_hadamard {
+		hadamard_x, had_err := make([]f32, max_tokens*dim, allocator, loc)
+		if had_err != nil {
+			return false
+		}
+		built.hadamard_x = hadamard_x
+	}
 	route_present, present_err := make([]u8, max_tokens*route_slots, allocator, loc)
 	if present_err != nil {
 		return false
@@ -304,6 +313,9 @@ qwen4_moe_cpu_scratch_destroy :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, loc := #caller
 	}
 	if ws.worker_tile_arena != nil {
 		delete(ws.worker_tile_arena, allocator, loc)
+	}
+	if ws.hadamard_x != nil {
+		delete(ws.hadamard_x, allocator, loc)
 	}
 	if ws.warm != nil {
 		delete(ws.warm, allocator, loc)
@@ -391,6 +403,7 @@ qwen4_moe_cpu_decode :: proc(
 	out: []f32,
 	pool: ^tensor.Thread_Pool,
 	share_down_encoding: bool,
+	hadamard: ^Qwen4_Hadamard = nil,
 ) -> bool {
 	if ws == nil || block == nil || layer < 0 {
 		return false
@@ -416,6 +429,31 @@ qwen4_moe_cpu_decode :: proc(
 	}
 
 	x_row := x[:ws.dim]
+	had_gate_up := qwen4_hadamard_layer_gate_up(hadamard, layer)
+	had_down := qwen4_hadamard_layer_down(hadamard, layer)
+	down_signs: []f32
+	down_block_size := 0
+	down_signs_after := false
+	if had_gate_up {
+		if len(ws.hadamard_x) < ws.dim {
+			return false
+		}
+		in_signs, signs_ok := qwen4_hadamard_signs(hadamard, ws.dim)
+		if !signs_ok {
+			return false
+		}
+		cpu.hadamard_apply(ws.hadamard_x[:ws.dim], x_row, ws.dim, hadamard.block_size, in_signs, hadamard.sign_mode == .Explicit_Post)
+		x_row = ws.hadamard_x[:ws.dim]
+	}
+	if had_down {
+		ok_down: bool
+		down_signs, ok_down = qwen4_hadamard_signs(hadamard, ws.ff)
+		if !ok_down {
+			return false
+		}
+		down_block_size = hadamard.block_size
+		down_signs_after = hadamard.sign_mode == .Explicit_Post
+	}
 	encode_err := cpu.mat_vec_prepare_pair(
 		x_row, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch,
 	)
@@ -423,10 +461,10 @@ qwen4_moe_cpu_decode :: proc(
 		return false
 	}
 	if len(refs) >= QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN {
-		workers_used := qwen4_moe_cpu_run_decode_single(ws, block, x_row, refs, pool)
+		workers_used := qwen4_moe_cpu_run_decode_single(ws, block, x_row, refs, pool, had_down, down_block_size, down_signs, down_signs_after)
 		qwen4_moe_cpu_combine(ws, out, workers_used)
 	} else {
-		qwen4_moe_cpu_run_decode_tiled(ws, block, x_row, refs, out, pool, share_down_encoding)
+		qwen4_moe_cpu_run_decode_tiled(ws, block, x_row, refs, out, pool, share_down_encoding, had_down, down_block_size, down_signs, down_signs_after)
 	}
 	return true
 }
@@ -468,6 +506,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 	all_routes_on_cpu := false,
 	sparse_routes := false,
 	lora: ^LoRA_Adapter = nil,
+	hadamard: ^Qwen4_Hadamard = nil,
 ) -> bool {
 	if ws == nil || block == nil || routes == nil || layer < 0 {
 		return false
@@ -508,13 +547,41 @@ qwen4_moe_cpu_run_buckets :: proc(
 	if !sparse_routes && !all_routes_on_cpu {
 		mem.zero_slice(partials)
 	}
+	moe_x := x
+	had_gate_up := qwen4_hadamard_layer_gate_up(hadamard, layer)
+	had_down := qwen4_hadamard_layer_down(hadamard, layer)
+	down_signs: []f32
+	down_block_size := 0
+	down_signs_after := false
+	if had_gate_up {
+		needed := token_count*ws.dim
+		if len(ws.hadamard_x) < needed {
+			return false
+		}
+		in_signs, signs_ok := qwen4_hadamard_signs(hadamard, ws.dim)
+		if !signs_ok {
+			return false
+		}
+		cpu.hadamard_apply(ws.hadamard_x[:needed], x[:needed], ws.dim, hadamard.block_size, in_signs, hadamard.sign_mode == .Explicit_Post)
+		moe_x = ws.hadamard_x[:needed]
+	}
+	if had_down {
+		ok_down: bool
+		down_signs, ok_down = qwen4_hadamard_signs(hadamard, ws.ff)
+		if !ok_down {
+			return false
+		}
+		down_block_size = hadamard.block_size
+		down_signs_after = hadamard.sign_mode == .Explicit_Post
+	}
 	prepared := cpu.mat_mul_prepare_rows(
-		x, token_count, ws.dim, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch, pool,
+		moe_x, token_count, ws.dim, block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, &ws.batch_in_scratch, pool,
 	) == .None
 	job := Qwen4_Moe_Cpu_Buckets_Job {
-		ws = ws, block = block, routes = routes, x = x,
+		ws = ws, block = block, routes = routes, x = moe_x,
 		token_count = token_count, units = min(len(routes.cpu_buckets), workers),
 		route_partials = partials, prepared = prepared, lora = lora,
+		had_down = had_down, down_block_size = down_block_size, down_signs = down_signs, down_signs_after = down_signs_after,
 	}
 	pool_threads := pool.num_threads if job.units > 0 && pool != nil else 0
 	if len(routes.cpu_buckets) < pool_threads {
@@ -632,8 +699,12 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 	route_partials: []f32,
 	pool:           ^tensor.Thread_Pool,
 	next_bucket:    int,
-	prepared:       bool,
-	lora:           ^LoRA_Adapter,
+	prepared:         bool,
+	lora:             ^LoRA_Adapter,
+	had_down:         bool,
+	down_block_size:  int,
+	down_signs:       []f32,
+	down_signs_after: bool,
 }
 
 @(private)
@@ -711,6 +782,9 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						_ = lora_apply_expert_view(job.lora, worker.up[:ff], row, job.block.ffn_up_exps, expert, 1)
 					}
 					cpu.swiglu(worker.swiglu, worker.gate, worker.up)
+					if job.had_down {
+						cpu.hadamard_apply(worker.swiglu, worker.swiglu, ff, job.down_block_size, job.down_signs, job.down_signs_after)
+					}
 					cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch, job.pool)
 					if job.lora != nil {
 						_ = lora_apply_expert_view(job.lora, worker.down[:dim], worker.swiglu[:ff], job.block.ffn_down_exps, expert, 1)
@@ -767,6 +841,12 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						worker.tile_up[k*ff:][:ff],
 					)
 				}
+				if job.had_down {
+					cpu.hadamard_apply(
+						worker.tile_swiglu[:valid*ff], worker.tile_swiglu[:valid*ff],
+						ff, job.down_block_size, job.down_signs, job.down_signs_after,
+					)
+				}
 				cpu.mat_mul(worker.tile_down[:valid*dim], down, worker.tile_swiglu[:valid*ff], valid, &worker.scratch, job.pool)
 				if job.lora != nil {
 					_ = lora_apply_expert_view(
@@ -792,14 +872,22 @@ qwen4_moe_cpu_run_decode_single :: proc(
 	x: []f32,
 	refs: []Qwen4_Moe_Cpu_Expert_Ref,
 	pool: ^tensor.Thread_Pool,
+	had_down := false,
+	down_block_size := 0,
+	down_signs: []f32 = nil,
+	down_signs_after := false,
 ) -> int {
 	units := min(len(refs), ws.threads)
 	job := Qwen4_Moe_Cpu_Decode_Job {
-		ws    = ws,
-		block = block,
-		x     = x,
-		refs  = refs,
-		units = units,
+		ws               = ws,
+		block            = block,
+		x                = x,
+		refs             = refs,
+		units            = units,
+		had_down         = had_down,
+		down_block_size  = down_block_size,
+		down_signs       = down_signs,
+		down_signs_after = down_signs_after,
 	}
 	tensor.parallel_for(pool, units, rawptr(&job), qwen4_moe_cpu_decode_body)
 	return units
@@ -819,6 +907,10 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 	out: []f32,
 	pool: ^tensor.Thread_Pool,
 	share_down_encoding: bool,
+	had_down := false,
+	down_block_size := 0,
+	down_signs: []f32 = nil,
+	down_signs_after := false,
 ) {
 	// Enough row parts that every worker has one, but never more parts than
 	// the expert has hidden rows.
@@ -840,6 +932,13 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 		split = split,
 	}
 	tensor.parallel_for(pool, slots, rawptr(&gate_job), qwen4_moe_cpu_gate_body)
+
+	if had_down {
+		for expert_slot in 0 ..< len(refs) {
+			row := ws.expert_swiglu[expert_slot*ws.ff:][:ws.ff]
+			cpu.hadamard_apply(row, row, ws.ff, down_block_size, down_signs, down_signs_after)
+		}
+	}
 
 	down_dtype := block.ffn_down_exps.dtype
 	down_kind, _ := cpu.activation_kind(down_dtype)
@@ -867,11 +966,15 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 // each stream the experts whose index matches their slot modulo `units`.
 @(private)
 Qwen4_Moe_Cpu_Decode_Job :: struct {
-	ws:    ^Qwen4_Moe_Cpu_Scratch,
-	block: ^Qwen4_Block_Weights,
-	x:     []f32,
-	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
-	units: int,
+	ws:               ^Qwen4_Moe_Cpu_Scratch,
+	block:            ^Qwen4_Block_Weights,
+	x:                []f32,
+	refs:             []Qwen4_Moe_Cpu_Expert_Ref,
+	units:            int,
+	had_down:         bool,
+	down_block_size:  int,
+	down_signs:       []f32,
+	down_signs_after: bool,
 }
 
 // qwen4_moe_cpu_decode_body streams whole experts, one per worker, and folds
@@ -895,6 +998,9 @@ qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
 			}
 			cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, job.x, &ws.batch_in_scratch)
 			cpu.swiglu(worker.swiglu, worker.gate, worker.up)
+			if job.had_down {
+				cpu.hadamard_apply(worker.swiglu, worker.swiglu, ff, job.down_block_size, job.down_signs, job.down_signs_after)
+			}
 			cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch)
 			weight := ref.weight
 			for value, channel in worker.down {

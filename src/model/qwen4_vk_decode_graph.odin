@@ -267,9 +267,10 @@ qwen4_vk_decode_graph_init :: proc(
 		); stream_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, stream_err)
 		}
+		routed_in := &executor.buffers.moe_input if executor.hadamard_enabled else &executor.buffers.input
 		gate_up_ranges := [4]vk.Buffer_Range{
 			{buffer = &graph.stream_scratch},
-			{buffer = &executor.buffers.input},
+			{buffer = routed_in},
 			{buffer = &executor.buffers.batched_swiglu},
 			{buffer = &executor.buffers.batched_table},
 		}
@@ -758,6 +759,19 @@ qwen4_vk_decode_graph_record_stream_experts :: proc(
 	}
 	vk.cmd_barrier_compute_to_indirect(&command)
 	qwen4_vk_hybrid_barrier_all(&command)
+	if executor.hadamard_enabled {
+		if qwen4_hadamard_layer_gate_up(&cfg.hadamard, layer) {
+			qwen4_vk_hybrid_dispatch_hadamard(
+				executor, &command, &executor.buffers.input, &executor.buffers.moe_input,
+				0, 0, 1, cfg.embedding_length, executor.hadamard_input_set,
+			) or_return
+		} else {
+			qwen4_vk_hybrid_cmd_copy_begin(&command)
+			qwen4_vk_hybrid_cmd_copy_raw(&command, &executor.buffers.input, 0, &executor.buffers.moe_input, 0, u64(cfg.embedding_length)*size_of(f32))
+			qwen4_vk_hybrid_cmd_copy_end(&command, false)
+		}
+		qwen4_vk_hybrid_barrier_compute_buffers(&command, {&executor.buffers.moe_input})
+	}
 	table_base := u32(graph.stream_chunk*top_k)
 	gate_params := Qwen4_Vk_Hybrid_Batched_Gate_Up_Params{
 		n          = u32(cfg.expert_ff_len),
@@ -773,6 +787,13 @@ qwen4_vk_decode_graph_record_stream_experts :: proc(
 		&graph.indirect, u64(graph.stream_chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE,
 	) or_return
 	vk.cmd_barrier_compute(&command)
+	if qwen4_hadamard_layer_down(&cfg.hadamard, layer) {
+		qwen4_vk_hybrid_dispatch_hadamard(
+			executor, &command, &executor.buffers.batched_swiglu, &executor.buffers.batched_swiglu,
+			0, 0, top_k, cfg.expert_ff_len, executor.hadamard_batched_swiglu_set,
+		) or_return
+		vk.cmd_barrier_compute(&command)
+	}
 	down_params := Qwen4_Vk_Hybrid_Batched_Down_Params{
 		n          = u32(cfg.embedding_length),
 		k          = u32(cfg.expert_ff_len),

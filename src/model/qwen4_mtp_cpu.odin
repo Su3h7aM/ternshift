@@ -29,6 +29,9 @@ qwen4_mtp_weights_load :: proc(
 	if gf == nil || cfg.embedding_length <= 0 || cfg.trunk_block_count <= 0 {
 		return {}, .Invalid_Argument
 	}
+	if cfg.nextn_predict_layers <= 0 {
+		return {}, .Missing_Tensor
+	}
 	built := Qwen4_Mtp_Weights{cfg = cfg, file = gf}
 	loaded := 0
 	if err = qwen4_load_block(gf, &built.cfg, &loaded, cfg.trunk_block_count, &built.block); err != .None {

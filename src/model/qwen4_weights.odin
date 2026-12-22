@@ -16,6 +16,10 @@ QWEN4_ARCHITECTURE_PREFIX :: "qwen"
 // model stores: 911 in shard 0 and the cold PLE table in shard 1.
 QWEN4_TENSOR_COUNT :: 912
 
+// QWEN4_TENSOR_COUNT_NO_MTP is the tensor count when `nextn_predict_layers == 0`
+// (the 30-tensor MTP block `blk.40` is absent).
+QWEN4_TENSOR_COUNT_NO_MTP :: 882
+
 // QWEN4_TRUNK_BLOCK_COUNT is the trunk layer count. `blk.40` is the MTP block
 // and is not part of the trunk.
 QWEN4_TRUNK_BLOCK_COUNT :: 40
@@ -117,12 +121,111 @@ Qwen4_Ple_Config :: struct {
 	head_vocab_sizes:  []u64,
 }
 
+// Qwen4_Hadamard_Sign_Mode selects where explicit Rademacher signs are applied
+// around the normalized Sylvester-Walsh-Hadamard transform.
+Qwen4_Hadamard_Sign_Mode :: enum u8 {
+	Identity,
+	Explicit,
+	Explicit_Post,
+}
+
+// Qwen4_Hadamard_Signs holds the {-1.0, +1.0} sign vector for one input width.
+Qwen4_Hadamard_Signs :: struct {
+	width:  int,
+	values: []f32,
+}
+
+// Qwen4_Hadamard stores parsed `prism.hadamard.*` activation-rotation metadata
+// and per-layer flags for routed MoE projections.
+Qwen4_Hadamard :: struct {
+	enabled:       bool,
+	block_size:    int,
+	sign_mode:     Qwen4_Hadamard_Sign_Mode,
+	signs:         []Qwen4_Hadamard_Signs,
+	hadamard_gate: []bool,
+	hadamard_up:   []bool,
+	hadamard_down: []bool,
+}
+
+qwen4_hadamard_sign_mode_u32 :: proc "contextless" (h: ^Qwen4_Hadamard) -> u32 {
+	if h == nil {
+		return 0
+	}
+	switch h.sign_mode {
+	case .Identity:
+		return 0
+	case .Explicit:
+		return 1
+	case .Explicit_Post:
+		return 2
+	}
+	return 0
+}
+
+qwen4_hadamard_signs :: proc "contextless" (h: ^Qwen4_Hadamard, width: int) -> ([]f32, bool) {
+	if h == nil || !h.enabled || h.sign_mode == .Identity {
+		return nil, true
+	}
+	for entry in h.signs {
+		if entry.width == width {
+			return entry.values, true
+		}
+	}
+	return nil, false
+}
+
+qwen4_hadamard_layer_gate :: proc "contextless" (h: ^Qwen4_Hadamard, layer: int) -> bool {
+	return h != nil && h.enabled && layer >= 0 && layer < len(h.hadamard_gate) && h.hadamard_gate[layer]
+}
+
+qwen4_hadamard_layer_up :: proc "contextless" (h: ^Qwen4_Hadamard, layer: int) -> bool {
+	return h != nil && h.enabled && layer >= 0 && layer < len(h.hadamard_up) && h.hadamard_up[layer]
+}
+
+qwen4_hadamard_layer_gate_up :: proc "contextless" (h: ^Qwen4_Hadamard, layer: int) -> bool {
+	return qwen4_hadamard_layer_gate(h, layer) || qwen4_hadamard_layer_up(h, layer)
+}
+
+qwen4_hadamard_layer_down :: proc "contextless" (h: ^Qwen4_Hadamard, layer: int) -> bool {
+	return h != nil && h.enabled && layer >= 0 && layer < len(h.hadamard_down) && h.hadamard_down[layer]
+}
+
+qwen4_hadamard_any_down :: proc "contextless" (h: ^Qwen4_Hadamard) -> bool {
+	if h == nil || !h.enabled {
+		return false
+	}
+	for flag in h.hadamard_down {
+		if flag {
+			return true
+		}
+	}
+	return false
+}
+
+qwen4_hadamard_destroy :: proc(
+	h: ^Qwen4_Hadamard,
+	allocator := context.allocator,
+	loc := #caller_location,
+) {
+	if h == nil {
+		return
+	}
+	for entry in h.signs {
+		delete(entry.values, allocator, loc)
+	}
+	delete(h.signs, allocator, loc)
+	delete(h.hadamard_gate, allocator, loc)
+	delete(h.hadamard_up, allocator, loc)
+	delete(h.hadamard_down, allocator, loc)
+	h^ = {}
+}
+
 // Qwen4_Config is the model geometry read from GGUF metadata.
 //
 // The zero value is valid and describes a model with no layers. The owned
-// slices are listed on `Qwen4_Ple_Config` plus `recurrent_layers` and
-// `compress_ratios`, both indexed by block number and both 41 entries long for
-// the observed model because they cover the MTP block too.
+// slices are listed on `Qwen4_Ple_Config` plus `recurrent_layers`,
+// `compress_ratios`, and `hadamard`, with per-block arrays covering
+// `block_count` (including the MTP block when present).
 Qwen4_Config :: struct {
 	block_count:              int,
 	trunk_block_count:        int,
@@ -156,6 +259,7 @@ Qwen4_Config :: struct {
 	ple:                      Qwen4_Ple_Config,
 	full_attention_interval:  int,
 	vocab_size:               int,
+	hadamard:                 Qwen4_Hadamard,
 }
 
 // Qwen4_Block_Kind classifies a block by how it mixes tokens.
@@ -347,7 +451,6 @@ qwen4_config_from_file :: proc(
 		field:  ^int,
 	}{
 		{"block_count", &built.block_count},
-		{"nextn_predict_layers", &built.nextn_predict_layers},
 		{"context_length", &built.context_length},
 		{"embedding_length", &built.embedding_length},
 		{"embedding_length_per_layer_input", &built.ple.embedding_length},
@@ -379,6 +482,12 @@ qwen4_config_from_file :: proc(
 	}
 	for entries in ints {
 		if int_err := qwen4_meta_int_into(file, qwen4_key(key[:], architecture, entries.suffix), entries.field); int_err != .None {
+			return {}, int_err
+		}
+	}
+	nextn_key := qwen4_key(key[:], architecture, "nextn_predict_layers")
+	if _, has_nextn := gguf.get_value(file, nextn_key); has_nextn {
+		if int_err := qwen4_meta_int_into(file, nextn_key, &built.nextn_predict_layers); int_err != .None {
 			return {}, int_err
 		}
 	}
@@ -448,10 +557,246 @@ qwen4_config_from_file :: proc(
 	}
 	built.trunk_block_count = built.block_count - built.nextn_predict_layers
 
+	if err = qwen4_parse_hadamard(file, &built, allocator, loc); err != .None {
+		return {}, err
+	}
 	if validate_err := qwen4_config_validate(&built); validate_err != .None {
 		return {}, validate_err
 	}
 	return built, .None
+}
+
+@(private)
+Qwen4_Hadamard_Target :: enum u8 {
+	Gate,
+	Up,
+	Down,
+}
+
+@(private)
+qwen4_parse_hadamard_weight_name :: proc(name: string, max_blocks: int) -> (layer: int, target: Qwen4_Hadamard_Target, ok: bool) {
+	if !strings.has_prefix(name, "blk.") {
+		return 0, .Gate, false
+	}
+	rest := name[len("blk."):]
+	dot := strings.index_byte(rest, '.')
+	if dot <= 0 || dot+1 >= len(rest) {
+		return 0, .Gate, false
+	}
+	digits := rest[:dot]
+	parsed := 0
+	for ch in digits {
+		if ch < '0' || ch > '9' {
+			return 0, .Gate, false
+		}
+		if parsed > (max(int)-int(ch-'0'))/10 {
+			return 0, .Gate, false
+		}
+		parsed = parsed*10 + int(ch-'0')
+	}
+	if parsed < 0 || parsed >= max_blocks {
+		return 0, .Gate, false
+	}
+	suffix := rest[dot+1:]
+	switch suffix {
+	case "ffn_gate_exps.weight":
+		return parsed, .Gate, true
+	case "ffn_up_exps.weight":
+		return parsed, .Up, true
+	case "ffn_down_exps.weight":
+		return parsed, .Down, true
+	}
+	return 0, .Gate, false
+}
+
+@(private)
+qwen4_parse_hadamard :: proc(
+	file: ^gguf.File,
+	cfg: ^Qwen4_Config,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> (err: Qwen4_Error) {
+	if _, present := gguf.get_value(file, "prism.hadamard.version"); !present {
+		return .None
+	}
+	version := qwen4_meta_int(file, "prism.hadamard.version") or_return
+	if version != 1 {
+		return .Invalid_Metadata
+	}
+	block_size := qwen4_meta_int(file, "prism.hadamard.block_size") or_return
+	if block_size < 2 || block_size > 1024 || (block_size & (block_size - 1)) != 0 {
+		return .Invalid_Metadata
+	}
+	transform, transform_ok := gguf.get_string(file, "prism.hadamard.transform")
+	if !transform_ok {
+		if _, present := gguf.get_value(file, "prism.hadamard.transform"); present {
+			return .Invalid_Metadata
+		}
+		return .Missing_Metadata
+	}
+	if transform != "normalized-sylvester-walsh-hadamard" {
+		return .Invalid_Metadata
+	}
+	axis, axis_ok := gguf.get_string(file, "prism.hadamard.axis")
+	if !axis_ok {
+		if _, present := gguf.get_value(file, "prism.hadamard.axis"); present {
+			return .Invalid_Metadata
+		}
+		return .Missing_Metadata
+	}
+	if axis != "input-last-dimension" {
+		return .Invalid_Metadata
+	}
+	sign_mode_str, sign_mode_ok := gguf.get_string(file, "prism.hadamard.sign_mode")
+	if !sign_mode_ok {
+		if _, present := gguf.get_value(file, "prism.hadamard.sign_mode"); present {
+			return .Invalid_Metadata
+		}
+		return .Missing_Metadata
+	}
+	sign_mode: Qwen4_Hadamard_Sign_Mode
+	switch sign_mode_str {
+	case "identity":
+		sign_mode = .Identity
+	case "explicit":
+		sign_mode = .Explicit
+	case "explicit-post":
+		sign_mode = .Explicit_Post
+	case:
+		return .Invalid_Metadata
+	}
+	weight_names, names_ok := gguf.get_string_array(file, "prism.hadamard.weight_names")
+	if !names_ok {
+		if _, present := gguf.get_value(file, "prism.hadamard.weight_names"); present {
+			return .Invalid_Metadata
+		}
+		return .Missing_Metadata
+	}
+	if cfg.block_count <= 0 {
+		return .Invalid_Metadata
+	}
+
+	built: Qwen4_Hadamard
+	built.block_size = block_size
+	built.sign_mode = sign_mode
+	defer if err != .None {
+		qwen4_hadamard_destroy(&built, allocator, loc)
+	}
+
+	gate_flags, gate_err := make([]bool, cfg.block_count, allocator, loc)
+	if gate_err != nil {
+		return .Out_Of_Memory
+	}
+	built.hadamard_gate = gate_flags
+	up_flags, up_err := make([]bool, cfg.block_count, allocator, loc)
+	if up_err != nil {
+		return .Out_Of_Memory
+	}
+	built.hadamard_up = up_flags
+	down_flags, down_err := make([]bool, cfg.block_count, allocator, loc)
+	if down_err != nil {
+		return .Out_Of_Memory
+	}
+	built.hadamard_down = down_flags
+
+	any_input := false
+	any_down := false
+	for name in weight_names {
+		layer, target, ok := qwen4_parse_hadamard_weight_name(name, cfg.block_count)
+		if !ok {
+			return .Invalid_Metadata
+		}
+		switch target {
+		case .Gate:
+			built.hadamard_gate[layer] = true
+			any_input = true
+		case .Up:
+			built.hadamard_up[layer] = true
+			any_input = true
+		case .Down:
+			built.hadamard_down[layer] = true
+			any_down = true
+		}
+	}
+	if any_input && (cfg.embedding_length <= 0 || cfg.embedding_length % block_size != 0) {
+		return .Invalid_Metadata
+	}
+	if any_down && (cfg.expert_ff_len <= 0 || cfg.expert_ff_len % block_size != 0) {
+		return .Invalid_Metadata
+	}
+
+	if sign_mode != .Identity {
+		widths, widths_ok := gguf.get_i32_array(file, "prism.hadamard.sign_widths")
+		if !widths_ok {
+			if _, present := gguf.get_value(file, "prism.hadamard.sign_widths"); present {
+				return .Invalid_Metadata
+			}
+			return .Missing_Metadata
+		}
+		raw_signs, signs_ok := gguf.get_i32_array(file, "prism.hadamard.sign_values")
+		if !signs_ok {
+			if _, present := gguf.get_value(file, "prism.hadamard.sign_values"); present {
+				return .Invalid_Metadata
+			}
+			return .Missing_Metadata
+		}
+		total := 0
+		for w, idx in widths {
+			if w <= 0 || int(w) % block_size != 0 {
+				return .Invalid_Metadata
+			}
+			for prev in widths[:idx] {
+				if prev == w {
+					return .Invalid_Metadata
+				}
+			}
+			if int(w) > max(int) - total {
+				return .Invalid_Metadata
+			}
+			total += int(w)
+		}
+		if total != len(raw_signs) {
+			return .Invalid_Metadata
+		}
+		entries, entries_err := make([]Qwen4_Hadamard_Signs, len(widths), allocator, loc)
+		if entries_err != nil {
+			return .Out_Of_Memory
+		}
+		built.signs = entries
+		offset := 0
+		for w, idx in widths {
+			width := int(w)
+			vals, vals_err := make([]f32, width, allocator, loc)
+			if vals_err != nil {
+				return .Out_Of_Memory
+			}
+			built.signs[idx] = {width = width, values = vals}
+			for j in 0 ..< width {
+				v := raw_signs[offset + j]
+				if v != -1 && v != 1 {
+					return .Invalid_Metadata
+				}
+				vals[j] = f32(v)
+			}
+			offset += width
+		}
+		built.enabled = len(weight_names) > 0
+		if any_input {
+			if _, ok := qwen4_hadamard_signs(&built, cfg.embedding_length); !ok {
+				return .Invalid_Metadata
+			}
+		}
+		if any_down {
+			if _, ok := qwen4_hadamard_signs(&built, cfg.expert_ff_len); !ok {
+				return .Invalid_Metadata
+			}
+		}
+	} else {
+		built.enabled = len(weight_names) > 0
+	}
+
+	cfg.hadamard = built
+	return .None
 }
 
 // qwen4_config_validate rejects geometry the loader cannot honour: empty
@@ -563,6 +908,7 @@ qwen4_config_destroy :: proc(
 	delete(ple.layer_multipliers, allocator, loc)
 	delete(ple.head_offsets, allocator, loc)
 	delete(ple.head_vocab_sizes, allocator, loc)
+	qwen4_hadamard_destroy(&cfg.hadamard, allocator, loc)
 	cfg^ = {}
 }
 
@@ -685,13 +1031,16 @@ qwen4_weights_load :: proc(
 		}
 	}
 
-	if err = qwen4_load_block(file, &built.cfg, &loaded, cfg.trunk_block_count, &built.mtp); err != .None {
-		return {}, err
-	}
-	if options.mtp == .Validate {
-		built.mtp_loaded = true
-	} else {
-		built.mtp = {}
+	has_mtp := cfg.nextn_predict_layers > 0
+	if has_mtp {
+		if err = qwen4_load_block(file, &built.cfg, &loaded, cfg.trunk_block_count, &built.mtp); err != .None {
+			return {}, err
+		}
+		if options.mtp == .Validate {
+			built.mtp_loaded = true
+		} else {
+			built.mtp = {}
+		}
 	}
 
 	ple_table, ple_err := qwen4_cold_ref(
@@ -711,7 +1060,8 @@ qwen4_weights_load :: proc(
 	built.ple_table = ple_table
 
 	total := gguf.tensor_count(file)
-	if loaded != total || total != QWEN4_TENSOR_COUNT {
+	expected_count := QWEN4_TENSOR_COUNT if has_mtp else QWEN4_TENSOR_COUNT_NO_MTP
+	if loaded != total || total != expected_count {
 		return {}, .Unexpected_Tensor_Count
 	}
 	built.tensor_count = total
