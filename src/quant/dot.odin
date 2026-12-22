@@ -574,46 +574,51 @@ ptq1_load_i16_from_i8 :: #force_inline proc(src: []i8, $LANES: int) -> #simd[LAN
 }
 
 @(private)
-ptq1_step_chunk_q8_0 :: #force_inline proc(
+ptq1_step_chunk_q8_0_lanes :: #force_inline proc(
 	xi: #simd[$LANES]u16,
-	ys: []i8,
+	yb: [$TL][]Block_Q8_0,
+	yb_idx: int,
+	yb_off: int,
 	st: [8]u8,
 	group_base: int,
-) -> (sum: f32) where LANES == 16 || LANES == 8 {
+) -> (sums: [TL]f32) where LANES == 16 || LANES == 8 {
 	trit := transmute(#simd[LANES]i16)(xi) - 1
-	prod := trit * ptq1_load_i16_from_i8(ys, LANES)
-	sg := simd.sums_of_n(prod, 4)
 	zeros := simd.sums_of_n(xi & 1, 4)
+	steps: [LANES/4]f32
 	#unroll for k in 0..<(LANES/4) {
 		g := group_base + k
 		code := int((st[g >> 2] >> u32(2 * (g & 3))) & 3)
 		used := 4 - int(simd.extract(zeros, k))
-		sum += PTQ1_S_STEP_TABLE[5*code + used] * f32(simd.extract(sg, k))
+		steps[k] = PTQ1_S_STEP_TABLE[5*code + used]
 	}
-	return sum
-}
-
-@(private)
-ptq1_prod_i16 :: #force_inline proc(
-	xi: #simd[$LANES]u16,
-	ys: []i8,
-) -> #simd[LANES]i16 where LANES == 16 || LANES == 8 {
-	trit := transmute(#simd[LANES]i16)(xi) - 1
-	return trit * ptq1_load_i16_from_i8(ys, LANES)
+	#unroll for lane in 0..<TL {
+		ys := yb[lane][yb_idx].qs[yb_off:][:LANES]
+		prod := trit * ptq1_load_i16_from_i8(ys, LANES)
+		sg := simd.sums_of_n(prod, 4)
+		#unroll for k in 0..<(LANES/4) {
+			sums[lane] += steps[k] * f32(simd.extract(sg, k))
+		}
+	}
+	return sums
 }
 
 // Shared SIMD dot product for one 128-element PTQ1_0 or PTQ1_S block against
-// four Q8_0 activation blocks (128 i8 values). Avoids f32 dequantization by
-// decoding trits and multiplying against Q8_0 activations in integer SIMD.
-ptq1_dot_block_q8_0 :: #force_inline proc(
+// TL lanes of four Q8_0 activation blocks (128 i8 values per lane). Unpacks
+// each trit vector (and step-table lookup when HAS_STEPS) once and reuses it
+// across all TL activation lanes.
+ptq1_dot_block_q8_0_lanes :: #force_inline proc(
 	qs: [24]u8,
 	qh: [2]u8,
 	d: u16,
 	st: [8]u8,
 	$HAS_STEPS: bool,
-	yb: []Block_Q8_0,
-) -> f32 {
-	assert(len(yb) == 4)
+	yb: [$TL][]Block_Q8_0,
+	block_idx: int,
+) -> (out: [TL]f32) {
+	base := block_idx * 4
+	#unroll for lane in 0..<TL {
+		assert(base + 4 <= len(yb[lane]))
+	}
 	qs_local := qs
 	d0 := f16_to_f32(d)
 
@@ -628,20 +633,21 @@ ptq1_dot_block_q8_0 :: #force_inline proc(
 	xi_h := simd.shr(qv * 3, 8)
 
 	when HAS_STEPS {
-		acc0, acc1, acc2, acc3: f32
+		acc0, acc1, acc2, acc3: [TL]f32
 
 		#unroll for nn in 0..<5 {
 			v3 := v16 * 3
 			xi := simd.shr(v3, 8)
 			v16 = v3 & 255
-			ys := yb[nn >> 1].qs[(nn & 1) * 16:][:16]
-			s := ptq1_step_chunk_q8_0(xi, ys, st, nn * 4)
-			if nn < 2 {
-				acc0 += s
-			} else if nn < 4 {
-				acc1 += s
-			} else {
-				acc2 += s
+			s := ptq1_step_chunk_q8_0_lanes(xi, yb, base + (nn >> 1), (nn & 1) * 16, st, nn * 4)
+			#unroll for lane in 0..<TL {
+				if nn < 2 {
+					acc0[lane] += s[lane]
+				} else if nn < 4 {
+					acc1[lane] += s[lane]
+				} else {
+					acc2[lane] += s[lane]
+				}
 			}
 		}
 
@@ -650,68 +656,107 @@ ptq1_dot_block_q8_0 :: #force_inline proc(
 			xi := simd.shr(v3, 8)
 			v8 = v3 & 255
 			e := 80 + nn * 8
-			ys := yb[e >> 5].qs[e & 31:][:8]
-			s := ptq1_step_chunk_q8_0(xi, ys, st, e >> 2)
-			if nn < 2 {
-				acc2 += s
-			} else {
-				acc3 += s
+			s := ptq1_step_chunk_q8_0_lanes(xi, yb, base + (e >> 5), e & 31, st, e >> 2)
+			#unroll for lane in 0..<TL {
+				if nn < 2 {
+					acc2[lane] += s[lane]
+				} else {
+					acc3[lane] += s[lane]
+				}
 			}
 		}
 
-		acc3 += ptq1_step_chunk_q8_0(xi_h, yb[3].qs[24:32], st, 30)
-
-		total := acc0 * f16_to_f32(yb[0].d)
-		total += acc1 * f16_to_f32(yb[1].d)
-		total += acc2 * f16_to_f32(yb[2].d)
-		total += acc3 * f16_to_f32(yb[3].d)
-		return d0 * total
+		sh := ptq1_step_chunk_q8_0_lanes(xi_h, yb, base + 3, 24, st, 30)
+		#unroll for lane in 0..<TL {
+			acc3[lane] += sh[lane]
+			total := acc0[lane] * f16_to_f32(yb[lane][base + 0].d)
+			total += acc1[lane] * f16_to_f32(yb[lane][base + 1].d)
+			total += acc2[lane] * f16_to_f32(yb[lane][base + 2].d)
+			total += acc3[lane] * f16_to_f32(yb[lane][base + 3].d)
+			out[lane] = d0 * total
+		}
+		return out
 	} else {
-		sum0, sum1, sum2_hi: simd.i16x16
-		sum2_lo, sum3: simd.i16x8
+		sum0, sum1, sum2_hi: [TL]simd.i16x16
+		sum2_lo, sum3: [TL]simd.i16x8
+		totals: [TL]f32
 
 		#unroll for nn in 0..<5 {
 			v3 := v16 * 3
 			xi := simd.shr(v3, 8)
 			v16 = v3 & 255
-			ys := yb[nn >> 1].qs[(nn & 1) * 16:][:16]
-			p := ptq1_prod_i16(xi, ys)
-			if nn < 2 {
-				sum0 += p
-			} else if nn < 4 {
-				sum1 += p
-			} else {
-				sum2_hi = p
+			trit := transmute(simd.i16x16)(xi) - 1
+			yb_idx := base + (nn >> 1)
+			yb_off := (nn & 1) * 16
+			#unroll for lane in 0..<TL {
+				ys := yb[lane][yb_idx].qs[yb_off:][:16]
+				p := trit * ptq1_load_i16_from_i8(ys, 16)
+				if nn < 2 {
+					sum0[lane] += p
+				} else if nn < 4 {
+					sum1[lane] += p
+				} else {
+					sum2_hi[lane] = p
+				}
 			}
+		}
+
+		#unroll for lane in 0..<TL {
+			i0 := i32(simd.reduce_add_bisect(sum0[lane]))
+			i1 := i32(simd.reduce_add_bisect(sum1[lane]))
+			totals[lane] = f32(i0) * f16_to_f32(yb[lane][base + 0].d) +
+			               f32(i1) * f16_to_f32(yb[lane][base + 1].d)
 		}
 
 		#unroll for nn in 0..<5 {
 			v3 := v8 * 3
 			xi := simd.shr(v3, 8)
 			v8 = v3 & 255
+			trit := transmute(simd.i16x8)(xi) - 1
 			e := 80 + nn * 8
-			ys := yb[e >> 5].qs[e & 31:][:8]
-			p := ptq1_prod_i16(xi, ys)
-			if nn < 2 {
-				sum2_lo += p
-			} else {
-				sum3 += p
+			yb_idx := base + (e >> 5)
+			yb_off := e & 31
+			#unroll for lane in 0..<TL {
+				ys := yb[lane][yb_idx].qs[yb_off:][:8]
+				p := trit * ptq1_load_i16_from_i8(ys, 8)
+				if nn < 2 {
+					sum2_lo[lane] += p
+				} else {
+					sum3[lane] += p
+				}
 			}
 		}
 
-		sum3 += ptq1_prod_i16(xi_h, yb[3].qs[24:32])
+		trit_h := transmute(simd.i16x8)(xi_h) - 1
+		#unroll for lane in 0..<TL {
+			ys := yb[lane][base + 3].qs[24:32]
+			sum3[lane] += trit_h * ptq1_load_i16_from_i8(ys, 8)
 
-		i0 := i32(simd.reduce_add_bisect(sum0))
-		i1 := i32(simd.reduce_add_bisect(sum1))
-		i2 := i32(simd.reduce_add_bisect(sum2_hi)) + i32(simd.reduce_add_bisect(sum2_lo))
-		i3 := i32(simd.reduce_add_bisect(sum3))
+			i2 := i32(simd.reduce_add_bisect(sum2_hi[lane])) + i32(simd.reduce_add_bisect(sum2_lo[lane]))
+			i3 := i32(simd.reduce_add_bisect(sum3[lane]))
 
-		total := f32(i0) * f16_to_f32(yb[0].d)
-		total += f32(i1) * f16_to_f32(yb[1].d)
-		total += f32(i2) * f16_to_f32(yb[2].d)
-		total += f32(i3) * f16_to_f32(yb[3].d)
-		return d0 * total
+			totals[lane] += f32(i2) * f16_to_f32(yb[lane][base + 2].d)
+			totals[lane] += f32(i3) * f16_to_f32(yb[lane][base + 3].d)
+			out[lane] = d0 * totals[lane]
+		}
+		return out
 	}
+}
+
+// Shared SIMD dot product for one 128-element PTQ1_0 or PTQ1_S block against
+// four Q8_0 activation blocks (128 i8 values). Avoids f32 dequantization by
+// decoding trits and multiplying against Q8_0 activations in integer SIMD.
+ptq1_dot_block_q8_0 :: #force_inline proc(
+	qs: [24]u8,
+	qh: [2]u8,
+	d: u16,
+	st: [8]u8,
+	$HAS_STEPS: bool,
+	yb: []Block_Q8_0,
+) -> f32 {
+	assert(len(yb) == 4)
+	lanes := [1][]Block_Q8_0{yb}
+	return ptq1_dot_block_q8_0_lanes(qs, qh, d, st, HAS_STEPS, lanes, 0)[0]
 }
 
 vec_dot_ptq1_0_q8_0 :: proc(weights: []Block_PTQ1_0, activations: []Block_Q8_0) -> f32 {

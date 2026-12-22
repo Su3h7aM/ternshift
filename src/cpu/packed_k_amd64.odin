@@ -365,11 +365,41 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
+	packed_store_tiles :: #force_inline proc(
+		acc: [4]x86.__m256,
+		dst: []f32,
+		rows: int,
+		fuse_swiglu: bool,
+		skip: int,
+	) {
+		if !fuse_swiglu {
+			#unroll for token in 0 ..< 4 {
+				x86._mm256_storeu_ps(&dst[token * rows], acc[token])
+			}
+			return
+		}
+		#unroll for token in 0 ..< 4 {
+			if token >= skip {
+				g := x86._mm256_loadu_ps(&dst[token * rows])
+				ga := transmute([8]f32)g
+				ua := transmute([8]f32)acc[token]
+				out: [8]f32
+				#unroll for lane in 0 ..< 8 {
+					out[lane] = silu(ga[lane]) * ua[lane]
+				}
+				x86._mm256_storeu_ps(&dst[token * rows], transmute(x86.__m256)out)
+			}
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
 	packed_q8_tile :: proc(
 		packed: []Packed_Q8,
 		acts: [^]quant.Block_Q8_0,
 		dst: []f32,
 		rows: int,
+		fuse_swiglu := false,
+		skip := 0,
 	) {
 		ones16 := x86._mm256_set1_epi16(1)
 		acc: [4]x86.__m256
@@ -409,9 +439,7 @@ when AVX2_KERNELS {
 				)
 			}
 		}
-		#unroll for token in 0 ..< 4 {
-			x86._mm256_storeu_ps(&dst[token * rows], acc[token])
-		}
+		packed_store_tiles(acc, dst, rows, fuse_swiglu, skip)
 	}
 
 	@(private)
@@ -421,6 +449,7 @@ when AVX2_KERNELS {
 		dst: []f32,
 		row: int,
 		$Weight: typeid,
+		fuse_swiglu := false,
 	) {
 		buffer: [PACKED_Q8_BLOCKS]Packed_Q8 = ---
 		packed := buffer[:job.blocks_q8_0]
@@ -433,6 +462,8 @@ when AVX2_KERNELS {
 				cast([^]quant.Block_Q8_0)&job.q8_0[first * job.blocks_q8_0],
 				dst[first * weight.rows + row:],
 				weight.rows,
+				fuse_swiglu,
+				token - first,
 			)
 		}
 	}
@@ -475,6 +506,8 @@ when AVX2_KERNELS {
 		dst: []f32,
 		rows: int,
 		$Weight: typeid,
+		fuse_swiglu := false,
+		skip := 0,
 	) {
 		acc, correction: [4]x86.__m256
 		for &block, index in packed {
@@ -574,8 +607,8 @@ when AVX2_KERNELS {
 			when Weight == quant.Block_Q2_K || Weight == quant.Block_Q4_K || Weight == quant.Block_Q5_K {
 				acc[token] = x86._mm256_add_ps(acc[token], correction[token])
 			}
-			x86._mm256_storeu_ps(&dst[token * rows], acc[token])
 		}
+		packed_store_tiles(acc, dst, rows, fuse_swiglu, skip)
 	}
 
 	@(private)
@@ -585,6 +618,7 @@ when AVX2_KERNELS {
 		dst: []f32,
 		row: int,
 		$Weight: typeid,
+		fuse_swiglu := false,
 	) {
 		buffer: [PACKED_K_BLOCKS]Packed_K = ---
 		packed := buffer[:job.blocks_k]
@@ -597,6 +631,8 @@ when AVX2_KERNELS {
 				dst[first * weight.rows + row:],
 				weight.rows,
 				Weight,
+				fuse_swiglu,
+				token - first,
 			)
 		}
 	}

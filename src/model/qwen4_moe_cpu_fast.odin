@@ -732,6 +732,15 @@ qwen4_moe_cpu_bucket_scatter :: proc(job: ^Qwen4_Moe_Cpu_Buckets_Job, values: []
 // byte-identical to the per-token pass because the kernels tile per 8 lanes
 // without changing any single row's dot order.
 @(private)
+qwen4_moe_cpu_lora_active_on_view :: proc(lora: ^LoRA_Adapter, view: Tensor_View) -> bool {
+	if lora == nil || view.info == nil {
+		return false
+	}
+	_, found := lora.expert_pairs[view.info.name]
+	return found
+}
+
+@(private)
 qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Qwen4_Moe_Cpu_Buckets_Job)(user_data)
 	ws := job.ws
@@ -741,6 +750,8 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, dim)
 	gate_kind, _ := cpu.activation_kind(job.block.ffn_gate_exps.dtype)
 	up_kind, _ := cpu.activation_kind(job.block.ffn_up_exps.dtype)
+	lora_gate_up := qwen4_moe_cpu_lora_active_on_view(job.lora, job.block.ffn_gate_exps) ||
+		qwen4_moe_cpu_lora_active_on_view(job.lora, job.block.ffn_up_exps)
 	for slot in start ..< end {
 		worker := &ws.workers[slot]
 		for {
@@ -766,22 +777,35 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						continue
 					}
 					row := job.x[token*dim:][:dim]
-					if job.prepared {
-						row_scratch := cpu.Scratch {
-							max_cols = dim,
-							max_rows = 1,
-							q8_k     = ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k] if blocks_k > 0 else nil,
-							q8_0     = ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0] if blocks_q8_0 > 0 else nil,
+					if !lora_gate_up {
+						if job.prepared {
+							row_scratch := cpu.Scratch {
+								max_cols = dim,
+								max_rows = 1,
+								q8_k     = ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k] if blocks_k > 0 else nil,
+								q8_0     = ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0] if blocks_q8_0 > 0 else nil,
+							}
+							cpu.mat_vec_swiglu_prepared(worker.swiglu, gate, up, row, &row_scratch, job.pool)
+						} else {
+							_ = cpu.mat_vec_prepare_pair(row, gate.dtype, up.dtype, &worker.scratch)
+							cpu.mat_vec_swiglu_prepared(worker.swiglu, gate, up, row, &worker.scratch, job.pool)
 						}
-						cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, row, &row_scratch, job.pool)
 					} else {
-						cpu.mat_vec_pair(worker.gate, worker.up, gate, up, row, &worker.scratch, job.pool)
-					}
-					if job.lora != nil {
+						if job.prepared {
+							row_scratch := cpu.Scratch {
+								max_cols = dim,
+								max_rows = 1,
+								q8_k     = ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k] if blocks_k > 0 else nil,
+								q8_0     = ws.batch_in_scratch.q8_0[token*blocks_q8_0:][:blocks_q8_0] if blocks_q8_0 > 0 else nil,
+							}
+							cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, row, &row_scratch, job.pool)
+						} else {
+							cpu.mat_vec_pair(worker.gate, worker.up, gate, up, row, &worker.scratch, job.pool)
+						}
 						_ = lora_apply_expert_view(job.lora, worker.gate[:ff], row, job.block.ffn_gate_exps, expert, 1)
 						_ = lora_apply_expert_view(job.lora, worker.up[:ff], row, job.block.ffn_up_exps, expert, 1)
+						cpu.swiglu(worker.swiglu, worker.gate, worker.up)
 					}
-					cpu.swiglu(worker.swiglu, worker.gate, worker.up)
 					if job.had_down {
 						cpu.hadamard_apply(worker.swiglu, worker.swiglu, ff, job.down_block_size, job.down_signs, job.down_signs_after)
 					}
@@ -818,13 +842,13 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 				if valid == 0 {
 					continue
 				}
-				if job.prepared {
-					cpu.mat_mul_pair_prepared(worker.tile_gate[:valid*ff], worker.tile_up[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
-				} else {
+				if !job.prepared {
 					cpu.mat_mul_prepare_rows(worker.tile_x[:valid*dim], valid, dim, gate.dtype, up.dtype, &worker.scratch)
-					cpu.mat_mul_pair_prepared(worker.tile_gate[:valid*ff], worker.tile_up[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
 				}
-				if job.lora != nil {
+				if !lora_gate_up {
+					cpu.mat_mul_swiglu_prepared(worker.tile_swiglu[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
+				} else {
+					cpu.mat_mul_pair_prepared(worker.tile_gate[:valid*ff], worker.tile_up[:valid*ff], gate, up, worker.tile_x[:valid*dim], valid, &worker.scratch, job.pool)
 					_ = lora_apply_expert_view(
 						job.lora, worker.tile_gate[:valid*ff], worker.tile_x[:valid*dim],
 						job.block.ffn_gate_exps, expert, valid,
@@ -833,13 +857,13 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 						job.lora, worker.tile_up[:valid*ff], worker.tile_x[:valid*dim],
 						job.block.ffn_up_exps, expert, valid,
 					)
-				}
-				for k in 0 ..< valid {
-					cpu.swiglu(
-						worker.tile_swiglu[k*ff:][:ff],
-						worker.tile_gate[k*ff:][:ff],
-						worker.tile_up[k*ff:][:ff],
-					)
+					for k in 0 ..< valid {
+						cpu.swiglu(
+							worker.tile_swiglu[k*ff:][:ff],
+							worker.tile_gate[k*ff:][:ff],
+							worker.tile_up[k*ff:][:ff],
+						)
+					}
 				}
 				if job.had_down {
 					cpu.hadamard_apply(
@@ -996,8 +1020,7 @@ qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
 			if gate.data == nil || up.data == nil || down.data == nil {
 				continue
 			}
-			cpu.mat_vec_pair_prepared(worker.gate, worker.up, gate, up, job.x, &ws.batch_in_scratch)
-			cpu.swiglu(worker.swiglu, worker.gate, worker.up)
+			cpu.mat_vec_swiglu_prepared(worker.swiglu, gate, up, job.x, &ws.batch_in_scratch)
 			if job.had_down {
 				cpu.hadamard_apply(worker.swiglu, worker.swiglu, ff, job.down_block_size, job.down_signs, job.down_signs_after)
 			}
@@ -1052,13 +1075,9 @@ qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
 			if gate.data == nil || up.data == nil {
 				continue
 			}
-			worker := &ws.workers[slot]
 			base := expert_slot*ff+row_start
-			gate_dst := worker.gate[:row_count]
-			up_dst := worker.up[:row_count]
 			swiglu_dst := ws.expert_swiglu[base:][:row_count]
-			cpu.mat_vec_pair_prepared(gate_dst, up_dst, gate, up, job.x, &ws.batch_in_scratch)
-			cpu.swiglu(swiglu_dst, gate_dst, up_dst)
+			cpu.mat_vec_swiglu_prepared(swiglu_dst, gate, up, job.x, &ws.batch_in_scratch)
 		}
 	}
 }

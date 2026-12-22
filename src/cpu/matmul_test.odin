@@ -1535,3 +1535,101 @@ packed_k_and_q8_expanded_formats_match_row_dot :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+ptq1_lanes_and_fused_swiglu_parity :: proc(t: ^testing.T) {
+	rows :: 16
+	cols :: 256
+	max_tokens :: 17
+	n_blocks :: cols / quant.QK_PTQ1
+	x := make([]f32, max_tokens*cols)
+	defer delete(x)
+	fill_random(x, 229)
+
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, cols, max_tokens), nil)
+	defer scratch_destroy(&scratch)
+
+	p0_blocks := make([]quant.Block_PTQ1_0, rows*n_blocks)
+	defer delete(p0_blocks)
+	ps_blocks := make([]quant.Block_PTQ1_S, rows*n_blocks)
+	defer delete(ps_blocks)
+	for i in 0..<rows*n_blocks {
+		d := quant.f32_to_f16(f32(i%5 + 1) * 0.125)
+		qs: [24]u8
+		for j in 0..<24 {
+			qs[j] = u8((i*37 + j*53 + 11) % 243)
+		}
+		qh := [2]u8{u8((i*19 + 7) % 81), u8((i*29 + 13) % 81)}
+		st: [8]u8
+		for j in 0..<8 {
+			st[j] = u8((i*41 + j*73 + 5) & 0xff)
+		}
+		p0_blocks[i] = {d = d, qs = qs, qh = qh}
+		ps_blocks[i] = {d = d, qs = qs, qh = qh, st = st}
+	}
+	w_p0 := Mat_Weight{data = slice.reinterpret([]u8, p0_blocks), dtype = .PTQ1_0, rows = rows, cols = cols}
+	w_ps := Mat_Weight{data = slice.reinterpret([]u8, ps_blocks), dtype = .PTQ1_S, rows = rows, cols = cols}
+
+	// 1. Multi-token PTQ1_0 and PTQ1_S (TL = 1, 2, 4, 8) match mat_vec exactly.
+	for w in ([2]Mat_Weight{w_p0, w_ps}) {
+		got := make([]f32, max_tokens*rows)
+		defer delete(got)
+		want := make([]f32, rows)
+		defer delete(want)
+		for tokens in ([]int{1, 2, 3, 4, 7, 8, 9}) {
+			testing.expect_value(t, mat_mul(got[:tokens*rows], w, x[:tokens*cols], tokens, &scratch), Matmul_Error.None)
+			for tok in 0..<tokens {
+				testing.expect_value(t, mat_vec(want, w, x[tok*cols:][:cols], &scratch), Matmul_Error.None)
+				expect_exact(t, got[tok*rows:][:rows], want, tensor.dtype_name(w.dtype))
+			}
+		}
+	}
+
+	// 2. Fused gate+up+SwiGLU matches mat_mul_pair_prepared + swiglu across
+	// packed_k (overlapping tail n_tokens=17), packed_q8 (n_tokens=17), and
+	// mat_mul_tiles (PTQ1_0/PTQ1_S, n_tokens=5).
+	Case :: struct {
+		g, u:   Mat_Weight,
+		tokens: int,
+	}
+	g_k, g_k_ref := make_test_weight(.Q4_K, rows, cols)
+	defer delete(g_k_ref)
+	defer delete(g_k.data)
+	u_k, u_k_ref := make_test_weight(.Q5_K, rows, cols)
+	defer delete(u_k_ref)
+	defer delete(u_k.data)
+	g_q8, g_q8_ref := make_test_weight(.Q8_0, rows, cols)
+	defer delete(g_q8_ref)
+	defer delete(g_q8.data)
+	u_q8, u_q8_ref := make_test_weight(.Q8_0, rows, cols)
+	defer delete(u_q8_ref)
+	defer delete(u_q8.data)
+
+	cases := [3]Case{
+		{g_k, u_k, 17},
+		{g_q8, u_q8, 17},
+		{w_p0, w_ps, 5},
+	}
+	for c in cases {
+		gate_buf := make([]f32, c.tokens*rows)
+		defer delete(gate_buf)
+		up_buf := make([]f32, c.tokens*rows)
+		defer delete(up_buf)
+		want := make([]f32, c.tokens*rows)
+		defer delete(want)
+		got := make([]f32, c.tokens*rows)
+		defer delete(got)
+		testing.expect_value(t, mat_mul_prepare_rows(x[:c.tokens*cols], c.tokens, cols, c.g.dtype, c.u.dtype, &scratch), Matmul_Error.None)
+		mat_mul_pair_prepared(gate_buf, up_buf, c.g, c.u, x[:c.tokens*cols], c.tokens, &scratch)
+		swiglu(want, gate_buf, up_buf)
+		mat_mul_swiglu_prepared(got, c.g, c.u, x[:c.tokens*cols], c.tokens, &scratch)
+		expect_exact(t, got, want, "mat_mul_swiglu_prepared")
+
+		// Single-token fused path.
+		mat_vec_pair_prepared(gate_buf[:rows], up_buf[:rows], c.g, c.u, x[:cols], &scratch)
+		swiglu(want[:rows], gate_buf[:rows], up_buf[:rows])
+		mat_vec_swiglu_prepared(got[:rows], c.g, c.u, x[:cols], &scratch)
+		expect_exact(t, got[:rows], want[:rows], "mat_vec_swiglu_prepared")
+	}
+}

@@ -248,12 +248,30 @@ dot_ptq1_row_group :: proc(
 	for bi in 0..<n_blocks {
 		#unroll for row in 0..<MAT_ROWS_PER_TILE {
 			wb := rows[row][bi]
-			#unroll for lane in 0..<TL {
-				yb := q8_0[lane][bi*4:][:4]
+			when TL <= 4 {
 				when Block == quant.Block_PTQ1_S {
-					out[row][lane] += quant.ptq1_dot_block_q8_0(wb.qs, wb.qh, wb.d, wb.st, true, yb)
+					res := quant.ptq1_dot_block_q8_0_lanes(wb.qs, wb.qh, wb.d, wb.st, true, q8_0, bi)
 				} else {
-					out[row][lane] += quant.ptq1_dot_block_q8_0(wb.qs, wb.qh, wb.d, {}, false, yb)
+					res := quant.ptq1_dot_block_q8_0_lanes(wb.qs, wb.qh, wb.d, {}, false, q8_0, bi)
+				}
+				#unroll for lane in 0..<TL {
+					out[row][lane] += res[lane]
+				}
+			} else {
+				#unroll for chunk in 0..<(TL/4) {
+					base := chunk * 4
+					sub: [4][]quant.Block_Q8_0
+					#unroll for k in 0..<4 {
+						sub[k] = q8_0[base+k]
+					}
+					when Block == quant.Block_PTQ1_S {
+						res := quant.ptq1_dot_block_q8_0_lanes(wb.qs, wb.qh, wb.d, wb.st, true, sub, bi)
+					} else {
+						res := quant.ptq1_dot_block_q8_0_lanes(wb.qs, wb.qh, wb.d, {}, false, sub, bi)
+					}
+					#unroll for k in 0..<4 {
+						out[row][base+k] += res[k]
+					}
 				}
 			}
 		}
@@ -386,6 +404,12 @@ Mat_Mul_Job :: struct {
 	threads:        int,
 	next_full:      i32,
 	next_tail:      i32,
+	fuse_swiglu:    bool,
+}
+
+@(private)
+job_has_pair :: #force_inline proc(job: ^Mat_Mul_Job) -> bool {
+	return job.dst_pair != nil || job.fuse_swiglu
 }
 
 @(private)
@@ -461,16 +485,25 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 		}
 		out: [MAT_ROWS_PER_TILE][TL]f32
 		dot_row_group(job.weight, job.row_bytes, n0, acts, q8_k, q8_0, &out)
-		out_pair: [MAT_ROWS_PER_TILE][TL]f32
-		if job.dst_pair != nil {
+		if job_has_pair(job) {
+			out_pair: [MAT_ROWS_PER_TILE][TL]f32
 			dot_row_group(job.weight_pair, job.row_bytes_pair, n0, acts, q8_k, q8_0, &out_pair)
-		}
-		for lane in 0..<lane_count {
-			base := (m0+lane)*rows + n0
-			for row in 0..<count {
-				job.dst[base+row] = out[row][lane]
-				if job.dst_pair != nil {
-					job.dst_pair[base+row] = out_pair[row][lane]
+			for lane in 0..<lane_count {
+				base := (m0+lane)*rows + n0
+				for row in 0..<count {
+					if job.fuse_swiglu {
+						job.dst[base+row] = silu(out[row][lane]) * out_pair[row][lane]
+					} else {
+						job.dst[base+row] = out[row][lane]
+						job.dst_pair[base+row] = out_pair[row][lane]
+					}
+				}
+			}
+		} else {
+			for lane in 0..<lane_count {
+				base := (m0+lane)*rows + n0
+				for row in 0..<count {
+					job.dst[base+row] = out[row][lane]
 				}
 			}
 		}
@@ -498,27 +531,29 @@ when AVX2_KERNELS {
 	packed_k_body :: proc(_: int, _: int, _: int, data: rawptr) {
 		work := cast(^Packed_Job)data
 		job := work.mat
+		sides := 2 if job_has_pair(job) else 1
 		for {
 			row := intrinsics.atomic_add_explicit(&work.next, 8, .Relaxed)
 			if row >= job.weight.rows {
 				return
 			}
-			for side in 0..<(2 if job.dst_pair != nil else 1) {
+			for side in 0..<sides {
 				weight := job.weight if side == 0 else job.weight_pair
-				dst := job.dst if side == 0 else job.dst_pair
+				dst := job.dst if side == 0 || job.fuse_swiglu else job.dst_pair
+				fuse := job.fuse_swiglu && side == 1
 				#partial switch weight.dtype {
 				case .Q2_K:
-					packed_k_rows(job, weight, dst, row, quant.Block_Q2_K)
+					packed_k_rows(job, weight, dst, row, quant.Block_Q2_K, fuse)
 				case .Q3_K:
-					packed_k_rows(job, weight, dst, row, quant.Block_Q3_K)
+					packed_k_rows(job, weight, dst, row, quant.Block_Q3_K, fuse)
 				case .Q4_K:
-					packed_k_rows(job, weight, dst, row, quant.Block_Q4_K)
+					packed_k_rows(job, weight, dst, row, quant.Block_Q4_K, fuse)
 				case .Q5_K:
-					packed_k_rows(job, weight, dst, row, quant.Block_Q5_K)
+					packed_k_rows(job, weight, dst, row, quant.Block_Q5_K, fuse)
 				case .Q6_K:
-					packed_k_rows(job, weight, dst, row, quant.Block_Q6_K)
+					packed_k_rows(job, weight, dst, row, quant.Block_Q6_K, fuse)
 				case .IQ4_XS:
-					packed_k_rows(job, weight, dst, row, quant.Block_IQ4_XS)
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ4_XS, fuse)
 				case:
 					unreachable()
 				}
@@ -536,23 +571,25 @@ when AVX2_KERNELS {
 	packed_q8_body :: proc(_: int, _: int, _: int, data: rawptr) {
 		work := cast(^Packed_Job)data
 		job := work.mat
+		sides := 2 if job_has_pair(job) else 1
 		for {
 			row := intrinsics.atomic_add_explicit(&work.next, 8, .Relaxed)
 			if row >= job.weight.rows {
 				return
 			}
-			for side in 0..<(2 if job.dst_pair != nil else 1) {
+			for side in 0..<sides {
 				weight := job.weight if side == 0 else job.weight_pair
-				dst := job.dst if side == 0 else job.dst_pair
+				dst := job.dst if side == 0 || job.fuse_swiglu else job.dst_pair
+				fuse := job.fuse_swiglu && side == 1
 				#partial switch weight.dtype {
 				case .Q8_0:
-					packed_q8_rows(job, weight, dst, row, quant.Block_Q8_0)
+					packed_q8_rows(job, weight, dst, row, quant.Block_Q8_0, fuse)
 				case .Q4_0:
-					packed_q8_rows(job, weight, dst, row, quant.Block_Q4_0)
+					packed_q8_rows(job, weight, dst, row, quant.Block_Q4_0, fuse)
 				case .IQ4_NL:
-					packed_q8_rows(job, weight, dst, row, quant.Block_IQ4_NL)
+					packed_q8_rows(job, weight, dst, row, quant.Block_IQ4_NL, fuse)
 				case .PTQ1_0:
-					packed_q8_rows(job, weight, dst, row, quant.Block_PTQ1_0)
+					packed_q8_rows(job, weight, dst, row, quant.Block_PTQ1_0, fuse)
 				case:
 					unreachable()
 				}
@@ -572,13 +609,13 @@ mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 	when AVX2_KERNELS {
 		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_k <= PACKED_K_BLOCKS &&
 		   is_packed_k_dtype(job.weight.dtype) &&
-		   (job.dst_pair == nil || is_packed_k_dtype(job.weight_pair.dtype)) {
+		   (!job_has_pair(job) || is_packed_k_dtype(job.weight_pair.dtype)) {
 			packed_k_dispatch(job, pool)
 			return
 		}
 		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_q8_0 <= PACKED_Q8_BLOCKS &&
 		   is_packed_q8_dtype(job.weight.dtype) &&
-		   (job.dst_pair == nil || is_packed_q8_dtype(job.weight_pair.dtype)) {
+		   (!job_has_pair(job) || is_packed_q8_dtype(job.weight_pair.dtype)) {
 			packed_q8_dispatch(job, pool)
 			return
 		}
@@ -597,19 +634,24 @@ mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 	}
 }
 
-mat_mul_pair_prepared :: proc(
+@(private)
+mat_mul_pair_impl :: proc(
 	dst_a, dst_b: []f32,
 	weight_a, weight_b: Mat_Weight,
 	x: []f32,
 	n_tokens: int,
 	scratch: ^Scratch,
-	pool: ^tensor.Thread_Pool = nil,
+	pool: ^tensor.Thread_Pool,
+	fuse_swiglu: bool,
 ) {
 	assert(weight_a.rows == weight_b.rows && weight_a.cols == weight_b.cols)
 	if n_tokens == 0 || weight_a.rows == 0 || weight_a.cols == 0 {
 		return
 	}
-	assert(len(dst_a) >= n_tokens*weight_a.rows && len(dst_b) >= n_tokens*weight_a.rows)
+	assert(len(dst_a) >= n_tokens*weight_a.rows)
+	if !fuse_swiglu {
+		assert(len(dst_b) >= n_tokens*weight_a.rows)
+	}
 	cols := weight_a.cols
 	job := Mat_Mul_Job {
 		dst = dst_a, dst_pair = dst_b, x = x, weight = weight_a, weight_pair = weight_b,
@@ -621,8 +663,33 @@ mat_mul_pair_prepared :: proc(
 		n_tokens = n_tokens, row_tiles = (weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE,
 		full_token_tiles = n_tokens/MAT_TOKENS_PER_TILE,
 		full_tiles = (n_tokens/MAT_TOKENS_PER_TILE)*((weight_a.rows + MAT_ROWS_PER_TILE - 1)/MAT_ROWS_PER_TILE),
+		fuse_swiglu = fuse_swiglu,
 	}
 	mat_mul_dispatch(&job, pool)
+}
+
+mat_mul_pair_prepared :: proc(
+	dst_a, dst_b: []f32,
+	weight_a, weight_b: Mat_Weight,
+	x: []f32,
+	n_tokens: int,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	mat_mul_pair_impl(dst_a, dst_b, weight_a, weight_b, x, n_tokens, scratch, pool, false)
+}
+
+// Fused gate + up + SwiGLU using pre-encoded activations in `scratch`:
+// `dst_swiglu[t*rows + n] = silu(dot(gate[n], x[t])) * dot(up[n], x[t])`.
+mat_mul_swiglu_prepared :: proc(
+	dst_swiglu: []f32,
+	gate, up: Mat_Weight,
+	x: []f32,
+	n_tokens: int,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	mat_mul_pair_impl(dst_swiglu, nil, gate, up, x, n_tokens, scratch, pool, true)
 }
 
 @(private)
@@ -1021,6 +1088,7 @@ Mat_Pair_Job :: struct {
 	threads:     int,
 	next_a:      i32,
 	next_b:      i32,
+	fuse_swiglu: bool,
 }
 
 @(private)
@@ -1030,6 +1098,39 @@ mat_pair_body :: proc(start, end, _: int, user_data: rawptr) {
 	acts := [1][]f32{job.x[:job.cols]}
 	q8_k := [1][]quant.Block_Q8_K{job.q8_k}
 	q8_0 := [1][]quant.Block_Q8_0{job.q8_0}
+	if job.fuse_swiglu {
+		if job.threads > 1 {
+			for {
+				base := int(intrinsics.atomic_add_explicit(&job.next_a, TILE_CHUNK, .Relaxed))
+				if base >= job.row_tiles {
+					break
+				}
+				stop := min(base+TILE_CHUNK, job.row_tiles)
+				for tile in base..<stop {
+					n0 := tile*MAT_ROWS_PER_TILE
+					count := min(MAT_ROWS_PER_TILE, rows-n0)
+					out_a, out_b: [MAT_ROWS_PER_TILE][1]f32
+					dot_row_group(job.weight_a, job.row_bytes_a, n0, acts, q8_k, q8_0, &out_a)
+					dot_row_group(job.weight_b, job.row_bytes_b, n0, acts, q8_k, q8_0, &out_b)
+					for r in 0..<count {
+						job.dst_a[n0+r] = silu(out_a[r][0]) * out_b[r][0]
+					}
+				}
+			}
+			return
+		}
+		for tile in start..<end {
+			n0 := tile*MAT_ROWS_PER_TILE
+			count := min(MAT_ROWS_PER_TILE, rows-n0)
+			out_a, out_b: [MAT_ROWS_PER_TILE][1]f32
+			dot_row_group(job.weight_a, job.row_bytes_a, n0, acts, q8_k, q8_0, &out_a)
+			dot_row_group(job.weight_b, job.row_bytes_b, n0, acts, q8_k, q8_0, &out_b)
+			for r in 0..<count {
+				job.dst_a[n0+r] = silu(out_a[r][0]) * out_b[r][0]
+			}
+		}
+		return
+	}
 	// Each matrix is swept in its own pass so every worker streams one weight
 	// buffer contiguously instead of jumping between the two payloads every
 	// four rows. The quantized activation stays in scratch and L1 either way.
@@ -1135,17 +1236,20 @@ mat_vec_prepare_pair :: proc(x: []f32, dtype_a, dtype_b: tensor.DType, scratch: 
 	return .None
 }
 
-// Multiplies equally shaped matrices using a matching mat_vec_prepare_pair
-// result. The caller owns the weights and can reuse the read-only scratch.
-mat_vec_pair_prepared :: proc(
+@(private)
+mat_vec_pair_impl :: proc(
 	dst_a, dst_b: []f32,
 	weight_a, weight_b: Mat_Weight,
 	x: []f32,
 	scratch: ^Scratch,
-	pool: ^tensor.Thread_Pool = nil,
+	pool: ^tensor.Thread_Pool,
+	fuse_swiglu: bool,
 ) {
 	assert(weight_a.rows == weight_b.rows && weight_a.cols == weight_b.cols, "paired weights must have the same shape")
-	assert(len(dst_a) >= weight_a.rows && len(dst_b) >= weight_b.rows, "paired destinations are too small")
+	assert(len(dst_a) >= weight_a.rows, "paired destination is too small")
+	if !fuse_swiglu {
+		assert(len(dst_b) >= weight_a.rows, "paired destination is too small")
+	}
 	cols := weight_a.cols
 	blocks_k := tensor.dtype_block_count(.Q8_K, cols)
 	blocks_q8_0 := tensor.dtype_block_count(.Q8_0, cols)
@@ -1162,6 +1266,7 @@ mat_vec_pair_prepared :: proc(
 		row_bytes_a  = weight_row_bytes(weight_a),
 		row_bytes_b  = weight_row_bytes(weight_b),
 		row_tiles    = row_tiles,
+		fuse_swiglu  = fuse_swiglu,
 	}
 	streamed := weight_a.rows*(job.row_bytes_a + job.row_bytes_b)
 	if pool_can_parallelize(pool, row_tiles, streamed) {
@@ -1173,6 +1278,30 @@ mat_vec_pair_prepared :: proc(
 		job.threads = 1
 		mat_pair_body(0, row_tiles, 0, rawptr(&job))
 	}
+}
+
+// Multiplies equally shaped matrices using a matching mat_vec_prepare_pair
+// result. The caller owns the weights and can reuse the read-only scratch.
+mat_vec_pair_prepared :: proc(
+	dst_a, dst_b: []f32,
+	weight_a, weight_b: Mat_Weight,
+	x: []f32,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	mat_vec_pair_impl(dst_a, dst_b, weight_a, weight_b, x, scratch, pool, false)
+}
+
+// Fused gate + up + SwiGLU matrix-vector product using a matching
+// mat_vec_prepare_pair result: `dst_swiglu[n] = silu(dot(gate[n], x)) * dot(up[n], x)`.
+mat_vec_swiglu_prepared :: proc(
+	dst_swiglu: []f32,
+	gate, up: Mat_Weight,
+	x: []f32,
+	scratch: ^Scratch,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	mat_vec_pair_impl(dst_swiglu, nil, gate, up, x, scratch, pool, true)
 }
 
 @(private)
