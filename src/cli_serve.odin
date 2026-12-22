@@ -214,8 +214,9 @@ command_serve :: proc(args: []string) {
 	if ctx <= 0 {
 		fail("--ctx must be positive")
 	}
-	// Speculative decoding mirrors `run`: greedy-only, verified per round.
-	// Requests that sample keep the plain path; the flags only arm it.
+	// Speculative decoding mirrors `run`: greedy requests keep the
+	// zero-readback argmax fast path, and sampling requests run exact
+	// speculative sampling.
 	mtp_drafts := option_mtp_drafts(&options)
 	draft_max := max(model.LFM3_VK_SPEC_MAX_M - 1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM)
 	ngram_drafts, ngram_failure := parse_draft_count(&options, "draft", draft_max)
@@ -1382,11 +1383,11 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	history := make([dynamic]i32, 0, len(job.prompt) + job.max_tokens + 1)
 	append(&history, ..job.prompt)
 	device_greedy := greedy_on_device(session, job.params)
-	// Speculative rounds are greedy-only: arm them only when the sampler is
-	// a plain argmax. Sampling requests keep the plain path untouched. The
-	// rounds truncate at the server's stop ids, so a round never commits a
-	// token the consumer would not have emitted from the plain path.
-	spec_armed := device_greedy && (session.spec != nil || session.lfm_spec != nil) && !multimodal
+	// Speculative rounds run on both greedy (zero-readback argmax fast path)
+	// and sampled requests (exact speculative sampling). The rounds truncate
+	// at the server's stop ids, so a round never commits a token the consumer
+	// would not have emitted from the plain path.
+	spec_armed := serve_spec_armed(session, multimodal)
 	spec_queue: [model.QWEN4_VK_SPEC_MAX_DRAFT + 1]i32
 	spec_queue_len, spec_queue_head := 0, 0
 	spec_begun := false
@@ -1453,7 +1454,8 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 					// worker never appends to it while running); share its
 					// backing storage instead of copying into the temp
 					// arena the loop frees every iteration.
-					written, ok := serve_spec_round(session, next, position, spec_queue[:limit], state.stop_ids[:])
+					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
+					written, ok := serve_spec_round(session, next, position, spec_queue[:limit], state.stop_ids[:], spec_sampler, spec_history)
 					if !ok || written <= 0 {
 						// A failed round leaves the engine mid-round: the
 						// round contracts say to abandon the stream. Reset
@@ -1524,6 +1526,13 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	serve_complete(&output, finish, usage)
 }
 
+// serve_spec_armed reports whether a request can use the session's armed
+// speculative drafter (for both greedy and sampled requests).
+@(private)
+serve_spec_armed :: proc(session: ^Session, multimodal: bool) -> bool {
+	return (session.spec != nil || session.lfm_spec != nil) && !multimodal
+}
+
 // serve_spec_head_commit folds a successful round into the consumer's lead
 // over the prefix cache: the round committed `written` tokens, all but the
 // bonus token (the queue's last entry) were fed to the engine.
@@ -1570,13 +1579,21 @@ serve_spec_begin :: proc(session: ^Session, prompt: []i32, first_token: i32) -> 
 // nothing and the caller recovers with `serve_spec_recover` before stepping
 // `current` on the plain path.
 @(private)
-serve_spec_round :: proc(session: ^Session, current: i32, position: int, out: []i32, stop_ids: []i32) -> (written: int, ok: bool) {
+serve_spec_round :: proc(
+	session: ^Session,
+	current: i32,
+	position: int,
+	out: []i32,
+	stop_ids: []i32,
+	sampler: ^model.Sampler = nil,
+	history: []i32 = nil,
+) -> (written: int, ok: bool) {
 	if session.spec != nil {
 		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
 		if !on_gpu {
 			return 0, false
 		}
-		count, err := model.qwen4_vk_spec_round(session.spec, &engine.scratch, &engine.pool, current, out, stop_ids)
+		count, err := model.qwen4_vk_spec_round(session.spec, &engine.scratch, &engine.pool, current, out, stop_ids, sampler, history)
 		return count, err == .None
 	}
 	if session.lfm_spec != nil {
@@ -1585,7 +1602,7 @@ serve_spec_round :: proc(session: ^Session, current: i32, position: int, out: []
 			return 0, false
 		}
 		count, _, err := model.lfm3_vk_spec_round(
-			&engine.exec, session.lfm_spec, current, position, out, stop_ids, &session.lfm_spec_stats,
+			&engine.exec, session.lfm_spec, current, position, out, stop_ids, &session.lfm_spec_stats, sampler, history,
 		)
 		return count, err == .None
 	}

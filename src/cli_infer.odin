@@ -326,11 +326,11 @@ command_run :: proc(args: []string) {
 	if draft_failure != "" {
 		fail(draft_failure)
 	}
-	if drafts > 0 && (mtp_drafts > 0 || !greedy_decode_params(params) || device == .Cpu) {
-		fail("--draft requires greedy LFM3 Vulkan decoding and cannot be combined with --mtp")
+	if drafts > 0 && (mtp_drafts > 0 || device == .Cpu) {
+		fail("--draft requires LFM3 Vulkan decoding and cannot be combined with --mtp")
 	}
-	if mtp_drafts > 0 && (!greedy_decode_params(params) || device == .Cpu) {
-		fail("--mtp requires greedy sampling on the Qwen4 Vulkan backend")
+	if mtp_drafts > 0 && device == .Cpu {
+		fail("--mtp requires the Qwen4 Vulkan backend")
 	}
 
 	cache_before, cache_at_capture: Maybe(u64)
@@ -561,14 +561,17 @@ command_run :: proc(args: []string) {
 							fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 						}
 					}
-					queue_len = greedy_mtp_round(&spec, session, spec_engine, history[:], position, queue[:limit], stop_tokens[:], &recovery_used, vision.input)
+					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
+					queue_len = greedy_mtp_round(&spec, session, spec_engine, history[:], position, queue[:limit], stop_tokens[:], &recovery_used, vision.input, spec_sampler, spec_history)
 				} else if prompt_lookup.ready {
 					if generated == 1 {
 						vk_check(model.lfm3_vk_spec_begin(&draft_engine.exec, &prompt_lookup, prompt_ids, next), "start prompt lookup")
 					}
 					step := metrics_step_begin(session, .Decode)
+					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
 					written, _, err := model.lfm3_vk_spec_round(
 						&draft_engine.exec, &prompt_lookup, next, position, queue[:limit], stop_tokens[:], &draft_stats,
+						spec_sampler, spec_history,
 					)
 					vk_check(err, "verify prompt lookup")
 					metrics_step_end(session, .Decode, step, position, written)
@@ -717,6 +720,20 @@ greedy_decode_params :: proc(params: model.Sampler_Params) -> bool {
 	return penalty_off
 }
 
+// spec_sampling_args keeps the zero-readback argmax fast path (nil sampler and
+// history) for greedy decodes, and forwards both for sampled speculation.
+@(private)
+spec_sampling_args :: proc(
+	device_greedy: bool,
+	sampler: ^model.Sampler,
+	history: []i32,
+) -> (spec_sampler: ^model.Sampler, spec_history: []i32) {
+	if device_greedy {
+		return nil, nil
+	}
+	return sampler, history
+}
+
 // greedy_on_device reports whether decode can take the device argmax path: an
 // LFM3, Inkling2 or Qwen4 Vulkan session with greedy sampling settings.
 @(private)
@@ -823,7 +840,14 @@ begin_qwen4_recovery :: proc(
 }
 
 @(private)
-replay_qwen4_step :: proc(session: ^Session, prefix: []i32, token: i32, vision: model.Multimodal_Input) -> i32 {
+replay_qwen4_step :: proc(
+	session: ^Session,
+	prefix: []i32,
+	token: i32,
+	vision: model.Multimodal_Input,
+	sampler: ^model.Sampler = nil,
+	history: []i32 = nil,
+) -> i32 {
 	if len(vision.tokens) > 0 {
 		if _, ok := session_forward_multimodal(session, vision, false); !ok {
 			fail("cannot replay the image prompt")
@@ -832,6 +856,14 @@ replay_qwen4_step :: proc(session: ^Session, prefix: []i32, token: i32, vision: 
 	chunk := session_prefill_chunk(session)
 	for start := len(vision.tokens); start < len(prefix); start += chunk {
 		session_forward_tokens(session, prefix[start:min(start+chunk, len(prefix))], start, false)
+	}
+	if sampler != nil {
+		logits := session_forward_token(session, token, len(prefix))
+		next := model.sample(sampler, logits, history)
+		if next < 0 {
+			fail("Qwen4 recovery produced non-finite logits")
+		}
+		return next
 	}
 	return session_greedy_token(session, token, len(prefix))
 }
@@ -863,16 +895,18 @@ greedy_mtp_round :: proc(
 	out, stop_tokens: []i32,
 	used: ^bool,
 	vision: model.Multimodal_Input = {},
+	sampler: ^model.Sampler = nil,
+	spec_history: []i32 = nil,
 ) -> int {
 	step := metrics_step_begin(session, .Decode)
 	drafted := spec.stats.mtp_drafted
 	accepted := spec.stats.mtp_accepted
 	verify_ns := spec.stats.verify_ns
 	token := history[position]
-	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens)
+	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens, sampler, spec_history)
 	if err != .None {
 		if prefix, recover := begin_qwen4_recovery(session, history, position, used, spec.last_hybrid_err, spec, err); recover {
-			out[0] = replay_qwen4_step(session, prefix, token, vision)
+			out[0] = replay_qwen4_step(session, prefix, token, vision, sampler, spec_history)
 			metrics_step_end(session, .Decode, step, position, 1)
 			return 1
 		}

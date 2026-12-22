@@ -118,8 +118,8 @@ usage:
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
       [--slab-limit N] [--mtp N] [--draft N] [--spec-gate / --no-spec-gate]
       [--adaptive-depth] [--reserve-mtp] [--mtp-active N] [--mtp-resident N]
-      --mtp/--draft arm verified greedy speculation (Qwen4 MTP / n-gram);
-      sampling requests (temp > 0) always take the plain path.
+      --mtp/--draft arm verified speculation (Qwen4 MTP / n-gram) for both
+      greedy and sampled requests.
       Serve the OpenAI chat and completion APIs over HTTP (see serve below).
   ternshift serve --models-dir <dir> [--models-preset <file.ini>] [--models-max 1]
       [--no-models-autoload] [--host 127.0.0.1] [--port 8080] [--api-key <key>]

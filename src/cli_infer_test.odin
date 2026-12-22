@@ -384,3 +384,24 @@ greedy_on_device_covers_vulkan_engines_only :: proc(t: ^testing.T) {
 	session.engine = cast(^Qwen4_Cpu_Engine)nil
 	testing.expect(t, !greedy_on_device(&session, greedy), "the CPU engine has no device argmax")
 }
+
+@(test)
+spec_sampling_routing_preserves_greedy_fast_path :: proc(t: ^testing.T) {
+	qwen_spec: model.Qwen4_Vk_Spec_State
+	lfm_spec: model.LFM3_Vk_Spec_State
+	plain := Session{}
+	testing.expect(t, !serve_spec_armed(&plain, false))
+	with_qwen := Session{spec = &qwen_spec}
+	testing.expect(t, serve_spec_armed(&with_qwen, false))
+	testing.expect(t, !serve_spec_armed(&with_qwen, true), "multimodal requests stay off spec")
+	with_lfm := Session{lfm_spec = &lfm_spec}
+	testing.expect(t, serve_spec_armed(&with_lfm, false))
+	testing.expect(t, !serve_spec_armed(&with_lfm, true), "multimodal requests stay off spec")
+
+	sampler: model.Sampler
+	history := []i32{1, 2, 3}
+	gs, gh := spec_sampling_args(true, &sampler, history)
+	testing.expect(t, gs == nil && gh == nil, "greedy passes nil sampler/history to stay on the argmax fast path")
+	ss, sh := spec_sampling_args(false, &sampler, history)
+	testing.expect(t, ss == &sampler && len(sh) == len(history) && raw_data(sh) == raw_data(history))
+}
