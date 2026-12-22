@@ -892,25 +892,23 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}
-	small_gemm_entries := [5]struct {
-		kernel: Qwen4_Vk_Hybrid_Gemv,
-		name8:  string,
-		name16: string,
-	}{
-		{.Q4_K, "gemm8_q4_k.spv", "gemm16_q4_k.spv"},
-		{.Q5_K, "gemm8_q5_k.spv", "gemm16_q5_k.spv"},
-		{.Q6_K, "gemm8_q6_k.spv", "gemm16_q6_k.spv"},
-		{.Q4_0, "gemm8_q4_0.spv", "gemm16_q4_0.spv"},
-		{.Q8_0, "gemm8_q8_0.spv", "gemm16_q8_0.spv"},
-	}
-	for entry in small_gemm_entries {
-		if batch.gemm_pipes[int(entry.kernel)].pipeline == 0 && !qwen4_vk_hybrid_model_uses_kernel(executor.weights, entry.kernel) {
+	for kernel in QWEN4_PROJECTION_DTYPES {
+		index := int(kernel)
+		if batch.gemm_pipes[index].pipeline == 0 && !qwen4_vk_hybrid_model_uses_kernel(executor.weights, kernel) {
 			continue
 		}
+		grid_bytes := grid_sizes[kernel] * size_of(u32)
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm8_pipes[int(entry.kernel)], entry.name8, 3, size_of(vk.Gemm_Params))
-		_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm16_pipes[int(entry.kernel)], entry.name16, 3, size_of(vk.Gemm_Params))
+		if executor.ctx.caps.max_compute_workgroup_invocations >= 256 &&
+		   executor.ctx.caps.max_compute_workgroup_size[0] >= 256 {
+			if executor.ctx.caps.max_compute_shared_memory_size >= 8*64*16+grid_bytes {
+				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm8_pipes[index], qwen4_matrix_shader("gemm8", kernel), 3, size_of(vk.Gemm_Params))
+			}
+			if executor.ctx.caps.max_compute_shared_memory_size >= 16*64*16+grid_bytes {
+				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm16_pipes[index], qwen4_matrix_shader("gemm16", kernel), 3, size_of(vk.Gemm_Params))
+			}
+		}
 		executor.ctx.last_result = last_result
 		executor.last_vk_error = last_vk_error
 	}

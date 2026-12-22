@@ -1563,14 +1563,14 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 		lfm3_vk_load_pipeline(ex, gemv, 3, size_of(Lfm3_Vk_Gemv_Params), &pipes.gemv[dtype]) or_return
 		lfm3_vk_load_pipeline(ex, gemm, 3, size_of(vk.Gemm_Params), &pipes.gemm[dtype]) or_return
 		lfm3_vk_load_pipeline(ex, gemm64, 3, size_of(vk.Gemm_Params), &pipes.gemm64[dtype]) or_return
+		gemm8 := lfm3_vk_shader_name(pipes.gemm8_names[dtype][:], "gemm8", dtype)
+		gemm16 := lfm3_vk_shader_name(pipes.gemm16_names[dtype][:], "gemm16", dtype)
+		lfm3_vk_load_pipeline(ex, gemm8, 3, size_of(vk.Gemm_Params), &pipes.gemm8[dtype], allow_device_fallback = true) or_return
+		lfm3_vk_load_pipeline(ex, gemm16, 3, size_of(vk.Gemm_Params), &pipes.gemm16[dtype], allow_device_fallback = true) or_return
 		#partial switch dtype {
 		case .Q4_K, .Q5_K, .Q6_K, .Q4_0, .Q8_0:
-			gemm8 := lfm3_vk_shader_name(pipes.gemm8_names[dtype][:], "gemm8", dtype)
-			gemm16 := lfm3_vk_shader_name(pipes.gemm16_names[dtype][:], "gemm16", dtype)
 			gemm8_gu := lfm3_vk_shader_name(pipes.gemm8_gate_up_names[dtype][:], "gemm8_gate_up", dtype)
 			gemm16_gu := lfm3_vk_shader_name(pipes.gemm16_gate_up_names[dtype][:], "gemm16_gate_up", dtype)
-			lfm3_vk_load_pipeline(ex, gemm8, 3, size_of(vk.Gemm_Params), &pipes.gemm8[dtype]) or_return
-			lfm3_vk_load_pipeline(ex, gemm16, 3, size_of(vk.Gemm_Params), &pipes.gemm16[dtype]) or_return
 			lfm3_vk_load_pipeline(ex, gemm8_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm8_gate_up[dtype]) or_return
 			lfm3_vk_load_pipeline(ex, gemm16_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm16_gate_up[dtype]) or_return
 		}

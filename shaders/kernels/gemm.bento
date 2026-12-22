@@ -102,43 +102,47 @@ struct GateUpBindings {
 [[stage(.Compute), workgroup_size(256)]]
 fn main_small16(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tile_x: workgroup [array; 16 * 64]f32x4;
+	let grid: workgroup [array; FORMAT_GRID]u32;
 	gemm_core::run_gemm_small_m(
 		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
 		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 16, 2, false, &tile_x,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, false, &tile_x, &grid,
 	);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main_small8(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tile_x: workgroup [array; 8 * 64]f32x4;
+	let grid: workgroup [array; FORMAT_GRID]u32;
 	gemm_core::run_gemm_small_m(
 		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
 		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 8, 2, false, &tile_x,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, false, &tile_x, &grid,
 	);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main_small16_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tile_x: workgroup [array; 16 * 64]f32x4;
+	let grid: workgroup [array; FORMAT_GRID]u32;
 	gemm_core::run_gemm_small_m(
 		cs.pc.rows, cs.pc.cols, wg.id.x * 32,
 		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 16, 2, true, &tile_x,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, true, &tile_x, &grid,
 	);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main_small8_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tile_x: workgroup [array; 8 * 64]f32x4;
+	let grid: workgroup [array; FORMAT_GRID]u32;
 	gemm_core::run_gemm_small_m(
 		cs.pc.rows, cs.pc.cols, wg.id.x * 32,
 		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 8, 2, true, &tile_x,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, true, &tile_x, &grid,
 	);
 }

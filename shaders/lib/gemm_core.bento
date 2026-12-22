@@ -437,6 +437,7 @@ export fn run_gemm_small_m(
 	const ROWS_PER_GROUP: u32,
 	const FUSED_GATE_UP: b32,
 	tile_x: &workgroup [array; const TILE_X_LEN]f32x4,
+	grid: &workgroup [array; const GRID_LEN]u32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup)
 	requires (SMALL_THREADS == 64 || SMALL_THREADS == 128 || SMALL_THREADS == 256) &&
 	         (SMALL_TOKENS == 8 || SMALL_TOKENS == 16) &&
@@ -471,6 +472,12 @@ export fn run_gemm_small_m(
 
 	let remaining = token_end > token_base ? std::min(token_end - token_base, SMALL_TOKENS) : 0;
 	let x_load_base = token_base * x_stride;
+
+	// Populate the IQ lookup table once before the K-loop; the first loop
+	// barrier publishes it before `dot32` reads it.
+	const if !(FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K || FMT == .Q4_0 || FMT == .Q8_0) && GRID_LEN > 1 {
+		quant_decode::load_grid(grid, tid, SMALL_THREADS, FMT);
+	}
 
 	// Precompute lane's swizzled LDS base positions for its 4 vec4 pairs.
 	// The high half is a constant offset/XOR from the low half so it folds
@@ -684,6 +691,24 @@ export fn run_gemm_small_m(
 					let xhi = tile_x[c * 64 + k_hi];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
 						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+					}
+				}
+			}
+		} else {
+			// Also publishes `grid` written by `load_grid` before the loop.
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			let unit = block * 8 + sub;
+			const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+				let x: [array; 8]f32x4;
+				const for let w: u32 = 0; w < 4; w += 1 {
+					x[w] = tile_x[c * 64 + x_k_base[w]];
+					x[w + 4] = tile_x[c * 64 + (x_k_base[w] ^ 4)];
+				}
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					const if FUSED_GATE_UP && r == 1 {
+						acc[r][c] = quant_decode::dot32(weights_up, r_bytes[r], unit, x, acc[r][c], grid, FMT, BLOCK_BYTES);
+					} else {
+						acc[r][c] = quant_decode::dot32(weights, r_bytes[r], unit, x, acc[r][c], grid, FMT, BLOCK_BYTES);
 					}
 				}
 			}
