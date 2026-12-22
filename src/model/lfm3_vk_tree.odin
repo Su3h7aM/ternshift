@@ -1,0 +1,878 @@
+package model
+
+// Vulkan tree verification and state commit for LFM3 target models used with
+// DFlash2 speculative drafting.
+//
+// Each round runs a rooted draft tree of `M = tree.count <= max_rows` rows in
+// topological order (row 0 = anchor):
+//   - ShortConv layers save `bcx` into `tree_bcx_buf` and run `shortconv_tree`
+//     (read-only against `conv_state`).
+//   - Attention layers run `qk_norm_rope_tree` (RoPE at `pos + depth[row]`, KV
+//     written at slot `pos + row`) and `attn_gqa_prefill_tree` (ancestor bitmask
+//     from `tree_meta_buf`).
+//   - Optional tap layers copy `acts.x_a` into `tree_taps_buf` in token-major
+//     layout `[M][num_taps * emb]`.
+// After greedy argmax or sampled rejection verification, a single short commit
+// submission advances every ShortConv state via `shortconv_commit`, compacts
+// accepted KV rows into slots `pos + 1 ..= pos + accepted_count`, and compacts
+// accepted tap rows into `accepted_taps_buf` for the next DFlash2 injection.
+//
+// Destroy the tree state before (or with) the executor: its descriptor sets
+// live in `exec.descriptors`.
+
+import "core:math"
+import "core:mem"
+import "vendor:vulkan"
+import vk "../vk"
+
+// LFM3_Vk_Tree_State owns the pipelines, staging buffers, device buffers, and
+// descriptor sets needed to verify and commit DFlash2 draft trees on an
+// `LFM3_Vk_Executor`.
+LFM3_Vk_Tree_State :: struct {
+	exec:                   ^LFM3_Vk_Executor,
+	allocator:              mem.Allocator,
+	pipes:                  vk.Tree_Pipelines,
+	tap_layers:             []i32,
+	max_rows:               int,
+	num_conv_layers:        int,
+	conv_layer_idx:         []int,
+	conv_bcx_offsets:       []u64,
+
+	// Host-visible coherent staging buffers (.Device_Mapped).
+	parents_buf:            vk.Buffer, // [max_rows]i32
+	depths_buf:             vk.Buffer, // [max_rows]u32
+	tree_meta_buf:          vk.Buffer, // [max_rows][4]u32: [anc_lo, anc_hi, depth, 0]
+	path_nodes_buf:         vk.Buffer, // [DFLASH2_MAX_BLOCK]i32
+
+	// Device-local buffers.
+	tree_bcx_buf:           vk.Buffer, // [num_conv_layers][max_rows * 3 * emb]f32 (aligned)
+	tree_taps_buf:          vk.Buffer, // [max_rows][num_taps * emb]f32
+	accepted_taps_buf:      vk.Buffer, // [DFLASH2_MAX_BLOCK][num_taps * emb]f32
+	verify_lm_in:           vk.Buffer, // [max_rows][emb]f32
+	verify_logits:          vk.Buffer, // [max_rows][vocab]f32
+
+	// Readback buffers.
+	argmax_partials:        vk.Buffer, // [max_rows][argmax_groups * 2]u32
+	verify_logits_readback: vk.Buffer, // lazily allocated only when sampling
+
+	// Descriptor sets allocated from exec.descriptors.
+	kv_state_handle:        vulkan.Buffer,
+	ds_qk_norm_tree:        []vulkan.DescriptorSet,
+	ds_attn_tree:           []vulkan.DescriptorSet,
+	ds_shortconv_tree:      []vulkan.DescriptorSet,
+	ds_shortconv_commit:    []vulkan.DescriptorSet,
+	ds_final_norm:          vulkan.DescriptorSet,
+	ds_lm_head:             vulkan.DescriptorSet,
+	ds_argmax:              vulkan.DescriptorSet,
+
+	ready:                  bool,
+}
+
+@(private)
+lfm3_vk_tree_vk_error :: proc(err: vk.Vk_Error) -> LFM3_Vk_Error {
+	#partial switch err {
+	case .None:
+		return .None
+	case .Device_Unsupported, .Shader_Features_Unsupported:
+		return .Unsupported_Device
+	case .Shader_Not_Found, .Shader_Read_Failed:
+		return .Shader_Missing
+	case .Invalid_Buffer_Size, .Invalid_Binding_Count:
+		return .Invalid_Argument
+	case .Buffer_Create_Failed, .Memory_Allocate_Failed, .Memory_Map_Failed:
+		return .Buffer_Failed
+	case .Descriptor_Set_Allocate_Failed:
+		return .Descriptor_Failed
+	case:
+		return .Pipeline_Failed
+	}
+}
+
+@(private)
+lfm3_vk_tree_attn_groups :: proc(params: vk.Attn_Gqa_Tree_Params, dim128: bool) -> u32 {
+	heads := params.n_head
+	rows := u32(LFM3_VK_ATTN_PREFILL_TILE)
+	if dim128 {
+		if heads % (2 * params.n_head_kv) == 0 {
+			heads /= 2
+		} else {
+			rows *= 2
+		}
+	}
+	return heads * ((params.n_tokens + rows - 1) / rows)
+}
+
+@(private)
+lfm3_vk_tree_write_kv_sets :: proc(ex: ^LFM3_Vk_Executor, s: ^LFM3_Vk_Tree_State) -> LFM3_Vk_Error {
+	acts := &ex.acts
+	g := lfm3_vk_gpu_slice
+	for layer_index in 0 ..< ex.cfg.block_count {
+		layer := &ex.layers[layer_index]
+		if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+			continue
+		}
+		qk_parts := [vk.QK_NORM_ROPE_TREE_BINDINGS]Gpu_Slice{
+			g(ex, acts.q),
+			g(ex, acts.k),
+			g(ex, acts.v),
+			g(ex, layer.attn_q_norm),
+			g(ex, layer.attn_k_norm),
+			g(ex, ex.rope_freqs),
+			g(ex, layer.k_cache),
+			g(ex, layer.v_cache),
+			lfm3_vk_host_slice(&s.depths_buf),
+		}
+		if vk.update_descriptor_ranges(&ex.ctx, s.ds_qk_norm_tree[layer_index], qk_parts[:]) != .None {
+			return .Descriptor_Failed
+		}
+		attn_parts := [vk.ATTN_GQA_TREE_BINDINGS]Gpu_Slice{
+			g(ex, acts.q),
+			g(ex, acts.attn_out),
+			g(ex, layer.k_cache),
+			g(ex, layer.v_cache),
+			g(ex, acts.attn_gate),
+			g(ex, acts.q),
+			g(ex, acts.q),
+			lfm3_vk_host_slice(&s.tree_meta_buf),
+		}
+		if vk.update_descriptor_ranges(&ex.ctx, s.ds_attn_tree[layer_index], attn_parts[:]) != .None {
+			return .Descriptor_Failed
+		}
+	}
+	s.kv_state_handle = ex.state_buffer.handle
+	return .None
+}
+
+// lfm3_vk_tree_init initializes pipelines, staging buffers, device buffers, and
+// descriptor sets for tree verification against `ex`.
+//
+// `tap_layers` is copied and owned by the returned state. `max_rows` must be in
+// `1..=min(DFLASH2_MAX_TREE_ROWS, ex.max_batch)`. Destroy with
+// `lfm3_vk_tree_destroy` before `lfm3_vk_destroy(ex)`.
+lfm3_vk_tree_init :: proc(
+	ex: ^LFM3_Vk_Executor,
+	tap_layers: []i32,
+	max_rows: int = 32,
+) -> (
+	state: LFM3_Vk_Tree_State,
+	err: LFM3_Vk_Error,
+) {
+	if ex == nil || !ex.kernels_ready {
+		return {}, .Invalid_Argument
+	}
+	if max_rows < 1 || max_rows > DFLASH2_MAX_TREE_ROWS {
+		return {}, .Invalid_Argument
+	}
+	if max_rows > ex.max_batch {
+		return {}, .Batch_Too_Large
+	}
+	cfg := &ex.cfg
+	if cfg.key_length % 4 != 0 || cfg.key_length > LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM {
+		return {}, .Unsupported_Device
+	}
+	if cfg.shortconv_l_cache > 9 {
+		return {}, .Unsupported_Device
+	}
+	for l in tap_layers {
+		if l < 0 || int(l) >= cfg.block_count {
+			return {}, .Invalid_Argument
+		}
+	}
+
+	allocator := ex.allocator
+	if allocator.procedure == nil {
+		allocator = context.allocator
+	}
+	state.exec = ex
+	state.allocator = allocator
+	state.max_rows = max_rows
+	defer if err != .None {
+		lfm3_vk_tree_destroy(&state)
+	}
+
+	if len(tap_layers) > 0 {
+		copied := make([]i32, len(tap_layers), allocator)
+		if copied == nil {
+			return {}, .Out_Of_Memory
+		}
+		copy(copied, tap_layers)
+		state.tap_layers = copied
+	}
+
+	// Create the 4 tree verification pipelines.
+	typed := lfm3_vk_kv_typed(ex)
+	kv_features := [2]vk.Bento_Feature{
+		{feature = "attn_core::KvSpec", field = "Key", value = lfm3_vk_kv_feature_name(ex.cache_type_k)},
+		{feature = "attn_core::KvSpec", field = "Value", value = lfm3_vk_kv_feature_name(ex.cache_type_v)},
+	}
+	features_slice := typed ? kv_features[:] : nil
+
+	vk_err: vk.Vk_Error
+	state.pipes.qk_norm_rope_tree, vk_err = vk.create_qk_norm_rope_tree_pipeline(&ex.ctx, typed, features_slice)
+	if vk_err != .None {
+		return {}, lfm3_vk_tree_vk_error(vk_err)
+	}
+	want_dim128 := cfg.key_length == 128 && ex.cache_type_k != .F32 && ex.cache_type_v != .F32
+	state.pipes.attn_gqa_prefill_tree, state.pipes.attn_gqa_tree_is_dim128, vk_err =
+		vk.create_attn_gqa_prefill_tree_pipeline(&ex.ctx, want_dim128, typed, features_slice)
+	if vk_err == .Device_Unsupported && want_dim128 {
+		state.pipes.attn_gqa_prefill_tree, state.pipes.attn_gqa_tree_is_dim128, vk_err =
+			vk.create_attn_gqa_prefill_tree_pipeline(&ex.ctx, false, typed, features_slice)
+	}
+	if vk_err != .None {
+		return {}, lfm3_vk_tree_vk_error(vk_err)
+	}
+	state.pipes.shortconv_tree, vk_err = vk.create_shortconv_tree_pipeline(&ex.ctx)
+	if vk_err != .None {
+		return {}, lfm3_vk_tree_vk_error(vk_err)
+	}
+	state.pipes.shortconv_commit, vk_err = vk.create_shortconv_commit_pipeline(&ex.ctx)
+	if vk_err != .None {
+		return {}, lfm3_vk_tree_vk_error(vk_err)
+	}
+
+	// Host-visible coherent staging buffers.
+	state.parents_buf, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows) * u64(size_of(i32)), .Device_Mapped)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+	state.depths_buf, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows) * u64(size_of(u32)), .Device_Mapped)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+	state.tree_meta_buf, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows) * 4 * u64(size_of(u32)), .Device_Mapped)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+	state.path_nodes_buf, vk_err = vk.create_buffer(&ex.ctx, u64(DFLASH2_MAX_BLOCK) * u64(size_of(i32)), .Device_Mapped)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+
+	// Map ShortConv layers and allocate per-layer bcx stash buffer.
+	emb := cfg.embedding_length
+	state.conv_layer_idx = make([]int, cfg.block_count, allocator)
+	if state.conv_layer_idx == nil {
+		return {}, .Out_Of_Memory
+	}
+	conv_count := 0
+	for layer_index in 0 ..< cfg.block_count {
+		if ex.layers[layer_index].kind == .ShortConv {
+			state.conv_layer_idx[layer_index] = conv_count
+			conv_count += 1
+		} else {
+			state.conv_layer_idx[layer_index] = -1
+		}
+	}
+	state.num_conv_layers = conv_count
+	if conv_count > 0 {
+		state.conv_bcx_offsets = make([]u64, conv_count, allocator)
+		if state.conv_bcx_offsets == nil {
+			return {}, .Out_Of_Memory
+		}
+		bcx_row_bytes := u64(max_rows * 3 * emb) * u64(size_of(f32))
+		align := max(ex.binding_alignment, 16)
+		cursor := u64(0)
+		for conv_idx in 0 ..< conv_count {
+			state.conv_bcx_offsets[conv_idx] = lfm3_vk_align_up(cursor, align)
+			cursor = state.conv_bcx_offsets[conv_idx] + bcx_row_bytes
+		}
+		state.tree_bcx_buf, vk_err = vk.create_buffer(&ex.ctx, cursor, .Device_Local)
+		if vk_err != .None {
+			return {}, .Buffer_Failed
+		}
+	}
+
+	// Tap capture and compacted-taps buffers.
+	if num_taps := len(state.tap_layers); num_taps > 0 {
+		tap_row_bytes := u64(num_taps * emb) * u64(size_of(f32))
+		state.tree_taps_buf, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows) * tap_row_bytes, .Device_Local)
+		if vk_err != .None {
+			return {}, .Buffer_Failed
+		}
+		state.accepted_taps_buf, vk_err = vk.create_buffer(&ex.ctx, u64(DFLASH2_MAX_BLOCK) * tap_row_bytes, .Device_Local)
+		if vk_err != .None {
+			return {}, .Buffer_Failed
+		}
+	}
+
+	// Head staging and argmax readback buffers.
+	state.verify_lm_in, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows * emb) * u64(size_of(f32)), .Device_Local)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+	state.verify_logits, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows * cfg.vocab_size) * u64(size_of(f32)), .Device_Local)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+	partials_bytes := u64(max_rows) * u64(ex.argmax_groups) * 2 * u64(size_of(u32))
+	state.argmax_partials, vk_err = vk.create_buffer(&ex.ctx, partials_bytes, .Readback)
+	if vk_err != .None {
+		return {}, .Buffer_Failed
+	}
+
+	// Allocate per-layer descriptor sets.
+	state.ds_qk_norm_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	state.ds_attn_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	state.ds_shortconv_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	state.ds_shortconv_commit = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	if state.ds_qk_norm_tree == nil || state.ds_attn_tree == nil ||
+	   state.ds_shortconv_tree == nil || state.ds_shortconv_commit == nil {
+		return {}, .Out_Of_Memory
+	}
+
+	acts := &ex.acts
+	g := lfm3_vk_gpu_slice
+	bcx_slice_bytes := u64(max_rows * 3 * emb) * u64(size_of(f32))
+	for layer_index in 0 ..< cfg.block_count {
+		layer := &ex.layers[layer_index]
+		switch layer.kind {
+		case .ShortConv:
+			conv_idx := state.conv_layer_idx[layer_index]
+			lfm3_vk_make_set_into(
+				ex,
+				&state.pipes.shortconv_tree,
+				&state.ds_shortconv_tree[layer_index],
+				g(ex, acts.bcx),
+				g(ex, layer.shortconv_conv),
+				g(ex, layer.conv_state),
+				g(ex, acts.q),
+				lfm3_vk_host_slice(&state.parents_buf),
+			) or_return
+			bcx_slice := Gpu_Slice{
+				buffer = &state.tree_bcx_buf,
+				offset = state.conv_bcx_offsets[conv_idx],
+				size   = bcx_slice_bytes,
+			}
+			lfm3_vk_make_set_into(
+				ex,
+				&state.pipes.shortconv_commit,
+				&state.ds_shortconv_commit[layer_index],
+				bcx_slice,
+				g(ex, layer.conv_state),
+				lfm3_vk_host_slice(&state.path_nodes_buf),
+			) or_return
+		case .Full_Attn, .SWA_Attn:
+			lfm3_vk_alloc_set(ex, &state.pipes.qk_norm_rope_tree, &state.ds_qk_norm_tree[layer_index]) or_return
+			lfm3_vk_alloc_set(ex, &state.pipes.attn_gqa_prefill_tree, &state.ds_attn_tree[layer_index]) or_return
+		}
+	}
+	lfm3_vk_tree_write_kv_sets(ex, &state) or_return
+
+	// Final norm, LM head, and argmax descriptor sets.
+	rows_bytes := u64(max_rows * emb) * u64(size_of(f32))
+	lm_in_slice := Gpu_Slice{buffer = &state.verify_lm_in, offset = 0, size = rows_bytes}
+	lfm3_vk_make_set_into(
+		ex,
+		&ex.pipes.rms_norm,
+		&state.ds_final_norm,
+		Gpu_Slice{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = rows_bytes},
+		Gpu_Slice{buffer = &ex.act_buffer, offset = ex.final_x.offset, size = rows_bytes},
+		g(ex, ex.output_norm),
+		lm_in_slice,
+	) or_return
+	lm_kernel, lm_ok := lfm3_vk_kernel(ex.output.dtype)
+	if !lm_ok {
+		return {}, .Weights_Load
+	}
+	lfm3_vk_make_set_into(
+		ex,
+		lfm3_vk_gemm_pipeline(ex, lm_kernel),
+		&state.ds_lm_head,
+		g(ex, ex.output),
+		lm_in_slice,
+		lfm3_vk_host_slice(&state.verify_logits),
+	) or_return
+	lfm3_vk_make_set_into(
+		ex,
+		&ex.pipes.argmax,
+		&state.ds_argmax,
+		lfm3_vk_host_slice(&state.verify_logits),
+		lfm3_vk_host_slice(&state.argmax_partials),
+	) or_return
+
+	state.ready = true
+	return state, .None
+}
+
+// lfm3_vk_tree_destroy releases pipelines, buffers, and owned host slices. The
+// descriptor sets belong to `exec.descriptors`, so destroy this state before
+// (or with) the executor. Safe to call on a zeroed or already-destroyed state.
+lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
+	if s == nil {
+		return
+	}
+	allocator := s.allocator
+	if allocator.procedure == nil {
+		allocator = context.allocator
+	}
+	if s.exec != nil && s.exec.ctx.device != nil {
+		ctx := &s.exec.ctx
+		vk.destroy_tree_pipelines(ctx, &s.pipes)
+		vk.destroy_buffer(ctx, &s.parents_buf)
+		vk.destroy_buffer(ctx, &s.depths_buf)
+		vk.destroy_buffer(ctx, &s.tree_meta_buf)
+		vk.destroy_buffer(ctx, &s.path_nodes_buf)
+		vk.destroy_buffer(ctx, &s.tree_bcx_buf)
+		vk.destroy_buffer(ctx, &s.tree_taps_buf)
+		vk.destroy_buffer(ctx, &s.accepted_taps_buf)
+		vk.destroy_buffer(ctx, &s.verify_lm_in)
+		vk.destroy_buffer(ctx, &s.verify_logits)
+		vk.destroy_buffer(ctx, &s.argmax_partials)
+		vk.destroy_buffer(ctx, &s.verify_logits_readback)
+	}
+	delete(s.tap_layers, allocator)
+	delete(s.conv_layer_idx, allocator)
+	delete(s.conv_bcx_offsets, allocator)
+	delete(s.ds_qk_norm_tree, allocator)
+	delete(s.ds_attn_tree, allocator)
+	delete(s.ds_shortconv_tree, allocator)
+	delete(s.ds_shortconv_commit, allocator)
+	s^ = {}
+}
+
+@(private)
+lfm3_vk_tree_ensure_logits_readback :: proc(s: ^LFM3_Vk_Tree_State) -> LFM3_Vk_Error {
+	if s.verify_logits_readback.handle != 0 {
+		return .None
+	}
+	bytes := u64(s.max_rows) * u64(s.exec.cfg.vocab_size) * u64(size_of(f32))
+	buf, err := vk.create_buffer(&s.exec.ctx, bytes, .Readback)
+	if err != .None {
+		return .Buffer_Failed
+	}
+	s.verify_logits_readback = buf
+	return .None
+}
+
+@(private)
+lfm3_vk_tree_dispatch_argmax :: proc(
+	ex: ^LFM3_Vk_Executor,
+	s: ^LFM3_Vk_Tree_State,
+	command: ^vk.Command,
+	tokens: int,
+) {
+	params := Lfm3_Vk_Argmax_Params {
+		count  = u32(ex.cfg.vocab_size),
+		groups = u32(ex.argmax_groups),
+		stride = u32(LFM3_VK_ARGMAX_LANES * LFM3_VK_ARGMAX_PER_THREAD),
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.argmax)
+	lfm3_vk_bind_set(command, s.ds_argmax)
+	vk.cmd_push_constants(command, &ex.pipes.argmax, &params, size_of(params))
+	vk.cmd_dispatch(command, params.groups, u32(tokens), 1)
+}
+
+@(private)
+lfm3_vk_tree_finish_argmax :: proc(ex: ^LFM3_Vk_Executor, s: ^LFM3_Vk_Tree_State, step: int) -> i32 {
+	groups := ex.argmax_groups
+	base := step * groups * 2
+	partials := (cast([^]u32)s.argmax_partials.mapped)[base:base + groups * 2]
+	best_key := u32(0)
+	best_index := u32(0)
+	for group in 0 ..< groups {
+		key := partials[group * 2 + 0]
+		if key > best_key {
+			best_key = key
+			best_index = partials[group * 2 + 1]
+		}
+	}
+	return i32(best_index)
+}
+
+@(private)
+lfm3_vk_tree_record_slice :: proc(
+	ex: ^LFM3_Vk_Executor,
+	s: ^LFM3_Vk_Tree_State,
+	command: ^vk.Command,
+	m, pos: int,
+	first_layer, end_layer: int,
+	readback_logits: bool,
+) {
+	cfg := &ex.cfg
+	emb := cfg.embedding_length
+	ff := cfg.feed_forward_length
+
+	if first_layer == 0 {
+		lfm3_vk_dispatch_embed(ex, command, m)
+	}
+	vk.cmd_barrier_compute(command)
+
+	bcx_copy_bytes := u64(m * 3 * emb) * u64(size_of(f32))
+	for layer_index in first_layer ..< end_layer {
+		vk.cmd_record_layer(command, cap = vk.MAX_LAYERS_PER_SUBMIT, label = "lfm3_tree")
+		layer := &ex.layers[layer_index]
+
+		if layer_index == 0 {
+			lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, m)
+			vk.cmd_barrier_compute(command)
+		}
+
+		switch layer.kind {
+		case .ShortConv:
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, m)
+			vk.cmd_barrier_compute(command)
+
+			conv_idx := s.conv_layer_idx[layer_index]
+			if s.tree_bcx_buf.handle != 0 && conv_idx >= 0 {
+				to_transfer := vulkan.MemoryBarrier {
+					sType         = .MEMORY_BARRIER,
+					srcAccessMask = {.SHADER_WRITE},
+					dstAccessMask = {.TRANSFER_READ},
+				}
+				vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
+				bcx_copy := vulkan.BufferCopy {
+					srcOffset = vulkan.DeviceSize(ex.acts.bcx.offset),
+					dstOffset = vulkan.DeviceSize(s.conv_bcx_offsets[conv_idx]),
+					size      = vulkan.DeviceSize(bcx_copy_bytes),
+				}
+				vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, s.tree_bcx_buf.handle, 1, &bcx_copy)
+				from_transfer := vulkan.MemoryBarrier {
+					sType         = .MEMORY_BARRIER,
+					srcAccessMask = {.TRANSFER_WRITE},
+					dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
+				}
+				vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &from_transfer, 0, nil, 0, nil)
+			}
+
+			conv_params := vk.Shortconv_Tree_Params {
+				n_tokens = u32(m),
+				d_inner  = u32(emb),
+				l_cache  = u32(cfg.shortconv_l_cache),
+			}
+			vk.cmd_bind_pipeline(command, &s.pipes.shortconv_tree)
+			lfm3_vk_bind_set(command, s.ds_shortconv_tree[layer_index])
+			vk.cmd_push_constants(command, &s.pipes.shortconv_tree, &conv_params, size_of(conv_params))
+			vk.cmd_dispatch(command, u32((emb + 63) / 64), u32(m), 1)
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, m)
+			vk.cmd_barrier_compute(command)
+
+		case .Full_Attn, .SWA_Attn:
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, m)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, m)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, m)
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, m)
+			vk.cmd_barrier_compute(command)
+
+			qk_params := vk.Qk_Norm_Rope_Tree_Params {
+				n_tokens     = u32(m),
+				n_head       = u32(cfg.head_count),
+				n_head_kv    = u32(layer.n_head_kv),
+				head_dim     = u32(cfg.key_length),
+				n_rot        = u32(cfg.rope_dim),
+				pos_base     = u32(pos),
+				has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,
+				kv_type_k    = u32(ex.cache_type_k),
+				kv_type_v    = u32(ex.cache_type_v),
+				kv_ring_mask = layer.kv_ring_mask,
+				freq_base    = layer.kind == .SWA_Attn ? cfg.rope_freq_base_swa : cfg.rope_freq_base,
+				eps          = cfg.rms_epsilon,
+			}
+			vk.cmd_bind_pipeline(command, &s.pipes.qk_norm_rope_tree)
+			lfm3_vk_bind_set(command, s.ds_qk_norm_tree[layer_index])
+			vk.cmd_push_constants(command, &s.pipes.qk_norm_rope_tree, &qk_params, size_of(qk_params))
+			vk.cmd_dispatch(command, u32(m * (cfg.head_count + layer.n_head_kv)))
+			vk.cmd_barrier_compute(command)
+
+			attn_params := vk.Attn_Gqa_Tree_Params {
+				n_tokens     = u32(m),
+				n_head       = u32(cfg.head_count),
+				n_head_kv    = u32(layer.n_head_kv),
+				head_dim     = u32(cfg.key_length),
+				start_pos    = u32(pos),
+				swa_window   = layer.kind == .SWA_Attn ? u32(cfg.sliding_window) : 0,
+				has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
+				kv_type_k    = u32(ex.cache_type_k),
+				kv_type_v    = u32(ex.cache_type_v),
+				kv_ring_mask = layer.kv_ring_mask,
+				scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
+			}
+			vk.cmd_bind_pipeline(command, &s.pipes.attn_gqa_prefill_tree)
+			lfm3_vk_bind_set(command, s.ds_attn_tree[layer_index])
+			vk.cmd_push_constants(command, &s.pipes.attn_gqa_prefill_tree, &attn_params, size_of(attn_params))
+			vk.cmd_dispatch(command, lfm3_vk_tree_attn_groups(attn_params, s.pipes.attn_gqa_tree_is_dim128))
+			vk.cmd_barrier_compute(command)
+
+			lfm3_vk_dispatch_matmul(ex, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, m)
+			vk.cmd_barrier_compute(command)
+		}
+
+		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, m, layer.has_post_attention_norm, true)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, m)
+		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, m)
+		vk.cmd_barrier_compute(command)
+		lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, m)
+		vk.cmd_barrier_compute(command)
+
+		lfm3_vk_dispatch_res_norm(
+			ex,
+			command,
+			layer.ds_res_tail,
+			m,
+			layer.has_post_ffw_norm,
+			layer_index + 1 < cfg.block_count,
+		)
+		vk.cmd_barrier_compute(command)
+
+		if len(s.tap_layers) > 0 && s.tree_taps_buf.handle != 0 {
+			lfm3_vk_record_layer_taps(
+				ex, command, layer_index, m,
+				s.tap_layers, s.tree_taps_buf.handle, 0, s.max_rows,
+			)
+		}
+	}
+
+	if end_layer < cfg.block_count {
+		return
+	}
+
+	lfm3_vk_dispatch_norm(ex, command, s.ds_final_norm, m)
+	vk.cmd_barrier_compute(command)
+	lfm3_vk_dispatch_matmul(ex, command, s.ds_lm_head, s.ds_lm_head, ex.output, m)
+	if readback_logits {
+		to_transfer := vulkan.MemoryBarrier {
+			sType         = .MEMORY_BARRIER,
+			srcAccessMask = {.SHADER_WRITE},
+			dstAccessMask = {.TRANSFER_READ},
+		}
+		vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
+		copy_region := vulkan.BufferCopy {
+			size = vulkan.DeviceSize(m * cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
+		}
+		vulkan.CmdCopyBuffer(command.buffer, s.verify_logits.handle, s.verify_logits_readback.handle, 1, &copy_region)
+	} else {
+		vk.cmd_barrier_compute(command)
+		lfm3_vk_tree_dispatch_argmax(ex, s, command, m)
+	}
+	vk.cmd_barrier_host_read(command)
+}
+
+@(private)
+lfm3_vk_tree_commit :: proc(
+	ex: ^LFM3_Vk_Executor,
+	s: ^LFM3_Vk_Tree_State,
+	pos: int,
+	res: ^DFlash2_Verify_Result,
+) -> LFM3_Vk_Error {
+	cfg := &ex.cfg
+	emb := cfg.embedding_length
+	path_len := res.accepted_count + 1
+	path_dst := (cast([^]i32)s.path_nodes_buf.mapped)[:path_len]
+	copy(path_dst, res.path_nodes[:path_len])
+
+	slot := ex.active_slot
+	command, cmd_err := lfm3_vk_cmd_begin(ex, slot)
+	if cmd_err != .None {
+		return cmd_err
+	}
+
+	// 1. Advance every ShortConv layer's state along the accepted path.
+	if cfg.shortconv_l_cache > 1 {
+		commit_params := vk.Shortconv_Commit_Params {
+			path_len = u32(path_len),
+			d_inner  = u32(emb),
+			l_cache  = u32(cfg.shortconv_l_cache),
+		}
+		groups := u32((emb + 63) / 64)
+		for layer_index in 0 ..< cfg.block_count {
+			if ex.layers[layer_index].kind != .ShortConv {
+				continue
+			}
+			vk.cmd_bind_pipeline(&command, &s.pipes.shortconv_commit)
+			lfm3_vk_bind_set(&command, s.ds_shortconv_commit[layer_index])
+			vk.cmd_push_constants(&command, &s.pipes.shortconv_commit, &commit_params, size_of(commit_params))
+			vk.cmd_dispatch(&command, groups, 1, 1)
+		}
+	}
+
+	// 2. Compact accepted KV rows into slots pos + 1 ..= pos + accepted_count.
+	// Ascending j is valid because topological order guarantees src >= j; a
+	// TRANSFER -> TRANSFER barrier between copying steps prevents WAR hazards
+	// when a later step writes a slot read by an earlier step.
+	copied_any := false
+	for j in 1 ..= res.accepted_count {
+		src := int(res.path_nodes[j])
+		if src == j {
+			continue
+		}
+		if copied_any {
+			order := vulkan.MemoryBarrier {
+				sType         = .MEMORY_BARRIER,
+				srcAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
+				dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
+			}
+			vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.TRANSFER}, {}, 1, &order, 0, nil, 0, nil)
+		}
+		copied_any = true
+		for layer_index in 0 ..< cfg.block_count {
+			layer := &ex.layers[layer_index]
+			if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+				continue
+			}
+			src_row := u64(pos + src)
+			dst_row := u64(pos + j)
+			if layer.kv_ring_mask != 0 {
+				mask := u64(layer.kv_ring_mask)
+				src_row &= mask
+				dst_row &= mask
+			}
+			k_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
+			v_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
+			regions := [2]vulkan.BufferCopy{
+				{
+					srcOffset = vulkan.DeviceSize(layer.k_cache.offset + src_row * k_row_bytes),
+					dstOffset = vulkan.DeviceSize(layer.k_cache.offset + dst_row * k_row_bytes),
+					size      = vulkan.DeviceSize(k_row_bytes),
+				},
+				{
+					srcOffset = vulkan.DeviceSize(layer.v_cache.offset + src_row * v_row_bytes),
+					dstOffset = vulkan.DeviceSize(layer.v_cache.offset + dst_row * v_row_bytes),
+					size      = vulkan.DeviceSize(v_row_bytes),
+				},
+			}
+			vulkan.CmdCopyBuffer(command.buffer, ex.state_buffer.handle, ex.state_buffer.handle, 2, &regions[0])
+		}
+	}
+
+	// 3. Compact accepted target taps into `accepted_taps_buf` for DFlash2 injection.
+	if num_taps := len(s.tap_layers); num_taps > 0 && s.tree_taps_buf.handle != 0 && s.accepted_taps_buf.handle != 0 {
+		tap_row_bytes := u64(num_taps * emb) * u64(size_of(f32))
+		regions: [DFLASH2_MAX_BLOCK]vulkan.BufferCopy
+		for j in 0 ..< path_len {
+			regions[j] = vulkan.BufferCopy {
+				srcOffset = vulkan.DeviceSize(u64(res.path_nodes[j]) * tap_row_bytes),
+				dstOffset = vulkan.DeviceSize(u64(j) * tap_row_bytes),
+				size      = vulkan.DeviceSize(tap_row_bytes),
+			}
+		}
+		vulkan.CmdCopyBuffer(command.buffer, s.tree_taps_buf.handle, s.accepted_taps_buf.handle, u32(path_len), &regions[0])
+	}
+
+	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
+		return submit_err
+	}
+	if wait_err := lfm3_vk_wait(ex, slot, label = "LFM3 tree commit"); wait_err != .None {
+		return wait_err
+	}
+	ex.active_slot = slot ~ 1
+	return .None
+}
+
+// lfm3_vk_tree_verify_and_commit verifies `tree` against the target model at
+// starting position `pos`, runs greedy or sampled tree verification, commits
+// the accepted ShortConv state, KV rows, and target taps, and returns the
+// accepted path plus bonus token.
+lfm3_vk_tree_verify_and_commit :: proc(
+	ex: ^LFM3_Vk_Executor,
+	s: ^LFM3_Vk_Tree_State,
+	tree: ^DFlash2_Tree,
+	pos: int,
+	sampler: ^Sampler = nil,
+	history: []i32 = nil,
+) -> (
+	res: DFlash2_Verify_Result,
+	err: LFM3_Vk_Error,
+) {
+	if ex == nil || s == nil || tree == nil || s.exec != ex || !s.ready || !ex.kernels_ready {
+		return {}, .Invalid_Argument
+	}
+	m := tree.count
+	if m < 1 || m > s.max_rows {
+		return {}, .Batch_Too_Large
+	}
+	cfg := &ex.cfg
+	sampling := sampler != nil && !sampler_is_greedy(sampler.params)
+	if sampling {
+		if sampler.vocab_size < cfg.vocab_size {
+			return {}, .Invalid_Argument
+		}
+		lfm3_vk_tree_ensure_logits_readback(s) or_return
+	}
+
+	lfm3_vk_validate_forward(ex, m, pos) or_return
+	if s.kv_state_handle != ex.state_buffer.handle {
+		lfm3_vk_tree_write_kv_sets(ex, s) or_return
+	}
+	if ex.token_buffer.mapped == nil {
+		return {}, .Transfer_Failed
+	}
+
+	ex.recorded_slot = -1
+	ex.recorded_verify_width = 0
+	ex.recorded_spec_owner = nil
+
+	// Upload tree tokens and metadata.
+	ids := (cast([^]u32)ex.token_buffer.mapped)[:m]
+	parents := (cast([^]i32)s.parents_buf.mapped)[:m]
+	depths := (cast([^]u32)s.depths_buf.mapped)[:m]
+	meta := (cast([^][4]u32)s.tree_meta_buf.mapped)[:m]
+	for i in 0 ..< m {
+		ids[i] = u32(tree.tokens[i])
+		parents[i] = tree.parent[i]
+		d := u32(tree.depth[i])
+		depths[i] = d
+		anc := tree.anc_mask[i]
+		meta[i] = {u32(anc), u32(anc >> 32), d, 0}
+	}
+
+	// Execute trunk + head in sliced, double-buffered submissions so GPU work stays short.
+	slot := ex.active_slot
+	prev_slot := -1
+	prev_first_layer := 0
+	target_slice := ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_BALANCED_PREFILL_LAYERS
+	slice_layers := vk.cmd_slice_layers(cfg.block_count, target_slice, cfg.block_count)
+	for first_layer := 0; first_layer < cfg.block_count; first_layer += slice_layers {
+		end_layer := min(first_layer + slice_layers, cfg.block_count)
+		command, cmd_err := lfm3_vk_cmd_begin(ex, slot, .Split)
+		if cmd_err != .None {
+			if prev_slot >= 0 {
+				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify")
+			}
+			return {}, cmd_err
+		}
+		lfm3_vk_tree_record_slice(ex, s, &command, m, pos, first_layer, end_layer, sampling)
+		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
+			if prev_slot >= 0 {
+				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify")
+			}
+			return {}, submit_err
+		}
+		if prev_slot >= 0 {
+			lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify") or_return
+		}
+		prev_slot = slot
+		prev_first_layer = first_layer
+		slot ~= 1
+	}
+	if prev_slot >= 0 {
+		lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify") or_return
+	}
+	ex.active_slot = slot
+
+	// Verify draft tree against target predictions.
+	if sampling {
+		vocab := cfg.vocab_size
+		logits := (cast([^]f32)s.verify_logits_readback.mapped)[:m * vocab]
+		res = dflash2_verify_tree_sampled(tree, logits, vocab, history, sampler)
+		if res.bonus_token < 0 {
+			return {}, .Invalid_Argument
+		}
+	} else {
+		argmax: [DFLASH2_MAX_TREE_ROWS]i32
+		for step in 0 ..< m {
+			argmax[step] = lfm3_vk_tree_finish_argmax(ex, s, step)
+		}
+		res = dflash2_verify_tree_greedy(tree, argmax[:m])
+	}
+
+	// Commit accepted ShortConv state, KV rows, and target taps.
+	lfm3_vk_tree_commit(ex, s, pos, &res) or_return
+	return res, .None
+}

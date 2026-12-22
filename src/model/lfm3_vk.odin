@@ -815,6 +815,15 @@ LFM3_Vk_Executor :: struct {
 	ds_argmax:     vulkan.DescriptorSet,
 	lm_row_offset: u64,
 
+	// Optional target hidden-state tap capture (e.g. DFlash2 drafting).
+	// `tap_layers` is a borrowed slice of 0-based layer indices; `tap_buffer`
+	// is caller-owned with layout [tap_max_tokens][len(tap_layers) * emb] f32.
+	// Empty `tap_layers` disables capture with zero overhead.
+	tap_layers:       []i32,
+	tap_buffer:       vk.Buffer,
+	tap_token_offset: int,
+	tap_max_tokens:   int,
+
 	kernels_ready: bool,
 	profile:       LFM3_Vk_Profile,
 	// Optional LFM3-Audio encoder attached by `lfm3a_vk_init_audio`.
@@ -5092,6 +5101,96 @@ lfm3_vk_apply_lora_item :: proc(
 // the independent dispatches (q / k / v / gate, and gate / up on the batched
 // path) already share a single barrier. `lfm3_vk_record` and the greedy chain
 // both record through here, so their dispatch streams cannot drift apart.
+// lfm3_vk_capture_prefill_taps configures optional target hidden-state tap
+// capture for subsequent `lfm3_vk_forward_batch` calls. Pass an empty
+// `tap_layers` slice or zero `tap_buffer` to disable capture. `tap_buffer` is
+// caller-owned and must hold `[max_tokens][len(tap_layers) * emb]` f32 values.
+lfm3_vk_capture_prefill_taps :: proc(
+	ex: ^LFM3_Vk_Executor,
+	tap_layers: []i32,
+	tap_buffer: vk.Buffer,
+	token_offset: int,
+	max_tokens: int,
+) {
+	if ex == nil {
+		return
+	}
+	ex.tap_layers = tap_layers
+	ex.tap_buffer = tap_buffer
+	ex.tap_token_offset = token_offset
+	ex.tap_max_tokens = max_tokens
+	ex.recorded_slot = -1
+}
+
+// lfm3_vk_record_layer_taps copies `ex.acts.x_a` rows into `tap_buffer` at
+// layout `[token][tap_idx][emb]` for every entry in `tap_layers` matching
+// `layer_index`.
+@(private)
+lfm3_vk_record_layer_taps :: proc(
+	ex: ^LFM3_Vk_Executor,
+	command: ^vk.Command,
+	layer_index: int,
+	tokens: int,
+	tap_layers: []i32,
+	tap_buffer: vulkan.Buffer,
+	token_offset: int,
+	max_tokens: int,
+) {
+	if len(tap_layers) == 0 || tap_buffer == 0 || tokens <= 0 {
+		return
+	}
+	copy_tokens := min(tokens, max_tokens - token_offset)
+	if copy_tokens <= 0 {
+		return
+	}
+	matched := false
+	for tap_layer in tap_layers {
+		if int(tap_layer) == layer_index {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return
+	}
+	num_taps := len(tap_layers)
+	row_bytes := u64(ex.cfg.embedding_length) * u64(size_of(f32))
+	to_transfer := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE},
+		dstAccessMask = {.TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
+	regions: [64]vulkan.BufferCopy
+	region_count := 0
+	for tap_layer, tap_idx in tap_layers {
+		if int(tap_layer) != layer_index {
+			continue
+		}
+		for t in 0 ..< copy_tokens {
+			regions[region_count] = vulkan.BufferCopy {
+				srcOffset = vulkan.DeviceSize(ex.acts.x_a.offset + u64(t) * row_bytes),
+				dstOffset = vulkan.DeviceSize(u64((token_offset + t) * num_taps + tap_idx) * row_bytes),
+				size      = vulkan.DeviceSize(row_bytes),
+			}
+			region_count += 1
+			if region_count == len(regions) {
+				vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
+				region_count = 0
+			}
+		}
+	}
+	if region_count > 0 {
+		vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
+	}
+	from_transfer := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.TRANSFER_WRITE},
+		dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &from_transfer, 0, nil, 0, nil)
+}
+
 @(private)
 lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, pos: int, first_layer := 0, end_layer := -1) -> LFM3_Vk_Error {
 	cfg := &ex.cfg
@@ -5381,6 +5480,12 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 		)
 		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
+		if len(ex.tap_layers) > 0 && ex.tap_buffer.handle != 0 {
+			lfm3_vk_record_layer_taps(
+				ex, command, layer_index, tokens,
+				ex.tap_layers, ex.tap_buffer.handle, ex.tap_token_offset, ex.tap_max_tokens,
+			)
+		}
 	}
 	return .None
 }
@@ -5702,7 +5807,8 @@ lfm3_vk_recorded_matches :: proc(
 		ex.recorded_pos == pos &&
 		ex.recorded_logits == compute_last_logits &&
 		ex.recorded_argmax == run_argmax &&
-		ex.recorded_hidden == compute_last_hidden
+		ex.recorded_hidden == compute_last_hidden &&
+		(len(ex.tap_layers) == 0 || ex.tap_buffer.handle == 0)
 	)
 }
 
@@ -5831,7 +5937,8 @@ lfm3_vk_run_step :: proc(
 	// Timestamps live in one query pool, so the profiled path records inline. A
 	// scoring step carries a batch-shaped tail, so only a plain decode step is
 	// worth predicting.
-	if prerecord && !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity {
+	if prerecord && !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity &&
+	   (len(ex.tap_layers) == 0 || ex.tap_buffer.handle == 0) {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			if record_err := lfm3_vk_record(
@@ -5892,6 +5999,9 @@ lfm3_vk_forward_batch :: proc(
 		}
 		if err = lfm3_vk_run_step(ex, count, pos + offset - count, last_logits, false, prefill = prefill); err != .None {
 			return nil, err
+		}
+		if len(ex.tap_layers) > 0 && ex.tap_buffer.handle != 0 {
+			ex.tap_token_offset += count
 		}
 		if prefill {
 			vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
