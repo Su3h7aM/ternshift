@@ -20,7 +20,7 @@ compile_quant_kernel() {
     IQ3_XXS) grid_len=256 ;;
     IQ3_S|IQ2_XXS) grid_len=512 ;;
     IQ2_XS|IQ1_S|IQ1_M) grid_len=1024 ;;
-    IQ2_S) grid_len=2048 ;;
+    IQ2_S) grid_len=593 ;;
   esac
   local base="$dir/${kernel}_${format,,}"
   {

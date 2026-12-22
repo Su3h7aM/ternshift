@@ -104,6 +104,15 @@ fn stage_weight(
 	} else const if FMT == .IQ3_S && TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {
 		let base = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		quant_decode::stage_iq3_s_8(tile, slot, weights, grid, base, slice & 7, first);
+	} else const if FMT == .IQ2_S && TILE_LEN == EXPERT_TILE_ROWS * ROW_SLOTS {
+		let base = row_bytes + (slice >> 3) * BLOCK_BYTES;
+		quant_decode::stage_iq2_s_8(tile, slot, weights, grid, base, slice & 7, first);
+	} else const if FMT == .IQ2_S {
+		let base = row_bytes + (slice >> 3) * BLOCK_BYTES;
+		quant_decode::stage_iq2_s_full(tile, slot, weights, grid, base, slice & 7);
+	} else const if FMT == .PTQ1_0 {
+		let base = row_bytes + (slice >> 2) * BLOCK_BYTES;
+		quant_decode::stage_ptq1_0_full(tile, slot, weights, base, slice & 3);
 	} else {
 		quant_decode::stage_slice(tile, slot, weights, row_bytes, slice, first, count, grid, FMT, BLOCK_BYTES, .Slice);
 	}
@@ -211,11 +220,32 @@ export fn run_gemm(
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let acc = [array; 8]f32x4 { zero, zero, zero, zero, zero, zero, zero, zero };
 	let carry: WeightSlice;
+	let coop_f32: [array; 4]f32x4;
+	let coop_f8: [array; 4]u32;
+	let coop_row0 = tid >> 3;
+	let coop_col = tid & 7;
+	let coop_row_stride = row_blocks * BLOCK_BYTES;
 	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	if slices > 0 {
-		thread if stages_weight {
-			prefetch_weight(weights, &carry, row_bytes, 0, FMT, BLOCK_BYTES);
+		const if FMT == .F32 {
+			const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
+				let g_row = row_base + coop_row0 + r * 32;
+				coop_f32[r] = g_row < rows
+					? quant_decode::load_f32x4(weights, ((weight_base + g_row * coop_row_stride) >> 2) + coop_col * 4)
+					: zero;
+			}
+		} else const if FMT == .F8_E4M3 {
+			const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
+				let g_row = row_base + coop_row0 + r * 32;
+				coop_f8[r] = g_row < rows
+					? weights[((weight_base + g_row * coop_row_stride) >> 2) + coop_col]
+					: 0;
+			}
+		} else {
+			thread if stages_weight {
+				prefetch_weight(weights, &carry, row_bytes, 0, FMT, BLOCK_BYTES);
+			}
 		}
 		thread if token_live {
 			let src = x_base + activation_slice_offset(0, quarter, FMT);
@@ -228,13 +258,29 @@ export fn run_gemm(
 	workgroup for let slice: u32 = 0; slice < slices; slice += 1 {
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 
-		thread if weight_lane_live {
-			let slot = weight_lane * ROW_SLOTS;
-			if stages_weight {
-				stage_weight(tile_w, slot, slice, row_bytes, weight_part, weight_count, weights, grid, &carry, FMT, BLOCK_BYTES);
-			} else {
-				for let step: u32 = weight_part * 4; step < (weight_part + weight_count) * 4; step += 1 {
-					tile_w[slot + step] = f32x2 { 0.0, 0.0 };
+		const if FMT == .F32 {
+			const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
+				let slot = (coop_row0 + r * 32) * ROW_SLOTS + coop_col * 2;
+				let v = coop_f32[r];
+				tile_w[slot] = v.xy;
+				tile_w[slot + 1] = v.zw;
+			}
+		} else const if FMT == .F8_E4M3 {
+			const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
+				let slot = (coop_row0 + r * 32) * ROW_SLOTS + coop_col * 2;
+				let v = quant_decode::unpack_f8_e4m3_x4_scaled(coop_f8[r]) * 256.0;
+				tile_w[slot] = v.xy;
+				tile_w[slot + 1] = v.zw;
+			}
+		} else {
+			thread if weight_lane_live {
+				let slot = weight_lane * ROW_SLOTS;
+				if stages_weight {
+					stage_weight(tile_w, slot, slice, row_bytes, weight_part, weight_count, weights, grid, &carry, FMT, BLOCK_BYTES);
+				} else {
+					for let step: u32 = weight_part * 4; step < (weight_part + weight_count) * 4; step += 1 {
+						tile_w[slot + step] = f32x2 { 0.0, 0.0 };
+					}
 				}
 			}
 		}
@@ -245,8 +291,26 @@ export fn run_gemm(
 
 		let next = slice + 1;
 		if next < slices {
-			thread if stages_weight {
-				prefetch_weight(weights, &carry, row_bytes, next, FMT, BLOCK_BYTES);
+			const if FMT == .F32 {
+				let next_w = (next * BLOCK_BYTES) >> 2;
+				const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
+					let g_row = row_base + coop_row0 + r * 32;
+					coop_f32[r] = g_row < rows
+						? quant_decode::load_f32x4(weights, ((weight_base + g_row * coop_row_stride) >> 2) + next_w + coop_col * 4)
+						: zero;
+				}
+			} else const if FMT == .F8_E4M3 {
+				let next_w = (next * BLOCK_BYTES) >> 2;
+				const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
+					let g_row = row_base + coop_row0 + r * 32;
+					coop_f8[r] = g_row < rows
+						? weights[((weight_base + g_row * coop_row_stride) >> 2) + next_w + coop_col]
+						: 0;
+				}
+			} else {
+				thread if stages_weight {
+					prefetch_weight(weights, &carry, row_bytes, next, FMT, BLOCK_BYTES);
+				}
 			}
 			thread if token_live {
 				let src = x_base + activation_slice_offset(next, quarter, FMT);
