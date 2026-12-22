@@ -55,9 +55,9 @@ Matmul_Error :: enum u8 {
 
 activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
 	switch dtype {
-	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .PTQ1_0, .PTQ1_S, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		return .None, .None
-	case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .IQ4_NL:
+	case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .IQ4_NL, .PTQ1_0, .PTQ1_S:
 		return .Q8_0, .None
 	case .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
 		return .Q8_K, .None
@@ -188,7 +188,13 @@ row_dot :: proc(
 			return dot_iq1_m_q8_k_avx2(blocks, q8_k)
 		}
 		return dot_iq1_m_q8_k(blocks, q8_k)
-	case .F8_E4M3, .TQ1_0, .TQ2_0, .PTQ1_0, .PTQ1_S, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+	case .PTQ1_0:
+		blocks := slice.reinterpret([]quant.Block_PTQ1_0, data)
+		return quant.vec_dot_ptq1_0_q8_0(blocks, q8_0)
+	case .PTQ1_S:
+		blocks := slice.reinterpret([]quant.Block_PTQ1_S, data)
+		return quant.vec_dot_ptq1_s_q8_0(blocks, q8_0)
+	case .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		when AVX2_KERNELS {
 			if weight.dtype == .Q2_0 {
 				return dot_low_bit(data, act, quant.dequantize_q2_0)
@@ -231,6 +237,29 @@ mat_tile_weight_rows :: proc(base: [^]u8, offsets: [MAT_ROWS_PER_TILE]int, $T: t
 	return rows
 }
 
+@(private)
+dot_ptq1_row_group :: proc(
+	rows: [MAT_ROWS_PER_TILE][^]$Block,
+	n_blocks: int,
+	q8_0: [$TL][]quant.Block_Q8_0,
+	out: ^[MAT_ROWS_PER_TILE][TL]f32,
+) {
+	out^ = {}
+	for bi in 0..<n_blocks {
+		#unroll for row in 0..<MAT_ROWS_PER_TILE {
+			wb := rows[row][bi]
+			#unroll for lane in 0..<TL {
+				yb := q8_0[lane][bi*4:][:4]
+				when Block == quant.Block_PTQ1_S {
+					out[row][lane] += quant.ptq1_dot_block_q8_0(wb.qs, wb.qh, wb.d, wb.st, true, yb)
+				} else {
+					out[row][lane] += quant.ptq1_dot_block_q8_0(wb.qs, wb.qh, wb.d, {}, false, yb)
+				}
+			}
+		}
+	}
+}
+
 // Computes four weight rows against TL activation rows. The caller pads
 // incomplete tiles by repeating the last live row or token.
 @(private)
@@ -242,9 +271,17 @@ dot_row_group :: proc(
 	q8_0: [TL][]quant.Block_Q8_0,
 	out: ^[MAT_ROWS_PER_TILE][TL]f32,
 ) {
+	offsets := row_group_offsets(weight.rows, row_bytes, n0)
+	base := raw_data(weight.data)
+	#partial switch weight.dtype {
+	case .PTQ1_0:
+		dot_ptq1_row_group(mat_tile_weight_rows(base, offsets, quant.Block_PTQ1_0), len(q8_0[0])/4, q8_0, out)
+		return
+	case .PTQ1_S:
+		dot_ptq1_row_group(mat_tile_weight_rows(base, offsets, quant.Block_PTQ1_S), len(q8_0[0])/4, q8_0, out)
+		return
+	}
 	when AVX2_KERNELS {
-		offsets := row_group_offsets(weight.rows, row_bytes, n0)
-		base := raw_data(weight.data)
 		act_ptrs: [TL][^]f32
 		k_ptrs: [TL][^]quant.Block_Q8_K
 		q8_ptrs: [TL][^]quant.Block_Q8_0
@@ -304,12 +341,14 @@ dot_row_group :: proc(
 				}
 			}
 		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1,
-		     .F8_E4M3, .TQ1_0, .TQ2_0, .PTQ1_0, .PTQ1_S, .MXFP4, .NVFP4, .Q1_0, .Q8_K:
+		     .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q8_K:
 			for lane in 0..<TL {
 				for row in 0..<MAT_ROWS_PER_TILE {
 					out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])
 				}
 			}
+		case .PTQ1_0, .PTQ1_S:
+			unreachable()
 		case .I32, .U32:
 			panic("cpu: unsupported weight dtype")
 		}

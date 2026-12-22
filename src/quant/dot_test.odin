@@ -360,4 +360,24 @@ test_ptq1_dequant_and_dot_parity :: proc(t: ^testing.T) {
 	ws_deq: [QK_K]f32
 	dequantize_row_ptq1_s(ws[:], ws_deq[:])
 	expect_dot_close(t, vec_dot_ptq1_s(ws[:], x[:]), dot_f32_scalar_raw(ws_deq[:], x[:]))
+
+	// Verify Q8_0 SIMD dot kernels match dequantized Q8_0 dot tightly and f32 dot within Q8_0 tolerance.
+	x_q8_0: [QK_K/QK8_0]Block_Q8_0
+	quantize_row_q8_0(x[:], x_q8_0[:])
+	x_q8_deq: [QK_K]f32
+	dequantize_row_q8_0(x_q8_0[:], x_q8_deq[:])
+
+	got_p0_q8 := vec_dot_ptq1_0_q8_0(w0[:], x_q8_0[:])
+	ref_p0_q8 := dot_f32_scalar_raw(w0_deq[:], x_q8_deq[:])
+	ref_p0_f32 := dot_f32_scalar_raw(w0_deq[:], x[:])
+	expect_dot_close(t, got_p0_q8, ref_p0_q8)
+	err_p0 := math.abs(got_p0_q8 - ref_p0_f32)
+	testing.expect(t, err_p0 < 1e-3 || err_p0/math.abs(ref_p0_f32) < 1e-2)
+
+	got_ps_q8 := vec_dot_ptq1_s_q8_0(ws[:], x_q8_0[:])
+	ref_ps_q8 := dot_f32_scalar_raw(ws_deq[:], x_q8_deq[:])
+	ref_ps_f32 := dot_f32_scalar_raw(ws_deq[:], x[:])
+	expect_dot_close(t, got_ps_q8, ref_ps_q8)
+	err_ps := math.abs(got_ps_q8 - ref_ps_f32)
+	testing.expect(t, err_ps < 1e-3 || err_ps/math.abs(ref_ps_f32) < 1e-2)
 }
