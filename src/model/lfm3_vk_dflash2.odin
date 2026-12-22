@@ -148,34 +148,41 @@ lfm3_vk_dflash2_prefill :: proc(
 	}
 	s.stats = {}
 
-	if s.prefill_taps_cap < len(prompt) {
+	chunk_cap := min(len(prompt), ex.max_batch)
+	if chunk_cap <= 0 {
+		return .Invalid_Argument
+	}
+	if s.prefill_taps_cap < chunk_cap {
 		if s.prefill_taps.handle != 0 {
 			vk.destroy_buffer(&ex.ctx, &s.prefill_taps)
 			s.prefill_taps_cap = 0
 		}
 		n_taps := len(s.weights.cfg.target_layer_ids)
-		bytes := u64(len(prompt)) * u64(n_taps) * u64(ex.cfg.embedding_length) * u64(size_of(f32))
+		bytes := u64(chunk_cap) * u64(n_taps) * u64(ex.cfg.embedding_length) * u64(size_of(f32))
 		buf, vk_err := vk.create_buffer(&ex.ctx, bytes, .Device_Local)
 		if vk_err != .None {
 			return .Buffer_Failed
 		}
 		s.prefill_taps = buf
-		s.prefill_taps_cap = len(prompt)
+		s.prefill_taps_cap = chunk_cap
 	}
 
-	lfm3_vk_capture_prefill_taps(ex, s.weights.cfg.target_layer_ids, s.prefill_taps, 0, len(prompt))
 	defer lfm3_vk_capture_prefill_taps(ex, nil, {}, 0, 0)
 
-	logits, err := lfm3_vk_forward_batch(ex, prompt, 0, want_logits)
-	if err != .None {
-		return err
-	}
-	if want_logits {
-		copy(logits_out[:ex.cfg.vocab_size], logits)
-	}
-
-	if !dflash2_vk_inject(&s.drafter, s.prefill_taps, 0, len(prompt)) {
-		return .Pipeline_Failed
+	for start := 0; start < len(prompt); start += chunk_cap {
+		count := min(chunk_cap, len(prompt) - start)
+		is_last := start + count == len(prompt)
+		lfm3_vk_capture_prefill_taps(ex, s.weights.cfg.target_layer_ids, s.prefill_taps, 0, count)
+		logits, err := lfm3_vk_forward_batch(ex, prompt[start:start + count], start, want_logits && is_last)
+		if err != .None {
+			return err
+		}
+		if want_logits && is_last {
+			copy(logits_out[:ex.cfg.vocab_size], logits)
+		}
+		if !dflash2_vk_inject(&s.drafter, s.prefill_taps, start, count) {
+			return .Pipeline_Failed
+		}
 	}
 	return .None
 }
