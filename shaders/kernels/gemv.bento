@@ -663,7 +663,7 @@ fn run_m1(
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if GemvSpec.Columns == .M1 {
-		let grid: workgroup [array; FORMAT_GRID]u32;
+		let grid: workgroup [array; FORMAT == .IQ4_NL ? 16 : FORMAT_GRID]u32;
 		const if GemvSpec.Op == .Dense {
 			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.weights, &cs.output_data, &grid, FORMAT, FORMAT_BYTES, .Dense);
 		} else const if GemvSpec.Op == .Conv {
