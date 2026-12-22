@@ -511,6 +511,8 @@ const BQ: u32 = 32;
 const BK: u32 = 32;
 const MAX_DIM_VEC: u32 = 32;
 const K_VEC_STRIDE: u32 = 33;
+const PAIRS_PER_HEAD: u32 = 64;
+const ROW_STRIDE: u32 = PAIRS_PER_HEAD + 1;
 fn reduce32_max(v: f32, tid: u32, key: u32, scratch: &workgroup [array; 512]f32) -> f32 with (simd: std::SimdGroup) {
 	const if subgroups::SubgroupSpec.Mode == .Portable {
 		scratch[tid] = v;
@@ -627,18 +629,32 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let peak = f32x4 { attn_core::NEG_INF, attn_core::NEG_INF, attn_core::NEG_INF, attn_core::NEG_INF };
 		let mass = zero;
 		const if attn_core::AttnExt.Sink == .Logit {
-			const for let offset: u32 = 0; offset < 4; offset += 1 {
-				thread if row + offset < cs.pc.n_tokens {
-					peak[offset] = attn_core::sink_logit(.Logit, &cs.sinks, (row + offset) * cs.pc.n_head + head);
-					mass[offset] = 1.0;
+			workgroup if cs.pc.splits <= 1 {
+				const for let offset: u32 = 0; offset < 4; offset += 1 {
+					thread if row + offset < cs.pc.n_tokens {
+						peak[offset] = attn_core::sink_logit(.Logit, &cs.sinks, (row + offset) * cs.pc.n_head + head);
+						mass[offset] = 1.0;
+					}
 				}
 			}
+		}
+		let first_tile = begin & ~(BK - 1);
+		let last_tile = last & ~(BK - 1);
+		let total_tiles = (last_tile - first_tile) / BK + 1;
+		let split_start = first_tile;
+		let split_limit = last + 1;
+		workgroup if cs.pc.splits > 1 {
+			let tiles_per_split = (total_tiles + cs.pc.splits - 1) / cs.pc.splits;
+			let t_begin = wg.id.y * tiles_per_split;
+			let t_end = std::min(t_begin + tiles_per_split, total_tiles);
+			split_start = first_tile + t_begin * BK;
+			split_limit = t_begin < t_end ? std::min(first_tile + t_end * BK, last + 1) : split_start;
 		}
 		let acc0 = zero;
 		let acc1 = zero;
 		let acc2 = zero;
 		let acc3 = zero;
-		workgroup for let start = begin & ~(BK - 1); start <= last; start += BK {
+		workgroup for let start = split_start; start < split_limit; start += BK {
 			subgroups::wg_barrier();
 			let key0 = attn_core::kv_row(std::min(start + group, last), cs.pc.kv_ring_mask);
 			let key1 = attn_core::kv_row(std::min(start + group + 16, last), cs.pc.kv_ring_mask);
@@ -711,28 +727,42 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 				acc3 = std::fma(prob4, val.wwww, acc3);
 			}
 		}
-		const for let offset: u32 = 0; offset < 4; offset += 1 {
-			thread if row + offset < cs.pc.n_tokens {
-				let index = (row + offset) * cs.pc.n_head + head;
-				const if attn_core::AttnExt.Gate == .Element {
-					let inv_mass = 1.0 / mass[offset];
-					let elem = index * 128 + lane * 4;
-					let gate = f32x4 {
-						attn_core::out_gate(.Element, 1, cs.gate_data[elem]),
-						attn_core::out_gate(.Element, 1, cs.gate_data[elem + 1]),
-						attn_core::out_gate(.Element, 1, cs.gate_data[elem + 2]),
-						attn_core::out_gate(.Element, 1, cs.gate_data[elem + 3]),
-					} * inv_mass;
-					cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * gate.xy;
-					cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * gate.zw;
-				} else {
-					let gate: f32 = 1.0;
-					if cs.pc.has_gate != 0 {
-						gate = 1.0 / (1.0 + std::exp(-cs.gate_data[index]));
+		workgroup if cs.pc.splits > 1 {
+			const for let offset: u32 = 0; offset < 4; offset += 1 {
+				thread if row + offset < cs.pc.n_tokens {
+					let part_base = (((row + offset) * cs.pc.n_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+					cs.out_data[part_base + lane * 2] = f32x2 { acc0[offset], acc1[offset] };
+					cs.out_data[part_base + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] };
+					thread if lane == 0 {
+						let part_mass = peak[offset] > attn_core::NEG_INF ? mass[offset] : 0.0;
+						cs.out_data[part_base + PAIRS_PER_HEAD] = f32x2 { peak[offset], part_mass };
 					}
-					let scale = gate / mass[offset];
-					cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * scale;
-					cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * scale;
+				}
+			}
+		} else {
+			const for let offset: u32 = 0; offset < 4; offset += 1 {
+				thread if row + offset < cs.pc.n_tokens {
+					let index = (row + offset) * cs.pc.n_head + head;
+					const if attn_core::AttnExt.Gate == .Element {
+						let inv_mass = 1.0 / mass[offset];
+						let elem = index * 128 + lane * 4;
+						let gate = f32x4 {
+							attn_core::out_gate(.Element, 1, cs.gate_data[elem]),
+							attn_core::out_gate(.Element, 1, cs.gate_data[elem + 1]),
+							attn_core::out_gate(.Element, 1, cs.gate_data[elem + 2]),
+							attn_core::out_gate(.Element, 1, cs.gate_data[elem + 3]),
+						} * inv_mass;
+						cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * gate.xy;
+						cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * gate.zw;
+					} else {
+						let gate: f32 = 1.0;
+						if cs.pc.has_gate != 0 {
+							gate = 1.0 / (1.0 + std::exp(-cs.gate_data[index]));
+						}
+						let scale = gate / mass[offset];
+						cs.out_data[index * 64 + lane * 2] = f32x2 { acc0[offset], acc1[offset] } * scale;
+						cs.out_data[index * 64 + lane * 2 + 1] = f32x2 { acc2[offset], acc3[offset] } * scale;
+					}
 				}
 			}
 		}
@@ -794,11 +824,13 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 	let acc_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let acc_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	const if attn_core::AttnExt.Sink == .Logit {
-		const for let r: u32 = 0; r < 4; r += 1 {
-			let sink_row = row_base + lwave * 4 + r;
-			thread if sink_row < n_tokens {
-				rmax[r] = attn_core::sink_logit(.Logit, &cs.sinks, sink_row * cs.pc.n_head + head);
-				rsum[r] = 1.0;
+		workgroup if cs.pc.splits <= 1 {
+			const for let r: u32 = 0; r < 4; r += 1 {
+				let sink_row = row_base + lwave * 4 + r;
+				thread if sink_row < n_tokens {
+					rmax[r] = attn_core::sink_logit(.Logit, &cs.sinks, sink_row * cs.pc.n_head + head);
+					rsum[r] = 1.0;
+				}
 			}
 		}
 	}
@@ -812,7 +844,20 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		first_key = pos_first + 1 - cs.pc.swa_window;
 	}
 
-	workgroup for let tile_start: u32 = first_key & ~(BK - 1); tile_start <= last_key; tile_start += BK {
+	let first_tile = first_key & ~(BK - 1);
+	let last_tile = last_key & ~(BK - 1);
+	let total_tiles = (last_tile - first_tile) / BK + 1;
+	let split_start = first_tile;
+	let split_limit = last_key + 1;
+	workgroup if cs.pc.splits > 1 {
+		let tiles_per_split = (total_tiles + cs.pc.splits - 1) / cs.pc.splits;
+		let t_begin = wg.id.y * tiles_per_split;
+		let t_end = std::min(t_begin + tiles_per_split, total_tiles);
+		split_start = first_tile + t_begin * BK;
+		split_limit = t_begin < t_end ? std::min(first_tile + t_end * BK, last_key + 1) : split_start;
+	}
+
+	workgroup for let tile_start: u32 = split_start; tile_start < split_limit; tile_start += BK {
 		subgroups::wg_barrier();
 
 		// Stage K tile into tile_kv.
@@ -1002,33 +1047,56 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		}
 	}
 
-	// Normalize, apply optional attention gate, store.
+	// Normalize, apply optional attention gate, store (or write unnormalized split partials).
 	let dim_a = lane * 2;
-	for let r: u32 = 0; r < 4; r += 1 {
-		let out_row = row_base + lwave * 4 + r;
-		thread if out_row < n_tokens {
-			let gate_scale: f32 = 1.0;
-			const if attn_core::AttnExt.Gate == .Head {
-				if cs.pc.has_gate != 0 {
-					gate_scale = 1.0 / (1.0 + std::exp(-cs.gate_data[out_row * cs.pc.n_head + head]));
+	workgroup if cs.pc.splits > 1 {
+		for let r: u32 = 0; r < 4; r += 1 {
+			let out_row = row_base + lwave * 4 + r;
+			thread if out_row < n_tokens {
+				let rm = rmax.w;
+				let rs = rsum.w;
+				let aa = acc_a.w;
+				let ab = acc_b.w;
+				if r == 0 { rm = rmax.x; rs = rsum.x; aa = acc_a.x; ab = acc_b.x; }
+				else if r == 1 { rm = rmax.y; rs = rsum.y; aa = acc_a.y; ab = acc_b.y; }
+				else if r == 2 { rm = rmax.z; rs = rsum.z; aa = acc_a.z; ab = acc_b.z; }
+				let part_base = ((out_row * cs.pc.n_head + head) * cs.pc.splits + wg.id.y) * ROW_STRIDE;
+				thread if lane < PAIRS_PER_HEAD {
+					cs.out_data[part_base + lane] = f32x2 { aa, ab };
+				}
+				thread if lane == 0 {
+					let part_mass = rm > attn_core::NEG_INF ? rs : 0.0;
+					cs.out_data[part_base + PAIRS_PER_HEAD] = f32x2 { rm, part_mass };
 				}
 			}
-			let rs = rsum.w;
-			let aa = acc_a.w;
-			let ab = acc_b.w;
-			if r == 0 { rs = rsum.x; aa = acc_a.x; ab = acc_b.x; }
-			else if r == 1 { rs = rsum.y; aa = acc_a.y; ab = acc_b.y; }
-			else if r == 2 { rs = rsum.z; aa = acc_a.z; ab = acc_b.z; }
-			let inv_sum = gate_scale / rs;
-			let out_base = (out_row * cs.pc.n_head + head) * head_dim;
-			thread if dim_a < head_dim {
-				const if attn_core::AttnExt.Gate == .Element {
-					let inv_mass = 1.0 / rs;
-					let gate_a = attn_core::out_gate(.Element, 1, cs.gate_data[out_base + dim_a]) * inv_mass;
-					let gate_b = attn_core::out_gate(.Element, 1, cs.gate_data[out_base + dim_a + 1]) * inv_mass;
-					cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * gate_a, ab * gate_b };
-				} else {
-					cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * inv_sum, ab * inv_sum };
+		}
+	} else {
+		for let r: u32 = 0; r < 4; r += 1 {
+			let out_row = row_base + lwave * 4 + r;
+			thread if out_row < n_tokens {
+				let gate_scale: f32 = 1.0;
+				const if attn_core::AttnExt.Gate == .Head {
+					if cs.pc.has_gate != 0 {
+						gate_scale = 1.0 / (1.0 + std::exp(-cs.gate_data[out_row * cs.pc.n_head + head]));
+					}
+				}
+				let rs = rsum.w;
+				let aa = acc_a.w;
+				let ab = acc_b.w;
+				if r == 0 { rs = rsum.x; aa = acc_a.x; ab = acc_b.x; }
+				else if r == 1 { rs = rsum.y; aa = acc_a.y; ab = acc_b.y; }
+				else if r == 2 { rs = rsum.z; aa = acc_a.z; ab = acc_b.z; }
+				let inv_sum = gate_scale / rs;
+				let out_base = (out_row * cs.pc.n_head + head) * head_dim;
+				thread if dim_a < head_dim {
+					const if attn_core::AttnExt.Gate == .Element {
+						let inv_mass = 1.0 / rs;
+						let gate_a = attn_core::out_gate(.Element, 1, cs.gate_data[out_base + dim_a]) * inv_mass;
+						let gate_b = attn_core::out_gate(.Element, 1, cs.gate_data[out_base + dim_a + 1]) * inv_mass;
+						cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * gate_a, ab * gate_b };
+					} else {
+						cs.out_data[(out_base + dim_a) >> 1] = f32x2 { aa * inv_sum, ab * inv_sum };
+					}
 				}
 			}
 		}
@@ -1075,8 +1143,6 @@ struct SplitBindings {
 const HEADS_PER_KV: u32 = 4;
 
 const HEAD_DIM: u32 = 128;
-const PAIRS_PER_HEAD: u32 = 64;
-const ROW_STRIDE: u32 = PAIRS_PER_HEAD + 1;
 const SCALE: f32 = 0.08838834764831845;
 const LN2: f32 = 0.6931471805599453;
 const MERGE_PARTS: u32 = 8;
@@ -1116,6 +1182,9 @@ fn split_decode(cs: SplitBindings) with (wg: std::WorkGroup, simd: std::SimdGrou
 		group_heads = 3;
 	}
 	let heads = cs.pc.n_head_kv * group_heads;
+	const if SplitGqa.Stage == .Merge {
+		heads = cs.pc.n_head > 0 ? cs.pc.n_head : cs.pc.n_head_kv * group_heads;
+	}
 	let row_head = row * heads;
 	const if SplitGqa.Stage == .Partition {
 		let scratch: workgroup [array; 64]f32x4;

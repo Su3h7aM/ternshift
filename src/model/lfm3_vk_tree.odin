@@ -25,6 +25,9 @@ import "core:mem"
 import "vendor:vulkan"
 import vk "../vk"
 
+LFM3_VK_TREE_ATTN_MAX_SPLITS :: 16
+LFM3_VK_TREE_ATTN_SPLIT_MIN_KEYS :: 512
+
 // LFM3_Vk_Tree_State owns the pipelines, staging buffers, device buffers, and
 // descriptor sets needed to verify and commit DFlash2 draft trees on an
 // `LFM3_Vk_Executor`.
@@ -32,6 +35,7 @@ LFM3_Vk_Tree_State :: struct {
 	exec:                   ^LFM3_Vk_Executor,
 	allocator:              mem.Allocator,
 	pipes:                  vk.Tree_Pipelines,
+	attn_merge_pipe:        vk.Compute_Pipeline,
 	gemv_m_fixed:           [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_lds:               [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_gate_up:           [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
@@ -54,6 +58,7 @@ LFM3_Vk_Tree_State :: struct {
 	accepted_taps_buf:      vk.Buffer, // [DFLASH2_MAX_BLOCK][num_taps * emb]f32
 	verify_lm_in:           vk.Buffer, // [max_rows][emb]f32
 	verify_logits:          vk.Buffer, // [max_rows][vocab]f32
+	attn_partials:          vk.Buffer, // [max_rows][n_head][max_splits][130]f32
 
 	// Readback buffers.
 	argmax_partials:        vk.Buffer, // [max_rows][argmax_groups * 2]u32
@@ -63,6 +68,8 @@ LFM3_Vk_Tree_State :: struct {
 	kv_state_handle:        vulkan.Buffer,
 	ds_qk_norm_tree:        []vulkan.DescriptorSet,
 	ds_attn_tree:           []vulkan.DescriptorSet,
+	ds_attn_tree_split:     []vulkan.DescriptorSet,
+	ds_attn_tree_merge:     []vulkan.DescriptorSet,
 	ds_in_proj_tree:        []vulkan.DescriptorSet,
 	ds_shortconv_tree:      []vulkan.DescriptorSet,
 	ds_shortconv_commit:    []vulkan.DescriptorSet,
@@ -142,6 +149,34 @@ lfm3_vk_tree_write_kv_sets :: proc(ex: ^LFM3_Vk_Executor, s: ^LFM3_Vk_Tree_State
 		}
 		if vk.update_descriptor_ranges(&ex.ctx, s.ds_attn_tree[layer_index], attn_parts[:]) != .None {
 			return .Descriptor_Failed
+		}
+		if s.ds_attn_tree_split[layer_index] != 0 {
+			split_parts := [vk.ATTN_GQA_TREE_BINDINGS]Gpu_Slice{
+				g(ex, acts.q),
+				lfm3_vk_host_slice(&s.attn_partials),
+				g(ex, layer.k_cache),
+				g(ex, layer.v_cache),
+				g(ex, acts.attn_gate),
+				g(ex, acts.q),
+				g(ex, acts.q),
+				lfm3_vk_host_slice(&s.tree_meta_buf),
+			}
+			if vk.update_descriptor_ranges(&ex.ctx, s.ds_attn_tree_split[layer_index], split_parts[:]) != .None {
+				return .Descriptor_Failed
+			}
+		}
+		if s.ds_attn_tree_merge[layer_index] != 0 {
+			merge_parts := [LFM3_VK_ATTN_MERGE_BINDINGS]Gpu_Slice{
+				g(ex, acts.q),
+				g(ex, acts.attn_out),
+				g(ex, layer.k_cache),
+				g(ex, layer.v_cache),
+				g(ex, acts.attn_gate),
+				lfm3_vk_host_slice(&s.attn_partials),
+			}
+			if vk.update_descriptor_ranges(&ex.ctx, s.ds_attn_tree_merge[layer_index], merge_parts[:]) != .None {
+				return .Descriptor_Failed
+			}
 		}
 	}
 	s.kv_state_handle = ex.state_buffer.handle
@@ -234,6 +269,22 @@ lfm3_vk_tree_init :: proc(
 	state.pipes.shortconv_commit, vk_err = vk.create_shortconv_commit_pipeline(&ex.ctx)
 	if vk_err != .None {
 		return {}, lfm3_vk_tree_vk_error(vk_err)
+	}
+	if cfg.key_length == 128 && cfg.value_length == 128 {
+		state.attn_merge_pipe, vk_err = vk.create_compute_pipeline(
+			&ex.ctx,
+			"attn_gqa_merge.spv",
+			LFM3_VK_ATTN_MERGE_BINDINGS,
+			size_of(vk.Attn_Gqa_Tree_Params),
+		)
+		if vk_err != .None {
+			return {}, lfm3_vk_tree_vk_error(vk_err)
+		}
+		partials_bytes := u64(max_rows) * u64(cfg.head_count) * u64(LFM3_VK_TREE_ATTN_MAX_SPLITS) * (128 + 2) * u64(size_of(f32))
+		state.attn_partials, vk_err = vk.create_buffer(&ex.ctx, partials_bytes, .Device_Local)
+		if vk_err != .None {
+			return {}, .Buffer_Failed
+		}
 	}
 
 	// Load multi-column GEMV and fused gate+up pipelines for small tree widths (M <= 5).
@@ -341,10 +392,13 @@ lfm3_vk_tree_init :: proc(
 	// Allocate per-layer descriptor sets.
 	state.ds_qk_norm_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_attn_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	state.ds_attn_tree_split = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	state.ds_attn_tree_merge = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_in_proj_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_shortconv_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_shortconv_commit = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	if state.ds_qk_norm_tree == nil || state.ds_attn_tree == nil ||
+	   state.ds_attn_tree_split == nil || state.ds_attn_tree_merge == nil ||
 	   state.ds_in_proj_tree == nil || state.ds_shortconv_tree == nil || state.ds_shortconv_commit == nil {
 		return {}, .Out_Of_Memory
 	}
@@ -396,6 +450,10 @@ lfm3_vk_tree_init :: proc(
 		case .Full_Attn, .SWA_Attn:
 			lfm3_vk_alloc_set(ex, &state.pipes.qk_norm_rope_tree, &state.ds_qk_norm_tree[layer_index]) or_return
 			lfm3_vk_alloc_set(ex, &state.pipes.attn_gqa_prefill_tree, &state.ds_attn_tree[layer_index]) or_return
+			if state.attn_partials.handle != 0 && state.attn_merge_pipe.pipeline != 0 {
+				lfm3_vk_alloc_set(ex, &state.pipes.attn_gqa_prefill_tree, &state.ds_attn_tree_split[layer_index]) or_return
+				lfm3_vk_alloc_set(ex, &state.attn_merge_pipe, &state.ds_attn_tree_merge[layer_index]) or_return
+			}
 		}
 	}
 	lfm3_vk_tree_write_kv_sets(ex, &state) or_return
@@ -450,6 +508,7 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
 		vk.destroy_tree_pipelines(ctx, &s.pipes)
+		vk.destroy_compute_pipeline(ctx, &s.attn_merge_pipe)
 		for &widths in s.gemv_m_fixed {
 			for &pipeline in widths {
 				vk.destroy_compute_pipeline(ctx, &pipeline)
@@ -475,6 +534,7 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 		vk.destroy_buffer(ctx, &s.accepted_taps_buf)
 		vk.destroy_buffer(ctx, &s.verify_lm_in)
 		vk.destroy_buffer(ctx, &s.verify_logits)
+		vk.destroy_buffer(ctx, &s.attn_partials)
 		vk.destroy_buffer(ctx, &s.argmax_partials)
 		vk.destroy_buffer(ctx, &s.verify_logits_readback)
 	}
@@ -483,6 +543,8 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 	delete(s.conv_bcx_offsets, allocator)
 	delete(s.ds_qk_norm_tree, allocator)
 	delete(s.ds_attn_tree, allocator)
+	delete(s.ds_attn_tree_split, allocator)
+	delete(s.ds_attn_tree_merge, allocator)
 	delete(s.ds_in_proj_tree, allocator)
 	delete(s.ds_shortconv_tree, allocator)
 	delete(s.ds_shortconv_commit, allocator)
@@ -663,10 +725,34 @@ lfm3_vk_tree_record_slice :: proc(
 				kv_ring_mask = layer.kv_ring_mask,
 				scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 			}
-			vk.cmd_bind_pipeline(command, &s.pipes.attn_gqa_prefill_tree)
-			lfm3_vk_bind_set(command, s.ds_attn_tree[layer_index])
-			vk.cmd_push_constants(command, &s.pipes.attn_gqa_prefill_tree, &attn_params, size_of(attn_params))
-			vk.cmd_dispatch(command, lfm3_vk_tree_attn_groups(attn_params, s.pipes.attn_gqa_tree_is_dim128))
+			groups_x := lfm3_vk_tree_attn_groups(attn_params, s.pipes.attn_gqa_tree_is_dim128)
+			visible := layer.kind == .SWA_Attn && cfg.sliding_window > 0 ? min(pos + m, cfg.sliding_window) : (pos + m)
+			splits := 1
+			if s.attn_partials.handle != 0 && s.attn_merge_pipe.pipeline != 0 && visible >= LFM3_VK_TREE_ATTN_SPLIT_MIN_KEYS {
+				max_splits := min(
+					LFM3_VK_TREE_ATTN_MAX_SPLITS,
+					max(1, 128 / max(int(groups_x), 1)),
+					int(ex.ctx.caps.max_compute_workgroup_count[1]),
+				)
+				splits = clamp((visible + 511) / 512, 1, max_splits)
+			}
+			if splits > 1 {
+				attn_params.splits = u32(splits)
+				vk.cmd_bind_pipeline(command, &s.pipes.attn_gqa_prefill_tree)
+				lfm3_vk_bind_set(command, s.ds_attn_tree_split[layer_index])
+				vk.cmd_push_constants(command, &s.pipes.attn_gqa_prefill_tree, &attn_params, size_of(attn_params))
+				vk.cmd_dispatch(command, groups_x, u32(splits), 1)
+				vk.cmd_barrier_compute(command)
+				vk.cmd_bind_pipeline(command, &s.attn_merge_pipe)
+				lfm3_vk_bind_set(command, s.ds_attn_tree_merge[layer_index])
+				vk.cmd_push_constants(command, &s.attn_merge_pipe, &attn_params, size_of(attn_params))
+				vk.cmd_dispatch(command, u32(cfg.head_count), LFM3_VK_ATTN_MERGE_GROUPS, u32(m))
+			} else {
+				vk.cmd_bind_pipeline(command, &s.pipes.attn_gqa_prefill_tree)
+				lfm3_vk_bind_set(command, s.ds_attn_tree[layer_index])
+				vk.cmd_push_constants(command, &s.pipes.attn_gqa_prefill_tree, &attn_params, size_of(attn_params))
+				vk.cmd_dispatch(command, groups_x)
+			}
 			vk.cmd_barrier_compute(command)
 
 			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, m)

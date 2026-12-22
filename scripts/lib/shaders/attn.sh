@@ -58,6 +58,7 @@ link_attn_variants attn_gqa_prefill_rel prefill "$gqa_sbc" --feature=PrefillSpec
 link_attn_variants attn_gqa_prefill_rel_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Causal "${kv_f16[@]}" "${ext_rel[@]}"
 # DFlash block diffusion: bidirectional attention of the block over the causal context.
 link_attn_variants attn_gqa_prefill_block prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Block "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_block_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Block "${kv_f16[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_prefill_block_f32 prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Block "${kv_f32[@]}" "${ext_none[@]}"
 # Packed bidirectional sets with attention scopes (LFM3 d1 decision models).
 link_attn_variants attn_gqa_prefill_scope prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Scope "${kv_f16[@]}" "${ext_none[@]}"

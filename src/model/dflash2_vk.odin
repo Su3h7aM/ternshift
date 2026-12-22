@@ -15,6 +15,9 @@ DFLASH2_VK_INJECT_CHUNK :: 64
 // `dflash2_top16_lse_partial.spv`.
 DFLASH2_TOP16_GROUPS :: 32
 
+DFLASH2_VK_ATTN_MAX_SPLITS :: 16
+DFLASH2_VK_ATTN_SPLIT_MIN_KEYS :: 512
+
 // DFlash2_Vk_Cache holds the F16 key and value cache of one DFlash2 draft
 // layer with `max_seq + block_size` contiguous rows (no sliding-window ring).
 DFlash2_Vk_Cache :: struct {
@@ -52,9 +55,11 @@ DFlash2_Vk_Engine :: struct {
 	buffers:       [dynamic]^vk.Buffer,
 	uploaded:      map[rawptr]^vk.Buffer,
 	pipes:            map[string]vk.Compute_Pipeline,
-	dyn_conv_pipe:    vk.Compute_Pipeline,
-	top16_lse_pipe:   vk.Compute_Pipeline,
-	gemv, gemm:       [tensor.DType]string,
+	dyn_conv_pipe:     vk.Compute_Pipeline,
+	top16_lse_pipe:    vk.Compute_Pipeline,
+	attn_block_shader: string,
+	attn_block_dim128: bool,
+	gemv, gemm:        [tensor.DType]string,
 	gemm64:           [tensor.DType]string,
 	gemm8, gemm16:    [tensor.DType]string,
 	gemm8_gate_up:    [tensor.DType]string,
@@ -79,6 +84,7 @@ DFlash2_Vk_Engine :: struct {
 	key:             ^vk.Buffer,
 	value:           ^vk.Buffer,
 	attended:        ^vk.Buffer,
+	attn_partials:   ^vk.Buffer,
 	gate:            ^vk.Buffer,
 	up:              ^vk.Buffer,
 	hp:              ^vk.Buffer,
@@ -209,10 +215,27 @@ dflash2_vk_init :: proc(
 	for spec in ([?]Spec{
 		{"norm_rms.spv", 4, 4},
 		{"qk_norm_rope.spv", 8, 12},
-		{"attn_gqa_prefill_block.spv", 7, 18},
 		{"swiglu.spv", 3, 1},
 	}) {
 		if _, err := dflash2_vk_pipeline(&eng, spec.name, spec.bindings, spec.words); err != .None {
+			return {}, false
+		}
+	}
+
+	eng.attn_block_shader = "attn_gqa_prefill_block.spv"
+	if cfg.key_length == 128 && ctx.caps.max_compute_shared_memory_size >= 49152 {
+		if _, err := dflash2_vk_pipeline(&eng, "attn_gqa_prefill_block_dim128.spv", 7, 18); err == .None {
+			eng.attn_block_shader = "attn_gqa_prefill_block_dim128.spv"
+			eng.attn_block_dim128 = true
+		}
+	}
+	if !eng.attn_block_dim128 {
+		if _, err := dflash2_vk_pipeline(&eng, "attn_gqa_prefill_block.spv", 7, 18); err != .None {
+			return {}, false
+		}
+	}
+	if cfg.key_length == 128 {
+		if _, err := dflash2_vk_pipeline(&eng, "attn_gqa_merge.spv", 6, 18); err != .None {
 			return {}, false
 		}
 	}
@@ -471,6 +494,22 @@ dflash2_vk_draft :: proc(
 	// 2. Run all DFlash2 draft layers over the full block (bidirectional attention inside the block).
 	f16 := u32(quant.KV_Cache_Type.F16)
 	attn_groups := cfg.head_count * ((block_size + 31) / 32)
+	if eng.attn_block_dim128 {
+		paired := cfg.head_count % (2 * cfg.head_count_kv) == 0
+		heads := paired ? cfg.head_count / 2 : cfg.head_count
+		rows := paired ? 32 : 64
+		attn_groups = heads * ((block_size + rows - 1) / rows)
+	}
+	visible := pos + block_size
+	attn_splits := 1
+	if eng.attn_partials != nil && visible >= DFLASH2_VK_ATTN_SPLIT_MIN_KEYS {
+		max_splits := min(
+			DFLASH2_VK_ATTN_MAX_SPLITS,
+			max(1, 128 / max(attn_groups, 1)),
+			int(eng.ctx.caps.max_compute_workgroup_count[1]),
+		)
+		attn_splits = clamp((visible + 511) / 512, 1, max_splits)
+	}
 	swiglu_count := block_size * ff
 	for &layer, layer_idx in eng.weights.layers {
 		conv_base := eng.conv_bases[layer_idx]
@@ -511,16 +550,45 @@ dflash2_vk_draft :: proc(
 			kv_ring_mask = 0,
 			scale        = 1 / math.sqrt(f32(cfg.key_length)),
 		}
-		if ink_vk_cmd_dispatch(
-			eng.ctx,
-			&eng.arena,
-			&eng.command,
-			&eng.pipes["attn_gqa_prefill_block.spv"],
-			{eng.query, eng.attended, cache.keys, cache.values, eng.zero, eng.zero, eng.zero},
-			slice.from_ptr((^u32)(&attn_params), size_of(attn_params) / 4),
-			attn_groups,
-		) != .None {
-			return false
+		if attn_splits > 1 {
+			attn_params.splits = u32(attn_splits)
+			if ink_vk_cmd_dispatch(
+				eng.ctx,
+				&eng.arena,
+				&eng.command,
+				&eng.pipes[eng.attn_block_shader],
+				{eng.query, eng.attn_partials, cache.keys, cache.values, eng.zero, eng.zero, eng.zero},
+				slice.from_ptr((^u32)(&attn_params), size_of(attn_params) / 4),
+				attn_groups,
+				rows = attn_splits,
+			) != .None {
+				return false
+			}
+			if ink_vk_cmd_dispatch(
+				eng.ctx,
+				&eng.arena,
+				&eng.command,
+				&eng.pipes["attn_gqa_merge.spv"],
+				{eng.zero, eng.attended, eng.zero, eng.zero, eng.zero, eng.attn_partials},
+				slice.from_ptr((^u32)(&attn_params), size_of(attn_params) / 4),
+				cfg.head_count,
+				rows = 8,
+				depth = block_size,
+			) != .None {
+				return false
+			}
+		} else {
+			if ink_vk_cmd_dispatch(
+				eng.ctx,
+				&eng.arena,
+				&eng.command,
+				&eng.pipes[eng.attn_block_shader],
+				{eng.query, eng.attended, cache.keys, cache.values, eng.zero, eng.zero, eng.zero},
+				slice.from_ptr((^u32)(&attn_params), size_of(attn_params) / 4),
+				attn_groups,
+			) != .None {
+				return false
+			}
 		}
 
 		if dflash2_vk_project(eng, eng.x, layer.attn_output, eng.attended, block_size) != .None {
@@ -966,6 +1034,11 @@ dflash2_vk_alloc_state :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 		{&eng.logits, pred_tokens * vocab},
 	}) {
 		spec.dst^ = dflash2_vk_buffer(eng, spec.count * size_of(f32)) or_return
+	}
+
+	if cfg.key_length == 128 {
+		partials_count := block_size * cfg.head_count * DFLASH2_VK_ATTN_MAX_SPLITS * (128 + 2)
+		eng.attn_partials = dflash2_vk_buffer(eng, partials_count * size_of(f32)) or_return
 	}
 
 	eng.stage = dflash2_vk_buffer(eng, block_size * emb * size_of(f32), .Device_Mapped) or_return
