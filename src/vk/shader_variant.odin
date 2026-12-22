@@ -2,6 +2,8 @@ package vk
 
 import "core:fmt"
 import "core:slice"
+import "core:strconv"
+import "core:strings"
 import "vendor:vulkan"
 
 INFERENCE_MIN_WORKGROUP :: 256
@@ -260,6 +262,63 @@ Shader_Variant :: struct {
 	full_subgroups:    bool,
 	required_subgroup: u32,
 	specialized_x:     u32,
+}
+
+@(private)
+variant_name :: proc(name: string, variant: Shader_Variant) -> string {
+	if !variant.portable {
+		return name
+	}
+	suffix := variant.native_reductions ? "subgroup" : "portable"
+	base := strings.trim_suffix(strings.trim_suffix(name, ".spv"), "_subgroup")
+	return fmt.tprintf("%s_%s.spv", base, suffix)
+}
+
+@(private)
+runtime_shader_variant :: proc(caps: ^Device_Caps, recipe: string) -> (variant: Shader_Variant, width: string, err: Vk_Error) {
+	if !strings.has_prefix(recipe, "--workgroup-x=") {
+		return {}, "", .None
+	}
+	remaining := strings.trim_prefix(recipe, "--workgroup-x=")
+	text, _ := strings.split_iterator(&remaining, "\n")
+	workgroup, valid := strconv.parse_uint(text, 10)
+	if !valid || workgroup == 0 || workgroup > uint(max(u32)) {
+		return {}, "", .Shader_Read_Failed
+	}
+	if u32(workgroup) > workgroup_limit_x(caps) {
+		return {}, "", .Device_Unsupported
+	}
+	operations := vulkan.SubgroupFeatureFlags{.BASIC, .ARITHMETIC, .SHUFFLE}
+	if !caps.compute_full_subgroups || .COMPUTE not_in caps.subgroup_supported_stages ||
+	   !(operations <= caps.subgroup_supported_operations) {
+		return {portable = true}, "", .None
+	}
+	if strings.contains(recipe, "\n--entry=split_decode\n") {
+		operations += {.CLUSTERED}
+	}
+	native := strings.contains(recipe, "\n--feature=subgroups::SubgroupSpec.Mode=Native\n")
+	if strings.contains(recipe, "\ngdn_verify.sbc\n") {
+		native = native && caps.max_compute_shared_memory_size >= (5 * 640 + 768 + 8192 + 64) * 4
+	}
+	minimum: u32 = 8
+	if strings.contains(recipe, "\n--entry=prefill\n") {
+		minimum = 32
+	}
+	for size: u32 = 64; size >= minimum; size >>= 1 {
+		required, supported := stage_subgroup_size(caps, size, u32(workgroup))
+		if !supported {
+			continue
+		}
+		variant = {required_subgroup = required, full_subgroups = true}
+		if native && size == 64 && operations <= caps.subgroup_supported_operations {
+			return variant, "W64", .None
+		}
+		variant.portable = true
+		variant.native_reductions = true
+		width = size == 8 ? "Runtime" : fmt.tprintf("W%d", size)
+		return variant, width, .None
+	}
+	return {portable = true}, "", .None
 }
 
 @(private)

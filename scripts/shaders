@@ -71,8 +71,11 @@ compile_kernel() {
 manifest=$(mktemp)
 trap 'rm -f -- "$manifest"' EXIT
 batch_flags=()
+if [[ $version == 1.3 || $version == 1.4 ]]; then
+  batch_flags+=(--vk-integer-dot-product --vk-maintenance4 --vk-zero-init-workgroup-memory)
+fi
 if [[ $version == 1.4 ]]; then
-  batch_flags=(--vk-subgroup-rotate --vk-signed-zero-inf-nan-preserve)
+  batch_flags+=(--vk-subgroup-rotate --vk-signed-zero-inf-nan-preserve --vk-scalar-block-layout --vk-float-controls2)
 fi
 
 # finish_batch links all collected jobs across every CPU core, then validates the outputs in parallel.
@@ -85,6 +88,17 @@ finish_batch() {
 link_spv() {
   local out="$1"
   shift
+  local arg mode=''
+  for arg in "$@"; do
+    case "$arg" in
+      --feature=subgroups::SubgroupSpec.Mode=*) mode=${arg##*=}; break ;;
+    esac
+  done
+  if [[ -n $mode ]]; then
+    local width=Runtime
+    if [[ $mode == Native ]]; then width=W64; fi
+    set -- "$@" "--feature=subgroups::SubgroupSpec.Width=$width"
+  fi
   if [[ $version != runtime ]]; then
     # Collected into a manifest; finish_batch links and validates everything at once.
     printf '%s' "$OUT_DIR/$out" >> "$manifest"
@@ -92,7 +106,7 @@ link_spv() {
     printf '\n' >> "$manifest"
     return
   fi
-  local arg digest
+  local digest entry=main
   local recipe=()
   local modules=()
   for arg in "$@"; do
@@ -103,9 +117,20 @@ link_spv() {
       if [[ ! -f $bundle/$module ]]; then cp "$arg" "$bundle/$module"; fi
       recipe+=("$module")
     else
+      if [[ $arg == --entry=* ]]; then entry=${arg#--entry=}; fi
       recipe+=("$arg")
     fi
   done
+  if [[ $mode == Native || $mode == Subgroup ]]; then
+    local source="${modules[0]%.sbc}.bento" workgroup
+    if [[ ! -f $source ]]; then source="shaders/kernels/${source##*/}"; fi
+    workgroup=$(awk -v entry="$entry" '
+      match($0, /workgroup_size\([0-9]+\)/) { size = substr($0, RSTART + 15, RLENGTH - 16) }
+      $1 == "fn" { if (index($2, entry "(") == 1) { print size; exit } size = "" }
+    ' "$source")
+    [[ $workgroup =~ ^[1-9][0-9]*$ ]] || { echo "missing workgroup size for $source:$entry" >&2; exit 1; }
+    recipe=("--workgroup-x=$workgroup" "${recipe[@]}")
+  fi
   digest=$({ printf '%s\n' "$compiler_hash" "${recipe[@]}"; sha256sum "${modules[@]}" | cut -d' ' -f1; } | sha256sum)
   printf '%s\n' "${digest%% *}" "${recipe[@]}" > "$bundle/$out.recipe"
 }

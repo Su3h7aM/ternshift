@@ -67,6 +67,7 @@ Device_Caps :: struct {
 	shader_subgroup_rotate:            bool,
 	shader_subgroup_rotate_clustered:  bool,
 	shader_float_controls2:            bool,
+	shader_signed_zero_inf_nan_preserve_float32: bool,
 	maintenance5:                      bool,
 	maintenance6:                      bool,
 	push_descriptor:                   bool,
@@ -552,8 +553,12 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	has_cooperative_matrix := device_extension_supported(physical, vulkan.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
 	has_conditional_rendering := device_extension_supported(physical, vulkan.EXT_CONDITIONAL_RENDERING_EXTENSION_NAME)
 
+	float_controls := vulkan.PhysicalDeviceFloatControlsProperties {
+		sType = .PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES,
+	}
 	subgroup_properties := vulkan.PhysicalDeviceSubgroupProperties {
 		sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+		pNext = &float_controls,
 	}
 	subgroup_control_properties := vulkan.PhysicalDeviceSubgroupSizeControlProperties {
 		sType = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
@@ -704,6 +709,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.shader_subgroup_rotate = bool(features_14.shaderSubgroupRotate)
 	ctx.caps.shader_subgroup_rotate_clustered = bool(features_14.shaderSubgroupRotateClustered)
 	ctx.caps.shader_float_controls2 = bool(features_14.shaderFloatControls2)
+	ctx.caps.shader_signed_zero_inf_nan_preserve_float32 = bool(float_controls.shaderSignedZeroInfNanPreserveFloat32)
 	ctx.caps.maintenance5 = bool(features_14.maintenance5)
 	ctx.caps.maintenance6 = bool(features_14.maintenance6)
 	ctx.caps.max_push_descriptors = push_descriptor_properties.maxPushDescriptors

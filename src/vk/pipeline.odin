@@ -1,6 +1,5 @@
 package vk
 
-import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
@@ -88,38 +87,45 @@ load_shader :: proc(
 ) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	override := os.get_env("TERNSHIFT_SHADER_DIR", context.temp_allocator)
 	runtime_shaders := RUNTIME_SHADERS && override == "" && ctx != nil
-	directory := ""
+	variant: Shader_Variant
 	if runtime_shaders {
-		shader = runtime_shader(name, ctx, allocator, extra_features) or_return
+		base := shader_recipe(name) or_return
+		width: string
+		variant, width = runtime_shader_variant(&ctx.caps, base.body) or_return
+		selected := variant_name(name, variant)
+		recipe := base
+		if selected != name {
+			recipe = shader_recipe(selected) or_return
+		}
+		shader = runtime_shader(selected, recipe, ctx, allocator, extra_features, width) or_return
+		shader.properties = shader_properties(shader.words)
+		if !(shader.properties.subgroup_operations <= ctx.caps.subgroup_supported_operations) ||
+		   (shader.properties.subgroup_operations != {} && .COMPUTE not_in ctx.caps.subgroup_supported_stages) {
+			destroy_shader(&shader, allocator)
+			return {}, .Device_Unsupported
+		}
 	} else {
 		if len(extra_features) > 0 {
 			return {}, .Shader_Features_Unsupported
 		}
-		directory = precompiled_shader_directory(name, override)
+		directory := precompiled_shader_directory(name, override)
 		if target, read_err := os.read_entire_file(shader_path_for(directory, ".stamp"), context.temp_allocator); ctx != nil && read_err == nil {
 			required := strings.trim_space(string(target))
-			supported := shader_target(&ctx.caps)
-			if required != "1.2" && required != supported && !(required == "1.3" && supported == "1.4") {
+			if !supports_precompiled_target(&ctx.caps, required) {
 				return {}, .Device_Unsupported
 			}
 		}
 		shader = read_shader_file(shader_path_for(directory, name), allocator) or_return
-	}
-	if ctx == nil {
-		return shader, .None
-	}
-	shader.properties = shader_properties(shader.words)
-	variant := choose_shader_variant(&ctx.caps, name, shader.properties)
-	if variant.portable {
-		destroy_shader(&shader, allocator)
-		suffix := variant.native_reductions ? "subgroup" : "portable"
-		portable_name := fmt.tprintf("%s_%s.spv", strings.trim_suffix(name, ".spv"), suffix)
-		if runtime_shaders {
-			shader = runtime_shader(portable_name, ctx, allocator, extra_features) or_return
-		} else {
-			shader = read_shader_file(shader_path_for(directory, portable_name), allocator) or_return
+		if ctx == nil {
+			return shader, .None
 		}
 		shader.properties = shader_properties(shader.words)
+		variant = choose_shader_variant(&ctx.caps, name, shader.properties)
+		if variant.portable {
+			destroy_shader(&shader, allocator)
+			shader = read_shader_file(shader_path_for(directory, variant_name(name, variant)), allocator) or_return
+			shader.properties = shader_properties(shader.words)
+		}
 	}
 	if shader.properties.shared_memory_bytes > ctx.caps.max_compute_shared_memory_size {
 		destroy_shader(&shader, allocator)
@@ -132,17 +138,60 @@ load_shader :: proc(
 }
 
 shader_target :: proc(caps: ^Device_Caps) -> string {
-	if caps.shader_integer_dot_product {
-		if caps.effective_api_version >= vulkan.API_VERSION_1_4 &&
-		   caps.shader_float_controls2 && caps.scalar_block_layout && caps.shader_subgroup_rotate &&
-		   .COMPUTE in caps.subgroup_supported_stages && .ROTATE in caps.subgroup_supported_operations {
-			return "1.4"
-		}
-		if caps.effective_api_version >= vulkan.API_VERSION_1_3 {
-			return "1.3"
-		}
+	if caps.effective_api_version >= vulkan.API_VERSION_1_4 {
+		return "1.4"
+	}
+	if caps.effective_api_version >= vulkan.API_VERSION_1_3 {
+		return "1.3"
 	}
 	return "1.2"
+}
+
+shader_gen_flags :: proc(caps: ^Device_Caps) -> Bento_Gen_Flags {
+	flags := Bento_Gen_Flags{.Opt, .Math_Contract}
+	if caps.shader_integer_dot_product {
+		flags += {.Vk_Integer_Dot_Product}
+	}
+	if caps.scalar_block_layout {
+		flags += {.Vk_Scalar_Block_Layout}
+	}
+	if caps.shader_subgroup_rotate && .COMPUTE in caps.subgroup_supported_stages &&
+	   .ROTATE in caps.subgroup_supported_operations {
+		flags += {.Vk_Subgroup_Rotate}
+	}
+	if caps.shader_float_controls2 {
+		flags += {.Vk_Float_Controls2}
+	}
+	if caps.shader_signed_zero_inf_nan_preserve_float32 {
+		flags += {.Vk_Signed_Zero_Inf_Nan_Preserve}
+	}
+	if caps.maintenance4 {
+		flags += {.Vk_Maintenance4}
+	}
+	if caps.shader_zero_initialize_workgroup_memory {
+		flags += {.Vk_Zero_Init_Workgroup_Memory}
+	}
+	return flags
+}
+
+@(private)
+precompiled_shader_flags :: proc(target: string) -> Bento_Gen_Flags {
+	flags := Bento_Gen_Flags{.Opt, .Math_Contract}
+	if target == "1.3" || target == "1.4" {
+		flags += {.Vk_Integer_Dot_Product, .Vk_Maintenance4, .Vk_Zero_Init_Workgroup_Memory}
+	}
+	if target == "1.4" {
+		flags += {.Vk_Float_Controls2, .Vk_Scalar_Block_Layout, .Vk_Subgroup_Rotate, .Vk_Signed_Zero_Inf_Nan_Preserve}
+	}
+	return flags
+}
+
+@(private)
+supports_precompiled_target :: proc(caps: ^Device_Caps, target: string) -> bool {
+	if target != "1.2" && target != "1.3" && target != "1.4" {
+		return false
+	}
+	return target <= shader_target(caps) && precompiled_shader_flags(target) <= shader_gen_flags(caps)
 }
 
 @(private)

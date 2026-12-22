@@ -18,15 +18,5 @@ Target :: struct {
 resolve_target :: proc(options: Target_Options) -> (Target, bool) {
 	if options.vulkan > max(Vulkan_Version) { return {}, false }
 	version: u32 = 0x00010500 if options.vulkan == .V1_2 else 0x00010600
-	enabled := options
-	if options.vulkan >= .V1_3 {
-		enabled.integer_dot_product = true
-		enabled.maintenance4 = true
-		enabled.zero_initialize_workgroup_memory = true
-	}
-	if options.vulkan >= .V1_4 {
-		enabled.scalar_block_layout = true
-		enabled.float_controls2 = true
-	}
-	return {enabled, version}, true
+	return {options, version}, true
 }

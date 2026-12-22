@@ -606,7 +606,7 @@ dot_trinary_pairs_and_matrix :: proc(t: ^testing.T) {
 	writer: Writer
 	ctx: Emit_Context
 	types: Instr_Types
-	instr_setup(&module, &writer, &ctx, &types, {vulkan = .V1_3, trinary_minmax = true})
+	instr_setup(&module, &writer, &ctx, &types, {vulkan = .V1_3, integer_dot_product = true, trinary_minmax = true})
 	defer ir.module_destroy(&module)
 	defer writer_destroy(&writer)
 	vec_const := ir.const_intern(
@@ -738,7 +738,7 @@ constants_select_and_float_controls2 :: proc(t: ^testing.T) {
 	writer: Writer
 	ctx: Emit_Context
 	types: Instr_Types
-	instr_setup(&module, &writer, &ctx, &types, {vulkan = .V1_4})
+	instr_setup(&module, &writer, &ctx, &types, {vulkan = .V1_4, float_controls2 = true})
 	defer ir.module_destroy(&module)
 	defer writer_destroy(&writer)
 	seven := ir.const_intern(&module.constants, &module.types, types.i32, ir.Literal{{7}})

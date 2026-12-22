@@ -8,8 +8,16 @@ export enum SubgroupMode {
 	Subgroup,
 }
 
+export enum SubgroupWidth {
+	W64,
+	W32,
+	W16,
+	Runtime,
+}
+
 export feature SubgroupSpec {
 	Mode: SubgroupMode,
+	Width: SubgroupWidth,
 }
 
 export const WG_MEM_ORDERED: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
@@ -23,7 +31,7 @@ export fn wg_barrier() {
 // - Subgroup: any subgroup size dividing 64 (e.g. Warp32 on T4) -> simdgroup_add + 1 LDS barrier.
 // - Portable: pure LDS tree, no subgroup ops.
 export fn reduce_sum_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f32 with (simd: std::SimdGroup) {
-	const if SubgroupSpec.Mode == .Native {
+	const if SubgroupSpec.Mode == .Native || (SubgroupSpec.Mode == .Subgroup && SubgroupSpec.Width == .W64) {
 		return std::simdgroup_add(val, .Reduce);
 	} else const if SubgroupSpec.Mode == .Subgroup {
 		let sum = std::simdgroup_add(val, .Reduce);
@@ -31,11 +39,17 @@ export fn reduce_sum_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32)
 			scratch[simd.id] = sum;
 		}
 		wg_barrier();
-		let total: f32 = 0.0;
-		for let i: u32 = 0; i < simd.count; i += 1 {
-			total += scratch[i];
+		const if SubgroupSpec.Width == .W32 {
+			return scratch[0] + scratch[1];
+		} else const if SubgroupSpec.Width == .W16 {
+			return scratch[0] + scratch[1] + scratch[2] + scratch[3];
+		} else {
+			let total: f32 = 0.0;
+			for let i: u32 = 0; i < simd.count; i += 1 {
+				total += scratch[i];
+			}
+			return total;
 		}
-		return total;
 	} else {
 		scratch[lane] = val;
 		wg_barrier();
@@ -59,30 +73,35 @@ export fn reduce_vec4_subrow(
 	lanes_per_row: u32,
 	scratch: &workgroup [array; 64]f32x4,
 ) -> f32x4 with (simd: std::SimdGroup) {
-	const if SubgroupSpec.Mode == .Native {
+	const if SubgroupSpec.Mode != .Portable {
 		let t = val;
-		if lanes_per_row > 1 { t += std::simdgroup_shuffle_xor(t, 1); }
-		if lanes_per_row > 2 { t += std::simdgroup_shuffle_xor(t, 2); }
-		if lanes_per_row > 4 { t += std::simdgroup_shuffle_xor(t, 4); }
-		if lanes_per_row > 8 { t += std::simdgroup_shuffle_xor(t, 8); }
-		if lanes_per_row > 16 { t += std::simdgroup_shuffle_xor(t, 16); }
-		if lanes_per_row > 32 { t += std::simdgroup_shuffle_xor(t, 32); }
-		return t;
-	} else const if SubgroupSpec.Mode == .Subgroup {
-		let t = val;
-		let s = simd.size;
-		if lanes_per_row > 1 && s > 1 { t += std::simdgroup_shuffle_xor(t, 1); }
-		if lanes_per_row > 2 && s > 2 { t += std::simdgroup_shuffle_xor(t, 2); }
-		if lanes_per_row > 4 && s > 4 { t += std::simdgroup_shuffle_xor(t, 4); }
-		if lanes_per_row > 8 && s > 8 { t += std::simdgroup_shuffle_xor(t, 8); }
-		if lanes_per_row > 16 && s > 16 { t += std::simdgroup_shuffle_xor(t, 16); }
-		if lanes_per_row > 32 && s > 32 { t += std::simdgroup_shuffle_xor(t, 32); }
-		workgroup if lanes_per_row > s {
+		let stride: u32 = 16;
+		const if SubgroupSpec.Width == .Runtime {
+			stride = simd.size;
+			const for let bit: u32 = 0; bit < 6; bit += 1 {
+				let step: u32 = 1 << bit;
+				if lanes_per_row > step && stride > step { t += std::simdgroup_shuffle_xor(t, step); }
+			}
+		} else {
+			const for let bit: u32 = 0; bit < 4; bit += 1 {
+				let step: u32 = 1 << bit;
+				if lanes_per_row > step { t += std::simdgroup_shuffle_xor(t, step); }
+			}
+			const if SubgroupSpec.Width != .W16 {
+				stride = 32;
+				if lanes_per_row > 16 { t += std::simdgroup_shuffle_xor(t, 16); }
+			}
+			const if SubgroupSpec.Width == .W64 {
+				if lanes_per_row > 32 { t += std::simdgroup_shuffle_xor(t, 32); }
+				return t;
+			}
+		}
+		workgroup if lanes_per_row > stride {
 			scratch[lane] = t;
 			wg_barrier();
 			let base = lane & ~(lanes_per_row - 1);
 			let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-			for let off: u32 = 0; off < lanes_per_row; off += s {
+			for let off: u32 = 0; off < lanes_per_row; off += stride {
 				sum += scratch[base + off];
 			}
 			return sum;
@@ -103,6 +122,22 @@ export fn reduce_vec4_subrow(
 	}
 }
 
+export fn subrow_reuse_barrier(lanes_per_row: u32) with (simd: std::SimdGroup) {
+	const if SubgroupSpec.Mode == .Portable {
+		wg_barrier();
+	} else const if SubgroupSpec.Mode == .Subgroup && SubgroupSpec.Width != .W64 {
+		let stride: u32 = 16;
+		const if SubgroupSpec.Width == .W32 {
+			stride = 32;
+		} else const if SubgroupSpec.Width == .Runtime {
+			stride = simd.size;
+		}
+		workgroup if lanes_per_row > stride {
+			wg_barrier();
+		}
+	}
+}
+
 // Reduce a f32x4 across all 64 lanes of a workgroup; every lane gets the sum.
 // The scratch may be reused right after the call.
 export fn reduce_vec4_64(val: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
@@ -110,8 +145,6 @@ export fn reduce_vec4_64(val: f32x4, lane: u32, scratch: &workgroup [array; 64]f
 	const if SubgroupSpec.Mode == .Portable {
 		total = scratch[0];
 	}
-	const if SubgroupSpec.Mode != .Native {
-		wg_barrier();
-	}
+	subrow_reuse_barrier(64);
 	return total;
 }

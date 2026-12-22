@@ -9,9 +9,7 @@ binary_sections :: proc(test: ^testing.T) {
 	for version in Vulkan_Version {
 		target, ok := resolve_target({vulkan = version})
 		testing.expect(test, ok)
-		testing.expect(test, target.options.integer_dot_product == (version >= .V1_3))
-		testing.expect(test, target.options.scalar_block_layout == (version >= .V1_4))
-		testing.expect(test, target.options.float_controls2 == (version >= .V1_4))
+		testing.expect_value(test, target.options, Target_Options{vulkan = version})
 		writer: Writer
 		writer_init(&writer, target)
 		defer writer_destroy(&writer)

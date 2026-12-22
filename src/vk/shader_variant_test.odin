@@ -1,7 +1,60 @@
 package vk
 
+import "core:os"
 import "core:testing"
 import "vendor:vulkan"
+
+@(test)
+runtime_shader_specializes_one_recipe_per_width :: proc(t: ^testing.T) {
+	when !RUNTIME_SHADERS {
+		return
+	}
+	home, ok := make_cache_home(t)
+	if !ok {
+		return
+	}
+	defer delete(home)
+	defer os.remove_all(home)
+	ctx := Compute_Context{pipeline_cache_path = shader_path_for(home, "pipeline.bin")}
+	ctx.caps = {
+		subgroup_size_control = true,
+		compute_full_subgroups = true,
+		subgroup_supported_stages = {.COMPUTE},
+		subgroup_supported_operations = {.BASIC, .ARITHMETIC, .SHUFFLE},
+		required_subgroup_size_stages = {.COMPUTE},
+		min_subgroup_size = 8,
+		max_compute_workgroup_subgroups = 8,
+		max_compute_workgroup_invocations = 256,
+		max_compute_workgroup_size = {256, 256, 64},
+		max_compute_shared_memory_size = INFERENCE_MIN_SHARED_MEMORY,
+	}
+	recipe, recipe_err := shader_recipe("gemv_q4_k.spv")
+	if !testing.expect_value(t, recipe_err, Vk_Error.None) {
+		return
+	}
+	for item, index in ([?]struct {size: u32, width, name: string}{
+		{32, "W32", "gemv_q4_k_subgroup.spv"},
+		{16, "W16", "gemv_q4_k_subgroup.spv"},
+		{64, "W64", "gemv_q4_k.spv"},
+		{8, "Runtime", "gemv_q4_k_subgroup.spv"},
+		{0, "", "gemv_q4_k_portable.spv"},
+	}) {
+		ctx.caps.max_subgroup_size = item.size
+		ctx.caps.compute_full_subgroups = item.size != 0
+		variant, width, err := runtime_shader_variant(&ctx.caps, recipe.body)
+		testing.expect_value(t, err, Vk_Error.None)
+		testing.expect_value(t, width, item.width)
+		testing.expect_value(t, variant_name("gemv_q4_k.spv", variant), item.name)
+		shader, load_err := load_shader("gemv_q4_k.spv", ctx = &ctx)
+		defer destroy_shader(&shader)
+		testing.expect_value(t, load_err, Vk_Error.None)
+		testing.expect_value(t, shader.required_subgroup, item.size)
+		testing.expect_value(t, shader.full_subgroups, item.size != 0)
+		entries, glob_err := os.glob(shader_path_for(home, "shaders/*.bin"), context.temp_allocator)
+		testing.expect(t, glob_err == nil)
+		testing.expect_value(t, len(entries), index + 1)
+	}
+}
 
 @(test)
 shader_variant_uses_supported_subgroup_width :: proc(t: ^testing.T) {

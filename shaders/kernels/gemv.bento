@@ -40,25 +40,13 @@ struct Bindings {
 
 fn reduce(values: [array; 4]f32, lane: u32, lanes: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
 	let total = subgroups::reduce_vec4_subrow(f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch);
-	const if subgroups::SubgroupSpec.Mode == .Portable {
-		subgroups::wg_barrier();
-	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
-		workgroup if lanes > simd.size {
-			subgroups::wg_barrier();
-		}
-	}
+	subgroups::subrow_reuse_barrier(lanes);
 	return total;
 }
 
 fn reduce_vec4(values: f32x4, lane: u32, lanes: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
 	let total = subgroups::reduce_vec4_subrow(values, lane, lanes, scratch);
-	const if subgroups::SubgroupSpec.Mode == .Portable {
-		subgroups::wg_barrier();
-	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
-		workgroup if lanes > simd.size {
-			subgroups::wg_barrier();
-		}
-	}
+	subgroups::subrow_reuse_barrier(lanes);
 	return total;
 }
 

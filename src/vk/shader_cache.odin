@@ -31,12 +31,12 @@ shader_asset :: proc(name: string) -> []u8 {
 }
 
 @(private)
-runtime_shader :: proc(
-	name: string,
-	ctx: ^Compute_Context,
-	allocator: mem.Allocator,
-	extra_features: []Bento_Feature = nil,
-) -> (shader: Shader_Bytecode, err: Vk_Error) {
+Shader_Recipe :: struct {
+	body, digest: string,
+}
+
+@(private)
+shader_recipe :: proc(name: string) -> (Shader_Recipe, Vk_Error) {
 	data := shader_asset(fmt.tprintf("%s.recipe", name))
 	if len(data) == 0 {
 		return {}, .Shader_Not_Found
@@ -44,17 +44,34 @@ runtime_shader :: proc(
 	if len(data) < 65 || data[64] != '\n' || strings.contains(string(data[:64]), "/") {
 		return {}, .Shader_Read_Failed
 	}
+	return {body = string(data[65:]), digest = string(data[:64])}, .None
+}
+
+@(private)
+runtime_shader :: proc(
+	name: string,
+	recipe: Shader_Recipe,
+	ctx: ^Compute_Context,
+	allocator: mem.Allocator,
+	extra_features: []Bento_Feature,
+	width: string,
+) -> (shader: Shader_Bytecode, err: Vk_Error) {
 	target := shader_target(&ctx.caps)
-	recipe := string(data[65:])
-	digest := string(data[:64])
+	flags := shader_gen_flags(&ctx.caps)
+	digest := recipe.digest
 	features: []Bento_Feature
-	if len(extra_features) > 0 {
-		features = shader_features(recipe, extra_features) or_return
+	if len(extra_features) > 0 || width != "" {
+		features = shader_features(recipe.body, extra_features) or_return
+		for &feature in features {
+			if feature.feature == "subgroups::SubgroupSpec" && feature.field == "Width" && width != "" {
+				feature.value = width
+			}
+		}
 		digest = shader_feature_digest(digest, features)
 	}
 	path := ""
 	if !ctx.disk_cache_disabled && ctx.pipeline_cache_path != "" {
-		path = shader_path_for(filepath.dir(ctx.pipeline_cache_path), fmt.tprintf("shaders/%s-%s.bin", target, digest))
+		path = shader_path_for(filepath.dir(ctx.pipeline_cache_path), fmt.tprintf("shaders/%s-%08x-%s.bin", target, transmute(u32)flags, digest))
 		if cached, ok := read_pipeline_cache_file(path, allocator, checksum = true); ok {
 			if len(cached) > 20 && len(cached) % 4 == 0 {
 				return {bytes = cached, words = slice.reinterpret([]u32, cached)}, .None
@@ -62,7 +79,7 @@ runtime_shader :: proc(
 			delete(cached, allocator)
 		}
 	}
-	bytes := compile_shader(name, recipe, target, allocator, features) or_return
+	bytes := compile_shader(name, recipe.body, target, flags, allocator, features) or_return
 	if path != "" {
 		write_pipeline_cache_file(path, bytes, checksum = true)
 	}
@@ -124,25 +141,23 @@ shader_feature_digest :: proc(recipe_digest: string, features: []Bento_Feature) 
 @(private)
 compile_shader :: proc(
 	name, recipe, target: string,
+	flags: Bento_Gen_Flags,
 	allocator: mem.Allocator,
 	features: []Bento_Feature = nil,
 ) -> (spirv: []u8, shader_err: Vk_Error) {
 	compiler := embedded_bento()
 	options := Bento_Spirv_Options{
 		environment = fmt.tprintf("vulkan%s", target),
-		flags = {.Opt, .Math_Contract},
+		flags = flags,
 		features = features,
 	}
 	if len(features) == 0 {
 		options.features = shader_features(recipe, nil) or_return
 	}
-	if target == "1.4" {
-		options.flags += {.Vk_Subgroup_Rotate, .Vk_Signed_Zero_Inf_Nan_Preserve}
-	}
 	modules := make([dynamic][]u8, context.temp_allocator)
 	remaining := recipe
 	for arg in strings.split_iterator(&remaining, "\n") {
-		if arg == "" || strings.has_prefix(arg, "--feature=") {
+		if arg == "" || strings.has_prefix(arg, "--feature=") || strings.has_prefix(arg, "--workgroup-x=") {
 			continue
 		} else if strings.has_prefix(arg, "--entry=") {
 			options.entry = strings.trim_prefix(arg, "--entry=")

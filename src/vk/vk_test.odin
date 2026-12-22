@@ -269,13 +269,14 @@ when RUNTIME_SHADERS && #config(TERNSHIFT_VALIDATE_SHADERS, false) {
 			return
 		}
 		target := strings.trim_space(string(stamp))
+		flags := precompiled_shader_flags(target)
 		count := 0
 		for asset in bundle {
 			if !strings.has_suffix(asset.name, ".recipe") {
 				continue
 			}
 			name := strings.trim_suffix(asset.name, ".recipe")
-			bytes, err := compile_shader(name, string(asset.data[65:]), target, context.allocator)
+			bytes, err := compile_shader(name, string(asset.data[65:]), target, flags, context.allocator)
 			defer delete(bytes)
 			reference, read_err := os.read_entire_file(shader_path_for(dir, name), context.allocator)
 			defer delete(reference)
@@ -291,6 +292,9 @@ when RUNTIME_SHADERS && #config(TERNSHIFT_VALIDATE_SHADERS, false) {
 
 @(test)
 runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
+	when !RUNTIME_SHADERS {
+		return
+	}
 	home, ok := make_cache_home(t)
 	if !ok {
 		return
@@ -298,7 +302,7 @@ runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
 	defer delete(home)
 	defer os.remove_all(home)
 	ctx := Compute_Context{pipeline_cache_path = shader_path_for(home, "pipeline.bin")}
-	first, err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	first, err := load_shader("vec_add.spv", ctx = &ctx)
 	if !testing.expect_value(t, err, Vk_Error.None) {
 		return
 	}
@@ -311,9 +315,9 @@ runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
 	testing.expect_value(t, reference_err, Vk_Error.None)
 	testing.expect(t, slice.equal(first.bytes, reference.bytes))
 	digest := string(shader_asset("vec_add.spv.recipe")[:64])
-	path := shader_path_for(home, fmt.tprintf("shaders/1.2-%s.bin", digest))
+	path := shader_path_for(home, fmt.tprintf("shaders/1.2-00000003-%s.bin", digest))
 	testing.expect(t, os.exists(path))
-	cached, cache_err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	cached, cache_err := load_shader("vec_add.spv", ctx = &ctx)
 	defer destroy_shader(&cached)
 	testing.expect_value(t, cache_err, Vk_Error.None)
 	testing.expect(t, slice.equal(first.bytes, cached.bytes))
@@ -323,38 +327,54 @@ runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
 	}
 	damaged[len(damaged) - 1] ~= 1
 	testing.expect(t, os.write_entire_file(path, damaged) == nil)
-	repaired, repair_err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	repaired, repair_err := load_shader("vec_add.spv", ctx = &ctx)
 	defer destroy_shader(&repaired)
 	testing.expect_value(t, repair_err, Vk_Error.None)
 	testing.expect(t, slice.equal(first.bytes, repaired.bytes))
 	ctx.caps.effective_api_version = vulkan.API_VERSION_1_3
-	ctx.caps.shader_integer_dot_product = true
-	changed, changed_err := runtime_shader("vec_add.spv", &ctx, context.allocator)
+	changed, changed_err := load_shader("vec_add.spv", ctx = &ctx)
 	defer destroy_shader(&changed)
 	testing.expect_value(t, changed_err, Vk_Error.None)
-	testing.expect(t, os.exists(shader_path_for(home, fmt.tprintf("shaders/1.3-%s.bin", digest))))
+	testing.expect(t, os.exists(shader_path_for(home, fmt.tprintf("shaders/1.3-00000003-%s.bin", digest))))
+	ctx.caps.shader_integer_dot_product = true
+	dot, dot_err := load_shader("vec_add.spv", ctx = &ctx)
+	defer destroy_shader(&dot)
+	testing.expect_value(t, dot_err, Vk_Error.None)
+	testing.expect(t, os.exists(shader_path_for(home, fmt.tprintf("shaders/1.3-00000013-%s.bin", digest))))
 }
 
 @(test)
-shader_target_requires_enabled_features :: proc(t: ^testing.T) {
+shader_target_and_enabled_features_are_independent :: proc(t: ^testing.T) {
 	caps := Device_Caps{
 		effective_api_version = vulkan.API_VERSION_1_4,
 		shader_float_controls2 = true,
+		shader_signed_zero_inf_nan_preserve_float32 = true,
+		shader_zero_initialize_workgroup_memory = true,
+		maintenance4 = true,
 		scalar_block_layout = true,
 		shader_subgroup_rotate = true,
 		subgroup_supported_stages = {.COMPUTE},
 		subgroup_supported_operations = {.ROTATE},
 	}
-	testing.expect_value(t, shader_target(&caps), "1.2")
-	caps.shader_integer_dot_product = true
 	testing.expect_value(t, shader_target(&caps), "1.4")
-	caps.shader_subgroup_rotate = false
-	testing.expect_value(t, shader_target(&caps), "1.3")
-	caps.shader_subgroup_rotate = true
+	flags := Bento_Gen_Flags{
+		.Opt, .Math_Contract, .Vk_Scalar_Block_Layout, .Vk_Subgroup_Rotate,
+		.Vk_Float_Controls2, .Vk_Signed_Zero_Inf_Nan_Preserve, .Vk_Maintenance4, .Vk_Zero_Init_Workgroup_Memory,
+	}
+	testing.expect_value(t, shader_gen_flags(&caps), flags)
+	testing.expect(t, !supports_precompiled_target(&caps, "1.3"))
+	caps.shader_integer_dot_product = true
+	testing.expect_value(t, shader_gen_flags(&caps), flags + {.Vk_Integer_Dot_Product})
+	testing.expect(t, supports_precompiled_target(&caps, "1.4"))
+	caps.subgroup_supported_operations = {}
+	testing.expect(t, .Vk_Subgroup_Rotate not_in shader_gen_flags(&caps))
+	testing.expect_value(t, shader_target(&caps), "1.4")
+	caps = {}
 	caps.effective_api_version = vulkan.API_VERSION_1_3
 	testing.expect_value(t, shader_target(&caps), "1.3")
 	caps.effective_api_version = vulkan.API_VERSION_1_2
 	testing.expect_value(t, shader_target(&caps), "1.2")
+	testing.expect_value(t, shader_gen_flags(&caps), Bento_Gen_Flags{.Opt, .Math_Contract})
 }
 
 @(test)
