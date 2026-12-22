@@ -2,6 +2,7 @@ package quant
 
 QK8_0 :: 32
 QK4_NL :: 32
+QK_PTQ1 :: 128
 QK_K :: 256
 K_SCALE_SIZE :: 12
 
@@ -22,6 +23,8 @@ Block_Q1_0 :: struct #packed { d: u16, qs: [16]u8 }
 Block_Q2_0 :: struct #packed { d: u16, qs: [16]u8 }
 Block_TQ1_0 :: struct #packed { qs: [48]u8, qh: [4]u8, d: u16 }
 Block_TQ2_0 :: struct #packed { qs: [64]u8, d: u16 }
+Block_PTQ1_0 :: struct #packed { qs: [24]u8, qh: [2]u8, d: u16 }
+Block_PTQ1_S :: struct #packed { qs: [24]u8, qh: [2]u8, d: u16, st: [8]u8 }
 Block_MXFP4 :: struct #packed { exponent: u8, qs: [16]u8 }
 Block_NVFP4 :: struct #packed { scales: [4]u8, qs: [32]u8 }
 
@@ -203,6 +206,17 @@ Block_IQ1_M :: struct #packed {
 #assert(offset_of(Block_IQ1_M, qs) == 0)
 #assert(offset_of(Block_IQ1_M, qh) == 32)
 #assert(offset_of(Block_IQ1_M, scales) == 48)
+
+#assert(size_of(Block_PTQ1_0) == 28)
+#assert(offset_of(Block_PTQ1_0, qs) == 0)
+#assert(offset_of(Block_PTQ1_0, qh) == 24)
+#assert(offset_of(Block_PTQ1_0, d) == 26)
+
+#assert(size_of(Block_PTQ1_S) == 36)
+#assert(offset_of(Block_PTQ1_S, qs) == 0)
+#assert(offset_of(Block_PTQ1_S, qh) == 24)
+#assert(offset_of(Block_PTQ1_S, d) == 26)
+#assert(offset_of(Block_PTQ1_S, st) == 28)
 
 // The cast to f16 performs IEEE-754 binary16 rounding, including subnormals.
 f16_to_f32 :: proc "contextless" (value: u16) -> f32 {

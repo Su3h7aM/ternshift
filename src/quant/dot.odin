@@ -554,3 +554,51 @@ vec_dot_iq1_m_f32 :: proc(weights: []Block_IQ1_M, activations: []f32) -> f32 {
 	}
 	return sum
 }
+
+vec_dot_ptq1_0 :: proc(weights: []Block_PTQ1_0, activations: []f32) -> f32 {
+	assert(len(activations) == len(weights)*QK_PTQ1)
+	total: f32
+	for block, bi in weights {
+		q := unpack_ptq1_trits(block.qs, block.qh)
+		x := activations[bi*QK_PTQ1:(bi+1)*QK_PTQ1]
+		acc: f32
+		for e in 0..<QK_PTQ1 {
+			if q[e] > 0 {
+				acc += x[e]
+			} else if q[e] < 0 {
+				acc -= x[e]
+			}
+		}
+		total += f16_to_f32(block.d) * acc
+	}
+	return total
+}
+
+vec_dot_ptq1_s :: proc(weights: []Block_PTQ1_S, activations: []f32) -> f32 {
+	assert(len(activations) == len(weights)*QK_PTQ1)
+	total: f32
+	for block, bi in weights {
+		q := unpack_ptq1_trits(block.qs, block.qh)
+		x := activations[bi*QK_PTQ1:(bi+1)*QK_PTQ1]
+		d := f16_to_f32(block.d)
+		block_sum: f32
+		for g in 0..<32 {
+			code := int((block.st[g >> 2] >> u32(2 * (g & 3))) & 3)
+			used := 0
+			group_acc: f32
+			base := 4 * g
+			for e in 0..<4 {
+				qv := q[base + e]
+				if qv != 0 {
+					used += 1
+					group_acc += qv > 0 ? x[base + e] : -x[base + e]
+				}
+			}
+			if used != 0 {
+				block_sum += PTQ1_S_STEP_TABLE[5*code + used] * group_acc
+			}
+		}
+		total += d * block_sum
+	}
+	return total
+}

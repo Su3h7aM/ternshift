@@ -37,6 +37,8 @@ DType :: enum u8 {
 	Q1_0,
 	Q2_0,
 	F8_E4M3,
+	PTQ1_0,
+	PTQ1_S,
 }
 
 // Tier a tensor is resident in.
@@ -75,6 +77,8 @@ DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 	.Q1_0   = {128, size_of(quant.Block_Q1_0)},
 	.Q2_0   = {64, size_of(quant.Block_Q2_0)},
 	.F8_E4M3 = {1, 1},
+	.PTQ1_0  = {128, size_of(quant.Block_PTQ1_0)},
+	.PTQ1_S  = {128, size_of(quant.Block_PTQ1_S)},
 	.Q2_K   = {elements = 256, bytes = 84},
 	.Q3_K   = {elements = 256, bytes = 110},
 	.Q4_K   = {elements = 256, bytes = 144},
@@ -108,6 +112,8 @@ DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 #assert(DTYPE_BLOCK_LAYOUTS[.IQ3_S].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ3_S].bytes == size_of(quant.Block_IQ3_S))
 #assert(DTYPE_BLOCK_LAYOUTS[.IQ1_S].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ1_S].bytes == size_of(quant.Block_IQ1_S))
 #assert(DTYPE_BLOCK_LAYOUTS[.IQ1_M].elements == quant.QK_K && DTYPE_BLOCK_LAYOUTS[.IQ1_M].bytes == size_of(quant.Block_IQ1_M))
+#assert(DTYPE_BLOCK_LAYOUTS[.PTQ1_0].elements == quant.QK_PTQ1 && DTYPE_BLOCK_LAYOUTS[.PTQ1_0].bytes == size_of(quant.Block_PTQ1_0))
+#assert(DTYPE_BLOCK_LAYOUTS[.PTQ1_S].elements == quant.QK_PTQ1 && DTYPE_BLOCK_LAYOUTS[.PTQ1_S].bytes == size_of(quant.Block_PTQ1_S))
 
 @(rodata)
 DTYPE_BLOCKS := DTYPE_BLOCK_LAYOUTS
@@ -181,6 +187,10 @@ dtype_name :: proc(dtype: DType) -> string {
 		return "Q2_0"
 	case .F8_E4M3:
 		return "F8_E4M3"
+	case .PTQ1_0:
+		return "PTQ1_0"
+	case .PTQ1_S:
+		return "PTQ1_S"
 	}
 	return "unknown"
 }

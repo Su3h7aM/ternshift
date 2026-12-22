@@ -538,6 +538,18 @@ lora_test_dtype_fixture :: proc(dtype: tensor.DType) -> (src: []u8, want: []f32)
 		blocks[0].d = quant.f32_to_f16(0.5)
 		values := quant.dequantize_tq2_0(blocks[0])
 		return mem.slice_to_bytes(blocks), lora_test_f32_slice(values[:])
+	case .PTQ1_0:
+		blocks := make([]quant.Block_PTQ1_0, 1, context.temp_allocator)
+		lora_test_fill(mem.slice_to_bytes(blocks), 0x11)
+		blocks[0].d = quant.f32_to_f16(0.5)
+		values := quant.dequantize_ptq1_0(blocks[0])
+		return mem.slice_to_bytes(blocks), lora_test_f32_slice(values[:])
+	case .PTQ1_S:
+		blocks := make([]quant.Block_PTQ1_S, 1, context.temp_allocator)
+		lora_test_fill(mem.slice_to_bytes(blocks), 0x11)
+		blocks[0].d = quant.f32_to_f16(0.5)
+		values := quant.dequantize_ptq1_s(blocks[0])
+		return mem.slice_to_bytes(blocks), lora_test_f32_slice(values[:])
 	case .MXFP4:
 		blocks := make([]quant.Block_MXFP4, 1, context.temp_allocator)
 		lora_test_fill(mem.slice_to_bytes(blocks), 0x11)

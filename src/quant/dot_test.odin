@@ -252,3 +252,112 @@ test_iq_lowbit_dot_kernels :: proc(t: ^testing.T) {
 	expect_dot_close(t, vec_dot_iq1_m_q8_k(b1m[:], q8_k[:]), vec_dot_iq1_m_q8_k_ref(b1m[:], q8_k[:]))
 	expect_dot_close(t, vec_dot_iq1_m_f32(b1m[:], x[:]), vec_dot_iq1_m_q8_k(b1m[:], q8_k[:]))
 }
+
+@(test)
+test_ptq1_dequant_and_dot_parity :: proc(t: ^testing.T) {
+	testing.expect_value(t, size_of(Block_PTQ1_0), 28)
+	testing.expect_value(t, size_of(Block_PTQ1_S), 36)
+
+	// Verify exact trit unpacking order across all 3 stages: qs[0..15], qs[16..23], qh[0..1].
+	order_b := Block_PTQ1_0{d = f32_to_f16(1.0)}
+	for i in 0..<24 {
+		order_b.qs[i] = u8((i*29 + 17) & 0xff)
+	}
+	order_b.qh[0] = 0x5d
+	order_b.qh[1] = 0xb2
+	order_vals := dequantize_ptq1_0(order_b)
+	pow3 := [5]u8{1, 3, 9, 27, 81}
+	idx := 0
+	for nn in 0..<5 {
+		for m in 0..<16 {
+			want := f32(i8((u16(order_b.qs[m]*pow3[nn])*3)>>8) - 1)
+			testing.expect_value(t, order_vals[idx], want)
+			idx += 1
+		}
+	}
+	for nn in 0..<5 {
+		for m in 0..<8 {
+			want := f32(i8((u16(order_b.qs[16+m]*pow3[nn])*3)>>8) - 1)
+			testing.expect_value(t, order_vals[idx], want)
+			idx += 1
+		}
+	}
+	for nn in 0..<4 {
+		for h in 0..<2 {
+			want := f32(i8((u16(order_b.qh[h]*pow3[nn])*3)>>8) - 1)
+			testing.expect_value(t, order_vals[idx], want)
+			idx += 1
+		}
+	}
+	testing.expect_value(t, idx, QK_PTQ1)
+
+	// Verify PTQ1_S_STEP_TABLE scaling for all 4 codes x used = 0..4 (20 groups = elements 0..79).
+	find_5trit_byte :: proc(trits: [5]i8) -> u8 {
+		pow3_local := [5]u8{1, 3, 9, 27, 81}
+		for candidate in 0..<256 {
+			b := u8(candidate)
+			match := true
+			for nn in 0..<5 {
+				t_val := i8((u16(b*pow3_local[nn])*3)>>8) - 1
+				if t_val != trits[nn] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return b
+			}
+		}
+		unreachable()
+	}
+
+	desired: [128]i8
+	step_b := Block_PTQ1_S{d = f32_to_f16(0.5)}
+	for code in 0..<4 {
+		for used in 0..<5 {
+			g := code*5 + used
+			step_b.st[g>>2] |= u8(code) << u32(2*(g&3))
+			for e in 0..<used {
+				desired[4*g+e] = e%2 == 0 ? 1 : -1
+			}
+		}
+	}
+	for m in 0..<16 {
+		trits := [5]i8{desired[m], desired[16+m], desired[32+m], desired[48+m], desired[64+m]}
+		step_b.qs[m] = find_5trit_byte(trits)
+	}
+	step_vals := dequantize_ptq1_s(step_b)
+	for code in 0..<4 {
+		for used in 0..<5 {
+			g := code*5 + used
+			scale := 0.5 * PTQ1_S_STEP_TABLE[5*code+used]
+			for e in 0..<4 {
+				testing.expect_value(t, step_vals[4*g+e], scale*f32(desired[4*g+e]))
+			}
+		}
+	}
+
+	// Verify vec_dot_ptq1_0 and vec_dot_ptq1_s parity against f32 reference dot over 2 blocks.
+	x := make_dot_activations()
+	w0 := [2]Block_PTQ1_0{
+		order_b,
+		{d = f32_to_f16(-0.75), qs = order_b.qs, qh = order_b.qh},
+	}
+	w0_deq: [QK_K]f32
+	dequantize_row_ptq1_0(w0[:], w0_deq[:])
+	expect_dot_close(t, vec_dot_ptq1_0(w0[:], x[:]), dot_f32_scalar_raw(w0_deq[:], x[:]))
+
+	ws_second := step_b
+	ws_second.d = f32_to_f16(0.25)
+	for i in 0..<8 {
+		ws_second.st[i] = u8((i*73 + 19) & 0xff)
+	}
+	for i in 16..<24 {
+		ws_second.qs[i] = u8((i*41 + 7) & 0xff)
+	}
+	ws_second.qh = {0x93, 0x2c}
+	ws := [2]Block_PTQ1_S{step_b, ws_second}
+	ws_deq: [QK_K]f32
+	dequantize_row_ptq1_s(ws[:], ws_deq[:])
+	expect_dot_close(t, vec_dot_ptq1_s(ws[:], x[:]), dot_f32_scalar_raw(ws_deq[:], x[:]))
+}

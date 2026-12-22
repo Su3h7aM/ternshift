@@ -114,6 +114,10 @@ dtype_from_ggml :: proc(kind: gguf.GGML_Type) -> (tensor.DType, bool) {
 		return .Q2_0, true
 	case .F8_E4M3:
 		return .F8_E4M3, true
+	case .PTQ1_0:
+		return .PTQ1_0, true
+	case .PTQ1_S:
+		return .PTQ1_S, true
 	case:
 		return .F32, false
 	}

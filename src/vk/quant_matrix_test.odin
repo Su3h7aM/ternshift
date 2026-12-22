@@ -46,8 +46,10 @@ matrix_test_weights :: proc(dtype: tensor.DType, weights: []u8) {
 		case .Q2_K:
 			slice.reinterpret([]u16, block[stride-4:])[0] = quant.f32_to_f16(scale)
 			slice.reinterpret([]u16, block[stride-2:])[0] = quant.f32_to_f16(scale*2)
-		case .Q3_K, .Q6_K, .TQ1_0, .TQ2_0:
+		case .Q3_K, .Q6_K, .TQ1_0, .TQ2_0, .PTQ1_0:
 			slice.reinterpret([]u16, block[stride-2:])[0] = quant.f32_to_f16(scale)
+		case .PTQ1_S:
+			slice.reinterpret([]u16, block[26:28])[0] = quant.f32_to_f16(scale)
 		case .Q4_1, .Q5_1, .Q4_K, .Q5_K:
 			header := slice.reinterpret([]u16, block[:4])
 			header[0] = quant.f32_to_f16(scale)
@@ -84,7 +86,7 @@ quant_matrix_weights_are_finite :: proc(t: ^testing.T) {
 		testing.expectf(t, nonzero, "%v weights are all zero", dtype)
 		formats += 1
 	}
-	testing.expect_value(t, formats, 31)
+	testing.expect_value(t, formats, 33)
 }
 
 @(private)

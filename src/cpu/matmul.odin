@@ -55,7 +55,7 @@ Matmul_Error :: enum u8 {
 
 activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
 	switch dtype {
-	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .PTQ1_0, .PTQ1_S, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		return .None, .None
 	case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .IQ4_NL:
 		return .Q8_0, .None
@@ -188,7 +188,7 @@ row_dot :: proc(
 			return dot_iq1_m_q8_k_avx2(blocks, q8_k)
 		}
 		return dot_iq1_m_q8_k(blocks, q8_k)
-	case .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+	case .F8_E4M3, .TQ1_0, .TQ2_0, .PTQ1_0, .PTQ1_S, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		when AVX2_KERNELS {
 			if weight.dtype == .Q2_0 {
 				return dot_low_bit(data, act, quant.dequantize_q2_0)
@@ -304,7 +304,7 @@ dot_row_group :: proc(
 				}
 			}
 		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1,
-		     .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q8_K:
+		     .F8_E4M3, .TQ1_0, .TQ2_0, .PTQ1_0, .PTQ1_S, .MXFP4, .NVFP4, .Q1_0, .Q8_K:
 			for lane in 0..<TL {
 				for row in 0..<MAT_ROWS_PER_TILE {
 					out[row][lane] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[lane], q8_k[lane], q8_0[lane])
@@ -1276,6 +1276,10 @@ embed_row :: proc(
 		decode_blocks(data, dst, quant.dequantize_tq1_0)
 	case .TQ2_0:
 		decode_blocks(data, dst, quant.dequantize_tq2_0)
+	case .PTQ1_0:
+		decode_blocks(data, dst, quant.dequantize_ptq1_0)
+	case .PTQ1_S:
+		decode_blocks(data, dst, quant.dequantize_ptq1_s)
 	case .MXFP4:
 		decode_blocks(data, dst, quant.dequantize_mxfp4)
 	case .NVFP4:

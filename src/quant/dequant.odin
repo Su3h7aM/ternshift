@@ -111,6 +111,80 @@ dequantize_tq2_0 :: proc(block: Block_TQ2_0) -> [QK_K]f32 {
 	return dst
 }
 
+@(rodata, private)
+PTQ1_POW3 := [5]u8{1, 3, 9, 27, 81}
+
+// Per-(code, used) step multipliers for PTQ1_S (4 codes x 0..4 non-zero trits per 4-weight group).
+@(rodata)
+PTQ1_S_STEP_TABLE := [20]f32{
+	5.212848e-01, 5.212848e-01, 6.6149724e-01, 7.236136e-01, 7.606424e-01,
+	8.9164203e-01, 8.9164203e-01, 9.2337936e-01, 9.374395e-01, 9.4582105e-01,
+	1.310256e+00, 1.310256e+00, 1.2193841e+00, 1.1791264e+00, 1.155128e+00,
+	1.8389428e+00, 1.8389428e+00, 1.5932221e+00, 1.4843639e+00, 1.4194714e+00,
+}
+
+@(private)
+unpack_ptq1_trits :: proc(qs: [24]u8, qh: [2]u8) -> [QK_PTQ1]i8 {
+	q: [QK_PTQ1]i8
+	o := 0
+	for nn in 0..<5 {
+		for m in 0..<16 {
+			v := qs[m] * PTQ1_POW3[nn]
+			xi := (u16(v) * 3) >> 8
+			q[o] = i8(xi) - 1
+			o += 1
+		}
+	}
+	for nn in 0..<5 {
+		for m in 0..<8 {
+			v := qs[16 + m] * PTQ1_POW3[nn]
+			xi := (u16(v) * 3) >> 8
+			q[o] = i8(xi) - 1
+			o += 1
+		}
+	}
+	for nn in 0..<4 {
+		for h in 0..<2 {
+			v := qh[h] * PTQ1_POW3[nn]
+			xi := (u16(v) * 3) >> 8
+			q[o] = i8(xi) - 1
+			o += 1
+		}
+	}
+	assert(o == QK_PTQ1)
+	return q
+}
+
+dequantize_ptq1_0 :: proc(block: Block_PTQ1_0) -> [QK_PTQ1]f32 {
+	dst: [QK_PTQ1]f32
+	q := unpack_ptq1_trits(block.qs, block.qh)
+	scale := f16_to_f32(block.d)
+	for e in 0..<QK_PTQ1 {
+		dst[e] = scale * f32(q[e])
+	}
+	return dst
+}
+
+dequantize_ptq1_s :: proc(block: Block_PTQ1_S) -> [QK_PTQ1]f32 {
+	dst: [QK_PTQ1]f32
+	q := unpack_ptq1_trits(block.qs, block.qh)
+	d := f16_to_f32(block.d)
+	for g in 0..<32 {
+		code := int((block.st[g >> 2] >> u32(2 * (g & 3))) & 3)
+		used := 0
+		for e in 0..<4 {
+			if q[4*g + e] != 0 {
+				used += 1
+			}
+		}
+		scale := d * PTQ1_S_STEP_TABLE[5*code + used]
+		for e in 0..<4 {
+			dst[4*g + e] = scale * f32(q[4*g + e])
+		}
+	}
+	return dst
+}
+
 @(private)
 e4m3_magnitude :: proc(bits: u8) -> f32 {
 	exponent := u32(bits >> 3) & 15
@@ -613,5 +687,21 @@ dequantize_row_iq1_m :: proc(src: []Block_IQ1_M, dst: []f32) {
 	for block, i in src {
 		values := dequantize_iq1_m(block)
 		copy(dst[i*QK_K:], values[:])
+	}
+}
+
+dequantize_row_ptq1_0 :: proc(src: []Block_PTQ1_0, dst: []f32) {
+	assert(len(dst) == len(src)*QK_PTQ1)
+	for block, i in src {
+		values := dequantize_ptq1_0(block)
+		copy(dst[i*QK_PTQ1:], values[:])
+	}
+}
+
+dequantize_row_ptq1_s :: proc(src: []Block_PTQ1_S, dst: []f32) {
+	assert(len(dst) == len(src)*QK_PTQ1)
+	for block, i in src {
+		values := dequantize_ptq1_s(block)
+		copy(dst[i*QK_PTQ1:], values[:])
 	}
 }
