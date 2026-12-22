@@ -486,6 +486,7 @@ LFM3_Vk_Pipelines :: struct {
 	gemm16_names:         [tensor.DType][64]u8,
 	gemm8_gate_up_names:  [tensor.DType][64]u8,
 	gemm16_gate_up_names: [tensor.DType][64]u8,
+	gemm_gate_up_names:   [tensor.DType][64]u8,
 	rms_norm:     vk.Compute_Pipeline,
 	swiglu:       vk.Compute_Pipeline,
 	res_norm:     vk.Compute_Pipeline,
@@ -519,6 +520,7 @@ LFM3_Vk_Pipelines :: struct {
 	gemm16:         [tensor.DType]vk.Compute_Pipeline,
 	gemm8_gate_up:  [tensor.DType]vk.Compute_Pipeline,
 	gemm16_gate_up: [tensor.DType]vk.Compute_Pipeline,
+	gemm_gate_up:   [tensor.DType]vk.Compute_Pipeline,
 	lora_a:         [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
 	lora_b:       [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
 	lora_a_multi: [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
@@ -1371,6 +1373,9 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		for &pipeline in pipes.gemm16_gate_up {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
+		for &pipeline in pipes.gemm_gate_up {
+			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
+		}
 
 		lfm3a_enc_vk_destroy(ex)
 		lfm3_vk_lora_destroy(ex)
@@ -1571,8 +1576,10 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 		case .Q4_K, .Q5_K, .Q6_K, .Q4_0, .Q8_0:
 			gemm8_gu := lfm3_vk_shader_name(pipes.gemm8_gate_up_names[dtype][:], "gemm8_gate_up", dtype)
 			gemm16_gu := lfm3_vk_shader_name(pipes.gemm16_gate_up_names[dtype][:], "gemm16_gate_up", dtype)
+			gemm_gu := lfm3_vk_shader_name(pipes.gemm_gate_up_names[dtype][:], "gemm_gate_up", dtype)
 			lfm3_vk_load_pipeline(ex, gemm8_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm8_gate_up[dtype]) or_return
 			lfm3_vk_load_pipeline(ex, gemm16_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm16_gate_up[dtype]) or_return
+			lfm3_vk_load_pipeline(ex, gemm_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm_gate_up[dtype]) or_return
 		}
 	}
 	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
@@ -2573,7 +2580,9 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		   layer.ffn_gate.rows == layer.ffn_up.rows &&
 		   layer.ffn_gate.cols == layer.ffn_up.cols &&
 		   layer.ffn_gate.cols % 256 == 0 {
-			gate_up_pipe := pipes.gemm16_gate_up[gate_kernel].pipeline != 0 ? &pipes.gemm16_gate_up[gate_kernel] : &pipes.gemm8_gate_up[gate_kernel]
+			gate_up_pipe := pipes.gemm_gate_up[gate_kernel].pipeline != 0 ? &pipes.gemm_gate_up[gate_kernel] : (
+				pipes.gemm16_gate_up[gate_kernel].pipeline != 0 ? &pipes.gemm16_gate_up[gate_kernel] : &pipes.gemm8_gate_up[gate_kernel]
+			)
 			if gate_up_pipe.pipeline != 0 {
 				if err := lfm3_vk_make_set_into(
 					ex,
@@ -3162,8 +3171,8 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * weight.bytes)
 }
 
-// lfm3_vk_dispatch_gemm_gate_up issues the fused small-M gate/up + SwiGLU GEMM
-// directly into `acts.buf` for batches of 6..=32 tokens when compatible.
+// lfm3_vk_dispatch_gemm_gate_up issues the fused gate/up + SwiGLU GEMM
+// directly into `acts.buf` for batches of 6 or more tokens when compatible.
 @(private)
 lfm3_vk_dispatch_gemm_gate_up :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -3171,7 +3180,7 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 	layer: ^LFM3_Vk_Layer,
 	tokens: int,
 ) -> bool {
-	if tokens < 6 || tokens > 32 || layer.ds_gemm_gate_up == 0 ||
+	if tokens < 6 || layer.ds_gemm_gate_up == 0 ||
 	   layer.ffn_gate.dtype != layer.ffn_up.dtype ||
 	   layer.ffn_gate.rows != layer.ffn_up.rows ||
 	   layer.ffn_gate.cols != layer.ffn_up.cols ||
@@ -3183,13 +3192,20 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 		return false
 	}
 	pipeline: ^vk.Compute_Pipeline
+	groups_x: u32
 	groups_y: u32
 	if tokens <= 8 {
 		pipeline = &ex.pipes.gemm8_gate_up[kernel]
+		groups_x = u32((layer.ffn_gate.rows + 31) / 32)
 		groups_y = 1
-	} else {
+	} else if tokens <= 32 {
 		pipeline = &ex.pipes.gemm16_gate_up[kernel]
+		groups_x = u32((layer.ffn_gate.rows + 31) / 32)
 		groups_y = u32((tokens + 15) / 16)
+	} else {
+		pipeline = &ex.pipes.gemm_gate_up[kernel]
+		groups_x = u32((layer.ffn_gate.rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
+		groups_y = u32((tokens + LFM3_VK_GEMM_TILE - 1) / LFM3_VK_GEMM_TILE)
 	}
 	if pipeline.pipeline == 0 {
 		return false
@@ -3199,7 +3215,6 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 		cols   = u32(layer.ffn_gate.cols),
 		tokens = u32(tokens),
 	}
-	groups_x := u32((layer.ffn_gate.rows + 31) / 32)
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, layer.ds_gemm_gate_up)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
@@ -5302,7 +5317,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 	ff := cfg.feed_forward_length
 
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
-	layer_cap := tokens > 1 ? (ex.ctx.low_priority ? vk.MAX_LAYERS_PER_SUBMIT : LFM3_VK_PERFORMANCE_PREFILL_LAYERS) : cfg.block_count
+	layer_cap := tokens > 1 ? vk.MAX_LAYERS_PER_SUBMIT : cfg.block_count
 	for layer_index in first_layer ..< last_layer {
 		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3")
 		layer := &ex.layers[layer_index]
@@ -5524,7 +5539,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 				}
 			}
 		} else if !gate_lora && !up_lora && lfm3_vk_dispatch_gemm_gate_up(ex, command, layer, tokens) {
-			// Fused small-M gate + up + SwiGLU directly into acts.buf.
+			// Fused gate + up + SwiGLU directly into acts.buf.
 		} else {
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, tokens)
@@ -5954,13 +5969,11 @@ lfm3_vk_run_step :: proc(
 		overlap := !ex.profile.enabled
 		prev_slot := -1
 		prev_first_layer := 0
-		slice_layers: int
-		if ex.ctx.low_priority {
-			preferred := score_rows == 0 ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_BALANCED_PREFILL_LAYERS
-			slice_layers = vk.cmd_slice_layers(ex.cfg.block_count, preferred, ex.cfg.block_count)
-		} else {
-			slice_layers = LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+		slice_layers := LFM3_VK_BALANCED_PREFILL_LAYERS
+		if score_rows == 0 {
+			slice_layers = ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_WIDE_PREFILL_LAYERS
 		}
+		slice_layers = vk.cmd_slice_layers(ex.cfg.block_count, slice_layers, ex.cfg.block_count)
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count, slice_layers)
 			cur_sample := &ex.prefill_timing[slot]

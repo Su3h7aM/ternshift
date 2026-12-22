@@ -11,6 +11,8 @@ feature GemmStage {
 export const TILE_ROWS: u32 = 128;
 export const EXPERT_TILE_ROWS: u32 = 64;
 export const TILE_TOKENS: u32 = 64;
+export const GATE_UP_TILE_ROWS: u32 = EXPERT_TILE_ROWS;
+export const GATE_UP_TILE_TOKENS: u32 = TILE_TOKENS;
 const THREADS: u32 = 256;
 const ROW_GROUPS: u32 = 16;
 const TOKEN_GROUPS: u32 = 16;
@@ -269,6 +271,182 @@ export fn run_gemm(
 	const for let row: u32 = 0; row < TILE_LEN / ROW_SLOTS / ROW_GROUPS; row += 1 {
 		store_row(output_data, rows, row_base + row_group + row * ROW_GROUPS,
 			token_base + token_group, token_end, output_offset, acc[row]);
+	}
+}
+
+fn accumulate_gate_up(
+	acc_gate: &thread [array; 4]f32x4,
+	acc_up: &thread [array; 4]f32x4,
+	tile_w_gate: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
+	tile_w_up: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
+	tile_x: &workgroup [array; GATE_UP_TILE_TOKENS * ROW_SLOTS]f32x2,
+	row_group: u32, token_group: u32,
+	const LIVE: u32,
+) requires LIVE <= 4 {
+	for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const for let col: u32 = 0; col < LIVE; col += 1 {
+			let x = tile_x[(token_group + col * TOKEN_GROUPS) * ROW_SLOTS + kstep];
+			xx[col] = x.x;
+			xy[col] = x.y;
+		}
+		const for let row: u32 = 0; row < GATE_UP_TILE_ROWS / ROW_GROUPS; row += 1 {
+			let w_idx = (row_group + row * ROW_GROUPS) * ROW_SLOTS + kstep;
+			let wg = tile_w_gate[w_idx];
+			let wu = tile_w_up[w_idx];
+			const if LIVE == 4 {
+				acc_gate[row] = std::fma(f32x4 { wg.y, wg.y, wg.y, wg.y }, xy, std::fma(f32x4 { wg.x, wg.x, wg.x, wg.x }, xx, acc_gate[row]));
+				acc_up[row] = std::fma(f32x4 { wu.y, wu.y, wu.y, wu.y }, xy, std::fma(f32x4 { wu.x, wu.x, wu.x, wu.x }, xx, acc_up[row]));
+			} else const if LIVE == 3 {
+				acc_gate[row].xyz = std::fma(f32x3 { wg.y, wg.y, wg.y }, xy.xyz, std::fma(f32x3 { wg.x, wg.x, wg.x }, xx.xyz, acc_gate[row].xyz));
+				acc_up[row].xyz = std::fma(f32x3 { wu.y, wu.y, wu.y }, xy.xyz, std::fma(f32x3 { wu.x, wu.x, wu.x }, xx.xyz, acc_up[row].xyz));
+			} else const if LIVE == 2 {
+				acc_gate[row].xy = std::fma(f32x2 { wg.y, wg.y }, xy.xy, std::fma(f32x2 { wg.x, wg.x }, xx.xy, acc_gate[row].xy));
+				acc_up[row].xy = std::fma(f32x2 { wu.y, wu.y }, xy.xy, std::fma(f32x2 { wu.x, wu.x }, xx.xy, acc_up[row].xy));
+			} else {
+				acc_gate[row].x = std::fma(wg.y, xy.x, std::fma(wg.x, xx.x, acc_gate[row].x));
+				acc_up[row].x = std::fma(wu.y, xy.x, std::fma(wu.x, xx.x, acc_up[row].x));
+			}
+		}
+	}
+}
+
+// Fused large-M gate + up + SwiGLU GEMM (`GATE_UP_TILE_ROWS = 64`,
+// `GATE_UP_TILE_TOKENS = 64`, 256 threads). Matches `run_gemm`'s exact
+// accumulator register count (4x f32x4 gate + 4x f32x4 up = 32 VGPRs),
+// single `WeightSlice` prefetch per thread (lanes 0..63 load gate,
+// lanes 64..127 load up, wave-uniform on Wave64/Wave32), LDS footprint
+// (3 x 64 x 17 f32x2 = 26,112 B), and 2 barriers per 32-element K-slice.
+// Reuses the staged `tile_x` tile across both matrices and keeps 1x weight
+// traffic (ceil(tokens / 64) passes).
+export fn run_gemm_gate_up(
+	rows: u32, cols: u32, row_base: u32,
+	token_base: u32, token_end: u32, x_row: u32,
+	weight_base: u32, output_offset: u32,
+	weights: &storage [array; _]u32,
+	weights_up: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+	tile_w_gate: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
+	tile_w_up: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
+) with (wg: std::WorkGroup) {
+	let tile_x: workgroup [array; GATE_UP_TILE_TOKENS * ROW_SLOTS]f32x2;
+
+	let tid = wg.thread.id.x;
+	let row_group = tid % ROW_GROUPS;
+	let token_group = tid / ROW_GROUPS;
+	let is_up = tid >= GATE_UP_TILE_ROWS;
+	let weight_lane = is_up ? (tid - GATE_UP_TILE_ROWS) : tid;
+	let weight_lane_live = tid < 2 * GATE_UP_TILE_ROWS;
+	let stage_row = row_base + weight_lane;
+	let stage_token = token_base + (tid >> 2);
+	let stages_weight = weight_lane_live && stage_row < rows;
+	let token_live = stage_token < token_end;
+	let quarter = tid & 3;
+	let x_slot = (tid >> 2) * ROW_SLOTS + quarter * 4;
+	let x_base = x_row * (cols >> 2);
+	let slices = cols >> 5;
+	let row_blocks = quant_decode::block_index(slices, FMT);
+	let row_bytes = weight_base + stage_row * row_blocks * BLOCK_BYTES;
+
+	quant_decode::load_grid(grid, tid, THREADS, FMT);
+
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let acc_gate = [array; 4]f32x4 { zero, zero, zero, zero };
+	let acc_up = [array; 4]f32x4 { zero, zero, zero, zero };
+	let carry: WeightSlice;
+	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	if slices > 0 {
+		thread if stages_weight {
+			if is_up {
+				prefetch_weight(weights_up, &carry, row_bytes, 0, FMT, BLOCK_BYTES);
+			} else {
+				prefetch_weight(weights, &carry, row_bytes, 0, FMT, BLOCK_BYTES);
+			}
+		}
+		thread if token_live {
+			let src = x_base + activation_slice_offset(0, quarter, FMT);
+			x_a = activations[src];
+			x_b = activations[src + 1];
+		}
+	}
+
+	let remaining = token_end - token_base;
+	workgroup for let slice: u32 = 0; slice < slices; slice += 1 {
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+
+		thread if weight_lane_live {
+			let slot = weight_lane * ROW_SLOTS;
+			if stages_weight {
+				if is_up {
+					stage_weight(tile_w_up, slot, slice, row_bytes, 0, 4, weights_up, grid, &carry, FMT, BLOCK_BYTES);
+				} else {
+					stage_weight(tile_w_gate, slot, slice, row_bytes, 0, 4, weights, grid, &carry, FMT, BLOCK_BYTES);
+				}
+			} else {
+				if is_up {
+					for let step: u32 = 0; step < 16; step += 1 {
+						tile_w_up[slot + step] = f32x2 { 0.0, 0.0 };
+					}
+				} else {
+					for let step: u32 = 0; step < 16; step += 1 {
+						tile_w_gate[slot + step] = f32x2 { 0.0, 0.0 };
+					}
+				}
+			}
+		}
+		tile_x[x_slot] = x_a.xy;
+		tile_x[x_slot + 1] = x_a.zw;
+		tile_x[x_slot + 2] = x_b.xy;
+		tile_x[x_slot + 3] = x_b.zw;
+
+		let next = slice + 1;
+		if next < slices {
+			thread if stages_weight {
+				if is_up {
+					prefetch_weight(weights_up, &carry, row_bytes, next, FMT, BLOCK_BYTES);
+				} else {
+					prefetch_weight(weights, &carry, row_bytes, next, FMT, BLOCK_BYTES);
+				}
+			}
+			thread if token_live {
+				let src = x_base + activation_slice_offset(next, quarter, FMT);
+				x_a = activations[src];
+				x_b = activations[src + 1];
+			}
+		}
+
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+
+		if remaining > 3 * TOKEN_GROUPS {
+			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 4);
+		} else if remaining > 2 * TOKEN_GROUPS {
+			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 3);
+		} else if remaining > TOKEN_GROUPS {
+			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 2);
+		} else {
+			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 1);
+		}
+	}
+
+	const for let row: u32 = 0; row < GATE_UP_TILE_ROWS / ROW_GROUPS; row += 1 {
+		let out_row = row_base + row_group + row * ROW_GROUPS;
+		thread if out_row < rows {
+			const for let col: u32 = 0; col < 4; col += 1 {
+				let token = token_base + token_group + col * TOKEN_GROUPS;
+				if token < token_end {
+					let g = acc_gate[row][col];
+					let u = acc_up[row][col];
+					output_data[(output_offset + token) * rows + out_row] =
+						(g / (1.0 + std::exp(-g))) * u;
+				}
+			}
+		}
 	}
 }
 

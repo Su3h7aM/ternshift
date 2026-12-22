@@ -146,3 +146,19 @@ fn main_small8_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std::
 		FORMAT, FORMAT_BYTES, 256, 8, 2, true, &tile_x, &grid,
 	);
 }
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup) {
+	let stage_row = wg.thread.id.x >> 2;
+	let token_base = wg.id.y * gemm_core::GATE_UP_TILE_TOKENS;
+	let tile_w_gate: workgroup [array; gemm_core::GATE_UP_TILE_ROWS * gemm_core::ROW_SLOTS]f32x2;
+	let tile_w_up: workgroup [array; gemm_core::GATE_UP_TILE_ROWS * gemm_core::ROW_SLOTS]f32x2;
+	let grid: workgroup [array; FORMAT_GRID]u32;
+	gemm_core::run_gemm_gate_up(
+		cs.pc.rows, cs.pc.cols, wg.id.x * gemm_core::GATE_UP_TILE_ROWS,
+		token_base, cs.pc.tokens, token_base + stage_row,
+		0, cs.pc.output_offset,
+		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
+		&grid, FORMAT, FORMAT_BYTES, &tile_w_gate, &tile_w_up,
+	);
+}
