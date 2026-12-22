@@ -34,6 +34,8 @@ export enum Format {
 	F16,
 	IQ4_NL,
 	Q8_K,
+	PTQ1_0,
+	PTQ1_S,
 }
 
 export enum HeaderLoad {
@@ -79,6 +81,8 @@ export const IQ2_XS_BLOCK_BYTES: u32 = 74;
 export const IQ2_S_BLOCK_BYTES: u32 = 82;
 export const IQ1_S_BLOCK_BYTES: u32 = 50;
 export const IQ1_M_BLOCK_BYTES: u32 = 56;
+export const PTQ1_0_BLOCK_BYTES: u32 = 28;
+export const PTQ1_S_BLOCK_BYTES: u32 = 36;
 
 // --- Storage load and bit-unpacking primitives ---
 
@@ -2250,7 +2254,7 @@ export fn load_x32(
 }
 
 export fn block_index(slice: u32, const FMT: Format) -> u32 {
-	const if FMT == .Q1_0 {
+	const if FMT == .Q1_0 || FMT == .PTQ1_0 || FMT == .PTQ1_S {
 		return slice >> 2;
 	} else const if FMT == .NVFP4 || FMT == .Q2_0 {
 		return slice >> 1;
@@ -2267,6 +2271,132 @@ const FP4_VALUES: [array; 16]f32 = [array; 16]f32 {
 	0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
 };
 const POW3: [array; 5]u32 = [array; 5]u32 { 1, 3, 9, 27, 81 };
+// Per-(code, used) step multipliers for PTQ1_S (4 codes x 0..4 non-zero trits per 4-weight group).
+const PTQ1_S_STEP_TABLE: [array; 20]f32 = [array; 20]f32 {
+	0.5212848, 0.5212848, 0.66149724, 0.7236136, 0.7606424,
+	0.89164203, 0.89164203, 0.92337936, 0.9374395, 0.94582105,
+	1.310256, 1.310256, 1.2193841, 1.1791264, 1.155128,
+	1.8389428, 1.8389428, 1.5932221, 1.4843639, 1.4194714,
+};
+
+fn ptq1_trit_u32(byte_val: u32, p: u32) -> u32 {
+	let v = (byte_val * p) & 0xff;
+	return (v * 3) >> 8;
+}
+
+fn ptq1_trit4_u32(packed: u32, p: u32) -> u32x4 {
+	return u32x4 {
+		ptq1_trit_u32(packed & 0xff, p),
+		ptq1_trit_u32((packed >> 8) & 0xff, p),
+		ptq1_trit_u32((packed >> 16) & 0xff, p),
+		ptq1_trit_u32(packed >> 24, p),
+	};
+}
+
+// Decode the 4 raw trit codes (0, 1, 2 -> -1, 0, +1) for group g in 0..<32 of a
+// 4-byte-aligned PTQ1_0 (28 B) or PTQ1_S (36 B) block starting at word_base.
+fn ptq1_group_trits_u32(weights: &storage [array; _]u32, word_base: u32, g: u32) -> u32x4 {
+	let qh = weights[word_base + 6];
+	let h0 = qh & 0xff;
+	let h1 = (qh >> 8) & 0xff;
+	let nn0 = (g >= 30 ? (g - 30) * 2 : 0);
+	let p0 = POW3[nn0];
+	let p1 = POW3[nn0 + 1];
+	let result = u32x4 {
+		ptq1_trit_u32(h0, p0),
+		ptq1_trit_u32(h1, p0),
+		ptq1_trit_u32(h0, p1),
+		ptq1_trit_u32(h1, p1),
+	};
+	if g < 20 {
+		result = ptq1_trit4_u32(weights[word_base + (g & 3)], POW3[g >> 2]);
+	}
+	if g >= 20 && g < 30 {
+		let g2 = g - 20;
+		result = ptq1_trit4_u32(weights[word_base + 4 + (g2 & 1)], POW3[g2 >> 1]);
+	}
+	return result;
+}
+
+fn ptq1_trits_f32(q: u32x4) -> f32x4 {
+	return f32x4 { (q.x as f32) - 1.0, (q.y as f32) - 1.0, (q.z as f32) - 1.0, (q.w as f32) - 1.0 };
+}
+
+export fn dot_ptq1_0_32(
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let word_base = bbase >> 2;
+	let d = std::unpack_half2x16(weights[word_base + 6] >> 16).x;
+	let s: f32 = 0.0;
+	const for let k: u32 = 0; k < 8; k += 1 {
+		let trits = ptq1_trits_f32(ptq1_group_trits_u32(weights, word_base, slice * 8 + k));
+		s += std::dot(trits, x[k]);
+	}
+	return std::fma(d, s, acc);
+}
+
+export fn dot_ptq1_s_32(
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let word_base = bbase >> 2;
+	let d = std::unpack_half2x16(weights[word_base + 6] >> 16).x;
+	let st16 = (weights[word_base + 7 + (slice >> 1)] >> ((slice & 1) * 16)) & 0xffff;
+	let s: f32 = 0.0;
+	const for let k: u32 = 0; k < 8; k += 1 {
+		let code = (st16 >> (k * 2)) & 3;
+		let q = ptq1_group_trits_u32(weights, word_base, slice * 8 + k);
+		let used = 4 - ((q.x & 1) + (q.y & 1) + (q.z & 1) + (q.w & 1));
+		s = std::fma(PTQ1_S_STEP_TABLE[5 * code + used], std::dot(ptq1_trits_f32(q), x[k]), s);
+	}
+	return std::fma(d, s, acc);
+}
+
+export fn stage_ptq1_0_32(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	first: u32, count: u32,
+) {
+	let word_base = bbase >> 2;
+	let d = std::unpack_half2x16(weights[word_base + 6] >> 16).x;
+	for let k: u32 = first * 2; k < (first + count) * 2; k += 1 {
+		let v = ptq1_trits_f32(ptq1_group_trits_u32(weights, word_base, slice * 8 + k)) * d;
+		tile[slot + k * 2] = v.xy;
+		tile[slot + k * 2 + 1] = v.zw;
+	}
+}
+
+export fn stage_ptq1_s_32(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	first: u32, count: u32,
+) {
+	let word_base = bbase >> 2;
+	let d = std::unpack_half2x16(weights[word_base + 6] >> 16).x;
+	let st16 = (weights[word_base + 7 + (slice >> 1)] >> ((slice & 1) * 16)) & 0xffff;
+	for let k: u32 = first * 2; k < (first + count) * 2; k += 1 {
+		let code = (st16 >> (k * 2)) & 3;
+		let q = ptq1_group_trits_u32(weights, word_base, slice * 8 + k);
+		let used = 4 - ((q.x & 1) + (q.y & 1) + (q.z & 1) + (q.w & 1));
+		let scale = d * PTQ1_S_STEP_TABLE[5 * code + used];
+		let v = ptq1_trits_f32(q) * scale;
+		tile[slot + k * 2] = v.xy;
+		tile[slot + k * 2 + 1] = v.zw;
+	}
+}
 
 fn e4m3_magnitude(code: u32) -> f32 {
 	let exponent = (code >> 3) & 15;
@@ -2429,6 +2559,10 @@ export fn dot32(
 		return dot_iq1_s_32(weights, grid, bbase, unit & 7, x, acc);
 	} else const if FMT == .Q2_0 {
 		return dot_q2_0_32(weights, base + (unit >> 1) * BLOCK_BYTES, unit & 1, x, acc);
+	} else const if FMT == .PTQ1_0 {
+		return dot_ptq1_0_32(weights, base + (unit >> 2) * BLOCK_BYTES, unit & 3, x, acc);
+	} else const if FMT == .PTQ1_S {
+		return dot_ptq1_s_32(weights, base + (unit >> 2) * BLOCK_BYTES, unit & 3, x, acc);
 	} else {
 		let sum = acc;
 		for let word: u32 = 0; word < 8; word += 1 {
@@ -2548,6 +2682,10 @@ export fn stage_slice(
 		stage_iq1_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
 	} else const if FMT == .Q2_0 {
 		stage_q2_0_32(tile, slot, weights, row_base_bytes + (slice >> 1) * BLOCK_BYTES, slice & 1, first, count);
+	} else const if FMT == .PTQ1_0 {
+		stage_ptq1_0_32(tile, slot, weights, row_base_bytes + (slice >> 2) * BLOCK_BYTES, slice & 3, first, count);
+	} else const if FMT == .PTQ1_S {
+		stage_ptq1_s_32(tile, slot, weights, row_base_bytes + (slice >> 2) * BLOCK_BYTES, slice & 3, first, count);
 	} else const if FMT == .F16 {
 		let base = row_base_bytes + slice * BLOCK_BYTES;
 		for let word: u32 = first * 4; word < (first + count) * 4; word += 1 {

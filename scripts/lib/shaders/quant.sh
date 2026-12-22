@@ -7,6 +7,7 @@ QUANT_SBC="$SBC_DIR/quant_decode.sbc"
 QUANT_FORMATS=(
   Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M
   Q4_0 Q4_1 Q5_0 Q5_1 Q8_1 Q2_K Q3_K TQ1_0 TQ2_0 NVFP4 MXFP4 Q1_0 Q2_0 F8_E4M3 F16 IQ4_NL Q8_K
+  PTQ1_0 PTQ1_S
 )
 
 compile_quant_kernel() {
@@ -30,7 +31,7 @@ compile_quant_kernel() {
       case "$format" in
         Q4_0|Q4_1|Q5_0|Q5_1|Q8_0|Q8_1|BF16|F32|IQ4_NL|F16|MXFP4|F8_E4M3) values=32 ;;
         NVFP4|Q2_0) values=64 ;;
-        Q1_0) values=128 ;;
+        Q1_0|PTQ1_0|PTQ1_S) values=128 ;;
       esac
       printf 'const BLOCK_BYTES: u32 = quant_decode::%s;\n' "$bytes"
       printf 'const BLOCK_VALUES: u32 = %s;\n' "$values"
