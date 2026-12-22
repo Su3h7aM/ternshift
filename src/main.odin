@@ -150,7 +150,7 @@ usage:
       [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]]
       [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
       [--freeze-residency] [--mtp-resident N] [--mtp-active N]
-  ternshift quant-bench [--device auto|vk|cpu] [--threads N] [--iters 20]
+  ternshift quant-bench [--all] [--device auto|vk|cpu] [--threads N] [--iters 20]
       [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
       [--profile balanced] [--json]
 
@@ -258,9 +258,10 @@ options:
   --metrics reports per-phase inference and GPU responsiveness metrics.
   --metrics-json <path> also writes per-step measurements and a Perfetto timeline.
   --metrics-window N sets the target tokens per throughput window (default 1000).
-  quant-bench needs no model file: it synthesizes every weight format in
-      memory and prints a per-device table plus a quant recipe for this
-      machine. --json emits the same measurements as JSON.
+  quant-bench synthesizes weights in memory without a model file and prints
+      a per-device table plus a quant recipe. It benchmarks Q4_K, Q5_K,
+      Q6_K, IQ4_XS, Q8_0, BF16 and F32 by default. Use --all for all 33
+      weight formats. --json emits the same measurements as JSON.
   --chat wraps --prompt as one ChatML user turn and opens the assistant turn;
       --system <text> adds a system turn before it. Generation stops at
       <|im_end|> or EOS. The template is hardcoded: one turn, no history, no
@@ -307,7 +308,7 @@ PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"profile-vk", "chat", "mixed", "no-models-autoload", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
+OPTION_FLAGS :: []string{"all", "profile-vk", "chat", "mixed", "no-models-autoload", "metrics", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"

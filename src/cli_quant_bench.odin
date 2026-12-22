@@ -1,8 +1,8 @@
 // ternshift quant-bench: measures how fast each standard GGUF quantization
 // format runs on this machine's Vulkan GPU and CPU, without a model file.
 //
-// Every weight matrix is synthesized deterministically in memory (Q4_K, Q5_K,
-// Q6_K, IQ4_XS, Q8_0, BF16, F32), benchmarked as an M=1 GEMV and a batched GEMM,
+// Every weight matrix is synthesized deterministically in memory,
+// benchmarked as an M=1 GEMV and a batched GEMM,
 // and freed again; nothing touches disk. The command prints a hardware summary
 // (CPU cores and ISA, Linux RAM, GPU name, subgroup size and VRAM), a
 // side-by-side bandwidth/throughput table per device, and a recommendation for
@@ -31,7 +31,7 @@ import vk "./vk"
 
 // Options cmd_quant_bench accepts. `--json` is a bare flag handled separately,
 // so it is not a `--key value` option here.
-QUANT_BENCH_OPTIONS := []string{"device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows", "profile"}
+QUANT_BENCH_OPTIONS := []string{"all", "device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows", "profile"}
 
 // GPU dispatch geometry, mirroring the GEMV/GEMM shaders and the planners in
 // src/model/lfm3_vk.odin and src/vk.
@@ -48,7 +48,7 @@ QUANT_BENCH_SHAPE_COUNT :: 2
 // the last bytes of a row, which can read a few bytes past the tensor end.
 QUANT_BENCH_WEIGHT_TAIL :: 16
 
-QUANT_BENCH_MAX_FLAGS :: 8
+QUANT_BENCH_MAX_FLAGS :: len(quant_bench_all_formats)
 QUANT_BENCH_MAX_NOTES :: 4
 
 // ---------------------------------------------------------------------------
@@ -56,59 +56,25 @@ QUANT_BENCH_MAX_NOTES :: 4
 // ---------------------------------------------------------------------------
 
 // Quant_Bench_Format is one standard GGUF weight format the benchmark measures.
-Quant_Bench_Format :: enum u8 {
-	Q4_K,
-	Q5_K,
-	Q6_K,
-	IQ4_XS,
-	Q8_0,
-	BF16,
-	F32,
-}
+Quant_Bench_Format :: tensor.DType
 
 @(rodata)
 quant_bench_formats := [7]Quant_Bench_Format{.Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .BF16, .F32}
 
-// quant_bench_format_name is the stable GGUF-style name of a format.
-quant_bench_format_name :: proc(format: Quant_Bench_Format) -> string {
-	switch format {
-	case .Q4_K:
-		return "Q4_K"
-	case .Q5_K:
-		return "Q5_K"
-	case .Q6_K:
-		return "Q6_K"
-	case .IQ4_XS:
-		return "IQ4_XS"
-	case .Q8_0:
-		return "Q8_0"
-	case .BF16:
-		return "BF16"
-	case .F32:
-		return "F32"
-	}
-	return "?"
+@(rodata)
+quant_bench_all_formats := [?]Quant_Bench_Format{
+	.Q4_K, .Q5_K, .Q6_K, .Q2_K, .Q3_K, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .Q8_K,
+	.IQ4_XS, .IQ4_NL, .IQ3_XXS, .IQ3_S, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ1_S, .IQ1_M,
+	.TQ1_0, .TQ2_0, .Q1_0, .Q2_0, .PTQ1_0, .PTQ1_S, .NVFP4, .MXFP4, .F8_E4M3, .F16, .BF16, .F32,
 }
 
-// quant_bench_format_dtype maps a format to the tensor dtype the kernels use.
+quant_bench_selected_formats :: proc(cfg: Quant_Bench_Config) -> []Quant_Bench_Format {
+	return cfg.all ? quant_bench_all_formats[:] : quant_bench_formats[:]
+}
+
+quant_bench_format_name :: tensor.dtype_name
 quant_bench_format_dtype :: proc(format: Quant_Bench_Format) -> tensor.DType {
-	switch format {
-	case .Q4_K:
-		return .Q4_K
-	case .Q5_K:
-		return .Q5_K
-	case .Q6_K:
-		return .Q6_K
-	case .IQ4_XS:
-		return .IQ4_XS
-	case .Q8_0:
-		return .Q8_0
-	case .BF16:
-		return .BF16
-	case .F32:
-		return .F32
-	}
-	return .F32
+	return format
 }
 
 // quant_bench_format_bpw reports the stored bits per weight of a format.
@@ -130,45 +96,15 @@ quant_bench_format_gemv_unit :: proc(format: Quant_Bench_Format) -> int {
 
 // quant_bench_format_gemv_shader names the compiled Wave64 GEMV shader.
 quant_bench_format_gemv_shader :: proc(format: Quant_Bench_Format) -> string {
-	switch format {
-	case .Q4_K:
-		return "gemv_q4_k.spv"
-	case .Q5_K:
-		return "gemv_q5_k.spv"
-	case .Q6_K:
-		return "gemv_q6_k.spv"
-	case .IQ4_XS:
-		return "gemv_iq4_xs.spv"
-	case .Q8_0:
-		return "gemv_q8_0.spv"
-	case .BF16:
-		return "gemv_bf16.spv"
-	case .F32:
-		return "qwen4_gemv_f32.spv"
-	}
-	return ""
+	return fmt.tprintf("gemv_%s.spv", strings.to_lower(tensor.dtype_name(format), context.temp_allocator))
 }
 
 // quant_bench_format_gemm_shader names the batched GEMM shader.
-// The table prints n/a for F32.
-quant_bench_format_gemm_shader :: proc(format: Quant_Bench_Format) -> (name: string, ok: bool) {
-	switch format {
-	case .Q4_K:
-		return "gemm_q4_k.spv", true
-	case .Q5_K:
-		return "gemm_q5_k.spv", true
-	case .Q6_K:
-		return "gemm_q6_k.spv", true
-	case .Q8_0:
-		return "gemm_q8_0.spv", true
-	case .BF16:
-		return "gemm_bf16.spv", true
-	case .IQ4_XS:
-		return "gemm_iq4_xs.spv", true
-	case .F32:
+quant_bench_format_gemm_shader :: proc(format: Quant_Bench_Format, all := false) -> (name: string, ok: bool) {
+	if format == .F32 && !all {
 		return "", false
 	}
-	return "", false
+	return fmt.tprintf("gemm_%s.spv", strings.to_lower(tensor.dtype_name(format), context.temp_allocator)), true
 }
 
 // Quant_Bench_Device is the backend a measured row belongs to.
@@ -197,6 +133,7 @@ quant_bench_shape_name :: proc(shape: Quant_Bench_Shape_Kind) -> string {
 
 // Quant_Bench_Config is everything the benchmark runners need to know.
 Quant_Bench_Config :: struct {
+	all:         bool,
 	threads:     int,
 	iters:       int,
 	dense_rows:  int,
@@ -308,8 +245,70 @@ quant_bench_fill_weights :: proc(dtype: tensor.DType, rows, cols: int, allocator
 		for &value, i in values {
 			value = 0.05 + f32(i%13)*0.001953125
 		}
-	case .F16, .Q8_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M, .I32, .U32:
+	case .F16:
+		for &value, i in slice.reinterpret([]u16, data) {
+			value = quant.f32_to_f16(0.05 + f32(i%13)*0.001953125)
+		}
+	case .F8_E4M3:
+		for &value, i in data {
+			value = u8(24 + i%40)
+		}
+	case .I32, .U32:
 		panic("quant-bench: no weight builder for this dtype")
+	case:
+		stride := tensor.dtype_block_bytes(dtype)
+		state := u32(0x713ba049)
+		for offset := 0; offset < len(data); offset += stride {
+			block := data[offset:offset+stride]
+			for &value in block {
+				state = state*1664525 + 1013904223
+				value = u8(state >> 24)
+			}
+			scale := f32(1 + block[0]%7)/1024
+			bits := quant.f32_to_f16(scale)
+			#partial switch dtype {
+			case .MXFP4:
+				block[0] = 121 + block[0]%6
+			case .NVFP4:
+				for &value in block[:4] {
+					value = 24 + value%32
+				}
+			case .Q8_K:
+				weight := &slice.reinterpret([]quant.Block_Q8_K, block)[0]
+				weight.d = scale
+				weight.bsums = {}
+				for value, index in weight.qs {
+					weight.bsums[index/16] += i16(value)
+				}
+			case .IQ1_M:
+				for part in 0..<4 {
+					index := 49 + 2*part
+					block[index] = (block[index] & 15) | u8(bits >> u32(4*part)) << 4
+				}
+			case .Q2_K:
+				header := slice.reinterpret([]u16, block[stride-4:])
+				header[0] = bits
+				header[1] = quant.f32_to_f16(scale*2)
+			case .Q3_K, .TQ1_0, .TQ2_0, .PTQ1_0:
+				slice.reinterpret([]u16, block[stride-2:])[0] = bits
+			case .PTQ1_S:
+				slice.reinterpret([]u16, block[26:28])[0] = bits
+			case .Q4_1, .Q5_1:
+				header := slice.reinterpret([]u16, block[:4])
+				header[0] = bits
+				header[1] = quant.f32_to_f16(scale*2)
+			case .Q8_1:
+				sum := 0
+				for value in block[4:] {
+					sum += int(i8(value))
+				}
+				header := slice.reinterpret([]u16, block[:4])
+				header[0] = bits
+				header[1] = quant.f32_to_f16(scale*f32(sum))
+			case:
+				slice.reinterpret([]u16, block[:2])[0] = bits
+			}
+		}
 	}
 	return data
 }
@@ -330,14 +329,14 @@ quant_bench_fill_activations :: proc(x: []f32) {
 // keep the idle-lane fraction at or below 1/8) and how many workgroups cover
 // `n` rows. The F32 GEMV shader assigns one or four rows per workgroup and
 // ignores the lane plan.
-quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format, subgroup_size: u32 = 64) -> (groups: u32, lanes_log2: u32) {
+quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format) -> (groups: u32, lanes_log2: u32) {
 	if format == .F32 {
 		rows_per_group := vk.gemv_f32_rows_per_workgroup(n, k)
 		return u32((n + rows_per_group - 1)/rows_per_group), 0
 	}
 	unit := quant_bench_format_gemv_unit(format)
 	units_per_row := k/unit
-	log2_lanes := vk.gemv_max_lanes_log2(subgroup_size)
+	log2_lanes := 6
 	for ; log2_lanes >= 0; log2_lanes -= 1 {
 		lanes_per_row := 1 << uint(log2_lanes)
 		units_per_lane := (units_per_row + lanes_per_row - 1)/lanes_per_row
@@ -397,6 +396,7 @@ Quant_Bench_Recommendation :: struct {
 //
 // Pure: reads `results` only and allocates nothing.
 quant_bench_recommend :: proc(results: []Quant_Bench_Row) -> (rec: Quant_Bench_Recommendation) {
+	rec = {dense = .Q4_K, moe = .Q4_K, norms = .Q4_K, lm_head = .Q4_K}
 	if len(results) == 0 {
 		rec.notes[rec.note_count] = "no measurements; defaults apply"
 		rec.note_count += 1
@@ -829,8 +829,8 @@ quant_bench_cpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row) ->
 	shape_rows := [QUANT_BENCH_SHAPE_COUNT]int{cfg.dense_rows, cfg.expert_rows}
 	shape_kinds := [QUANT_BENCH_SHAPE_COUNT]Quant_Bench_Shape_Kind{.Dense, .Expert}
 
-	for format, format_index in quant_bench_formats {
-		dtype := quant_bench_format_dtype(format)
+	for format, format_index in quant_bench_selected_formats(cfg) {
+		dtype := format
 		for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
 			n := shape_rows[shape_index]
 			weights := quant_bench_fill_weights(dtype, n, cfg.cols)
@@ -981,8 +981,8 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 	shape_rows := [QUANT_BENCH_SHAPE_COUNT]int{cfg.dense_rows, cfg.expert_rows}
 	shape_kinds := [QUANT_BENCH_SHAPE_COUNT]Quant_Bench_Shape_Kind{.Dense, .Expert}
 
-	for format, format_index in quant_bench_formats {
-		dtype := quant_bench_format_dtype(format)
+	for format, format_index in quant_bench_selected_formats(cfg) {
+		dtype := format
 
 		gemv_name := quant_bench_format_gemv_shader(format)
 		gemv_shader, gemv_load_err := vk.load_shader(gemv_name, ctx = &ctx)
@@ -1011,17 +1011,17 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 			return false
 		}
 
-		gemm_name, gemm_supported := quant_bench_format_gemm_shader(format)
+		gemm_name, gemm_supported := quant_bench_format_gemm_shader(format, cfg.all)
 		gemm_shader: vk.Shader_Bytecode
 		gemm_pipeline: vk.Compute_Pipeline
 		gemm_set: vulkan.DescriptorSet
 		gemm_ready := false
-		if gemm_supported {
+		gemm_setup: if gemm_supported {
 			load_err: vk.Vk_Error
 			gemm_shader, load_err = vk.load_shader(gemm_name, ctx = &ctx)
 			if load_err != .None {
-				fmt.eprintfln("quant-bench: cannot load %s: %s", gemm_name, vk.vk_error_string(load_err))
-				return false
+				fmt.eprintfln("quant-bench: skipping %s: %s", gemm_name, vk.vk_error_string(load_err))
+				break gemm_setup
 			}
 			pipeline_err: vk.Vk_Error
 			gemm_pipeline, pipeline_err = vk.create_compute_pipeline(&ctx, gemm_shader, 3, size_of(vk.Gemm_Params))
@@ -1032,7 +1032,7 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 					vk.vk_error_string(pipeline_err),
 				)
 				vk.destroy_shader(&gemm_shader)
-				return false
+				break gemm_setup
 			}
 			set_err: vk.Vk_Error
 			gemm_set, set_err = vk.allocate_descriptor_set(&ctx, &gemm_pipeline)
@@ -1058,9 +1058,18 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 
 			weights := quant_bench_fill_weights(dtype, n, cfg.cols)
 			weight_bytes := len(weights)
+			if dtype == .Q8_0 {
+				repacked, ok := quant.repack_q8_0_for_gpu(weights)
+				delete(weights)
+				if !ok {
+					fmt.eprintln("quant-bench: cannot repack Q8_0 weights for Vulkan")
+					return false
+				}
+				weights = repacked
+			}
 			// The zeroed tail covers the shaders' speculative reads past the
 			// last weight bytes of the last row.
-			padded := make([]u8, weight_bytes + QUANT_BENCH_WEIGHT_TAIL)
+			padded := make([]u8, len(weights) + QUANT_BENCH_WEIGHT_TAIL)
 			copy(padded, weights)
 			delete(weights)
 
@@ -1150,7 +1159,7 @@ quant_bench_gpu_bench_gemv :: proc(
 	format: Quant_Bench_Format,
 	iters: int,
 ) -> (us: f64, ok: bool) {
-	groups, lanes_log2 := quant_bench_gemv_dispatch_plan(n, k, format, ctx.caps.subgroup_size)
+	groups, lanes_log2 := quant_bench_gemv_dispatch_plan(n, k, format)
 
 	y_count := n*(QUANT_BENCH_GEMV_WARMUP + QUANT_BENCH_PASSES*iters)
 	y, y_err := vk.create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)
@@ -1691,6 +1700,7 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	}
 
 	cfg := Quant_Bench_Config{
+		all         = option_flag(&options, "all"),
 		threads     = threads,
 		iters       = iters,
 		dense_rows  = dense_rows,
@@ -1699,7 +1709,7 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	}
 	hw := quant_bench_hw_info(threads)
 
-	row_count := len(quant_bench_formats)*QUANT_BENCH_SHAPE_COUNT
+	row_count := len(quant_bench_selected_formats(cfg))*QUANT_BENCH_SHAPE_COUNT
 	gpu_rows := make([]Quant_Bench_Row, row_count)
 	defer delete(gpu_rows)
 	cpu_rows := make([]Quant_Bench_Row, row_count)
@@ -1735,7 +1745,12 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	rec := quant_bench_recommend(rec_rows)
 
 	if json {
-		quant_bench_print_json(cfg, &hw, gpu_ok, &gpu_info, gpu_rows, cpu_rows, rec)
+		quant_bench_print_json(
+			cfg, &hw, gpu_ok, &gpu_info,
+			!cfg.all || gpu_ok ? gpu_rows : nil,
+			!cfg.all || cpu_ok ? cpu_rows : nil,
+			rec,
+		)
 	} else {
 		quant_bench_print_report(cfg, &hw, gpu_ok, &gpu_info, gpu_rows, cpu_ok, cpu_rows, rec, rec_rows)
 	}
