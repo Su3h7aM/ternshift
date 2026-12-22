@@ -90,3 +90,25 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let grid: workgroup [array; FORMAT_GRID]u32;
 	run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, FORMAT, FORMAT_BYTES);
 }
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main_small16(cs: Bindings) with (wg: std::WorkGroup) {
+	let tile_x: workgroup [array; 16 * 64]f32x4;
+	gemm_core::run_gemm_small_m(
+		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
+		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
+		&cs.weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, &tile_x,
+	);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main_small8(cs: Bindings) with (wg: std::WorkGroup) {
+	let tile_x: workgroup [array; 8 * 64]f32x4;
+	gemm_core::run_gemm_small_m(
+		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
+		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
+		&cs.weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, &tile_x,
+	);
+}

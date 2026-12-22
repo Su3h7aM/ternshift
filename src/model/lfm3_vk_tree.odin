@@ -32,6 +32,10 @@ LFM3_Vk_Tree_State :: struct {
 	exec:                   ^LFM3_Vk_Executor,
 	allocator:              mem.Allocator,
 	pipes:                  vk.Tree_Pipelines,
+	gemv_m_fixed:           [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_lds:               [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_gate_up:           [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemv_gate_up_lds:       [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	tap_layers:             []i32,
 	max_rows:               int,
 	num_conv_layers:        int,
@@ -59,6 +63,7 @@ LFM3_Vk_Tree_State :: struct {
 	kv_state_handle:        vulkan.Buffer,
 	ds_qk_norm_tree:        []vulkan.DescriptorSet,
 	ds_attn_tree:           []vulkan.DescriptorSet,
+	ds_in_proj_tree:        []vulkan.DescriptorSet,
 	ds_shortconv_tree:      []vulkan.DescriptorSet,
 	ds_shortconv_commit:    []vulkan.DescriptorSet,
 	ds_final_norm:          vulkan.DescriptorSet,
@@ -231,6 +236,28 @@ lfm3_vk_tree_init :: proc(
 		return {}, lfm3_vk_tree_vk_error(vk_err)
 	}
 
+	// Load multi-column GEMV and fused gate+up pipelines for small tree widths (M <= 5).
+	max_m := min(max_rows, LFM3_VK_SPEC_MAX_M)
+	if max_m >= 2 {
+		push_size := u32(size_of(Lfm3_Vk_Gemv_M_Params))
+		gate_names := [4]string{"gemv_gate_up_q4_k_m2.spv", "gemv_gate_up_q4_k_m3.spv", "gemv_gate_up_q4_k_m4.spv", "gemv_gate_up_q4_k_m5.spv"}
+		for width in 2 ..= max_m {
+			for names, kernel in VK_GEMV_M_SHADERS {
+				if names.fixed[width - 2] == "" || ex.pipes.gemv[kernel].pipeline == 0 {
+					continue
+				}
+				lfm3_vk_load_pipeline(ex, names.fixed[width - 2], 3, push_size, &state.gemv_m_fixed[kernel][width]) or_return
+				if VK_GEMV_M_LDS[kernel][width - 2] != "" {
+					lfm3_vk_load_pipeline(ex, VK_GEMV_M_LDS[kernel][width - 2], 3, push_size, &state.gemv_lds[kernel][width]) or_return
+				}
+			}
+			if ex.pipes.gate_up.pipeline != 0 {
+				lfm3_vk_load_pipeline(ex, gate_names[width - 2], 4, push_size, &state.gemv_gate_up[width]) or_return
+				lfm3_vk_load_pipeline(ex, VK_GEMV_M_GATE_UP_Q4_K_LDS[width - 2], 4, push_size, &state.gemv_gate_up_lds[width]) or_return
+			}
+		}
+	}
+
 	// Host-visible coherent staging buffers.
 	state.parents_buf, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows) * u64(size_of(i32)), .Device_Mapped)
 	if vk_err != .None {
@@ -314,10 +341,11 @@ lfm3_vk_tree_init :: proc(
 	// Allocate per-layer descriptor sets.
 	state.ds_qk_norm_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_attn_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
+	state.ds_in_proj_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_shortconv_tree = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	state.ds_shortconv_commit = make([]vulkan.DescriptorSet, cfg.block_count, allocator)
 	if state.ds_qk_norm_tree == nil || state.ds_attn_tree == nil ||
-	   state.ds_shortconv_tree == nil || state.ds_shortconv_commit == nil {
+	   state.ds_in_proj_tree == nil || state.ds_shortconv_tree == nil || state.ds_shortconv_commit == nil {
 		return {}, .Out_Of_Memory
 	}
 
@@ -329,21 +357,34 @@ lfm3_vk_tree_init :: proc(
 		switch layer.kind {
 		case .ShortConv:
 			conv_idx := state.conv_layer_idx[layer_index]
-			lfm3_vk_make_set_into(
-				ex,
-				&state.pipes.shortconv_tree,
-				&state.ds_shortconv_tree[layer_index],
-				g(ex, acts.bcx),
-				g(ex, layer.shortconv_conv),
-				g(ex, layer.conv_state),
-				g(ex, acts.q),
-				lfm3_vk_host_slice(&state.parents_buf),
-			) or_return
 			bcx_slice := Gpu_Slice{
 				buffer = &state.tree_bcx_buf,
 				offset = state.conv_bcx_offsets[conv_idx],
 				size   = bcx_slice_bytes,
 			}
+			in_kernel, in_ok := lfm3_vk_kernel(layer.shortconv_in_proj.dtype)
+			if !in_ok {
+				return {}, .Weights_Load
+			}
+			// Write in_proj directly into tree_bcx_buf (zero copy).
+			lfm3_vk_make_set_into(
+				ex,
+				lfm3_vk_gemm_pipeline(ex, in_kernel),
+				&state.ds_in_proj_tree[layer_index],
+				g(ex, layer.shortconv_in_proj),
+				g(ex, acts.h),
+				bcx_slice,
+			) or_return
+			lfm3_vk_make_set_into(
+				ex,
+				&state.pipes.shortconv_tree,
+				&state.ds_shortconv_tree[layer_index],
+				bcx_slice,
+				g(ex, layer.shortconv_conv),
+				g(ex, layer.conv_state),
+				g(ex, acts.q),
+				lfm3_vk_host_slice(&state.parents_buf),
+			) or_return
 			lfm3_vk_make_set_into(
 				ex,
 				&state.pipes.shortconv_commit,
@@ -409,6 +450,22 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 	if s.exec != nil && s.exec.ctx.device != nil {
 		ctx := &s.exec.ctx
 		vk.destroy_tree_pipelines(ctx, &s.pipes)
+		for &widths in s.gemv_m_fixed {
+			for &pipeline in widths {
+				vk.destroy_compute_pipeline(ctx, &pipeline)
+			}
+		}
+		for &widths in s.gemv_lds {
+			for &pipeline in widths {
+				vk.destroy_compute_pipeline(ctx, &pipeline)
+			}
+		}
+		for &pipeline in s.gemv_gate_up {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
+		for &pipeline in s.gemv_gate_up_lds {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
 		vk.destroy_buffer(ctx, &s.parents_buf)
 		vk.destroy_buffer(ctx, &s.depths_buf)
 		vk.destroy_buffer(ctx, &s.tree_meta_buf)
@@ -426,6 +483,7 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 	delete(s.conv_bcx_offsets, allocator)
 	delete(s.ds_qk_norm_tree, allocator)
 	delete(s.ds_attn_tree, allocator)
+	delete(s.ds_in_proj_tree, allocator)
 	delete(s.ds_shortconv_tree, allocator)
 	delete(s.ds_shortconv_commit, allocator)
 	s^ = {}
@@ -481,6 +539,62 @@ lfm3_vk_tree_finish_argmax :: proc(ex: ^LFM3_Vk_Executor, s: ^LFM3_Vk_Tree_State
 }
 
 @(private)
+lfm3_vk_tree_dispatch_matmul :: proc(
+	ex: ^LFM3_Vk_Executor,
+	s: ^LFM3_Vk_Tree_State,
+	command: ^vk.Command,
+	gemv_set, gemm_set: vulkan.DescriptorSet,
+	weight: Gpu_Tensor,
+	tokens: int,
+) {
+	kernel, supported := lfm3_vk_kernel(weight.dtype)
+	ensure(supported, "weight dtype has no LFM3 kernel")
+	if tokens >= 2 && tokens <= LFM3_VK_SPEC_MAX_M {
+		pipeline := &s.gemv_m_fixed[kernel][tokens]
+		if pipeline.pipeline != 0 {
+			plan, groups := lfm3_vk_dense_plan(weight)
+			if weight.cols % 256 == 0 && weight.rows >= 1024 && s.gemv_lds[kernel][tokens].pipeline != 0 {
+				pipeline = &s.gemv_lds[kernel][tokens]
+				groups = u32((weight.rows + VK_GEMV_M_LDS_ROWS - 1) / VK_GEMV_M_LDS_ROWS)
+			}
+			params := Lfm3_Vk_Gemv_M_Params {
+				n                  = plan.n,
+				k                  = plan.k,
+				output_offset      = plan.output_offset,
+				lanes_per_row_log2 = plan.lanes_per_row_log2,
+				m                  = u32(tokens),
+				x_offset           = 0,
+			}
+			vk.cmd_bind_pipeline(command, pipeline)
+			lfm3_vk_bind_set(command, gemv_set)
+			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			vk.cmd_dispatch(command, groups, read_bytes = weight.bytes)
+			return
+		}
+	}
+	if tokens == 1 {
+		lfm3_vk_dispatch_matmul(ex, command, gemv_set, gemm_set, weight, tokens)
+		return
+	}
+	pipeline := lfm3_vk_gemm_pipeline(ex, kernel)
+	params := vk.Gemm_Params {
+		rows   = u32(weight.rows),
+		cols   = u32(weight.cols),
+		tokens = u32(tokens),
+	}
+	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
+	if ex.pipes.gemm64[kernel].pipeline != 0 &&
+	   u64(groups_x) * u64(groups_y) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
+		pipeline = &ex.pipes.gemm64[kernel]
+		groups_x = u32((weight.rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
+	}
+	vk.cmd_bind_pipeline(command, pipeline)
+	lfm3_vk_bind_set(command, gemm_set)
+	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * weight.bytes)
+}
+
+@(private)
 lfm3_vk_tree_record_slice :: proc(
 	ex: ^LFM3_Vk_Executor,
 	s: ^LFM3_Vk_Tree_State,
@@ -498,7 +612,6 @@ lfm3_vk_tree_record_slice :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 
-	bcx_copy_bytes := u64(m * 3 * emb) * u64(size_of(f32))
 	for layer_index in first_layer ..< end_layer {
 		vk.cmd_record_layer(command, cap = vk.MAX_LAYERS_PER_SUBMIT, label = "lfm3_tree")
 		layer := &ex.layers[layer_index]
@@ -510,30 +623,9 @@ lfm3_vk_tree_record_slice :: proc(
 
 		switch layer.kind {
 		case .ShortConv:
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, m)
+			// in_proj writes directly into s.tree_bcx_buf[conv_bcx_offsets[conv_idx]].
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, s.ds_in_proj_tree[layer_index], s.ds_in_proj_tree[layer_index], layer.shortconv_in_proj, m)
 			vk.cmd_barrier_compute(command)
-
-			conv_idx := s.conv_layer_idx[layer_index]
-			if s.tree_bcx_buf.handle != 0 && conv_idx >= 0 {
-				to_transfer := vulkan.MemoryBarrier {
-					sType         = .MEMORY_BARRIER,
-					srcAccessMask = {.SHADER_WRITE},
-					dstAccessMask = {.TRANSFER_READ},
-				}
-				vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
-				bcx_copy := vulkan.BufferCopy {
-					srcOffset = vulkan.DeviceSize(ex.acts.bcx.offset),
-					dstOffset = vulkan.DeviceSize(s.conv_bcx_offsets[conv_idx]),
-					size      = vulkan.DeviceSize(bcx_copy_bytes),
-				}
-				vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, s.tree_bcx_buf.handle, 1, &bcx_copy)
-				from_transfer := vulkan.MemoryBarrier {
-					sType         = .MEMORY_BARRIER,
-					srcAccessMask = {.TRANSFER_WRITE},
-					dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
-				}
-				vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &from_transfer, 0, nil, 0, nil)
-			}
 
 			conv_params := vk.Shortconv_Tree_Params {
 				n_tokens = u32(m),
@@ -546,14 +638,14 @@ lfm3_vk_tree_record_slice :: proc(
 			vk.cmd_dispatch(command, u32((emb + 63) / 64), u32(m), 1)
 			vk.cmd_barrier_compute(command)
 
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, m)
 			vk.cmd_barrier_compute(command)
 
 		case .Full_Attn, .SWA_Attn:
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, m)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, m)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, m)
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, m)
 			vk.cmd_barrier_compute(command)
 
 			qk_params := vk.Qk_Norm_Rope_Tree_Params {
@@ -595,20 +687,34 @@ lfm3_vk_tree_record_slice :: proc(
 			vk.cmd_dispatch(command, lfm3_vk_tree_attn_groups(attn_params, s.pipes.attn_gqa_tree_is_dim128))
 			vk.cmd_barrier_compute(command)
 
-			lfm3_vk_dispatch_matmul(ex, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, m)
 			vk.cmd_barrier_compute(command)
 		}
 
 		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, m, layer.has_post_attention_norm, true)
 		vk.cmd_barrier_compute(command)
 
-		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, m)
-		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, m)
-		vk.cmd_barrier_compute(command)
-		lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
+		if m >= 2 && m <= LFM3_VK_SPEC_MAX_M && layer.ds_gate_up != 0 && s.gemv_gate_up[m].pipeline != 0 {
+			pipeline := &s.gemv_gate_up[m]
+			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
+			if layer.ffn_gate.cols % 256 == 0 && s.gemv_gate_up_lds[m].pipeline != 0 {
+				pipeline = &s.gemv_gate_up_lds[m]
+				groups = u32((ff + VK_GEMV_M_LDS_GATE_UP_ROWS - 1) / VK_GEMV_M_LDS_GATE_UP_ROWS)
+			}
+			params := Lfm3_Vk_Gemv_M_Params{n = plan.n, k = plan.k, lanes_per_row_log2 = plan.lanes_per_row_log2, m = u32(m)}
+			vk.cmd_bind_pipeline(command, pipeline)
+			lfm3_vk_bind_set(command, layer.ds_gate_up)
+			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			vk.cmd_dispatch(command, groups, read_bytes = layer.ffn_gate.bytes + layer.ffn_up.bytes)
+		} else {
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, m)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, m)
+			vk.cmd_barrier_compute(command)
+			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
+		}
 		vk.cmd_barrier_compute(command)
 
-		lfm3_vk_dispatch_matmul(ex, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, m)
+		lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, m)
 		vk.cmd_barrier_compute(command)
 
 		lfm3_vk_dispatch_res_norm(
@@ -635,7 +741,7 @@ lfm3_vk_tree_record_slice :: proc(
 
 	lfm3_vk_dispatch_norm(ex, command, s.ds_final_norm, m)
 	vk.cmd_barrier_compute(command)
-	lfm3_vk_dispatch_matmul(ex, command, s.ds_lm_head, s.ds_lm_head, ex.output, m)
+	lfm3_vk_tree_dispatch_matmul(ex, s, command, s.ds_lm_head, s.ds_lm_head, ex.output, m)
 	if readback_logits {
 		to_transfer := vulkan.MemoryBarrier {
 			sType         = .MEMORY_BARRIER,
@@ -660,6 +766,7 @@ lfm3_vk_tree_commit :: proc(
 	s: ^LFM3_Vk_Tree_State,
 	pos: int,
 	res: ^DFlash2_Verify_Result,
+	inject_drafter: ^DFlash2_Vk_Engine = nil,
 ) -> LFM3_Vk_Error {
 	cfg := &ex.cfg
 	emb := cfg.embedding_length
@@ -753,6 +860,21 @@ lfm3_vk_tree_commit :: proc(
 			}
 		}
 		vulkan.CmdCopyBuffer(command.buffer, s.tree_taps_buf.handle, s.accepted_taps_buf.handle, u32(path_len), &regions[0])
+
+		// 4. Fuse DFlash2 tap injection into the same command buffer and fence wait.
+		if inject_drafter != nil {
+			to_compute := vulkan.MemoryBarrier {
+				sType         = .MEMORY_BARRIER,
+				srcAccessMask = {.TRANSFER_WRITE},
+				dstAccessMask = {.SHADER_READ},
+			}
+			vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &to_compute, 0, nil, 0, nil)
+			if !dflash2_vk_record_inject(inject_drafter, &command, s.accepted_taps_buf, pos, path_len) {
+				vk.metrics_cmd_discard(&ex.ctx, command.buffer)
+				ex.recording_slot = -1
+				return .Pipeline_Failed
+			}
+		}
 	}
 
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
@@ -776,6 +898,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	pos: int,
 	sampler: ^Sampler = nil,
 	history: []i32 = nil,
+	inject_drafter: ^DFlash2_Vk_Engine = nil,
 ) -> (
 	res: DFlash2_Verify_Result,
 	err: LFM3_Vk_Error,
@@ -872,7 +995,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 		res = dflash2_verify_tree_greedy(tree, argmax[:m])
 	}
 
-	// Commit accepted ShortConv state, KV rows, and target taps.
-	lfm3_vk_tree_commit(ex, s, pos, &res) or_return
+	// Commit accepted ShortConv state, KV rows, and target taps (plus optional fused inject).
+	lfm3_vk_tree_commit(ex, s, pos, &res, inject_drafter) or_return
 	return res, .None
 }

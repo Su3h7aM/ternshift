@@ -270,3 +270,328 @@ export fn run_gemm(
 			token_base + token_group, token_end, output_offset, acc[row]);
 	}
 }
+
+fn small_m_swizzle_k4(k4: u32, const FMT: quant_decode::Format) -> u32 {
+	const if FMT == .Q4_K || FMT == .Q5_K {
+		return k4 ^ ((k4 >> 4) & 3);
+	} else const if FMT == .Q6_K {
+		return k4 ^ (((k4 >> 3) & 1) | (((k4 >> 5) & 1) << 1));
+	} else {
+		return k4 ^ (k4 >> 3);
+	}
+}
+
+fn small_m_x_offset(sub: u32, const FMT: quant_decode::Format) -> u32 {
+	const if FMT == .Q4_K || FMT == .Q5_K {
+		return quant_decode::slice_xbase_q45(sub);
+	} else const if FMT == .Q6_K {
+		return quant_decode::slice_xbase_q6(sub);
+	} else {
+		return sub * 8;
+	}
+}
+
+fn small_m_fma4(w: f32x4, x: f32x4, acc: f32) -> f32 {
+	let a = std::fma(w.x, x.x, acc);
+	a = std::fma(w.y, x.y, a);
+	a = std::fma(w.z, x.z, a);
+	return std::fma(w.w, x.w, a);
+}
+
+// Small-M GEMM (M <= 16) optimized for wide-SIMD / GCN Wave64 GPUs:
+// - 8 consecutive lanes cooperate on one 256-element K-block of a row so
+//   every quantized weight load is coalesced inside a single block (zero
+//   strided cross-row L1 thrashing).
+// - Activations for one 256-element K-block across `SMALL_TOKENS` tokens are
+//   staged into LDS with a bank-conflict-free XOR swizzle (8 KiB for M=8,
+//   16 KiB for M=16), and no weight tile is written to LDS.
+// - Each LDS activation vec4 is loaded once and reused across all
+//   `ROWS_PER_GROUP` rows so LDS read bandwidth matches FP32 FMA throughput.
+// - Two barriers per 256-element block (8x fewer than the 32-element tile
+//   in `run_gemm`).
+// - End-of-kernel reduction reuses `tile_x` so no extra LDS or subgroup
+//   extensions are required.
+// Requires `cols` to be a multiple of 256 and `SMALL_TOKENS` to be 8 or 16.
+export fn run_gemm_small_m(
+	rows: u32, cols: u32, row_base: u32,
+	token_base: u32, token_end: u32,
+	weight_base: u32, output_offset: u32,
+	weights: &storage [array; _]u32,
+	activations: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+	const SMALL_THREADS: u32,
+	const SMALL_TOKENS: u32,
+	const ROWS_PER_GROUP: u32,
+	tile_x: &workgroup [array; const TILE_X_LEN]f32x4,
+) with (wg: std::WorkGroup)
+	requires (SMALL_THREADS == 64 || SMALL_THREADS == 128 || SMALL_THREADS == 256) &&
+	         (SMALL_TOKENS == 8 || SMALL_TOKENS == 16) &&
+	         (ROWS_PER_GROUP == 1 || ROWS_PER_GROUP == 2 || ROWS_PER_GROUP == 4) &&
+	         TILE_X_LEN == SMALL_TOKENS * 64
+{
+	let tid = wg.thread.id.x;
+	let row_group = tid >> 3;
+	let sub = tid & 7;
+	let row_groups = SMALL_THREADS >> 3;
+	let num_blocks = cols >> 8;
+	let x_stride = cols >> 2;
+	let row_blocks = quant_decode::block_index(cols >> 5, FMT);
+	let row_stride = row_blocks * BLOCK_BYTES;
+
+	let r_bytes: [array; ROWS_PER_GROUP]u32;
+	let r_live: [array; ROWS_PER_GROUP]b32;
+	const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+		let row = row_base + row_group + r * row_groups;
+		let live = row < rows;
+		r_live[r] = live;
+		r_bytes[r] = weight_base + (live ? row : 0) * row_stride;
+	}
+
+	let acc: [array; ROWS_PER_GROUP][array; SMALL_TOKENS]f32;
+	const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+		const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+			acc[r][c] = 0.0;
+		}
+	}
+
+	let remaining = token_end > token_base ? std::min(token_end - token_base, SMALL_TOKENS) : 0;
+	let x_load_base = token_base * x_stride;
+
+	// Precompute lane's swizzled LDS base positions for its 4 vec4 pairs.
+	// The high half is a constant offset/XOR from the low half so it folds
+	// into the LDS read offset and saves 4 VGPRs.
+	let x_off = small_m_x_offset(sub, FMT);
+	let x_k_base = [array; 4]u32 { 0, 0, 0, 0 };
+	const for let w: u32 = 0; w < 4; w += 1 {
+		x_k_base[w] = small_m_swizzle_k4(x_off + w, FMT);
+	}
+
+	workgroup for let block: u32 = 0; block < num_blocks; block += 1 {
+		// Stage activations for this 256-element K-block into swizzled LDS.
+		let blk_x = x_load_base + block * 64;
+		const for let i: u32 = 0; i < (SMALL_TOKENS * 64) / SMALL_THREADS; i += 1 {
+			let idx = tid + i * SMALL_THREADS;
+			let tok = idx >> 6;
+			let k4 = idx & 63;
+			let dst = tok * 64 + small_m_swizzle_k4(k4, FMT);
+			let val = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			if tok < remaining {
+				val = activations[blk_x + tok * x_stride + k4];
+			}
+			tile_x[dst] = val;
+		}
+
+		// Issue all quantized weight loads for this block BEFORE the barrier
+		// and before any scale decoding so DRAM latency overlaps across rows
+		// and with activation staging.
+		const if FMT == .Q4_K || FMT == .Q5_K {
+			let headers: [array; ROWS_PER_GROUP]u32x4;
+			let packed: [array; ROWS_PER_GROUP]u32x4;
+			let planes: [array; ROWS_PER_GROUP]u32x4;
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				let blk = (r_bytes[r] + block * BLOCK_BYTES) >> 2;
+				headers[r] = quant_decode::load_u32x4(weights, blk);
+				const if FMT == .Q4_K {
+					packed[r] = quant_decode::load_u32x4(weights, blk + (1 + sub) * 4);
+					planes[r] = u32x4 { 0, 0, 0, 0 };
+				} else {
+					planes[r] = quant_decode::load_u32x4(weights, blk + (1 + (sub & 1)) * 4);
+					packed[r] = quant_decode::load_u32x4(weights, blk + (3 + sub) * 4);
+				}
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			let shift = (sub >> 1) * 2;
+			let ks: [array; ROWS_PER_GROUP]quant_decode::KScales;
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				ks[r] = quant_decode::decode_k_scales(headers[r], sub >> 1);
+			}
+			const for let w: u32 = 0; w < 4; w += 1 {
+				let wlo: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					const if FMT == .Q4_K {
+						let q = packed[r][w] & 0x0f0f0f0f;
+						wlo[r] = std::fma(ks[r].scale_low, quant_decode::unpack_u8x4(q), ks[r].nbias_low);
+					} else {
+						let q = (packed[r][w] & 0x0f0f0f0f) | (((planes[r][w] >> shift) & 0x01010101) << 4);
+						wlo[r] = std::fma(ks[r].scale_low, quant_decode::unpack_u8x4(q), ks[r].nbias_low);
+					}
+				}
+				let k_lo = x_k_base[w];
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xlo = tile_x[c * 64 + k_lo];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+					}
+				}
+				let whi: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					const if FMT == .Q4_K {
+						let q = (packed[r][w] >> 4) & 0x0f0f0f0f;
+						whi[r] = std::fma(ks[r].scale_high, quant_decode::unpack_u8x4(q), ks[r].nbias_high);
+					} else {
+						let q = ((packed[r][w] >> 4) & 0x0f0f0f0f) | (((planes[r][w] >> (shift + 1)) & 0x01010101) << 4);
+						whi[r] = std::fma(ks[r].scale_high, quant_decode::unpack_u8x4(q), ks[r].nbias_high);
+					}
+				}
+				let k_hi = k_lo + 8;
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xhi = tile_x[c * 64 + k_hi];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+					}
+				}
+			}
+		} else const if FMT == .Q6_K {
+			let half = sub >> 2;
+			let quarter = sub & 3;
+			let shift = (quarter >> 1) * 2;
+			let ks: [array; ROWS_PER_GROUP]quant_decode::KScales;
+			let ql: [array; ROWS_PER_GROUP]u32x4;
+			let qh: [array; ROWS_PER_GROUP]u32x4;
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				let blk = r_bytes[r] + block * BLOCK_BYTES;
+				let align = (blk & 3) * 8;
+				ks[r] = quant_decode::decode_q6_scales(weights, blk, half, quarter);
+				ql[r] = quant_decode::load_unaligned4(weights, (blk + sub * 16) >> 2, align);
+				qh[r] = quant_decode::load_unaligned4(weights, (blk + 128 + half * 32 + (quarter & 1) * 16) >> 2, align);
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			const for let w: u32 = 0; w < 4; w += 1 {
+				let wlo: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					let q = (ql[r][w] & 0x0f0f0f0f) | (((qh[r][w] >> shift) & 0x03030303) << 4);
+					wlo[r] = std::fma(ks[r].scale_low, quant_decode::unpack_u8x4(q), ks[r].nbias_low);
+				}
+				let k_lo = x_k_base[w];
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xlo = tile_x[c * 64 + k_lo];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+					}
+				}
+				let whi: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					let q = ((ql[r][w] >> 4) & 0x0f0f0f0f) | (((qh[r][w] >> (shift + 4)) & 0x03030303) << 4);
+					whi[r] = std::fma(ks[r].scale_high, quant_decode::unpack_u8x4(q), ks[r].nbias_high);
+				}
+				let k_hi = k_lo + 16;
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xhi = tile_x[c * 64 + k_hi];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+					}
+				}
+			}
+		} else const if FMT == .Q4_0 {
+			let d_vec: [array; ROWS_PER_GROUP]f32x4;
+			let bias: [array; ROWS_PER_GROUP]f32x4;
+			let packed_all: [array; ROWS_PER_GROUP]u32x4;
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				let blk = r_bytes[r] + (block * 8 + sub) * BLOCK_BYTES;
+				let d = std::unpack_half2x16(quant_decode::read_u16(weights, blk)).x;
+				d_vec[r] = f32x4 { d, d, d, d };
+				bias[r] = f32x4 { -8.0 * d, -8.0 * d, -8.0 * d, -8.0 * d };
+				let qbase = blk + 2;
+				packed_all[r] = u32x4 {
+					quant_decode::read_u32(weights, qbase),
+					quant_decode::read_u32(weights, qbase + 4),
+					quant_decode::read_u32(weights, qbase + 8),
+					quant_decode::read_u32(weights, qbase + 12),
+				};
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			const for let w: u32 = 0; w < 4; w += 1 {
+				let wlo: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					wlo[r] = std::fma(d_vec[r], quant_decode::unpack_u8x4(packed_all[r][w] & 0x0f0f0f0f), bias[r]);
+				}
+				let k_lo = x_k_base[w];
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xlo = tile_x[c * 64 + k_lo];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+					}
+				}
+				let whi: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					whi[r] = std::fma(d_vec[r], quant_decode::unpack_u8x4((packed_all[r][w] >> 4) & 0x0f0f0f0f), bias[r]);
+				}
+				let k_hi = k_lo ^ 4;
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xhi = tile_x[c * 64 + k_hi];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+					}
+				}
+			}
+		} else const if FMT == .Q8_0 {
+			let d_vec: [array; ROWS_PER_GROUP]f32x4;
+			let wbase: [array; ROWS_PER_GROUP]u32;
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				let blk = r_bytes[r] + (block * 8 + sub) * BLOCK_BYTES;
+				let hdr = quant_decode::load_q8_0_header(weights, blk);
+				d_vec[r] = f32x4 { hdr.d, hdr.d, hdr.d, hdr.d };
+				wbase[r] = hdr.word_base + 1;
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			const for let w: u32 = 0; w < 4; w += 1 {
+				let wlo: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					wlo[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + w]);
+				}
+				let k_lo = x_k_base[w];
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xlo = tile_x[c * 64 + k_lo];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+					}
+				}
+				let whi: [array; ROWS_PER_GROUP]f32x4;
+				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					whi[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + 4 + w]);
+				}
+				let k_hi = k_lo ^ 4;
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xhi = tile_x[c * 64 + k_hi];
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+					}
+				}
+			}
+		}
+
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+	}
+
+	// Reduce across the 8 sub-lanes of each row group using `tile_x`.
+	const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+		const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
+			tile_x[tid * (SMALL_TOKENS / 4) + c4] = f32x4 {
+				acc[r][c4 * 4],
+				acc[r][c4 * 4 + 1],
+				acc[r][c4 * 4 + 2],
+				acc[r][c4 * 4 + 3],
+			};
+		}
+		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+		thread if sub < (SMALL_TOKENS / 4) && r_live[r] {
+			let out_row = row_base + row_group + r * row_groups;
+			let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let lane_base = (row_group * 8) * (SMALL_TOKENS / 4) + sub;
+			const for let s: u32 = 0; s < 8; s += 1 {
+				sum += tile_x[lane_base + s * (SMALL_TOKENS / 4)];
+			}
+			const for let k: u32 = 0; k < 4; k += 1 {
+				let col = sub * 4 + k;
+				if col < remaining {
+					output_data[(output_offset + token_base + col) * rows + out_row] = sum[k];
+				}
+			}
+		}
+		const if r + 1 < ROWS_PER_GROUP {
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+		}
+	}
+}

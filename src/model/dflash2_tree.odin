@@ -70,38 +70,30 @@ DFlash2_Verify_Result :: struct {
 	bonus_token:     i32,
 }
 
-// dflash2_build_lattice scores the top-K candidates and pairwise selector
-// transitions for `pred_tokens` draft positions without altering the codebook
-// tensors (rows are dequantized on demand via `cpu.embed_row`).
-//
-// For each position `k in 0..<pred_tokens`:
-//   - `cand[k][0..k_eff]` selects the top-K draft-vocab entries by logit,
-//     breaking ties toward the lower index.
-//   - `cm[k] = logsumexp(top_k) - logsumexp(all DV)`.
-//   - `s(pi, c) = cu[k][c] + dot(Pred[pred_tok] * hp[k], Succ[succ_tok])`.
-//   - `lpo[k][pi][c] = s(pi, c) - logsumexp_c(s(pi, .)) + cm[k]`.
+// dflash2_build_lattice_from_top_k scores pairwise selector transitions from
+// pre-computed top-K draft candidates and full-vocab logsumexp values (e.g.
+// produced on the GPU by `dflash2_top16_lse_partial`).
 //
 // Allocates nothing for `rank <= DFLASH2_STACK_RANK`.
-dflash2_build_lattice :: proc(
-	draft_logits: []f32,
+dflash2_build_lattice_from_top_k :: proc(
+	cand: [][DFLASH2_MAX_TOP_K]i32,
+	cu: [][DFLASH2_MAX_TOP_K]f32,
+	lse_all: []f64,
 	hp: []f32,
 	pred_codebook: Tensor_View,
 	succ_codebook: Tensor_View,
 	dvocab: []i32,
 	anchor_token: i32,
 	pred_tokens: int,
-	top_k: int,
+	k_eff: int,
 	rank: int,
 	out: ^DFlash2_Lattice,
 ) {
 	ensure(out != nil, "out lattice must not be nil")
 	ensure(pred_tokens >= 1 && pred_tokens <= DFLASH2_MAX_PRED, "pred_tokens out of range")
-	ensure(top_k >= 1 && top_k <= DFLASH2_MAX_TOP_K, "top_k out of range")
+	ensure(k_eff >= 1 && k_eff <= DFLASH2_MAX_TOP_K, "top_k out of range")
 	ensure(rank >= 1, "rank must be positive")
-	ensure(len(draft_logits) > 0 && len(draft_logits) % pred_tokens == 0, "draft_logits length mismatch")
-	dv_size := len(draft_logits) / pred_tokens
-	k_eff := min(top_k, dv_size)
-	ensure(dvocab == nil || len(dvocab) == dv_size, "dvocab length must match draft vocab size")
+	ensure(len(cand) >= pred_tokens && len(cu) >= pred_tokens && len(lse_all) >= pred_tokens, "top_k arrays too short")
 	ensure(len(hp) == pred_tokens * rank, "hp length must be pred_tokens * rank")
 	ensure(pred_codebook.cols == rank && succ_codebook.cols == rank, "codebook width must match rank")
 
@@ -126,18 +118,15 @@ dflash2_build_lattice :: proc(
 		succ_buf = make([]f32, k_eff * rank, context.temp_allocator)
 	}
 
-	cu: [DFLASH2_MAX_TOP_K]f32
 	scores: [DFLASH2_MAX_TOP_K]f64
 
 	for k in 0 ..< pred_tokens {
-		row := draft_logits[k * dv_size:(k + 1) * dv_size]
 		cand_slice := out.cand[k][:k_eff]
-		cu_slice := cu[:k_eff]
-		dflash2_select_top_k(row, cand_slice, cu_slice)
+		copy(cand_slice, cand[k][:k_eff])
+		cu_slice := cu[k][:k_eff]
 
-		lse_all := dflash2_logsumexp_f32(row)
 		lse_topk := dflash2_logsumexp_f32(cu_slice)
-		cm := lse_topk - lse_all
+		cm := lse_topk - lse_all[k]
 
 		// Pre-dequantize each successor candidate row once for this position.
 		for c in 0 ..< k_eff {
@@ -193,6 +182,62 @@ dflash2_build_lattice :: proc(
 			}
 		}
 	}
+}
+
+// dflash2_build_lattice scores the top-K candidates and pairwise selector
+// transitions for `pred_tokens` draft positions without altering the codebook
+// tensors (rows are dequantized on demand via `cpu.embed_row`).
+//
+// For each position `k in 0..<pred_tokens`:
+//   - `cand[k][0..k_eff]` selects the top-K draft-vocab entries by logit,
+//     breaking ties toward the lower index.
+//   - `cm[k] = logsumexp(top_k) - logsumexp(all DV)`.
+//   - `s(pi, c) = cu[k][c] + dot(Pred[pred_tok] * hp[k], Succ[succ_tok])`.
+//   - `lpo[k][pi][c] = s(pi, c) - logsumexp_c(s(pi, .)) + cm[k]`.
+//
+// Allocates nothing for `rank <= DFLASH2_STACK_RANK`.
+dflash2_build_lattice :: proc(
+	draft_logits: []f32,
+	hp: []f32,
+	pred_codebook: Tensor_View,
+	succ_codebook: Tensor_View,
+	dvocab: []i32,
+	anchor_token: i32,
+	pred_tokens: int,
+	top_k: int,
+	rank: int,
+	out: ^DFlash2_Lattice,
+) {
+	ensure(out != nil, "out lattice must not be nil")
+	ensure(pred_tokens >= 1 && pred_tokens <= DFLASH2_MAX_PRED, "pred_tokens out of range")
+	ensure(top_k >= 1 && top_k <= DFLASH2_MAX_TOP_K, "top_k out of range")
+	ensure(len(draft_logits) > 0 && len(draft_logits) % pred_tokens == 0, "draft_logits length mismatch")
+	dv_size := len(draft_logits) / pred_tokens
+	k_eff := min(top_k, dv_size)
+	ensure(dvocab == nil || len(dvocab) == dv_size, "dvocab length must match draft vocab size")
+
+	cand: [DFLASH2_MAX_PRED][DFLASH2_MAX_TOP_K]i32
+	cu: [DFLASH2_MAX_PRED][DFLASH2_MAX_TOP_K]f32
+	lse_all: [DFLASH2_MAX_PRED]f64
+	for k in 0 ..< pred_tokens {
+		row := draft_logits[k * dv_size:(k + 1) * dv_size]
+		dflash2_select_top_k(row, cand[k][:k_eff], cu[k][:k_eff])
+		lse_all[k] = dflash2_logsumexp_f32(row)
+	}
+	dflash2_build_lattice_from_top_k(
+		cand[:pred_tokens],
+		cu[:pred_tokens],
+		lse_all[:pred_tokens],
+		hp,
+		pred_codebook,
+		succ_codebook,
+		dvocab,
+		anchor_token,
+		pred_tokens,
+		k_eff,
+		rank,
+		out,
+	)
 }
 
 @(private)
@@ -506,6 +551,13 @@ dflash2_select_top_k :: proc(row: []f32, out_idx: []i32, out_val: []f32) {
 		out_idx[i] = 0
 		out_val[i] = math.NEG_INF_F32
 	}
+}
+
+// dflash2_key_to_f32 reverses `topk::order_key` from shaders/lib/topk.bento.
+@(private)
+dflash2_key_to_f32 :: proc(key: u32) -> f32 {
+	bits := (key & 0x80000000) == 0 ? ~key : (key & 0x7fffffff)
+	return transmute(f32)bits
 }
 
 @(private)

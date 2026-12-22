@@ -208,7 +208,10 @@ lfm3_vk_dflash2_round :: proc(
 		return 0, false, .Invalid_Argument
 	}
 
-	max_nodes := min(s.tree_nodes, s.drafter.max_seq - pos - 1, len(out_tokens) - 1)
+	max_nodes := min(s.tree_nodes, DFLASH2_MAX_TREE_NODES, s.tree_state.max_rows - 1, s.drafter.max_seq - pos - 1)
+	if len(out_tokens) < DFLASH2_MAX_BLOCK {
+		max_nodes = min(max_nodes, len(out_tokens) - 1)
+	}
 	if max_nodes <= 0 {
 		capture := pos < s.drafter.max_seq &&
 			len(s.weights.cfg.target_layer_ids) > 0 &&
@@ -239,13 +242,9 @@ lfm3_vk_dflash2_round :: proc(
 		return 0, false, .Pipeline_Failed
 	}
 
-	res, v_err := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history)
+	res, v_err := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history, &s.drafter)
 	if v_err != .None {
 		return 0, false, v_err
-	}
-
-	if !dflash2_vk_inject(&s.drafter, s.tree_state.accepted_taps_buf, pos, res.accepted_count + 1) {
-		return 0, false, .Pipeline_Failed
 	}
 
 	accepted := res.accepted_count

@@ -4,6 +4,8 @@ package vk
 // DFlash2 dynamic conv and LFM3 tree-verification shaders.
 
 DFLASH2_DYN_CONV_SHADER :: "dflash2_dyn_conv.spv"
+DFLASH2_TOP16_LSE_PARTIAL_SHADER :: "dflash2_top16_lse_partial.spv"
+DFLASH2_TOP16_STRIDE :: 17
 QK_NORM_ROPE_TREE_SHADER :: "qk_norm_rope_tree.spv"
 QK_NORM_ROPE_TREE_TYPED_SHADER :: "qk_norm_rope_tree_typed.spv"
 ATTN_GQA_PREFILL_TREE_SHADER :: "attn_gqa_prefill_tree.spv"
@@ -13,6 +15,7 @@ SHORTCONV_TREE_SHADER :: "shortconv_tree.spv"
 SHORTCONV_COMMIT_SHADER :: "shortconv_commit.spv"
 
 DFLASH2_DYN_CONV_BINDINGS :: 4
+DFLASH2_TOP16_LSE_BINDINGS :: 2
 QK_NORM_ROPE_TREE_BINDINGS :: 9
 ATTN_GQA_TREE_BINDINGS :: 8
 SHORTCONV_TREE_BINDINGS :: 5
@@ -27,6 +30,16 @@ DFlash2_Dyn_Conv_Params :: struct #packed {
 	group_size:   u32,
 	side:         u32,
 	add_residual: u32,
+}
+
+// DFlash2_Top16_Lse_Params mirrors Top16LseParams in shaders/kernels/dflash.bento.
+// Bindings: 0 logits, 1 partials.
+// Dispatch: (groups, pred_rows, 1).
+DFlash2_Top16_Lse_Params :: struct #packed {
+	count:  u32,
+	groups: u32,
+	top_k:  u32,
+	_pad:   u32,
 }
 
 // Qk_Norm_Rope_Tree_Params mirrors Params in shaders/kernels/qk_norm_rope.bento.
@@ -91,6 +104,7 @@ Shortconv_Commit_Params :: struct #packed {
 }
 
 #assert(size_of(DFlash2_Dyn_Conv_Params) == 20)
+#assert(size_of(DFlash2_Top16_Lse_Params) == 16)
 #assert(size_of(Qk_Norm_Rope_Tree_Params) == 48)
 #assert(size_of(Attn_Gqa_Tree_Params) == 72)
 #assert(size_of(Shortconv_Tree_Params) == 12)
@@ -125,6 +139,15 @@ create_dflash2_dyn_conv_pipeline :: proc(ctx: ^Compute_Context) -> (Compute_Pipe
 		DFLASH2_DYN_CONV_SHADER,
 		DFLASH2_DYN_CONV_BINDINGS,
 		u32(size_of(DFlash2_Dyn_Conv_Params)),
+	)
+}
+
+create_dflash2_top16_lse_pipeline :: proc(ctx: ^Compute_Context) -> (Compute_Pipeline, Vk_Error) {
+	return create_compute_pipeline(
+		ctx,
+		DFLASH2_TOP16_LSE_PARTIAL_SHADER,
+		DFLASH2_TOP16_LSE_BINDINGS,
+		u32(size_of(DFlash2_Top16_Lse_Params)),
 	)
 }
 

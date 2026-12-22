@@ -11,6 +11,10 @@ import "../vk"
 // submission inside `dflash2_vk_inject`, keeping GPU submissions short.
 DFLASH2_VK_INJECT_CHUNK :: 64
 
+// DFLASH2_TOP16_GROUPS bounds the number of workgroups per row launched by
+// `dflash2_top16_lse_partial.spv`.
+DFLASH2_TOP16_GROUPS :: 32
+
 // DFlash2_Vk_Cache holds the F16 key and value cache of one DFlash2 draft
 // layer with `max_seq + block_size` contiguous rows (no sliding-window ring).
 DFlash2_Vk_Cache :: struct {
@@ -47,10 +51,12 @@ DFlash2_Vk_Engine :: struct {
 
 	buffers:       [dynamic]^vk.Buffer,
 	uploaded:      map[rawptr]^vk.Buffer,
-	pipes:         map[string]vk.Compute_Pipeline,
-	dyn_conv_pipe: vk.Compute_Pipeline,
-	gemv, gemm:    [tensor.DType]string,
-	gemv_m:        [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
+	pipes:            map[string]vk.Compute_Pipeline,
+	dyn_conv_pipe:    vk.Compute_Pipeline,
+	top16_lse_pipe:   vk.Compute_Pipeline,
+	gemv, gemm:       [tensor.DType]string,
+	gemm64:           [tensor.DType]string,
+	gemv_m:           [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
 
 	caches:     []DFlash2_Vk_Cache,
 	conv_bases: []DFlash2_Vk_Conv_Base,
@@ -75,7 +81,7 @@ DFlash2_Vk_Engine :: struct {
 	hp:              ^vk.Buffer,
 	logits:          ^vk.Buffer,
 	hp_readback:     ^vk.Buffer,
-	logits_readback: ^vk.Buffer,
+	top16_readback:  ^vk.Buffer,
 
 	max_seq:      int,
 	conv_dim:     int,
@@ -185,6 +191,12 @@ dflash2_vk_init :: proc(
 	}
 	eng.dyn_conv_pipe = dyn_conv_pipe
 
+	top16_pipe, top16_err := vk.create_dflash2_top16_lse_pipeline(ctx)
+	if top16_err != .None {
+		return {}, false
+	}
+	eng.top16_lse_pipe = top16_pipe
+
 	Spec :: struct {
 		name:     string,
 		bindings: int,
@@ -231,6 +243,7 @@ dflash2_vk_destroy :: proc(eng: ^DFlash2_Vk_Engine) {
 		vk.destroy_command_resources(eng.ctx, &eng.resources)
 		vk.descriptor_arena_destroy(eng.ctx, &eng.arena)
 		vk.destroy_compute_pipeline(eng.ctx, &eng.dyn_conv_pipe)
+		vk.destroy_compute_pipeline(eng.ctx, &eng.top16_lse_pipe)
 		ink_vk_destroy_pipes_and_buffers(eng.ctx, &eng.pipes, &eng.buffers, &eng.uploaded)
 	}
 	delete(eng.caches)
@@ -259,6 +272,98 @@ dflash2_vk_reset :: proc(eng: ^DFlash2_Vk_Engine) -> bool {
 	return dflash2_vk_submit(eng) == .None
 }
 
+// dflash2_vk_record_inject records one inject chunk (`tokens <= DFLASH2_VK_INJECT_CHUNK`)
+// into `cmd` without submitting or waiting, allowing callers such as
+// `lfm3_vk_tree_commit` to fuse commit and inject into a single submission.
+//
+// `taps_buf` is a `.Device_Local` f32 buffer laid out token-major as
+// `[tokens][num_taps * emb]`, starting at token `src_offset`.
+// When `reset_arena` is true, waits for any in-flight `eng.resources` work
+// before resetting `eng.arena`.
+dflash2_vk_record_inject :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
+	taps_buf: vk.Buffer,
+	pos: int,
+	tokens: int,
+	src_offset: int = 0,
+	reset_arena := true,
+) -> bool {
+	if eng == nil || cmd == nil || eng.ctx == nil || eng.weights == nil || taps_buf.handle == 0 {
+		return false
+	}
+	cfg := &eng.weights.cfg
+	emb := cfg.embedding_length
+	n_taps := len(cfg.target_layer_ids)
+	taps_stride_floats := n_taps * emb
+	if tokens < 1 || tokens > DFLASH2_VK_INJECT_CHUNK || src_offset < 0 || pos < 0 || pos + tokens > eng.max_seq {
+		return false
+	}
+	needed_bytes := u64(src_offset + tokens) * u64(taps_stride_floats) * size_of(f32)
+	if taps_buf.size < needed_bytes {
+		return false
+	}
+
+	if reset_arena {
+		if eng.resources.in_flight {
+			if ink_vk_wait_labeled(eng.ctx, &eng.resources, "dflash2") != .None {
+				return false
+			}
+		}
+		if vk.descriptor_arena_reset(eng.ctx, &eng.arena) != .None {
+			return false
+		}
+	}
+
+	align := max(eng.ctx.caps.min_storage_buffer_offset_alignment, 16)
+	taps_local := taps_buf
+	chunk_floats := tokens * taps_stride_floats
+	src_byte_offset := u64(src_offset) * u64(taps_stride_floats) * size_of(f32)
+	chunk_bytes := u64(chunk_floats) * size_of(f32)
+
+	taps_range: vk.Buffer_Range
+	if src_byte_offset % align == 0 {
+		taps_range = vk.Buffer_Range {
+			buffer = &taps_local,
+			offset = src_byte_offset,
+			size   = chunk_bytes,
+		}
+	} else {
+		if eng.taps_chunk == nil {
+			return false
+		}
+		ink_vk_cmd_copy(cmd, eng.taps_chunk, &taps_local, chunk_floats, 0, src_offset * taps_stride_floats)
+		ink_vk_cmd_barrier(cmd)
+		taps_range = vk.Buffer_Range {
+			buffer = eng.taps_chunk,
+			offset = 0,
+			size   = chunk_bytes,
+		}
+	}
+
+	// 1. ctx = fc(taps) -> [tokens, emb]
+	if dflash2_vk_project_range_cmd(eng, cmd, eng.mixed, eng.weights.fc, taps_range, tokens) != .None {
+		return false
+	}
+	// 2. ctx = rms_norm(ctx, enc.output_norm) -> [tokens, emb]
+	if dflash2_vk_norm_cmd(eng, cmd, eng.mixed, eng.mixed_norm, eng.weights.hidden_norm, tokens) != .None {
+		return false
+	}
+	// 3. Per-layer K/V projections + k_norm + RoPE stored at [pos ..< pos+tokens].
+	for &layer, layer_idx in eng.weights.layers {
+		if dflash2_vk_project_cmd(eng, cmd, eng.key, layer.attn_k, eng.mixed_norm, tokens, barrier = false) != .None {
+			return false
+		}
+		if dflash2_vk_project_cmd(eng, cmd, eng.value, layer.attn_v, eng.mixed_norm, tokens, barrier = true) != .None {
+			return false
+		}
+		if dflash2_vk_store_kv_cmd(eng, cmd, layer_idx, pos, tokens, 0, {}, layer.attn_k_norm) != .None {
+			return false
+		}
+	}
+	return true
+}
+
 // dflash2_vk_inject projects target hidden-state taps for `tokens` consecutive
 // positions starting at `pos` into every draft layer's KV cache.
 //
@@ -270,9 +375,8 @@ dflash2_vk_inject :: proc(eng: ^DFlash2_Vk_Engine, taps_buf: vk.Buffer, pos: int
 		return false
 	}
 	cfg := &eng.weights.cfg
-	emb := cfg.embedding_length
 	n_taps := len(cfg.target_layer_ids)
-	taps_stride_floats := n_taps * emb
+	taps_stride_floats := n_taps * cfg.embedding_length
 	if tokens < 1 || pos < 0 || pos + tokens > eng.max_seq {
 		return false
 	}
@@ -281,58 +385,15 @@ dflash2_vk_inject :: proc(eng: ^DFlash2_Vk_Engine, taps_buf: vk.Buffer, pos: int
 		return false
 	}
 
-	align := max(eng.ctx.caps.min_storage_buffer_offset_alignment, 16)
-	taps_local := taps_buf
 	for offset := 0; offset < tokens; offset += DFLASH2_VK_INJECT_CHUNK {
 		chunk := min(DFLASH2_VK_INJECT_CHUNK, tokens - offset)
-		chunk_floats := chunk * taps_stride_floats
-		src_byte_offset := u64(offset) * u64(taps_stride_floats) * size_of(f32)
-		chunk_bytes := u64(chunk_floats) * size_of(f32)
-
 		if dflash2_vk_begin(eng) != .None {
 			return false
 		}
 		defer vk.cmd_abandon_reuse(&eng.command)
 
-		taps_range: vk.Buffer_Range
-		if src_byte_offset % align == 0 {
-			taps_range = vk.Buffer_Range {
-				buffer = &taps_local,
-				offset = src_byte_offset,
-				size   = chunk_bytes,
-			}
-		} else {
-			if eng.taps_chunk == nil {
-				return false
-			}
-			ink_vk_cmd_copy(&eng.command, eng.taps_chunk, &taps_local, chunk_floats, 0, offset * taps_stride_floats)
-			ink_vk_cmd_barrier(&eng.command)
-			taps_range = vk.Buffer_Range {
-				buffer = eng.taps_chunk,
-				offset = 0,
-				size   = chunk_bytes,
-			}
-		}
-
-		// 1. ctx = fc(taps) -> [chunk, emb]
-		if dflash2_vk_project_range(eng, eng.mixed, eng.weights.fc, taps_range, chunk) != .None {
+		if !dflash2_vk_record_inject(eng, &eng.command, taps_buf, pos + offset, chunk, offset, reset_arena = false) {
 			return false
-		}
-		// 2. ctx = rms_norm(ctx, enc.output_norm) -> [chunk, emb]
-		if dflash2_vk_norm(eng, eng.mixed, eng.mixed_norm, eng.weights.hidden_norm, chunk) != .None {
-			return false
-		}
-		// 3. Per-layer K/V projections + k_norm + RoPE stored at [pos+offset ..< pos+offset+chunk].
-		for &layer, layer_idx in eng.weights.layers {
-			if dflash2_vk_project(eng, eng.key, layer.attn_k, eng.mixed_norm, chunk, barrier = false) != .None {
-				return false
-			}
-			if dflash2_vk_project(eng, eng.value, layer.attn_v, eng.mixed_norm, chunk, barrier = true) != .None {
-				return false
-			}
-			if dflash2_vk_store_kv(eng, layer_idx, pos + offset, chunk, 0, {}, layer.attn_k_norm) != .None {
-				return false
-			}
 		}
 		if dflash2_vk_submit(eng) != .None {
 			return false
@@ -367,6 +428,12 @@ dflash2_vk_draft :: proc(
 	}
 	if pos < 0 || pos > eng.max_seq {
 		return false
+	}
+	pred_rows := min(pred_tokens, max_nodes)
+	if pred_rows <= 0 {
+		empty: DFlash2_Lattice
+		dflash2_build_tree(&empty, anchor_token, nil, 0, out_tree)
+		return true
 	}
 
 	// 1. Embed [anchor_token, mask_token x (block_size-1)] into host-mapped staging.
@@ -482,19 +549,35 @@ dflash2_vk_draft :: proc(
 		}
 	}
 
-	// 3. Final RMSNorm on predicted rows 1..<block_size (byte offset emb * 4).
-	ink_vk_cmd_barrier(&eng.command)
-	ink_vk_cmd_copy(&eng.command, eng.x, eng.hidden, pred_tokens * emb, 0, emb)
-	ink_vk_cmd_barrier(&eng.command)
-	if dflash2_vk_norm(eng, eng.x, eng.normed, eng.weights.norm, pred_tokens) != .None {
-		return false
+	// 3. Final RMSNorm on predicted rows 1 ..= pred_rows (skip copy when emb*4 is aligned).
+	hidden_pred_offset := u64(emb) * size_of(f32)
+	pred_emb_bytes := u64(pred_rows * emb) * size_of(f32)
+	align := max(eng.ctx.caps.min_storage_buffer_offset_alignment, 16)
+	if hidden_pred_offset % align == 0 {
+		norm_ranges := [4]vk.Buffer_Range{
+			{buffer = eng.hidden, offset = hidden_pred_offset, size = pred_emb_bytes},
+			{buffer = eng.zero, offset = 0, size = eng.zero.size},
+			{buffer = dflash2_vk_weight(eng, eng.weights.norm), offset = 0, size = dflash2_vk_weight(eng, eng.weights.norm).size},
+			{buffer = eng.normed, offset = 0, size = pred_emb_bytes},
+		}
+		norm_params := [4]u32{u32(emb), 0, 0, transmute(u32)cfg.rms_epsilon}
+		if dflash2_vk_dispatch_ranges(eng, &eng.pipes["norm_rms.spv"], norm_ranges[:], norm_params[:], pred_rows) != .None {
+			return false
+		}
+	} else {
+		ink_vk_cmd_barrier(&eng.command)
+		ink_vk_cmd_copy(&eng.command, eng.x, eng.hidden, pred_rows * emb, 0, emb)
+		ink_vk_cmd_barrier(&eng.command)
+		if dflash2_vk_norm(eng, eng.x, eng.normed, eng.weights.norm, pred_rows) != .None {
+			return false
+		}
 	}
 
-	// 4. Selector hidden projection ([15, selector_rank]).
-	if dflash2_vk_project(eng, eng.hp, eng.weights.selector_hidden, eng.normed, pred_tokens, barrier = false) != .None {
+	// 4. Selector hidden projection ([pred_rows, selector_rank]).
+	if dflash2_vk_project(eng, eng.hp, eng.weights.selector_hidden, eng.normed, pred_rows, barrier = false) != .None {
 		return false
 	}
-	// 5. Full-vocab logits using borrowed target LM head ([15, vocab_size]).
+	// 5. Full-vocab logits using borrowed target LM head ([pred_rows, vocab_size]).
 	target_range := vk.Buffer_Range {
 		buffer = &eng.target_output_buf,
 		offset = eng.target_output_offset,
@@ -507,34 +590,58 @@ dflash2_vk_draft :: proc(
 		eng.target_output_dtype,
 		cfg.vocab_size,
 		emb,
-		vk.Buffer_Range{buffer = eng.normed, offset = 0, size = u64(pred_tokens * emb) * size_of(f32)},
-		pred_tokens,
-		barrier = true,
+		vk.Buffer_Range{buffer = eng.normed, offset = 0, size = pred_emb_bytes},
+		pred_rows,
+		barrier = false,
 	) != .None {
 		return false
 	}
 
-	// 6. Copy hp and logits into readback buffers and wait.
+	// 6. Copy hp to readback and reduce logits to per-chunk top-K + (max, sum_exp) on GPU.
 	ink_vk_cmd_barrier(&eng.command)
-	ink_vk_cmd_copy(&eng.command, eng.hp_readback, eng.hp, pred_tokens * cfg.selector_rank)
-	ink_vk_cmd_copy(&eng.command, eng.logits_readback, eng.logits, pred_tokens * cfg.vocab_size)
+	k_eff := clamp(cfg.selector_top_k, 1, min(DFLASH2_MAX_TOP_K, cfg.vocab_size))
+	top16_groups := clamp((cfg.vocab_size + 255) / 256, 1, DFLASH2_TOP16_GROUPS)
+	ink_vk_cmd_copy(&eng.command, eng.hp_readback, eng.hp, pred_rows * cfg.selector_rank)
+	top16_ranges := [2]vk.Buffer_Range{
+		{buffer = eng.logits, offset = 0, size = u64(pred_rows * cfg.vocab_size) * size_of(f32)},
+		{buffer = eng.top16_readback, offset = 0, size = u64(pred_rows * top16_groups * vk.DFLASH2_TOP16_STRIDE) * size_of([2]u32)},
+	}
+	top16_params := [4]u32{u32(cfg.vocab_size), u32(top16_groups), u32(k_eff), 0}
+	if dflash2_vk_dispatch_ranges(
+		eng,
+		&eng.top16_lse_pipe,
+		top16_ranges[:],
+		top16_params[:],
+		top16_groups,
+		rows = pred_rows,
+		barrier = false,
+	) != .None {
+		return false
+	}
 	if dflash2_vk_submit(eng) != .None {
 		return false
 	}
 
-	// 7. Build selector lattice and rooted draft tree on CPU.
-	hp_host := slice.from_ptr((^f32)(eng.hp_readback.mapped), pred_tokens * cfg.selector_rank)
-	logits_host := slice.from_ptr((^f32)(eng.logits_readback.mapped), pred_tokens * cfg.vocab_size)
+	// 7. Merge per-chunk top-K + LSE partials on CPU, then build lattice and tree.
+	hp_host := slice.from_ptr((^f32)(eng.hp_readback.mapped), pred_rows * cfg.selector_rank)
+	partials := slice.from_ptr((^[2]u32)(eng.top16_readback.mapped), pred_rows * top16_groups * vk.DFLASH2_TOP16_STRIDE)
+	cand: [DFLASH2_MAX_PRED][DFLASH2_MAX_TOP_K]i32
+	cu: [DFLASH2_MAX_PRED][DFLASH2_MAX_TOP_K]f32
+	lse_all: [DFLASH2_MAX_PRED]f64
+	dflash2_vk_merge_top16(partials, pred_rows, top16_groups, k_eff, cand[:pred_rows], cu[:pred_rows], lse_all[:pred_rows])
+
 	lattice: DFlash2_Lattice
-	dflash2_build_lattice(
-		logits_host,
+	dflash2_build_lattice_from_top_k(
+		cand[:pred_rows],
+		cu[:pred_rows],
+		lse_all[:pred_rows],
 		hp_host,
 		eng.weights.selector_predecessor,
 		eng.weights.selector_successor,
 		nil,
 		anchor_token,
-		pred_tokens,
-		cfg.selector_top_k,
+		pred_rows,
+		k_eff,
 		cfg.selector_rank,
 		&lattice,
 	)
@@ -579,6 +686,85 @@ dflash2_vk_pipeline :: proc(
 }
 
 @(private)
+dflash2_vk_merge_top16 :: proc(
+	partials: [][2]u32,
+	pred_rows: int,
+	groups: int,
+	k_eff: int,
+	cand: [][DFLASH2_MAX_TOP_K]i32,
+	cu: [][DFLASH2_MAX_TOP_K]f32,
+	lse_all: []f64,
+) {
+	for k in 0 ..< pred_rows {
+		kept := 0
+		peak := math.NEG_INF_F64
+		for g in 0 ..< groups {
+			base := (k * groups + g) * vk.DFLASH2_TOP16_STRIDE
+			hdr := partials[base]
+			g_sum := f64(transmute(f32)hdr[1])
+			if g_sum > 0 {
+				g_max := f64(transmute(f32)hdr[0])
+				if g_max > peak {
+					peak = g_max
+				}
+			}
+			for r in 0 ..< k_eff {
+				entry := partials[base + 1 + r]
+				key := entry[0]
+				idx := entry[1]
+				if key == 0 || idx == 0xffffffff {
+					break
+				}
+				logit := dflash2_key_to_f32(key)
+				tok := i32(idx)
+				pos := -1
+				if kept < k_eff {
+					pos = kept
+					kept += 1
+				} else {
+					last := kept - 1
+					if logit < cu[k][last] || (logit == cu[k][last] && tok >= cand[k][last]) {
+						continue
+					}
+					pos = last
+				}
+				for pos > 0 {
+					prev := pos - 1
+					if logit > cu[k][prev] || (logit == cu[k][prev] && tok < cand[k][prev]) {
+						cu[k][pos] = cu[k][prev]
+						cand[k][pos] = cand[k][prev]
+						pos = prev
+					} else {
+						break
+					}
+				}
+				cu[k][pos] = logit
+				cand[k][pos] = tok
+			}
+		}
+		for i in kept ..< k_eff {
+			cand[k][i] = 0
+			cu[k][i] = math.NEG_INF_F32
+		}
+		if math.is_inf(peak, -1) {
+			lse_all[k] = math.NEG_INF_F64
+		} else {
+			total: f64 = 0
+			for g in 0 ..< groups {
+				hdr := partials[(k * groups + g) * vk.DFLASH2_TOP16_STRIDE]
+				g_sum := f64(transmute(f32)hdr[1])
+				if g_sum <= 0 {
+					continue
+				}
+				g_max := f64(transmute(f32)hdr[0])
+				total += g_sum * math.exp(g_max - peak)
+			}
+			lse_all[k] = peak + math.ln(total)
+		}
+	}
+}
+
+@(private)
 dflash2_vk_kernels :: proc(eng: ^DFlash2_Vk_Engine, dtype: tensor.DType) -> vk.Vk_Error {
 	if eng.gemm[dtype] != "" {
 		return .None
@@ -586,6 +772,7 @@ dflash2_vk_kernels :: proc(eng: ^DFlash2_Vk_Engine, dtype: tensor.DType) -> vk.V
 	name: [96]u8
 	eng.gemv[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
 	eng.gemm[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
+	eng.gemm64[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm64", dtype), 3, 5) or_return
 	if dtype == .F32 {
 		return .None
 	}
@@ -753,7 +940,8 @@ dflash2_vk_alloc_state :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 
 	eng.stage = dflash2_vk_buffer(eng, block_size * emb * size_of(f32), .Device_Mapped) or_return
 	eng.hp_readback = dflash2_vk_buffer(eng, pred_tokens * rank * size_of(f32), .Readback) or_return
-	eng.logits_readback = dflash2_vk_buffer(eng, pred_tokens * vocab * size_of(f32), .Readback) or_return
+	top16_bytes := pred_tokens * DFLASH2_TOP16_GROUPS * vk.DFLASH2_TOP16_STRIDE * size_of([2]u32)
+	eng.top16_readback = dflash2_vk_buffer(eng, top16_bytes, .Readback) or_return
 	return vk.zero_buffer(eng.ctx, eng.zero)
 }
 
@@ -775,8 +963,9 @@ dflash2_vk_submit :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 }
 
 @(private)
-dflash2_vk_dispatch_ranges :: proc(
+dflash2_vk_dispatch_ranges_cmd :: proc(
 	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
 	pipeline: ^vk.Compute_Pipeline,
 	ranges: []vk.Buffer_Range,
 	params: []u32,
@@ -789,19 +978,33 @@ dflash2_vk_dispatch_ranges :: proc(
 		return .Device_Unsupported
 	}
 	set := vk.descriptor_arena_bind_ranges(eng.ctx, &eng.arena, pipeline, ranges) or_return
-	vk.cmd_bind_pipeline(&eng.command, pipeline)
-	lfm3_vk_bind_set(&eng.command, set)
-	vk.cmd_push_constants(&eng.command, pipeline, raw_data(params), u32(4 * len(params)))
-	vk.cmd_dispatch(&eng.command, u32(groups), u32(rows), 1)
+	vk.cmd_bind_pipeline(cmd, pipeline)
+	lfm3_vk_bind_set(cmd, set)
+	vk.cmd_push_constants(cmd, pipeline, raw_data(params), u32(4 * len(params)))
+	vk.cmd_dispatch(cmd, u32(groups), u32(rows), 1)
 	if barrier {
-		vk.cmd_barrier_compute(&eng.command)
+		vk.cmd_barrier_compute(cmd)
 	}
 	return .None
 }
 
 @(private)
-dflash2_vk_project_raw :: proc(
+dflash2_vk_dispatch_ranges :: proc(
 	eng: ^DFlash2_Vk_Engine,
+	pipeline: ^vk.Compute_Pipeline,
+	ranges: []vk.Buffer_Range,
+	params: []u32,
+	groups: int,
+	rows := 1,
+	barrier := true,
+) -> vk.Vk_Error {
+	return dflash2_vk_dispatch_ranges_cmd(eng, &eng.command, pipeline, ranges, params, groups, rows, barrier)
+}
+
+@(private)
+dflash2_vk_project_raw_cmd :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
 	dst: ^vk.Buffer,
 	weight: vk.Buffer_Range,
 	dtype: tensor.DType,
@@ -818,20 +1021,39 @@ dflash2_vk_project_raw :: proc(
 	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && eng.gemv_m[dtype][tokens] == "") {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
 		params := [5]u32{u32(rows), u32(cols), u32(tokens), 0, 0}
-		return dflash2_vk_dispatch_ranges(eng, &eng.pipes[eng.gemm[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
+		if eng.gemm64[dtype] != "" && u64(groups) * u64(tiles) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
+			groups = u32((rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
+			return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm64[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
+		}
+		return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
 	}
 	plan, groups := lfm3_vk_dense_plan({dtype = dtype, rows = rows, cols = cols})
 	if tokens > 1 {
 		params := [6]u32{u32(rows), u32(cols), 0, plan.lanes_per_row_log2, u32(tokens), 0}
-		return dflash2_vk_dispatch_ranges(eng, &eng.pipes[eng.gemv_m[dtype][tokens]], ranges[:], params[:], int(groups), barrier = barrier)
+		return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m[dtype][tokens]], ranges[:], params[:], int(groups), barrier = barrier)
 	}
 	params := [6]u32{u32(rows), u32(cols), 0, plan.lanes_per_row_log2, plan.reserved[0], 0}
-	return dflash2_vk_dispatch_ranges(eng, &eng.pipes[eng.gemv[dtype]], ranges[:], params[:], int(groups), barrier = barrier)
+	return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv[dtype]], ranges[:], params[:], int(groups), barrier = barrier)
 }
 
 @(private)
-dflash2_vk_project_range :: proc(
+dflash2_vk_project_raw :: proc(
 	eng: ^DFlash2_Vk_Engine,
+	dst: ^vk.Buffer,
+	weight: vk.Buffer_Range,
+	dtype: tensor.DType,
+	rows, cols: int,
+	src: vk.Buffer_Range,
+	tokens: int,
+	barrier := true,
+) -> vk.Vk_Error {
+	return dflash2_vk_project_raw_cmd(eng, &eng.command, dst, weight, dtype, rows, cols, src, tokens, barrier)
+}
+
+@(private)
+dflash2_vk_project_range_cmd :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
 	dst: ^vk.Buffer,
 	view: Tensor_View,
 	src: vk.Buffer_Range,
@@ -839,14 +1061,36 @@ dflash2_vk_project_range :: proc(
 	barrier := true,
 ) -> vk.Vk_Error {
 	wbuf := dflash2_vk_weight(eng, view)
-	return dflash2_vk_project_raw(
+	return dflash2_vk_project_raw_cmd(
 		eng,
+		cmd,
 		dst,
 		{buffer = wbuf, offset = 0, size = wbuf.size},
 		view.dtype,
 		view.rows,
 		view.cols,
 		src,
+		tokens,
+		barrier = barrier,
+	)
+}
+
+@(private)
+dflash2_vk_project_cmd :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
+	dst: ^vk.Buffer,
+	view: Tensor_View,
+	src: ^vk.Buffer,
+	tokens: int,
+	barrier := true,
+) -> vk.Vk_Error {
+	return dflash2_vk_project_range_cmd(
+		eng,
+		cmd,
+		dst,
+		view,
+		{buffer = src, offset = 0, size = src.size},
 		tokens,
 		barrier = barrier,
 	)
@@ -861,13 +1105,26 @@ dflash2_vk_project :: proc(
 	tokens: int,
 	barrier := true,
 ) -> vk.Vk_Error {
-	return dflash2_vk_project_range(
-		eng,
-		dst,
-		view,
-		{buffer = src, offset = 0, size = src.size},
-		tokens,
-		barrier = barrier,
+	return dflash2_vk_project_cmd(eng, &eng.command, dst, view, src, tokens, barrier)
+}
+
+@(private)
+dflash2_vk_norm_cmd :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
+	src, dst: ^vk.Buffer,
+	weight: Tensor_View,
+	rows: int,
+) -> vk.Vk_Error {
+	cfg := &eng.weights.cfg
+	return ink_vk_cmd_dispatch(
+		eng.ctx,
+		&eng.arena,
+		cmd,
+		&eng.pipes["norm_rms.spv"],
+		{src, eng.zero, dflash2_vk_weight(eng, weight), dst},
+		{u32(cfg.embedding_length), 0, 0, transmute(u32)cfg.rms_epsilon},
+		rows,
 	)
 }
 
@@ -878,16 +1135,7 @@ dflash2_vk_norm :: proc(
 	weight: Tensor_View,
 	rows: int,
 ) -> vk.Vk_Error {
-	cfg := &eng.weights.cfg
-	return ink_vk_cmd_dispatch(
-		eng.ctx,
-		&eng.arena,
-		&eng.command,
-		&eng.pipes["norm_rms.spv"],
-		{src, eng.zero, dflash2_vk_weight(eng, weight), dst},
-		{u32(cfg.embedding_length), 0, 0, transmute(u32)cfg.rms_epsilon},
-		rows,
-	)
+	return dflash2_vk_norm_cmd(eng, &eng.command, src, dst, weight, rows)
 }
 
 @(private)
@@ -919,8 +1167,9 @@ dflash2_vk_dyn_conv :: proc(
 }
 
 @(private)
-dflash2_vk_store_kv :: proc(
+dflash2_vk_store_kv_cmd :: proc(
 	eng: ^DFlash2_Vk_Engine,
+	cmd: ^vk.Command,
 	layer_idx, pos, tokens, heads: int,
 	q_norm, k_norm: Tensor_View,
 ) -> vk.Vk_Error {
@@ -932,7 +1181,7 @@ dflash2_vk_store_kv :: proc(
 	return ink_vk_cmd_dispatch(
 		eng.ctx,
 		&eng.arena,
-		&eng.command,
+		cmd,
 		&eng.pipes["qk_norm_rope.spv"],
 		{
 			query_buf,
@@ -960,4 +1209,13 @@ dflash2_vk_store_kv :: proc(
 		},
 		tokens * (heads + cfg.head_count_kv),
 	)
+}
+
+@(private)
+dflash2_vk_store_kv :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	layer_idx, pos, tokens, heads: int,
+	q_norm, k_norm: Tensor_View,
+) -> vk.Vk_Error {
+	return dflash2_vk_store_kv_cmd(eng, &eng.command, layer_idx, pos, tokens, heads, q_norm, k_norm)
 }

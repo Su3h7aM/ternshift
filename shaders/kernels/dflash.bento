@@ -2,6 +2,7 @@ import std;
 import subgroups;
 import reduce;
 import norm_core;
+import topk;
 
 // DFlash block-diffusion draft helpers. The layers themselves run on the
 // shared gemm, norm_rms, qk_norm_rope, attn_gqa (Mask Block) and swiglu
@@ -165,5 +166,143 @@ fn dyn_conv(cs: DynConvBindings) with (wg: std::WorkGroup) {
 		cs.out[cur] = cs.out[cur] + val;
 	} else {
 		cs.out[cur] = val;
+	}
+}
+
+[[layout(.Std430)]]
+struct Top16LseParams {
+	count:  u32,
+	groups: u32,
+	top_k:  u32,
+	_pad:   u32,
+}
+
+struct Top16LseBindings {
+	[[immediate(0)]] pc:       Top16LseParams,
+	[[storage(0)]]   logits:   [array; _]f32,
+	[[storage(1)]]   partials: [array; _]u32x2,
+}
+
+fn reduce_best_256(best: u32x2, tid: u32, scratch: &workgroup [array; 256]u32x2) -> u32x2 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		scratch[tid] = best;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				scratch[tid] = topk::pick_better(scratch[tid], scratch[tid + step]);
+			}
+			subgroups::wg_barrier();
+		}
+		let winner = scratch[0];
+		subgroups::wg_barrier();
+		return winner;
+	} else {
+		let wave_key = std::simdgroup_max(best.x, .Reduce);
+		let wave_index = std::simdgroup_min(best.x == wave_key ? best.y : topk::MISSING, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = u32x2 { wave_key, wave_index };
+		}
+		subgroups::wg_barrier();
+		let winner = scratch[0];
+		for let wave: u32 = 1; wave < simd.count; wave += 1 {
+			winner = topk::pick_better(winner, scratch[wave]);
+		}
+		subgroups::wg_barrier();
+		return winner;
+	}
+}
+
+// top16_lse_partial: for row = wg.id.y and chunk = wg.id.x in 0..<groups,
+// scans the strided tile once for online (max, sum_exp) and extracts up to
+// min(top_k, 16) highest finite logits (tie-breaking lower token id).
+// Each (row, chunk) writes 17 u32x2 entries:
+//   [0]:    { f32_bits(wg_max), f32_bits(wg_sum_exp) } (or { 0xff800000, 0 } if empty)
+//   [1..16]: { order_key(val), token_id } (unused slots: { 0, MISSING })
+[[stage(.Compute), workgroup_size(256)]]
+fn top16_lse_partial(cs: Top16LseBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let best_scratch: workgroup [array; 256]u32x2;
+	let exp_scratch: workgroup [array; 256]f32;
+	let tid = wg.thread.id.x;
+	let count = cs.pc.count;
+	let groups = cs.pc.groups;
+	let k_want = cs.pc.top_k;
+	if k_want > 16 {
+		k_want = 16;
+	}
+	let row = wg.id.y;
+	let row_base = row * count;
+	let wg_start = wg.id.x * 256 + tid;
+	let wg_stride = groups * 256;
+	let out_base = (row * groups + wg.id.x) * 17;
+
+	let local_best = u32x2 { 0, topk::MISSING };
+	let local_max: f32 = -3.402823466e38;
+	let local_sum: f32 = 0.0;
+	let has_any: u32 = 0;
+	for let idx: u32 = wg_start; idx < count; idx += wg_stride {
+		let val = cs.logits[row_base + idx];
+		let key = topk::order_key(val);
+		if key != 0 {
+			local_best = topk::pick_better(local_best, u32x2 { key, idx });
+			if has_any == 0 {
+				local_max = val;
+				local_sum = 1.0;
+				has_any = 1;
+			} else if val > local_max {
+				let diff = local_max - val;
+				let scaled = diff > -88.0 ? local_sum * std::exp(diff) : 0.0;
+				local_sum = scaled + 1.0;
+				local_max = val;
+			} else {
+				let diff = val - local_max;
+				if diff > -88.0 {
+					local_sum += std::exp(diff);
+				}
+			}
+		}
+	}
+
+	let winner = reduce_best_256(local_best, tid, &best_scratch);
+	let wg_max = winner.x != 0 ? topk::key_to_f32(winner.x) : -3.402823466e38;
+	let scaled_sum: f32 = 0.0;
+	if has_any != 0 && winner.x != 0 {
+		let diff = local_max - wg_max;
+		scaled_sum = diff > -88.0 ? local_sum * std::exp(diff) : 0.0;
+	}
+	let wg_sum = reduce::sum_256(scaled_sum, tid, &exp_scratch);
+
+	thread if tid == 0 {
+		if winner.x != 0 {
+			cs.partials[out_base] = u32x2 { std::float_bits_to_uint(wg_max), std::float_bits_to_uint(wg_sum) };
+			cs.partials[out_base + 1] = winner;
+		} else {
+			cs.partials[out_base] = u32x2 { 0xff800000, 0 };
+			cs.partials[out_base + 1] = u32x2 { 0, topk::MISSING };
+		}
+	}
+
+	let prev = winner;
+	for let r: u32 = 1; r < k_want; r += 1 {
+		thread if prev.x != 0 && local_best.y == prev.y {
+			let next_best = u32x2 { 0, topk::MISSING };
+			for let idx: u32 = wg_start; idx < count; idx += wg_stride {
+				let val = cs.logits[row_base + idx];
+				let key = topk::order_key(val);
+				if key != 0 && (key < prev.x || (key == prev.x && idx > prev.y)) {
+					next_best = topk::pick_better(next_best, u32x2 { key, idx });
+				}
+			}
+			local_best = next_best;
+		}
+		let next_winner = reduce_best_256(local_best, tid, &best_scratch);
+		thread if tid == 0 {
+			if next_winner.x != 0 {
+				cs.partials[out_base + 1 + r] = next_winner;
+			} else {
+				cs.partials[out_base + 1 + r] = u32x2 { 0, topk::MISSING };
+			}
+		}
+		prev = next_winner;
 	}
 }

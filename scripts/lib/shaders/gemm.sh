@@ -31,4 +31,14 @@ for format in "${QUANT_FORMATS[@]}"; do
       link_gemm "gemm64_${lower}_reuse_header" "$format" Dense64 Block
       ;;
   esac
+  case "$format" in
+    Q4_K|Q5_K|Q6_K|Q4_0|Q8_0)
+      link_spv "gemm16_${lower}.spv" --entry=main_small16 \
+        --feature="GemmSpec.Mode=Dense" --feature="gemm_core::GemmStage.Header=Block" \
+        "$SBC_DIR/gemm_expert/gemm_${lower}.sbc" "$SBC_DIR/gemm_expert/gemm_shape.sbc" "$SBC_DIR/gemm_core.sbc" "$QUANT_SBC"
+      link_spv "gemm8_${lower}.spv" --entry=main_small8 \
+        --feature="GemmSpec.Mode=Dense" --feature="gemm_core::GemmStage.Header=Block" \
+        "$SBC_DIR/gemm_expert/gemm_${lower}.sbc" "$SBC_DIR/gemm_expert/gemm_shape.sbc" "$SBC_DIR/gemm_core.sbc" "$QUANT_SBC"
+      ;;
+  esac
 done
