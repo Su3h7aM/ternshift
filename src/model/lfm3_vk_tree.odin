@@ -25,8 +25,10 @@ import "core:mem"
 import "vendor:vulkan"
 import vk "../vk"
 
-LFM3_VK_TREE_ATTN_MAX_SPLITS :: 16
+LFM3_VK_TREE_ATTN_MAX_SPLITS :: 32
 LFM3_VK_TREE_ATTN_SPLIT_MIN_KEYS :: 512
+LFM3_VK_TREE_ATTN_SPLIT_TARGET_WGS :: 384
+LFM3_VK_TREE_ATTN_SPLIT_KEYS_PER_WG :: 256
 
 // LFM3_Vk_Tree_State owns the pipelines, staging buffers, device buffers, and
 // descriptor sets needed to verify and commit DFlash2 draft trees on an
@@ -56,6 +58,7 @@ LFM3_Vk_Tree_State :: struct {
 	tree_bcx_buf:           vk.Buffer, // [num_conv_layers][max_rows * 3 * emb]f32 (aligned)
 	tree_taps_buf:          vk.Buffer, // [max_rows][num_taps * emb]f32
 	accepted_taps_buf:      vk.Buffer, // [DFLASH2_MAX_BLOCK][num_taps * emb]f32
+	kv_compact_buf:         vk.Buffer, // [attn_layers][DFLASH2_MAX_BLOCK][k_row + v_row]
 	verify_lm_in:           vk.Buffer, // [max_rows][emb]f32
 	verify_logits:          vk.Buffer, // [max_rows][vocab]f32
 	attn_partials:          vk.Buffer, // [max_rows][n_head][max_splits][130]f32
@@ -374,6 +377,23 @@ lfm3_vk_tree_init :: proc(
 		}
 	}
 
+	// Scratch buffer for single-barrier KV compaction when in-place waves > 2.
+	total_kv_row_bytes := u64(0)
+	for layer_index in 0 ..< cfg.block_count {
+		layer := &ex.layers[layer_index]
+		if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+			continue
+		}
+		total_kv_row_bytes += lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
+		total_kv_row_bytes += lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
+	}
+	if total_kv_row_bytes > 0 {
+		state.kv_compact_buf, vk_err = vk.create_buffer(&ex.ctx, u64(DFLASH2_MAX_BLOCK) * total_kv_row_bytes, .Device_Local)
+		if vk_err != .None {
+			return {}, .Buffer_Failed
+		}
+	}
+
 	// Head staging and argmax readback buffers.
 	state.verify_lm_in, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows * emb) * u64(size_of(f32)), .Device_Local)
 	if vk_err != .None {
@@ -532,6 +552,7 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 		vk.destroy_buffer(ctx, &s.tree_bcx_buf)
 		vk.destroy_buffer(ctx, &s.tree_taps_buf)
 		vk.destroy_buffer(ctx, &s.accepted_taps_buf)
+		vk.destroy_buffer(ctx, &s.kv_compact_buf)
 		vk.destroy_buffer(ctx, &s.verify_lm_in)
 		vk.destroy_buffer(ctx, &s.verify_logits)
 		vk.destroy_buffer(ctx, &s.attn_partials)
@@ -731,10 +752,10 @@ lfm3_vk_tree_record_slice :: proc(
 			if s.attn_partials.handle != 0 && s.attn_merge_pipe.pipeline != 0 && visible >= LFM3_VK_TREE_ATTN_SPLIT_MIN_KEYS {
 				max_splits := min(
 					LFM3_VK_TREE_ATTN_MAX_SPLITS,
-					max(1, 128 / max(int(groups_x), 1)),
+					max(1, LFM3_VK_TREE_ATTN_SPLIT_TARGET_WGS / max(int(groups_x), 1)),
 					int(ex.ctx.caps.max_compute_workgroup_count[1]),
 				)
-				splits = clamp((visible + 511) / 512, 1, max_splits)
+				splits = clamp((visible + LFM3_VK_TREE_ATTN_SPLIT_KEYS_PER_WG - 1) / LFM3_VK_TREE_ATTN_SPLIT_KEYS_PER_WG, 1, max_splits)
 			}
 			if splits > 1 {
 				attn_params.splits = u32(splits)
@@ -870,51 +891,239 @@ lfm3_vk_tree_commit :: proc(
 	}
 
 	// 2. Compact accepted KV rows into slots pos + 1 ..= pos + accepted_count.
-	// Ascending j is valid because topological order guarantees src >= j; a
-	// TRANSFER -> TRANSFER barrier between copying steps prevents WAR hazards
-	// when a later step writes a slot read by an earlier step.
-	copied_any := false
+	// Topological order guarantees src > dst for every moving step.
+	// Batch disjoint copies across all layers with zero TRANSFER -> TRANSFER
+	// barriers; emit a single barrier for 2-wave overlaps or when staging
+	// through `kv_compact_buf` for chains of 3+ overlapping rows.
+	Copy_Step :: struct {
+		src: int,
+		dst: int,
+	}
+	steps: [DFLASH2_MAX_BLOCK]Copy_Step
+	step_count := 0
+	min_dst := max(int)
+	max_src := 0
+	waves := 0
+	wave_reads: u64 = 0
+	split_idx := -1
 	for j in 1 ..= res.accepted_count {
 		src := int(res.path_nodes[j])
 		if src == j {
 			continue
 		}
-		if copied_any {
+		if step_count == 0 {
+			waves = 1
+		} else if (wave_reads & (u64(1) << u64(j))) != 0 {
+			if waves == 1 {
+				split_idx = step_count
+			}
+			waves += 1
+			wave_reads = 0
+		}
+		wave_reads |= u64(1) << u64(src)
+		steps[step_count] = {src = src, dst = j}
+		step_count += 1
+		if j < min_dst {
+			min_dst = j
+		}
+		if src > max_src {
+			max_src = src
+		}
+	}
+
+	if step_count > 0 {
+		ring_alias := false
+		for layer_index in 0 ..< cfg.block_count {
+			layer := &ex.layers[layer_index]
+			if (layer.kind != .Full_Attn && layer.kind != .SWA_Attn) || layer.kv_ring_mask == 0 {
+				continue
+			}
+			if max_src - min_dst >= int(layer.kv_ring_mask) + 1 {
+				ring_alias = true
+				break
+			}
+		}
+
+		emit_barrier := proc(cb: vulkan.CommandBuffer) {
 			order := vulkan.MemoryBarrier {
 				sType         = .MEMORY_BARRIER,
 				srcAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
 				dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
 			}
-			vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.TRANSFER}, {}, 1, &order, 0, nil, 0, nil)
+			vulkan.CmdPipelineBarrier(cb, {.TRANSFER}, {.TRANSFER}, {}, 1, &order, 0, nil, 0, nil)
 		}
-		copied_any = true
-		for layer_index in 0 ..< cfg.block_count {
-			layer := &ex.layers[layer_index]
-			if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
-				continue
+
+		Copy_Batch :: struct {
+			cb:      vulkan.CommandBuffer,
+			src_buf: vulkan.Buffer,
+			dst_buf: vulkan.Buffer,
+			regions: [64]vulkan.BufferCopy,
+			count:   int,
+		}
+		flush_batch :: proc(b: ^Copy_Batch) {
+			if b.count > 0 {
+				vulkan.CmdCopyBuffer(b.cb, b.src_buf, b.dst_buf, u32(b.count), &b.regions[0])
+				b.count = 0
 			}
-			src_row := u64(pos + src)
-			dst_row := u64(pos + j)
-			if layer.kv_ring_mask != 0 {
-				mask := u64(layer.kv_ring_mask)
-				src_row &= mask
-				dst_row &= mask
+		}
+		push_copy :: proc(b: ^Copy_Batch, region: vulkan.BufferCopy) {
+			if b.count == len(b.regions) {
+				flush_batch(b)
 			}
-			k_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
-			v_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
-			regions := [2]vulkan.BufferCopy{
-				{
-					srcOffset = vulkan.DeviceSize(layer.k_cache.offset + src_row * k_row_bytes),
-					dstOffset = vulkan.DeviceSize(layer.k_cache.offset + dst_row * k_row_bytes),
-					size      = vulkan.DeviceSize(k_row_bytes),
-				},
-				{
-					srcOffset = vulkan.DeviceSize(layer.v_cache.offset + src_row * v_row_bytes),
-					dstOffset = vulkan.DeviceSize(layer.v_cache.offset + dst_row * v_row_bytes),
-					size      = vulkan.DeviceSize(v_row_bytes),
-				},
+			b.regions[b.count] = region
+			b.count += 1
+		}
+
+		if !ring_alias && waves <= 2 {
+			batch := Copy_Batch {
+				cb      = command.buffer,
+				src_buf = ex.state_buffer.handle,
+				dst_buf = ex.state_buffer.handle,
 			}
-			vulkan.CmdCopyBuffer(command.buffer, ex.state_buffer.handle, ex.state_buffer.handle, 2, &regions[0])
+			first_end := waves == 2 ? split_idx : step_count
+			for w in 0 ..< waves {
+				if w > 0 {
+					flush_batch(&batch)
+					emit_barrier(command.buffer)
+				}
+				lo := w == 0 ? 0 : first_end
+				hi := w == 0 ? first_end : step_count
+				for layer_index in 0 ..< cfg.block_count {
+					layer := &ex.layers[layer_index]
+					if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+						continue
+					}
+					k_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
+					v_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
+					for i in lo ..< hi {
+						st := steps[i]
+						src_row := u64(pos + st.src)
+						dst_row := u64(pos + st.dst)
+						if layer.kv_ring_mask != 0 {
+							mask := u64(layer.kv_ring_mask)
+							src_row &= mask
+							dst_row &= mask
+						}
+						push_copy(&batch, {
+							srcOffset = vulkan.DeviceSize(layer.k_cache.offset + src_row * k_row_bytes),
+							dstOffset = vulkan.DeviceSize(layer.k_cache.offset + dst_row * k_row_bytes),
+							size      = vulkan.DeviceSize(k_row_bytes),
+						})
+						push_copy(&batch, {
+							srcOffset = vulkan.DeviceSize(layer.v_cache.offset + src_row * v_row_bytes),
+							dstOffset = vulkan.DeviceSize(layer.v_cache.offset + dst_row * v_row_bytes),
+							size      = vulkan.DeviceSize(v_row_bytes),
+						})
+					}
+				}
+			}
+			flush_batch(&batch)
+		} else if !ring_alias && s.kv_compact_buf.handle != 0 {
+			to_scratch := Copy_Batch {
+				cb      = command.buffer,
+				src_buf = ex.state_buffer.handle,
+				dst_buf = s.kv_compact_buf.handle,
+			}
+			scratch_off := u64(0)
+			for layer_index in 0 ..< cfg.block_count {
+				layer := &ex.layers[layer_index]
+				if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+					continue
+				}
+				k_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
+				v_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
+				stride := k_row_bytes + v_row_bytes
+				for i in 0 ..< step_count {
+					src_row := u64(pos + steps[i].src)
+					if layer.kv_ring_mask != 0 {
+						src_row &= u64(layer.kv_ring_mask)
+					}
+					row_scratch := scratch_off + u64(i) * stride
+					push_copy(&to_scratch, {
+						srcOffset = vulkan.DeviceSize(layer.k_cache.offset + src_row * k_row_bytes),
+						dstOffset = vulkan.DeviceSize(row_scratch),
+						size      = vulkan.DeviceSize(k_row_bytes),
+					})
+					push_copy(&to_scratch, {
+						srcOffset = vulkan.DeviceSize(layer.v_cache.offset + src_row * v_row_bytes),
+						dstOffset = vulkan.DeviceSize(row_scratch + k_row_bytes),
+						size      = vulkan.DeviceSize(v_row_bytes),
+					})
+				}
+				scratch_off += u64(DFLASH2_MAX_BLOCK) * stride
+			}
+			flush_batch(&to_scratch)
+			emit_barrier(command.buffer)
+
+			from_scratch := Copy_Batch {
+				cb      = command.buffer,
+				src_buf = s.kv_compact_buf.handle,
+				dst_buf = ex.state_buffer.handle,
+			}
+			scratch_off = 0
+			for layer_index in 0 ..< cfg.block_count {
+				layer := &ex.layers[layer_index]
+				if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+					continue
+				}
+				k_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
+				v_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
+				stride := k_row_bytes + v_row_bytes
+				for i in 0 ..< step_count {
+					dst_row := u64(pos + steps[i].dst)
+					if layer.kv_ring_mask != 0 {
+						dst_row &= u64(layer.kv_ring_mask)
+					}
+					row_scratch := scratch_off + u64(i) * stride
+					push_copy(&from_scratch, {
+						srcOffset = vulkan.DeviceSize(row_scratch),
+						dstOffset = vulkan.DeviceSize(layer.k_cache.offset + dst_row * k_row_bytes),
+						size      = vulkan.DeviceSize(k_row_bytes),
+					})
+					push_copy(&from_scratch, {
+						srcOffset = vulkan.DeviceSize(row_scratch + k_row_bytes),
+						dstOffset = vulkan.DeviceSize(layer.v_cache.offset + dst_row * v_row_bytes),
+						size      = vulkan.DeviceSize(v_row_bytes),
+					})
+				}
+				scratch_off += u64(DFLASH2_MAX_BLOCK) * stride
+			}
+			flush_batch(&from_scratch)
+		} else {
+			for i in 0 ..< step_count {
+				if i > 0 {
+					emit_barrier(command.buffer)
+				}
+				st := steps[i]
+				for layer_index in 0 ..< cfg.block_count {
+					layer := &ex.layers[layer_index]
+					if layer.kind != .Full_Attn && layer.kind != .SWA_Attn {
+						continue
+					}
+					src_row := u64(pos + st.src)
+					dst_row := u64(pos + st.dst)
+					if layer.kv_ring_mask != 0 {
+						mask := u64(layer.kv_ring_mask)
+						src_row &= mask
+						dst_row &= mask
+					}
+					k_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.key_length, ex.cache_type_k)
+					v_row_bytes := lfm3_vk_kv_cache_bytes(1, layer.n_head_kv * cfg.value_length, ex.cache_type_v)
+					regions := [2]vulkan.BufferCopy{
+						{
+							srcOffset = vulkan.DeviceSize(layer.k_cache.offset + src_row * k_row_bytes),
+							dstOffset = vulkan.DeviceSize(layer.k_cache.offset + dst_row * k_row_bytes),
+							size      = vulkan.DeviceSize(k_row_bytes),
+						},
+						{
+							srcOffset = vulkan.DeviceSize(layer.v_cache.offset + src_row * v_row_bytes),
+							dstOffset = vulkan.DeviceSize(layer.v_cache.offset + dst_row * v_row_bytes),
+							size      = vulkan.DeviceSize(v_row_bytes),
+						},
+					}
+					vulkan.CmdCopyBuffer(command.buffer, ex.state_buffer.handle, ex.state_buffer.handle, 2, &regions[0])
+				}
+			}
 		}
 	}
 

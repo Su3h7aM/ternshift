@@ -15,8 +15,10 @@ DFLASH2_VK_INJECT_CHUNK :: 64
 // `dflash2_top16_lse_partial.spv`.
 DFLASH2_TOP16_GROUPS :: 32
 
-DFLASH2_VK_ATTN_MAX_SPLITS :: 16
+DFLASH2_VK_ATTN_MAX_SPLITS :: 32
 DFLASH2_VK_ATTN_SPLIT_MIN_KEYS :: 512
+DFLASH2_VK_ATTN_SPLIT_TARGET_WGS :: 384
+DFLASH2_VK_ATTN_SPLIT_KEYS_PER_WG :: 256
 
 // DFlash2_Vk_Cache holds the F16 key and value cache of one DFlash2 draft
 // layer with `max_seq + block_size` contiguous rows (no sliding-window ring).
@@ -505,10 +507,10 @@ dflash2_vk_draft :: proc(
 	if eng.attn_partials != nil && visible >= DFLASH2_VK_ATTN_SPLIT_MIN_KEYS {
 		max_splits := min(
 			DFLASH2_VK_ATTN_MAX_SPLITS,
-			max(1, 128 / max(attn_groups, 1)),
+			max(1, DFLASH2_VK_ATTN_SPLIT_TARGET_WGS / max(attn_groups, 1)),
 			int(eng.ctx.caps.max_compute_workgroup_count[1]),
 		)
-		attn_splits = clamp((visible + 511) / 512, 1, max_splits)
+		attn_splits = clamp((visible + DFLASH2_VK_ATTN_SPLIT_KEYS_PER_WG - 1) / DFLASH2_VK_ATTN_SPLIT_KEYS_PER_WG, 1, max_splits)
 	}
 	swiglu_count := block_size * ff
 	for &layer, layer_idx in eng.weights.layers {
