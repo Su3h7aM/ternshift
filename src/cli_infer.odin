@@ -352,7 +352,8 @@ command_run :: proc(args: []string) {
 	if use_dflash && session.arch == .Inkling2 && !greedy_decode_params(params) {
 		fail("--draft-model on Inkling2 requires greedy decoding (--temp 0)")
 	}
-	if session.lfm_dflash2 != nil && (len(options.images) > 0 || len(options.audios) > 0) {
+	use_dflash2 := session.lfm_dflash2 != nil || session.lfm_cpu_dflash2 != nil
+	if use_dflash2 && (len(options.images) > 0 || len(options.audios) > 0) {
 		fail("--draft-model on LFM3 does not support --image or --audio")
 	}
 
@@ -497,6 +498,13 @@ command_run :: proc(args: []string) {
 			fail("cannot prefill the image prompt")
 		}
 		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
+	} else if session.lfm_cpu_dflash2 != nil {
+		step := metrics_step_begin(session, .Prefill)
+		logits = model.lfm3_cpu_dflash2_prefill(session.lfm_cpu_dflash2, prompt_ids)
+		if len(logits) == 0 {
+			fail("CPU DFlash2 prefill failed")
+		}
+		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
 	} else if session.lfm_dflash2 != nil {
 		engine := session.engine.(^Lfm3_Vk_Engine)
 		prompt_u32 := make([]u32, len(prompt_ids))
@@ -527,7 +535,7 @@ command_run :: proc(args: []string) {
 	// tokens from a chained LFM3 submission or a verified Qwen4 round.
 	device_greedy := greedy_on_device(session, params)
 	chain: Greedy_Chain
-	if device_greedy && !profile && !prompt_lookup.ready && session.lfm_dflash2 == nil {
+	if device_greedy && !profile && !prompt_lookup.ready && !use_dflash2 {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
@@ -568,7 +576,16 @@ command_run :: proc(args: []string) {
 		if spec.ready || chain.ready || prompt_lookup.ready || use_dflash {
 			if queue_head >= queue_len {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
-				if session.lfm_dflash2 != nil {
+				if session.lfm_cpu_dflash2 != nil {
+					step := metrics_step_begin(session, .Decode)
+					queue_len, _ = model.lfm3_cpu_dflash2_round(
+						session.lfm_cpu_dflash2, next, position, queue[:limit], stop_tokens[:], &sampler, history[:],
+					)
+					if queue_len == 0 {
+						fail("CPU DFlash2 verification failed")
+					}
+					metrics_step_end(session, .Decode, step, position, queue_len)
+				} else if session.lfm_dflash2 != nil {
 					engine := session.engine.(^Lfm3_Vk_Engine)
 					step := metrics_step_begin(session, .Decode)
 					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
@@ -658,8 +675,8 @@ command_run :: proc(args: []string) {
 		fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(&spec, context.temp_allocator))
 		fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(&spec, context.temp_allocator))
 	}
-	if session.lfm_dflash2 != nil {
-		stats := session.lfm_dflash2.stats
+	if use_dflash2 {
+		stats := session.lfm_cpu_dflash2 != nil ? session.lfm_cpu_dflash2.stats : session.lfm_dflash2.stats
 		fmt.eprintfln("DFlash2: %d accepted, %d rounds, %.2f tokens/round",
 			stats.accepted, stats.steps, stats.avg_tokens_per_step)
 	} else if use_dflash {

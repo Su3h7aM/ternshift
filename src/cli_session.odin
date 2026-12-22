@@ -373,6 +373,7 @@ Session :: struct {
 	// lfm_dflash2 is the LFM3-DFlash2 tree-speculation state built for
 	// --draft-model on LFM3 Vulkan; nil elsewhere. Same lifetime rule as `spec`.
 	lfm_dflash2:         ^model.LFM3_Vk_DFlash2_State,
+	lfm_cpu_dflash2:     ^model.LFM3_Cpu_DFlash2_State,
 	load_seconds:        f64,
 	mmproj_load_seconds: f64,
 	metrics:             ^Run_Metrics,
@@ -621,11 +622,6 @@ open_session :: proc(
 			}
 		}
 		if draft_path != "" {
-			vk_engine, on_vk := session.engine.(^Lfm3_Vk_Engine)
-			if !on_vk {
-				fmt.eprintln("ternshift: --draft-model on LFM3 requires the Vulkan backend")
-				return nil, false
-			}
 			draft_file, draft_open_failure := open_cli_model(draft_path, "")
 			if draft_open_failure != "" {
 				fmt.eprintfln("ternshift: --draft-model: %s", draft_open_failure)
@@ -638,14 +634,24 @@ open_session :: proc(
 			}
 			session.draft_file = draft_file
 			tree_nodes := options.draft_tree > 0 ? options.draft_tree : model.DFLASH2_DEFAULT_TREE_NODES
-			df := new(model.LFM3_Vk_DFlash2_State)
-			df_failure := model.lfm3_vk_dflash2_init(df, &vk_engine.exec, &session.weights, session.draft_file, positions, tree_nodes)
+			df_failure: string
+			if engine, on_cpu := session.engine.(^Lfm3_Cpu_Engine); on_cpu {
+				session.lfm_cpu_dflash2 = new(model.LFM3_Cpu_DFlash2_State)
+				df_failure = model.lfm3_cpu_dflash2_init(
+					session.lfm_cpu_dflash2, &session.weights, &engine.state, &engine.scratch,
+					&engine.pool, draft_file, tree_nodes,
+				)
+			} else {
+				vk_engine := session.engine.(^Lfm3_Vk_Engine)
+				session.lfm_dflash2 = new(model.LFM3_Vk_DFlash2_State)
+				df_failure = model.lfm3_vk_dflash2_init(
+					session.lfm_dflash2, &vk_engine.exec, &session.weights, draft_file, positions, tree_nodes,
+				)
+			}
 			if df_failure != "" {
-				free(df)
 				fmt.eprintfln("ternshift: --draft-model: %s", df_failure)
 				return nil, false
 			}
-			session.lfm_dflash2 = df
 		}
 	case .Qwen4:
 		weights, weights_err := model.qwen4_weights_load(file, {mtp = .Skip})
@@ -1135,6 +1141,11 @@ close_session :: proc(session: ^Session) {
 		model.lfm3_vk_spec_destroy(session.lfm_spec)
 		free(session.lfm_spec)
 		session.lfm_spec = nil
+	}
+	if session.lfm_cpu_dflash2 != nil {
+		model.lfm3_cpu_dflash2_destroy(session.lfm_cpu_dflash2)
+		free(session.lfm_cpu_dflash2)
+		session.lfm_cpu_dflash2 = nil
 	}
 	if session.lfm_dflash2 != nil {
 		model.lfm3_vk_dflash2_destroy(session.lfm_dflash2)

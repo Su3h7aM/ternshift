@@ -7,6 +7,42 @@ import "core:testing"
 import gguf "../gguf"
 import quant "../quant"
 
+@(test)
+dflash2_cpu_branch_matches_sequential :: proc(t: ^testing.T) {
+	target: Synthetic_Model
+	if !synthetic_open(t, &target) {
+		return
+	}
+	defer synthetic_close(&target)
+	spec := LFM3_Cpu_DFlash2_State{
+		target = &target.weights, state = &target.state_a, scratch = &target.scratch, pool = &target.pool,
+		tree_nodes = 5, tree = {count = 4},
+	}
+	copy(spec.tree.tokens[:], []i32{3, 17, 42, 99})
+	copy(spec.tree.parent[:], []i32{-1, 0, 0, 2})
+	copy(spec.tree.depth[:], []i32{0, 1, 1, 2})
+	defer lfm3_cpu_dflash2_destroy(&spec)
+	if !testing.expect(t, lfm3_cpu_tree_init(&spec)) {
+		return
+	}
+	prompt := SYNTHETIC_TOKENS
+	for state in ([]^LFM3_State{&target.state_a, &target.state_b}) {
+		lfm3_forward_batch(spec.target, state, spec.scratch, spec.pool, prompt[:], 0, false)
+	}
+	pos := len(prompt)
+	testing.expect(t, lfm3_cpu_tree_forward(&spec, pos))
+	path := []i32{0, 2, 3}
+	lfm3_cpu_tree_commit(&spec, pos, path)
+	for node, step in path {
+		want := lfm3_forward_token(spec.target, &target.state_b, spec.scratch, spec.pool, spec.tree.tokens[node], pos + step)
+		got := spec.logits[int(node)*len(want):][:len(want)]
+		testing.expect(t, forward_test_cosine(got, want) > 0.9999)
+	}
+	got := lfm3_forward_token(spec.target, spec.state, spec.scratch, spec.pool, 7, spec.state.pos)
+	want := lfm3_forward_token(spec.target, &target.state_b, spec.scratch, spec.pool, 7, target.state_b.pos)
+	testing.expect(t, forward_test_cosine(got, want) > 0.9999)
+}
+
 @(private)
 dflash2_f32_view :: proc(values: []f32, rows, cols: int) -> Tensor_View {
 	return {

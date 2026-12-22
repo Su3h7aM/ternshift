@@ -75,6 +75,8 @@ LFM3_State :: struct {
 	kv:        []LFM3_KV_Cache,
 	conv:      []LFM3_Conv_State,
 	scratch:   LFM3_Scratch,
+	tap_layers: []i32,
+	tap_buf:    []f32,
 }
 
 // lfm3_state_init allocates every buffer a decode step needs: one KV cache per

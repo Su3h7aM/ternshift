@@ -56,6 +56,10 @@
 //   - `lora_hc.odin`: Qwen4 HC LoRA target validation, fused/split slicing and
 //     the CPU pre-activation delta callbacks shared by decode, prefill and the
 //     output HC head.
+//   - `dflash2_cpu.odin` projects target taps into the draft KV cache and
+//     builds proposals with the shared DFlash2 lattice and tree routines.
+//     `lfm3_cpu_dflash2.odin` verifies branches against the CPU target and
+//     commits the accepted path's KV rows, ShortConv history and taps.
 //   - `lfm3_weights.odin`: `LFM3_Config` parsed from GGUF metadata,
 //     `LFM3_Layer_Kind`, zero-copy `Tensor_View`, and `LFM3_Weights`, which
 //     validates every one of the 287 LFM3 tensors before returning.

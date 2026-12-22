@@ -163,7 +163,8 @@ models:
       The CPU cache and rollback buffers are limited to 8 GiB per model.
   --draft-model <path> uses an Inkling2 DSpark DFlash GGUF (greedy CPU or
       Vulkan in run and bench) or an LFM3-DFlash2 GGUF (greedy and sampled
-      Vulkan tree speculation in run and serve). Incompatible with --draft and --mtp.
+      tree speculation on CPU or Vulkan in run, Vulkan in serve).
+      Incompatible with --draft and --mtp.
       Bench reports accepted/drafted tokens and acceptance per timed repetition.
   --draft-tree N sizes the LFM3-DFlash2 draft tree per round (1..%d,
       default %d). Requires --draft-model.

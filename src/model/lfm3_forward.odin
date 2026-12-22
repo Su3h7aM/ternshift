@@ -327,6 +327,7 @@ forward_pass :: proc(
 	embed_spans: []Embedding_Span = nil,
 	last_hidden: []f32 = nil,
 	decision: ^Decision_Set = nil,
+	verify: ^LFM3_Cpu_DFlash2_State = nil,
 ) -> (logits: []f32, err: cpu.Matmul_Error) {
 	cfg := &w.cfg
 	count := len(tokens)
@@ -389,7 +390,14 @@ forward_pass :: proc(
 			} else {
 				history, taps = state.conv[layer_index].state, state.scratch.conv_weight
 			}
-			if len(layer.shortconv_conv_t) > 0 {
+			if verify != nil {
+				weight := layer.shortconv_conv_t
+				if len(weight) == 0 {
+					cpu.shortconv_transpose_weight(taps, kernel, embedding, cfg.shortconv_l_cache)
+					weight = taps
+				}
+				lfm3_cpu_tree_conv(verify, layer_index, history, weight, rows)
+			} else if len(layer.shortconv_conv_t) > 0 {
 				cpu.shortconv_prefill(
 					history,
 					layer.shortconv_conv_t,
@@ -446,7 +454,11 @@ forward_pass :: proc(
 				freq_base = cfg.rope_freq_base_swa
 				factors = nil
 			}
-			rows_rope(pool, rows.q, start_pos, heads, head_dim, rope_rot, freq_base, factors, count)
+			depths: []i32
+			if verify != nil {
+				depths = verify.tree.depth[:count]
+			}
+			rows_rope(pool, rows.q, start_pos, heads, head_dim, rope_rot, freq_base, factors, count, depths)
 			rows_rope(
 				pool,
 				rows.k[:count*kv_dim],
@@ -457,6 +469,7 @@ forward_pass :: proc(
 				freq_base,
 				factors,
 				count,
+				depths,
 			)
 
 			cache: ^LFM3_KV_Cache
@@ -482,6 +495,8 @@ forward_pass :: proc(
 				staging_k = swa_k,
 				staging_v = swa_v,
 				pool = pool,
+				verify = verify,
+				layer_index = layer_index,
 			)
 
 			if count != 1 {
@@ -515,6 +530,16 @@ forward_pass :: proc(
 			rows_norm(pool, rows.conv_out, rows.conv_out, post_ffw, epsilon, count, embedding)
 		}
 		rows_add(pool, rows.x, rows.conv_out, rows.h, count, embedding)
+		if state != nil && len(state.tap_layers) > 0 && len(state.tap_buf) > 0 {
+			for layer_id, tap in state.tap_layers {
+				if int(layer_id) == layer_index {
+					for row in 0..<count {
+						offset := (row*len(state.tap_layers) + tap)*embedding
+						copy(state.tap_buf[offset:][:embedding], rows.x[row*embedding:][:embedding])
+					}
+				}
+			}
+		}
 	}
 
 	output_norm, output_norm_ok := float_vector(w.output_norm)
@@ -547,7 +572,7 @@ forward_pass :: proc(
 		project(&kernels, dst, rows.x, w.output) or_return
 		logits = dst
 	}
-	if state != nil {
+	if state != nil && verify == nil {
 		state.pos = start_pos + count
 	}
 	return logits, .None
@@ -564,8 +589,14 @@ attention_rows :: proc(
 	staging_k, staging_v: []f32,
 	pool: ^tensor.Thread_Pool,
 	scopes: []i32 = nil,
+	verify: ^LFM3_Cpu_DFlash2_State = nil,
+	layer_index: int = 0,
 ) {
 	cfg := cpu.attention_config(heads, kv_heads, head_dim, sliding_window)
+	if verify != nil {
+		lfm3_cpu_tree_attention(verify, layer_index, cache, q, k, v, out, start_pos, cfg, staging_k, staging_v)
+		return
+	}
 	if len(scopes) > 0 {
 		cpu.gqa_attention_cached_f32(out, q, k, v, kv_heads*head_dim, 0, count, cfg, pool, scopes)
 		return
@@ -642,6 +673,7 @@ Row_Op :: enum u8 {
 // fields a given operation does not read stay zero.
 @(private)
 Row_Job :: struct {
+	depths: []i32,
 	op:       Row_Op,
 	count:    int,
 	width:    int,
@@ -674,9 +706,10 @@ row_op_body :: proc(start, end, _: int, user_data: rawptr) {
 		case .SwiGLU:
 			cpu.swiglu_simd(job.dst[row:row + width], job.src[row:row + width], job.aux[row:row + width])
 		case .Rope:
+			position := job.pos0 + (len(job.depths) > 0 ? int(job.depths[t]) : t)
 			cpu.rope_neox_heads(
 				job.dst[row:],
-				job.pos0 + t,
+				position,
 				job.heads,
 				job.head_dim,
 				job.n_rot,
@@ -765,8 +798,10 @@ rows_rope :: proc(
 	freq_base: f32,
 	factors: []f32,
 	count: int,
+	depths: []i32 = nil,
 ) {
 	job := Row_Job {
+		depths   = depths,
 		op        = .Rope,
 		count     = count,
 		width     = heads*head_dim,
