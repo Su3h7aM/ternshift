@@ -4,6 +4,7 @@ import "core:math"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:sync"
 import "core:thread"
 import "core:time"
 import "vendor:vulkan"
@@ -494,6 +495,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	routes:        Qwen4_Batch_Routes,
 	ple_scratch:   Qwen4_Ple_Batch_Scratch,
 	moe_cpu:       Qwen4_Moe_Cpu_Scratch,
+	cpu_worker:    Qwen4_Vk_Hybrid_Batch_Cpu_Worker,
 	scratch:       cpu.Scratch,
 	has_ple:       bool,
 	route_ids:     []i32,
@@ -676,6 +678,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		return
 	}
 	batch := executor.batch
+	qwen4_vk_hybrid_batch_cpu_worker_destroy(batch)
 	allocator := batch.allocator
 	if executor.ctx.device != nil {
 		vk.destroy_command_resources(&executor.ctx, &batch.submit)
@@ -4933,6 +4936,83 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 }
 
 @(private)
+Qwen4_Vk_Hybrid_Batch_Cpu_Worker :: struct {
+	mu:      sync.Mutex,
+	cv_work: sync.Cond,
+	cv_done: sync.Cond,
+	worker:  ^thread.Thread,
+	job:     ^Qwen4_Vk_Hybrid_Batch_Cpu_Job,
+	pending: bool,
+	stop:    bool,
+}
+
+@(private)
+qwen4_vk_hybrid_batch_cpu_worker_run :: proc(state: ^Qwen4_Vk_Hybrid_Batch_Cpu_Worker) {
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	for {
+		for !state.pending && !state.stop {
+			sync.cond_wait(&state.cv_work, &state.mu)
+		}
+		if !state.pending {
+			return
+		}
+		job := state.job
+		sync.mutex_unlock(&state.mu)
+		qwen4_vk_hybrid_batch_cpu_job(job)
+		sync.mutex_lock(&state.mu)
+		state.job = nil
+		state.pending = false
+		sync.cond_signal(&state.cv_done)
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_batch_cpu_worker_start :: proc(batch: ^Qwen4_Vk_Hybrid_Batch) -> bool {
+	state := &batch.cpu_worker
+	if state.worker == nil {
+		context.allocator = batch.allocator
+		state.worker = thread.create_and_start_with_poly_data(state, qwen4_vk_hybrid_batch_cpu_worker_run)
+	}
+	return state.worker != nil
+}
+
+@(private)
+qwen4_vk_hybrid_batch_cpu_worker_submit :: proc(batch: ^Qwen4_Vk_Hybrid_Batch, job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
+	state := &batch.cpu_worker
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	assert(!state.pending && !state.stop)
+	state.job = job
+	state.pending = true
+	sync.cond_signal(&state.cv_work)
+}
+
+@(private)
+qwen4_vk_hybrid_batch_cpu_worker_wait :: proc(batch: ^Qwen4_Vk_Hybrid_Batch) {
+	state := &batch.cpu_worker
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	for state.pending {
+		sync.cond_wait(&state.cv_done, &state.mu)
+	}
+}
+
+@(private)
+qwen4_vk_hybrid_batch_cpu_worker_destroy :: proc(batch: ^Qwen4_Vk_Hybrid_Batch) {
+	state := &batch.cpu_worker
+	if state.worker == nil {
+		return
+	}
+	sync.mutex_lock(&state.mu)
+	state.stop = true
+	sync.cond_signal(&state.cv_work)
+	sync.mutex_unlock(&state.mu)
+	thread.destroy(state.worker)
+	state^ = {}
+}
+
+@(private)
 qwen4_vk_hybrid_batch_plan_outputs :: proc(
 	routes: ^Qwen4_Batch_Routes,
 	top_k: int,
@@ -5136,15 +5216,16 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		}
 	}
 	cpu_job := Qwen4_Vk_Hybrid_Batch_Cpu_Job{executor = executor, batch = batch, layer = layer, x = ffn_host, pool = pool}
-	cpu_thread: ^thread.Thread
-	defer if cpu_thread != nil {
-		thread.destroy(cpu_thread)
+	cpu_dispatched := false
+	defer if cpu_dispatched {
+		qwen4_vk_hybrid_batch_cpu_worker_wait(batch)
 	}
 	expert_start: time.Tick
 	if mode == .Prefill {
 		expert_start = time.tick_now()
-		if gpu_entries > 0 && cpu_entries > 0 {
-			cpu_thread = thread.create_and_start_with_poly_data(&cpu_job, qwen4_vk_hybrid_batch_cpu_job)
+		if gpu_entries > 0 && cpu_entries > 0 && qwen4_vk_hybrid_batch_cpu_worker_start(batch) {
+			qwen4_vk_hybrid_batch_cpu_worker_submit(batch, (^Qwen4_Vk_Hybrid_Batch_Cpu_Job)(rawptr(&cpu_job)))
+			cpu_dispatched = true
 		}
 		first_slot := moe.last_experts != nil ? 1 : 0
 		qwen4_vk_hybrid_batch_submit_prefill_buckets(
@@ -5155,7 +5236,7 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 	// CPU tier runs beside the GPU submission.
 	cpu_start := qwen4_vk_hybrid_cpu_tick(executor)
 	cpu_end: time.Tick
-	if cpu_entries > 0 && mode == .Prefill && cpu_thread == nil {
+	if cpu_entries > 0 && mode == .Prefill && !cpu_dispatched {
 		qwen4_vk_hybrid_batch_cpu_job(&cpu_job)
 	}
 	if cpu_entries > 0 && mode == .Verify {
@@ -5212,9 +5293,9 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 	qwen4_vk_hybrid_elapsed(executor, combine_start, &executor.profile.combine_ns)
 	if cpu_entries > 0 {
 		if mode == .Prefill {
-			if cpu_thread != nil {
-				thread.destroy(cpu_thread)
-				cpu_thread = nil
+			if cpu_dispatched {
+				qwen4_vk_hybrid_batch_cpu_worker_wait(batch)
+				cpu_dispatched = false
 			}
 			if !cpu_job.ok {
 				return .Unsupported_Weights
