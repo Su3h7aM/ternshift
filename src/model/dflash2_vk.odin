@@ -57,6 +57,8 @@ DFlash2_Vk_Engine :: struct {
 	gemv, gemm:       [tensor.DType]string,
 	gemm64:           [tensor.DType]string,
 	gemm8, gemm16:    [tensor.DType]string,
+	gemm8_gate_up:    [tensor.DType]string,
+	gemm16_gate_up:   [tensor.DType]string,
 	gemv_m:           [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
 
 	caches:     []DFlash2_Vk_Cache,
@@ -84,11 +86,12 @@ DFlash2_Vk_Engine :: struct {
 	hp_readback:     ^vk.Buffer,
 	top16_readback:  ^vk.Buffer,
 
-	max_seq:      int,
-	conv_dim:     int,
-	vram_bytes:   u64,
-	weight_bytes: u64,
-	kv_bytes:     u64,
+	max_seq:           int,
+	conv_dim:          int,
+	vram_bytes:        u64,
+	weight_bytes:      u64,
+	kv_bytes:          u64,
+	mask_prepopulated: bool,
 }
 
 // dflash2_vk_init uploads all DFlash2 draft weights (preserving native matrix
@@ -221,6 +224,16 @@ dflash2_vk_init :: proc(
 
 	if err := dflash2_vk_alloc_state(&eng); err != .None {
 		return {}, false
+	}
+
+	if int(cfg.mask_token_id) >= 0 && int(cfg.mask_token_id) < cfg.vocab_size && len(weights.token_embd.data) > 0 {
+		stage := slice.from_ptr((^f32)(eng.stage.mapped), block_size * emb)
+		emb_view := weights.token_embd
+		cpu.embed_row(emb_view.data, emb_view.dtype, int(cfg.mask_token_id), emb, stage[emb:][:emb])
+		for row in 2 ..< block_size {
+			copy(stage[row * emb:][:emb], stage[emb:][:emb])
+		}
+		eng.mask_prepopulated = true
 	}
 
 	if !dflash2_vk_reset(&eng) {
@@ -437,12 +450,14 @@ dflash2_vk_draft :: proc(
 		return true
 	}
 
-	// 1. Embed [anchor_token, mask_token x (block_size-1)] into host-mapped staging.
+	// 1. Embed anchor_token into row 0 (mask rows 1..<block_size are pre-populated at init).
 	stage := slice.from_ptr((^f32)(eng.stage.mapped), block_size * emb)
 	emb_view := eng.weights.token_embd
 	cpu.embed_row(emb_view.data, emb_view.dtype, int(anchor_token), emb, stage[:emb])
-	for row in 1 ..< block_size {
-		cpu.embed_row(emb_view.data, emb_view.dtype, int(cfg.mask_token_id), emb, stage[row * emb:][:emb])
+	if !eng.mask_prepopulated {
+		for row in 1 ..< block_size {
+			cpu.embed_row(emb_view.data, emb_view.dtype, int(cfg.mask_token_id), emb, stage[row * emb:][:emb])
+		}
 	}
 
 	if dflash2_vk_begin(eng) != .None {
@@ -525,22 +540,28 @@ dflash2_vk_draft :: proc(
 		if dflash2_vk_dyn_conv(eng, eng.x, eng.kc, conv_base.ffn, eng.x_conv, block_size, 0, 0) != .None {
 			return false
 		}
-		if dflash2_vk_project(eng, eng.gate, layer.ffn_gate, eng.x_conv, block_size, barrier = false) != .None {
+		fused_gu, gu_err := dflash2_vk_gate_up(eng, eng.gate, layer.ffn_gate, layer.ffn_up, eng.x_conv, block_size)
+		if gu_err != .None {
 			return false
 		}
-		if dflash2_vk_project(eng, eng.up, layer.ffn_up, eng.x_conv, block_size, barrier = true) != .None {
-			return false
-		}
-		if ink_vk_cmd_dispatch(
-			eng.ctx,
-			&eng.arena,
-			&eng.command,
-			&eng.pipes["swiglu.spv"],
-			{eng.gate, eng.up, eng.gate},
-			{u32(swiglu_count)},
-			(swiglu_count + 63) / 64,
-		) != .None {
-			return false
+		if !fused_gu {
+			if dflash2_vk_project(eng, eng.gate, layer.ffn_gate, eng.x_conv, block_size, barrier = false) != .None {
+				return false
+			}
+			if dflash2_vk_project(eng, eng.up, layer.ffn_up, eng.x_conv, block_size, barrier = true) != .None {
+				return false
+			}
+			if ink_vk_cmd_dispatch(
+				eng.ctx,
+				&eng.arena,
+				&eng.command,
+				&eng.pipes["swiglu.spv"],
+				{eng.gate, eng.up, eng.gate},
+				{u32(swiglu_count)},
+				(swiglu_count + 63) / 64,
+			) != .None {
+				return false
+			}
 		}
 		if dflash2_vk_project(eng, eng.x, layer.ffn_down, eng.gate, block_size) != .None {
 			return false
@@ -771,13 +792,16 @@ dflash2_vk_kernels :: proc(eng: ^DFlash2_Vk_Engine, dtype: tensor.DType) -> vk.V
 		return .None
 	}
 	name: [96]u8
+	suffix := dtype == .Q4_K || dtype == .Q5_K ? "_reuse_header" : ""
 	eng.gemv[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
-	eng.gemm[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
-	eng.gemm64[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm64", dtype), 3, 5) or_return
+	eng.gemm[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm", dtype, suffix), 3, 5) or_return
+	eng.gemm64[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm64", dtype, suffix), 3, 5) or_return
 	#partial switch dtype {
 	case .Q4_K, .Q5_K, .Q6_K, .Q4_0, .Q8_0:
 		eng.gemm8[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm8", dtype), 3, 5) or_return
 		eng.gemm16[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm16", dtype), 3, 5) or_return
+		eng.gemm8_gate_up[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm8_gate_up", dtype), 4, 5) or_return
+		eng.gemm16_gate_up[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm16_gate_up", dtype), 4, 5) or_return
 	}
 	if dtype == .F32 {
 		return .None
@@ -1032,9 +1056,10 @@ dflash2_vk_project_raw_cmd :: proc(
 				groups = u32((rows + 63) / 64)
 				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm8[dtype]], ranges[:], params[:], int(groups), 1, barrier = barrier)
 			}
-			if tokens >= 9 && tokens <= 16 && eng.gemm16[dtype] != "" {
+			if tokens >= 9 && tokens <= 32 && eng.gemm16[dtype] != "" {
 				groups = u32((rows + 63) / 64)
-				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm16[dtype]], ranges[:], params[:], int(groups), 1, barrier = barrier)
+				tiles = u32((tokens + 15) / 16)
+				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm16[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
 			}
 		}
 		if eng.gemm64[dtype] != "" && u64(groups) * u64(tiles) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
@@ -1110,6 +1135,49 @@ dflash2_vk_project_cmd :: proc(
 		tokens,
 		barrier = barrier,
 	)
+}
+
+@(private)
+dflash2_vk_gate_up :: proc(
+	eng: ^DFlash2_Vk_Engine,
+	dst: ^vk.Buffer,
+	gate_view, up_view: Tensor_View,
+	src: ^vk.Buffer,
+	tokens: int,
+	barrier := true,
+) -> (handled: bool, err: vk.Vk_Error) {
+	if tokens < 6 || tokens > 32 ||
+	   gate_view.dtype != up_view.dtype ||
+	   gate_view.rows != up_view.rows ||
+	   gate_view.cols != up_view.cols ||
+	   gate_view.cols % 256 != 0 {
+		return false, .None
+	}
+	dtype := gate_view.dtype
+	key: string
+	groups_y: int
+	if tokens <= 8 {
+		key = eng.gemm8_gate_up[dtype]
+		groups_y = 1
+	} else {
+		key = eng.gemm16_gate_up[dtype]
+		groups_y = (tokens + 15) / 16
+	}
+	if key == "" {
+		return false, .None
+	}
+	gate_buf := dflash2_vk_weight(eng, gate_view)
+	up_buf := dflash2_vk_weight(eng, up_view)
+	ranges := [4]vk.Buffer_Range{
+		{buffer = gate_buf, offset = 0, size = gate_buf.size},
+		{buffer = up_buf, offset = 0, size = up_buf.size},
+		{buffer = src, offset = 0, size = src.size},
+		{buffer = dst, offset = 0, size = u64(tokens * gate_view.rows) * size_of(f32)},
+	}
+	params := [5]u32{u32(gate_view.rows), u32(gate_view.cols), u32(tokens), 0, 0}
+	groups_x := (gate_view.rows + 31) / 32
+	err = dflash2_vk_dispatch_ranges_cmd(eng, &eng.command, &eng.pipes[key], ranges[:], params[:], groups_x, groups_y, barrier = barrier)
+	return true, err
 }
 
 @(private)
