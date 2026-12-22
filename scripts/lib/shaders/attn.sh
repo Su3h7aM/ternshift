@@ -63,6 +63,10 @@ link_attn_variants attn_gqa_prefill_block_f32 prefill "$gqa_sbc" --feature=Prefi
 link_attn_variants attn_gqa_prefill_scope prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Scope "${kv_f16[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_prefill_scope_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Scope "${kv_f16[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_prefill_scope_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Scope "${kv_runtime[@]}" "${ext_none[@]}"
+# Tree-masked speculative verification (LFM3-DFlash2).
+link_attn_variants attn_gqa_prefill_tree prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Tree "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_tree_dim128 prefill "$gqa_sbc" --feature=PrefillSpec.Values=BeforeScore --feature=PrefillSpec.Width=Dim128 --feature=PrefillSpec.Mask=Tree "${kv_f16[@]}" "${ext_none[@]}"
+link_attn_variants attn_gqa_prefill_tree_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Tree "${kv_runtime[@]}" "${ext_none[@]}"
 link_attn_variants attn_gqa_prefill_rel_typed prefill "$gqa_sbc" --feature=PrefillSpec.Values=AfterScore --feature=PrefillSpec.Width=Runtime --feature=PrefillSpec.Mask=Causal "${kv_runtime[@]}" "${ext_rel[@]}"
 split3=(--feature=SplitGqa.Stage=Partition --feature=SplitGqa.Heads=Three)
 link_attn_variants attn_gqa_split_rel_gqa3 split_decode "$gqa_sbc" "${split3[@]}" "${kv_f16[@]}" "${ext_rel[@]}"
@@ -72,6 +76,8 @@ link_attn_variants attn_qsa main "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants attn_qsa_mask mask_attention "$SBC_DIR/attn_qsa.sbc"
 link_attn_variants qk_norm_rope main "$SBC_DIR/qk_norm_rope.sbc" "${kv_f16[@]}"
 link_attn_variants qk_norm_rope_typed main "$SBC_DIR/qk_norm_rope.sbc" "${kv_runtime[@]}"
+link_attn_variants qk_norm_rope_tree tree "$SBC_DIR/qk_norm_rope.sbc" "${kv_f16[@]}"
+link_attn_variants qk_norm_rope_tree_typed tree "$SBC_DIR/qk_norm_rope.sbc" "${kv_runtime[@]}"
 # Relative-bias GQA with sinks and clipped queries (Inkling2): prep clips Q and R
 # and stores K/V for the attn_gqa *_rel variants.
 link_attn_variants attn_rel_prep prep "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"

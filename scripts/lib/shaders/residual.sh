@@ -25,3 +25,5 @@ for entry in markov_gate logit_mix; do
   link_spv "dflash_${entry}.spv" --entry="$entry" --feature=subgroups::SubgroupSpec.Mode=Portable \
     "$SBC_DIR/dflash.sbc" "${NORM_LIBS[@]}"
 done
+link_spv dflash2_dyn_conv.spv --entry=dyn_conv --feature=subgroups::SubgroupSpec.Mode=Portable \
+  "$SBC_DIR/dflash.sbc" "${NORM_LIBS[@]}"

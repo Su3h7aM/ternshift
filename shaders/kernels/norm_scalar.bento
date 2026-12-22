@@ -136,3 +136,99 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	}
 }
+
+[[layout(.Std430)]]
+struct ShortconvTreeParams {
+	n_tokens: u32,
+	d_inner:  u32,
+	l_cache:  u32,
+}
+
+struct ShortconvTreeBindings {
+	[[immediate(0)]] pc:          ShortconvTreeParams,
+	[[storage(0)]]   bcx:         [array; _]f32,
+	[[storage(1)]]   conv_weight: [array; _]f32,
+	[[storage(2)]]   conv_state:  [array; _]f32,
+	[[storage(3)]]   out:         [array; _]f32,
+	[[storage(4)]]   parents:     [array; _]i32,
+}
+
+// shortconv_tree: non-mutating ShortConv over a rooted tree laid out in
+// topological order (parents[0] = -1, parents[n] in 0..<n).
+// Dispatch grid: (ceil(d_inner / 64), n_tokens, 1).
+[[stage(.Compute), workgroup_size(64)]]
+fn shortconv_tree(cs: ShortconvTreeBindings) with (wg: std::WorkGroup) {
+	let index = wg.id.x * 64 + wg.thread.id.x;
+	let token = wg.id.y;
+	let width = cs.pc.d_inner;
+	let l_cache = cs.pc.l_cache;
+	thread if index >= width || token >= cs.pc.n_tokens || l_cache == 0 {
+		return;
+	}
+	let taps = l_cache - 1;
+	let cur = token as i32;
+	let s_idx: u32 = 0;
+	let acc: f32 = 0.0;
+	for let k: u32 = 0; k < l_cache; k += 1 {
+		let tap = l_cache - 1 - k;
+		let val: f32 = 0.0;
+		if cur >= 0 {
+			let node = cur as u32;
+			let base = node * 3 * width + index;
+			val = cs.bcx[base] * cs.bcx[base + 2 * width];
+			cur = cs.parents[node];
+		} else {
+			if s_idx < taps {
+				val = cs.conv_state[(taps - 1 - s_idx) * width + index];
+			}
+			s_idx += 1;
+		}
+		acc = std::fma(val, cs.conv_weight[tap * width + index], acc);
+	}
+	let out_base = token * 3 * width + index;
+	cs.out[token * width + index] = acc * cs.bcx[out_base + width];
+}
+
+[[layout(.Std430)]]
+struct ShortconvCommitParams {
+	path_len: u32,
+	d_inner:  u32,
+	l_cache:  u32,
+}
+
+struct ShortconvCommitBindings {
+	[[immediate(0)]] pc:         ShortconvCommitParams,
+	[[storage(0)]]   bcx:        [array; _]f32,
+	[[storage(1)]]   conv_state: [array; _]f32,
+	[[storage(2)]]   path_nodes: [array; _]i32,
+}
+
+// shortconv_commit: advances conv_state in place along the accepted tree path
+// `path_nodes[0..<path_len]` (e.g. [0, v_1, ..., v_acc]).
+// Dispatch grid: (ceil(d_inner / 64), 1, 1).
+[[stage(.Compute), workgroup_size(64)]]
+fn shortconv_commit(cs: ShortconvCommitBindings) with (d: std::Dispatch) {
+	let index = d.thread.id.x;
+	let width = cs.pc.d_inner;
+	thread if index >= width || cs.pc.l_cache <= 1 {
+		return;
+	}
+	let taps = cs.pc.l_cache - 1;
+	let shift = cs.pc.path_len;
+	let old: [array; 8]f32;
+	for let j: u32 = 0; j < taps; j += 1 {
+		old[j] = cs.conv_state[j * width + index];
+	}
+	for let j: u32 = 0; j < taps; j += 1 {
+		let idx = j + shift;
+		let val: f32 = 0.0;
+		if idx < taps {
+			val = old[idx];
+		} else {
+			let node = cs.path_nodes[idx - taps] as u32;
+			let base = node * 3 * width + index;
+			val = cs.bcx[base] * cs.bcx[base + 2 * width];
+		}
+		cs.conv_state[j * width + index] = val;
+	}
+}

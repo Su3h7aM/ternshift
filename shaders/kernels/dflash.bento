@@ -119,3 +119,51 @@ fn logit_mix(cs: LogitBindings) with (d: std::Dispatch) {
 	}
 	cs.values[index] = value;
 }
+
+[[layout(.Std430)]]
+struct DynConvParams {
+	tokens:       u32,
+	width:        u32,
+	group_size:   u32,
+	side:         u32,
+	add_residual: u32,
+}
+
+struct DynConvBindings {
+	[[immediate(0)]] pc:   DynConvParams,
+	[[storage(0)]]   x:    [array; _]f32,
+	[[storage(1)]]   kc:   [array; _]f32,
+	[[storage(2)]]   base: [array; _]f32,
+	[[storage(3)]]   out:  [array; _]f32,
+}
+
+// dyn_conv: block-local 2-tap grouped dynamic conv around DFlash2 sublayers.
+// For token m = wg.id.y < tokens, channel i = wg.id.x * 64 + wg.thread.id.x < width,
+// groups = width / group_size, g = i / group_size:
+//   val  = (base[(side*2 + 0)*width + i] + kc[((m*2 + side)*2 + 0)*groups + g]) * x[m*width + i]
+//   m>0: += (base[(side*2 + 1)*width + i] + kc[((m*2 + side)*2 + 1)*groups + g]) * x[(m-1)*width + i]
+//   out[m*width + i] = (add_residual != 0) ? out[m*width + i] + val : val
+[[stage(.Compute), workgroup_size(64)]]
+fn dyn_conv(cs: DynConvBindings) with (wg: std::WorkGroup) {
+	let i = wg.id.x * 64 + wg.thread.id.x;
+	let m = wg.id.y;
+	thread if i >= cs.pc.width || m >= cs.pc.tokens {
+		return;
+	}
+	let width = cs.pc.width;
+	let groups = width / cs.pc.group_size;
+	let g = i / cs.pc.group_size;
+	let side = cs.pc.side;
+	let base_off = (side * 2) * width + i;
+	let kc_off = ((m * 2 + side) * 2) * groups + g;
+	let cur = m * width + i;
+	let val = (cs.base[base_off] + cs.kc[kc_off]) * cs.x[cur];
+	if m > 0 {
+		val = std::fma(cs.base[base_off + width] + cs.kc[kc_off + groups], cs.x[cur - width], val);
+	}
+	if cs.pc.add_residual != 0 {
+		cs.out[cur] = cs.out[cur] + val;
+	} else {
+		cs.out[cur] = val;
+	}
+}

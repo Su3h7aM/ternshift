@@ -1337,6 +1337,197 @@ lfm3_shortconv_matches_cpu :: proc(t: ^testing.T) {
 	lfm3_run_shortconv(t, 5, 0x4002)
 }
 
+@(test)
+lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
+	gpu, ok := lfm3_gpu_begin(
+		t,
+		SHORTCONV_TREE_SHADER,
+		SHORTCONV_TREE_BINDINGS,
+		u32(size_of(Shortconv_Tree_Params)),
+	)
+	if !ok {
+		return
+	}
+	defer lfm3_gpu_destroy(&gpu)
+
+	commit_pipe, commit_err := create_shortconv_commit_pipeline(&gpu.ctx)
+	if commit_err != .None {
+		testing.expectf(t, false, "create_shortconv_commit_pipeline failed: %v", commit_err)
+		return
+	}
+	defer destroy_compute_pipeline(&gpu.ctx, &commit_pipe)
+
+	d_inner :: 128
+	l_cache :: 5
+	taps :: l_cache - 1
+	// Tree: 0 -> 1 -> 3 -> 5, 0 -> 2 -> 4, 1 -> 6
+	parents := [?]i32{-1, 0, 0, 1, 2, 3, 1}
+	n_tokens :: 7
+	#assert(len(parents) == n_tokens)
+
+	channel_major := make([]f32, d_inner*l_cache)
+	defer delete(channel_major)
+	tap_major := make([]f32, d_inner*l_cache)
+	defer delete(tap_major)
+	lfm3_fill_random(channel_major, 0x5101)
+	cpu.shortconv_transpose_weight(tap_major, channel_major, d_inner, l_cache)
+
+	init_state := make([]f32, taps*d_inner)
+	defer delete(init_state)
+	lfm3_fill_random(init_state, 0x5102)
+
+	bcx := make([]f32, n_tokens*3*d_inner)
+	defer delete(bcx)
+	lfm3_fill_random(bcx, 0x5103)
+
+	buffer_bcx, bcx_ok := lfm3_upload_f32(t, &gpu.ctx, bcx)
+	if !bcx_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_bcx)
+	buffer_weight, weight_ok := lfm3_upload_f32(t, &gpu.ctx, tap_major)
+	if !weight_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_weight)
+	buffer_state, state_ok := lfm3_upload_f32(t, &gpu.ctx, init_state)
+	if !state_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_state)
+	zeros := make([]f32, n_tokens*d_inner)
+	defer delete(zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	if !out_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_out)
+	buffer_parents, parents_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(parents[:]))
+	if !parents_ok {
+		return
+	}
+	defer destroy_buffer(&gpu.ctx, &buffer_parents)
+
+	tree_params := Shortconv_Tree_Params {
+		n_tokens = u32(n_tokens),
+		d_inner  = u32(d_inner),
+		l_cache  = u32(l_cache),
+	}
+	if !lfm3_dispatch(
+		t,
+		&gpu,
+		[]^Buffer{&buffer_bcx, &buffer_weight, &buffer_state, &buffer_out, &buffer_parents},
+		&tree_params,
+		u32(size_of(tree_params)),
+		u32((d_inner+63)/64),
+		u32(n_tokens),
+		1,
+	) {
+		return
+	}
+
+	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, n_tokens*d_inner)
+	if !out_got_ok {
+		return
+	}
+	defer delete(out_got)
+
+	// Verify conv_state was not mutated by shortconv_tree.
+	state_after_tree, state_after_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_state, len(init_state))
+	if !state_after_ok {
+		return
+	}
+	defer delete(state_after_tree)
+	testing.expect(t, slice.equal(state_after_tree, init_state), "shortconv_tree must not mutate state")
+
+	// Reference: run sequential CPU shortconv along every root-to-node path.
+	state_ref := make([]f32, len(init_state))
+	defer delete(state_ref)
+	path_bcx := make([]f32, n_tokens*3*d_inner)
+	defer delete(path_bcx)
+	path_out := make([]f32, n_tokens*d_inner)
+	defer delete(path_out)
+	out_ref := make([]f32, n_tokens*d_inner)
+	defer delete(out_ref)
+	path_buf: [n_tokens]i32
+	for node in 0 ..< n_tokens {
+		plen := 0
+		for cur := i32(node); cur >= 0; cur = parents[cur] {
+			path_buf[plen] = cur
+			plen += 1
+		}
+		for i in 0 ..< plen/2 {
+			path_buf[i], path_buf[plen-1-i] = path_buf[plen-1-i], path_buf[i]
+		}
+		for step in 0 ..< plen {
+			src := int(path_buf[step])
+			copy(path_bcx[step*3*d_inner:(step+1)*3*d_inner], bcx[src*3*d_inner:(src+1)*3*d_inner])
+		}
+		copy(state_ref, init_state)
+		cpu.shortconv_prefill(state_ref, tap_major, path_bcx[:plen*3*d_inner], path_out[:plen*d_inner], plen, d_inner, l_cache)
+		copy(out_ref[node*d_inner:(node+1)*d_inner], path_out[(plen-1)*d_inner:plen*d_inner])
+	}
+	lfm3_expect_close(t, out_got, out_ref, 1e-4, "shortconv_tree out")
+
+	// Verify shortconv_commit on a short path (shift < taps) then a long path (shift >= taps).
+	commit_state_ref := make([]f32, len(init_state))
+	defer delete(commit_state_ref)
+	copy(commit_state_ref, init_state)
+	for path in ([][]i32{[]i32{0, 1}, []i32{0, 1, 3, 5, 6}}) {
+		for step in 0 ..< len(path) {
+			src := int(path[step])
+			copy(path_bcx[step*3*d_inner:(step+1)*3*d_inner], bcx[src*3*d_inner:(src+1)*3*d_inner])
+		}
+		cpu.shortconv_prefill(commit_state_ref, tap_major, path_bcx[:len(path)*3*d_inner], path_out[:len(path)*d_inner], len(path), d_inner, l_cache)
+
+		path_gpu, path_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(path))
+		if !path_ok {
+			return
+		}
+		commit_set, set_err := allocate_descriptor_set(&gpu.ctx, &commit_pipe)
+		if set_err != .None {
+			destroy_buffer(&gpu.ctx, &path_gpu)
+			testing.expectf(t, false, "allocate_descriptor_set failed: %v", set_err)
+			return
+		}
+		if upd_err := update_descriptor_buffers(&gpu.ctx, commit_set, []^Buffer{&buffer_bcx, &buffer_state, &path_gpu}); upd_err != .None {
+			destroy_buffer(&gpu.ctx, &path_gpu)
+			testing.expectf(t, false, "update_descriptor_buffers failed: %v", upd_err)
+			return
+		}
+		cmd, cmd_err := cmd_begin(&gpu.ctx)
+		if cmd_err != .None {
+			destroy_buffer(&gpu.ctx, &path_gpu)
+			testing.expectf(t, false, "cmd_begin failed: %v", cmd_err)
+			return
+		}
+		cmd_bind_pipeline(&cmd, &commit_pipe)
+		vk_set := commit_set
+		vulkan.CmdBindDescriptorSets(cmd.buffer, .COMPUTE, cmd.layout, 0, 1, &vk_set, 0, nil)
+		cparams := Shortconv_Commit_Params {
+			path_len = u32(len(path)),
+			d_inner  = u32(d_inner),
+			l_cache  = u32(l_cache),
+		}
+		cmd_push_constants(&cmd, &commit_pipe, &cparams, u32(size_of(cparams)))
+		cmd_dispatch(&cmd, u32((d_inner+63)/64), 1, 1)
+		cmd_barrier_host_read(&cmd)
+		submit_err := cmd_end_and_submit(&cmd)
+		destroy_buffer(&gpu.ctx, &path_gpu)
+		if submit_err != .None {
+			testing.expectf(t, false, "shortconv_commit submit failed: %v", submit_err)
+			return
+		}
+
+		state_got, got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_state, len(init_state))
+		if !got_ok {
+			return
+		}
+		lfm3_expect_close(t, state_got, commit_state_ref, 1e-4, "shortconv_commit state")
+		delete(state_got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // SwiGLU
 // ---------------------------------------------------------------------------

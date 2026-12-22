@@ -102,3 +102,85 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), head_dim, lane, cs.pc.kv_type_v, true);
 	}
 }
+
+struct TreeBindings {
+	[[immediate(0)]] pc:           Params,
+	[[storage(0)]]   q:            [array; _]f32,
+	[[storage(1)]]   k:            [array; _]f32,
+	[[storage(2)]]   v:            [array; _]f32,
+	[[storage(3)]]   q_norm:       [array; _]f32,
+	[[storage(4)]]   k_norm:       [array; _]f32,
+	[[storage(5)]]   rope_factors: [array; _]f32,
+	[[storage(6)]]   k_cache:      [array; _]u32,
+	[[storage(7)]]   v_cache:      [array; _]u32,
+	[[storage(8)]]   depths:       [array; _]u32,
+}
+
+// tree: identical to main, except RoPE uses pos_base + depths[token] while
+// KV-cache stores use slot pos_base + token (decoupled for tree verification).
+[[stage(.Compute), workgroup_size(64)]]
+fn tree(cs: TreeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let red_scratch: workgroup [array; 64]f32;
+	let row: workgroup [array; 256]f32;
+	let value_row: workgroup [array; 256]f32;
+
+	let lane = wg.thread.id.x;
+	let heads_per_token = cs.pc.n_head + cs.pc.n_head_kv;
+	let token = wg.id.x / heads_per_token;
+	let slot = wg.id.x % heads_per_token;
+	workgroup if token >= cs.pc.n_tokens {
+		return;
+	}
+	let rope_pos = cs.pc.pos_base + cs.depths[token];
+	let cache_pos = cs.pc.pos_base + token;
+	let is_q = slot < cs.pc.n_head;
+	let head_dim = cs.pc.head_dim;
+
+	let row_base: u32 = 0;
+	workgroup if is_q {
+		row_base = (token * cs.pc.n_head + slot) * head_dim;
+	} else {
+		row_base = (token * cs.pc.n_head_kv + (slot - cs.pc.n_head)) * head_dim;
+	}
+
+	workgroup if is_q {
+		attn_core::normalize_qk(&cs.q, &cs.q_norm, &row, &red_scratch, row_base, head_dim, lane, cs.pc.eps);
+	} else {
+		attn_core::normalize_qk(&cs.k, &cs.k_norm, &row, &red_scratch, row_base, head_dim, lane, cs.pc.eps);
+	}
+
+	let half_rot = cs.pc.n_rot >> 1;
+	for let j: u32 = lane; j < half_rot; j += 64 {
+		let theta = rope::angle(rope_pos, j, cs.pc.n_rot, cs.pc.freq_base);
+		if cs.pc.has_factors != 0 {
+			theta = theta / cs.rope_factors[j];
+		}
+		let rotated = rope::rotate_pair(row[j], row[j + half_rot], theta);
+		row[j] = rotated.x;
+		row[j + half_rot] = rotated.y;
+	}
+	subgroups::wg_barrier();
+
+	workgroup if is_q {
+		for let i: u32 = lane; i < head_dim; i += 64 {
+			cs.q[row_base + i] = row[i];
+		}
+		return;
+	}
+
+	let kv_head = slot - cs.pc.n_head;
+	let cache_row = attn_core::kv_row(cache_pos, cs.pc.kv_ring_mask);
+	const if attn_core::KvSpec.Key == .F16 && attn_core::KvSpec.Value == .F16 {
+		let cache_base = cache_row * (cs.pc.n_head_kv * head_dim) + kv_head * head_dim;
+		attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row, &cs.v, cache_base, row_base, head_dim, lane, true);
+	} else {
+		for let i: u32 = lane; i < head_dim; i += 64 {
+			value_row[i] = cs.v[row_base + i];
+		}
+		subgroups::wg_barrier();
+		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, cs.pc.kv_type_k, cs.pc.n_head_kv, kv_head, head_dim);
+		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, cs.pc.kv_type_v, cs.pc.n_head_kv, kv_head, head_dim);
+		attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &row, attn_core::kv_head_word(k_layout, cache_row), head_dim, lane, cs.pc.kv_type_k, true);
+		attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, cache_row), head_dim, lane, cs.pc.kv_type_v, true);
+	}
+}

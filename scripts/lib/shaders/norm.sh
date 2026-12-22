@@ -15,6 +15,10 @@ for pair in Add:vec_add SwiGLU:swiglu Conv:shortconv; do
 done
 link_spv_variants norm_dual_embedding --entry=main \
   "$SBC_DIR/norm_scalar.sbc" "$QUANT_SBC" "${NORM_LIBS[@]}"
+for entry in shortconv_tree shortconv_commit; do
+  link_spv "${entry}.spv" --entry="$entry" --feature=subgroups::SubgroupSpec.Mode=Portable \
+    "$SBC_DIR/norm_scalar.sbc" "$QUANT_SBC" "${NORM_LIBS[@]}"
+done
 
 compile_kernel hc
 link_spv_variants hc --entry=stage "$SBC_DIR/hc.sbc" "${NORM_LIBS[@]}"
