@@ -140,39 +140,6 @@ export fn load_unaligned4(words: &storage [array; _]u32, base: u32, shift: u32) 
 	};
 }
 
-// Four words at a 2-byte-aligned byte offset: five word loads and a funnel
-// (`shift` is 0 or 16), no branch, never reads past the 16-byte payload.
-export fn load_unaligned4_safe(words: &storage [array; _]u32, base: u32, shift: u32) -> u32x4 {
-	let packed = load_u32x4(words, base);
-	let last = words[base + 3 + (shift >> 4)];
-	return u32x4 {
-		funnel_u32(packed.x, packed.y, shift),
-		funnel_u32(packed.y, packed.z, shift),
-		funnel_u32(packed.z, packed.w, shift),
-		funnel_u32(packed.w, last, shift),
-	};
-}
-
-// Four words at an arbitrary byte offset: five word loads and a funnel,
-// no branch, never reads past the 16-byte payload.
-fn load_unaligned4_byte_safe(words: &storage [array; _]u32, byte_off: u32) -> u32x4 {
-	let qw = byte_off >> 2;
-	let qs = (byte_off & 3) * 8;
-	let r0 = words[qw];
-	let r1 = words[qw + 1];
-	let r2 = words[qw + 2];
-	let r3 = words[qw + 3];
-	let r4 = words[qw + 3 + (qs == 0 ? 0 : 1)];
-	let mask: u32 = qs == 0 ? 0 : 0xffffffff;
-	let rs = (32 - qs) & 31;
-	return u32x4 {
-		(r0 >> qs) | ((r1 << rs) & mask),
-		(r1 >> qs) | ((r2 << rs) & mask),
-		(r2 >> qs) | ((r3 << rs) & mask),
-		(r3 >> qs) | ((r4 << rs) & mask),
-	};
-}
-
 // Two words at a 2-byte-aligned byte offset: three word loads and a funnel
 // (`shift` is 0 or 16), no branch.
 export fn load_unaligned2(words: &storage [array; _]u32, base: u32, shift: u32) -> u32x2 {
@@ -1271,11 +1238,16 @@ struct Q3KScales {
 
 fn load_q3_k_scales(weights: &storage [array; _]u32, bbase: u32) -> Q3KScales {
 	let base = (bbase + 96) >> 2;
-	let shift = (bbase & 2) * 8;
 	let w = load_u32x4(weights, base);
+	if (bbase & 2) == 0 {
+		return Q3KScales {
+			.packed = u32x3 { w.x, w.y, w.z },
+			.d = std::unpack_half2x16(w.w).x,
+		};
+	}
 	return Q3KScales {
-		.packed = u32x3 { funnel_u32(w.x, w.y, shift), funnel_u32(w.y, w.z, shift), funnel_u32(w.z, w.w, shift) },
-		.d = std::unpack_half2x16(w.w >> shift).x,
+		.packed = u32x3 { (w.x >> 16) | (w.y << 16), (w.y >> 16) | (w.z << 16), (w.z >> 16) | (w.w << 16) },
+		.d = std::unpack_half2x16(w.w >> 16).x,
 	};
 }
 
@@ -1302,14 +1274,33 @@ fn q3_k_scale_pair(scales: Q3KScales, u: u32) -> f32x2 {
 	return f32x2 { ((six0 as i32) - 32) as f32, ((six1 as i32) - 32) as f32 } * scales.d;
 }
 
-fn q3_k_value4(packed: u32, hmask: u32, shift: u32, bit: u32) -> f32x4 {
-	let qh = ((packed >> shift) & 0x03030303) | (((hmask >> bit) & 0x01010101) << 2);
-	return unpack_u8x4(qh) - f32x4 { 4.0, 4.0, 4.0, 4.0 };
+fn q3_k_u8x4(packed: u32, hmask: u32, shift: u32, bit: u32) -> u32 {
+	return ((packed >> shift) & 0x03030303) | (((hmask >> bit) & 0x01010101) << 2);
 }
 
-fn q3_k_u8x4(packed: u32, hmask: u32, shift: u32, bit: u32) -> f32x4 {
-	let qh = ((packed >> shift) & 0x03030303) | (((hmask >> bit) & 0x01010101) << 2);
-	return unpack_u8x4(qh);
+fn q3_k_value4(packed: u32, hmask: u32, shift: u32, bit: u32) -> f32x4 {
+	let u = ((packed >> shift) & 0x03030303) | (((~hmask >> bit) & 0x01010101) << 2);
+	let s = u as i32;
+	return f32x4 {
+		std::bitfield_extract(s, 0, 3) as f32,
+		std::bitfield_extract(s, 8, 3) as f32,
+		std::bitfield_extract(s, 16, 3) as f32,
+		std::bitfield_extract(s, 24, 3) as f32,
+	};
+}
+
+fn q3_k_stage_word(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32, q: u32, h: u32, shift: u32, bit: u32,
+	scale: f32, bias: f32,
+) {
+	let v = std::fma(
+		unpack_u8x4(q3_k_u8x4(q, h, shift, bit)),
+		f32x4 { scale, scale, scale, scale },
+		f32x4 { bias, bias, bias, bias },
+	);
+	tile[slot] = v.xy;
+	tile[slot + 1] = v.zw;
 }
 
 // Q2_K blocks are 84 bytes, so every field is word aligned: the 16 quant bytes
@@ -1349,10 +1340,9 @@ export fn dot_q2_k_32(
 	return acc + folded.x + folded.y;
 }
 
-// Q3_K blocks are 110 bytes, so a block is only 2-byte aligned. Load all 32
-// quant bytes and all 32 high-bit mask bytes as contiguous funnelled words
-// (16 aligned or 18 unaligned word loads instead of 24), hoist `-4 * sum(x)`
-// out of each 16-element half, and decode the two scales once per slice.
+// Q3_K blocks are 110 bytes, so a block is only 2-byte aligned. The quants and
+// the high-bit mask load as funnelled u32x4 (`(bbase & 2) * 8` shift, no
+// branch) and the scales as one 14-byte header per unit.
 export fn dot_q3_k_32(
 	weights: &storage [array; _]u32,
 	bbase: u32,
@@ -1365,42 +1355,23 @@ export fn dot_q3_k_32(
 	let bit = unit & 7;
 	let funnel = (bbase & 2) * 8;
 	let word = bbase >> 2;
-	let q_base = word + 8 + n * 8;
-	let h_base = word;
-	let q0 = weights[q_base];
-	let q1 = weights[q_base + 1];
-	let q2 = weights[q_base + 2];
-	let q3 = weights[q_base + 3];
-	let q4 = weights[q_base + 4];
-	let q5 = weights[q_base + 5];
-	let q6 = weights[q_base + 6];
-	let q7 = weights[q_base + 7];
-	let q8 = weights[q_base + 7 + (funnel >> 4)];
-	let h0 = weights[h_base];
-	let h1 = weights[h_base + 1];
-	let h2 = weights[h_base + 2];
-	let h3 = weights[h_base + 3];
-	let h4 = weights[h_base + 4];
-	let h5 = weights[h_base + 5];
-	let h6 = weights[h_base + 6];
-	let h7 = weights[h_base + 7];
-	let h8 = weights[h_base + 7 + (funnel >> 4)];
-	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
-	let lo = std::dot(q3_k_u8x4(funnel_u32(q0, q1, funnel), funnel_u32(h0, h1, funnel), shift, bit), x[0]);
-	lo += std::dot(q3_k_u8x4(funnel_u32(q1, q2, funnel), funnel_u32(h1, h2, funnel), shift, bit), x[1]);
-	lo += std::dot(q3_k_u8x4(funnel_u32(q2, q3, funnel), funnel_u32(h2, h3, funnel), shift, bit), x[2]);
-	lo += std::dot(q3_k_u8x4(funnel_u32(q3, q4, funnel), funnel_u32(h3, h4, funnel), shift, bit), x[3]);
-	let lo_x = std::dot(x[0] + x[1] + x[2] + x[3], one);
-	let hi = std::dot(q3_k_u8x4(funnel_u32(q4, q5, funnel), funnel_u32(h4, h5, funnel), shift, bit), x[4]);
-	hi += std::dot(q3_k_u8x4(funnel_u32(q5, q6, funnel), funnel_u32(h5, h6, funnel), shift, bit), x[5]);
-	hi += std::dot(q3_k_u8x4(funnel_u32(q6, q7, funnel), funnel_u32(h6, h7, funnel), shift, bit), x[6]);
-	hi += std::dot(q3_k_u8x4(funnel_u32(q7, q8, funnel), funnel_u32(h7, h8, funnel), shift, bit), x[7]);
-	let hi_x = std::dot(x[4] + x[5] + x[6] + x[7], one);
+	let lo: f32 = 0.0;
+	let hi: f32 = 0.0;
+	const for let w: u32 = 0; w < 4; w += 2 {
+		let q = load_unaligned2(weights, word + 8 + n * 8 + w, funnel);
+		let h = load_unaligned2(weights, word + w, funnel);
+		lo += std::dot(q3_k_value4(q.x, h.x, shift, bit), x[w]) + std::dot(q3_k_value4(q.y, h.y, shift, bit), x[w + 1]);
+	}
+	const for let w: u32 = 0; w < 4; w += 2 {
+		let q = load_unaligned2(weights, word + 12 + n * 8 + w, funnel);
+		let h = load_unaligned2(weights, word + 4 + w, funnel);
+		hi += std::dot(q3_k_value4(q.x, h.x, shift, bit), x[w + 4]) + std::dot(q3_k_value4(q.y, h.y, shift, bit), x[w + 5]);
+	}
 	// The unit's two scales share one low-nibble byte pair and one high-bit
 	// byte; the f16 d sits in the same last word.
 	let header = load_q3_k_scales(weights, bbase);
 	let sc = q3_k_scale_pair(header, bit);
-	return acc + std::fma(sc.x, std::fma(-4.0, lo_x, lo), sc.y * std::fma(-4.0, hi_x, hi));
+	return acc + std::fma(sc.x, lo, sc.y * hi);
 }
 
 export fn stage_q2_k_32(
@@ -1439,26 +1410,46 @@ export fn stage_q3_k_32(
 	unit: u32,
 ) {
 	let n = (unit & 7) >> 2;
-	let j = unit & 3;
-	let shift = j * 2;
+	let shift = (unit & 3) * 2;
 	let bit = unit & 7;
 	let header = load_q3_k_scales(weights, bbase);
 	let sc = q3_k_scale_pair(header, bit);
-	let funnel = (bbase & 2) * 8;
+	let dl0 = sc.x;
+	let dl1 = sc.y;
+	let b0 = dl0 * -4.0;
+	let b1 = dl1 * -4.0;
 	let word = bbase >> 2;
-	let lo_q = load_unaligned4_safe(weights, word + 8 + n * 8, funnel);
-	let hi_q = load_unaligned4_safe(weights, word + 12 + n * 8, funnel);
-	let lo_h = load_unaligned4_safe(weights, word, funnel);
-	let hi_h = load_unaligned4_safe(weights, word + 4, funnel);
-	let scale0 = f32x4 { sc.x, sc.x, sc.x, sc.x };
-	let scale1 = f32x4 { sc.y, sc.y, sc.y, sc.y };
-	const for let w: u32 = 0; w < 4; w += 1 {
-		let lo = q3_k_value4(lo_q[w], lo_h[w], shift, bit) * scale0;
-		let hi = q3_k_value4(hi_q[w], hi_h[w], shift, bit) * scale1;
-		tile[slot + w * 2] = lo.xy;
-		tile[slot + w * 2 + 1] = lo.zw;
-		tile[slot + 8 + w * 2] = hi.xy;
-		tile[slot + 8 + w * 2 + 1] = hi.zw;
+	let q_base = word + 8 + n * 8;
+	if (bbase & 2) == 0 {
+		// 4-byte aligned block: direct u32x4 loads, zero funnel ops, lo freed before hi.
+		let q_lo = load_u32x4(weights, q_base);
+		let h_lo = load_u32x4(weights, word);
+		q3_k_stage_word(tile, slot,     q_lo.x, h_lo.x, shift, bit, dl0, b0);
+		q3_k_stage_word(tile, slot + 2, q_lo.y, h_lo.y, shift, bit, dl0, b0);
+		q3_k_stage_word(tile, slot + 4, q_lo.z, h_lo.z, shift, bit, dl0, b0);
+		q3_k_stage_word(tile, slot + 6, q_lo.w, h_lo.w, shift, bit, dl0, b0);
+		let q_hi = load_u32x4(weights, q_base + 4);
+		let h_hi = load_u32x4(weights, word + 4);
+		q3_k_stage_word(tile, slot + 8,  q_hi.x, h_hi.x, shift, bit, dl1, b1);
+		q3_k_stage_word(tile, slot + 10, q_hi.y, h_hi.y, shift, bit, dl1, b1);
+		q3_k_stage_word(tile, slot + 12, q_hi.z, h_hi.z, shift, bit, dl1, b1);
+		q3_k_stage_word(tile, slot + 14, q_hi.w, h_hi.w, shift, bit, dl1, b1);
+	} else {
+		// 2-byte aligned block: 9 words per stream with zero overlap and constant shift 16.
+		let q0 = load_u32x4(weights, q_base);
+		let h0 = load_u32x4(weights, word);
+		let q4 = weights[q_base + 4];
+		let h4 = weights[word + 4];
+		q3_k_stage_word(tile, slot,     (q0.x >> 16) | (q0.y << 16), (h0.x >> 16) | (h0.y << 16), shift, bit, dl0, b0);
+		q3_k_stage_word(tile, slot + 2, (q0.y >> 16) | (q0.z << 16), (h0.y >> 16) | (h0.z << 16), shift, bit, dl0, b0);
+		q3_k_stage_word(tile, slot + 4, (q0.z >> 16) | (q0.w << 16), (h0.z >> 16) | (h0.w << 16), shift, bit, dl0, b0);
+		q3_k_stage_word(tile, slot + 6, (q0.w >> 16) | (q4 << 16),   (h0.w >> 16) | (h4 << 16),   shift, bit, dl0, b0);
+		let q5 = load_u32x4(weights, q_base + 5);
+		let h5 = load_u32x4(weights, word + 5);
+		q3_k_stage_word(tile, slot + 8,  (q4 >> 16)   | (q5.x << 16), (h4 >> 16)   | (h5.x << 16), shift, bit, dl1, b1);
+		q3_k_stage_word(tile, slot + 10, (q5.x >> 16) | (q5.y << 16), (h5.x >> 16) | (h5.y << 16), shift, bit, dl1, b1);
+		q3_k_stage_word(tile, slot + 12, (q5.y >> 16) | (q5.z << 16), (h5.y >> 16) | (h5.z << 16), shift, bit, dl1, b1);
+		q3_k_stage_word(tile, slot + 14, (q5.z >> 16) | (q5.w << 16), (h5.z >> 16) | (h5.w << 16), shift, bit, dl1, b1);
 	}
 }
 
@@ -1552,26 +1543,50 @@ struct Iq2SSub {
 }
 
 fn load_iq2_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2SSub {
-	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+	let d_word = weights[bbase >> 2];
 	let payload = (bbase + 2) >> 2;
 	let base = payload + ib32;
-	let first = weights[base];
-	let second = weights[base + 1];
-	let aligned = (bbase & 2) != 0;
 	let signs = payload + 8 + ib32;
-	let s_first = weights[signs];
-	let s_second = weights[signs + 1];
-	let qs4 = aligned ? first : (first >> 16) | (second << 16);
-	let sg4 = aligned ? s_first : (s_first >> 16) | (s_second << 16);
-	let qh = read_u8(weights, bbase + 66 + ib32);
-	let sc = read_u8(weights, bbase + 74 + ib32);
+	let d: f32;
+	let qs4: u32;
+	let sg4: u32;
+	let qh: u32;
+	let sc: u32;
+	if (bbase & 2) != 0 {
+		// bbase + 2 is 4-byte aligned: single direct loads, zero extra words or funnels.
+		d = std::unpack_half2x16(d_word >> 16).x * 0.125;
+		qs4 = weights[base];
+		sg4 = weights[signs];
+		let bs = (ib32 & 3) * 8;
+		let w4 = ib32 >> 2;
+		qh = (weights[payload + 16 + w4] >> bs) & 0xff;
+		sc = (weights[payload + 18 + w4] >> bs) & 0xff;
+	} else {
+		// bbase is 4-byte aligned: constant shift 16 funnel and shared byte shift for qh/sc.
+		d = std::unpack_half2x16(d_word).x * 0.125;
+		qs4 = (weights[base] >> 16) | (weights[base + 1] << 16);
+		sg4 = (weights[signs] >> 16) | (weights[signs + 1] << 16);
+		let off = ib32 + 2;
+		let bs = (off & 3) * 8;
+		let w4 = off >> 2;
+		let w0 = bbase >> 2;
+		qh = (weights[w0 + 16 + w4] >> bs) & 0xff;
+		sc = (weights[w0 + 18 + w4] >> bs) & 0xff;
+	}
 	return Iq2SSub {
-		.db0 = d * (0.5 + ((sc & 0x0f) as f32)) * 0.25,
-		.db1 = d * (0.5 + ((sc >> 4) as f32)) * 0.25,
+		.db0 = d * (((sc & 0x0f) * 2 + 1) as f32),
+		.db1 = d * (((sc >> 4) * 2 + 1) as f32),
 		.qs4 = qs4,
 		.sg4 = sg4,
 		.qh = qh,
 	};
+}
+
+fn decode_iq2_s_8_const(sub: Iq2SSub, iq_grid: &workgroup [array; const N]u32, const l: u32) -> Pair4 {
+	let ql = l == 3 ? (sub.qs4 >> 24) : ((sub.qs4 >> (8 * l)) & 0xff);
+	let gi = (ql | ((sub.qh << (8 - 2 * l)) & 0x300)) * 2;
+	let signs = l == 3 ? (sub.sg4 >> 24) : ((sub.sg4 >> (8 * l)) & 0xff);
+	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
 }
 
 fn decode_iq2_s_8(sub: Iq2SSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
@@ -1589,10 +1604,10 @@ export fn dot_iq2_s_32(
 	let sub = load_iq2_s_sub(weights, bbase, ib32);
 	let s0: f32 = 0.0;
 	let s1: f32 = 0.0;
-	for let l: u32 = 0; l < 4; l += 1 {
-		let p = decode_iq2_s_8(sub, iq_grid, l);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		let p = decode_iq2_s_8_const(sub, iq_grid, l);
 		let dp = std::dot(p.v0, x[2 * l]) + std::dot(p.v1, x[2 * l + 1]);
-		if l < 2 { s0 += dp; } else { s1 += dp; }
+		const if l < 2 { s0 += dp; } else { s1 += dp; }
 	}
 	return std::fma(sub.db1, s1, std::fma(sub.db0, s0, acc));
 }
@@ -1605,7 +1620,25 @@ export fn stage_iq2_s_32(
 	bbase: u32, ib32: u32,
 	first: u32, count: u32,
 ) {
+	if count == 1 {
+		let d = std::unpack_half2x16(read_u16_even(weights, bbase)).x * 0.125;
+		let ql = read_u8(weights, bbase + 2 + ib32 * 4 + first);
+		let signs = read_u8(weights, bbase + 34 + ib32 * 4 + first);
+		let qh = read_u8(weights, bbase + 66 + ib32);
+		let sc = read_u8(weights, bbase + 74 + ib32);
+		let sc_nib = first < 2 ? (sc & 0x0f) : (sc >> 4);
+		let db = d * ((sc_nib * 2 + 1) as f32);
+		let gi = (ql | ((qh << (8 - 2 * first)) & 0x300)) * 2;
+		stage_pair(tile_w, slot + first * 4, db, signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs));
+		return;
+	}
 	let sub = load_iq2_s_sub(weights, bbase, ib32);
+	if first == 0 && count == 4 {
+		const for let l: u32 = 0; l < 4; l += 1 {
+			stage_pair(tile_w, slot + l * 4, l < 2 ? sub.db0 : sub.db1, decode_iq2_s_8_const(sub, iq_grid, l));
+		}
+		return;
+	}
 	for let l: u32 = first; l < first + count; l += 1 {
 		stage_pair(tile_w, slot + l * 4, l < 2 ? sub.db0 : sub.db1, decode_iq2_s_8(sub, iq_grid, l));
 	}
@@ -2311,7 +2344,7 @@ export fn decode_grid_fragment(
 	} else const if FMT == .IQ2_XS {
 		return decode_iq2_xs_code(grid, unit.iq2_xs[fragment >> 1] >> ((fragment & 1) * 16));
 	} else const if FMT == .IQ2_S {
-		return decode_iq2_s_8(unit.iq2_s, grid, fragment);
+		return decode_iq2_s_8_const(unit.iq2_s, grid, fragment);
 	} else const if FMT == .IQ1_S {
 		return decode_iq1_s_8(unit.iq1_s, grid, fragment);
 	} else const if FMT == .IQ1_M {
@@ -2418,168 +2451,75 @@ const FP4_VALUES: [array; 16]f32 = [array; 16]f32 {
 	0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
 	0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
 };
-const POW3: [array; 5]u32 = [array; 5]u32 { 1, 3, 9, 27, 81 };
-// Base-3 trit recurrence over 4 bytes packed in a u32: split into even/odd
-// byte pairs so each lane has 16 bits of headroom (max 255 * 81 = 0x50af,
-// zero carry across lanes) and advance by `* 3` per trit (2 ops / 4 trits).
-struct Ptq1WordState {
-	even: u32,
-	odd:  u32,
+// Per-(code, used) step multipliers for PTQ1_S (4 codes x 0..4 non-zero trits per 4-weight group).
+const PTQ1_S_STEP_TABLE: [array; 20]f32 = [array; 20]f32 {
+	0.5212848, 0.5212848, 0.66149724, 0.7236136, 0.7606424,
+	0.89164203, 0.89164203, 0.92337936, 0.9374395, 0.94582105,
+	1.310256, 1.310256, 1.2193841, 1.1791264, 1.155128,
+	1.8389428, 1.8389428, 1.5932221, 1.4843639, 1.4194714,
+};
+
+// Parallel base-3 digit extraction for 4 packed bytes in a u32.
+// Even bytes (0, 2) occupy the low/high 16-bit lanes of `.x`; odd bytes (1, 3) occupy `.y`.
+// For any byte b in 0..255 and power p in {1, 3, 9, 27, 81}, b * p <= 20655 < 65536
+// (no carry between 16-bit lanes), and ((b * p) & 0xff) * 3 <= 765 < 1024 (trit in [9:8]).
+fn trit_init_eo(packed: u32, p: u32) -> u32x2 {
+	let lo = ((packed & 0x00ff00ff) * p) & 0x00ff00ff;
+	let hi = (((packed >> 8) & 0x00ff00ff) * p) & 0x00ff00ff;
+	return u32x2 { lo * 3, hi * 3 };
 }
 
-struct Ptq1Step {
-	trits: u32x4,
-	state: Ptq1WordState,
+fn trit_next_eo(eo: u32x2) -> u32x2 {
+	return u32x2 { (eo.x & 0x00ff00ff) * 3, (eo.y & 0x00ff00ff) * 3 };
 }
 
-fn ptq1_word_init(word: u32, pow3: u32) -> Ptq1WordState {
-	return Ptq1WordState {
-		.even = ((word & 0x00ff00ff) * pow3) & 0x00ff00ff,
-		.odd  = (((word >> 8) & 0x00ff00ff) * pow3) & 0x00ff00ff,
+fn trit_u32x4(eo: u32x2) -> u32x4 {
+	return u32x4 { (eo.x >> 8) & 3, (eo.y >> 8) & 3, eo.x >> 24, eo.y >> 24 };
+}
+
+fn trit_f32x4(eo: u32x2) -> f32x4 {
+	return f32x4 {
+		(((eo.x >> 8) & 3) as f32) - 1.0,
+		(((eo.y >> 8) & 3) as f32) - 1.0,
+		((eo.x >> 24) as f32) - 1.0,
+		((eo.y >> 24) as f32) - 1.0,
 	};
 }
 
-fn ptq1_word_next(s: Ptq1WordState) -> Ptq1Step {
-	let ev3 = s.even * 3;
-	let od3 = s.odd * 3;
-	return Ptq1Step {
-		.trits = u32x4 {
-			(ev3 >> 8) & 3,
-			(od3 >> 8) & 3,
-			ev3 >> 24,
-			od3 >> 24,
-		},
-		.state = Ptq1WordState {
-			.even = ev3 & 0x00ff00ff,
-			.odd  = od3 & 0x00ff00ff,
-		},
-	};
-}
-
-// Decode all 32 raw trit codes (0, 1, 2 -> -1, 0, +1) for slice 0..3 of a
-// 4-byte-aligned PTQ1_0 (28 B) or PTQ1_S (36 B) block starting at word_base.
-fn ptq1_decode_slice(weights: &storage [array; _]u32, word_base: u32, hdr: u32, slice: u32) -> [array; 8]u32x4 {
-	let q: [array; 8]u32x4;
-	if slice < 2 {
-		let p: u32 = slice == 0 ? 1 : 9;
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + i], p));
-			let step1 = ptq1_word_next(step0.state);
-			q[i] = step0.trits;
-			q[i + 4] = step1.trits;
-		}
-	} else if slice == 2 {
-		const for let i: u32 = 0; i < 4; i += 1 {
-			q[i] = ptq1_word_next(ptq1_word_init(weights[word_base + i], 81)).trits;
-		}
-		const for let i: u32 = 0; i < 2; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + 4 + i], 1));
-			let step1 = ptq1_word_next(step0.state);
-			q[4 + i] = step0.trits;
-			q[6 + i] = step1.trits;
-		}
-	} else {
-		const for let i: u32 = 0; i < 2; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + 4 + i], 9));
-			let step1 = ptq1_word_next(step0.state);
-			let step2 = ptq1_word_next(step1.state);
-			q[i] = step0.trits;
-			q[2 + i] = step1.trits;
-			q[4 + i] = step2.trits;
-		}
-		let hs0 = ptq1_word_next(Ptq1WordState { .even = hdr & 0xff, .odd = (hdr >> 8) & 0xff });
-		let hs1 = ptq1_word_next(hs0.state);
-		let hs2 = ptq1_word_next(hs1.state);
-		let hs3 = ptq1_word_next(hs2.state);
-		q[6] = u32x4 { hs0.trits.x, hs0.trits.y, hs1.trits.x, hs1.trits.y };
-		q[7] = u32x4 { hs2.trits.x, hs2.trits.y, hs3.trits.x, hs3.trits.y };
-	}
-	return q;
-}
-
-// Decode all 32 raw trit codes (0, 1, 2 -> -1, 0, +1) for slice 0..7 of a
-// 2-byte-aligned TQ1_0 (54 B) block starting at bbase.
-fn tq1_0_decode_slice(weights: &storage [array; _]u32, bbase: u32, slice: u32) -> [array; 8]u32x4 {
-	let word = bbase >> 2;
-	let shift = (bbase & 2) * 8;
-	let q: [array; 8]u32x4;
-	if slice < 5 {
-		let p: u32 = slice == 0 ? 1 : (slice == 1 ? 3 : (slice == 2 ? 9 : (slice == 3 ? 27 : 81)));
-		let lo = load_unaligned4_safe(weights, word, shift);
-		let hi = load_unaligned4_safe(weights, word + 4, shift);
-		const for let i: u32 = 0; i < 4; i += 1 {
-			q[i] = ptq1_word_next(ptq1_word_init(lo[i], p)).trits;
-			q[i + 4] = ptq1_word_next(ptq1_word_init(hi[i], p)).trits;
-		}
-	} else if slice < 7 {
-		let p: u32 = slice == 5 ? 1 : 9;
-		let qs = load_unaligned4_safe(weights, word + 8, shift);
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(qs[i], p));
-			let step1 = ptq1_word_next(step0.state);
-			q[i] = step0.trits;
-			q[i + 4] = step1.trits;
-		}
-	} else {
-		let qs = load_unaligned4_safe(weights, word + 8, shift);
-		const for let i: u32 = 0; i < 4; i += 1 {
-			q[i] = ptq1_word_next(ptq1_word_init(qs[i], 81)).trits;
-		}
-		let qh = read_u32_even(weights, bbase + 48);
-		let hs0 = ptq1_word_next(ptq1_word_init(qh, 1));
-		let hs1 = ptq1_word_next(hs0.state);
-		let hs2 = ptq1_word_next(hs1.state);
-		let hs3 = ptq1_word_next(hs2.state);
-		q[4] = hs0.trits;
-		q[5] = hs1.trits;
-		q[6] = hs2.trits;
-		q[7] = hs3.trits;
-	}
-	return q;
-}
-
-// Branchless exact lookup into PTQ1_S_STEP_TABLE (4 codes x zero-count 0..4;
-// zeros 3 and 4, i.e. used 1 and 0, share the same entry). Avoids dynamic
-// indexing of a 20-element const array (which lowers to a Function-memory array).
-fn ptq1_s_step(code: u32, zeros: u32) -> f32 {
-	let u4 = zeros == 0;
-	let u3 = zeros == 1;
-	let u2 = zeros == 2;
-	let c0 = u4 ? 0.7606424  : (u3 ? 0.7236136  : (u2 ? 0.66149724 : 0.5212848));
-	let c1 = u4 ? 0.94582105 : (u3 ? 0.9374395  : (u2 ? 0.92337936 : 0.89164203));
-	let c2 = u4 ? 1.155128   : (u3 ? 1.1791264  : (u2 ? 1.2193841  : 1.310256));
-	let c3 = u4 ? 1.4194714  : (u3 ? 1.4843639  : (u2 ? 1.5932221  : 1.8389428));
-	let lo = (code & 1) == 0 ? c0 : c1;
-	let hi = (code & 1) == 0 ? c2 : c3;
-	return (code & 2) == 0 ? lo : hi;
-}
-
-fn ptq1_s_group_dot(q: u32x4, st16: u32, k: u32, xk: f32x4) -> f32 {
-	let code = (st16 >> (k * 2)) & 3;
-	let zeros = (q.x & 1) + (q.y & 1) + (q.z & 1) + (q.w & 1);
-	return ptq1_s_step(code, zeros) * std::dot(ptq1_trits_f32(q), xk);
+fn ptq1_pow3(idx: u32) -> u32 {
+	// Packed 5-bit table for 3^0..3^3: 1 | (3<<5) | (9<<10) | (27<<15) = 0xda461.
+	return idx >= 4 ? 81 : ((0xda461 >> (idx * 5)) & 31);
 }
 
 fn ptq1_trits_f32(q: u32x4) -> f32x4 {
 	return f32x4 { (q.x as f32) - 1.0, (q.y as f32) - 1.0, (q.z as f32) - 1.0, (q.w as f32) - 1.0 };
 }
 
-fn stage_trits_group(tile: &workgroup [array; const TILE_LEN]f32x2, slot: u32, k: u32, q: u32x4, scale: f32) {
-	let v = ptq1_trits_f32(q) * scale;
-	tile[slot + k * 2] = v.xy;
-	tile[slot + k * 2 + 1] = v.zw;
+fn ptq1_s_step(grid: &workgroup [array; const N]u32, idx: u32) -> f32 {
+	const if N >= 20 {
+		return std::uint_bits_to_float(grid[idx]);
+	} else {
+		return PTQ1_S_STEP_TABLE[idx];
+	}
 }
 
-fn stage_trits_32(
-	tile: &workgroup [array; const TILE_LEN]f32x2,
-	slot: u32,
-	q: [array; 8]u32x4,
-	d: f32,
-	first: u32, count: u32,
+fn ptq1_s_dot_one(
+	grid: &workgroup [array; const N]u32, q: u32x4, st16: u32, const K: u32, xk: f32x4, s: f32,
+) -> f32 {
+	let code = (st16 >> (K * 2)) & 3;
+	let used = 4 - ((q.x & 1) + (q.y & 1) + (q.z & 1) + (q.w & 1));
+	return std::fma(ptq1_s_step(grid, 5 * code + used), std::dot(ptq1_trits_f32(q), xk), s);
+}
+
+fn ptq1_s_stage_one(
+	tile: &workgroup [array; const TILE_LEN]f32x2, slot: u32,
+	grid: &workgroup [array; const N]u32, q: u32x4, d: f32, st16: u32, const K: u32,
 ) {
-	for let k: u32 = first * 2; k < (first + count) * 2; k += 1 {
-		stage_trits_group(tile, slot, k, q[k], d);
-	}
+	let code = (st16 >> (K * 2)) & 3;
+	let used = 4 - ((q.x & 1) + (q.y & 1) + (q.z & 1) + (q.w & 1));
+	let v = ptq1_trits_f32(q) * (d * ptq1_s_step(grid, 5 * code + used));
+	tile[slot + K * 2] = v.xy;
+	tile[slot + K * 2 + 1] = v.zw;
 }
 
 export fn dot_ptq1_0_32(
@@ -2590,93 +2530,76 @@ export fn dot_ptq1_0_32(
 	acc: f32,
 ) -> f32 {
 	let word_base = bbase >> 2;
-	let hdr = weights[word_base + 6];
-	let d = std::unpack_half2x16(hdr >> 16).x;
+	let wd = weights[word_base + 6];
+	let d = std::unpack_half2x16(wd >> 16).x;
+	let p0: u32 = slice == 0 ? 1 : (slice == 2 ? 81 : 9);
+	let p1: u32 = slice == 3 ? 27 : p0;
+	let p2: u32 = slice == 0 ? 3 : (slice == 1 ? 27 : (slice == 2 ? 1 : 81));
+	let w_a: u32 = slice == 3 ? 4 : 0;
+	let w_b: u32 = slice == 3 ? 4 : 2;
+	let w_c: u32 = slice < 2 ? 0 : 4;
 	let s: f32 = 0.0;
-	if slice < 2 {
-		let p: u32 = slice == 0 ? 1 : 9;
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + i], p));
-			let step1 = ptq1_word_next(step0.state);
-			s += std::dot(ptq1_trits_f32(step0.trits), x[i]);
-			s += std::dot(ptq1_trits_f32(step1.trits), x[i + 4]);
-		}
-	} else if slice == 2 {
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let t = ptq1_word_next(ptq1_word_init(weights[word_base + i], 81)).trits;
-			s += std::dot(ptq1_trits_f32(t), x[i]);
-		}
-		const for let i: u32 = 0; i < 2; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + 4 + i], 1));
-			let step1 = ptq1_word_next(step0.state);
-			s += std::dot(ptq1_trits_f32(step0.trits), x[4 + i]);
-			s += std::dot(ptq1_trits_f32(step1.trits), x[6 + i]);
-		}
+	s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_a], p0)), x[0]);
+	s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_a + 1], p0)), x[1]);
+	s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_b], p1)), x[2]);
+	s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_b + 1], p1)), x[3]);
+	s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_c], p2)), x[4]);
+	s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_c + 1], p2)), x[5]);
+	if slice < 3 {
+		let p3: u32 = slice == 1 ? 27 : 3;
+		let w_d: u32 = slice < 2 ? 2 : 4;
+		s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_d], p3)), x[6]);
+		s += std::dot(trit_f32x4(trit_init_eo(weights[word_base + w_d + 1], p3)), x[7]);
 	} else {
-		const for let i: u32 = 0; i < 2; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + 4 + i], 9));
-			let step1 = ptq1_word_next(step0.state);
-			let step2 = ptq1_word_next(step1.state);
-			s += std::dot(ptq1_trits_f32(step0.trits), x[i]);
-			s += std::dot(ptq1_trits_f32(step1.trits), x[2 + i]);
-			s += std::dot(ptq1_trits_f32(step2.trits), x[4 + i]);
-		}
-		let hs0 = ptq1_word_next(Ptq1WordState { .even = hdr & 0xff, .odd = (hdr >> 8) & 0xff });
-		let hs1 = ptq1_word_next(hs0.state);
-		let hs2 = ptq1_word_next(hs1.state);
-		let hs3 = ptq1_word_next(hs2.state);
-		s += std::dot(ptq1_trits_f32(u32x4 { hs0.trits.x, hs0.trits.y, hs1.trits.x, hs1.trits.y }), x[6]);
-		s += std::dot(ptq1_trits_f32(u32x4 { hs2.trits.x, hs2.trits.y, hs3.trits.x, hs3.trits.y }), x[7]);
+		let e0 = trit_init_eo(wd & 0xffff, 1);
+		let e1 = trit_next_eo(e0);
+		let e2 = trit_next_eo(e1);
+		let e3 = trit_next_eo(e2);
+		s += std::dot(ptq1_trits_f32(u32x4 { (e0.x >> 8) & 3, (e0.y >> 8) & 3, (e1.x >> 8) & 3, (e1.y >> 8) & 3 }), x[6]);
+		s += std::dot(ptq1_trits_f32(u32x4 { (e2.x >> 8) & 3, (e2.y >> 8) & 3, (e3.x >> 8) & 3, (e3.y >> 8) & 3 }), x[7]);
 	}
 	return std::fma(d, s, acc);
 }
 
 export fn dot_ptq1_s_32(
 	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const N]u32,
 	bbase: u32,
 	slice: u32,
 	x: [array; 8]f32x4,
 	acc: f32,
 ) -> f32 {
 	let word_base = bbase >> 2;
-	let hdr = weights[word_base + 6];
-	let d = std::unpack_half2x16(hdr >> 16).x;
-	let st16 = (weights[word_base + 7 + (slice >> 1)] >> ((slice & 1) * 16)) & 0xffff;
+	let wd = weights[word_base + 6];
+	let d = std::unpack_half2x16(wd >> 16).x;
+	let st16 = weights[word_base + 7 + (slice >> 1)] >> ((slice & 1) * 16);
+	let p0: u32 = slice == 0 ? 1 : (slice == 2 ? 81 : 9);
+	let p1: u32 = slice == 3 ? 27 : p0;
+	let p2: u32 = slice == 0 ? 3 : (slice == 1 ? 27 : (slice == 2 ? 1 : 81));
+	let w_a: u32 = slice == 3 ? 4 : 0;
+	let w_b: u32 = slice == 3 ? 4 : 2;
+	let w_c: u32 = slice < 2 ? 0 : 4;
 	let s: f32 = 0.0;
-	if slice < 2 {
-		let p: u32 = slice == 0 ? 1 : 9;
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + i], p));
-			let step1 = ptq1_word_next(step0.state);
-			s += ptq1_s_group_dot(step0.trits, st16, i, x[i]);
-			s += ptq1_s_group_dot(step1.trits, st16, i + 4, x[i + 4]);
-		}
-	} else if slice == 2 {
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let t = ptq1_word_next(ptq1_word_init(weights[word_base + i], 81)).trits;
-			s += ptq1_s_group_dot(t, st16, i, x[i]);
-		}
-		const for let i: u32 = 0; i < 2; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + 4 + i], 1));
-			let step1 = ptq1_word_next(step0.state);
-			s += ptq1_s_group_dot(step0.trits, st16, 4 + i, x[4 + i]);
-			s += ptq1_s_group_dot(step1.trits, st16, 6 + i, x[6 + i]);
-		}
+	s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_a], p0)), st16, 0, x[0], s);
+	s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_a + 1], p0)), st16, 1, x[1], s);
+	s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_b], p1)), st16, 2, x[2], s);
+	s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_b + 1], p1)), st16, 3, x[3], s);
+	s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_c], p2)), st16, 4, x[4], s);
+	s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_c + 1], p2)), st16, 5, x[5], s);
+	if slice < 3 {
+		let p3: u32 = slice == 1 ? 27 : 3;
+		let w_d: u32 = slice < 2 ? 2 : 4;
+		s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_d], p3)), st16, 6, x[6], s);
+		s = ptq1_s_dot_one(grid, trit_u32x4(trit_init_eo(weights[word_base + w_d + 1], p3)), st16, 7, x[7], s);
 	} else {
-		const for let i: u32 = 0; i < 2; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(weights[word_base + 4 + i], 9));
-			let step1 = ptq1_word_next(step0.state);
-			let step2 = ptq1_word_next(step1.state);
-			s += ptq1_s_group_dot(step0.trits, st16, i, x[i]);
-			s += ptq1_s_group_dot(step1.trits, st16, 2 + i, x[2 + i]);
-			s += ptq1_s_group_dot(step2.trits, st16, 4 + i, x[4 + i]);
-		}
-		let hs0 = ptq1_word_next(Ptq1WordState { .even = hdr & 0xff, .odd = (hdr >> 8) & 0xff });
-		let hs1 = ptq1_word_next(hs0.state);
-		let hs2 = ptq1_word_next(hs1.state);
-		let hs3 = ptq1_word_next(hs2.state);
-		s += ptq1_s_group_dot(u32x4 { hs0.trits.x, hs0.trits.y, hs1.trits.x, hs1.trits.y }, st16, 6, x[6]);
-		s += ptq1_s_group_dot(u32x4 { hs2.trits.x, hs2.trits.y, hs3.trits.x, hs3.trits.y }, st16, 7, x[7]);
+		let e0 = trit_init_eo(wd & 0xffff, 1);
+		let e1 = trit_next_eo(e0);
+		let e2 = trit_next_eo(e1);
+		let e3 = trit_next_eo(e2);
+		let q6 = u32x4 { (e0.x >> 8) & 3, (e0.y >> 8) & 3, (e1.x >> 8) & 3, (e1.y >> 8) & 3 };
+		let q7 = u32x4 { (e2.x >> 8) & 3, (e2.y >> 8) & 3, (e3.x >> 8) & 3, (e3.y >> 8) & 3 };
+		s = ptq1_s_dot_one(grid, q6, st16, 6, x[6], s);
+		s = ptq1_s_dot_one(grid, q7, st16, 7, x[7], s);
 	}
 	return std::fma(d, s, acc);
 }
@@ -2690,30 +2613,113 @@ export fn stage_ptq1_0_32(
 	first: u32, count: u32,
 ) {
 	let word_base = bbase >> 2;
-	let hdr = weights[word_base + 6];
-	let d = std::unpack_half2x16(hdr >> 16).x;
-	stage_trits_32(tile, slot, ptq1_decode_slice(weights, word_base, hdr, slice), d, first, count);
+	let wd = weights[word_base + 6];
+	let d = std::unpack_half2x16(wd >> 16).x;
+	let p0: u32 = slice == 0 ? 1 : (slice == 2 ? 81 : 9);
+	let p1: u32 = slice == 3 ? 27 : p0;
+	let p2: u32 = slice == 0 ? 3 : (slice == 1 ? 27 : (slice == 2 ? 1 : 81));
+	let w_a: u32 = slice == 3 ? 4 : 0;
+	let w_b: u32 = slice == 3 ? 4 : 2;
+	let w_c: u32 = slice < 2 ? 0 : 4;
+	let k_lo = first * 2;
+	let k_hi = (first + count) * 2;
+	thread if k_lo == 0 && k_hi >= 2 {
+		let v0 = trit_f32x4(trit_init_eo(weights[word_base + w_a], p0)) * d;
+		let v1 = trit_f32x4(trit_init_eo(weights[word_base + w_a + 1], p0)) * d;
+		tile[slot + 0] = v0.xy; tile[slot + 1] = v0.zw;
+		tile[slot + 2] = v1.xy; tile[slot + 3] = v1.zw;
+	}
+	thread if k_lo <= 2 && k_hi >= 4 {
+		let v2 = trit_f32x4(trit_init_eo(weights[word_base + w_b], p1)) * d;
+		let v3 = trit_f32x4(trit_init_eo(weights[word_base + w_b + 1], p1)) * d;
+		tile[slot + 4] = v2.xy; tile[slot + 5] = v2.zw;
+		tile[slot + 6] = v3.xy; tile[slot + 7] = v3.zw;
+	}
+	thread if k_lo <= 4 && k_hi >= 6 {
+		let v4 = trit_f32x4(trit_init_eo(weights[word_base + w_c], p2)) * d;
+		let v5 = trit_f32x4(trit_init_eo(weights[word_base + w_c + 1], p2)) * d;
+		tile[slot + 8] = v4.xy; tile[slot + 9] = v4.zw;
+		tile[slot + 10] = v5.xy; tile[slot + 11] = v5.zw;
+	}
+	thread if k_lo <= 6 && k_hi >= 8 {
+		let v6: f32x4;
+		let v7: f32x4;
+		if slice < 3 {
+			let p3: u32 = slice == 1 ? 27 : 3;
+			let w_d: u32 = slice < 2 ? 2 : 4;
+			v6 = trit_f32x4(trit_init_eo(weights[word_base + w_d], p3)) * d;
+			v7 = trit_f32x4(trit_init_eo(weights[word_base + w_d + 1], p3)) * d;
+		} else {
+			let e0 = trit_init_eo(wd & 0xffff, 1);
+			let e1 = trit_next_eo(e0);
+			let e2 = trit_next_eo(e1);
+			let e3 = trit_next_eo(e2);
+			v6 = ptq1_trits_f32(u32x4 { (e0.x >> 8) & 3, (e0.y >> 8) & 3, (e1.x >> 8) & 3, (e1.y >> 8) & 3 }) * d;
+			v7 = ptq1_trits_f32(u32x4 { (e2.x >> 8) & 3, (e2.y >> 8) & 3, (e3.x >> 8) & 3, (e3.y >> 8) & 3 }) * d;
+		}
+		tile[slot + 12] = v6.xy; tile[slot + 13] = v6.zw;
+		tile[slot + 14] = v7.xy; tile[slot + 15] = v7.zw;
+	}
 }
 
 export fn stage_ptq1_s_32(
 	tile: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const N]u32,
 	bbase: u32,
 	slice: u32,
 	first: u32, count: u32,
 ) {
 	let word_base = bbase >> 2;
-	let hdr = weights[word_base + 6];
-	let d = std::unpack_half2x16(hdr >> 16).x;
-	let st16 = (weights[word_base + 7 + (slice >> 1)] >> ((slice & 1) * 16)) & 0xffff;
-	let q = ptq1_decode_slice(weights, word_base, hdr, slice);
-	for let k: u32 = first * 2; k < (first + count) * 2; k += 1 {
-		let code = (st16 >> (k * 2)) & 3;
-		let qk = q[k];
-		let zeros = (qk.x & 1) + (qk.y & 1) + (qk.z & 1) + (qk.w & 1);
-		stage_trits_group(tile, slot, k, qk, d * ptq1_s_step(code, zeros));
+	let wd = weights[word_base + 6];
+	let d = std::unpack_half2x16(wd >> 16).x;
+	let st16 = weights[word_base + 7 + (slice >> 1)] >> ((slice & 1) * 16);
+	let p0: u32 = slice == 0 ? 1 : (slice == 2 ? 81 : 9);
+	let p1: u32 = slice == 3 ? 27 : p0;
+	let p2: u32 = slice == 0 ? 3 : (slice == 1 ? 27 : (slice == 2 ? 1 : 81));
+	let w_a: u32 = slice == 3 ? 4 : 0;
+	let w_b: u32 = slice == 3 ? 4 : 2;
+	let w_c: u32 = slice < 2 ? 0 : 4;
+	let k_lo = first * 2;
+	let k_hi = (first + count) * 2;
+	thread if k_lo == 0 && k_hi >= 2 {
+		ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_a], p0)), d, st16, 0);
+		ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_a + 1], p0)), d, st16, 1);
 	}
+	thread if k_lo <= 2 && k_hi >= 4 {
+		ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_b], p1)), d, st16, 2);
+		ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_b + 1], p1)), d, st16, 3);
+	}
+	thread if k_lo <= 4 && k_hi >= 6 {
+		ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_c], p2)), d, st16, 4);
+		ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_c + 1], p2)), d, st16, 5);
+	}
+	thread if k_lo <= 6 && k_hi >= 8 {
+		if slice < 3 {
+			let p3: u32 = slice == 1 ? 27 : 3;
+			let w_d: u32 = slice < 2 ? 2 : 4;
+			ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_d], p3)), d, st16, 6);
+			ptq1_s_stage_one(tile, slot, grid, trit_u32x4(trit_init_eo(weights[word_base + w_d + 1], p3)), d, st16, 7);
+		} else {
+			let e0 = trit_init_eo(wd & 0xffff, 1);
+			let e1 = trit_next_eo(e0);
+			let e2 = trit_next_eo(e1);
+			let e3 = trit_next_eo(e2);
+			ptq1_s_stage_one(tile, slot, grid, u32x4 { (e0.x >> 8) & 3, (e0.y >> 8) & 3, (e1.x >> 8) & 3, (e1.y >> 8) & 3 }, d, st16, 6);
+			ptq1_s_stage_one(tile, slot, grid, u32x4 { (e2.x >> 8) & 3, (e2.y >> 8) & 3, (e3.x >> 8) & 3, (e3.y >> 8) & 3 }, d, st16, 7);
+		}
+	}
+}
+
+fn tq2_unpack_f32x4(packed: u32, bit_shift: u32) -> f32x4 {
+	let q = packed >> bit_shift;
+	return f32x4 {
+		((q & 3) as f32) - 1.0,
+		(((q >> 8) & 3) as f32) - 1.0,
+		(((q >> 16) & 3) as f32) - 1.0,
+		(((q >> 24) & 3) as f32) - 1.0,
+	};
 }
 
 export fn dot_tq1_0_32(
@@ -2723,44 +2729,37 @@ export fn dot_tq1_0_32(
 	x: [array; 8]f32x4,
 	acc: f32,
 ) -> f32 {
-	let word = bbase >> 2;
-	let shift = (bbase & 2) * 8;
 	let d = std::unpack_half2x16(read_u16_even(weights, bbase + 52)).x;
 	let s: f32 = 0.0;
+	let q_off = bbase + (slice < 5 ? 0 : 32);
+	let shift_b = (q_off & 2) * 8;
+	let w_base = q_off >> 2;
+	let w_lo = load_unaligned4(weights, w_base, shift_b);
+	let p_lo: u32 = slice == 0 || slice == 5 ? 1 :
+	                slice == 1 ? 3 :
+	                slice == 2 || slice == 6 ? 9 :
+	                slice == 3 ? 27 : 81;
+	const for let k: u32 = 0; k < 4; k += 1 {
+		s += std::dot(trit_f32x4(trit_init_eo(w_lo[k], p_lo)), x[k]);
+	}
+	let w_hi = w_lo;
 	if slice < 5 {
-		let p: u32 = slice == 0 ? 1 : (slice == 1 ? 3 : (slice == 2 ? 9 : (slice == 3 ? 27 : 81)));
-		let lo = load_unaligned4_safe(weights, word, shift);
-		let hi = load_unaligned4_safe(weights, word + 4, shift);
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let t0 = ptq1_word_next(ptq1_word_init(lo[i], p)).trits;
-			let t1 = ptq1_word_next(ptq1_word_init(hi[i], p)).trits;
-			s += std::dot(ptq1_trits_f32(t0), x[i]);
-			s += std::dot(ptq1_trits_f32(t1), x[i + 4]);
-		}
-	} else if slice < 7 {
-		let p: u32 = slice == 5 ? 1 : 9;
-		let qs = load_unaligned4_safe(weights, word + 8, shift);
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let step0 = ptq1_word_next(ptq1_word_init(qs[i], p));
-			let step1 = ptq1_word_next(step0.state);
-			s += std::dot(ptq1_trits_f32(step0.trits), x[i]);
-			s += std::dot(ptq1_trits_f32(step1.trits), x[i + 4]);
+		w_hi = load_unaligned4(weights, w_base + 4, shift_b);
+	}
+	if slice < 7 {
+		let p_hi: u32 = slice < 5 ? p_lo : p_lo * 3;
+		const for let k: u32 = 0; k < 4; k += 1 {
+			s += std::dot(trit_f32x4(trit_init_eo(w_hi[k], p_hi)), x[k + 4]);
 		}
 	} else {
-		let qs = load_unaligned4_safe(weights, word + 8, shift);
-		const for let i: u32 = 0; i < 4; i += 1 {
-			let t = ptq1_word_next(ptq1_word_init(qs[i], 81)).trits;
-			s += std::dot(ptq1_trits_f32(t), x[i]);
-		}
-		let qh = read_u32_even(weights, bbase + 48);
-		let hs0 = ptq1_word_next(ptq1_word_init(qh, 1));
-		let hs1 = ptq1_word_next(hs0.state);
-		let hs2 = ptq1_word_next(hs1.state);
-		let hs3 = ptq1_word_next(hs2.state);
-		s += std::dot(ptq1_trits_f32(hs0.trits), x[4]);
-		s += std::dot(ptq1_trits_f32(hs1.trits), x[5]);
-		s += std::dot(ptq1_trits_f32(hs2.trits), x[6]);
-		s += std::dot(ptq1_trits_f32(hs3.trits), x[7]);
+		let eo = trit_init_eo(read_u32_even(weights, bbase + 48), 1);
+		s += std::dot(trit_f32x4(eo), x[4]);
+		eo = trit_next_eo(eo);
+		s += std::dot(trit_f32x4(eo), x[5]);
+		eo = trit_next_eo(eo);
+		s += std::dot(trit_f32x4(eo), x[6]);
+		eo = trit_next_eo(eo);
+		s += std::dot(trit_f32x4(eo), x[7]);
 	}
 	return std::fma(d, s, acc);
 }
@@ -2774,13 +2773,84 @@ export fn stage_tq1_0_32(
 	first: u32, count: u32,
 ) {
 	let d = std::unpack_half2x16(read_u16_even(weights, bbase + 52)).x;
-	stage_trits_32(tile, slot, tq1_0_decode_slice(weights, bbase, slice), d, first, count);
+	let q_off = bbase + (slice < 5 ? 0 : 32);
+	let p_lo: u32 = slice == 0 || slice == 5 ? 1 :
+	                slice == 1 ? 3 :
+	                slice == 2 || slice == 6 ? 9 :
+	                slice == 3 ? 27 : 81;
+	let p_hi: u32 = slice < 5 ? p_lo : p_lo * 3;
+	let qh: u32 = 0;
+	if slice == 7 {
+		qh = read_u32_even(weights, bbase + 48);
+	}
+	for let k: u32 = first * 2; k < (first + count) * 2; k += 1 {
+		let v: f32x4;
+		if slice == 7 && k >= 4 {
+			v = trit_f32x4(trit_init_eo(qh, ptq1_pow3(k - 4))) * d;
+		} else {
+			let off = q_off + (slice < 5 ? k : (k & 3)) * 4;
+			let p = k < 4 ? p_lo : p_hi;
+			v = trit_f32x4(trit_init_eo(read_u32_even(weights, off), p)) * d;
+		}
+		tile[slot + k * 2] = v.xy;
+		tile[slot + k * 2 + 1] = v.zw;
+	}
 }
 
-// --- Shared branchless FP4 (E2M1) decode for NVFP4 and MXFP4 ---
+export fn dot_tq2_0_32(
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let d = std::unpack_half2x16(read_u16_even(weights, bbase + 64)).x;
+	let q_off = bbase + (slice >> 2) * 32;
+	let shift_b = (q_off & 2) * 8;
+	let w_base = q_off >> 2;
+	let bit_shift = (slice & 3) * 2;
+	let w_lo = load_unaligned4(weights, w_base, shift_b);
+	let s: f32 = 0.0;
+	const for let k: u32 = 0; k < 4; k += 1 {
+		s += std::dot(tq2_unpack_f32x4(w_lo[k], bit_shift), x[k]);
+	}
+	let w_hi = load_unaligned4(weights, w_base + 4, shift_b);
+	const for let k: u32 = 0; k < 4; k += 1 {
+		s += std::dot(tq2_unpack_f32x4(w_hi[k], bit_shift), x[k + 4]);
+	}
+	return std::fma(d, s, acc);
+}
 
-// The 8 E2M1 magnitudes {0, 1, 2, 3, 4, 6, 8, 12} packed as nibbles in one u32;
-// sign bit is OR'd directly into IEEE 754 bit 31.
+export fn stage_tq2_0_32(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	first: u32, count: u32,
+) {
+	let d = std::unpack_half2x16(read_u16_even(weights, bbase + 64)).x;
+	let q_off = bbase + (slice >> 2) * 32;
+	let bit_shift = (slice & 3) * 2;
+	for let k: u32 = first * 2; k < (first + count) * 2; k += 1 {
+		let v = tq2_unpack_f32x4(read_u32_even(weights, q_off + k * 4), bit_shift) * d;
+		tile[slot + k * 2] = v.xy;
+		tile[slot + k * 2 + 1] = v.zw;
+	}
+}
+
+fn e4m3_magnitude(code: u32) -> f32 {
+	let exponent = (code >> 3) & 15;
+	let mantissa = code & 7;
+	return exponent == 0 ? (mantissa as f32) / 512.0 :
+		std::uint_bits_to_float(((exponent + 120) << 23) | (mantissa << 20));
+}
+
+// --- Shared FP4 (E2M1) decode for NVFP4 and MXFP4 ---
+
+// The 8 E2M1 magnitudes {0, 1, 2, 3, 4, 6, 8, 12} (2x true FP4 values; the
+// 0.5 factor is folded into nvfp4_scale and mxfp4_scale) packed as nibbles
+// in one u32; sign bit is OR'd directly into IEEE 754 bit 31.
 fn fp4_value(code: u32) -> f32 {
 	let mag = ((0xc8643210 >> ((code & 7) * 4)) & 15) as f32;
 	return std::uint_bits_to_float(std::float_bits_to_uint(mag) | ((code & 8) << 28));
@@ -2804,6 +2874,30 @@ fn unpack_fp4_hi(packed: u32) -> f32x4 {
 	};
 }
 
+fn unpack_fp4_word_grid(q: u32, grid: &workgroup [array; const N]u32) -> Pair4 {
+	const if N >= 16 {
+		return Pair4 {
+			.v0 = f32x4 {
+				std::uint_bits_to_float(grid[q & 0x0f]),
+				std::uint_bits_to_float(grid[(q >> 8) & 0x0f]),
+				std::uint_bits_to_float(grid[(q >> 16) & 0x0f]),
+				std::uint_bits_to_float(grid[(q >> 24) & 0x0f]),
+			},
+			.v1 = f32x4 {
+				std::uint_bits_to_float(grid[(q >> 4) & 0x0f]),
+				std::uint_bits_to_float(grid[(q >> 12) & 0x0f]),
+				std::uint_bits_to_float(grid[(q >> 20) & 0x0f]),
+				std::uint_bits_to_float(grid[(q >> 28) & 0x0f]),
+			},
+		};
+	} else {
+		return Pair4 {
+			.v0 = unpack_fp4_lo(q),
+			.v1 = unpack_fp4_hi(q),
+		};
+	}
+}
+
 fn nvfp4_scale(code: u32) -> f32 {
 	let exponent = (code >> 3) & 15;
 	let mantissa = code & 7;
@@ -2821,6 +2915,7 @@ fn mxfp4_scale(exp_byte: u32) -> f32 {
 // (two 16-element groups per 32-element slice).
 export fn dot_nvfp4_32(
 	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const N]u32,
 	bbase: u32,
 	half: u32,
 	x: [array; 8]f32x4,
@@ -2831,15 +2926,15 @@ export fn dot_nvfp4_32(
 	let sc_shift = half * 16;
 	let d0 = nvfp4_scale((scales_word >> sc_shift) & 0xff);
 	let d1 = nvfp4_scale((scales_word >> (sc_shift + 8)) & 0xff);
-	let q_base = word_base + 1 + half * 4;
-	let q0 = weights[q_base];
-	let q1 = weights[q_base + 1];
-	let q2 = weights[q_base + 2];
-	let q3 = weights[q_base + 3];
-	let s0 = std::dot(unpack_fp4_lo(q0), x[0]) + std::dot(unpack_fp4_lo(q1), x[1])
-		+ std::dot(unpack_fp4_hi(q0), x[2]) + std::dot(unpack_fp4_hi(q1), x[3]);
-	let s1 = std::dot(unpack_fp4_lo(q2), x[4]) + std::dot(unpack_fp4_lo(q3), x[5])
-		+ std::dot(unpack_fp4_hi(q2), x[6]) + std::dot(unpack_fp4_hi(q3), x[7]);
+	let qs = load_u32x4(weights, word_base + 1 + half * 4);
+	let p0 = unpack_fp4_word_grid(qs.x, grid);
+	let p1 = unpack_fp4_word_grid(qs.y, grid);
+	let p2 = unpack_fp4_word_grid(qs.z, grid);
+	let p3 = unpack_fp4_word_grid(qs.w, grid);
+	let s0 = std::dot(p0.v0, x[0]) + std::dot(p0.v1, x[2])
+		+ std::dot(p1.v0, x[1]) + std::dot(p1.v1, x[3]);
+	let s1 = std::dot(p2.v0, x[4]) + std::dot(p2.v1, x[6])
+		+ std::dot(p3.v0, x[5]) + std::dot(p3.v1, x[7]);
 	return std::fma(d1, s1, std::fma(d0, s0, acc));
 }
 
@@ -2847,6 +2942,7 @@ export fn stage_nvfp4_32(
 	tile: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const N]u32,
 	bbase: u32,
 	half: u32,
 	first: u32, count: u32,
@@ -2861,10 +2957,10 @@ export fn stage_nvfp4_32(
 		let g = f >> 1;
 		let d = g == 0 ? d0 : d1;
 		let pair = f & 1;
-		let w0 = weights[q_base + g * 2];
-		let w1 = weights[q_base + g * 2 + 1];
-		let v0 = (pair == 0 ? unpack_fp4_lo(w0) : unpack_fp4_hi(w0)) * d;
-		let v1 = (pair == 0 ? unpack_fp4_lo(w1) : unpack_fp4_hi(w1)) * d;
+		let p0 = unpack_fp4_word_grid(weights[q_base + g * 2], grid);
+		let p1 = unpack_fp4_word_grid(weights[q_base + g * 2 + 1], grid);
+		let v0 = (pair == 0 ? p0.v0 : p0.v1) * d;
+		let v1 = (pair == 0 ? p1.v0 : p1.v1) * d;
 		tile[slot + f * 4] = v0.xy;
 		tile[slot + f * 4 + 1] = v0.zw;
 		tile[slot + f * 4 + 2] = v1.xy;
@@ -2873,20 +2969,40 @@ export fn stage_nvfp4_32(
 }
 
 // MXFP4 blocks are 17 bytes (1-byte aligned): 1 E8M0 exponent then 16 packed bytes
-// (low nibbles = elements 0..15, high nibbles = elements 16..31).
+// (low nibbles = elements 0..15, high nibbles = elements 16..31). Regardless of
+// byte alignment, 17 bytes always span exactly 5 u32 words.
 export fn dot_mxfp4_32(
 	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const N]u32,
 	bbase: u32,
 	x: [array; 8]f32x4,
 	acc: f32,
 ) -> f32 {
-	let exp_byte = (weights[bbase >> 2] >> ((bbase & 3) * 8)) & 0xff;
-	let d = mxfp4_scale(exp_byte);
-	let qs = load_unaligned4_byte_safe(weights, bbase + 1);
+	let w = bbase >> 2;
+	let b = bbase & 3;
+	let w0 = weights[w];
+	let w1 = weights[w + 1];
+	let w2 = weights[w + 2];
+	let w3 = weights[w + 3];
+	let w4 = weights[w + 4];
+	let d = mxfp4_scale((w0 >> (b * 8)) & 0xff);
+	let qs: u32x4;
+	if b == 3 {
+		qs = u32x4 { w1, w2, w3, w4 };
+	} else {
+		let s = (b + 1) * 8;
+		let rs = 32 - s;
+		qs = u32x4 {
+			(w0 >> s) | (w1 << rs),
+			(w1 >> s) | (w2 << rs),
+			(w2 >> s) | (w3 << rs),
+			(w3 >> s) | (w4 << rs),
+		};
+	}
 	let s: f32 = 0.0;
-	const for let w: u32 = 0; w < 4; w += 1 {
-		let packed = qs[w];
-		s += std::dot(unpack_fp4_lo(packed), x[w]) + std::dot(unpack_fp4_hi(packed), x[w + 4]);
+	const for let i: u32 = 0; i < 4; i += 1 {
+		let p = unpack_fp4_word_grid(qs[i], grid);
+		s += std::dot(p.v0, x[i]) + std::dot(p.v1, x[i + 4]);
 	}
 	return std::fma(d, s, acc);
 }
@@ -2895,28 +3011,99 @@ export fn stage_mxfp4_32(
 	tile: &workgroup [array; const TILE_LEN]f32x2,
 	slot: u32,
 	weights: &storage [array; _]u32,
+	grid: &workgroup [array; const N]u32,
 	bbase: u32,
 	first: u32, count: u32,
 ) {
-	let exp_byte = (weights[bbase >> 2] >> ((bbase & 3) * 8)) & 0xff;
-	let d = mxfp4_scale(exp_byte);
-	let qs = load_unaligned4_byte_safe(weights, bbase + 1);
-	for let w: u32 = first; w < first + count; w += 1 {
-		let packed = qs[w];
-		let lo = unpack_fp4_lo(packed) * d;
-		let hi = unpack_fp4_hi(packed) * d;
-		tile[slot + w * 2] = lo.xy;
-		tile[slot + w * 2 + 1] = lo.zw;
-		tile[slot + 8 + w * 2] = hi.xy;
-		tile[slot + 8 + w * 2 + 1] = hi.zw;
+	let w = bbase >> 2;
+	let b = bbase & 3;
+	let w0 = weights[w];
+	let w1 = weights[w + 1];
+	let w2 = weights[w + 2];
+	let w3 = weights[w + 3];
+	let w4 = weights[w + 4];
+	let d = mxfp4_scale((w0 >> (b * 8)) & 0xff);
+	let qs: u32x4;
+	if b == 3 {
+		qs = u32x4 { w1, w2, w3, w4 };
+	} else {
+		let s = (b + 1) * 8;
+		let rs = 32 - s;
+		qs = u32x4 {
+			(w0 >> s) | (w1 << rs),
+			(w1 >> s) | (w2 << rs),
+			(w2 >> s) | (w3 << rs),
+			(w3 >> s) | (w4 << rs),
+		};
+	}
+	for let i: u32 = first; i < first + count; i += 1 {
+		let p = unpack_fp4_word_grid(qs[i], grid);
+		let lo = p.v0 * d;
+		let hi = p.v1 * d;
+		tile[slot + i * 2] = lo.xy;
+		tile[slot + i * 2 + 1] = lo.zw;
+		tile[slot + 8 + i * 2] = hi.xy;
+		tile[slot + 8 + i * 2 + 1] = hi.zw;
 	}
 }
 
-fn e4m3_magnitude(code: u32) -> f32 {
-	let exponent = (code >> 3) & 15;
-	let mantissa = code & 7;
-	return exponent == 0 ? (mantissa as f32) / 512.0 :
-		std::uint_bits_to_float(((exponent + 120) << 23) | (mantissa << 20));
+// --- F8_E4M3 vectorized decode (32 bytes = 8 aligned u32 words per slice) ---
+
+// Unpack 4 E4M3 bytes packed in a u32 into f32x4 scaled by 1/256. Every finite
+// E4M3 value (including subnormals 2^-9..7*2^-9) maps exactly into IEEE binary16
+// at 2^-8 scale, so two unpack_half2x16 calls handle all 4 elements without
+// branches; callers fold the exact power-of-two factor 256.0 once per slice.
+// 0x7f/0xff map to quiet NaN (0x7fc00000), matching decode_value / dequant.odin.
+fn unpack_f8_e4m3_x4_scaled(w: u32) -> f32x4 {
+	let h_even = ((w & 0x007f007f) << 7) | ((w & 0x00800080) << 8);
+	let h_odd = ((w & 0x7f007f00) >> 1) | (w & 0x80008000);
+	let pe = std::unpack_half2x16(h_even);
+	let po = std::unpack_half2x16(h_odd);
+	let v = f32x4 { pe.x, po.x, pe.y, po.y };
+	let nan_mask = ((w & 0x7f7f7f7f) + 0x01010101) & 0x80808080;
+	if nan_mask != 0 {
+		let qnan = std::uint_bits_to_float(0x7fc00000);
+		if (nan_mask & 0x00000080) != 0 { v.x = qnan; }
+		if (nan_mask & 0x00008000) != 0 { v.y = qnan; }
+		if (nan_mask & 0x00800000) != 0 { v.z = qnan; }
+		if (nan_mask & 0x80000000) != 0 { v.w = qnan; }
+	}
+	return v;
+}
+
+export fn dot_f8_e4m3_32(
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let word_base = bbase >> 2;
+	let lo4 = load_u32x4(weights, word_base);
+	let hi4 = load_u32x4(weights, word_base + 4);
+	let s = std::dot(unpack_f8_e4m3_x4_scaled(lo4.x), x[0])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(lo4.y), x[1])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(lo4.z), x[2])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(lo4.w), x[3])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(hi4.x), x[4])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(hi4.y), x[5])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(hi4.z), x[6])
+		+ std::dot(unpack_f8_e4m3_x4_scaled(hi4.w), x[7]);
+	return std::fma(256.0, s, acc);
+}
+
+export fn stage_f8_e4m3_32(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	first: u32, count: u32,
+) {
+	let word_base = bbase >> 2;
+	for let w: u32 = first * 2; w < (first + count) * 2; w += 1 {
+		let values = unpack_f8_e4m3_x4_scaled(weights[word_base + w]) * 256.0;
+		tile[slot + w * 2] = values.xy;
+		tile[slot + w * 2 + 1] = values.zw;
+	}
 }
 
 fn decode_value(weights: &storage [array; _]u32, base: u32, index: u32, const FMT: Format) -> f32 {
@@ -2938,7 +3125,7 @@ fn decode_value(weights: &storage [array; _]u32, base: u32, index: u32, const FM
 			offset = 32 + (index & 15);
 			digit = (index - 160) >> 4;
 		}
-		let trit = ((read_u8(weights, base + offset) * POW3[digit]) & 255) * 3 >> 8;
+		let trit = ((read_u8(weights, base + offset) * ptq1_pow3(digit)) & 255) * 3 >> 8;
 		return std::unpack_half2x16(read_u16_even(weights, base + 52)).x * ((trit as f32) - 1.0);
 	} else const if FMT == .TQ2_0 {
 		let packed = read_u8(weights, base + (index >> 7) * 32 + (index & 31));
@@ -2988,6 +3175,66 @@ fn decode_four(weights: &storage [array; _]u32, row_base: u32, slice: u32, word:
 		decode_value(weights, base, index + 2, FMT),
 		decode_value(weights, base, index + 3, FMT),
 	};
+}
+
+// A 128-element Q1_0 block is 18 bytes: f16 scale `d` followed by 16 bytes of
+// 1-bit signs. Each 32-element slice hoists `d` and reads one u32 sign word.
+export fn dot_q1_0_32(
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+	x: [array; 8]f32x4,
+	acc: f32,
+) -> f32 {
+	let d: f32;
+	let bits: u32;
+	let w_bits = (bbase + 2 + slice * 4) >> 2;
+	if (bbase & 2) != 0 {
+		d = std::unpack_half2x16(weights[bbase >> 2] >> 16).x;
+		bits = weights[w_bits];
+	} else {
+		d = std::unpack_half2x16(weights[bbase >> 2]).x;
+		bits = (weights[w_bits] >> 16) | (weights[w_bits + 1] << 16);
+	}
+	let s = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	const for let w: u32 = 0; w < 8; w += 1 {
+		let xv = x[w];
+		let b = bits >> (w * 4);
+		s += f32x4 {
+			(b & 1) != 0 ? xv.x : -xv.x,
+			(b & 2) != 0 ? xv.y : -xv.y,
+			(b & 4) != 0 ? xv.z : -xv.z,
+			(b & 8) != 0 ? xv.w : -xv.w,
+		};
+	}
+	return std::fma(d, (s.x + s.y) + (s.z + s.w), acc);
+}
+
+export fn stage_q1_0_32(
+	tile: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	weights: &storage [array; _]u32,
+	bbase: u32,
+	slice: u32,
+) {
+	let d: f32;
+	let bits: u32;
+	let w_bits = (bbase + 2 + slice * 4) >> 2;
+	if (bbase & 2) != 0 {
+		d = std::unpack_half2x16(weights[bbase >> 2] >> 16).x;
+		bits = weights[w_bits];
+	} else {
+		d = std::unpack_half2x16(weights[bbase >> 2]).x;
+		bits = (weights[w_bits] >> 16) | (weights[w_bits + 1] << 16);
+	}
+	let nd = -d;
+	const for let w: u32 = 0; w < 16; w += 1 {
+		let b = bits >> (w * 2);
+		tile[slot + w] = f32x2 {
+			(b & 1) != 0 ? d : nd,
+			(b & 2) != 0 ? d : nd,
+		};
+	}
 }
 
 // `base` is the row's starting byte offset in `weights`, `unit` is the 32-element slice index.
@@ -3071,20 +3318,26 @@ export fn dot32(
 	} else const if FMT == .IQ1_S {
 		let bbase = base + (unit >> 3) * BLOCK_BYTES;
 		return dot_iq1_s_32(weights, grid, bbase, unit & 7, x, acc);
+	} else const if FMT == .Q1_0 {
+		return dot_q1_0_32(weights, base + (unit >> 2) * BLOCK_BYTES, unit & 3, x, acc);
 	} else const if FMT == .Q2_0 {
 		return dot_q2_0_32(weights, base + (unit >> 1) * BLOCK_BYTES, unit & 1, x, acc);
+	} else const if FMT == .IQ4_NL {
+		return dot_iq4_nl_32(weights, grid, base + unit * BLOCK_BYTES, x, acc);
+	} else const if FMT == .TQ1_0 {
+		return dot_tq1_0_32(weights, base + (unit >> 3) * BLOCK_BYTES, unit & 7, x, acc);
+	} else const if FMT == .TQ2_0 {
+		return dot_tq2_0_32(weights, base + (unit >> 3) * BLOCK_BYTES, unit & 7, x, acc);
+	} else const if FMT == .NVFP4 {
+		return dot_nvfp4_32(weights, grid, base + (unit >> 1) * BLOCK_BYTES, unit & 1, x, acc);
+	} else const if FMT == .MXFP4 {
+		return dot_mxfp4_32(weights, grid, base + unit * BLOCK_BYTES, x, acc);
+	} else const if FMT == .F8_E4M3 {
+		return dot_f8_e4m3_32(weights, base + unit * BLOCK_BYTES, x, acc);
 	} else const if FMT == .PTQ1_0 {
 		return dot_ptq1_0_32(weights, base + (unit >> 2) * BLOCK_BYTES, unit & 3, x, acc);
 	} else const if FMT == .PTQ1_S {
-		return dot_ptq1_s_32(weights, base + (unit >> 2) * BLOCK_BYTES, unit & 3, x, acc);
-	} else const if FMT == .TQ1_0 {
-		return dot_tq1_0_32(weights, base + (unit >> 3) * BLOCK_BYTES, unit & 7, x, acc);
-	} else const if FMT == .NVFP4 {
-		return dot_nvfp4_32(weights, base + (unit >> 1) * BLOCK_BYTES, unit & 1, x, acc);
-	} else const if FMT == .MXFP4 {
-		return dot_mxfp4_32(weights, base + unit * BLOCK_BYTES, x, acc);
-	} else const if FMT == .IQ4_NL {
-		return dot_iq4_nl_32(weights, grid, base + unit * BLOCK_BYTES, x, acc);
+		return dot_ptq1_s_32(weights, grid, base + (unit >> 2) * BLOCK_BYTES, unit & 3, x, acc);
 	} else {
 		let sum = acc;
 		for let word: u32 = 0; word < 8; word += 1 {
@@ -3202,20 +3455,26 @@ export fn stage_slice(
 	} else const if FMT == .IQ1_S {
 		let bbase = row_base_bytes + (slice >> 3) * BLOCK_BYTES;
 		stage_iq1_s_32(tile, slot, weights, grid, bbase, slice & 7, first, count);
+	} else const if FMT == .Q1_0 {
+		stage_q1_0_32(tile, slot, weights, row_base_bytes + (slice >> 2) * BLOCK_BYTES, slice & 3);
 	} else const if FMT == .Q2_0 {
 		stage_q2_0_32(tile, slot, weights, row_base_bytes + (slice >> 1) * BLOCK_BYTES, slice & 1, first, count);
+	} else const if FMT == .IQ4_NL {
+		stage_iq4_nl_32(tile, slot, weights, grid, row_base_bytes + slice * BLOCK_BYTES, first, count);
+	} else const if FMT == .TQ1_0 {
+		stage_tq1_0_32(tile, slot, weights, row_base_bytes + (slice >> 3) * BLOCK_BYTES, slice & 7, first, count);
+	} else const if FMT == .TQ2_0 {
+		stage_tq2_0_32(tile, slot, weights, row_base_bytes + (slice >> 3) * BLOCK_BYTES, slice & 7, first, count);
+	} else const if FMT == .NVFP4 {
+		stage_nvfp4_32(tile, slot, weights, grid, row_base_bytes + (slice >> 1) * BLOCK_BYTES, slice & 1, first, count);
+	} else const if FMT == .MXFP4 {
+		stage_mxfp4_32(tile, slot, weights, grid, row_base_bytes + slice * BLOCK_BYTES, first, count);
+	} else const if FMT == .F8_E4M3 {
+		stage_f8_e4m3_32(tile, slot, weights, row_base_bytes + slice * BLOCK_BYTES, first, count);
 	} else const if FMT == .PTQ1_0 {
 		stage_ptq1_0_32(tile, slot, weights, row_base_bytes + (slice >> 2) * BLOCK_BYTES, slice & 3, first, count);
 	} else const if FMT == .PTQ1_S {
-		stage_ptq1_s_32(tile, slot, weights, row_base_bytes + (slice >> 2) * BLOCK_BYTES, slice & 3, first, count);
-	} else const if FMT == .TQ1_0 {
-		stage_tq1_0_32(tile, slot, weights, row_base_bytes + (slice >> 3) * BLOCK_BYTES, slice & 7, first, count);
-	} else const if FMT == .NVFP4 {
-		stage_nvfp4_32(tile, slot, weights, row_base_bytes + (slice >> 1) * BLOCK_BYTES, slice & 1, first, count);
-	} else const if FMT == .MXFP4 {
-		stage_mxfp4_32(tile, slot, weights, row_base_bytes + slice * BLOCK_BYTES, first, count);
-	} else const if FMT == .IQ4_NL {
-		stage_iq4_nl_32(tile, slot, weights, grid, row_base_bytes + slice * BLOCK_BYTES, first, count);
+		stage_ptq1_s_32(tile, slot, weights, grid, row_base_bytes + (slice >> 2) * BLOCK_BYTES, slice & 3, first, count);
 	} else const if FMT == .F16 {
 		let base = row_base_bytes + slice * BLOCK_BYTES;
 		for let word: u32 = first * 4; word < (first + count) * 4; word += 1 {
@@ -3927,17 +4186,25 @@ export const IQ3_S_GRID: [array; 512]u32 = [array; 512]u32 {
 };
 
 // Load the format's lookup table into workgroup LDS once per workgroup.
-// For IQ4_XS, stores float-bit-cast IQ4_NL_KVALUES[0..15] into `grid` (N >= 16).
-// Non-IQ formats are compile-time no-ops.
+// For IQ4_XS/IQ4_NL/NVFP4/MXFP4, stores float-bit-cast 16-entry LUT into `grid` (GRID_LEN >= 16).
+// Non-IQ/FP4 formats are compile-time no-ops.
 export fn load_grid(
 	grid: &workgroup [array; const GRID_LEN]u32,
 	tid: u32,
 	stride: u32,
 	const FMT: Format,
 ) {
-	const if FMT == .IQ4_XS || (FMT == .IQ4_NL && GRID_LEN >= 16) {
+	const if FMT == .IQ4_XS || ((FMT == .IQ4_NL || FMT == .NVFP4 || FMT == .MXFP4) && GRID_LEN >= 16) {
 		for let i: u32 = tid; i < 16; i += stride {
-			grid[i] = std::float_bits_to_uint(IQ4_NL_KVALUES[i]);
+			const if FMT == .NVFP4 || FMT == .MXFP4 {
+				grid[i] = std::float_bits_to_uint(FP4_VALUES[i]);
+			} else {
+				grid[i] = std::float_bits_to_uint(IQ4_NL_KVALUES[i]);
+			}
+		}
+	} else const if FMT == .PTQ1_S && GRID_LEN >= 20 {
+		for let i: u32 = tid; i < 20; i += stride {
+			grid[i] = std::float_bits_to_uint(PTQ1_S_STEP_TABLE[i]);
 		}
 	} else const if FMT == .IQ3_XXS {
 		for let i: u32 = tid; i < GRID_LEN; i += stride {

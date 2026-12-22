@@ -382,7 +382,7 @@ fn run_multi_grid(
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const COLS: u32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 64]f32x4;
-	let grid: workgroup [array; FORMAT == .IQ4_NL ? 16 : FORMAT_GRID]u32;
+	let grid: workgroup [array; FORMAT == .PTQ1_S ? 20 : (FORMAT == .IQ4_NL || FORMAT == .NVFP4 || FORMAT == .MXFP4 ? 16 : FORMAT_GRID)]u32;
 	let lane = wg.thread.id.x;
 	let n = pc.n;
 	let k = pc.k;
@@ -663,7 +663,7 @@ fn run_m1(
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if GemvSpec.Columns == .M1 {
-		let grid: workgroup [array; FORMAT == .IQ4_NL ? 16 : FORMAT_GRID]u32;
+		let grid: workgroup [array; FORMAT == .PTQ1_S ? 20 : (FORMAT == .IQ4_NL || FORMAT == .NVFP4 || FORMAT == .MXFP4 ? 16 : FORMAT_GRID)]u32;
 		const if GemvSpec.Op == .Dense {
 			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.weights, &cs.output_data, &grid, FORMAT, FORMAT_BYTES, .Dense);
 		} else const if GemvSpec.Op == .Conv {
@@ -692,7 +692,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .Conv, 5);
 		}
 	} else const if GemvSpec.Geometry == .Rows16 {
-		let grid: workgroup [array; FORMAT == .IQ4_NL ? 16 : FORMAT_GRID]u32;
+		let grid: workgroup [array; FORMAT == .PTQ1_S ? 20 : (FORMAT == .IQ4_NL || FORMAT == .NVFP4 || FORMAT == .MXFP4 ? 16 : FORMAT_GRID)]u32;
 		const if GemvSpec.Columns == .M2 {
 			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, FORMAT, FORMAT_BYTES, 2, GemvSpec.Op);
 		} else const if GemvSpec.Columns == .M3 {
